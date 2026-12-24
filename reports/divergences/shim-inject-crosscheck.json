@@ -1,0 +1,1953 @@
+{
+  "mode": "shim-inject",
+  "generatedAt": "2026-12-24T11:56:11.466Z",
+  "chromiumVersion": "140.0.7339.16",
+  "sourceCommit": "70ef6275cf7b1e4af5feec950049447f56daf868",
+  "summary": {
+    "totalCases": 8,
+    "confirmedCases": 6,
+    "partialConfirmedCases": 0,
+    "notReproducedCases": 2,
+    "fixtureInvalidCases": 0,
+    "inconclusiveCases": 0,
+    "totalConfirmedChecks": 54,
+    "totalChecks": 93,
+    "totalFixtureInvalidChecks": 0,
+    "independentTotalChecks": 0,
+    "independentConfirmedChecks": 0
+  },
+  "cases": [
+    {
+      "caseDir": "01-dataset-delete-property",
+      "groupCode": "A1",
+      "chromeSummary": {
+        "ok": true,
+        "passCount": 17,
+        "total": 17
+      },
+      "typoSummary": {
+        "ok": true,
+        "passCount": 5,
+        "total": 17
+      },
+      "counts": {
+        "total": 17,
+        "confirmed": 12,
+        "bothPass": 5,
+        "invalidOrBothDiff": 0,
+        "partial": 0
+      },
+      "verdict": "confirmed",
+      "checks": [
+        {
+          "id": "dataset-delete-removes-attribute",
+          "chromeNative": {
+            "pass": true,
+            "actual": null,
+            "expected": null
+          },
+          "typora": {
+            "pass": false,
+            "actual": "bar",
+            "expected": null
+          },
+          "divergenceConfirmed": true
+        },
+        {
+          "id": "dataset-delete-clears-in-operator",
+          "chromeNative": {
+            "pass": true,
+            "actual": false,
+            "expected": false
+          },
+          "typora": {
+            "pass": false,
+            "actual": true,
+            "expected": false
+          },
+          "divergenceConfirmed": true
+        },
+        {
+          "id": "dataset-delete-clears-hasAttribute",
+          "chromeNative": {
+            "pass": true,
+            "actual": false,
+            "expected": false
+          },
+          "typora": {
+            "pass": false,
+            "actual": true,
+            "expected": false
+          },
+          "divergenceConfirmed": true
+        },
+        {
+          "id": "dataset-delete-matches-css-selector",
+          "chromeNative": {
+            "pass": true,
+            "actual": false,
+            "expected": false
+          },
+          "typora": {
+            "pass": false,
+            "actual": true,
+            "expected": false
+          },
+          "divergenceConfirmed": true
+        },
+        {
+          "id": "dataset-delete-direct-getattr-null",
+          "chromeNative": {
+            "pass": true,
+            "actual": null,
+            "expected": null
+          },
+          "typora": {
+            "pass": false,
+            "actual": "bar",
+            "expected": null
+          },
+          "divergenceConfirmed": true
+        },
+        {
+          "id": "dataset-delete-returns-true",
+          "chromeNative": {
+            "pass": true,
+            "actual": true,
+            "expected": true
+          },
+          "typora": {
+            "pass": true,
+            "actual": true,
+            "expected": true
+          },
+          "divergenceConfirmed": false
+        },
+        {
+          "id": "dataset-reassign-after-delete",
+          "chromeNative": {
+            "pass": true,
+            "actual": "baz",
+            "expected": "baz"
+          },
+          "typora": {
+            "pass": true,
+            "actual": "baz",
+            "expected": "baz"
+          },
+          "divergenceConfirmed": false
+        },
+        {
+          "id": "dataset-delete-missing-returns-true",
+          "chromeNative": {
+            "pass": true,
+            "actual": {
+              "ok": true,
+              "value": true
+            },
+            "expected": {
+              "ok": true,
+              "value": true
+            }
+          },
+          "typora": {
+            "pass": true,
+            "actual": {
+              "ok": true,
+              "value": true
+            },
+            "expected": {
+              "ok": true,
+              "value": true
+            }
+          },
+          "divergenceConfirmed": false
+        },
+        {
+          "id": "dataset-camel-to-kebab-attribute",
+          "chromeNative": {
+            "pass": true,
+            "actual": "v1",
+            "expected": "v1"
+          },
+          "typora": {
+            "pass": true,
+            "actual": "v1",
+            "expected": "v1"
+          },
+          "divergenceConfirmed": false
+        },
+        {
+          "id": "dataset-camel-delete-removes-kebab",
+          "chromeNative": {
+            "pass": true,
+            "actual": null,
+            "expected": null
+          },
+          "typora": {
+            "pass": false,
+            "actual": "v1",
+            "expected": null
+          },
+          "divergenceConfirmed": true
+        },
+        {
+          "id": "dataset-existing-key-has-value-descriptor",
+          "chromeNative": {
+            "pass": true,
+            "actual": true,
+            "expected": true
+          },
+          "typora": {
+            "pass": false,
+            "actual": false,
+            "expected": true
+          },
+          "divergenceConfirmed": true
+        },
+        {
+          "id": "dataset-missing-key-has-no-descriptor",
+          "chromeNative": {
+            "pass": true,
+            "actual": true,
+            "expected": true
+          },
+          "typora": {
+            "pass": false,
+            "actual": false,
+            "expected": true
+          },
+          "divergenceConfirmed": true
+        },
+        {
+          "id": "dataset-own-keys-reflect-present-only",
+          "chromeNative": {
+            "pass": true,
+            "actual": [
+              "foo",
+              "playerName"
+            ],
+            "expected": [
+              "foo",
+              "playerName"
+            ]
+          },
+          "typora": {
+            "pass": true,
+            "actual": [
+              "foo",
+              "playerName"
+            ],
+            "expected": [
+              "foo",
+              "playerName"
+            ]
+          },
+          "divergenceConfirmed": false
+        },
+        {
+          "id": "dataset-object-keys-after-delete",
+          "chromeNative": {
+            "pass": true,
+            "actual": [
+              "aOne"
+            ],
+            "expected": [
+              "aOne"
+            ]
+          },
+          "typora": {
+            "pass": false,
+            "actual": [
+              "aOne",
+              "bTwo"
+            ],
+            "expected": [
+              "aOne"
+            ]
+          },
+          "divergenceConfirmed": true
+        },
+        {
+          "id": "dataset-dragged-css-selector-cleared",
+          "chromeNative": {
+            "pass": true,
+            "actual": false,
+            "expected": false
+          },
+          "typora": {
+            "pass": false,
+            "actual": true,
+            "expected": false
+          },
+          "divergenceConfirmed": true
+        },
+        {
+          "id": "dataset-timer-delete-clears-attr",
+          "chromeNative": {
+            "pass": true,
+            "actual": null,
+            "expected": null
+          },
+          "typora": {
+            "pass": false,
+            "actual": "1",
+            "expected": null
+          },
+          "divergenceConfirmed": true
+        },
+        {
+          "id": "dataset-timer-delete-clears-dataset-read",
+          "chromeNative": {
+            "pass": true,
+            "actual": true,
+            "expected": true
+          },
+          "typora": {
+            "pass": false,
+            "actual": false,
+            "expected": true
+          },
+          "divergenceConfirmed": true
+        }
+      ]
+    },
+    {
+      "caseDir": "02-filter-drop-shadow",
+      "groupCode": "A2",
+      "chromeSummary": {
+        "ok": true,
+        "passCount": 4,
+        "total": 4
+      },
+      "typoSummary": {
+        "ok": true,
+        "passCount": 4,
+        "total": 4
+      },
+      "counts": {
+        "total": 4,
+        "confirmed": 0,
+        "bothPass": 4,
+        "invalidOrBothDiff": 0,
+        "partial": 0
+      },
+      "verdict": "not-reproduced",
+      "checks": [
+        {
+          "id": "computed-style-preserves-drop-shadow",
+          "chromeNative": {
+            "pass": true,
+            "actual": true,
+            "expected": true
+          },
+          "typora": {
+            "pass": true,
+            "actual": true,
+            "expected": true
+          },
+          "divergenceConfirmed": false
+        },
+        {
+          "id": "computed-style-preserves-blur",
+          "chromeNative": {
+            "pass": true,
+            "actual": true,
+            "expected": true
+          },
+          "typora": {
+            "pass": true,
+            "actual": true,
+            "expected": true
+          },
+          "divergenceConfirmed": false
+        },
+        {
+          "id": "canvas-ctx-filter-dropshadow-produces-shadow-pixel",
+          "chromeNative": {
+            "pass": true,
+            "actual": true,
+            "expected": true
+          },
+          "typora": {
+            "pass": true,
+            "actual": true,
+            "expected": true
+          },
+          "divergenceConfirmed": false
+        },
+        {
+          "id": "canvas-ctx-filter-blur-spreads-edge-pixel",
+          "chromeNative": {
+            "pass": true,
+            "actual": true,
+            "expected": true
+          },
+          "typora": {
+            "pass": true,
+            "actual": true,
+            "expected": true
+          },
+          "divergenceConfirmed": false
+        }
+      ]
+    },
+    {
+      "caseDir": "03-attribute-value-dedup",
+      "groupCode": "A3",
+      "chromeSummary": {
+        "ok": true,
+        "passCount": 13,
+        "total": 13
+      },
+      "typoSummary": {
+        "ok": true,
+        "passCount": 7,
+        "total": 13
+      },
+      "counts": {
+        "total": 13,
+        "confirmed": 6,
+        "bothPass": 7,
+        "invalidOrBothDiff": 0,
+        "partial": 0
+      },
+      "verdict": "confirmed",
+      "checks": [
+        {
+          "id": "same-value-aria-keeps-value-and-attribute",
+          "chromeNative": {
+            "pass": true,
+            "actual": {
+              "value": "false",
+              "present": true
+            },
+            "expected": {
+              "value": "false",
+              "present": true
+            }
+          },
+          "typora": {
+            "pass": true,
+            "actual": {
+              "value": "false",
+              "present": true
+            },
+            "expected": {
+              "value": "false",
+              "present": true
+            }
+          },
+          "divergenceConfirmed": false
+        },
+        {
+          "id": "aria-attribute-geometry-unchanged",
+          "chromeNative": {
+            "pass": true,
+            "actual": true,
+            "expected": true
+          },
+          "typora": {
+            "pass": true,
+            "actual": true,
+            "expected": true
+          },
+          "divergenceConfirmed": false
+        },
+        {
+          "id": "setattribute-coerces-value-to-string",
+          "chromeNative": {
+            "pass": true,
+            "actual": {
+              "value": "123",
+              "type": "string"
+            },
+            "expected": {
+              "value": "123",
+              "type": "string"
+            }
+          },
+          "typora": {
+            "pass": false,
+            "actual": {
+              "value": 123,
+              "type": "number"
+            },
+            "expected": {
+              "value": "123",
+              "type": "string"
+            }
+          },
+          "divergenceConfirmed": true
+        },
+        {
+          "id": "setattribute-uppercase-name-normalized",
+          "chromeNative": {
+            "pass": true,
+            "actual": "x",
+            "expected": "x"
+          },
+          "typora": {
+            "pass": false,
+            "actual": "<undefined>",
+            "expected": "x"
+          },
+          "divergenceConfirmed": true
+        },
+        {
+          "id": "setattribute-style-reflects-inline-style",
+          "chromeNative": {
+            "pass": true,
+            "actual": "rgb(1, 2, 3)",
+            "expected": "rgb(1, 2, 3)"
+          },
+          "typora": {
+            "pass": false,
+            "actual": "rgb(9, 9, 9)",
+            "expected": "rgb(1, 2, 3)"
+          },
+          "divergenceConfirmed": true
+        },
+        {
+          "id": "color-only-shared-class-keeps-box-geometry",
+          "chromeNative": {
+            "pass": true,
+            "actual": {
+              "width": 30.578125,
+              "height": 29
+            },
+            "expected": {
+              "width": 30.578125,
+              "height": 29
+            }
+          },
+          "typora": {
+            "pass": true,
+            "actual": {
+              "width": 0,
+              "height": 0
+            },
+            "expected": {
+              "width": 0,
+              "height": 0
+            }
+          },
+          "divergenceConfirmed": false
+        },
+        {
+          "id": "classlist-same-value-keeps-classes",
+          "chromeNative": {
+            "pass": true,
+            "actual": {
+              "shared": true,
+              "btn": true
+            },
+            "expected": {
+              "shared": true,
+              "btn": true
+            }
+          },
+          "typora": {
+            "pass": true,
+            "actual": {
+              "shared": true,
+              "btn": true
+            },
+            "expected": {
+              "shared": true,
+              "btn": true
+            }
+          },
+          "divergenceConfirmed": false
+        },
+        {
+          "id": "zindex-class-toggle-restores-computed-zindex",
+          "chromeNative": {
+            "pass": true,
+            "actual": "auto",
+            "expected": "auto"
+          },
+          "typora": {
+            "pass": true,
+            "actual": "auto",
+            "expected": "auto"
+          },
+          "divergenceConfirmed": false
+        },
+        {
+          "id": "computed-style-color-reflects-non-layout-rule",
+          "chromeNative": {
+            "pass": true,
+            "actual": "rgb(220, 38, 38)",
+            "expected": "rgb(220, 38, 38)"
+          },
+          "typora": {
+            "pass": true,
+            "actual": "rgb(220, 38, 38)",
+            "expected": "rgb(220, 38, 38)"
+          },
+          "divergenceConfirmed": false
+        },
+        {
+          "id": "img-src-idl-reflects-absolute-url",
+          "chromeNative": {
+            "pass": true,
+            "actual": "http://127.0.0.1:33089/native/03-attribute-value-dedup/fixture-rel-icon.png",
+            "expected": "http://127.0.0.1:33089/native/03-attribute-value-dedup/fixture-rel-icon.png"
+          },
+          "typora": {
+            "pass": false,
+            "actual": "./fixture-rel-icon.png",
+            "expected": "http://127.0.0.1/fixture-rel-icon.png"
+          },
+          "divergenceConfirmed": true
+        },
+        {
+          "id": "img-getattribute-src-keeps-literal",
+          "chromeNative": {
+            "pass": true,
+            "actual": "./fixture-rel-icon.png",
+            "expected": "./fixture-rel-icon.png"
+          },
+          "typora": {
+            "pass": true,
+            "actual": "./fixture-rel-icon.png",
+            "expected": "./fixture-rel-icon.png"
+          },
+          "divergenceConfirmed": false
+        },
+        {
+          "id": "setattribute-lowercases-html-attribute-name",
+          "chromeNative": {
+            "pass": true,
+            "actual": "ok",
+            "expected": "ok"
+          },
+          "typora": {
+            "pass": false,
+            "actual": "<undefined>",
+            "expected": "ok"
+          },
+          "divergenceConfirmed": true
+        },
+        {
+          "id": "getattribute-absent-returns-strict-null",
+          "chromeNative": {
+            "pass": true,
+            "actual": true,
+            "expected": true
+          },
+          "typora": {
+            "pass": false,
+            "actual": false,
+            "expected": true
+          },
+          "divergenceConfirmed": true
+        }
+      ]
+    },
+    {
+      "caseDir": "04-events-w3c-semantics",
+      "groupCode": "A4",
+      "chromeSummary": {
+        "ok": true,
+        "passCount": 17,
+        "total": 17
+      },
+      "typoSummary": {
+        "ok": true,
+        "passCount": 4,
+        "total": 17
+      },
+      "counts": {
+        "total": 17,
+        "confirmed": 13,
+        "bothPass": 4,
+        "invalidOrBothDiff": 0,
+        "partial": 0
+      },
+      "verdict": "confirmed",
+      "checks": [
+        {
+          "id": "capture-phase-order-with-stop-propagation",
+          "chromeNative": {
+            "pass": true,
+            "actual": [
+              "win-cap",
+              "doc-cap",
+              "outer-cap",
+              "inner-cap",
+              "inner-bub"
+            ],
+            "expected": [
+              "win-cap",
+              "doc-cap",
+              "outer-cap",
+              "inner-cap",
+              "inner-bub"
+            ]
+          },
+          "typora": {
+            "pass": false,
+            "actual": [
+              "inner-cap",
+              "inner-bub"
+            ],
+            "expected": [
+              "win-cap",
+              "doc-cap",
+              "outer-cap",
+              "inner-cap",
+              "inner-bub"
+            ]
+          },
+          "divergenceConfirmed": true
+        },
+        {
+          "id": "remove-event-listener-matches-capture-flag",
+          "chromeNative": {
+            "pass": true,
+            "actual": {
+              "afterRemoveCapture": 1,
+              "afterRemoveBoth": 0
+            },
+            "expected": {
+              "afterRemoveCapture": 1,
+              "afterRemoveBoth": 0
+            }
+          },
+          "typora": {
+            "pass": false,
+            "actual": {
+              "afterRemoveCapture": 0,
+              "afterRemoveBoth": 0
+            },
+            "expected": {
+              "afterRemoveCapture": 1,
+              "afterRemoveBoth": 0
+            }
+          },
+          "divergenceConfirmed": true
+        },
+        {
+          "id": "window-add-event-listener-once-option",
+          "chromeNative": {
+            "pass": true,
+            "actual": 1,
+            "expected": 1
+          },
+          "typora": {
+            "pass": false,
+            "actual": 2,
+            "expected": 1
+          },
+          "divergenceConfirmed": true
+        },
+        {
+          "id": "stop-propagation-keeps-same-node-listeners",
+          "chromeNative": {
+            "pass": true,
+            "actual": [
+              "L1",
+              "L2"
+            ],
+            "expected": [
+              "L1",
+              "L2"
+            ]
+          },
+          "typora": {
+            "pass": false,
+            "actual": [
+              "L1"
+            ],
+            "expected": [
+              "L1",
+              "L2"
+            ]
+          },
+          "divergenceConfirmed": true
+        },
+        {
+          "id": "stop-immediate-propagation-halts-same-node",
+          "chromeNative": {
+            "pass": true,
+            "actual": [
+              "L1"
+            ],
+            "expected": [
+              "L1"
+            ]
+          },
+          "typora": {
+            "pass": true,
+            "actual": [
+              "L1"
+            ],
+            "expected": [
+              "L1"
+            ]
+          },
+          "divergenceConfirmed": false
+        },
+        {
+          "id": "pointer-event-constructor-fields-preserved",
+          "chromeNative": {
+            "pass": true,
+            "actual": {
+              "ok": true,
+              "value": {
+                "pointerType": "touch",
+                "pointerId": 7,
+                "isPrimary": false,
+                "stopImmType": "function"
+              }
+            },
+            "expected": {
+              "ok": true,
+              "value": {
+                "pointerType": "touch",
+                "pointerId": 7,
+                "isPrimary": false,
+                "stopImmType": "function"
+              }
+            }
+          },
+          "typora": {
+            "pass": true,
+            "actual": {
+              "ok": true,
+              "value": {
+                "pointerType": "touch",
+                "pointerId": 7,
+                "isPrimary": false,
+                "stopImmType": "function"
+              }
+            },
+            "expected": {
+              "ok": true,
+              "value": {
+                "pointerType": "touch",
+                "pointerId": 7,
+                "isPrimary": false,
+                "stopImmType": "function"
+              }
+            }
+          },
+          "divergenceConfirmed": false
+        },
+        {
+          "id": "contextmenu-synthetic-cancelable-button2",
+          "chromeNative": {
+            "pass": true,
+            "actual": {
+              "count": 1,
+              "button": 2,
+              "cancelable": true,
+              "defaultPrevented": true,
+              "dispatchReturned": false
+            },
+            "expected": {
+              "count": 1,
+              "button": 2,
+              "cancelable": true,
+              "defaultPrevented": true,
+              "dispatchReturned": false
+            }
+          },
+          "typora": {
+            "pass": true,
+            "actual": {
+              "count": 1,
+              "button": 2,
+              "cancelable": true,
+              "defaultPrevented": true,
+              "dispatchReturned": false
+            },
+            "expected": {
+              "count": 1,
+              "button": 2,
+              "cancelable": true,
+              "defaultPrevented": true,
+              "dispatchReturned": false
+            }
+          },
+          "divergenceConfirmed": false
+        },
+        {
+          "id": "inert-idl-reflects-attribute",
+          "chromeNative": {
+            "pass": true,
+            "actual": {
+              "setReflects": true,
+              "clearReflects": true
+            },
+            "expected": {
+              "setReflects": true,
+              "clearReflects": true
+            }
+          },
+          "typora": {
+            "pass": false,
+            "actual": {
+              "setReflects": false,
+              "clearReflects": true
+            },
+            "expected": {
+              "setReflects": true,
+              "clearReflects": true
+            }
+          },
+          "divergenceConfirmed": true
+        },
+        {
+          "id": "inert-attribute-exposes-boolean-idl",
+          "chromeNative": {
+            "pass": true,
+            "actual": true,
+            "expected": true
+          },
+          "typora": {
+            "pass": false,
+            "actual": false,
+            "expected": true
+          },
+          "divergenceConfirmed": true
+        },
+        {
+          "id": "inert-blocks-descendant-programmatic-focus",
+          "chromeNative": {
+            "pass": true,
+            "actual": false,
+            "expected": false
+          },
+          "typora": {
+            "pass": false,
+            "actual": true,
+            "expected": false
+          },
+          "divergenceConfirmed": true
+        },
+        {
+          "id": "resize-observer-initial-content-rect-width",
+          "chromeNative": {
+            "pass": true,
+            "actual": true,
+            "expected": true
+          },
+          "typora": {
+            "pass": false,
+            "actual": false,
+            "expected": true
+          },
+          "divergenceConfirmed": true
+        },
+        {
+          "id": "resize-observer-reports-subsequent-width-change",
+          "chromeNative": {
+            "pass": true,
+            "actual": true,
+            "expected": true
+          },
+          "typora": {
+            "pass": false,
+            "actual": false,
+            "expected": true
+          },
+          "divergenceConfirmed": true
+        },
+        {
+          "id": "resize-observer-skips-unchanged-width",
+          "chromeNative": {
+            "pass": true,
+            "actual": 0,
+            "expected": 0
+          },
+          "typora": {
+            "pass": true,
+            "actual": 0,
+            "expected": 0
+          },
+          "divergenceConfirmed": false
+        },
+        {
+          "id": "window-mutation-observer-exposed-as-function",
+          "chromeNative": {
+            "pass": true,
+            "actual": {
+              "ok": true,
+              "value": "function"
+            },
+            "expected": {
+              "ok": true,
+              "value": "function"
+            }
+          },
+          "typora": {
+            "pass": false,
+            "actual": {
+              "ok": false,
+              "error": "[strict-dom] window.MutationObserver is not mapped by the adapter"
+            },
+            "expected": {
+              "ok": true,
+              "value": "function"
+            }
+          },
+          "divergenceConfirmed": true
+        },
+        {
+          "id": "mutation-observer-delivers-childlist-and-attribute-records",
+          "chromeNative": {
+            "pass": true,
+            "actual": {
+              "available": true,
+              "hasAddedChild": true,
+              "attrName": "data-k"
+            },
+            "expected": {
+              "available": true,
+              "hasAddedChild": true,
+              "attrName": "data-k"
+            }
+          },
+          "typora": {
+            "pass": false,
+            "actual": {
+              "available": false,
+              "hasAddedChild": false,
+              "attrName": null
+            },
+            "expected": {
+              "available": true,
+              "hasAddedChild": true,
+              "attrName": "data-k"
+            }
+          },
+          "divergenceConfirmed": true
+        },
+        {
+          "id": "document-baseuri-nonempty-http-string",
+          "chromeNative": {
+            "pass": true,
+            "actual": true,
+            "expected": true
+          },
+          "typora": {
+            "pass": false,
+            "actual": false,
+            "expected": true
+          },
+          "divergenceConfirmed": true
+        },
+        {
+          "id": "document-baseuri-resolves-relative-url",
+          "chromeNative": {
+            "pass": true,
+            "actual": {
+              "ok": true,
+              "value": true
+            },
+            "expected": {
+              "ok": true,
+              "value": true
+            }
+          },
+          "typora": {
+            "pass": false,
+            "actual": {
+              "ok": false,
+              "error": "[strict-dom] document.baseURI is not mapped by the adapter"
+            },
+            "expected": {
+              "ok": true,
+              "value": true
+            }
+          },
+          "divergenceConfirmed": true
+        }
+      ]
+    },
+    {
+      "caseDir": "05-innerhtml-parser",
+      "groupCode": "A5",
+      "chromeSummary": {
+        "ok": true,
+        "passCount": 18,
+        "total": 18
+      },
+      "typoSummary": {
+        "ok": true,
+        "passCount": 3,
+        "total": 18
+      },
+      "counts": {
+        "total": 18,
+        "confirmed": 15,
+        "bothPass": 3,
+        "invalidOrBothDiff": 0,
+        "partial": 0
+      },
+      "verdict": "confirmed",
+      "checks": [
+        {
+          "id": "innerhtml-getter-returns-serialized-html",
+          "chromeNative": {
+            "pass": true,
+            "actual": true,
+            "expected": true
+          },
+          "typora": {
+            "pass": false,
+            "actual": false,
+            "expected": true
+          },
+          "divergenceConfirmed": true
+        },
+        {
+          "id": "innerhtml-roundtrip-preserves-child-structure",
+          "chromeNative": {
+            "pass": true,
+            "actual": {
+              "ok": true,
+              "value": {
+                "spans": 1,
+                "brs": 1
+              }
+            },
+            "expected": {
+              "ok": true,
+              "value": {
+                "spans": 1,
+                "brs": 1
+              }
+            }
+          },
+          "typora": {
+            "pass": false,
+            "actual": {
+              "ok": true,
+              "value": {
+                "spans": 0,
+                "brs": 0
+              }
+            },
+            "expected": {
+              "ok": true,
+              "value": {
+                "spans": 1,
+                "brs": 1
+              }
+            }
+          },
+          "divergenceConfirmed": true
+        },
+        {
+          "id": "innerhtml-decodes-text-entities",
+          "chromeNative": {
+            "pass": true,
+            "actual": {
+              "ok": true,
+              "value": "A & B <3 end A B"
+            },
+            "expected": {
+              "ok": true,
+              "value": "A & B <3 end A B"
+            }
+          },
+          "typora": {
+            "pass": false,
+            "actual": {
+              "ok": true,
+              "value": "A &amp; B &lt;3&nbsp;end &#65; &#x42;"
+            },
+            "expected": {
+              "ok": true,
+              "value": "A & B <3 end A B"
+            }
+          },
+          "divergenceConfirmed": true
+        },
+        {
+          "id": "innerhtml-decodes-attribute-entities",
+          "chromeNative": {
+            "pass": true,
+            "actual": {
+              "ok": true,
+              "value": {
+                "title": "Tom & Jerry",
+                "dataHref": "/x?a=1&b=2"
+              }
+            },
+            "expected": {
+              "ok": true,
+              "value": {
+                "title": "Tom & Jerry",
+                "dataHref": "/x?a=1&b=2"
+              }
+            }
+          },
+          "typora": {
+            "pass": false,
+            "actual": {
+              "ok": true,
+              "value": {
+                "title": "Tom &amp; Jerry",
+                "dataHref": "/x?a=1&amp;b=2"
+              }
+            },
+            "expected": {
+              "ok": true,
+              "value": {
+                "title": "Tom & Jerry",
+                "dataHref": "/x?a=1&b=2"
+              }
+            }
+          },
+          "divergenceConfirmed": true
+        },
+        {
+          "id": "textcontent-setter-keeps-literal-ampersand",
+          "chromeNative": {
+            "pass": true,
+            "actual": "&amp;",
+            "expected": "&amp;"
+          },
+          "typora": {
+            "pass": true,
+            "actual": "&amp;",
+            "expected": "&amp;"
+          },
+          "divergenceConfirmed": false
+        },
+        {
+          "id": "inline-style-keeps-data-uri-semicolon",
+          "chromeNative": {
+            "pass": true,
+            "actual": true,
+            "expected": true
+          },
+          "typora": {
+            "pass": false,
+            "actual": false,
+            "expected": true
+          },
+          "divergenceConfirmed": true
+        },
+        {
+          "id": "inline-style-after-data-uri-still-parses-following-decl",
+          "chromeNative": {
+            "pass": true,
+            "actual": "32px",
+            "expected": "32px"
+          },
+          "typora": {
+            "pass": true,
+            "actual": "32px",
+            "expected": "32px"
+          },
+          "divergenceConfirmed": false
+        },
+        {
+          "id": "inline-style-keeps-semicolon-in-quotes",
+          "chromeNative": {
+            "pass": true,
+            "actual": true,
+            "expected": true
+          },
+          "typora": {
+            "pass": false,
+            "actual": false,
+            "expected": true
+          },
+          "divergenceConfirmed": true
+        },
+        {
+          "id": "parse-fragment-canvas-has-getcontext",
+          "chromeNative": {
+            "pass": true,
+            "actual": true,
+            "expected": true
+          },
+          "typora": {
+            "pass": false,
+            "actual": false,
+            "expected": true
+          },
+          "divergenceConfirmed": true
+        },
+        {
+          "id": "parse-fragment-canvas-2d-draws-pixels",
+          "chromeNative": {
+            "pass": true,
+            "actual": [
+              255,
+              0,
+              0,
+              255
+            ],
+            "expected": [
+              255,
+              0,
+              0,
+              255
+            ]
+          },
+          "typora": {
+            "pass": false,
+            "actual": null,
+            "expected": [
+              255,
+              0,
+              0,
+              255
+            ]
+          },
+          "divergenceConfirmed": true
+        },
+        {
+          "id": "parse-fragment-canvas-size-idl",
+          "chromeNative": {
+            "pass": true,
+            "actual": {
+              "width": 64,
+              "height": 48
+            },
+            "expected": {
+              "width": 64,
+              "height": 48
+            }
+          },
+          "typora": {
+            "pass": false,
+            "actual": {},
+            "expected": {
+              "width": 64,
+              "height": 48
+            }
+          },
+          "divergenceConfirmed": true
+        },
+        {
+          "id": "create-element-canvas-2d-context-nonnull",
+          "chromeNative": {
+            "pass": true,
+            "actual": true,
+            "expected": true
+          },
+          "typora": {
+            "pass": true,
+            "actual": true,
+            "expected": true
+          },
+          "divergenceConfirmed": false
+        },
+        {
+          "id": "img-cross-origin-idl-reflects-attribute",
+          "chromeNative": {
+            "pass": true,
+            "actual": {
+              "idl": "anonymous",
+              "attr": "anonymous"
+            },
+            "expected": {
+              "idl": "anonymous",
+              "attr": "anonymous"
+            }
+          },
+          "typora": {
+            "pass": false,
+            "actual": {
+              "idl": null,
+              "attr": "anonymous"
+            },
+            "expected": {
+              "idl": "anonymous",
+              "attr": "anonymous"
+            }
+          },
+          "divergenceConfirmed": true
+        },
+        {
+          "id": "parentnode-links-element-parents",
+          "chromeNative": {
+            "pass": true,
+            "actual": true,
+            "expected": true
+          },
+          "typora": {
+            "pass": false,
+            "actual": false,
+            "expected": true
+          },
+          "divergenceConfirmed": true
+        },
+        {
+          "id": "parentnode-of-text-node",
+          "chromeNative": {
+            "pass": true,
+            "actual": true,
+            "expected": true
+          },
+          "typora": {
+            "pass": false,
+            "actual": false,
+            "expected": true
+          },
+          "divergenceConfirmed": true
+        },
+        {
+          "id": "document-element-and-document-parentnode",
+          "chromeNative": {
+            "pass": true,
+            "actual": true,
+            "expected": true
+          },
+          "typora": {
+            "pass": false,
+            "actual": false,
+            "expected": true
+          },
+          "divergenceConfirmed": true
+        },
+        {
+          "id": "detached-node-parentnode-is-null-not-undefined",
+          "chromeNative": {
+            "pass": true,
+            "actual": true,
+            "expected": true
+          },
+          "typora": {
+            "pass": false,
+            "actual": false,
+            "expected": true
+          },
+          "divergenceConfirmed": true
+        },
+        {
+          "id": "removed-node-parentnode-cleared-to-null",
+          "chromeNative": {
+            "pass": true,
+            "actual": true,
+            "expected": true
+          },
+          "typora": {
+            "pass": false,
+            "actual": false,
+            "expected": true
+          },
+          "divergenceConfirmed": true
+        }
+      ]
+    },
+    {
+      "caseDir": "06-font-cache-generation",
+      "groupCode": "A6",
+      "chromeSummary": {
+        "ok": true,
+        "passCount": 13,
+        "total": 13
+      },
+      "typoSummary": {
+        "ok": true,
+        "passCount": 8,
+        "total": 13
+      },
+      "counts": {
+        "total": 13,
+        "confirmed": 5,
+        "bothPass": 8,
+        "invalidOrBothDiff": 0,
+        "partial": 0
+      },
+      "verdict": "confirmed",
+      "checks": [
+        {
+          "id": "inline-style-word-spacing-reflects-set-value",
+          "chromeNative": {
+            "pass": true,
+            "actual": "2px",
+            "expected": "2px"
+          },
+          "typora": {
+            "pass": true,
+            "actual": "2px",
+            "expected": "2px"
+          },
+          "divergenceConfirmed": false
+        },
+        {
+          "id": "computed-word-spacing-reflects-stylesheet-px",
+          "chromeNative": {
+            "pass": true,
+            "actual": {
+              "ok": true,
+              "value": "24px"
+            },
+            "expected": {
+              "ok": true,
+              "value": "24px"
+            }
+          },
+          "typora": {
+            "pass": true,
+            "actual": {
+              "ok": true,
+              "value": "24px"
+            },
+            "expected": {
+              "ok": true,
+              "value": "24px"
+            }
+          },
+          "divergenceConfirmed": false
+        },
+        {
+          "id": "word-spacing-increases-wrapped-block-height",
+          "chromeNative": {
+            "pass": true,
+            "actual": true,
+            "expected": true
+          },
+          "typora": {
+            "pass": false,
+            "actual": false,
+            "expected": true
+          },
+          "divergenceConfirmed": true
+        },
+        {
+          "id": "dynamic-word-spacing-inline-write-relayouts",
+          "chromeNative": {
+            "pass": true,
+            "actual": true,
+            "expected": true
+          },
+          "typora": {
+            "pass": false,
+            "actual": false,
+            "expected": true
+          },
+          "divergenceConfirmed": true
+        },
+        {
+          "id": "inline-font-stretch-reflects-set-value",
+          "chromeNative": {
+            "pass": true,
+            "actual": "condensed",
+            "expected": "condensed"
+          },
+          "typora": {
+            "pass": true,
+            "actual": "condensed",
+            "expected": "condensed"
+          },
+          "divergenceConfirmed": false
+        },
+        {
+          "id": "computed-font-stretch-nonempty",
+          "chromeNative": {
+            "pass": true,
+            "actual": true,
+            "expected": true
+          },
+          "typora": {
+            "pass": true,
+            "actual": true,
+            "expected": true
+          },
+          "divergenceConfirmed": false
+        },
+        {
+          "id": "font-variant-numeric-computed-tabular-nums",
+          "chromeNative": {
+            "pass": true,
+            "actual": {
+              "inlineValue": "tabular-nums",
+              "computedHasTabular": true
+            },
+            "expected": {
+              "inlineValue": "tabular-nums",
+              "computedHasTabular": true
+            }
+          },
+          "typora": {
+            "pass": true,
+            "actual": {
+              "inlineValue": "tabular-nums",
+              "computedHasTabular": true
+            },
+            "expected": {
+              "inlineValue": "tabular-nums",
+              "computedHasTabular": true
+            }
+          },
+          "divergenceConfirmed": false
+        },
+        {
+          "id": "svg-computed-fill-and-stroke-nonempty-color",
+          "chromeNative": {
+            "pass": true,
+            "actual": true,
+            "expected": true
+          },
+          "typora": {
+            "pass": false,
+            "actual": false,
+            "expected": true
+          },
+          "divergenceConfirmed": true
+        },
+        {
+          "id": "document-fonts-status-valid-enum",
+          "chromeNative": {
+            "pass": true,
+            "actual": true,
+            "expected": true
+          },
+          "typora": {
+            "pass": true,
+            "actual": true,
+            "expected": true
+          },
+          "divergenceConfirmed": false
+        },
+        {
+          "id": "document-fonts-load-returns-promise-of-array",
+          "chromeNative": {
+            "pass": true,
+            "actual": true,
+            "expected": true
+          },
+          "typora": {
+            "pass": true,
+            "actual": true,
+            "expected": true
+          },
+          "divergenceConfirmed": false
+        },
+        {
+          "id": "document-fonts-add-has-delete-set-semantics",
+          "chromeNative": {
+            "pass": true,
+            "actual": {
+              "supported": true,
+              "hasAfterAdd": true,
+              "sizeDelta": 1,
+              "hasAfterDelete": false
+            },
+            "expected": {
+              "supported": true,
+              "hasAfterAdd": true,
+              "sizeDelta": 1,
+              "hasAfterDelete": false
+            }
+          },
+          "typora": {
+            "pass": false,
+            "actual": {
+              "error": "fontsObj.has is not a function"
+            },
+            "expected": {
+              "supported": true,
+              "hasAfterAdd": true,
+              "sizeDelta": 1,
+              "hasAfterDelete": false
+            }
+          },
+          "divergenceConfirmed": true
+        },
+        {
+          "id": "document-fonts-eventtarget-surface",
+          "chromeNative": {
+            "pass": true,
+            "actual": {
+              "ok": true,
+              "value": {
+                "onloadingdoneInFonts": true,
+                "addEventListenerType": "function"
+              }
+            },
+            "expected": {
+              "ok": true,
+              "value": {
+                "onloadingdoneInFonts": true,
+                "addEventListenerType": "function"
+              }
+            }
+          },
+          "typora": {
+            "pass": false,
+            "actual": {
+              "ok": true,
+              "value": {
+                "onloadingdoneInFonts": false,
+                "addEventListenerType": "function"
+              }
+            },
+            "expected": {
+              "ok": true,
+              "value": {
+                "onloadingdoneInFonts": true,
+                "addEventListenerType": "function"
+              }
+            }
+          },
+          "divergenceConfirmed": true
+        },
+        {
+          "id": "font-face-stylesheet-check-returns-boolean",
+          "chromeNative": {
+            "pass": true,
+            "actual": true,
+            "expected": true
+          },
+          "typora": {
+            "pass": true,
+            "actual": true,
+            "expected": true
+          },
+          "divergenceConfirmed": false
+        }
+      ]
+    },
+    {
+      "caseDir": "07-shadow-margin-metrics",
+      "groupCode": "A7",
+      "chromeSummary": {
+        "ok": true,
+        "passCount": 6,
+        "total": 6
+      },
+      "typoSummary": {
+        "ok": true,
+        "passCount": 3,
+        "total": 6
+      },
+      "counts": {
+        "total": 6,
+        "confirmed": 3,
+        "bothPass": 3,
+        "invalidOrBothDiff": 0,
+        "partial": 0
+      },
+      "verdict": "confirmed",
+      "checks": [
+        {
+          "id": "header-box-size-354x168-unaffected-by-box-shadow",
+          "chromeNative": {
+            "pass": true,
+            "actual": {
+              "width": 354,
+              "height": 168
+            },
+            "expected": {
+              "width": 354,
+              "height": 168
+            }
+          },
+          "typora": {
+            "pass": false,
+            "actual": {
+              "width": 0,
+              "height": 0
+            },
+            "expected": {
+              "width": 354,
+              "height": 168
+            }
+          },
+          "divergenceConfirmed": true
+        },
+        {
+          "id": "rgba-255-channel-shadow-keeps-box-size",
+          "chromeNative": {
+            "pass": true,
+            "actual": {
+              "width": 354,
+              "height": 90
+            },
+            "expected": {
+              "width": 354,
+              "height": 90
+            }
+          },
+          "typora": {
+            "pass": false,
+            "actual": {
+              "width": 0,
+              "height": 0
+            },
+            "expected": {
+              "width": 354,
+              "height": 90
+            }
+          },
+          "divergenceConfirmed": true
+        },
+        {
+          "id": "shadow-and-plain-sibling-geometry-identical-size",
+          "chromeNative": {
+            "pass": true,
+            "actual": {
+              "sameW": true,
+              "sameH": true
+            },
+            "expected": {
+              "sameW": true,
+              "sameH": true
+            }
+          },
+          "typora": {
+            "pass": true,
+            "actual": {
+              "sameW": true,
+              "sameH": true
+            },
+            "expected": {
+              "sameW": true,
+              "sameH": true
+            }
+          },
+          "divergenceConfirmed": false
+        },
+        {
+          "id": "computed-box-shadow-preserves-layers",
+          "chromeNative": {
+            "pass": true,
+            "actual": true,
+            "expected": true
+          },
+          "typora": {
+            "pass": false,
+            "actual": false,
+            "expected": true
+          },
+          "divergenceConfirmed": true
+        },
+        {
+          "id": "zindex-and-opacity-do-not-change-box-geometry",
+          "chromeNative": {
+            "pass": true,
+            "actual": true,
+            "expected": true
+          },
+          "typora": {
+            "pass": true,
+            "actual": true,
+            "expected": true
+          },
+          "divergenceConfirmed": false
+        },
+        {
+          "id": "canvas-offscreen-group-alpha-compositing-baseline",
+          "chromeNative": {
+            "pass": true,
+            "actual": true,
+            "expected": true
+          },
+          "typora": {
+            "pass": true,
+            "actual": true,
+            "expected": true
+          },
+          "divergenceConfirmed": false
+        }
+      ]
+    },
+    {
+      "caseDir": "08-template-cache-wiring",
+      "groupCode": "A8",
+      "chromeSummary": {
+        "ok": true,
+        "passCount": 5,
+        "total": 5
+      },
+      "typoSummary": {
+        "ok": true,
+        "passCount": 5,
+        "total": 5
+      },
+      "counts": {
+        "total": 5,
+        "confirmed": 0,
+        "bothPass": 5,
+        "invalidOrBothDiff": 0,
+        "partial": 0
+      },
+      "verdict": "not-reproduced",
+      "checks": [
+        {
+          "id": "text-node-100-updates-applied-synchronously",
+          "chromeNative": {
+            "pass": true,
+            "actual": 100,
+            "expected": 100
+          },
+          "typora": {
+            "pass": true,
+            "actual": 100,
+            "expected": 100
+          },
+          "divergenceConfirmed": false
+        },
+        {
+          "id": "final-counter-text-is-100",
+          "chromeNative": {
+            "pass": true,
+            "actual": "100",
+            "expected": "100"
+          },
+          "typora": {
+            "pass": true,
+            "actual": "100",
+            "expected": "100"
+          },
+          "divergenceConfirmed": false
+        },
+        {
+          "id": "text-node-single-child-preserved",
+          "chromeNative": {
+            "pass": true,
+            "actual": 1,
+            "expected": 1
+          },
+          "typora": {
+            "pass": true,
+            "actual": 1,
+            "expected": 1
+          },
+          "divergenceConfirmed": false
+        },
+        {
+          "id": "equal-length-monospace-text-keeps-box-width",
+          "chromeNative": {
+            "pass": true,
+            "actual": true,
+            "expected": true
+          },
+          "typora": {
+            "pass": true,
+            "actual": true,
+            "expected": true
+          },
+          "divergenceConfirmed": false
+        },
+        {
+          "id": "twenty-synthetic-click-events-counted",
+          "chromeNative": {
+            "pass": true,
+            "actual": 20,
+            "expected": 20
+          },
+          "typora": {
+            "pass": true,
+            "actual": 20,
+            "expected": 20
+          },
+          "divergenceConfirmed": false
+        }
+      ]
+    }
+  ]
+}
