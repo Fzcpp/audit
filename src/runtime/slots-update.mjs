@@ -49,6 +49,225 @@ function blockedResponse(runtime, handle) {
   };
 }
 
+const TEXT_SLOT_FRAME_KEYS = Object.freeze([
+  'fixedFrameWidth',
+  'frameWidthFieldName',
+  'widthTolerancePx',
+  'fixedLineCount',
+]);
+
+function pickTextSlotFrameConfig(source) {
+  if (!source || typeof source !== 'object') return null;
+  let out = null;
+  for (let i = 0; i < TEXT_SLOT_FRAME_KEYS.length; i += 1) {
+    const key = TEXT_SLOT_FRAME_KEYS[i];
+    if (source[key] !== undefined) {
+      if (!out) out = {};
+      out[key] = source[key];
+    }
+  }
+  return out;
+}
+
+function pickSlotFrameConfig(source) {
+  const nested = source && typeof source === 'object' ? pickTextSlotFrameConfig(source.textSlotFrame) : null;
+  const direct = pickTextSlotFrameConfig(source);
+  if (!nested && !direct) return null;
+  return { ...(nested || {}), ...(direct || {}) };
+}
+
+function resolveTextSlotFramePlan(runtime, template, slot, opts) {
+  const cfg = {};
+  // Priority (later Object.assign wins): per-call opts > runtime.textSlotFrame/options > slot descriptor config.
+  const localSlotCfg = runtime.textSlotFrameBySlot ? runtime.textSlotFrameBySlot.get(slot) : null;
+  const parts = [
+    localSlotCfg,
+    pickSlotFrameConfig(slot),
+    runtime.textSlotFrame,
+    pickTextSlotFrameConfig(opts && opts.textSlotFrame),
+    pickTextSlotFrameConfig(opts),
+  ];
+  for (let i = 0; i < parts.length; i += 1) {
+    if (parts[i]) Object.assign(cfg, parts[i]);
+  }
+  const hasFrameWidthField = cfg.frameWidthFieldName !== undefined;
+  const hasFixedFrameWidth = cfg.fixedFrameWidth !== undefined;
+  if (!hasFrameWidthField && !hasFixedFrameWidth && cfg.widthTolerancePx === undefined) return null;
+
+  let frameField = null;
+  if (hasFrameWidthField) {
+    if (typeof cfg.frameWidthFieldName !== 'string' || cfg.frameWidthFieldName.length === 0) {
+      throw new TypeError('updateTextSlot: frameWidthFieldName must be a non-empty string');
+    }
+    frameField = template.fieldMap.get(cfg.frameWidthFieldName);
+    if (!frameField) {
+      throw new Error(`updateTextSlot: unknown frameWidthFieldName '${cfg.frameWidthFieldName}' in template '${template.templateId}'`);
+    }
+    if (frameField.type !== 'f32') {
+      throw new TypeError(`updateTextSlot: frameWidthFieldName '${cfg.frameWidthFieldName}' must reference an f32 field, got '${frameField.type}'`);
+    }
+  }
+
+  let fixedFrameWidth = null;
+  if (hasFixedFrameWidth) {
+    if (cfg.fixedFrameWidth === true) {
+      fixedFrameWidth = true;
+    } else if (typeof cfg.fixedFrameWidth === 'number' && Number.isFinite(cfg.fixedFrameWidth) && cfg.fixedFrameWidth >= 0) {
+      fixedFrameWidth = Math.fround(cfg.fixedFrameWidth);
+    } else {
+      throw new RangeError(`updateTextSlot: fixedFrameWidth must be a non-negative finite number or true, got ${String(cfg.fixedFrameWidth)}`);
+    }
+  }
+
+  let widthTolerancePx = 0;
+  if (cfg.widthTolerancePx !== undefined) {
+    if (typeof cfg.widthTolerancePx !== 'number' || !Number.isFinite(cfg.widthTolerancePx) || cfg.widthTolerancePx < 0) {
+      throw new RangeError(`updateTextSlot: widthTolerancePx must be a non-negative finite number, got ${String(cfg.widthTolerancePx)}`);
+    }
+    widthTolerancePx = cfg.widthTolerancePx;
+  }
+
+  const expectedLineCount = cfg.fixedLineCount !== undefined ? cfg.fixedLineCount : 1;
+  if (!Number.isInteger(expectedLineCount) || expectedLineCount < 1) {
+    throw new RangeError(`updateTextSlot: fixedLineCount must be an integer >= 1, got ${String(expectedLineCount)}`);
+  }
+
+  // Field ownership is decided purely from static config/field offsets (never runtime numeric values):
+  // - frameWidthFieldName set: main field is the frame field iff it IS that field; otherwise main field holds natural text width.
+  // - numeric fixedFrameWidth (no frameWidthFieldName): admission cap only; main field always holds natural text width.
+  // - fixedFrameWidth === true (or widthTolerancePx only): main field holds the frame width and is never overwritten.
+  const mainIsFrameField = frameField
+    ? frameField.offset === slot.fieldOffset
+    : !(typeof fixedFrameWidth === 'number');
+
+  return {
+    frameField,
+    fixedFrameWidth,
+    widthTolerancePx,
+    expectedLineCount,
+    mainIsFrameField,
+  };
+}
+
+function countExplicitLines(text) {
+  let lines = 1;
+  for (let i = 0; i < text.length; i += 1) {
+    const code = text.charCodeAt(i);
+    if (code === 10) lines += 1;
+    else if (code === 13) {
+      lines += 1;
+      if (i + 1 < text.length && text.charCodeAt(i + 1) === 10) i += 1;
+    }
+  }
+  return lines;
+}
+
+function updateTextSlotInFixedFrame(runtime, handle, record, slot, text, measured, width, framePlan) {
+  const f32View = record.views.f32;
+  const u32View = record.views.u32;
+  const currentWidth = f32View[slot.fieldIndex];
+  const hasNumericFrameWidth = typeof framePlan.fixedFrameWidth === 'number';
+  const frameWidth = framePlan.frameField && !hasNumericFrameWidth
+    ? f32View[framePlan.frameField.index]
+    : (hasNumericFrameWidth ? framePlan.fixedFrameWidth : currentWidth);
+  const mainIsFrameField = framePlan.mainIsFrameField;
+  const maxWidth = frameWidth + framePlan.widthTolerancePx;
+
+  const reject = (reason, extra) => {
+    runtime.tierController.recordTier(handle, 2, FALLBACK_REASON_CODES.L1_ADMISSION_FAIL);
+    return {
+      tier: 2,
+      reason,
+      reasonCode: FALLBACK_REASON_CODES.L1_ADMISSION_FAIL,
+      changed: false,
+      ...extra,
+      pinnedL3: runtime.tierController.isPinned(handle),
+    };
+  };
+
+  if (!Number.isFinite(frameWidth) || frameWidth < 0) {
+    return reject('invalid-frame-width', { frameWidth, nextWidth: width });
+  }
+
+  if (countExplicitLines(text) > framePlan.expectedLineCount) {
+    return reject('line-count-changed', { frameWidth, maxWidth, currentWidth, nextWidth: width });
+  }
+  const measuredLineCount = measured && typeof measured === 'object' ? measured.lineCount : undefined;
+  if (measuredLineCount !== undefined) {
+    if (!Number.isInteger(measuredLineCount) || measuredLineCount < 1) {
+      return reject('line-count-invalid', {
+        frameWidth,
+        maxWidth,
+        currentWidth,
+        nextWidth: width,
+        lineCount: measuredLineCount,
+      });
+    }
+    if (measuredLineCount > framePlan.expectedLineCount) {
+      return reject('line-count-changed', { frameWidth, maxWidth, currentWidth, nextWidth: width });
+    }
+  }
+
+  if (width > maxWidth) {
+    return reject('width-exceeds-frame', {
+      frameWidth,
+      maxWidth,
+      currentWidth,
+      nextWidth: width,
+    });
+  }
+
+  const previousText = record.slotText[slot.index];
+  if (previousText === text) {
+    runtime.tierController.recordTier(handle, 1, 0);
+    return {
+      tier: 1,
+      reason: 'same-value',
+      reasonCode: 0,
+      changed: false,
+      width,
+      frameWidth,
+      contentId: u32View[slot.contentFieldIndex],
+      writes: 0,
+      dirtyRanges: record.dirty.snapshot().dirtyRanges,
+      pinnedL3: runtime.tierController.isPinned(handle),
+    };
+  }
+
+  let contentId = runtime.contentIntern.get(text);
+  if (contentId === undefined) {
+    contentId = runtime.nextContentId;
+    runtime.nextContentId += 1;
+    runtime.contentIntern.set(text, contentId);
+  }
+  if (contentId > 0xffffffff) {
+    throw new RangeError('updateTextSlot: content intern table exhausted u32 ids');
+  }
+
+  const ops = mainIsFrameField
+    ? [[SET_U32, slot.contentFieldOffset, contentId]]
+    : [
+      [SET_F32, slot.fieldOffset, width],
+      [SET_U32, slot.contentFieldOffset, contentId],
+    ];
+  const result = runtime.store.writeSlotOps(handle, ops);
+  record.slotText[slot.index] = text;
+  runtime.metrics.recordSlotWrite(result.writes);
+  runtime.tierController.recordTier(handle, 1, 0);
+  return {
+    tier: 1,
+    reason: 'ok',
+    reasonCode: 0,
+    changed: true,
+    width,
+    frameWidth,
+    contentId,
+    writes: result.writes,
+    dirtyRanges: result.dirtyRanges,
+    pinnedL3: runtime.tierController.isPinned(handle),
+  };
+}
+
 export function updateTextSlot(runtime, handle, slotName, text, options) {
   const { record, template, slot } = resolveSlot(runtime, handle, slotName, 'text');
   if (typeof text !== 'string') {
@@ -117,6 +336,11 @@ export function updateTextSlot(runtime, handle, slotName, text, options) {
       changed: false,
       pinnedL3: runtime.tierController.isPinned(handle),
     };
+  }
+
+  const framePlan = resolveTextSlotFramePlan(runtime, template, slot, opts);
+  if (framePlan) {
+    return updateTextSlotInFixedFrame(runtime, handle, record, slot, text, measured, width, framePlan);
   }
 
   const f32View = record.views.f32;
@@ -382,9 +606,26 @@ export function createRuntime(options = {}) {
   }
   let registry = options.registry;
   if (!registry) registry = createTemplateRegistry();
+  const localTextSlotFrameBySlot = new WeakMap();
   if (options.templates !== undefined) {
     if (!Array.isArray(options.templates)) throw new TypeError('createRuntime: options.templates must be an array of descriptors');
-    for (const descriptor of options.templates) registry.register(descriptor);
+    for (const descriptor of options.templates) {
+      const alreadyRegistered = descriptor && typeof descriptor === 'object' && typeof registry.has === 'function'
+        && registry.has(descriptor.templateId);
+      const registered = alreadyRegistered ? registry.get(descriptor.templateId) : registry.register(descriptor);
+      if (descriptor && Array.isArray(descriptor.slots) && registered && registered.slotMap) {
+        for (const rawSlot of descriptor.slots) {
+          if (!rawSlot || typeof rawSlot !== 'object' || typeof rawSlot.name !== 'string') continue;
+          const part = pickSlotFrameConfig(rawSlot);
+          if (!part) continue;
+          const normalizedSlot = registered.slotMap.get(rawSlot.name);
+          if (normalizedSlot) {
+            const prev = localTextSlotFrameBySlot.get(normalizedSlot);
+            localTextSlotFrameBySlot.set(normalizedSlot, prev ? { ...prev, ...part } : part);
+          }
+        }
+      }
+    }
   }
   if (typeof registry.get !== 'function' || typeof registry.register !== 'function') {
     throw new TypeError('createRuntime: options.registry must be a template registry');
@@ -409,6 +650,8 @@ export function createRuntime(options = {}) {
     clock,
     tierController,
     advanceProvider: options.advanceProvider || null,
+    textSlotFrame: { ...(pickTextSlotFrameConfig(options.textSlotFrame) || {}), ...(pickTextSlotFrameConfig(options) || {}) },
+    textSlotFrameBySlot: localTextSlotFrameBySlot,
     contentIntern: new Map(),
     nextContentId: 1,
     mounted: [],
