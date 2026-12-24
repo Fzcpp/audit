@@ -1,0 +1,86 @@
+{
+  "schemaVersion": "lk2-prebake-manifest-1",
+  "bakerVersion": "lk2-prebake-1",
+  "pass": true,
+  "totals": {
+    "gameCount": 4,
+    "templateCount": 45,
+    "nodeCount": 119,
+    "varint5SlotCount": 119,
+    "componentSlotCount": 68,
+    "lk2TemplatesBlobBytes": 39715,
+    "air1PackageCount": 5
+  },
+  "hashes": {
+    "schemaHash": 3303251327,
+    "schemaHashHex": "0xc4e39d7f",
+    "engineHash": 2083950373,
+    "engineHashHex": "0x7c368f25",
+    "fontProfileHash": 2109786765,
+    "fontProfileHashHex": "0x7dc0ca8d"
+  },
+  "wasm": {
+    "typoraRoot": "AUDIT_TYPORA_ROOT (read-only typora-wt-audit)",
+    "gamesRoot": "AUDIT_GAMES_ROOT (read-only games/*)",
+    "wasmRelativePath": "layout-kernel/dist/layout_kernel.wasm",
+    "wasmSha256": "28cc01e7387ea27a22fe581b456ca1b26e40621e09df467405ce40ef5841c526",
+    "wasmByteLength": 733959,
+    "m0aReportRelativePath": "audit/reports/m0a/m0a-results.json",
+    "m0aReportSchemaVersion": "m0a-static-1",
+    "m0aReportSha256Lf": "4c6826c74be1dad802fbb103591b97f563da55b96b9730d529f4e88326c040ab"
+  },
+  "binaries": [
+    {
+      "file": "bin/clash-royale.air1",
+      "byteLength": 20292,
+      "sha256": "680dccb876f5cc0692c48b09714117359730d63c1a0fa219bc3f6289d258d716",
+      "lk2FrameCount": 11,
+      "lk2SlotRowCount": 33,
+      "componentSlotCount": 28,
+      "nodeFlagsPlaceholderClear": true,
+      "pass": true
+    },
+    {
+      "file": "bin/boxhead.air1",
+      "byteLength": 27632,
+      "sha256": "ec01ea7d5b6d98c7328138daab0544c04ecc5ee9724601a8b20228aeaa9191f2",
+      "lk2FrameCount": 24,
+      "lk2SlotRowCount": 67,
+      "componentSlotCount": 24,
+      "nodeFlagsPlaceholderClear": true,
+      "pass": true
+    },
+    {
+      "file": "bin/brick-breaker.air1",
+      "byteLength": 9044,
+      "sha256": "49ec81bd114d2b8b59c811ee7d9bdd3e5f154464a72fd36cdd4898b796b70c45",
+      "lk2FrameCount": 8,
+      "lk2SlotRowCount": 14,
+      "componentSlotCount": 11,
+      "nodeFlagsPlaceholderClear": true,
+      "pass": true
+    },
+    {
+      "file": "bin/sheep-sheep.air1",
+      "byteLength": 2664,
+      "sha256": "f83123012ed9e9f8628aee9c37db76c78deb60cd2050a0830e4badf24ca38734",
+      "lk2FrameCount": 2,
+      "lk2SlotRowCount": 5,
+      "componentSlotCount": 5,
+      "nodeFlagsPlaceholderClear": true,
+      "pass": true
+    },
+    {
+      "file": "bin/all-games-lk2.air1",
+      "byteLength": 57592,
+      "sha256": "617565da092517614ee91826b38358bc610bace3e7f1195ea4783768cd7ae6ff",
+      "lk2FrameCount": 45,
+      "lk2SlotRowCount": 119,
+      "componentSlotCount": 68,
+      "nodeFlagsPlaceholderClear": true,
+      "pass": true
+    }
+  ],
+  "resultsJson": "lk2-prebake-results.json",
+  "reportMarkdown": "LK2-PREBAKE-REPORT.md"
+}
