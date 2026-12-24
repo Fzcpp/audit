@@ -18,7 +18,10 @@ const auditRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..
 const reportsDir = path.join(auditRoot, 'reports', 'm0b');
 const m0aResultsPath = path.join(auditRoot, 'reports', 'm0a', 'm0a-results.json');
 
-const m0aResults = JSON.parse(fs.readFileSync(m0aResultsPath, 'utf8'));
+const toLf = (text) => text.replace(/\r\n?/g, '\n');
+const readTextLf = (file) => toLf(fs.readFileSync(file, 'utf8'));
+
+const m0aResults = JSON.parse(readTextLf(m0aResultsPath));
 
 const REQUIRED_STEPS = {
   'clash-royale': [
@@ -63,7 +66,7 @@ const REQUIRED_STEPS = {
 function readReport(gameId) {
   const file = path.join(reportsDir, `runtime-${gameId}.json`);
   assert.ok(fs.existsSync(file), `missing generated report ${file}`);
-  return { file, report: JSON.parse(fs.readFileSync(file, 'utf8')) };
+  return { file, report: JSON.parse(readTextLf(file)) };
 }
 
 function assertAllNumbersFinite(value, at = '$', seen = { count: 0 }) {
@@ -81,7 +84,7 @@ function assertAllNumbersFinite(value, at = '$', seen = { count: 0 }) {
 for (const gameId of ['clash-royale', 'boxhead']) {
   test(`runtime-${gameId}.json 结构、槽位锁与复算一致性`, () => {
     const { file, report } = readReport(gameId);
-    const raw = fs.readFileSync(file, 'utf8');
+    const raw = readTextLf(file);
     assert.equal(report.schemaVersion, 'm0b-runtime-report/1');
     assert.equal(report.generatedAt, '2026-12-24');
     assert.equal(report.game, gameId);
@@ -231,7 +234,7 @@ for (const gameId of ['clash-royale', 'boxhead']) {
 test('reports/m0b/M0B-RUNTIME-REPORT.md 与 JSON 数字一致且不含计时达标声明', () => {
   const mdPath = path.join(reportsDir, 'M0B-RUNTIME-REPORT.md');
   assert.ok(fs.existsSync(mdPath), 'missing M0B-RUNTIME-REPORT.md');
-  const md = fs.readFileSync(mdPath, 'utf8');
+  const md = readTextLf(mdPath);
   assert.ok(md.includes('# M0b 运行时 DOM 采样与 M0a 模板覆盖复核报告'));
   assert.ok(md.includes('不是计时 benchmark'));
   assert.ok(md.includes('【估算】'));
