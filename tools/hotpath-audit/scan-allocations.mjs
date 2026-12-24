@@ -1384,7 +1384,7 @@ export function scanSource(source, options = {}) {
   }
 
   const resultFunctions = functions.map((fn) => {
-    const allocs = (byOwner.get(fn.index) || []).sort((a, b) => a.line - b.line || a.column - b.column || a.type.localeCompare(b.type));
+    const allocs = (byOwner.get(fn.index) || []).sort((a, b) => a.line - b.line || a.column - b.column || compareCodeUnits(a.type, b.type));
     const hot = hotPredicate(fn, relPath);
     const countsByType = {};
     let allocScore = 0;
@@ -1416,7 +1416,7 @@ export function scanSource(source, options = {}) {
     };
   });
 
-  resultFunctions.sort((a, b) => a.line - b.line || a.endLine - b.endLine || a.qualifiedName.localeCompare(b.qualifiedName));
+  resultFunctions.sort((a, b) => a.line - b.line || a.endLine - b.endLine || compareCodeUnits(a.qualifiedName, b.qualifiedName));
 
   const candidates = resultFunctions.filter((fn) => fn.isHotCandidate);
   const fileAllocScore = candidates.reduce((sum, fn) => sum + fn.allocScore, 0);
@@ -1434,6 +1434,10 @@ export function scanSource(source, options = {}) {
     countsByType,
     functions: resultFunctions,
   };
+}
+
+function compareCodeUnits(a, b) {
+  return a < b ? -1 : a > b ? 1 : 0;
 }
 
 function isObjectLiteralBrace(tokens, i) {
@@ -1466,7 +1470,7 @@ function walkMjsFiles(absDir) {
   } catch {
     return out;
   }
-  for (const entry of entries.sort((a, b) => a.name.localeCompare(b.name))) {
+  for (const entry of entries.sort((a, b) => compareCodeUnits(a.name, b.name))) {
     if (entry.name === 'node_modules' || entry.name.startsWith('.')) continue;
     const full = path.join(absDir, entry.name);
     if (entry.isDirectory()) out.push(...walkMjsFiles(full));
@@ -1477,7 +1481,7 @@ function walkMjsFiles(absDir) {
 
 export function collectTargetFiles(options = {}) {
   const auditRoot = path.resolve(options.auditRoot || AUDIT_ROOT);
-  const rawTargets = options.targets && options.targets.length ? options.targets : DEFAULT_TARGETS;
+  const rawTargets = options.targets !== undefined ? options.targets : DEFAULT_TARGETS;
   const targets = Array.isArray(rawTargets) ? rawTargets : [rawTargets];
   const extraFiles = options.files || [];
   const set = new Set();
@@ -1497,7 +1501,7 @@ export function collectTargetFiles(options = {}) {
     if (fs.existsSync(abs) && fs.statSync(abs).isFile() && abs.endsWith('.mjs') && !isTestFilePath(abs)) set.add(abs);
   }
 
-  const absList = Array.from(set).sort((a, b) => a.localeCompare(b));
+  const absList = Array.from(set).sort((a, b) => compareCodeUnits(a, b));
   return absList.map((abs) => ({
     absPath: abs,
     relPath: path.relative(auditRoot, abs).replace(/\\/g, '/'),
@@ -1517,7 +1521,7 @@ export function scanHotpathAllocations(options = {}) {
     const source = fs.readFileSync(absPath, 'utf8');
     fileResults.push(scanSource(source, { detailsForAllFunctions: false, ...options, relPath }));
   }
-  fileResults.sort((a, b) => a.path.localeCompare(b.path));
+  fileResults.sort((a, b) => compareCodeUnits(a.path, b.path));
 
   const allHotFunctions = [];
   const topOffendersAll = [];
@@ -1564,12 +1568,12 @@ export function scanHotpathAllocations(options = {}) {
     }
   }
 
-  const compareOffenders = (a, b) => b.weight - a.weight || a.path.localeCompare(b.path) || a.line - b.line || a.column - b.column || a.type.localeCompare(b.type);
+  const compareOffenders = (a, b) => b.weight - a.weight || compareCodeUnits(a.path, b.path) || a.line - b.line || a.column - b.column || compareCodeUnits(a.type, b.type);
   topOffendersAll.sort(compareOffenders);
 
   const topLimit = options.topLimit || 20;
-  allHotFunctions.sort((a, b) => b.allocScore - a.allocScore || a.path.localeCompare(b.path) || a.line - b.line);
-  const nonThrowFunctions = allHotFunctions.slice().sort((a, b) => b.nonThrowAllocScore - a.nonThrowAllocScore || a.path.localeCompare(b.path) || a.line - b.line);
+  allHotFunctions.sort((a, b) => b.allocScore - a.allocScore || compareCodeUnits(a.path, b.path) || a.line - b.line);
+  const nonThrowFunctions = allHotFunctions.slice().sort((a, b) => b.nonThrowAllocScore - a.nonThrowAllocScore || compareCodeUnits(a.path, b.path) || a.line - b.line);
   const nonThrowOffenders = topOffendersAll.filter((o) => !o.isThrowBranch);
 
   let totalAllocScore = 0;

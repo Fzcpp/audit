@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -21,7 +22,8 @@ import {
   runCpuLoopProbe,
   runKernelStepProbe,
   runKernelStepProbeV2,
-  KERNEL_PROBE_ASSET_PATHS,
+  resolveKernelProbeAssetPaths,
+  kernelProbeV2AssetsAvailable,
 } from '../../tools/bench-baseline/probe.mjs';
 import {
   PROTOCOL_POLICY,
@@ -33,6 +35,7 @@ import {
 } from '../../tools/bench-baseline/lock-lib.mjs';
 import {
   loadFrozenBaselineFields,
+  FROZEN_THROUGHPUT_BASELINE_405BC22,
   runProbeMethodSimulation,
   runSingleSpikeComparison,
   summarizeLegacyKernelRuns,
@@ -43,6 +46,41 @@ import { spawnSync } from 'node:child_process';
 const TEST_DIR = path.dirname(fileURLToPath(import.meta.url));
 const AUDIT_ROOT = path.resolve(TEST_DIR, '..', '..');
 const TOOLS_DIR = path.join(AUDIT_ROOT, 'tools', 'bench-baseline');
+
+const MINIMAL_PROBE_WASM_BYTES = Uint8Array.from([
+  0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00,
+  0x01, 0x0f, 0x03, 0x60, 0x01, 0x7f, 0x01, 0x7f, 0x60, 0x02, 0x7f, 0x7f, 0x00, 0x60, 0x00, 0x01, 0x7f,
+  0x03, 0x04, 0x03, 0x00, 0x01, 0x02,
+  0x05, 0x03, 0x01, 0x00, 0x01,
+  0x07, 0x2d, 0x04,
+  0x06, 0x6d, 0x65, 0x6d, 0x6f, 0x72, 0x79, 0x02, 0x00,
+  0x05, 0x61, 0x6c, 0x6c, 0x6f, 0x63, 0x00, 0x00,
+  0x0b, 0x6b, 0x65, 0x72, 0x6e, 0x65, 0x6c, 0x5f, 0x73, 0x74, 0x65, 0x70, 0x00, 0x01,
+  0x0a, 0x72, 0x65, 0x73, 0x75, 0x6c, 0x74, 0x5f, 0x70, 0x74, 0x72, 0x00, 0x02,
+  0x0a, 0x10, 0x03,
+  0x05, 0x00, 0x41, 0x80, 0x08, 0x0b,
+  0x02, 0x00, 0x0b,
+  0x05, 0x00, 0x41, 0x80, 0x01, 0x0b,
+]);
+
+function createSelfContainedProbeAssets(t) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'audit-m83-probe-assets-'));
+  t.after(() => { try { fs.rmSync(dir, { recursive: true, force: true }); } catch { /* ignore */ } });
+  const wasmDir = path.join(dir, 'wasm');
+  fs.mkdirSync(wasmDir, { recursive: true });
+  fs.writeFileSync(path.join(wasmDir, `wasm-${KERNEL_PROBE_V2_METHOD.wasmVersion}.wasm`), MINIMAL_PROBE_WASM_BYTES);
+
+  const frameInput = Buffer.from(new Uint8Array(64).fill(0)).toString('base64');
+  const framesPath = path.join(dir, 'captured-idle-frames.json');
+  fs.writeFileSync(framesPath, JSON.stringify({ frames: Array.from({ length: 38 }, () => ({ input: frameInput })) }), 'utf8');
+
+  const baselineJson = path.join(dir, 'throughput-baseline-405bc22.json');
+  fs.writeFileSync(baselineJson, JSON.stringify({ newBaseline: { ...FROZEN_THROUGHPUT_BASELINE_405BC22 } }), 'utf8');
+
+  const paths = { framesPath, wasmDir, baselineJson, wasmVersion: KERNEL_PROBE_V2_METHOD.wasmVersion };
+  assert.equal(kernelProbeV2AssetsAvailable(paths), true);
+  return { dir, paths, frameCount: 38 };
+}
 
 function makeWindowMetaFromProbes(preK, postK, extra = {}) {
   const withRatioValues = (p) => (p ? { ...p, ratioValues: Array.isArray(p.ratioValues) ? p.ratioValues : Object.values(p.ratios || {}) } : null);
@@ -154,7 +192,7 @@ test('runSegmentedPasses：K=9 奇数段 × 段内 median → 跨段 median，�
 });
 
 test('summarizeKernelSegments：偶发单段 4× 尖刺被 9 段中位数吸收且过 ±25% 门，持续 -30% 吞吐下降必判 windowValid=false', () => {
-  const baseline = loadFrozenBaselineFields();
+  const baseline = FROZEN_THROUGHPUT_BASELINE_405BC22;
   const baseSeg = { timer: baseline.timer9MedUs, elixir: baseline.elixir3MedUs, idle16: baseline.idle16TotalUs, deck: baseline.deckUs, battle: baseline.battleUs, passCount: 5 };
 
   const cleanSegs = Array.from({ length: 9 }, () => ({ ...baseSeg }));
@@ -207,9 +245,47 @@ test('runCpuLoopProbe / runKernelStepProbe 向后兼容字段与回退路径完�
   assert.equal(v2.thresholdPct, 25);
   assert.ok(v2.primaryMs > 0);
 
-  const fb = runKernelStepProbe({ label: 'unit-kernel-fallback', paths: { framesPath: '/nonexistent/frames.json', wasmDir: '/nonexistent', baselineJson: '/nonexistent/base.json' }, iterations: 30000 });
+  const missingDir = path.join(os.tmpdir(), `audit-m83-missing-assets-${process.pid}`);
+  const fb = runKernelStepProbe({
+    label: 'unit-kernel-fallback',
+    paths: {
+      framesPath: path.join(missingDir, 'frames.json'),
+      wasmDir: missingDir,
+      baselineJson: path.join(missingDir, 'base.json'),
+    },
+    iterations: 30000,
+  });
   assert.equal(fb.fallbackReason, 'kernel-probe-assets-unavailable');
   assert.ok(fb.primaryMs > 0);
+});
+
+test('probe asset resolution uses options / env and relative paths without machine-specific literals', () => {
+  const tmpRoot = path.join(os.tmpdir(), `audit-m83-resolve-${process.pid}`);
+  const viaOptions = resolveKernelProbeAssetPaths({
+    paths: { framesPath: path.join(tmpRoot, 'f.json'), wasmDir: tmpRoot, baselineJson: path.join(tmpRoot, 'b.json') },
+  });
+  assert.equal(viaOptions.framesPath, path.resolve(path.join(tmpRoot, 'f.json')));
+  assert.equal(viaOptions.wasmDir, path.resolve(tmpRoot));
+  assert.equal(viaOptions.baselineJson, path.resolve(path.join(tmpRoot, 'b.json')));
+
+  const envOnly = { AUDIT_KERNEL_PROBE_FRAMES_JSON: path.join(tmpRoot, 'env-f.json') };
+  const viaEnv = resolveKernelProbeAssetPaths({ env: envOnly });
+  assert.equal(viaEnv.framesPath, path.resolve(path.join(tmpRoot, 'env-f.json')));
+
+  const cleanEnvPaths = resolveKernelProbeAssetPaths({ env: {}, auditDir: path.join(os.tmpdir(), 'audit-standalone-nonexistent-parent', 'audit') });
+  for (const k of ['framesPath', 'wasmDir', 'baselineJson']) {
+    assert.ok(path.isAbsolute(cleanEnvPaths[k]));
+    assert.ok(!/^D:[/\\]Projects2027/i.test(cleanEnvPaths[k]));
+  }
+});
+
+test('frozen throughput baseline external asset（若外部产物存在则核对数值与内置冻结基线一致，独立 clone 缺失时 t.skip）', (t) => {
+  const resolved = resolveKernelProbeAssetPaths();
+  if (!fs.existsSync(resolved.baselineJson)) {
+    return t.skip('frozen throughput baseline asset not present in standalone checkout (throughput-baseline-405bc22.json is an external artifact)');
+  }
+  const fromFile = loadFrozenBaselineFields(resolved.baselineJson);
+  assert.deepEqual(fromFile, FROZEN_THROUGHPUT_BASELINE_405BC22);
 });
 
 test('离线对称确定性模拟（60 组，纯 Node 无 worker）：干净组低漂移、持续负载检出、1–3 段瞬时尖刺免疫', () => {
@@ -265,8 +341,16 @@ test('probe-method-sim CLI 解析：--seed 生效、未知参数与非法值抛�
   assert.throws(() => parseSimArgs(['node', 'x.mjs', '--seed', 'abc']), /有限数字/);
   assert.throws(() => parseSimArgs(['node', 'x.mjs', '--trials', '1']), />=2/);
 
+  const parsedBaseline = parseSimArgs(['node', 'probe-method-sim.mjs', '--baseline-json', 'custom-baseline.json', '--seed', '7']);
+  assert.equal(parsedBaseline.baselineJson, 'custom-baseline.json');
+  assert.equal(parsedBaseline.seed, 7);
+
   const scriptPath = path.join(TOOLS_DIR, 'probe-method-sim.mjs');
-  const okRun = spawnSync(process.execPath, [scriptPath, '--trials', '2', '--seed', '12345', '--real-spot-check', '0'], { encoding: 'utf8', timeout: 30000 });
+  const cleanEnv = { ...process.env };
+  delete cleanEnv.AUDIT_TYPORA_ROOT;
+  delete cleanEnv.AUDIT_GAMES_ROOT;
+  delete cleanEnv.AUDIT_KERNEL_PROBE_BASELINE_JSON;
+  const okRun = spawnSync(process.execPath, [scriptPath, '--trials', '2', '--seed', '12345', '--real-spot-check', '0'], { encoding: 'utf8', timeout: 30000, env: cleanEnv });
   assert.equal(okRun.status, 0, okRun.stderr);
   assert.ok(okRun.stdout.includes('seed=12345'));
 
@@ -275,39 +359,55 @@ test('probe-method-sim CLI 解析：--seed 生效、未知参数与非法值抛�
   assert.ok(String(badFlagRun.stderr).includes('未知参数'));
 });
 
-test('runKernelStepProbeV2 status 失败重试使用全新实例（不在污染实例上重放）', () => {
-  const created = [];
-  const timesFilled = [];
+test('runKernelStepProbeV2 status 失败重试使用全新实例（注入最小合法 wasm 走真实 LKO2 status 检查，不在污染实例上重放）', (t) => {
+  const fixture = createSelfContainedProbeAssets(t);
+  const instanceRecords = [];
   const res = runKernelStepProbeV2({
     label: 'unit-retry-fresh-instance',
-    createInstance: () => {
-      const tag = { id: created.length + 1 };
-      created.push(tag);
-      return tag;
-    },
-    runPassTimes: (apiObj, timesUs) => {
-      timesUs.fill(1000);
-      timesFilled.push(apiObj.id);
-      if (apiObj.id % 2 === 1) return false;
-      return true;
+    paths: fixture.paths,
+    createInstance: (mod) => {
+      assert.ok(mod instanceof WebAssembly.Module, 'createInstance receives a real compiled WebAssembly.Module');
+      const id = instanceRecords.length + 1;
+      const raw = new WebAssembly.Instance(mod, {}).exports;
+      const statusOnFailure = id % 2 === 1 ? 1 : 0;
+      let kernelStepCalls = 0;
+      const api = {
+        memory: raw.memory,
+        alloc: (n) => raw.alloc(n),
+        result_ptr: () => raw.result_ptr(),
+        kernel_step: (ptr, len) => {
+          kernelStepCalls += 1;
+          raw.kernel_step(ptr, len);
+          new Uint8Array(raw.memory.buffer, raw.result_ptr() + 6, 1)[0] = statusOnFailure;
+        },
+      };
+      instanceRecords.push({ id, api, kernelStepCallsRef: () => kernelStepCalls, statusWritten: statusOnFailure });
+      return api;
     },
   });
-  assert.ok(res.pass === true || typeof res.pass === 'boolean');
-  assert.ok(created.length >= 2);
-  for (let i = 0; i + 1 < created.length; i += 2) {
-    assert.equal(timesFilled[i], created[i].id, '第 1 次 attempt 必须用第 1 个实例');
-    assert.equal(timesFilled[i + 1], created[i + 1].id, '第 2 次 attempt 必须换用下一个全新实例');
-    assert.notEqual(created[i], created[i + 1]);
+
+  assert.equal(res.mode, `kernel_step-38frame-${KERNEL_PROBE_V2_METHOD.wasmVersion}-segmented-median-v2`);
+  assert.equal(typeof res.pass, 'boolean');
+  assert.ok(instanceRecords.length >= 2, `expected at least 2 instantiated instances, got ${instanceRecords.length}`);
+  assert.ok(instanceRecords.length % 2 === 0, 'every pass failed on odd instance and succeeded on the next fresh even instance');
+  for (let i = 0; i < instanceRecords.length; i += 2) {
+    const failed = instanceRecords[i];
+    const retried = instanceRecords[i + 1];
+    assert.notEqual(failed.api, retried.api, '第 2 次 attempt 必须换用全新实例对象');
+    assert.equal(failed.statusWritten, 1, '偶数序号实例（每个 pass 的第 1 次 attempt）写入 LKO2 status=1');
+    assert.equal(retried.statusWritten, 0, '紧随其后的全新实例写入 LKO2 status=0');
+    assert.equal(failed.kernelStepCallsRef(), fixture.frameCount, '失败实例跑完本 pass 全部帧后未被重复调用');
+    assert.equal(retried.kernelStepCallsRef(), fixture.frameCount, '重试实例独立完成本 pass 全部帧');
   }
-  assert.equal(timesFilled.length % 2, 0, '全部 pass 都应在第 2 次全新实例重试后成功');
 });
 
-test('runKernelStepProbeV2 连续两次 status 失败拒绝计入样本并抛错（真实资产路径存在时）', (t) => {
-  if (!KERNEL_PROBE_ASSET_PATHS || !fs.existsSync(KERNEL_PROBE_ASSET_PATHS.framesPath)) return t.skip('kernel 资产不可用，跳过');
+test('runKernelStepProbeV2 连续两次 status 失败拒绝计入样本并抛错（自包含 wasm 资产实跑）', (t) => {
+  const fixture = createSelfContainedProbeAssets(t);
   let calls = 0;
   const instances = new Set();
   assert.throws(() => runKernelStepProbeV2({
     label: 'unit-retry-always-fail',
+    paths: fixture.paths,
     createInstance: () => {
       const obj = { seq: ++calls };
       instances.add(obj);
@@ -317,6 +417,19 @@ test('runKernelStepProbeV2 连续两次 status 失败拒绝计入样本并抛错
   }), /LKO2 status != 0/);
   assert.equal(calls, 2, '单个 pass 最多尝试 2 次（原始实例 1 个 + 全新重试实例 1 个）即抛错，不无限重掷');
   assert.equal(instances.size, 2);
+});
+
+test('external frozen assets structure check（外部 38 帧/wasm/基线齐全时实读校验，独立 clone 缺失时 t.skip）', (t) => {
+  const resolved = resolveKernelProbeAssetPaths();
+  if (!kernelProbeV2AssetsAvailable(resolved)) {
+    return t.skip('frozen throughput baseline asset not present in standalone checkout (external captured frames / wasm-41fca03 / throughput-baseline-405bc22.json unavailable)');
+  }
+  assert.deepEqual(loadFrozenBaselineFields(resolved.baselineJson), FROZEN_THROUGHPUT_BASELINE_405BC22);
+  const captured = JSON.parse(fs.readFileSync(resolved.framesPath, 'utf8'));
+  assert.equal(captured.frames.length, 38);
+  assert.ok(Buffer.from(captured.frames[0].input, 'base64').length > 0);
+  const wasmBytes = fs.readFileSync(path.join(resolved.wasmDir, `wasm-${KERNEL_PROBE_V2_METHOD.wasmVersion}.wasm`));
+  assert.equal(WebAssembly.validate(wasmBytes), true);
 });
 
 test('M34 两次归档 outerMeta 只读取证：postWindow.maxDeviationPct 是相对冻结基线的偏离而非 post/pre 漂移', () => {

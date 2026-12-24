@@ -72,7 +72,7 @@ test('createTextMeasurementProvider accepts injected font ArrayBuffer + font-sha
   assert.ok(Math.abs(norm.textMetrics.width - tb.textMetrics.width) < 1e-6);
 });
 
-test('FontShaper system font (C:/Windows/Fonts/arial.ttf or candidates) real advances are non-uniform and L1 admission works', async (t) => {
+test('FontShaper system font (OS font directory or AUDIT_TEST_FONT candidates) real advances are non-uniform and L1 admission works', async (t) => {
   const sysFont = findSystemFontPath();
   if (!sysFont) {
     t.skip('system TTF/TTC font not found on this host (synthetic test covers core path without skip)');

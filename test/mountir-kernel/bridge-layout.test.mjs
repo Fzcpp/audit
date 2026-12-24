@@ -103,10 +103,10 @@ test('own-kernel-bridge maps block/flex/grid + text bundles (advances + fontMetr
   }
 });
 
-test('own kernel vs baseline LK2 (layout_kernel.wasm via AUDIT_TYPORA_ROOT): >=3 layout scenarios <=0.05px, non-skip on this machine', async (t) => {
+test('own kernel vs baseline LK2 (layout_kernel.wasm via AUDIT_TYPORA_ROOT): >=3 layout scenarios <=0.05px when optional oracle is present', async (t) => {
   const baselineWasm = findBaselineWasmPath();
   if (!baselineWasm) {
-    t.skip('baseline layout_kernel.wasm not found (set AUDIT_TYPORA_ROOT)');
+    t.skip('baseline LK2 wasm not present (optional oracle)');
     return;
   }
   assert.ok(baselineWasm.includes('layout_kernel.wasm'));

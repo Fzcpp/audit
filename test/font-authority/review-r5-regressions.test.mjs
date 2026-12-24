@@ -123,7 +123,7 @@ test('R5 P1-2: packer without explicit letterSpacing follows active letterSpacin
 });
 
 test('R5 note: measureSlotText preserves slot.fontMetricsRev so M26 detects metrics-rev-mismatch', async (t) => {
-  const fontBytes = HAS_ARIAL ? fs.readFileSync(ARIAL_PATH) : buildCustomTtf({ unitsPerEm: 1000, charAdvances: { A: 700, V: 700 } });
+  const fontBytes = HAS_ARIAL ? fs.readFileSync(ARIAL_PATH) : buildCustomTtf({ unitsPerEm: 1000, charAdvances: { A: 700, V: 700 }, kernUnits: { 'A,V': -80 } });
   const { rfa } = await loadFontAndRfa(fontBytes);
   const auth = createFontMetricsAuthority({ fontSizePx: 16 });
   assert.equal(auth.registerSnapshot(rfa, { fontSizePx: 16, fontKerning: 'normal' }).ok, true);

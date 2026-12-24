@@ -414,7 +414,7 @@ test('P2-1 shared kernelSession: counters counted once (no double wrap), each br
 test('P2-1 LK2 session cleanup: internal baseline sessions release all ownedTreeKeys (inUse=0) and external lk2 release helper leaves 0 owned keys', async (t) => {
   const baselinePath = findBaselineWasmPath();
   if (!baselinePath) {
-    t.skip('baseline LK2 wasm not found');
+    t.skip('baseline LK2 wasm not present (optional oracle)');
     return;
   }
   const bridge = await MountIRKernelBridge.create({

@@ -25,6 +25,14 @@ const BLOCK_SPECS_LOCAL = Object.freeze({
   quitToTitle: { clickSel: '#quit-battle-btn', targetSel: '#screen-title' },
 });
 
+function defaultChromeExecutable(env = process.env) {
+  if (env.CHROME) return env.CHROME;
+  if (process.platform === 'win32' && env.PROGRAMFILES) {
+    return path.join(env.PROGRAMFILES, 'Google', 'Chrome', 'Application', 'chrome.exe');
+  }
+  return '';
+}
+
 export function loadPlaywrightFromTypora(typoraRoot) {
   const req = createRequire(path.join(typoraRoot, 'package.json'));
   const resolved = req.resolve('playwright');
@@ -39,7 +47,7 @@ export function parseCli(argv) {
     buildOut: '',
     typoraRoot: '',
     gamesRoot: '',
-    chromePath: process.env.CHROME || 'C:/Program Files/Google/Chrome/Application/chrome.exe',
+    chromePath: defaultChromeExecutable(),
     token: '',
     lockPid: 0,
     chromeLockPath: '',
@@ -259,7 +267,7 @@ export async function runBenchmark(options) {
   try {
     browser = await chromium.launch({
       headless: true,
-      executablePath: options.chromePath || process.env.CHROME || 'C:/Program Files/Google/Chrome/Application/chrome.exe',
+      executablePath: options.chromePath || defaultChromeExecutable() || undefined,
       args: [
         `--m34-baseline-token=${options.token || 'smoke'}`,
         '--disable-background-timer-throttling',
@@ -271,7 +279,7 @@ export async function runBenchmark(options) {
       handleSIGHUP: false,
     });
     outResult.environment.chromeVersion = browser.version();
-    outResult.environment.chromeExecutable = options.chromePath || process.env.CHROME || 'C:/Program Files/Google/Chrome/Application/chrome.exe';
+    outResult.environment.chromeExecutable = options.chromePath || defaultChromeExecutable() || '';
     outResult.environment.host = {
       platform: process.platform,
       release: process.version,

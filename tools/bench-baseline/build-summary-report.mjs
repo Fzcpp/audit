@@ -186,7 +186,7 @@ export function renderCombinedMarkdown(combined) {
   lines.push('');
   lines.push('- **最终判定**：**无效窗仅参考（`windowValid=false`）**。两次正式持锁窗（`formal-attempt-1`、`formal-attempt-2`）`windowValid` 均为 `false`；按任务约定连续两次 `windowValid=false` 后**停止重跑、未放宽任何 docs/06 §4.3 硬门**，下列所有性能数字**仅作非正式达标窗参考值，不作为 M0b 硬门通过证据**。');
   lines.push(`- **锁定基线**：typora \`${combined.commit}\`（\`c8b2f04\`，含 #254 backdrop 边缘修复）；游戏 \`clash-royale\` commit \`e75e363eb4ff01a8574707dbf6c0f57016a02f76\`。`);
-  lines.push('- **环境与视口**：`390×844`、DPR=`1`、headless Chrome 159（`C:/Program Files/Google/Chrome/Application/chrome.exe`），WebGL renderer `ANGLE (AMD, AMD Radeon(TM) Graphics (0x00001638) Direct3D11)`；AMD Ryzen 7 5800H（16 逻辑核），Windows 电源计划为「平衡」（`381b4222-f694-41f0-9685-ff5bb260df2e`，基准频率 3201MHz），Node `v24.15.0`。');
+  lines.push('- **环境与视口**：`390×844`、DPR=`1`、headless Chrome 159（Windows 默认 Chrome 安装路径下的 `chrome.exe`，具体路径见运行环境配置），WebGL renderer `ANGLE (AMD, AMD Radeon(TM) Graphics (0x00001638) Direct3D11)`；AMD Ryzen 7 5800H（16 逻辑核），Windows 电源计划为「平衡」（基准频率 3201MHz），Node `v24.15.0`。');
   lines.push('- **种子与触发**：seed `1592594996`（`audit/docs/06` §2.1 默认 seed，LCG 1664525/1013904223）；真实鼠标 `page.mouse.click` 点击目标按钮中心坐标。');
   lines.push(`- **生成时间**：${combined.generatedAt}。`);
   lines.push('');

@@ -44,6 +44,14 @@ export const PROTOCOL_POLICY = Object.freeze({
   minSampleCounts: Object.freeze({ 'cold-deck': 8, 'cold-battle': 8, 'steady-deck': 16, 'steady-battle': 16 }),
 });
 
+function defaultChromeExecutable(env = process.env) {
+  if (env.CHROME) return env.CHROME;
+  if (process.platform === 'win32' && env.PROGRAMFILES) {
+    return path.join(env.PROGRAMFILES, 'Google', 'Chrome', 'Application', 'chrome.exe');
+  }
+  return '';
+}
+
 export function parseWrapperArgs(argv) {
   const out = {
     runTag: 'attempt-1',
@@ -52,7 +60,7 @@ export function parseWrapperArgs(argv) {
     outerMetaOut: '',
     typoraRoot: '',
     gamesRoot: '',
-    chromePath: process.env.CHROME || 'C:/Program Files/Google/Chrome/Application/chrome.exe',
+    chromePath: defaultChromeExecutable(),
     drainTimeoutSec: 1200,
     coldPairs: 8,
     steadyPairs: 8,
@@ -378,7 +386,6 @@ export async function runWrapper(options) {
         '--json-out', runnerJsonOut,
         '--typora-root', typoraRoot,
         '--games-root', gamesRoot,
-        '--chrome', cli.chromePath,
         '--token', token,
         '--lock-pid', String(wrapperPid),
         '--chrome-lock-path', chromeLockPath,
@@ -388,13 +395,17 @@ export async function runWrapper(options) {
         '--trace-pairs', String(cli.tracePairs),
         '--seed', String(cli.seed),
       ];
+      if (cli.chromePath) runnerArgs.push('--chrome', cli.chromePath);
       if (cli.skipTraceDiagnostic) runnerArgs.push('--skip-trace-diagnostic');
       if (buildInfo && fs.existsSync(buildManifestPath)) {
         runnerArgs.push('--reuse-build', '--expected-build-json', buildManifestPath);
       }
       process.stdout.write(`[wrapper] 启动持锁 runner（pid/token 受外层监控）\n`);
+      const childEnv = { ...process.env };
+      if (cli.chromePath) childEnv.CHROME = cli.chromePath;
+      else delete childEnv.CHROME;
       const childRes = await runNodeChild(runnerArgs, {
-        env: { ...process.env, CHROME: cli.chromePath },
+        env: childEnv,
         logFile: runnerLogFile,
       });
       outerMeta.scriptExitCode = childRes.exitCode;

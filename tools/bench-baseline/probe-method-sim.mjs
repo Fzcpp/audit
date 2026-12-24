@@ -11,7 +11,7 @@ import {
   runSegmentedPasses,
 } from './probe-sampling.mjs';
 import {
-  KERNEL_PROBE_ASSET_PATHS,
+  resolveKernelProbeAssetPaths,
   summarizeKernelSegments,
   runCpuLoopProbe,
 } from './probe.mjs';
@@ -42,17 +42,65 @@ export const SIM_FROZEN_DEFAULTS = Object.freeze({
   realCpuSpotCheckPairs: 6,
 });
 
-export function loadFrozenBaselineFields(baselineJsonPath = KERNEL_PROBE_ASSET_PATHS.baselineJson) {
-  const raw = JSON.parse(fs.readFileSync(baselineJsonPath, 'utf8'));
-  const b = raw.newBaseline;
-  return {
-    timer9MedUs: b.timer9MedUs,
-    elixir3MedUs: b.elixir3MedUs,
-    idle16TotalUs: b.idle16TotalUs,
-    deckUs: b.deckUs,
-    battleUs: b.battleUs,
-    aggregate18Us: b.aggregate18Us,
-  };
+export const FROZEN_THROUGHPUT_BASELINE_405BC22 = Object.freeze({
+  timer9MedUs: 4152.7,
+  elixir3MedUs: 1905.7,
+  idle16TotalUs: 7620.7,
+  deckUs: 6220.1,
+  battleUs: 1883.7,
+  aggregate18Us: 15733.5,
+});
+
+const BASELINE_FIELD_KEYS = Object.freeze(['timer9MedUs', 'elixir3MedUs', 'idle16TotalUs', 'deckUs', 'battleUs', 'aggregate18Us']);
+const SIM_DIR = path.dirname(fileURLToPath(import.meta.url));
+const SIM_AUDIT_ROOT = path.resolve(SIM_DIR, '..', '..');
+
+function pickBaselineFields(obj, label) {
+  if (!obj || typeof obj !== 'object') throw new Error(`Invalid frozen baseline object (${label}): expected object`);
+  const out = {};
+  for (const k of BASELINE_FIELD_KEYS) {
+    const v = Number(obj[k]);
+    if (!Number.isFinite(v) || v <= 0) throw new Error(`Invalid frozen baseline field ${k} in ${label}: ${obj[k]}`);
+    out[k] = v;
+  }
+  return out;
+}
+
+function loadBaselineFieldsFromJson(raw, label) {
+  if (raw && raw.newBaseline) return pickBaselineFields(raw.newBaseline, `${label}.newBaseline`);
+  if (raw && raw.baseline && raw.baseline.timer9MedUs !== undefined) return pickBaselineFields(raw.baseline, `${label}.baseline`);
+  return pickBaselineFields(raw, label);
+}
+
+export function loadFrozenBaselineFields(baselineJsonPath, options = {}) {
+  if (baselineJsonPath && typeof baselineJsonPath === 'object') {
+    return loadBaselineFieldsFromJson(baselineJsonPath, 'inline-baseline');
+  }
+  const explicitPath = baselineJsonPath || options.baselineJson || '';
+  if (explicitPath) {
+    const abs = path.resolve(String(explicitPath));
+    if (!fs.existsSync(abs)) throw new Error(`Frozen throughput baseline JSON not found: ${abs}`);
+    return loadBaselineFieldsFromJson(JSON.parse(fs.readFileSync(abs, 'utf8')), abs);
+  }
+
+  const resolvedPaths = resolveKernelProbeAssetPaths({
+    env: options.env || process.env,
+    auditDir: options.auditDir || SIM_AUDIT_ROOT,
+  });
+  if (resolvedPaths.baselineJson && fs.existsSync(resolvedPaths.baselineJson)) {
+    return loadBaselineFieldsFromJson(JSON.parse(fs.readFileSync(resolvedPaths.baselineJson, 'utf8')), resolvedPaths.baselineJson);
+  }
+
+  const archivedOuterMeta = path.join(options.auditDir || SIM_AUDIT_ROOT, 'reports', 'baseline', 'outerMeta-attempt-1.json');
+  if (fs.existsSync(archivedOuterMeta)) {
+    try {
+      const archived = JSON.parse(fs.readFileSync(archivedOuterMeta, 'utf8'));
+      const fields = archived?.probes?.preWindow?.baseline;
+      return pickBaselineFields(fields, 'reports/baseline/outerMeta-attempt-1.json');
+    } catch {
+    }
+  }
+  return { ...FROZEN_THROUGHPUT_BASELINE_405BC22 };
 }
 
 function makeRng(seed) {
@@ -410,7 +458,7 @@ export function evaluateScenario({ trials, seed, baseline, config }) {
   };
 }
 
-export function runSingleSpikeComparison({ trials = 120, seed = 1592594996, baseline = loadFrozenBaselineFields(), spikeSlowdownMultiplier = 4, spikeSegmentCount = 1 } = {}) {
+export function runSingleSpikeComparison({ trials = 120, seed = 1592594996, baseline = FROZEN_THROUGHPUT_BASELINE_405BC22, spikeSlowdownMultiplier = 4, spikeSegmentCount = 1 } = {}) {
   const spec = KERNEL_PROBE_V2_METHOD;
   const segSpan = spec.passesPerSegment;
   const totalPasses = spec.segmentCount * segSpan;
@@ -524,7 +572,7 @@ export function runProbeMethodSimulation(options = {}) {
   const tStart = Date.now();
   const trials = Math.max(2, Math.trunc(options.trials ?? SIM_FROZEN_DEFAULTS.trials));
   const seed = Math.trunc(options.seed ?? SIM_FROZEN_DEFAULTS.seed);
-  const baseline = options.baseline || loadFrozenBaselineFields();
+  const baseline = options.baseline || (options.baselineJson ? loadFrozenBaselineFields(options.baselineJson) : FROZEN_THROUGHPUT_BASELINE_405BC22);
   const realCpuSpotCheckPairs = Math.max(0, Math.trunc(options.realCpuSpotCheckPairs ?? SIM_FROZEN_DEFAULTS.realCpuSpotCheckPairs));
 
   const cleanSteady = evaluateScenario({ trials, seed: seed + 101, baseline, config: {} });
@@ -752,6 +800,7 @@ export function parseArgs(argv) {
     trials: SIM_FROZEN_DEFAULTS.trials,
     seed: SIM_FROZEN_DEFAULTS.seed,
     jsonOut: '',
+    baselineJson: '',
     realCpuSpotCheckPairs: SIM_FROZEN_DEFAULTS.realCpuSpotCheckPairs,
   };
   const needValue = (i, flag) => {
@@ -777,6 +826,9 @@ export function parseArgs(argv) {
     } else if (a === '--json-out') {
       out.jsonOut = String(needValue(i, a));
       i += 1;
+    } else if (a === '--baseline-json') {
+      out.baselineJson = String(needValue(i, a));
+      i += 1;
     } else if (a === '--real-spot-check') {
       const raw = needValue(i, a);
       i += 1;
@@ -784,7 +836,7 @@ export function parseArgs(argv) {
       if (!Number.isFinite(v) || v < 0) throw new Error(`--real-spot-check 必须是 >=0 的数字，收到 ${raw}`);
       out.realCpuSpotCheckPairs = Math.trunc(v);
     } else {
-      throw new Error(`未知参数: ${a}（支持 --trials, --seed, --json-out, --real-spot-check）`);
+      throw new Error(`未知参数: ${a}（支持 --trials, --seed, --json-out, --baseline-json, --real-spot-check）`);
     }
   }
   return out;
@@ -793,7 +845,12 @@ export function parseArgs(argv) {
 export function main(argv = process.argv) {
   try {
     const cli = parseArgs(argv);
-    const res = runProbeMethodSimulation({ trials: cli.trials, seed: cli.seed, realCpuSpotCheckPairs: cli.realCpuSpotCheckPairs });
+    const res = runProbeMethodSimulation({
+      trials: cli.trials,
+      seed: cli.seed,
+      realCpuSpotCheckPairs: cli.realCpuSpotCheckPairs,
+      baselineJson: cli.baselineJson,
+    });
     if (cli.jsonOut) {
       fs.mkdirSync(path.dirname(cli.jsonOut), { recursive: true });
       fs.writeFileSync(cli.jsonOut, JSON.stringify(res, null, 2) + '\n', 'utf8');

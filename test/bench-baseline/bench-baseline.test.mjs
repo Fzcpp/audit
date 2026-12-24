@@ -244,12 +244,12 @@ test('锁与槽命名规则、所有权判定与 rename 释放（仅用临时目
   assert.equal(isActiveSlotName('slot-audit-m34-1234-abc.lock'), true);
   assert.equal(countActiveSlotsFromNames(names), 2);
 
-  const relSlot = path.basename(releasedSlotPath('/x', 'slot-audit-m34-1234-abc.lock', 1798100000000));
+  const relSlot = path.basename(releasedSlotPath(path.join(os.tmpdir(), 'x'), 'slot-audit-m34-1234-abc.lock', 1798100000000));
   assert.ok(relSlot.includes('released'));
   assert.equal(isActiveSlotName(relSlot), false);
   assert.equal(isReleasedLockFileName(relSlot, 'slot-audit-m34-1234-abc.lock'), true);
 
-  const relChrome = path.basename(releasedChromeLockPath('D:/x/.team/chrome.lock', 1798100000123));
+  const relChrome = path.basename(releasedChromeLockPath(path.join(os.tmpdir(), 'x', '.team', 'chrome.lock'), 1798100000123));
   assert.equal(relChrome, 'chrome.lock.released-1798100000123');
   assert.equal(isReleasedLockFileName(relChrome, 'chrome.lock'), true);
 

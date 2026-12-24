@@ -266,7 +266,7 @@ export function buildMarkdownReport(report) {
   } else {
     lines.push('### 2.1 测量方法与 GC/噪声口径');
     lines.push('');
-    lines.push(`- 环境：Node \`${m.environment.nodeVersion}\`，平台 \`${m.environment.platform}/${m.environment.arch}\`，CPU \`${escapeMd(m.environment.cpuModel)}\`（${m.environment.cpuCount} 逻辑核），子进程 \`--expose-gc\`（可用：${m.environment.exposeGc}），固定 semi-space \`--max-semi-space-size=${m.environment.semiSpaceSizeMb} --min-semi-space-size=${m.environment.semiSpaceSizeMb}\`。【代码实证（运行环境）】`);
+    lines.push(`- 环境：Node \`${m.environment.nodeVersion}\`，平台 \`${m.environment.platform}/${m.environment.arch}\`，CPU \`${escapeMd(m.environment.cpuModel)}\`（${m.environment.cpuCount} 逻辑核），子进程 \`--expose-gc\`（可用：${m.environment.exposeGc}），固定 semi-space \`--max-semi-space-size=${m.environment.semiSpaceSizeMb} --min-semi-space-size=${m.environment.semiSpaceSizeMb}\`，老生代上限 \`--max-old-space-size=${m.environment.maxOldSpaceSizeMb ?? 1024}\`。【代码实证（运行环境）】`);
     lines.push(`- **堆增长通道（\`heapBytesPerOp\`）**：${m.methodology.heapChannel}【代码实证（工具方法）】`);
     lines.push(`- **计时通道（\`ns/op\`）**：${m.methodology.timingChannel}【代码实证（工具方法）】`);
     lines.push(`- **\`JSON.stringify\` 计数钩子**：${m.methodology.jsonStringifyChannel}【代码实证（工具方法）】`);
@@ -289,7 +289,7 @@ export function buildMarkdownReport(report) {
     lines.push('');
     lines.push('如何阅读上表的关键点【代码实证 + 推断】：');
     lines.push('');
-    lines.push('- `heapBytesPerOp` 是「批前后 `heapUsed` 净差 ÷ 批次数」：当一批内部分死亡对象刚好在批内被 Scavenge 清掉时，净差会低于真实分配速率。我们固定了 128MB semi-space 使绝大多数批次堆增长阶段 GC 停顿为 0（详见 JSON 中 `heapPhaseInBatchGcMsSamples`），所以像 `penRun`（~3.6KB/op）、`measureSlotText`（~4.1KB/op）、`coalesceWrites`（~2.2KB/op）这类每次稳定分配 KB 级临时对象的函数，堆差口径非常锐利；而接近 0 的对象（如 `readVarint5` ~0.6 B/op）基本说明内联/逃逸分析消除了大部分临时分配。');
+    lines.push(`- \`heapBytesPerOp\` 是「批前后 \`heapUsed\` 净差 ÷ 批次数」：当一批内部分死亡对象刚好在批内被 Scavenge 清掉时，净差会低于真实分配速率（因此堆差口径是分配量下限，与 \`nsPerOp\` 和源码静态分配节点交叉验证）。worker 使用 ${m.environment.semiSpaceSizeMb}MB 小 nursery 与有界老生代上限控制 GC 行为，详见 JSON 中 \`heapPhaseInBatchGcMsSamples\`。`);
     lines.push('- 自设参考预算 0.05ms（50,000ns/op）在本次 Node 环境没有被任何一个基准触及（最慢项也在几千 ns/op 量级），但 **`penRun`/`measureSlotText` 每次 3.6–4.1KB 的堆分配在浏览器 60fps 高频 HUD 更新下意味着每帧每槽数千字节垃圾、秒级数十 MB GC 压力**，与「帧内 0 GC 压力」目标直接冲突。具体浏览器 L1 槽 ≤0.05ms 是否达标仍需在浏览器正式窗按 `docs/06` §7 `m1-hud-l1-slot-burst` 验收【未证实待验】。');
     lines.push('');
 
@@ -358,19 +358,23 @@ export async function runFullAudit(options = {}) {
 
   const scan = scanHotpathAllocations({
     auditRoot,
-    targets: options.targets || DEFAULT_TARGETS,
+    targets: options.targets !== undefined ? options.targets : DEFAULT_TARGETS,
     files: options.files,
     entries: options.entries,
     topLimit,
   });
 
   let benchmarks = null;
-  if (!options.skipMeasure) {
+  if (options.benchmarks !== undefined && options.benchmarks !== null) {
+    benchmarks = options.benchmarks;
+  } else if (!options.skipMeasure) {
     benchmarks = await runBenchmarkSuite({
       auditRoot,
       iterations: options.iterations,
       warmupBatches: options.warmupBatches,
       batches: options.batches,
+      semiSpaceSizeMb: options.semiSpaceSizeMb,
+      maxOldSpaceSizeMb: options.maxOldSpaceSizeMb,
     });
   }
 
@@ -438,7 +442,7 @@ function parseCliArgs(argv) {
 if (path.resolve(process.argv[1] || '') === path.resolve(fileURLToPath(import.meta.url))) {
   const opts = parseCliArgs(process.argv.slice(2));
   if (opts.help) {
-    process.stdout.write('Usage: node tools/hotpath-audit/run-audit.mjs [--out <dir>] [--skip-measure] [--entry name] [--iterations 20000]\n');
+    process.stdout.write('Usage: node tools/hotpath-audit/run-audit.mjs [--out <dir>] [--skip-measure] [--targets dirOrFile1,dirOrFile2] [--entry name] [--iterations 20000]\n');
   } else {
     const { report, outDir } = await runFullAudit({
       outDir: opts.outDir,

@@ -13,7 +13,8 @@ export const DEFAULT_MEASURE_OPTIONS = Object.freeze({
   iterations: 20000,
   warmupBatches: 5,
   batches: 15,
-  semiSpaceSizeMb: 128,
+  semiSpaceSizeMb: 16,
+  maxOldSpaceSizeMb: 1024,
 });
 
 export const RESULT_MARKER = '__HOTPATH_BENCH_RESULT__';
@@ -429,7 +430,7 @@ export async function measureHotpath(target, options = {}) {
 }
 
 function yieldToMacrotask() {
-  return new Promise((resolve) => setTimeout(resolve, 0));
+  return new Promise((resolve) => setImmediate(resolve));
 }
 
 function sumGcOverlapMs(gcLog, t0, t1) {
@@ -490,6 +491,8 @@ export function buildSupplementaryProbes(auditRoot = AUDIT_ROOT) {
 
 export async function runWorkerSuite(options = {}) {
   const auditRoot = path.resolve(options.auditRoot || AUDIT_ROOT);
+  const semiSpaceMb = Number(options.semiSpaceSizeMb ?? DEFAULT_MEASURE_OPTIONS.semiSpaceSizeMb);
+  const maxOldSpaceMb = Number(options.maxOldSpaceSizeMb ?? DEFAULT_MEASURE_OPTIONS.maxOldSpaceSizeMb);
   const list = options.benchmarks || buildDefaultBenchmarks(auditRoot);
   const runOne = async (bench) => {
     const prepared = await bench.setup();
@@ -530,13 +533,14 @@ export async function runWorkerSuite(options = {}) {
       cpuCount: os.cpus().length,
       execArgv: process.execArgv.slice(),
       exposeGc: typeof globalThis.gc === 'function',
-      semiSpaceSizeMb: options.semiSpaceSizeMb ?? DEFAULT_MEASURE_OPTIONS.semiSpaceSizeMb,
+      semiSpaceSizeMb: semiSpaceMb,
+      maxOldSpaceSizeMb: maxOldSpaceMb,
       loadavg: options.includeLoadavg ? os.loadavg() : undefined,
     },
     supplementaryProbes,
     methodology: {
-      heapChannel: '每批开始前执行 global.gc()（辅配 minor+major 清理降低 nursery 死对象残留）；B=20000 次迭代/批，预热 5 批，正式 15 批；heapBytesPerOp = (批后 heapUsed - 批前 heapUsed) / B（即单次操作均摊堆增长字节数），取 15 批中位数与 p95（线性插值）；另附 heapBytesPerKiloOps = heapBytesPerOp × 1000（对应「每千次操作堆增长字节数」口径，避免名称歧义）。worker 固定 --max-semi-space-size=128 --min-semi-space-size=128 以减少 20k 批次中途触发 Scavenge 的概率。',
-      timingChannel: 'performance.now() 对整批 B=20000 次同步调用计时后摊薄为 ns/op，避免单次调用 <0.1ms 被量化噪声吞掉。批间不做 global.gc()（避免清空 V8 优化代码/内联缓存导致重新 JIT 开销计入计时）；先跑 5 个预热批，再做最多 120 批稳定性收敛批（连续 3 批均值变化 <12% 即停），随后取 15 个正式批的中位数与 p95。nsPerOpExcludingGc 为从 performance.now 差值中扣除批内 PerformanceObserver GC 区间重叠时长后的参考值。',
+      heapChannel: `每批开始前执行 global.gc()（辅配 minor+major 清理降低 nursery 死对象残留）；B=20000 次迭代/批，预热 5 批，正式 15 批；heapBytesPerOp = (批后 heapUsed - 批前 heapUsed) / B（即单次操作均摊堆净增长字节数，批内若发生 Scavenge 回收短命对象会降低该净差），取 15 批中位数与 p95（线性插值）；另附 heapBytesPerKiloOps = heapBytesPerOp × 1000（对应「每千次操作堆增长字节数」口径，避免名称歧义）。worker 默认使用 --max-semi-space-size=${semiSpaceMb} --min-semi-space-size=${semiSpaceMb} 与 --max-old-space-size=${maxOldSpaceMb}（小 nursery + 有界老生代上限，避免 128MB 半空间下老生代膨胀触发 OOM）。`,
+      timingChannel: 'performance.now() 对整批 B=20000 次同步调用计时后摊薄为 ns/op，避免单次调用 <0.1ms 被量化噪声吞掉。批间不做 global.gc()（避免清空 V8 优化代码/内联缓存导致重新 JIT 开销计入计时），批间用 setImmediate 让出 macrotask 以便事件循环与 GC 回调在自然检查点执行且避免 setTimeout(0) 定时器钳制噪声；先跑 5 个预热批，再做最多 120 批稳定性收敛批（连续 3 批均值变化 <12% 即停），随后取 15 个正式批的中位数与 p95。nsPerOpExcludingGc 为从 performance.now 差值中扣除批内 PerformanceObserver GC 区间重叠时长后的参考值。',
       noiseAndValidityCaveat: '这是测量方法口径而非正式硬门：Node/V8 进程内 wall-clock 计时受 GC（Scavenge/Mark-Compact）、OS 调度与宿主机负载影响；非 Chrome 浏览器帧路径、非持 chrome.lock 独占计时窗。阈值（如自设预算 0.05ms = 50,000ns/op）仅为本工具自设参考预算，绝不冒充 docs/06 的 M1 硬门。',
       jsonStringifyChannel: 'JSON.stringify 计数在独立观测通道进行（不污染主计时通道）：临时把 globalThis.JSON.stringify 换成固定 3 参转发包装函数累加调用次数，跑 15 批 × B 次 op 后立即恢复原引用并校验 jsonHookRestored=true。包装函数不用 rest 参数以避免每次新建 args 数组。',
       percentileMethod: 'sorted[lo] + (sorted[hi] - sorted[lo]) * frac，位置 pos = (n - 1) * p。',
@@ -550,16 +554,27 @@ export async function runWorkerSuite(options = {}) {
   };
 }
 
+function buildChildExecFlags(options = {}) {
+  const semiMb = Number(options.semiSpaceSizeMb ?? DEFAULT_MEASURE_OPTIONS.semiSpaceSizeMb);
+  const oldMb = Number(options.maxOldSpaceSizeMb ?? DEFAULT_MEASURE_OPTIONS.maxOldSpaceSizeMb);
+  const flags = [
+    '--expose-gc',
+    `--max-semi-space-size=${semiMb}`,
+    `--min-semi-space-size=${semiMb}`,
+  ];
+  if (Number.isFinite(oldMb) && oldMb > 0) flags.push(`--max-old-space-size=${oldMb}`);
+  return flags;
+}
+
 export function runBenchmarkSuite(options = {}) {
   const needGc = typeof globalThis.gc !== 'function' || options.forceChildProcess !== false;
   if (options.runInProcess || (!needGc && process.argv.includes('--worker'))) {
     return runWorkerSuite(options);
   }
   const scriptPath = options.selfPath || SELF_PATH;
+  const execFlags = buildChildExecFlags(options);
   const childArgs = [
-    '--expose-gc',
-    `--max-semi-space-size=${options.semiSpaceSizeMb || DEFAULT_MEASURE_OPTIONS.semiSpaceSizeMb}`,
-    `--min-semi-space-size=${options.semiSpaceSizeMb || DEFAULT_MEASURE_OPTIONS.semiSpaceSizeMb}`,
+    ...execFlags,
     scriptPath,
     '--worker',
   ];
@@ -582,9 +597,14 @@ export function runBenchmarkSuite(options = {}) {
   const markerIdx = (proc.stdout || '').lastIndexOf(RESULT_MARKER);
   const jsonText = markerIdx !== -1 ? proc.stdout.slice(markerIdx + RESULT_MARKER.length).trim() : (proc.stdout || '').trim();
   const parsed = JSON.parse(jsonText);
+  const relScript = path.relative(AUDIT_ROOT, path.resolve(scriptPath)).replace(/\\/g, '/');
+  const displayArgs = [...execFlags, relScript, '--worker'];
+  if (options.iterations) displayArgs.push('--iterations', String(options.iterations));
+  if (options.warmupBatches !== undefined) displayArgs.push('--warmup-batches', String(options.warmupBatches));
+  if (options.batches) displayArgs.push('--batches', String(options.batches));
   parsed.outerSpawn = {
     usedChildProcess: true,
-    childArgs: childArgs.map((a, idx) => (idx === 3 ? scriptPath : a)),
+    childArgs: displayArgs,
   };
   return Promise.resolve(parsed);
 }
@@ -665,16 +685,14 @@ async function runInProcessWithGc(opts, custom) {
     import { pathToFileURL } from 'node:url';
     const m = await import(${JSON.stringify(pathToFileURL(SELF_PATH).href)});
     const custom = (await import(pathToFileURL(${JSON.stringify(opts.benchmarksJsonFile)}).href)).default;
-    const r = await m.runWorkerSuite({ iterations: ${opts.iterations || 20000}, batches: ${opts.batches || 15}, warmupBatches: ${opts.warmupBatches ?? 5}, benchmarks: custom });
+    const r = await m.runWorkerSuite({ iterations: ${opts.iterations || 20000}, batches: ${opts.batches || 15}, warmupBatches: ${opts.warmupBatches ?? 5}, semiSpaceSizeMb: ${opts.semiSpaceSizeMb ?? DEFAULT_MEASURE_OPTIONS.semiSpaceSizeMb}, maxOldSpaceSizeMb: ${opts.maxOldSpaceSizeMb ?? DEFAULT_MEASURE_OPTIONS.maxOldSpaceSizeMb}, benchmarks: custom });
     process.stdout.write(${JSON.stringify(RESULT_MARKER)} + JSON.stringify(r));
   `;
   const tmpFile = path.join(os.tmpdir(), `hotpath-bench-runner-${process.pid}.mjs`);
   fs.writeFileSync(tmpFile, childScript, 'utf8');
   try {
     const proc = spawnSync(process.execPath, [
-      '--expose-gc',
-      `--max-semi-space-size=${DEFAULT_MEASURE_OPTIONS.semiSpaceSizeMb}`,
-      `--min-semi-space-size=${DEFAULT_MEASURE_OPTIONS.semiSpaceSizeMb}`,
+      ...buildChildExecFlags(opts),
       tmpFile,
     ], { encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 });
     if (proc.status !== 0) throw new Error(proc.stderr);
