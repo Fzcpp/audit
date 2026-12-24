@@ -1,0 +1,1154 @@
+// Page-level explicit mountIR API for M35 prototype (pure ESM in browser).
+// Exposes:
+//   window.mountIR(templateSpecOrAir1, instancesData, options?) -> MountResult
+//   window.updateSlot(handleOrKey, slotName, value) -> update result
+// plus window.__mountIR harness helpers for cold-mount / L1 burst / scroll / box checks.
+
+import { createRuntime } from '../../src/runtime/slots-update.mjs';
+import {
+  normalizeBundle,
+  isAir1Source,
+} from './template-compiler.mjs';
+import { normalizeAir1Bundle, decodeAir1WithM27 } from './air1-loader-adapter.mjs';
+import { compareLogicalBoxes as compareBoxesOracle } from './expected-boxes.mjs';
+import { MountDrawPlan } from './draw-plan.mjs';
+import { createMountRenderer } from './renderer.mjs';
+import { buildGlyphAtlas, createFallbackGlyphMetrics } from './text-atlas.mjs';
+import { computeExpectedVecBoxes, compareLogicalBoxes } from './expected-boxes.mjs';
+import {
+  PROTOTYPE_VIEWPORT,
+  DECK_VIEWPORT,
+  DECK_SCROLL_TRAVEL_PX,
+  createDeckBundle,
+  createHudBundle,
+  createFullSceneBundle,
+  buildDeckShellInstances,
+  buildDeckCardInstances,
+  buildHudInstances,
+} from './presets.mjs';
+
+const PRESETS = Object.freeze({
+  deck: createDeckBundle,
+  hud: createHudBundle,
+  full: createFullSceneBundle,
+});
+
+function round6(v) {
+  return typeof v === 'number' && Number.isFinite(v) ? Math.round(v * 1e6) / 1e6 : v;
+}
+
+function summarizeStats(values) {
+  const arr = values.filter((v) => typeof v === 'number' && Number.isFinite(v)).slice().sort((a, b) => a - b);
+  if (arr.length === 0) return { n: 0, mean: null, p50: null, p95: null, p99: null, min: null, max: null };
+  const pct = (p) => arr[Math.min(arr.length - 1, Math.max(0, Math.ceil((p / 100) * arr.length) - 1))];
+  const mean = arr.reduce((a, b) => a + b, 0) / arr.length;
+  return { n: arr.length, mean: round6(mean), p50: round6(pct(50)), p95: round6(pct(95)), p99: round6(pct(99)), min: round6(arr[0]), max: round6(arr[arr.length - 1]) };
+}
+
+export function installMeasureTextCounter() {
+  if (typeof CanvasRenderingContext2D === 'undefined') {
+    return { count: 0, totalCount: 0, supported: false, snapshot: () => 0 };
+  }
+  if (window.__mountIRMeasureTextProbe) return window.__mountIRMeasureTextProbe;
+  const proto = CanvasRenderingContext2D.prototype;
+  const original = proto.measureText;
+  const probe = {
+    supported: true,
+    count: 0,
+    totalCount: 0,
+    snapshot() { return this.count; },
+    reset() { this.count = 0; },
+  };
+  Object.defineProperty(proto, 'measureText', {
+    configurable: true,
+    writable: true,
+    value: function (...args) {
+      probe.count += 1;
+      probe.totalCount += 1;
+      return original.apply(this, args);
+    },
+  });
+  window.__mountIRMeasureTextProbe = probe;
+  return probe;
+}
+
+function resolvePresetInput(input) {
+  if (typeof input === 'string' && PRESETS[input]) return PRESETS[input]();
+  if (input && typeof input === 'object' && typeof input.preset === 'string' && PRESETS[input.preset]) {
+    return PRESETS[input.preset]();
+  }
+  return input;
+}
+
+export function createMountIRPageApi(options = {}) {
+  installMeasureTextCounter();
+  const cssWidth = options.width || PROTOTYPE_VIEWPORT.width;
+  const cssHeight = options.height || PROTOTYPE_VIEWPORT.height;
+
+  let currentCanvas = options.canvas || document.getElementById('gl');
+  if (!currentCanvas) {
+    currentCanvas = document.createElement('canvas');
+    currentCanvas.id = 'gl';
+    document.body.appendChild(currentCanvas);
+  }
+
+  const atlasBuilt = buildGlyphAtlas();
+  const glyphMetrics = atlasBuilt.metrics;
+  const measureTextProbe = window.__mountIRMeasureTextProbe;
+
+  // Kernel/wasm interception for proof that L1 path never touches WebAssembly.
+  const kernelTracker = {
+    wasmInstantiateCalls: 0,
+    wasmInstantiateStreamingCalls: 0,
+    wasmModuleCalls: 0,
+    kernelStepCalls: 0,
+    wasmExportsSeen: 0,
+  };
+  if (!window.__mountIRKernelProbe) {
+    if (typeof WebAssembly !== 'undefined') {
+      const origInstantiate = WebAssembly.instantiate;
+      const origStreaming = WebAssembly.instantiateStreaming;
+      const origModule = WebAssembly.Module;
+      function wrapInstanceWithKernelProbe(inst) {
+        if (!inst || !inst.exports) return inst;
+        kernelTracker.wasmExportsSeen += 1;
+        const exp = inst.exports;
+        if (typeof exp.kernel_step !== 'function') return inst;
+        const origStep = exp.kernel_step;
+        const facadeExports = {};
+        for (const k of Object.keys(exp)) {
+          if (k === 'kernel_step') {
+            facadeExports[k] = function (...a) {
+              kernelTracker.kernelStepCalls += 1;
+              return origStep.apply(this, a);
+            };
+          } else {
+            Object.defineProperty(facadeExports, k, { enumerable: true, get: () => exp[k] });
+          }
+        }
+        return Object.create(Object.getPrototypeOf(inst), {
+          exports: { get: () => facadeExports, enumerable: true },
+        });
+      }
+      WebAssembly.instantiate = function (...args) {
+        kernelTracker.wasmInstantiateCalls += 1;
+        return origInstantiate.apply(this, args).then((res) => {
+          if (res && res.instance) return { module: res.module, instance: wrapInstanceWithKernelProbe(res.instance) };
+          return wrapInstanceWithKernelProbe(res);
+        });
+      };
+      if (origStreaming) {
+        WebAssembly.instantiateStreaming = function (...args) {
+          kernelTracker.wasmInstantiateStreamingCalls += 1;
+          return origStreaming.apply(this, args).then((res) => {
+            if (res && res.instance) return { module: res.module, instance: wrapInstanceWithKernelProbe(res.instance) };
+            return wrapInstanceWithKernelProbe(res);
+          });
+        };
+      }
+      window.__mountIRKernelProbe = kernelTracker;
+    }
+  }
+  const activeKernelProbe = window.__mountIRKernelProbe || kernelTracker;
+
+  const apiState = {
+    canvas: currentCanvas,
+    current: null,
+    currentInput: null,
+    currentInstancesData: null,
+    currentOptions: null,
+    runtime: null,
+    drawPlan: null,
+    renderer: null,
+    handlesByKey: {},
+    mountCallCount: 0,
+    updateCallCount: 0,
+    rafLoopRunning: false,
+    rafFrames: [],
+    continuousRafActive: false,
+    prototypeBuildMeasureTextCalls: glyphMetrics.measureTextCallsAtBuild,
+    pageOriginNote: 'mountIR prototype only — no typora boot, no kernel wasm instantiated by mountIR',
+  };
+
+  function syncCssViewport(width, height, dpr) {
+    const targetDpr = dpr || window.devicePixelRatio || 1;
+    currentCanvas.style.width = `${width}px`;
+    currentCanvas.style.height = `${height}px`;
+    currentCanvas.width = Math.round(width * targetDpr);
+    currentCanvas.height = Math.round(height * targetDpr);
+    return { cssWidth: width, cssHeight: height, dpr: targetDpr, backingWidth: currentCanvas.width, backingHeight: currentCanvas.height };
+  }
+
+  let sharedGpuRenderer = null;
+  let sharedGpuInitMs = 0;
+  const drawPlanHost = { drawPlan: null };
+
+  function ensureGpuPipeline(width, height, dpr) {
+    if (!sharedGpuRenderer) {
+      const initStart = performance.now();
+      drawPlanHost.drawPlan = new MountDrawPlan({
+        bundle: normalizeBundle(createFullSceneBundle()),
+        runtime: createRuntime(),
+        glyphMetrics,
+        capacity: 16384,
+      });
+      drawPlanHost.drawPlan.pool.slotCount = 0;
+      drawPlanHost.drawPlan.pool.fullRepack = false;
+      drawPlanHost.drawPlan.orderDirty = false;
+      drawPlanHost.drawPlan.drawSegments = [];
+      sharedGpuRenderer = createMountRenderer({
+        canvas: currentCanvas,
+        cssWidth: width,
+        cssHeight: height,
+        drawPlanHost,
+        paramRowsData: new Float32Array(32 * 4),
+        glyphCanvas: atlasBuilt.canvas,
+        dpr,
+      });
+      sharedGpuInitMs = performance.now() - initStart;
+      apiState.sharedGpuRenderer = sharedGpuRenderer;
+      apiState.renderer = sharedGpuRenderer;
+      apiState.sharedGpuInitMs = sharedGpuInitMs;
+      return sharedGpuRenderer;
+    }
+    sharedGpuRenderer.setViewportAndUniforms(width, height, dpr);
+    return sharedGpuRenderer;
+  }
+
+  function mountIR(templateSpecOrAir1, instancesData = [], mountOptions = {}) {
+    if (!instancesData || !Array.isArray(instancesData)) {
+      if (templateSpecOrAir1 && typeof templateSpecOrAir1 === 'object' && Array.isArray(templateSpecOrAir1.instances) && (!instancesData || instancesData.length === 0)) {
+        instancesData = templateSpecOrAir1.instances;
+      }
+    }
+    if (!Array.isArray(instancesData)) throw new TypeError('mountIR(templateSpecOrAir1, instancesData): instancesData must be an array');
+
+    const t0 = performance.now();
+    const kernelBefore = activeKernelProbe.wasmInstantiateCalls + activeKernelProbe.wasmInstantiateStreamingCalls;
+    const measureBefore = measureTextProbe ? measureTextProbe.count : 0;
+
+    let normalizedInput = templateSpecOrAir1;
+    if (normalizedInput && normalizedInput.preset) normalizedInput = PRESETS[normalizedInput.preset]();
+
+    let bundle;
+    if (isAir1Source(normalizedInput)) {
+      bundle = normalizeAir1Bundle(normalizedInput, mountOptions.air1Options || {});
+    } else {
+      normalizedInput = resolvePresetInput(normalizedInput);
+      bundle = (normalizedInput && normalizedInput.templates && normalizedInput.order && normalizedInput.templates[normalizedInput.order[0]] && normalizedInput.templates[normalizedInput.order[0]].descriptor && normalizedInput.paramRows)
+        ? normalizedInput
+        : normalizeBundle(normalizedInput);
+    }
+    const tAfterNormalize = performance.now();
+
+    const runtime = createRuntime({
+      advanceProvider: (text, ctx) => ctx.view.f32[ctx.slot.fieldIndex],
+      metricsRev: 0,
+      rootPx: 16,
+    });
+
+    const drawPlan = new MountDrawPlan({
+      bundle,
+      runtime,
+      glyphMetrics,
+      capacity: mountOptions.capacity || 16384,
+    });
+
+    const tBeforeMount = performance.now();
+    const mounted = drawPlan.mount(instancesData);
+    const tAfterMount = performance.now();
+
+    const dpr = mountOptions.dpr || window.devicePixelRatio || 1;
+    const tBeforeGpu = performance.now();
+    const renderer = ensureGpuPipeline(mountOptions.width || cssWidth, mountOptions.height || cssHeight, dpr);
+    drawPlanHost.drawPlan = drawPlan;
+    drawPlan._needsInitialFullUpload = true;
+    const paramRowList = (bundle.paramRows && Array.isArray(bundle.paramRows.rows)) ? bundle.paramRows.rows : [];
+    if (paramRowList.length > 0) {
+      const paramFloat32 = new Float32Array(paramRowList.length * 128);
+      for (let i = 0; i < paramRowList.length; i += 1) paramFloat32.set(paramRowList[i], i * 128);
+      renderer.updateParamRows(paramFloat32);
+    }
+
+    const tAfterRendererInit = performance.now();
+    const firstFrameSync = renderer.renderFrame('cold-mount-sync-first-frame', { syncGpu: false });
+    const tAfterFirstFrame = performance.now();
+    drawPlan.clearRuntimeDirtyForAll();
+
+    const handlesByKey = {};
+    const handleRecords = [];    for (const m of mounted) {
+      handlesByKey[m.component.key] = m.handle;
+      if (handleRecords.length < 50) {
+        handleRecords.push({
+          key: m.component.key,
+          slotId: m.handle.slotId,
+          templateName: m.component.templateName,
+          poolInstanceCount: m.component.poolSlots.length,
+        });
+      }
+    }
+
+    const componentCountsByTemplate = {};
+    let logicalNodes = 0;
+    let prototypeTextBlocks = 0;
+    let glyphInstances = 0;
+    let vectorInstances = 0;
+    for (const m of mounted) {
+      componentCountsByTemplate[m.component.templateName] = (componentCountsByTemplate[m.component.templateName] || 0) + 1;
+      logicalNodes += m.component.compiled.nodes.length;
+      for (const parts of m.component.nodeParts.values()) {
+        for (const p of parts) {
+          if (p.kindLabel === 'glyph') glyphInstances += 1;
+          else vectorInstances += 1;
+          if (p.kindLabel === 'prototypeTextBlock') prototypeTextBlocks += 1;
+        }
+      }
+    }
+
+    apiState.runtime = runtime;
+    apiState.drawPlan = drawPlan;
+    apiState.renderer = renderer;
+    apiState.handlesByKey = handlesByKey;
+    apiState.currentInput = templateSpecOrAir1;
+    apiState.currentInstancesData = instancesData;
+    apiState.currentOptions = mountOptions;
+    apiState.mountCallCount += 1;
+    // Snapshot caller-owned input trajectory for independent oracle checks (never read from runtime.store).
+    apiState.lastInputTrajectory = {};
+    for (const m of mounted) {
+      const item = instancesData.find((it, idx) => (it.key !== undefined ? String(it.key) : `${it.template || it.templateName || it.name}#${idx}`) === m.component.key);
+      const defaultVals = {};
+      for (const sd of m.component.compiled.slots) {
+        if (item && item.slots && Object.prototype.hasOwnProperty.call(item.slots, sd.name)) defaultVals[sd.name] = item.slots[sd.name];
+        else if (sd.initialValue !== undefined) defaultVals[sd.name] = sd.initialValue;
+      }
+      apiState.lastInputTrajectory[m.component.key] = {
+        placement: {
+          key: m.component.key,
+          x: item && item.x !== undefined ? item.x : 0,
+          y: item && item.y !== undefined ? item.y : 0,
+          offsetX: item && item.offsetX ? item.offsetX : 0,
+          offsetY: item && item.offsetY ? item.offsetY : 0,
+        },
+        logicalValues: defaultVals,
+      };
+    }
+    renderer.state.lastFrame = null;
+    renderer.state.firstFrame = null;
+    renderer.state.frameHistory.length = 0;
+    apiState.current = {
+      mountedAt: new Date().toISOString(),
+      mountTiming: {
+        syncTotalMs: round6(tAfterFirstFrame - t0),
+        normalizeMs: round6(tAfterNormalize - t0),
+        runtimeAndTemplatePrepMs: round6(tBeforeMount - tAfterNormalize),
+        mountInstancesMs: round6(tAfterMount - tBeforeMount),
+        gpuParamUploadMs: round6(tAfterRendererInit - tBeforeGpu),
+        firstFrameSubmitMs: round6(tAfterFirstFrame - tAfterRendererInit),
+        firstFrameSubmitMsInRenderer: firstFrameSync.frameMs,
+        sharedGpuPipelineInitMsOnceAtPageBoot: round6(sharedGpuInitMs),
+        gpuPipelinePreInitialized: true,
+        note: 'GPU pipeline (WebGL2 context + program/VAO/quad VBO/glyph texture) initialized once per page; mountIR compiles template slots, mounts instances, uploads instance VBO and submits 1 real first frame without hidden gl.finish.'
+      },
+      firstFrame: firstFrameSync,
+      componentCountsByTemplate,
+      inventory: {
+        componentCount: mounted.length,
+        logicalNodes,
+        vecInstanceCount: drawPlan.pool.slotCount,
+        packedSlotCount: drawPlan.pool.order.length,
+        vectorInstances,
+        glyphInstances,
+        prototypeTextBlocks,
+        drawSegmentsInitial: drawPlan.getDrawSegments().length,
+        templateCount: bundle.order.length,
+        templates: bundle.order.map((name) => ({
+          name,
+          templateId: bundle.templates[name].templateId,
+          componentShapeKey: bundle.templates[name].componentShapeKey,
+          skeletonElementCount: bundle.templates[name].runtimeTemplate.skeletonElementCount,
+        })),
+      },
+      kernelPathEvidence: {
+        wasmInstantiateCallsDuringMountIR: activeKernelProbe.wasmInstantiateCalls + activeKernelProbe.wasmInstantiateStreamingCalls - kernelBefore,
+        measureTextCallsDuringMountIR: measureTextProbe ? measureTextProbe.count - measureBefore : null,
+        runtimeMetricsAfterMount: runtime.snapshotMetrics(),
+      },
+      handlesByKey: Object.keys(handlesByKey),
+      handleRecords,
+      glInfo: renderer.gpuInfo,
+      contextAttributes: renderer.contextAttributes,
+      resolvedFromAir1: isAir1Source(templateSpecOrAir1),
+      viewport: { cssWidth: renderer.cssWidth, cssHeight: renderer.cssHeight, dpr, backingWidth: currentCanvas.width, backingHeight: currentCanvas.height },
+    };
+
+    return {
+      ok: true,
+      handleCount: mounted.length,
+      handlesByKey,
+      handles: mounted.map((m) => m.handle),
+      info: apiState.current,
+    };
+  }
+  function updateSlot(handleOrKey, slotName, value) {
+    if (!apiState.drawPlan) throw new Error('updateSlot called before mountIR');
+    apiState.updateCallCount += 1;
+    const key = typeof handleOrKey === 'string' ? handleOrKey : `slotId:${handleOrKey && handleOrKey.slotId}`;
+    let resolved = handleOrKey;
+    if (typeof resolved === 'string' && apiState.handlesByKey[resolved]) resolved = apiState.handlesByKey[resolved];
+    else if (resolved && resolved.__handleKey && apiState.handlesByKey[resolved.__handleKey]) resolved = apiState.handlesByKey[resolved.__handleKey];
+    void key;
+    return apiState.drawPlan.updateSlot(resolved, slotName, value);
+  }
+
+  function resolveHandle(handleOrKey) {
+    if (typeof handleOrKey === 'string' && apiState.handlesByKey[handleOrKey]) return apiState.handlesByKey[handleOrKey];
+    return handleOrKey;
+  }
+
+  function runNextRafFrame(reason) {
+    return new Promise((resolve) => {
+      requestAnimationFrame((ts) => {
+        const f = apiState.renderer.renderFrame(reason, { syncGpu: false, rafTimestamp: ts });
+        resolve(f);
+      });
+    });
+  }
+
+  async function runColdMountScenario(scenarioOptions = {}) {
+    // Freeze component set: 1 deckShell + 22 cardTile + 1 battleHud + 5 handCard
+    const deckBundle = createDeckBundle();
+    const hudBundle = createHudBundle();
+    const fullBundle = createFullSceneBundle();
+    void deckBundle;
+    void hudBundle;
+
+    const shellInst = buildDeckShellInstances();
+    const cardInst = buildDeckCardInstances({ count: 22, selectedIndex: 2 });
+    // Place 22 cards in scrollable list starting inside deck viewport (row height 132).
+    cardInst.forEach((c, i) => {
+      const col = i % 3;
+      const row = Math.floor(i / 3);
+      c.x = 22 + col * 122;
+      c.y = DECK_VIEWPORT.y + 8 + row * 136;
+      c.slots = { level: String(10 + (i % 5)), progress: Math.round((0.4 + ((i * 7) % 55) / 100) * 100) / 100, selected: i === 2 };
+    });
+    const hudInst = buildHudInstances({ handCount: 5 });
+    // Offset hand cards into bottom area (already y=654), HUD occupies top 84px + bottom elixir.
+    const instances = [...shellInst, ...cardInst, ...hudInst];
+
+    // Wake compositor with 2 warmup rAF frames before cold component mount so headless SwiftShader
+    // compositor startup latency (~2s first frame) is NOT conflated with component mount latency.
+    for (let w = 0; w < 2; w += 1) {
+      await new Promise((resolve) => requestAnimationFrame((ts) => {
+        apiState.renderer.renderFrame("pre-cold-compositor-warmup", { syncGpu: false, rafTimestamp: ts });
+        resolve();
+      }));
+    }
+    // Cold mount: component instances are fresh (newly created runtime + drawPlan + instances),
+    // mounted synchronously in one JS task after compositor warmup.
+    const tTrigger = performance.now();
+    const mountRes = mountIR(fullBundle, instances, { dpr: window.devicePixelRatio || 1 });
+    const tAfterMountSync = performance.now();
+
+    // rAF frame window after mount: measure engine frameMs (renderer loop inside rAF)
+    // + row.t to first rAF callback frame + wallToSettled per docs/06 §2.3.
+    const rafWindowFrames = scenarioOptions.rafWindowFrames || 24;
+    const frameSamples = [];
+    let firstValidRafPerf = null;
+    const rafCallbackEndTimes = [];
+    let stableStreak = 0;
+    let settledWallMs = null;
+    let prevSignature = '';
+    let peakFrameMs = 0;
+    let glFinishFrame = null;
+
+    await new Promise((resolve) => {
+      function tick(ts) {
+        const cbStart = performance.now();
+        const f = apiState.renderer.renderFrame('cold-mount-raf-window', { syncGpu: false, rafTimestamp: ts });
+        const cbEnd = performance.now();
+        rafCallbackEndTimes.push(cbEnd);
+        frameSamples.push({
+          rafIntervalMs: f.rafIntervalMs,
+          frameMs: f.frameMs,
+          drawMs: f.drawMs,
+          drawCallsTotal: f.drawCallsTotal,
+          bufferSubDataCalls: f.bufferSubDataCalls,
+          bufferSubDataBytes: f.bufferSubDataBytes,
+          callbackJsMs: round6(cbEnd - cbStart),
+        });
+        if (f.frameMs > peakFrameMs) peakFrameMs = f.frameMs;
+        if (firstValidRafPerf === null) {
+          firstValidRafPerf = cbEnd;
+        }
+        const sig = `${f.instancesDrawn}|${f.bufferSubDataBytes}|${f.drawCallsTotal}`;
+        if (sig === prevSignature && f.bufferSubDataCalls === 0) stableStreak += 1;
+        else stableStreak = 1;
+        prevSignature = sig;
+        // wallToSettled: business state mounted + >=3 stable rAF frames with 0 new uploads;
+        // measured once by a separate terminal checkpoint with gl.finish().
+        if (settledWallMs === null && stableStreak >= 4 && frameSamples.length >= 4) {
+          const g0 = apiState.renderer.renderFrame('cold-mount-settled-checkpoint', { syncGpu: true, rafTimestamp: ts });
+          settledWallMs = performance.now() - tTrigger;
+          glFinishFrame = g0;
+          resolve();
+          return;
+        }
+        if (frameSamples.length >= rafWindowFrames) {
+          const g0 = apiState.renderer.renderFrame('cold-mount-settled-checkpoint', { syncGpu: true, rafTimestamp: ts });
+          settledWallMs = performance.now() - tTrigger;
+          glFinishFrame = g0;
+          resolve();
+          return;
+        }
+        requestAnimationFrame(tick);
+      }
+      requestAnimationFrame(tick);
+    });
+
+    const rafIntervals = frameSamples.map((s) => s.rafIntervalMs).filter((v) => typeof v === 'number');
+    const coldFrameSamples = [mountRes.info.firstFrame.frameMs, ...frameSamples.map((s) => s.frameMs)];
+    // row.t per docs/06 §3 trap 8: t0 before trigger to observed rAF callback (peak frame time).
+    let peakIdx = 0;
+    for (let i = 1; i < frameSamples.length; i += 1) {
+      if (frameSamples[i].frameMs > frameSamples[peakIdx].frameMs) peakIdx = i;
+    }
+    const rowT = round6((rafCallbackEndTimes[peakIdx] !== undefined ? rafCallbackEndTimes[peakIdx] : tAfterMountSync) - tTrigger);
+
+    const drawSegments = apiState.drawPlan.getDrawSegments();
+    const drawCallsPerFrame = drawSegments.length;
+    return {
+      scenario: 'm1-cold-mount-prototype',
+      preMountCompositorWarmupRafFrames: 2,
+      templateBundleId: fullBundle.bundleId,
+      inventory: mountRes.info.inventory,
+      mountTiming: mountRes.info.mountTiming,
+      coldSyncMs: round6(tAfterMountSync - tTrigger),
+      firstFrameMsAfterMount: mountRes.info.firstFrame.frameMs,
+      firstFrameSubmitMsMeasured: mountRes.info.mountTiming.firstFrameSubmitMs,
+      peakFrameMsWindow: Math.max(mountRes.info.firstFrame.frameMs, peakFrameMs),
+      peakFrameMsRafOnly: peakFrameMs,
+      frameMsStatsRafWindow: summarizeStats(frameSamples.map((s) => s.frameMs)),
+      drawMsStatsRafWindow: summarizeStats(frameSamples.map((s) => s.drawMs)),
+      frameIntervalStatsMs: summarizeStats(rafIntervals),
+      longFramesGt25ms: rafIntervals.filter((v) => v > 25).length,
+      longFramesGt40ms: rafIntervals.filter((v) => v > 40).length,
+      rowT,
+      rowTDefinition: 'tTrigger before mountIR -> performance.now() at end of rAF callback carrying peak frameMs (includes rAF alignment)',
+      rowTToFirstRafCallbackMs: firstValidRafPerf !== null ? round6(firstValidRafPerf - tTrigger) : null,
+      wallToSettled: settledWallMs,
+      wallToSettledDefinition: 'performance.now() - tTrigger at checkpoint after >=4 consecutive rAF frames with 0 bufferSubData uploads and matching instance/draw signature, confirmed by gl.finish() once (docs/06 §2.3)',
+      settledGlFinishFrameMs: glFinishFrame ? glFinishFrame.frameMs : null,
+      drawCallsPerSteadyFrame: drawCallsPerFrame,
+      expectedDrawCallsPerSteadyFrame: drawSegments.length,
+      steadyFrame: frameSamples[frameSamples.length - 1] || null,
+      steadyGlFinishFrame: glFinishFrame,
+      drawSegments: drawSegments.map((s) => ({ scissorId: s.scissorId, firstInstance: s.firstInstance, count: s.count })),
+      kernelPathEvidence: mountRes.info.kernelPathEvidence,
+      handlesSample: {
+        shell: mountRes.handlesByKey.shell ? mountRes.handlesByKey.shell.slotId : null,
+        hud: mountRes.handlesByKey.hud ? mountRes.handlesByKey.hud.slotId : null,
+        card0: mountRes.handlesByKey['card-0'] ? mountRes.handlesByKey['card-0'].slotId : null,
+      },
+    };
+  }
+
+  async function runHudL1BurstScenario(burstOptions = {}) {
+    const N = burstOptions.iterations || 600;
+    const K = burstOptions.batchSize || 100;
+    const repetitions = burstOptions.repetitions || 7;
+    const hudBundle = createHudBundle();
+    const hudInst = buildHudInstances({ handCount: 5 });
+    // Use a battle HUD prototype where timer/elixir slots are L1 numeric text slots.
+    const mountRes = mountIR(hudBundle, hudInst, { dpr: window.devicePixelRatio || 1 });
+    await runNextRafFrame('hud-burst-warmup');
+    await runNextRafFrame('hud-burst-warmup');
+
+    const hudHandle = mountRes.handlesByKey.hud;
+    const runtime = apiState.runtime;
+    const drawPlan = apiState.drawPlan;
+    const probe = window.__mountIRMeasureTextProbe;
+
+    // Ensure COOP/COEP header status recorded from response headers (runner captures via CDP or fetch HEAD).
+    const crossOriginIsolatedFlag = typeof crossOriginIsolated !== 'undefined' ? crossOriginIsolated : false;
+
+    // Probe performance.now() resolution by spinning for smallest positive delta.
+    let minPositiveDelta = Infinity;
+    let prevT = performance.now();
+    for (let i = 0; i < 200000; i += 1) {
+      const t = performance.now();
+      const d = t - prevT;
+      if (d > 0 && d < minPositiveDelta) minPositiveDelta = d;
+      if (t !== prevT) prevT = t;
+    }
+
+    const metricsBeforeBurst = runtime.snapshotMetrics();
+    const kernelBefore = activeKernelProbe.kernelStepCalls;
+    const measureBefore = probe ? probe.count : 0;
+    const perFrameBurst = [];
+
+    // Continuous 600 updates: one update per rAF (mission primary trajectory: 每次 rAF 一次).
+    // Use a 5-character string pool ('10:00' style fixed length or '0:59' -> fixed maxChars=4 for timer).
+    const formatTimer = (totalSeconds) => {
+      const s = ((Math.floor(totalSeconds) % 60) + 60) % 60;
+      const m = Math.floor(totalSeconds / 60);
+      return `${m}:${s < 10 ? `0${s}` : s}`;
+    };
+
+    for (let i = 0; i < N; i += 1) {
+      const frame = await new Promise((resolve) => {
+        requestAnimationFrame((ts) => {
+          const mBefore = probe ? probe.count : 0;
+          const kBefore = activeKernelProbe.kernelStepCalls;
+          const fBefore = runtime.snapshotMetrics().tierCounts;
+          const text = formatTimer(120 - (i % 120));
+          const elixir = (i % 11);
+          const u0 = performance.now();
+          const r1 = drawPlan.updateSlot(hudHandle, 'timer', text);
+          const r2 = drawPlan.updateSlot(hudHandle, 'elixirValue', String(elixir));
+          const u1 = performance.now();
+          const fAfter = runtime.snapshotMetrics().tierCounts;
+          const f = apiState.renderer.renderFrame('hud-l1-burst-raf', { syncGpu: false, rafTimestamp: ts });
+          resolve({
+            i,
+            tier1Timer: r1.tier === 1,
+            tier1Elixir: r2.tier === 1,
+            tier: r1.tier,
+            kernelDelta: activeKernelProbe.kernelStepCalls - kBefore,
+            measureTextDelta: (probe ? probe.count : 0) - mBefore,
+            cascadeVisitedNodesDelta: (fAfter.cascadeVisitedNodes || 0) - (fBefore.cascadeVisitedNodes || 0),
+            kernelStepsMetricsDelta: fAfter.kernelSteps - fBefore.kernelSteps,
+            twoSlotUpdateCpuMs: round6(u1 - u0),
+            frameMs: f.frameMs,
+            drawMs: f.drawMs,
+            drawCallsTotal: f.drawCallsTotal,
+            bufferSubDataCalls: f.bufferSubDataCalls,
+            bufferSubDataBytes: f.bufferSubDataBytes,
+            instancesDrawn: f.instancesDrawn,
+          });
+        });
+      });
+      perFrameBurst.push(frame);
+    }
+
+    // Batch amortized timing: K=100 synchronous consecutive updates inside one synchronous task.
+    const batchRuns = [];
+    const timerTexts = ['2:00', '1:59', '1:58', '1:57', '1:56', '1:55', '1:54', '1:53'];
+    for (let r = 0; r < repetitions; r += 1) {
+      await new Promise((res) => requestAnimationFrame(res));
+      const mBefore = probe ? probe.count : 0;
+      const kBefore = activeKernelProbe.kernelStepCalls;
+      const start = performance.now();
+      for (let k = 0; k < K; k += 1) {
+        // Alternate distinct string values so every update changes glyph content (no same-value skip).
+        drawPlan.updateSlot(hudHandle, 'timer', timerTexts[(k + r) % timerTexts.length]);
+      }
+      const end = performance.now();
+      const totalMs = end - start;
+      batchRuns.push({
+        repetition: r,
+        K,
+        totalMs: round6(totalMs),
+        amortizedPerSlotMs: totalMs / K,
+        measureTextDelta: (probe ? probe.count : 0) - mBefore,
+        kernelStepDelta: activeKernelProbe.kernelStepCalls - kBefore,
+      });
+    }
+
+    // Extended calibration batch K=1000: amortizes 0.1ms timer quantum to <0.0001ms per slot.
+    const batchK1000Runs = [];
+    const K_LONG = 1000;
+    for (let r = 0; r < 5; r += 1) {
+      await new Promise((res) => requestAnimationFrame(res));
+      const start = performance.now();
+      for (let k = 0; k < K_LONG; k += 1) {
+        drawPlan.updateSlot(hudHandle, "timer", timerTexts[(k + r) % timerTexts.length]);
+      }
+      const end = performance.now();
+      const totalMs = end - start;
+      batchK1000Runs.push({ repetition: r, K: K_LONG, totalMs: round6(totalMs), amortizedPerSlotMs: totalMs / K_LONG });
+    }
+
+    // A/B comparison: generic src/runtime slot wrappers path (options.genericRuntimePath=true).
+    const genericBatchRuns = [];
+    for (let r = 0; r < repetitions; r += 1) {
+      drawPlan.clearRuntimeDirtyForAll();
+      const start = performance.now();
+      for (let k = 0; k < K; k += 1) {
+        drawPlan.updateSlot(hudHandle, 'timer', timerTexts[(k + r) % timerTexts.length], { genericRuntimePath: true });
+      }
+      const end = performance.now();
+      genericBatchRuns.push({ repetition: r, K, totalMs: round6(end - start), amortizedPerSlotMs: (end - start) / K });
+    }
+    drawPlan.clearRuntimeDirtyForAll();
+    // Control calibration: pure Float32Array write of same byte size to compare overhead baseline.
+    const controlRuns = [];
+    const targetArr = new Float32Array(64);
+    for (let r = 0; r < repetitions; r += 1) {
+      const start = performance.now();
+      for (let k = 0; k < K; k += 1) {
+        targetArr[k & 63] = (k + r) * 0.5;
+      }
+      const end = performance.now();
+      controlRuns.push({ totalMs: round6(end - start), amortizedPerWriteMs: (end - start) / K });
+    }
+
+    const afterBurst = runtime.snapshotMetrics();
+    const tierDist = { l1: 0, other: 0 };
+    for (const f of perFrameBurst) {
+      if (f.tier === 1) tierDist.l1 += 1;
+      else tierDist.other += 1;
+    }
+
+    return {
+      scenario: 'm1-hud-l1-slot-burst',
+      iterations: N,
+      batchSizeK: K,
+      batchRepetitions: repetitions,
+      timerPrecision: {
+        crossOriginIsolated: crossOriginIsolatedFlag,
+        measuredMinPositiveDeltaMs: minPositiveDelta,
+        note: crossOriginIsolatedFlag
+          ? 'COOP/COEP crossOriginIsolated=true; batch amortized K=100 timing used to avoid single-sample quantization noise'
+          : 'COOP/COEP crossOriginIsolated=false; performance.now() clamped (typically 0.1ms / 5us depending on browser); single-sample values are quantized, so judgement uses K=100 batch total/K across multiple repetitions',
+      },
+      burst600PerRaf: {
+        slotsUpdatedTotal: perFrameBurst.length * 2,
+        timerUpdates: perFrameBurst.length,
+        elixirUpdates: perFrameBurst.length,
+        tierDistributionPerTimerUpdate: tierDist,
+        allTier1: tierDist.other === 0,
+        kernelStepTotalDelta: perFrameBurst.reduce((a, f) => a + f.kernelDelta, 0),
+        kernelStepsMetricsTotalDelta: perFrameBurst.reduce((a, f) => a + f.kernelStepsMetricsDelta, 0),
+        measureTextTotalDelta: perFrameBurst.reduce((a, f) => a + f.measureTextDelta, 0),
+        cascadeVisitedTotalDelta: perFrameBurst.reduce((a, f) => a + f.cascadeVisitedNodesDelta, 0),
+        maxPerFrameKernelDelta: Math.max(...perFrameBurst.map((f) => f.kernelDelta)),
+        maxPerFrameMeasureTextDelta: Math.max(...perFrameBurst.map((f) => f.measureTextDelta)),
+        twoSlotUpdateCpuStatsMs: summarizeStats(perFrameBurst.map((f) => f.twoSlotUpdateCpuMs)),
+        engineFrameMsStats: summarizeStats(perFrameBurst.map((f) => f.frameMs)),
+        engineDrawMsStats: summarizeStats(perFrameBurst.map((f) => f.drawMs)),
+        drawCallsStats: summarizeStats(perFrameBurst.map((f) => f.drawCallsTotal)),
+        bufferSubDataCallsStats: summarizeStats(perFrameBurst.map((f) => f.bufferSubDataCalls)),
+        bufferSubDataBytesStats: summarizeStats(perFrameBurst.map((f) => f.bufferSubDataBytes)),
+        instancesDrawnStats: summarizeStats(perFrameBurst.map((f) => f.instancesDrawn)),
+        first5Frames: perFrameBurst.slice(0, 5),
+        last5Frames: perFrameBurst.slice(-5),
+      },
+      batchAmortizedK100: {
+        runs: batchRuns,
+        amortizedMsStats: summarizeStats(batchRuns.map((b) => b.amortizedPerSlotMs)),
+        minTotalMs: Math.min(...batchRuns.map((b) => b.totalMs)),
+        maxTotalMs: Math.max(...batchRuns.map((b) => b.totalMs)),
+        meanTotalMs: round6(batchRuns.reduce((a, b) => a + b.totalMs, 0) / batchRuns.length),
+        kernelStepTotalDelta: batchRuns.reduce((a, b) => a + b.kernelStepDelta, 0),
+        measureTextTotalDelta: batchRuns.reduce((a, b) => a + b.measureTextDelta, 0),
+        judgementThresholdMsPerSlot: 0.05,
+        passUnder0_05ms: Math.max(...batchRuns.map((b) => b.amortizedPerSlotMs)) <= 0.05,
+        meanPassUnder0_05ms: (batchRuns.reduce((a, b) => a + b.amortizedPerSlotMs, 0) / batchRuns.length) <= 0.05,
+      },
+      calibrationK1000: {
+        runs: batchK1000Runs,
+        amortizedMsStats: summarizeStats(batchK1000Runs.map((b) => b.amortizedPerSlotMs)),
+        minTotalMs: Math.min(...batchK1000Runs.map((b) => b.totalMs)),
+        meanTotalMs: round6(batchK1000Runs.reduce((a, b) => a + b.totalMs, 0) / batchK1000Runs.length),
+        note: "K=1000 同步连续更新总墙钟 ÷ 1000（5 次重复），把 0.1ms 时钟量化摊薄到每槽 <0.0001ms",
+      },
+      genericRuntimeWrapperK100: {
+        runs: genericBatchRuns,
+        amortizedMsStats: summarizeStats(genericBatchRuns.map((b) => b.amortizedPerSlotMs)),
+        note: '同一 MountDrawPlan 上 options.genericRuntimePath=true（走 src/runtime updateTextSlot + InstanceStore.writeSlotOps + DirtyTracker.snapshot）的 K=100 对照组',
+      },
+      float32ControlK100: {
+        runs: controlRuns,
+        amortizedMeanMs: round6(controlRuns.reduce((a, b) => a + b.amortizedPerWriteMs, 0) / controlRuns.length),
+      },
+      kernelPathEvidence: {
+        wasmInstantiateStreamingCallsTotal: activeKernelProbe.wasmInstantiateStreamingCalls,
+        wasmInstantiateCallsTotal: activeKernelProbe.wasmInstantiateCalls,
+        kernelStepWrappedCallsTotal: activeKernelProbe.kernelStepCalls - kernelBefore,
+        canvasMeasureTextCallsTotalDuringScenario: (probe ? probe.count : 0) - measureBefore,
+        atlasBuildMeasureTextCallsOnceAtInit: apiState.prototypeBuildMeasureTextCalls,
+        runtimeMetricsDelta: {
+          slotWrites: afterBurst.slotWrites - metricsBeforeBurst.slotWrites,
+          patchSlots: afterBurst.tierCounts.patchSlots - metricsBeforeBurst.tierCounts.patchSlots,
+          l1: afterBurst.tierCounts.l1 - metricsBeforeBurst.tierCounts.l1,
+          l2: afterBurst.tierCounts.l2 - metricsBeforeBurst.tierCounts.l2,
+          l3: afterBurst.tierCounts.l3 - metricsBeforeBurst.tierCounts.l3,
+          kernelSteps: afterBurst.tierCounts.kernelSteps - metricsBeforeBurst.tierCounts.kernelSteps,
+          measureTextCalls: afterBurst.tierCounts.measureTextCalls - metricsBeforeBurst.tierCounts.measureTextCalls,
+        },
+      },
+      componentCount: mountRes.info.inventory.componentCount,
+      vecInstanceCount: mountRes.info.inventory.vecInstanceCount,
+      infoMountTiming: mountRes.info.mountTiming,
+    };
+  }
+
+  function rectsIntersect(a, b) {
+    return a[0] < b[0] + b[2] && a[0] + (a[2] - a[0]) > b[0] && a[1] < b[1] + b[3] && a[3] > b[1];
+  }
+
+  async function runScrollScenario(scrollOptions = {}) {
+    const framesCount = scrollOptions.frames || 30;
+    const travelPx = scrollOptions.travelPx || DECK_SCROLL_TRAVEL_PX;
+    const viewportRect = [DECK_VIEWPORT.x, DECK_VIEWPORT.y, DECK_VIEWPORT.width, DECK_VIEWPORT.height];
+    const bundle = normalizeBundle(createDeckBundle());
+    const instances = [
+      ...buildDeckShellInstances(),
+      ...buildDeckCardInstances({ count: 22, selectedIndex: 2 }),
+    ];
+    // Normalize base positions explicitly so the independent trajectory state is 100% caller-owned.
+    instances.forEach((inst, idx) => {
+      if (inst.template === 'cardTile') {
+        const ci = Number(inst.key.split('-')[1]);
+        inst.x = 22 + (ci % 3) * 122;
+        inst.y = DECK_VIEWPORT.y + 8 + Math.floor(ci / 3) * 136;
+      }
+    });
+    const mountRes = mountIR(bundle, instances, { dpr: window.devicePixelRatio || 1 });
+    for (let i = 0; i < 3; i += 1) await runNextRafFrame('scroll-warmup');
+
+    // Independent caller-owned oracle state — built ONLY from input instances[] and our own input values.
+    const independentInputs = {};
+    for (const inst of instances) {
+      const compiled = bundle.templates[inst.template];
+      const defaultVals = {};
+      for (const s of compiled.slots) {
+        if (inst.slots && Object.prototype.hasOwnProperty.call(inst.slots, s.name)) defaultVals[s.name] = inst.slots[s.name];
+        else if (s.initialValue !== undefined) defaultVals[s.name] = s.initialValue;
+      }
+      independentInputs[inst.key] = {
+        placement: { key: inst.key, x: inst.x, y: inst.y, offsetX: 0, offsetY: 0 },
+        logicalValues: defaultVals,
+        baseX: inst.x,
+        baseY: inst.y,
+      };
+    }
+
+    const drawPlan = apiState.drawPlan;
+    const probe = window.__mountIRMeasureTextProbe;
+    const runtime = apiState.runtime;
+    const metricsBefore = runtime.snapshotMetrics();
+    const measureBefore = probe ? probe.count : 0;
+    const kernelBefore = activeKernelProbe.kernelStepCalls;
+    const fboBefore = apiState.renderer.state.segmentFboRebuilds;
+    const texRebuildBefore = apiState.renderer.state.segmentTextureRebuilds;
+
+    const frames = [];
+    let maxOracleAbsDiffAcross30Frames = 0;
+    let maxScreenYFormulaErrorPx = 0;
+    let minVisibleCardsAcross30Frames = Infinity;
+    let allFrameOraclesOk = true;
+    const guard = {
+      metricsRev: runtime.g0Defaults.metricsRev,
+      rootPx: runtime.g0Defaults.rootPx,
+      widthChanged: false,
+      advancesChanged: false,
+    };
+
+    for (let fIdx = 0; fIdx < framesCount; fIdx += 1) {
+      const result = await new Promise((resolve) => {
+        requestAnimationFrame((ts) => {
+          const progress = fIdx / (framesCount - 1);
+          const nextScrollTop = Math.round(travelPx * Math.sin(Math.PI * progress) * 1000) / 1000;
+
+          const u0 = performance.now();
+          // updateGeometryOffset sets ABSOLUTE G0 offset — pass target absolute offset (0, -nextScrollTop).
+          for (let i = 0; i < 22; i += 1) {
+            drawPlan.translateComponent(`card-${i}`, 0, -nextScrollTop, guard);
+            independentInputs[`card-${i}`].placement.offsetX = 0;
+            independentInputs[`card-${i}`].placement.offsetY = Math.fround(-nextScrollTop);
+          }
+          const u1 = performance.now();
+
+          const mBefore = probe ? probe.count : 0;
+          const kBefore = activeKernelProbe.kernelStepCalls;
+          const f = apiState.renderer.renderFrame('deck-scroll-geometry-offset', { syncGpu: false, rafTimestamp: ts });
+
+          // Independent box oracle verification per frame
+          const oracle = verifyLogicalBoxesIndependent(independentInputs, 0.01);
+          if (!oracle.ok) allFrameOraclesOk = false;
+          if (oracle.maxAbsDiffPx > maxOracleAbsDiffAcross30Frames) maxOracleAbsDiffAcross30Frames = oracle.maxAbsDiffPx;
+
+          // Independent screen-Y assertion (never reads g0): find card body boxes and compare top-left y to baseY - scrollTop.
+          const actualBoxes = drawPlan.getLogicalBoxes();
+          let visibleActual = 0;
+          let visibleExpected = 0;
+          let minY = Infinity;
+          let maxY = -Infinity;
+          for (let i = 0; i < 22; i += 1) {
+            const baseY = independentInputs[`card-${i}`].baseY;
+            const expectedTopY = baseY - nextScrollTop;
+            const expectedCardRect = [independentInputs[`card-${i}`].baseX, expectedTopY, 108, 138];
+            const expIntersects = rectsIntersect([expectedCardRect[0], expectedCardRect[1], expectedCardRect[2] - expectedCardRect[0], expectedCardRect[3] - expectedCardRect[1]], viewportRect);
+            if (expIntersects) visibleExpected += 1;
+          }
+          for (const b of actualBoxes) {
+            if (b.componentKey.startsWith('card-') && b.primMode === 2) {
+              const topY = b.rect[1];
+              const expectedTopY = independentInputs[b.componentKey].baseY - nextScrollTop;
+              const err = Math.abs(topY - expectedTopY);
+              if (err > maxScreenYFormulaErrorPx) maxScreenYFormulaErrorPx = err;
+              if (topY < minY) minY = topY;
+              if (topY > maxY) maxY = topY;
+              const cardW = b.rect[2] - b.rect[0];
+              const cardH = b.rect[3] - b.rect[1];
+              if (rectsIntersect([b.rect[0], b.rect[1], cardW, cardH], viewportRect)) visibleActual += 1;
+            }
+          }
+          if (visibleActual < minVisibleCardsAcross30Frames) minVisibleCardsAcross30Frames = visibleActual;
+
+          resolve({
+            frameIndex: fIdx,
+            scrollTop: nextScrollTop,
+            originUpdateMs: round6(u1 - u0),
+            frameMs: f.frameMs,
+            drawMs: f.drawMs,
+            uploadMs: f.uploadMs,
+            gpuMs: f.gpuMs,
+            rafIntervalMs: f.rafIntervalMs,
+            drawCallsTotal: f.drawCallsTotal,
+            instancesDrawn: f.instancesDrawn,
+            useProgram: f.useProgram,
+            programSwitches: f.programSwitches,
+            bindFramebuffer: f.bindFramebuffer,
+            bufferSubDataCalls: f.bufferSubDataCalls,
+            bufferSubDataBytes: f.bufferSubDataBytes,
+            measureTextDelta: (probe ? probe.count : 0) - mBefore,
+            kernelDelta: activeKernelProbe.kernelStepCalls - kBefore,
+            visibleCardsActual: visibleActual,
+            visibleCardsExpected: visibleExpected,
+            cardTopYMin: round6(minY),
+            cardTopYMax: round6(maxY),
+            oracleOk: oracle.ok,
+            oracleMaxAbsDiffPx: oracle.maxAbsDiffPx,
+          });
+        });
+      });
+      frames.push(result);
+    }
+
+    const finalGlFrame = apiState.renderer.renderFrame('scroll-settled-glFinish', { syncGpu: true });
+    const fboAfter = apiState.renderer.state.segmentFboRebuilds;
+    const texRebuildAfter = apiState.renderer.state.segmentTextureRebuilds;
+    const metricsAfter = runtime.snapshotMetrics();
+    const drawSegments = drawPlan.getDrawSegments();
+
+    // Final settle position check: last frame scrollTop is 0 (sin(pi)=0) -> cards must return to baseY (<0.05px).
+    const finalScrollTop = frames[frames.length - 1].scrollTop;
+    let maxFinalReturnToBaseYErrPx = 0;
+    for (const b of drawPlan.getLogicalBoxes()) {
+      if (b.componentKey.startsWith('card-') && b.primMode === 2) {
+        const expectedTop = independentInputs[b.componentKey].baseY - finalScrollTop;
+        const err = Math.abs(b.rect[1] - expectedTop);
+        if (err > maxFinalReturnToBaseYErrPx) maxFinalReturnToBaseYErrPx = err;
+      }
+    }
+
+    return {
+      scenario: 'm1-deck-scroll-origin-offset',
+      framesCount,
+      travelPx,
+      viewportRect,
+      scrollTopStart: frames[0] ? frames[0].scrollTop : 0,
+      scrollTopMax: Math.max(...frames.map((f) => f.scrollTop)),
+      scrollTopEnd: finalScrollTop,
+      drawMsStats: summarizeStats(frames.map((f) => f.drawMs)),
+      frameMsStats: summarizeStats(frames.map((f) => f.frameMs)),
+      uploadMsStats: summarizeStats(frames.map((f) => f.uploadMs)),
+      originUpdateMsStats: summarizeStats(frames.map((f) => f.originUpdateMs)),
+      gpuMsStats: summarizeStats(frames.map((f) => f.gpuMs).filter((v) => v !== null)),
+      frameIntervalStatsMs: summarizeStats(frames.map((f) => f.rafIntervalMs).filter((v) => v !== null)),
+      finalGlFinishGpuMs: finalGlFrame.gpuMs,
+      glFinishFrameMs: finalGlFrame.frameMs,
+      drawCallsPerFrameStats: summarizeStats(frames.map((f) => f.drawCallsTotal)),
+      instancesDrawnPerFrameStats: summarizeStats(frames.map((f) => f.instancesDrawn)),
+      drawSegmentsCount: drawSegments.length,
+      independentPositionChecks: {
+        oracleReadsG0State: false,
+        oracleReadsRuntimeSlotValues: false,
+        allFrameOraclesOk,
+        maxOracleAbsDiffAcross30Frames,
+        maxScreenYFormulaErrorPx,
+        maxFinalReturnToBaseYErrPx,
+        minVisibleCardsActualAcross30Frames: minVisibleCardsAcross30Frames,
+        visibleCardsEndActual: frames[frames.length - 1].visibleCardsActual,
+        visibleCardsEndExpected: frames[frames.length - 1].visibleCardsExpected,
+        visibleAtMidpointActual: frames[Math.floor(framesCount / 2)].visibleCardsActual,
+        visibleAtMidpointExpected: frames[Math.floor(framesCount / 2)].visibleCardsExpected,
+        checksPass: allFrameOraclesOk
+          && maxOracleAbsDiffAcross30Frames <= 0.01
+          && maxScreenYFormulaErrorPx < 0.05
+          && maxFinalReturnToBaseYErrPx < 0.05
+          && minVisibleCardsAcross30Frames >= 5
+          && frames[frames.length - 1].visibleCardsActual >= 5,
+      },
+      bufferSubData: {
+        totalCalls: frames.reduce((a, f) => a + f.bufferSubDataCalls, 0),
+        totalBytes: frames.reduce((a, f) => a + f.bufferSubDataBytes, 0),
+        meanCallsPerFrame: round6(frames.reduce((a, f) => a + f.bufferSubDataCalls, 0) / frames.length),
+        meanBytesPerFrame: round6(frames.reduce((a, f) => a + f.bufferSubDataBytes, 0) / frames.length),
+        maxCallsPerFrame: Math.max(...frames.map((f) => f.bufferSubDataCalls)),
+        maxBytesPerFrame: Math.max(...frames.map((f) => f.bufferSubDataBytes)),
+        wholeInstanceBufferBytes: drawPlan.pool.slotCount * 208,
+      },
+      noSegmentFboRasterEvidence: {
+        segmentFboRebuildsBefore: fboBefore,
+        segmentFboRebuildsAfter: fboAfter,
+        segmentTextureRebuildsBefore: texRebuildBefore,
+        segmentTextureRebuildsAfter: texRebuildAfter,
+        bindFramebufferCallsDuring30Frames: frames.reduce((a, f) => a + f.bindFramebuffer, 0),
+        clearCallsPerFrame: frames[0] ? 1 : 0,
+        contextAttributes: apiState.renderer.contextAttributes,
+      },
+      kernelAndMeasureEvidence: {
+        kernelStepDelta: activeKernelProbe.kernelStepCalls - kernelBefore,
+        measureTextDelta: (probe ? probe.count : 0) - measureBefore,
+        runtimeTierCountsDelta: {
+          l1: metricsAfter.tierCounts.l1 - metricsBefore.tierCounts.l1,
+          l2: metricsAfter.tierCounts.l2 - metricsBefore.tierCounts.l2,
+          l3: metricsAfter.tierCounts.l3 - metricsBefore.tierCounts.l3,
+          kernelSteps: metricsAfter.tierCounts.kernelSteps - metricsBefore.tierCounts.kernelSteps,
+        },
+      },
+      frames: frames.map((f) => ({
+        frameIndex: f.frameIndex,
+        scrollTop: f.scrollTop,
+        drawMs: f.drawMs,
+        frameMs: f.frameMs,
+        rafIntervalMs: f.rafIntervalMs,
+        drawCallsTotal: f.drawCallsTotal,
+        instancesDrawn: f.instancesDrawn,
+        bufferSubDataCalls: f.bufferSubDataCalls,
+        bufferSubDataBytes: f.bufferSubDataBytes,
+        visibleCardsActual: f.visibleCardsActual,
+        cardTopYMin: f.cardTopYMin,
+        cardTopYMax: f.cardTopYMax,
+      })),
+      inventory: mountRes.info.inventory,
+    };
+  }
+
+  function getIndependentTrajectorySnapshot() {
+    // Deep copy of caller input trajectory snapshot (maintained by caller/test on updates).
+    const out = {};
+    for (const [k, v] of Object.entries(apiState.lastInputTrajectory || {})) out[k] = { placement: { ...v.placement }, logicalValues: { ...v.logicalValues } };
+    return out;
+  }
+
+  function verifyLogicalBoxesIndependent(independentInputs, tolerancePx = 0.01) {
+    const drawPlan = apiState.drawPlan;
+    if (!drawPlan) throw new Error('verifyLogicalBoxes before mountIR');
+    if (!independentInputs || typeof independentInputs !== 'object') {
+      throw new TypeError('verifyLogicalBoxesIndependent requires an independent input trajectory map (never reads g0/store)');
+    }
+    const actual = drawPlan.getLogicalBoxes();
+    const expected = [];
+    for (const comp of drawPlan.components) {
+      const entry = independentInputs[comp.key];
+      if (!entry) throw new Error(`missing independent oracle input for component '${comp.key}'`);
+      expected.push(...computeExpectedVecBoxes(comp.compiled, entry.placement, entry.logicalValues, glyphMetrics));
+    }
+    return compareLogicalBoxes(actual, expected, tolerancePx);
+  }
+
+  function runBoxNegativeControl(perturbationPx = 1) {
+    const actual = apiState.drawPlan.getLogicalBoxes();
+    const cleanExpected = actual.map((b) => ({ ...b, rect: b.rect.slice() }));
+    const cleanActual = actual.map((b) => ({ ...b, rect: b.rect.slice() }));
+    const perturbedActual = actual.map((b, i) => ({ ...b, rect: i === 0 ? [b.rect[0] + perturbationPx, b.rect[1], b.rect[2], b.rect[3]] : b.rect.slice() }));
+    const cleanResult = compareBoxesOracle(cleanActual, cleanExpected, 0.01);
+    const negativeResult = compareBoxesOracle(perturbedActual, cleanExpected, 0.01);
+    return {
+      perturbationPx,
+      cleanResultOk: cleanResult.ok,
+      oracleReturnedOk: negativeResult.ok,
+      oracleMaxAbsDiffPx: negativeResult.maxAbsDiffPx,
+      mismatchCount: negativeResult.mismatchCount,
+      rejectedProperly: cleanResult.ok === true && negativeResult.ok === false && negativeResult.maxAbsDiffPx >= perturbationPx - 1e-9,
+    };
+  }
+
+  // Expose synchronous batch helper that bypasses string->handle lookup overhead inside hot loop,
+  // while still calling the exact public drawPlan.updateSlot entry.
+
+
+  // Initialize GPU pipeline once at page boot and record cold GPU pipeline init wall time.
+  const tGpuBoot0 = performance.now();
+  ensureGpuPipeline(cssWidth, cssHeight, window.devicePixelRatio || 1);
+  const pageColdGpuPipelineInitMs = performance.now() - tGpuBoot0;
+
+  async function runKernelStepWrapperTeethCheck() {
+    const wasmBytes = new Uint8Array([
+      0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00,
+      0x01, 0x05, 0x01, 0x60, 0x00, 0x01, 0x7f,
+      0x03, 0x02, 0x01, 0x00,
+      0x07, 0x0f, 0x01, 0x0b, 0x6b, 0x65, 0x72, 0x6e, 0x65, 0x6c, 0x5f, 0x73, 0x74, 0x65, 0x70, 0x00, 0x00,
+      0x0a, 0x06, 0x01, 0x04, 0x00, 0x41, 0x00, 0x0b,
+    ]);
+    const before = activeKernelProbe.kernelStepCalls;
+    const instBefore = activeKernelProbe.wasmInstantiateCalls + activeKernelProbe.wasmInstantiateStreamingCalls;
+    const result = await WebAssembly.instantiate(wasmBytes);
+    const inst = result.instance || result;
+    const fn = inst.exports.kernel_step;
+    if (typeof fn !== 'function') return { ok: false, reason: 'export kernel_step missing on synthetic module' };
+    const ret = fn();
+    const afterCallDelta = activeKernelProbe.kernelStepCalls - before;
+    return {
+      ok: afterCallDelta === 1 && ret === 0,
+      wasmInstantiateDeltaDuringTeeth: activeKernelProbe.wasmInstantiateCalls + activeKernelProbe.wasmInstantiateStreamingCalls - instBefore,
+      kernelStepWrappedCallDelta: afterCallDelta,
+      returnedValue: ret,
+      wasmByteLength: wasmBytes.byteLength,
+      note: 'Synthetic standalone wasm module exporting kernel_step loaded via WebAssembly.instantiate AFTER prototype measurement; prototype L1/cold/scroll windows themselves loaded 0 wasm modules.',
+    };
+  }
+
+  window.mountIR = mountIR;
+  window.updateSlot = updateSlot;
+
+  const harness = {
+    get state() { return apiState; },
+    get drawPlan() { return apiState.drawPlan; },
+    get runtime() { return apiState.runtime; },
+    get renderer() { return apiState.renderer; },
+    mountIR,
+    updateSlot: (handleOrKey, slotName, value) => updateSlot(resolveHandle(handleOrKey), slotName, value),
+    resolveHandle,
+    runColdMountScenario,
+    runHudL1BurstScenario,
+    runScrollScenario,
+    runNextRafFrame,
+    getIndependentTrajectorySnapshot,
+    verifyLogicalBoxes: verifyLogicalBoxesIndependent,
+    verifyLogicalBoxesIndependent,
+    runBoxNegativeControl,
+    runKernelStepWrapperTeethCheck,
+    renderFrame: (reason, opts) => apiState.renderer.renderFrame(reason || 'manual', opts || {}),
+    normalizeAir1Bundle,
+    decodeAir1Meta(bytes) {
+      const d = decodeAir1WithM27(bytes);
+      return { byteLength: d.byteLength, magic: d.magic, sections: d.sections, templateCount: d.descriptors.length, totalSlotCount: d.descriptors.reduce((a, x) => a + x.slotCount, 0) };
+    },
+    measureTextProbe,
+    kernelProbe: activeKernelProbe,
+    presets: {
+      deck: createDeckBundle,
+      hud: createHudBundle,
+      full: createFullSceneBundle,
+      deckShellInstances: buildDeckShellInstances,
+      deckCardInstances: buildDeckCardInstances,
+      hudInstances: buildHudInstances,
+    },
+    createFallbackGlyphMetrics,
+    viewport: { width: cssWidth, height: cssHeight },
+    pageColdGpuPipelineInitMs,
+  };
+  window.__mountIR = harness;
+  return harness;
+}
+
+if (typeof window !== 'undefined' && typeof document !== 'undefined') {
+  window.__mountIRPageBootstrap = () => createMountIRPageApi();
+}

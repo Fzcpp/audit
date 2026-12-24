@@ -1,0 +1,3906 @@
+{
+  "schema": "audit-m35-mountir-results/v2",
+  "generatedAt": "2026-12-24T13:17:29.178Z",
+  "windowDeclaration": "腾讯云 Linux (audit-tencent) 非独占参考窗实测（远端一次只开 1 个 Chromium，不占用本机 Windows chrome.lock / slots）；非正式达标窗。",
+  "exclusivity": {
+    "chromeLockHeld": false,
+    "exclusiveWindowValid": false,
+    "windowValidNote": "Only 1 non-exclusive reference slot/mutex held; chrome.lock never acquired.",
+    "browserInstancesLaunched": 1
+  },
+  "environment": {
+    "mainRoot": "/home/ubuntu/audit-work/m35-mountir/audit",
+    "gitCommonDir": "",
+    "branch": "feat/audit-m1-mountir-end-to-end-prototype",
+    "baseHead": "r2-r1fixes",
+    "auditDir": "/home/ubuntu/audit-work/m35-mountir/audit",
+    "platform": "linux",
+    "release": "6.8.0-138-generic",
+    "node": "v22.14.0"
+  },
+  "versions": {
+    "playwright": "1.55.0",
+    "pngjs": "7.0.0"
+  },
+  "resolvedModulesFrom": "/opt/audit-runner-tools/node_modules/playwright/package.json",
+  "chromeExecutable": "playwright-default",
+  "slot": {
+    "lockName": "remote-mutex-pid-121534",
+    "pid": 121534,
+    "acquiredAt": "2026-12-24T13:17:29.180Z",
+    "waitedMs": 1,
+    "activeSlotsBefore": [],
+    "activeSlotsAfter": [
+      "remote-mutex-pid-121534"
+    ],
+    "chromeLockHeld": false,
+    "lockScope": "remote-linux-process-mutex (Ubuntu audit-tencent; local Windows .team/slots untouched)"
+  },
+  "dprEvidence": {
+    "1": {
+      "dpr": 1,
+      "coldMount": {
+        "scenario": "m1-cold-mount-prototype",
+        "preMountCompositorWarmupRafFrames": 2,
+        "templateBundleId": "m1-mountir-e2e-bundle",
+        "inventory": {
+          "componentCount": 29,
+          "logicalNodes": 211,
+          "vecInstanceCount": 333,
+          "packedSlotCount": 333,
+          "vectorInstances": 196,
+          "glyphInstances": 137,
+          "prototypeTextBlocks": 0,
+          "drawSegmentsInitial": 3,
+          "templateCount": 4,
+          "templates": [
+            {
+              "name": "deckShell",
+              "templateId": "mountir.cr.deck-shell",
+              "componentShapeKey": "cr.deck-shell/v1",
+              "skeletonElementCount": 10
+            },
+            {
+              "name": "cardTile",
+              "templateId": "mountir.cr.card-tile",
+              "componentShapeKey": "cr.card-tile/v1",
+              "skeletonElementCount": 7
+            },
+            {
+              "name": "battleHud",
+              "templateId": "mountir.cr.battle-hud",
+              "componentShapeKey": "cr.battle-hud/v1",
+              "skeletonElementCount": 12
+            },
+            {
+              "name": "handCard",
+              "templateId": "mountir.cr.hand-card",
+              "componentShapeKey": "cr.hand-card/v1",
+              "skeletonElementCount": 7
+            }
+          ]
+        },
+        "mountTiming": {
+          "syncTotalMs": 23.7,
+          "normalizeMs": 1.3,
+          "runtimeAndTemplatePrepMs": 0.6,
+          "mountInstancesMs": 20.9,
+          "gpuParamUploadMs": 0.3,
+          "firstFrameSubmitMs": 0.6,
+          "firstFrameSubmitMsInRenderer": 0.6,
+          "sharedGpuPipelineInitMsOnceAtPageBoot": 45.8,
+          "gpuPipelinePreInitialized": true,
+          "note": "GPU pipeline (WebGL2 context + program/VAO/quad VBO/glyph texture) initialized once per page; mountIR compiles template slots, mounts instances, uploads instance VBO and submits 1 real first frame without hidden gl.finish."
+        },
+        "coldSyncMs": 25.4,
+        "firstFrameMsAfterMount": 0.6,
+        "firstFrameSubmitMsMeasured": 0.6,
+        "peakFrameMsWindow": 0.6,
+        "peakFrameMsRafOnly": 0.2,
+        "frameMsStatsRafWindow": {
+          "n": 4,
+          "mean": 0.175,
+          "p50": 0.2,
+          "p95": 0.2,
+          "p99": 0.2,
+          "min": 0.1,
+          "max": 0.2
+        },
+        "drawMsStatsRafWindow": {
+          "n": 4,
+          "mean": 0.15,
+          "p50": 0.1,
+          "p95": 0.2,
+          "p99": 0.2,
+          "min": 0.1,
+          "max": 0.2
+        },
+        "frameIntervalStatsMs": {
+          "n": 4,
+          "mean": 187.5,
+          "p50": 150,
+          "p95": 283.4,
+          "p99": 283.4,
+          "min": 150,
+          "max": 283.4
+        },
+        "longFramesGt25ms": 4,
+        "longFramesGt40ms": 4,
+        "rowT": 283.3,
+        "rowTDefinition": "tTrigger before mountIR -> performance.now() at end of rAF callback carrying peak frameMs (includes rAF alignment)",
+        "rowTToFirstRafCallbackMs": 283.3,
+        "wallToSettled": 761.8000000007451,
+        "wallToSettledDefinition": "performance.now() - tTrigger at checkpoint after >=4 consecutive rAF frames with 0 bufferSubData uploads and matching instance/draw signature, confirmed by gl.finish() once (docs/06 §2.3)",
+        "settledGlFinishFrameMs": 0.4,
+        "drawCallsPerSteadyFrame": 3,
+        "expectedDrawCallsPerSteadyFrame": 3,
+        "steadyFrame": {
+          "rafIntervalMs": 166.6,
+          "frameMs": 0.1,
+          "drawMs": 0.1,
+          "drawCallsTotal": 3,
+          "bufferSubDataCalls": 0,
+          "bufferSubDataBytes": 0,
+          "callbackJsMs": 0.1
+        },
+        "steadyGlFinishFrame": {
+          "reason": "cold-mount-settled-checkpoint",
+          "frameMs": 0.4,
+          "drawMs": 0.4,
+          "uploadMs": 0,
+          "gpuMs": null,
+          "drawCallsTotal": 3,
+          "draws": {
+            "drawArrays": 0,
+            "drawArraysInstanced": 3,
+            "drawElements": 0,
+            "drawElementsInstanced": 0
+          },
+          "instancesDrawn": 333,
+          "drawSegments": 3,
+          "useProgram": 1,
+          "programSwitches": 0,
+          "bindFramebuffer": 0,
+          "bufferSubDataCalls": 0,
+          "bufferSubDataBytes": 0,
+          "bufferSubDataRanges": [],
+          "scissorCalls": 1,
+          "clearCalls": 1,
+          "readPixelsCalls": 0,
+          "finishCalls": 1,
+          "rafIntervalMs": 0,
+          "rafTimestamp": 1031.5
+        },
+        "drawSegments": [
+          {
+            "scissorId": 0,
+            "firstInstance": 0,
+            "count": 17
+          },
+          {
+            "scissorId": 1,
+            "firstInstance": 17,
+            "count": 242
+          },
+          {
+            "scissorId": 0,
+            "firstInstance": 259,
+            "count": 74
+          }
+        ],
+        "kernelPathEvidence": {
+          "wasmInstantiateCallsDuringMountIR": 0,
+          "measureTextCallsDuringMountIR": 0,
+          "runtimeMetricsAfterMount": {
+            "tierCounts": {
+              "l1": 88,
+              "l2": 0,
+              "l3": 0,
+              "l1ToL2": 0,
+              "l1ToL3": 0,
+              "l2ToL1": 0,
+              "l2ToL3": 0,
+              "l3ToL1": 0,
+              "l3ToL2": 0,
+              "circuitOpened": 0,
+              "pinnedComponents": 0,
+              "circuitResets": 0,
+              "fullTreeScans": 0,
+              "kernelSteps": 0,
+              "measureTextCalls": 0,
+              "patchSlots": 123,
+              "deepReads": 0
+            },
+            "slotWrites": 123,
+            "kernelStepCalls": 0,
+            "measureTextCalls": 0,
+            "fallbackCounts": [
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0
+            ],
+            "fallbackReasonCounts": [
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0
+            ]
+          }
+        },
+        "handlesSample": {
+          "shell": 1,
+          "hud": 24,
+          "card0": 2
+        }
+      },
+      "initialBoxes": {
+        "ok": true,
+        "countActual": 333,
+        "countExpected": 333,
+        "countMismatch": false,
+        "maxAbsDiffPx": 0.0000152587890625,
+        "meanAbsDiffPx": 5.7277736721096096e-8,
+        "comparedCoords": 1332,
+        "comparedBoxes": 333,
+        "mismatches": [],
+        "mismatchCount": 0,
+        "tolerancePx": 0.01
+      },
+      "hudVisibilityProbe": {
+        "leftCrownPillPixel": [
+          36,
+          102,
+          199,
+          255
+        ],
+        "handCardPixel": [
+          224,
+          163,
+          61,
+          255
+        ],
+        "hudVisible": true,
+        "handVisible": true
+      },
+      "boxesAfterUpdate": {
+        "ok": true,
+        "countActual": 333,
+        "countExpected": 333,
+        "countMismatch": false,
+        "maxAbsDiffPx": 0.0000152587890625,
+        "meanAbsDiffPx": 4.5822189376876876e-8,
+        "comparedCoords": 1332,
+        "comparedBoxes": 333,
+        "mismatches": [],
+        "mismatchCount": 0,
+        "tolerancePx": 0.01
+      },
+      "postUpdateFrames": [
+        {
+          "reason": "after-update-raf-1",
+          "frameMs": 0.5,
+          "drawMs": 0.3,
+          "uploadMs": 0.2,
+          "gpuMs": null,
+          "drawCallsTotal": 3,
+          "draws": {
+            "drawArrays": 0,
+            "drawArraysInstanced": 3,
+            "drawElements": 0,
+            "drawElementsInstanced": 0
+          },
+          "instancesDrawn": 333,
+          "drawSegments": 3,
+          "useProgram": 1,
+          "programSwitches": 0,
+          "bindFramebuffer": 0,
+          "bufferSubDataCalls": 12,
+          "bufferSubDataBytes": 72,
+          "bufferSubDataRanges": [
+            {
+              "byteOffset": 5656,
+              "byteLength": 4
+            },
+            {
+              "byteOffset": 9152,
+              "byteLength": 16
+            },
+            {
+              "byteOffset": 9728,
+              "byteLength": 4
+            },
+            {
+              "byteOffset": 10232,
+              "byteLength": 4
+            },
+            {
+              "byteOffset": 54864,
+              "byteLength": 4
+            },
+            {
+              "byteOffset": 55280,
+              "byteLength": 4
+            },
+            {
+              "byteOffset": 55488,
+              "byteLength": 4
+            },
+            {
+              "byteOffset": 55904,
+              "byteLength": 4
+            },
+            {
+              "byteOffset": 56528,
+              "byteLength": 4
+            },
+            {
+              "byteOffset": 56992,
+              "byteLength": 16
+            },
+            {
+              "byteOffset": 57568,
+              "byteLength": 4
+            },
+            {
+              "byteOffset": 59944,
+              "byteLength": 4
+            }
+          ],
+          "scissorCalls": 1,
+          "clearCalls": 1,
+          "readPixelsCalls": 0,
+          "finishCalls": 0,
+          "rafIntervalMs": 400,
+          "rafTimestamp": 1431.5
+        },
+        {
+          "reason": "after-update-raf-2",
+          "frameMs": 1.9,
+          "drawMs": 1.9,
+          "uploadMs": 0,
+          "gpuMs": null,
+          "drawCallsTotal": 3,
+          "draws": {
+            "drawArrays": 0,
+            "drawArraysInstanced": 3,
+            "drawElements": 0,
+            "drawElementsInstanced": 0
+          },
+          "instancesDrawn": 333,
+          "drawSegments": 3,
+          "useProgram": 1,
+          "programSwitches": 0,
+          "bindFramebuffer": 0,
+          "bufferSubDataCalls": 0,
+          "bufferSubDataBytes": 0,
+          "bufferSubDataRanges": [],
+          "scissorCalls": 1,
+          "clearCalls": 1,
+          "readPixelsCalls": 0,
+          "finishCalls": 0,
+          "rafIntervalMs": 166.7,
+          "rafTimestamp": 1598.2
+        }
+      ],
+      "negativeControl": {
+        "perturbationPx": 1,
+        "cleanResultOk": true,
+        "oracleReturnedOk": false,
+        "oracleMaxAbsDiffPx": 1,
+        "mismatchCount": 1,
+        "rejectedProperly": true
+      },
+      "measureTextProbeSelfTestDelta": 1,
+      "viewportActual": {
+        "innerWidth": 390,
+        "innerHeight": 844,
+        "devicePixelRatio": 1,
+        "canvasCssWidth": 390,
+        "canvasCssHeight": 844,
+        "canvasBackingWidth": 390,
+        "canvasBackingHeight": 844,
+        "crossOriginIsolated": false
+      },
+      "runtimeMetricsSnapshotAfterScene": {
+        "tierCounts": {
+          "l1": 98,
+          "l2": 0,
+          "l3": 0,
+          "l1ToL2": 0,
+          "l1ToL3": 0,
+          "l2ToL1": 0,
+          "l2ToL3": 0,
+          "l3ToL1": 0,
+          "l3ToL2": 0,
+          "circuitOpened": 0,
+          "pinnedComponents": 0,
+          "circuitResets": 0,
+          "fullTreeScans": 0,
+          "kernelSteps": 0,
+          "measureTextCalls": 0,
+          "patchSlots": 138,
+          "deepReads": 0
+        },
+        "slotWrites": 138,
+        "kernelStepCalls": 0,
+        "measureTextCalls": 0,
+        "fallbackCounts": [
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "fallbackReasonCounts": [
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0
+        ]
+      },
+      "glGetErrorAtEnd": 0,
+      "pageErrors": [],
+      "consoleErrors": [],
+      "networkRequestCount": 28,
+      "nonLocalRequestCount": 0,
+      "screenshots": {
+        "initial": {
+          "file": "dpr1-initial.png",
+          "width": 390,
+          "height": 844,
+          "uniqueRgbColors": 2335,
+          "dominantColorShare": 0.1384,
+          "nonDominantPixelShare": 0.8616
+        },
+        "updated": {
+          "file": "dpr1-updated.png",
+          "width": 390,
+          "height": 844,
+          "uniqueRgbColors": 2315,
+          "dominantColorShare": 0.1384,
+          "nonDominantPixelShare": 0.8616
+        },
+        "initialVsUpdatedPixelDiff": {
+          "totalPixels": 329160,
+          "changedPixels": 5974,
+          "changedShare": 0.018149
+        }
+      }
+    },
+    "2": {
+      "dpr": 2,
+      "coldMount": {
+        "scenario": "m1-cold-mount-prototype",
+        "preMountCompositorWarmupRafFrames": 2,
+        "templateBundleId": "m1-mountir-e2e-bundle",
+        "inventory": {
+          "componentCount": 29,
+          "logicalNodes": 211,
+          "vecInstanceCount": 333,
+          "packedSlotCount": 333,
+          "vectorInstances": 196,
+          "glyphInstances": 137,
+          "prototypeTextBlocks": 0,
+          "drawSegmentsInitial": 3,
+          "templateCount": 4,
+          "templates": [
+            {
+              "name": "deckShell",
+              "templateId": "mountir.cr.deck-shell",
+              "componentShapeKey": "cr.deck-shell/v1",
+              "skeletonElementCount": 10
+            },
+            {
+              "name": "cardTile",
+              "templateId": "mountir.cr.card-tile",
+              "componentShapeKey": "cr.card-tile/v1",
+              "skeletonElementCount": 7
+            },
+            {
+              "name": "battleHud",
+              "templateId": "mountir.cr.battle-hud",
+              "componentShapeKey": "cr.battle-hud/v1",
+              "skeletonElementCount": 12
+            },
+            {
+              "name": "handCard",
+              "templateId": "mountir.cr.hand-card",
+              "componentShapeKey": "cr.hand-card/v1",
+              "skeletonElementCount": 7
+            }
+          ]
+        },
+        "mountTiming": {
+          "syncTotalMs": 19.8,
+          "normalizeMs": 1.1,
+          "runtimeAndTemplatePrepMs": 0.3,
+          "mountInstancesMs": 17.3,
+          "gpuParamUploadMs": 0.6,
+          "firstFrameSubmitMs": 0.5,
+          "firstFrameSubmitMsInRenderer": 0.4,
+          "sharedGpuPipelineInitMsOnceAtPageBoot": 24.1,
+          "gpuPipelinePreInitialized": true,
+          "note": "GPU pipeline (WebGL2 context + program/VAO/quad VBO/glyph texture) initialized once per page; mountIR compiles template slots, mounts instances, uploads instance VBO and submits 1 real first frame without hidden gl.finish."
+        },
+        "coldSyncMs": 21.2,
+        "firstFrameMsAfterMount": 0.4,
+        "firstFrameSubmitMsMeasured": 0.5,
+        "peakFrameMsWindow": 0.4,
+        "peakFrameMsRafOnly": 0.2,
+        "frameMsStatsRafWindow": {
+          "n": 4,
+          "mean": 0.125,
+          "p50": 0.1,
+          "p95": 0.2,
+          "p99": 0.2,
+          "min": 0.1,
+          "max": 0.2
+        },
+        "drawMsStatsRafWindow": {
+          "n": 4,
+          "mean": 0.1,
+          "p50": 0.1,
+          "p95": 0.1,
+          "p99": 0.1,
+          "min": 0.1,
+          "max": 0.1
+        },
+        "frameIntervalStatsMs": {
+          "n": 4,
+          "mean": 429.15,
+          "p50": 383.4,
+          "p95": 550,
+          "p99": 550,
+          "min": 366.6,
+          "max": 550
+        },
+        "longFramesGt25ms": 4,
+        "longFramesGt40ms": 4,
+        "rowT": 1719.3,
+        "rowTDefinition": "tTrigger before mountIR -> performance.now() at end of rAF callback carrying peak frameMs (includes rAF alignment)",
+        "rowTToFirstRafCallbackMs": 541.8,
+        "wallToSettled": 1719.6000000014901,
+        "wallToSettledDefinition": "performance.now() - tTrigger at checkpoint after >=4 consecutive rAF frames with 0 bufferSubData uploads and matching instance/draw signature, confirmed by gl.finish() once (docs/06 §2.3)",
+        "settledGlFinishFrameMs": 0.3,
+        "drawCallsPerSteadyFrame": 3,
+        "expectedDrawCallsPerSteadyFrame": 3,
+        "steadyFrame": {
+          "rafIntervalMs": 416.6,
+          "frameMs": 0.2,
+          "drawMs": 0.1,
+          "drawCallsTotal": 3,
+          "bufferSubDataCalls": 0,
+          "bufferSubDataBytes": 0,
+          "callbackJsMs": 0.2
+        },
+        "steadyGlFinishFrame": {
+          "reason": "cold-mount-settled-checkpoint",
+          "frameMs": 0.3,
+          "drawMs": 0.3,
+          "uploadMs": 0,
+          "gpuMs": null,
+          "drawCallsTotal": 3,
+          "draws": {
+            "drawArrays": 0,
+            "drawArraysInstanced": 3,
+            "drawElements": 0,
+            "drawElementsInstanced": 0
+          },
+          "instancesDrawn": 333,
+          "drawSegments": 3,
+          "useProgram": 1,
+          "programSwitches": 0,
+          "bindFramebuffer": 0,
+          "bufferSubDataCalls": 0,
+          "bufferSubDataBytes": 0,
+          "bufferSubDataRanges": [],
+          "scissorCalls": 1,
+          "clearCalls": 1,
+          "readPixelsCalls": 0,
+          "finishCalls": 1,
+          "rafIntervalMs": 0,
+          "rafTimestamp": 1913.1
+        },
+        "drawSegments": [
+          {
+            "scissorId": 0,
+            "firstInstance": 0,
+            "count": 17
+          },
+          {
+            "scissorId": 1,
+            "firstInstance": 17,
+            "count": 242
+          },
+          {
+            "scissorId": 0,
+            "firstInstance": 259,
+            "count": 74
+          }
+        ],
+        "kernelPathEvidence": {
+          "wasmInstantiateCallsDuringMountIR": 0,
+          "measureTextCallsDuringMountIR": 0,
+          "runtimeMetricsAfterMount": {
+            "tierCounts": {
+              "l1": 88,
+              "l2": 0,
+              "l3": 0,
+              "l1ToL2": 0,
+              "l1ToL3": 0,
+              "l2ToL1": 0,
+              "l2ToL3": 0,
+              "l3ToL1": 0,
+              "l3ToL2": 0,
+              "circuitOpened": 0,
+              "pinnedComponents": 0,
+              "circuitResets": 0,
+              "fullTreeScans": 0,
+              "kernelSteps": 0,
+              "measureTextCalls": 0,
+              "patchSlots": 123,
+              "deepReads": 0
+            },
+            "slotWrites": 123,
+            "kernelStepCalls": 0,
+            "measureTextCalls": 0,
+            "fallbackCounts": [
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0
+            ],
+            "fallbackReasonCounts": [
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0,
+              0
+            ]
+          }
+        },
+        "handlesSample": {
+          "shell": 1,
+          "hud": 24,
+          "card0": 2
+        }
+      },
+      "initialBoxes": {
+        "ok": true,
+        "countActual": 333,
+        "countExpected": 333,
+        "countMismatch": false,
+        "maxAbsDiffPx": 0.0000152587890625,
+        "meanAbsDiffPx": 5.7277736721096096e-8,
+        "comparedCoords": 1332,
+        "comparedBoxes": 333,
+        "mismatches": [],
+        "mismatchCount": 0,
+        "tolerancePx": 0.01
+      },
+      "hudVisibilityProbe": {
+        "leftCrownPillPixel": [
+          36,
+          102,
+          199,
+          255
+        ],
+        "handCardPixel": [
+          224,
+          163,
+          61,
+          255
+        ],
+        "hudVisible": true,
+        "handVisible": true
+      },
+      "boxesAfterUpdate": {
+        "ok": true,
+        "countActual": 333,
+        "countExpected": 333,
+        "countMismatch": false,
+        "maxAbsDiffPx": 0.0000152587890625,
+        "meanAbsDiffPx": 4.5822189376876876e-8,
+        "comparedCoords": 1332,
+        "comparedBoxes": 333,
+        "mismatches": [],
+        "mismatchCount": 0,
+        "tolerancePx": 0.01
+      },
+      "postUpdateFrames": [
+        {
+          "reason": "after-update-raf-1",
+          "frameMs": 0.3,
+          "drawMs": 0.2,
+          "uploadMs": 0.1,
+          "gpuMs": null,
+          "drawCallsTotal": 3,
+          "draws": {
+            "drawArrays": 0,
+            "drawArraysInstanced": 3,
+            "drawElements": 0,
+            "drawElementsInstanced": 0
+          },
+          "instancesDrawn": 333,
+          "drawSegments": 3,
+          "useProgram": 1,
+          "programSwitches": 0,
+          "bindFramebuffer": 0,
+          "bufferSubDataCalls": 12,
+          "bufferSubDataBytes": 72,
+          "bufferSubDataRanges": [
+            {
+              "byteOffset": 5656,
+              "byteLength": 4
+            },
+            {
+              "byteOffset": 9152,
+              "byteLength": 16
+            },
+            {
+              "byteOffset": 9728,
+              "byteLength": 4
+            },
+            {
+              "byteOffset": 10232,
+              "byteLength": 4
+            },
+            {
+              "byteOffset": 54864,
+              "byteLength": 4
+            },
+            {
+              "byteOffset": 55280,
+              "byteLength": 4
+            },
+            {
+              "byteOffset": 55488,
+              "byteLength": 4
+            },
+            {
+              "byteOffset": 55904,
+              "byteLength": 4
+            },
+            {
+              "byteOffset": 56528,
+              "byteLength": 4
+            },
+            {
+              "byteOffset": 56992,
+              "byteLength": 16
+            },
+            {
+              "byteOffset": 57568,
+              "byteLength": 4
+            },
+            {
+              "byteOffset": 59944,
+              "byteLength": 4
+            }
+          ],
+          "scissorCalls": 1,
+          "clearCalls": 1,
+          "readPixelsCalls": 0,
+          "finishCalls": 0,
+          "rafIntervalMs": 933.3,
+          "rafTimestamp": 2846.4
+        },
+        {
+          "reason": "after-update-raf-2",
+          "frameMs": 0.2,
+          "drawMs": 0.1,
+          "uploadMs": 0.1,
+          "gpuMs": null,
+          "drawCallsTotal": 3,
+          "draws": {
+            "drawArrays": 0,
+            "drawArraysInstanced": 3,
+            "drawElements": 0,
+            "drawElementsInstanced": 0
+          },
+          "instancesDrawn": 333,
+          "drawSegments": 3,
+          "useProgram": 1,
+          "programSwitches": 0,
+          "bindFramebuffer": 0,
+          "bufferSubDataCalls": 0,
+          "bufferSubDataBytes": 0,
+          "bufferSubDataRanges": [],
+          "scissorCalls": 1,
+          "clearCalls": 1,
+          "readPixelsCalls": 0,
+          "finishCalls": 0,
+          "rafIntervalMs": 366.6,
+          "rafTimestamp": 3213
+        }
+      ],
+      "negativeControl": {
+        "perturbationPx": 1,
+        "cleanResultOk": true,
+        "oracleReturnedOk": false,
+        "oracleMaxAbsDiffPx": 1,
+        "mismatchCount": 1,
+        "rejectedProperly": true
+      },
+      "measureTextProbeSelfTestDelta": 1,
+      "viewportActual": {
+        "innerWidth": 390,
+        "innerHeight": 844,
+        "devicePixelRatio": 2,
+        "canvasCssWidth": 390,
+        "canvasCssHeight": 844,
+        "canvasBackingWidth": 780,
+        "canvasBackingHeight": 1688,
+        "crossOriginIsolated": false
+      },
+      "runtimeMetricsSnapshotAfterScene": {
+        "tierCounts": {
+          "l1": 98,
+          "l2": 0,
+          "l3": 0,
+          "l1ToL2": 0,
+          "l1ToL3": 0,
+          "l2ToL1": 0,
+          "l2ToL3": 0,
+          "l3ToL1": 0,
+          "l3ToL2": 0,
+          "circuitOpened": 0,
+          "pinnedComponents": 0,
+          "circuitResets": 0,
+          "fullTreeScans": 0,
+          "kernelSteps": 0,
+          "measureTextCalls": 0,
+          "patchSlots": 138,
+          "deepReads": 0
+        },
+        "slotWrites": 138,
+        "kernelStepCalls": 0,
+        "measureTextCalls": 0,
+        "fallbackCounts": [
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "fallbackReasonCounts": [
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0
+        ]
+      },
+      "glGetErrorAtEnd": 0,
+      "pageErrors": [],
+      "consoleErrors": [],
+      "networkRequestCount": 28,
+      "nonLocalRequestCount": 0,
+      "screenshots": {
+        "initial": {
+          "file": "dpr2-initial.png",
+          "width": 780,
+          "height": 1688,
+          "uniqueRgbColors": 4893,
+          "dominantColorShare": 0.1395,
+          "nonDominantPixelShare": 0.8605
+        },
+        "updated": {
+          "file": "dpr2-updated.png",
+          "width": 780,
+          "height": 1688,
+          "uniqueRgbColors": 4851,
+          "dominantColorShare": 0.1395,
+          "nonDominantPixelShare": 0.8605
+        },
+        "initialVsUpdatedPixelDiff": {
+          "totalPixels": 1316640,
+          "changedPixels": 23332,
+          "changedShare": 0.017721
+        }
+      }
+    }
+  },
+  "coldMountRepeats": {
+    "1": {
+      "sampleCount": 4,
+      "syncMsSamples": [
+        17.4,
+        21.8,
+        23.7,
+        24.1
+      ],
+      "syncMsMin": 17.4,
+      "syncMsMedian": 23.7,
+      "syncMsMax": 24.1,
+      "details": [
+        {
+          "run": 0,
+          "syncMs": 23.7,
+          "note": "main run"
+        },
+        {
+          "run": 1,
+          "syncMs": 17.4,
+          "peakFrameMsRafOnly": 0.2,
+          "wallToSettled": 670
+        },
+        {
+          "run": 2,
+          "syncMs": 24.1,
+          "peakFrameMsRafOnly": 0.2,
+          "wallToSettled": 657
+        },
+        {
+          "run": 3,
+          "syncMs": 21.8,
+          "peakFrameMsRafOnly": 0.2,
+          "wallToSettled": 662.0999999996275
+        }
+      ]
+    },
+    "2": {
+      "sampleCount": 4,
+      "syncMsSamples": [
+        16,
+        16.2,
+        18.3,
+        19.8
+      ],
+      "syncMsMin": 16,
+      "syncMsMedian": 18.3,
+      "syncMsMax": 19.8,
+      "details": [
+        {
+          "run": 0,
+          "syncMs": 19.8,
+          "note": "main run"
+        },
+        {
+          "run": 1,
+          "syncMs": 16.2,
+          "peakFrameMsRafOnly": 0.2,
+          "wallToSettled": 1838.199999999255
+        },
+        {
+          "run": 2,
+          "syncMs": 18.3,
+          "peakFrameMsRafOnly": 0.3,
+          "wallToSettled": 1867.199999999255
+        },
+        {
+          "run": 3,
+          "syncMs": 16,
+          "peakFrameMsRafOnly": 0.3,
+          "wallToSettled": 1936.2999999988824
+        }
+      ]
+    }
+  },
+  "hudBurst": {
+    "1": {
+      "dpr": 1,
+      "scenario": "m1-hud-l1-slot-burst",
+      "iterations": 600,
+      "batchSizeK": 100,
+      "batchRepetitions": 7,
+      "timerPrecision": {
+        "crossOriginIsolated": false,
+        "measuredMinPositiveDeltaMs": 0.09999999962747097,
+        "note": "COOP/COEP crossOriginIsolated=false; performance.now() clamped (typically 0.1ms / 5us depending on browser); single-sample values are quantized, so judgement uses K=100 batch total/K across multiple repetitions"
+      },
+      "burst600PerRaf": {
+        "slotsUpdatedTotal": 1200,
+        "timerUpdates": 600,
+        "elixirUpdates": 600,
+        "tierDistributionPerTimerUpdate": {
+          "l1": 600,
+          "other": 0
+        },
+        "allTier1": true,
+        "kernelStepTotalDelta": 0,
+        "kernelStepsMetricsTotalDelta": 0,
+        "measureTextTotalDelta": 0,
+        "cascadeVisitedTotalDelta": 0,
+        "maxPerFrameKernelDelta": 0,
+        "maxPerFrameMeasureTextDelta": 0,
+        "twoSlotUpdateCpuStatsMs": {
+          "n": 600,
+          "mean": 0.045,
+          "p50": 0,
+          "p95": 0.1,
+          "p99": 0.2,
+          "min": 0,
+          "max": 0.7
+        },
+        "engineFrameMsStats": {
+          "n": 600,
+          "mean": 0.142667,
+          "p50": 0.1,
+          "p95": 0.2,
+          "p99": 2,
+          "min": 0,
+          "max": 2.3
+        },
+        "engineDrawMsStats": {
+          "n": 600,
+          "mean": 0.1125,
+          "p50": 0.1,
+          "p95": 0.2,
+          "p99": 2,
+          "min": 0,
+          "max": 2.2
+        },
+        "drawCallsStats": {
+          "n": 600,
+          "mean": 1,
+          "p50": 1,
+          "p95": 1,
+          "p99": 1,
+          "min": 1,
+          "max": 1
+        },
+        "bufferSubDataCallsStats": {
+          "n": 600,
+          "mean": 2.301667,
+          "p50": 2,
+          "p95": 3,
+          "p99": 4,
+          "min": 1,
+          "max": 5
+        },
+        "bufferSubDataBytesStats": {
+          "n": 600,
+          "mean": 9.206667,
+          "p50": 8,
+          "p95": 12,
+          "p99": 16,
+          "min": 4,
+          "max": 20
+        },
+        "instancesDrawnStats": {
+          "n": 600,
+          "mean": 74,
+          "p50": 74,
+          "p95": 74,
+          "p99": 74,
+          "min": 74,
+          "max": 74
+        },
+        "first5Frames": [
+          {
+            "i": 0,
+            "tier1Timer": true,
+            "tier1Elixir": true,
+            "tier": 1,
+            "kernelDelta": 0,
+            "measureTextDelta": 0,
+            "cascadeVisitedNodesDelta": 0,
+            "kernelStepsMetricsDelta": 0,
+            "twoSlotUpdateCpuMs": 0.7,
+            "frameMs": 0.2,
+            "drawMs": 0.2,
+            "drawCallsTotal": 1,
+            "bufferSubDataCalls": 1,
+            "bufferSubDataBytes": 4,
+            "instancesDrawn": 74
+          },
+          {
+            "i": 1,
+            "tier1Timer": true,
+            "tier1Elixir": true,
+            "tier": 1,
+            "kernelDelta": 0,
+            "measureTextDelta": 0,
+            "cascadeVisitedNodesDelta": 0,
+            "kernelStepsMetricsDelta": 0,
+            "twoSlotUpdateCpuMs": 0.1,
+            "frameMs": 0.1,
+            "drawMs": 0,
+            "drawCallsTotal": 1,
+            "bufferSubDataCalls": 4,
+            "bufferSubDataBytes": 16,
+            "instancesDrawn": 74
+          },
+          {
+            "i": 2,
+            "tier1Timer": true,
+            "tier1Elixir": true,
+            "tier": 1,
+            "kernelDelta": 0,
+            "measureTextDelta": 0,
+            "cascadeVisitedNodesDelta": 0,
+            "kernelStepsMetricsDelta": 0,
+            "twoSlotUpdateCpuMs": 0.2,
+            "frameMs": 0.3,
+            "drawMs": 0.2,
+            "drawCallsTotal": 1,
+            "bufferSubDataCalls": 2,
+            "bufferSubDataBytes": 8,
+            "instancesDrawn": 74
+          },
+          {
+            "i": 3,
+            "tier1Timer": true,
+            "tier1Elixir": true,
+            "tier": 1,
+            "kernelDelta": 0,
+            "measureTextDelta": 0,
+            "cascadeVisitedNodesDelta": 0,
+            "kernelStepsMetricsDelta": 0,
+            "twoSlotUpdateCpuMs": 0.1,
+            "frameMs": 0.1,
+            "drawMs": 0.1,
+            "drawCallsTotal": 1,
+            "bufferSubDataCalls": 2,
+            "bufferSubDataBytes": 8,
+            "instancesDrawn": 74
+          },
+          {
+            "i": 4,
+            "tier1Timer": true,
+            "tier1Elixir": true,
+            "tier": 1,
+            "kernelDelta": 0,
+            "measureTextDelta": 0,
+            "cascadeVisitedNodesDelta": 0,
+            "kernelStepsMetricsDelta": 0,
+            "twoSlotUpdateCpuMs": 0.2,
+            "frameMs": 0.2,
+            "drawMs": 0.1,
+            "drawCallsTotal": 1,
+            "bufferSubDataCalls": 2,
+            "bufferSubDataBytes": 8,
+            "instancesDrawn": 74
+          }
+        ],
+        "last5Frames": [
+          {
+            "i": 595,
+            "tier1Timer": true,
+            "tier1Elixir": true,
+            "tier": 1,
+            "kernelDelta": 0,
+            "measureTextDelta": 0,
+            "cascadeVisitedNodesDelta": 0,
+            "kernelStepsMetricsDelta": 0,
+            "twoSlotUpdateCpuMs": 0.1,
+            "frameMs": 0,
+            "drawMs": 0,
+            "drawCallsTotal": 1,
+            "bufferSubDataCalls": 2,
+            "bufferSubDataBytes": 8,
+            "instancesDrawn": 74
+          },
+          {
+            "i": 596,
+            "tier1Timer": true,
+            "tier1Elixir": true,
+            "tier": 1,
+            "kernelDelta": 0,
+            "measureTextDelta": 0,
+            "cascadeVisitedNodesDelta": 0,
+            "kernelStepsMetricsDelta": 0,
+            "twoSlotUpdateCpuMs": 0,
+            "frameMs": 0.1,
+            "drawMs": 0.1,
+            "drawCallsTotal": 1,
+            "bufferSubDataCalls": 2,
+            "bufferSubDataBytes": 8,
+            "instancesDrawn": 74
+          },
+          {
+            "i": 597,
+            "tier1Timer": true,
+            "tier1Elixir": true,
+            "tier": 1,
+            "kernelDelta": 0,
+            "measureTextDelta": 0,
+            "cascadeVisitedNodesDelta": 0,
+            "kernelStepsMetricsDelta": 0,
+            "twoSlotUpdateCpuMs": 0,
+            "frameMs": 0,
+            "drawMs": 0,
+            "drawCallsTotal": 1,
+            "bufferSubDataCalls": 2,
+            "bufferSubDataBytes": 8,
+            "instancesDrawn": 74
+          },
+          {
+            "i": 598,
+            "tier1Timer": true,
+            "tier1Elixir": true,
+            "tier": 1,
+            "kernelDelta": 0,
+            "measureTextDelta": 0,
+            "cascadeVisitedNodesDelta": 0,
+            "kernelStepsMetricsDelta": 0,
+            "twoSlotUpdateCpuMs": 0,
+            "frameMs": 0.2,
+            "drawMs": 0.1,
+            "drawCallsTotal": 1,
+            "bufferSubDataCalls": 2,
+            "bufferSubDataBytes": 8,
+            "instancesDrawn": 74
+          },
+          {
+            "i": 599,
+            "tier1Timer": true,
+            "tier1Elixir": true,
+            "tier": 1,
+            "kernelDelta": 0,
+            "measureTextDelta": 0,
+            "cascadeVisitedNodesDelta": 0,
+            "kernelStepsMetricsDelta": 0,
+            "twoSlotUpdateCpuMs": 0,
+            "frameMs": 0.1,
+            "drawMs": 0.1,
+            "drawCallsTotal": 1,
+            "bufferSubDataCalls": 2,
+            "bufferSubDataBytes": 8,
+            "instancesDrawn": 74
+          }
+        ]
+      },
+      "batchAmortizedK100": {
+        "runs": [
+          {
+            "repetition": 0,
+            "K": 100,
+            "totalMs": 0.1,
+            "amortizedPerSlotMs": 0.0009999999962747098,
+            "measureTextDelta": 0,
+            "kernelStepDelta": 0
+          },
+          {
+            "repetition": 1,
+            "K": 100,
+            "totalMs": 0,
+            "amortizedPerSlotMs": 0,
+            "measureTextDelta": 0,
+            "kernelStepDelta": 0
+          },
+          {
+            "repetition": 2,
+            "K": 100,
+            "totalMs": 0.1,
+            "amortizedPerSlotMs": 0.0009999999962747098,
+            "measureTextDelta": 0,
+            "kernelStepDelta": 0
+          },
+          {
+            "repetition": 3,
+            "K": 100,
+            "totalMs": 0.1,
+            "amortizedPerSlotMs": 0.0009999999962747098,
+            "measureTextDelta": 0,
+            "kernelStepDelta": 0
+          },
+          {
+            "repetition": 4,
+            "K": 100,
+            "totalMs": 0.1,
+            "amortizedPerSlotMs": 0.0010000000149011613,
+            "measureTextDelta": 0,
+            "kernelStepDelta": 0
+          },
+          {
+            "repetition": 5,
+            "K": 100,
+            "totalMs": 0.1,
+            "amortizedPerSlotMs": 0.0009999999962747098,
+            "measureTextDelta": 0,
+            "kernelStepDelta": 0
+          },
+          {
+            "repetition": 6,
+            "K": 100,
+            "totalMs": 0.2,
+            "amortizedPerSlotMs": 0.002000000011175871,
+            "measureTextDelta": 0,
+            "kernelStepDelta": 0
+          }
+        ],
+        "amortizedMsStats": {
+          "n": 7,
+          "mean": 0.001,
+          "p50": 0.001,
+          "p95": 0.002,
+          "p99": 0.002,
+          "min": 0,
+          "max": 0.002
+        },
+        "minTotalMs": 0,
+        "maxTotalMs": 0.2,
+        "meanTotalMs": 0.1,
+        "kernelStepTotalDelta": 0,
+        "measureTextTotalDelta": 0,
+        "judgementThresholdMsPerSlot": 0.05,
+        "passUnder0_05ms": true,
+        "meanPassUnder0_05ms": true
+      },
+      "calibrationK1000": {
+        "runs": [
+          {
+            "repetition": 0,
+            "K": 1000,
+            "totalMs": 0.9,
+            "amortizedPerSlotMs": 0.000900000000372529
+          },
+          {
+            "repetition": 1,
+            "K": 1000,
+            "totalMs": 0.8,
+            "amortizedPerSlotMs": 0.0007999999988824129
+          },
+          {
+            "repetition": 2,
+            "K": 1000,
+            "totalMs": 0.9,
+            "amortizedPerSlotMs": 0.000900000000372529
+          },
+          {
+            "repetition": 3,
+            "K": 1000,
+            "totalMs": 1,
+            "amortizedPerSlotMs": 0.001
+          },
+          {
+            "repetition": 4,
+            "K": 1000,
+            "totalMs": 0.8,
+            "amortizedPerSlotMs": 0.0007999999988824129
+          }
+        ],
+        "amortizedMsStats": {
+          "n": 5,
+          "mean": 0.00088,
+          "p50": 0.0009,
+          "p95": 0.001,
+          "p99": 0.001,
+          "min": 0.0008,
+          "max": 0.001
+        },
+        "minTotalMs": 0.8,
+        "meanTotalMs": 0.88,
+        "note": "K=1000 同步连续更新总墙钟 ÷ 1000（5 次重复），把 0.1ms 时钟量化摊薄到每槽 <0.0001ms"
+      },
+      "genericRuntimeWrapperK100": {
+        "runs": [
+          {
+            "repetition": 0,
+            "K": 100,
+            "totalMs": 7.7,
+            "amortizedPerSlotMs": 0.07700000001117586
+          },
+          {
+            "repetition": 1,
+            "K": 100,
+            "totalMs": 6.2,
+            "amortizedPerSlotMs": 0.06199999999254942
+          },
+          {
+            "repetition": 2,
+            "K": 100,
+            "totalMs": 5.6,
+            "amortizedPerSlotMs": 0.05599999999627471
+          },
+          {
+            "repetition": 3,
+            "K": 100,
+            "totalMs": 3.8,
+            "amortizedPerSlotMs": 0.03800000000745058
+          },
+          {
+            "repetition": 4,
+            "K": 100,
+            "totalMs": 4.8,
+            "amortizedPerSlotMs": 0.04800000000745058
+          },
+          {
+            "repetition": 5,
+            "K": 100,
+            "totalMs": 5.1,
+            "amortizedPerSlotMs": 0.05099999999627471
+          },
+          {
+            "repetition": 6,
+            "K": 100,
+            "totalMs": 2.9,
+            "amortizedPerSlotMs": 0.02900000000372529
+          }
+        ],
+        "amortizedMsStats": {
+          "n": 7,
+          "mean": 0.051571,
+          "p50": 0.051,
+          "p95": 0.077,
+          "p99": 0.077,
+          "min": 0.029,
+          "max": 0.077
+        },
+        "note": "同一 MountDrawPlan 上 options.genericRuntimePath=true（走 src/runtime updateTextSlot + InstanceStore.writeSlotOps + DirtyTracker.snapshot）的 K=100 对照组"
+      },
+      "float32ControlK100": {
+        "runs": [
+          {
+            "totalMs": 0,
+            "amortizedPerWriteMs": 0
+          },
+          {
+            "totalMs": 0,
+            "amortizedPerWriteMs": 0
+          },
+          {
+            "totalMs": 0,
+            "amortizedPerWriteMs": 0
+          },
+          {
+            "totalMs": 0,
+            "amortizedPerWriteMs": 0
+          },
+          {
+            "totalMs": 0,
+            "amortizedPerWriteMs": 0
+          },
+          {
+            "totalMs": 0,
+            "amortizedPerWriteMs": 0
+          },
+          {
+            "totalMs": 0,
+            "amortizedPerWriteMs": 0
+          }
+        ],
+        "amortizedMeanMs": 0
+      },
+      "kernelPathEvidence": {
+        "wasmInstantiateStreamingCallsTotal": 0,
+        "wasmInstantiateCallsTotal": 0,
+        "kernelStepWrappedCallsTotal": 0,
+        "canvasMeasureTextCallsTotalDuringScenario": 0,
+        "atlasBuildMeasureTextCallsOnceAtInit": 95,
+        "runtimeMetricsDelta": {
+          "slotWrites": 15198,
+          "patchSlots": 15198,
+          "l1": 7600,
+          "l2": 0,
+          "l3": 0,
+          "kernelSteps": 0,
+          "measureTextCalls": 0
+        }
+      },
+      "componentCount": 6,
+      "vecInstanceCount": 74,
+      "infoMountTiming": {
+        "syncTotalMs": 10.1,
+        "normalizeMs": 0.6,
+        "runtimeAndTemplatePrepMs": 0.4,
+        "mountInstancesMs": 8.1,
+        "gpuParamUploadMs": 0.3,
+        "firstFrameSubmitMs": 0.7,
+        "firstFrameSubmitMsInRenderer": 0.4,
+        "sharedGpuPipelineInitMsOnceAtPageBoot": 23.8,
+        "gpuPipelinePreInitialized": true,
+        "note": "GPU pipeline (WebGL2 context + program/VAO/quad VBO/glyph texture) initialized once per page; mountIR compiles template slots, mounts instances, uploads instance VBO and submits 1 real first frame without hidden gl.finish."
+      },
+      "pageErrors": []
+    },
+    "2": {
+      "dpr": 2,
+      "scenario": "m1-hud-l1-slot-burst",
+      "iterations": 600,
+      "batchSizeK": 100,
+      "batchRepetitions": 7,
+      "timerPrecision": {
+        "crossOriginIsolated": false,
+        "measuredMinPositiveDeltaMs": 0.09999999962747097,
+        "note": "COOP/COEP crossOriginIsolated=false; performance.now() clamped (typically 0.1ms / 5us depending on browser); single-sample values are quantized, so judgement uses K=100 batch total/K across multiple repetitions"
+      },
+      "burst600PerRaf": {
+        "slotsUpdatedTotal": 1200,
+        "timerUpdates": 600,
+        "elixirUpdates": 600,
+        "tierDistributionPerTimerUpdate": {
+          "l1": 600,
+          "other": 0
+        },
+        "allTier1": true,
+        "kernelStepTotalDelta": 0,
+        "kernelStepsMetricsTotalDelta": 0,
+        "measureTextTotalDelta": 0,
+        "cascadeVisitedTotalDelta": 0,
+        "maxPerFrameKernelDelta": 0,
+        "maxPerFrameMeasureTextDelta": 0,
+        "twoSlotUpdateCpuStatsMs": {
+          "n": 600,
+          "mean": 0.044167,
+          "p50": 0,
+          "p95": 0.1,
+          "p99": 0.2,
+          "min": 0,
+          "max": 0.7
+        },
+        "engineFrameMsStats": {
+          "n": 600,
+          "mean": 0.1475,
+          "p50": 0.1,
+          "p95": 0.2,
+          "p99": 2.2,
+          "min": 0,
+          "max": 2.8
+        },
+        "engineDrawMsStats": {
+          "n": 600,
+          "mean": 0.1115,
+          "p50": 0.1,
+          "p95": 0.2,
+          "p99": 1.9,
+          "min": 0,
+          "max": 2.8
+        },
+        "drawCallsStats": {
+          "n": 600,
+          "mean": 1,
+          "p50": 1,
+          "p95": 1,
+          "p99": 1,
+          "min": 1,
+          "max": 1
+        },
+        "bufferSubDataCallsStats": {
+          "n": 600,
+          "mean": 2.301667,
+          "p50": 2,
+          "p95": 3,
+          "p99": 4,
+          "min": 1,
+          "max": 5
+        },
+        "bufferSubDataBytesStats": {
+          "n": 600,
+          "mean": 9.206667,
+          "p50": 8,
+          "p95": 12,
+          "p99": 16,
+          "min": 4,
+          "max": 20
+        },
+        "instancesDrawnStats": {
+          "n": 600,
+          "mean": 74,
+          "p50": 74,
+          "p95": 74,
+          "p99": 74,
+          "min": 74,
+          "max": 74
+        },
+        "first5Frames": [
+          {
+            "i": 0,
+            "tier1Timer": true,
+            "tier1Elixir": true,
+            "tier": 1,
+            "kernelDelta": 0,
+            "measureTextDelta": 0,
+            "cascadeVisitedNodesDelta": 0,
+            "kernelStepsMetricsDelta": 0,
+            "twoSlotUpdateCpuMs": 0.7,
+            "frameMs": 0.1,
+            "drawMs": 0.1,
+            "drawCallsTotal": 1,
+            "bufferSubDataCalls": 1,
+            "bufferSubDataBytes": 4,
+            "instancesDrawn": 74
+          },
+          {
+            "i": 1,
+            "tier1Timer": true,
+            "tier1Elixir": true,
+            "tier": 1,
+            "kernelDelta": 0,
+            "measureTextDelta": 0,
+            "cascadeVisitedNodesDelta": 0,
+            "kernelStepsMetricsDelta": 0,
+            "twoSlotUpdateCpuMs": 0.2,
+            "frameMs": 0.1,
+            "drawMs": 0.1,
+            "drawCallsTotal": 1,
+            "bufferSubDataCalls": 4,
+            "bufferSubDataBytes": 16,
+            "instancesDrawn": 74
+          },
+          {
+            "i": 2,
+            "tier1Timer": true,
+            "tier1Elixir": true,
+            "tier": 1,
+            "kernelDelta": 0,
+            "measureTextDelta": 0,
+            "cascadeVisitedNodesDelta": 0,
+            "kernelStepsMetricsDelta": 0,
+            "twoSlotUpdateCpuMs": 0.2,
+            "frameMs": 0.2,
+            "drawMs": 0.1,
+            "drawCallsTotal": 1,
+            "bufferSubDataCalls": 2,
+            "bufferSubDataBytes": 8,
+            "instancesDrawn": 74
+          },
+          {
+            "i": 3,
+            "tier1Timer": true,
+            "tier1Elixir": true,
+            "tier": 1,
+            "kernelDelta": 0,
+            "measureTextDelta": 0,
+            "cascadeVisitedNodesDelta": 0,
+            "kernelStepsMetricsDelta": 0,
+            "twoSlotUpdateCpuMs": 0.1,
+            "frameMs": 0.2,
+            "drawMs": 0.2,
+            "drawCallsTotal": 1,
+            "bufferSubDataCalls": 2,
+            "bufferSubDataBytes": 8,
+            "instancesDrawn": 74
+          },
+          {
+            "i": 4,
+            "tier1Timer": true,
+            "tier1Elixir": true,
+            "tier": 1,
+            "kernelDelta": 0,
+            "measureTextDelta": 0,
+            "cascadeVisitedNodesDelta": 0,
+            "kernelStepsMetricsDelta": 0,
+            "twoSlotUpdateCpuMs": 0.3,
+            "frameMs": 0.1,
+            "drawMs": 0.1,
+            "drawCallsTotal": 1,
+            "bufferSubDataCalls": 2,
+            "bufferSubDataBytes": 8,
+            "instancesDrawn": 74
+          }
+        ],
+        "last5Frames": [
+          {
+            "i": 595,
+            "tier1Timer": true,
+            "tier1Elixir": true,
+            "tier": 1,
+            "kernelDelta": 0,
+            "measureTextDelta": 0,
+            "cascadeVisitedNodesDelta": 0,
+            "kernelStepsMetricsDelta": 0,
+            "twoSlotUpdateCpuMs": 0,
+            "frameMs": 1.3,
+            "drawMs": 0.2,
+            "drawCallsTotal": 1,
+            "bufferSubDataCalls": 2,
+            "bufferSubDataBytes": 8,
+            "instancesDrawn": 74
+          },
+          {
+            "i": 596,
+            "tier1Timer": true,
+            "tier1Elixir": true,
+            "tier": 1,
+            "kernelDelta": 0,
+            "measureTextDelta": 0,
+            "cascadeVisitedNodesDelta": 0,
+            "kernelStepsMetricsDelta": 0,
+            "twoSlotUpdateCpuMs": 0.1,
+            "frameMs": 0.1,
+            "drawMs": 0.1,
+            "drawCallsTotal": 1,
+            "bufferSubDataCalls": 2,
+            "bufferSubDataBytes": 8,
+            "instancesDrawn": 74
+          },
+          {
+            "i": 597,
+            "tier1Timer": true,
+            "tier1Elixir": true,
+            "tier": 1,
+            "kernelDelta": 0,
+            "measureTextDelta": 0,
+            "cascadeVisitedNodesDelta": 0,
+            "kernelStepsMetricsDelta": 0,
+            "twoSlotUpdateCpuMs": 0,
+            "frameMs": 0,
+            "drawMs": 0,
+            "drawCallsTotal": 1,
+            "bufferSubDataCalls": 2,
+            "bufferSubDataBytes": 8,
+            "instancesDrawn": 74
+          },
+          {
+            "i": 598,
+            "tier1Timer": true,
+            "tier1Elixir": true,
+            "tier": 1,
+            "kernelDelta": 0,
+            "measureTextDelta": 0,
+            "cascadeVisitedNodesDelta": 0,
+            "kernelStepsMetricsDelta": 0,
+            "twoSlotUpdateCpuMs": 0.1,
+            "frameMs": 0.1,
+            "drawMs": 0.1,
+            "drawCallsTotal": 1,
+            "bufferSubDataCalls": 2,
+            "bufferSubDataBytes": 8,
+            "instancesDrawn": 74
+          },
+          {
+            "i": 599,
+            "tier1Timer": true,
+            "tier1Elixir": true,
+            "tier": 1,
+            "kernelDelta": 0,
+            "measureTextDelta": 0,
+            "cascadeVisitedNodesDelta": 0,
+            "kernelStepsMetricsDelta": 0,
+            "twoSlotUpdateCpuMs": 0,
+            "frameMs": 0.1,
+            "drawMs": 0.1,
+            "drawCallsTotal": 1,
+            "bufferSubDataCalls": 2,
+            "bufferSubDataBytes": 8,
+            "instancesDrawn": 74
+          }
+        ]
+      },
+      "batchAmortizedK100": {
+        "runs": [
+          {
+            "repetition": 0,
+            "K": 100,
+            "totalMs": 0.1,
+            "amortizedPerSlotMs": 0.0009999999962747098,
+            "measureTextDelta": 0,
+            "kernelStepDelta": 0
+          },
+          {
+            "repetition": 1,
+            "K": 100,
+            "totalMs": 0.1,
+            "amortizedPerSlotMs": 0.0009999999962747098,
+            "measureTextDelta": 0,
+            "kernelStepDelta": 0
+          },
+          {
+            "repetition": 2,
+            "K": 100,
+            "totalMs": 0.2,
+            "amortizedPerSlotMs": 0.0019999999925494195,
+            "measureTextDelta": 0,
+            "kernelStepDelta": 0
+          },
+          {
+            "repetition": 3,
+            "K": 100,
+            "totalMs": 0.1,
+            "amortizedPerSlotMs": 0.0009999999962747098,
+            "measureTextDelta": 0,
+            "kernelStepDelta": 0
+          },
+          {
+            "repetition": 4,
+            "K": 100,
+            "totalMs": 0.1,
+            "amortizedPerSlotMs": 0.0009999999962747098,
+            "measureTextDelta": 0,
+            "kernelStepDelta": 0
+          },
+          {
+            "repetition": 5,
+            "K": 100,
+            "totalMs": 0.1,
+            "amortizedPerSlotMs": 0.0009999999962747098,
+            "measureTextDelta": 0,
+            "kernelStepDelta": 0
+          },
+          {
+            "repetition": 6,
+            "K": 100,
+            "totalMs": 0.3,
+            "amortizedPerSlotMs": 0.002999999988824129,
+            "measureTextDelta": 0,
+            "kernelStepDelta": 0
+          }
+        ],
+        "amortizedMsStats": {
+          "n": 7,
+          "mean": 0.001429,
+          "p50": 0.001,
+          "p95": 0.003,
+          "p99": 0.003,
+          "min": 0.001,
+          "max": 0.003
+        },
+        "minTotalMs": 0.1,
+        "maxTotalMs": 0.3,
+        "meanTotalMs": 0.142857,
+        "kernelStepTotalDelta": 0,
+        "measureTextTotalDelta": 0,
+        "judgementThresholdMsPerSlot": 0.05,
+        "passUnder0_05ms": true,
+        "meanPassUnder0_05ms": true
+      },
+      "calibrationK1000": {
+        "runs": [
+          {
+            "repetition": 0,
+            "K": 1000,
+            "totalMs": 1,
+            "amortizedPerSlotMs": 0.001
+          },
+          {
+            "repetition": 1,
+            "K": 1000,
+            "totalMs": 0.9,
+            "amortizedPerSlotMs": 0.000900000000372529
+          },
+          {
+            "repetition": 2,
+            "K": 1000,
+            "totalMs": 1,
+            "amortizedPerSlotMs": 0.001
+          },
+          {
+            "repetition": 3,
+            "K": 1000,
+            "totalMs": 1.2,
+            "amortizedPerSlotMs": 0.001199999999254942
+          },
+          {
+            "repetition": 4,
+            "K": 1000,
+            "totalMs": 1.2,
+            "amortizedPerSlotMs": 0.001199999999254942
+          }
+        ],
+        "amortizedMsStats": {
+          "n": 5,
+          "mean": 0.00106,
+          "p50": 0.001,
+          "p95": 0.0012,
+          "p99": 0.0012,
+          "min": 0.0009,
+          "max": 0.0012
+        },
+        "minTotalMs": 0.9,
+        "meanTotalMs": 1.06,
+        "note": "K=1000 同步连续更新总墙钟 ÷ 1000（5 次重复），把 0.1ms 时钟量化摊薄到每槽 <0.0001ms"
+      },
+      "genericRuntimeWrapperK100": {
+        "runs": [
+          {
+            "repetition": 0,
+            "K": 100,
+            "totalMs": 7.7,
+            "amortizedPerSlotMs": 0.07699999999254942
+          },
+          {
+            "repetition": 1,
+            "K": 100,
+            "totalMs": 5.7,
+            "amortizedPerSlotMs": 0.05700000001117587
+          },
+          {
+            "repetition": 2,
+            "K": 100,
+            "totalMs": 5,
+            "amortizedPerSlotMs": 0.05
+          },
+          {
+            "repetition": 3,
+            "K": 100,
+            "totalMs": 4.1,
+            "amortizedPerSlotMs": 0.04099999999627471
+          },
+          {
+            "repetition": 4,
+            "K": 100,
+            "totalMs": 4.2,
+            "amortizedPerSlotMs": 0.04199999999254942
+          },
+          {
+            "repetition": 5,
+            "K": 100,
+            "totalMs": 3.4,
+            "amortizedPerSlotMs": 0.03400000000372529
+          },
+          {
+            "repetition": 6,
+            "K": 100,
+            "totalMs": 3.3,
+            "amortizedPerSlotMs": 0.03300000000745058
+          }
+        ],
+        "amortizedMsStats": {
+          "n": 7,
+          "mean": 0.047714,
+          "p50": 0.042,
+          "p95": 0.077,
+          "p99": 0.077,
+          "min": 0.033,
+          "max": 0.077
+        },
+        "note": "同一 MountDrawPlan 上 options.genericRuntimePath=true（走 src/runtime updateTextSlot + InstanceStore.writeSlotOps + DirtyTracker.snapshot）的 K=100 对照组"
+      },
+      "float32ControlK100": {
+        "runs": [
+          {
+            "totalMs": 0,
+            "amortizedPerWriteMs": 0
+          },
+          {
+            "totalMs": 0,
+            "amortizedPerWriteMs": 0
+          },
+          {
+            "totalMs": 0,
+            "amortizedPerWriteMs": 0
+          },
+          {
+            "totalMs": 0,
+            "amortizedPerWriteMs": 0
+          },
+          {
+            "totalMs": 0.1,
+            "amortizedPerWriteMs": 0.0009999999962747098
+          },
+          {
+            "totalMs": 0,
+            "amortizedPerWriteMs": 0
+          },
+          {
+            "totalMs": 0,
+            "amortizedPerWriteMs": 0
+          }
+        ],
+        "amortizedMeanMs": 0.000143
+      },
+      "kernelPathEvidence": {
+        "wasmInstantiateStreamingCallsTotal": 0,
+        "wasmInstantiateCallsTotal": 0,
+        "kernelStepWrappedCallsTotal": 0,
+        "canvasMeasureTextCallsTotalDuringScenario": 0,
+        "atlasBuildMeasureTextCallsOnceAtInit": 95,
+        "runtimeMetricsDelta": {
+          "slotWrites": 15198,
+          "patchSlots": 15198,
+          "l1": 7600,
+          "l2": 0,
+          "l3": 0,
+          "kernelSteps": 0,
+          "measureTextCalls": 0
+        }
+      },
+      "componentCount": 6,
+      "vecInstanceCount": 74,
+      "infoMountTiming": {
+        "syncTotalMs": 11.2,
+        "normalizeMs": 0.6,
+        "runtimeAndTemplatePrepMs": 0.4,
+        "mountInstancesMs": 9,
+        "gpuParamUploadMs": 0.3,
+        "firstFrameSubmitMs": 0.9,
+        "firstFrameSubmitMsInRenderer": 0.5,
+        "sharedGpuPipelineInitMsOnceAtPageBoot": 26.5,
+        "gpuPipelinePreInitialized": true,
+        "note": "GPU pipeline (WebGL2 context + program/VAO/quad VBO/glyph texture) initialized once per page; mountIR compiles template slots, mounts instances, uploads instance VBO and submits 1 real first frame without hidden gl.finish."
+      },
+      "pageErrors": []
+    }
+  },
+  "scroll": {
+    "1": {
+      "dpr": 1,
+      "scenario": "m1-deck-scroll-origin-offset",
+      "framesCount": 30,
+      "travelPx": 120,
+      "viewportRect": [
+        12,
+        92,
+        366,
+        520
+      ],
+      "scrollTopStart": 0,
+      "scrollTopMax": 119.824,
+      "scrollTopEnd": 0,
+      "drawMsStats": {
+        "n": 30,
+        "mean": 0.443333,
+        "p50": 0.4,
+        "p95": 0.9,
+        "p99": 0.9,
+        "min": 0,
+        "max": 0.9
+      },
+      "frameMsStats": {
+        "n": 30,
+        "mean": 0.65,
+        "p50": 0.5,
+        "p95": 1.3,
+        "p99": 1.5,
+        "min": 0.1,
+        "max": 1.5
+      },
+      "uploadMsStats": {
+        "n": 30,
+        "mean": 0.206667,
+        "p50": 0.1,
+        "p95": 0.7,
+        "p99": 0.9,
+        "min": 0,
+        "max": 0.9
+      },
+      "originUpdateMsStats": {
+        "n": 30,
+        "mean": 0.33,
+        "p50": 0.2,
+        "p95": 0.9,
+        "p99": 1.3,
+        "min": 0,
+        "max": 1.3
+      },
+      "gpuMsStats": {
+        "n": 0,
+        "mean": null,
+        "p50": null,
+        "p95": null,
+        "p99": null,
+        "min": null,
+        "max": null
+      },
+      "frameIntervalStatsMs": {
+        "n": 30,
+        "mean": 102.216667,
+        "p50": 100,
+        "p95": 116.7,
+        "p99": 116.7,
+        "min": 83.2,
+        "max": 116.7
+      },
+      "finalGlFinishGpuMs": null,
+      "glFinishFrameMs": 0.2,
+      "drawCallsPerFrameStats": {
+        "n": 30,
+        "mean": 2,
+        "p50": 2,
+        "p95": 2,
+        "p99": 2,
+        "min": 2,
+        "max": 2
+      },
+      "instancesDrawnPerFrameStats": {
+        "n": 30,
+        "mean": 259,
+        "p50": 259,
+        "p95": 259,
+        "p99": 259,
+        "min": 259,
+        "max": 259
+      },
+      "drawSegmentsCount": 2,
+      "independentPositionChecks": {
+        "oracleReadsG0State": false,
+        "oracleReadsRuntimeSlotValues": false,
+        "allFrameOraclesOk": true,
+        "maxOracleAbsDiffAcross30Frames": 0.00006103515625,
+        "maxScreenYFormulaErrorPx": 0.00002832031248090061,
+        "maxFinalReturnToBaseYErrPx": 0,
+        "minVisibleCardsActualAcross30Frames": 12,
+        "visibleCardsEndActual": 12,
+        "visibleCardsEndExpected": 0,
+        "visibleAtMidpointActual": 15,
+        "visibleAtMidpointExpected": 1,
+        "checksPass": true
+      },
+      "bufferSubData": {
+        "totalCalls": 6776,
+        "totalBytes": 54208,
+        "meanCallsPerFrame": 225.866667,
+        "meanBytesPerFrame": 1806.933333,
+        "maxCallsPerFrame": 242,
+        "maxBytesPerFrame": 1936,
+        "wholeInstanceBufferBytes": 53872
+      },
+      "noSegmentFboRasterEvidence": {
+        "segmentFboRebuildsBefore": 0,
+        "segmentFboRebuildsAfter": 0,
+        "segmentTextureRebuildsBefore": 0,
+        "segmentTextureRebuildsAfter": 0,
+        "bindFramebufferCallsDuring30Frames": 0,
+        "clearCallsPerFrame": 1,
+        "contextAttributes": {
+          "alpha": false,
+          "antialias": true,
+          "depth": false,
+          "stencil": false,
+          "premultipliedAlpha": false,
+          "preserveDrawingBuffer": true
+        }
+      },
+      "kernelAndMeasureEvidence": {
+        "kernelStepDelta": 0,
+        "measureTextDelta": 0,
+        "runtimeTierCountsDelta": {
+          "l1": 660,
+          "l2": 0,
+          "l3": 0,
+          "kernelSteps": 0
+        }
+      },
+      "frames": [
+        {
+          "frameIndex": 0,
+          "scrollTop": 0,
+          "drawMs": 0.2,
+          "frameMs": 0.2,
+          "rafIntervalMs": 100,
+          "drawCallsTotal": 2,
+          "instancesDrawn": 259,
+          "bufferSubDataCalls": 0,
+          "bufferSubDataBytes": 0,
+          "visibleCardsActual": 12,
+          "cardTopYMin": 100,
+          "cardTopYMax": 1052
+        },
+        {
+          "frameIndex": 1,
+          "scrollTop": 12.974,
+          "drawMs": 0.6,
+          "frameMs": 1.3,
+          "rafIntervalMs": 100,
+          "drawCallsTotal": 2,
+          "instancesDrawn": 259,
+          "bufferSubDataCalls": 242,
+          "bufferSubDataBytes": 1936,
+          "visibleCardsActual": 12,
+          "cardTopYMin": 87.026001,
+          "cardTopYMax": 1039.026001
+        },
+        {
+          "frameIndex": 2,
+          "scrollTop": 25.796,
+          "drawMs": 0.6,
+          "frameMs": 1,
+          "rafIntervalMs": 83.4,
+          "drawCallsTotal": 2,
+          "instancesDrawn": 259,
+          "bufferSubDataCalls": 242,
+          "bufferSubDataBytes": 1936,
+          "visibleCardsActual": 12,
+          "cardTopYMin": 74.204002,
+          "cardTopYMax": 1026.203979
+        },
+        {
+          "frameIndex": 3,
+          "scrollTop": 38.316,
+          "drawMs": 0.5,
+          "frameMs": 0.9,
+          "rafIntervalMs": 99.9,
+          "drawCallsTotal": 2,
+          "instancesDrawn": 259,
+          "bufferSubDataCalls": 242,
+          "bufferSubDataBytes": 1936,
+          "visibleCardsActual": 15,
+          "cardTopYMin": 61.683998,
+          "cardTopYMax": 1013.684021
+        },
+        {
+          "frameIndex": 4,
+          "scrollTop": 50.387,
+          "drawMs": 0.6,
+          "frameMs": 1.5,
+          "rafIntervalMs": 116.7,
+          "drawCallsTotal": 2,
+          "instancesDrawn": 259,
+          "bufferSubDataCalls": 242,
+          "bufferSubDataBytes": 1936,
+          "visibleCardsActual": 15,
+          "cardTopYMin": 49.612999,
+          "cardTopYMax": 1001.612976
+        },
+        {
+          "frameIndex": 5,
+          "scrollTop": 61.866,
+          "drawMs": 0.5,
+          "frameMs": 0.7,
+          "rafIntervalMs": 100,
+          "drawCallsTotal": 2,
+          "instancesDrawn": 259,
+          "bufferSubDataCalls": 242,
+          "bufferSubDataBytes": 1936,
+          "visibleCardsActual": 15,
+          "cardTopYMin": 38.133999,
+          "cardTopYMax": 990.133972
+        },
+        {
+          "frameIndex": 6,
+          "scrollTop": 72.621,
+          "drawMs": 0.6,
+          "frameMs": 1,
+          "rafIntervalMs": 116.6,
+          "drawCallsTotal": 2,
+          "instancesDrawn": 259,
+          "bufferSubDataCalls": 242,
+          "bufferSubDataBytes": 1936,
+          "visibleCardsActual": 15,
+          "cardTopYMin": 27.378998,
+          "cardTopYMax": 979.379028
+        },
+        {
+          "frameIndex": 7,
+          "scrollTop": 82.524,
+          "drawMs": 0.6,
+          "frameMs": 1.1,
+          "rafIntervalMs": 116.7,
+          "drawCallsTotal": 2,
+          "instancesDrawn": 259,
+          "bufferSubDataCalls": 242,
+          "bufferSubDataBytes": 1936,
+          "visibleCardsActual": 15,
+          "cardTopYMin": 17.475998,
+          "cardTopYMax": 969.476013
+        },
+        {
+          "frameIndex": 8,
+          "scrollTop": 91.459,
+          "drawMs": 0.6,
+          "frameMs": 0.6,
+          "rafIntervalMs": 100,
+          "drawCallsTotal": 2,
+          "instancesDrawn": 259,
+          "bufferSubDataCalls": 242,
+          "bufferSubDataBytes": 1936,
+          "visibleCardsActual": 15,
+          "cardTopYMin": 8.541,
+          "cardTopYMax": 960.541016
+        },
+        {
+          "frameIndex": 9,
+          "scrollTop": 99.323,
+          "drawMs": 0.4,
+          "frameMs": 1,
+          "rafIntervalMs": 116.7,
+          "drawCallsTotal": 2,
+          "instancesDrawn": 259,
+          "bufferSubDataCalls": 242,
+          "bufferSubDataBytes": 1936,
+          "visibleCardsActual": 15,
+          "cardTopYMin": 0.677002,
+          "cardTopYMax": 952.677002
+        },
+        {
+          "frameIndex": 10,
+          "scrollTop": 106.021,
+          "drawMs": 0.4,
+          "frameMs": 0.4,
+          "rafIntervalMs": 83.3,
+          "drawCallsTotal": 2,
+          "instancesDrawn": 259,
+          "bufferSubDataCalls": 242,
+          "bufferSubDataBytes": 1936,
+          "visibleCardsActual": 15,
+          "cardTopYMin": -6.021004,
+          "cardTopYMax": 945.979004
+        },
+        {
+          "frameIndex": 11,
+          "scrollTop": 111.477,
+          "drawMs": 0.3,
+          "frameMs": 0.4,
+          "rafIntervalMs": 100,
+          "drawCallsTotal": 2,
+          "instancesDrawn": 259,
+          "bufferSubDataCalls": 242,
+          "bufferSubDataBytes": 1936,
+          "visibleCardsActual": 15,
+          "cardTopYMin": -11.476997,
+          "cardTopYMax": 940.52301
+        },
+        {
+          "frameIndex": 12,
+          "scrollTop": 115.626,
+          "drawMs": 0.4,
+          "frameMs": 0.5,
+          "rafIntervalMs": 100,
+          "drawCallsTotal": 2,
+          "instancesDrawn": 259,
+          "bufferSubDataCalls": 242,
+          "bufferSubDataBytes": 1936,
+          "visibleCardsActual": 15,
+          "cardTopYMin": -15.625999,
+          "cardTopYMax": 936.374023
+        },
+        {
+          "frameIndex": 13,
+          "scrollTop": 118.419,
+          "drawMs": 0.4,
+          "frameMs": 0.6,
+          "rafIntervalMs": 83.3,
+          "drawCallsTotal": 2,
+          "instancesDrawn": 259,
+          "bufferSubDataCalls": 242,
+          "bufferSubDataBytes": 1936,
+          "visibleCardsActual": 15,
+          "cardTopYMin": -18.418999,
+          "cardTopYMax": 933.580994
+        },
+        {
+          "frameIndex": 14,
+          "scrollTop": 119.824,
+          "drawMs": 0.4,
+          "frameMs": 0.5,
+          "rafIntervalMs": 100,
+          "drawCallsTotal": 2,
+          "instancesDrawn": 259,
+          "bufferSubDataCalls": 242,
+          "bufferSubDataBytes": 1936,
+          "visibleCardsActual": 15,
+          "cardTopYMin": -19.823997,
+          "cardTopYMax": 932.176025
+        },
+        {
+          "frameIndex": 15,
+          "scrollTop": 119.824,
+          "drawMs": 0,
+          "frameMs": 0.1,
+          "rafIntervalMs": 116.7,
+          "drawCallsTotal": 2,
+          "instancesDrawn": 259,
+          "bufferSubDataCalls": 0,
+          "bufferSubDataBytes": 0,
+          "visibleCardsActual": 15,
+          "cardTopYMin": -19.823997,
+          "cardTopYMax": 932.176025
+        },
+        {
+          "frameIndex": 16,
+          "scrollTop": 118.419,
+          "drawMs": 0.3,
+          "frameMs": 0.5,
+          "rafIntervalMs": 116.7,
+          "drawCallsTotal": 2,
+          "instancesDrawn": 259,
+          "bufferSubDataCalls": 242,
+          "bufferSubDataBytes": 1936,
+          "visibleCardsActual": 15,
+          "cardTopYMin": -18.418999,
+          "cardTopYMax": 933.580994
+        },
+        {
+          "frameIndex": 17,
+          "scrollTop": 115.626,
+          "drawMs": 0.4,
+          "frameMs": 0.5,
+          "rafIntervalMs": 83.3,
+          "drawCallsTotal": 2,
+          "instancesDrawn": 259,
+          "bufferSubDataCalls": 242,
+          "bufferSubDataBytes": 1936,
+          "visibleCardsActual": 15,
+          "cardTopYMin": -15.625999,
+          "cardTopYMax": 936.374023
+        },
+        {
+          "frameIndex": 18,
+          "scrollTop": 111.477,
+          "drawMs": 0.9,
+          "frameMs": 1,
+          "rafIntervalMs": 100,
+          "drawCallsTotal": 2,
+          "instancesDrawn": 259,
+          "bufferSubDataCalls": 242,
+          "bufferSubDataBytes": 1936,
+          "visibleCardsActual": 15,
+          "cardTopYMin": -11.476997,
+          "cardTopYMax": 940.52301
+        },
+        {
+          "frameIndex": 19,
+          "scrollTop": 106.021,
+          "drawMs": 0.3,
+          "frameMs": 0.5,
+          "rafIntervalMs": 116.6,
+          "drawCallsTotal": 2,
+          "instancesDrawn": 259,
+          "bufferSubDataCalls": 242,
+          "bufferSubDataBytes": 1936,
+          "visibleCardsActual": 15,
+          "cardTopYMin": -6.021004,
+          "cardTopYMax": 945.979004
+        },
+        {
+          "frameIndex": 20,
+          "scrollTop": 99.323,
+          "drawMs": 0.5,
+          "frameMs": 0.7,
+          "rafIntervalMs": 100,
+          "drawCallsTotal": 2,
+          "instancesDrawn": 259,
+          "bufferSubDataCalls": 242,
+          "bufferSubDataBytes": 1936,
+          "visibleCardsActual": 15,
+          "cardTopYMin": 0.677002,
+          "cardTopYMax": 952.677002
+        },
+        {
+          "frameIndex": 21,
+          "scrollTop": 91.459,
+          "drawMs": 0.5,
+          "frameMs": 0.6,
+          "rafIntervalMs": 116.6,
+          "drawCallsTotal": 2,
+          "instancesDrawn": 259,
+          "bufferSubDataCalls": 242,
+          "bufferSubDataBytes": 1936,
+          "visibleCardsActual": 15,
+          "cardTopYMin": 8.541,
+          "cardTopYMax": 960.541016
+        },
+        {
+          "frameIndex": 22,
+          "scrollTop": 82.524,
+          "drawMs": 0.4,
+          "frameMs": 0.4,
+          "rafIntervalMs": 116.7,
+          "drawCallsTotal": 2,
+          "instancesDrawn": 259,
+          "bufferSubDataCalls": 242,
+          "bufferSubDataBytes": 1936,
+          "visibleCardsActual": 15,
+          "cardTopYMin": 17.475998,
+          "cardTopYMax": 969.476013
+        },
+        {
+          "frameIndex": 23,
+          "scrollTop": 72.621,
+          "drawMs": 0.3,
+          "frameMs": 0.4,
+          "rafIntervalMs": 83.3,
+          "drawCallsTotal": 2,
+          "instancesDrawn": 259,
+          "bufferSubDataCalls": 242,
+          "bufferSubDataBytes": 1936,
+          "visibleCardsActual": 15,
+          "cardTopYMin": 27.378998,
+          "cardTopYMax": 979.379028
+        },
+        {
+          "frameIndex": 24,
+          "scrollTop": 61.866,
+          "drawMs": 0.9,
+          "frameMs": 1,
+          "rafIntervalMs": 100.1,
+          "drawCallsTotal": 2,
+          "instancesDrawn": 259,
+          "bufferSubDataCalls": 242,
+          "bufferSubDataBytes": 1936,
+          "visibleCardsActual": 15,
+          "cardTopYMin": 38.133999,
+          "cardTopYMax": 990.133972
+        },
+        {
+          "frameIndex": 25,
+          "scrollTop": 50.387,
+          "drawMs": 0.4,
+          "frameMs": 0.5,
+          "rafIntervalMs": 100,
+          "drawCallsTotal": 2,
+          "instancesDrawn": 259,
+          "bufferSubDataCalls": 242,
+          "bufferSubDataBytes": 1936,
+          "visibleCardsActual": 15,
+          "cardTopYMin": 49.612999,
+          "cardTopYMax": 1001.612976
+        },
+        {
+          "frameIndex": 26,
+          "scrollTop": 38.316,
+          "drawMs": 0.3,
+          "frameMs": 0.4,
+          "rafIntervalMs": 83.3,
+          "drawCallsTotal": 2,
+          "instancesDrawn": 259,
+          "bufferSubDataCalls": 242,
+          "bufferSubDataBytes": 1936,
+          "visibleCardsActual": 15,
+          "cardTopYMin": 61.683998,
+          "cardTopYMax": 1013.684021
+        },
+        {
+          "frameIndex": 27,
+          "scrollTop": 25.796,
+          "drawMs": 0.4,
+          "frameMs": 0.5,
+          "rafIntervalMs": 116.7,
+          "drawCallsTotal": 2,
+          "instancesDrawn": 259,
+          "bufferSubDataCalls": 242,
+          "bufferSubDataBytes": 1936,
+          "visibleCardsActual": 12,
+          "cardTopYMin": 74.204002,
+          "cardTopYMax": 1026.203979
+        },
+        {
+          "frameIndex": 28,
+          "scrollTop": 12.974,
+          "drawMs": 0.2,
+          "frameMs": 0.3,
+          "rafIntervalMs": 83.2,
+          "drawCallsTotal": 2,
+          "instancesDrawn": 259,
+          "bufferSubDataCalls": 242,
+          "bufferSubDataBytes": 1936,
+          "visibleCardsActual": 12,
+          "cardTopYMin": 87.026001,
+          "cardTopYMax": 1039.026001
+        },
+        {
+          "frameIndex": 29,
+          "scrollTop": 0,
+          "drawMs": 0.4,
+          "frameMs": 0.4,
+          "rafIntervalMs": 116.7,
+          "drawCallsTotal": 2,
+          "instancesDrawn": 259,
+          "bufferSubDataCalls": 242,
+          "bufferSubDataBytes": 1936,
+          "visibleCardsActual": 12,
+          "cardTopYMin": 100,
+          "cardTopYMax": 1052
+        }
+      ],
+      "inventory": {
+        "componentCount": 23,
+        "logicalNodes": 164,
+        "vecInstanceCount": 259,
+        "packedSlotCount": 259,
+        "vectorInstances": 162,
+        "glyphInstances": 97,
+        "prototypeTextBlocks": 0,
+        "drawSegmentsInitial": 2,
+        "templateCount": 2,
+        "templates": [
+          {
+            "name": "deckShell",
+            "templateId": "mountir.cr.deck-shell",
+            "componentShapeKey": "cr.deck-shell/v1",
+            "skeletonElementCount": 10
+          },
+          {
+            "name": "cardTile",
+            "templateId": "mountir.cr.card-tile",
+            "componentShapeKey": "cr.card-tile/v1",
+            "skeletonElementCount": 7
+          }
+        ]
+      },
+      "pageErrors": [],
+      "viewportPixelProbe": {
+        "regionCssPx": {
+          "x0": 14,
+          "y0": 96,
+          "x1": 376,
+          "y1": 610
+        },
+        "pixelsSampled": 186068,
+        "nonBackgroundShare": 0.8912,
+        "cardColorPixelShare": 0.8565,
+        "viewportNotBlank": true
+      }
+    },
+    "2": {
+      "dpr": 2,
+      "scenario": "m1-deck-scroll-origin-offset",
+      "framesCount": 30,
+      "travelPx": 120,
+      "viewportRect": [
+        12,
+        92,
+        366,
+        520
+      ],
+      "scrollTopStart": 0,
+      "scrollTopMax": 119.824,
+      "scrollTopEnd": 0,
+      "drawMsStats": {
+        "n": 30,
+        "mean": 0.793333,
+        "p50": 0.5,
+        "p95": 2.7,
+        "p99": 3.1,
+        "min": 0.1,
+        "max": 3.1
+      },
+      "frameMsStats": {
+        "n": 30,
+        "mean": 1.09,
+        "p50": 0.7,
+        "p95": 3.1,
+        "p99": 3.2,
+        "min": 0.1,
+        "max": 3.2
+      },
+      "uploadMsStats": {
+        "n": 30,
+        "mean": 0.293333,
+        "p50": 0.2,
+        "p95": 1.1,
+        "p99": 1.9,
+        "min": 0,
+        "max": 1.9
+      },
+      "originUpdateMsStats": {
+        "n": 30,
+        "mean": 0.366667,
+        "p50": 0.2,
+        "p95": 1.5,
+        "p99": 2.4,
+        "min": 0.1,
+        "max": 2.4
+      },
+      "gpuMsStats": {
+        "n": 0,
+        "mean": null,
+        "p50": null,
+        "p95": null,
+        "p99": null,
+        "min": null,
+        "max": null
+      },
+      "frameIntervalStatsMs": {
+        "n": 30,
+        "mean": 567.753333,
+        "p50": 550,
+        "p95": 716.6,
+        "p99": 733.3,
+        "min": 433.4,
+        "max": 733.3
+      },
+      "finalGlFinishGpuMs": null,
+      "glFinishFrameMs": 0.3,
+      "drawCallsPerFrameStats": {
+        "n": 30,
+        "mean": 2,
+        "p50": 2,
+        "p95": 2,
+        "p99": 2,
+        "min": 2,
+        "max": 2
+      },
+      "instancesDrawnPerFrameStats": {
+        "n": 30,
+        "mean": 259,
+        "p50": 259,
+        "p95": 259,
+        "p99": 259,
+        "min": 259,
+        "max": 259
+      },
+      "drawSegmentsCount": 2,
+      "independentPositionChecks": {
+        "oracleReadsG0State": false,
+        "oracleReadsRuntimeSlotValues": false,
+        "allFrameOraclesOk": true,
+        "maxOracleAbsDiffAcross30Frames": 0.00006103515625,
+        "maxScreenYFormulaErrorPx": 0.00002832031248090061,
+        "maxFinalReturnToBaseYErrPx": 0,
+        "minVisibleCardsActualAcross30Frames": 12,
+        "visibleCardsEndActual": 12,
+        "visibleCardsEndExpected": 0,
+        "visibleAtMidpointActual": 15,
+        "visibleAtMidpointExpected": 1,
+        "checksPass": true
+      },
+      "bufferSubData": {
+        "totalCalls": 6776,
+        "totalBytes": 54208,
+        "meanCallsPerFrame": 225.866667,
+        "meanBytesPerFrame": 1806.933333,
+        "maxCallsPerFrame": 242,
+        "maxBytesPerFrame": 1936,
+        "wholeInstanceBufferBytes": 53872
+      },
+      "noSegmentFboRasterEvidence": {
+        "segmentFboRebuildsBefore": 0,
+        "segmentFboRebuildsAfter": 0,
+        "segmentTextureRebuildsBefore": 0,
+        "segmentTextureRebuildsAfter": 0,
+        "bindFramebufferCallsDuring30Frames": 0,
+        "clearCallsPerFrame": 1,
+        "contextAttributes": {
+          "alpha": false,
+          "antialias": true,
+          "depth": false,
+          "stencil": false,
+          "premultipliedAlpha": false,
+          "preserveDrawingBuffer": true
+        }
+      },
+      "kernelAndMeasureEvidence": {
+        "kernelStepDelta": 0,
+        "measureTextDelta": 0,
+        "runtimeTierCountsDelta": {
+          "l1": 660,
+          "l2": 0,
+          "l3": 0,
+          "kernelSteps": 0
+        }
+      },
+      "frames": [
+        {
+          "frameIndex": 0,
+          "scrollTop": 0,
+          "drawMs": 0.8,
+          "frameMs": 0.8,
+          "rafIntervalMs": 550,
+          "drawCallsTotal": 2,
+          "instancesDrawn": 259,
+          "bufferSubDataCalls": 0,
+          "bufferSubDataBytes": 0,
+          "visibleCardsActual": 12,
+          "cardTopYMin": 100,
+          "cardTopYMax": 1052
+        },
+        {
+          "frameIndex": 1,
+          "scrollTop": 12.974,
+          "drawMs": 1,
+          "frameMs": 2.9,
+          "rafIntervalMs": 699.9,
+          "drawCallsTotal": 2,
+          "instancesDrawn": 259,
+          "bufferSubDataCalls": 242,
+          "bufferSubDataBytes": 1936,
+          "visibleCardsActual": 12,
+          "cardTopYMin": 87.026001,
+          "cardTopYMax": 1039.026001
+        },
+        {
+          "frameIndex": 2,
+          "scrollTop": 25.796,
+          "drawMs": 2,
+          "frameMs": 2.6,
+          "rafIntervalMs": 733.3,
+          "drawCallsTotal": 2,
+          "instancesDrawn": 259,
+          "bufferSubDataCalls": 242,
+          "bufferSubDataBytes": 1936,
+          "visibleCardsActual": 12,
+          "cardTopYMin": 74.204002,
+          "cardTopYMax": 1026.203979
+        },
+        {
+          "frameIndex": 3,
+          "scrollTop": 38.316,
+          "drawMs": 0.8,
+          "frameMs": 1,
+          "rafIntervalMs": 483.3,
+          "drawCallsTotal": 2,
+          "instancesDrawn": 259,
+          "bufferSubDataCalls": 242,
+          "bufferSubDataBytes": 1936,
+          "visibleCardsActual": 15,
+          "cardTopYMin": 61.683998,
+          "cardTopYMax": 1013.684021
+        },
+        {
+          "frameIndex": 4,
+          "scrollTop": 50.387,
+          "drawMs": 2.7,
+          "frameMs": 3.1,
+          "rafIntervalMs": 666.7,
+          "drawCallsTotal": 2,
+          "instancesDrawn": 259,
+          "bufferSubDataCalls": 242,
+          "bufferSubDataBytes": 1936,
+          "visibleCardsActual": 15,
+          "cardTopYMin": 49.612999,
+          "cardTopYMax": 1001.612976
+        },
+        {
+          "frameIndex": 5,
+          "scrollTop": 61.866,
+          "drawMs": 0.4,
+          "frameMs": 0.7,
+          "rafIntervalMs": 616.6,
+          "drawCallsTotal": 2,
+          "instancesDrawn": 259,
+          "bufferSubDataCalls": 242,
+          "bufferSubDataBytes": 1936,
+          "visibleCardsActual": 15,
+          "cardTopYMin": 38.133999,
+          "cardTopYMax": 990.133972
+        },
+        {
+          "frameIndex": 6,
+          "scrollTop": 72.621,
+          "drawMs": 0.3,
+          "frameMs": 0.5,
+          "rafIntervalMs": 433.4,
+          "drawCallsTotal": 2,
+          "instancesDrawn": 259,
+          "bufferSubDataCalls": 242,
+          "bufferSubDataBytes": 1936,
+          "visibleCardsActual": 15,
+          "cardTopYMin": 27.378998,
+          "cardTopYMax": 979.379028
+        },
+        {
+          "frameIndex": 7,
+          "scrollTop": 82.524,
+          "drawMs": 0.8,
+          "frameMs": 1.2,
+          "rafIntervalMs": 499.9,
+          "drawCallsTotal": 2,
+          "instancesDrawn": 259,
+          "bufferSubDataCalls": 242,
+          "bufferSubDataBytes": 1936,
+          "visibleCardsActual": 15,
+          "cardTopYMin": 17.475998,
+          "cardTopYMax": 969.476013
+        },
+        {
+          "frameIndex": 8,
+          "scrollTop": 91.459,
+          "drawMs": 0.6,
+          "frameMs": 0.7,
+          "rafIntervalMs": 500,
+          "drawCallsTotal": 2,
+          "instancesDrawn": 259,
+          "bufferSubDataCalls": 242,
+          "bufferSubDataBytes": 1936,
+          "visibleCardsActual": 15,
+          "cardTopYMin": 8.541,
+          "cardTopYMax": 960.541016
+        },
+        {
+          "frameIndex": 9,
+          "scrollTop": 99.323,
+          "drawMs": 0.7,
+          "frameMs": 0.8,
+          "rafIntervalMs": 500,
+          "drawCallsTotal": 2,
+          "instancesDrawn": 259,
+          "bufferSubDataCalls": 242,
+          "bufferSubDataBytes": 1936,
+          "visibleCardsActual": 15,
+          "cardTopYMin": 0.677002,
+          "cardTopYMax": 952.677002
+        },
+        {
+          "frameIndex": 10,
+          "scrollTop": 106.021,
+          "drawMs": 0.5,
+          "frameMs": 0.6,
+          "rafIntervalMs": 616.7,
+          "drawCallsTotal": 2,
+          "instancesDrawn": 259,
+          "bufferSubDataCalls": 242,
+          "bufferSubDataBytes": 1936,
+          "visibleCardsActual": 15,
+          "cardTopYMin": -6.021004,
+          "cardTopYMax": 945.979004
+        },
+        {
+          "frameIndex": 11,
+          "scrollTop": 111.477,
+          "drawMs": 0.6,
+          "frameMs": 0.9,
+          "rafIntervalMs": 633.2,
+          "drawCallsTotal": 2,
+          "instancesDrawn": 259,
+          "bufferSubDataCalls": 242,
+          "bufferSubDataBytes": 1936,
+          "visibleCardsActual": 15,
+          "cardTopYMin": -11.476997,
+          "cardTopYMax": 940.52301
+        },
+        {
+          "frameIndex": 12,
+          "scrollTop": 115.626,
+          "drawMs": 0.7,
+          "frameMs": 0.7,
+          "rafIntervalMs": 666.7,
+          "drawCallsTotal": 2,
+          "instancesDrawn": 259,
+          "bufferSubDataCalls": 242,
+          "bufferSubDataBytes": 1936,
+          "visibleCardsActual": 15,
+          "cardTopYMin": -15.625999,
+          "cardTopYMax": 936.374023
+        },
+        {
+          "frameIndex": 13,
+          "scrollTop": 118.419,
+          "drawMs": 0.4,
+          "frameMs": 0.6,
+          "rafIntervalMs": 466.7,
+          "drawCallsTotal": 2,
+          "instancesDrawn": 259,
+          "bufferSubDataCalls": 242,
+          "bufferSubDataBytes": 1936,
+          "visibleCardsActual": 15,
+          "cardTopYMin": -18.418999,
+          "cardTopYMax": 933.580994
+        },
+        {
+          "frameIndex": 14,
+          "scrollTop": 119.824,
+          "drawMs": 1.5,
+          "frameMs": 1.5,
+          "rafIntervalMs": 566.6,
+          "drawCallsTotal": 2,
+          "instancesDrawn": 259,
+          "bufferSubDataCalls": 242,
+          "bufferSubDataBytes": 1936,
+          "visibleCardsActual": 15,
+          "cardTopYMin": -19.823997,
+          "cardTopYMax": 932.176025
+        },
+        {
+          "frameIndex": 15,
+          "scrollTop": 119.824,
+          "drawMs": 0.1,
+          "frameMs": 0.1,
+          "rafIntervalMs": 566.7,
+          "drawCallsTotal": 2,
+          "instancesDrawn": 259,
+          "bufferSubDataCalls": 0,
+          "bufferSubDataBytes": 0,
+          "visibleCardsActual": 15,
+          "cardTopYMin": -19.823997,
+          "cardTopYMax": 932.176025
+        },
+        {
+          "frameIndex": 16,
+          "scrollTop": 118.419,
+          "drawMs": 0.3,
+          "frameMs": 0.5,
+          "rafIntervalMs": 533.2,
+          "drawCallsTotal": 2,
+          "instancesDrawn": 259,
+          "bufferSubDataCalls": 242,
+          "bufferSubDataBytes": 1936,
+          "visibleCardsActual": 15,
+          "cardTopYMin": -18.418999,
+          "cardTopYMax": 933.580994
+        },
+        {
+          "frameIndex": 17,
+          "scrollTop": 115.626,
+          "drawMs": 0.4,
+          "frameMs": 0.6,
+          "rafIntervalMs": 516.7,
+          "drawCallsTotal": 2,
+          "instancesDrawn": 259,
+          "bufferSubDataCalls": 242,
+          "bufferSubDataBytes": 1936,
+          "visibleCardsActual": 15,
+          "cardTopYMin": -15.625999,
+          "cardTopYMax": 936.374023
+        },
+        {
+          "frameIndex": 18,
+          "scrollTop": 111.477,
+          "drawMs": 0.4,
+          "frameMs": 0.5,
+          "rafIntervalMs": 533.3,
+          "drawCallsTotal": 2,
+          "instancesDrawn": 259,
+          "bufferSubDataCalls": 242,
+          "bufferSubDataBytes": 1936,
+          "visibleCardsActual": 15,
+          "cardTopYMin": -11.476997,
+          "cardTopYMax": 940.52301
+        },
+        {
+          "frameIndex": 19,
+          "scrollTop": 106.021,
+          "drawMs": 3.1,
+          "frameMs": 3.2,
+          "rafIntervalMs": 450,
+          "drawCallsTotal": 2,
+          "instancesDrawn": 259,
+          "bufferSubDataCalls": 242,
+          "bufferSubDataBytes": 1936,
+          "visibleCardsActual": 15,
+          "cardTopYMin": -6.021004,
+          "cardTopYMax": 945.979004
+        },
+        {
+          "frameIndex": 20,
+          "scrollTop": 99.323,
+          "drawMs": 2.2,
+          "frameMs": 2.6,
+          "rafIntervalMs": 516.6,
+          "drawCallsTotal": 2,
+          "instancesDrawn": 259,
+          "bufferSubDataCalls": 242,
+          "bufferSubDataBytes": 1936,
+          "visibleCardsActual": 15,
+          "cardTopYMin": 0.677002,
+          "cardTopYMax": 952.677002
+        },
+        {
+          "frameIndex": 21,
+          "scrollTop": 91.459,
+          "drawMs": 0.3,
+          "frameMs": 0.5,
+          "rafIntervalMs": 550,
+          "drawCallsTotal": 2,
+          "instancesDrawn": 259,
+          "bufferSubDataCalls": 242,
+          "bufferSubDataBytes": 1936,
+          "visibleCardsActual": 15,
+          "cardTopYMin": 8.541,
+          "cardTopYMax": 960.541016
+        },
+        {
+          "frameIndex": 22,
+          "scrollTop": 82.524,
+          "drawMs": 0.3,
+          "frameMs": 0.4,
+          "rafIntervalMs": 650,
+          "drawCallsTotal": 2,
+          "instancesDrawn": 259,
+          "bufferSubDataCalls": 242,
+          "bufferSubDataBytes": 1936,
+          "visibleCardsActual": 15,
+          "cardTopYMin": 17.475998,
+          "cardTopYMax": 969.476013
+        },
+        {
+          "frameIndex": 23,
+          "scrollTop": 72.621,
+          "drawMs": 0.5,
+          "frameMs": 1.6,
+          "rafIntervalMs": 683.3,
+          "drawCallsTotal": 2,
+          "instancesDrawn": 259,
+          "bufferSubDataCalls": 242,
+          "bufferSubDataBytes": 1936,
+          "visibleCardsActual": 15,
+          "cardTopYMin": 27.378998,
+          "cardTopYMax": 979.379028
+        },
+        {
+          "frameIndex": 24,
+          "scrollTop": 61.866,
+          "drawMs": 0.5,
+          "frameMs": 0.7,
+          "rafIntervalMs": 683.3,
+          "drawCallsTotal": 2,
+          "instancesDrawn": 259,
+          "bufferSubDataCalls": 242,
+          "bufferSubDataBytes": 1936,
+          "visibleCardsActual": 15,
+          "cardTopYMin": 38.133999,
+          "cardTopYMax": 990.133972
+        },
+        {
+          "frameIndex": 25,
+          "scrollTop": 50.387,
+          "drawMs": 0.4,
+          "frameMs": 0.5,
+          "rafIntervalMs": 716.6,
+          "drawCallsTotal": 2,
+          "instancesDrawn": 259,
+          "bufferSubDataCalls": 242,
+          "bufferSubDataBytes": 1936,
+          "visibleCardsActual": 15,
+          "cardTopYMin": 49.612999,
+          "cardTopYMax": 1001.612976
+        },
+        {
+          "frameIndex": 26,
+          "scrollTop": 38.316,
+          "drawMs": 0.4,
+          "frameMs": 1,
+          "rafIntervalMs": 583.4,
+          "drawCallsTotal": 2,
+          "instancesDrawn": 259,
+          "bufferSubDataCalls": 242,
+          "bufferSubDataBytes": 1936,
+          "visibleCardsActual": 15,
+          "cardTopYMin": 61.683998,
+          "cardTopYMax": 1013.684021
+        },
+        {
+          "frameIndex": 27,
+          "scrollTop": 25.796,
+          "drawMs": 0.3,
+          "frameMs": 0.4,
+          "rafIntervalMs": 466.6,
+          "drawCallsTotal": 2,
+          "instancesDrawn": 259,
+          "bufferSubDataCalls": 242,
+          "bufferSubDataBytes": 1936,
+          "visibleCardsActual": 12,
+          "cardTopYMin": 74.204002,
+          "cardTopYMax": 1026.203979
+        },
+        {
+          "frameIndex": 28,
+          "scrollTop": 12.974,
+          "drawMs": 0.3,
+          "frameMs": 0.4,
+          "rafIntervalMs": 483.3,
+          "drawCallsTotal": 2,
+          "instancesDrawn": 259,
+          "bufferSubDataCalls": 242,
+          "bufferSubDataBytes": 1936,
+          "visibleCardsActual": 12,
+          "cardTopYMin": 87.026001,
+          "cardTopYMax": 1039.026001
+        },
+        {
+          "frameIndex": 29,
+          "scrollTop": 0,
+          "drawMs": 0.5,
+          "frameMs": 1.1,
+          "rafIntervalMs": 466.6,
+          "drawCallsTotal": 2,
+          "instancesDrawn": 259,
+          "bufferSubDataCalls": 242,
+          "bufferSubDataBytes": 1936,
+          "visibleCardsActual": 12,
+          "cardTopYMin": 100,
+          "cardTopYMax": 1052
+        }
+      ],
+      "inventory": {
+        "componentCount": 23,
+        "logicalNodes": 164,
+        "vecInstanceCount": 259,
+        "packedSlotCount": 259,
+        "vectorInstances": 162,
+        "glyphInstances": 97,
+        "prototypeTextBlocks": 0,
+        "drawSegmentsInitial": 2,
+        "templateCount": 2,
+        "templates": [
+          {
+            "name": "deckShell",
+            "templateId": "mountir.cr.deck-shell",
+            "componentShapeKey": "cr.deck-shell/v1",
+            "skeletonElementCount": 10
+          },
+          {
+            "name": "cardTile",
+            "templateId": "mountir.cr.card-tile",
+            "componentShapeKey": "cr.card-tile/v1",
+            "skeletonElementCount": 7
+          }
+        ]
+      },
+      "pageErrors": [],
+      "viewportPixelProbe": {
+        "regionCssPx": {
+          "x0": 14,
+          "y0": 96,
+          "x1": 376,
+          "y1": 610
+        },
+        "pixelsSampled": 186068,
+        "nonBackgroundShare": 0.8908,
+        "cardColorPixelShare": 0.8574,
+        "viewportNotBlank": true
+      }
+    }
+  },
+  "realAir1": {
+    "1": {
+      "dpr": 1,
+      "clashRoyaleAir1": {
+        "inputByteLength": 6288,
+        "magic": "AIR1",
+        "sections": [
+          {
+            "sectionType": "0x0001",
+            "elementStride": 32,
+            "elementCount": 1,
+            "byteOffset": 328,
+            "byteLength": 32
+          },
+          {
+            "sectionType": "0x0002",
+            "elementStride": 0,
+            "elementCount": 70,
+            "byteOffset": 360,
+            "byteLength": 2432
+          },
+          {
+            "sectionType": "0x0003",
+            "elementStride": 32,
+            "elementCount": 11,
+            "byteOffset": 2792,
+            "byteLength": 352
+          },
+          {
+            "sectionType": "0x0004",
+            "elementStride": 32,
+            "elementCount": 33,
+            "byteOffset": 3144,
+            "byteLength": 1056
+          },
+          {
+            "sectionType": "0x0005",
+            "elementStride": 32,
+            "elementCount": 28,
+            "byteOffset": 4200,
+            "byteLength": 896
+          },
+          {
+            "sectionType": "0x0006",
+            "elementStride": 16,
+            "elementCount": 0,
+            "byteOffset": 5096,
+            "byteLength": 0
+          },
+          {
+            "sectionType": "0x0007",
+            "elementStride": 16,
+            "elementCount": 0,
+            "byteOffset": 5096,
+            "byteLength": 0
+          },
+          {
+            "sectionType": "0x0008",
+            "elementStride": 16,
+            "elementCount": 0,
+            "byteOffset": 5096,
+            "byteLength": 0
+          },
+          {
+            "sectionType": "0x000f",
+            "elementStride": 4,
+            "elementCount": 1,
+            "byteOffset": 5096,
+            "byteLength": 4
+          },
+          {
+            "sectionType": "0x0010",
+            "elementStride": 4,
+            "elementCount": 22,
+            "byteOffset": 5100,
+            "byteLength": 88
+          },
+          {
+            "sectionType": "0x0014",
+            "elementStride": 2,
+            "elementCount": 5,
+            "byteOffset": 5188,
+            "byteLength": 10
+          },
+          {
+            "sectionType": "0x0015",
+            "elementStride": 1,
+            "elementCount": 0,
+            "byteOffset": 5200,
+            "byteLength": 0
+          },
+          {
+            "sectionType": "0x0020",
+            "elementStride": 48,
+            "elementCount": 11,
+            "byteOffset": 5200,
+            "byteLength": 528
+          },
+          {
+            "sectionType": "0x0021",
+            "elementStride": 20,
+            "elementCount": 28,
+            "byteOffset": 5728,
+            "byteLength": 560
+          },
+          {
+            "sectionType": "0x0022",
+            "elementStride": 8,
+            "elementCount": 0,
+            "byteOffset": 6288,
+            "byteLength": 0
+          }
+        ],
+        "sectionCount": 15,
+        "loader": "audit/src/ir-loader openTemplateDescriptors + openTemplatePackage",
+        "packageTemplateCount": 11,
+        "packageTotalSlotCount": 28,
+        "mountedTemplateId": "src/main.ts:363:10",
+        "mountedNodeCount": 11,
+        "mountedSlotCount": 9,
+        "measuredSlotOffsets": [
+          {
+            "name": "TextSlot_0",
+            "type": "text",
+            "targetByteOffset": 0
+          },
+          {
+            "name": "TextSlot_1",
+            "type": "text",
+            "targetByteOffset": 4
+          },
+          {
+            "name": "TextSlot_2",
+            "type": "text",
+            "targetByteOffset": 8
+          },
+          {
+            "name": "TextSlot_3",
+            "type": "text",
+            "targetByteOffset": 12
+          },
+          {
+            "name": "TextSlot_4",
+            "type": "text",
+            "targetByteOffset": 16
+          },
+          {
+            "name": "TextSlot_5",
+            "type": "text",
+            "targetByteOffset": 20
+          },
+          {
+            "name": "StyleSlot_0",
+            "type": "progress",
+            "targetByteOffset": 0
+          },
+          {
+            "name": "FragmentSlot_0",
+            "type": "visibility",
+            "targetByteOffset": 0
+          }
+        ],
+        "drawCallsAfterUpdateFrame": 1,
+        "measureTextDeltaDuringMountAndUpdates": 0,
+        "updates": [
+          {
+            "slot": "StyleSlot_0",
+            "type": "progress",
+            "m27ByteOffset": 0,
+            "tier": 1,
+            "fieldAtM27Offset": 0.8500000238418579,
+            "expectedValue": 0.85,
+            "exactM27OffsetWrite": true
+          },
+          {
+            "slot": "TextSlot_0",
+            "type": "text",
+            "m27ByteOffset": 0,
+            "tier": 1,
+            "fieldAtM27Offset": 2,
+            "nonZeroContentId": true
+          },
+          {
+            "slot": "TextSlot_1",
+            "type": "text",
+            "m27ByteOffset": 4,
+            "tier": 1,
+            "fieldAtM27Offset": 3,
+            "nonZeroContentId": true
+          },
+          {
+            "slot": "FragmentSlot_0",
+            "type": "visibility",
+            "m27ByteOffset": 0,
+            "tier": 1,
+            "fieldAtM27Offset": 1
+          }
+        ],
+        "boxesOk": true,
+        "maxAbsDiffPx": 0,
+        "vecInstanceCount": 36
+      },
+      "m0aCompiledAir1": {
+        "inputByteLength": 6288,
+        "packageTemplateCount": 11,
+        "packageTotalSlotCount": 28,
+        "sectionCount": 15,
+        "mountedComponentCount": 1,
+        "mountedOk": true
+      },
+      "pageErrors": []
+    },
+    "2": {
+      "dpr": 2,
+      "clashRoyaleAir1": {
+        "inputByteLength": 6288,
+        "magic": "AIR1",
+        "sections": [
+          {
+            "sectionType": "0x0001",
+            "elementStride": 32,
+            "elementCount": 1,
+            "byteOffset": 328,
+            "byteLength": 32
+          },
+          {
+            "sectionType": "0x0002",
+            "elementStride": 0,
+            "elementCount": 70,
+            "byteOffset": 360,
+            "byteLength": 2432
+          },
+          {
+            "sectionType": "0x0003",
+            "elementStride": 32,
+            "elementCount": 11,
+            "byteOffset": 2792,
+            "byteLength": 352
+          },
+          {
+            "sectionType": "0x0004",
+            "elementStride": 32,
+            "elementCount": 33,
+            "byteOffset": 3144,
+            "byteLength": 1056
+          },
+          {
+            "sectionType": "0x0005",
+            "elementStride": 32,
+            "elementCount": 28,
+            "byteOffset": 4200,
+            "byteLength": 896
+          },
+          {
+            "sectionType": "0x0006",
+            "elementStride": 16,
+            "elementCount": 0,
+            "byteOffset": 5096,
+            "byteLength": 0
+          },
+          {
+            "sectionType": "0x0007",
+            "elementStride": 16,
+            "elementCount": 0,
+            "byteOffset": 5096,
+            "byteLength": 0
+          },
+          {
+            "sectionType": "0x0008",
+            "elementStride": 16,
+            "elementCount": 0,
+            "byteOffset": 5096,
+            "byteLength": 0
+          },
+          {
+            "sectionType": "0x000f",
+            "elementStride": 4,
+            "elementCount": 1,
+            "byteOffset": 5096,
+            "byteLength": 4
+          },
+          {
+            "sectionType": "0x0010",
+            "elementStride": 4,
+            "elementCount": 22,
+            "byteOffset": 5100,
+            "byteLength": 88
+          },
+          {
+            "sectionType": "0x0014",
+            "elementStride": 2,
+            "elementCount": 5,
+            "byteOffset": 5188,
+            "byteLength": 10
+          },
+          {
+            "sectionType": "0x0015",
+            "elementStride": 1,
+            "elementCount": 0,
+            "byteOffset": 5200,
+            "byteLength": 0
+          },
+          {
+            "sectionType": "0x0020",
+            "elementStride": 48,
+            "elementCount": 11,
+            "byteOffset": 5200,
+            "byteLength": 528
+          },
+          {
+            "sectionType": "0x0021",
+            "elementStride": 20,
+            "elementCount": 28,
+            "byteOffset": 5728,
+            "byteLength": 560
+          },
+          {
+            "sectionType": "0x0022",
+            "elementStride": 8,
+            "elementCount": 0,
+            "byteOffset": 6288,
+            "byteLength": 0
+          }
+        ],
+        "sectionCount": 15,
+        "loader": "audit/src/ir-loader openTemplateDescriptors + openTemplatePackage",
+        "packageTemplateCount": 11,
+        "packageTotalSlotCount": 28,
+        "mountedTemplateId": "src/main.ts:363:10",
+        "mountedNodeCount": 11,
+        "mountedSlotCount": 9,
+        "measuredSlotOffsets": [
+          {
+            "name": "TextSlot_0",
+            "type": "text",
+            "targetByteOffset": 0
+          },
+          {
+            "name": "TextSlot_1",
+            "type": "text",
+            "targetByteOffset": 4
+          },
+          {
+            "name": "TextSlot_2",
+            "type": "text",
+            "targetByteOffset": 8
+          },
+          {
+            "name": "TextSlot_3",
+            "type": "text",
+            "targetByteOffset": 12
+          },
+          {
+            "name": "TextSlot_4",
+            "type": "text",
+            "targetByteOffset": 16
+          },
+          {
+            "name": "TextSlot_5",
+            "type": "text",
+            "targetByteOffset": 20
+          },
+          {
+            "name": "StyleSlot_0",
+            "type": "progress",
+            "targetByteOffset": 0
+          },
+          {
+            "name": "FragmentSlot_0",
+            "type": "visibility",
+            "targetByteOffset": 0
+          }
+        ],
+        "drawCallsAfterUpdateFrame": 1,
+        "measureTextDeltaDuringMountAndUpdates": 0,
+        "updates": [
+          {
+            "slot": "StyleSlot_0",
+            "type": "progress",
+            "m27ByteOffset": 0,
+            "tier": 1,
+            "fieldAtM27Offset": 0.8500000238418579,
+            "expectedValue": 0.85,
+            "exactM27OffsetWrite": true
+          },
+          {
+            "slot": "TextSlot_0",
+            "type": "text",
+            "m27ByteOffset": 0,
+            "tier": 1,
+            "fieldAtM27Offset": 2,
+            "nonZeroContentId": true
+          },
+          {
+            "slot": "TextSlot_1",
+            "type": "text",
+            "m27ByteOffset": 4,
+            "tier": 1,
+            "fieldAtM27Offset": 3,
+            "nonZeroContentId": true
+          },
+          {
+            "slot": "FragmentSlot_0",
+            "type": "visibility",
+            "m27ByteOffset": 0,
+            "tier": 1,
+            "fieldAtM27Offset": 1
+          }
+        ],
+        "boxesOk": true,
+        "maxAbsDiffPx": 0,
+        "vecInstanceCount": 36
+      },
+      "m0aCompiledAir1": {
+        "inputByteLength": 6288,
+        "packageTemplateCount": 11,
+        "packageTotalSlotCount": 28,
+        "sectionCount": 15,
+        "mountedComponentCount": 1,
+        "mountedOk": true
+      },
+      "pageErrors": []
+    }
+  },
+  "kernelStepTeeth": {
+    "ok": true,
+    "wasmInstantiateDeltaDuringTeeth": 1,
+    "kernelStepWrappedCallDelta": 1,
+    "returnedValue": 0,
+    "wasmByteLength": 44,
+    "note": "Synthetic standalone wasm module exporting kernel_step loaded via WebAssembly.instantiate AFTER prototype measurement; prototype L1/cold/scroll windows themselves loaded 0 wasm modules."
+  },
+  "cleanup": {
+    "chromeCountBefore": 6,
+    "chromeCountAfterClose": 0,
+    "browserClosed": true,
+    "slotRelease": {
+      "released": true,
+      "renamedTo": "(removed remote owner.json and rmdir mutex dir)",
+      "lockExistsAfterRelease": false,
+      "mode": "remote-mutex"
+    }
+  },
+  "browserVersion": "140.0.7339.16",
+  "prototypeFunctionalChecks": [
+    {
+      "name": "dpr1.initialNonDominant>0.05",
+      "pass": true,
+      "value": 0.8616
+    },
+    {
+      "name": "dpr1.initialVsUpdatedPixelsDiffer",
+      "pass": true,
+      "value": 5974
+    },
+    {
+      "name": "dpr1.boxesInitialAndUpdatedIndependent<=0.01px",
+      "pass": true,
+      "value": 0.0000152587890625
+    },
+    {
+      "name": "dpr1.negativeControlRealCompareLogicalBoxesRejected",
+      "pass": true,
+      "value": 1
+    },
+    {
+      "name": "dpr1.measureTextProbeTeeth",
+      "pass": true,
+      "value": 1
+    },
+    {
+      "name": "dpr1.hudBurstMeasureText0",
+      "pass": true,
+      "value": 0
+    },
+    {
+      "name": "dpr1.hudBurstKernelStep0",
+      "pass": true,
+      "value": 0
+    },
+    {
+      "name": "dpr1.scrollKernelAndMeasure0",
+      "pass": true,
+      "value": 0
+    },
+    {
+      "name": "dpr1.scrollAbsoluteOffsetIndependentChecks",
+      "pass": true,
+      "value": {
+        "maxScreenYFormulaErrorPx": 0.00002832031248090061,
+        "visibleEnd": 12,
+        "minVisible": 12
+      }
+    },
+    {
+      "name": "dpr1.scrollViewportNotBlankPixels",
+      "pass": true,
+      "value": {
+        "regionCssPx": {
+          "x0": 14,
+          "y0": 96,
+          "x1": 376,
+          "y1": 610
+        },
+        "pixelsSampled": 186068,
+        "nonBackgroundShare": 0.8912,
+        "cardColorPixelShare": 0.8565,
+        "viewportNotBlank": true
+      }
+    },
+    {
+      "name": "dpr1.pageErrors0",
+      "pass": true,
+      "value": 0
+    },
+    {
+      "name": "dpr1.glError0",
+      "pass": true,
+      "value": 0
+    },
+    {
+      "name": "dpr1.hudAndHandVisiblePixels",
+      "pass": true,
+      "value": true
+    },
+    {
+      "name": "dpr1.realM27Air1LoadedAndSlotsWrittenAtM27Offsets",
+      "pass": true,
+      "value": {
+        "byteLength": 6288,
+        "templateCount": 11,
+        "slotsUpdated": 4
+      }
+    },
+    {
+      "name": "dpr1.realM27Air1BoxesIndependentOk",
+      "pass": true,
+      "value": 0
+    },
+    {
+      "name": "dpr2.initialNonDominant>0.05",
+      "pass": true,
+      "value": 0.8605
+    },
+    {
+      "name": "dpr2.initialVsUpdatedPixelsDiffer",
+      "pass": true,
+      "value": 23332
+    },
+    {
+      "name": "dpr2.boxesInitialAndUpdatedIndependent<=0.01px",
+      "pass": true,
+      "value": 0.0000152587890625
+    },
+    {
+      "name": "dpr2.negativeControlRealCompareLogicalBoxesRejected",
+      "pass": true,
+      "value": 1
+    },
+    {
+      "name": "dpr2.measureTextProbeTeeth",
+      "pass": true,
+      "value": 1
+    },
+    {
+      "name": "dpr2.hudBurstMeasureText0",
+      "pass": true,
+      "value": 0
+    },
+    {
+      "name": "dpr2.hudBurstKernelStep0",
+      "pass": true,
+      "value": 0
+    },
+    {
+      "name": "dpr2.scrollKernelAndMeasure0",
+      "pass": true,
+      "value": 0
+    },
+    {
+      "name": "dpr2.scrollAbsoluteOffsetIndependentChecks",
+      "pass": true,
+      "value": {
+        "maxScreenYFormulaErrorPx": 0.00002832031248090061,
+        "visibleEnd": 12,
+        "minVisible": 12
+      }
+    },
+    {
+      "name": "dpr2.scrollViewportNotBlankPixels",
+      "pass": true,
+      "value": {
+        "regionCssPx": {
+          "x0": 14,
+          "y0": 96,
+          "x1": 376,
+          "y1": 610
+        },
+        "pixelsSampled": 186068,
+        "nonBackgroundShare": 0.8908,
+        "cardColorPixelShare": 0.8574,
+        "viewportNotBlank": true
+      }
+    },
+    {
+      "name": "dpr2.pageErrors0",
+      "pass": true,
+      "value": 0
+    },
+    {
+      "name": "dpr2.glError0",
+      "pass": true,
+      "value": 0
+    },
+    {
+      "name": "dpr2.hudAndHandVisiblePixels",
+      "pass": true,
+      "value": true
+    },
+    {
+      "name": "dpr2.realM27Air1LoadedAndSlotsWrittenAtM27Offsets",
+      "pass": true,
+      "value": {
+        "byteLength": 6288,
+        "templateCount": 11,
+        "slotsUpdated": 4
+      }
+    },
+    {
+      "name": "dpr2.realM27Air1BoxesIndependentOk",
+      "pass": true,
+      "value": 0
+    },
+    {
+      "name": "kernelStepWrapperTeethSyntheticWasmDelta1",
+      "pass": true,
+      "value": {
+        "ok": true,
+        "wasmInstantiateDeltaDuringTeeth": 1,
+        "kernelStepWrappedCallDelta": 1,
+        "returnedValue": 0,
+        "wasmByteLength": 44,
+        "note": "Synthetic standalone wasm module exporting kernel_step loaded via WebAssembly.instantiate AFTER prototype measurement; prototype L1/cold/scroll windows themselves loaded 0 wasm modules."
+      }
+    }
+  ],
+  "prototypeFunctionalAllPass": true
+}
