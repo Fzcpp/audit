@@ -1,0 +1,3 @@
+# 跨平台统一 LF：Windows / Linux 检出后的工作区与 blob 字节一致
+* text=auto eol=lf
+*.png binary
