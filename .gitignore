@@ -1,0 +1,6 @@
+# 依赖与本地产物缓存（docs/、compiler/、runtime/、bridge/、src/、tools/、test/、benchmarks/ 与离线 IR 源码资源一律不忽略）
+node_modules/
+out/
+verify-output/
+.cache/
+*.log

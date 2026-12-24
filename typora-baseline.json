@@ -1,0 +1,57 @@
+{
+  "schemaVersion": 1,
+  "name": "typora-baseline",
+  "description": "audit 只读外部基线锁定清单：typora 内核与底座 commit、wasm 二进制哈希、游戏源码根定位契约",
+  "license": "PolyForm-Noncommercial-1.0.0",
+  "readonly": true,
+  "commit": "c8b2f0486828f30492b4a9345bcd1f486a4a868e",
+  "shortCommit": "c8b2f04",
+  "repo": "https://github.com/Fzcpp/typora.git",
+  "repoUrl": "https://github.com/Fzcpp/typora.git",
+  "defaultLocalPath": "../typora-wt-audit",
+  "envVar": "AUDIT_TYPORA_ROOT",
+  "gitCommonDirCommand": "git rev-parse --path-format=absolute --git-common-dir",
+  "resolutionOrder": [
+    "cli-arg",
+    "env:AUDIT_TYPORA_ROOT",
+    "relative-default",
+    "git-common-dir-sibling"
+  ],
+  "markerFiles": [
+    "package.json",
+    "src/layout/wasm-kernel.js",
+    "layout-kernel/dist/layout_kernel.wasm"
+  ],
+  "markerPackageName": "typora",
+  "wasm": {
+    "path": "layout-kernel/dist/layout_kernel.wasm",
+    "bytes": 733959,
+    "sha256": "28cc01e7387ea27a22fe581b456ca1b26e40621e09df467405ce40ef5841c526"
+  },
+  "games": {
+    "envVar": "AUDIT_GAMES_ROOT",
+    "defaultLocalPath": "../games",
+    "markerFiles": [
+      "clash-royale/lowpoly.json",
+      "boxhead/lowpoly.json",
+      "brick-breaker/lowpoly.json",
+      "sheep-sheep/lowpoly.json"
+    ],
+    "m0aGames": [
+      "clash-royale",
+      "boxhead",
+      "brick-breaker",
+      "sheep-sheep"
+    ],
+    "m2FirstOptInGames": [
+      "clash-royale",
+      "boxhead"
+    ],
+    "m2BackupOptInGame": "brick-breaker"
+  },
+  "conformanceAtBaseline": {
+    "cases": 208,
+    "next": 221
+  },
+  "notes": "在 Tower worktree（.tower/worktrees/wt-N）内，audit/../typora-wt-audit 与 audit/../games 均不存在。解析优先级严格按 resolutionOrder：1) 显式 CLI 参数（如 --typora-root / --games-root）> 2) 环境变量（AUDIT_TYPORA_ROOT / AUDIT_GAMES_ROOT）> 3) 相对 audit 包根的 defaultLocalPath（仅当 markerFiles 全部存在且 typora 的 package.json name === markerPackageName 时采用）> 4) 执行 git rev-parse --path-format=absolute --git-common-dir 得到主仓公共 .git 目录，取其父目录为主工作树根，再定位同级 typora-wt-audit 与 games（同样须过 markerFiles 校验）。正式计时/像素门还须核对基线 git rev-parse HEAD === commit、git status 干净、wasm 的 bytes 与 sha256 匹配。所有外部基线目录与 games 目录一律只读。"
+}

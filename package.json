@@ -1,0 +1,15 @@
+{
+  "name": "audit",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "license": "PolyForm-Noncommercial-1.0.0",
+  "description": "离线组件 UI 预编译 IR + 保留态实例批渲染 + DOM 兼容桥（面向低多边形游戏厅 9 款 Web 游戏）",
+  "engines": {
+    "node": ">=20"
+  },
+  "scripts": {
+    "test": "node --test",
+    "m0:template-scan": "node tools/m0/analyze.mjs"
+  }
+}

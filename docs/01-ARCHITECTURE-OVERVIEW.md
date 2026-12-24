@@ -1,0 +1,497 @@
+# 01 · 架构总览（数据流、模块边界与核心不变量）
+
+> 本文给出 audit「离线组件 UI 预编译 IR + 保留态实例批渲染 + DOM 兼容桥」的端到端架构、数据流、模块目录与依赖方向、对 typora 底座的 adapter 调用边界以及关键不变量清单。愿景与不可让渡硬边界以 [`00-VISION-AND-BOUNDARIES.md`](00-VISION-AND-BOUNDARIES.md) 为准；各层协议与字段级规范以 [`02-IR-SPEC-AND-SLOTS.md`](02-IR-SPEC-AND-SLOTS.md)、[`03-RENDERING-AND-BATCHING.md`](03-RENDERING-AND-BATCHING.md)、[`04-LAYOUT-AND-TEXT-PIPELINE.md`](04-LAYOUT-AND-TEXT-PIPELINE.md)、[`05-DOM-BRIDGE-AND-FALLBACK.md`](05-DOM-BRIDGE-AND-FALLBACK.md) 为准；硬门数字与验收方法以 [`06-QUALITY-GATES-AND-MILESTONES.md`](06-QUALITY-GATES-AND-MILESTONES.md) 为准；平台约束见 [`07-WEIXIN-PLATFORM-CONSTRAINTS.md`](07-WEIXIN-PLATFORM-CONSTRAINTS.md)；基线既有缺陷与防回潮见 [`08-BASELINE-DIVERGENCES.md`](08-BASELINE-DIVERGENCES.md)；决策理由见 [`DECISIONS.md`](DECISIONS.md)。
+
+**引用与证据约定**：本文所有 `src/`、`compat/`、`layout-kernel/`、`tools/`、`perf-cases/`、`conformance/` 开头的 `路径:行号` 均相对 typora 仓根，基线 commit = `c8b2f0486828f30492b4a9345bcd1f486a4a868e`（短 sha **`c8b2f04`**，已在 `typora-wt-audit` 逐行打开核对）；`games/<id>/...:行号` 相对 `lowpoly-game` 根仓。论断标签统一为【代码实证】【估算/推断】【未证实待验】（定义见 `00` §0）。当前阶段为文档与契约冻结期，除纯 Node `npm test` 外未运行任何浏览器门，所有 M1/M2 性能与像素结果均为【未证实待验】，不在本文承诺达标或真机流畅。
+
+## 1. 设计总纲：把三种纠缠拆开
+
+在 typora 现架构里，`UINode` DOM 树同时承担四个角色：游戏写入的接口对象、级联缓存宿主（`_computed`）、布局输入源（`rust-backend` 遍历建 `entries`）与每帧 `collect` 绘制收集源（`src/page/scene.js`）。这条耦合链从代码上解释了为什么单点优化难以奏效【代码实证】：
+
+- 游戏一次 `innerHTML` 写入在 `compat/src/ui/tree.js:4461` 进入 setter：**先执行 `this.textContent = ''` 清空**（回退分支 `:4463`、主分支 `:4476`），触发 `textContent` setter 末尾的 `recordTextMutation`/`markDirty('paint')`/`invalidateComputed()`（`:4455-4457`）把 `_computed` 沿子树递归清空（`invalidateComputed` 在 `:5073-5078`）；**随后**才经 `parseFragment`（`:1110`）逐节点 `new UINode`（`:1121,1179`）并 `appendChild` 重建（`:4463-4464` 回退分支，或 `TREE_MUTATION_SUSPEND` 保护下的 `:4474-4477` 主分支），最后在主分支推送 `pushTreeMutation`（`:4481-4485` 的 remove/rebuild/text 记录；回退分支在 `:4465` 提前 return 不走该段）。
+- 下一帧 `boot.js` 在 `:2002` 调 `runPendingLayout` → `compat.layout`（`compat/src/layout/index.js:93-104`）→ `rust-backend` 在 `passStarted`（`src/layout/rust-backend.js:2088`）到 `entriesBuilt`（`:2368`）之间重新取 `layoutStyleOf`（内部 `baseLayoutStyleOf` 在 `_computed` 已被清空时重跑 `resolveComputedStyle` 全级联，`tree.js:2837,3604`）并组装 `entries`；随后 `:2371` `kernel.layoutDelta` 花 `kernelMs`（其中纯 `wasmMs` 只占小头，见 `00` §5.1）。
+- 布局后 `scene.paint`（`src/page/boot.js:2015`）重新 `collect` 生成新 item 对象，再拿新 item 引用去 `runCache` 比对 `it === segment.items[index]`（`src/page/scene.js:4514-4519`），引用不同则 `buildRun` 把整段重画进 FBO（`scene.js:4522-4525`；`drawItems` 占 `buildRun` 99.5%，`.team/work/perf/draw-buildrun-collect-profile-d360c19.md:52`【代码实证（报告原文）】）。
+
+audit 的总纲是把这三件事彻底解耦：
+
+1. **结构/样式可静态证明的部分 → 离线编译成纯数据 IR**：模板骨架、选择器/级联闭包、CSS 属性到实例字段偏移与脏级映射、伪元素展开序列、变量反向索引、`statePatch` 补丁表、字体指纹度量表，全部在开发期算好。运行期主路径不再做逐节点全规则级联和字符串拼键。
+2. **动态变化的值 → 保留态 SoA 实例槽**：实例槽一经创建身份稳定，游戏更新只改槽位字段或局部盒，按 `LAYOUT`/`GEOM`/`FIELD` 三通道脏队列精确投递到受影响槽位；绘制直接读保留实例缓冲，不每帧遍历 DOM 重新 `collect` 对象。
+3. **游戏对 DOM API 的依赖 → 按需真实化的桥视图**：只有游戏代码真正查询、监听或遍历某个节点时，才为它懒实例化一个真 `UINode`（共享字段与身份缓存），DOM 树是 IR 实例的**视图与事件桥**，而不是每帧渲染的数据源。超出 IR 能力闭包的局部通过 O(Δ) 探测精确落入 L2 或 L3，绝不靠每帧全树签名兜底。
+
+## 2. 全景架构图与端到端数据流
+
+### 2.1 全链路架构图（离线侧 / 运行主链 / 兼容与回退旁路）
+
+```
+┌──────────────────────────── 开发期 / 打包前（零进运行包） ────────────────────────────┐
+│  games/<id>/ 只读源码与构建产物 + 锁定 typora 基线 c8b2f04（只读 AUDIT_TYPORA_ROOT）    │
+│        │                                                                            │
+│        ▼                                                                            │
+│  compiler/（Compiler / Harvester）                                                  │
+│   ├─ 创建点扫描与模板主键：源码模板字面量 / 创建函数调用点 ID（非 tag 骨架）            │
+│   ├─ CSS 外部依赖闭包：继承/变量、祖先类与根状态类、nth-child、媒体断点变体            │
+│   ├─ 伪元素展开为固定绘制序位的内建绘制子槽（不占 DOM children 下标）                  │
+│   ├─ CSS 属性 → 实例字段偏移 + 脏级(LAYOUT/GEOM/FIELD) 映射；变量反向索引扇出表         │
+│   ├─ statePatch 字段补丁表（Controller/Gear 式状态组合）与系统字体指纹 advance/kerning │
+│   └─ 离线选择器/级联静态求值（经 src/adapters/ 调用锁定基线，不复制 fork）             │
+│        │                                                                            │
+│        ▼  编码（4 字节对齐、UTF-16 码元 Uint16Array、无 inflate、无 eval）              │
+│  IR 纯数据二进制（定长 header：version / schemaHash / engineHash / wasmSha256 / 字体指纹│
+│                  / metricsRev / DPR 绑定字段 + 各 typed array 块与码元块）             │
+└────────────────────────┬────────────────────────────────────────────────────────────┘
+                         │ 只读装载（ArrayBuffer 零拷贝视图映射；哈希不符拒载 → L3）
+                         ▼
+┌──────────────────────────── 运行期（Web / 微信小游戏同构） ────────────────────────────┐
+│                                                                                      │
+│  游戏 JS（不改源码）                                                                  │
+│   │  innerHTML / createElement / classList / style / dataset / addEventListener / ... │
+│   ▼                                                                                  │
+│  bridge/（DOM 兼容桥 + L3 胶水）  ◄──── 游戏读 DOM（getElementById/querySelector/...） │
+│   ├─ 懒实例化真 UINode 直字段工厂（Object.create(UINode.prototype)，身份 WeakMap）     │
+│   ├─ innerHTML 骨架指纹 keyed reconcile（保 UINode 身份/监听/dataset；同帧合并有边界） │
+│   ├─ 写操作 → 槽位/字段拦截器（O(变更槽数) 脏判定，不拼全树签名）                       │
+│   └─ L3 子树接管：真 UINode 子树 + 隔离 tree_key 的旧 v2 管线会话                      │
+│        │ 实例句柄 / 字段补丁（bridge → runtime 单向调用，runtime 不 import bridge）    │
+│        ▼                                                                             │
+│  runtime/ SoA 实例存储                                                                │
+│   ├─ 实例槽表（SoA 列：模板ID、父槽、盒、变换、样式字段值、fontKeyId、clipSetId、脏位） │
+│   ├─ 固定实例槽 VB（槽位地址稳定） + 顺序 IB / order（表达 CSS 发射序，重排只写顺序）   │
+│   └─ 三通道脏队列：LAYOUT ｜ GEOM ｜ FIELD（位图/计数去重，O(Δ) 消费）                  │
+│        │                                                                             │
+│        ├─ FIELD / GEOM 通道 ───────────────────────────────┐（L1 主路径，不进内核）   │
+│        ▼ LAYOUT 通道                                       │                          │
+│  布局双层 G0 / L2                                          │                          │
+│   ├─ G0 相对盒平移（SoA base+offset，键绑包含块宽高/字体代次/metricsRev/rootPx）         │
+│   │     └─ 命中：同步更新实例盒 + 同步服务盒读回（不触发全树 flushLayout）              │
+│   └─ L2 LK2 直写 kernel_step（固定有界 tree_key 池，90 键 typed StyleRecord，真实       │
+│         TextBundle advances/width，LKO2 DataView 直写预分配 SoA；每次新 alloc 拷贝）     │
+│   └─ 不可局部解（firstLine/transformCB/intrinsic 等）→ 局部 Full 或升 L3               │
+│        │ 盒回写 SoA 后同样汇入 GEOM/绘制字段更新 ◄──────────┘                          │
+│        ▼                                                                             │
+│  runtime/ 实例批渲染                                                                  │
+│   ├─ batchKey 分桶 + batchKey 内保序（CSS 两桶序/负 z textPass/nativeControl 序）       │
+│   ├─ 矢量批 A（rect+单色环合一 ≤13 vec4；四边异色拆子实例；复杂渐变走参数纹理 texelFetch）│
+│   ├─ 纹理/字形批 B（跨 item 公共图集 / 经验证的 TEXTURE_2D_ARRAY；不盲目 tint 烘色位图） │
+│   ├─ 裁剪：M1 硬件 MSAA stencil + 数值 intern clipSetId（整数判等，非数组引用比较）     │
+│   └─ 三个离屏 pass 岛（① opacity 组/mask/多子树 filter 池化 FBO；② backdrop bgEpoch     │
+│         共享快照+局部 UV 模糊+边框盒 kClamp；③ background-clip:text / 高 blur boxShadow）│
+│        │                                                                             │
+│        ▼  呈现契约（directShared 直绘透明 UI 层 vs 纹理合成模式；WebGL1 CPU 展开兜底）   │
+│  屏幕合成（UI 批次与 Three / 游戏 canvas 按契约叠放）                                   │
+│                                                                                      │
+│  三级回退与熔断横切层（bridge/ + runtime/ 协同）                                        │
+│   L1 槽位直写/G0 ──(需局部样式依赖重算或布局)──► L2 反向索引局部重算 + LK2 局部布局      │
+│        ▲                                                     │                       │
+│        │(稳定回迁，未熔断时)                                   ▼ (超 IR 闭包/协议不支持) │
+│        └────────────────────────────────────────────  L3 子树回退原 v2 管线（隔离     │
+│   熔断：同组件 1 秒内 L3 回退 >5 次 → 钉在 L3 至离屏（禁回迁）    tree_key，按序合成）   │
+│                                                                                      │
+│  遥测与门禁（src/ + tools/）：tierCounts、槽补丁数、级联访问数、item 新建数(目标0)、     │
+│  包装 context GL 计数（drawArrays*/useProgram/bindFramebuffer，剔除 Three）、双口径计时 │
+└──────────────────────────────────────────────────────────────────────────────────────┘
+```
+
+依赖铁律（防止分层腐烂）：`runtime/` **不 import** `bridge/`、`compiler/` 或 `src/adapters/`；`bridge/` 依赖 `runtime/` 的实例句柄与补丁接口（`bridge` → `runtime`）；`runtime/` 需要的盒读回、DOM 节点查询回调通过**注入的宿主接口（host hooks）**在装配时传入，而不是反向 import `bridge/`；`compiler/` 只共享 `runtime/` 的纯常量 IR 格式定义（`runtime/ir-format.js`，纯数据无依赖）并只被离线工具调用。详细目录分工见 §4。
+
+### 2.2 冷启动与 `mountIR` 挂载数据流
+
+| 步骤 | 处理 | 数据输入 → 输出 | 主要成本消除点与验证锚点 |
+|---|---|---|---|
+| 1 | 解析定位外部基线与装载锁定 wasm | `typora-baseline.json` + 环境变量/参数 → `layout_kernel.wasm`（733,959 B，sha256 `28cc01e7…c526`） | 只读映射，核 sha256 不符直接拒载（H3/INV-03）【代码实证：哈希见 `typora-baseline.json`】 |
+| 2 | 装载 IR 二进制头与视图 | `ArrayBuffer` → `DataView`/`Float32Array`/`Uint32Array`/`Uint16Array` 视图 | 校验 `version`/`schemaHash`/`engineHash`/字体指纹/DPR 绑定字段；**无 `JSON.parse` 大对象树、无 `inflate`、无 `eval`**【未证实待验：M1 冷装载实测】（格式见 `02`） |
+| 3 | 分配 SoA 实例槽与缓冲 | 模板实例数 → SoA 列数组、固定实例槽 VB、初始顺序 IB | 预分配一次，避免运行期逐节点 `new UINode` + setter 副作用（对照 B4 setter 加速比 0.82–1.0× 教训）【估算/推断】 |
+| 4 | 写入静态字段与字体度量引用 | IR 常量样式块 → SoA 列批量 `set`；`TextSlot` 直绑 `fontKeyId` | 跳过 `metaOf`/`styleCompactKeyOf`（`src/layout/text-batch.js:74-110`）与 `resolveComputedStyle`（`compat/src/ui/tree.js:3604`）【代码实证（旧路径成本）→ 未证实待验（新路径收益 M1）】 |
+| 5 | 初始布局（按模板离线闭包选 G0 或 L2 Full） | 根容器宽高/视口/DPR + IR 静态样式表 → SoA 盒列 | L2 Full 用离线常量 `style_id`（Full body 自带 style/text 表，`layout-kernel/src/v2.rs:14`）直写 LK2，绕过 `buildRequest` 逐节点对象组装【未证实待验：M1 对比旧 v2 冷 Full `buildMs`】 |
+| 6 | 建立 `clipSetId` intern 表与 batchKey 桶 | 裁剪链静态规范化 → 数值 `clipSetId`；实例 → batchKey 桶与顺序 IB | 消除 `clipChain` 数组引用比较 miss（`src/gl/renderer.js:4468`、`src/page/scene.js:1473`）【代码实证】 |
+| 7 | 首次实例批提交 GL | 矢量批 A + 纹理/字形批 B + 必要 pass 岛 → 上屏 | 冷挂载峰值 `frameMs ≤ 20ms`（M1 硬门）【未证实待验（M1）】；同时报告从调用 `mountIR` 到首次完整上屏的总墙钟（双口径 H6） |
+| 8 | DOM 视图按请求懒实例化 | 游戏首次 `querySelector`/事件/`getElementById` → `UINode` 实例 | 未查询的纯绘制内部节点不必在挂载帧就物化为 DOM 对象【估算/推断；M1 实测桥开销】 |
+
+### 2.3 稳态增量更新数据流（L1 / L2 正常路径）
+
+```
+游戏写 style.textContent / classList / style.width / innerHTML / dataset / CSS 变量
+   │
+   ▼
+[桥拦截 / 状态槽]  （不先清整棵子树 _computed，不立即 appendChild 触发 PAINT_SOURCES 风暴）
+   │  查 02 反向索引 / 属性→偏移表：算出受影响实例槽集合 S（复杂度 O(|S|)，禁全树遍历）
+   ▼
+[脏分类]  按 02 映射表将受影响字段写入 LAYOUT / GEOM / FIELD 三个槽位脏集合（位图/稀疏数组去重）
+   │
+   ├─ FIELD：文本槽值 → 查字级 advance 缓存与字形批偏移表（fontKeyId 已知，不走 metaOf）；
+   │         颜色/进度/scaleX 等 → 直接写实例绘制字段。→ 不进 G0/L2，不碰 kernel_step。
+   │
+   ├─ GEOM：opacity / transform / 圆角或绘制参数 / zIndex 顺序变化 / clip 引用变化 →
+   │         只重算受影响实例的绘制实例参数与顺序 IB / clipSetId 引用，局部标 VB 上传区间。
+   │
+   └─ LAYOUT：影响盒求解的字段 → 先查 G0（相对盒平移）：
+              ├─ G0 命中（固有宽不外溢、键匹配）→ 更新 SoA base+offset，盒读回同步可见 → 标 GEOM。
+              └─ G0 未命中 → L2：构造 LK2 Delta（仅变更节点 Upsert 样式/文本或局部结构 op）
+                  → kernel_step（隔离 tree_key）→ LKO2 直读 SoA → 回写受影响槽盒 → 标 GEOM。
+              └─ LK2 无对应 Delta 表达能力（firstLine/transformCB/intrinsic 等）→ 局部 Full 或 L3。
+   ▼
+[渲染 flush]  在 rAF 绘制前对脏区间一次性执行实例批更新与 pass 岛按需合成；
+              无脏槽时零实例重写、零内核调用、零 DOM collect（对照基线空闲不得重排原则）。
+```
+
+与基线帧循环的对照【代码实证】：基线在 `src/page/boot.js:1997-2015` 每帧先判断 `layoutDirty`，layout 后无条件执行 `scene.paint(root, ...)`，而 `scene.paint` 内还要 `takePaintSources`（`:2008`）并对变化源做局部重收或 `fullCollect`（`src/page/scene.js:1057-1093` 多处条件回退 `fullCollect`），`fullCollect` 直接调 `clearRuns()`（`:1067`）清空段缓存。audit 保留态路径在稳态无变更帧不生成 `paintSources` 列表、不重建 item 对象、不清任何段缓存，因为只有实例字段脏区间才会触发对应批缓冲更新【未证实待验：M1 帧预算与 `drawMs` 实测验证】。
+
+### 2.4 现状成本桶 → audit 机制 → 硬门映射
+
+下表把 `00` §5.1 的五元组逐项映射到负责的架构机制（收益量级为结构推断，最终以 M1/M2 硬门实测裁决）：
+
+| 现状账本桶（`eb90fb9` off 臂中位，冷卡组 / 冷对战 / 稳卡组 / 稳对战，ms） | 负责消除它的 audit 机制 | 关键设计约束 | 验收门（硬数字） |
+|---|---|---|---|
+| `Lp` 47.9 / 25.9 / 39.65 / 22.25（`prepMs` 中位 42.6 / 23.1 / 35.3 / 19.05） | 离线预编译样式字段偏移与闭包；L1 槽位补丁直写跳级联；L2 LK2 直写跳 `buildRequest`/`styleFor`/`metaOf` | 变量扇出走精确反向索引而非全树失效；不在运行期拼 `styleCompactKeyOf`/`contentKey` | M1 冷挂载峰值 `frameMs ≤20ms`；M2 冷卡组峰值 `frameMs ≤20–25ms`；M1 L1 HUD 单槽 JS ≤0.05ms【未证实待验】 |
+| `K` 9.9 / 4.2 / 9.2 / 2.4（纯 `wasmMs` 5.2 / 2.7 / 4.45 / 1.35） | L1 定宽文本更新 `kernel_step` 次数 = 0；L2 只对变更槽发 LK2；paint-only 字段（`opacity`/`visibility`/`zIndex`）不进内核 style Upsert；LKO2 `DataView` 直读预分配 SoA | 每次 `kernel_step` 输入独立 `alloc`（`from_raw_parts` 释放输入）；L2 与旧管线隔离 `tree_key` | M1 L1 HUD `kernel_step` 次数 = 0；M1/M2 峰值与总墙钟门【未证实待验】 |
+| `C` 16.4 / 7.4 / 12.65 / 3.85 | 保留态 SoA 实例常驻，不逐帧 `collect` 新建 item；脏槽直接写实例列 | 内部绘制序由顺序 IB 维护，不靠重排 item 数组触发段缓存失效 | M1 卡组滚动 CPU `drawMs` 均值 ≤2.2ms（实时 backdrop）/ ≤1.0ms（预烘 backdrop）【未证实待验】 |
+| `D`（`paintMs - collectMs`）22.8 / 11.0 / 8.95 / 4.8 | 矢量批 A + 跨 item 纹理/字形批 B + `clipSetId` 数值裁剪 + 三个离屏 pass 岛替代通用 `runCache` FBO | 不跨绘制屏障/裁剪上下文错误合批；pass 岛只在组内闭合后合成；backdrop 绝不跨前后 backdrop 合批 | M1 真实 GL 计数四组上限（40 / 120 / 45 / 100）+ 对 Chrome 像素/盒门与内部两臂 `delta>4=0`/`maxDelta≤2`【未证实待验】 |
+| 帧外 `syncMs` 10.9 / 9.3 / 6.0 / 5.7 与间隙 ~6.8 / ~13.9 / ~10.45 / ~14.2 | `innerHTML` 骨架指纹 keyed reconcile 复用 `UINode`；同帧重复写合并（皇战 `openDeck` 双 `renderDeck` 压缩）；几何读同步走 G0/已解盒而非全树 `flushLayout` | 严禁跨 `void offsetWidth` 强排读（主游戏源码 9 处，见 §3.8）或 `focus` 边界合并；事件语义以 Chrome 为准 | M2 冷卡组点击→完整上屏总墙钟 ≤40–50ms（对照 `row.t` 115.7ms）且峰值 ≤20–25ms 同报【未证实待验】 |
+
+## 3. 各层核心契约（总览级，字段级规范在专题文档）
+
+### 3.1 离线 Compiler / Harvester（`compiler/`）
+
+职责与关键规则：
+
+- **模板主键 = 源码创建点 ID**（源码模板字面量位置或 `createElement`/`h()`/`BH.el()` 创建函数调用点的稳定文件+行列/AST 节点路径 ID），**不用 tag+子 tag 骨架做主键**。代码例证【代码实证】：皇战 `cardElement`（`games/clash-royale/src/main.ts:428-450`）固定产出 `<span class="cost">`、`<span class="art">`、`<span class="lvl">`、`<span class="name">` 等同类 `span`，但子 class、条件分支（`opts.hand` 决定 `.rarity` 与 `.key` 是否出现，`main.ts:443,447`）完全不同；而 `cardDetailMarkup`（`:343-377`）的 `.detail-stat` 条目由 `stats` 数组按 `card.kind` 与各可选属性动态 push（`:346-362`），DOM 子项长度随数据变化，且 `${...}` 模板插值（`:363-376`）产生动态文本/属性/颜色（`--detail-rarity:${rarityColor}` 在 `:364`）。tag 骨架会把这些结构混成一桶导致槽位歧义；源码创建点 ID 则能把同一个 `${card.cost}` 插值精确绑定到固定字段偏移。
+- **外部依赖闭包（必须离线显式记录，不能只存模板内部样式）**：
+  - 继承属性与 CSS 变量依赖（含 `--detail-rarity` 这类局部变量与 `:root` 全局变量）；
+  - 祖先类与 `html`/`body` 根状态类（代码实证根状态类切换：`games/clash-royale/src/main.ts:222-223` `document.body.classList.toggle('in-battle', ...)`、`'menu-open'`）；
+  - `:nth-child` 等同级位置伪类、媒体查询断点变体（如皇战 `window.matchMedia('(max-width: 720px)')` 同时存在于 JS `games/clash-royale/src/main.ts:384-386` 与 CSS 媒体查询，离线与运行期视口维度必须一致）；
+  - 保守回退边界：对于无法静态枚举闭包的选择器依赖（系列规范口径：`+/~` 组合符与 `:has()` 在 4 款扫描游戏实测为 0，但规则声明一旦出现即走保守回退，不赌运行时碰巧没命中），凡闭包证明不了完整性的模板子树不强行进 L1，留待 M0a 覆盖率统计计入分母并决定路线（ADR-005）。
+  - 前期静态审计统计口径（后代结构规则命中、根状态类 28 条、`nth-child` 15 条、媒体断点变体 40 个、伪元素规则 46 条等）：属【前期静态审计统计，未在本任务重跑普查脚本】，由 M0a `tools/m0/analyze.mjs` 按统一口径实测复核后写入正式 M0a 报告，详细展开在 [`02-IR-SPEC-AND-SLOTS.md`](02-IR-SPEC-AND-SLOTS.md)。
+- **伪元素离线展开**：`::before`/`::after` 离线展开为模板内建绘制子槽，分配**固定绘制序位**，但**不占 DOM `children` 下标**。代码原因【代码实证】：基线 `textContent` 显式过滤 `_pseudo` 子节点（`compat/src/ui/tree.js:4333-4335`），`syncPseudoElements`（`:2667`）动态创建伪元素节点并参与级联/布局，若把伪元素混进 DOM 下标会导致 `:nth-child` 与游戏 `children[i]` 错位；作为内建绘制子槽既保 CSS 绘制序又不污染 DOM 子节点索引（与 `03`/`02` 绘制序契约一致）。
+- **属性→字段偏移与脏级映射 + 反向索引 + `statePatch`**：离线产出「CSS 属性/变量 → SoA/实例字段偏移 + 脏级（`LAYOUT`/`GEOM`/`FIELD`）」映射表、变量名 → 受影响槽位/字段列表的反向索引表（如 `--p` 直接扇出到某 `i::after` 的 `scaleX` 字段、`--rarity` 扇出到多属性偏移、`:root --accent` 扇出到精确引用它的槽位集合**禁全树失效**——`:root` 变量真实存在，如 `games/brick-breaker/styles.css:1-20` 定义 `--accent` 等 17 个变量在 `:2-20`【代码实证】）以及类 FairyGUI Controller/Gear 的 `statePatch` 状态补丁表（一组状态 ID 到字段值补丁表，状态切换 O(字段数) 直接打补丁）。规范细节见 `02`。
+
+### 3.2 IR 纯数据二进制（契约摘要）
+
+完整 wire 规范在 [`02-IR-SPEC-AND-SLOTS.md`](02-IR-SPEC-AND-SLOTS.md)，总览只锁死以下架构级不变约束（理由与 wx 约束见 [`DECISIONS.md`](DECISIONS.md) 与 [`07-WEIXIN-PLATFORM-CONSTRAINTS.md`](07-WEIXIN-PLATFORM-CONSTRAINTS.md)）：
+
+| 约束 | 规定 | 原因与依据 |
+|---|---|---|
+| 纯数据、零代码执行 | 二进制内只有数值、位标志、偏移、字符串码元与表记录；严禁内嵌或运行时生成 JS 源码串，禁用 `eval` / `new Function` | 微信 JSVM 禁 `Function`/`eval`（平台事实与官方文档核验见 `07`）；纯数据可安全跨 Web/wx 零审查加载 |
+| 不依赖宿主文本编解码器 | 字符串以 UTF-16 码元存于 `Uint16Array` 块，JS 侧用码元循环/预分配比较读取，不强依赖原生 `TextEncoder`/`TextDecoder` | 微信 JSVM 缺原生 `TextEncoder`/`TextDecoder`（见 `07`）；避免运行期 polyfill 分配与 UTF-8 解码峰值 |
+| 对齐与零拷贝视图 | 定长 header + 所有 typed array 块 **4 字节对齐**（`Float32Array`/`Uint32Array`/`Uint16Array`），直接以 `new Float32Array(arrayBuffer, byteOffset, length)` 映射 | `Float32Array`/`Uint32Array` 要求偏移为 4 的倍数（ECMAScript 规范【代码实证】）；零拷贝避免整表反序列化分配 |
+| 自描述版本与底座绑定 | header 带 `version`、`schemaHash`、`engineHash`（含锁定 wasm sha256 `28cc01e7…c526` 与 90 键 schema_rev=2 摘要）、`fontFingerprint`/`fontGeneration` 绑定、`metricsRev` 基准与 DPR/视口策略标识 | 防止拿旧内核、旧 schema 或错误字体度量生成的 IR 硬跑导致静默错排；校验失败**拒载并回退**，绝不勉强渲染（INV-03） |
+| 无运行期解压峰 | 采用未压缩（或分块可选压缩但默认直读）布局，**默认无 `inflate`** 直读 | 微信主线程 `inflate` 同步成本与内存峰值不可控（见 `07`）；Web/wx 包体上限核算见 `07`（包体门须 fail 级） |
+
+### 3.3 SoA 实例存储与固定槽 VB + 顺序 IB
+
+保留态实例数据按列（Structure of Arrays）组织，核心列组如下（精确列宽与字节布局见 `02`/`03`）：
+
+| SoA 列组 | 内容示例 | 写入者 | 读取者 |
+|---|---|---|---|
+| 身份与结构列 | `instanceId`（槽号）、`generation`（槽复用代次防 ABA）、`templateId`（源码创建点 ID）、`parentSlot`、子序键 | 实例分配/回收器 | 桥、脏队列、L3 合成 |
+| 几何盒列 | `baseX/baseY/baseW/baseH`（或 G0 相对坐标）、`offX/offY` 平移偏移、`layoutVersionStamp` | G0 平移器、L2 LK2 回写器、L3 盒同步器 | 绘制实例打包、`getBoundingClientRect` 桥读回 |
+| 变换与合成列 | `transform` 矩阵/原点引用、`opacity`（累计与自身分离标记）、`zIndex`/层叠键 | `GEOM` 补丁器 | 矢量批 A / 批 B 实例打包、组 pass 岛调度 |
+| 绘制参数列 | 填充色 RGBA、边框色/宽/圆角参数（或参数纹理行索引）、进度 `scaleX`、背景/图片纹理槽 ID | IR 装载器、`FIELD` 补丁器、`statePatch` | 矢量批 A、纹理批 B、参数数据纹理上传器 |
+| 文本列 | `fontKeyId`（离线预注册）、`metricsRev` 快照、字符串码元区间引用、`glyphRunOffset/Count`、对齐/行高参数 | IR 装载器、`TextSlot` 补丁器 | 字形批 B、L2 `TextBundle` 编码器 |
+| 裁剪与 pass 列 | `clipSetId`（数值 intern ID）、`passIslandKind`（无/opacity 组/mask/filter/backdrop/text-clip 等）、`bgEpoch` | IR 装载器、状态闭包重算器 | 裁剪集切换器、三个 pass 岛调度器 |
+| 脏状态列 | `dirtyMask`（位：`DIRTY_FIELD`/`DIRTY_GEOM`/`DIRTY_LAYOUT`/`DIRTY_ORDER`/`DIRTY_TEXT` 等）、脏队列下标或位图字索引 | 桥拦截器、脏队列消费器 | flush 调度器（处理后清零） |
+
+**固定实例槽 VB + 顺序 IB** 的含义与绘制序契约：
+
+- **固定实例槽 VB**：实例的几何/样式 attribute 数据在其所属批缓冲（或共享大实例 VBO 的固定区间）中的**槽位地址只由 `instanceId` 决定**，实例属性变化只 `bufferSubData` 局部覆写该槽对应字节，不因兄弟增删或 `zIndex` 改变而搬动其他实例数据。
+- **顺序 IB（或顺序 instance-index 列表）**：绘制顺序由独立的顺序缓冲表达，顺序变化（插入、删除、`zIndex`/排序键改变、`statePatch` 显隐）只重写顺序 IB，实现「数据不动、顺序动」。若 WebGL1 兜底把实例 CPU 展开成普通 VBO（见 §3.7），展开顺序严格按顺序 IB 顺序生成，保证两种后端像素序一致。
+- **绘制序等价铁律**（详细规则见 [`03-RENDERING-AND-BATCHING.md`](03-RENDERING-AND-BATCHING.md)）：
+  1. 基线两桶顺序【代码实证】：`src/page/scene.js:4405-4407` 先放全部 `!positioned` 项、再放 `positioned` 项，其上方注释（`:4400-4404`）说明曾按「先全部块背景再全部文字」画导致羊了个羊标题透到关卡卡上，Chrome 是按树序逐个元素绘制的。audit 的 batchKey 排序键第一维度必须服从基线等价的两桶/树序规范，**严禁为追求实例 draw 数更少而跨树序屏障重排不透明/半透明交错图元**。
+  2. 负 z 与 `_textPassOnly`：基线对 `item._textPassOnly === true` 做文字补画 pass（`src/page/scene.js:4064-4067` 注释明确「box/border/bitmap/backdrop 已在第一 pass 画完」，`:4067` 置 `skipBox` 于 `:4094`）。audit 把负 z 文字补画序位作为内建绘制序位编码进顺序 IB 生成规则，不依赖临时 `fullCollect`（基线遇 `_textPass` 子树常回退 `fullCollect`，见 `scene.js:1432`【代码实证】）。
+  3. `nativeControl` 紧随序：原生 `<input>` 控件外观由 `nativeControlVisualFor` 投影（`src/page/scene.js:475-479` 生成 `item.nativeControl`，纯函数在 `src/page/range.js:724`），其绘制紧随对应原生控件盒；audit 将原生控件视觉作为一个受约束的内建绘制子槽绑定在对应元素槽之后，不随意跨元素合批插序【未证实待验：M1 控件像素门验证】。
+  4. 不跨屏障重排：不同 `clipSetId` 需要不同 stencil 状态（M1 阶段）、不同 pass 岛、不同离屏目标、`backdrop` 前后采样关系或 `opacity` 组边界的位置，都是合批屏障；只有在同一屏障、同一 `batchKey` 且连续无遮挡顺序冲突的区间内才合并为一次实例 draw。
+
+### 3.4 三通道脏队列（`LAYOUT` / `GEOM` / `FIELD`）
+
+| 通道 | 覆盖变化类型（最终以 `02` 属性映射表为唯一依据） | 处理动作 | 是否调用 `kernel_step` | 是否触发文字测量 |
+|---|---|---|---|---|
+| `FIELD` | 纯字段补丁：颜色、进度 `scaleX`、显隐 alpha/visibility 标记、状态 `statePatch` 字段、`intrinsicWidthIsolation` 定宽封闭文本槽的字符串变化（笔宽在槽内不撑外盒）、纹理槽 ID 切换 | 写 SoA 绘制/文本列 → 更新对应矢量实例字段或字形 run 区间与顺序 IB 内可见标记 | **否**（L1 硬约束） | 定宽数值 HUD 槽：**0 次 `measureText`**（用预烘/缓存 advance 表） |
+| `GEOM` | 不改 CSS 布局盒、但改变绘制几何/变换/裁剪/顺序：自身或累计 `opacity`、transform 矩阵/原点、`zIndex` 导致的顺序键变化、裁剪链等价类变化（`clipSetId` 重 intern）、子元素在父内纯平移（若 G0 定义为盒内偏移） | 重算受影响实例绘制矩阵/透明度/参数纹理行，更新 `clipSetId` 引用与顺序 IB；标局部 VB 上传区间 | **否**（纯绘制几何） | 否（除非同时伴随文本内容变更走文本缓存） |
+| `LAYOUT` | 影响内核布局求解：显式宽高/min/max 非固定变化、`flex`/`grid` 布局相关属性、内边距/边框/外边距布局尺寸、换行未封闭的文本变化、子树结构增删影响流内位置 | 先过 G0 相对盒平移判定；命中则只改 SoA 盒偏移并回写盒读回缓存；未命中走 L2 反向索引局部依赖重算 + LK2 局部布局（或局部 Full），盒结果回写 SoA 并转入 `GEOM` 刷新绘制 | 定宽 L1 已分流不进此列；L2 路径会调用 | 仅文本固有宽/折行变化且未命中字级缓存时按字级查表；L2 打包 `TextBundle` 用已算 advances，不在内核里测 canvas |
+
+脏队列实现铁律：
+
+1. **复杂度 O(变更槽数)**：脏队列底层用「稀疏槽位索引数组 + SoA `dirtyMask` 位标记」或按位图字扫描**仅扫描已知非零位图字**，消费后清零 `dirtyMask` 与队列计数。严禁为了找脏槽每帧遍历整棵实例树（违反 O(Δ)），更严禁每帧拼全树 `innerHTML`/`textContent`/JSON 签名（ADR-012、统一口径第 4 条）。基线 `innerHTML` getter 本身就只是返回 `this.textContent`（`compat/src/ui/tree.js:4460`【代码实证】），任何想用 `innerHTML` 拼 DOM 结构签名的方案从根上就是错的。
+2. **同源去重不丢副作用**：同一槽同一字段在一帧内写多次，字段值只保留最终值（last-write-wins）并只入队一次；但 CSS 变量反向索引扇出要取各源字段偏移的**并集**（不能用位或漏掉非位枚举的列表长度变化——实现上用固定偏移数组 + 槽位去重戳 `seenStamp[slot] === frameStamp` 做 O(k) 并集，零 Set 分配【估算/推断】）。
+3. **绘制字段不进 LAYOUT 内核表**：`opacity`/`visibility`/`zIndex` 在基线内核中明确是 `changed_mask = 0` 的绘制层字段（`layout-kernel/src/style.rs:305-306`【代码实证】），而基线 `UpsertStyle` 即使 `changed_mask == 0` 仍执行 `journal.push(Undo::SetStyle)` 与写 `node.style_idx`（`layout-kernel/src/v2.rs:1963-1965`）再跳过标脏（`:1979`）。因此 audit 的 L2 编码器只对映射表标为 `LAYOUT` 的内核样式子集生成 `UpsertStyle`，`FIELD`/`GEOM` 字段绝不塞进内核 style 表空转。
+4. **属性→脏级唯一归属**：同一 CSS 属性在不同 `boxSizing`/显示上下文下脏级若可能不同（如 `borderTopWidth` 既改布局外尺寸又改绘制边框），映射表必须给出**确定性的保守归属规则**（默认归 `LAYOUT` 并在布局回写后顺带重算绘制边框字段；只有静态证明 `box-sizing` 与外盒不变时才允许走更轻的通道），禁止运行时凭对象引用猜测而时序不一致【未证实待验：M1 以属性 fuzz 对拍验证无漏脏】。
+
+### 3.5 布局双层：G0 相对盒平移与 L2 LK2 直写
+
+详细协议与测试规范见 [`04-LAYOUT-AND-TEXT-PIPELINE.md`](04-LAYOUT-AND-TEXT-PIPELINE.md)；总览锁定以下架构职责与协议铁律（除特别标注外均为基线 `c8b2f04`【代码实证】）。
+
+#### G0 相对盒平移层
+
+- **机制**：SoA 实例盒存为「基准盒（`base`）+ 槽级/祖级偏移（`offset`）」。当变化仅为整子树/槽位纯平移（如滚动偏移、纯位移 transform 中不涉及布局重排的分支、定宽槽内文字对齐位置微调）且未改变内部盒尺寸约束时，不重新求解 CSS 盒树，直接更新 SoA 偏移并同步绘制实例变换。
+- **缓存键绑定维度**：G0 结果必须绑定**包含块宽高（containing block size）**、相关文本 `advances` 摘要/字级缓存代次、`metricsRev`（字体度量代次，基线 `boot.js:1448` 已有 `measure.getMetricsRev()`【代码实证】）与 `rootPx`（根字号 px）。任一维度变化即 G0 miss → 走 L2。
+- **盒读回同步**：G0 命中后，游戏若立即读 `getBoundingClientRect()` 或 `clientLeft` 等几何属性，必须读到**平移后的新盒**。基线 `getBoundingClientRect`（`compat/src/ui/tree.js:5019-5025`）在 `!canSkipLayoutFlush(this)` 时先 `flushLayout()` 再返回 `visualRectOf(this)`（含祖先变换累计）【代码实证】。因此 G0 命中必须同步刷新桥侧盒缓存与布局版本同步戳（对照基线 `syncedLayoutVersion` 判定 `src/page/boot.js:1757-1758`），**严禁 G0 平移后一调 `getBoundingClientRect` 又触发全树 `flushLayout` 把收益吃光**【未证实待验：M1 几何读回一致性用例】。
+- **精度原则**：G0 走 SoA 浮点加减，不强求与另一条求解路径跨路径 f32 逐 bit 完全一致；对外硬门是 **盒容差 ≤0.5px（对 Chrome）+ 内部两臂像素 `delta>4=0`/`maxDelta≤2`（停稳）**，不能用浮点精度当借口放过超 0.5px 的错位。
+
+#### L2 直写 LK2（`kernel_step`）协议速查与铁律
+
+LK2/LKO2 二进制线格式是锁定内核唯一高性能 ABI（`layout-kernel/src/lib.rs:40-45` `kernel_step`；`layout-kernel/src/v2.rs:12-25` 格式注释；`src/layout/wasm-kernel.js:5` 注释说明 `layout`/`layoutDelta` 统一经 `api.kernel_step`）【代码实证】。
+
+| 主题 | 协议事实（基线 c8b2f04 行号实证） | L2 编码/解码规则 |
+|---|---|---|
+| 帧头布局 | `writeHeader` 在 `src/layout/wasm-kernel.js:3558-3568` 依次写：`"LK2\0"`(4B) + `version u16le=2`(2B) + `kind u8`(1B) + `flags u8`(1B) + `frame_id u32le`(4B) + `viewport{width,height,dpr}` 三个 `f32`(12B) + `w.str(treeKey)`。固定前缀 = **24 字节**，随后是变长 `tree_key`；`layout-kernel/src/v2.rs:12-13` 同构 | L2 用预分配 `Uint8Array`/`DataView` 自编码，不必走 `ByteWriter` 对象与方法调用链；固定前缀按小端直写，随后写 `tree_key` 的 varint 字节长 + UTF-8 字节（注意 `string()` 的长度前缀是 **UTF-8 字节数**，`v2.rs:496-501`） |
+| kind 与 flags | `kind`：`0=Full`、`1=Delta`（`v2.rs:12`）；`flags` bit0 `0x01`=`FLAG_WARM_TEMPLATE`、bit1 `0x02`=`FLAG_DISABLE_TEMPLATE`、bit2 `0x04`=`FLAG_TYPED_STYLE`（`layout-kernel/src/v2.rs:12,57`；`src/layout/wasm-kernel.js:43` 及 `:5407` 组 flags） | audit L2 正常帧 **不发 warm flag（0x01）**，默认发 `FLAG_TYPED_STYLE`（0x04）；不开启已废弃模板缓存旗标语义 |
+| typed `StyleRecord` | `marker u8 = 0xFF`、`schema_rev u8 = 2`、`font_metrics_id u32le`、字段记录与 extra 键值（`v2.rs:17-18`）；内核解码校验 `wire_font_metrics_id != style.font_metrics_id()` 时拒绝（例外空样式 `wire==0` 分支，`v2.rs:655-658,686-689`）；JS 侧 `font_metrics_id` 算法注释为 **FNV-1a32**（`src/layout/wasm-kernel.js:22,2845`） | `font_metrics_id` 必须与离线 `fontKeyId`/字体度量签名同源计算，且绑 `fontGeneration`/`metricsRev`；schema_rev 不等于 2 时禁止装载旧 IR（校验前置，不靠内核报错兜底） |
+| 样式键集合 | LK2 `STYLE_FIELD_KEYS` 共 **90 键**（`src/layout/wasm-kernel.js:48`，Node 实测数组长度 90【代码实证】，含 `wordSpacing`/`fontStretch` 与 `opacity`/`visibility`/`zIndex`）；而旧 `styleFor` 的 `STYLE_KEYS` 只有 **84 键**（`src/layout/rust-backend.js:70-91` 实测 84，漏 `wordSpacing`/`fontStretch`），`styleFor` 只遍历 `STYLE_KEYS`（`:93-98`） | L2 **禁止复用 `styleFor`** 生成样式记录；按 `STYLE_FIELD_KEYS` 90 键索引编码 `field_index`（升序）+ `TaggedValue`（tag `u8`：`0=null,1=str,2=f64le,3=bool`，`v2.rs:18-19`）。绘制专用 `opacity`/`visibility`/`zIndex` 按 `00`/§3.4 规则不进内核 `LAYOUT` Upsert |
+| `NodeRecord` | `node_id`、`parent_id`（root 哨兵 `0xFFFF_FFFF`）、`order`、`style_id`、`text_ref` 共 5 个 varint，随后 `tag str`、`col_span varint`、`row_span varint`、`flags u8`（bit0 `intrinsic`、bit1 `first_line`、bit2 `transform_cb`），再按 flag 带 `intrinsic_w/h` 与 `first_line_style_id`/`font_metrics`（`v2.rs:20-22`） | 注意「5 个 ID/order varint」之外还有 `col_span`/`row_span` 两个 varint，漏写会导致后续字节整体错位；`style_id`/`text_ref` 为 0 或不存在于会话表时内核拒绝（`v2.rs:1368`、`:1771`） |
+| `TextBundle` 与折行 | `TextBundle` 字段为 `text str`、`inline opt`、`text_metrics opt`、`font_metrics opt`、`metrics_rev u32`（`v2.rs:23-24`）；内联排版只有 `advances` 非空列表存在时才进入 `push_text_units` 逐字排版（`layout-kernel/src/layout/inline.rs:894` `let units = advances.as_ref().filter(...)`、`:903-905` `match (text.as_deref(), units)`） | **L2 的 `TextBundle` 必须携带真实文本 `text_metrics`（含 width/advances）与 `font_metrics`**，否则内核缺少 `advances` 无法按真实字宽折行、退回非逐字单位路径导致换行错误【未证实待验：具体退化分支形态由 `04` 附 `inline.rs` 后续行与 M1 折行对拍确认】 |
+| opcode 与状态码 | `OP_SET_VIEWPORT=0x01`、`OP_INSERT_NODE=0x02`、`OP_REMOVE_SUBTREE=0x03`、`OP_MOVE_NODE=0x04`、`OP_SET_STYLE=0x05`、`OP_SET_TEXT=0x06`、`OP_SET_CHILDREN_ORDER=0x07`、`OP_INVALIDATE=0x08`、`OP_UPSERT_STYLE=0x09`、`OP_UPSERT_TEXT=0x0A`、`OP_RESET=0x0B`（`src/layout/wasm-kernel.js:32-42`）；状态码 `STATUS_OK=0`、`STATUS_RESYNC=1`、`STATUS_PROTOCOL_ERROR=2`（`layout-kernel/src/v2.rs:69-71`） | L2 每次检查输出 `status` 与 `frame_id`（基线 `wasm-kernel.js:4954` 也校验 `decoded.frameId !== built.frameId` 抛错【代码实证】）；`status != 0`（含 `RESYNC`）绝不继续增量，触发该 `tree_key` 的隔离 Full 重建或升 L3 |
+
+L2 协议与内存安全十条铁律（均有内核源码依据）：
+
+1. **定宽 5 字节非最短 LEB128 槽原位回填 NodeId**：LK2 解码器 `varint()` 固定最多循环 5 字节，仅校验第 5 字节 `<= 0x0F`（同时保证 bit7=0 终止），**不要求最短编码**（`layout-kernel/src/v2.rs:480-489`【代码实证】）。因此 L2 可在预编码模板 NodeRecord 时给 `node_id`/`parent_id` 预留固定 5 字节槽，运行期原位写入 `[ (v&0x7f)|0x80, ((v>>7)&0x7f)|0x80, ((v>>14)&0x7f)|0x80, ((v>>21)&0x7f)|0x80, (v>>>28)&0x0f ]`，任何 u32 值都精确解码且缓冲字节长度不变、无需整体 `memmove`【代码实证（解码器逻辑）→ 未证实待验（编码器单测）】。
+2. **`InsertNode` `id > high_water` 且升序、父先子后**：内核拒绝 `node.id <= session.high_water`（`v2.rs:1770`），插入后更新 `session.high_water = node_id`（`:1808`）；JS 侧参考实现亦按已分配 NodeId 升序 InsertNode（父先于子，`src/layout/wasm-kernel.js:6093` 注释）【代码实证】。L2 会话内 `NodeId` 单调分配；L3 回退共用 `tree_key` 绝不允许（见第 5 条隔离规则），固定 NodeId 段区间（如高位段给 IR L2，避免与任何外部 writer 交叉）。
+3. **先注册后引用、同 ID 内容不可变**：`SetStyle`(`0x05`) 要求 `style_id` 已在 `session.style_ids` 中（未注册直接 `.get(&style_id).ok_or(())?` 返回 `Err(())`，`v2.rs:1955`）。`UpsertStyle`(`0x09`) / `UpsertText`(`0x0A`) 在 `style_id != 0` / `text_id != 0` 前提下，若 ID 已存在但内容不同**直接 `return Err(())`**（`v2.rs:2077-2088`，判等 `:2082`；`0x0A` `:2090-2107`，`text`/`metrics_rev`/`text_metrics`/`font_metrics`/`inline` 任一不同即拒）【代码实证】。因此**变更内容必须分配新 `style_id`/`text_id` 走 Upsert 注册，再用 `SetStyle`(`0x05`)/`SetText`(`0x06`) 绑定到节点**；同一内容重复引用同 ID 可幂等复用。
+4. **Full/Reset 重建表与 Delta 表无淘汰风险**：Full 在 `build_session_from_full` 新建 `style_ids`/`texts` 表（`v2.rs:1347` 起，同帧重复 `style_id` 或 `style_id==0` 拒绝 `:1352,1368`）并生成新 session 替换 `SESSIONS` 中旧会话（`v2.rs:2266-2278`），所以 **Full 帧内 `style_id` 可直接用离线编译期常量**（从非零起始且帧内唯一）。而 Delta 会话中**已提交的 `style_ids`/`texts` 没有 GC/引用淘汰**——`remove` 只出现在事务回滚 `Undo::AddedStyle`/`Undo::AddedText` 分支（`v2.rs:1648-1651`），正常清空只发生在 `OP_RESET`（`:1694` 要求 `ops_count==1` 且为唯一 op，`:1696` `high_water=0`、`:1701-1702` 清表）【代码实证】。**推论（架构硬规则）**：L2 的 Delta `style_id`/`text_id` 若每次变更都分配新 ID，`session.styles`/`texts` 会随会话寿命单调增长；L2 必须为每个 `tree_key` 维护 ID 高水位计数，超过预设阈值（具体阈值由 `04` 定，如每会话 ≤4096 个 Delta 注册项）或 Full 重建前主动发一次隔离 Full 压缩会话表，**严禁无界分配**。`OP_RESET` 会同时把 `high_water` 清零（`:1696`），使用后必须视为全新会话重新 Full，不能接着用旧 NodeId。
+5. **`SESSIONS` 无淘汰 → 固定有界 `tree_key` 池 + 严格隔离**：Rust `SESSIONS` 是 `thread_local! RefCell<HashMap<String, V2Session>>`（`layout-kernel/src/v2.rs:194`），全部引用仅为 Full/Delta 的 remove/insert/get_mut（`:2264,2278,2284,2293,2301,2307`），**没有任何容量上限或空闲会话淘汰**【代码实证】；Delta 遇到未知 `tree_key` 返回 `STATUS_RESYNC`（`:2295-2297`）。因此 audit 所有会话共用一个**预分配的固定有界 `tree_key` 池**（槽位数与命名前缀固定，槽位与 IR 实例树生命周期绑定复用，离屏销毁时发送显式清理/Reset 并按池回收），且 **IR 裸写 L2 会话与旧 v2 管线 `createWasmKernel`（L3 回退）绝不共用同一 `tree_key`**：两者使用不同前缀段（例如 `audit-ir-*` 与 `audit-legacy-*`），L3 接管子树时切到独立的 L3 会话 key，回迁时重新 Full 初始化对应 key，杜绝两套 NodeId/`high_water` 空间互相污染。
+6. **`kernel_step` `from_raw_parts` 接管释放输入 → 每次新 `alloc` 拷贝**：Rust `kernel_step` 第一行即 `let input = unsafe { Vec::from_raw_parts(pointer, len, len) };`（`layout-kernel/src/lib.rs:42-44`），函数结束时 `input` 被 drop 释放；其对应 `alloc(len)` 用 `Vec::with_capacity` + `std::mem::forget`（`:33-38`）交出所有权【代码实证】。因此**严禁把同一块 wasm 内存指针重复传给 `kernel_step`**（二次释放 UB）；每次调用必须新 `api.alloc` 并拷贝（参考 `src/layout/wasm-kernel.js:4932-4934` 的 `alloc` + `Uint8Array.set` + `kernel_step`）。输出在 `result_ptr()`/`RESULT`（`lib.rs:25-29,48-53`），下次调用可能覆盖，故 **LKO2 必须在下一次 `kernel_step` 前解码完或拷出所需字段**，不得跨帧持有输出视图引用。
+7. **LKO2 直读预分配 SoA 消对象分配**：旧 `layoutDelta` 在 `kernelMs` 内包含 `decodeMs` 与 `materializeMs`（`src/layout/rust-backend.js:1697-1701,2371-2378`）以及物化对账。L2 解码器用 `DataView`/typed array 直接按 LKO2 布局把盒字段写入**预分配的 SoA 列数组**，不为每个盒 `new Object`/`Array` 分配中间 JS 对象（LKO2 具体字节偏移表见 `04`，M1 实测 `materializeMs` 对比）。
+8. **无 Delta 表达能力的属性路由 Full 或 L3**：`first_line`（`flags` bit1）与 `transform_cb`（bit2）与 `intrinsic`（bit0，`:21-22` 显示 `intrinsic` 尺寸只在 NodeRecord 携带 `[intrinsic_w, intrinsic_h]` 而协议 Delta op 表需逐项核对）等状态若缺少对应独立 Delta 修改 op，或变更导致脱流/containing block 上下文重构（如 `position:fixed` 归属变化、容器查询容器类型变化），L2 不得硬拼半套 Delta：小范围受影响可证明集合走该 `tree_key` 的 **Full**，范围超阈值或含动态伪类 `first-line` 规则重算等不可静态收敛情形直接升 **L3**。具体 op 可表达矩阵在 `04` 列表核对 `v2.rs` match 全部分支后冻结。
+9. **绘制参数不进内核**：`opacity`/`visibility`/`zIndex` 映射 `changed_mask` 位为 0（`layout-kernel/src/style.rs:305-306`），`changed_mask==0` 时不触发任何布局标脏（`v2.rs:1979-1985` 只有 `changed_mask != 0` 才 `mark_dirty_*`）却仍写 `node.style_idx` 并 push Undo（`:1963-1965`）【代码实证】。所以 L2 遇到仅 `opacity` 变化时**一帧都不该进 L2**——在脏队列层就已归入 `GEOM`/`FIELD`。
+10. **输入缓冲 UTF-8 编码不依赖 wx 原生 `TextEncoder`**：LK2 `str` 要求合法 UTF-8（`v2.rs:499-500` `String::from_utf8` 失败即协议错误）。离线 IR 里的静态 `tag`/类名/固定字符串在编译期预编码为 UTF-8 字节块直接 `set`；运行期动态字符串由 audit 自带纯 JS UTF-8 编码器（或字级编码缓存）写入 `alloc` 后缓冲，不假设微信 JSVM 有全局 `TextEncoder`（约束详见 `07`）。
+
+### 3.6 文本管线：字体指纹、同源笔位与槽位直写
+
+现状痛点（均已在基线 `c8b2f04` 核实【代码实证】）：
+
+| 痛点 | 代码证据（基线 c8b2f04） | 后果 |
+|---|---|---|
+| 逐前缀 `slice` + canvas `measureText` | `prefixAdvancesOf`（`src/text/measure.js:652`）循环 `const prefix = drawn.slice(0, consumed)`（`:660`），miss 时 `ctx.measureText(prefix).width`（`:664`）再 `writePrefixWidth`（`:665`） | 一个长度为 N 的新字符串要建 N 个前缀子串并测 N 次前缀宽度（未命中字级缓存时 O(N²) 字符处理 + N 次原生调用）；颜色/字距/font 组合变化即多组前缀缓存 |
+| `lineQuads` 二次测宽与拉伸补偿 | `src/text/glyphs.js:504` `cumulative` 前缀累计测宽；`lineQuads`（`:645`）内 `const widths = cumulative(font, letterSpacing, line.text, v)`（`:669`），并按比例 `s` 钳在 `Math.min(1.4, Math.max(0.7, s))`（`:735`） | 布局 advance 与绘制 quad 宽度若不同源，绘制侧用缩放系数硬凑宽度，既产生额外计算又让字形横向拉伸/压缩偏离原版 Chrome |
+| 字形 cell 键含 `fill` 颜色 | `cellFor`（`src/text/glyphs.js:518`）把 `fill` 拼进缓存键 `const key = font + ... + fill + ... + ch + ...`（`:525-526`） | 同一字符换文字颜色就生成新的图集 cell（占图集面积并触发图集重光栅）；且已按 fill 着色的 RGBA 位图**不能被盲目 `tint` 成别的颜色**（通道相乘会把彩色位图染黑/串色） |
+| `metaOf` 先算后查、长键拼装与 FSM-1 残留序列化 | `metaOf`（`src/layout/text-batch.js:74`）在 WeakMap `styleMetaCache.get(rawStyle)`（`:77`）miss 后先跑 `prepareStyle`（`:80`）、`computeSig`（`:81`）、`styleCompactKeyOf`（`:82`），再拼 `contentKey` 字符串（`:93`）查 `metaContentCache`（`:94`）；`request`（`:112`）每次拼 `dedupeKey`（`:124`）；FSM-1 `fontSignatureOfMemo` 命中查询前仍组 19 元数组并 `JSON.stringify(arr)`（`src/text/font-signature.js:754-779`） | 即便度量本身已缓存，为查缓存付出的样式转换与字符串序列化税照付不误（P-ENTRY 报告实测只缩键长 `prepMs` 纹丝不动，`.team/work/perf/pentry-ab-report-7bee893.md`） |
+| 内核样式投影丢字段与字体代次隐患 | `styleFor` 的 `STYLE_KEYS` 84 键不含 `wordSpacing`/`fontStretch`（`src/layout/rust-backend.js:70-91`） | 带 `word-spacing`/`font-stretch` 的文本走旧 `styleFor` 路径进内核时丢失对应度量参数；字体晚到若缓存未按 `metricsRev`/`fontGeneration` 全量失效则字宽与图集错配（字体晚到缓存清理缺陷属静态审计清单，见 [`08-BASELINE-DIVERGENCES.md`](08-BASELINE-DIVERGENCES.md)，未在基线逐项动态复现） |
+| DOM 探针同步布局成本 | `measure.js:152-155` `domProbes` 开关控制是否走 DOM 探针，多处 `if (!domProbes || ...) return ...`（`:332,402,493,563`） | DOM 探针读几何时触发浏览器同步布局（在 wx 真机尤甚，见 `07`）；M1 HUD 0 `measureText` 门与微信 `domProbes:false` 都不允许 L1 走 DOM 探针 |
+
+audit 文本路线（契约见 [`04-LAYOUT-AND-TEXT-PIPELINE.md`](04-LAYOUT-AND-TEXT-PIPELINE.md)）：
+
+1. **直绑 `fontKeyId` 跳过 `metaOf`**：`TextSlot` 在 IR 中存离线预注册的 `fontKeyId`（对 `(fontFamily, fontSize, fontWeight, fontStyle, fontStretch, letterSpacing, wordSpacing, variant, kerning, featureSettings, transform, direction)` 等完整文本度量指纹做离线 intern），运行期只拿整数 ID 查表，不跑 `cssStyleOf`/`computeSig`/`styleCompactKeyOf`/`metaOf`。
+2. **系统字体指纹优先 + 离线 advance/kerning 表（ADR-004）**：离线按游戏真实 `font-family` 栈在当前宿主系统解析结果建字体指纹（如皇战 `"Bahnschrift", "DIN Alternate", ..., "Microsoft YaHei", sans-serif`，`games/clash-royale/ui/game.css:31-32`【代码实证】），预烘 `advance` 与 `kerning` 表并记录指纹哈希。运行期启动用**约 2ms 预算的小抽样校验**比对关键字符 advance 是否与离线表一致【估算/推断：2ms 为预算目标，须 M0b/M1 实测能否在 ≤2ms 内完成足够样本】：命中则 L1 路径 **0 次 `measureText`**；不命中（换机器/系统字体不同/wx 平台字体不同）则切换为**字级 `(fontKeyId, codePoint)` advance 缓存 + 必要字距对查询**（按需补测单字/字距对并缓存，**严禁逐前缀 `slice` 测量**），且首次切换会更新 `fontFingerprint`/`metricsRev` 代次，绑定旧指纹的 G0 缓存自动失效。
+3. **布局与渲染笔位同源**：布局计算 `TextSlot` 行宽/advances 与渲染生成 `glyph` quad x 位置使用**同一份 advance/kerning 数值源**（同一张表或同一 `fontKeyId` 缓存项），不再让布局用一套宽度、绘制再用 `lineQuads` 的 `cumulative` + `[0.7,1.4]` 缩放去凑（对照 `src/text/glyphs.js:669,735`）【未证实待验：M1 对 Chrome 文本盒宽与 `paint`/`inkMass` 对拍验证同源后无拉伸误差；对 Chrome 仍如实报告字体 hinting/AA 残差】。
+4. **所有缓存绑 `fontGeneration`/`metricsRev`**：advance 缓存、kerning 缓存、字形图集 cell 索引、G0 键全部携带 `fontGeneration`/`metricsRev` 代次字段；字体加载完成或度量变化时代次递增，旧代次条目整体隔离/回收，不允许只清部分 Map。
+5. **常驻 `TextSlot` 进保留实例批，不进 `live` 拆段**：文本绘制作为常驻实例批的一部分由 SoA 文本列直接生成字形实例区间，不再放入基线那种随 `collect` 重建并触发 `dropRunsContaining(removedSet)`（`src/page/scene.js:243`）拆段重画大段纹理的 `live`/段缓存体系。注意：`dropRunsContaining` 在基线 `scene.js:243` 定义、`:1174` 调用【代码实证】，是段引用失效删纹理重画的机制之一，audit 保留实例批没有这套段纹理绑定。
+6. **L1 准入须静态证明固有宽不外溢**：定宽数值 HUD 槽要进 L1 零布局更新，必须在 `02`/`04` 静态证明其满足 `intrinsicWidthIsolation`（如固定 `width` 且 `overflow` 不撑父、`flex-shrink:0`、子文本宽不超过槽内容宽或按槽内对齐/裁剪处理）；否则文本变长会把 flex/grid 父盒撑宽 → 一律走 L2 局部 layout，绝不在 L1 偷改文字后放任外盒错位。
+
+### 3.7 渲染层：实例批、数值裁剪与三个 pass 岛
+
+详细设计、shader attribute 布局与像素风险清单见 [`03-RENDERING-AND-BATCHING.md`](03-RENDERING-AND-BATCHING.md)；这里给出架构分层与已核实现状锚点。
+
+#### 基线 GL 现状（解释为什么要重做实例批而不是继续调 `scene.js`）
+
+- **14 个 shader program**【代码实证】：7 个 eager 定义在 `EAGER_PROGRAM_SPECS`（`src/gl/renderer.js:726-734`），7 个惰性创建（`program(gl, ...)` 调用点逐个核实）：
+
+| 类别 | 程序用途（变量名/常量） | 位置（`src/gl/renderer.js`） |
+|---|---|---|
+| eager 1–7 | 矩形（`VERTEX, FRAGMENT`）、多边形（`POLY_*`）、内阴影/内嵌（`INSET_FRAGMENT`）、纹理（`TEXTURE_FRAGMENT`）、渐变（`GRADIENT_FRAGMENT`）、合成（`COMPOSITE_FRAGMENT`）、阴影 blit（`SHADOW_BLIT_*`） | `:726-734`（对应变量解构 `:2357-2359`） |
+| lazy 8–14 | box 模糊（`BOX_FRAGMENT`，`:2412`）、backdrop 模糊（`BACKDROP_FRAGMENT`，`:2426`）、字形实例批（`GLYPH_BATCH_*`，`:2792`）、文字裁剪（`TEXTCLIP_FRAGMENT`，`:3081`）、组图层（`GROUP_FRAGMENT`，`:3526`）、mask（`MASK_FRAGMENT`，`:3615`）、颜色矩阵/effect（`EFFECT_FRAGMENT`，`:3678`） | 见各自行号 |
+
+- **唯一实例化 draw 仅字形批，且按 item 内同色 `quads` 攒批**：`fillTextureQuads`（`src/gl/renderer.js:2835`）要求 `quads.length >= 2`（`:2843`），循环检查所有 `quad.color` 与首 quad `tint` 完全相等、否则 `drawFallback()` 逐 quad 走 `fillTexture`（`:2854-2861`、回退体 `:2838-2841`）；通过后每次调用都 `bufferSubData` 上传 scratch（`:2899`）、**无条件 `gl.useProgram(state.program)`（`:2900`，无 program 缓存去重）**、设 `u_tint`/`u_opacity` 等 uniform（`:2901-2905`）再 `gl.drawArraysInstanced(gl.TRIANGLE_STRIP, 0, 4, quads.length)`（`:2909`）。而调用方 `drawItem`（`src/page/scene.js:4058`）按 item 逐个执行 `renderer.setClip(item.clipChain)`（`:4083`）并绘制该 item【代码实证】。
+- **`useProgram` 无状态去重**：全文件 `gl.useProgram(...)` 调用点（如 `src/gl/renderer.js:2376,2478,2501,2761,2900,2944,3106,3154,3462,3659,3733,3791,3865` 等【代码实证】）均为直接 GL 调用，外层没有统一的 `if (boundProgram !== next)` 去重。
+- **前期渲染审计统计读数**（`Pass A` 冷卡组约 92.3 GL draw 中 setClip 模板占 35.9%、同批 116/157 次字形调用回退非实例路径、暖对战每帧 `copyTexSubImage2D` 2.04 / `framebufferTexture2D` 14.29 / `bindFramebuffer` 70.4 / `uniform2f` 202 等）：来自前期渲染审计口径【代码实证（对应代码机制如上）／未证实待验（具体计数值未在本次文档期重跑浏览器）】，原始探针文件未定位到仓内独立报告，故在 `03` 引用为前期审计值并**强制在 M0b/M1 用包装 `context` 的 `drawArrays*`/`useProgram`/`bindFramebuffer` 计数器在 `c8b2f04` 重测标定**（M1 门本身就是用该包装计数判定，天然闭环）。
+
+#### 矢量批 A 与纹理/字形批 B
+
+- **矢量批 A（参数化实例化）**：把矩形填充 + 单色边框环统一为一种参数化实例（设计目标 **≤13 个 `vec4` attribute**，含位置/尺寸/圆角/颜色/边框参数等；WebGL2 规范保证 `MAX_VERTEX_ATTRIBS >= 16`【规范事实】，但 ≤13 还要扣掉共享位置 attribute 与保留余量，精确 attribute 表与打包偏移在 `03` 给出并做运行时 `getParameter(MAX_VERTEX_ATTRIBS)` 守卫）。
+  - 四边异色边框拆为子实例（或边条参数槽），避免为四边颜色不同退回逐边独立 draw；
+  - 渐变与复杂参数不塞进超宽 attribute：写入**参数数据纹理**（RGBA32F/字节纹理 + `texelFetch` 按实例参数行索引读取），实例 attribute 只带纹理行号/参数 key 整数；
+  - **保留 round 吸附与 AA 规则**：坐标像素吸附与覆盖率 AA 行为对齐基线矩形片元覆盖率逻辑（`src/gl/renderer.js:17` 注释记录圆角解析覆盖、椭圆 8×8 采样等现状），不因实例化改掉边缘 AA 导致对 Chrome 像素残差扩大。
+- **纹理/字形批 B（跨 item 攒批）**：
+  - 打破单 item `quads` 限制，在同一连续可合批区间内**跨 item 累积字形与纹理实例**（顺序仍受顺序 IB 约束）；
+  - 纹理来源用公共图集为主，WebGL2 `TEXTURE_2D_ARRAY` 作为减少图集切换的候选——**必须先过微信小游戏 WebGL2/真机纹理数组验证门**（见 `07` 与 `03`），未过验证平台默认 2D 图集；
+  - **位图颜色不可盲目 `tint`**：基线 `cellFor` 把 `fill` 拼进 cell 键（`src/text/glyphs.js:525`【代码实证】），说明图集 cell 可能是带色 RGBA 光栅结果；M1 必须先用探针确认图集 cell 的 RGBA 通道语义（预乘/非预乘、alpha 是否独立、颜色是否烘进 RGB），按结果分流「预烘色位图直通采样」与「白色/alpha 字形片元 tint」两条模式，写进 `03` 的 M1 最小验证实验，严禁直接对带色位图乘非白 `tint`【未证实待验（M1）】。
+
+#### 裁剪：M1 硬件 MSAA stencil + 数值 `clipSetId`
+
+- **M1 保留硬件 MSAA stencil**：沿用基线 stencil 裁剪能保留圆角模板、层叠模板值与硬件 MSAA 覆盖行为，避免在 M1 同时引入「裁剪机制换算法 + 实例批换架构」两个像素变量。基线 `setClip`（`src/gl/renderer.js:4456`）含 stencil 状态与 MSAA 目标处理（段 FBO 建目标须带 `DEPTH_STENCIL` 否则 stencil 失效的教训记录在基线 `page-baseline.json:11`【代码实证】——audit 的离屏目标一律检查 stencil attachment 完整性）。
+- **数值 intern `clipSetId` 替代数组引用判等**：基线 B5c `setClip` 快路径要求 `lastClips === clips`（`src/gl/renderer.js:4468`【代码实证】），但调用侧不断创建新数组/新元素对象：`scene.js:1473` `parentItem.clipChain.concat([ownClip])`、`renderer.js:2634` `savedClips.concat([ownClip])`、尤其 url/纹理背景平铺每次 `const clipStyle = { borderRadius: style.borderRadius }` + `setClip([{ rect, style: clipStyle, world: currentTransform.matrix }])`（`src/gl/renderer.js:4614-4618`）【代码实证】。audit 把规范化后的裁剪形状链（数值矩形/圆角/变换矩阵序列）做**内容 intern** 为单调整数 `clipSetId`（用内容键 Map 查表 intern，比较时纯整数 `a === b`）；实例 `batchKey` 携带 `clipSetId`，`clipSetId` 相等的连续批次可安全共享一次 stencil 状态，彻底消灭 `setClip` 新数组击穿快路径。
+- **片元 SDF 多 clip 列后期默认 off**：把多个裁剪形状塞进片元 shader 循环做 SDF 求值属于后期可选增强，**默认关闭**（off），必须在 M1 之后单独过对 Chrome 像素门（含圆角、旋转、嵌套圆角交叉的边角覆盖）才可提议开启；M1 验收一律在硬件 stencil + 数值 `clipSetId` 模式下跑。
+
+#### 三个离屏 pass 岛（取代通用 FBO 段缓存主路径）
+
+只保留**语义上必须对一组已完成像素做后处理**的三个离屏 pass 岛，按包围盒池化 FBO，组内闭合才合成，绝不为普通静态容器/卡片壳分配整屏段纹理（通用段缓存被否决的证据见 ADR-006）：
+
+| pass 岛 | 服务对象 | 核心规则与对基线缺陷的修正 | 关键代码依据与像素风险 |
+|---|---|---|---|
+| 岛 ①：组 `opacity` / `mask` / 多子树 `filter` | 组透明度、CSS `mask`（基线支持 mask 门）与多子树组合的 `filter` | 按**子树实际视觉包围盒**分配池化 FBO（非默认全屏）；**修正组内 alpha 被重复乘（`srcA²`）的混合偏差**：统一 FBO 内预乘存储与合成端预乘假设，保证组内图元在 FBO 内以预乘方式累积 RGB 并累加真实 alpha 覆盖率；**组内所有子项闭合后才合成**到父目标 | 基线片元着色器输出**非预乘 RGB**（如 `src/gl/renderer.js:82`：`outColor = vec4(u_color.rgb, u_color.a * a * u_opacity)`）；`pushLevel`（`:3763-3782`）自身虽不设 `layerMode = true`，但 `layerMode` 会被 `beginLayer`（`:4195`、`:4263`）和 effect 路径（`:4980`）置 `true`，且 `applyBlend`（`:2303`）在 `directPresent` 分支生效时也走 `blendFuncSeparate(SRC_ALPHA, ONE_MINUS_SRC_ALPHA, ONE, ONE_MINUS_SRC_ALPHA)`（`:2304`）。**仅当组内图元绘制时 `layerMode === false` 且非 `directPresent` 分支生效**才会落入 `:2306` 的 `blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA)`（`blendFunc` 对 RGB 与 alpha 通道同因子生效），使写入 FBO 的 **alpha 通道**按 `srcA² + dstA(1-srcA)` 累积（如 `.72→.52`，基线注释 `:2293-2301` 明写「alpha 会被再乘一次 srcA」与「alpha 偏低、场景透出过多」）而 RGB 仅为单次 `srcA` 预乘，与组末/mask 合成 `blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA)`（`:3657,3732,3789`）要求的预乘 alpha 不一致【代码实证】 → 症状为**半透明组 alpha 偏低、背景场景透出过多**（不是 RGB 重复乘方或颜色变深）。audit 岛 ① 固定 FBO 内预乘存储（含片元预乘 RGB 输出或等效预乘写入约定）+ 合成端 `ONE, ONE_MINUS_SRC_ALPHA` 并核对片元/shader 一致性，纳入 M1 半透明组像素门【未证实待验：M1 对 Chrome 像素验证】 |
+| 岛 ②：实时 `backdrop-filter` | 玻璃拟态背景模糊（保留 0 / 2 个实时 backdrop 的 M1 场景） | 按 **`bgEpoch`**（背景内容版本号）共享已 resolve 的背景快照，不为每个 backdrop 重复抓屏；只按元素模糊核窗口 + 边缘余量做**局部 UV 窗口模糊**；采样 UV 按**元素世界边框盒 kClamp**（对齐 Chrome Skia 边框裁剪语义）；**绝不跨 backdrop 前后合批**（后一个 backdrop 可能采到前一个 backdrop 的结果） | `#254` 修复规则（`u_uvClamp` 已见于 `src/gl/renderer.js:2418`【代码实证】；其绕过共享整屏 blur 缓存的取舍见 `docs/ARCHITECTURE-AND-VISION.md:273`）与皇战卡组 backdrop 背景含 Three 画布（背景每帧变 → `bgEpoch` 必须随 Three 画布绘制版本递增，不能静态缓存不复用【估算/推断：`bgEpoch` 设计目标】）。风险：backdrop 采样区多算 1px 或漏掉前序 backdrop 合成会立刻产生边缘像素差 → M1 用对 Chrome 与内部两臂双重门验证 |
+| 岛 ③：`background-clip:text` 与重参数高 blur `boxShadow` | 文字裁剪背景渐变/贴图、高模糊半径阴影（非普通单色外阴影） | 按**参数 key**（字号/字体度量代次/文本内容/背景参数，或阴影偏移/模糊 sigma/扩散/颜色/圆角尺寸参数）做参数 key 缓存与**纹理 reuse**，并推进图集化；参数未变直接复用纹理槽，不整段重光栅 | 普通阴影与 `boxShadow` margin 扩张必须精确解析颜色通道：基线 `src/page/scene.js:4134-4136` 用 `shadow.match(/-?\d+(?:\.\d+)?/g)` 把所有数字（含 `rgba(..., 255 分量)` 或 alpha 小数）全当偏移/模糊去加 margin【代码实证】，导致阴影段包围盒被撑到近全屏（`draw-buildrun-collect-profile-d360c19.md:35` `deck-head` `regionPx` 达 329,160px 即全屏 390×844 像素数【代码实证（算术：390×844=329,160）】）。audit 岛 ③ 在离线 IR 把阴影解析成结构化字段（offsetX/offsetY/blur/spread/color RGBA/inset），margin 只由 `blur + |offset| + spread` 公式算，**绝不跑正则抓数字** |
+
+**单叶节点颜色矩阵 filter 与未支持 filter 的边界**：
+
+- 单个叶子节点的颜色矩阵类 filter（如 `grayscale()`、`brightness()` 等基线颜色函数）在**片元内直接矩阵计算**，不开 FBO pass 岛（基线 `parseFilter` 支持颜色函数与 opacity，见 `src/gl/renderer.js:1629` 注释与 `:3678` `EFFECT_FRAGMENT` 程序【代码实证】；具体哪些 CSS 函数映射到哪组矩阵参数在 `03` 逐函数对齐基线 `parseFilter`）。
+- 基线 **`filter` 中的 `blur()` / `drop-shadow()` / `url()` 不支持**（`src/gl/renderer.js:1629` 注释明确「blur/drop-shadow/url 暂不实现，记入 unsupported」，`:1661` 分支把 `blur`、`drop-shadow`、`url`、`backdrop-filter` 归入 unsupported【代码实证】），而皇战卡图真实使用了 `filter: drop-shadow(0 5px 6px rgba(0, 0, 0, .35))`（`games/clash-royale/ui/game.css:477`【代码实证】）！因此 audit **不能照抄基线的静默丢弃行为**（那会让卡图投影消失、对 Chrome `paint`/`blob` 出现结构性差异）：M1/M2 必须为 `drop-shadow` 给出明确实现路径（图像 alpha 阴影走岛 ③ 参数 key 纹理缓存或经 L3 回退处理并如实报告 L3 占比），`blur()` 同理（小半径盒式/高斯 pass 岛或明确标【未覆盖 → L3】并过像素门）【未证实待验：M1 卡图 `drop-shadow` 方案像素门验证】。这一点同时记入 [`08-BASELINE-DIVERGENCES.md`](08-BASELINE-DIVERGENCES.md) 交叉核对项。
+
+#### 3D `<canvas>` 叠放契约与 WebGL1 兜底
+
+- **两种互斥模式，编译期判定**：
+  1. **`directShared` 直绘模式**：只有编译期能**证明所有可见 UI DOM 绘制项都位于 3D canvas 之上**（无 UI 元素被 3D canvas 遮挡、无 canvas 之上还压在其他 DOM 下面的夹层）时，才允许 UI 层以透明背景直接画到与游戏共享的上屏 canvas。代码语义依据【代码实证】：基线 `bitmapForCanvas` 对 `node.attrs.directShared` 直接返回 `null` 不叠画 canvas 纹理（`src/page/scene.js:282-283`），`drawItem` 在 `options.transparentClear && item.node === root` 时跳过根盒子背景以免盖住 Three 场景（`scene.js:4091-4094` 及注释）。
+  2. **纹理合成模式**：只要存在 DOM 与 canvas 交错层叠、或无法静态证明全 UI 在 canvas 之上，就回退为把 3D `<canvas>` 当普通纹理 quad 合成（基线路径 `bitmapForCanvas` 在 `src/page/scene.js:281-299` 按 `canvas.__drawVersion()` 变化调 `renderer.updateTexture` 重传纹理【代码实证】；audit 优化点为按 `__drawVersion` 门控并在被不透明面板完全遮挡时评估纹理上传节流，但**不越权暂停游戏 Three 自身的 rAF**，H1 边界）。
+- **微信直绘与保留实例批契合**：wx 直绘模式下 UI 每帧需重画到上屏缓冲时，audit 的保留态实例批只需按顺序 IB **重提实例 draw call**，不需要重新跑 DOM `collect` 或布局求解——这正是保留态架构相比「缓存离屏段纹理贴回」在直绘无段缓存场景的天然优势（对照基线 `__typoraNoLayer` 关图层缓存后 `drawCalls` 99→174 的教训，见 HANDOVER `02` §3）。
+- **WebGL1 兜底（CPU 展开实例 → 动态 VBO `drawArrays`）**：基线字形批在无 `gl.drawArraysInstanced`/`vertexAttribDivisor`/VAO 时直接 `glyphBatchUnavailable = true` 并走逐 quad `fillTexture`（`src/gl/renderer.js:2788-2791,2846-2852`【代码实证】），并不查询 `ANGLE_instanced_arrays`。audit 不依赖 `ANGLE_instanced_arrays`：在 WebGL1（或缺 `drawArraysInstanced` 的宿主）下，用**纯 JS 按顺序 IB 把 SoA 实例字段 CPU 展开成动态 VBO**（每实例展开为对应四边形顶点流），调用普通 `gl.drawArrays`（`TRIANGLES` 或 `TRIANGLE_STRIP`）绘制。CPU 展开只在兜底后端执行，主流 WebGL2 路径仍是硬件实例化【未证实待验：WebGL1 兜底像素等价与 CPU 耗时在 M1/M2 专项门测，结果如实标注后端类型】。
+
+#### 真实 GL 计数与 CPU `drawMs` 硬门（M1 统一口径）
+
+包装被测引擎使用的 GL `context`（只统计 UI/引擎侧调用，**通过调用栈区间标记或独立 context/包裹实例明确剔除游戏 Three.js 自己的 `drawArrays*`/`useProgram`/`bindFramebuffer`**；只包默认 context 却不剔除 Three 会把 Three 几百次 draw 算进 UI 分母导致假红或假绿——所以包装器必须区分调用归属，规范见 `06`）。统计指标：`drawArrays` 与 `drawArraysInstanced` 分列及合计、`useProgram` 次数、`bindFramebuffer` 次数（附 `uniform*` 调用数作辅助观察）。
+
+| M1 场景 | 真实 GL draw 计数硬门 | 其他同报硬指标 |
+|---|---|---|
+| 对战，无实时 backdrop | **`drawArrays*` ≤ 40** | 同报 `useProgram` / `bindFramebuffer` 实测值 |
+| 对战，保留 2 个实时 backdrop | **`drawArrays*` ≤ 120** | 同报 `useProgram` / `bindFramebuffer` 实测值 |
+| 卡组滚动，预烘 backdrop | **`drawArrays*` ≤ 45** | 同报 `gpuMs` 与帧间隔 p95；CPU `drawMs` 均值 **≤ 1.0ms** |
+| 卡组滚动，实时 backdrop | **`drawArrays*` ≤ 100** | 同报 `gpuMs` 与帧间隔 p95；CPU `drawMs` 均值 **≤ 2.2ms** |
+
+计数口径规定：四项 GL 门限数字（40 / 120 / 45 / 100）均按包装 context 捕获的 **`drawArrays` 与 `drawArraysInstanced` 合计绘制调用次数**判定（若宿主还提供其他 `drawArrays*` 绘制入口被调用，一并计入分子），绝不把 `useProgram` 或 `bindFramebuffer` 次数加进 draw 分子。`useProgram` 与 `bindFramebuffer` 次数为**强制采集并报告的伴随指标**，每次 M1 报告与 draw 数并列给出（基线 `useProgram` 零状态去重的现状正是靠这组指标检验 audit 是否消除）；除上述 draw 硬门数字外不擅自新增未经统一口径批准的阈值。所有门数值当前均为【未证实待验（M1）】。
+
+### 3.8 DOM 兼容桥：懒实例化真 `UINode` 与 `innerHTML` reconcile
+
+详细桥规范见 [`05-DOM-BRIDGE-AND-FALLBACK.md`](05-DOM-BRIDGE-AND-FALLBACK.md)；总览锁定以下架构决策与已核代码事实。
+
+#### Oracle 原则与 shim 不可盲信之处
+
+DOM 行为等价 Oracle 是**原版 Chrome 运行同一游戏源码与交互序列**（ADR-011）。基线 `compat` shim 存在多处与标准 DOM 不同的实现事实（以下静态代码事实均已核实【代码实证】，涉及浏览器端表现差异的标注「未在本阶段做 Chrome 动态复现」）：
+
+| shim 位置（基线 c8b2f04） | 静态代码事实 | 与 Chrome 的差异后果 |
+|---|---|---|
+| `compat/src/ui/tree.js:4460` | `get innerHTML() { return this.textContent; }` | 读 `el.innerHTML` 得到纯文本而非 HTML 标记；若 audit 探测逻辑用 `innerHTML` getter 算签名或回读 DOM 会拿错数据（与 HANDOVER `05:15` 记录一致） |
+| `compat/src/ui/tree.js:1057,1183` | 解析内联 style 用 `String(...).split(';')` | `style="background:url(data:image/svg+xml;base64,...)"` 或含 `;` 的 URL/字符串被从中间切开，声明解析损坏 |
+| `compat/src/ui/tree.js:1110-1200` | `parseFragment` 文本直接 `pushText(source.slice(...))`（`:1119-1122,1129`）无 HTML 实体解码；`:1179` `new UINode(tag)` 而非 `document.createElement(tag)`（canvas/img 特殊初始化路径不同）；`:1191` `if (parsed.src) node.src = parsed.src` 在 `:1196` `append(node)` 之前执行，经 `set src`（`:4025-4032`）立即 `startImgLoad`（`:4031`） | 实体 `&amp;`/`&nbsp;` 原样显示；经 `parseFragment` 建的 canvas/img 可能缺 `document.createElement`（`compat/src/dom/shim.js:794-799` 对 `canvas` 走 `createCanvasNode`、对 `image` 走 `ShimImage`）的平台对象初始化；图片未挂载即开始加载/改状态时机不同于 Chrome（具体时序影响待 Chrome 动态复现） |
+| `compat/src/ui/tree.js:4307-4328` | `dataset` 每次返回 `new Proxy({}, { get, set, has, ownKeys, getOwnPropertyDescriptor })`——**没有 `deleteProperty` 陷阱** | 按 ECMAScript Proxy 语义，`delete proxy.prop` 无陷阱时删除的是空 target `{}` 上的属性，`node.attrs['data-*']` 不变 → 皇战真实代码 `games/clash-royale/src/main.ts:575-576` `el.dataset.dragged = '1'; setTimeout(() => { delete el.dataset.dragged; }, 70)` 后，`:518` `if (el.dataset.dragged === '1') return` 会一直读到 `'1'`，导致拖拽后卡牌点击被永久屏蔽【代码实证（JS 规范语义可判定），浏览器双跑复现待 M0b/M2】 |
+| `compat/src/ui/tree.js:4728-4747,4025-4032` | `setAttribute` 无同值短路（`:4733` 无条件写并 `markDirty('style')`+`markDirty('layout')` `:4744-4745`）；`src` setter 同样无同值短路直接 `markDirty('layout')` 并 `startImgLoad`（`:4030-4031`）；`LAYOUT_CLASSES`（`:2295-2314`）用正则 `/\.([A-Za-z0-9_-]+)/g` 把任何含布局属性规则的选择器里所有 class 名（`:2300-2302`）都加入全局集合，`ClassList.add/remove` 命中即 `markDirty('layout')`（`:872,878,884,890`） | 同值重复写属性或只影响非布局规则的类名（如纯 `z-index`/颜色状态类碰巧出现在某布局复合选择器中）也会误标 `layout` 脏，引发无谓重排与 L3 误回退；audit 回退探测必须按解析后的实际受影响属性判脏，废除全局 `LAYOUT_CLASSES` 误伤（详见 `05`） |
+| `compat/src/dom/shim.js:500-520` | `getComputedStyle` 在 `element && element.style ? element : root`（`:501`）把**没有 `.style` 的假对象静默回退成根节点 `root`**；`:519` 调 `resolveComputedStyle(target, rules, variables)` 而非直接读缓存 `_computed` | 假普通对象外壳传进 `getComputedStyle` 不会报错而是返回根节点样式（错得更隐蔽）；`resolveComputedStyle` 每次新建 `{ ...INITIAL_STYLE }` 并全量匹配规则、末尾才与 `_computedStale` 比值（`tree.js:3605,3774-3783`），反复调用 `getComputedStyle` 全跑级联 |
+
+#### 懒实例化真 `UINode`：直字段工厂 + 特殊标签初始化（ADR-008）
+
+- **选用 `Object.create(UINode.prototype)` + 直写字段工厂**：产出对象原型就是真 `UINode.prototype`（`UINode` 定义于 `compat/src/ui/tree.js:3983`），`node instanceof UINode` 为真、`_listeners`（`:4003` 初始化为 `new Map()`）/`_classes`/原型 getter 方法全部可用；字段由工厂直接赋值，不走 `setAttribute`/`className`/`innerHTML` 等 setter 链（避开 setter 的 `markDirty`/`invalidateComputed`/`recordStyleMutation` 副作用；B4 实测 setter 克隆加速比仅 0.82–1.0×，`docs/ARCHITECTURE-AND-VISION.md:91`）。
+- **为什么拒绝假普通对象外壳**：假 `{ style: ..., classList: ... }` 普通对象不仅过不了 `instanceof UINode`、缺 `_listeners`/`_classes` 内部槽（`tree.js:4003` 及事件分发对 `_listeners` 的读取 `tree.js:4848-4859`），还会在 `getComputedStyle` 里被 `shim.js:501` 因 `.style` 形状不符而**静默替换为 `root`**。假外壳在 DOM 游戏里埋雷太深。
+- **特殊标签初始化铁律（直字段工厂必须处理的例外）**：不能对所有标签无脑只写几个公共字段——
+  - **`<canvas>`**：基线 `document.createElement('canvas')` 走 `createCanvasNode`（`compat/src/dom/shim.js:796`），绘制依赖 `node.attrs.canvasRef`（`src/page/scene.js:284`【代码实证】）；工厂对 `canvas` 必须复用基线 canvas 节点创建器（或完整初始化其 `canvasRef`/context 字段）后挂接桥字段。
+  - **`<img>`**：`complete` getter 读 `IMG_READBACK_STATE.get(this)`（`compat/src/ui/tree.js:4033-4035`【代码实证】），`src` 赋值触发 `startImgLoad`（`:3873,4031`）并管理加载完成回调；工厂对 `img` 必须初始化对应的读回状态条目，并保留正确的相对路径解析与 `complete`/`naturalWidth`/`naturalHeight`/`currentSrc` 等价语义（基线 PR #234 已补部分读回，见 `docs/ARCHITECTURE-AND-VISION.md:248`，audit 桥在其上补齐同值不重载与解析器顺序，不另造一套状态 WeakMap 脱离兼容）。
+- **身份缓存与共享冻结 `_computed` 同形状**：实例槽 → `UINode` 用 `WeakMap`（或以 `UINode` 弱引用/双向登记在离屏销毁时清理的 Map，防桥对象循环持有导致实例槽永不释放）维护唯一身份：同一槽多次查询返回**同一个** `UINode` 对象，游戏挂在该对象上的闭包事件监听与 `dataset` 引用保持有效。静态样式可共享模板级**冻结 `_computed`**（不可变、不挂节点私有引用），但对象形状必须与基线 `_computed` 完全一致，包含非枚举/内部字段 `important`（`Set`，`tree.js:3623-3625` 与 `shim.js:521` `computed.important || new Set()` 实证）、`_vars`、`_inheritsColor`（`tree.js:2841` `style._inheritsColor === false` 实证）、`_currentColorRaw`（`05` 核对精确枚举属性描述符后冻结）【代码实证（部分字段）＋未证实待验（完整描述符一致性 M1 单测）】。
+- **`attachCompiledSubtree` 直链挂接与脏源时机**：在基线 `TREE_MUTATION_SUSPEND`（声明 `compat/src/ui/tree.js:55`，记录器内检查 `:92`，`innerHTML` setter 使用范例 `:4474-4479`）大于 0 的保护下，直接把懒实例化的节点链入 `_children` 并设 `parentElement`（`UINode` 构造器完整自有字段清单见 `compat/src/ui/tree.js:3984-4017` 与 [`DECISIONS.md`](DECISIONS.md) ADR-008，包括绝不可漏的 `style = new Style(this)`（`tree.js:3992`）与 `classList = new ClassList(this)`（`:3993`）；`appendChild` 实现见 `:4529-4548`），绕过 `appendChild`（`:4529`）的逐项副作用（如 `APPEND_INVALIDATES_COMPUTED` 分支 `:4541-4542` 与 `_paintSource`/`PAINT_SOURCES` 登记 `tree.js:5194-5195`），避免离屏预建子树挂到 `root` 时被当成「新插入 DOM 源」触发整片重收。**时序铁律**：在 IR 实例首次渲染收集/实例批建立完成前，**不清**相关节点的 `_paintSource` / `PAINT_SOURCES` 标记（或提供等价首帧兜底全量同步），防止既没进首帧实例批又把 `_paintSource` 清掉造成「永远画不出来」；`syncPseudoElements`（`tree.js:2667`）与 `syncedLayoutVersion`（`boot.js:1758`）在桥接版本上保持同一代次协议。细节与四个必补钩子（`getComputedStyle` 干净直读 `_computed`、把 `:5073-5078` 递归清后代 `_computed` 改成按规则 rev + media/container 纪元 + 继承签名懒校验等）见 `05`。
+- **`innerHTML` 桥：骨架指纹 keyed reconcile + 有边界的合并**：
+  - 键 = **骨架指纹**（模板字符串中的插值 `${...}` 替换为占位符后的静态骨架哈希）+ **目标 tag** + **上下文指纹**（父模板 ID / 关键选择器上下文版本）。同键命中同模板时做 **keyed reconcile**：保留已有 `UINode` 身份、闭包事件监听与 `dataset`，只按槽位更新文本/属性/图片字段，不整段 `this.textContent = ''; parseFragment...`（对照基线 `:4463-4464,4470-4477` 清空重建模式）。
+  - **同帧多次写合并的收益实证与边界**：皇战 `openDeck()`（`games/clash-royale/src/main.ts:242-245`）先调 `renderDeck()` 再调 `showScreen('deck')`，而 `showScreen` 在 `name === 'deck'` 分支又调 `renderDeck()`（`:229-230`）【代码实证：单次 `openDeck` 连续两次全量重建卡组 DOM】；「建 568 个元素」为该两次 `renderDeck` 的元素总数前期实测统计【未证实待验（M0a/M2 计数器复核）】。audit 桥可把这连续两次对同一容器的同步 `innerHTML` 写合并为最后一次提交。**但三条边界绝不可合并跨越**：
+    1. **几何强排读边界**：主游戏源码共 **9 处** `void x.offsetWidth` 强制同步读（`games/clash-royale/src/main.ts:714`；`games/brick-breaker/src/main.ts:493,510`；`games/boxhead/ui/hud.js:49,190`；`games/crossy-road/src/main.ts:253`；`games/random-dice/src/ui/hud.ts:270`；`games/fruit-ninja/src/main.ts:255,319`）【代码实证；另有 `games/crossy-road/src/sound-test.ts:108,141` 2 处，合计全仓扫描 11 处】——游戏正是靠这行强制重启动画/重排，若跨它合并把前后两次 DOM 状态压成一次，动画触发与读盒全部失效。任何同步布局读（`offsetWidth`/`offsetHeight`/`clientWidth`/`getBoundingClientRect`/`getComputedStyle` 非缓存路径）到达时，桥必须先 flush 该次 DOM 状态并同步布局。
+    2. **`focus` 边界**：两次写之间若发生 `focus()`/`blur()`，focus 事件序列与 `document.activeElement` 在 Chrome 中是同步可观察的，跨 focus 合并会丢 `focus`/`blur` 事件，禁止跨 focus 边界合并。
+    3. **事件/副作用边界**：监听器回调同步观察 DOM（如 `MutationObserver` 记录语义——基线 shim 的 observer 实现与 Chrome 差异见 `05`/`08`）、`img` 加载事件顺序、自定义元素/脚本副作用（9 款游戏以普通 DOM 为主，具体 P0/P1/P2 API 面清单见 `05`）到达时不得跨越合并。
+
+### 3.9 三级回退（L1 / L2 / L3）与熔断状态机
+
+详细状态表、事件/DOM P0 契约与 `tierCounts` 字段规范见 [`05-DOM-BRIDGE-AND-FALLBACK.md`](05-DOM-BRIDGE-AND-FALLBACK.md)。
+
+| 层级 | 名称与执行体 | 处理范围 | 进入条件（触发器） | 退出/迁移条件 | 复杂度与硬约束 |
+|---|---|---|---|---|---|
+| **L1** | **槽位直写**：`runtime/` SoA 字段补丁 + 字形 run 更新 + G0 相对盒平移（零内核调用、零 `metaOf`、零全树级联） | 模板已覆盖且变化命中预编译字段偏移/反向索引的槽位更新：颜色/进度/圆角/背景参数、定宽封闭（`intrinsicWidthIsolation`）文本槽值、状态 `statePatch` 切换、纯 transform/透明度、G0 键匹配的平移 | 初始 `mountIR` 默认态；脏槽经属性→字段映射表判定为 `FIELD`/`GEOM` 或 G0 可平移 `LAYOUT` | 遇到非封闭文本宽变化、G0 miss 的局部布局字段、`--var` 扇出引起局部布局重算 → 仅把受影响槽降 **L2**（同帧其余槽仍可留在 L1）；遇到超闭包变更 → 受影响子树升 **L3** | L1 定宽数值 HUD 硬门：`kernel_step` 次数 = 0、canvas `measureText` 次数 = 0、单槽 JS ≤0.05ms（M1） |
+| **L2** | **反向索引局部依赖重算 + 局部 LK2 布局**：在 IR 会话独立 `tree_key` 上直写 LK2 给锁定 `kernel_step` | 结构骨架仍属已识别模板（或局部可映射），但出现变量扇出局部依赖重算、非定宽文本布局、局部 `LAYOUT` 样式变化、需 LK2 Delta 局部求解的变更 | L1 无法证明 G0/固有宽封闭命中；样式/变量变更落在离线变量反向索引与选择器闭包表内 | L2 盒结果回写 SoA 后槽位回到正常实例批（后续小改动重新走 L1）；遇到超闭包结构增删、未建模 CSS 规则/动态 `<style>`、`firstLine` 等无 Delta op 且局部 Full 不适用、L2 协议错误恢复失败 → 升 **L3** | 探测与扇出 O(变更槽数 + 反向索引扇出条目数)，禁全树重算/全树签名；`tree_key` 与 L3 完全隔离 |
+| **L3** | **子树回退原 typora v2 管线**：由 `bridge/` 为该子树维持真实完整 `UINode` 子树与独立旧管线布局/collect/draw 会话 | 含运行时动态 `<style>`/未预编译选择器组合、模板外任意 DOM 结构重构、未支持 `filter`/伪类/布局特性，或被熔断钉住的组件子树 | L2 也无法闭合差异；IR 装载/哈希校验失败时的安全兜底；熔断触发后的强制归宿 | 子树**离屏**或离开交互主路径后可重置熔断计数；子树状态重新稳定且重新通过局部等价准入检查后才允许回迁（未熔断时） | **必须隔离 `tree_key` 会话**（独立 key 前缀池，绝不与 L2 共用）；L3 输出与同帧 IR 实例批**按 z-order / 绘制序正确合成**（L3 子树作为一段有序绘制片段插入顺序 IB，不跨越其上下兄弟乱序）；L3 子树内 DOM 读回/事件仍走真 `UINode` 契约 |
+
+**回退探测与熔断铁律（M2 硬门）**：
+
+1. **O(变更槽数) 探测**：每次 DOM/属性/class/style 写操作，桥只根据本次变更的键（属性名、class 名、变量名、标签、结构变更位置）查离线倒排/反向索引表得到候选受影响槽位集合，复杂度只与变更条数和该键的扇出列表长度成正比；**严禁**为探测「有没有超出 IR 闭包」而每帧遍历全树、比较全树序列化签名或读取 `innerHTML` getter（它返回 `textContent`，`tree.js:4460`）。探测不到闭包内确定的键（未知属性/动态属性名/未登记自定义变量名）按保守规则只标**对应子树**需检查，不因此升级全页面。
+2. **熔断规则（精确口径）**：**同一个组件（以模板根实例槽 `instanceId` 界定）在滑动/固定 1 秒时间窗内发生 L3 回退次数 > 5 次（即第 6 次 L3 回退起）则触发熔断，将该组件钉在 L3 直至其离屏**【硬门数字：1 秒、>5 次（>5 即 ≥6 次）、钉至离屏】。熔断计时只由桥在「从 L1/L2 新降级到 L3 一次事件」时记一次（L3 状态持续存在不算每秒重复回退刷计数——规范细则 `tierCounts.l3Entries` 与持续帧数分列，避免计时器本身造出抖动回退，具体计数定义在 `05` 冻结并与 `06` 一致）。
+3. **熔断期间**：禁止 L1/L2 回迁尝试覆盖该组件（防止在「模板频繁变动↔每次重试 IR 失败」之间每秒来回抖动造成双倍开销）；钉在 L3 后，L3 自身走原 v2 管线增量机制保证功能正确与 `pageerror=0`。
+4. **遥测字段 `tierCounts`**：帧级/窗口级报告必须包含各层级实例/槽位计数（如 `tierCounts = { l1Slots, l2Slots, l3Slots, l1Patches, l2Steps, l3Subtrees, l3EntriesWindow, fuseTripped }` 与累计降级原因 Top-N），字段名与结构以 `05`/`06` 规范表为准。它是判断「M1/M2 达标到底是靠 IR 真跑还是偷偷全回退 L3 混过去的」的唯一防假证：M1/M2 性能门报告必须同时附 `tierCounts` 证明目标场景确实跑在 L1/L2 预算内【防假绿硬规则】。
+
+## 4. 模块目录划分与单向依赖
+
+### 4.1 目录职责表
+
+下表同时列出各目录**当前状态**（文档期只有 `docs/`、`test/` 与根配置文件存在，其余为 M0/M1 规划目录，创建时不得跨目录越界）与严格职责边界：
+
+| 目录 / 入口 | 阶段定位 | 核心职责（放什么） | 严禁放入 / 严禁依赖 |
+|---|---|---|---|
+| `docs/` | 已建 | 本目录 10 篇固定命名文档（`00`～`08` 与 `DECISIONS.md`；全项目另含根级 `README.md` 与 `AGENTS.md` 共 12 个文档文件），非用户/Chief 明确批准不新增白名单外文档；只写中文正文 + 英文技术标识，论断标证据层级 | 不放生成报告、截图、trace JSON（那些写 gitignored 的 `verify-output/`/`out/`）；不建 `docs/02-ir.md` 之类违反统一文件名的别名文件 |
+| `compiler/` | M0a 起建（规划） | **离线** Compiler / Harvester：源码创建点与模板变体扫描器、Top-50 覆盖率分析逻辑、CSS 选择器/外部依赖闭包静态求值、伪元素展开器、属性→字段偏移与脏级映射生成器、CSS 变量反向索引与 `statePatch` 表生成器、系统字体指纹与 advance/kerning 表预烘器、IR 二进制编码器与离线 CLI | **严禁被任何运行时代码 import**；严禁含浏览器运行时 DOM shim 实例；产物进包而本目录源码零进运行包（构建扫描门验证） |
+| `runtime/` | M1 起建（规划） | **保留态运行时核心**（纯逻辑、无 DOM 全局依赖）：IR 纯数据二进制 loader 与 header 校验、`runtime/ir-format.js`（编解码共享纯常量/schema 定义）、SoA 实例槽表与槽位回收代次、固定实例槽 VB 与顺序 IB 管理器、`LAYOUT`/`GEOM`/`FIELD` 三通道脏队列、`statePatch` 应用器、G0 相对盒平移器、L2 LK2 编码器与 LKO2 直读解码器（含纯 JS UTF-8 写入器与定宽 5B LEB128 原位回填）、矢量批 A/纹理字形批 B/`clipSetId` 硬件 stencil 渲染器、三个 pass 岛调度与 FBO 池、`tierCounts` 与内部计时器、`mountIR` 核心实现与三级回退状态机核心状态（通过注入接口调 L3） | **不 import `bridge/`、`compiler/`、`src/`**；不直接读 `window`/`document` 全局（Web/wx 差异由注入的 host/platform 接口提供）；不 import typora 源文件（底座调用经注入 adapter） |
+| `bridge/` | M1 起建（规划） | **DOM 兼容桥与 L3 回退执行体**：`UINode` 懒实例化直字段工厂（含 `img`/`canvas` 专用初始化）、实例槽 ↔ `UINode` 身份缓存、`attachCompiledSubtree`（`TREE_MUTATION_SUSPEND` 下直链）、`CSSStyleDeclaration`/`ClassList`/`dataset` Proxy 钩子与属性同值短路修正、按解析后属性的精确脏判定（替代全局 `LAYOUT_CLASSES` 误伤）、`getComputedStyle` 干净 `_computed` 快路径、骨架指纹 keyed `innerHTML` reconcile 池化与同帧合并边界守卫（`offsetWidth`/`focus` 边界）、事件捕获/冒泡/pointer/`elementFromPoint` 等 P0 契约修正（以 Chrome 为准）、L3 子树真 `UINode` 维护与隔离 `tree_key` 的旧 v2 管线会话接管/回迁/按序合成适配 | 不修改 typora 源文件；不绕过 `runtime/` 直接改 VB/GL 缓冲；不做每帧全树遍历探测；不把 shim 已知 bug（如 `innerHTML` getter 返回 `textContent`、`dataset` 无 `deleteProperty`）当正确行为复制进桥 |
+| `src/` | M0b/M1 起建（规划） | **薄装配层、typora 底座 adapter 与平台入口**（不放核心算法本体）：`src/index.js` 对外唯一公开入口（导出 `mountIR`、引擎实例创建与销毁、IR 构建配置类型）；`src/adapters/` 全部 typora 调用适配器（`kernel-adapter.js` 装载锁定 `layout_kernel.wasm` 与 `kernel_step`/`alloc`/`result_ptr`、`cascade-adapter.js` 离线选择器/规则底座适配、`glyph-adapter.js` 位图字形光栅/图集复用适配、`gl-primitive-adapter.js` 圆角 AA/混合/模糊原语语义适配、`dom-node-adapter.js` `UINode`/`ClassList`/样式对象原型与内部字段访问适配）；平台入口 `src/web/`（Web 页面与测试 harness 注入）与 `src/wx/`（微信小游戏入口、`domProbes:false`、wx wasm 加载兜底、WebGL1 CPU 展开兜底平台开关） | `src/` 不变成第二个 `runtime/`（禁止在 `src/` 里写 SoA/合批/LK2 编码核心算法）；`src/adapters/` 之外任何文件不得 import typora 路径 |
+| `tools/` | M0a 起建（规划） | **开发期验证、扫描、基准与门禁工具脚本**（不随游戏运行包分发）：`tools/m0/analyze.mjs`（`npm run m0:template-scan` 的 M0a 扫描器入口，内部可调用 `compiler/` 的分析函数）、干净窗 A/B 与 Chrome 锁/槽安全管理包装器（严格排空、改名释放锁、窗口有效性核查）、真实 GL 计数包装器与 `windowValid` 校验器、DOM/像素对拍 runner（调 Chrome 原版与 audit 两臂）、IR 包体与「compiler/tools 零进运行包」静态扫描器、wx 构建与 `wx-smoke` 包装脚本 | 不放进游戏运行包；工具写报告只写 `audit/verify-output/` 或 `audit/out/`（或调用方显式指定的仓外临时目录），绝不写 `games/`、`typora-wt-audit/`、`.team/` 下报告文件（`.team/` 只允许按纪律创建/改名 chrome.lock 与 slots 锁文件本身） |
+| `test/` | 已建（`smoke.test.mjs`） | 纯 Node `node --test` 单测与契约测试：配置/清单 smoke、IR 二进制编解码 round-trip 与对齐测试、LK2 编码器对拍与 5B LEB128 回填测试、变量反向索引与 `statePatch` 单测、脏队列 O(Δ) 与合并边界单测、回退状态机与 1 秒 >5 次熔断单测、模板主键与闭包静态测试、`UINode` 直字段工厂纯逻辑单测 | 默认测试**不启动浏览器/Playwright**、不访问网络、不做 `npm install`；不依赖 `../typora-wt-audit` 或 `../games` 一定存在（需要外部基线的集成测试用独立脚本/测试标签显式开启，在缺外部目录时明确 skip 并报告原因，不得让基础 `npm test` 红） |
+| `benchmarks/` | M0b 起建（规划） | 可复现基准定义：场景描述与轨迹参数（皇战 60s 全流程、卡组 touch/js 滚动、boxhead/brick-breaker 关键路径）、固定交互脚本输入数据、预算阈值配置（标注 `confirmed` 状态与来源报告 sha）、正式基线原始统计摘要 JSON 与对应 `windowValid` 元数据留档 | 不放从浏览器截来的无来源 PNG 充 golden；对 Chrome 的 golden 只读引用锁定基线官方 Chrome `golden/`（核哈希）或用官方 Chrome 采集器按 `06` 流程生成并记录来源命令与 sha256，绝不手改；不放每次运行产生的大体积临时输出（写 `verify-output/`） |
+| 根文件与产物目录 | 部分已建 | 已建：`package.json`（`name=audit`, `type=module`, `private=true`, `license=PolyForm-Noncommercial-1.0.0`, `engines.node>=20`, `scripts.test='node --test'`, `scripts['m0:template-scan']`）、`typora-baseline.json`、`.gitignore`、`README.md`、`AGENTS.md`。本地产物目录 `node_modules/`、`out/`、`verify-output/`、`.cache/`、`*.log` 由 `.gitignore` 忽略 | `.gitignore` 不得加 `docs/`、`*.md`、源码目录或离线 IR 数据资源扩展名；不把构建缓存或运行产物 `git add` 进仓 |
+
+### 4.2 单向依赖图（防环与零工具进包）
+
+```
+离线世界（不进入任何运行包/游戏 bundle）：
+  tools/  ──►  compiler/  ──►  (共享纯常量) runtime/ir-format.js
+                     │
+                     └──►  src/adapters/cascade-adapter.js（仅离线使用的选择器静态分析函数）
+
+运行世界（Web / wx 共用核心）：
+  src/index.js（装配层）
+     ├──► src/adapters/*  ──►  外部只读 typora 基线模块与 layout_kernel.wasm
+     ├──► bridge/         ──►  runtime/（实例句柄、字段补丁接口、tierCounts）
+     └──► runtime/        ──►  自身内部模块 + runtime/ir-format.js（不 import bridge/、不 import src/）
+
+横切反向调用唯一合法形式：依赖注入（接口回调）
+  runtime/ 在构造时接收 hostHooks（如 queryDomHandle(slot)、syncRectReadback(slot)、
+  enterLegacySubtree(scope, isolatedTreeKey) 等由 src/ 把 bridge/ 实现注入进去），
+  runtime/ 只调用注入的函数引用，源码中绝不出现 import ... from '../bridge/...'。
+```
+
+用静态 import 扫描脚本（纳入 M1 `tools/` 或 `test/` 单测）验证：对 `runtime/**/*.js` 与 `bridge/**/*.js` 的源码做 import 解析，断言 `runtime/` 无 `bridge/`/`compiler/`/`src/` import，且最终运行 bundle 源码中不含 `compiler/` 与 `tools/` 路径字符串（「Editor/Compiler 零进包」硬约束与根仓 `docs/ARCHITECTURE-AND-VISION.md:86` 原则一致）。
+
+## 5. 与 typora 底座的调用边界与 adapter 原则
+
+### 5.1 五类 adapter 契约表
+
+所有对锁定 typora 基线（`c8b2f04`）的代码引用与调用只能经由 `src/adapters/` 中的下列五个接口模块。`runtime/` 与 `bridge/` 通过构造参数接收 adapter 对象（面向接口编程），方便在纯 Node `test/` 中用轻量 mock adapter 做单测，也可在锁定基线升级时只改 adapter 一处。
+
+| adapter（位于 `src/adapters/`） | 消费的锁定基线能力（基线 c8b2f04 行号） | 调用阶段与调用方 | 严禁调用 / 严禁依赖 |
+|---|---|---|---|
+| `kernel-adapter.js`（内核 ABI） | `layout-kernel/dist/layout_kernel.wasm`（733,959 B，sha256 `28cc01e7…c526`）的导出 `memory`、`alloc`、`kernel_step`、`result_ptr`（`layout-kernel/src/lib.rs:33-53`）；装载兜底参考基线 `WebAssembly.instantiate` arrayBuffer 路径（wx 专用 `WXWebAssembly.instantiate` 路径字符串规则见 `07`） | 运行期 L2/L3：由 `kernel-adapter` 封装 `alloc`→拷贝→`kernel_step`→立即读 `result_ptr` 的安全边界，或把原生函数指针连同安全包装接口注入 `runtime/` 的 LK2 编解码器 | 禁止绕过 `kernel-adapter` 直接缓存 `kernel_step` 输入指针重复调用（`lib.rs:43` `from_raw_parts` 会二次释放）；禁止跨帧持有 `result_ptr` 视图；禁止调用已废弃 JSON ABI 拼长 JSON 串走 L2 热路径 |
+| `cascade-adapter.js`（规则与选择器） | 基线 CSS 规则解析产物（`compiled.rules` 等结构）、`resolveComputedStyle` 规则匹配语义（`compat/src/ui/tree.js:3604-3622`）、`candidateRulesForNode` 候选分桶逻辑（`:3615`）与 `matches` 语义 | **主要在离线 `compiler/`**：静态求值模板在指定伪状态/断点变体下的样式闭包与外部依赖集合；运行期仅 L3/桥内未建模局部经 `bridge/` 间接使用 | L1/L2 热路径禁止每槽调用 `resolveComputedStyle`（`tree.js:3604` 每次全量重算并在 `:3787` 调 `syncCssAnimations`）；禁止修改基线模块级 `ACTIVE_RULES`/`ACTIVE_VAR_DEFAULTS` 全局状态（若需隔离规则集用独立实例/编译器上下文，不污染游戏正在用的 shim 全局规则表） |
+| `glyph-adapter.js`（位图字形与度量） | 位图字形光栅与图集 cell 基础能力（`src/text/glyphs.js:518` `cellFor` 光栅语义、`:645` `lineQuads` 的 quad 输出结构参考）、canvas `measureText` 度量上下文（`src/text/measure.js:652-677` 所在 ctx 与度量项） | 运行期字体指纹抽样校验（受控少量 `measureText`）与字形图集光栅补充；`TextSlot` 正常 L1 只查 `fontKeyId` 字级缓存 | 禁止在 L1 文本更新中调 `prefixAdvancesOf`（`measure.js:652` 逐前缀 `slice`+`measureText`）或 `metaOf`（`text-batch.js:74`）；禁止绕过 `fontGeneration`/`metricsRev` 代次键复用旧字体图集 cell |
+| `gl-primitive-adapter.js`（GL 原语与像素语义） | 圆角/椭圆解析覆盖率与 AA 规则（`src/gl/renderer.js:17`）、混合状态语义（`:2298-2307` 的 `blendFuncSeparate`/`blendFunc` 分支语义与 `directPresent` 预乘处理经验）、`u_uvClamp` 边框盒 UV clamp 参数语义（`:2418`）、`nativeControlVisualFor` 原生控件视觉纯函数（`src/page/range.js:724`，供原生 input 子槽复用） | 运行期 `runtime/` 渲染器初始化 shader 或取共享原语函数时由 `src/` 注入 | 不调用 `renderer.draw(item, ...)` 的按 item uniform draw 主入口做矢量批 A（那是逐 item draw 来源）；不直接复用基线 `runCache`/`buildRun`/`clearRuns`；不改动与游戏 Three 共享的默认 VAO 或低纹理单元约定（独立 VAO 隔离参考 `renderer.js:2336-2340`） |
+| `dom-node-adapter.js`（`UINode` 原型与结构底座） | `UINode` 类与原型 getter（`compat/src/ui/tree.js:3983`）、`ClassList`（`:867`）、`document.createElement` 特殊分支参考（`compat/src/dom/shim.js:794-799`）、`TREE_MUTATION_SUSPEND` 计数机制（`tree.js:55,92`）、`syncPseudoElements`（`:2667`）、`layoutVersion`（`:3406`）、img 加载/读回辅助（`:3873,4033-4035`） | `bridge/` 通过注入的该 adapter 懒实例化 `UINode`、读取/维护 `_children`/`parentElement`/`_computed` 等内部字段与伪元素同步 | 禁止调 `innerHTML` setter 做批量实例化（`tree.js:4461`）；禁止在桥热路径调 `invalidateComputed()` 全子树递归清缓存（`:5078`）；禁止依赖 `innerHTML` getter（`:4460` 返回 `textContent`）做读回校验；不得直接改基线全局 `LAYOUT_CLASSES` 集合（`:2290`）影响同页 L3 或其他引擎实例——桥内自建精确脏表 |
+
+### 5.2 五条横切 adapter 原则
+
+1. **接口窄化与可替换**：每个 adapter 只暴露 5–15 个明确方法，返回纯数据/数值缓冲/函数句柄，不向 `runtime/` 泄漏 typora 可变的全局缓存 Map 或内部 observer 实例引用。需要跨模块共享的对象（如 `UINode` 实例）按契约借用而非拥有，所有权注释写清。
+2. **单一真值不双写**：`_computed`、规则版本、字体 `metricsRev` 等概念若在桥与基线之间共存，必须有**单一同步源与代次戳**（例如桥以 `metricsRev` + 自建 `ruleEpoch` 做键，不把自改 `_computed` 写回基线节点后指望基线不清理它）。基线 `resolveComputedStyle` 在 `tree.js:3783` 会覆写 `node._computed`——因此 audit 桥给 IR 模板缓存的冻结 `_computed` 若挂在 `UINode` 上，L3 接管该子树时必须显式失效/切换为该子树自有级联结果，不能混用模板共享引用（细则 `05`）。
+3. **打包新鲜度与 sha256 核验**：如 adapter 需把基线 `compat/src/...` 源码经 esbuild 打成独立模块供浏览器/wx 装载，**每次构建都从锁定的 `typora-wt-audit` 源码现打**，记录输出 bundle 的 sha256，并在测试页加载前校验字符串特征（防 `template-gate.mjs` 式只打 runtime 不打 compat 的陈旧 bundle 假绿陷阱，`docs/ARCHITECTURE-AND-VISION.md:149`【代码实证（账本教训）】）。禁止直接读 `typora-wt-audit/out/` 下上次遗留的构建产物当作当前源码产物。
+4. **不改基线源码与产物**：adapter 绝不写 `typora-wt-audit/` 内任何文件；不在基线 `layout-kernel/` 跑 `cargo build` 覆盖入库 wasm（改 Rust 才重建 wasm 的规则属于 typora 仓内部开发纪律；audit 锁定的是基线已提交且 sha256 已登记的 `layout_kernel.wasm`）。如确需为探针生成临时 bundle，输出目录必须是 `audit/out/` 下带哈希子目录。
+5. **显式失败优于静默降级**：adapter 在初始化时发现基线路径无 `kernel_step` 导出（如误指到未启用 v2 ABI 的旧 wasm）、`wasm.sha256` 与 `typora-baseline.json` 不符、或缺少必需原型方法时，**抛出带明确诊断的错误**；只有在明确的容错回退契约中（如 WebGL1 实例化不可用）才按预先设计好的后端降级路径切换，并记录降级标志到遥测，绝不静默退回一个性能差 10 倍还假装 IR 成功的路径。
+
+## 6. 关键不变量清单（INV-01 ～ INV-20）
+
+以下不变量贯穿全部模块，是代码评审、单测与里程碑门必须反复核对的红线：
+
+| 编号 | 不变量陈述 | 违反时的直接后果 | 核验方式（单测 / 工具 / 门） |
+|---|---|---|---|
+| INV-01 | `games/` 下所有 tracked 文件与 submodule 指针零改动；`audit/` 之外的外部基线（`typora-wt-audit`、根 `typora/`、根 `docs/`、`.team/` 业务文件）零写入 | 破坏「不改游戏源码」与只读基线承诺；污染对照组 | 每次门与提交前 `git -C games/<id> status --porcelain` 为空、主根 `git submodule status` 对应 gitlink 无变动、`typora-wt-audit` `git status --porcelain` 为空 |
+| INV-02 | IR 文件是纯数据二进制：不含 JS 可执行代码串、不使用 `eval`/`Function`，解码器只构造 typed array/DataView 视图 | 微信 JSVM 审核/运行失败；引入代码注入面 | IR 编码器单测扫描 payload 结构 + 运行 bundle 静态禁 `eval(`/`new Function` 正则门（允许误报白名单严格审查） |
+| INV-03 | IR 装载前必验 `version`、`schemaHash`、`engineHash`（绑定 `wasm.sha256 = 28cc01e7…c526` 与 LK2 schema_rev=2）、字体指纹/`metricsRev` 基准与 DPR 策略字段；任一不匹配**拒载**该 IR 并走安全回退 | 用旧内核/旧字体度量/旧偏移解释新二进制 → 静默错排或越界读 | `test/` 构造篡改任一 header 字段的二进制，断言 loader 全部拒绝且不抛未捕获异常、不产出半初始化实例 |
+| INV-04 | 实例槽位身份由 `(instanceId, generation)` 唯一确定；回收槽重用时递增 `generation`；SoA 槽位地址固定不随绘制顺序搬移 | 延迟回调/旧引用打到复用槽造成 ABA 串数据；重排时指针失效 | 槽位池单测覆盖回收复用与旧 generation 句柄拒绝；静态断言 VB 槽偏移仅由 `instanceId` 计算 |
+| INV-05 | 绘制顺序严格等价 CSS 发射序：服从非定位/定位两桶与树序规则（`src/page/scene.js:4405-4407`）、负 z `_textPassOnly` 补画序（`scene.js:4064-4067`）、`nativeControl` 紧随序；不跨屏障（不同 `clipSetId` 上下文需切换 stencil 处、pass 岛边界、`opacity` 组边界、`backdrop` 前后）重排合批 | 出现「文字透到卡片上」「半透明叠错序」类渲染 bug（基线曾真实发生，`scene.js:4402-4404`） | 内部两臂停稳像素 `delta>4=0`/`maxDelta≤2` + 对 Chrome `paint`/`blob` 门；合成 `batchKey` 排序单测覆盖负 z/nativeControl/屏障交错 |
+| INV-06 | 每个进入映射表的 CSS 属性在 `02` 映射表中有唯一确定的字段偏移与脏级（`LAYOUT`/`GEOM`/`FIELD`）；映射表未收录的属性/选择器特性一律保守按未建模处理（触发局部 L2/L3 检查），不得静默忽略 | 改了属性画面没刷新（脏漏报）或脏级偏低引发错盒 | `test/` 对 `STYLE_FIELD_KEYS` 90 键与样式表属性全集做映射完备性扫描；随机属性变更 fuzz 与旧管线停稳盒/像素对拍 |
+| INV-07 | 脏队列消费复杂度 **O(变更槽数 + 实际扇出条目数)**；严禁每帧全树遍历找脏、严禁每帧拼全树字符串签名或调 `innerHTML` getter 读回比对 | 大 DOM 下回退探测本身吃掉 M1/M2 帧预算；`innerHTML` 返回 `textContent` 造成误判（`tree.js:4460`） | 构造 1 万槽树只改 1 槽，统计脏探测访问槽数 ≤ O(1) 常数上界（遥测计数断言）；源码扫描禁在帧循环调 `innerHTML` |
+| INV-08 | 同一槽同一字段同帧多次写只应用最终值一次，但 `img.src` 真实加载、`focus`/`blur` 事件与跨几何读（`offsetWidth` 等）前的同步状态**绝不合并丢失或跨越重排** | 动画重启动画丢失（主游戏 9 处 `void offsetWidth`）、图片事件时序错、`focus` 状态错 | 单测模拟「写 A → 读 offsetWidth → 写 B」与「写 A → focus() → 写 B」，断言桥在两个边界各 flush 一次且事件顺序与 Chrome 一致（M1/M2 浏览器双跑复核） |
+| INV-09 | 定宽封闭（`intrinsicWidthIsolation`）数值 HUD 槽的 L1 更新：`kernel_step` 调用次数 = 0、canvas `measureText` 调用次数 = 0、单槽 JS ≤ 0.05ms（M1 硬门） | 无法兑现 HUD 高频更新零布局零测量承诺 | 包装计数 `kernel_step` 与 canvas `measureText` 上下文方法 + 高精度计时单槽循环测量；M1 报告附原始样本分布（非只报均值掩盖尖刺） |
+| INV-10 | `FIELD` 与纯绘制 `GEOM`（`opacity`、`zIndex` 顺序、transform、颜色、圆角视觉参数）绝不进入 L2 的 `UpsertStyle` 发往内核布局表；只有映射为内核 `LAYOUT` 的样式字段才编码进 LK2 `LAYOUT` 样式记录 | 对照 `style.rs:305-306` `changed_mask=0` 与 `v2.rs:1963-1965` 白写 style_idx/Undo 的空转税 | L2 编码器单测：仅改 `opacity`/`zIndex` 时编码输出 0 个 `OP_UPSERT_STYLE`（且只产生实例字段更新，连 Delta 都不必发内核） |
+| INV-11 | **LK2 协议合法性**：`NodeId` 满足 `id > high_water`、同帧升序且父先子后（`v2.rs:1770`）；样式/文本**先 Upsert 注册后引用**且 `style_id != 0`/`text_id != 0`（`v2.rs:1955,2079,2092`）；已存在 ID 绝不 Upsert 不同内容（`:2082,2101`）；`Upsert` 变更分配新 ID 并在会话表容量阈值到达前用隔离 Full 压缩 | 触发 `STATUS_PROTOCOL_ERROR`(2) 或 `STATUS_RESYNC`(1)，会话 `awaiting_full` 卡死或样式表无界膨胀 | L2 编码器属性测试 + 随机操作序列对拍 `kernel_step` 返回 `status===0`；长时间运行后断言会话注册条目数 ≤ 阈值上限 |
+| INV-12 | **`tree_key` 与 `SESSIONS` 隔离**：所有会话使用固定有界 `tree_key` 池（无动态无限生成新 key）；IR L2 会话（`audit-ir-*`）与 L3 旧管线会话（`audit-legacy-*`）**永不共用 `tree_key`**；同一 `tree_key` 同一时刻只有一个写入者 | Rust `SESSIONS` HashMap 无淘汰（`v2.rs:194,2264-2307`）导致内存无限泄漏；两管线 NodeId/`high_water` 互踩引发协议错误 | 单测循环挂载/卸载 1,000 次组件，断言活跃 `tree_key` 数 ≤ 池容量；源码审查 L2/L3 key 前缀常量分离 |
+| INV-13 | **wasm 内存安全**：每次 `kernel_step` 使用独立新 `alloc` 缓冲并在调用前完成拷贝（`lib.rs:43` `Vec::from_raw_parts` 接管释放）；`result_ptr` 输出在下一次 `kernel_step` 前完成解码或拷贝 | 重复传同一指针导致 double free / wasm 内存崩溃；持有被覆盖输出视图读到串帧数据 | adapter 封装强制内部 `alloc`（不向外暴露可缓存的输入裸指针复用 API）；多帧连续调用压力单测（`node --test` 纯 wasm 即可跑！无需浏览器） |
+| INV-14 | **文本度量同源与代次一致**：L1 文本布局 advance 与绘制 quad 笔位来自同一 advance/kerning 数据源；所有字宽/kerning/字形 cell/G0 缓存均绑 `fontGeneration`/`metricsRev`；指纹不命中时按字级 `(fontKeyId, codePoint)` 测量，禁逐前缀 `slice` | 布局宽与绘制宽不一致导致文字拉伸或重叠（对照 `glyphs.js:669,735`）；字体晚到后新旧字宽混用 | 单测模拟 `fontGeneration` 递增后旧缓存全部不可命中；对拍布局总 advance 与 `lineQuads` 同源 x 序列偏差 ≤0.5px 门 |
+| INV-15 | **`clipSetId` 内容等价性**：`clipSetId` 为裁剪形状链规范化后的数值 intern ID；`clipSetIdA === clipSetIdB` 当且仅当两条链的矩形/圆角/变换数值序列等价（含边框半径各分量），intern 过程无哈希碰撞混桶（同桶做精确数值复核） | 把数值引用比较换成错误 intern 会造成 A 元素被 B 元素的裁剪框错误裁切 | intern 表单测覆盖同内容不同数组引用必同 ID、差 0.01px 圆角/半径必不同 ID（或精确 ID 区分规则明确）；绝不退回 `lastClips === clips` 数组引用判断 |
+| INV-16 | **pass 岛闭合与合成语义**：三个 pass 岛外不创建通用段缓存纹理；岛 ① 内 FBO 内像素存储与合成混合模式严格匹配预乘约定（无 `srcA²`）、组内闭合才合成；岛 ② 严格按 `bgEpoch` 与元素边框盒 `u_uvClamp` 采样且不跨 backdrop 前后合批；离屏目标均带有效 `DEPTH_STENCIL` attachment | 半透明组 alpha 通道按 `srcA²` 偏低、背景场景透出过多（RGB 为单次 `srcA` 预乘，不是 RGB 重复乘方、也不是颜色变深）、backdrop 采样旧背景或串邻框颜色、stencil 裁剪静默失效（基线 `page-baseline.json:11` 教训） | 岛级像素单测场景（半透明多层叠加、相邻两 backdrop、圆角裁剪 backdrop）对 Chrome 全过 `paint`/`blob`/`inkMass`/≤0.5px 盒门 |
+| INV-17 | **`UINode` 身份与类型真实性**：经桥查询得到的元素节点均为 `UINode.prototype` 实例（`instanceof UINode === true`），同一实例槽懒实例化返回同一对象引用；`_listeners`、`ClassList`、`dataset`（含 `deleteProperty` 陷阱修正）与 `style` 读写接口完整；`canvas`/`img` 特殊初始化不缺失 | 游戏 `instanceof` 判断失败、闭包监听丢失、`getComputedStyle` 静默读 `root`（`shim.js:501`）或 `delete dataset.x` 失效 | `test/` 桥工厂单测断言原型/身份缓存/`delete dataset` 后属性真消失（纯 Node 即可测 Proxy 与字段！）；M2 与 Chrome P0 行为对拍 100% |
+| INV-18 | **Compiler 与工具零进运行包、无外部源码越界写**：运行包依赖图不含 `compiler/`、`tools/` 与开发期 Node 模块；运行包无 `warm-manifest` 网络请求；产物只写 `out/`/`verify-output/`/`.cache/` | 包体膨胀、微信 JSVM 报错（`FS permission denied` / `eval` 禁用）、污染外部只读目录 | 构建后静态扫描工具断言运行包 import 图不含 `compiler/`/`tools/`、源码字符串无 `warm-manifest`；包体字节检查 fail 级 |
+| INV-19 | **回退与熔断确定性**：L3 切换同一子树同帧只切换一次并按 z-order 与 IR 批合成；同一组件 1 秒内 L3 回退 **>5 次**立即钉在 L3 至离屏，熔断期内不尝试 L1/L2 回迁；离屏后重置熔断 | 频繁抖动在 L1/L3 间乒乓导致比纯 L3 更慢且画面闪烁 | 状态机单测（纯 Node 注入虚拟时钟）精确测试 1 秒内第 5 次不熔断、第 6 次熔断、熔断后触发 L1 条件仍保持 L3、模拟离屏后解除熔断 |
+| INV-20 | **双口径与证据诚实**：任何性能报告同时含峰值 `frameMs` 与点击→完整上屏总墙钟、实际 renderScale/DPR 回读、`windowValid` 原始字段、`tierCounts`（证明跑在 L1/L2 而非偷跑 L3）、GL 包装计数（标明剔除 Three 方式）；golden 全部溯源原版 Chrome | 用分片单帧假峰值或偷跑 L3 混出「达标」、用非 Chrome 参考图自证 | `06` 报告 schema 校验脚本检查必填字段齐全，缺任一必填字段或 `windowValid=false` 直接判非正式结果 |
+
+## 7. 待 M0 / M1 实证的不确定点汇总（不在总览阶段承诺结果）
+
+为保证诚实分层，以下架构假设虽已给出实现路径与代码依据，但在浏览器实测前均为【未证实待验】，由对应里程碑裁决：
+
+1. **M0a Top-50 源码模板 ID 覆盖率能否 ≥60%**：取决于 4 款游戏靶子页真实动态构建节点的创建点分布；若 <50% 按 ADR-005 收缩到轻量路线，架构中的保留态 SoA 实例合批与属性脏收敛仍保留，但完整组件模板闭包投入停止。
+2. **M1 冷挂载峰值 `frameMs ≤20ms` 与 L2 LK2 直写实际收益**：现有基线 `wasmMs` 中位已达 5.2/2.7/4.45/1.35ms（`00` §5.1），但 `wasmMs` 含每次 `alloc`+拷贝（`src/layout/wasm-kernel.js:4932-4933`），而 LKO2 输出是否每帧输出全量盒快照及其 `decodeMs`/`materializeMs` 在 L2 直读 SoA 后能压到多小，需 M1 实测；若 ABI 拷贝/LKO2 解码成主瓶颈，按 ADR-002 可推翻条件评估上游 borrowed/增量输出接口提案。
+3. **L1 定宽数值 HUD 单槽 JS ≤0.05ms（50µs）**：要求单次槽更新（含字级 advance 查表、glyph run 参数写入与 VB 局部标记）稳定在 50µs 以内；V8 首次执行优化编译与 GC 尖刺可能拉高 p95/max，M1 门统计口径（中位/p95/max 如何报告）按 `06` 统一执行，目标不得靠删测量样本洗绿。
+4. **跨 item 字形批 B 的图集颜色与 `u_tint` 关系**：`cellFor` 键含 `fill`（`src/text/glyphs.js:525`【代码实证】），M1 必须先探明图集像素是预烘色 RGBA 还是 alpha 掩码，再确定白位图 tint 与预烘色直通的分流方式，避免彩色文字相乘变黑。
+5. **矢量批 A ≤13 `vec4` attribute 与渐变参数纹理精度**：在覆盖四边圆角独立值、多色渐变索引、transform、裁剪集、阴影参数时是否真能在 ≤13 `vec4` 内装下而不丢精度，需 `03` 字段打包表与 M1 shader 编译验证。
+6. **懒实例化 `_computed` 冻结共享与基线 `resolveComputedStyle` 覆写的共存边界**：基线 L3/旧级联路径会在 `tree.js:3783` 写 `node._computed = computed`、在 `:5073-5078` 递归置 null；桥接钩子的失效纪元与 L3 接管切换是否完全无遗漏，须 M1 钩子单测 + M2 真游戏 P0 100% 双跑对 Chrome 验证（ADR-011）。
+7. **M2 冷卡组双口径（峰值 ≤20–25ms、总墙钟 ≤40–50ms）**：需在 `#254` 之后的新基线重测账本（M0b）出来后再校准相对提升倍率预期；`#254` 对 backdrop 元素级模糊链的性能影响可能使冷卡组基线偏离 97.5ms，M0b 重测结果才是最终对照分母（H6 双口径同时报告）。
+8. **微信小游戏平台的 WebGL2 可用面、`TEXTURE_2D_ARRAY`、无 `TextEncoder`、字体度量与真机 DPR**：详见 [`07-WEIXIN-PLATFORM-CONSTRAINTS.md`](07-WEIXIN-PLATFORM-CONSTRAINTS.md)；在未完成模拟器与用户真机亲验前，任何文档不得外推真机流畅（H5）。

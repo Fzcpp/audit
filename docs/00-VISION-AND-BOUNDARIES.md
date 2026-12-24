@@ -1,0 +1,208 @@
+# 00 · 愿景与不可让渡边界（项目宪章）
+
+> 本文是 audit 项目的愿景、与 typora 的关系、不可让渡硬边界、性能基准账本与统一硬门数字的顶层事实源。架构总览见 [`01-ARCHITECTURE-OVERVIEW.md`](01-ARCHITECTURE-OVERVIEW.md)，拍板理由与被否方案见 [`DECISIONS.md`](DECISIONS.md)，门禁执行细则见 [`06-QUALITY-GATES-AND-MILESTONES.md`](06-QUALITY-GATES-AND-MILESTONES.md)。专题文档不得另立与本文件冲突的数字或边界；确需修订硬门时必须先改本文件、同步核对 [`06-QUALITY-GATES-AND-MILESTONES.md`](06-QUALITY-GATES-AND-MILESTONES.md) 并在 [`DECISIONS.md`](DECISIONS.md) 记录推翻依据。
+
+## 0. 引用基线与证据分层约定
+
+- **typora 锁定基线**：commit `c8b2f0486828f30492b4a9345bcd1f486a4a868e`（短 sha `c8b2f04`，对应 typora `origin/main` PR #284 合入后状态）。本系列文档中所有以 `src/`、`compat/`、`layout-kernel/`、`tools/`、`perf-cases/`、`conformance/` 开头的 `路径:行号` 均相对 typora 仓根，且已在只读工作树 `D:/Projects2027/lowpoly-game/typora-wt-audit`（HEAD = `c8b2f04`）逐行打开核对。基线入库内核 `layout-kernel/dist/layout_kernel.wasm` 为 733,959 字节，SHA-256 = `28cc01e7387ea27a22fe581b456ca1b26e40621e09df467405ce40ef5841c526`【代码实证】。
+- **游戏代码引用**：写作 `games/<id>/...:行号`，只读核对于主检出当前 submodule 提交（`clash-royale` `e75e363`、`boxhead` `069f3d2`、`brick-breaker` `9ca408f`、`sheep-sheep` `df3e7e0`）【代码实证】；M0a/M2 运行前须回读实际 `git rev-parse HEAD` 并在报告中记录。
+- **报告类引用**：`.team/work/...`、`docs/ARCHITECTURE-AND-VISION.md`、`HANDOVER-2026-12-24/...` 均指 `lowpoly-game` 根仓只读参考材料，只作离线证据引用，绝不作为 audit 运行期依赖、不打进运行包、不随 `Fzcpp/audit` 外发内部未公开材料。
+- **判定集计数口径**：基线 `c8b2f04` 的 `conformance/cases.json` 实测 `cases.length = 208`、`next = 221`（最大编号 220）【代码实证】；线上 Pages 与 `switch-lab` 看板仍停在用户上次点名发布的 `T_rel = 03776d2`（199 例），属有意未同步（根仓 `docs/ARCHITECTURE-AND-VISION.md:292`、HANDOVER `05` §3）。根仓 `AGENTS.md` 的 `136/136` 与子仓 `typora/docs/` 文首残留的 `136/192/198` 均为过期数字，禁止再当现行口径抄写；历史防回潮叙述中引用历史实测计数（如某 PR 当时 192/192）时必须写明当时 commit，不得冒充当前门分母。
+
+证据标签统一只有三类，所有关键论断必须归入其一：
+
+| 标签 | 含义 | 使用约束 |
+|---|---|---|
+| 【代码实证】 | 在锁定基线/游戏源码/清单中逐行核实的事实，或正式报告原文给出且已从原始 JSON 复算一致的读数 | 注明文件:行号或报告路径；若仅证明静态机制而未跑浏览器，附注「未做浏览器动态复现」 |
+| 【估算/推断】 | 由实测占比、采样折算或结构模型推算的覆盖估算、预期收益、成本上限 | 必须写清推算依据与不确定来源，严禁当作已测成绩汇报 |
+| 【未证实待验】 | 尚未在干净持锁浏览器窗、微信模拟器或真机上验证的机制行为与目标可达性 | 必须指明验证里程碑（M0a/M0b/M1/M2/M3）与验证入口 |
+
+## 1. 愿景与定位
+
+audit 是面向低多边形游戏厅 **9 款 Web 游戏**的下一代适配引擎：`boxhead`、`metro-dash`、`fruit-ninja`、`brick-breaker`、`crossy-road`、`clash-royale`、`flippy-knife`、`sheep-sheep`、`random-dice`（`switch-lab` 是第 10 个仓库的判定集看板工具页，不计入 9 款游戏，但它自身接入边界同样不可越界）。引擎由三要素组成：
+
+1. **离线组件 UI 预编译 IR**：在开发期/打包前由 Compiler/Harvester 分析游戏 DOM/CSS/模板创建点，生成纯数据二进制 IR；编译器、选择器分析器与开发期依赖**零进运行包**。运行期只装载只读 IR 数据并填充实例槽位。
+2. **保留态实例批渲染**：界面节点以 SoA 实例槽常驻内存，配固定实例槽 VB 与顺序 IB 表达绘制序；变更只通过 `LAYOUT` / `GEOM` / `FIELD` 三通道脏队列打补丁到受影响槽位，渲染按参数化矢量批 A、跨 item 纹理/字形批 B、`clipSetId` 硬件裁剪与三个离屏 pass 岛合并提交 GL。
+3. **DOM 兼容桥 + 三级回退**：不改游戏源码，游戏继续写 `innerHTML`、`createElement`、`classList`、`dataset`、`style`、`addEventListener`；桥按需提供**懒实例化的真 `UINode`**（保持身份、`instanceof`、闭包监听与 `dataset`），未命中 IR 覆盖或超预算的局部按 L1 → L2 → L3 状态机回退并带熔断。
+
+等价基准只有一个是终极裁判：**原版 Chrome 运行同一份游戏源码、执行同一交互流程的真实结果**（几何、像素、DOM 行为、事件与回读）【硬边界】。typora 兼容层（shim）的现有行为只是参考实现与可复用底座，不是等价 Oracle（见 [`DECISIONS.md`](DECISIONS.md) ADR-011）。
+
+### 1.1 为什么现有 typora 打补丁路线触顶
+
+typora 现架构是「即时 DOM shim → 每轮级联与请求准备 → wasm 布局 → 每帧 `collect` 重建绘制项 → 按引用 `runCache` 离屏段缓存合成」。截至 `c8b2f04`，主线默认开启优化收敛为 **B5c + FSM-1 + SCROLL-PAINT-1**（均经 `windowValid=true` A/B 验证；RSCALE-1 固定默认 2x/220 万像素预算），而大量后续补丁路线被正式干净窗 A/B 证伪（详见 §6 与 [`08-BASELINE-DIVERGENCES.md`](08-BASELINE-DIVERGENCES.md)）。触顶不是某个函数写得不够快，而是四个结构性天花板：
+
+| 天花板 | 互斥账本位置（§5.1） | 代码级根因【代码实证】 | 已证伪的补丁路线【代码实证（报告实测）】 |
+|---|---|---|---|
+| CSS 级联与请求准备 `prepMs` 税 | `Lp = layoutMs - kernelMs` 冷卡组 47.9ms / 稳卡组 39.65ms（`Lp` 含 `prepMs` 与 scope/apply 壳层） | `layoutStyleOf` → `baseLayoutStyleOf` → `resolveComputedStyle`（`compat/src/ui/tree.js:2835-2837,2906-2907,3604`）每次全量重建 `{ ...INITIAL_STYLE }` 并匹配规则，末尾才比值复用引用（`:3774-3783`）；`innerHTML` 重建产生新节点/新对象使按引用 WeakMap 必 miss；`metaOf` 在 WeakMap miss 后先跑 `prepareStyle`/`computeSig`/`styleCompactKeyOf` 再拼 `contentKey` 查内容缓存（`src/layout/text-batch.js:74-110`，先算后查在 `:80-94`）；FSM-1 命中前仍 `JSON.stringify` 19 元数组（`src/text/font-signature.js:754-779`） | CCC v3 冷命中率仅 15.33%/16.99%、冷切回退 +11.22%；CSM-1 冷卡组 `prepMs` 省 7.8ms 但 `collectMs` 暴涨 14.6ms；P-ENTRY 短键优化 `prepMs` 42.6→43.0ms 零收益（`csm1-ab-report-e164cb3.md`、`pentry-ab-report-7bee893.md`） |
+| 逐帧 `collect` 重建绘制项 | `C = collectMs` 16.4 / 7.4 / 12.65 / 3.85 ms | `boot.js` 每帧调用 `scene.paint`（`src/page/boot.js:2015`），内部按脏源收集 item 并做 `cssStyleOf`、单位换算、字形计划与样式规范化（`.team/work/perf/prep-collect-profile-690371c.md` §2：冷 `cssStyleOf` 桶占 19.7%，`resolveViewportUnits` 14.9%）；每次新建 item 对象又反过来破坏段缓存引用命中 | R-COL-1 仅透传父样式与局部削减 `collectMs` 16.3→16.1ms 无正收益（PR #232 关闭）；#279 偏移缓存在 touch 轨迹 `collectMs` 比升至 1.13（3.03→3.50ms，js 轨迹为 1.03，3.19→3.26ms，见 `ab-scroll-offset-cache.md:30-31,176-180`） |
+| FBO 段缓存整段重光栅与失效耦合 | `D = paintMs - collectMs` 22.8 / 11.0 / 8.95 / 4.8 ms | `runCache` 以 `segment.items[0]` 为键并逐项 `it === segment.items[index]` 引用比对（`src/page/scene.js:4514-4519`），全量重收必换引用即整段 miss；`drawItem` 每项先 `renderer.setClip(item.clipChain)`（`scene.js:4083`），而 `setClip` B5c 快路径要求 `lastClips === clips` 同引用（`src/gl/renderer.js:4468`），url/纹理背景每次新建 `setClip` 数组（`src/gl/renderer.js:4614-4618`）；boxShadow margin 正则抓 `rgba` 全部数字（`src/page/scene.js:4134-4136`）把 `deck-head`（内容 354×168）撑到 390×844=329,160px（1.31MB）离屏纹理，单次 build 冷 36.78ms 且冷切画两遍（`.team/work/perf/draw-buildrun-collect-profile-d360c19.md:12,35,52`，其中 `drawItems` 占 `buildRun` 99.5%） | B5a 段身份稳定签名四块全负（`b5a-ab-report-e164cb3.md`）；R-IMG-1 局部失效净收益在噪声内；#279 滚动偏移 FBO 缓存在 js 粗跳轨迹层构建约 196 vs 102、`drawMs` 慢 21%，裁决默认 OFF（`ab-scroll-offset-cache.md`） |
+| 内核外固定税与同步 DOM 重建 | `K` 中纯 `wasmMs` 5.2 / 2.7 / 4.45 / 1.35 ms；帧外 `syncMs` 10.9 / 9.3 / 6.0 / 5.7 ms | `wasmMs` 计时窗含 `api.alloc` 与 JS→wasm `set` 拷贝（`src/layout/wasm-kernel.js:4931-4940`），且 Rust `kernel_step` 用 `Vec::from_raw_parts` 接管释放输入（`layout-kernel/src/lib.rs:43`）；绘制专用字段 `opacity`/`visibility`/`zIndex` 也进 LK2 字段表与 `UpsertStyle`（`wasm-kernel.js:48`、`layout-kernel/src/v2.rs:1958-1965`）；`openDeck()` 一次调用连续执行两次 `renderDeck()`（`games/clash-royale/src/main.ts:242-245` 与 `:229-230`） | HFLUSH-1 把 hover flush 推迟到 rAF，`layoutMs`/`prepMs` 总量不动、峰值配对比 1.00（`hflush1-ab-report-eb90fb9.md`）；B4 骨架克隆走 `UINode` setter 加速比 0.82–1.0×，实测否决关闭（`docs/ARCHITECTURE-AND-VISION.md:91`） |
+
+结论【估算/推断，依据上表互斥账本】：峰值帧里纯 wasm 求解只占 5.2ms（冷卡组），真正的主池是 `Lp`（47.9ms，其中 `prepMs` 中位 42.6ms，见 `phase1-ab-analysis.json` `peakTrace.prepMs`）与 `C + D`（39.2ms）以及帧外 `syncMs`（10.9ms）。audit 的结构路线是：**离线把可静态证明的样式/级联/伪元素/绘制参数编译成 IR 字段与槽位映射，消灭运行期逐节点级联与 `metaOf` 拼键；以保留态实例存储消灭逐帧 `collect` 新建 item；以参数化矢量实例批消灭通用 FBO 段缓存整段重光栅；以 DOM 桥保身份 reconcile 与懒实例化削减 `syncMs` 而不改变游戏源码**。
+
+## 2. 与 typora 的关系：锁定基线复用底座，不 fork 死代码
+
+### 2.1 复用什么、不复用什么
+
+audit 不是 typora 的 git 分支，也不把 typora 源码复制进本仓维护第二份分叉。audit 通过 `audit/typora-baseline.json` 锁定唯一基线 commit `c8b2f04` 与 `wasm.sha256`，通过环境变量 `AUDIT_TYPORA_ROOT` 与路径解析契约（见 [`../README.md`](../README.md)）定位只读底座，并仅在 adapter 层调用其经过验证的底层能力。
+
+| 类别 | 复用方式 | 基线锚点（基线 c8b2f04）【代码实证】 | 约束 |
+|---|---|---|---|
+| Rust 布局内核与 LK2/LKO2 ABI | 直接加载锁定基线 `layout-kernel/dist/layout_kernel.wasm`（733,959 B，sha256 锁定），L2/L3 经 LK2 `kernel_step` 调用 | `layout-kernel/src/lib.rs:32-53`（`alloc`/`kernel_step`/`result_ptr`）、`layout-kernel/src/v2.rs:12-25`（LK2/LKO2 线格式）、`src/layout/wasm-kernel.js:3558-3568`（写头参考） | 不自行改 Rust 产出哈希不同的 wasm；不绕过 `schema_rev=2`/`font_metrics_id` 校验；`tree_key` 池隔离（ADR-010） |
+| CSS 选择器与规则结构 | **离线** Compiler 复用基线选择器解析/匹配语义做静态闭包与依赖分析；运行期只对未建模子树（L3）或经桥接的增量失效使用底座选择器 | `compat/src/ui/tree.js:3604-3622`（`resolveComputedStyle` 候选与匹配语义）、`candidateRulesForNode` 入口 `:3615` | L1 热路径禁止每槽调 `resolveComputedStyle`；运行期不重跑 `styleCompactKeyOf` 长串键 |
+| 字形位图光栅与图集 | 复用位图字形光栅与图集装载底座，文字槽绑定离线预注册 `fontKeyId` 与布局/绘制同源笔位 | `src/text/glyphs.js:518`（`cellFor`）、`src/text/measure.js:652-665`（canvas `measureText` 度量源） | 字形仅保留位图路径（glyph SDF 已删除，不恢复）；不沿用逐前缀 `slice` 测量；图集缓存键必须含字体代次 |
+| WebGL2 GL 原语与圆角/合成着色器语义 | 经 `RenderPrimitiveAdapter` 复用圆角 AA 覆盖、混合与 stencil 状态约定、纹理创建上传与 backdrop 模糊采样边界规则 | `src/gl/renderer.js:17`（圆角/阴影覆盖注释）、`:2418`（`u_uvClamp`）、`:4456`（`setClip` stencil 语义）、`src/page/scene.js:281-299`（`bitmapForCanvas` 上传与 `directShared` 语义） | 不直接调用 `scene.paint` 的逐 item `drawItem` 主循环做 IR 主路径；batch 状态由 audit 自己管理，不与 Three VAO 混用（基线独立 VAO 经验见 `renderer.js:2336-2340`） |
+
+**明确不作为主路径继承的 typora 机制**：逐帧 `collect` 与 item 引用 `runCache`（`src/page/scene.js:4514-4519`）、`styleFor` 的 84 键有损投影（`src/layout/rust-backend.js:70-98`，漏 `wordSpacing`/`fontStretch`）、`metaOf`/`styleCompactKeyOf` 运行期长键拼装（`src/layout/text-batch.js:74-124`、`src/layout/text-registry.js:75`）、`styleSignature` + 非零才跳过的 `UpsertStyle` 空转、加载期 `prewarm`/`warm-manifest`（代码已删）与 Rust warm `TemplateCache`（控制器死接线，见 [`DECISIONS.md`](DECISIONS.md) ADR-012）、已证伪默认 off 实验的设计思路（CCC/CSM-1/B5a/CASC-1 等）。`#279` 的 `__typoraEnableScrollLayerOffsetCache` 在基线代码中仍存在且默认 `false`（`src/page/scene.js:4520`【代码实证】），audit 不继承该路径。
+
+### 2.2 adapter 原则（硬约束）
+
+1. **唯一入口**：运行与编译代码不得跨目录深层 import typora 内部实现文件并散落在各模块里；所有底座调用集中在 `src/adapters/`（目录职责见 [`01-ARCHITECTURE-OVERVIEW.md`](01-ARCHITECTURE-OVERVIEW.md) §4）。`runtime/` 通过构造参数接收 adapter 接口，本身不 import typora 文件，保证 IR 核心可在纯 Node 下做单测。
+2. **底座只读**：运行期与编译期绝不写 `typora-wt-audit` 工作树内任何文件（含 `out/`、`verify-output/`、`layout-kernel/dist/`）。产物、报告、bundle 只能写到 audit 自己的 `out/` 或 `verify-output/`（已 gitignore）。
+3. **新鲜构建与哈希核验**：凡复用 typora compat 源码打包，必须用当前锁定源码现打 esbuild bundle 并在每页记录 SHA-256 与标记字符串。基线已有血泪教训：`template-gate.mjs` 只重打 `typora-runtime.js` 不重打 `typora-compat.js`，而 `boot.js` 优先加载 compat bundle，导致改 `tree.js` 级联却测到旧代码的假绿（根仓 `docs/ARCHITECTURE-AND-VISION.md:149`【代码实证（账本记录）】）。同理，typora 自带 `tools/runtime-layout.mjs` 主布局样式走 Chrome 原生 `getComputedStyle` 而非 `tree.js` 级联（同条账本），不得拿它证明 audit 级联等价。
+4. **基线升级是显式事件**：日常 typora `main` 前进不自动改变 audit 行为。升级基线必须同时更新 `typora-baseline.json` 的 `commit`/`shortCommit`/`wasm` 哈希/判定集计数、更新 `npm test` 对应断言，并在干净窗重跑像素/行为/性能全套门与 [`06-QUALITY-GATES-AND-MILESTONES.md`](06-QUALITY-GATES-AND-MILESTONES.md) 对拍，记 ADR。
+5. **上游改进不阻塞首版**：若后续希望省去每次 `alloc` 拷贝（`kernel_step` 借用输入导出），须作为 typora 上游独立 PR 提案评审；audit M1 默认按现行 ABI 每次 `alloc` 拷贝实现，不把上游合并作为 M1 前置条件【未证实待验（M1 以 alloc 拷贝实测能否过门）】。
+
+## 3. 不可让渡硬边界（优先级高于一切性能数字）
+
+以下任何一条被突破，即便性能数字再漂亮也一律判 FAIL、不得晋级、不得合并：
+
+| 编号 | 硬边界 | 具体要求与核验方式 | 依据 / 反例锚点 |
+|---|---|---|---|
+| H1 | **`games/*` 源码只读** | 禁止修改任何 `games/<id>/` 下的源文件、样式、HTML、`package.json` 或 `lowpoly.json`；M2 的 opt-in 接入只能通过外置构建期编译/适配产物或经用户明确授权的独立子仓 PR（参照 `lowpoly.json` 流程），audit 仓脚本绝不写 `games/`。游戏侧工作循环（如皇战卡组页背后的 Three.js rAF）引擎不得越权强杀；如需游戏侧配合，属 `games/` 边界，必须单独取得用户授权（HANDOVER `02` §3 根 A） | HANDOVER `02` §3 根 A 明确「引擎不能越权杀掉游戏 JS」「截至封档用户尚未授权」 |
+| H2 | **画质不降；DPR 2x / 220 万像素默认策略不因速度妥协** | 禁止下调 `maxRenderScale`（默认 2）与 `maxPixels`（默认 2,200,000）默认值，禁止在测试里用 `dprCap`、`__typoraRenderScaleMax`、`__typoraRenderMaxPixels` 往下压分辨率洗门。默认公式保持 `s = min(2, max(1, dpr))`，仅在像素总量超 220 万时按 `while (s > 1 && w*s*h*s > maxPixels) s *= 0.9` 收缩（`src/page/boot.js:140-156`【代码实证】）。390×844 在 DPR=2 下为 780×1688 = 1,318,080 像素 < 220 万，满 2x 生效；更大视口触顶 220 万预算属基线既有默认行为，必须如实报告实际 renderScale 而非宣称恒定原生 DPR。字形只走位图路径，不恢复字形 SDF。M1 必须 DPR=1 与 DPR=2 双测；headless Chrome 159 下 CDP 改 `deviceScaleFactor` 不自动派发 resize/MQL change（`docs/ARCHITECTURE-AND-VISION.md:150`），测试须显式触发 resize 并回读实际 backing store 尺寸 | `src/page/boot.js:130-156`；`02-性能与质量历史定论防回潮档案.md` §1（RSCALE-1 固定 2x） |
+| H3 | **golden 只来自原版 Chrome** | 所有 golden / reference 图与参考盒表只能由官方 Chrome（typora `tools/golden.mjs`、`tools/reference.mjs` 或 audit 等价的纯 Chrome 采集器）在原始游戏/夹具源码上生成；禁止手改像素、禁止用 typora 或 audit 渲染输出重新生成 golden、禁止从别的测试目录拷来路不明的截图充数。每次报告记录 golden 来源命令与文件 sha256 | `docs/ARCHITECTURE-AND-VISION.md:15`；`HANDOVER-2026-12-24/03:161` |
+| H4 | **像素与几何容差不放宽，内外两套门不混用** | 对 Chrome 原版对拍：`paintMax=0.005`（paint ≤0.5%）、`blobMax=16`、`inkMax=0.5`、`inkMassMax=0.15`（`tools/conformance-typora.mjs:40-44,176-179`【代码实证】）**一律不放宽**；盒容差执行 audit 更严的 **≤0.5px**（注意：基线 typora 现行 conformance 的 `compareBoxes` 用 `tolerance = 3`、判 `delta > tolerance` 为 mismatch，`conformance-typora.mjs:39,77`【代码实证】，audit 不得拿 3px 旧容差冒充自己的 0.5px 门），文本断行序列与节点结构仍零差异。对 Chrome 的 AA 亚像素残差必须如实报告，不藏进均值。内部增强门 `delta>4=0` / `maxDelta≤2` **仅**用于 IR 新路径与旧管线同引擎两臂停稳对拍，不用于对 Chrome 判等 | `tools/conformance-typora.mjs:39-44,61-88,176-183`；统一口径第 4 条 |
+| H5 | **证据分层，严禁冒称高层结论** | 分层权重严格为：纯 Node/mock（最低）< 浏览器内 wx mock（`wx-smoke` 类）< 插件 H5 近似预览 < 微信开发者工具模拟器 < 真机（仅用户或用户授权设备亲验）【铁律】。任何一层不得冒称更高层结论：未做真机实测前，文档、README、PR/汇报一律禁止出现「微信真机流畅」「真机 60fps 已达」等表述；模拟器通过只能写「模拟器层通过，真机待用户亲验」。本机 headless rAF ~50Hz 天花板（native 中位 50fps/p95 20.1ms，`ab-scroll-offset-cache.md:34`）下的 ~49–50fps 是环境上限，不得外推手机真机帧率 | `.team/README.md:95-105`（四层证据与报告格式）；`ab-scroll-offset-cache.md:34`（天花板与外推禁令） |
+| H6 | **双口径诚实：峰值帧与总墙钟同报，严禁混用** | 每次性能报告必须同时给出「峰值帧 `frameMs` 中位（及最坏/p95）」与「点击→完整上屏总墙钟（附 `row.t` 观测峰值时刻作辅助口径）」，并标明 `syncMs`、rAF 对齐/观测间隙是否计入。分片/推迟工作把单帧 `frameMs` 做低不等于界面更快可用；用切片后单帧指标冒充界面即时呈现一律判违规（`docs/ARCHITECTURE-AND-VISION.md:103`）。子计时若为包含/嵌套关系（如 `paintMs` 含 `collectMs`、`kernelMs` 含 `wasmMs`）禁止相加冒充总耗时 | `src/page/boot.js:2041-2045`（`layoutMs`/`paintMs`/`frameMs` 计时边界【代码实证】）；`docs/ARCHITECTURE-AND-VISION.md:103` |
+| H7 | **许可证 PolyForm Noncommercial 1.0.0 与私有限制** | 目标远端固定为私有仓 `Fzcpp/audit`（`https://github.com/Fzcpp/audit.git`，`private`）；`package.json` `license` 固定 `PolyForm-Noncommercial-1.0.0`、`private: true`（与 typora PR #278 `c8d1260` 许可证对齐，基线 `LICENSE` 首行 `# PolyForm Noncommercial License 1.0.0`【代码实证】）。严禁用于商业用途/商业交付；严禁转为公开仓、开启 GitHub Pages、发布公共 npm 包或公开分发 IR/游戏编译产物。字体默认使用系统字体栈，不捆绑来源或许可不明的中文字体/商业字体（ADR-004）。严禁把 `games/*` 内原作 SWF（如 `games/boxhead/Boxhead_2Play.swf`）、`decompiled/` 反编译输出或研究素材复制进 `audit/` 或推上 GitHub。GitHub 凭据只从环境变量 `GITHUB_TOKEN`/`GH_TOKEN` 读取，禁止打印、回显或写入任何文件/日志/提交信息 | `typora-wt-audit/LICENSE:1-3`；根仓 `AGENTS.md`「版权边界」「GitHub 凭证与发布」 |
+| H8 | **根仓 CI / gitlink / `.team` 零触碰边界** | audit 代码在 Tower 模式下仅作为本地集成分支 `tower-base-20261224` 的普通目录文件 `audit/**` 跟踪（git mode `100644`/`100755`，**严禁**变成 `160000` gitlink）。绝不把 `audit/` 合进或推到根仓 `main` / `origin/main`（`Fzcpp/lowpoly-game`）；绝不改根仓 `.gitmodules`、`.gitignore`、`.github/workflows/`、`AGENTS.md`、`docs/`、`scripts/` 或任何 submodule gitlink。根仓 Pages 工作流 `Deploy game hub` 只在 push `main` 或手动 `workflow_dispatch` 触发（`.github/workflows/deploy.yml:3-6`【代码实证】），本机制从结构上保证不触发它。不碰 `.team/chrome.lock` 与 `.team/slots/` 的文件内容（写文档阶段零锁零槽；后续浏览器门严格按 §3.1 纪律申请与改名释放） | 统一口径第 1 条；`.github/workflows/deploy.yml:3-6`；`DECISIONS.md` ADR-001/003 |
+
+### 3.1 Chrome 锁与并发槽边界（为后续执行 agent 预立铁律）
+
+- **本阶段（文档期）**：禁止启动 Chrome、Playwright、任何浏览器或微信模拟器，禁止 `npm install`，禁止跑任何浏览器测试；只允许纯 Node 文件读取与 `npm test`（纯 `node --test`）。
+- **后续允许浏览器门的阶段**：轻量 `npm test`（纯 Node）随时可跑，不需要锁/槽，但不要并发循环跑（`.team/README.md:81-82`）。
+- **确定性浏览器门**（像素、盒、DOM 对拍、conformance 类）：先确认 `<主工作树根>/.team/chrome.lock` 不存在，再在 `.team/slots/` 下创建唯一槽文件，**目录内活跃槽文件总数 ≤2、同一执行者只占 1 个槽**；看到 `chrome.lock` 出现不新启动任务，已在跑的自然结束（`.team/README.md:75-79`）。
+- **正式计时 / 性能 A/B 门**：必须独占持 `<主工作树根>/.team/chrome.lock`，且建锁前严格排空循环等待「活跃非计时槽 = 0 且 `chrome.exe` 进程数 = 0 且 `chrome.lock` 不存在」，写清 `owner/task/start/quiet=1`；持锁期间不启动任何其他确定性重任务、不跑微信模拟器刷新、不并发循环 `npm test`（`.team/README.md:69-73`、`HANDOVER-2026-12-24/03:15-16,55-58`）。
+- **释放方式（Windows 红线）**：严禁 `Remove-Item`（宿主策略拦截报 `PTC_PERMISSION_DENIED`），一律用 `Rename-Item` / Node `fs.renameSync` 改名为 `chrome.lock.released-<时间戳>` 或 `released-<原名>-<时间戳>.lock`，并在 finally 路径核对锁确已释放、无残留 Chrome 进程（`HANDOVER-2026-12-24/06:9-12`、`03:57-58`）。
+
+## 4. 统一目标与里程碑硬门数字
+
+下表所有数字为跨文档统一硬门口径（与 [`06-QUALITY-GATES-AND-MILESTONES.md`](06-QUALITY-GATES-AND-MILESTONES.md) 的 Go/No-Go 表一一对应；详细阈值推导与测试方法在 `06` 展开，本表是数字上限/下限的基准锚）。**所有标为硬门的条目，未达即 No-Go 或触发对应收缩路线，不允许靠放宽画质、放宽像素容差或压低 DPR 过关。**
+
+| 阶段 | 范围与前置条件 | 硬门 / 判定规则（数字精确口径） | 不达标处置 |
+|---|---|---|---|
+| **M0a**（组件 IR 可行性门） | 纯静态/离线扫描 **4 款游戏**：`clash-royale`、`boxhead`、`brick-breaker`、`sheep-sheep`（不启浏览器也可先跑离线扫描；动态构建节点清单来源与采样方法见 `02`/`06`）。统计靶子页 **Top-50 源码模板 ID**（源码模板字面量/创建函数调用点 ID，**非 tag 骨架**）对动态构建节点的覆盖估算 | 覆盖率 **≥60%** → 组件 IR 路线继续；**<50%** → 收缩为「**innerHTML reconcile 池化 + 通用实例合批 + 属性脏收敛**」轻量路线（不走完整组件 IR）；**50% ≤ p < 60%（50–60% 灰区）** → 输出权衡报告（分项收益池、复杂度、回退面）交 **Chief/用户裁决**，agent 不得自行宣布通过 | 触发 `<50%` 收缩时同步停用组件模板重投入，保留 SoA 实例合批与属性脏收敛等可复用底座（见 `DECISIONS.md` ADR-005） |
+| **M0b**（锁定基线账本重测与底座标定） | 在锁定基线 `c8b2f04`（含 `#254` backdrop 边缘修复）上，用严格排空持 `.team/chrome.lock`、`windowValid=true` 的干净窗重测 §5.1 四块切屏账本与 §5.3 滚动基线，并标定真实 GL 计数包装器与系统字体指纹抽样校验耗时 | 产出 `windowValid=true` 的新基线报告（四块 `frameMs`、五元组、`syncMs`、间隙、`row.t`、GL draw/program/fbo 计数、DPR=1 与 DPR=2 实测 renderScale）；旧 `eb90fb9` 账本仅作历史对照。**本阶段不预设必须优于旧账本的硬数值**，但报告必须给出配对差与 hostFactor | 若 `windowValid` 任一项不成立，本次测量作废重跑，不得拿脏窗数据更新账本（M0b 具体交付清单见 `06`） |
+| **M1**（显式 `mountIR` API 原型硬门） | 通过显式 `mountIR` API 挂载 IR 原型（不依赖改游戏源码自动全量切换），IR 新路径与同引擎旧管线两臂对比 + 对原版 Chrome golden 对比；**DPR=1 与 DPR=2 双测** | ① 冷挂载峰值 **`frameMs` ≤ 20ms**；② 定宽数值 HUD 槽 L1 更新：**`kernel_step` 次数 = 0**、**canvas `measureText` 次数 = 0**、**单槽 JS ≤ 0.05ms**；③ 对 Chrome 盒容差 **≤ 0.5px**、**`inkMassMax=0.15` 不放宽**（并沿用 `paintMax=0.005`/`blobMax=16`/`inkMax=0.5`）、**golden 只来自原版 Chrome**；IR 与旧管线两臂停稳 **`delta>4=0` / `maxDelta≤2`**；④ **真实 GL 原型计数**（包装 context 统计 `drawArrays*` / `useProgram` / `bindFramebuffer`，**剔除 Three** 自身 draw）：对战无实时 backdrop **≤ 40**、保留 2 个实时 backdrop **≤ 120**；卡组滚动预烘 backdrop **≤ 45** / 实时 backdrop **≤ 100**；⑤ 卡组滚动 CPU **`drawMs` 均值**：实时 backdrop **≤ 2.2ms** / 预烘 **≤ 1.0ms**（**同报 `gpuMs` 与帧间隔 p95**） | 任一硬门不过不得晋级 M2；逐项写失败归因，禁止通过隐藏 backdrop、漏计 `useProgram`/`bindFramebuffer` 或把 Three draw 混入分母作弊 |
+| **M2**（真游戏 opt-in 硬门） | 首选 **`clash-royale` + `boxhead`**，备选 **`brick-breaker`**；`windowValid=true` 干净窗；与原版 Chrome **同一游戏源码**双跑对比 | ① 目标冷卡组峰值 **`frameMs` ≤ 20–25ms**，冷卡组**点击→完整上屏总墙钟 ≤ 40–50ms**（对照 `row.t` **115.7ms**），**峰值与总墙钟同时报告、严禁混用**；② 与原版 Chrome 同游戏源码双跑 **P0 行为对拍 100% 通过**；③ **9 款游戏安全巡检 `pageerror=0`**；④ 回退熔断规则生效：**同组件 1 秒内 L3 回退 > 5 次则钉在 L3 至离屏**；⑤ 回退探测复杂度 **O(变更槽数)**、**严禁每帧拼全树签名** | 未过 `windowValid=true` 性能双口径或 P0 100% 对拍不得切默认、不得宣称等价达成；安全巡检出现非基线归因 `pageerror` 即阻断 |
+| **M3**（推广与平台收口） | 更多游戏 opt-in 与微信小游戏平台层验收（分层证据） | 具体交付、预算与门限以 [`06-QUALITY-GATES-AND-MILESTONES.md`](06-QUALITY-GATES-AND-MILESTONES.md) 和 [`07-WEIXIN-PLATFORM-CONSTRAINTS.md`](07-WEIXIN-PLATFORM-CONSTRAINTS.md) 为准；本文不另立 M3 数值 | 证据层级按 H5 标注，真机结论只能来自用户亲验 |
+
+**像素门边界再强调**：`delta>4=0` / `maxDelta≤2` 是**同引擎内部增强门**（IR 新路径 vs 旧路径两臂停稳），用来抓内部回归；对**原版 Chrome** 的对拍永远沿用 `paint` / `inkMass` / `blob` / `ink` / 盒容差（≤0.5px）判据并**如实报告 AA 差异**（`HANDOVER-2026-12-24/05:9` 已记录 SVG 描边 AA 过渡锐度差与亚像素相位差属于对 Chrome 的已知残差形态，不能拿内部两臂 `maxDelta≤2` 去要求跨引擎 AA 完全一致，也不能反过来用 AA 差异给内部两臂 `delta>4>0` 开脱）。
+
+## 5. 性能基准账本与计时精确边界
+
+### 5.1 四块切屏峰值与互斥五元组账本（历史锁定对照基线）
+
+口径：typora 默认开 **B5c + FSM-1**（SCROLL-PAINT-1 亦默认开），取 **HFLUSH-1 正式 A/B 的 off 臂（`eb90fb9`）**，`windowValid=true`（`correctnessPass=true` canonical 20/20、`prewarmPass=true` 763/763 为当时协议历史条件），视口 `390×844`、DPR=1（冷 n=15、稳 n=30 有效样本）。原始文件：`typora-perf/out/phase1-ab-rebench/hflush1-eb90fb9-20261223-065441/phase1-ab-analysis.json`（报告摘要 `.team/work/perf/hflush1-ab-report-eb90fb9.md`）。以下数字全部已从原始 JSON 重新计算中位数核对一致【代码实证（原始数据复算）】：
+
+| 指标（ms，中位数） | 冷首切卡组 | 冷首切对战 | 稳态回切卡组 | 稳态切对战 |
+|---|---:|---:|---:|---:|
+| 峰值 `frameMs` | **97.5** | **48.6** | **72.0** | **34.2** |
+| `Lp = layoutMs - kernelMs`（逐行差后取中位） | **47.9** | **25.9** | **39.65** | **22.25** |
+| `K = kernelMs`（逐帧取中位） | **9.9** | **4.2** | **9.2** | **2.4** |
+| 　其中纯 `wasmMs` 中位（参考，不另加） | 5.2 | 2.7 | 4.45 | 1.35 |
+| `C = collectMs`（逐帧取中位） | **16.4** | **7.4** | **12.65** | **3.85** |
+| `D = paintMs - collectMs`（逐行差后取中位） | **22.8** | **11.0** | **8.95** | **4.8** |
+| 余量 `frameRemainderMs = frameMs - layoutMs - paintMs`（逐行差后取中位） | **0.6** | **0.2** | **0.6** | **0.1** |
+| 峰值帧外 `syncMs`（同步 click handler，中位） | 10.9 | 9.3 | 6.0 | 5.7 |
+| rAF 对齐/观测间隙 `median(t - frameMs - syncMs)` | ~6.8 | ~13.9 | ~10.45 | ~14.2 |
+| `row.t`（点击→观测到峰值帧 `clickToPeakObservedMs`，中位） | **115.7** | **72.7** | **86.95** | **53.35** |
+
+读表纪律（防误读）：
+
+- **逐行互斥、中位数不线性相加**：每个样本行内严格满足 `Lp_i + K_i + C_i + D_i + 余量_i = frameMs_i`（其中 `K` 即 `kernelMs`，`wasmMs` 是 `kernelMs` 的子集分项，绝不可再把 `wasmMs` 加一次）。但表内各列是**各自独立取中位数**，因此各列中位数之和与 `frameMs` 中位数存在小差（例如冷卡组 `47.9+9.9+16.4+22.8+0.6 = 97.6` vs `97.5`；稳卡组 `39.65+9.2+12.65+8.95+0.6 = 71.05` vs `72.0`），这是中位数非线性的正常数学现象，不是数据矛盾【代码实证（复算验证）】。
+- **`Lp` 与 `prepMs` 的关系**：`Lp` 里最大头是 CSS/布局请求准备 `prepMs`（四块 `prepMs` 中位分别为 **42.6 / 23.1 / 35.3 / 19.05 ms**，`peakTrace.prepMs`），其余为 `textBatchMs`（`passBatch.finalize()`）、`applyMs` 与 `boot.js` 外层 scope 规划/伪元素同步等壳层。由于 `boot.js` 的 `layoutMs` 计时起止点比 `rust-backend.js` 的 `prepMs` 更外层（见 §5.2），`Lp` 与 `prepMs` 的差不是单一函数耗时。
+- **`syncMs` 不在峰值 `frameMs` 内**：`row.t`（点击到观测到峰值帧的墙钟）大致由 `syncMs` + 点击后等 rAF 对齐/调度间隙 + 峰值帧 `frameMs` 构成；表中「间隙」列是逐 run 计算 `t - frameMs - syncMs` 后的中位数，与中位数直接相减（如冷卡组 `115.7-97.5-10.9 = 7.3`）会有几 ms 统计差。对外承诺时延改善时必须直接测**点击→完整上屏总墙钟**（M2 ≤40–50ms），不能只拿峰值 `frameMs` 降幅推算。
+
+### 5.2 计时字段精确边界（写探针与读报告前必查）
+
+以下区间边界均已在基线 `c8b2f04` 逐行核对【代码实证】：
+
+| 字段 | 计时起止与代码位置（基线 c8b2f04） | 包含 / 不包含与陷阱 |
+|---|---|---|
+| `prepMs` | `src/layout/rust-backend.js:2088`（`passStarted`）→ `:2368`（`entriesBuilt`），差值见 `:2119` / `:2157` / `:2387` | 含 `observer.takeInvalidations`（`:2089`）、脏分类、`buildDeep`/`buildShallow`/`buildRequest` 与 `layoutStyleOf` 级联、`compactStyle`、text-batch 入队 `metaOf`；**不含** `:2369` 的 `passBatch.finalize()`（其耗时分计为 `textBatchMs`）与 `:2371` 的 `layoutDelta` |
+| `textBatchMs` / `buildMs` | `entriesBuilt`（`:2368`）→ `built`（`:2370`）；`buildMs = prepMs + textBatchMs`（精确等式见 `rust-backend.js:2368-2370,2387-2390`：`prepMs = entriesBuilt - passStarted`、`textBatchMs = built - entriesBuilt`、`buildMs = built - passStarted`） | `textBatchMs` 是 `passBatch.finalize()`（`:2369`）耗时；与 `prepMs` 互斥可相加为 `buildMs` |
+| `kernelMs` | `built`（`:2370`）→ `laid`（`:2378`），即 `kernel.layoutDelta(...)`（`:2371-2377`）全程 | **不等于纯 wasm 执行**：包含 JS `opsPrep`（拼 op/编码前处理）、LK2 帧编码、`rawStep`（`wasmMs`）、LKO2 解码（`decodeMs`/`jsonParseMs`）与物化/对账（`materializeMs` 等）。分项映射见 `rust-backend.js:1697-1701`（`opsPrepMs`/`encodeMs`/`wasmMs`/`decodeMs`/`materializeMs`） |
+| `wasmMs` | `detail.wasmCallMs`，在 `src/layout/wasm-kernel.js:4931`（`started`）→ `:4935`（`finished`）计时，`:4940` 累加 | **包含 `api.alloc(frameBytes.length)`（`:4932`）与 `new Uint8Array(...).set(frameBytes)` 拷贝（`:4933`）**以及 `api.kernel_step`（`:4934`）；`kernel_step` 内部含 Rust 侧帧解码、字符串 arena/String 分配与布局计算。Rust 侧 `alloc` 用 `Vec::with_capacity` + `mem::forget`（`layout-kernel/src/lib.rs:33-38`），`kernel_step` 用 `Vec::from_raw_parts` 接管并释放输入（`lib.rs:43`） |
+| `applyMs` | `laid`（`:2378`）→ `applied`（`:2382`），含 `applyBoxes`（`:2381`）与 `removeLiveSubtrees` 前段（`:2380-2382` 区间） | 是把盒结果写回 DOM/shim 节点的阶段；与 `prepMs`/`kernelMs` 互斥 |
+| `boot.js` `layoutMs` | `src/page/boot.js:2001`（`layoutStart`）→ `:2012`（`paintStart`），赋值于 `:2041`（`paintStart - layoutStart`） | 包住 `runPendingLayout`（`:2002`），其中先做 `pendingObserverInvalidations`/`planV2DeltaLayoutScopes` 等 scope 规划（`:1774-1783`），`compat.layout` 内还先跑 `syncPseudoElements(root)`（`compat/src/layout/index.js:93-95`）；同步输入回调内触发的布局不在此列而计入 `lastSyncLayout`/`syncLayoutMs`（`boot.js:2048`） |
+| `paintMs` / `collectMs` / `drawMs` | `paintStart`（`boot.js:2012`）→ `scene.paint` 返回后（`:2015-2042`）；`collectMs` 与 `drawMs` 在 `scene.js` paint 内部统计 | `collectMs` 与 `D = paintMs - collectMs` 互斥拆 `paintMs`（`drawMs` 与 `collectMs` 不可不加区分地直接相加，因为段缓存 `buildRun` 发生在 paint/draw 阶段且存在嵌套计时——M1 以 audit 自有互斥计时器显式打点为准） |
+| `frameMs` | `boot.js:2044`：`performance.now() - frameStart`（rAF 帧内） | **不含** click 同步回调的 `syncMs`，也不含点击后到 rAF 回调开始的浏览器调度/对齐间隙；含帧内 game `tickMs`、dirty/background 扫描、layout、paint |
+| 子计时开关陷阱 | `src/layout/rust-backend.js:1910`：`const trace = globalThis.__typoraLayoutTrace` | 大量 `performance.now()` 打点与 `kernelDetail`（`:2448`）受 `__typoraLayoutTrace` 是否开启控制（`:2470-2475` 推送 trace），**开 trace 会改变执行路径与分配行为**；正式基线 A/B 必须用 arms 一致的开/关条件，并另配不插桩 CDP Profiler 交叉归因 |
+| `perfAcc` / `__typoraMetrics` | 槽位键定义 `src/page/boot.js:1088-1097`，控制器 `createFrameMetricsController` 在 `:1119` 导出、`:1899-1900` 挂 `globalThis.__typoraMetrics`（PR #281 已合入基线【代码实证】） | 官方 `__typoraMetrics` 默认不启动（`active=false` 无 ring buffer），`start(label, opts)` 后才采样；`perf-cases` 适配器已优先读它（`perf-cases/lib/metrics-adapter.mjs:143-159`）。audit 遥测另加 IR 专有字段，不挤占官方 21 个数值槽语义 |
+
+### 5.3 卡组滚动账本与 #279 正式裁决（纠正交接旧文）
+
+HANDOVER `02`/`03` 写「#279 尚未跑正式 A/B」已成过去时。真实最终结果见 `.team/work/perf/ab-scroll-offset-cache.md`（2026-12-24 14:28 完成，`windowValid = true`：外层 7/7 + raw 4/4 全过，8 对 ABBA，`pageErrorsTotal = 0`）【代码实证（报告原文与 JSON）】：
+
+| 口径 | 数据 | 结论与注意 |
+|---|---|---|
+| 「皇战卡组滚动 26.1 fps」旧数字 | 来自非干净窗归因运行（建锁瞬间 `preChromeCount=16`、`windowValid=false`），见 `clash-deck-scroll-fff015e.md` 与 HANDOVER `02:77-83` | **禁止**把 26.1 fps 当干净基线引用；该报告仅用于 CPU profile 归因（Three 背景循环占 CPU 39.8%–42%、暂停游戏循环近邻 FPS ×1.364；Typora `recollectScrollScopes` + `dropRunsContaining` 重画大段） |
+| 干净窗 OFF 基线（`1df773d` 默认 OFF） | touch `rafFps` 中位 **49.03**（p95 20.1ms，`frameMs` 中位 **8.40ms**、`drawMs` **5.27ms**、`buildRunMs` **4.55ms**）；js `rafFps` 中位 **50**（p95 20.1ms，`frameMs` **8.53ms**、`drawMs` **5.30ms**、`buildRunMs` **4.52ms**）（`ab-scroll-offset-cache.md:176,179`） | 已顶本机 headless **~50Hz rAF 天花板**（native 参考 50.0fps、p95 20.1ms）。`frameMs ~8.4ms` 远低于 20ms 帧预算，因此 **FPS 比与固定 3s 墙钟比对该负载钝感**，必须同时看内部耗时（`drawMs`/`buildRunMs`）、长步与内部层构建数 |
+| PR #279 正式 A/B 裁决 | **维持默认 OFF，不提切默认 PR**（开关 `__typoraEnableScrollLayerOffsetCache` 默认 `false`，代码在 `src/page/scene.js:4520`【代码实证】） | touch：`buildRunMs` **4.55→0.64ms**、`drawMs` 比 **0.75**、`frameMs` 比 **0.89**，但 **FPS 比仅 1.01**（[0.980, 1.041]）、`collectMs` 比 **1.13**、墙钟比 **1.000**（3s 定长）。js 粗跳（64 步约 78px/步）：`offHits` 仅 11、`offsetBuilds` 171 加 legacy 25 → **ON 层构建总数约 196 vs OFF 102**、`drawMs` 比 **1.21（慢 21%，0/8 对更优）**、`frameMs` 比 **1.13**、**墙钟比 1.09（慢约 9%）**、`over25` 合计 4→11 |
+| 正确性旁证 | OFF vs ON 停稳 8 位置内部对拍 `delta>4=0`、`maxDelta≤2`、`rectDelta=0`、layout=0（`ab-scroll-offset-cache.md:23`） | 再次印证「内部像素等价通过 ≠ 性能值得切默认」；但 ON 对原生仍有既有结构性像素/盒差（touch 段参考约 92k 像素 `delta>4`、盒高差 10.67px，报告 §8 明确非 #279 引入），对 Chrome 等价问题须另行解决 |
+
+### 5.4 B18 timer / elixir 0.3 / 0.5 计时门为什么不作 audit 验收门
+
+| 问题点 | 实证与来源 | 对 audit 的影响 |
+|---|---|---|
+| 测的是 `kernelMs`，不含级联 `prepMs` | B18 门列名为 `timer kernel p50` / `elixir kernel p50`（`.team/work/perf/B18-step2d-rerun-timing-report-d4c580b.md:88-89`），计时对应 `laid - built`（`src/layout/rust-backend.js:2370-2378`），`prepMs`（`:2088-2368`）在门外 | 皇战真实切屏大头在 `Lp`/`prepMs` 与 `C`/`D`，拿 `kernelMs` 0.3/0.5ms 门当 audit 优化目标会漏掉主矛盾 |
+| 分母是历史 `405bc22` wasm 吞吐探针而非 Chrome | 归一化因子来自 `throughput-baseline-405bc22.json` 固定 38 帧回放 ±25% 探针（`d4c580b` 报告 `:10-11,64-71`） | 它只校正「当前宿主相对历史 wasm 探针速度」，不是与原版 Chrome 等价或性能对拍 |
+| 协议硬要求 `prewarm` 763/763 已随代码删除而失效 | `d4c580b` 协议要求 20/20 轮 prewarm `status=done`、`763/763`、`budgetMs=5000`（`:11,28,59-60`）；而 `c335c73`（PR #249）已彻底删除 `src/page/prewarm.js` 与 `warm-manifest`（`docs/ARCHITECTURE-AND-VISION.md:267`【代码实证（账本与删除记录）】） | 原协议前提（763/763 预热完成 + 静态 manifest 加载）在当前基线物理上不可复现，照搬协议只能得到 `prewarm` 失败或假填字段 |
+| timer 0.3ms 门失败主因是 0.1ms 取整 + 小样本 | `d4c580b` timer 原始 p50 **0.4ms**（mean 0.39、min 0.2/max 0.6、n=20）、**`wasm p50 0.2ms` / mean 0.22ms**、`opsPrep` mean 0.05ms，归一化后 0.37ms（门 0.3）FAIL（`:88`）【代码实证（报告原文）】 | 0.2ms 级 wasm 耗时被 `0.1ms` 量化步长放大到 0.4ms kernel 中位；小样本 + 量化噪声主导，不能据此判定内核布局能力不达标 |
+| elixir 0.5ms 门失败主因是每轮只抓冷首跳变触发重复度量 | `d4c580b` elixir 每轮仅 **1 次**事件（5 轮合计 n=5，值 `0.7/0.8/0.8/0.8/0.8`，`:62,89`），抓 idle `count 5→6` 冷首跳变触发 `reflow=74` 重复度量（`B18-elixir-miss-rootcause.md:49`）；统一账本口径记录暖态 elixir `wasm ~0.31ms` 本可过门（暖态值来源为早期 B18 诊断汇总口径，原始探针分项待 M0b 用暖态多样本脚本复核）【未证实待验（M0b 复核暖态数值）】 | 若 audit 需要微事件布局指标，必须自定「暖态 ≥100 次重复采样、微秒级计时、剔除冷首跳变或冷/暖分开报告」的协议，不继承 B18 这组失真门 |
+
+### 5.5 `#254` backdrop 边缘修复后未重测声明（M0b 强制项）
+
+基线 `c8b2f04` 已包含 PR #254（squash `0425afe` 入主线、后随多笔提交推进至 `c8b2f04`）的 `backdrop-filter` 边缘采样修复：对模糊采样 UV 逐次 clamp 到元素世界边框盒对应的半分辨率 texel 中心区间（`u_uvClamp`），且该模式**按元素各自模糊链计算、绕过共享整屏 blur 缓存**（`docs/ARCHITECTURE-AND-VISION.md:273`；基线代码中 `boxProgram` 确有 `u_uvClamp` uniform：`src/gl/renderer.js:2418`【代码实证】）。统一账本 §5.1 测自 `eb90fb9`（早于 `#254`），**`#254` 合入后主线未重测四块切屏峰值与互斥五元组**。
+
+因此：
+
+1. §5.1 数字是**最后已知干净窗对照基线**，必须明确标注其测量 commit 为 `eb90fb9`、配置为当时默认开 B5c+FSM-1，**不得**写成「`c8b2f04` 当前实测就是 97.5ms」。
+2. **M0b 必须在 `c8b2f04` 干净窗重测四块切屏**（同口径 390×844、DPR=1、冷 15 / 稳 30 样本、`windowValid=true`），同时记录实时 backdrop 个数与 `backdropMs`/`drawMs` 变化，作为 M1 实时 backdrop 计数门（≤120 / ≤100）与 CPU `drawMs` 门（≤2.2ms）的真实对照分母。此重测属于必做任务，不得以「数字已有」跳过。
+
+## 6. 防回潮与已证伪路线止损红线（摘要）
+
+完整清单与 audit 准入前提见 [`08-BASELINE-DIVERGENCES.md`](08-BASELINE-DIVERGENCES.md) Part B，以及 [`DECISIONS.md`](DECISIONS.md) 对应 ADR。以下路线已被严格实验或实证探针止损，**严禁换名换壳重新作为默认主路径提出**：
+
+| 已止损路线 | 关键实测证据（均来自指定报告/账本原文） | 基线 `c8b2f04` 代码现状【代码实证】 | audit 红线 |
+|---|---|---|---|
+| 加载期 `prewarm` / `warm-manifest` | 真机 `invalid url` 请求与跨机字体/视口不匹配；`c335c73` 决策删除 | **已物理删除**（`src/page/prewarm.js` 与 manifest 生成/请求不存在） | 禁止任何形式的启动加载预热水层/manifest 网络请求 |
+| Live Self-Warm（加载幕内真实 DOM 自采样预热，PR #248） | `windowValid=true` n=16：撤幕净推迟中位 **+54.65ms**（524.6 vs 460.35ms）、burst 墙钟比 **1.021**、`dtP95` 比 **1.035（慢 3.5%）**、`>25ms` 长步 **14 vs 0**、`dLayouts` **16/16 对恒为 1**（关臂 0）、静置后确定性像素差 **16/16 对恒为 26,160 像素**（`ab-live-self-warm-775fd09.md`） | PR #248 关闭未合并；残留门控已清理 | 禁止「加载幕里跑真实 DOM 度量/预热字形图集」路线。唯一重提前提（仍须先证明、默认不支持）：①预灌度量/字形与按需路径逐像素一致；②只暖首帧极小集合；③`windowValid=true` 下揭幕总墙钟配对净减少 |
+| Rust warm `TemplateCache` / 运行期模板预热 | warm 帧只写不查、live 帧只查不写（`layout-kernel/src/v2_template.rs:6`【代码实证】）；拒收脱流与 grid 子树、key 绑 `text` 与 `viewport_gen`（`v2_template.rs:372,382,631-637,866`） | `createV2TemplateWarmController` 在 `src/page/boot.js:405` 定义但**全仓 0 调用**，`v2TemplateWarmController` 恒 `null`（`boot.js:1456,2173,2390`），连带 DeckOps8 快路径因 `lastTemplateStats.entries > 0` 不成立而恒不触发（`wasm-kernel.js:5398,5500`） | 不把 Rust TemplateCache 当性能支柱；IR 模板主键是源码创建点 ID（离线稳定 ID），不是运行时文本+viewport_gen 内容哈希键 |
+| PREBAKE B1 / B1b 预烘样式键与度量 meta 表 | PREBAKE-2 组合 on 冷卡组仅 −2.0%、冷对战慢 3.3%、稳对战慢 6.8%，裁决不切默认（`docs/ARCHITECTURE-AND-VISION.md:118`） | **已物理删除**（PR #252 `ec200e9` 删除 13 文件，`--prebake` 仅剩兼容 no-op；账本 `:271`） | 不复活「运行时拼 `styleCompactKeyOf`/`computeSig` 再去查预烘表」；audit 离线 IR 直接给字段偏移与常量表，运行期 O(1) 零拼串寻址 |
+| CCC 共享 `_computed` 快照 / 运行期 Auto-Prefab / Style Sharing | CCC v3 冷命中 15.33%/16.99%、冷卡组 +11.22% 回退；Auto-Prefab 266 可见节点仅 42（15.8%）可缓存、折算收益 1–2ms（`docs/ARCHITECTURE-AND-VISION.md:82,199`）；Style Sharing 冷卡组命中 16.2%、bypass >40%（账本 `:235`） | CCC 代码已在 `c335c73` 清零；Auto-Prefab/Style Sharing 未合入 | 运行期不做跨节点 `_computed` 内容键缓存或原型内容共享缓存；离线共享冻结 `_computed` 仅限 IR 内静态模板实例经 `02`/`05` 闭包证明安全 |
+| CASC-1 / CSM-1 / B5a / R-IMG-1 / HFLUSH-1 / P-ENTRY / R-COL-1 | CSM-1 四块全负（冷卡组 −4.1%、稳卡组 −10.49%、稳对战 −11.52%，`csm1-ab-report-e164cb3.md`）；B5a 四块全负（−3.08%/−4.51%/−4.51%/−4.6%，`b5a-ab-report-e164cb3.md`）；P-ENTRY `prepMs` 不动且冷对战 +0.7ms 回退（`pentry-ab-report-7bee893.md`）；其余见账本 §4 各条 | CCC/CASC-1/B5a/CSM-1/R-IMG-1/HFLUSH-1 代码在 PR #249 清零；P-ENTRY（#231）/R-COL-1（#232）未合入 | 禁止再做 WeakMap 键长缩短、`collect` 局部透传、段缓存全量签名比对类微优化提案；没有新数量级结构证据不提此类 A/B |
+| B4 `innerHTML` 骨架克隆 + `UINode` setter 填充 | 骨架等价对拍 142,400 次 0 失配，但 `parseFragment` 本身仅 ~1.3ms，setter 克隆加速比 **0.82–1.0×**（更慢或持平），`syncMs` 大头在外层 DOM API 组装与失效标记 | 未合入（B4 已关闭） | 组件实例化与 DOM 桥都不走「克隆骨架再逐个 setter 写属性」（ADR-008 用直字段工厂 + 槽位补丁） |
+| PR #210 子树 canonical 长串键 + NodeId 转移/盒恢复 + L3 collect replay | on 比 off 慢 49.7%/27.8%/7.7%/39.7%，L1 命中率 3.77%，且引入 f32 加和顺序差（`docs/ARCHITECTURE-AND-VISION.md:107`） | 已关闭不合并 | 严禁每帧拼整子树 JSON/canonical 长串做键；严禁用 JS 重放 collect 列表替代直接实例批 |
+| #279 滚动偏移 FBO 缓存默认开启 | 正式干净窗 js 层构建约 196 vs 102、`drawMs` 慢 21%、墙钟慢 9%，touch FPS 比仅 1.01（`ab-scroll-offset-cache.md`） | 代码保留但默认 OFF（`src/page/scene.js:4520`） | audit 不做偏移 FBO 平移贴图主路径；滚动只更新保留态实例的变换/可见窗口参数与实例批 |
+
+## 7. 系列文档地图与阅读顺序
+
+固定文件名如下（位于 `audit/docs/`，交叉链接只允许用这些精确文件名；另有 `audit/README.md` 与 `audit/AGENTS.md`）：
+
+| 顺序 | 文件 | 负责内容（一句话边界） |
+|---|---|---|
+| 1 | `README.md`（`../README.md`） | 项目简介、当前 M0 阶段状态、目录结构、外部基线与游戏根解析方法、命令说明、文档导航 |
+| 2 | `AGENTS.md`（`../AGENTS.md`） | 后续执行 agent 的硬约束：scope、只读外部目录、Chrome 锁/槽纪律、测试与像素门、Git 与 Tower 协作 |
+| 3 | `00-VISION-AND-BOUNDARIES.md`（本文） | 愿景、typora 复用边界、不可让渡硬边界 H1–H8、统一目标硬门数字、性能账本与防回潮红线 |
+| 4 | `01-ARCHITECTURE-OVERVIEW.md` | 端到端架构图与数据流、模块目录划分与单向依赖、typora adapter 边界、关键不变量 INV 清单 |
+| 5 | `02-IR-SPEC-AND-SLOTS.md` | 组件模板主键、外部依赖闭包、五类槽位、伪元素子槽、CSS→实例字段偏移与 LAYOUT/GEOM/FIELD 脏级映射、变量反向索引与 `statePatch`、IR 纯数据二进制格式 |
+| 6 | `03-RENDERING-AND-BATCHING.md` | 现行渲染成本实证、batchKey、固定槽 VB + 顺序 IB 合批、矢量批 A 与纹理/字形批 B、`clipSetId` 与裁剪、三个离屏 pass 岛、3D canvas 叠放契约与 WebGL1 兜底 |
+| 7 | `04-LAYOUT-AND-TEXT-PIPELINE.md` | 布局计时边界、G0 相对盒平移、L2 LK2 直写完整协议与 LKO2 直读、TemplateCache 弃用论证、字体指纹与文本管线 |
+| 8 | `05-DOM-BRIDGE-AND-FALLBACK.md` | Chrome 行为 Oracle 与 P0/P1/P2 API 面、`innerHTML` 骨架指纹 keyed reconcile、懒实例化真 `UINode` 工厂与钩子、事件/DOM P0 修正、L1/L2/L3 状态机与熔断、`tierCounts` |
+| 9 | `06-QUALITY-GATES-AND-MILESTONES.md` | 四维等价验收、工具链防假绿、干净窗正式 A/B 协议、真实 GL 计数包装器、audit 自有基准 harness、M0a→M3 完整里程碑门与止损规则 |
+| 10 | `07-WEIXIN-PLATFORM-CONSTRAINTS.md` | 微信包体/JSVM/wasm/WebGL 矩阵/纹理上传/字体度量/显存约束与证据分层官方依据 |
+| 11 | `08-BASELINE-DIVERGENCES.md` | Part A：typora `c8b2f04` 静态审计疑似缺陷 8 组（未做 Chrome 动态复现）；Part B：历史防回潮全表与 audit 准入前提 |
+| 12 | `DECISIONS.md` | ADR-001～ADR-012 拍板决策、理由、被否替代方案与可推翻条件 |
