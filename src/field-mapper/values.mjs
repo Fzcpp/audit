@@ -1,0 +1,659 @@
+// Pure CSS value parsing helpers for the field mapper.
+// No Node built-ins, no eval/Function. Colors are straight (non-premultiplied) RGBA in [0, 1].
+
+export const NAMED_COLORS = Object.freeze({
+  aliceblue: '#f0f8ff',
+  antiquewhite: '#faebd7',
+  aqua: '#00ffff',
+  aquamarine: '#7fffd4',
+  azure: '#f0ffff',
+  beige: '#f5f5dc',
+  bisque: '#ffe4c4',
+  black: '#000000',
+  blanchedalmond: '#ffebcd',
+  blue: '#0000ff',
+  blueviolet: '#8a2be2',
+  brown: '#a52a2a',
+  burlywood: '#deb887',
+  cadetblue: '#5f9ea0',
+  chartreuse: '#7fff00',
+  chocolate: '#d2691e',
+  coral: '#ff7f50',
+  cornflowerblue: '#6495ed',
+  cornsilk: '#fff8dc',
+  crimson: '#dc143c',
+  cyan: '#00ffff',
+  darkblue: '#00008b',
+  darkcyan: '#008b8b',
+  darkgoldenrod: '#b8860b',
+  darkgray: '#a9a9a9',
+  darkgreen: '#006400',
+  darkgrey: '#a9a9a9',
+  darkkhaki: '#bdb76b',
+  darkmagenta: '#8b008b',
+  darkolivegreen: '#556b2f',
+  darkorange: '#ff8c00',
+  darkorchid: '#9932cc',
+  darkred: '#8b0000',
+  darksalmon: '#e9967a',
+  darkseagreen: '#8fbc8f',
+  darkslateblue: '#483d8b',
+  darkslategray: '#2f4f4f',
+  darkslategrey: '#2f4f4f',
+  darkturquoise: '#00ced1',
+  darkviolet: '#9400d3',
+  deeppink: '#ff1493',
+  deepskyblue: '#00bfff',
+  dimgray: '#696969',
+  dimgrey: '#696969',
+  dodgerblue: '#1e90ff',
+  firebrick: '#b22222',
+  floralwhite: '#fffaf0',
+  forestgreen: '#228b22',
+  fuchsia: '#ff00ff',
+  gainsboro: '#dcdcdc',
+  ghostwhite: '#f8f8ff',
+  gold: '#ffd700',
+  goldenrod: '#daa520',
+  gray: '#808080',
+  green: '#008000',
+  greenyellow: '#adff2f',
+  grey: '#808080',
+  honeydew: '#f0fff0',
+  hotpink: '#ff69b4',
+  indianred: '#cd5c5c',
+  indigo: '#4b0082',
+  ivory: '#fffff0',
+  khaki: '#f0e68c',
+  lavender: '#e6e6fa',
+  lavenderblush: '#fff0f5',
+  lawngreen: '#7cfc00',
+  lemonchiffon: '#fffacd',
+  lightblue: '#add8e6',
+  lightcoral: '#f08080',
+  lightcyan: '#e0ffff',
+  lightgoldenrodyellow: '#fafad2',
+  lightgray: '#d3d3d3',
+  lightgreen: '#90ee90',
+  lightgrey: '#d3d3d3',
+  lightpink: '#ffb6c1',
+  lightsalmon: '#ffa07a',
+  lightseagreen: '#20b2aa',
+  lightskyblue: '#87cefa',
+  lightslategray: '#778899',
+  lightslategrey: '#778899',
+  lightsteelblue: '#b0c4de',
+  lightyellow: '#ffffe0',
+  lime: '#00ff00',
+  limegreen: '#32cd32',
+  linen: '#faf0e6',
+  magenta: '#ff00ff',
+  maroon: '#800000',
+  mediumaquamarine: '#66cdaa',
+  mediumblue: '#0000cd',
+  mediumorchid: '#ba55d3',
+  mediumpurple: '#9370db',
+  mediumseagreen: '#3cb371',
+  mediumslateblue: '#7b68ee',
+  mediumspringgreen: '#00fa9a',
+  mediumturquoise: '#48d1cc',
+  mediumvioletred: '#c71585',
+  midnightblue: '#191970',
+  mintcream: '#f5fffa',
+  mistyrose: '#ffe4e1',
+  moccasin: '#ffe4b5',
+  navajowhite: '#ffdead',
+  navy: '#000080',
+  oldlace: '#fdf5e6',
+  olive: '#808000',
+  olivedrab: '#6b8e23',
+  orange: '#ffa500',
+  orangered: '#ff4500',
+  orchid: '#da70d6',
+  palegoldenrod: '#eee8aa',
+  palegreen: '#98fb98',
+  paleturquoise: '#afeeee',
+  palevioletred: '#db7093',
+  papayawhip: '#ffefd5',
+  peachpuff: '#ffdab9',
+  peru: '#cd853f',
+  pink: '#ffc0cb',
+  plum: '#dda0dd',
+  powderblue: '#b0e0e6',
+  purple: '#800080',
+  rebeccapurple: '#663399',
+  red: '#ff0000',
+  rosybrown: '#bc8f8f',
+  royalblue: '#4169e1',
+  saddlebrown: '#8b4513',
+  salmon: '#fa8072',
+  sandybrown: '#f4a460',
+  seagreen: '#2e8b57',
+  seashell: '#fff5ee',
+  sienna: '#a0522d',
+  silver: '#c0c0c0',
+  skyblue: '#87ceeb',
+  slateblue: '#6a5acd',
+  slategray: '#708090',
+  slategrey: '#708090',
+  snow: '#fffafa',
+  springgreen: '#00ff7f',
+  steelblue: '#4682b4',
+  tan: '#d2b48c',
+  teal: '#008080',
+  thistle: '#d8bfd8',
+  tomato: '#ff6347',
+  turquoise: '#40e0d0',
+  violet: '#ee82ee',
+  wheat: '#f5deb3',
+  white: '#ffffff',
+  whitesmoke: '#f5f5f5',
+  yellow: '#ffff00',
+  yellowgreen: '#9acd32',
+});
+
+const NUM_SRC = '[+-]?(?:\\d+\\.?\\d*|\\.\\d+)(?:e[+-]?\\d+)?';
+const NUM_RE = new RegExp(`^${NUM_SRC}$`, 'i');
+const NUM_PREFIX_RE = new RegExp(`^(${NUM_SRC})([a-z%]*)$`, 'i');
+
+export function normalizeNewlines(text) {
+  return String(text).replace(/\r\n?/g, '\n');
+}
+
+export function toFiniteNumber(value, label) {
+  const text = typeof value === 'number' ? value : String(value).trim();
+  if (typeof text === 'string') {
+    if (text === '' || !NUM_RE.test(text)) {
+      throw new RangeError(`${label}: expected a finite numeric literal, got ${JSON.stringify(String(value))}`);
+    }
+    const num = Number(text);
+    if (!Number.isFinite(num)) throw new RangeError(`${label}: non-finite number ${text}`);
+    return num;
+  }
+  if (typeof value !== 'number' || !Number.isFinite(value)) {
+    throw new RangeError(`${label}: expected a finite number, got ${String(value)}`);
+  }
+  return value;
+}
+
+function clamp01(value) {
+  return value < 0 ? 0 : value > 1 ? 1 : value;
+}
+
+function hexPairToUnit(pair) {
+  return Number.parseInt(pair, 16) / 255;
+}
+
+function parseHexColor(text, label) {
+  const hex = text.slice(1);
+  if (!/^[0-9a-f]+$/i.test(hex)) throw new RangeError(`${label}: invalid hex color ${text}`);
+  if (hex.length === 3 || hex.length === 4) {
+    const r = Number.parseInt(hex[0] + hex[0], 16) / 255;
+    const g = Number.parseInt(hex[1] + hex[1], 16) / 255;
+    const b = Number.parseInt(hex[2] + hex[2], 16) / 255;
+    const a = hex.length === 4 ? Number.parseInt(hex[3] + hex[3], 16) / 255 : 1;
+    return [r, g, b, a];
+  }
+  if (hex.length === 6 || hex.length === 8) {
+    const r = hexPairToUnit(hex.slice(0, 2));
+    const g = hexPairToUnit(hex.slice(2, 4));
+    const b = hexPairToUnit(hex.slice(4, 6));
+    const a = hex.length === 8 ? hexPairToUnit(hex.slice(6, 8)) : 1;
+    return [r, g, b, a];
+  }
+  throw new RangeError(`${label}: hex color must have 3, 4, 6 or 8 digits, got #${hex}`);
+}
+
+function parseRgbChannel(token, label) {
+  const match = NUM_PREFIX_RE.exec(token);
+  if (!match) throw new RangeError(`${label}: invalid rgb channel ${token}`);
+  const value = Number(match[1]);
+  const unit = match[2].toLowerCase();
+  if (!Number.isFinite(value)) throw new RangeError(`${label}: non-finite rgb channel ${token}`);
+  if (unit === '') return clamp01(value / 255);
+  if (unit === '%') return clamp01(value / 100);
+  throw new RangeError(`${label}: unsupported rgb channel unit '${unit}' in ${token}`);
+}
+
+function parseAlphaChannel(token, label) {
+  const match = NUM_PREFIX_RE.exec(token);
+  if (!match) throw new RangeError(`${label}: invalid alpha channel ${token}`);
+  const value = Number(match[1]);
+  const unit = match[2].toLowerCase();
+  if (!Number.isFinite(value)) throw new RangeError(`${label}: non-finite alpha channel ${token}`);
+  if (unit === '') return clamp01(value);
+  if (unit === '%') return clamp01(value / 100);
+  throw new RangeError(`${label}: unsupported alpha unit '${unit}' in ${token}`);
+}
+
+function parseFunctionalRgb(name, body, label) {
+  const text = body.trim();
+  if (!text) throw new RangeError(`${label}: empty ${name}() color`);
+  if (text.includes(',')) {
+    if (text.includes('/')) throw new RangeError(`${label}: cannot mix comma and slash syntax in ${name}()`);
+    const parts = text.split(',').map((part) => part.trim());
+    const expectAlpha = name === 'rgba';
+    if (parts.length !== (expectAlpha ? 4 : 3)) {
+      throw new RangeError(`${label}: ${name}() expects ${expectAlpha ? 4 : 3} comma-separated channels, got ${parts.length}`);
+    }
+    if (parts.some((part) => !part || /\s/.test(part))) {
+      throw new RangeError(`${label}: malformed channel in ${name}(${body})`);
+    }
+    const alpha = parts.length === 4 ? parseAlphaChannel(parts[3], label) : 1;
+    return [parseRgbChannel(parts[0], label), parseRgbChannel(parts[1], label), parseRgbChannel(parts[2], label), alpha];
+  }
+  const slashParts = text.split('/');
+  if (slashParts.length > 2) throw new RangeError(`${label}: multiple '/' separators in ${name}()`);
+  const channels = slashParts[0].trim().split(/\s+/).filter(Boolean);
+  if (channels.length !== 3 || channels.some((part) => part.includes(','))) {
+    throw new RangeError(`${label}: ${name}() space syntax requires exactly 3 channels, got ${channels.length}`);
+  }
+  let alpha = 1;
+  if (slashParts.length === 2) {
+    const alphaText = slashParts[1].trim();
+    if (!alphaText || /\s/.test(alphaText)) throw new RangeError(`${label}: invalid alpha token in ${name}(${body})`);
+    alpha = parseAlphaChannel(alphaText, label);
+  }
+  return [parseRgbChannel(channels[0], label), parseRgbChannel(channels[1], label), parseRgbChannel(channels[2], label), alpha];
+}
+
+function hueToRgbHue(angle, unit, label) {
+  let deg;
+  if (unit === '' || unit === 'deg') deg = angle;
+  else if (unit === 'turn') deg = angle * 360;
+  else if (unit === 'rad') deg = (angle * 180) / Math.PI;
+  else if (unit === 'grad') deg = angle * 0.9;
+  else throw new RangeError(`${label}: unsupported hue unit '${unit}'`);
+  return ((deg % 360) + 360) % 360 / 360;
+}
+
+function hue2rgb(p, q, t) {
+  let x = t;
+  if (x < 0) x += 1;
+  if (x > 1) x -= 1;
+  if (x < 1 / 6) return p + (q - p) * 6 * x;
+  if (x < 1 / 2) return q;
+  if (x < 2 / 3) return p + (q - p) * (2 / 3 - x) * 6;
+  return p;
+}
+
+function parseFunctionalHsl(name, body, label) {
+  const text = body.trim();
+  let hToken;
+  let sToken;
+  let lToken;
+  let aToken;
+  if (text.includes(',')) {
+    if (text.includes('/')) throw new RangeError(`${label}: cannot mix comma and slash in ${name}()`);
+    const parts = text.split(',').map((part) => part.trim());
+    if (parts.length !== (name === 'hsla' ? 4 : 3)) {
+      throw new RangeError(`${label}: ${name}() expects ${name === 'hsla' ? 4 : 3} components`);
+    }
+    [hToken, sToken, lToken, aToken] = parts;
+  } else {
+    const slash = text.split('/');
+    if (slash.length > 2) throw new RangeError(`${label}: multiple '/' in ${name}()`);
+    const channels = slash[0].trim().split(/\s+/).filter(Boolean);
+    if (channels.length !== 3) throw new RangeError(`${label}: hsl space syntax requires 3 channels`);
+    [hToken, sToken, lToken] = channels;
+    if (slash.length === 2) aToken = slash[1].trim();
+  }
+  const hm = NUM_PREFIX_RE.exec(hToken || '');
+  if (!hm) throw new RangeError(`${label}: invalid hue ${hToken}`);
+  const h = hueToRgbHue(Number(hm[1]), hm[2].toLowerCase(), label);
+  const sMatch = NUM_PREFIX_RE.exec(sToken || '');
+  const lMatch = NUM_PREFIX_RE.exec(lToken || '');
+  if (!sMatch || sMatch[2] !== '%' || !lMatch || lMatch[2] !== '%') {
+    throw new RangeError(`${label}: hsl saturation/lightness must be percentages`);
+  }
+  const s = clamp01(Number(sMatch[1]) / 100);
+  const l = clamp01(Number(lMatch[1]) / 100);
+  const a = aToken !== undefined ? parseAlphaChannel(aToken, label) : 1;
+  if (s === 0) return [l, l, l, a];
+  const q = l < 0.5 ? l * (1 + s) : l + s - l * s;
+  const p = 2 * l - q;
+  return [hue2rgb(p, q, h + 1 / 3), hue2rgb(p, q, h), hue2rgb(p, q, h - 1 / 3), a];
+}
+
+export function extractFunctionCall(raw) {
+  if (typeof raw !== 'string') return null;
+  const text = normalizeNewlines(raw).trim();
+  const nameMatch = /^(-?[a-zA-Z][\w-]*)\s*\(/.exec(text);
+  if (!nameMatch) return null;
+  const openIdx = nameMatch[0].length - 1;
+  let depth = 0;
+  let quote = null;
+  for (let i = openIdx; i < text.length; i += 1) {
+    const ch = text[i];
+    if (quote) {
+      if (ch === '\\') i += 1;
+      else if (ch === quote) quote = null;
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch;
+      continue;
+    }
+    if (ch === '(') depth += 1;
+    else if (ch === ')') {
+      depth -= 1;
+      if (depth === 0) {
+        const tail = text.slice(i + 1).trim();
+        if (tail !== '') return null;
+        return {
+          name: nameMatch[1].toLowerCase(),
+          args: text.slice(openIdx + 1, i),
+          raw: text,
+        };
+      }
+      if (depth < 0) return null;
+    }
+  }
+  return null;
+}
+
+export function splitTopLevel(input, delimiter = ',') {
+  const text = normalizeNewlines(input);
+  const parts = [];
+  let start = 0;
+  let depth = 0;
+  let quote = null;
+  for (let i = 0; i < text.length; i += 1) {
+    const ch = text[i];
+    if (quote) {
+      if (ch === '\\') i += 1;
+      else if (ch === quote) quote = null;
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch;
+      continue;
+    }
+    if (ch === '(' || ch === '[' || ch === '{') depth += 1;
+    else if (ch === ')' || ch === ']' || ch === '}') depth -= 1;
+    else if (depth === 0 && ch === delimiter) {
+      parts.push(text.slice(start, i).trim());
+      start = i + 1;
+    }
+    if (depth < 0) throw new RangeError(`splitTopLevel: unbalanced brackets in ${JSON.stringify(text)}`);
+  }
+  if (quote || depth !== 0) throw new RangeError(`splitTopLevel: unbalanced brackets or quotes in ${JSON.stringify(text)}`);
+  parts.push(text.slice(start).trim());
+  return parts;
+}
+
+export function splitTopLevelWords(input) {
+  const text = normalizeNewlines(input).trim();
+  if (!text) return [];
+  const words = [];
+  let start = 0;
+  let depth = 0;
+  let quote = null;
+  for (let i = 0; i < text.length; i += 1) {
+    const ch = text[i];
+    if (quote) {
+      if (ch === '\\') i += 1;
+      else if (ch === quote) quote = null;
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch;
+      continue;
+    }
+    if (ch === '(') depth += 1;
+    else if (ch === ')') depth -= 1;
+    else if (depth === 0 && /\s/.test(ch)) {
+      if (i > start) words.push(text.slice(start, i));
+      start = i + 1;
+    }
+  }
+  if (text.length > start) words.push(text.slice(start));
+  return words;
+}
+
+export function splitWhitespaceTopLevel(input) {
+  return splitTopLevelWords(input);
+}
+
+function isRgbArrayLike(value) {
+  return (Array.isArray(value) || ArrayBuffer.isView(value)) && value.length === 4;
+}
+
+export function parseColor(raw, ctx) {
+  const context = ctx || {};
+  const label = context.label || 'color';
+  if (isRgbArrayLike(raw)) {
+    const out = Array.from(raw, (v) => toFiniteNumber(v, label));
+    return out.map(clamp01);
+  }
+  if (typeof raw !== 'string') {
+    throw new TypeError(`${label}: expected CSS color string or [r,g,b,a] array, got ${typeof raw}`);
+  }
+  const text = normalizeNewlines(raw).trim().toLowerCase();
+  if (!text) throw new RangeError(`${label}: empty color string`);
+
+  if (text === 'transparent') return [0, 0, 0, 0];
+  if (text === 'currentcolor') {
+    const current = context.currentColor !== undefined ? context.currentColor
+      : (context.currentColorRaw !== undefined ? context.currentColorRaw : undefined);
+    if (current === undefined || current === null || (typeof current === 'string' && current.trim() === '')) {
+      throw new Error(`${label}: currentColor requires ctx.currentColor`);
+    }
+    const key = typeof current === 'string' ? current.trim().toLowerCase() : '';
+    if (key === 'currentcolor') throw new Error(`${label}: cyclic currentColor reference`);
+    return parseColor(current, { ...context, currentColor: undefined, currentColorRaw: undefined });
+  }
+  if (text.startsWith('#')) return parseHexColor(text, label);
+
+  const fn = extractFunctionCall(text);
+  if (fn) {
+    if (fn.name === 'rgb' || fn.name === 'rgba') return parseFunctionalRgb(fn.name, fn.args, label);
+    if (fn.name === 'hsl' || fn.name === 'hsla') return parseFunctionalHsl(fn.name, fn.args, label);
+    if (fn.name === 'color') {
+      const slash = fn.args.trim().split('/');
+      if (slash.length > 2) throw new RangeError(`${label}: invalid color() form color(${fn.args})`);
+      const tokens = slash[0].trim().split(/\s+/).filter(Boolean);
+      if (tokens[0] !== 'srgb' || tokens.length !== 4) {
+        throw new RangeError(`${label}: unsupported color() form color(${fn.args})`);
+      }
+      const srgb = tokens.slice(1, 4).map((tok) => {
+        if (tok.endsWith('%')) return clamp01(toFiniteNumber(tok.slice(0, -1), label) / 100);
+        return clamp01(toFiniteNumber(tok, label));
+      });
+      const a = slash.length === 2 ? parseAlphaChannel(slash[1].trim(), label) : 1;
+      return [srgb[0], srgb[1], srgb[2], a];
+    }
+    if (fn.name === 'var') {
+      const resolved = resolveCssVars(text, context, label);
+      if (resolved !== text) return parseColor(resolved, context);
+    }
+  }
+  if (Object.prototype.hasOwnProperty.call(NAMED_COLORS, text)) {
+    return parseHexColor(NAMED_COLORS[text], label);
+  }
+  throw new RangeError(`${label}: unsupported or invalid CSS color ${JSON.stringify(String(raw))}`);
+}
+
+export const parseColorRGBA = parseColor;
+export const parseColorAlpha = parseColor;
+
+export function resolveCssVars(raw, ctx, label = 'value') {
+  const context = ctx || {};
+  let text = normalizeNewlines(raw).trim();
+  for (let pass = 0; pass < 8; pass += 1) {
+    let changed = false;
+    let out = '';
+    let i = 0;
+    while (i < text.length) {
+      if (text.startsWith('var(', i)) {
+        let depth = 1;
+        let j = i + 4;
+        for (; j < text.length && depth > 0; j += 1) {
+          if (text[j] === '(') depth += 1;
+          else if (text[j] === ')') depth -= 1;
+        }
+        if (depth !== 0) throw new RangeError(`${label}: unbalanced var() in ${text}`);
+        const inner = text.slice(i + 4, j - 1);
+        const commaParts = splitTopLevel(inner, ',');
+        const varName = commaParts[0].trim();
+        const fallback = commaParts.slice(1).join(',').trim();
+        let replacement;
+        if (typeof context.resolveVar === 'function') {
+          const v = context.resolveVar(varName);
+          if (v !== undefined && v !== null && v !== '') replacement = String(v);
+        } else if (context.vars && (typeof context.vars === 'object')) {
+          const v = typeof context.vars.get === 'function' ? context.vars.get(varName) : context.vars[varName];
+          if (v !== undefined && v !== null && v !== '') replacement = String(v);
+        }
+        if (replacement === undefined) {
+          if (fallback) replacement = fallback;
+          else throw new Error(`${label}: unresolved CSS variable var(${varName}) without fallback`);
+        }
+        out += replacement;
+        i = j;
+        changed = true;
+      } else {
+        out += text[i];
+        i += 1;
+      }
+    }
+    text = out.trim();
+    if (!changed) return text;
+    if (!text.includes('var(')) return text;
+  }
+  if (text.includes('var(')) throw new Error(`${label}: CSS variable recursion exceeds 8 levels`);
+  return text;
+}
+
+export function parseLengthPx(raw, ctx, opts = {}) {
+  const context = ctx || {};
+  const label = opts.label || context.label || 'length';
+  if (raw === undefined || raw === null) throw new TypeError(`${label}: missing length value`);
+  if (typeof raw === 'number') {
+    if (!Number.isFinite(raw)) throw new RangeError(`${label}: length must be finite, got ${raw}`);
+    if (opts.allowNegative === false && raw < 0) throw new RangeError(`${label}: negative length ${raw} is not allowed`);
+    return raw === 0 ? 0 : raw;
+  }
+  if (typeof raw !== 'string') throw new TypeError(`${label}: expected string or number length, got ${typeof raw}`);
+  let text = normalizeNewlines(raw).trim();
+  if (!text) throw new RangeError(`${label}: empty length string`);
+
+  if (/^calc\(/i.test(text) || /^min\(/i.test(text) || /^max\(/i.test(text) || /^clamp\(/i.test(text) || /var\(/i.test(text)) {
+    if (text.includes('var(')) text = resolveCssVars(text, context, label);
+    if (/^(calc|min|max|clamp)\(/i.test(text)) {
+      if (typeof context.resolveCalc === 'function') {
+        const resolved = context.resolveCalc(text);
+        return parseLengthPx(resolved, context, opts);
+      }
+      throw new Error(`${label}: unresolved ${text.split('(')[0]}() expression requires pre-resolved computed px (no eval): ${text}`);
+    }
+    text = text.trim();
+  }
+  const lower = text.toLowerCase();
+  if (lower === 'auto') throw new Error(`${label}: 'auto' is not a resolved px length`);
+  if (/^(thin|medium|thick)$/.test(lower) && opts.keywordWidths) {
+    const map = { thin: 1, medium: 3, thick: 5 };
+    return map[lower];
+  }
+
+  const match = NUM_PREFIX_RE.exec(text);
+  if (!match) throw new RangeError(`${label}: invalid length ${JSON.stringify(String(raw))}`);
+  const num = Number(match[1]);
+  const unit = match[2].toLowerCase();
+  if (!Number.isFinite(num)) throw new RangeError(`${label}: non-finite length ${text}`);
+
+  let px;
+  if (unit === 'px' || unit === '') {
+    px = num;
+  } else if (unit === '%') {
+    const base = context.percentBasePx !== undefined ? context.percentBasePx : opts.percentBasePx;
+    if (base === undefined || base === null || typeof base !== 'number' || !Number.isFinite(base)) {
+      throw new Error(`${label}: percentage length '${text}' requires ctx.percentBasePx`);
+    }
+    px = (num / 100) * base;
+  } else if (unit === 'em') {
+    const fontSize = context.fontSizePx !== undefined ? context.fontSizePx : opts.fontSizePx;
+    if (fontSize === undefined || fontSize === null || typeof fontSize !== 'number' || !Number.isFinite(fontSize)) {
+      throw new Error(`${label}: em length '${text}' requires ctx.fontSizePx`);
+    }
+    px = num * fontSize;
+  } else if (unit === 'rem') {
+    const rootPx = context.rootPx !== undefined ? context.rootPx : opts.rootPx;
+    if (rootPx === undefined || rootPx === null || typeof rootPx !== 'number' || !Number.isFinite(rootPx)) {
+      throw new Error(`${label}: rem length '${text}' requires ctx.rootPx`);
+    }
+    px = num * rootPx;
+  } else if (unit === 'vw') {
+    const vw = context.viewportWidthPx !== undefined ? context.viewportWidthPx : context.viewportWidth;
+    if (typeof vw !== 'number' || !Number.isFinite(vw)) throw new Error(`${label}: vw length requires ctx.viewportWidthPx`);
+    px = (num / 100) * vw;
+  } else if (unit === 'vh') {
+    const vh = context.viewportHeightPx !== undefined ? context.viewportHeightPx : context.viewportHeight;
+    if (typeof vh !== 'number' || !Number.isFinite(vh)) throw new Error(`${label}: vh length requires ctx.viewportHeightPx`);
+    px = (num / 100) * vh;
+  } else {
+    throw new RangeError(`${label}: unsupported length unit '${unit}' in ${text}`);
+  }
+
+  if (!Number.isFinite(px)) throw new RangeError(`${label}: length resolved to non-finite value ${px}`);
+  if (opts.allowNegative === false && px < 0) {
+    throw new RangeError(`${label}: negative length '${text}' is not allowed here`);
+  }
+  return px === 0 ? 0 : px;
+}
+
+export function parseOpacity(raw, ctx) {
+  const context = ctx || {};
+  const label = context.label || 'opacity';
+  if (typeof raw === 'number') {
+    if (!Number.isFinite(raw)) throw new RangeError(`${label}: opacity must be finite, got ${raw}`);
+    return clamp01(raw);
+  }
+  if (typeof raw !== 'string') throw new TypeError(`${label}: opacity must be string or number`);
+  const text = normalizeNewlines(raw).trim();
+  if (text.includes('var(')) return parseOpacity(resolveCssVars(text, context, label), context);
+  if (/%$/.test(text)) {
+    const pct = toFiniteNumber(text.slice(0, -1), label);
+    return clamp01(pct / 100);
+  }
+  return clamp01(toFiniteNumber(text, label));
+}
+
+export function normalizeCssPropertyName(property) {
+  if (typeof property !== 'string') throw new TypeError(`property name must be a string, got ${typeof property}`);
+  const trimmed = property.trim();
+  if (trimmed.startsWith('--')) return trimmed;
+  const kebab = trimmed
+    .replace(/([A-Z])/g, (ch) => `-${ch.toLowerCase()}`)
+    .toLowerCase()
+    .replace(/^-?(webkit|moz|ms)-/, '-$1-')
+    .replace(/-{2,}/g, '-');
+  return kebab;
+}
+
+export function stripImportant(value) {
+  if (typeof value !== 'string') return { value, important: false };
+  const text = normalizeNewlines(value).trim();
+  const match = /!\s*important\s*$/i.exec(text);
+  if (!match) return { value: text, important: false };
+  return { value: text.slice(0, match.index).trim(), important: true };
+}
+
+export function parseQuadTokens(raw) {
+  if (Array.isArray(raw)) {
+    if (raw.length < 1 || raw.length > 4) throw new RangeError(`quad value expects 1..4 entries, got ${raw.length}`);
+    return raw.slice();
+  }
+  const tokens = splitTopLevelWords(String(raw));
+  if (tokens.length < 1 || tokens.length > 4) {
+    throw new RangeError(`quad shorthand expects 1..4 tokens, got ${tokens.length} in ${JSON.stringify(String(raw))}`);
+  }
+  return tokens;
+}
+
+export function expandQuadTokens(tokens) {
+  const [a, b = a, c = a, d = b] = tokens;
+  return { top: a, right: b, bottom: c, left: d };
+}
+
+export const CSS_WIDE_KEYWORDS = Object.freeze(['inherit', 'initial', 'unset', 'revert', 'revert-layer']);
