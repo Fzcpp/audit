@@ -6,13 +6,13 @@
   "pathConvention": "所有路径均相对 audit/ 根目录（仓库相对标签），不含机器绝对路径",
   "summary": {
     "gate1Status": "pass",
-    "gate2Status": "pending-m71",
+    "gate2Status": "pass",
     "gate3Status": "pass",
     "gate4Status": "evidence-collected-with-scope-limits",
     "gate5Status": "open-items-documented",
     "gate6Status": "pass",
     "m34WindowValid": false,
-    "m71MergedInCheckout": false,
+    "m71MergedInCheckout": true,
     "ms1DataFlowScenariosPass": true
   },
   "gates": {
@@ -20,13 +20,16 @@
       "id": 1,
       "name": "独立自包含与运行时零 node: 导入",
       "status": "pass",
-      "runtimeSrcScannedFileCount": 83,
+      "runtimeSrcScannedFileCount": 84,
       "runtimeSrcNodeImportCount": 0,
       "runtimeSrcNodeImportSpecifiers": [],
       "runtimeSrcNodeImports": [],
-      "cratesWasmPresentInCheckout": [],
-      "cratesWasmCount": 0,
-      "gitLsFilesCheckedCount": 599,
+      "cratesWasmPresentInCheckout": [
+        "crates/audit-font-shaper/dist/audit_font_shaper.wasm",
+        "crates/audit-layout-kernel/dist/audit_layout_kernel.wasm"
+      ],
+      "cratesWasmCount": 2,
+      "gitLsFilesCheckedCount": 651,
       "trackedTargetPathCount": 0,
       "trackedTargetPaths": [],
       "trackedFontBinaryCount": 0,
@@ -39,52 +42,154 @@
     "gate2": {
       "id": 2,
       "name": "自有 Rust 内核与自有字体 shaping",
-      "status": "pending-m71",
-      "missingComponents": [
-        "m71-layout-kernel",
-        "m72-font-shaper"
-      ],
-      "pendingTag": "pending-m71",
+      "status": "pass",
+      "missingComponents": [],
+      "pendingTag": null,
       "layoutKernel": {
-        "crateDirPresent": false,
-        "cargoTomlPresent": false,
-        "wasmPresent": false,
+        "crateDirPresent": true,
+        "cargoTomlPresent": true,
+        "wasmPresent": true,
         "wasmRelativePath": "crates/audit-layout-kernel/dist/audit_layout_kernel.wasm",
-        "jsSessionPresent": false,
+        "jsSessionPresent": true,
         "jsSessionRelativePath": "kernel/session.mjs",
-        "merged": false,
-        "testFilesPresent": [],
-        "testFileCount": 0
+        "merged": true,
+        "testFilesPresent": [
+          "test/kernel/baseline-equivalence.test.mjs",
+          "test/kernel/crate-hygiene.test.mjs",
+          "test/kernel/r2-regression.test.mjs",
+          "test/kernel/r3-regression.test.mjs",
+          "test/kernel/r4-regression.test.mjs",
+          "test/kernel/session.test.mjs"
+        ],
+        "testFileCount": 6
       },
       "fontShaper": {
-        "crateDirPresent": false,
-        "cargoTomlPresent": false,
-        "wasmPresent": false,
+        "crateDirPresent": true,
+        "cargoTomlPresent": true,
+        "wasmPresent": true,
         "wasmRelativePath": "crates/audit-font-shaper/dist/audit_font_shaper.wasm",
-        "jsLoaderRelativePaths": [],
-        "merged": false,
-        "testFilesPresent": [],
-        "testFileCount": 0
+        "jsLoaderRelativePaths": [
+          "src/font-shaper-rs/index.mjs"
+        ],
+        "merged": true,
+        "testFilesPresent": [
+          "test/font-shaper-rs/font-shaper.test.mjs"
+        ],
+        "testFileCount": 1
       },
       "crateTestsRun": {
-        "executed": false,
-        "fileCount": 0,
-        "totalTests": 0,
-        "totalPass": 0,
+        "executed": true,
+        "fileCount": 8,
+        "totalTests": 33,
+        "totalPass": 33,
         "totalFail": 0,
         "totalSkipped": 0,
-        "allExitZero": false,
-        "perFileResults": []
+        "allExitZero": true,
+        "perFileResults": [
+          {
+            "file": "test/kernel/baseline-equivalence.test.mjs",
+            "executed": true,
+            "exitCode": 0,
+            "passed": true,
+            "tests": 3,
+            "pass": 3,
+            "fail": 0,
+            "skipped": 0,
+            "firstFailure": null
+          },
+          {
+            "file": "test/kernel/crate-hygiene.test.mjs",
+            "executed": true,
+            "exitCode": 0,
+            "passed": true,
+            "tests": 2,
+            "pass": 2,
+            "fail": 0,
+            "skipped": 0,
+            "firstFailure": null
+          },
+          {
+            "file": "test/kernel/r2-regression.test.mjs",
+            "executed": true,
+            "exitCode": 0,
+            "passed": true,
+            "tests": 8,
+            "pass": 8,
+            "fail": 0,
+            "skipped": 0,
+            "firstFailure": null
+          },
+          {
+            "file": "test/kernel/r3-regression.test.mjs",
+            "executed": true,
+            "exitCode": 0,
+            "passed": true,
+            "tests": 6,
+            "pass": 6,
+            "fail": 0,
+            "skipped": 0,
+            "firstFailure": null
+          },
+          {
+            "file": "test/kernel/r4-regression.test.mjs",
+            "executed": true,
+            "exitCode": 0,
+            "passed": true,
+            "tests": 2,
+            "pass": 2,
+            "fail": 0,
+            "skipped": 0,
+            "firstFailure": null
+          },
+          {
+            "file": "test/kernel/session.test.mjs",
+            "executed": true,
+            "exitCode": 0,
+            "passed": true,
+            "tests": 3,
+            "pass": 3,
+            "fail": 0,
+            "skipped": 0,
+            "firstFailure": null
+          },
+          {
+            "file": "test/font-shaper-rs/font-shaper.test.mjs",
+            "executed": true,
+            "exitCode": 0,
+            "passed": true,
+            "tests": 7,
+            "pass": 7,
+            "fail": 0,
+            "skipped": 0,
+            "firstFailure": null
+          },
+          {
+            "file": "test/ms1/rust-kernel-integration.test.mjs",
+            "executed": true,
+            "exitCode": 0,
+            "passed": true,
+            "tests": 2,
+            "pass": 2,
+            "fail": 0,
+            "skipped": 0,
+            "firstFailure": null
+          }
+        ]
       },
       "crateOnlySummary": {
-        "fileCount": 0,
-        "allExitZero": false
+        "fileCount": 7,
+        "allExitZero": true
       },
       "ms1KernelIntegrationTest": {
         "file": "test/ms1/rust-kernel-integration.test.mjs",
-        "executed": false,
-        "passed": false,
-        "reason": "M71 kernel not merged in this checkout (condition test also skipped in test runner)"
+        "executed": true,
+        "exitCode": 0,
+        "passed": true,
+        "tests": 2,
+        "pass": 2,
+        "fail": 0,
+        "skipped": 0,
+        "firstFailure": null
       },
       "siblingCheckoutObservation": null,
       "evidenceFiles": [
@@ -259,21 +364,21 @@
           "timing": {
             "K": 100,
             "pipelineBatchRepetitions": 20,
-            "pipelineFullSlotPathElapsedMs": 872.1066999999999,
-            "pipelineFullSlotPathAmortizedMs": 0.43605334999999995,
-            "pipelineFullSlotPathBatchMedianMs": 44.671400000000176,
+            "pipelineFullSlotPathElapsedMs": 992.2587000000003,
+            "pipelineFullSlotPathAmortizedMs": 0.49612935000000014,
+            "pipelineFullSlotPathBatchMedianMs": 48.79230000000098,
             "pureSlotK": 100,
             "pureSlotBatchRepetitions": 40,
-            "pureSlotTotalElapsedMs": 46.85239999999976,
-            "pureSlotAmortizedPerUpdateMs": 0.011713099999999942,
-            "pureSlotBatchMedianPerUpdateMs": 0.011341999999999644,
+            "pureSlotTotalElapsedMs": 53.17360000000008,
+            "pureSlotAmortizedPerUpdateMs": 0.01329340000000002,
+            "pureSlotBatchMedianPerUpdateMs": 0.013046999999987747,
             "timerResolutionMs": 0.001,
             "quantizationWarning": false,
             "timerNote": "Node v20+ performance.now() 实际分辨率约 1us (0.001ms)，此处 timerResolutionMs 取保守 0.001ms；纯 L1 槽更新路径为 runtime.updateTextSlot（M20 定宽隔离槽 SET_F32/SET_U32 + content 字符串驻留表），管线级路径另含 M53 text-pack 字形实例打包与 uploader staging 写入（不含 GL flush）。measureBatchLoop 固定写同值会触发 same-value 短路，仅作探针记录不作均摊依据",
             "measureBatchLoopProbeResult": {
-              "perUpdateMs": 0.5993375999999998,
+              "perUpdateMs": 0.6921946500000021,
               "summary": {
-                "median": 0.5897744999999985
+                "median": 0.685239500000007
               }
             },
             "hardGateSlotJsMs": 0.05
@@ -679,25 +784,6 @@
           "impact": "纯 Node 数据流指标不能替代点击到完整上屏总墙钟 row.t / syncMs / frameMs 双口径"
         },
         {
-          "item": "自有 Rust 内核（M71）未合入当前 checkout",
-          "evidenceFile": "crates/audit-layout-kernel/dist/audit_layout_kernel.wasm",
-          "actual": {
-            "status": "pending-m71",
-            "wasmPresent": false,
-            "sessionPresent": false
-          },
-          "impact": "M71 条件测试 test/ms1/rust-kernel-integration.test.mjs 按设计 skip；需待 M71 合入后由 Chief 在主工作树补跑"
-        },
-        {
-          "item": "自有字体 shaping crate（M72）未合入当前 checkout",
-          "evidenceFile": "crates/audit-font-shaper/dist/audit_font_shaper.wasm",
-          "actual": {
-            "status": "missing-in-this-checkout",
-            "wasmPresent": false
-          },
-          "impact": "闸 2 如实标明缺少 M72（pending-m72 或 pending-m71），不借用相邻内层 git 仓产物冒充本分支已合入"
-        },
-        {
           "item": "M47 像素门为纯矢量夹具（无文本节点，ink/inkMass 为 notApplicable），非 MS1 组装场景像素达标证据",
           "evidenceFile": "reports/pixel-gates/pixel-gates-results.json",
           "actual": {
@@ -796,28 +882,11 @@
       "name": "Git 卫生（audit/ 与 audit-lab/ 无意外未跟踪垃圾）",
       "status": "pass",
       "gitStatusAvailable": true,
-      "totalChangedOrUntrackedEntries": 4,
-      "ms1ScopeEntries": [
-        {
-          "status": " M",
-          "file": "audit/test/ms1/integration-assembly.test.mjs"
-        },
-        {
-          "status": " M",
-          "file": "audit/test/ms1/rust-kernel-integration.test.mjs"
-        },
-        {
-          "status": " M",
-          "file": "audit/tools/ms1/pipeline.mjs"
-        },
-        {
-          "status": " M",
-          "file": "audit/tools/ms1/run-ms1-audit.mjs"
-        }
-      ],
+      "totalChangedOrUntrackedEntries": 0,
+      "ms1ScopeEntries": [],
       "unexpectedEntries": [],
       "unexpectedCount": 0,
-      "ms1ScopeFileCount": 4,
+      "ms1ScopeFileCount": 0,
       "note": "严格只应出现 audit/tools/ms1、audit/test/ms1、audit/reports/ms1（或自定义 --out 目录）下的 M73 文件"
     }
   }

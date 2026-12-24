@@ -1,6 +1,6 @@
 # 10 · 工程手册：仓库拓扑、命令、Chrome 锁/槽、腾讯云执行机与数据格式契约
 
-> 本手册面向在 `audit` 与 `audit-lab` 上干活的执行 agent、评审与 Chief 发布人。所有命令的参数名均**实读脚本源码核对**；命令示例默认在 **Git Bash**（Windows，`bash.exe`）中执行，PowerShell 差异处单独给出。与 `DECISIONS.md` 的对应关系：ADR-001/003/016（双仓双 `.git` 轨与 gitlink 禁令）、ADR-015（全链路 LF 规范字节）、ADR-018（腾讯云执行机与锁隔离）、ADR-019（AIR1 区段冻结与扩展区段契约）、ADR-020（Tower 默认继承模型与 503/断流保留 worktree 现场接续纪律）、**ADR-021（MS1 用户拍板：布局与字体 Rust 核心收归 audit 自有 crate `crates/audit-layout-kernel`（M71，合并后以 `git log` 为准）与 `crates/audit-font-shaper`（M72 已合入），外部 `typora-wt-audit` 降级为只读对拍 oracle；`dist/*.wasm` 提交入库，`target/` 与字体二进制永不入库，改 Rust 源码必须重编 `dist/`）**。自有 Rust crate 的构建与重编命令见 [`../README.md`](../README.md)「Rust 自有 crate 构建与直接使用」小节；MS1 停点（方案 A）与六道闸入口见 [`09-CURRENT-STATUS-AND-ROADMAP.md`](09-CURRENT-STATUS-AND-ROADMAP.md) §1.2–§1.3（M73 合入后运行 `node tools/ms1/run-ms1-audit.mjs`）。
+> 本手册面向在 `audit` 与 `audit-lab` 上干活的执行 agent、评审与 Chief 发布人。所有命令的参数名均**实读脚本源码核对**；命令示例默认在 **Git Bash**（Windows，`bash.exe`）中执行，PowerShell 差异处单独给出。与 `DECISIONS.md` 的对应关系：ADR-001/003/016（`audit` 引擎独立仓双 `.git` 轨、Tower 普通文件跟踪与镜像发布纪律）、**ADR-022（MS1 收口用户拍板：`Fzcpp/audit` 与 `Fzcpp/audit-lab` 转为 GitHub 公开开源仓 `public`、许可证保持 PolyForm Noncommercial 1.0.0 且与主仓 `lowpoly-game` `LICENSE` 正文一致、`package.json` `private: true` 仅防误发 npm、不发公共 npm 包且不为 `audit` 单独开 Pages；`audit-lab` 经用户明确点名以 `games/audit-lab` 子模块接入根仓 `main`——修订 ADR-001/H7 私有定位与 ADR-016 中 `audit-lab` 不挂 gitlink 的旧约定，`audit` 引擎本体仍不挂根仓 gitlink）**、ADR-015（全链路 LF 规范字节）、ADR-018（腾讯云执行机与锁隔离）、ADR-019（AIR1 区段冻结与扩展区段契约）、ADR-020（Tower 默认继承模型与 503/断流保留 worktree 现场接续纪律）、**ADR-021（MS1 用户拍板：布局与字体 Rust 核心收归 audit 自有 crate `crates/audit-layout-kernel`（M71 已合入主干 merge `142a554`）与 `crates/audit-font-shaper`（M72 已合入），外部 `typora-wt-audit` 降级为只读对拍 oracle；`dist/*.wasm` 提交入库，`target/` 与字体二进制永不入库，改 Rust 源码必须重编 `dist/`）**。自有 Rust crate 的构建与重编命令见 [`../README.md`](../README.md)「Rust 自有 crate 构建与直接使用」小节；MS1 停点（方案 A）与六道闸入口见 [`09-CURRENT-STATUS-AND-ROADMAP.md`](09-CURRENT-STATUS-AND-ROADMAP.md) §1.2–§1.3（M73 已合入 merge `7cc4dcb`，正式报告已生成于 `reports/ms1/`，重跑命令 `node tools/ms1/run-ms1-audit.mjs`）。
 >
 > 阅读顺序与边界：硬约束见 `../AGENTS.md`（许可证 PolyForm Noncommercial 1.0.0、H1–H8 边界、文档白名单 **13 篇（00～11 与 `DECISIONS.md`）**），当前进度见 [`09-CURRENT-STATUS-AND-ROADMAP.md`](09-CURRENT-STATUS-AND-ROADMAP.md)，数据出处与数字见 [`11-EVIDENCE-LEDGER.md`](11-EVIDENCE-LEDGER.md)，硬门与像素判据见 [`06-QUALITY-GATES-AND-MILESTONES.md`](06-QUALITY-GATES-AND-MILESTONES.md) 与 [`00-VISION-AND-BOUNDARIES.md`](00-VISION-AND-BOUNDARIES.md)。本文不再另立门值。
 
@@ -15,8 +15,8 @@ D:/Projects2027/lowpoly-game/                         ← 外层主工作树（�
 │  分支：tower-base-20261224（Tower 本地集成分支；绝不 push 到根仓 origin/main）
 │  外层 .git 跟踪：
 │    - audit/**            普通文件（mode 100644），外层 .git 里没有 audit/.git 记录
-│    - audit-lab/**        普通文件（mode 100644），外层 .git 里没有 audit-lab/.git 记录
-│    - games/<id>          gitlink（mode 160000，submodule；audit 会话绝不碰）
+│    - audit-lab/**        普通文件（mode 100644；仅在 tower-base 跟踪线上如此；根仓 main 上 audit-lab 改由 games/audit-lab 子模块承载，见 ADR-022）
+│    - games/<id>          gitlink（mode 160000，submodule；audit 会话绝不碰——含用户已点名授权由 Chief 维护的 games/audit-lab）
 │    - typora              gitlink（mode 160000；audit 会话绝不碰）
 │  外层 .gitignore 不含 audit/.git 特殊规则，但 git 在外层 add 时若看到子目录含 .git 会警告并加成 gitlink！
 │    → 因此在外层 worktree 中：① 正常情况下 Tower 的 audit/ 没有内层 .git，逐文件 pathspec add；
@@ -24,16 +24,16 @@ D:/Projects2027/lowpoly-game/                         ← 外层主工作树（�
 │        并每次用 `git ls-files --stage audit` 检查 mode 全是 100644（出现 160000 立即停下修正）。
 │
 ├── audit/                                            ← 在主检出里带【内层独立 .git】
-│   ├── .git/        独立 git 仓库：origin = https://github.com/Fzcpp/audit.git（private，main）
-│   │                PolyForm Noncommercial 1.0.0；远端 HEAD 由 Chief 同步发布更新
+│   ├── .git/        独立 git 仓库：origin = https://github.com/Fzcpp/audit.git（public 公开开源仓，main，ADR-022）
+│   │                PolyForm Noncommercial 1.0.0（与主仓 LICENSE 正文一致）；package.json private:true 仅防误发 npm；远端 HEAD 由 Chief 同步发布更新
 │   ├── docs/        13 篇固定文件名文档（00～11 + DECISIONS.md）
-│   ├── src/  tools/  test/  reports/  prototypes/  compiler(规划中)
-│   └── typora-baseline.json   指向外部只读基线 ../typora-wt-audit（c8b2f04）
+│   ├── src/  tools/  test/  reports/  prototypes/  crates/  kernel/  compiler(规划中)
+│   └── typora-baseline.json   指向外部只读基线 ../typora-wt-audit（c8b2f04，只读对拍 oracle）
 │
 ├── audit-lab/                                        ← 在主检出里带【内层独立 .git】
-│   ├── .git/        独立 git 仓库：origin = https://github.com/Fzcpp/audit-lab.git（private，main）
+│   ├── .git/        独立 git 仓库：origin = https://github.com/Fzcpp/audit-lab.git（public 公开开源仓，main，ADR-022）
 │   ├── data/        由 npm run refresh 生成、必须入库（LF 规范字节）
-│   └── site/        由 npm run build 生成、.gitignore 忽略、不入库
+│   └── site/        由 npm run build 生成、.gitignore 忽略、不入库（根仓 main 以 games/audit-lab 子模块接入，由 Chief 发布）
 │
 ├── typora-wt-audit/                                  ← typora 锁定只读工作树（HEAD = c8b2f04，绝不写入）
 ├── games/<id>/                                       ← 游戏只读源码 / site 输入（绝不修改，H1）
@@ -51,19 +51,19 @@ D:/Projects2027/lowpoly-game/.tower/worktrees/wt-N/   ← 每个 Tower worker �
 
 | 层级 | 本地路径 | `.git` 归属 / 远端 | 跟踪方式与 mode | 谁提交 / 推送 |
 |---|---|---|---|---|
-| 外层根仓 Tower 集成线 | `D:\Projects2027\lowpoly-game`（及 `.tower/worktrees/wt-N`） | 根仓 `.git`，本地分支 `tower-base-20261224`；根仓 `origin` 为 `https://github.com/Fzcpp/lowpoly-game.git` | `audit/**` 与 `audit-lab/**` 为**普通文件（`100644`）**，**严禁 `160000` gitlink** | worker 在各自 worktree 分支 commit（**不 push**）；Tower 独立 reviewer 评审 PASS 后由 Tower 合并进 `tower-base-20261224`；**任何 audit worker 都不 push 根仓、不碰根仓 `main`** |
-| `audit` 内层独立仓 | `D:\Projects2027\lowpoly-game\audit\.git`（仅主检出，不进 Tower worktree） | `https://github.com/Fzcpp/audit.git`（private，`main`） | 普通仓库文件（`100644`/`100755`），忽略 `out/`、`verify-output/` 等 | **Chief（或 Chief 明确授权的发布步骤）**在合并后从内层 `.git` 提交并 push 到 `Fzcpp/audit` |
-| `audit-lab` 内层独立仓 | `D:\Projects2027\lowpoly-game\audit-lab\.git`（仅主检出） | `https://github.com/Fzcpp/audit-lab.git`（private，`main`） | 普通仓库文件；`data/`、`tools/` 入库，`site/` 不入库 | 同上，由 Chief 同步发布到 `Fzcpp/audit-lab` |
+| 外层根仓 Tower 集成线 | `D:\Projects2027\lowpoly-game`（及 `.tower/worktrees/wt-N`） | 根仓 `.git`，本地分支 `tower-base-20261224`；根仓 `origin` 为 `https://github.com/Fzcpp/lowpoly-game.git` | 在 `tower-base` 跟踪线上 `audit/**` 与 `audit-lab/**` 为**普通文件（`100644`）**，**严禁在 Tower 分支造 `160000` gitlink**（根仓 `main` 上的 `games/audit-lab` gitlink 只由 Chief 在根仓发布分支操作） | worker 在各自 worktree 分支 commit（**不 push**）；Tower 独立 reviewer 评审 PASS 后由 Tower 合并进 `tower-base-20261224`；**任何 audit worker 都不 push 根仓、不碰根仓 `main`** |
+| `audit` 内层独立仓（公开开源） | `D:\Projects2027\lowpoly-game\audit\.git`（仅主检出，不进 Tower worktree） | `https://github.com/Fzcpp/audit.git`（**public**，`main`，ADR-022 由私有转公开；`package.json` `private: true` 仅防误发 npm） | 普通仓库文件（`100644`/`100755`），忽略 `out/`、`verify-output/` 等 | **Chief（或 Chief 明确授权的发布步骤）**在合并后从内层 `.git` 提交并 push 到公开仓 `Fzcpp/audit`；不挂根仓 `audit` gitlink |
+| `audit-lab` 内层独立仓（公开开源）+ 总站子模块 | `D:\Projects2027\lowpoly-game\audit-lab\.git`（仅主检出内层仓） | `https://github.com/Fzcpp/audit-lab.git`（**public**，`main`，ADR-022 由私有转公开） | 普通仓库文件；`data/`、`tools/` 入库，`site/` 不入库。接入总站后在根仓 `main` 上以 **`games/audit-lab`** `160000` gitlink 登记（用户点名授权，ADR-022） | 内层仓由 Chief 同步发布到 `Fzcpp/audit-lab`；`games/audit-lab` 子模块 gitlink 与根仓 `.gitmodules`/`main` 推送由 Chief 按根仓发布流程执行 |
 | 外部只读基线 | `typora-wt-audit/`、`games/<id>/` | typora / 各游戏各自 git | 只读 | **只读**，audit 代码与测试绝不写这些目录 |
 
 ### 1.2 每次 Tower 合并后，从主检出 `audit/` 同步发布到 `Fzcpp/audit` 的安全 SOP（Chief / 获授权执行者专用）
 
-> **普通 worker 不做本节发布**：worker 只在自己的 worktree 内 `git add -- <明确路径>` + `git commit`（不 push），然后 `tower.complete`。本节供 Chief 在 Tower 分支合并进 `tower-base-20261224` 之后执行，把外层已合并内容镜像进主检出的内层 `.git` 并推到私有仓。
+> **普通 worker 不做本节发布**：worker 只在自己的 worktree 内 `git add -- <明确路径>` + `git commit`（不 push），然后 `tower.complete`。本节供 Chief 在 Tower 分支合并进 `tower-base-20261224` 之后执行，把外层已合并内容镜像进主检出的内层 `.git` 并**同步公开仓 `Fzcpp/audit` 推送**。
 >
 > **铁律**：
 > - 全程只在 `D:/Projects2027/lowpoly-game/audit`（内层 `.git` 所在目录）里为 `Fzcpp/audit` 提交；在外层根仓目录里只为 Tower 提交 `audit/...` 相对路径普通文件。
-> - **绝不推根仓 `origin`**（`Fzcpp/lowpoly-game`）、绝不改 `.gitmodules`、绝不把 `audit` 做成 gitlink、绝不触发 Pages `Deploy game hub`。
-> - **绝不裸跑 `git ls-remote` 或不带认证的 `git fetch` 查私有仓**（Windows 会弹出 GitHub 登录框卡住 agent）；远端查询一律用带 `Bearer` token 的 GitHub REST API，且先设 `GIT_TERMINAL_PROMPT=0 GCM_INTERACTIVE=never`。
+> - **绝不推根仓 `origin`**（`Fzcpp/lowpoly-game`）、在 `audit` 引擎镜像同步中绝不改 `.gitmodules`、绝不把 `audit` 做成 gitlink、绝不为 `audit` 单独开 Pages（`Deploy game hub` 仅由根仓正常发布或 Chief 按 ADR-022 发布 `games/audit-lab` 子模块时经根仓 `main` 流程触发，不由本节 `audit` 内层同步触发）。`audit-lab` 子模块接入 `games/audit-lab` 属 ADR-022 单独授权的根仓发布步骤（见步骤 7），不在 `audit/` 内层仓操作。
+> - **避免裸跑 `git ls-remote` 或不带认证的 `git fetch` 查远端（公开仓同样如此）**：目的是**避免凭据混乱与 Windows GitHub 登录框卡住 agent**，并非公开仓不带 token 不可读；远端查询一律用带 `Bearer` token 的 GitHub REST API，且先设 `GIT_TERMINAL_PROMPT=0 GCM_INTERACTIVE=never`。
 > - 禁止 `git add -A`、`git add .`、`git commit -a`、**禁止 `git add -f`**（防把 `out/`、`node_modules/` 或内层 `.git` 强塞进去）。
 
 #### 步骤 1：在内层仓确认 HEAD 与工作区现状（先盘点再同步，不盲目覆盖未推送提交）
@@ -101,8 +101,8 @@ if (!tok) { console.error("缺少 GITHUB_TOKEN / GH_TOKEN 环境变量"); proces
   console.log("remote main sha =", data.sha, "msg =", JSON.stringify(data.commit && data.commit.message ? data.commit.message.split("\n")[0] : ""));
 })().catch((e) => { console.error(e.message); process.exit(1); });
 '
-# 私有仓同样要求 private=true（可选核）：
-# 调 GET /repos/Fzcpp/audit 只输出 { private: d.private, default_branch: d.default_branch }，确认 private === true
+# 公开仓核验（可选，ADR-022 后 GitHub 仓应为 public，package.json 的 private:true 仅防 npm 误发）：
+# 调 GET /repos/Fzcpp/audit 只输出 { private: d.private, visibility: d.visibility, default_branch: d.default_branch }，确认 private === false
 ```
 
 #### 步骤 3：把已合并到外层 `tower-base` 的文件同步到内层工作区（只同步本次发布清单）
@@ -198,9 +198,9 @@ execFileSync("git", ["push", "origin", "HEAD:main"], { cwd: "D:/Projects2027/low
 
 push 后**再次调用步骤 2 的 `GET /repos/Fzcpp/audit/commits/main` API**，核对返回的 `data.sha` 严格等于本地刚提交的 `git rev-parse HEAD`。若 `git push` 被拒（non-fast-forward，说明远端有本地内层 `.git` 未包含的提交），**严禁 `--force` 强推覆盖**；先用带临时 `http.extraheader` 的 `git fetch origin main`（同样带 `GIT_TERMINAL_PROMPT=0 GCM_INTERACTIVE=never`）取回 `FETCH_HEAD`，检查差异并与 Chief 确认合并方式后重走测试再推。
 
-#### 步骤 7：`audit-lab` 私有仓同步（同理）
+#### 步骤 7：`audit-lab` 公开仓同步与总站 `games/audit-lab` 子模块发布
 
-当 `audit` 的报告更新且希望看板数据同步到私有仓 `Fzcpp/audit-lab` 时：
+当 `audit` 的报告更新且希望看板数据同步到公开开源仓 `Fzcpp/audit-lab`（并已按 ADR-022 接入总站 `main`）时：
 
 1. 在已合并好代码与报告的工作树（或主检出 `audit-lab`）里先跑：
    ```bash
@@ -210,8 +210,9 @@ push 后**再次调用步骤 2 的 `GET /repos/Fzcpp/audit/commits/main` API**�
    npm run build        # 生成 site/ 并校验所有 raw 指针与 ?v=（site/ 不入库）
    git status --short   # 只应出现 data/**、README.md、DATA-CONTRACT.md 等预期改动（site/ 已被忽略）
    ```
-2. 用 `git add -- data/report.json data/raw/<明确文件> README.md`（显式路径）提交内层 `.git`，再用步骤 6 完全相同的临时 `http.extraheader` + `GIT_TERMINAL_PROMPT=0 GCM_INTERACTIVE=never` 方式 `git push origin HEAD:main` 到 `Fzcpp/audit-lab`，并用 `GET /repos/Fzcpp/audit-lab/commits/main` 核对 SHA。
-3. 外层 Tower 侧若 `audit-lab/README.md` 或 `data/**` 由并行任务改了，外层提交同样只用 `git add -- audit-lab/README.md ...` 普通文件路径；**不在根仓 `.gitmodules` 登记、不建 `games/audit-lab` gitlink、不登记 `hub/`**。
+2. 用 `git add -- data/report.json data/raw/<明确文件> README.md`（显式路径）提交内层 `.git`，再用步骤 6 完全相同的临时 `http.extraheader` + `GIT_TERMINAL_PROMPT=0 GCM_INTERACTIVE=never` 方式 `git push origin HEAD:main` 到公开仓 `Fzcpp/audit-lab`，并用 `GET /repos/Fzcpp/audit-lab/commits/main` 核对 SHA（确认 `GET /repos/Fzcpp/audit-lab` 返回 `private: false`）。
+3. **总站 `main` 子模块发布（ADR-022 用户点名授权，M74 旧「不登记 `.gitmodules`/不建 gitlink」约定已由 ADR-022 更新）**：先确认刚 push 的 commit 已在远端 `Fzcpp/audit-lab` `main` 上（上一步 API 返回 `data.sha` 等于本地 `git rev-parse HEAD`），再由 Chief 在根仓独立发布分支把 `games/audit-lab` gitlink bump 到该 commit（`.gitmodules` 保持 `[submodule "games/audit-lab"]` `path = games/audit-lab`、`url = https://github.com/Fzcpp/audit-lab.git`），用明确 pathspec `git add .gitmodules games/audit-lab`（按根仓实际变更文件列全）提交并走根仓 `main` 合并/push 流程，等 `Deploy game hub` CI 成功。根仓 `lowpoly.json`/hub 卡片是否收录 `audit-lab` 亦按用户点名授权由 Chief 处理，普通 worker 不动。
+4. 外层 Tower 侧若 `audit-lab/README.md` 或 `data/**` 由并行任务改了，在 `tower-base-20261224` 上外层提交仍只用 `git add -- audit-lab/README.md ...` 普通文件路径；**Tower `tower-base` 分支上绝不出现 `audit-lab` 或 `games/audit-lab` 的 `160000` gitlink，普通 worker 绝不修改根仓 `.gitmodules` 或 bump 任何 gitlink**。
 
 ---
 
@@ -234,6 +235,7 @@ push 后**再次调用步骤 2 的 `GET /repos/Fzcpp/audit/commits/main` API**�
 ```
 
 - **零第三方运行时依赖**：`dependencies` 与 `devDependencies` 均未定义，`audit` 目录**不需要也不能在文档/常规开发阶段跑 `npm install`**。本机 Node 实测为 `v24.15.0`，腾讯云执行机为 `v22.14.0`（`>=20` 均满足）。
+- **`private: true` 的含义（ADR-022）**：GitHub 仓 `Fzcpp/audit` 已是公开开源仓（`public`），`package.json` 的 `"private": true` 只是防止误执行 `npm publish` 把包发到公共 npm registry，许可证 `PolyForm-Noncommercial-1.0.0` 与主仓 `LICENSE` 正文一致。
 - **为什么 `npm test` 不加任何参数**：`scripts.test` 固定为 `'node --test'`。不带路径参数的 `node --test` 会自动递归发现 `test/**/*.test.mjs`（以及符合默认命名规则的测试文件），因此新测试直接新建 `test/<feature>/<name>.test.mjs`，**不要改 `package.json` 去罗列测试文件列表**（多 agent 并行必冲突，`AGENTS.md` §2.3 明令保护）。
 - **子集运行陷阱（已在 Node 24.15.0 实测复现）**：
   - ❌ `node --test test/ir` —— **失败**（`pass 0, fail 1`）：Node 24 的 test runner 不会把裸目录参数当作目录递归展开，而是尝试把 `test/ir` 当测试文件执行并报 `'test failed'`。
@@ -630,7 +632,7 @@ ssh audit-tencent '
      ssh audit-tencent "sudo -n dpkg --configure -a"
      ```
      等它完全退出返回 0 后，再单独跑后续单条 apt 命令；修完复测 `sudo -n dpkg --audit` 应为空。**任何情况下都不要为了「抢锁」去删 `/var/lib/dpkg/lock` 文件。**
-7. **Token 不落远端**：不在服务器上保存 token 明文（`.env`、脚本、shell history、git remote URL 都禁止）；远端只跑验证，**不从远端执行 `git push`**。需要私有仓代码时一律本地 `git archive` + `tar`/`scp` 上传快照。
+7. **Token 不落远端**：不在服务器上保存 token 明文（`.env`、脚本、shell history、git remote URL 都禁止）；远端只跑验证，**不从远端执行 `git push`**。需要向远端传仓库代码快照时一律优先本地 `git archive` + `tar`/`scp` 上传快照（避开主站 HTTPS 超时与凭据残留）。
 
 ---
 
@@ -664,7 +666,7 @@ ssh audit-tencent '
 ### 5.3 防 `git add -f` 事故（force add 忽略产物是严重违规）
 
 - `audit/.gitignore` 忽略 `node_modules/`、`out/`、`verify-output/`、`.cache/`、`*.log`；`audit-lab/.gitignore` 忽略 `node_modules/`、`site/`、`*.log`、`*.tmp`。
-- **任何情况下严禁 `git add -f` / `git add --force`**（任务单与 `AGENTS.md` 明令禁止）：它会把本地临时实验输出、打包 bundle、测试截图、远端下载产物硬塞进仓库提交，造成评审 diff 爆炸、私有仓混入本机路径或不可复现大文件。
+- **任何情况下严禁 `git add -f` / `git add --force`**（任务单与 `AGENTS.md` 明令禁止）：它会把本地临时实验输出、打包 bundle、测试截图、远端下载产物硬塞进仓库提交，造成评审 diff 爆炸、仓库混入本机路径或敏感信息/不可复现大文件。
 - 如果某个你**认为应该入库**的文件被 `.gitignore` 忽略了：
   1. 先用 `git check-ignore -v <path>` 查看是哪一条规则忽略了它；
   2. 若它是合法源码/报告/测试夹具（如 `test/fixtures/...` 被某条宽泛规则误伤），正确的修法是**在你有权限改 `.gitignore` 的前提下**给 `.gitignore` 加精确例外（如 `!test/fixtures/...`）或调整目录命名避开忽略规则，并跑 `npm test` 验证；若 `.gitignore` 不在你的 scope 内，**停下来报 Chief / 用 `tower.finding` 反馈**，绝不自己 `git add -f` 绕过。
@@ -862,7 +864,7 @@ try {
 | 远端 `npm test` 显示 `5 skipped` | 干净 `audit` 独立快照没有外部 `games/` 或 `typora-wt-audit/`，相关测试按设计 `t.skip` | 正常设计行为；确认 `fail = 0` 并记录实际 `pass/fail/skip`，需跑集成断言时配置 `AUDIT_TYPORA_ROOT`/`AUDIT_GAMES_ROOT` |
 | Windows 上 MD/JSON 测试字符串比较失败，Linux 全过 | `core.autocrlf=true` 把工作区文本检出成 CRLF | 测试读取后 `.replace(/\r\n?/g, '\n')`；仓库 `.gitattributes` 配 `* text=auto eol=lf`（`*.png binary`）并用 `git ls-files --eol` 核对 index 为 `lf` |
 | 外层 `git status` 把 `audit` 显示成单个子模块 / `git add` 警告 adding embedded git repository | 在带内层 `.git` 的目录里对外层用了裸 `git add audit` | 绝不 `git add audit`；用明确文件路径 `git add -- audit/docs/09-...md`；若已误 stage 成 gitlink，用 `git reset HEAD -- audit`（内层路径未提交修改不会丢）后重新逐文件 add，核对 mode `100644` |
-| 查私有仓 `main` SHA 时命令卡住、弹出 GitHub 登录窗口 | 裸跑了不带认证的 `git ls-remote` / `git fetch` | 停止裸 `git` 网络查询；远端核对改调 `GET https://api.github.com/repos/<owner>/<repo>/commits/<branch>` 带 `Authorization: Bearer` + `User-Agent`；push 必须带 `GIT_TERMINAL_PROMPT=0 GCM_INTERACTIVE=never` 和临时 `http.extraheader` |
+| 查远端仓 `main` SHA 时命令卡住、弹出 GitHub 登录窗口（公开仓同样可能发生） | 裸跑了不带认证的 `git ls-remote` / `git fetch`（凭据混乱或 GCM 弹窗） | 停止裸 `git` 网络查询（公开仓统一走认证 API 是为了避免凭据混乱与弹窗，并非无 token 不可读）；远端核对改调 `GET https://api.github.com/repos/<owner>/<repo>/commits/<branch>` 带 `Authorization: Bearer` + `User-Agent`；push 必须带 `GIT_TERMINAL_PROMPT=0 GCM_INTERACTIVE=never` 和临时 `http.extraheader` |
 | 远端 `git clone github.com/...` 长时间超时 | 腾讯云访问 GitHub 主站 HTML/HTTPS 偶发超时 | 本地 `git archive` 或 `tar --exclude` + SSH 管道传快照到 `~/audit-work/<任务>/` |
 | 远端 ESM 脚本 `import 'playwright'` 找不到包 | Playwright 在 `/opt/audit-runner-tools/node_modules`，ESM 不读 `NODE_PATH` | 用 `createRequire('/opt/audit-runner-tools/package.json')('playwright')`，并设 `PLAYWRIGHT_BROWSERS_PATH=/opt/audit-runner-tools/ms-playwright` |
 | `audit-tencent` 上 `apt`/`dpkg` 报锁被占用或半配置中断 | 并发跑了多个 apt/dpkg 进程 | 先 `ps` + `sudo -n fuser` 查占用，等别人 dpkg 自然结束、停掉自己多余进程后，单独串行跑一次 `sudo -n dpkg --configure -a`；绝不删 dpkg lock 文件 |

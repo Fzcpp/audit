@@ -8,7 +8,7 @@
 
 - typora 基线 commit **`c8b2f0486828f30492b4a9345bcd1f486a4a868e`**（短 sha **`c8b2f04`**，PR #284），只读工作树 `D:/Projects2027/lowpoly-game/typora-wt-audit`（已实测 `git rev-parse HEAD` 为该值）。代码引用写相对 typora 仓根的 `路径:行号`（默认均在 `c8b2f04` 实测核对）；游戏引用写 `games/<id>/...:行号`（只读子仓版本同 `02` §0.1：`clash-royale` `e75e363`、`boxhead` `069f3d2`、`sheep-sheep` `df3e7e0`、`brick-breaker` `9ca408f`）。
 - 配置入口环境变量：`AUDIT_TYPORA_ROOT`（默认解析到 `audit` 同级 `../typora-wt-audit`，锁定清单 `audit/typora-baseline.json`）与 `AUDIT_GAMES_ROOT`（默认 `../games`；worktree 中空 submodule 目录回退经 git common-dir 定位主仓根，规则同 `02` §0.1）。
-- GitHub 目标仓 `Fzcpp/audit`（private，<https://github.com/Fzcpp/audit.git>），许可证 PolyForm Noncommercial 1.0.0。本地路径 `D:\Projects2027\lowpoly-game\audit`；Tower 模式下作为本地集成分支 `tower-base-20261224` 的普通目录 `audit/**` 跟踪（不进根仓 `main`/`origin/main`、不改根仓 `.gitmodules`/`.gitignore`/gitlink、不触发 Pages CI），每次 Tower 合并后由 Chief 同步发布到 `Fzcpp/audit`（独立 git 历史），本地 `lowpoly-game/audit` 同时维护指向 `Fzcpp/audit` 的独立 `.git`。
+- GitHub 目标仓 `Fzcpp/audit`（**public 公开开源仓**，<https://github.com/Fzcpp/audit.git>，ADR-022 由私有转公开），许可证 PolyForm Noncommercial 1.0.0（与主仓 `lowpoly-game` `LICENSE` 正文一致；`package.json` `private: true` 仅防误发 npm）。本地路径 `D:\Projects2027\lowpoly-game\audit`；Tower 模式下作为本地集成分支 `tower-base-20261224` 的普通目录 `audit/**` 跟踪（不进根仓 `main`/`origin/main`、不改根仓 `.gitmodules`/`.gitignore`/gitlink、不触发 Pages CI），每次 Tower 合并后由 Chief 同步发布到 `Fzcpp/audit`（独立 git 历史），本地 `lowpoly-game/audit` 同时维护指向 `Fzcpp/audit` 的独立 `.git`。
 - 标记约定：【代码实证】在锁定代码或原始 JSON 上直接核对/复算；【估算/推断】由代码与旧 profile 外推、未经新浏览器计时验证；【未证实待验】必须由 M0b/M1 浏览器实验闭环。本阶段未启动浏览器、未跑任何渲染测试。
 - `c8b2f04` 判定语料 `conformance/cases.json` 实测 **208 例、`next = 221`**；旧文档文首历史计数不作为门分母。
 
