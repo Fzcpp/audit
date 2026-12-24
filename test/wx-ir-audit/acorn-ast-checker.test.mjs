@@ -413,7 +413,17 @@ test('src/ scan is fast, 0 errors and 0 warnings; vendored acorn.mjs scans clean
   const report = checkWxSources({ inputs: [path.join(AUDIT_DIR, 'src')], cwd: AUDIT_DIR });
   const elapsed = performance.now() - t0;
   assert.equal(report.pass, true);
-  assert.equal(report.filesScanned, 89);
+  const expectedSrcFiles = (function countJs(dir) {
+    let n = 0;
+    for (const e of fs.readdirSync(dir, { withFileTypes: true })) {
+      const p = path.join(dir, e.name);
+      if (e.isDirectory()) n += countJs(p);
+      else if (/.(mjs|js)$/.test(e.name)) n += 1;
+    }
+    return n;
+  })(path.join(AUDIT_DIR, "src"));
+  assert.ok(expectedSrcFiles > 0);
+  assert.equal(report.filesScanned, expectedSrcFiles);
   assert.equal(report.errorCount, 0);
   assert.equal(report.warnCount, 0);
   assert.equal(report.parseFallbackCount, 0, 'all audit/src files parse cleanly with Acorn');
