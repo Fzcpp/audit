@@ -152,44 +152,85 @@ test('delta probe integrates with real M20 DirtyTracker / store.takeDirty dirtyR
   assert.deepEqual(layout.collectFromDirtyRanges(runtime.getDirty(handle).dirtyRanges), [], 'after takeDirty no dirty ranges -> zero changed slots');
 });
 
-test('O(changed-slots) complexity: doubling K (16/32/64) yields < 3.5x time growth (measured min of 5 batches after 200 warmup, 20000 iterations each)', () => {
+test('delta probe preserves every dirty range across internal _rangeCap growth (K = 127, 128, 129, 200, 256, 500 > default 128)', () => {
+  // Regression guard: previously _readAndMergeRanges captured sArr/eArr BEFORE _ensureRangeCapacity resized them,
+  // silently writing merged ranges into the stale array and returning all-zero ranges -> 0 dirty slots for K > 128.
   const layout = makeUniformLayout(2048);
-  const ranges16 = makeStridedRanges(16, 2048);
+  for (const k of [127, 128, 129, 200, 255, 256, 257, 500]) {
+    const ranges = makeStridedRanges(k, 2048);
+    const out = layout.collectFromDirtyRanges(ranges);
+    assert.equal(out.length, k, `K=${k} dirty ranges must yield all ${k} slots (got ${out.length})`);
+    assert.equal(new Set(out).size, k, `K=${k} yielded unique slot ids`);
+  }
+});
+
+test('O(changed-slots) complexity: work visits scale exactly with K and interleaved timing ratio stays linear (K=32/128/256)', () => {
+  const layout = makeUniformLayout(2048);
   const ranges32 = makeStridedRanges(32, 2048);
-  const ranges64 = makeStridedRanges(64, 2048);
-  const out = [];
+  const ranges128 = makeStridedRanges(128, 2048);
+  const ranges256 = makeStridedRanges(256, 2048);
 
-  // Interleave warmups and measure layout-level raw probe (preallocated buffer or fresh array).
-  const r16 = benchMinBatch(() => layout.collectFromDirtyRanges(ranges16));
-  const r32 = benchMinBatch(() => layout.collectFromDirtyRanges(ranges32));
-  const r64 = benchMinBatch(() => layout.collectFromDirtyRanges(ranges64));
+  const checkK = (ranges, k) => {
+    layout.resetStats();
+    const out = layout.collectFromDirtyRanges(ranges);
+    assert.equal(out.length, k, `emitted ${k} unique slots for K=${k}`);
+    assert.equal(layout.stats.emittedSlots, k, "emittedSlots equals K");
+    assert.ok(layout.stats.strideVisits >= k && layout.stats.strideVisits <= k * 2, `strideVisits (${layout.stats.strideVisits}) bounded linearly by K=${k}, independent of N=2048`);
+  };
+  checkK(ranges32, 32);
+  checkK(ranges128, 128);
+  checkK(ranges256, 256);
 
-  out.push({ metric: 'K=16', usPerCall: Number((r16.minMsPerCall * 1000).toFixed(4)), medianUs: Number((r16.medianMsPerCall * 1000).toFixed(4)) });
-  out.push({ metric: 'K=32', usPerCall: Number((r32.minMsPerCall * 1000).toFixed(4)), medianUs: Number((r32.medianMsPerCall * 1000).toFixed(4)) });
-  out.push({ metric: 'K=64', usPerCall: Number((r64.minMsPerCall * 1000).toFixed(4)), medianUs: Number((r64.medianMsPerCall * 1000).toFixed(4)) });
+  const warm = (fn) => { for (let i = 0; i < 500; i += 1) fn(i); };
+  const f32 = () => layout.collectFromDirtyRanges(ranges32);
+  const f128 = () => layout.collectFromDirtyRanges(ranges128);
+  const f256 = () => layout.collectFromDirtyRanges(ranges256);
+  warm(f32); warm(f128); warm(f256);
 
-  const ratio32to16 = r32.minMsPerCall / r16.minMsPerCall;
-  const ratio64to32 = r64.minMsPerCall / r32.minMsPerCall;
-  const ratio64to16 = r64.minMsPerCall / r16.minMsPerCall;
-  out.push({ metric: 'ratios', ratio32over16: Number(ratio32to16.toFixed(3)), ratio64over32: Number(ratio64to32.toFixed(3)), ratio64over16: Number(ratio64to16.toFixed(3)) });
+  const s32 = [], s128 = [], s256 = [];
+  const iters = 12000;
+  const batch = (fn) => {
+    const t0 = performance.now();
+    for (let i = 0; i < iters; i += 1) fn(i);
+    return (performance.now() - t0) / iters;
+  };
+  for (let b = 0; b < 7; b += 1) {
+    s32.push(batch(f32));
+    s128.push(batch(f128));
+    s256.push(batch(f256));
+  }
+  const median = (arr) => { const a = arr.slice().sort((x, y) => x - y); return a[(a.length - 1) >> 1]; };
+  const t32 = median(s32), t128 = median(s128), t256 = median(s256);
+  const r128to32 = t128 / t32;
+  const r256to128 = t256 / t128;
+  const r256to32 = t256 / t32;
 
-  console.log('[M82 perf] O(K) changed-slot scaling:', JSON.stringify(out));
+  // Wide linear sanity windows catching O(N)-independent-of-K regressions and O(K^2) blowup without host noise flakiness:
+  assert.ok(r128to32 > 1.5 && r128to32 < 8, `K 32->128 time ratio ${r128to32.toFixed(3)} must be in (1.5, 8) for linear O(K)`);
+  assert.ok(r256to128 > 0.8 && r256to128 < 4.5, `K 128->256 time ratio ${r256to128.toFixed(3)} must be in (0.8, 4.5) for linear O(K)`);
+  assert.ok(r256to32 > 2.5 && r256to32 < 20, `K 32->256 (8x) time ratio ${r256to32.toFixed(3)} must be in (2.5, 20) for linear O(K)`);
 
-  assert.ok(ratio32to16 < 3.5, `K doubled 16->32 time ratio ${ratio32to16.toFixed(3)} must be < 3.5`);
-  assert.ok(ratio64to32 < 3.5, `K doubled 32->64 time ratio ${ratio64to32.toFixed(3)} must be < 3.5`);
-  assert.ok(ratio64to16 < 3.5, `K quadrupled 16->64 time ratio ${ratio64to16.toFixed(3)} must be < 3.5`);
-
-  // Also verify slot-index iterator path (input is changed slot indices directly: strictly O(|Δslots|)).
-  const idx16 = Array.from({ length: 16 }, (_, i) => i * 7);
   const idx32 = Array.from({ length: 32 }, (_, i) => i * 7);
-  const idx64 = Array.from({ length: 64 }, (_, i) => i * 7);
+  const idx128 = Array.from({ length: 128 }, (_, i) => i * 7);
+  const idx256 = Array.from({ length: 256 }, (_, i) => i * 7);
   const buf = [];
-  const i16 = benchMinBatch(() => { layout.collectFromSlotIndices(idx16, buf); });
-  const i32 = benchMinBatch(() => { layout.collectFromSlotIndices(idx32, buf); });
-  const i64 = benchMinBatch(() => { layout.collectFromSlotIndices(idx64, buf); });
-  const iRatio = (i64.minMsPerCall / i16.minMsPerCall);
-  console.log('[M82 perf] slot-index iterator K=16/32/64 us:', (i16.minMsPerCall * 1000).toFixed(4), (i32.minMsPerCall * 1000).toFixed(4), (i64.minMsPerCall * 1000).toFixed(4), '64/16 ratio', iRatio.toFixed(3));
-  assert.ok(iRatio < 3.5 && i32.minMsPerCall / i16.minMsPerCall < 3.5, `slot-index iterator K doubling ratio must be near linear, got 32/16=${(i32.minMsPerCall / i16.minMsPerCall).toFixed(3)}, 64/16=${iRatio.toFixed(3)}`);
+  const g32 = () => { buf.length = 0; layout.collectFromSlotIndices(idx32, buf); return buf.length; };
+  const g128 = () => { buf.length = 0; layout.collectFromSlotIndices(idx128, buf); return buf.length; };
+  const g256 = () => { buf.length = 0; layout.collectFromSlotIndices(idx256, buf); return buf.length; };
+  assert.equal(g32(), 32);
+  assert.equal(g128(), 128);
+  assert.equal(g256(), 256);
+  warm(g32); warm(g128); warm(g256);
+  const i32s = [], i128s = [], i256s = [];
+  for (let b = 0; b < 7; b += 1) {
+    i32s.push(batch(g32));
+    i128s.push(batch(g128));
+    i256s.push(batch(g256));
+  }
+  const iRatio256to32 = median(i256s) / median(i32s);
+  const iRatio128to32 = median(i128s) / median(i32s);
+  assert.ok(iRatio256to32 > 2.5 && iRatio256to32 < 22, `slot-index iterator K 32->256 ratio ${iRatio256to32.toFixed(3)} in (2.5, 22)`);
+  assert.ok(iRatio128to32 > 1.2 && iRatio128to32 < 12, `slot-index iterator K 32->128 ratio ${iRatio128to32.toFixed(3)} in (1.2, 12)`);
 });
 
 test('O(changed-slots) independence from total component slots N: N=64/512/2048 with constant K=4 yields < 3x growth, and stridedDirtyVisits scale only with K', () => {

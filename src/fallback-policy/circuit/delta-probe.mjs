@@ -445,10 +445,10 @@ export class DirtyProbeLayout {
       return this._mergePairsToScratch(pairs);
     }
 
-    const sArr = this._rangeS;
-    const eArr = this._rangeE;
     const len = ranges.length;
     this._ensureRangeCapacity(len);
+    const sArr = this._rangeS;
+    const eArr = this._rangeE;
     let w = 0;
     let curS = 0;
     let curE = 0;
