@@ -1,0 +1,861 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { readdirSync, readFileSync } from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+import {
+  createFallbackPolicy,
+  FallbackPolicy,
+  POLICY_STATE,
+  DEFAULT_MAX_L3_PER_WINDOW,
+  DEFAULT_WINDOW_MS,
+  L3_PIN_THRESHOLD,
+  L3_WINDOW_MS,
+} from '../../src/fallback-policy/policy.mjs';
+import { createRuntime } from '../../src/runtime/slots-update.mjs';
+import { createMetrics, FALLBACK_REASON_CODES } from '../../src/runtime/metrics.mjs';
+import { TierController } from '../../src/runtime/fallback.mjs';
+import { FALLBACK_DIAGNOSES, summarizeFallbackMetrics } from '../../src/fallback-policy/diagnose.mjs';
+
+const TEST_DIR = path.dirname(fileURLToPath(import.meta.url));
+const SRC_DIR = path.resolve(TEST_DIR, '..', '..', 'src', 'fallback-policy');
+
+function makeClock(start = 0) {
+  let now = start;
+  return {
+    clock: () => now,
+    set(value) {
+      now = value;
+    },
+    advance(ms) {
+      now += ms;
+      return now;
+    },
+  };
+}
+
+function makeHarness(options = {}) {
+  const time = makeClock(options.startTime || 0);
+  const transitions = [];
+  const sinkEvents = [];
+  const policy = createFallbackPolicy({
+    windowMs: DEFAULT_WINDOW_MS,
+    recoveryCooldownMs: 5000,
+    ...options,
+    clock: time.clock,
+    onTransition: (event) => {
+      transitions.push(event);
+      if (typeof options.onTransition === 'function') options.onTransition(event);
+    },
+    metricsSink: (event) => {
+      sinkEvents.push(event);
+      if (typeof options.metricsSink === 'function') options.metricsSink(event);
+    },
+  });
+  return { policy, time, transitions, sinkEvents };
+}
+
+function tripDefaultPolicy(harness, instanceId = 'inst-a') {
+  const { policy, time } = harness;
+  for (let i = 0; i < L3_PIN_THRESHOLD; i += 1) {
+    time.advance(10);
+    const res = policy.classifyResult(instanceId, {
+      tier: 3,
+      reason: 'l3-fallback',
+      reasonCode: FALLBACK_REASON_CODES.BOX_TOLERANCE_EXCEEDED,
+    });
+    assert.equal(res.pinned, false, `L3 #${i + 1} within window must not pin (strict > threshold)`);
+    assert.equal(res.circuitOpened, false);
+  }
+  time.advance(10);
+  const sixth = policy.classifyResult(instanceId, {
+    tier: 3,
+    reason: 'l3-fallback',
+    reasonCode: FALLBACK_REASON_CODES.BOX_TOLERANCE_EXCEEDED,
+  });
+  assert.equal(sixth.pinned, true);
+  assert.equal(sixth.circuitOpened, true);
+  assert.equal(sixth.state, POLICY_STATE.OPEN);
+  assert.equal(sixth.action, 'bypass-l3');
+  return sixth;
+}
+
+test('default thresholds match runtime fallback.mjs constants and TierController strict > semantics', () => {
+  assert.equal(L3_WINDOW_MS, 1000);
+  assert.equal(DEFAULT_WINDOW_MS, L3_WINDOW_MS);
+  assert.equal(L3_PIN_THRESHOLD, 5);
+  assert.equal(DEFAULT_MAX_L3_PER_WINDOW, L3_PIN_THRESHOLD);
+
+  // Cross-check against real TierController on the exact same event timeline.
+  let now = 0;
+  const tcMetrics = createMetrics();
+  const tc = new TierController({ clock: () => now, metrics: tcMetrics });
+  const handle = { slotId: 1 };
+  const { policy, time } = makeHarness();
+  for (let i = 0; i < 5; i += 1) {
+    now = i * 10;
+    time.set(now);
+    const tcRes = tc.recordTier(handle, 3, FALLBACK_REASON_CODES.BOX_TOLERANCE_EXCEEDED);
+    const polRes = policy.classifyResult('inst', { tier: 3, reason: 'l3-fallback', reasonCode: FALLBACK_REASON_CODES.BOX_TOLERANCE_EXCEEDED });
+    assert.equal(tcRes.pinnedL3, false);
+    assert.equal(polRes.pinned, tcRes.pinnedL3);
+    assert.equal(polRes.l3EventsInWindow, tcRes.l3EventsInWindow);
+  }
+  now = 50;
+  time.set(now);
+  const tcSixth = tc.recordTier(handle, 3, FALLBACK_REASON_CODES.BOX_TOLERANCE_EXCEEDED);
+  const polSixth = policy.classifyResult('inst', { tier: 3, reason: 'l3-fallback', reasonCode: FALLBACK_REASON_CODES.BOX_TOLERANCE_EXCEEDED });
+  assert.equal(tcSixth.pinnedL3, true);
+  assert.equal(tcSixth.circuitOpened, true);
+  assert.equal(polSixth.pinned, true);
+  assert.equal(polSixth.circuitOpened, true);
+  assert.equal(polSixth.l3EventsInWindow, tcSixth.l3EventsInWindow);
+});
+
+test('① sliding window: with default threshold 5, 4 L3 never pin, 5th does not pin (>5), 6th pins; with maxL3PerWindow=4 5th pins (>= threshold count)', () => {
+  const { policy, time } = makeHarness();
+  for (let i = 0; i < 4; i += 1) {
+    time.advance(10);
+    const res = policy.classifyResult('a', { tier: 3, reasonCode: FALLBACK_REASON_CODES.BRIDGE_REJECT });
+    assert.equal(res.pinned, false);
+    assert.equal(res.l3EventsInWindow, i + 1);
+  }
+  assert.equal(policy.isPinned('a'), false);
+
+  time.advance(10);
+  const fifth = policy.classifyResult('a', { tier: 3, reasonCode: FALLBACK_REASON_CODES.BRIDGE_REJECT });
+  assert.equal(fifth.l3EventsInWindow, 5);
+  assert.equal(fifth.pinned, false, 'default aligns with TierController: >5 means 6th pins');
+
+  time.advance(10);
+  const sixth = policy.classifyResult('a', { tier: 3, reasonCode: FALLBACK_REASON_CODES.BRIDGE_REJECT });
+  assert.equal(sixth.l3EventsInWindow, 6);
+  assert.equal(sixth.pinned, true);
+  assert.equal(policy.getState('a').pinnedL3, true);
+
+  // Inclusive alternative: maxL3PerWindow=4 means 5th L3 reaches threshold and pins.
+  const alt = makeHarness({ maxL3PerWindow: 4 });
+  for (let i = 0; i < 4; i += 1) {
+    alt.time.advance(5);
+    const r = alt.policy.classifyResult('b', { tier: 3, reasonCode: FALLBACK_REASON_CODES.BRIDGE_REJECT });
+    assert.equal(r.pinned, false);
+  }
+  alt.time.advance(5);
+  const fifthAlt = alt.policy.classifyResult('b', { tier: 3, reasonCode: FALLBACK_REASON_CODES.BRIDGE_REJECT });
+  assert.equal(fifthAlt.pinned, true);
+  assert.equal(fifthAlt.circuitOpened, true);
+  assert.equal(fifthAlt.l3EventsInWindow, 5);
+});
+
+test('② expired records sliding out of window no longer count, exact window boundary [0, windowMs) matches TierController', () => {
+  const { policy, time } = makeHarness({ maxL3PerWindow: 4 });
+  // 4 L3 at t = 0, 100, 200, 300.
+  for (const t of [0, 100, 200, 300]) {
+    time.set(t);
+    policy.classifyResult('a', { tier: 3, reasonCode: FALLBACK_REASON_CODES.BRIDGE_REJECT });
+  }
+  assert.equal(policy.getState('a').l3EventsInWindow, 4);
+
+  // At t = 1000, t=0 event is exactly 1000ms old -> outside strict <1000 window.
+  time.set(1000);
+  const atBoundary = policy.classifyResult('a', { tier: 3, reasonCode: FALLBACK_REASON_CODES.BRIDGE_REJECT });
+  assert.equal(atBoundary.l3EventsInWindow, 4, 't=0 expired, t=100/200/300 + current = 4');
+  assert.equal(atBoundary.pinned, false);
+
+  // Advance so t=100 expires (t >= 1100), keep 200/300/1000 -> add at 1100 makes 4, still not >4.
+  time.set(1100);
+  const afterPrune = policy.classifyResult('a', { tier: 3, reasonCode: FALLBACK_REASON_CODES.BRIDGE_REJECT });
+  assert.equal(afterPrune.l3EventsInWindow, 4, '200, 300, 1000, 1100 remain');
+  assert.equal(afterPrune.pinned, false);
+
+  time.set(1101);
+  const fifthLive = policy.classifyResult('a', { tier: 3, reasonCode: FALLBACK_REASON_CODES.BRIDGE_REJECT });
+  assert.equal(fifthLive.l3EventsInWindow, 5);
+  assert.equal(fifthLive.pinned, true, '200,300,1000,1100,1101 = 5 events inside (101ms, 1101ms] window');
+});
+
+test('②b stale/circuit-open blocked records never feed the L3 sliding window (aligns with recordBlocked)', () => {
+  const { policy, time } = makeHarness();
+  tripDefaultPolicy({ policy, time }, 'a');
+  assert.equal(policy.getState('a').l3EventsInWindow, 6);
+
+  // Advance window past old timestamps and push 50 bypass results: they are blocked, not new L3 escalations.
+  time.advance(1200);
+  for (let i = 0; i < 50; i += 1) {
+    const out = policy.routeUpdate('a', () => assert.fail('attemptFn must not run while pinned'), () => ({
+      tier: 3,
+      reason: 'circuit-open',
+      reasonCode: FALLBACK_REASON_CODES.CIRCUIT_OPEN,
+      blocked: true,
+    }));
+    assert.equal(out.action, 'bypass-l3');
+    assert.equal(out.pinned, true);
+    time.advance(10);
+  }
+  assert.equal(policy.getState('a').l3EventsInWindow, 0);
+  assert.equal(policy.isPinned('a'), true);
+});
+
+test('③ pinned instance routes 100% to L3, attemptFn called 0 times, returns bypass-l3 directive and emits metrics', () => {
+  const { policy, time, transitions, sinkEvents } = makeHarness();
+  tripDefaultPolicy({ policy, time }, 'card-1');
+
+  let attempts = 0;
+  let l3Calls = 0;
+  const expectedL3 = { tier: 3, reason: 'circuit-open', reasonCode: FALLBACK_REASON_CODES.CIRCUIT_OPEN, changed: false };
+  for (let i = 0; i < 100; i += 1) {
+    time.advance(20); // 2000ms total < 5000ms cooldown
+    const out = policy.routeUpdate('card-1', () => {
+      attempts += 1;
+      return { tier: 1, reason: 'ok' };
+    }, () => {
+      l3Calls += 1;
+      return expectedL3;
+    });
+    assert.equal(out.action, 'bypass-l3');
+    assert.equal(out.pinned, true);
+    assert.equal(out.pinnedL3, true);
+    assert.equal(out.tier, 3);
+    assert.deepEqual(out, expectedL3);
+  }
+  assert.equal(attempts, 0);
+  assert.equal(l3Calls, 100);
+
+  const directive = policy.beforeUpdate('card-1');
+  assert.equal(directive.action, 'bypass-l3');
+  assert.equal(directive.pinned, true);
+  assert.equal(typeof directive.reason, 'string');
+
+  const st = policy.getState('card-1');
+  assert.equal(st.bypassedCount, 100);
+  assert.equal(st.pinned, true);
+  assert.equal(policy.snapshot().pinnedCount, 1);
+  assert.equal(transitions.filter((e) => e.type === 'circuit-open').length, 1);
+  assert.ok(sinkEvents.some((e) => e.kind === 'bypass-l3'));
+
+  // Frozen l3Fn return values are also handled safely without throwing.
+  const frozenOut = policy.routeUpdate('card-1', () => assert.fail('pinned'), () => Object.freeze({ tier: 3, reason: 'circuit-open' }));
+  assert.equal(frozenOut.action, 'bypass-l3');
+  assert.equal(frozenOut.pinned, true);
+});
+
+test('④a cooldown expiry enters half-open; first probe failure immediately re-pins and doubles backoff capped by maxBackoffMs', () => {
+  const { policy, time, transitions } = makeHarness({
+    pinDurationMs: 1000,
+    recoveryCooldownMs: 1000,
+    maxBackoffMs: 3500,
+  });
+  tripDefaultPolicy({ policy, time }, 'a');
+  const firstOpenAt = time.clock();
+
+  // Just before cooldown expires: still pinned.
+  time.set(firstOpenAt + 999);
+  assert.equal(policy.beforeUpdate('a').action, 'bypass-l3');
+
+  // Exactly at cooldown expiry: enters half-open and allows 1 trial.
+  time.set(firstOpenAt + 1000);
+  let attempts = 0;
+  let l3Calls = 0;
+  const failed = policy.routeUpdate('a', () => {
+    attempts += 1;
+    return { tier: 3, reason: 'box tolerance exceeded again', reasonCode: FALLBACK_REASON_CODES.BOX_TOLERANCE_EXCEEDED };
+  }, () => {
+    l3Calls += 1;
+    return { tier: 3, reason: 'l3-after-reopen', reasonCode: FALLBACK_REASON_CODES.BOX_TOLERANCE_EXCEEDED };
+  });
+  assert.equal(attempts, 1);
+  assert.equal(l3Calls, 0, 'attemptFn already performed L3 internally; policy must not call l3Fn again');
+  assert.equal(failed.tier, 3);
+
+  let st = policy.getState('a');
+  assert.equal(st.state, POLICY_STATE.OPEN);
+  assert.equal(st.pinned, true);
+  assert.equal(st.cooldownMs, 2000, 'backoff doubles after first half-open failure');
+  assert.equal(st.nextProbeAt, firstOpenAt + 1000 + 2000);
+  assert.equal(st.reopenCount, 1);
+
+  // Second backoff expires at +2000 -> probe fails again -> cooldown becomes min(2000*2, 3500) = 3500.
+  time.set(st.nextProbeAt);
+  policy.routeUpdate('a', () => ({ tier: 2, reasonCode: FALLBACK_REASON_CODES.L1_ADMISSION_FAIL }), () => ({ tier: 3 }));
+  st = policy.getState('a');
+  assert.equal(st.pinned, true, 'L2 admission failure during half-open counts as probe failure');
+  assert.equal(st.cooldownMs, 3500, 'backoff capped by maxBackoffMs');
+  assert.equal(st.reopenCount, 2);
+
+  // L3 escalation inside half-open also counts as failure and increments halfOpenFailures.
+  time.set(st.nextProbeAt);
+  policy.routeUpdate('a', () => ({ tier: 2, reasonCode: FALLBACK_REASON_CODES.L1_ADMISSION_FAIL }), () => ({ tier: 3 }));
+  st = policy.getState('a');
+  assert.equal(st.cooldownMs, 3500, 'stays capped at maxBackoffMs');
+  assert.equal(policy.snapshot().halfOpen.failures, 3);
+  assert.ok(transitions.some((e) => e.type === 'circuit-reopen'));
+});
+
+test('④b half-open recovery: 1st probe success followed by 3 consecutive successes fully unpins to L1', () => {
+  const { policy, time, transitions } = makeHarness({
+    recoveryCooldownMs: 1000,
+    recoverySuccessThreshold: 3,
+  });
+  tripDefaultPolicy({ policy, time }, 'a');
+  const openAt = policy.getState('a').pinnedAt;
+  time.set(openAt + 1000);
+
+  let attempts = 0;
+  const outcomes = [];
+  for (let i = 0; i < 3; i += 1) {
+    const out = policy.routeUpdate('a', () => {
+      attempts += 1;
+      return { tier: 1, reason: 'ok', reasonCode: 0, changed: true };
+    }, () => {
+      assert.fail('l3Fn must not be called during successful half-open probes');
+    });
+    outcomes.push(out);
+    assert.equal(policy.getState('a').state, i < 2 ? POLICY_STATE.HALF_OPEN : POLICY_STATE.CLOSED, `after success #${i + 1} phase`);
+    assert.equal(policy.isPinned('a'), false, 'half-open probes are allowed to run L1/L2, not pinned-bypass');
+  }
+  assert.equal(attempts, 3);
+  const st = policy.getState('a');
+  assert.equal(st.state, POLICY_STATE.CLOSED);
+  assert.equal(st.pinned, false);
+  assert.equal(st.pinnedL3, false);
+  assert.equal(st.cooldownMs, 1000, 'cooldown resets to base after full recovery');
+  assert.equal(st.l3EventsInWindow, 0, 'window cleared on full recovery so future L3 counts start clean');
+  assert.equal(st.recoveryCount, 1);
+  assert.equal(policy.snapshot().halfOpen.successes, 3);
+  assert.equal(policy.snapshot().halfOpen.trials, 3);
+  assert.equal(policy.snapshot().halfOpen.successRate, 1);
+  assert.equal(policy.snapshot().circuitClosed, 1);
+  assert.ok(transitions.some((e) => e.type === 'circuit-close' || e.action === 'unpin-l3'));
+
+  // Fully unpinned: next normal update runs attemptFn (L1) freely.
+  const normal = policy.routeUpdate('a', () => ({ tier: 1, reason: 'ok', reasonCode: 0 }), () => ({ tier: 3 }));
+  assert.equal(normal.tier, 1);
+
+  // Also verify tier:2 success (changed:true, no error reasonCode) does not fail probe, and throw during half-open re-pins.
+  const h2 = makeHarness({ recoveryCooldownMs: 500 });
+  tripDefaultPolicy(h2, 'x');
+  h2.time.advance(500);
+  const r1 = h2.policy.routeUpdate('x', () => ({ tier: 2, changed: true, reason: 'l2-updated', reasonCode: 0 }), () => ({ tier: 3 }));
+  assert.equal(r1.tier, 2);
+  assert.equal(h2.policy.getState('x').consecutiveSuccesses, 1);
+
+  h2.time.advance(1);
+  h2.policy.routeUpdate('x', () => { throw new Error('boom'); }, () => ({ tier: 3, reasonCode: FALLBACK_REASON_CODES.SELF_HEAL_FULL_FAILED }));
+  assert.equal(h2.policy.getState('x').state, POLICY_STATE.OPEN);
+  assert.equal(h2.policy.getState('x').cooldownMs, 1000);
+});
+
+test('④c half-open admits a single in-flight probe to concurrent callers until classified', () => {
+  const { policy, time } = makeHarness({ recoveryCooldownMs: 1000 });
+  tripDefaultPolicy({ policy, time }, 'a');
+  time.advance(1000);
+  assert.equal(policy.beforeUpdate('a').action, 'allow');
+  // Second concurrent caller while first probe has not yet returned must bypass to L3.
+  const second = policy.beforeUpdate('a');
+  assert.equal(second.action, 'bypass-l3');
+  assert.equal(second.reason, 'probe-in-flight');
+  // After classifying the first probe success, next caller can probe again.
+  policy.classifyResult('a', { tier: 1, reason: 'ok' });
+  assert.equal(policy.beforeUpdate('a').action, 'allow');
+  policy.classifyResult('a', { tier: 1, reason: 'ok' });
+});
+
+test('⑤ instances are isolated: instance A pinned does not affect instance B on L1 or its own thresholds', () => {
+  const { policy, time } = makeHarness();
+  tripDefaultPolicy({ policy, time }, 'A');
+
+  let bAttempts = 0;
+  for (let i = 0; i < 20; i += 1) {
+    time.advance(5);
+    const outB = policy.routeUpdate('B', () => {
+      bAttempts += 1;
+      return { tier: 1, reason: 'ok', reasonCode: 0, changed: true };
+    }, () => assert.fail('B must never reach l3Fn'));
+    assert.equal(outB.tier, 1);
+  }
+  assert.equal(bAttempts, 20);
+  assert.equal(policy.isPinned('B'), false);
+  assert.equal(policy.isPinned('A'), true);
+
+  // A remains pinned while B runs.
+  assert.equal(policy.routeUpdate('A', () => assert.fail('A is pinned'), () => ({ tier: 3, reasonCode: 10 })).action, 'bypass-l3');
+  assert.equal(policy.snapshot().pinnedCount, 1);
+  assert.deepEqual(policy.snapshot().pinnedInstances, ['A']);
+
+  // Partial L3 history of B below threshold does not pin B.
+  for (let i = 0; i < 5; i += 1) {
+    time.advance(10);
+    policy.classifyResult('B', { tier: 3, reasonCode: FALLBACK_REASON_CODES.UNSUPPORTED_CSS_OR_TREE });
+  }
+  assert.equal(policy.isPinned('B'), false);
+  assert.equal(policy.isPinned('A'), true);
+});
+
+test('⑥ routeUpdate does not double-fallback when attemptFn already returns tier:2 or tier:3, and handles exceptions safely', () => {
+  const { policy, time } = makeHarness();
+
+  let l3Calls = 0;
+  const l3Fn = () => {
+    l3Calls += 1;
+    return { tier: 3, reason: 'from-l3Fn' };
+  };
+
+  // attemptFn returns tier:2 (already degraded to L2) -> no extra l3Fn.
+  const r2 = policy.routeUpdate('x', () => ({
+    tier: 2,
+    reason: 'width-changed',
+    reasonCode: FALLBACK_REASON_CODES.L1_ADMISSION_FAIL,
+    changed: false,
+  }), l3Fn);
+  assert.equal(r2.tier, 2);
+  assert.equal(l3Calls, 0);
+  assert.equal(policy.getState('x').l2FailureCount, 1);
+  assert.equal(policy.getState('x').reasonCounts[FALLBACK_REASON_CODES.L1_ADMISSION_FAIL], 1);
+
+  // L2 failure / retry tracking across repeated L2 results, reset on L1 success.
+  policy.routeUpdate('x', () => ({ tier: 2, reasonCode: FALLBACK_REASON_CODES.L1_ADMISSION_FAIL }), l3Fn);
+  assert.equal(policy.getState('x').l2FailureCount, 2);
+  assert.equal(policy.getState('x').l2RetryCount, 1);
+  policy.routeUpdate('x', () => ({ tier: 1, reasonCode: 0 }), l3Fn);
+  assert.equal(policy.getState('x').l2FailureCount, 2);
+  policy.routeUpdate('x', () => ({ tier: 2, reasonCode: FALLBACK_REASON_CODES.L1_ADMISSION_FAIL }), l3Fn);
+  assert.equal(policy.getState('x').l2RetryCount, 1, 'after L1 success a fresh L2 failure is not a retry');
+
+  // attemptFn returns tier:3 (already called fallbackToL3 itself) -> no extra l3Fn.
+  for (let i = 0; i < 5; i += 1) {
+    time.advance(10);
+    const r3 = policy.routeUpdate('x', () => ({
+      tier: 3,
+      reason: 'l3-fallback',
+      reasonCode: FALLBACK_REASON_CODES.BOX_TOLERANCE_EXCEEDED,
+    }), l3Fn);
+    assert.equal(r3.tier, 3);
+  }
+  assert.equal(l3Calls, 0);
+  assert.equal(policy.isPinned('x'), false);
+  time.advance(10);
+  const sixth = policy.routeUpdate('x', () => ({ tier: 3, reasonCode: FALLBACK_REASON_CODES.BOX_TOLERANCE_EXCEEDED }), l3Fn);
+  assert.equal(sixth.tier, 3);
+  assert.equal(l3Calls, 0, '6th L3 inside attemptFn pins policy but does not re-run l3Fn');
+  assert.equal(policy.isPinned('x'), true);
+  assert.equal(policy.getState('x').l3ReasonCounts[FALLBACK_REASON_CODES.BOX_TOLERANCE_EXCEEDED], 6);
+  assert.equal(policy.getState('x').l3FallbackTotal, undefined);
+
+  // When attemptFn throws (and did not execute L3), policy routes to l3Fn once and accounts that L3.
+  const h2 = makeHarness();
+  let fallbackRuns = 0;
+  const errOut = h2.policy.routeUpdate('y', () => {
+    throw new Error('L2 kernel panic');
+  }, () => {
+    fallbackRuns += 1;
+    return { tier: 3, reason: 'self-heal-failed' };
+  });
+  assert.equal(errOut.tier, 3);
+  assert.equal(fallbackRuns, 1);
+  assert.equal(h2.policy.getState('y').l3ReasonCounts[FALLBACK_REASON_CODES.OTHER], 1);
+
+  // If thrown error explicitly marks L3 as already executed, do not call l3Fn again.
+  const errAlready = h2.policy.routeUpdate('z', () => {
+    const e = new Error('already fell back');
+    e.l3Executed = true;
+    throw e;
+  }, () => assert.fail('l3Fn must not run when error says L3 already executed'));
+  assert.equal(errAlready.tier, 3);
+
+  // Async attemptFn returning promise is supported and never double-calls l3Fn.
+  return (async () => {
+    let asyncL3 = 0;
+    const asyncRes = await policy.routeUpdate('async-ok', async () => ({ tier: 1, reason: 'ok' }), async () => {
+      asyncL3 += 1;
+      return { tier: 3 };
+    });
+    assert.equal(asyncRes.tier, 1);
+    assert.equal(asyncL3, 0);
+
+    const asyncThrow = await policy.routeUpdate('async-fail', async () => {
+      throw new Error('async failure');
+    }, async () => ({ tier: 3, reason: 'async-l3' }));
+    assert.equal(asyncThrow.tier, 3);
+    assert.equal(policy.getState('async-fail').state, POLICY_STATE.CLOSED);
+    assert.equal(policy.getState('async-fail').l3ReasonCounts[FALLBACK_REASON_CODES.OTHER], 1);
+  })();
+});
+
+test('⑦ L2 failure/retry counters track window and totals, and metricsSink createMetrics() stays compatible without double-counting', () => {
+  const realMetrics = createMetrics();
+  const { policy } = makeHarness({ metricsSink: realMetrics });
+  policy.classifyResult('m', { tier: 1, reason: 'ok', reasonCode: 0 });
+  policy.classifyResult('m', { tier: 2, reason: 'width-changed', reasonCode: FALLBACK_REASON_CODES.L1_ADMISSION_FAIL });
+  policy.classifyResult('m', { tier: 2, reason: 'width-changed', reasonCode: FALLBACK_REASON_CODES.L1_ADMISSION_FAIL });
+  policy.classifyResult('m', { tier: 3, reason: 'l3-fallback', reasonCode: FALLBACK_REASON_CODES.BRIDGE_REJECT });
+
+  assert.equal(policy.getState('m').l2FailureCount, 2);
+  assert.equal(policy.getState('m').l2RetryCount, 1);
+  assert.equal(policy.getState('m').l2FailuresInWindow, 2);
+  assert.equal(policy.getState('m').l2RetriesInWindow, 1);
+  assert.equal(policy.getState('m').windowReasonCounts.L1_ADMISSION_FAIL, 2);
+  assert.equal(policy.getState('m').windowReasonCounts.BRIDGE_REJECT, 1);
+
+  // Policy has its own snapshot and does not mutate caller's tierCounts.
+  assert.equal(realMetrics.tierCounts.l1, 0);
+  assert.equal(policy.snapshot().tierCounts.l1, 1);
+  assert.equal(policy.snapshot().tierCounts.l2, 2);
+  assert.equal(policy.snapshot().tierCounts.l3, 1);
+});
+
+test('classifyResult integrates with real runtime updateTextSlot/updateProgressSlot and fallbackToL3 signatures', () => {
+  const registryDesc = {
+    templateId: 'hud.card',
+    componentShapeKey: 'shape:hud-card',
+    skeletonElementCount: 2,
+    fields: [
+      { name: 'looseWidth', type: 'f32', default: 12, byteOffset: 0 },
+      { name: 'progress', type: 'f32', default: 0, byteOffset: 4 },
+      { name: 'content', type: 'u32', default: 0, byteOffset: 8 },
+    ],
+    slots: [
+      { name: 'looseLabel', type: 'text', fieldName: 'looseWidth', intrinsicWidthIsolation: false },
+      { name: 'bar', type: 'progress', fieldName: 'progress' },
+    ],
+  };
+  const runtime = createRuntime({ templates: [registryDesc], advanceProvider: () => 12 });
+  const handle = runtime.mountInstance('hud.card', { looseWidth: 12 });
+  const { policy } = makeHarness();
+
+  const textRes = policy.classifyResult(handle, runtime.updateTextSlot(handle, 'looseLabel', 'hello'));
+  assert.equal(textRes.tier, 2);
+  assert.equal(textRes.reasonCode, FALLBACK_REASON_CODES.L1_ADMISSION_FAIL);
+  assert.equal(policy.getState(handle).reasonCounts[FALLBACK_REASON_CODES.L1_ADMISSION_FAIL], 1);
+
+  const progRes = policy.classifyResult(handle, runtime.updateProgressSlot(handle, 'bar', 0.5));
+  assert.equal(progRes.tier, 1);
+  assert.equal(progRes.changed, true);
+
+  const l3Res = policy.classifyResult(handle, runtime.fallbackToL3(handle, FALLBACK_REASON_CODES.BRIDGE_REJECT));
+  assert.equal(l3Res.tier, 3);
+  assert.equal(l3Res.reasonCode, FALLBACK_REASON_CODES.BRIDGE_REJECT);
+
+  // When runtime's own TierController pins a handle, its update* returns tier:3 circuit-open;
+  // policy classifies circuit-open results as blocked bypass rather than counting them as new L3 escalations.
+  for (let i = 0; i < 5; i += 1) {
+    policy.classifyResult(handle, runtime.fallbackToL3(handle, FALLBACK_REASON_CODES.BRIDGE_REJECT));
+  }
+  // Fresh handle: policy not yet pinned, but runtime's own TierController pins it; CIRCUIT_OPEN result syncs policy to OPEN.
+  const handle2 = runtime.mountInstance('hud.card', { looseWidth: 12 });
+  for (let i = 0; i < 6; i += 1) runtime.fallbackToL3(handle2, FALLBACK_REASON_CODES.BRIDGE_REJECT);
+  const blocked = policy.classifyResult(handle2, runtime.updateProgressSlot(handle2, 'bar', 0.7));
+  assert.equal(blocked.tier, 3);
+  assert.equal(blocked.reasonCode, FALLBACK_REASON_CODES.CIRCUIT_OPEN);
+  assert.equal(blocked.action, 'bypass-l3');
+  assert.equal(blocked.pinned, true);
+  assert.equal(policy.isPinned(handle2), true);
+});
+
+test('resetInstance/unpinInstance/detach clear circuit state, support handle objects and numeric/string ids', () => {
+  const { policy, time } = makeHarness();
+  const handle = { slotId: 42 };
+  tripDefaultPolicy({ policy, time }, handle);
+  assert.equal(policy.isPinned(handle), true);
+  assert.equal(policy.unpinInstance(handle), true);
+  assert.equal(policy.isPinned(handle), false);
+
+  tripDefaultPolicy({ policy, time }, 7);
+  assert.equal(policy.isPinned(7), true);
+  assert.equal(policy.detach(7), true);
+  assert.equal(policy.getState(7), null);
+  assert.equal(policy.snapshot().pinnedCount, 0);
+
+  tripDefaultPolicy({ policy, time }, 's');
+  policy.reset();
+  assert.equal(policy.getState('s'), null);
+  assert.equal(policy.snapshot().tierCounts.l3, 0);
+});
+
+test('class FallbackPolicy is exported and validates invalid constructor arguments', () => {
+  assert.throws(() => new FallbackPolicy({ clock: 1 }), TypeError);
+  assert.throws(() => new FallbackPolicy({ windowMs: 0 }), RangeError);
+  assert.throws(() => new FallbackPolicy({ maxL3PerWindow: -1 }), RangeError);
+  assert.throws(() => new FallbackPolicy({ pinDurationMs: 0 }), RangeError);
+  assert.throws(() => new FallbackPolicy({ maxBackoffMs: 10, pinDurationMs: 100 }), RangeError);
+  assert.throws(() => new FallbackPolicy({ recoverySuccessThreshold: 0 }), RangeError);
+  const p = new FallbackPolicy();
+  assert.equal(p instanceof FallbackPolicy, true);
+  assert.throws(() => p.classifyResult('a', null), TypeError);
+  assert.throws(() => p.classifyResult('a', { tier: 3, reasonCode: 99 }), RangeError);
+});
+
+test('src/fallback-policy sources are browser-safe pure JS ESM: no node:*, require, eval, new Function or CRLF', () => {
+  const files = readdirSync(SRC_DIR).filter((name) => name.endsWith('.mjs'));
+  assert.deepEqual(files.sort(), ['diagnose.mjs', 'index.mjs', 'policy.mjs']);
+  const forbidden = [
+    { label: 'node: builtin import', regex: /(?:from|import)\s*['"]node:/ },
+    { label: 'CommonJS require', regex: /\brequire\s*\(/ },
+    { label: 'eval call', regex: /(?:^|[^\w$])eval\s*\(/m },
+    { label: 'Function constructor', regex: /new\s+Function\b/ },
+    { label: 'TextEncoder reference', regex: /TextEncoder/ },
+    { label: 'TextDecoder reference', regex: /TextDecoder/ },
+  ];
+  for (const name of files) {
+    const raw = readFileSync(path.join(SRC_DIR, name), 'utf8');
+    const source = raw.replace(/\r\n?/g, '\n');
+    assert.equal(raw.includes('\r'), false, `${name} must use LF line endings on disk`);
+    for (const rule of forbidden) {
+      assert.equal(rule.regex.test(source), false, `${name} must not contain ${rule.label}`);
+    }
+    const specs = [...source.matchAll(/(?:from|import)\s*['"]([^'"]+)['"]/g)].map((m) => m[1]);
+    for (const spec of specs) {
+      assert.ok(spec.startsWith('./') || spec.startsWith('../'), `${name} imports relative path '${spec}'`);
+      assert.equal(spec.startsWith('node:'), false);
+    }
+  }
+});
+
+test('diagnose covers all 12 FALLBACK_REASON_CODES and summarizeFallbackMetrics percentages sum consistently', () => {
+  assert.equal(FALLBACK_DIAGNOSES.length, 12);
+  const seenCodes = new Set();
+  for (const item of FALLBACK_DIAGNOSES) {
+    assert.equal(typeof item.code, 'number');
+    assert.ok(item.code >= 0 && item.code < 12);
+    assert.ok(!seenCodes.has(item.code));
+    seenCodes.add(item.code);
+    assert.ok(['L1', 'L2', 'L3'].includes(item.level), `code ${item.code} level is L1/L2/L3`);
+    assert.ok(typeof item.title === 'string' && item.title.length > 0);
+    assert.ok(typeof item.description === 'string' && item.description.length > 0);
+    assert.ok(typeof item.suggestion === 'string' && item.suggestion.length > 0);
+    assert.match(item.suggestion, /[一-鿿]/, `code ${item.code} suggestion is Chinese`);
+    if (item.isFallback) assert.notEqual(item.level, 'L1');
+  }
+  for (let code = 0; code < 12; code += 1) {
+    assert.equal(seenCodes.has(code), true);
+  }
+  assert.equal(FALLBACK_DIAGNOSES[FALLBACK_REASON_CODES.L1_ADMISSION_FAIL].level, 'L2');
+  assert.match(FALLBACK_DIAGNOSES[FALLBACK_REASON_CODES.L1_ADMISSION_FAIL].suggestion, /intrinsicWidthIsolation/);
+  assert.match(FALLBACK_DIAGNOSES[FALLBACK_REASON_CODES.FONT_NOT_VERIFIED_OR_CHAR_MISS].suggestion, /advance/);
+  assert.match(FALLBACK_DIAGNOSES[FALLBACK_REASON_CODES.BRIDGE_REJECT].suggestion + FALLBACK_DIAGNOSES[FALLBACK_REASON_CODES.UNSUPPORTED_CSS_OR_TREE].suggestion, /闭包引用选择器|离线|SVG/);
+  assert.match(FALLBACK_DIAGNOSES[FALLBACK_REASON_CODES.EXTRA_KEY_CHANGE].suggestion + FALLBACK_DIAGNOSES[FALLBACK_REASON_CODES.CONTEXT_FINGERPRINT_MISS].suggestion, /闭包引用选择器/);
+
+  const metricsObj = {
+    tierCounts: { l1: 70, l2: 20, l3: 10 },
+    fallbackCounts: new Array(12).fill(0).map((_, code) => (code === 0 ? 70 : code * 2)),
+  };
+  const { policy, time } = makeHarness({ pinDurationMs: 5000 });
+  tripDefaultPolicy({ policy, time }, 'p3');
+  time.advance(5000);
+  policy.beforeUpdate('p3'); // triggers half-open entry for p3
+  tripDefaultPolicy({ policy, time }, 'p1');
+  tripDefaultPolicy({ policy, time }, 'p2');
+
+  const snap = policy.snapshot();
+  const summary = summarizeFallbackMetrics(metricsObj, snap);
+
+  assert.equal(summary.l1HitRate, 70 / (70 + 20 + 10));
+  assert.ok(Math.abs(summary.l1HitRate + summary.l2HitRate + summary.l3HitRate - 1) < 1e-12);
+  assert.equal(summary.pinnedCount, 2);
+  assert.equal(summary.halfOpenCount, 1);
+  assert.equal(summary.circuits.length, 3);
+  assert.equal(summary.byReason.length, 12);
+  assert.equal(summary.fallbackCounts.length, 12);
+
+  let countSum = 0;
+  let shareSum = 0;
+  for (let i = 0; i < 12; i += 1) {
+    assert.equal(summary.fallbackCounts[i], metricsObj.fallbackCounts[i]);
+    assert.equal(summary.byReason[i].count, metricsObj.fallbackCounts[i]);
+    countSum += summary.byReason[i].count;
+    shareSum += summary.reasonShare[i];
+  }
+  assert.equal(countSum, summary.totalFallbackReasons);
+  assert.ok(Math.abs(shareSum - 1) < 1e-12, `reason shares sum to 1, got ${shareSum}`);
+
+  // Non-OK shares also sum to 1 when non-OK > 0.
+  const nonOkSum = summary.nonOkReasonShare.slice(1).reduce((a, b) => a + b, 0);
+  assert.ok(Math.abs(nonOkSum - 1) < 1e-12);
+
+  // halfOpen success rate from real snapshot: 0 trials so far -> 0, after 2 successes -> 2/2 = 1.
+  assert.equal(summary.halfOpenSuccessRate, 0);
+  policy.classifyResult('p3', { tier: 1, reason: 'ok' });
+  policy.classifyResult('p3', { tier: 1, reason: 'ok' });
+  const summary2 = summarizeFallbackMetrics(metricsObj, policy.snapshot());
+  assert.equal(summary2.halfOpenSuccessRate, 1);
+
+  // Keyed input compatibility: accepts snapshot() from createMetrics() and plain objects with string keys.
+  const realSnap = createMetrics();
+  realSnap.recordFallback(FALLBACK_REASON_CODES.BRIDGE_REJECT, 3);
+  realSnap.tierCounts.l1 = 5;
+  realSnap.tierCounts.l2 = 3;
+  realSnap.tierCounts.l3 = 2;
+  const s3 = summarizeFallbackMetrics(realSnap.snapshot(), policy.snapshot());
+  assert.equal(s3.fallbackCounts[FALLBACK_REASON_CODES.BRIDGE_REJECT], 3);
+  assert.equal(s3.l1HitRate, 0.5);
+  assert.equal(s3.pinnedCount, Number(policy.isPinned('p1')) + Number(policy.isPinned('p2')));
+
+  const sKeyed = summarizeFallbackMetrics({ fallbackReasons: { BRIDGE_REJECT: 4, L1_ADMISSION_FAIL: 2 }, tiers: { L1: 6, L2: 2, L3: 2 } });
+  assert.equal(sKeyed.byKey.BRIDGE_REJECT.count, 4);
+  assert.equal(sKeyed.l1HitRate, 0.6);
+  assert.equal(sKeyed.pinnedCount, 0);
+
+  // Empty input is well-defined and never NaN.
+  const empty = summarizeFallbackMetrics({}, null);
+  assert.equal(empty.l1HitRate, 0);
+  assert.ok(Number.isFinite(empty.l1HitRate));
+  assert.equal(empty.halfOpenSuccessRate, 0);
+  assert.equal(empty.pinnedCount, 0);
+  assert.equal(empty.reasonShare.reduce((a, b) => a + b, 0), 0);
+});
+
+test('P1-1 regression: CIRCUIT_OPEN (reasonCode 10) results never throw ReferenceError across all 3 paths', () => {
+  const registryDesc = {
+    templateId: 'hud.p1',
+    componentShapeKey: 'shape:hud-p1',
+    skeletonElementCount: 1,
+    fields: [{ name: 'progress', type: 'f32', default: 0, byteOffset: 0 }],
+    slots: [{ name: 'bar', type: 'progress', fieldName: 'progress' }],
+  };
+  const rt = createRuntime({ templates: [registryDesc] });
+  const h = rt.mountInstance('hud.p1');
+  const { policy: pol, time } = makeHarness();
+
+  // Path 1: real fallbackToL3(h, 10) on an unpinned handle returns { tier:3, reasonCode:10, pinnedL3:false }.
+  const raw = rt.fallbackToL3(h, FALLBACK_REASON_CODES.CIRCUIT_OPEN);
+  assert.equal(raw.reasonCode, FALLBACK_REASON_CODES.CIRCUIT_OPEN);
+  assert.equal(raw.pinnedL3, false);
+  const c1 = pol.classifyResult(h, raw);
+  assert.equal(c1.tier, 3);
+  assert.equal(c1.reasonCode, FALLBACK_REASON_CODES.CIRCUIT_OPEN);
+
+  // Path 2: attemptFn returning { tier:3, reasonCode:10 } without blocked/pinnedL3 must not throw and must not call l3Fn.
+  let l3Calls2 = 0;
+  const r2 = pol.routeUpdate('x', () => ({ tier: 3, reason: 'circuit-open', reasonCode: 10 }), () => {
+    l3Calls2 += 1;
+    return { tier: 3, reasonCode: 10 };
+  });
+  assert.equal(r2.tier, 3);
+  assert.equal(r2.reasonCode, 10);
+  assert.equal(l3Calls2, 0);
+
+  // Path 3: attemptFn throws Error with err.reasonCode = 10 -> caught, l3Fn runs once, no ReferenceError escapes.
+  let l3Calls3 = 0;
+  const r3 = pol.routeUpdate('y', () => {
+    const err = new Error('upstream circuit open');
+    err.reasonCode = FALLBACK_REASON_CODES.CIRCUIT_OPEN;
+    throw err;
+  }, () => {
+    l3Calls3 += 1;
+    return { tier: 3, reason: 'l3-from-fallback', reasonCode: 10 };
+  });
+  assert.equal(l3Calls3, 1);
+  assert.equal(r3.tier, 3);
+  assert.equal(pol.getState('y').l3ReasonCounts[FALLBACK_REASON_CODES.CIRCUIT_OPEN], 1);
+
+  // Also when phase is OPEN and result comes from non-bypass classifyResult, isBlockedBypass logic uses state.phase cleanly.
+  tripDefaultPolicy({ policy: pol, time }, 'open-inst');
+  assert.doesNotThrow(() => pol.classifyResult('open-inst', { tier: 3, reasonCode: 10 }));
+});
+
+test('P1-2a regression: half-open in-flight probe is not disturbed by concurrent bypass L3 failures or circuit-open results', async () => {
+  const { policy, time } = makeHarness({ recoveryCooldownMs: 1000, recoverySuccessThreshold: 3 });
+  tripDefaultPolicy({ policy, time }, 'a');
+  time.advance(1000); // reaches half-open
+
+  let resolveProbe1;
+  const probe1Promise = new Promise((resolve) => {
+    resolveProbe1 = resolve;
+  });
+  let attemptCalls = 0;
+  const p1 = policy.routeUpdate('a', () => {
+    attemptCalls += 1;
+    return probe1Promise;
+  }, () => {
+    assert.fail('probe #1 must use attemptFn, not l3Fn');
+  });
+  assert.equal(attemptCalls, 1);
+  assert.equal(policy.getState('a').state, POLICY_STATE.HALF_OPEN);
+
+  // Call #2 while probe #1 pending: must bypass to l3Fn returning L3 failure { tier:3, reasonCode:5 }.
+  const b2 = policy.routeUpdate('a', () => {
+    assert.fail('concurrent call #2 attemptFn must not run while probe #1 is in flight');
+  }, () => ({ tier: 3, reason: 'box tolerance exceeded', reasonCode: 5, changed: false }));
+  assert.equal(b2.action, 'bypass-l3');
+
+  // Call #2b returns blocked CIRCUIT_OPEN result from runtime's own pinned handle.
+  const b2b = policy.routeUpdate('a', () => assert.fail('no attemptFn'), () => ({
+    tier: 3,
+    reason: 'circuit-open',
+    reasonCode: 10,
+    blocked: true,
+  }));
+  assert.equal(b2b.action, 'bypass-l3');
+
+  // Assert cooldown unchanged (not doubled), phase still half-open, probe still in flight.
+  let st = policy.getState('a');
+  assert.equal(st.cooldownMs, 1000);
+  assert.equal(st.reopenCount, 0);
+  assert.equal(st.state, POLICY_STATE.HALF_OPEN);
+  assert.equal(st.consecutiveSuccesses, 0);
+
+  // Call #3 must still not start a second concurrent attemptFn.
+  const b3 = policy.routeUpdate('a', () => {
+    attemptCalls += 1;
+    return { tier: 1 };
+  }, () => ({ tier: 3, reasonCode: 5 }));
+  assert.equal(attemptCalls, 1, 'no second concurrent probe started');
+  assert.equal(b3.action, 'bypass-l3');
+  assert.equal(policy.getState('a').state, POLICY_STATE.HALF_OPEN);
+
+  // Now resolve real probe #1 successfully -> counts as 1st success, remains half-open until 3 consecutive successes.
+  resolveProbe1({ tier: 1, reason: 'ok', reasonCode: 0, changed: true });
+  await p1;
+  assert.equal(policy.getState('a').state, POLICY_STATE.HALF_OPEN);
+  assert.equal(policy.getState('a').consecutiveSuccesses, 1);
+  assert.equal(policy.snapshot().halfOpen.failures, 0);
+  assert.equal(policy.getState('a').cooldownMs, 1000);
+
+  // Next two admitted probes succeed -> full recovery to CLOSED.
+  for (let i = 0; i < 2; i += 1) {
+    policy.routeUpdate('a', () => ({ tier: 1, reason: 'ok', reasonCode: 0 }), () => assert.fail('l3Fn'));
+  }
+  st = policy.getState('a');
+  assert.equal(st.state, POLICY_STATE.CLOSED);
+  assert.equal(st.pinned, false);
+  assert.equal(policy.isPinned('a'), false);
+});
+
+test('P1-2b regression: bypass l3Fn returning { ok:true, tier:1 } does not consume half-open successes or clear probeInFlight; stale probe token ignored', async () => {
+  const { policy, time } = makeHarness({ recoveryCooldownMs: 1000, recoverySuccessThreshold: 2 });
+  tripDefaultPolicy({ policy, time }, 'b');
+  time.advance(1000);
+
+  let resolveProbe1;
+  let resolveProbe2;
+  let attempts = 0;
+  const p1 = policy.routeUpdate('b', () => {
+    attempts += 1;
+    return new Promise((r) => { resolveProbe1 = r; });
+  }, () => ({ tier: 3 }));
+
+  // Concurrent bypass l3Fn returns a success-looking result.
+  const bypassOk = policy.routeUpdate('b', () => assert.fail('attemptFn blocked'), () => ({ ok: true, tier: 1, reason: 'ok' }));
+  assert.equal(bypassOk.action, 'bypass-l3');
+  assert.equal(policy.getState('b').consecutiveSuccesses, 0, 'bypass L1-shaped result does not count as probe success');
+  assert.equal(policy.snapshot().halfOpen.trials, 0);
+
+  // Third caller still cannot start probe #2 because probe #1 is still pending.
+  policy.routeUpdate('b', () => { attempts += 1; return { tier: 1 }; }, () => ({ tier: 3 }));
+  assert.equal(attempts, 1);
+
+  // Force a reopen/cancel scenario via manual reset while probe #1 still pending, then re-trip to test stale token protection.
+  // First let probe #1 succeed (success #1 of 2), then start probe #2 and manually reset -> new epoch invalidates token.
+  resolveProbe1({ tier: 1, reason: 'ok' });
+  await p1;
+  assert.equal(policy.getState('b').consecutiveSuccesses, 1);
+
+  const p2 = policy.routeUpdate('b', () => new Promise((r) => { resolveProbe2 = r; }), () => ({ tier: 3 }));
+  assert.equal(policy.getState('b').state, POLICY_STATE.HALF_OPEN);
+  // Reset closes circuit and invalidates active probe token; subsequent update must not be treated as probe #2 outcome.
+  policy.resetInstance('b');
+  assert.equal(policy.getState('b').state, POLICY_STATE.CLOSED);
+  resolveProbe2({ tier: 3, reasonCode: 5 });
+  await p2;
+  assert.equal(policy.getState('b').state, POLICY_STATE.CLOSED, 'late result from invalidated probe does not trip closed circuit');
+});
