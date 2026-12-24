@@ -652,7 +652,19 @@ test('P1-4 (events): stopImmediatePropagation and preventDefault sync compatibil
 test('P2 (attach-subtree): id fallback from attrs.id, linkChildDirect never duplicates children, fallback classList has add/remove/toggle', async () => {
   const tree = await loadTreeModule;
   const UINodeClass = tree ? tree.UINode : class MinimalNode {
-    constructor() { this.tagName = 'DIV'; this.nodeType = 1; this._children = []; this.attrs = {}; this._classes = new Set(); }
+    constructor() { this.tagName = 'DIV'; this.nodeType = 1; this._children = []; this.attrs = {}; this._classes = new Set(); this._id = ''; }
+    getAttribute(name) {
+      if (name === 'id') return this._id || null;
+      return Object.prototype.hasOwnProperty.call(this.attrs, name) ? this.attrs[name] : null;
+    }
+    setAttribute(name, value) {
+      if (name === 'id') { this._id = String(value); return; }
+      this.attrs[name] = String(value);
+    }
+    removeAttribute(name) {
+      if (name === 'id') { this._id = ''; return; }
+      delete this.attrs[name];
+    }
   };
   const factory = createLazyNodeFactory(UINodeClass, {}); // No ClassList injected -> fallback
   const node = factory({ tag: 'div', attrs: { id: 'from-attrs' } });
