@@ -1,0 +1,311 @@
+// Data-driven root-cause catalog for M102 P0 differential mismatches.
+// Rules enforced here:
+//  - Every finding's `caseIds` / `affectedArmModes` / `affectedCaseIds` / `mismatchCount`
+//    are computed strictly from the real `mismatches` (matched === false) input of this run.
+//  - Route descriptions (reconcile vs bridge fallback) are derived from each case's
+//    actual recorded `innerHTMLRoutes` / bridge diagnostics in the run — never hardcoded
+//    claims like "bridge-over-dom-adapter uses native innerHTML and therefore passes".
+//  - Any remaining mismatch not matched by a specific catalog rule goes into a neutral
+//    residual bucket (omitted entirely when empty), whose text describes only observed facts.
+
+const ARMS = ['pure-js-bridge-core', 'bridge-over-dom-adapter'];
+
+function routeSummaryFor(caseIds, armModes, caseResultsById) {
+  if (!caseResultsById || typeof caseResultsById.get !== 'function') {
+    return { sameAcrossArms: null, lines: [] };
+  }
+  const lines = [];
+  let allReconcile = true;
+  for (const id of caseIds) {
+    const cr = caseResultsById.get(id);
+    const routes = (cr && cr.innerHTMLRoutes) || null;
+    if (!routes) continue;
+    for (const arm of armModes) {
+      const armRoutes = routes[arm] || [];
+      for (const r of armRoutes) {
+        if (r.kind !== 'reconcile') allReconcile = false;
+      }
+    }
+    const armKinds = armModes.map((arm) => {
+      const ks = Array.from(new Set(((routes && routes[arm]) || []).map((r) => String(r.kind || 'none')))).join('/');
+      return `${arm}=${ks || 'none'}`;
+    }).join(', ');
+    lines.push(`${id}（${armKinds}）`);
+  }
+  return { sameAcrossArms: allReconcile, lines };
+}
+
+// Each rule provides a predicate `match(caseResultEntry)` which is evaluated against
+// entries that ACTUALLY mismatched in the given arm (we only pass mismatch entries).
+// A `explain(armModes, affectedCaseIds, routeInfo)` callback produces root-cause prose
+// using only verified affected arms/cases.
+const RULES = [
+  {
+    id: 'D-EVENT-01',
+    title: 'AT_TARGET 阶段监听器顺序与 Chromium 140 不一致（capture 组先于 bubble 组）',
+    severity: 'P0',
+    location: 'audit/src/dom-bridge/events.mjs:623-661（invokeOnNode 在 isTargetPhase 时不按 capture 分组）与 :679-683（AT_TARGET 单次调用）',
+    match: (m) => m.caseId === 'ev-002',
+    explain: () => ({
+      rootCause: 'events.mjs 在 AT_TARGET 阶段把 capture 与 bubble 监听器放在同一轮循环按注册顺序依次触发。但在腾讯云 Chromium 140 实测中，无论通过 `dispatchEvent(new Event())`、`dispatchEvent(new MouseEvent())` 还是 `element.click()`，target 节点上 **capture 监听器全部先执行（保持 capture 内部注册序），随后 bubble 监听器才执行（保持 bubble 内部注册序）**（例：`b1, c1, b2, c2` 注册，Chrome 触发顺序 `c1, c2, b1, b2`，events.mjs 触发 `b1, c1, b2, c2`）。注：这与 docs/05 §6.2.1 文字表述（“按注册顺序一起触发”）存在冲突，M2 门以 Chrome 为 Oracle 时需对齐 Chrome 并同步修订文档。',
+      suggestedFix: '在 `dispatchEventW3C` 的 AT_TARGET 阶段分两轮调用 `invokeOnNode`（第一轮只跑 `meta.capture===true`，第二轮跑 `meta.capture===false`，保留 stopPropagation / stopImmediatePropagation 语义），并与 Chief 对齐 docs/05 §6.2.1 文档。',
+    }),
+  },
+  {
+    id: 'D-EVENT-02',
+    title: 'AT_TARGET capture 监听器调用 stopPropagation() 未阻止同节点 bubble 监听器',
+    severity: 'P0',
+    location: 'audit/src/dom-bridge/events.mjs:572-577（stopPropagationFn）与 :627-630（节点内循环只检查 immediateStopped）',
+    match: (m) => m.caseId === 'ev-004',
+    explain: () => ({
+      rootCause: 'Chromium 140 实测：在 target 节点的 capture 监听器中调用 `stopPropagation()`，会阻止传播到祖先冒泡阶段，同时**也会阻止目标节点上非捕获（bubble）监听器的执行**（Chrome 内部 AT_TARGET 分「捕获监听子阶段」与「冒泡监听子阶段」，子阶段边界检查 stop propagation flag）。而 events.mjs 在 AT_TARGET 单轮循环中只检查 `state.immediateStopped`，因此 `stopPropagation()` 后同 target 的 bubble 监听器仍触发（Chrome 2 条事件 vs 桥 4 条事件）。',
+      suggestedFix: 'AT_TARGET 拆为捕获/冒泡两个子循环，在子循环边界检查 `state.propagationStopped`（同子循环内只被 `immediateStopped` 中断），与 D-EVENT-01 可同一次修复。',
+    }),
+  },
+  {
+    id: 'D-EVENT-03',
+    title: 'dispatchEventW3C 一次性快照所有节点监听列表，漏触发「派发途中向尚未到达的祖先/目标新注册的监听器」',
+    severity: 'P1',
+    location: 'audit/src/dom-bridge/events.mjs:614-621（`snapshotsByNode` 一次性预快照全部节点）与 :635-636（`meta.addedSeq > state.startSeq` 全局跳过）',
+    match: (m) => m.caseId === 'ev-024' || m.caseId === 'ev-025',
+    explain: () => ({
+      rootCause: 'DOM 规范中「added during dispatch 不触发」只针对**当前节点已开始处理其监听器列表之后**新增的监听器；对尚未开始处理的祖先节点（如 target bubble 监听器执行时向祖先 `p` 添加 bubble 监听器），Chrome 在随后冒泡到 `p` 时会触发该新监听器；祖先 capture 阶段向 target 添加的监听器在到达 target 时也会触发（Chromium 140 已实测确认）。events.mjs 在 dispatch 入口一次性快照所有 path 节点并用全局 `startSeq` 过滤 `addedSeq > startSeq`，导致漏触发。',
+      suggestedFix: '改为在到达每个节点、即将调用 `invokeOnNode` 时才快照该节点的监听器列表，并移除基于全局 `startSeq` 的 `addedSeq` 过滤。',
+    }),
+  },
+  {
+    id: 'D-DS-01',
+    title: 'dataset Proxy 未校验属性名合法性：非法键名（含连字符 / data- 前缀）静默写入而 Chrome 抛 SyntaxError',
+    severity: 'P1',
+    location: 'audit/src/dom-bridge/value-guards.mjs:1262-1283（createDataset `toAttrKey` 与 `set` trap）',
+    match: (m) => m.caseId === 'ds-011',
+    explain: () => ({
+      rootCause: '`ds["foo-bar"] = "1"` 与 `ds["data-foo"] = "2"` 在 Chrome 中抛 `SyntaxError`（`DOMStringMap` 属性名不得包含 `-`（短横线），也不得以 `data-` 开头 —— `("data-foo" in ds)` 在 Chrome 中恒 false）。桥 `createDataset` 的 `toAttrKey` 对任意字符串直接拼接 `data-` + camelToKebab，`set` trap 不抛错直接写入 `attrs["data-foo-bar"]`、`attrs["data-foo"]`（实测 Chrome `<div></div>` vs 桥 `<div data-foo="2" data-foo-bar="1"></div>`）。',
+      suggestedFix: '在 `createDataset` Proxy 的 `set` trap 校验 `prop`：含 `-` 或以 `data-` 开头时抛 `SyntaxError`（纯 JS 环境构造 `Error` 并设 `name="SyntaxError"`）；移除 `toAttrKey` 中剥离 `data-` 前缀的分支。',
+    }),
+  },
+  {
+    id: 'D-CL-02',
+    title: 'createGuardedClassList 对非法 token（空串 / 含空格）不抛 DOMException、不保证原子性且 toggle 返回值语义不符',
+    severity: 'P1',
+    location: 'audit/src/dom-bridge/value-guards.mjs:1362-1384（createGuardedClassList 的 `add` / `remove` / `toggle` 实现）',
+    match: (m) => ['cl-009', 'cl-010', 'cl-011'].includes(m.caseId),
+    explain: () => ({
+      rootCause: 'W3C DOMTokenList 规范要求：`add`/`remove`/`replace`/`toggle` 收到空串 token 时抛 `SyntaxError`，收到含 HTML 空白的 token 时抛 `InvalidCharacterError`，且在解析所有参数 token 并确认全部合法前**不得修改任何类（原子性）**。实测桥 `createGuardedClassList`（value-guards.mjs:1362-1384）：`add` 对参数做 `String(n||"").trim()` 后用 `/\\s/.test(n)` **静默丢弃**含空格的参数，而其余合法参数照常加入 —— 例如 `classList.add("ok1", "a b")` 桥不抛错、直接把 `"ok1"` 加进 `_classes`（Chrome 抛 InvalidCharacterError 且 `ok1` 不被添加）；`toggle("a b")` / `toggle("")` 桥不抛错并返回布尔 `true`（Chrome 抛错且无返回值）。本轮已移除 harness 自带的 `validateTokenOrThrow` 预校验，以上差异均为 `createGuardedClassList` 原样暴露的真实行为。',
+      suggestedFix: '在 `createGuardedClassList` 的 `add`/`remove`/`toggle`/`replace` 入口处先对所有原始参数执行完整 DOMTokenList 校验（`token === ""` 抛 `SyntaxError`，包含 `[\\t\\n\\f\\r ]` 任一空白字符抛 `InvalidCharacterError`），校验全部通过后**再一次性**修改 `_classes`（保证抛错时零修改的原子性）。注意 `replace` 同样需先校验 `oldName`/`newName`。',
+    }),
+  },
+  {
+    id: 'D-ATTR-01',
+    title: '同值短路跳过 W3C MutationObserver 属性记录（与 Chrome MO 批次计数不一致）',
+    severity: 'P2（设计取舍，需 M2 门口径裁决）',
+    location: 'audit/src/dom-bridge/value-guards.mjs:855-883（setAttributeGuarded 同值早退）、:1347-1359（createGuardedClassList 集合相等早退）、applyAttributeDiff 复用同值早退',
+    match: (m) => ['ds-014', 'cl-005', 'cl-006', 'cl-007', 'cl-008', 'cl-012', 'cl-013', 'attr-002', 'attr-013', 'attr-015', 'attr-016', 'geo-008'].includes(m.caseId),
+    explain: (armModes) => ({
+      rootCause: 'Chrome DOM 规范规定：即便 `setAttribute("title","same")` 与当前值相同、`classList.add` 添加已存在的类、`applyAttributeDiff` 写同值属性，Chrome **仍会**投递 `MutationObserver` 记录（但可不重算布局/样式）。桥 `value-guards` 做同值短路（`unchangedResult("same-value")`）跳过一切变更通知（`docs/05 §6.3.2` 已声明的性能取舍：9 款游戏 `new MutationObserver` 源码实测为 0）。因此 MO 维度（批次计数 / 批内属性记录条数与 `oldValue`）与 Chrome 不一致，而 DOM 最终属性值一致。注：在 ' + armModes.join('、') + ' 臂上均观测到该差异。',
+      suggestedFix: '保持引擎内部 layout/paint 短路不动；若 M2 门要求 W3C MutationObserver 严格一致，则在独立轻量 W3C `MutationObserver` 缓冲中补记同值 `attributes` 记录（与 layout 脏解耦），或明确 M2 P0 口径不含 MO 批次计数。',
+    }),
+  },
+  {
+    id: 'D-ATTR-02',
+    title: '布尔属性 `disabled` 写入值被硬编码覆写为 "disabled"，与 Chrome 保留原字符串不符',
+    severity: 'P1',
+    location: 'audit/src/dom-bridge/value-guards.mjs:720-725（applyAttributeValue `disabled` 分支）',
+    match: (m) => m.caseId === 'attr-012' || m.caseId === 'act-008',
+    explain: (armModes, caseIds) => ({
+      rootCause: '`applyAttributeValue` 对布尔属性 `disabled` 执行 `attrs.disabled = "disabled"`，无论传入 `""` 还是 `"false"`。Chrome 中 `setAttribute("disabled", "false")` 或 `setAttribute("disabled", "")` 在 `getAttribute` 与 `outerHTML` 中**原样保留**传入字符串（布尔语义只看 `hasAttribute` 存在性）。本 finding 实际受影响用例为 ' + caseIds.map((id) => '`' + id + '`').join('、') + '（受影响臂：' + armModes.join('、') + '）。',
+      suggestedFix: '布尔属性同样 `attrs[key] = strValue` 原样保存字符串；宿主 UINode 的布尔 `disabled` getter 应通过 `hasAttribute("disabled")` 判定（而非依赖 `attrs.disabled` 非空字符串特判），避免篡改内容属性值。',
+    }),
+  },
+  {
+    id: 'D-CL-01',
+    title: 'setAttribute("class", ...) 与 className setter 把 class 压平为去重 token 序列，丢失原始字符串空白/重复项/顺序语义',
+    severity: 'P2（宿主类模型设计差异）',
+    location: 'audit/src/dom-bridge/value-guards.mjs:861-872（setAttributeGuarded class 分支）与 :962（`delete node.attrs.class`）',
+    match: (m) => ['cl-004', 'cl-014', 'cl-017'].includes(m.caseId),
+    explain: () => ({
+      rootCause: 'Chrome 中 `class` 是普通字符串内容属性：`setAttribute("class", " b  a b ")` 后 `getAttribute("class")` 保留字面 `" b  a b "`（`classList` token 集合另算为 `["b","a"]`）；`"alpha beta"` 改为 `"beta alpha"` 会更新字符串顺序。桥 `setAttributeGuarded` 用 `parseClassTokens` 去重后只存 `_classes` Set 并 `delete node.attrs.class`，序列化时输出规范化 token 串（`"b a"`、`"alpha beta"`）。这是 `UINode` 以 Set 存类名的架构取舍。',
+      suggestedFix: '若需严格对齐 `getAttribute("class")`/`outerHTML` 字符串，可在 `attrs.class` 额外缓存原始赋值字符串（`classList` 写操作时更新为 token 序列串）；若 M2 门只关心 token 集合语义，可声明为已知宿主模型差异。',
+    }),
+  },
+  {
+    id: 'D-HTML-01',
+    title: 'innerHTML 进入 parseTemplate/tokenizeHtml 路径时未做 HTML 输入流换行归一化（\\r\\n 与 \\r 原样保留）',
+    severity: 'P1',
+    location: 'audit/src/reconcile/skeleton.mjs:494 `tokenizeHtml` / `parseTemplate`（未做 \\r\\n→\\n 预处理）与 innerhtml-bridge.mjs:128-145 `classifyPlainStringFastPath`（仅 textOnly 纯文本快路径做了换行归一）',
+    match: (m) => m.caseId === 'html-013',
+    explain: (armModes, caseIds, routeInfo) => ({
+      rootCause: 'HTML5 规范要求解析器在输入流预处理阶段把 `\\r\\n` 与孤立 `\\r` 统一转成 `\\n`。桥的 `innerHTML` 拦截器只在 `textOnly` 纯文本快路径执行了 `.replace(/\\r\\n?/g, "\\n")`；含标签 `<p>a\\r\\nb\\rc</p>` 进入 `parseTemplate` → `planReconcile` 的 reconcile 分支，全程未归一化换行，把 `\\r\\n` 原样写进文本节点（Chrome `<p>a\\nb\\nc</p>` vs 桥 `<p>a\\r\\nb\\rc</p>`）。**两臂路径核实**：以下受影响用例在两臂均走了 `makeInnerHTMLInterceptor` 的 **`reconcile`（`parseTemplate`/`planReconcile`）路径**，并非原生 DOM 解析器回退（原生 `innerHTML` 回退只在 interceptor 返回 `handled:false` 时触发）：' + routeInfo.lines.join('；') + '。因此两臂差异同源（根因在共享的 `parseTemplate`/`tokenizeHtml` 层，与存储底座是纯 JS 还是原生 DOM 无关）。',
+      suggestedFix: '在 `src/reconcile/skeleton.mjs` 的 `parseTemplate` / `parseHtml` 入口统一执行 `source.replace(/\\r\\n?/g, "\\n")`（HTML 输入流换行预处理），使所有走 `parseTemplate` 的桥路径一致归一（该文件不在本任务 scope 内，需另立修复任务）。',
+    }),
+  },
+  {
+    id: 'D-HTML-02',
+    title: 'parseTemplate/buildPlanTree 丢弃 HTML 注释节点导致 innerHTML reconcile 结果丢失 <!--...--> 且残留双空白拼接',
+    severity: 'P2',
+    location: 'audit/src/reconcile/skeleton.mjs:958 `buildPlanTree`（`if (tok.type === \'comment\' || tok.type === \'decl\') continue;`）与 innerhtml-bridge.mjs `writeInnerHTML` 把含注释静态串送入 `parseTemplate`',
+    match: (m) => m.caseId === 'html-020' || m.caseId === 'html-029',
+    explain: (armModes, caseIds, routeInfo) => ({
+      rootCause: 'Chrome 原生 `innerHTML` 保留注释节点（`innerHTML`/`outerHTML` 含 `<!-- note -->` 或 `<!--c-->`，但 `textContent` 不含注释文本 —— 两例 Chrome 与桥的 `textContent` 一致）。桥的 `writeInnerHTML` 对含注释的普通 HTML 串返回 `handled:true, kind:"reconcile"`，而 `skeleton.mjs` 的 `buildPlanTree` 直接 `continue` 丢弃所有 `comment` token：所以生成的 DOM 完全没有 Comment 节点，序列化时相邻文本节点拼接导致注释两侧空格直接相邻（如 `html-029` Chrome 为 `"Hello & "` + 注释 + `" world "`，桥把注释去掉后变成两个连续空格 `"Hello &  world "`；`html-020` Chrome `<p>a<!-- note -->b</p>` 变成 `<p>ab</p>`）。**两臂路径核实**：受影响用例在两臂均走桥 **`reconcile` 路径**（非原生 innerHTML 回退），差异同源：' + routeInfo.lines.join('；') + '。',
+      suggestedFix: '对纯静态字符串中携带 `<!--` 注释的 innerHTML 写入，在 `innerhtml-bridge.mjs` 前置判定为不走骨架 reconcile、回退完整 HTML 片段解析（或扩展计划树支持 Comment 节点并在 materialize 时创建 Comment 节点，注意评估 shapeKey/节点计数契约）。',
+    }),
+  },
+  {
+    id: 'D-HTML-04',
+    title: 'innerHTML reconcile 树构建（parseTemplate/buildPlanTree）缺失 HTML5「in body」游离闭合标签恢复规则（游离 </p> 未生成末尾空 <p></p>）',
+    severity: 'P2',
+    location: 'audit/src/reconcile/skeleton.mjs `buildPlanTree` close 标签栈匹配逻辑（约 :1036-1043：只在栈内查找同名开启标签，找不到即忽略）',
+    match: (m) => m.caseId === 'html-019',
+    explain: (armModes, caseIds, routeInfo) => ({
+      rootCause: 'HTML5「in body」树构建规则规定：当遇到 `</p>` 闭合标签但当前作用域内**没有开启的 `<p>` 元素**时，解析器要插入一个新的空 `<p>` 元素再立即关闭它。因此 `<p>para<div>block</div></p>` 经 Chrome HTML5 parser 的输出是 `<p>para</p><div>block</div><p></p>`（`<div>` 开启时关闭了第一个 `<p>`，末尾游离 `</p>` 生成了空 `<p></p>`）。而桥的 `parseTemplate`/`buildPlanTree` 只把 `</p>` 当栈匹配关闭标记处理，找不到栈内开启的 `p` 就直接忽略，结果 root children 只有 `p` 和 `div`，缺少末尾 `<p></p>`。**两臂路径核实**：本用例在两臂的 `makeInnerHTMLInterceptor` 均返回 `{handled:true, kind:"reconcile"}`，**两臂都走桥 `parseTemplate`/`planReconcile` 树构建而非原生 DOM `innerHTML` 回退**，因此两臂差异同源：' + routeInfo.lines.join('；') + '。',
+      suggestedFix: '若 innerHTML reconcile 准入要保持与 Chrome 字符串 innerHTML 等价，可在 `parseTemplate`/`buildPlanTree` 补齐常用 HTML5 闭合恢复规则（至少游离 `</p>` 生成空 `<p>`），或在 `innerhtml-bridge.mjs` 对含未闭合/跨块级 `<p>` 结构的复杂静态输入改走完整 HTML5 parser fallback。',
+    }),
+  },
+  {
+    id: 'D-HTML-03',
+    title: 'textContent 同值赋值后 Text 节点身份保留（UINode 同值短路设计）与 Chrome DOM 替换文本节点行为不同',
+    severity: 'P2（宿主 UINode 已知性能优化，与 Chrome DOM 不同）',
+    location: '宿主 UINode `textContent` setter 同值早退契约（typora tree.js:4339-4342 及 docs/05 §8.3 明确保留的同值短路）与 innerhtml-bridge textOnly 同值 noop',
+    match: (m) => m.caseId === 'html-010' || m.caseId === 'html-015',
+    explain: () => ({
+      rootCause: 'Chromium 140 实测：`el.textContent = el.textContent`（同值再赋）会替换旧 Text 节点（`firstChild` 引用变为新节点，`textContentIdentityCheck` 返回 `false`）。宿主 UINode / 桥 `textOnly` 同值短路保留原 Text 节点（返回 `true`）。这是 docs/05 §8.3 为消除 HUD 大量同值无效刷新而刻意设计的性能优化。',
+      suggestedFix: '保持内部同值短路（不改变文本值与视觉结果）；若 M2 门不检查 Text 节点对象引用恒等性，建议在 P0 口径中显式豁免该引用同一性检查并记录为已知设计取舍。',
+    }),
+  },
+  {
+    id: 'D-HTML-05',
+    title: 'innerHTML 拦截器直接写 style._values 再经 CSSOM 重序列化时给 url() 值额外加上引号（bridge-over-dom-adapter 存储适配层交互）',
+    severity: 'P2（DOM 存储适配层交互差异）',
+    location: 'innerhtml-bridge.mjs applyVirtualPlanOps/updateAttr → setAttributeGuarded（attrs.style 保存原字符串）+ 桥材料化对 target.style._values 写入与宿主 DOM CSSOM setProperty 同步的组合路径',
+    match: (m) => m.caseId === 'html-026',
+    explain: () => ({
+      rootCause: '本用例在 `bridge-over-dom-adapter` 臂失败、`pure-js-bridge-core` 臂通过（见上方受影响臂与对列表）。步骤写入 `<div id="bg" style="background-image:url(data:image/png;base64,AAAA);width:20px">`：Chrome 原生 `setAttribute("style", ...)` 保留 `style` 属性原文（`background-image:url(data:image/png;base64,AAAA);width:20px`）；而在 bridge-over-dom-adapter 中，桥材料化先把 `attrs.style` 写原串，随后 interceptor 的 style 同步路径又把值经 `style.setProperty` 写回 DOM CSSOM，CSSOM 序列化自动把 `url(...)` 规范成 `url("...")`（并在 outerHTML 中再转义引号为 `&quot;`），导致 `getAttribute("style")` 与 `innerHTML`/`outerHTML` 中的 `style="..."` 字符串与输入原文出现引号差异（URL 实际语义未变、纯 JS 序列化无此差异）。',
+      suggestedFix: '这是 bridge-over-dom-adapter 材料化对 DOM CSSOM 双写（先 setAttribute style 再逐 prop setProperty）引起的适配层序列化差异；桥接宿主若直接写 `style` 字符串一次即可保留原文，或对含 `url(...)` 内联样式保持单次原子写入避免 CSSOM 重格式化。',
+    }),
+  },
+];
+
+export function buildRootCauseFindings(mismatches, opts = {}) {
+  const allMismatches = Array.isArray(mismatches) ? mismatches : [];
+  const caseResultsById = new Map();
+  if (Array.isArray(opts.caseResults)) {
+    for (const cr of opts.caseResults) caseResultsById.set(cr.caseId, cr);
+  }
+
+  const claimedKeys = new Set();
+  const findings = [];
+
+  for (const rule of RULES) {
+    const hits = allMismatches.filter((m) => {
+      const key = `${m.armMode}|${m.caseId}`;
+      return !claimedKeys.has(key) && rule.match(m);
+    });
+    if (!hits.length) continue;
+    for (const h of hits) claimedKeys.add(`${h.armMode}|${h.caseId}`);
+
+    const affectedArmModes = ARMS.filter((arm) => hits.some((h) => h.armMode === arm));
+    // Preserve deterministic arm order
+    const orderedArms = [
+      affectedArmModes.includes('pure-js-bridge-core') ? 'pure-js-bridge-core' : null,
+      affectedArmModes.includes('bridge-over-dom-adapter') ? 'bridge-over-dom-adapter' : null,
+    ].filter(Boolean);
+
+    const caseIds = Array.from(new Set(hits.map((h) => h.caseId))).sort();
+    // Strictly derive the true set of affected (caseId, armMode) pairs from real mismatch entries
+    const affectedPairs = Array.from(new Set(hits.map((h) => `${h.armMode}::${h.caseId}`))).sort();
+    const routeInfo = routeSummaryFor(caseIds, orderedArms, caseResultsById);
+    const { rootCause, suggestedFix } = rule.explain(orderedArms, caseIds, routeInfo);
+
+    const caseIdsByArm = {};
+    for (const arm of orderedArms) {
+      caseIdsByArm[arm] = Array.from(new Set(hits.filter((h) => h.armMode === arm).map((h) => h.caseId))).sort();
+    }
+
+    findings.push({
+      id: rule.id,
+      title: rule.title,
+      severity: rule.severity,
+      affectedArmModes: orderedArms,
+      affectedCaseIds: caseIds,
+      caseIdsByArm,
+      affectedPairs,
+      mismatchCount: hits.length,
+      location: rule.location,
+      rootCause,
+      suggestedFix,
+      reproExamples: orderedArms.map((arm) => hits.find((h) => h.armMode === arm)).filter(Boolean).slice(0, 2).map((m) => ({
+        caseId: m.caseId,
+        armMode: m.armMode,
+        title: m.title,
+        reproSteps: m.reproPlan,
+        diffs: m.diffs,
+        chromeEvents: m.chromeTraceExcerpt.events,
+        bridgeEvents: m.bridgeTraceExcerpt.events,
+        chromeOuterHtml: m.chromeTraceExcerpt.finalDom.outerHTML,
+        bridgeOuterHtml: m.bridgeTraceExcerpt.finalDom.outerHTML,
+      })),
+    });
+  }
+
+  // Residual bucket — neutral title, omitted entirely when empty.
+  const remaining = allMismatches.filter((m) => !claimedKeys.has(`${m.armMode}|${m.caseId}`));
+  if (remaining.length) {
+    const byArmCat = new Map();
+    for (const m of remaining) {
+      const key = `${m.armMode}|${m.category}`;
+      if (!byArmCat.has(key)) byArmCat.set(key, []);
+      byArmCat.get(key).push(m);
+    }
+    let idx = 0;
+    for (const [key, list] of Array.from(byArmCat.entries()).sort((a, b) => (a[0] < b[0] ? -1 : 1))) {
+      idx += 1;
+      const orderedArms = [
+        list.some((x) => x.armMode === 'pure-js-bridge-core') ? 'pure-js-bridge-core' : null,
+        list.some((x) => x.armMode === 'bridge-over-dom-adapter') ? 'bridge-over-dom-adapter' : null,
+      ].filter(Boolean);
+      const caseIds = Array.from(new Set(list.map((m) => m.caseId))).sort();
+      const affectedPairs = Array.from(new Set(list.map((m) => `${m.armMode}::${m.caseId}`))).sort();
+      const caseIdsByArm = {};
+      for (const arm of orderedArms) {
+        caseIdsByArm[arm] = Array.from(new Set(list.filter((x) => x.armMode === arm).map((x) => x.caseId))).sort();
+      }
+      findings.push({
+        id: `D-RESIDUAL-${String(idx).padStart(2, '0')}`,
+        title: `其它待细分差异（${key}）`,
+        severity: '待细分',
+        affectedArmModes: orderedArms,
+        affectedCaseIds: caseIds,
+        caseIdsByArm,
+        affectedPairs,
+        mismatchCount: list.length,
+        location: '尚未归入已知根因目录的用例（见下方逐条真实 diff 与复现计划）',
+        rootCause: '这些用例在实际运行中与 Chrome 不一致，但当前根因规则目录尚未为其建立专门类别。此处不做任何关于哪一臂通过/哪一臂失败的先验假设 —— 每条记录所属 armMode、diff 与复现步骤均为当次真实测量结果（含两臂各自的 outerHTML、事件序列与 MO 批次）：',
+        suggestedFix: '按下方逐条 diff 与操作计划在对应模块中单独定位。',
+        residualBreakdown: list.map((m) => ({
+          caseId: m.caseId,
+          armMode: m.armMode,
+          compareMo: m.compareMo,
+          firstDiffs: m.diffs.slice(0, 3),
+          chromeOuterHtml: m.chromeTraceExcerpt.finalDom.outerHTML,
+          bridgeOuterHtml: m.bridgeTraceExcerpt.finalDom.outerHTML,
+          reproSteps: m.reproPlan,
+          chromeEvents: m.chromeTraceExcerpt.events,
+          bridgeEvents: m.bridgeTraceExcerpt.events,
+        })),
+        reproExamples: list.slice(0, 2).map((m) => ({
+          caseId: m.caseId,
+          armMode: m.armMode,
+          title: m.title,
+          reproSteps: m.reproPlan,
+          diffs: m.diffs,
+          chromeEvents: m.chromeTraceExcerpt.events,
+          bridgeEvents: m.bridgeTraceExcerpt.events,
+          chromeOuterHtml: m.chromeTraceExcerpt.finalDom.outerHTML,
+          bridgeOuterHtml: m.bridgeTraceExcerpt.finalDom.outerHTML,
+        })),
+      });
+    }
+  }
+
+  return findings;
+}

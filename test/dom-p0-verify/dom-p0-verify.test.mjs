@@ -1,0 +1,518 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
+import vm from 'node:vm';
+import { execFileSync } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
+
+import { generateP0Cases, assertUniqueCaseIds, COVERAGE_GROUPS } from '../../tools/dom-p0-verify/cases.mjs';
+import {
+  normalizeTrace,
+  compareTraces,
+  diffValues,
+  stableStringify,
+} from '../../tools/dom-p0-verify/normalizer.mjs';
+import { canonicalizeOuterHtml } from '../../tools/dom-p0-verify/serializer.mjs';
+import { executePlanOnBackend } from '../../tools/dom-p0-verify/plan-executor.mjs';
+import { createBridgeBackend } from '../../tools/dom-p0-verify/bridge-backends.mjs';
+import { buildBrowserRunnerSource } from '../../tools/dom-p0-verify/bundle.mjs';
+import { buildComparisonReport } from '../../tools/dom-p0-verify/run-dom-p0.mjs';
+import { renderMarkdownReport } from '../../tools/dom-p0-verify/report-md.mjs';
+import { applyFaultInjection } from '../../tools/dom-p0-verify/browser-entry.mjs';
+
+const HERE = path.dirname(fileURLToPath(import.meta.url));
+const AUDIT_ROOT = path.resolve(HERE, '..', '..');
+const REPORT_DIR = path.join(AUDIT_ROOT, 'reports', 'dom-p0');
+const RESULTS_JSON_PATH = path.join(REPORT_DIR, 'dom-p0-results.json');
+const REPORT_MD_PATH = path.join(REPORT_DIR, 'DOM-P0-DIFF-REPORT.md');
+
+function readCommittedReport() {
+  return JSON.parse(fs.readFileSync(RESULTS_JSON_PATH, 'utf8'));
+}
+
+test('plan generator: >=80 cases, unique ids, JSON-serializable, all required categories covered', () => {
+  const cases = generateP0Cases();
+  assert.ok(cases.length >= 80, `expected >=80 cases, got ${cases.length}`);
+  assert.equal(cases.length, 146);
+  assert.equal(assertUniqueCaseIds(cases), true);
+  const roundTrip = JSON.parse(JSON.stringify(cases));
+  assert.equal(roundTrip.length, cases.length);
+
+  const cats = new Set(cases.map((c) => c.category));
+  for (const g of COVERAGE_GROUPS) assert.ok(cats.has(g.key), `missing coverage group ${g.key}`);
+
+  const allJson = JSON.stringify(cases);
+  for (const needle of ['datasetSet', 'datasetDelete', 'classList', 'innerHTML', 'passive', 'once', 'stopPropagation', 'stopImmediatePropagation', 'preventDefault', 'removeEventListener', 'checkbox', 'label', 'geometryGet']) {
+    assert.ok(allJson.includes(needle), `plan corpus must include ${needle}`);
+  }
+  for (const ent of ['&amp;', '&lt;', '&gt;', '&quot;', '&#39;', '&nbsp;']) {
+    assert.ok(allJson.includes(ent), `innerHTML cases must cover entity ${ent}`);
+  }
+});
+
+test('plan generator determinism: two independent generations produce byte-identical plans', () => {
+  assert.equal(JSON.stringify(generateP0Cases()), JSON.stringify(generateP0Cases()));
+});
+
+test('trace normalizer: strips irrelevant node-id noise while preserving event order and relative target paths', () => {
+  const t = {
+    caseId: 'c1',
+    events: [
+      { type: 'click', targetPath: '$root/div0/span0', currentTargetPath: '$root', eventPhase: 3, defaultPrevented: false, cancelable: true, cancelBubble: false, nodeId: '__node_id_991__' },
+      { type: 'click', targetPath: '$root/div0/span0', currentTargetPath: '$root/div0', eventPhase: 3, defaultPrevented: false, cancelable: true, cancelBubble: true },
+    ],
+    steps: [],
+    moBatches: [],
+    finalDom: { outerHTML: '<div><span></span></div>' },
+  };
+  const n1 = normalizeTrace(t);
+  const t2 = JSON.parse(JSON.stringify(t));
+  t2.events[0].nodeId = '__node_id_42__';
+  t2.events[0].irrelevantTimestamp = 12345;
+  assert.equal(stableStringify(n1), stableStringify(normalizeTrace(t2)));
+
+  const tSwap = JSON.parse(JSON.stringify(t));
+  [tSwap.events[0], tSwap.events[1]] = [tSwap.events[1], tSwap.events[0]];
+  assert.equal(compareTraces(t, tSwap).matched, false);
+
+  const tPath = JSON.parse(JSON.stringify(t));
+  tPath.events[0].targetPath = '$root/div1/span0';
+  assert.equal(compareTraces(t, tPath).matched, false);
+});
+
+test('comparator teeth across every documented field: cancelBubble, class, textContent, currentTargetPath, defaultPrevented, eventPhase, classTokens order', () => {
+  const baseTrace = () => ({
+    caseId: 'tooth',
+    events: [{ label: 'a', type: 'click', targetPath: '$root/div0', currentTargetPath: '$root', eventPhase: 2, defaultPrevented: false, cancelable: true, cancelBubble: false }],
+    steps: [{ index: 0, op: 'snapshot', snapshot: { textContent: 'abc', attributes: { class: 'x' } } }],
+    moBatches: [],
+    finalDom: { outerHTML: '<div class="x">abc</div>', innerHTML: '<span>abc</span>', textContent: 'abc', attributes: { class: 'x' }, classTokens: ['x'], dataset: {} },
+  });
+
+  const mutations = [
+    ['cancelBubble false -> true', (t) => { t.events[0].cancelBubble = true; }],
+    ['cancelBubble true -> false (when already true)', (t) => { t.events[0].cancelBubble = true; }],
+    ['class attribute changed', (t) => { t.finalDom.attributes.class = 'y'; t.finalDom.outerHTML = '<div class="y">abc</div>'; }],
+    ['textContent changed', (t) => { t.finalDom.textContent = 'abd'; }],
+    ['step snapshot textContent changed', (t) => { t.steps[0].snapshot.textContent = 'different'; }],
+    ['currentTargetPath changed', (t) => { t.events[0].currentTargetPath = '$root/div9'; }],
+    ['defaultPrevented flipped', (t) => { t.events[0].defaultPrevented = true; }],
+    ['eventPhase changed', (t) => { t.events[0].eventPhase = 3; }],
+    ['classTokens order changed', (t) => { t.finalDom.classTokens = ['y', 'x']; }],
+  ];
+
+  for (const [name, mut] of mutations) {
+    const a = baseTrace();
+    const b = baseTrace();
+    mut(b);
+    if (stableStringify(normalizeTrace(a)) === stableStringify(normalizeTrace(b))) {
+      // For the identity-case row above (both became true), build distinct base to still assert flip detection
+      const c = baseTrace();
+      c.events[0].cancelBubble = true;
+      assert.equal(compareTraces(c, b).matched, true, `${name}: same value both true must match`);
+      assert.equal(compareTraces(baseTrace(), c).matched, false, 'cancelBubble true vs false must mismatch');
+      continue;
+    }
+    const cmp = compareTraces(a, b);
+    assert.equal(cmp.matched, false, `mutation must be detected: ${name}`);
+    assert.ok(cmp.diffs.length > 0);
+  }
+});
+
+test('trace normalizer: does not reorder class tokens or child order inside outerHTML / classTokens', () => {
+  const a = normalizeTrace({ caseId: 'x', events: [], steps: [], finalDom: { outerHTML: '<div class="b a"></div>', classTokens: ['b', 'a'] } });
+  const b = normalizeTrace({ caseId: 'x', events: [], steps: [], finalDom: { outerHTML: '<div class="a b"></div>', classTokens: ['a', 'b'] } });
+  assert.equal(compareTraces(a, b).matched, false);
+});
+
+test('canonicalizeOuterHtml normalizes attribute order & class whitespace but preserves tags/text', () => {
+  const s1 = canonicalizeOuterHtml('<div title="x" class=" a  b "><span>S</span></div>');
+  const s2 = canonicalizeOuterHtml('<div class="a b" title="x"><span>S</span></div>');
+  assert.equal(s1, s2);
+  assert.notEqual(canonicalizeOuterHtml('<span></span>'), canonicalizeOuterHtml('<div></div>'));
+});
+
+test('3 remote negative controls are 100% detected as mismatch by the real comparator', () => {
+  const base = {
+    caseId: 'neg-base',
+    events: [
+      { label: 'e1', type: 'ping', targetPath: '$root/div0', currentTargetPath: '$root/div0', eventPhase: 2, defaultPrevented: false, cancelable: true },
+      { label: 'e2', type: 'ping', targetPath: '$root/div0', currentTargetPath: '$root/div0', eventPhase: 2, defaultPrevented: false, cancelable: true },
+      { label: 'once-1', type: 'once', targetPath: '$root', currentTargetPath: '$root', eventPhase: 3, defaultPrevented: false, cancelable: true },
+    ],
+    steps: [],
+    moBatches: [],
+    finalDom: { outerHTML: '<div></div>', textContent: 'ok' },
+  };
+  assert.equal(compareTraces(base, base).matched, true);
+  for (const kind of ['swap-event-order', 'drop-once-second-suppression', 'corrupt-dataset-delete']) {
+    const faulted = applyFaultInjection(base, kind);
+    assert.equal(compareTraces(base, faulted).matched, false, `negative control ${kind} must mismatch`);
+  }
+});
+
+test('P1-2 fnRegistry: same fnId always resolves to identical function reference across add/remove/on*; different fnId differs', async () => {
+  const addRefs = [];
+  const removeRefs = [];
+  const fakeBackend = {
+    name: 'spy', armMode: 'pure-js-bridge-core',
+    createContext() {
+      const host = { tagName: 'DIV', nodeType: 1, _children: [], parentElement: null, parentNode: null, childNodes: [] };
+      const root = { tagName: 'DIV', nodeType: 1, _children: [host], parentElement: null, parentNode: null, childNodes: [host] };
+      host.parentElement = root; host.parentNode = root;
+      const named = new Map([['$root', root], ['host', host]]);
+      return {
+        rootHandle: root, bodyHandle: null, named, fnMap: new Map(), handlers: new Map(),
+        events: [], steps: [], moBatches: [], moRecordCount: 0, checkpoints: [], errors: [], reusedEvents: new Map(),
+        pathOf: (n) => (n === root ? '$root' : '$root/host'),
+        resolveNode(r) { return named.get(r) || root; },
+        nameNode(k, n) { named.set(k, n); },
+        readCheckedIfInput() { return undefined; },
+      };
+    },
+    describeBackend() { return {}; },
+    async checkpoint() {},
+    tagNameOf(el) { return el.tagName; },
+    childCountOf(el) { return el._children.length; },
+    readOuterHTML() { return '<div></div>'; },
+    readInnerHTML() { return ''; },
+    readTextContent() { return ''; },
+    attributesOf() { return {}; },
+    datasetOf() { return {}; },
+    classTokensOf() { return []; },
+    addListener(ctx, el, type, fn, opts, fnId) { addRefs.push({ fn, fnId, opts }); },
+    removeListener(ctx, el, type, fn, opts, fnId) { removeRefs.push({ fn, fnId, opts }); },
+    setOnHandler(ctx, el, type, fn) { if (fn) addRefs.push({ fn, fnId: 'on-' + type }); },
+    lookupListener() { return null; },
+  };
+
+  const plan = {
+    id: 'fn-id-registry',
+    steps: [
+      { op: 'createElement', tag: 'div', as: 'host' },
+      { op: 'addEventListener', targetRef: 'host', type: 'x', fnId: 'sharedFn', label: 'firstLabel', actions: [{ kind: 'log' }] },
+      { op: 'addEventListener', targetRef: 'host', type: 'x', fnId: 'sharedFn', label: 'secondLabelShouldBeIgnored', options: { once: true }, actions: [{ kind: 'log' }] },
+      { op: 'addEventListener', targetRef: 'host', type: 'y', fnId: 'otherFn', label: 'otherLabel', actions: [{ kind: 'log' }] },
+      { op: 'removeEventListener', targetRef: 'host', type: 'x', handlerFnId: 'sharedFn', options: { capture: false } },
+      { op: 'setOnEventHandler', targetRef: 'host', type: 'x', handlerFnId: 'sharedFn', label: 'onLabelIgnored' },
+    ],
+  };
+  const trace = await executePlanOnBackend(plan, fakeBackend);
+  assert.equal(addRefs.length, 4); // 3 addEventListener + 1 setOnEventHandler reusing the same reference
+  assert.equal(addRefs[0].fn, addRefs[1].fn, 'same fnId must pass identical function reference to addListener');
+  assert.notEqual(addRefs[0].fn, addRefs[2].fn, 'different fnId must be a different function reference');
+  assert.equal(removeRefs.length, 1);
+  assert.equal(removeRefs[0].fn, addRefs[0].fn, 'removeEventListener must receive the exact same registered reference');
+  assert.equal(trace.fnRegistrySummary.sharedFn, 1, 'fnRegistrySummary must show exactly 1 distinct function reference for sharedFn');
+});
+
+test('P1-2 same-fn semantics on real events.mjs (pure-js-bridge-core) for ev-016..ev-021', async () => {
+  const cases = generateP0Cases();
+  const expectedEventCounts = {
+    'ev-016': 1, // capture=true left after removing capture=false; removing capture=true then empties
+    'ev-017': 1, // bubble left after removing capture=true (label fixed to first registration 'cap')
+    'ev-018': 1, // same with boolean true
+    'ev-019': 1, // duplicate add dedup -> only 1 call ('first'), never 'second-ignored'
+    'ev-020': 2, // non-once registered first; later once:true ignored -> fires on both dispatches as 'firstNonOnce'
+    'ev-021': 2, // same fn registered capture:true and capture:false both fire (same label fixed to 'capListener')
+  };
+  for (const id of Object.keys(expectedEventCounts)) {
+    const plan = cases.find((c) => c.id === id);
+    const trace = await executePlanOnBackend(plan, createBridgeBackend('pure-js-bridge-core'));
+    assert.equal(trace.errors.length, 0, `${id} executor errors`);
+    assert.equal(trace.events.length, expectedEventCounts[id], `${id} same-handler event count`);
+    const fnIds = plan.steps.filter((s) => s.op === 'addEventListener' || s.op === 'removeEventListener');
+    const fnIdsList = fnIds.map((s) => s.fnId || s.handlerFnId);
+    for (const fid of fnIdsList) {
+      assert.equal(trace.fnRegistrySummary[fid], 1, `${id} fnId ${fid} must map to exactly one function reference`);
+    }
+  }
+  const t19 = await executePlanOnBackend(cases.find((c) => c.id === 'ev-019'), createBridgeBackend('pure-js-bridge-core'));
+  assert.equal(t19.events[0].label, 'first', 'ev-019 must never emit second-ignored label');
+  const t17 = await executePlanOnBackend(cases.find((c) => c.id === 'ev-017'), createBridgeBackend('pure-js-bridge-core'));
+  assert.equal(t17.events[0].label, 'cap', 'ev-017 remaining listener must carry first registered label');
+});
+
+test('P1-1: harness contains no validateTokenOrThrow pre-validation and createGuardedClassList behavior is unwrapped', async () => {
+  const src = fs.readFileSync(path.join(AUDIT_ROOT, 'tools', 'dom-p0-verify', 'bridge-backends.mjs'), 'utf8');
+  assert.ok(!src.includes('validateTokenOrThrow'), 'harness must not contain validateTokenOrThrow pre-validation');
+
+  const report = readCommittedReport();
+  for (const id of ['cl-009', 'cl-010', 'cl-011']) {
+    const cr = report.caseResults.find((c) => c.caseId === id);
+    assert.ok(cr, `${id} must be present in caseResults`);
+    assert.equal(cr['pure-js-bridge-core'].matched, false, `${id} must mismatch pure-js-bridge-core (no false PASS)`);
+    assert.equal(cr['bridge-over-dom-adapter'].matched, false, `${id} must mismatch bridge-over-dom-adapter (no false PASS)`);
+    for (const arm of ['pure-js-bridge-core', 'bridge-over-dom-adapter']) {
+      assert.ok(report.mismatchList.some((m) => m.caseId === id && m.armMode === arm), `${id} must appear in mismatchList for ${arm}`);
+    }
+  }
+  const dcl2 = report.findings.find((f) => f.id === 'D-CL-02');
+  assert.ok(dcl2, 'D-CL-02 root cause entry must exist for createGuardedClassList illegal token defect');
+  assert.ok(dcl2.rootCause.includes('createGuardedClassList'));
+  for (const id of ['cl-009', 'cl-010', 'cl-011']) {
+    assert.ok(dcl2.affectedCaseIds.includes(id), `D-CL-02 must list ${id}`);
+    for (const arm of dcl2.affectedArmModes) assert.ok(dcl2.caseIdsByArm[arm].includes(id));
+  }
+  assert.ok(dcl2.affectedArmModes.includes('pure-js-bridge-core') && dcl2.affectedArmModes.includes('bridge-over-dom-adapter'));
+});
+
+test('P1-3 findings armModes and affected caseIds strictly match real mismatch results; no contradictory D-OTHER-05 or attr-011 text', () => {
+  const report = readCommittedReport();
+  const crById = new Map(report.caseResults.map((c) => [c.caseId, c]));
+
+  const seenPairs = new Set();
+  for (const f of report.findings) {
+    assert.ok(!f.id.startsWith('D-OTHER-05'), 'D-OTHER-05 must not exist');
+    assert.ok(!f.title.includes('D-OTHER'));
+    assert.ok(Array.isArray(f.affectedArmModes) && f.affectedArmModes.length > 0);
+    assert.ok(f.caseIdsByArm, `finding ${f.id} must expose caseIdsByArm`);
+
+    for (const arm of f.affectedArmModes) {
+      assert.ok(['pure-js-bridge-core', 'bridge-over-dom-adapter'].includes(arm));
+      const idsForArm = f.caseIdsByArm[arm] || [];
+      assert.ok(idsForArm.length > 0, `${f.id} arm ${arm} must have non-empty caseIdsByArm`);
+      for (const cid of idsForArm) {
+        const cr = crById.get(cid);
+        assert.ok(cr, `${f.id} references unknown caseId ${cid}`);
+        assert.equal(cr[arm].matched, false, `Invariant: ${f.id} claims ${arm}×${cid} mismatch, but caseResults matched !== false`);
+        assert.ok(report.mismatchList.some((m) => m.caseId === cid && m.armMode === arm));
+        seenPairs.add(`${arm}::${cid}`);
+      }
+      // Every actual mismatch for this finding's candidate cases in that arm must be declared in caseIdsByArm
+      for (const cid of f.affectedCaseIds) {
+        const cr = crById.get(cid);
+        if (cr && cr[arm].matched === false && f.caseIdsByArm[arm].includes(cid)) {
+          assert.ok(idsForArm.includes(cid));
+        }
+      }
+    }
+  }
+
+  // Completeness: findings partition ALL mismatches (nothing dropped or duplicated)
+  assert.equal(seenPairs.size, report.mismatchList.length, 'every mismatch entry must be covered by exactly one finding pair');
+  for (const m of report.mismatchList) {
+    assert.ok(seenPairs.has(`${m.armMode}::${m.caseId}`), `mismatch ${m.armMode}×${m.caseId} missing from findings`);
+  }
+
+  // The 4 specific innerHTML reconcile cases must belong to D-HTML-01 / D-HTML-04 / D-HTML-02 with BOTH arms
+  const expectations = {
+    'D-HTML-01': ['html-013'],
+    'D-HTML-04': ['html-019'],
+    'D-HTML-02': ['html-020', 'html-029'],
+  };
+  for (const [fid, ids] of Object.entries(expectations)) {
+    const f = report.findings.find((x) => x.id === fid);
+    assert.ok(f, `${fid} must exist`);
+    for (const arm of ['pure-js-bridge-core', 'bridge-over-dom-adapter']) {
+      assert.ok(f.affectedArmModes.includes(arm), `${fid} must declare ${arm} affected`);
+      for (const cid of ids) assert.ok(f.caseIdsByArm[arm].includes(cid), `${fid} must list ${cid} for ${arm}`);
+    }
+    for (const cid of ids) {
+      const cr = crById.get(cid);
+      for (const arm of ['pure-js-bridge-core', 'bridge-over-dom-adapter']) {
+        const routes = (cr.innerHTMLRoutes[arm] || []);
+        assert.ok(routes.length > 0, `${cid} must have recorded innerHTMLRoutes`);
+        assert.equal(routes[routes.length - 1].kind, 'reconcile', `${cid} failing innerHTML write on ${arm} must have taken reconcile route, got ${JSON.stringify(routes)}`);
+      }
+    }
+    assert.ok(f.rootCause.includes('reconcile'), `${fid} rootCause must explain reconcile route`);
+  }
+
+  const md = fs.readFileSync(REPORT_MD_PATH, 'utf8');
+  assert.ok(!md.includes('D-OTHER-05'));
+  assert.ok(!md.includes('该臂此处一致'));
+  assert.ok(!md.includes('bridge-over-dom-adapter 用原生 DOM 回退解析与 Chrome 一致'));
+  const dAttr02 = report.findings.find((f) => f.id === 'D-ATTR-02');
+  if (dAttr02) assert.ok(!dAttr02.affectedCaseIds.includes('attr-011'), 'attr-011 passes on both arms and must not be claimed affected by D-ATTR-02');
+});
+
+test('P1-4 coverageBoundary coalesce disclosure is recorded in JSON and rendered into Markdown', () => {
+  const report = readCommittedReport();
+  assert.ok(report.coverageBoundary.coalesceHarnessOrchestrationDisclosure);
+  const disc = report.coverageBoundary.coalesceHarnessOrchestrationDisclosure;
+  assert.ok(disc.includes('coalesceSameFrameWrites'));
+  assert.ok(disc.includes('harness'));
+  const md = renderMarkdownReport(report);
+  assert.ok(md.includes(disc), 'renderMarkdownReport must embed coalesceHarnessOrchestrationDisclosure verbatim');
+  assert.ok(fs.readFileSync(REPORT_MD_PATH, 'utf8').includes(disc), 'committed MD must embed coalesce disclosure');
+});
+
+test('P2 return-shape alignment: applyAttributeDiff step returns { changedAttributes: [...] } identically across all 3 arms', () => {
+  const report = readCommittedReport();
+  const cr = report.caseResults.find((c) => c.caseId === 'attr-015');
+  const sChrome = cr.traces.chrome.steps.find((s) => s.op === 'applyAttributeDiff');
+  const sPure = cr.traces['pure-js-bridge-core'].steps.find((s) => s.op === 'applyAttributeDiff');
+  const sDom = cr.traces['bridge-over-dom-adapter'].steps.find((s) => s.op === 'applyAttributeDiff');
+  for (const s of [sChrome, sPure, sDom]) {
+    assert.ok(s && s.value && Array.isArray(s.value.changedAttributes), 'value must be { changedAttributes: [...] }');
+    assert.deepEqual(Object.keys(s.value), ['changedAttributes']);
+  }
+  assert.equal(JSON.stringify(sChrome.value), JSON.stringify(sPure.value));
+  assert.equal(JSON.stringify(sChrome.value), JSON.stringify(sDom.value));
+
+  // attr-015 mismatches (if any) must come only from MO / semantic state, not the return schema
+  if (!cr['pure-js-bridge-core'].matched) {
+    const mm = report.mismatchList.find((m) => m.caseId === 'attr-015' && m.armMode === 'pure-js-bridge-core');
+    assert.ok(mm.diffs.every((d) => !d.path.includes('.changedAttributes') && !d.path.endsWith('steps[5].value')),
+      `attr-015 must not fail on non-aligned return schema: ${JSON.stringify(mm.diffs)}`);
+  }
+
+  // Recompute compareTraces from stored traces to ensure committed matched flags and summary are self-consistent
+  for (const c of report.caseResults) {
+    const opts = { compareMo: c.compareMo !== false };
+    const p = compareTraces(c.traces.chrome, c.traces['pure-js-bridge-core'], opts);
+    const d = compareTraces(c.traces.chrome, c.traces['bridge-over-dom-adapter'], opts);
+    assert.equal(c['pure-js-bridge-core'].matched, p.matched, `${c.caseId} pure matched flag consistency`);
+    assert.equal(c['bridge-over-dom-adapter'].matched, d.matched, `${c.caseId} dom matched flag consistency`);
+  }
+});
+
+test('pure-JS bridge core executor runs 30 sampled cases deterministically in pure Node (0 browser)', async () => {
+  const cases = generateP0Cases().slice(0, 30);
+  for (const c of cases) {
+    const t1 = await executePlanOnBackend(c, createBridgeBackend('pure-js-bridge-core'));
+    const t2 = await executePlanOnBackend(c, createBridgeBackend('pure-js-bridge-core'));
+    assert.equal(t1.errors.length, 0, `case ${c.id} must have zero plan execution errors`);
+    assert.equal(stableStringify(normalizeTrace(t1)), stableStringify(normalizeTrace(t2)), `case ${c.id} pure-js determinism`);
+    assert.equal(t1.caseId, c.id);
+  }
+});
+
+test('compareTraces ignores non-semantic nodeId fields but flags semantic diffs with exact path', () => {
+  const a = { caseId: 'a', events: [], steps: [{ index: 0, nodeId: 'r1', value: 1 }], finalDom: { outerHTML: '<div></div>' } };
+  const b = { caseId: 'a', events: [], steps: [{ index: 0, nodeId: 'r99', value: 2 }], finalDom: { outerHTML: '<div></div>' } };
+  const cmp = compareTraces(a, b);
+  assert.equal(cmp.matched, false);
+  assert.ok(cmp.diffs.some((d) => d.path === '$.steps[0].value'));
+  const diffs = diffValues({ a: [1, 2] }, { a: [1, 3] }, '$');
+  assert.equal(diffs.length, 1);
+  assert.equal(diffs[0].path, '$.a[1]');
+});
+
+test('browser bundle builds, parses, and loads bridge modules in an isolated VM context', () => {
+  const src = buildBrowserRunnerSource(AUDIT_ROOT);
+  assert.ok(src.length > 100000);
+  assert.ok(!/require\(['"]node:/.test(src));
+  const ctx = vm.createContext({ console, Promise, setTimeout, clearTimeout });
+  vm.runInContext(src, ctx);
+  const loader = ctx.__DomP0Modules && ctx.__DomP0Modules.__load;
+  assert.equal(typeof loader, 'function');
+  assert.equal(typeof loader('src/dom-bridge/events.mjs').dispatchEventW3C, 'function');
+  assert.equal(typeof loader('tools/dom-p0-verify/browser-entry.mjs').runPlanBatchInBrowser, 'function');
+});
+
+test('tools and tests contain no dynamic code construction or token references and never write to src/dom-bridge or games/', () => {
+  for (const dirName of ['tools/dom-p0-verify', 'test/dom-p0-verify']) {
+    const dirPath = path.join(AUDIT_ROOT, dirName);
+    for (const file of fs.readdirSync(dirPath)) {
+      if (!file.endsWith('.mjs')) continue;
+      const text = fs.readFileSync(path.join(dirPath, file), 'utf8');
+      const reEval = new RegExp('ev' + 'al\\s*\\(');
+      const reFnCtor = new RegExp('new\\s+' + 'Func' + 'tion');
+      const reTokenEnv = new RegExp('GITHUB' + '_TOKEN|GH' + '_TOKEN');
+      assert.ok(!reEval.test(text), `${file} must not contain dynamic eval calls`);
+      assert.ok(!reFnCtor.test(text), `${file} must not construct Function dynamically`);
+      assert.ok(!reTokenEnv.test(text), `${file} must not reference token env vars`);
+      assert.ok(!/writeFileSync\([^)]*src[\\/]dom-bridge/.test(text));
+      assert.ok(!/writeFileSync\([^)]*games[\\/]/.test(text));
+    }
+  }
+});
+
+test('committed JSON report structure, summary invariants, and byte-identical Markdown re-render', () => {
+  const json = readCommittedReport();
+  assert.equal(json.mission, 'M102');
+  assert.equal(json.schemaVersion, 'dom-p0-results/1');
+  assert.ok(json.stats.totalCases >= 80);
+  assert.equal(json.caseResults.length, json.stats.totalCases);
+
+  const ids = new Set(json.caseResults.map((c) => c.caseId));
+  assert.equal(ids.size, json.stats.totalCases);
+
+  for (const armName of ['pure-js-bridge-core', 'bridge-over-dom-adapter']) {
+    const a = json.stats.arms[armName];
+    assert.equal(a.armMode, armName);
+    assert.equal(a.pass + a.fail, json.stats.totalCases);
+    assert.equal(a.mismatchCount, a.fail);
+    const passCounted = json.caseResults.filter((c) => c[armName].matched).length;
+    assert.equal(passCounted, a.pass, `${armName} per-case matches must sum to arm pass count`);
+  }
+  assert.equal(typeof json.stats.bridgeCoreP0PassRate, 'number');
+
+  assert.equal(json.selfCheck.chromeNativeDeterministic, true);
+  assert.equal(json.selfCheck.negativeControlsTotal, 3);
+  assert.equal(json.selfCheck.negativeControlsDetected, 3);
+  assert.equal(json.selfCheck.negativeControlsAllDetected, true);
+  assert.equal(json.selfCheck.gatesPassed, true);
+
+  // Categories in Markdown must match JSON counts
+  const md = fs.readFileSync(REPORT_MD_PATH, 'utf8');
+  assert.equal(renderMarkdownReport(json), md, 'renderMarkdownReport(json) must be byte-identical to committed MD');
+  assert.ok(md.includes('非正式计时窗'));
+  assert.ok(md.includes(String(json.stats.bridgeCoreP0PassRate)));
+  assert.ok(md.includes(String(json.stats.bridgeOverDomP0PassRate)));
+});
+
+test('buildComparisonReport + renderMarkdownReport produce consistent synthetic end-to-end results', () => {
+  const cases = generateP0Cases().slice(0, 8);
+  const mkTrace = (plan) => ({
+    caseId: plan.id,
+    events: [{ label: 'a', type: 'ping', targetPath: '$root', currentTargetPath: '$root', eventPhase: 2, defaultPrevented: false, cancelable: true, cancelBubble: false }],
+    steps: [{ index: 0, op: 'snapshot' }],
+    moBatches: [], moBatchCount: 0, moRecordCount: 0, checkpoints: [],
+    finalDom: { outerHTML: '<div></div>', innerHTML: '', textContent: '', attributes: {}, dataset: {}, classTokens: [], childCount: 0 },
+    errors: [], innerHTMLRoutes: [], fnRegistrySummary: {},
+  });
+  const chrome = cases.map((c) => mkTrace(c));
+  const pureJs = cases.map((c, i) => {
+    const t = mkTrace(c);
+    if (i === 2) t.events = [];
+    return t;
+  });
+  const domAd = cases.map((c) => mkTrace(c));
+  const negRuns = [
+    { caseId: cases[0].id, faultKind: 'swap-event-order', cleanTrace: chrome[0], faultedTrace: { ...chrome[0], events: [...chrome[0].events, { ...chrome[0].events[0], label: 'b' }] } },
+    { caseId: cases[1].id, faultKind: 'drop-once-second-suppression', cleanTrace: chrome[1], faultedTrace: { ...chrome[1], moBatches: [[{ type: 'attributes' }]] } },
+    { caseId: cases[2].id, faultKind: 'corrupt-dataset-delete', cleanTrace: chrome[2], faultedTrace: { ...chrome[2], finalDom: { ...chrome[2].finalDom, outerHTML: '<div data-corrupted="1"></div>' } } },
+  ];
+  const report = buildComparisonReport({
+    cases,
+    chromeTraces: chrome,
+    chromeTraces2: cases.map((c) => mkTrace(c)),
+    domAdapterTraces: domAd,
+    domAdapterTraces2: cases.map((c) => mkTrace(c)),
+    pureJsTraces: pureJs,
+    pureJsTraces2: pureJs.map((t) => JSON.parse(JSON.stringify(t))),
+    negativeControlRuns: negRuns,
+    environment: { userAgent: 'synthetic' },
+  });
+  assert.equal(report.stats.arms['pure-js-bridge-core'].pass, 7);
+  assert.equal(report.stats.arms['bridge-over-dom-adapter'].pass, 8);
+  assert.equal(report.selfCheck.gatesPassed, true);
+  assert.equal(report.mismatchList.length, 1);
+  const md = renderMarkdownReport(report);
+  assert.ok(md.includes('# DOM Bridge P0 差分验证报告'));
+});
+
+test('ssh remote re-run on Tencent Cloud is skipped by default (runs only when AUDIT_RUN_REMOTE_DOM_P0=1)', async (t) => {
+  if (process.env.AUDIT_RUN_REMOTE_DOM_P0 !== '1') {
+    t.skip('Set AUDIT_RUN_REMOTE_DOM_P0=1 to execute live Tencent Cloud Chromium P0 re-run');
+    return;
+  }
+  const outTmp = path.join(AUDIT_ROOT, 'out', `dom-p0-rerun-${Date.now()}`);
+  fs.mkdirSync(outTmp, { recursive: true });
+  try {
+    execFileSync(process.execPath, [
+      path.join(AUDIT_ROOT, 'tools', 'dom-p0-verify', 'run-dom-p0.mjs'),
+      '--out-dir', outTmp,
+    ], { stdio: 'inherit', timeout: 300000 });
+    const fresh = JSON.parse(fs.readFileSync(path.join(outTmp, 'dom-p0-results.json'), 'utf8'));
+    assert.ok(fresh.stats.totalCases >= 80);
+    assert.equal(fresh.selfCheck.chromeNativeDeterministic, true);
+    assert.equal(fresh.selfCheck.negativeControlsAllDetected, true);
+  } finally {
+    fs.rmSync(outTmp, { recursive: true, force: true });
+  }
+});

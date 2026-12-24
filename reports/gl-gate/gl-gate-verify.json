@@ -1,0 +1,1983 @@
+{
+  "schemaVersion": 2,
+  "reportRevision": "R1-fixed",
+  "generatedAt": "2026-12-24T22:12:07.269Z",
+  "pass": true,
+  "windowValid": false,
+  "chromeLockHeld": false,
+  "remoteBrowserFlockHeld": true,
+  "lockWrapper": "audit-with-browser-lock (flock /tmp/audit-remote-browser.lock, AUDIT_BROWSER_LOCK_TIMEOUT_SEC=900)",
+  "formalWindow": false,
+  "formalM1GlGateRunOnRealGames": false,
+  "executionMode": "remote-real-chromium-via-ssh-and-audit-with-browser-lock",
+  "environment": {
+    "nodeVersion": "v22.14.0",
+    "platform": "linux 6.8.0-138-generic x64",
+    "browserVersion": "140.0.7339.16",
+    "executablePath": "/opt/audit-runner-tools/ms-playwright/chromium-1187/chrome-linux/chrome",
+    "chromiumLaunchArgs": [
+      "--no-sandbox",
+      "--use-gl=angle",
+      "--use-angle=swiftshader"
+    ],
+    "playwrightVersion": "1.55.0",
+    "pixelmatchVersion": "5.3.0",
+    "pngjsVersion": "7.0.0",
+    "glInfo": {
+      "version": "WebGL 2.0 (OpenGL ES 3.0 Chromium)",
+      "shadingLanguageVersion": "WebGL GLSL ES 3.00 (OpenGL ES GLSL ES 3.0 Chromium)",
+      "vendor": "Google Inc. (Google)",
+      "renderer": "ANGLE (Google, Vulkan 1.3.0 (SwiftShader Device (Subzero) (0x0000C0DE)), SwiftShader driver)"
+    },
+    "headless": true,
+    "gpuBackend": "ANGLE / Vulkan SwiftShader (CPU software rasterizer)",
+    "windowPolicy": "非正式计时窗：未持本机 .team/chrome.lock、未跑真游戏 M1 场景，windowValid=false；仅远端 audit-with-browser-lock 串行浏览器锁防止并发 Chromium 争抢 CPU"
+  },
+  "scenarios": {
+    "A_counterCorrectnessAndUnwrap": {
+      "pass": true,
+      "assertions": {
+        "three7DrawsAllInOtherDrawCalls": true,
+        "glDrawCallsUiEqualsIr6": true,
+        "irBatch3Text2Backdrop1": true,
+        "fboSwitchesAndRedundantSeparatedExact": true,
+        "programSwitchesAndCallsDistinct": true,
+        "uniformCallsExact": true,
+        "instanceCountersExact": true,
+        "aFboPass": true,
+        "aDrawPass": true,
+        "nestingPass": true,
+        "unwrapLivePass": true,
+        "wrapSelfCheckPass": true
+      },
+      "expected": {
+        "fboProgramUniform": {
+          "fboBindCalls": 18,
+          "fboSwitches": 6,
+          "redundantFboBinds": 12,
+          "fboBindCallsFramebuffer": 15,
+          "fboSwitchesFramebuffer": 3,
+          "fboBindCallsDrawFramebuffer": 2,
+          "fboSwitchesDrawFramebuffer": 2,
+          "fboBindCallsReadFramebuffer": 1,
+          "fboSwitchesReadFramebuffer": 1,
+          "programCalls": 6,
+          "useProgramCalls": 6,
+          "programSwitches": 4,
+          "uniformCalls": 10,
+          "uniformBlockCalls": 0
+        },
+        "drawAttribution": {
+          "threeExternalDrawCalls": 7,
+          "batchInstancedDrawCalls": 3,
+          "textDrawCalls": 2,
+          "backdropDrawCalls": 1,
+          "irDrawCallsTotal": 6,
+          "glDrawCallsUi": 6,
+          "otherDrawCalls": 7,
+          "allGlDrawCalls": 13,
+          "irGlDrawCallsBatch": 3,
+          "irGlDrawCallsText": 2,
+          "irGlDrawCallsBackdrop": 1,
+          "irGlDrawCallsSlot": 0,
+          "otherIrPass": 0,
+          "irGlDrawCallsUi": 6,
+          "otherUiBucket": 6,
+          "glDrawCallsDirect": 0,
+          "glDrawCallsBuildRun": 0,
+          "instancesDrawnTotal": 28,
+          "instanceDrawCalls": 3,
+          "nonInstancedDrawCallsUi": 3
+        }
+      },
+      "measured": {
+        "fboProgramUniform": {
+          "glDrawCallsUi": 0,
+          "glDrawCallsDirect": 0,
+          "glDrawCallsBuildRun": 0,
+          "otherUiBucket": 0,
+          "glDrawCallsTypora": 0,
+          "irGlDrawCallsBatch": 0,
+          "irGlDrawCallsSlot": 0,
+          "irGlDrawCallsBackdrop": 0,
+          "irGlDrawCallsText": 0,
+          "otherIrPass": 0,
+          "irGlDrawCallsUi": 0,
+          "otherDrawCalls": 0,
+          "allGlDrawCalls": 0,
+          "fboBindCalls": 18,
+          "validFboBindCalls": 18,
+          "invalidTargetFboBinds": 0,
+          "fboSwitches": 6,
+          "redundantFboBinds": 12,
+          "fboBindCallsFramebuffer": 15,
+          "fboBindCallsDrawFramebuffer": 2,
+          "fboBindCallsReadFramebuffer": 1,
+          "fboSwitchesFramebuffer": 3,
+          "fboSwitchesDrawFramebuffer": 2,
+          "fboSwitchesReadFramebuffer": 1,
+          "redundantFboBindsFramebuffer": 12,
+          "redundantFboBindsDrawFramebuffer": 0,
+          "redundantFboBindsReadFramebuffer": 0,
+          "programSwitches": 4,
+          "useProgramCalls": 6,
+          "uniformCalls": 10,
+          "uniformBlockCalls": 0,
+          "instancesDrawnTotal": 0,
+          "uiInstancesDrawnTotal": 0,
+          "instanceDrawCalls": 0,
+          "instancedDrawCallsTotal": 0,
+          "zeroInstanceDrawCallsUi": 0,
+          "zeroInstanceDrawCallsAll": 0,
+          "nonInstancedDrawCallsUi": 0,
+          "instanceBufferUploads": 0,
+          "instanceBufferInitialAllocations": 0,
+          "bufferDataCalls": 0,
+          "bufferSubDataCalls": 0,
+          "texUploadCalls": 0,
+          "texUploadPixels": 0,
+          "texImage2DCalls": 0,
+          "texSubImage2DCalls": 0,
+          "resolveBlitCalls": 0,
+          "readPixelsCalls": 0,
+          "uiPassDepth": 0,
+          "buildRunDepth": 0,
+          "uiPassDepthBalanced": true,
+          "passUnderflowCount": 0
+        },
+        "drawAttribution": {
+          "glDrawCallsUi": 6,
+          "glDrawCallsDirect": 0,
+          "glDrawCallsBuildRun": 0,
+          "otherUiBucket": 6,
+          "glDrawCallsTypora": 0,
+          "irGlDrawCallsBatch": 3,
+          "irGlDrawCallsSlot": 0,
+          "irGlDrawCallsBackdrop": 1,
+          "irGlDrawCallsText": 2,
+          "otherIrPass": 0,
+          "irGlDrawCallsUi": 6,
+          "otherDrawCalls": 7,
+          "allGlDrawCalls": 13,
+          "fboBindCalls": 13,
+          "validFboBindCalls": 13,
+          "invalidTargetFboBinds": 0,
+          "fboSwitches": 0,
+          "redundantFboBinds": 13,
+          "fboBindCallsFramebuffer": 13,
+          "fboBindCallsDrawFramebuffer": 0,
+          "fboBindCallsReadFramebuffer": 0,
+          "fboSwitchesFramebuffer": 0,
+          "fboSwitchesDrawFramebuffer": 0,
+          "fboSwitchesReadFramebuffer": 0,
+          "redundantFboBindsFramebuffer": 13,
+          "redundantFboBindsDrawFramebuffer": 0,
+          "redundantFboBindsReadFramebuffer": 0,
+          "programSwitches": 2,
+          "useProgramCalls": 13,
+          "uniformCalls": 43,
+          "uniformBlockCalls": 0,
+          "instancesDrawnTotal": 28,
+          "uiInstancesDrawnTotal": 28,
+          "instanceDrawCalls": 3,
+          "instancedDrawCallsTotal": 3,
+          "zeroInstanceDrawCallsUi": 0,
+          "zeroInstanceDrawCallsAll": 0,
+          "nonInstancedDrawCallsUi": 3,
+          "instanceBufferUploads": 0,
+          "instanceBufferInitialAllocations": 0,
+          "bufferDataCalls": 0,
+          "bufferSubDataCalls": 0,
+          "texUploadCalls": 0,
+          "texUploadPixels": 0,
+          "texImage2DCalls": 0,
+          "texSubImage2DCalls": 0,
+          "resolveBlitCalls": 0,
+          "readPixelsCalls": 0,
+          "uiPassDepth": 0,
+          "buildRunDepth": 0,
+          "uiPassDepthBalanced": true,
+          "passUnderflowCount": 0
+        },
+        "uiPassDepthAfterA2": 0,
+        "uiPassDepthBalancedAfterA2": true
+      },
+      "r1EdgeChecks": {
+        "freshNull": {
+          "measured": {
+            "fboSwitches": 0,
+            "redundantFboBinds": 1,
+            "programSwitches": 0
+          },
+          "pass": true
+        },
+        "mixedTargets": {
+          "measured": {
+            "fboSwitches": 3,
+            "redundantFboBinds": 1,
+            "sfb": 1,
+            "sd": 1,
+            "sr": 1
+          },
+          "realGlDrawBindingIsB": true,
+          "pass": true
+        },
+        "multiContextIsolation": {
+          "measured": {
+            "fboSwitches": 2,
+            "redundantFboBinds": 1
+          },
+          "offAGlStateStillA": true,
+          "pass": true
+        },
+        "resetCountersShadowPreserved": {
+          "measured": {
+            "fboSwitches": 0,
+            "redundantFboBinds": 1
+          },
+          "pass": true
+        },
+        "resetCountersKeepsUnderflow": {
+          "measured": {
+            "passUnderflowCount": 1,
+            "balanced": false
+          },
+          "pass": true
+        },
+        "invalidTargetFboBindNotRedundant": {
+          "measured": {
+            "fboBindCalls": 1,
+            "fboSwitches": 0,
+            "redundantFboBinds": 0,
+            "invalidTargetFboBinds": 1
+          },
+          "pass": true
+        },
+        "zeroInstanceInstancedDraw": {
+          "measured": {
+            "glDrawCallsUi": 2,
+            "instanceDrawCalls": 0,
+            "zeroInstanceDrawCallsUi": 1,
+            "nonInstancedDrawCallsUi": 1,
+            "uiPassDepth": 0
+          },
+          "pass": true
+        }
+      },
+      "r1EdgePass": true,
+      "nesting": {
+        "caught": true,
+        "snapshot": {
+          "glDrawCallsUi": 1,
+          "glDrawCallsDirect": 0,
+          "glDrawCallsBuildRun": 1,
+          "otherUiBucket": 0,
+          "glDrawCallsTypora": 0,
+          "irGlDrawCallsBatch": 1,
+          "irGlDrawCallsSlot": 0,
+          "irGlDrawCallsBackdrop": 0,
+          "irGlDrawCallsText": 0,
+          "otherIrPass": 0,
+          "irGlDrawCallsUi": 1,
+          "otherDrawCalls": 0,
+          "allGlDrawCalls": 1,
+          "fboBindCalls": 1,
+          "validFboBindCalls": 1,
+          "invalidTargetFboBinds": 0,
+          "fboSwitches": 0,
+          "redundantFboBinds": 1,
+          "fboBindCallsFramebuffer": 1,
+          "fboBindCallsDrawFramebuffer": 0,
+          "fboBindCallsReadFramebuffer": 0,
+          "fboSwitchesFramebuffer": 0,
+          "fboSwitchesDrawFramebuffer": 0,
+          "fboSwitchesReadFramebuffer": 0,
+          "redundantFboBindsFramebuffer": 1,
+          "redundantFboBindsDrawFramebuffer": 0,
+          "redundantFboBindsReadFramebuffer": 0,
+          "programSwitches": 1,
+          "useProgramCalls": 1,
+          "uniformCalls": 1,
+          "uniformBlockCalls": 0,
+          "instancesDrawnTotal": 5,
+          "uiInstancesDrawnTotal": 5,
+          "instanceDrawCalls": 1,
+          "instancedDrawCallsTotal": 1,
+          "zeroInstanceDrawCallsUi": 0,
+          "zeroInstanceDrawCallsAll": 0,
+          "nonInstancedDrawCallsUi": 0,
+          "instanceBufferUploads": 0,
+          "instanceBufferInitialAllocations": 0,
+          "bufferDataCalls": 0,
+          "bufferSubDataCalls": 0,
+          "texUploadCalls": 0,
+          "texUploadPixels": 0,
+          "texImage2DCalls": 0,
+          "texSubImage2DCalls": 0,
+          "resolveBlitCalls": 0,
+          "readPixelsCalls": 0,
+          "uiPassDepth": 0,
+          "buildRunDepth": 0,
+          "uiPassDepthBalanced": true,
+          "passUnderflowCount": 0,
+          "passEnters": 5,
+          "passExits": 5,
+          "wrap": {
+            "installed": true,
+            "version": 2,
+            "globalName": "__auditGlGate",
+            "patchPrototype": true,
+            "patchGetContext": true,
+            "autoWrapPrototype": true,
+            "protoPatched": true,
+            "protoPatchedMethodCount": 49,
+            "protoPatchFailedCount": 0,
+            "getContextPatched": true,
+            "contextsWrapped": 1,
+            "instanceWrappedContextCount": 0,
+            "proxyUsed": false,
+            "wrapOk": true,
+            "errors": []
+          }
+        }
+      },
+      "wrapSelfCheck": {
+        "pass": true,
+        "readOnly": true,
+        "glStateTouched": false,
+        "uiPassDepth": 0,
+        "checks": {
+          "contextWrapperInstalled": true,
+          "noProxyUsed": true,
+          "instanceofWebGL2": true,
+          "constructorIntact": true,
+          "prototypeChainIntact": true,
+          "drawMethodIsWrapped": true,
+          "allCounterIdentitiesHold": true,
+          "scopeExceptionSafe": true,
+          "selfCheckLeftCountersUnchanged": true,
+          "uiPassDepthBalanced": true,
+          "uiPassDepthZero": true
+        },
+        "info": {
+          "prototypeWrapperInstalled": true,
+          "instanceWrapped": false,
+          "passEnters": 5,
+          "passExits": 5,
+          "passUnderflowCount": 0,
+          "counterIdentities": {
+            "totalDraw": true,
+            "uiSubBuckets": true,
+            "irSubBuckets": true,
+            "irWithinUi": true,
+            "fboBindPartition": true,
+            "fboSwitchTargetSum": true,
+            "uiDrawKindPartition": true,
+            "programSwitchSubset": true,
+            "nonNegative": true
+          }
+        },
+        "errors": []
+      },
+      "unwrapLive": {
+        "beforeWrap": {
+          "drawArraysWrapped": true,
+          "getContextPatched": true
+        },
+        "fullUnwrap1": {
+          "ok": true,
+          "pass": true,
+          "verification": {
+            "pass": true,
+            "checks": {
+              "prototypeRestored": true,
+              "getContextRestored": true,
+              "instanceofWebGL2": true,
+              "constructorIntact": true,
+              "prototypeChainIntact": true,
+              "methodReferencesRestored": true,
+              "functionalOk": true
+            }
+          }
+        },
+        "afterProtoUnwrap": {
+          "protoDrawIsOriginal": true,
+          "protoDrawInstIsOriginal": true,
+          "protoBindFboIsOriginal": true,
+          "protoUseProgramIsOriginal": true,
+          "getContextIsOriginal": true,
+          "protoDrawHasNoWrapperFlag": true
+        },
+        "duringInstanceWrap": {
+          "ownMethodInstalled": true,
+          "differsFromProto": true,
+          "instanceofWebGL2": true,
+          "constructorName": "WebGL2RenderingContext"
+        },
+        "instancePhaseGlError": 0,
+        "instanceCountsSubset": {
+          "glDrawCallsUi": 1,
+          "irGlDrawCallsBatch": 1,
+          "otherUiBucket": 1
+        },
+        "instUnwrapOk": true,
+        "afterInstanceUnwrap": {
+          "ownDrawDeleted": true,
+          "drawRefEqualsOriginal": true,
+          "drawInstRefEqualsOriginal": true,
+          "bindFboRefEqualsOriginal": true,
+          "instanceofWebGL2": true,
+          "constructorIsWebGL2": true
+        },
+        "afterInstUnwrapCounters": {
+          "allGlDrawCalls": 0,
+          "glDrawCallsUi": 0
+        },
+        "afterInstUnwrapGlError": 0,
+        "rewrapWorks": true,
+        "rewrapDrawCounted": true,
+        "fullUnwrap2": {
+          "ok": true,
+          "pass": true,
+          "verification": {
+            "pass": true,
+            "checks": {
+              "prototypeRestored": true,
+              "getContextRestored": true,
+              "instanceofWebGL2": true,
+              "constructorIntact": true,
+              "prototypeChainIntact": true,
+              "methodReferencesRestored": true,
+              "functionalOk": true,
+              "maxTextureSize": 8192,
+              "glGetError": 0
+            }
+          }
+        },
+        "afterUnwrapCounts": {
+          "allGlDrawCalls": 0,
+          "glDrawCallsUi": 0
+        },
+        "finalCheck": {
+          "pass": true,
+          "checks": {
+            "prototypeRestored": true,
+            "getContextRestored": true,
+            "instanceofWebGL2": true,
+            "constructorIntact": true,
+            "prototypeChainIntact": true,
+            "methodReferencesRestored": true,
+            "functionalOk": true,
+            "maxTextureSize": 8192,
+            "glGetError": 0
+          }
+        },
+        "pixelCenterAfterUnwrap": [
+          230,
+          76,
+          51,
+          255
+        ],
+        "mainProtoDrawMatchesCapturedOriginal": true,
+        "nativeStrMatch": true
+      },
+      "glErrorAfterA": 0,
+      "stateSeqGlErrorAfterUniforms": 0
+    },
+    "B_losslessPixelBoxVertexSelfCheck": {
+      "pass": true,
+      "windowValid": false,
+      "formalWindow": false,
+      "diffBbox": null,
+      "pixelmatch": {
+        "changedPixelsThreshold0_1": 0,
+        "deltaGt4Pixels": 0,
+        "maxDelta": 0,
+        "diffAnyPixels": 0,
+        "totalPixels": 102400,
+        "requirement": "delta>4 == 0 and maxDelta <= 2",
+        "deltaGt4Pass": true,
+        "maxDeltaPass": true
+      },
+      "boxes": {
+        "pass": true,
+        "maxBoxDelta": 0,
+        "perBox": [
+          {
+            "id": "glcanvas",
+            "maxDelta": 0
+          },
+          {
+            "id": "boxA",
+            "maxDelta": 0
+          },
+          {
+            "id": "boxB",
+            "maxDelta": 0
+          },
+          {
+            "id": "boxC",
+            "maxDelta": 0
+          }
+        ]
+      },
+      "vertices": {
+        "transformFeedbackFloatCount": 240,
+        "exactEqual": true,
+        "nonZeroValuesPresent": true,
+        "glErrorOff": 0,
+        "glErrorOn": 0,
+        "sampleFirst8": [
+          -0.7899999618530273,
+          -0.6700000166893005,
+          -0.38999998569488525,
+          -0.6700000166893005,
+          -0.7899999618530273,
+          -0.27000001072883606,
+          -0.7899999618530273,
+          -0.27000001072883606
+        ]
+      },
+      "sceneRender": {
+        "offPixelHash": "5bdef036",
+        "onPixelHash": "5bdef036",
+        "hashEqual": true,
+        "nonBackgroundPixelsOff": 46644,
+        "nonBackgroundPixelsOn": 46644
+      },
+      "pageErrors": {
+        "off": [],
+        "on": []
+      },
+      "screenshots": [
+        "png/wrapper-off.png",
+        "png/wrapper-on.png",
+        "png/lossless-diff.png"
+      ]
+    },
+    "C_wrapperOverheadCoarseNonFormal": {
+      "windowValid": false,
+      "formalWindow": false,
+      "chromeLockHeld": false,
+      "remoteBrowserFlockHeld": true,
+      "isReferenceOnlyNotHardGatePass": true,
+      "note": "腾讯云 headless Chromium + ANGLE/SwiftShader 非正式计时窗粗测（JS 侧 performance.now() 包围固定状态调用大循环；仅作包装器自身 JS 开销量级参考，不冒称正式窗低开销达标）",
+      "config": {
+        "framesPerRound": 60,
+        "stateCallsPerFrame": 2000,
+        "roundsPerArm": 5,
+        "stateCallMixPer4Calls": [
+          "bindFramebuffer(FRAMEBUFFER, fboA/B)",
+          "useProgram(progBatch/progPlain)",
+          "uniform2f(对应当前 program 的 vec2 location)",
+          "uniformMatrix4fv(progPlain u_mat4 或 progBatch 下 null 合法 no-op, m4)"
+        ],
+        "warmupPerPageNotCounted": true,
+        "freshContextPerRound": true
+      },
+      "offPerRoundMedianMs": [
+        0.30000000447034836,
+        0.30000000447034836,
+        0.30000000447034836,
+        0.20000000298023224,
+        0.20000000298023224
+      ],
+      "onPerRoundMedianMs": [
+        0.4000000022351742,
+        0.4000000059604645,
+        0.45000000298023224,
+        0.5999999940395355,
+        0.4000000059604645
+      ],
+      "pairedDeltaMedianOfFrameMediansMs": [
+        0.1,
+        0.1,
+        0.15,
+        0.4,
+        0.2
+      ],
+      "offMedianOfFrameMediansMs": 0.3,
+      "onMedianOfFrameMediansMs": 0.4,
+      "medianDeltaMsPerFrame": 0.1,
+      "medianDeltaPct": 33.3333,
+      "pairedMedianDeltaMsPerFrame": 0.15,
+      "referenceTargetCheck": {
+        "target": "median delta <3% or <0.2ms/frame (docs/06 §5.4 reference target, non-formal window)",
+        "meetsReferenceTargetInThisNonFormalWindow": true
+      },
+      "glErrors": {
+        "off": [
+          0,
+          0,
+          0,
+          0,
+          0
+        ],
+        "on": [
+          0,
+          0,
+          0,
+          0,
+          0
+        ]
+      }
+    },
+    "D_evaluatorNegativeAndPositiveTests": {
+      "pass": true,
+      "nodeSide": {
+        "pass": true,
+        "negativeCases": [
+          {
+            "name": "missing-windowValid",
+            "pass": true,
+            "rejected": true,
+            "gateStatus": "invalid",
+            "scenarioGateStatus": "invalid",
+            "reasonCodes": [
+              "window-valid-not-true",
+              "window-flag-missing:windowValid"
+            ],
+            "scenarioReasonCodes": [
+              "window-valid-not-true",
+              "window-flag-missing:windowValid"
+            ]
+          },
+          {
+            "name": "uiPassDepth-not-zero",
+            "pass": true,
+            "rejected": true,
+            "gateStatus": "invalid",
+            "scenarioGateStatus": "invalid",
+            "reasonCodes": [
+              "window-flag-false:uiPassDepthBalanced",
+              "ui-pass-depth-not-zero",
+              "invalid-frame:ui-pass-depth-not-zero"
+            ],
+            "scenarioReasonCodes": [
+              "window-flag-false:uiPassDepthBalanced",
+              "ui-pass-depth-not-zero",
+              "invalid-frame:ui-pass-depth-not-zero"
+            ]
+          },
+          {
+            "name": "uiPassDepth-nonzero-on-frame-with-flag-true",
+            "pass": true,
+            "rejected": true,
+            "gateStatus": "invalid",
+            "scenarioGateStatus": "invalid",
+            "reasonCodes": [
+              "invalid-frame:ui-pass-depth-not-zero",
+              "ui-pass-depth-not-zero"
+            ],
+            "scenarioReasonCodes": [
+              "invalid-frame:ui-pass-depth-not-zero",
+              "ui-pass-depth-not-zero"
+            ]
+          },
+          {
+            "name": "over-threshold-41-vs-battleNoBackdrop-40",
+            "pass": true,
+            "rejected": true,
+            "gateStatus": "fail",
+            "scenarioGateStatus": "fail",
+            "reasonCodes": [
+              "threshold-exceeded:mean>40",
+              "threshold-exceeded:median>40"
+            ],
+            "scenarioReasonCodes": [
+              "threshold-exceeded:mean>40",
+              "threshold-exceeded:median>40"
+            ]
+          },
+          {
+            "name": "windowValid-false",
+            "pass": true,
+            "rejected": true,
+            "gateStatus": "invalid",
+            "scenarioGateStatus": "invalid",
+            "reasonCodes": [
+              "window-flag-false:windowValid"
+            ],
+            "scenarioReasonCodes": [
+              "window-flag-false:windowValid"
+            ]
+          },
+          {
+            "name": "wrapperLosslessPass-missing",
+            "pass": true,
+            "rejected": true,
+            "gateStatus": "invalid",
+            "scenarioGateStatus": "invalid",
+            "reasonCodes": [
+              "wrapper-lossless-not-pass",
+              "window-flag-missing:wrapperLosslessPass"
+            ],
+            "scenarioReasonCodes": [
+              "wrapper-lossless-not-pass",
+              "window-flag-missing:wrapperLosslessPass"
+            ]
+          },
+          {
+            "name": "chromeLockHeld-false",
+            "pass": true,
+            "rejected": true,
+            "gateStatus": "invalid",
+            "scenarioGateStatus": "invalid",
+            "reasonCodes": [
+              "window-flag-false:chromeLockHeld"
+            ],
+            "scenarioReasonCodes": [
+              "window-flag-false:chromeLockHeld"
+            ]
+          },
+          {
+            "name": "wrapperLosslessPass-false",
+            "pass": true,
+            "rejected": true,
+            "gateStatus": "invalid",
+            "scenarioGateStatus": "invalid",
+            "reasonCodes": [
+              "window-flag-false:wrapperLosslessPass"
+            ],
+            "scenarioReasonCodes": [
+              "window-flag-false:wrapperLosslessPass"
+            ]
+          },
+          {
+            "name": "identity-allGlDrawCalls-mismatch",
+            "pass": true,
+            "rejected": true,
+            "gateStatus": "invalid",
+            "scenarioGateStatus": "invalid",
+            "reasonCodes": [
+              "invalid-frame:identity-total-draw-mismatch"
+            ],
+            "scenarioReasonCodes": [
+              "invalid-frame:identity-total-draw-mismatch"
+            ]
+          },
+          {
+            "name": "identity-Ui-subbucket-mismatch",
+            "pass": true,
+            "rejected": true,
+            "gateStatus": "invalid",
+            "scenarioGateStatus": "invalid",
+            "reasonCodes": [
+              "invalid-frame:identity-ui-subbuckets-mismatch"
+            ],
+            "scenarioReasonCodes": [
+              "invalid-frame:identity-ui-subbuckets-mismatch"
+            ]
+          },
+          {
+            "name": "instance-count-contradiction",
+            "pass": true,
+            "rejected": true,
+            "gateStatus": "invalid",
+            "scenarioGateStatus": "invalid",
+            "reasonCodes": [
+              "invalid-frame:ui-instances-exceed-total-instances",
+              "invalid-frame:instances-drawn-less-than-instance-draw-calls"
+            ],
+            "scenarioReasonCodes": [
+              "invalid-frame:ui-instances-exceed-total-instances",
+              "invalid-frame:instances-drawn-less-than-instance-draw-calls"
+            ]
+          },
+          {
+            "name": "missing-required-field-fboSwitches",
+            "pass": true,
+            "rejected": true,
+            "gateStatus": "invalid",
+            "scenarioGateStatus": "invalid",
+            "reasonCodes": [
+              "invalid-frame:missing-field:fboSwitches"
+            ],
+            "scenarioReasonCodes": [
+              "invalid-frame:missing-field:fboSwitches"
+            ]
+          },
+          {
+            "name": "threshold-loosening-attempt-rejected-and-clamped",
+            "pass": true,
+            "rejected": true,
+            "gateStatus": "invalid",
+            "scenarioGateStatus": "invalid",
+            "reasonCodes": [
+              "threshold-loosening-attempt:battleNoBackdrop"
+            ],
+            "scenarioReasonCodes": [
+              "threshold-loosening-attempt:battleNoBackdrop"
+            ]
+          },
+          {
+            "name": "stricter-threshold-override-enforced",
+            "pass": true,
+            "rejected": true,
+            "gateStatus": "fail",
+            "scenarioGateStatus": "fail",
+            "reasonCodes": [
+              "threshold-exceeded:mean>10",
+              "threshold-exceeded:median>10"
+            ],
+            "scenarioReasonCodes": [
+              "threshold-exceeded:mean>10",
+              "threshold-exceeded:median>10"
+            ]
+          },
+          {
+            "name": "map-value-broken-json",
+            "pass": true,
+            "rejected": true,
+            "gateStatus": "invalid",
+            "scenarioGateStatus": "invalid",
+            "reasonCodes": [
+              "json-parse-failed:scenario.battleNoBackdrop",
+              "insufficient-ui-draw-frames"
+            ],
+            "scenarioReasonCodes": [
+              "json-parse-failed:scenario.battleNoBackdrop",
+              "insufficient-ui-draw-frames"
+            ]
+          },
+          {
+            "name": "map-value-not-array-n-a",
+            "pass": true,
+            "rejected": true,
+            "gateStatus": "invalid",
+            "scenarioGateStatus": "invalid",
+            "reasonCodes": [
+              "json-parse-failed:scenario.battleNoBackdrop",
+              "insufficient-ui-draw-frames"
+            ],
+            "scenarioReasonCodes": [
+              "json-parse-failed:scenario.battleNoBackdrop",
+              "insufficient-ui-draw-frames"
+            ]
+          },
+          {
+            "name": "duplicate-scenario-alias-with-bad-value",
+            "pass": true,
+            "rejected": true,
+            "gateStatus": "invalid",
+            "scenarioGateStatus": "invalid",
+            "reasonCodes": [
+              "duplicate-scenario-alias-conflict:battleNoBackdrop",
+              "insufficient-ui-draw-frames"
+            ],
+            "scenarioReasonCodes": [
+              "duplicate-scenario-alias-conflict:battleNoBackdrop",
+              "insufficient-ui-draw-frames"
+            ]
+          },
+          {
+            "name": "envelope-false-cannot-be-overridden-by-options-true",
+            "pass": true,
+            "rejected": true,
+            "gateStatus": "invalid",
+            "scenarioGateStatus": "invalid",
+            "reasonCodes": [
+              "window-flag-conflict:windowValid",
+              "window-flag-false:windowValid"
+            ],
+            "scenarioReasonCodes": [
+              "window-flag-conflict:windowValid",
+              "window-flag-false:windowValid"
+            ]
+          },
+          {
+            "name": "windowInfo-false-cannot-be-overridden-by-top-true",
+            "pass": true,
+            "rejected": true,
+            "gateStatus": "invalid",
+            "scenarioGateStatus": "invalid",
+            "reasonCodes": [
+              "window-flag-conflict:wrapperLosslessPass",
+              "window-flag-false:wrapperLosslessPass"
+            ],
+            "scenarioReasonCodes": [
+              "window-flag-conflict:wrapperLosslessPass",
+              "window-flag-false:wrapperLosslessPass"
+            ]
+          },
+          {
+            "name": "pageErrors-nonempty-array",
+            "pass": true,
+            "rejected": true,
+            "gateStatus": "invalid",
+            "scenarioGateStatus": "invalid",
+            "reasonCodes": [
+              "page-errors-nonzero:options",
+              "page-errors-nonzero"
+            ],
+            "scenarioReasonCodes": [
+              "page-errors-nonzero:options",
+              "page-errors-nonzero"
+            ]
+          },
+          {
+            "name": "stat-rule-median-rejected-on-spike-mean-109",
+            "pass": true,
+            "rejected": true,
+            "gateStatus": "invalid",
+            "scenarioGateStatus": "invalid",
+            "reasonCodes": [
+              "stat-rule-not-allowed",
+              "invalid-frame:identity-ir-ui-exceeds-total-ui",
+              "invalid-frame:instances-drawn-less-than-instance-draw-calls",
+              "insufficient-ui-draw-frames"
+            ],
+            "scenarioReasonCodes": [
+              "stat-rule-not-allowed",
+              "invalid-frame:identity-ir-ui-exceeds-total-ui",
+              "invalid-frame:instances-drawn-less-than-instance-draw-calls",
+              "insufficient-ui-draw-frames"
+            ]
+          },
+          {
+            "name": "spike-mean-109-default-rejected-by-mean",
+            "pass": true,
+            "rejected": true,
+            "gateStatus": "fail",
+            "scenarioGateStatus": "fail",
+            "reasonCodes": [
+              "threshold-exceeded:mean>40"
+            ],
+            "scenarioReasonCodes": [
+              "threshold-exceeded:mean>40"
+            ]
+          },
+          {
+            "name": "spike-mean-109-statRule-median-rejected-as-invalid",
+            "pass": true,
+            "rejected": true,
+            "gateStatus": "invalid",
+            "scenarioGateStatus": "invalid",
+            "reasonCodes": [
+              "stat-rule-not-allowed"
+            ],
+            "scenarioReasonCodes": [
+              "stat-rule-not-allowed"
+            ]
+          },
+          {
+            "name": "nested-gl-uiPassDepth-3-not-masked",
+            "pass": true,
+            "rejected": true,
+            "gateStatus": "invalid",
+            "scenarioGateStatus": "invalid",
+            "reasonCodes": [
+              "invalid-frame:ui-pass-depth-not-zero",
+              "ui-pass-depth-not-zero",
+              "insufficient-ui-draw-frames"
+            ],
+            "scenarioReasonCodes": [
+              "invalid-frame:ui-pass-depth-not-zero",
+              "ui-pass-depth-not-zero",
+              "insufficient-ui-draw-frames"
+            ]
+          },
+          {
+            "name": "missing-uiPassDepth-rejected",
+            "pass": true,
+            "rejected": true,
+            "gateStatus": "invalid",
+            "scenarioGateStatus": "invalid",
+            "reasonCodes": [
+              "invalid-frame:missing-field:uiPassDepth",
+              "insufficient-ui-draw-frames"
+            ],
+            "scenarioReasonCodes": [
+              "invalid-frame:missing-field:uiPassDepth",
+              "insufficient-ui-draw-frames"
+            ]
+          },
+          {
+            "name": "missing-instanceDrawCalls-with-contradictory-instances",
+            "pass": true,
+            "rejected": true,
+            "gateStatus": "invalid",
+            "scenarioGateStatus": "invalid",
+            "reasonCodes": [
+              "invalid-frame:missing-field:instanceDrawCalls",
+              "insufficient-ui-draw-frames"
+            ],
+            "scenarioReasonCodes": [
+              "invalid-frame:missing-field:instanceDrawCalls",
+              "insufficient-ui-draw-frames"
+            ]
+          }
+        ],
+        "positiveControls": [
+          {
+            "name": "positive-battleNoBackdrop-40-boundary",
+            "pass": true,
+            "gateStatus": "pass"
+          },
+          {
+            "name": "positive-all-four-scenarios-below-limits",
+            "pass": true,
+            "gateStatus": "pass"
+          },
+          {
+            "name": "positive-legal-zero-instance-instanced-draw",
+            "pass": true,
+            "gateStatus": "pass"
+          }
+        ]
+      },
+      "browserSide": {
+        "thresholdsInBrowser": {
+          "battleNoBackdrop": 40,
+          "battleTwoLiveBackdrop": 120,
+          "deckScrollPrebaked": 45,
+          "deckScrollLive": 100
+        },
+        "negativeCases": [
+          {
+            "name": "missing-windowValid",
+            "gateStatus": "invalid",
+            "pass": false,
+            "rejected": true,
+            "reasonCodes": [
+              "window-valid-not-true",
+              "window-flag-missing:windowValid"
+            ],
+            "scenarioReasonCodes": [
+              "window-valid-not-true",
+              "window-flag-missing:windowValid"
+            ]
+          },
+          {
+            "name": "uiPassDepth-not-zero",
+            "gateStatus": "invalid",
+            "pass": false,
+            "rejected": true,
+            "reasonCodes": [
+              "invalid-frame:ui-pass-depth-not-zero",
+              "ui-pass-depth-not-zero"
+            ],
+            "scenarioReasonCodes": [
+              "invalid-frame:ui-pass-depth-not-zero",
+              "ui-pass-depth-not-zero"
+            ]
+          },
+          {
+            "name": "over-threshold-41-for-battleNoBackdrop",
+            "gateStatus": "fail",
+            "pass": false,
+            "rejected": true,
+            "reasonCodes": [
+              "threshold-exceeded:mean>40",
+              "threshold-exceeded:median>40"
+            ],
+            "scenarioReasonCodes": [
+              "threshold-exceeded:mean>40",
+              "threshold-exceeded:median>40"
+            ]
+          },
+          {
+            "name": "windowValid-false",
+            "gateStatus": "invalid",
+            "pass": false,
+            "rejected": true,
+            "reasonCodes": [
+              "window-flag-false:windowValid"
+            ],
+            "scenarioReasonCodes": [
+              "window-flag-false:windowValid"
+            ]
+          },
+          {
+            "name": "wrapperLosslessPass-false",
+            "gateStatus": "invalid",
+            "pass": false,
+            "rejected": true,
+            "reasonCodes": [
+              "window-flag-false:wrapperLosslessPass"
+            ],
+            "scenarioReasonCodes": [
+              "window-flag-false:wrapperLosslessPass"
+            ]
+          },
+          {
+            "name": "threshold-loosen-40-to-100-rejected",
+            "gateStatus": "invalid",
+            "pass": false,
+            "rejected": true,
+            "reasonCodes": [
+              "threshold-loosening-attempt:battleNoBackdrop"
+            ],
+            "scenarioReasonCodes": [
+              "threshold-loosening-attempt:battleNoBackdrop"
+            ]
+          },
+          {
+            "name": "allGlDrawCalls-not-sum",
+            "gateStatus": "invalid",
+            "pass": false,
+            "rejected": true,
+            "reasonCodes": [
+              "invalid-frame:identity-total-draw-mismatch"
+            ],
+            "scenarioReasonCodes": [
+              "invalid-frame:identity-total-draw-mismatch"
+            ]
+          },
+          {
+            "name": "map-battleNoBackdrop-broken-json",
+            "gateStatus": "invalid",
+            "pass": false,
+            "rejected": true,
+            "reasonCodes": [
+              "json-parse-failed:scenario.battleNoBackdrop",
+              "insufficient-ui-draw-frames"
+            ],
+            "scenarioReasonCodes": [
+              "json-parse-failed:scenario.battleNoBackdrop",
+              "insufficient-ui-draw-frames"
+            ]
+          },
+          {
+            "name": "map-battleNoBackdrop-n-a-string",
+            "gateStatus": "invalid",
+            "pass": false,
+            "rejected": true,
+            "reasonCodes": [
+              "json-parse-failed:scenario.battleNoBackdrop",
+              "insufficient-ui-draw-frames"
+            ],
+            "scenarioReasonCodes": [
+              "json-parse-failed:scenario.battleNoBackdrop",
+              "insufficient-ui-draw-frames"
+            ]
+          },
+          {
+            "name": "map-battleNoBackdrop-null",
+            "gateStatus": "invalid",
+            "pass": false,
+            "rejected": true,
+            "reasonCodes": [
+              "scenario-value-invalid:battleNoBackdrop",
+              "insufficient-ui-draw-frames"
+            ],
+            "scenarioReasonCodes": [
+              "scenario-value-invalid:battleNoBackdrop",
+              "insufficient-ui-draw-frames"
+            ]
+          },
+          {
+            "name": "map-battleNoBackdrop-empty-object",
+            "gateStatus": "invalid",
+            "pass": false,
+            "rejected": true,
+            "reasonCodes": [
+              "scenario-value-invalid:battleNoBackdrop",
+              "insufficient-ui-draw-frames"
+            ],
+            "scenarioReasonCodes": [
+              "scenario-value-invalid:battleNoBackdrop",
+              "insufficient-ui-draw-frames"
+            ]
+          },
+          {
+            "name": "duplicate-scenario-alias-bad-value",
+            "gateStatus": "invalid",
+            "pass": false,
+            "rejected": true,
+            "reasonCodes": [
+              "duplicate-scenario-alias-conflict:battleNoBackdrop",
+              "insufficient-ui-draw-frames"
+            ],
+            "scenarioReasonCodes": [
+              "duplicate-scenario-alias-conflict:battleNoBackdrop",
+              "insufficient-ui-draw-frames"
+            ]
+          },
+          {
+            "name": "envelope-windowValid-false-vs-options-true",
+            "gateStatus": "invalid",
+            "pass": false,
+            "rejected": true,
+            "reasonCodes": [
+              "window-flag-conflict:windowValid",
+              "window-flag-false:windowValid"
+            ],
+            "scenarioReasonCodes": [
+              "window-flag-conflict:windowValid",
+              "window-flag-false:windowValid"
+            ]
+          },
+          {
+            "name": "windowInfo-wrapperLosslessPass-false-vs-options-true",
+            "gateStatus": "invalid",
+            "pass": false,
+            "rejected": true,
+            "reasonCodes": [
+              "window-flag-conflict:wrapperLosslessPass",
+              "window-flag-false:wrapperLosslessPass"
+            ],
+            "scenarioReasonCodes": [
+              "window-flag-conflict:wrapperLosslessPass",
+              "window-flag-false:wrapperLosslessPass"
+            ]
+          },
+          {
+            "name": "pageErrors-nonempty-array",
+            "gateStatus": "invalid",
+            "pass": false,
+            "rejected": true,
+            "reasonCodes": [
+              "page-errors-nonzero:options",
+              "page-errors-nonzero"
+            ],
+            "scenarioReasonCodes": [
+              "page-errors-nonzero:options",
+              "page-errors-nonzero"
+            ]
+          },
+          {
+            "name": "pageErrorsTotal-nonzero",
+            "gateStatus": "invalid",
+            "pass": false,
+            "rejected": true,
+            "reasonCodes": [
+              "page-errors-nonzero:options",
+              "page-errors-nonzero"
+            ],
+            "scenarioReasonCodes": [
+              "page-errors-nonzero:options",
+              "page-errors-nonzero"
+            ]
+          },
+          {
+            "name": "statRule-median-rejected",
+            "gateStatus": "invalid",
+            "pass": false,
+            "rejected": true,
+            "reasonCodes": [
+              "stat-rule-not-allowed"
+            ],
+            "scenarioReasonCodes": [
+              "stat-rule-not-allowed"
+            ]
+          },
+          {
+            "name": "empty-map-object-rejected",
+            "gateStatus": "invalid",
+            "pass": false,
+            "rejected": true,
+            "reasonCodes": [
+              "no-valid-scenario-records-provided",
+              "records-invalid-shape",
+              "missing-scenario:battleNoBackdrop",
+              "missing-scenario:battleTwoLiveBackdrop",
+              "missing-scenario:deckScrollPrebaked",
+              "missing-scenario:deckScrollLive"
+            ],
+            "scenarioReasonCodes": []
+          },
+          {
+            "name": "frame-chromeLockHeld-false-rejected",
+            "gateStatus": "invalid",
+            "pass": false,
+            "rejected": true,
+            "reasonCodes": [
+              "invalid-frame:window-flag-false:chromeLockHeld",
+              "window-flag-false:chromeLockHeld",
+              "invalid-frame:window-flag-conflict:chromeLockHeld",
+              "window-flag-conflict:chromeLockHeld"
+            ],
+            "scenarioReasonCodes": [
+              "invalid-frame:window-flag-false:chromeLockHeld",
+              "window-flag-false:chromeLockHeld",
+              "invalid-frame:window-flag-conflict:chromeLockHeld",
+              "window-flag-conflict:chromeLockHeld"
+            ]
+          }
+        ],
+        "allNegativesRejected": true,
+        "positiveControl": {
+          "gateStatus": "pass",
+          "pass": true
+        },
+        "positiveControlPass": true
+      }
+    }
+  },
+  "localMockSummary": {
+    "mode": "local-mock",
+    "windowValid": false,
+    "browserStarted": false,
+    "pass": true,
+    "sections": {
+      "fboProgramUniform": {
+        "pass": true,
+        "checks": {
+          "fboBindCalls": true,
+          "fboSwitches": true,
+          "redundantFboBinds": true,
+          "fboBindCallsFramebuffer": true,
+          "fboSwitchesFramebuffer": true,
+          "fboBindCallsDrawFramebuffer": true,
+          "fboSwitchesDrawFramebuffer": true,
+          "fboBindCallsReadFramebuffer": true,
+          "fboSwitchesReadFramebuffer": true,
+          "useProgramCalls": true,
+          "programSwitches": true,
+          "uniformCalls": true,
+          "uniformBlockCalls": true,
+          "fboPartitionSum": true
+        },
+        "measured": {
+          "fboBindCalls": 18,
+          "fboSwitches": 6,
+          "redundantFboBinds": 12,
+          "fboBindCallsFramebuffer": 15,
+          "fboSwitchesFramebuffer": 3,
+          "fboBindCallsDrawFramebuffer": 2,
+          "fboSwitchesDrawFramebuffer": 2,
+          "fboBindCallsReadFramebuffer": 1,
+          "fboSwitchesReadFramebuffer": 1,
+          "useProgramCalls": 6,
+          "programSwitches": 4,
+          "uniformCalls": 10,
+          "uniformBlockCalls": 0,
+          "glDrawCallsUi": 0,
+          "otherDrawCalls": 0,
+          "allGlDrawCalls": 0,
+          "irGlDrawCallsBatch": 0,
+          "irGlDrawCallsText": 0,
+          "irGlDrawCallsBackdrop": 0,
+          "irGlDrawCallsSlot": 0,
+          "otherIrPass": 0,
+          "irGlDrawCallsUi": 0,
+          "otherUiBucket": 0,
+          "glDrawCallsDirect": 0,
+          "glDrawCallsBuildRun": 0,
+          "instancesDrawnTotal": 0,
+          "instanceDrawCalls": 0,
+          "nonInstancedDrawCallsUi": 0
+        }
+      },
+      "drawAttribution": {
+        "pass": true,
+        "checks": {
+          "glDrawCallsUi": true,
+          "otherDrawCalls": true,
+          "allGlDrawCalls": true,
+          "totalIdentity": true,
+          "irGlDrawCallsBatch": true,
+          "irGlDrawCallsText": true,
+          "irGlDrawCallsBackdrop": true,
+          "irGlDrawCallsSlot": true,
+          "irGlDrawCallsUi": true,
+          "irSum": true,
+          "otherUiBucket": true,
+          "uiSubBucketIdentity": true,
+          "instancesDrawnTotal": true,
+          "uiInstancesDrawnTotal": true,
+          "instanceDrawCalls": true,
+          "nonInstancedDrawCallsUi": true,
+          "uiDrawKindPartition": true,
+          "uiPassDepthZero": true,
+          "snapshotBalanced": true
+        },
+        "measured": {
+          "fboBindCalls": 0,
+          "fboSwitches": 0,
+          "redundantFboBinds": 0,
+          "fboBindCallsFramebuffer": 0,
+          "fboSwitchesFramebuffer": 0,
+          "fboBindCallsDrawFramebuffer": 0,
+          "fboSwitchesDrawFramebuffer": 0,
+          "fboBindCallsReadFramebuffer": 0,
+          "fboSwitchesReadFramebuffer": 0,
+          "useProgramCalls": 0,
+          "programSwitches": 0,
+          "uniformCalls": 0,
+          "uniformBlockCalls": 0,
+          "glDrawCallsUi": 6,
+          "otherDrawCalls": 7,
+          "allGlDrawCalls": 13,
+          "irGlDrawCallsBatch": 3,
+          "irGlDrawCallsText": 2,
+          "irGlDrawCallsBackdrop": 1,
+          "irGlDrawCallsSlot": 0,
+          "otherIrPass": 0,
+          "irGlDrawCallsUi": 6,
+          "otherUiBucket": 6,
+          "glDrawCallsDirect": 0,
+          "glDrawCallsBuildRun": 0,
+          "instancesDrawnTotal": 28,
+          "instanceDrawCalls": 3,
+          "nonInstancedDrawCallsUi": 3
+        }
+      },
+      "nestingAndExceptionSafety": {
+        "pass": true,
+        "checks": {
+          "exceptionCaught": true,
+          "depthZeroAfterThrow": true,
+          "underflowDetectedWithoutNegativeDepth": true,
+          "buildRunDraw": true,
+          "buildRunSubBucketIdentity": true,
+          "irBatchStillTrackedInsideBuildRun": true,
+          "instanceBufferUploadTracking": true,
+          "texUploadAndPixelsTracking": true,
+          "instanceBufferUploadCreditedWhenBufferDataPrecedesDivisor": true,
+          "domSourceTexImage2DPixelsCounted": true
+        },
+        "nestedSnapshot": {
+          "fboBindCalls": 0,
+          "fboSwitches": 0,
+          "redundantFboBinds": 0,
+          "fboBindCallsFramebuffer": 0,
+          "fboSwitchesFramebuffer": 0,
+          "fboBindCallsDrawFramebuffer": 0,
+          "fboSwitchesDrawFramebuffer": 0,
+          "fboBindCallsReadFramebuffer": 0,
+          "fboSwitchesReadFramebuffer": 0,
+          "useProgramCalls": 0,
+          "programSwitches": 0,
+          "uniformCalls": 0,
+          "uniformBlockCalls": 0,
+          "glDrawCallsUi": 1,
+          "otherDrawCalls": 0,
+          "allGlDrawCalls": 1,
+          "irGlDrawCallsBatch": 1,
+          "irGlDrawCallsText": 0,
+          "irGlDrawCallsBackdrop": 0,
+          "irGlDrawCallsSlot": 0,
+          "otherIrPass": 0,
+          "irGlDrawCallsUi": 1,
+          "otherUiBucket": 0,
+          "glDrawCallsDirect": 0,
+          "glDrawCallsBuildRun": 1,
+          "instancesDrawnTotal": 5,
+          "instanceDrawCalls": 1,
+          "nonInstancedDrawCallsUi": 0
+        },
+        "depthAfterThrow": 0,
+        "underflowDelta": 1
+      },
+      "wrapSelfCheck": {
+        "pass": true,
+        "result": {
+          "pass": true,
+          "readOnly": true,
+          "glStateTouched": false,
+          "uiPassDepth": 0,
+          "checks": {
+            "contextWrapperInstalled": true,
+            "noProxyUsed": true,
+            "instanceofWebGL2": true,
+            "constructorIntact": true,
+            "prototypeChainIntact": true,
+            "drawMethodIsWrapped": true,
+            "allCounterIdentitiesHold": true,
+            "scopeExceptionSafe": true,
+            "selfCheckLeftCountersUnchanged": true,
+            "uiPassDepthBalanced": true,
+            "uiPassDepthZero": true
+          },
+          "info": {
+            "prototypeWrapperInstalled": true,
+            "instanceWrapped": false,
+            "passEnters": 0,
+            "passExits": 0,
+            "passUnderflowCount": 0,
+            "counterIdentities": {
+              "totalDraw": true,
+              "uiSubBuckets": true,
+              "irSubBuckets": true,
+              "irWithinUi": true,
+              "fboBindPartition": true,
+              "fboSwitchTargetSum": true,
+              "uiDrawKindPartition": true,
+              "programSwitchSubset": true,
+              "nonNegative": true
+            }
+          },
+          "errors": []
+        }
+      },
+      "instanceModeWrapUnwrap": {
+        "pass": true,
+        "checks": {
+          "ownMethodDefined": true,
+          "prototypeUnchanged": true,
+          "drawCountedOnce": true,
+          "instanceWrappedFnMarked": true,
+          "unwrapContextRestoresInheritedReferences": true,
+          "wrapSelfCheckFalseAfterInstanceUnwrap": true,
+          "wrapSelfCheckTrueWhileInstanceWrapped": true,
+          "defaultResetDoesNotClearUnderflow": false,
+          "cleanInstanceUploadCheck": true
+        }
+      },
+      "unwrapRestoration": {
+        "pass": true,
+        "checks": {
+          "unwrapOk": true,
+          "protoDrawRestored": true,
+          "protoBindFboRestored": true,
+          "canvasGetContextRestored": true,
+          "instanceofStillTrue": true,
+          "constructorStillTrue": true,
+          "prototypeChainIntact": true,
+          "functionalAfterUnwrap": true
+        },
+        "unwrapResult": {
+          "ok": true,
+          "pass": true,
+          "verification": {
+            "pass": true,
+            "checks": {
+              "prototypeRestored": true,
+              "getContextRestored": true,
+              "instanceofWebGL2": true,
+              "constructorIntact": true,
+              "prototypeChainIntact": true,
+              "methodReferencesRestored": true,
+              "functionalOk": true
+            }
+          }
+        }
+      },
+      "evaluatorNegativeAndPositive": {
+        "pass": true,
+        "negativeCases": [
+          {
+            "name": "missing-windowValid",
+            "pass": true,
+            "rejected": true,
+            "gateStatus": "invalid",
+            "scenarioGateStatus": "invalid",
+            "reasonCodes": [
+              "window-valid-not-true",
+              "window-flag-missing:windowValid"
+            ],
+            "scenarioReasonCodes": [
+              "window-valid-not-true",
+              "window-flag-missing:windowValid"
+            ]
+          },
+          {
+            "name": "uiPassDepth-not-zero",
+            "pass": true,
+            "rejected": true,
+            "gateStatus": "invalid",
+            "scenarioGateStatus": "invalid",
+            "reasonCodes": [
+              "window-flag-false:uiPassDepthBalanced",
+              "ui-pass-depth-not-zero",
+              "invalid-frame:ui-pass-depth-not-zero"
+            ],
+            "scenarioReasonCodes": [
+              "window-flag-false:uiPassDepthBalanced",
+              "ui-pass-depth-not-zero",
+              "invalid-frame:ui-pass-depth-not-zero"
+            ]
+          },
+          {
+            "name": "uiPassDepth-nonzero-on-frame-with-flag-true",
+            "pass": true,
+            "rejected": true,
+            "gateStatus": "invalid",
+            "scenarioGateStatus": "invalid",
+            "reasonCodes": [
+              "invalid-frame:ui-pass-depth-not-zero",
+              "ui-pass-depth-not-zero"
+            ],
+            "scenarioReasonCodes": [
+              "invalid-frame:ui-pass-depth-not-zero",
+              "ui-pass-depth-not-zero"
+            ]
+          },
+          {
+            "name": "over-threshold-41-vs-battleNoBackdrop-40",
+            "pass": true,
+            "rejected": true,
+            "gateStatus": "fail",
+            "scenarioGateStatus": "fail",
+            "reasonCodes": [
+              "threshold-exceeded:mean>40",
+              "threshold-exceeded:median>40"
+            ],
+            "scenarioReasonCodes": [
+              "threshold-exceeded:mean>40",
+              "threshold-exceeded:median>40"
+            ]
+          },
+          {
+            "name": "windowValid-false",
+            "pass": true,
+            "rejected": true,
+            "gateStatus": "invalid",
+            "scenarioGateStatus": "invalid",
+            "reasonCodes": [
+              "window-flag-false:windowValid"
+            ],
+            "scenarioReasonCodes": [
+              "window-flag-false:windowValid"
+            ]
+          },
+          {
+            "name": "wrapperLosslessPass-missing",
+            "pass": true,
+            "rejected": true,
+            "gateStatus": "invalid",
+            "scenarioGateStatus": "invalid",
+            "reasonCodes": [
+              "wrapper-lossless-not-pass",
+              "window-flag-missing:wrapperLosslessPass"
+            ],
+            "scenarioReasonCodes": [
+              "wrapper-lossless-not-pass",
+              "window-flag-missing:wrapperLosslessPass"
+            ]
+          },
+          {
+            "name": "chromeLockHeld-false",
+            "pass": true,
+            "rejected": true,
+            "gateStatus": "invalid",
+            "scenarioGateStatus": "invalid",
+            "reasonCodes": [
+              "window-flag-false:chromeLockHeld"
+            ],
+            "scenarioReasonCodes": [
+              "window-flag-false:chromeLockHeld"
+            ]
+          },
+          {
+            "name": "wrapperLosslessPass-false",
+            "pass": true,
+            "rejected": true,
+            "gateStatus": "invalid",
+            "scenarioGateStatus": "invalid",
+            "reasonCodes": [
+              "window-flag-false:wrapperLosslessPass"
+            ],
+            "scenarioReasonCodes": [
+              "window-flag-false:wrapperLosslessPass"
+            ]
+          },
+          {
+            "name": "identity-allGlDrawCalls-mismatch",
+            "pass": true,
+            "rejected": true,
+            "gateStatus": "invalid",
+            "scenarioGateStatus": "invalid",
+            "reasonCodes": [
+              "invalid-frame:identity-total-draw-mismatch"
+            ],
+            "scenarioReasonCodes": [
+              "invalid-frame:identity-total-draw-mismatch"
+            ]
+          },
+          {
+            "name": "identity-Ui-subbucket-mismatch",
+            "pass": true,
+            "rejected": true,
+            "gateStatus": "invalid",
+            "scenarioGateStatus": "invalid",
+            "reasonCodes": [
+              "invalid-frame:identity-ui-subbuckets-mismatch"
+            ],
+            "scenarioReasonCodes": [
+              "invalid-frame:identity-ui-subbuckets-mismatch"
+            ]
+          },
+          {
+            "name": "instance-count-contradiction",
+            "pass": true,
+            "rejected": true,
+            "gateStatus": "invalid",
+            "scenarioGateStatus": "invalid",
+            "reasonCodes": [
+              "invalid-frame:ui-instances-exceed-total-instances",
+              "invalid-frame:instances-drawn-less-than-instance-draw-calls"
+            ],
+            "scenarioReasonCodes": [
+              "invalid-frame:ui-instances-exceed-total-instances",
+              "invalid-frame:instances-drawn-less-than-instance-draw-calls"
+            ]
+          },
+          {
+            "name": "missing-required-field-fboSwitches",
+            "pass": true,
+            "rejected": true,
+            "gateStatus": "invalid",
+            "scenarioGateStatus": "invalid",
+            "reasonCodes": [
+              "invalid-frame:missing-field:fboSwitches"
+            ],
+            "scenarioReasonCodes": [
+              "invalid-frame:missing-field:fboSwitches"
+            ]
+          },
+          {
+            "name": "threshold-loosening-attempt-rejected-and-clamped",
+            "pass": true,
+            "rejected": true,
+            "gateStatus": "invalid",
+            "scenarioGateStatus": "invalid",
+            "reasonCodes": [
+              "threshold-loosening-attempt:battleNoBackdrop"
+            ],
+            "scenarioReasonCodes": [
+              "threshold-loosening-attempt:battleNoBackdrop"
+            ]
+          },
+          {
+            "name": "stricter-threshold-override-enforced",
+            "pass": true,
+            "rejected": true,
+            "gateStatus": "fail",
+            "scenarioGateStatus": "fail",
+            "reasonCodes": [
+              "threshold-exceeded:mean>10",
+              "threshold-exceeded:median>10"
+            ],
+            "scenarioReasonCodes": [
+              "threshold-exceeded:mean>10",
+              "threshold-exceeded:median>10"
+            ]
+          },
+          {
+            "name": "map-value-broken-json",
+            "pass": true,
+            "rejected": true,
+            "gateStatus": "invalid",
+            "scenarioGateStatus": "invalid",
+            "reasonCodes": [
+              "json-parse-failed:scenario.battleNoBackdrop",
+              "insufficient-ui-draw-frames"
+            ],
+            "scenarioReasonCodes": [
+              "json-parse-failed:scenario.battleNoBackdrop",
+              "insufficient-ui-draw-frames"
+            ]
+          },
+          {
+            "name": "map-value-not-array-n-a",
+            "pass": true,
+            "rejected": true,
+            "gateStatus": "invalid",
+            "scenarioGateStatus": "invalid",
+            "reasonCodes": [
+              "json-parse-failed:scenario.battleNoBackdrop",
+              "insufficient-ui-draw-frames"
+            ],
+            "scenarioReasonCodes": [
+              "json-parse-failed:scenario.battleNoBackdrop",
+              "insufficient-ui-draw-frames"
+            ]
+          },
+          {
+            "name": "duplicate-scenario-alias-with-bad-value",
+            "pass": true,
+            "rejected": true,
+            "gateStatus": "invalid",
+            "scenarioGateStatus": "invalid",
+            "reasonCodes": [
+              "duplicate-scenario-alias-conflict:battleNoBackdrop",
+              "insufficient-ui-draw-frames"
+            ],
+            "scenarioReasonCodes": [
+              "duplicate-scenario-alias-conflict:battleNoBackdrop",
+              "insufficient-ui-draw-frames"
+            ]
+          },
+          {
+            "name": "envelope-false-cannot-be-overridden-by-options-true",
+            "pass": true,
+            "rejected": true,
+            "gateStatus": "invalid",
+            "scenarioGateStatus": "invalid",
+            "reasonCodes": [
+              "window-flag-conflict:windowValid",
+              "window-flag-false:windowValid"
+            ],
+            "scenarioReasonCodes": [
+              "window-flag-conflict:windowValid",
+              "window-flag-false:windowValid"
+            ]
+          },
+          {
+            "name": "windowInfo-false-cannot-be-overridden-by-top-true",
+            "pass": true,
+            "rejected": true,
+            "gateStatus": "invalid",
+            "scenarioGateStatus": "invalid",
+            "reasonCodes": [
+              "window-flag-conflict:wrapperLosslessPass",
+              "window-flag-false:wrapperLosslessPass"
+            ],
+            "scenarioReasonCodes": [
+              "window-flag-conflict:wrapperLosslessPass",
+              "window-flag-false:wrapperLosslessPass"
+            ]
+          },
+          {
+            "name": "pageErrors-nonempty-array",
+            "pass": true,
+            "rejected": true,
+            "gateStatus": "invalid",
+            "scenarioGateStatus": "invalid",
+            "reasonCodes": [
+              "page-errors-nonzero:options",
+              "page-errors-nonzero"
+            ],
+            "scenarioReasonCodes": [
+              "page-errors-nonzero:options",
+              "page-errors-nonzero"
+            ]
+          },
+          {
+            "name": "stat-rule-median-rejected-on-spike-mean-109",
+            "pass": true,
+            "rejected": true,
+            "gateStatus": "invalid",
+            "scenarioGateStatus": "invalid",
+            "reasonCodes": [
+              "stat-rule-not-allowed",
+              "invalid-frame:identity-ir-ui-exceeds-total-ui",
+              "invalid-frame:instances-drawn-less-than-instance-draw-calls",
+              "insufficient-ui-draw-frames"
+            ],
+            "scenarioReasonCodes": [
+              "stat-rule-not-allowed",
+              "invalid-frame:identity-ir-ui-exceeds-total-ui",
+              "invalid-frame:instances-drawn-less-than-instance-draw-calls",
+              "insufficient-ui-draw-frames"
+            ]
+          },
+          {
+            "name": "spike-mean-109-default-rejected-by-mean",
+            "pass": true,
+            "rejected": true,
+            "gateStatus": "fail",
+            "scenarioGateStatus": "fail",
+            "reasonCodes": [
+              "threshold-exceeded:mean>40"
+            ],
+            "scenarioReasonCodes": [
+              "threshold-exceeded:mean>40"
+            ]
+          },
+          {
+            "name": "spike-mean-109-statRule-median-rejected-as-invalid",
+            "pass": true,
+            "rejected": true,
+            "gateStatus": "invalid",
+            "scenarioGateStatus": "invalid",
+            "reasonCodes": [
+              "stat-rule-not-allowed"
+            ],
+            "scenarioReasonCodes": [
+              "stat-rule-not-allowed"
+            ]
+          },
+          {
+            "name": "nested-gl-uiPassDepth-3-not-masked",
+            "pass": true,
+            "rejected": true,
+            "gateStatus": "invalid",
+            "scenarioGateStatus": "invalid",
+            "reasonCodes": [
+              "invalid-frame:ui-pass-depth-not-zero",
+              "ui-pass-depth-not-zero",
+              "insufficient-ui-draw-frames"
+            ],
+            "scenarioReasonCodes": [
+              "invalid-frame:ui-pass-depth-not-zero",
+              "ui-pass-depth-not-zero",
+              "insufficient-ui-draw-frames"
+            ]
+          },
+          {
+            "name": "missing-uiPassDepth-rejected",
+            "pass": true,
+            "rejected": true,
+            "gateStatus": "invalid",
+            "scenarioGateStatus": "invalid",
+            "reasonCodes": [
+              "invalid-frame:missing-field:uiPassDepth",
+              "insufficient-ui-draw-frames"
+            ],
+            "scenarioReasonCodes": [
+              "invalid-frame:missing-field:uiPassDepth",
+              "insufficient-ui-draw-frames"
+            ]
+          },
+          {
+            "name": "missing-instanceDrawCalls-with-contradictory-instances",
+            "pass": true,
+            "rejected": true,
+            "gateStatus": "invalid",
+            "scenarioGateStatus": "invalid",
+            "reasonCodes": [
+              "invalid-frame:missing-field:instanceDrawCalls",
+              "insufficient-ui-draw-frames"
+            ],
+            "scenarioReasonCodes": [
+              "invalid-frame:missing-field:instanceDrawCalls",
+              "insufficient-ui-draw-frames"
+            ]
+          }
+        ],
+        "positiveControls": [
+          {
+            "name": "positive-battleNoBackdrop-40-boundary",
+            "pass": true,
+            "gateStatus": "pass"
+          },
+          {
+            "name": "positive-all-four-scenarios-below-limits",
+            "pass": true,
+            "gateStatus": "pass"
+          },
+          {
+            "name": "positive-legal-zero-instance-instanced-draw",
+            "pass": true,
+            "gateStatus": "pass"
+          }
+        ]
+      },
+      "hotPathStaticAudit": {
+        "pass": true,
+        "forbiddenFound": [],
+        "noProxy": true
+      }
+    },
+    "executionMode": "pure-node-fake-gl-no-browser"
+  },
+  "sshHost": "audit-tencent",
+  "remoteWorkDir": "/tmp/m101-gl-gate-eiCc2d",
+  "remoteBrowserLockHeldDuringRun": true,
+  "remoteBrowserLockStderrTail": [
+    "[browser-lock] waiting up to 900s (pid=334937)...",
+    "[browser-lock] acquired (pid=334937) at 2026-12-25T06:12:03+08:00",
+    "[browser-lock] released (pid=334937) at 2026-12-25T06:12:07+08:00"
+  ],
+  "remoteCleanup": {
+    "attempted": true,
+    "removed": true,
+    "verifiedAbsent": true,
+    "stderr": "",
+    "leftoverProcessesForTempDir": 0
+  },
+  "unitTests": {
+    "ran": true,
+    "command": "node --test test/gl-gate/*.test.mjs (3 files)",
+    "browserStarted": false,
+    "exitCode": 0,
+    "tests": 31,
+    "pass": 29,
+    "fail": 0,
+    "skipped": 2
+  }
+}
