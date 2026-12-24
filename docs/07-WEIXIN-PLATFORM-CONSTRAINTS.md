@@ -1,6 +1,8 @@
 # 07 · 微信平台约束与适配红线（07-WEIXIN-PLATFORM-CONSTRAINTS）
 
 > 本文汇总 audit 面向微信小游戏平台（JSVM、包体、WXWebAssembly、WebGL、纹理、字体文本、共享 GL 上下文）的本地代码实证、真机实测教训与微信官方文档核实结论。所有性能/质量硬门与 [06-QUALITY-GATES-AND-MILESTONES.md](06-QUALITY-GATES-AND-MILESTONES.md) 一致；IR 格式与槽位定义交叉引用 [02-IR-SPEC-AND-SLOTS.md](02-IR-SPEC-AND-SLOTS.md)，渲染合批与实例缓冲交叉引用 [03-RENDERING-AND-BATCHING.md](03-RENDERING-AND-BATCHING.md)，字体度量交叉引用 [04-LAYOUT-AND-TEXT-PIPELINE.md](04-LAYOUT-AND-TEXT-PIPELINE.md)，DOM 回退交叉引用 [05-DOM-BRIDGE-AND-FALLBACK.md](05-DOM-BRIDGE-AND-FALLBACK.md)，总边界见 [00-VISION-AND-BOUNDARIES.md](00-VISION-AND-BOUNDARIES.md) 与 [01-ARCHITECTURE-OVERVIEW.md](01-ARCHITECTURE-OVERVIEW.md)。
+>
+> 关联文档（白名单共 13 篇 `docs/*.md`：00～11 与 `DECISIONS.md`）：另见 [08-BASELINE-DIVERGENCES.md](08-BASELINE-DIVERGENCES.md)、[09-CURRENT-STATUS-AND-ROADMAP.md](09-CURRENT-STATUS-AND-ROADMAP.md)、[10-ENGINEERING-HANDBOOK.md](10-ENGINEERING-HANDBOOK.md)、[11-EVIDENCE-LEDGER.md](11-EVIDENCE-LEDGER.md)、[DECISIONS.md](DECISIONS.md)，以及根级 [README.md](../README.md) 与 [AGENTS.md](../AGENTS.md)。纯数据 AIR1 落地现状与「尚未接入 wx 打包链路」的工程边界见本文 **§9**。
 
 ## 0. 基线、证据标签与核实方式
 
@@ -369,7 +371,7 @@
   - 调用原生 `measureText` 的次数 = **L 次**（不是 1 次！）；
   - 每次测量字符串长度递增 1..L，总被测字符量 = `L(L+1)/2` = **O(L²)**（即便底层引擎缓存了部分字形 advance，前缀串本身仍在 JS 里反复拼接分配 L 个字符串，并发起 L 次跨 canvas 桥调用）；
   - 调用方之一在 `src/text/glyphs.js:503-515` `cumulative`（`:511` `surface.measurePrefixWidths(text, chars)` 计算 `advance_i = W(前 i+1 字) - W(前 i 字)`，`:504` 注释自承此公式），其缓存键 `key = font + "|" + letterSpacing + "|" + v.key + "|" + text`（`:506`）**不含字体代次/metricsRev**。
-  - 在浏览器/Skia 里 `ctx.measureText` 快掩盖了 O(L²)；**在 wx 真机 JSVM 上**（原生 JS→canvas 桥开销更高、字符串分配与 GC 更贵、字形整形更慢），逐前缀 `measureText` 长字符串会被急剧放大。`typo-wt-wx` 分析报告也指出无 DOM 时逐字符前缀度量最坏 O(L²)（根仓 `typora-wt-wx/docs/PERF-ANALYSIS-AND-WORKTREE-2026-12-16.md:92` 记载「无 DOM 时 `advances()` 走逐字符前缀 `measureText`，最坏 O(L²)」——此为历史版本描述，`c8b2f04` 的 `measure.js` 主路径虽加入了 `shapingCache`/`segmentShapingRuns`/`computeRunRecord` 与 `advancesHostlessCached`（`measure.js:820`），但底层 `glyphs.js`/`measure-surface.js` 的前缀测量函数本身仍是 L 次整串 `measureText`）。
+  - 在浏览器/Skia 里 `ctx.measureText` 快掩盖了 O(L²)；**在 wx 真机 JSVM 上**（原生 JS→canvas 桥开销更高、字符串分配与 GC 更贵、字形整形更慢），逐前缀 `measureText` 长字符串会被急剧放大。`typo-wt-wx` 分析报告也指出无 DOM 时逐字符前缀度量最坏 O(L²)（根仓 `typora-wt-wx/docs/` 下 2026 年 12 月 16 日的 `PERF-ANALYSIS-AND-WORKTREE` 报告第 92 行记载「无 DOM 时 `advances()` 走逐字符前缀 `measureText`，最坏 O(L²)」——此为历史版本描述，`c8b2f04` 的 `measure.js` 主路径虽加入了 `shapingCache`/`segmentShapingRuns`/`computeRunRecord` 与 `advancesHostlessCached`（`measure.js:820`），但底层 `glyphs.js`/`measure-surface.js` 的前缀测量函数本身仍是 L 次整串 `measureText`）。
 
 #### B. 「前 91 句中文 16–29ms」的准确归属（诚实标注，不冒称真机数字）
 
@@ -464,10 +466,91 @@
 
 ---
 
-## 9. 快速查阅：平台红线一句话清单
+## 9. 纯数据 AIR1 落地与当前 wx 工程边界（2026-12-24）
+
+### 9.1 `src/ir/` 纯数据层已落地与无 `TextEncoder`/`eval` 实测边界
+
+- **已合入代码【代码实证】**：`audit/src/ir/`（M14）已合入 4 个模块：`bytes.mjs`（`ByteReader`/`ByteWriter`/`readU32`/`writeF32` 等纯字节读写、`encodeUtf8`/`decodeUtf8`/`encodeUtf16Units`/`decodeUtf16Units`/`encodeVarint5`/`decodeVarint5`）、`container.mjs`（AIR1 容器：`MAGIC='AIR1'`、`FORMAT_VERSION=1`、`FIXED_HEADER_SIZE=28`、`DIRECTORY_ENTRY_SIZE=20`、`buildContainer`/`openContainer`/`IrContainer` 零拷贝 `viewF32`/`viewU32`/`viewI32`/`viewU16`/`viewU8` 视图，以及 `buildStringsSection`/`encodeStringPool`/`decodeStringPool`/`readStringPoolFromContainer`/`getString` UTF-16 码元字符串池）、`slots.mjs`（`applySlotOps`/`mergeDirtyRanges`/`cloneInstanceBlock`，`SLOT_OPCODES` 1..5、`PATCH_VALUE_TYPES` = `{F32:1, U32:2, I32:3, U16:4, U8:5, I16:6}`）与 `lk2-patch.mjs`（`patchNodeIds` 5B varint NodeId 槽原位补丁、`patchFrameAndViewport`、LK2 头/typed-style 校验）。`audit/test/ir/` 单测 **32/32 通过**（本次刷新在 Node 只读复跑 `node --test test/ir/*.test.mjs` 核实通过）。
+- **纯数据环境兼容性证据【代码实证 + Node 实测】**：
+  - `test/ir/guards.test.mjs` 有专门的静态守卫测试，逐个扫描 `src/ir/*.mjs` 断言源码不包含 `eval(`、`new Function`、`TextEncoder`、`TextDecoder`（本次 grep 复核亦 0 命中）。
+  - 字符串处理不依赖宿主文本编解码器：`bytes.mjs` 的 UTF-8 编解码用 `charCodeAt` 位运算与分块 `String.fromCharCode.apply` 纯 JS 实现；AIR1 字符串池直接存 **UTF-16 `u16` 码元数组**（`Uint16Array` 视图），按码元偏移切片，无需 UTF-8 往返，天然规避真机 JSVM 缺失 `TextEncoder` 导致 `boot.js` 黑屏的历史坑（见 §3.4）。
+  - 容器与槽位读写只操作 `ArrayBuffer`/`Uint8Array`/TypedArray 零拷贝视图与纯 JS 数值/字符串，不依赖 DOM、`window`/`document`、`Proxy`、`Path2D`、`fetch` 或 `WebAssembly` 实例化；AIR1 数据按规范原样（未 gzip）读取，也不需要在 JS 主线程 `inflate`（§3.4）。
+  - **证据边界（防越级）**：上述结论证明 `src/ir/` 具备在**无 `TextEncoder`/禁 `eval` 的纯数据 JS 环境**运行的代码与单测条件（当前实测载体为 Node + 静态源码守卫）。它**不等于** `audit` IR 已在微信开发者工具模拟器（L3）或真机 JSVM（L4）运行通过，甚至**尚未接入 L1 浏览器 `wx` mock 构建**；按 §8.2 分层铁律，当前 `audit` 独立 IR 在微信侧**没有任何 L1–L4 通过标签可标**。
+
+### 9.2 AIR1 编译器与 loader 已统一的格式契约（冻结区段 + 补充/扩展区段）
+
+截至 2026-12-24，离线 AIR1 编译器任务 **M37（开发中）** 与运行时 loader 任务 **M27（新 worker 接续中）** 两边的**区段编号、步长与字段契约已经统一**，统一口径如下（M27 loader 与 M37 编译器共同遵守；跨文档总索引见 [02-IR-SPEC-AND-SLOTS.md](02-IR-SPEC-AND-SLOTS.md) §8.4 与 [09-CURRENT-STATUS-AND-ROADMAP.md](09-CURRENT-STATUS-AND-ROADMAP.md)）：
+
+> **实现合并状态声明**：「格式契约已统一」指两端设计/编码采用同一套 `sectionType` 编号、stride 与字段布局；**M27 与 M37 的实现代码截至本刷新尚未合并进 `audit` 主干**（已合入的二进制底层是 M14 `src/ir/container.mjs` 通用容器与字符串池原语，以及 `src/runtime/`（M20）运行时槽位/实例模块）。因此不得写成「AIR1 编译器与 loader 已完成合并并联调通过」；`templateId` 字段的具体运行时语义以 M27 loader `load-template.mjs` 源码注释为准。
+
+1. **冻结区段（严格对齐 [02-IR-SPEC-AND-SLOTS.md](02-IR-SPEC-AND-SLOTS.md) §8.4）**：
+
+| `sectionType` | 常量名 | `elementStride`（字节）与视图 | 记录 / 内容约定 |
+|---|---|---|---|
+| `0x0001` | `SEC_ENV_BIND` | **32**（8×u32，`viewU32`/`viewF32`） | 环境绑定记录（DPR/`renderScale`/视口/`rootFontPx`/字体基线等，字段细节见 02 §8.5） |
+| `0x0002` | `SEC_STRINGS` | **0**（`viewU8` + 池解码） | UTF-16 码元字符串池：必须用 `src/ir/container.mjs` 的 `buildStringsSection` 构建、`decodeStringPool`/`readStringPoolFromContainer`/`getString` 解码，不得按定长 stride 表读 |
+| `0x0003` | `SEC_TEMPLATES` | **32**（8×u32，`viewU32`） | 模板目录项（`[templateSourceStrIdx, variantKeyStrIdx, variantOfTemplateId, nodeCount, firstNodeIndex, slotCount, firstSlotIndex, flags]`） |
+| `0x0004` | `SEC_NODES` | **32**（8×u32，`viewU32`） | 模板内逻辑节点骨架扁平表（字段见 02 §8.4） |
+| `0x0005` | `SEC_SLOTS` | **32**（8×u32，`viewU32`） | 槽位描述记录（`slotKind` 1..7、`slotFlags` bit0 `INTRINSIC_WIDTH_ISOLATION` 等见 02 §8.4） |
+| `0x0006` | `SEC_DRAW_PLAN` | **16**（4×u32，`viewU32`） | 按 `localOrder` 离线排好序的原语发射计划项 |
+| `0x0007` | `SEC_STATE_PATCH_DIR` | **16**（4×u32，`viewU32`） | `statePatch` 目录：`[entryByteOffsetInPatchOps, entryCount, dirtyClassMask, flagsAndTransitionSpec]` |
+| `0x0008` | `SEC_STATE_PATCH_OPS` | **16**（16B 定长 entry，`viewU8`/`viewU32`） | entry 布局：`@0` u32 `slotByteOffsetInPool`、`@4` u32 `valueType`（**1..6**，对应 `PATCH_VALUE_TYPES`：1=F32、2=U32、3=I32、4=U16、5=U8、6=I16）、`@8` **8B 内联值**（`@12` 保留 0）。值内联在 entry 内，`0x0009 SEC_STATE_PATCH_VALUES` v1 预留不产出 |
+| `0x000F` | `SEC_STYLE_POOL_F32` | **4**（`viewF32`） | 模板默认 f32 初值池（实例化按模板区间 `TypedArray.set` 拷入实例块） |
+| `0x0010` | `SEC_STYLE_POOL_U32` | **4**（`viewU32`） | 模板默认 u32 初值池 |
+
+> 注：`0x000A`–`0x000E`（变量扇出索引、属性映射、媒体变体表）与 `0x0011`–`0x0013`（LK2 预编码模板段）在 02 §8.4 中的既有编号与定义不变；上表列出的是本次 M27/M37 契约明确冻结对齐的核心区段子集。
+
+2. **补充默认样式池区段（契约统一补充，stride 与视图固定）**：
+
+| `sectionType` | 常量名 | `elementStride` 与视图 | 用途 |
+|---|---|---|---|
+| `0x0014` | `SEC_STYLE_POOL_U16` | **2**（`viewU16`） | u16 类型默认初值池（供 `targetTypeEnum=4` / `valueType=4(U16)` 槽位寻址） |
+| `0x0015` | `SEC_STYLE_POOL_U8` | **1**（`viewU8`） | u8 类型默认初值池（供 `targetTypeEnum=5` / `valueType=5(U8)` 槽位寻址） |
+
+3. **loader 扩展区段（`0x0020`–`0x0022`，全部定长 u32 记录，1:1 同序对齐）**：
+
+| `sectionType` | 常量名 | stride / 字段布局 | 对齐与字段语义约束 |
+|---|---|---|---|
+| `0x0020` | `SEC_TEMPLATE_EXT` | **48B = 12×u32**：`[templateKeyU32, templateId, statePatchStart, statePatchCount, f32ByteOffset, f32ByteLength, u32ByteOffset, u32ByteLength, u16ByteOffset, u16ByteLength, u8ByteOffset, u8ByteLength]` | 与 `SEC_TEMPLATES` **1:1 同序**（条数相等、同下标对应同一模板）。8 个 `ByteOffset`/`ByteLength` 全部**相对各自对应的 `SEC_STYLE_POOL_*`（F32 / U32 / U16 / U8）区段字节起点**（不是文件绝对偏移，也不是跨池拼接偏移）；读取前须校验 `[offset, offset+length)` 不超出对应池的 `byteLength` 且按视图元素宽度对齐。`templateKeyU32` 为模板键 u32 标识；`templateId` 字段具体语义以 loader `load-template.mjs` 源码注释为准（M27 `format.mjs`/`load-template.mjs` 中作为 u32 模板标识原样读入 `templatesMeta` 并随模板描述透出；M37 编译器在未显式指定数值 `raw.templateId` 时默认填 `templateSourceStrIdx`）；`statePatchStart` 是 **`SEC_STATE_PATCH_DIR` 的目录项记录下标起点（不是字节偏移）**、`statePatchCount` 是该模板连续占用的 `SEC_STATE_PATCH_DIR` 目录项条数（满足 `statePatchStart + statePatchCount ≤ SEC_STATE_PATCH_DIR.elementCount`；每个目录项第 0 字段才是指向 `SEC_STATE_PATCH_OPS` 的字节偏移） |
+| `0x0021` | `SEC_SLOT_META_EXT` | **20B = 5×u32**：`[nameStrIdx, targetTypeEnum, extFlags, minBits, maxBits]` | 与 `SEC_SLOTS` **1:1 同序**。`nameStrIdx` 指向 `SEC_STRINGS` 字符串索引；`targetTypeEnum` 取值 **1=f32、2=u32、4=u16、5=u8**（数值取自 `PATCH_VALUE_TYPES` 的对应子集：`SLOT_TARGET_TYPE = { f32:1, u32:2, u16:4, u8:5 }`；**只取这四项**，不包含 `I32=3`/`I16=6`，因为默认样式池只有 F32/U32/U16/U8 四个 TypedArray 池）；`extFlags` **bit0 = `HAS_MIN`（0x01）、bit1 = `HAS_MAX`（0x02）**（只允许这两个位，其它位非 0 loader 抛错），仅当对应位为 1 时 `minBits`/`maxBits` 才生效；`minBits`/`maxBits` **统一按 IEEE754 小端 f32 位型（`float32ToBits`/`bitsToFloat`）编码与解码**（与 `targetTypeEnum` 无关，即使 `targetTypeEnum` 是 u8/u16，min/max 也是以 f32 浮点数值形式给出的槽位数值上下限，整数范围由使用方/编译器保证落在目标类型可表示范围内）；对应标志位为 0 时 `min`/`max` 返回 `null`、对应 `*Bits` 字段编译器写 0 且 loader 忽略；解码结果若是 `NaN` 抛错，两者同时非 null 时要求 `min <= max` |
+| `0x0022` | `SEC_STATE_META_EXT` | **8B = 2×u32**：`[stateId, reserved]` | 与 `SEC_STATE_PATCH_DIR` **1:1 同序**；`stateId` 为该状态补丁项的稳定状态标识，`reserved` **必须写 0**（读取方校验保留位或忽略但编译器固定产 0） |
+
+4. **loader 校验与宽容边界（契约硬规则）**：
+   - **对不认识的扩展/未来区段宽容忽略**：遇到不在已识别清单内的 `sectionType`，loader 跳过该区段继续加载其余已知区段（向前兼容），不得仅因未知 `sectionType` 拒载整包。
+   - **对识别的区段严格校验**：凡属于已识别区段（上述冻结区段、`0x0014`/`0x0015` 补充池、`0x0020`–`0x0022` 扩展段，以及 02 §8.4 已启用段），必须严格校验：① 目录项 `byteOffset`/`byteLength` 与 `headerSize`、容器总 `byteLength` 不越界且 4 字节对齐（字符串池 `byteLength` 允许 2 倍数按 `viewU8` 处理）；② `elementStride` 等于规定值（`SEC_STRINGS` 为 0），`byteLength` 与 `elementStride`/`elementCount` 自洽；③ 声明 1:1 同序的表（`SEC_TEMPLATE_EXT`↔`SEC_TEMPLATES`、`SEC_SLOT_META_EXT`↔`SEC_SLOTS`、`SEC_STATE_META_EXT`↔`SEC_STATE_PATCH_DIR`）`elementCount` 必须相等；④ 扩展记录内引用的池字节区间、字符串池索引（`< stringCount`）、statePatch 区间不越界；⑤ 头部 `schemaHash`/`engineHash` 由上层 loader 显式与运行时预期常量比对（注意 M14 `openContainer` 只把哈希读出到 `IrContainer` 属性，**不自动比对**，见 02 §8.4），不匹配时按回退策略拒用 IR 包而不是带病解释。
+
+### 9.3 当前 wx 工程边界：尚未接入 `build-wx` 链路与分包 fail 级体积门
+
+> **核心事实（截至 2026-12-24，必须原样传达，严禁写成已接入）**：当前 `audit` 独立引擎代码（`src/ir/`、`src/runtime/` 以及开发中的 M27 loader / M37 编译器 / M35 `mountIR`）**尚未接入 `build-wx` 打包链路与分包 fail 级体积门**。
+
+- **现有 wx 打包工具在 typora 仓、只面向 typora 运行时【代码实证】**：
+  - `tools/build-wx.mjs`（typora 仓）打包的是 typora 自己的 Web 适配产物（`--out` 指向 typora 构建的 `site/typora/<game>`），用 esbuild 把 typora 入口/`wx-entry.js`/`startWxGame`、compat/runtime 包与 `layout_kernel.wasm(.br)`、three、游戏原脚本静态内联成 `runGame(scope)` 等（`build-wx.mjs:156,158,208,230,284,425`）。它的输入与启动链路**完全是 typora 运行时**，不认识 `audit` 的 AIR1 容器、`src/ir/` 或 `src/runtime/`，也不会替 `audit` 生成 IR 挂载入口。
+  - `tools/build-collection.mjs` 同样面向 typora 合集（`shared/typora.js`、`games/<id>/` 分包 `require("../../shared/typora.js")`），且其包体检查存在 §2.2 已审计的两大缺陷：`mainBytes`（`:638`）漏算主包根配置和 `shared/` 其它文件，超 4MB/30MB 时（`:648-649`）**只 `console.warn`、退出码仍为 0**。
+  - `tools/wx-smoke.mjs` 是 typora wx 产物的浏览器 mock 冒烟门（且 mock 只有 WebGL2、有原生 `TextEncoder`/`Image`，见 §8.2），同样**不是 `audit` IR 的 wx 门**。
+- **audit 仓当前工具目录实况【代码实证】**：`audit/tools/` 下当前只有 `m0/`、`m0b/`、`m1/` 三个目录；`audit/package.json` 的 `scripts` 只有 `"test": "node --test"` 与 `"m0:template-scan": "node tools/m0/analyze.mjs"`（零 dependencies/devDependencies）。仓内**没有** `audit` 自己的 wx 构建脚本、`wx-entry`、AIR1 分包打包器、fail 级包体检查器或 wx 冒烟脚本。因此任何文档、汇报或看板都不得出现「audit 已打 wx 包」「audit wx-smoke 已通过」「audit 主包体积已达标」之类表述。
+
+### 9.4 后续接 wx 的独立任务要求（准入条件与硬门）
+
+把 `audit` 独立 IR 引擎接入微信小游戏必须作为**后续独立工程任务**立项执行（属于 [06-QUALITY-GATES-AND-MILESTONES.md](06-QUALITY-GATES-AND-MILESTONES.md) M3 的前置建设，需 M27 loader、M37 编译器与 M35 `mountIR` 等基础先合并可用），不能顺手改一下 typora 的 `build-wx.mjs` 参数就宣称接通。该独立任务的最低交付与硬门要求：
+
+1. **audit 自有 wx 构建与打包链路**（代码放 `audit/tools/` 或 `audit/src/platform/wx/`，不改 `typora-wt-audit` 与 `games/*` 源码）：
+   - 静态内联游戏启动代码（遵守 JSVM 禁 `eval`/`new Function`、包内 `.js` 不可 FS 读取的约束，见 §3.1），用 esbuild 编译到 `es2018`（消除 `?.`/`??` 触发开发者工具 ES5/SWC 校验报错，见 §2.3）。
+   - AIR1 二进制以 `.bin`（或非 `.js` 且真机验证 `wx.getFileSystemManager().readFileSync` 可读）扩展名原样入各游戏**分包**（不 `.gz`、不在热路径 `inflate`/`JSON.parse`，见 §3.4）；主包只放共享 IR runtime 启动器、必要的共享 wasm（若仍依赖 `layout_kernel.wasm.br`，走 `WXWebAssembly.instantiate` 包路径字符串，路径**绝不带 `?v=` 查询串**、无前导 `./`/`/`，见 §4）与分包引导代码。
+   - 复用或重写 wx 平台 shim 时落实 §5.2 构造名补丁、§6.3 所有 `wx.createImage` 入口统一过 `resolveLocalImageSrc`（修 `platform/wx.js:242` 旁路）、禁 WebP、SVG 走 `;base64,`、§7 离线 advance/行高表与 `wx.loadFont` 真加载器、`bootToken` 代次守卫与 GL 资源账本（§3.3）。
+2. **分包体积检查必须是 fail 级、绝不能是 warn**（实现独立于 typora `build-collection.mjs` 的 audit 自有检查器，规则即 §2.1–§2.2 的强制落地）：
+   - 直接扫描最终构建产物目录的全部文件（解析产物 `game.json` 的 `subpackages` 与各 `root`/`independent`），按「不在任何分包 `root` 下的全部文件」精确计算主包真实字节（修掉 `:638` 只加 4 个文件 + `lobby/` 的漏算），同时计算每个分包与总和字节并输出 Top-20 最大文件清单。
+   - **硬 fail（超限立即 `process.exitCode = 1`、非零退出，先完整打印报告再退出，绝不 `process.exit` 提前丢报告）**：主包 **>4MiB**（自检警戒线 ≤3.8MiB 同步告警/提示余量）、主包+分包总和 **>30MiB**、独立分包 **>4MiB**；普通分包官方虽不限大小，但 **audit 自加严工程预算单普通分包 >4MiB 默认也 fail**（确需豁免必须事先由 Chief/用户在 [DECISIONS.md](DECISIONS.md) 记录 ADR 理由，不允许运行时 CLI 参数随手绕过）。开发者工具「预览时主包/分包上限调为 8M」必须保持不勾（§2.2）。
+   - 构建脚本与体积检查器纳入 `audit` 自己的 `package.json` 脚本与 CI/验收命令，退出码非 0 即判任务失败；不允许「构建成功退出码 0 + 日志里一行 warn」交付。
+3. **证据分层验收（对齐 §8.2、§8.3 与 [06-QUALITY-GATES-AND-MILESTONES.md](06-QUALITY-GATES-AND-MILESTONES.md) §8 M3 行）**：
+   - 先做纯 Node 容器 round-trip（编译器 M37 产物 → loader M27 读取）与纯数据环境缺 `TextEncoder`/`TextDecoder` 模拟测试（临时屏蔽全局后跑 `src/ir/` 与 loader），再做 audit 自有 L1 浏览器 mock 冒烟（明确只标 `[证据层级: L1-mock]`），随后进 L3 微信开发者工具模拟器验分包加载、`WXWebAssembly`、`wx.loadFont`、纹理与强制 WebGL1 CPU 展开，最后交 **L4 用户真机亲验**。每一层只写该层已发生的结论，未验层一律标【未证实待验】。
+
+---
+
+## 10. 快速查阅：平台红线一句话清单
 
 - **包体**：主包 ≤4MB、总包 ≤30MB、独立分包 ≤4MB 是官方硬限，必须 fail 退出码；普通分包官方虽不限大小，audit 自设 ≤4MiB 严格预算门；主包字节按「排除分包目录后的全部文件」算，不学 `build-collection.mjs:638` 漏算根文件、不学 `:648-649` 只 `warn`。主包 ~1.17MB（1,169,575 B）是特定历史压缩基线，现测值每次重算。
 - **代码执行**：JSVM 禁 `eval`/`new Function`，包内 `.js` FS 读 `permission denied`——一切代码构建期静态内联，IR 解析不拼 JS 函数。
+- **AIR1 纯数据与 wx 工程边界（2026-12-24）**：`src/ir/` 已实测无 `TextEncoder`/`TextDecoder`/`eval`/`new Function` 依赖（UTF-16 码元池 + TypedArray 零拷贝）；编译器（M37 开发中）与 loader（M27 接续中）区段契约已统一（冻结区段 + 补充池 `0x0014`/`0x0015` + 扩展 `0x0020`–`0x0022`），但实现尚未合并联调；**`audit` 独立引擎尚未接入 `build-wx` 链路与分包 fail 级体积门**（typo 的 `build-wx.mjs` 只面向 typora 运行时），后续接 wx 须立独立任务，体积门超限必须 `exitCode=1` fail 而非 `warn`（详见 §9）。
 - **分包生命周期**：分包 JS 与 CommonJS 模块缓存**常驻不可卸载**；切换游戏靠 `bootToken` 阻断全部旧回调 + 完整释放本代 GL/音频/缓冲资源，共享 three 模块全局状态要复位。
 - **wasm**：只走 `WXWebAssembly.instantiate("包内路径.wasm" 或 ".wasm.br", imports)`，基础库 ≥2.13（`.br` ≥2.14）；禁字节 instantiate、禁远程 http wasm、禁路径带 `?` 查询串；不用 `Global` 导出与非基线 SIMD。
 - **GL 版本**：`getContext('webgl2')` 官方最低基础库 **2.24.0**；Android 微信 8.0.24+、iOS 15+ 高性能（或高性能+ iOS 14+）才有 WebGL2；构造名补丁须同时让 `constructor.name` 与 `instanceof` 为真；iOS WebGL2 官方已知实例化不稳定须限批 + 备降级。
