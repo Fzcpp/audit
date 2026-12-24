@@ -1,0 +1,1431 @@
+// Attribute/dataset write guards for the DOM bridge (pure JS, no host/Node imports).
+//
+// Why typora tree.js at c8b2f04 is wrong (05-DOM-BRIDGE §6.3–§6.4):
+// - setAttribute (tree.js:4728-4747) never checks same value, stores raw non-string
+//   values (dataset.x = 5 leaves attrs['data-x'] as number 5), and unconditionally calls
+//   markDirty('style') + markDirty('layout') on every non-data-* attribute (even aria-*
+//   and title). removeAttribute (tree.js:4755-4776) marks layout dirty even when the
+//   attribute was absent and also misses remove notifications for unreferenced data-*.
+// - dataset Proxy (tree.js:4307-4328) has NO deleteProperty trap and is recreated on
+//   every access: `delete el.dataset.dragged` only deletes a key on the empty `{}` proxy
+//   target, leaving attrs['data-dragged'] = '1' forever and breaking clash-royale's
+//   drag-then-click guard (games/clash-royale/src/main.ts:518,575-576).
+// - LAYOUT_CLASSES (tree.js:2295-2314) regex-extracts every `.foo` token from any
+//   selector containing a layout property (including ancestor classes), so toggling
+//   a paint-only class elsewhere falsely marks layout.
+// This bridge compares normalized values (plus boolean-attr presence), writes strings,
+// never calls node.markDirty (routes effects through ctx hooks or dirty lists), and
+// classifies layout impact from an explicit resolved CSS property dependency table
+// (layoutProps set / exact prop mapping / candidate rule matching), never LAYOUT_CLASSES.
+
+export const DEFAULT_LAYOUT_PROPS = Object.freeze(new Set([
+  'width', 'height', 'minWidth', 'maxWidth', 'minHeight', 'maxHeight',
+  'padding', 'paddingTop', 'paddingRight', 'paddingBottom', 'paddingLeft',
+  'margin', 'marginTop', 'marginRight', 'marginBottom', 'marginLeft',
+  'borderWidth', 'borderTopWidth', 'borderRightWidth', 'borderBottomWidth', 'borderLeftWidth',
+  'borderSpacing', 'borderCollapse', 'boxSizing', 'aspectRatio',
+  'display', 'position', 'top', 'right', 'bottom', 'left', 'inset',
+  'topInset', 'insetInline', 'insetBlock', 'insetInlineStart', 'insetInlineEnd', 'insetBlockStart', 'insetBlockEnd',
+  'float', 'clear', 'overflow', 'overflowX', 'overflowY', 'visibility',
+  'zIndex', 'order', 'boxFlex',
+  'flex', 'flexGrow', 'flexShrink', 'flexBasis', 'flexDirection', 'flexWrap', 'flexFlow',
+  'alignItems', 'alignSelf', 'alignContent', 'justifyContent', 'justifyItems', 'justifySelf',
+  'gap', 'rowGap', 'columnGap', 'placeItems', 'placeContent', 'placeSelf',
+  'grid', 'gridTemplate', 'gridTemplateColumns', 'gridTemplateRows', 'gridTemplateAreas',
+  'gridAutoColumns', 'gridAutoRows', 'gridAutoFlow',
+  'gridColumn', 'gridColumnStart', 'gridColumnEnd', 'gridRow', 'gridRowStart', 'gridRowEnd', 'gridArea',
+  'columns', 'columnCount', 'columnWidth', 'columnSpan', 'breakInside', 'breakBefore', 'breakAfter',
+  'font', 'fontSize', 'fontFamily', 'fontWeight', 'fontStyle', 'fontStretch',
+  'fontVariant', 'fontVariantNumeric', 'fontFeatureSettings', 'fontKerning',
+  'lineHeight', 'letterSpacing', 'wordSpacing',
+  'textAlign', 'textIndent', 'textTransform', 'textWrap', 'textWrapMode', 'whiteSpace',
+  'verticalAlign', 'direction', 'writingMode', 'tabSize',
+  'wordBreak', 'overflowWrap', 'wordWrap', 'hyphens', 'lineClamp', 'webkitLineClamp', 'WebkitLineClamp',
+  'maxLines', 'containerType', 'containerName',
+]));
+
+export const DEFAULT_INHERITED_PROPS = Object.freeze(new Set([
+  'color', 'font', 'fontFamily', 'fontSize', 'fontWeight', 'fontStyle',
+  'fontStretch', 'fontVariant', 'fontVariantNumeric', 'fontFeatureSettings', 'fontKerning',
+  'lineHeight', 'letterSpacing', 'wordSpacing', 'textAlign', 'textTransform',
+  'textIndent', 'whiteSpace', 'direction', 'visibility', 'cursor', 'pointerEvents',
+  'listStyle', 'listStyleType', 'borderCollapse', 'borderSpacing', 'tabSize',
+  'hyphens', 'textWrap', 'webkitTextFillColor', 'WebkitTextFillColor',
+]));
+
+export const DEFAULT_ATTRIBUTE_CSS_DEPENDENCIES = Object.freeze({
+  class: Object.freeze({ kind: 'class', props: Object.freeze([]), layoutProps: Object.freeze([]) }),
+  id: Object.freeze({ kind: 'selector', props: Object.freeze([]), layoutProps: Object.freeze([]) }),
+  style: Object.freeze({ kind: 'style', props: Object.freeze(['*']), layoutProps: Object.freeze(['*']) }),
+  hidden: Object.freeze({ kind: 'display', props: Object.freeze(['display']), layoutProps: Object.freeze(['display']) }),
+  inert: Object.freeze({ kind: 'interaction', props: Object.freeze([]), layoutProps: Object.freeze([]) }),
+  disabled: Object.freeze({ kind: 'state', props: Object.freeze([]), layoutProps: Object.freeze([]) }),
+  checked: Object.freeze({ kind: 'state', props: Object.freeze([]), layoutProps: Object.freeze([]) }),
+  selected: Object.freeze({ kind: 'state', props: Object.freeze([]), layoutProps: Object.freeze([]) }),
+  readonly: Object.freeze({ kind: 'state', props: Object.freeze([]), layoutProps: Object.freeze([]) }),
+  required: Object.freeze({ kind: 'state', props: Object.freeze([]), layoutProps: Object.freeze([]) }),
+  src: Object.freeze({ kind: 'intrinsic', props: Object.freeze(['width', 'height']), layoutProps: Object.freeze(['width', 'height']) }),
+  width: Object.freeze({ kind: 'intrinsic', props: Object.freeze(['width']), layoutProps: Object.freeze(['width']) }),
+  height: Object.freeze({ kind: 'intrinsic', props: Object.freeze(['height']), layoutProps: Object.freeze(['height']) }),
+  colspan: Object.freeze({ kind: 'intrinsic', props: Object.freeze(['columnSpan']), layoutProps: Object.freeze(['columnSpan']) }),
+  rowspan: Object.freeze({ kind: 'intrinsic', props: Object.freeze(['rowSpan']), layoutProps: Object.freeze(['rowSpan']) }),
+  type: Object.freeze({ kind: 'selector', props: Object.freeze([]), layoutProps: Object.freeze([]) }),
+  value: Object.freeze({ kind: 'intrinsic', props: Object.freeze([]), layoutProps: Object.freeze([]) }),
+  placeholder: Object.freeze({ kind: 'intrinsic', props: Object.freeze([]), layoutProps: Object.freeze([]) }),
+  alt: Object.freeze({ kind: 'intrinsic', props: Object.freeze([]), layoutProps: Object.freeze([]) }),
+  title: Object.freeze({ kind: 'non-style', props: Object.freeze([]), layoutProps: Object.freeze([]) }),
+  tabindex: Object.freeze({ kind: 'non-style', props: Object.freeze([]), layoutProps: Object.freeze([]) }),
+  role: Object.freeze({ kind: 'selector', props: Object.freeze([]), layoutProps: Object.freeze([]) }),
+  contenteditable: Object.freeze({ kind: 'interaction', props: Object.freeze([]), layoutProps: Object.freeze([]) }),
+  draggable: Object.freeze({ kind: 'interaction', props: Object.freeze([]), layoutProps: Object.freeze([]) }),
+});
+
+const BOOLEAN_ATTRIBUTES = new Set([
+  'allowfullscreen', 'async', 'autofocus', 'autoplay', 'checked', 'controls', 'default',
+  'defer', 'disabled', 'formnovalidate', 'hidden', 'inert', 'ismap', 'itemscope', 'loop',
+  'multiple', 'muted', 'nomodule', 'novalidate', 'open', 'playsinline', 'readonly',
+  'required', 'reversed', 'selected',
+]);
+
+const PSEUDO_STATE_CLASSES = new Set(['hover', 'pressed']);
+
+const VALID_PROP_RE = /^-?[a-zA-Z][a-zA-Z0-9-]*$/;
+
+export function kebabToCamel(name) {
+  const s = String(name);
+  if (s.startsWith('--')) return s;
+  let out = '';
+  let upper = false;
+  for (let i = 0; i < s.length; i += 1) {
+    const ch = s[i];
+    if (ch === '-') {
+      if (i + 1 < s.length) {
+        const next = s[i + 1];
+        const code = next.charCodeAt(0);
+        if (code >= 97 && code <= 122) {
+          out += next.toUpperCase();
+          i += 1;
+          upper = true;
+          continue;
+        }
+      }
+      out += '-';
+      upper = false;
+      continue;
+    }
+    out += upper ? ch : ch;
+    upper = false;
+  }
+  return out;
+}
+
+export function camelToKebab(name) {
+  const s = String(name);
+  if (s.startsWith('--')) return s;
+  return s.replace(/[A-Z]/g, (ch) => '-' + ch.toLowerCase());
+}
+
+export function stylePropKey(name) {
+  const s = String(name);
+  return s.startsWith('--') ? s : kebabToCamel(s);
+}
+
+export function normalizeAttrName(node, name) {
+  const s = String(name);
+  const tag = node && typeof node.tagName === 'string' ? node.tagName.toLowerCase() : '';
+  const isSvg = tag === 'svg' || !!(node && node._namespace === 'http://www.w3.org/2000/svg') || !!(node && node.namespaceURI === 'http://www.w3.org/2000/svg');
+  return isSvg ? s : s.toLowerCase();
+}
+
+function isHtmlDocumentNode(node) {
+  if (!node) return true;
+  const tag = typeof node.tagName === 'string' ? node.tagName.toLowerCase() : '';
+  if (tag === 'svg') return false;
+  if (node.namespaceURI && node.namespaceURI !== 'http://www.w3.org/1999/xhtml') return false;
+  if (node._namespace === 'http://www.w3.org/2000/svg') return false;
+  return true;
+}
+
+export function attrKeyFor(node, name) {
+  return isHtmlDocumentNode(node) ? String(name).toLowerCase() : String(name);
+}
+
+function getAttrs(node) {
+  if (!node) return null;
+  if (!node.attrs || typeof node.attrs !== 'object') {
+    node.attrs = {};
+  }
+  return node.attrs;
+}
+
+export function hasOwnAttr(node, key) {
+  if (!node || !node.attrs) return false;
+  return Object.prototype.hasOwnProperty.call(node.attrs, key);
+}
+
+function readAttrRaw(node, key) {
+  if (key === 'id') {
+    if (node && node._id !== undefined && node._id !== null && node._id !== '') return String(node._id);
+  }
+  if (!hasOwnAttr(node, key)) return undefined;
+  return node.attrs[key];
+}
+
+function currentClassSet(node) {
+  if (node && node._classes instanceof Set) return new Set(node._classes);
+  if (node && node._classes && typeof node._classes[Symbol.iterator] === 'function') {
+    return new Set(Array.from(node._classes, (x) => String(x)));
+  }
+  if (node && typeof node.className === 'string' && node.className !== '') {
+    return new Set(node.className.split(/\s+/).filter(Boolean));
+  }
+  return new Set();
+}
+
+export function parseClassTokens(value) {
+  const s = String(value == null ? '' : value).trim();
+  if (!s) return [];
+  const tokens = s.split(/\s+/).filter(Boolean);
+  return Array.from(new Set(tokens));
+}
+
+function setsEqual(a, b) {
+  if (a.size !== b.size) return false;
+  for (const v of a) if (!b.has(v)) return false;
+  return true;
+}
+
+function arraysEqual(a, b) {
+  if (a === b) return true;
+  if (!Array.isArray(a) || !Array.isArray(b) || a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i += 1) if (a[i] !== b[i]) return false;
+  return true;
+}
+
+function normalizeEpoch(value) {
+  return value === undefined ? null : value;
+}
+
+function isLayoutPropKey(propKey, ctx) {
+  const custom = ctx && ctx.layoutProps;
+  if (custom instanceof Set) return custom.has(propKey) || custom.has(camelToKebab(propKey));
+  if (Array.isArray(custom)) return custom.includes(propKey) || custom.includes(camelToKebab(propKey));
+  return DEFAULT_LAYOUT_PROPS.has(propKey);
+}
+
+function classifyProp(prop, ctx) {
+  const propKey = stylePropKey(String(prop));
+  const layoutProps = ctx && ctx.layoutProps instanceof Set ? ctx.layoutProps : null;
+  if (propKey.startsWith('--')) {
+    const inheritedSet = ctx && ctx.inheritedProps instanceof Set ? ctx.inheritedProps : DEFAULT_INHERITED_PROPS;
+    let consumerLayout = false;
+    if (ctx && typeof ctx.cssVarConsumerLayout === 'function') {
+      consumerLayout = !!ctx.cssVarConsumerLayout(propKey, undefined);
+    } else if (layoutProps) {
+      consumerLayout = true;
+    } else {
+      consumerLayout = true;
+    }
+    return {
+      prop: propKey,
+      dirty: consumerLayout ? 'layout' : 'style',
+      layout: consumerLayout,
+      inherited: true,
+      customVar: true,
+      cssPropKey: propKey,
+    };
+  }
+  const layout = isLayoutPropKey(propKey, ctx);
+  const inheritedSet = ctx && ctx.inheritedProps instanceof Set ? ctx.inheritedProps : DEFAULT_INHERITED_PROPS;
+  const inherited = inheritedSet.has(propKey);
+  return {
+    prop: propKey,
+    dirty: layout ? 'layout' : (inherited ? 'style' : 'paint'),
+    layout,
+    inherited,
+    customVar: false,
+    cssPropKey: propKey,
+  };
+}
+
+function mergeClassifications(list, ctx) {
+  let layout = false;
+  let paint = false;
+  let style = false;
+  let inherited = false;
+  let hasVar = false;
+  const props = [];
+  const layoutPropNames = [];
+  for (const item of list) {
+    const c = typeof item === 'string' ? classifyProp(item, ctx) : item;
+    props.push(c.prop);
+    if (c.layout) {
+      layout = true;
+      layoutPropNames.push(c.prop);
+    } else if (c.dirty === 'paint') {
+      paint = true;
+    } else {
+      style = true;
+    }
+    if (c.inherited || c.customVar) inherited = true;
+    if (c.customVar) hasVar = true;
+  }
+  const dirty = layout ? 'layout' : (paint ? 'paint' : (style ? 'style' : 'none'));
+  return { dirty, layout, paint, style, inherited, hasVar, props, layoutProps: layoutPropNames };
+}
+
+function normalizeAttrDep(raw, ctx) {
+  if (!raw) return null;
+  if (typeof raw === 'string') {
+    return mergeClassifications([raw], ctx);
+  }
+  if (Array.isArray(raw)) {
+    return mergeClassifications(raw, ctx);
+  }
+  if (typeof raw === 'object') {
+    if (raw.props || raw.layoutProps || raw.dirty) {
+      const props = Array.isArray(raw.props) ? raw.props.slice() : [];
+      const explicitLayout = Array.isArray(raw.layoutProps) ? raw.layoutProps : [];
+      for (const p of explicitLayout) if (!props.includes(p)) props.push(p);
+      const merged = mergeClassifications(props.length ? props : (raw.dirty ? [raw.dirty === 'layout' ? 'width' : 'color'] : []), ctx);
+      if (Array.isArray(raw.layoutProps) && raw.layoutProps.length === 0 && raw.dirty !== 'layout' && merged.layout && props.length === 0) {
+        merged.dirty = 'style';
+        merged.layout = false;
+      }
+      if (explicitLayout.length > 0) {
+        for (const p of explicitLayout) {
+          const pk = stylePropKey(p);
+          if (isLayoutPropKey(pk, ctx) && !merged.layoutProps.includes(pk)) {
+            merged.layoutProps.push(pk);
+          }
+        }
+        if (merged.layoutProps.length > 0) {
+          merged.layout = true;
+          merged.dirty = 'layout';
+        }
+      }
+      return merged;
+    }
+  }
+  return null;
+}
+
+function lookupAttrDependency(key, ctx, node) {
+  const depSource = ctx && (ctx.attrDependencies || ctx.attributeDependencies);
+  if (depSource && typeof depSource.get === 'function' && depSource.has(key)) {
+    const custom = normalizeAttrDep(depSource.get(key), ctx);
+    if (custom) return custom;
+  } else if (depSource && typeof depSource === 'object' && Object.prototype.hasOwnProperty.call(depSource, key)) {
+    const custom = normalizeAttrDep(depSource[key], ctx);
+    if (custom) return custom;
+  }
+  const builtin = DEFAULT_ATTRIBUTE_CSS_DEPENDENCIES[key];
+  if (builtin && builtin.props.length === 0 && builtin.kind !== 'style') {
+    return { dirty: 'none', layout: false, paint: false, style: false, inherited: false, hasVar: false, props: [], layoutProps: [], kind: builtin.kind, needsMatch: key !== 'title' && key !== 'tabindex' };
+  }
+  if (builtin) {
+    const base = normalizeAttrDep(builtin.props, ctx);
+    return { ...base, kind: builtin.kind };
+  }
+  if (key.startsWith('aria-')) {
+    return { dirty: 'none', layout: false, paint: false, style: false, inherited: false, hasVar: false, props: [], layoutProps: [], kind: 'aria', needsMatch: true };
+  }
+  if (key.startsWith('data-')) {
+    return { dirty: 'none', layout: false, paint: false, style: false, inherited: false, hasVar: false, props: [], layoutProps: [], kind: 'data', needsMatch: true };
+  }
+  return { dirty: 'paint', layout: false, paint: true, style: false, inherited: false, hasVar: false, props: [], layoutProps: [], kind: 'unknown', needsMatch: true };
+}
+
+function candidateRulesFor(ctx, key, kind) {
+  const lookup = ctx && (ctx.candidateRules || ctx.candidateRulesByAttr);
+  if (!lookup) return null;
+  if (typeof lookup === 'function') {
+    return lookup(key, kind) || [];
+  }
+  if (lookup instanceof Map) {
+    return lookup.get(key) || [];
+  }
+  if (typeof lookup === 'object') {
+    return lookup[key] || [];
+  }
+  return [];
+}
+
+function ruleAffectsLayout(rule, ctx) {
+  if (!rule || typeof rule !== 'object') return true;
+  if (rule.layout === true || rule.ruleLayoutMask === true) return true;
+  if (rule.layout === false && !rule.style) return false;
+  const styleObj = rule.style || rule.styles || null;
+  if (!styleObj) return true;
+  for (const prop of Object.keys(styleObj)) {
+    const c = classifyProp(prop, ctx);
+    if (c.layout) return true;
+  }
+  return false;
+}
+
+function matchesSelectorDirect(node, selector, ctx, changedKeys) {
+  if (ctx && typeof ctx.matches === 'function') {
+    try { return !!ctx.matches(node, selector, changedKeys); } catch { return true; }
+  }
+  if (node && typeof node.matches === 'function') {
+    try { return !!node.matches.call(node, selector); } catch { return true; }
+  }
+  return conservativeSelectorMatch(node, selector, changedKeys);
+}
+
+function withTemporaryNodeState(node, override, fn) {
+  if (!override) return fn();
+  const savedClasses = node._classes;
+  const savedAttrs = node.attrs;
+  const savedId = node._id;
+  try {
+    if (override.classes) node._classes = new Set(override.classes);
+    if (override.attrs) node.attrs = override.attrs;
+    if (override.id !== undefined) node._id = override.id;
+    return fn();
+  } finally {
+    node._classes = savedClasses;
+    node.attrs = savedAttrs;
+    node._id = savedId;
+  }
+}
+
+function ruleMatchesWithSnapshot(node, rule, ctx, changedKeys, snapshot) {
+  if (!rule || typeof rule !== 'object') return true;
+  if (!rule.selector) return true;
+  const selector = String(rule.selector);
+  return withTemporaryNodeState(node, snapshot, () => matchesSelectorDirect(node, selector, ctx, changedKeys));
+}
+
+function ruleMatches(node, rule, ctx, changedKeys) {
+  return ruleMatchesWithSnapshot(node, rule, ctx, changedKeys, null);
+}
+
+function conservativeSelectorMatch(node, selector, changedKeys) {
+  const changedSet = new Set((changedKeys || []).map((k) => String(k)));
+  const parts = selector.split(/[\s>]+/).filter(Boolean);
+  const subject = parts.length ? parts[parts.length - 1] : selector;
+  const subjectClasses = [];
+  const subjectIdMatch = subject.match(/#([A-Za-z0-9_-]+)/);
+  const re = /\.([A-Za-z0-9_-]+)/g;
+  let m = re.exec(subject);
+  while (m) {
+    subjectClasses.push(m[1]);
+    m = re.exec(subject);
+  }
+  const curClasses = currentClassSet(node);
+  const changedClassNames = new Set();
+  for (const k of changedSet) {
+    if (k.startsWith('.')) changedClassNames.add(k.slice(1));
+    else if (!k.startsWith('@') && !k.startsWith('[')) changedClassNames.add(k);
+  }
+  const subjectTouchesChangedClass = subjectClasses.some((c) => changedSet.has('.' + c) || changedSet.has(c) || changedClassNames.has(c));
+  if (!subjectTouchesChangedClass) {
+    return true;
+  }
+  if (subjectIdMatch && node && (node._id || node.id) !== subjectIdMatch[1] && !changedSet.has('#' + subjectIdMatch[1]) && !changedSet.has('id')) {
+    return false;
+  }
+  for (const cls of subjectClasses) {
+    if (!changedClassNames.has(cls) && !changedSet.has('.' + cls) && !curClasses.has(cls) && !PSEUDO_STATE_CLASSES.has(cls)) {
+      if (!changedSet.has('class')) return false;
+    }
+  }
+  return true;
+}
+
+function resolveSelectorAwareImpact(key, baseImpact, kind, node, ctx, changedKeyList, beforeSnapshot) {
+  const rules = candidateRulesFor(ctx, key, kind);
+  const attrReferenced = ctx && (ctx.cssReferencedAttrs instanceof Set ? ctx.cssReferencedAttrs.has(key)
+    : (Array.isArray(ctx && ctx.cssReferencedAttrs) ? ctx.cssReferencedAttrs.includes(key) : false));
+  if (!rules && !attrReferenced) {
+    if (baseImpact.layout && baseImpact.kind !== 'intrinsic' && baseImpact.kind !== 'display' && baseImpact.kind !== 'style') {
+      return { dirty: 'none', layout: false, paint: false, style: false, inherited: false, hasVar: false, props: [], layoutProps: [], kind: baseImpact.kind || kind };
+    }
+    if (kind === 'data' || kind === 'aria') {
+      return { dirty: 'none', layout: false, paint: false, style: false, inherited: false, hasVar: false, props: [], layoutProps: [], kind };
+    }
+    if (baseImpact.needsMatch) {
+      return { dirty: baseImpact.dirty === 'layout' ? 'paint' : baseImpact.dirty, layout: false, paint: baseImpact.dirty === 'paint' || baseImpact.dirty === 'layout', style: false, inherited: false, hasVar: false, props: baseImpact.props, layoutProps: [] };
+    }
+    return { ...baseImpact, kind: baseImpact.kind || kind };
+  }
+
+  if (attrReferenced && (kind === 'data' || kind === 'aria') && rules.length === 0) {
+    return { dirty: 'style', layout: false, paint: false, style: true, inherited: false, hasVar: false, props: [], layoutProps: [], kind };
+  }
+
+  let layout = false;
+  let style = false;
+  let paint = false;
+  const layoutPropNames = new Set();
+
+  for (const rule of rules) {
+    const affectsLayout = ruleAffectsLayout(rule, ctx);
+    const beforeMatch = beforeSnapshot ? matchesBeforeSnapshot(node, rule, beforeSnapshot, changedKeyList, kind) : false;
+    const afterMatch = ruleMatches(node, rule, ctx, changedKeyList);
+    if (beforeMatch || afterMatch) {
+      if (affectsLayout) {
+        layout = true;
+        if (rule.style) {
+          for (const p of Object.keys(rule.style)) {
+            if (classifyProp(p, ctx).layout) layoutPropNames.add(stylePropKey(p));
+          }
+        }
+      } else {
+        style = true;
+      }
+    }
+  }
+
+  if (!layout && !style) {
+    return { dirty: 'none', layout: false, paint: false, style: false, inherited: false, hasVar: false, props: [], layoutProps: [], kind };
+  }
+  const dirty = layout ? 'layout' : (style ? 'style' : (paint ? 'paint' : 'none'));
+  return {
+    dirty,
+    layout,
+    paint,
+    style,
+    inherited: false,
+    hasVar: false,
+    props: baseImpact.props || [],
+    layoutProps: Array.from(layoutPropNames),
+    kind,
+  };
+}
+
+function matchesBeforeSnapshot(node, rule, beforeSnapshot, changedKeyList, kind) {
+  if (!rule || !rule.selector) return false;
+  if (beforeSnapshot && beforeSnapshot.matchedByRule) {
+    const cached = beforeSnapshot.matchedByRule.get(rule);
+    if (typeof cached === 'boolean') return cached;
+  }
+  if (beforeSnapshot && typeof beforeSnapshot.matchesRule === 'function') {
+    try { return !!beforeSnapshot.matchesRule(rule, kind, changedKeyList); } catch { return true; }
+  }
+  if (beforeSnapshot && (beforeSnapshot.classes || beforeSnapshot.attrs)) {
+    return ruleMatchesWithSnapshot(node, rule, beforeSnapshot.ctx || null, changedKeyList, beforeSnapshot);
+  }
+  return ruleMatches(node, rule, {}, changedKeyList);
+}
+
+function conservativeMatchWithState(selector, snapshot, kind, changedKeyList) {
+  const parts = String(selector).split(/[\s>]+/).filter(Boolean);
+  const subject = parts.length ? parts[parts.length - 1] : String(selector);
+  const subjectClasses = [];
+  const re = /\.([A-Za-z0-9_-]+)/g;
+  let m = re.exec(subject);
+  while (m) {
+    subjectClasses.push(m[1]);
+    m = re.exec(subject);
+  }
+  const oldClasses = snapshot.classes || new Set();
+  const oldAttrs = snapshot.attrs || {};
+  const changedClasses = new Set();
+  for (const k of changedKeyList || []) {
+    const s = String(k);
+    if (s.startsWith('.')) changedClasses.add(s.slice(1));
+    else if (!s.startsWith('[') && !s.startsWith('@')) changedClasses.add(s);
+  }
+  const touchesClass = kind === 'class' && subjectClasses.some((c) => changedClasses.has(c));
+  if (!touchesClass) {
+    for (const cls of subjectClasses) {
+      if (!oldClasses.has(cls)) return false;
+    }
+    const idMatch = subject.match(/#([A-Za-z0-9_-]+)/);
+    if (idMatch && snapshot.id !== idMatch[1]) return false;
+    const attrRe = /\[([^\]=~|^*\s]+)(?:[~|^$*]?=("[^"]*"|'[^']*'|[^\]]+))?\]/g;
+    let am = attrRe.exec(subject);
+    while (am) {
+      const attrName = am[1].toLowerCase();
+      if (!(attrName in oldAttrs)) return false;
+      if (am[2]) {
+        const expected = am[2].replace(/^['"]|['"]$/g, '');
+        if (String(oldAttrs[attrName]) !== expected) return false;
+      }
+      am = attrRe.exec(subject);
+    }
+    return true;
+  }
+  for (const cls of subjectClasses) {
+    if (!changedClasses.has(cls) && !oldClasses.has(cls) && !PSEUDO_STATE_CLASSES.has(cls)) return false;
+  }
+  return true;
+}
+
+function snapshotBefore(node, key, kind, ctx) {
+  if (kind !== 'class' && kind !== 'data' && kind !== 'aria' && kind !== 'selector' && kind !== 'state' && kind !== 'interaction') return null;
+  return {
+    classes: currentClassSet(node),
+    attrs: node && node.attrs ? { ...node.attrs } : {},
+    id: node ? (node._id || '') : '',
+    matchedByRule: null,
+    ctx: ctx || null,
+  };
+}
+
+export function classifyCssProperties(props, ctx = {}) {
+  return mergeClassifications(props || [], ctx);
+}
+
+export function classifyAttributeChange(node, name, ctx = {}) {
+  const key = attrKeyFor(node, name);
+  const kind = key === 'class' ? 'class' : (key.startsWith('data-') ? 'data' : (key.startsWith('aria-') ? 'aria' : (DEFAULT_ATTRIBUTE_CSS_DEPENDENCIES[key] ? DEFAULT_ATTRIBUTE_CSS_DEPENDENCIES[key].kind : 'attr')));
+  const base = lookupAttrDependency(key, ctx, node);
+  return resolveSelectorAwareImpact(key, { ...base, kind }, kind, node, ctx, [key, kind === 'class' ? '.class' : `[${key}]`], null);
+}
+
+function mergeDirtyLevel(a, b) {
+  const rank = { none: 0, paint: 1, style: 2, layout: 3 };
+  const ra = rank[a] !== undefined ? rank[a] : 0;
+  const rb = rank[b] !== undefined ? rank[b] : 0;
+  return rb > ra ? b : a;
+}
+
+function styleValuesBag(node, create = true) {
+  if (!node) return null;
+  if (!node.style) {
+    if (!create) return null;
+    node.style = { node, _values: Object.create(null) };
+  }
+  if (node.style._values && typeof node.style._values === 'object') {
+    return node.style._values;
+  }
+  return null;
+}
+
+function syncInlineStyleValues(node, nextValuesObj) {
+  const bag = styleValuesBag(node, true);
+  if (bag) {
+    for (const k of Object.keys(bag)) delete bag[k];
+    for (const k of Object.keys(nextValuesObj)) bag[k] = nextValuesObj[k];
+  } else if (node.style) {
+    for (const k of Object.keys(nextValuesObj)) node.style[k] = nextValuesObj[k];
+  }
+  let bgFlag = false;
+  if (nextValuesObj.backgroundImage !== undefined) bgFlag = String(nextValuesObj.backgroundImage).indexOf('url(') !== -1;
+  else if (nextValuesObj.background !== undefined) bgFlag = String(nextValuesObj.background).indexOf('url(') !== -1;
+  node._inlineBackground = bgFlag;
+  return nextValuesObj;
+}
+
+function inlineStyleImpact(prevValues, nextValues, ctx) {
+  const changedProps = [];
+  for (const k of Object.keys(nextValues)) {
+    if (!(k in prevValues) || String(prevValues[k]) !== String(nextValues[k])) changedProps.push(k);
+  }
+  for (const k of Object.keys(prevValues)) {
+    if (!(k in nextValues)) changedProps.push(k);
+  }
+  if (changedProps.length === 0) {
+    return { dirty: 'none', layout: false, paint: false, style: false, inherited: false, hasVar: false, props: [], layoutProps: [] };
+  }
+  const items = changedProps.map((p) => classifyProp(p, ctx));
+  return mergeClassifications(items, ctx);
+}
+
+function parseInlineStyleObject(strValue) {
+  const values = Object.create(null);
+  const s = String(strValue || '');
+  let start = 0;
+  let depth = 0;
+  let quote = '';
+  const parts = [];
+  for (let i = 0; i < s.length; i += 1) {
+    const ch = s[i];
+    if (quote) {
+      if (ch === '\\') { i += 1; continue; }
+      if (ch === quote) quote = '';
+      continue;
+    }
+    if (ch === '"' || ch === "'") { quote = ch; continue; }
+    if (ch === '(') depth += 1;
+    else if (ch === ')' && depth > 0) depth -= 1;
+    else if (ch === ';' && depth === 0) {
+      parts.push(s.slice(start, i));
+      start = i + 1;
+    }
+  }
+  parts.push(s.slice(start));
+  for (const part of parts) {
+    let d = 0;
+    let q = '';
+    let colon = -1;
+    for (let i = 0; i < part.length; i += 1) {
+      const ch = part[i];
+      if (q) {
+        if (ch === '\\') { i += 1; continue; }
+        if (ch === q) q = '';
+        continue;
+      }
+      if (ch === '"' || ch === "'") { q = ch; continue; }
+      if (ch === '(') d += 1;
+      else if (ch === ')' && d > 0) d -= 1;
+      else if (ch === ':' && d === 0) { colon = i; break; }
+    }
+    if (colon < 0) continue;
+    const rawKey = part.slice(0, colon).trim();
+    const val = part.slice(colon + 1).trim();
+    if (!rawKey || !val) continue;
+    const key = rawKey.startsWith('--') ? rawKey : stylePropKey(rawKey);
+    values[key] = val;
+  }
+  return values;
+}
+
+function applyAttributeValue(node, key, strValue, isBooleanAttr, ctx = {}) {
+  const attrs = getAttrs(node);
+  if (key === 'id') {
+    node._id = strValue;
+    return;
+  }
+  if (key === 'class') {
+    applyClassesDirect(node, parseClassTokens(strValue));
+    return;
+  }
+  if (key === 'style') {
+    const parsed = parseInlineStyleObject(strValue);
+    attrs.style = strValue;
+    if (shouldUseNativeMethods(node, ctx) && node.style && typeof node.style.setProperty === 'function') {
+      const prevBag = styleValuesBag(node, false) || {};
+      const allKeys = new Set([...Object.keys(prevBag), ...Object.keys(parsed)]);
+      let nativePushed = false;
+      for (const k of allKeys) {
+        const cssName = k.startsWith('--') ? k : camelToKebab(k);
+        if (!(k in parsed)) {
+          const prevVal = prevBag[k];
+          if (prevVal !== undefined) {
+            node.style.removeProperty(cssName);
+            nativePushed = true;
+          }
+        } else if (String(prevBag[k]) !== String(parsed[k])) {
+          node.style.setProperty(cssName, String(parsed[k]));
+          nativePushed = true;
+        }
+      }
+      node._lastStyleRecordsPushedNatively = nativePushed;
+      return;
+    }
+    node._lastStyleRecordsPushedNatively = false;
+    syncInlineStyleValues(node, parsed);
+    return;
+  }
+  if (key === 'hidden') {
+    node._hidden = true;
+    attrs.hidden = strValue;
+    return;
+  }
+  if (key === 'disabled' && isBooleanAttr) {
+    // Real UINode getter is `!!this.attrs.disabled` (tree.js:4173): '' would be falsy.
+    attrs.disabled = 'disabled';
+    node._disabledAttr = true;
+    return;
+  }
+  attrs[key] = strValue;
+  if (isBooleanAttr && key === 'disabled') node._disabledAttr = true;
+}
+
+function applyClassesDirect(node, tokens) {
+  if (node && node._classes instanceof Set) {
+    node._classes.clear();
+    for (const t of tokens) node._classes.add(t);
+  } else {
+    node._classes = new Set(tokens);
+  }
+}
+
+function applyRemoveAttrValue(node, key) {
+  const attrs = getAttrs(node);
+  if (key === 'id') {
+    node._id = '';
+    if (attrs.id !== undefined) delete attrs.id;
+  } else if (key === 'class') {
+    applyClassesDirect(node, []);
+  } else if (key === 'style') {
+    const bag = styleValuesBag(node, false);
+    if (bag) for (const k of Object.keys(bag)) delete bag[k];
+    delete attrs.style;
+    node._inlineBackground = false;
+  } else if (key === 'hidden') {
+    delete attrs.hidden;
+    node._hidden = false;
+  } else {
+    if (Object.prototype.hasOwnProperty.call(attrs, key)) delete attrs[key];
+    if (key === 'tabindex') {
+      delete attrs.tabIndex;
+    }
+    if (key === 'disabled') {
+      delete node._disabledAttr;
+    }
+  }
+}
+
+function invokeObserverHooks(node, key, dirtyInfo, ctx, removed) {
+  if (ctx && typeof ctx.recordMutation === 'function') {
+    ctx.recordMutation(node, { attribute: key, dirty: dirtyInfo.dirty, removed: !!removed });
+  }
+  const dirty = dirtyInfo.dirty;
+  if (dirty === 'none') {
+    // Even when dirty classification is 'none' (no layout/paint dirty needed), attribute
+    // values changed and may match CSS attribute selectors ([data-mode=...]) — drop this
+    // node's _computed lazily via official invalidateComputed (does not mark layout dirty).
+    if (node && dirty !== 'layout' && typeof node.invalidateComputed === 'function') {
+      node.invalidateComputed();
+    }
+    node._attrsRev = ((node._attrsRev || 0) + 1) | 0;
+    return;
+  }
+  if (ctx && typeof ctx.markDirty === 'function') {
+    // Custom markDirty hook supplied: also ensure _computed is invalidated on real UINodes.
+    if (typeof node.invalidateComputed === 'function' && dirty !== 'paint') node.invalidateComputed();
+    ctx.markDirty(node, dirty, { attr: key });
+    node._attrsRev = ((node._attrsRev || 0) + 1) | 0;
+    return;
+  }
+  // No custom ctx.markDirty: invalidate computed cache & mark real node via its own method
+  // (which also pushes official style mutation records into tree.js observer).
+  if (dirty === 'layout') {
+    if (typeof node.invalidateComputed === 'function') node.invalidateComputed();
+    pushDirtyChannel(ctx, 'layoutDirty', node, 'layout');
+  } else if (dirty === 'style') {
+    if (typeof node.invalidateComputed === 'function') node.invalidateComputed();
+    pushDirtyChannel(ctx, 'styleDirty', node, 'style');
+  } else if (dirty === 'paint') {
+    pushDirtyChannel(ctx, 'paintDirty', node, 'paint');
+  }
+  node._attrsRev = ((node._attrsRev || 0) + 1) | 0;
+}
+
+function pushDirtyChannel(ctx, listName, node, kind) {
+  let handledByCtx = false;
+  if (ctx) {
+    const list = ctx[listName];
+    if (Array.isArray(list)) {
+      list.push({ node, kind });
+      handledByCtx = true;
+    } else if (list && typeof list.add === 'function') {
+      list.add(node);
+      handledByCtx = true;
+    }
+    if (typeof ctx.onDirty === 'function') {
+      ctx.onDirty(node, kind);
+      handledByCtx = true;
+    }
+  }
+  // P1-2 fallback: when no ctx dirty hook/channel handled it, mark the real node dirty
+  // directly so node.dirty and TREE_MUTATION_RECORDS reflect the mutation (tree.js markDirty).
+  if (!handledByCtx && node && typeof node.markDirty === 'function') {
+    node.markDirty(kind === 'layout' ? 'layout' : (kind === 'style' ? 'style' : 'paint'));
+  }
+}
+
+function shouldUseNativeMethods(node, ctx) {
+  if (ctx && ctx.useNativeDomMethods === false) return false;
+  if (ctx && ctx.deferDomEffectsToBridge === true) return false;
+  return !!(node && node._classes instanceof Set && typeof node.invalidateComputed === 'function' && node.classList);
+}
+
+function notifyVarEdge(ctx, key, oldVal, newVal) {
+  if (ctx && typeof ctx.noteCssVarUsage === 'function') {
+    ctx.noteCssVarUsage(key, newVal === undefined ? '' : newVal);
+  }
+}
+
+function makeResult(core, extra) {
+  const out = { changed: !!core.changed, dirty: core.dirty, reloaded: !!core.reloaded };
+  if (extra && typeof extra === 'object') {
+    for (const k of Object.keys(extra)) {
+      Object.defineProperty(out, k, {
+        value: extra[k],
+        writable: true,
+        configurable: true,
+        enumerable: false,
+      });
+    }
+  }
+  return out;
+}
+
+function unchangedResult(reason) {
+  return makeResult({ changed: false, dirty: 'none', reloaded: false }, reason ? { reason } : undefined);
+}
+
+export function setAttributeGuarded(node, name, value, ctx = {}) {
+  if (!node) throw new TypeError('setAttributeGuarded: node is required');
+  const key = attrKeyFor(node, name);
+  const strValue = String(value);
+  const isBooleanAttr = BOOLEAN_ATTRIBUTES.has(key) && isHtmlDocumentNode(node);
+
+  if (key === 'class') {
+    const prevSet = currentClassSet(node);
+    const nextTokens = parseClassTokens(strValue);
+    const nextSet = new Set(nextTokens);
+    if (setsEqual(prevSet, nextSet)) {
+      return unchangedResult('same-value');
+    }
+    const removed = [];
+    const added = [];
+    for (const c of prevSet) if (!nextSet.has(c)) removed.push(c);
+    for (const c of nextSet) if (!prevSet.has(c)) added.push(c);
+    return applyClassChange(node, nextTokens, nextSet, { added, removed }, ctx);
+  }
+
+  const hadKey = key === 'id' ? !!(node._id || hasOwnAttr(node, 'id')) : hasOwnAttr(node, key);
+  const prevVal = readAttrRaw(node, key);
+  if (isBooleanAttr) {
+    if (hadKey) {
+      return unchangedResult('same-value');
+    }
+  } else if (hadKey && String(prevVal) === strValue) {
+    return unchangedResult('same-value');
+  }
+
+  const beforeSnapshot = snapshotBefore(node, key, key.startsWith('data-') ? 'data' : (key.startsWith('aria-') ? 'aria' : (DEFAULT_ATTRIBUTE_CSS_DEPENDENCIES[key] || {}).kind || 'attr'), ctx);
+  const prevInlineStyle = key === 'style' ? Object.assign(Object.create(null), styleValuesBag(node, false) || {}) : null;
+  applyAttributeValue(node, key, strValue, isBooleanAttr, ctx);
+  if (key === 'style') {
+    const nextValues = Object.assign(Object.create(null), styleValuesBag(node, false) || {});
+    const impact = inlineStyleImpact(prevInlineStyle, nextValues, ctx);
+    if (impact.dirty !== 'none' && !node._lastStyleRecordsPushedNatively) {
+      invokeObserverHooks(node, key, impact, ctx, false);
+      // Ensure computed cache is dropped and dirty flags set on real nodes even if a custom
+      // ctx.markDirty hook only records telemetry without touching node:
+      if (ctx && typeof ctx.markDirty === 'function') {
+        if (typeof node.invalidateComputed === 'function') node.invalidateComputed();
+      }
+    }
+    const nativePushed = !!node._lastStyleRecordsPushedNatively;
+    delete node._lastStyleRecordsPushedNatively;
+    return makeResult(
+      { changed: true, dirty: impact.dirty, reloaded: false },
+      {
+        value: strValue, name: key, cssProps: impact.props, layoutProps: impact.layoutProps,
+        reason: 'changed', nativeRecordsPushed: nativePushed,
+      },
+    );
+  }
+
+  if (key === 'src' && String(node.tagName || '').toUpperCase() === 'IMG') {
+    return setSrcGuardedInternal(node, strValue, ctx, { alreadyApplied: true, previousValue: hadKey ? String(prevVal) : undefined, beforeSnapshot });
+  }
+
+  const kind = key.startsWith('data-') ? 'data' : (key.startsWith('aria-') ? 'aria' : ((DEFAULT_ATTRIBUTE_CSS_DEPENDENCIES[key] || {}).kind || 'attr'));
+  const baseImpact = lookupAttrDependency(key, ctx, node);
+  const impact = resolveSelectorAwareImpact(key, { ...baseImpact, kind }, kind, node, ctx, [key], beforeSnapshot);
+
+  invokeObserverHooks(node, key, impact, ctx, false);
+  return makeResult(
+    { changed: true, dirty: impact.dirty, reloaded: false },
+    {
+      oldValue: hadKey ? String(prevVal) : null,
+      value: strValue,
+      name: key,
+      cssProps: impact.props,
+      layoutProps: impact.layoutProps,
+      inherited: impact.inherited,
+      reason: 'changed',
+    },
+  );
+}
+
+function applyClassChange(node, nextTokens, nextSet, diff, ctx) {
+  const { added, removed } = diff;
+  const beforeClasses = currentClassSet(node);
+  const removedRules = [];
+  if (ctx && ctx.classRules && typeof ctx.classRules === 'object') {
+    for (const cls of removed) {
+      const list = ctx.classRules[cls];
+      if (Array.isArray(list)) for (const r of list) removedRules.push({ cls, rule: r });
+    }
+  }
+
+  let nativeClassRecordsPushed = false;
+  if (shouldUseNativeMethods(node, ctx) && node.classList && typeof node.classList.add === 'function' && typeof node.classList.remove === 'function') {
+    // Use native ClassList methods so clearRuleCandidateCache(RULE_CANDIDATE_CACHE),
+    // notePseudoClassChange, invalidateSelectorCache and invalidateComputedForClassChange
+    // all run on real UINode (direct _classes writes bypass RULE_CANDIDATE_CACHE and fail
+    // when class count stays identical: .narrow -> .wide).
+    // For replacement sets, setting classList.value once is atomic and clears candidate cache.
+    if (typeof node.classList.value === 'string' || 'value' in Object(node.classList)) {
+      node.classList.value = nextTokens.join(' ');
+      nativeClassRecordsPushed = true;
+    } else {
+      node.classList.remove(...removed);
+      node.classList.add(...added);
+      nativeClassRecordsPushed = true;
+    }
+  } else {
+    applyClassesDirect(node, nextTokens);
+  }
+  if (node.attrs && hasOwnAttr(node, 'class')) delete node.attrs.class;
+
+  let dirty = 'none';
+  const layoutPropsFound = new Set();
+  const candidateProps = [];
+  if (ctx && typeof ctx.classifyClasses === 'function') {
+    const custom = ctx.classifyClasses(node, { added, removed, classes: nextTokens.slice(), previousClasses: Array.from(beforeClasses) });
+    if (custom) {
+      if (typeof custom === 'string') dirty = custom;
+      else if (custom.dirty) dirty = custom.dirty;
+      if (Array.isArray(custom.layoutProps)) for (const p of custom.layoutProps) layoutPropsFound.add(p);
+    }
+  } else {
+    const lookup = ctx && (ctx.candidateRulesByClass || ctx.candidateRules);
+    const getClassRules = (cls) => {
+      if (lookup instanceof Map) return lookup.get(cls) || lookup.get('.' + cls) || [];
+      if (typeof lookup === 'function') return lookup(cls, 'class') || [];
+      if (lookup && typeof lookup === 'object' && Array.isArray(lookup[cls])) return lookup[cls];
+      if (lookup && typeof lookup === 'object' && Array.isArray(lookup['.' + cls])) return lookup['.' + cls];
+      return null;
+    };
+    const allRulesAvailable = !!(ctx && ctx.candidateRules instanceof Map) || !!(ctx && typeof ctx.candidateRules === 'function')
+      || !!(ctx && (ctx.candidateRulesByClass instanceof Map || (ctx.candidateRulesByClass && typeof ctx.candidateRulesByClass === 'object')))
+      || !!(lookup && typeof lookup === 'object');
+
+    if (allRulesAvailable) {
+      const seen = new Set();
+      const candidates = new Set([...added, ...removed]);
+      for (const cls of candidates) {
+        const rules = getClassRules(cls);
+        if (!rules) continue;
+        for (const rule of rules) {
+          if (!rule || seen.has(rule)) continue;
+          seen.add(rule);
+          // Do NOT filter by subject-only position: a class on this node (e.g. .panel) can
+          // also complete an ancestor compound for `.panel .active` on this node, and
+          // descendant rules with this node as subject also matter via selector matching.
+          const beforeMatch = matchesBeforeSnapshot(node, rule, { classes: beforeClasses, attrs: node.attrs || {}, id: node._id || '', ctx }, [cls], 'class');
+          const afterMatch = ruleMatches(node, rule, ctx, added.map((c) => '.' + c));
+          if (!beforeMatch && !afterMatch) continue;
+          if (ruleAffectsLayout(rule, ctx)) {
+            dirty = mergeDirtyLevel(dirty, 'layout');
+            if (rule.style) {
+              for (const p of Object.keys(rule.style)) {
+                if (classifyProp(p, ctx).layout) layoutPropsFound.add(stylePropKey(p));
+              }
+            }
+          } else {
+            dirty = mergeDirtyLevel(dirty, 'style');
+          }
+          if (rule.style) for (const p of Object.keys(rule.style)) candidateProps.push(stylePropKey(p));
+        }
+      }
+    } else if (ctx && ctx.layoutClasses instanceof Set) {
+      dirty = 'style';
+      for (const c of [...added, ...removed]) {
+        if (ctx.layoutClasses.has(c)) dirty = 'layout';
+      }
+    } else {
+      // P2: when no rule index is injected, a real class change must conservatively
+      // mark style dirty (never silently skip invalidation with dirty:'none').
+      dirty = 'style';
+    }
+  }
+
+  const info = {
+    dirty,
+    layout: dirty === 'layout',
+    style: dirty === 'style',
+    paint: dirty === 'paint',
+    inherited: false,
+    hasVar: false,
+    props: candidateProps,
+    layoutProps: Array.from(layoutPropsFound),
+  };
+  if (dirty !== 'none' && !nativeClassRecordsPushed) {
+    invokeObserverHooks(node, 'class', info, ctx, false);
+  } else if (dirty !== 'none' && nativeClassRecordsPushed) {
+    // Native ClassList already invalidated computed & recorded style mutations; ensure
+    // dirty flags are set (for pure-paint class rules ClassList only marks layout when matched).
+    if (node.dirty) node.dirty.paint = true;
+  } else {
+    node._attrsRev = ((node._attrsRev || 0) + 1) | 0;
+    if (ctx && typeof ctx.recordMutation === 'function') {
+      ctx.recordMutation(node, { attribute: 'class', dirty: 'none', classChange: { added, removed } });
+    }
+  }
+
+  return makeResult(
+    { changed: true, dirty, reloaded: false },
+    {
+      added: added.slice(),
+      removed: removed.slice(),
+      classes: nextTokens.slice(),
+      cssProps: info.props,
+      layoutProps: info.layoutProps,
+      nativeRecordsPushed: nativeClassRecordsPushed,
+    },
+  );
+}
+
+export function removeAttributeGuarded(node, name, ctx = {}) {
+  if (!node) throw new TypeError('removeAttributeGuarded: node is required');
+  const key = attrKeyFor(node, name);
+  if (key === 'class') {
+    const prevSet = currentClassSet(node);
+    if (prevSet.size === 0) {
+      return unchangedResult('absent');
+    }
+    return applyClassChange(node, [], new Set(), { added: [], removed: Array.from(prevSet) }, ctx);
+  }
+
+  let hadKey = key === 'id' ? (!!node._id || hasOwnAttr(node, 'id')) : hasOwnAttr(node, key);
+  if (key === 'style' && !hadKey) {
+    const bag = styleValuesBag(node, false);
+    if (bag && Object.keys(bag).length > 0) hadKey = true;
+  }
+  if (!hadKey) {
+    return unchangedResult('absent');
+  }
+
+  const prevVal = readAttrRaw(node, key);
+  const beforeSnapshot = snapshotBefore(node, key, key.startsWith('data-') ? 'data' : (key.startsWith('aria-') ? 'aria' : ((DEFAULT_ATTRIBUTE_CSS_DEPENDENCIES[key] || {}).kind || 'attr')), ctx);
+  const prevInlineStyle = key === 'style' ? Object.assign(Object.create(null), styleValuesBag(node, false) || {}) : null;
+  applyRemoveAttrValue(node, key);
+
+  if (key === 'style') {
+    const impact = inlineStyleImpact(prevInlineStyle, {}, ctx);
+    const nativeBag = styleValuesBag(node, false);
+    const usedNativeRemoval = shouldUseNativeMethods(node, ctx) && node.style && typeof node.style.removeProperty === 'function';
+    if (usedNativeRemoval) {
+      for (const k of Object.keys(prevInlineStyle)) {
+        const cssName = k.startsWith('--') ? k : camelToKebab(k);
+        node.style.removeProperty(cssName);
+      }
+      // Ensure bag is empty even if native Style proxy had extra keys:
+      if (nativeBag) for (const k of Object.keys(nativeBag)) delete nativeBag[k];
+      node._computed = null;
+      node.dirty = node.dirty || { layout: true, paint: true };
+      node.dirty.paint = true;
+    } else {
+      invokeObserverHooks(node, key, impact.dirty === 'none' ? Object.assign({}, impact, { dirty: 'layout' }) : impact, ctx, true);
+    }
+    // Guarantee computed invalidation so layoutStyleOf falls back to CSS rules (not old inline width).
+    if (typeof node.invalidateComputed === 'function') node.invalidateComputed();
+    const outDirty = impact.dirty === 'none' ? 'layout' : impact.dirty;
+    if (node.dirty && usedNativeRemoval) {
+      node.dirty.layout = true;
+      if (typeof node.markDirtyAggregate === 'function') node.markDirtyAggregate('layout');
+    }
+    return makeResult(
+      { changed: true, dirty: outDirty, reloaded: false },
+      {
+        oldValue: prevVal !== undefined ? String(prevVal) : null,
+        name: key,
+        cssProps: impact.props,
+        layoutProps: impact.layoutProps,
+        nativeRecordsPushed: usedNativeRemoval,
+      },
+    );
+  }
+
+  const kind = key.startsWith('data-') ? 'data' : (key.startsWith('aria-') ? 'aria' : ((DEFAULT_ATTRIBUTE_CSS_DEPENDENCIES[key] || {}).kind || 'attr'));
+  const baseImpact = lookupAttrDependency(key, ctx, node);
+  const impact = resolveSelectorAwareImpact(key, { ...baseImpact, kind }, kind, node, ctx, [key], beforeSnapshot);
+
+  invokeObserverHooks(node, key, impact, ctx, true);
+
+  if (key === 'src' && String(node.tagName || '').toUpperCase() === 'IMG') {
+    if (ctx && typeof ctx.resetImgReadback === 'function') {
+      ctx.resetImgReadback(node);
+    }
+    if (ctx && typeof ctx.startImgLoad === 'function') {
+      ctx.startImgLoad(node, '', false);
+    }
+  }
+
+  return makeResult(
+    { changed: true, dirty: impact.dirty, reloaded: false },
+    {
+      oldValue: prevVal !== undefined ? String(prevVal) : null,
+      name: key,
+      cssProps: impact.props,
+      layoutProps: impact.layoutProps,
+    },
+  );
+}
+
+export function setSrcGuarded(node, value, ctx = {}) {
+  if (!node) throw new TypeError('setSrcGuarded: node is required');
+  const strValue = String(value == null ? '' : value);
+  const hadKey = hasOwnAttr(node, 'src');
+  const prevRaw = hadKey ? node.attrs.src : undefined;
+  const isImg = String(node.tagName || '').toUpperCase() === 'IMG';
+  return setSrcGuardedInternal(node, strValue, ctx, { alreadyApplied: false, previousValue: hadKey ? String(prevRaw) : undefined, hadKey });
+}
+
+function setSrcGuardedInternal(node, strValue, ctx, opts) {
+  const hadKey = opts.alreadyApplied ? opts.previousValue !== undefined : !!opts.hadKey;
+  const prevValue = opts.alreadyApplied ? opts.previousValue : (hasOwnAttr(node, 'src') ? String(node.attrs.src) : undefined);
+  const isImg = String(node.tagName || '').toUpperCase() === 'IMG';
+  const policy = (ctx && ctx.srcReloadPolicy) || (ctx && ctx.policy) || 'skip-same';
+
+  const compareRaw = ctx && ctx.rawSrcCompare === true;
+  const sameValue = prevValue !== undefined && (compareRaw ? prevValue === strValue : prevValue === strValue);
+
+  const attrs = getAttrs(node);
+  if (!opts.alreadyApplied) {
+    attrs.src = strValue;
+  }
+
+  if (sameValue) {
+    if (isImg && ctx && typeof ctx.reconcileLoad === 'function') {
+      const didReload = !!ctx.reconcileLoad(node, strValue, { force: false, changed: false });
+      return makeResult({ changed: false, dirty: 'none', reloaded: didReload }, { src: strValue, reason: 'same-value' });
+    }
+    if (isImg && policy === 'chrome-explicit-reload' && ctx && ctx.explicit !== false && ctx && typeof ctx.startImgLoad === 'function') {
+      ctx.startImgLoad(node, strValue, true);
+      return makeResult({ changed: false, dirty: 'none', reloaded: true }, { src: strValue, reason: 'same-value-policy-reload' });
+    }
+    return makeResult({ changed: false, dirty: 'none', reloaded: false }, { src: strValue, reason: 'same-value' });
+  }
+
+  let reloaded = false;
+  if (isImg) {
+    if (ctx && typeof ctx.startImgLoad === 'function') {
+      ctx.startImgLoad(node, strValue, ctx.forceImgLoad !== false);
+      reloaded = true;
+    } else if (ctx && typeof ctx.loadImage === 'function') {
+      ctx.loadImage(node, strValue);
+      reloaded = true;
+    } else if (typeof node.startImgLoad === 'function') {
+      node.startImgLoad(strValue);
+      reloaded = true;
+    } else if (typeof node.loadImage === 'function') {
+      node.loadImage(strValue);
+      reloaded = true;
+    } else if (ctx && ctx.deferImgLoad === true) {
+      // Explicit deferred mount-commit loading (05 §4.7/§5.2.3): mark pending so mount step loads once.
+      node._imgSrcLoadPending = true;
+      reloaded = false;
+    } else {
+      // Bridge records that the image source/load must run (mount commit or host loader).
+      node._imgSrcLoadPending = true;
+      reloaded = true;
+    }
+  }
+  if (ctx && typeof ctx.recordMutation === 'function') {
+    ctx.recordMutation(node, { attribute: 'src', dirty: 'layout', removed: false });
+  }
+  if (ctx && typeof ctx.markDirty === 'function') {
+    ctx.markDirty(node, 'layout', { attr: 'src' });
+  } else {
+    pushDirtyChannel(ctx, 'layoutDirty', node, 'layout');
+  }
+  return makeResult(
+    { changed: true, dirty: 'layout', reloaded },
+    {
+      oldValue: prevValue !== undefined ? prevValue : null,
+      src: strValue,
+      name: 'src',
+      reason: 'changed',
+    },
+  );
+}
+
+// Installs the guarded dataset Proxy on `node.dataset` (own accessor on the instance).
+// Integration note for typora adapter: tree.js defines `get dataset()` on
+// `UINode.prototype` (`tree.js:4307`) WITHOUT `deleteProperty` on its returned Proxy.
+// Because an instance own data/accessor property shadows a prototype getter, defining
+// `Object.defineProperty(node, 'dataset', { get: () => proxy, configurable: true })`
+// on each bridged UINode instance (or `UINode.prototype` once globally) makes both
+// `el.dataset.foo` reads AND `delete el.dataset.dragged` go through our proxy.
+// Pass `{ install: false }` if the caller only wants the standalone Proxy object.
+export function installDataset(node, ctx = {}) {
+  if (!node) throw new TypeError('installDataset: node is required');
+  const proxy = createDataset(node, Object.assign({}, ctx, { install: false, forceNew: !!ctx.forceNew }));
+  Object.defineProperty(node, 'dataset', {
+    get() { return proxy; },
+    configurable: true,
+    enumerable: true,
+  });
+  return proxy;
+}
+
+export function createDataset(node, ctx = {}) {
+  if (!node) throw new TypeError('createDataset: node is required');
+  const shouldInstall = ctx.install !== false;
+  if (node._datasetProxy && !ctx.forceNew) {
+    if (shouldInstall) {
+      const cached = node._datasetProxy;
+      Object.defineProperty(node, 'dataset', {
+        get() { return cached; },
+        configurable: true,
+        enumerable: true,
+      });
+    }
+    return node._datasetProxy;
+  }
+
+  const toAttrKey = (prop) => {
+    const s = String(prop);
+    if (s === '' || s.startsWith('data-')) return 'data-' + camelToKebab(s.startsWith('data-') ? s.slice(5) : s);
+    return 'data-' + camelToKebab(s);
+  };
+
+  const target = Object.create(null);
+  Object.defineProperty(target, Symbol.toStringTag, { value: 'DOMStringMap', enumerable: false, configurable: true });
+
+  const proxy = new Proxy(target, {
+    get(_t, prop) {
+      if (typeof prop === 'symbol') return target[prop];
+      const key = toAttrKey(prop);
+      if (hasOwnAttr(node, key) && node.attrs[key] !== undefined) {
+        return String(node.attrs[key]);
+      }
+      return undefined;
+    },
+    set(_t, prop, value) {
+      if (typeof prop === 'symbol') return false;
+      setAttributeGuarded(node, toAttrKey(prop), String(value), ctx);
+      return true;
+    },
+    deleteProperty(_t, prop) {
+      if (typeof prop === 'symbol') return true;
+      removeAttributeGuarded(node, toAttrKey(prop), ctx);
+      return true;
+    },
+    has(_t, prop) {
+      if (typeof prop !== 'string') return false;
+      return hasOwnAttr(node, toAttrKey(prop));
+    },
+    ownKeys() {
+      if (!node.attrs) return [];
+      const out = [];
+      for (const key of Object.keys(node.attrs)) {
+        if (key.startsWith('data-') && key.length > 5) {
+          out.push(kebabToCamel(key.slice(5)));
+        }
+      }
+      return out;
+    },
+    getOwnPropertyDescriptor(_t, prop) {
+      if (typeof prop !== 'string') return undefined;
+      const key = toAttrKey(prop);
+      if (!hasOwnAttr(node, key)) return undefined;
+      return {
+        value: String(node.attrs[key]),
+        writable: true,
+        enumerable: true,
+        configurable: true,
+      };
+    },
+  });
+
+  try {
+    Object.defineProperty(node, '_datasetProxy', {
+      value: proxy,
+      writable: true,
+      configurable: true,
+      enumerable: false,
+    });
+  } catch {
+    node._datasetProxy = proxy;
+  }
+  if (shouldInstall) {
+    try {
+      Object.defineProperty(node, 'dataset', {
+        get() { return proxy; },
+        configurable: true,
+        enumerable: true,
+      });
+    } catch {
+      // Non-extensible node: _datasetProxy remains available on return value.
+    }
+  }
+  return proxy;
+}
+
+export const datasetFor = createDataset;
+export const dataset = Object.assign(
+  (node, ctx) => createDataset(node, ctx),
+  { forNode: createDataset, get: createDataset, create: createDataset },
+);
+
+export function createGuardedClassList(node, ctx = {}) {
+  const guard = (tokens, nextSetFn) => {
+    const prevSet = currentClassSet(node);
+    const nextSet = nextSetFn(new Set(prevSet));
+    if (setsEqual(prevSet, nextSet)) {
+      return unchangedResult('same-value');
+    }
+    const added = [];
+    const removed = [];
+    for (const c of prevSet) if (!nextSet.has(c)) removed.push(c);
+    for (const c of nextSet) if (!prevSet.has(c)) added.push(c);
+    return applyClassChange(node, Array.from(nextSet), nextSet, { added, removed }, ctx);
+  };
+
+  return {
+    add(...names) {
+      const clean = names.map((n) => String(n || '').trim()).filter((n) => n && !/\s/.test(n));
+      return guard(clean, (set) => {
+        for (const c of clean) set.add(c);
+        return set;
+      });
+    },
+    remove(...names) {
+      const clean = names.map((n) => String(n || '').trim()).filter(Boolean);
+      return guard(clean, (set) => {
+        for (const c of clean) set.delete(c);
+        return set;
+      });
+    },
+    toggle(name, force) {
+      const cls = String(name);
+      const cur = currentClassSet(node);
+      const has = cur.has(cls);
+      const on = force === undefined ? !has : !!force;
+      if (on === has) return on;
+      if (on) this.add(cls); else this.remove(cls);
+      return on;
+    },
+    replace(oldName, newName) {
+      const a = String(oldName);
+      const b = String(newName);
+      const cur = currentClassSet(node);
+      if (!cur.has(a)) return false;
+      if (cur.has(b) && a !== b) {
+        cur.delete(a);
+        const prev = currentClassSet(node);
+        return guard([a, b], (set) => { set.delete(a); set.add(b); return set; }).changed;
+      }
+      if (cur.has(b) && a === b) return true;
+      guard([a, b], (set) => { set.delete(a); set.add(b); return set; });
+      return true;
+    },
+    contains(name) { return currentClassSet(node).has(String(name)); },
+    item(index) { return Array.from(currentClassSet(node))[index] ?? null; },
+    get length() { return currentClassSet(node).size; },
+    get value() { return Array.from(currentClassSet(node)).join(' '); },
+    set value(v) {
+      setAttributeGuarded(node, 'class', String(v == null ? '' : v), ctx);
+    },
+    toString() { return this.value; },
+    [Symbol.iterator]() { return currentClassSet(node)[Symbol.iterator](); },
+  };
+}
+
+export function applyAttributeDiff(node, targetAttrs, ctx = {}) {
+  const target = targetAttrs || {};
+  const results = [];
+  const keys = new Set(Object.keys(node && node.attrs ? node.attrs : {}));
+  if (node && node._id) keys.add('id');
+  if (node && node._classes && node._classes.size) keys.add('class');
+  for (const k of Object.keys(target)) keys.add(k);
+  const normalizedTarget = new Map();
+  for (const k of keys) {
+    normalizedTarget.set(attrKeyFor(node, k), k);
+  }
+  for (const [normKey, origKey] of normalizedTarget) {
+    const hasNew = Object.prototype.hasOwnProperty.call(target, origKey);
+    if (hasNew) {
+      results.push(setAttributeGuarded(node, normKey, target[origKey], ctx));
+    } else {
+      results.push(removeAttributeGuarded(node, normKey, ctx));
+    }
+  }
+  return results;
+}
