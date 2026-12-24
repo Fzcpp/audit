@@ -1,0 +1,1802 @@
+import {
+  encodeStyleRecord,
+  encodeTextBundle,
+  normalizeFontMetrics,
+  normalizeStyle,
+  normalizeTextBundle,
+  normalizeTextMetrics,
+  normalizeViewport,
+  styleContentKey,
+  textBundleContentKey,
+} from '../src/lk2/frame.mjs';
+
+export const AUDIT_STATUS_OK = 0;
+export const AUDIT_STATUS_RESYNC = 1;
+export const AUDIT_STATUS_PROTOCOL_ERROR = 2;
+
+export const AUDIT_STEP_FULL = 0;
+export const AUDIT_STEP_DELTA = 1;
+
+export const AUDIT_NODE_STRIDE = 64;
+export const AUDIT_NODE_OFFSETS = Object.freeze({
+  nodeId: 0,
+  parentLocal: 4,
+  styleId: 8,
+  flags: 12,
+  textIndex: 16,
+  textByteOffset: 16,
+  order: 20,
+  auxOffset: 24,
+  firstFontMetricsOffset: 24,
+  firstStyleId: 28,
+  intrinsicW: 32,
+  intrinsicH: 36,
+  colSpan: 40,
+  rowSpan: 44,
+  tagOff: 48,
+  tagLen: 52,
+  parentNodeId: 56,
+  reserved60: 60,
+});
+
+export const AUDIT_NODE_FLAGS = Object.freeze({
+  REMOVE: 1 << 0,
+  REPLACE_CHILDREN: 1 << 1,
+  HAS_TEXT: 1 << 2,
+  IS_NEW: 1 << 3,
+  MOVE: 1 << 4,
+  SET_STYLE: 1 << 5,
+  SET_TEXT: 1 << 6,
+  HAS_INTRINSIC: 1 << 7,
+  TRANSFORM_CB: 1 << 8,
+  FIRST_LINE: 1 << 9,
+  KEEP_PARENT: 1 << 10,
+  HAS_FONT_METRICS: 1 << 11,
+  HAS_FIRST_FONT_METRICS: 1 << 12,
+  NO_TEXT_METRICS: 1 << 13,
+  PARENT_BY_ID: 1 << 14,
+  SET_TAG: 1 << 15,
+  CLEAR_FIRST_LINE: 1 << 16,
+  SET_SPAN: 1 << 17,
+});
+
+export const AUDIT_ROOT_LOCAL = -1;
+export const AUDIT_PARENT_UNCHANGED = -2;
+export const AUDIT_OUTPUT_STRIDE = 12;
+export const AUDIT_OUT_COLUMNS = Object.freeze({
+  nodeId: 0,
+  x: 1,
+  y: 2,
+  w: 3,
+  h: 4,
+  contentX: 5,
+  contentY: 6,
+  contentW: 7,
+  contentH: 8,
+  baselineY: 9,
+  boxFlags: 10,
+  lineCount: 11,
+});
+
+const ROOT_SENTINEL = 0xffffffff;
+const MAX_EXACT_F32_ID = 0x00ffffff;
+const EMPTY_TEXT_BUNDLE = Object.freeze({
+  text: '',
+  inline: null,
+  textMetrics: null,
+  fontMetrics: null,
+  metricsRev: 0,
+});
+
+export const AUDIT_ABI = Object.freeze({
+  status: Object.freeze({ ok: AUDIT_STATUS_OK, resync: AUDIT_STATUS_RESYNC, protocolError: AUDIT_STATUS_PROTOCOL_ERROR }),
+  step: Object.freeze({ full: AUDIT_STEP_FULL, delta: AUDIT_STEP_DELTA }),
+  nodeStride: AUDIT_NODE_STRIDE,
+  nodeOffsets: AUDIT_NODE_OFFSETS,
+  nodeFlags: AUDIT_NODE_FLAGS,
+  rootLocal: AUDIT_ROOT_LOCAL,
+  parentUnchanged: AUDIT_PARENT_UNCHANGED,
+  outputStride: AUDIT_OUTPUT_STRIDE,
+  outColumns: AUDIT_OUT_COLUMNS,
+});
+
+export class AuditKernelSessionError extends Error {
+  constructor(message, info = {}) {
+    super(message);
+    this.name = 'AuditKernelSessionError';
+    this.code = info.code || 'AUDIT_KERNEL_ERROR';
+    if (info.treeKey !== undefined) this.treeKey = info.treeKey;
+    if (info.status !== undefined) this.status = info.status;
+  }
+}
+
+const REQUIRED_EXPORTS = [
+  'audit_session_new',
+  'audit_session_free',
+  'audit_input_ptr',
+  'audit_input_capacity',
+  'audit_input_ensure_capacity',
+  'audit_style_ptr',
+  'audit_style_capacity',
+  'audit_style_ensure_capacity',
+  'audit_aux_ptr',
+  'audit_aux_capacity',
+  'audit_aux_ensure_capacity',
+  'audit_step',
+  'audit_status',
+  'audit_box_count',
+  'audit_output_ptr',
+  'audit_output_stride',
+];
+
+function isByteSource(value) {
+  return value instanceof ArrayBuffer
+    || (typeof SharedArrayBuffer !== 'undefined' && value instanceof SharedArrayBuffer)
+    || ArrayBuffer.isView(value);
+}
+
+function isExportsObject(value) {
+  return Boolean(value && typeof value === 'object' && typeof value.audit_step === 'function');
+}
+
+function isPlainObject(value) {
+  return value !== null && typeof value === 'object' && !Array.isArray(value) && !ArrayBuffer.isView(value);
+}
+
+function pickField(obj, keys, fallback) {
+  if (!obj) return fallback;
+  for (const key of keys) {
+    if (obj[key] !== undefined) return obj[key];
+  }
+  return fallback;
+}
+
+function assertFinite(value, label) {
+  const n = Number(value);
+  if (!Number.isFinite(n)) throw new TypeError(`${label}: expected finite number, got ${value}`);
+  return n;
+}
+
+function buildFontMetrics(input) {
+  return input ? normalizeFontMetrics(input, 'fontMetrics') : null;
+}
+
+function buildTextMetrics(input) {
+  return input ? normalizeTextMetrics(input, 'textMetrics') : null;
+}
+
+function sumF32(values) {
+  let sum = 0;
+  for (let i = 0; i < values.length; i += 1) sum += values[i];
+  return sum;
+}
+
+function mapInlineEntries(bundle, resolveExternalKeyToKernelId) {
+  if (!bundle.inline) return bundle;
+  const inline = bundle.inline.map((entry) => {
+    if (entry.kind !== 'element') return entry;
+    const kernelId = resolveExternalKeyToKernelId(entry.nodeId);
+    return { kind: 'element', nodeId: kernelId };
+  });
+  return { ...bundle, inline };
+}
+
+function normalizeBundleForNode(node, resolveExternalKeyToKernelId) {
+  const explicitBundle = pickField(node, ['textBundle', 'text_bundle', 'bundle'], undefined);
+  if (explicitBundle !== undefined && explicitBundle !== null) {
+    return mapInlineEntries(normalizeTextBundle(explicitBundle), resolveExternalKeyToKernelId);
+  }
+  const rawText = pickField(node, ['text'], undefined);
+  const rawInline = pickField(node, ['inline'], undefined);
+  const textMetrics = buildTextMetrics(pickField(node, ['textMetrics', 'text_metrics'], undefined));
+  const fontMetrics = buildFontMetrics(pickField(node, ['fontMetrics', 'font_metrics'], undefined));
+
+  if (rawInline !== undefined && rawInline !== null) {
+    const normalizedInline = rawInline.map((entry) => {
+      if (!entry || typeof entry !== 'object') return entry;
+      const kind = pickField(entry, ['kind', 'type'], undefined);
+      const isElement = kind === 'element' || kind === 1
+        || (entry.nodeKey !== undefined)
+        || (entry.nodeId !== undefined && kind !== 'text' && kind !== 0);
+      if (isElement) {
+        const refKey = pickField(entry, ['nodeKey', 'nodeId', 'id', 'key'], undefined);
+        return { kind: 'element', nodeId: resolveExternalKeyToKernelId(refKey) };
+      }
+      return entry;
+    });
+    return normalizeTextBundle({
+      text: rawText === undefined ? '' : String(rawText),
+      inline: normalizedInline,
+      textMetrics,
+      fontMetrics,
+      metricsRev: pickField(node, ['metricsRev', 'metrics_rev'], 0),
+    });
+  }
+
+  if (rawText !== undefined && rawText !== null && String(rawText).length > 0) {
+    const text = String(rawText);
+    const advances = node.advances != null
+      ? Array.from(node.advances, (v) => assertFinite(v, 'advance'))
+      : null;
+    const advSum = advances ? sumF32(advances) : 0;
+    const baseAscent = fontMetrics ? fontMetrics.ascent : 14;
+    const baseDescent = fontMetrics ? fontMetrics.descent : 4;
+    const ta = textMetrics && textMetrics.ascent > 0 ? textMetrics.ascent : baseAscent;
+    const td = textMetrics && textMetrics.descent > 0 ? textMetrics.descent : baseDescent;
+    const width = textMetrics && textMetrics.width > 0 ? textMetrics.width : (advSum > 0 ? advSum : text.length * ta);
+    const lineHeight = (textMetrics && textMetrics.lineBoxHeight) || (fontMetrics && fontMetrics.lineBoxHeight) || 20;
+    const tm = textMetrics || {
+      width,
+      ascent: ta,
+      descent: td,
+      normalLineHeight: lineHeight,
+      xHeight: ta * 0.5,
+      strutAscent: ta,
+      lineAscent: ta,
+      lineBoxHeight: lineHeight,
+    };
+    const fm = fontMetrics || {
+      ascent: ta,
+      descent: td,
+      strutAscent: ta,
+      normalLineHeight: tm.normalLineHeight || lineHeight,
+      lineAscent: ta,
+      lineBoxHeight: lineHeight,
+      primaryNormalLineHeight: tm.normalLineHeight || lineHeight,
+      primaryLineAscent: ta,
+    };
+    const inline = [{
+      kind: 'text',
+      width,
+      ascent: ta,
+      descent: td,
+      normalLineHeight: tm.normalLineHeight || fm.normalLineHeight || null,
+      trimWidth: width,
+      strutAscent: tm.strutAscent || ta,
+      text,
+      textOffset: 0,
+      advances,
+      lineAscent: tm.lineAscent || ta,
+      lineBoxHeight: tm.lineBoxHeight || lineHeight,
+      advanceOnly: false,
+      naturalLineHeight: tm.normalLineHeight || fm.normalLineHeight || null,
+      firstLine: null,
+    }];
+    return normalizeTextBundle({ text, inline, textMetrics: tm, fontMetrics: fm, metricsRev: node.metricsRev || 0 });
+  }
+
+  if (fontMetrics || textMetrics) {
+    return normalizeTextBundle({ text: '', inline: null, textMetrics, fontMetrics, metricsRev: node.metricsRev || 0 });
+  }
+  return { ...EMPTY_TEXT_BUNDLE };
+}
+
+function normalizeFirstLineInput(firstLineRaw, fallbackStyleId, resolveStyleId) {
+  if (firstLineRaw == null) return null;
+  const hasStyleKey = firstLineRaw.fontSize !== undefined || firstLineRaw.lineHeight !== undefined
+    || firstLineRaw.fontWeight !== undefined || firstLineRaw.fontFamily !== undefined;
+  const styleObj = firstLineRaw.style !== undefined
+    ? firstLineRaw.style
+    : (hasStyleKey ? (() => {
+      const out = {};
+      for (const [k, v] of Object.entries(firstLineRaw)) {
+        if (k !== 'fontMetrics' && k !== 'font_metrics' && k !== 'styleId' && k !== 'style_id') out[k] = v;
+      }
+      return out;
+    })() : undefined);
+  const rawStyleId = firstLineRaw.styleId || firstLineRaw.style_id;
+  let styleId;
+  if (styleObj !== undefined) styleId = resolveStyleId(styleObj, undefined);
+  else styleId = resolveStyleId(rawStyleId, fallbackStyleId);
+  return {
+    styleId,
+    fontMetrics: buildFontMetrics(firstLineRaw.fontMetrics || firstLineRaw.font_metrics),
+  };
+}
+
+function extractExternalKey(raw) {
+  if (raw !== null && typeof raw === 'object') {
+    const key = pickField(raw, ['key', 'nodeKey', 'node_key', 'externalKey', 'id'], undefined);
+    if (key !== undefined && key !== null) return key;
+    if (raw.nodeId !== undefined && raw.nodeId !== null) return raw.nodeId;
+    return raw;
+  }
+  return raw;
+}
+
+const UTF8_ENCODER = typeof TextEncoder !== 'undefined' ? new TextEncoder() : null;
+
+function encodeUtf8Local(str) {
+  if (UTF8_ENCODER) return UTF8_ENCODER.encode(str);
+  const out = [];
+  for (let i = 0; i < str.length; i += 1) {
+    let code = str.charCodeAt(i);
+    if (code >= 0xd800 && code <= 0xdbff && i + 1 < str.length) {
+      const next = str.charCodeAt(i + 1);
+      if (next >= 0xdc00 && next <= 0xdfff) {
+        code = 0x10000 + ((code - 0xd800) << 10) + (next - 0xdc00);
+        i += 1;
+      }
+    }
+    if (code < 0x80) out.push(code);
+    else if (code < 0x800) out.push(0xc0 | (code >> 6), 0x80 | (code & 0x3f));
+    else if (code < 0x10000) out.push(0xe0 | (code >> 12), 0x80 | ((code >> 6) & 0x3f), 0x80 | (code & 0x3f));
+    else out.push(0xf0 | (code >> 18), 0x80 | ((code >> 12) & 0x3f), 0x80 | ((code >> 6) & 0x3f), 0x80 | (code & 0x3f));
+  }
+  return Uint8Array.from(out);
+}
+
+function createSoaBuffers(capacity) {
+  const cap = Math.max(16, capacity | 0);
+  return {
+    capacity: cap,
+    boxCount: 0,
+    stride: AUDIT_OUTPUT_STRIDE,
+    nodeIds: new Uint32Array(cap),
+    x: new Float32Array(cap),
+    y: new Float32Array(cap),
+    w: new Float32Array(cap),
+    h: new Float32Array(cap),
+    contentX: new Float32Array(cap),
+    contentY: new Float32Array(cap),
+    contentW: new Float32Array(cap),
+    contentH: new Float32Array(cap),
+    baselineY: new Float32Array(cap),
+    flags: new Uint32Array(cap),
+    lineCount: new Uint32Array(cap),
+    boxIds: new Uint32Array(cap),
+    boxRect: new Float32Array(cap * 4),
+    boxContent: new Float32Array(cap * 4),
+    raw: new Float32Array(cap * AUDIT_OUTPUT_STRIDE),
+    nodeKeys: [],
+  };
+}
+
+function ensureSoaCapacity(soa, needed) {
+  if (needed <= soa.capacity) return;
+  let nextCap = soa.capacity;
+  while (nextCap < needed) nextCap *= 2;
+  const grow = (old, scale = 1) => {
+    const next = new old.constructor(nextCap * scale);
+    next.set(old);
+    return next;
+  };
+  soa.nodeIds = grow(soa.nodeIds);
+  soa.flags = grow(soa.flags);
+  soa.lineCount = grow(soa.lineCount);
+  soa.boxIds = grow(soa.boxIds);
+  soa.x = grow(soa.x);
+  soa.y = grow(soa.y);
+  soa.w = grow(soa.w);
+  soa.h = grow(soa.h);
+  soa.contentX = grow(soa.contentX);
+  soa.contentY = grow(soa.contentY);
+  soa.contentW = grow(soa.contentW);
+  soa.contentH = grow(soa.contentH);
+  soa.baselineY = grow(soa.baselineY);
+  soa.boxRect = grow(soa.boxRect, 4);
+  soa.boxContent = grow(soa.boxContent, 4);
+  soa.raw = grow(soa.raw, AUDIT_OUTPUT_STRIDE);
+  soa.capacity = nextCap;
+}
+
+function copySharedOutputToSoa(soa, sharedFloats, boxCount, stride) {
+  ensureSoaCapacity(soa, boxCount);
+  soa.raw.set(sharedFloats.subarray(0, boxCount * stride));
+  const src = soa.raw;
+  const nodeIds = soa.nodeIds;
+  const xs = soa.x;
+  const ys = soa.y;
+  const ws = soa.w;
+  const hs = soa.h;
+  const cxs = soa.contentX;
+  const cys = soa.contentY;
+  const cws = soa.contentW;
+  const chs = soa.contentH;
+  const bls = soa.baselineY;
+  const flags = soa.flags;
+  const lineCounts = soa.lineCount;
+  const boxIds = soa.boxIds;
+  const rects = soa.boxRect;
+  const contents = soa.boxContent;
+  for (let i = 0, p = 0; i < boxCount; i += 1, p += stride) {
+    const id = src[p] >>> 0;
+    nodeIds[i] = id;
+    boxIds[i] = id;
+    const x = src[p + 1];
+    const y = src[p + 2];
+    const w = src[p + 3];
+    const h = src[p + 4];
+    const cx = src[p + 5];
+    const cy = src[p + 6];
+    const cw = src[p + 7];
+    const ch = src[p + 8];
+    xs[i] = x;
+    ys[i] = y;
+    ws[i] = w;
+    hs[i] = h;
+    cxs[i] = cx;
+    cys[i] = cy;
+    cws[i] = cw;
+    chs[i] = ch;
+    bls[i] = src[p + 9];
+    flags[i] = src[p + 10] >>> 0;
+    lineCounts[i] = src[p + 11] >>> 0;
+    const q = i * 4;
+    rects[q] = x;
+    rects[q + 1] = y;
+    rects[q + 2] = w;
+    rects[q + 3] = h;
+    contents[q] = cx;
+    contents[q + 1] = cy;
+    contents[q + 2] = cw;
+    contents[q + 3] = ch;
+  }
+  soa.boxCount = boxCount;
+}
+
+export function validateAuditWasmExports(candidate) {
+  const api = candidate && candidate.exports && !isExportsObject(candidate)
+    ? candidate.exports
+    : candidate;
+  if (!api || typeof api !== 'object') {
+    throw new AuditKernelSessionError('audit wasm exports object is required', { code: 'WASM_ABI' });
+  }
+  for (const name of REQUIRED_EXPORTS) {
+    if (typeof api[name] !== 'function') {
+      throw new AuditKernelSessionError(`audit wasm export ${name} is missing or not a function`, { code: 'WASM_ABI' });
+    }
+  }
+  if (!api.memory || !api.memory.buffer) {
+    throw new AuditKernelSessionError('audit wasm exports.memory must expose an ArrayBuffer buffer', { code: 'WASM_ABI' });
+  }
+  return api;
+}
+
+export async function instantiateAuditWasm(source, imports = {}) {
+  if (typeof WebAssembly === 'undefined') {
+    throw new AuditKernelSessionError('WebAssembly API is unavailable in this host', { code: 'WASM_UNAVAILABLE' });
+  }
+  if (source instanceof WebAssembly.Instance) return validateAuditWasmExports(source.exports);
+  if (isExportsObject(source)) return validateAuditWasmExports(source);
+  if (source && isExportsObject(source.exports)) return validateAuditWasmExports(source.exports);
+  if (typeof WebAssembly.Module !== 'undefined' && source instanceof WebAssembly.Module) {
+    return validateAuditWasmExports(new WebAssembly.Instance(source, imports || {}).exports);
+  }
+  if (isByteSource(source)) {
+    const result = await WebAssembly.instantiate(source, imports || {});
+    return validateAuditWasmExports(result.instance ? result.instance.exports : result);
+  }
+  throw new AuditKernelSessionError('unsupported wasm source: expected bytes, ArrayBuffer, Module, Instance, or exports', {
+    code: 'WASM_SOURCE',
+  });
+}
+
+export class AuditKernelSession {
+  constructor(api, options = {}) {
+    this.exports = validateAuditWasmExports(api);
+    this.options = options || {};
+    this._disposed = false;
+    this._nextSessionId = 1;
+    this._trees = new Map();
+
+    this._styleIds = new Map();
+    this._stylesById = new Map();
+    this._nextStyleId = 1;
+    this._registerStyle({});
+
+    this._textIds = new Map();
+    this._nextTextId = 1;
+
+    this._inputScratch = new Uint8Array(8192);
+    this._styleScratch = new Uint8Array(16384);
+    this._auxScratch = new Uint8Array(16384);
+    this._auxLength = 0;
+    this._soa = createSoaBuffers(this.options.capacity || 256);
+    this._stats = {
+      fullCount: 0,
+      deltaCount: 0,
+      resyncCount: 0,
+      resyncRecoveredCount: 0,
+      sessionFreeCount: 0,
+      maxInputCapacity: 0,
+      maxStyleCapacity: 0,
+      maxAuxCapacity: 0,
+    };
+  }
+
+  get stats() {
+    return { ...this._stats };
+  }
+
+  get soa() {
+    return this._buildPublicSoa(0, null);
+  }
+
+  _assertAlive() {
+    if (this._disposed) throw new AuditKernelSessionError('session binding is disposed', { code: 'DISPOSED' });
+  }
+
+  _allocSessionId() {
+    for (let attempt = 0; attempt < 100000; attempt += 1) {
+      const id = this._nextSessionId >>> 0 || 1;
+      this._nextSessionId = (id + 1) >>> 0 || 1;
+      let used = false;
+      for (const rec of this._trees.values()) {
+        if (rec.sessionId === id) {
+          used = true;
+          break;
+        }
+      }
+      if (!used) return id;
+    }
+    throw new AuditKernelSessionError('no free u32 session id', { code: 'SESSION_ID_EXHAUSTED' });
+  }
+
+  _registerStyle(styleObj) {
+    const style = normalizeStyle(styleObj || {});
+    const key = styleContentKey(style);
+    const existing = this._styleIds.get(key);
+    if (existing !== undefined) return { id: existing, style, isNew: false };
+    const id = this._nextStyleId++;
+    if (id === 0 || id >= MAX_EXACT_F32_ID) {
+      throw new AuditKernelSessionError('style_id space exhausted', { code: 'STYLE_ID_EXHAUSTED' });
+    }
+    this._styleIds.set(key, id);
+    this._stylesById.set(id, style);
+    return { id, style, isNew: true };
+  }
+
+  _internTextBundle(bundle) {
+    const key = textBundleContentKey(bundle);
+    let id = this._textIds.get(key);
+    if (id === undefined) {
+      id = this._nextTextId++;
+      this._textIds.set(key, id);
+    }
+    return id;
+  }
+
+  _resolveStyleId(raw, fallbackStyleId) {
+    if (raw === undefined || raw === null) return fallbackStyleId || this._registerStyle({}).id;
+    if (isPlainObject(raw)) return this._registerStyle(raw).id;
+    if (typeof raw === 'number' && this._stylesById.has(raw)) return raw;
+    throw new TypeError(`cannot resolve styleId from ${String(raw)}`);
+  }
+
+  _resetAux() {
+    this._auxLength = 0;
+  }
+
+  _auxReserve(extra) {
+    if (this._auxLength + extra <= this._auxScratch.length) return;
+    let next = this._auxScratch.length;
+    while (next < this._auxLength + extra) next *= 2;
+    const grown = new Uint8Array(next);
+    grown.set(this._auxScratch.subarray(0, this._auxLength));
+    this._auxScratch = grown;
+  }
+
+  _auxPushBytes(bytes) {
+    this._auxReserve(bytes.byteLength);
+    this._auxScratch.set(bytes, this._auxLength);
+    const offset = this._auxLength;
+    this._auxLength += bytes.byteLength;
+    return offset;
+  }
+
+  _auxPushFontMetrics(fm) {
+    this._auxReserve(35);
+    const view = new DataView(this._auxScratch.buffer);
+    let p = this._auxLength;
+    view.setFloat32(p, fm.ascent || 0, true); p += 4;
+    view.setFloat32(p, fm.descent || 0, true); p += 4;
+    view.setFloat32(p, fm.strutAscent || 0, true); p += 4;
+    if (fm.normalLineHeight == null) { this._auxScratch[p] = 0; p += 1; }
+    else { this._auxScratch[p] = 1; view.setFloat32(p + 1, fm.normalLineHeight, true); p += 5; }
+    view.setFloat32(p, fm.lineAscent || 0, true); p += 4;
+    view.setFloat32(p, fm.lineBoxHeight || 0, true); p += 4;
+    if (fm.primaryNormalLineHeight == null) { this._auxScratch[p] = 0; p += 1; }
+    else { this._auxScratch[p] = 1; view.setFloat32(p + 1, fm.primaryNormalLineHeight, true); p += 5; }
+    if (fm.primaryLineAscent == null) { this._auxScratch[p] = 0; p += 1; }
+    else { this._auxScratch[p] = 1; view.setFloat32(p + 1, fm.primaryLineAscent, true); p += 5; }
+    const offset = this._auxLength;
+    this._auxLength = p;
+    return offset;
+  }
+
+  _writeStyleBuffer(styleIdsToUpload) {
+    if (styleIdsToUpload.length === 0) {
+      this._styleScratch[0] = 0;
+      this._styleScratch[1] = 0;
+      this._styleScratch[2] = 0;
+      this._styleScratch[3] = 0;
+      return 4;
+    }
+    const encoded = styleIdsToUpload.map((id) => ({ id, bytes: encodeStyleRecord(this._stylesById.get(id)) }));
+    let total = 4;
+    for (const entry of encoded) total += 8 + entry.bytes.byteLength;
+    if (total > this._styleScratch.length) {
+      let cap = this._styleScratch.length;
+      while (cap < total) cap *= 2;
+      this._styleScratch = new Uint8Array(cap);
+    }
+    const buf = this._styleScratch;
+    const view = new DataView(buf.buffer);
+    view.setUint32(0, encoded.length, true);
+    let pos = 4;
+    for (const entry of encoded) {
+      view.setUint32(pos, entry.id, true);
+      view.setUint32(pos + 4, entry.bytes.byteLength, true);
+      pos += 8;
+      buf.set(entry.bytes, pos);
+      pos += entry.bytes.byteLength;
+    }
+    return pos;
+  }
+
+  _ensureInputScratch(byteLength) {
+    if (this._inputScratch.length < byteLength) {
+      let cap = this._inputScratch.length;
+      while (cap < byteLength) cap *= 2;
+      this._inputScratch = new Uint8Array(cap);
+    }
+  }
+
+  _writeNodeRecord(base, rec) {
+    const view = new DataView(this._inputScratch.buffer);
+    const p = base;
+    view.setUint32(p + 0, rec.kernelNodeId >>> 0, true);
+    view.setInt32(p + 4, rec.parentLocal | 0, true);
+    view.setUint32(p + 8, rec.styleId >>> 0, true);
+    view.setUint32(p + 12, rec.flags >>> 0, true);
+    view.setUint32(p + 16, (rec.textBundleOff || 0) >>> 0, true);
+    view.setUint32(p + 20, rec.order >>> 0, true);
+    view.setUint32(p + 24, (rec.firstFontOff || 0) >>> 0, true);
+    view.setUint32(p + 28, (rec.firstStyleId || 0) >>> 0, true);
+    view.setFloat32(p + 32, rec.intrinsicW || 0, true);
+    view.setFloat32(p + 36, rec.intrinsicH || 0, true);
+    view.setUint32(p + 40, (rec.colSpan || 1) >>> 0, true);
+    view.setUint32(p + 44, (rec.rowSpan || 1) >>> 0, true);
+    view.setUint32(p + 48, (rec.tagOff || 0) >>> 0, true);
+    view.setUint32(p + 52, (rec.tagLen || 0) >>> 0, true);
+    view.setUint32(p + 56, (rec.parentKernelNodeId || 0) >>> 0, true);
+    view.setUint32(p + 60, 0, true);
+  }
+
+  _writeBuffersToWasm(inputByteLength, styleByteLength) {
+    const api = this.exports;
+    api.audit_input_ensure_capacity(Math.max(64, inputByteLength));
+    api.audit_style_ensure_capacity(Math.max(64, styleByteLength, 4));
+    api.audit_aux_ensure_capacity(Math.max(64, this._auxLength));
+
+    this._stats.maxInputCapacity = Math.max(this._stats.maxInputCapacity, api.audit_input_capacity() >>> 0);
+    this._stats.maxStyleCapacity = Math.max(this._stats.maxStyleCapacity, api.audit_style_capacity() >>> 0);
+    this._stats.maxAuxCapacity = Math.max(this._stats.maxAuxCapacity, api.audit_aux_capacity() >>> 0);
+
+    const buffer = api.memory.buffer;
+    if (inputByteLength > 0) {
+      const inputPtr = api.audit_input_ptr() >>> 0;
+      new Uint8Array(buffer, inputPtr, inputByteLength).set(this._inputScratch.subarray(0, inputByteLength));
+    }
+    const styleWriteLen = Math.max(4, styleByteLength);
+    {
+      const stylePtr = api.audit_style_ptr() >>> 0;
+      new Uint8Array(buffer, stylePtr, styleWriteLen).set(this._styleScratch.subarray(0, styleWriteLen));
+    }
+    if (this._auxLength > 0) {
+      const auxPtr = api.audit_aux_ptr() >>> 0;
+      new Uint8Array(buffer, auxPtr, this._auxLength).set(this._auxScratch.subarray(0, this._auxLength));
+    }
+  }
+
+  _resolveTree(treeKey, required = true) {
+    const record = this._trees.get(treeKey);
+    if (!record && required) {
+      throw new AuditKernelSessionError(`treeKey '${String(treeKey)}' is not mounted; call mountTree first`, {
+        code: 'TREE_NOT_MOUNTED',
+        treeKey,
+      });
+    }
+    return record;
+  }
+
+  _emptyModel(viewport) {
+    return {
+      viewport,
+      nodes: new Map(),
+      roots: [],
+      orderedNodes: [],
+      nodeIdByKey: new Map(),
+      keyByNodeId: new Map(),
+      nextKernelNodeId: 1,
+    };
+  }
+
+  _buildModelFromDescriptor(record, descriptor) {
+    const vpRaw = descriptor.viewport || (descriptor.width !== undefined ? {
+      width: descriptor.width,
+      height: descriptor.height,
+      dpr: descriptor.dpr === undefined ? 1 : descriptor.dpr,
+    } : (record ? record.viewport : { width: 800, height: 600, dpr: 1 }));
+    const viewport = normalizeViewport({
+      width: vpRaw.width,
+      height: vpRaw.height,
+      dpr: vpRaw.dpr === undefined ? 1 : vpRaw.dpr,
+    });
+
+    const model = this._emptyModel(viewport);
+    if (record) {
+      model.nodeIdByKey = new Map(record.nodeIdByKey);
+      model.keyByNodeId = new Map(record.keyByNodeId);
+      model.nextKernelNodeId = record.nextKernelNodeId || 1;
+    }
+
+    const inputNodes = Array.isArray(descriptor.nodes)
+      ? descriptor.nodes
+      : descriptor.nodes instanceof Map
+        ? Array.from(descriptor.nodes.values())
+        : isPlainObject(descriptor.nodes)
+          ? Object.values(descriptor.nodes)
+          : [];
+
+    const explicitRoots = Array.isArray(descriptor.roots)
+      ? descriptor.roots.map((k) => extractExternalKey(k))
+      : null;
+
+    const aliasToKey = new Map();
+    const keys = new Array(inputNodes.length);
+    for (let i = 0; i < inputNodes.length; i += 1) {
+      const raw = inputNodes[i];
+      const key = extractExternalKey(raw);
+      if (key === undefined || key === null) throw new TypeError('mountTree: node key must not be null/undefined');
+      keys[i] = key;
+      if (!model.nodeIdByKey.has(key)) {
+        if (model.nextKernelNodeId >= MAX_EXACT_F32_ID) {
+          throw new AuditKernelSessionError('kernel node_id exhausted', { code: 'NODE_ID_EXHAUSTED' });
+        }
+        const id = model.nextKernelNodeId++;
+        model.nodeIdByKey.set(key, id);
+        model.keyByNodeId.set(id, key);
+      }
+      aliasToKey.set(key, key);
+      if (raw && typeof raw === 'object') {
+        for (const prop of ['id', 'nodeId', 'node_id']) {
+          if (raw[prop] !== undefined && !aliasToKey.has(raw[prop])) aliasToKey.set(raw[prop], key);
+        }
+      }
+    }
+
+    const resolveRefKey = (ref) => {
+      if (ref === undefined || ref === null || ref === ROOT_SENTINEL || ref === -1) return null;
+      const target = extractExternalKey(ref);
+      if (aliasToKey.has(target)) return aliasToKey.get(target);
+      if (model.nodes.has(target) || model.nodeIdByKey.has(target)) return target;
+      if (typeof target === 'number') {
+        const mappedKey = model.keyByNodeId.get(target);
+        if (mappedKey !== undefined) return mappedKey;
+      }
+      return target;
+    };
+
+    const resolveExternalKeyToKernelId = (refKey) => {
+      const mappedKey = resolveRefKey(refKey);
+      if (mappedKey === null || mappedKey === undefined) {
+        throw new AuditKernelSessionError(`unresolved node reference ${String(refKey)}`, { code: 'UNKNOWN_NODE_KEY' });
+      }
+      if (!model.nodeIdByKey.has(mappedKey)) {
+        const id = model.nextKernelNodeId++;
+        model.nodeIdByKey.set(mappedKey, id);
+        model.keyByNodeId.set(id, mappedKey);
+      }
+      return model.nodeIdByKey.get(mappedKey);
+    };
+
+    for (let idx = 0; idx < inputNodes.length; idx += 1) {
+      const raw = inputNodes[idx];
+      const extKey = keys[idx];
+      const kernelNodeId = model.nodeIdByKey.get(extKey);
+      const parentRef = pickField(raw, ['parentKey', 'parent_key', 'parentId', 'parent_id', 'parent'], undefined);
+      const parentKey = resolveRefKey(parentRef);
+
+      const styleRaw = raw.style !== undefined ? raw.style : (raw.computedStyle !== undefined ? raw.computedStyle : raw.styleId);
+      const styleId = this._resolveStyleId(styleRaw, undefined);
+      const bundle = normalizeBundleForNode(raw, resolveExternalKeyToKernelId);
+      const textRef = this._internTextBundle(bundle);
+
+      let firstLine = null;
+      const firstLineRaw = pickField(raw, ['firstLine', 'first_line'], undefined);
+      if (firstLineRaw != null) {
+        firstLine = normalizeFirstLineInput(firstLineRaw, undefined, (s, fb) => this._resolveStyleId(s, fb));
+      }
+
+      const intrinsicRaw = raw.intrinsic;
+      const orderRaw = pickField(raw, ['order', 'orderIndex', 'order_index'], undefined);
+      const node = {
+        key: extKey,
+        kernelNodeId,
+        id: kernelNodeId,
+        parentKey: model.nodes.has(extKey) && parentKey === null ? null : (parentKey === extKey ? null : parentKey),
+        parentKernelNodeId: null,
+        order: orderRaw === undefined ? idx : (Number(orderRaw) >>> 0),
+        styleId,
+        textRef,
+        bundle,
+        bundleKey: textBundleContentKey(bundle),
+        tag: String(pickField(raw, ['tag'], '') || ''),
+        colSpan: (pickField(raw, ['colSpan', 'col_span'], 1) || 1) >>> 0,
+        rowSpan: (pickField(raw, ['rowSpan', 'row_span'], 1) || 1) >>> 0,
+        intrinsic: intrinsicRaw != null ? [assertFinite(intrinsicRaw[0], 'intrinsic[0]'), assertFinite(intrinsicRaw[1], 'intrinsic[1]')] : null,
+        firstLine,
+        transformContainingBlock: Boolean(pickField(raw, ['transformContainingBlock', 'transform_containing_block'], false)),
+      };
+      model.nodes.set(extKey, node);
+    }
+    const childrenMap = new Map();
+    for (const [key, node] of model.nodes) {
+      if (node.parentKey === null || !model.nodes.has(node.parentKey) || node.parentKey === key) {
+        node.parentKey = null;
+        model.roots.push(key);
+      } else {
+        if (!childrenMap.has(node.parentKey)) childrenMap.set(node.parentKey, []);
+        childrenMap.get(node.parentKey).push(key);
+      }
+    }
+
+    if (explicitRoots) {
+      const rootSet = new Set(explicitRoots);
+      for (const key of explicitRoots) {
+        if (!model.nodes.has(key)) throw new TypeError(`roots entry ${String(key)} not found in nodes`);
+        model.nodes.get(key).parentKey = null;
+      }
+      model.roots = model.roots.filter((key) => rootSet.has(key));
+      for (const key of explicitRoots) if (!model.roots.includes(key)) model.roots.push(key);
+      for (const [pKey, list] of childrenMap) {
+        childrenMap.set(pKey, list.filter((k) => model.nodes.get(k).parentKey === pKey));
+      }
+    }
+
+    const cmp = (a, b) => {
+      const na = model.nodes.get(a);
+      const nb = model.nodes.get(b);
+      return (na.order - nb.order) || (na.kernelNodeId - nb.kernelNodeId);
+    };
+    model.roots.sort(cmp);
+    for (const list of childrenMap.values()) list.sort(cmp);
+    for (let pos = 0; pos < model.roots.length; pos += 1) model.nodes.get(model.roots[pos]).order = pos;
+
+    const seen = new Set();
+    const stack = model.roots.slice().reverse();
+    while (stack.length > 0) {
+      const key = stack.pop();
+      if (seen.has(key)) throw new AuditKernelSessionError(`cycle detected at node ${String(key)}`, { code: 'CYCLE' });
+      seen.add(key);
+      const node = model.nodes.get(key);
+      model.orderedNodes.push(node);
+      const kids = childrenMap.get(key);
+      if (kids) for (let i = kids.length - 1; i >= 0; i -= 1) stack.push(kids[i]);
+    }
+    if (model.orderedNodes.length !== model.nodes.size) {
+      throw new AuditKernelSessionError('descriptor has unreachable/cyclic nodes', { code: 'CYCLE' });
+    }
+    for (const node of model.orderedNodes) {
+      node.parentKernelNodeId = node.parentKey !== null && model.nodes.has(node.parentKey)
+        ? model.nodes.get(node.parentKey).kernelNodeId
+        : null;
+    }
+    return model;
+  }
+
+  _buildFullRecords(model) {
+    this._resetAux();
+    const localIndexByKey = new Map();
+    for (let i = 0; i < model.orderedNodes.length; i += 1) {
+      localIndexByKey.set(model.orderedNodes[i].key, i);
+    }
+    const records = [];
+    for (let i = 0; i < model.orderedNodes.length; i += 1) {
+      const node = model.orderedNodes[i];
+      const tagBytes = encodeUtf8Local(node.tag || '');
+      const tagOff = this._auxPushBytes(tagBytes);
+      const textBundleOff = this._auxPushBytes(encodeTextBundle(node.bundle || EMPTY_TEXT_BUNDLE));
+      let flags = AUDIT_NODE_FLAGS.HAS_TEXT;
+      let firstFontOff = 0;
+      if (node.firstLine) {
+        flags |= AUDIT_NODE_FLAGS.FIRST_LINE;
+        if (node.firstLine.fontMetrics) {
+          flags |= AUDIT_NODE_FLAGS.HAS_FIRST_FONT_METRICS;
+          firstFontOff = this._auxPushFontMetrics(node.firstLine.fontMetrics);
+        }
+      }
+      if (node.intrinsic) flags |= AUDIT_NODE_FLAGS.HAS_INTRINSIC;
+      if (node.transformContainingBlock) flags |= AUDIT_NODE_FLAGS.TRANSFORM_CB;
+      const parentLocal = node.parentKey === null ? AUDIT_ROOT_LOCAL : localIndexByKey.get(node.parentKey);
+      if (parentLocal === undefined && node.parentKey !== null) {
+        throw new AuditKernelSessionError(`parent ${String(node.parentKey)} missing from Full snapshot`, { code: 'UNKNOWN_PARENT' });
+      }
+      records.push({
+        kernelNodeId: node.kernelNodeId,
+        parentLocal,
+        parentKernelNodeId: node.parentKernelNodeId || 0,
+        styleId: node.styleId,
+        flags,
+        order: node.order >>> 0,
+        firstStyleId: node.firstLine ? node.firstLine.styleId : 0,
+        intrinsicW: node.intrinsic ? node.intrinsic[0] : 0,
+        intrinsicH: node.intrinsic ? node.intrinsic[1] : 0,
+        colSpan: node.colSpan || 1,
+        rowSpan: node.rowSpan || 1,
+        textBundleOff,
+        firstFontOff,
+        tagOff,
+        tagLen: tagBytes.length,
+      });
+    }
+    return records;
+  }
+
+  _runCanonicalFull(record, model) {
+    const api = this.exports;
+    const viewport = model.viewport;
+    api.audit_session_new(record.sessionId, viewport.width, viewport.height, viewport.dpr || 1);
+    const records = this._buildFullRecords(model);
+    const byteLength = records.length * AUDIT_NODE_STRIDE;
+    this._ensureInputScratch(byteLength);
+    for (let i = 0; i < records.length; i += 1) {
+      this._writeNodeRecord(i * AUDIT_NODE_STRIDE, records[i]);
+    }
+    const allStyleIds = Array.from(this._stylesById.keys());
+    const styleByteLength = this._writeStyleBuffer(allStyleIds);
+    this._writeBuffersToWasm(byteLength, styleByteLength);
+    const status = api.audit_step(record.sessionId, AUDIT_STEP_FULL, records.length, viewport.width, viewport.height) | 0;
+    this._stats.fullCount += 1;
+    if (status === AUDIT_STATUS_OK) {
+      record.knownStyleIds = new Set(allStyleIds);
+      record.live = true;
+    }
+    return status;
+  }
+
+  _commitModel(record, model) {
+    record.nodes = model.nodes;
+    record.roots = model.roots;
+    record.orderedNodes = model.orderedNodes;
+    record.viewport = model.viewport;
+    record.nodeIdByKey = model.nodeIdByKey;
+    record.keyByNodeId = model.keyByNodeId;
+    record.nextKernelNodeId = model.nextKernelNodeId;
+    record.liveKeyByNodeId = new Map(model.keyByNodeId);
+    record.live = true;
+    record.hasMountedOnce = true;
+  }
+
+  mountTree(treeKey, descriptor = {}) {
+    this._assertAlive();
+    if (treeKey === undefined || treeKey === null) throw new TypeError('mountTree: treeKey is required');
+    if (!isPlainObject(descriptor)) throw new TypeError('mountTree: descriptor must be an object');
+
+    let record = this._trees.get(treeKey);
+    if (!record) {
+      record = {
+        treeKey,
+        sessionId: this._allocSessionId(),
+        nodes: new Map(),
+        roots: [],
+        orderedNodes: [],
+        nodeIdByKey: new Map(),
+        keyByNodeId: new Map(),
+        liveKeyByNodeId: new Map(),
+        nextKernelNodeId: 1,
+        viewport: { width: 800, height: 600, dpr: 1 },
+        live: false,
+        hasMountedOnce: false,
+        knownStyleIds: new Set(),
+      };
+      this._trees.set(treeKey, record);
+    }
+
+    const model = this._buildModelFromDescriptor(record, descriptor);
+    const status = this._runCanonicalFull(record, model);
+    if (status === AUDIT_STATUS_OK) {
+      this._commitModel(record, model);
+    }
+    return this._makeResult(status, model.viewport, {
+      kind: 'full',
+      treeKey,
+      keyByNodeId: status === AUDIT_STATUS_OK ? record.liveKeyByNodeId : model.keyByNodeId,
+      resyncRecovered: false,
+    });
+  }
+
+  _publicNodeToRaw(node) {
+    return {
+      key: node.key,
+      parentKey: node.parentKey,
+      order: node.order,
+      style: this._stylesById.get(node.styleId) || {},
+      textBundle: node.bundle,
+      tag: node.tag,
+      colSpan: node.colSpan,
+      rowSpan: node.rowSpan,
+      intrinsic: node.intrinsic,
+      firstLine: node.firstLine,
+      transformContainingBlock: node.transformContainingBlock,
+    };
+  }
+
+  _applyPatchToModel(record, patch) {
+    const committedNodes = record.nodes;
+    const nodes = new Map();
+    for (const [k, n] of committedNodes) {
+      const copy = { ...n };
+      delete copy._meta;
+      nodes.set(k, copy);
+    }
+    const nodeIdByKey = new Map(record.nodeIdByKey);
+    const keyByNodeId = new Map(record.keyByNodeId);
+    let nextKernelNodeId = record.nextKernelNodeId || 1;
+    let viewport = record.viewport;
+    let forceFull = !record.live || !record.hasMountedOnce;
+    const touchedKeys = new Set();
+    const removedKeys = [];
+
+    const vpPatch = patch.viewport;
+    if (vpPatch || patch.width !== undefined || patch.height !== undefined) {
+      const w = vpPatch && vpPatch.width !== undefined ? vpPatch.width : (patch.width !== undefined ? patch.width : viewport.width);
+      const h = vpPatch && vpPatch.height !== undefined ? vpPatch.height : (patch.height !== undefined ? patch.height : viewport.height);
+      const d = vpPatch && vpPatch.dpr !== undefined ? vpPatch.dpr : (patch.dpr !== undefined ? patch.dpr : (viewport.dpr || 1));
+      viewport = normalizeViewport({ width: w, height: h, dpr: d });
+    }
+
+    const mapExternalFromRef = (ref) => {
+      if (ref === undefined || ref === null || ref === ROOT_SENTINEL || ref === -1) return null;
+      const target = extractExternalKey(ref);
+      if (nodes.has(target)) return target;
+      if (typeof target === 'number' && keyByNodeId.has(target)) return keyByNodeId.get(target);
+      return target;
+    };
+
+    const resolveExternalKeyToKernelId = (refKey) => {
+      const key = mapExternalFromRef(refKey);
+      if (key === null || key === undefined) {
+        throw new AuditKernelSessionError(`unknown node reference ${String(refKey)} in patch`, { code: 'UNKNOWN_NODE_KEY' });
+      }
+      if (!nodeIdByKey.has(key)) {
+        if (nextKernelNodeId >= MAX_EXACT_F32_ID) throw new RangeError('kernel node_id exhausted');
+        const id = nextKernelNodeId++;
+        nodeIdByKey.set(key, id);
+        keyByNodeId.set(id, key);
+      }
+      return nodeIdByKey.get(key);
+    };
+
+    const removedKeySet = new Set();
+
+    const applyNodeUpsert = (raw, defaultIncludeParent = false) => {
+      const extKey = extractExternalKey(raw);
+      if (extKey === undefined || extKey === null) throw new TypeError('patch node entry requires key or id');
+      const committed = committedNodes.get(extKey) || null;
+      const prevNode = nodes.get(extKey) || null;
+
+      if (!prevNode && removedKeySet.has(extKey)) {
+        // Same-batch remove then re-insert of the same external key: rebuild via Full for clean slot mapping.
+        forceFull = true;
+      }
+
+      let kernelNodeId = prevNode
+        ? prevNode.kernelNodeId
+        : (removedKeySet.has(extKey) ? 0 : (nodeIdByKey.get(extKey) || 0));
+      if (!kernelNodeId) {
+        kernelNodeId = nextKernelNodeId++;
+        if (nextKernelNodeId >= MAX_EXACT_F32_ID) throw new RangeError('kernel node_id exhausted');
+        nodeIdByKey.set(extKey, kernelNodeId);
+        keyByNodeId.set(kernelNodeId, extKey);
+      }
+
+      // Compute current values by inheriting omitted fields from the current working node, then
+      // diff against the pre-batch committed snapshot (committed) to derive dirty/change flags.
+      let styleId = prevNode ? prevNode.styleId : (committed ? committed.styleId : this._registerStyle({}).id);
+      const styleRaw = raw.style !== undefined ? raw.style : (raw.computedStyle !== undefined ? raw.computedStyle : raw.styleId);
+      if (styleRaw !== undefined) styleId = this._resolveStyleId(styleRaw, styleId);
+      const styleChanged = !committed || committed.styleId !== styleId;
+
+      const bundleInputPresent = raw.text !== undefined || raw.textBundle !== undefined || raw.text_bundle !== undefined
+        || raw.bundle !== undefined || raw.inline !== undefined || raw.textMetrics !== undefined || raw.fontMetrics !== undefined;
+      const bundle = bundleInputPresent
+        ? normalizeBundleForNode(raw, resolveExternalKeyToKernelId)
+        : (prevNode ? prevNode.bundle : (committed ? committed.bundle : normalizeBundleForNode(raw, resolveExternalKeyToKernelId)));
+      const bundleKey = textBundleContentKey(bundle);
+      const textChanged = !committed || committed.bundleKey !== bundleKey;
+      const textRef = this._internTextBundle(bundle);
+
+      let parentKey = prevNode ? prevNode.parentKey : (committed ? committed.parentKey : null);
+      let includeParent = defaultIncludeParent || !committed;
+      const hasParentField = Object.prototype.hasOwnProperty.call(raw, 'parentKey')
+        || Object.prototype.hasOwnProperty.call(raw, 'parentId')
+        || Object.prototype.hasOwnProperty.call(raw, 'parent')
+        || Object.prototype.hasOwnProperty.call(raw, 'newParentId');
+      if (hasParentField) {
+        const rawParent = raw.parentKey !== undefined ? raw.parentKey
+          : raw.parentId !== undefined ? raw.parentId
+          : raw.newParentId !== undefined ? raw.newParentId : raw.parent;
+        const mapped = mapExternalFromRef(rawParent);
+        if (mapped !== parentKey) includeParent = true;
+        parentKey = mapped;
+      }
+
+      const orderRaw = pickField(raw, ['order', 'orderIndex'], undefined);
+      const order = orderRaw !== undefined ? (Number(orderRaw) >>> 0) : (prevNode ? prevNode.order : (committed ? committed.order : 0));
+      const orderChangedVsWorking = prevNode && orderRaw !== undefined && (Number(orderRaw) >>> 0) !== prevNode.order;
+      const orderChanged = orderRaw !== undefined && (!committed || (Number(orderRaw) >>> 0) !== committed.order || orderChangedVsWorking);
+      if (orderChanged) includeParent = true;
+
+      const tag = pickField(raw, ['tag'], prevNode ? prevNode.tag : (committed ? committed.tag : ''));
+      const tagChanged = Boolean(committed) && String(tag || '') !== String(committed.tag || '');
+
+      const intrinsicRaw = raw.intrinsic !== undefined ? raw.intrinsic : (prevNode ? prevNode.intrinsic : (committed ? committed.intrinsic : null));
+      const intrinsic = intrinsicRaw != null ? [assertFinite(intrinsicRaw[0], 'intrinsic[0]'), assertFinite(intrinsicRaw[1], 'intrinsic[1]')] : null;
+
+      const hasFirstLineField = Object.prototype.hasOwnProperty.call(raw, 'firstLine') || Object.prototype.hasOwnProperty.call(raw, 'first_line');
+      const firstLineRaw = raw.firstLine !== undefined ? raw.firstLine : (raw.first_line !== undefined ? raw.first_line : (prevNode ? prevNode.firstLine : (committed ? committed.firstLine : null)));
+      let firstLine = null;
+      if (firstLineRaw != null) {
+        firstLine = hasFirstLineField || !prevNode
+          ? normalizeFirstLineInput(firstLineRaw, prevNode && prevNode.firstLine ? prevNode.firstLine.styleId : undefined, (s, fb) => this._resolveStyleId(s, fb))
+          : prevNode.firstLine;
+      }
+      const firstLineChanged = Boolean(committed) && (JSON.stringify(committed.firstLine || null) !== JSON.stringify(firstLine || null));
+
+      const colSpan = (pickField(raw, ['colSpan', 'col_span'], prevNode ? prevNode.colSpan : (committed ? committed.colSpan : 1)) || 1) >>> 0;
+      const rowSpan = (pickField(raw, ['rowSpan', 'row_span'], prevNode ? prevNode.rowSpan : (committed ? committed.rowSpan : 1)) || 1) >>> 0;
+      const spanChanged = Boolean(committed) && (committed.colSpan !== colSpan || committed.rowSpan !== rowSpan);
+      const transformContainingBlock = raw.transformContainingBlock !== undefined
+        ? Boolean(raw.transformContainingBlock)
+        : Boolean(prevNode ? prevNode.transformContainingBlock : (committed ? committed.transformContainingBlock : false));
+
+      let opFlags = 0;
+      if (committed && tagChanged) opFlags |= AUDIT_NODE_FLAGS.SET_TAG;
+      if (committed && spanChanged) opFlags |= AUDIT_NODE_FLAGS.SET_SPAN;
+      if (committed && hasFirstLineField && !firstLine) opFlags |= AUDIT_NODE_FLAGS.CLEAR_FIRST_LINE;
+      if (hasFirstLineField && firstLine) opFlags &= ~AUDIT_NODE_FLAGS.CLEAR_FIRST_LINE;
+      if (styleChanged) opFlags |= AUDIT_NODE_FLAGS.SET_STYLE;
+      if (!committed) opFlags |= AUDIT_NODE_FLAGS.IS_NEW;
+      const parentChanged = !committed || parentKey !== committed.parentKey;
+      if (parentChanged || orderChanged) opFlags |= AUDIT_NODE_FLAGS.MOVE;
+      if (raw.replaceChildren) opFlags |= AUDIT_NODE_FLAGS.REPLACE_CHILDREN;
+
+      const prevMeta = prevNode && prevNode._meta
+        ? prevNode._meta
+        : { includeText: false, includeParent: false, includeFirstLine: false, extraFlags: 0 };
+      const mergedMeta = {
+        includeText: Boolean(prevMeta.includeText) || !committed || textChanged || bundleInputPresent,
+        includeParent: Boolean(prevMeta.includeParent) || includeParent,
+        includeFirstLine: Boolean(prevMeta.includeFirstLine) || !committed || (hasFirstLineField && (firstLine !== null || firstLineChanged)),
+        extraFlags: (prevMeta.extraFlags | opFlags) & ~(
+          (hasFirstLineField && firstLine) ? AUDIT_NODE_FLAGS.CLEAR_FIRST_LINE : 0
+        ),
+      };
+
+      const node = {
+        key: extKey,
+        kernelNodeId,
+        id: kernelNodeId,
+        parentKey,
+        parentId: parentKey === null ? null : resolveExternalKeyToKernelId(parentKey),
+        order,
+        styleId,
+        textRef,
+        bundle,
+        bundleKey,
+        tag: String(tag || ''),
+        colSpan,
+        rowSpan,
+        intrinsic,
+        firstLine,
+        transformContainingBlock,
+        _meta: mergedMeta,
+      };
+      nodes.set(extKey, node);
+      touchedKeys.add(extKey);
+    };
+
+    const removeRef = (ref) => {
+      const key = mapExternalFromRef(ref);
+      if (!nodes.has(key)) return;
+      const subtreeKeys = new Set([key]);
+      let grew = true;
+      while (grew) {
+        grew = false;
+        for (const [k, node] of nodes) {
+          if (!subtreeKeys.has(k) && node.parentKey !== null && subtreeKeys.has(node.parentKey)) {
+            subtreeKeys.add(k);
+            grew = true;
+          }
+        }
+      }
+      for (const k of subtreeKeys) {
+        if (nodes.has(k)) {
+          nodes.delete(k);
+          removedKeys.push(k);
+          removedKeySet.add(k);
+          // Also drop any pending delta touches for removed nodes
+          if (nodes.get(k) && nodes.get(k)._meta) nodes.get(k)._meta = null;
+        }
+      }
+    };
+
+    for (const ref of patch.remove || patch.removeKeys || []) removeRef(ref);
+
+    const rawNodes = Array.isArray(patch.nodes)
+      ? patch.nodes
+      : patch.nodes instanceof Map
+        ? Array.from(patch.nodes.values())
+        : (patch.node ? [patch.node] : []);
+    for (const raw of rawNodes) {
+      if (raw && raw.remove === true) removeRef(extractExternalKey(raw));
+      else applyNodeUpsert(raw, raw && raw.parentKey !== undefined);
+    }
+
+    const ops = Array.isArray(patch.ops) ? patch.ops : [];
+    for (const op of ops) {
+      if (!isPlainObject(op)) throw new TypeError('patch op must be an object');
+      const opName = String(pickField(op, ['op', 'type', 'kind'], '')).toLowerCase().replace(/_/g, '');
+      switch (opName) {
+        case 'setviewport': {
+          const vpRaw = op.viewport || op;
+          viewport = normalizeViewport({
+            width: vpRaw.width === undefined ? viewport.width : vpRaw.width,
+            height: vpRaw.height === undefined ? viewport.height : vpRaw.height,
+            dpr: vpRaw.dpr === undefined ? (viewport.dpr || 1) : vpRaw.dpr,
+          });
+          break;
+        }
+        case 'setstyle': {
+          const ref = pickField(op, ['key', 'nodeId', 'node_id', 'id']);
+          const key = mapExternalFromRef(ref);
+          const prev = nodes.get(key);
+          const st = op.style !== undefined ? op.style : (this._stylesById.get(op.styleId) || {});
+          if (!prev) throw new AuditKernelSessionError(`SetStyle on unknown node ${String(key)}`, { code: 'UNKNOWN_NODE_KEY' });
+          applyNodeUpsert({ key, style: st }, false);
+          break;
+        }
+        case 'settext': {
+          const ref = pickField(op, ['key', 'nodeId', 'node_id', 'id']);
+          const key = mapExternalFromRef(ref);
+          const prev = nodes.get(key);
+          if (!prev) throw new AuditKernelSessionError(`SetText on unknown node ${String(key)}`, { code: 'UNKNOWN_NODE_KEY' });
+          const textInput = op.bundle || op.textBundle || (op.text !== undefined ? op.text : '');
+          if (typeof textInput === 'string') {
+            applyNodeUpsert({
+              key,
+              text: textInput,
+              advances: op.advances,
+              fontMetrics: op.fontMetrics || (prev.bundle && prev.bundle.fontMetrics),
+              textMetrics: op.textMetrics,
+            }, false);
+          } else {
+            applyNodeUpsert({ key, textBundle: textInput }, false);
+          }
+          break;
+        }
+        case 'insertnode':
+        case 'insert': {
+          applyNodeUpsert(op.record || op.node || op, true);
+          break;
+        }
+        case 'removesubtree':
+        case 'remove':
+        case 'removenode': {
+          removeRef(pickField(op, ['key', 'nodeId', 'node_id', 'id']));
+          break;
+        }
+        case 'movenode':
+        case 'move': {
+          const ref = pickField(op, ['key', 'nodeId', 'node_id', 'id']);
+          const key = mapExternalFromRef(ref);
+          const prev = nodes.get(key);
+          if (!prev) throw new AuditKernelSessionError(`Move on unknown node ${String(key)}`, { code: 'UNKNOWN_NODE_KEY' });
+          const newParentRaw = op.parentKey !== undefined ? op.parentKey : (op.parentId !== undefined ? op.parentId : op.parent);
+          const order = op.order === undefined ? prev.order : (Number(op.order) >>> 0);
+          applyNodeUpsert({
+            ...this._publicNodeToRaw(prev),
+            parentKey: newParentRaw === null ? null : mapExternalFromRef(newParentRaw),
+            order,
+          }, true);
+          break;
+        }
+        case 'setchildrenorder': {
+          const parentRef = pickField(op, ['parentKey', 'parentId', 'parent'], null);
+          const parentKey = parentRef === null ? null : mapExternalFromRef(parentRef);
+          const childRefs = op.childKeys || op.childIds || op.children || op.ids || [];
+          for (let i = 0; i < childRefs.length; i += 1) {
+            const ck = mapExternalFromRef(childRefs[i]);
+            const childNode = nodes.get(ck);
+            if (!childNode) throw new AuditKernelSessionError(`child ${String(ck)} not found`, { code: 'UNKNOWN_NODE_KEY' });
+            applyNodeUpsert({ ...this._publicNodeToRaw(childNode), parentKey, order: i }, true);
+          }
+          break;
+        }
+        case 'replacechildren': {
+          const parentRef = pickField(op, ['parentKey', 'parentId', 'parent'], null);
+          const parentKey = parentRef === null ? null : mapExternalFromRef(parentRef);
+          const childRefs = op.childKeys || op.childIds || op.children || op.ids || [];
+          // Snapshot child descriptors BEFORE removing any subtree so cross-level descendants never fail lookup.
+          const collected = [];
+          for (let i = 0; i < childRefs.length; i += 1) {
+            const ck = mapExternalFromRef(childRefs[i]);
+            const found = nodes.get(ck) || committedNodes.get(ck) || null;
+            if (!found) throw new AuditKernelSessionError(`child ${String(ck)} not found`, { code: 'UNKNOWN_NODE_KEY' });
+            collected.push({ key: ck, node: { ...found } });
+          }
+          const keepKeys = new Set(collected.map((entry) => entry.key));
+          const toRemove = [];
+          for (const [k, n] of nodes) {
+            if (n.parentKey === parentKey && !keepKeys.has(k)) toRemove.push(k);
+          }
+          for (const k of toRemove) removeRef(k);
+          for (let i = 0; i < collected.length; i += 1) {
+            const { key: ck, node: saved } = collected[i];
+            applyNodeUpsert({
+              ...this._publicNodeToRaw(saved),
+              key: ck,
+              parentKey,
+              order: i,
+            }, true);
+          }
+          forceFull = true;
+          break;
+        }
+        case 'reset': {
+          for (const key of Array.from(nodes.keys())) removeRef(key);
+          forceFull = true;
+          break;
+        }
+        case 'invalidate': {
+          const nodeRef = op.key !== undefined ? op.key : op.nodeId;
+          if (nodeRef !== null && nodeRef !== undefined) {
+            const key = mapExternalFromRef(nodeRef);
+            if (nodes.has(key)) {
+              const prev = nodes.get(key);
+              applyNodeUpsert({ ...this._publicNodeToRaw(prev) }, false);
+              const n = nodes.get(key);
+              if (!n._meta) n._meta = { includeText: false, includeParent: false, includeFirstLine: false, extraFlags: 0 };
+              n._meta = {
+                includeText: Boolean(n._meta.includeText),
+                includeParent: Boolean(n._meta.includeParent),
+                includeFirstLine: Boolean(n._meta.includeFirstLine),
+                extraFlags: (n._meta.extraFlags || 0) | AUDIT_NODE_FLAGS.REPLACE_CHILDREN,
+              };
+            } else {
+              forceFull = true;
+            }
+          } else {
+            forceFull = true;
+          }
+          break;
+        }
+        default:
+          throw new TypeError(`unsupported delta op '${op.op || op.type || op.kind}'`);
+      }
+    }
+
+    const childrenMap = new Map();
+    const roots = [];
+    for (const [key, n] of nodes) {
+      if (n.parentKey === null || n.parentKey === undefined || !nodes.has(n.parentKey) || n.parentKey === key) {
+        n.parentKey = null;
+        roots.push(key);
+      } else {
+        if (!childrenMap.has(n.parentKey)) childrenMap.set(n.parentKey, []);
+        childrenMap.get(n.parentKey).push(key);
+      }
+    }
+    const cmp = (a, b) => {
+      const na = nodes.get(a);
+      const nb = nodes.get(b);
+      return (na.order - nb.order) || (na.kernelNodeId - nb.kernelNodeId);
+    };
+    roots.sort(cmp);
+    for (const list of childrenMap.values()) list.sort(cmp);
+    for (let pos = 0; pos < roots.length; pos += 1) {
+      nodes.get(roots[pos]).order = pos;
+    }
+
+    const seen = new Set();
+    const orderedNodes = [];
+    const stack = roots.slice().reverse();
+    while (stack.length > 0) {
+      const key = stack.pop();
+      if (seen.has(key)) {
+        throw new AuditKernelSessionError(`cycle detected at node ${String(key)}`, { code: 'CYCLE' });
+      }
+      seen.add(key);
+      orderedNodes.push(nodes.get(key));
+      const kids = childrenMap.get(key);
+      if (kids) for (let i = kids.length - 1; i >= 0; i -= 1) stack.push(kids[i]);
+    }
+    if (orderedNodes.length !== nodes.size) forceFull = true;
+
+    for (const n of orderedNodes) {
+      n.parentKernelNodeId = n.parentKey !== null ? (nodes.get(n.parentKey) ? nodes.get(n.parentKey).kernelNodeId : null) : null;
+      n.parentId = n.parentKernelNodeId;
+    }
+
+    const localIndexByKey = new Map();
+    for (let i = 0; i < orderedNodes.length; i += 1) localIndexByKey.set(orderedNodes[i].key, i);
+
+    const touchedEntries = [];
+    for (const key of touchedKeys) {
+      const n = nodes.get(key);
+      if (!n) continue;
+      const meta = n._meta || { includeText: false, includeParent: false, includeFirstLine: false, extraFlags: 0 };
+      delete n._meta;
+      touchedEntries.push({
+        key,
+        kernelNodeId: n.kernelNodeId,
+        parentKey: n.parentKey,
+        parentKernelNodeId: n.parentKernelNodeId,
+        styleId: n.styleId,
+        order: n.order,
+        tag: n.tag,
+        colSpan: n.colSpan,
+        rowSpan: n.rowSpan,
+        intrinsic: n.intrinsic,
+        firstLine: n.firstLine,
+        transformContainingBlock: n.transformContainingBlock,
+        bundle: n.bundle,
+        includeText: Boolean(meta.includeText),
+        includeParent: Boolean(meta.includeParent),
+        includeFirstLine: Boolean(meta.includeFirstLine),
+        extraFlags: meta.extraFlags || 0,
+      });
+    }
+
+    const removedKernelIds = [];
+    const cleanedRemovedKernelIds = new Set();
+    for (const key of removedKeys) {
+      const committedNode = committedNodes.get(key);
+      const id = committedNode ? committedNode.kernelNodeId : nodeIdByKey.get(key);
+      if (id !== undefined && !cleanedRemovedKernelIds.has(id)) {
+        removedKernelIds.push(id);
+        cleanedRemovedKernelIds.add(id);
+      }
+      if (!nodes.has(key)) {
+        const mappedId = nodeIdByKey.get(key);
+        nodeIdByKey.delete(key);
+        if (mappedId !== undefined) keyByNodeId.delete(mappedId);
+      } else {
+        // Key was removed and re-inserted in the same batch; ensure maps point to the surviving node.
+        const survivingId = nodes.get(key).kernelNodeId;
+        nodeIdByKey.set(key, survivingId);
+        keyByNodeId.set(survivingId, key);
+      }
+    }
+
+    return {
+      viewport,
+      nodes,
+      roots,
+      orderedNodes,
+      localIndexByKey,
+      touchedEntries,
+      removedKernelIds,
+      nodeIdByKey,
+      keyByNodeId,
+      nextKernelNodeId,
+      forceFull,
+      liveFlag: true,
+    };
+  }
+
+  _runDeltaBatch(record, model) {
+    const api = this.exports;
+    this._resetAux();
+    const batchIndexByKey = new Map();
+    for (let i = 0; i < model.touchedEntries.length; i += 1) {
+      batchIndexByKey.set(model.touchedEntries[i].key, i);
+    }
+    const records = [];
+
+    for (let i = 0; i < model.touchedEntries.length; i += 1) {
+      const entry = model.touchedEntries[i];
+      const tagBytes = encodeUtf8Local(entry.tag || '');
+      const tagOff = this._auxPushBytes(tagBytes);
+      let textBundleOff = 0;
+      let flags = entry.extraFlags || 0;
+      if (entry.includeText) {
+        textBundleOff = this._auxPushBytes(encodeTextBundle(entry.bundle || EMPTY_TEXT_BUNDLE));
+        flags |= AUDIT_NODE_FLAGS.HAS_TEXT;
+      }
+      let firstFontOff = 0;
+      if (entry.firstLine && entry.includeFirstLine !== false) {
+        flags |= AUDIT_NODE_FLAGS.FIRST_LINE;
+        if (entry.firstLine.fontMetrics) {
+          flags |= AUDIT_NODE_FLAGS.HAS_FIRST_FONT_METRICS;
+          firstFontOff = this._auxPushFontMetrics(entry.firstLine.fontMetrics);
+        }
+      }
+      if (entry.intrinsic) flags |= AUDIT_NODE_FLAGS.HAS_INTRINSIC;
+      if (entry.transformContainingBlock) flags |= AUDIT_NODE_FLAGS.TRANSFORM_CB;
+
+      let parentLocal = AUDIT_PARENT_UNCHANGED;
+      let parentKernelNodeId = entry.parentKernelNodeId || 0;
+      if (entry.includeParent) {
+        flags &= ~AUDIT_NODE_FLAGS.KEEP_PARENT;
+        if (entry.parentKey === null || entry.parentKey === undefined) {
+          parentLocal = AUDIT_ROOT_LOCAL;
+          parentKernelNodeId = 0;
+        } else {
+          const inBatch = batchIndexByKey.get(entry.parentKey);
+          if (inBatch !== undefined) {
+            parentLocal = inBatch;
+            parentKernelNodeId = entry.parentKernelNodeId || 0;
+          } else {
+            const parentModelNode = model.nodes.get(entry.parentKey);
+            if (!parentModelNode) {
+              throw new AuditKernelSessionError(`Delta parent ${String(entry.parentKey)} is missing from model`, {
+                code: 'UNKNOWN_PARENT',
+              });
+            }
+            flags |= AUDIT_NODE_FLAGS.PARENT_BY_ID;
+            parentKernelNodeId = parentModelNode.kernelNodeId;
+            parentLocal = AUDIT_PARENT_UNCHANGED;
+          }
+        }
+      } else {
+        flags |= AUDIT_NODE_FLAGS.KEEP_PARENT;
+      }
+
+      records.push({
+        kernelNodeId: entry.kernelNodeId,
+        parentLocal,
+        parentKernelNodeId,
+        styleId: entry.styleId,
+        flags,
+        order: entry.order >>> 0,
+        firstStyleId: entry.firstLine ? entry.firstLine.styleId : 0,
+        intrinsicW: entry.intrinsic ? entry.intrinsic[0] : 0,
+        intrinsicH: entry.intrinsic ? entry.intrinsic[1] : 0,
+        colSpan: entry.colSpan || 1,
+        rowSpan: entry.rowSpan || 1,
+        textBundleOff,
+        firstFontOff,
+        tagOff,
+        tagLen: tagBytes.length,
+      });
+    }
+
+    for (const removedKernelId of model.removedKernelIds) {
+      records.push({
+        kernelNodeId: removedKernelId,
+        parentLocal: AUDIT_PARENT_UNCHANGED,
+        parentKernelNodeId: 0,
+        styleId: 0,
+        flags: AUDIT_NODE_FLAGS.REMOVE | AUDIT_NODE_FLAGS.KEEP_PARENT,
+        order: 0,
+        firstStyleId: 0,
+        intrinsicW: 0,
+        intrinsicH: 0,
+        colSpan: 1,
+        rowSpan: 1,
+        textBundleOff: 0,
+        firstFontOff: 0,
+        tagOff: 0,
+        tagLen: 0,
+      });
+    }
+
+    const byteLength = records.length * AUDIT_NODE_STRIDE;
+    this._ensureInputScratch(byteLength);
+    for (let i = 0; i < records.length; i += 1) {
+      this._writeNodeRecord(i * AUDIT_NODE_STRIDE, records[i]);
+    }
+
+    const newStyles = [];
+    for (const id of this._stylesById.keys()) {
+      if (!record.knownStyleIds.has(id)) newStyles.push(id);
+    }
+    const styleByteLength = this._writeStyleBuffer(newStyles);
+    this._writeBuffersToWasm(byteLength, styleByteLength);
+
+    const status = api.audit_step(
+      record.sessionId,
+      AUDIT_STEP_DELTA,
+      records.length,
+      model.viewport.width,
+      model.viewport.height,
+    ) | 0;
+    if (status === AUDIT_STATUS_OK) {
+      for (const id of newStyles) record.knownStyleIds.add(id);
+    }
+    return status;
+  }
+
+  updateDelta(treeKey, patch = {}, options = {}) {
+    this._assertAlive();
+    const record = this._resolveTree(treeKey, true);
+    const patchObj = Array.isArray(patch) ? { ops: patch } : (isPlainObject(patch) ? patch : {});
+    const model = this._applyPatchToModel(record, patchObj);
+    const viewport = model.viewport;
+
+    if (!record.live || model.forceFull) {
+      const status = this._runCanonicalFull(record, model);
+      if (status === AUDIT_STATUS_OK) {
+        this._commitModel(record, model);
+        return this._makeResult(AUDIT_STATUS_OK, viewport, {
+          kind: 'full',
+          treeKey,
+          keyByNodeId: record.liveKeyByNodeId,
+          resyncRecovered: false,
+        });
+      }
+      return this._makeResult(status, viewport, { kind: 'full', treeKey, keyByNodeId: record.liveKeyByNodeId, resyncRecovered: false });
+    }
+
+    this._stats.deltaCount += 1;
+    let status = this._runDeltaBatch(record, model);
+
+    if (status === AUDIT_STATUS_RESYNC || status === AUDIT_STATUS_PROTOCOL_ERROR) {
+      if (status === AUDIT_STATUS_RESYNC) this._stats.resyncCount += 1;
+      if (options.autoResync !== false) {
+        const retryStatus = this._runCanonicalFull(record, model);
+        if (retryStatus === AUDIT_STATUS_OK) {
+          this._stats.resyncRecoveredCount += 1;
+          this._commitModel(record, model);
+          return this._makeResult(AUDIT_STATUS_OK, viewport, {
+            kind: 'delta',
+            treeKey,
+            keyByNodeId: record.liveKeyByNodeId,
+            resyncRecovered: true,
+          });
+        }
+        return this._makeResult(retryStatus, viewport, {
+          kind: 'delta',
+          treeKey,
+          keyByNodeId: record.liveKeyByNodeId,
+          resyncRecovered: false,
+        });
+      }
+      record.live = false;
+      return this._makeResult(AUDIT_STATUS_RESYNC, viewport, {
+        kind: 'delta',
+        treeKey,
+        keyByNodeId: record.keyByNodeId,
+        resyncRecovered: false,
+      });
+    }
+
+    if (status === AUDIT_STATUS_OK) {
+      this._commitModel(record, model);
+      return this._makeResult(AUDIT_STATUS_OK, viewport, {
+        kind: 'delta',
+        treeKey,
+        keyByNodeId: record.liveKeyByNodeId,
+        resyncRecovered: false,
+      });
+    }
+
+    record.live = false;
+    return this._makeResult(status, viewport, {
+      kind: 'delta',
+      treeKey,
+      keyByNodeId: record.liveKeyByNodeId,
+      resyncRecovered: false,
+    });
+  }
+
+  _buildPublicSoa(boxCount, keyByNodeId) {
+    const s = this._soa;
+    const count = boxCount;
+    const nodeKeys = new Array(count);
+    for (let i = 0; i < count; i += 1) {
+      const kernelId = s.nodeIds[i];
+      nodeKeys[i] = keyByNodeId && keyByNodeId.has(kernelId) ? keyByNodeId.get(kernelId) : kernelId;
+    }
+    s.nodeKeys = nodeKeys;
+    return {
+      boxCount: count,
+      stride: s.stride,
+      nodeIds: s.nodeIds.subarray(0, count),
+      x: s.x.subarray(0, count),
+      y: s.y.subarray(0, count),
+      w: s.w.subarray(0, count),
+      h: s.h.subarray(0, count),
+      contentX: s.contentX.subarray(0, count),
+      contentY: s.contentY.subarray(0, count),
+      contentW: s.contentW.subarray(0, count),
+      contentH: s.contentH.subarray(0, count),
+      baselineY: s.baselineY.subarray(0, count),
+      flags: s.flags.subarray(0, count),
+      lineCount: s.lineCount.subarray(0, count),
+      boxIds: s.boxIds.subarray(0, count),
+      boxRect: s.boxRect.subarray(0, count * 4),
+      boxContent: s.boxContent.subarray(0, count * 4),
+      nodeKeys,
+      keys: nodeKeys,
+      raw: s.raw.subarray(0, count * s.stride),
+      rawFloat32: s.raw.subarray(0, count * s.stride),
+    };
+  }
+
+  _makeResult(status, viewport, meta = {}) {
+    const api = this.exports;
+    const boxCount = status === AUDIT_STATUS_OK ? (api.audit_box_count() >>> 0) : 0;
+    if (boxCount > 0) {
+      const stride = api.audit_output_stride() >>> 0;
+      const ptr = api.audit_output_ptr() >>> 0;
+      const sharedFloats = new Float32Array(api.memory.buffer, ptr, boxCount * stride);
+      copySharedOutputToSoa(this._soa, sharedFloats, boxCount, stride);
+    } else {
+      this._soa.boxCount = 0;
+    }
+    return {
+      status,
+      boxesSoA: this._buildPublicSoa(boxCount, meta.keyByNodeId || null),
+      boxCount,
+      needsFull: status === AUDIT_STATUS_RESYNC,
+      resyncRecovered: Boolean(meta.resyncRecovered),
+      kind: meta.kind || 'delta',
+      viewport,
+      attempts: meta.resyncRecovered
+        ? [{ kind: 'delta', status: AUDIT_STATUS_RESYNC }, { kind: 'full', status }]
+        : undefined,
+    };
+  }
+
+  rawOutputView() {
+    const api = this.exports;
+    const count = api.audit_box_count() >>> 0;
+    const stride = api.audit_output_stride() >>> 0;
+    return new Float32Array(api.memory.buffer, api.audit_output_ptr() >>> 0, count * stride);
+  }
+
+  sessionInfo(treeKey) {
+    const record = this._resolveTree(treeKey, false);
+    if (!record) return null;
+    return {
+      sessionId: record.sessionId,
+      live: record.live,
+      nodeCount: record.nodes.size,
+      internedStyleCount: this._stylesById.size,
+    };
+  }
+
+  hasTree(treeKey) {
+    return this._trees.has(treeKey);
+  }
+
+  dispose(treeKey) {
+    this._assertAlive();
+    if (treeKey === undefined) {
+      for (const key of Array.from(this._trees.keys())) this.dispose(key);
+      return true;
+    }
+    const record = this._trees.get(treeKey);
+    if (!record) return false;
+    this.exports.audit_session_free(record.sessionId);
+    this._trees.delete(treeKey);
+    this._stats.sessionFreeCount += 1;
+    return true;
+  }
+
+  disposeAll() {
+    if (this._disposed) return;
+    this.dispose();
+    this._disposed = true;
+  }
+}
+
+export async function createAuditKernelSession(wasmSourceOrExports, options = {}) {
+  const api = await instantiateAuditWasm(wasmSourceOrExports, options.imports || {});
+  return new AuditKernelSession(api, options);
+}
+
+export function createAuditKernelSessionSync(exportsOrInstance, options = {}) {
+  const raw = exportsOrInstance && exportsOrInstance.instance
+    ? exportsOrInstance.instance
+    : exportsOrInstance;
+  const api = raw && raw.exports
+    ? validateAuditWasmExports(raw.exports)
+    : validateAuditWasmExports(raw);
+  return new AuditKernelSession(api, options);
+}

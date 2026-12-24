@@ -31,7 +31,7 @@ const auditRoot = path.resolve(here, '..', '..');
 test('parseArgs 纯函数解析参数且不进入浏览器分支', () => {
   const def = parseArgs([]);
   assert.equal(def.mode, 'chrome-only');
-  assert.ok(def.out.endsWith(path.join('audit', 'out', 'divergence-repro')));
+  assert.equal(def.out, path.join(auditRoot, 'out', 'divergence-repro'));
 
   const parsed = parseArgs([
     '--mode', 'both',

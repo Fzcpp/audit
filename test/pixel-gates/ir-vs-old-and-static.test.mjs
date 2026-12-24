@@ -151,22 +151,32 @@ test('prototype/pixel-gates sources contain no eval(/new Function, use LF line e
 });
 
 test('prototypes/batch, tools/m1, reports/m1 are unmodified vs HEAD (no git diff in scope-outside directories)', () => {
+  let gitTop;
   try {
-    execFileSync('git', ['rev-parse', '--git-dir'], { cwd: AUDIT_ROOT, stdio: 'pipe' });
+    gitTop = path.resolve(execFileSync('git', ['rev-parse', '--show-toplevel'], { cwd: AUDIT_ROOT, encoding: 'utf8' }).trim());
   } catch {
     return; // clean non-git export; skip git check
   }
+  const pathspecs = [
+    path.join(AUDIT_ROOT, 'prototypes', 'batch'),
+    path.join(AUDIT_ROOT, 'tools', 'm1'),
+    path.join(AUDIT_ROOT, 'reports', 'm1'),
+  ]
+    .filter((dir) => fs.existsSync(dir))
+    .map((dir) => path.relative(gitTop, dir).split(path.sep).join('/'))
+    .filter((rel) => rel && !rel.startsWith('..') && !path.isAbsolute(rel));
+  if (pathspecs.length === 0) return;
   const diff = execFileSync('git', [
+    '-c', 'core.quotepath=false',
     'diff', '--name-only', 'HEAD', '--',
-    'audit/prototypes/batch', 'audit/tools/m1', 'audit/reports/m1',
-    'prototypes/batch', 'tools/m1', 'reports/m1',
-  ], { cwd: path.resolve(AUDIT_ROOT, '..'), encoding: 'utf8' });
-  const cleanDiff = diff
+    ...pathspecs,
+  ], { cwd: gitTop, encoding: 'utf8' });
+  const prefixes = pathspecs.map((rel) => `${rel}/`);
+  const unexpected = diff
     .split('\n')
+    .map((line) => line.trim())
     .filter(Boolean)
-    // ignore anything outside audit/ if AUDIT_ROOT is a standalone audit git repo
-    .filter((p) => !p.startsWith('audit/') || p.startsWith('audit/prototypes/batch') || p.startsWith('audit/tools/m1') || p.startsWith('audit/reports/m1'));
-  const unexpected = cleanDiff.filter((p) => /prototypes\/batch|tools\/m1|reports\/m1/.test(p));
+    .filter((p) => prefixes.some((prefix) => p.startsWith(prefix)));
   assert.deepEqual(unexpected, [], `protected M21 files modified: ${unexpected.join(', ')}`);
 });
 
