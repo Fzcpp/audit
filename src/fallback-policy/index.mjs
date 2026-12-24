@@ -24,3 +24,20 @@ export {
 } from './diagnose.mjs';
 
 export { createFallbackPolicy as default } from './policy.mjs';
+export {
+  CIRCUIT_DECISION,
+  UnifiedCircuitCoordinator,
+  createUnifiedCircuitCoordinator,
+  ComponentProbeTracker,
+  DirtyProbeLayout,
+  createComponentProbeTracker,
+  createDirtyProbeLayout,
+} from './circuit/circuit-coordinator.mjs';
+
+export {
+  PROBE_STRIDE_BYTES,
+  DEFAULT_RING_SIZE,
+  DEFAULT_PROBE_WINDOW_MS,
+  DEFAULT_PROBE_MAX_L3,
+  EMPTY_PROBE_RESULT,
+} from './circuit/delta-probe.mjs';
