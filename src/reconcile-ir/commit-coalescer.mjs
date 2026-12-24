@@ -1,0 +1,366 @@
+// Same-frame per-host commit coalescing queue for innerHTML / fragment slot writes.
+// Pure JS, host-runtime agnostic: callers inject flushFn (and optionally clock).
+
+function isPlainObject(value) {
+  return value !== null && typeof value === 'object' && !Array.isArray(value);
+}
+
+function slotKeyOf(update, index) {
+  if (update && typeof update === 'object') {
+    if (update.slotIndexOrName !== undefined && update.slotIndexOrName !== null) return update.slotIndexOrName;
+    if (update.slotIndex !== undefined && update.slotIndex !== null) return update.slotIndex;
+    if (update.slotName !== undefined && update.slotName !== null) return update.slotName;
+    if (update.name !== undefined && update.name !== null) return update.name;
+  }
+  return `#${index}`;
+}
+
+function mergeSlotUpdates(prevUpdates, nextUpdates) {
+  const merged = [];
+  const indexByKey = new Map();
+  const pushAll = (list) => {
+    if (!Array.isArray(list)) return;
+    list.forEach((entry, index) => {
+      const key = slotKeyOf(entry, index);
+      const mapKey = typeof key === 'object' && key !== null ? entry : key;
+      if (indexByKey.has(mapKey)) {
+        merged[indexByKey.get(mapKey)] = entry;
+      } else {
+        indexByKey.set(mapKey, merged.length);
+        merged.push(entry);
+      }
+    });
+  };
+  pushAll(prevUpdates);
+  pushAll(nextUpdates);
+  return merged;
+}
+
+function baseHtmlOf(descriptor) {
+  if (!isPlainObject(descriptor)) return undefined;
+  if (typeof descriptor.baseHtml === 'string') return descriptor.baseHtml;
+  if (typeof descriptor.oldHtml === 'string') return descriptor.oldHtml;
+  return undefined;
+}
+
+function targetHtmlOf(descriptor) {
+  if (!isPlainObject(descriptor)) return undefined;
+  if (typeof descriptor.newHtml === 'string') return descriptor.newHtml;
+  if (typeof descriptor.html === 'string') return descriptor.html;
+  return undefined;
+}
+
+function isFullHtmlWrite(descriptor) {
+  return isPlainObject(descriptor)
+    && descriptor.action === undefined
+    && typeof descriptor.html === 'string'
+    && descriptor.baseHtml === undefined
+    && descriptor.oldHtml === undefined;
+}
+
+function hasBaselineFields(descriptor) {
+  if (!isPlainObject(descriptor)) return false;
+  return typeof descriptor.baseHtml === 'string'
+    || typeof descriptor.oldHtml === 'string'
+    || typeof descriptor.newHtml === 'string';
+}
+
+function stepsOf(descriptor) {
+  if (isPlainObject(descriptor) && descriptor.action === 'composed' && Array.isArray(descriptor.steps)) {
+    return descriptor.steps;
+  }
+  return [descriptor];
+}
+
+function canMergeSlotPatch(prev, next) {
+  if (!isPlainObject(prev) || !isPlainObject(next)) return false;
+  if (prev.action !== 'patch-slots' || next.action !== 'patch-slots') return false;
+  if (!Array.isArray(prev.slotUpdates) || !Array.isArray(next.slotUpdates)) return false;
+  if (prev.templateId !== next.templateId) return false;
+  if (prev.skeletonKey !== undefined && next.skeletonKey !== undefined && prev.skeletonKey !== next.skeletonKey) {
+    return false;
+  }
+  if (prev.fragmentSlotName !== undefined && next.fragmentSlotName !== undefined
+    && prev.fragmentSlotName !== next.fragmentSlotName) {
+    return false;
+  }
+  return true;
+}
+
+function mergeTwoSlotPatches(prev, next) {
+  const merged = { ...prev, ...next };
+  merged.slotUpdates = mergeSlotUpdates(prev.slotUpdates, next.slotUpdates);
+  if (prev.slotData || next.slotData) {
+    merged.slotData = { ...(prev.slotData || {}), ...(next.slotData || {}) };
+  }
+  return merged;
+}
+
+function buildComposed(prev, next) {
+  const rawSteps = stepsOf(prev).concat(stepsOf(next));
+  const steps = [];
+  for (const step of rawSteps) {
+    const last = steps[steps.length - 1];
+    const lastBase = baseHtmlOf(last);
+    const stepBase = baseHtmlOf(step);
+    // Only collapse adjacent slot patches when they provably share the exact same baseline.
+    if (last && canMergeSlotPatch(last, step)
+      && ((lastBase !== undefined && lastBase === stepBase) || (lastBase === undefined && stepBase === undefined
+        && !hasBaselineFields(last) && !hasBaselineFields(step)))) {
+      steps[steps.length - 1] = mergeTwoSlotPatches(last, step);
+    } else {
+      steps.push(step);
+    }
+  }
+  const out = { action: 'composed', steps };
+  const firstBase = baseHtmlOf(steps[0]);
+  if (firstBase !== undefined) out.baseHtml = firstBase;
+  const finalHtml = targetHtmlOf(steps[steps.length - 1]);
+  if (finalHtml !== undefined) out.finalHtml = finalHtml;
+  const lastStep = steps[steps.length - 1];
+  if (isPlainObject(lastStep)) {
+    if (lastStep.templateId !== undefined) out.templateId = lastStep.templateId;
+    if (lastStep.fragmentSlotName !== undefined) out.fragmentSlotName = lastStep.fragmentSlotName;
+    if (lastStep.skeletonKey !== undefined) out.skeletonKey = lastStep.skeletonKey;
+  }
+  return out;
+}
+
+export function mergeCommitDescriptors(prev, next, context = {}) {
+  if (prev === undefined) return next;
+  const lastCommittedHtml = isPlainObject(context) ? context.lastCommittedHtml : undefined;
+
+  // Self-contained relative to committed baseline: next alone transforms committed state into target.
+  const nextBase = baseHtmlOf(next);
+  if (nextBase !== undefined && lastCommittedHtml !== undefined && nextBase === lastCommittedHtml) {
+    return next;
+  }
+
+  // Plain full-innerHTML replacement descriptors: last write wins.
+  if (isFullHtmlWrite(prev) && isFullHtmlWrite(next)) return next;
+
+  // Patch-slot merging ONLY when both target the same proven baseline (or carry no baseline fields at all).
+  if (canMergeSlotPatch(prev, next)) {
+    const prevBase = baseHtmlOf(prev);
+    if (prevBase === undefined && nextBase === undefined) return mergeTwoSlotPatches(prev, next);
+    if (prevBase !== undefined && prevBase === nextBase
+      && (lastCommittedHtml === undefined || prevBase === lastCommittedHtml)) {
+      return mergeTwoSlotPatches(prev, next);
+    }
+    return buildComposed(prev, next);
+  }
+
+  if (isPlainObject(prev) && isPlainObject(next)
+    && prev.action === next.action && next.action === 'patch-slots'
+    && isPlainObject(prev.slots) && isPlainObject(next.slots)
+    && prev.templateId === next.templateId
+    && baseHtmlOf(prev) === undefined && baseHtmlOf(next) === undefined) {
+    return { ...prev, ...next, slots: { ...prev.slots, ...next.slots } };
+  }
+
+  // Action-bearing bridge descriptors with distinct baselines must never be collapsed by blind overwrite.
+  if (!hasBaselineFields(prev) && !hasBaselineFields(next)
+    && !(isPlainObject(prev) && prev.action === 'composed')
+    && (prev === null || prev.action === undefined)
+    && (next === null || next.action === undefined)) {
+    return next;
+  }
+
+  // Chained increments relative to uncommitted intermediate state: preserve ordered composition.
+  return buildComposed(prev, next);
+}
+
+function assertHostId(hostId) {
+  if (hostId === undefined || hostId === null) {
+    throw new TypeError('commit queue: hostId must not be undefined or null');
+  }
+}
+
+export function createCommitQueue(options = {}) {
+  if (!isPlainObject(options)) {
+    throw new TypeError('createCommitQueue: options must be an object');
+  }
+  const { flushFn = () => {}, clock = null } = options;
+  if (typeof flushFn !== 'function') {
+    throw new TypeError('createCommitQueue: flushFn must be a function');
+  }
+  if (clock !== null && clock !== undefined && typeof clock !== 'function') {
+    throw new TypeError('createCommitQueue: clock must be a function when provided');
+  }
+
+  const pending = new Map();
+  const flushCountByHost = {};
+  const lastCommittedHtmlByHost = new Map();
+  if (isPlainObject(options.initialHtmlByHost)) {
+    for (const key of Object.keys(options.initialHtmlByHost)) {
+      const hostId = /^\d+$/.test(key) ? Number(key) : key;
+      if (typeof options.initialHtmlByHost[key] === 'string') lastCommittedHtmlByHost.set(hostId, options.initialHtmlByHost[key]);
+    }
+  } else if (options.initialHtmlByHost instanceof Map) {
+    for (const [key, value] of options.initialHtmlByHost.entries()) {
+      if (typeof value === 'string') lastCommittedHtmlByHost.set(key, value);
+    }
+  }
+
+  let totalEnqueued = 0;
+  let totalFlushed = 0;
+  let totalCoalesced = 0;
+
+  const now = () => (typeof clock === 'function' ? clock() : null);
+
+  const bumpFlushCount = (hostId) => {
+    if (typeof hostId === 'string' || typeof hostId === 'number') {
+      const key = String(hostId);
+      flushCountByHost[key] = (Object.prototype.hasOwnProperty.call(flushCountByHost, key)
+        ? flushCountByHost[key]
+        : 0) + 1;
+    }
+  };
+
+  const flushHosts = (hostIds) => {
+    const targets = [];
+    for (const key of hostIds) {
+      if (pending.has(key)) targets.push(key);
+    }
+
+    let flushedCount = 0;
+    let coalescedCount = 0;
+    const descriptors = [];
+
+    for (const key of targets) {
+      const entry = pending.get(key);
+      pending.delete(key);
+      coalescedCount += Math.max(0, entry.count - 1);
+      totalCoalesced += Math.max(0, entry.count - 1);
+      totalFlushed += 1;
+      flushedCount += 1;
+      bumpFlushCount(entry.hostId);
+      const committedTarget = entry.descriptor && typeof entry.descriptor === 'object'
+        ? (typeof entry.descriptor.finalHtml === 'string' ? entry.descriptor.finalHtml : targetHtmlOf(entry.descriptor))
+        : undefined;
+      if (committedTarget !== undefined) {
+        lastCommittedHtmlByHost.set(entry.hostId, committedTarget);
+      }
+      descriptors.push(entry.descriptor);
+      flushFn(entry.hostId, entry.descriptor);
+    }
+
+    return { flushedCount, coalescedCount, descriptors, flushCountByHost };
+  };
+
+  const api = {
+    enqueue(hostId, descriptor) {
+      assertHostId(hostId);
+      const t = now();
+      totalEnqueued += 1;
+      if (!lastCommittedHtmlByHost.has(hostId)) {
+        const base = baseHtmlOf(descriptor);
+        if (base !== undefined) lastCommittedHtmlByHost.set(hostId, base);
+      }
+      const existing = pending.get(hostId);
+      if (existing) {
+        existing.descriptor = mergeCommitDescriptors(existing.descriptor, descriptor, {
+          lastCommittedHtml: lastCommittedHtmlByHost.get(hostId),
+        });
+        existing.count += 1;
+        existing.lastAt = t;
+      } else {
+        pending.set(hostId, {
+          hostId,
+          descriptor,
+          count: 1,
+          firstAt: t,
+          lastAt: t,
+        });
+      }
+      return pending.get(hostId).descriptor;
+    },
+
+    flush(hostId) {
+      if (hostId !== undefined) {
+        assertHostId(hostId);
+        return flushHosts([hostId]);
+      }
+      return flushHosts(Array.from(pending.keys()));
+    },
+
+    markGeometryRead(hostId) {
+      assertHostId(hostId);
+      return flushHosts([hostId]);
+    },
+
+    barrier(hostId) {
+      return hostId === undefined ? api.flush() : api.flush(hostId);
+    },
+
+    hasPending(hostId) {
+      if (hostId !== undefined) return pending.has(hostId);
+      return pending.size > 0;
+    },
+
+    getPending(hostId) {
+      const entry = pending.get(hostId);
+      return entry ? entry.descriptor : undefined;
+    },
+
+    getPendingCount(hostId) {
+      if (hostId !== undefined) {
+        const entry = pending.get(hostId);
+        return entry ? entry.count : 0;
+      }
+      return pending.size;
+    },
+
+    setCommittedHtml(hostId, html) {
+      assertHostId(hostId);
+      if (html === undefined || html === null) lastCommittedHtmlByHost.delete(hostId);
+      else lastCommittedHtmlByHost.set(hostId, String(html));
+    },
+
+    getCommittedHtml(hostId) {
+      return lastCommittedHtmlByHost.get(hostId);
+    },
+
+    getFlushCount(hostId) {
+      if (typeof hostId !== 'string' && typeof hostId !== 'number') return 0;
+      return flushCountByHost[String(hostId)] || 0;
+    },
+
+    clear(hostId) {
+      if (hostId !== undefined) {
+        assertHostId(hostId);
+        return pending.delete(hostId);
+      }
+      pending.clear();
+      return true;
+    },
+
+    snapshotStats() {
+      return {
+        pendingHosts: pending.size,
+        totalEnqueued,
+        totalFlushed,
+        totalCoalesced,
+        flushCountByHost: { ...flushCountByHost },
+      };
+    },
+  };
+
+  Object.defineProperty(api, 'flushCountByHost', {
+    enumerable: true,
+    get() {
+      return flushCountByHost;
+    },
+  });
+
+  Object.defineProperty(api, 'lastCommittedHtmlByHost', {
+    enumerable: true,
+    get() {
+      return lastCommittedHtmlByHost;
+    },
+  });
+
+  return api;
+}
+
+export default createCommitQueue;

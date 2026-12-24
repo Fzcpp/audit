@@ -1,0 +1,1230 @@
+export const POINTER_INPUT_TYPES = Object.freeze([
+  'pointerdown', 'pointermove', 'pointerup', 'pointercancel', 'click',
+]);
+
+const SHELL_REF_KEYS = Object.freeze([
+  'shell', 'hostShell', 'uinode', 'shellNode', 'hostNode', 'ownerShell', 'boundShell', 'element',
+]);
+
+const LOGICAL_PARENT_KEYS = Object.freeze(['logicalParent', 'hostParent', 'parentNode', 'parent']);
+
+const MAX_WALK = 128;
+
+function isObject(value) {
+  return value !== null && (typeof value === 'object' || typeof value === 'function');
+}
+
+function defaultNow() {
+  const perf = globalThis.performance;
+  if (perf && typeof perf.now === 'function') return perf.now();
+  return Date.now();
+}
+
+function isDomShell(value) {
+  if (!isObject(value)) return false;
+  if (typeof value.tagName === 'string') return true;
+  if (value.nodeType === 1 || value.nodeType === 9) return true;
+  if (typeof value.addEventListener === 'function' || typeof value.dispatchEvent === 'function') return true;
+  if (value._listeners instanceof Map) return true;
+  if (value._children !== undefined) return true;
+  return false;
+}
+
+function hasAttr(node, name) {
+  if (!isObject(node)) return false;
+  if (typeof node.hasAttribute === 'function') {
+    try {
+      if (node.hasAttribute(name)) return true;
+    } catch {
+      // fall through to attrs lookup
+    }
+  }
+  if (node.attrs && typeof node.attrs === 'object' && name in node.attrs) {
+    const v = node.attrs[name];
+    if (v !== null && v !== false && v !== undefined) return true;
+  }
+  const attrValue = typeof node.getAttribute === 'function' ? safeGetAttribute(node, name) : undefined;
+  if (attrValue !== undefined && attrValue !== null && attrValue !== false) return true;
+  return false;
+}
+
+function safeGetAttribute(node, name) {
+  try {
+    return node.getAttribute(name);
+  } catch {
+    return undefined;
+  }
+}
+
+function getStyleProp(node, prop, deps) {
+  if (!isObject(node)) return undefined;
+  if (typeof deps.getComputedStyle === 'function') {
+    try {
+      const computed = deps.getComputedStyle(node);
+      if (computed) {
+        const v = typeof computed.getPropertyValue === 'function' ? computed.getPropertyValue(prop) : computed[prop];
+        if (v !== undefined && v !== null && v !== '') return String(v);
+      }
+    } catch {
+      // computed style lookup failed; fall back to inline/attrs
+    }
+  }
+  const fromComputedField = node.computedStyle || node._computed || node.computed;
+  if (fromComputedField && typeof fromComputedField === 'object') {
+    const v = fromComputedField[prop];
+    if (v !== undefined && v !== null && v !== '') return String(v);
+  }
+  if (node.style) {
+    const camel = prop.replace(/-([a-z])/g, (_, ch) => ch.toUpperCase());
+    const v = node.style[prop] !== undefined ? node.style[prop] : node.style[camel];
+    if (v !== undefined && v !== null && v !== '') return String(v);
+    if (typeof node.style.getPropertyValue === 'function') {
+      try {
+        const sv = node.style.getPropertyValue(prop);
+        if (sv) return String(sv);
+      } catch {
+        // ignore
+      }
+    }
+  }
+  if (hasAttr(node, prop)) return safeGetAttribute(node, prop) ?? '';
+  return undefined;
+}
+
+function effectivePointerEvents(node, deps) {
+  const seen = new Set();
+  let current = node;
+  for (let i = 0; current && i < MAX_WALK && !seen.has(current); i += 1) {
+    seen.add(current);
+    const value = getStyleProp(current, 'pointer-events', deps) ?? current.pointerEvents;
+    if (value !== undefined && value !== null) {
+      const normalized = String(value).trim().toLowerCase();
+      if (normalized && normalized !== 'inherit' && normalized !== 'unset' && normalized !== 'initial') {
+        return normalized === 'none' ? 'none' : 'auto';
+      }
+    }
+    current = current.parentElement || current.logicalParent || current.hostParent || current.parentNode || current.parent || null;
+  }
+  return 'auto';
+}
+
+function isPointerEventsNone(node, deps) {
+  return effectivePointerEvents(node, deps) === 'none';
+}
+
+function isNodeVisible(node, deps) {
+  if (!isObject(node)) return false;
+  if (node.visible === false || node.isVisible === false) return false;
+  if (node.hidden === true || hasAttr(node, 'hidden')) return false;
+  if (node.display === 'none') return false;
+  if (getStyleProp(node, 'display', deps) === 'none') return false;
+  const vis = getStyleProp(node, 'visibility', deps) ?? node.visibility;
+  if (vis === 'hidden' || vis === 'collapse') return false;
+
+  if (node.store && typeof node.store.getInstanceView === 'function' && node.slotIndex !== undefined) {
+    try {
+      const views = node.store.getInstanceView(node);
+      if (views) return true;
+    } catch {
+      return false;
+    }
+  }
+  if (node.alive === false || node.mounted === false || node.detached === true) return false;
+  return true;
+}
+
+function isDisabled(node) {
+  if (!isObject(node)) return false;
+  if (node.disabled === true || node.isDisabled === true) return true;
+  return hasAttr(node, 'disabled');
+}
+
+function isBuiltInInert(node) {
+  const seen = new Set();
+  let current = node;
+  for (let i = 0; current && i < MAX_WALK && !seen.has(current); i += 1) {
+    seen.add(current);
+    if (current.inert === true || hasAttr(current, 'inert')) return true;
+    current = current.parentElement || current.parentNode || current.logicalParent || current.parent || null;
+  }
+  return false;
+}
+
+function ancestorsOf(node) {
+  const out = [];
+  const seen = new Set([node]);
+  let current = node && (node.parentElement || node.parentNode || node.logicalParent || node.parent || node.hostParent);
+  for (let i = 0; current && i < MAX_WALK && !seen.has(current); i += 1) {
+    seen.add(current);
+    out.push(current);
+    current = current.parentElement || current.parentNode || current.logicalParent || current.parent || null;
+  }
+  return out;
+}
+
+function isAncestorOf(ancestor, descendant) {
+  if (!isObject(ancestor) || !isObject(descendant) || ancestor === descendant) return false;
+  if (typeof ancestor.contains === 'function') {
+    try {
+      return Boolean(ancestor.contains(descendant));
+    } catch {
+      // fall back to parent chain traversal
+    }
+  }
+  return ancestorsOf(descendant).includes(ancestor);
+}
+
+function blockedReasonOfNode(node, deps, isInertCheck) {
+  const chain = [node];
+  for (const key of SHELL_REF_KEYS) {
+    if (isObject(node && node[key])) chain.push(node[key]);
+  }
+  for (const item of chain) if (isInertCheck(item)) return 'inert';
+  for (const item of chain) if (isPointerEventsNone(item, deps)) return 'pointer-events-none';
+  for (const item of chain) if (isDisabled(item)) return 'disabled';
+  return 'ineligible-node';
+}
+
+export function createPointerRouter(deps = {}) {
+  if (!isObject(deps)) throw new TypeError('createPointerRouter: deps object is required');
+  const {
+    hitTest,
+    getInstance,
+    dispatchDomEvent: injectedDispatch,
+    geometryGuard,
+    isInert,
+    now: nowOpt,
+  } = deps;
+
+  const now = typeof nowOpt === 'function' ? nowOpt : defaultNow;
+  const synthesizeClick = deps.synthesizeClick === true;
+  const clickMoveSlop = typeof deps.clickMoveSlop === 'number' && deps.clickMoveSlop > 0 ? deps.clickMoveSlop : 12;
+  const strictPointerCapture = deps.strictPointerCapture === true;
+  const clickDedupeWindowMs = typeof deps.clickDedupeWindowMs === 'number' ? deps.clickDedupeWindowMs : 500;
+  const resolveInstanceIdOpt = deps.resolveInstanceId || null;
+
+  const explicitCaptures = new Map();
+  const implicitCaptures = new Map();
+  const announcedCaptures = new Map();
+  const activePointers = new Map();
+  const endedPointers = new Map();
+  const dirtyCaptureIds = new Set();
+  let dispatchDepth = 0;
+  let inCaptureReconcile = false;
+  let lastSynthClick = null;
+
+  function callGetInstance(ref) {
+    if (typeof getInstance !== 'function' || ref === undefined || ref === null) return null;
+    try {
+      return getInstance(ref) ?? null;
+    } catch {
+      return null;
+    }
+  }
+
+  function getInstanceForNode(node) {
+    if (!isObject(node) && typeof node !== 'string' && typeof node !== 'number') return null;
+    const direct = callGetInstance(node);
+    if (direct) return direct;
+    if (isObject(node)) {
+      const keys = [node.instanceId, node.nodeId, node.id, node.slotId];
+      const tried = new Set();
+      for (const key of keys) {
+        if (key === undefined || key === null || tried.has(key)) continue;
+        tried.add(key);
+        const found = callGetInstance(key);
+        if (found) return found;
+      }
+    }
+    return null;
+  }
+
+  function isIrManagedShell(shell) {
+    if (!isObject(shell)) return true;
+    if (shell.irManaged === false || shell.__irManaged === false || shell.isIRManaged === false || shell.isIR === false) {
+      return false;
+    }
+    return true;
+  }
+
+  function isInertNode(node) {
+    if (!isObject(node)) return false;
+    if (isBuiltInInert(node)) return true;
+    if (typeof isInert === 'function') {
+      const chain = [node, ...ancestorsOf(node)];
+      for (const item of chain) {
+        try {
+          if (isInert(item)) return true;
+        } catch {
+          // ignore predicate failure on foreign node shapes
+        }
+      }
+    }
+    return false;
+  }
+
+  function isDisplayNoneOrDetached(node) {
+    if (!isObject(node)) return true;
+    if (node.isConnected === false) return true;
+    if (node.hidden === true || hasAttr(node, 'hidden')) return true;
+    if (node.display === 'none') return true;
+    if (getStyleProp(node, 'display', deps) === 'none') return true;
+    return false;
+  }
+
+  function isCaptureTargetUsable(target) {
+    if (!isObject(target)) return false;
+    if (isDisplayNoneOrDetached(target)) return false;
+    if (isInertNode(target)) return false;
+    return true;
+  }
+
+  function isEligibleShell(shell, { forClick }) {
+    if (!isObject(shell)) return false;
+    if (!isNodeVisible(shell, deps)) return false;
+    if (isPointerEventsNone(shell, deps)) return false;
+    if (isInertNode(shell)) return false;
+    if (forClick && isDisabled(shell)) return false;
+    return true;
+  }
+
+  function makeDomLikeError(name, message) {
+    const err = new Error(message);
+    err.name = name;
+    return err;
+  }
+
+  function normalizePointerId(pointerId) {
+    if (typeof pointerId === 'number' && Number.isFinite(pointerId)) return pointerId;
+    if (typeof pointerId === 'string' && pointerId.trim() !== '' && Number.isFinite(Number(pointerId))) {
+      return Number(pointerId);
+    }
+    return 1;
+  }
+
+  function emitThrough(target, eventObj) {
+    if (!isObject(target)) return { dispatched: false, result: undefined, defaultPrevented: false, propagationStopped: false };
+    ensureCaptureApi(target);
+    dispatchDepth += 1;
+    let result;
+    try {
+      if (typeof injectedDispatch === 'function') {
+        result = injectedDispatch(target, eventObj);
+      } else {
+        result = fallbackDispatch(target, eventObj);
+      }
+    } finally {
+      dispatchDepth -= 1;
+    }
+    if (dispatchDepth === 0) drainCaptureChanges();
+    const defaultPrevented = eventObj.defaultPrevented === true || result === false;
+    if (defaultPrevented) eventObj.defaultPrevented = true;
+    return {
+      dispatched: true,
+      result,
+      defaultPrevented,
+      propagationStopped: Boolean(eventObj.propagationStopped || eventObj.cancelBubble || eventObj.immediatePropagationStopped),
+      event: eventObj,
+      target,
+    };
+  }
+
+  function fallbackDispatch(startTarget, eventObj) {
+    const chain = [startTarget, ...ancestorsOf(startTarget)];
+    const bubbles = eventObj.bubbles !== false;
+    const order = bubbles ? chain : [startTarget];
+    for (const node of order) {
+      eventObj.currentTarget = node;
+      const listeners = node._listeners instanceof Map ? node._listeners.get(eventObj.type) : null;
+      if (listeners) {
+        const list = Array.isArray(listeners) ? listeners.slice() : Array.from(listeners);
+        for (const entry of list) {
+          const rec = typeof entry === 'function' ? { handler: entry } : entry;
+          if (!rec || rec.removed || !rec.handler) continue;
+          const handler = typeof rec.handler === 'function' ? rec.handler : rec.handler.handleEvent;
+          if (typeof handler !== 'function') continue;
+          if (rec.once && listeners && typeof listeners.delete === 'function') listeners.delete(entry);
+          handler.call(node, eventObj);
+          if (eventObj.immediatePropagationStopped || eventObj.__immStop) break;
+        }
+      }
+      const onHandler = node[`on${eventObj.type}`];
+      if (typeof onHandler === 'function' && !(eventObj.immediatePropagationStopped || eventObj.__immStop)) {
+        onHandler.call(node, eventObj);
+      }
+      if (!bubbles || eventObj.propagationStopped || eventObj.cancelBubble || eventObj.immediatePropagationStopped) break;
+    }
+    eventObj.currentTarget = null;
+    return !eventObj.defaultPrevented;
+  }
+
+  function createEventObject(type, input, target, overrides = {}) {
+    const pointerId = overrides.pointerId ?? normalizePointerId(input.pointerId);
+    const pointerType = overrides.pointerType || input.pointerType || 'mouse';
+    const clientX = overrides.clientX !== undefined ? overrides.clientX : Number(input.clientX || 0);
+    const clientY = overrides.clientY !== undefined ? overrides.clientY : Number(input.clientY || 0);
+    const isCancelable = overrides.cancelable !== undefined
+      ? overrides.cancelable
+      : (input.cancelable !== undefined ? Boolean(input.cancelable) : type !== 'pointercancel' && type !== 'gotpointercapture' && type !== 'lostpointercapture');
+    const nativeSource = input.nativeEvent || input.originalEvent || (typeof input.preventDefault === 'function' && input !== target ? input : null);
+
+    const eventObj = {
+      type,
+      bubbles: overrides.bubbles !== undefined ? overrides.bubbles : (input.bubbles !== undefined ? Boolean(input.bubbles) : true),
+      cancelable: isCancelable,
+      composed: overrides.composed !== undefined ? overrides.composed : Boolean(input.composed ?? true),
+      pointerId,
+      pointerType,
+      isPrimary: overrides.isPrimary !== undefined ? overrides.isPrimary : Boolean(input.isPrimary !== false),
+      clientX,
+      clientY,
+      pageX: overrides.pageX ?? input.pageX ?? clientX,
+      pageY: overrides.pageY ?? input.pageY ?? clientY,
+      screenX: overrides.screenX ?? input.screenX ?? clientX,
+      screenY: overrides.screenY ?? input.screenY ?? clientY,
+      button: overrides.button ?? input.button ?? 0,
+      buttons: overrides.buttons ?? input.buttons ?? (type === 'pointermove' ? 0 : (type === 'pointerdown' || type === 'click' ? 1 : 0)),
+      pressure: overrides.pressure ?? input.pressure ?? 0,
+      width: overrides.width ?? input.width ?? 1,
+      height: overrides.height ?? input.height ?? 1,
+      detail: overrides.detail ?? input.detail ?? (type === 'click' ? 1 : 0),
+      timeStamp: overrides.timeStamp ?? input.timeStamp ?? now(),
+      target,
+      currentTarget: null,
+      defaultPrevented: Boolean(input.defaultPrevented),
+      propagationStopped: false,
+      immediatePropagationStopped: false,
+      cancelBubble: false,
+      nativeEvent: nativeSource || undefined,
+      originalEvent: input.originalEvent || (nativeSource === input ? input : undefined),
+      preventDefault() {
+        if (this.cancelable !== false) this.defaultPrevented = true;
+        if (nativeSource && nativeSource !== this && typeof nativeSource.preventDefault === 'function') {
+          try { nativeSource.preventDefault(); } catch { /* ignore native failure */ }
+        }
+      },
+      stopPropagation() {
+        this.propagationStopped = true;
+        this.cancelBubble = true;
+        if (nativeSource && nativeSource !== this && typeof nativeSource.stopPropagation === 'function') {
+          try { nativeSource.stopPropagation(); } catch { /* ignore native failure */ }
+        }
+      },
+      stopImmediatePropagation() {
+        this.immediatePropagationStopped = true;
+        this.__immStop = true;
+        this.stopPropagation();
+        if (nativeSource && nativeSource !== this && typeof nativeSource.stopImmediatePropagation === 'function') {
+          try { nativeSource.stopImmediatePropagation(); } catch { /* ignore native failure */ }
+        }
+      },
+      composedPath() {
+        return [this.target, ...ancestorsOf(this.target)];
+      },
+      getCoalescedEvents() {
+        return [this];
+      },
+    };
+    for (const key of Object.keys(input)) {
+      if (!(key in eventObj) && !key.startsWith('__')) eventObj[key] = input[key];
+    }
+    return eventObj;
+  }
+
+  function syncBackInput(input, eventObj) {
+    if (!isObject(input)) return;
+    try {
+      input.defaultPrevented = Boolean(eventObj.defaultPrevented);
+      if (eventObj.propagationStopped) input.propagationStopped = true;
+      if (eventObj.cancelBubble) input.cancelBubble = true;
+      if (eventObj.immediatePropagationStopped) input.immediatePropagationStopped = true;
+    } catch {
+      // frozen input object: caller can read returned result instead
+    }
+  }
+
+  function setPointerCaptureFor(target, rawPointerId) {
+    if (!isObject(target)) throw new TypeError('setPointerCapture: target must be an object');
+    const pointerId = normalizePointerId(rawPointerId);
+    if (strictPointerCapture && !activePointers.has(pointerId)) {
+      throw makeDomLikeError('NotFoundError', "Failed to execute 'setPointerCapture' on 'Element': No active pointer with the given id is found.");
+    }
+    explicitCaptures.set(pointerId, target);
+    dirtyCaptureIds.add(pointerId);
+    if (dispatchDepth === 0 && !inCaptureReconcile) drainCaptureChanges();
+    return true;
+  }
+
+  function releasePointerCaptureFor(target, rawPointerId, fromAutoRelease = false) {
+    const pointerId = normalizePointerId(rawPointerId);
+    const current = explicitCaptures.get(pointerId);
+    const announced = announcedCaptures.get(pointerId);
+    if (!fromAutoRelease && current !== undefined && target && current !== target) return false;
+    if (current === undefined && announced === undefined && !implicitCaptures.has(pointerId)) return false;
+
+    explicitCaptures.delete(pointerId);
+    dirtyCaptureIds.add(pointerId);
+    if (dispatchDepth === 0 && !inCaptureReconcile) drainCaptureChanges();
+    return true;
+  }
+
+  function hasPointerCaptureFor(target, rawPointerId) {
+    return explicitCaptures.get(normalizePointerId(rawPointerId)) === target;
+  }
+
+  function desiredCaptureFor(pointerId) {
+    return explicitCaptures.get(pointerId) || implicitCaptures.get(pointerId) || null;
+  }
+
+  function emitCaptureTransition(target, typeName, pointerId, pointerType, clientX, clientY, buttons) {
+    const st = activePointers.get(pointerId);
+    const pt = pointerType || st?.pointerType || 'mouse';
+    const evt = createEventObject(typeName, {
+      pointerId,
+      pointerType: pt,
+      isPrimary: st?.isPrimary !== false,
+      clientX: clientX ?? st?.lastX ?? 0,
+      clientY: clientY ?? st?.lastY ?? 0,
+      timeStamp: now(),
+    }, target, {
+      pointerType: pt,
+      buttons: buttons ?? (typeName === 'gotpointercapture' ? (activePointers.has(pointerId) ? 1 : 0) : 0),
+      cancelable: false,
+    });
+    emitThrough(target, evt);
+  }
+
+  function reconcileCaptureFor(pointerId) {
+    const desired = desiredCaptureFor(pointerId);
+    const announced = announcedCaptures.get(pointerId) || null;
+    if (desired === announced) return;
+    if (announced) {
+      announcedCaptures.delete(pointerId);
+      emitCaptureTransition(announced, 'lostpointercapture', pointerId, undefined, undefined, undefined, 0);
+    }
+    if (desired) {
+      announcedCaptures.set(pointerId, desired);
+      emitCaptureTransition(desired, 'gotpointercapture', pointerId);
+    }
+  }
+
+  function drainCaptureChanges() {
+    if (inCaptureReconcile || dirtyCaptureIds.size === 0) return;
+    inCaptureReconcile = true;
+    try {
+      for (let pass = 0; pass < 64 && dirtyCaptureIds.size > 0; pass += 1) {
+        const ids = Array.from(dirtyCaptureIds);
+        dirtyCaptureIds.clear();
+        for (const pid of ids) reconcileCaptureFor(pid);
+      }
+    } finally {
+      inCaptureReconcile = false;
+    }
+  }
+
+  function ensureCaptureApi(target) {
+    if (!isObject(target)) return;
+    const methods = [
+      ['setPointerCapture', function (pid) { return setPointerCaptureFor(this, pid); }],
+      ['releasePointerCapture', function (pid) { return releasePointerCaptureFor(this, pid, false); }],
+      ['hasPointerCapture', function (pid) { return hasPointerCaptureFor(this, pid); }],
+    ];
+    for (const [name, fn] of methods) {
+      const existing = target[name];
+      if (existing && existing.__auditPointerRouterMethod === true) continue;
+      try {
+        Object.defineProperty(target, name, {
+          value: fn,
+          configurable: true,
+          writable: true,
+          enumerable: false,
+        });
+        Object.defineProperty(fn, '__auditPointerRouterMethod', { value: true, configurable: true });
+      } catch {
+        // non-extensible host object: router-level capture methods remain available
+      }
+    }
+  }
+
+  function processPendingCaptureBeforeEvent(pointerId) {
+    if (desiredCaptureFor(pointerId)) {
+      drainCaptureChanges();
+      reconcileCaptureFor(pointerId);
+    }
+  }
+
+  function releaseCaptureAfterTerminalEvent(pointerId, pointerType, clientX, clientY) {
+    const target = announcedCaptures.get(pointerId) || desiredCaptureFor(pointerId);
+    explicitCaptures.delete(pointerId);
+    implicitCaptures.delete(pointerId);
+    announcedCaptures.delete(pointerId);
+    dirtyCaptureIds.delete(pointerId);
+    if (target) {
+      emitCaptureTransition(target, 'lostpointercapture', pointerId, pointerType, clientX, clientY, 0);
+    }
+  }
+
+  function resolveInstanceIdForTarget(targetShell) {
+    if (targetShell && (typeof targetShell === 'string' || typeof targetShell === 'number')) return targetShell;
+    if (!isObject(targetShell)) return null;
+    if (typeof resolveInstanceIdOpt === 'function') {
+      try {
+        const r = resolveInstanceIdOpt(targetShell);
+        if (r !== undefined && r !== null) return isObject(r) ? (r.instanceId ?? r) : r;
+      } catch {
+        // continue with other resolution strategies
+      }
+    }
+    if (typeof getInstance === 'function') {
+      const inst = callGetInstance(targetShell) || callGetInstance(targetShell.instanceId);
+      if (inst && typeof inst === 'object') {
+        const id = inst.instanceId ?? inst.id ?? inst.schedulerInstanceId;
+        if (id !== undefined && id !== null) return id;
+      } else if (inst !== undefined && inst !== null) {
+        return inst;
+      }
+    }
+    const direct = targetShell.instanceId ?? targetShell.irInstanceId ?? targetShell.__instanceId ?? targetShell._instanceId;
+    if (direct !== undefined && direct !== null) return direct;
+    const guardScheduler = geometryGuard && geometryGuard.scheduler;
+    if (guardScheduler && guardScheduler.records && typeof guardScheduler.records.get === 'function' && typeof resolveInstanceIdOpt === 'function') {
+      for (const [key, rec] of guardScheduler.records.entries()) {
+        if (rec && (rec.shell === targetShell || rec.hostShell === targetShell || rec.uinode === targetShell)) return key;
+      }
+    }
+    return null;
+  }
+
+  function ensureGeometryFresh(input, pointerId, pointerType) {
+    if (!geometryGuard) return null;
+    const target = input.targetShell ?? null;
+    const instanceId = resolveInstanceIdForTarget(target);
+    const ctx = {
+      target,
+      shell: target,
+      instanceId,
+      x: input.clientX,
+      y: input.clientY,
+      clientX: input.clientX,
+      clientY: input.clientY,
+      type: input.type,
+      hitTest: true,
+      checkGlobalPending: true,
+      pointerId,
+      pointerType,
+      reason: 'hit-test',
+    };
+    if (typeof geometryGuard === 'function') return geometryGuard(target, ctx);
+    if (typeof geometryGuard.beforeHitTest === 'function') return geometryGuard.beforeHitTest(ctx);
+    const freshInfo = { api: 'hitTest', reason: 'hit-test', instanceId, hitTest: true, checkGlobalPending: true };
+    const firstArg = target != null ? target : instanceId;
+    if (typeof geometryGuard.ensureFresh === 'function') {
+      const res = geometryGuard.ensureFresh(firstArg, freshInfo);
+      return fallbackSchedulerFlushIfPending(target, res);
+    }
+    if (typeof geometryGuard.ensureGeometryFresh === 'function') {
+      const res = geometryGuard.ensureGeometryFresh(firstArg, freshInfo);
+      return fallbackSchedulerFlushIfPending(target, res);
+    }
+    if (typeof geometryGuard.flushIfDirty === 'function') {
+      const res = geometryGuard.flushIfDirty(firstArg, 'geometry-read');
+      return fallbackSchedulerFlushIfPending(target, res);
+    }
+    if (typeof geometryGuard.sync === 'function') return geometryGuard.sync(target, freshInfo);
+    if (typeof geometryGuard.getBoundingClientRect === 'function' && target != null) return geometryGuard.getBoundingClientRect(target);
+    if (typeof geometryGuard.flush === 'function') return geometryGuard.flush('geometry-read');
+    return fallbackSchedulerFlushIfPending(target, null);
+  }
+
+  function fallbackSchedulerFlushIfPending(target, guardResult) {
+    if (guardResult && typeof guardResult === 'object' && (guardResult.flushed === true || guardResult.clean === true)) {
+      return guardResult;
+    }
+    const scheduler = geometryGuard && geometryGuard.scheduler;
+    if (scheduler && typeof scheduler.flush === 'function' && !scheduler.flushing) {
+      const pending = (scheduler.layoutQueue?.size || 0) + (scheduler.geomQueue?.size || 0) + (scheduler.originQueue?.size || 0);
+      if (pending > 0) {
+        scheduler.flush('geometry-read');
+      }
+    }
+    return guardResult;
+  }
+
+  function isLogicalCandidateEligible(node, { forClick }) {
+    if (!isObject(node)) return false;
+    if (!isNodeVisible(node, deps)) return false;
+    if (isPointerEventsNone(node, deps)) return false;
+    if (isDisabled(node)) return false;
+    if (isInertNode(node)) return false;
+
+    const shellsToCheck = [];
+    for (const key of SHELL_REF_KEYS) {
+      if (isObject(node[key]) && !shellsToCheck.includes(node[key])) shellsToCheck.push(node[key]);
+    }
+    for (const sh of shellsToCheck) {
+      if (!isNodeVisible(sh, deps) || isPointerEventsNone(sh, deps) || isInertNode(sh)) return false;
+      if (forClick && isDisabled(sh)) return false;
+    }
+
+    const inst = getInstanceForNode(node);
+    if (inst && inst !== node) {
+      if (inst.visible === false || inst.hidden === true) return false;
+      if (inst.pointerEvents === 'none') return false;
+      if (forClick && inst.disabled === true) return false;
+      if (inst.shell && isInertNode(inst.shell)) return false;
+      if (inst.shell && isPointerEventsNone(inst.shell, deps)) return false;
+    }
+    return true;
+  }
+
+  function deepestCandidate(candidates) {
+    let best = null;
+    let bestScore = -1;
+    for (let i = 0; i < candidates.length; i += 1) {
+      const candidate = candidates[i];
+      let score = 0;
+      for (let j = 0; j < candidates.length; j += 1) {
+        if (i !== j && isAncestorOf(candidates[j], candidate)) score += 1;
+      }
+      if (typeof candidate.depth === 'number') score = score * 1000 + candidate.depth;
+      else if (typeof candidate.treeDepth === 'number') score = score * 1000 + candidate.treeDepth;
+      if (score >= bestScore) {
+        best = candidate;
+        bestScore = score;
+      }
+    }
+    return best;
+  }
+
+  function shellFromInstance(inst) {
+    if (!inst) return null;
+    if (isDomShell(inst)) return inst;
+    for (const key of SHELL_REF_KEYS) {
+      if (isDomShell(inst[key])) return inst[key];
+    }
+    if (isDomShell(inst.host?.shell)) return inst.host.shell;
+    if (isDomShell(inst.owner?.shell)) return inst.owner.shell;
+    return null;
+  }
+
+  const INTERACTIVE_TAGS = new Set(['BUTTON', 'A', 'INPUT', 'SELECT', 'TEXTAREA']);
+
+  function isInteractiveTag(n) {
+    return isObject(n) && typeof n.tagName === 'string' && INTERACTIVE_TAGS.has(n.tagName.toUpperCase());
+  }
+
+  function nearestInteractiveHost(node, getInstFn) {
+    const chain = ancestorsOf(node);
+    for (const anc of chain) {
+      if (isInteractiveTag(anc)) return anc;
+      if (anc.shell && isDomShell(anc.shell)) return anc.shell;
+      if (anc.isIRHost === true || anc.hostBoundary === true) return anc;
+    }
+    if (typeof getInstFn === 'function' && node.instanceId !== undefined) {
+      const inst = getInstFn(node) || getInstFn(node.instanceId);
+      const sh = shellFromInstance(inst);
+      if (sh) return sh;
+    }
+    return null;
+  }
+
+  function mapToHostShell(node, input) {
+    if (!isObject(node)) return null;
+
+    for (const key of SHELL_REF_KEYS) {
+      if (isDomShell(node[key])) return node[key];
+    }
+    if (isDomShell(node.host)) return node.host;
+    if (isDomShell(node.host?.shell)) return node.host.shell;
+
+    if (isDomShell(node)) {
+      if (isInteractiveTag(node)) return node;
+      const interactiveHost = nearestInteractiveHost(node, callGetInstance);
+      return interactiveHost || node;
+    }
+
+    const inst = getInstanceForNode(node);
+    const viaInst = shellFromInstance(inst);
+    if (viaInst) return viaInst;
+
+    const seen = new Set([node]);
+    let current = node.logicalParent || node.hostParent || node.parent || node.parentNode || node.parentElement || null;
+    for (let i = 0; current && i < MAX_WALK && !seen.has(current); i += 1) {
+      seen.add(current);
+      for (const key of SHELL_REF_KEYS) {
+        if (isDomShell(current[key])) return current[key];
+      }
+      const curInst = callGetInstance(current);
+      const curShell = shellFromInstance(curInst);
+      if (curShell) return curShell;
+      if (isDomShell(current) && (current.isHost === true || current.isShell === true || current.hostBoundary === true
+        || typeof current.tagName === 'string' || current.nodeType === 1)) {
+        return current;
+      }
+      current = current.logicalParent || current.hostParent || current.parent || current.parentNode || current.parentElement || null;
+    }
+
+    if (isDomShell(node)) return node;
+    if (isObject(input.targetShell)) return input.targetShell;
+    return null;
+  }
+
+  function shellForDomOrLogical(node, input) {
+    if (!isDomShell(node)) return mapToHostShell(node, input);
+    for (const key of SHELL_REF_KEYS) {
+      if (isDomShell(node[key])) return node[key];
+    }
+    return node;
+  }
+
+  function hitCandidates(rawHit) {
+    if (rawHit === null || rawHit === undefined) return { list: [], wasNull: true };
+    if (Array.isArray(rawHit)) return { list: rawHit.filter((n) => n != null), wasNull: false };
+    if (isObject(rawHit) && Array.isArray(rawHit.path)) return { list: rawHit.path.filter((n) => n != null), wasNull: false };
+    if (isObject(rawHit) && Array.isArray(rawHit.candidates)) return { list: rawHit.candidates.filter((n) => n != null), wasNull: false };
+    if (isObject(rawHit) && !isDomShell(rawHit) && typeof rawHit[Symbol.iterator] === 'function' && rawHit.slotIndex === undefined && rawHit.instanceId === undefined) {
+      return { list: Array.from(rawHit).filter((n) => n != null), wasNull: false };
+    }
+    return { list: [rawHit], wasNull: false };
+  }
+
+  function resolveUncapturedTarget(input, pointerId, pointerType, { forClick }) {
+    const targetShell = input.targetShell ?? null;
+    const useHitTest = typeof hitTest === 'function' && input.needsHitTest !== false;
+
+    if (!useHitTest) {
+      if (targetShell && isEligibleShell(targetShell, { forClick })) {
+        return { target: targetShell, hitNode: null, blockedReason: null };
+      }
+      return { target: null, hitNode: null, blockedReason: targetShell ? 'ineligible-shell' : 'no-target' };
+    }
+
+    if (isIrManagedShell(targetShell)) {
+      ensureGeometryFresh(input, pointerId, pointerType);
+    }
+
+    const rawHit = hitTest(input.clientX, input.clientY, {
+      type: input.type,
+      pointerId,
+      pointerType,
+      targetShell,
+    });
+
+    const { list, wasNull } = hitCandidates(rawHit);
+    const eligible = [];
+    for (const item of list) {
+      if (isLogicalCandidateEligible(item, { forClick })) {
+        eligible.push(item);
+      }
+    }
+
+    if (eligible.length > 0) {
+      const chosen = deepestCandidate(eligible);
+      const mapped = mapToHostShell(chosen, input);
+      if (mapped) {
+        if (isEligibleShell(mapped, { forClick })) {
+          return { target: mapped, hitNode: chosen, blockedReason: null };
+        }
+        return { target: null, hitNode: chosen, blockedReason: isInertNode(mapped) ? 'inert' : 'ineligible-shell' };
+      }
+    }
+
+    if (wasNull) {
+      if (targetShell && isInertNode(targetShell)) {
+        return { target: null, hitNode: null, blockedReason: 'inert' };
+      }
+      if (targetShell && isPointerEventsNone(targetShell, deps)) {
+        return { target: null, hitNode: null, blockedReason: 'pointer-events-none' };
+      }
+      if (targetShell && (input.fallbackToTargetShell === true || deps.fallbackToTargetShell === true)) {
+        if (isEligibleShell(targetShell, { forClick })) {
+          return { target: targetShell, hitNode: null, blockedReason: null };
+        }
+      }
+      return { target: null, hitNode: null, blockedReason: 'no-hit' };
+    }
+
+    const firstBlocked = list[0];
+    const blockedReason = firstBlocked ? blockedReasonOfNode(firstBlocked, deps, isInertNode) : 'no-hit';
+    return { target: null, hitNode: firstBlocked || null, blockedReason };
+  }
+
+  function resolveMoveUpTarget(input, state, pointerId, pointerType) {
+    const captured = explicitCaptures.get(pointerId);
+    if (captured) {
+      if (isCaptureTargetUsable(captured)) {
+        return { target: captured, fromCapture: 'explicit' };
+      }
+      explicitCaptures.delete(pointerId);
+      dirtyCaptureIds.add(pointerId);
+      drainCaptureChanges();
+    }
+
+    const isDirectManipulation = pointerType === 'touch' || pointerType === 'pen';
+    if (state && isDirectManipulation && state.downTarget && !isDisplayNoneOrDetached(state.downTarget)) {
+      if (isInertNode(state.downTarget) && input.type !== 'pointerup' && input.type !== 'pointercancel') {
+        return resolveUncapturedTarget(input, pointerId, pointerType, { forClick: false });
+      }
+      implicitCaptures.set(pointerId, state.downTarget);
+      return { target: state.downTarget, fromCapture: 'implicit' };
+    }
+
+    const resolved = resolveUncapturedTarget(input, pointerId, pointerType, { forClick: false });
+    return { target: resolved.target, hitNode: resolved.hitNode, blockedReason: resolved.blockedReason, fromCapture: null };
+  }
+
+  function markPointerEnded(pointerId, reason) {
+    endedPointers.set(pointerId, reason);
+    if (endedPointers.size > 512) {
+      const oldest = endedPointers.keys().next().value;
+      endedPointers.delete(oldest);
+    }
+  }
+
+  function route(input) {
+    if (!isObject(input)) throw new TypeError('PointerRouter: input event object is required');
+    const type = String(input.type || '');
+    if (!POINTER_INPUT_TYPES.includes(type)) {
+      throw new RangeError(`PointerRouter: unsupported event type '${type}'`);
+    }
+
+    const pointerId = normalizePointerId(input.pointerId);
+    const targetShell = isObject(input.targetShell) ? input.targetShell : null;
+    if (targetShell) ensureCaptureApi(targetShell);
+
+    const existingState = activePointers.get(pointerId) || null;
+    const pointerType = (typeof input.pointerType === 'string' && input.pointerType)
+      || (existingState && existingState.pointerType)
+      || 'mouse';
+
+    let isPrimary = input.isPrimary;
+    if (typeof isPrimary !== 'boolean') {
+      if (pointerType === 'touch') {
+        let otherActiveTouch = 0;
+        for (const [pid, st] of activePointers.entries()) {
+          if (pid !== pointerId && st.pointerType === 'touch') otherActiveTouch += 1;
+        }
+        isPrimary = otherActiveTouch === 0;
+      } else {
+        isPrimary = true;
+      }
+    }
+
+    const clientX = Number(input.clientX || 0);
+    const clientY = Number(input.clientY || 0);
+    const timeStamp = input.timeStamp !== undefined ? input.timeStamp : now();
+    const normalizedInput = Object.assign({}, input, { pointerId, pointerType, isPrimary, clientX, clientY, timeStamp });
+
+    const baseResult = {
+      type,
+      pointerId,
+      pointerType,
+      isPrimary,
+      dispatched: false,
+      target: null,
+      defaultPrevented: false,
+      propagationStopped: false,
+    };
+
+    if (type === 'pointerdown') {
+      endedPointers.delete(pointerId);
+      const state = {
+        pointerId,
+        pointerType,
+        isPrimary,
+        downX: clientX,
+        downY: clientY,
+        lastX: clientX,
+        lastY: clientY,
+        downTarget: null,
+        downTargetShell: targetShell,
+        moved: false,
+        cancelled: false,
+        defaultPrevented: false,
+      };
+      activePointers.set(pointerId, state);
+
+      const resolved = resolveUncapturedTarget(normalizedInput, pointerId, pointerType, { forClick: false });
+      const target = resolved.target;
+      state.downTarget = target;
+      if (!target) {
+        return Object.assign(baseResult, { blockedReason: resolved.blockedReason });
+      }
+      processPendingCaptureBeforeEvent(pointerId);
+      const eventObj = createEventObject('pointerdown', normalizedInput, target, { pointerId, pointerType, isPrimary });
+      const out = emitThrough(target, eventObj);
+      if (pointerType === 'touch' || pointerType === 'pen') {
+        implicitCaptures.set(pointerId, target);
+        processPendingCaptureBeforeEvent(pointerId);
+      }
+      state.defaultPrevented = out.defaultPrevented;
+      syncBackInput(input, eventObj);
+      return Object.assign(baseResult, {
+        dispatched: true,
+        target,
+        hitNode: resolved.hitNode,
+        event: eventObj,
+        defaultPrevented: out.defaultPrevented,
+        propagationStopped: out.propagationStopped,
+      });
+    }
+
+    if (type === 'pointermove') {
+      const state = activePointers.get(pointerId) || null;
+      if (state) {
+        state.lastX = clientX;
+        state.lastY = clientY;
+        const dist = Math.hypot(clientX - state.downX, clientY - state.downY);
+        if (dist >= clickMoveSlop) state.moved = true;
+      }
+
+      const resolved = resolveMoveUpTarget(normalizedInput, state, pointerId, pointerType);
+      const target = resolved.target;
+      if (!target) {
+        return Object.assign(baseResult, { blockedReason: resolved.blockedReason || 'no-target' });
+      }
+      processPendingCaptureBeforeEvent(pointerId);
+      const buttons = input.buttons !== undefined ? input.buttons : (state ? 1 : 0);
+      const eventObj = createEventObject('pointermove', normalizedInput, target, { pointerId, pointerType, isPrimary, buttons });
+      const out = emitThrough(target, eventObj);
+      syncBackInput(input, eventObj);
+      return Object.assign(baseResult, {
+        dispatched: true,
+        target,
+        fromCapture: resolved.fromCapture || null,
+        event: eventObj,
+        defaultPrevented: out.defaultPrevented,
+        propagationStopped: out.propagationStopped,
+      });
+    }
+
+    if (type === 'pointerup') {
+      if (endedPointers.has(pointerId) && !activePointers.has(pointerId)) {
+        return Object.assign(baseResult, { blockedReason: 'already-ended', endedAs: endedPointers.get(pointerId) });
+      }
+      const state = activePointers.get(pointerId) || null;
+      const resolved = resolveMoveUpTarget(normalizedInput, state, pointerId, pointerType);
+      const target = resolved.target;
+      let out = { defaultPrevented: false, propagationStopped: false, event: null };
+      let eventObj = null;
+      if (target) {
+        processPendingCaptureBeforeEvent(pointerId);
+        eventObj = createEventObject('pointerup', normalizedInput, target, {
+          pointerId,
+          pointerType,
+          isPrimary,
+          buttons: input.buttons !== undefined ? input.buttons : 0,
+        });
+        out = emitThrough(target, eventObj);
+        syncBackInput(input, eventObj);
+      }
+
+      releaseCaptureAfterTerminalEvent(pointerId, pointerType, clientX, clientY);
+      activePointers.delete(pointerId);
+      markPointerEnded(pointerId, 'up');
+
+      let synthesizedClick = null;
+      if (synthesizeClick && state && target && !state.moved && !state.cancelled
+        && !state.defaultPrevented && !out.defaultPrevented
+        && target === state.downTarget && isEligibleShell(target, { forClick: true })) {
+        const clickEvt = createEventObject('click', normalizedInput, target, {
+          pointerId,
+          pointerType,
+          isPrimary,
+          detail: 1,
+          button: 0,
+          buttons: 0,
+        });
+        const clickOut = emitThrough(target, clickEvt);
+        lastSynthClick = { pointerId, target, time: Number(now()) || timeStamp, x: clientX, y: clientY };
+        synthesizedClick = clickEvt;
+        void clickOut;
+      }
+
+      return Object.assign(baseResult, {
+        dispatched: Boolean(target),
+        target,
+        fromCapture: resolved.fromCapture || null,
+        event: eventObj,
+        synthesizedClick,
+        defaultPrevented: out.defaultPrevented,
+        propagationStopped: out.propagationStopped,
+      });
+    }
+
+    if (type === 'pointercancel') {
+      if (endedPointers.has(pointerId) && !activePointers.has(pointerId)) {
+        return Object.assign(baseResult, { blockedReason: 'already-ended', endedAs: endedPointers.get(pointerId) });
+      }
+      const state = activePointers.get(pointerId) || null;
+      if (state) state.cancelled = true;
+      const resolved = resolveMoveUpTarget(normalizedInput, state, pointerId, pointerType);
+      const target = resolved.target;
+      let out = { defaultPrevented: false, propagationStopped: false };
+      let eventObj = null;
+      if (target) {
+        processPendingCaptureBeforeEvent(pointerId);
+        eventObj = createEventObject('pointercancel', normalizedInput, target, {
+          pointerId,
+          pointerType,
+          isPrimary,
+          buttons: 0,
+          cancelable: false,
+        });
+        out = emitThrough(target, eventObj);
+        syncBackInput(input, eventObj);
+      }
+      releaseCaptureAfterTerminalEvent(pointerId, pointerType, clientX, clientY);
+      activePointers.delete(pointerId);
+      markPointerEnded(pointerId, 'cancel');
+      return Object.assign(baseResult, {
+        dispatched: Boolean(target),
+        target,
+        event: eventObj,
+        defaultPrevented: out.defaultPrevented,
+        propagationStopped: out.propagationStopped,
+      });
+    }
+
+    const nowMs = Number(now()) || 0;
+    if (lastSynthClick && lastSynthClick.pointerId === pointerId && lastSynthClick.target
+      && nowMs - lastSynthClick.time < clickDedupeWindowMs
+      && Math.abs(lastSynthClick.x - clientX) <= 1 && Math.abs(lastSynthClick.y - clientY) <= 1) {
+      return Object.assign(baseResult, { blockedReason: 'duplicate-click-deduped', deduped: true });
+    }
+
+    let target = null;
+    let hitNode = null;
+    let blockedReason = null;
+    const captured = explicitCaptures.get(pointerId);
+    if (captured && isCaptureTargetUsable(captured)) {
+      target = captured;
+      processPendingCaptureBeforeEvent(pointerId);
+    } else {
+      const resolved = resolveUncapturedTarget(normalizedInput, pointerId, pointerType, { forClick: true });
+      target = resolved.target;
+      hitNode = resolved.hitNode || null;
+      blockedReason = resolved.blockedReason;
+    }
+
+    if (!target) {
+      return Object.assign(baseResult, { blockedReason });
+    }
+    if (isInertNode(target)) {
+      return Object.assign(baseResult, { blockedReason: 'inert' });
+    }
+    if (isPointerEventsNone(target, deps)) {
+      return Object.assign(baseResult, { blockedReason: 'pointer-events-none' });
+    }
+    if (isDisabled(target)) {
+      return Object.assign(baseResult, { blockedReason: 'disabled' });
+    }
+
+    const eventObj = createEventObject('click', normalizedInput, target, {
+      pointerId,
+      pointerType,
+      isPrimary,
+      detail: input.detail !== undefined ? input.detail : 1,
+      button: input.button !== undefined ? input.button : 0,
+      buttons: 0,
+    });
+    const out = emitThrough(target, eventObj);
+    syncBackInput(input, eventObj);
+    return Object.assign(baseResult, {
+      dispatched: true,
+      target,
+      hitNode,
+      event: eventObj,
+      defaultPrevented: out.defaultPrevented,
+      propagationStopped: out.propagationStopped,
+    });
+  }
+
+  function normalizeCaptureArgs(a, b) {
+    if (typeof a === 'number' || (typeof a === 'string' && b !== undefined && isObject(b))) {
+      return { pointerId: a, target: b };
+    }
+    return { target: a, pointerId: b };
+  }
+
+  function installCaptureApi(target) {
+    ensureCaptureApi(target);
+    return target;
+  }
+
+  function elementFromPoint(x, y, options = {}) {
+    const input = {
+      type: 'elementFromPoint',
+      pointerId: options.pointerId ?? 1,
+      pointerType: options.pointerType || 'mouse',
+      clientX: Number(x),
+      clientY: Number(y),
+      targetShell: options.targetShell ?? null,
+    };
+    if (isIrManagedShell(input.targetShell)) ensureGeometryFresh(input, input.pointerId, input.pointerType);
+    const rawHit = typeof hitTest === 'function' ? hitTest(input.clientX, input.clientY, { type: 'elementFromPoint' }) : null;
+    const { list } = hitCandidates(rawHit);
+    for (const item of list) {
+      if (!isLogicalCandidateEligible(item, { forClick: false })) continue;
+      const shell = mapToHostShell(item, input) || item;
+      if (shell && isNodeVisible(shell, deps) && !isInertNode(shell) && !isPointerEventsNone(shell, deps)) return shell;
+    }
+    if (input.targetShell && isEligibleShell(input.targetShell, { forClick: false })) return input.targetShell;
+    return null;
+  }
+
+  const router = {
+    handleEvent: route,
+    dispatch: route,
+    route,
+    dispatchEvent: route,
+    onPointerEvent: route,
+    setPointerCapture(a, b) {
+      const { target, pointerId } = normalizeCaptureArgs(a, b);
+      return setPointerCaptureFor(target, pointerId);
+    },
+    releasePointerCapture(a, b) {
+      const { target, pointerId } = normalizeCaptureArgs(a, b);
+      if (!isObject(target)) {
+        return releasePointerCaptureFor(explicitCaptures.get(pointerId), pointerId, true);
+      }
+      return releasePointerCaptureFor(target, pointerId, false);
+    },
+    hasPointerCapture(a, b) {
+      if (b === undefined && (typeof a === 'number' || typeof a === 'string')) {
+        return explicitCaptures.has(normalizePointerId(a));
+      }
+      const { target, pointerId } = normalizeCaptureArgs(a, b);
+      return hasPointerCaptureFor(target, pointerId);
+    },
+    getPointerCaptureTarget(pointerId) {
+      return explicitCaptures.get(normalizePointerId(pointerId)) || null;
+    },
+    getActivePointer(pointerId) {
+      const st = activePointers.get(normalizePointerId(pointerId));
+      return st ? Object.assign({}, st) : null;
+    },
+    getActivePointers() {
+      return Array.from(activePointers.values()).map((st) => Object.assign({}, st));
+    },
+    installCaptureApi,
+    attach: installCaptureApi,
+    enhance: installCaptureApi,
+    releaseAllCaptures() {
+      explicitCaptures.clear();
+      implicitCaptures.clear();
+      for (const pid of Array.from(announcedCaptures.keys())) dirtyCaptureIds.add(pid);
+      drainCaptureChanges();
+      activePointers.clear();
+    },
+    elementFromPoint,
+    hitTarget(x, y, options = {}) {
+      return elementFromPoint(x, y, options);
+    },
+    isInert: isInertNode,
+  };
+
+  return router;
+}
+
+export default createPointerRouter;
