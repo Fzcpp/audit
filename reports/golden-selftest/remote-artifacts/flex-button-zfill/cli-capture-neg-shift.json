@@ -1,0 +1,111 @@
+{
+  "schema": "audit-golden-compare/v1",
+  "pass": false,
+  "reasons": [
+    "blob",
+    "ink",
+    "rects"
+  ],
+  "mode": "golden",
+  "textEnabled": true,
+  "thresholds": {
+    "paintMax": 0.005,
+    "blobMax": 16,
+    "inkMax": 0.5,
+    "inkMassMax": 0.15,
+    "boxTolerancePx": 0.5,
+    "tolerance": 0.5,
+    "blobDelta": 32,
+    "edgeGradientDelta": 8,
+    "pixelmatchThreshold": 0.12
+  },
+  "metrics": {
+    "paint": 0.0002458333333333333,
+    "ratio": 0.0002458333333333333,
+    "blob": 124,
+    "largest": 124,
+    "diffPixels": 118,
+    "changed": 118,
+    "edgeMaskedCount": 11616,
+    "textMaskedCount": 5,
+    "ink": 3.985245312867966,
+    "shiftWorst": 3.985245312867966,
+    "shiftTotal": 4.100630983168641,
+    "centroidWorst": 0.6273261371393914,
+    "inkMass": 0.03331934364475764,
+    "inkMassWorst": 0.03331934364475764,
+    "inkMassWorstAt": " @body/div[1]/button[1] ×0.967「开始对战」",
+    "inkMassSkippedWorst": 0,
+    "inkMassSkippedAt": "",
+    "maxBoxDeltaPx": 4,
+    "maxDeltaExact": 4,
+    "rects": 1,
+    "compared": 8,
+    "text": 0,
+    "onlyReference": 0,
+    "onlyAdapted": 0
+  },
+  "boxes": {
+    "compared": 8,
+    "mismatches": 1,
+    "maxDelta": 4,
+    "maxDeltaExact": 4,
+    "textMismatches": 0,
+    "onlyReference": 0,
+    "onlyAdapted": 0,
+    "legacy3pxWouldPass": [],
+    "mismatchDetails": [
+      {
+        "path": "body/div[1]/button[1]",
+        "delta": 4,
+        "deltaRounded": 4,
+        "axisDeltas": [
+          4,
+          0,
+          0,
+          0
+        ],
+        "want": [
+          20,
+          20,
+          260,
+          52
+        ],
+        "got": [
+          24,
+          20,
+          260,
+          52
+        ]
+      }
+    ],
+    "textMismatchDetails": [],
+    "onlyReferencePaths": [],
+    "onlyAdaptedPaths": [],
+    "pass": false
+  },
+  "legacyExposure": {
+    "legacy3pxWouldPassCount": 0,
+    "inkWouldPassIfRoundedLikeOfficial": false,
+    "inkMassWouldPassIfRoundedLikeOfficial": true,
+    "inkRounded": 3.99,
+    "inkMassRounded": 0.0333
+  },
+  "errors": [],
+  "inputs": {
+    "golden": "/home/ubuntu/audit-work/m57-golden-cmp/pkg/results/flex-button-zfill/chrome-golden.json",
+    "reference": "/home/ubuntu/audit-work/m57-golden-cmp/pkg/results/flex-button-zfill/chrome-reference.png",
+    "candidate": "http://127.0.0.1:42767/cases/flex-button-zfill/index.html",
+    "boxes": "dom",
+    "captureUrl": "http://127.0.0.1:42767/cases/flex-button-zfill/index.html",
+    "perturb": {
+      "kind": "shiftChild",
+      "dx": 4,
+      "selector": ".fbtn#direct"
+    },
+    "viewport": {
+      "width": 800,
+      "height": 600
+    }
+  }
+}

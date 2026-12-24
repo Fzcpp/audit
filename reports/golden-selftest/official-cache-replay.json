@@ -1,0 +1,4319 @@
+{
+  "available": true,
+  "verifiedAt": "2026-12-24T13:30:30.089Z",
+  "environment": "node=v24.15.0 platform=win32",
+  "sources": {
+    "renderCacheDir": "D:\\Projects2027\\lowpoly-game\\typora\\verify-output\\conformance-typora",
+    "referencePngDir": "D:\\Projects2027\\lowpoly-game\\typora\\verify-output\\conformance",
+    "runtimeTableDir": "D:\\Projects2027\\lowpoly-game\\typora\\out\\runtime",
+    "goldenJsonDir": "D:\\Projects2027\\lowpoly-game\\typora-wt-audit\\golden",
+    "pixelmatchVersion": "5.3.0",
+    "pngjsVersion": "7.0.0",
+    "sha256Sample": [
+      {
+        "id": "absolute-in-flex",
+        "referencePngSha256": "5e76f86ee3fcb033ffb537e960c4895a99bcd1a506b3e04accdf0561fee119d5",
+        "adaptedPngSha256": "5e76f86ee3fcb033ffb537e960c4895a99bcd1a506b3e04accdf0561fee119d5"
+      },
+      {
+        "id": "absolute-inset",
+        "referencePngSha256": "e0ceca30a8fe7881597c1ee53a5cab442557989e5954c8d44304c11e3bf0f395",
+        "adaptedPngSha256": "e0ceca30a8fe7881597c1ee53a5cab442557989e5954c8d44304c11e3bf0f395"
+      },
+      {
+        "id": "absolute-shrink",
+        "referencePngSha256": "5f4f0342fbb7b48e4ce97da519b41668126106d52abe27d8debbc835a544c2a4",
+        "adaptedPngSha256": "90728ae45612bd1617d7a4cccc1052ab1fd0170692e880655fc14ae35178df9c"
+      },
+      {
+        "id": "alpha-over-backdrop",
+        "referencePngSha256": "e573ca932d4984d3c590fc4bfa1ace36660867a939580e6c1a1d94db41b99bce",
+        "adaptedPngSha256": "e573ca932d4984d3c590fc4bfa1ace36660867a939580e6c1a1d94db41b99bce"
+      },
+      {
+        "id": "alpha-stack-gradient",
+        "referencePngSha256": "1e252909ac8cb11ca8f1f2bb35f336b16e7b856edbd58fccf0b0fb7f8fd35a58",
+        "adaptedPngSha256": "12d7def81982742a8a464f19cacf530847aed1899b409fbc2e0e486f10b529cb"
+      }
+    ]
+  },
+  "totalCases": 164,
+  "exactMetricMatchCount": 164,
+  "passVerdictMatchCount": 164,
+  "nonZeroStats": {
+    "nonZeroRatio": 7,
+    "nonZeroLargest": 13,
+    "nonZeroInkMass": 93,
+    "nonZeroInkMassSkipped": 7
+  },
+  "auditBox05pxDiffersFromZeroMismatchCount": 0,
+  "maxLegacy3pxWouldPassInOfficialCache": 0,
+  "rows": [
+    {
+      "id": "absolute-in-flex",
+      "exact": true,
+      "off": {
+        "pass": true,
+        "ratio": 0,
+        "largest": 0,
+        "changed": 0,
+        "inkMassWorst": 0,
+        "inkMassSkippedWorst": 0
+      },
+      "mine": {
+        "ratio": 0,
+        "largest": 0,
+        "diffPixels": 0,
+        "inkMassWorst": 0,
+        "inkMassSkippedWorst": 0,
+        "shiftWorst": 0
+      },
+      "auditBoxesVsOfficialBoxes": {
+        "audit05pxMismatches": 0,
+        "audit05pxMaxDeltaExact": 0,
+        "legacy3pxMismatches": 0,
+        "legacy3pxWouldPassCount": 0
+      }
+    },
+    {
+      "id": "absolute-inset",
+      "exact": true,
+      "off": {
+        "pass": true,
+        "ratio": 0,
+        "largest": 0,
+        "changed": 0,
+        "inkMassWorst": 0,
+        "inkMassSkippedWorst": 0
+      },
+      "mine": {
+        "ratio": 0,
+        "largest": 0,
+        "diffPixels": 0,
+        "inkMassWorst": 0,
+        "inkMassSkippedWorst": 0,
+        "shiftWorst": 0
+      },
+      "auditBoxesVsOfficialBoxes": {
+        "audit05pxMismatches": 0,
+        "audit05pxMaxDeltaExact": 0,
+        "legacy3pxMismatches": 0,
+        "legacy3pxWouldPassCount": 0
+      }
+    },
+    {
+      "id": "absolute-shrink",
+      "exact": true,
+      "off": {
+        "pass": true,
+        "ratio": 0,
+        "largest": 0,
+        "changed": 0,
+        "inkMassWorst": 0.016587730915131438,
+        "inkMassSkippedWorst": 0
+      },
+      "mine": {
+        "ratio": 0,
+        "largest": 0,
+        "diffPixels": 0,
+        "inkMassWorst": 0.016587730915131438,
+        "inkMassSkippedWorst": 0,
+        "shiftWorst": 0
+      },
+      "auditBoxesVsOfficialBoxes": {
+        "audit05pxMismatches": 0,
+        "audit05pxMaxDeltaExact": 0,
+        "legacy3pxMismatches": 0,
+        "legacy3pxWouldPassCount": 0
+      }
+    },
+    {
+      "id": "alpha-over-backdrop",
+      "exact": true,
+      "off": {
+        "pass": true,
+        "ratio": 0,
+        "largest": 0,
+        "changed": 0,
+        "inkMassWorst": 0,
+        "inkMassSkippedWorst": 0
+      },
+      "mine": {
+        "ratio": 0,
+        "largest": 0,
+        "diffPixels": 0,
+        "inkMassWorst": 0,
+        "inkMassSkippedWorst": 0,
+        "shiftWorst": 0
+      },
+      "auditBoxesVsOfficialBoxes": {
+        "audit05pxMismatches": 0,
+        "audit05pxMaxDeltaExact": 0,
+        "legacy3pxMismatches": 0,
+        "legacy3pxWouldPassCount": 0
+      }
+    },
+    {
+      "id": "alpha-stack-gradient",
+      "exact": true,
+      "off": {
+        "pass": true,
+        "ratio": 0,
+        "largest": 0,
+        "changed": 0,
+        "inkMassWorst": 0,
+        "inkMassSkippedWorst": 0
+      },
+      "mine": {
+        "ratio": 0,
+        "largest": 0,
+        "diffPixels": 0,
+        "inkMassWorst": 0,
+        "inkMassSkippedWorst": 0,
+        "shiftWorst": 0
+      },
+      "auditBoxesVsOfficialBoxes": {
+        "audit05pxMismatches": 0,
+        "audit05pxMaxDeltaExact": 0,
+        "legacy3pxMismatches": 0,
+        "legacy3pxWouldPassCount": 0
+      }
+    },
+    {
+      "id": "animation-frozen-frame",
+      "exact": true,
+      "off": {
+        "pass": true,
+        "ratio": 0,
+        "largest": 0,
+        "changed": 0,
+        "inkMassWorst": 0,
+        "inkMassSkippedWorst": 0
+      },
+      "mine": {
+        "ratio": 0,
+        "largest": 0,
+        "diffPixels": 0,
+        "inkMassWorst": 0,
+        "inkMassSkippedWorst": 0,
+        "shiftWorst": 0
+      },
+      "auditBoxesVsOfficialBoxes": {
+        "audit05pxMismatches": 0,
+        "audit05pxMaxDeltaExact": 0,
+        "legacy3pxMismatches": 0,
+        "legacy3pxWouldPassCount": 0
+      }
+    },
+    {
+      "id": "anonymous-inline-block",
+      "exact": true,
+      "off": {
+        "pass": true,
+        "ratio": 0.0000020833333333333334,
+        "largest": 1,
+        "changed": 1,
+        "inkMassWorst": 0.07486290766929904,
+        "inkMassSkippedWorst": 0
+      },
+      "mine": {
+        "ratio": 0.0000020833333333333334,
+        "largest": 1,
+        "diffPixels": 1,
+        "inkMassWorst": 0.07486290766929904,
+        "inkMassSkippedWorst": 0,
+        "shiftWorst": 0
+      },
+      "auditBoxesVsOfficialBoxes": {
+        "audit05pxMismatches": 0,
+        "audit05pxMaxDeltaExact": 0,
+        "legacy3pxMismatches": 0,
+        "legacy3pxWouldPassCount": 0
+      }
+    },
+    {
+      "id": "aspect-ratio",
+      "exact": true,
+      "off": {
+        "pass": true,
+        "ratio": 0,
+        "largest": 0,
+        "changed": 0,
+        "inkMassWorst": 0,
+        "inkMassSkippedWorst": 0
+      },
+      "mine": {
+        "ratio": 0,
+        "largest": 0,
+        "diffPixels": 0,
+        "inkMassWorst": 0,
+        "inkMassSkippedWorst": 0,
+        "shiftWorst": 0
+      },
+      "auditBoxesVsOfficialBoxes": {
+        "audit05pxMismatches": 0,
+        "audit05pxMaxDeltaExact": 0,
+        "legacy3pxMismatches": 0,
+        "legacy3pxWouldPassCount": 0
+      }
+    },
+    {
+      "id": "attr-reflection",
+      "exact": true,
+      "off": {
+        "pass": true,
+        "ratio": 0,
+        "largest": 0,
+        "changed": 0,
+        "inkMassWorst": 0.0731769003793743,
+        "inkMassSkippedWorst": 0.023689074812723643
+      },
+      "mine": {
+        "ratio": 0,
+        "largest": 0,
+        "diffPixels": 0,
+        "inkMassWorst": 0.0731769003793743,
+        "inkMassSkippedWorst": 0.023689074812723643,
+        "shiftWorst": 0
+      },
+      "auditBoxesVsOfficialBoxes": {
+        "audit05pxMismatches": 0,
+        "audit05pxMaxDeltaExact": 0.006250000000001421,
+        "legacy3pxMismatches": 0,
+        "legacy3pxWouldPassCount": 0
+      }
+    },
+    {
+      "id": "background-clip",
+      "exact": true,
+      "off": {
+        "pass": true,
+        "ratio": 0,
+        "largest": 0,
+        "changed": 0,
+        "inkMassWorst": 0,
+        "inkMassSkippedWorst": 0
+      },
+      "mine": {
+        "ratio": 0,
+        "largest": 0,
+        "diffPixels": 0,
+        "inkMassWorst": 0,
+        "inkMassSkippedWorst": 0,
+        "shiftWorst": 0
+      },
+      "auditBoxesVsOfficialBoxes": {
+        "audit05pxMismatches": 0,
+        "audit05pxMaxDeltaExact": 0,
+        "legacy3pxMismatches": 0,
+        "legacy3pxWouldPassCount": 0
+      }
+    },
+    {
+      "id": "background-gradient-layers",
+      "exact": true,
+      "off": {
+        "pass": true,
+        "ratio": 0,
+        "largest": 0,
+        "changed": 0,
+        "inkMassWorst": 0,
+        "inkMassSkippedWorst": 0
+      },
+      "mine": {
+        "ratio": 0,
+        "largest": 0,
+        "diffPixels": 0,
+        "inkMassWorst": 0,
+        "inkMassSkippedWorst": 0,
+        "shiftWorst": 0
+      },
+      "auditBoxesVsOfficialBoxes": {
+        "audit05pxMismatches": 0,
+        "audit05pxMaxDeltaExact": 0,
+        "legacy3pxMismatches": 0,
+        "legacy3pxWouldPassCount": 0
+      }
+    },
+    {
+      "id": "background-image-transform",
+      "exact": true,
+      "off": {
+        "pass": true,
+        "ratio": 0,
+        "largest": 0,
+        "changed": 0,
+        "inkMassWorst": 0,
+        "inkMassSkippedWorst": 0
+      },
+      "mine": {
+        "ratio": 0,
+        "largest": 0,
+        "diffPixels": 0,
+        "inkMassWorst": 0,
+        "inkMassSkippedWorst": 0,
+        "shiftWorst": 0
+      },
+      "auditBoxesVsOfficialBoxes": {
+        "audit05pxMismatches": 0,
+        "audit05pxMaxDeltaExact": 0,
+        "legacy3pxMismatches": 0,
+        "legacy3pxWouldPassCount": 0
+      }
+    },
+    {
+      "id": "background-image-url",
+      "exact": true,
+      "off": {
+        "pass": true,
+        "ratio": 0,
+        "largest": 0,
+        "changed": 0,
+        "inkMassWorst": 0,
+        "inkMassSkippedWorst": 0
+      },
+      "mine": {
+        "ratio": 0,
+        "largest": 0,
+        "diffPixels": 0,
+        "inkMassWorst": 0,
+        "inkMassSkippedWorst": 0,
+        "shiftWorst": 0
+      },
+      "auditBoxesVsOfficialBoxes": {
+        "audit05pxMismatches": 0,
+        "audit05pxMaxDeltaExact": 0,
+        "legacy3pxMismatches": 0,
+        "legacy3pxWouldPassCount": 0
+      }
+    },
+    {
+      "id": "background-layers",
+      "exact": true,
+      "off": {
+        "pass": true,
+        "ratio": 0,
+        "largest": 0,
+        "changed": 0,
+        "inkMassWorst": 0,
+        "inkMassSkippedWorst": 0
+      },
+      "mine": {
+        "ratio": 0,
+        "largest": 0,
+        "diffPixels": 0,
+        "inkMassWorst": 0,
+        "inkMassSkippedWorst": 0,
+        "shiftWorst": 0
+      },
+      "auditBoxesVsOfficialBoxes": {
+        "audit05pxMismatches": 0,
+        "audit05pxMaxDeltaExact": 0,
+        "legacy3pxMismatches": 0,
+        "legacy3pxWouldPassCount": 0
+      }
+    },
+    {
+      "id": "background-origin-padding-box",
+      "exact": true,
+      "off": {
+        "pass": true,
+        "ratio": 0,
+        "largest": 0,
+        "changed": 0,
+        "inkMassWorst": 0,
+        "inkMassSkippedWorst": 0
+      },
+      "mine": {
+        "ratio": 0,
+        "largest": 0,
+        "diffPixels": 0,
+        "inkMassWorst": 0,
+        "inkMassSkippedWorst": 0,
+        "shiftWorst": 0
+      },
+      "auditBoxesVsOfficialBoxes": {
+        "audit05pxMismatches": 0,
+        "audit05pxMaxDeltaExact": 0,
+        "legacy3pxMismatches": 0,
+        "legacy3pxWouldPassCount": 0
+      }
+    },
+    {
+      "id": "background-size-cover",
+      "exact": true,
+      "off": {
+        "pass": true,
+        "ratio": 0,
+        "largest": 0,
+        "changed": 0,
+        "inkMassWorst": 0,
+        "inkMassSkippedWorst": 0
+      },
+      "mine": {
+        "ratio": 0,
+        "largest": 0,
+        "diffPixels": 0,
+        "inkMassWorst": 0,
+        "inkMassSkippedWorst": 0,
+        "shiftWorst": 0
+      },
+      "auditBoxesVsOfficialBoxes": {
+        "audit05pxMismatches": 0,
+        "audit05pxMaxDeltaExact": 0,
+        "legacy3pxMismatches": 0,
+        "legacy3pxWouldPassCount": 0
+      }
+    },
+    {
+      "id": "background-sizing",
+      "exact": true,
+      "off": {
+        "pass": true,
+        "ratio": 0,
+        "largest": 0,
+        "changed": 0,
+        "inkMassWorst": 0,
+        "inkMassSkippedWorst": 0
+      },
+      "mine": {
+        "ratio": 0,
+        "largest": 0,
+        "diffPixels": 0,
+        "inkMassWorst": 0,
+        "inkMassSkippedWorst": 0,
+        "shiftWorst": 0
+      },
+      "auditBoxesVsOfficialBoxes": {
+        "audit05pxMismatches": 0,
+        "audit05pxMaxDeltaExact": 0,
+        "legacy3pxMismatches": 0,
+        "legacy3pxWouldPassCount": 0
+      }
+    },
+    {
+      "id": "block-auto-height",
+      "exact": true,
+      "off": {
+        "pass": true,
+        "ratio": 0,
+        "largest": 0,
+        "changed": 0,
+        "inkMassWorst": 0.008152514737238437,
+        "inkMassSkippedWorst": 0
+      },
+      "mine": {
+        "ratio": 0,
+        "largest": 0,
+        "diffPixels": 0,
+        "inkMassWorst": 0.008152514737238437,
+        "inkMassSkippedWorst": 0,
+        "shiftWorst": 0
+      },
+      "auditBoxesVsOfficialBoxes": {
+        "audit05pxMismatches": 0,
+        "audit05pxMaxDeltaExact": 0,
+        "legacy3pxMismatches": 0,
+        "legacy3pxWouldPassCount": 0
+      }
+    },
+    {
+      "id": "border-radius-four-corners",
+      "exact": true,
+      "off": {
+        "pass": true,
+        "ratio": 0,
+        "largest": 0,
+        "changed": 0,
+        "inkMassWorst": 0,
+        "inkMassSkippedWorst": 0
+      },
+      "mine": {
+        "ratio": 0,
+        "largest": 0,
+        "diffPixels": 0,
+        "inkMassWorst": 0,
+        "inkMassSkippedWorst": 0,
+        "shiftWorst": 0
+      },
+      "auditBoxesVsOfficialBoxes": {
+        "audit05pxMismatches": 0,
+        "audit05pxMaxDeltaExact": 0,
+        "legacy3pxMismatches": 0,
+        "legacy3pxWouldPassCount": 0
+      }
+    },
+    {
+      "id": "border-shorthand-size",
+      "exact": true,
+      "off": {
+        "pass": true,
+        "ratio": 0,
+        "largest": 0,
+        "changed": 0,
+        "inkMassWorst": 0.05615091015854334,
+        "inkMassSkippedWorst": 0
+      },
+      "mine": {
+        "ratio": 0,
+        "largest": 0,
+        "diffPixels": 0,
+        "inkMassWorst": 0.05615091015854334,
+        "inkMassSkippedWorst": 0,
+        "shiftWorst": 0
+      },
+      "auditBoxesVsOfficialBoxes": {
+        "audit05pxMismatches": 0,
+        "audit05pxMaxDeltaExact": 0,
+        "legacy3pxMismatches": 0,
+        "legacy3pxWouldPassCount": 0
+      }
+    },
+    {
+      "id": "border-sides",
+      "exact": true,
+      "off": {
+        "pass": true,
+        "ratio": 0,
+        "largest": 0,
+        "changed": 0,
+        "inkMassWorst": 0,
+        "inkMassSkippedWorst": 0
+      },
+      "mine": {
+        "ratio": 0,
+        "largest": 0,
+        "diffPixels": 0,
+        "inkMassWorst": 0,
+        "inkMassSkippedWorst": 0,
+        "shiftWorst": 0
+      },
+      "auditBoxesVsOfficialBoxes": {
+        "audit05pxMismatches": 0,
+        "audit05pxMaxDeltaExact": 0,
+        "legacy3pxMismatches": 0,
+        "legacy3pxWouldPassCount": 0
+      }
+    },
+    {
+      "id": "bottom-anchored-auto-height",
+      "exact": true,
+      "off": {
+        "pass": true,
+        "ratio": 0,
+        "largest": 0,
+        "changed": 0,
+        "inkMassWorst": 0.0030509397984205266,
+        "inkMassSkippedWorst": 0
+      },
+      "mine": {
+        "ratio": 0,
+        "largest": 0,
+        "diffPixels": 0,
+        "inkMassWorst": 0.0030509397984205266,
+        "inkMassSkippedWorst": 0,
+        "shiftWorst": 0
+      },
+      "auditBoxesVsOfficialBoxes": {
+        "audit05pxMismatches": 0,
+        "audit05pxMaxDeltaExact": 0,
+        "legacy3pxMismatches": 0,
+        "legacy3pxWouldPassCount": 0
+      }
+    },
+    {
+      "id": "box-shadow-color-mix-var",
+      "exact": true,
+      "off": {
+        "pass": true,
+        "ratio": 0,
+        "largest": 0,
+        "changed": 0,
+        "inkMassWorst": 0,
+        "inkMassSkippedWorst": 0
+      },
+      "mine": {
+        "ratio": 0,
+        "largest": 0,
+        "diffPixels": 0,
+        "inkMassWorst": 0,
+        "inkMassSkippedWorst": 0,
+        "shiftWorst": 0
+      },
+      "auditBoxesVsOfficialBoxes": {
+        "audit05pxMismatches": 0,
+        "audit05pxMaxDeltaExact": 0,
+        "legacy3pxMismatches": 0,
+        "legacy3pxWouldPassCount": 0
+      }
+    },
+    {
+      "id": "box-shadow-inset",
+      "exact": true,
+      "off": {
+        "pass": true,
+        "ratio": 0,
+        "largest": 0,
+        "changed": 0,
+        "inkMassWorst": 0,
+        "inkMassSkippedWorst": 0
+      },
+      "mine": {
+        "ratio": 0,
+        "largest": 0,
+        "diffPixels": 0,
+        "inkMassWorst": 0,
+        "inkMassSkippedWorst": 0,
+        "shiftWorst": 0
+      },
+      "auditBoxesVsOfficialBoxes": {
+        "audit05pxMismatches": 0,
+        "audit05pxMaxDeltaExact": 0,
+        "legacy3pxMismatches": 0,
+        "legacy3pxWouldPassCount": 0
+      }
+    },
+    {
+      "id": "box-shadow-multiple",
+      "exact": true,
+      "off": {
+        "pass": true,
+        "ratio": 0,
+        "largest": 0,
+        "changed": 0,
+        "inkMassWorst": 0,
+        "inkMassSkippedWorst": 0
+      },
+      "mine": {
+        "ratio": 0,
+        "largest": 0,
+        "diffPixels": 0,
+        "inkMassWorst": 0,
+        "inkMassSkippedWorst": 0,
+        "shiftWorst": 0
+      },
+      "auditBoxesVsOfficialBoxes": {
+        "audit05pxMismatches": 0,
+        "audit05pxMaxDeltaExact": 0,
+        "legacy3pxMismatches": 0,
+        "legacy3pxWouldPassCount": 0
+      }
+    },
+    {
+      "id": "box-sizing",
+      "exact": true,
+      "off": {
+        "pass": true,
+        "ratio": 0,
+        "largest": 0,
+        "changed": 0,
+        "inkMassWorst": 0.007291119285337877,
+        "inkMassSkippedWorst": 0
+      },
+      "mine": {
+        "ratio": 0,
+        "largest": 0,
+        "diffPixels": 0,
+        "inkMassWorst": 0.007291119285337877,
+        "inkMassSkippedWorst": 0,
+        "shiftWorst": 0
+      },
+      "auditBoxesVsOfficialBoxes": {
+        "audit05pxMismatches": 0,
+        "audit05pxMaxDeltaExact": 0,
+        "legacy3pxMismatches": 0,
+        "legacy3pxWouldPassCount": 0
+      }
+    },
+    {
+      "id": "br-line-break",
+      "exact": true,
+      "off": {
+        "pass": true,
+        "ratio": 0,
+        "largest": 0,
+        "changed": 0,
+        "inkMassWorst": 0.11284840244731464,
+        "inkMassSkippedWorst": 0
+      },
+      "mine": {
+        "ratio": 0,
+        "largest": 0,
+        "diffPixels": 0,
+        "inkMassWorst": 0.11284840244731464,
+        "inkMassSkippedWorst": 0,
+        "shiftWorst": 0
+      },
+      "auditBoxesVsOfficialBoxes": {
+        "audit05pxMismatches": 0,
+        "audit05pxMaxDeltaExact": 0.03125,
+        "legacy3pxMismatches": 0,
+        "legacy3pxWouldPassCount": 0
+      }
+    },
+    {
+      "id": "button-center",
+      "exact": true,
+      "off": {
+        "pass": true,
+        "ratio": 0,
+        "largest": 0,
+        "changed": 0,
+        "inkMassWorst": 0.08640678168467342,
+        "inkMassSkippedWorst": 0
+      },
+      "mine": {
+        "ratio": 0,
+        "largest": 0,
+        "diffPixels": 0,
+        "inkMassWorst": 0.08640678168467342,
+        "inkMassSkippedWorst": 0,
+        "shiftWorst": 0
+      },
+      "auditBoxesVsOfficialBoxes": {
+        "audit05pxMismatches": 0,
+        "audit05pxMaxDeltaExact": 0,
+        "legacy3pxMismatches": 0,
+        "legacy3pxWouldPassCount": 0
+      }
+    },
+    {
+      "id": "canvas-image",
+      "exact": true,
+      "off": {
+        "pass": true,
+        "ratio": 0,
+        "largest": 0,
+        "changed": 0,
+        "inkMassWorst": 0,
+        "inkMassSkippedWorst": 0
+      },
+      "mine": {
+        "ratio": 0,
+        "largest": 0,
+        "diffPixels": 0,
+        "inkMassWorst": 0,
+        "inkMassSkippedWorst": 0,
+        "shiftWorst": 0
+      },
+      "auditBoxesVsOfficialBoxes": {
+        "audit05pxMismatches": 0,
+        "audit05pxMaxDeltaExact": 0,
+        "legacy3pxMismatches": 0,
+        "legacy3pxWouldPassCount": 0
+      }
+    },
+    {
+      "id": "canvas-in-frame",
+      "exact": true,
+      "off": {
+        "pass": true,
+        "ratio": 0,
+        "largest": 0,
+        "changed": 0,
+        "inkMassWorst": 0,
+        "inkMassSkippedWorst": 0
+      },
+      "mine": {
+        "ratio": 0,
+        "largest": 0,
+        "diffPixels": 0,
+        "inkMassWorst": 0,
+        "inkMassSkippedWorst": 0,
+        "shiftWorst": 0
+      },
+      "auditBoxesVsOfficialBoxes": {
+        "audit05pxMismatches": 0,
+        "audit05pxMaxDeltaExact": 0,
+        "legacy3pxMismatches": 0,
+        "legacy3pxWouldPassCount": 0
+      }
+    },
+    {
+      "id": "canvas-pixels",
+      "exact": true,
+      "off": {
+        "pass": false,
+        "ratio": 0,
+        "largest": 0,
+        "changed": 0,
+        "inkMassWorst": 0.2542898402990146,
+        "inkMassSkippedWorst": 0
+      },
+      "mine": {
+        "ratio": 0,
+        "largest": 0,
+        "diffPixels": 0,
+        "inkMassWorst": 0.2542898402990146,
+        "inkMassSkippedWorst": 0,
+        "shiftWorst": 0
+      },
+      "auditBoxesVsOfficialBoxes": {
+        "audit05pxMismatches": 0,
+        "audit05pxMaxDeltaExact": 0,
+        "legacy3pxMismatches": 0,
+        "legacy3pxWouldPassCount": 0
+      }
+    },
+    {
+      "id": "canvas2d-draw",
+      "exact": true,
+      "off": {
+        "pass": true,
+        "ratio": 0,
+        "largest": 0,
+        "changed": 0,
+        "inkMassWorst": 0,
+        "inkMassSkippedWorst": 0
+      },
+      "mine": {
+        "ratio": 0,
+        "largest": 0,
+        "diffPixels": 0,
+        "inkMassWorst": 0,
+        "inkMassSkippedWorst": 0,
+        "shiftWorst": 0
+      },
+      "auditBoxesVsOfficialBoxes": {
+        "audit05pxMismatches": 0,
+        "audit05pxMaxDeltaExact": 0,
+        "legacy3pxMismatches": 0,
+        "legacy3pxWouldPassCount": 0
+      }
+    },
+    {
+      "id": "clip-overflow-radius",
+      "exact": true,
+      "off": {
+        "pass": true,
+        "ratio": 0,
+        "largest": 0,
+        "changed": 0,
+        "inkMassWorst": 0.005840164313149154,
+        "inkMassSkippedWorst": 0
+      },
+      "mine": {
+        "ratio": 0,
+        "largest": 0,
+        "diffPixels": 0,
+        "inkMassWorst": 0.005840164313149154,
+        "inkMassSkippedWorst": 0,
+        "shiftWorst": 0
+      },
+      "auditBoxesVsOfficialBoxes": {
+        "audit05pxMismatches": 0,
+        "audit05pxMaxDeltaExact": 0,
+        "legacy3pxMismatches": 0,
+        "legacy3pxWouldPassCount": 0
+      }
+    },
+    {
+      "id": "clip-path-filter-chain",
+      "exact": true,
+      "off": {
+        "pass": true,
+        "ratio": 0,
+        "largest": 0,
+        "changed": 0,
+        "inkMassWorst": 0,
+        "inkMassSkippedWorst": 0
+      },
+      "mine": {
+        "ratio": 0,
+        "largest": 0,
+        "diffPixels": 0,
+        "inkMassWorst": 0,
+        "inkMassSkippedWorst": 0,
+        "shiftWorst": 0
+      },
+      "auditBoxesVsOfficialBoxes": {
+        "audit05pxMismatches": 0,
+        "audit05pxMaxDeltaExact": 0,
+        "legacy3pxMismatches": 0,
+        "legacy3pxWouldPassCount": 0
+      }
+    },
+    {
+      "id": "container-query",
+      "exact": true,
+      "off": {
+        "pass": true,
+        "ratio": 0,
+        "largest": 0,
+        "changed": 0,
+        "inkMassWorst": 0.02359055883431249,
+        "inkMassSkippedWorst": 0
+      },
+      "mine": {
+        "ratio": 0,
+        "largest": 0,
+        "diffPixels": 0,
+        "inkMassWorst": 0.02359055883431249,
+        "inkMassSkippedWorst": 0,
+        "shiftWorst": 0
+      },
+      "auditBoxesVsOfficialBoxes": {
+        "audit05pxMismatches": 0,
+        "audit05pxMaxDeltaExact": 0.0000049999999873762135,
+        "legacy3pxMismatches": 0,
+        "legacy3pxWouldPassCount": 0
+      }
+    },
+    {
+      "id": "css-var",
+      "exact": true,
+      "off": {
+        "pass": true,
+        "ratio": 0,
+        "largest": 0,
+        "changed": 0,
+        "inkMassWorst": 0,
+        "inkMassSkippedWorst": 0
+      },
+      "mine": {
+        "ratio": 0,
+        "largest": 0,
+        "diffPixels": 0,
+        "inkMassWorst": 0,
+        "inkMassSkippedWorst": 0,
+        "shiftWorst": 0
+      },
+      "auditBoxesVsOfficialBoxes": {
+        "audit05pxMismatches": 0,
+        "audit05pxMaxDeltaExact": 0,
+        "legacy3pxMismatches": 0,
+        "legacy3pxWouldPassCount": 0
+      }
+    },
+    {
+      "id": "css-vars",
+      "exact": true,
+      "off": {
+        "pass": true,
+        "ratio": 0,
+        "largest": 0,
+        "changed": 0,
+        "inkMassWorst": 0,
+        "inkMassSkippedWorst": 0
+      },
+      "mine": {
+        "ratio": 0,
+        "largest": 0,
+        "diffPixels": 0,
+        "inkMassWorst": 0,
+        "inkMassSkippedWorst": 0,
+        "shiftWorst": 0
+      },
+      "auditBoxesVsOfficialBoxes": {
+        "audit05pxMismatches": 0,
+        "audit05pxMaxDeltaExact": 0,
+        "legacy3pxMismatches": 0,
+        "legacy3pxWouldPassCount": 0
+      }
+    },
+    {
+      "id": "css-wide-keywords",
+      "exact": true,
+      "off": {
+        "pass": true,
+        "ratio": 0,
+        "largest": 0,
+        "changed": 0,
+        "inkMassWorst": 0.1159870464609083,
+        "inkMassSkippedWorst": 0
+      },
+      "mine": {
+        "ratio": 0,
+        "largest": 0,
+        "diffPixels": 0,
+        "inkMassWorst": 0.1159870464609083,
+        "inkMassSkippedWorst": 0,
+        "shiftWorst": 0
+      },
+      "auditBoxesVsOfficialBoxes": {
+        "audit05pxMismatches": 0,
+        "audit05pxMaxDeltaExact": 0,
+        "legacy3pxMismatches": 0,
+        "legacy3pxWouldPassCount": 0
+      }
+    },
+    {
+      "id": "current-color",
+      "exact": true,
+      "off": {
+        "pass": true,
+        "ratio": 0,
+        "largest": 0,
+        "changed": 0,
+        "inkMassWorst": 0.09724371793757247,
+        "inkMassSkippedWorst": 0
+      },
+      "mine": {
+        "ratio": 0,
+        "largest": 0,
+        "diffPixels": 0,
+        "inkMassWorst": 0.09724371793757247,
+        "inkMassSkippedWorst": 0,
+        "shiftWorst": 0
+      },
+      "auditBoxesVsOfficialBoxes": {
+        "audit05pxMismatches": 0,
+        "audit05pxMaxDeltaExact": 0.006249999999994316,
+        "legacy3pxMismatches": 0,
+        "legacy3pxWouldPassCount": 0
+      }
+    },
+    {
+      "id": "current-color-system",
+      "exact": true,
+      "off": {
+        "pass": true,
+        "ratio": 0.000008333333333333334,
+        "largest": 1,
+        "changed": 4,
+        "inkMassWorst": 0.017134793054278785,
+        "inkMassSkippedWorst": 0
+      },
+      "mine": {
+        "ratio": 0.000008333333333333334,
+        "largest": 1,
+        "diffPixels": 4,
+        "inkMassWorst": 0.017134793054278785,
+        "inkMassSkippedWorst": 0,
+        "shiftWorst": 0
+      },
+      "auditBoxesVsOfficialBoxes": {
+        "audit05pxMismatches": 0,
+        "audit05pxMaxDeltaExact": 0,
+        "legacy3pxMismatches": 0,
+        "legacy3pxWouldPassCount": 0
+      }
+    },
+    {
+      "id": "document-contains-map",
+      "exact": true,
+      "off": {
+        "pass": true,
+        "ratio": 0,
+        "largest": 0,
+        "changed": 0,
+        "inkMassWorst": 0.07845251735525904,
+        "inkMassSkippedWorst": 0
+      },
+      "mine": {
+        "ratio": 0,
+        "largest": 0,
+        "diffPixels": 0,
+        "inkMassWorst": 0.07845251735525904,
+        "inkMassSkippedWorst": 0,
+        "shiftWorst": 0
+      },
+      "auditBoxesVsOfficialBoxes": {
+        "audit05pxMismatches": 0,
+        "audit05pxMaxDeltaExact": 0,
+        "legacy3pxMismatches": 0,
+        "legacy3pxWouldPassCount": 0
+      }
+    },
+    {
+      "id": "document-delegation",
+      "exact": true,
+      "off": {
+        "pass": true,
+        "ratio": 0,
+        "largest": 0,
+        "changed": 0,
+        "inkMassWorst": 0.07845251735525904,
+        "inkMassSkippedWorst": 0
+      },
+      "mine": {
+        "ratio": 0,
+        "largest": 0,
+        "diffPixels": 0,
+        "inkMassWorst": 0.07845251735525904,
+        "inkMassSkippedWorst": 0,
+        "shiftWorst": 0
+      },
+      "auditBoxesVsOfficialBoxes": {
+        "audit05pxMismatches": 0,
+        "audit05pxMaxDeltaExact": 0,
+        "legacy3pxMismatches": 0,
+        "legacy3pxWouldPassCount": 0
+      }
+    },
+    {
+      "id": "dom-api",
+      "exact": true,
+      "off": {
+        "pass": true,
+        "ratio": 0,
+        "largest": 0,
+        "changed": 0,
+        "inkMassWorst": 0.009975220789123052,
+        "inkMassSkippedWorst": 0
+      },
+      "mine": {
+        "ratio": 0,
+        "largest": 0,
+        "diffPixels": 0,
+        "inkMassWorst": 0.009975220789123052,
+        "inkMassSkippedWorst": 0,
+        "shiftWorst": 0
+      },
+      "auditBoxesVsOfficialBoxes": {
+        "audit05pxMismatches": 0,
+        "audit05pxMaxDeltaExact": 0,
+        "legacy3pxMismatches": 0,
+        "legacy3pxWouldPassCount": 0
+      }
+    },
+    {
+      "id": "dom-runtime",
+      "exact": true,
+      "off": {
+        "pass": true,
+        "ratio": 0,
+        "largest": 0,
+        "changed": 0,
+        "inkMassWorst": 0.08479893526000537,
+        "inkMassSkippedWorst": 0
+      },
+      "mine": {
+        "ratio": 0,
+        "largest": 0,
+        "diffPixels": 0,
+        "inkMassWorst": 0.08479893526000537,
+        "inkMassSkippedWorst": 0,
+        "shiftWorst": 0
+      },
+      "auditBoxesVsOfficialBoxes": {
+        "audit05pxMismatches": 0,
+        "audit05pxMaxDeltaExact": 0,
+        "legacy3pxMismatches": 0,
+        "legacy3pxWouldPassCount": 0
+      }
+    },
+    {
+      "id": "dom-semantics",
+      "exact": true,
+      "off": {
+        "pass": true,
+        "ratio": 0,
+        "largest": 0,
+        "changed": 0,
+        "inkMassWorst": 0,
+        "inkMassSkippedWorst": 0
+      },
+      "mine": {
+        "ratio": 0,
+        "largest": 0,
+        "diffPixels": 0,
+        "inkMassWorst": 0,
+        "inkMassSkippedWorst": 0,
+        "shiftWorst": 0
+      },
+      "auditBoxesVsOfficialBoxes": {
+        "audit05pxMismatches": 0,
+        "audit05pxMaxDeltaExact": 0,
+        "legacy3pxMismatches": 0,
+        "legacy3pxWouldPassCount": 0
+      }
+    },
+    {
+      "id": "elixir-bar-charge",
+      "exact": true,
+      "off": {
+        "pass": true,
+        "ratio": 0,
+        "largest": 0,
+        "changed": 0,
+        "inkMassWorst": 0,
+        "inkMassSkippedWorst": 0
+      },
+      "mine": {
+        "ratio": 0,
+        "largest": 0,
+        "diffPixels": 0,
+        "inkMassWorst": 0,
+        "inkMassSkippedWorst": 0,
+        "shiftWorst": 0
+      },
+      "auditBoxesVsOfficialBoxes": {
+        "audit05pxMismatches": 0,
+        "audit05pxMaxDeltaExact": 0,
+        "legacy3pxMismatches": 0,
+        "legacy3pxWouldPassCount": 0
+      }
+    },
+    {
+      "id": "em-font-size",
+      "exact": true,
+      "off": {
+        "pass": true,
+        "ratio": 0,
+        "largest": 0,
+        "changed": 0,
+        "inkMassWorst": 0.06774536683296484,
+        "inkMassSkippedWorst": 0
+      },
+      "mine": {
+        "ratio": 0,
+        "largest": 0,
+        "diffPixels": 0,
+        "inkMassWorst": 0.06774536683296484,
+        "inkMassSkippedWorst": 0,
+        "shiftWorst": 0
+      },
+      "auditBoxesVsOfficialBoxes": {
+        "audit05pxMismatches": 0,
+        "audit05pxMaxDeltaExact": 0.015625,
+        "legacy3pxMismatches": 0,
+        "legacy3pxWouldPassCount": 0
+      }
+    },
+    {
+      "id": "emoji-line",
+      "exact": true,
+      "off": {
+        "pass": true,
+        "ratio": 0,
+        "largest": 0,
+        "changed": 0,
+        "inkMassWorst": 0,
+        "inkMassSkippedWorst": 0.03523220801635896
+      },
+      "mine": {
+        "ratio": 0,
+        "largest": 0,
+        "diffPixels": 0,
+        "inkMassWorst": 0,
+        "inkMassSkippedWorst": 0.03523220801635896,
+        "shiftWorst": 0
+      },
+      "auditBoxesVsOfficialBoxes": {
+        "audit05pxMismatches": 0,
+        "audit05pxMaxDeltaExact": 0.0031280000000002417,
+        "legacy3pxMismatches": 0,
+        "legacy3pxWouldPassCount": 0
+      }
+    },
+    {
+      "id": "escape-immediate-stop",
+      "exact": true,
+      "off": {
+        "pass": true,
+        "ratio": 0,
+        "largest": 0,
+        "changed": 0,
+        "inkMassWorst": 0.07845251735525904,
+        "inkMassSkippedWorst": 0
+      },
+      "mine": {
+        "ratio": 0,
+        "largest": 0,
+        "diffPixels": 0,
+        "inkMassWorst": 0.07845251735525904,
+        "inkMassSkippedWorst": 0,
+        "shiftWorst": 0
+      },
+      "auditBoxesVsOfficialBoxes": {
+        "audit05pxMismatches": 0,
+        "audit05pxMaxDeltaExact": 0.015625,
+        "legacy3pxMismatches": 0,
+        "legacy3pxWouldPassCount": 0
+      }
+    },
+    {
+      "id": "event-dispatch",
+      "exact": true,
+      "off": {
+        "pass": true,
+        "ratio": 0,
+        "largest": 0,
+        "changed": 0,
+        "inkMassWorst": 0.009975220789123052,
+        "inkMassSkippedWorst": 0
+      },
+      "mine": {
+        "ratio": 0,
+        "largest": 0,
+        "diffPixels": 0,
+        "inkMassWorst": 0.009975220789123052,
+        "inkMassSkippedWorst": 0,
+        "shiftWorst": 0
+      },
+      "auditBoxesVsOfficialBoxes": {
+        "audit05pxMismatches": 0,
+        "audit05pxMaxDeltaExact": 0,
+        "legacy3pxMismatches": 0,
+        "legacy3pxWouldPassCount": 0
+      }
+    },
+    {
+      "id": "filter-chain-clip",
+      "exact": true,
+      "off": {
+        "pass": true,
+        "ratio": 0,
+        "largest": 0,
+        "changed": 0,
+        "inkMassWorst": 0,
+        "inkMassSkippedWorst": 0
+      },
+      "mine": {
+        "ratio": 0,
+        "largest": 0,
+        "diffPixels": 0,
+        "inkMassWorst": 0,
+        "inkMassSkippedWorst": 0,
+        "shiftWorst": 0
+      },
+      "auditBoxesVsOfficialBoxes": {
+        "audit05pxMismatches": 0,
+        "audit05pxMaxDeltaExact": 0,
+        "legacy3pxMismatches": 0,
+        "legacy3pxWouldPassCount": 0
+      }
+    },
+    {
+      "id": "filter-drop-shadow",
+      "exact": true,
+      "off": {
+        "pass": true,
+        "ratio": 0,
+        "largest": 0,
+        "changed": 0,
+        "inkMassWorst": 0.0003381882130136793,
+        "inkMassSkippedWorst": 0
+      },
+      "mine": {
+        "ratio": 0,
+        "largest": 0,
+        "diffPixels": 0,
+        "inkMassWorst": 0.0003381882130136793,
+        "inkMassSkippedWorst": 0,
+        "shiftWorst": 0
+      },
+      "auditBoxesVsOfficialBoxes": {
+        "audit05pxMismatches": 0,
+        "audit05pxMaxDeltaExact": 0,
+        "legacy3pxMismatches": 0,
+        "legacy3pxWouldPassCount": 0
+      }
+    },
+    {
+      "id": "fixed-in-transformed",
+      "exact": true,
+      "off": {
+        "pass": true,
+        "ratio": 0,
+        "largest": 0,
+        "changed": 0,
+        "inkMassWorst": 0,
+        "inkMassSkippedWorst": 0
+      },
+      "mine": {
+        "ratio": 0,
+        "largest": 0,
+        "diffPixels": 0,
+        "inkMassWorst": 0,
+        "inkMassSkippedWorst": 0,
+        "shiftWorst": 0
+      },
+      "auditBoxesVsOfficialBoxes": {
+        "audit05pxMismatches": 0,
+        "audit05pxMaxDeltaExact": 0,
+        "legacy3pxMismatches": 0,
+        "legacy3pxWouldPassCount": 0
+      }
+    },
+    {
+      "id": "flex-alignment",
+      "exact": true,
+      "off": {
+        "pass": true,
+        "ratio": 0,
+        "largest": 0,
+        "changed": 0,
+        "inkMassWorst": 0,
+        "inkMassSkippedWorst": 0
+      },
+      "mine": {
+        "ratio": 0,
+        "largest": 0,
+        "diffPixels": 0,
+        "inkMassWorst": 0,
+        "inkMassSkippedWorst": 0,
+        "shiftWorst": 0
+      },
+      "auditBoxesVsOfficialBoxes": {
+        "audit05pxMismatches": 0,
+        "audit05pxMaxDeltaExact": 0,
+        "legacy3pxMismatches": 0,
+        "legacy3pxWouldPassCount": 0
+      }
+    },
+    {
+      "id": "flex-auto-margin",
+      "exact": true,
+      "off": {
+        "pass": true,
+        "ratio": 0,
+        "largest": 0,
+        "changed": 0,
+        "inkMassWorst": 0.10661117575106704,
+        "inkMassSkippedWorst": 0
+      },
+      "mine": {
+        "ratio": 0,
+        "largest": 0,
+        "diffPixels": 0,
+        "inkMassWorst": 0.10661117575106704,
+        "inkMassSkippedWorst": 0,
+        "shiftWorst": 0
+      },
+      "auditBoxesVsOfficialBoxes": {
+        "audit05pxMismatches": 0,
+        "audit05pxMaxDeltaExact": 0.02187000000000694,
+        "legacy3pxMismatches": 0,
+        "legacy3pxWouldPassCount": 0
+      }
+    },
+    {
+      "id": "flex-button-zfill",
+      "exact": true,
+      "off": {
+        "pass": true,
+        "ratio": 0,
+        "largest": 0,
+        "changed": 0,
+        "inkMassWorst": 0.07902017977785913,
+        "inkMassSkippedWorst": 0
+      },
+      "mine": {
+        "ratio": 0,
+        "largest": 0,
+        "diffPixels": 0,
+        "inkMassWorst": 0.07902017977785913,
+        "inkMassSkippedWorst": 0,
+        "shiftWorst": 0
+      },
+      "auditBoxesVsOfficialBoxes": {
+        "audit05pxMismatches": 0,
+        "audit05pxMaxDeltaExact": 0,
+        "legacy3pxMismatches": 0,
+        "legacy3pxWouldPassCount": 0
+      }
+    },
+    {
+      "id": "flex-column-cross-width",
+      "exact": true,
+      "off": {
+        "pass": true,
+        "ratio": 0,
+        "largest": 0,
+        "changed": 0,
+        "inkMassWorst": 0.13381356740769035,
+        "inkMassSkippedWorst": 0
+      },
+      "mine": {
+        "ratio": 0,
+        "largest": 0,
+        "diffPixels": 0,
+        "inkMassWorst": 0.13381356740769035,
+        "inkMassSkippedWorst": 0,
+        "shiftWorst": 0
+      },
+      "auditBoxesVsOfficialBoxes": {
+        "audit05pxMismatches": 0,
+        "audit05pxMaxDeltaExact": 0.0004999999999881766,
+        "legacy3pxMismatches": 0,
+        "legacy3pxWouldPassCount": 0
+      }
+    },
+    {
+      "id": "flex-gap-align",
+      "exact": true,
+      "off": {
+        "pass": true,
+        "ratio": 0,
+        "largest": 0,
+        "changed": 0,
+        "inkMassWorst": 0,
+        "inkMassSkippedWorst": 0
+      },
+      "mine": {
+        "ratio": 0,
+        "largest": 0,
+        "diffPixels": 0,
+        "inkMassWorst": 0,
+        "inkMassSkippedWorst": 0,
+        "shiftWorst": 0
+      },
+      "auditBoxesVsOfficialBoxes": {
+        "audit05pxMismatches": 0,
+        "audit05pxMaxDeltaExact": 0,
+        "legacy3pxMismatches": 0,
+        "legacy3pxWouldPassCount": 0
+      }
+    },
+    {
+      "id": "flex-gap-basis",
+      "exact": true,
+      "off": {
+        "pass": true,
+        "ratio": 0,
+        "largest": 0,
+        "changed": 0,
+        "inkMassWorst": 0.10975294826547377,
+        "inkMassSkippedWorst": 0
+      },
+      "mine": {
+        "ratio": 0,
+        "largest": 0,
+        "diffPixels": 0,
+        "inkMassWorst": 0.10975294826547377,
+        "inkMassSkippedWorst": 0,
+        "shiftWorst": 0
+      },
+      "auditBoxesVsOfficialBoxes": {
+        "audit05pxMismatches": 0,
+        "audit05pxMaxDeltaExact": 0,
+        "legacy3pxMismatches": 0,
+        "legacy3pxWouldPassCount": 0
+      }
+    },
+    {
+      "id": "flex-in-grid",
+      "exact": true,
+      "off": {
+        "pass": true,
+        "ratio": 0,
+        "largest": 0,
+        "changed": 0,
+        "inkMassWorst": 0,
+        "inkMassSkippedWorst": 0
+      },
+      "mine": {
+        "ratio": 0,
+        "largest": 0,
+        "diffPixels": 0,
+        "inkMassWorst": 0,
+        "inkMassSkippedWorst": 0,
+        "shiftWorst": 0
+      },
+      "auditBoxesVsOfficialBoxes": {
+        "audit05pxMismatches": 0,
+        "audit05pxMaxDeltaExact": 0.0002499999999940883,
+        "legacy3pxMismatches": 0,
+        "legacy3pxWouldPassCount": 0
+      }
+    },
+    {
+      "id": "flex-item-lineheight",
+      "exact": true,
+      "off": {
+        "pass": true,
+        "ratio": 0,
+        "largest": 0,
+        "changed": 0,
+        "inkMassWorst": 0.0014618674486467365,
+        "inkMassSkippedWorst": 0
+      },
+      "mine": {
+        "ratio": 0,
+        "largest": 0,
+        "diffPixels": 0,
+        "inkMassWorst": 0.0014618674486467365,
+        "inkMassSkippedWorst": 0,
+        "shiftWorst": 0
+      },
+      "auditBoxesVsOfficialBoxes": {
+        "audit05pxMismatches": 0,
+        "audit05pxMaxDeltaExact": 0,
+        "legacy3pxMismatches": 0,
+        "legacy3pxWouldPassCount": 0
+      }
+    },
+    {
+      "id": "flex-one-auto-height",
+      "exact": true,
+      "off": {
+        "pass": true,
+        "ratio": 0,
+        "largest": 0,
+        "changed": 0,
+        "inkMassWorst": 0.013673531045638843,
+        "inkMassSkippedWorst": 0
+      },
+      "mine": {
+        "ratio": 0,
+        "largest": 0,
+        "diffPixels": 0,
+        "inkMassWorst": 0.013673531045638843,
+        "inkMassSkippedWorst": 0,
+        "shiftWorst": 0
+      },
+      "auditBoxesVsOfficialBoxes": {
+        "audit05pxMismatches": 0,
+        "audit05pxMaxDeltaExact": 0,
+        "legacy3pxMismatches": 0,
+        "legacy3pxWouldPassCount": 0
+      }
+    },
+    {
+      "id": "flex-shrink",
+      "exact": true,
+      "off": {
+        "pass": true,
+        "ratio": 0,
+        "largest": 0,
+        "changed": 0,
+        "inkMassWorst": 0,
+        "inkMassSkippedWorst": 0
+      },
+      "mine": {
+        "ratio": 0,
+        "largest": 0,
+        "diffPixels": 0,
+        "inkMassWorst": 0,
+        "inkMassSkippedWorst": 0,
+        "shiftWorst": 0
+      },
+      "auditBoxesVsOfficialBoxes": {
+        "audit05pxMismatches": 0,
+        "audit05pxMaxDeltaExact": 0,
+        "legacy3pxMismatches": 0,
+        "legacy3pxWouldPassCount": 0
+      }
+    },
+    {
+      "id": "flex-shrink-default",
+      "exact": true,
+      "off": {
+        "pass": true,
+        "ratio": 0,
+        "largest": 0,
+        "changed": 0,
+        "inkMassWorst": 0.01691965661090622,
+        "inkMassSkippedWorst": 0
+      },
+      "mine": {
+        "ratio": 0,
+        "largest": 0,
+        "diffPixels": 0,
+        "inkMassWorst": 0.01691965661090622,
+        "inkMassSkippedWorst": 0,
+        "shiftWorst": 0
+      },
+      "auditBoxesVsOfficialBoxes": {
+        "audit05pxMismatches": 0,
+        "audit05pxMaxDeltaExact": 0,
+        "legacy3pxMismatches": 0,
+        "legacy3pxWouldPassCount": 0
+      }
+    },
+    {
+      "id": "flex-wrap-rows",
+      "exact": true,
+      "off": {
+        "pass": true,
+        "ratio": 0,
+        "largest": 0,
+        "changed": 0,
+        "inkMassWorst": 0.08917793477752323,
+        "inkMassSkippedWorst": 0
+      },
+      "mine": {
+        "ratio": 0,
+        "largest": 0,
+        "diffPixels": 0,
+        "inkMassWorst": 0.08917793477752323,
+        "inkMassSkippedWorst": 0,
+        "shiftWorst": 0
+      },
+      "auditBoxesVsOfficialBoxes": {
+        "audit05pxMismatches": 0,
+        "audit05pxMaxDeltaExact": 0,
+        "legacy3pxMismatches": 0,
+        "legacy3pxWouldPassCount": 0
+      }
+    },
+    {
+      "id": "float-inline-wrap",
+      "exact": true,
+      "off": {
+        "pass": true,
+        "ratio": 0,
+        "largest": 0,
+        "changed": 0,
+        "inkMassWorst": 0.05504848757699654,
+        "inkMassSkippedWorst": 0
+      },
+      "mine": {
+        "ratio": 0,
+        "largest": 0,
+        "diffPixels": 0,
+        "inkMassWorst": 0.05504848757699654,
+        "inkMassSkippedWorst": 0,
+        "shiftWorst": 0
+      },
+      "auditBoxesVsOfficialBoxes": {
+        "audit05pxMismatches": 0,
+        "audit05pxMaxDeltaExact": 0,
+        "legacy3pxMismatches": 0,
+        "legacy3pxWouldPassCount": 0
+      }
+    },
+    {
+      "id": "float-wrap",
+      "exact": true,
+      "off": {
+        "pass": true,
+        "ratio": 0,
+        "largest": 0,
+        "changed": 0,
+        "inkMassWorst": 0,
+        "inkMassSkippedWorst": 0
+      },
+      "mine": {
+        "ratio": 0,
+        "largest": 0,
+        "diffPixels": 0,
+        "inkMassWorst": 0,
+        "inkMassSkippedWorst": 0,
+        "shiftWorst": 0
+      },
+      "auditBoxesVsOfficialBoxes": {
+        "audit05pxMismatches": 0,
+        "audit05pxMaxDeltaExact": 0,
+        "legacy3pxMismatches": 0,
+        "legacy3pxWouldPassCount": 0
+      }
+    },
+    {
+      "id": "font-variant-numeric",
+      "exact": true,
+      "off": {
+        "pass": true,
+        "ratio": 0,
+        "largest": 1,
+        "changed": 0,
+        "inkMassWorst": 0.04914610201160374,
+        "inkMassSkippedWorst": 0.01640304207955523
+      },
+      "mine": {
+        "ratio": 0,
+        "largest": 1,
+        "diffPixels": 0,
+        "inkMassWorst": 0.04914610201160374,
+        "inkMassSkippedWorst": 0.01640304207955523,
+        "shiftWorst": 0
+      },
+      "auditBoxesVsOfficialBoxes": {
+        "audit05pxMismatches": 0,
+        "audit05pxMaxDeltaExact": 0,
+        "legacy3pxMismatches": 0,
+        "legacy3pxWouldPassCount": 0
+      }
+    },
+    {
+      "id": "glyph-mixed-tint",
+      "exact": true,
+      "off": {
+        "pass": true,
+        "ratio": 0,
+        "largest": 0,
+        "changed": 0,
+        "inkMassWorst": 0.03590995832017374,
+        "inkMassSkippedWorst": 0
+      },
+      "mine": {
+        "ratio": 0,
+        "largest": 0,
+        "diffPixels": 0,
+        "inkMassWorst": 0.03590995832017374,
+        "inkMassSkippedWorst": 0,
+        "shiftWorst": 0
+      },
+      "auditBoxesVsOfficialBoxes": {
+        "audit05pxMismatches": 0,
+        "audit05pxMaxDeltaExact": 0.0000049999999873762135,
+        "legacy3pxMismatches": 0,
+        "legacy3pxWouldPassCount": 0
+      }
+    },
+    {
+      "id": "gradient-alpha-layer",
+      "exact": true,
+      "off": {
+        "pass": true,
+        "ratio": 0,
+        "largest": 0,
+        "changed": 0,
+        "inkMassWorst": 0,
+        "inkMassSkippedWorst": 0
+      },
+      "mine": {
+        "ratio": 0,
+        "largest": 0,
+        "diffPixels": 0,
+        "inkMassWorst": 0,
+        "inkMassSkippedWorst": 0,
+        "shiftWorst": 0
+      },
+      "auditBoxesVsOfficialBoxes": {
+        "audit05pxMismatches": 0,
+        "audit05pxMaxDeltaExact": 0,
+        "legacy3pxMismatches": 0,
+        "legacy3pxWouldPassCount": 0
+      }
+    },
+    {
+      "id": "gradient-kinds",
+      "exact": true,
+      "off": {
+        "pass": true,
+        "ratio": 0,
+        "largest": 0,
+        "changed": 0,
+        "inkMassWorst": 0,
+        "inkMassSkippedWorst": 0
+      },
+      "mine": {
+        "ratio": 0,
+        "largest": 0,
+        "diffPixels": 0,
+        "inkMassWorst": 0,
+        "inkMassSkippedWorst": 0,
+        "shiftWorst": 0
+      },
+      "auditBoxesVsOfficialBoxes": {
+        "audit05pxMismatches": 0,
+        "audit05pxMaxDeltaExact": 0,
+        "legacy3pxMismatches": 0,
+        "legacy3pxWouldPassCount": 0
+      }
+    },
+    {
+      "id": "gradient-text",
+      "exact": true,
+      "off": {
+        "pass": true,
+        "ratio": 0,
+        "largest": 0,
+        "changed": 0,
+        "inkMassWorst": 0.010883774742101116,
+        "inkMassSkippedWorst": 0
+      },
+      "mine": {
+        "ratio": 0,
+        "largest": 0,
+        "diffPixels": 0,
+        "inkMassWorst": 0.010883774742101116,
+        "inkMassSkippedWorst": 0,
+        "shiftWorst": 0
+      },
+      "auditBoxesVsOfficialBoxes": {
+        "audit05pxMismatches": 0,
+        "audit05pxMaxDeltaExact": 0.015625,
+        "legacy3pxMismatches": 0,
+        "legacy3pxWouldPassCount": 0
+      }
+    },
+    {
+      "id": "grid-align-content-center",
+      "exact": true,
+      "off": {
+        "pass": true,
+        "ratio": 0,
+        "largest": 0,
+        "changed": 0,
+        "inkMassWorst": 0.04718441854779587,
+        "inkMassSkippedWorst": 0
+      },
+      "mine": {
+        "ratio": 0,
+        "largest": 0,
+        "diffPixels": 0,
+        "inkMassWorst": 0.04718441854779587,
+        "inkMassSkippedWorst": 0,
+        "shiftWorst": 0
+      },
+      "auditBoxesVsOfficialBoxes": {
+        "audit05pxMismatches": 0,
+        "audit05pxMaxDeltaExact": 0,
+        "legacy3pxMismatches": 0,
+        "legacy3pxWouldPassCount": 0
+      }
+    },
+    {
+      "id": "grid-auto-col-rowheight",
+      "exact": true,
+      "off": {
+        "pass": true,
+        "ratio": 0,
+        "largest": 0,
+        "changed": 0,
+        "inkMassWorst": 0.09672345396296556,
+        "inkMassSkippedWorst": 0
+      },
+      "mine": {
+        "ratio": 0,
+        "largest": 0,
+        "diffPixels": 0,
+        "inkMassWorst": 0.09672345396296556,
+        "inkMassSkippedWorst": 0,
+        "shiftWorst": 0
+      },
+      "auditBoxesVsOfficialBoxes": {
+        "audit05pxMismatches": 0,
+        "audit05pxMaxDeltaExact": 0.0008500000000140062,
+        "legacy3pxMismatches": 0,
+        "legacy3pxWouldPassCount": 0
+      }
+    },
+    {
+      "id": "grid-auto-fill",
+      "exact": true,
+      "off": {
+        "pass": true,
+        "ratio": 0,
+        "largest": 0,
+        "changed": 0,
+        "inkMassWorst": 0.11556566766044263,
+        "inkMassSkippedWorst": 0
+      },
+      "mine": {
+        "ratio": 0,
+        "largest": 0,
+        "diffPixels": 0,
+        "inkMassWorst": 0.11556566766044263,
+        "inkMassSkippedWorst": 0,
+        "shiftWorst": 0
+      },
+      "auditBoxesVsOfficialBoxes": {
+        "audit05pxMismatches": 0,
+        "audit05pxMaxDeltaExact": 0.017875000000003638,
+        "legacy3pxMismatches": 0,
+        "legacy3pxWouldPassCount": 0
+      }
+    },
+    {
+      "id": "grid-center-stretch",
+      "exact": true,
+      "off": {
+        "pass": true,
+        "ratio": 0,
+        "largest": 0,
+        "changed": 0,
+        "inkMassWorst": 0.053036050808877855,
+        "inkMassSkippedWorst": 0
+      },
+      "mine": {
+        "ratio": 0,
+        "largest": 0,
+        "diffPixels": 0,
+        "inkMassWorst": 0.053036050808877855,
+        "inkMassSkippedWorst": 0,
+        "shiftWorst": 0
+      },
+      "auditBoxesVsOfficialBoxes": {
+        "audit05pxMismatches": 0,
+        "audit05pxMaxDeltaExact": 0,
+        "legacy3pxMismatches": 0,
+        "legacy3pxWouldPassCount": 0
+      }
+    },
+    {
+      "id": "grid-gap",
+      "exact": true,
+      "off": {
+        "pass": true,
+        "ratio": 0.00000625,
+        "largest": 3,
+        "changed": 3,
+        "inkMassWorst": 0,
+        "inkMassSkippedWorst": 0.02393672490414045
+      },
+      "mine": {
+        "ratio": 0.00000625,
+        "largest": 3,
+        "diffPixels": 3,
+        "inkMassWorst": 0,
+        "inkMassSkippedWorst": 0.02393672490414045,
+        "shiftWorst": 0
+      },
+      "auditBoxesVsOfficialBoxes": {
+        "audit05pxMismatches": 0,
+        "audit05pxMaxDeltaExact": 0,
+        "legacy3pxMismatches": 0,
+        "legacy3pxWouldPassCount": 0
+      }
+    },
+    {
+      "id": "grid-placement",
+      "exact": true,
+      "off": {
+        "pass": true,
+        "ratio": 0,
+        "largest": 0,
+        "changed": 0,
+        "inkMassWorst": 0,
+        "inkMassSkippedWorst": 0
+      },
+      "mine": {
+        "ratio": 0,
+        "largest": 0,
+        "diffPixels": 0,
+        "inkMassWorst": 0,
+        "inkMassSkippedWorst": 0,
+        "shiftWorst": 0
+      },
+      "auditBoxesVsOfficialBoxes": {
+        "audit05pxMismatches": 0,
+        "audit05pxMaxDeltaExact": 0,
+        "legacy3pxMismatches": 0,
+        "legacy3pxWouldPassCount": 0
+      }
+    },
+    {
+      "id": "grid-row-span",
+      "exact": true,
+      "off": {
+        "pass": true,
+        "ratio": 0,
+        "largest": 3,
+        "changed": 0,
+        "inkMassWorst": 0.031015530833867988,
+        "inkMassSkippedWorst": 0.1780609073958983
+      },
+      "mine": {
+        "ratio": 0,
+        "largest": 3,
+        "diffPixels": 0,
+        "inkMassWorst": 0.031015530833867988,
+        "inkMassSkippedWorst": 0.1780609073958983,
+        "shiftWorst": 0
+      },
+      "auditBoxesVsOfficialBoxes": {
+        "audit05pxMismatches": 0,
+        "audit05pxMaxDeltaExact": 0.4000000000000057,
+        "legacy3pxMismatches": 0,
+        "legacy3pxWouldPassCount": 0
+      }
+    },
+    {
+      "id": "grid-template-rows",
+      "exact": true,
+      "off": {
+        "pass": true,
+        "ratio": 0,
+        "largest": 0,
+        "changed": 0,
+        "inkMassWorst": 0,
+        "inkMassSkippedWorst": 0
+      },
+      "mine": {
+        "ratio": 0,
+        "largest": 0,
+        "diffPixels": 0,
+        "inkMassWorst": 0,
+        "inkMassSkippedWorst": 0,
+        "shiftWorst": 0
+      },
+      "auditBoxesVsOfficialBoxes": {
+        "audit05pxMismatches": 0,
+        "audit05pxMaxDeltaExact": 0,
+        "legacy3pxMismatches": 0,
+        "legacy3pxWouldPassCount": 0
+      }
+    },
+    {
+      "id": "grid-tracks",
+      "exact": true,
+      "off": {
+        "pass": true,
+        "ratio": 0,
+        "largest": 0,
+        "changed": 0,
+        "inkMassWorst": 0,
+        "inkMassSkippedWorst": 0
+      },
+      "mine": {
+        "ratio": 0,
+        "largest": 0,
+        "diffPixels": 0,
+        "inkMassWorst": 0,
+        "inkMassSkippedWorst": 0,
+        "shiftWorst": 0
+      },
+      "auditBoxesVsOfficialBoxes": {
+        "audit05pxMismatches": 0,
+        "audit05pxMaxDeltaExact": 0,
+        "legacy3pxMismatches": 0,
+        "legacy3pxWouldPassCount": 0
+      }
+    },
+    {
+      "id": "half-pixel-rounded-border",
+      "exact": true,
+      "off": {
+        "pass": true,
+        "ratio": 0,
+        "largest": 0,
+        "changed": 0,
+        "inkMassWorst": 0,
+        "inkMassSkippedWorst": 0
+      },
+      "mine": {
+        "ratio": 0,
+        "largest": 0,
+        "diffPixels": 0,
+        "inkMassWorst": 0,
+        "inkMassSkippedWorst": 0,
+        "shiftWorst": 0
+      },
+      "auditBoxesVsOfficialBoxes": {
+        "audit05pxMismatches": 0,
+        "audit05pxMaxDeltaExact": 0,
+        "legacy3pxMismatches": 0,
+        "legacy3pxWouldPassCount": 0
+      }
+    },
+    {
+      "id": "has-selector",
+      "exact": true,
+      "off": {
+        "pass": true,
+        "ratio": 0,
+        "largest": 0,
+        "changed": 0,
+        "inkMassWorst": 0.11099453927849612,
+        "inkMassSkippedWorst": 0
+      },
+      "mine": {
+        "ratio": 0,
+        "largest": 0,
+        "diffPixels": 0,
+        "inkMassWorst": 0.11099453927849612,
+        "inkMassSkippedWorst": 0,
+        "shiftWorst": 0
+      },
+      "auditBoxesVsOfficialBoxes": {
+        "audit05pxMismatches": 0,
+        "audit05pxMaxDeltaExact": 0,
+        "legacy3pxMismatches": 0,
+        "legacy3pxWouldPassCount": 0
+      }
+    },
+    {
+      "id": "hidden-toggle",
+      "exact": true,
+      "off": {
+        "pass": true,
+        "ratio": 0,
+        "largest": 0,
+        "changed": 0,
+        "inkMassWorst": 0,
+        "inkMassSkippedWorst": 0
+      },
+      "mine": {
+        "ratio": 0,
+        "largest": 0,
+        "diffPixels": 0,
+        "inkMassWorst": 0,
+        "inkMassSkippedWorst": 0,
+        "shiftWorst": 0
+      },
+      "auditBoxesVsOfficialBoxes": {
+        "audit05pxMismatches": 0,
+        "audit05pxMaxDeltaExact": 0,
+        "legacy3pxMismatches": 0,
+        "legacy3pxWouldPassCount": 0
+      }
+    },
+    {
+      "id": "hit-transform-visual",
+      "exact": true,
+      "off": {
+        "pass": true,
+        "ratio": 0,
+        "largest": 0,
+        "changed": 0,
+        "inkMassWorst": 0,
+        "inkMassSkippedWorst": 0
+      },
+      "mine": {
+        "ratio": 0,
+        "largest": 0,
+        "diffPixels": 0,
+        "inkMassWorst": 0,
+        "inkMassSkippedWorst": 0,
+        "shiftWorst": 0
+      },
+      "auditBoxesVsOfficialBoxes": {
+        "audit05pxMismatches": 0,
+        "audit05pxMaxDeltaExact": 0,
+        "legacy3pxMismatches": 0,
+        "legacy3pxWouldPassCount": 0
+      }
+    },
+    {
+      "id": "hud-progress-overlap",
+      "exact": true,
+      "off": {
+        "pass": true,
+        "ratio": 0,
+        "largest": 0,
+        "changed": 0,
+        "inkMassWorst": 0.13239627534181908,
+        "inkMassSkippedWorst": 0
+      },
+      "mine": {
+        "ratio": 0,
+        "largest": 0,
+        "diffPixels": 0,
+        "inkMassWorst": 0.13239627534181908,
+        "inkMassSkippedWorst": 0,
+        "shiftWorst": 0
+      },
+      "auditBoxesVsOfficialBoxes": {
+        "audit05pxMismatches": 0,
+        "audit05pxMaxDeltaExact": 0.015625,
+        "legacy3pxMismatches": 0,
+        "legacy3pxWouldPassCount": 0
+      }
+    },
+    {
+      "id": "hud-topbar-row",
+      "exact": true,
+      "off": {
+        "pass": true,
+        "ratio": 0,
+        "largest": 0,
+        "changed": 0,
+        "inkMassWorst": 0.07845251735525904,
+        "inkMassSkippedWorst": 0
+      },
+      "mine": {
+        "ratio": 0,
+        "largest": 0,
+        "diffPixels": 0,
+        "inkMassWorst": 0.07845251735525904,
+        "inkMassSkippedWorst": 0,
+        "shiftWorst": 0
+      },
+      "auditBoxesVsOfficialBoxes": {
+        "audit05pxMismatches": 0,
+        "audit05pxMaxDeltaExact": 0.015625,
+        "legacy3pxMismatches": 0,
+        "legacy3pxWouldPassCount": 0
+      }
+    },
+    {
+      "id": "image-object-fit",
+      "exact": true,
+      "off": {
+        "pass": false,
+        "ratio": 0,
+        "largest": 0,
+        "changed": 0,
+        "inkMassWorst": 0.21590811322378034,
+        "inkMassSkippedWorst": 0
+      },
+      "mine": {
+        "ratio": 0,
+        "largest": 0,
+        "diffPixels": 0,
+        "inkMassWorst": 0.21590811322378034,
+        "inkMassSkippedWorst": 0,
+        "shiftWorst": 0
+      },
+      "auditBoxesVsOfficialBoxes": {
+        "audit05pxMismatches": 0,
+        "audit05pxMaxDeltaExact": 0,
+        "legacy3pxMismatches": 0,
+        "legacy3pxWouldPassCount": 0
+      }
+    },
+    {
+      "id": "inline-baseline",
+      "exact": true,
+      "off": {
+        "pass": true,
+        "ratio": 0,
+        "largest": 0,
+        "changed": 0,
+        "inkMassWorst": 0.1131461941734686,
+        "inkMassSkippedWorst": 0
+      },
+      "mine": {
+        "ratio": 0,
+        "largest": 0,
+        "diffPixels": 0,
+        "inkMassWorst": 0.1131461941734686,
+        "inkMassSkippedWorst": 0,
+        "shiftWorst": 0
+      },
+      "auditBoxesVsOfficialBoxes": {
+        "audit05pxMismatches": 0,
+        "audit05pxMaxDeltaExact": 0,
+        "legacy3pxMismatches": 0,
+        "legacy3pxWouldPassCount": 0
+      }
+    },
+    {
+      "id": "inline-block-strut-align",
+      "exact": true,
+      "off": {
+        "pass": true,
+        "ratio": 0,
+        "largest": 0,
+        "changed": 0,
+        "inkMassWorst": 0.028903242643701477,
+        "inkMassSkippedWorst": 0
+      },
+      "mine": {
+        "ratio": 0,
+        "largest": 0,
+        "diffPixels": 0,
+        "inkMassWorst": 0.028903242643701477,
+        "inkMassSkippedWorst": 0,
+        "shiftWorst": 0
+      },
+      "auditBoxesVsOfficialBoxes": {
+        "audit05pxMismatches": 0,
+        "audit05pxMaxDeltaExact": 0,
+        "legacy3pxMismatches": 0,
+        "legacy3pxWouldPassCount": 0
+      }
+    },
+    {
+      "id": "inline-boxes",
+      "exact": true,
+      "off": {
+        "pass": true,
+        "ratio": 0,
+        "largest": 0,
+        "changed": 0,
+        "inkMassWorst": 0.08537422345809487,
+        "inkMassSkippedWorst": 0
+      },
+      "mine": {
+        "ratio": 0,
+        "largest": 0,
+        "diffPixels": 0,
+        "inkMassWorst": 0.08537422345809487,
+        "inkMassSkippedWorst": 0,
+        "shiftWorst": 0
+      },
+      "auditBoxesVsOfficialBoxes": {
+        "audit05pxMismatches": 0,
+        "audit05pxMaxDeltaExact": 0.015625,
+        "legacy3pxMismatches": 0,
+        "legacy3pxWouldPassCount": 0
+      }
+    },
+    {
+      "id": "inline-flex-trim",
+      "exact": true,
+      "off": {
+        "pass": true,
+        "ratio": 0,
+        "largest": 0,
+        "changed": 0,
+        "inkMassWorst": 0.0832866099189562,
+        "inkMassSkippedWorst": 0
+      },
+      "mine": {
+        "ratio": 0,
+        "largest": 0,
+        "diffPixels": 0,
+        "inkMassWorst": 0.0832866099189562,
+        "inkMassSkippedWorst": 0,
+        "shiftWorst": 0
+      },
+      "auditBoxesVsOfficialBoxes": {
+        "audit05pxMismatches": 0,
+        "audit05pxMaxDeltaExact": 0.0000049999999873762135,
+        "legacy3pxMismatches": 0,
+        "legacy3pxWouldPassCount": 0
+      }
+    },
+    {
+      "id": "inline-linebox",
+      "exact": true,
+      "off": {
+        "pass": true,
+        "ratio": 0,
+        "largest": 0,
+        "changed": 0,
+        "inkMassWorst": 0.0513254044539142,
+        "inkMassSkippedWorst": 0
+      },
+      "mine": {
+        "ratio": 0,
+        "largest": 0,
+        "diffPixels": 0,
+        "inkMassWorst": 0.0513254044539142,
+        "inkMassSkippedWorst": 0,
+        "shiftWorst": 0
+      },
+      "auditBoxesVsOfficialBoxes": {
+        "audit05pxMismatches": 0,
+        "audit05pxMaxDeltaExact": 0,
+        "legacy3pxMismatches": 0,
+        "legacy3pxWouldPassCount": 0
+      }
+    },
+    {
+      "id": "inline-svg-container-size",
+      "exact": true,
+      "off": {
+        "pass": true,
+        "ratio": 0,
+        "largest": 0,
+        "changed": 0,
+        "inkMassWorst": 0.09569802698070928,
+        "inkMassSkippedWorst": 0
+      },
+      "mine": {
+        "ratio": 0,
+        "largest": 0,
+        "diffPixels": 0,
+        "inkMassWorst": 0.09569802698070928,
+        "inkMassSkippedWorst": 0,
+        "shiftWorst": 0
+      },
+      "auditBoxesVsOfficialBoxes": {
+        "audit05pxMismatches": 0,
+        "audit05pxMaxDeltaExact": 0,
+        "legacy3pxMismatches": 0,
+        "legacy3pxWouldPassCount": 0
+      }
+    },
+    {
+      "id": "inline-text-align-element",
+      "exact": true,
+      "off": {
+        "pass": true,
+        "ratio": 0,
+        "largest": 0,
+        "changed": 0,
+        "inkMassWorst": 0.04125096748403134,
+        "inkMassSkippedWorst": 0
+      },
+      "mine": {
+        "ratio": 0,
+        "largest": 0,
+        "diffPixels": 0,
+        "inkMassWorst": 0.04125096748403134,
+        "inkMassSkippedWorst": 0,
+        "shiftWorst": 0
+      },
+      "auditBoxesVsOfficialBoxes": {
+        "audit05pxMismatches": 0,
+        "audit05pxMaxDeltaExact": 0,
+        "legacy3pxMismatches": 0,
+        "legacy3pxWouldPassCount": 0
+      }
+    },
+    {
+      "id": "inset-shadow-offset",
+      "exact": true,
+      "off": {
+        "pass": true,
+        "ratio": 0,
+        "largest": 0,
+        "changed": 0,
+        "inkMassWorst": 0,
+        "inkMassSkippedWorst": 0
+      },
+      "mine": {
+        "ratio": 0,
+        "largest": 0,
+        "diffPixels": 0,
+        "inkMassWorst": 0,
+        "inkMassSkippedWorst": 0,
+        "shiftWorst": 0
+      },
+      "auditBoxesVsOfficialBoxes": {
+        "audit05pxMismatches": 0,
+        "audit05pxMaxDeltaExact": 0,
+        "legacy3pxMismatches": 0,
+        "legacy3pxWouldPassCount": 0
+      }
+    },
+    {
+      "id": "keyboard-event-fields",
+      "exact": true,
+      "off": {
+        "pass": true,
+        "ratio": 0,
+        "largest": 0,
+        "changed": 0,
+        "inkMassWorst": 0.07845251735525904,
+        "inkMassSkippedWorst": 0
+      },
+      "mine": {
+        "ratio": 0,
+        "largest": 0,
+        "diffPixels": 0,
+        "inkMassWorst": 0.07845251735525904,
+        "inkMassSkippedWorst": 0,
+        "shiftWorst": 0
+      },
+      "auditBoxesVsOfficialBoxes": {
+        "audit05pxMismatches": 0,
+        "audit05pxMaxDeltaExact": 0,
+        "legacy3pxMismatches": 0,
+        "legacy3pxWouldPassCount": 0
+      }
+    },
+    {
+      "id": "line-clamp",
+      "exact": true,
+      "off": {
+        "pass": true,
+        "ratio": 0,
+        "largest": 0,
+        "changed": 0,
+        "inkMassWorst": 0.06758949054235175,
+        "inkMassSkippedWorst": 0
+      },
+      "mine": {
+        "ratio": 0,
+        "largest": 0,
+        "diffPixels": 0,
+        "inkMassWorst": 0.06758949054235175,
+        "inkMassSkippedWorst": 0,
+        "shiftWorst": 0
+      },
+      "auditBoxesVsOfficialBoxes": {
+        "audit05pxMismatches": 0,
+        "audit05pxMaxDeltaExact": 0,
+        "legacy3pxMismatches": 0,
+        "legacy3pxWouldPassCount": 0
+      }
+    },
+    {
+      "id": "line-clamp-full-ellipsis",
+      "exact": true,
+      "off": {
+        "pass": true,
+        "ratio": 0,
+        "largest": 0,
+        "changed": 0,
+        "inkMassWorst": 0.07243151875645104,
+        "inkMassSkippedWorst": 0
+      },
+      "mine": {
+        "ratio": 0,
+        "largest": 0,
+        "diffPixels": 0,
+        "inkMassWorst": 0.07243151875645104,
+        "inkMassSkippedWorst": 0,
+        "shiftWorst": 0
+      },
+      "auditBoxesVsOfficialBoxes": {
+        "audit05pxMismatches": 0,
+        "audit05pxMaxDeltaExact": 0,
+        "legacy3pxMismatches": 0,
+        "legacy3pxWouldPassCount": 0
+      }
+    },
+    {
+      "id": "line-height-edge-probe",
+      "exact": true,
+      "off": {
+        "pass": true,
+        "ratio": 0.00000625,
+        "largest": 4,
+        "changed": 3,
+        "inkMassWorst": 0.11694158595641668,
+        "inkMassSkippedWorst": 0
+      },
+      "mine": {
+        "ratio": 0.00000625,
+        "largest": 4,
+        "diffPixels": 3,
+        "inkMassWorst": 0.11694158595641668,
+        "inkMassSkippedWorst": 0,
+        "shiftWorst": 0
+      },
+      "auditBoxesVsOfficialBoxes": {
+        "audit05pxMismatches": 0,
+        "audit05pxMaxDeltaExact": 0.0000049999999873762135,
+        "legacy3pxMismatches": 0,
+        "legacy3pxWouldPassCount": 0
+      }
+    },
+    {
+      "id": "line-height-normal",
+      "exact": true,
+      "off": {
+        "pass": true,
+        "ratio": 0.000004166666666666667,
+        "largest": 3,
+        "changed": 2,
+        "inkMassWorst": 0.08183863052114959,
+        "inkMassSkippedWorst": 0.030083587607962592
+      },
+      "mine": {
+        "ratio": 0.000004166666666666667,
+        "largest": 3,
+        "diffPixels": 2,
+        "inkMassWorst": 0.08183863052114959,
+        "inkMassSkippedWorst": 0.030083587607962592,
+        "shiftWorst": 0
+      },
+      "auditBoxesVsOfficialBoxes": {
+        "audit05pxMismatches": 0,
+        "audit05pxMaxDeltaExact": 0,
+        "legacy3pxMismatches": 0,
+        "legacy3pxWouldPassCount": 0
+      }
+    },
+    {
+      "id": "list-markers",
+      "exact": true,
+      "off": {
+        "pass": true,
+        "ratio": 0,
+        "largest": 0,
+        "changed": 0,
+        "inkMassWorst": 0.031358305082097804,
+        "inkMassSkippedWorst": 0
+      },
+      "mine": {
+        "ratio": 0,
+        "largest": 0,
+        "diffPixels": 0,
+        "inkMassWorst": 0.031358305082097804,
+        "inkMassSkippedWorst": 0,
+        "shiftWorst": 0
+      },
+      "auditBoxesVsOfficialBoxes": {
+        "audit05pxMismatches": 0,
+        "audit05pxMaxDeltaExact": 0,
+        "legacy3pxMismatches": 0,
+        "legacy3pxWouldPassCount": 0
+      }
+    },
+    {
+      "id": "margin-auto-center",
+      "exact": true,
+      "off": {
+        "pass": true,
+        "ratio": 0,
+        "largest": 0,
+        "changed": 0,
+        "inkMassWorst": 0.07127501458149599,
+        "inkMassSkippedWorst": 0
+      },
+      "mine": {
+        "ratio": 0,
+        "largest": 0,
+        "diffPixels": 0,
+        "inkMassWorst": 0.07127501458149599,
+        "inkMassSkippedWorst": 0,
+        "shiftWorst": 0
+      },
+      "auditBoxesVsOfficialBoxes": {
+        "audit05pxMismatches": 0,
+        "audit05pxMaxDeltaExact": 0,
+        "legacy3pxMismatches": 0,
+        "legacy3pxWouldPassCount": 0
+      }
+    },
+    {
+      "id": "margin-collapse",
+      "exact": true,
+      "off": {
+        "pass": true,
+        "ratio": 0,
+        "largest": 0,
+        "changed": 0,
+        "inkMassWorst": 0,
+        "inkMassSkippedWorst": 0
+      },
+      "mine": {
+        "ratio": 0,
+        "largest": 0,
+        "diffPixels": 0,
+        "inkMassWorst": 0,
+        "inkMassSkippedWorst": 0,
+        "shiftWorst": 0
+      },
+      "auditBoxesVsOfficialBoxes": {
+        "audit05pxMismatches": 0,
+        "audit05pxMaxDeltaExact": 0,
+        "legacy3pxMismatches": 0,
+        "legacy3pxWouldPassCount": 0
+      }
+    },
+    {
+      "id": "mask",
+      "exact": true,
+      "off": {
+        "pass": true,
+        "ratio": 0,
+        "largest": 0,
+        "changed": 0,
+        "inkMassWorst": 0.008629027539226786,
+        "inkMassSkippedWorst": 0
+      },
+      "mine": {
+        "ratio": 0,
+        "largest": 0,
+        "diffPixels": 0,
+        "inkMassWorst": 0.008629027539226786,
+        "inkMassSkippedWorst": 0,
+        "shiftWorst": 0
+      },
+      "auditBoxesVsOfficialBoxes": {
+        "audit05pxMismatches": 0,
+        "audit05pxMaxDeltaExact": 0,
+        "legacy3pxMismatches": 0,
+        "legacy3pxWouldPassCount": 0
+      }
+    },
+    {
+      "id": "max-height-vh",
+      "exact": true,
+      "off": {
+        "pass": true,
+        "ratio": 0,
+        "largest": 0,
+        "changed": 0,
+        "inkMassWorst": 0.052044226225245294,
+        "inkMassSkippedWorst": 0
+      },
+      "mine": {
+        "ratio": 0,
+        "largest": 0,
+        "diffPixels": 0,
+        "inkMassWorst": 0.052044226225245294,
+        "inkMassSkippedWorst": 0,
+        "shiftWorst": 0
+      },
+      "auditBoxesVsOfficialBoxes": {
+        "audit05pxMismatches": 0,
+        "audit05pxMaxDeltaExact": 0.015625,
+        "legacy3pxMismatches": 0,
+        "legacy3pxWouldPassCount": 0
+      }
+    },
+    {
+      "id": "media-query",
+      "exact": true,
+      "off": {
+        "pass": true,
+        "ratio": 0,
+        "largest": 0,
+        "changed": 0,
+        "inkMassWorst": 0,
+        "inkMassSkippedWorst": 0
+      },
+      "mine": {
+        "ratio": 0,
+        "largest": 0,
+        "diffPixels": 0,
+        "inkMassWorst": 0,
+        "inkMassSkippedWorst": 0,
+        "shiftWorst": 0
+      },
+      "auditBoxesVsOfficialBoxes": {
+        "audit05pxMismatches": 0,
+        "audit05pxMaxDeltaExact": 0,
+        "legacy3pxMismatches": 0,
+        "legacy3pxWouldPassCount": 0
+      }
+    },
+    {
+      "id": "min-height-border-box",
+      "exact": true,
+      "off": {
+        "pass": true,
+        "ratio": 0,
+        "largest": 0,
+        "changed": 0,
+        "inkMassWorst": 0.022982855605896857,
+        "inkMassSkippedWorst": 0
+      },
+      "mine": {
+        "ratio": 0,
+        "largest": 0,
+        "diffPixels": 0,
+        "inkMassWorst": 0.022982855605896857,
+        "inkMassSkippedWorst": 0,
+        "shiftWorst": 0
+      },
+      "auditBoxesVsOfficialBoxes": {
+        "audit05pxMismatches": 0,
+        "audit05pxMaxDeltaExact": 0.009369000000006622,
+        "legacy3pxMismatches": 0,
+        "legacy3pxWouldPassCount": 0
+      }
+    },
+    {
+      "id": "min-max-clamp",
+      "exact": true,
+      "off": {
+        "pass": true,
+        "ratio": 0,
+        "largest": 0,
+        "changed": 0,
+        "inkMassWorst": 0.07656173658127985,
+        "inkMassSkippedWorst": 0
+      },
+      "mine": {
+        "ratio": 0,
+        "largest": 0,
+        "diffPixels": 0,
+        "inkMassWorst": 0.07656173658127985,
+        "inkMassSkippedWorst": 0,
+        "shiftWorst": 0
+      },
+      "auditBoxesVsOfficialBoxes": {
+        "audit05pxMismatches": 0,
+        "audit05pxMaxDeltaExact": 0,
+        "legacy3pxMismatches": 0,
+        "legacy3pxWouldPassCount": 0
+      }
+    },
+    {
+      "id": "mixed-font-linebox",
+      "exact": true,
+      "off": {
+        "pass": true,
+        "ratio": 0,
+        "largest": 0,
+        "changed": 0,
+        "inkMassWorst": 0.08408845976202195,
+        "inkMassSkippedWorst": 0
+      },
+      "mine": {
+        "ratio": 0,
+        "largest": 0,
+        "diffPixels": 0,
+        "inkMassWorst": 0.08408845976202195,
+        "inkMassSkippedWorst": 0,
+        "shiftWorst": 0
+      },
+      "auditBoxesVsOfficialBoxes": {
+        "audit05pxMismatches": 0,
+        "audit05pxMaxDeltaExact": 0.003127999999996689,
+        "legacy3pxMismatches": 0,
+        "legacy3pxWouldPassCount": 0
+      }
+    },
+    {
+      "id": "multicol",
+      "exact": true,
+      "off": {
+        "pass": true,
+        "ratio": 0,
+        "largest": 0,
+        "changed": 0,
+        "inkMassWorst": 0.06111822615489415,
+        "inkMassSkippedWorst": 0
+      },
+      "mine": {
+        "ratio": 0,
+        "largest": 0,
+        "diffPixels": 0,
+        "inkMassWorst": 0.06111822615489415,
+        "inkMassSkippedWorst": 0,
+        "shiftWorst": 0
+      },
+      "auditBoxesVsOfficialBoxes": {
+        "audit05pxMismatches": 0,
+        "audit05pxMaxDeltaExact": 0.005215000000021064,
+        "legacy3pxMismatches": 0,
+        "legacy3pxWouldPassCount": 0
+      }
+    },
+    {
+      "id": "opacity-group",
+      "exact": true,
+      "off": {
+        "pass": true,
+        "ratio": 0,
+        "largest": 0,
+        "changed": 0,
+        "inkMassWorst": 0.021979135584919485,
+        "inkMassSkippedWorst": 0
+      },
+      "mine": {
+        "ratio": 0,
+        "largest": 0,
+        "diffPixels": 0,
+        "inkMassWorst": 0.021979135584919485,
+        "inkMassSkippedWorst": 0,
+        "shiftWorst": 0
+      },
+      "auditBoxesVsOfficialBoxes": {
+        "audit05pxMismatches": 0,
+        "audit05pxMaxDeltaExact": 0,
+        "legacy3pxMismatches": 0,
+        "legacy3pxWouldPassCount": 0
+      }
+    },
+    {
+      "id": "opacity-group-ancestor",
+      "exact": true,
+      "off": {
+        "pass": true,
+        "ratio": 0,
+        "largest": 0,
+        "changed": 0,
+        "inkMassWorst": 0.12125610238817797,
+        "inkMassSkippedWorst": 0
+      },
+      "mine": {
+        "ratio": 0,
+        "largest": 0,
+        "diffPixels": 0,
+        "inkMassWorst": 0.12125610238817797,
+        "inkMassSkippedWorst": 0,
+        "shiftWorst": 0
+      },
+      "auditBoxesVsOfficialBoxes": {
+        "audit05pxMismatches": 0,
+        "audit05pxMaxDeltaExact": 0.003127999999996689,
+        "legacy3pxMismatches": 0,
+        "legacy3pxWouldPassCount": 0
+      }
+    },
+    {
+      "id": "opacity-group-clip-first",
+      "exact": true,
+      "off": {
+        "pass": true,
+        "ratio": 0,
+        "largest": 0,
+        "changed": 0,
+        "inkMassWorst": 0.027491644735777587,
+        "inkMassSkippedWorst": 0
+      },
+      "mine": {
+        "ratio": 0,
+        "largest": 0,
+        "diffPixels": 0,
+        "inkMassWorst": 0.027491644735777587,
+        "inkMassSkippedWorst": 0,
+        "shiftWorst": 0
+      },
+      "auditBoxesVsOfficialBoxes": {
+        "audit05pxMismatches": 0,
+        "audit05pxMaxDeltaExact": 0.015625,
+        "legacy3pxMismatches": 0,
+        "legacy3pxWouldPassCount": 0
+      }
+    },
+    {
+      "id": "opacity-group-transform",
+      "exact": true,
+      "off": {
+        "pass": true,
+        "ratio": 0,
+        "largest": 0,
+        "changed": 0,
+        "inkMassWorst": 0,
+        "inkMassSkippedWorst": 0
+      },
+      "mine": {
+        "ratio": 0,
+        "largest": 0,
+        "diffPixels": 0,
+        "inkMassWorst": 0,
+        "inkMassSkippedWorst": 0,
+        "shiftWorst": 0
+      },
+      "auditBoxesVsOfficialBoxes": {
+        "audit05pxMismatches": 0,
+        "audit05pxMaxDeltaExact": 0,
+        "legacy3pxMismatches": 0,
+        "legacy3pxWouldPassCount": 0
+      }
+    },
+    {
+      "id": "overflow-clip",
+      "exact": true,
+      "off": {
+        "pass": true,
+        "ratio": 0,
+        "largest": 0,
+        "changed": 0,
+        "inkMassWorst": 0,
+        "inkMassSkippedWorst": 0
+      },
+      "mine": {
+        "ratio": 0,
+        "largest": 0,
+        "diffPixels": 0,
+        "inkMassWorst": 0,
+        "inkMassSkippedWorst": 0,
+        "shiftWorst": 0
+      },
+      "auditBoxesVsOfficialBoxes": {
+        "audit05pxMismatches": 0,
+        "audit05pxMaxDeltaExact": 0,
+        "legacy3pxMismatches": 0,
+        "legacy3pxWouldPassCount": 0
+      }
+    },
+    {
+      "id": "overflow-hidden-rounded",
+      "exact": true,
+      "off": {
+        "pass": true,
+        "ratio": 0,
+        "largest": 0,
+        "changed": 0,
+        "inkMassWorst": 0,
+        "inkMassSkippedWorst": 0
+      },
+      "mine": {
+        "ratio": 0,
+        "largest": 0,
+        "diffPixels": 0,
+        "inkMassWorst": 0,
+        "inkMassSkippedWorst": 0,
+        "shiftWorst": 0
+      },
+      "auditBoxesVsOfficialBoxes": {
+        "audit05pxMismatches": 0,
+        "audit05pxMaxDeltaExact": 0,
+        "legacy3pxMismatches": 0,
+        "legacy3pxWouldPassCount": 0
+      }
+    },
+    {
+      "id": "paint-order",
+      "exact": true,
+      "off": {
+        "pass": true,
+        "ratio": 0,
+        "largest": 0,
+        "changed": 0,
+        "inkMassWorst": 0,
+        "inkMassSkippedWorst": 0
+      },
+      "mine": {
+        "ratio": 0,
+        "largest": 0,
+        "diffPixels": 0,
+        "inkMassWorst": 0,
+        "inkMassSkippedWorst": 0,
+        "shiftWorst": 0
+      },
+      "auditBoxesVsOfficialBoxes": {
+        "audit05pxMismatches": 0,
+        "audit05pxMaxDeltaExact": 0,
+        "legacy3pxMismatches": 0,
+        "legacy3pxWouldPassCount": 0
+      }
+    },
+    {
+      "id": "percentage-height",
+      "exact": true,
+      "off": {
+        "pass": true,
+        "ratio": 0,
+        "largest": 0,
+        "changed": 0,
+        "inkMassWorst": 0.0672913498524017,
+        "inkMassSkippedWorst": 0
+      },
+      "mine": {
+        "ratio": 0,
+        "largest": 0,
+        "diffPixels": 0,
+        "inkMassWorst": 0.0672913498524017,
+        "inkMassSkippedWorst": 0,
+        "shiftWorst": 0
+      },
+      "auditBoxesVsOfficialBoxes": {
+        "audit05pxMismatches": 0,
+        "audit05pxMaxDeltaExact": 0,
+        "legacy3pxMismatches": 0,
+        "legacy3pxWouldPassCount": 0
+      }
+    },
+    {
+      "id": "pointer-button",
+      "exact": true,
+      "off": {
+        "pass": true,
+        "ratio": 0,
+        "largest": 0,
+        "changed": 0,
+        "inkMassWorst": 0,
+        "inkMassSkippedWorst": 0
+      },
+      "mine": {
+        "ratio": 0,
+        "largest": 0,
+        "diffPixels": 0,
+        "inkMassWorst": 0,
+        "inkMassSkippedWorst": 0,
+        "shiftWorst": 0
+      },
+      "auditBoxesVsOfficialBoxes": {
+        "audit05pxMismatches": 0,
+        "audit05pxMaxDeltaExact": 0,
+        "legacy3pxMismatches": 0,
+        "legacy3pxWouldPassCount": 0
+      }
+    },
+    {
+      "id": "pointer-charge-release",
+      "exact": true,
+      "off": {
+        "pass": true,
+        "ratio": 0,
+        "largest": 0,
+        "changed": 0,
+        "inkMassWorst": 0.08400987383433822,
+        "inkMassSkippedWorst": 0
+      },
+      "mine": {
+        "ratio": 0,
+        "largest": 0,
+        "diffPixels": 0,
+        "inkMassWorst": 0.08400987383433822,
+        "inkMassSkippedWorst": 0,
+        "shiftWorst": 0
+      },
+      "auditBoxesVsOfficialBoxes": {
+        "audit05pxMismatches": 0,
+        "audit05pxMaxDeltaExact": 0,
+        "legacy3pxMismatches": 0,
+        "legacy3pxWouldPassCount": 0
+      }
+    },
+    {
+      "id": "pointer-events",
+      "exact": true,
+      "off": {
+        "pass": true,
+        "ratio": 0,
+        "largest": 0,
+        "changed": 0,
+        "inkMassWorst": 0,
+        "inkMassSkippedWorst": 0
+      },
+      "mine": {
+        "ratio": 0,
+        "largest": 0,
+        "diffPixels": 0,
+        "inkMassWorst": 0,
+        "inkMassSkippedWorst": 0,
+        "shiftWorst": 0
+      },
+      "auditBoxesVsOfficialBoxes": {
+        "audit05pxMismatches": 0,
+        "audit05pxMaxDeltaExact": 0,
+        "legacy3pxMismatches": 0,
+        "legacy3pxWouldPassCount": 0
+      }
+    },
+    {
+      "id": "progress-track-radius",
+      "exact": true,
+      "off": {
+        "pass": true,
+        "ratio": 0,
+        "largest": 0,
+        "changed": 0,
+        "inkMassWorst": 0,
+        "inkMassSkippedWorst": 0
+      },
+      "mine": {
+        "ratio": 0,
+        "largest": 0,
+        "diffPixels": 0,
+        "inkMassWorst": 0,
+        "inkMassSkippedWorst": 0,
+        "shiftWorst": 0
+      },
+      "auditBoxesVsOfficialBoxes": {
+        "audit05pxMismatches": 0,
+        "audit05pxMaxDeltaExact": 0,
+        "legacy3pxMismatches": 0,
+        "legacy3pxWouldPassCount": 0
+      }
+    },
+    {
+      "id": "pseudo-content",
+      "exact": true,
+      "off": {
+        "pass": true,
+        "ratio": 0,
+        "largest": 0,
+        "changed": 0,
+        "inkMassWorst": 0.07269122929992067,
+        "inkMassSkippedWorst": 0
+      },
+      "mine": {
+        "ratio": 0,
+        "largest": 0,
+        "diffPixels": 0,
+        "inkMassWorst": 0.07269122929992067,
+        "inkMassSkippedWorst": 0,
+        "shiftWorst": 0
+      },
+      "auditBoxesVsOfficialBoxes": {
+        "audit05pxMismatches": 0,
+        "audit05pxMaxDeltaExact": 0,
+        "legacy3pxMismatches": 0,
+        "legacy3pxWouldPassCount": 0
+      }
+    },
+    {
+      "id": "pseudo-element-content",
+      "exact": true,
+      "off": {
+        "pass": true,
+        "ratio": 0,
+        "largest": 1,
+        "changed": 0,
+        "inkMassWorst": 0.0806887450512157,
+        "inkMassSkippedWorst": 0
+      },
+      "mine": {
+        "ratio": 0,
+        "largest": 1,
+        "diffPixels": 0,
+        "inkMassWorst": 0.0806887450512157,
+        "inkMassSkippedWorst": 0,
+        "shiftWorst": 0
+      },
+      "auditBoxesVsOfficialBoxes": {
+        "audit05pxMismatches": 0,
+        "audit05pxMaxDeltaExact": 0,
+        "legacy3pxMismatches": 0,
+        "legacy3pxWouldPassCount": 0
+      }
+    },
+    {
+      "id": "pseudo-first-line",
+      "exact": true,
+      "off": {
+        "pass": true,
+        "ratio": 0,
+        "largest": 0,
+        "changed": 0,
+        "inkMassWorst": 0.026955843427351356,
+        "inkMassSkippedWorst": 0
+      },
+      "mine": {
+        "ratio": 0,
+        "largest": 0,
+        "diffPixels": 0,
+        "inkMassWorst": 0.026955843427351356,
+        "inkMassSkippedWorst": 0,
+        "shiftWorst": 0
+      },
+      "auditBoxesVsOfficialBoxes": {
+        "audit05pxMismatches": 0,
+        "audit05pxMaxDeltaExact": 0,
+        "legacy3pxMismatches": 0,
+        "legacy3pxWouldPassCount": 0
+      }
+    },
+    {
+      "id": "radius-dashed-alpha-border",
+      "exact": true,
+      "off": {
+        "pass": true,
+        "ratio": 0,
+        "largest": 0,
+        "changed": 0,
+        "inkMassWorst": 0,
+        "inkMassSkippedWorst": 0
+      },
+      "mine": {
+        "ratio": 0,
+        "largest": 0,
+        "diffPixels": 0,
+        "inkMassWorst": 0,
+        "inkMassSkippedWorst": 0,
+        "shiftWorst": 0
+      },
+      "auditBoxesVsOfficialBoxes": {
+        "audit05pxMismatches": 0,
+        "audit05pxMaxDeltaExact": 0.010413999999997259,
+        "legacy3pxMismatches": 0,
+        "legacy3pxWouldPassCount": 0
+      }
+    },
+    {
+      "id": "radius-shadow",
+      "exact": true,
+      "off": {
+        "pass": true,
+        "ratio": 0,
+        "largest": 0,
+        "changed": 0,
+        "inkMassWorst": 0,
+        "inkMassSkippedWorst": 0
+      },
+      "mine": {
+        "ratio": 0,
+        "largest": 0,
+        "diffPixels": 0,
+        "inkMassWorst": 0,
+        "inkMassSkippedWorst": 0,
+        "shiftWorst": 0
+      },
+      "auditBoxesVsOfficialBoxes": {
+        "audit05pxMismatches": 0,
+        "audit05pxMaxDeltaExact": 0,
+        "legacy3pxMismatches": 0,
+        "legacy3pxWouldPassCount": 0
+      }
+    },
+    {
+      "id": "raf-timing",
+      "exact": true,
+      "off": {
+        "pass": false,
+        "ratio": 0,
+        "largest": 0,
+        "changed": 0,
+        "inkMassWorst": 0.2542898402990146,
+        "inkMassSkippedWorst": 0
+      },
+      "mine": {
+        "ratio": 0,
+        "largest": 0,
+        "diffPixels": 0,
+        "inkMassWorst": 0.2542898402990146,
+        "inkMassSkippedWorst": 0,
+        "shiftWorst": 0
+      },
+      "auditBoxesVsOfficialBoxes": {
+        "audit05pxMismatches": 0,
+        "audit05pxMaxDeltaExact": 0,
+        "legacy3pxMismatches": 0,
+        "legacy3pxWouldPassCount": 0
+      }
+    },
+    {
+      "id": "repeating-linear-gradient",
+      "exact": true,
+      "off": {
+        "pass": true,
+        "ratio": 0,
+        "largest": 0,
+        "changed": 0,
+        "inkMassWorst": 0,
+        "inkMassSkippedWorst": 0
+      },
+      "mine": {
+        "ratio": 0,
+        "largest": 0,
+        "diffPixels": 0,
+        "inkMassWorst": 0,
+        "inkMassSkippedWorst": 0,
+        "shiftWorst": 0
+      },
+      "auditBoxesVsOfficialBoxes": {
+        "audit05pxMismatches": 0,
+        "audit05pxMaxDeltaExact": 0,
+        "legacy3pxMismatches": 0,
+        "legacy3pxWouldPassCount": 0
+      }
+    },
+    {
+      "id": "selector-compound",
+      "exact": true,
+      "off": {
+        "pass": true,
+        "ratio": 0,
+        "largest": 0,
+        "changed": 0,
+        "inkMassWorst": 0.11686879823594354,
+        "inkMassSkippedWorst": 0
+      },
+      "mine": {
+        "ratio": 0,
+        "largest": 0,
+        "diffPixels": 0,
+        "inkMassWorst": 0.11686879823594354,
+        "inkMassSkippedWorst": 0,
+        "shiftWorst": 0
+      },
+      "auditBoxesVsOfficialBoxes": {
+        "audit05pxMismatches": 0,
+        "audit05pxMaxDeltaExact": 0,
+        "legacy3pxMismatches": 0,
+        "legacy3pxWouldPassCount": 0
+      }
+    },
+    {
+      "id": "shadow-clip-inside",
+      "exact": true,
+      "off": {
+        "pass": true,
+        "ratio": 0,
+        "largest": 0,
+        "changed": 0,
+        "inkMassWorst": 0,
+        "inkMassSkippedWorst": 0
+      },
+      "mine": {
+        "ratio": 0,
+        "largest": 0,
+        "diffPixels": 0,
+        "inkMassWorst": 0,
+        "inkMassSkippedWorst": 0,
+        "shiftWorst": 0
+      },
+      "auditBoxesVsOfficialBoxes": {
+        "audit05pxMismatches": 0,
+        "audit05pxMaxDeltaExact": 0,
+        "legacy3pxMismatches": 0,
+        "legacy3pxWouldPassCount": 0
+      }
+    },
+    {
+      "id": "shadow-list",
+      "exact": true,
+      "off": {
+        "pass": true,
+        "ratio": 0,
+        "largest": 0,
+        "changed": 0,
+        "inkMassWorst": 0,
+        "inkMassSkippedWorst": 0
+      },
+      "mine": {
+        "ratio": 0,
+        "largest": 0,
+        "diffPixels": 0,
+        "inkMassWorst": 0,
+        "inkMassSkippedWorst": 0,
+        "shiftWorst": 0
+      },
+      "auditBoxesVsOfficialBoxes": {
+        "audit05pxMismatches": 0,
+        "audit05pxMaxDeltaExact": 0,
+        "legacy3pxMismatches": 0,
+        "legacy3pxWouldPassCount": 0
+      }
+    },
+    {
+      "id": "storage-api",
+      "exact": true,
+      "off": {
+        "pass": true,
+        "ratio": 0,
+        "largest": 0,
+        "changed": 0,
+        "inkMassWorst": 0,
+        "inkMassSkippedWorst": 0
+      },
+      "mine": {
+        "ratio": 0,
+        "largest": 0,
+        "diffPixels": 0,
+        "inkMassWorst": 0,
+        "inkMassSkippedWorst": 0,
+        "shiftWorst": 0
+      },
+      "auditBoxesVsOfficialBoxes": {
+        "audit05pxMismatches": 0,
+        "audit05pxMaxDeltaExact": 0,
+        "legacy3pxMismatches": 0,
+        "legacy3pxWouldPassCount": 0
+      }
+    },
+    {
+      "id": "table-cell-align",
+      "exact": true,
+      "off": {
+        "pass": true,
+        "ratio": 0,
+        "largest": 0,
+        "changed": 0,
+        "inkMassWorst": 0,
+        "inkMassSkippedWorst": 0
+      },
+      "mine": {
+        "ratio": 0,
+        "largest": 0,
+        "diffPixels": 0,
+        "inkMassWorst": 0,
+        "inkMassSkippedWorst": 0,
+        "shiftWorst": 0
+      },
+      "auditBoxesVsOfficialBoxes": {
+        "audit05pxMismatches": 0,
+        "audit05pxMaxDeltaExact": 0,
+        "legacy3pxMismatches": 0,
+        "legacy3pxWouldPassCount": 0
+      }
+    },
+    {
+      "id": "table-cell-flex",
+      "exact": true,
+      "off": {
+        "pass": true,
+        "ratio": 0,
+        "largest": 0,
+        "changed": 0,
+        "inkMassWorst": 0,
+        "inkMassSkippedWorst": 0
+      },
+      "mine": {
+        "ratio": 0,
+        "largest": 0,
+        "diffPixels": 0,
+        "inkMassWorst": 0,
+        "inkMassSkippedWorst": 0,
+        "shiftWorst": 0
+      },
+      "auditBoxesVsOfficialBoxes": {
+        "audit05pxMismatches": 0,
+        "audit05pxMaxDeltaExact": 0.01682699999999926,
+        "legacy3pxMismatches": 0,
+        "legacy3pxWouldPassCount": 0
+      }
+    },
+    {
+      "id": "table-layout",
+      "exact": true,
+      "off": {
+        "pass": true,
+        "ratio": 0,
+        "largest": 0,
+        "changed": 0,
+        "inkMassWorst": 0,
+        "inkMassSkippedWorst": 0
+      },
+      "mine": {
+        "ratio": 0,
+        "largest": 0,
+        "diffPixels": 0,
+        "inkMassWorst": 0,
+        "inkMassSkippedWorst": 0,
+        "shiftWorst": 0
+      },
+      "auditBoxesVsOfficialBoxes": {
+        "audit05pxMismatches": 0,
+        "audit05pxMaxDeltaExact": 0.0006790000000052032,
+        "legacy3pxMismatches": 0,
+        "legacy3pxWouldPassCount": 0
+      }
+    },
+    {
+      "id": "table-spans",
+      "exact": true,
+      "off": {
+        "pass": true,
+        "ratio": 0,
+        "largest": 1,
+        "changed": 0,
+        "inkMassWorst": 0.09114373968603173,
+        "inkMassSkippedWorst": 0
+      },
+      "mine": {
+        "ratio": 0,
+        "largest": 1,
+        "diffPixels": 0,
+        "inkMassWorst": 0.09114373968603173,
+        "inkMassSkippedWorst": 0,
+        "shiftWorst": 0
+      },
+      "auditBoxesVsOfficialBoxes": {
+        "audit05pxMismatches": 0,
+        "audit05pxMaxDeltaExact": 0,
+        "legacy3pxMismatches": 0,
+        "legacy3pxWouldPassCount": 0
+      }
+    },
+    {
+      "id": "text-align-kinds",
+      "exact": true,
+      "off": {
+        "pass": true,
+        "ratio": 0,
+        "largest": 0,
+        "changed": 0,
+        "inkMassWorst": 0.07128229470400727,
+        "inkMassSkippedWorst": 0
+      },
+      "mine": {
+        "ratio": 0,
+        "largest": 0,
+        "diffPixels": 0,
+        "inkMassWorst": 0.07128229470400727,
+        "inkMassSkippedWorst": 0,
+        "shiftWorst": 0
+      },
+      "auditBoxesVsOfficialBoxes": {
+        "audit05pxMismatches": 0,
+        "audit05pxMaxDeltaExact": 0,
+        "legacy3pxMismatches": 0,
+        "legacy3pxWouldPassCount": 0
+      }
+    },
+    {
+      "id": "text-clip",
+      "exact": true,
+      "off": {
+        "pass": true,
+        "ratio": 0,
+        "largest": 0,
+        "changed": 0,
+        "inkMassWorst": 0.03558927836091064,
+        "inkMassSkippedWorst": 0
+      },
+      "mine": {
+        "ratio": 0,
+        "largest": 0,
+        "diffPixels": 0,
+        "inkMassWorst": 0.03558927836091064,
+        "inkMassSkippedWorst": 0,
+        "shiftWorst": 0
+      },
+      "auditBoxesVsOfficialBoxes": {
+        "audit05pxMismatches": 0,
+        "audit05pxMaxDeltaExact": 0,
+        "legacy3pxMismatches": 0,
+        "legacy3pxWouldPassCount": 0
+      }
+    },
+    {
+      "id": "text-decorations",
+      "exact": true,
+      "off": {
+        "pass": true,
+        "ratio": 0,
+        "largest": 0,
+        "changed": 0,
+        "inkMassWorst": 0.06322393429546236,
+        "inkMassSkippedWorst": 0.07239621504977745
+      },
+      "mine": {
+        "ratio": 0,
+        "largest": 0,
+        "diffPixels": 0,
+        "inkMassWorst": 0.06322393429546236,
+        "inkMassSkippedWorst": 0.07239621504977745,
+        "shiftWorst": 0
+      },
+      "auditBoxesVsOfficialBoxes": {
+        "audit05pxMismatches": 0,
+        "audit05pxMaxDeltaExact": 0,
+        "legacy3pxMismatches": 0,
+        "legacy3pxWouldPassCount": 0
+      }
+    },
+    {
+      "id": "text-fill-color",
+      "exact": true,
+      "off": {
+        "pass": true,
+        "ratio": 0,
+        "largest": 1,
+        "changed": 0,
+        "inkMassWorst": 0.009635651912074605,
+        "inkMassSkippedWorst": 0
+      },
+      "mine": {
+        "ratio": 0,
+        "largest": 1,
+        "diffPixels": 0,
+        "inkMassWorst": 0.009635651912074605,
+        "inkMassSkippedWorst": 0,
+        "shiftWorst": 0
+      },
+      "auditBoxesVsOfficialBoxes": {
+        "audit05pxMismatches": 0,
+        "audit05pxMaxDeltaExact": 0,
+        "legacy3pxMismatches": 0,
+        "legacy3pxWouldPassCount": 0
+      }
+    },
+    {
+      "id": "text-indent",
+      "exact": true,
+      "off": {
+        "pass": true,
+        "ratio": 0,
+        "largest": 0,
+        "changed": 0,
+        "inkMassWorst": 0.06343008025861141,
+        "inkMassSkippedWorst": 0
+      },
+      "mine": {
+        "ratio": 0,
+        "largest": 0,
+        "diffPixels": 0,
+        "inkMassWorst": 0.06343008025861141,
+        "inkMassSkippedWorst": 0,
+        "shiftWorst": 0
+      },
+      "auditBoxesVsOfficialBoxes": {
+        "audit05pxMismatches": 0,
+        "audit05pxMaxDeltaExact": 0,
+        "legacy3pxMismatches": 0,
+        "legacy3pxWouldPassCount": 0
+      }
+    },
+    {
+      "id": "text-ink-color",
+      "exact": true,
+      "off": {
+        "pass": true,
+        "ratio": 0,
+        "largest": 0,
+        "changed": 0,
+        "inkMassWorst": 0.0769591641652061,
+        "inkMassSkippedWorst": 0
+      },
+      "mine": {
+        "ratio": 0,
+        "largest": 0,
+        "diffPixels": 0,
+        "inkMassWorst": 0.0769591641652061,
+        "inkMassSkippedWorst": 0,
+        "shiftWorst": 0
+      },
+      "auditBoxesVsOfficialBoxes": {
+        "audit05pxMismatches": 0,
+        "audit05pxMaxDeltaExact": 0.015625,
+        "legacy3pxMismatches": 0,
+        "legacy3pxWouldPassCount": 0
+      }
+    },
+    {
+      "id": "text-mechanics",
+      "exact": true,
+      "off": {
+        "pass": true,
+        "ratio": 0,
+        "largest": 0,
+        "changed": 0,
+        "inkMassWorst": 0.08125508692113237,
+        "inkMassSkippedWorst": 0
+      },
+      "mine": {
+        "ratio": 0,
+        "largest": 0,
+        "diffPixels": 0,
+        "inkMassWorst": 0.08125508692113237,
+        "inkMassSkippedWorst": 0,
+        "shiftWorst": 0
+      },
+      "auditBoxesVsOfficialBoxes": {
+        "audit05pxMismatches": 0,
+        "audit05pxMaxDeltaExact": 0,
+        "legacy3pxMismatches": 0,
+        "legacy3pxWouldPassCount": 0
+      }
+    },
+    {
+      "id": "text-overflow",
+      "exact": true,
+      "off": {
+        "pass": true,
+        "ratio": 0,
+        "largest": 0,
+        "changed": 0,
+        "inkMassWorst": 0.050284159384231586,
+        "inkMassSkippedWorst": 0
+      },
+      "mine": {
+        "ratio": 0,
+        "largest": 0,
+        "diffPixels": 0,
+        "inkMassWorst": 0.050284159384231586,
+        "inkMassSkippedWorst": 0,
+        "shiftWorst": 0
+      },
+      "auditBoxesVsOfficialBoxes": {
+        "audit05pxMismatches": 0,
+        "audit05pxMaxDeltaExact": 0,
+        "legacy3pxMismatches": 0,
+        "legacy3pxWouldPassCount": 0
+      }
+    },
+    {
+      "id": "text-stroke",
+      "exact": true,
+      "off": {
+        "pass": true,
+        "ratio": 0.000020833333333333333,
+        "largest": 11,
+        "changed": 10,
+        "inkMassWorst": 0.03502624814320199,
+        "inkMassSkippedWorst": 0
+      },
+      "mine": {
+        "ratio": 0.000020833333333333333,
+        "largest": 11,
+        "diffPixels": 10,
+        "inkMassWorst": 0.03502624814320199,
+        "inkMassSkippedWorst": 0,
+        "shiftWorst": 0
+      },
+      "auditBoxesVsOfficialBoxes": {
+        "audit05pxMismatches": 0,
+        "audit05pxMaxDeltaExact": 0.03125,
+        "legacy3pxMismatches": 0,
+        "legacy3pxWouldPassCount": 0
+      }
+    },
+    {
+      "id": "text-transform-letter-spacing",
+      "exact": true,
+      "off": {
+        "pass": true,
+        "ratio": 0,
+        "largest": 3,
+        "changed": 0,
+        "inkMassWorst": 0.02254660213827453,
+        "inkMassSkippedWorst": 0
+      },
+      "mine": {
+        "ratio": 0,
+        "largest": 3,
+        "diffPixels": 0,
+        "inkMassWorst": 0.02254660213827453,
+        "inkMassSkippedWorst": 0,
+        "shiftWorst": 0
+      },
+      "auditBoxesVsOfficialBoxes": {
+        "audit05pxMismatches": 0,
+        "audit05pxMaxDeltaExact": 0,
+        "legacy3pxMismatches": 0,
+        "legacy3pxWouldPassCount": 0
+      }
+    },
+    {
+      "id": "text-wrap",
+      "exact": true,
+      "off": {
+        "pass": true,
+        "ratio": 0,
+        "largest": 0,
+        "changed": 0,
+        "inkMassWorst": 0.0907038417431194,
+        "inkMassSkippedWorst": 0
+      },
+      "mine": {
+        "ratio": 0,
+        "largest": 0,
+        "diffPixels": 0,
+        "inkMassWorst": 0.0907038417431194,
+        "inkMassSkippedWorst": 0,
+        "shiftWorst": 0
+      },
+      "auditBoxesVsOfficialBoxes": {
+        "audit05pxMismatches": 0,
+        "audit05pxMaxDeltaExact": 0,
+        "legacy3pxMismatches": 0,
+        "legacy3pxWouldPassCount": 0
+      }
+    },
+    {
+      "id": "tight-line-height",
+      "exact": true,
+      "off": {
+        "pass": true,
+        "ratio": 0,
+        "largest": 0,
+        "changed": 0,
+        "inkMassWorst": 0.033567453121764235,
+        "inkMassSkippedWorst": 0
+      },
+      "mine": {
+        "ratio": 0,
+        "largest": 0,
+        "diffPixels": 0,
+        "inkMassWorst": 0.033567453121764235,
+        "inkMassSkippedWorst": 0,
+        "shiftWorst": 0
+      },
+      "auditBoxesVsOfficialBoxes": {
+        "audit05pxMismatches": 0,
+        "audit05pxMaxDeltaExact": 0.03750999999999749,
+        "legacy3pxMismatches": 0,
+        "legacy3pxWouldPassCount": 0
+      }
+    },
+    {
+      "id": "transform-bounds",
+      "exact": true,
+      "off": {
+        "pass": true,
+        "ratio": 0,
+        "largest": 0,
+        "changed": 0,
+        "inkMassWorst": 0,
+        "inkMassSkippedWorst": 0
+      },
+      "mine": {
+        "ratio": 0,
+        "largest": 0,
+        "diffPixels": 0,
+        "inkMassWorst": 0,
+        "inkMassSkippedWorst": 0,
+        "shiftWorst": 0
+      },
+      "auditBoxesVsOfficialBoxes": {
+        "audit05pxMismatches": 0,
+        "audit05pxMaxDeltaExact": 0,
+        "legacy3pxMismatches": 0,
+        "legacy3pxWouldPassCount": 0
+      }
+    },
+    {
+      "id": "transform-origin-keywords",
+      "exact": true,
+      "off": {
+        "pass": true,
+        "ratio": 0,
+        "largest": 0,
+        "changed": 0,
+        "inkMassWorst": 0,
+        "inkMassSkippedWorst": 0
+      },
+      "mine": {
+        "ratio": 0,
+        "largest": 0,
+        "diffPixels": 0,
+        "inkMassWorst": 0,
+        "inkMassSkippedWorst": 0,
+        "shiftWorst": 0
+      },
+      "auditBoxesVsOfficialBoxes": {
+        "audit05pxMismatches": 0,
+        "audit05pxMaxDeltaExact": 0,
+        "legacy3pxMismatches": 0,
+        "legacy3pxWouldPassCount": 0
+      }
+    },
+    {
+      "id": "transform-origin-rotate",
+      "exact": true,
+      "off": {
+        "pass": true,
+        "ratio": 0,
+        "largest": 0,
+        "changed": 0,
+        "inkMassWorst": 0,
+        "inkMassSkippedWorst": 0
+      },
+      "mine": {
+        "ratio": 0,
+        "largest": 0,
+        "diffPixels": 0,
+        "inkMassWorst": 0,
+        "inkMassSkippedWorst": 0,
+        "shiftWorst": 0
+      },
+      "auditBoxesVsOfficialBoxes": {
+        "audit05pxMismatches": 0,
+        "audit05pxMaxDeltaExact": 0,
+        "legacy3pxMismatches": 0,
+        "legacy3pxWouldPassCount": 0
+      }
+    },
+    {
+      "id": "transform-units",
+      "exact": true,
+      "off": {
+        "pass": true,
+        "ratio": 0,
+        "largest": 0,
+        "changed": 0,
+        "inkMassWorst": 0.03598666660482197,
+        "inkMassSkippedWorst": 0
+      },
+      "mine": {
+        "ratio": 0,
+        "largest": 0,
+        "diffPixels": 0,
+        "inkMassWorst": 0.03598666660482197,
+        "inkMassSkippedWorst": 0,
+        "shiftWorst": 0
+      },
+      "auditBoxesVsOfficialBoxes": {
+        "audit05pxMismatches": 0,
+        "audit05pxMaxDeltaExact": 0.020000000000010232,
+        "legacy3pxMismatches": 0,
+        "legacy3pxWouldPassCount": 0
+      }
+    },
+    {
+      "id": "transition-frozen",
+      "exact": true,
+      "off": {
+        "pass": true,
+        "ratio": 0,
+        "largest": 0,
+        "changed": 0,
+        "inkMassWorst": 0,
+        "inkMassSkippedWorst": 0
+      },
+      "mine": {
+        "ratio": 0,
+        "largest": 0,
+        "diffPixels": 0,
+        "inkMassWorst": 0,
+        "inkMassSkippedWorst": 0,
+        "shiftWorst": 0
+      },
+      "auditBoxesVsOfficialBoxes": {
+        "audit05pxMismatches": 0,
+        "audit05pxMaxDeltaExact": 0,
+        "legacy3pxMismatches": 0,
+        "legacy3pxWouldPassCount": 0
+      }
+    },
+    {
+      "id": "ui-animation",
+      "exact": true,
+      "off": {
+        "pass": true,
+        "ratio": 0,
+        "largest": 0,
+        "changed": 0,
+        "inkMassWorst": 0.006724045185583671,
+        "inkMassSkippedWorst": 0
+      },
+      "mine": {
+        "ratio": 0,
+        "largest": 0,
+        "diffPixels": 0,
+        "inkMassWorst": 0.006724045185583671,
+        "inkMassSkippedWorst": 0,
+        "shiftWorst": 0
+      },
+      "auditBoxesVsOfficialBoxes": {
+        "audit05pxMismatches": 0,
+        "audit05pxMaxDeltaExact": 0,
+        "legacy3pxMismatches": 0,
+        "legacy3pxWouldPassCount": 0
+      }
+    },
+    {
+      "id": "ui-controls",
+      "exact": true,
+      "off": {
+        "pass": true,
+        "ratio": 0,
+        "largest": 0,
+        "changed": 0,
+        "inkMassWorst": 0.09920874992039352,
+        "inkMassSkippedWorst": 0
+      },
+      "mine": {
+        "ratio": 0,
+        "largest": 0,
+        "diffPixels": 0,
+        "inkMassWorst": 0.09920874992039352,
+        "inkMassSkippedWorst": 0,
+        "shiftWorst": 0
+      },
+      "auditBoxesVsOfficialBoxes": {
+        "audit05pxMismatches": 0,
+        "audit05pxMaxDeltaExact": 0.0031250000000113687,
+        "legacy3pxMismatches": 0,
+        "legacy3pxWouldPassCount": 0
+      }
+    },
+    {
+      "id": "ui-interactive",
+      "exact": true,
+      "off": {
+        "pass": true,
+        "ratio": 0,
+        "largest": 0,
+        "changed": 0,
+        "inkMassWorst": 0.0873154424081406,
+        "inkMassSkippedWorst": 0
+      },
+      "mine": {
+        "ratio": 0,
+        "largest": 0,
+        "diffPixels": 0,
+        "inkMassWorst": 0.0873154424081406,
+        "inkMassSkippedWorst": 0,
+        "shiftWorst": 0
+      },
+      "auditBoxesVsOfficialBoxes": {
+        "audit05pxMismatches": 0,
+        "audit05pxMaxDeltaExact": 0,
+        "legacy3pxMismatches": 0,
+        "legacy3pxWouldPassCount": 0
+      }
+    },
+    {
+      "id": "var-background-layer",
+      "exact": true,
+      "off": {
+        "pass": true,
+        "ratio": 0,
+        "largest": 0,
+        "changed": 0,
+        "inkMassWorst": 0,
+        "inkMassSkippedWorst": 0
+      },
+      "mine": {
+        "ratio": 0,
+        "largest": 0,
+        "diffPixels": 0,
+        "inkMassWorst": 0,
+        "inkMassSkippedWorst": 0,
+        "shiftWorst": 0
+      },
+      "auditBoxesVsOfficialBoxes": {
+        "audit05pxMismatches": 0,
+        "audit05pxMaxDeltaExact": 0,
+        "legacy3pxMismatches": 0,
+        "legacy3pxWouldPassCount": 0
+      }
+    },
+    {
+      "id": "visibility-display",
+      "exact": true,
+      "off": {
+        "pass": true,
+        "ratio": 0,
+        "largest": 0,
+        "changed": 0,
+        "inkMassWorst": 0,
+        "inkMassSkippedWorst": 0
+      },
+      "mine": {
+        "ratio": 0,
+        "largest": 0,
+        "diffPixels": 0,
+        "inkMassWorst": 0,
+        "inkMassSkippedWorst": 0,
+        "shiftWorst": 0
+      },
+      "auditBoxesVsOfficialBoxes": {
+        "audit05pxMismatches": 0,
+        "audit05pxMaxDeltaExact": 0,
+        "legacy3pxMismatches": 0,
+        "legacy3pxWouldPassCount": 0
+      }
+    },
+    {
+      "id": "webgl-context",
+      "exact": true,
+      "off": {
+        "pass": true,
+        "ratio": 0,
+        "largest": 0,
+        "changed": 0,
+        "inkMassWorst": 0,
+        "inkMassSkippedWorst": 0
+      },
+      "mine": {
+        "ratio": 0,
+        "largest": 0,
+        "diffPixels": 0,
+        "inkMassWorst": 0,
+        "inkMassSkippedWorst": 0,
+        "shiftWorst": 0
+      },
+      "auditBoxesVsOfficialBoxes": {
+        "audit05pxMismatches": 0,
+        "audit05pxMaxDeltaExact": 0,
+        "legacy3pxMismatches": 0,
+        "legacy3pxWouldPassCount": 0
+      }
+    },
+    {
+      "id": "whitespace-align",
+      "exact": true,
+      "off": {
+        "pass": true,
+        "ratio": 0,
+        "largest": 0,
+        "changed": 0,
+        "inkMassWorst": 0.0500613583837739,
+        "inkMassSkippedWorst": 0
+      },
+      "mine": {
+        "ratio": 0,
+        "largest": 0,
+        "diffPixels": 0,
+        "inkMassWorst": 0.0500613583837739,
+        "inkMassSkippedWorst": 0,
+        "shiftWorst": 0
+      },
+      "auditBoxesVsOfficialBoxes": {
+        "audit05pxMismatches": 0,
+        "audit05pxMaxDeltaExact": 0,
+        "legacy3pxMismatches": 0,
+        "legacy3pxWouldPassCount": 0
+      }
+    },
+    {
+      "id": "whitespace-line-box",
+      "exact": true,
+      "off": {
+        "pass": true,
+        "ratio": 0.0000020833333333333334,
+        "largest": 1,
+        "changed": 1,
+        "inkMassWorst": 0.012737608452281446,
+        "inkMassSkippedWorst": 0
+      },
+      "mine": {
+        "ratio": 0.0000020833333333333334,
+        "largest": 1,
+        "diffPixels": 1,
+        "inkMassWorst": 0.012737608452281446,
+        "inkMassSkippedWorst": 0,
+        "shiftWorst": 0
+      },
+      "auditBoxesVsOfficialBoxes": {
+        "audit05pxMismatches": 0,
+        "audit05pxMaxDeltaExact": 0.030000000000001137,
+        "legacy3pxMismatches": 0,
+        "legacy3pxWouldPassCount": 0
+      }
+    },
+    {
+      "id": "z-index",
+      "exact": true,
+      "off": {
+        "pass": true,
+        "ratio": 0,
+        "largest": 0,
+        "changed": 0,
+        "inkMassWorst": 0,
+        "inkMassSkippedWorst": 0
+      },
+      "mine": {
+        "ratio": 0,
+        "largest": 0,
+        "diffPixels": 0,
+        "inkMassWorst": 0,
+        "inkMassSkippedWorst": 0,
+        "shiftWorst": 0
+      },
+      "auditBoxesVsOfficialBoxes": {
+        "audit05pxMismatches": 0,
+        "audit05pxMaxDeltaExact": 0,
+        "legacy3pxMismatches": 0,
+        "legacy3pxWouldPassCount": 0
+      }
+    }
+  ],
+  "mismatches": [],
+  "noteOnShapeTextTruncation": "官方 render-golden.mjs:485 将报告 shape[].text 截到 24 字符，而墨重配对 render-golden.mjs:321 用未截断的 band.fullText；回放用 golden.lines 还原未截断文本后 inkMass 164/164 完全一致（含 text-decorations 行宽差 skip）。"
+}

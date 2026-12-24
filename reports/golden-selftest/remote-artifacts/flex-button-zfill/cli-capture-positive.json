@@ -1,0 +1,81 @@
+{
+  "schema": "audit-golden-compare/v1",
+  "pass": true,
+  "reasons": [],
+  "mode": "golden",
+  "textEnabled": true,
+  "thresholds": {
+    "paintMax": 0.005,
+    "blobMax": 16,
+    "inkMax": 0.5,
+    "inkMassMax": 0.15,
+    "boxTolerancePx": 0.5,
+    "tolerance": 0.5,
+    "blobDelta": 32,
+    "edgeGradientDelta": 8,
+    "pixelmatchThreshold": 0.12
+  },
+  "metrics": {
+    "paint": 0,
+    "ratio": 0,
+    "blob": 0,
+    "largest": 0,
+    "diffPixels": 0,
+    "changed": 0,
+    "edgeMaskedCount": 11616,
+    "textMaskedCount": 5,
+    "ink": 0.03286753644852737,
+    "shiftWorst": 0.03286753644852737,
+    "shiftTotal": 0.1081954462816934,
+    "centroidWorst": 0,
+    "inkMass": 0,
+    "inkMassWorst": 0,
+    "inkMassWorstAt": "",
+    "inkMassSkippedWorst": 0,
+    "inkMassSkippedAt": "",
+    "maxBoxDeltaPx": 0,
+    "maxDeltaExact": 0,
+    "rects": 0,
+    "compared": 8,
+    "text": 0,
+    "onlyReference": 0,
+    "onlyAdapted": 0
+  },
+  "boxes": {
+    "compared": 8,
+    "mismatches": 0,
+    "maxDelta": 0,
+    "maxDeltaExact": 0,
+    "textMismatches": 0,
+    "onlyReference": 0,
+    "onlyAdapted": 0,
+    "legacy3pxWouldPass": [],
+    "mismatchDetails": [],
+    "textMismatchDetails": [],
+    "onlyReferencePaths": [],
+    "onlyAdaptedPaths": [],
+    "pass": true
+  },
+  "legacyExposure": {
+    "legacy3pxWouldPassCount": 0,
+    "inkWouldPassIfRoundedLikeOfficial": true,
+    "inkMassWouldPassIfRoundedLikeOfficial": true,
+    "inkRounded": 0.03,
+    "inkMassRounded": 0
+  },
+  "errors": [],
+  "inputs": {
+    "golden": "/home/ubuntu/audit-work/m57-golden-cmp/pkg/results/flex-button-zfill/chrome-golden.json",
+    "reference": "/home/ubuntu/audit-work/m57-golden-cmp/pkg/results/flex-button-zfill/chrome-reference.png",
+    "candidate": "http://127.0.0.1:42767/cases/flex-button-zfill/index.html",
+    "boxes": "dom",
+    "captureUrl": "http://127.0.0.1:42767/cases/flex-button-zfill/index.html",
+    "perturb": {
+      "kind": "none"
+    },
+    "viewport": {
+      "width": 800,
+      "height": 600
+    }
+  }
+}

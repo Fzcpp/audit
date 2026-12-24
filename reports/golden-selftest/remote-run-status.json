@@ -1,0 +1,28 @@
+{
+  "ok": true,
+  "browserVersion": "140.0.7339.16",
+  "cases": [
+    {
+      "id": "flex-button-zfill",
+      "positivePass": true,
+      "positiveAgainstPersistedGolden": false,
+      "allNegativesRejected": true,
+      "allNegativesCaughtExpected": true
+    },
+    {
+      "id": "hud-topbar-row",
+      "positivePass": true,
+      "positiveAgainstPersistedGolden": false,
+      "allNegativesRejected": true,
+      "allNegativesCaughtExpected": true
+    },
+    {
+      "id": "ui-controls",
+      "positivePass": true,
+      "positiveAgainstPersistedGolden": false,
+      "allNegativesRejected": true,
+      "allNegativesCaughtExpected": true
+    }
+  ],
+  "suiteOk": true
+}

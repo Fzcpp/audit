@@ -1,0 +1,81 @@
+{
+  "schema": "audit-golden-compare/v1",
+  "pass": false,
+  "reasons": [
+    "ink"
+  ],
+  "mode": "golden",
+  "textEnabled": true,
+  "thresholds": {
+    "paintMax": 0.005,
+    "blobMax": 16,
+    "inkMax": 0.5,
+    "inkMassMax": 0.15,
+    "boxTolerancePx": 0.5,
+    "tolerance": 0.5,
+    "blobDelta": 32,
+    "edgeGradientDelta": 8,
+    "pixelmatchThreshold": 0.12
+  },
+  "metrics": {
+    "paint": 0,
+    "ratio": 0,
+    "blob": 0,
+    "largest": 0,
+    "diffPixels": 0,
+    "changed": 0,
+    "edgeMaskedCount": 8484,
+    "textMaskedCount": 11,
+    "ink": 1.0536340912368407,
+    "shiftWorst": 1.0536340912368407,
+    "shiftTotal": 2.9042748492151933,
+    "centroidWorst": 0.9980446561027208,
+    "inkMass": 0.00355077677405391,
+    "inkMassWorst": 0.00355077677405391,
+    "inkMassWorstAt": " @body/div[1]/div[1]/div[1]/strong[1] ×1.004「0」",
+    "inkMassSkippedWorst": 0,
+    "inkMassSkippedAt": "",
+    "maxBoxDeltaPx": 0,
+    "maxDeltaExact": 0,
+    "rects": 0,
+    "compared": 21,
+    "text": 0,
+    "onlyReference": 0,
+    "onlyAdapted": 0
+  },
+  "boxes": {
+    "compared": 21,
+    "mismatches": 0,
+    "maxDelta": 0,
+    "maxDeltaExact": 0,
+    "textMismatches": 0,
+    "onlyReference": 0,
+    "onlyAdapted": 0,
+    "legacy3pxWouldPass": [],
+    "mismatchDetails": [],
+    "textMismatchDetails": [],
+    "onlyReferencePaths": [],
+    "onlyAdaptedPaths": [],
+    "pass": true
+  },
+  "legacyExposure": {
+    "legacy3pxWouldPassCount": 0,
+    "inkWouldPassIfRoundedLikeOfficial": false,
+    "inkMassWouldPassIfRoundedLikeOfficial": true,
+    "inkRounded": 1.05,
+    "inkMassRounded": 0.0036
+  },
+  "errors": [],
+  "inputs": {
+    "golden": "/home/ubuntu/audit-work/m57-golden-cmp/pkg/results/hud-topbar-row/chrome-golden.json",
+    "reference": "/home/ubuntu/audit-work/m57-golden-cmp/pkg/results/hud-topbar-row/chrome-reference.png",
+    "candidate": "/home/ubuntu/audit-work/m57-golden-cmp/pkg/results/hud-topbar-row/neg1-translateY-1.2px.png",
+    "boxes": "/home/ubuntu/audit-work/m57-golden-cmp/pkg/results/hud-topbar-row/neg1-translateY-1.2px-boxes.json",
+    "captureUrl": null,
+    "perturb": null,
+    "viewport": {
+      "width": 800,
+      "height": 600
+    }
+  }
+}

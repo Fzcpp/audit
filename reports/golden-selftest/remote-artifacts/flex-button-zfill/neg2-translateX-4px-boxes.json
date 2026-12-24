@@ -1,0 +1,274 @@
+{
+  "nodes": [
+    {
+      "path": "body",
+      "tag": "body",
+      "rect": [
+        0,
+        0,
+        800,
+        296
+      ],
+      "layout": [
+        0,
+        0,
+        800,
+        296
+      ],
+      "lines": [],
+      "text": "\n\n\n",
+      "textRects": [],
+      "style": {
+        "fontSize": "14px",
+        "opacity": "1",
+        "display": "block",
+        "visibility": "visible"
+      }
+    },
+    {
+      "path": "body/div[1]",
+      "tag": "div",
+      "rect": [
+        0,
+        0,
+        440,
+        296
+      ],
+      "layout": [
+        0,
+        0,
+        440,
+        296
+      ],
+      "lines": [],
+      "text": "\n  \n  \n  \n  \n",
+      "textRects": [],
+      "style": {
+        "fontSize": "14px",
+        "opacity": "1",
+        "display": "flex",
+        "visibility": "visible"
+      }
+    },
+    {
+      "path": "body/div[1]/button[1]",
+      "tag": "button",
+      "rect": [
+        20,
+        20,
+        260,
+        52
+      ],
+      "layout": [
+        20,
+        20,
+        260,
+        52
+      ],
+      "lines": [
+        {
+          "text": "开始对战",
+          "x": 120,
+          "width": 60,
+          "baseline": 51
+        }
+      ],
+      "text": "开始对战",
+      "textRects": [
+        [
+          120,
+          37,
+          60,
+          18
+        ]
+      ],
+      "style": {
+        "fontSize": "15px",
+        "opacity": "1",
+        "display": "flex",
+        "visibility": "visible"
+      }
+    },
+    {
+      "path": "body/div[1]/button[2]",
+      "tag": "button",
+      "rect": [
+        24,
+        88,
+        260,
+        52
+      ],
+      "layout": [
+        20,
+        88,
+        260,
+        52
+      ],
+      "lines": [],
+      "text": "",
+      "textRects": [],
+      "style": {
+        "fontSize": "15px",
+        "opacity": "1",
+        "display": "flex",
+        "visibility": "visible"
+      }
+    },
+    {
+      "path": "body/div[1]/button[2]/span[1]",
+      "tag": "span",
+      "rect": [
+        130.484375,
+        104,
+        9.03125,
+        20
+      ],
+      "layout": [
+        126.484375,
+        104,
+        9.03125,
+        20
+      ],
+      "lines": [
+        {
+          "text": "★",
+          "x": 130.48,
+          "width": 9.03,
+          "baseline": 119
+        }
+      ],
+      "text": "★",
+      "textRects": [
+        [
+          130.484375,
+          105,
+          9.03125,
+          18
+        ]
+      ],
+      "style": {
+        "fontSize": "15px",
+        "opacity": "1",
+        "display": "block",
+        "visibility": "visible"
+      }
+    },
+    {
+      "path": "body/div[1]/button[2]/span[2]",
+      "tag": "span",
+      "rect": [
+        147.515625,
+        104,
+        30,
+        20
+      ],
+      "layout": [
+        143.515625,
+        104,
+        30,
+        20
+      ],
+      "lines": [
+        {
+          "text": "反击",
+          "x": 147.52,
+          "width": 30,
+          "baseline": 119
+        }
+      ],
+      "text": "反击",
+      "textRects": [
+        [
+          147.515625,
+          105,
+          30,
+          18
+        ]
+      ],
+      "style": {
+        "fontSize": "15px",
+        "opacity": "1",
+        "display": "block",
+        "visibility": "visible"
+      }
+    },
+    {
+      "path": "body/div[1]/div[1]",
+      "tag": "div",
+      "rect": [
+        20,
+        156,
+        260,
+        52
+      ],
+      "layout": [
+        20,
+        156,
+        260,
+        52
+      ],
+      "lines": [
+        {
+          "text": "卡牌面板",
+          "x": 120,
+          "width": 60,
+          "baseline": 187
+        }
+      ],
+      "text": "卡牌面板",
+      "textRects": [
+        [
+          120,
+          173,
+          60,
+          18
+        ]
+      ],
+      "style": {
+        "fontSize": "15px",
+        "opacity": "1",
+        "display": "flex",
+        "visibility": "visible"
+      }
+    },
+    {
+      "path": "body/div[1]/button[3]",
+      "tag": "button",
+      "rect": [
+        20,
+        224,
+        260,
+        52
+      ],
+      "layout": [
+        20,
+        224,
+        260,
+        52
+      ],
+      "lines": [
+        {
+          "text": "普通按钮",
+          "x": 120,
+          "width": 60,
+          "baseline": 255
+        }
+      ],
+      "text": "普通按钮",
+      "textRects": [
+        [
+          120,
+          241,
+          60,
+          18
+        ]
+      ],
+      "style": {
+        "fontSize": "15px",
+        "opacity": "1",
+        "display": "block",
+        "visibility": "visible"
+      }
+    }
+  ]
+}

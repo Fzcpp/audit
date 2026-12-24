@@ -1,0 +1,691 @@
+{
+  "version": 0,
+  "case": "hud-topbar-row",
+  "viewport": {
+    "width": 800,
+    "height": 600
+  },
+  "chrome": "159.0.8154.59",
+  "capturedAt": "2026-12-17T06:48:40.954Z",
+  "nodes": [
+    {
+      "path": "body",
+      "tag": "body",
+      "rect": [
+        0,
+        0,
+        800,
+        252
+      ],
+      "layout": [
+        0,
+        0,
+        800,
+        252
+      ],
+      "lines": [],
+      "text": "\n\n\n\n\n",
+      "textRects": [],
+      "style": {
+        "fontSize": "16px",
+        "opacity": "1",
+        "display": "block",
+        "visibility": "visible"
+      }
+    },
+    {
+      "path": "body/div[1]",
+      "tag": "div",
+      "rect": [
+        0,
+        0,
+        800,
+        127.984375
+      ],
+      "layout": [
+        0,
+        0,
+        800,
+        127.984375
+      ],
+      "lines": [],
+      "text": "\n  \n  \n",
+      "textRects": [],
+      "style": {
+        "fontSize": "16px",
+        "opacity": "1",
+        "display": "flex",
+        "visibility": "visible"
+      }
+    },
+    {
+      "path": "body/div[1]/div[1]",
+      "tag": "div",
+      "rect": [
+        22,
+        18,
+        274,
+        91.984375
+      ],
+      "layout": [
+        22,
+        18,
+        274,
+        91.984375
+      ],
+      "lines": [],
+      "text": "\n    \n    \n    \n  ",
+      "textRects": [],
+      "style": {
+        "fontSize": "16px",
+        "opacity": "1",
+        "display": "flex",
+        "visibility": "visible"
+      }
+    },
+    {
+      "path": "body/div[1]/div[1]/div[1]",
+      "tag": "div",
+      "rect": [
+        22,
+        18,
+        150,
+        91.984375
+      ],
+      "layout": [
+        22,
+        18,
+        150,
+        91.984375
+      ],
+      "lines": [],
+      "text": "\n      \n      \n      \n    ",
+      "textRects": [],
+      "style": {
+        "fontSize": "16px",
+        "opacity": "1",
+        "display": "block",
+        "visibility": "visible"
+      }
+    },
+    {
+      "path": "body/div[1]/div[1]/div[1]/span[1]",
+      "tag": "span",
+      "rect": [
+        36,
+        28,
+        122,
+        12.59375
+      ],
+      "layout": [
+        36,
+        28,
+        122,
+        12.59375
+      ],
+      "lines": [
+        {
+          "text": "得分",
+          "x": 36,
+          "width": 21.25,
+          "baseline": 37
+        }
+      ],
+      "text": "得分",
+      "textRects": [
+        [
+          36,
+          29,
+          21.25,
+          10
+        ]
+      ],
+      "style": {
+        "fontSize": "9px",
+        "opacity": "1",
+        "display": "block",
+        "visibility": "visible"
+      }
+    },
+    {
+      "path": "body/div[1]/div[1]/div[1]/strong[1]",
+      "tag": "strong",
+      "rect": [
+        36,
+        42.59375,
+        122,
+        34
+      ],
+      "layout": [
+        36,
+        42.59375,
+        122,
+        34
+      ],
+      "lines": [
+        {
+          "text": "0",
+          "x": 36,
+          "width": 18.92,
+          "baseline": 71.59
+        }
+      ],
+      "text": "0",
+      "textRects": [
+        [
+          36,
+          40.59375,
+          18.921875,
+          38
+        ]
+      ],
+      "style": {
+        "fontSize": "34px",
+        "opacity": "1",
+        "display": "block",
+        "visibility": "visible"
+      }
+    },
+    {
+      "path": "body/div[1]/div[1]/div[1]/small[1]",
+      "tag": "small",
+      "rect": [
+        36,
+        83.59375,
+        16.671875,
+        11
+      ],
+      "layout": [
+        36,
+        83.59375,
+        16.671875,
+        11
+      ],
+      "lines": [
+        {
+          "text": "0 m",
+          "x": 36,
+          "width": 16.67,
+          "baseline": 92.59
+        }
+      ],
+      "text": "0 m",
+      "textRects": [
+        [
+          36,
+          83.59375,
+          16.671875,
+          11
+        ]
+      ],
+      "style": {
+        "fontSize": "10px",
+        "opacity": "1",
+        "display": "inline",
+        "visibility": "visible"
+      }
+    },
+    {
+      "path": "body/div[1]/div[1]/div[2]",
+      "tag": "div",
+      "rect": [
+        180,
+        18,
+        116,
+        91.984375
+      ],
+      "layout": [
+        180,
+        18,
+        116,
+        91.984375
+      ],
+      "lines": [],
+      "text": "\n      \n      \n    ",
+      "textRects": [],
+      "style": {
+        "fontSize": "16px",
+        "opacity": "1",
+        "display": "block",
+        "visibility": "visible"
+      }
+    },
+    {
+      "path": "body/div[1]/div[1]/div[2]/span[1]",
+      "tag": "span",
+      "rect": [
+        194,
+        28,
+        88,
+        12.59375
+      ],
+      "layout": [
+        194,
+        28,
+        88,
+        12.59375
+      ],
+      "lines": [
+        {
+          "text": "金币",
+          "x": 194,
+          "width": 21.25,
+          "baseline": 37
+        }
+      ],
+      "text": "金币",
+      "textRects": [
+        [
+          194,
+          29,
+          21.25,
+          10
+        ]
+      ],
+      "style": {
+        "fontSize": "9px",
+        "opacity": "1",
+        "display": "block",
+        "visibility": "visible"
+      }
+    },
+    {
+      "path": "body/div[1]/div[1]/div[2]/strong[1]",
+      "tag": "strong",
+      "rect": [
+        194,
+        42.59375,
+        88,
+        25
+      ],
+      "layout": [
+        194,
+        42.59375,
+        88,
+        25
+      ],
+      "lines": [
+        {
+          "text": "0",
+          "x": 194,
+          "width": 13.91,
+          "baseline": 63.59
+        }
+      ],
+      "text": "0",
+      "textRects": [
+        [
+          194,
+          40.59375,
+          13.90625,
+          28
+        ]
+      ],
+      "style": {
+        "fontSize": "25px",
+        "opacity": "1",
+        "display": "block",
+        "visibility": "visible"
+      }
+    },
+    {
+      "path": "body/div[1]/div[1]/div[3]",
+      "tag": "div",
+      "rect": [
+        0,
+        0,
+        0,
+        0
+      ],
+      "layout": [
+        0,
+        0,
+        0,
+        0
+      ],
+      "lines": [],
+      "text": "\n      \n      \n    ",
+      "textRects": [],
+      "style": {
+        "fontSize": "16px",
+        "opacity": "1",
+        "display": "none",
+        "visibility": "visible"
+      }
+    },
+    {
+      "path": "body/div[1]/div[1]/div[3]/span[1]",
+      "tag": "span",
+      "rect": [
+        0,
+        0,
+        0,
+        0
+      ],
+      "layout": [
+        0,
+        0,
+        0,
+        0
+      ],
+      "lines": [],
+      "text": "最高",
+      "textRects": [],
+      "style": {
+        "fontSize": "9px",
+        "opacity": "1",
+        "display": "block",
+        "visibility": "visible"
+      }
+    },
+    {
+      "path": "body/div[1]/div[1]/div[3]/strong[1]",
+      "tag": "strong",
+      "rect": [
+        0,
+        0,
+        0,
+        0
+      ],
+      "layout": [
+        0,
+        0,
+        0,
+        0
+      ],
+      "lines": [],
+      "text": "0",
+      "textRects": [],
+      "style": {
+        "fontSize": "25px",
+        "opacity": "1",
+        "display": "block",
+        "visibility": "visible"
+      }
+    },
+    {
+      "path": "body/div[1]/div[2]",
+      "tag": "div",
+      "rect": [
+        692,
+        18,
+        86,
+        40
+      ],
+      "layout": [
+        692,
+        18,
+        86,
+        40
+      ],
+      "lines": [],
+      "text": "\n    \n    \n  ",
+      "textRects": [],
+      "style": {
+        "fontSize": "16px",
+        "opacity": "1",
+        "display": "flex",
+        "visibility": "visible"
+      }
+    },
+    {
+      "path": "body/div[1]/div[2]/span[1]",
+      "tag": "span",
+      "rect": [
+        692,
+        18,
+        40,
+        40
+      ],
+      "layout": [
+        692,
+        18,
+        40,
+        40
+      ],
+      "lines": [
+        {
+          "text": "♪",
+          "x": 708,
+          "width": 8,
+          "baseline": 42.8
+        }
+      ],
+      "text": "♪",
+      "textRects": [
+        [
+          708,
+          28.796875,
+          8,
+          17
+        ]
+      ],
+      "style": {
+        "fontSize": "16px",
+        "opacity": "1",
+        "display": "grid",
+        "visibility": "visible"
+      }
+    },
+    {
+      "path": "body/div[1]/div[2]/span[2]",
+      "tag": "span",
+      "rect": [
+        738,
+        18,
+        40,
+        40
+      ],
+      "layout": [
+        738,
+        18,
+        40,
+        40
+      ],
+      "lines": [
+        {
+          "text": "Ⅱ",
+          "x": 750,
+          "width": 16,
+          "baseline": 42.8
+        }
+      ],
+      "text": "Ⅱ",
+      "textRects": [
+        [
+          750,
+          28.796875,
+          16,
+          17
+        ]
+      ],
+      "style": {
+        "fontSize": "16px",
+        "opacity": "1",
+        "display": "grid",
+        "visibility": "visible"
+      }
+    },
+    {
+      "path": "body/div[2]",
+      "tag": "div",
+      "rect": [
+        0,
+        0,
+        800,
+        252
+      ],
+      "layout": [
+        0,
+        0,
+        800,
+        252
+      ],
+      "lines": [],
+      "text": "",
+      "textRects": [],
+      "style": {
+        "fontSize": "16px",
+        "opacity": "1",
+        "display": "flex",
+        "visibility": "visible"
+      }
+    },
+    {
+      "path": "body/div[2]/div[1]",
+      "tag": "div",
+      "rect": [
+        12,
+        120,
+        80,
+        120
+      ],
+      "layout": [
+        12,
+        120,
+        80,
+        120
+      ],
+      "lines": [
+        {
+          "text": "1",
+          "x": 43.09,
+          "width": 17.8,
+          "baseline": 190.5
+        }
+      ],
+      "text": "1",
+      "textRects": [
+        [
+          43.09375,
+          161.5,
+          17.796875,
+          36
+        ]
+      ],
+      "style": {
+        "fontSize": "32px",
+        "opacity": "1",
+        "display": "grid",
+        "visibility": "visible"
+      }
+    },
+    {
+      "path": "body/div[2]/div[2]",
+      "tag": "div",
+      "rect": [
+        104,
+        120,
+        80,
+        120
+      ],
+      "layout": [
+        104,
+        120,
+        80,
+        120
+      ],
+      "lines": [
+        {
+          "text": "2",
+          "x": 135.09,
+          "width": 17.8,
+          "baseline": 190.5
+        }
+      ],
+      "text": "2",
+      "textRects": [
+        [
+          135.09375,
+          161.5,
+          17.796875,
+          36
+        ]
+      ],
+      "style": {
+        "fontSize": "32px",
+        "opacity": "1",
+        "display": "grid",
+        "visibility": "visible"
+      }
+    },
+    {
+      "path": "body/div[2]/div[3]",
+      "tag": "div",
+      "rect": [
+        196,
+        120,
+        80,
+        120
+      ],
+      "layout": [
+        196,
+        120,
+        80,
+        120
+      ],
+      "lines": [
+        {
+          "text": "3",
+          "x": 227.09,
+          "width": 17.8,
+          "baseline": 190.5
+        }
+      ],
+      "text": "3",
+      "textRects": [
+        [
+          227.09375,
+          161.5,
+          17.796875,
+          36
+        ]
+      ],
+      "style": {
+        "fontSize": "32px",
+        "opacity": "1",
+        "display": "grid",
+        "visibility": "visible"
+      }
+    },
+    {
+      "path": "body/div[2]/div[4]",
+      "tag": "div",
+      "rect": [
+        288,
+        120,
+        80,
+        120
+      ],
+      "layout": [
+        288,
+        120,
+        80,
+        120
+      ],
+      "lines": [
+        {
+          "text": "4",
+          "x": 319.09,
+          "width": 17.8,
+          "baseline": 190.5
+        }
+      ],
+      "text": "4",
+      "textRects": [
+        [
+          319.09375,
+          161.5,
+          17.796875,
+          36
+        ]
+      ],
+      "style": {
+        "fontSize": "32px",
+        "opacity": "1",
+        "display": "grid",
+        "visibility": "visible"
+      }
+    }
+  ]
+}

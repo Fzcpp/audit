@@ -1,0 +1,79 @@
+{
+  "schema": "audit-golden-compare/v1",
+  "pass": true,
+  "reasons": [],
+  "mode": "golden",
+  "textEnabled": true,
+  "thresholds": {
+    "paintMax": 0.005,
+    "blobMax": 16,
+    "inkMax": 0.5,
+    "inkMassMax": 0.15,
+    "boxTolerancePx": 0.5,
+    "tolerance": 0.5,
+    "blobDelta": 32,
+    "edgeGradientDelta": 8,
+    "pixelmatchThreshold": 0.12
+  },
+  "metrics": {
+    "paint": 0,
+    "ratio": 0,
+    "blob": 0,
+    "largest": 0,
+    "diffPixels": 0,
+    "changed": 0,
+    "edgeMaskedCount": 8484,
+    "textMaskedCount": 11,
+    "ink": 0.04262574180367737,
+    "shiftWorst": 0.04262574180367737,
+    "shiftTotal": 0.10371195186241018,
+    "centroidWorst": 0,
+    "inkMass": 0,
+    "inkMassWorst": 0,
+    "inkMassWorstAt": "",
+    "inkMassSkippedWorst": 0,
+    "inkMassSkippedAt": "",
+    "maxBoxDeltaPx": 0,
+    "maxDeltaExact": 0,
+    "rects": 0,
+    "compared": 21,
+    "text": 0,
+    "onlyReference": 0,
+    "onlyAdapted": 0
+  },
+  "boxes": {
+    "compared": 21,
+    "mismatches": 0,
+    "maxDelta": 0,
+    "maxDeltaExact": 0,
+    "textMismatches": 0,
+    "onlyReference": 0,
+    "onlyAdapted": 0,
+    "legacy3pxWouldPass": [],
+    "mismatchDetails": [],
+    "textMismatchDetails": [],
+    "onlyReferencePaths": [],
+    "onlyAdaptedPaths": [],
+    "pass": true
+  },
+  "legacyExposure": {
+    "legacy3pxWouldPassCount": 0,
+    "inkWouldPassIfRoundedLikeOfficial": true,
+    "inkMassWouldPassIfRoundedLikeOfficial": true,
+    "inkRounded": 0.04,
+    "inkMassRounded": 0
+  },
+  "errors": [],
+  "inputs": {
+    "golden": "/home/ubuntu/audit-work/m57-golden-cmp/pkg/results/hud-topbar-row/chrome-golden.json",
+    "reference": "/home/ubuntu/audit-work/m57-golden-cmp/pkg/results/hud-topbar-row/chrome-reference.png",
+    "candidate": "/home/ubuntu/audit-work/m57-golden-cmp/pkg/results/hud-topbar-row/candidate-positive.png",
+    "boxes": "/home/ubuntu/audit-work/m57-golden-cmp/pkg/results/hud-topbar-row/candidate-positive-boxes.json",
+    "captureUrl": null,
+    "perturb": null,
+    "viewport": {
+      "width": 800,
+      "height": 600
+    }
+  }
+}

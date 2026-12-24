@@ -1,0 +1,1425 @@
+{
+  "schema": "audit-golden-compare/remote-selftest/v1",
+  "startedAt": "2026-12-24T13:28:33.497Z",
+  "platform": "linux x64 node=v22.14.0",
+  "serverUrl": "http://127.0.0.1:43375",
+  "cases": [
+    {
+      "id": "flex-button-zfill",
+      "label": "圆角渐变填充按钮 + ::before 伪元素 + 文本",
+      "viewport": {
+        "width": 800,
+        "height": 600
+      },
+      "nodeCount": 8,
+      "goldenLinesCount": 5,
+      "positive": {
+        "pass": true,
+        "reasons": [],
+        "metrics": {
+          "paint": 0,
+          "ratio": 0,
+          "blob": 0,
+          "largest": 0,
+          "diffPixels": 0,
+          "changed": 0,
+          "edgeMaskedCount": 11616,
+          "textMaskedCount": 5,
+          "ink": 0.03286753644852737,
+          "shiftWorst": 0.03286753644852737,
+          "shiftTotal": 0.1081954462816934,
+          "centroidWorst": 0,
+          "inkMass": 0,
+          "inkMassWorst": 0,
+          "inkMassWorstAt": "",
+          "inkMassSkippedWorst": 0,
+          "inkMassSkippedAt": "",
+          "maxBoxDeltaPx": 0,
+          "maxDeltaExact": 0,
+          "rects": 0,
+          "compared": 8,
+          "text": 0,
+          "onlyReference": 0,
+          "onlyAdapted": 0
+        },
+        "againstPersistedGoldenMetadata": {
+          "pass": false,
+          "reasons": [
+            "rects"
+          ],
+          "metrics": {
+            "paint": 0,
+            "ratio": 0,
+            "blob": 0,
+            "largest": 0,
+            "diffPixels": 0,
+            "changed": 0,
+            "edgeMaskedCount": 11703,
+            "textMaskedCount": 5,
+            "ink": 0.056244869396708315,
+            "shiftWorst": 0.056244869396708315,
+            "shiftTotal": 0.18272038231952004,
+            "centroidWorst": 0,
+            "inkMass": 0,
+            "inkMassWorst": 0,
+            "inkMassWorstAt": "",
+            "inkMassSkippedWorst": 0,
+            "inkMassSkippedAt": "",
+            "maxBoxDeltaPx": 7.97,
+            "maxDeltaExact": 7.96875,
+            "rects": 2,
+            "compared": 8,
+            "text": 0,
+            "onlyReference": 0,
+            "onlyAdapted": 0
+          }
+        }
+      },
+      "negatives": [
+        {
+          "officialConformanceRuntimeTableLike": {
+            "pass": false,
+            "reasons": [
+              "blob"
+            ],
+            "paint": 0,
+            "blob": 238,
+            "ink": 0,
+            "inkMass": 0.030229472449934347
+          },
+          "key": "neg1-translateY-1.2px",
+          "desc": "目标 .fbtn#nested 注入 CSS transform: translateY(1.2px)（视觉位移，盒 layout 不变）",
+          "pass": false,
+          "reasons": [
+            "blob",
+            "ink"
+          ],
+          "metrics": {
+            "paint": 0,
+            "ratio": 0,
+            "blob": 238,
+            "largest": 238,
+            "diffPixels": 0,
+            "changed": 0,
+            "edgeMaskedCount": 11616,
+            "textMaskedCount": 5,
+            "ink": 0.964432317284793,
+            "shiftWorst": 0.964432317284793,
+            "shiftTotal": 1.9727333749021445,
+            "centroidWorst": 3.2730719324921864,
+            "inkMass": 0.030229472449934347,
+            "inkMassWorst": 0.030229472449934347,
+            "inkMassWorstAt": " @body/div[1]/button[2]/span[2] ×1.030「反击」",
+            "inkMassSkippedWorst": 0,
+            "inkMassSkippedAt": "",
+            "maxBoxDeltaPx": 0,
+            "maxDeltaExact": 0,
+            "rects": 0,
+            "compared": 8,
+            "text": 0,
+            "onlyReference": 0,
+            "onlyAdapted": 0
+          },
+          "legacy3pxWouldPassCount": 0,
+          "legacy3pxWouldPassPaths": [],
+          "rejectedByAudit": true,
+          "caughtExpectedCheck": true,
+          "expectedReasonsAny": [
+            "paint",
+            "blob",
+            "ink",
+            "ink-mass"
+          ],
+          "requiredReason": null,
+          "onlyReferenceAfterHide": 0,
+          "onlyAdaptedAfterHide": 0,
+          "legacyConformanceModeReasons": [
+            "blob",
+            "ink"
+          ],
+          "artifacts": {
+            "png": "results/flex-button-zfill/neg1-translateY-1.2px.png",
+            "boxes": "results/flex-button-zfill/neg1-translateY-1.2px-boxes.json"
+          },
+          "legacy3pxBoxMismatches": 0
+        },
+        {
+          "officialConformanceRuntimeTableLike": {
+            "pass": false,
+            "reasons": [
+              "blob"
+            ],
+            "paint": 0.0002875,
+            "blob": 124,
+            "ink": 0,
+            "inkMass": 0.057937427578215295
+          },
+          "key": "neg2-translateX-4px",
+          "desc": "目标 .fbtn#nested 注入 CSS transform: translateX(4px)（视觉位移，盒 layout 不变）",
+          "pass": false,
+          "reasons": [
+            "blob",
+            "ink"
+          ],
+          "metrics": {
+            "paint": 0.00023333333333333333,
+            "ratio": 0.00023333333333333333,
+            "blob": 124,
+            "largest": 124,
+            "diffPixels": 112,
+            "changed": 112,
+            "edgeMaskedCount": 11616,
+            "textMaskedCount": 5,
+            "ink": 3.9966242218256616,
+            "shiftWorst": 3.9966242218256616,
+            "shiftTotal": 7.116827999247435,
+            "centroidWorst": 3.053574794229135,
+            "inkMass": 0.057937427578215295,
+            "inkMassWorst": 0.057937427578215295,
+            "inkMassWorstAt": " @body/div[1]/button[2]/span[1] ×0.942「★」",
+            "inkMassSkippedWorst": 0,
+            "inkMassSkippedAt": "",
+            "maxBoxDeltaPx": 0,
+            "maxDeltaExact": 0,
+            "rects": 0,
+            "compared": 8,
+            "text": 0,
+            "onlyReference": 0,
+            "onlyAdapted": 0
+          },
+          "legacy3pxWouldPassCount": 0,
+          "legacy3pxWouldPassPaths": [],
+          "rejectedByAudit": true,
+          "caughtExpectedCheck": true,
+          "expectedReasonsAny": [
+            "paint",
+            "blob",
+            "ink",
+            "rects"
+          ],
+          "requiredReason": null,
+          "onlyReferenceAfterHide": 0,
+          "onlyAdaptedAfterHide": 0,
+          "legacyConformanceModeReasons": [
+            "blob",
+            "ink"
+          ],
+          "artifacts": {
+            "png": "results/flex-button-zfill/neg2-translateX-4px.png",
+            "boxes": "results/flex-button-zfill/neg2-translateX-4px-boxes.json"
+          },
+          "legacy3pxBoxMismatches": 0
+        },
+        {
+          "officialConformanceRuntimeTableLike": {
+            "pass": false,
+            "reasons": [
+              "blob",
+              "rects"
+            ],
+            "paint": 0.0002666666666666667,
+            "blob": 124,
+            "ink": 0,
+            "inkMass": 0.02253750199671678
+          },
+          "key": "neg2b-layout-left-4px",
+          "desc": "目标 #panel 注入 position:relative; left:4px（布局盒偏移 4px）",
+          "pass": false,
+          "reasons": [
+            "blob",
+            "ink",
+            "rects"
+          ],
+          "metrics": {
+            "paint": 0.00023541666666666668,
+            "ratio": 0.00023541666666666668,
+            "blob": 124,
+            "largest": 124,
+            "diffPixels": 113,
+            "changed": 113,
+            "edgeMaskedCount": 11616,
+            "textMaskedCount": 5,
+            "ink": 4.00372771999046,
+            "shiftWorst": 4.00372771999046,
+            "shiftTotal": 4.135532401239884,
+            "centroidWorst": 1.2607961347820549,
+            "inkMass": 0.02253750199671678,
+            "inkMassWorst": 0.02253750199671678,
+            "inkMassWorstAt": " @body/div[1]/div[1] ×0.977「卡牌面板」",
+            "inkMassSkippedWorst": 0,
+            "inkMassSkippedAt": "",
+            "maxBoxDeltaPx": 4,
+            "maxDeltaExact": 4,
+            "rects": 1,
+            "compared": 8,
+            "text": 0,
+            "onlyReference": 0,
+            "onlyAdapted": 0
+          },
+          "legacy3pxWouldPassCount": 0,
+          "legacy3pxWouldPassPaths": [],
+          "rejectedByAudit": true,
+          "caughtExpectedCheck": true,
+          "expectedReasonsAny": [
+            "rects"
+          ],
+          "requiredReason": "rects",
+          "onlyReferenceAfterHide": 0,
+          "onlyAdaptedAfterHide": 0,
+          "legacyConformanceModeReasons": [
+            "blob",
+            "ink",
+            "rects"
+          ],
+          "artifacts": {
+            "png": "results/flex-button-zfill/neg2b-layout-left-4px.png",
+            "boxes": "results/flex-button-zfill/neg2b-layout-left-4px-boxes.json"
+          },
+          "legacy3pxBoxMismatches": 1
+        },
+        {
+          "officialConformanceRuntimeTableLike": {
+            "pass": false,
+            "reasons": [
+              "paint",
+              "blob",
+              "ink-mass",
+              "rects",
+              "text"
+            ],
+            "paint": 0.044122916666666664,
+            "blob": 11773,
+            "ink": 0,
+            "inkMass": 1
+          },
+          "key": "neg3a-hide-child",
+          "desc": "隐藏子元素 .card#panel（display:none；DOM 节点仍在但几何归零）",
+          "pass": false,
+          "reasons": [
+            "paint",
+            "blob",
+            "ink",
+            "ink-mass",
+            "rects",
+            "text"
+          ],
+          "metrics": {
+            "paint": 0.042514583333333335,
+            "ratio": 0.042514583333333335,
+            "blob": 11397,
+            "largest": 11397,
+            "diffPixels": 20407,
+            "changed": 20407,
+            "edgeMaskedCount": 11616,
+            "textMaskedCount": 5,
+            "ink": 4,
+            "shiftWorst": 4,
+            "shiftTotal": 12.701682962123432,
+            "centroidWorst": 2.3367205535502364,
+            "inkMass": 1,
+            "inkMassWorst": 1,
+            "inkMassWorstAt": " @body/div[1]/button[3] ×0.000「普通按钮」",
+            "inkMassSkippedWorst": 0,
+            "inkMassSkippedAt": "",
+            "maxBoxDeltaPx": 260,
+            "maxDeltaExact": 260,
+            "rects": 4,
+            "compared": 8,
+            "text": 1,
+            "onlyReference": 0,
+            "onlyAdapted": 0
+          },
+          "legacy3pxWouldPassCount": 0,
+          "legacy3pxWouldPassPaths": [],
+          "rejectedByAudit": true,
+          "caughtExpectedCheck": true,
+          "expectedReasonsAny": [
+            "paint",
+            "blob",
+            "ink",
+            "ink-mass",
+            "rects"
+          ],
+          "requiredReason": null,
+          "onlyReferenceAfterHide": 0,
+          "onlyAdaptedAfterHide": 0,
+          "legacyConformanceModeReasons": [
+            "paint",
+            "blob",
+            "ink",
+            "ink-mass",
+            "rects",
+            "text"
+          ],
+          "artifacts": {
+            "png": "results/flex-button-zfill/neg3a-hide-child.png",
+            "boxes": "results/flex-button-zfill/neg3a-hide-child-boxes.json"
+          },
+          "legacy3pxBoxMismatches": 4
+        },
+        {
+          "officialConformanceRuntimeTableLike": {
+            "pass": false,
+            "reasons": [
+              "paint",
+              "blob",
+              "ink-mass",
+              "rects",
+              "structure"
+            ],
+            "paint": 0.044122916666666664,
+            "blob": 11773,
+            "ink": 0,
+            "inkMass": 1
+          },
+          "key": "neg3b-remove-child",
+          "desc": "从 DOM 删除子元素 .card#panel（IR 漏画节点 → structure / onlyReference 非零）",
+          "pass": false,
+          "reasons": [
+            "paint",
+            "blob",
+            "ink",
+            "ink-mass",
+            "rects",
+            "structure"
+          ],
+          "metrics": {
+            "paint": 0.042514583333333335,
+            "ratio": 0.042514583333333335,
+            "blob": 11397,
+            "largest": 11397,
+            "diffPixels": 20407,
+            "changed": 20407,
+            "edgeMaskedCount": 11616,
+            "textMaskedCount": 5,
+            "ink": 4,
+            "shiftWorst": 4,
+            "shiftTotal": 12.701682962123432,
+            "centroidWorst": 2.3367205535502364,
+            "inkMass": 1,
+            "inkMassWorst": 1,
+            "inkMassWorstAt": " @body/div[1]/button[3] ×0.000「普通按钮」",
+            "inkMassSkippedWorst": 0,
+            "inkMassSkippedAt": "",
+            "maxBoxDeltaPx": 68,
+            "maxDeltaExact": 68,
+            "rects": 3,
+            "compared": 7,
+            "text": 0,
+            "onlyReference": 1,
+            "onlyAdapted": 0
+          },
+          "legacy3pxWouldPassCount": 0,
+          "legacy3pxWouldPassPaths": [],
+          "rejectedByAudit": true,
+          "caughtExpectedCheck": true,
+          "expectedReasonsAny": [
+            "structure"
+          ],
+          "requiredReason": "structure",
+          "onlyReferenceAfterHide": 1,
+          "onlyAdaptedAfterHide": 0,
+          "legacyConformanceModeReasons": [
+            "paint",
+            "blob",
+            "ink",
+            "ink-mass",
+            "rects",
+            "structure"
+          ],
+          "artifacts": {
+            "png": "results/flex-button-zfill/neg3b-remove-child.png",
+            "boxes": "results/flex-button-zfill/neg3b-remove-child-boxes.json"
+          },
+          "legacy3pxBoxMismatches": 3
+        }
+      ],
+      "allNegativesRejected": true,
+      "allNegativesCaughtExpected": true,
+      "artifacts": {
+        "referencePng": "results/flex-button-zfill/chrome-reference.png",
+        "positivePng": "results/flex-button-zfill/candidate-positive.png",
+        "referenceSha256": "0e9d699727d77875faaa41826fbb253084b5d9e3c3b77e6051d0a0ecbcd53d5d",
+        "positiveSha256": "0e9d699727d77875faaa41826fbb253084b5d9e3c3b77e6051d0a0ecbcd53d5d"
+      }
+    },
+    {
+      "id": "hud-topbar-row",
+      "label": "HUD 顶栏（圆角边框渐变卡片 + 中文/数字文本 + 图标按钮）",
+      "viewport": {
+        "width": 800,
+        "height": 600
+      },
+      "nodeCount": 21,
+      "goldenLinesCount": 11,
+      "positive": {
+        "pass": true,
+        "reasons": [],
+        "metrics": {
+          "paint": 0,
+          "ratio": 0,
+          "blob": 0,
+          "largest": 0,
+          "diffPixels": 0,
+          "changed": 0,
+          "edgeMaskedCount": 8484,
+          "textMaskedCount": 11,
+          "ink": 0.04262574180367737,
+          "shiftWorst": 0.04262574180367737,
+          "shiftTotal": 0.10371195186241018,
+          "centroidWorst": 0,
+          "inkMass": 0,
+          "inkMassWorst": 0,
+          "inkMassWorstAt": "",
+          "inkMassSkippedWorst": 0,
+          "inkMassSkippedAt": "",
+          "maxBoxDeltaPx": 0,
+          "maxDeltaExact": 0,
+          "rects": 0,
+          "compared": 21,
+          "text": 0,
+          "onlyReference": 0,
+          "onlyAdapted": 0
+        },
+        "againstPersistedGoldenMetadata": {
+          "pass": false,
+          "reasons": [
+            "rects"
+          ],
+          "metrics": {
+            "paint": 0,
+            "ratio": 0,
+            "blob": 0,
+            "largest": 0,
+            "diffPixels": 0,
+            "changed": 0,
+            "edgeMaskedCount": 8616,
+            "textMaskedCount": 11,
+            "ink": 0.02179744522199264,
+            "shiftWorst": 0.02179744522199264,
+            "shiftTotal": 0.05275309625450318,
+            "centroidWorst": 0,
+            "inkMass": 0,
+            "inkMassWorst": 0,
+            "inkMassWorstAt": "",
+            "inkMassSkippedWorst": 0,
+            "inkMassSkippedAt": "",
+            "maxBoxDeltaPx": 3,
+            "maxDeltaExact": 3,
+            "rects": 1,
+            "compared": 21,
+            "text": 0,
+            "onlyReference": 0,
+            "onlyAdapted": 0
+          }
+        }
+      },
+      "negatives": [
+        {
+          "officialConformanceRuntimeTableLike": {
+            "pass": true,
+            "reasons": [],
+            "paint": 0,
+            "blob": 0,
+            "ink": 0,
+            "inkMass": 0.00355077677405391
+          },
+          "key": "neg1-translateY-1.2px",
+          "desc": "目标 .stat-main 注入 CSS transform: translateY(1.2px)（视觉位移，盒 layout 不变）",
+          "pass": false,
+          "reasons": [
+            "ink"
+          ],
+          "metrics": {
+            "paint": 0,
+            "ratio": 0,
+            "blob": 0,
+            "largest": 0,
+            "diffPixels": 0,
+            "changed": 0,
+            "edgeMaskedCount": 8484,
+            "textMaskedCount": 11,
+            "ink": 1.0536340912368407,
+            "shiftWorst": 1.0536340912368407,
+            "shiftTotal": 2.9042748492151933,
+            "centroidWorst": 0.9980446561027208,
+            "inkMass": 0.00355077677405391,
+            "inkMassWorst": 0.00355077677405391,
+            "inkMassWorstAt": " @body/div[1]/div[1]/div[1]/strong[1] ×1.004「0」",
+            "inkMassSkippedWorst": 0,
+            "inkMassSkippedAt": "",
+            "maxBoxDeltaPx": 0,
+            "maxDeltaExact": 0,
+            "rects": 0,
+            "compared": 21,
+            "text": 0,
+            "onlyReference": 0,
+            "onlyAdapted": 0
+          },
+          "legacy3pxWouldPassCount": 0,
+          "legacy3pxWouldPassPaths": [],
+          "rejectedByAudit": true,
+          "caughtExpectedCheck": true,
+          "expectedReasonsAny": [
+            "paint",
+            "blob",
+            "ink",
+            "ink-mass"
+          ],
+          "requiredReason": null,
+          "onlyReferenceAfterHide": 0,
+          "onlyAdaptedAfterHide": 0,
+          "legacyConformanceModeReasons": [
+            "ink"
+          ],
+          "artifacts": {
+            "png": "results/hud-topbar-row/neg1-translateY-1.2px.png",
+            "boxes": "results/hud-topbar-row/neg1-translateY-1.2px-boxes.json"
+          },
+          "legacy3pxBoxMismatches": 0
+        },
+        {
+          "officialConformanceRuntimeTableLike": {
+            "pass": false,
+            "reasons": [
+              "blob",
+              "ink-mass"
+            ],
+            "paint": 0.0004875,
+            "blob": 72,
+            "ink": 0,
+            "inkMass": 0.16584878226099597
+          },
+          "key": "neg2-translateX-4px",
+          "desc": "目标 .stat-main 注入 CSS transform: translateX(4px)（视觉位移，盒 layout 不变）",
+          "pass": false,
+          "reasons": [
+            "blob",
+            "ink",
+            "ink-mass"
+          ],
+          "metrics": {
+            "paint": 0.00028333333333333335,
+            "ratio": 0.00028333333333333335,
+            "blob": 72,
+            "largest": 72,
+            "diffPixels": 136,
+            "changed": 136,
+            "edgeMaskedCount": 8484,
+            "textMaskedCount": 11,
+            "ink": 4.007692839847803,
+            "shiftWorst": 4.007692839847803,
+            "shiftTotal": 11.94869010224523,
+            "centroidWorst": 2.4288981534855054,
+            "inkMass": 0.16584878226099597,
+            "inkMassWorst": 0.16584878226099597,
+            "inkMassWorstAt": " @body/div[1]/div[1]/div[1]/small[1] ×0.834「0 m」",
+            "inkMassSkippedWorst": 0,
+            "inkMassSkippedAt": "",
+            "maxBoxDeltaPx": 0,
+            "maxDeltaExact": 0,
+            "rects": 0,
+            "compared": 21,
+            "text": 0,
+            "onlyReference": 0,
+            "onlyAdapted": 0
+          },
+          "legacy3pxWouldPassCount": 0,
+          "legacy3pxWouldPassPaths": [],
+          "rejectedByAudit": true,
+          "caughtExpectedCheck": true,
+          "expectedReasonsAny": [
+            "paint",
+            "blob",
+            "ink",
+            "rects"
+          ],
+          "requiredReason": null,
+          "onlyReferenceAfterHide": 0,
+          "onlyAdaptedAfterHide": 0,
+          "legacyConformanceModeReasons": [
+            "blob",
+            "ink",
+            "ink-mass"
+          ],
+          "artifacts": {
+            "png": "results/hud-topbar-row/neg2-translateX-4px.png",
+            "boxes": "results/hud-topbar-row/neg2-translateX-4px-boxes.json"
+          },
+          "legacy3pxBoxMismatches": 0
+        },
+        {
+          "officialConformanceRuntimeTableLike": {
+            "pass": false,
+            "reasons": [
+              "blob",
+              "ink-mass",
+              "rects"
+            ],
+            "paint": 0.0004875,
+            "blob": 72,
+            "ink": 0,
+            "inkMass": 0.16584878226099597
+          },
+          "key": "neg2b-layout-left-4px",
+          "desc": "目标 .stat-main 注入 position:relative; left:4px（布局盒偏移 4px）",
+          "pass": false,
+          "reasons": [
+            "blob",
+            "ink",
+            "ink-mass",
+            "rects"
+          ],
+          "metrics": {
+            "paint": 0.00028333333333333335,
+            "ratio": 0.00028333333333333335,
+            "blob": 72,
+            "largest": 72,
+            "diffPixels": 136,
+            "changed": 136,
+            "edgeMaskedCount": 8484,
+            "textMaskedCount": 11,
+            "ink": 4.007692839847803,
+            "shiftWorst": 4.007692839847803,
+            "shiftTotal": 11.94869010224523,
+            "centroidWorst": 2.4288981534855054,
+            "inkMass": 0.16584878226099597,
+            "inkMassWorst": 0.16584878226099597,
+            "inkMassWorstAt": " @body/div[1]/div[1]/div[1]/small[1] ×0.834「0 m」",
+            "inkMassSkippedWorst": 0,
+            "inkMassSkippedAt": "",
+            "maxBoxDeltaPx": 4,
+            "maxDeltaExact": 4,
+            "rects": 4,
+            "compared": 21,
+            "text": 0,
+            "onlyReference": 0,
+            "onlyAdapted": 0
+          },
+          "legacy3pxWouldPassCount": 0,
+          "legacy3pxWouldPassPaths": [],
+          "rejectedByAudit": true,
+          "caughtExpectedCheck": true,
+          "expectedReasonsAny": [
+            "rects"
+          ],
+          "requiredReason": "rects",
+          "onlyReferenceAfterHide": 0,
+          "onlyAdaptedAfterHide": 0,
+          "legacyConformanceModeReasons": [
+            "blob",
+            "ink",
+            "ink-mass",
+            "rects"
+          ],
+          "artifacts": {
+            "png": "results/hud-topbar-row/neg2b-layout-left-4px.png",
+            "boxes": "results/hud-topbar-row/neg2b-layout-left-4px-boxes.json"
+          },
+          "legacy3pxBoxMismatches": 4
+        },
+        {
+          "officialConformanceRuntimeTableLike": {
+            "pass": false,
+            "reasons": [
+              "ink-mass",
+              "rects",
+              "text"
+            ],
+            "paint": 0.000016666666666666667,
+            "blob": 2,
+            "ink": 0,
+            "inkMass": 0.939823142905834
+          },
+          "key": "neg3a-hide-child",
+          "desc": "隐藏子元素 #coins（display:none；DOM 节点仍在但几何归零）",
+          "pass": false,
+          "reasons": [
+            "ink",
+            "ink-mass",
+            "rects",
+            "text"
+          ],
+          "metrics": {
+            "paint": 0,
+            "ratio": 0,
+            "blob": 0,
+            "largest": 0,
+            "diffPixels": 0,
+            "changed": 0,
+            "edgeMaskedCount": 8484,
+            "textMaskedCount": 11,
+            "ink": 4,
+            "shiftWorst": 4,
+            "shiftTotal": 5.484098990549455,
+            "centroidWorst": 0,
+            "inkMass": 0.939823142905834,
+            "inkMassWorst": 0.939823142905834,
+            "inkMassWorstAt": " @body/div[1]/div[1]/div[2]/strong[1] ×0.060「0」",
+            "inkMassSkippedWorst": 0,
+            "inkMassSkippedAt": "",
+            "maxBoxDeltaPx": 194,
+            "maxDeltaExact": 194,
+            "rects": 1,
+            "compared": 21,
+            "text": 1,
+            "onlyReference": 0,
+            "onlyAdapted": 0
+          },
+          "legacy3pxWouldPassCount": 0,
+          "legacy3pxWouldPassPaths": [],
+          "rejectedByAudit": true,
+          "caughtExpectedCheck": true,
+          "expectedReasonsAny": [
+            "paint",
+            "blob",
+            "ink",
+            "ink-mass",
+            "rects"
+          ],
+          "requiredReason": null,
+          "onlyReferenceAfterHide": 0,
+          "onlyAdaptedAfterHide": 0,
+          "legacyConformanceModeReasons": [
+            "ink-mass",
+            "rects",
+            "text"
+          ],
+          "artifacts": {
+            "png": "results/hud-topbar-row/neg3a-hide-child.png",
+            "boxes": "results/hud-topbar-row/neg3a-hide-child-boxes.json"
+          },
+          "legacy3pxBoxMismatches": 1
+        },
+        {
+          "officialConformanceRuntimeTableLike": {
+            "pass": false,
+            "reasons": [
+              "ink-mass",
+              "structure"
+            ],
+            "paint": 0.000016666666666666667,
+            "blob": 2,
+            "ink": 0,
+            "inkMass": 0.939823142905834
+          },
+          "key": "neg3b-remove-child",
+          "desc": "从 DOM 删除子元素 #coins（IR 漏画节点 → structure / onlyReference 非零）",
+          "pass": false,
+          "reasons": [
+            "ink",
+            "ink-mass",
+            "structure"
+          ],
+          "metrics": {
+            "paint": 0,
+            "ratio": 0,
+            "blob": 0,
+            "largest": 0,
+            "diffPixels": 0,
+            "changed": 0,
+            "edgeMaskedCount": 8484,
+            "textMaskedCount": 11,
+            "ink": 4,
+            "shiftWorst": 4,
+            "shiftTotal": 5.484098990549455,
+            "centroidWorst": 0,
+            "inkMass": 0.939823142905834,
+            "inkMassWorst": 0.939823142905834,
+            "inkMassWorstAt": " @body/div[1]/div[1]/div[2]/strong[1] ×0.060「0」",
+            "inkMassSkippedWorst": 0,
+            "inkMassSkippedAt": "",
+            "maxBoxDeltaPx": 0,
+            "maxDeltaExact": 0,
+            "rects": 0,
+            "compared": 20,
+            "text": 0,
+            "onlyReference": 1,
+            "onlyAdapted": 0
+          },
+          "legacy3pxWouldPassCount": 0,
+          "legacy3pxWouldPassPaths": [],
+          "rejectedByAudit": true,
+          "caughtExpectedCheck": true,
+          "expectedReasonsAny": [
+            "structure"
+          ],
+          "requiredReason": "structure",
+          "onlyReferenceAfterHide": 1,
+          "onlyAdaptedAfterHide": 0,
+          "legacyConformanceModeReasons": [
+            "ink-mass",
+            "structure"
+          ],
+          "artifacts": {
+            "png": "results/hud-topbar-row/neg3b-remove-child.png",
+            "boxes": "results/hud-topbar-row/neg3b-remove-child-boxes.json"
+          },
+          "legacy3pxBoxMismatches": 0
+        }
+      ],
+      "allNegativesRejected": true,
+      "allNegativesCaughtExpected": true,
+      "artifacts": {
+        "referencePng": "results/hud-topbar-row/chrome-reference.png",
+        "positivePng": "results/hud-topbar-row/candidate-positive.png",
+        "referenceSha256": "cd23c5db59fd29162c83c6fa449992992b42ef82748f8a03911516b7e6551544",
+        "positiveSha256": "cd23c5db59fd29162c83c6fa449992992b42ef82748f8a03911516b7e6551544"
+      }
+    },
+    {
+      "id": "ui-controls",
+      "label": "UI 控件集（圆角按钮/开关/标签页/进度条/复选框/徽标 + 文本）",
+      "viewport": {
+        "width": 800,
+        "height": 600
+      },
+      "nodeCount": 29,
+      "goldenLinesCount": 16,
+      "positive": {
+        "pass": true,
+        "reasons": [],
+        "metrics": {
+          "paint": 0,
+          "ratio": 0,
+          "blob": 0,
+          "largest": 0,
+          "diffPixels": 0,
+          "changed": 0,
+          "edgeMaskedCount": 5544,
+          "textMaskedCount": 16,
+          "ink": 0.05303128808198348,
+          "shiftWorst": 0.05303128808198348,
+          "shiftTotal": 0.2281772673588921,
+          "centroidWorst": 0,
+          "inkMass": 0,
+          "inkMassWorst": 0,
+          "inkMassWorstAt": "",
+          "inkMassSkippedWorst": 0,
+          "inkMassSkippedAt": "",
+          "maxBoxDeltaPx": 0,
+          "maxDeltaExact": 0,
+          "rects": 0,
+          "compared": 29,
+          "text": 0,
+          "onlyReference": 0,
+          "onlyAdapted": 0
+        },
+        "againstPersistedGoldenMetadata": {
+          "pass": false,
+          "reasons": [
+            "rects"
+          ],
+          "metrics": {
+            "paint": 0,
+            "ratio": 0,
+            "blob": 0,
+            "largest": 0,
+            "diffPixels": 0,
+            "changed": 0,
+            "edgeMaskedCount": 5908,
+            "textMaskedCount": 16,
+            "ink": 0.07367972742759793,
+            "shiftWorst": 0.07367972742759793,
+            "shiftTotal": 0.6131794872938992,
+            "centroidWorst": 0,
+            "inkMass": 0,
+            "inkMassWorst": 0,
+            "inkMassWorstAt": "",
+            "inkMassSkippedWorst": 0,
+            "inkMassSkippedAt": "",
+            "maxBoxDeltaPx": 18,
+            "maxDeltaExact": 18,
+            "rects": 4,
+            "compared": 29,
+            "text": 0,
+            "onlyReference": 0,
+            "onlyAdapted": 0
+          }
+        }
+      },
+      "negatives": [
+        {
+          "officialConformanceRuntimeTableLike": {
+            "pass": false,
+            "reasons": [
+              "blob"
+            ],
+            "paint": 0,
+            "blob": 64,
+            "ink": 0,
+            "inkMass": 0
+          },
+          "key": "neg1-translateY-1.2px",
+          "desc": "目标 .btn.primary 注入 CSS transform: translateY(1.2px)（视觉位移，盒 layout 不变）",
+          "pass": false,
+          "reasons": [
+            "blob",
+            "ink"
+          ],
+          "metrics": {
+            "paint": 0,
+            "ratio": 0,
+            "blob": 64,
+            "largest": 64,
+            "diffPixels": 0,
+            "changed": 0,
+            "edgeMaskedCount": 5544,
+            "textMaskedCount": 16,
+            "ink": 0.9889892160162181,
+            "shiftWorst": 0.9889892160162181,
+            "shiftTotal": 1.2160347619676548,
+            "centroidWorst": 0.9601824221452695,
+            "inkMass": 0,
+            "inkMassWorst": 0,
+            "inkMassWorstAt": "",
+            "inkMassSkippedWorst": 0,
+            "inkMassSkippedAt": "",
+            "maxBoxDeltaPx": 0,
+            "maxDeltaExact": 0,
+            "rects": 0,
+            "compared": 29,
+            "text": 0,
+            "onlyReference": 0,
+            "onlyAdapted": 0
+          },
+          "legacy3pxWouldPassCount": 0,
+          "legacy3pxWouldPassPaths": [],
+          "rejectedByAudit": true,
+          "caughtExpectedCheck": true,
+          "expectedReasonsAny": [
+            "paint",
+            "blob",
+            "ink",
+            "ink-mass"
+          ],
+          "requiredReason": null,
+          "onlyReferenceAfterHide": 0,
+          "onlyAdaptedAfterHide": 0,
+          "legacyConformanceModeReasons": [
+            "blob",
+            "ink"
+          ],
+          "artifacts": {
+            "png": "results/ui-controls/neg1-translateY-1.2px.png",
+            "boxes": "results/ui-controls/neg1-translateY-1.2px-boxes.json"
+          },
+          "legacy3pxBoxMismatches": 0
+        },
+        {
+          "officialConformanceRuntimeTableLike": {
+            "pass": false,
+            "reasons": [
+              "blob"
+            ],
+            "paint": 0.00033125,
+            "blob": 100,
+            "ink": 0,
+            "inkMass": 0.061304110846553184
+          },
+          "key": "neg2-translateX-4px",
+          "desc": "目标 .btn.primary 注入 CSS transform: translateX(4px)（视觉位移，盒 layout 不变）",
+          "pass": false,
+          "reasons": [
+            "blob",
+            "ink"
+          ],
+          "metrics": {
+            "paint": 0.0003125,
+            "ratio": 0.0003125,
+            "blob": 100,
+            "largest": 100,
+            "diffPixels": 150,
+            "changed": 150,
+            "edgeMaskedCount": 5544,
+            "textMaskedCount": 16,
+            "ink": 3.9884244610120945,
+            "shiftWorst": 3.9884244610120945,
+            "shiftTotal": 4.215640643861046,
+            "centroidWorst": 1.8569943472711614,
+            "inkMass": 0.061304110846553184,
+            "inkMassWorst": 0.061304110846553184,
+            "inkMassWorstAt": " @body/div[1]/div[1]/button[1] ×0.939「开始游戏」",
+            "inkMassSkippedWorst": 0,
+            "inkMassSkippedAt": "",
+            "maxBoxDeltaPx": 0,
+            "maxDeltaExact": 0,
+            "rects": 0,
+            "compared": 29,
+            "text": 0,
+            "onlyReference": 0,
+            "onlyAdapted": 0
+          },
+          "legacy3pxWouldPassCount": 0,
+          "legacy3pxWouldPassPaths": [],
+          "rejectedByAudit": true,
+          "caughtExpectedCheck": true,
+          "expectedReasonsAny": [
+            "paint",
+            "blob",
+            "ink",
+            "rects"
+          ],
+          "requiredReason": null,
+          "onlyReferenceAfterHide": 0,
+          "onlyAdaptedAfterHide": 0,
+          "legacyConformanceModeReasons": [
+            "blob",
+            "ink"
+          ],
+          "artifacts": {
+            "png": "results/ui-controls/neg2-translateX-4px.png",
+            "boxes": "results/ui-controls/neg2-translateX-4px-boxes.json"
+          },
+          "legacy3pxBoxMismatches": 0
+        },
+        {
+          "officialConformanceRuntimeTableLike": {
+            "pass": false,
+            "reasons": [
+              "blob",
+              "rects"
+            ],
+            "paint": 0.00033125,
+            "blob": 100,
+            "ink": 0,
+            "inkMass": 0.061304110846553184
+          },
+          "key": "neg2b-layout-left-4px",
+          "desc": "目标 .btn.primary 注入 position:relative; left:4px（布局盒偏移 4px）",
+          "pass": false,
+          "reasons": [
+            "blob",
+            "ink",
+            "rects"
+          ],
+          "metrics": {
+            "paint": 0.0003125,
+            "ratio": 0.0003125,
+            "blob": 100,
+            "largest": 100,
+            "diffPixels": 150,
+            "changed": 150,
+            "edgeMaskedCount": 5544,
+            "textMaskedCount": 16,
+            "ink": 3.9884244610120945,
+            "shiftWorst": 3.9884244610120945,
+            "shiftTotal": 4.215640643861046,
+            "centroidWorst": 1.8569943472711614,
+            "inkMass": 0.061304110846553184,
+            "inkMassWorst": 0.061304110846553184,
+            "inkMassWorstAt": " @body/div[1]/div[1]/button[1] ×0.939「开始游戏」",
+            "inkMassSkippedWorst": 0,
+            "inkMassSkippedAt": "",
+            "maxBoxDeltaPx": 4,
+            "maxDeltaExact": 4,
+            "rects": 1,
+            "compared": 29,
+            "text": 0,
+            "onlyReference": 0,
+            "onlyAdapted": 0
+          },
+          "legacy3pxWouldPassCount": 0,
+          "legacy3pxWouldPassPaths": [],
+          "rejectedByAudit": true,
+          "caughtExpectedCheck": true,
+          "expectedReasonsAny": [
+            "rects"
+          ],
+          "requiredReason": "rects",
+          "onlyReferenceAfterHide": 0,
+          "onlyAdaptedAfterHide": 0,
+          "legacyConformanceModeReasons": [
+            "blob",
+            "ink",
+            "rects"
+          ],
+          "artifacts": {
+            "png": "results/ui-controls/neg2b-layout-left-4px.png",
+            "boxes": "results/ui-controls/neg2b-layout-left-4px-boxes.json"
+          },
+          "legacy3pxBoxMismatches": 1
+        },
+        {
+          "officialConformanceRuntimeTableLike": {
+            "pass": false,
+            "reasons": [
+              "blob",
+              "ink-mass",
+              "rects",
+              "text"
+            ],
+            "paint": 0.00048541666666666666,
+            "blob": 201,
+            "ink": 0,
+            "inkMass": 1
+          },
+          "key": "neg3a-hide-child",
+          "desc": "隐藏子元素 .badge（display:none；DOM 节点仍在但几何归零）",
+          "pass": false,
+          "reasons": [
+            "blob",
+            "ink",
+            "ink-mass",
+            "rects",
+            "text"
+          ],
+          "metrics": {
+            "paint": 0.00025416666666666665,
+            "ratio": 0.00025416666666666665,
+            "blob": 45,
+            "largest": 45,
+            "diffPixels": 122,
+            "changed": 122,
+            "edgeMaskedCount": 5544,
+            "textMaskedCount": 16,
+            "ink": 4,
+            "shiftWorst": 4,
+            "shiftTotal": 25.708048283033747,
+            "centroidWorst": 0.7401298743382085,
+            "inkMass": 1,
+            "inkMassWorst": 1,
+            "inkMassWorstAt": " @body/div[1]/div[5] ×0.000「7」",
+            "inkMassSkippedWorst": 0,
+            "inkMassSkippedAt": "",
+            "maxBoxDeltaPx": 220,
+            "maxDeltaExact": 220,
+            "rects": 12,
+            "compared": 29,
+            "text": 1,
+            "onlyReference": 0,
+            "onlyAdapted": 0
+          },
+          "legacy3pxWouldPassCount": 0,
+          "legacy3pxWouldPassPaths": [],
+          "rejectedByAudit": true,
+          "caughtExpectedCheck": true,
+          "expectedReasonsAny": [
+            "paint",
+            "blob",
+            "ink",
+            "ink-mass",
+            "rects"
+          ],
+          "requiredReason": null,
+          "onlyReferenceAfterHide": 0,
+          "onlyAdaptedAfterHide": 0,
+          "legacyConformanceModeReasons": [
+            "blob",
+            "ink",
+            "ink-mass",
+            "rects",
+            "text"
+          ],
+          "artifacts": {
+            "png": "results/ui-controls/neg3a-hide-child.png",
+            "boxes": "results/ui-controls/neg3a-hide-child-boxes.json"
+          },
+          "legacy3pxBoxMismatches": 12
+        },
+        {
+          "officialConformanceRuntimeTableLike": {
+            "pass": false,
+            "reasons": [
+              "blob",
+              "ink-mass",
+              "rects",
+              "structure"
+            ],
+            "paint": 0.00048541666666666666,
+            "blob": 201,
+            "ink": 0,
+            "inkMass": 1
+          },
+          "key": "neg3b-remove-child",
+          "desc": "从 DOM 删除子元素 .badge（IR 漏画节点 → structure / onlyReference 非零）",
+          "pass": false,
+          "reasons": [
+            "blob",
+            "ink",
+            "ink-mass",
+            "rects",
+            "structure"
+          ],
+          "metrics": {
+            "paint": 0.00025416666666666665,
+            "ratio": 0.00025416666666666665,
+            "blob": 45,
+            "largest": 45,
+            "diffPixels": 122,
+            "changed": 122,
+            "edgeMaskedCount": 5544,
+            "textMaskedCount": 16,
+            "ink": 4,
+            "shiftWorst": 4,
+            "shiftTotal": 25.708048283033747,
+            "centroidWorst": 0.7401298743382085,
+            "inkMass": 1,
+            "inkMassWorst": 1,
+            "inkMassWorstAt": " @body/div[1]/div[5] ×0.000「7」",
+            "inkMassSkippedWorst": 0,
+            "inkMassSkippedAt": "",
+            "maxBoxDeltaPx": 32,
+            "maxDeltaExact": 32,
+            "rects": 11,
+            "compared": 28,
+            "text": 0,
+            "onlyReference": 1,
+            "onlyAdapted": 0
+          },
+          "legacy3pxWouldPassCount": 0,
+          "legacy3pxWouldPassPaths": [],
+          "rejectedByAudit": true,
+          "caughtExpectedCheck": true,
+          "expectedReasonsAny": [
+            "structure"
+          ],
+          "requiredReason": "structure",
+          "onlyReferenceAfterHide": 1,
+          "onlyAdaptedAfterHide": 0,
+          "legacyConformanceModeReasons": [
+            "blob",
+            "ink",
+            "ink-mass",
+            "rects",
+            "structure"
+          ],
+          "artifacts": {
+            "png": "results/ui-controls/neg3b-remove-child.png",
+            "boxes": "results/ui-controls/neg3b-remove-child-boxes.json"
+          },
+          "legacy3pxBoxMismatches": 11
+        }
+      ],
+      "allNegativesRejected": true,
+      "allNegativesCaughtExpected": true,
+      "artifacts": {
+        "referencePng": "results/ui-controls/chrome-reference.png",
+        "positivePng": "results/ui-controls/candidate-positive.png",
+        "referenceSha256": "437070ed63db1ee82c68156d09b1133de160fa432b776e07589c5befaa6dbbea",
+        "positiveSha256": "437070ed63db1ee82c68156d09b1133de160fa432b776e07589c5befaa6dbbea"
+      }
+    }
+  ],
+  "cliChecks": [
+    {
+      "id": "flex-button-zfill",
+      "tag": "positive",
+      "exitCode": 0,
+      "stdout": "PASS paint=0.00000 (≤0.005) blob=0 (≤16) ink=0.033 (≤0.5) inkMass=0.0000 (≤0.15) maxBoxDelta=0 (≤0.5) rects=0 text=0 onlyRef=0 onlyAdapted=0\n[golden-compare] 报告已写入 /home/ubuntu/audit-work/m57-golden-cmp/pkg/results/flex-button-zfill/cli-positive-report.json",
+      "reportFile": "results/flex-button-zfill/cli-positive-report.json"
+    },
+    {
+      "id": "flex-button-zfill",
+      "tag": "neg1-translateY-1.2px",
+      "exitCode": 1,
+      "stdout": "FAIL paint=0.00000 (≤0.005) blob=238 (≤16) ink=0.964 (≤0.5) inkMass=0.0302 (≤0.15) maxBoxDelta=0 (≤0.5) rects=0 text=0 onlyRef=0 onlyAdapted=0 reasons=blob+ink\n[golden-compare] 报告已写入 /home/ubuntu/audit-work/m57-golden-cmp/pkg/results/flex-button-zfill/cli-neg1-translateY-1.2px-report.json",
+      "reportFile": "results/flex-button-zfill/cli-neg1-translateY-1.2px-report.json"
+    },
+    {
+      "id": "hud-topbar-row",
+      "tag": "positive",
+      "exitCode": 0,
+      "stdout": "PASS paint=0.00000 (≤0.005) blob=0 (≤16) ink=0.043 (≤0.5) inkMass=0.0000 (≤0.15) maxBoxDelta=0 (≤0.5) rects=0 text=0 onlyRef=0 onlyAdapted=0\n[golden-compare] 报告已写入 /home/ubuntu/audit-work/m57-golden-cmp/pkg/results/hud-topbar-row/cli-positive-report.json",
+      "reportFile": "results/hud-topbar-row/cli-positive-report.json"
+    },
+    {
+      "id": "hud-topbar-row",
+      "tag": "neg1-translateY-1.2px",
+      "exitCode": 1,
+      "stdout": "FAIL paint=0.00000 (≤0.005) blob=0 (≤16) ink=1.054 (≤0.5) inkMass=0.0036 (≤0.15) maxBoxDelta=0 (≤0.5) rects=0 text=0 onlyRef=0 onlyAdapted=0 reasons=ink\n[golden-compare] 报告已写入 /home/ubuntu/audit-work/m57-golden-cmp/pkg/results/hud-topbar-row/cli-neg1-translateY-1.2px-report.json",
+      "reportFile": "results/hud-topbar-row/cli-neg1-translateY-1.2px-report.json"
+    },
+    {
+      "id": "ui-controls",
+      "tag": "positive",
+      "exitCode": 0,
+      "stdout": "PASS paint=0.00000 (≤0.005) blob=0 (≤16) ink=0.053 (≤0.5) inkMass=0.0000 (≤0.15) maxBoxDelta=0 (≤0.5) rects=0 text=0 onlyRef=0 onlyAdapted=0\n[golden-compare] 报告已写入 /home/ubuntu/audit-work/m57-golden-cmp/pkg/results/ui-controls/cli-positive-report.json",
+      "reportFile": "results/ui-controls/cli-positive-report.json"
+    },
+    {
+      "id": "ui-controls",
+      "tag": "neg1-translateY-1.2px",
+      "exitCode": 1,
+      "stdout": "FAIL paint=0.00000 (≤0.005) blob=64 (≤16) ink=0.989 (≤0.5) inkMass=0.0000 (≤0.15) maxBoxDelta=0 (≤0.5) rects=0 text=0 onlyRef=0 onlyAdapted=0 reasons=blob+ink\n[golden-compare] 报告已写入 /home/ubuntu/audit-work/m57-golden-cmp/pkg/results/ui-controls/cli-neg1-translateY-1.2px-report.json",
+      "reportFile": "results/ui-controls/cli-neg1-translateY-1.2px-report.json"
+    }
+  ],
+  "browserVersion": "140.0.7339.16",
+  "captureUrlChecks": [
+    {
+      "caseId": "flex-button-zfill",
+      "url": "http://127.0.0.1:42767/cases/flex-button-zfill/index.html",
+      "positive": {
+        "pass": true,
+        "reasons": [],
+        "metrics": {
+          "paint": 0,
+          "ratio": 0,
+          "blob": 0,
+          "largest": 0,
+          "diffPixels": 0,
+          "changed": 0,
+          "edgeMaskedCount": 11616,
+          "textMaskedCount": 5,
+          "ink": 0.03286753644852737,
+          "shiftWorst": 0.03286753644852737,
+          "shiftTotal": 0.1081954462816934,
+          "centroidWorst": 0,
+          "inkMass": 0,
+          "inkMassWorst": 0,
+          "inkMassWorstAt": "",
+          "inkMassSkippedWorst": 0,
+          "inkMassSkippedAt": "",
+          "maxBoxDeltaPx": 0,
+          "maxDeltaExact": 0,
+          "rects": 0,
+          "compared": 8,
+          "text": 0,
+          "onlyReference": 0,
+          "onlyAdapted": 0
+        },
+        "expectPass": true,
+        "ok": true
+      },
+      "negativeShift4px": {
+        "pass": false,
+        "reasons": [
+          "blob",
+          "ink",
+          "rects"
+        ],
+        "metrics": {
+          "paint": 0.0002458333333333333,
+          "ratio": 0.0002458333333333333,
+          "blob": 124,
+          "largest": 124,
+          "diffPixels": 118,
+          "changed": 118,
+          "edgeMaskedCount": 11616,
+          "textMaskedCount": 5,
+          "ink": 3.985245312867966,
+          "shiftWorst": 3.985245312867966,
+          "shiftTotal": 4.100630983168641,
+          "centroidWorst": 0.6273261371393914,
+          "inkMass": 0.03331934364475764,
+          "inkMassWorst": 0.03331934364475764,
+          "inkMassWorstAt": " @body/div[1]/button[1] ×0.967「开始对战」",
+          "inkMassSkippedWorst": 0,
+          "inkMassSkippedAt": "",
+          "maxBoxDeltaPx": 4,
+          "maxDeltaExact": 4,
+          "rects": 1,
+          "compared": 8,
+          "text": 0,
+          "onlyReference": 0,
+          "onlyAdapted": 0
+        },
+        "expectPass": false,
+        "ok": true
+      }
+    }
+  ],
+  "finishedAt": "2026-12-24T13:28:49.761Z",
+  "overallPass": true
+}

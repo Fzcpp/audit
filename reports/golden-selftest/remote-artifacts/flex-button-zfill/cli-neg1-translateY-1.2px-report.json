@@ -1,0 +1,82 @@
+{
+  "schema": "audit-golden-compare/v1",
+  "pass": false,
+  "reasons": [
+    "blob",
+    "ink"
+  ],
+  "mode": "golden",
+  "textEnabled": true,
+  "thresholds": {
+    "paintMax": 0.005,
+    "blobMax": 16,
+    "inkMax": 0.5,
+    "inkMassMax": 0.15,
+    "boxTolerancePx": 0.5,
+    "tolerance": 0.5,
+    "blobDelta": 32,
+    "edgeGradientDelta": 8,
+    "pixelmatchThreshold": 0.12
+  },
+  "metrics": {
+    "paint": 0,
+    "ratio": 0,
+    "blob": 238,
+    "largest": 238,
+    "diffPixels": 0,
+    "changed": 0,
+    "edgeMaskedCount": 11616,
+    "textMaskedCount": 5,
+    "ink": 0.964432317284793,
+    "shiftWorst": 0.964432317284793,
+    "shiftTotal": 1.9727333749021445,
+    "centroidWorst": 3.2730719324921864,
+    "inkMass": 0.030229472449934347,
+    "inkMassWorst": 0.030229472449934347,
+    "inkMassWorstAt": " @body/div[1]/button[2]/span[2] ×1.030「反击」",
+    "inkMassSkippedWorst": 0,
+    "inkMassSkippedAt": "",
+    "maxBoxDeltaPx": 0,
+    "maxDeltaExact": 0,
+    "rects": 0,
+    "compared": 8,
+    "text": 0,
+    "onlyReference": 0,
+    "onlyAdapted": 0
+  },
+  "boxes": {
+    "compared": 8,
+    "mismatches": 0,
+    "maxDelta": 0,
+    "maxDeltaExact": 0,
+    "textMismatches": 0,
+    "onlyReference": 0,
+    "onlyAdapted": 0,
+    "legacy3pxWouldPass": [],
+    "mismatchDetails": [],
+    "textMismatchDetails": [],
+    "onlyReferencePaths": [],
+    "onlyAdaptedPaths": [],
+    "pass": true
+  },
+  "legacyExposure": {
+    "legacy3pxWouldPassCount": 0,
+    "inkWouldPassIfRoundedLikeOfficial": false,
+    "inkMassWouldPassIfRoundedLikeOfficial": true,
+    "inkRounded": 0.96,
+    "inkMassRounded": 0.0302
+  },
+  "errors": [],
+  "inputs": {
+    "golden": "/home/ubuntu/audit-work/m57-golden-cmp/pkg/results/flex-button-zfill/chrome-golden.json",
+    "reference": "/home/ubuntu/audit-work/m57-golden-cmp/pkg/results/flex-button-zfill/chrome-reference.png",
+    "candidate": "/home/ubuntu/audit-work/m57-golden-cmp/pkg/results/flex-button-zfill/neg1-translateY-1.2px.png",
+    "boxes": "/home/ubuntu/audit-work/m57-golden-cmp/pkg/results/flex-button-zfill/neg1-translateY-1.2px-boxes.json",
+    "captureUrl": null,
+    "perturb": null,
+    "viewport": {
+      "width": 800,
+      "height": 600
+    }
+  }
+}
