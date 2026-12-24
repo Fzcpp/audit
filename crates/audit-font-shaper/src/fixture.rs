@@ -1,0 +1,338 @@
+//! Pure byte-level minimal TrueType / TTC fixtures (no font binary files).
+
+fn push_u16(out: &mut Vec<u8>, v: u16) {
+    out.extend_from_slice(&v.to_be_bytes());
+}
+
+fn push_i16(out: &mut Vec<u8>, v: i16) {
+    out.extend_from_slice(&v.to_be_bytes());
+}
+
+fn push_u32(out: &mut Vec<u8>, v: u32) {
+    out.extend_from_slice(&v.to_be_bytes());
+}
+
+fn checksum(data: &[u8]) -> u32 {
+    let mut sum = 0u32;
+    for chunk in data.chunks(4) {
+        let mut buf = [0u8; 4];
+        buf[..chunk.len()].copy_from_slice(chunk);
+        sum = sum.wrapping_add(u32::from_be_bytes(buf));
+    }
+    sum
+}
+
+pub fn build_cmap_format4() -> Vec<u8> {
+    let mut sub = Vec::new();
+    push_u16(&mut sub, 4); // format
+    push_u16(&mut sub, 56); // length (14 header + 5*4 arrays + 2 reservedPad)
+    push_u16(&mut sub, 0); // language
+    push_u16(&mut sub, 10); // segCountX2 (5 segments incl. sentinel)
+    push_u16(&mut sub, 8); // searchRange
+    push_u16(&mut sub, 2); // entrySelector
+    push_u16(&mut sub, 2); // rangeShift
+
+    for end in [65u16, 86, 0x4E00, 0x4E2D, 0xFFFF] {
+        push_u16(&mut sub, end);
+    }
+    push_u16(&mut sub, 0); // reservedPad
+    for start in [65u16, 86, 0x4E00, 0x4E2D, 0xFFFF] {
+        push_u16(&mut sub, start);
+    }
+    for delta in [-64i16, -84, -19965, -20010, 1] {
+        push_i16(&mut sub, delta);
+    }
+    for _ in 0..5 {
+        push_u16(&mut sub, 0); // idRangeOffset
+    }
+    assert_eq!(sub.len(), 56);
+
+    let mut cmap = Vec::new();
+    push_u16(&mut cmap, 0); // version
+    push_u16(&mut cmap, 2); // numTables
+    push_u16(&mut cmap, 0); // platform 0 (Unicode)
+    push_u16(&mut cmap, 3); // encoding 3 (BMP)
+    push_u32(&mut cmap, 20);
+    push_u16(&mut cmap, 3); // platform 3 (Windows)
+    push_u16(&mut cmap, 1); // encoding 1 (Unicode BMP)
+    push_u32(&mut cmap, 20);
+    cmap.extend_from_slice(&sub);
+    cmap
+}
+
+pub fn build_kern_format0() -> Vec<u8> {
+    let mut kern = Vec::new();
+    push_u16(&mut kern, 0); // version (OpenType)
+    push_u16(&mut kern, 1); // nTables
+
+    push_u16(&mut kern, 0); // subtable version
+    push_u16(&mut kern, 26); // subtable length
+    push_u16(&mut kern, 0x0001); // byte0 = format 0, byte1 = coverage 0x01 (horizontal)
+
+    push_u16(&mut kern, 2); // nPairs
+    push_u16(&mut kern, 12); // searchRange = 6 * 2
+    push_u16(&mut kern, 1); // entrySelector
+    push_u16(&mut kern, 0); // rangeShift
+
+    // Pairs sorted by (left << 16 | right): (1,2) then (2,1)
+    push_u16(&mut kern, 1);
+    push_u16(&mut kern, 2);
+    push_i16(&mut kern, -50);
+
+    push_u16(&mut kern, 2);
+    push_u16(&mut kern, 1);
+    push_i16(&mut kern, -30);
+
+    assert_eq!(kern.len(), 30);
+    kern
+}
+
+pub fn build_gpos_kern() -> Vec<u8> {
+    // ScriptList: 'dflt' -> default LangSys -> feature 0
+    let mut script_list = Vec::new();
+    push_u16(&mut script_list, 1);
+    script_list.extend_from_slice(b"dflt");
+    push_u16(&mut script_list, 8);
+    push_u16(&mut script_list, 4); // defaultLangSysOffset
+    push_u16(&mut script_list, 0); // langSysCount
+    push_u16(&mut script_list, 0); // lookupOrder
+    push_u16(&mut script_list, 0xFFFF); // reqFeatureIndex
+    push_u16(&mut script_list, 1); // featureIndexCount
+    push_u16(&mut script_list, 0); // featureIndices[0] = 0
+    assert_eq!(script_list.len(), 20);
+
+    // FeatureList: 'kern' -> lookup 0
+    let mut feature_list = Vec::new();
+    push_u16(&mut feature_list, 1);
+    feature_list.extend_from_slice(b"kern");
+    push_u16(&mut feature_list, 8);
+    push_u16(&mut feature_list, 0); // featureParams
+    push_u16(&mut feature_list, 1); // lookupIndexCount
+    push_u16(&mut feature_list, 0); // lookupIndices[0]
+    assert_eq!(feature_list.len(), 14);
+
+    // LookupList -> Lookup (type 2 PairPos) -> PairPos Format1 + PairSet + Coverage
+    let mut pair_pos = Vec::new();
+    push_u16(&mut pair_pos, 1); // posFormat = 1
+    push_u16(&mut pair_pos, 18); // coverageOffset
+    push_u16(&mut pair_pos, 0x0004); // valueFormat1 = xAdvance
+    push_u16(&mut pair_pos, 0x0000); // valueFormat2 = none
+    push_u16(&mut pair_pos, 1); // pairSetCount
+    push_u16(&mut pair_pos, 12); // pairSetOffsets[0]
+    push_u16(&mut pair_pos, 1); // pairValueCount
+    push_u16(&mut pair_pos, 2); // secondGlyph = glyph2 (V)
+    push_i16(&mut pair_pos, -40); // value1.xAdvance = -40 units (-0.64px at 16px/upem1000)
+    push_u16(&mut pair_pos, 1); // coverage format 1
+    push_u16(&mut pair_pos, 1); // coverage glyph count
+    push_u16(&mut pair_pos, 1); // glyph 1 (A)
+    assert_eq!(pair_pos.len(), 24);
+
+    let mut lookup = Vec::new();
+    push_u16(&mut lookup, 2); // lookupType = Pair Adjustment
+    push_u16(&mut lookup, 0); // flag
+    push_u16(&mut lookup, 1); // subTableCount
+    push_u16(&mut lookup, 8); // subtableOffsets[0]
+    lookup.extend_from_slice(&pair_pos);
+    assert_eq!(lookup.len(), 32);
+
+    let mut lookup_list = Vec::new();
+    push_u16(&mut lookup_list, 1); // lookupCount
+    push_u16(&mut lookup_list, 4); // lookupOffsets[0]
+    lookup_list.extend_from_slice(&lookup);
+    assert_eq!(lookup_list.len(), 36);
+
+    let mut gpos = Vec::new();
+    push_u16(&mut gpos, 1); // majorVersion
+    push_u16(&mut gpos, 0); // minorVersion
+    push_u16(&mut gpos, 10); // scriptListOffset
+    push_u16(&mut gpos, 30); // featureListOffset (10 + 20)
+    push_u16(&mut gpos, 44); // lookupListOffset (30 + 14)
+    gpos.extend_from_slice(&script_list);
+    gpos.extend_from_slice(&feature_list);
+    gpos.extend_from_slice(&lookup_list);
+    assert_eq!(gpos.len(), 80);
+    gpos
+}
+
+pub fn build_head(units_per_em: u16) -> Vec<u8> {
+    let mut head = Vec::new();
+    push_u32(&mut head, 0x0001_0000); // version
+    push_u32(&mut head, 0x0001_0000); // fontRevision
+    push_u32(&mut head, 0); // checkSumAdjustment
+    push_u32(&mut head, 0x5F0F_3CF5); // magicNumber
+    push_u16(&mut head, 0x0003); // flags
+    push_u16(&mut head, units_per_em);
+    push_u32(&mut head, 0); // created hi
+    push_u32(&mut head, 0); // created lo
+    push_u32(&mut head, 0); // modified hi
+    push_u32(&mut head, 0); // modified lo
+    push_i16(&mut head, 0); // xMin
+    push_i16(&mut head, -200); // yMin
+    push_i16(&mut head, 1000); // xMax
+    push_i16(&mut head, 800); // yMax
+    push_u16(&mut head, 0); // macStyle
+    push_u16(&mut head, 8); // lowestRecPPEM
+    push_i16(&mut head, 2); // fontDirectionHint
+    push_i16(&mut head, 0); // indexToLocFormat = 0
+    push_i16(&mut head, 0); // glyphDataFormat
+    assert_eq!(head.len(), 54);
+    head
+}
+
+pub fn build_hhea(ascender: i16, descender: i16, line_gap: i16, number_of_hmetrics: u16) -> Vec<u8> {
+    let mut hhea = Vec::new();
+    push_u32(&mut hhea, 0x0001_0000); // version
+    push_i16(&mut hhea, ascender);
+    push_i16(&mut hhea, descender);
+    push_i16(&mut hhea, line_gap);
+    push_u16(&mut hhea, 1000); // advanceWidthMax
+    push_i16(&mut hhea, 0); // minLeftSideBearing
+    push_i16(&mut hhea, 0); // minRightSideBearing
+    push_i16(&mut hhea, 1000); // xMaxExtent
+    push_i16(&mut hhea, 1); // caretSlopeRise
+    push_i16(&mut hhea, 0); // caretSlopeRun
+    push_i16(&mut hhea, 0); // caretOffset
+    for _ in 0..4 {
+        push_i16(&mut hhea, 0); // reserved
+    }
+    push_i16(&mut hhea, 0); // metricDataFormat
+    push_u16(&mut hhea, number_of_hmetrics);
+    assert_eq!(hhea.len(), 36);
+    hhea
+}
+
+pub fn build_maxp(num_glyphs: u16) -> Vec<u8> {
+    let mut maxp = Vec::new();
+    push_u32(&mut maxp, 0x0001_0000);
+    push_u16(&mut maxp, num_glyphs);
+    for _ in 0..13 {
+        push_u16(&mut maxp, 0);
+    }
+    assert_eq!(maxp.len(), 32);
+    maxp
+}
+
+pub fn build_hmtx() -> Vec<u8> {
+    let mut hmtx = Vec::new();
+    for adv in [500u16, 600, 620, 1000] {
+        push_u16(&mut hmtx, adv);
+        push_i16(&mut hmtx, 0);
+    }
+    hmtx
+}
+
+pub fn build_loca(num_glyphs: u16) -> Vec<u8> {
+    let mut loca = Vec::new();
+    for _ in 0..=num_glyphs {
+        push_u16(&mut loca, 0);
+    }
+    loca
+}
+
+fn build_sfnt_with_tables(tables: Vec<([u8; 4], Vec<u8>)>, absolute_base: u32) -> Vec<u8> {
+    let mut sorted = tables;
+    sorted.sort_by(|a, b| a.0.cmp(&b.0));
+    let num_tables = sorted.len() as u16;
+    let entry_selector = (31u32 - (num_tables as u32).leading_zeros()) as u16;
+    let search_range = (1u16 << entry_selector) * 16;
+    let range_shift = num_tables * 16 - search_range;
+
+    let header_size = 12 + (num_tables as usize) * 16;
+    let mut offset = (absolute_base as usize) + header_size;
+    let mut records = Vec::new();
+    let mut blobs = Vec::new();
+
+    for (tag, data) in sorted {
+        let padded_len = (data.len() + 3) & !3;
+        let sum = checksum(&data);
+        push_u32(&mut records, u32::from_be_bytes(tag));
+        push_u32(&mut records, sum);
+        push_u32(&mut records, offset as u32);
+        push_u32(&mut records, data.len() as u32);
+
+        let mut padded = data;
+        padded.resize(padded_len, 0);
+        blobs.extend_from_slice(&padded);
+        offset += padded_len;
+    }
+
+    let mut out = Vec::new();
+    push_u32(&mut out, 0x0001_0000); // sfnt version 1.0
+    push_u16(&mut out, num_tables);
+    push_u16(&mut out, search_range);
+    push_u16(&mut out, entry_selector);
+    push_u16(&mut out, range_shift);
+    out.extend_from_slice(&records);
+    out.extend_from_slice(&blobs);
+    out
+}
+
+pub fn build_minimal_ttf_with_options(
+    units_per_em: u16,
+    include_kern: bool,
+    include_gpos: bool,
+) -> Vec<u8> {
+    let mut tables = vec![
+        (*b"cmap", build_cmap_format4()),
+        (*b"glyf", Vec::new()),
+        (*b"head", build_head(units_per_em)),
+        (*b"hhea", build_hhea(800, -200, 0, 4)),
+        (*b"hmtx", build_hmtx()),
+        (*b"loca", build_loca(4)),
+        (*b"maxp", build_maxp(4)),
+    ];
+    if include_kern {
+        tables.push((*b"kern", build_kern_format0()));
+    }
+    if include_gpos {
+        tables.push((*b"GPOS", build_gpos_kern()));
+    }
+    build_sfnt_with_tables(tables, 0)
+}
+
+pub fn build_minimal_ttf() -> Vec<u8> {
+    build_minimal_ttf_with_options(1000, true, false)
+}
+
+pub fn build_minimal_ttc() -> Vec<u8> {
+    let face0 = build_minimal_ttf_with_options(1000, true, false);
+    let face1 = build_minimal_ttf_with_options(2000, true, false);
+    let header_size = 12 + 4 * 2;
+    let face0_base = header_size as u32;
+    let face1_base = (header_size + face0.len()) as u32;
+    let face0_abs = build_sfnt_with_tables(extract_tables_for_reloc(&face0), face0_base);
+    let face1_abs = build_sfnt_with_tables(extract_tables_for_reloc(&face1), face1_base);
+
+    let mut ttc = Vec::new();
+    ttc.extend_from_slice(b"ttcf");
+    push_u32(&mut ttc, 0x0001_0000);
+    push_u32(&mut ttc, 2);
+    push_u32(&mut ttc, face0_base);
+    push_u32(&mut ttc, face1_base);
+    ttc.extend_from_slice(&face0_abs);
+    ttc.extend_from_slice(&face1_abs);
+    ttc
+}
+
+fn extract_tables_for_reloc(sfnt: &[u8]) -> Vec<([u8; 4], Vec<u8>)> {
+    let num_tables = u16::from_be_bytes([sfnt[4], sfnt[5]]) as usize;
+    let mut out = Vec::with_capacity(num_tables);
+    for i in 0..num_tables {
+        let rec = 12 + i * 16;
+        let tag = [sfnt[rec], sfnt[rec + 1], sfnt[rec + 2], sfnt[rec + 3]];
+        let offset = u32::from_be_bytes([
+            sfnt[rec + 8],
+            sfnt[rec + 9],
+            sfnt[rec + 10],
+            sfnt[rec + 11],
+        ]) as usize;
+        let length = u32::from_be_bytes([
+            sfnt[rec + 12],
+            sfnt[rec + 13],
+            sfnt[rec + 14],
+            sfnt[rec + 15],
+        ]) as usize;
+        out.push((tag, sfnt[offset..offset + length].to_vec()));
+    }
+    out
+}

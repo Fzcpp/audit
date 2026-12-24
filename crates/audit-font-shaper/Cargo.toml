@@ -1,0 +1,21 @@
+[workspace]
+
+[package]
+name = "audit-font-shaper"
+version = "0.1.0"
+edition = "2021"
+license = "PolyForm-Noncommercial-1.0.0"
+
+[lib]
+name = "audit_font_shaper"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+ttf-parser = "0.25"
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true
