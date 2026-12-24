@@ -1,0 +1,406 @@
+// CSS Easing Functions Level 1 (https://drafts.csswg.org/css-easing-1/).
+// Pure JS, browser-safe, allocation-free when evaluating compiled easings.
+
+export const EASING_LINEAR = 1;
+export const EASING_CUBIC_BEZIER = 2;
+export const EASING_STEPS = 3;
+
+export const EASE_CURVES = Object.freeze({
+  linear: Object.freeze([0, 0, 1, 1]),
+  ease: Object.freeze([0.25, 0.1, 0.25, 1]),
+  'ease-in': Object.freeze([0.42, 0, 1, 1]),
+  'ease-out': Object.freeze([0, 0, 0.58, 1]),
+  'ease-in-out': Object.freeze([0.42, 0, 0.58, 1]),
+});
+
+export const STEP_POSITIONS = Object.freeze([
+  'jump-start',
+  'jump-end',
+  'jump-none',
+  'jump-both',
+  'start',
+  'end',
+]);
+
+const STEP_KIND = Object.freeze({
+  'jump-start': 0,
+  start: 0,
+  'jump-end': 1,
+  end: 1,
+  'jump-none': 2,
+  'jump-both': 3,
+});
+
+export const STEP_JUMP_START = 0;
+export const STEP_JUMP_END = 1;
+export const STEP_JUMP_NONE = 2;
+export const STEP_JUMP_BOTH = 3;
+
+const NUMBER_RE = /^[+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?$/;
+const IDENT_RE = /^[a-zA-Z_][a-zA-Z0-9_-]*$/;
+
+function linearEasing(t) {
+  return t;
+}
+
+function assertFiniteNumber(value, label) {
+  const number = typeof value === 'number' ? value : (typeof value === 'string' && NUMBER_RE.test(value.trim()) ? Number(value.trim()) : NaN);
+  if (!Number.isFinite(number)) {
+    throw new TypeError(`${label} must be a finite number, got ${String(value)}`);
+  }
+  return number;
+}
+
+function sampleCubic(a, b, c, t) {
+  return ((a * t + b) * t + c) * t;
+}
+
+function sampleSlope(a, b, c, t) {
+  return (3 * a * t + 2 * b) * t + c;
+}
+
+/**
+ * Create a CSS cubic-bezier easing function of one argument (progress x).
+ * Endpoints x=0 -> 0 and x=1 -> 1 are exact for all x1,x2 in [0,1]. Outside
+ * [0,1], CSS Easing 1 §2.2.1 extends along the endpoint tangents.
+ */
+export function cubicBezier(x1, y1, x2, y2) {
+  const p1x = assertFiniteNumber(x1, 'cubic-bezier x1');
+  const p1y = assertFiniteNumber(y1, 'cubic-bezier y1');
+  const p2x = assertFiniteNumber(x2, 'cubic-bezier x2');
+  const p2y = assertFiniteNumber(y2, 'cubic-bezier y2');
+  if (p1x < 0 || p1x > 1 || p2x < 0 || p2x > 1) {
+    throw new RangeError(`cubic-bezier x1 and x2 must be in [0, 1], got (${p1x}, ${p1y}, ${p2x}, ${p2y})`);
+  }
+
+  const cx = 3 * p1x;
+  const bx = 3 * (p2x - p1x) - cx;
+  const ax = 1 - cx - bx;
+  const cy = 3 * p1y;
+  const by = 3 * (p2y - p1y) - cy;
+  const ay = 1 - cy - by;
+
+  // Endpoint tangent slopes for out-of-range input progress (CSS Easing 1 §2.2.1
+  // rules 2 & 3; vertical tangent fallback to 0 slope matches WebKit UnitBezier.h
+  // and WPT css/css-easing/timing-functions-output.html).
+  let negSlope = 0;
+  if (p1x > 0) negSlope = p1y / p1x;
+  else if (p1y === 0 && p2x > 0) negSlope = p2y / p2x;
+  else if (p1y === 0 && p2y === 0) negSlope = 1;
+  let posSlope = 0;
+  if (p2x < 1) posSlope = (1 - p2y) / (1 - p2x);
+  else if (p2y === 1 && p1x < 1) posSlope = (1 - p1y) / (1 - p1x);
+  else if (p2y === 1 && p1y === 1) posSlope = 1;
+
+  const identity = p1x === p1y && p2x === p2y;
+
+  function evaluate(progress) {
+    if (progress === 0) return 0;
+    if (progress === 1) return 1;
+    if (identity) return progress;
+    if (progress < 0) return negSlope * progress;
+    if (progress > 1) return 1 + posSlope * (progress - 1);
+
+    let t = progress;
+    // Newton-Raphson with bracket tracking, then bisection fallback. Bracket width
+    // (not just |x(t)-progress|) bounds the parameter error so flat x-inflections
+    // (e.g. cubic-bezier(1,0,0,1) with x'(0.5)=0) also achieve y accuracy < 1e-6.
+    let low = 0;
+    let high = 1;
+    for (let i = 0; i < 8; i += 1) {
+      const error = sampleCubic(ax, bx, cx, t) - progress;
+      if (Math.abs(error) < 1e-11) return sampleCubic(ay, by, cy, t);
+      if (error > 0) high = t;
+      else low = t;
+      const slope = sampleSlope(ax, bx, cx, t);
+      if (Math.abs(slope) < 1e-7) break;
+      const next = t - error / slope;
+      if (!(next > low && next < high)) break;
+      t = next;
+    }
+
+    // Bisection fallback: at most 30 iterations -> bracket width < 2^-30 (~9.3e-10),
+    // so |t - t_exact| < 1e-9 and y error is far below 1e-6.
+    t = (low + high) * 0.5;
+    for (let i = 0; i < 40; i += 1) {
+      if (high - low <= 1e-11) return sampleCubic(ay, by, cy, t);
+      const x = sampleCubic(ax, bx, cx, t);
+      if (Math.abs(x - progress) < 1e-11 && Math.abs(sampleSlope(ax, bx, cx, t)) > 1e-4) {
+        return sampleCubic(ay, by, cy, t);
+      }
+      if (x < progress) low = t;
+      else high = t;
+      t = (low + high) * 0.5;
+    }
+    return sampleCubic(ay, by, cy, t);
+  }
+
+  return evaluate;
+}
+
+/**
+ * CSS steps() easing with complete step-position semantics (CSS Easing 1 §2.3.1).
+ * Pass (n, position, t, before=false) or construct steps(n, position)(t, before).
+ */
+export function steps(n, position = 'end') {
+  const count = assertFiniteNumber(n, 'steps(n)');
+  if (!Number.isInteger(count) || count < 1) {
+    throw new RangeError(`steps(n) requires a positive integer n, got ${String(n)}`);
+  }
+  if (typeof position !== 'string' || !Object.prototype.hasOwnProperty.call(STEP_KIND, position.trim().toLowerCase())) {
+    throw new RangeError(`steps() position must be start|end|jump-start|jump-end|jump-none|jump-both, got ${String(position)}`);
+  }
+  const pos = position.trim().toLowerCase();
+  const kind = STEP_KIND[pos];
+  if (kind === STEP_JUMP_NONE && count < 2) {
+    throw new RangeError(`steps(n, jump-none) requires n > 1, got ${count}`);
+  }
+  const jumps = kind === STEP_JUMP_NONE ? count - 1 : (kind === STEP_JUMP_BOTH ? count + 1 : count);
+  const incrementsOnStart = kind === STEP_JUMP_START || kind === STEP_JUMP_BOTH;
+
+  const evaluateSteps = function evaluateSteps(inputProgress, before = false) {
+    if (!Number.isFinite(inputProgress)) {
+      if (Number.isNaN(inputProgress)) return NaN;
+      return inputProgress > 0 ? 1 : 0;
+    }
+    let currentStep = Math.floor(inputProgress * count);
+    if (incrementsOnStart) currentStep += 1;
+    if (before === true) {
+      const scaled = inputProgress * count;
+      if (scaled - Math.floor(scaled) === 0) currentStep -= 1;
+    }
+    if (inputProgress >= 0 && currentStep < 0) currentStep = 0;
+    if (inputProgress <= 1 && currentStep > jumps) currentStep = jumps;
+    return currentStep / jumps;
+  };
+  evaluateSteps.kind = EASING_STEPS;
+  evaluateSteps.type = 'steps';
+  evaluateSteps.count = count;
+  evaluateSteps.position = pos;
+  return evaluateSteps;
+}
+
+/**
+ * Split a CSS list on top-level commas, ignoring commas inside parentheses
+ * (cubic-bezier, steps, rgba, var, calc) and inside quotes. Unbalanced input
+ * throws SyntaxError.
+ */
+export function splitTopLevelList(value, separator = ',') {
+  const text = String(value == null ? '' : value).replace(/\r\n?/g, '\n');
+  const parts = [];
+  let depth = 0;
+  let quote = '';
+  let escaped = false;
+  let start = 0;
+  for (let i = 0; i < text.length; i += 1) {
+    const ch = text[i];
+    if (quote) {
+      if (escaped) escaped = false;
+      else if (ch === '\\') escaped = true;
+      else if (ch === quote) quote = '';
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch;
+      continue;
+    }
+    if (ch === '(') depth += 1;
+    else if (ch === ')') {
+      depth -= 1;
+      if (depth < 0) throw new SyntaxError(`Unbalanced ')' in CSS list: ${text}`);
+    } else if (ch === separator && depth === 0) {
+      parts.push(text.slice(start, i).trim());
+      start = i + 1;
+    }
+  }
+  if (quote || depth !== 0) throw new SyntaxError(`Unbalanced quotes/parentheses in CSS list: ${text}`);
+  parts.push(text.slice(start).trim());
+  return parts;
+}
+
+/** Split a single CSS component value into whitespace-separated tokens (paren/quote aware). */
+export function splitTopLevelWhitespace(value) {
+  const text = String(value == null ? '' : value).trim();
+  const tokens = [];
+  let depth = 0;
+  let quote = '';
+  let escaped = false;
+  let tokenStart = -1;
+  for (let i = 0; i < text.length; i += 1) {
+    const ch = text[i];
+    if (quote) {
+      if (escaped) escaped = false;
+      else if (ch === '\\') escaped = true;
+      else if (ch === quote) quote = '';
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      if (tokenStart < 0) tokenStart = i;
+      quote = ch;
+      continue;
+    }
+    if (ch === '(') {
+      if (tokenStart < 0) tokenStart = i;
+      depth += 1;
+      continue;
+    }
+    if (ch === ')') {
+      depth -= 1;
+      if (depth < 0) throw new SyntaxError(`Unbalanced ')' in token list: ${text}`);
+      continue;
+    }
+    if (depth === 0 && (ch === ' ' || ch === '\t' || ch === '\n' || ch === '\f')) {
+      if (tokenStart >= 0) {
+        tokens.push(text.slice(tokenStart, i));
+        tokenStart = -1;
+      }
+    } else if (tokenStart < 0) {
+      tokenStart = i;
+    }
+  }
+  if (quote || depth !== 0) throw new SyntaxError(`Unbalanced quotes/parentheses in token list: ${text}`);
+  if (tokenStart >= 0) tokens.push(text.slice(tokenStart));
+  return tokens;
+}
+
+function normalizeStepPositionKeyword(pos) {
+  return pos === 'end' ? 'jump-end' : (pos === 'start' ? 'jump-start' : pos);
+}
+
+function formatNumber(value) {
+  if (Object.is(value, -0)) return '0';
+  return String(value);
+}
+
+function makeLinearFn(canonicalCss) {
+  const fn = linearEasing;
+  fn.kind = EASING_LINEAR;
+  fn.type = 'linear';
+  fn.css = canonicalCss;
+  fn.text = canonicalCss;
+  return fn;
+}
+
+function makeBezierFn(x1, y1, x2, y2, canonicalCss) {
+  const fn = cubicBezier(x1, y1, x2, y2);
+  fn.kind = EASING_CUBIC_BEZIER;
+  fn.type = 'cubic-bezier';
+  fn.x1 = x1;
+  fn.y1 = y1;
+  fn.x2 = x2;
+  fn.y2 = y2;
+  fn.css = canonicalCss;
+  fn.text = canonicalCss;
+  return fn;
+}
+
+function makeStepsFn(count, position, canonicalCss) {
+  const inner = steps(count, position);
+  const fn = function stepsEasing(t, before) {
+    return inner(t, before === undefined ? false : before);
+  };
+  fn.kind = EASING_STEPS;
+  fn.type = 'steps';
+  fn.count = count;
+  fn.steps = count;
+  fn.position = position;
+  fn.canonicalPosition = normalizeStepPositionKeyword(position);
+  fn.css = canonicalCss;
+  fn.text = canonicalCss;
+  return fn;
+}
+
+const LINEAR_FN = makeLinearFn('linear');
+const KEYWORD_FNS = Object.freeze({
+  linear: LINEAR_FN,
+  ease: makeBezierFn(0.25, 0.1, 0.25, 1, 'ease'),
+  'ease-in': makeBezierFn(0.42, 0, 1, 1, 'ease-in'),
+  'ease-out': makeBezierFn(0, 0, 0.58, 1, 'ease-out'),
+  'ease-in-out': makeBezierFn(0.42, 0, 0.58, 1, 'ease-in-out'),
+  'step-start': makeStepsFn(1, 'start', 'step-start'),
+  'step-end': makeStepsFn(1, 'end', 'step-end'),
+});
+
+/** Parse a single easing function token into a callable with `.kind`/`.type`/`.css` metadata. */
+export function parseEasing(input) {
+  if (typeof input === 'function') return input;
+  if (input && typeof input === 'object' && typeof input.easingFn === 'function') return input.easingFn;
+  if (typeof input !== 'string') throw new TypeError(`Easing must be a string or function, got ${typeof input}`);
+  const text = input.replace(/\r\n?/g, '\n').trim();
+  const lower = text.toLowerCase();
+  if (Object.prototype.hasOwnProperty.call(KEYWORD_FNS, lower)) return KEYWORD_FNS[lower];
+
+  const open = text.indexOf('(');
+  if (open < 0 || !text.endsWith(')')) {
+    throw new SyntaxError(`Invalid easing function: "${input}"`);
+  }
+  const name = text.slice(0, open).trim().toLowerCase();
+  const body = text.slice(open + 1, -1);
+  // Reject trailing tokens after the closing paren (already guarded by endsWith, check no nested stray).
+  if (name === 'cubic-bezier') {
+    const args = splitTopLevelList(body, ',');
+    if (args.length !== 4) throw new SyntaxError(`cubic-bezier() expects 4 arguments, got ${args.length}`);
+    const nums = args.map((arg) => assertFiniteNumber(arg, 'cubic-bezier argument'));
+    const [x1, y1, x2, y2] = nums;
+    if (x1 < 0 || x1 > 1 || x2 < 0 || x2 > 1) {
+      throw new RangeError(`cubic-bezier x1 and x2 must be in [0, 1], got (${x1}, ${y1}, ${x2}, ${y2})`);
+    }
+    return makeBezierFn(x1, y1, x2, y2, `cubic-bezier(${formatNumber(x1)}, ${formatNumber(y1)}, ${formatNumber(x2)}, ${formatNumber(y2)})`);
+  }
+  if (name === 'steps') {
+    const args = splitTopLevelList(body, ',');
+    if (args.length < 1 || args.length > 2 || args[0] === '' || (args.length === 2 && args[1] === '')) {
+      throw new SyntaxError(`steps() expects (n[, step-position]), got ${args.length} args`);
+    }
+    if (!/^[+-]?\d+$/.test(args[0])) throw new SyntaxError(`steps() first argument must be an integer, got "${args[0]}"`);
+    const count = Number(args[0]);
+    const position = args.length === 2 ? args[1].toLowerCase() : 'end';
+    if (!Object.prototype.hasOwnProperty.call(STEP_KIND, position)) {
+      throw new RangeError(`Invalid steps() position "${position}"`);
+    }
+    if (!Number.isInteger(count) || count < 1) throw new RangeError(`steps() n must be a positive integer, got ${count}`);
+    if (position === 'jump-none' && count < 2) throw new RangeError(`steps(n, jump-none) requires n > 1, got ${count}`);
+    const canonical = position === 'end'
+      ? `steps(${count})`
+      : `steps(${count}, ${position})`;
+    return makeStepsFn(count, position, canonical);
+  }
+  throw new SyntaxError(`Unsupported easing function "${name}"`);
+}
+
+/** Non-throwing predicate used by shorthand parser to classify tokens. */
+export function isEasingToken(token) {
+  try {
+    parseEasing(token);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/** Resolve a string/function easing spec to a callable `(progress) => number` (with optional before flag). */
+export function resolveEasing(spec) {
+  if (spec === undefined || spec === null || spec === '') return LINEAR_FN;
+  return parseEasing(spec);
+}
+
+/** Parse `transition-timing-function` comma-separated list (paren-aware). */
+export function parseTimingFunctionList(css) {
+  if (Array.isArray(css)) {
+    const out = new Array(css.length);
+    for (let i = 0; i < css.length; i += 1) out[i] = parseEasing(css[i]);
+    return out;
+  }
+  const text = String(css == null ? '' : css).replace(/\r\n?/g, '\n').trim();
+  if (!text) return [];
+  const parts = splitTopLevelList(text, ',');
+  for (let i = 0; i < parts.length; i += 1) {
+    if (!parts[i]) throw new SyntaxError(`Empty item in timing-function list: "${css}"`);
+  }
+  return parts.map(parseEasing);
+}
+
+export const parseTimingFunctions = parseTimingFunctionList;
+export const parseEasingList = parseTimingFunctionList;
+export const parseEasingFunction = parseEasing;
+export const createEasing = parseEasing;
