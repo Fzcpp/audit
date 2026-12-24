@@ -8,20 +8,25 @@
 - 锁定 typora 只读参照基线（ADR-021 后定位为**只读对拍 oracle**）：`c8b2f0486828f30492b4a9345bcd1f486a4a868e`（短 sha `c8b2f04`，typora `origin/main` PR #284 后状态），锁定只读工作树 `D:/Projects2027/lowpoly-game/typora-wt-audit`，外部参照内核 `layout_kernel.wasm` 733,959 字节，SHA-256 `28cc01e7387ea27a22fe581b456ca1b26e40621e09df467405ce40ef5841c526`。基线判定集为 **208 例 / `next=221`**（根 `AGENTS.md` 写的 136 是旧发布口径，勿混用）。按 **ADR-021**，运行期布局内核收归 audit 自有 crate `crates/audit-layout-kernel`（M71，已合入主干 merge `142a554`），外部基线不再作为运行时布局内核来源。
 - 锁定清单：[`typora-baseline.json`](typora-baseline.json)（锁定外部只读对拍 oracle 与游戏路径契约）。`npm test` 会在纯 Node 下校验包配置、锁定清单与文档白名单锚点一致性。
 
-## 1. 当前阶段定位与里程碑门槛（MS1 里程碑停点）
+## 1. 当前阶段定位与里程碑门槛（持续自治高并行推进阶段，ADR-023）
 
-**当前阶段定位：MS1 里程碑停点收口（用户拍板方案 A：现有任务合并 + MS1 六道验收闸 + 文档 ADR 同步后，全部开发 Agent 停下等用户审核）。布局与字体 Rust 核心已按 ADR-021 收归 audit 自有 crate 并全部合入主干；MS1 六道闸正式报告已生成于 `reports/ms1/`；ADR-022 已把 `Fzcpp/audit` 与 `Fzcpp/audit-lab` 转为公开开源仓。M0b 干净窗基线未达成、M1 与 M2 整体硬门均未达标。**
+**当前阶段定位：用户授权的持续自治高并行推进阶段，不再执行 MS1 后停机等待（见 [`docs/DECISIONS.md`](docs/DECISIONS.md) ADR-023）。** 用户在 MS1 停点收口完成后、出差前明确指示：「**全权负责推进，并且要高并行，充分利用 kimi tower 技术，来推进咱们audit的开发。不要在里程碑停止什么的，在我回来之前，一直推进，不要停。你作为这个项目的主管，统筹一切**」。该新指令**正式取代**了此前 MS1 方案 A 中「六闸收口后全部开发 Agent 停下等待用户审核、未经拍板不开新方向」的暂停条款；方案 A 的 **MS1 六道闸自检工具**、**硬门不放宽**与**诚实证据口径**继续有效。历史演进：ADR-021（Rust 自有化）→ MS1 方案 A 停点 → ADR-022（公开开源 + `audit-lab` 子模块接入总站）→ **ADR-023（持续自治推进）**。
 
-具体拆解（核对时点快照：`tower-base-20261224` 已推进至 **`142a554`**（M71 合入 merge commit），M73/M74/M75 亦已先行合入；判断「已合入」以当前 `git log` 与 git tree 实际存在的文件为准）：
+具体拆解（核对时点快照：`tower-base-20261224` 已推进至 **`294d0bc6a6ffc07f5fbebcbb375eefc93e844d22`**（短 `294d0bc`，M88 merge commit；用 `git rev-parse tower-base-20261224` 实查）。**在途任务仍在继续合入，实时判断「已合入」以最新 `git log` 与 git tree 实际文件为准**）：
 
-- **设计规范与 ADR**：`docs/` 固定 **13 篇白名单文档**（`00`～`11` 与 `DECISIONS.md`），`DECISIONS.md` 已扩展至 **ADR-022**：ADR-021（Rust 自有化：移植 `c8b2f04` 布局核心保留 PolyForm Noncommercial 1.0.0 出处注释、不改算法语义，重写自有零拷贝共享内存 ABI；正式取代 ADR-002 中「不移植 Rust、仅外部引用 `layout_kernel.wasm`」的约定，外部基线保留只读与 sha256 锁定对拍 oracle 身份）；ADR-022（`Fzcpp/audit` 与 `Fzcpp/audit-lab` 转为 GitHub 公开开源仓、许可证保持 PolyForm Noncommercial 1.0.0 并与主仓 `LICENSE` 一致、`audit-lab` 以 `games/audit-lab` 子模块接入总站 `main`，修订 ADR-001/H7 中私有仓表述与 ADR-016 中 `audit-lab` 不挂 gitlink 的旧约定）。
+- **设计规范与 ADR**：`docs/` 固定 **13 篇白名单文档**（`00`～`11` 与 `DECISIONS.md`），`DECISIONS.md` 已扩展至 **ADR-023**：ADR-021（Rust 自有化，取代 ADR-002 中「不移植 Rust、仅外部引用 wasm」约定，外部基线保留只读 sha256 锁定对拍 oracle）；ADR-022（`Fzcpp/audit` 与 `Fzcpp/audit-lab` 公开开源、许可证 PolyForm Noncommercial 1.0.0 与主仓一致、`audit-lab` 以 `games/audit-lab` 子模块接入总站 `main`）；ADR-023（持续自治推进授权与工程纪律延续）。
 - **已合入代码与工具（真实落盘，可核对）**：
-  - `src/` **26 个模块目录全部合入**：`ir`、`ir-loader`、`package-validator`、`runtime`、`lk2`、`lk2-pool`、`layout-l2`、`layout-scheduler`、`field-mapper`、`text-l1`、`font-shaper-rs`（M72 JS 加载器）、`text-pack`、`transition`、`reconcile`、`reconcile-ir`、`dom-bridge`（M36 已合入）、`event-geometry`、`scroll-controller`、`template-matcher`、`render-plan`、`scene-assembler`、`gpu-uploader`、`perf-gate`、`fallback-policy`、`contracts`、`viewport-env`。全部 `.mjs` 经扫描 **0 个 `node:` 导入**（完整逐目录清单见 [`docs/09-CURRENT-STATUS-AND-ROADMAP.md`](docs/09-CURRENT-STATUS-AND-ROADMAP.md) §2.1）。
-  - `tools/` **17 个工具目录合入**（早期 16 个 + M73 新增 `ms1`）：`m0`、`m0b`、`m1`、`harness`、`compiler`、`bench-baseline`（M34）、`mountir`（M35）、`repro`（M29/M33）、`pixel-gates`（M47）、`golden-compare`（M57）、`state-baker`（M50）、`lk2-baker`（M51 批次 LK2 预烘）、`font-baker`（advance/kern `.fbm1` 预烘）、`text-batch`（M58 文字批）、`aot-bundler`（M70）、`css-state-compiler`（M66）、`ms1`（M73 六道闸验收脚本与组装胶水）。
-  - **Rust 自有 crate（两个均已合入主干）**：`crates/audit-font-shaper/`（M72，merge `d359d8e`，`dist/audit_font_shaper.wasm` **105,858 B**）+ `src/font-shaper-rs/index.mjs`；`crates/audit-layout-kernel/`（M71，**已合入主干 merge `142a554`**，分支最终提交 `25fd1810a130f9a548fd27fa8f40b7ba6347e21a`，`dist/audit_layout_kernel.wasm` **677,514 B**、SHA-256 `f43bf2e27a9c80e8f98d1bfa4ca1ae7265db5d663e570f9dce2a37c45e5bf7c6`，小于基线 733,959 B）与 browser-safe 绑定 `kernel/session.mjs`。
-  - `audit-lab/` 看板：M30 基础 UI、M38 多报告收集、M46 `#/m0b` 与 `#/experiments` 专属分区 UI 均已合入外层 `tower-base`（当前 `data/report.json` 含 5 条 `experiments`，详见 `../audit-lab/README.md`）；远端 `Fzcpp/audit-lab` 为 public 仓，并按 ADR-022 以 `games/audit-lab` 子模块形态接入总站 `main`。
-- **MS1 收口批次合入与正式六道闸结果（全部实测落盘）**：M71（merge `142a554`）、M73（merge `7cc4dcb`）、M74（merge `69c267d`）、M75（merge `61554b2`，修复独立 clone 下 runner 与 pixel-gates 测试假设）均已合入 `tower-base-20261224`（M72 早已于 merge `d359d8e` 合入）。正式六道闸报告 `reports/ms1/ms1-audit-results.json` 与 `reports/ms1/MS1-AUDIT-REPORT.md` 已由 `AUDIT_TYPORA_ROOT=D:/Projects2027/lowpoly-game/typora-wt-audit AUDIT_GAMES_ROOT=D:/Projects2027/lowpoly-game/games node tools/ms1/run-ms1-audit.mjs` 重新生成：**闸 1 `pass`、闸 2 `pass`、闸 3 `pass`（`l2Mode = real-lk2`，场景 A/B/C/D 全过）、闸 4 `evidence-collected-with-scope-limits`、闸 5 `open-items-documented`、闸 6 `pass`（`unexpectedCount = 0`）**。闸 2 逐文件 `node --test` 共 8 个文件 **33 pass / 0 fail / 0 skipped**；独立 `node --test test/ms1/*.test.mjs` **10 pass / 0 fail / 0 skip**（M71 集成测试实跑非 skip）。
-- **硬门真实结论（六道闸脚本 pass ≠ M1/M2 里程碑硬门全过）**：六道闸是 MS1 停点的纯 Node 工程自检与证据汇总，**严禁据此宣称 M1/M2 硬门全过**。M0b 干净窗基线重测 **M34 两次正式窗均 `windowValid=false`**（闸 5 如实记录）；M35 `mountIR` 原型为非独占参考窗且未接布局 wasm 内核；M47 在**无文本合成夹具**上 `irAlignedTemplate` 双口径 PASS 且 draw=6，但 **DPR2 `irOriginal.irVsOld` 未达标（`delta>4=24331`、`maxDelta=215`）**，文字 `ink`/`inkMass`、正式冷挂载 ≤20ms、GL 四档、含 backdrop 滚动 `drawMs` 均未在正式 `windowValid=true` 窗验收；M57 附带发现基线 `conformance-typora.mjs` 传无 `textRects` 的 runtime 表导致 `ink` 恒 0 的边界；**尚未跑正式 Chrome 浏览器窗对 MS1 组装场景的像素/计时门**（闸 5 列出 7 项待正式浏览器窗执行清单）。**M0b 干净窗基线未达成，M1 整体硬门未达标，M2/M3 未开始正式验收。**
+  - `src/` **27 个模块目录全部合入**（共 **91 个 `.mjs`**，扫描 **0 个 `node:` 导入**）：早期 26 个（`ir`、`ir-loader`、`package-validator`、`runtime`、`lk2`、`lk2-pool`、`layout-l2`、`layout-scheduler`、`field-mapper`、`text-l1`、`font-shaper-rs`、`text-pack`、`transition`、`reconcile`、`reconcile-ir`、`dom-bridge`、`event-geometry`、`scroll-controller`、`template-matcher`、`render-plan`、`scene-assembler`、`gpu-uploader`、`perf-gate`、`fallback-policy`、`contracts`、`viewport-env`）+ **M88 新增 `opt-in`**。其中 `runtime` 含 M81 `air1-runtime-bridge.mjs`（共 8 文件），`font-shaper-rs` 含 M79 `l1-bridge.mjs`/`sfnt-info.mjs`（共 3 文件）。
+  - `tools/` **22 个工具目录合入**（早期 16 个 + M73 `ms1` + 后续新增 5 个）：原有 17 个（`m0`、`m0b`、`m1`、`harness`、`compiler`、`bench-baseline`（M34+M83 `segmented-median-v2`）、`mountir`（M35+M78 自有内核自检）、`repro`、`pixel-gates`、`golden-compare`、`state-baker`、`lk2-baker`、`font-baker`、`text-batch`、`aot-bundler`、`css-state-compiler`、`ms1`）+ 新增 **`remote-verify`（M84）**、**`wx-package-gate`（M85）**、**`safety-audit`（M86）**、**`text-pixel-gate`（M90）**、**`rust-font-baker`（M96 `.rfa1` 预烘）**。
+  - **Rust 自有 crate（两个均已合入主干）**：`crates/audit-font-shaper/`（M72，merge `d359d8e`，`dist/audit_font_shaper.wasm` **105,858 B**）+ `src/font-shaper-rs/`（`index.mjs` + M79 `l1-bridge.mjs`/`sfnt-info.mjs`）；`crates/audit-layout-kernel/`（M71，merge `142a554`，`dist/audit_layout_kernel.wasm` **677,514 B**、SHA-256 `f43bf2e27a9c80e8f98d1bfa4ca1ae7265db5d663e570f9dce2a37c45e5bf7c6`）与 browser-safe 绑定 `kernel/session.mjs`，并已由 **M78**（merge `5ef7425`）接入 `prototypes/mountir`（`own-kernel-bridge.mjs`/`own-kernel-session.mjs`/`font-metrics-provider.mjs`，显式 `kernelMode: 'own-rust'` 启用，纯 Node 对拍误差 0px）。
+  - `prototypes/` 4 个目录（`batch`、`mountir`、`pixel-gates`、`text-batch`）；`reports/` **16 个报告目录**（早期 14 个 + M84 `remote-verify` + M90 `text-pixel-gate`）；`test/` 下 **54 个测试子目录** + `smoke.test.mjs`。
+  - `audit-lab/` 看板（详见 `../audit-lab/README.md`）：`data/report.json` 当前含 **8 条 `experiments`**（M0b×2、M1×5、M33 divergences×1，其中 `divergences-live-results` 无 `phase` 字段）；`phases` 中 `M0a status=done`，`M0b`/`M1` 为 `status=pending` 且 `evidenceStatus="measured"`，`M2`/`M3` 为 `status=pending`（JSON 中无 `evidenceStatus` 字段）。远端 `Fzcpp/audit-lab` 为 public 仓，并已通过 **PR #35**（merge `a2badcc`）与 **PR #36**（merge `3812df3`）以 `games/audit-lab` 子模块接入 `Fzcpp/lowpoly-game` `main`（线上 `https://fzcpp.github.io/lowpoly-game/#/game/audit-lab`；本次核对根仓 `main` HEAD `3812df3`，`games/audit-lab` gitlink `da25afc`）。`extra-reports.mjs` 白名单尚未收录 M78/M79/M85/M86/M88/M96，远端公开仓最新同步与线上内容由 Chief 统一推送。
+- **MS1 收口与后续合入（全部经 Tower 独立评审后 merge）**：M71/M72/M73/M74/M75 及 **M76**（merge **`16e6763`**，ADR-022 与正式六道闸报告回填）均已合入。正式六道闸报告 `reports/ms1/ms1-audit-results.json` 与 `MS1-AUDIT-REPORT.md` 是 **`142a554` 时点**生成的快照：**闸 1 `pass`（当时扫描 84 文件）、闸 2 `pass`（当时 8 文件 33/33/0/0）、闸 3 `pass`（`l2Mode=real-lk2`，场景 A/B/C/D 全过）、闸 4 `evidence-collected-with-scope-limits`、闸 5 `open-items-documented`、闸 6 `pass`（`unexpectedCount=0`）**；`node --test test/ms1/*.test.mjs` 当前仍为 **10 pass / 0 fail / 0 skip**（本任务实测）。`142a554` 后另合入 M84（`fc12520`）、M87（`e76df34`）、M85（`0ddb4f5`）、M81（`9b90782`）、M92（`75c7a20`）、M77（`82dafdf`）、M86（`2d30d3b`）、M91（`7a49e7e`）、M94（`0009cae`）、M90（`fe09096`）、M78（`5ef7425`）、M93（`b31112b`）、M79（`48c0ab2`）、M96（`ee75ff2`）、M83（`91a1ce7`）、M88（`294d0bc`），明细见 [`docs/09-CURRENT-STATUS-AND-ROADMAP.md`](docs/09-CURRENT-STATUS-AND-ROADMAP.md) §4 与 [`docs/11-EVIDENCE-LEDGER.md`](docs/11-EVIDENCE-LEDGER.md) §14。
+- **硬门真实结论（六道闸 pass、纯 Node 对拍、白名单像素门 ≠ M0b/M1/M2/M3 整体硬门全过）**：
+  - **M0b**：M34 两次正式窗均 `windowValid=false`（历史参考中位 `76.85/54.5/29.65/31.25ms` 不作基线，账本原样保留）；M83 只改了吞吐探针方法（`segmented-median-v2`），**±25% / 负载 <60% 硬门零放宽**，新探针**尚未跑出正式 `windowValid=true` 基线账本**。M0b 干净窗基线未达成。
+  - **M1**：新增 **M90** 在远端 Chromium `140.0.7339.16`（SwiftShader，`audit-with-browser-lock` 串行浏览器锁内）**特定白名单 4 场景**（`hud-large-digits`、`mixed-cn-en-label`、`continuous-multichar`、`timer-l1-step`，每场景 2 槽）DPR1/2 × 3 对拍共 **24/24 `vsChrome` 文字四件套 PASS**（最大 `ink=0.384491030153969≤0.5`、最大 `inkMass=0.025069448862312216≤0.15`、`paint=0`、`blob=0`、`maxBoxDeltaPx=0`，600 次 L1 `measureText`/`fillText` 增量 0）——但其 `environmentLabel` 明写**非 M1 全链路组装正式达标窗**，不等于 M1 全场景/正式窗全过（含 `·` 等非白名单字符会回退 L2，同笔画字替换须靠 `textMismatches` 抓）。M47 无文本夹具 `irAlignedTemplate` 通过但 **`irOriginal` DPR2 `irVsOld` 仍未达标（`delta>4=24331`、`maxDelta=215`）**；M78 `mountIR` 接自有内核目前是**纯 Node** 对拍通过；完整 `mountIR` 正式 `windowValid=true` 窗冷挂载 `frameMs ≤20ms`、真实 DOM 盒 ≤0.5px 全场景像素门、GL 四档计数与含 backdrop 滚动 `drawMs` 均未达标/未验。**M1 整体硬门未达标**。
+  - **M2**：**M88** `src/opt-in/` 是**纯 Node 组件管理器、虚拟 DOM 模拟与 P0 轨迹比较器**（45/45 单测），不是真游戏 Chrome 双跑 P0 100%；**M86** 交付了 9 款安全巡检工具（离线测试 45/45），但 `reports/` 下尚无入库的浏览器巡检报告，且默认巡检原版 `site/` 而非 IR 接入臂。真游戏 Chrome P0 100% 双跑、`windowValid=true` 冷卡组 `frameMs ≤20–25ms` / `wallToSettled ≤40–50ms`、IR 臂 9 款 `pageerror=0` 均未验。**M2 整体硬门未达标**。
+  - **M3**：**M85** wx 包体 fail 级检查工具已合入（39/39 纯 Node 测试，含对 `games/*/site` Web 目录只读试算），但 9 款真 wx 分包构建、微信开发者工具模拟器与**真机用户亲验**四层证据未做。**M3 未开始正式验收**。
 
 各阶段核心门槛速览（完整精确数字与判定口径以 `00` §4 与 `06` 为准，严禁混用）：
 
@@ -29,8 +34,8 @@
 |---|---|---|
 | M0a | 4 款游戏（`clash-royale`、`boxhead`、`brick-breaker`、`sheep-sheep`）Top-50 **源码模板 ID** 覆盖估算：≥60% 继续组件 IR；<50% 收缩为「innerHTML reconcile 池化 + 通用实例合批 + 属性脏收敛」轻量路线；50–60% 灰区交 Chief/用户裁决 | **静态扫描已完成并合入**：最保守权重 Top-50 覆盖 100%（≥60% 门静态通过，组数 ≤50 有饱和警示，合并池非饱和最保守 Top-10 58.82%），结合 M0b 采样继续组件 IR |
 | M0b | ① 原版游戏运行时 DOM 采样归因；② 在 `c8b2f04` 干净窗（`windowValid=true`）重测 `#254` 后四块切屏五元组账本、滚动基线、真实 GL 计数与系统字体指纹抽样耗时 | ① M19 DOM 采样已合入（clash 18/18、boxhead 15/15 PASS）；② **M34 已执行两次正式窗但均 `windowValid=false`**（Attempt-2 参考中位 `frameMs` 76.85/54.5/29.65/31.25ms 仅作非正式参考不作基线），正式干净窗基线仍引用历史 `eb90fb9` 账本 |
-| M1 | 显式 `mountIR` 原型：冷挂载峰值 `frameMs` ≤20ms；定宽数值 HUD L1 更新 `kernel_step`=0、`measureText`=0、单槽 JS ≤0.05ms；DPR 1/2 双测、盒 ≤0.5px、`inkMassMax=0.15` 不放宽、内部两臂停稳 `delta>4=0`/`maxDelta≤2`；真实 GL draw 计数（剔除 Three）与 CPU `drawMs` 门全过 | **整体未达标**：M47 无文本合成夹具 `irAlignedTemplate` 双 DPR 官方 `vsChrome`（`paint=0/blob=0/maxBoxDelta=0`）与内部 `irVsOld`（`delta>4=0/maxDelta=0`）全 PASS、draw=6 不变（文字 `ink`/`inkMass` 未测）；M35 原型非独占参考窗 `syncMs` 中位 DPR1 23.7ms 且不接内核；正式窗冷挂载/GL 四档/含 backdrop `drawMs` 均未验收 |
-| M2 | 真游戏 opt-in（首选 `clash-royale`+`boxhead`，备选 `brick-breaker`）：`windowValid=true` 下冷卡组峰值 `frameMs` ≤20–25ms 且点击→完整上屏总墙钟 ≤40–50ms（同报）；对 Chrome 同源码 P0 行为对拍 100%；9 款巡检 `pageerror=0`；L3 熔断（同组件 1 秒 >5 次钉至离屏）与 O(变更槽数) 探测生效 | **未开始真游戏接入**：DOM 桥 `src/dom-bridge`（M36）、熔断 `src/runtime`/`src/fallback-policy`、M33 8 组基线差异动态证据均已就位，但未做 Chrome P0 100% 与 `windowValid=true` 双口径验收 |
+| M1 | 显式 `mountIR` 原型：冷挂载峰值 `frameMs` ≤20ms；定宽数值 HUD L1 更新 `kernel_step`=0、`measureText`=0、单槽 JS ≤0.05ms；DPR 1/2 双测、盒 ≤0.5px、`inkMassMax=0.15` 不放宽、内部两臂停稳 `delta>4=0`/`maxDelta≤2`；真实 GL draw 计数（剔除 Three）与 CPU `drawMs` 门全过 | **整体未达标（局部子项证据增强）**：M47 无文本夹具 `irAlignedTemplate` 双口径 PASS、draw=6；**M90** 白名单 4 场景含文字 L1 在远端 Chromium 像素参考环境 `vsChrome` 四件套 24/24 PASS（最大 ink 0.3845、inkMass 0.02507）但非全场景/正式窗；M78 `mountIR` 接自有内核纯 Node 对拍误差 0px；正式窗冷挂载、Chrome DOM 盒全场景、`irOriginal` DPR2 `irVsOld`、GL 四档与含 backdrop `drawMs` 均未验收 |
+| M2 | 真游戏 opt-in（首选 `clash-royale`+`boxhead`，备选 `brick-breaker`）：`windowValid=true` 下冷卡组峰值 `frameMs` ≤20–25ms 且点击→完整上屏总墙钟 ≤40–50ms（同报）；对 Chrome 同源码 P0 行为对拍 100%；9 款巡检 `pageerror=0`；L3 熔断（同组件 1 秒 >5 次钉至离屏）与 O(变更槽数) 探测生效 | **纯 Node 管理层与巡检工具已备，真游戏接入验收未做**：M88 `src/opt-in`（45/45 纯 Node 测试）、M81 AIR1→M20 桥、M77 快路径、M86 巡检工具（离线 45/45，无入库浏览器报告）已合入；真游戏 Chrome P0 100%、`windowValid=true` 冷卡组计时与 IR 臂 9 款 `pageerror=0` 未验 |
 
 ## 2. 实测快照速览
 
@@ -94,7 +99,7 @@
 - 系列统一账本的四块切屏峰值 `frameMs` **97.5 / 48.6 / 72.0 / 34.2 ms**（冷卡组 / 冷对战 / 稳卡组 / 稳对战）、`Lp` **47.9 / 25.9 / 39.65 / 22.25 ms**、`row.t` **115.7 / 72.7 / 86.95 / 53.35 ms**，测自 **`eb90fb9`（HFLUSH-1 off 臂，`windowValid=true`）**。
 - 该账本**早于 #254 `backdrop-filter` 边缘修复（squash `0425afe`）**，而锁定基线 `c8b2f04` 已包含 #254。**M34 已执行两次正式持锁重测并合入报告（`reports/baseline/c8b2f04-four-blocks.json`、`BASELINE-CLEAN-WINDOW-REPORT.md`），但两次 `windowValid` 均为 `false`**（postWindow 宿主探针最大偏差 50.6%/51.2% 超 ±25%，锁外 CPU post/pre 为 0.9636/1.3069，Attempt-1 另有负载 74.64%），按协议已停止重跑且未放宽门。因此在拿到正式 `windowValid=true` 报告前，四块切屏数字一律标注为「**历史 `eb90fb9` 参照账本**」，M34 Attempt-2 的参考中位 `frameMs` **76.85 / 54.5 / 29.65 / 31.25 ms** 必须标注「**M34 `windowValid=false` 无效窗参考值**」且不得当基线（M34 真实鼠标 `pointerUpSyncMs` 169.25ms 计入 `row.t` 不计入峰值 `frameMs`，与历史 `dispatchEvent` 口径不同）。脏窗 26.1fps（`preChromeCount=16`）永远不作基线。
 
-### 2.5 MS1 阶段新增合入报告速览（详细数字与边界见 `11` §6～§13）
+### 2.5 MS1 阶段已合入报告速览（详细数字与边界见 `11` §6～§13；`142a554` 后批次见 §2.6 与 `11` §14）
 
 | 报告目录（相对 `audit/`） | 来源 | 核心实测结论【报告实测 / 代码实证】 | 适用边界 |
 |---|---|---|---|
@@ -104,7 +109,21 @@
 | `reports/mountir/`（`mountir-results.json`、`MOUNTIR-PROTOTYPE-REPORT.md`） | M35 | 经 M27 真 AIR1 装载（11 模板/28 槽）；非独占参考窗 HUD L1 burst `measureText=0`、`kernel_step=0`（原型不加载布局内核），K=100 摊销 mean 0.00100/0.00143ms；冷挂载 `syncMs` 中位 DPR1 23.7ms / DPR2 18.3ms | 腾讯云非独占参考窗（`chromeLockHeld=false`），`syncMs` 波动跨 20ms，未做 Chrome 像素 golden 对拍，非 M1 达标 |
 | `reports/state-patches/`（`state-patches-results.json`、`STATE-PATCHES-REPORT.md`） | M50 | 幂等全集覆盖补丁：5 夹具 60 组合、25,000 随机序列（136,480 次应用）0 失配，Chrome 反向自检 60/60（416 字段 <1e-4）100%，16B 热路径与 M14 60,000 对逐字节相等；M50 R2 独立评审另做 **200 万**条随机序列（含 100 万 B→A 链）三路径逐字节全等 | `box-shadow`/`background-image`/`filter` 参数行等在 `skippedProperties` 中明示未覆盖；评审压测数与报告 JSON 字段分开引用 |
 | 自有 Rust crate（无浏览器报告，见 `crates/` 与 `src/font-shaper-rs`） | M72（已合入 merge `d359d8e`）/ M71（已合入主干 merge `142a554`，分支最终提交 `25fd181`） | M72：`cargo test --offline` **7 passed / 0 failed**、Node wasm 测试 **7 pass / 0 fail / 0 skip**（只读 `arial.ttf`/`segoeui.ttf`/`msyh.ttc` 实测非 skip），wasm **105,858 B**；M71：`cargo test --offline` **45 passed / 0 failed**（35 移植单测 + 10 `audit_abi` 单测，临时 `CARGO_TARGET_DIR` 实测并删除），`node --test test/kernel/*.test.mjs` 无外部变量 **24 pass / 0 fail / 0 skip**；历史 12 组盒对拍最大误差 **0.000000px**、1001 盒输出读取微基准从 LKO2 解码 0.2663ms 降至共享 `Float32Array` 直读 0.0236ms（约 11.3x）为分支早期交付时点口径；主干 wasm **677,514 B**、SHA-256 `f43bf2e27a9c80e8f98d1bfa4ca1ae7265db5d663e570f9dce2a37c45e5bf7c6` | 均为纯 Node/`cargo` 无浏览器证据；两个 crate 均已合入主干并纳入闸 2（闸 2 逐文件测试合计 **33 pass / 0 fail / 0 skipped**）；尚未接入浏览器 `mountIR` 做正式窗端到端验收 |
-| `reports/ms1/`（`ms1-audit-results.json`、`MS1-AUDIT-REPORT.md`） | M73（已合入 merge `7cc4dcb`；在含 M71/M74/M75 的主干基点重跑生成） | 六道闸状态：闸 1 **pass**（`src/` 扫描 84 文件 `node:` 导入 0，`target/` 跟踪 0、字体二进制 0）、闸 2 **pass**（M71+M72 均在，8 文件 tests=33/pass=33/fail=0/skipped=0）、闸 3 **pass**（`l2Mode = real-lk2`，场景 A/B/C/D 全过；600 次 L1 更新 `kernel_step=0`/`sendDelta=0`，mock GL 增量上传 `30,480 B` 占全量基线 **1.2402%**；纯槽更新 Node 批摊薄 0.01329ms/次为非正式窗参考）、闸 4 **evidence-collected-with-scope-limits**、闸 5 **open-items-documented**（M34 `windowValid=false`，已知未达标 5 项、待正式浏览器窗清单 7 项）、闸 6 **pass**（`unexpectedCount=0`） | 纯 Node 工程自检与证据汇总（`executionMode=pure-node-no-browser`），**不是** M0b/M1/M2 正式硬门通过证明；尚未启动 Chrome 跑组装场景像素/计时门 |
+| `reports/ms1/`（`ms1-audit-results.json`、`MS1-AUDIT-REPORT.md`） | M73（merge `7cc4dcb`；**M76** merge `16e6763` 在 `142a554` 基点重跑生成） | 六道闸状态：闸 1 **pass**（`142a554` 时点 `src/` 扫描 84 文件 `node:` 导入 0；当前 `294d0bc` 已 91 个 `.mjs`）、闸 2 **pass**（8 文件 tests=33/pass=33/fail=0/skipped=0）、闸 3 **pass**（`l2Mode = real-lk2`，场景 A/B/C/D 全过；600 次 L1 `kernel_step=0`，mock GL 上传 30,480 B 占 1.2402%）、闸 4 **evidence-collected-with-scope-limits**、闸 5 **open-items-documented**、闸 6 **pass**（`unexpectedCount=0`） | `142a554` 时点纯 Node 工程自检快照（`executionMode=pure-node-no-browser`），**不是**当前代码全量重跑或 M0b/M1/M2 硬门通过证明 |
+
+### 2.6 `142a554` 后持续自治批次报告与纯 Node 证据速览（详见 `11` §14）
+
+| 来源任务（merge SHA） | 关键落盘报告 / 代码路径 | 核心实测或实跑结论（全部本任务读 JSON 或纯 Node 实跑核对） | 适用边界 |
+|---|---|---|---|
+| M84（`fc12520`） | `reports/remote-verify/linux-chromium-results.json`、`REMOTE-VERIFY-REPORT.md` | 远端 Linux Node `v22.14.0` 与 Chromium `140.0.7339.16` 下自有 wasm `overallPass=true`：跨环境 4 组场景 Float32 逐位一致（60/60/20/70 个值误差全 0）、100 次 delta 对 Clean Full 0px、`memory.grow` 后无 detached 崩溃，3 款系统字体 5 组换行行数 5/5 一致；**但当时独立 clone 无外部基线 `npm test` 为 tests 1227 / pass 1147 / fail 1 / skip 79** | 远端功能/数值确定性验证（非计时窗）；独立 clone 的 1 fail（`r2-regression` `baseline root required`）是 M87 前历史事实，已由 M87 修复 |
+| M90（`fe09096`） | `reports/text-pixel-gate/text-pixel-gate-results.json`、`TEXT-PIXEL-GATE-REPORT.md`（+26 PNG） | 远端 Chromium 140 SwiftShader 固定像素参考环境，4 个白名单纯 L1 场景 × 3 对拍 × DPR1/2 = **24/24 `vsChrome` 文字四件套 PASS**：最大 `ink=0.384491030153969`（≤0.5）、最大 `inkMass=0.025069448862312216`（≤0.15）、`paint=0`/`blob=0`/`maxBoxDeltaPx=0`；内部自洽 `irVsOld` 8/8 全 0；600 次 L1 `measureText`/`fillText` 增量 0/0、每步 WebGL draw 1；负对照 `teethVerified=true` | `environmentLabel` 明确「非 M1 全链路组装正式达标窗」；特定白名单夹具，不等于 M1 全场景/正式窗全过；含 `·` 等非白名单字符会落 L2 |
+| M78（`5ef7425`） | `prototypes/mountir/{own-kernel-bridge,own-kernel-session,font-metrics-provider}.mjs`、`tools/mountir/run-own-kernel-check.mjs`（**无入库报告 JSON**） | 本任务实跑纯 Node CLI：`pass=true`、`browserLaunched=false`；3 组 bridge 场景对 Clean Full 与基线 LK2 误差 0px；600 次定宽 L1 `wasmAuditStepDelta=0`（负对照去 L1/去宽限变 1）；非定宽折行使文本高 42→126px 走真实 `updateDelta`；100 步随机序列 `maxCleanFullErrPx=0`；`test/mountir-kernel` **27/27** | 纯 Node WebAssembly 对拍；默认 `kernelMode` 仍兼容旧原型（不挂内核），浏览器 `windowValid=true` 正式窗冷挂载/像素/盒门未验 |
+| M79（`48c0ab2`）/ M96（`ee75ff2`） | `src/font-shaper-rs/{l1-bridge,sfnt-info}.mjs`；`tools/rust-font-baker/`（`RFA1-FORMAT.md`、`bake-rfa1.mjs` 等） | 纯 Node 测试：`test/font-shaper-rs` **35/35**、`test/text-l1` **49/49**、`test/rust-font-baker` **13/13**（均 0 skip）。`.rfa1` 固定头 96 B、f32 advance/kern、codePoint 迭代与缺失返回 -1/NaN 契约 | 均为纯 Node 证据；FontShaper 是单 face pair kern（无 GSUB `liga`/跨字体 fallback），RFA1 与 M56 Canvas `.fbm1` 是两套口径不可混表 |
+| M81（`9b90782`）/ M77（`82dafdf`）/ M91（`7a49e7e`）/ M94（`0009cae`） | `src/runtime/air1-runtime-bridge.mjs`、`slots-update.mjs`、`dirty.mjs`；`src/dom-bridge/innerhtml-bridge.mjs` | 纯 Node 测试：`runtime-adapter` **21/21**（9 个真实 AIR1 包累加 135 模板/204 槽：映射 198、直接挂载 129，`compiled-ir` 的 clash 文本 L1 槽数 0 因非隔离且偏移合成）、`runtime-l1` **13/13**、`runtime-dirty-perf` **7/7**、`dom-bridge` **111/111**（M77 专项 23/23） | 全部纯 Node；M81 对合成偏移包打 `synthetic-layout-v1` 标记且不强放文本 L1；未做真游戏 Chrome P0 或正式窗计时 |
+| M85（`0ddb4f5`）/ M86（`2d30d3b`） | `tools/wx-package-gate/`（3 文件）；`tools/safety-audit/`（3 文件）——**均无入库报告 JSON** | 纯 Node 测试：`wx-package-gate` **39/39**（含 5 个 `games/*/site` Web 目录只读试算，`switch-lab` 5,385,453 B 正确判超 4 MiB fail）；`safety-audit` **45/45**（离线单测） | M85 是 Web 目录试算非 wx 分包验收；M86 的 45/45 是离线单测，**未跑真浏览器 9 款巡检**，无入库巡检结果 |
+| M83（`91a1ce7`） | `tools/bench-baseline/{probe-sampling,probe-method-sim}.mjs`、改 `probe.mjs`/`wrapper.mjs`；报告仍在 `reports/baseline/`（M34 原文件未动） | `segmented-median-v2`（9 段×5 pass median-of-medians，CV<3% 预热）设为默认探针方法；**±25% / [0.75,1.25] / 负载 <60% 零放宽**；离线模拟（120 trials）干净冷启动压力下 v2 `windowValidRatePct=100%` vs legacy **2.5%**，持续吞吐下跌 20%–70% 两者 `postWindowFail25Rate` 均 **100%**；`test/bench-baseline` **23/23** | 模拟数字来自离线虚拟时钟模型；**M34 历史 `windowValid=false` 账本未改，新探针正式 `windowValid=true` 基线账本尚未跑出** |
+| M88（`294d0bc`） | `src/opt-in/`（4 文件）与 `test/opt-in/`（**无入库报告 JSON**） | `test/opt-in` **45/45 pass / 0 fail / 0 skip**（虚拟 DOM 1500 步 + 7 种子×1200 步双模拟 `passRate=1`、1s 第 6 次 L3 熔断钉住/离屏解钉、O(\|Δ\|) 槽追踪、P0 trace 比较器负对照有牙） | **纯 Node 组件管理器与 P0 轨迹比较器**（虚拟 DOM 模拟），不是真游戏 Chrome 双跑 P0 100% 硬门通过 |
+| M87（`e76df34`）/ M92（`75c7a20`）/ M93（`b31112b`）/ M76（`16e6763`） | 对应 `test/kernel`、`test/css-state-compiler`、`test/ms1`、`test/repro` 测试文件 | 纯 Node 测试稳定性与自包含修复：M87 后无外部变量 `test/kernel` **24/24**（0 skip）；M92 P1-3 三段 best-of-5 阈值未放宽（`test/css-state-compiler` **40/40**）；M93 mini-DOM 微任务投递与 best-of-7 参考计时（正式 M1 0.05ms 门常量不变） | 测试 harness 治理，不改变任何 `00`/`06` 硬门数值；M76 为文档/报告回填 merge |
 
 ## 3. 文档导航（精确文件名白名单）
 
@@ -122,10 +141,10 @@
 | [`docs/06-QUALITY-GATES-AND-MILESTONES.md`](docs/06-QUALITY-GATES-AND-MILESTONES.md) | 四维等价验收、防假绿工具链陷阱、干净窗正式 A/B 协议、真实 GL 计数包装器、audit 自有基准 harness、M0a→M3 完整里程碑门 |
 | [`docs/07-WEIXIN-PLATFORM-CONSTRAINTS.md`](docs/07-WEIXIN-PLATFORM-CONSTRAINTS.md) | 微信包体、JSVM、wasm、WebGL 矩阵、纹理上传、字体与文本、显存性能约束与证据分层（附官方 URL） |
 | [`docs/08-BASELINE-DIVERGENCES.md`](docs/08-BASELINE-DIVERGENCES.md) | typora `c8b2f04` 静态审计 8 组缺陷（已回填 M33 动态实测结论）与历史防回潮清单全表 |
-| [`docs/09-CURRENT-STATUS-AND-ROADMAP.md`](docs/09-CURRENT-STATUS-AND-ROADMAP.md) | MS1 停点（方案 A）与六道闸、26 个 `src/` 模块与工具/crate 资产清单、MS1 验收后待用户拍板的下一阶段候选方向 |
-| [`docs/10-ENGINEERING-HANDBOOK.md`](docs/10-ENGINEERING-HANDBOOK.md) | 工程操作手册：公开仓双 `.git` 轨同步与 `audit-lab` 总站子模块发布、LF/`.gitattributes`、GitHub API/推送认证纪律、腾讯云执行机操作与排障 |
-| [`docs/11-EVIDENCE-LEDGER.md`](docs/11-EVIDENCE-LEDGER.md) | 证据台账：M0a/M0b/M21 及 M33/M47/M57/M34/M35/M71/M72/M50 与 MS1 正式六道闸实测原始文件位置、环境指纹、口径限制与硬门差距对照 |
-| [`docs/DECISIONS.md`](docs/DECISIONS.md) | ADR-001～ADR-022 拍板决策、证据与理由、被否替代方案与可推翻条件（含 ADR-021 Rust 自有化与 ADR-022 公开开源发布/许可证对齐主仓/`audit-lab` 接入总站） |
+| [`docs/09-CURRENT-STATUS-AND-ROADMAP.md`](docs/09-CURRENT-STATUS-AND-ROADMAP.md) | 当前持续自治推进阶段（ADR-023）与 MS1 方案 A 演进、六道闸快照、27 个 `src/` 模块与 22 个 `tools/` 目录/crate 资产清单、持续推进方向与止损准则 |
+| [`docs/10-ENGINEERING-HANDBOOK.md`](docs/10-ENGINEERING-HANDBOOK.md) | 工程操作手册：公开仓双 `.git` 轨同步与 `audit-lab` 总站子模块发布、新工具目录 CLI 入口、LF/`.gitattributes`、GitHub API/推送认证纪律、腾讯云执行机操作与排障 |
+| [`docs/11-EVIDENCE-LEDGER.md`](docs/11-EVIDENCE-LEDGER.md) | 证据台账：M0a/M0b/M21、M33/M47/M57/M34/M35/M71/M72/M50、MS1 六道闸与 §14 `142a554` 后持续自治批次（M76–M96）证据索引、验证层级与整体硬门差距对照 |
+| [`docs/DECISIONS.md`](docs/DECISIONS.md) | ADR-001～ADR-023 拍板决策、证据与理由、被否替代方案与可推翻条件（含 ADR-021 Rust 自有化、ADR-022 公开开源发布与 ADR-023 持续自治推进授权） |
 
 推荐阅读顺序：`AGENTS.md` → 本 `README.md` → `00` → `01` → `DECISIONS.md` → `09`（当前状态）→ 按任务选读 `02`～`08`、`10`（工程操作）、`11`（证据台账）。若并行期本 worktree 尚未合入 `09`/`10`/`11`，可先读 `10` 对应的 `AGENTS.md` §2A/§5A/§7 规则。
 
@@ -142,8 +161,8 @@ audit/                          # 在根仓本地 tower-base-20261224 上的路�
 ├── README.md                   # 本文件
 ├── AGENTS.md                   # 执行 agent 硬约束
 ├── docs/                       # 固定白名单 13 篇：00～11（11 篇编号文档）与 DECISIONS.md（严禁新建第 14 篇）
-├── test/                       # node --test 自动发现全部 *.test.mjs（smoke.test.mjs + 44 个功能测试子目录）
-│   └── smoke.test.mjs          # 包配置、锁定清单、.gitignore、13 篇文档白名单链接与口径锚点（含 ADR-001～022）、AGENTS 5A 检查
+├── test/                       # node --test 自动发现全部 *.test.mjs（smoke.test.mjs + 54 个测试子目录）
+│   └── smoke.test.mjs          # 包配置、锁定清单、.gitignore、13 篇文档白名单链接与口径锚点（含 ADR-001～022 检查，ADR-023 已向后兼容并存）、AGENTS 5A 检查
 ├── crates/                     # audit 自有 Rust crate（ADR-021；源码 + Cargo.lock + dist/*.wasm 入库，target/ 永不入库）
 │   ├── audit-font-shaper/      # 已合入（M72，merge d359d8e）：字体度量整形（ttf-parser），wasm dist/audit_font_shaper.wasm = 105,858 B
 │   │   ├── Cargo.toml, Cargo.lock, .gitignore（/target）
@@ -153,32 +172,33 @@ audit/                          # 在根仓本地 tower-base-20261224 上的路�
 │                               #   wasm dist/audit_layout_kernel.wasm = 677,514 B（sha256 f43bf2e2…7c6）；src/audit_abi.rs 自有零拷贝 ABI
 │                               #   cargo test --offline 45 passed / 0 failed（临时 CARGO_TARGET_DIR，target/ 永不入库）
 ├── kernel/                     # 已合入主干（随 M71 merge 142a554）browser-safe 绑定层（session.mjs：createAuditKernelSession）
-├── src/                        # 26 个模块目录均已合入主干（全部 .mjs 实测 0 个 node: 导入）：
-│   ├── ir/, ir-loader/, package-validator/         # AIR1 容器/槽位/LK2 5B 补丁、M27 装载器、M67 包校验
-│   ├── runtime/, contracts/, transition/           # M20 实例/脏/G0/槽/熔断核心、M61 常量转换、M52 过渡插值
+├── src/                        # 27 个模块目录均已合入主干（91 个 .mjs 实测 0 个 node: 导入）：
+│   ├── ir/, ir-loader/, package-validator/         # AIR1 容器/槽位/LK2 5B 补丁（M94 增量合并）、M27 装载器、M67 包校验
+│   ├── runtime/, contracts/, transition/, opt-in/  # M20 运行时（含 M81 air1-runtime-bridge、M91 固定外框、M94 dirty 缓存）、M61、M52、M88 opt-in 管理与 P0 trace
 │   ├── lk2/, lk2-pool/, layout-l2/, layout-scheduler/ # LK2/LKO2 编解码与 oracle 会话、ID/租约池、M48 L2 桥、M28 调度器
-│   ├── field-mapper/, text-l1/, text-pack/, font-shaper-rs/ # 样式字段/渐变映射、advance 缓存与 pen、128B TexInstance 打包、M72 字体加载器
-│   ├── reconcile/, reconcile-ir/, dom-bridge/      # M24 keyed reconcile、M63 片段桥与提交合并、M36 DOM 桥（已合入）
+│   ├── field-mapper/, text-l1/, text-pack/, font-shaper-rs/ # 样式/渐变映射、advance 缓存与 pen、TexInstance 打包、M72+M79 字体加载与 l1-bridge/sfnt-info
+│   ├── reconcile/, reconcile-ir/, dom-bridge/      # M24 reconcile、M63 片段桥、M36+M77 DOM 桥（textOnly/emptyClear 快路径）
 │   ├── event-geometry/, scroll-controller/, template-matcher/, viewport-env/ # 事件路由/几何读守卫、滚动、模板匹配、环境依赖追踪
 │   ├── render-plan/, scene-assembler/, gpu-uploader/, perf-gate/, fallback-policy/ # 合批绘制序、场景组装与脏批次、VBO 上传与 GL 包装、硬门判定、熔断策略
-├── prototypes/                 # 已合入原型目录：batch（M21）、mountir（M35）、pixel-gates（M47）、text-batch（M58）
+├── prototypes/                 # 已合入 4 个原型目录：batch（M21）、mountir（M35 + M78 自有内核接入）、pixel-gates（M47）、text-batch（M58）
 ├── cases/
 │   └── baseline-divergences/   # 已合入（M29）：8 组基线差异离线 HTML 夹具
-├── tools/                      # 已合入 17 个工具目录（离线/测试工具可用 node:*，不进运行包）：
+├── tools/                      # 已合入 22 个工具目录（离线/测试工具可用 node:*，不进运行包）：
 │   ├── m0/, m0b/, m1/, harness/                    # M0a 静态扫描、M0b DOM 采样、M21 批原型驱动、M23 计时/GL/探针 harness
 │   ├── compiler/, state-baker/, lk2-baker/, font-baker/, aot-bundler/, css-state-compiler/ # 离线编译与烘焙工具
-│   ├── bench-baseline/, mountir/, repro/, pixel-gates/, golden-compare/, text-batch/, ms1/ # 基线、mountIR、差异、像素门、判定器、文字批、MS1 六道闸（M73）
-├── reports/                    # 已落盘 14 个报告目录（证据留档只读引用，勿手改数字）：m0a, m0b, m1, compiled-ir, baseline, mountir,
-│                               #   divergences, pixel-gates, golden-selftest, state-patches, lk2-prebake, font-bake, text-batch, ms1
-│                               #   【M73 已合入 merge 7cc4dcb；reports/ms1/ 正式六道闸报告已由 run-ms1-audit.mjs 在主干生成】
+│   ├── bench-baseline/, mountir/, repro/, pixel-gates/, golden-compare/, text-batch/, ms1/ # 基线（M34+M83）、mountIR（M35+M78）、差异、像素门、判定器、文字批、MS1 六道闸（M73）
+│   └── remote-verify/, wx-package-gate/, safety-audit/, text-pixel-gate/, rust-font-baker/  # 新增 5 个：M84 远端验证、M85 wx 包体门、M86 安全巡检、M90 文字像素门、M96 .rfa1 预烘
+├── reports/                    # 已落盘 16 个报告目录（证据留档只读引用，勿手改数字）：m0a, m0b, m1, compiled-ir, baseline, mountir,
+│                               #   divergences, pixel-gates, golden-selftest, state-patches, lk2-prebake, font-bake, text-batch, ms1,
+│                               #   remote-verify（M84）, text-pixel-gate（M90）；reports/ms1/ 为 142a554 时点正式快照（M76 生成）
 └── out/, verify-output/, .cache/ # 本地临时产物目录（gitignore 忽略，绝不提交）
 
 平级独立工程（在主检出与 Tower tower-base 跟踪线中的位置如下；根仓 main 接入形态见 ADR-022 与 §6）：
-../audit-lab/                   # 公开开源仓 Fzcpp/audit-lab 的本地工作树（自带内层 .git；根仓 main 上另以 games/audit-lab 子模块接入）：
+../audit-lab/                   # 公开开源仓 Fzcpp/audit-lab 的本地工作树（自带内层 .git；根仓 main 上以 games/audit-lab 子模块接入，PR #35/#36 已合入）：
                                 #   index.html / app.css / app.js（M30 UI + M46 #/m0b、#/experiments 分区均已合入）
                                 #   tools/refresh.mjs（收集 ../audit/reports/** 到 data/report.json，LF 规范化）
                                 #   tools/build.mjs（拷到 site/ 并把 ?v= 重写为内容 sha256 前 10 位）
-                                #   test/、data/report.json（当前含 5 条 experiments）、site/（构建产物不提交）
+                                #   test/、data/report.json（当前含 8 条 experiments）、site/（构建产物不提交）
 ```
 
 产物目录 `out/`、`verify-output/`、`.cache/`、各 Rust crate 的 `target/` 以及 `audit-lab/site/` 只在本地生成；`audit` 的 `out/`/`verify-output/`/`.cache/` 已被根 `.gitignore` 忽略、`target/` 已被各 crate 的 `.gitignore` 忽略，**绝不提交，也绝不用 `git add -f` 强制添加**（`crates/*/dist/*.wasm` 是要求入库的发布产物，不在忽略之列）。
@@ -189,13 +209,18 @@ audit/                          # 在根仓本地 tower-base-20261224 上的路�
 
 | 命令 | 等价底层命令 / 类型 | 说明与当前预期 |
 |---|---|---|
-| `npm test` | `node --test` | **纯 Node 全量测试，随时可跑**：不启动浏览器、不占 `.team/chrome.lock` 或 `.team/slots`、不访问网络；无外部 `typora-wt-audit`/`games` 兄弟目录时个别依赖外部基线的集成测试按设计 `skip`（早期腾讯云独立 clone 实测 0 fail / 5 skip；MS1 收口主干在带 `AUDIT_TYPORA_ROOT` 与 `AUDIT_GAMES_ROOT` 下实测 **tests 1214 / pass 1214 / fail 0 / skipped 0**），核心逻辑与 smoke 全过。改任何代码必须跑全量 `npm test`，新增测试只需放 `test/<name>.test.mjs`，不要改 `package.json` |
+| `npm test` | `node --test` | **纯 Node 全量测试**：不启动浏览器、不占 `.team/chrome.lock` 或 `.team/slots`、不访问网络（个别测试只读本机 `games/` 目录或系统字体）；无外部 `typora-wt-audit`/`games` 兄弟目录时依赖外部基线的集成测试按设计 `skip`（早期独立 clone 曾记 5 skip，M87 已把 kernel 测试强 assert 改为自有内核自包含验证、无外部变量 `test/kernel` 24/24 非 skip）。带 `AUDIT_TYPORA_ROOT=D:/Projects2027/lowpoly-game/typora-wt-audit` 与 `AUDIT_GAMES_ROOT=D:/Projects2027/lowpoly-game/games` 的全量实测数字：早期 `142a554` 快照为 **1214 pass / 0 fail / 0 skip**（历史时点），当前 `294d0bc` 基线实测 **tests 1530 / pass 1530 / fail 0 / skipped 0**（见 `docs/11` §14.1）。改代码必须跑全量 `npm test`，新增测试放 `test/<name>.test.mjs` 或子目录，不要改 `package.json` |
 | `node tools/ms1/run-ms1-audit.mjs` | 纯 Node 脚本（含 WebAssembly.instantiate 与逐文件 `node --test`，不启浏览器） | **MS1 六道闸验收报告生成**（M73 已合入 merge `7cc4dcb`）：默认写 `reports/ms1/`（`ms1-audit-results.json` 与 `MS1-AUDIT-REPORT.md`）。正式重跑带 `AUDIT_TYPORA_ROOT` 与 `AUDIT_GAMES_ROOT`；非正式试跑请传 `--out out/ms1-check` 避免覆盖正式报告（注意闸 6 检查 git status，工作区有非 ms1 路径改动时 `unexpectedCount` 会非 0）。当前主干正式报告：闸 1/2/3/6 `pass`（闸 3 `l2Mode=real-lk2`、闸 6 `unexpected=0`），闸 4 `evidence-collected-with-scope-limits`，闸 5 `open-items-documented` |
 | `node tools/m0/analyze.mjs` 或 `npm run m0:template-scan` | `node tools/m0/analyze.mjs`（纯 Node，已可用） | **M0a 静态模板覆盖率扫描**（M15/M32 已实现落盘，不再是缺失模块）：默认扫描 M0a 四款游戏并写 `reports/m0a/`。支持 `--games id1,id2`、`--games-root <dir>`、`--out <dir>`、`--top 10,20,50`、`--top-list <n>`、`--generated-at <YYYY-MM-DD>`（不支持 `--typora-root`，纯静态扫描不读 typora）。**日常验证/试跑请显式加 `--out out/m0a-check` 到已被 gitignore 的目录**，避免覆盖已提交的 `reports/m0a/` 正式报告；需要游戏源码根时按 §7 四级解析（本机可用 `D:/Projects2027/lowpoly-game/games`） |
 | `node tools/m0b/run-probe.mjs --games clash-royale,boxhead --out out/m0b-check` | 启动 Chrome（Playwright 只读复用 `typora-wt-audit`） | **M0b 运行时 DOM 采样**（已实现）：只有任务单明确授权浏览器门时才可运行；自动申请主根 `.team/slots/` 1 个槽（槽满或存在 `chrome.lock` 时按规则等待），`CHROME` 环境变量可指定本机 Chrome（默认 `C:/Program Files/Google/Chrome/Application/chrome.exe`），playwright 从只读 `typora-wt-audit/node_modules` 解析。不传 `--out` 默认写 `reports/m0b/` |
 | `node tools/m1/run-batch-prototype.mjs` | 启动 Chrome 跑批原型对拍 | **M21 批原型复测**：仅任务单授权浏览器门时运行，自动申请 `.team/slots/` 槽并遵守 `chrome.lock` 避让；支持 `--k <次数>`（默认 200）、`--lock-poll-ms`、`--lock-max-wait-ms`；产物写 `reports/m1/`（试验后注意 `git status`，不要误提交非正式重跑覆盖的报告） |
 | `cd ../audit-lab && npm test` | `node --test`（在 `audit-lab/` 下） | 看板纯 Node 测试（M46 合入后测试集已扩展，以实际运行 TAP 摘要为准），不启浏览器、不联网 |
-| `cd ../audit-lab && npm run refresh && npm run build` | `node tools/refresh.mjs` → `node tools/build.mjs` | 收集 `../audit/reports/**` 生成 `data/report.json`（统一 LF 规范字节保证跨平台一致），再把看板静态文件拷到 `site/` 并将 `?v=` 重写为内容 sha256 前 10 位。当前已提交 `data/report.json` 已含 M0b（含顶层 `m0b` 节点）、M1 批原型、`mountIR`、M33 差异、M34 基线共 5 条 `experiments`，前端 `#/m0b` 与 `#/experiments` UI 已由 M46 合入（见 `../audit-lab/README.md`） |
+| `node tools/mountir/run-own-kernel-check.mjs` | 纯 Node `WebAssembly.instantiate`（M78，已合入 merge `5ef7425`） | **自有 Rust 内核 + FontShaper 接入 `mountIR` 纯 Node 自检**：不启动浏览器；带 `AUDIT_TYPORA_ROOT`（或 `--baseline-root`）时额外对拍基线 LK2 wasm；支持 `--out <dir或json文件>`（拒绝写进 `reports/`）、`--font`、`--seed`（默认 `20261224`）、`--synthetic`（强制合成 advance 表自包含）。`pass=true` 时退出码 0 |
+| `node tools/wx-package-gate/check-wx-package.mjs --dir <目录>`（或 `--zip <zip路径>`） | 纯 Node 包体检查（M85，已合入 merge `0ddb4f5`） | **wx fail 级包体门检查**：参数 `--dir`/`--zip`、`--manifest <game.json路径>`、`--json <输出json路径>`（试跑请写系统临时目录或 `out/`）；主包 ≤4 MiB（3.8 MiB 仅 warn）、总包 ≤30 MiB、独立分包 ≤4 MiB、普通分包默认 >4 MiB 判 fail（无 CLI 绕过）。退出码：0 全过、1 尺寸超限、2 参数/manifest/IO 错误 |
+| `node tools/safety-audit/run-safety-audit.mjs [--games id1,id2] [--out <dir>]` | 启动 Chrome 跑 9 款安全巡检（M86，已合入 merge `2d30d3b`） | **9 款 `pageerror`/崩溃/白屏巡检工具**（**需任务单明确授权浏览器门**，本纯文档任务禁跑）：默认 9 款 `GAME_IDS`（不含 `switch-lab`），默认 `--out` 为 `audit/out/safety-audit/`（严禁指向 `games/` 或 `reports/`）；`--root`（含 `games/` 的 lowpoly-game 根）、`--url-base`、`--playwright-root`/`AUDIT_PLAYWRIGHT_ROOT`、`--typora-root`、`--skip-lock-check`（仅 Chief 外层统一管槽时用） |
+| `node tools/rust-font-baker/bake-rfa1.mjs --font <字体.ttf/.ttc> --out <目录> [--face-index N] [--font-size 16] [--codepoints-from <manifest.json>] [--codepoints "0x20..0x7E"] [--kern-scope ascii+common]` | 纯 Node + `audit_font_shaper.wasm`（M96，已合入 merge `ee75ff2`） | **离线 `.rfa1` advance/kern 预烘**：纯 Node 不启动浏览器；`--font` 与 `--out` 必填（试跑 `--out` 用系统临时目录或 `out/`），产 `<name>.rfa1` + `meta.json`；Rust 单 face pair kern 口径（非 M56 Canvas `.fbm1` 口径） |
+| `node tools/text-pixel-gate/run-text-pixel-gate.mjs [--host audit-tencent] [--report-dir <dir>]`（浏览器像素门） | SSH 远端 Chromium 或 `--local`（M90，已合入 merge `fe09096`） | **含文字白名单 L1 像素门**：**需任务单明确授权浏览器门**（纯文档任务禁跑）；默认经 SSH 在 `audit-tencent` 远端用 `/usr/local/bin/audit-with-browser-lock` 执行并写 `reports/text-pixel-gate/`（非正式试跑务必传 `--report-dir out/text-pixel-gate` 避免覆盖入库报告；`--local` 在本机跑浏览器）。判定结果不等于 M1 全场景/正式窗通过 |
+| `cd ../audit-lab && npm run refresh && npm run build` | `node tools/refresh.mjs` → `node tools/build.mjs` | 收集 `../audit/reports/**` 生成 `data/report.json`（统一 LF 规范字节保证跨平台一致），再把看板静态文件拷到 `site/` 并将 `?v=` 重写为内容 sha256 前 10 位。当前已提交 `data/report.json` 含 **8 条 `experiments`**（M0b×2、M1×5、M33 divergences×1；由 M38 白名单 + 后续扩展收集），前端 `#/m0b` 与 `#/experiments` UI 已由 M46 合入（见 `../audit-lab/README.md`）。`audit-lab` 根仓子模块发布由 Chief 执行 |
 
 ### audit-lab 本地 HTTP 预览
 
@@ -230,8 +255,8 @@ python -m http.server 8766 --directory site
 
 ### 6.2 轨道二：独立公开开源仓与主检出内层 `.git`
 
-- **`audit` 内层独立 `.git`**：在主检出 `D:\Projects2027\lowpoly-game\audit` 目录里存在一个独立的内层 `.git`，它的 `origin` 指向 `https://github.com/Fzcpp/audit.git`（**public 公开开源仓**，`main` 分支，许可证 PolyForm Noncommercial 1.0.0，与主仓 `LICENSE` 正文一致）。从这个内层 git 根看，`package.json`、`README.md`、`docs/` 就在仓根 `./`（没有 `audit/` 前缀）。收口核对 API 时点远端 `Fzcpp/audit` `main` 最新提交为 `024eb34`（早期快照 `5d0d67d` 为历史时点；后续 Chief 每次镜像推送会推进该值，以带 token 的 GitHub API 实时查询为准）。
-- **`audit-lab` 内层独立 `.git`**：主检出 `D:\Projects2027\lowpoly-game\audit-lab` 同样有自己的内层 `.git`，`origin` 指向 `https://github.com/Fzcpp/audit-lab.git`（**public 公开开源仓**，`main`）。收口核对 API 时点远端 `Fzcpp/audit-lab` `main` 最新提交为 `7caae66`（早期快照 `81ea63d` 为历史时点，随 Chief 推送推进）；根仓发布分支已将该提交登记为 `games/audit-lab` 子模块 gitlink（ADR-022）。
+- **`audit` 内层独立 `.git`**：在主检出 `D:\Projects2027\lowpoly-game\audit` 目录里存在一个独立的内层 `.git`，它的 `origin` 指向 `https://github.com/Fzcpp/audit.git`（**public 公开开源仓**，`main` 分支，许可证 PolyForm Noncommercial 1.0.0，与主仓 `LICENSE` 正文一致）。从这个内层 git 根看，`package.json`、`README.md`、`docs/` 就在仓根 `./`（没有 `audit/` 前缀）。历史收口时点远端 `Fzcpp/audit` `main` 提交曾为 `024eb34`（早期 `5d0d67d` 亦为历史时点）；后续 Chief 每次镜像推送都会推进远端 HEAD，本次任务未对远端 `audit` `main` commit SHA 做断言，以带 token 的 GitHub API 实时查询为准。
+- **`audit-lab` 内层独立 `.git` 与根仓 gitlink**：主检出 `D:\Projects2027\lowpoly-game\audit-lab` 同样有自己的内层 `.git`，`origin` 指向 `https://github.com/Fzcpp/audit-lab.git`（**public 公开开源仓**，`main`）。远端历史 HEAD 依次为 `7caae66`（PR #35 接入时点 gitlink）等；本次核对根仓 `Fzcpp/lowpoly-game` `origin/main` HEAD 为 **`3812df335ebcfffab81eef23b3d337df66a31f9b`**（PR #36 合入后），`games/audit-lab` gitlink 为 **`da25afc0bd7e23b0074b3fa3fbc6705d1cbd8241`**。若本地 Tower `tower-base` 上的 `audit-lab/` 数据更新（如 `e6790a5`）尚未由 Chief 镜像推送并 bump 根仓 gitlink，线上看板数据会滞后于 `tower-base`；远端最新 commit 与线上内容以带 token API 实时查询为准。
 - **外层根仓与内层 `.git` 如何共存**：外层 `tower-base-20261224` 通过 tree 对象记录文件内容，不跟踪目录里的 `.git` 文件夹；因此主检出 `audit/` 里即使有内层 `.git`，只要不在外层根仓执行 `git add audit`（无明确文件 pathspec）或 `git add -A`，就不会把它加成 `160000` gitlink。在主检出操作内层仓库时用 `git -C D:/Projects2027/lowpoly-game/audit ...` 显式指定目录，并先确认 `git -C <dir> rev-parse --show-toplevel` 返回的是 `.../audit` 本身而非外层根仓。
 
 ### 6.3 同步与发布顺序（只有 Chief 做镜像发布）

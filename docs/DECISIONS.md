@@ -1,6 +1,6 @@
-# DECISIONS · 架构决策记录（ADR-001 ～ ADR-022）
+# DECISIONS · 架构决策记录（ADR-001 ～ ADR-023）
 
-> 本文逐条记录 audit 已拍板的 22 项架构与工程决策、证据与理由、被否决的替代方案以及**可推翻条件**。其中 ADR-001～012 为立项阶段冻结决策（**保留原文不改写**，后续 ADR 对其局部条款的正式取代以「后续修订」交叉注记与新 ADR 为准；个别立项期标注【未证实待验】的状态——如 `Fzcpp/audit` 远端仓是否已建、M0a 扫描器是否已创建、M0b 运行时采样与批原型是否已实测——现已落地，最新事实以 ADR-013～ADR-022 及 [`09-CURRENT-STATUS-AND-ROADMAP.md`](09-CURRENT-STATUS-AND-ROADMAP.md) 为准），ADR-013～020 记录 M0a/M0b/批原型实测与多仓协作阶段的新增拍板，ADR-021 记录 MS1 阶段用户拍板的 Rust 核心收归 audit 自有 crate 决策，ADR-022 记录 MS1 收口阶段用户拍板的 audit 开源发布（GitHub 公开仓）、许可证对齐主仓与 `audit-lab` 接入总站决策。状态除特别说明外均为「已批准」。决策在 [`00-VISION-AND-BOUNDARIES.md`](00-VISION-AND-BOUNDARIES.md) 的硬边界内生效；关联机制规范在 [`01-ARCHITECTURE-OVERVIEW.md`](01-ARCHITECTURE-OVERVIEW.md) 与 `02`～`08` 专题文档，当前进展、工程手册与证据台账见 `09`～`11`（精确文件名见 [`../README.md`](../README.md) 导航表）。
+> 本文逐条记录 audit 已拍板的 23 项架构与工程决策、证据与理由、被否决的替代方案以及**可推翻条件**。其中 ADR-001～012 为立项阶段冻结决策（**保留原文不改写**，后续 ADR 对其局部条款的正式取代以「后续修订」交叉注记与新 ADR 为准；个别立项期标注【未证实待验】的状态——如 `Fzcpp/audit` 远端仓是否已建、M0a 扫描器是否已创建、M0b 运行时采样与批原型是否已实测——现已落地，最新事实以 ADR-013～ADR-023 及 [`09-CURRENT-STATUS-AND-ROADMAP.md`](09-CURRENT-STATUS-AND-ROADMAP.md) 为准），ADR-013～020 记录 M0a/M0b/批原型实测与多仓协作阶段的新增拍板，ADR-021 记录 MS1 阶段用户拍板的 Rust 核心收归 audit 自有 crate 决策，ADR-022 记录 MS1 收口阶段用户拍板的 audit 开源发布（GitHub 公开仓）、许可证对齐主仓与 `audit-lab` 接入总站决策，ADR-023 记录用户在 MS1 停点完成后明确授予的**持续自治高并行推进授权**（取代方案 A 的「MS1 后全部 Agent 停机等待审核」暂停条款）。状态除特别说明外均为「已批准」。决策在 [`00-VISION-AND-BOUNDARIES.md`](00-VISION-AND-BOUNDARIES.md) 的硬边界内生效；关联机制规范在 [`01-ARCHITECTURE-OVERVIEW.md`](01-ARCHITECTURE-OVERVIEW.md) 与 `02`～`08` 专题文档，当前进展、工程手册与证据台账见 `09`～`11`（精确文件名见 [`../README.md`](../README.md) 导航表）。
 
 **通用规则**：
 
@@ -650,10 +650,41 @@
   - **许可证变更**：变更 PolyForm Noncommercial 1.0.0 必须经用户本人明确批准，并重新做代码来源版权清查（尤其确认移植自 typora `c8b2f04` 的代码许可兼容性）；在此之前许可证与主仓 `LICENSE` 正文一致性不可由 agent 修改。
   - **不可推翻的安全与外部边界**：密码/私钥/token 永不入库、远端认证查询与临时 `http.extraheader` 推送纪律（`GIT_TERMINAL_PROMPT=0 GCM_INTERACTIVE=never`）、worker 不直接 push 远端、`package.json` `private: true` 防 npm 误发护栏（除非用户明确要发 npm）、字体二进制与 SWF/反编译资料不入库、`typora-wt-audit` 与 `games/*` 只读不改——以上条款对 agent 不可推翻，不因仓库公开而失效。
 - **关联**：[`00-VISION-AND-BOUNDARIES.md`](00-VISION-AND-BOUNDARIES.md) H7/H8；[`09-CURRENT-STATUS-AND-ROADMAP.md`](09-CURRENT-STATUS-AND-ROADMAP.md)；[`10-ENGINEERING-HANDBOOK.md`](10-ENGINEERING-HANDBOOK.md) §1；[`../README.md`](../README.md) §6；[`../AGENTS.md`](../AGENTS.md) §3/§4/§5A；ADR-001、ADR-003、ADR-016、ADR-018、ADR-021。
+> 后续补充（gitlink 与 PR 时点更新）：数据/gitlink bump **PR #36**（merge commit **`3812df335ebcfffab81eef23b3d337df66a31f9b`**，squash 分支提交 `216ffe7`）亦已合入 `Fzcpp/lowpoly-game` `main`；本 ADR 核对时点根仓 `origin/main` HEAD 为 `3812df335ebcfffab81eef23b3d337df66a31f9b`，其 `games/audit-lab` gitlink 指向 **`da25afc0bd7e23b0074b3fa3fbc6705d1cbd8241`**（上方 `7caae66` 为 PR #35 接入时点快照）。持续自治推进安排另见 ADR-023。
 
 ---
 
-## 附：ADR-001 ～ ADR-022 速查表
+## ADR-023：用户 MS1 审核前明确转为持续自治高并行推进授权（取代方案 A 停机等待条款）
+
+- **状态**：已批准（用户在 MS1 停点收口完成后、出差前明确下达的新指令；记录于本 ADR 时由主管（Chief）如实转录，不伪造逐字引号外的措辞）。
+- **背景与指令演进**：
+  1. **历史方案 A（阶段性停点安排，已被本条局部取代）**：MS1 收口阶段用户曾拍板方案 A——在途任务合并 + M73 MS1 六道验收闸报告落盘 + M74 文档 ADR 同步后，**全部开发 Agent 停下等待用户审核**，未经用户拍板不开启下一阶段新方向（当时记录于 `09` §1.2/§4/§5 与 `AGENTS.md` §2B.7 等文档）。该安排随 M71（merge `142a554`）、M73（merge `7cc4dcb`）、M74（merge `69c267d`）、M75（merge `61554b2`）与 M76（merge `16e6763`）收口合入而完成其阶段性使命。
+  2. **用户新指令（出差前明确授予持续自治权）**：用户在 MS1 停点完成后、出差前向主管明确指示（本 ADR 转录的 verbatim 原话片段）：「**全权负责推进，并且要高并行，充分利用 kimi tower 技术，来推进咱们audit的开发。不要在里程碑停止什么的，在我回来之前，一直推进，不要停。你作为这个项目的主管，统筹一切**」。核心授权短句为「**全权负责推进……不要在里程碑停止什么的，在我回来之前，一直推进，不要停**」，并明确由主管「**作为这个项目的主管，统筹一切**」。
+- **决策**：
+  1. **取消「MS1 后全部 Agent 停机等待用户审核、未经拍板不开新方向」的暂停条款**：自本指令生效起，audit 进入**用户授权的持续自治高并行推进阶段**，在用户回来之前持续推进、不在里程碑停点停机等待；由主管（Chief）统筹路线优先级、并行任务拆分、scope 分配、Tower worker/reviewer 编排与发布同步。`09` §5 所列原「待用户拍板候选方向」（自有内核接入 `mountIR`、干净窗方法改进、M2 opt-in 真游戏接入、文字光栅与字体度量统一等）及后续延伸方向，均纳入主管统筹下可持续立项推进的范围，不再以「未经用户拍板不开工」阻塞。
+  2. **仅取代暂停条款，不放宽方案 A 与宪章中的任何质量/证据规则**：MS1 六道验收闸（`tools/ms1/run-ms1-audit.mjs` 与 `reports/ms1/`）作为纯 Node 工程自检与证据汇总工具继续有效并保留；M0b/M1/M2/M3 既定硬门数值与方向（`windowValid=true` 干净窗、冷挂载 `frameMs ≤20ms`、L1 `kernel_step=0`/`measureText=0`/单槽 `≤0.05ms`、盒 `≤0.5px`、`paintMax=0.005`/`blobMax=16`/`inkMax=0.5`/`inkMassMax=0.15`、内部 `delta>4=0`/`maxDelta≤2`、Chrome 同源码 P0 100%、wx 四层证据等）、**硬门不放宽**原则、**诚实证据口径**（区分局部白名单夹具/纯 Node 对拍/远端非正式参考窗与整体正式硬门，不篡改历史 `windowValid=false` 账本）继续全面有效。
+  3. **后续模块合入沿用既有工程纪律（不因自治授权而绕过评审或边界）**：
+     - **Scope 与工作树隔离**：worker 只在分配的 Tower worktree（`.tower/worktrees/wt-N`）工作，只改 mission `Scope` 白名单内文件；`games/**`、外部只读基线 `typora-wt-audit`（`c8b2f04`）、其它 typora 工作树与根仓非授权文件保持只读（H1/H8；`audit` 引擎本体仍不进根仓 `main`、不挂 `audit` gitlink、不单独开 Pages，见 ADR-003/022）。
+     - **独立评审与 Tower 合并**：worker 明确 pathspec 本地 commit（禁 `git add -A`/`git commit -a`/`git add -f`），不 push，调用 `tower.complete` 交独立 reviewer 评审，通过后合入本地集成分支 `tower-base-20261224`；503/断流保留 worktree 半成品接续（ADR-020）、subagent 默认继承模型不显式传死 model 名继续执行。
+     - **公开仓统一同步与凭据安全**：worker **不直接 push** `Fzcpp/audit`、`Fzcpp/audit-lab` 或 `Fzcpp/lowpoly-game`，不自行开 PR 或 bump 根仓 gitlink；由主管（Chief）按统一镜像/发布流程把已合入 `tower-base-20261224` 的 `audit/`、`audit-lab/` 子树同步推送到公开仓 `Fzcpp/audit` / `Fzcpp/audit-lab`，`games/audit-lab` 子模块 gitlink 与根仓 `main` 更新亦由 Chief 按根仓发布纪律执行（先确认子仓提交已推远端、等 `Deploy game hub` CI 通过）。远端查询/推送继续统一使用带 token 的 GitHub REST API 与临时 `http.extraheader`（`GIT_TERMINAL_PROMPT=0 GCM_INTERACTIVE=never`），token/密码/私钥与字体二进制永不入库（H7/ADR-022）。
+     - **浏览器与资源纪律**：浏览器/像素/计时门只在任务单明确授权时运行，严格遵守本机 `.team/slots`（≤2 活跃槽）与 `.team/chrome.lock`（独占计时排空、rename 释放）或腾讯云 `audit-tencent`（单 Chromium、`/usr/local/bin/audit-with-browser-lock` 串行锁、跑完清理）规范；纯 Node 全量 `npm test`（带 `AUDIT_TYPORA_ROOT` 与 `AUDIT_GAMES_ROOT` 时要求 0 fail）是每次代码交付必跑门。
+     - **Rust 自有 crate 纪律**：按 ADR-021 保留 PolyForm Noncommercial 1.0.0 与 `c8b2f04` 出处注释、不改移植算法语义凑像素、每次改 Rust 源码同步重编并提交 `crates/*/dist/*.wasm`、`target/` 与字体二进制永不入库。
+- **被推翻/修订关系**：
+  - **正式取代**：用户 MS1 方案 A 中的「④ 全部开发 Agent 暂停等审核」以及 `09`/`11`/`README`/`AGENTS` 中「MS1 后全部开发 Agent 停下等用户审核、下一阶段方向未经用户拍板不得开工」的暂停性表述（历史原文作为决策演进记录保留并加 ADR-023 交叉注记）。
+  - **明确保留**：方案 A 的「① 现有任务合并 → ② MS1 六道验收闸自检报告 → ③ 文档与 ADR 同步」已完成成果与六道闸工具本身；`00` H1–H8 硬边界（含 ADR-021/022/023 已修订子项）、ADR-005 内建 `<50%` 自动收缩门等**质量止损规则中不依赖「等用户拍板才继续推进」的部分**（灰区裁决、涉及改 H1–H8 边界的推翻权仍归用户或按各 ADR 明确归属执行；日常路线优先级与工程迭代由主管依 ADR-023 统筹拍板）。
+  - **边界说明**：本条是用户本人在出差前授予的持续自治推进授权，有效期至用户回来收回或变更授权为止；用户保留随时调整方向、叫停某路线或收回授权的最高权力。
+- **理由与证据**：
+  - **用户原话直接变更阶段安排**：用户原话明确包含「不要在里程碑停止什么的，在我回来之前，一直推进，不要停」，直接针对并废止了里程碑后停机等待机制；同时点名「高并行」「充分利用 kimi tower 技术」「你作为这个项目的主管，统筹一切」，明确了推进方式（Tower 高并行）与责任人（主管统筹）。
+  - **自 142a554 以来的实际执行已印证该模式**：在主管统筹与 Tower 高并行下，`142a554..tower-base-20261224` 已持续合入 M76（merge `16e6763`，ADR-022 与收口报告回填）、M84（`fc12520` 远端 Linux 验证）、M87（`e76df34` 跨平台路径自包含修复）、M85（`0ddb4f5` wx 包体门）、M81（`9b90782` AIR1→M20 桥）、M92（`75c7a20` CSS 编译器测试 flaky 治理）、M77（`82dafdf` DOM 桥 textOnly/emptyClear 快路径）、M86（`2d30d3b` 9 款安全巡检工具）、M91（`7a49e7e` 固定外框 L1）、M94（`0009cae` DirtyTracker 增量缓存）、M90（`fe09096` 白名单文字 L1 像素门）、M78（`5ef7425` `mountIR` 接自有内核）、M93（`b31112b` 并发计时测试稳定）、M79（`48c0ab2` FontShaper L1 桥）、M96（`ee75ff2` `.rfa1` 离线预烘）、M83（`91a1ce7` `segmented-median-v2` 探针方法）、M88（`294d0bc` opt-in 组件管理与 P0 轨迹对拍器），以及 `0e09f84`/`e6790a5` 两次 `audit-lab` 数据同步，全部经过 worktree 隔离、独立评审后 merge 合入，未因 MS1 停机而中断，也未放宽任何硬门（M34 历史两次 `windowValid=false` 账本原样保留）。
+- **被否替代方案**：
+  - **继续坚持 MS1 后全部停机等待用户回来**：直接违背用户「在我回来之前，一直推进，不要停」的最新明确指令，浪费出差窗口期并行研发时间，否决。
+  - **把「持续自治推进」误读为「硬门可放宽 / 原型可当正式达标 / worker 可直推公开仓」**：违背用户一贯的诚实证据与质量优先原则（`00` H3–H5、ADR-011/014/021/022），且会污染已公开开源仓库，明确否决。
+- **可推翻条件**：只有**用户本人**明确指示（回来审核后调整授权、恢复里程碑停点或改变主管授权范围）方可推翻或修改本条的持续自治安排；agent 之间不得投票提前终止或扩大该授权到用户未许可的根仓/游戏仓改动。硬门阈值、诚实证据口径、凭据与许可证红线不因本条失效，其变更仍须满足各自 ADR 的可推翻条件。
+- **关联**：[`00-VISION-AND-BOUNDARIES.md`](00-VISION-AND-BOUNDARIES.md) §4/§6；[`06-QUALITY-GATES-AND-MILESTONES.md`](06-QUALITY-GATES-AND-MILESTONES.md) §4.3/§8；[`09-CURRENT-STATUS-AND-ROADMAP.md`](09-CURRENT-STATUS-AND-ROADMAP.md) §1.1–§1.2/§5；[`10-ENGINEERING-HANDBOOK.md`](10-ENGINEERING-HANDBOOK.md)；[`11-EVIDENCE-LEDGER.md`](11-EVIDENCE-LEDGER.md)；[`../README.md`](../README.md) §1/§9；[`../AGENTS.md`](../AGENTS.md) §2B.7/§7/§8；ADR-001、ADR-003、ADR-011、ADR-012、ADR-015、ADR-018、ADR-020、ADR-021、ADR-022。
+
+---
+
+## 附：ADR-001 ～ ADR-023 速查表
 
 | ADR | 决策一句话 | 核心依据锚点 | 最关键可推翻信号 |
 |---|---|---|---|
@@ -678,4 +709,5 @@
 | ADR-019 | AIR1 区段严格冻结 `02` §8.4 + 扩展 `0x0014`/`0x0015`/`0x0020`–`0x0022`；loader 未知忽略、已知严校 stride 与越界 | `0x0011`–`0x0013` 已属 LK2 区段；扩展 stride 48/20/8、池相对字节偏移、`schemaHash` 绑定统一 M27/M37 | `templateId` 语义以 M27 `load-template.mjs` 源码注释为准回填；编号与 stride 冻结后变更须双侧同步升 schemaHash |
 | ADR-020 | Tower subagent 默认继承模型不传死 model 名；503/断流保留 worktree 半成品盘点后新 worker 接续 | 传死 model 绑旧配额桶致 503；M27/M29 接续实证保留半成品可复用 | 宿主原生自动故障转移后可放宽 model 选择；禁 `reset --hard` 清现场纪律永有效 |
 | ADR-021 | 布局内核与字体度量 Rust 核心收归 `audit/crates/audit-layout-kernel` 与 `audit-font-shaper` 自有 crate：移植 `c8b2f04` 算法保留 PolyForm 出处不改语义，自有零拷贝共享内存 ABI，提交 `dist/*.wasm`；基线降级为只读对拍 oracle | 基线 `wasmMs` 5.2ms 仅为 `Lp` 47.9ms 小头（`prepMs` 42.6ms 为大头）；自有布局 wasm **677,514 B**（merge `142a554`）< 基线 733,959 B，字体 wasm 105,858 B，`cargo test` 45/45 与 7/7；12 组盒对拍误差 0.000000px、SoA 读取提速约 11.3x | 用户本人拍板方可改变；基线仓只读、PolyForm 出处注释、`target/` 与字体二进制不入库纪律不可推翻 |
-| ADR-022 | `Fzcpp/audit` 与 `Fzcpp/audit-lab` 转为 GitHub 公开开源仓（public）；许可证保持 PolyForm Noncommercial 1.0.0 且与主仓 `LICENSE` 正文一致（`private: true` 仅防误发 npm、不发公共 npm、不单独开 Pages）；`audit-lab` 以 `games/audit-lab` 子模块接入总站 `main` | API 实测两仓 `private=false`/`public`；`LICENSE` LF 后 sha256 `ffcca388…cc8` 与主仓一致；根仓分支 `60dca78` 已登记 `games/audit-lab` gitlink | 公开/私有与接入拓扑仅用户可改；密码/私钥/token 永不入库、远端凭据纪律、PolyForm 义务与外部基线只读不可推翻 |
+| ADR-022 | `Fzcpp/audit` 与 `Fzcpp/audit-lab` 转为 GitHub 公开开源仓（public）；许可证保持 PolyForm Noncommercial 1.0.0 且与主仓 `LICENSE` 正文一致（`private: true` 仅防误发 npm、不发公共 npm、不单独开 Pages）；`audit-lab` 以 `games/audit-lab` 子模块接入总站 `main` | API 实测两仓 `private=false`/`public`；`LICENSE` LF 后 sha256 `ffcca388…cc8` 与主仓一致；PR #35（`a2badcc`）与 PR #36（`3812df3`）已合入根仓 `main`，`games/audit-lab` gitlink 在库 | 公开/私有与接入拓扑仅用户可改；密码/私钥/token 永不入库、远端凭据纪律、PolyForm 义务与外部基线只读不可推翻 |
+| ADR-023 | 用户 MS1 审核前（出差前）明确授权主管持续自治高并行推进：取代方案 A「MS1 后全部 Agent 停下等审核、未经拍板不开新方向」暂停条款；六闸自检工具、硬门不放宽、诚实证据口径与 scope 隔离/独立评审/Chief 统一同步纪律全部继续有效 | 用户原话「全权负责推进……不要在里程碑停止什么的，在我回来之前，一直推进，不要停」「你作为这个项目的主管，统筹一切」；`142a554` 后 M76–M96 批次经独立评审持续合入主干 | 持续自治安排仅用户本人可收回或变更；硬门阈值、诚实证据口径、凭据/PolyForm 许可与外部基线只读红线不因此放宽 |

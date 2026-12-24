@@ -1,6 +1,6 @@
 # 10 · 工程手册：仓库拓扑、命令、Chrome 锁/槽、腾讯云执行机与数据格式契约
 
-> 本手册面向在 `audit` 与 `audit-lab` 上干活的执行 agent、评审与 Chief 发布人。所有命令的参数名均**实读脚本源码核对**；命令示例默认在 **Git Bash**（Windows，`bash.exe`）中执行，PowerShell 差异处单独给出。与 `DECISIONS.md` 的对应关系：ADR-001/003/016（`audit` 引擎独立仓双 `.git` 轨、Tower 普通文件跟踪与镜像发布纪律）、**ADR-022（MS1 收口用户拍板：`Fzcpp/audit` 与 `Fzcpp/audit-lab` 转为 GitHub 公开开源仓 `public`、许可证保持 PolyForm Noncommercial 1.0.0 且与主仓 `lowpoly-game` `LICENSE` 正文一致、`package.json` `private: true` 仅防误发 npm、不发公共 npm 包且不为 `audit` 单独开 Pages；`audit-lab` 经用户明确点名以 `games/audit-lab` 子模块接入根仓 `main`——修订 ADR-001/H7 私有定位与 ADR-016 中 `audit-lab` 不挂 gitlink 的旧约定，`audit` 引擎本体仍不挂根仓 gitlink）**、ADR-015（全链路 LF 规范字节）、ADR-018（腾讯云执行机与锁隔离）、ADR-019（AIR1 区段冻结与扩展区段契约）、ADR-020（Tower 默认继承模型与 503/断流保留 worktree 现场接续纪律）、**ADR-021（MS1 用户拍板：布局与字体 Rust 核心收归 audit 自有 crate `crates/audit-layout-kernel`（M71 已合入主干 merge `142a554`）与 `crates/audit-font-shaper`（M72 已合入），外部 `typora-wt-audit` 降级为只读对拍 oracle；`dist/*.wasm` 提交入库，`target/` 与字体二进制永不入库，改 Rust 源码必须重编 `dist/`）**。自有 Rust crate 的构建与重编命令见 [`../README.md`](../README.md)「Rust 自有 crate 构建与直接使用」小节；MS1 停点（方案 A）与六道闸入口见 [`09-CURRENT-STATUS-AND-ROADMAP.md`](09-CURRENT-STATUS-AND-ROADMAP.md) §1.2–§1.3（M73 已合入 merge `7cc4dcb`，正式报告已生成于 `reports/ms1/`，重跑命令 `node tools/ms1/run-ms1-audit.mjs`）。
+> 本手册面向在 `audit` 与 `audit-lab` 上干活的执行 agent、评审与 Chief 发布人。所有命令的参数名均**实读脚本源码核对**；命令示例默认在 **Git Bash**（Windows，`bash.exe`）中执行，PowerShell 差异处单独给出。与 `DECISIONS.md` 的对应关系：ADR-001/003/016（`audit` 引擎独立仓双 `.git` 轨、Tower 普通文件跟踪与镜像发布纪律）、**ADR-022（MS1 收口用户拍板：`Fzcpp/audit` 与 `Fzcpp/audit-lab` 转为 GitHub 公开开源仓 `public`、许可证保持 PolyForm Noncommercial 1.0.0 且与主仓 `lowpoly-game` `LICENSE` 正文一致、`package.json` `private: true` 仅防误发 npm、不发公共 npm 包且不为 `audit` 单独开 Pages；`audit-lab` 经用户明确点名以 `games/audit-lab` 子模块接入根仓 `main`——修订 ADR-001/H7 私有定位与 ADR-016 中 `audit-lab` 不挂 gitlink 的旧约定，`audit` 引擎本体仍不挂根仓 gitlink）**、ADR-015（全链路 LF 规范字节）、ADR-018（腾讯云执行机与锁隔离）、ADR-019（AIR1 区段冻结与扩展区段契约）、ADR-020（Tower 默认继承模型与 503/断流保留 worktree 现场接续纪律）、**ADR-021（MS1 用户拍板：布局与字体 Rust 核心收归 audit 自有 crate `crates/audit-layout-kernel`（M71 已合入主干 merge `142a554`）与 `crates/audit-font-shaper`（M72 已合入），外部 `typora-wt-audit` 降级为只读对拍 oracle；`dist/*.wasm` 提交入库，`target/` 与字体二进制永不入库，改 Rust 源码必须重编 `dist/`）**。**ADR-023（用户出差前明确拍板：持续自治高并行推进授权，取代方案 A 的「MS1 后全部 Agent 停机等待用户审核、未经拍板不开新方向」暂停条款；六道闸自检工具、硬门不放宽、诚实证据口径、scope 隔离、独立评审、worker 不直接 push 公开仓而由 Chief 统一同步等纪律全部继续有效）**。自有 Rust crate 的构建与重编命令见 [`../README.md`](../README.md)「Rust 自有 crate 构建与直接使用」小节；MS1 方案 A 历史演进、ADR-023 当前阶段与六道闸快照说明见 [`09-CURRENT-STATUS-AND-ROADMAP.md`](09-CURRENT-STATUS-AND-ROADMAP.md) §1.1–§1.3（M73 merge `7cc4dcb`、M76 merge `16e6763` 在 `142a554` 生成 `reports/ms1/` 快照；试跑命令 `node tools/ms1/run-ms1-audit.mjs --out out/ms1-recheck` 不覆盖入库快照）。本次同步核对基点为 `tower-base-20261224 = 294d0bc6a6ffc07f5fbebcbb375eefc93e844d22`（在途 merge 持续追加，实时以 `git rev-parse tower-base-20261224` 为准）；`src/` 实测 **27 个目录**、`tools/` **22 个目录**、`reports/` **16 个目录**。
 >
 > 阅读顺序与边界：硬约束见 `../AGENTS.md`（许可证 PolyForm Noncommercial 1.0.0、H1–H8 边界、文档白名单 **13 篇（00～11 与 `DECISIONS.md`）**），当前进度见 [`09-CURRENT-STATUS-AND-ROADMAP.md`](09-CURRENT-STATUS-AND-ROADMAP.md)，数据出处与数字见 [`11-EVIDENCE-LEDGER.md`](11-EVIDENCE-LEDGER.md)，硬门与像素判据见 [`06-QUALITY-GATES-AND-MILESTONES.md`](06-QUALITY-GATES-AND-MILESTONES.md) 与 [`00-VISION-AND-BOUNDARIES.md`](00-VISION-AND-BOUNDARIES.md)。本文不再另立门值。
 
@@ -27,7 +27,7 @@ D:/Projects2027/lowpoly-game/                         ← 外层主工作树（�
 │   ├── .git/        独立 git 仓库：origin = https://github.com/Fzcpp/audit.git（public 公开开源仓，main，ADR-022）
 │   │                PolyForm Noncommercial 1.0.0（与主仓 LICENSE 正文一致）；package.json private:true 仅防误发 npm；远端 HEAD 由 Chief 同步发布更新
 │   ├── docs/        13 篇固定文件名文档（00～11 + DECISIONS.md）
-│   ├── src/  tools/  test/  reports/  prototypes/  crates/  kernel/  compiler(规划中)
+│   ├── src/(27 目录)  tools/(22 目录)  test/  reports/(16 目录)  prototypes/  crates/  kernel/（顶层 compiler/ 未建，离线编译器在 tools/compiler/）
 │   └── typora-baseline.json   指向外部只读基线 ../typora-wt-audit（c8b2f04，只读对拍 oracle）
 │
 ├── audit-lab/                                        ← 在主检出里带【内层独立 .git】
@@ -249,7 +249,22 @@ push 后**再次调用步骤 2 的 `GET /repos/Fzcpp/audit/commits/main` API**�
     node --test "test/m1/*.test.mjs"
     ```
   - 也可以显式列出具体文件：`node --test test/smoke.test.mjs test/ir/container.test.mjs`（文件路径不含通配符时是合法位置参数）。
-- **外部基线存在时的 skip 行为**：依赖真实 `typora-wt-audit` 或 `games/` 的测试按四级解析查找外部目录，找不到时用 `t.skip('external ... not present ...')` 跳过（设计如此，`AGENTS.md` §6.2 允许），核心纯逻辑测试和 smoke **不得**靠 skip 充数。在 Tower worktree 中若走 `git-common-dir` 回退找到了主根 `games`/`typora-wt-audit`，对应集成断言就会实际运行（实测当前 worktree `test/ir` 32/32 全跑不 skip）。
+  - **新增模块子集测试路径速查（`294d0bc` 实测，均纯 Node 不启动浏览器）**：
+    ```bash
+    node --test "test/opt-in/*.test.mjs"              # M88 opt-in 管理与 P0 比较器：45 pass / 0 fail / 0 skip
+    node --test "test/mountir-kernel/*.test.mjs"       # M78 mountIR 接自有内核：27 pass / 0 fail / 0 skip（带 AUDIT_TYPORA_ROOT 时基线对拍非 skip）
+    node --test "test/font-shaper-rs/*.test.mjs"      # M72+M79 字体加载与 L1 桥：35 pass / 0 fail / 0 skip
+    node --test "test/text-l1/*.test.mjs"              # M26+M79 penRun/桥对拍：49 pass / 0 fail / 0 skip
+    node --test "test/rust-font-baker/*.test.mjs"      # M96 .rfa1 预烘器：13 pass / 0 fail / 0 skip
+    node --test "test/runtime-adapter/*.test.mjs"     # M81 AIR1→M20 桥：21 pass / 0 fail / 0 skip
+    node --test "test/runtime-l1/*.test.mjs"           # M91 固定外框 L1：13 pass / 0 fail / 0 skip
+    node --test "test/runtime-dirty-perf/*.test.mjs"   # M94 DirtyTracker 增量缓存：7 pass / 0 fail / 0 skip
+    node --test "test/wx-package-gate/*.test.mjs"      # M85 wx 包体门：39 pass / 0 fail / 0 skip（含 games/*/site 只读遍历）
+    node --test "test/safety-audit/*.test.mjs"         # M86 巡检工具离线单测：45 pass / 0 fail / 0 skip（不启动浏览器）
+    node --test "test/remote-verify/*.test.mjs"        # M84 远端编排离线单测：13 pass / 0 fail / 0 skip（不连远端跑浏览器）
+    node --test "test/text-pixel-gate/*.test.mjs"      # M90 像素门离线单测：19 pass / 0 fail / 0 skip（不启动浏览器）
+    ```
+- **外部基线存在时的 skip 行为**：依赖真实 `typora-wt-audit` 或 `games/` 的测试按四级解析查找外部目录，找不到时用 `t.skip(...)` 跳过（设计如此，`AGENTS.md` §6.2 允许），核心纯逻辑测试和 smoke **不得**靠 skip 充数。**M87**（merge `e76df34`）已把 `test/kernel/` 中残留的硬编码 `D:/Projects2027/...` 路径清除，并把 `r2-regression.test.mjs` 的 `P1-2(3)` 由 `assert.ok(root, 'baseline root required')` 改为始终验证自有内核（`s2YDelta > s2BeforeY`、`ownFullDiff.err <= 0.05`）、仅在有 `baseWasm` 时追加基线 LK2 对照——实测**不设 `AUDIT_TYPORA_ROOT`/`AUDIT_GAMES_ROOT`** 运行 `node --test test/kernel/*.test.mjs` 仍为 **24 pass / 0 fail / 0 skip**（M84 报告里独立 clone 的 `fail=1` 是 M87 之前的历史快照记录，原 JSON 不改写）。
 
 ### 2.2 外部 `typora` 与 `games` 根的四级解析（实读 `tools/m0/paths.mjs`）
 
@@ -370,7 +385,9 @@ npm run build       # 等价 node tools/build.mjs：data/ + 静态文件 → sit
   - `reports/mountir/mountir-results.json`（及 `reports/mountir/` 下报告/图片）
   - `reports/divergences/results.json`（存在才追加 `divergences-live-results`，缺失跳过不生成 pending）
   - `reports/baseline/c8b2f04-four-blocks.json`（存在才追加 `m0b-four-blocks-baseline`）
-  可用 `node tools/refresh.mjs --audit-root <含目标报告的 audit 根>` 指向任意含报告的只读目录收集（不会改动源报告）；注意 `refresh` 会全量重建当前 `audit-lab/data/`，若不在你任务 scope 内，请先确认 `git status` 并把非本任务预期的 `data/` 改动还原。
+  - 后续扩展已加入的三个源（`tools/lib/extra-reports.mjs:19-24` 常量）：`reports/text-pixel-gate/text-pixel-gate-results.json` + `TEXT-PIXEL-GATE-REPORT.md`（`text-pixel-l1-gate`）、`reports/remote-verify/linux-chromium-results.json` + `REMOTE-VERIFY-REPORT.md`（`remote-linux-chromium-verify`）、`reports/ms1/ms1-audit-results.json` + `MS1-AUDIT-REPORT.md`（`ms1-six-gate-summary`）。其中 `divergences-live-results` 实验条目未写 `phase` 字段，其余 7 条中 2 条 `phase="M0b"`、5 条 `phase="M1"`。
+  - **当前 `data/report.json` 实测口径**：`experiments` 共 **8 条**（`status` 均为 `prototype-measured`）。`phases` 精确字段为：`M0a` `status="done"`（无 `evidenceStatus`）；`M0b` 与 `M1` `status="pending"` 且 `evidenceStatus="measured"`（`extra-reports.mjs` 只对 `["M0b","M1"]` 循环计算 `phaseUpdates`）；**`M2` 与 `M3` `status="pending"` 但 JSON 中未写 `evidenceStatus` 字段（undefined）**。M78/M79/M85/M86/M88/M96 尚未进入 `extra-reports.mjs` 收集白名单（其中多数也没有 `reports/` 落盘 JSON）。
+  可用 `node tools/refresh.mjs --audit-root <含目标报告的 audit 根>` 指向任意含报告的只读目录收集（不会改动源报告）；注意 `refresh` 会全量重建当前 `audit-lab/data/`，若不在你任务 scope 内，请先确认 `git status` 并把非本任务预期的 `data/` 改动还原。**根仓 `main` 上的 `games/audit-lab` gitlink（本次核对 PR #36 后为 `da25afc0bd7e23b0074b3fa3fbc6705d1cbd8241`）与 `tower-base` 上较新的 `audit-lab/` 数据同步提交（如 `e6790a5`）可能不同步**：线上展示以 Chief 最近一次推送 `Fzcpp/audit-lab` 并 bump 根仓 gitlink、等 `Deploy game hub` CI 通过的版本为准。
 
 #### `npm run build` 做了什么（实读 `audit-lab/tools/build.mjs` CLI 入口与 `tools/lib/build.mjs` 库函数）
 
@@ -416,6 +433,76 @@ http.createServer((req, res) => {
 
 > 若要在本地测「加载失败 → 重试恢复」交互：先把 `site/data/report.json` 临时改名为 `site/data/report.json.bak`，刷新页面看到中文错误提示与 `#retry-btn`（「重试读取 data/report.json」）按钮后，把文件名改回 `report.json`，点击重试按钮即恢复（测试时只改 `site/` 产物，绝不动入库的 `data/report.json`）。
 
+### 2.7 M78 `mountIR` 接自有 Rust 内核纯 Node 自检（`tools/mountir/run-own-kernel-check.mjs`）
+
+- **代码位置（实读 CLI 源码 `run-own-kernel-check.mjs`）**：参数解析函数 `parseOwnKernelArgs` 支持：
+  `--out <dir|file.json>`、`--baseline-root <dir>`（默认 `process.env.AUDIT_TYPORA_ROOT || ''`）、`--font <ttf/ttc 路径>`、`--seed <整数>`（默认 `20261224`）、`--synthetic`（强制合成 advance 表）、`--pretty`、`--help`。
+- **性质与输出保护**：文件头注释明确 `NODE-ONLY pure Node CLI for M78 mountIR own Rust kernel + FontShaper integration check. Never launches a browser or Playwright.` 直接 `WebAssembly.instantiate` 已提交的 `crates/audit-layout-kernel/dist/audit_layout_kernel.wasm`（677,514 B）与 `audit_font_shaper.wasm`（105,858 B），只读系统字体（如 `C:/Windows/Fonts/arial.ttf`，可用 `--font`/`--synthetic` 改变来源），有基线路径时加载外部只读 `layout_kernel.wasm` 做 LK2 对拍。
+- **`--out` 防污染保护**：`resolveOutFile` 会检查目标路径是否在 `audit/reports/` 内——若是则直接抛错 `refusing --out inside committed reports/ directory`；`--out` 传目录（或后缀非 `.json` 的路径）时自动追加文件名 `mountir-own-kernel-summary.json`；不传 `--out` 只打印 JSON 到 stdout。`summary.pass === true` 退出码 0，否则 1。
+- **示例（在 `audit/` 下运行）**：
+  ```bash
+  # 纯屏幕输出（不写任何文件），只测自有内核与字体
+  node tools/mountir/run-own-kernel-check.mjs --pretty
+
+  # 带基线 LK2 对拍并写临时文件（绝不写 reports/）
+  AUDIT_TYPORA_ROOT=D:/Projects2027/lowpoly-game/typora-wt-audit \
+    node tools/mountir/run-own-kernel-check.mjs \
+      --baseline-root D:/Projects2027/lowpoly-game/typora-wt-audit \
+      --out out/mountir-own-kernel-recheck
+  ```
+- **口径提醒**：`pass=true` 是纯 Node 对拍结果（本任务实测对 Clean Full 与基线 LK2 误差 0px、600 次定宽 L1 `audit_step` 增量 0），**不是浏览器 `windowValid=true` 正式 `mountIR` 冷挂载/像素验收**。
+
+### 2.8 M85 wx fail 级包体门检查（`tools/wx-package-gate/check-wx-package.mjs`）
+
+- **CLI 参数与退出码（实读 `check-wx-package.mjs` `usageText()`）**：
+  ```text
+  Usage:
+    node tools/wx-package-gate/check-wx-package.mjs --dir <目录> [--manifest <game.json路径>] [--json <输出json路径>]
+    node tools/wx-package-gate/check-wx-package.mjs --zip <zip路径> [--manifest <zip内路径或外部game.json路径>] [--json <输出json路径>]
+
+  Limits (hard fail, never warn-pass):
+    main            <= 4,194,304 B (4 MiB, official; advisory warn line 3.8 MiB)
+    total           <= 31,457,280 B (30 MiB, official)
+    independent sub <= 4,194,304 B (4 MiB, official)
+    normal sub      <= 4,194,304 B (audit engineering budget per docs/07:50,542; default fail, no CLI bypass)
+
+  Exit codes:
+    0  all size gates pass
+    1  size gate failure (report printed completely before exit via process.exitCode)
+    2  invalid CLI args / invalid manifest / unsafe root or zip path / IO error
+  ```
+- **示例（试跑写临时目录，不污染仓库）**：
+  ```bash
+  # 只读检查本地某个游戏 Web site/ 目录大小（注意：这是 Web 目录试算，不等于 wx 分包验收）
+  node tools/wx-package-gate/check-wx-package.mjs \
+    --dir D:/Projects2027/lowpoly-game/games/clash-royale/site \
+    --json out/wx-package-check/clash-web-site.json
+  ```
+- **`--json` 原子写入**：`writeJsonReport` 先写 `<path>.tmp-<pid>-<timestamp>` 再 `renameSync` 原子替换，UTF-8 LF。纯 Node 不启动浏览器，无 `--limit` CLI 放宽项（普通分包 4 MiB 加严预算无 CLI bypass）。
+
+### 2.9 M86 9 款游戏安全巡检工具（`tools/safety-audit/run-safety-audit.mjs`，浏览器工具）
+
+- **执行权限**：**会启动浏览器**！只有在任务单明确授权浏览器门时才可运行；纯文档 / 未授权任务**禁止运行**（可跑 `node --test "test/safety-audit/*.test.mjs"` 离线单测）。
+- **CLI 参数（实读源码 `HELP_TEXT` 与 `parseArgs`）**：`--games <逗号分隔>`（默认 9 款 `boxhead,metro-dash,fruit-ninja,brick-breaker,crossy-road,clash-royale,flippy-knife,sheep-sheep,random-dice`，传未知 id 抛错，子集结果标 `partialSelection=true`）、`--root <lowpoly-game根>`（内含 `games/<id>/lowpoly.json` 与 `site/`）、`--url-base <http(s)前缀>`（传外部已启动 HTTP 服务时不启动内置静态服务器，URL 形如 `<url-base>/games/<id>/<entryRel>`）、`--out <dir>`（默认 `audit/out/safety-audit/`，**`validateOutDir` 拒绝指向 `games/`、已提交 `reports/` 或源码目录**）、`--executable-path <chrome路径>`（或 `CHROME`）、`--playwright-root <dir>`（或 `AUDIT_PLAYWRIGHT_ROOT`）、`--typora-root <dir>`（默认 `AUDIT_TYPORA_ROOT` → `../typora-wt-audit`，仅用于解析 Playwright 包）、`--skip-lock-check`（不申请主仓 `.team/slots` 槽位，仅限 Chief 外层统一管槽时使用）、`--width`/`--height`（100..10000 正整数）、`--timeout`（默认超时）、`--headed`（默认 headless）、`--help`。
+- **门判定与报告文件**：每款 `pass` = `pageErrors===0 && crashes===0 && 无白屏 && 轨迹步骤全部完成`；输出 `<out>/safety-audit-results.json` 与中文 Markdown 报告。`consoleErrors`（含 favicon 404）单独统计，不混入 `pageErrors` 也不隐瞒。当前 `reports/` 下**没有**已提交的安全巡检报告，不能把离线单测 45/45 写成浏览器巡检通过。
+
+### 2.10 M90 含文字 L1 像素门（`tools/text-pixel-gate/run-text-pixel-gate.mjs`，浏览器工具）
+
+- **执行权限**：**会启动浏览器（默认在腾讯云远端）**！需任务单明确授权浏览器门。离线单测可跑 `node --test "test/text-pixel-gate/*.test.mjs"`（19/19）。
+- **CLI 参数（实读 `parseArgs`）**：`--local`（在本机跑 `browser-runner.mjs` 的 `runLocalBrowser`，默认不开则走远端编排 `runOrchestrated`）、`--host <SSH别名>`（默认 `process.env.AUDIT_REMOTE_HOST || 'audit-tencent'`）、`--report-dir <dir>`（**默认 `audit/reports/text-pixel-gate/`**，试跑务必改 `--report-dir out/text-pixel-gate` 避免覆盖入库正式报告）、`--skip-clone`、`--clone-timeout <秒>`（默认 45）、`--keep-all-pngs`。传其它参数抛 `unknown argument`。
+- **结果口径**：复用 M57 `compare-metrics.mjs` `evaluateGolden`（`text: true`、`mode: 'golden'`）与 `pixel-gates/metrics.mjs` 内部自洽 `irVsOld`；入库报告 `reports/text-pixel-gate/text-pixel-gate-results.json` 的 `environmentLabel` 是「固定像素参考环境…非 M1 全链路组装正式达标窗」。引用必须带白名单 4 场景与参考环境限定。
+
+### 2.11 M96 `.rfa1` 离线 advance/kern 预烘（`tools/rust-font-baker/bake-rfa1.mjs`）
+
+- **性质**：纯 Node + `WebAssembly`（实例化 `crates/audit-font-shaper/dist/audit_font_shaper.wasm`），**绝不启动浏览器**。`--font` 与 `--out` 均为必填（不传 `--out` 报错 `'--out <dir> is required so generated files never land in unexpected repository directories'`，试跑建议显式传系统临时目录或 `out/<任务>`）。
+- **CLI 参数（实读 `RFA1_CLI_HELP`）**：`--font <path>`（`.ttf/.otf/.ttc`，必填）、`--out <dir>`（必填，输出 `<name>.rfa1` 与 `meta.json`）、`--wasm <path>`（默认自有 `audit_font_shaper.wasm`）、`--face-index <n>`（默认 0）、`--font-size <px>`（默认 16）、`--codepoints <spec>`（如 `"0x20..0x7E,0x4E00..0x4EFF,U+4E2D"`，默认 ASCII `0x20..0x7E` 或 `--codepoints-from` 集合）、`--codepoints-from <path>`（可读 M56 `font-bake-manifest.json`、`{"codePoints":[...]}` JSON 或纯文本，可重复传）、`--cjk`（额外纳入 `U+4E00..U+9FFF`）、`--kern-scope <ascii-only|ascii+common|top-n|all>`（默认 `ascii+common`）、`--kern-top-n <n>`（默认 512）、`--no-kern`（flags bit0=0、`kernCount=0`）、`--letter-spacing <px>`（默认 0，独立存储不混入 advance）、`--family <name>`、`--out-name <basename>`（默认 `<family>-<face>face-<size>px.rfa1`）、`--help`。
+- **示例与 stdout**：成功后 stdout 打印 JSON（`rfa1Path`、`metaPath`、`fontFamily`、`fontSizePx`、`faceIndex`、`codePointCount`、`kernPairCount`、`kernScope`、`bytes`、`sizeKB`、`timing`）。格式契约见同目录 `tools/rust-font-baker/RFA1-FORMAT.md`（位于 `tools/`，不在 `docs/` 白名单内）。
+  ```bash
+  node tools/rust-font-baker/bake-rfa1.mjs \
+    --font C:/Windows/Fonts/arial.ttf \
+    --out out/rfa1-recheck --face-index 0 --font-size 16 --codepoints "0x20..0x7E"
+  ```
+
 ---
 
 ## 3. Windows Chrome 槽位与 `chrome.lock` 规程
@@ -454,6 +541,9 @@ CHROME_LOCK="$MAIN_ROOT/.team/chrome.lock"
 - **外来进程隔离**：`foreignChromeMax=0`——`foreign = 全部 chrome.exe − own`（`own` 为本浏览器 root PID 的 **OS 进程树后代闭包**，须包含 `--type=crashpad-handler`；CDP `SystemInfo.getProcessInfo` 会漏 crashpad，见 `#279` 实证）。
 - **退出码与错误**：`scriptExitCode=0`（必须由**外层 wrapper** 在子进程退出后记录，不能由子进程退出前自报）、`pageErrorsTotal=0`、业务断言无意外失败；且 `windowValid` 必须在所有结果写盘、退出码确定之后计算（吸取 `perf-cases` U5 在 gate 前算 `windowValid` 的教训）。
 - **pre/post 探针漂移门**：锁内 `preWindow` 与 `postWindow` 固定吞吐探针相对冻结基线偏离均在 **±25%** 内（比值 ∈ `[0.75, 1.25]`）且 `probesPass=true`；采样次数与取值规则跑前写死，超 25% 直接 `windowValid=false`，**禁止看数据不好后临时加跑探针挑绿**。
+  - **M83（merge `91a1ce7`）探针方法更新注记（阈值未变）**：`tools/bench-baseline/wrapper.mjs` 的 `PROTOCOL_POLICY.probeMethod` 现默认 `'segmented-median-v2'`（`probe-sampling.mjs`：`KERNEL_PROBE_V2_METHOD` 为 `wasmVersion='41fca03'`、9 段 × 每段 5 pass median-of-medians、CV<3% 连续 5 次门控预热且轮数写死 6..20；锁外 CPU 探针 9 段 × 5 pass 预热 4..12 轮 CV<3%），`thresholdPct=25`、`probeRatioMin/Max=0.75/1.25`、`driftRatioMin/Max=0.75/1.25`、`maxLoadPct=60`、`postProbeRunsFixed=1` **全部保持原值零放宽**。传 `--probe-method legacy` 可切回旧 35 轮交错探针。
+  - **资产路径与回退陷阱**：`probe.mjs` 的 `KERNEL_PROBE_ASSET_PATHS` 仍指向本机 `D:/Projects2027/lowpoly-game/typora-wt-layout/out/...` 与 `typora-perf/out/b18-step2d/throughput-baseline-405bc22.json`；若这些资产文件不存在，v2 探针会回退 legacy 并在结果写 `fallbackFrom: 'legacy'`、`fallbackReason: 'kernel-probe-assets-unavailable'`——正式报告解读必须先确认实际使用的探针 `method` 而非只看期望配置。
+  - **历史账本边界**：M34 两次 `windowValid=false` 历史报告（`reports/baseline/`）原样保留不改写；截至 `294d0bc` 尚无使用 `segmented-median-v2` 跑出正式 `windowValid=true` 的新四块基线账本。离线方法评估工具 `node tools/bench-baseline/probe-method-sim.mjs [--trials 120] [--seed 1592594996] [--json-out <临时路径>] [--real-spot-check 0]` 是纯 Node 虚拟时钟模拟（默认不打印 `--help`，传未知参数会报错并列出支持参数），可用 `--json-out` 把模拟 JSON 写到临时目录（不要写 `reports/`）。
 - **负载门**：每轮页首 2s 负载采样 `loadAvg` 满足事先冻结阈值（历史常用 `<60%`）。
 
 ### 3.4 Windows 释放锁的红线（宿主策略拦截）
