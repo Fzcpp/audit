@@ -1,0 +1,553 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import crypto from 'node:crypto';
+import { spawn } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
+import {
+  drainForExclusiveLock,
+  createLockObject,
+  releaseLockObject,
+  checkLockOwnershipAtPath,
+  getChromeProcessCount,
+  listActiveSlots,
+  sleepMs,
+} from './os-tools.mjs';
+import { runKernelStepProbe, runCpuLoopProbe } from './probe.mjs';
+import { evaluateWindowValid } from './lock-lib.mjs';
+import { resolveTyporaRoot, resolveGamesRoot, checkTyporaBaselineIntegrity, loadBaselineManifest, getMainCheckoutRoot } from './paths.mjs';
+import { buildClashRoyaleBaseline } from './build-and-serve.mjs';
+import { writeJsonAtomic } from './runner.mjs';
+
+export const PROTOCOL_POLICY = Object.freeze({
+  drainTimeoutMs: 20 * 60 * 1000,
+  drainIntervalMs: 15000,
+  drainConfirmRounds: 2,
+  drainConfirmGapMs: 5000,
+  postChromeDrainMaxMs: 15000,
+  preLockProbeMaxAttempts: 3,
+  preLockProbeMaxDeviationPct: 25,
+  postProbeRunsFixed: 1,
+  probeRatioMin: 0.75,
+  probeRatioMax: 1.25,
+  driftRatioMin: 0.75,
+  driftRatioMax: 1.25,
+  maxLoadPct: 60,
+  minSampleCounts: Object.freeze({ 'cold-deck': 8, 'cold-battle': 8, 'steady-deck': 16, 'steady-battle': 16 }),
+});
+
+export function parseWrapperArgs(argv) {
+  const out = {
+    runTag: 'attempt-1',
+    workDir: '',
+    resultOut: '',
+    outerMetaOut: '',
+    typoraRoot: '',
+    gamesRoot: '',
+    chromePath: process.env.CHROME || 'C:/Program Files/Google/Chrome/Application/chrome.exe',
+    drainTimeoutSec: 1200,
+    coldPairs: 8,
+    steadyPairs: 8,
+    steadyCycles: 2,
+    tracePairs: 2,
+    seed: 1592594996,
+    skipTraceDiagnostic: false,
+    skipBuild: false,
+  };
+  for (let i = 2; i < argv.length; i += 1) {
+    const a = argv[i];
+    if (a === '--run-tag') out.runTag = argv[++i] || 'attempt-1';
+    else if (a === '--work-dir') out.workDir = argv[++i] || '';
+    else if (a === '--result-out') out.resultOut = argv[++i] || '';
+    else if (a === '--outer-meta-out') out.outerMetaOut = argv[++i] || '';
+    else if (a === '--typora-root') out.typoraRoot = argv[++i] || '';
+    else if (a === '--games-root') out.gamesRoot = argv[++i] || '';
+    else if (a === '--chrome') out.chromePath = argv[++i] || '';
+    else if (a === '--drain-timeout-sec') out.drainTimeoutSec = Number(argv[++i] || 1200);
+    else if (a === '--cold-pairs') out.coldPairs = Number(argv[++i] || 8);
+    else if (a === '--steady-pairs') out.steadyPairs = Number(argv[++i] || 8);
+    else if (a === '--steady-cycles') out.steadyCycles = Number(argv[++i] || 2);
+    else if (a === '--trace-pairs') out.tracePairs = Number(argv[++i] || 2);
+    else if (a === '--seed') out.seed = Number(argv[++i] || 1592594996);
+    else if (a === '--skip-trace-diagnostic') out.skipTraceDiagnostic = true;
+    else if (a === '--skip-build') out.skipBuild = true;
+    else throw new Error(`未知 wrapper 参数: ${a}`);
+  }
+  return out;
+}
+
+function runNodeChild(args, { env = process.env, logFile = null } = {}) {
+  return new Promise((resolve) => {
+    const child = spawn(process.execPath, args, {
+      cwd: process.cwd(),
+      env,
+      stdio: ['ignore', 'pipe', 'pipe'],
+      windowsHide: true,
+    });
+    const logFd = logFile ? fs.openSync(logFile, 'a') : null;
+    const writeLog = (chunk, toStdout) => {
+      if (logFd !== null) {
+        try { fs.writeSync(logFd, chunk); } catch { /* ignore */ }
+      }
+      if (toStdout) process.stdout.write(chunk);
+    };
+    child.stdout.on('data', (d) => writeLog(d, true));
+    child.stderr.on('data', (d) => writeLog(d, true));
+    child.on('error', (err) => {
+      writeLog(Buffer.from(`\n[wrapper] spawn error: ${err.message}\n`), true);
+      if (logFd !== null) { try { fs.closeSync(logFd); } catch { /* ignore */ } }
+      resolve({ exitCode: 127, signal: null, error: String(err.message || err) });
+    });
+    child.on('close', (code, signal) => {
+      if (logFd !== null) { try { fs.closeSync(logFd); } catch { /* ignore */ } }
+      resolve({ exitCode: typeof code === 'number' ? code : 1, signal, error: null });
+    });
+  });
+}
+
+async function runPostChromeDrain(teamDir, maxWaitMs) {
+  const start = Date.now();
+  let count = getChromeProcessCount();
+  while (count !== 0 && Date.now() - start < maxWaitMs) {
+    await sleepMs(500);
+    count = getChromeProcessCount();
+  }
+  return { postChromeCount: count, postChromeDrainWaitMs: Date.now() - start };
+}
+
+export function summarizeOuterMeta(outerMeta) {
+  return {
+    runTag: outerMeta.runTag,
+    windowValid: outerMeta.windowValid,
+    failedChecks: outerMeta.windowValidFailedChecks,
+    drainTimedOut: outerMeta.drainTimedOut,
+    waitForQuietSec: outerMeta.waitForQuietSec,
+    slotsBeforeLock: outerMeta.slotsBeforeLock,
+    preSlotsBeforeLock: outerMeta.preSlotsBeforeLock,
+    postSlotsBeforeRelease: outerMeta.postSlotsBeforeRelease,
+    preChromeCount: outerMeta.preChromeCount,
+    postChromeCount: outerMeta.postChromeCount,
+    foreignChromeMax: outerMeta.foreignChromeMax,
+    lockCreatedByWrapper: outerMeta.lockCreatedByWrapper,
+    lockHeldThroughout: outerMeta.lockHeldThroughout,
+    lockReleased: outerMeta.lockReleased,
+    lockExistsAfterRelease: outerMeta.lockExistsAfterRelease,
+    scriptExitCode: outerMeta.scriptExitCode,
+    pageErrorsTotal: outerMeta.pageErrorsTotal,
+    probesPass: outerMeta.probesPass,
+    postDriftRatio: outerMeta.inLockPostDriftRatio,
+    outerPostDriftRatio: outerMeta.outerPostDriftRatio,
+  };
+}
+
+export async function runWrapper(options) {
+  const cli = options;
+  const mainRoot = getMainCheckoutRoot();
+  const teamDir = path.join(mainRoot, '.team');
+  const chromeLockPath = path.join(teamDir, 'chrome.lock');
+  const workDir = path.resolve(cli.workDir);
+  fs.mkdirSync(workDir, { recursive: true });
+  const runnerLogFile = path.join(workDir, 'runner-console.log');
+  const runnerJsonOut = path.join(workDir, 'runner-result.json');
+  const outerMetaOut = path.resolve(cli.outerMetaOut || path.join(workDir, 'outerMeta.json'));
+  const resultOut = path.resolve(cli.resultOut || path.join(workDir, 'c8b2f04-four-blocks.json'));
+
+  const typoraRoot = cli.typoraRoot || resolveTyporaRoot({ cliArg: '' });
+  const gamesRoot = cli.gamesRoot || resolveGamesRoot({ cliArg: '' });
+  const manifest = loadBaselineManifest();
+  const baselineBeforeBuild = checkTyporaBaselineIntegrity(typoraRoot, manifest);
+  if (!baselineBeforeBuild.ok) throw new Error(`锁定基线未通过完整性检查: ${JSON.stringify(baselineBeforeBuild)}`);
+
+  // 1. 锁外准备（所有构建、打包、sha256 核验全部在锁外完成，锁内零构建）
+  const buildOut = path.join(workDir, 'build', 'clash-royale');
+  let buildInfo = null;
+  const buildManifestPath = path.join(workDir, 'lock-outside-build-manifest.json');
+  if (!cli.skipBuild) {
+    process.stdout.write(`[wrapper] 锁外构建 clash-royale → ${buildOut}\n`);
+    buildInfo = buildClashRoyaleBaseline({ typoraRoot, gamesRoot, outDir: buildOut, viewport: '390x844' });
+    if (!buildInfo.sha256VerificationPass) {
+      throw new Error(`锁外构建产物新鲜度/标记/wasm 校验未通过`);
+    }
+    writeJsonAtomic(buildManifestPath, buildInfo);
+  }
+
+  const token = crypto.randomBytes(16).toString('hex');
+  const wrapperPid = process.pid;
+  const startedAtMs = Date.now();
+  const outerMeta = {
+    schemaVersion: 1,
+    mission: 'M34',
+    runTag: cli.runTag,
+    startedAt: new Date(startedAtMs).toISOString(),
+    startedAtMs,
+    finishedAt: null,
+    finishedAtMs: null,
+    wrapperPid,
+    tokenSha256Prefix: crypto.createHash('sha256').update(token).digest('hex').slice(0, 12),
+    typoraRoot,
+    gamesRoot,
+    chromePath: cli.chromePath,
+    buildInfo,
+    baselineBeforeLock: baselineBeforeBuild,
+    drainTimedOut: false,
+    waitForQuietSec: 0,
+    outerDrainLog: [],
+    drainLastSample: null,
+    slotsBeforeLock: null,
+    preSlotsBeforeLock: null,
+    postSlotsBeforeRelease: null,
+    preChromeCount: -1,
+    postChromeCount: -1,
+    foreignChromeMax: 0,
+    lockCreatedByWrapper: false,
+    lockHeldThroughout: false,
+    lockHeldThroughoutOuterRun: false,
+    lockMissingDuringRunCount: 0,
+    outerLockMissingCount: 0,
+    outerLockChecksCount: 0,
+    lockReleased: false,
+    lockExistsAfterRelease: null,
+    scriptExitCode: 99,
+    pageErrorsTotal: 0,
+    contextsOpenAtEnd: -1,
+    openContextsAfterClose: -1,
+    contextLeakMax: -1,
+    contextTrackingValid: false,
+    probesPass: false,
+    probes: {
+      preLockAttempts: [],
+      preLock: null,
+      preWindow: null,
+      postWindow: null,
+      outerPreCpu: null,
+      outerPostCpu: null,
+      policy: PROTOCOL_POLICY,
+    },
+    inLockPostDriftRatio: null,
+    outerPostDriftRatio: null,
+    postDriftRatio: null,
+    allLoadsOk: true,
+    maxLoadPctObserved: null,
+    functionalPass: false,
+    sampleCounts: {},
+    fatalError: null,
+    windowValid: false,
+    windowValidFailedChecks: [],
+    windowValidChecks: {},
+  };
+
+  // 锁前 CPU 探针（纯 Node 固定循环，约 0.4s）
+  const outerPreCpu = runCpuLoopProbe({ label: `outer-pre-cpu-${cli.runTag}` });
+  outerMeta.probes.outerPreCpu = outerPreCpu;
+
+  // 2. 严格排空循环（最长 20min；连续 2 轮间隔 5s 满足才放行）
+  const drain = await drainForExclusiveLock({
+    teamDir,
+    timeoutMs: Number(cli.drainTimeoutSec || 1200) * 1000,
+    intervalMs: PROTOCOL_POLICY.drainIntervalMs,
+    confirmRounds: PROTOCOL_POLICY.drainConfirmRounds,
+    confirmGapMs: PROTOCOL_POLICY.drainConfirmGapMs,
+    log: (line) => process.stdout.write(line + '\n'),
+  });
+  outerMeta.drainTimedOut = drain.drainTimedOut;
+  outerMeta.waitForQuietSec = drain.waitForQuietSec;
+  outerMeta.outerDrainLog = drain.samples.map((s) => ({
+    ts: s.ts, elapsedSec: s.elapsedSec, lockExists: s.lockExists, activeSlots: s.activeSlots, chromeProcs: s.chromeProcs, ok: s.ok,
+  }));
+  outerMeta.drainLastSample = drain.lastSample;
+
+  if (drain.drainTimedOut) {
+    outerMeta.fatalError = `drainTimedOut: 等待 ${drain.waitForQuietSec}s 后仍未满足 chrome.lock 不存在 && activeSlots==0 && chrome.exe==0`;
+    outerMeta.lockExistsAfterRelease = fs.existsSync(chromeLockPath);
+    outerMeta.scriptExitCode = 99;
+    outerMeta.finishedAtMs = Date.now();
+    outerMeta.finishedAt = new Date(outerMeta.finishedAtMs).toISOString();
+    const verdict = evaluateWindowValid(outerMeta, PROTOCOL_POLICY);
+    outerMeta.windowValid = false;
+    outerMeta.windowValidFailedChecks = verdict.failedChecks;
+    outerMeta.windowValidChecks = verdict.checks;
+    writeJsonAtomic(outerMetaOut, outerMeta);
+    writeJsonAtomic(resultOut, { outerMeta, verdict, summary: null, reason: outerMeta.fatalError });
+    process.stdout.write(JSON.stringify(summarizeOuterMeta(outerMeta), null, 2) + '\n');
+    return { outerMeta, verdict, exitCode: 99 };
+  }
+
+  // 锁外 pre-lock kernel_step 水位预探针（建锁前检查宿主吞吐基线，最多 3 次尝试；不通过则不建锁）
+  const preLockMaxAttempts = PROTOCOL_POLICY.preLockProbeMaxAttempts;
+  for (let attempt = 1; attempt <= preLockMaxAttempts; attempt += 1) {
+    const p = runKernelStepProbe({ label: `pre-lock-${cli.runTag}-${attempt}`, thresholdPct: PROTOCOL_POLICY.preLockProbeMaxDeviationPct });
+    outerMeta.probes.preLockAttempts.push(p);
+    process.stdout.write(`[wrapper] pre-lock probe ${attempt}/${preLockMaxAttempts} maxDev=${p.maxDeviationPct}% pass20=${p.pass}\n`);
+    if (p.maxDeviationPct < PROTOCOL_POLICY.preLockProbeMaxDeviationPct) {
+      outerMeta.probes.preLock = p;
+      break;
+    }
+    if (attempt < preLockMaxAttempts) await sleepMs(15000);
+  }
+  if (!outerMeta.probes.preLock) {
+    outerMeta.fatalError = `pre-lock kernel_step 探针连续 ${preLockMaxAttempts} 次 maxDeviationPct >= ${PROTOCOL_POLICY.preLockProbeMaxDeviationPct}%（宿主水位未回稳），未建锁直接退出`;
+    outerMeta.lockCreatedByWrapper = false;
+    outerMeta.lockExistsAfterRelease = fs.existsSync(chromeLockPath);
+    outerMeta.scriptExitCode = 95;
+    outerMeta.finishedAtMs = Date.now();
+    outerMeta.finishedAt = new Date(outerMeta.finishedAtMs).toISOString();
+    const verdict = evaluateWindowValid(outerMeta, PROTOCOL_POLICY);
+    outerMeta.windowValid = false;
+    outerMeta.windowValidFailedChecks = verdict.failedChecks;
+    outerMeta.windowValidChecks = verdict.checks;
+    writeJsonAtomic(outerMetaOut, outerMeta);
+    writeJsonAtomic(resultOut, { outerMeta, verdict, reason: outerMeta.fatalError });
+    process.stdout.write(`[wrapper] pre-lock 探针未过，未建锁退出。outerMeta 已写 ${outerMetaOut}\n`);
+    return { outerMeta, verdict, exitCode: 95 };
+  }
+
+  // 原子建锁前最后一刻读取槽位数
+  outerMeta.slotsBeforeLock = listActiveSlots(path.join(teamDir, 'slots')).count;
+  const lockObj = createLockObject(teamDir, {
+    owner: 'audit-m34-baseline',
+    task: 'M34',
+    pid: wrapperPid,
+    token,
+    slotsBeforeLock: outerMeta.slotsBeforeLock,
+    chromeBeforeLock: getChromeProcessCount(),
+  });
+
+  if (!lockObj.ok) {
+    outerMeta.fatalError = `原子创建 chrome.lock 失败（并发竞争 EEXIST）: ${lockObj.error || ''}`;
+    outerMeta.lockCreatedByWrapper = false;
+    outerMeta.lockExistsAfterRelease = fs.existsSync(chromeLockPath);
+    outerMeta.scriptExitCode = 98;
+    outerMeta.finishedAtMs = Date.now();
+    outerMeta.finishedAt = new Date(outerMeta.finishedAtMs).toISOString();
+    const verdict = evaluateWindowValid(outerMeta, PROTOCOL_POLICY);
+    outerMeta.windowValid = false;
+    outerMeta.windowValidFailedChecks = verdict.failedChecks;
+    outerMeta.windowValidChecks = verdict.checks;
+    writeJsonAtomic(outerMetaOut, outerMeta);
+    writeJsonAtomic(resultOut, { outerMeta, verdict, reason: outerMeta.fatalError });
+    return { outerMeta, verdict, exitCode: 98 };
+  }
+
+  outerMeta.lockCreatedByWrapper = true;
+  let outerTimer = null;
+  let runnerResult = null;
+
+  try {
+    // 持锁期后台只读核验锁文件（每 2s 读一次本地小文件，开销可忽略）
+    outerTimer = setInterval(() => {
+      try {
+        outerMeta.outerLockChecksCount += 1;
+        if (!checkLockOwnershipAtPath(chromeLockPath, { pid: wrapperPid, token })) {
+          outerMeta.outerLockMissingCount += 1;
+        }
+      } catch {
+        outerMeta.outerLockMissingCount += 1;
+      }
+    }, 2000);
+
+    // 建锁后立即复核槽位与 Chrome 进程（此时尚未启动任何 Chrome）
+    outerMeta.preSlotsBeforeLock = listActiveSlots(path.join(teamDir, 'slots')).count;
+    outerMeta.preChromeCount = getChromeProcessCount();
+    process.stdout.write(`[wrapper] 建锁后立即复核 preSlotsBeforeLock=${outerMeta.preSlotsBeforeLock} preChromeCount=${outerMeta.preChromeCount}\n`);
+
+    // 锁内 pre-window kernel_step 探针（单次，固定口径，不与 post 不对称重跑）
+    const preWindow = runKernelStepProbe({ label: `pre-window-${cli.runTag}`, thresholdPct: 25 });
+    outerMeta.probes.preWindow = preWindow;
+    process.stdout.write(`[wrapper] in-lock preWindow maxDev=${preWindow.maxDeviationPct}% aggregate18Us=${preWindow.current?.aggregate18Us}\n`);
+
+    if (outerMeta.preChromeCount !== 0 || outerMeta.preSlotsBeforeLock !== 0) {
+      outerMeta.fatalError = `建锁后复核非 0: preChromeCount=${outerMeta.preChromeCount} preSlotsBeforeLock=${outerMeta.preSlotsBeforeLock}，按协议立即释放锁作废`;
+      outerMeta.scriptExitCode = 97;
+    } else {
+      // 启动内层 runner（唯一 Chrome 实例，跑完关闭 browser 后退出）
+      const runnerArgs = [
+        fileURLToPath(new URL('./runner.mjs', import.meta.url)),
+        '--formal',
+        '--build-out', buildOut,
+        '--json-out', runnerJsonOut,
+        '--typora-root', typoraRoot,
+        '--games-root', gamesRoot,
+        '--chrome', cli.chromePath,
+        '--token', token,
+        '--lock-pid', String(wrapperPid),
+        '--chrome-lock-path', chromeLockPath,
+        '--cold-pairs', String(cli.coldPairs),
+        '--steady-pairs', String(cli.steadyPairs),
+        '--steady-cycles', String(cli.steadyCycles),
+        '--trace-pairs', String(cli.tracePairs),
+        '--seed', String(cli.seed),
+      ];
+      if (cli.skipTraceDiagnostic) runnerArgs.push('--skip-trace-diagnostic');
+      if (buildInfo && fs.existsSync(buildManifestPath)) {
+        runnerArgs.push('--reuse-build', '--expected-build-json', buildManifestPath);
+      }
+      process.stdout.write(`[wrapper] 启动持锁 runner（pid/token 受外层监控）\n`);
+      const childRes = await runNodeChild(runnerArgs, {
+        env: { ...process.env, CHROME: cli.chromePath },
+        logFile: runnerLogFile,
+      });
+      outerMeta.scriptExitCode = childRes.exitCode;
+      if (childRes.error) outerMeta.fatalError = `runner spawn error: ${childRes.error}`;
+      if (fs.existsSync(runnerJsonOut)) {
+        try {
+          runnerResult = JSON.parse(fs.readFileSync(runnerJsonOut, 'utf8'));
+        } catch (e) {
+          outerMeta.fatalError = (outerMeta.fatalError ? outerMeta.fatalError + '; ' : '') + `读取 runner JSON 失败: ${e.message}`;
+        }
+      } else {
+        outerMeta.fatalError = (outerMeta.fatalError ? outerMeta.fatalError + '; ' : '') + `runner 未产出 ${runnerJsonOut}`;
+      }
+      if (runnerResult?.fatalError) {
+        outerMeta.fatalError = (outerMeta.fatalError ? outerMeta.fatalError + '; ' : '') + String(runnerResult.fatalError).slice(0, 1500);
+      }
+    }
+  } catch (e) {
+    outerMeta.fatalError = `wrapper 持锁期异常: ${String(e && e.stack || e)}`;
+    outerMeta.scriptExitCode = 96;
+  } finally {
+    if (outerTimer) { clearInterval(outerTimer); outerTimer = null; }
+
+    // 尾态核验（全部在仍持锁状态下完成）
+    const chromeDrain = await runPostChromeDrain(teamDir, PROTOCOL_POLICY.postChromeDrainMaxMs);
+    outerMeta.postChromeCount = chromeDrain.postChromeCount;
+    outerMeta.postChromeDrainWaitMs = chromeDrain.postChromeDrainWaitMs;
+    outerMeta.postSlotsBeforeRelease = listActiveSlots(path.join(teamDir, 'slots')).count;
+
+    if (runnerResult) {
+      const b = runnerResult.bare || {};
+      outerMeta.pageErrorsTotal = typeof b.pageErrorsTotal === 'number' ? b.pageErrorsTotal : 0;
+      outerMeta.lockMissingDuringRunCount = b.lockMissingDuringRunCount ?? 0;
+      outerMeta.contextsOpenAtEnd = b.openContextsAtEnd ?? -1;
+      outerMeta.openContextsAfterClose = b.openContextsAfterClose ?? -1;
+      outerMeta.contextLeakMax = b.contextLeakMax ?? -1;
+      outerMeta.contextTrackingValid = b.contextTrackingValid === true;
+      outerMeta.functionalPass = b.functionalPass === true;
+      outerMeta.sampleCounts = b.sampleCounts || {};
+      outerMeta.allLoadsOk = runnerResult.loadMetrics?.allLoadsOk !== false;
+      outerMeta.maxLoadPctObserved = runnerResult.loadMetrics?.maxLoadPctObserved ?? null;
+      outerMeta.foreignChromeMax = typeof runnerResult.foreignChromeMax === 'number' ? runnerResult.foreignChromeMax : 0;
+      if (runnerResult.foreignSummary) {
+        outerMeta.foreignCheckCount = runnerResult.foreignSummary.foreignCheckCount;
+        outerMeta.foreignProcessListFailureCount = runnerResult.foreignSummary.foreignProcessListFailureCount;
+        outerMeta.foreignAccountingConsistent = runnerResult.foreignSummary.foreignAccountingConsistent;
+      }
+      if (runnerResult.bare?.build) outerMeta.buildInfoRunner = runnerResult.bare.build;
+      outerMeta.servedIntegrityNote = '内存快照 HTTP 服务 sha 核对见 runner 侧记录；构建 sha 与 served sha 由 server 侧强一致保证。';
+      outerMeta.runnerEnvironment = runnerResult.environment;
+      outerMeta.gameCommit = runnerResult.gameCommit;
+      outerMeta.baselineIntegrityAfter = runnerResult.bare?.baselineIntegrityAfter || null;
+    }
+
+    // 锁内 post-window kernel_step 探针（单次，事先冻结规则，无论结果好坏绝不补跑）
+    if (outerMeta.lockCreatedByWrapper) {
+      const postWindow = runKernelStepProbe({ label: `post-window-${cli.runTag}`, thresholdPct: 25 });
+      outerMeta.probes.postWindow = postWindow;
+      const preW = outerMeta.probes.preWindow;
+      outerMeta.inLockPostDriftRatio = preW && preW.primaryUs && postWindow.primaryUs
+        ? +(postWindow.primaryUs / preW.primaryUs).toFixed(4)
+        : null;
+      process.stdout.write(`[wrapper] in-lock postWindow（单次）maxDev=${postWindow.maxDeviationPct}% post/pre=${outerMeta.inLockPostDriftRatio}\n`);
+    }
+
+    // 释放前再次核对锁所有权，只有 token/pid 一致才执行 rename
+    const stillOwnsBeforeRelease = checkLockOwnershipAtPath(chromeLockPath, { pid: wrapperPid, token });
+    if (!stillOwnsBeforeRelease) {
+      outerMeta.outerLockMissingCount += 1;
+      outerMeta.lockHeldThroughout = false;
+      outerMeta.lockHeldThroughoutOuterRun = false;
+    }
+
+    const rel = releaseLockObject(lockObj);
+    outerMeta.lockReleased = rel.lockReleased === true;
+    outerMeta.lockExistsAfterRelease = fs.existsSync(chromeLockPath);
+    outerMeta.lockReleaseInfo = rel;
+
+    // 锁已释放后跑锁外 CPU post 探针
+    const outerPostCpu = runCpuLoopProbe({ label: `outer-post-cpu-${cli.runTag}` });
+    outerMeta.probes.outerPostCpu = outerPostCpu;
+    outerMeta.outerPostDriftRatio = outerPreCpu && outerPostCpu && outerPreCpu.primaryMs
+      ? +(outerPostCpu.primaryMs / outerPreCpu.primaryMs).toFixed(4)
+      : null;
+    // 综合 postDriftRatio：取锁内 post/pre 与锁外 post/pre 中偏离 1 更大的那个（保守原则）
+    const d1 = outerMeta.inLockPostDriftRatio;
+    const d2 = outerMeta.outerPostDriftRatio;
+    outerMeta.postDriftRatio = (d1 !== null && d2 !== null)
+      ? (Math.abs(d1 - 1) >= Math.abs(d2 - 1) ? d1 : d2)
+      : (d1 !== null ? d1 : d2);
+
+    const innerMissing = outerMeta.lockMissingDuringRunCount || 0;
+    const outerMissing = outerMeta.outerLockMissingCount || 0;
+    outerMeta.lockHeldThroughout = stillOwnsBeforeRelease && innerMissing === 0 && outerMissing === 0 && outerMeta.lockCreatedByWrapper === true;
+    outerMeta.lockHeldThroughoutOuterRun = outerMeta.lockHeldThroughout;
+
+    // 合并锁内外 windowValid 硬条件：docs/06 §4.3 + runner 内 bare 聚合检查
+    const combinedProbes = {
+      preWindow: outerMeta.probes.preWindow ? { ...outerMeta.probes.preWindow, ratioValues: Object.values(outerMeta.probes.preWindow.ratios || {}) } : null,
+      postWindow: outerMeta.probes.postWindow ? { ...outerMeta.probes.postWindow, ratioValues: Object.values(outerMeta.probes.postWindow.ratios || {}) } : null,
+      preLock: outerMeta.probes.preLock ? { ...outerMeta.probes.preLock, ratioValues: Object.values(outerMeta.probes.preLock.ratios || {}) } : null,
+    };
+    const evalMeta = {
+      ...outerMeta,
+      probes: combinedProbes,
+      preLockProbeRequired: true,
+      probesPass: !!outerMeta.probes.preWindow && outerMeta.probes.preWindow.pass === true
+        && !!outerMeta.probes.postWindow && outerMeta.probes.postWindow.pass === true
+        && !!outerMeta.probes.preLock && outerMeta.probes.preLock.maxDeviationPct < PROTOCOL_POLICY.preLockProbeMaxDeviationPct,
+      contextTrackingValid: outerMeta.contextTrackingValid === true,
+      functionalPass: outerMeta.functionalPass === true,
+    };
+    const verdict = evaluateWindowValid(evalMeta, PROTOCOL_POLICY);
+    outerMeta.windowValid = verdict.windowValid;
+    outerMeta.windowValidFailedChecks = verdict.failedChecks;
+    outerMeta.windowValidChecks = verdict.checks;
+    outerMeta.finishedAtMs = Date.now();
+    outerMeta.finishedAt = new Date(outerMeta.finishedAtMs).toISOString();
+
+    writeJsonAtomic(outerMetaOut, outerMeta);
+
+    const fullReport = {
+      schemaVersion: 1,
+      mission: 'M34',
+      title: `typora c8b2f04 clash-royale 四块切屏干净窗基线重测（${cli.runTag}）`,
+      generatedAt: outerMeta.finishedAt,
+      windowValid: outerMeta.windowValid,
+      windowValidLabel: outerMeta.windowValid ? '干净窗（windowValid=true）' : '无效窗仅参考（windowValid=false）',
+      windowValidFailedChecks: outerMeta.windowValidFailedChecks,
+      outerMeta,
+      verdict,
+      buildVerification: buildInfo,
+      bare: runnerResult ? runnerResult.bare : null,
+      traceDiagnostic: runnerResult ? runnerResult.traceDiagnostic : null,
+      environment: runnerResult ? runnerResult.environment : null,
+      loadSamples: runnerResult ? runnerResult.loadSamples : null,
+      probes: outerMeta.probes,
+      baselineIntegrity: {
+        beforeBuild: baselineBeforeBuild,
+        afterRun: outerMeta.baselineIntegrityAfter || null,
+      },
+    };
+    writeJsonAtomic(resultOut, fullReport);
+    process.stdout.write(`[wrapper] outerMeta 已写入 ${outerMetaOut}\n`);
+    process.stdout.write(`[wrapper] 完整报告 JSON 已写入 ${resultOut}\n`);
+    process.stdout.write(`WINDOW_VALID=${outerMeta.windowValid} SUMMARY=${JSON.stringify(summarizeOuterMeta(outerMeta))}\n`);
+
+    return {
+      outerMeta,
+      verdict,
+      result: fullReport,
+      exitCode: outerMeta.windowValid && outerMeta.scriptExitCode === 0 ? 0 : 1,
+    };
+  }
+}
+
+export async function main(argv = process.argv) {
+  const cli = parseWrapperArgs(argv);
+  const r = await runWrapper(cli);
+  process.exitCode = r.exitCode === 0 ? 0 : (r.exitCode === 99 ? 99 : 1);
+}
+
+if (process.argv[1] && path.resolve(process.argv[1]) === path.resolve(fileURLToPath(import.meta.url))) {
+  main().catch((e) => {
+    process.stderr.write(`[wrapper] FATAL: ${String(e && e.stack || e)}\n`);
+    process.exitCode = 1;
+  });
+}

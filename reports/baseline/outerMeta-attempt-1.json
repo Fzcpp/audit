@@ -1,0 +1,519 @@
+{
+  "schemaVersion": 1,
+  "mission": "M34",
+  "runTag": "formal-attempt-1",
+  "startedAt": "2026-12-24T11:18:53.380Z",
+  "startedAtMs": 1798111133380,
+  "finishedAt": "2026-12-24T11:26:25.198Z",
+  "finishedAtMs": 1798111585198,
+  "wrapperPid": 29544,
+  "tokenSha256Prefix": "9e3d337220ca",
+  "typoraRoot": "D:\\Projects2027\\lowpoly-game\\typora-wt-audit",
+  "gamesRoot": "D:\\Projects2027\\lowpoly-game\\games",
+  "chromePath": "C:/Program Files/Google/Chrome/Application/chrome.exe",
+  "buildInfo": {
+    "command": [
+      "C:\\nvm4w\\nodejs\\node.exe",
+      "D:\\Projects2027\\lowpoly-game\\typora-wt-audit\\tools\\build-game.mjs",
+      "clash-royale",
+      "--src",
+      "D:\\Projects2027\\lowpoly-game\\games\\clash-royale\\site",
+      "--out",
+      "D:\\Projects2027\\lowpoly-game\\.tower\\worktrees\\wt-34\\audit\\out\\baseline-runs\\attempt-1-formal\\build\\clash-royale",
+      "--viewport",
+      "390x844",
+      "--wasm",
+      "./layout_kernel.wasm"
+    ],
+    "cwd": "D:\\Projects2027\\lowpoly-game\\typora-wt-audit",
+    "outDir": "D:\\Projects2027\\lowpoly-game\\.tower\\worktrees\\wt-34\\audit\\out\\baseline-runs\\attempt-1-formal\\build\\clash-royale",
+    "srcDir": "D:\\Projects2027\\lowpoly-game\\games\\clash-royale\\site",
+    "viewport": "390x844",
+    "startedAtIso": "2026-12-24T11:18:52.391Z",
+    "endedAtIso": "2026-12-24T11:18:52.922Z",
+    "startedAtMs": 1798111132391,
+    "endedAtMs": 1798111132922,
+    "durationMs": 531,
+    "exitCode": 0,
+    "stdout": "[typora-build] clash-royale → D:\\Projects2027\\lowpoly-game\\.tower\\worktrees\\wt-34\\audit\\out\\baseline-runs\\attempt-1-formal\\build\\clash-royale\n  compat : ../../../../../../../../../typora-wt-audit/compat/src\n  runtime: ../../src\n  wasm   : ./layout_kernel.wasm",
+    "stderrTail": "",
+    "files": {
+      "runtime": {
+        "rel": "typora-runtime.js",
+        "bytes": 1342761,
+        "mtimeMs": 1798111132871.9888,
+        "mtimeIso": "2026-12-24T11:18:52.871Z",
+        "sha256": "d34f54b85f78c8db3d4b7f46d808795da670eb33be154cc4f0caa3cf1feccd22"
+      },
+      "compat": {
+        "rel": "typora-compat.js",
+        "bytes": 488363,
+        "mtimeMs": 1798111132901.0845,
+        "mtimeIso": "2026-12-24T11:18:52.901Z",
+        "sha256": "20229a6f2916ccdac019d2575779dfabd0091d5a588c37b75a10ab50141ae9f0"
+      },
+      "boot": {
+        "rel": "typora-boot.js",
+        "bytes": 359,
+        "mtimeMs": 1798111132901.645,
+        "mtimeIso": "2026-12-24T11:18:52.901Z",
+        "sha256": "e6eb2223a769c3364e8435e463354054cefcc102ae168d3bcd18bdfe4f8826b1"
+      },
+      "html": {
+        "rel": "index.html",
+        "bytes": 647,
+        "mtimeMs": 1798111132902.6577,
+        "mtimeIso": "2026-12-24T11:18:52.902Z",
+        "sha256": "83357bb8e5d9c0193f354a83581eb0d5f56e08870054821b016c5ac9b68f17ad"
+      },
+      "compiled": {
+        "rel": "compiled.json",
+        "bytes": 546571,
+        "mtimeMs": 1798111132727.6946,
+        "mtimeIso": "2026-12-24T11:18:52.727Z",
+        "sha256": "b7a25421c89dc3390a538ea771cedf79542fc5a41a23a39c1829d0cdb89a31eb"
+      },
+      "gameBundle": {
+        "rel": "game.iife.js",
+        "bytes": 1281769,
+        "mtimeMs": 1798111132719.1777,
+        "mtimeIso": "2026-12-24T11:18:52.719Z",
+        "sha256": "3c908257afad3c3ed4d7f6a6c32cad43e90fc161b9016975e42c628500561b35"
+      },
+      "copiedWasm": {
+        "rel": "layout_kernel.wasm",
+        "bytes": 733959,
+        "mtimeMs": 1798097297382.346,
+        "mtimeIso": "2026-12-24T07:28:17.382Z",
+        "sha256": "28cc01e7387ea27a22fe581b456ca1b26e40621e09df467405ce40ef5841c526"
+      }
+    },
+    "baselineWasm": {
+      "path": "D:\\Projects2027\\lowpoly-game\\typora-wt-audit\\layout-kernel\\dist\\layout_kernel.wasm",
+      "bytes": 733959,
+      "sha256": "28cc01e7387ea27a22fe581b456ca1b26e40621e09df467405ce40ef5841c526"
+    },
+    "wasmShaMatchesBaselineSource": "28cc01e7387ea27a22fe581b456ca1b26e40621e09df467405ce40ef5841c526",
+    "copiedWasmMatchesBaselineWasm": true,
+    "wasmUrlInBoot": "./layout_kernel.wasm",
+    "wasmUrlSelfContained": true,
+    "wasmLoadedOverHttpPath": "layout_kernel.wasm",
+    "bootUsesBundle": true,
+    "runtimeMarkers": {
+      "u_uvClamp": true,
+      "__typoraEnableScrollLayerOffsetCache": true,
+      "__typoraLayoutTrace": true
+    },
+    "compatMarkers": {
+      "__typoraDisableDispatchFastPath": true,
+      "__typoraDisableRefreshHoverFastPath": true,
+      "mutationEpoch": true
+    },
+    "markerPass": true,
+    "freshMtimePass": true,
+    "sha256VerificationPass": true
+  },
+  "baselineBeforeLock": {
+    "typoraRoot": "D:\\Projects2027\\lowpoly-game\\typora-wt-audit",
+    "head": "c8b2f0486828f30492b4a9345bcd1f486a4a868e",
+    "expectedCommit": "c8b2f0486828f30492b4a9345bcd1f486a4a868e",
+    "commitMatch": true,
+    "gitStatusClean": true,
+    "gitStatusPorcelain": "",
+    "wasmPath": "D:\\Projects2027\\lowpoly-game\\typora-wt-audit\\layout-kernel\\dist\\layout_kernel.wasm",
+    "wasmBytes": 733959,
+    "expectedWasmBytes": 733959,
+    "wasmBytesMatch": true,
+    "wasmSha256": "28cc01e7387ea27a22fe581b456ca1b26e40621e09df467405ce40ef5841c526",
+    "expectedWasmSha256": "28cc01e7387ea27a22fe581b456ca1b26e40621e09df467405ce40ef5841c526",
+    "wasmSha256Match": true,
+    "ok": true
+  },
+  "drainTimedOut": false,
+  "waitForQuietSec": 5.805,
+  "outerDrainLog": [
+    {
+      "ts": "2026-12-24T11:18:53.879Z",
+      "elapsedSec": 0,
+      "lockExists": false,
+      "activeSlots": 0,
+      "chromeProcs": 0,
+      "ok": true
+    },
+    {
+      "ts": "2026-12-24T11:18:59.315Z",
+      "elapsedSec": 5.44,
+      "lockExists": false,
+      "activeSlots": 0,
+      "chromeProcs": 0,
+      "ok": true
+    }
+  ],
+  "drainLastSample": {
+    "ts": "2026-12-24T11:18:59.315Z",
+    "epochMs": 1798111139315,
+    "elapsedSec": 5.44,
+    "lockExists": false,
+    "activeSlots": 0,
+    "activeSlotNames": [],
+    "chromeProcs": 0,
+    "ok": true,
+    "consecutiveOk": 2
+  },
+  "slotsBeforeLock": 0,
+  "preSlotsBeforeLock": 0,
+  "postSlotsBeforeRelease": 0,
+  "preChromeCount": 0,
+  "postChromeCount": 0,
+  "foreignChromeMax": 0,
+  "lockCreatedByWrapper": true,
+  "lockHeldThroughout": true,
+  "lockHeldThroughoutOuterRun": true,
+  "lockMissingDuringRunCount": 0,
+  "outerLockMissingCount": 0,
+  "outerLockChecksCount": 203,
+  "lockReleased": true,
+  "lockExistsAfterRelease": false,
+  "scriptExitCode": 0,
+  "pageErrorsTotal": 0,
+  "contextsOpenAtEnd": 0,
+  "openContextsAfterClose": 0,
+  "contextLeakMax": 0,
+  "contextTrackingValid": true,
+  "probesPass": false,
+  "probes": {
+    "preLockAttempts": [
+      {
+        "mode": "kernel_step-38frame-41fca03-vs-405bc22",
+        "label": "pre-lock-formal-attempt-1-1",
+        "ts": "2026-12-24T11:18:59.700Z",
+        "elapsedMs": 11573,
+        "frames": 38,
+        "rounds": 35,
+        "warmupRounds": 5,
+        "current": {
+          "runs": 30,
+          "timer9MedUs": 4919.3,
+          "elixir3MedUs": 2247.6,
+          "deckUs": 7513.3,
+          "battleUs": 2313,
+          "idle16TotalUs": 9061.3,
+          "aggregate18Us": 18887.6
+        },
+        "baseline": {
+          "timer9MedUs": 4152.7,
+          "elixir3MedUs": 1905.7,
+          "idle16TotalUs": 7620.7,
+          "deckUs": 6220.1,
+          "battleUs": 1883.7,
+          "aggregate18Us": 15733.5
+        },
+        "ratios": {
+          "timer9MedUs": 1.1846,
+          "elixir3MedUs": 1.1794,
+          "idle16TotalUs": 1.189,
+          "deckUs": 1.2079,
+          "battleUs": 1.2279,
+          "aggregate18Us": 1.2005
+        },
+        "ratioValues": [
+          1.1846,
+          1.1794,
+          1.189,
+          1.2079,
+          1.2279,
+          1.2005
+        ],
+        "primaryUs": 18887.6,
+        "maxDeviationPct": 22.8,
+        "thresholdPct": 25,
+        "pass": true
+      }
+    ],
+    "preLock": {
+      "mode": "kernel_step-38frame-41fca03-vs-405bc22",
+      "label": "pre-lock-formal-attempt-1-1",
+      "ts": "2026-12-24T11:18:59.700Z",
+      "elapsedMs": 11573,
+      "frames": 38,
+      "rounds": 35,
+      "warmupRounds": 5,
+      "current": {
+        "runs": 30,
+        "timer9MedUs": 4919.3,
+        "elixir3MedUs": 2247.6,
+        "deckUs": 7513.3,
+        "battleUs": 2313,
+        "idle16TotalUs": 9061.3,
+        "aggregate18Us": 18887.6
+      },
+      "baseline": {
+        "timer9MedUs": 4152.7,
+        "elixir3MedUs": 1905.7,
+        "idle16TotalUs": 7620.7,
+        "deckUs": 6220.1,
+        "battleUs": 1883.7,
+        "aggregate18Us": 15733.5
+      },
+      "ratios": {
+        "timer9MedUs": 1.1846,
+        "elixir3MedUs": 1.1794,
+        "idle16TotalUs": 1.189,
+        "deckUs": 1.2079,
+        "battleUs": 1.2279,
+        "aggregate18Us": 1.2005
+      },
+      "ratioValues": [
+        1.1846,
+        1.1794,
+        1.189,
+        1.2079,
+        1.2279,
+        1.2005
+      ],
+      "primaryUs": 18887.6,
+      "maxDeviationPct": 22.8,
+      "thresholdPct": 25,
+      "pass": true
+    },
+    "preWindow": {
+      "mode": "kernel_step-38frame-41fca03-vs-405bc22",
+      "label": "pre-window-formal-attempt-1",
+      "ts": "2026-12-24T11:19:11.964Z",
+      "elapsedMs": 11205,
+      "frames": 38,
+      "rounds": 35,
+      "warmupRounds": 5,
+      "current": {
+        "runs": 30,
+        "timer9MedUs": 4871.6,
+        "elixir3MedUs": 2218,
+        "deckUs": 7321.9,
+        "battleUs": 2234.5,
+        "idle16TotalUs": 8949.1,
+        "aggregate18Us": 18505.5
+      },
+      "baseline": {
+        "timer9MedUs": 4152.7,
+        "elixir3MedUs": 1905.7,
+        "idle16TotalUs": 7620.7,
+        "deckUs": 6220.1,
+        "battleUs": 1883.7,
+        "aggregate18Us": 15733.5
+      },
+      "ratios": {
+        "timer9MedUs": 1.1731,
+        "elixir3MedUs": 1.1639,
+        "idle16TotalUs": 1.1743,
+        "deckUs": 1.1771,
+        "battleUs": 1.1862,
+        "aggregate18Us": 1.1762
+      },
+      "ratioValues": [
+        1.1731,
+        1.1639,
+        1.1743,
+        1.1771,
+        1.1862,
+        1.1762
+      ],
+      "primaryUs": 18505.5,
+      "maxDeviationPct": 18.6,
+      "thresholdPct": 25,
+      "pass": true
+    },
+    "postWindow": {
+      "mode": "kernel_step-38frame-41fca03-vs-405bc22",
+      "label": "post-window-formal-attempt-1",
+      "ts": "2026-12-24T11:26:09.801Z",
+      "elapsedMs": 14914,
+      "frames": 38,
+      "rounds": 35,
+      "warmupRounds": 5,
+      "current": {
+        "runs": 30,
+        "timer9MedUs": 6252.6,
+        "elixir3MedUs": 2775.4,
+        "deckUs": 9030.8,
+        "battleUs": 2814.3,
+        "idle16TotalUs": 11382.4,
+        "aggregate18Us": 23227.5
+      },
+      "baseline": {
+        "timer9MedUs": 4152.7,
+        "elixir3MedUs": 1905.7,
+        "idle16TotalUs": 7620.7,
+        "deckUs": 6220.1,
+        "battleUs": 1883.7,
+        "aggregate18Us": 15733.5
+      },
+      "ratios": {
+        "timer9MedUs": 1.5057,
+        "elixir3MedUs": 1.4564,
+        "idle16TotalUs": 1.4936,
+        "deckUs": 1.4519,
+        "battleUs": 1.494,
+        "aggregate18Us": 1.4763
+      },
+      "ratioValues": [
+        1.5057,
+        1.4564,
+        1.4936,
+        1.4519,
+        1.494,
+        1.4763
+      ],
+      "primaryUs": 23227.5,
+      "maxDeviationPct": 50.6,
+      "thresholdPct": 25,
+      "pass": false
+    },
+    "outerPreCpu": {
+      "mode": "node-cpu-fixed-loop",
+      "label": "outer-pre-cpu-formal-attempt-1",
+      "ts": "2026-12-24T11:18:53.380Z",
+      "elapsedMs": 499,
+      "iterations": 12000000,
+      "timesMs": [
+        82.453,
+        83.164,
+        82.419,
+        84.071,
+        81.67
+      ],
+      "primaryMs": 82.453,
+      "primaryUs": 82453,
+      "maxDeviationPct": 1.96,
+      "pass": true
+    },
+    "outerPostCpu": {
+      "mode": "node-cpu-fixed-loop",
+      "label": "outer-post-cpu-formal-attempt-1",
+      "ts": "2026-12-24T11:26:24.717Z",
+      "elapsedMs": 481,
+      "iterations": 12000000,
+      "timesMs": [
+        76.328,
+        78.328,
+        85.713,
+        79.599,
+        79.451
+      ],
+      "primaryMs": 79.451,
+      "primaryUs": 79451,
+      "maxDeviationPct": 7.88,
+      "pass": true
+    },
+    "policy": {
+      "drainTimeoutMs": 1200000,
+      "drainIntervalMs": 15000,
+      "drainConfirmRounds": 2,
+      "drainConfirmGapMs": 5000,
+      "postChromeDrainMaxMs": 15000,
+      "preLockProbeMaxAttempts": 3,
+      "preLockProbeMaxDeviationPct": 25,
+      "postProbeRunsFixed": 1,
+      "probeRatioMin": 0.75,
+      "probeRatioMax": 1.25,
+      "driftRatioMin": 0.75,
+      "driftRatioMax": 1.25,
+      "maxLoadPct": 60,
+      "minSampleCounts": {
+        "cold-deck": 8,
+        "cold-battle": 8,
+        "steady-deck": 16,
+        "steady-battle": 16
+      }
+    }
+  },
+  "inLockPostDriftRatio": 1.2552,
+  "outerPostDriftRatio": 0.9636,
+  "postDriftRatio": 1.2552,
+  "allLoadsOk": false,
+  "maxLoadPctObserved": 74.64,
+  "functionalPass": true,
+  "sampleCounts": {
+    "cold-deck": 15,
+    "cold-battle": 15,
+    "steady-deck": 32,
+    "steady-battle": 32
+  },
+  "fatalError": null,
+  "windowValid": false,
+  "windowValidFailedChecks": [
+    "probesPass",
+    "postWindowProbeWithin25Pct",
+    "postDriftWithinThreshold",
+    "allLoadsOk"
+  ],
+  "windowValidChecks": {
+    "drainTimedOutFalse": true,
+    "slotsBeforeLockZero": true,
+    "preSlotsBeforeLockZero": true,
+    "preChromeCountZero": true,
+    "postChromeCountZero": true,
+    "lockCreatedByWrapper": true,
+    "lockHeldThroughout": true,
+    "lockMissingDuringRunCountZero": true,
+    "lockReleased": true,
+    "lockExistsAfterReleaseFalse": true,
+    "postSlotsBeforeReleaseZero": true,
+    "contextsClosedCleanly": true,
+    "foreignChromeMaxZero": true,
+    "foreignAccountingConsistent": true,
+    "scriptExitCodeZero": true,
+    "pageErrorsTotalZero": true,
+    "functionalPass": true,
+    "probesPass": false,
+    "preWindowProbeWithin25Pct": true,
+    "postWindowProbeWithin25Pct": false,
+    "preLockProbeWithinThreshold": true,
+    "postDriftWithinThreshold": false,
+    "allLoadsOk": false,
+    "sampleCountsMeetMinimum": true
+  },
+  "postChromeDrainWaitMs": 543,
+  "foreignCheckCount": 48,
+  "foreignProcessListFailureCount": 0,
+  "foreignAccountingConsistent": true,
+  "servedIntegrityNote": "内存快照 HTTP 服务 sha 核对见 runner 侧记录；构建 sha 与 served sha 由 server 侧强一致保证。",
+  "runnerEnvironment": {
+    "chromeVersion": "159.0.8154.113",
+    "chromeExecutable": "C:/Program Files/Google/Chrome/Application/chrome.exe",
+    "host": {
+      "platform": "win32",
+      "release": "v24.15.0",
+      "node": "v24.15.0",
+      "arch": "x64",
+      "cpuModel": "AMD Ryzen 7 5800H with Radeon Graphics         ",
+      "cpuCount": 16,
+      "totalMemGB": 20.92
+    },
+    "gpuVendor": "Google Inc. (AMD)",
+    "gpuRenderer": "ANGLE (AMD, AMD Radeon(TM) Graphics (0x00001638) Direct3D11 vs_5_0 ps_5_0, D3D11)"
+  },
+  "gameCommit": "e75e363eb4ff01a8574707dbf6c0f57016a02f76",
+  "baselineIntegrityAfter": {
+    "typoraRoot": "D:\\Projects2027\\lowpoly-game\\typora-wt-audit",
+    "head": "c8b2f0486828f30492b4a9345bcd1f486a4a868e",
+    "expectedCommit": "c8b2f0486828f30492b4a9345bcd1f486a4a868e",
+    "commitMatch": true,
+    "gitStatusClean": true,
+    "gitStatusPorcelain": "",
+    "wasmPath": "D:\\Projects2027\\lowpoly-game\\typora-wt-audit\\layout-kernel\\dist\\layout_kernel.wasm",
+    "wasmBytes": 733959,
+    "expectedWasmBytes": 733959,
+    "wasmBytesMatch": true,
+    "wasmSha256": "28cc01e7387ea27a22fe581b456ca1b26e40621e09df467405ce40ef5841c526",
+    "expectedWasmSha256": "28cc01e7387ea27a22fe581b456ca1b26e40621e09df467405ce40ef5841c526",
+    "wasmSha256Match": true,
+    "ok": true
+  },
+  "lockReleaseInfo": {
+    "ok": true,
+    "lockReleased": true,
+    "releasedTo": "D:\\Projects2027\\lowpoly-game\\.team\\chrome.lock.released-1798111584716",
+    "releasedFileName": "chrome.lock.released-1798111584716",
+    "lockExistsAfterRelease": false
+  }
+}

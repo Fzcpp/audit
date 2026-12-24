@@ -1,0 +1,5742 @@
+{
+  "schemaVersion": 1,
+  "mission": "M34",
+  "name": "c8b2f04-four-blocks",
+  "commit": "c8b2f0486828f30492b4a9345bcd1f486a4a868e",
+  "shortCommit": "c8b2f04",
+  "generatedAt": "2026-12-24T12:05:48.411Z",
+  "windowValid": false,
+  "status": "invalid-windows-reference-only",
+  "statusLabel": "连续两次正式窗 windowValid=false：全部读数仅作无效窗参考，不作为 M0b 干净基线或硬门通过证据",
+  "windowValidLabel": "无效窗仅参考（windowValid=false）",
+  "summary": {
+    "windowValid": false,
+    "formalAttemptsExecuted": 2,
+    "formalAttemptsWindowValidTrue": 0,
+    "referenceSourceAttempt": 2,
+    "coldDeckFrameMsRefMedian": 76.85,
+    "coldBattleFrameMsRefMedian": 54.5,
+    "steadyDeckFrameMsRefMedian": 29.65,
+    "steadyBattleFrameMsRefMedian": 31.25,
+    "coldDeckSyncMsRefMedian": 13.45,
+    "coldBattleSyncMsRefMedian": 11.45,
+    "steadyDeckSyncMsRefMedian": 9.3,
+    "steadyBattleSyncMsRefMedian": 7.3,
+    "attempt1FailedChecks": [
+      "probesPass",
+      "postWindowProbeWithin25Pct",
+      "postDriftWithinThreshold",
+      "allLoadsOk"
+    ],
+    "attempt2FailedChecks": [
+      "probesPass",
+      "postWindowProbeWithin25Pct",
+      "postDriftWithinThreshold"
+    ]
+  },
+  "caveats": [
+    "两次正式持锁窗 windowValid 均为 false，按协议停止重跑，未放宽任何 docs/06 §4.3 硬门。",
+    "Attempt-1 第 7 对附近 loads 出现 >30（maxLoadPctObserved=74.64%，按 loadPct>=60 规则剔除 2 个冷样本）且 postWindow 6 指标比值一致变慢 ~48%（maxDev=50.6%）；锁外纯 Node CPU post/pre=0.9636。关于外部进程干扰：早前转述的 M35 run-mountir 干扰区间「19:26:27–19:30」取自其槽位 acquiredAt 时间戳，晚于本次 Attempt-1 锁释放（19:26:24.716，postWindow 结束于本地 19:26:24.715、全部结束于 19:26:25.198），不作为第 7 对/postWindow 干扰窗证据（该 runner 进程本身启动于 19:22:56 并先等待槽位锁 210s，其在等待期的活动与当时系统其他负载是否构成干扰无法从现有落盘数据确证，如实记为外部负载来源未完全定因）。",
+    "attempt-2 失败主因：foreignChromeMax=0、锁全程归属正确、负载峰值仅 34.77%、样本 0 剔除且全部功能断言通过，但跑完 7.5 分钟高负载测量后 postWindow 单次探针相对冻结基线 maxDev=51.2%（6 指标比值 1.459–1.512），锁内 post/pre 比值 1.2174（在 [0.75,1.25] 内），锁外纯 CPU 固定循环 post/pre 比值为 1.3069（超出 ±25%），probesPass 与 postDriftWithinThreshold 不成立。preWindow 本身已在基线 1.20 附近（maxDev 23.9%），锁尾热节流/功耗预算回落使比值越过 1.25 基线水位线。",
+    "互斥 Lp-K-C-D 说明：裸跑不开 __typoraLayoutTrace，lastFrame 无 kernelMs，报告互斥四项 layoutMs（含 K）+ C + D + 余量；插桩轮 drainTrace 把两次 rAF tick 之间产生的所有 trace（含事件循环同步处理期间发生的 layout 调用）归并到下一行，与该行峰值 layoutMs 未必属于同一次布局调用，因此不据其相减给出 Lp 账本，仅作插桩诊断原始值展示。",
+    "真实鼠标 page.mouse.click 与历史 eb90fb9 页内 dispatchEvent 差异：实测 pointerUpSyncMs（整个宿主 pointerup 同步段耗时）中位明显大于按钮 click 派发 syncMs，而卡组块 rAF 峰值行 layoutMs 中位仅约 1.3–1.7ms；宿主 pointerup 在 events.js:517 存在 click 后 refreshHover→flushLayout 路径，但本次未聚合可分离同步/rAF 布局占比的数据（且 layoutMs>0 的峰值行按 boot.js:2048 定义 syncLayoutMs 恒为 0），同步布局与 rAF 内布局的具体耗时占比不作定论。",
+    "本文件只覆盖 clash-royale 菜单切屏四块子项，不替代 M0b 滚动基线、真实 GL 计数与 DPR=2 等其余硬门。"
+  ],
+  "referenceFourBlocks": {
+    "caveat": "非正式达标窗参考值，不作为 M0b 硬门通过证据（所属正式窗 windowValid=false）",
+    "loadCeilingPct": 60,
+    "allFunctionalSamplesCount": 96,
+    "loadPassingSamplesCount": 96,
+    "blocks": {
+      "cold-deck": {
+        "n": 16,
+        "frameMs": {
+          "n": 16,
+          "median": 76.85,
+          "p50": 76.85,
+          "p95": 108.275,
+          "min": 66.5,
+          "max": 140.3,
+          "mean": 80.944
+        },
+        "layoutMs": {
+          "n": 16,
+          "median": 1.7,
+          "p50": 1.7,
+          "p95": 2.975,
+          "min": 1.4,
+          "max": 3.2,
+          "mean": 1.937
+        },
+        "collectMs": {
+          "n": 16,
+          "median": 42.4,
+          "p50": 42.4,
+          "p95": 55.15,
+          "min": 36.5,
+          "max": 78.1,
+          "mean": 44.287
+        },
+        "paintMs": {
+          "n": 16,
+          "median": 74.6,
+          "p50": 74.6,
+          "p95": 105.95,
+          "min": 64.5,
+          "max": 136.4,
+          "mean": 78.469
+        },
+        "drawMs": {
+          "n": 16,
+          "median": 31.95,
+          "p50": 31.95,
+          "p95": 50.7,
+          "min": 26.2,
+          "max": 58.2,
+          "mean": 34.081
+        },
+        "syncMs": {
+          "n": 16,
+          "median": 13.45,
+          "p50": 13.45,
+          "p95": 18.5,
+          "min": 11.7,
+          "max": 23,
+          "mean": 14.263
+        },
+        "pointerUpSyncMs": {
+          "n": 16,
+          "median": 169.25,
+          "p50": 169.25,
+          "p95": 200.375,
+          "min": 154.1,
+          "max": 216.2,
+          "mean": 174.413
+        },
+        "rowT": {
+          "n": 16,
+          "median": 255,
+          "p50": 255,
+          "p95": 307.525,
+          "min": 235.3,
+          "max": 369.7,
+          "mean": 261.863
+        },
+        "wallToSettled": {
+          "n": 16,
+          "median": 360.3,
+          "p50": 360.3,
+          "p95": 408.9,
+          "min": 327.3,
+          "max": 490.5,
+          "mean": 363.306
+        },
+        "D": {
+          "n": 16,
+          "median": 32.05,
+          "p50": 32.05,
+          "p95": 50.8,
+          "min": 26.4,
+          "max": 58.3,
+          "mean": 34.181
+        },
+        "remainderMs": {
+          "n": 16,
+          "median": 0.5,
+          "p50": 0.5,
+          "p95": 0.725,
+          "min": 0.4,
+          "max": 0.8,
+          "mean": 0.538
+        },
+        "backdropNMedian": 2,
+        "backdropMsMedian": 0.2
+      },
+      "cold-battle": {
+        "n": 16,
+        "frameMs": {
+          "n": 16,
+          "median": 54.5,
+          "p50": 54.5,
+          "p95": 78.65,
+          "min": 48.9,
+          "max": 110.6,
+          "mean": 59.844
+        },
+        "layoutMs": {
+          "n": 16,
+          "median": 21.15,
+          "p50": 21.15,
+          "p95": 30.85,
+          "min": 18.6,
+          "max": 39.4,
+          "mean": 22.738
+        },
+        "collectMs": {
+          "n": 16,
+          "median": 16.9,
+          "p50": 16.9,
+          "p95": 27.8,
+          "min": 15.4,
+          "max": 38.9,
+          "mean": 18.844
+        },
+        "paintMs": {
+          "n": 16,
+          "median": 33.3,
+          "p50": 33.3,
+          "p95": 49.45,
+          "min": 30.1,
+          "max": 70.9,
+          "mean": 36.863
+        },
+        "drawMs": {
+          "n": 16,
+          "median": 16.6,
+          "p50": 16.6,
+          "p95": 25.525,
+          "min": 14.4,
+          "max": 31.9,
+          "mean": 17.938
+        },
+        "syncMs": {
+          "n": 16,
+          "median": 11.45,
+          "p50": 11.45,
+          "p95": 16.075,
+          "min": 10,
+          "max": 20.8,
+          "mean": 12.175
+        },
+        "pointerUpSyncMs": {
+          "n": 16,
+          "median": 99.45,
+          "p50": 99.45,
+          "p95": 134.6,
+          "min": 87.3,
+          "max": 203,
+          "mean": 105.125
+        },
+        "rowT": {
+          "n": 16,
+          "median": 170.8,
+          "p50": 170.8,
+          "p95": 232.975,
+          "min": 152.9,
+          "max": 344.5,
+          "mean": 181.662
+        },
+        "wallToSettled": {
+          "n": 16,
+          "median": 248.05,
+          "p50": 248.05,
+          "p95": 326.45,
+          "min": 233.2,
+          "max": 465.5,
+          "mean": 263.6
+        },
+        "D": {
+          "n": 16,
+          "median": 16.7,
+          "p50": 16.7,
+          "p95": 25.625,
+          "min": 14.5,
+          "max": 32,
+          "mean": 18.019
+        },
+        "remainderMs": {
+          "n": 16,
+          "median": 0.2,
+          "p50": 0.2,
+          "p95": 0.3,
+          "min": 0.2,
+          "max": 0.3,
+          "mean": 0.244
+        },
+        "backdropNMedian": 2,
+        "backdropMsMedian": 0.15
+      },
+      "steady-deck": {
+        "n": 32,
+        "frameMs": {
+          "n": 32,
+          "median": 29.65,
+          "p50": 29.65,
+          "p95": 36.645,
+          "min": 24.3,
+          "max": 38.2,
+          "mean": 29.913
+        },
+        "layoutMs": {
+          "n": 32,
+          "median": 1.3,
+          "p50": 1.3,
+          "p95": 2.1,
+          "min": 0.9,
+          "max": 2.3,
+          "mean": 1.403
+        },
+        "collectMs": {
+          "n": 32,
+          "median": 15.9,
+          "p50": 15.9,
+          "p95": 18.89,
+          "min": 13.2,
+          "max": 20.2,
+          "mean": 16.2
+        },
+        "paintMs": {
+          "n": 32,
+          "median": 28,
+          "p50": 28,
+          "p95": 34.18,
+          "min": 22.9,
+          "max": 35.7,
+          "mean": 28.144
+        },
+        "drawMs": {
+          "n": 32,
+          "median": 11.1,
+          "p50": 11.1,
+          "p95": 15.895,
+          "min": 8.8,
+          "max": 17.4,
+          "mean": 11.881
+        },
+        "syncMs": {
+          "n": 32,
+          "median": 9.3,
+          "p50": 9.3,
+          "p95": 12.725,
+          "min": 6.5,
+          "max": 26.3,
+          "mean": 9.753
+        },
+        "pointerUpSyncMs": {
+          "n": 32,
+          "median": 92.7,
+          "p50": 92.7,
+          "p95": 112.89,
+          "min": 82,
+          "max": 131.4,
+          "mean": 95.066
+        },
+        "rowT": {
+          "n": 32,
+          "median": 130.4,
+          "p50": 130.4,
+          "p95": 155.91,
+          "min": 115.3,
+          "max": 175.1,
+          "mean": 133.116
+        },
+        "wallToSettled": {
+          "n": 32,
+          "median": 233.5,
+          "p50": 233.5,
+          "p95": 272.93,
+          "min": 188.6,
+          "max": 305.5,
+          "mean": 232.975
+        },
+        "D": {
+          "n": 32,
+          "median": 11.2,
+          "p50": 11.2,
+          "p95": 15.95,
+          "min": 8.9,
+          "max": 17.4,
+          "mean": 11.944
+        },
+        "remainderMs": {
+          "n": 32,
+          "median": 0.4,
+          "p50": 0.4,
+          "p95": 0.5,
+          "min": 0.2,
+          "max": 0.7,
+          "mean": 0.366
+        },
+        "backdropNMedian": 2,
+        "backdropMsMedian": 0.2
+      },
+      "steady-battle": {
+        "n": 32,
+        "frameMs": {
+          "n": 32,
+          "median": 31.25,
+          "p50": 31.25,
+          "p95": 37.83,
+          "min": 28.4,
+          "max": 44.9,
+          "mean": 31.869
+        },
+        "layoutMs": {
+          "n": 32,
+          "median": 18.15,
+          "p50": 18.15,
+          "p95": 22.375,
+          "min": 16.8,
+          "max": 24.6,
+          "mean": 18.566
+        },
+        "collectMs": {
+          "n": 32,
+          "median": 5.55,
+          "p50": 5.55,
+          "p95": 6.645,
+          "min": 4.9,
+          "max": 9.6,
+          "mean": 5.747
+        },
+        "paintMs": {
+          "n": 32,
+          "median": 12.55,
+          "p50": 12.55,
+          "p95": 15.345,
+          "min": 11.5,
+          "max": 20.1,
+          "mean": 13.159
+        },
+        "drawMs": {
+          "n": 32,
+          "median": 7.05,
+          "p50": 7.05,
+          "p95": 9.615,
+          "min": 6.1,
+          "max": 10.4,
+          "mean": 7.353
+        },
+        "syncMs": {
+          "n": 32,
+          "median": 7.3,
+          "p50": 7.3,
+          "p95": 11.19,
+          "min": 5.6,
+          "max": 12.8,
+          "mean": 7.722
+        },
+        "pointerUpSyncMs": {
+          "n": 32,
+          "median": 59.45,
+          "p50": 59.45,
+          "p95": 71.995,
+          "min": 52.5,
+          "max": 93.4,
+          "mean": 60.638
+        },
+        "rowT": {
+          "n": 32,
+          "median": 101.85,
+          "p50": 101.85,
+          "p95": 125.38,
+          "min": 92.8,
+          "max": 158,
+          "mean": 105.184
+        },
+        "wallToSettled": {
+          "n": 32,
+          "median": 176.2,
+          "p50": 176.2,
+          "p95": 209.12,
+          "min": 168.2,
+          "max": 229.8,
+          "mean": 183.569
+        },
+        "D": {
+          "n": 32,
+          "median": 7.15,
+          "p50": 7.15,
+          "p95": 9.76,
+          "min": 6.1,
+          "max": 10.5,
+          "mean": 7.413
+        },
+        "remainderMs": {
+          "n": 32,
+          "median": 0.1,
+          "p50": 0.1,
+          "p95": 0.2,
+          "min": 0.1,
+          "max": 0.2,
+          "mean": 0.144
+        },
+        "backdropNMedian": 2,
+        "backdropMsMedian": 0.2
+      }
+    },
+    "loadPassingBlocks": {
+      "cold-deck": {
+        "n": 16,
+        "frameMs": {
+          "n": 16,
+          "median": 76.85,
+          "p50": 76.85,
+          "p95": 108.275,
+          "min": 66.5,
+          "max": 140.3,
+          "mean": 80.944
+        },
+        "layoutMs": {
+          "n": 16,
+          "median": 1.7,
+          "p50": 1.7,
+          "p95": 2.975,
+          "min": 1.4,
+          "max": 3.2,
+          "mean": 1.937
+        },
+        "collectMs": {
+          "n": 16,
+          "median": 42.4,
+          "p50": 42.4,
+          "p95": 55.15,
+          "min": 36.5,
+          "max": 78.1,
+          "mean": 44.287
+        },
+        "paintMs": {
+          "n": 16,
+          "median": 74.6,
+          "p50": 74.6,
+          "p95": 105.95,
+          "min": 64.5,
+          "max": 136.4,
+          "mean": 78.469
+        },
+        "drawMs": {
+          "n": 16,
+          "median": 31.95,
+          "p50": 31.95,
+          "p95": 50.7,
+          "min": 26.2,
+          "max": 58.2,
+          "mean": 34.081
+        },
+        "syncMs": {
+          "n": 16,
+          "median": 13.45,
+          "p50": 13.45,
+          "p95": 18.5,
+          "min": 11.7,
+          "max": 23,
+          "mean": 14.263
+        },
+        "pointerUpSyncMs": {
+          "n": 16,
+          "median": 169.25,
+          "p50": 169.25,
+          "p95": 200.375,
+          "min": 154.1,
+          "max": 216.2,
+          "mean": 174.413
+        },
+        "rowT": {
+          "n": 16,
+          "median": 255,
+          "p50": 255,
+          "p95": 307.525,
+          "min": 235.3,
+          "max": 369.7,
+          "mean": 261.863
+        },
+        "wallToSettled": {
+          "n": 16,
+          "median": 360.3,
+          "p50": 360.3,
+          "p95": 408.9,
+          "min": 327.3,
+          "max": 490.5,
+          "mean": 363.306
+        },
+        "D": {
+          "n": 16,
+          "median": 32.05,
+          "p50": 32.05,
+          "p95": 50.8,
+          "min": 26.4,
+          "max": 58.3,
+          "mean": 34.181
+        },
+        "remainderMs": {
+          "n": 16,
+          "median": 0.5,
+          "p50": 0.5,
+          "p95": 0.725,
+          "min": 0.4,
+          "max": 0.8,
+          "mean": 0.538
+        },
+        "backdropNMedian": 2,
+        "backdropMsMedian": 0.2
+      },
+      "cold-battle": {
+        "n": 16,
+        "frameMs": {
+          "n": 16,
+          "median": 54.5,
+          "p50": 54.5,
+          "p95": 78.65,
+          "min": 48.9,
+          "max": 110.6,
+          "mean": 59.844
+        },
+        "layoutMs": {
+          "n": 16,
+          "median": 21.15,
+          "p50": 21.15,
+          "p95": 30.85,
+          "min": 18.6,
+          "max": 39.4,
+          "mean": 22.738
+        },
+        "collectMs": {
+          "n": 16,
+          "median": 16.9,
+          "p50": 16.9,
+          "p95": 27.8,
+          "min": 15.4,
+          "max": 38.9,
+          "mean": 18.844
+        },
+        "paintMs": {
+          "n": 16,
+          "median": 33.3,
+          "p50": 33.3,
+          "p95": 49.45,
+          "min": 30.1,
+          "max": 70.9,
+          "mean": 36.863
+        },
+        "drawMs": {
+          "n": 16,
+          "median": 16.6,
+          "p50": 16.6,
+          "p95": 25.525,
+          "min": 14.4,
+          "max": 31.9,
+          "mean": 17.938
+        },
+        "syncMs": {
+          "n": 16,
+          "median": 11.45,
+          "p50": 11.45,
+          "p95": 16.075,
+          "min": 10,
+          "max": 20.8,
+          "mean": 12.175
+        },
+        "pointerUpSyncMs": {
+          "n": 16,
+          "median": 99.45,
+          "p50": 99.45,
+          "p95": 134.6,
+          "min": 87.3,
+          "max": 203,
+          "mean": 105.125
+        },
+        "rowT": {
+          "n": 16,
+          "median": 170.8,
+          "p50": 170.8,
+          "p95": 232.975,
+          "min": 152.9,
+          "max": 344.5,
+          "mean": 181.662
+        },
+        "wallToSettled": {
+          "n": 16,
+          "median": 248.05,
+          "p50": 248.05,
+          "p95": 326.45,
+          "min": 233.2,
+          "max": 465.5,
+          "mean": 263.6
+        },
+        "D": {
+          "n": 16,
+          "median": 16.7,
+          "p50": 16.7,
+          "p95": 25.625,
+          "min": 14.5,
+          "max": 32,
+          "mean": 18.019
+        },
+        "remainderMs": {
+          "n": 16,
+          "median": 0.2,
+          "p50": 0.2,
+          "p95": 0.3,
+          "min": 0.2,
+          "max": 0.3,
+          "mean": 0.244
+        },
+        "backdropNMedian": 2,
+        "backdropMsMedian": 0.15
+      },
+      "steady-deck": {
+        "n": 32,
+        "frameMs": {
+          "n": 32,
+          "median": 29.65,
+          "p50": 29.65,
+          "p95": 36.645,
+          "min": 24.3,
+          "max": 38.2,
+          "mean": 29.913
+        },
+        "layoutMs": {
+          "n": 32,
+          "median": 1.3,
+          "p50": 1.3,
+          "p95": 2.1,
+          "min": 0.9,
+          "max": 2.3,
+          "mean": 1.403
+        },
+        "collectMs": {
+          "n": 32,
+          "median": 15.9,
+          "p50": 15.9,
+          "p95": 18.89,
+          "min": 13.2,
+          "max": 20.2,
+          "mean": 16.2
+        },
+        "paintMs": {
+          "n": 32,
+          "median": 28,
+          "p50": 28,
+          "p95": 34.18,
+          "min": 22.9,
+          "max": 35.7,
+          "mean": 28.144
+        },
+        "drawMs": {
+          "n": 32,
+          "median": 11.1,
+          "p50": 11.1,
+          "p95": 15.895,
+          "min": 8.8,
+          "max": 17.4,
+          "mean": 11.881
+        },
+        "syncMs": {
+          "n": 32,
+          "median": 9.3,
+          "p50": 9.3,
+          "p95": 12.725,
+          "min": 6.5,
+          "max": 26.3,
+          "mean": 9.753
+        },
+        "pointerUpSyncMs": {
+          "n": 32,
+          "median": 92.7,
+          "p50": 92.7,
+          "p95": 112.89,
+          "min": 82,
+          "max": 131.4,
+          "mean": 95.066
+        },
+        "rowT": {
+          "n": 32,
+          "median": 130.4,
+          "p50": 130.4,
+          "p95": 155.91,
+          "min": 115.3,
+          "max": 175.1,
+          "mean": 133.116
+        },
+        "wallToSettled": {
+          "n": 32,
+          "median": 233.5,
+          "p50": 233.5,
+          "p95": 272.93,
+          "min": 188.6,
+          "max": 305.5,
+          "mean": 232.975
+        },
+        "D": {
+          "n": 32,
+          "median": 11.2,
+          "p50": 11.2,
+          "p95": 15.95,
+          "min": 8.9,
+          "max": 17.4,
+          "mean": 11.944
+        },
+        "remainderMs": {
+          "n": 32,
+          "median": 0.4,
+          "p50": 0.4,
+          "p95": 0.5,
+          "min": 0.2,
+          "max": 0.7,
+          "mean": 0.366
+        },
+        "backdropNMedian": 2,
+        "backdropMsMedian": 0.2
+      },
+      "steady-battle": {
+        "n": 32,
+        "frameMs": {
+          "n": 32,
+          "median": 31.25,
+          "p50": 31.25,
+          "p95": 37.83,
+          "min": 28.4,
+          "max": 44.9,
+          "mean": 31.869
+        },
+        "layoutMs": {
+          "n": 32,
+          "median": 18.15,
+          "p50": 18.15,
+          "p95": 22.375,
+          "min": 16.8,
+          "max": 24.6,
+          "mean": 18.566
+        },
+        "collectMs": {
+          "n": 32,
+          "median": 5.55,
+          "p50": 5.55,
+          "p95": 6.645,
+          "min": 4.9,
+          "max": 9.6,
+          "mean": 5.747
+        },
+        "paintMs": {
+          "n": 32,
+          "median": 12.55,
+          "p50": 12.55,
+          "p95": 15.345,
+          "min": 11.5,
+          "max": 20.1,
+          "mean": 13.159
+        },
+        "drawMs": {
+          "n": 32,
+          "median": 7.05,
+          "p50": 7.05,
+          "p95": 9.615,
+          "min": 6.1,
+          "max": 10.4,
+          "mean": 7.353
+        },
+        "syncMs": {
+          "n": 32,
+          "median": 7.3,
+          "p50": 7.3,
+          "p95": 11.19,
+          "min": 5.6,
+          "max": 12.8,
+          "mean": 7.722
+        },
+        "pointerUpSyncMs": {
+          "n": 32,
+          "median": 59.45,
+          "p50": 59.45,
+          "p95": 71.995,
+          "min": 52.5,
+          "max": 93.4,
+          "mean": 60.638
+        },
+        "rowT": {
+          "n": 32,
+          "median": 101.85,
+          "p50": 101.85,
+          "p95": 125.38,
+          "min": 92.8,
+          "max": 158,
+          "mean": 105.184
+        },
+        "wallToSettled": {
+          "n": 32,
+          "median": 176.2,
+          "p50": 176.2,
+          "p95": 209.12,
+          "min": 168.2,
+          "max": 229.8,
+          "mean": 183.569
+        },
+        "D": {
+          "n": 32,
+          "median": 7.15,
+          "p50": 7.15,
+          "p95": 9.76,
+          "min": 6.1,
+          "max": 10.5,
+          "mean": 7.413
+        },
+        "remainderMs": {
+          "n": 32,
+          "median": 0.1,
+          "p50": 0.1,
+          "p95": 0.2,
+          "min": 0.1,
+          "max": 0.2,
+          "mean": 0.144
+        },
+        "backdropNMedian": 2,
+        "backdropMsMedian": 0.2
+      }
+    }
+  },
+  "comparisonVsEb90fb9": {
+    "historicalCommit": "eb90fb9",
+    "currentNote": "#254 (squash 0425afe) 之后的锁定基线 c8b2f04；跨窗口非配对比较只作趋势对照，不作单变量 A/B 裁决。",
+    "geometricMeanFrameRatioVsEb90fb9": 0.7594,
+    "rows": [
+      {
+        "block": "cold-deck",
+        "currentFrameMsMedian": 76.85,
+        "eb90fb9FrameMsMedian": 97.5,
+        "frameMsDiffMs": -20.65,
+        "frameMsChangePct": -21.18,
+        "frameMsRatio": 0.7882,
+        "currentSyncMsMedian": 13.45,
+        "eb90fb9SyncMsMedian": 10.9,
+        "currentRowTMedian": 255,
+        "eb90fb9RowTMedian": 115.7,
+        "currentWallToSettledMedian": 360.3
+      },
+      {
+        "block": "cold-battle",
+        "currentFrameMsMedian": 54.5,
+        "eb90fb9FrameMsMedian": 48.6,
+        "frameMsDiffMs": 5.9,
+        "frameMsChangePct": 12.14,
+        "frameMsRatio": 1.1214,
+        "currentSyncMsMedian": 11.45,
+        "eb90fb9SyncMsMedian": 9.3,
+        "currentRowTMedian": 170.8,
+        "eb90fb9RowTMedian": 72.7,
+        "currentWallToSettledMedian": 248.05
+      },
+      {
+        "block": "steady-deck",
+        "currentFrameMsMedian": 29.65,
+        "eb90fb9FrameMsMedian": 72,
+        "frameMsDiffMs": -42.35,
+        "frameMsChangePct": -58.82,
+        "frameMsRatio": 0.4118,
+        "currentSyncMsMedian": 9.3,
+        "eb90fb9SyncMsMedian": 6,
+        "currentRowTMedian": 130.4,
+        "eb90fb9RowTMedian": 86.95,
+        "currentWallToSettledMedian": 233.5
+      },
+      {
+        "block": "steady-battle",
+        "currentFrameMsMedian": 31.25,
+        "eb90fb9FrameMsMedian": 34.2,
+        "frameMsDiffMs": -2.95,
+        "frameMsChangePct": -8.63,
+        "frameMsRatio": 0.9137,
+        "currentSyncMsMedian": 7.3,
+        "eb90fb9SyncMsMedian": 5.7,
+        "currentRowTMedian": 101.85,
+        "eb90fb9RowTMedian": 53.35,
+        "currentWallToSettledMedian": 176.2
+      }
+    ]
+  },
+  "attempts": [
+    {
+      "attempt": 1,
+      "outerMeta": {
+        "runTag": "formal-attempt-1",
+        "windowValid": false,
+        "windowValidFailedChecks": [
+          "probesPass",
+          "postWindowProbeWithin25Pct",
+          "postDriftWithinThreshold",
+          "allLoadsOk"
+        ],
+        "windowValidChecks": {
+          "drainTimedOutFalse": true,
+          "slotsBeforeLockZero": true,
+          "preSlotsBeforeLockZero": true,
+          "preChromeCountZero": true,
+          "postChromeCountZero": true,
+          "lockCreatedByWrapper": true,
+          "lockHeldThroughout": true,
+          "lockMissingDuringRunCountZero": true,
+          "lockReleased": true,
+          "lockExistsAfterReleaseFalse": true,
+          "postSlotsBeforeReleaseZero": true,
+          "contextsClosedCleanly": true,
+          "foreignChromeMaxZero": true,
+          "foreignAccountingConsistent": true,
+          "scriptExitCodeZero": true,
+          "pageErrorsTotalZero": true,
+          "functionalPass": true,
+          "probesPass": false,
+          "preWindowProbeWithin25Pct": true,
+          "postWindowProbeWithin25Pct": false,
+          "preLockProbeWithinThreshold": true,
+          "postDriftWithinThreshold": false,
+          "allLoadsOk": false,
+          "sampleCountsMeetMinimum": true
+        },
+        "drainTimedOut": false,
+        "waitForQuietSec": 5.805,
+        "slotsBeforeLock": 0,
+        "preSlotsBeforeLock": 0,
+        "postSlotsBeforeRelease": 0,
+        "preChromeCount": 0,
+        "postChromeCount": 0,
+        "foreignChromeMax": 0,
+        "lockCreatedByWrapper": true,
+        "lockHeldThroughout": true,
+        "lockHeldThroughoutOuterRun": true,
+        "lockMissingDuringRunCount": 0,
+        "outerLockMissingCount": 0,
+        "lockReleased": true,
+        "lockExistsAfterRelease": false,
+        "lockReleaseFileName": "chrome.lock.released-1798111584716",
+        "scriptExitCode": 0,
+        "pageErrorsTotal": 0,
+        "contextsOpenAtEnd": 0,
+        "openContextsAfterClose": 0,
+        "contextLeakMax": 0,
+        "functionalPass": true,
+        "sampleCounts": {
+          "cold-deck": 15,
+          "cold-battle": 15,
+          "steady-deck": 32,
+          "steady-battle": 32
+        },
+        "maxLoadPctObserved": 74.64,
+        "allLoadsOk": false,
+        "probesPass": false,
+        "preWindow": {
+          "label": "pre-window-formal-attempt-1",
+          "maxDeviationPct": 18.6,
+          "pass": true,
+          "ratios": {
+            "timer9MedUs": 1.1731,
+            "elixir3MedUs": 1.1639,
+            "idle16TotalUs": 1.1743,
+            "deckUs": 1.1771,
+            "battleUs": 1.1862,
+            "aggregate18Us": 1.1762
+          },
+          "primaryUs": 18505.5
+        },
+        "postWindow": {
+          "label": "post-window-formal-attempt-1",
+          "maxDeviationPct": 50.6,
+          "pass": false,
+          "ratios": {
+            "timer9MedUs": 1.5057,
+            "elixir3MedUs": 1.4564,
+            "idle16TotalUs": 1.4936,
+            "deckUs": 1.4519,
+            "battleUs": 1.494,
+            "aggregate18Us": 1.4763
+          },
+          "primaryUs": 23227.5
+        },
+        "preLock": {
+          "label": "pre-lock-formal-attempt-1-1",
+          "maxDeviationPct": 22.8,
+          "pass": true,
+          "ratios": {
+            "timer9MedUs": 1.1846,
+            "elixir3MedUs": 1.1794,
+            "idle16TotalUs": 1.189,
+            "deckUs": 1.2079,
+            "battleUs": 1.2279,
+            "aggregate18Us": 1.2005
+          },
+          "primaryUs": 18887.6
+        },
+        "preWindowPrimaryUs": 18505.5,
+        "postWindowPrimaryUs": 23227.5,
+        "inLockPostOverPreRatio": 1.2552,
+        "outerPreCpuPrimaryMs": 82.453,
+        "outerPostCpuPrimaryMs": 79.451,
+        "outerPostOverPreCpuRatio": 0.9636,
+        "postDriftRatio": 1.2552,
+        "startedAt": "2026-12-24T11:18:53.380Z",
+        "finishedAt": "2026-12-24T11:26:25.198Z",
+        "fatalError": null
+      },
+      "fullOuterMeta": {
+        "schemaVersion": 1,
+        "mission": "M34",
+        "runTag": "formal-attempt-1",
+        "startedAt": "2026-12-24T11:18:53.380Z",
+        "startedAtMs": 1798111133380,
+        "finishedAt": "2026-12-24T11:26:25.198Z",
+        "finishedAtMs": 1798111585198,
+        "wrapperPid": 29544,
+        "tokenSha256Prefix": "9e3d337220ca",
+        "typoraRoot": "D:\\Projects2027\\lowpoly-game\\typora-wt-audit",
+        "gamesRoot": "D:\\Projects2027\\lowpoly-game\\games",
+        "chromePath": "C:/Program Files/Google/Chrome/Application/chrome.exe",
+        "buildInfo": {
+          "command": [
+            "C:\\nvm4w\\nodejs\\node.exe",
+            "D:\\Projects2027\\lowpoly-game\\typora-wt-audit\\tools\\build-game.mjs",
+            "clash-royale",
+            "--src",
+            "D:\\Projects2027\\lowpoly-game\\games\\clash-royale\\site",
+            "--out",
+            "D:\\Projects2027\\lowpoly-game\\.tower\\worktrees\\wt-34\\audit\\out\\baseline-runs\\attempt-1-formal\\build\\clash-royale",
+            "--viewport",
+            "390x844",
+            "--wasm",
+            "./layout_kernel.wasm"
+          ],
+          "cwd": "D:\\Projects2027\\lowpoly-game\\typora-wt-audit",
+          "outDir": "D:\\Projects2027\\lowpoly-game\\.tower\\worktrees\\wt-34\\audit\\out\\baseline-runs\\attempt-1-formal\\build\\clash-royale",
+          "srcDir": "D:\\Projects2027\\lowpoly-game\\games\\clash-royale\\site",
+          "viewport": "390x844",
+          "startedAtIso": "2026-12-24T11:18:52.391Z",
+          "endedAtIso": "2026-12-24T11:18:52.922Z",
+          "startedAtMs": 1798111132391,
+          "endedAtMs": 1798111132922,
+          "durationMs": 531,
+          "exitCode": 0,
+          "stdout": "[typora-build] clash-royale → D:\\Projects2027\\lowpoly-game\\.tower\\worktrees\\wt-34\\audit\\out\\baseline-runs\\attempt-1-formal\\build\\clash-royale\n  compat : ../../../../../../../../../typora-wt-audit/compat/src\n  runtime: ../../src\n  wasm   : ./layout_kernel.wasm",
+          "stderrTail": "",
+          "files": {
+            "runtime": {
+              "rel": "typora-runtime.js",
+              "bytes": 1342761,
+              "mtimeMs": 1798111132871.9888,
+              "mtimeIso": "2026-12-24T11:18:52.871Z",
+              "sha256": "d34f54b85f78c8db3d4b7f46d808795da670eb33be154cc4f0caa3cf1feccd22"
+            },
+            "compat": {
+              "rel": "typora-compat.js",
+              "bytes": 488363,
+              "mtimeMs": 1798111132901.0845,
+              "mtimeIso": "2026-12-24T11:18:52.901Z",
+              "sha256": "20229a6f2916ccdac019d2575779dfabd0091d5a588c37b75a10ab50141ae9f0"
+            },
+            "boot": {
+              "rel": "typora-boot.js",
+              "bytes": 359,
+              "mtimeMs": 1798111132901.645,
+              "mtimeIso": "2026-12-24T11:18:52.901Z",
+              "sha256": "e6eb2223a769c3364e8435e463354054cefcc102ae168d3bcd18bdfe4f8826b1"
+            },
+            "html": {
+              "rel": "index.html",
+              "bytes": 647,
+              "mtimeMs": 1798111132902.6577,
+              "mtimeIso": "2026-12-24T11:18:52.902Z",
+              "sha256": "83357bb8e5d9c0193f354a83581eb0d5f56e08870054821b016c5ac9b68f17ad"
+            },
+            "compiled": {
+              "rel": "compiled.json",
+              "bytes": 546571,
+              "mtimeMs": 1798111132727.6946,
+              "mtimeIso": "2026-12-24T11:18:52.727Z",
+              "sha256": "b7a25421c89dc3390a538ea771cedf79542fc5a41a23a39c1829d0cdb89a31eb"
+            },
+            "gameBundle": {
+              "rel": "game.iife.js",
+              "bytes": 1281769,
+              "mtimeMs": 1798111132719.1777,
+              "mtimeIso": "2026-12-24T11:18:52.719Z",
+              "sha256": "3c908257afad3c3ed4d7f6a6c32cad43e90fc161b9016975e42c628500561b35"
+            },
+            "copiedWasm": {
+              "rel": "layout_kernel.wasm",
+              "bytes": 733959,
+              "mtimeMs": 1798097297382.346,
+              "mtimeIso": "2026-12-24T07:28:17.382Z",
+              "sha256": "28cc01e7387ea27a22fe581b456ca1b26e40621e09df467405ce40ef5841c526"
+            }
+          },
+          "baselineWasm": {
+            "path": "D:\\Projects2027\\lowpoly-game\\typora-wt-audit\\layout-kernel\\dist\\layout_kernel.wasm",
+            "bytes": 733959,
+            "sha256": "28cc01e7387ea27a22fe581b456ca1b26e40621e09df467405ce40ef5841c526"
+          },
+          "wasmShaMatchesBaselineSource": "28cc01e7387ea27a22fe581b456ca1b26e40621e09df467405ce40ef5841c526",
+          "copiedWasmMatchesBaselineWasm": true,
+          "wasmUrlInBoot": "./layout_kernel.wasm",
+          "wasmUrlSelfContained": true,
+          "wasmLoadedOverHttpPath": "layout_kernel.wasm",
+          "bootUsesBundle": true,
+          "runtimeMarkers": {
+            "u_uvClamp": true,
+            "__typoraEnableScrollLayerOffsetCache": true,
+            "__typoraLayoutTrace": true
+          },
+          "compatMarkers": {
+            "__typoraDisableDispatchFastPath": true,
+            "__typoraDisableRefreshHoverFastPath": true,
+            "mutationEpoch": true
+          },
+          "markerPass": true,
+          "freshMtimePass": true,
+          "sha256VerificationPass": true
+        },
+        "baselineBeforeLock": {
+          "typoraRoot": "D:\\Projects2027\\lowpoly-game\\typora-wt-audit",
+          "head": "c8b2f0486828f30492b4a9345bcd1f486a4a868e",
+          "expectedCommit": "c8b2f0486828f30492b4a9345bcd1f486a4a868e",
+          "commitMatch": true,
+          "gitStatusClean": true,
+          "gitStatusPorcelain": "",
+          "wasmPath": "D:\\Projects2027\\lowpoly-game\\typora-wt-audit\\layout-kernel\\dist\\layout_kernel.wasm",
+          "wasmBytes": 733959,
+          "expectedWasmBytes": 733959,
+          "wasmBytesMatch": true,
+          "wasmSha256": "28cc01e7387ea27a22fe581b456ca1b26e40621e09df467405ce40ef5841c526",
+          "expectedWasmSha256": "28cc01e7387ea27a22fe581b456ca1b26e40621e09df467405ce40ef5841c526",
+          "wasmSha256Match": true,
+          "ok": true
+        },
+        "drainTimedOut": false,
+        "waitForQuietSec": 5.805,
+        "outerDrainLog": [
+          {
+            "ts": "2026-12-24T11:18:53.879Z",
+            "elapsedSec": 0,
+            "lockExists": false,
+            "activeSlots": 0,
+            "chromeProcs": 0,
+            "ok": true
+          },
+          {
+            "ts": "2026-12-24T11:18:59.315Z",
+            "elapsedSec": 5.44,
+            "lockExists": false,
+            "activeSlots": 0,
+            "chromeProcs": 0,
+            "ok": true
+          }
+        ],
+        "drainLastSample": {
+          "ts": "2026-12-24T11:18:59.315Z",
+          "epochMs": 1798111139315,
+          "elapsedSec": 5.44,
+          "lockExists": false,
+          "activeSlots": 0,
+          "activeSlotNames": [],
+          "chromeProcs": 0,
+          "ok": true,
+          "consecutiveOk": 2
+        },
+        "slotsBeforeLock": 0,
+        "preSlotsBeforeLock": 0,
+        "postSlotsBeforeRelease": 0,
+        "preChromeCount": 0,
+        "postChromeCount": 0,
+        "foreignChromeMax": 0,
+        "lockCreatedByWrapper": true,
+        "lockHeldThroughout": true,
+        "lockHeldThroughoutOuterRun": true,
+        "lockMissingDuringRunCount": 0,
+        "outerLockMissingCount": 0,
+        "outerLockChecksCount": 203,
+        "lockReleased": true,
+        "lockExistsAfterRelease": false,
+        "scriptExitCode": 0,
+        "pageErrorsTotal": 0,
+        "contextsOpenAtEnd": 0,
+        "openContextsAfterClose": 0,
+        "contextLeakMax": 0,
+        "contextTrackingValid": true,
+        "probesPass": false,
+        "probes": {
+          "preLockAttempts": [
+            {
+              "mode": "kernel_step-38frame-41fca03-vs-405bc22",
+              "label": "pre-lock-formal-attempt-1-1",
+              "ts": "2026-12-24T11:18:59.700Z",
+              "elapsedMs": 11573,
+              "frames": 38,
+              "rounds": 35,
+              "warmupRounds": 5,
+              "current": {
+                "runs": 30,
+                "timer9MedUs": 4919.3,
+                "elixir3MedUs": 2247.6,
+                "deckUs": 7513.3,
+                "battleUs": 2313,
+                "idle16TotalUs": 9061.3,
+                "aggregate18Us": 18887.6
+              },
+              "baseline": {
+                "timer9MedUs": 4152.7,
+                "elixir3MedUs": 1905.7,
+                "idle16TotalUs": 7620.7,
+                "deckUs": 6220.1,
+                "battleUs": 1883.7,
+                "aggregate18Us": 15733.5
+              },
+              "ratios": {
+                "timer9MedUs": 1.1846,
+                "elixir3MedUs": 1.1794,
+                "idle16TotalUs": 1.189,
+                "deckUs": 1.2079,
+                "battleUs": 1.2279,
+                "aggregate18Us": 1.2005
+              },
+              "ratioValues": [
+                1.1846,
+                1.1794,
+                1.189,
+                1.2079,
+                1.2279,
+                1.2005
+              ],
+              "primaryUs": 18887.6,
+              "maxDeviationPct": 22.8,
+              "thresholdPct": 25,
+              "pass": true
+            }
+          ],
+          "preLock": {
+            "mode": "kernel_step-38frame-41fca03-vs-405bc22",
+            "label": "pre-lock-formal-attempt-1-1",
+            "ts": "2026-12-24T11:18:59.700Z",
+            "elapsedMs": 11573,
+            "frames": 38,
+            "rounds": 35,
+            "warmupRounds": 5,
+            "current": {
+              "runs": 30,
+              "timer9MedUs": 4919.3,
+              "elixir3MedUs": 2247.6,
+              "deckUs": 7513.3,
+              "battleUs": 2313,
+              "idle16TotalUs": 9061.3,
+              "aggregate18Us": 18887.6
+            },
+            "baseline": {
+              "timer9MedUs": 4152.7,
+              "elixir3MedUs": 1905.7,
+              "idle16TotalUs": 7620.7,
+              "deckUs": 6220.1,
+              "battleUs": 1883.7,
+              "aggregate18Us": 15733.5
+            },
+            "ratios": {
+              "timer9MedUs": 1.1846,
+              "elixir3MedUs": 1.1794,
+              "idle16TotalUs": 1.189,
+              "deckUs": 1.2079,
+              "battleUs": 1.2279,
+              "aggregate18Us": 1.2005
+            },
+            "ratioValues": [
+              1.1846,
+              1.1794,
+              1.189,
+              1.2079,
+              1.2279,
+              1.2005
+            ],
+            "primaryUs": 18887.6,
+            "maxDeviationPct": 22.8,
+            "thresholdPct": 25,
+            "pass": true
+          },
+          "preWindow": {
+            "mode": "kernel_step-38frame-41fca03-vs-405bc22",
+            "label": "pre-window-formal-attempt-1",
+            "ts": "2026-12-24T11:19:11.964Z",
+            "elapsedMs": 11205,
+            "frames": 38,
+            "rounds": 35,
+            "warmupRounds": 5,
+            "current": {
+              "runs": 30,
+              "timer9MedUs": 4871.6,
+              "elixir3MedUs": 2218,
+              "deckUs": 7321.9,
+              "battleUs": 2234.5,
+              "idle16TotalUs": 8949.1,
+              "aggregate18Us": 18505.5
+            },
+            "baseline": {
+              "timer9MedUs": 4152.7,
+              "elixir3MedUs": 1905.7,
+              "idle16TotalUs": 7620.7,
+              "deckUs": 6220.1,
+              "battleUs": 1883.7,
+              "aggregate18Us": 15733.5
+            },
+            "ratios": {
+              "timer9MedUs": 1.1731,
+              "elixir3MedUs": 1.1639,
+              "idle16TotalUs": 1.1743,
+              "deckUs": 1.1771,
+              "battleUs": 1.1862,
+              "aggregate18Us": 1.1762
+            },
+            "ratioValues": [
+              1.1731,
+              1.1639,
+              1.1743,
+              1.1771,
+              1.1862,
+              1.1762
+            ],
+            "primaryUs": 18505.5,
+            "maxDeviationPct": 18.6,
+            "thresholdPct": 25,
+            "pass": true
+          },
+          "postWindow": {
+            "mode": "kernel_step-38frame-41fca03-vs-405bc22",
+            "label": "post-window-formal-attempt-1",
+            "ts": "2026-12-24T11:26:09.801Z",
+            "elapsedMs": 14914,
+            "frames": 38,
+            "rounds": 35,
+            "warmupRounds": 5,
+            "current": {
+              "runs": 30,
+              "timer9MedUs": 6252.6,
+              "elixir3MedUs": 2775.4,
+              "deckUs": 9030.8,
+              "battleUs": 2814.3,
+              "idle16TotalUs": 11382.4,
+              "aggregate18Us": 23227.5
+            },
+            "baseline": {
+              "timer9MedUs": 4152.7,
+              "elixir3MedUs": 1905.7,
+              "idle16TotalUs": 7620.7,
+              "deckUs": 6220.1,
+              "battleUs": 1883.7,
+              "aggregate18Us": 15733.5
+            },
+            "ratios": {
+              "timer9MedUs": 1.5057,
+              "elixir3MedUs": 1.4564,
+              "idle16TotalUs": 1.4936,
+              "deckUs": 1.4519,
+              "battleUs": 1.494,
+              "aggregate18Us": 1.4763
+            },
+            "ratioValues": [
+              1.5057,
+              1.4564,
+              1.4936,
+              1.4519,
+              1.494,
+              1.4763
+            ],
+            "primaryUs": 23227.5,
+            "maxDeviationPct": 50.6,
+            "thresholdPct": 25,
+            "pass": false
+          },
+          "outerPreCpu": {
+            "mode": "node-cpu-fixed-loop",
+            "label": "outer-pre-cpu-formal-attempt-1",
+            "ts": "2026-12-24T11:18:53.380Z",
+            "elapsedMs": 499,
+            "iterations": 12000000,
+            "timesMs": [
+              82.453,
+              83.164,
+              82.419,
+              84.071,
+              81.67
+            ],
+            "primaryMs": 82.453,
+            "primaryUs": 82453,
+            "maxDeviationPct": 1.96,
+            "pass": true
+          },
+          "outerPostCpu": {
+            "mode": "node-cpu-fixed-loop",
+            "label": "outer-post-cpu-formal-attempt-1",
+            "ts": "2026-12-24T11:26:24.717Z",
+            "elapsedMs": 481,
+            "iterations": 12000000,
+            "timesMs": [
+              76.328,
+              78.328,
+              85.713,
+              79.599,
+              79.451
+            ],
+            "primaryMs": 79.451,
+            "primaryUs": 79451,
+            "maxDeviationPct": 7.88,
+            "pass": true
+          },
+          "policy": {
+            "drainTimeoutMs": 1200000,
+            "drainIntervalMs": 15000,
+            "drainConfirmRounds": 2,
+            "drainConfirmGapMs": 5000,
+            "postChromeDrainMaxMs": 15000,
+            "preLockProbeMaxAttempts": 3,
+            "preLockProbeMaxDeviationPct": 25,
+            "postProbeRunsFixed": 1,
+            "probeRatioMin": 0.75,
+            "probeRatioMax": 1.25,
+            "driftRatioMin": 0.75,
+            "driftRatioMax": 1.25,
+            "maxLoadPct": 60,
+            "minSampleCounts": {
+              "cold-deck": 8,
+              "cold-battle": 8,
+              "steady-deck": 16,
+              "steady-battle": 16
+            }
+          }
+        },
+        "inLockPostDriftRatio": 1.2552,
+        "outerPostDriftRatio": 0.9636,
+        "postDriftRatio": 1.2552,
+        "allLoadsOk": false,
+        "maxLoadPctObserved": 74.64,
+        "functionalPass": true,
+        "sampleCounts": {
+          "cold-deck": 15,
+          "cold-battle": 15,
+          "steady-deck": 32,
+          "steady-battle": 32
+        },
+        "fatalError": null,
+        "windowValid": false,
+        "windowValidFailedChecks": [
+          "probesPass",
+          "postWindowProbeWithin25Pct",
+          "postDriftWithinThreshold",
+          "allLoadsOk"
+        ],
+        "windowValidChecks": {
+          "drainTimedOutFalse": true,
+          "slotsBeforeLockZero": true,
+          "preSlotsBeforeLockZero": true,
+          "preChromeCountZero": true,
+          "postChromeCountZero": true,
+          "lockCreatedByWrapper": true,
+          "lockHeldThroughout": true,
+          "lockMissingDuringRunCountZero": true,
+          "lockReleased": true,
+          "lockExistsAfterReleaseFalse": true,
+          "postSlotsBeforeReleaseZero": true,
+          "contextsClosedCleanly": true,
+          "foreignChromeMaxZero": true,
+          "foreignAccountingConsistent": true,
+          "scriptExitCodeZero": true,
+          "pageErrorsTotalZero": true,
+          "functionalPass": true,
+          "probesPass": false,
+          "preWindowProbeWithin25Pct": true,
+          "postWindowProbeWithin25Pct": false,
+          "preLockProbeWithinThreshold": true,
+          "postDriftWithinThreshold": false,
+          "allLoadsOk": false,
+          "sampleCountsMeetMinimum": true
+        },
+        "postChromeDrainWaitMs": 543,
+        "foreignCheckCount": 48,
+        "foreignProcessListFailureCount": 0,
+        "foreignAccountingConsistent": true,
+        "servedIntegrityNote": "内存快照 HTTP 服务 sha 核对见 runner 侧记录；构建 sha 与 served sha 由 server 侧强一致保证。",
+        "runnerEnvironment": {
+          "chromeVersion": "159.0.8154.113",
+          "chromeExecutable": "C:/Program Files/Google/Chrome/Application/chrome.exe",
+          "host": {
+            "platform": "win32",
+            "release": "v24.15.0",
+            "node": "v24.15.0",
+            "arch": "x64",
+            "cpuModel": "AMD Ryzen 7 5800H with Radeon Graphics         ",
+            "cpuCount": 16,
+            "totalMemGB": 20.92
+          },
+          "gpuVendor": "Google Inc. (AMD)",
+          "gpuRenderer": "ANGLE (AMD, AMD Radeon(TM) Graphics (0x00001638) Direct3D11 vs_5_0 ps_5_0, D3D11)"
+        },
+        "gameCommit": "e75e363eb4ff01a8574707dbf6c0f57016a02f76",
+        "baselineIntegrityAfter": {
+          "typoraRoot": "D:\\Projects2027\\lowpoly-game\\typora-wt-audit",
+          "head": "c8b2f0486828f30492b4a9345bcd1f486a4a868e",
+          "expectedCommit": "c8b2f0486828f30492b4a9345bcd1f486a4a868e",
+          "commitMatch": true,
+          "gitStatusClean": true,
+          "gitStatusPorcelain": "",
+          "wasmPath": "D:\\Projects2027\\lowpoly-game\\typora-wt-audit\\layout-kernel\\dist\\layout_kernel.wasm",
+          "wasmBytes": 733959,
+          "expectedWasmBytes": 733959,
+          "wasmBytesMatch": true,
+          "wasmSha256": "28cc01e7387ea27a22fe581b456ca1b26e40621e09df467405ce40ef5841c526",
+          "expectedWasmSha256": "28cc01e7387ea27a22fe581b456ca1b26e40621e09df467405ce40ef5841c526",
+          "wasmSha256Match": true,
+          "ok": true
+        },
+        "lockReleaseInfo": {
+          "ok": true,
+          "lockReleased": true,
+          "releasedTo": "D:\\Projects2027\\lowpoly-game\\.team\\chrome.lock.released-1798111584716",
+          "releasedFileName": "chrome.lock.released-1798111584716",
+          "lockExistsAfterRelease": false
+        }
+      },
+      "buildVerification": {
+        "command": [
+          "C:\\nvm4w\\nodejs\\node.exe",
+          "D:\\Projects2027\\lowpoly-game\\typora-wt-audit\\tools\\build-game.mjs",
+          "clash-royale",
+          "--src",
+          "D:\\Projects2027\\lowpoly-game\\games\\clash-royale\\site",
+          "--out",
+          "D:\\Projects2027\\lowpoly-game\\.tower\\worktrees\\wt-34\\audit\\out\\baseline-runs\\attempt-1-formal\\build\\clash-royale",
+          "--viewport",
+          "390x844",
+          "--wasm",
+          "./layout_kernel.wasm"
+        ],
+        "cwd": "D:\\Projects2027\\lowpoly-game\\typora-wt-audit",
+        "outDir": "D:\\Projects2027\\lowpoly-game\\.tower\\worktrees\\wt-34\\audit\\out\\baseline-runs\\attempt-1-formal\\build\\clash-royale",
+        "srcDir": "D:\\Projects2027\\lowpoly-game\\games\\clash-royale\\site",
+        "viewport": "390x844",
+        "startedAtIso": "2026-12-24T11:18:52.391Z",
+        "endedAtIso": "2026-12-24T11:18:52.922Z",
+        "startedAtMs": 1798111132391,
+        "endedAtMs": 1798111132922,
+        "durationMs": 531,
+        "exitCode": 0,
+        "stdout": "[typora-build] clash-royale → D:\\Projects2027\\lowpoly-game\\.tower\\worktrees\\wt-34\\audit\\out\\baseline-runs\\attempt-1-formal\\build\\clash-royale\n  compat : ../../../../../../../../../typora-wt-audit/compat/src\n  runtime: ../../src\n  wasm   : ./layout_kernel.wasm",
+        "stderrTail": "",
+        "files": {
+          "runtime": {
+            "rel": "typora-runtime.js",
+            "bytes": 1342761,
+            "mtimeMs": 1798111132871.9888,
+            "mtimeIso": "2026-12-24T11:18:52.871Z",
+            "sha256": "d34f54b85f78c8db3d4b7f46d808795da670eb33be154cc4f0caa3cf1feccd22"
+          },
+          "compat": {
+            "rel": "typora-compat.js",
+            "bytes": 488363,
+            "mtimeMs": 1798111132901.0845,
+            "mtimeIso": "2026-12-24T11:18:52.901Z",
+            "sha256": "20229a6f2916ccdac019d2575779dfabd0091d5a588c37b75a10ab50141ae9f0"
+          },
+          "boot": {
+            "rel": "typora-boot.js",
+            "bytes": 359,
+            "mtimeMs": 1798111132901.645,
+            "mtimeIso": "2026-12-24T11:18:52.901Z",
+            "sha256": "e6eb2223a769c3364e8435e463354054cefcc102ae168d3bcd18bdfe4f8826b1"
+          },
+          "html": {
+            "rel": "index.html",
+            "bytes": 647,
+            "mtimeMs": 1798111132902.6577,
+            "mtimeIso": "2026-12-24T11:18:52.902Z",
+            "sha256": "83357bb8e5d9c0193f354a83581eb0d5f56e08870054821b016c5ac9b68f17ad"
+          },
+          "compiled": {
+            "rel": "compiled.json",
+            "bytes": 546571,
+            "mtimeMs": 1798111132727.6946,
+            "mtimeIso": "2026-12-24T11:18:52.727Z",
+            "sha256": "b7a25421c89dc3390a538ea771cedf79542fc5a41a23a39c1829d0cdb89a31eb"
+          },
+          "gameBundle": {
+            "rel": "game.iife.js",
+            "bytes": 1281769,
+            "mtimeMs": 1798111132719.1777,
+            "mtimeIso": "2026-12-24T11:18:52.719Z",
+            "sha256": "3c908257afad3c3ed4d7f6a6c32cad43e90fc161b9016975e42c628500561b35"
+          },
+          "copiedWasm": {
+            "rel": "layout_kernel.wasm",
+            "bytes": 733959,
+            "mtimeMs": 1798097297382.346,
+            "mtimeIso": "2026-12-24T07:28:17.382Z",
+            "sha256": "28cc01e7387ea27a22fe581b456ca1b26e40621e09df467405ce40ef5841c526"
+          }
+        },
+        "baselineWasm": {
+          "path": "D:\\Projects2027\\lowpoly-game\\typora-wt-audit\\layout-kernel\\dist\\layout_kernel.wasm",
+          "bytes": 733959,
+          "sha256": "28cc01e7387ea27a22fe581b456ca1b26e40621e09df467405ce40ef5841c526"
+        },
+        "wasmShaMatchesBaselineSource": "28cc01e7387ea27a22fe581b456ca1b26e40621e09df467405ce40ef5841c526",
+        "copiedWasmMatchesBaselineWasm": true,
+        "wasmUrlInBoot": "./layout_kernel.wasm",
+        "wasmUrlSelfContained": true,
+        "wasmLoadedOverHttpPath": "layout_kernel.wasm",
+        "bootUsesBundle": true,
+        "runtimeMarkers": {
+          "u_uvClamp": true,
+          "__typoraEnableScrollLayerOffsetCache": true,
+          "__typoraLayoutTrace": true
+        },
+        "compatMarkers": {
+          "__typoraDisableDispatchFastPath": true,
+          "__typoraDisableRefreshHoverFastPath": true,
+          "mutationEpoch": true
+        },
+        "markerPass": true,
+        "freshMtimePass": true,
+        "sha256VerificationPass": true
+      },
+      "referenceFourBlocks": {
+        "caveat": "非正式达标窗参考值，不作为 M0b 硬门通过证据（所属正式窗 windowValid=false）",
+        "loadCeilingPct": 60,
+        "allFunctionalSamplesCount": 96,
+        "loadPassingSamplesCount": 94,
+        "blocks": {
+          "cold-deck": {
+            "n": 16,
+            "frameMs": {
+              "n": 16,
+              "median": 72.6,
+              "p50": 72.6,
+              "p95": 89.125,
+              "min": 64.3,
+              "max": 93.4,
+              "mean": 73.663
+            },
+            "layoutMs": {
+              "n": 16,
+              "median": 1.6,
+              "p50": 1.6,
+              "p95": 2.05,
+              "min": 1.4,
+              "max": 2.5,
+              "mean": 1.644
+            },
+            "collectMs": {
+              "n": 16,
+              "median": 39.4,
+              "p50": 39.4,
+              "p95": 49.95,
+              "min": 35.7,
+              "max": 50.1,
+              "mean": 40.481
+            },
+            "paintMs": {
+              "n": 16,
+              "median": 70.6,
+              "p50": 70.6,
+              "p95": 86.575,
+              "min": 62.4,
+              "max": 90.1,
+              "mean": 71.469
+            },
+            "drawMs": {
+              "n": 16,
+              "median": 30.65,
+              "p50": 30.65,
+              "p95": 36.475,
+              "min": 25.2,
+              "max": 40,
+              "mean": 30.9
+            },
+            "syncMs": {
+              "n": 16,
+              "median": 12.75,
+              "p50": 12.75,
+              "p95": 16.375,
+              "min": 11.5,
+              "max": 17.2,
+              "mean": 13.331
+            },
+            "pointerUpSyncMs": {
+              "n": 16,
+              "median": 164.4,
+              "p50": 164.4,
+              "p95": 193.1,
+              "min": 148.1,
+              "max": 209.3,
+              "mean": 169.225
+            },
+            "rowT": {
+              "n": 16,
+              "median": 246.35,
+              "p50": 246.35,
+              "p95": 289.575,
+              "min": 221.4,
+              "max": 310.2,
+              "mean": 248.931
+            },
+            "wallToSettled": {
+              "n": 16,
+              "median": 341.75,
+              "p50": 341.75,
+              "p95": 391.225,
+              "min": 319.9,
+              "max": 426.7,
+              "mean": 347.831
+            },
+            "D": {
+              "n": 16,
+              "median": 30.75,
+              "p50": 30.75,
+              "p95": 36.525,
+              "min": 25.3,
+              "max": 40.2,
+              "mean": 30.988
+            },
+            "remainderMs": {
+              "n": 16,
+              "median": 0.5,
+              "p50": 0.5,
+              "p95": 0.8,
+              "min": 0.4,
+              "max": 0.8,
+              "mean": 0.55
+            },
+            "backdropNMedian": 2,
+            "backdropMsMedian": 0.2
+          },
+          "cold-battle": {
+            "n": 16,
+            "frameMs": {
+              "n": 16,
+              "median": 57.45,
+              "p50": 57.45,
+              "p95": 81.7,
+              "min": 49.7,
+              "max": 121.9,
+              "mean": 61.706
+            },
+            "layoutMs": {
+              "n": 16,
+              "median": 22.1,
+              "p50": 22.1,
+              "p95": 33.475,
+              "min": 18.9,
+              "max": 48.7,
+              "mean": 24.1
+            },
+            "collectMs": {
+              "n": 16,
+              "median": 17.45,
+              "p50": 17.45,
+              "p95": 25.025,
+              "min": 15,
+              "max": 39.5,
+              "mean": 18.725
+            },
+            "paintMs": {
+              "n": 16,
+              "median": 34.25,
+              "p50": 34.25,
+              "p95": 51.3,
+              "min": 30,
+              "max": 72.9,
+              "mean": 37.369
+            },
+            "drawMs": {
+              "n": 16,
+              "median": 17.15,
+              "p50": 17.15,
+              "p95": 26.2,
+              "min": 15,
+              "max": 33.4,
+              "mean": 18.575
+            },
+            "syncMs": {
+              "n": 16,
+              "median": 11.75,
+              "p50": 11.75,
+              "p95": 19.275,
+              "min": 9.9,
+              "max": 26.4,
+              "mean": 13.581
+            },
+            "pointerUpSyncMs": {
+              "n": 16,
+              "median": 100.4,
+              "p50": 100.4,
+              "p95": 164.725,
+              "min": 86.4,
+              "max": 220,
+              "mean": 111.625
+            },
+            "rowT": {
+              "n": 16,
+              "median": 174.45,
+              "p50": 174.45,
+              "p95": 265.625,
+              "min": 156.1,
+              "max": 377.3,
+              "mean": 190.556
+            },
+            "wallToSettled": {
+              "n": 16,
+              "median": 253.25,
+              "p50": 253.25,
+              "p95": 355.825,
+              "min": 234.8,
+              "max": 500.5,
+              "mean": 272.844
+            },
+            "D": {
+              "n": 16,
+              "median": 17.15,
+              "p50": 17.15,
+              "p95": 26.275,
+              "min": 15,
+              "max": 33.4,
+              "mean": 18.644
+            },
+            "remainderMs": {
+              "n": 16,
+              "median": 0.2,
+              "p50": 0.2,
+              "p95": 0.325,
+              "min": 0.1,
+              "max": 0.4,
+              "mean": 0.238
+            },
+            "backdropNMedian": 2,
+            "backdropMsMedian": 0.2
+          },
+          "steady-deck": {
+            "n": 32,
+            "frameMs": {
+              "n": 32,
+              "median": 31.9,
+              "p50": 31.9,
+              "p95": 60.45,
+              "min": 24.1,
+              "max": 63.6,
+              "mean": 34.769
+            },
+            "layoutMs": {
+              "n": 32,
+              "median": 1.35,
+              "p50": 1.35,
+              "p95": 2.645,
+              "min": 1.1,
+              "max": 3.1,
+              "mean": 1.588
+            },
+            "collectMs": {
+              "n": 32,
+              "median": 16.65,
+              "p50": 16.65,
+              "p95": 35.555,
+              "min": 13.4,
+              "max": 39.5,
+              "mean": 19.344
+            },
+            "paintMs": {
+              "n": 32,
+              "median": 30.15,
+              "p50": 30.15,
+              "p95": 57.045,
+              "min": 22.8,
+              "max": 60.2,
+              "mean": 32.769
+            },
+            "drawMs": {
+              "n": 32,
+              "median": 12.75,
+              "p50": 12.75,
+              "p95": 20.545,
+              "min": 9.3,
+              "max": 22.7,
+              "mean": 13.353
+            },
+            "syncMs": {
+              "n": 32,
+              "median": 9.7,
+              "p50": 9.7,
+              "p95": 22.305,
+              "min": 6.4,
+              "max": 33.1,
+              "mean": 11.409
+            },
+            "pointerUpSyncMs": {
+              "n": 32,
+              "median": 97.3,
+              "p50": 97.3,
+              "p95": 190.58,
+              "min": 81.4,
+              "max": 218.2,
+              "mean": 111.428
+            },
+            "rowT": {
+              "n": 32,
+              "median": 136,
+              "p50": 136,
+              "p95": 262.29,
+              "min": 113.2,
+              "max": 297.9,
+              "mean": 154.747
+            },
+            "wallToSettled": {
+              "n": 32,
+              "median": 248.25,
+              "p50": 248.25,
+              "p95": 380.625,
+              "min": 187,
+              "max": 448.4,
+              "mean": 255.131
+            },
+            "D": {
+              "n": 32,
+              "median": 12.85,
+              "p50": 12.85,
+              "p95": 20.59,
+              "min": 9.3,
+              "max": 22.7,
+              "mean": 13.425
+            },
+            "remainderMs": {
+              "n": 32,
+              "median": 0.4,
+              "p50": 0.4,
+              "p95": 0.7,
+              "min": 0.2,
+              "max": 0.8,
+              "mean": 0.413
+            },
+            "backdropNMedian": 2,
+            "backdropMsMedian": 0.2
+          },
+          "steady-battle": {
+            "n": 32,
+            "frameMs": {
+              "n": 32,
+              "median": 32.55,
+              "p50": 32.55,
+              "p95": 62.825,
+              "min": 28.9,
+              "max": 69.7,
+              "mean": 37.203
+            },
+            "layoutMs": {
+              "n": 32,
+              "median": 18.95,
+              "p50": 18.95,
+              "p95": 37.115,
+              "min": 17,
+              "max": 41.4,
+              "mean": 21.578
+            },
+            "collectMs": {
+              "n": 32,
+              "median": 5.8,
+              "p50": 5.8,
+              "p95": 11.705,
+              "min": 5,
+              "max": 12.6,
+              "mean": 6.647
+            },
+            "paintMs": {
+              "n": 32,
+              "median": 13.55,
+              "p50": 13.55,
+              "p95": 25.565,
+              "min": 11.7,
+              "max": 28.1,
+              "mean": 15.478
+            },
+            "drawMs": {
+              "n": 32,
+              "median": 7.55,
+              "p50": 7.55,
+              "p95": 14.41,
+              "min": 6.2,
+              "max": 15.4,
+              "mean": 8.772
+            },
+            "syncMs": {
+              "n": 32,
+              "median": 7.75,
+              "p50": 7.75,
+              "p95": 18.71,
+              "min": 5.9,
+              "max": 23.1,
+              "mean": 9.344
+            },
+            "pointerUpSyncMs": {
+              "n": 32,
+              "median": 60.65,
+              "p50": 60.65,
+              "p95": 137.2,
+              "min": 51.5,
+              "max": 150.4,
+              "mean": 72.413
+            },
+            "rowT": {
+              "n": 32,
+              "median": 103.4,
+              "p50": 103.4,
+              "p95": 224.95,
+              "min": 91.7,
+              "max": 244.5,
+              "mean": 123.622
+            },
+            "wallToSettled": {
+              "n": 32,
+              "median": 175.55,
+              "p50": 175.55,
+              "p95": 321.01,
+              "min": 165.3,
+              "max": 343.4,
+              "mean": 201.678
+            },
+            "D": {
+              "n": 32,
+              "median": 7.6,
+              "p50": 7.6,
+              "p95": 14.41,
+              "min": 6.2,
+              "max": 15.5,
+              "mean": 8.831
+            },
+            "remainderMs": {
+              "n": 32,
+              "median": 0.1,
+              "p50": 0.1,
+              "p95": 0.245,
+              "min": 0,
+              "max": 0.3,
+              "mean": 0.147
+            },
+            "backdropNMedian": 2,
+            "backdropMsMedian": 0.2
+          }
+        },
+        "loadPassingBlocks": {
+          "cold-deck": {
+            "n": 15,
+            "frameMs": {
+              "n": 15,
+              "median": 73.5,
+              "p50": 73.5,
+              "p95": 89.41,
+              "min": 64.3,
+              "max": 93.4,
+              "mean": 73.88
+            },
+            "layoutMs": {
+              "n": 15,
+              "median": 1.6,
+              "p50": 1.6,
+              "p95": 2.08,
+              "min": 1.4,
+              "max": 2.5,
+              "mean": 1.647
+            },
+            "collectMs": {
+              "n": 15,
+              "median": 39.6,
+              "p50": 39.6,
+              "p95": 49.96,
+              "min": 35.7,
+              "max": 50.1,
+              "mean": 40.613
+            },
+            "paintMs": {
+              "n": 15,
+              "median": 71.4,
+              "p50": 71.4,
+              "p95": 86.81,
+              "min": 62.4,
+              "max": 90.1,
+              "mean": 71.68
+            },
+            "drawMs": {
+              "n": 15,
+              "median": 31.2,
+              "p50": 31.2,
+              "p95": 36.71,
+              "min": 25.2,
+              "max": 40,
+              "mean": 30.98
+            },
+            "syncMs": {
+              "n": 15,
+              "median": 12.5,
+              "p50": 12.5,
+              "p95": 16.43,
+              "min": 11.5,
+              "max": 17.2,
+              "mean": 13.22
+            },
+            "pointerUpSyncMs": {
+              "n": 15,
+              "median": 164.1,
+              "p50": 164.1,
+              "p95": 194.18,
+              "min": 148.1,
+              "max": 209.3,
+              "mean": 168.84
+            },
+            "rowT": {
+              "n": 15,
+              "median": 245.2,
+              "p50": 245.2,
+              "p95": 290.95,
+              "min": 221.4,
+              "max": 310.2,
+              "mean": 248.8
+            },
+            "wallToSettled": {
+              "n": 15,
+              "median": 342.5,
+              "p50": 342.5,
+              "p95": 393.59,
+              "min": 319.9,
+              "max": 426.7,
+              "mean": 348.327
+            },
+            "D": {
+              "n": 15,
+              "median": 31.3,
+              "p50": 31.3,
+              "p95": 36.77,
+              "min": 25.3,
+              "max": 40.2,
+              "mean": 31.067
+            },
+            "remainderMs": {
+              "n": 15,
+              "median": 0.5,
+              "p50": 0.5,
+              "p95": 0.8,
+              "min": 0.4,
+              "max": 0.8,
+              "mean": 0.553
+            },
+            "backdropNMedian": 2,
+            "backdropMsMedian": 0.2
+          },
+          "cold-battle": {
+            "n": 15,
+            "frameMs": {
+              "n": 15,
+              "median": 57.6,
+              "p50": 57.6,
+              "p95": 84.38,
+              "min": 49.7,
+              "max": 121.9,
+              "mean": 62.213
+            },
+            "layoutMs": {
+              "n": 15,
+              "median": 22.7,
+              "p50": 22.7,
+              "p95": 34.49,
+              "min": 18.9,
+              "max": 48.7,
+              "mean": 24.28
+            },
+            "collectMs": {
+              "n": 15,
+              "median": 17.6,
+              "p50": 17.6,
+              "p95": 25.99,
+              "min": 15,
+              "max": 39.5,
+              "mean": 18.847
+            },
+            "paintMs": {
+              "n": 15,
+              "median": 34.5,
+              "p50": 34.5,
+              "p95": 52.74,
+              "min": 30,
+              "max": 72.9,
+              "mean": 37.693
+            },
+            "drawMs": {
+              "n": 15,
+              "median": 17.2,
+              "p50": 17.2,
+              "p95": 26.68,
+              "min": 15,
+              "max": 33.4,
+              "mean": 18.773
+            },
+            "syncMs": {
+              "n": 15,
+              "median": 11.9,
+              "p50": 11.9,
+              "p95": 19.75,
+              "min": 9.9,
+              "max": 26.4,
+              "mean": 13.747
+            },
+            "pointerUpSyncMs": {
+              "n": 15,
+              "median": 101.1,
+              "p50": 101.1,
+              "p95": 168.41,
+              "min": 86.4,
+              "max": 220,
+              "mean": 112.787
+            },
+            "rowT": {
+              "n": 15,
+              "median": 176.4,
+              "p50": 176.4,
+              "p95": 273.07,
+              "min": 156.1,
+              "max": 377.3,
+              "mean": 192.393
+            },
+            "wallToSettled": {
+              "n": 15,
+              "median": 254.2,
+              "p50": 254.2,
+              "p95": 365.47,
+              "min": 234.8,
+              "max": 500.5,
+              "mean": 275.38
+            },
+            "D": {
+              "n": 15,
+              "median": 17.2,
+              "p50": 17.2,
+              "p95": 26.75,
+              "min": 15,
+              "max": 33.4,
+              "mean": 18.847
+            },
+            "remainderMs": {
+              "n": 15,
+              "median": 0.2,
+              "p50": 0.2,
+              "p95": 0.33,
+              "min": 0.1,
+              "max": 0.4,
+              "mean": 0.24
+            },
+            "backdropNMedian": 2,
+            "backdropMsMedian": 0.2
+          },
+          "steady-deck": {
+            "n": 32,
+            "frameMs": {
+              "n": 32,
+              "median": 31.9,
+              "p50": 31.9,
+              "p95": 60.45,
+              "min": 24.1,
+              "max": 63.6,
+              "mean": 34.769
+            },
+            "layoutMs": {
+              "n": 32,
+              "median": 1.35,
+              "p50": 1.35,
+              "p95": 2.645,
+              "min": 1.1,
+              "max": 3.1,
+              "mean": 1.588
+            },
+            "collectMs": {
+              "n": 32,
+              "median": 16.65,
+              "p50": 16.65,
+              "p95": 35.555,
+              "min": 13.4,
+              "max": 39.5,
+              "mean": 19.344
+            },
+            "paintMs": {
+              "n": 32,
+              "median": 30.15,
+              "p50": 30.15,
+              "p95": 57.045,
+              "min": 22.8,
+              "max": 60.2,
+              "mean": 32.769
+            },
+            "drawMs": {
+              "n": 32,
+              "median": 12.75,
+              "p50": 12.75,
+              "p95": 20.545,
+              "min": 9.3,
+              "max": 22.7,
+              "mean": 13.353
+            },
+            "syncMs": {
+              "n": 32,
+              "median": 9.7,
+              "p50": 9.7,
+              "p95": 22.305,
+              "min": 6.4,
+              "max": 33.1,
+              "mean": 11.409
+            },
+            "pointerUpSyncMs": {
+              "n": 32,
+              "median": 97.3,
+              "p50": 97.3,
+              "p95": 190.58,
+              "min": 81.4,
+              "max": 218.2,
+              "mean": 111.428
+            },
+            "rowT": {
+              "n": 32,
+              "median": 136,
+              "p50": 136,
+              "p95": 262.29,
+              "min": 113.2,
+              "max": 297.9,
+              "mean": 154.747
+            },
+            "wallToSettled": {
+              "n": 32,
+              "median": 248.25,
+              "p50": 248.25,
+              "p95": 380.625,
+              "min": 187,
+              "max": 448.4,
+              "mean": 255.131
+            },
+            "D": {
+              "n": 32,
+              "median": 12.85,
+              "p50": 12.85,
+              "p95": 20.59,
+              "min": 9.3,
+              "max": 22.7,
+              "mean": 13.425
+            },
+            "remainderMs": {
+              "n": 32,
+              "median": 0.4,
+              "p50": 0.4,
+              "p95": 0.7,
+              "min": 0.2,
+              "max": 0.8,
+              "mean": 0.413
+            },
+            "backdropNMedian": 2,
+            "backdropMsMedian": 0.2
+          },
+          "steady-battle": {
+            "n": 32,
+            "frameMs": {
+              "n": 32,
+              "median": 32.55,
+              "p50": 32.55,
+              "p95": 62.825,
+              "min": 28.9,
+              "max": 69.7,
+              "mean": 37.203
+            },
+            "layoutMs": {
+              "n": 32,
+              "median": 18.95,
+              "p50": 18.95,
+              "p95": 37.115,
+              "min": 17,
+              "max": 41.4,
+              "mean": 21.578
+            },
+            "collectMs": {
+              "n": 32,
+              "median": 5.8,
+              "p50": 5.8,
+              "p95": 11.705,
+              "min": 5,
+              "max": 12.6,
+              "mean": 6.647
+            },
+            "paintMs": {
+              "n": 32,
+              "median": 13.55,
+              "p50": 13.55,
+              "p95": 25.565,
+              "min": 11.7,
+              "max": 28.1,
+              "mean": 15.478
+            },
+            "drawMs": {
+              "n": 32,
+              "median": 7.55,
+              "p50": 7.55,
+              "p95": 14.41,
+              "min": 6.2,
+              "max": 15.4,
+              "mean": 8.772
+            },
+            "syncMs": {
+              "n": 32,
+              "median": 7.75,
+              "p50": 7.75,
+              "p95": 18.71,
+              "min": 5.9,
+              "max": 23.1,
+              "mean": 9.344
+            },
+            "pointerUpSyncMs": {
+              "n": 32,
+              "median": 60.65,
+              "p50": 60.65,
+              "p95": 137.2,
+              "min": 51.5,
+              "max": 150.4,
+              "mean": 72.413
+            },
+            "rowT": {
+              "n": 32,
+              "median": 103.4,
+              "p50": 103.4,
+              "p95": 224.95,
+              "min": 91.7,
+              "max": 244.5,
+              "mean": 123.622
+            },
+            "wallToSettled": {
+              "n": 32,
+              "median": 175.55,
+              "p50": 175.55,
+              "p95": 321.01,
+              "min": 165.3,
+              "max": 343.4,
+              "mean": 201.678
+            },
+            "D": {
+              "n": 32,
+              "median": 7.6,
+              "p50": 7.6,
+              "p95": 14.41,
+              "min": 6.2,
+              "max": 15.5,
+              "mean": 8.831
+            },
+            "remainderMs": {
+              "n": 32,
+              "median": 0.1,
+              "p50": 0.1,
+              "p95": 0.245,
+              "min": 0,
+              "max": 0.3,
+              "mean": 0.147
+            },
+            "backdropNMedian": 2,
+            "backdropMsMedian": 0.2
+          }
+        }
+      },
+      "traceDiagnosticSummary": {
+        "schemaVersion": 1,
+        "mode": "trace",
+        "label": "trace-diagnostic-instrumented",
+        "generatedAt": "2026-12-24T11:26:08.842Z",
+        "totalRecordsInput": 8,
+        "keptSamples": 8,
+        "excludedCount": 0,
+        "excludedSamples": [],
+        "sampleCounts": {
+          "cold-deck": 2,
+          "cold-battle": 2,
+          "steady-deck": 2,
+          "steady-battle": 2
+        },
+        "validityRules": {
+          "excludeIf": [
+            "record.excluded === true（事先声明的协议外标记）",
+            "assertOk !== true（目标屏未通过业务可见性断言）",
+            "targetVisibleEnd !== true（采样结束时目标屏不可见）",
+            "peak.frameMs 非有限数值（未捕获到任何有效绘制帧）",
+            "loadPct 为有限数值且 >= maxLoadPct（60%）"
+          ],
+          "neverExcludeBy": "绝不按 frameMs 快慢或结果好坏剔除样本；不做事后挑绿重采样。",
+          "warmupDiscards": "非正式预备样本（如点击定位预热页）在采集前单独标记为 role=warmup，绝不混入正式 records。"
+        },
+        "blocks": {
+          "cold-deck": {
+            "block": "cold-deck",
+            "mode": "trace",
+            "sampleCount": 2,
+            "n": 2,
+            "frameMs": {
+              "n": 2,
+              "median": 121.35,
+              "p50": 121.35,
+              "p95": 163.605,
+              "min": 74.4,
+              "max": 168.3,
+              "mean": 121.35
+            },
+            "layoutMs": {
+              "n": 2,
+              "median": 2.65,
+              "p50": 2.65,
+              "p95": 3.595,
+              "min": 1.6,
+              "max": 3.7,
+              "mean": 2.65
+            },
+            "paintMs": {
+              "n": 2,
+              "median": 117.7,
+              "p50": 117.7,
+              "p95": 158.47,
+              "min": 72.4,
+              "max": 163,
+              "mean": 117.7
+            },
+            "collectMs": {
+              "n": 2,
+              "median": 70.15,
+              "p50": 70.15,
+              "p95": 95.575,
+              "min": 41.9,
+              "max": 98.4,
+              "mean": 70.15
+            },
+            "drawMs": {
+              "n": 2,
+              "median": 47.5,
+              "p50": 47.5,
+              "p95": 62.89,
+              "min": 30.4,
+              "max": 64.6,
+              "mean": 47.5
+            },
+            "gpuMs": {
+              "n": 2,
+              "median": 9.475,
+              "p50": 9.475,
+              "p95": 12.513,
+              "min": 6.1,
+              "max": 12.85,
+              "mean": 9.475
+            },
+            "backdropMs": {
+              "n": 2,
+              "median": 0.3,
+              "p50": 0.3,
+              "p95": 0.48,
+              "min": 0.1,
+              "max": 0.5,
+              "mean": 0.3
+            },
+            "backdropN": {
+              "n": 2,
+              "median": 2,
+              "p50": 2,
+              "p95": 2,
+              "min": 2,
+              "max": 2,
+              "mean": 2
+            },
+            "syncMs": {
+              "n": 2,
+              "median": 27,
+              "p50": 27,
+              "p95": 37.35,
+              "min": 15.5,
+              "max": 38.5,
+              "mean": 27
+            },
+            "rowT": {
+              "n": 2,
+              "median": 409.7,
+              "p50": 409.7,
+              "p95": 544.16,
+              "min": 260.3,
+              "max": 559.1,
+              "mean": 409.7
+            },
+            "wallToSettled": {
+              "n": 2,
+              "median": 527.45,
+              "p50": 527.45,
+              "p95": 678.875,
+              "min": 359.2,
+              "max": 695.7,
+              "mean": 527.45,
+              "requestedN": 2
+            },
+            "gapMsPerSample": {
+              "n": 2,
+              "median": 261.35,
+              "p50": 261.35,
+              "p95": 343.205,
+              "min": 170.4,
+              "max": 352.3,
+              "mean": 261.35
+            },
+            "gapMsFromMedians": 261.35,
+            "exclusive": {
+              "Lp": {
+                "n": 2,
+                "median": -25.35,
+                "p50": -25.35,
+                "p95": -15.855,
+                "min": -35.9,
+                "max": -14.8,
+                "mean": -25.35
+              },
+              "K": {
+                "n": 2,
+                "median": 28,
+                "p50": 28,
+                "p95": 38.44,
+                "min": 16.4,
+                "max": 39.6,
+                "mean": 28
+              },
+              "C": {
+                "n": 2,
+                "median": 70.15,
+                "p50": 70.15,
+                "p95": 95.575,
+                "min": 41.9,
+                "max": 98.4,
+                "mean": 70.15
+              },
+              "D": {
+                "n": 2,
+                "median": 47.55,
+                "p50": 47.55,
+                "p95": 62.895,
+                "min": 30.5,
+                "max": 64.6,
+                "mean": 47.55
+              },
+              "remainderMs": {
+                "n": 2,
+                "median": 1,
+                "p50": 1,
+                "p95": 1.54,
+                "min": 0.4,
+                "max": 1.6,
+                "mean": 1
+              },
+              "wasmMsSubsetOfK": {
+                "n": 2,
+                "median": 12.6,
+                "p50": 12.6,
+                "p95": 17.73,
+                "min": 6.9,
+                "max": 18.3,
+                "mean": 12.6
+              },
+              "prepMsSubsetOfLpApprox": {
+                "n": 2,
+                "median": 103.35,
+                "p50": 103.35,
+                "p95": 133.725,
+                "min": 69.6,
+                "max": 137.1,
+                "mean": 103.35
+              }
+            },
+            "longFrames": {
+              "over16_7": 2,
+              "over25": 2,
+              "over40": 2
+            },
+            "syncOver16_7": 1,
+            "sampleIds": [
+              "trace-cold-deck-my1h6z3n-fnu9v",
+              "trace-cold-deck-my1h766y-4qauh"
+            ],
+            "perSampleMaxAbsIdentityResidual": 0
+          },
+          "cold-battle": {
+            "block": "cold-battle",
+            "mode": "trace",
+            "sampleCount": 2,
+            "n": 2,
+            "frameMs": {
+              "n": 2,
+              "median": 69.1,
+              "p50": 69.1,
+              "p95": 79.09,
+              "min": 58,
+              "max": 80.2,
+              "mean": 69.1
+            },
+            "layoutMs": {
+              "n": 2,
+              "median": 26.85,
+              "p50": 26.85,
+              "p95": 30.855,
+              "min": 22.4,
+              "max": 31.3,
+              "mean": 26.85
+            },
+            "paintMs": {
+              "n": 2,
+              "median": 42.05,
+              "p50": 42.05,
+              "p95": 48.035,
+              "min": 35.4,
+              "max": 48.7,
+              "mean": 42.05
+            },
+            "collectMs": {
+              "n": 2,
+              "median": 20.45,
+              "p50": 20.45,
+              "p95": 22.745,
+              "min": 17.9,
+              "max": 23,
+              "mean": 20.45
+            },
+            "drawMs": {
+              "n": 2,
+              "median": 21.5,
+              "p50": 21.5,
+              "p95": 25.28,
+              "min": 17.3,
+              "max": 25.7,
+              "mean": 21.5
+            },
+            "gpuMs": {
+              "n": 2,
+              "median": 2.52,
+              "p50": 2.52,
+              "p95": 2.691,
+              "min": 2.33,
+              "max": 2.71,
+              "mean": 2.52
+            },
+            "backdropMs": {
+              "n": 2,
+              "median": 0.25,
+              "p50": 0.25,
+              "p95": 0.295,
+              "min": 0.2,
+              "max": 0.3,
+              "mean": 0.25
+            },
+            "backdropN": {
+              "n": 2,
+              "median": 2,
+              "p50": 2,
+              "p95": 2,
+              "min": 2,
+              "max": 2,
+              "mean": 2
+            },
+            "syncMs": {
+              "n": 2,
+              "median": 14.2,
+              "p50": 14.2,
+              "p95": 16.09,
+              "min": 12.1,
+              "max": 16.3,
+              "mean": 14.2
+            },
+            "rowT": {
+              "n": 2,
+              "median": 206.3,
+              "p50": 206.3,
+              "p95": 235.1,
+              "min": 174.3,
+              "max": 238.3,
+              "mean": 206.3
+            },
+            "wallToSettled": {
+              "n": 2,
+              "median": 294.45,
+              "p50": 294.45,
+              "p95": 327.795,
+              "min": 257.4,
+              "max": 331.5,
+              "mean": 294.45,
+              "requestedN": 2
+            },
+            "gapMsPerSample": {
+              "n": 2,
+              "median": 123,
+              "p50": 123,
+              "p95": 139.92,
+              "min": 104.2,
+              "max": 141.8,
+              "mean": 123
+            },
+            "gapMsFromMedians": 123,
+            "exclusive": {
+              "Lp": {
+                "n": 2,
+                "median": -24.7,
+                "p50": -24.7,
+                "p95": -20.56,
+                "min": -29.3,
+                "max": -20.1,
+                "mean": -24.7
+              },
+              "K": {
+                "n": 2,
+                "median": 51.55,
+                "p50": 51.55,
+                "p95": 59.695,
+                "min": 42.5,
+                "max": 60.6,
+                "mean": 51.55
+              },
+              "C": {
+                "n": 2,
+                "median": 20.45,
+                "p50": 20.45,
+                "p95": 22.745,
+                "min": 17.9,
+                "max": 23,
+                "mean": 20.45
+              },
+              "D": {
+                "n": 2,
+                "median": 21.6,
+                "p50": 21.6,
+                "p95": 25.29,
+                "min": 17.5,
+                "max": 25.7,
+                "mean": 21.6
+              },
+              "remainderMs": {
+                "n": 2,
+                "median": 0.2,
+                "p50": 0.2,
+                "p95": 0.2,
+                "min": 0.2,
+                "max": 0.2,
+                "mean": 0.2
+              },
+              "wasmMsSubsetOfK": {
+                "n": 2,
+                "median": 15.9,
+                "p50": 15.9,
+                "p95": 18.69,
+                "min": 12.8,
+                "max": 19,
+                "mean": 15.9
+              },
+              "prepMsSubsetOfLpApprox": {
+                "n": 2,
+                "median": 43.05,
+                "p50": 43.05,
+                "p95": 47.865,
+                "min": 37.7,
+                "max": 48.4,
+                "mean": 43.05
+              }
+            },
+            "longFrames": {
+              "over16_7": 2,
+              "over25": 2,
+              "over40": 2
+            },
+            "syncOver16_7": 0,
+            "sampleIds": [
+              "trace-cold-battle-my1h7036-d7mgy",
+              "trace-cold-battle-my1h778j-sz78b"
+            ],
+            "perSampleMaxAbsIdentityResidual": 0
+          },
+          "steady-deck": {
+            "block": "steady-deck",
+            "mode": "trace",
+            "sampleCount": 2,
+            "n": 2,
+            "frameMs": {
+              "n": 2,
+              "median": 30.6,
+              "p50": 30.6,
+              "p95": 31.41,
+              "min": 29.7,
+              "max": 31.5,
+              "mean": 30.6
+            },
+            "layoutMs": {
+              "n": 2,
+              "median": 1.25,
+              "p50": 1.25,
+              "p95": 1.295,
+              "min": 1.2,
+              "max": 1.3,
+              "mean": 1.25
+            },
+            "paintMs": {
+              "n": 2,
+              "median": 29,
+              "p50": 29,
+              "p95": 29.9,
+              "min": 28,
+              "max": 30,
+              "mean": 29
+            },
+            "collectMs": {
+              "n": 2,
+              "median": 17.55,
+              "p50": 17.55,
+              "p95": 18.405,
+              "min": 16.6,
+              "max": 18.5,
+              "mean": 17.55
+            },
+            "drawMs": {
+              "n": 2,
+              "median": 11.35,
+              "p50": 11.35,
+              "p95": 11.395,
+              "min": 11.3,
+              "max": 11.4,
+              "mean": 11.35
+            },
+            "gpuMs": {
+              "n": 2,
+              "median": 5.755,
+              "p50": 5.755,
+              "p95": 5.949,
+              "min": 5.54,
+              "max": 5.97,
+              "mean": 5.755
+            },
+            "backdropMs": {
+              "n": 2,
+              "median": 0.2,
+              "p50": 0.2,
+              "p95": 0.29,
+              "min": 0.1,
+              "max": 0.3,
+              "mean": 0.2
+            },
+            "backdropN": {
+              "n": 2,
+              "median": 2,
+              "p50": 2,
+              "p95": 2,
+              "min": 2,
+              "max": 2,
+              "mean": 2
+            },
+            "syncMs": {
+              "n": 2,
+              "median": 9.3,
+              "p50": 9.3,
+              "p95": 9.48,
+              "min": 9.1,
+              "max": 9.5,
+              "mean": 9.3
+            },
+            "rowT": {
+              "n": 2,
+              "median": 130.25,
+              "p50": 130.25,
+              "p95": 131.735,
+              "min": 128.6,
+              "max": 131.9,
+              "mean": 130.25
+            },
+            "wallToSettled": {
+              "n": 2,
+              "median": 241.65,
+              "p50": 241.65,
+              "p95": 250.695,
+              "min": 231.6,
+              "max": 251.7,
+              "mean": 241.65,
+              "requestedN": 2
+            },
+            "gapMsPerSample": {
+              "n": 2,
+              "median": 90.35,
+              "p50": 90.35,
+              "p95": 92.465,
+              "min": 88,
+              "max": 92.7,
+              "mean": 90.35
+            },
+            "gapMsFromMedians": 90.35,
+            "exclusive": {
+              "Lp": {
+                "n": 2,
+                "median": -23.15,
+                "p50": -23.15,
+                "p95": -22.925,
+                "min": -23.4,
+                "max": -22.9,
+                "mean": -23.15
+              },
+              "K": {
+                "n": 2,
+                "median": 24.4,
+                "p50": 24.4,
+                "p95": 24.67,
+                "min": 24.1,
+                "max": 24.7,
+                "mean": 24.4
+              },
+              "C": {
+                "n": 2,
+                "median": 17.55,
+                "p50": 17.55,
+                "p95": 18.405,
+                "min": 16.6,
+                "max": 18.5,
+                "mean": 17.55
+              },
+              "D": {
+                "n": 2,
+                "median": 11.45,
+                "p50": 11.45,
+                "p95": 11.495,
+                "min": 11.4,
+                "max": 11.5,
+                "mean": 11.45
+              },
+              "remainderMs": {
+                "n": 2,
+                "median": 0.35,
+                "p50": 0.35,
+                "p95": 0.395,
+                "min": 0.3,
+                "max": 0.4,
+                "mean": 0.35
+              },
+              "wasmMsSubsetOfK": {
+                "n": 2,
+                "median": 8.15,
+                "p50": 8.15,
+                "p95": 8.195,
+                "min": 8.1,
+                "max": 8.2,
+                "mean": 8.15
+              },
+              "prepMsSubsetOfLpApprox": {
+                "n": 2,
+                "median": 50.1,
+                "p50": 50.1,
+                "p95": 52.08,
+                "min": 47.9,
+                "max": 52.3,
+                "mean": 50.1
+              }
+            },
+            "longFrames": {
+              "over16_7": 2,
+              "over25": 2,
+              "over40": 0
+            },
+            "syncOver16_7": 0,
+            "sampleIds": [
+              "trace-steady-deck-my1h71zj-b8re5",
+              "trace-steady-deck-my1h7947-s81i7"
+            ],
+            "perSampleMaxAbsIdentityResidual": 0
+          },
+          "steady-battle": {
+            "block": "steady-battle",
+            "mode": "trace",
+            "sampleCount": 2,
+            "n": 2,
+            "frameMs": {
+              "n": 2,
+              "median": 36.55,
+              "p50": 36.55,
+              "p95": 37.225,
+              "min": 35.8,
+              "max": 37.3,
+              "mean": 36.55
+            },
+            "layoutMs": {
+              "n": 2,
+              "median": 21.55,
+              "p50": 21.55,
+              "p95": 22.135,
+              "min": 20.9,
+              "max": 22.2,
+              "mean": 21.55
+            },
+            "paintMs": {
+              "n": 2,
+              "median": 14.8,
+              "p50": 14.8,
+              "p95": 14.89,
+              "min": 14.7,
+              "max": 14.9,
+              "mean": 14.8
+            },
+            "collectMs": {
+              "n": 2,
+              "median": 6.3,
+              "p50": 6.3,
+              "p95": 6.39,
+              "min": 6.2,
+              "max": 6.4,
+              "mean": 6.3
+            },
+            "drawMs": {
+              "n": 2,
+              "median": 8.5,
+              "p50": 8.5,
+              "p95": 8.5,
+              "min": 8.5,
+              "max": 8.5,
+              "mean": 8.5
+            },
+            "gpuMs": {
+              "n": 2,
+              "median": 2.45,
+              "p50": 2.45,
+              "p95": 2.657,
+              "min": 2.22,
+              "max": 2.68,
+              "mean": 2.45
+            },
+            "backdropMs": {
+              "n": 2,
+              "median": 0.2,
+              "p50": 0.2,
+              "p95": 0.2,
+              "min": 0.2,
+              "max": 0.2,
+              "mean": 0.2
+            },
+            "backdropN": {
+              "n": 2,
+              "median": 2,
+              "p50": 2,
+              "p95": 2,
+              "min": 2,
+              "max": 2,
+              "mean": 2
+            },
+            "syncMs": {
+              "n": 2,
+              "median": 10.2,
+              "p50": 10.2,
+              "p95": 11.55,
+              "min": 8.7,
+              "max": 11.7,
+              "mean": 10.2
+            },
+            "rowT": {
+              "n": 2,
+              "median": 123.1,
+              "p50": 123.1,
+              "p95": 126.7,
+              "min": 119.1,
+              "max": 127.1,
+              "mean": 123.1
+            },
+            "wallToSettled": {
+              "n": 2,
+              "median": 204.95,
+              "p50": 204.95,
+              "p95": 211.925,
+              "min": 197.2,
+              "max": 212.7,
+              "mean": 204.95,
+              "requestedN": 2
+            },
+            "gapMsPerSample": {
+              "n": 2,
+              "median": 76.35,
+              "p50": 76.35,
+              "p95": 79.275,
+              "min": 73.1,
+              "max": 79.6,
+              "mean": 76.35
+            },
+            "gapMsFromMedians": 76.35,
+            "exclusive": {
+              "Lp": {
+                "n": 2,
+                "median": -16.15,
+                "p50": -16.15,
+                "p95": -15.745,
+                "min": -16.6,
+                "max": -15.7,
+                "mean": -16.15
+              },
+              "K": {
+                "n": 2,
+                "median": 37.7,
+                "p50": 37.7,
+                "p95": 37.88,
+                "min": 37.5,
+                "max": 37.9,
+                "mean": 37.7
+              },
+              "C": {
+                "n": 2,
+                "median": 6.3,
+                "p50": 6.3,
+                "p95": 6.39,
+                "min": 6.2,
+                "max": 6.4,
+                "mean": 6.3
+              },
+              "D": {
+                "n": 2,
+                "median": 8.5,
+                "p50": 8.5,
+                "p95": 8.5,
+                "min": 8.5,
+                "max": 8.5,
+                "mean": 8.5
+              },
+              "remainderMs": {
+                "n": 2,
+                "median": 0.2,
+                "p50": 0.2,
+                "p95": 0.2,
+                "min": 0.2,
+                "max": 0.2,
+                "mean": 0.2
+              },
+              "wasmMsSubsetOfK": {
+                "n": 2,
+                "median": 11.9,
+                "p50": 11.9,
+                "p95": 12.35,
+                "min": 11.4,
+                "max": 12.4,
+                "mean": 11.9
+              },
+              "prepMsSubsetOfLpApprox": {
+                "n": 2,
+                "median": 36.25,
+                "p50": 36.25,
+                "p95": 39.355,
+                "min": 32.8,
+                "max": 39.7,
+                "mean": 36.25
+              }
+            },
+            "longFrames": {
+              "over16_7": 2,
+              "over25": 2,
+              "over40": 0
+            },
+            "syncOver16_7": 0,
+            "sampleIds": [
+              "trace-steady-battle-my1h72xl-udimz",
+              "trace-steady-battle-my1h7a2o-5q7xv"
+            ],
+            "perSampleMaxAbsIdentityResidual": 0
+          }
+        },
+        "diagnosticNotice": "插桩诊断（__typoraLayoutTrace=[] 开启，走 kernelDetail 分支，含 prepMs/kernelMs/wasmMs/applyMs）：仅作结构与 Lp-K-C-D 参考，绝不与裸跑 frameMs 混算，也不作为口径 A 裁决数字。"
+      },
+      "environment": {
+        "chromeVersion": "159.0.8154.113",
+        "chromeExecutable": "C:/Program Files/Google/Chrome/Application/chrome.exe",
+        "host": {
+          "platform": "win32",
+          "release": "v24.15.0",
+          "node": "v24.15.0",
+          "arch": "x64",
+          "cpuModel": "AMD Ryzen 7 5800H with Radeon Graphics         ",
+          "cpuCount": 16,
+          "totalMemGB": 20.92
+        },
+        "gpuVendor": "Google Inc. (AMD)",
+        "gpuRenderer": "ANGLE (AMD, AMD Radeon(TM) Graphics (0x00001638) Direct3D11 vs_5_0 ps_5_0, D3D11)"
+      }
+    },
+    {
+      "attempt": 2,
+      "outerMeta": {
+        "runTag": "formal-attempt-2",
+        "windowValid": false,
+        "windowValidFailedChecks": [
+          "probesPass",
+          "postWindowProbeWithin25Pct",
+          "postDriftWithinThreshold"
+        ],
+        "windowValidChecks": {
+          "drainTimedOutFalse": true,
+          "slotsBeforeLockZero": true,
+          "preSlotsBeforeLockZero": true,
+          "preChromeCountZero": true,
+          "postChromeCountZero": true,
+          "lockCreatedByWrapper": true,
+          "lockHeldThroughout": true,
+          "lockMissingDuringRunCountZero": true,
+          "lockReleased": true,
+          "lockExistsAfterReleaseFalse": true,
+          "postSlotsBeforeReleaseZero": true,
+          "contextsClosedCleanly": true,
+          "foreignChromeMaxZero": true,
+          "foreignAccountingConsistent": true,
+          "scriptExitCodeZero": true,
+          "pageErrorsTotalZero": true,
+          "functionalPass": true,
+          "probesPass": false,
+          "preWindowProbeWithin25Pct": true,
+          "postWindowProbeWithin25Pct": false,
+          "preLockProbeWithinThreshold": true,
+          "postDriftWithinThreshold": false,
+          "allLoadsOk": true,
+          "sampleCountsMeetMinimum": true
+        },
+        "drainTimedOut": false,
+        "waitForQuietSec": 5.769,
+        "slotsBeforeLock": 0,
+        "preSlotsBeforeLock": 0,
+        "postSlotsBeforeRelease": 0,
+        "preChromeCount": 0,
+        "postChromeCount": 0,
+        "foreignChromeMax": 0,
+        "lockCreatedByWrapper": true,
+        "lockHeldThroughout": true,
+        "lockHeldThroughoutOuterRun": true,
+        "lockMissingDuringRunCount": 0,
+        "outerLockMissingCount": 0,
+        "lockReleased": true,
+        "lockExistsAfterRelease": false,
+        "lockReleaseFileName": "chrome.lock.released-1798113671815",
+        "scriptExitCode": 0,
+        "pageErrorsTotal": 0,
+        "contextsOpenAtEnd": 0,
+        "openContextsAfterClose": 0,
+        "contextLeakMax": 0,
+        "functionalPass": true,
+        "sampleCounts": {
+          "cold-deck": 16,
+          "cold-battle": 16,
+          "steady-deck": 32,
+          "steady-battle": 32
+        },
+        "maxLoadPctObserved": 34.77,
+        "allLoadsOk": true,
+        "probesPass": false,
+        "preWindow": {
+          "label": "pre-window-formal-attempt-2",
+          "maxDeviationPct": 23.9,
+          "pass": true,
+          "ratios": {
+            "timer9MedUs": 1.1993,
+            "elixir3MedUs": 1.1965,
+            "idle16TotalUs": 1.1982,
+            "deckUs": 1.193,
+            "battleUs": 1.2389,
+            "aggregate18Us": 1.2003
+          },
+          "primaryUs": 18885.6
+        },
+        "postWindow": {
+          "label": "post-window-formal-attempt-2",
+          "maxDeviationPct": 51.2,
+          "pass": false,
+          "ratios": {
+            "timer9MedUs": 1.463,
+            "elixir3MedUs": 1.5124,
+            "idle16TotalUs": 1.4591,
+            "deckUs": 1.4624,
+            "battleUs": 1.4731,
+            "aggregate18Us": 1.4613
+          },
+          "primaryUs": 22990.7
+        },
+        "preLock": {
+          "label": "pre-lock-formal-attempt-2-1",
+          "maxDeviationPct": 21.8,
+          "pass": true,
+          "ratios": {
+            "timer9MedUs": 1.1936,
+            "elixir3MedUs": 1.1921,
+            "idle16TotalUs": 1.1974,
+            "deckUs": 1.2033,
+            "battleUs": 1.2176,
+            "aggregate18Us": 1.2015
+          },
+          "primaryUs": 18903.5
+        },
+        "preWindowPrimaryUs": 18885.6,
+        "postWindowPrimaryUs": 22990.7,
+        "inLockPostOverPreRatio": 1.2174,
+        "outerPreCpuPrimaryMs": 74.654,
+        "outerPostCpuPrimaryMs": 97.566,
+        "outerPostOverPreCpuRatio": 1.3069,
+        "postDriftRatio": 1.3069,
+        "startedAt": "2026-12-24T11:53:46.278Z",
+        "finishedAt": "2026-12-24T12:01:12.402Z",
+        "fatalError": null
+      },
+      "fullOuterMeta": {
+        "schemaVersion": 1,
+        "mission": "M34",
+        "runTag": "formal-attempt-2",
+        "startedAt": "2026-12-24T11:53:46.278Z",
+        "startedAtMs": 1798113226278,
+        "finishedAt": "2026-12-24T12:01:12.402Z",
+        "finishedAtMs": 1798113672402,
+        "wrapperPid": 31992,
+        "tokenSha256Prefix": "baa1d47a2152",
+        "typoraRoot": "D:\\Projects2027\\lowpoly-game\\typora-wt-audit",
+        "gamesRoot": "D:\\Projects2027\\lowpoly-game\\games",
+        "chromePath": "C:/Program Files/Google/Chrome/Application/chrome.exe",
+        "buildInfo": {
+          "command": [
+            "C:\\nvm4w\\nodejs\\node.exe",
+            "D:\\Projects2027\\lowpoly-game\\typora-wt-audit\\tools\\build-game.mjs",
+            "clash-royale",
+            "--src",
+            "D:\\Projects2027\\lowpoly-game\\games\\clash-royale\\site",
+            "--out",
+            "D:\\Projects2027\\lowpoly-game\\.tower\\worktrees\\wt-34\\audit\\out\\baseline-runs\\attempt-2-formal\\build\\clash-royale",
+            "--viewport",
+            "390x844",
+            "--wasm",
+            "./layout_kernel.wasm"
+          ],
+          "cwd": "D:\\Projects2027\\lowpoly-game\\typora-wt-audit",
+          "outDir": "D:\\Projects2027\\lowpoly-game\\.tower\\worktrees\\wt-34\\audit\\out\\baseline-runs\\attempt-2-formal\\build\\clash-royale",
+          "srcDir": "D:\\Projects2027\\lowpoly-game\\games\\clash-royale\\site",
+          "viewport": "390x844",
+          "startedAtIso": "2026-12-24T11:53:45.220Z",
+          "endedAtIso": "2026-12-24T11:53:45.878Z",
+          "startedAtMs": 1798113225220,
+          "endedAtMs": 1798113225878,
+          "durationMs": 658,
+          "exitCode": 0,
+          "stdout": "[typora-build] clash-royale → D:\\Projects2027\\lowpoly-game\\.tower\\worktrees\\wt-34\\audit\\out\\baseline-runs\\attempt-2-formal\\build\\clash-royale\n  compat : ../../../../../../../../../typora-wt-audit/compat/src\n  runtime: ../../src\n  wasm   : ./layout_kernel.wasm",
+          "stderrTail": "",
+          "files": {
+            "runtime": {
+              "rel": "typora-runtime.js",
+              "bytes": 1342761,
+              "mtimeMs": 1798113225832.2046,
+              "mtimeIso": "2026-12-24T11:53:45.832Z",
+              "sha256": "d34f54b85f78c8db3d4b7f46d808795da670eb33be154cc4f0caa3cf1feccd22"
+            },
+            "compat": {
+              "rel": "typora-compat.js",
+              "bytes": 488363,
+              "mtimeMs": 1798113225857.506,
+              "mtimeIso": "2026-12-24T11:53:45.857Z",
+              "sha256": "20229a6f2916ccdac019d2575779dfabd0091d5a588c37b75a10ab50141ae9f0"
+            },
+            "boot": {
+              "rel": "typora-boot.js",
+              "bytes": 359,
+              "mtimeMs": 1798113225859.02,
+              "mtimeIso": "2026-12-24T11:53:45.859Z",
+              "sha256": "e6eb2223a769c3364e8435e463354054cefcc102ae168d3bcd18bdfe4f8826b1"
+            },
+            "html": {
+              "rel": "index.html",
+              "bytes": 647,
+              "mtimeMs": 1798113225860.0305,
+              "mtimeIso": "2026-12-24T11:53:45.860Z",
+              "sha256": "83357bb8e5d9c0193f354a83581eb0d5f56e08870054821b016c5ac9b68f17ad"
+            },
+            "compiled": {
+              "rel": "compiled.json",
+              "bytes": 546571,
+              "mtimeMs": 1798113225636.1694,
+              "mtimeIso": "2026-12-24T11:53:45.636Z",
+              "sha256": "b7a25421c89dc3390a538ea771cedf79542fc5a41a23a39c1829d0cdb89a31eb"
+            },
+            "gameBundle": {
+              "rel": "game.iife.js",
+              "bytes": 1281769,
+              "mtimeMs": 1798113225628.6296,
+              "mtimeIso": "2026-12-24T11:53:45.628Z",
+              "sha256": "3c908257afad3c3ed4d7f6a6c32cad43e90fc161b9016975e42c628500561b35"
+            },
+            "copiedWasm": {
+              "rel": "layout_kernel.wasm",
+              "bytes": 733959,
+              "mtimeMs": 1798097297382.346,
+              "mtimeIso": "2026-12-24T07:28:17.382Z",
+              "sha256": "28cc01e7387ea27a22fe581b456ca1b26e40621e09df467405ce40ef5841c526"
+            }
+          },
+          "baselineWasm": {
+            "path": "D:\\Projects2027\\lowpoly-game\\typora-wt-audit\\layout-kernel\\dist\\layout_kernel.wasm",
+            "bytes": 733959,
+            "sha256": "28cc01e7387ea27a22fe581b456ca1b26e40621e09df467405ce40ef5841c526"
+          },
+          "wasmShaMatchesBaselineSource": "28cc01e7387ea27a22fe581b456ca1b26e40621e09df467405ce40ef5841c526",
+          "copiedWasmMatchesBaselineWasm": true,
+          "wasmUrlInBoot": "./layout_kernel.wasm",
+          "wasmUrlSelfContained": true,
+          "wasmLoadedOverHttpPath": "layout_kernel.wasm",
+          "bootUsesBundle": true,
+          "runtimeMarkers": {
+            "u_uvClamp": true,
+            "__typoraEnableScrollLayerOffsetCache": true,
+            "__typoraLayoutTrace": true
+          },
+          "compatMarkers": {
+            "__typoraDisableDispatchFastPath": true,
+            "__typoraDisableRefreshHoverFastPath": true,
+            "mutationEpoch": true
+          },
+          "markerPass": true,
+          "freshMtimePass": true,
+          "sha256VerificationPass": true
+        },
+        "baselineBeforeLock": {
+          "typoraRoot": "D:\\Projects2027\\lowpoly-game\\typora-wt-audit",
+          "head": "c8b2f0486828f30492b4a9345bcd1f486a4a868e",
+          "expectedCommit": "c8b2f0486828f30492b4a9345bcd1f486a4a868e",
+          "commitMatch": true,
+          "gitStatusClean": true,
+          "gitStatusPorcelain": "",
+          "wasmPath": "D:\\Projects2027\\lowpoly-game\\typora-wt-audit\\layout-kernel\\dist\\layout_kernel.wasm",
+          "wasmBytes": 733959,
+          "expectedWasmBytes": 733959,
+          "wasmBytesMatch": true,
+          "wasmSha256": "28cc01e7387ea27a22fe581b456ca1b26e40621e09df467405ce40ef5841c526",
+          "expectedWasmSha256": "28cc01e7387ea27a22fe581b456ca1b26e40621e09df467405ce40ef5841c526",
+          "wasmSha256Match": true,
+          "ok": true
+        },
+        "drainTimedOut": false,
+        "waitForQuietSec": 5.769,
+        "outerDrainLog": [
+          {
+            "ts": "2026-12-24T11:53:46.724Z",
+            "elapsedSec": 0,
+            "lockExists": false,
+            "activeSlots": 0,
+            "chromeProcs": 0,
+            "ok": true
+          },
+          {
+            "ts": "2026-12-24T11:53:52.096Z",
+            "elapsedSec": 5.37,
+            "lockExists": false,
+            "activeSlots": 0,
+            "chromeProcs": 0,
+            "ok": true
+          }
+        ],
+        "drainLastSample": {
+          "ts": "2026-12-24T11:53:52.096Z",
+          "epochMs": 1798113232096,
+          "elapsedSec": 5.37,
+          "lockExists": false,
+          "activeSlots": 0,
+          "activeSlotNames": [],
+          "chromeProcs": 0,
+          "ok": true,
+          "consecutiveOk": 2
+        },
+        "slotsBeforeLock": 0,
+        "preSlotsBeforeLock": 0,
+        "postSlotsBeforeRelease": 0,
+        "preChromeCount": 0,
+        "postChromeCount": 0,
+        "foreignChromeMax": 0,
+        "lockCreatedByWrapper": true,
+        "lockHeldThroughout": true,
+        "lockHeldThroughoutOuterRun": true,
+        "lockMissingDuringRunCount": 0,
+        "outerLockMissingCount": 0,
+        "outerLockChecksCount": 199,
+        "lockReleased": true,
+        "lockExistsAfterRelease": false,
+        "scriptExitCode": 0,
+        "pageErrorsTotal": 0,
+        "contextsOpenAtEnd": 0,
+        "openContextsAfterClose": 0,
+        "contextLeakMax": 0,
+        "contextTrackingValid": true,
+        "probesPass": false,
+        "probes": {
+          "preLockAttempts": [
+            {
+              "mode": "kernel_step-38frame-41fca03-vs-405bc22",
+              "label": "pre-lock-formal-attempt-2-1",
+              "ts": "2026-12-24T11:53:52.525Z",
+              "elapsedMs": 11713,
+              "frames": 38,
+              "rounds": 35,
+              "warmupRounds": 5,
+              "current": {
+                "runs": 30,
+                "timer9MedUs": 4956.6,
+                "elixir3MedUs": 2271.7,
+                "deckUs": 7484.7,
+                "battleUs": 2293.6,
+                "idle16TotalUs": 9125.2,
+                "aggregate18Us": 18903.5
+              },
+              "baseline": {
+                "timer9MedUs": 4152.7,
+                "elixir3MedUs": 1905.7,
+                "idle16TotalUs": 7620.7,
+                "deckUs": 6220.1,
+                "battleUs": 1883.7,
+                "aggregate18Us": 15733.5
+              },
+              "ratios": {
+                "timer9MedUs": 1.1936,
+                "elixir3MedUs": 1.1921,
+                "idle16TotalUs": 1.1974,
+                "deckUs": 1.2033,
+                "battleUs": 1.2176,
+                "aggregate18Us": 1.2015
+              },
+              "ratioValues": [
+                1.1936,
+                1.1921,
+                1.1974,
+                1.2033,
+                1.2176,
+                1.2015
+              ],
+              "primaryUs": 18903.5,
+              "maxDeviationPct": 21.8,
+              "thresholdPct": 25,
+              "pass": true
+            }
+          ],
+          "preLock": {
+            "mode": "kernel_step-38frame-41fca03-vs-405bc22",
+            "label": "pre-lock-formal-attempt-2-1",
+            "ts": "2026-12-24T11:53:52.525Z",
+            "elapsedMs": 11713,
+            "frames": 38,
+            "rounds": 35,
+            "warmupRounds": 5,
+            "current": {
+              "runs": 30,
+              "timer9MedUs": 4956.6,
+              "elixir3MedUs": 2271.7,
+              "deckUs": 7484.7,
+              "battleUs": 2293.6,
+              "idle16TotalUs": 9125.2,
+              "aggregate18Us": 18903.5
+            },
+            "baseline": {
+              "timer9MedUs": 4152.7,
+              "elixir3MedUs": 1905.7,
+              "idle16TotalUs": 7620.7,
+              "deckUs": 6220.1,
+              "battleUs": 1883.7,
+              "aggregate18Us": 15733.5
+            },
+            "ratios": {
+              "timer9MedUs": 1.1936,
+              "elixir3MedUs": 1.1921,
+              "idle16TotalUs": 1.1974,
+              "deckUs": 1.2033,
+              "battleUs": 1.2176,
+              "aggregate18Us": 1.2015
+            },
+            "ratioValues": [
+              1.1936,
+              1.1921,
+              1.1974,
+              1.2033,
+              1.2176,
+              1.2015
+            ],
+            "primaryUs": 18903.5,
+            "maxDeviationPct": 21.8,
+            "thresholdPct": 25,
+            "pass": true
+          },
+          "preWindow": {
+            "mode": "kernel_step-38frame-41fca03-vs-405bc22",
+            "label": "pre-window-formal-attempt-2",
+            "ts": "2026-12-24T11:54:04.965Z",
+            "elapsedMs": 11278,
+            "frames": 38,
+            "rounds": 35,
+            "warmupRounds": 5,
+            "current": {
+              "runs": 30,
+              "timer9MedUs": 4980.4,
+              "elixir3MedUs": 2280.2,
+              "deckUs": 7420.5,
+              "battleUs": 2333.7,
+              "idle16TotalUs": 9131.4,
+              "aggregate18Us": 18885.6
+            },
+            "baseline": {
+              "timer9MedUs": 4152.7,
+              "elixir3MedUs": 1905.7,
+              "idle16TotalUs": 7620.7,
+              "deckUs": 6220.1,
+              "battleUs": 1883.7,
+              "aggregate18Us": 15733.5
+            },
+            "ratios": {
+              "timer9MedUs": 1.1993,
+              "elixir3MedUs": 1.1965,
+              "idle16TotalUs": 1.1982,
+              "deckUs": 1.193,
+              "battleUs": 1.2389,
+              "aggregate18Us": 1.2003
+            },
+            "ratioValues": [
+              1.1993,
+              1.1965,
+              1.1982,
+              1.193,
+              1.2389,
+              1.2003
+            ],
+            "primaryUs": 18885.6,
+            "maxDeviationPct": 23.9,
+            "thresholdPct": 25,
+            "pass": true
+          },
+          "postWindow": {
+            "mode": "kernel_step-38frame-41fca03-vs-405bc22",
+            "label": "post-window-formal-attempt-2",
+            "ts": "2026-12-24T12:00:56.812Z",
+            "elapsedMs": 15002,
+            "frames": 38,
+            "rounds": 35,
+            "warmupRounds": 5,
+            "current": {
+              "runs": 30,
+              "timer9MedUs": 6075.5,
+              "elixir3MedUs": 2882.2,
+              "deckUs": 9096.5,
+              "battleUs": 2774.8,
+              "idle16TotalUs": 11119.4,
+              "aggregate18Us": 22990.7
+            },
+            "baseline": {
+              "timer9MedUs": 4152.7,
+              "elixir3MedUs": 1905.7,
+              "idle16TotalUs": 7620.7,
+              "deckUs": 6220.1,
+              "battleUs": 1883.7,
+              "aggregate18Us": 15733.5
+            },
+            "ratios": {
+              "timer9MedUs": 1.463,
+              "elixir3MedUs": 1.5124,
+              "idle16TotalUs": 1.4591,
+              "deckUs": 1.4624,
+              "battleUs": 1.4731,
+              "aggregate18Us": 1.4613
+            },
+            "ratioValues": [
+              1.463,
+              1.5124,
+              1.4591,
+              1.4624,
+              1.4731,
+              1.4613
+            ],
+            "primaryUs": 22990.7,
+            "maxDeviationPct": 51.2,
+            "thresholdPct": 25,
+            "pass": false
+          },
+          "outerPreCpu": {
+            "mode": "node-cpu-fixed-loop",
+            "label": "outer-pre-cpu-formal-attempt-2",
+            "ts": "2026-12-24T11:53:46.279Z",
+            "elapsedMs": 444,
+            "iterations": 12000000,
+            "timesMs": [
+              73.085,
+              74.654,
+              75.75,
+              72.454,
+              74.766
+            ],
+            "primaryMs": 74.654,
+            "primaryUs": 74654,
+            "maxDeviationPct": 2.95,
+            "pass": true
+          },
+          "outerPostCpu": {
+            "mode": "node-cpu-fixed-loop",
+            "label": "outer-post-cpu-formal-attempt-2",
+            "ts": "2026-12-24T12:01:11.816Z",
+            "elapsedMs": 586,
+            "iterations": 12000000,
+            "timesMs": [
+              95.348,
+              98.486,
+              95.087,
+              97.566,
+              98.72
+            ],
+            "primaryMs": 97.566,
+            "primaryUs": 97566,
+            "maxDeviationPct": 2.54,
+            "pass": true
+          },
+          "policy": {
+            "drainTimeoutMs": 1200000,
+            "drainIntervalMs": 15000,
+            "drainConfirmRounds": 2,
+            "drainConfirmGapMs": 5000,
+            "postChromeDrainMaxMs": 15000,
+            "preLockProbeMaxAttempts": 3,
+            "preLockProbeMaxDeviationPct": 25,
+            "postProbeRunsFixed": 1,
+            "probeRatioMin": 0.75,
+            "probeRatioMax": 1.25,
+            "driftRatioMin": 0.75,
+            "driftRatioMax": 1.25,
+            "maxLoadPct": 60,
+            "minSampleCounts": {
+              "cold-deck": 8,
+              "cold-battle": 8,
+              "steady-deck": 16,
+              "steady-battle": 16
+            }
+          }
+        },
+        "inLockPostDriftRatio": 1.2174,
+        "outerPostDriftRatio": 1.3069,
+        "postDriftRatio": 1.3069,
+        "allLoadsOk": true,
+        "maxLoadPctObserved": 34.77,
+        "functionalPass": true,
+        "sampleCounts": {
+          "cold-deck": 16,
+          "cold-battle": 16,
+          "steady-deck": 32,
+          "steady-battle": 32
+        },
+        "fatalError": null,
+        "windowValid": false,
+        "windowValidFailedChecks": [
+          "probesPass",
+          "postWindowProbeWithin25Pct",
+          "postDriftWithinThreshold"
+        ],
+        "windowValidChecks": {
+          "drainTimedOutFalse": true,
+          "slotsBeforeLockZero": true,
+          "preSlotsBeforeLockZero": true,
+          "preChromeCountZero": true,
+          "postChromeCountZero": true,
+          "lockCreatedByWrapper": true,
+          "lockHeldThroughout": true,
+          "lockMissingDuringRunCountZero": true,
+          "lockReleased": true,
+          "lockExistsAfterReleaseFalse": true,
+          "postSlotsBeforeReleaseZero": true,
+          "contextsClosedCleanly": true,
+          "foreignChromeMaxZero": true,
+          "foreignAccountingConsistent": true,
+          "scriptExitCodeZero": true,
+          "pageErrorsTotalZero": true,
+          "functionalPass": true,
+          "probesPass": false,
+          "preWindowProbeWithin25Pct": true,
+          "postWindowProbeWithin25Pct": false,
+          "preLockProbeWithinThreshold": true,
+          "postDriftWithinThreshold": false,
+          "allLoadsOk": true,
+          "sampleCountsMeetMinimum": true
+        },
+        "postChromeDrainWaitMs": 1008,
+        "foreignCheckCount": 48,
+        "foreignProcessListFailureCount": 0,
+        "foreignAccountingConsistent": true,
+        "servedIntegrityNote": "内存快照 HTTP 服务 sha 核对见 runner 侧记录；构建 sha 与 served sha 由 server 侧强一致保证。",
+        "runnerEnvironment": {
+          "chromeVersion": "159.0.8154.113",
+          "chromeExecutable": "C:/Program Files/Google/Chrome/Application/chrome.exe",
+          "host": {
+            "platform": "win32",
+            "release": "v24.15.0",
+            "node": "v24.15.0",
+            "arch": "x64",
+            "cpuModel": "AMD Ryzen 7 5800H with Radeon Graphics         ",
+            "cpuCount": 16,
+            "totalMemGB": 20.92
+          },
+          "gpuVendor": "Google Inc. (AMD)",
+          "gpuRenderer": "ANGLE (AMD, AMD Radeon(TM) Graphics (0x00001638) Direct3D11 vs_5_0 ps_5_0, D3D11)"
+        },
+        "gameCommit": "e75e363eb4ff01a8574707dbf6c0f57016a02f76",
+        "baselineIntegrityAfter": {
+          "typoraRoot": "D:\\Projects2027\\lowpoly-game\\typora-wt-audit",
+          "head": "c8b2f0486828f30492b4a9345bcd1f486a4a868e",
+          "expectedCommit": "c8b2f0486828f30492b4a9345bcd1f486a4a868e",
+          "commitMatch": true,
+          "gitStatusClean": true,
+          "gitStatusPorcelain": "",
+          "wasmPath": "D:\\Projects2027\\lowpoly-game\\typora-wt-audit\\layout-kernel\\dist\\layout_kernel.wasm",
+          "wasmBytes": 733959,
+          "expectedWasmBytes": 733959,
+          "wasmBytesMatch": true,
+          "wasmSha256": "28cc01e7387ea27a22fe581b456ca1b26e40621e09df467405ce40ef5841c526",
+          "expectedWasmSha256": "28cc01e7387ea27a22fe581b456ca1b26e40621e09df467405ce40ef5841c526",
+          "wasmSha256Match": true,
+          "ok": true
+        },
+        "lockReleaseInfo": {
+          "ok": true,
+          "lockReleased": true,
+          "releasedTo": "D:\\Projects2027\\lowpoly-game\\.team\\chrome.lock.released-1798113671815",
+          "releasedFileName": "chrome.lock.released-1798113671815",
+          "lockExistsAfterRelease": false
+        }
+      },
+      "buildVerification": {
+        "command": [
+          "C:\\nvm4w\\nodejs\\node.exe",
+          "D:\\Projects2027\\lowpoly-game\\typora-wt-audit\\tools\\build-game.mjs",
+          "clash-royale",
+          "--src",
+          "D:\\Projects2027\\lowpoly-game\\games\\clash-royale\\site",
+          "--out",
+          "D:\\Projects2027\\lowpoly-game\\.tower\\worktrees\\wt-34\\audit\\out\\baseline-runs\\attempt-2-formal\\build\\clash-royale",
+          "--viewport",
+          "390x844",
+          "--wasm",
+          "./layout_kernel.wasm"
+        ],
+        "cwd": "D:\\Projects2027\\lowpoly-game\\typora-wt-audit",
+        "outDir": "D:\\Projects2027\\lowpoly-game\\.tower\\worktrees\\wt-34\\audit\\out\\baseline-runs\\attempt-2-formal\\build\\clash-royale",
+        "srcDir": "D:\\Projects2027\\lowpoly-game\\games\\clash-royale\\site",
+        "viewport": "390x844",
+        "startedAtIso": "2026-12-24T11:53:45.220Z",
+        "endedAtIso": "2026-12-24T11:53:45.878Z",
+        "startedAtMs": 1798113225220,
+        "endedAtMs": 1798113225878,
+        "durationMs": 658,
+        "exitCode": 0,
+        "stdout": "[typora-build] clash-royale → D:\\Projects2027\\lowpoly-game\\.tower\\worktrees\\wt-34\\audit\\out\\baseline-runs\\attempt-2-formal\\build\\clash-royale\n  compat : ../../../../../../../../../typora-wt-audit/compat/src\n  runtime: ../../src\n  wasm   : ./layout_kernel.wasm",
+        "stderrTail": "",
+        "files": {
+          "runtime": {
+            "rel": "typora-runtime.js",
+            "bytes": 1342761,
+            "mtimeMs": 1798113225832.2046,
+            "mtimeIso": "2026-12-24T11:53:45.832Z",
+            "sha256": "d34f54b85f78c8db3d4b7f46d808795da670eb33be154cc4f0caa3cf1feccd22"
+          },
+          "compat": {
+            "rel": "typora-compat.js",
+            "bytes": 488363,
+            "mtimeMs": 1798113225857.506,
+            "mtimeIso": "2026-12-24T11:53:45.857Z",
+            "sha256": "20229a6f2916ccdac019d2575779dfabd0091d5a588c37b75a10ab50141ae9f0"
+          },
+          "boot": {
+            "rel": "typora-boot.js",
+            "bytes": 359,
+            "mtimeMs": 1798113225859.02,
+            "mtimeIso": "2026-12-24T11:53:45.859Z",
+            "sha256": "e6eb2223a769c3364e8435e463354054cefcc102ae168d3bcd18bdfe4f8826b1"
+          },
+          "html": {
+            "rel": "index.html",
+            "bytes": 647,
+            "mtimeMs": 1798113225860.0305,
+            "mtimeIso": "2026-12-24T11:53:45.860Z",
+            "sha256": "83357bb8e5d9c0193f354a83581eb0d5f56e08870054821b016c5ac9b68f17ad"
+          },
+          "compiled": {
+            "rel": "compiled.json",
+            "bytes": 546571,
+            "mtimeMs": 1798113225636.1694,
+            "mtimeIso": "2026-12-24T11:53:45.636Z",
+            "sha256": "b7a25421c89dc3390a538ea771cedf79542fc5a41a23a39c1829d0cdb89a31eb"
+          },
+          "gameBundle": {
+            "rel": "game.iife.js",
+            "bytes": 1281769,
+            "mtimeMs": 1798113225628.6296,
+            "mtimeIso": "2026-12-24T11:53:45.628Z",
+            "sha256": "3c908257afad3c3ed4d7f6a6c32cad43e90fc161b9016975e42c628500561b35"
+          },
+          "copiedWasm": {
+            "rel": "layout_kernel.wasm",
+            "bytes": 733959,
+            "mtimeMs": 1798097297382.346,
+            "mtimeIso": "2026-12-24T07:28:17.382Z",
+            "sha256": "28cc01e7387ea27a22fe581b456ca1b26e40621e09df467405ce40ef5841c526"
+          }
+        },
+        "baselineWasm": {
+          "path": "D:\\Projects2027\\lowpoly-game\\typora-wt-audit\\layout-kernel\\dist\\layout_kernel.wasm",
+          "bytes": 733959,
+          "sha256": "28cc01e7387ea27a22fe581b456ca1b26e40621e09df467405ce40ef5841c526"
+        },
+        "wasmShaMatchesBaselineSource": "28cc01e7387ea27a22fe581b456ca1b26e40621e09df467405ce40ef5841c526",
+        "copiedWasmMatchesBaselineWasm": true,
+        "wasmUrlInBoot": "./layout_kernel.wasm",
+        "wasmUrlSelfContained": true,
+        "wasmLoadedOverHttpPath": "layout_kernel.wasm",
+        "bootUsesBundle": true,
+        "runtimeMarkers": {
+          "u_uvClamp": true,
+          "__typoraEnableScrollLayerOffsetCache": true,
+          "__typoraLayoutTrace": true
+        },
+        "compatMarkers": {
+          "__typoraDisableDispatchFastPath": true,
+          "__typoraDisableRefreshHoverFastPath": true,
+          "mutationEpoch": true
+        },
+        "markerPass": true,
+        "freshMtimePass": true,
+        "sha256VerificationPass": true
+      },
+      "referenceFourBlocks": {
+        "caveat": "非正式达标窗参考值，不作为 M0b 硬门通过证据（所属正式窗 windowValid=false）",
+        "loadCeilingPct": 60,
+        "allFunctionalSamplesCount": 96,
+        "loadPassingSamplesCount": 96,
+        "blocks": {
+          "cold-deck": {
+            "n": 16,
+            "frameMs": {
+              "n": 16,
+              "median": 76.85,
+              "p50": 76.85,
+              "p95": 108.275,
+              "min": 66.5,
+              "max": 140.3,
+              "mean": 80.944
+            },
+            "layoutMs": {
+              "n": 16,
+              "median": 1.7,
+              "p50": 1.7,
+              "p95": 2.975,
+              "min": 1.4,
+              "max": 3.2,
+              "mean": 1.937
+            },
+            "collectMs": {
+              "n": 16,
+              "median": 42.4,
+              "p50": 42.4,
+              "p95": 55.15,
+              "min": 36.5,
+              "max": 78.1,
+              "mean": 44.287
+            },
+            "paintMs": {
+              "n": 16,
+              "median": 74.6,
+              "p50": 74.6,
+              "p95": 105.95,
+              "min": 64.5,
+              "max": 136.4,
+              "mean": 78.469
+            },
+            "drawMs": {
+              "n": 16,
+              "median": 31.95,
+              "p50": 31.95,
+              "p95": 50.7,
+              "min": 26.2,
+              "max": 58.2,
+              "mean": 34.081
+            },
+            "syncMs": {
+              "n": 16,
+              "median": 13.45,
+              "p50": 13.45,
+              "p95": 18.5,
+              "min": 11.7,
+              "max": 23,
+              "mean": 14.263
+            },
+            "pointerUpSyncMs": {
+              "n": 16,
+              "median": 169.25,
+              "p50": 169.25,
+              "p95": 200.375,
+              "min": 154.1,
+              "max": 216.2,
+              "mean": 174.413
+            },
+            "rowT": {
+              "n": 16,
+              "median": 255,
+              "p50": 255,
+              "p95": 307.525,
+              "min": 235.3,
+              "max": 369.7,
+              "mean": 261.863
+            },
+            "wallToSettled": {
+              "n": 16,
+              "median": 360.3,
+              "p50": 360.3,
+              "p95": 408.9,
+              "min": 327.3,
+              "max": 490.5,
+              "mean": 363.306
+            },
+            "D": {
+              "n": 16,
+              "median": 32.05,
+              "p50": 32.05,
+              "p95": 50.8,
+              "min": 26.4,
+              "max": 58.3,
+              "mean": 34.181
+            },
+            "remainderMs": {
+              "n": 16,
+              "median": 0.5,
+              "p50": 0.5,
+              "p95": 0.725,
+              "min": 0.4,
+              "max": 0.8,
+              "mean": 0.538
+            },
+            "backdropNMedian": 2,
+            "backdropMsMedian": 0.2
+          },
+          "cold-battle": {
+            "n": 16,
+            "frameMs": {
+              "n": 16,
+              "median": 54.5,
+              "p50": 54.5,
+              "p95": 78.65,
+              "min": 48.9,
+              "max": 110.6,
+              "mean": 59.844
+            },
+            "layoutMs": {
+              "n": 16,
+              "median": 21.15,
+              "p50": 21.15,
+              "p95": 30.85,
+              "min": 18.6,
+              "max": 39.4,
+              "mean": 22.738
+            },
+            "collectMs": {
+              "n": 16,
+              "median": 16.9,
+              "p50": 16.9,
+              "p95": 27.8,
+              "min": 15.4,
+              "max": 38.9,
+              "mean": 18.844
+            },
+            "paintMs": {
+              "n": 16,
+              "median": 33.3,
+              "p50": 33.3,
+              "p95": 49.45,
+              "min": 30.1,
+              "max": 70.9,
+              "mean": 36.863
+            },
+            "drawMs": {
+              "n": 16,
+              "median": 16.6,
+              "p50": 16.6,
+              "p95": 25.525,
+              "min": 14.4,
+              "max": 31.9,
+              "mean": 17.938
+            },
+            "syncMs": {
+              "n": 16,
+              "median": 11.45,
+              "p50": 11.45,
+              "p95": 16.075,
+              "min": 10,
+              "max": 20.8,
+              "mean": 12.175
+            },
+            "pointerUpSyncMs": {
+              "n": 16,
+              "median": 99.45,
+              "p50": 99.45,
+              "p95": 134.6,
+              "min": 87.3,
+              "max": 203,
+              "mean": 105.125
+            },
+            "rowT": {
+              "n": 16,
+              "median": 170.8,
+              "p50": 170.8,
+              "p95": 232.975,
+              "min": 152.9,
+              "max": 344.5,
+              "mean": 181.662
+            },
+            "wallToSettled": {
+              "n": 16,
+              "median": 248.05,
+              "p50": 248.05,
+              "p95": 326.45,
+              "min": 233.2,
+              "max": 465.5,
+              "mean": 263.6
+            },
+            "D": {
+              "n": 16,
+              "median": 16.7,
+              "p50": 16.7,
+              "p95": 25.625,
+              "min": 14.5,
+              "max": 32,
+              "mean": 18.019
+            },
+            "remainderMs": {
+              "n": 16,
+              "median": 0.2,
+              "p50": 0.2,
+              "p95": 0.3,
+              "min": 0.2,
+              "max": 0.3,
+              "mean": 0.244
+            },
+            "backdropNMedian": 2,
+            "backdropMsMedian": 0.15
+          },
+          "steady-deck": {
+            "n": 32,
+            "frameMs": {
+              "n": 32,
+              "median": 29.65,
+              "p50": 29.65,
+              "p95": 36.645,
+              "min": 24.3,
+              "max": 38.2,
+              "mean": 29.913
+            },
+            "layoutMs": {
+              "n": 32,
+              "median": 1.3,
+              "p50": 1.3,
+              "p95": 2.1,
+              "min": 0.9,
+              "max": 2.3,
+              "mean": 1.403
+            },
+            "collectMs": {
+              "n": 32,
+              "median": 15.9,
+              "p50": 15.9,
+              "p95": 18.89,
+              "min": 13.2,
+              "max": 20.2,
+              "mean": 16.2
+            },
+            "paintMs": {
+              "n": 32,
+              "median": 28,
+              "p50": 28,
+              "p95": 34.18,
+              "min": 22.9,
+              "max": 35.7,
+              "mean": 28.144
+            },
+            "drawMs": {
+              "n": 32,
+              "median": 11.1,
+              "p50": 11.1,
+              "p95": 15.895,
+              "min": 8.8,
+              "max": 17.4,
+              "mean": 11.881
+            },
+            "syncMs": {
+              "n": 32,
+              "median": 9.3,
+              "p50": 9.3,
+              "p95": 12.725,
+              "min": 6.5,
+              "max": 26.3,
+              "mean": 9.753
+            },
+            "pointerUpSyncMs": {
+              "n": 32,
+              "median": 92.7,
+              "p50": 92.7,
+              "p95": 112.89,
+              "min": 82,
+              "max": 131.4,
+              "mean": 95.066
+            },
+            "rowT": {
+              "n": 32,
+              "median": 130.4,
+              "p50": 130.4,
+              "p95": 155.91,
+              "min": 115.3,
+              "max": 175.1,
+              "mean": 133.116
+            },
+            "wallToSettled": {
+              "n": 32,
+              "median": 233.5,
+              "p50": 233.5,
+              "p95": 272.93,
+              "min": 188.6,
+              "max": 305.5,
+              "mean": 232.975
+            },
+            "D": {
+              "n": 32,
+              "median": 11.2,
+              "p50": 11.2,
+              "p95": 15.95,
+              "min": 8.9,
+              "max": 17.4,
+              "mean": 11.944
+            },
+            "remainderMs": {
+              "n": 32,
+              "median": 0.4,
+              "p50": 0.4,
+              "p95": 0.5,
+              "min": 0.2,
+              "max": 0.7,
+              "mean": 0.366
+            },
+            "backdropNMedian": 2,
+            "backdropMsMedian": 0.2
+          },
+          "steady-battle": {
+            "n": 32,
+            "frameMs": {
+              "n": 32,
+              "median": 31.25,
+              "p50": 31.25,
+              "p95": 37.83,
+              "min": 28.4,
+              "max": 44.9,
+              "mean": 31.869
+            },
+            "layoutMs": {
+              "n": 32,
+              "median": 18.15,
+              "p50": 18.15,
+              "p95": 22.375,
+              "min": 16.8,
+              "max": 24.6,
+              "mean": 18.566
+            },
+            "collectMs": {
+              "n": 32,
+              "median": 5.55,
+              "p50": 5.55,
+              "p95": 6.645,
+              "min": 4.9,
+              "max": 9.6,
+              "mean": 5.747
+            },
+            "paintMs": {
+              "n": 32,
+              "median": 12.55,
+              "p50": 12.55,
+              "p95": 15.345,
+              "min": 11.5,
+              "max": 20.1,
+              "mean": 13.159
+            },
+            "drawMs": {
+              "n": 32,
+              "median": 7.05,
+              "p50": 7.05,
+              "p95": 9.615,
+              "min": 6.1,
+              "max": 10.4,
+              "mean": 7.353
+            },
+            "syncMs": {
+              "n": 32,
+              "median": 7.3,
+              "p50": 7.3,
+              "p95": 11.19,
+              "min": 5.6,
+              "max": 12.8,
+              "mean": 7.722
+            },
+            "pointerUpSyncMs": {
+              "n": 32,
+              "median": 59.45,
+              "p50": 59.45,
+              "p95": 71.995,
+              "min": 52.5,
+              "max": 93.4,
+              "mean": 60.638
+            },
+            "rowT": {
+              "n": 32,
+              "median": 101.85,
+              "p50": 101.85,
+              "p95": 125.38,
+              "min": 92.8,
+              "max": 158,
+              "mean": 105.184
+            },
+            "wallToSettled": {
+              "n": 32,
+              "median": 176.2,
+              "p50": 176.2,
+              "p95": 209.12,
+              "min": 168.2,
+              "max": 229.8,
+              "mean": 183.569
+            },
+            "D": {
+              "n": 32,
+              "median": 7.15,
+              "p50": 7.15,
+              "p95": 9.76,
+              "min": 6.1,
+              "max": 10.5,
+              "mean": 7.413
+            },
+            "remainderMs": {
+              "n": 32,
+              "median": 0.1,
+              "p50": 0.1,
+              "p95": 0.2,
+              "min": 0.1,
+              "max": 0.2,
+              "mean": 0.144
+            },
+            "backdropNMedian": 2,
+            "backdropMsMedian": 0.2
+          }
+        },
+        "loadPassingBlocks": {
+          "cold-deck": {
+            "n": 16,
+            "frameMs": {
+              "n": 16,
+              "median": 76.85,
+              "p50": 76.85,
+              "p95": 108.275,
+              "min": 66.5,
+              "max": 140.3,
+              "mean": 80.944
+            },
+            "layoutMs": {
+              "n": 16,
+              "median": 1.7,
+              "p50": 1.7,
+              "p95": 2.975,
+              "min": 1.4,
+              "max": 3.2,
+              "mean": 1.937
+            },
+            "collectMs": {
+              "n": 16,
+              "median": 42.4,
+              "p50": 42.4,
+              "p95": 55.15,
+              "min": 36.5,
+              "max": 78.1,
+              "mean": 44.287
+            },
+            "paintMs": {
+              "n": 16,
+              "median": 74.6,
+              "p50": 74.6,
+              "p95": 105.95,
+              "min": 64.5,
+              "max": 136.4,
+              "mean": 78.469
+            },
+            "drawMs": {
+              "n": 16,
+              "median": 31.95,
+              "p50": 31.95,
+              "p95": 50.7,
+              "min": 26.2,
+              "max": 58.2,
+              "mean": 34.081
+            },
+            "syncMs": {
+              "n": 16,
+              "median": 13.45,
+              "p50": 13.45,
+              "p95": 18.5,
+              "min": 11.7,
+              "max": 23,
+              "mean": 14.263
+            },
+            "pointerUpSyncMs": {
+              "n": 16,
+              "median": 169.25,
+              "p50": 169.25,
+              "p95": 200.375,
+              "min": 154.1,
+              "max": 216.2,
+              "mean": 174.413
+            },
+            "rowT": {
+              "n": 16,
+              "median": 255,
+              "p50": 255,
+              "p95": 307.525,
+              "min": 235.3,
+              "max": 369.7,
+              "mean": 261.863
+            },
+            "wallToSettled": {
+              "n": 16,
+              "median": 360.3,
+              "p50": 360.3,
+              "p95": 408.9,
+              "min": 327.3,
+              "max": 490.5,
+              "mean": 363.306
+            },
+            "D": {
+              "n": 16,
+              "median": 32.05,
+              "p50": 32.05,
+              "p95": 50.8,
+              "min": 26.4,
+              "max": 58.3,
+              "mean": 34.181
+            },
+            "remainderMs": {
+              "n": 16,
+              "median": 0.5,
+              "p50": 0.5,
+              "p95": 0.725,
+              "min": 0.4,
+              "max": 0.8,
+              "mean": 0.538
+            },
+            "backdropNMedian": 2,
+            "backdropMsMedian": 0.2
+          },
+          "cold-battle": {
+            "n": 16,
+            "frameMs": {
+              "n": 16,
+              "median": 54.5,
+              "p50": 54.5,
+              "p95": 78.65,
+              "min": 48.9,
+              "max": 110.6,
+              "mean": 59.844
+            },
+            "layoutMs": {
+              "n": 16,
+              "median": 21.15,
+              "p50": 21.15,
+              "p95": 30.85,
+              "min": 18.6,
+              "max": 39.4,
+              "mean": 22.738
+            },
+            "collectMs": {
+              "n": 16,
+              "median": 16.9,
+              "p50": 16.9,
+              "p95": 27.8,
+              "min": 15.4,
+              "max": 38.9,
+              "mean": 18.844
+            },
+            "paintMs": {
+              "n": 16,
+              "median": 33.3,
+              "p50": 33.3,
+              "p95": 49.45,
+              "min": 30.1,
+              "max": 70.9,
+              "mean": 36.863
+            },
+            "drawMs": {
+              "n": 16,
+              "median": 16.6,
+              "p50": 16.6,
+              "p95": 25.525,
+              "min": 14.4,
+              "max": 31.9,
+              "mean": 17.938
+            },
+            "syncMs": {
+              "n": 16,
+              "median": 11.45,
+              "p50": 11.45,
+              "p95": 16.075,
+              "min": 10,
+              "max": 20.8,
+              "mean": 12.175
+            },
+            "pointerUpSyncMs": {
+              "n": 16,
+              "median": 99.45,
+              "p50": 99.45,
+              "p95": 134.6,
+              "min": 87.3,
+              "max": 203,
+              "mean": 105.125
+            },
+            "rowT": {
+              "n": 16,
+              "median": 170.8,
+              "p50": 170.8,
+              "p95": 232.975,
+              "min": 152.9,
+              "max": 344.5,
+              "mean": 181.662
+            },
+            "wallToSettled": {
+              "n": 16,
+              "median": 248.05,
+              "p50": 248.05,
+              "p95": 326.45,
+              "min": 233.2,
+              "max": 465.5,
+              "mean": 263.6
+            },
+            "D": {
+              "n": 16,
+              "median": 16.7,
+              "p50": 16.7,
+              "p95": 25.625,
+              "min": 14.5,
+              "max": 32,
+              "mean": 18.019
+            },
+            "remainderMs": {
+              "n": 16,
+              "median": 0.2,
+              "p50": 0.2,
+              "p95": 0.3,
+              "min": 0.2,
+              "max": 0.3,
+              "mean": 0.244
+            },
+            "backdropNMedian": 2,
+            "backdropMsMedian": 0.15
+          },
+          "steady-deck": {
+            "n": 32,
+            "frameMs": {
+              "n": 32,
+              "median": 29.65,
+              "p50": 29.65,
+              "p95": 36.645,
+              "min": 24.3,
+              "max": 38.2,
+              "mean": 29.913
+            },
+            "layoutMs": {
+              "n": 32,
+              "median": 1.3,
+              "p50": 1.3,
+              "p95": 2.1,
+              "min": 0.9,
+              "max": 2.3,
+              "mean": 1.403
+            },
+            "collectMs": {
+              "n": 32,
+              "median": 15.9,
+              "p50": 15.9,
+              "p95": 18.89,
+              "min": 13.2,
+              "max": 20.2,
+              "mean": 16.2
+            },
+            "paintMs": {
+              "n": 32,
+              "median": 28,
+              "p50": 28,
+              "p95": 34.18,
+              "min": 22.9,
+              "max": 35.7,
+              "mean": 28.144
+            },
+            "drawMs": {
+              "n": 32,
+              "median": 11.1,
+              "p50": 11.1,
+              "p95": 15.895,
+              "min": 8.8,
+              "max": 17.4,
+              "mean": 11.881
+            },
+            "syncMs": {
+              "n": 32,
+              "median": 9.3,
+              "p50": 9.3,
+              "p95": 12.725,
+              "min": 6.5,
+              "max": 26.3,
+              "mean": 9.753
+            },
+            "pointerUpSyncMs": {
+              "n": 32,
+              "median": 92.7,
+              "p50": 92.7,
+              "p95": 112.89,
+              "min": 82,
+              "max": 131.4,
+              "mean": 95.066
+            },
+            "rowT": {
+              "n": 32,
+              "median": 130.4,
+              "p50": 130.4,
+              "p95": 155.91,
+              "min": 115.3,
+              "max": 175.1,
+              "mean": 133.116
+            },
+            "wallToSettled": {
+              "n": 32,
+              "median": 233.5,
+              "p50": 233.5,
+              "p95": 272.93,
+              "min": 188.6,
+              "max": 305.5,
+              "mean": 232.975
+            },
+            "D": {
+              "n": 32,
+              "median": 11.2,
+              "p50": 11.2,
+              "p95": 15.95,
+              "min": 8.9,
+              "max": 17.4,
+              "mean": 11.944
+            },
+            "remainderMs": {
+              "n": 32,
+              "median": 0.4,
+              "p50": 0.4,
+              "p95": 0.5,
+              "min": 0.2,
+              "max": 0.7,
+              "mean": 0.366
+            },
+            "backdropNMedian": 2,
+            "backdropMsMedian": 0.2
+          },
+          "steady-battle": {
+            "n": 32,
+            "frameMs": {
+              "n": 32,
+              "median": 31.25,
+              "p50": 31.25,
+              "p95": 37.83,
+              "min": 28.4,
+              "max": 44.9,
+              "mean": 31.869
+            },
+            "layoutMs": {
+              "n": 32,
+              "median": 18.15,
+              "p50": 18.15,
+              "p95": 22.375,
+              "min": 16.8,
+              "max": 24.6,
+              "mean": 18.566
+            },
+            "collectMs": {
+              "n": 32,
+              "median": 5.55,
+              "p50": 5.55,
+              "p95": 6.645,
+              "min": 4.9,
+              "max": 9.6,
+              "mean": 5.747
+            },
+            "paintMs": {
+              "n": 32,
+              "median": 12.55,
+              "p50": 12.55,
+              "p95": 15.345,
+              "min": 11.5,
+              "max": 20.1,
+              "mean": 13.159
+            },
+            "drawMs": {
+              "n": 32,
+              "median": 7.05,
+              "p50": 7.05,
+              "p95": 9.615,
+              "min": 6.1,
+              "max": 10.4,
+              "mean": 7.353
+            },
+            "syncMs": {
+              "n": 32,
+              "median": 7.3,
+              "p50": 7.3,
+              "p95": 11.19,
+              "min": 5.6,
+              "max": 12.8,
+              "mean": 7.722
+            },
+            "pointerUpSyncMs": {
+              "n": 32,
+              "median": 59.45,
+              "p50": 59.45,
+              "p95": 71.995,
+              "min": 52.5,
+              "max": 93.4,
+              "mean": 60.638
+            },
+            "rowT": {
+              "n": 32,
+              "median": 101.85,
+              "p50": 101.85,
+              "p95": 125.38,
+              "min": 92.8,
+              "max": 158,
+              "mean": 105.184
+            },
+            "wallToSettled": {
+              "n": 32,
+              "median": 176.2,
+              "p50": 176.2,
+              "p95": 209.12,
+              "min": 168.2,
+              "max": 229.8,
+              "mean": 183.569
+            },
+            "D": {
+              "n": 32,
+              "median": 7.15,
+              "p50": 7.15,
+              "p95": 9.76,
+              "min": 6.1,
+              "max": 10.5,
+              "mean": 7.413
+            },
+            "remainderMs": {
+              "n": 32,
+              "median": 0.1,
+              "p50": 0.1,
+              "p95": 0.2,
+              "min": 0.1,
+              "max": 0.2,
+              "mean": 0.144
+            },
+            "backdropNMedian": 2,
+            "backdropMsMedian": 0.2
+          }
+        }
+      },
+      "traceDiagnosticSummary": {
+        "schemaVersion": 1,
+        "mode": "trace",
+        "label": "trace-diagnostic-instrumented",
+        "generatedAt": "2026-12-24T12:00:55.386Z",
+        "totalRecordsInput": 8,
+        "keptSamples": 8,
+        "excludedCount": 0,
+        "excludedSamples": [],
+        "sampleCounts": {
+          "cold-deck": 2,
+          "cold-battle": 2,
+          "steady-deck": 2,
+          "steady-battle": 2
+        },
+        "validityRules": {
+          "excludeIf": [
+            "record.excluded === true（事先声明的协议外标记）",
+            "assertOk !== true（目标屏未通过业务可见性断言）",
+            "targetVisibleEnd !== true（采样结束时目标屏不可见）",
+            "peak.frameMs 非有限数值（未捕获到任何有效绘制帧）",
+            "loadPct 为有限数值且 >= maxLoadPct（60%）"
+          ],
+          "neverExcludeBy": "绝不按 frameMs 快慢或结果好坏剔除样本；不做事后挑绿重采样。",
+          "warmupDiscards": "非正式预备样本（如点击定位预热页）在采集前单独标记为 role=warmup，绝不混入正式 records。"
+        },
+        "blocks": {
+          "cold-deck": {
+            "block": "cold-deck",
+            "mode": "trace",
+            "sampleCount": 2,
+            "n": 2,
+            "frameMs": {
+              "n": 2,
+              "median": 79.25,
+              "p50": 79.25,
+              "p95": 86.135,
+              "min": 71.6,
+              "max": 86.9,
+              "mean": 79.25
+            },
+            "layoutMs": {
+              "n": 2,
+              "median": 1.75,
+              "p50": 1.75,
+              "p95": 1.885,
+              "min": 1.6,
+              "max": 1.9,
+              "mean": 1.75
+            },
+            "paintMs": {
+              "n": 2,
+              "median": 76.95,
+              "p50": 76.95,
+              "p95": 83.655,
+              "min": 69.5,
+              "max": 84.4,
+              "mean": 76.95
+            },
+            "collectMs": {
+              "n": 2,
+              "median": 43.35,
+              "p50": 43.35,
+              "p95": 46.995,
+              "min": 39.3,
+              "max": 47.4,
+              "mean": 43.35
+            },
+            "drawMs": {
+              "n": 2,
+              "median": 33.55,
+              "p50": 33.55,
+              "p95": 36.655,
+              "min": 30.1,
+              "max": 37,
+              "mean": 33.55
+            },
+            "gpuMs": {
+              "n": 2,
+              "median": 6.21,
+              "p50": 6.21,
+              "p95": 6.615,
+              "min": 5.76,
+              "max": 6.66,
+              "mean": 6.21
+            },
+            "backdropMs": {
+              "n": 2,
+              "median": 0.2,
+              "p50": 0.2,
+              "p95": 0.29,
+              "min": 0.1,
+              "max": 0.3,
+              "mean": 0.2
+            },
+            "backdropN": {
+              "n": 2,
+              "median": 2,
+              "p50": 2,
+              "p95": 2,
+              "min": 2,
+              "max": 2,
+              "mean": 2
+            },
+            "syncMs": {
+              "n": 2,
+              "median": 14.65,
+              "p50": 14.65,
+              "p95": 15.685,
+              "min": 13.5,
+              "max": 15.8,
+              "mean": 14.65
+            },
+            "rowT": {
+              "n": 2,
+              "median": 272.65,
+              "p50": 272.65,
+              "p95": 289.615,
+              "min": 253.8,
+              "max": 291.5,
+              "mean": 272.65
+            },
+            "wallToSettled": {
+              "n": 2,
+              "median": 372.25,
+              "p50": 372.25,
+              "p95": 381.475,
+              "min": 362,
+              "max": 382.5,
+              "mean": 372.25,
+              "requestedN": 2
+            },
+            "gapMsPerSample": {
+              "n": 2,
+              "median": 178.75,
+              "p50": 178.75,
+              "p95": 187.795,
+              "min": 168.7,
+              "max": 188.8,
+              "mean": 178.75
+            },
+            "gapMsFromMedians": 178.75,
+            "exclusive": {
+              "Lp": {
+                "n": 2,
+                "median": -16.9,
+                "p50": -16.9,
+                "p95": -15.64,
+                "min": -18.3,
+                "max": -15.5,
+                "mean": -16.9
+              },
+              "K": {
+                "n": 2,
+                "median": 18.65,
+                "p50": 18.65,
+                "p95": 20.045,
+                "min": 17.1,
+                "max": 20.2,
+                "mean": 18.65
+              },
+              "C": {
+                "n": 2,
+                "median": 43.35,
+                "p50": 43.35,
+                "p95": 46.995,
+                "min": 39.3,
+                "max": 47.4,
+                "mean": 43.35
+              },
+              "D": {
+                "n": 2,
+                "median": 33.6,
+                "p50": 33.6,
+                "p95": 36.66,
+                "min": 30.2,
+                "max": 37,
+                "mean": 33.6
+              },
+              "remainderMs": {
+                "n": 2,
+                "median": 0.55,
+                "p50": 0.55,
+                "p95": 0.595,
+                "min": 0.5,
+                "max": 0.6,
+                "mean": 0.55
+              },
+              "wasmMsSubsetOfK": {
+                "n": 2,
+                "median": 7.45,
+                "p50": 7.45,
+                "p95": 7.495,
+                "min": 7.4,
+                "max": 7.5,
+                "mean": 7.45
+              },
+              "prepMsSubsetOfLpApprox": {
+                "n": 2,
+                "median": 69.6,
+                "p50": 69.6,
+                "p95": 73.74,
+                "min": 65,
+                "max": 74.2,
+                "mean": 69.6
+              }
+            },
+            "longFrames": {
+              "over16_7": 2,
+              "over25": 2,
+              "over40": 2
+            },
+            "syncOver16_7": 0,
+            "sampleIds": [
+              "trace-cold-deck-my1ifpli-b4fy4",
+              "trace-cold-deck-my1ifw8f-vconc"
+            ],
+            "perSampleMaxAbsIdentityResidual": 0
+          },
+          "cold-battle": {
+            "block": "cold-battle",
+            "mode": "trace",
+            "sampleCount": 2,
+            "n": 2,
+            "frameMs": {
+              "n": 2,
+              "median": 59.2,
+              "p50": 59.2,
+              "p95": 60.91,
+              "min": 57.3,
+              "max": 61.1,
+              "mean": 59.2
+            },
+            "layoutMs": {
+              "n": 2,
+              "median": 22.9,
+              "p50": 22.9,
+              "p95": 23.26,
+              "min": 22.5,
+              "max": 23.3,
+              "mean": 22.9
+            },
+            "paintMs": {
+              "n": 2,
+              "median": 36.05,
+              "p50": 36.05,
+              "p95": 37.445,
+              "min": 34.5,
+              "max": 37.6,
+              "mean": 36.05
+            },
+            "collectMs": {
+              "n": 2,
+              "median": 18.1,
+              "p50": 18.1,
+              "p95": 18.73,
+              "min": 17.4,
+              "max": 18.8,
+              "mean": 18.1
+            },
+            "drawMs": {
+              "n": 2,
+              "median": 17.9,
+              "p50": 17.9,
+              "p95": 18.71,
+              "min": 17,
+              "max": 18.8,
+              "mean": 17.9
+            },
+            "gpuMs": {
+              "n": 2,
+              "median": 2.675,
+              "p50": 2.675,
+              "p95": 2.887,
+              "min": 2.44,
+              "max": 2.91,
+              "mean": 2.675
+            },
+            "backdropMs": {
+              "n": 2,
+              "median": 0.05,
+              "p50": 0.05,
+              "p95": 0.095,
+              "min": 0,
+              "max": 0.1,
+              "mean": 0.05
+            },
+            "backdropN": {
+              "n": 2,
+              "median": 2,
+              "p50": 2,
+              "p95": 2,
+              "min": 2,
+              "max": 2,
+              "mean": 2
+            },
+            "syncMs": {
+              "n": 2,
+              "median": 12.4,
+              "p50": 12.4,
+              "p95": 12.58,
+              "min": 12.2,
+              "max": 12.6,
+              "mean": 12.4
+            },
+            "rowT": {
+              "n": 2,
+              "median": 178.2,
+              "p50": 178.2,
+              "p95": 181.8,
+              "min": 174.2,
+              "max": 182.2,
+              "mean": 178.2
+            },
+            "wallToSettled": {
+              "n": 2,
+              "median": 256.95,
+              "p50": 256.95,
+              "p95": 258.525,
+              "min": 255.2,
+              "max": 258.7,
+              "mean": 256.95,
+              "requestedN": 2
+            },
+            "gapMsPerSample": {
+              "n": 2,
+              "median": 106.6,
+              "p50": 106.6,
+              "p95": 108.31,
+              "min": 104.7,
+              "max": 108.5,
+              "mean": 106.6
+            },
+            "gapMsFromMedians": 106.6,
+            "exclusive": {
+              "Lp": {
+                "n": 2,
+                "median": -21.7,
+                "p50": -21.7,
+                "p95": -19.9,
+                "min": -23.7,
+                "max": -19.7,
+                "mean": -21.7
+              },
+              "K": {
+                "n": 2,
+                "median": 44.6,
+                "p50": 44.6,
+                "p95": 46.76,
+                "min": 42.2,
+                "max": 47,
+                "mean": 44.6
+              },
+              "C": {
+                "n": 2,
+                "median": 18.1,
+                "p50": 18.1,
+                "p95": 18.73,
+                "min": 17.4,
+                "max": 18.8,
+                "mean": 18.1
+              },
+              "D": {
+                "n": 2,
+                "median": 17.95,
+                "p50": 17.95,
+                "p95": 18.715,
+                "min": 17.1,
+                "max": 18.8,
+                "mean": 17.95
+              },
+              "remainderMs": {
+                "n": 2,
+                "median": 0.25,
+                "p50": 0.25,
+                "p95": 0.295,
+                "min": 0.2,
+                "max": 0.3,
+                "mean": 0.25
+              },
+              "wasmMsSubsetOfK": {
+                "n": 2,
+                "median": 13,
+                "p50": 13,
+                "p95": 13.09,
+                "min": 12.9,
+                "max": 13.1,
+                "mean": 13
+              },
+              "prepMsSubsetOfLpApprox": {
+                "n": 2,
+                "median": 36.8,
+                "p50": 36.8,
+                "p95": 37.43,
+                "min": 36.1,
+                "max": 37.5,
+                "mean": 36.8
+              }
+            },
+            "longFrames": {
+              "over16_7": 2,
+              "over25": 2,
+              "over40": 2
+            },
+            "syncOver16_7": 0,
+            "sampleIds": [
+              "trace-cold-battle-my1ifql8-o2qqu",
+              "trace-cold-battle-my1ifx80-68bxh"
+            ],
+            "perSampleMaxAbsIdentityResidual": 0
+          },
+          "steady-deck": {
+            "block": "steady-deck",
+            "mode": "trace",
+            "sampleCount": 2,
+            "n": 2,
+            "frameMs": {
+              "n": 2,
+              "median": 30.45,
+              "p50": 30.45,
+              "p95": 30.585,
+              "min": 30.3,
+              "max": 30.6,
+              "mean": 30.45
+            },
+            "layoutMs": {
+              "n": 2,
+              "median": 1.3,
+              "p50": 1.3,
+              "p95": 1.39,
+              "min": 1.2,
+              "max": 1.4,
+              "mean": 1.3
+            },
+            "paintMs": {
+              "n": 2,
+              "median": 28.65,
+              "p50": 28.65,
+              "p95": 28.785,
+              "min": 28.5,
+              "max": 28.8,
+              "mean": 28.65
+            },
+            "collectMs": {
+              "n": 2,
+              "median": 16.55,
+              "p50": 16.55,
+              "p95": 16.775,
+              "min": 16.3,
+              "max": 16.8,
+              "mean": 16.55
+            },
+            "drawMs": {
+              "n": 2,
+              "median": 12.05,
+              "p50": 12.05,
+              "p95": 12.365,
+              "min": 11.7,
+              "max": 12.4,
+              "mean": 12.05
+            },
+            "gpuMs": {
+              "n": 2,
+              "median": 5.84,
+              "p50": 5.84,
+              "p95": 6.056,
+              "min": 5.6,
+              "max": 6.08,
+              "mean": 5.84
+            },
+            "backdropMs": {
+              "n": 2,
+              "median": 0.15,
+              "p50": 0.15,
+              "p95": 0.195,
+              "min": 0.1,
+              "max": 0.2,
+              "mean": 0.15
+            },
+            "backdropN": {
+              "n": 2,
+              "median": 2,
+              "p50": 2,
+              "p95": 2,
+              "min": 2,
+              "max": 2,
+              "mean": 2
+            },
+            "syncMs": {
+              "n": 2,
+              "median": 10.7,
+              "p50": 10.7,
+              "p95": 10.88,
+              "min": 10.5,
+              "max": 10.9,
+              "mean": 10.7
+            },
+            "rowT": {
+              "n": 2,
+              "median": 136.55,
+              "p50": 136.55,
+              "p95": 139.025,
+              "min": 133.8,
+              "max": 139.3,
+              "mean": 136.55
+            },
+            "wallToSettled": {
+              "n": 2,
+              "median": 239.8,
+              "p50": 239.8,
+              "p95": 248.62,
+              "min": 230,
+              "max": 249.6,
+              "mean": 239.8,
+              "requestedN": 2
+            },
+            "gapMsPerSample": {
+              "n": 2,
+              "median": 95.4,
+              "p50": 95.4,
+              "p95": 97.56,
+              "min": 93,
+              "max": 97.8,
+              "mean": 95.4
+            },
+            "gapMsFromMedians": 95.4,
+            "exclusive": {
+              "Lp": {
+                "n": 2,
+                "median": -23.7,
+                "p50": -23.7,
+                "p95": -23.43,
+                "min": -24,
+                "max": -23.4,
+                "mean": -23.7
+              },
+              "K": {
+                "n": 2,
+                "median": 25,
+                "p50": 25,
+                "p95": 25.18,
+                "min": 24.8,
+                "max": 25.2,
+                "mean": 25
+              },
+              "C": {
+                "n": 2,
+                "median": 16.55,
+                "p50": 16.55,
+                "p95": 16.775,
+                "min": 16.3,
+                "max": 16.8,
+                "mean": 16.55
+              },
+              "D": {
+                "n": 2,
+                "median": 12.1,
+                "p50": 12.1,
+                "p95": 12.46,
+                "min": 11.7,
+                "max": 12.5,
+                "mean": 12.1
+              },
+              "remainderMs": {
+                "n": 2,
+                "median": 0.5,
+                "p50": 0.5,
+                "p95": 0.59,
+                "min": 0.4,
+                "max": 0.6,
+                "mean": 0.5
+              },
+              "wasmMsSubsetOfK": {
+                "n": 2,
+                "median": 8.05,
+                "p50": 8.05,
+                "p95": 8.095,
+                "min": 8,
+                "max": 8.1,
+                "mean": 8.05
+              },
+              "prepMsSubsetOfLpApprox": {
+                "n": 2,
+                "median": 53.7,
+                "p50": 53.7,
+                "p95": 55.05,
+                "min": 52.2,
+                "max": 55.2,
+                "mean": 53.7
+              }
+            },
+            "longFrames": {
+              "over16_7": 2,
+              "over25": 2,
+              "over40": 0
+            },
+            "syncOver16_7": 0,
+            "sampleIds": [
+              "trace-steady-deck-my1ifsii-btyay",
+              "trace-steady-deck-my1ifz49-3c0o7"
+            ],
+            "perSampleMaxAbsIdentityResidual": 0
+          },
+          "steady-battle": {
+            "block": "steady-battle",
+            "mode": "trace",
+            "sampleCount": 2,
+            "n": 2,
+            "frameMs": {
+              "n": 2,
+              "median": 43.95,
+              "p50": 43.95,
+              "p95": 44.985,
+              "min": 42.8,
+              "max": 45.1,
+              "mean": 43.95
+            },
+            "layoutMs": {
+              "n": 2,
+              "median": 23.55,
+              "p50": 23.55,
+              "p95": 24.585,
+              "min": 22.4,
+              "max": 24.7,
+              "mean": 23.55
+            },
+            "paintMs": {
+              "n": 2,
+              "median": 20.3,
+              "p50": 20.3,
+              "p95": 20.39,
+              "min": 20.2,
+              "max": 20.4,
+              "mean": 20.3
+            },
+            "collectMs": {
+              "n": 2,
+              "median": 8.5,
+              "p50": 8.5,
+              "p95": 10.21,
+              "min": 6.6,
+              "max": 10.4,
+              "mean": 8.5
+            },
+            "drawMs": {
+              "n": 2,
+              "median": 11.65,
+              "p50": 11.65,
+              "p95": 13.225,
+              "min": 9.9,
+              "max": 13.4,
+              "mean": 11.65
+            },
+            "gpuMs": {
+              "n": 2,
+              "median": 2.57,
+              "p50": 2.57,
+              "p95": 3.074,
+              "min": 2.01,
+              "max": 3.13,
+              "mean": 2.57
+            },
+            "backdropMs": {
+              "n": 2,
+              "median": 0.3,
+              "p50": 0.3,
+              "p95": 0.3,
+              "min": 0.3,
+              "max": 0.3,
+              "mean": 0.3
+            },
+            "backdropN": {
+              "n": 2,
+              "median": 2,
+              "p50": 2,
+              "p95": 2,
+              "min": 2,
+              "max": 2,
+              "mean": 2
+            },
+            "syncMs": {
+              "n": 2,
+              "median": 9.1,
+              "p50": 9.1,
+              "p95": 10.27,
+              "min": 7.8,
+              "max": 10.4,
+              "mean": 9.1
+            },
+            "rowT": {
+              "n": 2,
+              "median": 134.6,
+              "p50": 134.6,
+              "p95": 150.44,
+              "min": 117,
+              "max": 152.2,
+              "mean": 134.6
+            },
+            "wallToSettled": {
+              "n": 2,
+              "median": 216.65,
+              "p50": 216.65,
+              "p95": 235.955,
+              "min": 195.2,
+              "max": 238.1,
+              "mean": 216.65,
+              "requestedN": 2
+            },
+            "gapMsPerSample": {
+              "n": 2,
+              "median": 81.55,
+              "p50": 81.55,
+              "p95": 95.185,
+              "min": 66.4,
+              "max": 96.7,
+              "mean": 81.55
+            },
+            "gapMsFromMedians": 81.55,
+            "exclusive": {
+              "Lp": {
+                "n": 2,
+                "median": -15.65,
+                "p50": -15.65,
+                "p95": -14.075,
+                "min": -17.4,
+                "max": -13.9,
+                "mean": -15.65
+              },
+              "K": {
+                "n": 2,
+                "median": 39.2,
+                "p50": 39.2,
+                "p95": 41.81,
+                "min": 36.3,
+                "max": 42.1,
+                "mean": 39.2
+              },
+              "C": {
+                "n": 2,
+                "median": 8.5,
+                "p50": 8.5,
+                "p95": 10.21,
+                "min": 6.6,
+                "max": 10.4,
+                "mean": 8.5
+              },
+              "D": {
+                "n": 2,
+                "median": 11.8,
+                "p50": 11.8,
+                "p95": 13.42,
+                "min": 10,
+                "max": 13.6,
+                "mean": 11.8
+              },
+              "remainderMs": {
+                "n": 2,
+                "median": 0.1,
+                "p50": 0.1,
+                "p95": 0.19,
+                "min": 0,
+                "max": 0.2,
+                "mean": 0.1
+              },
+              "wasmMsSubsetOfK": {
+                "n": 2,
+                "median": 12.35,
+                "p50": 12.35,
+                "p95": 12.755,
+                "min": 11.9,
+                "max": 12.8,
+                "mean": 12.35
+              },
+              "prepMsSubsetOfLpApprox": {
+                "n": 2,
+                "median": 38.55,
+                "p50": 38.55,
+                "p95": 47.235,
+                "min": 28.9,
+                "max": 48.2,
+                "mean": 38.55
+              }
+            },
+            "longFrames": {
+              "over16_7": 2,
+              "over25": 2,
+              "over40": 2
+            },
+            "syncOver16_7": 0,
+            "sampleIds": [
+              "trace-steady-battle-my1ifti1-349yp",
+              "trace-steady-battle-my1ig026-9kwa1"
+            ],
+            "perSampleMaxAbsIdentityResidual": 0
+          }
+        },
+        "diagnosticNotice": "插桩诊断（__typoraLayoutTrace=[] 开启，走 kernelDetail 分支，含 prepMs/kernelMs/wasmMs/applyMs）：仅作结构与 Lp-K-C-D 参考，绝不与裸跑 frameMs 混算，也不作为口径 A 裁决数字。"
+      },
+      "environment": {
+        "chromeVersion": "159.0.8154.113",
+        "chromeExecutable": "C:/Program Files/Google/Chrome/Application/chrome.exe",
+        "host": {
+          "platform": "win32",
+          "release": "v24.15.0",
+          "node": "v24.15.0",
+          "arch": "x64",
+          "cpuModel": "AMD Ryzen 7 5800H with Radeon Graphics         ",
+          "cpuCount": 16,
+          "totalMemGB": 20.92
+        },
+        "gpuVendor": "Google Inc. (AMD)",
+        "gpuRenderer": "ANGLE (AMD, AMD Radeon(TM) Graphics (0x00001638) Direct3D11 vs_5_0 ps_5_0, D3D11)"
+      }
+    }
+  ]
+}
