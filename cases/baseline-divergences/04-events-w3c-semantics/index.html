@@ -1,0 +1,327 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
+  <title>04-events-w3c-semantics</title>
+  <style>
+    body { margin: 0; padding: 12px; font: 13px/1.4 sans-serif; background: #ffffff; color: #111827; touch-action: none; }
+    #outer { position: relative; width: 260px; height: 80px; background: #e0f2fe; }
+    #inner { width: 120px; height: 50px; background: #7dd3fc; }
+    .ro-box { width: 200px; height: 40px; padding: 10px; border: 0; box-sizing: content-box; }
+    .live-pad { position: fixed; width: 150px; height: 60px; background: #dcfce7; border: 1px solid #166534; touch-action: none; }
+    #live-touch-pad { touch-action: none; }
+    #live-ctx-pad { left: 20px; top: 460px; }
+    #live-touch-pad { left: 200px; top: 460px; width: 220px; height: 100px; }
+    #inert-wrap { position: fixed; left: 450px; top: 460px; width: 160px; height: 60px; background: #fef3c7; }
+    pre { font-size: 11px; white-space: pre-wrap; }
+  </style>
+</head>
+<body>
+  <h3>A4 · W3C 事件与 DOM API 语义</h3>
+  <div id="outer"><div id="inner"></div></div>
+  <div id="ro-box" class="ro-box"></div>
+  <div id="inert-zone"><button id="inert-bg-btn" type="button">bg</button></div>
+  <button id="live-ctx-pad" class="live-pad" type="button">ctx</button>
+  <div id="live-touch-pad" class="live-pad">touch</div>
+  <div id="inert-wrap"><button id="inert-btn" type="button">inert child</button></div>
+  <ul id="mo-list"></ul>
+  <pre id="out"></pre>
+  <script>
+    (async function () {
+      var CASE_ID = '04-events-w3c-semantics';
+      var checks = [];
+      var evidence = {};
+      function add(id, claim, expected, actual, detail) {
+        if (expected === undefined) expected = "<undefined>";
+        if (actual === undefined) actual = "<undefined>";
+        var pass = false;
+        try { pass = JSON.stringify(actual) === JSON.stringify(expected); } catch (_) { pass = actual === expected; }
+        checks.push({ id: id, claim: claim, expected: expected, actual: actual, pass: !!pass, detail: detail || '' });
+      }
+      function safe(fn) { try { return { ok: true, value: fn() }; } catch (e) { return { ok: false, error: String(e && e.message || e) }; } }
+      function delay(ms) { return new Promise(function (r) { setTimeout(r, ms); }); }
+
+      try {
+        var hostGlobal = typeof globalThis !== 'undefined' ? globalThis : window;
+        var outer = document.getElementById('outer');
+        var inner = document.getElementById('inner');
+
+        var capLog = [];
+        var fnWinCap = function () { capLog.push('win-cap'); };
+        var fnDocCap = function () { capLog.push('doc-cap'); };
+        var fnOuterCap = function () { capLog.push('outer-cap'); };
+        var fnOuterBub = function () { capLog.push('outer-bub'); };
+        var fnInnerCap = function () { capLog.push('inner-cap'); };
+        var fnInnerBub = function (e) { capLog.push('inner-bub'); e.stopPropagation(); };
+        window.addEventListener('pointerdown', fnWinCap, true);
+        document.addEventListener('pointerdown', fnDocCap, { capture: true });
+        outer.addEventListener('pointerdown', fnOuterCap, { capture: true });
+        outer.addEventListener('pointerdown', fnOuterBub, false);
+        inner.addEventListener('pointerdown', fnInnerCap, true);
+        inner.addEventListener('pointerdown', fnInnerBub, false);
+        try {
+          inner.dispatchEvent(new Event('pointerdown', { bubbles: true, cancelable: true }));
+        } finally {
+          safe(function () { window.removeEventListener('pointerdown', fnWinCap, true); });
+          safe(function () { document.removeEventListener('pointerdown', fnDocCap, { capture: true }); });
+          safe(function () { outer.removeEventListener('pointerdown', fnOuterCap, { capture: true }); });
+          safe(function () { outer.removeEventListener('pointerdown', fnOuterBub, false); });
+          safe(function () { inner.removeEventListener('pointerdown', fnInnerCap, true); });
+          safe(function () { inner.removeEventListener('pointerdown', fnInnerBub, false); });
+        }
+        add('capture-phase-order-with-stop-propagation', 'Capture runs window->document->ancestor before target, then target bubble listener; stopPropagation halts further ancestors', ['win-cap', 'doc-cap', 'outer-cap', 'inner-cap', 'inner-bub'], capLog, 'window/document capture and target bubble stop');
+
+        var rmEl = document.createElement('div');
+        var rmCount = 0;
+        var rmFn = function () { rmCount += 1; };
+        rmEl.addEventListener('probe-rm', rmFn, true);
+        rmEl.addEventListener('probe-rm', rmFn, false);
+        rmEl.removeEventListener('probe-rm', rmFn, true);
+        rmEl.dispatchEvent(new Event('probe-rm'));
+        var afterRemoveCapture = rmCount;
+        rmEl.removeEventListener('probe-rm', rmFn, false);
+        rmCount = 0;
+        rmEl.dispatchEvent(new Event('probe-rm'));
+        add('remove-event-listener-matches-capture-flag', 'Same handler registered for capture=true and capture=false are two listeners; removing capture=true leaves bubble listener and removing bubble too leaves zero', { afterRemoveCapture: 1, afterRemoveBoth: 0 }, { afterRemoveCapture: afterRemoveCapture, afterRemoveBoth: rmCount });
+
+        var winOnceCount = 0;
+        var winOnceFn = function () { winOnceCount += 1; };
+        window.addEventListener('probe-win-once', winOnceFn, { once: true });
+        window.dispatchEvent(new Event('probe-win-once'));
+        window.dispatchEvent(new Event('probe-win-once'));
+        window.removeEventListener('probe-win-once', winOnceFn);
+        add('window-add-event-listener-once-option', 'window.addEventListener with { once: true } invokes listener at most once', 1, winOnceCount);
+
+        var stopLog = [];
+        var stL1 = function (e) { stopLog.push('L1'); e.stopPropagation(); };
+        var stL2 = function () { stopLog.push('L2'); };
+        var stP = function () { stopLog.push('P'); };
+        outer.addEventListener('probe-stop', stP);
+        inner.addEventListener('probe-stop', stL1);
+        inner.addEventListener('probe-stop', stL2);
+        inner.dispatchEvent(new Event('probe-stop', { bubbles: true }));
+        outer.removeEventListener('probe-stop', stP);
+        inner.removeEventListener('probe-stop', stL1);
+        inner.removeEventListener('probe-stop', stL2);
+        add('stop-propagation-keeps-same-node-listeners', 'stopPropagation prevents propagation to ancestors but still runs remaining listeners on the same node', ['L1', 'L2'], stopLog);
+
+        var immLog = [];
+        var imL1 = function (e) { immLog.push('L1'); e.stopImmediatePropagation(); };
+        var imL2 = function () { immLog.push('L2'); };
+        inner.addEventListener('probe-imm', imL1);
+        inner.addEventListener('probe-imm', imL2);
+        inner.dispatchEvent(new Event('probe-imm', { bubbles: true }));
+        inner.removeEventListener('probe-imm', imL1);
+        inner.removeEventListener('probe-imm', imL2);
+        add('stop-immediate-propagation-halts-same-node', 'stopImmediatePropagation stops remaining listeners on the same node too', ['L1'], immLog);
+
+        var pointerInfo = safe(function () {
+          var ev = new PointerEvent('pointerdown', { bubbles: true, cancelable: true, pointerId: 7, pointerType: 'touch', isPrimary: false });
+          var seen = null;
+          inner.addEventListener('pointerdown', function captureOnce(e) {
+            seen = { pointerType: e.pointerType, pointerId: e.pointerId, isPrimary: e.isPrimary, stopImmType: typeof e.stopImmediatePropagation };
+            inner.removeEventListener('pointerdown', captureOnce);
+          });
+          inner.dispatchEvent(ev);
+          return seen;
+        });
+        add('pointer-event-constructor-fields-preserved', 'Synthetic PointerEvent dispatched via dispatchEvent preserves pointerType/pointerId/isPrimary and exposes stopImmediatePropagation', { ok: true, value: { pointerType: 'touch', pointerId: 7, isPrimary: false, stopImmType: 'function' } }, pointerInfo);
+
+        var ctxBtn = document.createElement('button');
+        document.body.appendChild(ctxBtn);
+        var ctxInfo = { count: 0, button: -1, cancelable: false, defaultPrevented: false, dispatchReturned: null };
+        ctxBtn.addEventListener('contextmenu', function (e) {
+          ctxInfo.count += 1;
+          ctxInfo.button = e.button;
+          ctxInfo.cancelable = e.cancelable;
+          e.preventDefault();
+          ctxInfo.defaultPrevented = e.defaultPrevented;
+        });
+        var ctxRet = safe(function () { return ctxBtn.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true, button: 2 })); });
+        ctxInfo.dispatchReturned = ctxRet.ok ? ctxRet.value : 'error';
+        safe(function () { if (ctxBtn.parentNode) ctxBtn.parentNode.removeChild(ctxBtn); });
+        add('contextmenu-synthetic-cancelable-button2', 'Dispatching cancelable contextmenu with button=2 invokes listener, preventDefault sets defaultPrevented, dispatchEvent returns false', { count: 1, button: 2, cancelable: true, defaultPrevented: true, dispatchReturned: false }, ctxInfo);
+
+        var inertBox = document.createElement('div');
+        inertBox.setAttribute('data-probe', 'inert');
+        inertBox.inert = true;
+        var inertSetOk = inertBox.hasAttribute('inert') === true && inertBox.inert === true;
+        inertBox.inert = false;
+        var inertClearOk = !inertBox.hasAttribute('inert') && inertBox.inert === false;
+        add('inert-idl-reflects-attribute', 'HTMLElement.inert IDL setter reflects to boolean inert attribute and back', { setReflects: true, clearReflects: true }, { setReflects: inertSetOk, clearReflects: inertClearOk });
+
+        var normalBtn = document.createElement('button');
+        normalBtn.type = 'button';
+        document.body.appendChild(normalBtn);
+        safe(function () { normalBtn.focus(); });
+        var inertWrap = document.getElementById('inert-wrap');
+        var inertBtn = document.getElementById('inert-btn');
+        safe(function () { inertWrap.setAttribute('inert', ''); });
+        var activeWhileInert = safe(function () { return document.activeElement === inertBtn; });
+        safe(function () { inertBtn.focus(); });
+        var focusedInertBtn = safe(function () { return document.activeElement === inertBtn; });
+        add('inert-attribute-exposes-boolean-idl', 'Setting inert attribute makes el.inert === true', true, safe(function () { return inertWrap.inert === true; }).value === true);
+        add('inert-blocks-descendant-programmatic-focus', 'Calling focus() on a button inside an inert subtree does not move document.activeElement to it', false, focusedInertBtn.ok ? focusedInertBtn.value : 'error:' + focusedInertBtn.error, 'beforeFocus=' + JSON.stringify(activeWhileInert));
+        safe(function () { inertWrap.removeAttribute('inert'); });
+        safe(function () { normalBtn.blur(); });
+        safe(function () { normalBtn.parentNode.removeChild(normalBtn); });
+
+        var roBox = document.getElementById('ro-box');
+        var observedWidths = [];
+        var RO = typeof ResizeObserver === 'function' ? ResizeObserver : null;
+        var ro = null;
+        var roCreate = safe(function () {
+          if (!RO) throw new Error('ResizeObserver is not a function');
+          ro = new RO(function (entries) {
+            for (var i = 0; i < entries.length; i += 1) {
+              var cr = entries[i].contentRect || {};
+              observedWidths.push(Math.round(Number(cr.width)));
+            }
+          });
+          ro.observe(roBox);
+          return true;
+        });
+        await delay(80);
+        var widthsAfterObserve = observedWidths.slice();
+        roBox.style.width = '360px';
+        await delay(80);
+        var widthsAfterGrow = observedWidths.slice();
+        var countBeforeSame = observedWidths.length;
+        roBox.style.width = '360px';
+        await delay(80);
+        var extraAfterSame = observedWidths.length - countBeforeSame;
+        if (ro) safe(function () { ro.disconnect(); });
+        add('resize-observer-initial-content-rect-width', 'Initial ResizeObserver entry contentRect.width is CSS content-box width (200px, excluding 10px horizontal padding each side)', true, roCreate.ok && widthsAfterObserve.length > 0 && widthsAfterObserve[0] === 200, JSON.stringify(widthsAfterObserve));
+        add('resize-observer-reports-subsequent-width-change', 'ResizeObserver invokes callback again after observed element width changes from 200px to 360px', true, roCreate.ok && widthsAfterGrow.indexOf(360) !== -1, JSON.stringify(widthsAfterGrow));
+        add('resize-observer-skips-unchanged-width', 'Writing the same width a second time does not emit a new ResizeObserver size notification', 0, roCreate.ok ? extraAfterSame : -1);
+
+        add('window-mutation-observer-exposed-as-function', 'window.MutationObserver is a constructor function without throwing', { ok: true, value: 'function' }, safe(function () { return typeof window.MutationObserver; }));
+
+        var moList = document.getElementById('mo-list');
+        var moRecords = [];
+        var moRes = safe(function () {
+          var MO = typeof window.MutationObserver === 'function' ? window.MutationObserver : (typeof MutationObserver === 'function' ? MutationObserver : null);
+          if (!MO) throw new Error('MutationObserver unavailable');
+          var mo = new MO(function (records) { for (var i = 0; i < records.length; i += 1) moRecords.push(records[i]); });
+          mo.observe(moList, { childList: true, attributes: true });
+          var sp = document.createElement('span');
+          moList.appendChild(sp);
+          moList.setAttribute('data-k', 'v1');
+          return { mo: mo };
+        });
+        await delay(40);
+        var hasAddedChild = false;
+        var attrName = null;
+        for (var mi = 0; mi < moRecords.length; mi += 1) {
+          var r0 = moRecords[mi];
+          if (r0.type === 'childList' && r0.addedNodes && r0.addedNodes.length === 1) hasAddedChild = true;
+          if (r0.type === 'attributes' && r0.attributeName === 'data-k') attrName = r0.attributeName;
+        }
+        var remaining = safe(function () { return moRes.ok ? moRes.value.mo.takeRecords().length : -1; });
+        if (moRes.ok) safe(function () { moRes.value.mo.disconnect(); });
+        add('mutation-observer-delivers-childlist-and-attribute-records', 'W3C MutationObserver on window delivers childList addition and attribute MutationRecords', { available: true, hasAddedChild: true, attrName: 'data-k' }, { available: moRes.ok, hasAddedChild: hasAddedChild, attrName: attrName }, 'remaining=' + JSON.stringify(remaining));
+
+        var baseUriRes = safe(function () { return document.baseURI; });
+        add('document-baseuri-nonempty-http-string', 'document.baseURI is readable and returns a non-empty http(s) URL string', true, !!(baseUriRes.ok && typeof baseUriRes.value === 'string' && /^https?:\/\//i.test(baseUriRes.value)), JSON.stringify(baseUriRes));
+        var relResolved = safe(function () {
+          var href = new URL('assets/icon.png', document.baseURI).href;
+          var expectedHref = new URL('./', document.baseURI).href + 'assets/icon.png';
+          return href === expectedHref;
+        });
+        add('document-baseuri-resolves-relative-url', 'new URL(relativePath, document.baseURI) resolves against the document base URL', { ok: true, value: true }, relResolved);
+
+        window.__contextMenuProbe = { count: 0, button: null, defaultPrevented: false };
+        var liveCtx = document.getElementById('live-ctx-pad');
+        liveCtx.addEventListener('contextmenu', function (e) {
+          e.preventDefault();
+          window.__contextMenuProbe.count += 1;
+          window.__contextMenuProbe.button = e.button;
+          window.__contextMenuProbe.defaultPrevented = e.defaultPrevented;
+        });
+
+        window.__touchProbe = { events: [], activeIds: {}, maxActive: 0 };
+        var touchPad = document.getElementById('live-touch-pad');
+        function bumpActive(delta) {
+          if (delta.type === 'pointerdown') window.__touchProbe.activeIds[String(delta.pointerId)] = true;
+          else delete window.__touchProbe.activeIds[String(delta.pointerId)];
+          var n = 0;
+          for (var k in window.__touchProbe.activeIds) if (window.__touchProbe.activeIds[k]) n += 1;
+          if (n > window.__touchProbe.maxActive) window.__touchProbe.maxActive = n;
+        }
+        ['pointerdown', 'pointermove', 'pointerup', 'pointercancel'].forEach(function (type) {
+          touchPad.addEventListener(type, function (e) {
+            window.__touchProbe.events.push({ type: e.type, pointerType: e.pointerType, pointerId: e.pointerId, isPrimary: e.isPrimary, stopImmType: typeof e.stopImmediatePropagation });
+            if (type === 'pointerdown' || type === 'pointerup' || type === 'pointercancel') bumpActive(e);
+          });
+        });
+
+        var inertBgBtn = document.getElementById('inert-bg-btn');
+        window.__inertClickProbe = { bgClicks: 0 };
+        inertBgBtn.addEventListener('click', function () { window.__inertClickProbe.bgClicks += 1; });
+
+        window.__inputProbeTargets = function () {
+          function center(id) {
+            var el = document.getElementById(id);
+            var r = el.getBoundingClientRect();
+            return { x: Math.round(r.left + r.width / 2), y: Math.round(r.top + r.height / 2), width: r.width, height: r.height };
+          }
+          var inertZone = document.getElementById('inert-zone');
+          inertZone.setAttribute('inert', '');
+          var t = { contextmenu: center('live-ctx-pad'), touch: center('live-touch-pad'), inertButton: center('inert-bg-btn') };
+          return t;
+        };
+        window.__clearInputProbeInert = function () {
+          document.getElementById('inert-zone').removeAttribute('inert');
+        };
+
+        evidence.pointerConstructor = pointerInfo;
+        evidence.inputTargets = safe(function () { return window.__inputProbeTargets(); }).value || null;
+        window.__divergenceEvidence = evidence;
+
+        var passCount = checks.filter(function (c) { return c.pass; }).length;
+        var result = {
+          caseId: CASE_ID,
+          title: 'A4 事件系统九组缺陷（capture / stop / pointerType / pointerId / contextmenu / inert / ResizeObserver / MutationObserver / baseURI）',
+          mode: 'chrome-native',
+          checks: checks,
+          evidence: evidence,
+          expectedEvidence: {
+            externalInput: 'runner 通过 CDP 真实右键、双指 touch、inert 背景按钮坐标点击采集 __contextMenuProbe / __touchProbe / __inertClickProbe，生成外部对照 checks'
+          },
+          externalProbes: ['cdpContextMenu', 'cdpMultiTouch', 'cdpInertClick'],
+          summary: { passCount: passCount, total: checks.length }
+        };
+        window.__divergenceResult = result;
+        globalThis.__divergenceResult = result;
+        document.title = 'DONE:' + CASE_ID + ':' + passCount + '/' + checks.length;
+        var pre = document.getElementById('out');
+        if (pre) pre.textContent = JSON.stringify(result, null, 2);
+        try {
+          var hostDoc = globalThis.__hostDocument;
+          if (hostDoc && hostDoc !== document) {
+            hostDoc.title = document.title;
+            var hp = hostDoc.getElementById('out');
+            if (hp) hp.textContent = pre ? pre.textContent : JSON.stringify(result);
+          }
+        } catch (_) {}
+      } catch (err) {
+        var passCount2 = checks.filter(function (c) { return c.pass; }).length;
+        var fallback = {
+          caseId: CASE_ID,
+          title: 'A4 events w3c semantics',
+          mode: 'chrome-native',
+          checks: checks.concat([{ id: 'harness-uncaught-error', claim: 'fixture script completes without uncaught exception', expected: null, actual: String(err && err.stack || err), pass: false, detail: 'fatal' }]),
+          evidence: evidence,
+          summary: { passCount: passCount2, total: checks.length + 1 }
+        };
+        window.__divergenceResult = fallback;
+        globalThis.__divergenceResult = fallback;
+        document.title = 'DONE:' + CASE_ID + ':' + fallback.summary.passCount + '/' + fallback.summary.total;
+        var pre2 = document.getElementById('out');
+        if (pre2) pre2.textContent = JSON.stringify(fallback, null, 2);
+      }
+    })();
+  </script>
+</body>
+</html>

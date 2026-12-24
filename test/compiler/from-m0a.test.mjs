@@ -69,6 +69,8 @@ test('from-m0a compiles all 45 real M0a topTemplates across 4 games with exact p
     assert.equal(gm.sourceBinding.gitCommit, reportGame.gitCommit);
     assert.equal(gm.sourceBinding.sourceReportSchemaVersion, loaded.report.schemaVersion);
     assert.equal(gm.sourceBinding.sourceReportSha256, sha256Hex(loaded.reportBytes));
+    assert.equal(gm.sourceBinding.sourceReportSha256, manifest.source.sha256);
+    assert.equal(gm.sourceBinding.sourceReportSha256, manifest.source.sourceReportSha256);
     assert.match(gm.sourceBinding.sourceSha256, /^[0-9a-f]{64}$/);
 
     // Explicit synthetic slot offset labeling (never claimed as real measured CSS offsets).
@@ -221,6 +223,29 @@ test('repeated compilation is deterministic (sha256 and bytes identical across r
     templates: [{ templateSourceId: 't:1:1', variantKey: 'v', nodeCount: 2, slots: [{ name: 's', kind: 'text', byteOffset: 0 }] }],
   });
   assert.deepEqual(Buffer.from(a), Buffer.from(b));
+});
+
+test('source report sha256 normalizes CRLF/CR to LF before hashing', () => {
+  const rawText = fs.readFileSync(DEFAULT_M0A_REPORT_PATH, 'utf8');
+  const lfBytes = Buffer.from(rawText.replace(/\r\n?/g, '\n'), 'utf8');
+  const crlfBytes = Buffer.from(rawText.replace(/\r\n?/g, '\n').replace(/\n/g, '\r\n'), 'utf8');
+  const loaded = loadM0aReport(DEFAULT_M0A_REPORT_PATH);
+  assert.deepEqual(loaded.reportBytes, lfBytes);
+
+  const expectedSha = sha256Hex(lfBytes);
+  const fromLf = compileM0aReportToAir1(loaded.report, { reportBytes: lfBytes });
+  const fromCrlf = compileM0aReportToAir1(loaded.report, { reportBytes: crlfBytes });
+  assert.equal(fromLf.manifest.source.sha256, expectedSha);
+  assert.equal(fromLf.manifest.source.sourceReportSha256, expectedSha);
+  assert.equal(fromCrlf.manifest.source.sha256, expectedSha);
+  assert.equal(fromCrlf.manifest.source.sourceReportSha256, expectedSha);
+  for (const gm of fromCrlf.manifest.games) {
+    assert.equal(gm.sourceBinding.sourceReportSha256, expectedSha);
+  }
+  assert.deepEqual(fromCrlf.manifest, fromLf.manifest);
+  for (const [file, bytes] of fromLf.binaryFiles) {
+    assert.deepEqual(Buffer.from(fromCrlf.binaryFiles.get(file)), Buffer.from(bytes));
+  }
 });
 
 test('writeCompiledIrArtifacts CLI writes to custom out dir, round-trips all files, and leaves repo clean on repeat', () => {

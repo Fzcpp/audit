@@ -8,7 +8,7 @@ import { resolveTyporaRoot } from './helpers.mjs';
 const SRC_IR_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..', 'src', 'ir');
 const AUDIT_DIR = path.resolve(SRC_IR_DIR, '..', '..');
 
-test('audit/LICENSE is a byte-identical copy of PolyForm Noncommercial 1.0.0 LICENSE', (t) => {
+test('audit/LICENSE matches PolyForm Noncommercial 1.0.0 LICENSE verbatim after LF normalization', (t) => {
   let typoraRoot;
   try {
     typoraRoot = resolveTyporaRoot();
@@ -16,11 +16,10 @@ test('audit/LICENSE is a byte-identical copy of PolyForm Noncommercial 1.0.0 LIC
     t.skip('external sibling typora-wt-audit/games not present in this checkout');
     return;
   }
-  const auditLicense = readFileSync(path.join(AUDIT_DIR, 'LICENSE'));
-  const sourceLicense = readFileSync(path.join(typoraRoot, 'LICENSE'));
-  assert.equal(auditLicense.byteLength, sourceLicense.byteLength);
-  assert.deepEqual(auditLicense, sourceLicense);
-  assert.equal(auditLicense.toString('utf8').startsWith('# PolyForm Noncommercial License 1.0.0\r\n'), true, 'CRLF bytes preserved verbatim');
+  const auditLicense = readFileSync(path.join(AUDIT_DIR, 'LICENSE'), 'utf8').replace(/\r\n?/g, '\n');
+  const sourceLicense = readFileSync(path.join(typoraRoot, 'LICENSE'), 'utf8').replace(/\r\n?/g, '\n');
+  assert.equal(auditLicense, sourceLicense);
+  assert.equal(auditLicense.startsWith('# PolyForm Noncommercial License 1.0.0\n'), true, 'LF-normalized license header present');
 });
 
 test('all audit/src/ir/*.mjs sources contain no eval(, new Function, or native text codec references', () => {

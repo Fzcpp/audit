@@ -32,8 +32,8 @@
   },
   "source": {
     "reportPath": "reports/m0a/m0a-results.json",
-    "sha256": "06d13739b8f34abaa60de7290542baf0edd05982d42ad9d059793265c15d513a",
-    "sourceReportSha256": "06d13739b8f34abaa60de7290542baf0edd05982d42ad9d059793265c15d513a",
+    "sha256": "4c6826c74be1dad802fbb103591b97f563da55b96b9730d529f4e88326c040ab",
+    "sourceReportSha256": "4c6826c74be1dad802fbb103591b97f563da55b96b9730d529f4e88326c040ab",
     "schemaVersion": "m0a-static-1",
     "sourceSchemaVersion": "m0a-static-1",
     "gamesRootRecorded": "D:/Projects2027/lowpoly-game/games",
@@ -154,7 +154,7 @@
       "sourceBinding": {
         "sourceSha256": "7aa2303a97cdb308bf46b2b322b8918bf76b5fc03d170ceccdfd175c5dc77a54",
         "sourceSha256Basis": "sha256(JSON of per-template M0a source-identity tuples: gameId, gitCommit, templateSourceId, file, line, col, componentShapeKey, componentShapeSignature, skeletonElementCount, slotCounts, slotTotal)",
-        "sourceReportSha256": "06d13739b8f34abaa60de7290542baf0edd05982d42ad9d059793265c15d513a",
+        "sourceReportSha256": "4c6826c74be1dad802fbb103591b97f563da55b96b9730d529f4e88326c040ab",
         "sourceReportSchemaVersion": "m0a-static-1",
         "sourceCommit": "e75e363eb4ff01a8574707dbf6c0f57016a02f76",
         "gitCommit": "e75e363eb4ff01a8574707dbf6c0f57016a02f76",
@@ -817,7 +817,7 @@
       "sourceBinding": {
         "sourceSha256": "45d2b98063c2bed406d33dc66dbb20e3369869cfbe55296a09ab9dac2ae8bcdf",
         "sourceSha256Basis": "sha256(JSON of per-template M0a source-identity tuples: gameId, gitCommit, templateSourceId, file, line, col, componentShapeKey, componentShapeSignature, skeletonElementCount, slotCounts, slotTotal)",
-        "sourceReportSha256": "06d13739b8f34abaa60de7290542baf0edd05982d42ad9d059793265c15d513a",
+        "sourceReportSha256": "4c6826c74be1dad802fbb103591b97f563da55b96b9730d529f4e88326c040ab",
         "sourceReportSchemaVersion": "m0a-static-1",
         "sourceCommit": "069f3d250b396cad1d596550fae6286f900abd26",
         "gitCommit": "069f3d250b396cad1d596550fae6286f900abd26",
@@ -1836,7 +1836,7 @@
       "sourceBinding": {
         "sourceSha256": "40e73627b05c85afc7b48a6b5c2c7dbfc6a5c79eade84bc48b131e4c65fe1f38",
         "sourceSha256Basis": "sha256(JSON of per-template M0a source-identity tuples: gameId, gitCommit, templateSourceId, file, line, col, componentShapeKey, componentShapeSignature, skeletonElementCount, slotCounts, slotTotal)",
-        "sourceReportSha256": "06d13739b8f34abaa60de7290542baf0edd05982d42ad9d059793265c15d513a",
+        "sourceReportSha256": "4c6826c74be1dad802fbb103591b97f563da55b96b9730d529f4e88326c040ab",
         "sourceReportSchemaVersion": "m0a-static-1",
         "sourceCommit": "9ca408fc87f88ce580fbf07aa7659b68fa7bb3d6",
         "gitCommit": "9ca408fc87f88ce580fbf07aa7659b68fa7bb3d6",
@@ -2250,7 +2250,7 @@
       "sourceBinding": {
         "sourceSha256": "77627c3eb3af8f8c1f244b0eb79ace3d86721875b5c7fae7b46df5e8d7d843f3",
         "sourceSha256Basis": "sha256(JSON of per-template M0a source-identity tuples: gameId, gitCommit, templateSourceId, file, line, col, componentShapeKey, componentShapeSignature, skeletonElementCount, slotCounts, slotTotal)",
-        "sourceReportSha256": "06d13739b8f34abaa60de7290542baf0edd05982d42ad9d059793265c15d513a",
+        "sourceReportSha256": "4c6826c74be1dad802fbb103591b97f563da55b96b9730d529f4e88326c040ab",
         "sourceReportSchemaVersion": "m0a-static-1",
         "sourceCommit": "df3e7e0db3ba557926805ba12a40b6fcbdcc28d7",
         "gitCommit": "df3e7e0db3ba557926805ba12a40b6fcbdcc28d7",

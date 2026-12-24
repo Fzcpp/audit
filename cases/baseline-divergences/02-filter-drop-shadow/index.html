@@ -1,0 +1,159 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>02-filter-drop-shadow</title>
+  <style>
+    html, body { margin: 0; padding: 0; background: #ffffff; color: #111111; font: 14px/1.4 sans-serif; }
+    .stage { position: relative; width: 400px; height: 240px; background: #ffffff; }
+    .chip { position: absolute; width: 60px; height: 40px; border-radius: 12px; background: #ff0000; }
+    #chip-shadow { left: 40px; top: 30px; filter: drop-shadow(0 10px 4px rgba(0, 0, 0, 0.9)); }
+    #chip-blur { left: 180px; top: 30px; filter: blur(6px); }
+    #chip-plain { left: 300px; top: 30px; }
+    #icon { position: absolute; left: 40px; top: 120px; width: 64px; height: 64px; filter: drop-shadow(0 6px 2px rgba(0, 0, 0, 0.85)); }
+    pre { background: #f3f4f6; color: #111827; padding: 12px; font-size: 12px; }
+  </style>
+</head>
+<body>
+  <div class="stage" id="stage">
+    <div class="chip" id="chip-shadow"></div>
+    <div class="chip" id="chip-blur"></div>
+    <div class="chip" id="chip-plain"></div>
+    <img id="icon" alt="" src="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='64' height='64'%3E%3Ccircle cx='32' cy='32' r='28' fill='%2300aa44'/%3E%3C/svg%3E">
+  </div>
+  <canvas id="probe-canvas" width="200" height="120" style="position:absolute;left:-9999px;top:0"></canvas>
+  <pre id="out"></pre>
+  <script>
+    (async function () {
+      var CASE_ID = '02-filter-drop-shadow';
+      var checks = [];
+      var evidence = {};
+      function add(id, claim, expected, actual, detail) {
+        if (expected === undefined) expected = "<undefined>";
+        if (actual === undefined) actual = "<undefined>";
+        var pass = false;
+        try { pass = JSON.stringify(actual) === JSON.stringify(expected); } catch (_) { pass = actual === expected; }
+        checks.push({ id: id, claim: claim, expected: expected, actual: actual, pass: !!pass, detail: detail || '' });
+      }
+      function safe(fn) { try { return { ok: true, value: fn() }; } catch (e) { return { ok: false, error: String(e && e.message || e) }; } }
+      function nextFrames(n) {
+        return new Promise(function (resolve) {
+          var step = function () { n -= 1; if (n <= 0) resolve(); else requestAnimationFrame(step); };
+          requestAnimationFrame(step);
+        });
+      }
+
+      try {
+        var chipShadow = document.getElementById('chip-shadow');
+        var chipBlur = document.getElementById('chip-blur');
+        var chipPlain = document.getElementById('chip-plain');
+        var csShadow = safe(function () { return getComputedStyle(chipShadow).filter; });
+        var csBlur = safe(function () { return getComputedStyle(chipBlur).filter; });
+        add('computed-style-preserves-drop-shadow', 'getComputedStyle(chip).filter contains drop-shadow(', true, !!(csShadow.ok && String(csShadow.value).indexOf('drop-shadow(') >= 0), JSON.stringify(csShadow));
+        add('computed-style-preserves-blur', 'getComputedStyle(blurChip).filter contains blur(', true, !!(csBlur.ok && String(csBlur.value).indexOf('blur(') >= 0), JSON.stringify(csBlur));
+
+        var rShadow = chipShadow.getBoundingClientRect();
+        var rBlur = chipBlur.getBoundingClientRect();
+        var rPlain = chipPlain.getBoundingClientRect();
+        evidence.shadowRect = { x: rShadow.x, y: rShadow.y, width: rShadow.width, height: rShadow.height };
+        evidence.blurRect = { x: rBlur.x, y: rBlur.y, width: rBlur.width, height: rBlur.height };
+        evidence.plainRect = { x: rPlain.x, y: rPlain.y, width: rPlain.width, height: rPlain.height };
+        evidence.shadowRoi = { x: Math.round(rShadow.x + 15), y: Math.round(rShadow.y + rShadow.height + 2), width: 30, height: 10 };
+        evidence.blurEdgeRoi = { x: Math.round(rBlur.x + rBlur.width - 2), y: Math.round(rBlur.y + 10), width: 16, height: 20 };
+        evidence.plainControlPoint = { x: Math.round(rPlain.x + 30), y: Math.round(rPlain.y + rPlain.height + 16) };
+
+        var canvasOk = false;
+        var canvasDropshadowAlpha = 0;
+        var canvasBlurMaxAlpha = 0;
+        var canvasNote = '';
+        var c = document.getElementById('probe-canvas');
+        var ctx = c && typeof c.getContext === 'function' ? safe(function () { return c.getContext('2d'); }).value : null;
+        if (ctx) {
+          try {
+            ctx.fillStyle = '#ffffff';
+            ctx.fillRect(0, 0, c.width, c.height);
+            ctx.clearRect(0, 0, c.width, c.height);
+            ctx.filter = 'drop-shadow(10px 10px 0px rgba(0,0,0,1))';
+            ctx.fillStyle = '#ff0000';
+            ctx.fillRect(20, 20, 40, 40);
+            var px = ctx.getImageData(62, 42, 6, 6).data;
+            var maxA = 0;
+            for (var i = 3; i < px.length; i += 4) if (px[i] > maxA) maxA = px[i];
+            canvasDropshadowAlpha = maxA;
+            ctx.filter = 'none';
+
+            ctx.clearRect(0, 0, c.width, c.height);
+            ctx.filter = 'blur(8px)';
+            ctx.fillStyle = '#0000ff';
+            ctx.fillRect(20, 20, 40, 40);
+            var pb = ctx.getImageData(62, 30, 8, 20).data;
+            var maxBleedA = 0;
+            for (var j = 3; j < pb.length; j += 4) if (pb[j] > maxBleedA) maxBleedA = pb[j];
+            canvasBlurMaxAlpha = maxBleedA;
+            ctx.filter = 'none';
+            canvasOk = typeof ctx.filter === 'string';
+          } catch (e) {
+            canvasNote = String(e && e.message || e);
+          }
+        }
+        evidence.canvasCtxFilterSupported = canvasOk;
+        evidence.canvasDropshadowOffsetAlpha = canvasDropshadowAlpha;
+        evidence.canvasBlurEdgeBlueLevel = canvasBlurMaxAlpha;
+        evidence.canvasNote = canvasNote;
+
+        if (canvasOk) {
+          add('canvas-ctx-filter-dropshadow-produces-shadow-pixel', '2D ctx.filter drop-shadow paints non-zero alpha in offset-only region', true, canvasDropshadowAlpha > 40, 'maxAlpha=' + canvasDropshadowAlpha);
+          add('canvas-ctx-filter-blur-spreads-edge-pixel', '2D ctx.filter blur(8px) bleeds non-zero alpha outside the original sharp right edge (x=60)', true, canvasBlurMaxAlpha > 10, 'bleedAlphaOutsideSource=' + canvasBlurMaxAlpha);
+        }
+
+        await nextFrames(2);
+        await new Promise(function (resolve) { setTimeout(resolve, 120); });
+
+        window.__typoraHint = {
+          caseId: CASE_ID,
+          domFilterShadow: csShadow,
+          domFilterBlur: csBlur,
+          note: 'External runner captures page screenshot ROI (shadowRoi / blurEdgeRoi) and optionally imports src/gl/renderer.js parseCssFilterChain from --typora-root.'
+        };
+
+        var passCount = checks.filter(function (x) { return x.pass; }).length;
+        var result = {
+          caseId: CASE_ID,
+          title: 'A2 filter drop-shadow()/blur() 渲染支持',
+          mode: 'chrome-native',
+          checks: checks,
+          evidence: evidence,
+          expectedEvidence: {
+            chromeDomFilter: 'computed filter 含 drop-shadow(...) 与 blur(...)',
+            externalScreenshot: 'shadowRoi 在纯白背景上出现暗像素（darkPixelCount > 0），blurEdgeRoi 向外扩散变色',
+            typoraHint: window.__typoraHint,
+          },
+          externalProbes: ['screenshotRois', 'typoraParseCssFilterChain'],
+          summary: { passCount: passCount, total: checks.length },
+        };
+        window.__divergenceResult = result;
+        globalThis.__divergenceResult = result;
+        document.title = 'DONE:' + CASE_ID + ':' + passCount + '/' + checks.length;
+        var pre = document.getElementById('out');
+        if (pre) pre.textContent = JSON.stringify(result, null, 2);
+        try {
+          var hostDoc = globalThis.__hostDocument;
+          if (hostDoc && hostDoc !== document) {
+            hostDoc.title = document.title;
+            var hp = hostDoc.getElementById('out');
+            if (hp) hp.textContent = pre ? pre.textContent : JSON.stringify(result);
+          }
+        } catch (_) {}
+      } catch (err) {
+        var fallback = { caseId: CASE_ID, title: 'A2 filter drop-shadow()/blur()', mode: 'chrome-native', checks: checks.concat([{ id: 'harness-uncaught-error', claim: 'no fatal error', expected: null, actual: String(err && err.stack || err), pass: false, detail: 'fatal' }]), evidence: evidence, summary: { passCount: checks.filter(function (c) { return c.pass; }).length, total: checks.length + 1 } };
+        window.__divergenceResult = fallback;
+        globalThis.__divergenceResult = fallback;
+        document.title = 'DONE:' + CASE_ID + ':' + fallback.summary.passCount + '/' + fallback.summary.total;
+        var pre2 = document.getElementById('out');
+        if (pre2) pre2.textContent = JSON.stringify(fallback, null, 2);
+      }
+    })();
+  </script>
+</body>
+</html>

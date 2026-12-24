@@ -1,6 +1,6 @@
 # 03 — 渲染与实例合批规范（Rendering & Batching）
 
-> 适用范围：`audit` 保留态实例批渲染、完整 `batchKey` 与固定实例槽 `order/IB` 合批、矢量批 A 与纹理/字形批 B、硬件 stencil 裁剪与 `clipSetId`、三个离屏 pass 岛与单叶颜色矩阵 filter 直算、3D `<canvas>` 叠放契约、WebGL1 兜底。组件模板、槽位字段与 `VecInstance`/`TexInstance` 字节偏移定义见 [02-IR-SPEC-AND-SLOTS](02-IR-SPEC-AND-SLOTS.md)；布局与文本度量见 [04-LAYOUT-AND-TEXT-PIPELINE](04-LAYOUT-AND-TEXT-PIPELINE.md)；DOM 桥与 L1/L2/L3 回退执行见 [05-DOM-BRIDGE-AND-FALLBACK](05-DOM-BRIDGE-AND-FALLBACK.md)；质量门与干净锁窗口径见 [06-QUALITY-GATES-AND-MILESTONES](06-QUALITY-GATES-AND-MILESTONES.md)；微信平台约束见 [07-WEIXIN-PLATFORM-CONSTRAINTS](07-WEIXIN-PLATFORM-CONSTRAINTS.md)；基线差异档案见 [08-BASELINE-DIVERGENCES](08-BASELINE-DIVERGENCES.md)。
+> 适用范围：`audit` 保留态实例批渲染、完整 `batchKey` 与固定实例槽 `order/IB` 合批、矢量批 A 与纹理/字形批 B、硬件 stencil 裁剪与 `clipSetId`、三个离屏 pass 岛与单叶颜色矩阵 filter 直算、3D `<canvas>` 叠放契约、WebGL1 兜底。组件模板、槽位字段与 `VecInstance`/`TexInstance` 字节偏移定义见 [02-IR-SPEC-AND-SLOTS](02-IR-SPEC-AND-SLOTS.md)；布局与文本度量见 [04-LAYOUT-AND-TEXT-PIPELINE](04-LAYOUT-AND-TEXT-PIPELINE.md)；DOM 桥与 L1/L2/L3 回退执行见 [05-DOM-BRIDGE-AND-FALLBACK](05-DOM-BRIDGE-AND-FALLBACK.md)；质量门与干净锁窗口径见 [06-QUALITY-GATES-AND-MILESTONES](06-QUALITY-GATES-AND-MILESTONES.md)；微信平台约束见 [07-WEIXIN-PLATFORM-CONSTRAINTS](07-WEIXIN-PLATFORM-CONSTRAINTS.md)；基线差异档案见 [08-BASELINE-DIVERGENCES](08-BASELINE-DIVERGENCES.md)；当前状态与路线图见 [09-CURRENT-STATUS-AND-ROADMAP.md](09-CURRENT-STATUS-AND-ROADMAP.md)；工程手册见 [10-ENGINEERING-HANDBOOK.md](10-ENGINEERING-HANDBOOK.md)；证据台账见 [11-EVIDENCE-LEDGER.md](11-EVIDENCE-LEDGER.md)（文档白名单共 13 篇 `docs/*.md`：`00`～`11` 与 `DECISIONS.md`，另含根级 `README.md` 与 `AGENTS.md`）。M21 WebGL2 批 A 原型实测见本文 §13。
 
 ## 0. 基线、双像素靶契约与统一硬门
 
@@ -707,7 +707,8 @@ scene.js:4136  if (numbers) for (const raw of numbers) margin = Math.max(margin,
 | M1 渲染硬门（真实 GL 原型计数） | 对战无实时 backdrop ≤ **40**；保留 2 个实时 backdrop ≤ **120**；卡组滚动预烘 ≤ **45** / 实时 ≤ **100**；滚动 CPU `drawMs` 均值实时 ≤ **2.2ms** / 预烘 ≤ **1.0ms**（同报 `gpuMs` 与帧间隔 p95） | §0.3；与 01 §3.7、02 §9.1、06 §2.3 同值 |
 | 其它 M1/M2 统一数字（引用不新定） | 冷挂载峰值 `frameMs ≤20ms`；HUD L1 `kernel_step=0`/`measureText=0`/单槽 JS `≤0.05ms`；盒 ≤0.5px、`inkMassMax=0.15` 不放宽；`DPR=1/2` 双测；两臂停稳 `delta>4=0`/`maxDelta≤2`；M2 冷卡组峰值 ≤20–25ms、总墙钟 ≤40–50ms；9 款 `pageerror=0`；熔断同组件 1 秒 L3 >5 次钉至离屏；回退探测 O(变更槽数) | §0.2、§0.3、§12.1；详细门表在 06 |
 | 双像素靶契约 | 靶 A（同引擎 IR vs 旧管线：`delta>4=0`/`maxDelta≤2`，仅停稳）；靶 B（IR vs Chrome 原版：golden 只来自 Chrome，paint/inkMass/blob，`inkMassMax=0.15`，报告 AA 差异）；E1 保持集 / E2 修正集分离 | §0.2；与 06、08 及 `DECISIONS.md` 对应条目一致 |
-| 交叉链接文件名 | `00-VISION-AND-BOUNDARIES.md`、`01-ARCHITECTURE-OVERVIEW.md`、`02-IR-SPEC-AND-SLOTS.md`、`04-LAYOUT-AND-TEXT-PIPELINE.md`、`05-DOM-BRIDGE-AND-FALLBACK.md`、`06-QUALITY-GATES-AND-MILESTONES.md`、`07-WEIXIN-PLATFORM-CONSTRAINTS.md`、`08-BASELINE-DIVERGENCES.md`、`DECISIONS.md` | 文内链接只用这 9 个精确文件名（相对同目录） |
+| 交叉链接文件名 | `00-VISION-AND-BOUNDARIES.md`、`01-ARCHITECTURE-OVERVIEW.md`、`02-IR-SPEC-AND-SLOTS.md`、`04-LAYOUT-AND-TEXT-PIPELINE.md`、`05-DOM-BRIDGE-AND-FALLBACK.md`、`06-QUALITY-GATES-AND-MILESTONES.md`、`07-WEIXIN-PLATFORM-CONSTRAINTS.md`、`08-BASELINE-DIVERGENCES.md`、`09-CURRENT-STATUS-AND-ROADMAP.md`、`10-ENGINEERING-HANDBOOK.md`、`11-EVIDENCE-LEDGER.md`、`DECISIONS.md` | 文内链接只用白名单 13 篇（`00`～`11` 与 `DECISIONS.md`，不含本篇自身文件名）中的精确文件名（相对同目录） |
+| M21 批 A 原型实测（2026-12-24） | draw=6（数据 3 + stencil 模板 3）/ `useProgram`=1 / 每帧 uniform 与 FBO=0 / 无脏 `bufferSubData`=0；更新 7 次 112B；K=200 均摊 JS 0.1060ms（DPR1）/ 0.1150ms（DPR2，含 instrumentation，非 ≤0.05ms 证明）；`paintDiffRatio` 0.0185%/0.0066%、`maxDelta` 186/166——**像素未过 M1 门** | §13；详见 [11-EVIDENCE-LEDGER.md](11-EVIDENCE-LEDGER.md)，原型报告 `reports/m1/BATCH-PROTOTYPE-REPORT.md` |
 
 ### 12.3 本文标记为【未证实待验】/【估算/推断】的关键不确定点（M0/M1/M2 必须闭环）
 
@@ -721,3 +722,100 @@ scene.js:4136  if (numbers) for (const raw of numbers) margin = Math.max(margin,
 8. 【未证实待验】**`directShared` 编译期证明完备性**：模板状态枚举是否覆盖动态 `z-index`/`display` 分支导致漏证；wx 真机直绘同帧顺序与 GL 状态保存/恢复（`saveGlState`/`restoreGlState`）在 IR 批提交下的正确性。
 9. 【估算/推断】**参数表与原语覆盖全集**：9 款游戏编译产物中是否存在 `primMode 0..3` / `texMode 0..5` 未覆盖的基线图元（如 `POLY_FRAGMENT` 变换梯形边框、`paintRangePart` 原生控件外观、渐变成组 `mask`、`background-clip:text` 多层 url 背景），未覆盖项必须以 L3 回退统计上报，不得静默丢失。
 10. 【代码实证/已知平台差异】**基线 `pushLevel`/`ownGroups` 的 `srcA²` 是否在当前场景触发**取决于进入组时的 `layerMode`/`directPresent` 状态（§6.1 已精确界定条件）；M1 修正后用 E2 用例同时保留「旧路径错误输出」与「IR 正确输出」两组对照数据，避免把修正误算成回归。
+
+## 13. M21 WebGL2 批原型实测验证与差距（2026-12-24）
+
+> **证据分层声明**：本节记录 **M21 已合入 `audit` 的单夹具 WebGL2 批 A 原型实测结果**，来源为 `audit/reports/m1/BATCH-PROTOTYPE-REPORT.md`、`audit/reports/m1/batch-prototype.json` 与 `audit/prototypes/batch/`（合入提交 `5d0d67d`）。该原型**不接 `mountIR`、不跑真实游戏源码、不含文本字形与批 B、不含离屏 pass 岛/backdrop/filter**，只覆盖合成 DOM/CSS 夹具（`prototypes/batch/fixture.html` 同页 Chrome 渲染参照）。**它证明批 A 的最小机制链路（固定槽 + 顺序 IB + 参数纹理 + `clipSetId` stencil + 状态缓存）可行且合批/上传计数达标原型自定目标，但明确不构成完整 M1 达标证据：像素对拍与单槽 L1 耗时均未过 M1 硬门。** 跨报告统一索引见 [11-EVIDENCE-LEDGER.md](11-EVIDENCE-LEDGER.md)。
+
+### 13.1 实测环境、夹具与实例/参数纹理布局【原型实测】
+
+- **运行环境**：Node `v24.15.0`（win32 x64）；Chrome `159.0.8154.113` headless；硬件 GPU `ANGLE (AMD, AMD Radeon(TM) Graphics (0x00001638) Direct3D11 vs_5_0 ps_5_0, D3D11)`（vendor `Google Inc. (AMD)`，非 SwiftShader）。逻辑视口 **390×844**；DPR=1 画布 `390×844`、DPR=2 画布 `780×1688`（backing store = CSS×DPR），`deviceScaleFactor` 模拟 DPR。context 属性 `antialias=true`、`samples=4`（4× MSAA）、`stencilBits=8`、`depthBits=0`、`preserveDrawingBuffer=true`。外部网络请求 `0`、`pageErrors=0`、`failedRequests=0`；槽位纪律为等待主仓 `.team/chrome.lock` 不存在并持有自建槽锁 `slot-audit-batchproto-3340.lock`，结束后 rename 释放（`lockExistsAfterRelease=false`）。
+- **夹具内容与规模**：深色圆角渐变面板（含描边）、3 张卡（common/rare/epic 渐变底 + 描边 + 选中态 halo/indicator）、pill/badge、进度条（f32 progress→宽度）、嵌套圆角 `overflow` 裁剪容器（外层 1 个 clip shape、内层 2 个 clip shapes，共 2 个非空 `clipSetId` 加无裁剪 `none=0`）。共 **32 个固定实例槽 + 2 个 stencil 模板实例**，顺序 IB 按 `clipSetId` 邻接切成 **3 个 run**：`clipSetId=0` 26 实例、`clipSetId=1` 3 实例、`clipSetId=2` 3 实例。
+- **实例缓冲与 attribute 布局**：`VecInstance` stride **208 B**（13 个 `vec4` 字段区）；`a_pos`（location 0，`vec2`，`divisor=0`）绑定**独立共享 quad 缓冲** `[0,0,1,0,0,1,1,1]`，13 个实例 `vec4` 位于 locations `1..13`（`divisor=1`、`stride=V_STRIDE=208`、按各自字节偏移 `vertexAttribPointer`），合计声明 **14 个 attribute**（`MAX_VERTEX_ATTRIBS=16`、`MAX_VARYING_VECTORS=30`）。因原型未使用 `a_aux0`/`a_aux1`/`a_aux2` 三个预留 `vec4`，GLSL 编译器将其优化掉，实测**运行时 active attributes = 11**（active vec4 10 个 + `a_pos`）——这与「208 B / 13 vec4 声明 + `a_pos` 共 14、active 11」口径完全一致。初始全量 `bufferData` 为 `34 × 208 B = 7072 B`（32 个数据槽 + 2 个模板槽共用同一实例缓冲布局上传，其中模板 draw 3 次由 `clipSetId` 形状实例绘制）。
+- **参数数据纹理**：尺寸 **`32×8 RGBA32F`**（宽 32 texel = 每行 128 f32，高 8 行），`NEAREST` 过滤、`CLAMP_TO_EDGE`；装载期 `texImage2D` **1 次**，运行期 `texSubImage2D` **0 次**。写入 8 个 `rowKind=0x01` 线性渐变行（含 4-stop epic 卡与 3-stop 面板/卡，方向 90°/180°），片元用 `texelFetch` 读 stops 与渐变几何，实例只携带 `paramRow`（`a_hole_cov_param.w`）。
+- **双像素靶关系提醒（§0.2）**：本原型像素对拍参照是**同页 Chrome DOM/CSS 渲染的 `fixture.html`**（接近靶 B 的跨光栅器比较，只是合成夹具而非原版游戏 golden，且夹具无文字、不含字形 AA 差异），**不是**靶 A「同引擎 IR vs typora 旧管线停稳 `delta>4=0 / maxDelta≤2`」。由于比较双方一个是 MSAA + 1-bit stencil 的 WebGL2 片元光栅、一个是 Skia 解析覆盖 AA，边界覆盖差本就预期非零；但下述 `maxDelta` 与连通块规模仍说明存在超出常规 1px AA 灰阶差的局部问题，必须排查并分别用双靶验收。
+
+### 13.2 GL 计数、状态缓存与局部上传实测（DPR=1 与 DPR=2）【原型实测】
+
+计数方式：包装 WebGL2 context 方法统计（覆盖 `drawArrays`、`drawArraysInstanced`、`drawElements`、`drawElementsInstanced` 及 `useProgram`/`bindFramebuffer`/`uniform*`/`bufferSubData`/`texImage2D`/`texSubImage2D` 等分项）。以下每帧指标为稳态提交段均值/恒定值（draw 不含页面最终 present 合成 blit）：
+
+| 指标（每帧 / 单次更新） | DPR=1 | DPR=2 | 对照目标与判读 |
+|---|---:|---:|---|
+| **GL draw calls 合计** | **6**（数据 instanced draw **3** + clip stencil 模板 draw **3**） | **6**（3 + 3） | 原型自定目标「不含 present ≤10」**达成**（`prototypeTargetMet=true`）；注意这只是 32 实例合成夹具，不是 M1 对战 ≤40 / 卡组滚动 ≤45/≤100 门 |
+| `drawArraysInstanced` / 其余三类 draw | **6** / **0**（`drawArrays`/`drawElements`/`drawElementsInstanced` 均 0） | **6** / **0** | 四个绘制入口全部包装统计，无漏计假绿 |
+| **`useProgram`** | **1** | **1** | 帧边界重置状态缓存后首 run 绑定 1 次；6 次 draw 共用同一 program，未每 draw 重切（对照基线「`useProgram` = draw 数」§1.3） |
+| **`bindFramebuffer` / uniform 调用** | **0 / 0** | **0 / 0** | 直绘默认帧缓冲；uniform 仅 init 时上传 3 次（`u_canvas`/`u_paramTex`/`u_scale`），运行每帧 0 次——直接验证 §2.4「逐图元量全部进实例 attribute」的状态去重设计 |
+| **稳态无脏帧 `bufferSubData`** | **0 次 / 0 B** | **0 次 / 0 B** | 无字段变化时不重传实例缓冲（对照基线 `fillTextureQuads` 每次调用必 `bufferSubData` §1.2） |
+| **单帧更新 `bufferSubData`**（选中卡 1→2 + `progress` 0.62→0.78） | **7 次 / 112 B** | **7 次 / 112 B** | 7 个变化 `vec4` 字段（card1/card2 的 halo、border、indicator 各 1 块 + progress.fill 1 块，各 16 B）合并为 7 个不重叠 16 B 区间；占整缓冲 7072 B 的 **1.58%**（`112 / 7072`）。字节偏移：`1712/16`、`2128/16`、`2336/16`、`2544/16`、`2960/16`、`3168/16`、`4992/16`（`byteOffset/byteLength`） |
+| clip 模板 draw / `clipSet` 切换 / 模板复用命中 | 3 / 2 / 0 | 3 / 2 / 0 | 外层 1 shape + 内层 2 shapes；同 `clipSetId` 相邻实例只画一次对应模板；首帧后 `clipStencilReady` 快路径与跨帧 stencil 保留未在本场景减少首趟 3 次模板绘制（`clipSetId` 切换 2 次：0→1→2，加上 `none` 组无裁剪 0 模板） |
+| `readPixels` / `finish`（正常渲染路径） | 0 / 0 | 0 / 0 | 渲染路径无 GPU→CPU 同步回读阻塞（测试截图对拍在渲染计数窗之外读取） |
+
+**单槽/同槽更新 K=200 均摊 JS 耗时【原型实测，含 instrumentation】**：
+
+| 指标（K=200 次同槽交替更新 `selectedCard`/`progress`） | DPR=1 | DPR=2 |
+|---|---:|---:|
+| 循环总耗时 / 均摊总耗时 `avgUpdateMs` | 21.2 ms / **0.1060 ms** | 23.0 ms / **0.1150 ms** |
+| 其中字段写入 `avgFieldWriteMs` | 0.0515 ms | 0.0530 ms |
+| 其中绘制提交 `avgSubmitMs` | 0.0545 ms | 0.0620 ms |
+| 每次均摊 `bufferSubData` / 字节数 / draw 数 | 7 次 / 112 B / 6（min=max=7，draw 恒 6） | 7 次 / 112 B / 6（min=max=7，draw 恒 6） |
+| 状态往返恢复 `stateRestored` | `true`（终态 `selectedCard=2, progress=0.78`） | `true`（同左） |
+
+**耗时口径硬约束（防误读）**：上述 0.1060/0.1150 ms **包含 GL 方法 instrumentation 计数包装与每次迭代多次 `performance.now()` 计时调用开销**，且测量的是桌面 headless Chrome 的 **CPU 字段写入 + GL 命令提交段耗时**，不含 GPU 光栅/合成时延，也不是真机端到端帧时延。它测量的对象是「7 个字段块 + 7 次 `bufferSubData` + 6 次 instanced draw」的批提交，**不是**「定宽数值 HUD 文本槽 L1 单槽 JS ≤0.05ms」路径（该路径走 `updateTextSlot` 且目标 `measureText=0`、`kernel_step=0`）。因此 **0.1060/0.1150 ms 绝不能写成「已满足或证明 M1 单槽 L1 ≤0.05ms 硬门」**；只能作为「批 A 单次局部更新在 112 B 上传 + 6 draw 规模下 CPU 提交开销约 0.1ms 量级（含插桩）」的原型参考点。
+
+### 13.3 像素对拍结果与失败定性【原型实测】
+
+差异定义：逐像素取 RGB 三通道最大绝对差 `maxΔ ∈ [0,255]`；`paintDiffRatio` 报告口径 = `maxΔ > 4` 像素占比（`batch-prototype.json` 中该字段存小数比值，如 `0.0001853202...`，乘以 100 即 **0.0185%**；`paintDiffRatioAny` = `maxΔ > 0` 占比）；`diffAny` = `maxΔ > 0` 像素数与占比；blobs = `maxΔ > 4` 掩码的 4 连通块；diff PNG 由 pixelmatch（`threshold=0.1`、`includeAA=true`）生成。
+
+| 状态 | DPR（图像尺寸） | `diffAny`（`diffAnyPixels`） | `paintDiffRatio`（`maxΔ>4` 像素数） | `maxDelta` | `meanMaxChannelDelta` | blobs 数 / 最大连通块 | pixelmatch 计数 |
+|---|---|---|---:|---:|---:|---|---:|
+| `base` | 1（390×844，329,160 px） | **18.1590%**（59,772 px） | **0.0185%**（61 px） | **186** | 0.1914 | **21 / 17 px** | 26 |
+| `updated` | 1（390×844） | **18.1590%**（59,772 px） | **0.0185%**（61 px） | **186** | 0.1914 | **21 / 17 px** | 26 |
+| `base` | 2（780×1688，1,316,640 px） | **17.8990%**（235,665 px） | **0.0066%**（87 px） | **166** | 0.1835 | **5 / 35 px** | 53 |
+| `updated` | 2（780×1688） | **17.8873%**（235,512 px） | **0.0066%**（87 px） | **166** | 0.1834 | **5 / 35 px** | 53 |
+
+最大连通块 bbox（物理像素坐标 `[x0,y0..x1,y1]`，来自报告 §2，可直接用于 §13.4 定位 primitive）：
+
+- **DPR=1（`base`）**：`size=17px bbox=[201,418..205,430]`、`size=9px bbox=[132,523..138,525]`、`size=8px bbox=[30,578..36,579]`、`size=5px bbox=[198,415..200,417]`、`size=2px bbox=[175,282..175,283]`。
+- **DPR=2（`base`）**：`size=35px bbox=[393,828..408,847]`、`size=17px bbox=[409,848..411,862]`、`size=17px bbox=[60,1157..74,1159]`、`size=11px bbox=[264,1047..271,1050]`、`size=7px bbox=[272,1051..278,1051]`。
+
+分区归因（CSS 像素 rect，base 状态；格式为 `diffAny / >4像素数 / maxΔ / meanMaxΔ`）：
+
+| 分区 | CSS rect `[x,y,w,h]` | DPR=1 | DPR=2 |
+|---|---|---|---|
+| `panelInterior` | `[24,24,342,96]` | 15680 / 0 / 3 / 0.4786 | 61860 / 0 / 2 / 0.4710 |
+| `card0Interior` | `[22,156,96,136]` | 7248 / 0 / 1 / 0.5551 | 27792 / 0 / 1 / 0.5322 |
+| `card1Interior` | `[147,156,96,136]` | 7013 / 8 / 6 / 0.5402 | 27524 / 0 / 4 / 0.5277 |
+| `card2Interior` | `[272,156,96,136]` | 7008 / 0 / 1 / 0.5368 | 28272 / 0 / 1 / 0.5414 |
+| `pillBInterior` | `[176,324,84,22]` | 788 / 12 / 5 / 0.4524 | 3217 / 0 / 3 / 0.4389 |
+| `clipContainers` | `[16,410,190,170]` | **13770 / 41 / 186 / 0.5187** | **55616 / 87 / 166 / 0.4755** |
+| `backgroundBelow600` | `[0,600,390,244]` | 0 / 0 / 0 / 0.0000 | 0 / 0 / 0 / 0.0000 |
+
+事实拆解（结论与假设分开）：
+
+1. **主体渐变内部与背景基本吻合**：`backgroundBelow600` 两 DPR 均 `0/0/maxΔ=0`；`card0Interior`/`card2Interior` 的 `>4` 像素均为 0、`maxΔ=1`（f32 预乘线性插值与 Chrome 8-bit 取整的灰阶 1 级差），这正是 `diffAny ≈ 18%` 但 `paintDiffRatio`（`maxΔ>4`）仅 `0.0185%/0.0066%` 的原因——18% 的像素只是 1 灰阶微差，**不能用 `diffAny` 低占比冒充像素门接近通过**。
+2. **最大尖刺明确集中在嵌套裁剪容器区**：`clipContainers`（CSS `[16,410,190,170]`）贡献了 DPR1 全部 61 个 `>4` 像素中的 **41 个（maxΔ=186）**、DPR2 全部 87 个 `>4` 像素中的 **87 个（maxΔ=166，100%）**，且上列最大 bbox（DPR1 `[201,418..205,430]` 对应 outer 右上圆角外侧、`[132,523..138,525]` 与 `[30,578..36,579]` 对应 inner/outer 底部圆角；DPR2 `[393,828..408,847]` 与 `[409,848..411,862]` 对应 outer 右上/右缘圆角、`[60,1157..74,1159]` 对应底部圆角）全部落在该区域边界。报告归因与原型源码互证（`app.mjs:554-569`、`shader-source.mjs:171-175`）：模板绘制与数据绘制**共用同一个 program 与同一个 VAO/实例缓冲**（模板实例放在 `model.slots` 之后的 2 个尾部槽位，`setInstanceOffset` 改属性字节偏移后 `drawArraysInstanced(TRIANGLE_STRIP, 0, 4, 1)`，`colorMask(false…)` + `disable(BLEND)` + `stencilOp(KEEP, KEEP, INCR)`），片元在 `primMode=0` 下仅执行 `if (a <= 0.0) discard;`（`a` 为解析 SDF 覆盖值），且 context 未开启 `SAMPLE_ALPHA_TO_COVERAGE`、未开逐 sample 着色——因此**只要像素中心 SDF 覆盖 `a>0` 不被 discard，该像素全部 MSAA sample 的 stencil 都会被写成 1**，得到 **1-bit 像素级硬切模板**；而 Chrome 对 `overflow` 圆角裁剪采用解析 AA 半覆盖像素，边界相差最多 1 物理像素，在被裁剪前景与背景高对比处产生 `maxΔ` 166–186。
+3. **裁剪区外仍有少量高值残差待核**：DPR1 `card1Interior` 有 8 个 `>4` 像素（`maxΔ=6`）、`pillBInterior` 有 12 个（`maxΔ=5`），报告归因于选中卡/胶囊的描边弧线与 indicator 边界 AA（裁剪区外合计 20 个 `>4` 像素，DPR2 为 0 个、`maxΔ≤4`）。选中 halo/indicator 与渐变 border 的解析 SDF 覆盖公式是否与 Skia 圆角环 AA 完全一致，仍须按下节步骤逐项核查。
+4. **DPR 带宽缩放已修对**：实例字段保持逻辑 CSS px，顶点阶段以 `u_scale=devicePixelRatio` 把 SDF/圆角/内缩/hole 偏移换算到设备像素再做 `clamp(0.5-d)`，使覆盖带宽恒为 1 物理像素。开发初版若沿用逻辑 px 带宽，DPR2 直边出现 0.25/0.75 覆盖带导致 `>4` 占比高达 **1.85%**；改为设备像素缩放后降到 **0.0066%**，且 DPR2 裁剪区外 `>4` 像素归零。这一正反对照可作为后续 DPR2 AA 回归测试的负例。
+
+**M1 像素门裁决：未通过。** 对照 §0.2 与 [06-QUALITY-GATES-AND-MILESTONES.md](06-QUALITY-GATES-AND-MILESTONES.md)：
+
+- **靶 A（同引擎 IR vs typora 旧管线，停稳 `delta>4=0`、`maxDelta≤2`）**：本原型尚未对 typora 旧管线跑该对拍；并且若 stencil 采用「`a>0` 即写」的 1-bit 模板而旧管线模板也含 AA 样本覆盖差异或反之，圆角 `clipSetId` 边界预期不能达到 `delta>4=0/maxDelta≤2`，必须在统一模板写入规则下重测。
+- **靶 B（对 Chrome golden / 原版 Chrome 参照，`paint`/`inkMass`/`blob`、`inkMassMax=0.15` 不放宽）**：本夹具虽无文本且非游戏 golden，但存在 `maxDelta=186`（DPR1）/`166`（DPR2）、最大连通块 17px/35px、`diffAny` 18.16%/17.90%，说明局部高对比边缘仍有大偏差，不能宣称像素等价通过。即使 `inkMass` 因小面积而可能低于 0.15，局部尖刺与 1-bit stencil 硬边在真实卡牌/圆角容器上必须专项处置并如实报告。
+
+### 13.4 像素尖刺专项排查步骤与无插桩耗时复测计划【待执行】
+
+以下步骤按顺序执行，全部属于后续原型修正任务（**尚未执行，严禁写成已完成**）：
+
+1. **步骤①：用 diff PNG 与 bbox 逐像素聚类，精确映射到具体 primitive**
+   - 读取 `reports/m1/batch-prototype/dpr1/diff.png`、`diff-updated.png` 与 `dpr2/` 同名 PNG（以及原始 `fixture.png`/`prototype.png`），不只看 4 连通块总数：把 `maxΔ>4` 像素连同周围 8 邻域按「所属 clip shape / 圆角弧段（外左上、外右上、内右下等）/ 边直线」做空间聚类。
+   - 将 §13.3 的 bbox（如 DPR1 `[201,418..205,430]`、DPR2 `[393,828..408,847]`）与 `scene-spec.mjs` 中 `clipContainers` 的 outer 圆角矩形、inner 圆角矩形及被裁剪子实例（`a_rect`、`a_r01..r23`、`clipSetId`）做坐标反查，打印每个热点落在哪个 `instanceId`/`paramRow` 的哪条边/角上，确认尖刺是「clip 模板边界本身」还是「被裁剪子图元自身 SDF 多画/少画」叠加造成。
+   - 同时区分 `base` 与 `updated`：DPR2 `updated` 的 `diffAny` 从 235,665 降到 235,512（差 153 像素）而 `maxΔ>4` 与 `maxDelta` 不变，需核对这 153 个像素是否为选中态 indicator/渐变进度变化处的正常色阶差。
+2. **步骤②：核查 selected halo / indicator 与渐变 border 的 AA 与字段一致性**
+   - 对照 `card1Interior`（8 个 `>4`、maxΔ=6）与 `pillBInterior`（12 个 `>4`、maxΔ=5）的 bbox 位置（含 DPR1 的 `[175,282..175,283]` 附近）：核对选中态 halo 外扩半径、`indicator` 尺寸/圆角、胶囊 border `insets` 与 `holeOffset` 是否和 `fixture.css` 的 CSS `box-shadow`/`outline`/`border` 完全同几何。
+   - 重点核 `primMode=1` 环的 `outer*(1-hole)` 与渐变 `primMode=2` 圆角 coverage 在圆弧处的 `u_scale` 换算、内孔圆角 `max(0, outerR - inset)` 公式，以及选中切换时 7 个脏 vec4 是否漏写了某个关联字段（例如 `rect` 或 `r` 未随 halo 外扩同步更新）。用「关闭选中态 / 关闭 border / 关闭 indicator」消融实验分别统计 `>4` 像素数变化，定位贡献者。
+3. **步骤③：检查 stencil 模板裁剪覆盖语义与 fixture overflow 圆角差**
+   - 已核代码根因（`app.mjs:402,554-569` + `shader-source.mjs:171-175`）：模板槽与数据实例同走 `primMode=0` 分支，`a<=0.0` 才 `discard`，`SAMPLE_ALPHA_TO_COVERAGE` 未启用，故 `a∈(0,1)` 的像素中心半覆盖片元把整个像素的 stencil 全部 `INCR` 为 1（模板写入本身变成 1-bit 像素掩码）。下一步对照 §5.1/§5.2 与 typora `clipStencilShapes`（`renderer.js:4502-4509`）核对基线模板写入在该像素上的实际行为（基线同样用 `fill` 写 stencil，故**靶 A 同引擎对拍预期能消掉这部分差异**——尖刺主要是「1-bit 模板 vs Chrome 解析 AA」的跨光栅器差异，而非 IR 相对旧管线的逻辑错误）。
+   - 分两个靶分别验证：a) **同引擎靶 A**——在干净锁窗挂载同一夹具的 typora 旧管线对照臂（含嵌套 `overflow` 圆角裁剪），按 §0.3 包装 GL 计数并做停稳像素对拍，确认 IR `clipSetId` 模板链相对旧管线达到 `delta>4=0/maxDelta≤2`（E1 保持集）；若旧管线模板亦按 MSAA 样本覆盖写入而产生差异，则逐像素对齐 `stencilOp`/`colorMask`/`discard` 规则后再测。b) **跨 Chrome 靶 B**——评估「stencil 仅做保守粗裁剪（外扩 1px 或不裁 AA 边界内环带）+ 片元内对 `clipSet` 圆角 SDF 覆盖率相乘」的混合 AA 方案（实例增加 `clipRow` 索引参数纹理中的裁剪形状行，或利用未占用的 `a_aux2` 字段携带裁剪参数行号——启用 `a_aux2` 后 active attributes 会从 11 变为 12，仍低于声明的 14），使圆角边缘恢复连续解析覆盖。同时核对 `fixture.css` 的 `overflow`/`border-radius` 是否还有 `clip-path` 或 inset 差。任何方案都必须保证「url 背景后 border/文字保留祖先裁剪」（§5.2）与 E2 像素门，不得以放宽 `inkMassMax=0.15` 或 `delta>4` 阈值换绿。
+4. **步骤④：复测无 instrumentation 的纯批写与提交耗时**
+   - 在正式干净独占锁窗（`windowValid=true`、`preChromeCount=0`，或按 M1 指定锁协议）下，提供「计数器关闭 / 计数器开启」双臂：关闭臂移除每次 GL 调用的 JS 包装函数与循环内逐次 `performance.now()`（只在 K=200 整段首尾各取一次 `performance.now()`，另用 `EXT_disjoint_timer_query_webgl2` 或分段少量采样报告 `gpuMs`，不支持时显式记 `null (unsupported)`），测量纯 `applySlotOps`/字段写入 + `mergeDirtyRanges` + 打包映射 + `bufferSubData` 入队的真实 CPU 耗时分布（p50/p95/p99，不只报均值）。
+   - 把「纯批写」与「含 `drawArraysInstanced` 提交」拆开计时，并与 `src/runtime/slots-update.mjs` 的真实 `updateTextSlot`（定宽数值 HUD 槽，固定 `fieldOffset` 写 `SET_F32` + `contentId`）同机对测，按 M1 L1 门核验 `kernel_step=0`、`measureText=0` 与单槽 JS ≤0.05ms；同时报告上传调用次数/字节数与 GL draw 数，确认提速不是靠少传数据或合并跨 `batchKey` run 得来。

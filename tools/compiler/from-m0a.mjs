@@ -45,6 +45,11 @@ export function sha256Hex(bytes) {
   return createHash('sha256').update(bytes).digest('hex');
 }
 
+function normalizeReportBytesLf(bytes) {
+  const text = Buffer.from(bytes).toString('utf8').replace(/\r\n?/g, '\n');
+  return Buffer.from(text, 'utf8');
+}
+
 function hex32(v) {
   return `0x${(v >>> 0).toString(16).padStart(8, '0')}`;
 }
@@ -392,7 +397,7 @@ export function compileM0aReportToAir1(m0aReport, options = {}) {
     throw new TypeError('compileM0aReportToAir1: expected parsed m0a-results.json with games array');
   }
   const reportBytes = options.reportBytes
-    ? Buffer.from(options.reportBytes)
+    ? normalizeReportBytesLf(options.reportBytes)
     : Buffer.from(JSON.stringify(m0aReport), 'utf8');
   const sourceReportSha256 = sha256Hex(reportBytes);
   const sourceSchemaVersion = m0aReport.schemaVersion || null;
@@ -606,8 +611,8 @@ export function compileM0aReportToAir1(m0aReport, options = {}) {
 
 export function loadM0aReport(reportPath = DEFAULT_M0A_REPORT_PATH) {
   const abs = path.resolve(reportPath);
-  const buf = fs.readFileSync(abs);
-  return { report: JSON.parse(buf.toString('utf8')), reportBytes: buf, absolutePath: abs };
+  const reportBytes = normalizeReportBytesLf(fs.readFileSync(abs));
+  return { report: JSON.parse(reportBytes.toString('utf8')), reportBytes, absolutePath: abs };
 }
 
 export function writeCompiledIrArtifacts(options = {}) {

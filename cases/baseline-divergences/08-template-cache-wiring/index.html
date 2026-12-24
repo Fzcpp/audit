@@ -1,0 +1,167 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>08-template-cache-wiring</title>
+  <style>
+    body { margin: 0; padding: 12px; font: 16px/1.4 monospace; background: #ffffff; color: #111827; }
+    #counter { display: inline-block; font-family: monospace; font-size: 20px; }
+    pre { font-size: 11px; white-space: pre-wrap; }
+  </style>
+</head>
+<body>
+  <h3>A8 · TemplateCache 死接线与纯文本增量更新观测</h3>
+  <div id="counter-box"><span id="counter">0</span></div>
+  <button id="count-btn" type="button">count</button>
+  <pre id="out"></pre>
+  <script>
+    (async function () {
+      var CASE_ID = '08-template-cache-wiring';
+      var checks = [];
+      var evidence = {};
+      function add(id, claim, expected, actual, detail) {
+        if (expected === undefined) expected = "<undefined>";
+        if (actual === undefined) actual = "<undefined>";
+        var pass = false;
+        try { pass = JSON.stringify(actual) === JSON.stringify(expected); } catch (_) { pass = actual === expected; }
+        checks.push({ id: id, claim: claim, expected: expected, actual: actual, pass: !!pass, detail: detail || '' });
+      }
+      function safe(fn) { try { return { ok: true, value: fn() }; } catch (e) { return { ok: false, error: String(e && e.message || e) }; } }
+      function nextFrame() { return new Promise(function (r) { requestAnimationFrame(function () { r(); }); }); }
+
+      try {
+        var hostGlobal = typeof globalThis !== 'undefined' ? globalThis : window;
+        var counter = document.getElementById('counter');
+        var traceEnabled = false;
+        try {
+          if (Array.isArray(hostGlobal.__typoraLayoutTrace) || hostGlobal.__typora) {
+            if (!Array.isArray(hostGlobal.__typoraLayoutTrace)) hostGlobal.__typoraLayoutTrace = [];
+            traceEnabled = Array.isArray(hostGlobal.__typoraLayoutTrace);
+          }
+        } catch (_) { traceEnabled = false; }
+
+        var frameTimes = [];
+        var updatesApplied = 0;
+        var t0 = (hostGlobal.performance && hostGlobal.performance.now) ? hostGlobal.performance.now() : Date.now();
+        for (var i = 1; i <= 100; i += 1) {
+          counter.textContent = String(i);
+          if (counter.textContent === String(i)) updatesApplied += 1;
+          if (i % 10 === 0) {
+            var f0 = (hostGlobal.performance && hostGlobal.performance.now) ? hostGlobal.performance.now() : Date.now();
+            await nextFrame();
+            var f1 = (hostGlobal.performance && hostGlobal.performance.now) ? hostGlobal.performance.now() : Date.now();
+            frameTimes.push(Math.round((f1 - f0) * 100) / 100);
+          }
+        }
+        await nextFrame();
+        var totalMs = Math.round(((hostGlobal.performance && hostGlobal.performance.now) ? hostGlobal.performance.now() : Date.now()) - t0);
+
+        add('text-node-100-updates-applied-synchronously', 'Each of 100 sequential textContent assignments reads back the assigned string immediately', 100, updatesApplied);
+        add('final-counter-text-is-100', 'After 100 increments, counter.textContent is exactly "100"', '100', counter.textContent);
+        add('text-node-single-child-preserved', 'Repeated textContent writes replace content rather than accumulating duplicate child text nodes', 1, counter.childNodes ? counter.childNodes.length : -1);
+
+        counter.textContent = '1111';
+        await nextFrame();
+        var monoW1 = counter.getBoundingClientRect().width;
+        counter.textContent = '8888';
+        await nextFrame();
+        var monoW2 = counter.getBoundingClientRect().width;
+        add('equal-length-monospace-text-keeps-box-width', 'Replacing 4 digits "1111" with "8888" in monospace keeps the line box width (layout output stays correct)', true, Math.abs(monoW1 - monoW2) < 1, 'w1=' + monoW1 + ', w2=' + monoW2);
+
+        var btn = document.getElementById('count-btn');
+        var clickCount = 0;
+        btn.addEventListener('click', function () { clickCount += 1; });
+        for (var k = 0; k < 20; k += 1) {
+          btn.dispatchEvent(new Event('click', { bubbles: true, cancelable: true }));
+        }
+        add('twenty-synthetic-click-events-counted', 'DOM event dispatch remains correct while text counter updates are interleaved (20 clicks observed)', 20, clickCount);
+
+        counter.textContent = '100';
+
+        var traceSummary = { enabled: traceEnabled, records: 0, maxTemplateEntries: null, maxTemplateHits: null, oneUpsertFrames: 0 };
+        try {
+          var trace = Array.isArray(hostGlobal.__typoraLayoutTrace) ? hostGlobal.__typoraLayoutTrace : [];
+          traceSummary.records = trace.length;
+          var maxEntries = 0, maxHits = 0, sawEntriesField = false, oneUpsert = 0;
+          for (var j = 0; j < trace.length; j += 1) {
+            var row = trace[j] || {};
+            if (typeof row.templateEntries === 'number') { sawEntriesField = true; if (row.templateEntries > maxEntries) maxEntries = row.templateEntries; }
+            if (typeof row.templateHits === 'number' && row.templateHits > maxHits) maxHits = row.templateHits;
+            if (row.upserts === 1) oneUpsert += 1;
+          }
+          traceSummary.maxTemplateEntries = sawEntriesField ? maxEntries : null;
+          traceSummary.maxTemplateHits = sawEntriesField ? maxHits : null;
+          traceSummary.oneUpsertFrames = oneUpsert;
+        } catch (e) { traceSummary.error = String(e && e.message || e); }
+
+        evidence.textUpdateMsTotal = totalMs;
+        evidence.sampledFrameDeltasMs = frameTimes;
+        evidence.maxSampledRafIntervalMs = frameTimes.length ? Math.max.apply(null, frameTimes) : 0;
+        evidence.longTaskObserverSupported = safe(function () { return typeof PerformanceObserver === 'function' && PerformanceObserver.supportedEntryTypes && PerformanceObserver.supportedEntryTypes.indexOf('longtask') >= 0; }).value === true;
+        evidence.typographyTrace = traceSummary;
+        evidence.typoBootPresent = !!(hostGlobal.__typora);
+        evidence.typoStats = hostGlobal.__typora && hostGlobal.__typora.stats ? { layouts: hostGlobal.__typora.stats.layouts, paints: hostGlobal.__typora.stats.paints } : null;
+        evidence.lastFrameDiagnostics = safe(function () {
+          var lf = hostGlobal.__typora && hostGlobal.__typora.lastFrame;
+          if (!lf) return null;
+          return { frameMs: lf.frameMs, layoutMs: lf.layoutMs, layoutKind: lf.layoutKind, paintMs: lf.paintMs, collectMs: lf.collectMs, diagBuildRunMs: lf.diagBuildRunMs };
+        }).value || null;
+        window.__templateExternalProbe = function () {
+          var c = document.getElementById('counter');
+          c.textContent = String(Date.now() % 100000);
+          return {
+            templateEntries: traceSummary.maxTemplateEntries,
+            layoutTraceLength: Array.isArray(hostGlobal.__typoraLayoutTrace) ? hostGlobal.__typoraLayoutTrace.length : null,
+            lastFrame: hostGlobal.__typora && hostGlobal.__typora.lastFrame ? { layoutKind: hostGlobal.__typora.lastFrame.layoutKind, layoutMs: hostGlobal.__typora.lastFrame.layoutMs } : null
+          };
+        };
+
+        window.__divergenceEvidence = evidence;
+        var passCount = checks.filter(function (c) { return c.pass; }).length;
+        var result = {
+          caseId: CASE_ID,
+          title: 'A8 Rust TemplateCache 死接线 / DeckOps8 纯文本 1-upsert 快路径恒不触发（输出正确性对照 + 内部指标探针）',
+          mode: 'chrome-native',
+          checks: checks,
+          evidence: evidence,
+          expectedEvidence: {
+            chromeNative: 'Chrome 原生无 typora TemplateCache；DOM 正确性 checks 应全部 pass，typographyTrace.records 为 0',
+            typoraBaseline: '按 08 文档 A8 静态结论，typo 回退通用 Delta 输出同样正确（checks 可全 pass），但 __typoraLayoutTrace 中 templateEntries 最大值恒 0、templateHits 恒 0（死接线与快路径 0 命中由 evidence.typographyTrace 证明，不伪造 DOM 断言）'
+          },
+          externalProbes: ['typoraLayoutTrace', 'typoraMetrics', 'templateExternalProbe'],
+          summary: { passCount: passCount, total: checks.length }
+        };
+        window.__divergenceResult = result;
+        globalThis.__divergenceResult = result;
+        document.title = 'DONE:' + CASE_ID + ':' + passCount + '/' + checks.length;
+        var pre = document.getElementById('out');
+        if (pre) pre.textContent = JSON.stringify(result, null, 2);
+        try {
+          var hostDoc = globalThis.__hostDocument;
+          if (hostDoc && hostDoc !== document) {
+            hostDoc.title = document.title;
+            var hp = hostDoc.getElementById('out');
+            if (hp) hp.textContent = pre ? pre.textContent : JSON.stringify(result);
+          }
+        } catch (_) {}
+      } catch (err) {
+        var passCount2 = checks.filter(function (c) { return c.pass; }).length;
+        var fallback = {
+          caseId: CASE_ID,
+          title: 'A8 template cache wiring',
+          mode: 'chrome-native',
+          checks: checks.concat([{ id: 'harness-uncaught-error', claim: 'fixture script completes without uncaught exception', expected: null, actual: String(err && err.stack || err), pass: false, detail: 'fatal' }]),
+          evidence: evidence,
+          summary: { passCount: passCount2, total: checks.length + 1 }
+        };
+        window.__divergenceResult = fallback;
+        globalThis.__divergenceResult = fallback;
+        document.title = 'DONE:' + CASE_ID + ':' + fallback.summary.passCount + '/' + fallback.summary.total;
+        var pre2 = document.getElementById('out');
+        if (pre2) pre2.textContent = JSON.stringify(fallback, null, 2);
+      }
+    })();
+  </script>
+</body>
+</html>

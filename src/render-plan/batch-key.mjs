@@ -1,0 +1,975 @@
+// Pure JS batchKey packing/unpacking, blend-state/decoding enums, and clipSetId interning.
+// Layout follows audit/docs/03-RENDERING-AND-BATCHING.md §2.3 and §5.2. No Node built-ins.
+
+export const U32_MAX = 0xffffffff;
+
+export const PROGRAM_KIND = Object.freeze({
+  VEC_A: 0,
+  TEX_B: 1,
+  CLIP_TEXT_B: 2,
+  VEC_FILTER_A: 3,
+});
+
+export const PROGRAM_FAMILY = Object.freeze({
+  VEC_A: 'vec-a',
+  TEX_B: 'tex-b',
+  CLIP_TEXT_B: 'clip-text-b',
+  VEC_FILTER_A: 'vec-filter-a',
+});
+
+export const PROGRAM_FAMILY_NAMES = Object.freeze([
+  PROGRAM_FAMILY.VEC_A,
+  PROGRAM_FAMILY.TEX_B,
+  PROGRAM_FAMILY.CLIP_TEXT_B,
+  PROGRAM_FAMILY.VEC_FILTER_A,
+]);
+
+const PROGRAM_FAMILY_ALIASES = new Map([
+  ['vec-a', 0], ['veca', 0], ['vec', 0], ['batch-a', 0], ['vec-batch', 0],
+  ['tex-b', 1], ['texb', 1], ['tex', 1], ['texture', 1], ['texture-b', 1], ['glyph', 1],
+  ['clip-text-b', 2], ['clip-text', 2], ['cliptext', 2], ['text-clip', 2], ['clip:text', 2], ['dual-texture', 2],
+  ['vec-filter-a', 3], ['vec-filter', 3], ['filter-a', 3], ['vecfilter', 3],
+]);
+
+export const SAMPLER_MODE = Object.freeze({
+  TEXTURE_2D: 0,
+  TEXTURE_2D_ARRAY: 1,
+  DUAL_TEXTURE: 2,
+});
+
+const SAMPLER_MODE_ALIASES = new Map([
+  ['single', 0], ['texture-2d', 0], ['texture2d', 0], ['2d', 0],
+  ['array', 1], ['texture-2d-array', 1], ['texture2darray', 1], ['2d-array', 1],
+  ['dual', 2], ['dual-texture', 2], ['clip-text', 2], ['two-texture', 2],
+]);
+
+export const BLEND_FACTOR = Object.freeze({
+  ZERO: 0,
+  ONE: 1,
+  SRC_ALPHA: 0x0302,
+  ONE_MINUS_SRC_ALPHA: 0x0303,
+});
+
+export const BLEND_STATE = Object.freeze({
+  STRAIGHT_ALPHA: 0,
+  PREMULT_ACCUMULATE: 1,
+  PREMULT_OVER: 2,
+  NONE: 3,
+});
+
+export const BLEND_MODE = Object.freeze({
+  STRAIGHT_ALPHA: 'straight-alpha',
+  PREMULT_ACCUMULATE: 'premult-accumulate',
+  PREMULT_OVER: 'premult-over',
+  NONE: 'none',
+});
+
+export const BLEND_STATE_NAMES = Object.freeze([
+  BLEND_MODE.STRAIGHT_ALPHA,
+  BLEND_MODE.PREMULT_ACCUMULATE,
+  BLEND_MODE.PREMULT_OVER,
+  BLEND_MODE.NONE,
+]);
+
+export const BLEND_STATE_FACTORS = Object.freeze({
+  0: Object.freeze({ srcRGB: 'SRC_ALPHA', dstRGB: 'ONE_MINUS_SRC_ALPHA', srcAlpha: 'SRC_ALPHA', dstAlpha: 'ONE_MINUS_SRC_ALPHA' }),
+  1: Object.freeze({ srcRGB: 'SRC_ALPHA', dstRGB: 'ONE_MINUS_SRC_ALPHA', srcAlpha: 'ONE', dstAlpha: 'ONE_MINUS_SRC_ALPHA' }),
+  2: Object.freeze({ srcRGB: 'ONE', dstRGB: 'ONE_MINUS_SRC_ALPHA', srcAlpha: 'ONE', dstAlpha: 'ONE_MINUS_SRC_ALPHA' }),
+  3: Object.freeze({ srcRGB: 'ONE', dstRGB: 'ZERO', srcAlpha: 'ONE', dstAlpha: 'ZERO' }),
+});
+
+export const PASS_ISLAND_KIND = Object.freeze({
+  NONE: 0,
+  GROUP: 1,
+  MASK: 2,
+  FILTER: 3,
+  BACKDROP: 4,
+  CACHE: 5,
+});
+
+export const PASS_ISLAND_KIND_NAMES = Object.freeze(['none', 'group', 'mask', 'filter', 'backdrop', 'cache']);
+
+const PASS_ISLAND_KIND_ALIASES = new Map([
+  ['group', 1], ['opacity', 1], ['opacity-group', 1], ['island-1', 1],
+  ['mask', 2],
+  ['filter', 3], ['multi-filter', 3], ['subtree-filter', 3],
+  ['backdrop', 4], ['backdrop-filter', 4],
+  ['cache', 5], ['shadow', 5], ['shadow-cache', 5], ['clip-text', 5], ['textclip', 5],
+]);
+
+const BLEND_NAME_ALIASES = new Map([
+  ['straight-alpha', 0], ['straight', 0], ['straight_alpha', 0], ['src-alpha', 0], ['src_alpha', 0],
+  ['srcalpha', 0], ['normal', 0], ['source-alpha', 0], ['0', 0],
+  ['premult-accumulate', 1], ['premult_accumulate', 1], ['premult', 1], ['accumulate', 1],
+  ['premultiplied', 1], ['layer', 1], ['blend-func-separate', 1], ['1', 1],
+  ['premult-over', 2], ['premult_over', 2], ['over', 2], ['premultiplied-over', 2], ['2', 2],
+  ['none', 3], ['disabled', 3], ['no-blend', 3], ['off', 3], ['overwrite', 3], ['3', 3],
+]);
+
+const FACTOR_CODES = new Map([
+  ['ZERO', BLEND_FACTOR.ZERO], ['0', BLEND_FACTOR.ZERO], [0, BLEND_FACTOR.ZERO],
+  ['ONE', BLEND_FACTOR.ONE], ['1', BLEND_FACTOR.ONE], [1, BLEND_FACTOR.ONE],
+  ['SRC_ALPHA', BLEND_FACTOR.SRC_ALPHA], ['SRC-ALPHA', BLEND_FACTOR.SRC_ALPHA], ['SRCALPHA', BLEND_FACTOR.SRC_ALPHA],
+  [BLEND_FACTOR.SRC_ALPHA, BLEND_FACTOR.SRC_ALPHA],
+  ['ONE_MINUS_SRC_ALPHA', BLEND_FACTOR.ONE_MINUS_SRC_ALPHA], ['ONE-MINUS-SRC-ALPHA', BLEND_FACTOR.ONE_MINUS_SRC_ALPHA],
+  ['ONEMINUSSRCALPHA', BLEND_FACTOR.ONE_MINUS_SRC_ALPHA], [BLEND_FACTOR.ONE_MINUS_SRC_ALPHA, BLEND_FACTOR.ONE_MINUS_SRC_ALPHA],
+]);
+
+function requireInteger(value, min, max, label) {
+  if (typeof value !== 'number' || !Number.isInteger(value) || value < min || value > max) {
+    throw new RangeError(`${label}: expected integer in [${min}, ${max}], got ${String(value)}`);
+  }
+  return value;
+}
+
+function isTypedArray(value) {
+  return value != null && ArrayBuffer.isView(value) && typeof value.length === 'number';
+}
+
+function requireArrayLike(value, label) {
+  if (value == null || typeof value !== 'object' || typeof value.length !== 'number') {
+    throw new TypeError(`${label}: expected array-like value`);
+  }
+  return value;
+}
+
+export function normalizeProgramKind(input) {
+  if (typeof input === 'number') return requireInteger(input, 0, 7, 'programKind');
+  if (typeof input === 'string') {
+    const key = input.trim().toLowerCase();
+    if (PROGRAM_FAMILY_ALIASES.has(key)) return PROGRAM_FAMILY_ALIASES.get(key);
+    if (/^[0-7]$/.test(key)) return Number(key);
+  }
+  throw new RangeError(`programFamily: unsupported value ${String(input)}`);
+}
+
+export function programFamilyName(kind) {
+  const k = requireInteger(kind, 0, 7, 'programKind');
+  return k <= 3 ? PROGRAM_FAMILY_NAMES[k] : `kind-${k}`;
+}
+
+export function normalizeSamplerMode(input) {
+  if (input === undefined || input === null) return undefined;
+  if (typeof input === 'number') return requireInteger(input, 0, 7, 'samplerMode');
+  if (typeof input === 'string') {
+    const key = input.trim().toLowerCase();
+    if (SAMPLER_MODE_ALIASES.has(key)) return SAMPLER_MODE_ALIASES.get(key);
+    if (/^[0-7]$/.test(key)) return Number(key);
+  }
+  throw new RangeError(`samplerMode: unsupported value ${String(input)}`);
+}
+
+function normalizeFactor(value, label) {
+  if (typeof value === 'string') {
+    const key = value.trim().toUpperCase().replace(/\s+/g, '_');
+    if (FACTOR_CODES.has(key)) return FACTOR_CODES.get(key);
+    throw new RangeError(`${label}: unsupported blend factor ${String(value)}`);
+  }
+  if (FACTOR_CODES.has(value)) return FACTOR_CODES.get(value);
+  throw new RangeError(`${label}: unsupported blend factor ${String(value)}`);
+}
+
+function blendStateFromFactors(input) {
+  let srcRGB;
+  let dstRGB;
+  let srcAlpha;
+  let dstAlpha;
+  if (isTypedArray(input) || Array.isArray(input)) {
+    if (input.length < 2 || input.length > 4) throw new RangeError('blendMode factors array must have 2..4 entries');
+    srcRGB = input[0];
+    dstRGB = input[1];
+    srcAlpha = input.length >= 3 ? input[2] : input[0];
+    dstAlpha = input.length >= 4 ? input[3] : input[1];
+  } else if (input && typeof input === 'object') {
+    srcRGB = input.srcRGB !== undefined ? input.srcRGB : (input.srcRgb !== undefined ? input.srcRgb : input.src);
+    dstRGB = input.dstRGB !== undefined ? input.dstRGB : (input.dstRgb !== undefined ? input.dstRgb : input.dst);
+    srcAlpha = input.srcAlpha !== undefined ? input.srcAlpha : (input.srcA !== undefined ? input.srcA : srcRGB);
+    dstAlpha = input.dstAlpha !== undefined ? input.dstAlpha : (input.dstA !== undefined ? input.dstA : dstRGB);
+    if (srcRGB === undefined || dstRGB === undefined) {
+      throw new TypeError('blendMode factors object requires srcRGB/dstRGB');
+    }
+  } else {
+    throw new TypeError('blendMode factors must be an array or object');
+  }
+  const tuple = [
+    normalizeFactor(srcRGB, 'srcRGB'),
+    normalizeFactor(dstRGB, 'dstRGB'),
+    normalizeFactor(srcAlpha, 'srcAlpha'),
+    normalizeFactor(dstAlpha, 'dstAlpha'),
+  ];
+  for (const state of [0, 1, 2, 3]) {
+    const f = BLEND_STATE_FACTORS[state];
+    if (
+      normalizeFactor(f.srcRGB, 'srcRGB') === tuple[0]
+      && normalizeFactor(f.dstRGB, 'dstRGB') === tuple[1]
+      && normalizeFactor(f.srcAlpha, 'srcAlpha') === tuple[2]
+      && normalizeFactor(f.dstAlpha, 'dstAlpha') === tuple[3]
+    ) {
+      return state;
+    }
+  }
+  throw new RangeError(`blendMode factors do not map to a batchKey blendState: ${tuple.join(',')}`);
+}
+
+export function normalizeBlendState(input) {
+  if (input === undefined || input === null) return BLEND_STATE.STRAIGHT_ALPHA;
+  if (typeof input === 'number') return requireInteger(input, 0, 3, 'blendState');
+  if (typeof input === 'string') {
+    const key = input.trim().toLowerCase();
+    if (BLEND_NAME_ALIASES.has(key)) return BLEND_NAME_ALIASES.get(key);
+    const compact = key.replace(/\s+/g, '-');
+    if (BLEND_NAME_ALIASES.has(compact)) return BLEND_NAME_ALIASES.get(compact);
+    throw new RangeError(`blendMode: unsupported value ${String(input)}`);
+  }
+  if (typeof input === 'object') return blendStateFromFactors(input);
+  throw new TypeError(`blendMode: expected number/string/factors, got ${typeof input}`);
+}
+
+export function blendModeName(blendState) {
+  return BLEND_STATE_NAMES[requireInteger(blendState, 0, 3, 'blendState')];
+}
+
+export function normalizeTextureSet(value) {
+  if (value === undefined || value === null) return { texBinding: 0, auxTexId: 0, samplerMode: undefined };
+  if (typeof value === 'number') {
+    return {
+      texBinding: requireInteger(value, 0, 0xffff, 'textureSet'),
+      auxTexId: 0,
+      samplerMode: undefined,
+    };
+  }
+  if (Array.isArray(value) || isTypedArray(value)) {
+    if (value.length === 0) return { texBinding: 0, auxTexId: 0, samplerMode: undefined };
+    if (value.length > 2) throw new RangeError('textureSet: array may hold at most [texBinding, auxTexId]');
+    const texBinding = requireInteger(value[0], 0, 0xffff, 'textureSet[0]');
+    const auxTexId = value.length === 2 ? requireInteger(value[1], 0, 0xff, 'textureSet[1]') : 0;
+    return { texBinding, auxTexId, samplerMode: undefined };
+  }
+  if (typeof value === 'object') {
+    const rawBinding = value.texBinding !== undefined ? value.texBinding
+      : (value.primary !== undefined ? value.primary
+        : (value.texture0 !== undefined ? value.texture0 : (value.binding !== undefined ? value.binding : 0)));
+    const rawAux = value.auxTexId !== undefined ? value.auxTexId
+      : (value.aux !== undefined ? value.aux
+        : (value.texture1 !== undefined ? value.texture1 : (value.auxBinding !== undefined ? value.auxBinding : 0)));
+    return {
+      texBinding: requireInteger(rawBinding, 0, 0xffff, 'textureSet.texBinding'),
+      auxTexId: requireInteger(rawAux, 0, 0xff, 'textureSet.auxTexId'),
+      samplerMode: value.samplerMode !== undefined ? normalizeSamplerMode(value.samplerMode) : undefined,
+    };
+  }
+  throw new TypeError(`textureSet: unsupported value ${String(value)}`);
+}
+
+export function packPassIslandId(kind, slot) {
+  const code = normalizePassIslandKind(kind);
+  const slotId = requireInteger(slot, 1, 63, 'passIsland.id');
+  return code * 64 + slotId;
+}
+
+export function normalizePassIslandKind(kind) {
+  if (typeof kind === 'number') return requireInteger(kind, 1, 7, 'passIsland.kind');
+  if (typeof kind === 'string') {
+    const key = kind.trim().toLowerCase();
+    if (PASS_ISLAND_KIND_ALIASES.has(key)) return PASS_ISLAND_KIND_ALIASES.get(key);
+    if (/^[1-7]$/.test(key)) return Number(key);
+  }
+  throw new RangeError(`passIsland.kind: unsupported value ${String(kind)}`);
+}
+
+export function passIslandKindName(kindCode) {
+  return PASS_ISLAND_KIND_NAMES[requireInteger(kindCode, 0, 7, 'passIsland.kindCode')] || `kind-${kindCode}`;
+}
+
+export function decodePassIslandId(passIslandId) {
+  if (passIslandId === undefined || passIslandId === null || passIslandId === 0) return null;
+  const id = requireInteger(passIslandId, 1, 0xffffffff, 'passIslandId');
+  const slot = id % 64;
+  const kindCode = Math.floor(id / 64);
+  if (slot < 1 || kindCode < 1 || kindCode > 7) {
+    throw new RangeError(`passIslandId: malformed encoded island id ${id}`);
+  }
+  return { kindCode, kind: passIslandKindName(kindCode), slot, passIslandId: id };
+}
+
+export function normalizePassIsland(input) {
+  if (input === undefined || input === null) return null;
+  let kindRaw;
+  let slotRaw;
+  if (typeof input === 'number') {
+    kindRaw = 'group';
+    slotRaw = input;
+  } else if (Array.isArray(input) || isTypedArray(input)) {
+    if (input.length !== 2) throw new RangeError('passIsland: array form must be [kind, id]');
+    kindRaw = input[0];
+    slotRaw = input[1];
+  } else if (typeof input === 'object') {
+    kindRaw = input.kind !== undefined ? input.kind : input.passKind;
+    slotRaw = input.id !== undefined ? input.id : (input.slot !== undefined ? input.slot : input.targetId);
+  } else {
+    throw new TypeError(`passIsland: unsupported value ${String(input)}`);
+  }
+  if (kindRaw === undefined || kindRaw === null) throw new TypeError('passIsland: missing kind');
+  const kindCode = normalizePassIslandKind(kindRaw);
+  const slot = requireInteger(slotRaw, 1, 63, 'passIsland.id');
+  return Object.freeze({
+    kindCode,
+    kind: passIslandKindName(kindCode),
+    slot,
+    targetId: slot,
+    passIslandId: kindCode * 64 + slot,
+  });
+}
+
+export const BATCH_KEY_WORD_COUNT = 3;
+
+export const BATCH_KEY_FIELDS = Object.freeze([
+  Object.freeze({ name: 'programKind', word: 0, shift: 0, width: 3 }),
+  Object.freeze({ name: 'samplerMode', word: 0, shift: 3, width: 3 }),
+  Object.freeze({ name: 'targetId', word: 0, shift: 6, width: 6 }),
+  Object.freeze({ name: 'blendState', word: 0, shift: 12, width: 2 }),
+  Object.freeze({ name: 'scissorId', word: 0, shift: 14, width: 8 }),
+  Object.freeze({ name: 'fragVariant', word: 0, shift: 22, width: 4 }),
+  Object.freeze({ name: 'reserved0', word: 0, shift: 26, width: 6 }),
+  Object.freeze({ name: 'clipSetId', word: 1, shift: 0, width: 32 }),
+  Object.freeze({ name: 'texBinding', word: 2, shift: 0, width: 16 }),
+  Object.freeze({ name: 'auxTexId', word: 2, shift: 16, width: 8 }),
+  Object.freeze({ name: 'reserved2', word: 2, shift: 24, width: 8 }),
+]);
+
+export const STYLE_STATE_KEY_MAP = Object.freeze({
+  programFamily: Object.freeze({ batchField: 'programKind', kind: 'enum', values: PROGRAM_FAMILY }),
+  blendMode: Object.freeze({ batchField: 'blendState', kind: 'enum', values: BLEND_MODE }),
+  textureSet: Object.freeze({ batchField: Object.freeze(['texBinding', 'auxTexId']), kind: 'binding' }),
+  clipSetId: Object.freeze({ batchField: 'clipSetId', kind: 'interned-u32' }),
+  scissorId: Object.freeze({ batchField: 'scissorId', kind: 'u8' }),
+  passIsland: Object.freeze({ batchField: 'targetId', kind: 'island-slot' }),
+  flags: Object.freeze({ batchField: 'fragVariant', kind: 'u4' }),
+  opacity: Object.freeze({ batchField: null, kind: 'per-instance', note: 'opacity is an instance field and never enters batchKey' }),
+});
+
+function hasOwn(obj, key) {
+  return Object.prototype.hasOwnProperty.call(obj, key);
+}
+
+function checkReservedInput(input) {
+  for (const key of ['reserved', 'reserved0', 'reservedWord0', 'reserved2', 'reservedWord2', 'reservedBits']) {
+    if (hasOwn(input, key) && input[key] !== undefined) {
+      const v = input[key];
+      if (v !== 0) throw new RangeError(`batchKey: reserved bits must be zero (${key}=${String(v)})`);
+    }
+  }
+}
+
+function isPackedShape(value) {
+  return Boolean(value) && typeof value === 'object'
+    && value.word0 !== undefined && value.word1 !== undefined && value.word2 !== undefined
+    && value.programKind === undefined && value.programFamily === undefined
+    && value.blendMode === undefined && value.blendState === undefined
+    && value.textureSet === undefined && value.clipSetId === undefined;
+}
+
+export function normalizeBatchKey(input) {
+  if (!input || typeof input !== 'object') throw new TypeError('normalizeBatchKey: expected an object');
+  if (isPackedShape(input)) return normalizeBatchKey(unpackBatchKey(input));
+  checkReservedInput(input);
+
+  const programKindRaw = input.programFamily !== undefined ? input.programFamily
+    : (input.programKind !== undefined ? input.programKind : PROGRAM_KIND.VEC_A);
+  const programKind = normalizeProgramKind(programKindRaw);
+
+  let blendState;
+  const hasBlendMode = input.blendMode !== undefined;
+  const hasBlendState = input.blendState !== undefined;
+  if (hasBlendMode && hasBlendState) {
+    const fromMode = normalizeBlendState(input.blendMode);
+    const fromState = requireInteger(input.blendState, 0, 3, 'blendState');
+    if (fromMode !== fromState) {
+      throw new RangeError(`normalizeBatchKey: blendMode/blendState mismatch (${fromMode} vs ${fromState})`);
+    }
+    blendState = fromMode;
+  } else if (hasBlendMode) {
+    blendState = normalizeBlendState(input.blendMode);
+  } else if (hasBlendState) {
+    blendState = requireInteger(input.blendState, 0, 3, 'blendState');
+  } else {
+    blendState = BLEND_STATE.STRAIGHT_ALPHA;
+  }
+
+  let textureSet;
+  if (input.textureSet !== undefined) {
+    textureSet = normalizeTextureSet(input.textureSet);
+    if (input.texBinding !== undefined && requireInteger(input.texBinding, 0, 0xffff, 'texBinding') !== textureSet.texBinding) {
+      throw new RangeError('normalizeBatchKey: textureSet/texBinding mismatch');
+    }
+    if (input.auxTexId !== undefined && requireInteger(input.auxTexId, 0, 0xff, 'auxTexId') !== textureSet.auxTexId) {
+      throw new RangeError('normalizeBatchKey: textureSet/auxTexId mismatch');
+    }
+  } else {
+    textureSet = {
+      texBinding: input.texBinding !== undefined ? requireInteger(input.texBinding, 0, 0xffff, 'texBinding') : 0,
+      auxTexId: input.auxTexId !== undefined ? requireInteger(input.auxTexId, 0, 0xff, 'auxTexId') : 0,
+      samplerMode: undefined,
+    };
+  }
+
+  let targetId;
+  if (input.passIsland !== undefined && input.passIsland !== null) {
+    const island = normalizePassIsland(input.passIsland);
+    targetId = island.targetId;
+    if (input.targetId !== undefined && requireInteger(input.targetId, 0, 63, 'targetId') !== targetId) {
+      throw new RangeError('normalizeBatchKey: passIsland/targetId mismatch');
+    }
+  } else {
+    targetId = input.targetId !== undefined ? requireInteger(input.targetId, 0, 63, 'targetId') : 0;
+  }
+
+  const samplerModeRaw = input.samplerMode !== undefined ? input.samplerMode : textureSet.samplerMode;
+  let samplerMode;
+  if (samplerModeRaw !== undefined) samplerMode = normalizeSamplerMode(samplerModeRaw);
+  else if (programKind === PROGRAM_KIND.CLIP_TEXT_B) samplerMode = SAMPLER_MODE.DUAL_TEXTURE;
+  else if (textureSet.auxTexId > 0) samplerMode = SAMPLER_MODE.DUAL_TEXTURE;
+  else samplerMode = SAMPLER_MODE.TEXTURE_2D;
+
+  let fragVariantRaw = 0;
+  if (input.fragVariant !== undefined && input.flags !== undefined) {
+    const a = requireInteger(input.fragVariant, 0, 15, 'fragVariant');
+    const b = requireInteger(input.flags, 0, 15, 'flags');
+    if (a !== b) throw new RangeError('normalizeBatchKey: fragVariant/flags mismatch');
+    fragVariantRaw = a;
+  } else if (input.fragVariant !== undefined) {
+    fragVariantRaw = requireInteger(input.fragVariant, 0, 15, 'fragVariant');
+  } else if (input.flags !== undefined) {
+    fragVariantRaw = requireInteger(input.flags, 0, 15, 'flags');
+  }
+
+  return {
+    programKind,
+    samplerMode,
+    targetId,
+    blendState,
+    scissorId: input.scissorId !== undefined ? requireInteger(input.scissorId, 0, 0xff, 'scissorId') : 0,
+    fragVariant: fragVariantRaw,
+    clipSetId: input.clipSetId !== undefined ? requireInteger(input.clipSetId, 0, U32_MAX, 'clipSetId') : 0,
+    texBinding: textureSet.texBinding,
+    auxTexId: textureSet.auxTexId,
+  };
+}
+
+export function packBatchKey(input) {
+  if (isPackedShape(input)) {
+    const [word0, word1, word2] = readTriple(input);
+    const reserved0 = (word0 >>> 26) & 0x3f;
+    const reserved2 = (word2 >>> 24) & 0xff;
+    if (reserved0 !== 0 || reserved2 !== 0) {
+      throw new RangeError(`packBatchKey: reserved bits must be zero (reserved0=${reserved0}, reserved2=${reserved2})`);
+    }
+    return { word0, word1, word2 };
+  }
+  const k = normalizeBatchKey(input);
+  const word0 = (
+    k.programKind
+    | (k.samplerMode << 3)
+    | (k.targetId << 6)
+    | (k.blendState << 12)
+    | (k.scissorId << 14)
+    | (k.fragVariant << 22)
+  ) >>> 0;
+  const word1 = k.clipSetId >>> 0;
+  const word2 = (k.texBinding | (k.auxTexId << 16)) >>> 0;
+  return { word0, word1, word2 };
+}
+
+export function packBatchKeyWords(input) {
+  const packed = packBatchKey(input);
+  return [packed.word0, packed.word1, packed.word2];
+}
+
+function readTriple(packed) {
+  let w0;
+  let w1;
+  let w2;
+  if (Array.isArray(packed) || isTypedArray(packed)) {
+    if (packed.length !== 3) throw new RangeError('unpackBatchKey: word array must have length 3');
+    [w0, w1, w2] = packed;
+  } else if (packed && typeof packed === 'object') {
+    w0 = packed.word0 !== undefined ? packed.word0 : (packed.w0 !== undefined ? packed.w0 : (packed[0]));
+    w1 = packed.word1 !== undefined ? packed.word1 : (packed.w1 !== undefined ? packed.w1 : (packed[1]));
+    w2 = packed.word2 !== undefined ? packed.word2 : (packed.w2 !== undefined ? packed.w2 : (packed[2]));
+  } else {
+    throw new TypeError('unpackBatchKey: expected {word0,word1,word2} or a 3-element word array');
+  }
+  return [
+    requireInteger(w0, 0, U32_MAX, 'word0'),
+    requireInteger(w1, 0, U32_MAX, 'word1'),
+    requireInteger(w2, 0, U32_MAX, 'word2'),
+  ];
+}
+
+export function unpackBatchKey(packed) {
+  const [word0, word1, word2] = readTriple(packed);
+  const reserved0 = (word0 >>> 26) & 0x3f;
+  const reserved2 = (word2 >>> 24) & 0xff;
+  if (reserved0 !== 0 || reserved2 !== 0) {
+    throw new RangeError(`unpackBatchKey: reserved bits must be zero (reserved0=${reserved0}, reserved2=${reserved2})`);
+  }
+  const programKind = word0 & 0x7;
+  const samplerMode = (word0 >>> 3) & 0x7;
+  const targetId = (word0 >>> 6) & 0x3f;
+  const blendState = (word0 >>> 12) & 0x3;
+  const scissorId = (word0 >>> 14) & 0xff;
+  const fragVariant = (word0 >>> 22) & 0xf;
+  const clipSetId = word1 >>> 0;
+  const texBinding = word2 & 0xffff;
+  const auxTexId = (word2 >>> 16) & 0xff;
+  return {
+    programKind,
+    programFamily: programFamilyName(programKind),
+    samplerMode,
+    targetId,
+    blendState,
+    blendMode: blendModeName(blendState),
+    scissorId,
+    fragVariant,
+    clipSetId,
+    texBinding,
+    auxTexId,
+    textureSet: [texBinding, auxTexId],
+  };
+}
+
+export function batchKeyEquals(a, b) {
+  const pa = packBatchKey(a);
+  const pb = packBatchKey(b);
+  return pa.word0 === pb.word0 && pa.word1 === pb.word1 && pa.word2 === pb.word2;
+}
+
+export function describeBatchKey(packed) {
+  const k = unpackBatchKey(packed);
+  return [
+    k.programFamily,
+    `pg=${k.programKind}`,
+    `smp=${k.samplerMode}`,
+    `target=${k.targetId}`,
+    `blend=${k.blendMode}`,
+    `scissor=${k.scissorId}`,
+    `frag=${k.fragVariant}`,
+    `clip=${k.clipSetId}`,
+    `tex=${k.texBinding}`,
+    `aux=${k.auxTexId}`,
+  ].join(' ');
+}
+
+// ---------------------------------------------------------------------------
+// clipSetId value interning (docs/03 §5.2)
+
+const F32_BITS_BUFFER = new ArrayBuffer(4);
+const F32_BITS_VIEW = new Float32Array(F32_BITS_BUFFER);
+const U32_BITS_VIEW = new Uint32Array(F32_BITS_BUFFER);
+
+export function fnv1a32(input) {
+  let hash = 0x811c9dc5;
+  if (typeof input === 'string') {
+    for (let i = 0; i < input.length; i += 1) {
+      const code = input.charCodeAt(i);
+      hash ^= code & 0xff;
+      hash = Math.imul(hash, 0x01000193);
+      hash ^= (code >>> 8) & 0xff;
+      hash = Math.imul(hash, 0x01000193);
+    }
+    return hash >>> 0;
+  }
+  if (input && (typeof input[Symbol.iterator] === 'function' || typeof input.length === 'number')) {
+    const list = typeof input.length === 'number' ? input : Array.from(input);
+    for (let i = 0; i < list.length; i += 1) {
+      let word = Number(list[i]) >>> 0;
+      for (let b = 0; b < 4; b += 1) {
+        hash ^= word & 0xff;
+        hash = Math.imul(hash, 0x01000193);
+        word >>>= 8;
+      }
+    }
+    return hash >>> 0;
+  }
+  throw new TypeError('fnv1a32: expected string or numeric sequence');
+}
+
+function normalizeF32(value, label) {
+  if (typeof value !== 'number' || Number.isNaN(value) || !Number.isFinite(value)) {
+    throw new RangeError(`${label}: finite number required, got ${String(value)}`);
+  }
+  const rounded = Math.fround(value);
+  if (!Number.isFinite(rounded)) throw new RangeError(`${label}: out of f32 range: ${value}`);
+  return rounded === 0 ? 0 : rounded;
+}
+
+function f32ToU32(value) {
+  F32_BITS_VIEW[0] = value;
+  return U32_BITS_VIEW[0] >>> 0;
+}
+
+// Rect arrays follow the baseline geometry convention [x, y, w, h] everywhere;
+// objects use either {x, y, width, height}/{x, y, w, h} or explicit edges
+// {x0, y0, x1, y1}. All inputs are normalized to canonical [x0, y0, x1, y1].
+function readRectLike(value, label) {
+  if (value == null) throw new TypeError(`${label}: missing rect`);
+  if (Array.isArray(value) || isTypedArray(value)) {
+    if (value.length !== 4) throw new RangeError(`${label}: rect array must be [x, y, w, h] of length 4`);
+    const [x, y, w, h] = value;
+    return [x, y, x + w, y + h];
+  }
+  if (typeof value === 'object') {
+    if (value.x0 !== undefined || value.y0 !== undefined || value.x1 !== undefined || value.y1 !== undefined) {
+      return [value.x0, value.y0, value.x1, value.y1];
+    }
+    if (value.x !== undefined || value.left !== undefined) {
+      const x = value.x !== undefined ? value.x : value.left;
+      const y = value.y !== undefined ? value.y : value.top;
+      const w = value.width !== undefined ? value.width : value.w;
+      const h = value.height !== undefined ? value.height : value.h;
+      return [x, y, x + w, y + h];
+    }
+    if (value.width !== undefined || value.w !== undefined) {
+      const w = value.width !== undefined ? value.width : value.w;
+      const h = value.height !== undefined ? value.height : value.h;
+      return [0, 0, w, h];
+    }
+  }
+  throw new TypeError(`${label}: unsupported rect shape`);
+}
+
+function canonicalizeClipPathString(raw) {
+  let text = raw.trim().toLowerCase();
+  if (text === '') return '';
+  text = text.replace(/\s+/g, ' ');
+  text = text.replace(/\s*([(),/])\s*/g, '$1');
+  text = text.replace(/-?(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?/gi, (token) => {
+    const num = Number(token);
+    if (!Number.isFinite(num)) throw new RangeError(`clipPath: non-finite numeric token ${token}`);
+    if (num === 0) return '0';
+    return String(num);
+  });
+  return text;
+}
+
+function canonicalizeClipPathValue(raw, label) {
+  if (raw === undefined || raw === null || raw === false) return null;
+  if (raw === true) return { flagOnly: true, text: null };
+  if (typeof raw === 'string') {
+    const text = canonicalizeClipPathString(raw);
+    if (text === '') throw new RangeError(`${label}: clipPath string must not be empty`);
+    return { flagOnly: false, text };
+  }
+  if (typeof raw === 'object') {
+    const seen = new Set();
+    const walk = (value, pathLabel) => {
+      if (value === null) return null;
+      if (typeof value === 'number') {
+        if (!Number.isFinite(value)) throw new RangeError(`${pathLabel}: non-finite number`);
+        return Object.is(value, -0) ? 0 : value;
+      }
+      if (typeof value === 'string' || typeof value === 'boolean') return value;
+      if (Array.isArray(value) || isTypedArray(value)) {
+        return Array.from(value, (item, idx) => walk(item, `${pathLabel}[${idx}]`));
+      }
+      if (typeof value === 'object') {
+        if (seen.has(value)) throw new TypeError(`${pathLabel}: cyclic clipPath object`);
+        seen.add(value);
+        const keys = Object.keys(value).sort();
+        const out = {};
+        for (const key of keys) {
+          if (value[key] === undefined) continue;
+          out[key] = walk(value[key], `${pathLabel}.${key}`);
+        }
+        seen.delete(value);
+        return out;
+      }
+      throw new TypeError(`${pathLabel}: unsupported clipPath value ${typeof value}`);
+    };
+    const normalized = walk(raw, label);
+    return { flagOnly: false, text: JSON.stringify(normalized) };
+  }
+  throw new TypeError(`${label}: unsupported clipPath type ${typeof raw}`);
+}
+
+function readVec(value, length, label) {
+  if (!Array.isArray(value) && !isTypedArray(value)) {
+    throw new TypeError(`${label}: expected array of length ${length}`);
+  }
+  if (value.length !== length) throw new RangeError(`${label}: expected length ${length}, got ${value.length}`);
+  return Array.from(value, (item, idx) => normalizeF32(item, `${label}[${idx}]`));
+}
+
+function parseCssRadiusToken(rawToken, width, height) {
+  const raw = String(rawToken === undefined || rawToken === null ? '0px' : rawToken).trim().split(/\s+/)[0] || '0px';
+  if (raw.endsWith('%')) {
+    const pct = (Number.parseFloat(raw) || 0) / 100;
+    return [pct * width, pct * height];
+  }
+  const value = Number.parseFloat(raw) || 0;
+  return [value, value];
+}
+
+// Mirrors renderer.js parseRadiusUncached/radiusOf: per-corner longhands fall
+// back to style.borderRadius; percentages use box width/height; all corners are
+// scaled together when the radius sums overflow the box.
+function radiiFromStyle(style, width, height, label) {
+  if (!style || typeof style !== 'object') return [0, 0, 0, 0, 0, 0, 0, 0];
+  const names = ['borderTopLeftRadius', 'borderTopRightRadius', 'borderBottomRightRadius', 'borderBottomLeftRadius'];
+  const pairs = names.map((name) => {
+    const raw = style[name] !== undefined && style[name] !== null ? style[name] : style.borderRadius;
+    if (raw === undefined || raw === null) return [0, 0];
+    if (typeof raw !== 'string' && typeof raw !== 'number') {
+      throw new TypeError(`${label}.style.${name}: expected CSS radius string or number`);
+    }
+    return parseCssRadiusToken(raw, width, height);
+  });
+  const sumsX = [pairs[0][0] + pairs[1][0], pairs[3][0] + pairs[2][0]];
+  const sumsY = [pairs[0][1] + pairs[3][1], pairs[1][1] + pairs[2][1]];
+  let scale = 1;
+  for (const sum of sumsX) if (sum > 0) scale = Math.min(scale, width / sum);
+  for (const sum of sumsY) if (sum > 0) scale = Math.min(scale, height / sum);
+  const flat = [];
+  for (const pair of pairs) flat.push(pair[0] * scale, pair[1] * scale);
+  return flat;
+}
+
+function readRadiiShapes(raw, label) {
+  if (!Array.isArray(raw) && !isTypedArray(raw)) {
+    throw new TypeError(`${label}: expected flat 8 numbers or 4 x [rx, ry] pairs`);
+  }
+  if (raw.length === 8 && !Array.isArray(raw[0]) && !isTypedArray(raw[0])) {
+    const flat = [];
+    for (let i = 0; i < 8; i += 1) flat.push(normalizeF32(raw[i], `${label}[${i}]`));
+    return flat;
+  }
+  if (raw.length === 4) {
+    const flat = [];
+    for (let i = 0; i < 4; i += 1) {
+      const pair = raw[i];
+      if (!Array.isArray(pair) && !isTypedArray(pair)) {
+        throw new TypeError(`${label}[${i}]: expected [rx, ry] pair`);
+      }
+      if (pair.length !== 2) throw new RangeError(`${label}[${i}]: radius pair must have length 2`);
+      flat.push(normalizeF32(pair[0], `${label}[${i}][0]`), normalizeF32(pair[1], `${label}[${i}][1]`));
+    }
+    return flat;
+  }
+  throw new RangeError(`${label}: expected 8 flat numbers or 4 x [rx, ry] pairs`);
+}
+
+function resolveEntryRadii(entry, width, height, clipPathOnly, label) {
+  if (entry.radii !== undefined && entry.radii !== null) return readRadiiShapes(entry.radii, `${label}.radii`);
+  if (entry.radius !== undefined && entry.radius !== null) {
+    const raw = entry.radius;
+    if (Array.isArray(raw) || isTypedArray(raw)) {
+      if (raw.length === 2 && !Array.isArray(raw[0]) && !isTypedArray(raw[0])) {
+        const pair = [normalizeF32(raw[0], `${label}.radius[0]`), normalizeF32(raw[1], `${label}.radius[1]`)];
+        return [...pair, ...pair, ...pair, ...pair];
+      }
+      return readRadiiShapes(raw, `${label}.radius`);
+    }
+    if (typeof raw === 'number') {
+      const v = normalizeF32(raw, `${label}.radius`);
+      return [v, v, v, v, v, v, v, v];
+    }
+    if (typeof raw === 'string') {
+      const pair = parseCssRadiusToken(raw, width, height);
+      return [...pair, ...pair, ...pair, ...pair];
+    }
+    throw new TypeError(`${label}.radius: unsupported value type ${typeof raw}`);
+  }
+  if (!clipPathOnly && entry.style) return radiiFromStyle(entry.style, width, height, label);
+  return [0, 0, 0, 0, 0, 0, 0, 0];
+}
+
+const IDENTITY_WORLD = Object.freeze([1, 0, 0, 1, 0, 0]);
+const IDENTITY_WORLD_U32 = Object.freeze(IDENTITY_WORLD.map((v) => f32ToU32(v)));
+
+function worldIsIdentity(world) {
+  for (let i = 0; i < 6; i += 1) {
+    if (f32ToU32(world[i]) !== IDENTITY_WORLD_U32[i]) return false;
+  }
+  return true;
+}
+
+export function canonicalizeClipEntry(entry, index = 0) {
+  const label = `clipChain[${index}]`;
+  if (!entry || typeof entry !== 'object') throw new TypeError(`${label}: clip entry must be an object`);
+
+  let flags = 0;
+  if (entry.flags !== undefined) flags = requireInteger(entry.flags, 0, 7, `${label}.flags`);
+  const setBit = (mask, value) => {
+    if (value === undefined) return;
+    if (typeof value !== 'boolean') throw new TypeError(`${label}: flag must be boolean`);
+    flags = value ? (flags | mask) : (flags & ~mask);
+  };
+  setBit(1, entry.isRadiusShape !== undefined ? entry.isRadiusShape : entry.radiusShape);
+  setBit(2, entry.isClipShape !== undefined ? entry.isClipShape : entry.clipShape);
+  if (entry.clipPathOnly !== undefined) setBit(2, Boolean(entry.clipPathOnly));
+  if (entry.isClipPath !== undefined) setBit(2, Boolean(entry.isClipPath));
+  if (entry.pathOnly !== undefined) setBit(2, Boolean(entry.pathOnly));
+
+  const rectRaw = readRectLike(entry.rect !== undefined ? entry.rect : entry.geometry, `${label}.rect`);
+  const rect = rectRaw.map((v, idx) => normalizeF32(v, `${label}.rect[${idx}]`));
+  const boxWidth = Math.max(0, rect[2] - rect[0]);
+  const boxHeight = Math.max(0, rect[3] - rect[1]);
+  const clipPathOnly = (flags & 2) !== 0;
+
+  let world = IDENTITY_WORLD.slice();
+  if (entry.world !== undefined && entry.world !== null) {
+    world = readVec(entry.world, 6, `${label}.world`);
+  }
+  const nonIdentityWorld = !worldIsIdentity(world);
+  if (nonIdentityWorld) flags |= 4;
+  else flags &= ~4;
+
+  const radii = resolveEntryRadii(entry, boxWidth, boxHeight, clipPathOnly, label);
+
+  const styleClipPath = entry.style && typeof entry.style === 'object' ? entry.style.clipPath : undefined;
+  let clipPathRaw = entry.clipPath !== undefined ? entry.clipPath : styleClipPath;
+  if (typeof clipPathRaw === 'string' && clipPathRaw.trim().toLowerCase() === 'none') clipPathRaw = null;
+  let clipPath = null;
+  if (clipPathRaw !== undefined && clipPathRaw !== null) {
+    const normalizedClipPath = canonicalizeClipPathValue(clipPathRaw, `${label}.clipPath`);
+    if (normalizedClipPath) {
+      if (normalizedClipPath.flagOnly || normalizedClipPath.text !== null) flags |= 2;
+      clipPath = normalizedClipPath.text;
+    }
+  }
+
+  // Canonical clip shape record: flags + rect[4] + world[6] + radii[8] = 19 f32 words
+  // (docs/03 §5.2 text says 18 f32; the listed fields actually sum to 19, tracked in M25 finding).
+  const rectWords = rect.map(f32ToU32);
+  const worldWords = world.map(f32ToU32);
+  const radiiWords = radii.map(f32ToU32);
+  // Structured JSON encoding auto-escapes control chars (U+0001), '|' and backslashes,
+  // so a clipPath string can never inject another entry's canonical bytes.
+  const canonicalData = [flags, ...rectWords, ...worldWords, ...radiiWords, clipPath];
+
+  return Object.freeze({
+    flags,
+    rect: Object.freeze(rect),
+    world: Object.freeze(world),
+    radii: Object.freeze(radii),
+    clipPath,
+    rectWords: Object.freeze(rectWords),
+    worldWords: Object.freeze(worldWords),
+    radiiWords: Object.freeze(radiiWords),
+    canonicalData: Object.freeze(canonicalData),
+    key: JSON.stringify(canonicalData),
+  });
+}
+
+export function canonicalizeClipChain(clips) {
+  if (clips === undefined || clips === null) {
+    return Object.freeze({ entries: Object.freeze([]), key: '' });
+  }
+  if (!Array.isArray(clips) && !isTypedArray(clips)) {
+    if (typeof clips !== 'object' || typeof clips.length !== 'number') {
+      throw new TypeError('clipChain: expected an array of clip entries');
+    }
+  }
+  if (clips.length === 0) return Object.freeze({ entries: Object.freeze([]), key: '' });
+  const entries = [];
+  for (let i = 0; i < clips.length; i += 1) entries.push(canonicalizeClipEntry(clips[i], i));
+  return Object.freeze({
+    entries: Object.freeze(entries),
+    key: JSON.stringify(entries.map((entry) => entry.canonicalData)),
+  });
+}
+
+function mixClipHash(base, secondary) {
+  let h = Math.imul(((base >>> 0) ^ 0x9e3779b9) >>> 0, 0x85ebca6b) >>> 0;
+  h = (h ^ (secondary >>> 0)) >>> 0;
+  h = Math.imul(h ^ (h >>> 13), 0xc2b2ae35) >>> 0;
+  return (h ^ (h >>> 16)) >>> 0;
+}
+
+export class ClipSetInterner {
+  constructor(options = {}) {
+    const hash = options.hash !== undefined ? options.hash : fnv1a32;
+    if (typeof hash !== 'function') throw new TypeError('ClipSetInterner: hash must be a function');
+    const secondaryHash = options.secondaryHash !== undefined ? options.secondaryHash : fnv1a32;
+    if (typeof secondaryHash !== 'function') throw new TypeError('ClipSetInterner: secondaryHash must be a function');
+    this._hash = hash;
+    this._secondaryHash = secondaryHash;
+    this._keyToId = new Map();
+    this._idToKey = new Map();
+    this._collisions = 0;
+    this._probes = 0;
+  }
+
+  get size() {
+    return this._keyToId.size;
+  }
+
+  get collisions() {
+    return this._collisions;
+  }
+
+  get probes() {
+    return this._probes;
+  }
+
+  stats() {
+    return { count: this._keyToId.size, collisions: this._collisions, probes: this._probes };
+  }
+
+  lookup(clips) {
+    const { key } = canonicalizeClipChain(clips);
+    if (key === '') return 0;
+    const id = this._keyToId.get(key);
+    return id === undefined ? 0 : id;
+  }
+
+  internClipSet(clips) {
+    const { key } = canonicalizeClipChain(clips);
+    if (key === '') return 0;
+    const existing = this._keyToId.get(key);
+    if (existing !== undefined) return existing;
+
+    const digest = this._hash(key);
+    if (typeof digest !== 'number' || !Number.isInteger(digest) || digest < 0 || digest > U32_MAX) {
+      throw new RangeError('ClipSetInterner: hash function must return a u32 integer');
+    }
+    const secondary = this._secondaryHash(key);
+    if (typeof secondary !== 'number' || !Number.isInteger(secondary) || secondary < 0 || secondary > U32_MAX) {
+      throw new RangeError('ClipSetInterner: secondaryHash function must return a u32 integer');
+    }
+    // Mix the caller hash with a content-derived secondary hash so constant/colliding
+    // primary hashes still assign stable ids independent of insertion order; collisions
+    // then walk a deterministic content-derived stride.
+    const start = mixClipHash(digest, secondary);
+    const step = ((secondary ^ 0x9e3779b9) | 1) >>> 0;
+    let attempt = 0;
+    let candidate = start === 0 ? 0x9e3779b9 : start;
+    let collided = false;
+    while (this._idToKey.has(candidate)) {
+      if (!collided) {
+        collided = true;
+        this._collisions += 1;
+      }
+      this._probes += 1;
+      attempt += 1;
+      candidate = (start + Math.imul(attempt, step)) >>> 0;
+      if (candidate === 0) candidate = 1;
+    }
+    this._keyToId.set(key, candidate);
+    this._idToKey.set(candidate, key);
+    return candidate;
+  }
+
+  intern(clips) {
+    return this.internClipSet(clips);
+  }
+
+  getKey(id) {
+    const key = this._idToKey.get(id);
+    return key === undefined ? null : key;
+  }
+}
+
+export function createClipSetInterner(options = {}) {
+  return new ClipSetInterner(options);
+}

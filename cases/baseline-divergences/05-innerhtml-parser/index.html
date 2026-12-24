@@ -1,0 +1,193 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>05-innerhtml-parser</title>
+  <style>
+    body { margin: 0; padding: 12px; font: 14px/1.4 sans-serif; background: #ffffff; color: #111827; }
+    #host { width: 320px; min-height: 80px; }
+    pre { font-size: 11px; white-space: pre-wrap; }
+  </style>
+</head>
+<body>
+  <h3>A5 · innerHTML、HTML 解析器与节点映射</h3>
+  <div id="host"></div>
+  <div id="parent-root"><ul id="parent-ul"><li id="parent-li"><span id="parent-span">hi</span></li></ul></div>
+  <pre id="out"></pre>
+  <script>
+    (async function () {
+      var CASE_ID = '05-innerhtml-parser';
+      var checks = [];
+      var evidence = {};
+      function add(id, claim, expected, actual, detail) {
+        if (expected === undefined) expected = "<undefined>";
+        if (actual === undefined) actual = "<undefined>";
+        var pass = false;
+        try { pass = JSON.stringify(actual) === JSON.stringify(expected); } catch (_) { pass = actual === expected; }
+        checks.push({ id: id, claim: claim, expected: expected, actual: actual, pass: !!pass, detail: detail || '' });
+      }
+      function safe(fn) { try { return { ok: true, value: fn() }; } catch (e) { return { ok: false, error: String(e && e.message || e) }; } }
+
+      try {
+        var host = document.getElementById('host');
+        host.innerHTML = '<div class="a">A<span>B</span><br>C</div>';
+        var getterHtml = safe(function () { return host.innerHTML; });
+        var getterStr = getterHtml.ok ? String(getterHtml.value) : '';
+        add('innerhtml-getter-returns-serialized-html', 'innerHTML getter serializes child tags (<span>, <br>) rather than returning plain textContent', true, getterStr.indexOf('<span>B</span>') >= 0 && getterStr.indexOf('<br>') >= 0, getterStr);
+
+        var roundTrip = safe(function () {
+          var saved = host.innerHTML;
+          host.innerHTML = saved;
+          return { spans: host.querySelectorAll('span').length, brs: host.querySelectorAll('br').length };
+        });
+        add('innerhtml-roundtrip-preserves-child-structure', 'Round-tripping innerHTML keeps span and br elements intact', { ok: true, value: { spans: 1, brs: 1 } }, roundTrip);
+
+        host.innerHTML = '<p id="ent-p">A &amp; B &lt;3&nbsp;end &#65; &#x42;</p><a id="ent-a" title="Tom &amp; Jerry" data-href="/x?a=1&amp;b=2">go</a>';
+        var pEl = document.getElementById('ent-p');
+        var aEl = document.getElementById('ent-a');
+        var pText = safe(function () { return pEl.textContent; });
+        add('innerhtml-decodes-text-entities', 'innerHTML HTML parser decodes named and numeric character references in text nodes', { ok: true, value: 'A & B <3 end A B' }, pText);
+
+        var attrEnt = safe(function () {
+          return { title: aEl.getAttribute('title'), dataHref: aEl.getAttribute('data-href') };
+        });
+        add('innerhtml-decodes-attribute-entities', 'innerHTML HTML parser decodes &amp; inside attribute values', { ok: true, value: { title: 'Tom & Jerry', dataHref: '/x?a=1&b=2' } }, attrEnt);
+
+        var literalText = document.createElement('div');
+        literalText.textContent = '&amp;';
+        add('textcontent-setter-keeps-literal-ampersand', 'textContent setter treats &amp; as literal characters (entities decode only in HTML parsing)', '&amp;', safe(function () { return literalText.textContent; }).value);
+
+        var styleHost = document.createElement('div');
+        document.body.appendChild(styleHost);
+        styleHost.innerHTML = '<div id="st-data" style="background-image:url(data:image/svg+xml;utf8,%3Csvg%3E);width:32px;color:rgb(10, 20, 30)"></div>';
+        var stData = styleHost.querySelector('#st-data') || document.getElementById('st-data');
+        var bgVal = safe(function () { return stData.style.getPropertyValue('background-image') || stData.style.backgroundImage || ''; });
+        var bgStr = bgVal.ok ? String(bgVal.value) : '';
+        add('inline-style-keeps-data-uri-semicolon', 'Inline style parser keeps url(data:image/svg+xml;utf8,...) whole instead of splitting at the semicolon inside url()', true, bgStr.indexOf('data:image/svg+xml;utf8,') >= 0, bgStr);
+        add('inline-style-after-data-uri-still-parses-following-decl', 'Declarations after a semicolon-containing url() value are still parsed (width: 32px)', '32px', safe(function () { return stData.style.getPropertyValue('width') || stData.style.width; }).value);
+
+        styleHost.innerHTML = '<div id="st-quote" style="font-family: \'a;b\', monospace; color: rgb(1, 2, 3)"></div>';
+        var stQuote = styleHost.querySelector('#st-quote') || document.getElementById('st-quote');
+        var ffVal = safe(function () { return stQuote.style.getPropertyValue('font-family') || stQuote.style.fontFamily || ''; });
+        add('inline-style-keeps-semicolon-in-quotes', 'Semicolon inside a quoted CSS value is not treated as a declaration separator', true, ffVal.ok && String(ffVal.value).indexOf('a;b') >= 0, JSON.stringify(ffVal));
+
+        host.innerHTML = '<canvas id="frag-canvas" width="64" height="48"></canvas>';
+        var cv = document.getElementById('frag-canvas');
+        var hasGetContext = !!(cv && typeof cv.getContext === 'function');
+        add('parse-fragment-canvas-has-getcontext', 'A <canvas> created via innerHTML/parseFragment has getContext like document.createElement("canvas")', true, hasGetContext, 'createElement canvas getContext type=' + typeof document.createElement('canvas').getContext);
+
+        var canvasPixel = null;
+        if (hasGetContext) {
+          canvasPixel = safe(function () {
+            var ctx = cv.getContext('2d');
+            if (!ctx) return null;
+            ctx.fillStyle = 'rgb(255, 0, 0)';
+            ctx.fillRect(0, 0, 64, 48);
+            var d = ctx.getImageData(32, 24, 1, 1).data;
+            return [d[0], d[1], d[2], d[3]];
+          }).value || null;
+        }
+        add('parse-fragment-canvas-2d-draws-pixels', 'innerHTML-created canvas can acquire a 2D context and rasterize a red fillRect', [255, 0, 0, 255], canvasPixel);
+        add('parse-fragment-canvas-size-idl', 'innerHTML-created canvas reflects width=64 and height=48 IDL properties', { width: 64, height: 48 }, { width: safe(function () { return cv.width; }).value, height: safe(function () { return cv.height; }).value });
+
+        var freshCanvas = document.createElement('canvas');
+        var ctxCheck = safe(function () { return !!freshCanvas.getContext('2d'); });
+        add('create-element-canvas-2d-context-nonnull', 'document.createElement("canvas").getContext("2d") returns a non-null context (control)', true, ctxCheck.ok ? ctxCheck.value : false);
+
+        var im = document.createElement('img');
+        im.setAttribute('crossorigin', 'anonymous');
+        add('img-cross-origin-idl-reflects-attribute', 'HTMLImageElement.crossOrigin IDL reflects the crossorigin content attribute', { idl: 'anonymous', attr: 'anonymous' }, { idl: safe(function () { return im.crossOrigin; }).value === undefined ? null : im.crossOrigin, attr: im.getAttribute('crossorigin') === undefined ? null : im.getAttribute('crossorigin') });
+
+        var loadOrderImg = document.createElement('img');
+        loadOrderImg.setAttribute('crossorigin', 'anonymous');
+        loadOrderImg.setAttribute('referrerpolicy', 'no-referrer');
+        loadOrderImg.src = 'data:image/svg+xml,%3Csvg xmlns=%27http://www.w3.org/2000/svg%27 width=%2716%27 height=%2716%27%3E%3Crect width=%2716%27 height=%2716%27 fill=%27%232563eb%27/%3E%3C/svg%3E';
+        var loadedState = safe(function () {
+          return new Promise(function (resolve) {
+            var done = false;
+            var finish = function (v) { if (!done) { done = true; resolve(v); } };
+            loadOrderImg.addEventListener('load', function () { finish({ complete: loadOrderImg.complete, nw: loadOrderImg.naturalWidth }); });
+            loadOrderImg.addEventListener('error', function () { finish({ error: true }); });
+            setTimeout(function () { finish({ timeout: true, complete: loadOrderImg.complete, nw: loadOrderImg.naturalWidth }); }, 600);
+          });
+        });
+        evidence.detachedImgLoad = (await loadedState).value || null;
+        var cloneImg = loadOrderImg.cloneNode(false);
+        await new Promise(function (r) { setTimeout(r, 50); });
+        evidence.cloneImg = {
+          completeSync: safe(function () { return cloneImg.complete; }).value,
+          naturalWidthAfter50ms: safe(function () { return cloneImg.naturalWidth; }).value,
+          note: 'A5.5: Chrome native clone/load readback recorded as evidence; platform load timing also probed externally by runner when available.'
+        };
+
+        var li = document.getElementById('parent-li');
+        var span = document.getElementById('parent-span');
+        var ul = document.getElementById('parent-ul');
+        add('parentnode-links-element-parents', 'Element.parentNode equals its parent element (li->ul, span->li) and equals parentElement', true, li.parentNode === ul && span.parentNode === li && li.parentNode === li.parentElement);
+
+        var firstSpanChild = safe(function () { return span.firstChild; }).value;
+        add('parentnode-of-text-node', 'Text node parentNode points to its containing element and is not undefined', true, !!(firstSpanChild && firstSpanChild.parentNode === span));
+
+        var rootChain = safe(function () {
+          var html = document.documentElement;
+          return { htmlParentIsDocument: html.parentNode === document, docParent: document.parentNode };
+        });
+        add('document-element-and-document-parentnode', 'document.documentElement.parentNode === document and document.parentNode === null', true, !!(rootChain.ok && rootChain.value.htmlParentIsDocument && rootChain.value.docParent === null));
+
+        var detached = document.createElement('div');
+        add('detached-node-parentnode-is-null-not-undefined', 'Detached element has parentNode === null (strict null, not undefined) and parentElement === null', true, detached.parentNode === null && detached.parentElement === null);
+
+        var tmp = document.createElement('div');
+        ul.appendChild(tmp);
+        tmp.remove();
+        add('removed-node-parentnode-cleared-to-null', 'After remove(), node.parentNode === null and node.parentElement === null', true, tmp.parentNode === null && tmp.parentElement === null);
+
+        evidence.getterHtml = getterStr;
+        evidence.styleBackgroundImage = bgStr;
+        window.__divergenceEvidence = evidence;
+
+        var passCount = checks.filter(function (c) { return c.pass; }).length;
+        var result = {
+          caseId: CASE_ID,
+          title: 'A5 innerHTML getter / 实体 / style 分号 / parseFragment / img 加载顺序 / parentNode',
+          mode: 'chrome-native',
+          checks: checks,
+          evidence: evidence,
+          expectedEvidence: { detachedImgLoad: 'Chrome 原生与 typora 各自记录孤儿/克隆图片读回真值作对照', cloneImg: '克隆已加载图像的状态快照对照' },
+          externalProbes: ['hostImageSrcSetterTrace'],
+          summary: { passCount: passCount, total: checks.length }
+        };
+        window.__divergenceResult = result;
+        globalThis.__divergenceResult = result;
+        document.title = 'DONE:' + CASE_ID + ':' + passCount + '/' + checks.length;
+        var pre = document.getElementById('out');
+        if (pre) pre.textContent = JSON.stringify(result, null, 2);
+        try {
+          var hostDoc = globalThis.__hostDocument;
+          if (hostDoc && hostDoc !== document) {
+            hostDoc.title = document.title;
+            var hp = hostDoc.getElementById('out');
+            if (hp) hp.textContent = pre ? pre.textContent : JSON.stringify(result);
+          }
+        } catch (_) {}
+      } catch (err) {
+        var passCount2 = checks.filter(function (c) { return c.pass; }).length;
+        var fallback = {
+          caseId: CASE_ID,
+          title: 'A5 innerhtml parser',
+          mode: 'chrome-native',
+          checks: checks.concat([{ id: 'harness-uncaught-error', claim: 'fixture script completes without uncaught exception', expected: null, actual: String(err && err.stack || err), pass: false, detail: 'fatal' }]),
+          evidence: evidence,
+          summary: { passCount: passCount2, total: checks.length + 1 }
+        };
+        window.__divergenceResult = fallback;
+        globalThis.__divergenceResult = fallback;
+        document.title = 'DONE:' + CASE_ID + ':' + fallback.summary.passCount + '/' + fallback.summary.total;
+        var pre2 = document.getElementById('out');
+        if (pre2) pre2.textContent = JSON.stringify(fallback, null, 2);
+      }
+    })();
+  </script>
+</body>
+</html>

@@ -1,0 +1,196 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>06-font-cache-generation</title>
+  <style>
+    body { margin: 0; padding: 12px; font: 14px/1.4 sans-serif; background: #ffffff; color: #111827; }
+    .ws-line { width: 140px; font-family: monospace; font-size: 20px; line-height: 24px; }
+    #ws-b { word-spacing: 24px; }
+    .stretch-probe { font-family: sans-serif; font-size: 16px; font-stretch: condensed; }
+    pre { font-size: 11px; white-space: pre-wrap; }
+  </style>
+</head>
+<body>
+  <h3>A6 · 字体度量缓存与样式键（DOM 可观察部分）</h3>
+  <div id="ws-a" class="ws-line">alpha beta gamma delta epsilon</div>
+  <div id="ws-b" class="ws-line">alpha beta gamma delta epsilon</div>
+  <div id="stretch-el" class="stretch-probe">stretch probe</div>
+  <svg id="svg-probe" width="24" height="24"><rect id="svg-rect" width="24" height="24" fill="#ff0000" stroke="#00ff00"></rect></svg>
+  <pre id="out"></pre>
+  <script>
+    (async function () {
+      var CASE_ID = '06-font-cache-generation';
+      var checks = [];
+      var evidence = {};
+      function add(id, claim, expected, actual, detail) {
+        if (expected === undefined) expected = "<undefined>";
+        if (actual === undefined) actual = "<undefined>";
+        var pass = false;
+        try { pass = JSON.stringify(actual) === JSON.stringify(expected); } catch (_) { pass = actual === expected; }
+        checks.push({ id: id, claim: claim, expected: expected, actual: actual, pass: !!pass, detail: detail || '' });
+      }
+      function safe(fn) { try { return { ok: true, value: fn() }; } catch (e) { return { ok: false, error: String(e && e.message || e) }; } }
+      function delay(ms) { return new Promise(function (r) { setTimeout(r, ms); }); }
+      function nextFrame() { return new Promise(function (r) { requestAnimationFrame(function () { r(); }); }); }
+
+      try {
+        var wsA = document.getElementById('ws-a');
+        var wsB = document.getElementById('ws-b');
+
+        wsA.style.wordSpacing = '2px';
+        add('inline-style-word-spacing-reflects-set-value', 'el.style.wordSpacing = "2px" reads back "2px" via inline style', '2px', safe(function () { return elWord(wsA); }).value);
+
+        function elWord(el) { return el.style.wordSpacing || el.style.getPropertyValue('word-spacing'); }
+
+        var csWord = safe(function () {
+          var cs = getComputedStyle(wsB);
+          return cs.getPropertyValue('word-spacing') || cs.wordSpacing || '';
+        });
+        add('computed-word-spacing-reflects-stylesheet-px', 'getComputedStyle(el).getPropertyValue("word-spacing") reflects stylesheet word-spacing: 24px', { ok: true, value: '24px' }, csWord);
+
+        await nextFrame();
+        var hA = Math.round(wsA.getBoundingClientRect().height);
+        var hB = Math.round(wsB.getBoundingClientRect().height);
+        wsA.style.wordSpacing = '0px';
+        await nextFrame();
+        hA = Math.round(wsA.getBoundingClientRect().height);
+        add('word-spacing-increases-wrapped-block-height', 'With identical 140px width and monospace text, word-spacing 24px wraps to more lines than word-spacing 0px', true, hB > hA, 'h0=' + hA + ', h24=' + hB);
+
+        wsA.style.wordSpacing = '28px';
+        await nextFrame();
+        var hAfterDynamic = Math.round(wsA.getBoundingClientRect().height);
+        wsA.style.wordSpacing = '0px';
+        add('dynamic-word-spacing-inline-write-relayouts', 'Dynamically assigning el.style.wordSpacing = "28px" increases wrapped block height (kernel receives wordSpacing)', true, hAfterDynamic > hA, 'h0=' + hA + ', hDynamic=' + hAfterDynamic);
+
+        var stretchEl = document.getElementById('stretch-el');
+        stretchEl.style.fontStretch = 'condensed';
+        add('inline-font-stretch-reflects-set-value', 'el.style.fontStretch = "condensed" reads back "condensed"', 'condensed', safe(function () { return stretchEl.style.fontStretch || stretchEl.style.getPropertyValue('font-stretch'); }).value);
+        var csStretch = safe(function () {
+          var cs = getComputedStyle(stretchEl);
+          return String(cs.getPropertyValue('font-stretch') || cs.fontStretch || '');
+        });
+        add('computed-font-stretch-nonempty', 'getComputedStyle(el) exposes a non-empty computed font-stretch value', true, csStretch.ok && csStretch.value.length > 0, JSON.stringify(csStretch));
+
+        var variantEl = document.createElement('div');
+        document.body.appendChild(variantEl);
+        variantEl.style.fontVariantNumeric = 'tabular-nums';
+        var csVariant = safe(function () {
+          var cs = getComputedStyle(variantEl);
+          return cs.getPropertyValue('font-variant-numeric') || cs.fontVariantNumeric || '';
+        });
+        add('font-variant-numeric-computed-tabular-nums', 'Inline fontVariantNumeric = "tabular-nums" is reflected in getComputedStyle as tabular-nums', { inlineValue: 'tabular-nums', computedHasTabular: true }, { inlineValue: variantEl.style.fontVariantNumeric, computedHasTabular: csVariant.ok && String(csVariant.value).indexOf('tabular-nums') >= 0 });
+
+        var svgRect = document.getElementById('svg-rect');
+        var svgPaint = safe(function () {
+          var cs = getComputedStyle(svgRect);
+          var fill = cs.getPropertyValue('fill') || cs.fill || '';
+          var stroke = cs.getPropertyValue('stroke') || cs.stroke || '';
+          return { fill: String(fill), stroke: String(stroke) };
+        });
+        add('svg-computed-fill-and-stroke-nonempty-color', 'getComputedStyle on inline SVG rect returns non-empty fill and stroke color values (rgb(...) in Chrome)', true, svgPaint.ok && svgPaint.value.fill.indexOf('rgb') === 0 && svgPaint.value.stroke.indexOf('rgb') === 0, JSON.stringify(svgPaint));
+
+        var fontsObj = safe(function () { return document.fonts; }).value;
+        add('document-fonts-status-valid-enum', 'document.fonts.status is "loaded" or "loading"', true, !!(fontsObj && (fontsObj.status === 'loaded' || fontsObj.status === 'loading')));
+        add('document-fonts-load-returns-promise-of-array', 'document.fonts.load(...) returns a Promise resolving to an Array (FontFace[])', true, await (async function () {
+          try {
+            var p = fontsObj.load('16px monospace');
+            if (!p || typeof p.then !== 'function') return false;
+            var arr = await p;
+            return Array.isArray(arr);
+          } catch (_) { return false; }
+        })());
+
+        var fontSetOps = await (async function () {
+          try {
+            if (typeof FontFace !== 'function' || !fontsObj || typeof fontsObj.add !== 'function') return { supported: false };
+            var ff = new FontFace('AuditUnloadedFace', 'url(data:font/woff2;base64,AAAA)');
+            var sizeBefore = fontsObj.size;
+            fontsObj.add(ff);
+            var hasAfterAdd = fontsObj.has(ff);
+            var sizeAfterAdd = fontsObj.size;
+            fontsObj.delete(ff);
+            var hasAfterDelete = fontsObj.has(ff);
+            return { supported: true, hasAfterAdd: hasAfterAdd, sizeDelta: sizeAfterAdd - sizeBefore, hasAfterDelete: hasAfterDelete };
+          } catch (e) { return { error: String(e && e.message || e) }; }
+        })();
+        add('document-fonts-add-has-delete-set-semantics', 'FontFaceSet add/has/delete manage FontFace membership and size (unloaded FontFace can be added without network)', { supported: true, hasAfterAdd: true, sizeDelta: 1, hasAfterDelete: false }, fontSetOps);
+
+        var fontEventsShape = safe(function () {
+          return { onloadingdoneInFonts: ('onloadingdone' in document.fonts), addEventListenerType: typeof document.fonts.addEventListener };
+        });
+        add('document-fonts-eventtarget-surface', 'document.fonts exposes FontFaceSet EventTarget surface (onloadingdone and addEventListener)', { ok: true, value: { onloadingdoneInFonts: true, addEventListenerType: 'function' } }, fontEventsShape);
+
+        var ffStyle = document.createElement('style');
+        ffStyle.textContent = '@font-face { font-family: "AuditCssFace"; src: local("Arial"); }';
+        (document.head || document.body).appendChild(ffStyle);
+        await delay(60);
+        var fontCheckResult = safe(function () { return document.fonts.check('16px AuditCssFace'); });
+        add('font-face-stylesheet-check-returns-boolean', 'After adding @font-face stylesheet, document.fonts.check(...) executes and returns a boolean', true, fontCheckResult.ok && typeof fontCheckResult.value === 'boolean', JSON.stringify(fontCheckResult));
+
+        var cacheProbeCanvas = document.createElement('canvas');
+        var measureEvidence = safe(function () {
+          var ctx = cacheProbeCanvas.getContext('2d');
+          if (!ctx) return null;
+          ctx.font = '20px AuditLateFamily, monospace';
+          var before = ctx.measureText('1234567890').width;
+          ctx.font = '20px AuditLateFamily, sans-serif';
+          var withOtherFallback = ctx.measureText('1234567890').width;
+          return { beforeWidth: before, fallbackChangedWidth: withOtherFallback, note: 'A6.1 glyphs.js widthCache/metricCache are engine-internal; DOM-visible late-font width samples and font family epoch diagnostics are reported here for external probes, never as a fake Chrome DOM assertion.' };
+        });
+        evidence.fontMeasureSamples = measureEvidence.value || null;
+        evidence.internalCacheNote = 'typo baseline glyphs.js:447-450,814-835 keeps widthCache/metricCache without epoch keys and reset() does not clear them; boot.js:1480-1494 binds invalidation to stub document.fonts (shim.js:857-868).';
+        window.__fontCacheExternalProbe = function () {
+          return {
+            fontsStatus: safe(function () { return document.fonts.status; }).value || null,
+            wordSpacingA: safe(function () { return getComputedStyle(wsA).getPropertyValue('word-spacing'); }).value || null,
+            heightA: Math.round(wsA.getBoundingClientRect().height)
+          };
+        };
+        window.__divergenceEvidence = evidence;
+
+        var passCount = checks.filter(function (c) { return c.pass; }).length;
+        var result = {
+          caseId: CASE_ID,
+          title: 'A6 字体缓存代次 / STYLE_KEYS wordSpacing & fontStretch / document.fonts（DOM 可观察部分）',
+          mode: 'chrome-native',
+          checks: checks,
+          evidence: evidence,
+          expectedEvidence: { internalCacheNote: 'glyphs.js 内部 Map 不可从 DOM 读取，作为诊断说明与外部探针证据，不硬写为 Chrome DOM check' },
+          externalProbes: ['fontMeasureDelta', 'typoraFontEpochTrace'],
+          summary: { passCount: passCount, total: checks.length }
+        };
+        window.__divergenceResult = result;
+        globalThis.__divergenceResult = result;
+        document.title = 'DONE:' + CASE_ID + ':' + passCount + '/' + checks.length;
+        var pre = document.getElementById('out');
+        if (pre) pre.textContent = JSON.stringify(result, null, 2);
+        try {
+          var hostDoc = globalThis.__hostDocument;
+          if (hostDoc && hostDoc !== document) {
+            hostDoc.title = document.title;
+            var hp = hostDoc.getElementById('out');
+            if (hp) hp.textContent = pre ? pre.textContent : JSON.stringify(result);
+          }
+        } catch (_) {}
+      } catch (err) {
+        var passCount2 = checks.filter(function (c) { return c.pass; }).length;
+        var fallback = {
+          caseId: CASE_ID,
+          title: 'A6 font cache generation',
+          mode: 'chrome-native',
+          checks: checks.concat([{ id: 'harness-uncaught-error', claim: 'fixture script completes without uncaught exception', expected: null, actual: String(err && err.stack || err), pass: false, detail: 'fatal' }]),
+          evidence: evidence,
+          summary: { passCount: passCount2, total: checks.length + 1 }
+        };
+        window.__divergenceResult = fallback;
+        globalThis.__divergenceResult = fallback;
+        document.title = 'DONE:' + CASE_ID + ':' + fallback.summary.passCount + '/' + fallback.summary.total;
+        var pre2 = document.getElementById('out');
+        if (pre2) pre2.textContent = JSON.stringify(fallback, null, 2);
+      }
+    })();
+  </script>
+</body>
+</html>

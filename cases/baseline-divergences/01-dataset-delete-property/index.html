@@ -1,0 +1,131 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>01-dataset-delete-property</title>
+  <style>
+    body { margin: 0; padding: 16px; font: 14px/1.5 sans-serif; background: #f8fafc; color: #111827; }
+    [data-dragged="1"] { outline: 2px solid #dc2626; }
+    pre { background: #0f172a; color: #e2e8f0; padding: 12px; font-size: 12px; white-space: pre-wrap; }
+  </style>
+</head>
+<body>
+  <h1>A1 · dataset deleteProperty</h1>
+  <button id="card" type="button" data-dragged="1" data-player-name="tom">card</button>
+  <div id="host"></div>
+  <pre id="out"></pre>
+  <script>
+    (async function () {
+      var CASE_ID = '01-dataset-delete-property';
+      var checks = [];
+      var evidence = {};
+      function add(id, claim, expected, actual, detail) {
+        if (expected === undefined) expected = "<undefined>";
+        if (actual === undefined) actual = "<undefined>";
+        var pass = false;
+        try { pass = JSON.stringify(actual) === JSON.stringify(expected); } catch (_) { pass = actual === expected; }
+        checks.push({ id: id, claim: claim, expected: expected, actual: actual, pass: !!pass, detail: detail || '' });
+      }
+      function safe(fn) { try { return { ok: true, value: fn() }; } catch (e) { return { ok: false, error: String(e && e.message || e) }; } }
+
+      try {
+        var btn = document.getElementById('card');
+        evidence.initialDraggedAttr = safe(function () { return btn.getAttribute('data-dragged'); }).value;
+
+        btn.dataset.foo = 'bar';
+        var delReturn = safe(function () { return delete btn.dataset.foo; }).value;
+        add('dataset-delete-removes-attribute', 'delete el.dataset.foo removes data-foo from getAttribute', null, safe(function () { return btn.getAttribute('data-foo'); }).value);
+        add('dataset-delete-clears-in-operator', 'delete el.dataset.foo makes "foo" in el.dataset false', false, safe(function () { return 'foo' in btn.dataset; }).value);
+        add('dataset-delete-clears-hasAttribute', 'delete el.dataset.foo removes the attribute from hasAttribute', false, safe(function () { return btn.hasAttribute('data-foo'); }).value);
+        add('dataset-delete-matches-css-selector', 'After deleting data-foo, el.matches("[data-foo]") is false', false, safe(function () { return btn.matches('[data-foo]'); }).value);
+
+        var btn2 = document.createElement('button');
+        btn2.setAttribute('data-foo', 'bar');
+        delete btn2.dataset.foo;
+        add('dataset-delete-direct-getattr-null', 'delete on dataset whose value came from setAttribute yields getAttribute === null', null, btn2.getAttribute('data-foo'));
+        add('dataset-delete-returns-true', 'delete el.dataset.foo evaluates to true', true, delReturn);
+
+        btn.dataset.foo = 'baz';
+        add('dataset-reassign-after-delete', 'After delete, assigning el.dataset.foo = "baz" updates attribute to "baz"', 'baz', safe(function () { return btn.getAttribute('data-foo'); }).value);
+
+        var missingDel = safe(function () { return delete btn.dataset.neverThere; });
+        add('dataset-delete-missing-returns-true', 'Deleting an absent dataset property still returns true', { ok: true, value: true }, missingDel);
+
+        var camel = document.createElement('div');
+        camel.dataset.myLongKey = 'v1';
+        add('dataset-camel-to-kebab-attribute', 'dataset.myLongKey writes data-my-long-key', 'v1', safe(function () { return camel.getAttribute('data-my-long-key'); }).value);
+        delete camel.dataset.myLongKey;
+        add('dataset-camel-delete-removes-kebab', 'delete dataset.myLongKey removes data-my-long-key', null, safe(function () { return camel.getAttribute('data-my-long-key'); }).value);
+
+        var descPresent = safe(function () { return Object.getOwnPropertyDescriptor(btn.dataset, 'foo'); });
+        add('dataset-existing-key-has-value-descriptor', 'getOwnPropertyDescriptor on existing dataset key has value "baz"', true, !!(descPresent.ok && descPresent.value && descPresent.value.value === 'baz'));
+        var descMissing = safe(function () { return Object.getOwnPropertyDescriptor(btn.dataset, 'absentKey'); });
+        add('dataset-missing-key-has-no-descriptor', 'getOwnPropertyDescriptor on absent dataset key is undefined', true, !!(descMissing.ok && typeof descMissing.value === 'undefined'));
+
+        add('dataset-own-keys-reflect-present-only', 'Object.keys(el.dataset) lists camelCase keys of present data-* attributes', ['foo', 'playerName'], safe(function () { var el = document.createElement('div'); el.setAttribute('data-player-name', 'tom'); el.dataset.foo = 'x'; return Object.keys(el.dataset).slice().sort(); }).value);
+        var listEl = document.createElement('div');
+        listEl.setAttribute('data-a-one', '1');
+        listEl.setAttribute('data-b-two', '2');
+        delete listEl.dataset.bTwo;
+        add('dataset-object-keys-after-delete', 'Object.keys(dataset) reflects deletion of bTwo', ['aOne'], safe(function () { return Object.keys(listEl.dataset); }).value);
+
+        var deleteToEmpty = document.createElement('div');
+        deleteToEmpty.dataset.dragged = '1';
+        delete deleteToEmpty.dataset.dragged;
+        var host = document.getElementById('host');
+        host.appendChild(deleteToEmpty);
+        add('dataset-dragged-css-selector-cleared', 'Card with deleted data-dragged no longer matches [data-dragged="1"] selector on itself', false, safe(function () { return deleteToEmpty.matches('[data-dragged="1"]'); }).value);
+
+        var deferred = document.createElement('button');
+        deferred.dataset.dragged = '1';
+        document.getElementById('host').appendChild(deferred);
+        setTimeout(function () { delete deferred.dataset.dragged; }, 30);
+        await new Promise(function (resolve) { setTimeout(resolve, 90); });
+        add('dataset-timer-delete-clears-attr', '70ms-style deferred delete el.dataset.dragged removes data-dragged attribute', null, safe(function () { return deferred.getAttribute('data-dragged'); }).value);
+        add('dataset-timer-delete-clears-dataset-read', 'After deferred delete, el.dataset.dragged === undefined', true, safe(function () { return typeof deferred.dataset.dragged === 'undefined'; }).value === true);
+
+        var pre = document.getElementById('out');
+        var passCount = checks.filter(function (c) { return c.pass; }).length;
+        var result = {
+          caseId: CASE_ID,
+          title: 'A1 dataset Proxy 缺 deleteProperty',
+          mode: 'chrome-native',
+          checks: checks,
+          evidence: evidence,
+          expectedEvidence: { initialDraggedAttr: '1' },
+          externalProbes: [],
+          summary: { passCount: passCount, total: checks.length },
+        };
+        window.__divergenceResult = result;
+        globalThis.__divergenceResult = result;
+        document.title = 'DONE:' + CASE_ID + ':' + passCount + '/' + checks.length;
+        if (pre) pre.textContent = JSON.stringify(result, null, 2);
+        try {
+          var hostDoc = globalThis.__hostDocument;
+          if (hostDoc && hostDoc !== document) {
+            hostDoc.title = document.title;
+            var hp = hostDoc.getElementById('out');
+            if (hp) hp.textContent = pre ? pre.textContent : JSON.stringify(result);
+          }
+        } catch (_) {}
+      } catch (err) {
+        var passCount2 = checks.filter(function (c) { return c.pass; }).length;
+        var fallback = {
+          caseId: CASE_ID,
+          title: 'A1 dataset Proxy 缺 deleteProperty',
+          mode: 'chrome-native',
+          checks: checks.concat([{ id: 'harness-uncaught-error', claim: 'fixture script completes without uncaught exception', expected: null, actual: String(err && err.stack || err), pass: false, detail: 'fatal' }]),
+          evidence: evidence,
+          summary: { passCount: passCount2, total: checks.length + 1 },
+        };
+        window.__divergenceResult = fallback;
+        globalThis.__divergenceResult = fallback;
+        document.title = 'DONE:' + CASE_ID + ':' + fallback.summary.passCount + '/' + fallback.summary.total;
+        var pre2 = document.getElementById('out');
+        if (pre2) pre2.textContent = JSON.stringify(fallback, null, 2);
+      }
+    })();
+  </script>
+</body>
+</html>

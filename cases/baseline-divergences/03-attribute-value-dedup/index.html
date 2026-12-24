@@ -1,0 +1,219 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>03-attribute-value-dedup</title>
+  <style>
+    body { margin: 0; padding: 16px; font: 14px/1.5 sans-serif; background: #ffffff; color: #111827; }
+    .scope .shared { padding: 6px; }
+    .btn.shared { color: rgb(200, 30, 30); }
+    .btn { display: inline-block; padding: 4px; background: #f1f5f9; }
+    .hand .card.is-selected { z-index: 5; transform: translateY(-2px); }
+    .card { position: relative; display: inline-block; width: 40px; height: 40px; background: #dbeafe; }
+    .scope-box .empty { padding: 10px 0; }
+    .pl-ammo.empty { color: rgb(220, 38, 38); }
+    .pl-ammo { color: rgb(20, 20, 20); }
+    pre { background: #f3f4f6; padding: 12px; font-size: 12px; }
+  </style>
+</head>
+<body>
+  <button id="aria-btn" class="btn" type="button" aria-pressed="false">aria</button>
+  <div id="scope-wrap" class="scope"><div class="shared">ancestor</div></div>
+  <div id="box-shared" class="btn">box</div>
+  <div id="hand" class="hand"><div id="sel-card" class="card">c</div></div>
+  <div id="ammo" class="pl-ammo">99</div>
+  <img id="im" alt="" width="32" height="32" src="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='32' height='32'%3E%3Crect width='32' height='32' fill='%232563eb'/%3E%3C/svg%3E">
+  <pre id="out"></pre>
+  <script>
+    (async function () {
+      var CASE_ID = '03-attribute-value-dedup';
+      var checks = [];
+      var evidence = {};
+      function add(id, claim, expected, actual, detail) {
+        if (expected === undefined) expected = "<undefined>";
+        if (actual === undefined) actual = "<undefined>";
+        var pass = false;
+        try { pass = JSON.stringify(actual) === JSON.stringify(expected); } catch (_) { pass = actual === expected; }
+        checks.push({ id: id, claim: claim, expected: expected, actual: actual, pass: !!pass, detail: detail || '' });
+      }
+      function safe(fn) { try { return { ok: true, value: fn() }; } catch (e) { return { ok: false, error: String(e && e.message || e) }; } }
+      function delay(ms) { return new Promise(function (r) { setTimeout(r, ms); }); }
+      function nextFrame() { return new Promise(function (r) { requestAnimationFrame(function () { r(); }); }); }
+
+      try {
+        var hostApis = window.__hostApis || {};
+        var HostMO = hostApis.MutationObserver || (typeof MutationObserver === 'function' ? MutationObserver : null);
+        var layoutsBefore = window.__typora && window.__typora.stats ? window.__typora.stats.layouts : null;
+
+        var ariaBtn = document.getElementById('aria-btn');
+        var ariaMoRecords = null;
+        var mo = null;
+        if (HostMO) {
+          try {
+            ariaMoRecords = [];
+            mo = new HostMO(function (records) { for (var i = 0; i < records.length; i += 1) ariaMoRecords.push(records[i].type + ':' + records[i].attributeName); });
+            mo.observe(ariaBtn, { attributes: true });
+          } catch (e) { ariaMoRecords = 'error:' + String(e && e.message || e); }
+        }
+
+        await nextFrame();
+        await nextFrame();
+        var layoutBeforeSame = window.__typora && window.__typora.stats ? window.__typora.stats.layouts : null;
+        var rBefore = ariaBtn.getBoundingClientRect();
+        for (var i = 0; i < 10; i += 1) ariaBtn.setAttribute('aria-pressed', 'false');
+        var rSame = ariaBtn.getBoundingClientRect();
+        ariaBtn.setAttribute('aria-pressed', 'true');
+        var ariaChanged = ariaBtn.getAttribute('aria-pressed');
+        ariaBtn.setAttribute('aria-pressed', 'false');
+        await delay(80);
+        var layoutAfterSame = window.__typora && window.__typora.stats ? window.__typora.stats.layouts : null;
+
+        evidence.sameValueAttr = {
+          layoutCountBefore: layoutBeforeSame,
+          layoutCountAfter: layoutAfterSame,
+          layoutDelta: (layoutBeforeSame != null && layoutAfterSame != null) ? layoutAfterSame - layoutBeforeSame : null,
+          rectUnchanged: rBefore.width === rSame.width && rBefore.height === rSame.height && rBefore.x === rSame.x && rBefore.y === rSame.y,
+          mutationRecords: ariaMoRecords,
+          note: 'Chrome native emits MutationRecord even for same-value setAttribute; layout count is engine diagnostic, not DOM MutationRecord count.'
+        };
+        if (mo) mo.disconnect();
+        add('same-value-aria-keeps-value-and-attribute', 'Repeated same-value setAttribute leaves final value and attribute presence intact', { value: 'false', present: true }, { value: safe(function () { return ariaBtn.getAttribute('aria-pressed'); }).value, present: ariaBtn.hasAttribute('aria-pressed') });
+        add('aria-attribute-geometry-unchanged', 'Toggling aria-pressed without geometry rules leaves bounding rect unchanged', true, evidence.sameValueAttr.rectUnchanged);
+
+        add('setattribute-coerces-value-to-string', 'setAttribute(name, 123) stores DOMString "123" (typeof getAttribute === string)', { value: '123', type: 'string' }, safe(function () { var d = document.createElement('div'); d.setAttribute('data-count', 123); var v = d.getAttribute('data-count'); return { value: v, type: typeof v }; }).value);
+        add('setattribute-uppercase-name-normalized', 'setAttribute("DATA-UPPER", "x") normalizes HTML attribute name to lowercase', 'x', safe(function () { var d = document.createElement('div'); d.setAttribute('DATA-UPPER', 'x'); return d.getAttribute('data-upper'); }).value);
+        add('setattribute-style-reflects-inline-style', 'setAttribute("style", "color: ...") updates inline style object', 'rgb(1, 2, 3)', safe(function () { var d = document.createElement('div'); d.style.color = 'rgb(9, 9, 9)'; d.setAttribute('style', 'color: rgb(1, 2, 3)'); return d.style.color; }).value);
+
+        var box = document.getElementById('box-shared');
+        box.className = 'btn';
+        var boxBefore = box.getBoundingClientRect();
+        for (var j = 0; j < 10; j += 1) box.classList.toggle('shared');
+        var boxAfter = box.getBoundingClientRect();
+        var computedColor = safe(function () { return getComputedStyle(box).getPropertyValue('color') || getComputedStyle(box).color; }).value;
+        add('color-only-shared-class-keeps-box-geometry', 'Toggling class that only changes color leaves width/height/position unchanged', { width: boxBefore.width, height: boxBefore.height }, { width: boxAfter.width, height: boxAfter.height });
+
+        box.classList.add('shared');
+        box.className = 'btn shared';
+        box.classList.value = 'btn shared';
+        add('classlist-same-value-keeps-classes', 'Assigning identical classList.value preserves class membership', { shared: true, btn: true }, { shared: box.classList.contains('shared'), btn: box.classList.contains('btn') });
+
+        var card = document.getElementById('sel-card');
+        card.classList.toggle('is-selected', true);
+        card.classList.toggle('is-selected', false);
+        var computedZ = safe(function () { var cs = getComputedStyle(card); return cs.zIndex != null ? String(cs.zIndex) : cs.getPropertyValue('z-index'); }).value;
+        evidence.layoutClassesProbe = {
+          zIndexAfterToggleOff: computedZ,
+          boxColorComputed: computedColor,
+          typoraLayoutsStart: layoutsBefore,
+          typoraLayoutsNow: window.__typora && window.__typora.stats ? window.__typora.stats.layouts : null,
+        };
+        add('zindex-class-toggle-restores-computed-zindex', 'Toggling is-selected class on/off restores computed z-index to auto', 'auto', computedZ);
+        add('computed-style-color-reflects-non-layout-rule', 'Class with color-only rule (.pl-ammo.empty) applies its computed color rgb(220, 38, 38)', 'rgb(220, 38, 38)', (function () { var el = document.getElementById('ammo'); el.classList.add('empty'); var v = safe(function () { return getComputedStyle(el).getPropertyValue('color') || getComputedStyle(el).color; }).value; return v; })());
+
+        var im = document.getElementById('im');
+        var firstLoad = await new Promise(function (resolve) {
+          if (im.complete && im.naturalWidth > 0) { resolve({ already: true }); return; }
+          var done = false;
+          var finish = function (v) { if (!done) { done = true; resolve(v); } };
+          im.addEventListener('load', function () { finish({ loaded: true }); });
+          im.addEventListener('error', function () { finish({ error: true }); });
+          setTimeout(function () { finish({ timeout: true }); }, 1500);
+        });
+        evidence.initialImgLoad = firstLoad;
+        var loadCountAfterFirst = 0;
+        im.addEventListener('load', function () { loadCountAfterFirst += 1; });
+
+        var completeBefore = im.complete;
+        var nwBefore = im.naturalWidth;
+        im.src = im.src;
+        var completeSyncAfterSrc = im.complete;
+        var nwSyncAfterSrc = im.naturalWidth;
+        im.setAttribute('src', im.getAttribute('src'));
+        var completeSyncAfterAttr = im.complete;
+        var nwSyncAfterAttr = im.naturalWidth;
+
+        var clone = im.cloneNode(false);
+        await delay(80);
+        evidence.imgReassign = {
+          note: 'Per docs/08 A3.3/A5.5, Chrome golden records these values rather than hardcoded guesses; runner compares chrome vs typora evidence.',
+          completeBefore: completeBefore,
+          naturalWidthBefore: nwBefore,
+          completeSyncAfterSameSrcAssign: completeSyncAfterSrc,
+          naturalWidthSyncAfterSameSrcAssign: nwSyncAfterSrc,
+          completeSyncAfterSameSetAttribute: completeSyncAfterAttr,
+          naturalWidthSyncAfterSameSetAttribute: nwSyncAfterAttr,
+          extraLoadEventsAfter80ms: loadCountAfterFirst,
+          cloneCompleteSync: safe(function () { return clone.complete; }).value,
+          cloneNaturalWidthSync: safe(function () { return clone.naturalWidth; }).value,
+        };
+
+        var relImg = document.createElement('img');
+        relImg.setAttribute('src', './fixture-rel-icon.png');
+        var baseForUrl = '';
+        try { baseForUrl = document.baseURI || ''; } catch (_) { baseForUrl = ''; }
+        if (!baseForUrl) {
+          try { baseForUrl = (typeof location !== 'undefined' && location.href) || ''; } catch (_) { baseForUrl = ''; }
+        }
+        if (!baseForUrl && typeof window !== 'undefined') {
+          try { baseForUrl = (window.location && window.location.href) || ''; } catch (_) { baseForUrl = ''; }
+        }
+        if (!baseForUrl) baseForUrl = 'http://127.0.0.1/';
+        var expectedAbs = baseForUrl;
+        try { expectedAbs = new URL('./fixture-rel-icon.png', baseForUrl).href; } catch (_) { expectedAbs = baseForUrl + 'fixture-rel-icon.png'; }
+        evidence.relImgBaseUsed = baseForUrl;
+        add('img-src-idl-reflects-absolute-url', 'img.src getter resolves relative src attribute against document base URL (HTML URL reflected attribute)', expectedAbs, safe(function () { return relImg.src; }).value, 'base=' + baseForUrl);
+        add('img-getattribute-src-keeps-literal', 'getAttribute("src") keeps the literal attribute string', './fixture-rel-icon.png', safe(function () { return relImg.getAttribute('src'); }).value);
+        add('setattribute-lowercases-html-attribute-name', 'On an HTML element setAttribute("DATA-UPPER") normalizes attribute name to ASCII lowercase "data-upper"', 'ok', (function () { var d = document.createElement('div'); d.setAttribute('DATA-UPPER', 'ok'); return d.getAttribute('data-upper'); })());
+        add('getattribute-absent-returns-strict-null', 'getAttribute(name) returns strict null (not undefined) when the attribute is absent', true, (function () { var d = document.createElement('div'); return d.getAttribute('definitely-absent') === null; })());
+
+        window.__typoraHint = {
+          caseId: CASE_ID,
+          note: 'Runner also samples globalThis.__typora.stats.layouts around external same-value attribute toggles via window.__typoraExternalAttrProbe if present.'
+        };
+        window.__typoraExternalAttrProbe = function () {
+          var el = document.getElementById('aria-btn');
+          var b = window.__typora && window.__typora.stats ? window.__typora.stats.layouts : null;
+          for (var k = 0; k < 20; k += 1) el.setAttribute('aria-pressed', 'false');
+          return { before: b, immediateAfter: window.__typora && window.__typora.stats ? window.__typora.stats.layouts : null, note: 'rAF frame layout delta is read by runner after settling frames' };
+        };
+
+        var passCount = checks.filter(function (c) { return c.pass; }).length;
+        var result = {
+          caseId: CASE_ID,
+          title: 'A3 setAttribute 无同值跳过 / LAYOUT_CLASSES / img.src 同值重赋',
+          mode: 'chrome-native',
+          checks: checks,
+          evidence: evidence,
+          expectedEvidence: {
+            sameValueAttr: 'Chrome 原生同值 setAttribute 会产生 MutationRecord，不应以此为失败判据；内部 layoutDelta 仅作诊断指标',
+            imgReassignLoadEventsAfter80ms: '由 Chrome 实测作为参考，不硬编码为 check',
+          },
+          externalProbes: ['typoraStatsLayoutsDelta'],
+          summary: { passCount: passCount, total: checks.length },
+        };
+        window.__divergenceResult = result;
+        globalThis.__divergenceResult = result;
+        document.title = 'DONE:' + CASE_ID + ':' + passCount + '/' + checks.length;
+        var pre = document.getElementById('out');
+        if (pre) pre.textContent = JSON.stringify(result, null, 2);
+        try {
+          var hostDoc = globalThis.__hostDocument;
+          if (hostDoc && hostDoc !== document) {
+            hostDoc.title = document.title;
+            var hp = hostDoc.getElementById('out');
+            if (hp) hp.textContent = pre ? pre.textContent : JSON.stringify(result);
+          }
+        } catch (_) {}
+      } catch (err) {
+        var fallback = { caseId: CASE_ID, title: 'A3 attribute value dedup', mode: 'chrome-native', checks: checks.concat([{ id: 'harness-uncaught-error', claim: 'no fatal error', expected: null, actual: String(err && err.stack || err), pass: false, detail: 'fatal' }]), evidence: evidence, summary: { passCount: checks.filter(function (c) { return c.pass; }).length, total: checks.length + 1 } };
+        window.__divergenceResult = fallback;
+        globalThis.__divergenceResult = fallback;
+        document.title = 'DONE:' + CASE_ID + ':' + fallback.summary.passCount + '/' + fallback.summary.total;
+        var pre2 = document.getElementById('out');
+        if (pre2) pre2.textContent = JSON.stringify(fallback, null, 2);
+      }
+    })();
+  </script>
+</body>
+</html>

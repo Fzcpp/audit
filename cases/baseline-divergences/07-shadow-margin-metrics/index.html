@@ -1,0 +1,195 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>07-shadow-margin-metrics</title>
+  <style>
+    html, body { margin: 0; padding: 0; background: #ffffff; color: #111827; font: 14px/1.3 sans-serif; }
+    #stage { position: relative; width: 390px; height: 844px; background: #f8fafc; overflow: hidden; }
+    #deck-head { position: absolute; left: 18px; top: 16px; width: 354px; height: 168px; box-sizing: border-box; padding: 10px; background: #1e293b; color: #ffffff; box-shadow: 0 6px 16px rgba(0, 0, 0, .35), inset 0 1px 0 rgba(255, 255, 255, 0.08); }
+    .chip-row { display: block; height: 22px; margin-bottom: 3px; font-size: 14px; }
+    #warm-card { position: absolute; left: 18px; top: 210px; width: 354px; height: 90px; background: #334155; color: #ffffff; box-shadow: 0px 4px 8px rgba(255, 200, 100, 0.5); }
+    #shadow-twin { position: absolute; left: 18px; top: 320px; width: 120px; height: 50px; background: #2563eb; box-shadow: 0 4px 10px rgba(244, 196, 77, .35), inset 0 1px 0 rgba(255,255,255,.08); }
+    #shadow-plain-twin { position: absolute; left: 160px; top: 320px; width: 120px; height: 50px; background: #2563eb; }
+    #opacity-bg { position: absolute; left: 20px; top: 420px; width: 120px; height: 120px; background: #204060; }
+    #opacity-wrap { width: 120px; height: 120px; opacity: 0.5; }
+    #opacity-child { width: 120px; height: 120px; background: rgba(255, 0, 0, 0.8); }
+    #z-card-a, #z-card-b { position: absolute; left: 180px; top: 420px; width: 80px; height: 60px; }
+    #z-card-a { background: #ef4444; z-index: 1; }
+    #z-card-b { background: #22c55e; z-index: 2; }
+    pre { position: absolute; left: 0; top: 860px; font-size: 11px; white-space: pre-wrap; }
+  </style>
+</head>
+<body>
+  <div id="stage">
+    <div id="deck-head">
+      <span class="chip-row">Card header alpha</span>
+      <span class="chip-row">Deck row beta</span>
+      <span class="chip-row">Counter gamma</span>
+      <span class="chip-row">Elixir delta</span>
+      <span class="chip-row">Timer epsilon</span>
+      <span class="chip-row">Badge zeta</span>
+    </div>
+    <div id="warm-card">rgba 255 shadow card</div>
+    <div id="shadow-twin">shadow</div>
+    <div id="shadow-plain-twin">plain</div>
+    <div id="opacity-bg"><div id="opacity-wrap"><div id="opacity-child"></div></div></div>
+    <div id="z-card-a"></div>
+    <div id="z-card-b"></div>
+  </div>
+  <pre id="out"></pre>
+  <script>
+    (async function () {
+      var CASE_ID = '07-shadow-margin-metrics';
+      var checks = [];
+      var evidence = {};
+      function add(id, claim, expected, actual, detail) {
+        if (expected === undefined) expected = "<undefined>";
+        if (actual === undefined) actual = "<undefined>";
+        var pass = false;
+        try { pass = JSON.stringify(actual) === JSON.stringify(expected); } catch (_) { pass = actual === expected; }
+        checks.push({ id: id, claim: claim, expected: expected, actual: actual, pass: !!pass, detail: detail || '' });
+      }
+      function safe(fn) { try { return { ok: true, value: fn() }; } catch (e) { return { ok: false, error: String(e && e.message || e) }; } }
+      function nextFrame() { return new Promise(function (r) { requestAnimationFrame(function () { r(); }); }); }
+
+      try {
+        var hostGlobal = typeof globalThis !== 'undefined' ? globalThis : window;
+        var head = document.getElementById('deck-head');
+        var warm = document.getElementById('warm-card');
+        var shadowTwin = document.getElementById('shadow-twin');
+        var plainTwin = document.getElementById('shadow-plain-twin');
+
+        await nextFrame();
+        await nextFrame();
+
+        var rh = head.getBoundingClientRect();
+        var rw = warm.getBoundingClientRect();
+        add('header-box-size-354x168-unaffected-by-box-shadow', 'box-shadow with rgba(255,255,255,.08) does not enlarge the CSS layout border-box of #deck-head', { width: 354, height: 168 }, { width: Math.round(rh.width), height: Math.round(rh.height) });
+        add('rgba-255-channel-shadow-keeps-box-size', 'box-shadow 0px 4px 8px rgba(255, 200, 100, 0.5) leaves layout width/height 354x90 unchanged', { width: 354, height: 90 }, { width: Math.round(rw.width), height: Math.round(rw.height) });
+        add('shadow-and-plain-sibling-geometry-identical-size', 'Two same-size boxes with and without shadow have identical layout width and height', { sameW: true, sameH: true }, { sameW: Math.abs(shadowTwin.getBoundingClientRect().width - plainTwin.getBoundingClientRect().width) < 0.01, sameH: Math.abs(shadowTwin.getBoundingClientRect().height - plainTwin.getBoundingClientRect().height) < 0.01 });
+
+        var csShadow = safe(function () {
+          var cs = getComputedStyle(head);
+          return cs.getPropertyValue('box-shadow') || cs.boxShadow || '';
+        });
+        var csWarmShadow = safe(function () {
+          var cs = getComputedStyle(warm);
+          return cs.getPropertyValue('box-shadow') || cs.boxShadow || '';
+        });
+        add('computed-box-shadow-preserves-layers', 'getComputedStyle box-shadow is non-none and preserves the rgba shadow layers', true, csShadow.ok && csShadow.value !== 'none' && csShadow.value.indexOf('255') >= 0, JSON.stringify(csShadow));
+
+        var zA = document.getElementById('z-card-a');
+        var rZBefore = zA.getBoundingClientRect();
+        zA.style.zIndex = '9';
+        zA.style.opacity = '0.6';
+        await nextFrame();
+        var rZAfter = zA.getBoundingClientRect();
+        add('zindex-and-opacity-do-not-change-box-geometry', 'Changing z-index and opacity only affects stacking/paint, never box x/y/width/height', true, Math.abs(rZBefore.x - rZAfter.x) < 0.01 && Math.abs(rZBefore.y - rZAfter.y) < 0.01 && Math.abs(rZBefore.width - rZAfter.width) < 0.01 && Math.abs(rZBefore.height - rZAfter.height) < 0.01);
+        zA.style.zIndex = '';
+        zA.style.opacity = '';
+
+        var c2d = document.createElement('canvas');
+        c2d.width = 120; c2d.height = 120;
+        var canvasGroupSample = safe(function () {
+          var ctx = c2d.getContext('2d');
+          if (!ctx) return null;
+          var group = document.createElement('canvas');
+          group.width = 120; group.height = 120;
+          var gctx = group.getContext('2d');
+          ctx.fillStyle = 'rgb(32, 64, 96)';
+          ctx.fillRect(0, 0, 120, 120);
+          gctx.fillStyle = 'rgba(255, 0, 0, 0.8)';
+          gctx.fillRect(0, 0, 120, 120);
+          ctx.globalAlpha = 0.5;
+          ctx.drawImage(group, 0, 0);
+          ctx.globalAlpha = 1;
+          var d = ctx.getImageData(60, 60, 1, 1).data;
+          return [d[0], d[1], d[2], d[3]];
+        }).value || null;
+        add('canvas-offscreen-group-alpha-compositing-baseline', 'Compositing an rgba(255,0,0,0.8) layer at group alpha 0.5 over rgb(32,64,96) yields effective alpha 0.4 (~[121,38,58,255] within ±6)', true, !!(canvasGroupSample && Math.abs(canvasGroupSample[0] - 121) <= 6 && Math.abs(canvasGroupSample[1] - 38) <= 6 && Math.abs(canvasGroupSample[2] - 58) <= 6 && canvasGroupSample[3] === 255), JSON.stringify(canvasGroupSample));
+
+        var buildProbeBefore = hostGlobal.__typoraBuildRunProbe ? JSON.parse(JSON.stringify(hostGlobal.__typoraBuildRunProbe)) : null;
+        var layoutsBefore = hostGlobal.__typora && hostGlobal.__typora.stats ? hostGlobal.__typora.stats.layouts : null;
+
+        window.__opacityExternalProbe = function () {
+          return {
+            layouts: hostGlobal.__typora && hostGlobal.__typora.stats ? hostGlobal.__typora.stats.layouts : null,
+            buildRunProbe: hostGlobal.__typoraBuildRunProbe ? JSON.parse(JSON.stringify(hostGlobal.__typoraBuildRunProbe)) : null,
+            lastFrameBuildRunMs: hostGlobal.__typora && hostGlobal.__typora.lastFrame ? hostGlobal.__typora.lastFrame.diagBuildRunMs : null
+          };
+        };
+        window.__zIndexToggleProbe = function () {
+          var l0 = hostGlobal.__typora && hostGlobal.__typora.stats ? hostGlobal.__typora.stats.layouts : null;
+          for (var i = 0; i < 12; i += 1) zA.style.zIndex = String((i % 5) + 1);
+          return { layoutsBefore: l0, note: 'runner settles frames and reads layoutsAfter to compare against Chrome 0 geometry reflows' };
+        };
+
+        var opacityRect = document.getElementById('opacity-bg').getBoundingClientRect();
+        var headRect = head.getBoundingClientRect();
+        evidence.deckHeadRect = { x: headRect.x, y: headRect.y, width: headRect.width, height: headRect.height };
+        evidence.deckHeadRegionExpected = { contentWidth: 354, contentHeight: 168, viewportWidth: window.innerWidth, viewportHeight: window.innerHeight, areaInflationRatioLimit: 2 };
+        evidence.computedBoxShadow = csShadow.value || null;
+        evidence.computedWarmBoxShadow = csWarmShadow.value || null;
+        evidence.buildProbeBeforeExternalTrigger = buildProbeBefore;
+        evidence.layoutsBeforeExternalTrigger = layoutsBefore;
+        evidence.canvasGroupSample = canvasGroupSample;
+        evidence.rois = {
+          deckHeadContent: { x: Math.round(headRect.x + 20), y: Math.round(headRect.y + 20), width: 120, height: 40 },
+          opacityGroupCenter: { x: Math.round(opacityRect.x + 50), y: Math.round(opacityRect.y + 50), width: 20, height: 20 },
+          plainControl: { x: 340, y: 760, width: 20, height: 20 }
+        };
+        evidence.externalExpectations = {
+          opacityGroupCenterExpectedCss: 'rgba(255,0,0,0.8) inside opacity:0.5 over #204060 => effective alpha 0.4 => approx rgb(121,38,58)',
+          regionAreaNote: 'A7.1 bbox margin must come from blur/spread geometry only, never rgba(255,...) channels; A7.2 reuse/blit counts require GL wrapper in external runner'
+        };
+        window.__divergenceEvidence = evidence;
+
+        var passCount = checks.filter(function (c) { return c.pass; }).length;
+        var result = {
+          caseId: CASE_ID,
+          title: 'A7 buildRun boxShadow margin 正则 rgba 255 撑满、reuse/全屏层、pushLevel srcA²、styleSignature zIndex/opacity',
+          mode: 'chrome-native',
+          checks: checks,
+          evidence: evidence,
+          expectedEvidence: {
+            screenshotRois: '外部 runner 截图采样 opacityGroupCenter 与 Chrome 比较；Chrome 原生为预乘 source-over 结果',
+            buildRunProbe: '读取 window.__typoraBuildRunProbe（runner 预置 {}）的 regionPixels/viewportPixels/calls 及 GL createTexture/blitFramebuffer 计数，作为外部诊断 evidence'
+          },
+          externalProbes: ['screenshotRois', 'typoraBuildRunProbe', 'webglLayerCounters', 'typoraStatsLayoutsDelta'],
+          summary: { passCount: passCount, total: checks.length }
+        };
+        window.__divergenceResult = result;
+        globalThis.__divergenceResult = result;
+        document.title = 'DONE:' + CASE_ID + ':' + passCount + '/' + checks.length;
+        var pre = document.getElementById('out');
+        if (pre) pre.textContent = JSON.stringify(result, null, 2);
+        try {
+          var hostDoc = globalThis.__hostDocument;
+          if (hostDoc && hostDoc !== document) {
+            hostDoc.title = document.title;
+            var hp = hostDoc.getElementById('out');
+            if (hp) hp.textContent = pre ? pre.textContent : JSON.stringify(result);
+          }
+        } catch (_) {}
+      } catch (err) {
+        var passCount2 = checks.filter(function (c) { return c.pass; }).length;
+        var fallback = {
+          caseId: CASE_ID,
+          title: 'A7 shadow margin metrics',
+          mode: 'chrome-native',
+          checks: checks.concat([{ id: 'harness-uncaught-error', claim: 'fixture script completes without uncaught exception', expected: null, actual: String(err && err.stack || err), pass: false, detail: 'fatal' }]),
+          evidence: evidence,
+          summary: { passCount: passCount2, total: checks.length + 1 }
+        };
+        window.__divergenceResult = fallback;
+        globalThis.__divergenceResult = fallback;
+        document.title = 'DONE:' + CASE_ID + ':' + fallback.summary.passCount + '/' + fallback.summary.total;
+        var pre2 = document.getElementById('out');
+        if (pre2) pre2.textContent = JSON.stringify(fallback, null, 2);
+      }
+    })();
+  </script>
+</body>
+</html>
