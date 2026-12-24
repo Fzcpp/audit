@@ -1,0 +1,1212 @@
+import { ByteWriter, encodeUtf8, encodeVarint5, readVarint5, writeVarint5At } from '../ir/bytes.mjs';
+import {
+  FLAG_DISABLE_TEMPLATE,
+  FLAG_TYPED_STYLE,
+  FLAG_WARM_TEMPLATE,
+  LK2_ALLOWED_FLAGS,
+  LK2_HEADER_FIXED_SIZE,
+  LK2_HEADER_OFFSETS,
+  LK2_KIND_DELTA,
+  LK2_KIND_FULL,
+  LK2_MAGIC_BYTES,
+  LK2_OPCODES,
+  LK2_VERSION,
+  ROOT_SENTINEL,
+  STYLE_FIELD_COUNT,
+  STYLE_FIELD_KEYS,
+  STYLE_SCHEMA_REV,
+  STYLE_TYPED_MARKER,
+  VARINT_SLOT_BYTES,
+  isValidLk2Header,
+  isValidTypedStyleRecord,
+  patchFrameAndViewport,
+  patchNodeIds,
+  validateLk2Header,
+  validateTypedStyleRecord,
+} from '../ir/lk2-patch.mjs';
+import { computeFontMetricsId, computeFontMetricsKey, computeStyleFontMetricsId, filterFontSignatureInputs, fnv1a32Bytes } from './style-font-id.mjs';
+
+export {
+  FLAG_DISABLE_TEMPLATE,
+  FLAG_TYPED_STYLE,
+  FLAG_WARM_TEMPLATE,
+  LK2_ALLOWED_FLAGS,
+  LK2_HEADER_FIXED_SIZE,
+  LK2_HEADER_OFFSETS,
+  LK2_KIND_DELTA,
+  LK2_KIND_FULL,
+  LK2_MAGIC_BYTES,
+  LK2_OPCODES,
+  LK2_VERSION,
+  ROOT_SENTINEL,
+  STYLE_FIELD_COUNT,
+  STYLE_FIELD_KEYS,
+  STYLE_SCHEMA_REV,
+  STYLE_TYPED_MARKER,
+  VARINT_SLOT_BYTES,
+  computeFontMetricsId,
+  computeFontMetricsKey,
+  computeStyleFontMetricsId,
+  encodeVarint5,
+  filterFontSignatureInputs,
+  fnv1a32Bytes,
+  isValidLk2Header,
+  isValidTypedStyleRecord,
+  patchFrameAndViewport,
+  patchNodeIds,
+  readVarint5,
+  validateLk2Header,
+  validateTypedStyleRecord,
+  writeVarint5At,
+};
+
+export const LK2_DEFAULT_FLAGS = FLAG_TYPED_STYLE;
+export const NODE_FLAG_INTRINSIC = 0x01;
+export const NODE_FLAG_FIRST_LINE = 0x02;
+export const NODE_FLAG_TRANSFORM_CB = 0x04;
+export const NODE_FLAGS_ALLOWED = NODE_FLAG_INTRINSIC | NODE_FLAG_FIRST_LINE | NODE_FLAG_TRANSFORM_CB;
+export const MAX_NODE_ID = ROOT_SENTINEL - 1;
+
+const STYLE_FIELD_INDEX = new Map(STYLE_FIELD_KEYS.map((key, index) => [key, index]));
+
+const OPCODE_BY_NAME = new Map(Object.entries(LK2_OPCODES).map(([name, code]) => [name.replace(/[_-]/g, '').toLowerCase(), code]));
+const OPCODE_NAMES = new Map(Object.entries(LK2_OPCODES).map(([name, code]) => [code, name]));
+
+export class Lk2EncodeError extends Error {
+  constructor(message, code = 'LK2_INVALID_INPUT', path = undefined) {
+    super(message);
+    this.name = 'Lk2EncodeError';
+    this.code = code;
+    if (path !== undefined) this.path = path;
+  }
+}
+
+function fail(code, message, path) {
+  throw new Lk2EncodeError(message, code, path);
+}
+
+function isPlainObject(value) {
+  if (value === null || typeof value !== 'object') return false;
+  if (Array.isArray(value) || ArrayBuffer.isView(value) || value instanceof ArrayBuffer) return false;
+  return Object.prototype.toString.call(value) === '[object Object]';
+}
+
+function pick(source, keys) {
+  for (const key of keys) {
+    if (Object.prototype.hasOwnProperty.call(source, key) && source[key] !== undefined) return source[key];
+  }
+  return undefined;
+}
+
+function hasAny(source, keys) {
+  for (const key of keys) {
+    if (Object.prototype.hasOwnProperty.call(source, key) && source[key] !== undefined) return true;
+  }
+  return false;
+}
+
+function assertFiniteNumber(value, label) {
+  if (typeof value !== 'number' || !Number.isFinite(value)) {
+    fail('INVALID_NUMBER', `${label}: expected finite number, got ${typeof value === 'number' ? String(value) : typeof value}`);
+  }
+  return value;
+}
+
+function assertF32(value, label) {
+  assertFiniteNumber(value, label);
+  const rounded = Math.fround(value);
+  if (!Number.isFinite(rounded)) fail('OUT_OF_RANGE', `${label}: value ${value} overflows f32`);
+  return rounded === 0 ? 0 : rounded;
+}
+
+function optF32(value, label) {
+  if (value == null) return null;
+  return assertF32(value, label);
+}
+
+function assertF32OrZero(value, label) {
+  if (value == null) return 0;
+  return assertF32(value, label);
+}
+
+function assertU32(value, label) {
+  if (!Number.isInteger(value) || value < 0 || value > 0xffffffff) {
+    fail('OUT_OF_RANGE', `${label}: expected u32 integer, got ${typeof value === 'number' ? value : typeof value}`);
+  }
+  return value >>> 0;
+}
+
+function assertOptU32(value, label) {
+  if (value == null) return null;
+  return assertU32(value, label);
+}
+
+function assertU8(value, label) {
+  if (!Number.isInteger(value) || value < 0 || value > 0xff) {
+    fail('OUT_OF_RANGE', `${label}: expected u8 integer, got ${typeof value === 'number' ? value : typeof value}`);
+  }
+  return value;
+}
+
+function assertNodeId(value, label) {
+  if (!Number.isInteger(value) || value < 1 || value > MAX_NODE_ID) {
+    fail('OUT_OF_RANGE', `${label}: expected NodeId in [1, ${MAX_NODE_ID}], got ${typeof value === 'number' ? value : typeof value}`);
+  }
+  return value >>> 0;
+}
+
+function assertRefId(value, label) {
+  if (!Number.isInteger(value) || value < 1 || value > 0xffffffff) {
+    fail('OUT_OF_RANGE', `${label}: expected non-zero u32 id, got ${typeof value === 'number' ? value : typeof value}`);
+  }
+  return value >>> 0;
+}
+
+function assertString(value, label) {
+  if (typeof value !== 'string') fail('INVALID_TYPE', `${label}: expected string, got ${typeof value}`);
+  return value;
+}
+
+function assertBoolean(value, label) {
+  if (typeof value !== 'boolean') fail('INVALID_TYPE', `${label}: expected boolean, got ${typeof value}`);
+  return value;
+}
+
+function normalizeOpcode(value) {
+  if (typeof value === 'number') {
+    if (!Number.isInteger(value)) fail('INVALID_OP', `delta op: opcode must be integer, got ${value}`);
+    if (value === 0x0d) fail('UNSUPPORTED_OP', 'delta op 0x0D (Mark) is warm-only and unsupported by IR LK2 frames');
+    if (!OPCODE_NAMES.has(value)) fail('INVALID_OP', `delta op: unknown opcode 0x${value.toString(16)}`);
+    return value;
+  }
+  if (typeof value === 'string') {
+    const normalized = value.replace(/[_\-\s]/g, '').toLowerCase();
+    const code = OPCODE_BY_NAME.get(normalized);
+    if (code === undefined) fail('INVALID_OP', `delta op: unknown op name '${value}'`);
+    return code;
+  }
+  fail('INVALID_OP', `delta op: expected opcode number or name, got ${typeof value}`);
+}
+
+export function normalizeFrameFlags(flags) {
+  const value = flags === undefined ? LK2_DEFAULT_FLAGS : flags;
+  if (!Number.isInteger(value) || value < 0 || value > 0xff) {
+    fail('OUT_OF_RANGE', `flags: expected u8, got ${typeof value === 'number' ? value : typeof value}`);
+  }
+  if ((value & ~LK2_ALLOWED_FLAGS) !== 0) {
+    fail('INVALID_FLAGS', `flags: unknown bits in 0x${value.toString(16)}`);
+  }
+  if ((value & FLAG_WARM_TEMPLATE) !== 0) {
+    fail('UNSUPPORTED_FLAGS', 'flags: warm template flag 0x01 is forbidden for IR LK2 frames');
+  }
+  if ((value & FLAG_TYPED_STYLE) === 0) {
+    fail('INVALID_FLAGS', 'flags: typed_style flag 0x04 is required for IR StyleRecord');
+  }
+  return value;
+}
+
+export function normalizeViewport(input) {
+  if (!isPlainObject(input)) fail('INVALID_TYPE', 'viewport: expected object { width, height, dpr }');
+  const widthRaw = pick(input, ['width', 'w']);
+  const heightRaw = pick(input, ['height', 'h']);
+  const dprRaw = pick(input, ['dpr']);
+  if (widthRaw === undefined) fail('MISSING_FIELD', 'viewport.width is required');
+  if (heightRaw === undefined) fail('MISSING_FIELD', 'viewport.height is required');
+  if (dprRaw === undefined) fail('MISSING_FIELD', 'viewport.dpr is required');
+  const width = assertF32(widthRaw, 'viewport.width');
+  const height = assertF32(heightRaw, 'viewport.height');
+  const dpr = assertF32(dprRaw, 'viewport.dpr');
+  if (width < 0) fail('OUT_OF_RANGE', `viewport.width must be >= 0, got ${width}`);
+  if (height < 0) fail('OUT_OF_RANGE', `viewport.height must be >= 0, got ${height}`);
+  if (dpr <= 0) fail('OUT_OF_RANGE', `viewport.dpr must be > 0, got ${dpr}`);
+  return { width, height, dpr };
+}
+
+function normalizeFrameKind(kind) {
+  if (kind === undefined || kind === LK2_KIND_FULL || kind === 'full') return LK2_KIND_FULL;
+  if (kind === LK2_KIND_DELTA || kind === 'delta') return LK2_KIND_DELTA;
+  fail('INVALID_KIND', `frame kind: expected 'full', 'delta', 0 or 1, got ${JSON.stringify(kind)}`);
+}
+
+function writeFrameHeader(w, kindCode, flags, frameId, viewport, treeKey) {
+  for (let i = 0; i < LK2_MAGIC_BYTES.length; i += 1) w.u8(LK2_MAGIC_BYTES[i]);
+  w.u16(LK2_VERSION);
+  w.u8(kindCode);
+  w.u8(flags);
+  w.u32(frameId);
+  w.f32(viewport.width);
+  w.f32(viewport.height);
+  w.f32(viewport.dpr);
+  w.utf8(treeKey);
+}
+
+export function encodeLk2Header(options = {}) {
+  if (!isPlainObject(options)) fail('INVALID_TYPE', 'encodeLk2Header: expected options object');
+  const kind = normalizeFrameKind(options.kind);
+  const flags = normalizeFrameFlags(options.flags);
+  const frameId = options.frameId === undefined ? 0 : assertU32(options.frameId, 'frameId');
+  const viewport = normalizeViewport(options.viewport);
+  const treeKey = assertString(options.treeKey, 'treeKey');
+  const w = new ByteWriter(LK2_HEADER_FIXED_SIZE + 8 + encodeUtf8(treeKey).byteLength + 8);
+  writeFrameHeader(w, kind, flags, frameId, viewport, treeKey);
+  return w.finish().slice();
+}
+
+export function normalizeStyle(input = {}) {
+  if (input == null) return {};
+  if (!isPlainObject(input)) fail('INVALID_TYPE', 'style: expected plain object');
+  const keys = Object.keys(input).filter((key) => input[key] !== undefined).sort();
+  const out = {};
+  for (const key of keys) {
+    if (typeof key !== 'string' || key.length === 0) fail('INVALID_STYLE_KEY', `style: invalid key '${key}'`);
+    const value = input[key];
+    if (value === null) {
+      out[key] = null;
+    } else if (typeof value === 'string') {
+      out[key] = value;
+    } else if (typeof value === 'number') {
+      if (!Number.isFinite(value)) fail('INVALID_STYLE_VALUE', `style.${key}: non-finite number ${value}`);
+      out[key] = Object.is(value, -0) ? 0 : value;
+    } else if (typeof value === 'boolean') {
+      out[key] = value;
+    } else {
+      fail('INVALID_STYLE_VALUE', `style.${key}: unsupported TaggedValue type ${typeof value}`);
+    }
+  }
+  return out;
+}
+
+export function styleContentKey(styleInput = {}) {
+  return JSON.stringify(normalizeStyle(styleInput));
+}
+
+function writeTaggedValue(w, value, key) {
+  if (value === null) {
+    w.u8(0);
+  } else if (typeof value === 'string') {
+    w.u8(1);
+    w.utf8(value);
+  } else if (typeof value === 'number') {
+    if (!Number.isFinite(value)) fail('INVALID_STYLE_VALUE', `style.${key}: non-finite number ${value}`);
+    w.u8(2);
+    w.f64(value);
+  } else if (typeof value === 'boolean') {
+    w.u8(3);
+    w.u8(value ? 1 : 0);
+  } else {
+    fail('INVALID_STYLE_VALUE', `style.${key}: unsupported TaggedValue type ${typeof value}`);
+  }
+}
+
+export function encodeStyleRecord(styleInput = {}, options = {}) {
+  const style = normalizeStyle(styleInput);
+  const computed = computeFontMetricsId(style);
+  let fontMetricsId;
+  if (options && options.fontMetricsId !== undefined) {
+    fontMetricsId = assertU32(options.fontMetricsId, 'style.fontMetricsId');
+    const allowedEmptyZero = fontMetricsId === 0 && Object.keys(style).length === 0;
+    if (fontMetricsId !== computed && !allowedEmptyZero) {
+      fail(
+        'FONT_METRICS_ID_MISMATCH',
+        `style.fontMetricsId ${fontMetricsId} does not match computed canonical FontSignature FNV-1a32 ${computed}`,
+      );
+    }
+  } else {
+    fontMetricsId = computed;
+  }
+  const known = [];
+  const extras = [];
+  for (const key of Object.keys(style)) {
+    const index = STYLE_FIELD_INDEX.get(key);
+    if (index === undefined) extras.push([key, style[key]]);
+    else known.push([index, key, style[key]]);
+  }
+  known.sort((a, b) => a[0] - b[0]);
+  extras.sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0));
+
+  const w = new ByteWriter(32 + known.length * 12 + extras.length * 16);
+  w.u8(STYLE_TYPED_MARKER);
+  w.u8(STYLE_SCHEMA_REV);
+  w.u32(fontMetricsId);
+  w.varint(known.length);
+  for (const [index, key, value] of known) {
+    w.varint(index);
+    writeTaggedValue(w, value, key);
+  }
+  w.varint(extras.length);
+  for (const [key, value] of extras) {
+    w.utf8(key);
+    writeTaggedValue(w, value, key);
+  }
+  return w.finish().slice();
+}
+
+export function normalizeFontMetrics(input, label = 'fontMetrics') {
+  if (input == null) return null;
+  if (!isPlainObject(input)) fail('INVALID_TYPE', `${label}: expected object or null`);
+  return {
+    ascent: assertF32OrZero(pick(input, ['ascent']), `${label}.ascent`),
+    descent: assertF32OrZero(pick(input, ['descent']), `${label}.descent`),
+    strutAscent: assertF32OrZero(pick(input, ['strutAscent', 'strut_ascent']), `${label}.strutAscent`),
+    normalLineHeight: optF32(pick(input, ['normalLineHeight', 'normal_line_height']), `${label}.normalLineHeight`),
+    lineAscent: assertF32OrZero(pick(input, ['lineAscent', 'line_ascent']), `${label}.lineAscent`),
+    lineBoxHeight: assertF32OrZero(pick(input, ['lineBoxHeight', 'line_box_height']), `${label}.lineBoxHeight`),
+    primaryNormalLineHeight: optF32(pick(input, ['primaryNormalLineHeight', 'primary_normal_line_height']), `${label}.primaryNormalLineHeight`),
+    primaryLineAscent: optF32(pick(input, ['primaryLineAscent', 'primary_line_ascent']), `${label}.primaryLineAscent`),
+  };
+}
+
+function writeFontMetrics(w, metrics) {
+  if (metrics === null) {
+    w.u8(0);
+    return;
+  }
+  w.u8(1);
+  w.f32(metrics.ascent);
+  w.f32(metrics.descent);
+  w.f32(metrics.strutAscent);
+  if (metrics.normalLineHeight == null) w.u8(0);
+  else { w.u8(1); w.f32(metrics.normalLineHeight); }
+  w.f32(metrics.lineAscent);
+  w.f32(metrics.lineBoxHeight);
+  if (metrics.primaryNormalLineHeight == null) w.u8(0);
+  else { w.u8(1); w.f32(metrics.primaryNormalLineHeight); }
+  if (metrics.primaryLineAscent == null) w.u8(0);
+  else { w.u8(1); w.f32(metrics.primaryLineAscent); }
+}
+
+export function normalizeTextMetrics(input, label = 'textMetrics') {
+  if (input == null) return null;
+  if (!isPlainObject(input)) fail('INVALID_TYPE', `${label}: expected object or null`);
+  return {
+    width: assertF32OrZero(pick(input, ['width']), `${label}.width`),
+    ascent: assertF32OrZero(pick(input, ['ascent']), `${label}.ascent`),
+    descent: assertF32OrZero(pick(input, ['descent']), `${label}.descent`),
+    normalLineHeight: optF32(pick(input, ['normalLineHeight', 'normal_line_height']), `${label}.normalLineHeight`),
+    xHeight: assertF32OrZero(pick(input, ['xHeight', 'x_height']), `${label}.xHeight`),
+    strutAscent: assertF32OrZero(pick(input, ['strutAscent', 'strut_ascent']), `${label}.strutAscent`),
+    lineAscent: assertF32OrZero(pick(input, ['lineAscent', 'line_ascent']), `${label}.lineAscent`),
+    lineBoxHeight: assertF32OrZero(pick(input, ['lineBoxHeight', 'line_box_height']), `${label}.lineBoxHeight`),
+  };
+}
+
+function writeTextMetrics(w, metrics) {
+  w.f32(metrics.width);
+  w.f32(metrics.ascent);
+  w.f32(metrics.descent);
+  if (metrics.normalLineHeight == null) w.u8(0);
+  else { w.u8(1); w.f32(metrics.normalLineHeight); }
+  w.f32(metrics.xHeight);
+  w.f32(metrics.strutAscent);
+  w.f32(metrics.lineAscent);
+  w.f32(metrics.lineBoxHeight);
+}
+
+function normalizeOptF32Array(input, label) {
+  if (input == null) return null;
+  if (!Array.isArray(input) && !(input instanceof Float32Array)) {
+    fail('INVALID_TYPE', `${label}: expected array of finite numbers or null`);
+  }
+  const out = new Array(input.length);
+  for (let i = 0; i < input.length; i += 1) out[i] = assertF32(input[i], `${label}[${i}]`);
+  return out;
+}
+
+export function normalizeFirstLineText(input, label = 'firstLine') {
+  if (input == null) return null;
+  if (!isPlainObject(input)) fail('INVALID_TYPE', `${label}: expected object or null`);
+  return {
+    width: assertF32OrZero(pick(input, ['width']), `${label}.width`),
+    ascent: assertF32OrZero(pick(input, ['ascent']), `${label}.ascent`),
+    descent: assertF32OrZero(pick(input, ['descent']), `${label}.descent`),
+    normalLineHeight: optF32(pick(input, ['normalLineHeight', 'normal_line_height']), `${label}.normalLineHeight`),
+    trimWidth: optF32(pick(input, ['trimWidth', 'trim_width']), `${label}.trimWidth`),
+    strutAscent: assertF32OrZero(pick(input, ['strutAscent', 'strut_ascent']), `${label}.strutAscent`),
+    naturalLineHeight: optF32(pick(input, ['naturalLineHeight', 'natural_line_height']), `${label}.naturalLineHeight`),
+    lineAscent: assertF32OrZero(pick(input, ['lineAscent', 'line_ascent']), `${label}.lineAscent`),
+    lineBoxHeight: assertF32OrZero(pick(input, ['lineBoxHeight', 'line_box_height']), `${label}.lineBoxHeight`),
+    advances: normalizeOptF32Array(pick(input, ['advances']), `${label}.advances`),
+  };
+}
+
+function writeFirstLineText(w, firstLine) {
+  w.f32(firstLine.width);
+  w.f32(firstLine.ascent);
+  w.f32(firstLine.descent);
+  if (firstLine.normalLineHeight == null) w.u8(0);
+  else { w.u8(1); w.f32(firstLine.normalLineHeight); }
+  if (firstLine.trimWidth == null) w.u8(0);
+  else { w.u8(1); w.f32(firstLine.trimWidth); }
+  w.f32(firstLine.strutAscent);
+  if (firstLine.naturalLineHeight == null) w.u8(0);
+  else { w.u8(1); w.f32(firstLine.naturalLineHeight); }
+  w.f32(firstLine.lineAscent);
+  w.f32(firstLine.lineBoxHeight);
+  if (firstLine.advances == null) {
+    w.u8(0);
+  } else {
+    w.u8(1);
+    w.varint(firstLine.advances.length);
+    for (const value of firstLine.advances) w.f32(value);
+  }
+}
+
+function normalizeInlineEntry(input, index) {
+  const label = `inline[${index}]`;
+  if (!isPlainObject(input)) fail('INVALID_TYPE', `${label}: expected object`);
+  const rawKind = pick(input, ['kind', 'type']);
+  let kind;
+  if (rawKind === undefined) kind = pick(input, ['nodeId', 'node_id']) !== undefined ? 'element' : 'text';
+  else if (rawKind === 0 || rawKind === 'text' || rawKind === 'Text') kind = 'text';
+  else if (rawKind === 1 || rawKind === 'element' || rawKind === 'Element') kind = 'element';
+  else fail('INVALID_ENUM', `${label}.kind: expected 'text'/'element' or 0/1, got ${JSON.stringify(rawKind)}`);
+  if (kind === 'element') {
+    const nodeId = assertNodeId(pick(input, ['nodeId', 'node_id', 'id']), `${label}.nodeId`);
+    return { kind: 'element', nodeId };
+  }
+  return {
+    kind: 'text',
+    width: assertF32OrZero(pick(input, ['width']), `${label}.width`),
+    ascent: assertF32OrZero(pick(input, ['ascent']), `${label}.ascent`),
+    descent: assertF32OrZero(pick(input, ['descent']), `${label}.descent`),
+    normalLineHeight: optF32(pick(input, ['normalLineHeight', 'normal_line_height']), `${label}.normalLineHeight`),
+    trimWidth: optF32(pick(input, ['trimWidth', 'trim_width']), `${label}.trimWidth`),
+    strutAscent: assertF32OrZero(pick(input, ['strutAscent', 'strut_ascent']), `${label}.strutAscent`),
+    text: normalizeOptString(pick(input, ['text']), `${label}.text`),
+    textOffset: assertOptU32(pick(input, ['textOffset', 'text_offset']), `${label}.textOffset`),
+    advances: normalizeOptF32Array(pick(input, ['advances']), `${label}.advances`),
+    lineAscent: assertF32OrZero(pick(input, ['lineAscent', 'line_ascent']), `${label}.lineAscent`),
+    lineBoxHeight: assertF32OrZero(pick(input, ['lineBoxHeight', 'line_box_height']), `${label}.lineBoxHeight`),
+    advanceOnly: pick(input, ['advanceOnly', 'advance_only']) === undefined ? false : assertBoolean(pick(input, ['advanceOnly', 'advance_only']), `${label}.advanceOnly`),
+    naturalLineHeight: optF32(pick(input, ['naturalLineHeight', 'natural_line_height']), `${label}.naturalLineHeight`),
+    firstLine: normalizeFirstLineText(pick(input, ['firstLine', 'first_line']), `${label}.firstLine`),
+  };
+}
+
+function normalizeOptString(value, label) {
+  if (value == null) return null;
+  return assertString(value, label);
+}
+
+function writeInlineEntry(w, entry) {
+  if (entry.kind === 'element') {
+    w.u8(1);
+    w.varint(entry.nodeId);
+    return;
+  }
+  w.u8(0);
+  w.f32(entry.width);
+  w.f32(entry.ascent);
+  w.f32(entry.descent);
+  if (entry.normalLineHeight == null) w.u8(0);
+  else { w.u8(1); w.f32(entry.normalLineHeight); }
+  if (entry.trimWidth == null) w.u8(0);
+  else { w.u8(1); w.f32(entry.trimWidth); }
+  w.f32(entry.strutAscent);
+  if (entry.text == null) w.u8(0);
+  else { w.u8(1); w.utf8(entry.text); }
+  if (entry.textOffset == null) w.u8(0);
+  else { w.u8(1); w.varint(entry.textOffset); }
+  if (entry.advances == null) {
+    w.u8(0);
+  } else {
+    w.u8(1);
+    w.varint(entry.advances.length);
+    for (const value of entry.advances) w.f32(value);
+  }
+  w.f32(entry.lineAscent);
+  w.f32(entry.lineBoxHeight);
+  w.u8(entry.advanceOnly ? 1 : 0);
+  if (entry.naturalLineHeight == null) w.u8(0);
+  else { w.u8(1); w.f32(entry.naturalLineHeight); }
+  if (entry.firstLine == null) {
+    w.u8(0);
+  } else {
+    w.u8(1);
+    writeFirstLineText(w, entry.firstLine);
+  }
+}
+
+export function normalizeTextBundle(input = {}) {
+  if (input == null) input = {};
+  if (!isPlainObject(input)) fail('INVALID_TYPE', 'textBundle: expected plain object');
+  const textRaw = pick(input, ['text']);
+  const text = textRaw === undefined ? '' : assertString(textRaw, 'textBundle.text');
+  const inlineRaw = pick(input, ['inline']);
+  let inline = null;
+  if (inlineRaw != null) {
+    if (!Array.isArray(inlineRaw)) fail('INVALID_TYPE', 'textBundle.inline: expected array or null');
+    inline = inlineRaw.map((entry, index) => normalizeInlineEntry(entry, index));
+  }
+  const metricsRevRaw = pick(input, ['metricsRev', 'metrics_rev']);
+  return {
+    text,
+    inline,
+    textMetrics: normalizeTextMetrics(pick(input, ['textMetrics', 'text_metrics']), 'textBundle.textMetrics'),
+    fontMetrics: normalizeFontMetrics(pick(input, ['fontMetrics', 'font_metrics']), 'textBundle.fontMetrics'),
+    metricsRev: metricsRevRaw === undefined ? 0 : assertU32(metricsRevRaw, 'textBundle.metricsRev'),
+  };
+}
+
+export function textBundleContentKey(input = {}) {
+  return JSON.stringify(normalizeTextBundle(input));
+}
+
+export function encodeTextBundle(bundleInput = {}) {
+  const bundle = normalizeTextBundle(bundleInput);
+  const w = new ByteWriter(128);
+  w.utf8(bundle.text);
+  if (bundle.inline == null) {
+    w.u8(0);
+  } else {
+    w.u8(1);
+    w.varint(bundle.inline.length);
+    for (const entry of bundle.inline) writeInlineEntry(w, entry);
+  }
+  if (bundle.textMetrics == null) {
+    w.u8(0);
+  } else {
+    w.u8(1);
+    writeTextMetrics(w, bundle.textMetrics);
+  }
+  writeFontMetrics(w, bundle.fontMetrics);
+  w.u32(bundle.metricsRev);
+  return w.finish().slice();
+}
+
+export function normalizeNodeRecord(input, path = 'node') {
+  if (!isPlainObject(input)) fail('INVALID_TYPE', `${path}: expected NodeRecord object`);
+  const id = assertNodeId(pick(input, ['id', 'nodeId', 'node_id']), `${path}.id`);
+  const parentRaw = pick(input, ['parentId', 'parent_id', 'parent']);
+  let parentId = null;
+  if (parentRaw !== undefined && parentRaw !== null && parentRaw !== ROOT_SENTINEL) {
+    parentId = assertNodeId(parentRaw, `${path}.parentId`);
+    if (parentId === id) fail('INVALID_NODE', `${path}: node ${id} cannot be its own parent`);
+  }
+  const orderRaw = pick(input, ['order']);
+  const order = orderRaw === undefined ? 0 : assertU32(orderRaw, `${path}.order`);
+  const styleId = assertRefId(pick(input, ['styleId', 'style_id']), `${path}.styleId`);
+  const textRef = assertRefId(pick(input, ['textRef', 'textId', 'text_ref', 'text_id']), `${path}.textRef`);
+  const tag = assertString(pick(input, ['tag']), `${path}.tag`);
+  const colSpanRaw = pick(input, ['colSpan', 'col_span']);
+  const rowSpanRaw = pick(input, ['rowSpan', 'row_span']);
+  const colSpan = colSpanRaw === undefined ? 1 : assertU32(colSpanRaw, `${path}.colSpan`);
+  const rowSpan = rowSpanRaw === undefined ? 1 : assertU32(rowSpanRaw, `${path}.rowSpan`);
+  const intrinsicRaw = pick(input, ['intrinsic']);
+  let intrinsic = null;
+  if (intrinsicRaw != null) {
+    if (!Array.isArray(intrinsicRaw) && !(intrinsicRaw instanceof Float32Array)) {
+      fail('INVALID_TYPE', `${path}.intrinsic: expected [width, height] pair`);
+    }
+    if (intrinsicRaw.length < 2) fail('INVALID_TYPE', `${path}.intrinsic: expected [width, height] pair`);
+    intrinsic = [assertF32(intrinsicRaw[0], `${path}.intrinsic[0]`), assertF32(intrinsicRaw[1], `${path}.intrinsic[1]`)];
+  }
+  const firstLineRaw = pick(input, ['firstLine', 'first_line']);
+  let firstLine = null;
+  if (firstLineRaw != null) {
+    if (!isPlainObject(firstLineRaw)) fail('INVALID_TYPE', `${path}.firstLine: expected object or null`);
+    firstLine = {
+      styleId: assertRefId(pick(firstLineRaw, ['styleId', 'style_id']), `${path}.firstLine.styleId`),
+      fontMetrics: normalizeFontMetrics(pick(firstLineRaw, ['fontMetrics', 'font_metrics']), `${path}.firstLine.fontMetrics`),
+    };
+  }
+  const tcbRaw = pick(input, ['transformContainingBlock', 'transform_containing_block']);
+  const tcbGiven = tcbRaw !== undefined;
+  let tcb = tcbRaw === true;
+  const flagsRaw = pick(input, ['flags']);
+  let flags;
+  if (flagsRaw === undefined) {
+    flags = (intrinsic ? NODE_FLAG_INTRINSIC : 0) | (firstLine ? NODE_FLAG_FIRST_LINE : 0) | (tcb ? NODE_FLAG_TRANSFORM_CB : 0);
+  } else {
+    flags = assertU8(flagsRaw, `${path}.flags`);
+    if ((flags & ~NODE_FLAGS_ALLOWED) !== 0) fail('INVALID_FLAGS', `${path}.flags: reserved bits set in 0x${flags.toString(16)}`);
+    const hasIntrinsicBit = (flags & NODE_FLAG_INTRINSIC) !== 0;
+    const hasFirstLineBit = (flags & NODE_FLAG_FIRST_LINE) !== 0;
+    const hasTcbBit = (flags & NODE_FLAG_TRANSFORM_CB) !== 0;
+    if (hasIntrinsicBit !== Boolean(intrinsic)) fail('INVALID_NODE', `${path}: flags intrinsic bit and intrinsic payload disagree`);
+    if (hasFirstLineBit !== Boolean(firstLine)) fail('INVALID_NODE', `${path}: flags first_line bit and firstLine payload disagree`);
+    if (tcbGiven && hasTcbBit !== tcb) fail('INVALID_NODE', `${path}: flags transform_containing_block bit and field disagree`);
+    tcb = hasTcbBit;
+  }
+  return { id, parentId, order, styleId, textRef, tag, colSpan, rowSpan, flags, intrinsic, firstLine, transformContainingBlock: tcb };
+}
+
+function writeNodeRecordTail(w, record) {
+  w.varint(record.order);
+  w.varint(record.styleId);
+  w.varint(record.textRef);
+  w.utf8(record.tag);
+  w.varint(record.colSpan);
+  w.varint(record.rowSpan);
+  w.u8(record.flags);
+  if (record.intrinsic) {
+    w.f32(record.intrinsic[0]);
+    w.f32(record.intrinsic[1]);
+  }
+  if (record.firstLine) {
+    w.varint(record.firstLine.styleId);
+    writeFontMetrics(w, record.firstLine.fontMetrics);
+  }
+}
+
+export function encodeNodeRecord(input) {
+  const record = normalizeNodeRecord(input);
+  const w = new ByteWriter(64);
+  w.varint(record.id);
+  w.varint(record.parentId === null ? ROOT_SENTINEL : record.parentId);
+  writeNodeRecordTail(w, record);
+  return w.finish().slice();
+}
+
+function normalizeIdEntries(input, label) {
+  if (input == null) return [];
+  const entries = [];
+  if (input instanceof Map) {
+    for (const [id, value] of input) entries.push([id, value]);
+    return entries;
+  }
+  if (Array.isArray(input)) {
+    for (let i = 0; i < input.length; i += 1) {
+      const item = input[i];
+      if (Array.isArray(item) && item.length === 2) {
+        entries.push([item[0], item[1]]);
+      } else if (isPlainObject(item)) {
+        const id = pick(item, ['id', 'styleId', 'style_id', 'textId', 'text_id']);
+        if (id === undefined) fail('MISSING_FIELD', `${label}[${i}]: entry missing id`);
+        const value = pick(item, ['style', 'bundle', 'textBundle', 'text_bundle', 'value']);
+        if (value === undefined) fail('MISSING_FIELD', `${label}[${i}]: entry missing value`);
+        entries.push([id, value]);
+      } else {
+        fail('INVALID_TYPE', `${label}[${i}]: expected { id, ... } or [id, value]`);
+      }
+    }
+    return entries;
+  }
+  if (isPlainObject(input)) {
+    for (const key of Object.keys(input)) {
+      if (input[key] === undefined) continue;
+      const id = Number(key);
+      if (!Number.isInteger(id) || id < 0 || String(id) !== key) {
+        fail('INVALID_ID', `${label}: object key '${key}' is not a valid numeric id`);
+      }
+      entries.push([id, input[key]]);
+    }
+    return entries;
+  }
+  fail('INVALID_TYPE', `${label}: expected array, Map, or plain object keyed by id`);
+}
+
+export function normalizeFullPayload(payload = {}) {
+  if (!isPlainObject(payload)) fail('INVALID_TYPE', 'full frame: expected payload object');
+  const flags = normalizeFrameFlags(payload.flags);
+  const frameId = payload.frameId === undefined ? 0 : assertU32(payload.frameId, 'frameId');
+  const viewportRaw = payload.viewport !== undefined ? payload.viewport : (
+    hasAny(payload, ['width', 'height', 'dpr', 'w', 'h']) ? { width: payload.width, height: payload.height, dpr: payload.dpr } : undefined
+  );
+  if (viewportRaw === undefined) fail('MISSING_FIELD', 'full frame: viewport is required');
+  const viewport = normalizeViewport(viewportRaw);
+  const treeKey = assertString(payload.treeKey, 'treeKey');
+
+  const styles = new Map();
+  for (const [rawId, rawStyle] of normalizeIdEntries(payload.styles, 'styles')) {
+    const id = assertRefId(rawId, 'styles[].id');
+    if (styles.has(id)) fail('DUPLICATE_ID', `full styles: duplicate style_id ${id}`);
+    styles.set(id, normalizeStyle(rawStyle));
+  }
+
+  const texts = new Map();
+  for (const [rawId, rawBundle] of normalizeIdEntries(payload.texts, 'texts')) {
+    const id = assertRefId(rawId, 'texts[].id');
+    if (texts.has(id)) fail('DUPLICATE_ID', `full texts: duplicate text_id ${id}`);
+    texts.set(id, normalizeTextBundle(rawBundle));
+  }
+
+  if (!Array.isArray(payload.nodes)) fail('INVALID_TYPE', 'full frame: nodes must be an array');
+  const nodes = new Map();
+  for (let i = 0; i < payload.nodes.length; i += 1) {
+    const record = normalizeNodeRecord(payload.nodes[i], `nodes[${i}]`);
+    if (nodes.has(record.id)) fail('DUPLICATE_ID', `full nodes: duplicate node_id ${record.id}`);
+    nodes.set(record.id, record);
+  }
+
+  let roots;
+  const rootsRaw = pick(payload, ['roots', 'rootIds', 'root_ids']);
+  if (rootsRaw !== undefined) {
+    if (!Array.isArray(rootsRaw)) fail('INVALID_TYPE', 'full frame: roots must be an array of node ids');
+    roots = [];
+    const seenRoots = new Set();
+    for (let i = 0; i < rootsRaw.length; i += 1) {
+      const id = assertNodeId(rootsRaw[i], `roots[${i}]`);
+      if (seenRoots.has(id)) fail('DUPLICATE_ID', `full roots: duplicate root id ${id}`);
+      seenRoots.add(id);
+      roots.push(id);
+    }
+  } else {
+    roots = Array.from(nodes.values())
+      .filter((node) => node.parentId === null)
+      .sort((a, b) => (a.order - b.order) || (a.id - b.id))
+      .map((node) => node.id);
+  }
+
+  for (const node of nodes.values()) {
+    if (!styles.has(node.styleId)) fail('UNKNOWN_STYLE', `full nodes: node ${node.id} references missing style_id ${node.styleId}`);
+    if (!texts.has(node.textRef)) fail('UNKNOWN_TEXT', `full nodes: node ${node.id} references missing text_ref ${node.textRef}`);
+    if (node.firstLine && !styles.has(node.firstLine.styleId)) {
+      fail('UNKNOWN_STYLE', `full nodes: node ${node.id} firstLine references missing style_id ${node.firstLine.styleId}`);
+    }
+    if (node.parentId !== null && !nodes.has(node.parentId)) {
+      fail('UNKNOWN_PARENT', `full nodes: node ${node.id} references missing parent_id ${node.parentId}`);
+    }
+  }
+
+  const rootSet = new Set(roots);
+  for (const rootId of roots) {
+    const node = nodes.get(rootId);
+    if (!node) fail('UNKNOWN_NODE', `full roots: root id ${rootId} is not present in nodes`);
+    if (node.parentId !== null) fail('INVALID_NODE', `full roots: root id ${rootId} has parent_id ${node.parentId}`);
+  }
+  for (const node of nodes.values()) {
+    if (node.parentId === null && !rootSet.has(node.id)) {
+      fail('INVALID_NODE', `full nodes: parentless node ${node.id} is missing from roots`);
+    }
+  }
+
+  const children = new Map();
+  for (const node of nodes.values()) {
+    if (node.parentId === null) continue;
+    let list = children.get(node.parentId);
+    if (!list) { list = []; children.set(node.parentId, list); }
+    list.push(node.id);
+  }
+  for (const list of children.values()) list.sort((a, b) => a - b);
+  const seen = new Set();
+  const stack = roots.slice().reverse();
+  while (stack.length > 0) {
+    const id = stack.pop();
+    if (seen.has(id)) fail('INVALID_NODE', `full nodes: cycle or duplicate traversal at node ${id}`);
+    seen.add(id);
+    const kids = children.get(id);
+    if (kids) for (let i = kids.length - 1; i >= 0; i -= 1) stack.push(kids[i]);
+  }
+  if (seen.size !== nodes.size) {
+    fail('INVALID_NODE', `full nodes: ${nodes.size - seen.size} node(s) are unreachable from roots (cycle or orphan)`);
+  }
+
+  // Rust build_session_from_full 将 root 节点的 order 覆写为 root_ids 位置序。
+  for (let position = 0; position < roots.length; position += 1) {
+    const id = roots[position];
+    const node = nodes.get(id);
+    if (node.order !== position) nodes.set(id, { ...node, order: position });
+  }
+
+  let highWater = 0;
+  for (const id of nodes.keys()) if (id > highWater) highWater = id;
+
+  const state = {
+    roots: roots.slice(),
+    styles,
+    texts,
+    nodes,
+    highWater,
+  };
+  return { flags, frameId, viewport, treeKey, roots: state.roots, styles, texts, nodes, state };
+}
+
+export function encodeFullFrameFromState(state, header = {}) {
+  if (!isPlainObject(state) || !Array.isArray(state.roots) || !(state.styles instanceof Map)
+    || !(state.texts instanceof Map) || !(state.nodes instanceof Map)) {
+    fail('INVALID_STATE', 'encodeFullFrameFromState: expected normalized state maps');
+  }
+  const flags = normalizeFrameFlags(header.flags);
+  const frameId = header.frameId === undefined ? 0 : assertU32(header.frameId, 'frameId');
+  const viewport = normalizeViewport(header.viewport);
+  const treeKey = assertString(header.treeKey, 'treeKey');
+  const w = new ByteWriter(256);
+  writeFrameHeader(w, LK2_KIND_FULL, flags, frameId, viewport, treeKey);
+  w.varint(state.roots.length);
+  for (const rootId of state.roots) w.varint(rootId);
+  w.varint(state.styles.size);
+  for (const [styleId, style] of state.styles) {
+    w.varint(styleId);
+    w.raw(encodeStyleRecord(style));
+  }
+  w.varint(state.texts.size);
+  for (const [textId, bundle] of state.texts) {
+    w.varint(textId);
+    w.raw(encodeTextBundle(bundle));
+  }
+  w.varint(state.nodes.size);
+  for (const node of state.nodes.values()) w.raw(encodeNodeRecord(node));
+  return w.finish().slice();
+}
+
+export function compileFullFrame(payload = {}) {
+  const normalized = normalizeFullPayload(payload);
+  const bytes = encodeFullFrameFromState(normalized.state, {
+    frameId: normalized.frameId,
+    flags: normalized.flags,
+    viewport: normalized.viewport,
+    treeKey: normalized.treeKey,
+  });
+  return {
+    bytes,
+    state: normalized.state,
+    frameId: normalized.frameId,
+    flags: normalized.flags,
+    viewport: normalized.viewport,
+    treeKey: normalized.treeKey,
+  };
+}
+
+export function buildFullFrame(payload = {}) {
+  return compileFullFrame(payload).bytes;
+}
+
+export function normalizeDeltaOp(input, index = 0) {
+  const path = `ops[${index}]`;
+  if (!isPlainObject(input)) fail('INVALID_TYPE', `${path}: expected delta op object`);
+  const rawCode = pick(input, ['op', 'opcode', 'type']);
+  if (rawCode === undefined) fail('MISSING_FIELD', `${path}.op is required`);
+  const op = normalizeOpcode(rawCode);
+  switch (op) {
+    case LK2_OPCODES.SET_VIEWPORT: {
+      const vpRaw = pick(input, ['viewport']);
+      const viewport = normalizeViewport(vpRaw !== undefined ? vpRaw : {
+        width: pick(input, ['width', 'w']),
+        height: pick(input, ['height', 'h']),
+        dpr: pick(input, ['dpr']),
+      });
+      return { op, viewport };
+    }
+    case LK2_OPCODES.INSERT_NODE: {
+      const recordRaw = pick(input, ['record', 'node']);
+      return { op, record: normalizeNodeRecord(recordRaw !== undefined ? recordRaw : input, `${path}.record`) };
+    }
+    case LK2_OPCODES.REMOVE_SUBTREE: {
+      const nodeId = assertNodeId(pick(input, ['nodeId', 'node_id', 'id']), `${path}.nodeId`);
+      return { op, nodeId };
+    }
+    case LK2_OPCODES.MOVE_NODE: {
+      const nodeId = assertNodeId(pick(input, ['nodeId', 'node_id', 'id']), `${path}.nodeId`);
+      if (!hasAny(input, ['parentId', 'parent_id', 'newParent', 'new_parent', 'parent'])) {
+        fail('MISSING_FIELD', `${path}.parentId is required (use null for root)`);
+      }
+      const parentRaw = pick(input, ['parentId', 'parent_id', 'newParent', 'new_parent', 'parent']);
+      let parentId = null;
+      if (parentRaw !== null && parentRaw !== undefined && parentRaw !== ROOT_SENTINEL) {
+        parentId = assertNodeId(parentRaw, `${path}.parentId`);
+      }
+      const orderRaw = pick(input, ['order', 'newOrder', 'new_order']);
+      const order = orderRaw === undefined ? 0 : assertU32(orderRaw, `${path}.order`);
+      return { op, nodeId, parentId, order };
+    }
+    case LK2_OPCODES.SET_STYLE: {
+      const nodeId = assertNodeId(pick(input, ['nodeId', 'node_id', 'id']), `${path}.nodeId`);
+      const styleId = assertRefId(pick(input, ['styleId', 'style_id']), `${path}.styleId`);
+      return { op, nodeId, styleId };
+    }
+    case LK2_OPCODES.SET_TEXT: {
+      const nodeId = assertNodeId(pick(input, ['nodeId', 'node_id', 'id']), `${path}.nodeId`);
+      const textRef = assertRefId(pick(input, ['textRef', 'textId', 'text_ref', 'text_id']), `${path}.textRef`);
+      return { op, nodeId, textRef };
+    }
+    case LK2_OPCODES.SET_CHILDREN_ORDER: {
+      if (!hasAny(input, ['parentId', 'parent_id', 'parent'])) {
+        fail('MISSING_FIELD', `${path}.parentId is required (use null for roots)`);
+      }
+      const parentRaw = pick(input, ['parentId', 'parent_id', 'parent']);
+      let parentId = null;
+      if (parentRaw !== null && parentRaw !== undefined && parentRaw !== ROOT_SENTINEL) {
+        parentId = assertNodeId(parentRaw, `${path}.parentId`);
+      }
+      const childRaw = pick(input, ['childIds', 'child_ids', 'ids', 'children']);
+      if (!Array.isArray(childRaw)) fail('INVALID_TYPE', `${path}.childIds: expected array of node ids`);
+      const childIds = [];
+      const seen = new Set();
+      for (let i = 0; i < childRaw.length; i += 1) {
+        const id = assertNodeId(childRaw[i], `${path}.childIds[${i}]`);
+        if (id === parentId) fail('INVALID_OP', `${path}.childIds: parent ${parentId} cannot be its own child`);
+        if (seen.has(id)) fail('DUPLICATE_ID', `${path}.childIds: duplicate child id ${id}`);
+        seen.add(id);
+        childIds.push(id);
+      }
+      return { op, parentId, childIds };
+    }
+    case LK2_OPCODES.INVALIDATE: {
+      const kind = assertU8(pick(input, ['kind', 'invalidateKind', 'invalidate_kind']), `${path}.kind`);
+      const hasNodeRaw = pick(input, ['hasNode', 'has_node']);
+      if (hasNodeRaw !== undefined && typeof hasNodeRaw !== 'boolean') {
+        fail('INVALID_TYPE', `${path}.hasNode: expected boolean`);
+      }
+      const nodeRaw = pick(input, ['nodeId', 'node_id', 'id']);
+      let nodeId = null;
+      if (nodeRaw !== null && nodeRaw !== undefined) nodeId = assertNodeId(nodeRaw, `${path}.nodeId`);
+      if (hasNodeRaw === true && nodeId === null) fail('MISSING_FIELD', `${path}.nodeId is required when hasNode is true`);
+      if (hasNodeRaw === false && nodeId !== null) fail('INVALID_OP', `${path}.nodeId conflicts with hasNode=false`);
+      return { op, kind, nodeId };
+    }
+    case LK2_OPCODES.UPSERT_STYLE: {
+      const styleId = assertRefId(pick(input, ['styleId', 'style_id', 'id']), `${path}.styleId`);
+      const styleRaw = pick(input, ['style', 'record']);
+      if (styleRaw === undefined) fail('MISSING_FIELD', `${path}.style is required`);
+      return { op, styleId, style: normalizeStyle(styleRaw) };
+    }
+    case LK2_OPCODES.UPSERT_TEXT: {
+      const textId = assertRefId(pick(input, ['textId', 'text_id', 'id']), `${path}.textId`);
+      const bundleRaw = pick(input, ['bundle', 'textBundle', 'text_bundle']);
+      if (bundleRaw === undefined) fail('MISSING_FIELD', `${path}.bundle is required`);
+      return { op, textId, bundle: normalizeTextBundle(bundleRaw) };
+    }
+    case LK2_OPCODES.RESET:
+      return { op };
+    default:
+      fail('INVALID_OP', `${path}: unsupported opcode 0x${op.toString(16)}`);
+  }
+}
+
+function deltaOpRank(op) {
+  switch (op.op) {
+    case LK2_OPCODES.SET_VIEWPORT: return 0;
+    case LK2_OPCODES.UPSERT_STYLE: return 1;
+    case LK2_OPCODES.UPSERT_TEXT: return 2;
+    case LK2_OPCODES.REMOVE_SUBTREE: return 3;
+    case LK2_OPCODES.MOVE_NODE: return 4;
+    case LK2_OPCODES.SET_CHILDREN_ORDER: return 5;
+    case LK2_OPCODES.INSERT_NODE: return 6;
+    case LK2_OPCODES.SET_STYLE: return 7;
+    case LK2_OPCODES.SET_TEXT: return 8;
+    case LK2_OPCODES.INVALIDATE: return 9;
+    default: return 10;
+  }
+}
+
+export function normalizeDeltaOps(rawOps, options = {}) {
+  if (!Array.isArray(rawOps)) fail('INVALID_TYPE', 'delta frame: ops must be an array');
+  const ops = rawOps.map((op, index) => normalizeDeltaOp(op, index));
+  if (ops.length === 0) return ops;
+  const resetCount = ops.filter((op) => op.op === LK2_OPCODES.RESET).length;
+  if (resetCount > 0) {
+    if (ops.length !== 1) fail('INVALID_OP', 'Reset must be the only op in a delta frame');
+    return ops;
+  }
+  const indexed = ops.map((op, index) => ({ op, index, rank: deltaOpRank(op) }));
+  indexed.sort((a, b) => {
+    if (a.rank !== b.rank) return a.rank - b.rank;
+    if (a.op.op === LK2_OPCODES.INSERT_NODE && b.op.op === LK2_OPCODES.INSERT_NODE) {
+      if (a.op.record.id !== b.op.record.id) return a.op.record.id - b.op.record.id;
+    }
+    return a.index - b.index;
+  });
+  const sorted = indexed.map((item) => item.op);
+
+  const upsertStyles = new Map();
+  const upsertTexts = new Map();
+  const insertIds = new Set();
+  for (const op of sorted) if (op.op === LK2_OPCODES.INSERT_NODE) insertIds.add(op.record.id);
+
+  let lastInsertId = -1;
+  for (const op of sorted) {
+    if (op.op === LK2_OPCODES.UPSERT_STYLE) {
+      const contentKey = JSON.stringify(op.style);
+      if (upsertStyles.has(op.styleId)) {
+        if (upsertStyles.get(op.styleId) !== contentKey) {
+          fail('UPSERT_IMMUTABLE', `UpsertStyle ${op.styleId}: same style_id with different content in one frame`);
+        }
+      } else {
+        upsertStyles.set(op.styleId, contentKey);
+      }
+    } else if (op.op === LK2_OPCODES.UPSERT_TEXT) {
+      const contentKey = JSON.stringify(op.bundle);
+      if (upsertTexts.has(op.textId)) {
+        if (upsertTexts.get(op.textId) !== contentKey) {
+          fail('UPSERT_IMMUTABLE', `UpsertText ${op.textId}: same text_id with different content in one frame`);
+        }
+      } else {
+        upsertTexts.set(op.textId, contentKey);
+      }
+    } else if (op.op === LK2_OPCODES.INSERT_NODE) {
+      const record = op.record;
+      if (record.id <= lastInsertId) {
+        fail('INSERT_ORDER', `InsertNode ids must be strictly ascending (got ${record.id} after ${lastInsertId})`);
+      }
+      lastInsertId = record.id;
+      if (record.parentId !== null && insertIds.has(record.parentId)) {
+        if (record.parentId >= record.id) {
+          fail('INSERT_ORDER', `InsertNode ${record.id}: parent ${record.parentId} must have a smaller id and be inserted first`);
+        }
+      }
+    }
+  }
+  return sorted;
+}
+
+function writeDeltaOp(w, op) {
+  switch (op.op) {
+    case LK2_OPCODES.SET_VIEWPORT:
+      w.u8(LK2_OPCODES.SET_VIEWPORT);
+      w.f32(op.viewport.width);
+      w.f32(op.viewport.height);
+      w.f32(op.viewport.dpr);
+      return;
+    case LK2_OPCODES.INSERT_NODE:
+      w.u8(LK2_OPCODES.INSERT_NODE);
+      w.raw(encodeNodeRecord(op.record));
+      return;
+    case LK2_OPCODES.REMOVE_SUBTREE:
+      w.u8(LK2_OPCODES.REMOVE_SUBTREE);
+      w.varint(op.nodeId);
+      return;
+    case LK2_OPCODES.MOVE_NODE:
+      w.u8(LK2_OPCODES.MOVE_NODE);
+      w.varint(op.nodeId);
+      w.varint(op.parentId === null ? ROOT_SENTINEL : op.parentId);
+      w.varint(op.order);
+      return;
+    case LK2_OPCODES.SET_STYLE:
+      w.u8(LK2_OPCODES.SET_STYLE);
+      w.varint(op.nodeId);
+      w.varint(op.styleId);
+      return;
+    case LK2_OPCODES.SET_TEXT:
+      w.u8(LK2_OPCODES.SET_TEXT);
+      w.varint(op.nodeId);
+      w.varint(op.textRef);
+      return;
+    case LK2_OPCODES.SET_CHILDREN_ORDER:
+      w.u8(LK2_OPCODES.SET_CHILDREN_ORDER);
+      w.varint(op.parentId === null ? ROOT_SENTINEL : op.parentId);
+      w.varint(op.childIds.length);
+      for (const id of op.childIds) w.varint(id);
+      return;
+    case LK2_OPCODES.INVALIDATE:
+      w.u8(LK2_OPCODES.INVALIDATE);
+      w.u8(op.kind);
+      if (op.nodeId === null) {
+        w.u8(0);
+      } else {
+        w.u8(1);
+        w.varint(op.nodeId);
+      }
+      return;
+    case LK2_OPCODES.UPSERT_STYLE:
+      w.u8(LK2_OPCODES.UPSERT_STYLE);
+      w.varint(op.styleId);
+      w.raw(encodeStyleRecord(op.style));
+      return;
+    case LK2_OPCODES.UPSERT_TEXT:
+      w.u8(LK2_OPCODES.UPSERT_TEXT);
+      w.varint(op.textId);
+      w.raw(encodeTextBundle(op.bundle));
+      return;
+    case LK2_OPCODES.RESET:
+      w.u8(LK2_OPCODES.RESET);
+      return;
+    default:
+      fail('INVALID_OP', `unsupported opcode 0x${op.op.toString(16)}`);
+  }
+}
+
+export function compileDeltaFrame(payload = {}) {
+  if (!isPlainObject(payload)) fail('INVALID_TYPE', 'delta frame: expected payload object');
+  const flags = normalizeFrameFlags(payload.flags);
+  const frameId = payload.frameId === undefined ? 0 : assertU32(payload.frameId, 'frameId');
+  const viewportRaw = payload.viewport !== undefined ? payload.viewport : (
+    hasAny(payload, ['width', 'height', 'dpr', 'w', 'h']) ? { width: payload.width, height: payload.height, dpr: payload.dpr } : undefined
+  );
+  if (viewportRaw === undefined) fail('MISSING_FIELD', 'delta frame: viewport is required');
+  const viewport = normalizeViewport(viewportRaw);
+  const treeKey = assertString(payload.treeKey, 'treeKey');
+  const ops = normalizeDeltaOps(payload.ops, payload);
+  const w = new ByteWriter(128);
+  writeFrameHeader(w, LK2_KIND_DELTA, flags, frameId, viewport, treeKey);
+  w.varint(ops.length);
+  for (const op of ops) writeDeltaOp(w, op);
+  return { bytes: w.finish().slice(), ops, frameId, flags, viewport, treeKey };
+}
+
+export function buildDeltaFrame(payload = {}) {
+  return compileDeltaFrame(payload).bytes;
+}
+
+export function buildDeltaInsertTemplate(payload = {}) {
+  if (!isPlainObject(payload)) fail('INVALID_TYPE', 'buildDeltaInsertTemplate: expected payload object');
+  if (!Array.isArray(payload.nodes)) fail('INVALID_TYPE', 'buildDeltaInsertTemplate: nodes must be an array');
+  const flags = normalizeFrameFlags(payload.flags);
+  const frameId = payload.frameId === undefined ? 0 : assertU32(payload.frameId, 'frameId');
+  const viewport = normalizeViewport(payload.viewport);
+  const treeKey = assertString(payload.treeKey, 'treeKey');
+  const w = new ByteWriter(256);
+  writeFrameHeader(w, LK2_KIND_DELTA, flags, frameId, viewport, treeKey);
+  w.varint(payload.nodes.length);
+  const slots = [];
+  const nodeIdOffsets = [];
+  const parentIdOffsets = [];
+  const templateNodes = payload.nodes.map((node, index) => {
+    if (!isPlainObject(node)) fail('INVALID_TYPE', `nodes[${index}]: expected object`);
+    const parentLocalRaw = Object.prototype.hasOwnProperty.call(node, 'parentLocalIndex') ? node.parentLocalIndex
+      : (Object.prototype.hasOwnProperty.call(node, 'parent_local_index') ? node.parent_local_index : undefined);
+    const literalParentRaw = pick(node, ['parentId', 'parent_id']);
+    const hasLocalParent = parentLocalRaw !== undefined;
+    if (hasLocalParent && literalParentRaw !== undefined && literalParentRaw !== null) {
+      fail('INVALID_TYPE', `nodes[${index}]: parentLocalIndex and concrete parentId are mutually exclusive`);
+    }
+    let normalizedParent = null;
+    if (hasLocalParent && parentLocalRaw !== null) {
+      if (!Number.isInteger(parentLocalRaw) || parentLocalRaw < 0 || parentLocalRaw >= index) {
+        fail('OUT_OF_RANGE', `nodes[${index}].parentLocalIndex: must be null or integer in [0, ${index - 1}]`);
+      }
+      normalizedParent = null;
+    } else if (!hasLocalParent && literalParentRaw !== undefined && literalParentRaw !== null && literalParentRaw !== ROOT_SENTINEL) {
+      normalizedParent = assertNodeId(literalParentRaw, `nodes[${index}].parentId`);
+    }
+    const record = normalizeNodeRecord({
+      ...node,
+      id: index + 1,
+      parentId: null,
+    }, `nodes[${index}]`);
+    return { record, hasLocalParent, parentLocalRaw: hasLocalParent ? parentLocalRaw : undefined, literalParent: normalizedParent };
+  });
+
+  for (let index = 0; index < templateNodes.length; index += 1) {
+    const item = templateNodes[index];
+    const opStart = w.length;
+    w.u8(LK2_OPCODES.INSERT_NODE);
+    const nodeIdOffset = w.length;
+    w.varint5(0);
+    nodeIdOffsets.push(nodeIdOffset);
+    let parentIdOffset = null;
+    let parentSlotDescriptor = null;
+    if (item.hasLocalParent) {
+      parentIdOffset = w.length;
+      w.varint5(0);
+      parentIdOffsets.push(parentIdOffset);
+      const localParentIndex = item.parentLocalRaw === null ? null : item.parentLocalRaw;
+      parentSlotDescriptor = { localParentIndex };
+    } else if (item.literalParent !== null) {
+      w.varint(item.literalParent);
+    } else {
+      parentIdOffset = w.length;
+      w.varint5(0);
+      parentIdOffsets.push(parentIdOffset);
+      parentSlotDescriptor = { localParentIndex: null };
+    }
+    writeNodeRecordTail(w, item.record);
+    const slot = { localIndex: index, nodeIdOffset };
+    if (parentSlotDescriptor) {
+      slot.parentIdOffset = parentIdOffset;
+      if ('localParentIndex' in parentSlotDescriptor) slot.localParentIndex = parentSlotDescriptor.localParentIndex;
+    }
+    slots.push(slot);
+    if (w.length <= opStart) fail('INVALID_STATE', `buildDeltaInsertTemplate: op ${index} produced no bytes`);
+  }
+  return {
+    bytes: w.finish().slice(),
+    frameId,
+    flags,
+    viewport,
+    treeKey,
+    slots,
+    nodeIdOffsets,
+    parentIdOffsets,
+  };
+}
