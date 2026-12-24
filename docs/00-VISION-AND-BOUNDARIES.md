@@ -1,6 +1,6 @@
 # 00 · 愿景与不可让渡边界（项目宪章）
 
-> 本文是 audit 项目的愿景、与 typora 的关系、不可让渡硬边界、性能基准账本与统一硬门数字的顶层事实源。架构总览见 [`01-ARCHITECTURE-OVERVIEW.md`](01-ARCHITECTURE-OVERVIEW.md)，拍板理由与被否方案见 [`DECISIONS.md`](DECISIONS.md)，门禁执行细则见 [`06-QUALITY-GATES-AND-MILESTONES.md`](06-QUALITY-GATES-AND-MILESTONES.md)。专题文档不得另立与本文件冲突的数字或边界；确需修订硬门时必须先改本文件、同步核对 [`06-QUALITY-GATES-AND-MILESTONES.md`](06-QUALITY-GATES-AND-MILESTONES.md) 并在 [`DECISIONS.md`](DECISIONS.md) 记录推翻依据。
+> 本文是 audit 项目的愿景、与 typora 的关系、不可让渡硬边界、性能基准账本与统一硬门数字的顶层事实源。架构总览见 [`01-ARCHITECTURE-OVERVIEW.md`](01-ARCHITECTURE-OVERVIEW.md)，当前阶段坐标、进行中任务与路线图见 [`09-CURRENT-STATUS-AND-ROADMAP.md`](09-CURRENT-STATUS-AND-ROADMAP.md)（速览见本文 §0.1），拍板理由与被否方案见 [`DECISIONS.md`](DECISIONS.md)，门禁执行细则见 [`06-QUALITY-GATES-AND-MILESTONES.md`](06-QUALITY-GATES-AND-MILESTONES.md)。专题文档不得另立与本文件冲突的数字或边界；确需修订硬门时必须先改本文件、同步核对 [`06-QUALITY-GATES-AND-MILESTONES.md`](06-QUALITY-GATES-AND-MILESTONES.md) 并在 [`DECISIONS.md`](DECISIONS.md) 记录推翻依据。
 
 ## 0. 引用基线与证据分层约定
 
@@ -16,6 +16,21 @@
 | 【代码实证】 | 在锁定基线/游戏源码/清单中逐行核实的事实，或正式报告原文给出且已从原始 JSON 复算一致的读数 | 注明文件:行号或报告路径；若仅证明静态机制而未跑浏览器，附注「未做浏览器动态复现」 |
 | 【估算/推断】 | 由实测占比、采样折算或结构模型推算的覆盖估算、预期收益、成本上限 | 必须写清推算依据与不确定来源，严禁当作已测成绩汇报 |
 | 【未证实待验】 | 尚未在干净持锁浏览器窗、微信模拟器或真机上验证的机制行为与目标可达性 | 必须指明验证里程碑（M0a/M0b/M1/M2/M3）与验证入口 |
+
+### 0.1 当前阶段坐标（2026-12-24 更新）
+
+**当前坐标：M0a 静态可行性扫描与 M0b 原版 DOM 功能采样已落盘完成；IR 二进制基础层（M14）、保留态运行时核心（M20）与 WebGL2 矢量批 A 原型（M21）已合入；M1 端到端集成与干净窗计时基线正在推进，尚无任何 M1 硬门整体达标结论。** 详细任务看板与里程碑路线图以 [`09-CURRENT-STATUS-AND-ROADMAP.md`](09-CURRENT-STATUS-AND-ROADMAP.md) 为准，证据索引见 [`11-EVIDENCE-LEDGER.md`](11-EVIDENCE-LEDGER.md)。
+
+| 维度 | 已落盘事实（截至 2026-12-24） | 证据边界 / 尚未完成项 |
+|---|---|---|
+| 仓库与工程形态 | `audit` 为独立私有仓 `Fzcpp/audit`（private，main，PolyForm Noncommercial 1.0.0，远端最新 `5d0d67d`）；本地 `audit/` 内层独立 `.git` 指向该仓，外层 Tower 分支 `tower-base-20261224` 以普通文件（mode `100644`）跟踪 `audit/**`，根仓 `origin/main` 与 `.gitmodules` 未动（符合 H8）。独立看板工程 `audit-lab`（`Fzcpp/audit-lab` private，远端 `81ea63d`）M30 UI 已合并推送（当前 lab 数据仍为 M0a，M0b 接入 M38 开发中） | 外层 Tower 基线合并不代表已推到 `Fzcpp/audit`；发布同步由 Chief 统一执行 |
+| M0a 静态源码扫描（M15+M32） | `tools/m0/` 与 `reports/m0a/` 已落盘：4 款游戏共 **47** 个生产 `innerHTML` 赋值点 = **21** 空串清空 + **25** 可静态还原 + **1** 非字面量；提取 **45** 个源码模板片段（含 **14** 个循环子模板，`templateSourceId` 组数 clash 11 / boxhead 24 / brick 8 / sheep 2）。合并池最保守循环下界=1 权重 Top-10/Top-20/Top-50 覆盖为 **58.82% / 76.47% / 100%**【估算】；按报告统一门（最保守 Top-50 ≥60%）4 款与合并池均判 `continue-component-ir`（静态支持继续组件 IR） | Top-50=100% 含组数 ≤50 的饱和效应（报告 §5 已明示），静态权重为【估算】非运行时节点实测；结论不单独构成推进组件 IR 的充分证据 |
+| M0b 原版 Chrome DOM 采样（M19） | `tools/m0b/` 与 `reports/m0b/` 已落盘：在**原版游戏构建（无 typora 注入）**、`Chrome 159.0.8154.113`、390×844 DPR=1、ANGLE AMD Radeon D3D11 硬件 GPU 下，`clash-royale` **18/18** 步骤全 PASS（`pageErrors=0`、`consoleErrors=0`），`boxhead` **15/15** 步骤全 PASS（`pageerror=0`；2 条 console error 均为本地静态服务 `favicon.ico` 404）。运行时 innerHTML 形态归因【实测】：clash 全部捕获写入 364 次（其中可解析 329 次、不可解析空串清空 35 次占 9.62%；可解析节点权重 1901）中 `componentMatched` **327 次（占总捕获写入 89.84%、占可解析写入 99.39%）/ 1877 节点（占可解析节点权重 98.74%）**，`unmatched=0`（`anyTemplateMatched` 329/364 = 90.38%）；boxhead 可解析 54 次（节点权重 160）`componentMatched` **54/54（100%）** | **这是原版 Chrome 功能 DOM 写入采样与模板形态归因，不是计时 benchmark**：未测 `frameMs`/FPS/`wallToSettled`，不含 `windowValid=true` 计时窗口；L1/L2/L3 归类为【估算】；`innerHTML` 的 `changed` 按上次写入字符串比较而非 DOM 子树 diff |
+| IR、运行时核心、LK2 与 AIR1 loader（M14+M20+M22+M27） | `src/ir/` 4 模块（`bytes.mjs`、`container.mjs` AIR1 容器、`slots.mjs`、`lk2-patch.mjs`，32 测全绿，不依赖原生 `TextEncoder`）与 `src/runtime/` 7 模块（`templates.mjs`、`instances.mjs`、`dirty.mjs`、`geometry.mjs`、`slots-update.mjs`、`fallback.mjs`、`metrics.mjs`）已合入；M22 LK2 直写与 M27 AIR1 loader 已合入主仓 `audit/src/lk2/`（4 文件）与 `audit/src/ir-loader/`（5 文件） | `src/runtime/` 当前 `updateTextSlot` 是定宽同宽（`advanceProvider` 返回宽度与当前槽宽相等）L1 字段写与 L2/L3 降级判定，尚未内置字级 advance/kerning 缓存与 glyph run 生成（完整 Text L1 由 M26 开发中）；M27 loader 当前校验子集见 `02` §8.7.3（如 `SEC_ENV_BIND` 尚未由 loader 校验） |
+| WebGL2 批 A 原型（M21） | `prototypes/batch/`、`tools/m1/`、`reports/m1/` 已落盘（390×844，Chrome 159 headless，AMD Radeon D3D11）：32 固定实例槽（208B stride，声明 13 vec4 + `a_pos`、active 11）+ `32×8 RGBA32F` 参数纹理 + `clipSetId` 硬件 stencil（3 runs：26/3/3）；每帧 GL draw **6**（数据 instanced 3 + stencil 模板 3，原型自设目标 ≤10 达成）、`useProgram` **1**、每帧 `bindFramebuffer`/`uniform` **0/0**、稳态无脏 `bufferSubData` **0/0**，单帧更新 **7 次 / 112 B** | **这是单夹具原型实测，不是完整 M1 达标**：同槽更新 K=200 均摊 JS **0.1060ms**（DPR1）/ **0.1150ms**（DPR2）（含插桩计数与多次 `performance.now`，未证满足 M1 单槽 JS ≤0.05ms 硬门）；对 DOM/CSS 参照页 `maxDelta>4` 像素占比 DPR1 **0.0185%**（61px）/ DPR2 **0.0066%**（87px），但 **`maxDelta=186/166`**、最大连通块 17px/35px、`diffAny` 18.16%/17.90%，存在局部小区域高对比边缘尖刺，未达 M1 像素硬门 |
+| 干净窗计时基线与 M1 集成 | M0b 干净窗四块切屏计时基线（§4/§5.5 要求的 `chrome.lock` 独占、`windowValid=true` 重测）由 **M34 开发中，尚未产出**；M22 LK2 直写（`3d3929d`）、M27 AIR1 loader（`db919d6`）与 M24 keyed reconcile（`66bd6a1`，`src/reconcile/`）均已合入主仓（M39 LF 测试修复与 `.gitattributes` 及 M40 文档/ADR-013～020 亦已合入主仓）；其余并行任务 M23 M0b harness（评审中）、M25 render-plan（P1 返工中）、M26 Text L1（开发中）、M28 layout scheduler（评审中）、M35 `mountIR` 端到端原型（开发中）仍在推进，M37 离线 AIR1 编译器已提交（合入流程中） | **严禁把上述开发/评审中任务写成已完成**；M1 冷挂载 `frameMs ≤20ms`、单槽 ≤0.05ms、GL 40/120/45/100、`drawMs ≤2.2/1.0ms` 与双靶像素门全部仍为【未证实待验】 |
+
+另注：M30 `audit-lab` 看板 UI 已在腾讯云 Linux Chromium 实测 22/22 检查全过；腾讯云 Linux 执行机（SSH 别名 `audit-tencent`，Ubuntu 24.04、Node v22.14.0、Playwright 1.55.0 / Chromium 140）已可用于远端纯 Node 测试与单实例 Chromium 交叉验证（不占本机 `.team/slots`，一次只开 1 个 Chromium）。环境操作细则见 [`10-ENGINEERING-HANDBOOK.md`](10-ENGINEERING-HANDBOOK.md)。
 
 ## 1. 愿景与定位
 
@@ -80,7 +95,7 @@ audit 不是 typora 的 git 分支，也不把 typora 源码复制进本仓维�
 
 ### 3.1 Chrome 锁与并发槽边界（为后续执行 agent 预立铁律）
 
-- **本阶段（文档期）**：禁止启动 Chrome、Playwright、任何浏览器或微信模拟器，禁止 `npm install`，禁止跑任何浏览器测试；只允许纯 Node 文件读取与 `npm test`（纯 `node --test`）。
+- **文档编写任务期（纯文档会话纪律）**：纯文档编写/刷新会话禁止启动 Chrome、Playwright、任何浏览器或微信模拟器，禁止 `npm install`，禁止联网，禁止跑任何浏览器测试；只允许纯 Node 文件读取与 `npm test`（纯 `node --test`）。后续浏览器门会话（如 M0b 功能采样、M34 干净窗计时）按下列锁/槽规则执行，其已产出报告可在文档中按【实测】引用。
 - **后续允许浏览器门的阶段**：轻量 `npm test`（纯 Node）随时可跑，不需要锁/槽，但不要并发循环跑（`.team/README.md:81-82`）。
 - **确定性浏览器门**（像素、盒、DOM 对拍、conformance 类）：先确认 `<主工作树根>/.team/chrome.lock` 不存在，再在 `.team/slots/` 下创建唯一槽文件，**目录内活跃槽文件总数 ≤2、同一执行者只占 1 个槽**；看到 `chrome.lock` 出现不新启动任务，已在跑的自然结束（`.team/README.md:75-79`）。
 - **正式计时 / 性能 A/B 门**：必须独占持 `<主工作树根>/.team/chrome.lock`，且建锁前严格排空循环等待「活跃非计时槽 = 0 且 `chrome.exe` 进程数 = 0 且 `chrome.lock` 不存在」，写清 `owner/task/start/quiet=1`；持锁期间不启动任何其他确定性重任务、不跑微信模拟器刷新、不并发循环 `npm test`（`.team/README.md:69-73`、`HANDOVER-2026-12-24/03:15-16,55-58`）。
@@ -170,7 +185,7 @@ HANDOVER `02`/`03` 写「#279 尚未跑正式 A/B」已成过去时。真实最�
 因此：
 
 1. §5.1 数字是**最后已知干净窗对照基线**，必须明确标注其测量 commit 为 `eb90fb9`、配置为当时默认开 B5c+FSM-1，**不得**写成「`c8b2f04` 当前实测就是 97.5ms」。
-2. **M0b 必须在 `c8b2f04` 干净窗重测四块切屏**（同口径 390×844、DPR=1、冷 15 / 稳 30 样本、`windowValid=true`），同时记录实时 backdrop 个数与 `backdropMs`/`drawMs` 变化，作为 M1 实时 backdrop 计数门（≤120 / ≤100）与 CPU `drawMs` 门（≤2.2ms）的真实对照分母。此重测属于必做任务，不得以「数字已有」跳过。
+2. **M0b 必须在 `c8b2f04` 干净窗重测四块切屏**（同口径 390×844、DPR=1、冷 15 / 稳 30 样本、`windowValid=true`），同时记录实时 backdrop 个数与 `backdropMs`/`drawMs` 变化，作为 M1 实时 backdrop 计数门（≤120 / ≤100）与 CPU `drawMs` 门（≤2.2ms）的真实对照分母。此重测属于必做任务，不得以「数字已有」跳过。**进度注记（2026-12-24）**：该干净窗计时重测由 **M34 开发中、尚未产出报告**；已落盘的 `reports/m0b/`（M19）是原版 Chrome DOM 功能采样而非 typora 基线切屏计时重测，两者不可混用（见 §0.1）。
 
 ## 6. 防回潮与已证伪路线止损红线（摘要）
 
@@ -190,19 +205,22 @@ HANDOVER `02`/`03` 写「#279 尚未跑正式 A/B」已成过去时。真实最�
 
 ## 7. 系列文档地图与阅读顺序
 
-固定文件名如下（位于 `audit/docs/`，交叉链接只允许用这些精确文件名；另有 `audit/README.md` 与 `audit/AGENTS.md`）：
+文档白名单固定为 **`audit/docs/` 下 13 篇 Markdown**（`00`～`11` 编号文档与 `DECISIONS.md`），外加根级 `audit/README.md` 与 `audit/AGENTS.md`；交叉链接只允许指向这 13 篇精确文件名及 `../README.md` / `../AGENTS.md`（或同目录 `README.md` / `AGENTS.md`）。其中 `09`、`10`、`11` 为用户/Chief 明确批准新增的文档（全批合入前，其他并行 worktree 内可能暂未落盘，属正常并行状态）。
 
 | 顺序 | 文件 | 负责内容（一句话边界） |
 |---|---|---|
-| 1 | `README.md`（`../README.md`） | 项目简介、当前 M0 阶段状态、目录结构、外部基线与游戏根解析方法、命令说明、文档导航 |
-| 2 | `AGENTS.md`（`../AGENTS.md`） | 后续执行 agent 的硬约束：scope、只读外部目录、Chrome 锁/槽纪律、测试与像素门、Git 与 Tower 协作 |
-| 3 | `00-VISION-AND-BOUNDARIES.md`（本文） | 愿景、typora 复用边界、不可让渡硬边界 H1–H8、统一目标硬门数字、性能账本与防回潮红线 |
-| 4 | `01-ARCHITECTURE-OVERVIEW.md` | 端到端架构图与数据流、模块目录划分与单向依赖、typora adapter 边界、关键不变量 INV 清单 |
-| 5 | `02-IR-SPEC-AND-SLOTS.md` | 组件模板主键、外部依赖闭包、五类槽位、伪元素子槽、CSS→实例字段偏移与 LAYOUT/GEOM/FIELD 脏级映射、变量反向索引与 `statePatch`、IR 纯数据二进制格式 |
-| 6 | `03-RENDERING-AND-BATCHING.md` | 现行渲染成本实证、batchKey、固定槽 VB + 顺序 IB 合批、矢量批 A 与纹理/字形批 B、`clipSetId` 与裁剪、三个离屏 pass 岛、3D canvas 叠放契约与 WebGL1 兜底 |
-| 7 | `04-LAYOUT-AND-TEXT-PIPELINE.md` | 布局计时边界、G0 相对盒平移、L2 LK2 直写完整协议与 LKO2 直读、TemplateCache 弃用论证、字体指纹与文本管线 |
-| 8 | `05-DOM-BRIDGE-AND-FALLBACK.md` | Chrome 行为 Oracle 与 P0/P1/P2 API 面、`innerHTML` 骨架指纹 keyed reconcile、懒实例化真 `UINode` 工厂与钩子、事件/DOM P0 修正、L1/L2/L3 状态机与熔断、`tierCounts` |
-| 9 | `06-QUALITY-GATES-AND-MILESTONES.md` | 四维等价验收、工具链防假绿、干净窗正式 A/B 协议、真实 GL 计数包装器、audit 自有基准 harness、M0a→M3 完整里程碑门与止损规则 |
-| 10 | `07-WEIXIN-PLATFORM-CONSTRAINTS.md` | 微信包体/JSVM/wasm/WebGL 矩阵/纹理上传/字体度量/显存约束与证据分层官方依据 |
-| 11 | `08-BASELINE-DIVERGENCES.md` | Part A：typora `c8b2f04` 静态审计疑似缺陷 8 组（未做 Chrome 动态复现）；Part B：历史防回潮全表与 audit 准入前提 |
-| 12 | `DECISIONS.md` | ADR-001～ADR-012 拍板决策、理由、被否替代方案与可推翻条件 |
+| 1 | `README.md`（[`../README.md`](../README.md)） | 项目简介、当前阶段状态、目录结构、外部基线与游戏根解析方法、命令说明、文档导航 |
+| 2 | `AGENTS.md`（[`../AGENTS.md`](../AGENTS.md)） | 后续执行 agent 的硬约束：scope、只读外部目录、Chrome 锁/槽纪律、测试与像素门、Git 与 Tower 协作 |
+| 3 | `00-VISION-AND-BOUNDARIES.md`（本文） | 愿景、当前阶段坐标速览（§0.1）、typora 复用边界、不可让渡硬边界 H1–H8、统一目标硬门数字、性能账本与防回潮红线 |
+| 4 | [`01-ARCHITECTURE-OVERVIEW.md`](01-ARCHITECTURE-OVERVIEW.md) | 端到端架构图与数据流、模块目录划分与单向依赖（含已落盘/进行中状态）、typora adapter 边界、关键不变量 INV 清单 |
+| 5 | [`02-IR-SPEC-AND-SLOTS.md`](02-IR-SPEC-AND-SLOTS.md) | 组件模板主键、外部依赖闭包、五类槽位、伪元素子槽、CSS→实例字段偏移与 LAYOUT/GEOM/FIELD 脏级映射、变量反向索引与 `statePatch`、IR 纯数据二进制格式与编译器/加载器统一字节契约（§8.7） |
+| 6 | [`03-RENDERING-AND-BATCHING.md`](03-RENDERING-AND-BATCHING.md) | 现行渲染成本实证、batchKey、固定槽 VB + 顺序 IB 合批、矢量批 A 与纹理/字形批 B、`clipSetId` 与裁剪、三个离屏 pass 岛、3D canvas 叠放契约与 WebGL1 兜底 |
+| 7 | [`04-LAYOUT-AND-TEXT-PIPELINE.md`](04-LAYOUT-AND-TEXT-PIPELINE.md) | 布局计时边界、G0 相对盒平移、L2 LK2 直写完整协议与 LKO2 直读、TemplateCache 弃用论证、字体指纹与文本管线 |
+| 8 | [`05-DOM-BRIDGE-AND-FALLBACK.md`](05-DOM-BRIDGE-AND-FALLBACK.md) | Chrome 行为 Oracle 与 P0/P1/P2 API 面、`innerHTML` 骨架指纹 keyed reconcile、懒实例化真 `UINode` 工厂与钩子、事件/DOM P0 修正、L1/L2/L3 状态机与熔断、`tierCounts` |
+| 9 | [`06-QUALITY-GATES-AND-MILESTONES.md`](06-QUALITY-GATES-AND-MILESTONES.md) | 四维等价验收、工具链防假绿、干净窗正式 A/B 协议、真实 GL 计数包装器、audit 自有基准 harness、M0a→M3 完整里程碑门与止损规则 |
+| 10 | [`07-WEIXIN-PLATFORM-CONSTRAINTS.md`](07-WEIXIN-PLATFORM-CONSTRAINTS.md) | 微信包体/JSVM/wasm/WebGL 矩阵/纹理上传/字体度量/显存约束与证据分层官方依据 |
+| 11 | [`08-BASELINE-DIVERGENCES.md`](08-BASELINE-DIVERGENCES.md) | Part A：typora `c8b2f04` 静态审计疑似缺陷 8 组；Part B：历史防回潮全表与 audit 准入前提 |
+| 12 | [`DECISIONS.md`](DECISIONS.md) | ADR-001～ADR-020 拍板决策、理由、被否替代方案与可推翻条件 |
+| 13 | [`09-CURRENT-STATUS-AND-ROADMAP.md`](09-CURRENT-STATUS-AND-ROADMAP.md) | 当前已完成/进行中/未开始任务状态、里程碑进度与路线图（动态现状单一入口） |
+| 14 | [`10-ENGINEERING-HANDBOOK.md`](10-ENGINEERING-HANDBOOK.md) | 工程操作手册：本地与腾讯云 Linux 执行机环境、Chrome 锁/槽与远端单浏览器纪律、Git/凭证/LF 跨平台与私有仓查询规范 |
+| 15 | [`11-EVIDENCE-LEDGER.md`](11-EVIDENCE-LEDGER.md) | 证据台账：各实验/报告/原型的实测数字、证据层级、适用边界与原始 JSON/报告路径索引 |
