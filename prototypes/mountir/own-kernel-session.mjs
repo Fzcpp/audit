@@ -1,0 +1,1227 @@
+// mountIR own-kernel layout session (pure ESM, browser + Node, zero DOM / node:* dependencies).
+// Connects a mountIR bundle + component instances to the real own Rust layout kernel via
+// own-kernel-bridge.mjs.
+//
+// Authoritative model rule:
+//   The bridge's incremental session model (bridge.getTreeModel(treeKey)) is the ONLY source of truth
+//   for kernel node styles, positions, and non-L1 text. `this.tree` holds ONLY component/template
+//   metadata maps (`compMeta`, `nodeMeta`) plus a synced read-only mirror of `nodes` for inspection.
+//   - L1 text eligibility is evaluated LIVE on each updateSlot from the current bridge model node
+//     style (width must be a concrete px length, whiteSpace must be 'nowrap', slot & meta isolation flags valid),
+//     so switching width to 'auto' immediately routes to L2 kernel updateDelta, and restoring fixed px + nowrap
+//     restores L1.
+//   - Every text change (setTextByNodeKey, { nodes:[{text}] }, ops:SetText, L1/L2 updateSlot) keeps
+//     runtime slot text (`record.slotText` + contentId) and `comp.textValues` and pool glyph AUX0 in sync.
+
+import { MountIRKernelBridge } from './own-kernel-bridge.mjs';
+import { createAuditKernelSessionSync } from '../../kernel/session.mjs';
+import { createTextMeasurementProvider } from './font-metrics-provider.mjs';
+import { computeTextSlotGeometry, computeTextQuadsLocal, computeProgressBox } from './draw-plan.mjs';
+import { computeExpectedVecBoxes, compareLogicalBoxes } from './expected-boxes.mjs';
+import { glyphSlotIndex } from './text-atlas.mjs';
+import { normalizeBundle } from './template-compiler.mjs';
+import { V_STRIDE } from './batch/instance-layout.mjs';
+
+export const KERNEL_MODE_OWN_RUST = 'own-rust';
+
+let GLOBAL_CONTROLLER_SEQ = 1;
+
+function finite(v, fb = 0) {
+  return typeof v === 'number' && Number.isFinite(v) ? v : fb;
+}
+
+export function parseFixedPxWidth(rawWidth) {
+  if (typeof rawWidth === 'number') {
+    return Number.isFinite(rawWidth) && rawWidth > 0 ? rawWidth : null;
+  }
+  if (typeof rawWidth !== 'string') return null;
+  const s = rawWidth.trim();
+  if (!/^\d+(?:\.\d+)?px$/.test(s)) return null;
+  const n = Number.parseFloat(s.slice(0, -2));
+  return Number.isFinite(n) && n > 0 ? n : null;
+}
+
+function styleHasExplicitFixedWidth(style) {
+  if (!style || typeof style !== 'object') return false;
+  return parseFixedPxWidth(style.width) !== null;
+}
+
+/**
+ * Live L1 layout-isolation check from current kernel-model node style (no snapshot boolean dependency).
+ */
+export function isModelNodeStyleL1Eligible(style, meta, l1Enabled = true) {
+  if (!l1Enabled || !meta || !meta.isText || meta.isolationEnabled === false) return false;
+  if (styleHasExplicitFixedWidth(style) === false) return false;
+  const ws = String(style.whiteSpace || '').toLowerCase();
+  if (ws !== 'nowrap') return false;
+  return true;
+}
+
+export function isTextNodeL1Eligible(compiledNode, textSlotDef, options = {}) {
+  if (!textSlotDef || textSlotDef.type !== 'text') return false;
+  if (compiledNode && compiledNode.prototypeTextBlock) return true;
+  const layoutStyle = options.nodeLayoutStyle || {};
+  const slotStyle = (layoutStyle.style || layoutStyle.textStyle || {});
+  const isolatedFlag = layoutStyle.intrinsicWidthIsolation !== undefined
+    ? layoutStyle.intrinsicWidthIsolation
+    : (textSlotDef.intrinsicWidthIsolation !== false);
+  if (!isolatedFlag || isolatedFlag === false) return false;
+  if (layoutStyle.textWidthMode === 'auto' || layoutStyle.textWidthMode === 'intrinsic') return false;
+  if (textSlotDef.layoutIsolation === false) return false;
+  const fixedW = parseFixedPxWidth(slotStyle.width) || textSlotDef.fixedWidth || (compiledNode ? compiledNode.box[2] : 0);
+  return Number.isFinite(fixedW) && fixedW > 0;
+}
+
+/**
+ * Expands mountIR instancesData + compiled templates into a layout node tree for M71 kernel,
+ * plus bookkeeping metadata per component and per logical node.
+ */
+export function expandComponentsToLayoutTree(componentsOrInstances, templatesByName, options = {}) {
+  const viewport = options.viewport || { width: 390, height: 844, dpr: 1 };
+  const rootKey = options.rootKey || '__mountir_root__';
+  const l1ByDefault = options.l1ByDefault !== false;
+  const layoutOverrides = options.layoutOverrides || {};
+
+  const nodes = [];
+  const compMeta = new Map();
+  const nodeMeta = new Map();
+
+  for (let ci = 0; ci < componentsOrInstances.length; ci += 1) {
+    const item = componentsOrInstances[ci];
+    const templateName = item.template || item.templateName || item.name;
+    const compiled = item.compiled || (templatesByName && templatesByName[templateName]);
+    if (!compiled) throw new Error(`expandComponentsToLayoutTree: unknown template '${templateName}'`);
+    const compKey = String(item.key !== undefined ? item.key : `${templateName}#${ci}`);
+    const ox = finite(item.x, 0);
+    const oy = finite(item.y, 0);
+    const compOverride = layoutOverrides[compKey] || {};
+    const compStyle = {
+      position: 'absolute',
+      left: `${ox}px`,
+      top: `${oy}px`,
+      boxSizing: 'border-box',
+      ...(compOverride.style || item.layoutStyle || {}),
+    };
+    if (compStyle.width === undefined) {
+      const maxRight = Math.max(0, ...compiled.nodes.map((n) => n.box[0] + n.box[2]));
+      compStyle.width = `${maxRight}px`;
+    }
+    if (compStyle.height === undefined) {
+      const maxBottom = Math.max(0, ...compiled.nodes.map((n) => n.box[1] + n.box[3]));
+      compStyle.height = `${maxBottom}px`;
+    }
+    nodes.push({ key: compKey, parentKey: rootKey, order: ci, tag: 'section', style: compStyle, kindHint: 'component' });
+
+    const cm = {
+      key: compKey,
+      templateName,
+      compiled,
+      originX: ox,
+      originY: oy,
+      kernelRootKey: compKey,
+      childNodeKeys: [],
+      slots: {},
+    };
+
+    for (let ni = 0; ni < compiled.nodes.length; ni += 1) {
+      const node = compiled.nodes[ni];
+      const nodeKey = `${compKey}::${node.id}`;
+      const nOverride = (compOverride.nodes && compOverride.nodes[node.id]) || (layoutOverrides[nodeKey] || {});
+      const textSlotDef = (node.slots || []).find((s) => s.type === 'text');
+      const isText = node.kind === 'text';
+      const nStyle = {};
+      const positionOverride = nOverride.style && nOverride.style.position !== undefined ? nOverride.style.position : 'absolute';
+      nStyle.position = positionOverride;
+      if (positionOverride === 'absolute') {
+        nStyle.left = `${node.box[0]}px`;
+        nStyle.top = `${node.box[1]}px`;
+      }
+
+      let isolationEnabled = false;
+      let l1Eligible = false;
+      if (isText) {
+        const slotDefForCheck = textSlotDef ? { ...textSlotDef, ...(nOverride.slotOverrides || {}) } : null;
+        isolationEnabled = l1ByDefault
+          && nOverride.intrinsicWidthIsolation !== false
+          && nOverride.textWidthMode !== 'auto'
+          && nOverride.textWidthMode !== 'intrinsic'
+          && isTextNodeL1Eligible(node, slotDefForCheck, { nodeLayoutStyle: { ...nOverride, intrinsicWidthIsolation: true } });
+
+        nStyle.fontSize = `${node.fontSize || 16}px`;
+        const lh = nOverride.lineHeight !== undefined ? nOverride.lineHeight : node.box[3];
+        nStyle.lineHeight = `${lh}px`;
+        nStyle.textAlign = node.align || 'center';
+        if (isolationEnabled) {
+          nStyle.width = `${node.box[2]}px`;
+          nStyle.height = `${node.box[3]}px`;
+          nStyle.whiteSpace = 'nowrap';
+          nStyle.overflow = 'hidden';
+        } else {
+          if (nOverride.style && nOverride.style.width !== undefined) nStyle.width = nOverride.style.width;
+          else if (nOverride.textWidthMode === 'fixed' || (nOverride.style && styleHasExplicitFixedWidth(nOverride.style))) {
+            nStyle.width = (nOverride.style && nOverride.style.width) || `${node.box[2]}px`;
+          }
+          if (nOverride.style && nOverride.style.height !== undefined) nStyle.height = nOverride.style.height;
+          if (nOverride.style && nOverride.style.whiteSpace) nStyle.whiteSpace = nOverride.style.whiteSpace;
+          nStyle.flexShrink = nOverride.flexShrink !== undefined ? String(nOverride.flexShrink) : '0';
+          nStyle.display = 'block';
+        }
+      } else {
+        nStyle.width = `${node.box[2]}px`;
+        nStyle.height = `${node.box[3]}px`;
+        nStyle.flexShrink = '0';
+      }
+
+      const extraStyle = nOverride.style || {};
+      for (const [k, v] of Object.entries(extraStyle)) {
+        if (v !== undefined) nStyle[k] = v;
+      }
+
+      if (isText) {
+        l1Eligible = isolationEnabled
+          && styleHasExplicitFixedWidth(nStyle)
+          && String(nStyle.whiteSpace || '').toLowerCase() === 'nowrap';
+      }
+
+      const initText = textSlotDef
+        ? (item.slots && item.slots[textSlotDef.name] !== undefined ? String(item.slots[textSlotDef.name]) : String(textSlotDef.initialValue !== undefined ? textSlotDef.initialValue : node.text || ''))
+        : String(node.text || '');
+
+      const entry = {
+        key: nodeKey,
+        parentKey: compKey,
+        order: ni,
+        tag: isText ? 'span' : 'div',
+        style: nStyle,
+        kindHint: isText ? 'text' : node.kind,
+      };
+      if (isText && initText.length > 0) entry.text = initText;
+      nodes.push(entry);
+      cm.childNodeKeys.push(nodeKey);
+
+      nodeMeta.set(nodeKey, {
+        nodeKey,
+        compKey,
+        nodeId: node.id,
+        nodeIndex: ni,
+        compiledNode: node,
+        isText,
+        isolationEnabled,
+        l1Eligible,
+        slotName: textSlotDef ? textSlotDef.name : null,
+        fixedWidthPx: styleHasExplicitFixedWidth(nStyle) ? parseFixedPxWidth(nStyle.width) : (l1Eligible ? node.box[2] : null),
+      });
+      if (textSlotDef) cm.slots[textSlotDef.name] = { slotName: textSlotDef.name, nodeKey, l1Eligible };
+    }
+    compMeta.set(compKey, cm);
+  }
+
+  const rootNode = {
+    key: rootKey,
+    parentKey: null,
+    order: 0,
+    tag: 'div',
+    style: { position: 'relative', width: `${viewport.width}px`, height: `${viewport.height}px`, boxSizing: 'border-box', ...((options.rootStyle || {})) },
+  };
+  const allNodes = [rootNode, ...nodes];
+  return { viewport: { ...viewport }, nodes: allNodes, rootKey, compMeta, nodeMeta };
+}
+
+function rectFromXywh(x, y, w, h) {
+  return [x, y, x + w, y + h];
+}
+
+export class OwnRustKernelMountController {
+  constructor({ bridge, bundle, runtime, drawPlan, glyphMetrics, viewport, options = {} }) {
+    this.bridge = bridge;
+    this.bundle = bundle;
+    this.runtime = runtime;
+    this.drawPlan = drawPlan;
+    this.glyphMetrics = glyphMetrics;
+    this.viewport = viewport || { width: 390, height: 844, dpr: 1 };
+    this.options = options;
+    this.l1Enabled = options.l1Enabled !== false;
+    this.l1AdmissionMode = options.l1AdmissionMode || 'slot-isolation';
+    this.textProvider = bridge.textProvider || options.textProvider || null;
+    this.treeKey = options.treeKey || `mountir-page-${GLOBAL_CONTROLLER_SEQ++}`;
+    this.tree = { viewport: { ...this.viewport }, rootKey: options.rootKey || '__mountir_root__', nodes: [], compMeta: new Map(), nodeMeta: new Map() };
+    this.compInstanceByKey = new Map();
+    this.lastKernelResult = null;
+    this.lastPoolDirtyByteRanges = [];
+    this.lastPoolFullRepack = false;
+    this._disposed = false;
+    this.logicalBoxOracleMode = false;
+    this.state = {
+      mountedOnce: false,
+      l1AcceptedCount: 0,
+      l1SkippedKernelCount: 0,
+      l2TriggeredCount: 0,
+      structureDeltaCount: 0,
+      lastL1Reason: null,
+      lastL2Reason: null,
+    };
+  }
+
+  static async create({ kernelWasmBytes, exports: kernelExports, session, bundle, runtime, drawPlan, glyphMetrics, viewport, textProvider, textProviderOptions, fontBytes, fontShaperWasmBytes, baselineWasmBytes, ownsSession, options = {} }) {
+    let tp = textProvider || null;
+    if (!tp) {
+      const tpOpts = textProviderOptions || (fontBytes && fontShaperWasmBytes ? { fontBytes, fontShaperWasmBytes } : null);
+      if (tpOpts) tp = await createTextMeasurementProvider(tpOpts);
+      else tp = createTextMeasurementProvider({ mode: 'synthetic' });
+    }
+
+    const normalized = (bundle && bundle.templates && Array.isArray(bundle.order)) ? bundle : normalizeBundle(bundle);
+    const componentExpander = (list, expOpts) => {
+      const expanded = expandComponentsToLayoutTree(list, normalized.templates, {
+        viewport: (expOpts && expOpts.viewport) || viewport || { width: 390, height: 844, dpr: 1 },
+        layoutOverrides: options.layoutOverrides,
+        l1ByDefault: options.l1ByDefault !== false,
+      });
+      return { viewport: expanded.viewport, nodes: expanded.nodes };
+    };
+
+    const bridge = await MountIRKernelBridge.create({
+      wasmBytes: kernelWasmBytes,
+      exports: kernelExports,
+      session,
+      sessionOptions: options.sessionOptions,
+      textProvider: tp,
+      viewport: viewport || { width: 390, height: 844, dpr: 1 },
+      baselineWasmBytes,
+      componentExpander,
+      ownsSession: ownsSession !== undefined ? ownsSession : (session ? false : true),
+    });
+
+    const ctrl = new OwnRustKernelMountController({
+      bridge,
+      bundle: normalized,
+      runtime,
+      drawPlan: drawPlan || null,
+      glyphMetrics,
+      viewport: viewport || { width: 390, height: 844, dpr: 1 },
+      options: { ...options, textProvider: tp },
+    });
+    if (drawPlan) drawPlan.kernelController = ctrl;
+    bridge.componentExpander = (list, expOpts) => {
+      const expanded = expandComponentsToLayoutTree(list, ctrl.bundle.templates, {
+        viewport: (expOpts && expOpts.viewport) || ctrl.viewport,
+        layoutOverrides: ctrl.options.layoutOverrides,
+        l1ByDefault: ctrl.options.l1ByDefault !== false,
+      });
+      return { viewport: expanded.viewport, nodes: expanded.nodes };
+    };
+    return ctrl;
+  }
+
+  /** Synchronous creation when kernel session/exports and textProvider are already available. */
+  static createSync({ kernelSession, kernelExports, textProvider, bundle, runtime, drawPlan, glyphMetrics, viewport, ownsSession, options = {} }) {
+    const tp = textProvider || createTextMeasurementProvider({ mode: 'synthetic' });
+    const normalized = (bundle && bundle.templates && Array.isArray(bundle.order)) ? bundle : normalizeBundle(bundle);
+    const session = kernelSession || createAuditKernelSessionSync(kernelExports);
+    const effectiveOwnsSession = ownsSession !== undefined ? Boolean(ownsSession) : !kernelSession;
+    const bridge = new MountIRKernelBridge({
+      session,
+      textProvider: tp,
+      viewport: viewport || { width: 390, height: 844, dpr: 1 },
+      ownsSession: effectiveOwnsSession,
+    });
+    const ctrl = new OwnRustKernelMountController({
+      bridge,
+      bundle: normalized,
+      runtime,
+      drawPlan: drawPlan || null,
+      glyphMetrics,
+      viewport: viewport || { width: 390, height: 844, dpr: 1 },
+      options: { ...options, textProvider: tp },
+    });
+    if (drawPlan) drawPlan.kernelController = ctrl;
+    bridge.componentExpander = (list, expOpts) => {
+      const expanded = expandComponentsToLayoutTree(list, ctrl.bundle.templates, {
+        viewport: (expOpts && expOpts.viewport) || ctrl.viewport,
+        layoutOverrides: ctrl.options.layoutOverrides,
+        l1ByDefault: ctrl.options.l1ByDefault !== false,
+      });
+      return { viewport: expanded.viewport, nodes: expanded.nodes };
+    };
+    return ctrl;
+  }
+
+  _expandComponentList(list, vp) {
+    const expanded = expandComponentsToLayoutTree(list, this.bundle.templates, {
+      viewport: vp,
+      layoutOverrides: this.options.layoutOverrides,
+      l1ByDefault: this.options.l1ByDefault !== false,
+    });
+    this.tree.viewport = expanded.viewport;
+    this.tree.rootKey = expanded.rootKey;
+    this.tree.compMeta = expanded.compMeta;
+    this.tree.nodeMeta = expanded.nodeMeta;
+    this.tree.nodes = expanded.nodes;
+    return { viewport: expanded.viewport, nodes: expanded.nodes };
+  }
+
+  _bridgeModel() {
+    const m = this.bridge.getTreeModel(this.treeKey);
+    return m;
+  }
+
+  _syncLocalMirrorFromBridge() {
+    const model = this._bridgeModel();
+    if (!model) return;
+    this.tree.viewport = { ...model.viewport };
+    this.tree.nodes = model.nodes.map((n) => ({ ...n, style: { ...n.style } }));
+    for (const [key, meta] of this.tree.nodeMeta) {
+      const mn = model.byKey.get(key);
+      if (mn && meta.isText) {
+        meta.l1Eligible = isModelNodeStyleL1Eligible(mn.style, meta, this.l1Enabled);
+        meta.fixedWidthPx = parseFixedPxWidth(mn.style.width);
+      }
+    }
+  }
+
+  /**
+   * Snapshot of current tree for inspection. Derived from the authoritative bridge model,
+   * with slot text values synced (never overwrites non-slot model text with stale defaults).
+   */
+  buildCurrentLayoutTree() {
+    const model = this._bridgeModel();
+    if (!model) {
+      const items = this.drawPlan.components.map((comp) => ({
+        template: comp.templateName,
+        key: comp.key,
+        x: comp.placement.x,
+        y: comp.placement.y,
+        slots: Object.fromEntries(comp.textValues),
+      }));
+      const expanded = expandComponentsToLayoutTree(items, this.bundle.templates, { viewport: this.viewport });
+      return { viewport: expanded.viewport, nodes: expanded.nodes };
+    }
+    const nodes = model.nodes.map((n) => {
+      const c = { ...n, style: { ...n.style } };
+      const meta = this.tree.nodeMeta.get(n.key);
+      if (meta && meta.isText && meta.slotName) {
+        const comp = this.drawPlan.handlesByKey.get(meta.compKey);
+        const curText = comp && comp.textValues.get(meta.slotName);
+        if (typeof curText === 'string') {
+          c.text = curText;
+          if (c.textBundle && c.textBundle.text !== curText) c.textBundle = undefined;
+        }
+      }
+      return c;
+    });
+    return { viewport: { ...model.viewport }, nodes };
+  }
+
+  attachTo({ bundle, runtime, drawPlan, glyphMetrics, viewport }) {
+    if (bundle) this.bundle = bundle;
+    if (runtime) this.runtime = runtime;
+    if (glyphMetrics) this.glyphMetrics = glyphMetrics;
+    if (viewport) this.viewport = viewport;
+    if (drawPlan) {
+      this.drawPlan = drawPlan;
+      drawPlan.kernelController = this;
+    }
+    this.compInstanceByKey.clear();
+    this.lastKernelResult = null;
+    return this;
+  }
+
+  mount(instancesData, mountOptions = {}) {
+    this._assertNotDisposed();
+    const vp = mountOptions.width && mountOptions.height
+      ? { width: mountOptions.width, height: mountOptions.height, dpr: mountOptions.dpr || 1 }
+      : this.viewport;
+    this.viewport = vp;
+    // If mounting on a bridge whose session already had this controller's previous tree, dispose it first.
+    if (this.bridge.hasTree(this.treeKey)) {
+      this.bridge.dispose(this.treeKey);
+    }
+    const mounted = this.drawPlan.mount(instancesData);
+    for (const item of instancesData) {
+      const key = String(item.key !== undefined ? item.key : `${item.template || item.templateName || item.name}#0`);
+      const comp = this.drawPlan.handlesByKey.get(key);
+      if (comp) {
+        this.compInstanceByKey.set(key, item);
+        for (const sd of comp.compiled.slots) {
+          if (sd.type === 'text' && !comp.textValues.has(sd.name)) comp.textValues.set(sd.name, String(sd.initialValue || ''));
+        }
+      }
+    }
+    this._expandComponentList(instancesData.map((it, i) => ({
+      ...it,
+      key: String(it.key !== undefined ? it.key : `${it.template || it.templateName || it.name}#${i}`),
+    })), vp);
+
+    const res = this.bridge.layoutFull(this.treeKey, { __mountIRComponents: true, __mountIRList: instancesData }, { viewport: vp });
+    this.lastKernelResult = res;
+    this.state.mountedOnce = true;
+    this._syncLocalMirrorFromBridge();
+    this._syncPoolFromKernel(res, { fullUpload: true });
+    return mounted;
+  }
+
+  _nodeEntryInTree(nodeKey) {
+    const model = this._bridgeModel();
+    return model && model.byKey ? model.byKey.get(nodeKey) || null : null;
+  }
+
+  _internContentId(text) {
+    let contentId = this.runtime.contentIntern.get(text);
+    if (contentId === undefined) {
+      contentId = this.runtime.nextContentId;
+      this.runtime.nextContentId += 1;
+      this.runtime.contentIntern.set(text, contentId);
+    }
+    return contentId;
+  }
+
+  _writeRuntimeSlotText(comp, slotName, text, options = {}) {
+    const rtTpl = this.runtime.registry.get(comp.templateId);
+    const rtSlot = rtTpl.slotMap.get(slotName);
+    if (!rtSlot) return false;
+    const record = this.runtime.store._requireRecord(comp.handle);
+    const prevText = record.slotText[rtSlot.index];
+    if (prevText === text && record.views.u32[rtSlot.contentFieldIndex] !== undefined) {
+      comp.textValues.set(slotName, text);
+      return false;
+    }
+    const contentId = this._internContentId(text);
+    record.views.u32[rtSlot.contentFieldIndex] = contentId;
+    record.slotText[rtSlot.index] = text;
+    comp.textValues.set(slotName, text);
+    const u32Base = rtTpl.regions.u32.base + rtSlot.contentFieldOffset;
+    record.dirty.addFieldRange(u32Base, u32Base + 4);
+    if (options.recordMetrics !== false) this.runtime.metrics.recordSlotWrite(1);
+    return true;
+  }
+
+  _capturePoolDirtySnapshot() {
+    const ranges = [];
+    const offsets = this.drawPlan.dirtyOffsets;
+    const lengths = this.drawPlan.dirtyLengths;
+    for (let i = 0; i < this.drawPlan.dirtyCount; i += 1) {
+      ranges.push({ start: offsets[i], end: offsets[i] + lengths[i] });
+    }
+    this.lastPoolDirtyByteRanges = ranges;
+    this.lastPoolFullRepack = Boolean(this.drawPlan.pool.fullRepack);
+  }
+
+  _syncPoolFromKernel(kernelResult, options = {}) {
+    if (!this.drawPlan) return null;
+    const rects = kernelResult.rects;
+    const drawItems = [];
+
+    for (const comp of this.drawPlan.components) {
+      const cm = this.tree.compMeta.get(comp.key);
+      if (!cm) continue;
+      const rootBoxEntry = rects.get(comp.key);
+      if (!rootBoxEntry) continue;
+      const compScreenX = rootBoxEntry.x;
+      const compScreenY = rootBoxEntry.y;
+      comp.placement.x = compScreenX;
+      comp.placement.y = compScreenY;
+      this.runtime.store.writeField(comp.handle, 'rect.x0', compScreenX);
+      this.runtime.store.writeField(comp.handle, 'rect.y0', compScreenY);
+      this.runtime.store.writeField(comp.handle, 'rect.x1', compScreenX + rootBoxEntry.w);
+      this.runtime.store.writeField(comp.handle, 'rect.y1', compScreenY + rootBoxEntry.h);
+
+      for (const n of comp.compiled.nodes) {
+        const nodeKey = `${comp.key}::${n.id}`;
+        const meta = this.tree.nodeMeta.get(nodeKey);
+        const b = rects.get(nodeKey);
+        if (!b) continue;
+        const localX = b.x - compScreenX;
+        const localY = b.y - compScreenY;
+        const localBox = [localX, localY, b.w, b.h];
+
+        if (n.kind === 'progress') {
+          const slotDef = n.slots.find((s) => s.type === 'progress');
+          const prog = comp.progressValues && slotDef && comp.progressValues.has(slotDef.name) ? comp.progressValues.get(slotDef.name) : n.initialProgress;
+          const trackR = rectFromXywh(localBox[0], localBox[1], localBox[2], localBox[3]);
+          const fillLocal = computeProgressBox({ ...n, box: localBox }, prog);
+          drawItems.push({ compKey: comp.key, nodeId: n.id, node: n, kindLabel: 'track', kind: 'track', localRect: trackR, rect: trackR, opacity: n.opacity, baseOpacity: n.opacity, kernelBox: localBox });
+          drawItems.push({ compKey: comp.key, nodeId: n.id, node: n, kindLabel: 'fill', kind: 'fill', localRect: fillLocal, rect: fillLocal, opacity: n.opacity, baseOpacity: n.opacity, kernelBox: localBox });
+        } else if (n.kind === 'text') {
+          const binding = n.slots.find((s) => s.type === 'text') ? comp.bindings.get(n.slots.find((s) => s.type === 'text').name) : null;
+          if (binding) binding.kernelBox = localBox.slice();
+          if (n.prototypeTextBlock) {
+            const r = rectFromXywh(localBox[0], localBox[1], localBox[2], localBox[3]);
+            drawItems.push({ compKey: comp.key, nodeId: n.id, node: n, kindLabel: 'prototypeTextBlock', localRect: r, opacity: n.opacity * 0.55, baseOpacity: n.opacity * 0.55, kernelBox: localBox });
+          } else {
+            const geo = computeTextSlotGeometry({ ...n, box: localBox }, this.glyphMetrics);
+            const modelNode = kernelResult.model && kernelResult.model.byKey ? kernelResult.model.byKey.get(nodeKey) : null;
+            let curText = meta && meta.slotName && comp.textValues.has(meta.slotName)
+              ? comp.textValues.get(meta.slotName)
+              : undefined;
+            if (curText === undefined && modelNode && modelNode.text !== undefined) curText = modelNode.text;
+            if (curText === undefined) curText = n.text;
+            const { quads } = computeTextQuadsLocal(curText || '', geo);
+            for (let q = 0; q < quads.length; q += 1) {
+              drawItems.push({
+                compKey: comp.key,
+                nodeId: n.id,
+                node: n,
+                kindLabel: 'glyph',
+                kind: 'glyph',
+                quadIndex: q,
+                glyphIndex: quads[q].active ? quads[q].glyphIndex : -1,
+                active: quads[q].active,
+                localRect: quads[q].rect.slice(),
+                rect: quads[q].rect.slice(),
+                opacity: n.opacity,
+                baseOpacity: n.opacity,
+                kernelBox: localBox,
+              });
+            }
+          }
+        } else {
+          const r = rectFromXywh(localBox[0], localBox[1], localBox[2], localBox[3]);
+          const label = n.kind === 'ring' ? 'ring' : (n.kind === 'gradient' ? 'gradient' : 'rect');
+          drawItems.push({ compKey: comp.key, nodeId: n.id, node: n, kindLabel: label, kind: n.kind, localRect: r, opacity: n.opacity, baseOpacity: n.opacity, kernelBox: localBox });
+        }
+      }
+    }
+
+    const stats = this.drawPlan.applyKernelDrawList(drawItems, options);
+    this._capturePoolDirtySnapshot();
+    return { stats, drawItemCount: drawItems.length };
+  }
+
+  _resolveComp(handleOrKey) {
+    return this.drawPlan._resolveComponent(handleOrKey);
+  }
+
+  _admissionForTextUpdate(comp, binding, value) {
+    const nodeKey = `${comp.key}::${binding.node.id}`;
+    const meta = this.tree.nodeMeta.get(nodeKey);
+    const modelNode = this._nodeEntryInTree(nodeKey);
+    const style = (modelNode && modelNode.style) || {};
+    const fixedW = binding.node.box[2];
+    const fontSize = parseFloat(style.fontSize) > 0 ? parseFloat(style.fontSize) : (binding.node.fontSize || 20);
+
+    if (!this.l1Enabled) {
+      return { allowed: false, tier: 2, reason: 'l1-disabled', fixedW, naturalWidth: NaN };
+    }
+    const rtTpl = this.runtime.registry.get(comp.templateId);
+    const rtSlot = rtTpl.slotMap.get(binding.name);
+    if (!rtSlot || rtSlot.intrinsicWidthIsolation !== true) {
+      if (meta) meta.l1Eligible = false;
+      return { allowed: false, tier: 2, reason: 'intrinsic-width-not-isolated', fixedW, naturalWidth: NaN };
+    }
+    if (!meta || meta.isolationEnabled === false) {
+      if (meta) meta.l1Eligible = false;
+      return { allowed: false, tier: 2, reason: 'intrinsic-width-not-isolated', fixedW, naturalWidth: NaN };
+    }
+
+    // LIVE style check against the authoritative bridge model (never a mount-time snapshot boolean):
+    // width must be a concrete px length (no 'auto', undefined, %, etc.) and whiteSpace must be 'nowrap'.
+    const fixedPx = parseFixedPxWidth(style.width);
+    if (fixedPx === null) {
+      meta.l1Eligible = false;
+      return { allowed: false, tier: 2, reason: 'kernel-node-width-not-fixed', fixedW, naturalWidth: NaN };
+    }
+    if (String(style.whiteSpace || '').toLowerCase() !== 'nowrap') {
+      meta.l1Eligible = false;
+      return { allowed: false, tier: 2, reason: 'kernel-node-white-space-not-nowrap', fixedW, naturalWidth: NaN };
+    }
+    meta.l1Eligible = true;
+
+    const lineHeightPx = parseFloat(style.height) > 0 ? parseFloat(style.height) : binding.node.box[3];
+    if (this.textProvider && typeof this.textProvider.measureForSlot === 'function') {
+      const m = this.textProvider.measureForSlot(value, {
+        fontSize,
+        lineHeight: lineHeightPx,
+        fixedWidth: fixedPx,
+        intrinsicWidthIsolation: true,
+        whiteSpace: 'nowrap',
+        textAlign: style.textAlign || binding.node.align || 'left',
+      });
+      const layoutSafe = m.tier === 1 && m.lineCount <= 1;
+      return {
+        allowed: layoutSafe,
+        tier: layoutSafe ? 1 : 2,
+        reason: layoutSafe ? 'ok' : (m.lineCount > 1 ? 'text-wraps-lines' : m.reason),
+        naturalWidth: m.naturalWidth,
+        penWidth: m.penWidth,
+        advances: m.advances,
+        fontMetrics: m.fontMetrics,
+        textMetrics: m.textMetrics,
+        fixedW: fixedPx,
+        measured: m,
+      };
+    }
+
+    let sum = 0;
+    for (const ch of value) sum += this.textProvider ? this.textProvider.advanceFor(ch.codePointAt(0)) : (glyphSlotIndex(ch.charCodeAt(0)) >= 0 ? fontSize * 0.6 : fontSize);
+    return { allowed: true, tier: 1, reason: 'ok', naturalWidth: sum, fixedW: fixedPx };
+  }
+
+  _updateL1VisualOnly(comp, binding, value, admission) {
+    const handle = comp.handle;
+    const rtSlot = this.runtime.registry.get(comp.templateId).slotMap.get(binding.name);
+    const record = this.runtime.store._requireRecord(handle);
+    const views = record.views;
+
+    const contentId = this._internContentId(value);
+    const prevText = record.slotText[rtSlot.index];
+    const isSame = prevText === value;
+    views.u32[rtSlot.contentFieldIndex] = contentId;
+    if (admission.naturalWidth !== undefined && Number.isFinite(admission.naturalWidth)) {
+      binding.lastInkAdvanceWidth = Math.fround(admission.naturalWidth);
+    }
+    record.slotText[rtSlot.index] = value;
+    comp.textValues.set(binding.name, value);
+
+    if (!isSame) {
+      const rtTpl = this.runtime.registry.get(comp.templateId);
+      const f32Base = rtTpl.regions.f32.base + rtSlot.fieldOffset;
+      const u32Base = rtTpl.regions.u32.base + rtSlot.contentFieldOffset;
+      record.dirty.addFieldRange(f32Base, f32Base + 4);
+      record.dirty.addFieldRange(u32Base, u32Base + 4);
+      this.runtime.metrics.recordSlotWrite(2);
+    }
+    this.runtime.tierController.recordTier(handle, 1, 0);
+
+    binding.kernelBox = binding.kernelBox || binding.node.box.slice();
+    binding.geometry = computeTextSlotGeometry({ ...binding.node, box: binding.kernelBox }, this.glyphMetrics);
+    const beforeDirtyCount = this.drawPlan.dirtyCount;
+    const glyphChanged = binding.prototypeTextBlock ? false : this.drawPlan._writeTextBinding(handle, comp, binding, value, true);
+    if (binding.prototypeTextBlock) this.drawPlan.stats.prototypeTextBlockUpdates += 1;
+    void glyphChanged;
+    this._capturePoolDirtySnapshotFrom(beforeDirtyCount);
+
+    return {
+      tier: 1,
+      reason: isSame ? 'same-value' : 'ok',
+      reasonCode: 0,
+      changed: !isSame,
+      runtimeChanged: !isSame,
+      kernelRoute: 'L1-local-only',
+      kernelCalled: false,
+      width: views.f32[rtSlot.fieldIndex],
+      naturalWidth: admission.naturalWidth !== undefined ? Math.fround(admission.naturalWidth) : null,
+      contentId,
+      writes: isSame ? 0 : 2,
+      kernelSteps: 0,
+      measureTextCalls: 0,
+      pinnedL3: this.runtime.tierController.isPinned(handle),
+    };
+  }
+
+  _capturePoolDirtySnapshotFrom(fromIndex) {
+    const ranges = [];
+    const offsets = this.drawPlan.dirtyOffsets;
+    const lengths = this.drawPlan.dirtyLengths;
+    for (let i = Math.max(0, fromIndex || 0); i < this.drawPlan.dirtyCount; i += 1) {
+      ranges.push({ start: offsets[i], end: offsets[i] + lengths[i] });
+    }
+    this.lastPoolDirtyByteRanges = ranges;
+    this.lastPoolFullRepack = Boolean(this.drawPlan.pool.fullRepack);
+  }
+
+  updateSlot(handleOrKey, slotName, value, options = {}) {
+    this._assertNotDisposed();
+    const comp = this._resolveComp(handleOrKey);
+    const binding = comp.bindings.get(slotName);
+    if (!binding) throw new Error(`updateSlot: unknown slot '${slotName}' on component '${comp.key}'`);
+
+    if (binding.type !== 'text') {
+      const r = this.drawPlan.updateSlot(comp.handle, slotName, value, { ...options, __directSlotWrite: true });
+      if (binding.type === 'progress' && r.tier === 1) comp.progressValues.set(slotName, value);
+      this._capturePoolDirtySnapshotFrom(0);
+      return { ...r, kernelCalled: false, kernelRoute: 'L1-non-text-slot' };
+    }
+
+    if (typeof value !== 'string') throw new TypeError(`updateSlot: text slot '${slotName}' expects string, got ${typeof value}`);
+    if (this.runtime.tierController.isPinned(comp.handle)) {
+      this.runtime.tierController.recordBlocked(comp.handle);
+      return { tier: 3, reason: 'circuit-open', reasonCode: 10, changed: false, kernelCalled: false, kernelSteps: 0, pinnedL3: true };
+    }
+
+    const admission = this._admissionForTextUpdate(comp, binding, value);
+    if (admission.allowed) {
+      this.state.l1AcceptedCount += 1;
+      this.state.l1SkippedKernelCount += 1;
+      this.state.lastL1Reason = admission.reason;
+      return this._updateL1VisualOnly(comp, binding, value, admission);
+    }
+
+    // L2 path: real kernel updateDelta for this text node's text on its current (non-fixed) model style.
+    this.state.l2TriggeredCount += 1;
+    this.state.lastL2Reason = admission.reason;
+    const nodeKey = `${comp.key}::${binding.node.id}`;
+
+    const countersBefore = this.bridge.snapshotCounters();
+    const kRes = this.bridge.layoutDelta(this.treeKey, { nodes: [{ key: nodeKey, text: value }] });
+    const countersDelta = this.bridge.counterDelta(countersBefore);
+    this.lastKernelResult = kRes;
+
+    this._writeRuntimeSlotText(comp, slotName, value, { recordMetrics: false });
+    this.runtime.tierController.recordTier(comp.handle, 2, 1);
+    this._syncLocalMirrorFromBridge();
+    if (kRes) this._syncPoolFromKernel(kRes);
+
+    return {
+      tier: 2,
+      reason: admission.reason,
+      reasonCode: 1,
+      changed: true,
+      kernelRoute: 'L2-kernel-updateDelta',
+      kernelCalled: Boolean(kRes),
+      kernelUpdateDeltaDelta: countersDelta.updateDeltaCalls,
+      kernelAuditStepDelta: countersDelta.auditStepCalls,
+      kernelResultKind: kRes ? kRes.kind : null,
+      kernelResyncRecovered: kRes ? kRes.resyncRecovered : false,
+      kernelSteps: countersDelta.auditStepCalls,
+      measureTextCalls: 0,
+      contentId: this._internContentId(value),
+      pinnedL3: this.runtime.tierController.isPinned(comp.handle),
+      dirtyByteRanges: this.lastPoolDirtyByteRanges.map((r) => ({ ...r })),
+    };
+  }
+
+  /**
+   * Collects `{ key, text }` entries for runtime slots whose latest text differs from bridge model
+   * (pending L1 writes not yet sent to the kernel), skipping explicitly text-patched and removed keys.
+   */
+  _collectPendingL1NodeEntries(explicitTextKeys, removedKeysSet) {
+    const out = [];
+    const modelBefore = this._bridgeModel();
+    if (!modelBefore) return out;
+    for (const [nodeKey, meta] of this.tree.nodeMeta) {
+      if (!meta.slotName || !meta.isText) continue;
+      if ((explicitTextKeys && explicitTextKeys.has(nodeKey)) || (removedKeysSet && removedKeysSet.has(nodeKey))) continue;
+      const comp = this.drawPlan.handlesByKey.get(meta.compKey);
+      if (!comp || !comp.textValues.has(meta.slotName)) continue;
+      const curText = String(comp.textValues.get(meta.slotName));
+      const modelNode = modelBefore.byKey.get(nodeKey);
+      if (!modelNode) continue;
+      const modelText = modelNode.text !== undefined && modelNode.text !== null
+        ? String(modelNode.text)
+        : (modelNode.textBundle && modelNode.textBundle.text !== undefined ? String(modelNode.textBundle.text) : '');
+      if (curText === modelText) continue;
+      out.push({ key: nodeKey, text: curText });
+    }
+    return out;
+  }
+
+  /**
+   * Structural / style / text patch on the mounted tree. Every branch routes through the real
+   * kernel bridge (`layoutDelta` / `updateDelta`) and keeps bridge model, runtime slot text,
+   * drawPlan glyph pool and Clean Full oracle in one authoritative state.
+   */
+  applyLayoutPatch(patch, options = {}) {
+    this._assertNotDisposed();
+    if (!this.lastKernelResult) throw new Error('applyLayoutPatch called before mount');
+
+    // High-level component additions: patch bridge model with ONLY the new subtrees
+    // (existing nodes and their styles/text overrides are untouched), and extend metadata maps.
+    if (patch && Array.isArray(patch.addComponents) && patch.addComponents.length > 0) {
+      const expandedNew = expandComponentsToLayoutTree(patch.addComponents, this.bundle.templates, {
+        viewport: this.viewport,
+        layoutOverrides: this.options.layoutOverrides,
+        l1ByDefault: this.options.l1ByDefault !== false,
+      });
+      const newNodes = [];
+      for (const n of expandedNew.nodes) {
+        if (n.key === expandedNew.rootKey) continue;
+        if (n.key === '__mountir_root__') continue;
+        if (n.key === this.tree.rootKey) continue;
+        if (n.parentKey === expandedNew.rootKey) newNodes.push({ ...n, parentKey: this.tree.rootKey });
+        else newNodes.push(n);
+      }
+      for (const pending of this._collectPendingL1NodeEntries(null, null)) newNodes.push(pending);
+
+      const countersBefore = this.bridge.snapshotCounters();
+      const res = this.bridge.layoutDelta(this.treeKey, { nodes: newNodes });
+      const countersDelta = this.bridge.counterDelta(countersBefore);
+
+      // Merge metadata for added components only (never overwrite existing components' nodeMeta).
+      for (const [ck, cm] of expandedNew.compMeta) {
+        this.tree.compMeta.set(ck, cm);
+      }
+      for (const [nk, meta] of expandedNew.nodeMeta) {
+        this.tree.nodeMeta.set(nk, meta);
+      }
+
+      for (const item of patch.addComponents) {
+        const key = String(item.key);
+        const mounted = this.drawPlan.mount([item]);
+        const comp = mounted[0].component;
+        comp.index = this.drawPlan.components.length - 1;
+        for (const sd of comp.compiled.slots) {
+          if (sd.type === 'text') {
+            const v = comp.textValues.has(sd.name) ? comp.textValues.get(sd.name) : String(sd.initialValue || '');
+            comp.textValues.set(sd.name, v);
+            this._writeRuntimeSlotText(comp, sd.name, v, { recordMetrics: false });
+          }
+        }
+        this.compInstanceByKey.set(key, item);
+      }
+
+      this.lastKernelResult = res;
+      this._syncLocalMirrorFromBridge();
+      this._syncPoolFromKernel(res);
+      this.state.structureDeltaCount += 1;
+      return {
+        ok: res.ok,
+        tier: 2,
+        structural: true,
+        kernelCalled: true,
+        kernelUpdateDeltaDelta: countersDelta.updateDeltaCalls,
+        kernelMountTreeDelta: countersDelta.mountTreeCalls,
+        kernelAuditStepDelta: countersDelta.auditStepCalls,
+        kernelKind: res.kind,
+        result: res,
+        dirtyByteRanges: this.lastPoolDirtyByteRanges.map((r) => ({ ...r })),
+      };
+    }
+
+    if (patch && Array.isArray(patch.removeComponents) && patch.removeComponents.length > 0) {
+      const keysToRemove = patch.removeComponents.map(String);
+      const removeSet = new Set(keysToRemove);
+      const model = this._bridgeModel();
+      const removeNodeKeys = [];
+      for (const n of model.nodes) {
+        if (removeSet.has(n.key)) { removeNodeKeys.push(n.key); continue; }
+        let pk = n.parentKey;
+        while (pk !== null && pk !== undefined) {
+          if (removeSet.has(pk)) { removeNodeKeys.push(n.key); break; }
+          const pn = model.byKey.get(pk);
+          pk = pn ? pn.parentKey : null;
+        }
+      }
+
+      const removedSubtreeSet = new Set(removeNodeKeys);
+      const kernelRemovePatch = { remove: removeNodeKeys };
+      const pendingForKeep = this._collectPendingL1NodeEntries(null, removedSubtreeSet);
+      if (pendingForKeep.length > 0) kernelRemovePatch.nodes = pendingForKeep;
+
+      const countersBefore = this.bridge.snapshotCounters();
+      const res = this.bridge.layoutDelta(this.treeKey, kernelRemovePatch);
+      const countersDelta = this.bridge.counterDelta(countersBefore);
+
+      for (const comp of this.drawPlan.components.filter((c) => removeSet.has(c.key))) {
+        try { this.runtime.unmountInstance(comp.handle); } catch { /* already unmounted */ }
+        this.drawPlan.handlesByKey.delete(comp.key);
+        this.drawPlan.handlesBySlotId.delete(comp.handle.slotId);
+        this.compInstanceByKey.delete(comp.key);
+      }
+      this.drawPlan.components = this.drawPlan.components.filter((c) => !removeSet.has(c.key));
+      this.drawPlan.components.forEach((c, i) => { c.index = i; });
+      for (const k of keysToRemove) {
+        this.tree.compMeta.delete(k);
+      }
+      for (const nk of Array.from(this.tree.nodeMeta.keys())) {
+        const meta = this.tree.nodeMeta.get(nk);
+        if (removeSet.has(nk) || (meta && removeSet.has(meta.compKey))) this.tree.nodeMeta.delete(nk);
+      }
+
+      this.lastKernelResult = res;
+      this._syncLocalMirrorFromBridge();
+      this._syncPoolFromKernel(res);
+      this.state.structureDeltaCount += 1;
+      return {
+        ok: res.ok,
+        tier: 2,
+        structural: true,
+        kernelCalled: true,
+        kernelUpdateDeltaDelta: countersDelta.updateDeltaCalls,
+        kernelMountTreeDelta: countersDelta.mountTreeCalls,
+        kernelAuditStepDelta: countersDelta.auditStepCalls,
+        kernelKind: res.kind,
+        result: res,
+        dirtyByteRanges: this.lastPoolDirtyByteRanges.map((r) => ({ ...r })),
+      };
+    }
+
+    // Unified node/style/text patch -> one bridge.layoutDelta call on the authoritative model.
+    const nodesList = [];
+    const opsList = [];
+    const removeList = [];
+    let viewportPatch = null;
+    const explicitTextKeys = new Set();
+
+    const collectExplicitNodeText = (n) => {
+      if (!n || typeof n !== 'object' || n.key === undefined || n.key === null) return;
+      if (n.text !== undefined || n.textBundle !== undefined || n.bundle !== undefined) {
+        explicitTextKeys.add(n.key);
+      }
+    };
+    const collectExplicitOpText = (op) => {
+      if (!op || typeof op !== 'object') return;
+      const name = String(op.op || op.type || '').toLowerCase().replace(/_/g, '');
+      if (name === 'settext' || name === 'settextbundle') {
+        const key = op.key !== undefined ? op.key : (op.id !== undefined ? op.id : op.nodeId);
+        if (key !== undefined && key !== null) explicitTextKeys.add(key);
+      }
+    };
+
+    if (Array.isArray(patch)) {
+      for (const n of patch) { nodesList.push(n); collectExplicitNodeText(n); }
+    } else if (patch && typeof patch === 'object') {
+      if (Array.isArray(patch.nodes)) {
+        for (const n of patch.nodes) { nodesList.push(n); collectExplicitNodeText(n); }
+      }
+      if (Array.isArray(patch.ops)) {
+        for (const op of patch.ops) { opsList.push(op); collectExplicitOpText(op); }
+      }
+      if (Array.isArray(patch.remove)) removeList.push(...patch.remove);
+      if (Array.isArray(patch.removeKeys)) removeList.push(...patch.removeKeys);
+      if (patch.viewport) viewportPatch = patch.viewport;
+
+      if (Array.isArray(patch.setNodeStyles)) {
+        for (const s of patch.setNodeStyles) {
+          const key = s.nodeKey || (s.componentKey !== undefined && s.nodeId ? `${s.componentKey}::${s.nodeId}` : s.componentKey);
+          nodesList.push({ key, style: s.style || {} });
+        }
+      }
+      if (Array.isArray(patch.setTextByNodeKey)) {
+        for (const t of patch.setTextByNodeKey) {
+          const key = t.nodeKey || (t.componentKey !== undefined ? `${t.componentKey}::${t.nodeId}` : t.key);
+          explicitTextKeys.add(key);
+          nodesList.push({ key, text: String(t.text) });
+        }
+      }
+    }
+
+    // Merge pending-L1 runtime slot text (newer than bridge model text and NOT explicitly overridden
+    // by this patch) into kernelPatch.nodes so it rides inside the SINGLE updateDelta this call already
+    // performs — together with any style changes / ops:SetStyle applied after patch.nodes.
+    // This keeps model, comp.textValues, record.slotText, contentId and pool glyph AUX0 identical
+    // and never adds extra updateDelta / audit_step calls.
+    const removingSet = new Set(removeList.map((r) => (r && typeof r === 'object' ? (r.key !== undefined ? r.key : r.id) : r)));
+    for (const pending of this._collectPendingL1NodeEntries(explicitTextKeys, removingSet)) {
+      const existingIdx = nodesList.findIndex((n) => n && typeof n === 'object' && n.key === pending.key);
+      if (existingIdx >= 0) {
+        const merged = { ...nodesList[existingIdx], text: pending.text };
+        delete merged.textBundle;
+        delete merged.bundle;
+        nodesList[existingIdx] = merged;
+      } else {
+        nodesList.push(pending);
+      }
+    }
+
+    const kernelPatch = {};
+    if (nodesList.length > 0) kernelPatch.nodes = nodesList;
+    if (opsList.length > 0) kernelPatch.ops = opsList;
+    if (removeList.length > 0) kernelPatch.remove = removeList;
+    if (viewportPatch) Object.assign(kernelPatch, viewportPatch, { viewport: viewportPatch });
+    if (patch && typeof patch === 'object' && patch.forceFull === true) kernelPatch.forceFull = true;
+
+    const countersBefore = this.bridge.snapshotCounters();
+    const res = this.bridge.layoutDelta(this.treeKey, kernelPatch, options);
+    const countersDelta = this.bridge.counterDelta(countersBefore);
+    this.lastKernelResult = res;
+
+    // Write back from model ONLY for slots whose text THIS patch explicitly changed,
+    // and only when different from the already-current runtime text (no spurious contentId / dirty writes).
+    // Never overwrite untouched L1 slots from model text.
+    if (res.ok) {
+      for (const nodeKey of explicitTextKeys) {
+        const meta = this.tree.nodeMeta.get(nodeKey);
+        if (!meta || !meta.slotName || !meta.isText) continue;
+        const comp = this.drawPlan.handlesByKey.get(meta.compKey);
+        if (!comp) continue;
+        const modelNode = res.model.byKey.get(nodeKey);
+        if (!modelNode) continue;
+        let nextText;
+        if (modelNode.text !== undefined && modelNode.text !== null) nextText = String(modelNode.text);
+        else if (modelNode.textBundle && modelNode.textBundle.text !== undefined) nextText = String(modelNode.textBundle.text);
+        if (typeof nextText === 'string' && comp.textValues.get(meta.slotName) !== nextText) {
+          this._writeRuntimeSlotText(comp, meta.slotName, nextText, { recordMetrics: false });
+        }
+      }
+    }
+
+    this._syncLocalMirrorFromBridge();
+    if (options.syncPool !== false) this._syncPoolFromKernel(res);
+    this.state.l2TriggeredCount += 1;
+    let structuralKind = 'l2';
+    if (res.kind !== 'delta' || countersDelta.updateDeltaCalls === 0) structuralKind = 'full-fallback';
+    return {
+      ok: res.ok,
+      tier: 2,
+      structural: true,
+      kernelCalled: true,
+      kernelUpdateDeltaDelta: countersDelta.updateDeltaCalls,
+      kernelMountTreeDelta: countersDelta.mountTreeCalls,
+      kernelAuditStepDelta: countersDelta.auditStepCalls,
+      kernelKind: res.kind,
+      kernelResyncRecovered: res.resyncRecovered,
+      pathKind: structuralKind,
+      result: res,
+      dirtyByteRanges: this.lastPoolDirtyByteRanges.map((r) => ({ ...r })),
+      fullRepack: this.lastPoolFullRepack,
+    };
+  }
+
+  translateComponent(handleOrKey, absoluteOffsetX, absoluteOffsetY, guard) {
+    return this.drawPlan.translateComponent(handleOrKey, absoluteOffsetX, absoluteOffsetY, guard);
+  }
+
+  setComponentOrigin(handleOrKey, originX, originY) {
+    const comp = this._resolveComp(handleOrKey);
+    const dx = originX - (comp.placement.x || 0);
+    const dy = originY - (comp.placement.y || 0);
+    if (dx === 0 && dy === 0) return { ok: true, kernelCalled: false };
+    return this.applyLayoutPatch({ setNodeStyles: [{ componentKey: comp.key, nodeId: null, style: { left: `${originX}px`, top: `${originY}px` } }] });
+  }
+
+  setL1Enabled(enabled) {
+    this.l1Enabled = Boolean(enabled);
+    this._syncLocalMirrorFromBridge();
+  }
+
+  getKernelCounters() {
+    return this.bridge.snapshotCounters();
+  }
+
+  kernelCounterDelta(before) {
+    return this.bridge.counterDelta(before);
+  }
+
+  getKernelBoxes() {
+    return this.drawPlan.getLogicalBoxes();
+  }
+
+  /**
+   * Clean Full oracle is the bridge's CURRENT authoritative incremental model
+   * (`bridge.getTreeModel(treeKey)` — the exact input the incremental kernel is solving).
+   * L1 slot text (which never alters fixed-width box rects) is overlaid onto the model copy
+   * for text parity, then `mountTree` is run fresh on a separate session treeKey and disposed.
+   */
+  computeKernelBoxReport() {
+    const actual = this.drawPlan.getLogicalBoxes();
+    const model = this._bridgeModel();
+    if (!model) {
+      return { ok: false, kernelVsCleanFull: { ok: false, maxAbsDiffPx: Infinity }, drawPlanVsKernel: { ok: false, maxAbsDiffPx: Infinity } };
+    }
+    // Model copy from getTreeModel is a fresh clone; safe to overlay current L1 text values for text parity.
+    for (const [nodeKey, meta] of this.tree.nodeMeta) {
+      if (!meta.isText || !meta.slotName) continue;
+      const mn = model.byKey.get(nodeKey);
+      if (!mn) continue;
+      const comp = this.drawPlan.handlesByKey.get(meta.compKey);
+      if (!comp) continue;
+      const curText = comp.textValues.get(meta.slotName);
+      if (typeof curText === 'string' && mn.text !== curText) {
+        mn.text = curText;
+        mn.textBundle = undefined;
+      }
+    }
+    const clean = this.bridge.cleanFull(this.treeKey, model, { viewport: model.viewport });
+    const currentRects = this.lastKernelResult ? this.lastKernelResult.rects : new Map();
+    let maxErr = 0;
+    let compared = 0;
+    let missingInClean = 0;
+    let extraInClean = 0;
+    for (const [k, v] of currentRects) {
+      const c = clean.rects.get(k);
+      if (!c) { missingInClean += 1; maxErr = Infinity; continue; }
+      compared += 1;
+      for (let i = 0; i < 4; i += 1) maxErr = Math.max(maxErr, Math.abs(v.rect[i] - c.rect[i]));
+    }
+    for (const k of clean.rects.keys()) if (!currentRects.has(k)) extraInClean += 1;
+    const missing = missingInClean + extraInClean;
+
+    let drawPlanKernelMaxErr = 0;
+    let comparedDrawItems = 0;
+    const actualByPoolSlot = new Map();
+    for (const b of actual) {
+      const comp = this.drawPlan.components[b.componentIndex];
+      if (comp) actualByPoolSlot.set(`${comp.key}#${b.poolSlot}`, b);
+    }
+    for (const comp of this.drawPlan.components) {
+      const rootB = currentRects.get(comp.key);
+      if (!rootB) continue;
+      const tx = comp.placement.x + comp.placement.offsetX;
+      const ty = comp.placement.y + comp.placement.offsetY;
+      const kernelNodesById = new Map();
+      for (const n of comp.compiled.nodes) {
+        const b = currentRects.get(`${comp.key}::${n.id}`);
+        if (b) kernelNodesById.set(n.id, [b.x - rootB.x + tx, b.y - rootB.y + ty, b.w, b.h]);
+      }
+      for (const s of comp.poolSlots) {
+        const part = findPartByPoolSlot(comp, s);
+        if (!part || part.kindLabel === 'glyph') continue;
+        const kb = kernelNodesById.get(part.node.id);
+        if (!kb) continue;
+        const logical = actualByPoolSlot.get(`${comp.key}#${s}`);
+        if (!logical) continue;
+        let targetRect = kb;
+        if (part.kindLabel === 'fill' && part.node.kind === 'progress') {
+          const slotDef = part.node.slots.find((sl) => sl.type === 'progress');
+          const p = slotDef && comp.progressValues && comp.progressValues.has(slotDef.name) ? comp.progressValues.get(slotDef.name) : part.node.initialProgress;
+          targetRect = [kb[0], kb[1], kb[2] * Math.fround(p), kb[3]];
+        }
+        comparedDrawItems += 1;
+        drawPlanKernelMaxErr = Math.max(
+          drawPlanKernelMaxErr,
+          Math.abs(logical.rect[0] - targetRect[0]),
+          Math.abs(logical.rect[1] - targetRect[1]),
+          Math.abs((logical.rect[2] - logical.rect[0]) - targetRect[2]),
+          Math.abs((logical.rect[3] - logical.rect[1]) - targetRect[3]),
+        );
+      }
+    }
+    const okClean = missing === 0 && maxErr <= 0.05;
+    const okDraw = drawPlanKernelMaxErr <= 0.05;
+    return {
+      ok: okClean && okDraw,
+      kernelVsCleanFull: { ok: okClean, maxAbsDiffPx: maxErr, comparedBoxes: compared, missingBoxes: missing },
+      drawPlanVsKernel: { ok: okDraw, maxAbsDiffPx: drawPlanKernelMaxErr, comparedVectorBoxes: comparedDrawItems },
+    };
+  }
+
+  analyzeLogicalVsKernelBoxes(instancesData, tolerancePx = 0.01) {
+    const expected = [];
+    for (const comp of this.drawPlan.components) {
+      const logicalValues = {};
+      for (const sd of comp.compiled.slots) {
+        if (comp.textValues.has(sd.name)) logicalValues[sd.name] = comp.textValues.get(sd.name);
+        else if (sd.type === 'progress' && comp.progressValues && comp.progressValues.has(sd.name)) logicalValues[sd.name] = comp.progressValues.get(sd.name);
+        else if (sd.initialValue !== undefined) logicalValues[sd.name] = sd.initialValue;
+      }
+      expected.push(...computeExpectedVecBoxes(comp.compiled, {
+        key: comp.key,
+        x: comp.placement.x,
+        y: comp.placement.y,
+        offsetX: comp.placement.offsetX || 0,
+        offsetY: comp.placement.offsetY || 0,
+      }, logicalValues, this.glyphMetrics));
+    }
+    const logicalCmp = compareLogicalBoxes(this.drawPlan.getLogicalBoxes(), expected, tolerancePx);
+    const kernelNodes = [];
+    for (const [k, v] of this.lastKernelResult ? this.lastKernelResult.rects : []) {
+      kernelNodes.push({ key: k, rect: v.rect.slice(), contentRect: v.contentRect.slice(), lineCount: v.lineCount });
+    }
+    return {
+      logicalVsExpected: { ok: logicalCmp.ok, maxAbsDiffPx: logicalCmp.maxAbsDiffPx, mismatchCount: logicalCmp.mismatchCount },
+      kernelNodeCount: kernelNodes.length,
+      kernelNodes,
+    };
+  }
+
+  dispose() {
+    if (this._disposed) return;
+    this._disposed = true;
+    if (this.bridge && !this.bridge._disposed) this.bridge.disposeAll();
+    if (this.drawPlan && this.drawPlan.kernelController === this) this.drawPlan.kernelController = null;
+    this.compInstanceByKey.clear();
+  }
+
+  _assertNotDisposed() {
+    if (this._disposed || (this.bridge && this.bridge._disposed)) throw new Error('OwnRustKernelMountController is disposed');
+  }
+}
+
+function findPartByPoolSlot(comp, poolSlot) {
+  for (const parts of comp.nodeParts.values()) {
+    for (const p of parts) if (p.poolSlot === poolSlot) return p;
+  }
+  return null;
+}
+
+export { compareLogicalBoxes };

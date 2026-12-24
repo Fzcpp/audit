@@ -15,6 +15,7 @@ import { MountDrawPlan } from './draw-plan.mjs';
 import { createMountRenderer } from './renderer.mjs';
 import { buildGlyphAtlas, createFallbackGlyphMetrics } from './text-atlas.mjs';
 import { computeExpectedVecBoxes, compareLogicalBoxes } from './expected-boxes.mjs';
+import { OwnRustKernelMountController } from './own-kernel-session.mjs';
 import {
   PROTOTYPE_VIEWPORT,
   DECK_VIEWPORT,
@@ -80,21 +81,48 @@ function resolvePresetInput(input) {
   return input;
 }
 
+function createHeadlessFrameStub(width, height) {
+  let planRef = null;
+  const stub = {
+    cssWidth: width,
+    cssHeight: height,
+    gpuInfo: { renderer: 'headless-no-webgl2', vendor: 'node-or-non-dom' },
+    contextAttributes: null,
+    headless: true,
+    state: { lastFrame: null, firstFrame: null, frameHistory: [], segmentFboRebuilds: 0, segmentTextureRebuilds: 0 },
+    setPlan(plan) { planRef = plan; },
+    setViewportAndUniforms(w, h) { stub.cssWidth = w; stub.cssHeight = h; },
+    updateParamRows() {},
+    renderFrame(reason = 'frame') {
+      const drawn = planRef ? planRef.pool.slotCount : 0;
+      const f = { reason, frameMs: 0, drawMs: 0, uploadMs: 0, gpuMs: null, drawCallsTotal: drawn > 0 ? 1 : 0, instancesDrawn: drawn, bufferSubDataCalls: 0, bufferSubDataBytes: 0, headless: true };
+      stub.state.lastFrame = f;
+      stub.state.frameHistory.push(f);
+      return f;
+    },
+    dispose() {},
+  };
+  return stub;
+}
+
 export function createMountIRPageApi(options = {}) {
   installMeasureTextCounter();
+  const kernelMode = options.kernelMode || 'prototype';
+  const isOwnRust = kernelMode === 'own-rust';
+  const hasDom = typeof document !== 'undefined' && typeof window !== 'undefined';
   const cssWidth = options.width || PROTOTYPE_VIEWPORT.width;
   const cssHeight = options.height || PROTOTYPE_VIEWPORT.height;
 
-  let currentCanvas = options.canvas || document.getElementById('gl');
-  if (!currentCanvas) {
+  let currentCanvas = options.canvas || (hasDom ? document.getElementById('gl') : null);
+  if (!currentCanvas && hasDom) {
     currentCanvas = document.createElement('canvas');
     currentCanvas.id = 'gl';
     document.body.appendChild(currentCanvas);
   }
 
-  const atlasBuilt = buildGlyphAtlas();
-  const glyphMetrics = atlasBuilt.metrics;
-  const measureTextProbe = window.__mountIRMeasureTextProbe;
+  const atlasBuilt = hasDom ? buildGlyphAtlas() : { canvas: null, metrics: options.glyphMetrics || createFallbackGlyphMetrics() };
+  const glyphMetrics = options.glyphMetrics || atlasBuilt.metrics;
+  const measureTextProbe = hasDom ? window.__mountIRMeasureTextProbe : null;
 
   // Kernel/wasm interception for proof that L1 path never touches WebAssembly.
   const kernelTracker = {
@@ -104,7 +132,7 @@ export function createMountIRPageApi(options = {}) {
     kernelStepCalls: 0,
     wasmExportsSeen: 0,
   };
-  if (!window.__mountIRKernelProbe) {
+  if (hasDom && !window.__mountIRKernelProbe) {
     if (typeof WebAssembly !== 'undefined') {
       const origInstantiate = WebAssembly.instantiate;
       const origStreaming = WebAssembly.instantiateStreaming;
@@ -149,7 +177,7 @@ export function createMountIRPageApi(options = {}) {
       window.__mountIRKernelProbe = kernelTracker;
     }
   }
-  const activeKernelProbe = window.__mountIRKernelProbe || kernelTracker;
+  const activeKernelProbe = (hasDom && window.__mountIRKernelProbe) || kernelTracker;
 
   const apiState = {
     canvas: currentCanvas,
@@ -166,25 +194,49 @@ export function createMountIRPageApi(options = {}) {
     rafLoopRunning: false,
     rafFrames: [],
     continuousRafActive: false,
-    prototypeBuildMeasureTextCalls: glyphMetrics.measureTextCallsAtBuild,
-    pageOriginNote: 'mountIR prototype only — no typora boot, no kernel wasm instantiated by mountIR',
+    prototypeBuildMeasureTextCalls: glyphMetrics.measureTextCallsAtBuild || 0,
+    pageOriginNote: isOwnRust
+      ? 'mountIR own-rust kernel mode — layout boxes solved by own audit_layout_kernel.wasm via createAuditKernelSession'
+      : 'mountIR prototype only — no typora boot, no kernel wasm instantiated by mountIR',
+    kernelMode,
+    ownKernelController: null,
   };
 
   function syncCssViewport(width, height, dpr) {
-    const targetDpr = dpr || window.devicePixelRatio || 1;
-    currentCanvas.style.width = `${width}px`;
-    currentCanvas.style.height = `${height}px`;
-    currentCanvas.width = Math.round(width * targetDpr);
-    currentCanvas.height = Math.round(height * targetDpr);
-    return { cssWidth: width, cssHeight: height, dpr: targetDpr, backingWidth: currentCanvas.width, backingHeight: currentCanvas.height };
+    const targetDpr = dpr || (typeof window !== 'undefined' ? window.devicePixelRatio : 1) || 1;
+    if (currentCanvas && currentCanvas.style) {
+      currentCanvas.style.width = `${width}px`;
+      currentCanvas.style.height = `${height}px`;
+      currentCanvas.width = Math.round(width * targetDpr);
+      currentCanvas.height = Math.round(height * targetDpr);
+    }
+    return { cssWidth: width, cssHeight: height, dpr: targetDpr, backingWidth: currentCanvas ? currentCanvas.width : Math.round(width * targetDpr), backingHeight: currentCanvas ? currentCanvas.height : Math.round(height * targetDpr) };
   }
 
   let sharedGpuRenderer = null;
   let sharedGpuInitMs = 0;
   const drawPlanHost = { drawPlan: null };
 
+  function canUseWebGLRenderer() {
+    if (options.headless === true) return false;
+    if (!currentCanvas || typeof currentCanvas.getContext !== 'function') return false;
+    if (!hasDom && options.allowNonDomCanvas !== true) return false;
+    return true;
+  }
+
   function ensureGpuPipeline(width, height, dpr) {
-    if (!sharedGpuRenderer) {
+    if (!canUseWebGLRenderer()) {
+      if (!sharedGpuRenderer || !sharedGpuRenderer.headless) {
+        sharedGpuRenderer = createHeadlessFrameStub(width, height);
+        apiState.sharedGpuRenderer = sharedGpuRenderer;
+        apiState.renderer = sharedGpuRenderer;
+      } else {
+        sharedGpuRenderer.setViewportAndUniforms(width, height);
+      }
+      if (drawPlanHost.drawPlan) sharedGpuRenderer.setPlan(drawPlanHost.drawPlan);
+      return sharedGpuRenderer;
+    }
+    if (!sharedGpuRenderer || sharedGpuRenderer.headless) {
       const initStart = performance.now();
       drawPlanHost.drawPlan = new MountDrawPlan({
         bundle: normalizeBundle(createFullSceneBundle()),
@@ -252,16 +304,27 @@ export function createMountIRPageApi(options = {}) {
       runtime,
       glyphMetrics,
       capacity: mountOptions.capacity || 16384,
+      kernelController: null,
     });
 
+    let ownController = null;
+    if (isOwnRust) {
+      ownController = mountOptions.ownKernelController || apiState.ownKernelController || null;
+      if (!ownController) {
+        throw new Error("kernelMode 'own-rust': own kernel session is not ready yet; pass kernelSession/kernelExports (sync) or await harness.ready / call await harness.mountIRAsync(...)");
+      }
+      ownController.attachTo({ bundle, runtime, drawPlan, glyphMetrics, viewport: { width: mountOptions.width || cssWidth, height: mountOptions.height || cssHeight, dpr: mountOptions.dpr || 1 } });
+    }
+
     const tBeforeMount = performance.now();
-    const mounted = drawPlan.mount(instancesData);
+    const mounted = isOwnRust ? ownController.mount(instancesData, mountOptions) : drawPlan.mount(instancesData);
     const tAfterMount = performance.now();
 
-    const dpr = mountOptions.dpr || window.devicePixelRatio || 1;
+    const dpr = mountOptions.dpr || (typeof window !== 'undefined' ? window.devicePixelRatio : 1) || 1;
     const tBeforeGpu = performance.now();
     const renderer = ensureGpuPipeline(mountOptions.width || cssWidth, mountOptions.height || cssHeight, dpr);
     drawPlanHost.drawPlan = drawPlan;
+    if (renderer.headless && typeof renderer.setPlan === 'function') renderer.setPlan(drawPlan);
     drawPlan._needsInitialFullUpload = true;
     const paramRowList = (bundle.paramRows && Array.isArray(bundle.paramRows.rows)) ? bundle.paramRows.rows : [];
     if (paramRowList.length > 0) {
@@ -307,6 +370,7 @@ export function createMountIRPageApi(options = {}) {
 
     apiState.runtime = runtime;
     apiState.drawPlan = drawPlan;
+    apiState.ownKernelController = ownController;
     apiState.renderer = renderer;
     apiState.handlesByKey = handlesByKey;
     apiState.currentInput = templateSpecOrAir1;
@@ -373,13 +437,21 @@ export function createMountIRPageApi(options = {}) {
         wasmInstantiateCallsDuringMountIR: activeKernelProbe.wasmInstantiateCalls + activeKernelProbe.wasmInstantiateStreamingCalls - kernelBefore,
         measureTextCallsDuringMountIR: measureTextProbe ? measureTextProbe.count - measureBefore : null,
         runtimeMetricsAfterMount: runtime.snapshotMetrics(),
+        kernelMode,
+        ownKernel: ownController ? {
+          treeKey: ownController.treeKey,
+          kernelBoxCount: ownController.lastKernelResult ? ownController.lastKernelResult.boxCount : 0,
+          kernelStatus: ownController.lastKernelResult ? ownController.lastKernelResult.status : null,
+          kernelCounters: ownController.getKernelCounters(),
+        } : null,
       },
       handlesByKey: Object.keys(handlesByKey),
       handleRecords,
       glInfo: renderer.gpuInfo,
       contextAttributes: renderer.contextAttributes,
       resolvedFromAir1: isAir1Source(templateSpecOrAir1),
-      viewport: { cssWidth: renderer.cssWidth, cssHeight: renderer.cssHeight, dpr, backingWidth: currentCanvas.width, backingHeight: currentCanvas.height },
+      kernelMode,
+      viewport: { cssWidth: renderer.cssWidth, cssHeight: renderer.cssHeight, dpr, backingWidth: currentCanvas ? currentCanvas.width : Math.round(renderer.cssWidth * dpr), backingHeight: currentCanvas ? currentCanvas.height : Math.round(renderer.cssHeight * dpr) },
     };
 
     return {
@@ -1076,7 +1148,7 @@ export function createMountIRPageApi(options = {}) {
 
   // Initialize GPU pipeline once at page boot and record cold GPU pipeline init wall time.
   const tGpuBoot0 = performance.now();
-  ensureGpuPipeline(cssWidth, cssHeight, window.devicePixelRatio || 1);
+  ensureGpuPipeline(cssWidth, cssHeight, (typeof window !== 'undefined' ? window.devicePixelRatio : 1) || 1);
   const pageColdGpuPipelineInitMs = performance.now() - tGpuBoot0;
 
   async function runKernelStepWrapperTeethCheck() {
@@ -1105,15 +1177,86 @@ export function createMountIRPageApi(options = {}) {
     };
   }
 
-  window.mountIR = mountIR;
-  window.updateSlot = updateSlot;
+  if (hasDom) {
+    window.mountIR = mountIR;
+    window.updateSlot = updateSlot;
+  }
+
+  let readyPromise;
+  if (isOwnRust && !options.ownKernelController && !options.kernelSession && !options.kernelExports) {
+    const tpOpts = options.textProviderOptions || (options.fontBytes && options.fontShaperWasmBytes
+      ? { fontBytes: options.fontBytes, fontShaperWasmBytes: options.fontShaperWasmBytes }
+      : { mode: 'synthetic' });
+    readyPromise = OwnRustKernelMountController.create({
+      kernelWasmBytes: options.kernelWasmBytes,
+      exports: options.kernelExports,
+      session: options.kernelSession,
+      bundle: normalizeBundle(createFullSceneBundle()),
+      runtime: createRuntime(),
+      drawPlan: null,
+      glyphMetrics,
+      viewport: { width: cssWidth, height: cssHeight, dpr: 1 },
+      fontBytes: options.fontBytes,
+      fontShaperWasmBytes: options.fontShaperWasmBytes,
+      baselineWasmBytes: options.baselineWasmBytes,
+      textProvider: options.textProvider,
+      textProviderOptions: options.textProvider ? undefined : tpOpts,
+      ownsSession: options.ownsSession,
+      options: options.ownKernelOptions || {},
+    }).then((ctrl) => {
+      apiState.ownKernelController = ctrl;
+      return ctrl;
+    });
+  } else if (isOwnRust && !options.ownKernelController) {
+    const ctrl = OwnRustKernelMountController.createSync({
+      kernelSession: options.kernelSession,
+      kernelExports: options.kernelExports,
+      textProvider: options.textProvider,
+      bundle: normalizeBundle(createFullSceneBundle()),
+      runtime: createRuntime(),
+      drawPlan: null,
+      glyphMetrics,
+      viewport: { width: cssWidth, height: cssHeight, dpr: 1 },
+      ownsSession: options.ownsSession,
+      options: options.ownKernelOptions || {},
+    });
+    apiState.ownKernelController = ctrl;
+    readyPromise = Promise.resolve(ctrl);
+  } else {
+    readyPromise = Promise.resolve(options.ownKernelController || null);
+  }
+
+  async function mountIRAsync(templateSpecOrAir1, instancesData = [], mountOptions = {}) {
+    await readyPromise;
+    return mountIR(templateSpecOrAir1, instancesData, mountOptions);
+  }
+
+  function applyLayoutPatch(patch, patchOptions) {
+    if (!apiState.ownKernelController) throw new Error('applyLayoutPatch requires kernelMode "own-rust" and mounted scene');
+    return apiState.ownKernelController.applyLayoutPatch(patch, patchOptions);
+  }
 
   const harness = {
     get state() { return apiState; },
     get drawPlan() { return apiState.drawPlan; },
     get runtime() { return apiState.runtime; },
     get renderer() { return apiState.renderer; },
+    get kernelMode() { return kernelMode; },
+    ready: readyPromise,
     mountIR,
+    mountIRAsync,
+    applyLayoutPatch,
+    get ownKernelController() { return apiState.ownKernelController; },
+    getKernelCounters: () => (apiState.ownKernelController ? apiState.ownKernelController.getKernelCounters() : null),
+    kernelCounterDelta: (before) => (apiState.ownKernelController ? apiState.ownKernelController.kernelCounterDelta(before) : null),
+    computeKernelBoxReport: () => (apiState.ownKernelController ? apiState.ownKernelController.computeKernelBoxReport() : null),
+    setL1Enabled: (flag) => { if (apiState.ownKernelController) apiState.ownKernelController.setL1Enabled(flag); },
+    dispose: () => {
+      if (apiState.ownKernelController) {
+        apiState.ownKernelController.dispose();
+        apiState.ownKernelController = null;
+      }
+    },
     updateSlot: (handleOrKey, slotName, value) => updateSlot(resolveHandle(handleOrKey), slotName, value),
     resolveHandle,
     runColdMountScenario,
@@ -1145,7 +1288,7 @@ export function createMountIRPageApi(options = {}) {
     viewport: { width: cssWidth, height: cssHeight },
     pageColdGpuPipelineInitMs,
   };
-  window.__mountIR = harness;
+  if (hasDom) window.__mountIR = harness;
   return harness;
 }
 

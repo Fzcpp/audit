@@ -1,0 +1,38 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <title>M90 含文字 L1 TextSlot 像素门靶页</title>
+  <style>
+    html, body {
+      margin: 0;
+      padding: 0;
+      background: #ffffff;
+      overflow: hidden;
+    }
+    #stage {
+      position: relative;
+      background: #ffffff;
+      overflow: hidden;
+    }
+    #dom-layer, #l1-anchor-layer {
+      position: absolute;
+      left: 0;
+      top: 0;
+      background: #ffffff;
+    }
+  </style>
+</head>
+<body>
+  <div id="stage">
+    <div id="dom-layer"></div>
+    <canvas id="l1-canvas"></canvas>
+    <div id="l1-anchor-layer"></div>
+  </div>
+  <script src="/__gate__/pixelmatch.js"></script>
+  <script type="module">
+    import '/tools/text-pixel-gate/browser-entry.mjs';
+    window.__textPixelGateReady = true;
+  </script>
+</body>
+</html>

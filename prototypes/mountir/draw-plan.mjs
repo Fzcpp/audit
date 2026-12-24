@@ -139,6 +139,24 @@ export function computeProgressBox(node, value) {
   return [x0, y0, x1, y1];
 }
 
+function buildKernelInstanceF32(item) {
+  const node = item.node;
+  const r = item.localRect;
+  if (item.kindLabel === 'glyph') {
+    return buildGlyphInstance({ quadRect: r, color: node.textColor, opacity: item.opacity, glyphIndex: item.glyphIndex });
+  }
+  if (item.kindLabel === 'prototypeTextBlock') {
+    return packFillInstance({ rect: [r[0], r[1], r[2] - r[0], r[3] - r[1]], radii: node.radii, color: node.textColor, opacity: item.opacity, axisAligned: false });
+  }
+  if (item.kindLabel === 'ring') {
+    return packRingInstance({ rect: [r[0], r[1], r[2] - r[0], r[3] - r[1]], radii: node.radii, color: node.color, insets: node.insets, opacity: item.opacity });
+  }
+  if (item.kindLabel === 'gradient') {
+    return packGradientInstance({ rect: [r[0], r[1], r[2] - r[0], r[3] - r[1]], radii: node.radii, paramRow: node.gradientRow, opacity: item.opacity, color: node.color });
+  }
+  return packFillInstance({ rect: [r[0], r[1], r[2] - r[0], r[3] - r[1]], radii: node.radii, color: node.color, opacity: item.opacity, axisAligned: false });
+}
+
 export function computeTextQuadsLocal(text, geometry) {
   const str = String(text);
   const out = [];
@@ -236,12 +254,15 @@ export function buildExpectedBoxesForComponent(compiled, placement, slotValues, 
 }
 
 export class MountDrawPlan {
-  constructor({ bundle, runtime, glyphMetrics, capacity = 16384 }) {
+  constructor({ bundle, runtime, glyphMetrics, capacity = 16384, kernelController = null, advanceProvider = null }) {
     if (!bundle || !bundle.templates) throw new TypeError('MountDrawPlan: bundle is required');
     if (!runtime || typeof runtime.mountInstance !== 'function') throw new TypeError('MountDrawPlan: runtime is required');
     this.bundle = bundle;
     this.runtime = runtime;
-    if (typeof runtime.advanceProvider !== 'function') {
+    this.kernelController = kernelController || null;
+    if (typeof advanceProvider === 'function') {
+      runtime.advanceProvider = advanceProvider;
+    } else if (typeof runtime.advanceProvider !== 'function') {
       runtime.advanceProvider = (text, ctx) => ctx.view.f32[ctx.slot.fieldIndex];
     }
     this.glyphMetrics = glyphMetrics;
@@ -364,6 +385,7 @@ export class MountDrawPlan {
         nodeParts: new Map(),
         bindings: new Map(),
         textValues: new Map(),
+        progressValues: new Map(),
         translateDirty: false,
       };
 
@@ -497,6 +519,7 @@ export class MountDrawPlan {
             this._writeTextBinding(handle, component, binding, initVal, false);
           } else if (slotDef.type === 'progress') {
             updateProgressSlot(this.runtime, handle, slotDef.name, initVal);
+            component.progressValues.set(slotDef.name, initVal);
             this._writeProgressBinding(component, binding, initVal, false);
           } else if (slotDef.type === 'visibility') {
             updateVisibilitySlot(this.runtime, handle, slotDef.name, initVal);
@@ -770,6 +793,9 @@ export class MountDrawPlan {
   }
 
   updateSlot(handleOrKey, slotName, value, options = {}) {
+    if (this.kernelController && !(options && options.__directSlotWrite)) {
+      return this.kernelController.updateSlot(handleOrKey, slotName, value, options);
+    }
     let comp;
     if (handleOrKey && typeof handleOrKey === 'object' && handleOrKey.__isFastComponentToken) {
       comp = handleOrKey.comp;
@@ -907,6 +933,7 @@ export class MountDrawPlan {
         return finish({ tier: 1, reason: 'same-value', reasonCode: 0, changed: false, runtimeChanged: false, value: current, writes: 0 });
       }
       views.f32[rtSlot.fieldIndex] = rounded;
+      comp.progressValues.set(slotName, rounded);
       const f32Base = rtTpl.regions.f32.base + rtSlot.fieldOffset;
       record.dirty.addFieldRange(f32Base, f32Base + 4);
       const projected = this._writeProgressBinding(comp, binding, rounded, true);
@@ -1075,6 +1102,144 @@ export class MountDrawPlan {
   getDrawSegments() {
     this._syncOrderAndSegments();
     return this.drawSegments.map((s) => ({ ...s, poolSlots: s.poolSlots.slice() }));
+  }
+
+  /**
+   * Opt-in kernel-geometry projection entry (used only when kernelMode / kernelController is active).
+   * Repacks pool.slotF32 densely [0..N) from drawItems (which carry local rects already solved by the
+   * kernel), rebinds component parts/bindings to the repacked pool slots, and queues exact dirty byte
+   * intervals for renderer flushUploads(). Never called on the default (kernelController=null) path.
+   */
+  applyKernelDrawList(drawItems, options = {}) {
+    if (!Array.isArray(drawItems)) throw new TypeError('applyKernelDrawList: drawItems must be an array');
+    const prevSlotF32 = this.pool.slotF32;
+    const oldSlotCount = this.pool.slotCount;
+    const neededCap = Math.max(drawItems.length, this.pool.capacity, 16);
+    const nextSlotF32 = new Float32Array(neededCap * V_FLOATS);
+
+    const perComp = new Map();
+    for (const item of drawItems) {
+      let list = perComp.get(item.compKey);
+      if (!list) { list = []; perComp.set(item.compKey, list); }
+      list.push(item);
+    }
+
+    let cursor = 0;
+    for (const comp of this.components) {
+      const items = perComp.get(comp.key) || [];
+      const slots = [];
+      const partsByNode = new Map();
+      const localRects = [];
+      const baseOps = [];
+      for (let k = 0; k < items.length; k += 1) {
+        const item = items[k];
+        const poolSlot = cursor;
+        cursor += 1;
+        const inst = buildKernelInstanceF32(item);
+        nextSlotF32.set(inst, poolSlot * V_FLOATS);
+        slots.push(poolSlot);
+        localRects.push(item.localRect.slice());
+        baseOps.push(item.baseOpacity !== undefined ? item.baseOpacity : item.opacity);
+        if (!partsByNode.has(item.nodeId)) partsByNode.set(item.nodeId, []);
+        partsByNode.get(item.nodeId).push({ kindLabel: item.kindLabel, poolSlot, node: item.node, localRect: item.localRect.slice(), quadIndex: item.quadIndex });
+      }
+      comp.poolSlots = slots;
+      comp.localRects = localRects;
+      comp.baseOpacities = baseOps;
+      comp.nodeParts = partsByNode;
+    }
+    const newSlotCount = cursor;
+
+    this.pool.slotF32 = nextSlotF32;
+    try {
+      for (const comp of this.components) {
+        const rtTemplate = this.runtime.registry.get(comp.templateId);
+        for (const slotDef of comp.compiled.slots) {
+          const binding = comp.bindings.get(slotDef.name);
+          if (!binding) continue;
+          if (slotDef.type === 'text') {
+            const parts = comp.nodeParts.get(slotDef.nodeId) || [];
+            binding.quadPoolSlots = parts.map((p) => p.poolSlot);
+            binding.glyphFloatOffsets = new Int32Array(binding.quadPoolSlots.map((s) => s * V_FLOATS + AUX0_FLOAT));
+            binding.blockSlot = binding.quadPoolSlots.length > 0 ? binding.quadPoolSlots[0] : -1;
+            if (!binding.prototypeTextBlock) {
+              const box = binding.kernelBox || binding.node.box;
+              binding.geometry = computeTextSlotGeometry({ ...binding.node, box }, this.glyphMetrics);
+              const curText = comp.textValues.get(slotDef.name);
+              if (typeof curText === 'string') this._writeTextBinding(comp.handle, comp, binding, curText, false);
+            }
+          } else if (slotDef.type === 'progress') {
+            const parts = comp.nodeParts.get(slotDef.nodeId) || [];
+            const fillPart = parts.find((p) => p.kindLabel === 'fill');
+            binding.fillPoolSlot = fillPart ? fillPart.poolSlot : -1;
+            const curP = comp.progressValues && comp.progressValues.has(slotDef.name)
+              ? comp.progressValues.get(slotDef.name)
+              : binding.node.initialProgress;
+            if (binding.fillPoolSlot >= 0) {
+              const box = computeProgressBox({ ...binding.node, box: binding.node.box }, curP);
+              const s = binding.fillPoolSlot;
+              const baseF = s * V_FLOATS;
+              nextSlotF32[baseF] = box[0];
+              nextSlotF32[baseF + 1] = box[1];
+              nextSlotF32[baseF + 2] = box[2];
+              nextSlotF32[baseF + 3] = box[3];
+            }
+          } else if (slotDef.type === 'visibility') {
+            const parts = comp.nodeParts.get(slotDef.nodeId) || [];
+            binding.poolSlots = parts.map((p) => p.poolSlot);
+            binding.visibleOpacities = parts.map((p) => p.node.visibleOpacity !== undefined ? p.node.visibleOpacity : p.node.opacity);
+            const curVis = this.runtime.store._requireRecord(comp.handle).views.u16[rtTemplate.visibleFlagField.index] === 1;
+            for (let si = 0; si < binding.poolSlots.length; si += 1) {
+              nextSlotF32[binding.poolSlots[si] * V_FLOATS + OPACITY_FLOAT] = curVis ? binding.visibleOpacities[si] : 0;
+            }
+          } else if (slotDef.type === 'state') {
+            binding.targets = (binding.def.targets || []).map((t) => ({
+              kind: t.kind,
+              poolSlots: (comp.nodeParts.get(t.nodeId) || []).map((p) => p.poolSlot),
+              viewIndices: t.fields.map((fn) => rtTemplate.fieldMap.get(fn).index),
+            }));
+            this._projectStateBinding(comp, binding);
+          }
+        }
+        this._applyComponentTranslation(comp, comp.placement.offsetX || 0, comp.placement.offsetY || 0, false);
+      }
+    } catch (err) {
+      this.pool.slotF32 = prevSlotF32;
+      throw err;
+    }
+
+    this.pool.slotCount = newSlotCount;
+    this.pool.fullRepack = false;
+    this.dirtyCount = 0;
+    this.dirtyOverflow = false;
+    this._order = Array.from({ length: newSlotCount }, (_, i) => i);
+    this.orderDirty = true;
+
+    if (options.fullUpload || this._needsInitialFullUpload) {
+      this._needsInitialFullUpload = false;
+      this.pool.fullRepack = true;
+    } else {
+      const scanLimit = Math.max(oldSlotCount, newSlotCount) * V_FLOATS;
+      const intervals = [];
+      let runStart = -1;
+      for (let i = 0; i < scanLimit; i += 1) {
+        const differs = i >= newSlotCount * V_FLOATS || !Object.is(prevSlotF32[i], nextSlotF32[i]);
+        if (differs && runStart < 0) runStart = i;
+        if (!differs && runStart >= 0) {
+          intervals.push([Math.floor(runStart / 4) * 16, Math.ceil(i / 4) * 16]);
+          runStart = -1;
+        }
+      }
+      const merged = mergeDirtyRanges(intervals);
+      for (const m of merged) {
+        const start = Array.isArray(m) ? m[0] : m.start;
+        const end = Array.isArray(m) ? m[1] : m.end;
+        if (end > start) this._markDirtyByteRange(start, end - start);
+      }
+    }
+    this.stats.geometryUpdates += 1;
+    this._syncOrderAndSegments();
+    return { slotCount: newSlotCount, previousSlotCount: oldSlotCount, dirtyRangeCount: this.dirtyCount };
   }
 
   getLogicalBoxes(handleOrKey) {

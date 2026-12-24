@@ -27,8 +27,40 @@
   <canvas id="gl"></canvas>
   <script type="module">
     import { createMountIRPageApi } from './mountir.mjs';
-    createMountIRPageApi();
-    window.__mountIRReady = true;
+    import { createTextMeasurementProvider } from './font-metrics-provider.mjs';
+
+    const params = new URLSearchParams(window.location.search);
+    if (params.get('kernelMode') === 'own-rust') {
+      // Opt-in own-kernel mode (M78). Default page load without query params stays on legacy prototype path.
+      // wasm fetched relative to prototypes/mountir/index.html -> audit/crates/audit-layout-kernel/dist/...
+      const wasmUrl = new URL('../../crates/audit-layout-kernel/dist/audit_layout_kernel.wasm', import.meta.url);
+      const wasmResp = await fetch(wasmUrl);
+      if (!wasmResp.ok) throw new Error(`own kernel wasm fetch failed: HTTP ${wasmResp.status} (${wasmUrl})`);
+      const kernelWasmBytes = new Uint8Array(await wasmResp.arrayBuffer());
+
+      // Text provider: caller may pre-inject window.__mountIRFontBytes (Uint8Array of TTF) before module runs;
+      // otherwise use deterministic fixed-advance table (zero network font dependency, zero font bundling).
+      let textProvider = window.__mountIRTextProvider || null;
+      if (!textProvider) {
+        if (window.__mountIRFontBytes && window.__mountIRFontShaperWasmBytes) {
+          textProvider = await createTextMeasurementProvider({
+            fontBytes: window.__mountIRFontBytes,
+            fontShaperWasmBytes: window.__mountIRFontShaperWasmBytes,
+            fontSizePx: 24,
+          });
+        } else {
+          textProvider = createTextMeasurementProvider({ mode: 'synthetic', fontSizePx: 24, digitAdvance: 14, colonAdvance: 7, defaultAdvance: 12 });
+        }
+      }
+      const harness = createMountIRPageApi({ kernelMode: 'own-rust', kernelWasmBytes, textProvider });
+      window.__mountIRHarness = harness;
+      await harness.ready;
+      window.__mountIRKernelMode = 'own-rust';
+      window.__mountIRReady = true;
+    } else {
+      createMountIRPageApi();
+      window.__mountIRReady = true;
+    }
   </script>
 </body>
 </html>
