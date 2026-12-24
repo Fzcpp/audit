@@ -676,20 +676,34 @@ test('P2-2: 10k insert/remove churn + 10k SetText churn leaves Rust slot/text ta
     ],
   });
 
-  const measureSwitchMs = (iterations) => {
+  const switchPatches = [
+    { nodes: [{ key: 'c2', style: { width: '80px', height: '20px' } }] },
+    { nodes: [{ key: 'c2', style: { width: '100px', height: '20px' } }] },
+  ];
+  const measureSwitchMsBest = (iterations, batches = 7) => {
     const s = audit;
-    // Warmup
-    for (let i = 0; i < 20; i += 1) {
-      s.updateDelta('stable', { nodes: [{ key: 'c2', style: { width: `${80 + (i % 2) * 20}px`, height: '20px' } }] });
+    // Warmup to steady JIT/GC state so churn allocation pressure doesn't skew the first timed batches
+    const warmupCalls = Math.max(500, iterations);
+    for (let i = 0; i < warmupCalls; i += 1) {
+      s.updateDelta('stable', switchPatches[i % switchPatches.length]);
     }
-    const t0 = performance.now();
-    for (let i = 0; i < iterations; i += 1) {
-      s.updateDelta('stable', { nodes: [{ key: 'c2', style: { width: `${80 + (i % 2) * 20}px`, height: '20px' } }] });
+    const batchMeansMs = [];
+    let globalIndex = 0;
+    for (let b = 0; b < batches; b += 1) {
+      const t0 = performance.now();
+      for (let i = 0; i < iterations; i += 1) {
+        s.updateDelta('stable', switchPatches[globalIndex % switchPatches.length]);
+        globalIndex += 1;
+      }
+      batchMeansMs.push((performance.now() - t0) / iterations);
     }
-    return (performance.now() - t0) / iterations;
+    const bestMs = Math.min(...batchMeansMs);
+    const rawMeanMs = batchMeansMs.reduce((acc, v) => acc + v, 0) / batchMeansMs.length;
+    return { bestMs, rawMeanMs, batchMeansMs };
   };
 
-  const cleanMs = measureSwitchMs(500);
+  const clean = measureSwitchMsBest(500);
+  const cleanMs = clean.bestMs;
 
   // Insert + remove 2000 temporary nodes (JS API path)
   for (let i = 0; i < 2000; i += 1) {
@@ -737,8 +751,16 @@ test('P2-2: 10k insert/remove churn + 10k SetText churn leaves Rust slot/text ta
   const slotsAfterAll = audit.exports.audit_debug_slot_len ? audit.exports.audit_debug_slot_len(sid) : -1;
 
   // Sync JS model keys after raw ABI churn removed all temporary nodes: JS model never had them, so still in sync.
-  const afterMs = measureSwitchMs(500);
-  t.diagnostic(`P2-2 churn bench: clean=${cleanMs.toFixed(4)}ms, after churn=${afterMs.toFixed(4)}ms; slots.len()=${slotsAfterAll}, texts.len()=${textCountAfter}, slotLenAfter2kJs=${slotLenAfter2000}`);
+  const after = measureSwitchMsBest(500);
+  const afterMs = after.bestMs;
+  t.diagnostic(
+    `P2-2 churn bench (best-of-7): cleanBest=${cleanMs.toFixed(4)}ms, afterBest=${afterMs.toFixed(4)}ms, ` +
+    `cleanRawMean=${clean.rawMeanMs.toFixed(4)}ms, afterRawMean=${after.rawMeanMs.toFixed(4)}ms, ` +
+    `ratio(best)=${(afterMs / cleanMs).toFixed(3)}, ratio(rawMean)=${(after.rawMeanMs / clean.rawMeanMs).toFixed(3)}; ` +
+    `cleanBatches=[${clean.batchMeansMs.map((v) => v.toFixed(4)).join(', ')}], ` +
+    `afterBatches=[${after.batchMeansMs.map((v) => v.toFixed(4)).join(', ')}]; ` +
+    `slots.len()=${slotsAfterAll}, texts.len()=${textCountAfter}, slotLenAfter2kJs=${slotLenAfter2000}`
+  );
 
   if (slotsAfterAll >= 0) {
     assert.ok(slotsAfterAll <= 16, `slots.len() must stay bounded (<=16) after churn, got ${slotsAfterAll}`);

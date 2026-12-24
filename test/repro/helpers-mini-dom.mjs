@@ -364,12 +364,12 @@ function notifyMutation(doc, kind, target, extra) {
     entry.records.push(record);
     if (!entry.scheduled) {
       entry.scheduled = true;
-      setTimeout(() => {
+      queueMicrotask(() => {
         entry.scheduled = false;
         if (!doc._moObservers.has(entry)) return;
         const batch = entry.records.splice(0, entry.records.length);
         if (batch.length) entry.callback(batch, entry.publicObj);
-      }, 0);
+      });
     }
   }
 }
@@ -935,44 +935,70 @@ export function createMiniDomForHtml(html, caseId) {
 
   class MiniResizeObserver {
     constructor(cb) {
+      if (typeof cb !== 'function') throw new TypeError('ResizeObserver callback must be a function');
       this.cb = cb;
       this.targets = new Map();
       this.closed = false;
       this._timer = null;
+      this._deliveryScheduled = false;
     }
     observe(target) {
       if (!target || !target._contentBoxWidth) return;
       if (this.closed) return;
-      const width = target._contentBoxWidth();
-      this.targets.set(target, width);
-      this._scheduleReport(target, width, 5);
+      if (!this.targets.has(target)) {
+        // Spec: observing a new target queues an initial observation at its current size.
+        this.targets.set(target, null);
+        this._scheduleDelivery();
+      }
       this._poll();
     }
     _poll() {
       if (this.closed || this._timer || this.targets.size === 0) return;
       this._timer = setTimeout(() => {
         this._timer = null;
-        if (this.closed) return;
-        for (const [target, lastW] of Array.from(this.targets)) {
-          const w = target._contentBoxWidth();
-          if (Math.abs(w - lastW) > 0.01) {
-            this.targets.set(target, w);
-            this._scheduleReport(target, w, 0);
+        if (this.closed || this.targets.size === 0) return;
+        let hasSizeChange = false;
+        for (const [target, lastW] of this.targets) {
+          if (lastW === null || target._contentBoxWidth() !== lastW) {
+            hasSizeChange = true;
+            break;
           }
         }
+        if (hasSizeChange) this._scheduleDelivery();
         this._poll();
-      }, 10);
+      }, 4);
       if (this._timer && typeof this._timer.unref === 'function') this._timer.unref();
     }
-    _scheduleReport(target, width, delayMs) {
-      const t = setTimeout(() => {
-        if (this.closed || !this.targets.has(target)) return;
-        const curW = target._contentBoxWidth();
-        this.cb([{ target, contentRect: { x: 0, y: 0, top: 0, left: 0, width: curW, height: 40 }, borderBoxSize: [{ inlineSize: curW, blockSize: 40 }], contentBoxSize: [{ inlineSize: curW, blockSize: 40 }] }], this);
-      }, delayMs);
-      if (t && typeof t.unref === 'function') t.unref();
+    _scheduleDelivery() {
+      if (this.closed || this._deliveryScheduled) return;
+      this._deliveryScheduled = true;
+      queueMicrotask(() => this._deliver());
     }
-    unobserve(target) { this.targets.delete(target); }
+    _deliver() {
+      this._deliveryScheduled = false;
+      if (this.closed) return;
+      const entries = [];
+      for (const [target, lastW] of this.targets) {
+        const w = target._contentBoxWidth();
+        if (lastW === null || w !== lastW) {
+          this.targets.set(target, w);
+          entries.push({
+            target,
+            contentRect: { x: 0, y: 0, top: 0, left: 0, width: w, height: 40 },
+            borderBoxSize: [{ inlineSize: w, blockSize: 40 }],
+            contentBoxSize: [{ inlineSize: w, blockSize: 40 }],
+          });
+        }
+      }
+      if (entries.length) this.cb(entries, this);
+    }
+    unobserve(target) {
+      this.targets.delete(target);
+      if (this.targets.size === 0 && this._timer) {
+        clearTimeout(this._timer);
+        this._timer = null;
+      }
+    }
     disconnect() {
       this.closed = true;
       this.targets.clear();
