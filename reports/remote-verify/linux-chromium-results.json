@@ -1,0 +1,1323 @@
+{
+  "mission": "M84",
+  "generatedAt": "2026-12-24T18:38:22.728Z",
+  "finishedAt": "2026-12-24T18:39:42.553Z",
+  "gitCommit": "901e7fafb6041b21a0a0567bf6b5fabc43cd2639",
+  "overallPass": true,
+  "bundle": {
+    "label": "filtered audit/ workspace tar.gz (excludes node_modules, target, .git, out, verify-output, .cache)",
+    "compressedBytes": 8150722
+  },
+  "environment": {
+    "hostAlias": "audit-tencent",
+    "platform": "linux",
+    "arch": "x64",
+    "osType": "Linux",
+    "osRelease": "6.8.0-138-generic",
+    "distro": "Ubuntu 24.04.4 LTS",
+    "nodeVersion": "v22.14.0",
+    "cpuCount": 4,
+    "totalMemoryBytes": 8058515456
+  },
+  "cargo": {
+    "installed": false,
+    "version": null,
+    "note": "服务器未装 Rust，仅测已提交的 dist/*.wasm"
+  },
+  "npmTest": {
+    "command": "npm test",
+    "envOverridesCleared": [
+      "AUDIT_TYPORA_ROOT",
+      "AUDIT_GAMES_ROOT"
+    ],
+    "exitCode": 1,
+    "signal": null,
+    "error": null,
+    "durationMs": 19823,
+    "summary": {
+      "tests": 1227,
+      "pass": 1147,
+      "fail": 1,
+      "skipped": 79,
+      "cancelled": 0,
+      "todo": 0,
+      "durationMs": 19627.896658,
+      "failures": [
+        "not ok 468 - P1-2(3): Delta tag (span->br) and firstLine updates match Full and baseline LK2 (0.000000px)\n  ---\n  duration_ms: 1.246102\n  location: '<remote-work>/audit-work/m84-remote/audit/test/kernel/r2-regression.test.mjs:434:1'\n  failureType: 'testCodeFailure'\n  error: 'baseline root required'\n  code: 'ERR_ASSERTION'\n  name: 'AssertionError'\n  expected: true\n  actual: ~\n  operator: '=='\n  stack: |-\n    TestContext.<anonymous> (file://<remote-work>/audit-work/m84-remote/audit/test/kernel/r2-regression.test.mjs:436:10)\n    Test.runInAsyncScope (node:async_hooks:211:14)\n    Test.run (node:internal/test_runner/test:979:25)\n    Test.processPendingSubtests (node:internal/test_runner/test:677:18)\n    Test.postRun (node:internal/test_runner/test:1090:19)\n    Test.run (node:internal/test_runner/test:1018:12)\n    async Test.processPendingSubtests (node:internal/test_runner/test:677:7)\n  ...\n# Subtest: P1-2(4): ReplaceChildren replaces direct child set (root [a,b] -> [b]) and matches Full"
+      ]
+    },
+    "tailExcerpt": "tion_ms: 1.109772\n  ...\n# Subtest: evaluateMediaQuery boundary: square orientation is landscape per CSS spec\nok 1181 - evaluateMediaQuery boundary: square orientation is landscape per CSS spec\n  ---\n  duration_ms: 0.409376\n  ...\n# Subtest: instance-level actions returned by bindLayoutScheduler expose expected shape\nok 1182 - instance-level actions returned by bindLayoutScheduler expose expected shape\n  ---\n  duration_ms: 1.265337\n  ...\n# Subtest: ① evaluateMediaQuery: min/max/width, and, comma OR, not, inclusive px thresholds\nok 1183 - ① evaluateMediaQuery: min/max/width, and, comma OR, not, inclusive px thresholds\n  ---\n  duration_ms: 6.778957\n  ...\n# Subtest: ① evaluateMediaQuery: hover/pointer/reduced-motion/orientation/color-gamut\nok 1184 - ① evaluateMediaQuery: hover/pointer/reduced-motion/orientation/color-gamut\n  ---\n  duration_ms: 2.620757\n  ...\n# Subtest: ① evaluateMediaQuery: aspect-ratio 16/9 and 1.5 forms, min/max inclusive\nok 1185 - ① evaluateMediaQuery: aspect-ratio 16/9 and 1.5 forms, min/max inclusive\n  ---\n  duration_ms: 0.966786\n  ...\n# Subtest: ① env-state: orientation auto-derived, explicit override, rootPx and dpr updates\nok 1186 - ① env-state: orientation auto-derived, explicit override, rootPx and dpr updates\n  ---\n  duration_ms: 0.623714\n  ...\n# Subtest: ② computeEnvMaskFromMediaQueries maps conditions to dependency bits\nok 1187 - ② computeEnvMaskFromMediaQueries maps conditions to dependency bits\n  ---\n  duration_ms: 0.745654\n  ...\n# Subtest: ③ height-only change (800->900): width-only template keeps G0; max-height:850px flips\nok 1188 - ③ height-only change (800->900): width-only template keeps G0; max-height:850px flips\n  ---\n  duration_ms: 3.792965\n  ...\n# Subtest: ④ rootPx-only change (16->20) invalidates usesRootPx:true, keeps unaffected templates\nok 1189 - ④ rootPx-only change (16->20) invalidates usesRootPx:true, keeps unaffected templates\n  ---\n  duration_ms: 0.990015\n  ...\n# Subtest: ⑤ registerTemplate idempotency and precompile isolation from external mutations\nok 1190 - ⑤ registerTemplate idempotency and precompile isolation from external mutations\n  ---\n  duration_ms: 0.692794\n  ...\n# Subtest: ⑥ LayoutScheduler.setViewport integration: mock session 0 calls on pure translation\nok 1191 - ⑥ LayoutScheduler.setViewport integration: mock session 0 calls on pure translation\n  ---\n  duration_ms: 5.359618\n  ...\n# Subtest: ⑥ bindLayoutScheduler adapter: height-only change keeps G0 for width-only/fixed templates\nok 1192 - ⑥ bindLayoutScheduler adapter: height-only change keeps G0 for width-only/fixed templates\n  ---\n  duration_ms: 6.842194\n  ...\n# Subtest: ⑥ bindLayoutScheduler rootPx change routes rootPx dependency without invalidating fixed px\nok 1193 - ⑥ bindLayoutScheduler rootPx change routes rootPx dependency without invalidating fixed px\n  ---\n  duration_ms: 2.72588\n  ...\n# Subtest: src/viewport-env modules are browser-safe (no node: imports, no eval/new Function, LF)\nok 1194 - src/viewport-env modules are browser-safe (no node: imports, no eval/new Function, LF)\n  ---\n  duration_ms: 0.961097\n  ...\n# Subtest: classifyCheck: only chrome pass && !typora pass is divergenceConfirmed\nok 1195 - classifyCheck: only chrome pass && !typora pass is divergenceConfirmed\n  ---\n  duration_ms: 2.19506\n  ...\n# Subtest: compareCaseResults aligns checks by id when order differs between arms\nok 1196 - compareCaseResults aligns checks by id when order differs between arms\n  ---\n  duration_ms: 2.199897\n  ...\n# Subtest: compareCaseResults handles missing checks, missing arms, undefined values and verdict categories\nok 1197 - compareCaseResults handles missing checks, missing arms, undefined values and verdict categories\n  ---\n  duration_ms: 1.12374\n  ...\n# Subtest: deepEqualValue ignores undefined object properties like JSON.stringify\nok 1198 - deepEqualValue ignores undefined object properties like JSON.stringify\n  ---\n  duration_ms: 0.30557\n  ...\n# Subtest: matchGroupCode recognizes A1-A8 directory naming conventions\nok 1199 - matchGroupCode recognizes A1-A8 directory naming conventions\n  ---\n  duration_ms: 0.305698\n  ...\n# Subtest: extractInlineScripts and prepareBuildSource keep external scripts and move inline code to case.js\nok 1200 - extractInlineScripts and prepareBuildSource keep external scripts and move inline code to case.js\n  ---\n  duration_ms: 1.536351\n  ...\n# Subtest: parseArgs validates mode/method and parses flags\nok 1201 - parseArgs validates mode/method and parses flags\n  ---\n  duration_ms: 0.907629\n  ...\n# Subtest: assertSafeOutDir and discoverCaseDirs enforce scope safety and deterministic group order\nok 1202 - assertSafeOutDir and discoverCaseDirs enforce scope safety and deterministic group order\n  ---\n  duration_ms: 9.41781\n  ...\n# Subtest: decodePng + sampleRegion + pixelDiffBuffers measure dark shadow pixels and diffs\nok 1203 - decodePng + sampleRegion + pixelDiffBuffers measure dark shadow pixels and diffs\n  ---\n  duration_ms: 5.419598\n  ...\n# Subtest: renderMarkdownReport includes summary table and honest fixture-invalid labeling\nok 1204 - renderMarkdownReport includes summary table and honest fixture-invalid labeling\n  ---\n  duration_ms: 3.322866\n  ...\n# Subtest: runner sources contain no eval( or new Function literal\nok 1205 - runner sources contain no eval( or new Function literal\n  ---\n  duration_ms: 2.569105\n  ...\n# Subtest: P1-1 regression: independent probes never hardcode Chrome pass=0; non-comparable items go to diagnosticsOnly\nok 1206 - P1-1 regression: independent probes never hardcode Chrome pass=0; non-comparable items go to diagnosticsOnly\n  ---\n  duration_ms: 1.654618\n  ...\n# Subtest: P2-1/P2-2/P2-3: committed results.json + crosscheck render byte-identical to committed Markdown\nok 1207 - P2-1/P2-2/P2-3: committed results.json + crosscheck render byte-identical to committed Markdown\n  ---\n  duration_ms: 15.019498\n  ...\n1..1207\n# tests 1227\n# suites 0\n# pass 1147\n# fail 1\n# cancelled 0\n# skipped 79\n# todo 0\n# duration_ms 19627.896658\n\n"
+  },
+  "nodeSelfContained": {
+    "layoutKernel": {
+      "ok": true,
+      "environment": "node",
+      "userAgent": "Node.js/22",
+      "mount": {
+        "scenarioCount": 3,
+        "allNonZeroOk": true
+      },
+      "scenarios": {
+        "flex-row-chinese-mixed": {
+          "status": 0,
+          "boxCount": 6,
+          "nonZeroOk": true,
+          "snapshot": {
+            "root": [
+              0,
+              0,
+              600,
+              120,
+              0,
+              0,
+              600,
+              120,
+              0,
+              0
+            ],
+            "card-a": [
+              0,
+              50,
+              150,
+              20,
+              0,
+              50,
+              150,
+              20,
+              0,
+              0
+            ],
+            "card-b": [
+              225,
+              35,
+              180,
+              50,
+              225,
+              35,
+              180,
+              50,
+              0,
+              0
+            ],
+            "card-c": [
+              480,
+              36,
+              120,
+              48,
+              480,
+              36,
+              120,
+              48,
+              0,
+              0
+            ],
+            "card-c1": [
+              480,
+              36,
+              90,
+              22,
+              480,
+              36,
+              90,
+              22,
+              0,
+              0
+            ],
+            "card-c2": [
+              480,
+              64,
+              110,
+              20,
+              480,
+              64,
+              110,
+              20,
+              0,
+              0
+            ]
+          }
+        },
+        "grid-template-three-columns": {
+          "status": 0,
+          "boxCount": 6,
+          "nonZeroOk": true,
+          "snapshot": {
+            "grid": [
+              0,
+              0,
+              640,
+              102,
+              0,
+              0,
+              640,
+              102,
+              0,
+              0
+            ],
+            "g1": [
+              0,
+              0,
+              180,
+              40,
+              0,
+              0,
+              180,
+              40,
+              0,
+              0
+            ],
+            "g2": [
+              192,
+              0,
+              296,
+              60,
+              192,
+              0,
+              296,
+              60,
+              0,
+              0
+            ],
+            "g3": [
+              500,
+              0,
+              140,
+              40,
+              500,
+              0,
+              140,
+              40,
+              0,
+              0
+            ],
+            "g4": [
+              0,
+              70,
+              180,
+              32,
+              0,
+              70,
+              180,
+              32,
+              0,
+              0
+            ],
+            "g5": [
+              192,
+              70,
+              296,
+              24,
+              192,
+              70,
+              296,
+              24,
+              0,
+              0
+            ]
+          }
+        },
+        "multi-line-chinese-wrap": {
+          "status": 0,
+          "boxCount": 2,
+          "nonZeroOk": true,
+          "snapshot": {
+            "wrap": [
+              0,
+              0,
+              320,
+              50,
+              0,
+              0,
+              320,
+              50,
+              0,
+              0
+            ],
+            "sub": [
+              0,
+              8,
+              260,
+              20,
+              0,
+              8,
+              260,
+              20,
+              0,
+              0
+            ]
+          }
+        }
+      },
+      "crossEnvironmentBitExact": null,
+      "delta100": {
+        "rounds": 100,
+        "nonOkCount": 0,
+        "resyncCount": 0,
+        "statusAfterLast": 0,
+        "inputCapacityFirst": 384,
+        "inputCapacityLast": 384,
+        "inputCapacityStable": true,
+        "inputCapacityMin": 384,
+        "inputCapacityMax": 384,
+        "detachedViewError": false,
+        "vsCleanFull": {
+          "boxCountActual": 7,
+          "boxCountExpected": 7,
+          "onlyInActual": [],
+          "onlyInExpected": [],
+          "comparedValues": 70,
+          "maxAbsError": 0,
+          "maxErrorLocation": null,
+          "bitExact": true,
+          "mismatchSample": [],
+          "equal": true
+        },
+        "deltaSnapshot": {
+          "root": [
+            0,
+            0,
+            600,
+            120,
+            0,
+            0,
+            600,
+            120,
+            0,
+            0
+          ],
+          "card-a": [
+            0,
+            50,
+            263,
+            20,
+            0,
+            50,
+            263,
+            20,
+            64,
+            1
+          ],
+          "card-b": [
+            292,
+            24.5,
+            159,
+            71,
+            292,
+            24.5,
+            159,
+            71,
+            0,
+            0
+          ],
+          "card-c": [
+            480,
+            18,
+            120,
+            84,
+            480,
+            18,
+            120,
+            84,
+            0,
+            0
+          ],
+          "card-c1": [
+            480,
+            18,
+            90,
+            22,
+            480,
+            18,
+            90,
+            22,
+            0,
+            0
+          ],
+          "card-c2": [
+            480,
+            52,
+            110,
+            20,
+            480,
+            52,
+            110,
+            20,
+            0,
+            0
+          ],
+          "tmp-99": [
+            480,
+            84,
+            70,
+            18,
+            480,
+            84,
+            70,
+            18,
+            0,
+            0
+          ]
+        },
+        "cleanSnapshot": {
+          "root": [
+            0,
+            0,
+            600,
+            120,
+            0,
+            0,
+            600,
+            120,
+            0,
+            0
+          ],
+          "card-a": [
+            0,
+            50,
+            263,
+            20,
+            0,
+            50,
+            263,
+            20,
+            64,
+            1
+          ],
+          "card-b": [
+            292,
+            24.5,
+            159,
+            71,
+            292,
+            24.5,
+            159,
+            71,
+            0,
+            0
+          ],
+          "card-c": [
+            480,
+            18,
+            120,
+            84,
+            480,
+            18,
+            120,
+            84,
+            0,
+            0
+          ],
+          "card-c1": [
+            480,
+            18,
+            90,
+            22,
+            480,
+            18,
+            90,
+            22,
+            0,
+            0
+          ],
+          "card-c2": [
+            480,
+            52,
+            110,
+            20,
+            480,
+            52,
+            110,
+            20,
+            0,
+            0
+          ],
+          "tmp-99": [
+            480,
+            84,
+            70,
+            18,
+            480,
+            84,
+            70,
+            18,
+            0,
+            0
+          ]
+        }
+      },
+      "memoryGrowth": {
+        "bigTextCodePoints": 11400,
+        "bigResStatus": 0,
+        "afterBigResStatus": 0,
+        "memoryBytesBefore": 1310720,
+        "memoryBytesAfterDeltas": 2097152,
+        "memoryBytesAfterBigText": 5373952,
+        "memoryGrew": true,
+        "inputCapacityBeforeBig": 384,
+        "inputCapacityAfterBig": 384,
+        "bigCompareVsCleanFull": {
+          "boxCountActual": 7,
+          "boxCountExpected": 7,
+          "onlyInActual": [],
+          "onlyInExpected": [],
+          "comparedValues": 70,
+          "maxAbsError": 0,
+          "maxErrorLocation": null,
+          "bitExact": true,
+          "mismatchSample": [],
+          "equal": true
+        },
+        "postGrowDeltaVsClean": {
+          "boxCountActual": 7,
+          "boxCountExpected": 7,
+          "onlyInActual": [],
+          "onlyInExpected": [],
+          "comparedValues": 70,
+          "maxAbsError": 0,
+          "maxErrorLocation": null,
+          "bitExact": true,
+          "mismatchSample": [],
+          "equal": true
+        }
+      },
+      "fontBundleIntegration": null,
+      "dispose": {
+        "beforeDisposeTrees": true,
+        "afterDisposeHasTree": false,
+        "mountAfterDisposeThrows": true
+      },
+      "errors": []
+    },
+    "fontShaperModule": {
+      "ok": true,
+      "wasmByteLength": 105858,
+      "moduleLoaded": true,
+      "hasKerningBeforeOpen": false
+    },
+    "fontShaperRealFonts": [
+      {
+        "key": "dejavu-sans",
+        "ok": true,
+        "unitsPerEm": 2048,
+        "ascenderPx": 14.8515625,
+        "descenderPx": -3.7734375,
+        "sampleText": "Hello World 12345",
+        "advanceSum": 147.4765625
+      },
+      {
+        "key": "noto-sans-cjk",
+        "ok": true,
+        "unitsPerEm": 1000,
+        "ascenderPx": 18.559999465942383,
+        "descenderPx": -4.607999801635742,
+        "sampleText": "圣水 4/10 经典卡组",
+        "advanceSum": 136.0800004005432
+      },
+      {
+        "key": "liberation-sans",
+        "ok": true,
+        "unitsPerEm": 2048,
+        "ascenderPx": 14.484375,
+        "descenderPx": -3.390625,
+        "sampleText": "Pack my box with five dozen liquor jugs",
+        "advanceSum": 279.2421875
+      }
+    ],
+    "fontWasmByteLength": 105858,
+    "layoutWasmByteLength": 677514
+  },
+  "fontsPackageVersions": {
+    "fonts-dejavu-core": "2.37-8",
+    "fonts-noto-cjk": "1:20230817+repack1-3",
+    "fonts-liberation": "1:2.1.5-3"
+  },
+  "browser": {
+    "ok": true,
+    "playwrightResolvedFrom": "/opt/audit-runner-tools/node_modules/playwright",
+    "chromiumVersion": "140.0.7339.16",
+    "executableLabel": "chromium-1187/chrome-linux/chrome",
+    "launchArgs": [
+      "--no-sandbox"
+    ],
+    "browsersPathLabel": "/opt/audit-runner-tools/ms-playwright",
+    "pageUrlLabel": "http://127.0.0.1:<random-port>/tools/remote-verify/browser-fixture.html",
+    "pageErrors": [],
+    "consoleErrors": [],
+    "pageErrorCount": 0,
+    "consoleErrorCount": 0,
+    "result": {
+      "ok": true,
+      "environment": "browser-chromium",
+      "userAgent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) HeadlessChrome/140.0.0.0 Safari/537.36",
+      "hrefOrigin": "http://127.0.0.1:45559",
+      "wasmInstantiateKinds": {
+        "layout": {
+          "mime": "application/wasm",
+          "instantiateStreaming": true,
+          "moduleViaInstantiate": true,
+          "exportsViaInstance": true
+        },
+        "TextEncoderNative": true,
+        "fontShaper": {
+          "mime": "application/wasm",
+          "byteLength": 105858
+        }
+      },
+      "kernel": {
+        "statusOk": true,
+        "mount": {
+          "scenarioCount": 3,
+          "allNonZeroOk": true
+        },
+        "scenarios": {
+          "flex-row-chinese-mixed": {
+            "status": 0,
+            "boxCount": 6,
+            "nonZeroOk": true,
+            "snapshot": {
+              "root": [
+                0,
+                0,
+                600,
+                120,
+                0,
+                0,
+                600,
+                120,
+                0,
+                0
+              ],
+              "card-a": [
+                0,
+                50,
+                150,
+                20,
+                0,
+                50,
+                150,
+                20,
+                0,
+                0
+              ],
+              "card-b": [
+                225,
+                35,
+                180,
+                50,
+                225,
+                35,
+                180,
+                50,
+                0,
+                0
+              ],
+              "card-c": [
+                480,
+                36,
+                120,
+                48,
+                480,
+                36,
+                120,
+                48,
+                0,
+                0
+              ],
+              "card-c1": [
+                480,
+                36,
+                90,
+                22,
+                480,
+                36,
+                90,
+                22,
+                0,
+                0
+              ],
+              "card-c2": [
+                480,
+                64,
+                110,
+                20,
+                480,
+                64,
+                110,
+                20,
+                0,
+                0
+              ]
+            }
+          },
+          "grid-template-three-columns": {
+            "status": 0,
+            "boxCount": 6,
+            "nonZeroOk": true,
+            "snapshot": {
+              "grid": [
+                0,
+                0,
+                640,
+                102,
+                0,
+                0,
+                640,
+                102,
+                0,
+                0
+              ],
+              "g1": [
+                0,
+                0,
+                180,
+                40,
+                0,
+                0,
+                180,
+                40,
+                0,
+                0
+              ],
+              "g2": [
+                192,
+                0,
+                296,
+                60,
+                192,
+                0,
+                296,
+                60,
+                0,
+                0
+              ],
+              "g3": [
+                500,
+                0,
+                140,
+                40,
+                500,
+                0,
+                140,
+                40,
+                0,
+                0
+              ],
+              "g4": [
+                0,
+                70,
+                180,
+                32,
+                0,
+                70,
+                180,
+                32,
+                0,
+                0
+              ],
+              "g5": [
+                192,
+                70,
+                296,
+                24,
+                192,
+                70,
+                296,
+                24,
+                0,
+                0
+              ]
+            }
+          },
+          "multi-line-chinese-wrap": {
+            "status": 0,
+            "boxCount": 2,
+            "nonZeroOk": true,
+            "snapshot": {
+              "wrap": [
+                0,
+                0,
+                320,
+                50,
+                0,
+                0,
+                320,
+                50,
+                0,
+                0
+              ],
+              "sub": [
+                0,
+                8,
+                260,
+                20,
+                0,
+                8,
+                260,
+                20,
+                0,
+                0
+              ]
+            }
+          }
+        },
+        "delta100": {
+          "rounds": 100,
+          "nonOkCount": 0,
+          "resyncCount": 0,
+          "statusAfterLast": 0,
+          "inputCapacityFirst": 384,
+          "inputCapacityLast": 384,
+          "inputCapacityStable": true,
+          "inputCapacityMin": 384,
+          "inputCapacityMax": 384,
+          "memoryBytesBefore": 1310720,
+          "memoryBytesAfterDeltas": 2097152,
+          "memoryBytesAfterBig": 9043968,
+          "memoryGrew": true,
+          "detachedError": null,
+          "vsCleanFull": {
+            "boxCountActual": 7,
+            "boxCountExpected": 7,
+            "onlyInActual": [],
+            "onlyInExpected": [],
+            "comparedValues": 70,
+            "maxAbsError": 0,
+            "maxErrorLocation": null,
+            "bitExact": true,
+            "mismatchSample": [],
+            "equal": true
+          },
+          "deltaSnapshot": {
+            "root": [
+              0,
+              0,
+              600,
+              120,
+              0,
+              0,
+              600,
+              120,
+              0,
+              0
+            ],
+            "card-a": [
+              0,
+              50,
+              263,
+              20,
+              0,
+              50,
+              263,
+              20,
+              64,
+              1
+            ],
+            "card-b": [
+              292,
+              24.5,
+              159,
+              71,
+              292,
+              24.5,
+              159,
+              71,
+              0,
+              0
+            ],
+            "card-c": [
+              480,
+              18,
+              120,
+              84,
+              480,
+              18,
+              120,
+              84,
+              0,
+              0
+            ],
+            "card-c1": [
+              480,
+              18,
+              90,
+              22,
+              480,
+              18,
+              90,
+              22,
+              0,
+              0
+            ],
+            "card-c2": [
+              480,
+              52,
+              110,
+              20,
+              480,
+              52,
+              110,
+              20,
+              0,
+              0
+            ],
+            "tmp-99": [
+              480,
+              84,
+              70,
+              18,
+              480,
+              84,
+              70,
+              18,
+              0,
+              0
+            ]
+          }
+        },
+        "memoryGrowth": {
+          "bigTextCodePoints": 28500,
+          "bigResStatus": 0,
+          "bigCompareVsCleanFull": {
+            "boxCountActual": 7,
+            "boxCountExpected": 7,
+            "onlyInActual": [],
+            "onlyInExpected": [],
+            "comparedValues": 70,
+            "maxAbsError": 0,
+            "maxErrorLocation": null,
+            "bitExact": true,
+            "mismatchSample": [],
+            "equal": true
+          },
+          "postGrowDeltaVsClean": {
+            "boxCountActual": 7,
+            "boxCountExpected": 7,
+            "onlyInActual": [],
+            "onlyInExpected": [],
+            "comparedValues": 70,
+            "maxAbsError": 0,
+            "maxErrorLocation": null,
+            "bitExact": true,
+            "mismatchSample": [],
+            "equal": true
+          }
+        },
+        "dispose": {
+          "beforeDisposeHasTree": true,
+          "afterDisposeHasTree": false,
+          "mountAfterDisposeThrows": true
+        }
+      },
+      "crossEnvironment": {
+        "flex-row-chinese-mixed": {
+          "boxCountActual": 6,
+          "boxCountExpected": 6,
+          "onlyInActual": [],
+          "onlyInExpected": [],
+          "comparedValues": 60,
+          "maxAbsError": 0,
+          "maxErrorLocation": null,
+          "bitExact": true,
+          "mismatchSample": [],
+          "equal": true
+        },
+        "grid-template-three-columns": {
+          "boxCountActual": 6,
+          "boxCountExpected": 6,
+          "onlyInActual": [],
+          "onlyInExpected": [],
+          "comparedValues": 60,
+          "maxAbsError": 0,
+          "maxErrorLocation": null,
+          "bitExact": true,
+          "mismatchSample": [],
+          "equal": true
+        },
+        "multi-line-chinese-wrap": {
+          "boxCountActual": 2,
+          "boxCountExpected": 2,
+          "onlyInActual": [],
+          "onlyInExpected": [],
+          "comparedValues": 20,
+          "maxAbsError": 0,
+          "maxErrorLocation": null,
+          "bitExact": true,
+          "mismatchSample": [],
+          "equal": true
+        },
+        "delta100After100Deltas": {
+          "boxCountActual": 7,
+          "boxCountExpected": 7,
+          "onlyInActual": [],
+          "onlyInExpected": [],
+          "comparedValues": 70,
+          "maxAbsError": 0,
+          "maxErrorLocation": null,
+          "bitExact": true,
+          "mismatchSample": [],
+          "equal": true
+        }
+      },
+      "fonts": [
+        {
+          "key": "dejavu-sans",
+          "fileName": "DejaVuSans.ttf",
+          "package": "fonts-dejavu-core",
+          "license": "bitstream-vera",
+          "fontLicenseNote": null,
+          "cssFamily": "M84VerifyDejaVuSans",
+          "faceIndex": 0,
+          "ok": true,
+          "fontFaceLoadedViaFontFaceApi": true,
+          "fontFaceLoadError": null,
+          "faceMeta": {
+            "unitsPerEm": 2048,
+            "ascenderPx": 14.8515625,
+            "descenderPx": -3.7734375,
+            "lineHeightPx": 18.625
+          },
+          "resolverMode": "cp_prev",
+          "charAdvanceError": {
+            "count": 43,
+            "mean": 0,
+            "max": 0
+          },
+          "stringAdvanceError": {
+            "count": 5,
+            "mean": 0,
+            "max": 0
+          },
+          "stringDetails": [
+            {
+              "label": "latin-plain",
+              "lengthCodePoints": 17,
+              "shaperAdvancePx": 147.4765625,
+              "shaperBaseOnlyPx": 148.4140625,
+              "canvasMeasurePx": 147.4765625,
+              "absErrorPx": 0,
+              "relErrorPct": 0
+            },
+            {
+              "label": "latin-kern",
+              "lengthCodePoints": 13,
+              "shaperAdvancePx": 116.84375,
+              "shaperBaseOnlyPx": 125.1171875,
+              "canvasMeasurePx": 116.84375,
+              "absErrorPx": 0,
+              "relErrorPct": 0
+            },
+            {
+              "label": "mixed-ascii",
+              "lengthCodePoints": 21,
+              "shaperAdvancePx": 184.078125,
+              "shaperBaseOnlyPx": 184.4296875,
+              "canvasMeasurePx": 184.078125,
+              "absErrorPx": 0,
+              "relErrorPct": 0
+            },
+            {
+              "label": "wrap-180",
+              "lengthCodePoints": 72,
+              "shaperAdvancePx": 590.90625,
+              "shaperBaseOnlyPx": 592.453125,
+              "canvasMeasurePx": 590.90625,
+              "absErrorPx": 0,
+              "relErrorPct": 0
+            },
+            {
+              "label": "wrap-140",
+              "lengthCodePoints": 70,
+              "shaperAdvancePx": 570.796875,
+              "shaperBaseOnlyPx": 571.078125,
+              "canvasMeasurePx": 570.796875,
+              "absErrorPx": 0,
+              "relErrorPct": 0
+            }
+          ],
+          "lineChecks": [
+            {
+              "label": "wrap-180",
+              "widthPx": 180,
+              "divRectWidth": 180,
+              "lineHeightPx": 22,
+              "kernelLineCount": 4,
+              "kernelHeightPx": 88,
+              "domOffsetHeightPx": 88,
+              "domLineCountFromOffsetHeight": 4,
+              "lineCountMatch": true
+            },
+            {
+              "label": "wrap-140",
+              "widthPx": 140,
+              "divRectWidth": 140,
+              "lineHeightPx": 22,
+              "kernelLineCount": 5,
+              "kernelHeightPx": 110,
+              "domOffsetHeightPx": 110,
+              "domLineCountFromOffsetHeight": 5,
+              "lineCountMatch": true
+            }
+          ],
+          "allLineCountsMatch": true
+        },
+        {
+          "key": "noto-sans-cjk",
+          "fileName": "NotoSansCJK-Regular.ttc",
+          "package": "fonts-noto-cjk",
+          "license": "SIL-1.1 (SIL Open Font License 1.1)",
+          "fontLicenseNote": "SIL-1.1 (SIL Open Font License 1.1) (font files license per Debian copyright first License paragraph; debian/* packaging scripts are GPL-3+)",
+          "cssFamily": "Noto Sans CJK SC",
+          "faceIndex": 2,
+          "ok": true,
+          "fontFaceLoadedViaFontFaceApi": true,
+          "fontFaceLoadError": null,
+          "faceMeta": {
+            "unitsPerEm": 1000,
+            "ascenderPx": 18.559999465942383,
+            "descenderPx": -4.607999801635742,
+            "lineHeightPx": 23.167999267578125
+          },
+          "resolverMode": "cp_prev",
+          "charAdvanceError": {
+            "count": 43,
+            "mean": 0.000026104062102561774,
+            "max": 0.000030517578125
+          },
+          "stringAdvanceError": {
+            "count": 5,
+            "mean": 0.0005990222096443176,
+            "max": 0.000885009765625
+          },
+          "stringDetails": [
+            {
+              "label": "zh-battle",
+              "lengthCodePoints": 12,
+              "shaperAdvancePx": 136.0800004005432,
+              "shaperBaseOnlyPx": 136.0800004005432,
+              "canvasMeasurePx": 136.08029174804688,
+              "absErrorPx": 0.0002913475036621094,
+              "relErrorPct": 0.00021409970534274006
+            },
+            {
+              "label": "zh-longer",
+              "lengthCodePoints": 15,
+              "shaperAdvancePx": 240,
+              "shaperBaseOnlyPx": 240,
+              "canvasMeasurePx": 240.00045776367188,
+              "absErrorPx": 0.000457763671875,
+              "relErrorPct": 0.00019073449948406318
+            },
+            {
+              "label": "zh-mixed",
+              "lengthCodePoints": 22,
+              "shaperAdvancePx": 221.4080018028617,
+              "shaperBaseOnlyPx": 221.6000018119812,
+              "canvasMeasurePx": 221.40847778320312,
+              "absErrorPx": 0.00047598034143447876,
+              "relErrorPct": 0.00021497837219247996
+            },
+            {
+              "label": "wrap-160",
+              "lengthCodePoints": 29,
+              "shaperAdvancePx": 464,
+              "shaperBaseOnlyPx": 464,
+              "canvasMeasurePx": 464.0008850097656,
+              "absErrorPx": 0.000885009765625,
+              "relErrorPct": 0.00019073449948406318
+            },
+            {
+              "label": "wrap-210",
+              "lengthCodePoints": 29,
+              "shaperAdvancePx": 464,
+              "shaperBaseOnlyPx": 464,
+              "canvasMeasurePx": 464.0008850097656,
+              "absErrorPx": 0.000885009765625,
+              "relErrorPct": 0.00019073449948406318
+            }
+          ],
+          "lineChecks": [
+            {
+              "label": "wrap-160",
+              "widthPx": 160,
+              "divRectWidth": 160,
+              "lineHeightPx": 22,
+              "kernelLineCount": 3,
+              "kernelHeightPx": 66,
+              "domOffsetHeightPx": 66,
+              "domLineCountFromOffsetHeight": 3,
+              "lineCountMatch": true
+            },
+            {
+              "label": "wrap-210",
+              "widthPx": 210,
+              "divRectWidth": 210,
+              "lineHeightPx": 22,
+              "kernelLineCount": 3,
+              "kernelHeightPx": 66,
+              "domOffsetHeightPx": 66,
+              "domLineCountFromOffsetHeight": 3,
+              "lineCountMatch": true
+            }
+          ],
+          "allLineCountsMatch": true
+        },
+        {
+          "key": "liberation-sans",
+          "fileName": "LiberationSans-Regular.ttf",
+          "package": "fonts-liberation",
+          "license": "SIL-OFL-1.1",
+          "fontLicenseNote": null,
+          "cssFamily": "M84VerifyLiberationSans",
+          "faceIndex": 0,
+          "ok": true,
+          "fontFaceLoadedViaFontFaceApi": true,
+          "fontFaceLoadError": null,
+          "faceMeta": {
+            "unitsPerEm": 2048,
+            "ascenderPx": 14.484375,
+            "descenderPx": -3.390625,
+            "lineHeightPx": 18.3984375
+          },
+          "resolverMode": "cp_prev",
+          "charAdvanceError": {
+            "count": 46,
+            "mean": 0,
+            "max": 0
+          },
+          "stringAdvanceError": {
+            "count": 3,
+            "mean": 0,
+            "max": 0
+          },
+          "stringDetails": [
+            {
+              "label": "latin-plain",
+              "lengthCodePoints": 39,
+              "shaperAdvancePx": 279.2421875,
+              "shaperBaseOnlyPx": 279.2421875,
+              "canvasMeasurePx": 279.2421875,
+              "absErrorPx": 0,
+              "relErrorPct": 0
+            },
+            {
+              "label": "latin-kern",
+              "lengthCodePoints": 18,
+              "shaperAdvancePx": 141.6875,
+              "shaperBaseOnlyPx": 146.703125,
+              "canvasMeasurePx": 141.6875,
+              "absErrorPx": 0,
+              "relErrorPct": 0
+            },
+            {
+              "label": "wrap-170",
+              "lengthCodePoints": 59,
+              "shaperAdvancePx": 439.2890625,
+              "shaperBaseOnlyPx": 439.2890625,
+              "canvasMeasurePx": 439.2890625,
+              "absErrorPx": 0,
+              "relErrorPct": 0
+            }
+          ],
+          "lineChecks": [
+            {
+              "label": "wrap-170",
+              "widthPx": 170,
+              "divRectWidth": 170,
+              "lineHeightPx": 22,
+              "kernelLineCount": 3,
+              "kernelHeightPx": 66,
+              "domOffsetHeightPx": 66,
+              "domLineCountFromOffsetHeight": 3,
+              "lineCountMatch": true
+            }
+          ],
+          "allLineCountsMatch": true
+        }
+      ],
+      "errors": [],
+      "dynamicImports": {
+        "kernel": true,
+        "fontShaper": true
+      },
+      "crossEnvironmentAllBitExact": true
+    }
+  },
+  "staticServer": {
+    "host": "127.0.0.1",
+    "port": 45559,
+    "stats": {
+      "requests": 20,
+      "servedFiles": 13,
+      "servedFonts": 6,
+      "rejected": 0,
+      "notFound": 0
+    },
+    "label": "127.0.0.1:<random-port> (ephemeral, closed after verification)"
+  },
+  "crossEnvironment": {
+    "flex-row-chinese-mixed": {
+      "boxCountActual": 6,
+      "boxCountExpected": 6,
+      "onlyInActual": [],
+      "onlyInExpected": [],
+      "comparedValues": 60,
+      "maxAbsError": 0,
+      "maxErrorLocation": null,
+      "bitExact": true,
+      "mismatchSample": [],
+      "equal": true
+    },
+    "grid-template-three-columns": {
+      "boxCountActual": 6,
+      "boxCountExpected": 6,
+      "onlyInActual": [],
+      "onlyInExpected": [],
+      "comparedValues": 60,
+      "maxAbsError": 0,
+      "maxErrorLocation": null,
+      "bitExact": true,
+      "mismatchSample": [],
+      "equal": true
+    },
+    "multi-line-chinese-wrap": {
+      "boxCountActual": 2,
+      "boxCountExpected": 2,
+      "onlyInActual": [],
+      "onlyInExpected": [],
+      "comparedValues": 20,
+      "maxAbsError": 0,
+      "maxErrorLocation": null,
+      "bitExact": true,
+      "mismatchSample": [],
+      "equal": true
+    },
+    "delta100After100Deltas": {
+      "boxCountActual": 7,
+      "boxCountExpected": 7,
+      "onlyInActual": [],
+      "onlyInExpected": [],
+      "comparedValues": 70,
+      "maxAbsError": 0,
+      "maxErrorLocation": null,
+      "bitExact": true,
+      "mismatchSample": [],
+      "equal": true
+    }
+  },
+  "browserFindings": [],
+  "sshRun": {
+    "exitCode": 0,
+    "signal": null,
+    "stderrTail": ""
+  },
+  "remoteCleanup": {
+    "keptRemote": false,
+    "validationOk": true,
+    "exitCode": 0,
+    "removedDirs": [
+      "$HOME/audit-work/m84-remote (configured subdir)",
+      "$HOME/audit-work/m84-remote-upload"
+    ],
+    "verifiedGone": true
+  }
+}
