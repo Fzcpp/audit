@@ -1,0 +1,164 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+import {
+  formatPackageGateReport,
+  runPackageGate,
+} from './package-gate.mjs';
+
+export const EXIT_PASS = 0;
+export const EXIT_SIZE_LIMIT_FAIL = 1;
+export const EXIT_STRUCTURAL_ERROR = 2;
+
+const VALUE_FLAGS = new Set(['--dir', '--zip', '--manifest', '--json']);
+
+export function parseCheckWxPackageArgs(argv) {
+  if (!Array.isArray(argv)) {
+    throw new Error('argv 必须是字符串数组');
+  }
+  const options = {
+    dir: null,
+    zip: null,
+    manifest: null,
+    json: null,
+    help: false,
+  };
+  for (let i = 0; i < argv.length; i += 1) {
+    const arg = argv[i];
+    if (typeof arg !== 'string') {
+      throw new Error(`CLI 参数必须是字符串：${String(arg)}`);
+    }
+    if (arg === '--help' || arg === '-h') {
+      options.help = true;
+      continue;
+    }
+    const eqIndex = arg.indexOf('=');
+    const flag = eqIndex > 0 && arg.startsWith('--') ? arg.slice(0, eqIndex) : arg;
+    if (!VALUE_FLAGS.has(flag)) {
+      throw new Error(`未知或不支持的参数：${arg}（硬门阈值与退出码不可通过 CLI 绕过）`);
+    }
+    let value;
+    if (eqIndex > 0 && arg.startsWith('--')) {
+      value = arg.slice(eqIndex + 1);
+    } else {
+      value = argv[i + 1];
+      i += 1;
+    }
+    if (typeof value !== 'string' || value.length === 0 || (value.startsWith('--') && value !== '--')) {
+      throw new Error(`参数 ${flag} 缺少有效取值`);
+    }
+    if (flag === '--dir') options.dir = value;
+    else if (flag === '--zip') options.zip = value;
+    else if (flag === '--manifest') options.manifest = value;
+    else if (flag === '--json') options.json = value;
+  }
+  return options;
+}
+
+export function usageText() {
+  return [
+    'Usage:',
+    '  node tools/wx-package-gate/check-wx-package.mjs --dir <目录> [--manifest <game.json路径>] [--json <输出json路径>]',
+    '  node tools/wx-package-gate/check-wx-package.mjs --zip <zip路径> [--manifest <zip内路径或外部game.json路径>] [--json <输出json路径>]',
+    '',
+    'Limits (hard fail, never warn-pass):',
+    '  main            <= 4,194,304 B (4 MiB, official; advisory warn line 3.8 MiB)',
+    '  total           <= 31,457,280 B (30 MiB, official)',
+    '  independent sub <= 4,194,304 B (4 MiB, official)',
+    '  normal sub      <= 4,194,304 B (audit engineering budget per docs/07:50,542; default fail, no CLI bypass)',
+    '',
+    'Exit codes:',
+    '  0  all size gates pass',
+    '  1  size gate failure (report printed completely before exit via process.exitCode)',
+    '  2  invalid CLI args / invalid manifest / unsafe root or zip path / IO error',
+  ].join('\n');
+}
+
+function writeJsonReport(jsonPath, payload) {
+  const absPath = path.resolve(jsonPath);
+  fs.mkdirSync(path.dirname(absPath), { recursive: true });
+  const tempPath = `${absPath}.tmp-${process.pid}-${Date.now()}`;
+  const text = `${JSON.stringify(payload, null, 2)}\n`;
+  try {
+    fs.writeFileSync(tempPath, text, { encoding: 'utf8' });
+    fs.renameSync(tempPath, absPath);
+  } catch (err) {
+    try { fs.rmSync(tempPath, { force: true }); } catch { /* ignore cleanup error */ }
+    throw new Error(`写入 --json 报告失败 ${absPath}：${err.message}`);
+  }
+  return absPath;
+}
+
+export function runCli(argv = process.argv.slice(2), streams = {}) {
+  const stdout = streams.stdout || process.stdout;
+  const stderr = streams.stderr || process.stderr;
+
+  let opts;
+  try {
+    opts = parseCheckWxPackageArgs(argv);
+  } catch (err) {
+    stderr.write(`[wx-package-gate] 参数错误：${err.message}\n`);
+    stderr.write(`${usageText()}\n`);
+    return EXIT_STRUCTURAL_ERROR;
+  }
+
+  if (opts.help) {
+    stdout.write(`${usageText()}\n`);
+    return EXIT_PASS;
+  }
+
+  try {
+    const result = runPackageGate({
+      dir: opts.dir,
+      zip: opts.zip,
+      manifest: opts.manifest,
+    });
+    result.cli = {
+      dir: opts.dir,
+      zip: opts.zip,
+      manifest: opts.manifest,
+      json: opts.json ? path.resolve(opts.json) : null,
+    };
+
+    stdout.write(`${formatPackageGateReport(result)}\n`);
+    stderr.write(result.pass
+      ? '[wx-package-gate] PASS: all wx package size hard gates passed.\n'
+      : `[wx-package-gate] FAIL: ${result.failures.length} size gate failure(s); exitCode=${result.exitCode}.\n`);
+
+    if (opts.json) {
+      const written = writeJsonReport(opts.json, result);
+      stdout.write(`[wx-package-gate] wrote JSON report: ${written}\n`);
+    }
+
+    // docs/07:542 明确：先完整打印报告再以 process.exitCode 结束，绝不 process.exit 提前截断输出。
+    return result.pass ? EXIT_PASS : EXIT_SIZE_LIMIT_FAIL;
+  } catch (err) {
+    const message = err && err.message ? err.message : String(err);
+    const code = err && err.code ? err.code : 'ERROR';
+    stderr.write(`[wx-package-gate] STRUCTURAL/INPUT ERROR [${code}]: ${message}\n`);
+    stderr.write('--- partial/full human summary unavailable due to invalid package structure ---\n');
+
+    if (opts.json) {
+      const errorReport = {
+        schemaVersion: 'wx-package-gate/1',
+        pass: false,
+        exitCode: EXIT_STRUCTURAL_ERROR,
+        error: { code, message, name: (err && err.name) || 'Error' },
+        cli: opts,
+      };
+      try {
+        const written = writeJsonReport(opts.json, errorReport);
+        stderr.write(`[wx-package-gate] wrote JSON error report: ${written}\n`);
+      } catch (writeErr) {
+        stderr.write(`[wx-package-gate] ${writeErr.message}\n`);
+      }
+    }
+    return EXIT_STRUCTURAL_ERROR;
+  }
+}
+
+const invokedPath = process.argv[1] ? path.resolve(process.argv[1]) : null;
+if (invokedPath && invokedPath === path.resolve(fileURLToPath(import.meta.url))) {
+  process.exitCode = runCli(process.argv.slice(2));
+}

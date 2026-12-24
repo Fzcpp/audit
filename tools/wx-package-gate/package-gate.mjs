@@ -1,0 +1,1147 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import { TextDecoder } from 'node:util';
+import { fileURLToPath } from 'node:url';
+
+import { ZipPackageError, normalizeZipEntryName, parseZipArchive, readZipEntryData } from './zip-reader.mjs';
+
+const MiB = 1024 * 1024;
+
+export const PACKAGE_GATE_SCHEMA_VERSION = 'wx-package-gate/1';
+
+// 阈值依据（见 docs/07-WEIXIN-PLATFORM-CONSTRAINTS.md 行号与 docs/06-QUALITY-GATES-AND-MILESTONES.md:349）：
+// - docs/07:48  官方主包 ≤4MB 按 4 * 1024 * 1024 = 4,194,304 B (4 MiB) 判定；自检警戒线 ≤3.8 MiB 仅提示余量、非 fail。
+// - docs/07:49  官方主包+分包总和 ≤30MB 按 30 * 1024 * 1024 = 31,457,280 B (30 MiB) 判定。
+// - docs/07:26,50,551  官方现行规则「单个普通分包不限制大小」（2018 旧说法/小程序规则不采用）；
+//   但 docs/07:50 与 :542 规定 audit 自加严工程预算：单普通分包 > 4 MiB (4,194,304 B) 默认 fail，
+//   豁免须事先由 Chief/用户在 docs/DECISIONS.md 记录 ADR，不允许 CLI 参数随手绕过。
+// - docs/07:51  官方独立分包 (independent: true) ≤4 MiB = 4,194,304 B。
+export const DEFAULT_LIMITS = Object.freeze({
+  mainBytes: 4 * MiB,
+  totalBytes: 30 * MiB,
+  subpackageBytes: 4 * MiB,
+  independentSubpackageBytes: 4 * MiB,
+});
+
+export const DEFAULT_WARNING_THRESHOLDS = Object.freeze({
+  mainHeadroomWarningBytes: Math.floor(3.8 * MiB),
+});
+
+export const DEFAULT_TOP_FILES_LIMIT = 20;
+
+const FONT_EXTENSIONS = new Set(['.ttf', '.otf', '.ttc', '.woff', '.woff2', '.eot']);
+const IMAGE_EXTENSIONS = new Set(['.png', '.jpg', '.jpeg', '.webp', '.gif', '.bmp', '.svg', '.ico', '.avif', '.astc', '.pkm', '.ktx', '.ktx2']);
+const AUDIO_EXTENSIONS = new Set(['.mp3', '.ogg', '.wav', '.m4a', '.aac', '.flac']);
+const MODEL_EXTENSIONS = new Set(['.glb', '.gltf', '.fbx', '.obj']);
+const VIDEO_EXTENSIONS = new Set(['.mp4', '.webm', '.mov']);
+const DATA_EXTENSIONS = new Set(['.json', '.txt', '.csv', '.xml']);
+
+export class PackageGateError extends Error {
+  constructor(message, code = 'INVALID_PACKAGE', details = {}) {
+    super(message);
+    this.name = 'PackageGateError';
+    this.code = code;
+    Object.assign(this, details);
+  }
+}
+
+export function toPosixPath(value) {
+  return String(value).replace(/\\/g, '/');
+}
+
+export function classifyFileExtension(relPath) {
+  const base = path.posix.basename(toPosixPath(relPath));
+  const lower = base.toLowerCase();
+  if (lower.endsWith('.wasm.br')) return '.wasm.br';
+  const dot = lower.lastIndexOf('.');
+  if (dot <= 0 || dot === lower.length - 1) return '(no-ext)';
+  return lower.slice(dot);
+}
+
+export function classifyFileKind(relPath) {
+  const ext = classifyFileExtension(relPath);
+  if (ext === '.air1' || ext === '.bin' || ext === '.fbm1' || ext === '.lk2') {
+    return ext === '.air1' ? 'air1' : 'ir-binary';
+  }
+  if (ext === '.js' || ext === '.mjs' || ext === '.cjs') return 'js';
+  if (ext === '.wasm' || ext === '.wasm.br') return 'wasm';
+  if (FONT_EXTENSIONS.has(ext)) return 'font';
+  if (IMAGE_EXTENSIONS.has(ext)) return 'image';
+  if (AUDIO_EXTENSIONS.has(ext)) return 'audio';
+  if (MODEL_EXTENSIONS.has(ext)) return 'model';
+  if (VIDEO_EXTENSIONS.has(ext)) return 'video';
+  if (DATA_EXTENSIONS.has(ext)) return 'data';
+  if (ext === '.html' || ext === '.css') return 'web-markup';
+  return 'other';
+}
+
+export function normalizeSubpackageRoot(rawRoot, label = 'subpackages[].root') {
+  if (typeof rawRoot !== 'string') {
+    throw new PackageGateError(`${label} 必须是字符串，收到 ${typeof rawRoot}`, 'INVALID_ROOT');
+  }
+  if (rawRoot.includes('\0')) {
+    throw new PackageGateError(`${label} 含 NUL 字符`, 'INVALID_ROOT');
+  }
+  const slashed = toPosixPath(rawRoot.trim());
+  if (!slashed) {
+    throw new PackageGateError(`${label} 不能为空字符串（主包无 root，分包 root 必须为非空目录）`, 'INVALID_ROOT');
+  }
+  if (slashed.startsWith('/') || slashed.startsWith('//')) {
+    throw new PackageGateError(`${label} 禁止绝对路径：${rawRoot}`, 'INVALID_ROOT');
+  }
+  if (/^[A-Za-z]:/.test(slashed)) {
+    throw new PackageGateError(`${label} 禁止 Windows 盘符/绝对路径：${rawRoot}`, 'INVALID_ROOT');
+  }
+  if (/^[A-Za-z][A-Za-z0-9+.-]*:/.test(slashed)) {
+    throw new PackageGateError(`${label} 禁止 URI/协议 scheme 路径：${rawRoot}`, 'INVALID_ROOT');
+  }
+
+  const segments = slashed.split('/');
+  const cleanSegments = [];
+  for (const seg of segments) {
+    if (seg === '') continue;
+    if (seg === '.') {
+      throw new PackageGateError(`${label} 禁止包含 '.' 当前目录段（分包 root 必须指向明确子目录）：${rawRoot}`, 'INVALID_ROOT');
+    }
+    if (seg === '..') {
+      throw new PackageGateError(`${label} 禁止包含 '..' 路径穿越段：${rawRoot}`, 'INVALID_ROOT');
+    }
+    if (/[\x00-\x1f\x7f]/.test(seg) || /[<>:"|?*]/.test(seg)) {
+      throw new PackageGateError(`${label} 目录名含非法字符：${rawRoot}`, 'INVALID_ROOT');
+    }
+    cleanSegments.push(seg);
+  }
+  if (cleanSegments.length === 0) {
+    throw new PackageGateError(`${label} 规范化后为空（等价于整个包根目录），非法分包 root：${rawRoot}`, 'INVALID_ROOT');
+  }
+  return cleanSegments.join('/');
+}
+
+export function parseSubpackages(manifest, { sourceLabel = 'manifest' } = {}) {
+  if (manifest === null || manifest === undefined) return [];
+  if (typeof manifest !== 'object' || Array.isArray(manifest)) {
+    throw new PackageGateError(`${sourceLabel} 根节点必须是 JSON 对象`, 'INVALID_MANIFEST');
+  }
+  const hasLower = Object.prototype.hasOwnProperty.call(manifest, 'subpackages');
+  const hasUpper = Object.prototype.hasOwnProperty.call(manifest, 'subPackages');
+  if (hasLower && hasUpper) {
+    throw new PackageGateError(`${sourceLabel} 同时声明了 subpackages 与 subPackages，配置歧义，拒绝猜测`, 'INVALID_MANIFEST');
+  }
+  if (!hasLower && !hasUpper) return [];
+
+  const fieldName = hasLower ? 'subpackages' : 'subPackages';
+  const rawList = manifest[fieldName];
+  if (!Array.isArray(rawList)) {
+    throw new PackageGateError(`${sourceLabel}.${fieldName} 必须是数组，收到 ${rawList === null ? 'null' : typeof rawList}`, 'INVALID_MANIFEST');
+  }
+
+  const entries = [];
+  const roots = [];
+  const names = new Set();
+  for (let i = 0; i < rawList.length; i += 1) {
+    const item = rawList[i];
+    const itemLabel = `${sourceLabel}.${fieldName}[${i}]`;
+    if (!item || typeof item !== 'object' || Array.isArray(item)) {
+      throw new PackageGateError(`${itemLabel} 必须是对象 { root, name?, independent? }`, 'INVALID_MANIFEST');
+    }
+    const root = normalizeSubpackageRoot(item.root, `${itemLabel}.root`);
+    if (item.independent !== undefined && typeof item.independent !== 'boolean') {
+      throw new PackageGateError(`${itemLabel}.independent 必须是布尔值（true/false），收到 ${JSON.stringify(item.independent)}`, 'INVALID_MANIFEST');
+    }
+    if (item.name !== undefined && typeof item.name !== 'string') {
+      throw new PackageGateError(`${itemLabel}.name 必须是字符串`, 'INVALID_MANIFEST');
+    }
+    for (const prev of roots) {
+      if (prev === root) {
+        throw new PackageGateError(`分包 root 重复声明：${root}`, 'DUPLICATE_SUBPACKAGE_ROOT');
+      }
+      if (prev.startsWith(`${root}/`) || root.startsWith(`${prev}/`)) {
+        throw new PackageGateError(`分包 root 目录前缀重叠包含（docs/07 §2.2 第 71 行判为配置非法）：'${prev}' 与 '${root}'`, 'OVERLAPPING_SUBPACKAGE_ROOT');
+      }
+    }
+    const name = item.name !== undefined && item.name !== '' ? item.name : root;
+    if (names.has(name)) {
+      throw new PackageGateError(`${itemLabel}.name 与其他分包重名：${name}（wx.loadSubpackage / preloadRule 按 name 寻址，必须唯一）`, 'DUPLICATE_SUBPACKAGE_NAME');
+    }
+    roots.push(root);
+    names.add(name);
+    entries.push({
+      index: i,
+      root,
+      rootPrefix: `${root}/`,
+      name,
+      independent: item.independent === true,
+    });
+  }
+  return entries;
+}
+
+function parseJsonText(text, label) {
+  const normalized = String(text).replace(/^\uFEFF/, '').replace(/\r\n?/g, '\n');
+  try {
+    const parsed = JSON.parse(normalized);
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      throw new PackageGateError(`${label} 的 JSON 根节点必须是对象`, 'INVALID_MANIFEST');
+    }
+    return parsed;
+  } catch (err) {
+    if (err instanceof PackageGateError) throw err;
+    throw new PackageGateError(`${label} JSON 解析失败：${err.message}`, 'INVALID_MANIFEST');
+  }
+}
+
+export function loadPackageManifest(manifestPath) {
+  if (typeof manifestPath !== 'string' || !manifestPath.trim()) {
+    throw new PackageGateError('loadPackageManifest 需要非空文件路径字符串', 'INVALID_MANIFEST');
+  }
+  const absPath = path.resolve(manifestPath);
+  let stat;
+  try {
+    stat = fs.statSync(absPath);
+  } catch (err) {
+    throw new PackageGateError(`无法读取 manifest 文件 ${absPath}：${err.message}`, 'MANIFEST_NOT_FOUND');
+  }
+  if (!stat.isFile()) {
+    throw new PackageGateError(`manifest 路径不是普通文件：${absPath}`, 'INVALID_MANIFEST');
+  }
+  let text;
+  try {
+    text = fs.readFileSync(absPath, 'utf8');
+  } catch (err) {
+    throw new PackageGateError(`读取 manifest 失败 ${absPath}：${err.message}`, 'INVALID_MANIFEST');
+  }
+  const manifest = parseJsonText(text, absPath);
+  const subpackages = parseSubpackages(manifest, { sourceLabel: path.basename(absPath) });
+  return {
+    path: absPath,
+    manifest,
+    subpackages,
+    field: Object.prototype.hasOwnProperty.call(manifest, 'subpackages') ? 'subpackages'
+      : (Object.prototype.hasOwnProperty.call(manifest, 'subPackages') ? 'subPackages' : null),
+  };
+}
+
+export function matchSubpackageForFile(relPath, subpackages) {
+  const normalizedFile = toPosixPath(relPath).replace(/^\/+/, '');
+  let matched = null;
+  for (const sub of subpackages) {
+    if (normalizedFile.startsWith(sub.rootPrefix)) {
+      if (matched) {
+        throw new PackageGateError(`文件 ${relPath} 同时命中多个分包 root：'${matched.root}' 与 '${sub.root}'`, 'OVERLAPPING_SUBPACKAGE_ROOT');
+      }
+      matched = sub;
+    }
+  }
+  return matched || null;
+}
+
+function assignFilesToPackages(files, subpackages) {
+  const subBuckets = new Map(subpackages.map((sub) => [sub.root, { sub, files: [] }]));
+  const mainFiles = [];
+  let mainBytes = 0;
+  let totalBytes = 0;
+
+  for (const file of files) {
+    const sub = matchSubpackageForFile(file.path, subpackages);
+    file.ownerType = sub ? (sub.independent ? 'independent-subpackage' : 'subpackage') : 'main';
+    file.subpackageRoot = sub ? sub.root : null;
+    file.subpackageName = sub ? sub.name : null;
+    file.kind = classifyFileKind(file.path);
+    file.ext = classifyFileExtension(file.path);
+
+    totalBytes += file.bytes;
+    if (sub) {
+      subBuckets.get(sub.root).files.push(file);
+    } else {
+      mainBytes += file.bytes;
+      mainFiles.push(file);
+    }
+  }
+
+  const byBytesDesc = (a, b) => (b.bytes - a.bytes) || (a.path < b.path ? -1 : (a.path > b.path ? 1 : 0));
+  const topN = (list, n = DEFAULT_TOP_FILES_LIMIT) => [...list].sort(byBytesDesc).slice(0, n).map(summarizeTopFile);
+
+  const groupByExt = (targetFiles) => {
+    const map = new Map();
+    for (const f of targetFiles) {
+      let entry = map.get(f.ext);
+      if (!entry) {
+        entry = { ext: f.ext, bytes: 0, fileCount: 0, kinds: {} };
+        map.set(f.ext, entry);
+      }
+      entry.bytes += f.bytes;
+      entry.fileCount += 1;
+      entry.kinds[f.kind] = (entry.kinds[f.kind] || 0) + f.bytes;
+    }
+    return [...map.values()].sort((a, b) => (b.bytes - a.bytes) || (a.ext < b.ext ? -1 : 1));
+  };
+
+  const groupByKind = (targetFiles) => {
+    const map = new Map();
+    for (const f of targetFiles) {
+      let entry = map.get(f.kind);
+      if (!entry) {
+        entry = { kind: f.kind, bytes: 0, fileCount: 0 };
+        map.set(f.kind, entry);
+      }
+      entry.bytes += f.bytes;
+      entry.fileCount += 1;
+    }
+    return [...map.values()].sort((a, b) => (b.bytes - a.bytes) || (a.kind < b.kind ? -1 : 1));
+  };
+
+  const summarizeBucket = (bucketFiles) => {
+    let bytes = 0;
+    for (const f of bucketFiles) bytes += f.bytes;
+    return {
+      bytes,
+      fileCount: bucketFiles.length,
+      byExtension: groupByExt(bucketFiles),
+      byKind: groupByKind(bucketFiles),
+      topFiles: topN(bucketFiles, DEFAULT_TOP_FILES_LIMIT),
+    };
+  };
+
+  const subSummaries = subpackages.map((sub) => {
+    const bucketFiles = subBuckets.get(sub.root).files;
+    const bucket = summarizeBucket(bucketFiles);
+    return {
+      root: sub.root,
+      name: sub.name,
+      independent: sub.independent,
+      bytes: bucket.bytes,
+      fileCount: bucket.fileCount,
+      byExtension: bucket.byExtension,
+      byKind: bucket.byKind,
+      topFiles: bucket.topFiles,
+    };
+  });
+
+  const air1Files = files.filter((f) => f.kind === 'air1').map((f) => ({ path: f.path, bytes: f.bytes, ownerType: f.ownerType, subpackageRoot: f.subpackageRoot, subpackageName: f.subpackageName }));
+  const jsFiles = files.filter((f) => f.kind === 'js').map((f) => ({ path: f.path, bytes: f.bytes, ownerType: f.ownerType, subpackageRoot: f.subpackageRoot, subpackageName: f.subpackageName }));
+
+  return {
+    main: summarizeBucket(mainFiles),
+    subpackages: subSummaries,
+    independentSubpackages: subSummaries.filter((s) => s.independent),
+    normalSubpackages: subSummaries.filter((s) => !s.independent),
+    mainBytes,
+    mainFileCount: mainFiles.length,
+    totalBytes,
+    totalFileCount: files.length,
+    allFilesSorted: [...files].sort(byBytesDesc),
+    extensionSummary: groupByExt(files),
+    kindSummary: groupByKind(files),
+    air1Files,
+    jsFiles,
+    packageFiles: files,
+    subpackageConfigs: subpackages.map((s) => ({ root: s.root, rootPrefix: s.rootPrefix, name: s.name, independent: s.independent })),
+  };
+}
+
+function summarizeTopFile(f) {
+  return {
+    path: f.path,
+    bytes: f.bytes,
+    ext: f.ext || classifyFileExtension(f.path),
+    kind: f.kind || classifyFileKind(f.path),
+    ownerType: f.ownerType || 'main',
+    subpackageRoot: f.subpackageRoot ?? null,
+    subpackageName: f.subpackageName ?? null,
+  };
+}
+
+function normalizeFilesInput(files) {
+  if (!Array.isArray(files)) {
+    throw new PackageGateError('inspectWxPackageFiles 需要 files 数组（元素为 { path, bytes }）', 'INVALID_FILES');
+  }
+  const seen = new Set();
+  const out = [];
+  for (const item of files) {
+    if (!item || typeof item !== 'object' || Array.isArray(item)) {
+      throw new PackageGateError('files 元素必须是 { path, bytes } 对象', 'INVALID_FILES');
+    }
+    let norm;
+    try {
+      norm = normalizeZipEntryName(item.path);
+    } catch (err) {
+      throw new PackageGateError(`文件路径非法：${err.message}`, 'INVALID_FILE_PATH');
+    }
+    if (norm.isDirectory || norm.path === null) {
+      throw new PackageGateError(`文件清单中出现目录或空路径条目：${item.path}`, 'INVALID_FILES');
+    }
+    const bytes = item.bytes;
+    if (typeof bytes !== 'number' || !Number.isSafeInteger(bytes) || bytes < 0) {
+      throw new PackageGateError(`文件 ${norm.path} 的 bytes 必须是非负安全整数，收到 ${bytes}`, 'INVALID_FILES');
+    }
+    if (seen.has(norm.path)) {
+      throw new PackageGateError(`文件清单中存在重复路径：${norm.path}`, 'INVALID_FILES');
+    }
+    seen.add(norm.path);
+    const entry = { path: norm.path, bytes };
+    if (typeof item.readText === 'function') entry.readText = item.readText;
+    out.push(entry);
+  }
+  out.sort((a, b) => (a.path < b.path ? -1 : (a.path > b.path ? 1 : 0)));
+  return out;
+}
+
+function normalizeManifestInput(manifest) {
+  if (manifest === undefined || manifest === null) {
+    return { manifest: null, subpackages: [], manifestPath: null };
+  }
+  if (typeof manifest === 'string') {
+    const loaded = loadPackageManifest(manifest);
+    return { manifest: loaded.manifest, subpackages: loaded.subpackages, manifestPath: loaded.path };
+  }
+  if (typeof manifest !== 'object' || Array.isArray(manifest)) {
+    throw new PackageGateError('manifest 参数必须是 JSON 对象或 game.json 文件路径', 'INVALID_MANIFEST');
+  }
+  const subpackages = parseSubpackages(manifest, { sourceLabel: 'manifest' });
+  return { manifest, subpackages, manifestPath: null };
+}
+
+export function inspectWxPackageFiles(files, options = {}) {
+  const normalizedFiles = normalizeFilesInput(files);
+  const { manifest, subpackages, manifestPath } = normalizeManifestInput(options.manifest);
+  const attribution = assignFilesToPackages(normalizedFiles, subpackages);
+  const ignoredPaths = Array.isArray(options.ignoredPaths) ? [...options.ignoredPaths] : [];
+  return {
+    schemaVersion: PACKAGE_GATE_SCHEMA_VERSION,
+    source: options.source || { type: 'files', path: null },
+    manifest: manifest ? {
+      path: manifestPath,
+      subpackagesField: Object.prototype.hasOwnProperty.call(manifest, 'subpackages') ? 'subpackages'
+        : (Object.prototype.hasOwnProperty.call(manifest, 'subPackages') ? 'subPackages' : null),
+      subpackageCount: subpackages.length,
+    } : null,
+    ignoredPaths,
+    stats: attribution,
+    symlinkEntries: Array.isArray(options.symlinkEntries) ? options.symlinkEntries : [],
+  };
+}
+
+function walkDirectory(absDir, rootDir, outFiles, symlinkEntries) {
+  let entries;
+  try {
+    entries = fs.readdirSync(absDir, { withFileTypes: true });
+  } catch (err) {
+    throw new PackageGateError(`读取目录失败 ${absDir}：${err.message}`, 'IO_ERROR');
+  }
+  entries.sort((a, b) => (a.name < b.name ? -1 : (a.name > b.name ? 1 : 0)));
+  for (const entry of entries) {
+    const full = path.join(absDir, entry.name);
+    if (entry.isSymbolicLink()) {
+      let targetStat;
+      try {
+        targetStat = fs.statSync(full);
+      } catch {
+        throw new PackageGateError(`目录中包含悬空符号链接（拒绝跳过以免漏算包体）：${full}`, 'UNSAFE_SYMLINK');
+      }
+      if (!targetStat.isFile()) {
+        throw new PackageGateError(`目录中包含指向目录/特殊文件的符号链接，拒绝跟随以防逃逸或死循环：${full}`, 'UNSAFE_SYMLINK');
+      }
+      symlinkEntries.push(toPosixPath(path.relative(rootDir, full)));
+      outFiles.push({ path: toPosixPath(path.relative(rootDir, full)), bytes: targetStat.size });
+      continue;
+    }
+    if (entry.isDirectory()) {
+      if (entry.name === '.git') continue;
+      walkDirectory(full, rootDir, outFiles, symlinkEntries);
+      continue;
+    }
+    if (!entry.isFile()) {
+      throw new PackageGateError(`目录中包含非常规文件（如 FIFO/设备文件），拒绝统计：${full}`, 'UNSUPPORTED_FILE_TYPE');
+    }
+    let stat;
+    try {
+      stat = fs.statSync(full);
+    } catch (err) {
+      throw new PackageGateError(`stat 文件失败 ${full}：${err.message}`, 'IO_ERROR');
+    }
+    const rel = toPosixPath(path.relative(rootDir, full));
+    outFiles.push({ path: rel, bytes: stat.size });
+  }
+}
+
+function detectManifestInDir(rootDir) {
+  for (const candidate of ['game.json', 'app.json']) {
+    const full = path.join(rootDir, candidate);
+    if (fs.existsSync(full) && fs.statSync(full).isFile()) return full;
+  }
+  return null;
+}
+
+export function inspectWxPackageDir(dirPath, options = {}) {
+  if (typeof dirPath !== 'string' || !dirPath.trim()) {
+    throw new PackageGateError('inspectWxPackageDir 需要非空目录路径', 'DIR_NOT_FOUND');
+  }
+  const rootDir = path.resolve(dirPath);
+  let stat;
+  try {
+    stat = fs.statSync(rootDir);
+  } catch (err) {
+    throw new PackageGateError(`目录不存在或不可访问：${rootDir}（${err.message}）`, 'DIR_NOT_FOUND');
+  }
+  if (!stat.isDirectory()) {
+    throw new PackageGateError(`--dir 路径不是目录：${rootDir}`, 'DIR_NOT_FOUND');
+  }
+
+  const files = [];
+  const symlinkEntries = [];
+  walkDirectory(rootDir, rootDir, files, symlinkEntries);
+  attachTextReadersForDir(files, rootDir);
+
+  let manifestPath = null;
+  if (options.manifest !== undefined && options.manifest !== null) {
+    manifestPath = typeof options.manifest === 'string' ? path.resolve(options.manifest) : null;
+  } else {
+    manifestPath = detectManifestInDir(rootDir);
+  }
+
+  let inspection;
+  if (manifestPath) {
+    const loaded = loadPackageManifest(manifestPath);
+    inspection = inspectWxPackageFiles(files, {
+      ...options,
+      manifest: loaded.manifest,
+      source: { type: 'dir', path: rootDir },
+      symlinkEntries,
+    });
+    inspection.manifest.path = loaded.path;
+    inspection.manifest.field = loaded.field;
+  } else {
+    inspection = inspectWxPackageFiles(files, {
+      ...options,
+      manifest: null,
+      source: { type: 'dir', path: rootDir },
+      symlinkEntries,
+    });
+  }
+  return inspection;
+}
+
+export function inspectWxPackageZip(zipPath, options = {}) {
+  if (typeof zipPath !== 'string' || !zipPath.trim()) {
+    throw new PackageGateError('inspectWxPackageZip 需要非空 zip 文件路径', 'INVALID_ZIP');
+  }
+  const absZip = path.resolve(zipPath);
+  let archive;
+  try {
+    archive = parseZipArchive(absZip);
+  } catch (err) {
+    if (err instanceof PackageGateError || err instanceof ZipPackageError) throw err;
+    throw new PackageGateError(`读取 ZIP 失败：${err.message}`, err.code || 'INVALID_ZIP');
+  }
+
+  const findInZip = (relName) => archive.files.find((f) => f.path === relName) || null;
+  const findWrappedManifest = () => {
+    const candidates = archive.files.filter((f) => {
+      const depth = f.path.split('/').length;
+      return depth === 2 && (f.path.endsWith('/game.json') || f.path.endsWith('/app.json'));
+    });
+    if (candidates.length === 0) return null;
+    const prefixes = [...new Set(candidates.map((f) => f.path.split('/')[0]))];
+    if (prefixes.length > 1) return null;
+    const prefix = `${prefixes[0]}/`;
+    if (archive.files.some((f) => !f.path.startsWith(prefix))) return null;
+    return findInZip(`${prefixes[0]}/game.json`) || findInZip(`${prefixes[0]}/app.json`);
+  };
+
+  let manifestEntry = null;
+  let manifestObject = null;
+  let manifestLabel = null;
+  let manifestSourcePath = null;
+  let manifestPathFromOption = false;
+
+  if (options.manifest !== undefined && options.manifest !== null) {
+    const rawManifest = options.manifest;
+    manifestPathFromOption = true;
+    if (typeof rawManifest === 'string') {
+      const normOpt = toPosixPath(rawManifest).replace(/^\.\//, '');
+      manifestEntry = findInZip(normOpt);
+      if (!manifestEntry) {
+        const absCandidate = path.resolve(rawManifest);
+        if (fs.existsSync(absCandidate)) {
+          const loaded = loadPackageManifest(absCandidate);
+          manifestObject = loaded.manifest;
+          manifestSourcePath = loaded.path;
+        } else {
+          throw new PackageGateError(`找不到 --manifest 指定的配置文件（ZIP 内或磁盘均不存在）：${rawManifest}`, 'MANIFEST_NOT_FOUND');
+        }
+      } else {
+        manifestLabel = `zip:${manifestEntry.path} (--manifest)`;
+      }
+    } else if (typeof rawManifest === 'object' && !Array.isArray(rawManifest)) {
+      manifestObject = rawManifest;
+    } else {
+      throw new PackageGateError('--manifest 参数必须是文件路径字符串或 JSON 对象', 'INVALID_MANIFEST');
+    }
+  } else {
+    manifestEntry = findInZip('game.json') || findInZip('app.json') || findWrappedManifest() || null;
+    if (manifestEntry) {
+      manifestLabel = `zip:${manifestEntry.path}${manifestEntry.path !== 'game.json' && manifestEntry.path !== 'app.json' ? ' (auto-detected wrapper root)' : ''}`;
+    }
+  }
+
+  let wrapperPrefix = '';
+  if (manifestEntry && !manifestPathFromOption) {
+    const slashIdx = manifestEntry.path.lastIndexOf('/');
+    if (slashIdx > 0) wrapperPrefix = manifestEntry.path.slice(0, slashIdx + 1);
+  }
+
+  let rawFiles = readZipFiles(archive);
+  if (wrapperPrefix) {
+    rawFiles = rawFiles.map((f) => ({ path: f.path.slice(wrapperPrefix.length), bytes: f.bytes }));
+  }
+
+  let manifest = manifestObject;
+  if (!manifest && manifestEntry) {
+    let bytes;
+    try {
+      bytes = readZipEntryData(archive, manifestEntry);
+    } catch (err) {
+      throw new PackageGateError(`解压 ZIP 内 manifest ${manifestEntry.path} 失败：${err.message}`, err.code || 'INVALID_ZIP');
+    }
+    let text;
+    try {
+      text = new TextDecoder('utf-8', { fatal: true }).decode(bytes);
+    } catch {
+      throw new PackageGateError(`ZIP 内 ${manifestEntry.path} 不是合法 UTF-8 文本`, 'INVALID_MANIFEST');
+    }
+    manifest = parseJsonText(text, `zip:${manifestEntry.path}`);
+  }
+
+  const dataCache = new Map();
+  for (const f of rawFiles) {
+    f.readText = () => {
+      if (!dataCache.has(f.path)) {
+        const entry = findInZip(wrapperPrefix ? `${wrapperPrefix}${f.path}` : f.path);
+        if (!entry) throw new PackageGateError(`ZIP entry 消失：${f.path}`, 'INVALID_ZIP');
+        dataCache.set(f.path, readZipEntryData(archive, entry).toString('utf8'));
+      }
+      return dataCache.get(f.path);
+    };
+  }
+
+  const inspection = inspectWxPackageFiles(rawFiles, {
+    ...options,
+    manifest,
+    source: { type: 'zip', path: absZip },
+    symlinkEntries: archive.symlinkEntries,
+  });
+  if (manifestLabel) inspection.manifest.path = manifestLabel;
+  else if (manifestSourcePath) inspection.manifest.path = manifestSourcePath;
+  inspection.zipMeta = { ...zipMetaSummary(archive), wrapperPrefix: wrapperPrefix || null };
+  return inspection;
+}
+
+function readZipFiles(archive) {
+  const files = [];
+  for (const entry of archive.files) {
+    let data;
+    try {
+      data = readZipEntryData(archive, entry);
+    } catch (err) {
+      if (err instanceof ZipPackageError) throw err;
+      throw new PackageGateError(`读取 ZIP entry 失败：${err.message}`, err.code || 'INVALID_ZIP');
+    }
+    files.push({ path: entry.path, bytes: data.length });
+  }
+  return files;
+}
+
+function zipMetaSummary(archive) {
+  return {
+    archiveBytes: archive.archiveBytes,
+    comment: archive.comment || '',
+    entryCount: archive.entryCount,
+    fileCount: archive.fileCount,
+    compressedBytes: archive.compressedBytes,
+    uncompressedBytes: archive.uncompressedBytes,
+    zip64: archive.zip64,
+    symlinkCount: archive.symlinkEntries.length,
+  };
+}
+
+export function normalizeLimits(overrides) {
+  const limits = { ...DEFAULT_LIMITS };
+  if (overrides !== undefined && overrides !== null) {
+    if (typeof overrides !== 'object' || Array.isArray(overrides)) {
+      throw new PackageGateError('limits 覆盖参数必须是对象', 'INVALID_LIMITS');
+    }
+    for (const key of Object.keys(DEFAULT_LIMITS)) {
+      if (overrides[key] !== undefined) {
+        const val = overrides[key];
+        if (typeof val !== 'number' || !Number.isSafeInteger(val) || val < 0) {
+          throw new PackageGateError(`limits.${key} 必须是非负安全整数，收到 ${val}`, 'INVALID_LIMITS');
+        }
+        limits[key] = val;
+      }
+    }
+  }
+  return limits;
+}
+
+// 从 JS 源码中提取静态模块引用说明符（require('...') / import ... from '...' / import('...') / export ... from '...'）。
+// 采用纯静态正则扫描匹配模块说明符，绝不执行或求值任何包内代码。
+export function extractStaticModuleSpecifiers(sourceText) {
+  const text = String(sourceText);
+  const specifiers = [];
+  const patterns = [
+    /\brequire\s*\(\s*(['"])([^'"\r\n]+)\1\s*\)/g,
+    /\bimport\s*\(\s*(['"])([^'"\r\n]+)\1\s*\)/g,
+    /\b(?:import|export)\s+(?:[\s\S]*?\s+from\s+)?(['"])([^'"\r\n]+)\1/g,
+  ];
+  for (const re of patterns) {
+    let m;
+    while ((m = re.exec(text)) !== null) {
+      specifiers.push(m[2]);
+    }
+  }
+  return [...new Set(specifiers)];
+}
+
+function resolveRelativeRef(fromRelFile, specifier) {
+  const cleanSpec = specifier.split('?')[0].split('#')[0];
+  const fromDir = path.posix.dirname(toPosixPath(fromRelFile));
+  const joined = path.posix.normalize(path.posix.join(fromDir, toPosixPath(cleanSpec))).replace(/^\.\//, '');
+  return joined.replace(/^\.\//, '');
+}
+
+function fileExistsInPackage(fileSet, relPath) {
+  if (fileSet.has(relPath)) return relPath;
+  for (const ext of ['.js', '.mjs', '.json']) {
+    if (fileSet.has(`${relPath}${ext}`)) return `${relPath}${ext}`;
+  }
+  for (const ext of ['.js', '.mjs', '.json']) {
+    if (fileSet.has(`${relPath}/index${ext}`)) return `${relPath}/index${ext}`;
+  }
+  return null;
+}
+
+export function evaluateIndependentReferences(packageFiles, subpackages, options = {}) {
+  const independentSubs = (subpackages || []).filter((s) => s.independent);
+  const maxBytesToScan = options.maxJsScanBytes || (4 * MiB);
+  if (independentSubs.length === 0) {
+    return { performed: true, checkedSubpackages: 0, checkedJsFiles: 0, skippedLargeJsFiles: 0, violations: [], note: '无 independent 分包' };
+  }
+
+  const readable = packageFiles.filter((f) => typeof f.readText === 'function');
+  if (readable.length === 0) {
+    return {
+      performed: false,
+      checkedSubpackages: 0,
+      checkedJsFiles: 0,
+      skippedLargeJsFiles: 0,
+      violations: [],
+      note: '调用方未提供文件文本读取器（纯文件清单输入），未执行独立分包外部引用静态扫描；目录/ZIP 模式默认开启',
+    };
+  }
+
+  const allPaths = new Set(packageFiles.map((f) => f.path));
+  const violations = [];
+  let checkedJsFiles = 0;
+  let skippedLargeJsFiles = 0;
+
+  for (const sub of independentSubs) {
+    const subJs = packageFiles.filter((f) => f.path.startsWith(sub.rootPrefix) && classifyFileKind(f.path) === 'js');
+    for (const file of subJs) {
+      if (file.bytes > maxBytesToScan) {
+        skippedLargeJsFiles += 1;
+        violations.push({
+          code: 'INDEPENDENT_SUBPACKAGE_JS_TOO_LARGE_TO_SCAN',
+          subpackageRoot: sub.root,
+          file: file.path,
+          specifier: null,
+          resolvedTarget: null,
+          targetOwner: null,
+          message: `独立分包 '${sub.root}' 内 JS 文件 ${file.path} (${file.bytes} B) 超过静态引用扫描上限 ${maxBytesToScan} B，拒绝盲放过（保守判 fail）`,
+        });
+        continue;
+      }
+      let text;
+      try {
+        text = file.readText();
+      } catch (err) {
+        violations.push({
+          code: 'INDEPENDENT_SUBPACKAGE_JS_READ_FAILED',
+          subpackageRoot: sub.root,
+          file: file.path,
+          specifier: null,
+          resolvedTarget: null,
+          targetOwner: null,
+          message: `独立分包 '${sub.root}' 内 JS 文件 ${file.path} 读取失败：${err.message}`,
+        });
+        continue;
+      }
+      checkedJsFiles += 1;
+      const specifiers = extractStaticModuleSpecifiers(text);
+      for (const spec of specifiers) {
+        if (/^(?:node:|wx:|https?:\/\/)/.test(spec)) {
+          if (/^https?:\/\//.test(spec)) {
+            violations.push({
+              code: 'INDEPENDENT_SUBPACKAGE_REMOTE_SCRIPT_REF',
+              subpackageRoot: sub.root,
+              file: file.path,
+              specifier: spec,
+              resolvedTarget: spec,
+              targetOwner: 'remote',
+              message: `独立分包 '${sub.root}' 的 ${file.path} 引用了远程脚本 ${spec}（小游戏 JSVM 禁止远程代码执行）`,
+            });
+          }
+          continue;
+        }
+        if (spec.startsWith('/') || spec.startsWith('\\')) {
+          violations.push({
+            code: 'INDEPENDENT_SUBPACKAGE_ABSOLUTE_REF',
+            subpackageRoot: sub.root,
+            file: file.path,
+            specifier: spec,
+            resolvedTarget: spec,
+            targetOwner: 'main',
+            message: `独立分包 '${sub.root}' 的 ${file.path} 使用绝对代码包路径引用 '${spec}'（指向主包命名空间，违反独立分包自包含约束）`,
+          });
+          continue;
+        }
+        if (!spec.startsWith('.')) {
+          continue;
+        }
+        const resolvedBase = resolveRelativeRef(file.path, spec);
+        const resolved = fileExistsInPackage(allPaths, resolvedBase) || resolvedBase;
+        if (!resolved.startsWith(sub.rootPrefix)) {
+          const ownerFile = packageFiles.find((f) => f.path === resolved);
+          const targetOwner = ownerFile ? ownerFile.ownerType : 'main';
+          violations.push({
+            code: 'INDEPENDENT_SUBPACKAGE_EXTERNAL_REF',
+            subpackageRoot: sub.root,
+            file: file.path,
+            specifier: spec,
+            resolvedTarget: resolved,
+            targetOwner,
+            message: `独立分包 '${sub.root}' (${sub.name}) 内的 ${file.path} 静态引用 '${spec}'（解析为 '${resolved}'，归属 ${ownerFile ? ownerFile.ownerType : '主包'}），违反 docs/07:27,51「独立分包不能依赖主包和其他分包中的 js 文件与资源文件」（若确需下载主包请用官方 wx.loadSubpackage({ name: '__GAME__' }) 流程并在真机验证）`,
+          });
+        }
+      }
+    }
+  }
+
+  return {
+    performed: true,
+    checkedSubpackages: independentSubs.length,
+    checkedJsFiles,
+    skippedLargeJsFiles,
+    violations,
+    note: '静态扫描 independent 分包内 JS 的 require/import 相对路径引用是否越出本分包 root（docs/07:27,51）',
+  };
+}
+
+function attachTextReadersForDir(files, rootDir) {
+  for (const f of files) {
+    const full = path.join(rootDir, f.path);
+    f.readText = () => fs.readFileSync(full, 'utf8');
+  }
+}
+
+export function evaluateWxPackageSizes(input, options = {}) {
+  const inspection = input && input.stats && Array.isArray(input.stats.subpackages)
+    ? input
+    : (Array.isArray(input) ? inspectWxPackageFiles(input, options) : input);
+
+  let stats;
+  if (inspection && inspection.stats && Array.isArray(inspection.stats.subpackages)) {
+    stats = inspection.stats;
+  } else if (inspection && typeof inspection === 'object' && typeof inspection.mainBytes === 'number') {
+    stats = inspection;
+  } else {
+    throw new PackageGateError('evaluateWxPackageSizes 需要 inspectWxPackage* 的返回结果（含 stats）', 'INVALID_INPUT');
+  }
+
+  const limits = normalizeLimits(options.limits);
+  const warningThresholds = {
+    ...DEFAULT_WARNING_THRESHOLDS,
+    ...(options.warningThresholds || {}),
+  };
+
+  const failures = [];
+  const warnings = [];
+
+  const mainPass = stats.mainBytes <= limits.mainBytes;
+  if (!mainPass) {
+    failures.push({
+      kind: 'main',
+      code: 'MAIN_PACKAGE_OVER_LIMIT',
+      root: null,
+      name: 'main',
+      message: `主包超出平台上限：实际 ${stats.mainBytes} B，上限 ${limits.mainBytes} B，超出 ${stats.mainBytes - limits.mainBytes} B`,
+      bytes: stats.mainBytes,
+      limitBytes: limits.mainBytes,
+      overBy: stats.mainBytes - limits.mainBytes,
+      severity: 'fail',
+      ruleSource: 'official-platform-limit (docs/07:48, docs/06:349)',
+    });
+  } else if (stats.mainBytes > warningThresholds.mainHeadroomWarningBytes) {
+    warnings.push({
+      code: 'MAIN_PACKAGE_HEADROOM_WARNING',
+      message: `主包 ${stats.mainBytes} B 已超过 audit 自检警戒线 ${warningThresholds.mainHeadroomWarningBytes} B (3.8 MiB)，距 4 MiB 平台硬限余量不足 5%（仅提示，不 fail）`,
+      bytes: stats.mainBytes,
+      warningThresholdBytes: warningThresholds.mainHeadroomWarningBytes,
+      limitBytes: limits.mainBytes,
+    });
+  }
+
+  const totalPass = stats.totalBytes <= limits.totalBytes;
+  if (!totalPass) {
+    failures.push({
+      kind: 'total',
+      code: 'TOTAL_PACKAGE_OVER_LIMIT',
+      root: null,
+      name: 'total',
+      message: `主包+分包总大小超出平台上限：实际 ${stats.totalBytes} B，上限 ${limits.totalBytes} B，超出 ${stats.totalBytes - limits.totalBytes} B`,
+      bytes: stats.totalBytes,
+      limitBytes: limits.totalBytes,
+      overBy: stats.totalBytes - limits.totalBytes,
+      severity: 'fail',
+      ruleSource: 'official-platform-limit (docs/07:49, docs/06:349)',
+    });
+  }
+
+  const allSubResults = stats.subpackages.map((sub) => {
+    const limit = sub.independent ? limits.independentSubpackageBytes : limits.subpackageBytes;
+    const pass = sub.bytes <= limit;
+    const overBy = Math.max(0, sub.bytes - limit);
+    const result = {
+      root: sub.root,
+      name: sub.name,
+      independent: Boolean(sub.independent),
+      bytes: sub.bytes,
+      fileCount: sub.fileCount,
+      limitBytes: limit,
+      pass,
+      overBy,
+      ruleKind: sub.independent ? 'independent-subpackage-official-limit' : 'normal-subpackage-audit-engineering-budget',
+    };
+    if (!pass) {
+      failures.push({
+        kind: sub.independent ? 'independent-subpackage' : 'subpackage',
+        code: sub.independent ? 'INDEPENDENT_SUBPACKAGE_OVER_LIMIT' : 'SUBPACKAGE_BUDGET_OVER_LIMIT',
+        root: sub.root,
+        name: sub.name,
+        message: sub.independent
+          ? `独立分包 '${sub.name}' (${sub.root}) 超出 4 MiB 平台硬限：实际 ${sub.bytes} B，超出 ${overBy} B`
+          : `普通分包 '${sub.name}' (${sub.root}) 超出 audit 自加严工程预算（默认 ≤4 MiB/个）：实际 ${sub.bytes} B，超出 ${overBy} B（官方虽不限单普通分包大小，docs/07:50,542 规定默认 fail；豁免须事先由 Chief/用户记入 docs/DECISIONS.md ADR）`,
+        bytes: sub.bytes,
+        limitBytes: limit,
+        overBy,
+        severity: 'fail',
+        ruleSource: sub.independent ? 'official-platform-limit (docs/07:51)' : 'audit-engineering-budget (docs/07:50, docs/07:542)',
+      });
+    }
+    return result;
+  });
+
+  const declaredSubSummaries = inspection && inspection.stats && Array.isArray(inspection.stats.subpackages)
+    ? inspection.stats.subpackages
+    : stats.subpackages;
+  for (const sub of declaredSubSummaries) {
+    if (sub.fileCount === 0) {
+      warnings.push({
+        code: 'SUBPACKAGE_ROOT_NO_MATCHING_FILES',
+        message: `分包 '${sub.name}' 声明的 root='${sub.root}' 在产物中未匹配到任何文件（0 B / 0 文件）——请核对 root 拼写、大小写或构建输出目录；其目录未匹配的文件会被计入主包`,
+        root: sub.root,
+        name: sub.name,
+        limitBytes: sub.limitBytes,
+      });
+    }
+  }
+
+  const independentRefs = (Array.isArray(stats.packageFiles) && Array.isArray(stats.subpackageConfigs))
+    ? evaluateIndependentReferences(stats.packageFiles, stats.subpackageConfigs)
+    : { performed: false, checkedSubpackages: 0, checkedJsFiles: 0, skippedLargeJsFiles: 0, violations: [], note: '无文件清单，未扫描' };
+  for (const v of independentRefs.violations) {
+    failures.push({
+      kind: 'independent-subpackage-reference',
+      code: v.code,
+      root: v.subpackageRoot,
+      name: v.subpackageRoot,
+      message: v.message,
+      file: v.file,
+      specifier: v.specifier,
+      resolvedTarget: v.resolvedTarget,
+      severity: 'fail',
+      ruleSource: 'official-independent-subpackage-self-containment (docs/07:27, docs/07:51)',
+    });
+  }
+
+  const subpackageResults = allSubResults.filter((s) => !s.independent);
+  const independentResults = allSubResults.filter((s) => {
+    if (!s.independent) return false;
+    if (independentRefs.violations.some((v) => v.subpackageRoot === s.root)) {
+      s.pass = false;
+    }
+    return true;
+  });
+
+  const mainEntry = {
+    root: null,
+    name: 'main',
+    independent: false,
+    bytes: stats.mainBytes,
+    fileCount: stats.mainFileCount,
+    limitBytes: limits.mainBytes,
+    pass: mainPass,
+    overBy: Math.max(0, stats.mainBytes - limits.mainBytes),
+  };
+  const totalEntry = {
+    root: null,
+    name: 'total',
+    independent: false,
+    bytes: stats.totalBytes,
+    fileCount: stats.totalFileCount,
+    limitBytes: limits.totalBytes,
+    pass: totalPass,
+    overBy: Math.max(0, stats.totalBytes - limits.totalBytes),
+  };
+
+  return {
+    schemaVersion: PACKAGE_GATE_SCHEMA_VERSION,
+    pass: failures.length === 0,
+    exitCode: failures.length === 0 ? 0 : 1,
+    source: inspection.source || null,
+    limits: { ...limits },
+    warningThresholds: { ...warningThresholds },
+    actual: {
+      mainBytes: stats.mainBytes,
+      totalBytes: stats.totalBytes,
+      main: mainEntry,
+      total: totalEntry,
+      subpackages: subpackageResults,
+      independentSubpackages: independentResults,
+      allSubpackages: allSubResults,
+      normalSubpackageOfficialCapBytes: null,
+    },
+    failures,
+    warnings,
+    independentReferences: independentRefs,
+    symlinkEntries: inspection.symlinkEntries || [],
+    zipMeta: inspection.zipMeta || null,
+    manifestInfo: inspection.manifest || null,
+    breakdown: {
+      fileCount: stats.totalFileCount,
+      main: stats.main,
+      subpackages: stats.subpackages.map((s) => ({
+        root: s.root,
+        name: s.name,
+        independent: s.independent,
+        bytes: s.bytes,
+        fileCount: s.fileCount,
+        byExtension: s.byExtension,
+        byKind: s.byKind,
+        topFiles: s.topFiles,
+      })),
+      extensionSummary: stats.extensionSummary,
+      kindSummary: stats.kindSummary,
+      topFiles: stats.allFilesSorted.slice(0, options.topFilesLimit || DEFAULT_TOP_FILES_LIMIT).map(summarizeTopFile),
+      air1: {
+        fileCount: stats.air1Files.length,
+        totalBytes: stats.air1Files.reduce((sum, f) => sum + f.bytes, 0),
+        inMainCount: stats.air1Files.filter((f) => f.ownerType === 'main').length,
+        inMainBytes: stats.air1Files.filter((f) => f.ownerType === 'main').reduce((sum, f) => sum + f.bytes, 0),
+        files: stats.air1Files,
+      },
+      js: {
+        fileCount: stats.jsFiles.length,
+        totalBytes: stats.jsFiles.reduce((sum, f) => sum + f.bytes, 0),
+        inMainCount: stats.jsFiles.filter((f) => f.ownerType === 'main').length,
+        inMainBytes: stats.jsFiles.filter((f) => f.ownerType === 'main').reduce((sum, f) => sum + f.bytes, 0),
+        files: stats.jsFiles,
+      },
+      compatibilityPackageEstimate: {
+        note: '基础库 <2.1.0 客户端下载整包兼容代码包，近似等于全部文件未压缩总和（docs/07:49）',
+        estimatedBytes: stats.totalBytes,
+      },
+    },
+  };
+}
+
+export function runPackageGate({ dir, zip, manifest, limits, topFilesLimit } = {}) {
+  if (dir && zip) {
+    throw new PackageGateError('--dir 与 --zip 互斥，请只指定一种输入来源', 'INVALID_ARGUMENTS');
+  }
+  if (!dir && !zip) {
+    throw new PackageGateError('必须指定 --dir <目录> 或 --zip <zip路径>', 'INVALID_ARGUMENTS');
+  }
+  const inspection = dir
+    ? inspectWxPackageDir(dir, { manifest })
+    : inspectWxPackageZip(zip, { manifest });
+  return evaluateWxPackageSizes(inspection, { limits, topFilesLimit });
+}
+
+function formatBytes(bytes) {
+  const mib = (bytes / MiB).toFixed(3);
+  return `${bytes} B (${mib} MiB)`;
+}
+
+export function formatPackageGateReport(result) {
+  const lines = [];
+  lines.push(`[wx-package-gate] schema=${result.schemaVersion} verdict=${result.pass ? 'PASS' : 'FAIL'} exitCode=${result.exitCode}`);
+  if (result.source) {
+    lines.push(`  source: ${result.source.type} ${result.source.path || ''}`.trimEnd());
+  }
+  lines.push('  rules (docs/07:48-51,542; docs/06:349):');
+  lines.push(`    main limit        : ${formatBytes(result.limits.mainBytes)} (official, 4 MiB)`);
+  lines.push(`    total limit       : ${formatBytes(result.limits.totalBytes)} (official, 30 MiB)`);
+  lines.push(`    indep sub limit   : ${formatBytes(result.limits.independentSubpackageBytes)} (official, 4 MiB)`);
+  lines.push(`    normal sub budget : ${formatBytes(result.limits.subpackageBytes)} (audit engineering budget, official cap = none; default fail, no CLI bypass)`);
+  lines.push(`    main warn line    : ${formatBytes(result.warningThresholds.mainHeadroomWarningBytes)} (advisory only)`);
+  lines.push('  packages:');
+  const m = result.actual.main;
+  lines.push(`    [${m.pass ? 'PASS' : 'FAIL'}] main                     ${formatBytes(m.bytes).padEnd(30)} files=${m.fileCount} overBy=${m.overBy}`);
+  for (const s of result.actual.allSubpackages) {
+    const label = s.independent ? 'independent-sub' : 'normal-sub     ';
+    lines.push(`    [${s.pass ? 'PASS' : 'FAIL'}] ${label} ${s.root.padEnd(20)} ${formatBytes(s.bytes).padEnd(30)} files=${s.fileCount} limit=${s.limitBytes} overBy=${s.overBy}`);
+  }
+  const t = result.actual.total;
+  lines.push(`    [${t.pass ? 'PASS' : 'FAIL'}] total (main+subs, est. <2.1.0 compat) ${formatBytes(t.bytes)} files=${t.fileCount} overBy=${t.overBy}`);
+
+  if (result.independentReferences) {
+    const ir = result.independentReferences;
+    lines.push(`  independent self-containment scan: performed=${ir.performed} subs=${ir.checkedSubpackages} jsFiles=${ir.checkedJsFiles} violations=${ir.violations.length}`);
+  }
+  if (result.failures.length > 0) {
+    lines.push('  FAILURES (hard fail, exit code 1):');
+    for (const f of result.failures) {
+      lines.push(`    - [${f.code}] ${f.message}`);
+    }
+  }
+  if (result.warnings.length > 0) {
+    lines.push('  WARNINGS (advisory):');
+    for (const w of result.warnings) {
+      lines.push(`    - [${w.code}] ${w.message}`);
+    }
+  }
+  lines.push('  top largest files:');
+  for (const f of result.breakdown.topFiles.slice(0, 20)) {
+    const owner = f.ownerType === 'main' ? 'main' : `${f.ownerType}:${f.subpackageRoot}`;
+    lines.push(`    ${String(f.bytes).padStart(10)} B  [${f.kind}] (${owner}) ${f.path}`);
+  }
+  const air1 = result.breakdown.air1;
+  lines.push(`  IR .air1 binaries: count=${air1.fileCount}, bytes=${air1.totalBytes}, inMain=${air1.inMainCount} files / ${air1.inMainBytes} B`);
+  if (air1.files.length > 0) {
+    for (const f of air1.files.slice(0, 20)) {
+      const owner = f.ownerType === 'main' ? 'main' : `${f.ownerType}:${f.subpackageRoot}`;
+      lines.push(`    ${String(f.bytes).padStart(10)} B  (${owner}) ${f.path}`);
+    }
+  }
+  lines.push(`  JS files: count=${result.breakdown.js.fileCount}, bytes=${result.breakdown.js.totalBytes}, inMain=${result.breakdown.js.inMainCount} files / ${result.breakdown.js.inMainBytes} B`);
+  lines.push('  note: sizes are uncompressed on-disk file byte sums (docs/07 §2.2). DevTools "预览时主包/分包上限调为 8M" does NOT raise official limits; keep it unchecked (docs/07:67).');
+  return lines.join('\n');
+}
+
+export function resolveCliExitCode() {
+  return 2;
+}
+
+export { ZipPackageError };
+
+export const WX_PACKAGE_GATE_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)));
