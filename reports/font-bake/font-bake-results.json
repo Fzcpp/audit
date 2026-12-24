@@ -1,0 +1,1310 @@
+{
+  "schema": "audit.font-bake-results/v1",
+  "generatedAt": "2026-12-24",
+  "environment": {
+    "sshHost": "audit-tencent",
+    "os": "Ubuntu 24.04 LTS (x86_64)",
+    "userAgent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) HeadlessChrome/140.0.7339.16 Safari/537.36",
+    "platform": "Linux x86_64",
+    "devicePixelRatio": 1,
+    "hardwareConcurrency": 4,
+    "chromiumInstancesOpened": 1,
+    "contextsClosed": 1,
+    "browserClosed": true,
+    "remoteTempDirRemoved": true,
+    "browserLockWrapper": "/usr/local/bin/audit-with-browser-lock",
+    "windowsLocalBrowserStarted": false,
+    "baseUrl": "http://127.0.0.1:41819/"
+  },
+  "summary": {
+    "allWidthPass": true,
+    "allGenerationPass": true,
+    "maxErrorAcrossAllRecordsPx": 0.00018310546875,
+    "maxP95AcrossAllRecordsPx": 0.0001220703125
+  },
+  "totals": {
+    "fileCount": 15,
+    "totalBytes": 631708,
+    "totalKB": 616.902,
+    "allWidthPass": true,
+    "allGenerationPass": true,
+    "overallPass": true
+  },
+  "records": [
+    {
+      "id": "dejavu-sans-12px",
+      "fontKeyId": 2207588334,
+      "widthError": {
+        "count": 200,
+        "min": 0,
+        "p50": 0,
+        "p95": 0,
+        "max": 0,
+        "mean": 0,
+        "unit": "px",
+        "thresholdPx": 0.5,
+        "pass": true,
+        "seed": 20261224
+      },
+      "advanceCacheWidthError": {
+        "count": 200,
+        "min": 0,
+        "p50": 0,
+        "p95": 0,
+        "max": 0,
+        "mean": 0
+      },
+      "targetWidthError": {
+        "count": 174,
+        "min": 0,
+        "p50": 0,
+        "p95": 0,
+        "max": 0,
+        "mean": 0,
+        "worst": {
+          "text": "AV AV",
+          "absErrorPx": 0,
+          "measuredWidthPx": 35.115234375,
+          "offlineWidthPx": 35.115234375
+        }
+      },
+      "naiveAdvanceOnlyError": {
+        "count": 200,
+        "min": 0,
+        "p50": 0,
+        "p95": 0,
+        "max": 1.65234375,
+        "mean": 0.00826171875
+      },
+      "stressWidthError5000": {
+        "count": 5000,
+        "min": 0,
+        "p50": 0,
+        "p95": 0,
+        "max": 0.22265625,
+        "mean": 0.00004453125
+      },
+      "letterSpacingProbe": {
+        "letterSpacingPx": 2,
+        "maxErrorPx": 0
+      },
+      "candidateCodePointCount": 1508,
+      "advanceCount": 1460,
+      "excludedCodePointCount": 48,
+      "screeningRounds": 1,
+      "generationCheck": {
+        "twoDecodeHashStable": true,
+        "twoDecodeMetricsRevStable": true,
+        "referenceProbeMutationChangesHash": true,
+        "hashFromProbesMatchesHeader": true,
+        "originalHash": "40feea0dc9412e91",
+        "mutatedProbeHash": "f40b7a7cbcfb132e",
+        "metricsRevInitial": 1
+      },
+      "checks": {
+        "twoDecodeProfileHashIdentical": true,
+        "profileHashMatchesRawHeader": true,
+        "twoDecodeMetricsRevIdentical": true,
+        "metricsRevInitial": 1,
+        "referenceProbeChangeAltersHash": true,
+        "originalProfileHash": "40feea0dc9412e91",
+        "mutatedReferenceProbeProfileHash": "44f4d8e961ab8f5d",
+        "binaryDeterministic": true,
+        "generationPass": true,
+        "widthPass": true,
+        "pass": true
+      },
+      "elapsedMs": 11033
+    },
+    {
+      "id": "dejavu-sans-14px",
+      "fontKeyId": 2805199662,
+      "widthError": {
+        "count": 200,
+        "min": 0,
+        "p50": 0,
+        "p95": 0,
+        "max": 0,
+        "mean": 0,
+        "unit": "px",
+        "thresholdPx": 0.5,
+        "pass": true,
+        "seed": 20261224
+      },
+      "advanceCacheWidthError": {
+        "count": 200,
+        "min": 0,
+        "p50": 0,
+        "p95": 0,
+        "max": 0,
+        "mean": 0
+      },
+      "targetWidthError": {
+        "count": 174,
+        "min": 0,
+        "p50": 0,
+        "p95": 0,
+        "max": 0,
+        "mean": 0,
+        "worst": {
+          "text": "AV AV",
+          "absErrorPx": 0,
+          "measuredWidthPx": 40.9677734375,
+          "offlineWidthPx": 40.9677734375
+        }
+      },
+      "naiveAdvanceOnlyError": {
+        "count": 200,
+        "min": 0,
+        "p50": 0,
+        "p95": 0,
+        "max": 1.927734375,
+        "mean": 0.009638671875
+      },
+      "stressWidthError5000": {
+        "count": 5000,
+        "min": 0,
+        "p50": 0,
+        "p95": 0,
+        "max": 1,
+        "mean": 0.000251953125
+      },
+      "letterSpacingProbe": {
+        "letterSpacingPx": 2,
+        "maxErrorPx": 0
+      },
+      "candidateCodePointCount": 1508,
+      "advanceCount": 1460,
+      "excludedCodePointCount": 48,
+      "screeningRounds": 1,
+      "generationCheck": {
+        "twoDecodeHashStable": true,
+        "twoDecodeMetricsRevStable": true,
+        "referenceProbeMutationChangesHash": true,
+        "hashFromProbesMatchesHeader": true,
+        "originalHash": "b1577c6b333bbb83",
+        "mutatedProbeHash": "430c76cab867cb80",
+        "metricsRevInitial": 1
+      },
+      "checks": {
+        "twoDecodeProfileHashIdentical": true,
+        "profileHashMatchesRawHeader": true,
+        "twoDecodeMetricsRevIdentical": true,
+        "metricsRevInitial": 1,
+        "referenceProbeChangeAltersHash": true,
+        "originalProfileHash": "b1577c6b333bbb83",
+        "mutatedReferenceProbeProfileHash": "ee913e390a40abc9",
+        "binaryDeterministic": true,
+        "generationPass": true,
+        "widthPass": true,
+        "pass": true
+      },
+      "elapsedMs": 11047.099999999627
+    },
+    {
+      "id": "dejavu-sans-16px",
+      "fontKeyId": 3846582200,
+      "widthError": {
+        "count": 200,
+        "min": 0,
+        "p50": 0,
+        "p95": 0,
+        "max": 0,
+        "mean": 0,
+        "unit": "px",
+        "thresholdPx": 0.5,
+        "pass": true,
+        "seed": 20261224
+      },
+      "advanceCacheWidthError": {
+        "count": 200,
+        "min": 0,
+        "p50": 0,
+        "p95": 0,
+        "max": 0,
+        "mean": 0
+      },
+      "targetWidthError": {
+        "count": 174,
+        "min": 0,
+        "p50": 0,
+        "p95": 0,
+        "max": 0,
+        "mean": 0,
+        "worst": {
+          "text": "AV AV",
+          "absErrorPx": 0,
+          "measuredWidthPx": 46.8203125,
+          "offlineWidthPx": 46.8203125
+        }
+      },
+      "naiveAdvanceOnlyError": {
+        "count": 200,
+        "min": 0,
+        "p50": 0,
+        "p95": 0,
+        "max": 2.203125,
+        "mean": 0.011015625
+      },
+      "stressWidthError5000": {
+        "count": 5000,
+        "min": 0,
+        "p50": 0,
+        "p95": 0,
+        "max": 0.296875,
+        "mean": 0.000059375
+      },
+      "letterSpacingProbe": {
+        "letterSpacingPx": 2,
+        "maxErrorPx": 0
+      },
+      "candidateCodePointCount": 1508,
+      "advanceCount": 1460,
+      "excludedCodePointCount": 48,
+      "screeningRounds": 1,
+      "generationCheck": {
+        "twoDecodeHashStable": true,
+        "twoDecodeMetricsRevStable": true,
+        "referenceProbeMutationChangesHash": true,
+        "hashFromProbesMatchesHeader": true,
+        "originalHash": "9cb4269ba78a27f7",
+        "mutatedProbeHash": "965e08b6685f85e0",
+        "metricsRevInitial": 1
+      },
+      "checks": {
+        "twoDecodeProfileHashIdentical": true,
+        "profileHashMatchesRawHeader": true,
+        "twoDecodeMetricsRevIdentical": true,
+        "metricsRevInitial": 1,
+        "referenceProbeChangeAltersHash": true,
+        "originalProfileHash": "9cb4269ba78a27f7",
+        "mutatedReferenceProbeProfileHash": "1eb8591d6ee4a9c1",
+        "binaryDeterministic": true,
+        "generationPass": true,
+        "widthPass": true,
+        "pass": true
+      },
+      "elapsedMs": 10952.400000000373
+    },
+    {
+      "id": "dejavu-sans-18px",
+      "fontKeyId": 1526110611,
+      "widthError": {
+        "count": 200,
+        "min": 0,
+        "p50": 0,
+        "p95": 0.000091552734375,
+        "max": 0.0001220703125,
+        "mean": 0.0000185394287109375,
+        "unit": "px",
+        "thresholdPx": 0.5,
+        "pass": true,
+        "seed": 20261224
+      },
+      "advanceCacheWidthError": {
+        "count": 200,
+        "min": 0,
+        "p50": 0,
+        "p95": 0.000091552734375,
+        "max": 0.0001220703125,
+        "mean": 0.0000185394287109375
+      },
+      "targetWidthError": {
+        "count": 174,
+        "min": 0,
+        "p50": 0,
+        "p95": 0,
+        "max": 0.0000152587890625,
+        "mean": 3.5077676005747126e-7,
+        "worst": {
+          "text": "敌方公主塔倒下 · 我方口袋部署区已开放",
+          "absErrorPx": 0.0000152587890625,
+          "measuredWidthPx": 323.1632080078125,
+          "offlineWidthPx": 323.16322326660156
+        }
+      },
+      "naiveAdvanceOnlyError": {
+        "count": 200,
+        "min": 0,
+        "p50": 0,
+        "p95": 0.000091552734375,
+        "max": 2.478515625,
+        "mean": 0.012411117553710938
+      },
+      "stressWidthError5000": {
+        "count": 5000,
+        "min": 0,
+        "p50": 0,
+        "p95": 0.0000762939453125,
+        "max": 1,
+        "mean": 0.000283856201171875
+      },
+      "letterSpacingProbe": {
+        "letterSpacingPx": 2,
+        "maxErrorPx": 0.0001220703125
+      },
+      "candidateCodePointCount": 1508,
+      "advanceCount": 1460,
+      "excludedCodePointCount": 48,
+      "screeningRounds": 1,
+      "generationCheck": {
+        "twoDecodeHashStable": true,
+        "twoDecodeMetricsRevStable": true,
+        "referenceProbeMutationChangesHash": true,
+        "hashFromProbesMatchesHeader": true,
+        "originalHash": "e9dec3fbbeaf08f7",
+        "mutatedProbeHash": "dbe1cb02fd246224",
+        "metricsRevInitial": 1
+      },
+      "checks": {
+        "twoDecodeProfileHashIdentical": true,
+        "profileHashMatchesRawHeader": true,
+        "twoDecodeMetricsRevIdentical": true,
+        "metricsRevInitial": 1,
+        "referenceProbeChangeAltersHash": true,
+        "originalProfileHash": "e9dec3fbbeaf08f7",
+        "mutatedReferenceProbeProfileHash": "f43a3965ca01fd09",
+        "binaryDeterministic": true,
+        "generationPass": true,
+        "widthPass": true,
+        "pass": true
+      },
+      "elapsedMs": 11206
+    },
+    {
+      "id": "dejavu-sans-24px",
+      "fontKeyId": 1705750091,
+      "widthError": {
+        "count": 200,
+        "min": 0,
+        "p50": 0.0000152587890625,
+        "p95": 0.0001220703125,
+        "max": 0.00018310546875,
+        "mean": 0.0000331878662109375,
+        "unit": "px",
+        "thresholdPx": 0.5,
+        "pass": true,
+        "seed": 20261224
+      },
+      "advanceCacheWidthError": {
+        "count": 200,
+        "min": 0,
+        "p50": 0.0000152587890625,
+        "p95": 0.0001220703125,
+        "max": 0.00018310546875,
+        "mean": 0.0000331878662109375
+      },
+      "targetWidthError": {
+        "count": 174,
+        "min": 0,
+        "p50": 0,
+        "p95": 0.0000152587890625,
+        "max": 0.0000762939453125,
+        "mean": 0.0000015784954202586207,
+        "worst": {
+          "text": "敌方公主塔倒下 · 我方口袋部署区已开放",
+          "absErrorPx": 0.0000762939453125,
+          "measuredWidthPx": 430.885498046875,
+          "offlineWidthPx": 430.8854217529297
+        }
+      },
+      "naiveAdvanceOnlyError": {
+        "count": 200,
+        "min": 0,
+        "p50": 0.0000152587890625,
+        "p95": 0.0001220703125,
+        "max": 3.304656982421875,
+        "mean": 0.01655632019042969
+      },
+      "stressWidthError5000": {
+        "count": 5000,
+        "min": 0,
+        "p50": 0.0000152587890625,
+        "p95": 0.0001220703125,
+        "max": 0.4452362060546875,
+        "mean": 0.0001195770263671875
+      },
+      "letterSpacingProbe": {
+        "letterSpacingPx": 2,
+        "maxErrorPx": 0.00018310546875
+      },
+      "candidateCodePointCount": 1508,
+      "advanceCount": 1460,
+      "excludedCodePointCount": 48,
+      "screeningRounds": 1,
+      "generationCheck": {
+        "twoDecodeHashStable": true,
+        "twoDecodeMetricsRevStable": true,
+        "referenceProbeMutationChangesHash": true,
+        "hashFromProbesMatchesHeader": true,
+        "originalHash": "40be688a81fcee4c",
+        "mutatedProbeHash": "565f0c073e1b3c43",
+        "metricsRevInitial": 1
+      },
+      "checks": {
+        "twoDecodeProfileHashIdentical": true,
+        "profileHashMatchesRawHeader": true,
+        "twoDecodeMetricsRevIdentical": true,
+        "metricsRevInitial": 1,
+        "referenceProbeChangeAltersHash": true,
+        "originalProfileHash": "40be688a81fcee4c",
+        "mutatedReferenceProbeProfileHash": "7c10a0f8c156eaf2",
+        "binaryDeterministic": true,
+        "generationPass": true,
+        "widthPass": true,
+        "pass": true
+      },
+      "elapsedMs": 11726.700000001118
+    },
+    {
+      "id": "noto-sans-cjk-sc-12px",
+      "fontKeyId": 2452614412,
+      "widthError": {
+        "count": 200,
+        "min": 0,
+        "p50": 0,
+        "p95": 0.0000152587890625,
+        "max": 0.000030517578125,
+        "mean": 0.000001373291015625,
+        "unit": "px",
+        "thresholdPx": 0.5,
+        "pass": true,
+        "seed": 20261224
+      },
+      "advanceCacheWidthError": {
+        "count": 200,
+        "min": 0,
+        "p50": 0,
+        "p95": 0.0000152587890625,
+        "max": 0.000030517578125,
+        "mean": 0.000001373291015625
+      },
+      "targetWidthError": {
+        "count": 174,
+        "min": 0,
+        "p50": 0,
+        "p95": 0,
+        "max": 0,
+        "mean": 0,
+        "worst": {
+          "text": "AV AV",
+          "absErrorPx": 0,
+          "measuredWidthPx": 30.720245361328125,
+          "offlineWidthPx": 30.720245361328125
+        }
+      },
+      "naiveAdvanceOnlyError": {
+        "count": 200,
+        "min": 0,
+        "p50": 0,
+        "p95": 0.0000152587890625,
+        "max": 0.623992919921875,
+        "mean": 0.006901321411132813
+      },
+      "stressWidthError5000": {
+        "count": 5000,
+        "min": 0,
+        "p50": 0,
+        "p95": 0.0000152587890625,
+        "max": 0.0000457763671875,
+        "mean": 0.0000014190673828125
+      },
+      "letterSpacingProbe": {
+        "letterSpacingPx": 2,
+        "maxErrorPx": 0.0000152587890625
+      },
+      "candidateCodePointCount": 1508,
+      "advanceCount": 1418,
+      "excludedCodePointCount": 90,
+      "screeningRounds": 2,
+      "generationCheck": {
+        "twoDecodeHashStable": true,
+        "twoDecodeMetricsRevStable": true,
+        "referenceProbeMutationChangesHash": true,
+        "hashFromProbesMatchesHeader": true,
+        "originalHash": "d19b762aacd226fc",
+        "mutatedProbeHash": "9423284326de3f6f",
+        "metricsRevInitial": 1
+      },
+      "checks": {
+        "twoDecodeProfileHashIdentical": true,
+        "profileHashMatchesRawHeader": true,
+        "twoDecodeMetricsRevIdentical": true,
+        "metricsRevInitial": 1,
+        "referenceProbeChangeAltersHash": true,
+        "originalProfileHash": "d19b762aacd226fc",
+        "mutatedReferenceProbeProfileHash": "879924a612fa9c70",
+        "binaryDeterministic": true,
+        "generationPass": true,
+        "widthPass": true,
+        "pass": true
+      },
+      "elapsedMs": 12560.199999999255
+    },
+    {
+      "id": "noto-sans-cjk-sc-14px",
+      "fontKeyId": 3355591112,
+      "widthError": {
+        "count": 200,
+        "min": 0,
+        "p50": 0,
+        "p95": 0.0000152587890625,
+        "max": 0.0000457763671875,
+        "mean": 0.00000335693359375,
+        "unit": "px",
+        "thresholdPx": 0.5,
+        "pass": true,
+        "seed": 20261224
+      },
+      "advanceCacheWidthError": {
+        "count": 200,
+        "min": 0,
+        "p50": 0,
+        "p95": 0.0000152587890625,
+        "max": 0.0000457763671875,
+        "mean": 0.00000335693359375
+      },
+      "targetWidthError": {
+        "count": 174,
+        "min": 0,
+        "p50": 0,
+        "p95": 0,
+        "max": 0,
+        "mean": 0,
+        "worst": {
+          "text": "AV AV",
+          "absErrorPx": 0,
+          "measuredWidthPx": 35.83984375,
+          "offlineWidthPx": 35.83984375
+        }
+      },
+      "naiveAdvanceOnlyError": {
+        "count": 200,
+        "min": 0,
+        "p50": 0,
+        "p95": 0.15399169921875,
+        "max": 2,
+        "mean": 0.02655342102050781
+      },
+      "stressWidthError5000": {
+        "count": 5000,
+        "min": 0,
+        "p50": 0,
+        "p95": 0.0000152587890625,
+        "max": 3,
+        "mean": 0.00060284423828125
+      },
+      "letterSpacingProbe": {
+        "letterSpacingPx": 2,
+        "maxErrorPx": 0.0000457763671875
+      },
+      "candidateCodePointCount": 1508,
+      "advanceCount": 1418,
+      "excludedCodePointCount": 90,
+      "screeningRounds": 1,
+      "generationCheck": {
+        "twoDecodeHashStable": true,
+        "twoDecodeMetricsRevStable": true,
+        "referenceProbeMutationChangesHash": true,
+        "hashFromProbesMatchesHeader": true,
+        "originalHash": "8687f736c05cf9cc",
+        "mutatedProbeHash": "2e3f04d7c32a96d7",
+        "metricsRevInitial": 1
+      },
+      "checks": {
+        "twoDecodeProfileHashIdentical": true,
+        "profileHashMatchesRawHeader": true,
+        "twoDecodeMetricsRevIdentical": true,
+        "metricsRevInitial": 1,
+        "referenceProbeChangeAltersHash": true,
+        "originalProfileHash": "8687f736c05cf9cc",
+        "mutatedReferenceProbeProfileHash": "c73da7c22872c310",
+        "binaryDeterministic": true,
+        "generationPass": true,
+        "widthPass": true,
+        "pass": true
+      },
+      "elapsedMs": 12527.299999998882
+    },
+    {
+      "id": "noto-sans-cjk-sc-16px",
+      "fontKeyId": 758979490,
+      "widthError": {
+        "count": 200,
+        "min": 0,
+        "p50": 0,
+        "p95": 0.0000152587890625,
+        "max": 0.0000457763671875,
+        "mean": 0.0000038909912109375,
+        "unit": "px",
+        "thresholdPx": 0.5,
+        "pass": true,
+        "seed": 20261224
+      },
+      "advanceCacheWidthError": {
+        "count": 200,
+        "min": 0,
+        "p50": 0,
+        "p95": 0.0000152587890625,
+        "max": 0.0000457763671875,
+        "mean": 0.0000038909912109375
+      },
+      "targetWidthError": {
+        "count": 174,
+        "min": 0,
+        "p50": 0,
+        "p95": 0,
+        "max": 0,
+        "mean": 0,
+        "worst": {
+          "text": "AV AV",
+          "absErrorPx": 0,
+          "measuredWidthPx": 40.9600830078125,
+          "offlineWidthPx": 40.9600830078125
+        }
+      },
+      "naiveAdvanceOnlyError": {
+        "count": 200,
+        "min": 0,
+        "p50": 0,
+        "p95": 0.000030517578125,
+        "max": 0.832000732421875,
+        "mean": 0.009203567504882812
+      },
+      "stressWidthError5000": {
+        "count": 5000,
+        "min": 0,
+        "p50": 0,
+        "p95": 0.0000152587890625,
+        "max": 0.0000457763671875,
+        "mean": 0.0000041412353515625
+      },
+      "letterSpacingProbe": {
+        "letterSpacingPx": 2,
+        "maxErrorPx": 0.000030517578125
+      },
+      "candidateCodePointCount": 1508,
+      "advanceCount": 1418,
+      "excludedCodePointCount": 90,
+      "screeningRounds": 2,
+      "generationCheck": {
+        "twoDecodeHashStable": true,
+        "twoDecodeMetricsRevStable": true,
+        "referenceProbeMutationChangesHash": true,
+        "hashFromProbesMatchesHeader": true,
+        "originalHash": "e2ab24a8e2199cba",
+        "mutatedProbeHash": "1a6d24c9ea6f2095",
+        "metricsRevInitial": 1
+      },
+      "checks": {
+        "twoDecodeProfileHashIdentical": true,
+        "profileHashMatchesRawHeader": true,
+        "twoDecodeMetricsRevIdentical": true,
+        "metricsRevInitial": 1,
+        "referenceProbeChangeAltersHash": true,
+        "originalProfileHash": "e2ab24a8e2199cba",
+        "mutatedReferenceProbeProfileHash": "b9f4d14eb2d23838",
+        "binaryDeterministic": true,
+        "generationPass": true,
+        "widthPass": true,
+        "pass": true
+      },
+      "elapsedMs": 14176.799999998882
+    },
+    {
+      "id": "noto-sans-cjk-sc-18px",
+      "fontKeyId": 748228713,
+      "widthError": {
+        "count": 200,
+        "min": 0,
+        "p50": 0,
+        "p95": 0.000091552734375,
+        "max": 0.0001373291015625,
+        "mean": 0.0000156402587890625,
+        "unit": "px",
+        "thresholdPx": 0.5,
+        "pass": true,
+        "seed": 20261224
+      },
+      "advanceCacheWidthError": {
+        "count": 200,
+        "min": 0,
+        "p50": 0,
+        "p95": 0.000091552734375,
+        "max": 0.0001373291015625,
+        "mean": 0.0000156402587890625
+      },
+      "targetWidthError": {
+        "count": 174,
+        "min": 0,
+        "p50": 0,
+        "p95": 0,
+        "max": 0.000030517578125,
+        "mean": 3.5077676005747126e-7,
+        "worst": {
+          "text": "敌方公主塔倒下 · 我方口袋部署区已开放",
+          "absErrorPx": 0.000030517578125,
+          "measuredWidthPx": 332.06201171875,
+          "offlineWidthPx": 332.0620422363281
+        }
+      },
+      "naiveAdvanceOnlyError": {
+        "count": 200,
+        "min": 0,
+        "p50": 0,
+        "p95": 0.000091552734375,
+        "max": 0.26995849609375,
+        "mean": 0.004065170288085938
+      },
+      "stressWidthError5000": {
+        "count": 5000,
+        "min": 0,
+        "p50": 0,
+        "p95": 0.000091552734375,
+        "max": 0.00018310546875,
+        "mean": 0.00001695556640625
+      },
+      "letterSpacingProbe": {
+        "letterSpacingPx": 2,
+        "maxErrorPx": 0.0001678466796875
+      },
+      "candidateCodePointCount": 1508,
+      "advanceCount": 1416,
+      "excludedCodePointCount": 92,
+      "screeningRounds": 2,
+      "generationCheck": {
+        "twoDecodeHashStable": true,
+        "twoDecodeMetricsRevStable": true,
+        "referenceProbeMutationChangesHash": true,
+        "hashFromProbesMatchesHeader": true,
+        "originalHash": "bdbd671206deadb8",
+        "mutatedProbeHash": "1355e08392ce914b",
+        "metricsRevInitial": 1
+      },
+      "checks": {
+        "twoDecodeProfileHashIdentical": true,
+        "profileHashMatchesRawHeader": true,
+        "twoDecodeMetricsRevIdentical": true,
+        "metricsRevInitial": 1,
+        "referenceProbeChangeAltersHash": true,
+        "originalProfileHash": "bdbd671206deadb8",
+        "mutatedReferenceProbeProfileHash": "b977760861e04906",
+        "binaryDeterministic": true,
+        "generationPass": true,
+        "widthPass": true,
+        "pass": true
+      },
+      "elapsedMs": 16553.699999999255
+    },
+    {
+      "id": "noto-sans-cjk-sc-24px",
+      "fontKeyId": 3638946893,
+      "widthError": {
+        "count": 200,
+        "min": 0,
+        "p50": 0.0000152587890625,
+        "p95": 0.0001220703125,
+        "max": 0.0001678466796875,
+        "mean": 0.0000278472900390625,
+        "unit": "px",
+        "thresholdPx": 0.5,
+        "pass": true,
+        "seed": 20261224
+      },
+      "advanceCacheWidthError": {
+        "count": 200,
+        "min": 0,
+        "p50": 0.0000152587890625,
+        "p95": 0.0001220703125,
+        "max": 0.0001678466796875,
+        "mean": 0.0000278472900390625
+      },
+      "targetWidthError": {
+        "count": 174,
+        "min": 0,
+        "p50": 0,
+        "p95": 0.0000152587890625,
+        "max": 0.0001220703125,
+        "mean": 0.000002367743130387931,
+        "worst": {
+          "text": "敌方公主塔倒下 · 我方口袋部署区已开放",
+          "absErrorPx": 0.0001220703125,
+          "measuredWidthPx": 442.750732421875,
+          "offlineWidthPx": 442.7506103515625
+        }
+      },
+      "naiveAdvanceOnlyError": {
+        "count": 200,
+        "min": 0,
+        "p50": 0.0000152587890625,
+        "p95": 0.0001373291015625,
+        "max": 0.527984619140625,
+        "mean": 0.011185073852539062
+      },
+      "stressWidthError5000": {
+        "count": 5000,
+        "min": 0,
+        "p50": 0,
+        "p95": 0.0001068115234375,
+        "max": 0.0002288818359375,
+        "mean": 0.000026837158203125
+      },
+      "letterSpacingProbe": {
+        "letterSpacingPx": 2,
+        "maxErrorPx": 0.00018310546875
+      },
+      "candidateCodePointCount": 1508,
+      "advanceCount": 1410,
+      "excludedCodePointCount": 98,
+      "screeningRounds": 2,
+      "generationCheck": {
+        "twoDecodeHashStable": true,
+        "twoDecodeMetricsRevStable": true,
+        "referenceProbeMutationChangesHash": true,
+        "hashFromProbesMatchesHeader": true,
+        "originalHash": "72acf51fc3b1b8b3",
+        "mutatedProbeHash": "8b94b13288b20514",
+        "metricsRevInitial": 1
+      },
+      "checks": {
+        "twoDecodeProfileHashIdentical": true,
+        "profileHashMatchesRawHeader": true,
+        "twoDecodeMetricsRevIdentical": true,
+        "metricsRevInitial": 1,
+        "referenceProbeChangeAltersHash": true,
+        "originalProfileHash": "72acf51fc3b1b8b3",
+        "mutatedReferenceProbeProfileHash": "a46262b5a6aba2f1",
+        "binaryDeterministic": true,
+        "generationPass": true,
+        "widthPass": true,
+        "pass": true
+      },
+      "elapsedMs": 12844.800000000745
+    },
+    {
+      "id": "dejavu-sans-mono-12px",
+      "fontKeyId": 3353477966,
+      "widthError": {
+        "count": 200,
+        "min": 0,
+        "p50": 0,
+        "p95": 0,
+        "max": 0,
+        "mean": 0,
+        "unit": "px",
+        "thresholdPx": 0.5,
+        "pass": true,
+        "seed": 20261224
+      },
+      "advanceCacheWidthError": {
+        "count": 200,
+        "min": 0,
+        "p50": 0,
+        "p95": 0,
+        "max": 0,
+        "mean": 0
+      },
+      "targetWidthError": {
+        "count": 223,
+        "min": 0,
+        "p50": 0,
+        "p95": 0,
+        "max": 0,
+        "mean": 0,
+        "worst": {
+          "text": "AV AV",
+          "absErrorPx": 0,
+          "measuredWidthPx": 36.123046875,
+          "offlineWidthPx": 36.123046875
+        }
+      },
+      "naiveAdvanceOnlyError": {
+        "count": 200,
+        "min": 0,
+        "p50": 0,
+        "p95": 0,
+        "max": 0,
+        "mean": 0
+      },
+      "stressWidthError5000": {
+        "count": 5000,
+        "min": 0,
+        "p50": 0,
+        "p95": 0,
+        "max": 2,
+        "mean": 0.0004
+      },
+      "letterSpacingProbe": {
+        "letterSpacingPx": 2,
+        "maxErrorPx": 0
+      },
+      "candidateCodePointCount": 1508,
+      "advanceCount": 1476,
+      "excludedCodePointCount": 32,
+      "screeningRounds": 1,
+      "generationCheck": {
+        "twoDecodeHashStable": true,
+        "twoDecodeMetricsRevStable": true,
+        "referenceProbeMutationChangesHash": true,
+        "hashFromProbesMatchesHeader": true,
+        "originalHash": "ecaefd559a2ea891",
+        "mutatedProbeHash": "8d35ab6047108422",
+        "metricsRevInitial": 1
+      },
+      "checks": {
+        "twoDecodeProfileHashIdentical": true,
+        "profileHashMatchesRawHeader": true,
+        "twoDecodeMetricsRevIdentical": true,
+        "metricsRevInitial": 1,
+        "referenceProbeChangeAltersHash": true,
+        "originalProfileHash": "ecaefd559a2ea891",
+        "mutatedReferenceProbeProfileHash": "67796809af0f2265",
+        "binaryDeterministic": true,
+        "generationPass": true,
+        "widthPass": true,
+        "pass": true
+      },
+      "elapsedMs": 13077
+    },
+    {
+      "id": "dejavu-sans-mono-14px",
+      "fontKeyId": 2314953486,
+      "widthError": {
+        "count": 200,
+        "min": 0,
+        "p50": 0,
+        "p95": 0,
+        "max": 0,
+        "mean": 0,
+        "unit": "px",
+        "thresholdPx": 0.5,
+        "pass": true,
+        "seed": 20261224
+      },
+      "advanceCacheWidthError": {
+        "count": 200,
+        "min": 0,
+        "p50": 0,
+        "p95": 0,
+        "max": 0,
+        "mean": 0
+      },
+      "targetWidthError": {
+        "count": 223,
+        "min": 0,
+        "p50": 0,
+        "p95": 0,
+        "max": 0,
+        "mean": 0,
+        "worst": {
+          "text": "AV AV",
+          "absErrorPx": 0,
+          "measuredWidthPx": 42.1435546875,
+          "offlineWidthPx": 42.1435546875
+        }
+      },
+      "naiveAdvanceOnlyError": {
+        "count": 200,
+        "min": 0,
+        "p50": 0,
+        "p95": 0,
+        "max": 0,
+        "mean": 0
+      },
+      "stressWidthError5000": {
+        "count": 5000,
+        "min": 0,
+        "p50": 0,
+        "p95": 0,
+        "max": 3,
+        "mean": 0.0006
+      },
+      "letterSpacingProbe": {
+        "letterSpacingPx": 2,
+        "maxErrorPx": 0
+      },
+      "candidateCodePointCount": 1508,
+      "advanceCount": 1476,
+      "excludedCodePointCount": 32,
+      "screeningRounds": 1,
+      "generationCheck": {
+        "twoDecodeHashStable": true,
+        "twoDecodeMetricsRevStable": true,
+        "referenceProbeMutationChangesHash": true,
+        "hashFromProbesMatchesHeader": true,
+        "originalHash": "9cf630aeb280afb4",
+        "mutatedProbeHash": "7878080fa2f9aeff",
+        "metricsRevInitial": 1
+      },
+      "checks": {
+        "twoDecodeProfileHashIdentical": true,
+        "profileHashMatchesRawHeader": true,
+        "twoDecodeMetricsRevIdentical": true,
+        "metricsRevInitial": 1,
+        "referenceProbeChangeAltersHash": true,
+        "originalProfileHash": "9cf630aeb280afb4",
+        "mutatedReferenceProbeProfileHash": "83b2346c296d442a",
+        "binaryDeterministic": true,
+        "generationPass": true,
+        "widthPass": true,
+        "pass": true
+      },
+      "elapsedMs": 12521.199999999255
+    },
+    {
+      "id": "dejavu-sans-mono-16px",
+      "fontKeyId": 1819051288,
+      "widthError": {
+        "count": 200,
+        "min": 0,
+        "p50": 0,
+        "p95": 0,
+        "max": 0,
+        "mean": 0,
+        "unit": "px",
+        "thresholdPx": 0.5,
+        "pass": true,
+        "seed": 20261224
+      },
+      "advanceCacheWidthError": {
+        "count": 200,
+        "min": 0,
+        "p50": 0,
+        "p95": 0,
+        "max": 0,
+        "mean": 0
+      },
+      "targetWidthError": {
+        "count": 223,
+        "min": 0,
+        "p50": 0,
+        "p95": 0,
+        "max": 0,
+        "mean": 0,
+        "worst": {
+          "text": "AV AV",
+          "absErrorPx": 0,
+          "measuredWidthPx": 48.1640625,
+          "offlineWidthPx": 48.1640625
+        }
+      },
+      "naiveAdvanceOnlyError": {
+        "count": 200,
+        "min": 0,
+        "p50": 0,
+        "p95": 0,
+        "max": 0,
+        "mean": 0
+      },
+      "stressWidthError5000": {
+        "count": 5000,
+        "min": 0,
+        "p50": 0,
+        "p95": 0,
+        "max": 0,
+        "mean": 0
+      },
+      "letterSpacingProbe": {
+        "letterSpacingPx": 2,
+        "maxErrorPx": 0
+      },
+      "candidateCodePointCount": 1508,
+      "advanceCount": 1471,
+      "excludedCodePointCount": 37,
+      "screeningRounds": 2,
+      "generationCheck": {
+        "twoDecodeHashStable": true,
+        "twoDecodeMetricsRevStable": true,
+        "referenceProbeMutationChangesHash": true,
+        "hashFromProbesMatchesHeader": true,
+        "originalHash": "fe37bffea774e59c",
+        "mutatedProbeHash": "180a0dcff4d2661f",
+        "metricsRevInitial": 1
+      },
+      "checks": {
+        "twoDecodeProfileHashIdentical": true,
+        "profileHashMatchesRawHeader": true,
+        "twoDecodeMetricsRevIdentical": true,
+        "metricsRevInitial": 1,
+        "referenceProbeChangeAltersHash": true,
+        "originalProfileHash": "fe37bffea774e59c",
+        "mutatedReferenceProbeProfileHash": "74c92cbcc034f492",
+        "binaryDeterministic": true,
+        "generationPass": true,
+        "widthPass": true,
+        "pass": true
+      },
+      "elapsedMs": 13464.299999998882
+    },
+    {
+      "id": "dejavu-sans-mono-18px",
+      "fontKeyId": 3824322675,
+      "widthError": {
+        "count": 200,
+        "min": 0,
+        "p50": 0,
+        "p95": 0,
+        "max": 0,
+        "mean": 0,
+        "unit": "px",
+        "thresholdPx": 0.5,
+        "pass": true,
+        "seed": 20261224
+      },
+      "advanceCacheWidthError": {
+        "count": 200,
+        "min": 0,
+        "p50": 0,
+        "p95": 0,
+        "max": 0,
+        "mean": 0
+      },
+      "targetWidthError": {
+        "count": 223,
+        "min": 0,
+        "p50": 0,
+        "p95": 0,
+        "max": 0,
+        "mean": 0,
+        "worst": {
+          "text": "AV AV",
+          "absErrorPx": 0,
+          "measuredWidthPx": 54.1845703125,
+          "offlineWidthPx": 54.1845703125
+        }
+      },
+      "naiveAdvanceOnlyError": {
+        "count": 200,
+        "min": 0,
+        "p50": 0,
+        "p95": 0,
+        "max": 0,
+        "mean": 0
+      },
+      "stressWidthError5000": {
+        "count": 5000,
+        "min": 0,
+        "p50": 0,
+        "p95": 0,
+        "max": 3,
+        "mean": 0.0006
+      },
+      "letterSpacingProbe": {
+        "letterSpacingPx": 2,
+        "maxErrorPx": 0
+      },
+      "candidateCodePointCount": 1508,
+      "advanceCount": 1476,
+      "excludedCodePointCount": 32,
+      "screeningRounds": 1,
+      "generationCheck": {
+        "twoDecodeHashStable": true,
+        "twoDecodeMetricsRevStable": true,
+        "referenceProbeMutationChangesHash": true,
+        "hashFromProbesMatchesHeader": true,
+        "originalHash": "3e66f5ad2960a995",
+        "mutatedProbeHash": "e2c7513c4364cc8a",
+        "metricsRevInitial": 1
+      },
+      "checks": {
+        "twoDecodeProfileHashIdentical": true,
+        "profileHashMatchesRawHeader": true,
+        "twoDecodeMetricsRevIdentical": true,
+        "metricsRevInitial": 1,
+        "referenceProbeChangeAltersHash": true,
+        "originalProfileHash": "3e66f5ad2960a995",
+        "mutatedReferenceProbeProfileHash": "c1e4cc53dfb6fc03",
+        "binaryDeterministic": true,
+        "generationPass": true,
+        "widthPass": true,
+        "pass": true
+      },
+      "elapsedMs": 13211.799999998882
+    },
+    {
+      "id": "dejavu-sans-mono-24px",
+      "fontKeyId": 2568333227,
+      "widthError": {
+        "count": 200,
+        "min": 0,
+        "p50": 0,
+        "p95": 0,
+        "max": 0,
+        "mean": 0,
+        "unit": "px",
+        "thresholdPx": 0.5,
+        "pass": true,
+        "seed": 20261224
+      },
+      "advanceCacheWidthError": {
+        "count": 200,
+        "min": 0,
+        "p50": 0,
+        "p95": 0,
+        "max": 0,
+        "mean": 0
+      },
+      "targetWidthError": {
+        "count": 223,
+        "min": 0,
+        "p50": 0,
+        "p95": 0,
+        "max": 0,
+        "mean": 0,
+        "worst": {
+          "text": "AV AV",
+          "absErrorPx": 0,
+          "measuredWidthPx": 72.24609375,
+          "offlineWidthPx": 72.24609375
+        }
+      },
+      "naiveAdvanceOnlyError": {
+        "count": 200,
+        "min": 0,
+        "p50": 0,
+        "p95": 0,
+        "max": 0,
+        "mean": 0
+      },
+      "stressWidthError5000": {
+        "count": 5000,
+        "min": 0,
+        "p50": 0,
+        "p95": 0,
+        "max": 4,
+        "mean": 0.0008
+      },
+      "letterSpacingProbe": {
+        "letterSpacingPx": 2,
+        "maxErrorPx": 0
+      },
+      "candidateCodePointCount": 1508,
+      "advanceCount": 1476,
+      "excludedCodePointCount": 32,
+      "screeningRounds": 1,
+      "generationCheck": {
+        "twoDecodeHashStable": true,
+        "twoDecodeMetricsRevStable": true,
+        "referenceProbeMutationChangesHash": true,
+        "hashFromProbesMatchesHeader": true,
+        "originalHash": "5b308ea3b013272b",
+        "mutatedProbeHash": "06dd9a5a59e195b0",
+        "metricsRevInitial": 1
+      },
+      "checks": {
+        "twoDecodeProfileHashIdentical": true,
+        "profileHashMatchesRawHeader": true,
+        "twoDecodeMetricsRevIdentical": true,
+        "metricsRevInitial": 1,
+        "referenceProbeChangeAltersHash": true,
+        "originalProfileHash": "5b308ea3b013272b",
+        "mutatedReferenceProbeProfileHash": "1c18b141730e7301",
+        "binaryDeterministic": true,
+        "generationPass": true,
+        "widthPass": true,
+        "pass": true
+      },
+      "elapsedMs": 12145.700000001118
+    }
+  ]
+}
