@@ -1,0 +1,2386 @@
+{
+  "schemaVersion": "compiled-ir-manifest-1",
+  "format": "AIR1",
+  "formatVersion": 1,
+  "compiler": "audit/tools/compiler/from-m0a.mjs + compileAir1Package (buildContainer)",
+  "binaryFormat": {
+    "containerMagic": "AIR1",
+    "sectionSchemaSource": "audit/docs/02-IR-SPEC-AND-SLOTS.md §8.4 (+ M27 loader extension sections 0x0014/0x0015/0x0020..0x0022)",
+    "stringsEncoding": "UTF-16 code-unit pool (src/ir/container.mjs encodeStringPool format)",
+    "compression": "none (raw .air1 bytes; no runtime inflate)",
+    "drawPlanStatus": "SEC_DRAW_PLAN (0x0006) is emitted with elementCount=0 because M0a static report has no prebaked draw primitives; populate in Editor prebake milestone.",
+    "statePatchStatus": "SEC_STATE_PATCH_DIR / SEC_STATE_PATCH_OPS / SEC_STATE_META_EXT are emitted with 0 records because M0a static report has no precomputed state patches.",
+    "executableCodeInPackage": false,
+    "sourceExpressionsInStringPool": false,
+    "sectionTypes": {
+      "SEC_ENV_BIND": "0x0001",
+      "SEC_STRINGS": "0x0002",
+      "SEC_TEMPLATES": "0x0003",
+      "SEC_NODES": "0x0004",
+      "SEC_SLOTS": "0x0005",
+      "SEC_DRAW_PLAN": "0x0006",
+      "SEC_STATE_PATCH_DIR": "0x0007",
+      "SEC_STATE_PATCH_OPS": "0x0008",
+      "SEC_STYLE_POOL_F32": "0x000F",
+      "SEC_STYLE_POOL_U32": "0x0010",
+      "SEC_STYLE_POOL_U16": "0x0014",
+      "SEC_STYLE_POOL_U8": "0x0015",
+      "SEC_TEMPLATE_EXT": "0x0020",
+      "SEC_SLOT_META_EXT": "0x0021",
+      "SEC_STATE_META_EXT": "0x0022"
+    }
+  },
+  "source": {
+    "reportPath": "reports/m0a/m0a-results.json",
+    "sha256": "06d13739b8f34abaa60de7290542baf0edd05982d42ad9d059793265c15d513a",
+    "sourceReportSha256": "06d13739b8f34abaa60de7290542baf0edd05982d42ad9d059793265c15d513a",
+    "schemaVersion": "m0a-static-1",
+    "sourceSchemaVersion": "m0a-static-1",
+    "gamesRootRecorded": "D:/Projects2027/lowpoly-game/games",
+    "gamesRequested": [
+      "clash-royale",
+      "boxhead",
+      "brick-breaker",
+      "sheep-sheep"
+    ]
+  },
+  "slotOffsetsMode": "synthetic-layout-v1",
+  "syntheticSlotOffsetsMode": "synthetic-layout-v1",
+  "syntheticSlotOffsets": true,
+  "slotOffsetsDisclaimer": "SYNTHETIC SLOT OFFSETS (synthetic-layout-v1): the static M0a report only counts slots by bucket (TextSlot/AttrSlot/ClassSlot/StyleSlot/FragmentSlot) and does NOT provide measured per-slot CSS/layout field byte offsets. Byte offsets here are assigned deterministically per TypedArray view block (u32/u16/f32 cursors starting at 0, aligned to element size, non-overlapping within each view). They are NOT measured offsets from resolved computed styles and MUST be replaced by real Editor-baked offsets before pixel-accurate mounting.",
+  "syntheticLayoutRule": {
+    "mode": "synthetic-layout-v1",
+    "bucketOrder": [
+      "TextSlot",
+      "AttrSlot",
+      "ClassSlot",
+      "StyleSlot",
+      "FragmentSlot"
+    ],
+    "nodeOwnership": "slot ordinal i -> ownerNodeLocalIndex = i % nodeCount, then stable sort by (ownerNodeLocalIndex, originalOrdinal) so per-node slot slices are contiguous",
+    "cursorRule": "separate cursor per TypedArray view (f32/u32/u16), start=0, byteOffset=alignUp(cursor, bpe), cursor+=bpe; non-overlapping within each view",
+    "m0aBucketProjection": {
+      "TextSlot": {
+        "kind": "text",
+        "targetType": "u32"
+      },
+      "AttrSlot": {
+        "kind": "state",
+        "targetType": "u32",
+        "srcAttrException": {
+          "kind": "image",
+          "targetType": "u32"
+        }
+      },
+      "ClassSlot": {
+        "kind": "state",
+        "targetType": "u32"
+      },
+      "StyleSlot": {
+        "kind": "progress",
+        "targetType": "f32",
+        "min": 0,
+        "max": 1
+      },
+      "FragmentSlot": {
+        "kind": "visibility",
+        "targetType": "u16",
+        "min": 0,
+        "max": 1
+      }
+    }
+  },
+  "hashes": {
+    "schemaHash": 3303251327,
+    "engineHash": 2083950373,
+    "fontProfileHash": 2109786765,
+    "schemaHashHex": "0xc4e39d7f",
+    "engineHashHex": "0x7c368f25",
+    "fontProfileHashHex": "0x7dc0ca8d"
+  },
+  "totals": {
+    "gameCount": 4,
+    "templateCount": 45,
+    "slotCount": 68,
+    "totalTemplates": 45,
+    "totalSlots": 68,
+    "rawByteLength": 19600,
+    "gzipByteLength": 4834
+  },
+  "games": [
+    {
+      "gameId": "clash-royale",
+      "file": "bin/clash-royale.air1",
+      "fileName": "clash-royale.air1",
+      "sha256": "89881c4ff3c0e6965f070baa486c10132415d8b48140647058ef222bdf24e087",
+      "byteLength": 6288,
+      "rawByteLength": 6288,
+      "gzipByteLength": 1568,
+      "compressedByteLengthGzip": 1568,
+      "compression": {
+        "inPackageFormat": "uncompressed-raw-air1",
+        "note": "Package keeps raw uncompressed AIR1 bytes for zero-inflate direct loading; gzipByteLength is size-budget reference only."
+      },
+      "templateCount": 11,
+      "slotTotal": 28,
+      "slotCount": 28,
+      "nodeCount": 33,
+      "statePatchCount": 0,
+      "stringCount": 70,
+      "sectionCount": 15,
+      "sectionTypes": [
+        1,
+        2,
+        3,
+        4,
+        5,
+        6,
+        7,
+        8,
+        15,
+        16,
+        20,
+        21,
+        32,
+        33,
+        34
+      ],
+      "schemaHash": 3303251327,
+      "schemaHashHex": "0xc4e39d7f",
+      "engineHash": 2083950373,
+      "engineHashHex": "0x7c368f25",
+      "fontProfileHash": 2109786765,
+      "fontProfileHashHex": "0x7dc0ca8d",
+      "sourceBinding": {
+        "sourceSha256": "7aa2303a97cdb308bf46b2b322b8918bf76b5fc03d170ceccdfd175c5dc77a54",
+        "sourceSha256Basis": "sha256(JSON of per-template M0a source-identity tuples: gameId, gitCommit, templateSourceId, file, line, col, componentShapeKey, componentShapeSignature, skeletonElementCount, slotCounts, slotTotal)",
+        "sourceReportSha256": "06d13739b8f34abaa60de7290542baf0edd05982d42ad9d059793265c15d513a",
+        "sourceReportSchemaVersion": "m0a-static-1",
+        "sourceCommit": "e75e363eb4ff01a8574707dbf6c0f57016a02f76",
+        "gitCommit": "e75e363eb4ff01a8574707dbf6c0f57016a02f76",
+        "sourceTreeDirty": false
+      },
+      "m0aCoverage": {
+        "topTemplatesCount": 11,
+        "topTemplatesTotalAvailable": 11,
+        "topListLimit": 30,
+        "allAvailableTopTemplatesCompiled": true
+      },
+      "slotOffsetsMode": "synthetic-layout-v1",
+      "syntheticSlotOffsetsMode": "synthetic-layout-v1",
+      "syntheticSlotOffsets": true,
+      "m0aSlotCountsTotal": {
+        "TextSlot": 17,
+        "AttrSlot": 3,
+        "ClassSlot": 2,
+        "StyleSlot": 1,
+        "FragmentSlot": 5
+      },
+      "templates": [
+        {
+          "templateIndex": 0,
+          "templateSourceId": "src/main.ts:363:10",
+          "variantKey": "default",
+          "rank": 1,
+          "file": "src/main.ts",
+          "startLine": 363,
+          "startColumn": 10,
+          "fragmentKind": "template",
+          "componentShapeKey": "cs_5ada43ed49aec590",
+          "componentShapeSignature": "root(div.detail-hero(div.detail-art(img()),div.detail-meta(span.detail-rarity(),div.detail-name(h3(),i()),span.detail-kind())),p.detail-desc(),div.detail-stats())",
+          "skeletonElementCount": 11,
+          "nodeCount": 11,
+          "slotCount": 9,
+          "m0aSlotCounts": {
+            "TextSlot": 6,
+            "AttrSlot": 1,
+            "ClassSlot": 0,
+            "StyleSlot": 1,
+            "FragmentSlot": 1
+          },
+          "slotTotalReported": 9,
+          "slotOffsetsMode": "synthetic-layout-v1",
+          "syntheticSlotOffsets": [
+            {
+              "slotIndex": 0,
+              "ownerNodeLocalIndex": 0,
+              "m0aSlotType": "TextSlot",
+              "kind": "text",
+              "targetType": "u32",
+              "byteOffset": 0,
+              "byteLength": 4
+            },
+            {
+              "slotIndex": 1,
+              "ownerNodeLocalIndex": 1,
+              "m0aSlotType": "TextSlot",
+              "kind": "text",
+              "targetType": "u32",
+              "byteOffset": 4,
+              "byteLength": 4
+            },
+            {
+              "slotIndex": 2,
+              "ownerNodeLocalIndex": 2,
+              "m0aSlotType": "TextSlot",
+              "kind": "text",
+              "targetType": "u32",
+              "byteOffset": 8,
+              "byteLength": 4
+            },
+            {
+              "slotIndex": 3,
+              "ownerNodeLocalIndex": 3,
+              "m0aSlotType": "TextSlot",
+              "kind": "text",
+              "targetType": "u32",
+              "byteOffset": 12,
+              "byteLength": 4
+            },
+            {
+              "slotIndex": 4,
+              "ownerNodeLocalIndex": 4,
+              "m0aSlotType": "TextSlot",
+              "kind": "text",
+              "targetType": "u32",
+              "byteOffset": 16,
+              "byteLength": 4
+            },
+            {
+              "slotIndex": 5,
+              "ownerNodeLocalIndex": 5,
+              "m0aSlotType": "TextSlot",
+              "kind": "text",
+              "targetType": "u32",
+              "byteOffset": 20,
+              "byteLength": 4
+            },
+            {
+              "slotIndex": 6,
+              "ownerNodeLocalIndex": 6,
+              "m0aSlotType": "AttrSlot",
+              "kind": "image",
+              "targetType": "u32",
+              "byteOffset": 24,
+              "byteLength": 4
+            },
+            {
+              "slotIndex": 7,
+              "ownerNodeLocalIndex": 7,
+              "m0aSlotType": "StyleSlot",
+              "kind": "progress",
+              "targetType": "f32",
+              "byteOffset": 0,
+              "byteLength": 4
+            },
+            {
+              "slotIndex": 8,
+              "ownerNodeLocalIndex": 8,
+              "m0aSlotType": "FragmentSlot",
+              "kind": "visibility",
+              "targetType": "u16",
+              "byteOffset": 0,
+              "byteLength": 2
+            }
+          ],
+          "m0aProjectionNotes": {
+            "evidenceCountInReport": 6,
+            "slotsDerivedFromSlotCounts": true,
+            "expressionsIncludedInBinary": false
+          }
+        },
+        {
+          "templateIndex": 1,
+          "templateSourceId": "src/main.ts:212:22",
+          "variantKey": "default",
+          "rank": 2,
+          "file": "src/main.ts",
+          "startLine": 212,
+          "startColumn": 22,
+          "fragmentKind": "template",
+          "componentShapeKey": "cs_77d3b0bbad067c57",
+          "componentShapeSignature": "root(img(),i())",
+          "skeletonElementCount": 2,
+          "nodeCount": 2,
+          "slotCount": 2,
+          "m0aSlotCounts": {
+            "TextSlot": 1,
+            "AttrSlot": 1,
+            "ClassSlot": 0,
+            "StyleSlot": 0,
+            "FragmentSlot": 0
+          },
+          "slotTotalReported": 2,
+          "slotOffsetsMode": "synthetic-layout-v1",
+          "syntheticSlotOffsets": [
+            {
+              "slotIndex": 0,
+              "ownerNodeLocalIndex": 0,
+              "m0aSlotType": "TextSlot",
+              "kind": "text",
+              "targetType": "u32",
+              "byteOffset": 0,
+              "byteLength": 4
+            },
+            {
+              "slotIndex": 1,
+              "ownerNodeLocalIndex": 1,
+              "m0aSlotType": "AttrSlot",
+              "kind": "image",
+              "targetType": "u32",
+              "byteOffset": 4,
+              "byteLength": 4
+            }
+          ],
+          "m0aProjectionNotes": {
+            "evidenceCountInReport": 2,
+            "slotsDerivedFromSlotCounts": true,
+            "expressionsIncludedInBinary": false
+          }
+        },
+        {
+          "templateIndex": 2,
+          "templateSourceId": "src/main.ts:650:21",
+          "variantKey": "default",
+          "rank": 3,
+          "file": "src/main.ts",
+          "startLine": 650,
+          "startColumn": 21,
+          "fragmentKind": "template",
+          "componentShapeKey": "cs_731a2160174abbbf",
+          "componentShapeSignature": "root(div.result-stat(span(),b()))",
+          "skeletonElementCount": 3,
+          "nodeCount": 3,
+          "slotCount": 2,
+          "m0aSlotCounts": {
+            "TextSlot": 2,
+            "AttrSlot": 0,
+            "ClassSlot": 0,
+            "StyleSlot": 0,
+            "FragmentSlot": 0
+          },
+          "slotTotalReported": 2,
+          "slotOffsetsMode": "synthetic-layout-v1",
+          "syntheticSlotOffsets": [
+            {
+              "slotIndex": 0,
+              "ownerNodeLocalIndex": 0,
+              "m0aSlotType": "TextSlot",
+              "kind": "text",
+              "targetType": "u32",
+              "byteOffset": 0,
+              "byteLength": 4
+            },
+            {
+              "slotIndex": 1,
+              "ownerNodeLocalIndex": 1,
+              "m0aSlotType": "TextSlot",
+              "kind": "text",
+              "targetType": "u32",
+              "byteOffset": 4,
+              "byteLength": 4
+            }
+          ],
+          "m0aProjectionNotes": {
+            "evidenceCountInReport": 2,
+            "slotsDerivedFromSlotCounts": true,
+            "expressionsIncludedInBinary": false
+          }
+        },
+        {
+          "templateIndex": 3,
+          "templateSourceId": "src/main.ts:303:21",
+          "variantKey": "default",
+          "rank": 4,
+          "file": "src/main.ts",
+          "startLine": 303,
+          "startColumn": 21,
+          "fragmentKind": "template",
+          "componentShapeKey": "cs_055327141c890956",
+          "componentShapeSignature": "root(b(),small())",
+          "skeletonElementCount": 2,
+          "nodeCount": 2,
+          "slotCount": 2,
+          "m0aSlotCounts": {
+            "TextSlot": 2,
+            "AttrSlot": 0,
+            "ClassSlot": 0,
+            "StyleSlot": 0,
+            "FragmentSlot": 0
+          },
+          "slotTotalReported": 2,
+          "slotOffsetsMode": "synthetic-layout-v1",
+          "syntheticSlotOffsets": [
+            {
+              "slotIndex": 0,
+              "ownerNodeLocalIndex": 0,
+              "m0aSlotType": "TextSlot",
+              "kind": "text",
+              "targetType": "u32",
+              "byteOffset": 0,
+              "byteLength": 4
+            },
+            {
+              "slotIndex": 1,
+              "ownerNodeLocalIndex": 1,
+              "m0aSlotType": "TextSlot",
+              "kind": "text",
+              "targetType": "u32",
+              "byteOffset": 4,
+              "byteLength": 4
+            }
+          ],
+          "m0aProjectionNotes": {
+            "evidenceCountInReport": 2,
+            "slotsDerivedFromSlotCounts": true,
+            "expressionsIncludedInBinary": false
+          }
+        },
+        {
+          "templateIndex": 4,
+          "templateSourceId": "src/main.ts:374:39",
+          "variantKey": "default",
+          "rank": 5,
+          "file": "src/main.ts",
+          "startLine": 374,
+          "startColumn": 39,
+          "fragmentKind": "template",
+          "componentShapeKey": "cs_a2088deef370b9aa",
+          "componentShapeSignature": "root(div.detail-stat(span(),b()))",
+          "skeletonElementCount": 3,
+          "nodeCount": 3,
+          "slotCount": 2,
+          "m0aSlotCounts": {
+            "TextSlot": 2,
+            "AttrSlot": 0,
+            "ClassSlot": 0,
+            "StyleSlot": 0,
+            "FragmentSlot": 0
+          },
+          "slotTotalReported": 2,
+          "slotOffsetsMode": "synthetic-layout-v1",
+          "syntheticSlotOffsets": [
+            {
+              "slotIndex": 0,
+              "ownerNodeLocalIndex": 0,
+              "m0aSlotType": "TextSlot",
+              "kind": "text",
+              "targetType": "u32",
+              "byteOffset": 0,
+              "byteLength": 4
+            },
+            {
+              "slotIndex": 1,
+              "ownerNodeLocalIndex": 1,
+              "m0aSlotType": "TextSlot",
+              "kind": "text",
+              "targetType": "u32",
+              "byteOffset": 4,
+              "byteLength": 4
+            }
+          ],
+          "m0aProjectionNotes": {
+            "evidenceCountInReport": 2,
+            "slotsDerivedFromSlotCounts": true,
+            "expressionsIncludedInBinary": false
+          }
+        },
+        {
+          "templateIndex": 5,
+          "templateSourceId": "src/main.ts:618:19",
+          "variantKey": "default",
+          "rank": 6,
+          "file": "src/main.ts",
+          "startLine": 618,
+          "startColumn": 19,
+          "fragmentKind": "string",
+          "componentShapeKey": "cs_7afcf5eaefc57007",
+          "componentShapeSignature": "root(svg(path(),path()))",
+          "skeletonElementCount": 3,
+          "nodeCount": 3,
+          "slotCount": 0,
+          "m0aSlotCounts": {
+            "TextSlot": 0,
+            "AttrSlot": 0,
+            "ClassSlot": 0,
+            "StyleSlot": 0,
+            "FragmentSlot": 0
+          },
+          "slotTotalReported": 0,
+          "slotOffsetsMode": "synthetic-layout-v1",
+          "syntheticSlotOffsets": [],
+          "m0aProjectionNotes": {
+            "evidenceCountInReport": 0,
+            "slotsDerivedFromSlotCounts": true,
+            "expressionsIncludedInBinary": false
+          }
+        },
+        {
+          "templateIndex": 6,
+          "templateSourceId": "src/main.ts:441:19",
+          "variantKey": "default",
+          "rank": 7,
+          "file": "src/main.ts",
+          "startLine": 441,
+          "startColumn": 19,
+          "fragmentKind": "template",
+          "componentShapeKey": "cs_2b5502d232e930c7",
+          "componentShapeSignature": "root(span.cost(),span.art(img()),span.lvl(),span.name())",
+          "skeletonElementCount": 5,
+          "nodeCount": 5,
+          "slotCount": 5,
+          "m0aSlotCounts": {
+            "TextSlot": 2,
+            "AttrSlot": 1,
+            "ClassSlot": 0,
+            "StyleSlot": 0,
+            "FragmentSlot": 2
+          },
+          "slotTotalReported": 5,
+          "slotOffsetsMode": "synthetic-layout-v1",
+          "syntheticSlotOffsets": [
+            {
+              "slotIndex": 0,
+              "ownerNodeLocalIndex": 0,
+              "m0aSlotType": "TextSlot",
+              "kind": "text",
+              "targetType": "u32",
+              "byteOffset": 0,
+              "byteLength": 4
+            },
+            {
+              "slotIndex": 1,
+              "ownerNodeLocalIndex": 1,
+              "m0aSlotType": "TextSlot",
+              "kind": "text",
+              "targetType": "u32",
+              "byteOffset": 4,
+              "byteLength": 4
+            },
+            {
+              "slotIndex": 2,
+              "ownerNodeLocalIndex": 2,
+              "m0aSlotType": "AttrSlot",
+              "kind": "image",
+              "targetType": "u32",
+              "byteOffset": 8,
+              "byteLength": 4
+            },
+            {
+              "slotIndex": 3,
+              "ownerNodeLocalIndex": 3,
+              "m0aSlotType": "FragmentSlot",
+              "kind": "visibility",
+              "targetType": "u16",
+              "byteOffset": 0,
+              "byteLength": 2
+            },
+            {
+              "slotIndex": 4,
+              "ownerNodeLocalIndex": 4,
+              "m0aSlotType": "FragmentSlot",
+              "kind": "visibility",
+              "targetType": "u16",
+              "byteOffset": 2,
+              "byteLength": 2
+            }
+          ],
+          "m0aProjectionNotes": {
+            "evidenceCountInReport": 5,
+            "slotsDerivedFromSlotCounts": true,
+            "expressionsIncludedInBinary": false
+          }
+        },
+        {
+          "templateIndex": 7,
+          "templateSourceId": "src/main.ts:624:39",
+          "variantKey": "default",
+          "rank": 8,
+          "file": "src/main.ts",
+          "startLine": 624,
+          "startColumn": 39,
+          "fragmentKind": "template",
+          "componentShapeKey": "cs_db572e5b6f166c43",
+          "componentShapeSignature": "root(span())",
+          "skeletonElementCount": 1,
+          "nodeCount": 1,
+          "slotCount": 2,
+          "m0aSlotCounts": {
+            "TextSlot": 0,
+            "AttrSlot": 0,
+            "ClassSlot": 1,
+            "StyleSlot": 0,
+            "FragmentSlot": 1
+          },
+          "slotTotalReported": 2,
+          "slotOffsetsMode": "synthetic-layout-v1",
+          "syntheticSlotOffsets": [
+            {
+              "slotIndex": 0,
+              "ownerNodeLocalIndex": 0,
+              "m0aSlotType": "ClassSlot",
+              "kind": "state",
+              "targetType": "u32",
+              "byteOffset": 0,
+              "byteLength": 4
+            },
+            {
+              "slotIndex": 1,
+              "ownerNodeLocalIndex": 0,
+              "m0aSlotType": "FragmentSlot",
+              "kind": "visibility",
+              "targetType": "u16",
+              "byteOffset": 0,
+              "byteLength": 2
+            }
+          ],
+          "m0aProjectionNotes": {
+            "evidenceCountInReport": 2,
+            "slotsDerivedFromSlotCounts": true,
+            "expressionsIncludedInBinary": false
+          }
+        },
+        {
+          "templateIndex": 8,
+          "templateSourceId": "src/main.ts:641:49",
+          "variantKey": "default",
+          "rank": 9,
+          "file": "src/main.ts",
+          "startLine": 641,
+          "startColumn": 49,
+          "fragmentKind": "template",
+          "componentShapeKey": "cs_db572e5b6f166c43",
+          "componentShapeSignature": "root(span())",
+          "skeletonElementCount": 1,
+          "nodeCount": 1,
+          "slotCount": 2,
+          "m0aSlotCounts": {
+            "TextSlot": 0,
+            "AttrSlot": 0,
+            "ClassSlot": 1,
+            "StyleSlot": 0,
+            "FragmentSlot": 1
+          },
+          "slotTotalReported": 2,
+          "slotOffsetsMode": "synthetic-layout-v1",
+          "syntheticSlotOffsets": [
+            {
+              "slotIndex": 0,
+              "ownerNodeLocalIndex": 0,
+              "m0aSlotType": "ClassSlot",
+              "kind": "state",
+              "targetType": "u32",
+              "byteOffset": 0,
+              "byteLength": 4
+            },
+            {
+              "slotIndex": 1,
+              "ownerNodeLocalIndex": 0,
+              "m0aSlotType": "FragmentSlot",
+              "kind": "visibility",
+              "targetType": "u16",
+              "byteOffset": 0,
+              "byteLength": 2
+            }
+          ],
+          "m0aProjectionNotes": {
+            "evidenceCountInReport": 2,
+            "slotsDerivedFromSlotCounts": true,
+            "expressionsIncludedInBinary": false
+          }
+        },
+        {
+          "templateIndex": 9,
+          "templateSourceId": "src/main.ts:443:24",
+          "variantKey": "default",
+          "rank": 10,
+          "file": "src/main.ts",
+          "startLine": 443,
+          "startColumn": 24,
+          "fragmentKind": "template",
+          "componentShapeKey": "cs_cb2126176685b0ef",
+          "componentShapeSignature": "root(span.rarity())",
+          "skeletonElementCount": 1,
+          "nodeCount": 1,
+          "slotCount": 1,
+          "m0aSlotCounts": {
+            "TextSlot": 1,
+            "AttrSlot": 0,
+            "ClassSlot": 0,
+            "StyleSlot": 0,
+            "FragmentSlot": 0
+          },
+          "slotTotalReported": 1,
+          "slotOffsetsMode": "synthetic-layout-v1",
+          "syntheticSlotOffsets": [
+            {
+              "slotIndex": 0,
+              "ownerNodeLocalIndex": 0,
+              "m0aSlotType": "TextSlot",
+              "kind": "text",
+              "targetType": "u32",
+              "byteOffset": 0,
+              "byteLength": 4
+            }
+          ],
+          "m0aProjectionNotes": {
+            "evidenceCountInReport": 1,
+            "slotsDerivedFromSlotCounts": true,
+            "expressionsIncludedInBinary": false
+          }
+        },
+        {
+          "templateIndex": 10,
+          "templateSourceId": "src/main.ts:447:19",
+          "variantKey": "default",
+          "rank": 11,
+          "file": "src/main.ts",
+          "startLine": 447,
+          "startColumn": 19,
+          "fragmentKind": "template",
+          "componentShapeKey": "cs_eb072e7d2dcff243",
+          "componentShapeSignature": "root(span.key())",
+          "skeletonElementCount": 1,
+          "nodeCount": 1,
+          "slotCount": 1,
+          "m0aSlotCounts": {
+            "TextSlot": 1,
+            "AttrSlot": 0,
+            "ClassSlot": 0,
+            "StyleSlot": 0,
+            "FragmentSlot": 0
+          },
+          "slotTotalReported": 1,
+          "slotOffsetsMode": "synthetic-layout-v1",
+          "syntheticSlotOffsets": [
+            {
+              "slotIndex": 0,
+              "ownerNodeLocalIndex": 0,
+              "m0aSlotType": "TextSlot",
+              "kind": "text",
+              "targetType": "u32",
+              "byteOffset": 0,
+              "byteLength": 4
+            }
+          ],
+          "m0aProjectionNotes": {
+            "evidenceCountInReport": 1,
+            "slotsDerivedFromSlotCounts": true,
+            "expressionsIncludedInBinary": false
+          }
+        }
+      ]
+    },
+    {
+      "gameId": "boxhead",
+      "file": "bin/boxhead.air1",
+      "fileName": "boxhead.air1",
+      "sha256": "077eac6df196b8b66100bb33fad43033bb9d8880b0f619492d2ca76081065d83",
+      "byteLength": 8832,
+      "rawByteLength": 8832,
+      "gzipByteLength": 1970,
+      "compressedByteLengthGzip": 1970,
+      "compression": {
+        "inPackageFormat": "uncompressed-raw-air1",
+        "note": "Package keeps raw uncompressed AIR1 bytes for zero-inflate direct loading; gzipByteLength is size-budget reference only."
+      },
+      "templateCount": 24,
+      "slotTotal": 24,
+      "slotCount": 24,
+      "nodeCount": 67,
+      "statePatchCount": 0,
+      "stringCount": 86,
+      "sectionCount": 15,
+      "sectionTypes": [
+        1,
+        2,
+        3,
+        4,
+        5,
+        6,
+        7,
+        8,
+        15,
+        16,
+        20,
+        21,
+        32,
+        33,
+        34
+      ],
+      "schemaHash": 3303251327,
+      "schemaHashHex": "0xc4e39d7f",
+      "engineHash": 2083950373,
+      "engineHashHex": "0x7c368f25",
+      "fontProfileHash": 2109786765,
+      "fontProfileHashHex": "0x7dc0ca8d",
+      "sourceBinding": {
+        "sourceSha256": "45d2b98063c2bed406d33dc66dbb20e3369869cfbe55296a09ab9dac2ae8bcdf",
+        "sourceSha256Basis": "sha256(JSON of per-template M0a source-identity tuples: gameId, gitCommit, templateSourceId, file, line, col, componentShapeKey, componentShapeSignature, skeletonElementCount, slotCounts, slotTotal)",
+        "sourceReportSha256": "06d13739b8f34abaa60de7290542baf0edd05982d42ad9d059793265c15d513a",
+        "sourceReportSchemaVersion": "m0a-static-1",
+        "sourceCommit": "069f3d250b396cad1d596550fae6286f900abd26",
+        "gitCommit": "069f3d250b396cad1d596550fae6286f900abd26",
+        "sourceTreeDirty": false
+      },
+      "m0aCoverage": {
+        "topTemplatesCount": 24,
+        "topTemplatesTotalAvailable": 24,
+        "topListLimit": 30,
+        "allAvailableTopTemplatesCompiled": true
+      },
+      "slotOffsetsMode": "synthetic-layout-v1",
+      "syntheticSlotOffsetsMode": "synthetic-layout-v1",
+      "syntheticSlotOffsets": true,
+      "m0aSlotCountsTotal": {
+        "TextSlot": 14,
+        "AttrSlot": 6,
+        "ClassSlot": 0,
+        "StyleSlot": 0,
+        "FragmentSlot": 4
+      },
+      "templates": [
+        {
+          "templateIndex": 0,
+          "templateSourceId": "ui/menu.js:94:9",
+          "variantKey": "default",
+          "rank": 1,
+          "file": "ui/menu.js",
+          "startLine": 94,
+          "startColumn": 9,
+          "fragmentKind": "concat",
+          "componentShapeKey": "cs_5626e810e2e90cc1",
+          "componentShapeSignature": "root(span.no(),span.nm())",
+          "skeletonElementCount": 2,
+          "nodeCount": 2,
+          "slotCount": 2,
+          "m0aSlotCounts": {
+            "TextSlot": 2,
+            "AttrSlot": 0,
+            "ClassSlot": 0,
+            "StyleSlot": 0,
+            "FragmentSlot": 0
+          },
+          "slotTotalReported": 2,
+          "slotOffsetsMode": "synthetic-layout-v1",
+          "syntheticSlotOffsets": [
+            {
+              "slotIndex": 0,
+              "ownerNodeLocalIndex": 0,
+              "m0aSlotType": "TextSlot",
+              "kind": "text",
+              "targetType": "u32",
+              "byteOffset": 0,
+              "byteLength": 4
+            },
+            {
+              "slotIndex": 1,
+              "ownerNodeLocalIndex": 1,
+              "m0aSlotType": "TextSlot",
+              "kind": "text",
+              "targetType": "u32",
+              "byteOffset": 4,
+              "byteLength": 4
+            }
+          ],
+          "m0aProjectionNotes": {
+            "evidenceCountInReport": 2,
+            "slotsDerivedFromSlotCounts": true,
+            "expressionsIncludedInBinary": false
+          }
+        },
+        {
+          "templateIndex": 1,
+          "templateSourceId": "ui/hud.js:347:14",
+          "variantKey": "default",
+          "rank": 2,
+          "file": "ui/hud.js",
+          "startLine": 347,
+          "startColumn": 14,
+          "fragmentKind": "concat",
+          "componentShapeKey": "cs_a94a757abeb8c19f",
+          "componentShapeSignature": "root(span(kbd(),kbd(),kbd(),kbd()),span(),span(kbd(),kbd()),span(kbd(),kbd(),kbd()),span(kbd(),kbd()),span(),span(kbd()))",
+          "skeletonElementCount": 19,
+          "nodeCount": 19,
+          "slotCount": 0,
+          "m0aSlotCounts": {
+            "TextSlot": 0,
+            "AttrSlot": 0,
+            "ClassSlot": 0,
+            "StyleSlot": 0,
+            "FragmentSlot": 0
+          },
+          "slotTotalReported": 0,
+          "slotOffsetsMode": "synthetic-layout-v1",
+          "syntheticSlotOffsets": [],
+          "m0aProjectionNotes": {
+            "evidenceCountInReport": 0,
+            "slotsDerivedFromSlotCounts": true,
+            "expressionsIncludedInBinary": false
+          }
+        },
+        {
+          "templateIndex": 2,
+          "templateSourceId": "ui/hud.js:355:12",
+          "variantKey": "default",
+          "rank": 3,
+          "file": "ui/hud.js",
+          "startLine": 355,
+          "startColumn": 12,
+          "fragmentKind": "concat",
+          "componentShapeKey": "cs_1dfe74b406362711",
+          "componentShapeSignature": "root(span(b.t1(),kbd(),kbd()),span(b.t2(),kbd(),kbd(),kbd(),kbd(),kbd(),kbd(),kbd()),span(),span(kbd()))",
+          "skeletonElementCount": 16,
+          "nodeCount": 16,
+          "slotCount": 0,
+          "m0aSlotCounts": {
+            "TextSlot": 0,
+            "AttrSlot": 0,
+            "ClassSlot": 0,
+            "StyleSlot": 0,
+            "FragmentSlot": 0
+          },
+          "slotTotalReported": 0,
+          "slotOffsetsMode": "synthetic-layout-v1",
+          "syntheticSlotOffsets": [],
+          "m0aProjectionNotes": {
+            "evidenceCountInReport": 0,
+            "slotsDerivedFromSlotCounts": true,
+            "expressionsIncludedInBinary": false
+          }
+        },
+        {
+          "templateIndex": 3,
+          "templateSourceId": "ui/menu.js:73:9",
+          "variantKey": "default",
+          "rank": 4,
+          "file": "ui/menu.js",
+          "startLine": 73,
+          "startColumn": 9,
+          "fragmentKind": "concat",
+          "componentShapeKey": "cs_efdbdd7fff9683c1",
+          "componentShapeSignature": "root(span.tag(),img(),span.nm())",
+          "skeletonElementCount": 3,
+          "nodeCount": 3,
+          "slotCount": 3,
+          "m0aSlotCounts": {
+            "TextSlot": 2,
+            "AttrSlot": 1,
+            "ClassSlot": 0,
+            "StyleSlot": 0,
+            "FragmentSlot": 0
+          },
+          "slotTotalReported": 3,
+          "slotOffsetsMode": "synthetic-layout-v1",
+          "syntheticSlotOffsets": [
+            {
+              "slotIndex": 0,
+              "ownerNodeLocalIndex": 0,
+              "m0aSlotType": "TextSlot",
+              "kind": "text",
+              "targetType": "u32",
+              "byteOffset": 0,
+              "byteLength": 4
+            },
+            {
+              "slotIndex": 1,
+              "ownerNodeLocalIndex": 1,
+              "m0aSlotType": "TextSlot",
+              "kind": "text",
+              "targetType": "u32",
+              "byteOffset": 4,
+              "byteLength": 4
+            },
+            {
+              "slotIndex": 2,
+              "ownerNodeLocalIndex": 2,
+              "m0aSlotType": "AttrSlot",
+              "kind": "state",
+              "targetType": "u32",
+              "byteOffset": 8,
+              "byteLength": 4
+            }
+          ],
+          "m0aProjectionNotes": {
+            "evidenceCountInReport": 3,
+            "slotsDerivedFromSlotCounts": true,
+            "expressionsIncludedInBinary": false
+          }
+        },
+        {
+          "templateIndex": 4,
+          "templateSourceId": "ui/core.js:122:14",
+          "variantKey": "default",
+          "rank": 5,
+          "file": "ui/core.js",
+          "startLine": 122,
+          "startColumn": 14,
+          "fragmentKind": "concat",
+          "componentShapeKey": "cs_933d1ffa55e866db",
+          "componentShapeSignature": "root(path())",
+          "skeletonElementCount": 1,
+          "nodeCount": 1,
+          "slotCount": 4,
+          "m0aSlotCounts": {
+            "TextSlot": 0,
+            "AttrSlot": 4,
+            "ClassSlot": 0,
+            "StyleSlot": 0,
+            "FragmentSlot": 0
+          },
+          "slotTotalReported": 4,
+          "slotOffsetsMode": "synthetic-layout-v1",
+          "syntheticSlotOffsets": [
+            {
+              "slotIndex": 0,
+              "ownerNodeLocalIndex": 0,
+              "m0aSlotType": "AttrSlot",
+              "kind": "state",
+              "targetType": "u32",
+              "byteOffset": 0,
+              "byteLength": 4
+            },
+            {
+              "slotIndex": 1,
+              "ownerNodeLocalIndex": 0,
+              "m0aSlotType": "AttrSlot",
+              "kind": "state",
+              "targetType": "u32",
+              "byteOffset": 4,
+              "byteLength": 4
+            },
+            {
+              "slotIndex": 2,
+              "ownerNodeLocalIndex": 0,
+              "m0aSlotType": "AttrSlot",
+              "kind": "state",
+              "targetType": "u32",
+              "byteOffset": 8,
+              "byteLength": 4
+            },
+            {
+              "slotIndex": 3,
+              "ownerNodeLocalIndex": 0,
+              "m0aSlotType": "AttrSlot",
+              "kind": "state",
+              "targetType": "u32",
+              "byteOffset": 12,
+              "byteLength": 4
+            }
+          ],
+          "m0aProjectionNotes": {
+            "evidenceCountInReport": 3,
+            "slotsDerivedFromSlotCounts": true,
+            "expressionsIncludedInBinary": false
+          }
+        },
+        {
+          "templateIndex": 5,
+          "templateSourceId": "ui/core.js:124:12",
+          "variantKey": "default",
+          "rank": 6,
+          "file": "ui/core.js",
+          "startLine": 124,
+          "startColumn": 12,
+          "fragmentKind": "concat",
+          "componentShapeKey": "cs_ca4d02f766d6d483",
+          "componentShapeSignature": "root(svg(path()))",
+          "skeletonElementCount": 2,
+          "nodeCount": 2,
+          "slotCount": 2,
+          "m0aSlotCounts": {
+            "TextSlot": 0,
+            "AttrSlot": 1,
+            "ClassSlot": 0,
+            "StyleSlot": 0,
+            "FragmentSlot": 1
+          },
+          "slotTotalReported": 2,
+          "slotOffsetsMode": "synthetic-layout-v1",
+          "syntheticSlotOffsets": [
+            {
+              "slotIndex": 0,
+              "ownerNodeLocalIndex": 0,
+              "m0aSlotType": "AttrSlot",
+              "kind": "state",
+              "targetType": "u32",
+              "byteOffset": 0,
+              "byteLength": 4
+            },
+            {
+              "slotIndex": 1,
+              "ownerNodeLocalIndex": 1,
+              "m0aSlotType": "FragmentSlot",
+              "kind": "visibility",
+              "targetType": "u16",
+              "byteOffset": 0,
+              "byteLength": 2
+            }
+          ],
+          "m0aProjectionNotes": {
+            "evidenceCountInReport": 2,
+            "slotsDerivedFromSlotCounts": true,
+            "expressionsIncludedInBinary": false
+          }
+        },
+        {
+          "templateIndex": 6,
+          "templateSourceId": "ui/hud.js:98:40",
+          "variantKey": "default",
+          "rank": 7,
+          "file": "ui/hud.js",
+          "startLine": 98,
+          "startColumn": 40,
+          "fragmentKind": "concat",
+          "componentShapeKey": "cs_103e38cd43cfd6ff",
+          "componentShapeSignature": "root(span.k(),span.n(),span.a())",
+          "skeletonElementCount": 3,
+          "nodeCount": 3,
+          "slotCount": 2,
+          "m0aSlotCounts": {
+            "TextSlot": 2,
+            "AttrSlot": 0,
+            "ClassSlot": 0,
+            "StyleSlot": 0,
+            "FragmentSlot": 0
+          },
+          "slotTotalReported": 2,
+          "slotOffsetsMode": "synthetic-layout-v1",
+          "syntheticSlotOffsets": [
+            {
+              "slotIndex": 0,
+              "ownerNodeLocalIndex": 0,
+              "m0aSlotType": "TextSlot",
+              "kind": "text",
+              "targetType": "u32",
+              "byteOffset": 0,
+              "byteLength": 4
+            },
+            {
+              "slotIndex": 1,
+              "ownerNodeLocalIndex": 1,
+              "m0aSlotType": "TextSlot",
+              "kind": "text",
+              "targetType": "u32",
+              "byteOffset": 4,
+              "byteLength": 4
+            }
+          ],
+          "m0aProjectionNotes": {
+            "evidenceCountInReport": 2,
+            "slotsDerivedFromSlotCounts": true,
+            "expressionsIncludedInBinary": false
+          }
+        },
+        {
+          "templateIndex": 7,
+          "templateSourceId": "ui/core.js:75:11",
+          "variantKey": "default",
+          "rank": 8,
+          "file": "ui/core.js",
+          "startLine": 75,
+          "startColumn": 11,
+          "fragmentKind": "string",
+          "componentShapeKey": "cs_e827198a0f2d738a",
+          "componentShapeSignature": "root(circle(),path())",
+          "skeletonElementCount": 2,
+          "nodeCount": 2,
+          "slotCount": 0,
+          "m0aSlotCounts": {
+            "TextSlot": 0,
+            "AttrSlot": 0,
+            "ClassSlot": 0,
+            "StyleSlot": 0,
+            "FragmentSlot": 0
+          },
+          "slotTotalReported": 0,
+          "slotOffsetsMode": "synthetic-layout-v1",
+          "syntheticSlotOffsets": [],
+          "m0aProjectionNotes": {
+            "evidenceCountInReport": 0,
+            "slotsDerivedFromSlotCounts": true,
+            "expressionsIncludedInBinary": false
+          }
+        },
+        {
+          "templateIndex": 8,
+          "templateSourceId": "ui/core.js:77:11",
+          "variantKey": "default",
+          "rank": 9,
+          "file": "ui/core.js",
+          "startLine": 77,
+          "startColumn": 11,
+          "fragmentKind": "string",
+          "componentShapeKey": "cs_bcc8c4408105a451",
+          "componentShapeSignature": "root(rect(),path())",
+          "skeletonElementCount": 2,
+          "nodeCount": 2,
+          "slotCount": 0,
+          "m0aSlotCounts": {
+            "TextSlot": 0,
+            "AttrSlot": 0,
+            "ClassSlot": 0,
+            "StyleSlot": 0,
+            "FragmentSlot": 0
+          },
+          "slotTotalReported": 0,
+          "slotOffsetsMode": "synthetic-layout-v1",
+          "syntheticSlotOffsets": [],
+          "m0aProjectionNotes": {
+            "evidenceCountInReport": 0,
+            "slotsDerivedFromSlotCounts": true,
+            "expressionsIncludedInBinary": false
+          }
+        },
+        {
+          "templateIndex": 9,
+          "templateSourceId": "ui/core.js:81:11",
+          "variantKey": "default",
+          "rank": 10,
+          "file": "ui/core.js",
+          "startLine": 81,
+          "startColumn": 11,
+          "fragmentKind": "string",
+          "componentShapeKey": "cs_bcc8c4408105a451",
+          "componentShapeSignature": "root(rect(),path())",
+          "skeletonElementCount": 2,
+          "nodeCount": 2,
+          "slotCount": 0,
+          "m0aSlotCounts": {
+            "TextSlot": 0,
+            "AttrSlot": 0,
+            "ClassSlot": 0,
+            "StyleSlot": 0,
+            "FragmentSlot": 0
+          },
+          "slotTotalReported": 0,
+          "slotOffsetsMode": "synthetic-layout-v1",
+          "syntheticSlotOffsets": [],
+          "m0aProjectionNotes": {
+            "evidenceCountInReport": 0,
+            "slotsDerivedFromSlotCounts": true,
+            "expressionsIncludedInBinary": false
+          }
+        },
+        {
+          "templateIndex": 10,
+          "templateSourceId": "ui/menu.js:174:33",
+          "variantKey": "default",
+          "rank": 11,
+          "file": "ui/menu.js",
+          "startLine": 174,
+          "startColumn": 33,
+          "fragmentKind": "concat",
+          "componentShapeKey": "cs_bb55bc87792c5aaa",
+          "componentShapeSignature": "root(b(),b())",
+          "skeletonElementCount": 2,
+          "nodeCount": 2,
+          "slotCount": 2,
+          "m0aSlotCounts": {
+            "TextSlot": 2,
+            "AttrSlot": 0,
+            "ClassSlot": 0,
+            "StyleSlot": 0,
+            "FragmentSlot": 0
+          },
+          "slotTotalReported": 2,
+          "slotOffsetsMode": "synthetic-layout-v1",
+          "syntheticSlotOffsets": [
+            {
+              "slotIndex": 0,
+              "ownerNodeLocalIndex": 0,
+              "m0aSlotType": "TextSlot",
+              "kind": "text",
+              "targetType": "u32",
+              "byteOffset": 0,
+              "byteLength": 4
+            },
+            {
+              "slotIndex": 1,
+              "ownerNodeLocalIndex": 1,
+              "m0aSlotType": "TextSlot",
+              "kind": "text",
+              "targetType": "u32",
+              "byteOffset": 4,
+              "byteLength": 4
+            }
+          ],
+          "m0aProjectionNotes": {
+            "evidenceCountInReport": 2,
+            "slotsDerivedFromSlotCounts": true,
+            "expressionsIncludedInBinary": false
+          }
+        },
+        {
+          "templateIndex": 11,
+          "templateSourceId": "ui/core.js:73:11",
+          "variantKey": "default",
+          "rank": 12,
+          "file": "ui/core.js",
+          "startLine": 73,
+          "startColumn": 11,
+          "fragmentKind": "string",
+          "componentShapeKey": "cs_933d1ffa55e866db",
+          "componentShapeSignature": "root(path())",
+          "skeletonElementCount": 1,
+          "nodeCount": 1,
+          "slotCount": 0,
+          "m0aSlotCounts": {
+            "TextSlot": 0,
+            "AttrSlot": 0,
+            "ClassSlot": 0,
+            "StyleSlot": 0,
+            "FragmentSlot": 0
+          },
+          "slotTotalReported": 0,
+          "slotOffsetsMode": "synthetic-layout-v1",
+          "syntheticSlotOffsets": [],
+          "m0aProjectionNotes": {
+            "evidenceCountInReport": 0,
+            "slotsDerivedFromSlotCounts": true,
+            "expressionsIncludedInBinary": false
+          }
+        },
+        {
+          "templateIndex": 12,
+          "templateSourceId": "ui/core.js:74:11",
+          "variantKey": "default",
+          "rank": 13,
+          "file": "ui/core.js",
+          "startLine": 74,
+          "startColumn": 11,
+          "fragmentKind": "string",
+          "componentShapeKey": "cs_933d1ffa55e866db",
+          "componentShapeSignature": "root(path())",
+          "skeletonElementCount": 1,
+          "nodeCount": 1,
+          "slotCount": 0,
+          "m0aSlotCounts": {
+            "TextSlot": 0,
+            "AttrSlot": 0,
+            "ClassSlot": 0,
+            "StyleSlot": 0,
+            "FragmentSlot": 0
+          },
+          "slotTotalReported": 0,
+          "slotOffsetsMode": "synthetic-layout-v1",
+          "syntheticSlotOffsets": [],
+          "m0aProjectionNotes": {
+            "evidenceCountInReport": 0,
+            "slotsDerivedFromSlotCounts": true,
+            "expressionsIncludedInBinary": false
+          }
+        },
+        {
+          "templateIndex": 13,
+          "templateSourceId": "ui/core.js:76:13",
+          "variantKey": "default",
+          "rank": 14,
+          "file": "ui/core.js",
+          "startLine": 76,
+          "startColumn": 13,
+          "fragmentKind": "string",
+          "componentShapeKey": "cs_933d1ffa55e866db",
+          "componentShapeSignature": "root(path())",
+          "skeletonElementCount": 1,
+          "nodeCount": 1,
+          "slotCount": 0,
+          "m0aSlotCounts": {
+            "TextSlot": 0,
+            "AttrSlot": 0,
+            "ClassSlot": 0,
+            "StyleSlot": 0,
+            "FragmentSlot": 0
+          },
+          "slotTotalReported": 0,
+          "slotOffsetsMode": "synthetic-layout-v1",
+          "syntheticSlotOffsets": [],
+          "m0aProjectionNotes": {
+            "evidenceCountInReport": 0,
+            "slotsDerivedFromSlotCounts": true,
+            "expressionsIncludedInBinary": false
+          }
+        },
+        {
+          "templateIndex": 14,
+          "templateSourceId": "ui/core.js:78:11",
+          "variantKey": "default",
+          "rank": 15,
+          "file": "ui/core.js",
+          "startLine": 78,
+          "startColumn": 11,
+          "fragmentKind": "string",
+          "componentShapeKey": "cs_933d1ffa55e866db",
+          "componentShapeSignature": "root(path())",
+          "skeletonElementCount": 1,
+          "nodeCount": 1,
+          "slotCount": 0,
+          "m0aSlotCounts": {
+            "TextSlot": 0,
+            "AttrSlot": 0,
+            "ClassSlot": 0,
+            "StyleSlot": 0,
+            "FragmentSlot": 0
+          },
+          "slotTotalReported": 0,
+          "slotOffsetsMode": "synthetic-layout-v1",
+          "syntheticSlotOffsets": [],
+          "m0aProjectionNotes": {
+            "evidenceCountInReport": 0,
+            "slotsDerivedFromSlotCounts": true,
+            "expressionsIncludedInBinary": false
+          }
+        },
+        {
+          "templateIndex": 15,
+          "templateSourceId": "ui/core.js:79:14",
+          "variantKey": "default",
+          "rank": 16,
+          "file": "ui/core.js",
+          "startLine": 79,
+          "startColumn": 14,
+          "fragmentKind": "string",
+          "componentShapeKey": "cs_933d1ffa55e866db",
+          "componentShapeSignature": "root(path())",
+          "skeletonElementCount": 1,
+          "nodeCount": 1,
+          "slotCount": 0,
+          "m0aSlotCounts": {
+            "TextSlot": 0,
+            "AttrSlot": 0,
+            "ClassSlot": 0,
+            "StyleSlot": 0,
+            "FragmentSlot": 0
+          },
+          "slotTotalReported": 0,
+          "slotOffsetsMode": "synthetic-layout-v1",
+          "syntheticSlotOffsets": [],
+          "m0aProjectionNotes": {
+            "evidenceCountInReport": 0,
+            "slotsDerivedFromSlotCounts": true,
+            "expressionsIncludedInBinary": false
+          }
+        },
+        {
+          "templateIndex": 16,
+          "templateSourceId": "ui/core.js:80:11",
+          "variantKey": "default",
+          "rank": 17,
+          "file": "ui/core.js",
+          "startLine": 80,
+          "startColumn": 11,
+          "fragmentKind": "string",
+          "componentShapeKey": "cs_933d1ffa55e866db",
+          "componentShapeSignature": "root(path())",
+          "skeletonElementCount": 1,
+          "nodeCount": 1,
+          "slotCount": 0,
+          "m0aSlotCounts": {
+            "TextSlot": 0,
+            "AttrSlot": 0,
+            "ClassSlot": 0,
+            "StyleSlot": 0,
+            "FragmentSlot": 0
+          },
+          "slotTotalReported": 0,
+          "slotOffsetsMode": "synthetic-layout-v1",
+          "syntheticSlotOffsets": [],
+          "m0aProjectionNotes": {
+            "evidenceCountInReport": 0,
+            "slotsDerivedFromSlotCounts": true,
+            "expressionsIncludedInBinary": false
+          }
+        },
+        {
+          "templateIndex": 17,
+          "templateSourceId": "ui/core.js:84:12",
+          "variantKey": "default",
+          "rank": 18,
+          "file": "ui/core.js",
+          "startLine": 84,
+          "startColumn": 12,
+          "fragmentKind": "concat",
+          "componentShapeKey": "cs_6f23043e8dd2e640",
+          "componentShapeSignature": "root(svg())",
+          "skeletonElementCount": 1,
+          "nodeCount": 1,
+          "slotCount": 1,
+          "m0aSlotCounts": {
+            "TextSlot": 0,
+            "AttrSlot": 0,
+            "ClassSlot": 0,
+            "StyleSlot": 0,
+            "FragmentSlot": 1
+          },
+          "slotTotalReported": 1,
+          "slotOffsetsMode": "synthetic-layout-v1",
+          "syntheticSlotOffsets": [
+            {
+              "slotIndex": 0,
+              "ownerNodeLocalIndex": 0,
+              "m0aSlotType": "FragmentSlot",
+              "kind": "visibility",
+              "targetType": "u16",
+              "byteOffset": 0,
+              "byteLength": 2
+            }
+          ],
+          "m0aProjectionNotes": {
+            "evidenceCountInReport": 1,
+            "slotsDerivedFromSlotCounts": true,
+            "expressionsIncludedInBinary": false
+          }
+        },
+        {
+          "templateIndex": 18,
+          "templateSourceId": "ui/hud.js:161:13",
+          "variantKey": "default",
+          "rank": 19,
+          "file": "ui/hud.js",
+          "startLine": 161,
+          "startColumn": 13,
+          "fragmentKind": "concat",
+          "componentShapeKey": "cs_7e41f1a8639fd5a3",
+          "componentShapeSignature": "root(b())",
+          "skeletonElementCount": 1,
+          "nodeCount": 1,
+          "slotCount": 2,
+          "m0aSlotCounts": {
+            "TextSlot": 2,
+            "AttrSlot": 0,
+            "ClassSlot": 0,
+            "StyleSlot": 0,
+            "FragmentSlot": 0
+          },
+          "slotTotalReported": 2,
+          "slotOffsetsMode": "synthetic-layout-v1",
+          "syntheticSlotOffsets": [
+            {
+              "slotIndex": 0,
+              "ownerNodeLocalIndex": 0,
+              "m0aSlotType": "TextSlot",
+              "kind": "text",
+              "targetType": "u32",
+              "byteOffset": 0,
+              "byteLength": 4
+            },
+            {
+              "slotIndex": 1,
+              "ownerNodeLocalIndex": 0,
+              "m0aSlotType": "TextSlot",
+              "kind": "text",
+              "targetType": "u32",
+              "byteOffset": 4,
+              "byteLength": 4
+            }
+          ],
+          "m0aProjectionNotes": {
+            "evidenceCountInReport": 2,
+            "slotsDerivedFromSlotCounts": true,
+            "expressionsIncludedInBinary": false
+          }
+        },
+        {
+          "templateIndex": 19,
+          "templateSourceId": "ui/hud.js:188:16",
+          "variantKey": "default",
+          "rank": 20,
+          "file": "ui/hud.js",
+          "startLine": 188,
+          "startColumn": 16,
+          "fragmentKind": "concat",
+          "componentShapeKey": "cs_fea198b292e9cef9",
+          "componentShapeSignature": "root(div.b-lbl())",
+          "skeletonElementCount": 1,
+          "nodeCount": 1,
+          "slotCount": 1,
+          "m0aSlotCounts": {
+            "TextSlot": 1,
+            "AttrSlot": 0,
+            "ClassSlot": 0,
+            "StyleSlot": 0,
+            "FragmentSlot": 0
+          },
+          "slotTotalReported": 1,
+          "slotOffsetsMode": "synthetic-layout-v1",
+          "syntheticSlotOffsets": [
+            {
+              "slotIndex": 0,
+              "ownerNodeLocalIndex": 0,
+              "m0aSlotType": "TextSlot",
+              "kind": "text",
+              "targetType": "u32",
+              "byteOffset": 0,
+              "byteLength": 4
+            }
+          ],
+          "m0aProjectionNotes": {
+            "evidenceCountInReport": 1,
+            "slotsDerivedFromSlotCounts": true,
+            "expressionsIncludedInBinary": false
+          }
+        },
+        {
+          "templateIndex": 20,
+          "templateSourceId": "ui/hud.js:188:7",
+          "variantKey": "default",
+          "rank": 21,
+          "file": "ui/hud.js",
+          "startLine": 188,
+          "startColumn": 7,
+          "fragmentKind": "concat",
+          "componentShapeKey": "cs_18e621982949b463",
+          "componentShapeSignature": "root(div.b-main())",
+          "skeletonElementCount": 1,
+          "nodeCount": 1,
+          "slotCount": 3,
+          "m0aSlotCounts": {
+            "TextSlot": 1,
+            "AttrSlot": 0,
+            "ClassSlot": 0,
+            "StyleSlot": 0,
+            "FragmentSlot": 2
+          },
+          "slotTotalReported": 3,
+          "slotOffsetsMode": "synthetic-layout-v1",
+          "syntheticSlotOffsets": [
+            {
+              "slotIndex": 0,
+              "ownerNodeLocalIndex": 0,
+              "m0aSlotType": "TextSlot",
+              "kind": "text",
+              "targetType": "u32",
+              "byteOffset": 0,
+              "byteLength": 4
+            },
+            {
+              "slotIndex": 1,
+              "ownerNodeLocalIndex": 0,
+              "m0aSlotType": "FragmentSlot",
+              "kind": "visibility",
+              "targetType": "u16",
+              "byteOffset": 0,
+              "byteLength": 2
+            },
+            {
+              "slotIndex": 2,
+              "ownerNodeLocalIndex": 0,
+              "m0aSlotType": "FragmentSlot",
+              "kind": "visibility",
+              "targetType": "u16",
+              "byteOffset": 2,
+              "byteLength": 2
+            }
+          ],
+          "m0aProjectionNotes": {
+            "evidenceCountInReport": 3,
+            "slotsDerivedFromSlotCounts": true,
+            "expressionsIncludedInBinary": false
+          }
+        },
+        {
+          "templateIndex": 21,
+          "templateSourceId": "ui/hud.js:189:54",
+          "variantKey": "default",
+          "rank": 22,
+          "file": "ui/hud.js",
+          "startLine": 189,
+          "startColumn": 54,
+          "fragmentKind": "concat",
+          "componentShapeKey": "cs_92ed1ca94b71050b",
+          "componentShapeSignature": "root(kbd())",
+          "skeletonElementCount": 1,
+          "nodeCount": 1,
+          "slotCount": 1,
+          "m0aSlotCounts": {
+            "TextSlot": 1,
+            "AttrSlot": 0,
+            "ClassSlot": 0,
+            "StyleSlot": 0,
+            "FragmentSlot": 0
+          },
+          "slotTotalReported": 1,
+          "slotOffsetsMode": "synthetic-layout-v1",
+          "syntheticSlotOffsets": [
+            {
+              "slotIndex": 0,
+              "ownerNodeLocalIndex": 0,
+              "m0aSlotType": "TextSlot",
+              "kind": "text",
+              "targetType": "u32",
+              "byteOffset": 0,
+              "byteLength": 4
+            }
+          ],
+          "m0aProjectionNotes": {
+            "evidenceCountInReport": 1,
+            "slotsDerivedFromSlotCounts": true,
+            "expressionsIncludedInBinary": false
+          }
+        },
+        {
+          "templateIndex": 22,
+          "templateSourceId": "ui/menu.js:172:17",
+          "variantKey": "default",
+          "rank": 23,
+          "file": "ui/menu.js",
+          "startLine": 172,
+          "startColumn": 17,
+          "fragmentKind": "concat",
+          "componentShapeKey": "cs_7e41f1a8639fd5a3",
+          "componentShapeSignature": "root(b())",
+          "skeletonElementCount": 1,
+          "nodeCount": 1,
+          "slotCount": 1,
+          "m0aSlotCounts": {
+            "TextSlot": 1,
+            "AttrSlot": 0,
+            "ClassSlot": 0,
+            "StyleSlot": 0,
+            "FragmentSlot": 0
+          },
+          "slotTotalReported": 1,
+          "slotOffsetsMode": "synthetic-layout-v1",
+          "syntheticSlotOffsets": [
+            {
+              "slotIndex": 0,
+              "ownerNodeLocalIndex": 0,
+              "m0aSlotType": "TextSlot",
+              "kind": "text",
+              "targetType": "u32",
+              "byteOffset": 0,
+              "byteLength": 4
+            }
+          ],
+          "m0aProjectionNotes": {
+            "evidenceCountInReport": 1,
+            "slotsDerivedFromSlotCounts": true,
+            "expressionsIncludedInBinary": false
+          }
+        },
+        {
+          "templateIndex": 23,
+          "templateSourceId": "ui/menu.js:333:38",
+          "variantKey": "default",
+          "rank": 24,
+          "file": "ui/menu.js",
+          "startLine": 333,
+          "startColumn": 38,
+          "fragmentKind": "string",
+          "componentShapeKey": "cs_db572e5b6f166c43",
+          "componentShapeSignature": "root(span())",
+          "skeletonElementCount": 1,
+          "nodeCount": 1,
+          "slotCount": 0,
+          "m0aSlotCounts": {
+            "TextSlot": 0,
+            "AttrSlot": 0,
+            "ClassSlot": 0,
+            "StyleSlot": 0,
+            "FragmentSlot": 0
+          },
+          "slotTotalReported": 0,
+          "slotOffsetsMode": "synthetic-layout-v1",
+          "syntheticSlotOffsets": [],
+          "m0aProjectionNotes": {
+            "evidenceCountInReport": 0,
+            "slotsDerivedFromSlotCounts": true,
+            "expressionsIncludedInBinary": false
+          }
+        }
+      ]
+    },
+    {
+      "gameId": "brick-breaker",
+      "file": "bin/brick-breaker.air1",
+      "fileName": "brick-breaker.air1",
+      "sha256": "c33ec023dafb40f29205cae63635335e8791a893dc287e6928ed7971e12fc775",
+      "byteLength": 3004,
+      "rawByteLength": 3004,
+      "gzipByteLength": 783,
+      "compressedByteLengthGzip": 783,
+      "compression": {
+        "inPackageFormat": "uncompressed-raw-air1",
+        "note": "Package keeps raw uncompressed AIR1 bytes for zero-inflate direct loading; gzipByteLength is size-budget reference only."
+      },
+      "templateCount": 8,
+      "slotTotal": 11,
+      "slotCount": 11,
+      "nodeCount": 14,
+      "statePatchCount": 0,
+      "stringCount": 29,
+      "sectionCount": 15,
+      "sectionTypes": [
+        1,
+        2,
+        3,
+        4,
+        5,
+        6,
+        7,
+        8,
+        15,
+        16,
+        20,
+        21,
+        32,
+        33,
+        34
+      ],
+      "schemaHash": 3303251327,
+      "schemaHashHex": "0xc4e39d7f",
+      "engineHash": 2083950373,
+      "engineHashHex": "0x7c368f25",
+      "fontProfileHash": 2109786765,
+      "fontProfileHashHex": "0x7dc0ca8d",
+      "sourceBinding": {
+        "sourceSha256": "40e73627b05c85afc7b48a6b5c2c7dbfc6a5c79eade84bc48b131e4c65fe1f38",
+        "sourceSha256Basis": "sha256(JSON of per-template M0a source-identity tuples: gameId, gitCommit, templateSourceId, file, line, col, componentShapeKey, componentShapeSignature, skeletonElementCount, slotCounts, slotTotal)",
+        "sourceReportSha256": "06d13739b8f34abaa60de7290542baf0edd05982d42ad9d059793265c15d513a",
+        "sourceReportSchemaVersion": "m0a-static-1",
+        "sourceCommit": "9ca408fc87f88ce580fbf07aa7659b68fa7bb3d6",
+        "gitCommit": "9ca408fc87f88ce580fbf07aa7659b68fa7bb3d6",
+        "sourceTreeDirty": false
+      },
+      "m0aCoverage": {
+        "topTemplatesCount": 8,
+        "topTemplatesTotalAvailable": 8,
+        "topListLimit": 30,
+        "allAvailableTopTemplatesCompiled": true
+      },
+      "slotOffsetsMode": "synthetic-layout-v1",
+      "syntheticSlotOffsetsMode": "synthetic-layout-v1",
+      "syntheticSlotOffsets": true,
+      "m0aSlotCountsTotal": {
+        "TextSlot": 11,
+        "AttrSlot": 0,
+        "ClassSlot": 0,
+        "StyleSlot": 0,
+        "FragmentSlot": 0
+      },
+      "templates": [
+        {
+          "templateIndex": 0,
+          "templateSourceId": "src/main.ts:531:24",
+          "variantKey": "default",
+          "rank": 1,
+          "file": "src/main.ts",
+          "startLine": 531,
+          "startColumn": 24,
+          "fragmentKind": "template",
+          "componentShapeKey": "cs_b1bebc68dc5baa7b",
+          "componentShapeSignature": "root(span.level-num(),span.level-name(),span.level-stars())",
+          "skeletonElementCount": 3,
+          "nodeCount": 3,
+          "slotCount": 4,
+          "m0aSlotCounts": {
+            "TextSlot": 4,
+            "AttrSlot": 0,
+            "ClassSlot": 0,
+            "StyleSlot": 0,
+            "FragmentSlot": 0
+          },
+          "slotTotalReported": 4,
+          "slotOffsetsMode": "synthetic-layout-v1",
+          "syntheticSlotOffsets": [
+            {
+              "slotIndex": 0,
+              "ownerNodeLocalIndex": 0,
+              "m0aSlotType": "TextSlot",
+              "kind": "text",
+              "targetType": "u32",
+              "byteOffset": 0,
+              "byteLength": 4
+            },
+            {
+              "slotIndex": 1,
+              "ownerNodeLocalIndex": 0,
+              "m0aSlotType": "TextSlot",
+              "kind": "text",
+              "targetType": "u32",
+              "byteOffset": 4,
+              "byteLength": 4
+            },
+            {
+              "slotIndex": 2,
+              "ownerNodeLocalIndex": 1,
+              "m0aSlotType": "TextSlot",
+              "kind": "text",
+              "targetType": "u32",
+              "byteOffset": 8,
+              "byteLength": 4
+            },
+            {
+              "slotIndex": 3,
+              "ownerNodeLocalIndex": 2,
+              "m0aSlotType": "TextSlot",
+              "kind": "text",
+              "targetType": "u32",
+              "byteOffset": 12,
+              "byteLength": 4
+            }
+          ],
+          "m0aProjectionNotes": {
+            "evidenceCountInReport": 4,
+            "slotsDerivedFromSlotCounts": true,
+            "expressionsIncludedInBinary": false
+          }
+        },
+        {
+          "templateIndex": 1,
+          "templateSourceId": "src/main.ts:333:26",
+          "variantKey": "default",
+          "rank": 2,
+          "file": "src/main.ts",
+          "startLine": 333,
+          "startColumn": 26,
+          "fragmentKind": "template",
+          "componentShapeKey": "cs_dffe3a46c60b6e9c",
+          "componentShapeSignature": "root(i(),b())",
+          "skeletonElementCount": 2,
+          "nodeCount": 2,
+          "slotCount": 3,
+          "m0aSlotCounts": {
+            "TextSlot": 3,
+            "AttrSlot": 0,
+            "ClassSlot": 0,
+            "StyleSlot": 0,
+            "FragmentSlot": 0
+          },
+          "slotTotalReported": 3,
+          "slotOffsetsMode": "synthetic-layout-v1",
+          "syntheticSlotOffsets": [
+            {
+              "slotIndex": 0,
+              "ownerNodeLocalIndex": 0,
+              "m0aSlotType": "TextSlot",
+              "kind": "text",
+              "targetType": "u32",
+              "byteOffset": 0,
+              "byteLength": 4
+            },
+            {
+              "slotIndex": 1,
+              "ownerNodeLocalIndex": 0,
+              "m0aSlotType": "TextSlot",
+              "kind": "text",
+              "targetType": "u32",
+              "byteOffset": 4,
+              "byteLength": 4
+            },
+            {
+              "slotIndex": 2,
+              "ownerNodeLocalIndex": 1,
+              "m0aSlotType": "TextSlot",
+              "kind": "text",
+              "targetType": "u32",
+              "byteOffset": 8,
+              "byteLength": 4
+            }
+          ],
+          "m0aProjectionNotes": {
+            "evidenceCountInReport": 3,
+            "slotsDerivedFromSlotCounts": true,
+            "expressionsIncludedInBinary": false
+          }
+        },
+        {
+          "templateIndex": 2,
+          "templateSourceId": "src/main.ts:340:26",
+          "variantKey": "default",
+          "rank": 3,
+          "file": "src/main.ts",
+          "startLine": 340,
+          "startColumn": 26,
+          "fragmentKind": "template",
+          "componentShapeKey": "cs_dffe3a46c60b6e9c",
+          "componentShapeSignature": "root(i(),b())",
+          "skeletonElementCount": 2,
+          "nodeCount": 2,
+          "slotCount": 1,
+          "m0aSlotCounts": {
+            "TextSlot": 1,
+            "AttrSlot": 0,
+            "ClassSlot": 0,
+            "StyleSlot": 0,
+            "FragmentSlot": 0
+          },
+          "slotTotalReported": 1,
+          "slotOffsetsMode": "synthetic-layout-v1",
+          "syntheticSlotOffsets": [
+            {
+              "slotIndex": 0,
+              "ownerNodeLocalIndex": 0,
+              "m0aSlotType": "TextSlot",
+              "kind": "text",
+              "targetType": "u32",
+              "byteOffset": 0,
+              "byteLength": 4
+            }
+          ],
+          "m0aProjectionNotes": {
+            "evidenceCountInReport": 1,
+            "slotsDerivedFromSlotCounts": true,
+            "expressionsIncludedInBinary": false
+          }
+        },
+        {
+          "templateIndex": 3,
+          "templateSourceId": "src/main.ts:457:23",
+          "variantKey": "default",
+          "rank": 4,
+          "file": "src/main.ts",
+          "startLine": 457,
+          "startColumn": 23,
+          "fragmentKind": "string",
+          "componentShapeKey": "cs_c07054509c08b166",
+          "componentShapeSignature": "root(span(),b())",
+          "skeletonElementCount": 2,
+          "nodeCount": 2,
+          "slotCount": 0,
+          "m0aSlotCounts": {
+            "TextSlot": 0,
+            "AttrSlot": 0,
+            "ClassSlot": 0,
+            "StyleSlot": 0,
+            "FragmentSlot": 0
+          },
+          "slotTotalReported": 0,
+          "slotOffsetsMode": "synthetic-layout-v1",
+          "syntheticSlotOffsets": [],
+          "m0aProjectionNotes": {
+            "evidenceCountInReport": 0,
+            "slotsDerivedFromSlotCounts": true,
+            "expressionsIncludedInBinary": false
+          }
+        },
+        {
+          "templateIndex": 4,
+          "templateSourceId": "src/main.ts:464:21",
+          "variantKey": "default",
+          "rank": 5,
+          "file": "src/main.ts",
+          "startLine": 464,
+          "startColumn": 21,
+          "fragmentKind": "template",
+          "componentShapeKey": "cs_c07054509c08b166",
+          "componentShapeSignature": "root(span(),b())",
+          "skeletonElementCount": 2,
+          "nodeCount": 2,
+          "slotCount": 3,
+          "m0aSlotCounts": {
+            "TextSlot": 3,
+            "AttrSlot": 0,
+            "ClassSlot": 0,
+            "StyleSlot": 0,
+            "FragmentSlot": 0
+          },
+          "slotTotalReported": 3,
+          "slotOffsetsMode": "synthetic-layout-v1",
+          "syntheticSlotOffsets": [
+            {
+              "slotIndex": 0,
+              "ownerNodeLocalIndex": 0,
+              "m0aSlotType": "TextSlot",
+              "kind": "text",
+              "targetType": "u32",
+              "byteOffset": 0,
+              "byteLength": 4
+            },
+            {
+              "slotIndex": 1,
+              "ownerNodeLocalIndex": 0,
+              "m0aSlotType": "TextSlot",
+              "kind": "text",
+              "targetType": "u32",
+              "byteOffset": 4,
+              "byteLength": 4
+            },
+            {
+              "slotIndex": 2,
+              "ownerNodeLocalIndex": 1,
+              "m0aSlotType": "TextSlot",
+              "kind": "text",
+              "targetType": "u32",
+              "byteOffset": 8,
+              "byteLength": 4
+            }
+          ],
+          "m0aProjectionNotes": {
+            "evidenceCountInReport": 3,
+            "slotsDerivedFromSlotCounts": true,
+            "expressionsIncludedInBinary": false
+          }
+        },
+        {
+          "templateIndex": 5,
+          "templateSourceId": "src/main.ts:690:9",
+          "variantKey": "default",
+          "rank": 6,
+          "file": "src/main.ts",
+          "startLine": 690,
+          "startColumn": 9,
+          "fragmentKind": "string",
+          "componentShapeKey": "cs_92ed1ca94b71050b",
+          "componentShapeSignature": "root(kbd())",
+          "skeletonElementCount": 1,
+          "nodeCount": 1,
+          "slotCount": 0,
+          "m0aSlotCounts": {
+            "TextSlot": 0,
+            "AttrSlot": 0,
+            "ClassSlot": 0,
+            "StyleSlot": 0,
+            "FragmentSlot": 0
+          },
+          "slotTotalReported": 0,
+          "slotOffsetsMode": "synthetic-layout-v1",
+          "syntheticSlotOffsets": [],
+          "m0aProjectionNotes": {
+            "evidenceCountInReport": 0,
+            "slotsDerivedFromSlotCounts": true,
+            "expressionsIncludedInBinary": false
+          }
+        },
+        {
+          "templateIndex": 6,
+          "templateSourceId": "src/main.ts:692:11",
+          "variantKey": "default",
+          "rank": 7,
+          "file": "src/main.ts",
+          "startLine": 692,
+          "startColumn": 11,
+          "fragmentKind": "string",
+          "componentShapeKey": "cs_92ed1ca94b71050b",
+          "componentShapeSignature": "root(kbd())",
+          "skeletonElementCount": 1,
+          "nodeCount": 1,
+          "slotCount": 0,
+          "m0aSlotCounts": {
+            "TextSlot": 0,
+            "AttrSlot": 0,
+            "ClassSlot": 0,
+            "StyleSlot": 0,
+            "FragmentSlot": 0
+          },
+          "slotTotalReported": 0,
+          "slotOffsetsMode": "synthetic-layout-v1",
+          "syntheticSlotOffsets": [],
+          "m0aProjectionNotes": {
+            "evidenceCountInReport": 0,
+            "slotsDerivedFromSlotCounts": true,
+            "expressionsIncludedInBinary": false
+          }
+        },
+        {
+          "templateIndex": 7,
+          "templateSourceId": "src/main.ts:693:11",
+          "variantKey": "default",
+          "rank": 8,
+          "file": "src/main.ts",
+          "startLine": 693,
+          "startColumn": 11,
+          "fragmentKind": "string",
+          "componentShapeKey": "cs_92ed1ca94b71050b",
+          "componentShapeSignature": "root(kbd())",
+          "skeletonElementCount": 1,
+          "nodeCount": 1,
+          "slotCount": 0,
+          "m0aSlotCounts": {
+            "TextSlot": 0,
+            "AttrSlot": 0,
+            "ClassSlot": 0,
+            "StyleSlot": 0,
+            "FragmentSlot": 0
+          },
+          "slotTotalReported": 0,
+          "slotOffsetsMode": "synthetic-layout-v1",
+          "syntheticSlotOffsets": [],
+          "m0aProjectionNotes": {
+            "evidenceCountInReport": 0,
+            "slotsDerivedFromSlotCounts": true,
+            "expressionsIncludedInBinary": false
+          }
+        }
+      ]
+    },
+    {
+      "gameId": "sheep-sheep",
+      "file": "bin/sheep-sheep.air1",
+      "fileName": "sheep-sheep.air1",
+      "sha256": "60cf33aeea753b02c4ba33e7308aa84461f5c2e3129a5db687431267ed1eba6e",
+      "byteLength": 1476,
+      "rawByteLength": 1476,
+      "gzipByteLength": 513,
+      "compressedByteLengthGzip": 513,
+      "compression": {
+        "inPackageFormat": "uncompressed-raw-air1",
+        "note": "Package keeps raw uncompressed AIR1 bytes for zero-inflate direct loading; gzipByteLength is size-budget reference only."
+      },
+      "templateCount": 2,
+      "slotTotal": 5,
+      "slotCount": 5,
+      "nodeCount": 5,
+      "statePatchCount": 0,
+      "stringCount": 18,
+      "sectionCount": 15,
+      "sectionTypes": [
+        1,
+        2,
+        3,
+        4,
+        5,
+        6,
+        7,
+        8,
+        15,
+        16,
+        20,
+        21,
+        32,
+        33,
+        34
+      ],
+      "schemaHash": 3303251327,
+      "schemaHashHex": "0xc4e39d7f",
+      "engineHash": 2083950373,
+      "engineHashHex": "0x7c368f25",
+      "fontProfileHash": 2109786765,
+      "fontProfileHashHex": "0x7dc0ca8d",
+      "sourceBinding": {
+        "sourceSha256": "77627c3eb3af8f8c1f244b0eb79ace3d86721875b5c7fae7b46df5e8d7d843f3",
+        "sourceSha256Basis": "sha256(JSON of per-template M0a source-identity tuples: gameId, gitCommit, templateSourceId, file, line, col, componentShapeKey, componentShapeSignature, skeletonElementCount, slotCounts, slotTotal)",
+        "sourceReportSha256": "06d13739b8f34abaa60de7290542baf0edd05982d42ad9d059793265c15d513a",
+        "sourceReportSchemaVersion": "m0a-static-1",
+        "sourceCommit": "df3e7e0db3ba557926805ba12a40b6fcbdcc28d7",
+        "gitCommit": "df3e7e0db3ba557926805ba12a40b6fcbdcc28d7",
+        "sourceTreeDirty": false
+      },
+      "m0aCoverage": {
+        "topTemplatesCount": 2,
+        "topTemplatesTotalAvailable": 2,
+        "topListLimit": 30,
+        "allAvailableTopTemplatesCompiled": true
+      },
+      "slotOffsetsMode": "synthetic-layout-v1",
+      "syntheticSlotOffsetsMode": "synthetic-layout-v1",
+      "syntheticSlotOffsets": true,
+      "m0aSlotCountsTotal": {
+        "TextSlot": 5,
+        "AttrSlot": 0,
+        "ClassSlot": 0,
+        "StyleSlot": 0,
+        "FragmentSlot": 0
+      },
+      "templates": [
+        {
+          "templateIndex": 0,
+          "templateSourceId": "src/main.ts:117:22",
+          "variantKey": "default",
+          "rank": 1,
+          "file": "src/main.ts",
+          "startLine": 117,
+          "startColumn": 22,
+          "fragmentKind": "concat",
+          "componentShapeKey": "cs_550b9839728fb2f8",
+          "componentShapeSignature": "root(span.badge(),span.glyph(),strong(),small())",
+          "skeletonElementCount": 4,
+          "nodeCount": 4,
+          "slotCount": 4,
+          "m0aSlotCounts": {
+            "TextSlot": 4,
+            "AttrSlot": 0,
+            "ClassSlot": 0,
+            "StyleSlot": 0,
+            "FragmentSlot": 0
+          },
+          "slotTotalReported": 4,
+          "slotOffsetsMode": "synthetic-layout-v1",
+          "syntheticSlotOffsets": [
+            {
+              "slotIndex": 0,
+              "ownerNodeLocalIndex": 0,
+              "m0aSlotType": "TextSlot",
+              "kind": "text",
+              "targetType": "u32",
+              "byteOffset": 0,
+              "byteLength": 4
+            },
+            {
+              "slotIndex": 1,
+              "ownerNodeLocalIndex": 1,
+              "m0aSlotType": "TextSlot",
+              "kind": "text",
+              "targetType": "u32",
+              "byteOffset": 4,
+              "byteLength": 4
+            },
+            {
+              "slotIndex": 2,
+              "ownerNodeLocalIndex": 2,
+              "m0aSlotType": "TextSlot",
+              "kind": "text",
+              "targetType": "u32",
+              "byteOffset": 8,
+              "byteLength": 4
+            },
+            {
+              "slotIndex": 3,
+              "ownerNodeLocalIndex": 3,
+              "m0aSlotType": "TextSlot",
+              "kind": "text",
+              "targetType": "u32",
+              "byteOffset": 12,
+              "byteLength": 4
+            }
+          ],
+          "m0aProjectionNotes": {
+            "evidenceCountInReport": 4,
+            "slotsDerivedFromSlotCounts": true,
+            "expressionsIncludedInBinary": false
+          }
+        },
+        {
+          "templateIndex": 1,
+          "templateSourceId": "src/main.ts:354:35",
+          "variantKey": "default",
+          "rank": 2,
+          "file": "src/main.ts",
+          "startLine": 354,
+          "startColumn": 35,
+          "fragmentKind": "template",
+          "componentShapeKey": "cs_37dae1449fda1c49",
+          "componentShapeSignature": "root(span.dot())",
+          "skeletonElementCount": 1,
+          "nodeCount": 1,
+          "slotCount": 1,
+          "m0aSlotCounts": {
+            "TextSlot": 1,
+            "AttrSlot": 0,
+            "ClassSlot": 0,
+            "StyleSlot": 0,
+            "FragmentSlot": 0
+          },
+          "slotTotalReported": 1,
+          "slotOffsetsMode": "synthetic-layout-v1",
+          "syntheticSlotOffsets": [
+            {
+              "slotIndex": 0,
+              "ownerNodeLocalIndex": 0,
+              "m0aSlotType": "TextSlot",
+              "kind": "text",
+              "targetType": "u32",
+              "byteOffset": 0,
+              "byteLength": 4
+            }
+          ],
+          "m0aProjectionNotes": {
+            "evidenceCountInReport": 1,
+            "slotsDerivedFromSlotCounts": true,
+            "expressionsIncludedInBinary": false
+          }
+        }
+      ]
+    }
+  ]
+}
