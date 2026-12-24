@@ -1,0 +1,4606 @@
+{
+  "schemaVersion": 1,
+  "kind": "audit-batch-prototype-report",
+  "generatedAt": "2026-12-24T09:48:57.537Z",
+  "updateIterations": 200,
+  "environment": {
+    "nodeVersion": "v24.15.0",
+    "platform": "win32 x64",
+    "typoraRoot": "D:\\Projects2027\\lowpoly-game\\typora-wt-audit",
+    "modules": {
+      "versions": {
+        "playwright": "1.65.2",
+        "pngjs": "7.0.0",
+        "pixelmatch": "5.3.0"
+      },
+      "resolved": {
+        "playwright": "D:\\Projects2027\\lowpoly-game\\typora-wt-render\\node_modules\\playwright\\index.js",
+        "pngjs": "D:\\Projects2027\\lowpoly-game\\typora-wt-render\\node_modules\\pngjs\\lib\\png.js",
+        "pixelmatch": "D:\\Projects2027\\lowpoly-game\\typora-wt-render\\node_modules\\pixelmatch\\index.js"
+      }
+    },
+    "chrome": {
+      "version": "159.0.8154.113",
+      "executablePath": "C:/Program Files/Google/Chrome/Application/chrome.exe"
+    },
+    "gpu": {
+      "vendor": "WebKit",
+      "renderer": "WebKit WebGL",
+      "version": "WebGL 2.0 (OpenGL ES 3.0 Chromium)",
+      "shadingLanguageVersion": "WebGL GLSL ES 3.00 (OpenGL ES GLSL ES 3.0 Chromium)",
+      "debugRendererInfoAvailable": true,
+      "unmaskedVendor": "Google Inc. (AMD)",
+      "unmaskedRenderer": "ANGLE (AMD, AMD Radeon(TM) Graphics (0x00001638) Direct3D11 vs_5_0 ps_5_0, D3D11)"
+    },
+    "mainRoot": "D:/Projects2027/lowpoly-game"
+  },
+  "lock": {
+    "slotLockName": "slot-audit-batchproto-3340.lock",
+    "slotLockPath": "D:\\Projects2027\\lowpoly-game\\.team\\slots\\slot-audit-batchproto-3340.lock",
+    "waitedMs": 48044,
+    "activeSlotsBefore": [
+      "slot-audit-lab-ui-1508.lock"
+    ],
+    "activeSlotsAfter": [
+      "slot-audit-batchproto-3340.lock",
+      "slot-audit-lab-ui-1508.lock"
+    ],
+    "chromeCountBefore": 8,
+    "chromeCountAfterClose": 8,
+    "browserClosed": true,
+    "release": {
+      "released": true,
+      "renamedTo": "released-slot-audit-batchproto-3340.lock-1798105790264",
+      "lockExistsAfterRelease": false
+    }
+  },
+  "errors": {
+    "pageErrorsTotal": 0,
+    "consoleErrorsTotal": 0,
+    "failedRequestsTotal": 0,
+    "externalRequestsTotal": 0
+  },
+  "dpr": {
+    "1": {
+      "dpr": 1,
+      "viewport": {
+        "width": 390,
+        "height": 844
+      },
+      "expectedScreenshotDimensions": {
+        "width": 390,
+        "height": 844
+      },
+      "screenshotDimensions": {
+        "fixture": {
+          "width": 390,
+          "height": 844
+        },
+        "prototype": {
+          "width": 390,
+          "height": 844
+        }
+      },
+      "dprVerified": true,
+      "screenshots": {
+        "fixture": "reports/m1/batch-prototype/dpr1/fixture.png",
+        "prototype": "reports/m1/batch-prototype/dpr1/prototype.png",
+        "diff": "reports/m1/batch-prototype/dpr1/diff.png",
+        "fixtureUpdated": "reports/m1/batch-prototype/dpr1/fixture-updated.png",
+        "prototypeUpdated": "reports/m1/batch-prototype/dpr1/prototype-updated.png",
+        "diffUpdated": "reports/m1/batch-prototype/dpr1/diff-updated.png"
+      },
+      "diff": {
+        "base": {
+          "width": 390,
+          "height": 844,
+          "totalPixels": 329160,
+          "thresholds": {
+            "paintDelta": 4,
+            "pixelmatchThreshold": 0.1
+          },
+          "pixelmatchCount": 26,
+          "diffAnyPixels": 59772,
+          "diffGt2Pixels": 107,
+          "diffGt4Pixels": 61,
+          "diffGt8Pixels": 40,
+          "diffGt16Pixels": 33,
+          "diffGt32Pixels": 28,
+          "paintDiffRatio": 0.0001853202090168915,
+          "paintDiffRatioAny": 0.18158950054684653,
+          "maxDelta": 186,
+          "meanMaxChannelDelta": 0.191390205371248,
+          "alphaDiffPixels": 0,
+          "blobs": {
+            "definition": "4-connected components of pixels with max RGB channel delta > 4",
+            "count": 21,
+            "maxBlobPixels": 17,
+            "areaPixels": 61,
+            "topBlobs": [
+              {
+                "size": 17,
+                "x0": 201,
+                "y0": 418,
+                "x1": 205,
+                "y1": 430
+              },
+              {
+                "size": 9,
+                "x0": 132,
+                "y0": 523,
+                "x1": 138,
+                "y1": 525
+              },
+              {
+                "size": 8,
+                "x0": 30,
+                "y0": 578,
+                "x1": 36,
+                "y1": 579
+              },
+              {
+                "size": 5,
+                "x0": 198,
+                "y0": 415,
+                "x1": 200,
+                "y1": 417
+              },
+              {
+                "size": 2,
+                "x0": 175,
+                "y0": 282,
+                "x1": 175,
+                "y1": 283
+              }
+            ]
+          },
+          "regions": {
+            "panelInterior": {
+              "x": 24,
+              "y": 24,
+              "width": 342,
+              "height": 96,
+              "pixels": 32832,
+              "diffAnyPixels": 15680,
+              "diffGt4Pixels": 0,
+              "maxDelta": 3,
+              "meanMaxChannelDelta": 0.4786184210526316
+            },
+            "card0Interior": {
+              "x": 22,
+              "y": 156,
+              "width": 96,
+              "height": 136,
+              "pixels": 13056,
+              "diffAnyPixels": 7248,
+              "diffGt4Pixels": 0,
+              "maxDelta": 1,
+              "meanMaxChannelDelta": 0.5551470588235294
+            },
+            "card1Interior": {
+              "x": 147,
+              "y": 156,
+              "width": 96,
+              "height": 136,
+              "pixels": 13056,
+              "diffAnyPixels": 7013,
+              "diffGt4Pixels": 8,
+              "maxDelta": 6,
+              "meanMaxChannelDelta": 0.5402113970588235
+            },
+            "card2Interior": {
+              "x": 272,
+              "y": 156,
+              "width": 96,
+              "height": 136,
+              "pixels": 13056,
+              "diffAnyPixels": 7008,
+              "diffGt4Pixels": 0,
+              "maxDelta": 1,
+              "meanMaxChannelDelta": 0.5367647058823529
+            },
+            "pillBInterior": {
+              "x": 176,
+              "y": 324,
+              "width": 84,
+              "height": 22,
+              "pixels": 1848,
+              "diffAnyPixels": 788,
+              "diffGt4Pixels": 12,
+              "maxDelta": 5,
+              "meanMaxChannelDelta": 0.4523809523809524
+            },
+            "clipContainers": {
+              "x": 16,
+              "y": 410,
+              "width": 190,
+              "height": 170,
+              "pixels": 32300,
+              "diffAnyPixels": 13770,
+              "diffGt4Pixels": 41,
+              "maxDelta": 186,
+              "meanMaxChannelDelta": 0.5186687306501548
+            },
+            "backgroundBelow600": {
+              "x": 0,
+              "y": 600,
+              "width": 390,
+              "height": 244,
+              "pixels": 95160,
+              "diffAnyPixels": 0,
+              "diffGt4Pixels": 0,
+              "maxDelta": 0,
+              "meanMaxChannelDelta": 0
+            }
+          },
+          "files": {
+            "reference": "reports/m1/batch-prototype/dpr1/fixture.png",
+            "candidate": "reports/m1/batch-prototype/dpr1/prototype.png",
+            "diff": "reports/m1/batch-prototype/dpr1/diff.png"
+          }
+        },
+        "updated": {
+          "width": 390,
+          "height": 844,
+          "totalPixels": 329160,
+          "thresholds": {
+            "paintDelta": 4,
+            "pixelmatchThreshold": 0.1
+          },
+          "pixelmatchCount": 26,
+          "diffAnyPixels": 59772,
+          "diffGt2Pixels": 109,
+          "diffGt4Pixels": 61,
+          "diffGt8Pixels": 40,
+          "diffGt16Pixels": 33,
+          "diffGt32Pixels": 28,
+          "paintDiffRatio": 0.0001853202090168915,
+          "paintDiffRatioAny": 0.18158950054684653,
+          "maxDelta": 186,
+          "meanMaxChannelDelta": 0.19140843358852838,
+          "alphaDiffPixels": 0,
+          "blobs": {
+            "definition": "4-connected components of pixels with max RGB channel delta > 4",
+            "count": 21,
+            "maxBlobPixels": 17,
+            "areaPixels": 61,
+            "topBlobs": [
+              {
+                "size": 17,
+                "x0": 201,
+                "y0": 418,
+                "x1": 205,
+                "y1": 430
+              },
+              {
+                "size": 9,
+                "x0": 132,
+                "y0": 523,
+                "x1": 138,
+                "y1": 525
+              },
+              {
+                "size": 8,
+                "x0": 30,
+                "y0": 578,
+                "x1": 36,
+                "y1": 579
+              },
+              {
+                "size": 5,
+                "x0": 198,
+                "y0": 415,
+                "x1": 200,
+                "y1": 417
+              },
+              {
+                "size": 2,
+                "x0": 300,
+                "y0": 282,
+                "x1": 300,
+                "y1": 283
+              }
+            ]
+          },
+          "regions": {
+            "panelInterior": {
+              "x": 24,
+              "y": 24,
+              "width": 342,
+              "height": 96,
+              "pixels": 32832,
+              "diffAnyPixels": 15680,
+              "diffGt4Pixels": 0,
+              "maxDelta": 3,
+              "meanMaxChannelDelta": 0.4786184210526316
+            },
+            "card0Interior": {
+              "x": 22,
+              "y": 156,
+              "width": 96,
+              "height": 136,
+              "pixels": 13056,
+              "diffAnyPixels": 7248,
+              "diffGt4Pixels": 0,
+              "maxDelta": 1,
+              "meanMaxChannelDelta": 0.5551470588235294
+            },
+            "card1Interior": {
+              "x": 147,
+              "y": 156,
+              "width": 96,
+              "height": 136,
+              "pixels": 13056,
+              "diffAnyPixels": 7140,
+              "diffGt4Pixels": 0,
+              "maxDelta": 1,
+              "meanMaxChannelDelta": 0.546875
+            },
+            "card2Interior": {
+              "x": 272,
+              "y": 156,
+              "width": 96,
+              "height": 136,
+              "pixels": 13056,
+              "diffAnyPixels": 6890,
+              "diffGt4Pixels": 8,
+              "maxDelta": 7,
+              "meanMaxChannelDelta": 0.5314031862745098
+            },
+            "pillBInterior": {
+              "x": 176,
+              "y": 324,
+              "width": 84,
+              "height": 22,
+              "pixels": 1848,
+              "diffAnyPixels": 788,
+              "diffGt4Pixels": 12,
+              "maxDelta": 5,
+              "meanMaxChannelDelta": 0.4523809523809524
+            },
+            "clipContainers": {
+              "x": 16,
+              "y": 410,
+              "width": 190,
+              "height": 170,
+              "pixels": 32300,
+              "diffAnyPixels": 13770,
+              "diffGt4Pixels": 41,
+              "maxDelta": 186,
+              "meanMaxChannelDelta": 0.5186687306501548
+            },
+            "backgroundBelow600": {
+              "x": 0,
+              "y": 600,
+              "width": 390,
+              "height": 244,
+              "pixels": 95160,
+              "diffAnyPixels": 0,
+              "diffGt4Pixels": 0,
+              "maxDelta": 0,
+              "meanMaxChannelDelta": 0
+            }
+          },
+          "files": {
+            "reference": "reports/m1/batch-prototype/dpr1/fixture-updated.png",
+            "candidate": "reports/m1/batch-prototype/dpr1/prototype-updated.png",
+            "diff": "reports/m1/batch-prototype/dpr1/diff-updated.png"
+          }
+        }
+      },
+      "fixtureBoxes": {
+        "screen": {
+          "x": 0,
+          "y": 0,
+          "width": 390,
+          "height": 844
+        },
+        "panel": {
+          "x": 16,
+          "y": 16,
+          "width": 358,
+          "height": 112
+        },
+        "card0": {
+          "x": 16,
+          "y": 150,
+          "width": 108,
+          "height": 148
+        },
+        "card1": {
+          "x": 141,
+          "y": 150,
+          "width": 108,
+          "height": 148
+        },
+        "card2": {
+          "x": 266,
+          "y": 150,
+          "width": 108,
+          "height": 148
+        },
+        "progressFill": {
+          "x": 18,
+          "y": 374,
+          "width": 219,
+          "height": 14
+        },
+        "clipOuter": {
+          "x": 16,
+          "y": 410,
+          "width": 190,
+          "height": 170
+        },
+        "clipInner": {
+          "x": 124,
+          "y": 440,
+          "width": 118,
+          "height": 86
+        }
+      },
+      "prototype": {
+        "canvas": {
+          "width": 390,
+          "height": 844,
+          "cssWidth": 390,
+          "cssHeight": 844,
+          "dpr": 1,
+          "windowDevicePixelRatio": 1,
+          "clientWidth": 390,
+          "clientHeight": 844,
+          "drawingBufferWidth": 390,
+          "drawingBufferHeight": 844,
+          "expectedBackingWidth": 390,
+          "expectedBackingHeight": 844,
+          "backingMatchesDpr": true,
+          "contextAttributes": {
+            "alpha": false,
+            "antialias": true,
+            "depth": false,
+            "desynchronized": false,
+            "failIfMajorPerformanceCaveat": false,
+            "powerPreference": "default",
+            "premultipliedAlpha": false,
+            "preserveDrawingBuffer": true,
+            "stencil": true,
+            "xrCompatible": false
+          },
+          "contextAttributesRequested": {
+            "alpha": false,
+            "antialias": true,
+            "depth": false,
+            "stencil": true,
+            "premultipliedAlpha": false,
+            "preserveDrawingBuffer": true
+          },
+          "samples": 4,
+          "stencilBits": 8,
+          "depthBits": 0,
+          "alphaBits": 0,
+          "maxVertexAttribs": 16,
+          "maxVaryingVectors": 30,
+          "maxTextureSize": 16384
+        },
+        "gpu": {
+          "vendor": "WebKit",
+          "renderer": "WebKit WebGL",
+          "version": "WebGL 2.0 (OpenGL ES 3.0 Chromium)",
+          "shadingLanguageVersion": "WebGL GLSL ES 3.00 (OpenGL ES GLSL ES 3.0 Chromium)",
+          "debugRendererInfoAvailable": true,
+          "unmaskedVendor": "Google Inc. (AMD)",
+          "unmaskedRenderer": "ANGLE (AMD, AMD Radeon(TM) Graphics (0x00001638) Direct3D11 vs_5_0 ps_5_0, D3D11)"
+        },
+        "program": {
+          "linkLog": "",
+          "vertexSourceLines": 48,
+          "fragmentSourceLines": 130,
+          "declaredAttributes": {
+            "total": 14,
+            "vertexPosition": 1,
+            "vec4Instance": 13,
+            "instanceStrideBytes": 208,
+            "layout": [
+              {
+                "name": "a_pos",
+                "location": 0,
+                "size": "vec2",
+                "divisor": 0,
+                "offset": 0
+              },
+              {
+                "name": "a_rect",
+                "location": 1,
+                "size": "vec4",
+                "divisor": 1,
+                "offset": 0
+              },
+              {
+                "name": "a_mat_linear",
+                "location": 2,
+                "size": "vec4",
+                "divisor": 1,
+                "offset": 16
+              },
+              {
+                "name": "a_mat_t_opacity_prim",
+                "location": 3,
+                "size": "vec4",
+                "divisor": 1,
+                "offset": 32
+              },
+              {
+                "name": "a_color",
+                "location": 4,
+                "size": "vec4",
+                "divisor": 1,
+                "offset": 48
+              },
+              {
+                "name": "a_r01",
+                "location": 5,
+                "size": "vec4",
+                "divisor": 1,
+                "offset": 64
+              },
+              {
+                "name": "a_r23",
+                "location": 6,
+                "size": "vec4",
+                "divisor": 1,
+                "offset": 80
+              },
+              {
+                "name": "a_insets",
+                "location": 7,
+                "size": "vec4",
+                "divisor": 1,
+                "offset": 96
+              },
+              {
+                "name": "a_hr01",
+                "location": 8,
+                "size": "vec4",
+                "divisor": 1,
+                "offset": 112
+              },
+              {
+                "name": "a_hr23",
+                "location": 9,
+                "size": "vec4",
+                "divisor": 1,
+                "offset": 128
+              },
+              {
+                "name": "a_hole_cov_param",
+                "location": 10,
+                "size": "vec4",
+                "divisor": 1,
+                "offset": 144
+              },
+              {
+                "name": "a_aux0",
+                "location": 11,
+                "size": "vec4",
+                "divisor": 1,
+                "offset": 160
+              },
+              {
+                "name": "a_aux1",
+                "location": 12,
+                "size": "vec4",
+                "divisor": 1,
+                "offset": 176
+              },
+              {
+                "name": "a_aux2",
+                "location": 13,
+                "size": "vec4",
+                "divisor": 1,
+                "offset": 192
+              }
+            ]
+          },
+          "activeAttributeCount": 11,
+          "activeAttributes": [
+            {
+              "name": "a_pos",
+              "size": 1,
+              "type": 35664,
+              "location": 0
+            },
+            {
+              "name": "a_rect",
+              "size": 1,
+              "type": 35666,
+              "location": 1
+            },
+            {
+              "name": "a_mat_linear",
+              "size": 1,
+              "type": 35666,
+              "location": 2
+            },
+            {
+              "name": "a_mat_t_opacity_prim",
+              "size": 1,
+              "type": 35666,
+              "location": 3
+            },
+            {
+              "name": "a_color",
+              "size": 1,
+              "type": 35666,
+              "location": 4
+            },
+            {
+              "name": "a_r01",
+              "size": 1,
+              "type": 35666,
+              "location": 5
+            },
+            {
+              "name": "a_r23",
+              "size": 1,
+              "type": 35666,
+              "location": 6
+            },
+            {
+              "name": "a_insets",
+              "size": 1,
+              "type": 35666,
+              "location": 7
+            },
+            {
+              "name": "a_hr01",
+              "size": 1,
+              "type": 35666,
+              "location": 8
+            },
+            {
+              "name": "a_hr23",
+              "size": 1,
+              "type": 35666,
+              "location": 9
+            },
+            {
+              "name": "a_hole_cov_param",
+              "size": 1,
+              "type": 35666,
+              "location": 10
+            }
+          ],
+          "activeUniformCount": 3,
+          "activeUniforms": [
+            {
+              "name": "u_canvas",
+              "size": 1,
+              "type": 35664
+            },
+            {
+              "name": "u_scale",
+              "size": 1,
+              "type": 5126
+            },
+            {
+              "name": "u_paramTex",
+              "size": 1,
+              "type": 35678
+            }
+          ]
+        },
+        "paramTable": {
+          "width": 32,
+          "height": 8,
+          "floatsPerRow": 128,
+          "texelsPerRow": 32,
+          "rowCount": 8,
+          "format": "RGBA32F",
+          "rowKindGradient": 1,
+          "gradients": [
+            {
+              "name": "panel-bg",
+              "row": 0,
+              "box": [
+                358,
+                112
+              ],
+              "len": 112,
+              "stopCount": 3,
+              "stops": [
+                {
+                  "pos": 0,
+                  "color": [
+                    0.164706,
+                    0.211765,
+                    0.329412,
+                    1
+                  ]
+                },
+                {
+                  "pos": 61.6,
+                  "color": [
+                    0.137255,
+                    0.176471,
+                    0.278431,
+                    1
+                  ]
+                },
+                {
+                  "pos": 112,
+                  "color": [
+                    0.101961,
+                    0.129412,
+                    0.207843,
+                    1
+                  ]
+                }
+              ]
+            },
+            {
+              "name": "card-common-bg",
+              "row": 1,
+              "box": [
+                108,
+                148
+              ],
+              "len": 148,
+              "stopCount": 3,
+              "stops": [
+                {
+                  "pos": 0,
+                  "color": [
+                    0.235294,
+                    0.301961,
+                    0.411765,
+                    1
+                  ]
+                },
+                {
+                  "pos": 74,
+                  "color": [
+                    0.192157,
+                    0.25098,
+                    0.352941,
+                    1
+                  ]
+                },
+                {
+                  "pos": 148,
+                  "color": [
+                    0.14902,
+                    0.196078,
+                    0.282353,
+                    1
+                  ]
+                }
+              ]
+            },
+            {
+              "name": "card-rare-bg",
+              "row": 2,
+              "box": [
+                108,
+                148
+              ],
+              "len": 148,
+              "stopCount": 3,
+              "stops": [
+                {
+                  "pos": 0,
+                  "color": [
+                    0.192157,
+                    0.313725,
+                    0.560784,
+                    1
+                  ]
+                },
+                {
+                  "pos": 74,
+                  "color": [
+                    0.156863,
+                    0.25098,
+                    0.478431,
+                    1
+                  ]
+                },
+                {
+                  "pos": 148,
+                  "color": [
+                    0.113725,
+                    0.172549,
+                    0.360784,
+                    1
+                  ]
+                }
+              ]
+            },
+            {
+              "name": "card-epic-bg",
+              "row": 3,
+              "box": [
+                108,
+                148
+              ],
+              "len": 148,
+              "stopCount": 4,
+              "stops": [
+                {
+                  "pos": 0,
+                  "color": [
+                    0.415686,
+                    0.184314,
+                    0.576471,
+                    1
+                  ]
+                },
+                {
+                  "pos": 51.8,
+                  "color": [
+                    0.341176,
+                    0.145098,
+                    0.494118,
+                    1
+                  ]
+                },
+                {
+                  "pos": 103.6,
+                  "color": [
+                    0.227451,
+                    0.101961,
+                    0.388235,
+                    1
+                  ]
+                },
+                {
+                  "pos": 148,
+                  "color": [
+                    0.164706,
+                    0.062745,
+                    0.27451,
+                    1
+                  ]
+                }
+              ]
+            },
+            {
+              "name": "pill-b-bg",
+              "row": 4,
+              "box": [
+                96,
+                34
+              ],
+              "len": 96,
+              "stopCount": 2,
+              "stops": [
+                {
+                  "pos": 0,
+                  "color": [
+                    0.941176,
+                    0.631373,
+                    0.227451,
+                    1
+                  ]
+                },
+                {
+                  "pos": 96,
+                  "color": [
+                    0.878431,
+                    0.337255,
+                    0.294118,
+                    1
+                  ]
+                }
+              ]
+            },
+            {
+              "name": "clip-outer-bg",
+              "row": 5,
+              "box": [
+                190,
+                170
+              ],
+              "len": 170,
+              "stopCount": 2,
+              "stops": [
+                {
+                  "pos": 0,
+                  "color": [
+                    0.117647,
+                    0.164706,
+                    0.27451,
+                    1
+                  ]
+                },
+                {
+                  "pos": 170,
+                  "color": [
+                    0.078431,
+                    0.109804,
+                    0.180392,
+                    1
+                  ]
+                }
+              ]
+            },
+            {
+              "name": "outer-band-bottom-bg",
+              "row": 6,
+              "box": [
+                150,
+                64
+              ],
+              "len": 64,
+              "stopCount": 2,
+              "stops": [
+                {
+                  "pos": 0,
+                  "color": [
+                    0.941176,
+                    0.631373,
+                    0.227451,
+                    1
+                  ]
+                },
+                {
+                  "pos": 64,
+                  "color": [
+                    0.878431,
+                    0.337255,
+                    0.294118,
+                    1
+                  ]
+                }
+              ]
+            },
+            {
+              "name": "inner-swipe-bg",
+              "row": 7,
+              "box": [
+                110,
+                40
+              ],
+              "len": 110,
+              "stopCount": 2,
+              "stops": [
+                {
+                  "pos": 0,
+                  "color": [
+                    0.34902,
+                    0.878431,
+                    0.658824,
+                    1
+                  ]
+                },
+                {
+                  "pos": 110,
+                  "color": [
+                    0.207843,
+                    0.721569,
+                    0.847059,
+                    1
+                  ]
+                }
+              ]
+            }
+          ],
+          "initTexImage2DCount": 1,
+          "initTexSubImage2DCount": 0
+        },
+        "clip": {
+          "clipIdsByKey": {
+            "none": 0,
+            "outer": 1,
+            "inner": 2
+          },
+          "shapeCount": 2,
+          "clipSetCount": 2,
+          "interned": {
+            "clipSetCount": 2,
+            "shapeCount": 2,
+            "stats": {
+              "shapeLookups": 3,
+              "shapeHits": 1,
+              "shapeMisses": 2,
+              "clipSetLookups": 3,
+              "clipSetHits": 1,
+              "clipSetMisses": 2
+            },
+            "sets": [
+              {
+                "id": 0,
+                "parentId": -1,
+                "shapeKey": null,
+                "shapeCount": 0,
+                "chainTemplateIndices": []
+              },
+              {
+                "id": 1,
+                "parentId": 0,
+                "shapeKey": "1|16,410,190,170|1,0,0,1,0,0|22,22,22,22,22,22,22,22",
+                "shapeCount": 1,
+                "chainTemplateIndices": [
+                  0
+                ]
+              },
+              {
+                "id": 2,
+                "parentId": 1,
+                "shapeKey": "1|124,440,118,86|1,0,0,1,0,0|16,16,16,16,16,16,16,16",
+                "shapeCount": 2,
+                "chainTemplateIndices": [
+                  0,
+                  1
+                ]
+              }
+            ],
+            "shapes": [
+              {
+                "templateIndex": 0,
+                "key": "1|16,410,190,170|1,0,0,1,0,0|22,22,22,22,22,22,22,22",
+                "flags": 1,
+                "rect": [
+                  16,
+                  410,
+                  190,
+                  170
+                ],
+                "radii": [
+                  22,
+                  22,
+                  22,
+                  22,
+                  22,
+                  22,
+                  22,
+                  22
+                ],
+                "world": [
+                  1,
+                  0,
+                  0,
+                  1,
+                  0,
+                  0
+                ]
+              },
+              {
+                "templateIndex": 1,
+                "key": "1|124,440,118,86|1,0,0,1,0,0|16,16,16,16,16,16,16,16",
+                "flags": 1,
+                "rect": [
+                  124,
+                  440,
+                  118,
+                  86
+                ],
+                "radii": [
+                  16,
+                  16,
+                  16,
+                  16,
+                  16,
+                  16,
+                  16,
+                  16
+                ],
+                "world": [
+                  1,
+                  0,
+                  0,
+                  1,
+                  0,
+                  0
+                ]
+              }
+            ]
+          },
+          "lastFrame": {
+            "clipTemplateDraws": 3,
+            "clipSetSwitches": 2,
+            "clipSetCacheHits": 0,
+            "stencilClears": 3
+          },
+          "templateInstanceBaseIndex": 32,
+          "templateCount": 2
+        },
+        "scene": {
+          "width": 390,
+          "height": 844,
+          "backgroundBytes": [
+            15,
+            20,
+            32
+          ],
+          "slotCount": 32,
+          "templateCount": 2,
+          "instanceBufferCapacity": 34,
+          "slotNames": [
+            "panel.bg",
+            "panel.border",
+            "panel.title",
+            "panel.accent",
+            "card0.halo",
+            "card0.bg",
+            "card0.border",
+            "card0.indicator",
+            "card1.halo",
+            "card1.bg",
+            "card1.border",
+            "card1.indicator",
+            "card2.halo",
+            "card2.bg",
+            "card2.border",
+            "card2.indicator",
+            "pillA.bg",
+            "pillA.border",
+            "pillA.dot",
+            "pillB.bg",
+            "pillB.border",
+            "pillB.bar",
+            "progress.track",
+            "progress.border",
+            "progress.fill",
+            "clip.outer.bg",
+            "clip.inner.bg",
+            "clip.outer.bar",
+            "clip.outer.band",
+            "clip.inner.swipe",
+            "clip.inner.bottom",
+            "clip.inner.circle"
+          ],
+          "clipBySlot": [
+            "none",
+            "none",
+            "none",
+            "none",
+            "none",
+            "none",
+            "none",
+            "none",
+            "none",
+            "none",
+            "none",
+            "none",
+            "none",
+            "none",
+            "none",
+            "none",
+            "none",
+            "none",
+            "none",
+            "none",
+            "none",
+            "none",
+            "none",
+            "none",
+            "none",
+            "none",
+            "outer",
+            "outer",
+            "outer",
+            "inner",
+            "inner",
+            "inner"
+          ],
+          "order": [
+            0,
+            1,
+            2,
+            3,
+            4,
+            5,
+            6,
+            7,
+            8,
+            9,
+            10,
+            11,
+            12,
+            13,
+            14,
+            15,
+            16,
+            17,
+            18,
+            19,
+            20,
+            21,
+            22,
+            23,
+            24,
+            25,
+            26,
+            27,
+            28,
+            29,
+            30,
+            31
+          ],
+          "gradientNames": [
+            "panel-bg",
+            "card-common-bg",
+            "card-rare-bg",
+            "card-epic-bg",
+            "pill-b-bg",
+            "clip-outer-bg",
+            "outer-band-bottom-bg",
+            "inner-swipe-bg"
+          ],
+          "updateKeys": {
+            "selectedCard": [
+              "card0.halo",
+              "card0.border",
+              "card0.indicator",
+              "card1.halo",
+              "card1.border",
+              "card1.indicator",
+              "card2.halo",
+              "card2.border",
+              "card2.indicator"
+            ],
+            "progress": [
+              "progress.fill"
+            ]
+          },
+          "states": {
+            "base": {
+              "selectedCard": 1,
+              "progress": 0.62
+            },
+            "updated": {
+              "selectedCard": 2,
+              "progress": 0.78
+            },
+            "current": {
+              "selectedCard": 1,
+              "progress": 0.62
+            }
+          }
+        },
+        "stateBase": {
+          "selectedCard": 1,
+          "progress": 0.62
+        },
+        "stateAfterUpdate": {
+          "selectedCard": 2,
+          "progress": 0.78
+        },
+        "stateAfterLoop": {
+          "selectedCard": 2,
+          "progress": 0.78
+        },
+        "frames": {
+          "init": {
+            "reason": "init",
+            "frameMs": null,
+            "drawCalls": {
+              "drawArrays": 0,
+              "drawArraysInstanced": 0,
+              "drawElements": 0,
+              "drawElementsInstanced": 0
+            },
+            "drawCallsTotal": 0,
+            "drawCallsUi": 0,
+            "drawCallsOther": 0,
+            "dataDrawCalls": 0,
+            "instancesDrawn": 0,
+            "instanceDrawCalls": 0,
+            "useProgram": 1,
+            "programSwitches": 1,
+            "bindFramebuffer": 0,
+            "bindVertexArray": 2,
+            "bindBuffer": 4,
+            "bindTexture": 1,
+            "uniformCalls": 3,
+            "clearCalls": 0,
+            "clearBits": {
+              "color": 0,
+              "stencil": 0
+            },
+            "bufferSubData": {
+              "calls": 0,
+              "bytes": 0,
+              "ranges": []
+            },
+            "bufferData": {
+              "calls": 2,
+              "bytes": 7104
+            },
+            "texImage2D": 1,
+            "texSubImage2D": 0,
+            "readPixels": 0,
+            "finish": 0,
+            "attribPointerCalls": 14,
+            "vertexAttribDivisorCalls": 14,
+            "clipTemplateDraws": 0,
+            "clipSetSwitches": 0,
+            "clipSetCacheHits": 0,
+            "uploads": [],
+            "runs": [],
+            "initialUploadRanges": [
+              {
+                "byteOffset": 0,
+                "byteLength": 6656
+              }
+            ],
+            "gpuInitialBytes": 7072,
+            "initialUploadMethod": "bufferData(instanceBuffer, slots+templates)",
+            "glErrorAfterInit": 0
+          },
+          "firstFrame": {
+            "reason": "first",
+            "frameMs": 0.4,
+            "drawCalls": {
+              "drawArrays": 0,
+              "drawArraysInstanced": 6,
+              "drawElements": 0,
+              "drawElementsInstanced": 0
+            },
+            "drawCallsTotal": 6,
+            "drawCallsUi": 6,
+            "drawCallsOther": 0,
+            "dataDrawCalls": 3,
+            "instancesDrawn": 35,
+            "instanceDrawCalls": 6,
+            "useProgram": 1,
+            "programSwitches": 0,
+            "bindFramebuffer": 0,
+            "bindVertexArray": 2,
+            "bindBuffer": 0,
+            "bindTexture": 0,
+            "uniformCalls": 0,
+            "clearCalls": 3,
+            "clearBits": {
+              "color": 1,
+              "stencil": 3
+            },
+            "bufferSubData": {
+              "calls": 0,
+              "bytes": 0,
+              "ranges": []
+            },
+            "bufferData": {
+              "calls": 0,
+              "bytes": 0
+            },
+            "texImage2D": 0,
+            "texSubImage2D": 0,
+            "readPixels": 0,
+            "finish": 0,
+            "attribPointerCalls": 78,
+            "vertexAttribDivisorCalls": 0,
+            "clipTemplateDraws": 3,
+            "clipSetSwitches": 2,
+            "clipSetCacheHits": 0,
+            "uploads": [],
+            "runs": [
+              {
+                "key": [
+                  0,
+                  0,
+                  0
+                ],
+                "firstInstance": 0,
+                "count": 26,
+                "clipSetId": 0,
+                "slots": [
+                  0,
+                  1,
+                  2,
+                  3,
+                  4,
+                  5,
+                  6,
+                  7,
+                  8,
+                  9,
+                  10,
+                  11,
+                  12,
+                  13,
+                  14,
+                  15,
+                  16,
+                  17,
+                  18,
+                  19,
+                  20,
+                  21,
+                  22,
+                  23,
+                  24,
+                  25
+                ]
+              },
+              {
+                "key": [
+                  0,
+                  1,
+                  0
+                ],
+                "firstInstance": 26,
+                "count": 3,
+                "clipSetId": 1,
+                "slots": [
+                  26,
+                  27,
+                  28
+                ]
+              },
+              {
+                "key": [
+                  0,
+                  2,
+                  0
+                ],
+                "firstInstance": 29,
+                "count": 3,
+                "clipSetId": 2,
+                "slots": [
+                  29,
+                  30,
+                  31
+                ]
+              }
+            ]
+          },
+          "steadyFrameBeforeUpdate": {
+            "reason": "first",
+            "frameMs": 0.4,
+            "drawCalls": {
+              "drawArrays": 0,
+              "drawArraysInstanced": 6,
+              "drawElements": 0,
+              "drawElementsInstanced": 0
+            },
+            "drawCallsTotal": 6,
+            "drawCallsUi": 6,
+            "drawCallsOther": 0,
+            "dataDrawCalls": 3,
+            "instancesDrawn": 35,
+            "instanceDrawCalls": 6,
+            "useProgram": 1,
+            "programSwitches": 0,
+            "bindFramebuffer": 0,
+            "bindVertexArray": 2,
+            "bindBuffer": 0,
+            "bindTexture": 0,
+            "uniformCalls": 0,
+            "clearCalls": 3,
+            "clearBits": {
+              "color": 1,
+              "stencil": 3
+            },
+            "bufferSubData": {
+              "calls": 0,
+              "bytes": 0,
+              "ranges": []
+            },
+            "bufferData": {
+              "calls": 0,
+              "bytes": 0
+            },
+            "texImage2D": 0,
+            "texSubImage2D": 0,
+            "readPixels": 0,
+            "finish": 0,
+            "attribPointerCalls": 78,
+            "vertexAttribDivisorCalls": 0,
+            "clipTemplateDraws": 3,
+            "clipSetSwitches": 2,
+            "clipSetCacheHits": 0,
+            "uploads": [],
+            "runs": [
+              {
+                "key": [
+                  0,
+                  0,
+                  0
+                ],
+                "firstInstance": 0,
+                "count": 26,
+                "clipSetId": 0,
+                "slots": [
+                  0,
+                  1,
+                  2,
+                  3,
+                  4,
+                  5,
+                  6,
+                  7,
+                  8,
+                  9,
+                  10,
+                  11,
+                  12,
+                  13,
+                  14,
+                  15,
+                  16,
+                  17,
+                  18,
+                  19,
+                  20,
+                  21,
+                  22,
+                  23,
+                  24,
+                  25
+                ]
+              },
+              {
+                "key": [
+                  0,
+                  1,
+                  0
+                ],
+                "firstInstance": 26,
+                "count": 3,
+                "clipSetId": 1,
+                "slots": [
+                  26,
+                  27,
+                  28
+                ]
+              },
+              {
+                "key": [
+                  0,
+                  2,
+                  0
+                ],
+                "firstInstance": 29,
+                "count": 3,
+                "clipSetId": 2,
+                "slots": [
+                  29,
+                  30,
+                  31
+                ]
+              }
+            ]
+          },
+          "singleUpdateFrame": {
+            "reason": "update",
+            "frameMs": 0.5,
+            "drawCalls": {
+              "drawArrays": 0,
+              "drawArraysInstanced": 6,
+              "drawElements": 0,
+              "drawElementsInstanced": 0
+            },
+            "drawCallsTotal": 6,
+            "drawCallsUi": 6,
+            "drawCallsOther": 0,
+            "dataDrawCalls": 3,
+            "instancesDrawn": 35,
+            "instanceDrawCalls": 6,
+            "useProgram": 1,
+            "programSwitches": 0,
+            "bindFramebuffer": 0,
+            "bindVertexArray": 2,
+            "bindBuffer": 1,
+            "bindTexture": 0,
+            "uniformCalls": 0,
+            "clearCalls": 3,
+            "clearBits": {
+              "color": 1,
+              "stencil": 3
+            },
+            "bufferSubData": {
+              "calls": 7,
+              "bytes": 112,
+              "ranges": [
+                {
+                  "byteOffset": 1712,
+                  "byteLength": 16
+                },
+                {
+                  "byteOffset": 2128,
+                  "byteLength": 16
+                },
+                {
+                  "byteOffset": 2336,
+                  "byteLength": 16
+                },
+                {
+                  "byteOffset": 2544,
+                  "byteLength": 16
+                },
+                {
+                  "byteOffset": 2960,
+                  "byteLength": 16
+                },
+                {
+                  "byteOffset": 3168,
+                  "byteLength": 16
+                },
+                {
+                  "byteOffset": 4992,
+                  "byteLength": 16
+                }
+              ]
+            },
+            "bufferData": {
+              "calls": 0,
+              "bytes": 0
+            },
+            "texImage2D": 0,
+            "texSubImage2D": 0,
+            "readPixels": 0,
+            "finish": 0,
+            "attribPointerCalls": 78,
+            "vertexAttribDivisorCalls": 0,
+            "clipTemplateDraws": 3,
+            "clipSetSwitches": 2,
+            "clipSetCacheHits": 0,
+            "uploads": [
+              {
+                "byteOffset": 1712,
+                "byteLength": 16
+              },
+              {
+                "byteOffset": 2128,
+                "byteLength": 16
+              },
+              {
+                "byteOffset": 2336,
+                "byteLength": 16
+              },
+              {
+                "byteOffset": 2544,
+                "byteLength": 16
+              },
+              {
+                "byteOffset": 2960,
+                "byteLength": 16
+              },
+              {
+                "byteOffset": 3168,
+                "byteLength": 16
+              },
+              {
+                "byteOffset": 4992,
+                "byteLength": 16
+              }
+            ],
+            "runs": [
+              {
+                "key": [
+                  0,
+                  0,
+                  0
+                ],
+                "firstInstance": 0,
+                "count": 26,
+                "clipSetId": 0,
+                "slots": [
+                  0,
+                  1,
+                  2,
+                  3,
+                  4,
+                  5,
+                  6,
+                  7,
+                  8,
+                  9,
+                  10,
+                  11,
+                  12,
+                  13,
+                  14,
+                  15,
+                  16,
+                  17,
+                  18,
+                  19,
+                  20,
+                  21,
+                  22,
+                  23,
+                  24,
+                  25
+                ]
+              },
+              {
+                "key": [
+                  0,
+                  1,
+                  0
+                ],
+                "firstInstance": 26,
+                "count": 3,
+                "clipSetId": 1,
+                "slots": [
+                  26,
+                  27,
+                  28
+                ]
+              },
+              {
+                "key": [
+                  0,
+                  2,
+                  0
+                ],
+                "firstInstance": 29,
+                "count": 3,
+                "clipSetId": 2,
+                "slots": [
+                  29,
+                  30,
+                  31
+                ]
+              }
+            ],
+            "update": {
+              "changedSlots": 7,
+              "changedBlocks": 7,
+              "dirtyBySlot": [
+                {
+                  "slot": 8,
+                  "name": "card1.halo",
+                  "changedBlocks": 1
+                },
+                {
+                  "slot": 10,
+                  "name": "card1.border",
+                  "changedBlocks": 1
+                },
+                {
+                  "slot": 11,
+                  "name": "card1.indicator",
+                  "changedBlocks": 1
+                },
+                {
+                  "slot": 12,
+                  "name": "card2.halo",
+                  "changedBlocks": 1
+                },
+                {
+                  "slot": 14,
+                  "name": "card2.border",
+                  "changedBlocks": 1
+                },
+                {
+                  "slot": 15,
+                  "name": "card2.indicator",
+                  "changedBlocks": 1
+                },
+                {
+                  "slot": 24,
+                  "name": "progress.fill",
+                  "changedBlocks": 1
+                }
+              ],
+              "state": {
+                "selectedCard": 2,
+                "progress": 0.78
+              }
+            }
+          },
+          "steadyFrameAfterUpdate": {
+            "reason": "update",
+            "frameMs": 0.5,
+            "drawCalls": {
+              "drawArrays": 0,
+              "drawArraysInstanced": 6,
+              "drawElements": 0,
+              "drawElementsInstanced": 0
+            },
+            "drawCallsTotal": 6,
+            "drawCallsUi": 6,
+            "drawCallsOther": 0,
+            "dataDrawCalls": 3,
+            "instancesDrawn": 35,
+            "instanceDrawCalls": 6,
+            "useProgram": 1,
+            "programSwitches": 0,
+            "bindFramebuffer": 0,
+            "bindVertexArray": 2,
+            "bindBuffer": 1,
+            "bindTexture": 0,
+            "uniformCalls": 0,
+            "clearCalls": 3,
+            "clearBits": {
+              "color": 1,
+              "stencil": 3
+            },
+            "bufferSubData": {
+              "calls": 7,
+              "bytes": 112,
+              "ranges": [
+                {
+                  "byteOffset": 1712,
+                  "byteLength": 16
+                },
+                {
+                  "byteOffset": 2128,
+                  "byteLength": 16
+                },
+                {
+                  "byteOffset": 2336,
+                  "byteLength": 16
+                },
+                {
+                  "byteOffset": 2544,
+                  "byteLength": 16
+                },
+                {
+                  "byteOffset": 2960,
+                  "byteLength": 16
+                },
+                {
+                  "byteOffset": 3168,
+                  "byteLength": 16
+                },
+                {
+                  "byteOffset": 4992,
+                  "byteLength": 16
+                }
+              ]
+            },
+            "bufferData": {
+              "calls": 0,
+              "bytes": 0
+            },
+            "texImage2D": 0,
+            "texSubImage2D": 0,
+            "readPixels": 0,
+            "finish": 0,
+            "attribPointerCalls": 78,
+            "vertexAttribDivisorCalls": 0,
+            "clipTemplateDraws": 3,
+            "clipSetSwitches": 2,
+            "clipSetCacheHits": 0,
+            "uploads": [
+              {
+                "byteOffset": 1712,
+                "byteLength": 16
+              },
+              {
+                "byteOffset": 2128,
+                "byteLength": 16
+              },
+              {
+                "byteOffset": 2336,
+                "byteLength": 16
+              },
+              {
+                "byteOffset": 2544,
+                "byteLength": 16
+              },
+              {
+                "byteOffset": 2960,
+                "byteLength": 16
+              },
+              {
+                "byteOffset": 3168,
+                "byteLength": 16
+              },
+              {
+                "byteOffset": 4992,
+                "byteLength": 16
+              }
+            ],
+            "runs": [
+              {
+                "key": [
+                  0,
+                  0,
+                  0
+                ],
+                "firstInstance": 0,
+                "count": 26,
+                "clipSetId": 0,
+                "slots": [
+                  0,
+                  1,
+                  2,
+                  3,
+                  4,
+                  5,
+                  6,
+                  7,
+                  8,
+                  9,
+                  10,
+                  11,
+                  12,
+                  13,
+                  14,
+                  15,
+                  16,
+                  17,
+                  18,
+                  19,
+                  20,
+                  21,
+                  22,
+                  23,
+                  24,
+                  25
+                ]
+              },
+              {
+                "key": [
+                  0,
+                  1,
+                  0
+                ],
+                "firstInstance": 26,
+                "count": 3,
+                "clipSetId": 1,
+                "slots": [
+                  26,
+                  27,
+                  28
+                ]
+              },
+              {
+                "key": [
+                  0,
+                  2,
+                  0
+                ],
+                "firstInstance": 29,
+                "count": 3,
+                "clipSetId": 2,
+                "slots": [
+                  29,
+                  30,
+                  31
+                ]
+              }
+            ]
+          },
+          "updateLoop": {
+            "iterations": 200,
+            "totalMs": 21.2,
+            "avgUpdateMs": 0.106,
+            "avgFieldWriteMs": 0.0515,
+            "avgSubmitMs": 0.0545,
+            "avgBufferSubDataCalls": 7,
+            "minBufferSubDataCalls": 7,
+            "maxBufferSubDataCalls": 7,
+            "avgBufferSubDataBytes": 112,
+            "avgChangedBlocks": 7,
+            "minChangedBlocks": 7,
+            "maxChangedBlocks": 7,
+            "avgDrawCalls": 6,
+            "avgClipTemplateDraws": 3,
+            "avgUseProgram": 1,
+            "stateRestored": true,
+            "endState": {
+              "selectedCard": 2,
+              "progress": 0.78
+            }
+          },
+          "afterLoopLastFrame": {
+            "reason": "update-loop",
+            "frameMs": 0.1,
+            "drawCalls": {
+              "drawArrays": 0,
+              "drawArraysInstanced": 6,
+              "drawElements": 0,
+              "drawElementsInstanced": 0
+            },
+            "drawCallsTotal": 6,
+            "drawCallsUi": 6,
+            "drawCallsOther": 0,
+            "dataDrawCalls": 3,
+            "instancesDrawn": 35,
+            "instanceDrawCalls": 6,
+            "useProgram": 1,
+            "programSwitches": 0,
+            "bindFramebuffer": 0,
+            "bindVertexArray": 2,
+            "bindBuffer": 1,
+            "bindTexture": 0,
+            "uniformCalls": 0,
+            "clearCalls": 3,
+            "clearBits": {
+              "color": 1,
+              "stencil": 3
+            },
+            "bufferSubData": {
+              "calls": 7,
+              "bytes": 112,
+              "ranges": [
+                {
+                  "byteOffset": 1712,
+                  "byteLength": 16
+                },
+                {
+                  "byteOffset": 2128,
+                  "byteLength": 16
+                },
+                {
+                  "byteOffset": 2336,
+                  "byteLength": 16
+                },
+                {
+                  "byteOffset": 2544,
+                  "byteLength": 16
+                },
+                {
+                  "byteOffset": 2960,
+                  "byteLength": 16
+                },
+                {
+                  "byteOffset": 3168,
+                  "byteLength": 16
+                },
+                {
+                  "byteOffset": 4992,
+                  "byteLength": 16
+                }
+              ]
+            },
+            "bufferData": {
+              "calls": 0,
+              "bytes": 0
+            },
+            "texImage2D": 0,
+            "texSubImage2D": 0,
+            "readPixels": 0,
+            "finish": 0,
+            "attribPointerCalls": 78,
+            "vertexAttribDivisorCalls": 0,
+            "clipTemplateDraws": 3,
+            "clipSetSwitches": 2,
+            "clipSetCacheHits": 0,
+            "uploads": [
+              {
+                "byteOffset": 1712,
+                "byteLength": 16
+              },
+              {
+                "byteOffset": 2128,
+                "byteLength": 16
+              },
+              {
+                "byteOffset": 2336,
+                "byteLength": 16
+              },
+              {
+                "byteOffset": 2544,
+                "byteLength": 16
+              },
+              {
+                "byteOffset": 2960,
+                "byteLength": 16
+              },
+              {
+                "byteOffset": 3168,
+                "byteLength": 16
+              },
+              {
+                "byteOffset": 4992,
+                "byteLength": 16
+              }
+            ],
+            "runs": [
+              {
+                "key": [
+                  0,
+                  0,
+                  0
+                ],
+                "firstInstance": 0,
+                "count": 26,
+                "clipSetId": 0,
+                "slots": [
+                  0,
+                  1,
+                  2,
+                  3,
+                  4,
+                  5,
+                  6,
+                  7,
+                  8,
+                  9,
+                  10,
+                  11,
+                  12,
+                  13,
+                  14,
+                  15,
+                  16,
+                  17,
+                  18,
+                  19,
+                  20,
+                  21,
+                  22,
+                  23,
+                  24,
+                  25
+                ]
+              },
+              {
+                "key": [
+                  0,
+                  1,
+                  0
+                ],
+                "firstInstance": 26,
+                "count": 3,
+                "clipSetId": 1,
+                "slots": [
+                  26,
+                  27,
+                  28
+                ]
+              },
+              {
+                "key": [
+                  0,
+                  2,
+                  0
+                ],
+                "firstInstance": 29,
+                "count": 3,
+                "clipSetId": 2,
+                "slots": [
+                  29,
+                  30,
+                  31
+                ]
+              }
+            ]
+          },
+          "cumulative": {
+            "frames": 202,
+            "draws": {
+              "drawArrays": 0,
+              "drawArraysInstanced": 1212,
+              "drawElements": 0,
+              "drawElementsInstanced": 0
+            },
+            "drawCallsTotal": 1212,
+            "drawCallsUi": 1212,
+            "drawCallsOther": 0,
+            "useProgram": 202,
+            "programSwitches": 0,
+            "bindFramebuffer": 0,
+            "bindVertexArray": 404,
+            "bindBuffer": 201,
+            "bindTexture": 0,
+            "uniformCalls": 0,
+            "clearCalls": 606,
+            "stencilClears": 606,
+            "bufferSubDataCalls": 1407,
+            "bufferSubDataBytes": 22512,
+            "bufferDataCalls": 0,
+            "bufferDataBytes": 0,
+            "texImage2D": 0,
+            "texSubImage2D": 0,
+            "readPixels": 0,
+            "finish": 0,
+            "attribPointerCalls": 15756,
+            "vertexAttribDivisorCalls": 0,
+            "clipTemplateDraws": 606,
+            "clipSetSwitches": 404,
+            "clipSetCacheHits": 0,
+            "instancesDrawn": 7070
+          },
+          "instancePool": {
+            "slotAdds": 32,
+            "writeCalls": 2010,
+            "changedBlocks": 1407,
+            "unchangedBlocks": 24723,
+            "flushCalls": 203,
+            "uploadRanges": 1408,
+            "uploadBytes": 29168,
+            "fullRepacks": 1,
+            "orderChanges": 1
+          },
+          "totalFrames": 202
+        },
+        "glError": {
+          "base": {
+            "error": 0,
+            "ok": true
+          },
+          "afterLoop": {
+            "error": 0,
+            "ok": true
+          }
+        },
+        "errors": {
+          "pageErrors": [],
+          "consoleErrors": [],
+          "consoleWarnings": [],
+          "failedRequests": [],
+          "externalRequests": []
+        }
+      }
+    },
+    "2": {
+      "dpr": 2,
+      "viewport": {
+        "width": 390,
+        "height": 844
+      },
+      "expectedScreenshotDimensions": {
+        "width": 780,
+        "height": 1688
+      },
+      "screenshotDimensions": {
+        "fixture": {
+          "width": 780,
+          "height": 1688
+        },
+        "prototype": {
+          "width": 780,
+          "height": 1688
+        }
+      },
+      "dprVerified": true,
+      "screenshots": {
+        "fixture": "reports/m1/batch-prototype/dpr2/fixture.png",
+        "prototype": "reports/m1/batch-prototype/dpr2/prototype.png",
+        "diff": "reports/m1/batch-prototype/dpr2/diff.png",
+        "fixtureUpdated": "reports/m1/batch-prototype/dpr2/fixture-updated.png",
+        "prototypeUpdated": "reports/m1/batch-prototype/dpr2/prototype-updated.png",
+        "diffUpdated": "reports/m1/batch-prototype/dpr2/diff-updated.png"
+      },
+      "diff": {
+        "base": {
+          "width": 780,
+          "height": 1688,
+          "totalPixels": 1316640,
+          "thresholds": {
+            "paintDelta": 4,
+            "pixelmatchThreshold": 0.1
+          },
+          "pixelmatchCount": 53,
+          "diffAnyPixels": 235665,
+          "diffGt2Pixels": 103,
+          "diffGt4Pixels": 87,
+          "diffGt8Pixels": 79,
+          "diffGt16Pixels": 73,
+          "diffGt32Pixels": 57,
+          "paintDiffRatio": 0.00006607728764126868,
+          "paintDiffRatioAny": 0.1789897010572366,
+          "maxDelta": 166,
+          "meanMaxChannelDelta": 0.1835163750151902,
+          "alphaDiffPixels": 0,
+          "blobs": {
+            "definition": "4-connected components of pixels with max RGB channel delta > 4",
+            "count": 5,
+            "maxBlobPixels": 35,
+            "areaPixels": 87,
+            "topBlobs": [
+              {
+                "size": 35,
+                "x0": 393,
+                "y0": 828,
+                "x1": 408,
+                "y1": 847
+              },
+              {
+                "size": 17,
+                "x0": 409,
+                "y0": 848,
+                "x1": 411,
+                "y1": 862
+              },
+              {
+                "size": 17,
+                "x0": 60,
+                "y0": 1157,
+                "x1": 74,
+                "y1": 1159
+              },
+              {
+                "size": 11,
+                "x0": 264,
+                "y0": 1047,
+                "x1": 271,
+                "y1": 1050
+              },
+              {
+                "size": 7,
+                "x0": 272,
+                "y0": 1051,
+                "x1": 278,
+                "y1": 1051
+              }
+            ]
+          },
+          "regions": {
+            "panelInterior": {
+              "x": 48,
+              "y": 48,
+              "width": 684,
+              "height": 192,
+              "pixels": 131328,
+              "diffAnyPixels": 61860,
+              "diffGt4Pixels": 0,
+              "maxDelta": 2,
+              "meanMaxChannelDelta": 0.4710495857699805
+            },
+            "card0Interior": {
+              "x": 44,
+              "y": 312,
+              "width": 192,
+              "height": 272,
+              "pixels": 52224,
+              "diffAnyPixels": 27792,
+              "diffGt4Pixels": 0,
+              "maxDelta": 1,
+              "meanMaxChannelDelta": 0.5321691176470589
+            },
+            "card1Interior": {
+              "x": 294,
+              "y": 312,
+              "width": 192,
+              "height": 272,
+              "pixels": 52224,
+              "diffAnyPixels": 27524,
+              "diffGt4Pixels": 0,
+              "maxDelta": 4,
+              "meanMaxChannelDelta": 0.5276884191176471
+            },
+            "card2Interior": {
+              "x": 544,
+              "y": 312,
+              "width": 192,
+              "height": 272,
+              "pixels": 52224,
+              "diffAnyPixels": 28272,
+              "diffGt4Pixels": 0,
+              "maxDelta": 1,
+              "meanMaxChannelDelta": 0.5413602941176471
+            },
+            "pillBInterior": {
+              "x": 352,
+              "y": 648,
+              "width": 168,
+              "height": 44,
+              "pixels": 7392,
+              "diffAnyPixels": 3217,
+              "diffGt4Pixels": 0,
+              "maxDelta": 3,
+              "meanMaxChannelDelta": 0.43885281385281383
+            },
+            "clipContainers": {
+              "x": 32,
+              "y": 820,
+              "width": 380,
+              "height": 340,
+              "pixels": 129200,
+              "diffAnyPixels": 55616,
+              "diffGt4Pixels": 87,
+              "maxDelta": 166,
+              "meanMaxChannelDelta": 0.47554953560371516
+            },
+            "backgroundBelow600": {
+              "x": 0,
+              "y": 1200,
+              "width": 780,
+              "height": 488,
+              "pixels": 380640,
+              "diffAnyPixels": 0,
+              "diffGt4Pixels": 0,
+              "maxDelta": 0,
+              "meanMaxChannelDelta": 0
+            }
+          },
+          "files": {
+            "reference": "reports/m1/batch-prototype/dpr2/fixture.png",
+            "candidate": "reports/m1/batch-prototype/dpr2/prototype.png",
+            "diff": "reports/m1/batch-prototype/dpr2/diff.png"
+          }
+        },
+        "updated": {
+          "width": 780,
+          "height": 1688,
+          "totalPixels": 1316640,
+          "thresholds": {
+            "paintDelta": 4,
+            "pixelmatchThreshold": 0.1
+          },
+          "pixelmatchCount": 53,
+          "diffAnyPixels": 235512,
+          "diffGt2Pixels": 103,
+          "diffGt4Pixels": 87,
+          "diffGt8Pixels": 79,
+          "diffGt16Pixels": 73,
+          "diffGt32Pixels": 57,
+          "paintDiffRatio": 0.00006607728764126868,
+          "paintDiffRatioAny": 0.17887349617207438,
+          "maxDelta": 166,
+          "meanMaxChannelDelta": 0.1833933345485478,
+          "alphaDiffPixels": 0,
+          "blobs": {
+            "definition": "4-connected components of pixels with max RGB channel delta > 4",
+            "count": 5,
+            "maxBlobPixels": 35,
+            "areaPixels": 87,
+            "topBlobs": [
+              {
+                "size": 35,
+                "x0": 393,
+                "y0": 828,
+                "x1": 408,
+                "y1": 847
+              },
+              {
+                "size": 17,
+                "x0": 409,
+                "y0": 848,
+                "x1": 411,
+                "y1": 862
+              },
+              {
+                "size": 17,
+                "x0": 60,
+                "y0": 1157,
+                "x1": 74,
+                "y1": 1159
+              },
+              {
+                "size": 11,
+                "x0": 264,
+                "y0": 1047,
+                "x1": 271,
+                "y1": 1050
+              },
+              {
+                "size": 7,
+                "x0": 272,
+                "y0": 1051,
+                "x1": 278,
+                "y1": 1051
+              }
+            ]
+          },
+          "regions": {
+            "panelInterior": {
+              "x": 48,
+              "y": 48,
+              "width": 684,
+              "height": 192,
+              "pixels": 131328,
+              "diffAnyPixels": 61860,
+              "diffGt4Pixels": 0,
+              "maxDelta": 2,
+              "meanMaxChannelDelta": 0.4710495857699805
+            },
+            "card0Interior": {
+              "x": 44,
+              "y": 312,
+              "width": 192,
+              "height": 272,
+              "pixels": 52224,
+              "diffAnyPixels": 27792,
+              "diffGt4Pixels": 0,
+              "maxDelta": 1,
+              "meanMaxChannelDelta": 0.5321691176470589
+            },
+            "card1Interior": {
+              "x": 294,
+              "y": 312,
+              "width": 192,
+              "height": 272,
+              "pixels": 52224,
+              "diffAnyPixels": 27912,
+              "diffGt4Pixels": 0,
+              "maxDelta": 1,
+              "meanMaxChannelDelta": 0.5344669117647058
+            },
+            "card2Interior": {
+              "x": 544,
+              "y": 312,
+              "width": 192,
+              "height": 272,
+              "pixels": 52224,
+              "diffAnyPixels": 27755,
+              "diffGt4Pixels": 0,
+              "maxDelta": 4,
+              "meanMaxChannelDelta": 0.5319967830882353
+            },
+            "pillBInterior": {
+              "x": 352,
+              "y": 648,
+              "width": 168,
+              "height": 44,
+              "pixels": 7392,
+              "diffAnyPixels": 3217,
+              "diffGt4Pixels": 0,
+              "maxDelta": 3,
+              "meanMaxChannelDelta": 0.43885281385281383
+            },
+            "clipContainers": {
+              "x": 32,
+              "y": 820,
+              "width": 380,
+              "height": 340,
+              "pixels": 129200,
+              "diffAnyPixels": 55616,
+              "diffGt4Pixels": 87,
+              "maxDelta": 166,
+              "meanMaxChannelDelta": 0.47554953560371516
+            },
+            "backgroundBelow600": {
+              "x": 0,
+              "y": 1200,
+              "width": 780,
+              "height": 488,
+              "pixels": 380640,
+              "diffAnyPixels": 0,
+              "diffGt4Pixels": 0,
+              "maxDelta": 0,
+              "meanMaxChannelDelta": 0
+            }
+          },
+          "files": {
+            "reference": "reports/m1/batch-prototype/dpr2/fixture-updated.png",
+            "candidate": "reports/m1/batch-prototype/dpr2/prototype-updated.png",
+            "diff": "reports/m1/batch-prototype/dpr2/diff-updated.png"
+          }
+        }
+      },
+      "fixtureBoxes": {
+        "screen": {
+          "x": 0,
+          "y": 0,
+          "width": 390,
+          "height": 844
+        },
+        "panel": {
+          "x": 16,
+          "y": 16,
+          "width": 358,
+          "height": 112
+        },
+        "card0": {
+          "x": 16,
+          "y": 150,
+          "width": 108,
+          "height": 148
+        },
+        "card1": {
+          "x": 141,
+          "y": 150,
+          "width": 108,
+          "height": 148
+        },
+        "card2": {
+          "x": 266,
+          "y": 150,
+          "width": 108,
+          "height": 148
+        },
+        "progressFill": {
+          "x": 18,
+          "y": 374,
+          "width": 219,
+          "height": 14
+        },
+        "clipOuter": {
+          "x": 16,
+          "y": 410,
+          "width": 190,
+          "height": 170
+        },
+        "clipInner": {
+          "x": 124,
+          "y": 440,
+          "width": 118,
+          "height": 86
+        }
+      },
+      "prototype": {
+        "canvas": {
+          "width": 780,
+          "height": 1688,
+          "cssWidth": 390,
+          "cssHeight": 844,
+          "dpr": 2,
+          "windowDevicePixelRatio": 2,
+          "clientWidth": 390,
+          "clientHeight": 844,
+          "drawingBufferWidth": 780,
+          "drawingBufferHeight": 1688,
+          "expectedBackingWidth": 780,
+          "expectedBackingHeight": 1688,
+          "backingMatchesDpr": true,
+          "contextAttributes": {
+            "alpha": false,
+            "antialias": true,
+            "depth": false,
+            "desynchronized": false,
+            "failIfMajorPerformanceCaveat": false,
+            "powerPreference": "default",
+            "premultipliedAlpha": false,
+            "preserveDrawingBuffer": true,
+            "stencil": true,
+            "xrCompatible": false
+          },
+          "contextAttributesRequested": {
+            "alpha": false,
+            "antialias": true,
+            "depth": false,
+            "stencil": true,
+            "premultipliedAlpha": false,
+            "preserveDrawingBuffer": true
+          },
+          "samples": 4,
+          "stencilBits": 8,
+          "depthBits": 0,
+          "alphaBits": 0,
+          "maxVertexAttribs": 16,
+          "maxVaryingVectors": 30,
+          "maxTextureSize": 16384
+        },
+        "gpu": {
+          "vendor": "WebKit",
+          "renderer": "WebKit WebGL",
+          "version": "WebGL 2.0 (OpenGL ES 3.0 Chromium)",
+          "shadingLanguageVersion": "WebGL GLSL ES 3.00 (OpenGL ES GLSL ES 3.0 Chromium)",
+          "debugRendererInfoAvailable": true,
+          "unmaskedVendor": "Google Inc. (AMD)",
+          "unmaskedRenderer": "ANGLE (AMD, AMD Radeon(TM) Graphics (0x00001638) Direct3D11 vs_5_0 ps_5_0, D3D11)"
+        },
+        "program": {
+          "linkLog": "",
+          "vertexSourceLines": 48,
+          "fragmentSourceLines": 130,
+          "declaredAttributes": {
+            "total": 14,
+            "vertexPosition": 1,
+            "vec4Instance": 13,
+            "instanceStrideBytes": 208,
+            "layout": [
+              {
+                "name": "a_pos",
+                "location": 0,
+                "size": "vec2",
+                "divisor": 0,
+                "offset": 0
+              },
+              {
+                "name": "a_rect",
+                "location": 1,
+                "size": "vec4",
+                "divisor": 1,
+                "offset": 0
+              },
+              {
+                "name": "a_mat_linear",
+                "location": 2,
+                "size": "vec4",
+                "divisor": 1,
+                "offset": 16
+              },
+              {
+                "name": "a_mat_t_opacity_prim",
+                "location": 3,
+                "size": "vec4",
+                "divisor": 1,
+                "offset": 32
+              },
+              {
+                "name": "a_color",
+                "location": 4,
+                "size": "vec4",
+                "divisor": 1,
+                "offset": 48
+              },
+              {
+                "name": "a_r01",
+                "location": 5,
+                "size": "vec4",
+                "divisor": 1,
+                "offset": 64
+              },
+              {
+                "name": "a_r23",
+                "location": 6,
+                "size": "vec4",
+                "divisor": 1,
+                "offset": 80
+              },
+              {
+                "name": "a_insets",
+                "location": 7,
+                "size": "vec4",
+                "divisor": 1,
+                "offset": 96
+              },
+              {
+                "name": "a_hr01",
+                "location": 8,
+                "size": "vec4",
+                "divisor": 1,
+                "offset": 112
+              },
+              {
+                "name": "a_hr23",
+                "location": 9,
+                "size": "vec4",
+                "divisor": 1,
+                "offset": 128
+              },
+              {
+                "name": "a_hole_cov_param",
+                "location": 10,
+                "size": "vec4",
+                "divisor": 1,
+                "offset": 144
+              },
+              {
+                "name": "a_aux0",
+                "location": 11,
+                "size": "vec4",
+                "divisor": 1,
+                "offset": 160
+              },
+              {
+                "name": "a_aux1",
+                "location": 12,
+                "size": "vec4",
+                "divisor": 1,
+                "offset": 176
+              },
+              {
+                "name": "a_aux2",
+                "location": 13,
+                "size": "vec4",
+                "divisor": 1,
+                "offset": 192
+              }
+            ]
+          },
+          "activeAttributeCount": 11,
+          "activeAttributes": [
+            {
+              "name": "a_pos",
+              "size": 1,
+              "type": 35664,
+              "location": 0
+            },
+            {
+              "name": "a_rect",
+              "size": 1,
+              "type": 35666,
+              "location": 1
+            },
+            {
+              "name": "a_mat_linear",
+              "size": 1,
+              "type": 35666,
+              "location": 2
+            },
+            {
+              "name": "a_mat_t_opacity_prim",
+              "size": 1,
+              "type": 35666,
+              "location": 3
+            },
+            {
+              "name": "a_color",
+              "size": 1,
+              "type": 35666,
+              "location": 4
+            },
+            {
+              "name": "a_r01",
+              "size": 1,
+              "type": 35666,
+              "location": 5
+            },
+            {
+              "name": "a_r23",
+              "size": 1,
+              "type": 35666,
+              "location": 6
+            },
+            {
+              "name": "a_insets",
+              "size": 1,
+              "type": 35666,
+              "location": 7
+            },
+            {
+              "name": "a_hr01",
+              "size": 1,
+              "type": 35666,
+              "location": 8
+            },
+            {
+              "name": "a_hr23",
+              "size": 1,
+              "type": 35666,
+              "location": 9
+            },
+            {
+              "name": "a_hole_cov_param",
+              "size": 1,
+              "type": 35666,
+              "location": 10
+            }
+          ],
+          "activeUniformCount": 3,
+          "activeUniforms": [
+            {
+              "name": "u_canvas",
+              "size": 1,
+              "type": 35664
+            },
+            {
+              "name": "u_scale",
+              "size": 1,
+              "type": 5126
+            },
+            {
+              "name": "u_paramTex",
+              "size": 1,
+              "type": 35678
+            }
+          ]
+        },
+        "paramTable": {
+          "width": 32,
+          "height": 8,
+          "floatsPerRow": 128,
+          "texelsPerRow": 32,
+          "rowCount": 8,
+          "format": "RGBA32F",
+          "rowKindGradient": 1,
+          "gradients": [
+            {
+              "name": "panel-bg",
+              "row": 0,
+              "box": [
+                358,
+                112
+              ],
+              "len": 112,
+              "stopCount": 3,
+              "stops": [
+                {
+                  "pos": 0,
+                  "color": [
+                    0.164706,
+                    0.211765,
+                    0.329412,
+                    1
+                  ]
+                },
+                {
+                  "pos": 61.6,
+                  "color": [
+                    0.137255,
+                    0.176471,
+                    0.278431,
+                    1
+                  ]
+                },
+                {
+                  "pos": 112,
+                  "color": [
+                    0.101961,
+                    0.129412,
+                    0.207843,
+                    1
+                  ]
+                }
+              ]
+            },
+            {
+              "name": "card-common-bg",
+              "row": 1,
+              "box": [
+                108,
+                148
+              ],
+              "len": 148,
+              "stopCount": 3,
+              "stops": [
+                {
+                  "pos": 0,
+                  "color": [
+                    0.235294,
+                    0.301961,
+                    0.411765,
+                    1
+                  ]
+                },
+                {
+                  "pos": 74,
+                  "color": [
+                    0.192157,
+                    0.25098,
+                    0.352941,
+                    1
+                  ]
+                },
+                {
+                  "pos": 148,
+                  "color": [
+                    0.14902,
+                    0.196078,
+                    0.282353,
+                    1
+                  ]
+                }
+              ]
+            },
+            {
+              "name": "card-rare-bg",
+              "row": 2,
+              "box": [
+                108,
+                148
+              ],
+              "len": 148,
+              "stopCount": 3,
+              "stops": [
+                {
+                  "pos": 0,
+                  "color": [
+                    0.192157,
+                    0.313725,
+                    0.560784,
+                    1
+                  ]
+                },
+                {
+                  "pos": 74,
+                  "color": [
+                    0.156863,
+                    0.25098,
+                    0.478431,
+                    1
+                  ]
+                },
+                {
+                  "pos": 148,
+                  "color": [
+                    0.113725,
+                    0.172549,
+                    0.360784,
+                    1
+                  ]
+                }
+              ]
+            },
+            {
+              "name": "card-epic-bg",
+              "row": 3,
+              "box": [
+                108,
+                148
+              ],
+              "len": 148,
+              "stopCount": 4,
+              "stops": [
+                {
+                  "pos": 0,
+                  "color": [
+                    0.415686,
+                    0.184314,
+                    0.576471,
+                    1
+                  ]
+                },
+                {
+                  "pos": 51.8,
+                  "color": [
+                    0.341176,
+                    0.145098,
+                    0.494118,
+                    1
+                  ]
+                },
+                {
+                  "pos": 103.6,
+                  "color": [
+                    0.227451,
+                    0.101961,
+                    0.388235,
+                    1
+                  ]
+                },
+                {
+                  "pos": 148,
+                  "color": [
+                    0.164706,
+                    0.062745,
+                    0.27451,
+                    1
+                  ]
+                }
+              ]
+            },
+            {
+              "name": "pill-b-bg",
+              "row": 4,
+              "box": [
+                96,
+                34
+              ],
+              "len": 96,
+              "stopCount": 2,
+              "stops": [
+                {
+                  "pos": 0,
+                  "color": [
+                    0.941176,
+                    0.631373,
+                    0.227451,
+                    1
+                  ]
+                },
+                {
+                  "pos": 96,
+                  "color": [
+                    0.878431,
+                    0.337255,
+                    0.294118,
+                    1
+                  ]
+                }
+              ]
+            },
+            {
+              "name": "clip-outer-bg",
+              "row": 5,
+              "box": [
+                190,
+                170
+              ],
+              "len": 170,
+              "stopCount": 2,
+              "stops": [
+                {
+                  "pos": 0,
+                  "color": [
+                    0.117647,
+                    0.164706,
+                    0.27451,
+                    1
+                  ]
+                },
+                {
+                  "pos": 170,
+                  "color": [
+                    0.078431,
+                    0.109804,
+                    0.180392,
+                    1
+                  ]
+                }
+              ]
+            },
+            {
+              "name": "outer-band-bottom-bg",
+              "row": 6,
+              "box": [
+                150,
+                64
+              ],
+              "len": 64,
+              "stopCount": 2,
+              "stops": [
+                {
+                  "pos": 0,
+                  "color": [
+                    0.941176,
+                    0.631373,
+                    0.227451,
+                    1
+                  ]
+                },
+                {
+                  "pos": 64,
+                  "color": [
+                    0.878431,
+                    0.337255,
+                    0.294118,
+                    1
+                  ]
+                }
+              ]
+            },
+            {
+              "name": "inner-swipe-bg",
+              "row": 7,
+              "box": [
+                110,
+                40
+              ],
+              "len": 110,
+              "stopCount": 2,
+              "stops": [
+                {
+                  "pos": 0,
+                  "color": [
+                    0.34902,
+                    0.878431,
+                    0.658824,
+                    1
+                  ]
+                },
+                {
+                  "pos": 110,
+                  "color": [
+                    0.207843,
+                    0.721569,
+                    0.847059,
+                    1
+                  ]
+                }
+              ]
+            }
+          ],
+          "initTexImage2DCount": 1,
+          "initTexSubImage2DCount": 0
+        },
+        "clip": {
+          "clipIdsByKey": {
+            "none": 0,
+            "outer": 1,
+            "inner": 2
+          },
+          "shapeCount": 2,
+          "clipSetCount": 2,
+          "interned": {
+            "clipSetCount": 2,
+            "shapeCount": 2,
+            "stats": {
+              "shapeLookups": 3,
+              "shapeHits": 1,
+              "shapeMisses": 2,
+              "clipSetLookups": 3,
+              "clipSetHits": 1,
+              "clipSetMisses": 2
+            },
+            "sets": [
+              {
+                "id": 0,
+                "parentId": -1,
+                "shapeKey": null,
+                "shapeCount": 0,
+                "chainTemplateIndices": []
+              },
+              {
+                "id": 1,
+                "parentId": 0,
+                "shapeKey": "1|16,410,190,170|1,0,0,1,0,0|22,22,22,22,22,22,22,22",
+                "shapeCount": 1,
+                "chainTemplateIndices": [
+                  0
+                ]
+              },
+              {
+                "id": 2,
+                "parentId": 1,
+                "shapeKey": "1|124,440,118,86|1,0,0,1,0,0|16,16,16,16,16,16,16,16",
+                "shapeCount": 2,
+                "chainTemplateIndices": [
+                  0,
+                  1
+                ]
+              }
+            ],
+            "shapes": [
+              {
+                "templateIndex": 0,
+                "key": "1|16,410,190,170|1,0,0,1,0,0|22,22,22,22,22,22,22,22",
+                "flags": 1,
+                "rect": [
+                  16,
+                  410,
+                  190,
+                  170
+                ],
+                "radii": [
+                  22,
+                  22,
+                  22,
+                  22,
+                  22,
+                  22,
+                  22,
+                  22
+                ],
+                "world": [
+                  1,
+                  0,
+                  0,
+                  1,
+                  0,
+                  0
+                ]
+              },
+              {
+                "templateIndex": 1,
+                "key": "1|124,440,118,86|1,0,0,1,0,0|16,16,16,16,16,16,16,16",
+                "flags": 1,
+                "rect": [
+                  124,
+                  440,
+                  118,
+                  86
+                ],
+                "radii": [
+                  16,
+                  16,
+                  16,
+                  16,
+                  16,
+                  16,
+                  16,
+                  16
+                ],
+                "world": [
+                  1,
+                  0,
+                  0,
+                  1,
+                  0,
+                  0
+                ]
+              }
+            ]
+          },
+          "lastFrame": {
+            "clipTemplateDraws": 3,
+            "clipSetSwitches": 2,
+            "clipSetCacheHits": 0,
+            "stencilClears": 3
+          },
+          "templateInstanceBaseIndex": 32,
+          "templateCount": 2
+        },
+        "scene": {
+          "width": 390,
+          "height": 844,
+          "backgroundBytes": [
+            15,
+            20,
+            32
+          ],
+          "slotCount": 32,
+          "templateCount": 2,
+          "instanceBufferCapacity": 34,
+          "slotNames": [
+            "panel.bg",
+            "panel.border",
+            "panel.title",
+            "panel.accent",
+            "card0.halo",
+            "card0.bg",
+            "card0.border",
+            "card0.indicator",
+            "card1.halo",
+            "card1.bg",
+            "card1.border",
+            "card1.indicator",
+            "card2.halo",
+            "card2.bg",
+            "card2.border",
+            "card2.indicator",
+            "pillA.bg",
+            "pillA.border",
+            "pillA.dot",
+            "pillB.bg",
+            "pillB.border",
+            "pillB.bar",
+            "progress.track",
+            "progress.border",
+            "progress.fill",
+            "clip.outer.bg",
+            "clip.inner.bg",
+            "clip.outer.bar",
+            "clip.outer.band",
+            "clip.inner.swipe",
+            "clip.inner.bottom",
+            "clip.inner.circle"
+          ],
+          "clipBySlot": [
+            "none",
+            "none",
+            "none",
+            "none",
+            "none",
+            "none",
+            "none",
+            "none",
+            "none",
+            "none",
+            "none",
+            "none",
+            "none",
+            "none",
+            "none",
+            "none",
+            "none",
+            "none",
+            "none",
+            "none",
+            "none",
+            "none",
+            "none",
+            "none",
+            "none",
+            "none",
+            "outer",
+            "outer",
+            "outer",
+            "inner",
+            "inner",
+            "inner"
+          ],
+          "order": [
+            0,
+            1,
+            2,
+            3,
+            4,
+            5,
+            6,
+            7,
+            8,
+            9,
+            10,
+            11,
+            12,
+            13,
+            14,
+            15,
+            16,
+            17,
+            18,
+            19,
+            20,
+            21,
+            22,
+            23,
+            24,
+            25,
+            26,
+            27,
+            28,
+            29,
+            30,
+            31
+          ],
+          "gradientNames": [
+            "panel-bg",
+            "card-common-bg",
+            "card-rare-bg",
+            "card-epic-bg",
+            "pill-b-bg",
+            "clip-outer-bg",
+            "outer-band-bottom-bg",
+            "inner-swipe-bg"
+          ],
+          "updateKeys": {
+            "selectedCard": [
+              "card0.halo",
+              "card0.border",
+              "card0.indicator",
+              "card1.halo",
+              "card1.border",
+              "card1.indicator",
+              "card2.halo",
+              "card2.border",
+              "card2.indicator"
+            ],
+            "progress": [
+              "progress.fill"
+            ]
+          },
+          "states": {
+            "base": {
+              "selectedCard": 1,
+              "progress": 0.62
+            },
+            "updated": {
+              "selectedCard": 2,
+              "progress": 0.78
+            },
+            "current": {
+              "selectedCard": 1,
+              "progress": 0.62
+            }
+          }
+        },
+        "stateBase": {
+          "selectedCard": 1,
+          "progress": 0.62
+        },
+        "stateAfterUpdate": {
+          "selectedCard": 2,
+          "progress": 0.78
+        },
+        "stateAfterLoop": {
+          "selectedCard": 2,
+          "progress": 0.78
+        },
+        "frames": {
+          "init": {
+            "reason": "init",
+            "frameMs": null,
+            "drawCalls": {
+              "drawArrays": 0,
+              "drawArraysInstanced": 0,
+              "drawElements": 0,
+              "drawElementsInstanced": 0
+            },
+            "drawCallsTotal": 0,
+            "drawCallsUi": 0,
+            "drawCallsOther": 0,
+            "dataDrawCalls": 0,
+            "instancesDrawn": 0,
+            "instanceDrawCalls": 0,
+            "useProgram": 1,
+            "programSwitches": 1,
+            "bindFramebuffer": 0,
+            "bindVertexArray": 2,
+            "bindBuffer": 4,
+            "bindTexture": 1,
+            "uniformCalls": 3,
+            "clearCalls": 0,
+            "clearBits": {
+              "color": 0,
+              "stencil": 0
+            },
+            "bufferSubData": {
+              "calls": 0,
+              "bytes": 0,
+              "ranges": []
+            },
+            "bufferData": {
+              "calls": 2,
+              "bytes": 7104
+            },
+            "texImage2D": 1,
+            "texSubImage2D": 0,
+            "readPixels": 0,
+            "finish": 0,
+            "attribPointerCalls": 14,
+            "vertexAttribDivisorCalls": 14,
+            "clipTemplateDraws": 0,
+            "clipSetSwitches": 0,
+            "clipSetCacheHits": 0,
+            "uploads": [],
+            "runs": [],
+            "initialUploadRanges": [
+              {
+                "byteOffset": 0,
+                "byteLength": 6656
+              }
+            ],
+            "gpuInitialBytes": 7072,
+            "initialUploadMethod": "bufferData(instanceBuffer, slots+templates)",
+            "glErrorAfterInit": 0
+          },
+          "firstFrame": {
+            "reason": "first",
+            "frameMs": 0.4,
+            "drawCalls": {
+              "drawArrays": 0,
+              "drawArraysInstanced": 6,
+              "drawElements": 0,
+              "drawElementsInstanced": 0
+            },
+            "drawCallsTotal": 6,
+            "drawCallsUi": 6,
+            "drawCallsOther": 0,
+            "dataDrawCalls": 3,
+            "instancesDrawn": 35,
+            "instanceDrawCalls": 6,
+            "useProgram": 1,
+            "programSwitches": 0,
+            "bindFramebuffer": 0,
+            "bindVertexArray": 2,
+            "bindBuffer": 0,
+            "bindTexture": 0,
+            "uniformCalls": 0,
+            "clearCalls": 3,
+            "clearBits": {
+              "color": 1,
+              "stencil": 3
+            },
+            "bufferSubData": {
+              "calls": 0,
+              "bytes": 0,
+              "ranges": []
+            },
+            "bufferData": {
+              "calls": 0,
+              "bytes": 0
+            },
+            "texImage2D": 0,
+            "texSubImage2D": 0,
+            "readPixels": 0,
+            "finish": 0,
+            "attribPointerCalls": 78,
+            "vertexAttribDivisorCalls": 0,
+            "clipTemplateDraws": 3,
+            "clipSetSwitches": 2,
+            "clipSetCacheHits": 0,
+            "uploads": [],
+            "runs": [
+              {
+                "key": [
+                  0,
+                  0,
+                  0
+                ],
+                "firstInstance": 0,
+                "count": 26,
+                "clipSetId": 0,
+                "slots": [
+                  0,
+                  1,
+                  2,
+                  3,
+                  4,
+                  5,
+                  6,
+                  7,
+                  8,
+                  9,
+                  10,
+                  11,
+                  12,
+                  13,
+                  14,
+                  15,
+                  16,
+                  17,
+                  18,
+                  19,
+                  20,
+                  21,
+                  22,
+                  23,
+                  24,
+                  25
+                ]
+              },
+              {
+                "key": [
+                  0,
+                  1,
+                  0
+                ],
+                "firstInstance": 26,
+                "count": 3,
+                "clipSetId": 1,
+                "slots": [
+                  26,
+                  27,
+                  28
+                ]
+              },
+              {
+                "key": [
+                  0,
+                  2,
+                  0
+                ],
+                "firstInstance": 29,
+                "count": 3,
+                "clipSetId": 2,
+                "slots": [
+                  29,
+                  30,
+                  31
+                ]
+              }
+            ]
+          },
+          "steadyFrameBeforeUpdate": {
+            "reason": "first",
+            "frameMs": 0.4,
+            "drawCalls": {
+              "drawArrays": 0,
+              "drawArraysInstanced": 6,
+              "drawElements": 0,
+              "drawElementsInstanced": 0
+            },
+            "drawCallsTotal": 6,
+            "drawCallsUi": 6,
+            "drawCallsOther": 0,
+            "dataDrawCalls": 3,
+            "instancesDrawn": 35,
+            "instanceDrawCalls": 6,
+            "useProgram": 1,
+            "programSwitches": 0,
+            "bindFramebuffer": 0,
+            "bindVertexArray": 2,
+            "bindBuffer": 0,
+            "bindTexture": 0,
+            "uniformCalls": 0,
+            "clearCalls": 3,
+            "clearBits": {
+              "color": 1,
+              "stencil": 3
+            },
+            "bufferSubData": {
+              "calls": 0,
+              "bytes": 0,
+              "ranges": []
+            },
+            "bufferData": {
+              "calls": 0,
+              "bytes": 0
+            },
+            "texImage2D": 0,
+            "texSubImage2D": 0,
+            "readPixels": 0,
+            "finish": 0,
+            "attribPointerCalls": 78,
+            "vertexAttribDivisorCalls": 0,
+            "clipTemplateDraws": 3,
+            "clipSetSwitches": 2,
+            "clipSetCacheHits": 0,
+            "uploads": [],
+            "runs": [
+              {
+                "key": [
+                  0,
+                  0,
+                  0
+                ],
+                "firstInstance": 0,
+                "count": 26,
+                "clipSetId": 0,
+                "slots": [
+                  0,
+                  1,
+                  2,
+                  3,
+                  4,
+                  5,
+                  6,
+                  7,
+                  8,
+                  9,
+                  10,
+                  11,
+                  12,
+                  13,
+                  14,
+                  15,
+                  16,
+                  17,
+                  18,
+                  19,
+                  20,
+                  21,
+                  22,
+                  23,
+                  24,
+                  25
+                ]
+              },
+              {
+                "key": [
+                  0,
+                  1,
+                  0
+                ],
+                "firstInstance": 26,
+                "count": 3,
+                "clipSetId": 1,
+                "slots": [
+                  26,
+                  27,
+                  28
+                ]
+              },
+              {
+                "key": [
+                  0,
+                  2,
+                  0
+                ],
+                "firstInstance": 29,
+                "count": 3,
+                "clipSetId": 2,
+                "slots": [
+                  29,
+                  30,
+                  31
+                ]
+              }
+            ]
+          },
+          "singleUpdateFrame": {
+            "reason": "update",
+            "frameMs": 0.6,
+            "drawCalls": {
+              "drawArrays": 0,
+              "drawArraysInstanced": 6,
+              "drawElements": 0,
+              "drawElementsInstanced": 0
+            },
+            "drawCallsTotal": 6,
+            "drawCallsUi": 6,
+            "drawCallsOther": 0,
+            "dataDrawCalls": 3,
+            "instancesDrawn": 35,
+            "instanceDrawCalls": 6,
+            "useProgram": 1,
+            "programSwitches": 0,
+            "bindFramebuffer": 0,
+            "bindVertexArray": 2,
+            "bindBuffer": 1,
+            "bindTexture": 0,
+            "uniformCalls": 0,
+            "clearCalls": 3,
+            "clearBits": {
+              "color": 1,
+              "stencil": 3
+            },
+            "bufferSubData": {
+              "calls": 7,
+              "bytes": 112,
+              "ranges": [
+                {
+                  "byteOffset": 1712,
+                  "byteLength": 16
+                },
+                {
+                  "byteOffset": 2128,
+                  "byteLength": 16
+                },
+                {
+                  "byteOffset": 2336,
+                  "byteLength": 16
+                },
+                {
+                  "byteOffset": 2544,
+                  "byteLength": 16
+                },
+                {
+                  "byteOffset": 2960,
+                  "byteLength": 16
+                },
+                {
+                  "byteOffset": 3168,
+                  "byteLength": 16
+                },
+                {
+                  "byteOffset": 4992,
+                  "byteLength": 16
+                }
+              ]
+            },
+            "bufferData": {
+              "calls": 0,
+              "bytes": 0
+            },
+            "texImage2D": 0,
+            "texSubImage2D": 0,
+            "readPixels": 0,
+            "finish": 0,
+            "attribPointerCalls": 78,
+            "vertexAttribDivisorCalls": 0,
+            "clipTemplateDraws": 3,
+            "clipSetSwitches": 2,
+            "clipSetCacheHits": 0,
+            "uploads": [
+              {
+                "byteOffset": 1712,
+                "byteLength": 16
+              },
+              {
+                "byteOffset": 2128,
+                "byteLength": 16
+              },
+              {
+                "byteOffset": 2336,
+                "byteLength": 16
+              },
+              {
+                "byteOffset": 2544,
+                "byteLength": 16
+              },
+              {
+                "byteOffset": 2960,
+                "byteLength": 16
+              },
+              {
+                "byteOffset": 3168,
+                "byteLength": 16
+              },
+              {
+                "byteOffset": 4992,
+                "byteLength": 16
+              }
+            ],
+            "runs": [
+              {
+                "key": [
+                  0,
+                  0,
+                  0
+                ],
+                "firstInstance": 0,
+                "count": 26,
+                "clipSetId": 0,
+                "slots": [
+                  0,
+                  1,
+                  2,
+                  3,
+                  4,
+                  5,
+                  6,
+                  7,
+                  8,
+                  9,
+                  10,
+                  11,
+                  12,
+                  13,
+                  14,
+                  15,
+                  16,
+                  17,
+                  18,
+                  19,
+                  20,
+                  21,
+                  22,
+                  23,
+                  24,
+                  25
+                ]
+              },
+              {
+                "key": [
+                  0,
+                  1,
+                  0
+                ],
+                "firstInstance": 26,
+                "count": 3,
+                "clipSetId": 1,
+                "slots": [
+                  26,
+                  27,
+                  28
+                ]
+              },
+              {
+                "key": [
+                  0,
+                  2,
+                  0
+                ],
+                "firstInstance": 29,
+                "count": 3,
+                "clipSetId": 2,
+                "slots": [
+                  29,
+                  30,
+                  31
+                ]
+              }
+            ],
+            "update": {
+              "changedSlots": 7,
+              "changedBlocks": 7,
+              "dirtyBySlot": [
+                {
+                  "slot": 8,
+                  "name": "card1.halo",
+                  "changedBlocks": 1
+                },
+                {
+                  "slot": 10,
+                  "name": "card1.border",
+                  "changedBlocks": 1
+                },
+                {
+                  "slot": 11,
+                  "name": "card1.indicator",
+                  "changedBlocks": 1
+                },
+                {
+                  "slot": 12,
+                  "name": "card2.halo",
+                  "changedBlocks": 1
+                },
+                {
+                  "slot": 14,
+                  "name": "card2.border",
+                  "changedBlocks": 1
+                },
+                {
+                  "slot": 15,
+                  "name": "card2.indicator",
+                  "changedBlocks": 1
+                },
+                {
+                  "slot": 24,
+                  "name": "progress.fill",
+                  "changedBlocks": 1
+                }
+              ],
+              "state": {
+                "selectedCard": 2,
+                "progress": 0.78
+              }
+            }
+          },
+          "steadyFrameAfterUpdate": {
+            "reason": "update",
+            "frameMs": 0.6,
+            "drawCalls": {
+              "drawArrays": 0,
+              "drawArraysInstanced": 6,
+              "drawElements": 0,
+              "drawElementsInstanced": 0
+            },
+            "drawCallsTotal": 6,
+            "drawCallsUi": 6,
+            "drawCallsOther": 0,
+            "dataDrawCalls": 3,
+            "instancesDrawn": 35,
+            "instanceDrawCalls": 6,
+            "useProgram": 1,
+            "programSwitches": 0,
+            "bindFramebuffer": 0,
+            "bindVertexArray": 2,
+            "bindBuffer": 1,
+            "bindTexture": 0,
+            "uniformCalls": 0,
+            "clearCalls": 3,
+            "clearBits": {
+              "color": 1,
+              "stencil": 3
+            },
+            "bufferSubData": {
+              "calls": 7,
+              "bytes": 112,
+              "ranges": [
+                {
+                  "byteOffset": 1712,
+                  "byteLength": 16
+                },
+                {
+                  "byteOffset": 2128,
+                  "byteLength": 16
+                },
+                {
+                  "byteOffset": 2336,
+                  "byteLength": 16
+                },
+                {
+                  "byteOffset": 2544,
+                  "byteLength": 16
+                },
+                {
+                  "byteOffset": 2960,
+                  "byteLength": 16
+                },
+                {
+                  "byteOffset": 3168,
+                  "byteLength": 16
+                },
+                {
+                  "byteOffset": 4992,
+                  "byteLength": 16
+                }
+              ]
+            },
+            "bufferData": {
+              "calls": 0,
+              "bytes": 0
+            },
+            "texImage2D": 0,
+            "texSubImage2D": 0,
+            "readPixels": 0,
+            "finish": 0,
+            "attribPointerCalls": 78,
+            "vertexAttribDivisorCalls": 0,
+            "clipTemplateDraws": 3,
+            "clipSetSwitches": 2,
+            "clipSetCacheHits": 0,
+            "uploads": [
+              {
+                "byteOffset": 1712,
+                "byteLength": 16
+              },
+              {
+                "byteOffset": 2128,
+                "byteLength": 16
+              },
+              {
+                "byteOffset": 2336,
+                "byteLength": 16
+              },
+              {
+                "byteOffset": 2544,
+                "byteLength": 16
+              },
+              {
+                "byteOffset": 2960,
+                "byteLength": 16
+              },
+              {
+                "byteOffset": 3168,
+                "byteLength": 16
+              },
+              {
+                "byteOffset": 4992,
+                "byteLength": 16
+              }
+            ],
+            "runs": [
+              {
+                "key": [
+                  0,
+                  0,
+                  0
+                ],
+                "firstInstance": 0,
+                "count": 26,
+                "clipSetId": 0,
+                "slots": [
+                  0,
+                  1,
+                  2,
+                  3,
+                  4,
+                  5,
+                  6,
+                  7,
+                  8,
+                  9,
+                  10,
+                  11,
+                  12,
+                  13,
+                  14,
+                  15,
+                  16,
+                  17,
+                  18,
+                  19,
+                  20,
+                  21,
+                  22,
+                  23,
+                  24,
+                  25
+                ]
+              },
+              {
+                "key": [
+                  0,
+                  1,
+                  0
+                ],
+                "firstInstance": 26,
+                "count": 3,
+                "clipSetId": 1,
+                "slots": [
+                  26,
+                  27,
+                  28
+                ]
+              },
+              {
+                "key": [
+                  0,
+                  2,
+                  0
+                ],
+                "firstInstance": 29,
+                "count": 3,
+                "clipSetId": 2,
+                "slots": [
+                  29,
+                  30,
+                  31
+                ]
+              }
+            ]
+          },
+          "updateLoop": {
+            "iterations": 200,
+            "totalMs": 23,
+            "avgUpdateMs": 0.115,
+            "avgFieldWriteMs": 0.053,
+            "avgSubmitMs": 0.062,
+            "avgBufferSubDataCalls": 7,
+            "minBufferSubDataCalls": 7,
+            "maxBufferSubDataCalls": 7,
+            "avgBufferSubDataBytes": 112,
+            "avgChangedBlocks": 7,
+            "minChangedBlocks": 7,
+            "maxChangedBlocks": 7,
+            "avgDrawCalls": 6,
+            "avgClipTemplateDraws": 3,
+            "avgUseProgram": 1,
+            "stateRestored": true,
+            "endState": {
+              "selectedCard": 2,
+              "progress": 0.78
+            }
+          },
+          "afterLoopLastFrame": {
+            "reason": "update-loop",
+            "frameMs": 0.1,
+            "drawCalls": {
+              "drawArrays": 0,
+              "drawArraysInstanced": 6,
+              "drawElements": 0,
+              "drawElementsInstanced": 0
+            },
+            "drawCallsTotal": 6,
+            "drawCallsUi": 6,
+            "drawCallsOther": 0,
+            "dataDrawCalls": 3,
+            "instancesDrawn": 35,
+            "instanceDrawCalls": 6,
+            "useProgram": 1,
+            "programSwitches": 0,
+            "bindFramebuffer": 0,
+            "bindVertexArray": 2,
+            "bindBuffer": 1,
+            "bindTexture": 0,
+            "uniformCalls": 0,
+            "clearCalls": 3,
+            "clearBits": {
+              "color": 1,
+              "stencil": 3
+            },
+            "bufferSubData": {
+              "calls": 7,
+              "bytes": 112,
+              "ranges": [
+                {
+                  "byteOffset": 1712,
+                  "byteLength": 16
+                },
+                {
+                  "byteOffset": 2128,
+                  "byteLength": 16
+                },
+                {
+                  "byteOffset": 2336,
+                  "byteLength": 16
+                },
+                {
+                  "byteOffset": 2544,
+                  "byteLength": 16
+                },
+                {
+                  "byteOffset": 2960,
+                  "byteLength": 16
+                },
+                {
+                  "byteOffset": 3168,
+                  "byteLength": 16
+                },
+                {
+                  "byteOffset": 4992,
+                  "byteLength": 16
+                }
+              ]
+            },
+            "bufferData": {
+              "calls": 0,
+              "bytes": 0
+            },
+            "texImage2D": 0,
+            "texSubImage2D": 0,
+            "readPixels": 0,
+            "finish": 0,
+            "attribPointerCalls": 78,
+            "vertexAttribDivisorCalls": 0,
+            "clipTemplateDraws": 3,
+            "clipSetSwitches": 2,
+            "clipSetCacheHits": 0,
+            "uploads": [
+              {
+                "byteOffset": 1712,
+                "byteLength": 16
+              },
+              {
+                "byteOffset": 2128,
+                "byteLength": 16
+              },
+              {
+                "byteOffset": 2336,
+                "byteLength": 16
+              },
+              {
+                "byteOffset": 2544,
+                "byteLength": 16
+              },
+              {
+                "byteOffset": 2960,
+                "byteLength": 16
+              },
+              {
+                "byteOffset": 3168,
+                "byteLength": 16
+              },
+              {
+                "byteOffset": 4992,
+                "byteLength": 16
+              }
+            ],
+            "runs": [
+              {
+                "key": [
+                  0,
+                  0,
+                  0
+                ],
+                "firstInstance": 0,
+                "count": 26,
+                "clipSetId": 0,
+                "slots": [
+                  0,
+                  1,
+                  2,
+                  3,
+                  4,
+                  5,
+                  6,
+                  7,
+                  8,
+                  9,
+                  10,
+                  11,
+                  12,
+                  13,
+                  14,
+                  15,
+                  16,
+                  17,
+                  18,
+                  19,
+                  20,
+                  21,
+                  22,
+                  23,
+                  24,
+                  25
+                ]
+              },
+              {
+                "key": [
+                  0,
+                  1,
+                  0
+                ],
+                "firstInstance": 26,
+                "count": 3,
+                "clipSetId": 1,
+                "slots": [
+                  26,
+                  27,
+                  28
+                ]
+              },
+              {
+                "key": [
+                  0,
+                  2,
+                  0
+                ],
+                "firstInstance": 29,
+                "count": 3,
+                "clipSetId": 2,
+                "slots": [
+                  29,
+                  30,
+                  31
+                ]
+              }
+            ]
+          },
+          "cumulative": {
+            "frames": 202,
+            "draws": {
+              "drawArrays": 0,
+              "drawArraysInstanced": 1212,
+              "drawElements": 0,
+              "drawElementsInstanced": 0
+            },
+            "drawCallsTotal": 1212,
+            "drawCallsUi": 1212,
+            "drawCallsOther": 0,
+            "useProgram": 202,
+            "programSwitches": 0,
+            "bindFramebuffer": 0,
+            "bindVertexArray": 404,
+            "bindBuffer": 201,
+            "bindTexture": 0,
+            "uniformCalls": 0,
+            "clearCalls": 606,
+            "stencilClears": 606,
+            "bufferSubDataCalls": 1407,
+            "bufferSubDataBytes": 22512,
+            "bufferDataCalls": 0,
+            "bufferDataBytes": 0,
+            "texImage2D": 0,
+            "texSubImage2D": 0,
+            "readPixels": 0,
+            "finish": 0,
+            "attribPointerCalls": 15756,
+            "vertexAttribDivisorCalls": 0,
+            "clipTemplateDraws": 606,
+            "clipSetSwitches": 404,
+            "clipSetCacheHits": 0,
+            "instancesDrawn": 7070
+          },
+          "instancePool": {
+            "slotAdds": 32,
+            "writeCalls": 2010,
+            "changedBlocks": 1407,
+            "unchangedBlocks": 24723,
+            "flushCalls": 203,
+            "uploadRanges": 1408,
+            "uploadBytes": 29168,
+            "fullRepacks": 1,
+            "orderChanges": 1
+          },
+          "totalFrames": 202
+        },
+        "glError": {
+          "base": {
+            "error": 0,
+            "ok": true
+          },
+          "afterLoop": {
+            "error": 0,
+            "ok": true
+          }
+        },
+        "errors": {
+          "pageErrors": [],
+          "consoleErrors": [],
+          "consoleWarnings": [],
+          "failedRequests": [],
+          "externalRequests": []
+        }
+      }
+    }
+  },
+  "summary": {
+    "updateIterations": 200,
+    "drawCallsPerFrame": {
+      "dpr1": 6,
+      "dpr2": 6,
+      "prototypeTargetMax": 10,
+      "prototypeTargetMet": true
+    },
+    "drawCallsBreakdownDpr1": {
+      "dataDrawCalls": 3,
+      "clipTemplateDraws": 3,
+      "runs": 3
+    },
+    "useProgramPerFrame": 1,
+    "clipSetIds": {
+      "none": 0,
+      "outer": 1,
+      "inner": 2
+    },
+    "singleUpdateBufferSubData": {
+      "dpr1": {
+        "calls": 7,
+        "bytes": 112,
+        "ranges": [
+          {
+            "byteOffset": 1712,
+            "byteLength": 16
+          },
+          {
+            "byteOffset": 2128,
+            "byteLength": 16
+          },
+          {
+            "byteOffset": 2336,
+            "byteLength": 16
+          },
+          {
+            "byteOffset": 2544,
+            "byteLength": 16
+          },
+          {
+            "byteOffset": 2960,
+            "byteLength": 16
+          },
+          {
+            "byteOffset": 3168,
+            "byteLength": 16
+          },
+          {
+            "byteOffset": 4992,
+            "byteLength": 16
+          }
+        ]
+      },
+      "dpr2": {
+        "calls": 7,
+        "bytes": 112,
+        "ranges": [
+          {
+            "byteOffset": 1712,
+            "byteLength": 16
+          },
+          {
+            "byteOffset": 2128,
+            "byteLength": 16
+          },
+          {
+            "byteOffset": 2336,
+            "byteLength": 16
+          },
+          {
+            "byteOffset": 2544,
+            "byteLength": 16
+          },
+          {
+            "byteOffset": 2960,
+            "byteLength": 16
+          },
+          {
+            "byteOffset": 3168,
+            "byteLength": 16
+          },
+          {
+            "byteOffset": 4992,
+            "byteLength": 16
+          }
+        ]
+      }
+    },
+    "updateLoop": {
+      "dpr1": {
+        "iterations": 200,
+        "totalMs": 21.2,
+        "avgUpdateMs": 0.106,
+        "avgFieldWriteMs": 0.0515,
+        "avgSubmitMs": 0.0545,
+        "avgBufferSubDataCalls": 7,
+        "minBufferSubDataCalls": 7,
+        "maxBufferSubDataCalls": 7,
+        "avgBufferSubDataBytes": 112,
+        "avgChangedBlocks": 7,
+        "minChangedBlocks": 7,
+        "maxChangedBlocks": 7,
+        "avgDrawCalls": 6,
+        "avgClipTemplateDraws": 3,
+        "avgUseProgram": 1,
+        "stateRestored": true,
+        "endState": {
+          "selectedCard": 2,
+          "progress": 0.78
+        }
+      },
+      "dpr2": {
+        "iterations": 200,
+        "totalMs": 23,
+        "avgUpdateMs": 0.115,
+        "avgFieldWriteMs": 0.053,
+        "avgSubmitMs": 0.062,
+        "avgBufferSubDataCalls": 7,
+        "minBufferSubDataCalls": 7,
+        "maxBufferSubDataCalls": 7,
+        "avgBufferSubDataBytes": 112,
+        "avgChangedBlocks": 7,
+        "minChangedBlocks": 7,
+        "maxChangedBlocks": 7,
+        "avgDrawCalls": 6,
+        "avgClipTemplateDraws": 3,
+        "avgUseProgram": 1,
+        "stateRestored": true,
+        "endState": {
+          "selectedCard": 2,
+          "progress": 0.78
+        }
+      }
+    },
+    "pixelDiff": {
+      "dpr1": {
+        "base": {
+          "width": 390,
+          "height": 844,
+          "totalPixels": 329160,
+          "paintDiffRatio": 0.0001853202090168915,
+          "paintDiffRatioAny": 0.18158950054684653,
+          "diffAnyPixels": 59772,
+          "diffGt4Pixels": 61,
+          "maxDelta": 186,
+          "meanMaxChannelDelta": 0.191390205371248,
+          "blobCount": 21,
+          "maxBlobPixels": 17,
+          "pixelmatchCount": 26
+        },
+        "updated": {
+          "width": 390,
+          "height": 844,
+          "totalPixels": 329160,
+          "paintDiffRatio": 0.0001853202090168915,
+          "paintDiffRatioAny": 0.18158950054684653,
+          "diffAnyPixels": 59772,
+          "diffGt4Pixels": 61,
+          "maxDelta": 186,
+          "meanMaxChannelDelta": 0.19140843358852838,
+          "blobCount": 21,
+          "maxBlobPixels": 17,
+          "pixelmatchCount": 26
+        }
+      },
+      "dpr2": {
+        "base": {
+          "width": 780,
+          "height": 1688,
+          "totalPixels": 1316640,
+          "paintDiffRatio": 0.00006607728764126868,
+          "paintDiffRatioAny": 0.1789897010572366,
+          "diffAnyPixels": 235665,
+          "diffGt4Pixels": 87,
+          "maxDelta": 166,
+          "meanMaxChannelDelta": 0.1835163750151902,
+          "blobCount": 5,
+          "maxBlobPixels": 35,
+          "pixelmatchCount": 53
+        },
+        "updated": {
+          "width": 780,
+          "height": 1688,
+          "totalPixels": 1316640,
+          "paintDiffRatio": 0.00006607728764126868,
+          "paintDiffRatioAny": 0.17887349617207438,
+          "diffAnyPixels": 235512,
+          "diffGt4Pixels": 87,
+          "maxDelta": 166,
+          "meanMaxChannelDelta": 0.1833933345485478,
+          "blobCount": 5,
+          "maxBlobPixels": 35,
+          "pixelmatchCount": 53
+        }
+      }
+    },
+    "errors": {
+      "pageErrorsTotal": 0,
+      "consoleErrorsTotal": 0,
+      "failedRequestsTotal": 0,
+      "externalRequestsTotal": 0
+    },
+    "evidenceLabels": {
+      "prototypeMeasured": [
+        "GL draw counts",
+        "bufferSubData ranges/bytes",
+        "update loop JS timing",
+        "DPR canvas backing",
+        "DOM reference pixel diff"
+      ],
+      "estimatedOrInference": [
+        "update loop timing excludes GPU raster/composition and includes instrumentation overhead"
+      ],
+      "unverified": [
+        "full M1 game-mounted gates (40/120/45/100 draws, drawMs means, frameMs <=20ms)",
+        "hardware GPU vs SwiftShader variance",
+        "WeChat real-device WebGL1/B1cpu fallback and RGBA8 f32 reconstruction",
+        "batch A primMode 3 dash ring, four-edge sub-instance split, non-axis-aligned transforms",
+        "batch B texture/glyph path and offscreen pass islands"
+      ]
+    }
+  }
+}

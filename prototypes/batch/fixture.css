@@ -1,0 +1,242 @@
+html, body {
+  margin: 0;
+  padding: 0;
+  width: 390px;
+  height: 844px;
+  overflow: hidden;
+  background: #0f1420;
+}
+
+.screen {
+  position: relative;
+  width: 390px;
+  height: 844px;
+  overflow: hidden;
+  background: #0f1420;
+}
+
+.screen * {
+  position: absolute;
+  box-sizing: border-box;
+}
+
+/* Dark panel: rounded corners + vertical 3-stop gradient + 2px border */
+.panel {
+  left: 16px;
+  top: 16px;
+  width: 358px;
+  height: 112px;
+}
+.panel .bg {
+  inset: 0;
+  border-radius: 18px;
+  background: linear-gradient(180deg, #2a3654 0%, #232d47 55%, #1a2135 100%);
+}
+.panel .border {
+  inset: 0;
+  border-radius: 18px;
+  border: 2px solid #3d4d75;
+}
+.panel .title {
+  left: 16px;
+  top: 18px;
+  width: 150px;
+  height: 14px;
+  border-radius: 7px;
+  background: #93a7d6;
+}
+.panel .accent {
+  left: 16px;
+  top: 46px;
+  width: 86px;
+  height: 26px;
+  border-radius: 13px;
+  background: #5c78b8;
+}
+
+/* Three cards: common / rare / epic gradients + border + selected state */
+.card {
+  top: 150px;
+  width: 108px;
+  height: 148px;
+}
+.card[data-card="0"] { left: 16px; }
+.card[data-card="1"] { left: 141px; }
+.card[data-card="2"] { left: 266px; }
+.card .halo {
+  left: -3px;
+  top: -3px;
+  width: 114px;
+  height: 154px;
+  border-radius: 17px;
+  border: 3px solid rgba(127, 176, 255, 0.55);
+  opacity: 0;
+}
+.card.is-selected .halo { opacity: 1; }
+.card .bg {
+  inset: 0;
+  border-radius: 14px;
+}
+.card-common .bg {
+  background: linear-gradient(180deg, #3c4d69 0%, #31405a 50%, #263248 100%);
+}
+.card-rare .bg {
+  background: linear-gradient(180deg, #31508f 0%, #28407a 50%, #1d2c5c 100%);
+}
+.card-epic .bg {
+  background: linear-gradient(180deg, #6a2f93 0%, #57257e 35%, #3a1a63 70%, #2a1046 100%);
+}
+.card .border {
+  inset: 0;
+  border-radius: 14px;
+  border: 2px solid;
+}
+.card-common .border { border-color: #66788f; }
+.card-rare .border { border-color: #5f8fe8; }
+.card-epic .border { border-color: #b06ef0; }
+.card.is-selected .border { border-color: #a9c8ff; }
+.card .indicator {
+  left: 34px;
+  top: 130px;
+  width: 40px;
+  height: 6px;
+  border-radius: 3px;
+  background: #a9c8ff;
+  opacity: 0;
+}
+.card.is-selected .indicator { opacity: 1; }
+
+/* Pills / badges */
+.pill-a {
+  left: 16px;
+  top: 318px;
+  width: 142px;
+  height: 34px;
+}
+.pill-a .bg {
+  inset: 0;
+  border-radius: 17px;
+  background: #1e2a44;
+}
+.pill-a .border {
+  inset: 0;
+  border-radius: 17px;
+  border: 2px solid #4d6ca3;
+}
+.pill-a .dot {
+  left: 12px;
+  top: 11px;
+  width: 12px;
+  height: 12px;
+  border-radius: 6px;
+  background: #6fe3c4;
+}
+.pill-b {
+  left: 170px;
+  top: 318px;
+  width: 96px;
+  height: 34px;
+}
+.pill-b .bg {
+  inset: 0;
+  border-radius: 17px;
+  background: linear-gradient(90deg, #f0a13a 0%, #e0564b 100%);
+}
+.pill-b .border {
+  inset: 0;
+  border-radius: 17px;
+  border: 2px solid #ffd27a;
+}
+.pill-b .bar {
+  left: 12px;
+  top: 13px;
+  width: 40px;
+  height: 8px;
+  border-radius: 4px;
+  background: #3a2216;
+}
+
+/* Progress bar: f32 progress drives fill width */
+.progress {
+  left: 16px;
+  top: 372px;
+  width: 358px;
+  height: 18px;
+}
+.progress .bg {
+  inset: 0;
+  border-radius: 9px;
+  background: #1b2438;
+}
+.progress .border {
+  inset: 0;
+  border-radius: 9px;
+  border: 2px solid #3a4a68;
+}
+.progress .fill {
+  left: 2px;
+  top: 2px;
+  height: 14px;
+  border-radius: 7px;
+  background: #4fd1c5;
+}
+
+/* Nested rounded overflow clip containers with overflowing children */
+.clip-outer {
+  left: 16px;
+  top: 410px;
+  width: 190px;
+  height: 170px;
+  border-radius: 22px;
+  overflow: hidden;
+  background: linear-gradient(180deg, #1e2a46 0%, #141c2e 100%);
+}
+.clip-outer .bar {
+  left: 154px;
+  top: 4px;
+  width: 64px;
+  height: 20px;
+  border-radius: 10px;
+  background: #6fe3c4;
+}
+.clip-outer .band {
+  left: 14px;
+  top: 130px;
+  width: 150px;
+  height: 64px;
+  border-radius: 12px;
+  background: linear-gradient(180deg, #f0a13a 0%, #e0564b 100%);
+}
+.clip-inner {
+  left: 108px;
+  top: 30px;
+  width: 118px;
+  height: 86px;
+  border-radius: 16px;
+  overflow: hidden;
+  background: #223052;
+}
+.clip-inner .swipe {
+  left: 26px;
+  top: 22px;
+  width: 110px;
+  height: 40px;
+  border-radius: 10px;
+  background: linear-gradient(90deg, #59e0a8 0%, #35b8d8 100%);
+}
+.clip-inner .bottom {
+  left: 8px;
+  top: 54px;
+  width: 72px;
+  height: 72px;
+  border-radius: 12px;
+  background: #b06ef0;
+}
+.clip-inner .circle {
+  left: 6px;
+  top: 6px;
+  width: 26px;
+  height: 26px;
+  border-radius: 13px;
+  background: #ffd27a;
+}

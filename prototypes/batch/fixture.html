@@ -1,0 +1,75 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=390, initial-scale=1">
+<title>batch A DOM fixture</title>
+<link rel="stylesheet" href="./fixture.css">
+</head>
+<body>
+<div class="screen" id="screen">
+  <section class="panel">
+    <div class="bg"></div>
+    <div class="border"></div>
+    <div class="title"></div>
+    <div class="accent"></div>
+  </section>
+  <article class="card card-common" data-card="0">
+    <div class="halo"></div>
+    <div class="bg"></div>
+    <div class="border"></div>
+    <div class="indicator"></div>
+  </article>
+  <article class="card card-rare" data-card="1">
+    <div class="halo"></div>
+    <div class="bg"></div>
+    <div class="border"></div>
+    <div class="indicator"></div>
+  </article>
+  <article class="card card-epic" data-card="2">
+    <div class="halo"></div>
+    <div class="bg"></div>
+    <div class="border"></div>
+    <div class="indicator"></div>
+  </article>
+  <div class="pill-a">
+    <div class="bg"></div>
+    <div class="border"></div>
+    <div class="dot"></div>
+  </div>
+  <div class="pill-b">
+    <div class="bg"></div>
+    <div class="border"></div>
+    <div class="bar"></div>
+  </div>
+  <div class="progress">
+    <div class="bg"></div>
+    <div class="border"></div>
+    <div class="fill" id="progress-fill" style="width: 219px"></div>
+  </div>
+  <div class="clip-outer">
+    <div class="clip-inner">
+      <div class="swipe"></div>
+      <div class="bottom"></div>
+      <div class="circle"></div>
+    </div>
+    <div class="bar"></div>
+    <div class="band"></div>
+  </div>
+</div>
+<script>
+(function () {
+  var params = new URLSearchParams(window.location.search);
+  var stateName = params.get('state') === 'updated' ? 'updated' : 'base';
+  document.documentElement.dataset.state = stateName;
+  var selected = stateName === 'updated' ? 2 : 1;
+  var progress = stateName === 'updated' ? 0.78 : 0.62;
+  var cards = document.querySelectorAll('.card');
+  for (var i = 0; i < cards.length; i += 1) {
+    cards[i].classList.toggle('is-selected', Number(cards[i].dataset.card) === selected);
+  }
+  document.getElementById('progress-fill').style.width = String(Math.round(354 * progress)) + 'px';
+})();
+</script>
+</body>
+</html>
