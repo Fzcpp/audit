@@ -1,0 +1,881 @@
+# 10 · 工程手册：仓库拓扑、命令、Chrome 锁/槽、腾讯云执行机与数据格式契约
+
+> 本手册面向在 `audit` 与 `audit-lab` 上干活的执行 agent、评审与 Chief 发布人。所有命令的参数名均**实读脚本源码核对**；命令示例默认在 **Git Bash**（Windows，`bash.exe`）中执行，PowerShell 差异处单独给出。与 `DECISIONS.md` 的对应关系：ADR-001/003/016（双仓双 `.git` 轨与 gitlink 禁令）、ADR-015（全链路 LF 规范字节）、ADR-018（腾讯云执行机与锁隔离）、ADR-019（AIR1 区段冻结与扩展区段契约）、ADR-020（Tower 默认继承模型与 503/断流保留 worktree 现场接续纪律）。
+>
+> 阅读顺序与边界：硬约束见 `../AGENTS.md`（许可证 PolyForm Noncommercial 1.0.0、H1–H8 边界、文档白名单 **13 篇（00～11 与 `DECISIONS.md`）**），当前进度见 [`09-CURRENT-STATUS-AND-ROADMAP.md`](09-CURRENT-STATUS-AND-ROADMAP.md)，数据出处与数字见 [`11-EVIDENCE-LEDGER.md`](11-EVIDENCE-LEDGER.md)，硬门与像素判据见 [`06-QUALITY-GATES-AND-MILESTONES.md`](06-QUALITY-GATES-AND-MILESTONES.md) 与 [`00-VISION-AND-BOUNDARIES.md`](00-VISION-AND-BOUNDARIES.md)。本文不再另立门值。
+
+---
+
+## 1. 仓库拓扑与双 `.git` 同步 SOP
+
+### 1.1 三层 `.git` 结构图解（最容易搞错的地方）
+
+```text
+D:/Projects2027/lowpoly-game/                         ← 外层主工作树（根仓 Fzcpp/lowpoly-game 的本地克隆）
+│  分支：tower-base-20261224（Tower 本地集成分支；绝不 push 到根仓 origin/main）
+│  外层 .git 跟踪：
+│    - audit/**            普通文件（mode 100644），外层 .git 里没有 audit/.git 记录
+│    - audit-lab/**        普通文件（mode 100644），外层 .git 里没有 audit-lab/.git 记录
+│    - games/<id>          gitlink（mode 160000，submodule；audit 会话绝不碰）
+│    - typora              gitlink（mode 160000；audit 会话绝不碰）
+│  外层 .gitignore 不含 audit/.git 特殊规则，但 git 在外层 add 时若看到子目录含 .git 会警告并加成 gitlink！
+│    → 因此在外层 worktree 中：① 正常情况下 Tower 的 audit/ 没有内层 .git，逐文件 pathspec add；
+│      ② 在主工作树同步时，外层绝不对 audit/ 跑 `git add audit`（裸目录名），只跑 `git add -- audit/<file>`，
+│        并每次用 `git ls-files --stage audit` 检查 mode 全是 100644（出现 160000 立即停下修正）。
+│
+├── audit/                                            ← 在主检出里带【内层独立 .git】
+│   ├── .git/        独立 git 仓库：origin = https://github.com/Fzcpp/audit.git（private，main）
+│   │                PolyForm Noncommercial 1.0.0；远端 HEAD 由 Chief 同步发布更新
+│   ├── docs/        13 篇固定文件名文档（00～11 + DECISIONS.md）
+│   ├── src/  tools/  test/  reports/  prototypes/  compiler(规划中)
+│   └── typora-baseline.json   指向外部只读基线 ../typora-wt-audit（c8b2f04）
+│
+├── audit-lab/                                        ← 在主检出里带【内层独立 .git】
+│   ├── .git/        独立 git 仓库：origin = https://github.com/Fzcpp/audit-lab.git（private，main）
+│   ├── data/        由 npm run refresh 生成、必须入库（LF 规范字节）
+│   └── site/        由 npm run build 生成、.gitignore 忽略、不入库
+│
+├── typora-wt-audit/                                  ← typora 锁定只读工作树（HEAD = c8b2f04，绝不写入）
+├── games/<id>/                                       ← 游戏只读源码 / site 输入（绝不修改，H1）
+└── .team/                                            ← 主工作树的浏览器槽/锁目录（worktree 内没有，必须定位主根！）
+    ├── chrome.lock      正式计时独占锁（同时最多 1 个）
+    └── slots/           确定性非计时并发槽（同时活跃 ≤2 个）
+
+D:/Projects2027/lowpoly-game/.tower/worktrees/wt-N/   ← 每个 Tower worker 的独立 git worktree
+   - 共享外层 .git（git rev-parse --git-common-dir 返回 D:/Projects2027/lowpoly-game/.git）
+   - 本 worktree 的 audit/、audit-lab/ 默认没有内层 .git（由外层 Tower git 跟踪普通文件）
+   - 只改自己 mission Scope 内文件；禁止写主检出的 audit/ 与 audit-lab/（那会绕过评审直接污染发布源）
+```
+
+四层仓库对照表：
+
+| 层级 | 本地路径 | `.git` 归属 / 远端 | 跟踪方式与 mode | 谁提交 / 推送 |
+|---|---|---|---|---|
+| 外层根仓 Tower 集成线 | `D:\Projects2027\lowpoly-game`（及 `.tower/worktrees/wt-N`） | 根仓 `.git`，本地分支 `tower-base-20261224`；根仓 `origin` 为 `https://github.com/Fzcpp/lowpoly-game.git` | `audit/**` 与 `audit-lab/**` 为**普通文件（`100644`）**，**严禁 `160000` gitlink** | worker 在各自 worktree 分支 commit（**不 push**）；Tower 独立 reviewer 评审 PASS 后由 Tower 合并进 `tower-base-20261224`；**任何 audit worker 都不 push 根仓、不碰根仓 `main`** |
+| `audit` 内层独立仓 | `D:\Projects2027\lowpoly-game\audit\.git`（仅主检出，不进 Tower worktree） | `https://github.com/Fzcpp/audit.git`（private，`main`） | 普通仓库文件（`100644`/`100755`），忽略 `out/`、`verify-output/` 等 | **Chief（或 Chief 明确授权的发布步骤）**在合并后从内层 `.git` 提交并 push 到 `Fzcpp/audit` |
+| `audit-lab` 内层独立仓 | `D:\Projects2027\lowpoly-game\audit-lab\.git`（仅主检出） | `https://github.com/Fzcpp/audit-lab.git`（private，`main`） | 普通仓库文件；`data/`、`tools/` 入库，`site/` 不入库 | 同上，由 Chief 同步发布到 `Fzcpp/audit-lab` |
+| 外部只读基线 | `typora-wt-audit/`、`games/<id>/` | typora / 各游戏各自 git | 只读 | **只读**，audit 代码与测试绝不写这些目录 |
+
+### 1.2 每次 Tower 合并后，从主检出 `audit/` 同步发布到 `Fzcpp/audit` 的安全 SOP（Chief / 获授权执行者专用）
+
+> **普通 worker 不做本节发布**：worker 只在自己的 worktree 内 `git add -- <明确路径>` + `git commit`（不 push），然后 `tower.complete`。本节供 Chief 在 Tower 分支合并进 `tower-base-20261224` 之后执行，把外层已合并内容镜像进主检出的内层 `.git` 并推到私有仓。
+>
+> **铁律**：
+> - 全程只在 `D:/Projects2027/lowpoly-game/audit`（内层 `.git` 所在目录）里为 `Fzcpp/audit` 提交；在外层根仓目录里只为 Tower 提交 `audit/...` 相对路径普通文件。
+> - **绝不推根仓 `origin`**（`Fzcpp/lowpoly-game`）、绝不改 `.gitmodules`、绝不把 `audit` 做成 gitlink、绝不触发 Pages `Deploy game hub`。
+> - **绝不裸跑 `git ls-remote` 或不带认证的 `git fetch` 查私有仓**（Windows 会弹出 GitHub 登录框卡住 agent）；远端查询一律用带 `Bearer` token 的 GitHub REST API，且先设 `GIT_TERMINAL_PROMPT=0 GCM_INTERACTIVE=never`。
+> - 禁止 `git add -A`、`git add .`、`git commit -a`、**禁止 `git add -f`**（防把 `out/`、`node_modules/` 或内层 `.git` 强塞进去）。
+
+#### 步骤 1：在内层仓确认 HEAD 与工作区现状（先盘点再同步，不盲目覆盖未推送提交）
+
+```bash
+export GIT_TERMINAL_PROMPT=0 GCM_INTERACTIVE=never
+cd /d/Projects2027/lowpoly-game/audit
+
+# 确认自己在内层 .git，而不是外层根仓：
+test "$(git rev-parse --show-toplevel | tr '\\\\' '/')" = "D:/Projects2027/lowpoly-game/audit"
+git branch --show-current          # 预期 main
+git rev-parse HEAD
+git status --short
+git log --oneline -5
+```
+
+若内层 `.git` 不存在或 `rev-parse --show-toplevel` 指到了外层 `D:/Projects2027/lowpoly-game`，**立刻 `cd` 退出**，说明内层 `.git` 丢失，报 Chief 按 ADR-001 恢复，**绝不继续 `git init` 覆盖外层**。
+
+若 `git status --short` 里有上次发布未收尾的改动（例如本批核对时见过 `M test/m0b/runtime-report.test.mjs`），先 `git diff -- <path>` 看内容是否正是外层 `tower-base` 已合入的同一改动：若是，随本次同步一并提交；若不是来源不明的改动，先停下报 Chief，不擅自 `git checkout --` 丢弃。
+
+#### 步骤 2：用 GitHub API 核对远端 `Fzcpp/audit` 的真实 `main` SHA（只读，不弹窗）
+
+Git Bash 中可用 Node 一行脚本调用 REST API（token 只从环境变量读取，绝不 echo 打印）：
+
+```bash
+node -e '
+const tok = process.env.GITHUB_TOKEN || process.env.GH_TOKEN;
+if (!tok) { console.error("缺少 GITHUB_TOKEN / GH_TOKEN 环境变量"); process.exit(2); }
+(async () => {
+  const res = await fetch("https://api.github.com/repos/Fzcpp/audit/commits/main", {
+    headers: { Authorization: "Bearer " + tok, "User-Agent": "audit-release-check", Accept: "application/vnd.github+json" }
+  });
+  if (!res.ok) { console.error("HTTP", res.status); process.exit(1); }
+  const data = await res.json();
+  console.log("remote main sha =", data.sha, "msg =", JSON.stringify(data.commit && data.commit.message ? data.commit.message.split("\n")[0] : ""));
+})().catch((e) => { console.error(e.message); process.exit(1); });
+'
+# 私有仓同样要求 private=true（可选核）：
+# 调 GET /repos/Fzcpp/audit 只输出 { private: d.private, default_branch: d.default_branch }，确认 private === true
+```
+
+#### 步骤 3：把已合并到外层 `tower-base` 的文件同步到内层工作区（只同步本次发布清单）
+
+两种安全方式择一：
+
+- **方式 A（按文件清单逐文件复制，推荐用于常规增量）**：先从外层确认本次合并涉及且已提交的 `audit/` 文件清单（在外层根仓执行 `git diff --name-only <上次同步基线> <本次 tower-base HEAD> -- audit`），**排除** `out/`、`verify-output/`、`.cache/`、`node_modules/`、`*.log`，然后用 Node `fs.copyFileSync` 逐个复制到 `D:/Projects2027/lowpoly-game/audit/` 对应相对路径（先确保目标父目录存在）。若某文件在外层已被删除，到内层用 `git rm -- <相对路径>` 删除（仅对确认已删除的 tracked 文件执行）。
+- **方式 B（用 `git archive` 导出外层已提交快照，再覆盖内层对应文件）**：在外层根仓执行 `git archive tower-base-20261224 audit | tar -x -C <临时目录>`（解出的文件位于 `<临时目录>/audit/`），先跑步骤 4 测试通过，再按 `<临时目录>/audit` 中的文件清单复制进 `D:/Projects2027/lowpoly-game/audit/`。`git archive` 产出的 blob 是 git 库内规范内容；若仓库已配 `* text=auto eol=lf`（`audit/.gitattributes`，M39），文本即为 LF。**Windows Git Bash 的 `tar`（bsdtar）坑**：如果把临时 tar 包路径写成 Windows 盘符形式（如 `-C "C:\Users\...\Temp"` 或 `-xf C:/.../a.tar`），`tar` 会把 `C:` 当成远程主机名去连 SSH，报 `tar: Cannot connect to C: resolve failed`！解法：① 走上面的**管道**形式 `git archive ... | tar -x -C "$TMPDIR_POSIX"`（路径用 `/tmp/...` 或 `$HOME/...` 正斜杠 POSIX 路径，不出现冒号 `:`）；或② 传文件参数时加 `tar --force-local -xf "D:/.../a.tar" -C "D:/.../dir"`（`--force-local` 明确告诉 bsdtar 带冒号的路径也是本地文件）。**不要直接把压缩包覆盖解到 `D:/Projects2027/lowpoly-game/audit` 根上而不核对清单**，以免遗留内层旧文件或碰到内层 `.git`。
+
+> 绝对不要对 `D:/Projects2027/lowpoly-game/audit` 用带 `--hard` / `git clean -fdx` 的外层命令——内层是独立 git 仓库，外层 reset 会直接把 `audit/` 当普通目录改，或把内层 `.git` 卷进错误状态。
+
+#### 步骤 4：在内层仓跑纯 Node 测试与外部基线核对
+
+```bash
+cd /d/Projects2027/lowpoly-game/audit
+
+# 1) 主工作树下有外部 games 与 typora-wt-audit，跑全量（应 0 fail；若个别依赖外部基线的用例按设计 skip 要记录原因）
+npm test
+
+# 2) 可选：核验锁定 typora 基线未被改动且哈希正确（只读，不写入 typora-wt-audit）
+git -C /d/Projects2027/lowpoly-game/typora-wt-audit rev-parse HEAD
+# 预期输出 c8b2f0486828f30492b4a9345bcd1f486a4a868e
+git -C /d/Projects2027/lowpoly-game/typora-wt-audit status --porcelain
+# 预期输出为空（干净）
+node -e '
+const fs = require("fs"), crypto = require("crypto");
+const p = "/d/Projects2027/lowpoly-game/typora-wt-audit/layout-kernel/dist/layout_kernel.wasm";
+const b = fs.readFileSync(p);
+console.log("wasm bytes =", b.length, "sha256 =", crypto.createHash("sha256").update(b).digest("hex"));
+'
+# 预期：wasm bytes = 733959，sha256 = 28cc01e7387ea27a22fe581b456ca1b26e40621e09df467405ce40ef5841c526
+```
+
+发布前底线：`npm test` 必须 `fail 0`；如果有非预期 `skip` 或失败，**停止 push**，先修测试或查明并行分支依赖。
+
+#### 步骤 5：内层 `.git` 精确 stage、提交（不碰外层 gitlink）
+
+```bash
+export GIT_TERMINAL_PROMPT=0 GCM_INTERACTIVE=never
+cd /d/Projects2027/lowpoly-game/audit
+
+git status --short
+# 用明确 pathspec 逐个或按明确子路径 add（绝不 git add -A / git add . / git add -f）：
+git add -- README.md AGENTS.md docs/00-VISION-AND-BOUNDARIES.md docs/01-ARCHITECTURE-OVERVIEW.md docs/DECISIONS.md
+# 其余本次同步的文件继续用 `git add -- <内层仓相对路径>` 列出；
+# 若一次性列出很多路径，可用 git add --pathspec-from-file=<清单文件>（清单里每行一个内层仓相对路径，不含 audit/ 前缀）。
+
+# 检查暂存区：确认没有 out/、verify-output/、node_modules/、.cache/、.env、*.log
+git diff --cached --name-only
+# 确认审计文件 mode 正常（无 gitlink）：
+git ls-files --stage | awk '$1 != "100644" && $1 != "100755" { print }'   # 预期无输出
+
+git commit -m "chore(audit): sync reviewed tower changes to Fzcpp/audit"
+git rev-parse HEAD
+```
+
+#### 步骤 6：用临时 `http.extraheader` + 非交互环境变量 push 到 `Fzcpp/audit`，并用 API 核对远端 SHA
+
+Git Bash 写法（token 不拼进 remote URL，不写入 `.git/config`）：
+
+```bash
+cd /d/Projects2027/lowpoly-game/audit
+export GIT_TERMINAL_PROMPT=0 GCM_INTERACTIVE=never
+
+if [ -z "${GITHUB_TOKEN:-}" ] && [ -z "${GH_TOKEN:-}" ]; then
+  echo "缺少 GITHUB_TOKEN / GH_TOKEN，停止 push" >&2
+  exit 1
+fi
+
+# 临时 http.https://github.com/.extraheader 只在本条 git push 子进程的 env 中生效：
+GIT_CONFIG_COUNT=1 \
+GIT_CONFIG_KEY_0="http.https://github.com/.extraheader" \
+GIT_CONFIG_VALUE_0="AUTHORIZATION: basic $(printf 'x-access-token:%s' "${GITHUB_TOKEN:-$GH_TOKEN}" | base64 -w0)" \
+  git push origin HEAD:main
+```
+
+或更稳妥的 Node 子进程方式（避免 shell base64 换行差异，跨平台一致）：
+
+```bash
+node -e '
+const { execFileSync } = require("child_process");
+const tok = process.env.GITHUB_TOKEN || process.env.GH_TOKEN;
+if (!tok) throw new Error("missing GITHUB_TOKEN/GH_TOKEN");
+const env = { ...process.env,
+  GIT_TERMINAL_PROMPT: "0", GCM_INTERACTIVE: "never",
+  GIT_CONFIG_COUNT: "1",
+  GIT_CONFIG_KEY_0: "http.https://github.com/.extraheader",
+  GIT_CONFIG_VALUE_0: "AUTHORIZATION: basic " + Buffer.from("x-access-token:" + tok).toString("base64")
+};
+execFileSync("git", ["push", "origin", "HEAD:main"], { cwd: "D:/Projects2027/lowpoly-game/audit", env, stdio: "inherit" });
+'
+```
+
+push 后**再次调用步骤 2 的 `GET /repos/Fzcpp/audit/commits/main` API**，核对返回的 `data.sha` 严格等于本地刚提交的 `git rev-parse HEAD`。若 `git push` 被拒（non-fast-forward，说明远端有本地内层 `.git` 未包含的提交），**严禁 `--force` 强推覆盖**；先用带临时 `http.extraheader` 的 `git fetch origin main`（同样带 `GIT_TERMINAL_PROMPT=0 GCM_INTERACTIVE=never`）取回 `FETCH_HEAD`，检查差异并与 Chief 确认合并方式后重走测试再推。
+
+#### 步骤 7：`audit-lab` 私有仓同步（同理）
+
+当 `audit` 的报告更新且希望看板数据同步到私有仓 `Fzcpp/audit-lab` 时：
+
+1. 在已合并好代码与报告的工作树（或主检出 `audit-lab`）里先跑：
+   ```bash
+   cd /d/Projects2027/lowpoly-game/audit-lab
+   npm run refresh      # 从 ../audit/reports 收集到 data/report.json 与 data/raw/（纯 Node，不启浏览器）
+   npm test             # 必须全绿（当前 M30 基线 28/28；M38 合入后测试数以实测为准）
+   npm run build        # 生成 site/ 并校验所有 raw 指针与 ?v=（site/ 不入库）
+   git status --short   # 只应出现 data/**、README.md、DATA-CONTRACT.md 等预期改动（site/ 已被忽略）
+   ```
+2. 用 `git add -- data/report.json data/raw/<明确文件> README.md`（显式路径）提交内层 `.git`，再用步骤 6 完全相同的临时 `http.extraheader` + `GIT_TERMINAL_PROMPT=0 GCM_INTERACTIVE=never` 方式 `git push origin HEAD:main` 到 `Fzcpp/audit-lab`，并用 `GET /repos/Fzcpp/audit-lab/commits/main` 核对 SHA。
+3. 外层 Tower 侧若 `audit-lab/README.md` 或 `data/**` 由并行任务改了，外层提交同样只用 `git add -- audit-lab/README.md ...` 普通文件路径；**不在根仓 `.gitmodules` 登记、不建 `games/audit-lab` gitlink、不登记 `hub/`**。
+
+---
+
+## 2. 本地构建、测试与基准命令（实读脚本核实）
+
+### 2.1 `audit` 包脚本与纯 Node 测试
+
+`audit/package.json` 关键字段【代码实证】：
+
+```json
+{
+  "private": true,
+  "type": "module",
+  "engines": { "node": ">=20" },
+  "scripts": {
+    "test": "node --test",
+    "m0:template-scan": "node tools/m0/analyze.mjs"
+  }
+}
+```
+
+- **零第三方运行时依赖**：`dependencies` 与 `devDependencies` 均未定义，`audit` 目录**不需要也不能在文档/常规开发阶段跑 `npm install`**。本机 Node 实测为 `v24.15.0`，腾讯云执行机为 `v22.14.0`（`>=20` 均满足）。
+- **为什么 `npm test` 不加任何参数**：`scripts.test` 固定为 `'node --test'`。不带路径参数的 `node --test` 会自动递归发现 `test/**/*.test.mjs`（以及符合默认命名规则的测试文件），因此新测试直接新建 `test/<feature>/<name>.test.mjs`，**不要改 `package.json` 去罗列测试文件列表**（多 agent 并行必冲突，`AGENTS.md` §2.3 明令保护）。
+- **子集运行陷阱（已在 Node 24.15.0 实测复现）**：
+  - ❌ `node --test test/ir` —— **失败**（`pass 0, fail 1`）：Node 24 的 test runner 不会把裸目录参数当作目录递归展开，而是尝试把 `test/ir` 当测试文件执行并报 `'test failed'`。
+  - ✅ 用引号包住 glob（引号防止 Git Bash 在 Windows 路径下把 `*` 展开成反斜杠混杂的路径列表，交给 Node 自己的 glob 处理）：
+    ```bash
+    cd /d/Projects2027/lowpoly-game/.tower/worktrees/wt-<N>/audit   # 换成你自己的 worktree 路径
+    node --test "test/ir/*.test.mjs"          # 实测：tests 32, pass 32, fail 0
+    node --test "test/runtime/*.test.mjs"
+    node --test "test/m0/*.test.mjs"
+    node --test "test/m0b/*.test.mjs"
+    node --test "test/m1/*.test.mjs"
+    ```
+  - 也可以显式列出具体文件：`node --test test/smoke.test.mjs test/ir/container.test.mjs`（文件路径不含通配符时是合法位置参数）。
+- **外部基线存在时的 skip 行为**：依赖真实 `typora-wt-audit` 或 `games/` 的测试按四级解析查找外部目录，找不到时用 `t.skip('external ... not present ...')` 跳过（设计如此，`AGENTS.md` §6.2 允许），核心纯逻辑测试和 smoke **不得**靠 skip 充数。在 Tower worktree 中若走 `git-common-dir` 回退找到了主根 `games`/`typora-wt-audit`，对应集成断言就会实际运行（实测当前 worktree `test/ir` 32/32 全跑不 skip）。
+
+### 2.2 外部 `typora` 与 `games` 根的四级解析（实读 `tools/m0/paths.mjs`）
+
+`resolveTyporaRoot(cliArg, options)` 与 `resolveGamesRoot(cliArg, options)` 的真实解析顺序（`paths.mjs:180-246`）：
+
+| 优先级 | typora 根 | games 根 | 标记校验（实读代码） |
+|---|---|---|---|
+| 1 | CLI `--typora-root`（传给 `resolveTyporaRoot` 的 `cliArg`） | CLI `--games-root` | typora：目录非空且含 `package.json`；games：目录非空且要求的每个游戏子目录非空（`inspectGamesRoot` 检查 `isNonEmptyDir(<root>/<gameId>)`） |
+| 2 | 环境变量 `AUDIT_TYPORA_ROOT` | 环境变量 `AUDIT_GAMES_ROOT` | 同上；显式指定（第 1、2 级）若校验失败**直接抛错**，不会静默 fallback |
+| 3 | `<auditDir>/../typora-wt-audit` | `<auditDir>/../games`（且额外要求 `clash-royale` 子目录非空标记） | 同上 |
+| 4 | 执行 `git rev-parse --path-format=absolute --git-common-dir` 取父目录得主根，再查 `<mainRoot>/typora-wt-audit` | 同左查 `<mainRoot>/games` | 同上；第 3、4 级都不满足才抛错并打印尝试过的路径 |
+
+注意细节：
+
+- `resolveGamesRoot` 默认 `requiredGames = DEFAULT_GAMES = ['clash-royale', 'boxhead', 'brick-breaker', 'sheep-sheep']`；但 `tools/m0/analyze.mjs` 调 `resolveGamesRoot(options.gamesRoot, { requiredGames: games, auditDir })` 会把 `requiredGames` 设为你通过 `--games` 传入的列表。若 `--games` 传了非默认 4 款的游戏，`inspectGamesRoot` 会检查该游戏目录存在，但后续 `analyze` 只按 M0a 扫描逻辑处理。
+- 更高层的正式一致性核验（正式计时/像素门要求）：`git -C <typoraRoot> rev-parse HEAD` 等于 `c8b2f0486828f30492b4a9345bcd1f486a4a868e`、`git status --porcelain` 为空、`layout_kernel.wasm` 字节数 `733959` 且 sha256 为 `28cc01e7387ea27a22fe581b456ca1b26e40621e09df467405ce40ef5841c526`（见 `README.md` §4 与 `typora-baseline.json`）。
+- **只读纪律**：不要往 `typora-wt-audit` 里写 `out/`、`verify-output/` 或重打 wasm；所有临时输出写到 `audit/out/`、`audit/verify-output/` 或 `os.tmpdir()` 下新建目录。
+
+### 2.3 M0a 静态模板扫描：`tools/m0/analyze.mjs`（M15 已合入）
+
+CLI 源码位置：`tools/m0/analyze.mjs:56-120`（`parseArgs`）与 `:905-943`（`main`）。支持 `--flag value` 与 `--flag=value` 两种写法：
+
+```text
+用法：node tools/m0/analyze.mjs [--games id1,id2] [--games-root <dir>] [--out <dir>] [--top 10,20,50] [--top-list 30] [--generated-at YYYY-MM-DD]
+默认：--games clash-royale,boxhead,brick-breaker,sheep-sheep
+      --out <audit>/reports/m0a
+      --top 10,20,50（无论传什么正整数，都会自动并入 10/20/50 再排序去重）
+      --top-list 30（每款游戏写入 topTemplates 的明细上限，默认 30）
+      --generated-at 固定报告日期字符串（默认取运行当天本地日期 YYYY-MM-DD；固定它且源码不变时同日重复运行 JSON 与 MD 字节完全一致）
+      --help / -h 打印帮助并退出，不写文件
+```
+
+常用命令（在 `audit/` 下运行）：
+
+```bash
+# 等价 npm run m0:template-scan（注意：默认直接覆盖写 reports/m0a/m0a-results.json 与 M0A-REPORT.md！）
+npm run m0:template-scan
+
+# 只想复核数据而不污染已入库报告 → 输出到 out/（已 gitignore）：
+node tools/m0/analyze.mjs \
+  --games-root D:/Projects2027/lowpoly-game/games \
+  --out out/m0a-recheck \
+  --generated-at 2026-12-24
+
+# 单游戏快速扫描（会按传入列表检查目录）：
+node tools/m0/analyze.mjs --games clash-royale --out out/m0a-clash --generated-at 2026-12-24
+```
+
+产物为 `<out>/m0a-results.json`（schema `m0a-static-1`）与 `<out>/M0A-REPORT.md`。**注意**：`tools/m0b/run-probe.mjs` 读 M0a 参照时硬编码读 `<audit>/reports/m0a/m0a-results.json`（`M0A_RESULTS_PATH` 常量），所以跑 M0b 前确保 `reports/m0a/m0a-results.json` 在位（已入库，正常都在）。
+
+### 2.4 M0b 原版游戏运行时 DOM 采样：`tools/m0b/run-probe.mjs`（M19 已合入）
+
+> **权限提醒**：此命令**会启动真实 headless Chrome**。只有任务单明确授权浏览器门时才可运行；纯文档/静态任务禁止执行。运行时必须遵守 §3 的 Chrome 槽位纪律（脚本内置了 slot 申请，但 agent 仍须确认自己处于已授权阶段）。
+
+CLI 参数（`run-probe.mjs:42-92,962` 实读）：
+
+| 参数 | 默认值 | 说明 / 约束 |
+|---|---|---|
+| `--games <a,b>` | `clash-royale,boxhead` | 只支持 `clash-royale` 和 `boxhead`（`lib/env.mjs` 的 `PROBE_GAMES`），传其他游戏直接抛错 `Unsupported probe game` |
+| `--games-root <dir>` | 四级解析 | 要求 `<dir>/<game>/site/` 已存在且含 `game.html` 或 `index.html`（`gameSiteInfo` 检查）；**不会替你构建游戏** |
+| `--typora-root <dir>` | 四级解析 | 用来通过 `createRequire(<typoraRoot>/package.json)` 解析 `playwright` 与 `playwright/package.json`；要求该目录有 `package.json` 且其 `node_modules` 里装有 `playwright` |
+| `--out <dir>` | `<audit>/reports/m0b` | 输出目录（会自动 `mkdirSync(recursive)`）；写 `runtime-<game>.json` 与 `M0B-RUNTIME-REPORT.md` |
+| `--battle-ms <ms>` | `10000` | clash 稳态战斗采样时长，`Math.max(1000, Number(v))`（小于 1000 被抬到 1000） |
+| `--in-game-ms <ms>` | `10000` | boxhead 开局采样时长，`Math.max(1000, Number(v))` |
+| `--generated-at <YYYY-MM-DD>` | 本地当天日期 | 固定报告 `generatedAt` 字符串 |
+| `--help` / `-h` | — | 打印用法后退出，不申请 slot、不启浏览器 |
+
+环境变量与锁/依赖行为：
+
+- `CHROME`：Chrome 可执行文件绝对路径。`resolveChromeExecutable(process.env)` 先查 `env.CHROME`（须 `fs.existsSync` 为文件），再查默认 `C:/Program Files/Google/Chrome/Application/chrome.exe`，都不存在则返回 `null`，此时 `chromium.launch` 使用 Playwright 自带/默认浏览器。
+- 内部固定参数：`VIEWPORT = { width: 390, height: 844 }`、`DPR = 1`（写死在脚本里，无 CLI 开关）、`headless: true`。
+- 锁：调 `getMainRootFromGit`（`git rev-parse --path-format=absolute --git-common-dir` 取父目录）得到 `mainRoot`，在主根 `.team/slots/` 申请唯一 `slot-audit-m0b-runtime-dom-sampling-probe-<pid>-<时间>.lock`（JSON 内容含 `owner='audit-m0b-runtime-probe'`、`task='runtime-dom-sampling-probe'`、`pid` 等）；`chrome.lock` 存在或活跃 slot ≥2 时每 12s 轮询、默认最多等 10 分钟，超时 `process.exitCode = 2` 退出、**不启动浏览器**；结束时先 `browser.close()`，再核对 `pid`/`owner` 把自有 slot `renameSync` 为 `released-...`。
+- **运行限制（报告 caveat 已写明）**：两个游戏在同一个 browser 实例内顺序开独立 context 跑，同一时刻 1 个页面；本地静态服务只绑 `127.0.0.1`，伺服 `games/<id>/site`；不注入 typora，也不注入任何计时门。跑完务必核对脚本末尾打印的 `done: ... steps=18/18 / 15/15 ...` 以及 JSON 里的 `consistency.dataQualityOk === true`、`errors.pageErrors.count === 0`；boxhead 的 2 条 favicon 404 console error 属于已知本地服务现象，写报告时如实列出。
+
+### 2.5 M21 矢量实例批 A 原型：`tools/m1/run-batch-prototype.mjs`
+
+CLI 参数（`run-batch-prototype.mjs:51-69,883` 实读；只支持分离式 `--flag value`，**不支持 `--k=200`**）：
+
+```text
+node tools/m1/run-batch-prototype.mjs [--k 200] [--lock-poll-ms 12000] [--lock-max-wait-ms 600000] [--help]
+```
+
+- `--k <正整数>`：同槽往返更新循环次数（`UPDATE_ITERATIONS_DEFAULT = 200`）；非正整数抛 `--k must be a positive integer`。
+- `--lock-poll-ms <整数>`：等待 slot 的轮询间隔 ms（默认 `12000`）。
+- `--lock-max-wait-ms <整数>`：等待 slot 的最长 ms（默认 `600000` = 10 分钟）。
+- **没有 `--out` / `--games-root` 参数**：原型页面固定伺服 `prototypes/batch/`（通过 `127.0.0.1` 临时静态服务，所有非本地请求 abort），报告与截图路径固定写回：
+  - `reports/m1/batch-prototype.json`
+  - `reports/m1/BATCH-PROTOTYPE-REPORT.md`
+  - `reports/m1/batch-prototype/dpr1/` 与 `reports/m1/batch-prototype/dpr2/` 下各 6 张 PNG（`fixture.png`、`prototype.png`、`diff.png`、`fixture-updated.png`、`prototype-updated.png`、`diff-updated.png`）
+- **依赖（只读借用 typora 的 node_modules，绝不 npm install）**：脚本调 `resolveTyporaRoot()`（注意这里不传 `cliArg`，所以顺序是 `AUDIT_TYPORA_ROOT` → `../typora-wt-audit` → `git-common-dir` 主根 `typora-wt-audit`），然后 `createRequire(path.join(typoraRoot, 'package.json'))` 加载 **`playwright`、`pngjs`、`pixelmatch`** 三个包。若 typora 工作树没有 `node_modules`（例如全新 worktree 没装依赖），会报模块解析失败——正确做法是设 `AUDIT_TYPORA_ROOT=D:/Projects2027/lowpoly-game/typora-wt-audit` 指向已装好依赖的锁定只读工作树（借用它的包，不写它的目录），而不是在 `audit` 里 `npm install`。
+- **Chrome 路径**：`resolveChromeExecutable()` 顺序为 `process.env.CHROME` → `C:/Program Files/Google/Chrome/Application/chrome.exe` → `C:/Program Files (x86)/Google/Chrome/Application/chrome.exe` → `null`（Playwright 默认）。
+- **锁与 DPR**：占 1 个本机 slot（文件名 `slot-audit-batchproto-<pid>[-attempt].lock`），要求 `<mainRoot>/.team/slots` 目录已存在（`run-batch-prototype.mjs:109` 若不存在直接抛错——在主仓正常都有 `.team/slots`；独立克隆没有主根 `.team` 时不能直接跑该脚本）；对每个 `dpr` in `[1, 2]` 用 `browser.newContext({ viewport, deviceScaleFactor: dpr })` 独立上下文测量。结束时先关 browser、确认 `chrome` 进程回收、关 server，再 `finally` rename 释放 slot；若 `pageErrorsTotal>0` 或 `externalRequestsTotal>0` 会设 `process.exitCode=1`（但注意：**像素超过 M1 硬门不会让脚本退出码变红**，它只是原型记录器，是否达标要人按报告与 `06` 门值判读）。
+
+### 2.6 `audit-lab` 看板：刷新、测试、构建与本地预览
+
+`audit-lab` 零依赖纯 Node，四个常用命令（在 `audit-lab/` 下执行）：
+
+```bash
+cd /d/Projects2027/lowpoly-game/.tower/worktrees/wt-<N>/audit-lab   # 或主检出 audit-lab
+
+npm run refresh     # 等价 node tools/refresh.mjs：收集 ../audit 报告 → data/report.json + data/raw/
+npm test            # 等价 node --test：跑 test/ 下全部 *.test.mjs
+npm run build       # 等价 node tools/build.mjs：data/ + 静态文件 → site/，重写 ?v= 并校验 raw 指针
+```
+
+#### `npm run refresh` 参数与数据源（实读 `tools/refresh.mjs`、`tools/lib/refresh.mjs`）
+
+- CLI 仅支持：`--audit-root <dir>`（或 `--audit-root=<dir>`）与 `--help` / `-h`；`tools/build.mjs` **没有任何 CLI 参数**（固定用包根 `root`），传多余参数会被忽略，不要编造。
+- audit 根解析优先级：`--audit-root <dir>` > 环境变量 `AUDIT_ROOT` > 默认 `path.resolve(<audit-lab>, "..", "audit")`。
+  ```bash
+  node tools/refresh.mjs --audit-root ../audit
+  AUDIT_ROOT=D:/Projects2027/lowpoly-game/audit npm run refresh
+  ```
+- **M0a 基础源（必需，缺失或 schema 不对会中文报错并非零退出）**：`reports/m0a/m0a-results.json`（`schemaVersion === "m0a-static-1"`，4 款游戏及关键字段校验）、`reports/m0a/M0A-REPORT.md`、`typora-baseline.json`（读取 `commit` 写入 `source.typoraBaselineCommit`）。
+- **M0b/M1 扩展源（**M38 已合入 `tower-base-20261224`（merge `9d5137b`）**；在合入 M38 前的旧版 `tools/lib/refresh.mjs` 只收 M0a）**：M38 的 `extra-reports.mjs`（已合入）会按固定白名单扫描以下路径，存在才收进 `data/raw/` 和 `experiments`/`m0b` 字段：
+  - `reports/m0b/runtime-clash-royale.json`、`runtime-boxhead.json`、`M0B-RUNTIME-REPORT.md`
+  - `reports/m1/BATCH-PROTOTYPE-REPORT.md`、`batch-prototype.json` 及 `reports/m1/**` 图片
+  - `reports/mountir/mountir-results.json`（及 `reports/mountir/` 下报告/图片）
+  - `reports/divergences/results.json`（存在才追加 `divergences-live-results`，缺失跳过不生成 pending）
+  - `reports/baseline/c8b2f04-four-blocks.json`（存在才追加 `m0b-four-blocks-baseline`）
+  可用 `node tools/refresh.mjs --audit-root <含目标报告的 audit 根>` 指向任意含报告的只读目录收集（不会改动源报告）；注意 `refresh` 会全量重建当前 `audit-lab/data/`，若不在你任务 scope 内，请先确认 `git status` 并把非本任务预期的 `data/` 改动还原。
+
+#### `npm run build` 做了什么（实读 `audit-lab/tools/build.mjs` CLI 入口与 `tools/lib/build.mjs` 库函数）
+
+- 若 `data/report.json` 不存在，直接报错退出并提示先运行 `npm run refresh`（因此顺序必须 **先 `refresh` 再 `build`**）。
+- 删除并重建 `site/`，复制 `index.html`、`app.css`、`app.js`、`cover.js`、`cover.svg`（存在才复制）；递归复制整个 `data/` 到 `site/data/`。
+- 重写 `site/index.html` 中 `app.css`、`app.js`、`cover.js` 的 `?v=` 参数为对应文件内容 SHA-256 的前 10 位十六进制。
+- 校验 `report.json` 中的 `raw` 指针（相对 `data/raw/...?v=<sha10>`）：拒绝绝对路径与含 `..` 的指针，且指向的文件必须在 `site/` 下真实存在。
+- 打印摘要（位于 CLI 入口 `audit-lab/tools/build.mjs` 的 `console.log`）：`site 就绪：4 游戏 · 45 模板组 · 47 赋值点 · report ...KB`。
+
+#### 本地浏览器预览方法（为什么不能双击 `file://`）
+
+`app.js` 通过 `fetch('data/report.json')` 拉取数据，内嵌 Markdown 预览也通过 `fetch('data/raw/M0A-REPORT.md')` 拉纯文本。浏览器在 `file://` 协议下对 `fetch` 施加同源/CORS 限制，直接双击 `site/index.html` 会进入「加载失败」错误态（虽然此时「重试」按钮能点，但 `file://` 下重试也会失败）。
+
+正确做法——起一个静态 HTTP 服务器伺服 **`site/` 目录**（Python 内置即可，或任何静态服务器；以下两个终端窗口方式任选）：
+
+```bash
+# 方式 1：python 命令行（在 audit-lab/ 目录下执行，伺服 site/ 到 8766 端口）
+cd /path/to/audit-lab
+npm run refresh && npm run build
+python -m http.server 8766 --bind 127.0.0.1 --directory site
+# 浏览器打开 http://127.0.0.1:8766/#/overview
+# 停止：在该终端按 Ctrl+C
+```
+
+```bash
+# 方式 2：纯 Node 简易静态服务器（机器无 python 时可用；保存为临时脚本运行或直接 node -e）
+node -e '
+const http = require("http"), fs = require("fs"), path = require("path");
+const root = path.resolve("site");
+const mime = { ".html":"text/html; charset=utf-8", ".css":"text/css; charset=utf-8", ".js":"text/javascript; charset=utf-8", ".json":"application/json; charset=utf-8", ".svg":"image/svg+xml", ".png":"image/png", ".md":"text/markdown; charset=utf-8" };
+http.createServer((req, res) => {
+  const u = decodeURIComponent((req.url || "/").split("?")[0]);
+  let p = path.resolve(root, "." + (u === "/" ? "/index.html" : u));
+  if (!p.startsWith(root)) { res.writeHead(403); return res.end(); }
+  fs.readFile(p, (err, data) => {
+    if (err) { res.writeHead(404); return res.end("404"); }
+    res.writeHead(200, { "Content-Type": mime[path.extname(p)] || "application/octet-stream" });
+    res.end(data);
+  });
+}).listen(8766, "127.0.0.1", () => console.log("http://127.0.0.1:8766/"));
+'
+```
+
+> 若要在本地测「加载失败 → 重试恢复」交互：先把 `site/data/report.json` 临时改名为 `site/data/report.json.bak`，刷新页面看到中文错误提示与 `#retry-btn`（「重试读取 data/report.json」）按钮后，把文件名改回 `report.json`，点击重试按钮即恢复（测试时只改 `site/` 产物，绝不动入库的 `data/report.json`）。
+
+---
+
+## 3. Windows Chrome 槽位与 `chrome.lock` 规程
+
+### 3.1 位置定位（Tower worktree 最容易犯的错）
+
+锁和槽**永远**在主工作树根目录的 `.team/` 下，**不在你自己的 Tower worktree 里**（worktree 内通常根本没有 `.team` 目录）：
+
+```bash
+# 在任意 worktree 内求主工作树根目录（可靠算法）：
+COMMON_DIR=$(git rev-parse --path-format=absolute --git-common-dir)
+# 例如 COMMON_DIR = D:/Projects2027/lowpoly-game/.git
+MAIN_ROOT=$(dirname "$COMMON_DIR")
+echo "$MAIN_ROOT"          # D:/Projects2027/lowpoly-game
+TEAM_DIR="$MAIN_ROOT/.team"
+SLOTS_DIR="$MAIN_ROOT/.team/slots"
+CHROME_LOCK="$MAIN_ROOT/.team/chrome.lock"
+```
+
+绝不要在 `.tower/worktrees/wt-N/.team/` 下自建锁或槽，那对其他会话完全不可见，等于没有互斥（ADR-002）。
+
+### 3.2 三类任务的锁/槽规则（`AGENTS.md` §5.3、根 `.team/README.md`、HANDOVER `06`）
+
+| 任务类别 | 占锁 / 占槽规则 | 具体要求 |
+|---|---|---|
+| 纯 Node `npm test` / 单测 / M0a 静态扫描 | **不占锁不占槽** | 任何时候单次运行都可以；不要并发循环跑多个 `npm test`；若别人正持 `chrome.lock` 做正式计时，你不要额外跑重型 Node 构建 |
+| 确定性浏览器门（M0b DOM 采样、M21 批原型像素自检、像素/盒对拍等） | **占 1 个 slot（`.team/slots/`），不占 `chrome.lock`** | 启动前确认 `chrome.lock` 不存在；用 `'wx'`（原子创建，已存在即失败重试）在 `slots/` 创建唯一 `slot-<任务>-<pid>.lock`（内容写 `owner/task/pid/start`）；**目录内活跃槽总数 ≤2、同一执行者只占 1 个槽**。活跃计数过滤掉 `README.md`、`V5-CLEANUP*`、`released*` 与含 `.released-` 的文件。若运行中出现了 `chrome.lock`：不再启动新的浏览器子任务，已在跑的允许自然结束后立即释放槽 |
+| 正式计时 / 性能 A/B 门（M0b 四块基线、M1 `frameMs` 硬门、M2 峰值帧与 `wallToSettled`） | **独占持 `chrome.lock`** | 建锁前严格循环排空等待：① `slots/` 活跃非计时槽 = 0；② OS 全局 `chrome.exe` 进程数 = 0（Windows 可用 `tasklist /FI "IMAGENAME eq chrome.exe" /NH` 计数，排除无匹配行的提示串）；③ `.team/chrome.lock` 不存在。连续两轮（间隔 ≥5s）均满足后用 `fs.openSync(lockPath, 'wx')` 原子建锁，内容写 `owner`、`task`、`pid`、随机 128bit `token`、`startIso`/`startEpochMs`、`quiet: 1`。建锁后立即复测 `slots` 与 `chrome.exe` 数记入 `preSlotsBeforeLock` / `preChromeCount`；若已非 0（刚挤进来别的进程），按归属释放锁并判本轮作废 |
+
+### 3.3 正式计时 `windowValid=true` 完整条件（`06` §4.3，缺一不可）
+
+- **排空与建锁**：`drainTimedOut=false`、`slotsBeforeLock=0`、`preSlotsBeforeLock=0`、`preChromeCount=0`、`lockCreatedByWrapper=true`（wrapper 原子 `wx` 创建）。
+- **锁全程归属**：`lockHeldThroughout=true`（每次健康检查锁存在且 `pid`+随机 `token` 都匹配）、`lockMissingDuringRunCount=0`。
+- **锁释放核验**：`lockReleased=true`、`lockExistsAfterRelease=false`（释放后 `.team/chrome.lock` 不存在）。
+- **尾态进程与上下文**：`postChromeCount=0`（关闭 browser 后**仍持锁**实测，轮询最多 15s）、`postSlotsBeforeRelease=0`、`contextsOpenAtEnd=0` / `openContextsAfterClose=0`。
+- **外来进程隔离**：`foreignChromeMax=0`——`foreign = 全部 chrome.exe − own`（`own` 为本浏览器 root PID 的 **OS 进程树后代闭包**，须包含 `--type=crashpad-handler`；CDP `SystemInfo.getProcessInfo` 会漏 crashpad，见 `#279` 实证）。
+- **退出码与错误**：`scriptExitCode=0`（必须由**外层 wrapper** 在子进程退出后记录，不能由子进程退出前自报）、`pageErrorsTotal=0`、业务断言无意外失败；且 `windowValid` 必须在所有结果写盘、退出码确定之后计算（吸取 `perf-cases` U5 在 gate 前算 `windowValid` 的教训）。
+- **pre/post 探针漂移门**：锁内 `preWindow` 与 `postWindow` 固定吞吐探针相对冻结基线偏离均在 **±25%** 内（比值 ∈ `[0.75, 1.25]`）且 `probesPass=true`；采样次数与取值规则跑前写死，超 25% 直接 `windowValid=false`，**禁止看数据不好后临时加跑探针挑绿**。
+- **负载门**：每轮页首 2s 负载采样 `loadAvg` 满足事先冻结阈值（历史常用 `<60%`）。
+
+### 3.4 Windows 释放锁的红线（宿主策略拦截）
+
+- **严禁 `Remove-Item` / `rm` / `unlinkSync` 删锁文件或槽文件**：宿主安全策略会拦截并报 `PTC_PERMISSION_DENIED`（即使偶尔未被策略拦，项目纪律也统一禁止用删除方式释放锁）。
+- 一律在 `finally` 中先**核对锁归属**（`pid` + `owner` 或 `token` 匹配，不碰别人的锁！），再用 **PowerShell `Rename-Item`** 或 **Node `fs.renameSync`** 改名：
+  - `chrome.lock` → `chrome.lock.released-<epochMs>`
+  - `slots/<原槽名>.lock` → `slots/released-<原槽名>-<epochMs>.lock`
+
+```js
+// Node 安全释放模板（只改自己的锁；ESM 模块顶部导入）
+import fs from 'node:fs';
+import path from 'node:path';
+function releaseOwnLock(lockPath, { pid, owner, token }) {
+  if (!fs.existsSync(lockPath)) return { released: false, reason: 'already-absent', lockExistsAfterRelease: false };
+  let meta = null;
+  try { meta = JSON.parse(fs.readFileSync(lockPath, 'utf8')); } catch { /* 非 JSON（如 key=value 文本）时用字符串包含核对 */ }
+  const text = meta ? '' : fs.readFileSync(lockPath, 'utf8');
+  const pidOk = meta ? meta.pid === pid : text.includes(`pid=${pid}`);
+  const ownerOk = !owner || (meta ? meta.owner === owner : text.includes(`owner=${owner}`));
+  const tokenOk = !token || (meta ? meta.token === token : text.includes(`token=${token}`));
+  if (!pidOk || !ownerOk || !tokenOk) {
+    return { ok: false, released: false, reason: 'refusing to rename lock not owned by this run' };
+  }
+  const dir = path.dirname(lockPath);
+  const base = path.basename(lockPath).replace(/\.lock$/i, '');
+  const prefix = path.basename(lockPath).startsWith('slot-') ? 'released-' : '';
+  const target = path.join(dir, `${prefix}${base}.released-${Date.now()}.lock`);
+  fs.renameSync(lockPath, target);
+  return { ok: true, released: true, releasedTo: target, lockExistsAfterRelease: fs.existsSync(lockPath) };
+}
+```
+
+- 超时或异常中断后：先检查自己启动的 Chrome/Node 子进程是否已退出，确认无残留后再按归属改名释放；**锁超过 45 分钟且确认无对应 Chrome/Node 进程的陈旧锁，也只能由 Chief 清理**，普通 agent 不动别人的锁。
+- 清理临时 git worktree：先摘 `node_modules` junction（Node `fs.unlinkSync(junctionPath)` 只摘链接不删目标目录），再 `git worktree remove --force <path>`，最后 `git worktree prune`；**永不删除任何备份目录**。
+
+---
+
+## 4. 腾讯云 Linux 执行机 `audit-tencent` 使用 SOP
+
+### 4.1 机器环境（已实测可用）与连接配置
+
+| 项 | 实测事实 |
+|---|---|
+| SSH 免密别名 | `audit-tencent`（本机 `~/.ssh/config` 已配置） |
+| IP / 用户 / 私钥 | `HostName 192.144.189.93`，`User ubuntu`，`IdentityFile ~/.ssh/audit_tencent_ed25519`（即 `C:\Users\ScottMeyers\.ssh\audit_tencent_ed25519`，公钥 `.pub` 同名）；`IdentitiesOnly yes`、`StrictHostKeyChecking accept-new` |
+| 密码 | **严禁在命令、文档、脚本、日志里写密码明文，也禁止用密码自动填充登录**；只走 SSH 私钥 + 别名 |
+| 系统与硬件 | Ubuntu **24.04.4 LTS**，**4 vCPU**、**7.5 GiB** 内存（按 4 核 8G 预算控制负载）、165GB 磁盘 |
+| Node / npm | Node **v22.14.0** 在 `/usr/local/bin/node`（PATH 中也可能有系统 apt 的旧 node，跑前用 `/usr/local/bin/node -v` 或 `which node` 确认），npm **10.9.2** |
+| Playwright / Chromium | Playwright **1.55.0** 在 `/opt/audit-runner-tools/node_modules/playwright`；Chromium **140** 浏览器目录由 `PLAYWRIGHT_BROWSERS_PATH=/opt/audit-runner-tools/ms-playwright` 解析（已实测可启动、中文渲染正常） |
+| sudo | `ubuntu` 用户 `sudo -n` 免密可用（仅限确实需要系统级维护且已获授权的场景；日常任务用普通用户） |
+
+`~/.ssh/config` 格式参考（本机已配好，新机器恢复时照此写，不含密码）：
+
+```sshconfig
+Host audit-tencent
+    HostName 192.144.189.93
+    User ubuntu
+    IdentityFile ~/.ssh/audit_tencent_ed25519
+    IdentitiesOnly yes
+    StrictHostKeyChecking accept-new
+```
+
+连通性与基础自检（只读命令）：
+
+```bash
+ssh -o BatchMode=yes audit-tencent 'echo OK; whoami; lsb_release -ds; nproc; free -h | head -2; /usr/local/bin/node -v; npm -v'
+```
+
+### 4.2 传输代码：优先本地 `tar` / `git archive` 管道，不从 GitHub 主站 `git clone`
+
+已实测远端 `github.com` 主站 HTML/HTTPS 偶发超时，**不要把「在远端 `git clone https://github.com/...`」当默认路径**。推荐在本地（Windows Git Bash）用 `tar` 管道直接传输指定目录到远端 `~/audit-work/<任务名>/`，**排除 `.git`、`node_modules`、`out`、`site`**：
+
+```bash
+# 在本机 Git Bash 执行（以把某个 worktree 的 audit/ 传到远端 ~/audit-work/m44-check/audit 为例）
+TASK=m44-check
+SRC=/d/Projects2027/lowpoly-game/.tower/worktrees/wt-44/audit   # 换成你要传的目录
+
+# 1) 先在远端建好本任务专属目录（不要散落在家目录根、/tmp 根或 /opt/audit-runner-tools）
+ssh audit-tencent "mkdir -p ~/audit-work/$TASK/audit"
+
+# 2) tar 管道传输（Windows bsdtar 支持 --exclude；在目标目录里打包当前 '.'，排除产物与 VCS）
+tar --exclude='./.git' --exclude='./node_modules' --exclude='./out' --exclude='./verify-output' \
+    --exclude='./site' --exclude='./.cache' -cf - -C "$SRC" . \
+  | ssh audit-tencent "tar -xf - -C ~/audit-work/$TASK/audit"
+
+# 3) 若测试依赖 reports 和 typora-baseline.json，确认它们已被包含（audit/ 下 reports/ 与 typora-baseline.json 在仓内，会一起传过去）
+```
+
+若需用 `git archive` 传某个干净 commit 快照（避免把工作区未提交改动或 CRLF 混入，且天然不含 `.git`）：
+
+```bash
+# 在外层根仓执行，传 audit/ 子树（保留仓内 blob 的 LF 字节）
+TASK=<任务名>
+git archive <commit或分支> audit | ssh audit-tencent "mkdir -p ~/audit-work/$TASK && tar -xf - -C ~/audit-work/$TASK"
+# 解出后代码在 ~/audit-work/$TASK/audit
+```
+
+> **不要用 `tar` 覆盖式同步到远端别人正在用的目录**：每个任务用唯一的 `~/audit-work/<任务名>/`（带任务号或时间戳）；重跑自己任务前确认远端旧目录属于本任务再清理重建。
+
+### 4.3 远端跑纯 Node `npm test`（跨平台 / LF 验证主力用途）
+
+`audit` 自身零第三方依赖，传到远端后**不需要 `npm install`**，直接跑 `npm test`（或 `/usr/local/bin/node --test`）：
+
+```bash
+ssh audit-tencent 'cd ~/audit-work/<任务名>/audit && PATH=/usr/local/bin:$PATH npm test'
+```
+
+**预期的外部依赖 `skip`（5 项）说明**：
+
+- 当远端目录只有 `audit` 快照、**没有同级 `games/` 和 `typora-wt-audit/`**（且远端 `git rev-parse --git-common-dir` 也找不到对应外部基线，或快照不含 `.git`）时，需要真实 `games` 或 typora 基线的集成测试会按设计执行 `t.skip('external ... not present ...')`。
+- 已实测基准（历史时点快照）：在 M39 `.gitattributes` 合入前、无外部 `games`/`typora` 兄弟目录的独立 clone 下，依赖外部目录的集成测试按设计执行 `t.skip`，曾实测 `60 pass / 0 fail / 5 skip` 及合并 M20 后 `98 pass / 0 fail / 5 skip`（pass 数对应当时测试集规模，随新模块合入会大幅增长）。
+- **两项 LF 契约冲突的历史教训（已由 M45 修复合入基线，当前已 0 fail）**：曾在 M39 合入 `.gitattributes`（`eol=lf`）后出现的两项测试红——① `test/ir/guards.test.mjs` 旧断言硬编码 `LICENSE` 为 CRLF（4694B）与 `eol=lf`（4563B LF）冲突；② M37 初始 `manifest.json` 记录了 CRLF 源 `m0a-results.json` 字节 sha（`06d13739…`）而 LF 源 sha 为 `4c6826c7…`——**均已由 M45（merge `c134922`，提交 `165ce79`）修复合入**：`guards.test.mjs` 改为 LF 规范化后比对、`from-m0a.mjs` 的 `loadM0aReport` 在算字节/sha256 前先经 `normalizeReportBytesLf` 规范化。在基线 `c134922` 下，Windows 标准 sibling 拓扑与腾讯云 Linux 标准 sibling 拓扑均实测全量 `npm test` 为 **486 tests / 486 pass / 0 fail / 0 skipped**；无外部兄弟目录的独立快照下为 `486 tests / 464 pass / 0 fail / 22 skipped`（22 个 skip 全是缺外部 `games`/`typora-wt-audit` 时的按设计 `t.skip`）。**纪律**：当前 `c134922` 基线已在标准 sibling 拓扑下做到 `fail=0, skip=0`，远端复跑若出现非预期 skip 或任何 fail 都应查明；教训是凡做跨平台哈希或字符串比较必须先 `.replace(/\r\n?/g, '\n')` 规范化，最终通过数仍以你本次远端实跑的 TAP 摘要原样记录。
+- 若任务要验证「有真实 `games` / `typora-wt-audit` 时不 skip」：需要在远端对应位置准备只读基线副本并设 `AUDIT_TYPORA_ROOT` / `AUDIT_GAMES_ROOT` 指向它（注意远端跑浏览器/打 bundle 的产物仍只能写 audit 自己的 `out/`，不写基线目录）。
+
+### 4.4 远端跑 Chromium（仅限任务单明确授权浏览器门时）
+
+前置环境变量与 Playwright 解析方式：远端 Playwright 装在 `/opt/audit-runner-tools/node_modules`（不在 `audit/node_modules`），因此**不能直接**靠默认 `import 'playwright'` 解析，要用以下两种方式之一：
+
+- 方式 A：`NODE_PATH=/opt/audit-runner-tools/node_modules`（对 CJS `require('playwright')` 有效；ESM `import` 不吃 `NODE_PATH`）；
+- 方式 B（推荐，ESM/CJS 都稳）：用 `createRequire` 显式锚定 `/opt/audit-runner-tools/node_modules/playwright/package.json` 或建一个 `require`：
+
+```bash
+ssh audit-tencent '
+  export PATH=/usr/local/bin:$PATH
+  export PLAYWRIGHT_BROWSERS_PATH=/opt/audit-runner-tools/ms-playwright
+  export NODE_PATH=/opt/audit-runner-tools/node_modules
+  cd ~/audit-work/<任务名>
+  node -e "
+    const { createRequire } = require(\"module\");
+    const req = createRequire(\"/opt/audit-runner-tools/package.json\");
+    const { chromium } = req(\"playwright\");
+    (async () => {
+      const browser = await chromium.launch({ headless: true });
+      try {
+        const page = await browser.newPage();
+        await page.setContent(\"<meta charset=utf-8><h1>中文渲染自检</h1>\");
+        console.log(\"chromium version =\", browser.version(), \"h1 =\", await page.textContent(\"h1\"));
+      } finally {
+        await browser.close();
+      }
+    })().catch((e) => { console.error(e); process.exit(1); });
+  "
+'
+```
+
+注意两点（实读 `audit` 现有工具与远端实测经验）：
+
+1. **`run-probe.mjs` 与 `run-batch-prototype.mjs` 在 Windows 有本机专用逻辑**：它们通过 `tasklist` 统计 `chrome.exe`、要求 `<mainRoot>/.team/slots` 存在、默认找 `C:/Program Files/.../chrome.exe`。**把这两个脚本原封不动拷到 Linux 跑，会在 slot 创建或 `tasklist` 处失败**（`slots.mjs` 的 `countChromeProcesses` catch 返回 `null` 可容错，但 `inspectTeamState` 在 `~/audit-work` 若无 `.team/slots` 时 `acquireSlot` 虽会 `mkdirSync(recursive)` 自建目录、却违背「远端不占本机锁也不造远端假本机锁语义」的清晰边界；`run-batch-prototype.mjs:109` 更是直接因缺 `.team/slots` 抛错）。所以在远端做 Chromium 实验，优先用**远端专用的独立 runner 脚本**（放在 `~/audit-work/<任务名>/` 下，直接 `createRequire('/opt/audit-runner-tools/package.json')` 调 `playwright`），或像 M33 那样在任务自己的远端 harness 里实现适配 Linux 的流程，**不要在远端伪造本机 `.team/chrome.lock`**。
+2. 远端 Chromium 与 Windows Chrome 159 版本不同（远端是 Chromium 140），像素/字体度量可能因平台字体与 Skia 版本产生差异：报告里必须写明 `Ubuntu 24.04.4 + Chromium 140`（附实际 `browser.version()`），不得把 Linux Chromium 像素直接和 Windows Chrome golden 混为一谈，也不得借换平台放宽 `inkMassMax` 或盒容差。
+
+### 4.5 远端共享资源纪律与运维教训（都是踩坑换来的）
+
+1. **不占本机 `.team` 锁/槽，也不在远端伪造锁**：远端 `audit-tencent` 上的浏览器门在服务器本地独立执行，**不占本机主根 `.team/slots/`、不碰本机 `chrome.lock`**；禁止在本机 `.team/` 下创建/改名/释放任何冒充远端运行的 `chrome.lock` 或 slot 文件。若同一任务同时要跑本机 Chrome 对拍，本机部分仍按 §3 单独申请锁/槽。
+2. **一次只开 1 个 Chromium 实例**：服务器只有 4 vCPU / 7.5 GiB 内存，**不开多浏览器实例并行压测**；一个任务同时只保持 1 个 Chromium，串行跑 context。
+3. **跑完清理进程与临时文件**：在 `finally` 里关闭 `page` / `context` / `browser` 与临时静态 HTTP 服务；退出 SSH 前自查：
+   ```bash
+   ssh audit-tencent "ps -eo pid,ppid,cmd | grep -E 'chrom(e|ium)|playwright|http.server' | grep -v grep || true"
+   ```
+   确认没有本任务遗留的 Chromium / Node 静态服务进程；任务结束删除 `~/audit-work/<任务名>/` 下不再需要的快照与构建产物（只删自己任务的目录，不删别人的目录，不动 `/opt/audit-runner-tools`）。
+4. **`/opt/audit-runner-tools` 只读**：由 Chief 统一维护，普通任务不随意升级、重装或清空该目录。
+5. **装 npm 包用 npmmirror 源**：远端 `api.github.com`、`registry.npmjs.org` / `registry.npmmirror.com`、`nodejs.org` 可达，但 `github.com` 网页偶发超时。若任务确需临时安装额外 npm 包（装到自己任务目录下，不改仓库 `package.json`），用：
+   ```bash
+   npm install --no-save --registry=https://registry.npmmirror.com <pkg>@<version>
+   ```
+   不往仓库提交改 registry 的 `.npmrc`。
+6. **【严重教训】`apt` / `dpkg` 严禁同时跑两个进程**：曾因两个会话/脚本并发跑 `apt`/`dpkg`，造成包状态写入中断、锁冲突和半配置状态。规则：
+   - 日常测试**根本不需要 `apt`/`dpkg`**（Chromium 与依赖已装好），优先不碰系统包管理器。
+   - 确需 `apt`/`dpkg` 且已获 Chief 授权时，**同一时刻全局只允许一个进程**；运行前先检查是否已有别人在跑：
+     ```bash
+     ssh audit-tencent "ps -eo pid,etime,cmd | grep -E '(apt|apt-get|dpkg)' | grep -v grep || true; sudo -n fuser -v /var/lib/dpkg/lock-frontend /var/lib/dpkg/lock 2>&1 || true"
+     ```
+     只要看到其他 `apt`/`dpkg` 进程在跑（`etime` 还在增长、属于他人或系统自动更新），**等待它自然退出**，绝不 `kill -9` 别人正在写数据库的 dpkg！
+   - 若之前的中断已导致 dpkg 半配置状态（报 `dpkg was interrupted, you must manually run 'sudo dpkg --configure -a'`）：先停掉**你自己多余启动的**重复 apt 进程、确认 `/var/lib/dpkg/lock*` 已无进程占用（`sudo -n fuser` 查不到占用 PID）后，再**单独、串行、前台**执行一次：
+     ```bash
+     ssh audit-tencent "sudo -n dpkg --configure -a"
+     ```
+     等它完全退出返回 0 后，再单独跑后续单条 apt 命令；修完复测 `sudo -n dpkg --audit` 应为空。**任何情况下都不要为了「抢锁」去删 `/var/lib/dpkg/lock` 文件。**
+7. **Token 不落远端**：不在服务器上保存 token 明文（`.env`、脚本、shell history、git remote URL 都禁止）；远端只跑验证，**不从远端执行 `git push`**。需要私有仓代码时一律本地 `git archive` + `tar`/`scp` 上传快照。
+
+---
+
+## 5. 跨平台 LF、`git add -f` 与临时 `GIT_INDEX_FILE` 纪律
+
+### 5.1 为什么 CRLF 会在 Windows 上坑测试与哈希
+
+本机 Git 配置 `core.autocrlf=true` 时：git 仓库 blob 里存 LF，但 **checkout 到 Windows 工作区时会变成 CRLF（`\r\n`）**。后果：
+
+- `fs.readFileSync(file, 'utf8')` 读到的字符串带 `\r\n`，做 `.split('\n')` 后每行末尾多个 `\r`，与内存中生成的 LF 文本 `deepEqual` 或 `assert.equal` **失败**；
+- 对文件字节直接 `sha256` 与「按 LF 生成的内容 sha」不一致（如报告 `?v=` 哈希、源 `sha256` 字段）；
+- 同一文件在 Windows 生成 CRLF、Linux 生成 LF，`git diff` 整文件飘红，掩盖真实修改。
+
+### 5.2 统一规范：仓库配 `.gitattributes` + 代码/测试先规范化 LF
+
+- **仓库级配置**（`audit/.gitattributes` 已由 M39 合入、`audit-lab/.gitattributes` 早已在位）：
+  ```gitattributes
+  # 跨平台统一 LF：Windows / Linux 检出后的工作区与 blob 字节一致
+  * text=auto eol=lf
+  *.png binary
+  ```
+  改/加 `.gitattributes` 后，已检出的旧工作区文件**不会自动重写换行**！需要用 `git add --renormalize .`（在明确范围内做，且先核对 `git status`）或重新 checkout 对应文件让其按新属性规范化，再检查 `git diff` 确认只是换行/预期变化。**注意**：带内层 `.git` 的主检出 `audit/` 里，内层 git 也要能看到这份 `.gitattributes` 才会在内层提交时按 LF 存 blob；若内层 `.gitattributes` 缺失或尚未生效，提交前务必用 `git ls-files --eol` 检查（`i/lf` 表示 index 中是 LF，`w/crlf` 只是工作区 CRLF 可接受，`i/crlf` 才是把 CRLF 存进了 blob 的问题）。
+- **代码 / 测试比较前统一 LF 规范化正则**（本项目统一写法，所有 `\r\n` 与孤立 `\r` 都归一为 `\n`）：
+  ```js
+  const toLf = (text) => text.replace(/\r\n?/g, '\n');
+  const readTextLf = (file) => toLf(fs.readFileSync(file, 'utf8'));
+  ```
+  - `tools/m0b` / 测试读报告 JSON 和 MD 做字符串比较时先 `readTextLf`（M39 `test/m0b/runtime-report.test.mjs` 即此改法）；
+  - `audit-lab/tools/lib/util.mjs` 的 `normalizeTextToLf(input)` 实现正是 `text.replace(/\r\n?/g, "\n")`，`data/raw/` 写入、`report.json` 序列化、源 sha256 与 `?v=` 全部基于这份 **LF 规范字节**；`generatedAt` 取源报告的固定日期而非 `new Date()`，保证连续两次 `npm run refresh` 逐字节一致。
+
+### 5.3 防 `git add -f` 事故（force add 忽略产物是严重违规）
+
+- `audit/.gitignore` 忽略 `node_modules/`、`out/`、`verify-output/`、`.cache/`、`*.log`；`audit-lab/.gitignore` 忽略 `node_modules/`、`site/`、`*.log`、`*.tmp`。
+- **任何情况下严禁 `git add -f` / `git add --force`**（任务单与 `AGENTS.md` 明令禁止）：它会把本地临时实验输出、打包 bundle、测试截图、远端下载产物硬塞进仓库提交，造成评审 diff 爆炸、私有仓混入本机路径或不可复现大文件。
+- 如果某个你**认为应该入库**的文件被 `.gitignore` 忽略了：
+  1. 先用 `git check-ignore -v <path>` 查看是哪一条规则忽略了它；
+  2. 若它是合法源码/报告/测试夹具（如 `test/fixtures/...` 被某条宽泛规则误伤），正确的修法是**在你有权限改 `.gitignore` 的前提下**给 `.gitignore` 加精确例外（如 `!test/fixtures/...`）或调整目录命名避开忽略规则，并跑 `npm test` 验证；若 `.gitignore` 不在你的 scope 内，**停下来报 Chief / 用 `tower.finding` 反馈**，绝不自己 `git add -f` 绕过。
+- 提交前自检清单（每次 commit 前必跑）：
+
+  ```bash
+  git status --short
+  git diff --cached --name-only
+  # 暂存文件里若出现下面任意路径模式，立刻 unstage 并排查：
+  git diff --cached --name-only | grep -E '(^|/)(node_modules|out|verify-output|\.cache|site)(/|$)|\.log$' || true
+  # 确认没有 gitlink（160000）混入：
+  git ls-files --stage | awk '$1 == "160000" { print "BAD GITLINK:", $0 }'
+  ```
+
+### 5.4 用临时 `GIT_INDEX_FILE` 安全修 git ref 索引的正确姿势（不污染真实 index）
+
+场景：有时只想在不改变当前工作区与当前分支真实暂存区（`.git/index`）的前提下，构造一个「只含指定文件树」的 tree 或临时 commit（例如从某个基线 commit 出发，只替换自己 scope 内几个文件来生成一个干净分支 commit，用来修分支 ref 落后/串文件问题）。
+
+**核心原理**：`GIT_INDEX_FILE` 环境变量让 `git read-tree`、`git add`、`git write-tree` 操作一个**独立的临时 index 文件**，完全不读写仓库真实的 `.git/index`。操作完成后把这个临时 index 文件删掉（它是你自己刚建的普通临时文件，位于 `os.tmpdir()`，不属于 `.team` 锁文件，删它不受锁释放禁令约束），真实 `git status` 保持原样。
+
+**正确 SOP（Node 脚本，最不容易被 shell 引号坑）**：
+
+```bash
+node -e '
+const fs = require("fs"), os = require("os"), path = require("path");
+const { execFileSync } = require("child_process");
+
+const cwd = process.cwd();   // 在目标仓库（或 worktree）内运行
+const tmpIndex = path.join(os.tmpdir(), `audit-tmp-index-${process.pid}-${Date.now()}.index`);
+
+// 基础环境：只注入 GIT_INDEX_FILE 与禁止交互
+const baseEnv = { ...process.env, GIT_INDEX_FILE: tmpIndex, GIT_TERMINAL_PROMPT: "0" };
+function git(args, opts = {}) {
+  return execFileSync("git", args, { cwd, env: baseEnv, encoding: "utf8", ...opts });
+}
+
+try {
+  // 1) 从明确的基线 commit（如某个分支 SHA 或 HEAD）初始化【临时 index】，绝不碰真实 index
+  const baseCommit = "tower-base-20261224";   // 换成你要做基线的 40 位 SHA 或已确认的 ref
+  git(["read-tree", baseCommit]);
+
+  // 2) 只向临时 index 写入明确 pathspec 的文件内容（文件须已写入工作区，或用 hash-object -w 写 blob 后 update-index --cacheinfo）
+  //    若工作区对应文件就是你的目标内容：
+  // git(["add", "--", "audit/docs/09-CURRENT-STATUS-AND-ROADMAP.md", "audit/docs/10-ENGINEERING-HANDBOOK.md"]);
+
+  //    更严格的方式（不依赖工作区状态，直接从指定源 commit 取某个文件的 blob 放进临时 index）：
+  const entries = [
+    { mode: "100644", path: "audit/docs/09-CURRENT-STATUS-AND-ROADMAP.md", srcCommit: "feat/audit-docs-new-status-handbook-ledger" }
+  ];
+  for (const e of entries) {
+    const blobSha = git(["rev-parse", `${e.srcCommit}:${e.path}`]).trim();
+    git(["update-index", "--add", "--cacheinfo", `${e.mode},${blobSha},${e.path}`]);
+  }
+
+  // 3) 写出临时 tree，并用「临时 index vs 基线 commit」的 cached diff 核对变更文件清单（确认只有你预期的文件变了！）
+  const treeSha = git(["write-tree"]).trim();
+  const diffNames = git(["diff", "--cached", "--name-only", baseCommit, treeSha]).trim();
+  console.log("将变更的文件列表：\n" + diffNames);
+
+  // 4) 确认无误后再生成 commit 对象（默认不更新任何分支 ref，只返回 commit SHA）：
+  // const commitSha = execFileSync("git", ["commit-tree", treeSha, "-p", baseCommit, "-m", "docs(audit): ..."], { cwd, env: { ...process.env, GIT_AUTHOR_NAME: ..., GIT_COMMITTER_NAME: ... }, input: "", encoding: "utf8" }).trim();
+  // 移动分支 ref 属于改变 git 历史/指针的操作，必须确认目标分支未被其它 worktree checkout 占用、且获得授权后才执行：
+  // git(["update-ref", "refs/heads/<目标分支>", commitSha, baseCommit])   // 第 4 个参数 oldValue 做 CAS 保护，防并发覆盖！
+} finally {
+  // 5) 只清理自己在 os.tmpdir() 创建的临时 index 文件
+  try { fs.rmSync(tmpIndex, { force: true }); } catch {}
+}
+'
+```
+
+**关键防踩坑点**：
+
+1. **`GIT_INDEX_FILE` 必须指向一个尚不存在或已被你清空的文件**：`git read-tree` 会覆盖该临时文件内容；但如果你忘了设 `GIT_INDEX_FILE` 就跑 `git read-tree` 或 `git update-index`，**会直接覆盖真实 `.git/index`**，把暂存区冲掉！所以务必在同一个脚本变量 `baseEnv` 里写死，绝不手工在多个 shell 命令间分散 export（若手工 export，用完立即 `unset GIT_INDEX_FILE`）。
+2. **`--cacheinfo` 的参数格式**：git 2.53 支持逗号分隔单参数 `"<mode>,<sha>,<path>"`（注意 mode 用 `100644` 或 `100755`，绝不用 `160000`）；如果路径含空格/特殊字符，用 `execFileSync` 数组传参可避免 shell 分词，且逗号分隔单参数格式里路径部分原样作为第三段解析。
+3. **路径前缀必须与目标仓库根一致**：在外层 worktree 里 `e.path` 要带 `audit/...` 前缀；如果切到内层 `audit/.git` 仓库里，`e.path` 就不能带 `audit/` 前缀（应是 `docs/...`）。用 `git rev-parse --show-prefix` 或先确认 `--show-toplevel` 防止把 `audit/audit/...` 双重前缀写进 tree。
+4. **`update-ref` 加第 4 参数（CAS）**：第 4 个参数传当前期望的旧 commit SHA，若分支已被别人推进，git 会拒绝更新而不是覆盖别人提交。**当前分支正被 worktree checkout 时，不要用 `update-ref` 强移它的分支指针而不更新工作区**（那会让该 worktree 突然显示一堆未暂存回退 diff）——普通 worker 直接用正常的 `git add -- <paths> && git commit` 即可，临时 index 技巧只留给 Chief 修 detached 分支 ref 等明确场景。
+
+---
+
+## 6. AIR1 二进制 IR 契约（M27 loader 与 M37 编译器统一对齐）
+
+本节汇总 M14 `src/ir/container.mjs` 容器格式、`docs/02` §8.4 冻结区段与 M27 `src/ir-loader/format.mjs`（分支 tip `8ef2a56`）扩展区段定义，供编译器（M37）与加载器（M27/M35）交叉核对。容器底层布局与字节序均已打开源码逐行核对【代码实证】。
+
+### 6.1 容器外层布局（`src/ir/container.mjs` + `src/ir/bytes.mjs`）
+
+- 魔数：`MAGIC = 'AIR1'`（`MAGIC_BYTES` 4 字节 ASCII）；版本 `FORMAT_VERSION`（读源码常量，容器固定头里校验）。
+- 固定头 **28 字节**（`FIXED_HEADER_SIZE = 28`），`FORMAT_VERSION = 1`，小端（LE）编码；`container.mjs` 中 `HEADER_OFFSETS` 精确定义如下【代码实证】：
+  - `@0` `magic`：4B ASCII `'AIR1'`（`0x41,0x49,0x52,0x31`）
+  - `@4` `formatVersion`：u16（=1）
+  - `@6` `headerSize`：u16（=28）
+  - `@8` `flags`：u32（bit0 `HAS_ENV_BIND`、bit1 `HAS_LK2_BLOB`、bit2 预留 v1 恒 0、bit3 `HAS_FONT_PARTITION`；v1 未定义位写入与读取均为 0）
+  - `@12` `schemaHash`：u32（FNV-1a 32 位 schema 摘要）
+  - `@16` `engineHash`：u32
+  - `@20` `fontProfileHash`：u32
+  - `@24` `sectionCount`：u16（区段目录项条数）
+  - `@26` `reserved`：u16（v1 写 0）
+  写二进制一律用 `container.mjs` 的 `buildContainer` 生成，不要手拼裸 `Uint8Array` 头，手拼极易错位。
+- 目录项：每条 **20 字节**（`SECTION_DIRECTORY_ENTRY_SIZE = 20` / `DIRECTORY_ENTRY_SIZE`）：`[sectionType u16, flags u16, elementStride u32, elementCount u32, byteOffset u32, byteLength u32]`；每个 section 的 `byteOffset` **4 字节对齐**（`align4`），section 之间填充 0。所有整数/浮点一律小端（LE），文件中不含任何可执行代码。
+- 字符串池 `SEC_STRINGS`：格式为 **12B 池头 + `(stringCount+1)×u32` UTF-16 码元偏移表 + `unitCount×u16` UTF-16 码元数组**；生成用 `container.mjs` 的 `buildStringsSection` / `encodeStringPool` / `buildStringPool`，读取用 `decodeStringPool(container.viewU8(sec.index))` 得零拷贝 `{ offsets: Uint32Array, units: Uint16Array }`，再用 `getString(pool, idx)` 取 JS 字符串。`SEC_STRINGS` 的 `elementStride` 恒为 **0**、`elementCount = stringCount`（M27 `format.mjs` 注释与实现明确此约定）。
+- **零拷贝视图 API 陷阱（`02` §8.3 特别强调）**：`container.viewF32` / `viewU32` / `viewI32` / `viewU16` / `viewU8` 以及 `container.section(index)` 的参数都是 **section 在目录中的数组下标（整数）**，不是 `sectionType`！`getSection`（`container.mjs:203-208`）实参名为 `indexOrType`，逻辑是「若整数落在 `[0, sectionCount)` 范围内优先当目录下标取 `this.sections[index]`，否则回退 `sectionByType`」——因此 `getSection(0x0003)` 传的小整数 `3` 小于 `sectionCount` 时会被当成**目录下标 3**（取到第 4 个区段而非 `SEC_TEMPLATES`），同样危险。正确写法统一只用 `sectionByType` 拿元数据、再传 `sec.index` 建视图：
+  ```js
+  const sec = container.sectionByType(SEC_TEMPLATES);
+  if (!sec) throw new Error('missing SEC_TEMPLATES');
+  const u32 = container.viewU32(sec.index);           // 传 sec.index，绝不能传 0x0003！
+  ```
+- `schemaHash` 校验：`openContainer` **只把头部 `schemaHash` 读出来放到属性上，不替你比对**（`02` §8.2）！上层加载器必须显式比对自己的 `EXPECTED_SCHEMA_HASH`。M27 `format.mjs` 里 `EXPECTED_SCHEMA_HASH`（别名 `SCHEMA_HASH`，`index.mjs` 另导出 `LOADER_EXPECTED_SCHEMA_HASH`）由 `computeSpecSchemaHash()` 计算：词表（`format.mjs` `computeSpecSchemaHash` 数组逐项核对）依次为 **`[SPEC_VERSION(=1), TEMPLATE_STRIDE, SLOT_STRIDE, NODE_STRIDE, DRAW_PLAN_STRIDE, ENV_BIND_STRIDE, STATE_PATCH_DIR_STRIDE, STATE_PATCH_OP_STRIDE, TEMPLATE_EXT_STRIDE, SLOT_META_EXT_STRIDE, STATE_META_EXT_STRIDE]`**，随后是列出的 15 个 `SEC_*` 区段号（`0x0001..0x0008`、`0x000F`、`0x0010`、`0x0014`、`0x0015`、`0x0020..0x0022`），再接 `TEMPLATE_FIELDS / SLOT_FIELDS / STATE_PATCH_DIR_FIELDS / STATE_PATCH_OP_FIELDS / TEMPLATE_EXT_FIELDS / SLOT_META_EXT_FIELDS / STATE_META_EXT_FIELDS` 这 7 张字段偏移表的所有 `Object.values`（注意源码词表中**不含** `NODE_FIELDS`），再接 `SLOT_KIND`（1..5）、4 个 `SLOT_FLAG_*`、`SLOT_TARGET_TYPE`（f32/u32/u16/u8）、`PATCH_VALUE_TYPES`（1..6）、`IR_SCHEMA_OPCODE_VALUES`（`SET_F32/SET_U32/SET_I32/APPLY_STATE_PATCH/SET_VISIBLE`）与 `DIRTY_LAYOUT / DIRTY_GEOM / DIRTY_FIELD`，组成 u32 LE 字节流做 **FNV-1a 32**（种子 `0x811c9dc5`、乘子 `0x01000193`，`Math.imul`），最后 `h ^= 0x51` 再乘一次 `0x01000193` 得结果（`3303251327` = `0xc4e39d7f`）。**M37 编译器直接复用同一公式或从同一常量源生成，绝不另起炉灶。**
+- 哈希不匹配与 `0` 的语义（M27 `load-template.mjs` `checkExpectedHashes` 实读）：若 `options.expected.schemaHash`（或 `options.schemaHash`，`engineHash`/`fontProfileHash` 同理）提供且非 `undefined`，当容器头中对应哈希 `!== 0` 且 `!== expected` 时抛错拒用；容器头中为 `0` 时视为未填写而放行（M37 正式产物应写入真实非 0 `schemaHash`）。
+
+### 6.2 冻结区段表（严格按 `docs/02` §8.4 与 ADR-019）
+
+> 契约状态：ADR-019 已合入 `DECISIONS.md` 正式冻结本节区段编号与 stride；`src/ir-loader/`（M27，merge `0e855d9`）与 `tools/compiler`（M37，merge `ac4458a`）**均已合入 `tower-base-20261224`**，下表标注「M27 必需/可选」的规则在已合入代码里**直接生效**。两侧 `schemaHash` 一致（`0xc4e39d7f`）且同基线互测通过（见 §6.5）。
+
+| `sectionType` | 常量名 | 视图 / `elementStride`（字节） | 记录字段与编码 |
+|---|---|---|---|
+| `0x0001` | `SEC_ENV_BIND` | `viewU32`（f32 位值同偏移用 `viewF32`），stride **32**（8×u32） | 每条绑定一组环境；含 `viewportWidthBits`（slot 3，`@12`，f32 位型，`viewF32` 读）等 8 个 u32 槽（详见 `02` §8.5；`flags` 位 `BIND_VIEWPORT_WH` 控制视口绑定核对） |
+| `0x0002` | `SEC_STRINGS` | `viewU8` + `decodeStringPool`，stride **0** | UTF-16 码元字符串池（12B 池头 + `(N+1)×u32` offsets + `unitCount×u16` units），`elementCount = stringCount` |
+| `0x0003` | `SEC_TEMPLATES` | `viewU32`，stride **32**（8×u32） | 每组件变体模板目录项：`[templateSourceStrIdx, variantKeyStrIdx, variantOfTemplateId(无则 0xFFFFFFFF = U32_NONE), nodeCount, firstNodeIndex, slotCount, firstSlotIndex, flags]`（字段字节偏移 0/4/8/12/16/20/24/28） |
+| `0x0004` | `SEC_NODES` | `viewU32`，stride **32**（8×u32） | 模板内逻辑节点骨架（扁平表，子项连续区间索引）：`[parentLocalIndex(根=0xFFFFFFFF), tagStrIdx, staticClassListStrIdx, childStartIndex, childCount, firstSlotLocalIdx, slotLocalCount, nodeFlags]`（M27 中 `SEC_NODES` 为可选区段；若提供须 stride=32 且 `byteLength === elementCount*32`） |
+| `0x0005` | `SEC_SLOTS` | `viewU32`，stride **32**（8×u32） | `[slotKind(1=Text,2=Image,3=Progress,4=State,5=Visibility；docs/02 另预留 6=ListOrFragment,7=BuiltinPseudoDraw), ownerNodeLocalIndex, fieldByteOffsetInInstanceBlock, capacity, slotFlags, param0, param1, param2]`。`slotFlags`：bit0 `INTRINSIC_WIDTH_ISOLATION`（0x01 定宽封闭）、bit1 `IS_OUT_OF_FLOW`（0x02 脱流）、bit2 `HAS_TRANSITION`（0x04）、bit3 `IS_PSEUDO_SLOT`（0x08）；M27 允许 `slotFlags` 掩码 `SLOT_ALLOWED_FLAGS = 0x0f`（超出抛错） |
+| `0x0006` | `SEC_DRAW_PLAN` | `viewU32`，stride **16**（4×u32） | 已按 `localOrder` 离线升序排好的原语发射计划：`[ownerSlotLocalIdx, primOrTexMode, instanceByteOffsetInDrawPool, defaultParamRowOrHint]`（内建伪子槽原语占固定发射序位，不占 `SEC_NODES` DOM 子节点下标） |
+| `0x0007` | `SEC_STATE_PATCH_DIR` | `viewU32`，stride **16**（4×u32） | `statePatch` 目录项：`[entryByteOffsetInPatchOps(相对 SEC_STATE_PATCH_OPS 起始字节偏移，4 对齐), entryCount(16B entry 条数), dirtyClassMask(bit0=LAYOUT 0x01 / bit1=GEOM 0x02 / bit2=FIELD 0x04), flagsAndTransitionSpec]` |
+| `0x0008` | `SEC_STATE_PATCH_OPS` | `viewU8` 或按 4 字 `viewU32`，stride **16** | 每条 entry 固定 **16B（4×u32 槽）**：`@0 u32 slotByteOffsetInPool`（目标实例块内字节偏移）、`@4 u32 valueType`（`PATCH_VALUE_TYPES`：1=`F32`、2=`U32`、3=`I32`、4=`U16`、5=`U8`、6=`I16`）、`@8` 8B 内联值槽（F32=`f32le@8`；U32=`u32le@8`；I32=`i32le@8`；U16=`u16le@8`；U8=`u8@8`；I16=`i16le@8`），除该值自身小端字节外的值槽高位字节与 `@12..15` 全部填 **0**（v1 不走间接值池） |
+| `0x000F` | `SEC_STYLE_POOL_F32` | `viewF32`，stride **4**（纯 f32 列） | 模板默认实例参数初值 f32 池；实例化时从对应模板块范围 `.set(subarray)` 克隆进可写实例池，**绝不原地写只读 IR 包视图** |
+| `0x0010` | `SEC_STYLE_POOL_U32` | `viewU32`，stride **4**（纯 u32 列） | 模板默认元数据初值 u32 池（字符串索引、`fontKeyId`、默认 `stateId` 等） |
+
+（`02` §8.4 还分配了 `0x0009` `SEC_STATE_PATCH_VALUES`（v1 预留编号不产出）、`0x000A/0x000B` 变量反向索引、`0x000C` `SEC_PROP_MAP`、`0x000D/0x000E` 媒体变体、`0x0011/0x0012/0x0013` LK2 模板字节/目录/varint5 槽区段。M27 当前 `format.mjs` 定义了这些 `0x0001..0x0013` 常量以保持编号不冲突，但只对上表列出的 section 做结构与加载消费。）
+
+### 6.3 补充默认池与 loader 扩展区段表
+
+| `sectionType` | 常量名 | `elementStride` / 视图 | 字段布局与语义（M27 `format.mjs` / `build-sections.mjs` / `load-template.mjs` / `patch-codec.mjs` 源码核对） | 顺序与必需性 |
+|---|---|---|---|---|
+| `0x0014` | `SEC_STYLE_POOL_U16` | stride **2**（`viewU16`） | 默认 `u16` 实例字段初值池，元素即 `uint16` | 可选池；若存在 `byteLength` 必须等于 `elementCount * 2` |
+| `0x0015` | `SEC_STYLE_POOL_U8` | stride **1**（`viewU8`） | 默认 `u8` 实例字段初值池，元素即 `uint8` | 可选池；若存在 `byteLength` 必须等于 `elementCount` |
+| `0x0020` | `SEC_TEMPLATE_EXT` | stride **48**（12×u32，`viewU32`） | 每条 12 个 u32：`[templateKeyU32, templateId, statePatchStart, statePatchCount, f32ByteOffset, f32ByteLength, u32ByteOffset, u32ByteLength, u16ByteOffset, u16ByteLength, u8ByteOffset, u8ByteLength]`。其中后 8 个 `ByteOffset`/`ByteLength` **均相对各自 `SEC_STYLE_POOL_*` 区段的字节起点**（不是文件绝对偏移、也不是元素下标；且 `ByteOffset` 与 `ByteLength` 必须能被对应类型字节宽 4/4/2/1 整除且区间不超出池字节总长，具体以 loader 边界校验为准）。 | **与 `SEC_TEMPLATES` 1:1 同序**（第 `t` 条 `SEC_TEMPLATE_EXT` 描述第 `t` 条 `SEC_TEMPLATES`）；M27 中为**必需区段** |
+| `0x0021` | `SEC_SLOT_META_EXT` | stride **20**（5×u32，`viewU32`） | 每条 5 个 u32：`[nameStrIdx, targetTypeEnum, extFlags, minBits, maxBits]`。`targetTypeEnum` 复用 `PATCH_VALUE_TYPES`：`1='f32'`（4B）、`2='u32'`（4B）、`4='u16'`（2B）、`5='u8'`（1B）。`extFlags`：`bit0 = HAS_MIN`（0x01）、`bit1 = HAS_MAX`（0x02），其余位必须为 0（`extFlags & ~3 !== 0` 抛错）。`minBits`/`maxBits` 为 **f32 位型**（`bitsToFloat` 用 `DataView` 读 float32），仅当对应 `HAS_MIN`/`HAS_MAX` 置位时解码生效（否则 `min`/`max` 为 `null`）；解码结果为 `NaN` 或 `min > max` 均抛错。`nameStrIdx` 指向 `SEC_STRINGS` 字符串索引（loader 用它给槽位 `name`）。 | **与 `SEC_SLOTS` 1:1 同序**；M27 中为**必需区段** |
+| `0x0022` | `SEC_STATE_META_EXT` | stride **8**（2×u32，`viewU32`） | 每条 2 个 u32：`[stateId, reserved=0]`。`stateId` 为该状态补丁的稳定状态 ID，供 `statePatch` 匹配状态；同一模板自身的 `statePatchStart..+statePatchCount` 范围内 `stateId` 不允许重复（`load-template.mjs:349-355` 用 `Set` 查重，重复抛 `duplicate stateId`）。 | **与 `SEC_STATE_PATCH_DIR` 1:1 同序**；M27 中为**必需区段** |
+
+`SEC_TEMPLATE_EXT` 中 `templateId` 与 `templateKeyU32` 的**精确语义**（以 M27 `load-template.mjs` 与 `build-sections.mjs` 源码为准）：
+
+- 两者在 loader 里都是**模板条目的查找/标识字段**，`SEC_TEMPLATE_EXT` 第 `t` 条原样存入 `templatesMeta[t]`（`templateIndex = t` 表示模板在 `SEC_TEMPLATES` 中的顺序下标）。`openTemplatePackage` 支持三种定位方式（`resolveTemplateIndex`）：
+  1. `options.templateIndex`：直接按目录顺序下标 `t` 取（整数越界抛 `RangeError`）；
+  2. `options.templateId`：在 `templatesMeta` 中找**第一个 `m.templateId === options.templateId`** 的条目（找不到抛 `templateId ... not found`）；
+  3. `options.templateKeyU32`：在 `templatesMeta` 中找**第一个 `m.templateKeyU32 === options.templateKeyU32`** 的条目（找不到抛 `templateKeyU32 ... not found`）；
+  都不传则默认取第 0 个模板（包为空则抛错）。`buildTemplateDescriptor` 返回的对象里同时带 `templateIndex`、`templateId`、`templateKeyU32`、`nodeCount`、`slotStart`、`slotCount` 等字段。
+- 在 M27 `buildTemplatePackage`（builder 侧参考实现，`build-sections.mjs:552-559`）中，这两个字段的缺省生成规则为：
+  - `templateId`：若调用方传了 `t.templateId` 且为 string，则 `internString(t.templateId)`（即**字符串池 `SEC_STRINGS` 的索引 u32**）；若为数字则直接用该 u32；若 `undefined` 则默认取 `ti`（即该模板在数组中的下标 `0..N-1`）。
+  - `templateKeyU32`：优先 `t.templateKeyU32`（u32）；其次若 `t.templateKey` 为 number 取其值、为 string 则取 `fnv1a32Text(t.templateKey)`（字符串 FNV-1a 32 哈希）；都未传则回退等于 `templateId`。
+- **给 M37 编译器的对齐建议**：显式为每个模板设定整数 `templateId`（包内唯一，方便按 `templateId` 精确 `findIndex` 命中）并设定稳定的 `templateKeyU32`（例如 `templateSourceStrIdx` 哈希或规范键字符串的 `fnv1a32Text`），并在包内保持唯一，避免 `findIndex` 只取首个匹配造成歧义。同时确保 `SEC_TEMPLATES` 中的 `templateSourceStrIdx`/`variantKeyStrIdx` 指向正确的 `SEC_STRINGS` 字符串索引（loader 会从 `SEC_STRINGS` 读源码模板标识与变体键）。
+
+### 6.4 loader 校验规则（M37 自检清单）
+
+按 M27 `load-template.mjs` 实读逻辑，编译器输出包必须满足：
+
+1. **必需区段齐全**：`load-template.mjs` 内部局部常量 `REQUIRED_SECTION_TYPES`（`load-template.mjs:106` 定义，**模块内私有、未从 `index.mjs` 导出，不要 `import { REQUIRED_SECTION_TYPES }`**）的集合为 `{ SEC_STRINGS(0x0002), SEC_TEMPLATES(0x0003), SEC_SLOTS(0x0005), SEC_STATE_PATCH_DIR(0x0007), SEC_STATE_PATCH_OPS(0x0008), SEC_TEMPLATE_EXT(0x0020), SEC_SLOT_META_EXT(0x0021), SEC_STATE_META_EXT(0x0022) }`。缺任何一个都会抛 `missing required section`。
+2. **已知区段严格校验，未知扩展区段宽容忽略**：
+   - 凡是 `load-template.mjs` 内部局部常量 `SECTION_LAYOUTS`（`load-template.mjs:90` 定义，同为内部未导出常量）列出的区段或 `SEC_STRINGS`，**不允许出现重复的 `sectionType`**（`duplicate sectionType` 抛错）；不在已知列表里的未知 `sectionType` 不会被拒（宽容忽略，供未来前向兼容扩展）。
+   - 所有已知区段 `elementStride` 必须严格等于上表预期值，且当 `stride > 0` 时 **`sec.byteLength === sec.elementCount * stride`**（否则抛错，不允许「末尾多挂几个散字节」）。
+   - 所有区间引用做越界检查：`firstSlotIndex + slotCount <= slotCount(SEC_SLOTS)`、`firstNodeIndex + nodeCount <= SEC_NODES.elementCount`（提供 `SEC_NODES` 时）、`statePatchStart + statePatchCount <= SEC_STATE_PATCH_DIR.elementCount`（注意 `statePatchStart` 是**目录项下标 `stateDirIndex`**，不是字节偏移！`load-template.mjs:351` 用 `stateDirIndex = statePatchStart + s` 去索引 `SEC_STATE_PATCH_DIR` 与 `SEC_STATE_META_EXT`；而 `SEC_STATE_PATCH_DIR[0]` 里的 `entryByteOffsetInPatchOps` 才是相对 `SEC_STATE_PATCH_OPS` 的**字节偏移**——这两个「offset」层级不同，写编译器时最容易混！），以及模板四个样式池的 `ByteOffset/ByteLength` 范围与对齐。
+   - `slotKind` 在已合入 M27 的 `SLOT_KIND_NAMES` 中为 `1..5`（text/image/progress/state/visibility，`load-template.mjs:260-262` 对 `slotKind` 不在 1..5 直接抛 `expected 1..5`；`docs/02` §8.4 备注预留的 6=ListOrFragment、7=BuiltinPseudoDraw **在 M27 loader 尚未放行**——M37 当前 `manifest.json` 的 `m0aBucketProjection` 也只把 M0a 的 Text/Attr/Class/Style/Fragment 桶映射到 1..5 类型内，所以现有 4 个 `.air1` 包全部通过）。M37 若后续要把列表/伪元素槽编码为 6/7，必须先双侧同步改 loader 放行枚举并升 `schemaHash`。
+   - `slotFlags` 只准低 4 位（`0x0f`），`SEC_SLOT_META_EXT.extFlags` 只准低 2 位（`0x03`），`SEC_STATE_META_EXT.reserved` 写 `0`；同模板 `stateId` 不重复，`min <= max` 且非 `NaN`。
+   - **1:1 同序 `elementCount` 强制相等**（ADR-019 §4 与 M27 `load-template.mjs` 实读行 200–201、241–242、283–284 双重确认）：`SEC_TEMPLATE_EXT.elementCount` 必须严格等于 `SEC_TEMPLATES.elementCount`，`SEC_SLOT_META_EXT.elementCount` 必须严格等于 `SEC_SLOTS.elementCount`，`SEC_STATE_META_EXT.elementCount` 必须严格等于 `SEC_STATE_PATCH_DIR.elementCount`（三者都在 loader 内部 `REQUIRED_SECTION_TYPES` 集合中，不提供即报 missing，提供了数量不等即抛错）；`SEC_STRINGS.elementCount` 必须等于池头里的 `stringCount`。
+3. **statePatch 运行时映射**：`materializeStateOps(templateState, instanceBaseByteOffset = 0)` 默认 `instanceBaseByteOffset = 0` 时直接返回模板加载阶段缓存的**冻结 op 数组（零临时分配）**，可直接传给 M14 `src/ir/slots.mjs` 的 `applySlotOps(target, ops, dirtyRanges)`；传非 0 实例基址时会按偏移平移 `instanceByteOffset`/`baseByteOffset`。loader 预生成的 op 形态为 `APPLY_STATE_PATCH` 指令包装，保证与 M14 `applySlotOps` 等价（`02` §7.2 要求热路径零分配循环以 `applySlotOps` 为参考 oracle 对拍逐字节相等）。
+
+### 6.5 M27 loader 与 M37 编译器互测实录（纯 Node 验证，非浏览器门；现已同树合入）
+
+本手册作者先在 M37 未合并时做过跨分支临时目录互测，又在两者均合入后（当时基线 `c4d6edf`；M45 后续仅改 LF 规范化不影响装载逻辑，当前基线 `c134922` 产物与 loader 未变，`git archive` 解出 `audit/src` 与 `audit/reports/compiled-ir` 到临时目录、跑完删除、不启浏览器）在同一棵树上复测确认一致：
+
+- `EXPECTED_SCHEMA_HASH` 两边完全一致：M27 `format.mjs` 导出值为 **`3303251327`（`0xc4e39d7f`）**，与 M37 `manifest.json` 中 `hashes.schemaHash` **逐位相等**。
+- 4 个 `.air1` 包**全部可被 M27 `openTemplateDescriptors` 枚举且 45/45 个模板逐一传给 `openTemplatePackage(bytes, { templateIndex })` 装载成功（0 抛错）**：
+
+| 编译产物（已合入基线路径 `reports/compiled-ir/`） | 文件字节数 | 模板数（`SEC_TEMPLATES`） | 该包 `SEC_SLOTS` 槽位总条数 | 节点数 `SEC_NODES` / `SEC_DRAW_PLAN` 条数 / `SEC_STATE_PATCH_DIR` 条数 | `templateId` 首 / 末（非连续序号） | M27 全模板 `openTemplatePackage` 结果 |
+|---|---:|---:|---:|---|---|---|
+| `bin/clash-royale.air1` | 6,288 B | 11 | 28 | 33 / 0 / 0 | 20 / 42 | 11/11 装载成功 |
+| `bin/boxhead.air1` | 8,832 B | 24 | 24 | 67 / 0 / 0 | 32 / 65 | 24/24 装载成功 |
+| `bin/brick-breaker.air1` | 3,004 B | 8 | 11 | 14 / 0 / 0 | 8 / 20 | 8/8 装载成功 |
+| `bin/sheep-sheep.air1` | 1,476 B | 2 | 5 | 5 / 0 / 0 | 4 / 10 | 2/2 装载成功 |
+| **合计（`manifest.json` `totals` 与容器头交叉核对一致）** | **19,600 B**（gzip 参考 4,834 B） | **45**（与 M0a 45 个模板组一致） | **68** | `SEC_DRAW_PLAN` 与 `SEC_STATE_PATCH_DIR` 全为 0 | — | **45/45 全过** |
+
+（注：每个包的 4 个头哈希 `schemaHash` 均为 `3303251327` = `0xc4e39d7f`，与 loader `EXPECTED_SCHEMA_HASH` 一致；`openTemplatePackage(bytes)` 不传 `templateIndex` 时默认装载第 0 个模板，因此上面同时用 `openTemplateDescriptors` 枚举 + 逐 `templateIndex` 调 `openTemplatePackage` 验证了全部 45 个模板。）
+
+- `templateId` 实际编码（M37 `compile-templates.mjs`）：M37 给 `templateId` 赋的是数值（同一包内 `templateId` 不必等于 `0..N-1` 下标，例如 sheep 两个模板 `templateId` 为 4 和 10），`templateKeyU32` 为规范键字符串的 `fnv1a32Text`。**调用方按位置遍历用 `templateIndex`，按业务键查找才用 `templateId` 或 `templateKeyU32`。**
+- **产物当前局限（必须写清，不能因「loader 能打开」就说「IR 可直接渲染」）**（来源 M37 `manifest.json` 的 `slotOffsetsDisclaimer` / `binaryFormat` 声明）：
+  1. `slotOffsetsMode = "synthetic-layout-v1"`、`syntheticSlotOffsets: true`：M0a 静态报告只统计了 Text/Attr/Class/Style/Fragment 各桶**数量**，没有实测每个槽位对应的真实 CSS/布局字段字节偏移，编译器按各 TypedArray 视图游标确定性分配了互不重叠的「合成偏移」。这些偏移**不是**从计算样式解析出的真实实例字段偏移，正式 `mountIR` 渲染前必须替换为 Editor 预烘/离线计算的真实字段偏移。
+  2. `SEC_DRAW_PLAN`（`0x0006`）当前以 `elementCount = 0` 产出（M0a 报告没有预烘原语发射计划，留待 Editor 预烘里程碑补齐）。
+  3. `SEC_STATE_PATCH_DIR` / `SEC_STATE_PATCH_OPS` / `SEC_STATE_META_EXT` 当前以 **0 记录**产出（M0a 静态报告未预算 `statePatch`），所以实测装载后每个模板的 `states.length` 都是 `0`——loader 层因三者 1:1 同为 0 而合法通过，但这也意味着**状态切换补丁尚未编入这批 M0a 原型包**。
+  4. 压缩为 `none`（原始 `.air1` 字节，无运行期 `inflate`）；`SEC_STRINGS` 为 UTF-16 码元池。
+
+---
+
+## 7. 一页排障速查（踩坑速查表）
+
+| 症状 | 真实原因 | 正确处置 |
+|---|---|---|
+| `node --test test/ir` 报 `fail 1` / `'test failed'` | Node 24 不把裸目录参数当目录递归 | 改用 `node --test "test/ir/*.test.mjs"` 或直接 `npm test` |
+| 远端 `npm test` 显示 `5 skipped` | 干净 `audit` 独立快照没有外部 `games/` 或 `typora-wt-audit/`，相关测试按设计 `t.skip` | 正常设计行为；确认 `fail = 0` 并记录实际 `pass/fail/skip`，需跑集成断言时配置 `AUDIT_TYPORA_ROOT`/`AUDIT_GAMES_ROOT` |
+| Windows 上 MD/JSON 测试字符串比较失败，Linux 全过 | `core.autocrlf=true` 把工作区文本检出成 CRLF | 测试读取后 `.replace(/\r\n?/g, '\n')`；仓库 `.gitattributes` 配 `* text=auto eol=lf`（`*.png binary`）并用 `git ls-files --eol` 核对 index 为 `lf` |
+| 外层 `git status` 把 `audit` 显示成单个子模块 / `git add` 警告 adding embedded git repository | 在带内层 `.git` 的目录里对外层用了裸 `git add audit` | 绝不 `git add audit`；用明确文件路径 `git add -- audit/docs/09-...md`；若已误 stage 成 gitlink，用 `git reset HEAD -- audit`（内层路径未提交修改不会丢）后重新逐文件 add，核对 mode `100644` |
+| 查私有仓 `main` SHA 时命令卡住、弹出 GitHub 登录窗口 | 裸跑了不带认证的 `git ls-remote` / `git fetch` | 停止裸 `git` 网络查询；远端核对改调 `GET https://api.github.com/repos/<owner>/<repo>/commits/<branch>` 带 `Authorization: Bearer` + `User-Agent`；push 必须带 `GIT_TERMINAL_PROMPT=0 GCM_INTERACTIVE=never` 和临时 `http.extraheader` |
+| 远端 `git clone github.com/...` 长时间超时 | 腾讯云访问 GitHub 主站 HTML/HTTPS 偶发超时 | 本地 `git archive` 或 `tar --exclude` + SSH 管道传快照到 `~/audit-work/<任务>/` |
+| 远端 ESM 脚本 `import 'playwright'` 找不到包 | Playwright 在 `/opt/audit-runner-tools/node_modules`，ESM 不读 `NODE_PATH` | 用 `createRequire('/opt/audit-runner-tools/package.json')('playwright')`，并设 `PLAYWRIGHT_BROWSERS_PATH=/opt/audit-runner-tools/ms-playwright` |
+| `audit-tencent` 上 `apt`/`dpkg` 报锁被占用或半配置中断 | 并发跑了多个 apt/dpkg 进程 | 先 `ps` + `sudo -n fuser` 查占用，等别人 dpkg 自然结束、停掉自己多余进程后，单独串行跑一次 `sudo -n dpkg --configure -a`；绝不删 dpkg lock 文件 |
+| 双击 `audit-lab/site/index.html` 显示「读取失败 / 重试」 | `file://` 下浏览器禁止 `fetch('data/report.json')` | `npm run refresh && npm run build` 后用 `python -m http.server 8766 --directory site` 伺服 `site/` |
+| 释放 `.team/chrome.lock` / slot 报 `PTC_PERMISSION_DENIED` | 用了 `Remove-Item` 或删除操作 | 核对锁内 `pid`/`owner`/`token` 确属自己后，用 `Rename-Item` / `fs.renameSync` 改为 `chrome.lock.released-<ts>` / `released-...lock` |
+| 提交时 `.gitignore` 里的报告被漏掉，想用 `git add -f` | 忽略了 `out/` 等目录，或者报告不在忽略目录但被通配规则命中 | **禁止 `git add -f`**；先 `git check-ignore -v` 查规则。正式入库报告必须放在不被忽略的 `reports/` 路径下，并用明确 pathspec `git add -- reports/<子目录>/<文件名>` |
+
+---
+
+## 8. 文档文件名白名单（交叉链接唯一允许集合）
+
+`audit/docs/` 下固定 **13 篇（00～11 与 `DECISIONS.md`）**，任何 `docs/*.md` 交叉链接只能使用以下精确文件名，外加 `../README.md`（`README.md`）与 `../AGENTS.md`（`AGENTS.md`）：
+
+`00-VISION-AND-BOUNDARIES.md`、`01-ARCHITECTURE-OVERVIEW.md`、`02-IR-SPEC-AND-SLOTS.md`、`03-RENDERING-AND-BATCHING.md`、`04-LAYOUT-AND-TEXT-PIPELINE.md`、`05-DOM-BRIDGE-AND-FALLBACK.md`、`06-QUALITY-GATES-AND-MILESTONES.md`、`07-WEIXIN-PLATFORM-CONSTRAINTS.md`、`08-BASELINE-DIVERGENCES.md`、`09-CURRENT-STATUS-AND-ROADMAP.md`、`10-ENGINEERING-HANDBOOK.md`、`11-EVIDENCE-LEDGER.md`、`DECISIONS.md`。
+
+禁止自造 `IR-SPEC.md`、`overview.md`、带日期后缀的报告 md 放进 `docs/`（实验报告统一放 `reports/<阶段>/`）。并行期其它 worker 负责的文档可能尚未合入当前 worktree，新增测试对文档的断言应遵守 `AGENTS.md` §2.4：本任务自建文件强制断言存在，对其他并行文件只校验链接拼写属于白名单（由 M40 在 `test/smoke.test.mjs` 统一更新，本文作者不改测试文件）。
