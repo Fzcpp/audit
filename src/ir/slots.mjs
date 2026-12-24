@@ -293,53 +293,72 @@ export function applySlotOps(target, ops, dirtyRanges) {
   return dirty;
 }
 
+export function normalizeDirtyRange(item) {
+  if (item == null) throw new TypeError('mergeDirtyRanges: range entry must not be null/undefined');
+  let start;
+  let end;
+  if (Array.isArray(item)) {
+    start = item[0];
+    end = item[1];
+  } else {
+    start = item.start !== undefined ? item.start : (item.startByte !== undefined ? item.startByte : item.from);
+    end = item.end !== undefined ? item.end : (item.endByte !== undefined ? item.endByte : item.to);
+    if (start === undefined && item.byteOffset !== undefined && item.byteLength !== undefined) {
+      start = item.byteOffset;
+      end = item.byteOffset + item.byteLength;
+    }
+  }
+  if (!Number.isInteger(start) || !Number.isInteger(end) || start < 0 || end < start) {
+    throw new RangeError(`mergeDirtyRanges: invalid range [${start}, ${end})`);
+  }
+  return [start, end];
+}
+
 export function mergeDirtyRanges(ranges) {
   if (ranges == null) return [];
   if (typeof ranges[Symbol.iterator] !== 'function') throw new TypeError('mergeDirtyRanges: expected an iterable of ranges');
-  const input = Array.from(ranges);
+  const input = Array.isArray(ranges) ? ranges : Array.from(ranges);
   let asTuples = false;
-  for (const item of input) {
-    if (item != null) {
-      asTuples = Array.isArray(item);
+  for (let i = 0; i < input.length; i += 1) {
+    if (input[i] != null) {
+      asTuples = Array.isArray(input[i]);
       break;
     }
   }
 
   const intervals = [];
-  for (const item of input) {
-    if (item == null) throw new TypeError('mergeDirtyRanges: range entry must not be null/undefined');
-    let start;
-    let end;
-    if (Array.isArray(item)) {
-      start = item[0];
-      end = item[1];
-    } else {
-      start = item.start !== undefined ? item.start : (item.startByte !== undefined ? item.startByte : item.from);
-      end = item.end !== undefined ? item.end : (item.endByte !== undefined ? item.endByte : item.to);
-      if (start === undefined && item.byteOffset !== undefined && item.byteLength !== undefined) {
-        start = item.byteOffset;
-        end = item.byteOffset + item.byteLength;
+  let sorted = true;
+  for (let i = 0; i < input.length; i += 1) {
+    const interval = normalizeDirtyRange(input[i]);
+    if (interval[1] > interval[0]) {
+      if (sorted && intervals.length > 0) {
+        const prev = intervals[intervals.length - 1];
+        if (prev[0] > interval[0] || (prev[0] === interval[0] && prev[1] > interval[1])) sorted = false;
+      }
+      intervals.push(interval);
+    }
+  }
+
+  if (!sorted && intervals.length > 1) {
+    intervals.sort((a, b) => (a[0] - b[0]) || (a[1] - b[1]));
+  }
+  let outCount = 0;
+  for (let i = 0; i < intervals.length; i += 1) {
+    const interval = intervals[i];
+    if (outCount > 0) {
+      const last = intervals[outCount - 1];
+      if (interval[0] <= last[1]) {
+        if (interval[1] > last[1]) last[1] = interval[1];
+        continue;
       }
     }
-    if (!Number.isInteger(start) || !Number.isInteger(end) || start < 0 || end < start) {
-      throw new RangeError(`mergeDirtyRanges: invalid range [${start}, ${end})`);
-    }
-    if (end > start) intervals.push([start, end]);
+    intervals[outCount] = interval;
+    outCount += 1;
   }
+  intervals.length = outCount;
 
-  intervals.sort((a, b) => (a[0] - b[0]) || (a[1] - b[1]));
-  const merged = [];
-  for (const interval of intervals) {
-    const last = merged[merged.length - 1];
-    if (last && interval[0] <= last[1]) {
-      if (interval[1] > last[1]) last[1] = interval[1];
-    } else {
-      merged.push([interval[0], interval[1]]);
-    }
-  }
-
-  if (asTuples) return merged.map(([start, end]) => [start, end]);
-  return merged.map(([start, end]) => ({ start, end }));
+  if (asTuples) return intervals;
+  return intervals.map(([start, end]) => ({ start, end }));
 }
 
 export function cloneInstanceBlock(srcF32, srcU32) {
