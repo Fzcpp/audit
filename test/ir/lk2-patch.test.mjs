@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { ByteReader, ByteWriter, encodeUtf8, readVarint, readVarint5 } from '../../src/ir/bytes.mjs';
 import {
@@ -27,8 +28,11 @@ import {
   validateTypedStyleRecord,
 } from '../../src/ir/lk2-patch.mjs';
 import {
-  WORKTREE_ROOT,
+  AUDIT_DIR,
   buildLk2InsertTemplate,
+  hasGamesMarker,
+  hasTyporaMarker,
+  isFile,
   mainRepoRoot,
   resolveGamesRoot,
   resolveTyporaRoot,
@@ -51,8 +55,14 @@ function extractBetween(text, startToken, endToken) {
   return text.slice(start, end);
 }
 
-test('LK2 constants and offsets match read-only typora-wt-audit c8b2f04 protocol sources', () => {
-  const typoraRoot = resolveTyporaRoot();
+test('LK2 constants and offsets match read-only typora-wt-audit c8b2f04 protocol sources', (t) => {
+  let typoraRoot;
+  try {
+    typoraRoot = resolveTyporaRoot();
+  } catch {
+    t.skip('external sibling typora-wt-audit/games not present in this checkout');
+    return;
+  }
   const v2rs = readFileSync(path.join(typoraRoot, 'layout-kernel', 'src', 'v2.rs'), 'utf8');
 
   assert.ok(v2rs.includes('const MAGIC_IN: &[u8; 4] = b"LK2\\0";'));
@@ -127,34 +137,108 @@ test('LK2 constants and offsets match read-only typora-wt-audit c8b2f04 protocol
   assert.equal(STYLE_FIELD_KEYS.indexOf('writingMode'), -1, 'writingMode is an extra (non-known) field in schema rev 2');
 });
 
-test('external read-only path resolution works from worktree and respects CLI/env/marker priorities', () => {
-  const mainRoot = mainRepoRoot();
-  assert.equal(mainRoot, path.resolve(WORKTREE_ROOT, '..', '..', '..'));
+test('external read-only path resolution works from worktree and respects CLI/env/marker priorities', (t) => {
+  assert.ok(path.isAbsolute(mainRepoRoot()));
 
-  const typoraRoot = resolveTyporaRoot({ env: {} });
-  assert.equal(typoraRoot, path.resolve(mainRoot, 'typora-wt-audit'));
-  assert.ok(readFileSync(path.join(typoraRoot, 'layout-kernel', 'src', 'v2.rs'), 'utf8').includes('fn parse_header'));
+  const emptyDir = mkdtempSync(path.join(os.tmpdir(), 'audit-ir-empty-'));
+  const fixtureRoot = mkdtempSync(path.join(os.tmpdir(), 'audit-ir-fixtures-'));
+  try {
+    // 负例：真临时空目录缺 marker 必须报错（绝不写仓库目录）
+    assert.throws(() => resolveTyporaRoot({ env: { AUDIT_TYPORA_ROOT: emptyDir } }), /marker/i);
+    assert.throws(() => resolveTyporaRoot({ cliPath: emptyDir, env: {} }), /marker/i);
+    assert.throws(() => resolveGamesRoot({ env: { AUDIT_GAMES_ROOT: emptyDir }, gameId: 'sheep-sheep' }), /marker|lowpoly\.json/i);
+    assert.throws(() => resolveGamesRoot({ env: {}, cliPath: emptyDir, gameId: 'sheep-sheep' }), /marker|lowpoly\.json/i);
 
-  const gamesRoot = resolveGamesRoot({ env: {}, gameId: 'sheep-sheep' });
-  assert.equal(gamesRoot, path.resolve(mainRoot, 'games'));
-  // worktree 内 games/sheep-sheep 是空 submodule 目录（无 lowpoly.json），不能被误判为存在
-  assert.equal(hasMarkerFile(path.join(WORKTREE_ROOT, 'games', 'sheep-sheep', 'lowpoly.json')), false);
-  assert.ok(readFileSync(path.join(gamesRoot, 'sheep-sheep', 'lowpoly.json'), 'utf8').length > 0);
+    // CLI 显式参数 > 环境变量（临时 fixture marker 验证，不依赖外部目录）
+    const fixtureTyporaCli = path.join(fixtureRoot, 'typora-cli');
+    const fixtureTyporaEnv = path.join(fixtureRoot, 'typora-env');
+    for (const root of [fixtureTyporaCli, fixtureTyporaEnv]) {
+      mkdirSync(path.join(root, 'layout-kernel', 'src'), { recursive: true });
+      writeFileSync(path.join(root, 'layout-kernel', 'src', 'v2.rs'), '// marker fixture\n');
+    }
+    assert.equal(
+      resolveTyporaRoot({ cliPath: fixtureTyporaCli, env: { AUDIT_TYPORA_ROOT: fixtureTyporaEnv } }),
+      path.resolve(fixtureTyporaCli),
+    );
+    assert.equal(resolveTyporaRoot({ env: { AUDIT_TYPORA_ROOT: fixtureTyporaEnv } }), path.resolve(fixtureTyporaEnv));
 
-  // CLI 显式参数 > 环境变量 > 默认回退
-  assert.equal(resolveTyporaRoot({ cliPath: typoraRoot, env: { AUDIT_TYPORA_ROOT: path.join(mainRoot, 'typo-not-used') } }), typoraRoot);
-  assert.equal(resolveTyporaRoot({ env: { AUDIT_TYPORA_ROOT: typoraRoot } }), typoraRoot);
-  assert.throws(() => resolveTyporaRoot({ env: { AUDIT_TYPORA_ROOT: path.join(mainRoot, 'nonexistent-typo') } }), /marker/i);
-  assert.throws(() => resolveTyporaRoot({ cliPath: path.join(mainRoot, 'nonexistent-typo') }), /marker/i);
-  assert.throws(() => resolveGamesRoot({ env: {}, cliPath: path.join(WORKTREE_ROOT, 'games'), gameId: 'sheep-sheep' }), /marker|lowpoly\.json/i);
+    const fixtureGamesCli = path.join(fixtureRoot, 'games-cli');
+    const fixtureGamesEnv = path.join(fixtureRoot, 'games-env');
+    for (const root of [fixtureGamesCli, fixtureGamesEnv]) {
+      mkdirSync(path.join(root, 'sheep-sheep'), { recursive: true });
+      writeFileSync(path.join(root, 'sheep-sheep', 'lowpoly.json'), '{"id":"sheep-sheep"}\n');
+    }
+    assert.equal(
+      resolveGamesRoot({ cliPath: fixtureGamesCli, env: { AUDIT_GAMES_ROOT: fixtureGamesEnv }, gameId: 'sheep-sheep' }),
+      path.resolve(fixtureGamesCli),
+    );
+    assert.equal(
+      resolveGamesRoot({ env: { AUDIT_GAMES_ROOT: fixtureGamesEnv }, gameId: 'sheep-sheep' }),
+      path.resolve(fixtureGamesEnv),
+    );
+
+    // 外部集成断言：实测默认解析（兄弟目录优先，缺失时回退 mainRepoRoot 旁侧）
+    let typoraRoot = null;
+    let gamesRoot = null;
+    try {
+      typoraRoot = resolveTyporaRoot({ env: {} });
+      gamesRoot = resolveGamesRoot({ env: {}, gameId: 'sheep-sheep' });
+    } catch {
+      typoraRoot = null;
+      gamesRoot = null;
+    }
+
+    if (!typoraRoot || !gamesRoot) {
+      t.skip('external sibling typora-wt-audit/games not present in this checkout');
+      return;
+    }
+
+    const mainRoot = mainRepoRoot();
+    const siblingTypora = path.resolve(AUDIT_DIR, '..', 'typora-wt-audit');
+    const siblingGames = path.resolve(AUDIT_DIR, '..', 'games');
+    const fallbackTypora = path.resolve(mainRoot, 'typora-wt-audit');
+    const fallbackGames = path.resolve(mainRoot, 'games');
+
+    const typoraMarker = path.join(typoraRoot, 'layout-kernel', 'src', 'v2.rs');
+    assertPathInside(typoraRoot, typoraMarker);
+    assert.ok(hasTyporaMarker(typoraRoot), `typo marker must exist under ${typoraRoot}`);
+    assert.ok(isFile(typoraMarker));
+    assert.ok(readFileSync(typoraMarker, 'utf8').includes('fn parse_header'));
+    assert.ok(isSameOrInside(typoraRoot, siblingTypora) || isSameOrInside(typoraRoot, fallbackTypora));
+
+    const gamesMarker = path.join(gamesRoot, 'sheep-sheep', 'lowpoly.json');
+    assertPathInside(gamesRoot, gamesMarker);
+    assert.ok(hasGamesMarker(gamesRoot, 'sheep-sheep'), `games marker must exist under ${gamesRoot}`);
+    assert.ok(isFile(gamesMarker));
+    assert.ok(readFileSync(gamesMarker, 'utf8').length > 0);
+    assert.ok(isSameOrInside(gamesRoot, siblingGames) || isSameOrInside(gamesRoot, fallbackGames));
+
+    // 兄弟目录存在时优先等于旁侧兄弟路径
+    if (hasTyporaMarker(siblingTypora)) {
+      assert.equal(typoraRoot, path.resolve(AUDIT_DIR, '..', 'typora-wt-audit'));
+    }
+    if (hasGamesMarker(siblingGames, 'sheep-sheep')) {
+      assert.equal(gamesRoot, path.resolve(AUDIT_DIR, '..', 'games'));
+    }
+
+    // 外部根存在时同样核对 CLI/env 指向有效外部根的优先级
+    assert.equal(resolveTyporaRoot({ cliPath: typoraRoot, env: { AUDIT_TYPORA_ROOT: emptyDir } }), typoraRoot);
+    assert.equal(resolveTyporaRoot({ env: { AUDIT_TYPORA_ROOT: typoraRoot } }), typoraRoot);
+    assert.equal(resolveGamesRoot({ cliPath: gamesRoot, env: { AUDIT_GAMES_ROOT: emptyDir }, gameId: 'sheep-sheep' }), gamesRoot);
+    assert.equal(resolveGamesRoot({ env: { AUDIT_GAMES_ROOT: gamesRoot }, gameId: 'sheep-sheep' }), gamesRoot);
+  } finally {
+    rmSync(emptyDir, { recursive: true, force: true });
+    rmSync(fixtureRoot, { recursive: true, force: true });
+  }
 });
 
-function hasMarkerFile(p) {
-  try {
-    return readFileSync(p, 'utf8').length >= 0;
-  } catch {
-    return false;
-  }
+function isSameOrInside(child, parent) {
+  const relative = path.relative(parent, child);
+  return relative === '' || (relative !== '..' && !relative.startsWith(`..${path.sep}`) && !path.isAbsolute(relative));
+}
+
+function assertPathInside(parent, child) {
+  assert.ok(isSameOrInside(child, parent) && path.resolve(child) !== path.resolve(parent), `expected ${child} inside ${parent}`);
 }
 
 test('patchFrameAndViewport overwrites exact fixed offsets and validateLk2Header reads real header fields', () => {

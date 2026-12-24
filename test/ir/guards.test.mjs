@@ -8,9 +8,16 @@ import { resolveTyporaRoot } from './helpers.mjs';
 const SRC_IR_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..', 'src', 'ir');
 const AUDIT_DIR = path.resolve(SRC_IR_DIR, '..', '..');
 
-test('audit/LICENSE is a byte-identical copy of PolyForm Noncommercial 1.0.0 LICENSE', () => {
+test('audit/LICENSE is a byte-identical copy of PolyForm Noncommercial 1.0.0 LICENSE', (t) => {
+  let typoraRoot;
+  try {
+    typoraRoot = resolveTyporaRoot();
+  } catch {
+    t.skip('external sibling typora-wt-audit/games not present in this checkout');
+    return;
+  }
   const auditLicense = readFileSync(path.join(AUDIT_DIR, 'LICENSE'));
-  const sourceLicense = readFileSync(path.join(resolveTyporaRoot(), 'LICENSE'));
+  const sourceLicense = readFileSync(path.join(typoraRoot, 'LICENSE'));
   assert.equal(auditLicense.byteLength, sourceLicense.byteLength);
   assert.deepEqual(auditLicense, sourceLicense);
   assert.equal(auditLicense.toString('utf8').startsWith('# PolyForm Noncommercial License 1.0.0\r\n'), true, 'CRLF bytes preserved verbatim');

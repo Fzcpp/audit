@@ -33,12 +33,15 @@ function readCliOption(flagName, argv = process.argv) {
 }
 
 export function mainRepoRoot() {
-  const commonDir = execFileSync(
-    'git',
-    ['rev-parse', '--path-format=absolute', '--git-common-dir'],
-    { cwd: WORKTREE_ROOT, encoding: 'utf8' },
-  ).trim();
-  return path.resolve(path.dirname(commonDir));
+  try {
+    const commonDir = execFileSync(
+      'git',
+      ['rev-parse', '--path-format=absolute', '--git-common-dir'],
+      { cwd: path.dirname(AUDIT_DIR), encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] },
+    ).trim();
+    if (commonDir) return path.resolve(path.dirname(commonDir));
+  } catch {}
+  return path.dirname(AUDIT_DIR);
 }
 
 export function hasTyporaMarker(root) {
