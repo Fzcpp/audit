@@ -1,0 +1,89 @@
+{
+  "schemaVersion": "aot-template-bundle-1",
+  "sourceReportPath": "reports/m0a/m0a-results.json",
+  "sourceReportSha256": "4c6826c74be1dad802fbb103591b97f563da55b96b9730d529f4e88326c040ab",
+  "bundleDataFile": "bundle-data.mjs",
+  "bundleSha256": "750614dcf3a63eefd782487f2948326fa7d05c4814f46c7173ce94927caafee1",
+  "bundleSha256Algorithm": "sha256 of UTF-8 bytes of bundle-data.mjs (LF)",
+  "skeletonSourceMode": "tools/m0 scanProject rawSkeletonText (committed snapshot in m0a-template-skeletons.json)",
+  "totalTemplates": 45,
+  "attemptedTemplates": 45,
+  "parsedCount": 45,
+  "successCount": 45,
+  "skippedCount": 0,
+  "skippedNonLiteralCount": 1,
+  "games": {
+    "clash-royale": {
+      "candidateTemplates": 11,
+      "topTemplatesAvailable": 11,
+      "compiledTemplates": 11,
+      "successCount": 11,
+      "skippedTemplates": 0,
+      "skippedTemplateIds": [],
+      "nonLiteralInnerHtmlSites": 0
+    },
+    "boxhead": {
+      "candidateTemplates": 24,
+      "topTemplatesAvailable": 24,
+      "compiledTemplates": 24,
+      "successCount": 24,
+      "skippedTemplates": 0,
+      "skippedTemplateIds": [],
+      "nonLiteralInnerHtmlSites": 1
+    },
+    "brick-breaker": {
+      "candidateTemplates": 8,
+      "topTemplatesAvailable": 8,
+      "compiledTemplates": 8,
+      "successCount": 8,
+      "skippedTemplates": 0,
+      "skippedTemplateIds": [],
+      "nonLiteralInnerHtmlSites": 0
+    },
+    "sheep-sheep": {
+      "candidateTemplates": 2,
+      "topTemplatesAvailable": 2,
+      "compiledTemplates": 2,
+      "successCount": 2,
+      "skippedTemplates": 0,
+      "skippedTemplateIds": [],
+      "nonLiteralInnerHtmlSites": 0
+    }
+  },
+  "perGame": {
+    "clash-royale": {
+      "total": 11,
+      "success": 11,
+      "skipped": 0
+    },
+    "boxhead": {
+      "total": 24,
+      "success": 24,
+      "skipped": 0
+    },
+    "brick-breaker": {
+      "total": 8,
+      "success": 8,
+      "skipped": 0
+    },
+    "sheep-sheep": {
+      "total": 2,
+      "success": 2,
+      "skipped": 0
+    }
+  },
+  "skippedTemplates": [],
+  "nonLiteralInnerHtmlSites": [
+    {
+      "gameId": "boxhead",
+      "file": "ui/core.js",
+      "line": 17,
+      "column": 25,
+      "targetExpr": "e.innerHTML",
+      "operator": "=",
+      "rhsText": "html",
+      "status": "non-literal",
+      "reason": "non-literal innerHTML assignment without static literal skeleton"
+    }
+  ]
+}

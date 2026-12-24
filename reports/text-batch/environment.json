@@ -1,0 +1,72 @@
+{
+  "label": "腾讯云 Linux Chromium 140 非独占参考窗实测，非 M1 正式达标窗",
+  "runner": {
+    "nodeVersion": "v22.14.0",
+    "platform": "Linux 6.8.0-138-generic x64",
+    "cpuModel": "Intel(R) Xeon(R) Platinum 8255C CPU @ 2.50GHz",
+    "cpuCount": 4,
+    "totalMemMiB": 7685,
+    "playwrightVersion": "1.55.0",
+    "chromiumVersion": "140.0.7339.16",
+    "browserLockWrapper": "/usr/local/bin/audit-with-browser-lock",
+    "nonExclusiveReferenceWindow": true
+  },
+  "dpr1Env": {
+    "userAgent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) HeadlessChrome/140.0.7339.16 Safari/537.36",
+    "devicePixelRatio": 1,
+    "canvasWidth": 960,
+    "canvasHeight": 640,
+    "webglVendor": "Google Inc. (Google)",
+    "webglRenderer": "ANGLE (Google, Vulkan 1.3.0 (SwiftShader Device (Subzero) (0x0000C0DE)), SwiftShader driver)",
+    "maxVertexAttribs": 16,
+    "maxTextureSize": 8192,
+    "prebakeStats": {
+      "cellSize": 64,
+      "padding": 2,
+      "pageSize": 2048,
+      "cols": 32,
+      "perPageCapacity": 1024,
+      "pageCount": 1,
+      "cachedGlyphs": 254,
+      "version": 254,
+      "stats": {
+        "measureTextCalls": 264,
+        "fillTextCalls": 254,
+        "prebakeMeasureTextCalls": 144,
+        "prebakeFillTextCalls": 135,
+        "ensureGlyphsCalls": 42,
+        "cacheHits": 249,
+        "cacheMisses": 254,
+        "pagesCreated": 1,
+        "overflowGlyphs": 0,
+        "maxPagesExceeded": 0,
+        "prebakedChars": 135,
+        "ctxWrapCount": 1,
+        "prebakedLastKey": "-\u000036\u0000700"
+      },
+      "pages": [
+        {
+          "index": 0,
+          "cellCount": 254,
+          "rasterCells": 254,
+          "version": 255,
+          "uploadedVersion": 255
+        }
+      ]
+    },
+    "glyphSample": {
+      "u0": 0.814453125,
+      "v0": 0.0634765625,
+      "u1": 0.82373046875,
+      "v1": 0.076171875,
+      "w": 19,
+      "h": 26,
+      "advance": 18.880035400390625,
+      "bearingX": 0,
+      "bearingY": 25,
+      "atlasPage": 0
+    }
+  },
+  "pageErrors": [],
+  "consoleErrors": []
+}

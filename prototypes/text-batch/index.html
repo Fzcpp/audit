@@ -1,0 +1,83 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>M58 文字图集与实例批渲染原型</title>
+  <style>
+    html, body {
+      margin: 0;
+      padding: 0;
+      background: #0e111c;
+      color: #e8ecf8;
+      font-family: "Noto Sans CJK SC", "Noto Sans", "DejaVu Sans", sans-serif;
+    }
+    #stage {
+      position: relative;
+      width: 960px;
+      height: 640px;
+      overflow: hidden;
+    }
+    #ir-canvas, #dom-layer {
+      position: absolute;
+      left: 0;
+      top: 0;
+      width: 960px;
+      height: 640px;
+    }
+    #ir-canvas { z-index: 1; display: block; }
+    #dom-layer { z-index: 2; pointer-events: none; }
+    .dom-text {
+      position: absolute;
+      margin: 0;
+      padding: 0;
+      white-space: nowrap;
+      box-sizing: border-box;
+      line-height: normal;
+      letter-spacing: 0;
+    }
+    .dom-card {
+      position: absolute;
+      box-sizing: border-box;
+      border: 2px solid #3b4b7a;
+      border-radius: 12px;
+      background: #1b2440;
+      pointer-events: none;
+    }
+    #toolbar {
+      position: relative;
+      z-index: 3;
+      width: 960px;
+      box-sizing: border-box;
+      padding: 10px 16px;
+      background: #151b2e;
+      font-size: 13px;
+      display: flex;
+      gap: 8px;
+      align-items: center;
+    }
+    #toolbar button {
+      background: #26345c;
+      color: #e8ecf8;
+      border: 1px solid #4a5f99;
+      border-radius: 6px;
+      padding: 5px 10px;
+      cursor: pointer;
+    }
+    #status { margin-left: auto; color: #8fe3b0; }
+  </style>
+</head>
+<body>
+  <div id="toolbar">
+    <button id="btn-l1" type="button">L1 更新一次</button>
+    <button id="btn-multipage" type="button">演示多图集页</button>
+    <button id="btn-reset" type="button">恢复面板</button>
+    <span id="status">初始化中</span>
+  </div>
+  <div id="stage">
+    <canvas id="ir-canvas"></canvas>
+    <div id="dom-layer"></div>
+  </div>
+  <script type="module" src="./app.mjs"></script>
+</body>
+</html>

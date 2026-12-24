@@ -1,0 +1,760 @@
+{
+  "schemaVersion": "aot-m0a-skeleton-snapshot-1",
+  "games": {
+    "clash-royale": {
+      "src/main.ts:363:10": {
+        "rawSkeletonText": "\n    <div class=\"detail-hero\" style=\"--detail-rarity:__M0_EXPR_0__\">\n      <div class=\"detail-art\"><img src=\"__M0_EXPR_1__\" alt=\"\" draggable=\"false\"></div>\n      <div class=\"detail-meta\">\n        <span class=\"detail-rarity\">__M0_EXPR_2__ · __M0_EXPR_3__</span>\n        <div class=\"detail-name\"><h3>__M0_EXPR_4__</h3><i>◈ __M0_EXPR_5__</i></div>\n        <span class=\"detail-kind\">__M0_EXPR_6__</span>\n      </div>\n    </div>\n    <p class=\"detail-desc\">__M0_EXPR_7__</p>\n    <div class=\"detail-stats\">\n      __M0_EXPR_8__\n    </div>\n  ",
+        "fragmentKind": "template",
+        "file": "src/main.ts",
+        "line": 363,
+        "column": 10,
+        "exprs": [
+          {
+            "index": 0,
+            "expr": "rarityColor",
+            "context": "attr-style"
+          },
+          {
+            "index": 1,
+            "expr": "card.icon",
+            "context": "attr-src"
+          },
+          {
+            "index": 2,
+            "expr": "RARITY_LABEL[card.rarity]",
+            "context": "text"
+          },
+          {
+            "index": 3,
+            "expr": "kindLabel(card.kind)",
+            "context": "text"
+          },
+          {
+            "index": 4,
+            "expr": "card.name",
+            "context": "text"
+          },
+          {
+            "index": 5,
+            "expr": "card.cost",
+            "context": "text"
+          },
+          {
+            "index": 6,
+            "expr": "deck.includes(card.id) ? '已加入当前卡组' : '未加入当前卡组'",
+            "context": "text"
+          },
+          {
+            "index": 7,
+            "expr": "card.desc",
+            "context": "text"
+          },
+          {
+            "index": 8,
+            "expr": "stats.map(([label, value]) => `<div class=\"detail-stat\"><span>${label}</span><b>${value}</b></div>`).join('')",
+            "context": "fragment"
+          }
+        ]
+      },
+      "src/main.ts:212:22": {
+        "rawSkeletonText": "<img src=\"__M0_EXPR_0__\" alt=\"\" draggable=\"false\"><i>__M0_EXPR_1__</i>",
+        "fragmentKind": "template",
+        "file": "src/main.ts",
+        "line": 212,
+        "column": 22,
+        "exprs": [
+          {
+            "index": 0,
+            "expr": "card.icon",
+            "context": "attr-src"
+          },
+          {
+            "index": 1,
+            "expr": "card.cost",
+            "context": "text"
+          }
+        ]
+      },
+      "src/main.ts:650:21": {
+        "rawSkeletonText": "<div class=\"result-stat\"><span>__M0_EXPR_0__</span><b>__M0_EXPR_1__</b></div>",
+        "fragmentKind": "template",
+        "file": "src/main.ts",
+        "line": 650,
+        "column": 21,
+        "exprs": [
+          {
+            "index": 0,
+            "expr": "k",
+            "context": "text"
+          },
+          {
+            "index": 1,
+            "expr": "v",
+            "context": "text"
+          }
+        ]
+      },
+      "src/main.ts:303:21": {
+        "rawSkeletonText": "<b>__M0_EXPR_0__</b><small>__M0_EXPR_1__</small>",
+        "fragmentKind": "template",
+        "file": "src/main.ts",
+        "line": 303,
+        "column": 21,
+        "exprs": [
+          {
+            "index": 0,
+            "expr": "preset.name",
+            "context": "text"
+          },
+          {
+            "index": 1,
+            "expr": "preset.note",
+            "context": "text"
+          }
+        ]
+      },
+      "src/main.ts:374:39": {
+        "rawSkeletonText": "<div class=\"detail-stat\"><span>__M0_EXPR_0__</span><b>__M0_EXPR_1__</b></div>",
+        "fragmentKind": "template",
+        "file": "src/main.ts",
+        "line": 374,
+        "column": 39,
+        "exprs": [
+          {
+            "index": 0,
+            "expr": "label",
+            "context": "text"
+          },
+          {
+            "index": 1,
+            "expr": "value",
+            "context": "text"
+          }
+        ]
+      },
+      "src/main.ts:618:19": {
+        "rawSkeletonText": "<svg viewBox=\"0 0 24 24\" aria-hidden=\"true\"><path d=\"M3 18.6 4.3 7.6l4.5 3.7L12 4.3l3.2 7 4.5-3.7L21 18.6H3Z\"/><path d=\"M5.2 20.2h13.6v1.5H5.2z\"/></svg>",
+        "fragmentKind": "string",
+        "file": "src/main.ts",
+        "line": 618,
+        "column": 19,
+        "exprs": []
+      },
+      "src/main.ts:441:19": {
+        "rawSkeletonText": "\n    <span class=\"cost\">__M0_EXPR_0__</span>\n    __M0_EXPR_1__\n    <span class=\"art\"><img src=\"__M0_EXPR_2__\" alt=\"\" draggable=\"false\"></span>\n    <span class=\"lvl\">1</span>\n    <span class=\"name\">__M0_EXPR_3__</span>\n    __M0_EXPR_4__\n  ",
+        "fragmentKind": "template",
+        "file": "src/main.ts",
+        "line": 441,
+        "column": 19,
+        "exprs": [
+          {
+            "index": 0,
+            "expr": "card.cost",
+            "context": "text"
+          },
+          {
+            "index": 1,
+            "expr": "opts.hand ? '' : `<span class=\"rarity\">${RARITY_LABEL[card.rarity]}</span>`",
+            "context": "fragment"
+          },
+          {
+            "index": 2,
+            "expr": "card.icon",
+            "context": "attr-src"
+          },
+          {
+            "index": 3,
+            "expr": "card.name",
+            "context": "text"
+          },
+          {
+            "index": 4,
+            "expr": "opts.hand ? `<span class=\"key\">${(opts.index ?? 0) + 1}</span>` : ''",
+            "context": "fragment"
+          }
+        ]
+      },
+      "src/main.ts:624:39": {
+        "rawSkeletonText": "<span class=\"crown__M0_EXPR_0__\">__M0_EXPR_1__</span>",
+        "fragmentKind": "template",
+        "file": "src/main.ts",
+        "line": 624,
+        "column": 39,
+        "exprs": [
+          {
+            "index": 0,
+            "expr": "i < count ? ' filled' : ''",
+            "context": "attr-class"
+          },
+          {
+            "index": 1,
+            "expr": "CROWN_SVG",
+            "context": "fragment"
+          }
+        ]
+      },
+      "src/main.ts:641:49": {
+        "rawSkeletonText": "<span class=\"crown__M0_EXPR_0__\">__M0_EXPR_1__</span>",
+        "fragmentKind": "template",
+        "file": "src/main.ts",
+        "line": 641,
+        "column": 49,
+        "exprs": [
+          {
+            "index": 0,
+            "expr": "i < result.crowns[0] ? ' filled' : ''",
+            "context": "attr-class"
+          },
+          {
+            "index": 1,
+            "expr": "CROWN_SVG",
+            "context": "fragment"
+          }
+        ]
+      },
+      "src/main.ts:443:24": {
+        "rawSkeletonText": "<span class=\"rarity\">__M0_EXPR_0__</span>",
+        "fragmentKind": "template",
+        "file": "src/main.ts",
+        "line": 443,
+        "column": 24,
+        "exprs": [
+          {
+            "index": 0,
+            "expr": "RARITY_LABEL[card.rarity]",
+            "context": "text"
+          }
+        ]
+      },
+      "src/main.ts:447:19": {
+        "rawSkeletonText": "<span class=\"key\">__M0_EXPR_0__</span>",
+        "fragmentKind": "template",
+        "file": "src/main.ts",
+        "line": 447,
+        "column": 19,
+        "exprs": [
+          {
+            "index": 0,
+            "expr": "(opts.index ?? 0) + 1",
+            "context": "text"
+          }
+        ]
+      }
+    },
+    "boxhead": {
+      "ui/menu.js:94:9": {
+        "rawSkeletonText": "<span class=\"no\">__M0_EXPR_0__</span><span class=\"nm\">__M0_EXPR_1__</span>",
+        "fragmentKind": "concat",
+        "file": "ui/menu.js",
+        "line": 94,
+        "column": 9,
+        "exprs": [
+          {
+            "index": 0,
+            "expr": "BH.pad2(l[0])",
+            "context": "text"
+          },
+          {
+            "index": 1,
+            "expr": "l[1]",
+            "context": "text"
+          }
+        ]
+      },
+      "ui/hud.js:347:14": {
+        "rawSkeletonText": "<span><kbd>W</kbd><kbd>A</kbd><kbd>S</kbd><kbd>D</kbd> / 方向键 移动</span><span>鼠标 瞄准</span><span><kbd>左键</kbd> / <kbd>/</kbd> 射击</span><span><kbd>滚轮</kbd> / <kbd>,</kbd><kbd>.</kbd> 切枪</span><span><kbd>1</kbd>-<kbd>0</kbd> 选枪</span><span>手雷：按住蓄力，松手投掷</span><span><kbd>P</kbd> 暂停</span>",
+        "fragmentKind": "concat",
+        "file": "ui/hud.js",
+        "line": 347,
+        "column": 14,
+        "exprs": []
+      },
+      "ui/hud.js:355:12": {
+        "rawSkeletonText": "<span><b class=\"t1\">P1</b> 方向键 移动 · 鼠标 瞄准 · 左键 射击 · <kbd>,</kbd><kbd>.</kbd> 切枪</span><span><b class=\"t2\">P2</b> <kbd>W</kbd><kbd>A</kbd><kbd>S</kbd><kbd>D</kbd> 移动 · <kbd>空格</kbd> 射击 · <kbd>Q</kbd><kbd>E</kbd> 切枪</span><span>手雷：按住蓄力，松手投掷</span><span><kbd>P</kbd> 暂停</span>",
+        "fragmentKind": "concat",
+        "file": "ui/hud.js",
+        "line": 355,
+        "column": 12,
+        "exprs": []
+      },
+      "ui/menu.js:73:9": {
+        "rawSkeletonText": "<span class=\"tag\">__M0_EXPR_0__</span><img alt=\"\" data-portrait=\"__M0_EXPR_1__\"><span class=\"nm\">__M0_EXPR_2__</span>",
+        "fragmentKind": "concat",
+        "file": "ui/menu.js",
+        "line": 73,
+        "column": 9,
+        "exprs": [
+          {
+            "index": 0,
+            "expr": "(key === 'p1' ? 'P1' : 'P2')",
+            "context": "text"
+          },
+          {
+            "index": 1,
+            "expr": "c.id",
+            "context": "attr-other"
+          },
+          {
+            "index": 2,
+            "expr": "c.name",
+            "context": "text"
+          }
+        ]
+      },
+      "ui/core.js:122:14": {
+        "rawSkeletonText": "<path d=\"__M0_EXPR_0__\" transform=\"translate(__M0_EXPR_1__ __M0_EXPR_2__)\" fill=\"__M0_EXPR_3__\"/>",
+        "fragmentKind": "concat",
+        "file": "ui/core.js",
+        "line": 122,
+        "column": 14,
+        "exprs": [
+          {
+            "index": 0,
+            "expr": "d",
+            "context": "attr-other"
+          },
+          {
+            "index": 1,
+            "expr": "(i * 0.23)",
+            "context": "attr-other"
+          },
+          {
+            "index": 2,
+            "expr": "(i * 0.23)",
+            "context": "attr-other"
+          },
+          {
+            "index": 3,
+            "expr": "(i > 4 ? '#7a1511' : '#c22b22')",
+            "context": "attr-other"
+          }
+        ]
+      },
+      "ui/core.js:124:12": {
+        "rawSkeletonText": "<svg viewBox=\"-0.5 -0.5 34.2 18.7\" role=\"img\" aria-label=\"BOXHEAD\">__M0_EXPR_0__<path d=\"__M0_EXPR_1__\" fill=\"#f4f0e6\"/></svg>",
+        "fragmentKind": "concat",
+        "file": "ui/core.js",
+        "line": 124,
+        "column": 12,
+        "exprs": [
+          {
+            "index": 0,
+            "expr": "out",
+            "context": "fragment"
+          },
+          {
+            "index": 1,
+            "expr": "d",
+            "context": "attr-other"
+          }
+        ]
+      },
+      "ui/hud.js:98:40": {
+        "rawSkeletonText": "<span class=\"k\">__M0_EXPR_0__</span><span class=\"n\">__M0_EXPR_1__</span><span class=\"a\"></span>",
+        "fragmentKind": "concat",
+        "file": "ui/hud.js",
+        "line": 98,
+        "column": 40,
+        "exprs": [
+          {
+            "index": 0,
+            "expr": "(w.key == null ? '' : w.key)",
+            "context": "text"
+          },
+          {
+            "index": 1,
+            "expr": "w.short",
+            "context": "text"
+          }
+        ]
+      },
+      "ui/core.js:75:11": {
+        "rawSkeletonText": "<circle cx=\"12\" cy=\"12\" r=\"3\"/><path d=\"M12 2v3M12 19v3M2 12h3M19 12h3M4.9 4.9l2.1 2.1M17 17l2.1 2.1M4.9 19.1 7 17M17 7l2.1-2.1\"/>",
+        "fragmentKind": "string",
+        "file": "ui/core.js",
+        "line": 75,
+        "column": 11,
+        "exprs": []
+      },
+      "ui/core.js:77:11": {
+        "rawSkeletonText": "<rect x=\"2\" y=\"6\" width=\"20\" height=\"12\" rx=\"2\"/><path d=\"M6 10h.01M10 10h.01M14 10h.01M18 10h.01M7 14h10\"/>",
+        "fragmentKind": "string",
+        "file": "ui/core.js",
+        "line": 77,
+        "column": 11,
+        "exprs": []
+      },
+      "ui/core.js:81:11": {
+        "rawSkeletonText": "<rect x=\"5\" y=\"11\" width=\"14\" height=\"9\" rx=\"1\"/><path d=\"M8 11V8a4 4 0 0 1 8 0v3\"/>",
+        "fragmentKind": "string",
+        "file": "ui/core.js",
+        "line": 81,
+        "column": 11,
+        "exprs": []
+      },
+      "ui/menu.js:174:33": {
+        "rawSkeletonText": "起始等级 <b>__M0_EXPR_0__</b> · 起始倍率 <b>x__M0_EXPR_1__</b>",
+        "fragmentKind": "concat",
+        "file": "ui/menu.js",
+        "line": 174,
+        "column": 33,
+        "exprs": [
+          {
+            "index": 0,
+            "expr": "start[0]",
+            "context": "text"
+          },
+          {
+            "index": 1,
+            "expr": "start[1]",
+            "context": "text"
+          }
+        ]
+      },
+      "ui/core.js:73:11": {
+        "rawSkeletonText": "<path d=\"M8 5v14l11-7z\"/>",
+        "fragmentKind": "string",
+        "file": "ui/core.js",
+        "line": 73,
+        "column": 11,
+        "exprs": []
+      },
+      "ui/core.js:74:11": {
+        "rawSkeletonText": "<path d=\"M13 2 4 14h7l-1 8 9-12h-7z\"/>",
+        "fragmentKind": "string",
+        "file": "ui/core.js",
+        "line": 74,
+        "column": 11,
+        "exprs": []
+      },
+      "ui/core.js:76:13": {
+        "rawSkeletonText": "<path d=\"M7 4h10v5a5 5 0 0 1-10 0zM7 6H4v1a3 3 0 0 0 3 3M17 6h3v1a3 3 0 0 1-3 3M12 14v4M8 21h8M9 18h6\"/>",
+        "fragmentKind": "string",
+        "file": "ui/core.js",
+        "line": 76,
+        "column": 13,
+        "exprs": []
+      },
+      "ui/core.js:78:11": {
+        "rawSkeletonText": "<path d=\"M10 4H5v16h5M14 8l4 4-4 4M9 12h9\"/>",
+        "fragmentKind": "string",
+        "file": "ui/core.js",
+        "line": 78,
+        "column": 11,
+        "exprs": []
+      },
+      "ui/core.js:79:14": {
+        "rawSkeletonText": "<path d=\"M4 12a8 8 0 1 0 2.6-5.9M4 4v5h5\"/>",
+        "fragmentKind": "string",
+        "file": "ui/core.js",
+        "line": 79,
+        "column": 14,
+        "exprs": []
+      },
+      "ui/core.js:80:11": {
+        "rawSkeletonText": "<path d=\"M15 5l-7 7 7 7\"/>",
+        "fragmentKind": "string",
+        "file": "ui/core.js",
+        "line": 80,
+        "column": 11,
+        "exprs": []
+      },
+      "ui/core.js:84:12": {
+        "rawSkeletonText": "<svg viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"2\" stroke-linecap=\"round\" stroke-linejoin=\"round\" aria-hidden=\"true\">__M0_EXPR_0__</svg>",
+        "fragmentKind": "concat",
+        "file": "ui/core.js",
+        "line": 84,
+        "column": 12,
+        "exprs": [
+          {
+            "index": 0,
+            "expr": "ICONS[name]",
+            "context": "fragment"
+          }
+        ]
+      },
+      "ui/hud.js:161:13": {
+        "rawSkeletonText": "下一解锁 <b>x__M0_EXPR_0__</b> · __M0_EXPR_1__",
+        "fragmentKind": "concat",
+        "file": "ui/hud.js",
+        "line": 161,
+        "column": 13,
+        "exprs": [
+          {
+            "index": 0,
+            "expr": "nu.at",
+            "context": "text"
+          },
+          {
+            "index": 1,
+            "expr": "nu.name.replace(/（.*?）/g, '').replace(/^新武器[：:]/, '').replace('强化：', ' · ')",
+            "context": "text"
+          }
+        ]
+      },
+      "ui/hud.js:188:16": {
+        "rawSkeletonText": "<div class=\"b-lbl\">__M0_EXPR_0__</div>",
+        "fragmentKind": "concat",
+        "file": "ui/hud.js",
+        "line": 188,
+        "column": 16,
+        "exprs": [
+          {
+            "index": 0,
+            "expr": "label",
+            "context": "text"
+          }
+        ]
+      },
+      "ui/hud.js:188:7": {
+        "rawSkeletonText": "__M0_EXPR_0__<div class=\"b-main\">__M0_EXPR_1____M0_EXPR_2__</div>",
+        "fragmentKind": "concat",
+        "file": "ui/hud.js",
+        "line": 188,
+        "column": 7,
+        "exprs": [
+          {
+            "index": 0,
+            "expr": "(label ? '<div class=\"b-lbl\">' + label + '</div>' : '')",
+            "context": "fragment"
+          },
+          {
+            "index": 1,
+            "expr": "main",
+            "context": "text"
+          },
+          {
+            "index": 2,
+            "expr": "(key != null ? '<kbd>' + key + '</kbd>' : '')",
+            "context": "fragment"
+          }
+        ]
+      },
+      "ui/hud.js:189:54": {
+        "rawSkeletonText": "<kbd>__M0_EXPR_0__</kbd>",
+        "fragmentKind": "concat",
+        "file": "ui/hud.js",
+        "line": 189,
+        "column": 54,
+        "exprs": [
+          {
+            "index": 0,
+            "expr": "key",
+            "context": "text"
+          }
+        ]
+      },
+      "ui/menu.js:172:17": {
+        "rawSkeletonText": "本图最佳 <b>__M0_EXPR_0__</b>",
+        "fragmentKind": "concat",
+        "file": "ui/menu.js",
+        "line": 172,
+        "column": 17,
+        "exprs": [
+          {
+            "index": 0,
+            "expr": "BH.fmt(best.score)",
+            "context": "text"
+          }
+        ]
+      },
+      "ui/menu.js:333:38": {
+        "rawSkeletonText": "<span data-icon=\"back\"></span>返回游戏厅",
+        "fragmentKind": "string",
+        "file": "ui/menu.js",
+        "line": 333,
+        "column": 38,
+        "exprs": []
+      }
+    },
+    "brick-breaker": {
+      "src/main.ts:531:24": {
+        "rawSkeletonText": "\n      <span class=\"level-num\">__M0_EXPR_0__</span>\n      <span class=\"level-name\">__M0_EXPR_1__</span>\n      <span class=\"level-stars\">__M0_EXPR_2____M0_EXPR_3__</span>\n    ",
+        "fragmentKind": "template",
+        "file": "src/main.ts",
+        "line": 531,
+        "column": 24,
+        "exprs": [
+          {
+            "index": 0,
+            "expr": "String(index + 1).padStart(2, '0')",
+            "context": "text"
+          },
+          {
+            "index": 1,
+            "expr": "level.name",
+            "context": "text"
+          },
+          {
+            "index": 2,
+            "expr": "'★'.repeat(stars)",
+            "context": "text"
+          },
+          {
+            "index": 3,
+            "expr": "'☆'.repeat(3 - stars)",
+            "context": "text"
+          }
+        ]
+      },
+      "src/main.ts:333:26": {
+        "rawSkeletonText": "<i>__M0_EXPR_0__</i>__M0_EXPR_1__<b>__M0_EXPR_2__s</b>",
+        "fragmentKind": "template",
+        "file": "src/main.ts",
+        "line": 333,
+        "column": 26,
+        "exprs": [
+          {
+            "index": 0,
+            "expr": "info.glyph",
+            "context": "text"
+          },
+          {
+            "index": 1,
+            "expr": "info.label",
+            "context": "text"
+          },
+          {
+            "index": 2,
+            "expr": "Math.ceil(left)",
+            "context": "text"
+          }
+        ]
+      },
+      "src/main.ts:340:26": {
+        "rawSkeletonText": "<i>盾</i>护盾<b>×__M0_EXPR_0__</b>",
+        "fragmentKind": "template",
+        "file": "src/main.ts",
+        "line": 340,
+        "column": 26,
+        "exprs": [
+          {
+            "index": 0,
+            "expr": "hud.shield",
+            "context": "text"
+          }
+        ]
+      },
+      "src/main.ts:457:23": {
+        "rawSkeletonText": "<span>还没有记录</span><b>—</b>",
+        "fragmentKind": "string",
+        "file": "src/main.ts",
+        "line": 457,
+        "column": 23,
+        "exprs": []
+      },
+      "src/main.ts:464:21": {
+        "rawSkeletonText": "<span>__M0_EXPR_0__ · __M0_EXPR_1__</span><b>__M0_EXPR_2__</b>",
+        "fragmentKind": "template",
+        "file": "src/main.ts",
+        "line": 464,
+        "column": 21,
+        "exprs": [
+          {
+            "index": 0,
+            "expr": "String(index + 1).padStart(2, '0')",
+            "context": "text"
+          },
+          {
+            "index": 1,
+            "expr": "leaderTab === 'campaign' ? `第 ${entry.stage + 1} 关` : `第 ${entry.stage} 波`",
+            "context": "text"
+          },
+          {
+            "index": 2,
+            "expr": "formatScore(entry.score)",
+            "context": "text"
+          }
+        ]
+      },
+      "src/main.ts:690:9": {
+        "rawSkeletonText": "下一波 <kbd>Enter</kbd>",
+        "fragmentKind": "string",
+        "file": "src/main.ts",
+        "line": 690,
+        "column": 9,
+        "exprs": []
+      },
+      "src/main.ts:692:11": {
+        "rawSkeletonText": "再次挑战 <kbd>Enter</kbd>",
+        "fragmentKind": "string",
+        "file": "src/main.ts",
+        "line": 692,
+        "column": 11,
+        "exprs": []
+      },
+      "src/main.ts:693:11": {
+        "rawSkeletonText": "下一关 <kbd>Enter</kbd>",
+        "fragmentKind": "string",
+        "file": "src/main.ts",
+        "line": 693,
+        "column": 11,
+        "exprs": []
+      }
+    },
+    "sheep-sheep": {
+      "src/main.ts:117:22": {
+        "rawSkeletonText": "<span class=\"badge\">__M0_EXPR_0__</span><span class=\"glyph\">__M0_EXPR_1__</span><strong>__M0_EXPR_2__</strong><small>__M0_EXPR_3__</small>",
+        "fragmentKind": "concat",
+        "file": "src/main.ts",
+        "line": 117,
+        "column": 22,
+        "exprs": [
+          {
+            "index": 0,
+            "expr": "level.badge",
+            "context": "text"
+          },
+          {
+            "index": 1,
+            "expr": "LEVEL_GLYPHS[index] || '◆'",
+            "context": "text"
+          },
+          {
+            "index": 2,
+            "expr": "level.name",
+            "context": "text"
+          },
+          {
+            "index": 3,
+            "expr": "detail",
+            "context": "text"
+          }
+        ]
+      },
+      "src/main.ts:354:35": {
+        "rawSkeletonText": "<span class=\"dot\"></span> __M0_EXPR_0__",
+        "fragmentKind": "template",
+        "file": "src/main.ts",
+        "line": 354,
+        "column": 35,
+        "exprs": [
+          {
+            "index": 0,
+            "expr": "win ? '加入羊群' : '挑战失败'",
+            "context": "text"
+          }
+        ]
+      }
+    }
+  },
+  "sourceReportSha256": null,
+  "extractionSummary": {
+    "clash-royale": {
+      "fragmentsInScan": 11,
+      "recordedTopTemplates": 11
+    },
+    "boxhead": {
+      "fragmentsInScan": 24,
+      "recordedTopTemplates": 24
+    },
+    "brick-breaker": {
+      "fragmentsInScan": 8,
+      "recordedTopTemplates": 8
+    },
+    "sheep-sheep": {
+      "fragmentsInScan": 2,
+      "recordedTopTemplates": 2
+    }
+  }
+}
