@@ -1,0 +1,311 @@
+// Cached WebGL2 state setters with redundant-call elimination.
+// Pure JS, browser-safe: no Node built-ins and no host globals.
+// External code that mutates raw gl state behind this cache must call invalidateAll().
+
+const UNKNOWN = Symbol('gpu-uploader.state-cache.unknown');
+
+function isObjectLike(value) {
+  return value !== null && (typeof value === 'object' || typeof value === 'function');
+}
+
+export function createGLStateCache(gl) {
+  if (!isObjectLike(gl)) throw new TypeError('createGLStateCache: gl must be a WebGL2 context or mock object');
+
+  let program = UNKNOWN;
+  let drawFramebuffer = UNKNOWN;
+  let readFramebuffer = UNKNOWN;
+  let activeTextureUnit = UNKNOWN;
+  let blendSrc = UNKNOWN;
+  let blendDst = UNKNOWN;
+  let blendEquationMode = UNKNOWN;
+  let stencilFuncValue = UNKNOWN;
+  let stencilRef = UNKNOWN;
+  let stencilMaskValue = UNKNOWN;
+  let stencilOpSfail = UNKNOWN;
+  let stencilOpDpfail = UNKNOWN;
+  let stencilOpDppass = UNKNOWN;
+  let stencilWriteMask = UNKNOWN;
+  let colorMaskR = UNKNOWN;
+  let colorMaskG = UNKNOWN;
+  let colorMaskB = UNKNOWN;
+  let colorMaskA = UNKNOWN;
+  let viewportX = UNKNOWN;
+  let viewportY = UNKNOWN;
+  let viewportW = UNKNOWN;
+  let viewportH = UNKNOWN;
+  let scissorX = UNKNOWN;
+  let scissorY = UNKNOWN;
+  let scissorW = UNKNOWN;
+  let scissorH = UNKNOWN;
+
+  const enabledCaps = new Map();
+  const bufferBindings = new Map();
+  const textureBindingsByUnit = new Map();
+
+  let skippedRedundantCalls = 0;
+  let appliedCalls = 0;
+  let invalidations = 0;
+
+  function callGL(method, args) {
+    const fn = gl[method];
+    if (typeof fn !== 'function') {
+      throw new TypeError(`createGLStateCache: underlying gl.${method} is not a function`);
+    }
+    fn.apply(gl, args);
+    appliedCalls += 1;
+  }
+
+  function skip() {
+    skippedRedundantCalls += 1;
+  }
+
+  function isFramebufferTarget(target, kind) {
+    if (kind === 'draw') return gl.DRAW_FRAMEBUFFER !== undefined && target === gl.DRAW_FRAMEBUFFER;
+    if (kind === 'read') return gl.READ_FRAMEBUFFER !== undefined && target === gl.READ_FRAMEBUFFER;
+    return target === gl.FRAMEBUFFER;
+  }
+
+  function textureBucketForCurrentUnit() {
+    let bucket = textureBindingsByUnit.get(activeTextureUnit);
+    if (!bucket) {
+      bucket = new Map();
+      textureBindingsByUnit.set(activeTextureUnit, bucket);
+    }
+    return bucket;
+  }
+
+  const api = {
+    get gl() {
+      return gl;
+    },
+
+    get skippedRedundantCalls() {
+      return skippedRedundantCalls;
+    },
+
+    useProgram(nextProgram) {
+      if (program !== UNKNOWN && Object.is(program, nextProgram)) return skip();
+      callGL('useProgram', [nextProgram]);
+      program = nextProgram;
+    },
+
+    bindFramebuffer(target, framebuffer) {
+      if (isFramebufferTarget(target, 'framebuffer')) {
+        if (drawFramebuffer !== UNKNOWN && readFramebuffer !== UNKNOWN
+          && Object.is(drawFramebuffer, framebuffer) && Object.is(readFramebuffer, framebuffer)) {
+          return skip();
+        }
+        callGL('bindFramebuffer', [target, framebuffer]);
+        drawFramebuffer = framebuffer;
+        readFramebuffer = framebuffer;
+        return undefined;
+      }
+      if (isFramebufferTarget(target, 'draw')) {
+        if (drawFramebuffer !== UNKNOWN && Object.is(drawFramebuffer, framebuffer)) return skip();
+        callGL('bindFramebuffer', [target, framebuffer]);
+        drawFramebuffer = framebuffer;
+        return undefined;
+      }
+      if (isFramebufferTarget(target, 'read')) {
+        if (readFramebuffer !== UNKNOWN && Object.is(readFramebuffer, framebuffer)) return skip();
+        callGL('bindFramebuffer', [target, framebuffer]);
+        readFramebuffer = framebuffer;
+        return undefined;
+      }
+      callGL('bindFramebuffer', [target, framebuffer]);
+      return undefined;
+    },
+
+    enable(cap) {
+      if (enabledCaps.get(cap) === true) return skip();
+      callGL('enable', [cap]);
+      enabledCaps.set(cap, true);
+    },
+
+    disable(cap) {
+      if (enabledCaps.get(cap) === false) return skip();
+      callGL('disable', [cap]);
+      enabledCaps.set(cap, false);
+    },
+
+    blendFunc(sfactor, dfactor) {
+      if (blendSrc !== UNKNOWN && Object.is(blendSrc, sfactor) && Object.is(blendDst, dfactor)) return skip();
+      callGL('blendFunc', [sfactor, dfactor]);
+      blendSrc = sfactor;
+      blendDst = dfactor;
+    },
+
+    blendEquation(mode) {
+      if (blendEquationMode !== UNKNOWN && Object.is(blendEquationMode, mode)) return skip();
+      callGL('blendEquation', [mode]);
+      blendEquationMode = mode;
+    },
+
+    stencilFunc(func, ref, mask) {
+      if (stencilFuncValue !== UNKNOWN && Object.is(stencilFuncValue, func)
+        && Object.is(stencilRef, ref) && Object.is(stencilMaskValue, mask)) {
+        return skip();
+      }
+      callGL('stencilFunc', [func, ref, mask]);
+      stencilFuncValue = func;
+      stencilRef = ref;
+      stencilMaskValue = mask;
+    },
+
+    stencilOp(sfail, dpfail, dppass) {
+      if (stencilOpSfail !== UNKNOWN && Object.is(stencilOpSfail, sfail)
+        && Object.is(stencilOpDpfail, dpfail) && Object.is(stencilOpDppass, dppass)) {
+        return skip();
+      }
+      callGL('stencilOp', [sfail, dpfail, dppass]);
+      stencilOpSfail = sfail;
+      stencilOpDpfail = dpfail;
+      stencilOpDppass = dppass;
+    },
+
+    stencilMask(mask) {
+      if (stencilWriteMask !== UNKNOWN && Object.is(stencilWriteMask, mask)) return skip();
+      callGL('stencilMask', [mask]);
+      stencilWriteMask = mask;
+    },
+
+    colorMask(red, green, blue, alpha) {
+      if (colorMaskR !== UNKNOWN && Object.is(colorMaskR, red) && Object.is(colorMaskG, green)
+        && Object.is(colorMaskB, blue) && Object.is(colorMaskA, alpha)) {
+        return skip();
+      }
+      callGL('colorMask', [red, green, blue, alpha]);
+      colorMaskR = red;
+      colorMaskG = green;
+      colorMaskB = blue;
+      colorMaskA = alpha;
+    },
+
+    viewport(x, y, width, height) {
+      if (viewportX !== UNKNOWN && Object.is(viewportX, x) && Object.is(viewportY, y)
+        && Object.is(viewportW, width) && Object.is(viewportH, height)) {
+        return skip();
+      }
+      callGL('viewport', [x, y, width, height]);
+      viewportX = x;
+      viewportY = y;
+      viewportW = width;
+      viewportH = height;
+    },
+
+    scissor(x, y, width, height) {
+      if (scissorX !== UNKNOWN && Object.is(scissorX, x) && Object.is(scissorY, y)
+        && Object.is(scissorW, width) && Object.is(scissorH, height)) {
+        return skip();
+      }
+      callGL('scissor', [x, y, width, height]);
+      scissorX = x;
+      scissorY = y;
+      scissorW = width;
+      scissorH = height;
+    },
+
+    bindBuffer(target, buffer) {
+      if (bufferBindings.has(target) && Object.is(bufferBindings.get(target), buffer)) return skip();
+      callGL('bindBuffer', [target, buffer]);
+      bufferBindings.set(target, buffer);
+    },
+
+    activeTexture(unit) {
+      if (activeTextureUnit !== UNKNOWN && Object.is(activeTextureUnit, unit)) return skip();
+      callGL('activeTexture', [unit]);
+      activeTextureUnit = unit;
+    },
+
+    bindTexture(target, texture) {
+      const bucket = textureBucketForCurrentUnit();
+      if (bucket.has(target) && Object.is(bucket.get(target), texture)) return skip();
+      callGL('bindTexture', [target, texture]);
+      bucket.set(target, texture);
+    },
+
+    invalidateAll() {
+      program = UNKNOWN;
+      drawFramebuffer = UNKNOWN;
+      readFramebuffer = UNKNOWN;
+      activeTextureUnit = UNKNOWN;
+      blendSrc = UNKNOWN;
+      blendDst = UNKNOWN;
+      blendEquationMode = UNKNOWN;
+      stencilFuncValue = UNKNOWN;
+      stencilRef = UNKNOWN;
+      stencilMaskValue = UNKNOWN;
+      stencilOpSfail = UNKNOWN;
+      stencilOpDpfail = UNKNOWN;
+      stencilOpDppass = UNKNOWN;
+      stencilWriteMask = UNKNOWN;
+      colorMaskR = UNKNOWN;
+      colorMaskG = UNKNOWN;
+      colorMaskB = UNKNOWN;
+      colorMaskA = UNKNOWN;
+      viewportX = UNKNOWN;
+      viewportY = UNKNOWN;
+      viewportW = UNKNOWN;
+      viewportH = UNKNOWN;
+      scissorX = UNKNOWN;
+      scissorY = UNKNOWN;
+      scissorW = UNKNOWN;
+      scissorH = UNKNOWN;
+      enabledCaps.clear();
+      bufferBindings.clear();
+      textureBindingsByUnit.clear();
+      invalidations += 1;
+    },
+
+    resetStats() {
+      skippedRedundantCalls = 0;
+      appliedCalls = 0;
+    },
+
+    snapshot() {
+      const enabled = [];
+      const disabled = [];
+      for (const [cap, value] of enabledCaps) {
+        if (value === true) enabled.push(cap);
+        else if (value === false) disabled.push(cap);
+      }
+      const buffers = {};
+      for (const [target, buf] of bufferBindings) {
+        buffers[String(target)] = buf;
+      }
+      const textures = {};
+      for (const [unit, bucket] of textureBindingsByUnit) {
+        const entry = {};
+        for (const [target, tex] of bucket) entry[String(target)] = tex;
+        textures[String(unit === UNKNOWN ? 'default' : unit)] = entry;
+      }
+      return {
+        skippedRedundantCalls,
+        appliedCalls,
+        invalidations,
+        program: program === UNKNOWN ? null : program,
+        programKnown: program !== UNKNOWN,
+        drawFramebuffer: drawFramebuffer === UNKNOWN ? null : drawFramebuffer,
+        readFramebuffer: readFramebuffer === UNKNOWN ? null : readFramebuffer,
+        framebufferKnown: drawFramebuffer !== UNKNOWN && readFramebuffer !== UNKNOWN,
+        enabledCaps: enabled,
+        disabledCaps: disabled,
+        blendFunc: blendSrc === UNKNOWN ? null : [blendSrc, blendDst],
+        blendEquation: blendEquationMode === UNKNOWN ? null : blendEquationMode,
+        stencilFunc: stencilFuncValue === UNKNOWN ? null : [stencilFuncValue, stencilRef, stencilMaskValue],
+        stencilOp: stencilOpSfail === UNKNOWN ? null : [stencilOpSfail, stencilOpDpfail, stencilOpDppass],
+        stencilMask: stencilWriteMask === UNKNOWN ? null : stencilWriteMask,
+        colorMask: colorMaskR === UNKNOWN ? null : [colorMaskR, colorMaskG, colorMaskB, colorMaskA],
+        viewport: viewportX === UNKNOWN ? null : [viewportX, viewportY, viewportW, viewportH],
+        scissor: scissorX === UNKNOWN ? null : [scissorX, scissorY, scissorW, scissorH],
+        bindBuffer: buffers,
+        activeTexture: activeTextureUnit === UNKNOWN ? null : activeTextureUnit,
+        bindTexture: textures,
+      };
+    },
+  };
+
+  return api;
+}
+
+export const GLStateCache = Object.freeze({ create: createGLStateCache });

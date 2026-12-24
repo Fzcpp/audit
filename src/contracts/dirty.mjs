@@ -1,0 +1,132 @@
+// Canonical cross-module dirty constants and explicit conversions.
+//
+// THREE DIFFERENT REPRESENTATIONS EXIST IN THIS CODEBASE — NEVER MIX THEM:
+// 1. DIRTY_MASK (bitmask): { NONE:0, LAYOUT:1, GEOM:2, FIELD:4, ALL:7 }.
+//    Used by patch metadata `dirtyClassMask` (bit0=LAYOUT, bit1=GEOM, bit2=FIELD)
+//    and by `src/runtime/dirty.mjs` DirtyTracker flags / channels, as well as
+//    `tools/compiler/compile-templates.mjs` and `src/ir-loader/format.mjs`.
+// 2. DIRTY_LEVEL (ordinal level enum): { CLEAN:0, FIELD:1, GEOM:2, LAYOUT:3 }.
+//    Used by `LayoutScheduler` for `record.dirtyLevel`, comparisons like
+//    `dirtyLevel >= DIRTY_LAYOUT`, and the `level` argument of
+//    `scheduler.markDirty(instanceId, level, ops)`.
+// 3. Scheduler-internal `record.dirtyMask` bit positions (NOT exported, private to
+//    `src/layout-scheduler/scheduler.mjs`): MASK_FIELD=1, MASK_GEOM=2, MASK_LAYOUT=4.
+//    Notice FIELD and LAYOUT are swapped relative to DIRTY_MASK! Never write a
+//    DIRTY_MASK value into `record.dirtyMask` from outside the scheduler.
+//
+// CRITICAL AMBIGUITY WARNING:
+// The integer `1` is BOTH `DIRTY_MASK.LAYOUT` (bitmask: needs layout) AND
+// `DIRTY_LEVEL.FIELD` (level: field-only dirty, skip kernel layout)!
+// The integer `4` is `DIRTY_MASK.FIELD` (bitmask: field-only) but is NOT a valid
+// DIRTY_LEVEL — passing raw `4` to `scheduler.markDirty(id, 4)` falls into its
+// `else` branch and triggers a LAYOUT flush (and `sendFull` when ops are empty).
+// Therefore never guess input semantics from numeric magnitude; always declare
+// `inputKind: 'mask' | 'level'` via `normalizeDirtyToMask`.
+
+export const DIRTY_MASK = Object.freeze({
+  NONE: 0,
+  LAYOUT: 1,
+  GEOM: 2,
+  FIELD: 4,
+  ALL: 7,
+});
+
+export const DIRTY_LEVEL = Object.freeze({
+  CLEAN: 0,
+  FIELD: 1,
+  GEOM: 2,
+  LAYOUT: 3,
+});
+
+// Explicit conversion from a level to its single-channel canonical DIRTY_MASK bit.
+// Mirrors scheduler.mjs's private `maskFromLevel` single-bit structure (not a
+// cumulative union of lower levels), expressed in canonical DIRTY_MASK bit positions:
+//   CLEAN(0) -> NONE(0), FIELD(1) -> FIELD(4), GEOM(2) -> GEOM(2), LAYOUT(3) -> LAYOUT(1).
+// Because levelToMask returns a single channel bit, maskToLevel(levelToMask(l)) === l
+// round-trips exactly for every valid level. Note LAYOUT is bit 1, NOT bit 4 or LAYOUT|GEOM.
+const LEVEL_TO_CANONICAL_MASK = Object.freeze([
+  DIRTY_MASK.NONE,
+  DIRTY_MASK.FIELD,
+  DIRTY_MASK.GEOM,
+  DIRTY_MASK.LAYOUT,
+]);
+
+// Explicit conversion to scheduler-internal `record.dirtyMask` bits
+// (MASK_FIELD=1, MASK_GEOM=2, MASK_LAYOUT=4). Exported ONLY for callers that must
+// read/compare scheduler-private record.dirtyMask; never pass its result as a
+// dirtyClassMask or DirtyTracker flag.
+const LEVEL_TO_SCHEDULER_INTERNAL_MASK = Object.freeze([0, 1, 2, 4]);
+
+export function isMask(value) {
+  return Number.isInteger(value) && value >= 0 && value <= DIRTY_MASK.ALL;
+}
+
+export function isLevel(value) {
+  return Number.isInteger(value) && value >= DIRTY_LEVEL.CLEAN && value <= DIRTY_LEVEL.LAYOUT;
+}
+
+function assertMask(mask, label = 'mask') {
+  // Use arithmetic range check via isMask, never `mask & ~7`, because JS bitwise
+  // operators coerce to int32 and silently truncate multiples of 2**32 (e.g. 2**32 -> 0).
+  if (!isMask(mask)) {
+    throw new RangeError(`${label}: expected a DIRTY_MASK bitmask integer in [0, 7], got ${String(mask)}`);
+  }
+  return mask;
+}
+
+function assertLevel(level, label = 'level') {
+  if (!isLevel(level)) {
+    throw new RangeError(`${label}: expected a DIRTY_LEVEL integer in [0, 3], got ${String(level)}`);
+  }
+  return level;
+}
+
+export function maskToLevel(mask) {
+  assertMask(mask, 'maskToLevel');
+  if ((mask & DIRTY_MASK.LAYOUT) !== 0) return DIRTY_LEVEL.LAYOUT;
+  if ((mask & DIRTY_MASK.GEOM) !== 0) return DIRTY_LEVEL.GEOM;
+  if ((mask & DIRTY_MASK.FIELD) !== 0) return DIRTY_LEVEL.FIELD;
+  return DIRTY_LEVEL.CLEAN;
+}
+
+export function levelToMask(level) {
+  assertLevel(level, 'levelToMask');
+  return LEVEL_TO_CANONICAL_MASK[level];
+}
+
+export function levelToSchedulerMask(level) {
+  assertLevel(level, 'levelToSchedulerMask');
+  return LEVEL_TO_SCHEDULER_INTERNAL_MASK[level];
+}
+
+export function schedulerMaskToLevel(mask) {
+  if (!isMask(mask)) {
+    throw new RangeError(`schedulerMaskToLevel: expected scheduler-internal bitmask in [0, 7], got ${String(mask)}`);
+  }
+  if ((mask & 4) !== 0) return DIRTY_LEVEL.LAYOUT;
+  if ((mask & 2) !== 0) return DIRTY_LEVEL.GEOM;
+  if ((mask & 1) !== 0) return DIRTY_LEVEL.FIELD;
+  return DIRTY_LEVEL.CLEAN;
+}
+
+// Force the caller to declare inputKind ('mask' or 'level'); returns canonical DIRTY_MASK.
+export function normalizeDirtyToMask(input, options) {
+  if (!options || typeof options !== 'object' || (options.inputKind !== 'mask' && options.inputKind !== 'level')) {
+    throw new TypeError('normalizeDirtyToMask: options.inputKind must be explicitly "mask" or "level" (never inferred from value)');
+  }
+  if (options.inputKind === 'mask') {
+    return assertMask(input, 'normalizeDirtyToMask(inputKind="mask")');
+  }
+  return levelToMask(input);
+}
+
+// Convenience counterpart: normalize a declared input to a DIRTY_LEVEL for LayoutScheduler.
+export function normalizeDirtyToLevel(input, options) {
+  if (!options || typeof options !== 'object' || (options.inputKind !== 'mask' && options.inputKind !== 'level')) {
+    throw new TypeError('normalizeDirtyToLevel: options.inputKind must be explicitly "mask" or "level" (never inferred from value)');
+  }
+  if (options.inputKind === 'level') {
+    return assertLevel(input, 'normalizeDirtyToLevel(inputKind="level")');
+  }
+  return maskToLevel(input);
+}
