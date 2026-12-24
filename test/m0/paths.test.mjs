@@ -31,6 +31,32 @@ function makeGameDir(gamesRoot, id, extra = {}) {
   return dir;
 }
 
+function hasAllGameLowpolyMarkers(gamesRoot) {
+  for (const id of DEFAULT_GAMES) {
+    const marker = path.join(gamesRoot, id, 'lowpoly.json');
+    try {
+      if (!fs.statSync(marker).isFile()) return false;
+    } catch {
+      return false;
+    }
+  }
+  return true;
+}
+
+function resolveOuterGitGamesFallback() {
+  try {
+    const commonDir = execFileSync('git', ['rev-parse', '--path-format=absolute', '--git-common-dir'], {
+      cwd: path.dirname(AUDIT_DIR),
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'pipe'],
+    }).trim();
+    if (!commonDir) return null;
+    return path.resolve(path.dirname(commonDir), 'games');
+  } catch {
+    return null;
+  }
+}
+
 test('resolveGamesRoot 优先级：CLI > AUDIT_GAMES_ROOT > auditDir/../games（标记目录非空）', () => {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'm0a-paths-'));
   try {
@@ -58,15 +84,23 @@ test('resolveGamesRoot 优先级：CLI > AUDIT_GAMES_ROOT > auditDir/../games（
   }
 });
 
-test('resolveGamesRoot 在 Tower worktree 跳过空的 submodule games/<id>，经 git-common-dir 回退到主仓 games', () => {
-  const resolved = resolveGamesRoot(null, { env: {} });
-  const commonDir = execFileSync('git', ['rev-parse', '--path-format=absolute', '--git-common-dir'], {
-    cwd: AUDIT_DIR,
-    encoding: 'utf8',
-  }).trim();
-  const expectedMainGames = path.resolve(path.dirname(commonDir), 'games');
-  assert.equal(path.resolve(resolved), expectedMainGames);
-  assert.notEqual(path.resolve(resolved), path.resolve(AUDIT_DIR, '..', 'games'));
+test('resolveGamesRoot 真实外部 games：sibling 优先，否则经 dirname(AUDIT_DIR) git-common-dir 回退', (t) => {
+  const siblingGames = path.resolve(AUDIT_DIR, '..', 'games');
+  const outerFallback = resolveOuterGitGamesFallback();
+  const siblingValid = hasAllGameLowpolyMarkers(siblingGames);
+  const outerValid = outerFallback !== null && hasAllGameLowpolyMarkers(outerFallback);
+
+  if (!siblingValid && !outerValid) {
+    t.skip('external games sibling/outer repo not present in this checkout');
+    return;
+  }
+
+  const resolved = path.resolve(resolveGamesRoot(null, { env: {} }));
+  if (siblingValid) {
+    assert.equal(resolved, siblingGames);
+  } else {
+    assert.equal(resolved, outerFallback);
+  }
   for (const id of DEFAULT_GAMES) {
     assert.ok(fs.readdirSync(path.join(resolved, id)).length > 0, `${id} 目录非空`);
   }
@@ -117,8 +151,14 @@ test('readGameSourceManifest 排除 node_modules/site/dist/build/out/顶层 demo
   }
 });
 
-test('真实 4 款游戏 manifest 入口与 commit 符合生产构建事实', () => {
-  const root = resolveGamesRoot();
+test('真实 4 款游戏 manifest 入口与 commit 符合生产构建事实', (t) => {
+  let root;
+  try {
+    root = resolveGamesRoot();
+  } catch {
+    t.skip('external games sibling/outer repo not present in this checkout');
+    return;
+  }
   const cr = readGameSourceManifest(path.join(root, 'clash-royale'));
   assert.equal(cr.entry, 'game.html');
   assert.equal(cr.primaryBuildEntry, 'src/main.ts');

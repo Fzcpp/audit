@@ -140,9 +140,10 @@ function parseHtmlResources(htmlText) {
   return { scripts, stylesheets, inlineScripts, inlineStyles, staticHtmlElementCount };
 }
 
-function getMainRootFromGit(cwd) {
+function getMainRootFromGit(auditDir) {
+  // 在 audit 外层探测：主工作树的 audit/ 自带独立 .git，在 audit 内探测会把 common-dir 指回 audit 自己
   const commonDir = execFileSync('git', ['rev-parse', '--path-format=absolute', '--git-common-dir'], {
-    cwd,
+    cwd: path.dirname(auditDir),
     encoding: 'utf8',
     stdio: ['ignore', 'pipe', 'pipe'],
   }).trim();
