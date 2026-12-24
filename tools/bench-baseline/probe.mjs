@@ -1,6 +1,17 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import {
+  PROBE_METHOD_SEGMENTED_V2,
+  PROBE_METHOD_LEGACY,
+  KERNEL_PROBE_V2_METHOD,
+  CPU_PROBE_V2_METHOD,
+  normalizeProbeMethod,
+  median,
+  upperMedian,
+  runCvGatedWarmup,
+  runSegmentedPasses,
+} from './probe-sampling.mjs';
 
 export const KERNEL_PROBE_ASSET_PATHS = Object.freeze({
   framesPath: 'D:/Projects2027/lowpoly-game/typora-wt-layout/out/captured-idle-frames.json',
@@ -16,18 +27,27 @@ const IDX_DECK = [6];
 const IDX_BATTLE = [7];
 const IDX_IDLE16 = [22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37];
 
-let cachedKernelProbeAssets = null;
+const LKO2_STATUS_OFFSET = 6;
+const LKO2_STATUS_OK = 0;
 
-function median(arr) {
-  if (!arr.length) return 0;
-  const s = [...arr].sort((a, b) => a - b);
-  return s[Math.floor(s.length / 2)];
-}
+const kernelProbeAssetCache = new Map();
 
 function sumIdx(times, idxs) {
   let s = 0;
   for (const i of idxs) s += times[i];
   return s;
+}
+
+function hrtNs() {
+  return typeof process !== 'undefined' && process.hrtime && typeof process.hrtime.bigint === 'function'
+    ? Number(process.hrtime.bigint())
+    : performance.now() * 1e6;
+}
+
+function nowMsMonotonic() {
+  return typeof performance !== 'undefined' && typeof performance.now === 'function'
+    ? performance.now()
+    : Number(process.hrtime.bigint()) / 1e6;
 }
 
 export function kernelProbeAssetsAvailable(paths = KERNEL_PROBE_ASSET_PATHS) {
@@ -41,16 +61,19 @@ export function kernelProbeAssetsAvailable(paths = KERNEL_PROBE_ASSET_PATHS) {
   });
 }
 
-function getKernelProbeAssets(paths = KERNEL_PROBE_ASSET_PATHS) {
-  if (cachedKernelProbeAssets) return cachedKernelProbeAssets;
-  const rebased = JSON.parse(fs.readFileSync(paths.baselineJson, 'utf8'));
-  const captured = JSON.parse(fs.readFileSync(paths.framesPath, 'utf8'));
-  const frames = captured.frames.map((f) => Buffer.from(f.input, 'base64'));
-  const mods = Object.fromEntries(PROBE_ORDERS.map((n) => [
-    n,
-    new WebAssembly.Module(fs.readFileSync(path.join(paths.wasmDir, `wasm-${n}.wasm`))),
-  ]));
-  const baseline = {
+export function kernelProbeV2AssetsAvailable(paths = KERNEL_PROBE_ASSET_PATHS, wasmVersion = KERNEL_PROBE_V2_METHOD.wasmVersion) {
+  const required = [
+    paths.framesPath,
+    paths.baselineJson,
+    path.join(paths.wasmDir, `wasm-${wasmVersion}.wasm`),
+  ];
+  return required.every((p) => {
+    try { return fs.existsSync(p) && fs.statSync(p).size > 0; } catch { return false; }
+  });
+}
+
+function loadBaselineFields(rebased) {
+  return {
     timer9MedUs: rebased.newBaseline.timer9MedUs,
     elixir3MedUs: rebased.newBaseline.elixir3MedUs,
     idle16TotalUs: rebased.newBaseline.idle16TotalUs,
@@ -58,36 +81,335 @@ function getKernelProbeAssets(paths = KERNEL_PROBE_ASSET_PATHS) {
     battleUs: rebased.newBaseline.battleUs,
     aggregate18Us: rebased.newBaseline.aggregate18Us,
   };
-  cachedKernelProbeAssets = { frames, mods, baseline, wasmVersion: paths.wasmVersion };
-  return cachedKernelProbeAssets;
 }
 
-export function runKernelStepProbe(options = {}) {
+function getKernelProbeAssets(paths = KERNEL_PROBE_ASSET_PATHS, orders = PROBE_ORDERS) {
+  const key = `${paths.framesPath}|${paths.wasmDir}|${paths.baselineJson}|${orders.join(',')}`;
+  if (kernelProbeAssetCache.has(key)) return kernelProbeAssetCache.get(key);
+  const rebased = JSON.parse(fs.readFileSync(paths.baselineJson, 'utf8'));
+  const captured = JSON.parse(fs.readFileSync(paths.framesPath, 'utf8'));
+  const frames = captured.frames.map((f) => Uint8Array.from(Buffer.from(f.input, 'base64')));
+  const mods = Object.fromEntries(orders.map((n) => [
+    n,
+    new WebAssembly.Module(fs.readFileSync(path.join(paths.wasmDir, `wasm-${n}.wasm`))),
+  ]));
+  const entry = { frames, mods, baseline: loadBaselineFields(rebased), wasmVersion: paths.wasmVersion || '41fca03' };
+  kernelProbeAssetCache.set(key, entry);
+  return entry;
+}
+
+function runKernelPassTimes(api, frames, timesUs, clockNow = nowMsMonotonic) {
+  let allStatusOk = true;
+  for (let i = 0; i < frames.length; i += 1) {
+    const frame = frames[i];
+    const ptr = api.alloc(frame.length);
+    new Uint8Array(api.memory.buffer, ptr, frame.length).set(frame);
+    const t0 = clockNow();
+    api.kernel_step(ptr, frame.length);
+    timesUs[i] = clockNow() - t0;
+    const outPtr = api.result_ptr();
+    const status = outPtr ? new Uint8Array(api.memory.buffer, outPtr + LKO2_STATUS_OFFSET, 1)[0] : -1;
+    if (status !== LKO2_STATUS_OK) allStatusOk = false;
+  }
+  return allStatusOk;
+}
+
+function readTotalCpuTicks() {
+  let idle = 0;
+  let total = 0;
+  for (const c of os.cpus()) {
+    const t = c.times || {};
+    idle += Number(t.idle) || 0;
+    total += (Number(t.user) || 0) + (Number(t.nice) || 0) + (Number(t.sys) || 0) + (Number(t.idle) || 0) + (Number(t.irq) || 0);
+  }
+  return { idle, total };
+}
+
+function cpuBusyPctBetween(a, b) {
+  if (!a || !b) return null;
+  const dt = b.total - a.total;
+  const di = b.idle - a.idle;
+  return dt > 0 ? +(Math.max(0, Math.min(100, 100 * (1 - di / dt)))).toFixed(2) : null;
+}
+
+export function summarizeKernelSegments(segSummary, baseline, thresholdPct = KERNEL_PROBE_V2_METHOD.thresholdPct) {
+  const current = {
+    runs: segSummary.reduce((n, s) => n + (Number(s.passCount) || 1), 0),
+    timer9MedUs: +median(segSummary.map((s) => s.timer)).toFixed(1),
+    elixir3MedUs: +median(segSummary.map((s) => s.elixir)).toFixed(1),
+    deckUs: +median(segSummary.map((s) => s.deck)).toFixed(1),
+    battleUs: +median(segSummary.map((s) => s.battle)).toFixed(1),
+    idle16TotalUs: +median(segSummary.map((s) => s.idle16)).toFixed(1),
+  };
+  current.aggregate18Us = +(current.idle16TotalUs + current.deckUs + current.battleUs).toFixed(1);
+
+  const pairs = {
+    timer9MedUs: [current.timer9MedUs, baseline.timer9MedUs],
+    elixir3MedUs: [current.elixir3MedUs, baseline.elixir3MedUs],
+    idle16TotalUs: [current.idle16TotalUs, baseline.idle16TotalUs],
+    deckUs: [current.deckUs, baseline.deckUs],
+    battleUs: [current.battleUs, baseline.battleUs],
+    aggregate18Us: [current.aggregate18Us, baseline.aggregate18Us],
+  };
+  const ratios = Object.fromEntries(Object.entries(pairs).map(([k, [cur, base]]) => [k, +(cur / base).toFixed(4)]));
+  const ratioValues = Object.values(ratios);
+  const deviationsPct = Object.fromEntries(Object.entries(ratios).map(([k, r]) => [k, +((r - 1) * 100).toFixed(1)]));
+  const maxDeviationPct = +Math.max(...Object.values(deviationsPct).map((x) => Math.abs(x))).toFixed(2);
+  const lower = (100 - thresholdPct) / 100;
+  const upper = (100 + thresholdPct) / 100;
+  const pass = ratioValues.every((r) => r >= lower && r <= upper);
+  return { current, ratios, ratioValues, deviationsPct, maxDeviationPct, primaryUs: current.aggregate18Us, pass };
+}
+
+export function runKernelStepProbeV2(options = {}) {
+  const label = String(options.label || 'kernel-step-probe-v2');
+  const thresholdPct = Number(options.thresholdPct ?? KERNEL_PROBE_V2_METHOD.thresholdPct);
+  const methodSpec = KERNEL_PROBE_V2_METHOD;
+  const paths = options.paths || KERNEL_PROBE_ASSET_PATHS;
+  if (!kernelProbeV2AssetsAvailable(paths, methodSpec.wasmVersion)) {
+    const fb = runCpuLoopProbeV2({ label: `${label}-cpu-fallback` });
+    return { ...fb, mode: 'cpu-loop-v2-fallback', fallbackFrom: methodSpec.methodId, fallbackReason: 'kernel-probe-assets-unavailable' };
+  }
+  const { frames, mods, baseline } = getKernelProbeAssets(paths, [methodSpec.wasmVersion]);
+  const mod = mods[methodSpec.wasmVersion];
+  const t0 = Date.now();
+  const cpuTicks0 = readTotalCpuTicks();
+  const tStartMs = nowMsMonotonic();
+  const timesUs = new Float64Array(frames.length);
+
+  const createInstanceExports = typeof options.createInstance === 'function'
+    ? options.createInstance
+    : () => new WebAssembly.Instance(mod, {}).exports;
+  const runPassImpl = typeof options.runPassTimes === 'function'
+    ? options.runPassTimes
+    : (api) => runKernelPassTimes(api, frames, timesUs);
+
+  const measureFreshInstancePass = () => {
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      const api = createInstanceExports();
+      if (runPassImpl(api, timesUs)) {
+        return {
+          timer: sumIdx(timesUs, IDX_TIMER) * 1000,
+          elixir: sumIdx(timesUs, IDX_ELIXIR) * 1000,
+          deck: timesUs[IDX_DECK[0]] * 1000,
+          battle: timesUs[IDX_BATTLE[0]] * 1000,
+          idle16: sumIdx(timesUs, IDX_IDLE16) * 1000,
+        };
+      }
+    }
+    throw new Error(`runKernelStepProbeV2: ${methodSpec.wasmVersion} 回放出现 LKO2 status != 0（协议/状态错误），拒绝计入吞吐样本`);
+  };
+
+  const warm = runCvGatedWarmup((r) => {
+    const p = measureFreshInstancePass();
+    if (options.onWarmupRound) options.onWarmupRound(r, p);
+    return p.idle16 + p.deck + p.battle;
+  }, methodSpec);
+
+  const segRun = runSegmentedPasses(measureFreshInstancePass, {
+    segmentCount: methodSpec.segmentCount,
+    passesPerSegment: methodSpec.passesPerSegment,
+  });
+
+  const segSummary = segRun.segments.map((seg) => seg.summary);
+  const { current, ratios, ratioValues, deviationsPct, maxDeviationPct, pass } = summarizeKernelSegments(segSummary, baseline, thresholdPct);
+
+  const segmentAggregatesUs = segSummary.map((s) => +(s.idle16 + s.deck + s.battle).toFixed(1));
+  const segmentAggregateRatiosToWindowMedian = segmentAggregatesUs.map((v) => +(v / current.aggregate18Us).toFixed(4));
+
+  const segIntraCvValues = segRun.segments.map((seg) => {
+    const vals = seg.passes.map((p) => p.idle16 + p.deck + p.battle);
+    const m = vals.reduce((a, b) => a + b, 0) / vals.length;
+    return m > 0 ? (Math.sqrt(vals.reduce((s, x) => s + (x - m) ** 2, 0) / vals.length) / m) * 100 : 0;
+  });
+  const segIntraCvPct = +median(segIntraCvValues).toFixed(3);
+  const hostLoadPctDuringProbe = cpuBusyPctBetween(cpuTicks0, readTotalCpuTicks());
+
+  return {
+    mode: `kernel_step-38frame-${methodSpec.wasmVersion}-segmented-median-v2`,
+    method: methodSpec.methodId,
+    deviationBasis: 'current-median-vs-frozen-baseline-405bc22（非 post/pre 比值；post/pre 见 wrapper outerMeta.inLockPostDriftRatio）',
+    label,
+    ts: new Date(t0).toISOString(),
+    endedAt: new Date(t0 + Math.round(nowMsMonotonic() - tStartMs)).toISOString(),
+    elapsedMs: +(nowMsMonotonic() - tStartMs).toFixed(2),
+    frames: frames.length,
+    rounds: methodSpec.segmentCount * methodSpec.passesPerSegment,
+    warmupRounds: warm.warmupRounds,
+    warmupConverged: warm.warmupConverged,
+    warmupCvPct: warm.warmupCvPct,
+    warmupCvMaxPct: +(methodSpec.warmupCvMax * 100).toFixed(2),
+    warmupMinRounds: methodSpec.warmupMinRounds,
+    warmupCvWindow: methodSpec.warmupCvWindow,
+    warmupMaxRounds: methodSpec.warmupMaxRounds,
+    warmupWindowValuesUs: warm.warmupWindowValues.map((v) => +Number(v).toFixed(1)),
+    warmupMetric: 'aggregate18Us',
+    segmentCount: methodSpec.segmentCount,
+    passesPerSegment: methodSpec.passesPerSegment,
+    totalMeasuredPasses: methodSpec.segmentCount * methodSpec.passesPerSegment,
+    segmentAggregatesUs,
+    rawPassAggregateUs: segRun.allPasses.map((p) => +(p.idle16 + p.deck + p.battle).toFixed(1)),
+    rawSegmentTimer9Us: segRun.segments.map((seg) => seg.passes.map((p) => +p.timer.toFixed(1))),
+    segmentAggregateRatiosToWindowMedian,
+    maxSegmentSpreadPct: +(maxAbsSegmentSpread(segmentAggregatesUs)).toFixed(2),
+    medianSegmentIntraCvPct: segIntraCvPct,
+    current,
+    baseline,
+    ratios,
+    ratioValues,
+    deviationsPct,
+    primaryUs: current.aggregate18Us,
+    maxDeviationPct,
+    thresholdPct,
+    hostLoadPctDuringProbe,
+    pass,
+  };
+}
+
+function maxAbsSegmentSpread(segmentValues) {
+  if (!segmentValues.length) return 0;
+  let min = Infinity;
+  let max = -Infinity;
+  for (const v of segmentValues) {
+    if (v < min) min = v;
+    if (v > max) max = v;
+  }
+  const med = median(segmentValues);
+  return med > 0 ? ((max - min) / med) * 100 : 0;
+}
+
+export function createCpuProbeWorkload(workArrayLength = CPU_PROBE_V2_METHOD.workArrayLength, seed = CPU_PROBE_V2_METHOD.workSeed) {
+  const len = Math.max(256, 2 ** Math.round(Math.log2(Math.max(256, workArrayLength))));
+  const work = new Uint32Array(len);
+  let s = (seed >>> 0) || 1;
+  for (let i = 0; i < len; i += 1) {
+    s = (Math.imul(s, 1664525) + 1013904223) >>> 0;
+    work[i] = s;
+  }
+  const mask = len - 1;
+  let sink = 0;
+  const runPass = (aluIterations = CPU_PROBE_V2_METHOD.aluIterationsPerPass, scanPasses = CPU_PROBE_V2_METHOD.scanPassesPerPass) => {
+    let acc = 0;
+    for (let i = 0; i < aluIterations; i += 1) {
+      acc = (acc + Math.imul((i ^ (acc & 1023)) >>> 0, 2654435761)) | 0;
+      acc ^= acc >>> 13;
+    }
+    for (let p = 0; p < scanPasses; p += 1) {
+      const off = (p * 1024) & mask;
+      for (let j = 0; j < len; j += 4) {
+        acc = (acc ^ work[(j + off) & mask]) + ((acc << 3) | 1) | 0;
+      }
+    }
+    sink ^= acc;
+    if (sink === 0x7fffffff) globalThis.__probeSink = sink;
+    return sink;
+  };
+  return { work, workLength: len, runPass };
+}
+
+function runLegacyCpuLoopOne(iterations) {
+  let acc = 0;
+  const start = nowMsMonotonic();
+  for (let i = 0; i < iterations; i += 1) {
+    acc = (acc + Math.imul((i ^ (acc & 1023)) >>> 0, 2654435761)) | 0;
+    acc ^= acc >>> 13;
+  }
+  const ms = nowMsMonotonic() - start;
+  if (acc === 0x7fffffff) globalThis.__probeSink = acc;
+  return +ms.toFixed(3);
+}
+
+export function runCpuLoopProbeV2(options = {}) {
+  const label = String(options.label || 'cpu-loop-probe-v2');
+  const spec = CPU_PROBE_V2_METHOD;
+  const aluIterations = Math.max(1000, Math.trunc(options.iterationsPerSegmentPass ?? options.iterations ?? spec.aluIterationsPerPass));
+  const scanPasses = Math.max(1, Math.trunc(options.scanPassesPerPass ?? spec.scanPassesPerPass));
+  const segmentCount = Math.max(1, Math.trunc(options.segmentCount ?? spec.segmentCount));
+  const passesPerSegment = Math.max(1, Math.trunc(options.passesPerSegment ?? spec.passesPerSegment));
+  if (segmentCount % 2 === 0 || passesPerSegment % 2 === 0) {
+    throw new Error(`runCpuLoopProbeV2 要求奇数 segmentCount 与 passesPerSegment，收到 K=${segmentCount}, S=${passesPerSegment}`);
+  }
+  const thresholdPct = Number(options.thresholdPct ?? spec.thresholdPct);
+  const t0 = Date.now();
+  const cpuTicks0 = readTotalCpuTicks();
+  const tStartMs = nowMsMonotonic();
+  const workload = options.workload || createCpuProbeWorkload(spec.workArrayLength, spec.workSeed);
+  const runOne = () => {
+    const s = nowMsMonotonic();
+    workload.runPass(aluIterations, scanPasses);
+    return +(nowMsMonotonic() - s).toFixed(3);
+  };
+
+  const warm = runCvGatedWarmup(runOne, spec);
+  const segRun = runSegmentedPasses(runOne, { segmentCount, passesPerSegment });
+  const segMedians = segRun.segments.map((s) => +Number(s.summary.value).toFixed(3));
+  const medMs = +median(segMedians).toFixed(3);
+  const deviationsPct = segMedians.map((t) => +(((t - medMs) / medMs) * 100).toFixed(2));
+  const maxDeviationPct = +Math.max(...deviationsPct.map((x) => Math.abs(x))).toFixed(2);
+  const baselineMs = Number(options.baselineMs);
+  const pass = Number.isFinite(baselineMs) && baselineMs > 0
+    ? Math.abs(medMs / baselineMs - 1) * 100 < thresholdPct
+    : true;
+  const hostLoadPctDuringProbe = cpuBusyPctBetween(cpuTicks0, readTotalCpuTicks());
+
+  return {
+    mode: 'node-cpu-workload-fixed-segmented-median-v2',
+    method: spec.methodId,
+    label,
+    ts: new Date(t0).toISOString(),
+    endedAt: new Date(t0 + Math.round(nowMsMonotonic() - tStartMs)).toISOString(),
+    elapsedMs: +(nowMsMonotonic() - tStartMs).toFixed(2),
+    iterations: aluIterations * scanPasses * passesPerSegment,
+    aluIterationsPerPass: aluIterations,
+    scanPassesPerPass: scanPasses,
+    workArrayLength: workload.workLength,
+    segmentCount,
+    passesPerSegment,
+    warmupRounds: warm.warmupRounds,
+    warmupConverged: warm.warmupConverged,
+    warmupCvPct: warm.warmupCvPct,
+    warmupMinRounds: spec.warmupMinRounds,
+    warmupMaxRounds: spec.warmupMaxRounds,
+    warmupCvWindow: spec.warmupCvWindow,
+    warmupCvMaxPct: +(spec.warmupCvMax * 100).toFixed(2),
+    warmupWindowValuesMs: warm.warmupWindowValues.map((v) => +Number(v).toFixed(3)),
+    timesMs: segMedians,
+    segmentPassTimesMs: segRun.segments.map((s) => s.passes.map((p) => p.value)),
+    segmentMediansMs: segMedians,
+    primaryMs: medMs,
+    primaryUs: +(medMs * 1000).toFixed(1),
+    maxDeviationPct,
+    thresholdPct,
+    hostLoadPctDuringProbe,
+    pass,
+  };
+}
+
+export function runKernelStepProbeLegacy(options = {}) {
   const label = String(options.label || 'kernel-step-probe');
   const thresholdPct = Number(options.thresholdPct ?? 25);
   if (!kernelProbeAssetsAvailable(options.paths || KERNEL_PROBE_ASSET_PATHS)) {
-    return runCpuLoopProbe({ label: `${label}-cpu-fallback` });
+    const fb = runCpuLoopProbe({ ...options, label: `${label}-cpu-fallback`, method: PROBE_METHOD_LEGACY });
+    return { ...fb, fallbackFrom: PROBE_METHOD_LEGACY, fallbackReason: 'kernel-probe-assets-unavailable' };
   }
-  const { frames, mods, baseline, wasmVersion } = getKernelProbeAssets(options.paths || KERNEL_PROBE_ASSET_PATHS);
+  const { frames, mods, baseline, wasmVersion } = getKernelProbeAssets(options.paths || KERNEL_PROBE_ASSET_PATHS, PROBE_ORDERS);
   const rounds = Math.max(10, Math.trunc(options.rounds ?? 35));
   const warmupRounds = Math.min(rounds - 1, Math.trunc(options.warmupRounds ?? 5));
   const t0 = Date.now();
-  const hrt = typeof performance !== 'undefined' && typeof performance.now === 'function'
-    ? () => performance.now() * 1e6
-    : () => Number(process.hrtime.bigint());
+  const tStartNs = hrtNs();
+  const timesUs = new Float64Array(frames.length);
 
   function runOnce(name) {
     const api = new WebAssembly.Instance(mods[name], {}).exports;
-    const times = [];
     for (let i = 0; i < frames.length; i += 1) {
       const frame = frames[i];
       const ptr = api.alloc(frame.length);
       new Uint8Array(api.memory.buffer, ptr, frame.length).set(frame);
-      const t = hrt();
+      const t = hrtNs();
       api.kernel_step(ptr, frame.length);
-      times.push((hrt() - t) / 1000);
+      timesUs[i] = (hrtNs() - t) / 1000;
     }
-    return times;
+    return timesUs;
   }
 
   const samples = Object.fromEntries(PROBE_ORDERS.map((n) => [n, { timer: [], elixir: [], deck: [], battle: [], total: [] }]));
@@ -108,12 +430,12 @@ export function runKernelStepProbe(options = {}) {
     const s = samples[name];
     byVersion[name] = {
       runs: s.timer.length,
-      timer9MedUs: +median(s.timer).toFixed(1),
-      elixir3MedUs: +median(s.elixir).toFixed(1),
-      deckUs: +median(s.deck).toFixed(1),
-      battleUs: +median(s.battle).toFixed(1),
-      idle16TotalUs: +median(s.total).toFixed(1),
-      aggregate18Us: +(median(s.total) + median(s.deck) + median(s.battle)).toFixed(1),
+      timer9MedUs: +upperMedian(s.timer).toFixed(1),
+      elixir3MedUs: +upperMedian(s.elixir).toFixed(1),
+      deckUs: +upperMedian(s.deck).toFixed(1),
+      battleUs: +upperMedian(s.battle).toFixed(1),
+      idle16TotalUs: +upperMedian(s.total).toFixed(1),
+      aggregate18Us: +(upperMedian(s.total) + upperMedian(s.deck) + upperMedian(s.battle)).toFixed(1),
     };
   }
   const current = byVersion[wasmVersion];
@@ -132,18 +454,32 @@ export function runKernelStepProbe(options = {}) {
   const lower = (100 - thresholdPct) / 100;
   const upper = (100 + thresholdPct) / 100;
   const pass = ratioValues.every((r) => r >= lower && r <= upper);
+  const elapsedMs = +( (hrtNs() - tStartNs) / 1e6 ).toFixed(2);
   return {
     mode: 'kernel_step-38frame-41fca03-vs-405bc22',
+    method: PROBE_METHOD_LEGACY,
+    deviationBasis: 'current-upperMedian-vs-frozen-baseline-405bc22（非 post/pre 比值；post/pre 见 wrapper outerMeta.inLockPostDriftRatio）',
     label,
     ts: new Date(t0).toISOString(),
-    elapsedMs: Date.now() - t0,
+    endedAt: new Date(t0 + Math.round(elapsedMs)).toISOString(),
+    elapsedMs,
     frames: frames.length,
     rounds,
     warmupRounds,
+    byVersion,
+    rawMeasuredSamplesUs: Object.fromEntries(PROBE_ORDERS.map((n) => [n, {
+      timer9: samples[n].timer.map((v) => +v.toFixed(1)),
+      elixir3: samples[n].elixir.map((v) => +v.toFixed(1)),
+      idle16: samples[n].total.map((v) => +v.toFixed(1)),
+      deck: samples[n].deck.map((v) => +v.toFixed(1)),
+      battle: samples[n].battle.map((v) => +v.toFixed(1)),
+      aggregate18: samples[n].total.map((v, i) => +(v + samples[n].deck[i] + samples[n].battle[i]).toFixed(1)),
+    }])),
     current,
     baseline,
     ratios,
     ratioValues,
+    deviationsPct,
     primaryUs: current.aggregate18Us,
     maxDeviationPct,
     thresholdPct,
@@ -151,27 +487,17 @@ export function runKernelStepProbe(options = {}) {
   };
 }
 
-export function runCpuLoopProbe({ label = 'cpu-loop-probe', iterations = 12000000, reps = 5 } = {}) {
+export function runCpuLoopProbeLegacy({ label = 'cpu-loop-probe', iterations = 12000000, reps = 5 } = {}) {
   const t0 = Date.now();
-  const runOne = () => {
-    let acc = 0;
-    const start = performance.now();
-    for (let i = 0; i < iterations; i += 1) {
-      acc = (acc + Math.imul((i ^ (acc & 1023)) >>> 0, 2654435761)) | 0;
-      acc ^= acc >>> 13;
-    }
-    const ms = performance.now() - start;
-    if (acc === 0x7fffffff) globalThis.__probeSink = acc;
-    return +ms.toFixed(3);
-  };
-  runOne();
+  runLegacyCpuLoopOne(iterations);
   const timesMs = [];
-  for (let i = 0; i < reps; i += 1) timesMs.push(runOne());
-  const medMs = median(timesMs);
+  for (let i = 0; i < reps; i += 1) timesMs.push(runLegacyCpuLoopOne(iterations));
+  const medMs = upperMedian(timesMs);
   const deviationsPct = timesMs.map((t) => +(((t - medMs) / medMs) * 100).toFixed(2));
   const maxDeviationPct = Math.max(...deviationsPct.map((x) => Math.abs(x)));
   return {
     mode: 'node-cpu-fixed-loop',
+    method: PROBE_METHOD_LEGACY,
     label,
     ts: new Date(t0).toISOString(),
     elapsedMs: Date.now() - t0,
@@ -180,8 +506,23 @@ export function runCpuLoopProbe({ label = 'cpu-loop-probe', iterations = 1200000
     primaryMs: medMs,
     primaryUs: medMs * 1000,
     maxDeviationPct: +maxDeviationPct.toFixed(2),
+    thresholdPct: 25,
     pass: true,
   };
+}
+
+export function runKernelStepProbe(options = {}) {
+  const method = normalizeProbeMethod(options?.method);
+  return method === PROBE_METHOD_LEGACY
+    ? runKernelStepProbeLegacy(options)
+    : runKernelStepProbeV2(options);
+}
+
+export function runCpuLoopProbe(options = {}) {
+  const method = normalizeProbeMethod(options?.method);
+  return method === PROBE_METHOD_LEGACY
+    ? runCpuLoopProbeLegacy(options)
+    : runCpuLoopProbeV2(options);
 }
 
 export function sampleLoadAverageSync({ seconds = 0 } = {}) {

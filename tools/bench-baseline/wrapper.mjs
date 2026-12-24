@@ -13,6 +13,12 @@ import {
   sleepMs,
 } from './os-tools.mjs';
 import { runKernelStepProbe, runCpuLoopProbe } from './probe.mjs';
+import {
+  PROBE_METHOD_SEGMENTED_V2,
+  KERNEL_PROBE_V2_METHOD,
+  CPU_PROBE_V2_METHOD,
+  normalizeProbeMethod,
+} from './probe-sampling.mjs';
 import { evaluateWindowValid } from './lock-lib.mjs';
 import { resolveTyporaRoot, resolveGamesRoot, checkTyporaBaselineIntegrity, loadBaselineManifest, getMainCheckoutRoot } from './paths.mjs';
 import { buildClashRoyaleBaseline } from './build-and-serve.mjs';
@@ -32,6 +38,9 @@ export const PROTOCOL_POLICY = Object.freeze({
   driftRatioMin: 0.75,
   driftRatioMax: 1.25,
   maxLoadPct: 60,
+  probeMethod: PROBE_METHOD_SEGMENTED_V2,
+  probeMethodFrozenRules: KERNEL_PROBE_V2_METHOD,
+  cpuProbeMethodFrozenRules: CPU_PROBE_V2_METHOD,
   minSampleCounts: Object.freeze({ 'cold-deck': 8, 'cold-battle': 8, 'steady-deck': 16, 'steady-battle': 16 }),
 });
 
@@ -52,6 +61,7 @@ export function parseWrapperArgs(argv) {
     seed: 1592594996,
     skipTraceDiagnostic: false,
     skipBuild: false,
+    probeMethod: PROBE_METHOD_SEGMENTED_V2,
   };
   for (let i = 2; i < argv.length; i += 1) {
     const a = argv[i];
@@ -70,6 +80,7 @@ export function parseWrapperArgs(argv) {
     else if (a === '--seed') out.seed = Number(argv[++i] || 1592594996);
     else if (a === '--skip-trace-diagnostic') out.skipTraceDiagnostic = true;
     else if (a === '--skip-build') out.skipBuild = true;
+    else if (a === '--probe-method') out.probeMethod = normalizeProbeMethod(argv[++i] || '');
     else throw new Error(`未知 wrapper 参数: ${a}`);
   }
   return out;
@@ -172,6 +183,7 @@ export async function runWrapper(options) {
 
   const token = crypto.randomBytes(16).toString('hex');
   const wrapperPid = process.pid;
+  const probeMethod = normalizeProbeMethod(cli.probeMethod);
   const startedAtMs = Date.now();
   const outerMeta = {
     schemaVersion: 1,
@@ -235,8 +247,8 @@ export async function runWrapper(options) {
     windowValidChecks: {},
   };
 
-  // 锁前 CPU 探针（纯 Node 固定循环，约 0.4s）
-  const outerPreCpu = runCpuLoopProbe({ label: `outer-pre-cpu-${cli.runTag}` });
+  // 锁前 CPU 探针（纯 Node 确定性工作负载，采样次数与取值规则跑窗前冻结）
+  const outerPreCpu = runCpuLoopProbe({ label: `outer-pre-cpu-${cli.runTag}`, method: probeMethod });
   outerMeta.probes.outerPreCpu = outerPreCpu;
 
   // 2. 严格排空循环（最长 20min；连续 2 轮间隔 5s 满足才放行）
@@ -274,9 +286,9 @@ export async function runWrapper(options) {
   // 锁外 pre-lock kernel_step 水位预探针（建锁前检查宿主吞吐基线，最多 3 次尝试；不通过则不建锁）
   const preLockMaxAttempts = PROTOCOL_POLICY.preLockProbeMaxAttempts;
   for (let attempt = 1; attempt <= preLockMaxAttempts; attempt += 1) {
-    const p = runKernelStepProbe({ label: `pre-lock-${cli.runTag}-${attempt}`, thresholdPct: PROTOCOL_POLICY.preLockProbeMaxDeviationPct });
+    const p = runKernelStepProbe({ label: `pre-lock-${cli.runTag}-${attempt}`, thresholdPct: PROTOCOL_POLICY.preLockProbeMaxDeviationPct, method: probeMethod });
     outerMeta.probes.preLockAttempts.push(p);
-    process.stdout.write(`[wrapper] pre-lock probe ${attempt}/${preLockMaxAttempts} maxDev=${p.maxDeviationPct}% pass20=${p.pass}\n`);
+    process.stdout.write(`[wrapper] pre-lock probe ${attempt}/${preLockMaxAttempts} method=${probeMethod} maxDev=${p.maxDeviationPct}% pass=${p.pass} hostLoadDuring=${p.hostLoadPctDuringProbe ?? '?'}%\n`);
     if (p.maxDeviationPct < PROTOCOL_POLICY.preLockProbeMaxDeviationPct) {
       outerMeta.probes.preLock = p;
       break;
@@ -349,10 +361,10 @@ export async function runWrapper(options) {
     outerMeta.preChromeCount = getChromeProcessCount();
     process.stdout.write(`[wrapper] 建锁后立即复核 preSlotsBeforeLock=${outerMeta.preSlotsBeforeLock} preChromeCount=${outerMeta.preChromeCount}\n`);
 
-    // 锁内 pre-window kernel_step 探针（单次，固定口径，不与 post 不对称重跑）
-    const preWindow = runKernelStepProbe({ label: `pre-window-${cli.runTag}`, thresholdPct: 25 });
+    // 锁内 pre-window kernel_step 探针（单窗固定采样协议，事先冻结，不与 post 不对称重跑）
+    const preWindow = runKernelStepProbe({ label: `pre-window-${cli.runTag}`, thresholdPct: 25, method: probeMethod });
     outerMeta.probes.preWindow = preWindow;
-    process.stdout.write(`[wrapper] in-lock preWindow maxDev=${preWindow.maxDeviationPct}% aggregate18Us=${preWindow.current?.aggregate18Us}\n`);
+    process.stdout.write(`[wrapper] in-lock preWindow method=${probeMethod} maxDev=${preWindow.maxDeviationPct}% aggregate18Us=${preWindow.current?.aggregate18Us} hostLoadDuring=${preWindow.hostLoadPctDuringProbe ?? '?'}%\n`);
 
     if (outerMeta.preChromeCount !== 0 || outerMeta.preSlotsBeforeLock !== 0) {
       outerMeta.fatalError = `建锁后复核非 0: preChromeCount=${outerMeta.preChromeCount} preSlotsBeforeLock=${outerMeta.preSlotsBeforeLock}，按协议立即释放锁作废`;
@@ -437,15 +449,15 @@ export async function runWrapper(options) {
       outerMeta.baselineIntegrityAfter = runnerResult.bare?.baselineIntegrityAfter || null;
     }
 
-    // 锁内 post-window kernel_step 探针（单次，事先冻结规则，无论结果好坏绝不补跑）
+    // 锁内 post-window kernel_step 探针（单窗固定采样协议，事先冻结规则，无论结果好坏绝不补跑）
     if (outerMeta.lockCreatedByWrapper) {
-      const postWindow = runKernelStepProbe({ label: `post-window-${cli.runTag}`, thresholdPct: 25 });
+      const postWindow = runKernelStepProbe({ label: `post-window-${cli.runTag}`, thresholdPct: 25, method: probeMethod });
       outerMeta.probes.postWindow = postWindow;
       const preW = outerMeta.probes.preWindow;
       outerMeta.inLockPostDriftRatio = preW && preW.primaryUs && postWindow.primaryUs
         ? +(postWindow.primaryUs / preW.primaryUs).toFixed(4)
         : null;
-      process.stdout.write(`[wrapper] in-lock postWindow（单次）maxDev=${postWindow.maxDeviationPct}% post/pre=${outerMeta.inLockPostDriftRatio}\n`);
+      process.stdout.write(`[wrapper] in-lock postWindow method=${probeMethod} maxDev=${postWindow.maxDeviationPct}% post/pre=${outerMeta.inLockPostDriftRatio} hostLoadDuring=${postWindow.hostLoadPctDuringProbe ?? '?'}%\n`);
     }
 
     // 释放前再次核对锁所有权，只有 token/pid 一致才执行 rename
@@ -462,7 +474,7 @@ export async function runWrapper(options) {
     outerMeta.lockReleaseInfo = rel;
 
     // 锁已释放后跑锁外 CPU post 探针
-    const outerPostCpu = runCpuLoopProbe({ label: `outer-post-cpu-${cli.runTag}` });
+    const outerPostCpu = runCpuLoopProbe({ label: `outer-post-cpu-${cli.runTag}`, method: probeMethod });
     outerMeta.probes.outerPostCpu = outerPostCpu;
     outerMeta.outerPostDriftRatio = outerPreCpu && outerPostCpu && outerPreCpu.primaryMs
       ? +(outerPostCpu.primaryMs / outerPreCpu.primaryMs).toFixed(4)

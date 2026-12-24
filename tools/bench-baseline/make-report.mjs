@@ -86,7 +86,17 @@ export function renderMarkdownReport(reportJson, options = {}) {
   lines.push('```');
   lines.push('');
   const probes = reportJson.probes || meta.probes || {};
-  lines.push(`- 探针水位明细：锁外 pre-lock \`maxDeviationPct=${probes.preLock?.maxDeviationPct ?? '—'}%\`；锁内 preWindow \`maxDeviationPct=${probes.preWindow?.maxDeviationPct ?? '—'}%\`（aggregate18Us=\`${probes.preWindow?.primaryUs ?? '—'}\`）；锁内 postWindow（单次、事先冻结不重跑）\`maxDeviationPct=${probes.postWindow?.maxDeviationPct ?? '—'}%\`（aggregate18Us=\`${probes.postWindow?.primaryUs ?? '—'}\`）。`);
+  const probeDesc = (p, fallbackLabel) => {
+    if (!p) return fallbackLabel;
+    const m = p.method || 'legacy';
+    const detail = m === 'segmented-median-v2'
+      ? (p.passesPerSegment && p.segmentAggregatesUs
+        ? `方法=${m}（K=${p.segmentCount || 9} 段 × 每段 ${p.passesPerSegment || 5} pass 段内中位→段间中位，预热 CV<3% 轮数区间 ${p.warmupMinRounds || 6}..${p.warmupMaxRounds || 20}，事先冻结不重跑）`
+        : `方法=${m}（CPU 循环回退/纯 CPU 探针，K=${p.segmentCount || 9} 段 × 每段 ${p.passesPerSegment || 5} pass 中位数）`)
+      : `方法=${m}（35 轮 5 版本交错、41fca03 取 30 次上中位数）`;
+    return `相对冻结基线 \`maxDeviationPct=${p.maxDeviationPct}%\` (${detail})（aggregate18Us=\`${p.primaryUs ?? '—'}\`）`;
+  };
+  lines.push(`- 探针水位明细：锁外 pre-lock \`maxDeviationPct=${probes.preLock?.maxDeviationPct ?? '—'}%\`；锁内 preWindow ${probeDesc(probes.preWindow)}；锁内 postWindow ${probeDesc(probes.postWindow)}。`);
   if (meta.fatalError) lines.push(`- fatalError：\`${String(meta.fatalError).replace(/`/g, "'")}\``);
   lines.push('');
 
