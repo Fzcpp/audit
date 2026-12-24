@@ -708,7 +708,7 @@ scene.js:4136  if (numbers) for (const raw of numbers) margin = Math.max(margin,
 | 其它 M1/M2 统一数字（引用不新定） | 冷挂载峰值 `frameMs ≤20ms`；HUD L1 `kernel_step=0`/`measureText=0`/单槽 JS `≤0.05ms`；盒 ≤0.5px、`inkMassMax=0.15` 不放宽；`DPR=1/2` 双测；两臂停稳 `delta>4=0`/`maxDelta≤2`；M2 冷卡组峰值 ≤20–25ms、总墙钟 ≤40–50ms；9 款 `pageerror=0`；熔断同组件 1 秒 L3 >5 次钉至离屏；回退探测 O(变更槽数) | §0.2、§0.3、§12.1；详细门表在 06 |
 | 双像素靶契约 | 靶 A（同引擎 IR vs 旧管线：`delta>4=0`/`maxDelta≤2`，仅停稳）；靶 B（IR vs Chrome 原版：golden 只来自 Chrome，paint/inkMass/blob，`inkMassMax=0.15`，报告 AA 差异）；E1 保持集 / E2 修正集分离 | §0.2；与 06、08 及 `DECISIONS.md` 对应条目一致 |
 | 交叉链接文件名 | `00-VISION-AND-BOUNDARIES.md`、`01-ARCHITECTURE-OVERVIEW.md`、`02-IR-SPEC-AND-SLOTS.md`、`04-LAYOUT-AND-TEXT-PIPELINE.md`、`05-DOM-BRIDGE-AND-FALLBACK.md`、`06-QUALITY-GATES-AND-MILESTONES.md`、`07-WEIXIN-PLATFORM-CONSTRAINTS.md`、`08-BASELINE-DIVERGENCES.md`、`09-CURRENT-STATUS-AND-ROADMAP.md`、`10-ENGINEERING-HANDBOOK.md`、`11-EVIDENCE-LEDGER.md`、`DECISIONS.md` | 文内链接只用白名单 13 篇（`00`～`11` 与 `DECISIONS.md`，不含本篇自身文件名）中的精确文件名（相对同目录） |
-| M21 批 A 原型实测（2026-12-24） | draw=6（数据 3 + stencil 模板 3）/ `useProgram`=1 / 每帧 uniform 与 FBO=0 / 无脏 `bufferSubData`=0；更新 7 次 112B；K=200 均摊 JS 0.1060ms（DPR1）/ 0.1150ms（DPR2，含 instrumentation，非 ≤0.05ms 证明）；`paintDiffRatio` 0.0185%/0.0066%、`maxDelta` 186/166——**像素未过 M1 门** | §13；详见 [11-EVIDENCE-LEDGER.md](11-EVIDENCE-LEDGER.md)，原型报告 `reports/m1/BATCH-PROTOTYPE-REPORT.md` |
+| M21 批 A 原型实测（2026-12-24，历史口径）；**M47 对齐复测已更新像素子项结论** | M21 历史：draw=6（数据 3 + stencil 模板 3）/ `useProgram`=1 / 每帧 uniform 与 FBO=0 / 无脏 `bufferSubData`=0；更新 7 次 112B；K=200 均摊 JS 0.1060/0.1150ms（含插桩非 ≤0.05ms 证明）；未涂白 `maxDelta` 186/166。**M47 实测更新**：基线 `oldPipeline` 对 Chrome 自身未涂白 `maxDelta` 也为 215（属 stencil 硬切 vs Skia AA 跨引擎差，官方 `vsChrome` `paint=0/blob=0` PASS）；`irAlignedTemplate` 双 DPR（base/updated）官方 `vsChrome` 与内部 `irVsOld`（`delta>4=0/maxDelta=0`）**全 PASS 且 draw=6 不变**（无文本夹具，非完整 M1 门） | §13 与 §13.4 注记；详见 [11-EVIDENCE-LEDGER.md](11-EVIDENCE-LEDGER.md) §4 与 §7，报告 `reports/m1/BATCH-PROTOTYPE-REPORT.md` 与 `reports/pixel-gates/PIXEL-GATES-REPORT.md` |
 
 ### 12.3 本文标记为【未证实待验】/【估算/推断】的关键不确定点（M0/M1/M2 必须闭环）
 
@@ -802,9 +802,15 @@ scene.js:4136  if (numbers) for (const raw of numbers) margin = Math.max(margin,
 - **靶 A（同引擎 IR vs typora 旧管线，停稳 `delta>4=0`、`maxDelta≤2`）**：本原型尚未对 typora 旧管线跑该对拍；并且若 stencil 采用「`a>0` 即写」的 1-bit 模板而旧管线模板也含 AA 样本覆盖差异或反之，圆角 `clipSetId` 边界预期不能达到 `delta>4=0/maxDelta≤2`，必须在统一模板写入规则下重测。
 - **靶 B（对 Chrome golden / 原版 Chrome 参照，`paint`/`inkMass`/`blob`、`inkMassMax=0.15` 不放宽）**：本夹具虽无文本且非游戏 golden，但存在 `maxDelta=186`（DPR1）/`166`（DPR2）、最大连通块 17px/35px、`diffAny` 18.16%/17.90%，说明局部高对比边缘仍有大偏差，不能宣称像素等价通过。即使 `inkMass` 因小面积而可能低于 0.15，局部尖刺与 1-bit stencil 硬边在真实卡牌/圆角容器上必须专项处置并如实报告。
 
-### 13.4 像素尖刺专项排查步骤与无插桩耗时复测计划【待执行】
+### 13.4 像素尖刺专项排查的后续执行结果（M47 已实测闭合根因）与剩余正式门缺口
 
-以下步骤按顺序执行，全部属于后续原型修正任务（**尚未执行，严禁写成已完成**）：
+> **后续执行注记（MS1 刷新，M47 已合入主干 merge `2cbc7bf`）**：本节下方保留的 4 步排查计划是 **M21 当时（M47 之前）拟定的待执行清单**，原文留作历史脉络；其中**步骤①～③的机理假设与靶 A 对拍已由 M47 在独立目录 `prototypes/pixel-gates/` + `tools/pixel-gates/` 实测执行并给出结论**（报告 `reports/pixel-gates/PIXEL-GATES-REPORT.md` 与 `pixel-gates-results.json`，完整账本见 [`11-EVIDENCE-LEDGER.md`](11-EVIDENCE-LEDGER.md) §7）：
+> - **未改模板的 `irOriginal`（原 M21 臂）**：在腾讯云 SwiftShader 下对官方 `vsChrome`（涂白强梯度边缘后判 `paint`/`blob`）也是 `paint=0, blob=0` PASS；但其 `irVsOld`（对真实基线 `renderer.js` 旧臂）在 **DPR2 FAIL**（base `delta>4=24331, maxDelta=215, diffPixels=29685`；updated `24119 / 215 / 29453`），DPR1 PASS（`0 / 1 / 1426`）。根因正如下方步骤②推测方向并已被逐像素证实——`irOriginal` shader 把数据 SDF `v_pos` 乘了 `u_scale=dpr`（设备像素），而基线 `renderer.js` 的 `v_pos`/`u_size`/`insetFill` 全在 **CSS 逻辑像素**下算；另有 `card1.halo` alpha `0.55` 未做基线 `round(a*255)/255` 量化（产生 1426 个 `delta=1`）。
+> - **历史 `maxDelta=186/166`（本次环境 `215`）的性质**：基线 `oldPipeline` 自己对 Chrome `fixture.html` 的未涂白 `maxDelta` 也是 **215（DPR1/DPR2）**，官方 `vsChrome` 同样 `paint=0/blob=0` PASS——它是 4×MSAA stencil `INCR`/`EQUAL` 二值模板硬切与 Chrome Skia 圆角连续 AA 在强梯度边缘上的跨引擎固有差，官方门按涂白后的 `paint`/`blob` 判，不拿未涂白 `maxDelta` 当判据。
+> - **对齐模板公式后的 `irAlignedTemplate`**（模板复用 `PRIM_MODE.FILL` CSS px `insideRounded`+`discard`、数据 SDF/渐变回 CSS px、`RING` alpha 量化 `floor(a*255+0.5)/255`）：base 与 updated 双状态下 DPR1/DPR2 **官方 `vsChrome` 全 PASS（`paint=0, blob=0, maxBoxDelta=0`，32/32 盒）**且**内部 `irVsOld` 全 PASS（`delta>4=0, maxDelta=0, diffPixels=0`）**；总 draw 保持 **6** 不变（数据 instanced 3 + stencil 模板 3，`useProgram=1`、`bindFramebuffer=0`、uniform=3），负对照与包装器自检均 PASS。
+> - **因此下方步骤①～③关于「需排查 M21 尖刺来源 / 靶 A 能否消掉差异」的问题已得到实证回答；下方原 4 步清单文字保留不改写以便追溯。仍需强调未完成项**：M47 夹具**无文本**（`ink`/`inkMass` = `notApplicable`，不能替代 `inkMassMax=0.15`/`inkMax=0.5` 验收）、不含 backdrop/pass 岛与真游戏组件；**步骤④（正式 `windowValid=true` 无插桩单槽 L1 ≤0.05ms 与 M1 冷挂载/GL 四档/滚动 backdrop `drawMs` 门）在正式 `mountIR` 管线上仍未验收通过**（M35 原型为非独占参考窗且未接布局内核，见 `11` §5.1）。
+
+以下为 M21 当时拟定的原始排查清单（历史留档，执行结果见上方注记）：
 
 1. **步骤①：用 diff PNG 与 bbox 逐像素聚类，精确映射到具体 primitive**
    - 读取 `reports/m1/batch-prototype/dpr1/diff.png`、`diff-updated.png` 与 `dpr2/` 同名 PNG（以及原始 `fixture.png`/`prototype.png`），不只看 4 连通块总数：把 `maxΔ>4` 像素连同周围 8 邻域按「所属 clip shape / 圆角弧段（外左上、外右上、内右下等）/ 边直线」做空间聚类。

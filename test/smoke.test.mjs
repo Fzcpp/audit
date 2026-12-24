@@ -188,7 +188,7 @@ test('关键跨文档统一口径锚点在各文档就位', () => {
   assert.ok(readme.includes('git rev-parse --path-format=absolute --git-common-dir'), 'README 须写明 Tower worktree 下 git-common-dir 回退定位');
   assert.ok(readme.includes('npm run m0:template-scan'));
 
-  for (const n of Array.from({ length: 20 }, (_, i) => String(i + 1).padStart(3, '0'))) {
+  for (const n of Array.from({ length: 21 }, (_, i) => String(i + 1).padStart(3, '0'))) {
     assert.ok(decisions.includes(`ADR-${n}`), `DECISIONS.md 缺少 ADR-${n}`);
   }
 

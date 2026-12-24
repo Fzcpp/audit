@@ -1,0 +1,824 @@
+{
+  "schemaVersion": "audit-ms1-audit-1",
+  "mission": "M73",
+  "milestone": "MS1",
+  "executionMode": "pure-node-no-browser",
+  "pathConvention": "所有路径均相对 audit/ 根目录（仓库相对标签），不含机器绝对路径",
+  "summary": {
+    "gate1Status": "pass",
+    "gate2Status": "pending-m71",
+    "gate3Status": "pass",
+    "gate4Status": "evidence-collected-with-scope-limits",
+    "gate5Status": "open-items-documented",
+    "gate6Status": "pass",
+    "m34WindowValid": false,
+    "m71MergedInCheckout": false,
+    "ms1DataFlowScenariosPass": true
+  },
+  "gates": {
+    "gate1": {
+      "id": 1,
+      "name": "独立自包含与运行时零 node: 导入",
+      "status": "pass",
+      "runtimeSrcScannedFileCount": 83,
+      "runtimeSrcNodeImportCount": 0,
+      "runtimeSrcNodeImportSpecifiers": [],
+      "runtimeSrcNodeImports": [],
+      "cratesWasmPresentInCheckout": [],
+      "cratesWasmCount": 0,
+      "gitLsFilesCheckedCount": 599,
+      "trackedTargetPathCount": 0,
+      "trackedTargetPaths": [],
+      "trackedFontBinaryCount": 0,
+      "trackedFontBinaryPaths": [],
+      "evidenceFiles": [
+        "src/",
+        "crates/"
+      ]
+    },
+    "gate2": {
+      "id": 2,
+      "name": "自有 Rust 内核与自有字体 shaping",
+      "status": "pending-m71",
+      "missingComponents": [
+        "m71-layout-kernel",
+        "m72-font-shaper"
+      ],
+      "pendingTag": "pending-m71",
+      "layoutKernel": {
+        "crateDirPresent": false,
+        "cargoTomlPresent": false,
+        "wasmPresent": false,
+        "wasmRelativePath": "crates/audit-layout-kernel/dist/audit_layout_kernel.wasm",
+        "jsSessionPresent": false,
+        "jsSessionRelativePath": "kernel/session.mjs",
+        "merged": false,
+        "testFilesPresent": [],
+        "testFileCount": 0
+      },
+      "fontShaper": {
+        "crateDirPresent": false,
+        "cargoTomlPresent": false,
+        "wasmPresent": false,
+        "wasmRelativePath": "crates/audit-font-shaper/dist/audit_font_shaper.wasm",
+        "jsLoaderRelativePaths": [],
+        "merged": false,
+        "testFilesPresent": [],
+        "testFileCount": 0
+      },
+      "crateTestsRun": {
+        "executed": false,
+        "fileCount": 0,
+        "totalTests": 0,
+        "totalPass": 0,
+        "totalFail": 0,
+        "totalSkipped": 0,
+        "allExitZero": false,
+        "perFileResults": []
+      },
+      "crateOnlySummary": {
+        "fileCount": 0,
+        "allExitZero": false
+      },
+      "ms1KernelIntegrationTest": {
+        "file": "test/ms1/rust-kernel-integration.test.mjs",
+        "executed": false,
+        "passed": false,
+        "reason": "M71 kernel not merged in this checkout (condition test also skipped in test runner)"
+      },
+      "siblingCheckoutObservation": null,
+      "evidenceFiles": [
+        "crates/audit-layout-kernel/dist/audit_layout_kernel.wasm",
+        "kernel/session.mjs",
+        "crates/audit-font-shaper/dist/audit_font_shaper.wasm"
+      ]
+    },
+    "gate3": {
+      "id": 3,
+      "name": "端到端组装真实数据流（场景 A–D，纯 Node）",
+      "status": "pass",
+      "l2Mode": "real-lk2",
+      "l2BridgePresent": true,
+      "air1Loading": {
+        "compiledIr": {
+          "ok": true,
+          "validationOk": true,
+          "byteLength": 6288,
+          "templateCount": 11,
+          "slotCount": 28
+        },
+        "lk2Prebake": {
+          "present": true,
+          "ok": true,
+          "validationOk": true,
+          "byteLength": 20292,
+          "templateCount": 11,
+          "slotCount": 28
+        },
+        "pipelineCompiledStateAir1": {
+          "validationOk": true,
+          "byteLength": 2256,
+          "stateCount": 4
+        },
+        "sceneInitialDrawCalls": 1,
+        "sceneInitialInstancedDrawCalls": 1,
+        "sceneInitialInstanceCount": 6
+      },
+      "checks": {
+        "scenarioA": true,
+        "scenarioB": true,
+        "scenarioC": true,
+        "scenarioD": true
+      },
+      "scenarios": {
+        "A": {
+          "openDeckTwoWrites": {
+            "writeActions": [
+              "keyed-reconcile",
+              "patch-slots"
+            ],
+            "mergedDomCommitCalls": 1,
+            "mergedReconcileCalls": 1,
+            "mergedCoalescedCount": 1,
+            "mergedDomOps": 5,
+            "unmergedDomCommitCalls": 2,
+            "unmergedDomOps": 7,
+            "unmergedPerWrite": [
+              {
+                "index": 0,
+                "action": "keyed-reconcile",
+                "path": "reconcile-bridge",
+                "domOpCount": 5,
+                "textWrites": 0,
+                "stateWrites": 0,
+                "slotUpdateCount": 0,
+                "kinds": []
+              },
+              {
+                "index": 1,
+                "action": "patch-slots",
+                "path": "slot-patch",
+                "domOpCount": 2,
+                "textWrites": 1,
+                "stateWrites": 1,
+                "slotUpdateCount": 2,
+                "kinds": [
+                  "class",
+                  "text"
+                ]
+              }
+            ],
+            "domCommitRatio": 0.5,
+            "domWorkloadRatio": 0.7142857142857143
+          },
+          "pureTextFiveWrites": {
+            "writeActions": [
+              "patch-slots",
+              "patch-slots",
+              "patch-slots",
+              "patch-slots",
+              "patch-slots"
+            ],
+            "slotUpdateCounts": [
+              1,
+              1,
+              1,
+              1,
+              1
+            ],
+            "slotKinds": [
+              [
+                "text"
+              ],
+              [
+                "text"
+              ],
+              [
+                "text"
+              ],
+              [
+                "text"
+              ],
+              [
+                "text"
+              ]
+            ],
+            "unmergedDomCommitCalls": 5,
+            "unmergedDomOps": 5,
+            "unmergedTextWrites": 5,
+            "mergedDomCommitCalls": 1,
+            "mergedReconcileCalls": 0,
+            "mergedCoalescedCount": 4,
+            "mergedSlotUpdates": 1,
+            "mergedTextWrites": 1,
+            "mergedStateWrites": 0,
+            "pureTextShortCircuit": true,
+            "fingerprintMatchesTarget": true,
+            "layoutDeltaCalls": 0,
+            "kernelSteps": 0,
+            "domCommitReductionRatio": 0.2,
+            "slotWriteReductionRatio": 0.2,
+            "beforeAfterDomWorkRatio": "1/5"
+          },
+          "mixedClassAndTextFiveWrites": {
+            "unmergedDomCommitCalls": 5,
+            "unmergedDomOps": 18,
+            "mergedDomCommitCalls": 1,
+            "mergedReconcileCalls": 0,
+            "mergedCoalescedCount": 4,
+            "mergedPath": "slot-patch",
+            "mergedAction": "patch-slots",
+            "mergedDomOps": 2,
+            "hasStateChange": true,
+            "finalDomContainsLastSuffix": true
+          }
+        },
+        "B": {
+          "totalSlotUpdates": 600,
+          "timerUpdates": 300,
+          "elixirUpdates": 300,
+          "l1WritesDelta": 600,
+          "l1TierAcceptedWrites": 600,
+          "layoutDeltaCallsDelta": 0,
+          "layoutDeltaCallsFieldDelta": 0,
+          "kernelStepsDelta": 0,
+          "kernelStepCountDelta": 0,
+          "bridgeSendDeltaRequestsDelta": 0,
+          "bridgeKernelDeltaCallsDelta": 0,
+          "bufferSubDataCallsInMockGL": 305,
+          "bufferSubDataBytesInMockGL": 30480,
+          "maxSingleBufferSubDataBytes": 256,
+          "pipelineUploadedBytesFieldDelta": 30480,
+          "finalFlushUploadedBytes": 0,
+          "totalGpuPoolByteLength": 4096,
+          "scenePoolByteLength": 1536,
+          "fullPoolUploadBaselineBytes": 2457600,
+          "timerPoolFullUploadBaselineBytes": 1228800,
+          "incrementalVsFullPoolBaselinePct": 1.240234375,
+          "incrementalVsFixedPoolSlotBaselinePct": 2.48046875,
+          "timing": {
+            "K": 100,
+            "pipelineBatchRepetitions": 20,
+            "pipelineFullSlotPathElapsedMs": 872.1066999999999,
+            "pipelineFullSlotPathAmortizedMs": 0.43605334999999995,
+            "pipelineFullSlotPathBatchMedianMs": 44.671400000000176,
+            "pureSlotK": 100,
+            "pureSlotBatchRepetitions": 40,
+            "pureSlotTotalElapsedMs": 46.85239999999976,
+            "pureSlotAmortizedPerUpdateMs": 0.011713099999999942,
+            "pureSlotBatchMedianPerUpdateMs": 0.011341999999999644,
+            "timerResolutionMs": 0.001,
+            "quantizationWarning": false,
+            "timerNote": "Node v20+ performance.now() 实际分辨率约 1us (0.001ms)，此处 timerResolutionMs 取保守 0.001ms；纯 L1 槽更新路径为 runtime.updateTextSlot（M20 定宽隔离槽 SET_F32/SET_U32 + content 字符串驻留表），管线级路径另含 M53 text-pack 字形实例打包与 uploader staging 写入（不含 GL flush）。measureBatchLoop 固定写同值会触发 same-value 短路，仅作探针记录不作均摊依据",
+            "measureBatchLoopProbeResult": {
+              "perUpdateMs": 0.5993375999999998,
+              "summary": {
+                "median": 0.5897744999999985
+              }
+            },
+            "hardGateSlotJsMs": 0.05
+          },
+          "m1PerfGateEvaluation": {
+            "overallPass": false,
+            "gateSubsetPass": true,
+            "partial": true,
+            "passedCount": 3,
+            "failedCount": 0,
+            "note": "M68 evaluateM1Gates 子集评估：windowValid/exclusiveWindow 设为 true 仅用于让门规则引擎按数值容差裁决本管线 Node 侧数据流子集，不代表 MS1 正式干净浏览器窗已达标（正式 windowValid 见闸 5）",
+            "gates": [
+              {
+                "gateId": "hud-l1-kernel-step",
+                "status": "pass",
+                "pass": true,
+                "value": null,
+                "threshold": 0,
+                "reason": "ok"
+              },
+              {
+                "gateId": "hud-l1-measure-text",
+                "status": "pass",
+                "pass": true,
+                "value": null,
+                "threshold": 0,
+                "reason": "ok"
+              },
+              {
+                "gateId": "hud-l1-slot-js-ms",
+                "status": "pass",
+                "pass": true,
+                "value": null,
+                "threshold": 0.05,
+                "reason": "ok"
+              }
+            ]
+          }
+        },
+        "C": {
+          "totalScrollWrites": 30,
+          "finalScrollTop": 120,
+          "initialCleanRead": {
+            "guardSyncFlushCountBefore": 0,
+            "guardSyncFlushCountAfter": 0,
+            "errorPx": 0,
+            "rectY": 420
+          },
+          "pureScrollPhaseBeforeMidRead": {
+            "kernelDeltaCalls": 0,
+            "kernelSteps": 0,
+            "scrollCoordinatorKernelDeltaCalls": 0
+          },
+          "midGeometryRead": {
+            "guardSyncFlushBefore": 0,
+            "guardSyncFlushAfter": 1,
+            "guardSyncFlushDelta": 1,
+            "guardFlushed": true,
+            "rectY": 360,
+            "absoluteRectY": 360,
+            "expectedFormulaY": 360,
+            "relativeRectY0": 420,
+            "errorPx": 0,
+            "errors": {
+              "guardVsAbsoluteRectX": 0,
+              "guardVsAbsoluteRectY": 0,
+              "absoluteRectVsFormulaX": 0,
+              "absoluteRectVsFormulaY": 0,
+              "absoluteRectVsChildModelY": 0
+            },
+            "kernelDeltaCallsDuringRead": 0,
+            "kernelStepsDuringRead": 0,
+            "scrollTopAtRead": 60
+          },
+          "pureScrollPhaseAfterMidRead": {
+            "kernelDeltaCalls": 0,
+            "kernelSteps": 0,
+            "guardCleanHitsBeforeFinalRead": 1
+          },
+          "finalGeometryRead": {
+            "rectY": 300,
+            "absoluteRectY": 300,
+            "expectedFormulaY": 300,
+            "expectedFormulaNoDoubleCount": 300,
+            "errorPx": 0,
+            "guardSyncFlushCountAfter": 2,
+            "guardFlushed": true,
+            "guardCleanReadHitsAfterSubsequentCleanRead": 2,
+            "afterFinalCleanReadGuardSyncFlushCount": 2
+          },
+          "totalScrollKernelDeltaCalls": 0,
+          "totalGuardSyncFlushCountAtEnd": 2
+        },
+        "D": {
+          "statesCount": 4,
+          "mutableFieldNames": [
+            "color",
+            "opacity",
+            "rarityCode",
+            "selectedFlag",
+            "transform"
+          ],
+          "randomStateSequenceSteps": 1000,
+          "pureRandomStateSwitches": 1000,
+          "transitionInterruptionsExact": 200,
+          "transitionSettledSteps": 800,
+          "transitionDurationMs": 100,
+          "interruptStepMs": 35,
+          "settleStepMs": 130,
+          "targetComparisons": [
+            {
+              "stateKey": "normal",
+              "stateId": 0,
+              "entryCount": 13,
+              "equalsDirectFromBaseM14": true,
+              "equalsDirectFromBaseBaker": true,
+              "orderIndependentViaOtherStates": true
+            },
+            {
+              "stateKey": "selected",
+              "stateId": 1,
+              "entryCount": 13,
+              "equalsDirectFromBaseM14": true,
+              "equalsDirectFromBaseBaker": true,
+              "orderIndependentViaOtherStates": true
+            },
+            {
+              "stateKey": "disabled",
+              "stateId": 2,
+              "entryCount": 13,
+              "equalsDirectFromBaseM14": true,
+              "equalsDirectFromBaseBaker": true,
+              "orderIndependentViaOtherStates": true
+            },
+            {
+              "stateKey": "selected-disabled",
+              "stateId": 3,
+              "entryCount": 13,
+              "equalsDirectFromBaseM14": true,
+              "equalsDirectFromBaseBaker": true,
+              "orderIndependentViaOtherStates": true
+            }
+          ],
+          "allTargetsByteIdenticalViaM14": true,
+          "pureRandomSequenceFinalByteIdentical": true,
+          "negativeControlChainDiffDetectedResidual": true,
+          "negativeControlNote": "链式差分只写 B 相对 A 改变的 opacity 字段，未回写从 A 到 B 恢复基准值的 color，M14 applySlotOps 应用后残留 A 的 color，blocksByteIdentical 返回 false；而幂等 statePatch 全量覆盖所有可变字段，任意序列后应用最终补丁均逐字节一致"
+        }
+      },
+      "evidenceFiles": [
+        "tools/ms1/pipeline.mjs",
+        "tools/ms1/run-scenarios.mjs",
+        "test/ms1/integration-assembly.test.mjs"
+      ]
+    },
+    "gate4": {
+      "id": 4,
+      "name": "像素与行为已合入证据汇总",
+      "status": "evidence-collected-with-scope-limits",
+      "pixelGates": {
+        "status": "collected",
+        "file": "reports/pixel-gates/pixel-gates-results.json",
+        "mission": "M47",
+        "browserVersion": "140.0.7339.16",
+        "host": "linux x64",
+        "fixtureScopeNote": "M47 纯矢量夹具（无文本节点，ink/inkMass 为 notApplicable）；非皇战真实页面集成像素门",
+        "rows": [
+          {
+            "dpr": 1,
+            "arm": "irOriginal",
+            "vsChrome": {
+              "paint": 0,
+              "blob": 0,
+              "maxBoxDelta": 0,
+              "maxDeltaReference": 215,
+              "ink": "notApplicable",
+              "inkMass": "notApplicable",
+              "pass": true
+            },
+            "irVsOld": {
+              "deltaGt4": 0,
+              "deltaGt4Pixels": 0,
+              "maxDelta": 1,
+              "diffPixels": 1426,
+              "pass": true
+            },
+            "drawCalls": 6
+          },
+          {
+            "dpr": 1,
+            "arm": "irAlignedTemplate",
+            "vsChrome": {
+              "paint": 0,
+              "blob": 0,
+              "maxBoxDelta": 0,
+              "maxDeltaReference": 215,
+              "ink": "notApplicable",
+              "inkMass": "notApplicable",
+              "pass": true
+            },
+            "irVsOld": {
+              "deltaGt4": 0,
+              "deltaGt4Pixels": 0,
+              "maxDelta": 0,
+              "diffPixels": 0,
+              "pass": true
+            },
+            "drawCalls": 6
+          },
+          {
+            "dpr": 1,
+            "arm": "oldPipeline",
+            "vsChrome": {
+              "paint": 0,
+              "blob": 0,
+              "maxBoxDelta": 0,
+              "maxDeltaReference": 215,
+              "ink": "notApplicable",
+              "inkMass": "notApplicable",
+              "pass": true
+            },
+            "irVsOld": null,
+            "drawCalls": 38
+          },
+          {
+            "dpr": 2,
+            "arm": "irOriginal",
+            "vsChrome": {
+              "paint": 0,
+              "blob": 0,
+              "maxBoxDelta": 0,
+              "maxDeltaReference": 207,
+              "ink": "notApplicable",
+              "inkMass": "notApplicable",
+              "pass": true
+            },
+            "irVsOld": {
+              "deltaGt4": 24331,
+              "deltaGt4Pixels": 24331,
+              "maxDelta": 215,
+              "diffPixels": 29685,
+              "pass": false
+            },
+            "drawCalls": 6
+          },
+          {
+            "dpr": 2,
+            "arm": "irAlignedTemplate",
+            "vsChrome": {
+              "paint": 0,
+              "blob": 0,
+              "maxBoxDelta": 0,
+              "maxDeltaReference": 215,
+              "ink": "notApplicable",
+              "inkMass": "notApplicable",
+              "pass": true
+            },
+            "irVsOld": {
+              "deltaGt4": 0,
+              "deltaGt4Pixels": 0,
+              "maxDelta": 0,
+              "diffPixels": 0,
+              "pass": true
+            },
+            "drawCalls": 6
+          },
+          {
+            "dpr": 2,
+            "arm": "oldPipeline",
+            "vsChrome": {
+              "paint": 0,
+              "blob": 0,
+              "maxBoxDelta": 0,
+              "maxDeltaReference": 215,
+              "ink": "notApplicable",
+              "inkMass": "notApplicable",
+              "pass": true
+            },
+            "irVsOld": null,
+            "drawCalls": 38
+          }
+        ],
+        "checks": {
+          "irVsOldDeltaGt4AllZero": false,
+          "irVsOldMaxDeltaAllLe2": false,
+          "vsChromePaintAndBlobPass": true
+        }
+      },
+      "divergences": {
+        "status": "collected",
+        "file": "reports/divergences/results.json",
+        "mission": "M33-audit-8-divergences-live-linux",
+        "totalCases": 8,
+        "confirmedCases": 6,
+        "notReproducedCases": 2,
+        "overallConfirmedCases": 8,
+        "totalConfirmedChecks": 52,
+        "totalChecks": 93,
+        "independentChecksConfirmed": 31,
+        "independentChecksTotal": 33,
+        "chromePassCount": 93,
+        "chromeTotalCount": 93,
+        "chromeAllPass": true,
+        "typoraPassCount": 41,
+        "typoraTotalCount": 93,
+        "chromiumVersion": "140.0.7339.16",
+        "wxOnlyUncoveredNote": "M33 未覆盖微信真机专属 A6.3/A6.4（wx.loadFont 与 wx 假 style fontVariantNumeric）"
+      },
+      "goldenSelftest": {
+        "status": "collected",
+        "file": "reports/golden-selftest/remote-results.json",
+        "overallPass": true,
+        "positivePass": 3,
+        "positiveTotal": 3,
+        "negativeTotal": 15,
+        "negativeRejectedCount": 15,
+        "negativeAllRejected": true,
+        "cliChecksTotal": 6,
+        "cliPositiveExit0Count": 3,
+        "cliNegativeExitNonZeroCount": 3,
+        "browserVersion": "140.0.7339.16"
+      },
+      "statePatches": {
+        "status": "collected",
+        "file": "reports/state-patches/state-patches-results.json",
+        "totals": {
+          "fixtureCount": 5,
+          "totalCombinations": 60,
+          "totalRandomSequences": 25000,
+          "totalSequenceApplications": 136480,
+          "totalReverseCheckedStates": 60,
+          "totalReverseComparedFields": 416,
+          "overallChromeReversePassRate": 1,
+          "hotPathOracleComparedPairs": 60000
+        },
+        "invariants": {
+          "idempotentMutableFullCoverage": true,
+          "missingFieldFallback": "base default (explicit overwrite of every mutable field in every patch)",
+          "dirtyClassBits": {
+            "LAYOUT": "bit0=1",
+            "GEOM": "bit1=2",
+            "FIELD": "bit2=4"
+          },
+          "patchEntryLayout": {
+            "strideBytes": 16,
+            "word0": "slotByteOffsetInPool (u32)",
+            "word1": "valueType 1=F32..6=I16 (u32)",
+            "valueSlot": "8 bytes at byteOffset +8; F32 via Float32Array/DataView float32 LE; high reserved bytes = 0"
+          },
+          "dirEntryLayout": "[entryOffsetInOpsPool, entryCount, dirtyClassMask, flagsOrTransitionSpecId]"
+        }
+      },
+      "fontBake": {
+        "status": "collected",
+        "file": "reports/font-bake/font-bake-results.json",
+        "summary": {
+          "allWidthPass": true,
+          "allGenerationPass": true,
+          "maxErrorAcrossAllRecordsPx": 0.00018310546875,
+          "maxP95AcrossAllRecordsPx": 0.0001220703125
+        }
+      },
+      "scopeLimitNote": "以上证据均来自已合入的离线/合成夹具/远端 Chromium 报告；尚未完成 MS1 组装管线在正式浏览器窗对皇战真实手牌/HUD 的集成像素与行为对拍"
+    },
+    "gate5": {
+      "id": 5,
+      "name": "已知留门与未达标项清单",
+      "status": "open-items-documented",
+      "m34WindowValidActual": false,
+      "knownUnmet": [
+        {
+          "item": "M34 c8b2f04 干净窗四块切屏基线 windowValid=false",
+          "evidenceFile": "reports/baseline/c8b2f04-four-blocks.json",
+          "actual": {
+            "windowValid": false,
+            "status": "invalid-windows-reference-only",
+            "formalAttemptsExecuted": 2,
+            "formalAttemptsWindowValidTrue": 0,
+            "coldDeckFrameMsRefMedian": 76.85,
+            "coldBattleFrameMsRefMedian": 54.5,
+            "steadyDeckFrameMsRefMedian": 29.65,
+            "steadyBattleFrameMsRefMedian": 31.25,
+            "attempt1FailedChecks": [
+              "probesPass",
+              "postWindowProbeWithin25Pct",
+              "postDriftWithinThreshold",
+              "allLoadsOk"
+            ],
+            "attempt2FailedChecks": [
+              "probesPass",
+              "postWindowProbeWithin25Pct",
+              "postDriftWithinThreshold"
+            ]
+          },
+          "impact": "四块切屏不能引用当前 c8b2f04 实测作为干净基线，仍只能标历史 eb90fb9 参照并注明待重测"
+        },
+        {
+          "item": "MS1 组装管线冷挂载正式窗与真实浏览器 L1/滚动/innerHTML 帧时序未达标/未测",
+          "evidenceFile": "reports/baseline/c8b2f04-four-blocks.json",
+          "actual": {
+            "status": "not-measured-in-formal-browser-window"
+          },
+          "impact": "纯 Node 数据流指标不能替代点击到完整上屏总墙钟 row.t / syncMs / frameMs 双口径"
+        },
+        {
+          "item": "自有 Rust 内核（M71）未合入当前 checkout",
+          "evidenceFile": "crates/audit-layout-kernel/dist/audit_layout_kernel.wasm",
+          "actual": {
+            "status": "pending-m71",
+            "wasmPresent": false,
+            "sessionPresent": false
+          },
+          "impact": "M71 条件测试 test/ms1/rust-kernel-integration.test.mjs 按设计 skip；需待 M71 合入后由 Chief 在主工作树补跑"
+        },
+        {
+          "item": "自有字体 shaping crate（M72）未合入当前 checkout",
+          "evidenceFile": "crates/audit-font-shaper/dist/audit_font_shaper.wasm",
+          "actual": {
+            "status": "missing-in-this-checkout",
+            "wasmPresent": false
+          },
+          "impact": "闸 2 如实标明缺少 M72（pending-m72 或 pending-m71），不借用相邻内层 git 仓产物冒充本分支已合入"
+        },
+        {
+          "item": "M47 像素门为纯矢量夹具（无文本节点，ink/inkMass 为 notApplicable），非 MS1 组装场景像素达标证据",
+          "evidenceFile": "reports/pixel-gates/pixel-gates-results.json",
+          "actual": {
+            "fixtureScope": "vector-only fixture"
+          },
+          "impact": "组装管线的文本、真实游戏 DOM 与多场景像素对拍仍待浏览器窗完成"
+        },
+        {
+          "item": "M33 8 组分歧中 6 组 confirmed、2 组在 pageChecks 下未复现，且 typora 仅通过 41/93（Chrome 通过 93/93）",
+          "evidenceFile": "reports/divergences/results.json",
+          "actual": {
+            "status": "divergences-known-not-fixed-by-ms1-harness"
+          },
+          "impact": "M33 证明分歧存在与 Chrome 原生行为基线，不代表 typora 已修复这些分歧"
+        },
+        {
+          "item": "pixel-gates dpr2 irOriginal.irVsOld 未通过内部停稳门（delta>4 / maxDelta 超标）",
+          "evidenceFile": "reports/pixel-gates/pixel-gates-results.json",
+          "actual": {
+            "dpr": "dpr2",
+            "arm": "irOriginal",
+            "deltaGt4": 24331,
+            "maxDelta": 215,
+            "diffPixels": 29685,
+            "pass": false
+          },
+          "impact": "原版未对齐模板臂在 DPR2 存在像素级偏移；对齐模板臂 irAlignedTemplate 在 DPR1/DPR2 达到内部 delta>4=0 / maxDelta=0"
+        }
+      ],
+      "pendingBrowserWindowChecklist": [
+        {
+          "id": "ms1-integrated-chrome-pixel-battle-deck",
+          "title": "MS1 组装管线皇战手牌/HUD 在 Chrome 原版 vs IR 适配版对拍（DPR 1 与 DPR 2，含文本 ink/inkMass）",
+          "cwdLabel": "audit/ 根目录（在正式 Chrome 槽协议下执行）",
+          "cli": "node tools/pixel-gates/run-pixel-gates.mjs --out out/ms1-integrated-pixel --typora-root <typora-wt-audit路径> --audit-root <audit绝对路径> --samples 64",
+          "remoteAlternativeCli": "node tools/pixel-gates/run-remote.mjs --out out/ms1-pixel-remote --samples 64",
+          "reasonPending": "当前环境按铁律禁止启动 Chrome/浏览器；M47 既有结果仅为纯矢量夹具（ink/inkMass=notApplicable），非组装管线对拍",
+          "lockSlotRequirement": "确定性像素门占 1 个 .team/slots 槽（≤2），不占 chrome.lock（正式计时除外）"
+        },
+        {
+          "id": "m34-clean-window-four-blocks-window-valid",
+          "title": "M34 c8b2f04 四块切屏干净持锁计时窗重测（必须 windowValid=true）",
+          "cwdLabel": "主工作树根目录（wrapper 自动申请/释放独占 chrome.lock）",
+          "cli": "node audit/tools/bench-baseline/wrapper.mjs --run-tag ms1-clean-attempt-1 --work-dir audit/out/ms1-bench-attempt1 --result-out audit/out/ms1-bench-attempt1/result.json --typora-root <typora-wt-audit路径> --games-root <games路径>",
+          "reasonPending": "当前 M34 报告 windowValid=false，所有读数仅作无效窗参考",
+          "lockSlotRequirement": "独占持 chrome.lock，排空 preSlots=0、preChromeCount=0、foreignChromeMax=0，post/pre 探针漂移在 ±25% 内"
+        },
+        {
+          "id": "ms1-cold-mount-and-l1-clean-window",
+          "title": "MS1 冷挂载峰值 frameMs ≤20ms、点击总墙钟（row.t/syncMs）与 L1 单槽 JS ≤0.05ms 正式窗计时",
+          "cwdLabel": "主工作树根目录（持独占 chrome.lock）",
+          "cli": "node audit/tools/bench-baseline/wrapper.mjs --run-tag ms1-cold-l1-formal --work-dir audit/out/ms1-cold-l1 --result-out audit/out/ms1-cold-l1/result.json --cold-pairs 8 --steady-pairs 8 --steady-cycles 2 --typora-root <typora-wt-audit路径> --games-root <games路径>",
+          "reasonPending": "Node 同步任务内 L1 槽更新与无头数据流测试不产生正式浏览器窗 frameMs / row.t / GPU 帧耗时",
+          "lockSlotRequirement": "独占 chrome.lock，双口径同时报告 frameMs 与 row.t/syncMs，附 tierCounts"
+        },
+        {
+          "id": "ms1-harness-browser-integration",
+          "title": "把 tools/ms1/pipeline.mjs 的皇战 5 手牌 + HUD + 滚动 + innerHTML 场景接入真实浏览器页面（IR 保留态实例批 vs 原版 DOM）做正式像素/盒对拍",
+          "cwdLabel": "audit/ 根目录",
+          "cli": "node tools/mountir/run-mountir.mjs --out-dir out/ms1-mountir-browser",
+          "reasonPending": "现有 mountIR 浏览器原型入口可跑浏览器挂载对拍；MS1 组装场景浏览器夹具入口待 Chief 在正式窗口接线后执行",
+          "lockSlotRequirement": "占 1 个 slot 做盒/像素对拍；计时部分另走 chrome.lock"
+        },
+        {
+          "id": "m57-golden-compare-positive-negative-live",
+          "title": "M57 golden-compare 远端 Chrome 正负例自测重放（真实 Chrome golden 与负例拦截）",
+          "cwdLabel": "腾讯云 audit-tencent（远端 Chromium 140，浏览器锁包装器）",
+          "cli": "node audit/tools/golden-compare/run-remote-selftest.mjs",
+          "reasonPending": "Node 验收只引用已合入的 remote-results.json；不重新启动浏览器",
+          "lockSlotRequirement": "远端使用浏览器锁包装器；本地需占 slot"
+        },
+        {
+          "id": "m33-divergences-live-recheck",
+          "title": "8 组基线分歧正式 Chrome 复测（build-page 完整引擎 + shim-inject 交叉核对）",
+          "cwdLabel": "腾讯云 audit-tencent（远端 /usr/local/bin/audit-with-browser-lock）",
+          "cli": "node audit/tools/repro/run-live/run-all.mjs --remote-run --cases-dir /tmp/ms1-cases --typora-root /tmp/ms1-typ --esbuild-dir /tmp/ms1-esbuild --build-dir /tmp/ms1-build-main --out-dir /tmp/ms1-out-main --typora-method build-page",
+          "reasonPending": "只读引用既有 M33 报告；本任务不启动浏览器或 SSH 远端",
+          "lockSlotRequirement": "远端浏览器锁包装器"
+        },
+        {
+          "id": "font-bake-browser-canvas-kerning",
+          "title": "离线字体 advance/kern 烘焙（Chromium canvas fontKerning 真实度量）",
+          "cwdLabel": "腾讯云 audit-tencent（远端浏览器锁包装器）",
+          "cli": "node audit/tools/font-baker/run-font-bake.mjs --out audit/out/ms1-font-bake",
+          "reasonPending": "字体像素度量依赖浏览器 canvas，本任务纯 Node 不启动浏览器",
+          "lockSlotRequirement": "远端 audit-with-browser-lock"
+        }
+      ],
+      "noteOnMs1Scenarios": {
+        "l1KernelStepZero": true,
+        "scenarioACommitCoalesced": true
+      }
+    },
+    "gate6": {
+      "id": 6,
+      "name": "Git 卫生（audit/ 与 audit-lab/ 无意外未跟踪垃圾）",
+      "status": "pass",
+      "gitStatusAvailable": true,
+      "totalChangedOrUntrackedEntries": 4,
+      "ms1ScopeEntries": [
+        {
+          "status": " M",
+          "file": "audit/test/ms1/integration-assembly.test.mjs"
+        },
+        {
+          "status": " M",
+          "file": "audit/test/ms1/rust-kernel-integration.test.mjs"
+        },
+        {
+          "status": " M",
+          "file": "audit/tools/ms1/pipeline.mjs"
+        },
+        {
+          "status": " M",
+          "file": "audit/tools/ms1/run-ms1-audit.mjs"
+        }
+      ],
+      "unexpectedEntries": [],
+      "unexpectedCount": 0,
+      "ms1ScopeFileCount": 4,
+      "note": "严格只应出现 audit/tools/ms1、audit/test/ms1、audit/reports/ms1（或自定义 --out 目录）下的 M73 文件"
+    }
+  }
+}

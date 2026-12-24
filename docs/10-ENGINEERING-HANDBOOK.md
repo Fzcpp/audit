@@ -1,6 +1,6 @@
 # 10 · 工程手册：仓库拓扑、命令、Chrome 锁/槽、腾讯云执行机与数据格式契约
 
-> 本手册面向在 `audit` 与 `audit-lab` 上干活的执行 agent、评审与 Chief 发布人。所有命令的参数名均**实读脚本源码核对**；命令示例默认在 **Git Bash**（Windows，`bash.exe`）中执行，PowerShell 差异处单独给出。与 `DECISIONS.md` 的对应关系：ADR-001/003/016（双仓双 `.git` 轨与 gitlink 禁令）、ADR-015（全链路 LF 规范字节）、ADR-018（腾讯云执行机与锁隔离）、ADR-019（AIR1 区段冻结与扩展区段契约）、ADR-020（Tower 默认继承模型与 503/断流保留 worktree 现场接续纪律）。
+> 本手册面向在 `audit` 与 `audit-lab` 上干活的执行 agent、评审与 Chief 发布人。所有命令的参数名均**实读脚本源码核对**；命令示例默认在 **Git Bash**（Windows，`bash.exe`）中执行，PowerShell 差异处单独给出。与 `DECISIONS.md` 的对应关系：ADR-001/003/016（双仓双 `.git` 轨与 gitlink 禁令）、ADR-015（全链路 LF 规范字节）、ADR-018（腾讯云执行机与锁隔离）、ADR-019（AIR1 区段冻结与扩展区段契约）、ADR-020（Tower 默认继承模型与 503/断流保留 worktree 现场接续纪律）、**ADR-021（MS1 用户拍板：布局与字体 Rust 核心收归 audit 自有 crate `crates/audit-layout-kernel`（M71，合并后以 `git log` 为准）与 `crates/audit-font-shaper`（M72 已合入），外部 `typora-wt-audit` 降级为只读对拍 oracle；`dist/*.wasm` 提交入库，`target/` 与字体二进制永不入库，改 Rust 源码必须重编 `dist/`）**。自有 Rust crate 的构建与重编命令见 [`../README.md`](../README.md)「Rust 自有 crate 构建与直接使用」小节；MS1 停点（方案 A）与六道闸入口见 [`09-CURRENT-STATUS-AND-ROADMAP.md`](09-CURRENT-STATUS-AND-ROADMAP.md) §1.2–§1.3（M73 合入后运行 `node tools/ms1/run-ms1-audit.mjs`）。
 >
 > 阅读顺序与边界：硬约束见 `../AGENTS.md`（许可证 PolyForm Noncommercial 1.0.0、H1–H8 边界、文档白名单 **13 篇（00～11 与 `DECISIONS.md`）**），当前进度见 [`09-CURRENT-STATUS-AND-ROADMAP.md`](09-CURRENT-STATUS-AND-ROADMAP.md)，数据出处与数字见 [`11-EVIDENCE-LEDGER.md`](11-EVIDENCE-LEDGER.md)，硬门与像素判据见 [`06-QUALITY-GATES-AND-MILESTONES.md`](06-QUALITY-GATES-AND-MILESTONES.md) 与 [`00-VISION-AND-BOUNDARIES.md`](00-VISION-AND-BOUNDARIES.md)。本文不再另立门值。
 

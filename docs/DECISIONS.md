@@ -1,6 +1,6 @@
-# DECISIONS · 架构决策记录（ADR-001 ～ ADR-020）
+# DECISIONS · 架构决策记录（ADR-001 ～ ADR-021）
 
-> 本文逐条记录 audit 已拍板的 20 项架构与工程决策、证据与理由、被否决的替代方案以及**可推翻条件**。其中 ADR-001～012 为立项阶段冻结决策（**保留原文不改写**；个别立项期标注【未证实待验】的状态——如 `Fzcpp/audit` 远端仓是否已建、M0a 扫描器是否已创建、M0b 运行时采样与批原型是否已实测——现已落地，最新事实以 ADR-013～ADR-020 及 [`09-CURRENT-STATUS-AND-ROADMAP.md`](09-CURRENT-STATUS-AND-ROADMAP.md) 为准），ADR-013～020 记录 M0a/M0b/批原型实测与多仓协作阶段的新增拍板。状态除特别说明外均为「已批准」。决策在 [`00-VISION-AND-BOUNDARIES.md`](00-VISION-AND-BOUNDARIES.md) 的硬边界内生效；关联机制规范在 [`01-ARCHITECTURE-OVERVIEW.md`](01-ARCHITECTURE-OVERVIEW.md) 与 `02`～`08` 专题文档，当前进展、工程手册与证据台账见 `09`～`11`（精确文件名见 [`../README.md`](../README.md) 导航表）。
+> 本文逐条记录 audit 已拍板的 21 项架构与工程决策、证据与理由、被否决的替代方案以及**可推翻条件**。其中 ADR-001～012 为立项阶段冻结决策（**保留原文不改写**，后续 ADR 对其局部条款的正式取代以「后续修订」交叉注记与新 ADR 为准；个别立项期标注【未证实待验】的状态——如 `Fzcpp/audit` 远端仓是否已建、M0a 扫描器是否已创建、M0b 运行时采样与批原型是否已实测——现已落地，最新事实以 ADR-013～ADR-021 及 [`09-CURRENT-STATUS-AND-ROADMAP.md`](09-CURRENT-STATUS-AND-ROADMAP.md) 为准），ADR-013～020 记录 M0a/M0b/批原型实测与多仓协作阶段的新增拍板，ADR-021 记录 MS1 阶段用户拍板的 Rust 核心收归 audit 自有 crate 决策。状态除特别说明外均为「已批准」。决策在 [`00-VISION-AND-BOUNDARIES.md`](00-VISION-AND-BOUNDARIES.md) 的硬边界内生效；关联机制规范在 [`01-ARCHITECTURE-OVERVIEW.md`](01-ARCHITECTURE-OVERVIEW.md) 与 `02`～`08` 专题文档，当前进展、工程手册与证据台账见 `09`～`11`（精确文件名见 [`../README.md`](../README.md) 导航表）。
 
 **通用规则**：
 
@@ -58,6 +58,7 @@
   - 若 M1 验证发现「不修改 typora 任何源码」的纯外部 adapter 路线在**协议层存在硬性不可能**（典型例：`kernel_step` 每次 `alloc` 拷贝 + LKO2 全量输出解码在 M1 原型实测中即使满 L1 覆盖也无法接近峰值预算，且有采样 trace 证明瓶颈确在 ABI 拷贝/输出物化而非 audit 自身逻辑），可提出一项**最小上游接口扩展提案**（如 borrowed `kernel_step_borrowed` 导出）走独立 typora PR；合并后按 §0 流程升级 `typora-baseline.json` 的 `commit` 与 `wasm.sha256` 并记新 ADR。这属于**受控演进基线指针**，不推翻「锁定 commit + wasm sha256 + adapter 隔离」机制本身。
   - 路径四级优先级中的第 4 级命令在 `--git-common-dir` 指向非 `<主根>/.git` 的特殊 git 布局（如自定义 `GIT_DIR` 外置）下，`dirname` 不等于主工作树根；遇到该情形（以第 4 级候选未通过标记文件校验为信号）允许扩展回退规则（例如读取 `git rev-parse --path-format=absolute --show-toplevel` 在主工作树中执行的结果或查找 `.git` 文件中的 `gitdir:` 链），但必须保持「标记文件存在才采纳」的校验不放松。
 - **关联**：[`../README.md`](../README.md) 基线定位说明；[`01-ARCHITECTURE-OVERVIEW.md`](01-ARCHITECTURE-OVERVIEW.md) §5 adapter 原则；`audit/typora-baseline.json`；`audit/test/smoke.test.mjs`。
+> 后续修订：ADR-021 已由用户拍板将布局 Rust 核心移植进 audit 自有 crate，外部基线改为只读对拍参照；本 ADR 其余关于不修改外部基线仓库的约束继续有效。
 
 ---
 
@@ -282,6 +283,7 @@
   - **上游接口最小扩展**：若 M1 实测 L2 在满 L2 覆盖下仍被每次 `alloc`+`memcpy` 拷贝（`wasm-kernel.js:4932-4933`）或 LKO2 全量盒快照输出解码主导耗时（用 `kernelMs` 分项 trace 与纯 Node wasm benchmark 双重证明），可按 ADR-002 可推翻条件向 typora 上游提案 borrowed 输入或增量盒输出 ABI，合并后更新 `typora-baseline.json` 锁定指针与 wasm sha256 并记新 ADR；在提案落地前 M1 仍按现行 ABI 评测。
   - **L3 触发边界细化**：若 M2 真游戏双跑发现某类频繁 `firstLine`/容器查询变化在「L2 局部 Full」下的实测耗时与正确率优于「升 L3」，可在 `04`/`05` 调整 L2 Full 与 L3 的路由阈值（带熔断兜底）；这属于参数级路由优化，不推翻 LK2 直写与 `tree_key` 隔离原则。
 - **关联**：[`01-ARCHITECTURE-OVERVIEW.md`](01-ARCHITECTURE-OVERVIEW.md) §3.4/§3.5；[`04-LAYOUT-AND-TEXT-PIPELINE.md`](04-LAYOUT-AND-TEXT-PIPELINE.md)；ADR-006。
+> 后续修订（ADR-021）：ADR-021 已将运行期布局内核收归 audit 自有 crate（`audit/crates/audit-layout-kernel` + `kernel/session.mjs`），以持久共享缓冲 + `style_id` 样式池 + SoA `Float32Array` 直写取代本 ADR 第 1/4 条所述「外部 `layout_kernel.wasm` 的 LK2/LKO2 字节协议 + 每次 `alloc` 拷贝」主路径；本 ADR 的 L2 局部增量路由、样式先注册后引用、纯绘制字段（`opacity`/`visibility`/`zIndex`）不进内核样式 Upsert 等思想在自有 ABI 中继续保留（会话改由 `u32 session_id` 标识并可 `audit_session_free` 显式释放）。
 
 ---
 
@@ -402,6 +404,7 @@
   - 若后续专项排查证明 M21 尖刺根因是**硬件 MSAA stencil 圆角模板与解析矢量 AA 在几何上不可调和**（例如在 ADR-009 允许的调度优化穷尽后，DPR1/2 均无法达到 `delta>4=0` 或 Chrome 像素门，而切换片元 SDF 裁剪或局部形状绘制能过像素门且 draw 不超上限），可按 ADR-009 可推翻条件对新裁剪/边缘方案做单变量像素验证并记新 ADR；不因此恢复通用段缓存。
   - 若 `texelFetch` 参数纹理在低端目标驱动实测导致片元瓶颈，按 ADR-007 可推翻条件调整 attribute/纹理分工。
 - **关联**：[`03-RENDERING-AND-BATCHING.md`](03-RENDERING-AND-BATCHING.md)；[`06-QUALITY-GATES-AND-MILESTONES.md`](06-QUALITY-GATES-AND-MILESTONES.md)；[`11-EVIDENCE-LEDGER.md`](11-EVIDENCE-LEDGER.md)；ADR-006、ADR-007、ADR-009；`reports/m1/`。
+> 后续实测更新（M47，详见 [`11-EVIDENCE-LEDGER.md`](11-EVIDENCE-LEDGER.md) 像素门章节）：M47（`reports/pixel-gates/pixel-gates-results.json`）在腾讯云 Chromium 140 上用真实基线 `renderer.js` 作 `oldPipeline` 臂实测证明：M21 历史 `maxDelta=186/166` 属「未涂白跨引擎原始像素差」，在基线 `oldPipeline` 对 Chrome 自身对拍中也达 `215/215`（4×MSAA stencil 二值硬切 vs Skia 连续圆角 AA），并非官方 `vsChrome` 判据；按官方 `render-golden.mjs` 口径，对齐基线 stencil/SDF CSS px 公式与 alpha 量化后的 `irAlignedTemplate` 在 DPR1/DPR2（base 与 updated）下官方 `vsChrome`（`paint=0/blob=0/maxBoxDelta=0`）与内部 `irVsOld`（`delta>4=0/maxDelta=0/diffPixels=0`）全部 PASS 且 draw=6 不变。注意 M47 是无文本合成夹具（`ink`/`inkMass` 为 `notApplicable`）、非正式 `mountIR` 全管线 `windowValid=true` 验收，因此 **M1 整体硬门仍未判 Go**（冷挂载、GL 四档、滚动 backdrop `drawMs`、文本 `ink`/`inkMass` 与正式窗仍待验）。
 
 ---
 
@@ -577,12 +580,53 @@
 
 ---
 
-## 附：ADR-001 ～ ADR-020 速查表
+## ADR-021：布局内核与字体度量 Rust 核心收归 audit 自有 crate（移植已验证算法 + 自有 ABI 演进）
+
+- **状态**：已批准（用户于 MS1 阶段明确拍板）。
+- **决策**：
+  1. **自有 Rust crate 归属**：`audit` 作为独立工程拥有自有 Rust crate `audit/crates/audit-layout-kernel`（布局内核）与 `audit/crates/audit-font-shaper`（字体度量整形，已在主干合入 M72），不再把运行期布局内核绑定在外部 typora 目录的 `layout_kernel.wasm` 上。各 crate 自带空 `[workspace]` 独立编译、自带 `.gitignore`（`/target`），不修改根仓 `Cargo.toml`。
+  2. **移植已验证算法，不改语义凑像素**：布局求解核心（`layout/` 下 `block` / `flex` / `grid` / `inline` / `table` / `multicol` / `positioning` / `intrinsic` / `text` / `box_model` / `cache` / `compiled_style` 等模块，以及 `style.rs` / `input.rs` / 编译必需的 `v2_template.rs` 内部依赖）从 typora 锁定基线 `c8b2f04`（`c8b2f0486828f30492b4a9345bcd1f486a4a868e`）移植；**每个移植文件顶部必须保留来源与许可证注释** `// Adapted from typora layout-kernel c8b2f04 (PolyForm Noncommercial 1.0.0)`，遵守 **PolyForm Noncommercial 1.0.0** 许可；**不手改布局算法语义去凑像素**。仅允许为切断被移除模块依赖做最小机械改线（例如 M71 将 `compiled_style.rs` 两处 `crate::v2::WASM_BODY9_FAST` 常量引用改指同值 `crate::layout::WASM_BODY9_FAST`）。
+  3. **外壳与 ABI 按 audit 理念重写**（新代码集中在 `src/audit_abi.rs` 与 browser-safe 绑定层 `kernel/session.mjs`）：
+     - **去除 LK2/LKO2 字节协议外壳**：不编译 `v2.rs`（不挂进 `lib.rs`），运行期不走 `kernel_step(ptr, len)` 的 LK2 字节流反序列化与 LKO2 字节帧编码；
+     - **去除每次 `Vec::from_raw_parts` 释放输入导致的每帧 `alloc` 拷贝**：改为 Rust 静态持有的持久共享输入缓冲（`Vec<u8>`，不接管/不释放 JS 指针），通过 `audit_input_ensure_capacity(bytes)` 扩容并返回最新指针；JS 每次基于最新的 `memory.buffer` 新建 TypedArray 视图（防 `memory.grow` 后旧视图 detached），直接写共享内存、零 `alloc` 调用；样式池与文本/辅助区缓冲（`audit_style_*` / `audit_aux_*`）同理；
+     - **样式按 `style_id` 整数直查预编译数值样式池**：样式首次上传解析为 `CompiledStyle` 存入会话表并以 `u32 style_id` 索引，后续增量帧节点记录（定长 **64B stride**）只携带 `u32 style_id`，已上传样式**增量不重传**（同 `style_id` 不同内容返回协议错误防串样式）；JS 侧样式规范化签名与 `style_id` 一一映射；
+     - **盒结果直写共享 `Float32Array` SoA**：`audit_step(session_id, kind, node_count, viewport_w, viewport_h)`（`kind=0` Full / `kind=1` Delta）把结果直写持久共享 `f32` 缓冲（固定 stride **12 个 f32**：`node_id, x, y, w, h, contentX, contentY, contentW, contentH, baselineY, boxFlags, lineCount`），JS 用一次 `new Float32Array(memory.buffer, audit_output_ptr(), count*12)` + `TypedArray.set` 批量拷入预分配 SoA，**消除 LKO2 DataView/varint 字节解码与 per-box 对象分配**；外部原始节点 key 由 JS 侧数组映射回引用，不依赖 f32 精度；
+     - **显式会话生命周期**：会话用整数 `u32 session_id` 标识（替代字符串 `tree_key` 哈希），提供 `audit_session_free(session_id)` 显式销毁并释放会话内存，消除基线全局 `SESSIONS` HashMap 无淘汰永久驻留问题（`dispose(treeKey)` / `disposeAll()` 在 JS 绑定层对接）；
+     - **绘制字段不进布局 Upsert**：纯绘制字段 `opacity` / `visibility` / `zIndex` 只在实例绘制层更新，不送进布局样式 Upsert（延续 ADR-010 / INV-10 原则）；文本折行通过 `TextBundle.advances` 接收预计算/字体整形器产出的逐字步进数组，不在内核内调 `measureText`。
+  4. **字体度量由自有 `audit-font-shaper` 提供**：基于 `ttf-parser`（`0.25`）直接解析字体二进制（`.ttf` / `.ttc` 带 `faceIndex`），用持久共享输入/输出缓冲 C ABI（`fs_input_*` / `fs_parse_face` / `fs_advance_of` / `fs_kern_of` / `fs_fill_advances`，无 `from_raw_parts`）产出精确单字 advance、kerning（GPOS `kern` feature 优先、`kern` 表回退）与 `buildTextBundleAdvances`（按 Unicode codePoint 迭代的逐字步进数组，直接填入 `TextBundle` 的 `advances`），并通过 `src/font-shaper-rs/index.mjs` 对接 `AdvanceCache` 与 `runtime.advanceProvider`。
+  5. **编译产物入库保证 clone 即可测，源码与构建同时可复现**：两个 crate 编译出的 `crates/*/dist/*.wasm`（`dist/audit_layout_kernel.wasm`、`dist/audit_font_shaper.wasm`）**提交入库**——普通使用者和 CI clone 下来无需安装 Rust 工具链即可直接运行 `npm test` 与 `WebAssembly.instantiate`；同时 Rust 源码、`Cargo.toml`、`Cargo.lock` 一并入库，修改 Rust 源码时必须用 `cargo build --release --target wasm32-unknown-unknown --manifest-path crates/<crate>/Cargo.toml` 重编并把产物拷回对应 `dist/` 一起提交，保证二进制可复现、不陈旧。**`target/` 目录永不入库，字体二进制文件（`.ttf`/`.ttc`/`.otf`）永不入库**（测试只读系统字体路径或用代码纯字节构造 fixture）。
+  6. **外部基线降级为只读对拍参照物**：锁定基线仓库 `typora-wt-audit`（commit `c8b2f04`）仍然**只读不改**；它从「运行期必须加载的内核二进制来源」降级为「**算法与像素对拍的只读参照物（oracle）**」——在测试中用 `src/lk2/session.mjs` 加载基线 `layout_kernel.wasm` 与自有内核做逐盒/增量序列对拍，或在像素/行为门做参照对照。audit 自身运行与基础自包含测试**不再强依赖外部 typora 仓库路径**（仅外部 oracle 对照测试在找不到基线时按设计 `t.skip`）。用户原话拍板依据：「audit 是独立的工程，typora 的 Rust 能复用的应移植过来，不够完美的结合 audit 理念重写」。
+- **被推翻/修订关系**：
+  - **本条正式取代 ADR-002 中关于「不把 Rust 源码移植进 audit（不复制 typora 源码进 audit）」以及「运行与编译仅通过外部 adapter 引用外部 `layout_kernel.wasm`」的约定**。
+  - **ADR-002 中继续保留有效的部分仅为**：① 外部基线仓库本身只读、绝不修改或写入任何产物；② 对拍参照基线用 commit `c8b2f04`（`c8b2f0486828f30492b4a9345bcd1f486a4a868e`）与外部参照 wasm sha256 `28cc01e7387ea27a22fe581b456ca1b26e40621e09df467405ce40ef5841c526`（733,959 B，`typora-baseline.json` 继续锁定）作为**交叉对拍 oracle** 的固定锚点；③ `games/` 与 typora 外部路径的四级解析与标记文件校验契约（现主要服务于游戏源码扫描、Playwright 只读解析与外部 oracle 对拍测试）。
+  - **对 ADR-010 的局部修订**：ADR-010 中「L2 必须调外部基线 `kernel_step`、每次新 `alloc` 拷贝输入、用 LKO2 `readResultToSoA` 解码、靠有界 `tree_key` 池规避 `SESSIONS` 无淘汰」的实现外壳由本条自有共享内存 ABI 取代；ADR-010 中「L2 局部增量路由、样式 ID 先注册后引用、绘制字段 `opacity`/`visibility`/`zIndex` 不进布局样式 Upsert、协议错误/RESYNC 走隔离 Full 自愈（自有绑定层限 1 次自动 Full 重试防死循环）」的原则继续有效。
+  - **不变边界**：H1（`games/*` 源码只读）、H2/H3/H4（DPR/画质、Chrome golden、像素与盒容差）、H7（PolyForm Noncommercial 1.0.0 与私有仓）、H8（根仓 CI/gitlink 零触碰）均不因本条而改变。
+- **理由与证据**：
+  - **用户明确决策变更（最高优先级依据）**：用户在 MS1 阶段明确拍板「audit 是独立的工程，typora 的 Rust 能复用的应移植过来，不够完美的结合 audit 理念重写」，直接废止立项早期 ADR-002 的「只读 adapter 不 fork、不复制 Rust 源码」约束。早期不写死 fork 是担心把 5000+ 行 `tree.js` 或 4600+ 行 `scene.js` 连死代码一起复制后失去维护边界；本条**只移植约 1.4 万行已验证的纯布局求解核心 `layout/`** 与必需的样式/输入类型，外壳 ABI 全部按 audit 自有架构重写，不继承 DOM shim、`scene.js`、`v2.rs` 协议壳或 warm/template 运行路径（`TemplateMode::Off`）。
+  - **真实性能账本证明：瓶颈在外层 JS 准备与收集，不在 Rust 布局求解本身，因此移植 Rust 求解核心 + 重写外层 ABI 是正确分工**【代码实证 / 报告实测，见 `00` §5.1 与 `11-EVIDENCE-LEDGER.md` §1.1】：锁定基线历史干净窗账本（`eb90fb9`）中，冷卡组峰值 `frameMs=97.5ms` 里 `Lp=47.9ms`（其中 `prepMs` 中位 **42.6ms**），纯 `wasmMs` 仅 **5.2ms**（四块分别为 5.2 / 2.7 / 4.45 / 1.35ms），`C=collectMs` 16.4ms 与 `runCache`/`D`（`paintMs-collectMs` 22.8ms）才是其余大头。这意味着：① 外层成本（级联 `prepMs`、`collect`、`runCache`、`metaOf` 拼键）应由 audit 离线 IR、L1 槽位缓存与保留态实例批消除，**Rust 布局求解核心本身已是高效算法，应当移植复用而非重写求解器**；② 在 L2 局部布局路径上，外部 ABI 的 `alloc`+`memcpy` 拷贝、LKO2 字节帧编码与 DataView 解码、字符串 `tree_key` 与无淘汰 `SESSIONS` 是额外摩擦，收归自有 crate 后可以用持久共享缓冲和 SoA 直写彻底消掉。
+  - **体积不增反降**【代码实证】：去掉 `v2.rs` 字节协议壳后，M71 自有 `crates/audit-layout-kernel/dist/audit_layout_kernel.wasm` 为 **672,211 B**（SHA-256 `06989bdb58599bf1c5eb0e6fd8d294e5782f175a98b6377b59c177923eee224d`，0 个 wasm import），**小于**锁定基线 `layout_kernel.wasm` 的 **733,959 B**（sha256 `28cc01e7…c526`），减小约 8.4%。
+  - **算法等价性已有实测对拍支撑**【代码实证 / 报告实测（M71 分支交付报告，纯 Node wasm，无浏览器）】：M71 分支（提交 `bedb1c7`）`cargo test` **39 passed / 0 failed**（移植自带 35 项 + 新 `audit_abi` 4 项，本任务已在系统临时目录 `CARGO_TARGET_DIR` 独立复跑核实 **39 passed / 0 failed**）；自包含 `node --test test/kernel/*.test.mjs` **8 pass / 0 fail / 0 skip**——12 组布局场景（block 嵌套 padding/margin、flex row/column/wrap/grow-shrink、grid fr 三列与 column-span、relative/absolute、带 advances 文本折行、百分比 border-box、inline-block 兄弟、multicol）对照锁定基线 wasm 逐盒最大误差全部 **0.000000px**（硬门 ≤0.05px），4 步连续增量 `updateDelta`（改样式/插节点/删子树/改视口）对基线 `sendDelta` 最大误差 **0.000000px**，故意把子项宽 +30px 的负对照检出 ≥29.9px；连续 1000 次 `updateDelta` 输入缓冲 `capacity` 恒定不变。同场景 1001 盒微基准下，旧 LKO2 `readResultToSoA` 解码均摊 **0.2663 ms/帧**，自有共享 `Float32Array` `dst.set(src)` 直读均摊 **0.0236 ms/帧**（p50 0.0226ms），**读取侧提速约 11.3x（区间约 10–12x）**。（注：截至本文核对时点 `HEAD=58613f0`，M71 分支状态为 `completed` 待 Tower 合入主干，对拍与微基准数字核自 M71 分支交付报告与分支测试源码；合入主干后以 `git log` 为准。）
+  - **自有字体度量解决跨平台 `measureText` 不一致与微信小游戏字体 API 缺口**【代码实证 / 实测（M72 已合入主干 merge `d359d8e`）】：`audit-font-shaper` wasm 仅 **105,858 B**（0 import），直接读字体二进制产出精确 advance/kern，解决 ① Windows Chrome 与 Linux/微信 Skia 因字体回退、hinting 与 `measureText` 实现差异导致的跨平台宽度不一致（M57 实测同一用例 Windows Chrome 159 与 Linux Chromium 140 原始盒宽差最高达 7.97–18px），② 微信小游戏 JSVM 无完整 DOM canvas `measureText` / 字体 API 受限的问题；产出的 `TextBundle.advances` 可直接喂给自有布局内核折行（`TextBundle` 必须带真实 `advances` 才走逐字排版），并与 `AdvanceCache`/`penRun` 共享同一度量源。本任务实测复跑 `cargo test` **7 passed / 0 failed**、`node --test test/font-shaper-rs/font-shaper.test.mjs` **7 pass / 0 fail / 0 skip**（只读系统字体 `arial.ttf`、`segoeui.ttf`、`msyh.ttc` 实测非 skip）。**边界如实说明**：M72 当前只实现直接双字形 GPOS `kern`/`kern` 表定位，不做复杂连字/contextual shaping、mark/ligature 跳过或 OpenType Device/variation delta；完整 shaping 仍按字体能力路由或回退，不能宣称覆盖全部 OpenType 整形。
+- **被否替代方案**：
+  - **继续只在外部 `layout_kernel.wasm` 上做 LK2/LKO2 adapter，向 typora 上游提 borrowed ABI PR**：需要上游评审与发布节奏配合、外部目录路径在独立部署与微信小游戏包内难以保证，且 LK2/LKO2 字节编解码与字符串 `tree_key` 外壳仍在；用户已明确否决「运行时强依赖外部 typora 路径」作为主路径。基线 wasm 保留作测试 oracle 而非运行时依赖。
+  - **整仓 fork typora（含 `tree.js`、`scene.js`、`v2.rs`、warm/template 路径）进 audit**：把已证伪或已判死代码/协议的包袱一起搬进来，违背「算法复用、外壳按 audit 理念重写」原则，包体与维护面双输，否决。
+  - **用 JS/TS 从零重写 block/flex/grid 布局求解器**：布局求解边界条件（多列平衡、grid auto placement、intrinsic 尺寸、inline 折行、bfc/float 避让）极其复杂，基线 Rust 求解器已经过 208 例判定集与大量像素对拍验证，放弃已验证算法去重写高风险且无收益（基线 `wasmMs` 本身只占小头），否决。
+  - **手改移植来的 Rust 布局算法公式去对齐 Chrome 像素差**：破坏「算法与基线对拍等价」的可验证基线，让后续无法区分「ABI/桥接 bug」与「算法语义改动」；像素差异必须在样式映射、`TextBundle` 度量输入或绘制层按双门证据定位，严禁改内核算法语义凑像素。
+  - **把 `target/` 构建目录或字体二进制提交进 Git / 只提交源码不提交 `dist/*.wasm`**：前者污染仓库并混入平台相关中间产物，后者导致没有 Rust 工具链的干净 clone、CI 纯 Node job 或微信打包环境无法直接实例化内核；本条明确「源码 + 锁文件 + `dist/*.wasm` 入库，`target/` 与字体二进制永不入库」，每次改 Rust 源码同步重编 `dist/`。
+- **可推翻条件**：
+  - **改回外部运行时内核或改换 Rust 归属形态**：只有用户本人明确拍板（如新 ADR 记录）才可推翻「布局内核与字体度量核心归 audit 自有 crate、运行期不强依赖外部 typora 仓库路径」。单纯的性能波动或单次对拍失败不构成推翻理由——自有内核与基线出现盒差时，首先检查输入样式映射（90 键 typed record / `CompiledStyle`）、`TextBundle.advances`、视口/DPR 参数与增量 op 构造，不得为了让对拍变绿去改移植算法源码语义。
+  - **算法上游同步与许可证纪律不可推翻**：后续若需吸收 typora 上游 `c8b2f04` 之后的布局 bugfix，必须显式对照新 commit diff 移植对应算法改动、保留 PolyForm Noncommercial 1.0.0 与来源注释、重跑与锁定 oracle 的等价性对拍（或说明新基线差异并升 `typora-baseline.json` + 记新 ADR），不得静默手改。外部基线仓库只读不改的约束**永久有效**。
+  - **二进制一致性纪律**：若重编 `dist/*.wasm` 与源码行为不一致或漏提交 `dist/`，视为构建交付未完成（CI/合并前检查拦截）；`target/` 与字体二进制文件入库禁令不可推翻。
+- **关联**：[`00-VISION-AND-BOUNDARIES.md`](00-VISION-AND-BOUNDARIES.md) §2（Rust 内核自有化与只读 oracle 关系）与 §3 H7；[`01-ARCHITECTURE-OVERVIEW.md`](01-ARCHITECTURE-OVERVIEW.md) §4/§5；[`04-LAYOUT-AND-TEXT-PIPELINE.md`](04-LAYOUT-AND-TEXT-PIPELINE.md)；[`09-CURRENT-STATUS-AND-ROADMAP.md`](09-CURRENT-STATUS-AND-ROADMAP.md)（M71/M72 与 MS1 状态）；[`11-EVIDENCE-LEDGER.md`](11-EVIDENCE-LEDGER.md)（M71/M72 实测证据）；[`../README.md`](../README.md)「Rust 自有 crate 构建与直接使用」；[`../AGENTS.md`](../AGENTS.md) Rust crate 纪律；ADR-002、ADR-004、ADR-010、ADR-012；`audit/typora-baseline.json`。
+
+---
+
+## 附：ADR-001 ～ ADR-021 速查表
 
 | ADR | 决策一句话 | 核心依据锚点 | 最关键可推翻信号 |
 |---|---|---|---|
 | ADR-001 | 私有 `Fzcpp/audit` + PolyForm Noncommercial 1.0.0 + Tower 本地普通目录跟踪 + Chief 镜像独立历史 | `typora-wt-audit/LICENSE:1`、`c8d1260`；私有非商业边界 | 用户指定改托管拓扑（许可证与私有性变更权属用户） |
-| ADR-002 | `typora-baseline.json` 锁 `c8b2f04` + `wasm` sha256；四级路径解析；adapter 只读引用不 fork | 基线 commit/wasm 实测；`--git-common-dir` 在 worktree 实跑验证 | M1 证明纯外部 ABI 受限于 alloc 拷贝/LKO2 输出且上游最小接口 PR 落地后升锁定指针 |
+| ADR-002 | `typora-baseline.json` 锁 `c8b2f04` + `wasm` sha256；四级路径解析；基线只读参照（「不移植 Rust / 仅外部引用 wasm」已被 ADR-021 修订） | 基线 commit/wasm 实测；`--git-common-dir` 在 worktree 实跑验证 | M1 证明纯外部 ABI 受限于 alloc 拷贝/LKO2 输出且上游最小接口 PR 落地后升锁定指针 |
 | ADR-003 | 不绑根仓 gitlink、不进 `main`、不改 `.gitmodules`/`.gitignore`/workflow | `.github/workflows/deploy.yml:3-6` 仅 `main` push 与手动触发；根 `.gitignore` 未忽略 `audit/` | 仅用户点名发布节点才可推翻 |
 | ADR-004 | 系统字体指纹优先 + 离线 advance/kerning 表 + 启动抽样校验，不默认捆绑字体 | 4 款 M0a 游戏 `@font-face` 为 0 且均为系统字体栈（`game.css:30-32` 等）；`measure.js:664` canvas 度量 | 抽样误命中导致 advance 超 0.5px / `paint` 超门 → 改全量校验或缩小预烘适用范围 |
 | ADR-005 | 模板主键用源码创建点 ID（+静态变体 ID），不用 tag 骨架；M0a ≥60% / <50% / 50–60% 三门 | `games/clash-royale/src/main.ts:343-450`（同 span 异构与条件分支）；B4 setter 0.82–1.0×；Auto-Prefab 15.8% | M0a 复核 `p < 50%` 自动收缩轻量路线（已内建为门） |
@@ -601,3 +645,4 @@
 | ADR-018 | 腾讯云 `audit-tencent` 承载跨平台与固定 Chromium 验证：密钥别名、密码永不入库、工作目录隔离清理 | Ubuntu 24.04.4 / Node 22.14.0 / Playwright 1.55.0 / Chromium 140 实测；npm test 0 fail；apt/dpkg 串行红线 | 换机可更新别名解析记录；密码不入库/不伪造本机锁/工作区清理纪律不可推翻 |
 | ADR-019 | AIR1 区段严格冻结 `02` §8.4 + 扩展 `0x0014`/`0x0015`/`0x0020`–`0x0022`；loader 未知忽略、已知严校 stride 与越界 | `0x0011`–`0x0013` 已属 LK2 区段；扩展 stride 48/20/8、池相对字节偏移、`schemaHash` 绑定统一 M27/M37 | `templateId` 语义以 M27 `load-template.mjs` 源码注释为准回填；编号与 stride 冻结后变更须双侧同步升 schemaHash |
 | ADR-020 | Tower subagent 默认继承模型不传死 model 名；503/断流保留 worktree 半成品盘点后新 worker 接续 | 传死 model 绑旧配额桶致 503；M27/M29 接续实证保留半成品可复用 | 宿主原生自动故障转移后可放宽 model 选择；禁 `reset --hard` 清现场纪律永有效 |
+| ADR-021 | 布局内核与字体度量 Rust 核心收归 `audit/crates/audit-layout-kernel` 与 `audit-font-shaper` 自有 crate：移植 `c8b2f04` 算法保留 PolyForm 出处不改语义，自有零拷贝共享内存 ABI，提交 `dist/*.wasm`；基线降级为只读对拍 oracle | 基线 `wasmMs` 5.2ms 仅为 `Lp` 47.9ms 小头（`prepMs` 42.6ms 为大头）；自有布局 wasm 672,211 B < 基线 733,959 B，字体 wasm 105,858 B；12 组盒对拍误差 0.000000px、SoA 读取提速约 11.3x | 用户本人拍板方可改变；基线仓只读、PolyForm 出处注释、`target/` 与字体二进制不入库纪律不可推翻 |

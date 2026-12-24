@@ -4,7 +4,9 @@
 > - **Part A**：对 typora 锁定基线 `c8b2f04` 的存量疑似缺陷静态审计 8 组全录（供 audit 在 DOM 桥接、IR、渲染与文本管线中规避或原生修正，并作为后续上游修复的候选清单）。
 > - **Part B**：历史已证伪/止损优化路线的防回潮全表（17 项指定项全录 + 3 项活到默认开的正面对照），每条列实测数字证据、失败根因与 audit 未来若做相关机制时的准入前提。
 >
-> **当前验证状态（2026-12-24 刷新）**：Part A 的 8 组缺陷目前**仍然全部是【静态审计结论】（静态审计待复现），尚未升格为 Chrome 动态复现定论**。离线复现夹具任务 **M29（接续开发中）** 与腾讯云 Linux 执行机上「原生 Chrome vs typora 双跑实测」任务 **M33（开发中）** 正在并行进行中，产物计划落在 `audit/cases/baseline-divergences/`（离线复现夹具）与 `audit/reports/divergences/`（双跑实测报告；截至本刷新这两个目录尚未随合入落盘）。待 M29/M33 合入后，将按**官方 Chrome 实测结果**逐条回填各组/各子项状态：**`confirmed`（实测复现）/ `not-reproduced`（实测未复现）/ `fixture-invalid`（夹具或 Oracle 本身不成立）**；在回填完成前，A1–A8 标题与严重度一律保持「【静态审计待复现】/【估算/推断】」，严禁提前写成「已复现 bug」。
+> **当前验证状态（MS1 更新，M29/M33 已合入主干并完成动态回填）**：Part A 的 8 组缺陷**已经全部完成 Chrome/Chromium 动态实测**——离线夹具 **M29**（`cases/baseline-divergences/`，merge `8f45a71`）与动态双跑报告 **M33**（`reports/divergences/results.json`、`DIVERGENCES-LIVE-REPORT.md` 等，merge `ef17e62`）均已合入主干。在腾讯云 Linux Chromium `140.0.7339.16`（800×700，DPR=1，SwiftShader）`build-page` 完整引擎臂对照下：Chrome 原生页内 **93/93 全部通过**（`fixtureInvalidOrBothDiff=0`），typora 页内 `confirmedDivergence` **52/93 条**（A1～A8 分布 **12/0/6/13/15/5/1/0**）；外部同口径独立探针 33 条中 **31 条 confirmed**（另 2 条两侧一致通过），外加 **2 条**引擎内部布局计数 `diagnosticsOnly`（不计 pass/confirmed）。组级动态结论：**A1、A3、A4、A5、A6、A7 为页内口径 `confirmed`**；**A2 与 A8 页内 checks 按设计两侧一致通过（页内 `not-reproduced`），但外部独立像素/指标探针给出铁证确认缺陷存在（组级「外部证据确认缺陷」）**。因此 A1–A8 标题状态标签已按 M33 实测回填更新（原始静态审计根因与代码锚点正文完整保留作机理依据），逐条 check/探针明细与数字以 [`11-EVIDENCE-LEDGER.md`](11-EVIDENCE-LEDGER.md) §6 和 `reports/divergences/results.json` 为准。
+>
+> **下文历史撰写时点文字说明**：§0 铁律声明第 1 条、`Part A 补充` S1 中描述「M29/M33 正在并行开发、目录尚未落盘、待合入后回填」的段落是 **M43/M44 文档刷新时点（M33 合入前）** 写下的流程约定，现已被上方 MS1 回填状态取代（规则定义本身仍有效）；各组标题下方补充了对应的 M33 实测结论行，组内子项若未被页内或外部探针单独覆盖到，仍按具体子项证据边界理解，不一刀切外推。
 >
 > **归因边界红线**：Part A **只收录 typora 锁定基线 `c8b2f04` 的存量疑似缺陷**。audit 自己在并行开发的新模块在开发/评审中发现的问题（例如 M25 render-plan 评审中发现的几何坐标 `[x,y,w,h]` 与 `[x0,y0,x1,y1]` 表示混淆），**属于 audit 新模块自身缺陷，绝不能混算成 typora 基线 bug 写进 Part A**（详见下文「Part A 补充：M0b 实测侧面证据与归因边界」）。已合入的 M19 M0b 运行时 DOM 采样报告为 A3（缺陷③）提供了原版 Chrome 下的写入行为侧面证据，但同样**不等于**对 typora shim 的动态复现。
 >
@@ -18,7 +20,7 @@
 - 配置入口：`AUDIT_TYPORA_ROOT`（默认解析到 `audit/` 同级的 `../typora-wt-audit`），锁定清单 `audit/typora-baseline.json`；游戏根 `AUDIT_GAMES_ROOT`（默认 `../games`）。目标仓 `Fzcpp/audit`（private，`https://github.com/Fzcpp/audit.git`），许可证 PolyForm Noncommercial 1.0.0（与 typora PR #278 对齐）。
 
 > **Part A 统一铁律声明（每条结论均适用）**
-> 1. **Part A 全部为【静态审计待复现】（静态审计结论），尚未在 Chrome 完成对 typora shim 的动态复现；下文 A1–A8 每组标题统一带此标签。** 本刷新任务为纯文档更新，未启动任何浏览器。当前并行的 **M29**（离线复现夹具，接续开发中）与 **M33**（腾讯云 Linux 执行机原生 Chrome vs typora `c8b2f04` 双跑实测，开发中）完成并合入前，下文各组的 Chrome 复现用例仍是**设计稿/在制夹具**；M33 在腾讯云 Linux Chromium/Chrome 上的执行不占用本机 `.team/chrome.lock`/`slots`、也不改变本机本文撰写「未启浏览器」的事实。产物计划落在 `audit/cases/baseline-divergences/` 与 `audit/reports/divergences/`，合入后将逐条回填 `confirmed` / `not-reproduced` / `fixture-invalid`（回填规则见「Part A 补充」小节）。
+> 1. **Part A 动态复现现状（MS1 更新）**：**M29**（8 组离线复现夹具，merge `8f45a71`）与 **M33**（腾讯云 Linux 执行机原版 Chrome/Chromium vs typora `c8b2f04` 双跑实测，merge `ef17e62`）**均已合入主干**，下文 A1–A8 每组标题与状态行均已回填 M33 动态实测结论，**不再全部处于「静态审计待复现」**：Chrome 原生页内 **93/93** 通过（`fixture-invalid` 为 0），typora 页内 confirmed 合计 **52/93**（A1～A8 依次为 **12 / 0 / 6 / 13 / 15 / 5 / 1 / 0**，其中 **6 组**页内 confirmed ≥1），A2/A8 页内未抓红但由外部同口径独立探针确认（外部探针合计 confirmed **31/33**，另 2 条两侧一致通过，`diagnosticsOnly` **2 条**另列），逐条分布见下方「M33 动态实测总索引」与 [11-EVIDENCE-LEDGER.md](11-EVIDENCE-LEDGER.md) §6。**历史背景**：在 M29/M33 合入前，Part A 各组标题曾统一带【静态审计待复现】标签，复现夹具曾为设计稿/在制阶段；产物现已落在 `audit/cases/baseline-divergences/` 与 `audit/reports/divergences/`（远端执行不占用本机 `.team/chrome.lock`/`slots`）。本次文档更新本身为纯文档操作、未启动任何浏览器；组内未被夹具 checks 单独覆盖的细节子项仍以各条「最小 Chrome 复现用例设计」及「先写 `conformance/pending/` 有牙用例」规则为准。
 > 2. 为减少纯阅读误读，其中部分纯 JavaScript 逻辑（`UINode`/`parseFragment`/`dataset`/`setAttribute`/`installDomShim`/事件派发/`ResizeObserver` 回调次数/`styleSignature` 键表与 `STYLE_KEYS` 长度）在本地用 **Node 直接 import 本地模块执行**做了逻辑层核对，文中标注「纯 Node 逻辑核对（非 Chrome）」——这验证了 JS 代码分支本身的行为，**不等同于 Chrome 真页面 DOM/排版/事件循环下的动态复现**；另有少量历史本地忽略区产物（PNG/`render-cache.json`）只读复算，也单独标明来源文件与 mtime，不冒充本轮新跑 Chrome 的结果。
 > 3. **修进 typora 主线前必须先写 `conformance/pending/` 有牙用例验证**（用原版官方 Chrome 生成 golden，确认用例在修复前对 typora 稳定复现失败、修复后 PASS），本轮**不在 typora 仓动手改任何文件**。
 > 4. `pending` 用例取号纪律：当前 `c8b2f04` 的 `conformance/cases.json` 为 **208 例、`next=221`、最大已用 `number=220`**（`next` 已领先最大已用号，说明存在预留号段如历史 `#211`/`#213` 一类占号差）。任何用例转正**不得自行挑号**，须向 Chief 申请当前 `next`、只追加且单调不回退，全仓同时最多 1 个改 `cases.json` 的 PR（根仓 `HANDOVER-2026-12-24/06-主机工具链操作与防踩坑手册.md:38-40,247`）。测试 `pending` 目录临时夹具时用 `git checkout -- conformance/cases.json` 还原临时登记并用 Node `fs.rmSync` 只删本次临时目录（根仓 `HANDOVER-2026-12-24/06:39`）。
@@ -29,6 +31,8 @@
 ## Part A · typora `c8b2f04` 存量疑似缺陷 8 组全录
 
 ### 总览索引
+
+> **M33 动态实测总索引（MS1 回填）**：Chrome 原生页内 **93/93** 通过；typora 页内 `confirmed` 按 A1～A8 为 **12 / 0 / 6 / 13 / 15 / 5 / 1 / 0 = 52**（页内通过数依次为 **5 / 4 / 7 / 4 / 3 / 8 / 5 / 5**）；外部同口径探针 confirmed/分母为 **5/5、2/2、6/6、9/9、7/7、1/2、1/1、0/1**（合计 **31/33**，另 2 条两侧一致通过），另有 `diagnosticsOnly` **2 条**（A3、A7）。A2 与 A8 属「页内未抓红、外部探针确认」。下表保留原静态严重度初判与代码锚点供根因定位，最新实测分布见 [11-EVIDENCE-LEDGER.md](11-EVIDENCE-LEDGER.md) §6。
 
 | 组 | 缺陷主题 | 核心代码位置（基线 `c8b2f04`） | 代表性受影响游戏/场景 | 严重度初判【估算/推断】 | 建议上游修复 |
 |---|---|---|---|---|---|
@@ -43,7 +47,9 @@
 
 ---
 
-### A1 · `dataset` Proxy 缺 `deleteProperty` trap，`delete el.dataset.x` 静默失效 【静态审计待复现】
+### A1 · `dataset` Proxy 缺 `deleteProperty` trap，`delete el.dataset.x` 静默失效 【M33 动态确认：页内 confirmed 12/17 + 外部探针 5/5】
+
+> **M33 动态实测回填**：Chrome 原生页内 17/17 通过，typora 页内通过 5/17，`confirmed` 12 条；外部同口径独立探针 5/5 confirmed。状态：`confirmed`。详见 `reports/divergences/results.json` 中 `caseDir` 为 `01-dataset-delete-property` 的条目与 `11` §6.2。
 
 - **现象**：`UINode.prototype.dataset` getter 每次返回 `new Proxy({}, ...)`，代理陷阱只有 `get`、`set`、`has`、`ownKeys`、`getOwnPropertyDescriptor`，**没有实现 `deleteProperty`**。JavaScript 对代理执行 `delete el.dataset.dragged` 时回落到对代理目标（空普通对象 `{}`）的默认 `[[Delete]]`，删除的是空目标上并不存在的 `dragged` 属性并返回 `true`，**完全不触碰 `node.attrs['data-dragged']`**。结果代码看似删除成功、`'dragged' in el.dataset`（走 `has` trap）仍为 `true`、CSS `[data-dragged]` 选择器继续匹配。
 - **证据 `文件:行号`【代码实证】**：
@@ -63,7 +69,9 @@
 
 ---
 
-### A2 · `filter: drop-shadow()` / `blur()` 不支持，且 `filter-drop-shadow` 判定用例三重假绿 【静态审计待复现】
+### A2 · `filter: drop-shadow()` / `blur()` 不支持，且 `filter-drop-shadow` 判定用例三重假绿 【M33 外部证据确认缺陷（页内 4/4 均过，外部探针 2/2 confirmed）】
+
+> **M33 动态实测回填**：页内 checks 只测 `getComputedStyle().filter` 字符串与宿主 2D `ctx.filter`，两侧 4/4 全过（页内 verdict `not-reproduced`，页内 confirmed 0）；外部纯白底截图 ROI `drop-shadow` 暗像素 Chrome=528 vs typora=0（页内 `shadowRoi` 300 vs 0），外部同口径探针 2/2 confirmed。组级结论：外部证据确认缺陷（GL `parseCssFilterChain` 丢弃滤镜）。详见 `11` §6.2。
 
 - **现象与代码实证**：
   - `src/gl/renderer.js:1629` 函数注释明写「解析 CSS filter 链（颜色函数 + opacity；**blur/drop-shadow/url 暂不实现，记入 unsupported**）」；`:1630` `parseCssFilterChain` 实现中 `:1661-1663` 把 `blur`、`drop-shadow`、`url`、`backdrop-filter` 四个名字直接 `unsupported.push(item.name); continue;` 跳过；`:1670` 返回 `active: steps.length > 0 || Math.abs(alpha - 1) > 1e-9`。
@@ -99,7 +107,9 @@
 
 ---
 
-### A3 · `setAttribute` 无同值跳过、`LAYOUT_CLASSES` 全局类名误伤、`img.src` 同值重赋重置 `complete` 【静态审计待复现】
+### A3 · `setAttribute` 无同值跳过、`LAYOUT_CLASSES` 全局类名误伤、`img.src` 同值重赋重置 `complete` 【M33 动态确认：页内 confirmed 6/13 + 外部探针 6/6】
+
+> **M33 动态实测回填**：Chrome 原生页内 13/13 通过，typora 页内通过 7/13，`confirmed` 6 条（`setAttribute` 类型/大小写/style 同步与 `img.src` URL 解析等）；外部同口径探针 6/6 confirmed（含同值 `img.src` 重置 `complete`）；另有 1 条内部布局计数列入 `diagnosticsOnly` 不计入分母。状态：`confirmed`。详见 `11` §6.2。
 
 #### A3.1 `setAttribute` 无同值跳过
 
@@ -143,20 +153,22 @@
 
 #### A3.4 M0b 运行时实测对缺陷③（A3）的侧面证据与边界（2026-12-24 补充）
 
-> 数据来源：已合入 `audit` 的 M19 报告 `audit/reports/m0b/runtime-clash-royale.json`、`runtime-boxhead.json` 与 `M0B-RUNTIME-REPORT.md`（探针 `m0b-probe/1`，**原版游戏站点在官方 Chrome `159.0.8154.113`、390×844 DPR1 下运行、无 typora 注入**）。以下数字为【实测】，但它测量的是**游戏业务代码在原生 Chrome DOM 上发起了多少无效/有效写入**，用来佐证 A3 所述「无效写入来源在真实游戏中高频存在」的触发条件；**它不是在 typora shim 里运行测得的脏标记/layout 计数，因此 A3 仍保持【静态审计待复现】标签**，不能据此把 A3 回填为 `confirmed`。
+> 数据来源：已合入 `audit` 的 M19 报告 `audit/reports/m0b/runtime-clash-royale.json`、`runtime-boxhead.json` 与 `M0B-RUNTIME-REPORT.md`（探针 `m0b-probe/1`，**原版游戏站点在官方 Chrome `159.0.8154.113`、390×844 DPR1 下运行、无 typora 注入**）。以下数字为【实测】，但它测量的是**游戏业务代码在原生 Chrome DOM 上发起了多少无效/有效写入**，用来佐证 A3 所述「无效写入来源在真实游戏中高频存在」的触发条件；**它不是在 typora shim 里运行测得的脏标记/layout 计数，因此 M19 本身不能作为 A3 的 `confirmed` 依据**；A3 组后续已由 **M33 双跑实测动态确认**（页内 confirmed 6/13、外部同口径探针 6/6，见上方 A3 标题与 `11` §6），本小节 M19 数据仅作真实游戏触发频率的侧面证据。
 
 | 实测维度（`clash-royale` 全程） | M19 实测数字【实测】 | 对 A3 的侧面印证与边界说明 |
 |---|---|---|
-| `setAttribute` 总量 | **231 写 / 209 值变化**（unchanged **22**） | 探针对每次 `setAttribute` 比较调用前后 `getAttribute` 返回值（`before !== after`）。原生 Chrome 的 MutationObserver 全程共记录到 `attributes` 变更 **1292** 条（按属性名分布：`hidden` 626、`style` 604、`aria-selected` 28、`class` 19、`width` 4、`height` 4、`aria-checked` 2、`disabled` 2、`data-count` 2、`data-engine` 1，其中大部分来自 `hidden`/style/class 等属性反射与其它写入路径；单看 `setAttribute` 的 `aria-selected` 28 次与 `aria-checked` 2 次也分别产生了 28 条与 2 条 attribute 记录，含未改值的同值写）——与 A3.1 强调的「同值 `setAttribute` 在 Chrome 仍发 MutationRecord，但不应触发布局重排」机制背景一致；typo `tree.js:4743-4745` 无同值早退、直接 `recordStyleMutation` + `markDirty('style')` + `markDirty('layout')` 的**代码分支本身已由静态阅读与纯 Node 核对确认**，其在生产 shim 下造成的实际 layout 帧数增量仍待 M29/M33 或专门 Chrome 用例测量 |
+| `setAttribute` 总量 | **231 写 / 209 值变化**（unchanged **22**） | 探针对每次 `setAttribute` 比较调用前后 `getAttribute` 返回值（`before !== after`）。原生 Chrome 的 MutationObserver 全程共记录到 `attributes` 变更 **1292** 条（按属性名分布：`hidden` 626、`style` 604、`aria-selected` 28、`class` 19、`width` 4、`height` 4、`aria-checked` 2、`disabled` 2、`data-count` 2、`data-engine` 1，其中大部分来自 `hidden`/style/class 等属性反射与其它写入路径；单看 `setAttribute` 的 `aria-selected` 28 次与 `aria-checked` 2 次也分别产生了 28 条与 2 条 attribute 记录，含未改值的同值写）——与 A3.1 强调的「同值 `setAttribute` 在 Chrome 仍发 MutationRecord，但不应触发布局重排」机制背景一致；typo `tree.js:4743-4745` 无同值早退、直接 `recordStyleMutation` + `markDirty('style')` + `markDirty('layout')` 的**代码分支本身已由静态阅读与纯 Node 核对确认**；M33 动态对拍 confirmed 的是 A3 组 `setAttribute` 类型/大小写/style 同步等 DOM 语义缺陷（页内 6 条 + 外部 6/6）及 A3.3 `img.src` 同值重赋重置 `complete`，同值 aria 写额外内部布局仅有 `app.stats.layouts` +1 的 `diagnosticsOnly` 侧证（CDP `LayoutCount` 两侧均 0，内部计数对拍 Chrome 侧为 `null` 非同口径），真实游戏整轨迹下造成的 layout 帧数总增量仍待专门 Chrome 生产轨迹用例测量 |
 | `aria-label` vs `aria-selected` / `aria-checked` | `aria-label` **200/200（100% 真变）**；`aria-selected` **28 写 / 8 变（20 次无效写）**；`aria-checked` **2 写 / 0 变（2 次全无效）**；另有 `data-engine` 1/1 | 按探针 `setAttribute.attrByTarget` 分解：`aria-label` 的 200 次全部落在卡牌子按钮 `button.card.rarity-common`（102/102）、`button.card.rarity-rare`（68/68）、`button.card.rarity-epic`（30/30）上——这些卡牌节点在 `open-deck`（setAttribute 68/64）与移出/加回/筛选/预设等操作（各步骤 33–34 写）中被 `innerHTML` **整棵重建**，新建节点首次 `setAttribute` 时探针 `before` 为 `null` 因而全部计为「真变」，**不能据此推断原地更新场景下同值写不存在，只能说明本次采样里 `aria-label` 的高比例真变主要由整树重建贡献**。相比之下，`aria-selected` 的 28 次全部落在持久存在的筛选按钮上（`button@#card-filters` **21 写 / 5 变**、`button.active` **7 写 / 3 变**，合计 20 次 `before===after` 的同值写）；`aria-checked` 的 2 次则是 `button#toggle-sfx` 与 `button#toggle-music` 各 1 次且均为 `0` 变（同值写）。因此在**不重建 DOM 的原地状态刷新**中，`aria-selected` 与 `aria-checked` 确实发生了明确的无值变化 `setAttribute` 重复写。对照 `c8b2f04` `tree.js:2311`：`aria-checked` 被硬编码放进 `ATTRIBUTE_NAMES`（`['disabled','checked','hidden','selected','readonly','required','aria-disabled','aria-checked','role']`），即使某属性因选择器未引用本可早退，`aria-checked` 也不会早退；`aria-selected` 不在该硬编码列表里，但只要 CSS 含 `[aria-selected...]` 或 `attr(aria-selected...)` 被 `rebuildLayoutClasses`（`:2305-2309`）收入 `ATTRIBUTE_NAMES` 同样不会早退。注意静态边界：`tree.js:4741` 的早退**只针对 `data-` 前缀且不在 `ATTRIBUTE_NAMES` 中的属性**，`aria-label`/`aria-selected`/`aria-checked` 都不以 `data-` 开头，因此它们进入 `setAttribute` 的非 `class`/`id` `else` 分支（`id` setter 本身在 `:4095` 有同值早退，此处与 `id` 无关）后**都会**执行 `notePseudoAttrChange`、`recordStyleMutation`、`markDirty('style')` 与 `markDirty('layout')`（M19 中 `aria-label`/`aria-selected`/`aria-checked` 合计 230 次写入全部属于上述必走 `markDirty('style')` + `markDirty('layout')` 的非 `data-*` 路径；剩下 1 次 `data-engine` 是否早退取决于 CSS 是否引用了 `[data-engine]`/`attr(data-engine)` 使其进入 `ATTRIBUTE_NAMES`）——A3.1 对非 `data-*` 属性无同值跳过的静态判断覆盖这三个 aria 属性全部 |
 | `classList.toggle` 全段与稳态段 | 全程 `classList` add/remove/toggle/replace **6699 写 / 126 变**；其中 `toggle` 全段 **6581 写 / 13 变**（`is-disabled` **2896/0**、`is-selected` **2896/2**、`urgent` **723/0**，`active` 54/4 等）；稳态 10.035s 段（约 502 帧）`classList` **4518 写 / 0 变**，且 4518 次**全部是 `toggle`**（`add=0/remove=0`），即每帧 4 张手牌各 2 次（`is-disabled`/`is-selected`）+ `#battle-clock` 1 次（`urgent`）= **9 次 `toggle`/帧**，约 **502 帧 × 9 = 4518 次**，该 0 变段集中贡献全程 `toggle` 调用量的 **4518/6581 ≈ 68.65%** | **这一组证据主要印证「同值短路已存在」与「剩余风险在 `classList.value` / `LAYOUT_CLASSES` 全局误伤」两件事，必须分开写清**：① 对 `classList.toggle(name, force)`，基线 `tree.js:900` **已经有 `if (on === this.contains(value)) return on;` 早退**，稳态 4518 次同状态 `toggle` 在 typora 里同样会在 `:900` 早退，**不会**触发 `add`/`remove`/`markDirty`！因此绝不能拿 4518/0 去指控 `classList.toggle` 本身「无同值跳过」。② 真正剩下的风险是 A3.1 末尾与 A3.2 指出的：**`classList.value` setter（`tree.js:913-926`）没有 `changed.length === 0` 早退**（每次 `recordStyleMutation` + `markDirty('style')`，且 `layout` 变量检查的是 `[...previous, ...next]` 全部新旧类名——即使本次未变化，只要元素身上已有任一类名在 `LAYOUT_CLASSES` 里就 `markDirty('layout')`，比 A3.1 原述还更宽一层）；以及 `add`/`remove`/`value` 命中 **`LAYOUT_CLASSES` 全局误伤表**时（如 `is-selected` 因 `.hand .card.is-selected { ... z-index: 5 }` 的 `zIndex` 被列入 `LEGACY_LAYOUT_PROPS` 而进表、`boxhead` 的 `empty` 因 `.scores .empty` 被后代正则收进全局 Set）把纯 paint/堆叠类切换标成 `layout`。M0b 实测 `is-selected` 在 `toggle` 中真变 2 次、全程 `class` 属性 MutationObserver 记录 19 条、稳态段 `hidden` 属性变更 502 条与 `style` 属性变更 505 条，说明结构性/属性刷新与类切换叠加时，一旦走 `className=`（内部调 `ClassList.value`）或改到 `LAYOUT_CLASSES` 中的类，全局类名误伤就会把无关绘制属性标脏为 layout |
-| `boxhead` 对照数据 | `setAttribute` **60 写 / 58 变**（`aria-pressed` **26/26** 真变、`aria-expanded` 4/2、`data-char` 8/8、`data-level` 18/18）；`classList` **82 写 / 22 变** | boxhead 本次采样路径里 `aria-pressed` 26 次全是值真变（菜单切 tab/开关状态切换），无效 `setAttribute` 较少（unchanged 2 次，来自 `aria-expanded`）；说明 A3.1 的无效 `setAttribute` 收益具有**游戏与操作路径依赖性**，不能拿 clash 的比例直接外推 boxhead。boxhead 的 `empty` 类在本次菜单+开局 10s（未击杀，score 0→0）采样里 `classList` 量较小（hud.js `empty` toggle 在 HUD 刷新路径），其 `LAYOUT_CLASSES` 误伤仍以上游 CSS/JS 代码链（`game.css:595` vs `:770`、`hud.js:90`）静态证据与 M29/M33 动态复现为准 |
+| `boxhead` 对照数据 | `setAttribute` **60 写 / 58 变**（`aria-pressed` **26/26** 真变、`aria-expanded` 4/2、`data-char` 8/8、`data-level` 18/18）；`classList` **82 写 / 22 变** | boxhead 本次采样路径里 `aria-pressed` 26 次全是值真变（菜单切 tab/开关状态切换），无效 `setAttribute` 较少（unchanged 2 次，来自 `aria-expanded`）；说明 A3.1 的无效 `setAttribute` 收益具有**游戏与操作路径依赖性**，不能拿 clash 的比例直接外推 boxhead。boxhead 的 `empty` 类在本次菜单+开局 10s（未击杀，score 0→0）采样里 `classList` 量较小（hud.js `empty` toggle 在 HUD 刷新路径），其 `LAYOUT_CLASSES` 误伤在 boxhead 特定场景的影响幅度仍以上游 CSS/JS 代码链（`game.css:595` vs `:770`、`hud.js:90`）与具体场景动态用例为准（`LAYOUT_CLASSES` 误伤代码链为【代码实证】；M33 页内对应类名/几何 checks 为 `both-pass`、CDP `LayoutCount` 两侧均 0，仅有同值 aria 写场景内部 `app.stats.layouts` +1 列入 `diagnosticsOnly` 而非 confirmed 对拍项；boxhead `empty` 场景的实际 layout 增量仍待专项动态用例） |
 
 - **小结（A3 当前结论口径）**：M19 实测证明原版游戏确实高频发起「同值 `setAttribute`」（clash 22 次，集中在 `aria-selected` 20 次与 `aria-checked` 2 次）与「海量同状态 `classList.toggle`」（稳态 4518 次），但后者在 `c8b2f04` 已有 `:900` 早退保护；A3 上游修复的真实着力点应精确落在 **① `setAttribute`/`removeAttribute` 的非 `data-*` 同值 `markDirty('layout')` 早退、② `ClassList.value` setter 的 `changed.length===0` 早退及 `layout` 判定改为只看 `changed` 中的类名、③ `LAYOUT_CLASSES` 只收选择器最右端复合段且把 `zIndex` 移出几何 layout 集**，而不是给已有早退的 `classList.toggle` 重复加早退。最终 Chrome 端 layout 次数/帧耗时收益由 M29/M33 及后续正式 pending 用例裁决。
 
 ---
 
-### A4 · 事件系统九组缺陷 【静态审计待复现】
+### A4 · 事件系统九组缺陷 【M33 动态确认：页内 confirmed 13/17 + 外部探针 9/9】
+
+> **M33 动态实测回填**：Chrome 原生页内 17/17 通过，typora 页内通过 4/17，`confirmed` 13 条；外部独立探针（CDP 触摸/鼠标事件等）9/9 confirmed。状态：`confirmed`。详见 `11` §6.2。
 
 #### A4.1 丢 `capture`（元素与 document/window 全链）
 
@@ -267,7 +279,9 @@
 
 ---
 
-### A5 · `innerHTML`、HTML 解析器与节点映射六组缺陷 【静态审计待复现】
+### A5 · `innerHTML`、HTML 解析器与节点映射六组缺陷 【M33 动态确认：页内 confirmed 15/18 + 外部探针 7/7】
+
+> **M33 动态实测回填**：Chrome 原生页内 18/18 通过，typora 页内通过 3/18，`confirmed` 15 条；外部同口径探针 7/7 confirmed。状态：`confirmed`。详见 `11` §6.2。
 
 #### A5.1 `innerHTML` getter 返回 `textContent`
 
@@ -334,7 +348,9 @@
 
 ---
 
-### A6 · 字体度量缓存、样式键表与 wx 字体加载五组缺陷 【静态审计待复现】
+### A6 · 字体度量缓存、样式键表与 wx 字体加载五组缺陷 【M33 动态确认：页内 confirmed 5/13 + 外部探针 1/2】
+
+> **M33 动态实测回填**：Chrome 原生页内 13/13 通过，typora 页内通过 8/13，`confirmed` 5 条（`word-spacing` 折行高不变、`document.fonts` 假壳缺 API 等）；外部同口径探针 2 条中 1 条 confirmed、1 条两侧一致通过（证字体图集换字体后 `widthCache` 旧宽缓存问题）。页内口径 `confirmed`。详见 `11` §6.2。
 
 #### A6.1 字体晚到不清 `glyphs` 的 `widthCache` / `cells`（`metricCache` 也不清）
 
@@ -406,7 +422,9 @@
 
 ---
 
-### A7 · 场景收集、段缓存 FBO 与合成/布局签名的四组性能与像素缺陷 【静态审计待复现】
+### A7 · 场景收集、段缓存 FBO 与合成/布局签名的四组性能与像素缺陷 【M33 动态确认：页内 confirmed 1/6 + 外部探针 1/1（另有内部诊断 1 条）】
+
+> **M33 动态实测回填**：Chrome 原生页内 6/6 通过，typora 页内通过 5/6，`confirmed` 1 条（`boxShadow` computed 字符串差异）；外部探针证实 boxShadow margin 段 `region` 撑满全视口与 live opacity 组 `srcA²` 像素差（`[124,44,65]` vs Chrome `[121,38,57]`）；`shim-inject` 交叉验证多出的 2 条盒断言差异系无布局后端盒宽高为 0 所致，不计入。另有 1 条内部计数 `diagnosticsOnly`。状态：`confirmed`。详见 `11` §6.2–6.3。
 
 #### A7.1 `buildRun` boxShadow margin 正则抓 `rgba` 255，把段包围盒撑满全屏
 
@@ -498,7 +516,9 @@
 
 ---
 
-### A8 · Rust `TemplateCache` 死接线连带 `DeckOps8` 纯文本快路径恒不触发（且死探测排在字段比对之后） 【静态审计待复现】
+### A8 · Rust `TemplateCache` 死接线连带 `DeckOps8` 纯文本快路径恒不触发（且死探测排在字段比对之后） 【M33 外部证据确认缺陷（DOM 输出页内 5/5 均过，trace 探针确认 `templateEntries=0`）】
+
+> **M33 动态实测回填**：页内 DOM 输出正确性两侧 5/5 全过（页内 verdict `not-reproduced`，符合「死接线不影响输出正确性」预期）；外部探针实测 11 个 1-upsert 帧 `__typoraLayoutTrace` 的 `templateEntries=0`、插桩候选 15 次进模板门而快路径命中 0 次。组级结论：外部证据确认缺陷（死代码/死探测开销确认存在）。详见 `11` §6.2。
 
 - **现象与证据【代码实证】（每条均在 `c8b2f04` grep 与逐行阅读闭环）**：
   1. **生产 `boot.js` 中控制器变量永远为 `null`**：
@@ -535,8 +555,10 @@
 
 ### S1. Part A 从【静态审计结论】走向 `confirmed` / `not-reproduced` / `fixture-invalid` 的规则
 
-1. **当前状态（2026-12-24）**：Part A 8 组（A1–A8 及其全部子项）仍为【静态审计结论 / 静态审计待复现】。其中「代码分支确实这么写」属于【代码实证】（已在 `c8b2f04` 逐行核对），但「在 Chrome 真实页面里造成用户可见故障或可归因的布局/像素差异」**尚未完成对 typora shim 的动态复现**（A2 的 `filter-drop-shadow` 三重假绿机制已做静态与历史本地产物核对，同样列入待新鲜 Chrome 全量复核项）。
-2. **正在并行推进的两个任务（均未合并，不得写成已完成）**：
+> **当前回填状态（MS1 已完成）**：M29/M33 均已合入主干，8 组已全部按下方规则完成动态验证并回填到上方各组标题与 `11` §6：6 组页内 `confirmed`（A1/A3/A4/A5/A6/A7），A2/A8 页内 `not-reproduced` 但外部同口径探针确认缺陷；`fixture-invalid` 为 **0**（Chrome 原生页内 93/93 全过）。下文第 1～2 点中「尚未合并 / 开发中 / 目录未落盘」的描述为 M33 合入前历史时点记录，仅第 3～4 点的判定与上游 `pending` 规则继续作为口径规范。
+
+1. **M33 合入前历史状态快照（2026-12-24 早期记录，现已被上方动态回填取代）**：当时 Part A 8 组（A1–A8 及其全部子项）记为【静态审计结论 / 静态审计待复现】。其中「代码分支确实这么写」属于【代码实证】（已在 `c8b2f04` 逐行核对），但「在 Chrome 真实页面里造成用户可见故障或可归因的布局/像素差异」**尚未完成对 typora shim 的动态复现**（A2 的 `filter-drop-shadow` 三重假绿机制已做静态与历史本地产物核对，同样列入待新鲜 Chrome 全量复核项）。
+2. **M33 合入前并行推进的两个任务（历史时点记录；M29/M33 现均已合入主干）**：
    - **M29 8 组差异离线复现夹具（接续开发中）**：把每组缺陷的最小复现设计落成可独立运行的 HTML/JS/JSON 夹具，计划产物目录 `audit/cases/baseline-divergences/`（截至本刷新尚未落盘到主干）。
    - **M33 8 组差异腾讯云 Linux 实测（开发中）**：在腾讯云 Linux 执行机 `audit-tencent`（Ubuntu 24.04.4 LTS，Playwright 1.55.0 + `PLAYWRIGHT_BROWSERS_PATH=/opt/audit-runner-tools/ms-playwright` 下的 Chromium 140；若 M33 另配原生 Chrome 二进制以报告 `environment` 字段为准）上，对**同一夹具、同一输入事件序列**分别跑「原版官方 Chrome/Chromium」与「typora `c8b2f04` 新鲜构建 bundle」两臂，计划产物报告目录 `audit/reports/divergences/`（截至本刷新尚未落盘到主干）。远端浏览器门不占本机 `.team/chrome.lock` 或 `.team/slots`（也严禁在本机伪造锁），远端一次只开 1 个 Chromium，工作目录 `~/audit-work/<任务>/` 跑完清理；远端机器环境与本机 Windows Chrome 159 的字体/GPU/版本差异必须在报告中如实披露，golden 仍只能由官方 Chrome 生成。
 3. **合入后的逐条回填口径（M29/M33 报告合并后执行）**：按 A1–A8 子项逐条对照实测结果回填状态字段，只允许以下三种实测裁决值（未出实测报告的子项继续保留「静态审计待复现」，不强行三选一）：
@@ -547,7 +569,7 @@
 
 ### S2. 归因边界：M25 render-plan 的几何坐标混淆是 audit 新模块缺陷，绝不是 typora 基线 bug
 
-- **事实（来自并行代码评审）**：M25 render-plan 任务目前处于 **P1 返工中（未合并）**。在其开发评审中发现：render-plan 新模块内部存在几何矩形坐标约定混淆——一处把矩形表示为 **`[x, y, w, h]`（左上角 x、y + 宽 w、高 h）**，另一处按 **`[x0, y0, x1, y1]`（左上角 x0、y0 + 右下角 x1、y1）** 解读/生成，导致把 `w/h` 当成右下边界坐标 `x1/y1`（或反向换算错误）。该问题属于 **M25 新写的 render-plan 模块自身的 P1 接口/表示缺陷**，在 M25 分支内返工修复、补单测与矩形往返一致性校验即可，**尚未合入 `audit` 主干**。
+- **事实（评审时点历史快照 + MS1 合入状态更新）**：在早期并行代码评审时点，M25 render-plan 任务曾因下述 P1 问题处于返工中（当时未合并）；**现该 P1 已修复并合入 `audit` 主干（merge `6fa2d4a`，`src/render-plan/` 4 个 `.mjs` 在主干，含矩形往返一致性回归单测）**。评审当时发现的问题是：render-plan 新模块内部存在几何矩形坐标约定混淆——一处把矩形表示为 **`[x, y, w, h]`（左上角 x、y + 宽 w、高 h）**，另一处按 **`[x0, y0, x1, y1]`（左上角 x0、y0 + 右下角 x1、y1）** 解读/生成，导致把 `w/h` 当成右下边界坐标 `x1/y1`（或反向换算错误）。该问题属于 **M25 新写的 render-plan 模块自身的 P1 接口/表示缺陷**，在 M25 分支内完成修复、补单测与矩形往返一致性校验后合入，**不是 typora 基线缺陷**。
 - **为什么不能混进 Part A 或算成 typora 基线 bug**：
   1. **代码归属不同**：Part A 收录的是 `typora` 锁定基线 `c8b2f04`（`typora-wt-audit` 仓）里的存量缺陷，而 M25 的 render-plan 是 **audit 全新编写的 IR 渲染计划模块**，其源码不在 `typora` 仓、也不存在于 `c8b2f04`。
   2. **基线坐标口径对照**：typora 的盒/绘制协议与 audit IR 规范里的盒结构（如 `getBoundingClientRect()` 的 `{x, y, width, height}` 与 IR 实例/绘制计划里显式声明的矩形布局）各自有明确的字段定义；若是 audit 自己的消费方把 `[x, y, w, h]` 数组错读成 `[x0, y0, x1, y1]`，错误发生在 audit 侧解释层，typo 基线按自身契约输出的数据并没有错。
@@ -803,9 +825,9 @@
 
 ## 附：本文关键未决验证事项清单（移交 M0/M1 执行）
 
-1. **Part A 全部 8 组（50 余子项）仍为【静态审计结论】，尚未完成对 typora shim 的 Chrome 动态复现**：截至 2026-12-24，M29 离线复现夹具（计划落 `audit/cases/baseline-divergences/`）与 M33 腾讯云 Linux 原生 Chrome vs typora `c8b2f04` 双跑实测（计划落 `audit/reports/divergences/`）正在并行进行中、尚未合并；待其合入后逐条回填 `confirmed` / `not-reproduced` / `fixture-invalid`（规则见上方「Part A 补充」S1）。在上游 typora 正式修复前，仍须按每组「最小 Chrome 复现设计」先写 `conformance/pending/` 有牙用例跑原版 Chrome 生成 golden 并记录 typo `c8b2f04` 实际输出（A2 的 `filter-drop-shadow` 与 A8 的 `templateEntries=0` 已分别通过本地产物/代码链验证，仍须补一次新鲜 Chrome 全量复核确认现行缓存未被重采覆盖）。
+1. **Part A 8 组整体动态复现已完成（M29/M33 已合入，上方附录原「尚未复现」表述已过期，保留作原始移交清单背景；组内未被 checks 覆盖的子项以具体条目为准）**：M33 实测 Chrome 原生页内 93/93 通过、typora 页内 confirmed 52 条（组分布 12/0/6/13/15/5/1/0），外部同口径探针 confirmed 31 条（`diagnosticsOnly` 2 条另列），A2/A8 由外部像素/trace 探针确认；详见 [11-EVIDENCE-LEDGER.md](11-EVIDENCE-LEDGER.md) §6 与 `reports/divergences/`。以下为原移交清单历史背景：截至 2026-12-24，M29 离线复现夹具（计划落 `audit/cases/baseline-divergences/`）与 M33 腾讯云 Linux 原生 Chrome vs typora `c8b2f04` 双跑实测（计划落 `audit/reports/divergences/`）正在并行进行中、尚未合并；待其合入后逐条回填 `confirmed` / `not-reproduced` / `fixture-invalid`（规则见上方「Part A 补充」S1）。在上游 typora 正式修复前，仍须按每组「最小 Chrome 复现设计」先写 `conformance/pending/` 有牙用例跑原版 Chrome 生成 golden 并记录 typo `c8b2f04` 实际输出（A2 的 `filter-drop-shadow` 与 A8 的 `templateEntries=0` 已分别通过本地产物/代码链验证，仍须补一次新鲜 Chrome 全量复核确认现行缓存未被重采覆盖）。
 2. **A3.1 与 A3.3 的 Chrome 真值细节**：同值 `setAttribute` 在 Chrome 中是否发 MutationRecord（规范倾向发）与不重排盒的边界、同值 `img.src=` 在 Chrome 中 `complete`/`load` 事件的确切行为，必须以实测 golden 为准写断言，不能凭文字预期硬编码。
 3. **A7.1 `deck-head` 全屏 margin 的具体贡献 item**：正则抓颜色通道 255/244 的机制已实证，具体该 151-item 段里哪一个 item 的 boxShadow 把 margin 推到最大（以及其在 2x 离屏像素下的确切分配尺寸）建议用一次非计时 `__typoraBuildRunProbe`/段 `entry.region` 探针打印确认，再评估上游修复 A/B 收益。
 4. **A7.3 `pushLevel` `srcA²` 的实际触发页与像素幅度**：代码链成立，但是否在非直绘动态 opacity 组的真实页面产生可见超门像素差，需上述 `<4` item 直接绘制分支夹具 Chrome 复现定量。
-5. **Part B 各历史 A/B 数字均为已发生窗口的留档读数**：其中 `eb90fb9` 四块账本早于 #254 backdrop 边缘修复（`0425afe`），当前基线 `c8b2f04` 的四块切屏与滚动干净基线必须由 **M0b-②** 按统一干净窗协议重测刷新（见 [06-QUALITY-GATES-AND-MILESTONES.md](06-QUALITY-GATES-AND-MILESTONES.md) §1.1 与 §8 M0b-② 硬门；harness 基础件 M23 评审中、干净窗基线 M34 开发中，尚未产出 `c8b2f04` `windowValid=true` 新四块账本；M19 的 M0b 运行时 DOM 采样是功能采样而非计时基线，见 §8.1 与本文 A3.4）。本轮文档刷新未重跑任何历史窗口，也不宣称它们代表 `c8b2f04` 未重测的现值。
+5. **Part B 各历史 A/B 数字均为已发生窗口的留档读数**：其中 `eb90fb9` 四块账本早于 #254 backdrop 边缘修复（`0425afe`），当前基线 `c8b2f04` 的四块切屏与滚动干净基线必须由 **M0b-②** 按统一干净窗协议重测刷新（见 [06-QUALITY-GATES-AND-MILESTONES.md](06-QUALITY-GATES-AND-MILESTONES.md) §1.1 与 §8 M0b-② 硬门；MS1 更新：M23 harness 与 M34 均已合入主干，M34 已跑两次正式窗但均 `windowValid=false`（postWindow 探针漂移超 ±25%），故仍未产出 `c8b2f04` `windowValid=true` 新四块账本；M19 的 M0b 运行时 DOM 采样是功能采样而非计时基线，见 §8.1 与本文 A3.4）。本轮文档刷新未重跑任何历史窗口，也不宣称它们代表 `c8b2f04` 未重测的现值。
 6. **跨文档状态与工程手册索引**：Part A 动态验证（M29/M33）与 M0b/M1 各并行任务的最新状态、负责人和合并进度统一在 [09-CURRENT-STATUS-AND-ROADMAP.md](09-CURRENT-STATUS-AND-ROADMAP.md) 跟踪；腾讯云 Linux 执行机操作、LF 规范化与私有仓认证纪律见 [10-ENGINEERING-HANDBOOK.md](10-ENGINEERING-HANDBOOK.md)；各实测报告、代码与截图证据索引见 [11-EVIDENCE-LEDGER.md](11-EVIDENCE-LEDGER.md)。

@@ -479,9 +479,9 @@
 
 ### 9.2 AIR1 编译器与 loader 已统一的格式契约（冻结区段 + 补充/扩展区段）
 
-截至 2026-12-24，离线 AIR1 编译器任务 **M37（开发中）** 与运行时 loader 任务 **M27（新 worker 接续中）** 两边的**区段编号、步长与字段契约已经统一**，统一口径如下（M27 loader 与 M37 编译器共同遵守；跨文档总索引见 [02-IR-SPEC-AND-SLOTS.md](02-IR-SPEC-AND-SLOTS.md) §8.4 与 [09-CURRENT-STATUS-AND-ROADMAP.md](09-CURRENT-STATUS-AND-ROADMAP.md)）：
+截至 MS1 核对（`tower-base-20261224 = 58613f0`），离线 AIR1 编译器 **M37（`tools/compiler/`，已合入主干，merge `ac4458a`）** 与运行时 loader **M27（`src/ir-loader/`，已合入主干，merge `0e855d9`）** 的实现**均已合入同一主干树**，两边的**区段编号、步长与字段契约已统一**并经 45/45 模板装载互测通过，统一口径如下（跨文档总索引见 [02-IR-SPEC-AND-SLOTS.md](02-IR-SPEC-AND-SLOTS.md) §8.4 与 [09-CURRENT-STATUS-AND-ROADMAP.md](09-CURRENT-STATUS-AND-ROADMAP.md)）：
 
-> **实现合并状态声明**：「格式契约已统一」指两端设计/编码采用同一套 `sectionType` 编号、stride 与字段布局；**M27 与 M37 的实现代码截至本刷新尚未合并进 `audit` 主干**（已合入的二进制底层是 M14 `src/ir/container.mjs` 通用容器与字符串池原语，以及 `src/runtime/`（M20）运行时槽位/实例模块）。因此不得写成「AIR1 编译器与 loader 已完成合并并联调通过」；`templateId` 字段的具体运行时语义以 M27 loader `load-template.mjs` 源码注释为准。
+> **实现合并状态声明（已更新）**：M27 与 M37 的实现代码**均已合入 `tower-base-20261224`**，同树 4 个 `.air1` 包 45/45 模板经 `openTemplatePackage` 装载 0 抛错。边界仍需如实说明：M37 初始 `reports/compiled-ir` 产物的槽偏移仍是 `synthetic-layout-v1` 合成占位、`SEC_DRAW_PLAN` 与 `statePatch` 为 0 记录（真实字段映射与状态补丁由后续已合入的 M49 `src/field-mapper`、M50 `tools/state-baker` 等分别提供）；`0x0011`–`0x0013` LK2 预烘段由已合入的 `tools/lk2-baker`（M51 批次）自研 `decodeLk2Sections` 解码，M27 loader 对这些段按未知扩展宽容忽略。`templateId` 字段的具体运行时语义以主干 M27 `load-template.mjs` 源码注释为准。
 
 1. **冻结区段（严格对齐 [02-IR-SPEC-AND-SLOTS.md](02-IR-SPEC-AND-SLOTS.md) §8.4）**：
 
@@ -521,7 +521,7 @@
 
 ### 9.3 当前 wx 工程边界：尚未接入 `build-wx` 链路与分包 fail 级体积门
 
-> **核心事实（截至 2026-12-24，必须原样传达，严禁写成已接入）**：当前 `audit` 独立引擎代码（`src/ir/`、`src/runtime/` 以及开发中的 M27 loader / M37 编译器 / M35 `mountIR`）**尚未接入 `build-wx` 打包链路与分包 fail 级体积门**。
+> **核心事实（MS1 核对更新，必须原样传达，严禁写成已接入）**：当前 `audit` 独立引擎代码（`src/` 下已合入的 26 个模块目录，含 M27 `src/ir-loader`、M35 `prototypes/mountir` 原型，以及自有 Rust crate `crates/audit-font-shaper`（已合入，wasm 105,858 B）与 `crates/audit-layout-kernel`（M71，合入后以 `git log` 为准，wasm 672,211 B））**尚未接入 `build-wx` 打包链路与分包 fail 级体积门**。有利事实是：自有布局与字体 wasm 均为 **0 import** 的纯计算 wasm（字体 105,858 B、布局 672,211 B，合计约 778 KB 未压缩），JS 加载器（`loadFontShaper` 与 `createAuditKernelSession`）在浏览器/Node 层支持 `Uint8Array`/`ArrayBuffer` 经 `WebAssembly.instantiate` 实例化——但在微信小游戏真机/模拟器侧仍必须遵守下文 `WXWebAssembly.instantiate` 只接受代码包内 `.wasm`/`.wasm.br` 文件路径字符串、禁直接字节 instantiate 的平台规则（可在构建期把 `.wasm` 以包路径交给 `WXWebAssembly.instantiate`，数组字节 instantiate 仅作平台支持时的兜底，须真机验证）。
 
 - **现有 wx 打包工具在 typora 仓、只面向 typora 运行时【代码实证】**：
   - `tools/build-wx.mjs`（typora 仓）打包的是 typora 自己的 Web 适配产物（`--out` 指向 typora 构建的 `site/typora/<game>`），用 esbuild 把 typora 入口/`wx-entry.js`/`startWxGame`、compat/runtime 包与 `layout_kernel.wasm(.br)`、three、游戏原脚本静态内联成 `runGame(scope)` 等（`build-wx.mjs:156,158,208,230,284,425`）。它的输入与启动链路**完全是 typora 运行时**，不认识 `audit` 的 AIR1 容器、`src/ir/` 或 `src/runtime/`，也不会替 `audit` 生成 IR 挂载入口。
@@ -531,7 +531,7 @@
 
 ### 9.4 后续接 wx 的独立任务要求（准入条件与硬门）
 
-把 `audit` 独立 IR 引擎接入微信小游戏必须作为**后续独立工程任务**立项执行（属于 [06-QUALITY-GATES-AND-MILESTONES.md](06-QUALITY-GATES-AND-MILESTONES.md) M3 的前置建设，需 M27 loader、M37 编译器与 M35 `mountIR` 等基础先合并可用），不能顺手改一下 typora 的 `build-wx.mjs` 参数就宣称接通。该独立任务的最低交付与硬门要求：
+把 `audit` 独立 IR 引擎接入微信小游戏必须作为**后续独立工程任务**立项执行（属于 [06-QUALITY-GATES-AND-MILESTONES.md](06-QUALITY-GATES-AND-MILESTONES.md) M3 的前置建设；所需的 M27 loader、M37 编译器与 M35 `mountIR` 原型基础均已合入主干，但 wx 打包链路尚未接入），不能顺手改一下 typora 的 `build-wx.mjs` 参数就宣称接通。该独立任务的最低交付与硬门要求：
 
 1. **audit 自有 wx 构建与打包链路**（代码放 `audit/tools/` 或 `audit/src/platform/wx/`，不改 `typora-wt-audit` 与 `games/*` 源码）：
    - 静态内联游戏启动代码（遵守 JSVM 禁 `eval`/`new Function`、包内 `.js` 不可 FS 读取的约束，见 §3.1），用 esbuild 编译到 `es2018`（消除 `?.`/`??` 触发开发者工具 ES5/SWC 校验报错，见 §2.3）。
@@ -550,7 +550,7 @@
 
 - **包体**：主包 ≤4MB、总包 ≤30MB、独立分包 ≤4MB 是官方硬限，必须 fail 退出码；普通分包官方虽不限大小，audit 自设 ≤4MiB 严格预算门；主包字节按「排除分包目录后的全部文件」算，不学 `build-collection.mjs:638` 漏算根文件、不学 `:648-649` 只 `warn`。主包 ~1.17MB（1,169,575 B）是特定历史压缩基线，现测值每次重算。
 - **代码执行**：JSVM 禁 `eval`/`new Function`，包内 `.js` FS 读 `permission denied`——一切代码构建期静态内联，IR 解析不拼 JS 函数。
-- **AIR1 纯数据与 wx 工程边界（2026-12-24）**：`src/ir/` 已实测无 `TextEncoder`/`TextDecoder`/`eval`/`new Function` 依赖（UTF-16 码元池 + TypedArray 零拷贝）；编译器（M37 开发中）与 loader（M27 接续中）区段契约已统一（冻结区段 + 补充池 `0x0014`/`0x0015` + 扩展 `0x0020`–`0x0022`），但实现尚未合并联调；**`audit` 独立引擎尚未接入 `build-wx` 链路与分包 fail 级体积门**（typo 的 `build-wx.mjs` 只面向 typora 运行时），后续接 wx 须立独立任务，体积门超限必须 `exitCode=1` fail 而非 `warn`（详见 §9）。
+- **AIR1 纯数据与 wx 工程边界（MS1 更新）**：`src/ir/` 已实测无 `TextEncoder`/`TextDecoder`/`eval`/`new Function` 依赖（UTF-16 码元池 + TypedArray 零拷贝），`src/` 26 个模块目录 `.mjs` 实测 **0 个 `node:` 导入**；编译器（M37）与 loader（M27）**均已合入主干**、区段契约已统一（冻结区段 + 补充池 `0x0014`/`0x0015` + 扩展 `0x0020`–`0x0022`）并互测通过；**`audit` 独立引擎尚未接入 `build-wx` 链路与分包 fail 级体积门**（typo 的 `build-wx.mjs` 只面向 typora 运行时），后续接 wx 须立独立任务，体积门超限必须 `exitCode=1` fail 而非 `warn`（详见 §9）。
 - **分包生命周期**：分包 JS 与 CommonJS 模块缓存**常驻不可卸载**；切换游戏靠 `bootToken` 阻断全部旧回调 + 完整释放本代 GL/音频/缓冲资源，共享 three 模块全局状态要复位。
 - **wasm**：只走 `WXWebAssembly.instantiate("包内路径.wasm" 或 ".wasm.br", imports)`，基础库 ≥2.13（`.br` ≥2.14）；禁字节 instantiate、禁远程 http wasm、禁路径带 `?` 查询串；不用 `Global` 导出与非基线 SIMD。
 - **GL 版本**：`getContext('webgl2')` 官方最低基础库 **2.24.0**；Android 微信 8.0.24+、iOS 15+ 高性能（或高性能+ iOS 14+）才有 WebGL2；构造名补丁须同时让 `constructor.name` 与 `instanceof` 为真；iOS WebGL2 官方已知实例化不稳定须限批 + 备降级。
