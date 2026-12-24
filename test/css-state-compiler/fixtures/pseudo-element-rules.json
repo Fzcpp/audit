@@ -1,0 +1,700 @@
+{
+  "schemaVersion": 1,
+  "reference": {
+    "reference": "audit/docs/02-IR-SPEC-AND-SLOTS.md §4.1",
+    "nineGameNonStarBeforeAfterSelectors": 46,
+    "nineGameNonStarBeforeAfterWithContentSelectors": 32,
+    "nineGameStarBeforeAfterSelectors": 16,
+    "fourTargetGameDocBreakdown": {
+      "clash-royale": {
+        "nonStarBeforeAfter": 15,
+        "starBeforeAfter": 2
+      },
+      "boxhead": {
+        "nonStarBeforeAfter": 5,
+        "starBeforeAfter": 4
+      },
+      "brick-breaker": {
+        "nonStarBeforeAfter": 4,
+        "starBeforeAfter": 2
+      },
+      "sheep-sheep": {
+        "nonStarBeforeAfter": 0,
+        "starBeforeAfter": 2
+      },
+      "totalNonStarBeforeAfter": 24,
+      "totalStarBeforeAfter": 10,
+      "note": "与 docs/02 §4.1 的逐游戏顺序（boxhead/brick/clash/crossy/flippy/fruit/metro/random/sheep = 5/4/15/13/3/4/2/0/0，* = 4/2/2/2/0/2/2/0/2）核对：本扫描器对 4 款靶子游戏的非 * ::before/::after 为 15+5+4+0=24、* 为 2+4+2+2=10，其余 22 条非 *（13+3+4+2+0=22）与 6 条 * 属于 crossy/flippy/fruit/metro/random 五款未纳入本扫描的游戏，24+22=46、10+6=16 完全对齐。除 ::before/::after 外另有 6 个厂商/表单伪元素选择器（slider track/thumb 5 个、::selection 1 个），故本工具 general compile 伪元素选择器总数高于 24。"
+    }
+  },
+  "games": [
+    {
+      "id": "clash-royale",
+      "counts": {
+        "beforeAfterNonStarSelectors": 15,
+        "beforeAfterStarSelectors": 2,
+        "otherPseudoElementSelectors": 0,
+        "contentNonNoneRuleCount": 9,
+        "beforeAfterNonStarWithContentSelectors": 9
+      },
+      "rules": [
+        {
+          "file": "ui/game.css",
+          "line": 36,
+          "selector": "*::before",
+          "pseudoElements": [
+            "::before/::after(*)"
+          ],
+          "hasContentDeclaration": false,
+          "contentNonNone": false,
+          "contentValue": null,
+          "activationClasses": [],
+          "activationPseudoClasses": [],
+          "compileSupported": true
+        },
+        {
+          "file": "ui/game.css",
+          "line": 36,
+          "selector": "*::after",
+          "pseudoElements": [
+            "::before/::after(*)"
+          ],
+          "hasContentDeclaration": false,
+          "contentNonNone": false,
+          "contentValue": null,
+          "activationClasses": [],
+          "activationPseudoClasses": [],
+          "compileSupported": true
+        },
+        {
+          "file": "ui/game.css",
+          "line": 115,
+          "selector": ".btn::before",
+          "pseudoElements": [
+            "::before/::after(non-star)"
+          ],
+          "hasContentDeclaration": true,
+          "contentNonNone": true,
+          "contentValue": "\"\"",
+          "activationClasses": [
+            "btn"
+          ],
+          "activationPseudoClasses": [],
+          "compileSupported": true
+        },
+        {
+          "file": "ui/game.css",
+          "line": 444,
+          "selector": ".card::after",
+          "pseudoElements": [
+            "::before/::after(non-star)"
+          ],
+          "hasContentDeclaration": true,
+          "contentNonNone": true,
+          "contentValue": "\"\"",
+          "activationClasses": [
+            "card"
+          ],
+          "activationPseudoClasses": [],
+          "compileSupported": true
+        },
+        {
+          "file": "ui/game.css",
+          "line": 512,
+          "selector": ".card.is-selected::before",
+          "pseudoElements": [
+            "::before/::after(non-star)"
+          ],
+          "hasContentDeclaration": true,
+          "contentNonNone": true,
+          "contentValue": "\"✓\"",
+          "activationClasses": [
+            "card",
+            "is-selected"
+          ],
+          "activationPseudoClasses": [],
+          "compileSupported": true
+        },
+        {
+          "file": "ui/game.css",
+          "line": 685,
+          "selector": ".elixir-bar i::after",
+          "pseudoElements": [
+            "::before/::after(non-star)"
+          ],
+          "hasContentDeclaration": true,
+          "contentNonNone": true,
+          "contentValue": "\"\"",
+          "activationClasses": [
+            "elixir-bar"
+          ],
+          "activationPseudoClasses": [],
+          "compileSupported": true
+        },
+        {
+          "file": "ui/game.css",
+          "line": 1004,
+          "selector": ".menu-btn.battle-cta::before",
+          "pseudoElements": [
+            "::before/::after(non-star)"
+          ],
+          "hasContentDeclaration": true,
+          "contentNonNone": true,
+          "contentValue": "\"\"",
+          "activationClasses": [
+            "battle-cta",
+            "menu-btn"
+          ],
+          "activationPseudoClasses": [],
+          "compileSupported": true
+        },
+        {
+          "file": "ui/game.css",
+          "line": 1082,
+          "selector": ".mini-card.empty::after",
+          "pseudoElements": [
+            "::before/::after(non-star)"
+          ],
+          "hasContentDeclaration": true,
+          "contentNonNone": true,
+          "contentValue": "\"+\"",
+          "activationClasses": [
+            "empty",
+            "mini-card"
+          ],
+          "activationPseudoClasses": [],
+          "compileSupported": true
+        },
+        {
+          "file": "ui/game.css",
+          "line": 1163,
+          "selector": ".slot-empty::before",
+          "pseudoElements": [
+            "::before/::after(non-star)"
+          ],
+          "hasContentDeclaration": true,
+          "contentNonNone": true,
+          "contentValue": "\"+\"",
+          "activationClasses": [
+            "slot-empty"
+          ],
+          "activationPseudoClasses": [],
+          "compileSupported": true
+        },
+        {
+          "file": "ui/game.css",
+          "line": 1393,
+          "selector": ".elixir-bar i::after",
+          "pseudoElements": [
+            "::before/::after(non-star)"
+          ],
+          "hasContentDeclaration": false,
+          "contentNonNone": false,
+          "contentValue": null,
+          "activationClasses": [
+            "elixir-bar"
+          ],
+          "activationPseudoClasses": [],
+          "compileSupported": true
+        },
+        {
+          "file": "ui/game.css",
+          "line": 1406,
+          "selector": ".next-card .card::after",
+          "pseudoElements": [
+            "::before/::after(non-star)"
+          ],
+          "hasContentDeclaration": false,
+          "contentNonNone": false,
+          "contentValue": null,
+          "activationClasses": [
+            "card",
+            "next-card"
+          ],
+          "activationPseudoClasses": [],
+          "compileSupported": true
+        },
+        {
+          "file": "ui/game.css",
+          "line": 1440,
+          "selector": ".hand .card.is-selected::before",
+          "pseudoElements": [
+            "::before/::after(non-star)"
+          ],
+          "hasContentDeclaration": false,
+          "contentNonNone": false,
+          "contentValue": null,
+          "activationClasses": [
+            "card",
+            "hand",
+            "is-selected"
+          ],
+          "activationPseudoClasses": [],
+          "compileSupported": true
+        },
+        {
+          "file": "ui/game.css",
+          "line": 1479,
+          "selector": ".result-card::before",
+          "pseudoElements": [
+            "::before/::after(non-star)"
+          ],
+          "hasContentDeclaration": true,
+          "contentNonNone": true,
+          "contentValue": "\"\"",
+          "activationClasses": [
+            "result-card"
+          ],
+          "activationPseudoClasses": [],
+          "compileSupported": true
+        },
+        {
+          "file": "ui/game.css",
+          "line": 1488,
+          "selector": ".result-card.defeat::before",
+          "pseudoElements": [
+            "::before/::after(non-star)"
+          ],
+          "hasContentDeclaration": false,
+          "contentNonNone": false,
+          "contentValue": null,
+          "activationClasses": [
+            "defeat",
+            "result-card"
+          ],
+          "activationPseudoClasses": [],
+          "compileSupported": true
+        },
+        {
+          "file": "ui/game.css",
+          "line": 1497,
+          "selector": ".modal-card::before",
+          "pseudoElements": [
+            "::before/::after(non-star)"
+          ],
+          "hasContentDeclaration": true,
+          "contentNonNone": true,
+          "contentValue": "\"\"",
+          "activationClasses": [
+            "modal-card"
+          ],
+          "activationPseudoClasses": [],
+          "compileSupported": true
+        },
+        {
+          "file": "ui/game.css",
+          "line": 1556,
+          "selector": ".slot-empty::before",
+          "pseudoElements": [
+            "::before/::after(non-star)"
+          ],
+          "hasContentDeclaration": false,
+          "contentNonNone": false,
+          "contentValue": null,
+          "activationClasses": [
+            "slot-empty"
+          ],
+          "activationPseudoClasses": [],
+          "compileSupported": true
+        },
+        {
+          "file": "ui/game.css",
+          "line": 1604,
+          "selector": ".result-card::before",
+          "pseudoElements": [
+            "::before/::after(non-star)"
+          ],
+          "hasContentDeclaration": false,
+          "contentNonNone": false,
+          "contentValue": null,
+          "activationClasses": [
+            "result-card"
+          ],
+          "activationPseudoClasses": [],
+          "compileSupported": true
+        }
+      ]
+    },
+    {
+      "id": "boxhead",
+      "counts": {
+        "beforeAfterNonStarSelectors": 5,
+        "beforeAfterStarSelectors": 4,
+        "otherPseudoElementSelectors": 5,
+        "contentNonNoneRuleCount": 3,
+        "beforeAfterNonStarWithContentSelectors": 4
+      },
+      "rules": [
+        {
+          "file": "ui/game.css",
+          "line": 40,
+          "selector": "*::before",
+          "pseudoElements": [
+            "::before/::after(*)"
+          ],
+          "hasContentDeclaration": false,
+          "contentNonNone": false,
+          "contentValue": null,
+          "activationClasses": [],
+          "activationPseudoClasses": [],
+          "compileSupported": true
+        },
+        {
+          "file": "ui/game.css",
+          "line": 40,
+          "selector": "*::after",
+          "pseudoElements": [
+            "::before/::after(*)"
+          ],
+          "hasContentDeclaration": false,
+          "contentNonNone": false,
+          "contentValue": null,
+          "activationClasses": [],
+          "activationPseudoClasses": [],
+          "compileSupported": true
+        },
+        {
+          "file": "ui/game.css",
+          "line": 98,
+          "selector": ".btn::before",
+          "pseudoElements": [
+            "::before/::after(non-star)"
+          ],
+          "hasContentDeclaration": true,
+          "contentNonNone": true,
+          "contentValue": "\"\"",
+          "activationClasses": [
+            "btn"
+          ],
+          "activationPseudoClasses": [],
+          "compileSupported": true
+        },
+        {
+          "file": "ui/game.css",
+          "line": 98,
+          "selector": ".cut::before",
+          "pseudoElements": [
+            "::before/::after(non-star)"
+          ],
+          "hasContentDeclaration": true,
+          "contentNonNone": true,
+          "contentValue": "\"\"",
+          "activationClasses": [
+            "cut"
+          ],
+          "activationPseudoClasses": [],
+          "compileSupported": true
+        },
+        {
+          "file": "ui/game.css",
+          "line": 380,
+          "selector": ".info .tips li::before",
+          "pseudoElements": [
+            "::before/::after(non-star)"
+          ],
+          "hasContentDeclaration": true,
+          "contentNonNone": true,
+          "contentValue": "\"\"",
+          "activationClasses": [
+            "info",
+            "tips"
+          ],
+          "activationPseudoClasses": [],
+          "compileSupported": true
+        },
+        {
+          "file": "ui/game.css",
+          "line": 560,
+          "selector": "input[type=\"range\"]::-webkit-slider-runnable-track",
+          "pseudoElements": [
+            "::-webkit-slider-runnable-track"
+          ],
+          "hasContentDeclaration": false,
+          "contentNonNone": false,
+          "contentValue": null,
+          "activationClasses": [],
+          "activationPseudoClasses": [],
+          "compileSupported": false
+        },
+        {
+          "file": "ui/game.css",
+          "line": 561,
+          "selector": "input[type=\"range\"]::-webkit-slider-thumb",
+          "pseudoElements": [
+            "::-webkit-slider-thumb"
+          ],
+          "hasContentDeclaration": false,
+          "contentNonNone": false,
+          "contentValue": null,
+          "activationClasses": [],
+          "activationPseudoClasses": [],
+          "compileSupported": false
+        },
+        {
+          "file": "ui/game.css",
+          "line": 570,
+          "selector": "input[type=\"range\"]::-moz-range-track",
+          "pseudoElements": [
+            "::-moz-range-track"
+          ],
+          "hasContentDeclaration": false,
+          "contentNonNone": false,
+          "contentValue": null,
+          "activationClasses": [],
+          "activationPseudoClasses": [],
+          "compileSupported": false
+        },
+        {
+          "file": "ui/game.css",
+          "line": 571,
+          "selector": "input[type=\"range\"]::-moz-range-thumb",
+          "pseudoElements": [
+            "::-moz-range-thumb"
+          ],
+          "hasContentDeclaration": false,
+          "contentNonNone": false,
+          "contentValue": null,
+          "activationClasses": [],
+          "activationPseudoClasses": [],
+          "compileSupported": false
+        },
+        {
+          "file": "ui/game.css",
+          "line": 578,
+          "selector": "input[type=\"range\"]:focus::-webkit-slider-thumb",
+          "pseudoElements": [
+            "::-webkit-slider-thumb"
+          ],
+          "hasContentDeclaration": false,
+          "contentNonNone": false,
+          "contentValue": null,
+          "activationClasses": [],
+          "activationPseudoClasses": [
+            "focus"
+          ],
+          "compileSupported": false
+        },
+        {
+          "file": "ui/game.css",
+          "line": 621,
+          "selector": ".help-tips li::before",
+          "pseudoElements": [
+            "::before/::after(non-star)"
+          ],
+          "hasContentDeclaration": true,
+          "contentNonNone": true,
+          "contentValue": "\"\"",
+          "activationClasses": [
+            "help-tips"
+          ],
+          "activationPseudoClasses": [],
+          "compileSupported": true
+        },
+        {
+          "file": "ui/game.css",
+          "line": 1068,
+          "selector": "*::before",
+          "pseudoElements": [
+            "::before/::after(*)"
+          ],
+          "hasContentDeclaration": false,
+          "contentNonNone": false,
+          "contentValue": null,
+          "activationClasses": [],
+          "activationPseudoClasses": [],
+          "compileSupported": true
+        },
+        {
+          "file": "ui/game.css",
+          "line": 1068,
+          "selector": "*::after",
+          "pseudoElements": [
+            "::before/::after(*)"
+          ],
+          "hasContentDeclaration": false,
+          "contentNonNone": false,
+          "contentValue": null,
+          "activationClasses": [],
+          "activationPseudoClasses": [],
+          "compileSupported": true
+        },
+        {
+          "file": "ui/game.css",
+          "line": 1148,
+          "selector": ".btn.primary::before",
+          "pseudoElements": [
+            "::before/::after(non-star)"
+          ],
+          "hasContentDeclaration": false,
+          "contentNonNone": false,
+          "contentValue": null,
+          "activationClasses": [
+            "btn",
+            "primary"
+          ],
+          "activationPseudoClasses": [],
+          "compileSupported": true
+        }
+      ]
+    },
+    {
+      "id": "brick-breaker",
+      "counts": {
+        "beforeAfterNonStarSelectors": 4,
+        "beforeAfterStarSelectors": 2,
+        "otherPseudoElementSelectors": 1,
+        "contentNonNoneRuleCount": 4,
+        "beforeAfterNonStarWithContentSelectors": 4
+      },
+      "rules": [
+        {
+          "file": "styles.css",
+          "line": 39,
+          "selector": "::selection",
+          "pseudoElements": [
+            "::selection"
+          ],
+          "hasContentDeclaration": false,
+          "contentNonNone": false,
+          "contentValue": null,
+          "activationClasses": [],
+          "activationPseudoClasses": [],
+          "compileSupported": false
+        },
+        {
+          "file": "styles.css",
+          "line": 508,
+          "selector": ".mode-card::after",
+          "pseudoElements": [
+            "::before/::after(non-star)"
+          ],
+          "hasContentDeclaration": true,
+          "contentNonNone": true,
+          "contentValue": "\"\"",
+          "activationClasses": [
+            "mode-card"
+          ],
+          "activationPseudoClasses": [],
+          "compileSupported": true
+        },
+        {
+          "file": "styles.css",
+          "line": 621,
+          "selector": ".panel::before",
+          "pseudoElements": [
+            "::before/::after(non-star)"
+          ],
+          "hasContentDeclaration": true,
+          "contentNonNone": true,
+          "contentValue": "\"\"",
+          "activationClasses": [
+            "panel"
+          ],
+          "activationPseudoClasses": [],
+          "compileSupported": true
+        },
+        {
+          "file": "styles.css",
+          "line": 727,
+          "selector": ".level-card.is-locked::after",
+          "pseudoElements": [
+            "::before/::after(non-star)"
+          ],
+          "hasContentDeclaration": true,
+          "contentNonNone": true,
+          "contentValue": "\"未解锁\"",
+          "activationClasses": [
+            "is-locked",
+            "level-card"
+          ],
+          "activationPseudoClasses": [],
+          "compileSupported": true
+        },
+        {
+          "file": "styles.css",
+          "line": 755,
+          "selector": ".help-list li::before",
+          "pseudoElements": [
+            "::before/::after(non-star)"
+          ],
+          "hasContentDeclaration": true,
+          "contentNonNone": true,
+          "contentValue": "\"·\"",
+          "activationClasses": [
+            "help-list"
+          ],
+          "activationPseudoClasses": [],
+          "compileSupported": true
+        },
+        {
+          "file": "styles.css",
+          "line": 974,
+          "selector": "*::before",
+          "pseudoElements": [
+            "::before/::after(*)"
+          ],
+          "hasContentDeclaration": false,
+          "contentNonNone": false,
+          "contentValue": null,
+          "activationClasses": [],
+          "activationPseudoClasses": [],
+          "compileSupported": true
+        },
+        {
+          "file": "styles.css",
+          "line": 974,
+          "selector": "*::after",
+          "pseudoElements": [
+            "::before/::after(*)"
+          ],
+          "hasContentDeclaration": false,
+          "contentNonNone": false,
+          "contentValue": null,
+          "activationClasses": [],
+          "activationPseudoClasses": [],
+          "compileSupported": true
+        }
+      ]
+    },
+    {
+      "id": "sheep-sheep",
+      "counts": {
+        "beforeAfterNonStarSelectors": 0,
+        "beforeAfterStarSelectors": 2,
+        "otherPseudoElementSelectors": 0,
+        "contentNonNoneRuleCount": 0,
+        "beforeAfterNonStarWithContentSelectors": 0
+      },
+      "rules": [
+        {
+          "file": "styles.css",
+          "line": 400,
+          "selector": "*::before",
+          "pseudoElements": [
+            "::before/::after(*)"
+          ],
+          "hasContentDeclaration": false,
+          "contentNonNone": false,
+          "contentValue": null,
+          "activationClasses": [],
+          "activationPseudoClasses": [],
+          "compileSupported": true
+        },
+        {
+          "file": "styles.css",
+          "line": 400,
+          "selector": "*::after",
+          "pseudoElements": [
+            "::before/::after(*)"
+          ],
+          "hasContentDeclaration": false,
+          "contentNonNone": false,
+          "contentValue": null,
+          "activationClasses": [],
+          "activationPseudoClasses": [],
+          "compileSupported": true
+        }
+      ]
+    }
+  ]
+}

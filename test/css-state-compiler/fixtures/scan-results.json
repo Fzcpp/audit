@@ -1,0 +1,6301 @@
+{
+  "schemaVersion": 1,
+  "tool": "audit/tools/css-state-compiler/scan-games.mjs",
+  "generatedAtPolicy": "无时间戳，纯静态确定性扫描；同一 games 源码树与代码版本重复运行输出字节一致",
+  "gamesRootRelative": "../../../../games",
+  "gamesRequested": [
+    "clash-royale",
+    "boxhead",
+    "brick-breaker",
+    "sheep-sheep"
+  ],
+  "docRefCrossCheck": {
+    "reference": "audit/docs/02-IR-SPEC-AND-SLOTS.md §4.1",
+    "nineGameNonStarBeforeAfterSelectors": 46,
+    "nineGameNonStarBeforeAfterWithContentSelectors": 32,
+    "nineGameStarBeforeAfterSelectors": 16,
+    "fourTargetGameDocBreakdown": {
+      "clash-royale": {
+        "nonStarBeforeAfter": 15,
+        "starBeforeAfter": 2
+      },
+      "boxhead": {
+        "nonStarBeforeAfter": 5,
+        "starBeforeAfter": 4
+      },
+      "brick-breaker": {
+        "nonStarBeforeAfter": 4,
+        "starBeforeAfter": 2
+      },
+      "sheep-sheep": {
+        "nonStarBeforeAfter": 0,
+        "starBeforeAfter": 2
+      },
+      "totalNonStarBeforeAfter": 24,
+      "totalStarBeforeAfter": 10,
+      "note": "与 docs/02 §4.1 的逐游戏顺序（boxhead/brick/clash/crossy/flippy/fruit/metro/random/sheep = 5/4/15/13/3/4/2/0/0，* = 4/2/2/2/0/2/2/0/2）核对：本扫描器对 4 款靶子游戏的非 * ::before/::after 为 15+5+4+0=24、* 为 2+4+2+2=10，其余 22 条非 *（13+3+4+2+0=22）与 6 条 * 属于 crossy/flippy/fruit/metro/random 五款未纳入本扫描的游戏，24+22=46、10+6=16 完全对齐。除 ::before/::after 外另有 6 个厂商/表单伪元素选择器（slider track/thumb 5 个、::selection 1 个），故本工具 general compile 伪元素选择器总数高于 24。"
+    }
+  },
+  "totals": {
+    "cssFileCount": 4,
+    "ruleCount": 1241,
+    "selectorBranchCount": 1315,
+    "parseAstBranchOk": 1315,
+    "compileBranchOk": 1309,
+    "parseAstRuleOk": 1241,
+    "compileRuleOk": 1235,
+    "l1OnlyBranches": 1309,
+    "l2Branches": 6,
+    "l3Branches": 0,
+    "l2OrL3Branches": 6,
+    "l2OrL3RuleCount": 6,
+    "hasBranchCount": 0,
+    "hasRuleCount": 0,
+    "siblingBranchCount": 0,
+    "siblingRuleCount": 0,
+    "beforeAfterNonStarSelectors": 24,
+    "beforeAfterStarSelectors": 10,
+    "otherPseudoElementSelectors": 6,
+    "contentNonNoneRuleCount": 16,
+    "beforeAfterNonStarWithContentSelectors": 17,
+    "beforeAfterNonStarWithContentRules": 16,
+    "parseAstBranchSuccessRate": 1,
+    "compileBranchSuccessRate": 0.9954,
+    "parseAstRuleSuccessRate": 1,
+    "compileRuleSuccessRate": 0.9952,
+    "l2OrL3BranchRatio": 0.0046,
+    "l2OrL3RuleRatio": 0.0048
+  },
+  "aggregateFeatureSupport": {
+    "simpleClassTagAttr": {
+      "supported": 1290,
+      "total": 1290,
+      "ratio": 1
+    },
+    "descendantOrChildCombinator": {
+      "supported": 443,
+      "total": 443,
+      "ratio": 1
+    },
+    "siblingCombinator": {
+      "supported": 0,
+      "total": 0,
+      "ratio": null
+    },
+    "combinatorsAll": {
+      "supported": 443,
+      "total": 443,
+      "ratio": 1
+    },
+    "structuralPseudo": {
+      "supported": 22,
+      "total": 22,
+      "ratio": 1
+    },
+    "pseudoState": {
+      "supported": 73,
+      "total": 73,
+      "ratio": 1
+    },
+    "relationalNotIsWhere": {
+      "supported": 4,
+      "total": 4,
+      "ratio": 1
+    },
+    "pseudoElement": {
+      "supported": 34,
+      "total": 40,
+      "ratio": 0.85
+    },
+    "attributeSelector": {
+      "supported": 11,
+      "total": 11,
+      "ratio": 1
+    }
+  },
+  "aggregateFrequencies": {
+    "combinators": {
+      " ": 476,
+      ">": 13
+    },
+    "attrOps": {
+      "presence": 5,
+      "=": 6
+    },
+    "pseudoClasses": {
+      "root": 5,
+      "focus": 17,
+      "focus-visible": 5,
+      "hover": 42,
+      "active": 5,
+      "nth-child": 9,
+      "last-child": 4,
+      "disabled": 6,
+      "first-child": 4,
+      "not": 4
+    },
+    "pseudoElements": {
+      "before": 22,
+      "after": 12,
+      "-webkit-slider-runnable-track": 1,
+      "-webkit-slider-thumb": 2,
+      "-moz-range-track": 1,
+      "-moz-range-thumb": 1,
+      "selection": 1
+    },
+    "relationalPseudoCounts": {
+      "not": 4
+    }
+  },
+  "games": [
+    {
+      "id": "clash-royale",
+      "gitCommit": "e75e363eb4ff01a8574707dbf6c0f57016a02f76",
+      "cssFiles": [
+        "ui/game.css"
+      ],
+      "inlineStyleBlockCount": 0,
+      "counts": {
+        "ruleCount": 528,
+        "selectorBranchCount": 547,
+        "parseAstBranchOk": 547,
+        "parseAstBranchSuccessRate": 1,
+        "compileBranchOk": 547,
+        "compileBranchSuccessRate": 1,
+        "parseAstRuleOk": 528,
+        "parseAstRuleSuccessRate": 1,
+        "compileRuleOk": 528,
+        "compileRuleSuccessRate": 1
+      },
+      "featureSupport": {
+        "simpleClassTagAttr": {
+          "supported": 541,
+          "total": 541,
+          "ratio": 1,
+          "denominatorNote": "分母为出现该特性的选择器分支数"
+        },
+        "descendantOrChildCombinator": {
+          "supported": 198,
+          "total": 198,
+          "ratio": 1,
+          "denominatorNote": "分母为出现该特性的选择器分支数"
+        },
+        "siblingCombinator": {
+          "supported": 0,
+          "total": 0,
+          "ratio": null,
+          "denominatorNote": "该游戏生产 CSS 中未出现此特性的分支，total=0、ratio=null"
+        },
+        "combinatorsAll": {
+          "supported": 198,
+          "total": 198,
+          "ratio": 1,
+          "denominatorNote": "分母为出现该特性的选择器分支数"
+        },
+        "structuralPseudo": {
+          "supported": 14,
+          "total": 14,
+          "ratio": 1,
+          "denominatorNote": "分母为出现该特性的选择器分支数"
+        },
+        "pseudoState": {
+          "supported": 22,
+          "total": 22,
+          "ratio": 1,
+          "denominatorNote": "分母为出现该特性的选择器分支数"
+        },
+        "relationalNotIsWhere": {
+          "supported": 0,
+          "total": 0,
+          "ratio": null,
+          "denominatorNote": "该游戏生产 CSS 中未出现此特性的分支，total=0、ratio=null"
+        },
+        "pseudoElement": {
+          "supported": 17,
+          "total": 17,
+          "ratio": 1,
+          "denominatorNote": "分母为出现该特性的选择器分支数"
+        },
+        "attributeSelector": {
+          "supported": 2,
+          "total": 2,
+          "ratio": 1,
+          "denominatorNote": "分母为出现该特性的选择器分支数"
+        }
+      },
+      "frequencies": {
+        "combinators": {
+          " ": 227,
+          ">": 6
+        },
+        "attrOps": {
+          "presence": 2
+        },
+        "pseudoClasses": {
+          "root": 2,
+          "focus": 1,
+          "focus-visible": 4,
+          "hover": 14,
+          "active": 2,
+          "nth-child": 9,
+          "last-child": 1,
+          "disabled": 1,
+          "first-child": 2
+        },
+        "pseudoElements": {
+          "before": 11,
+          "after": 6
+        },
+        "relationalPseudoCounts": {}
+      },
+      "l2AndL3": {
+        "l1OnlyBranches": 547,
+        "l2Branches": 0,
+        "l3Branches": 0,
+        "l2OrL3Branches": 0,
+        "l2OrL3BranchRatio": 0,
+        "l2OrL3RuleCount": 0,
+        "l2OrL3RuleRatio": 0,
+        "l2OrL3Definition": "L1：可由 self/ancestors/pseudoStates/structural/attrChecks 纯字段在 O(条件数) 下直接求值；L2：依赖 + / ~ 兄弟组合器动态扇出、of-type 或未知/复杂伪类（保守回退 L2）；L3：:has() 后代/兄弟关系选择器，子树结构变化无法由局部祖先摘要判定，回退 L3 子树级联。"
+      },
+      "hasSelectors": {
+        "branchCount": 0,
+        "ruleCount": 0,
+        "branchRatio": 0,
+        "ruleRatio": 0
+      },
+      "siblingCombinators": {
+        "plusBranches": 0,
+        "tildeBranches": 0,
+        "anyBranches": 0,
+        "ruleCount": 0,
+        "branchRatio": 0,
+        "ruleRatio": 0
+      },
+      "pseudoElements": {
+        "beforeAfterNonStarSelectors": 15,
+        "beforeAfterStarSelectors": 2,
+        "beforeAfterNonStarRules": 15,
+        "beforeAfterStarRules": 1,
+        "otherPseudoElementSelectors": 0,
+        "otherPseudoElementRules": 0,
+        "contentNonNoneRuleCount": 9,
+        "contentNonNoneSelectorCount": 9,
+        "beforeAfterNonStarWithContentSelectors": 9,
+        "beforeAfterNonStarWithContentRules": 9,
+        "details": [
+          {
+            "file": "ui/game.css",
+            "line": 36,
+            "selector": "*::before",
+            "pseudoElements": [
+              "::before/::after(*)"
+            ],
+            "hasContentDeclaration": false,
+            "contentNonNone": false,
+            "contentValue": null,
+            "activationClasses": [],
+            "activationPseudoClasses": [],
+            "compileSupported": true
+          },
+          {
+            "file": "ui/game.css",
+            "line": 36,
+            "selector": "*::after",
+            "pseudoElements": [
+              "::before/::after(*)"
+            ],
+            "hasContentDeclaration": false,
+            "contentNonNone": false,
+            "contentValue": null,
+            "activationClasses": [],
+            "activationPseudoClasses": [],
+            "compileSupported": true
+          },
+          {
+            "file": "ui/game.css",
+            "line": 115,
+            "selector": ".btn::before",
+            "pseudoElements": [
+              "::before/::after(non-star)"
+            ],
+            "hasContentDeclaration": true,
+            "contentNonNone": true,
+            "contentValue": "\"\"",
+            "activationClasses": [
+              "btn"
+            ],
+            "activationPseudoClasses": [],
+            "compileSupported": true
+          },
+          {
+            "file": "ui/game.css",
+            "line": 444,
+            "selector": ".card::after",
+            "pseudoElements": [
+              "::before/::after(non-star)"
+            ],
+            "hasContentDeclaration": true,
+            "contentNonNone": true,
+            "contentValue": "\"\"",
+            "activationClasses": [
+              "card"
+            ],
+            "activationPseudoClasses": [],
+            "compileSupported": true
+          },
+          {
+            "file": "ui/game.css",
+            "line": 512,
+            "selector": ".card.is-selected::before",
+            "pseudoElements": [
+              "::before/::after(non-star)"
+            ],
+            "hasContentDeclaration": true,
+            "contentNonNone": true,
+            "contentValue": "\"✓\"",
+            "activationClasses": [
+              "card",
+              "is-selected"
+            ],
+            "activationPseudoClasses": [],
+            "compileSupported": true
+          },
+          {
+            "file": "ui/game.css",
+            "line": 685,
+            "selector": ".elixir-bar i::after",
+            "pseudoElements": [
+              "::before/::after(non-star)"
+            ],
+            "hasContentDeclaration": true,
+            "contentNonNone": true,
+            "contentValue": "\"\"",
+            "activationClasses": [
+              "elixir-bar"
+            ],
+            "activationPseudoClasses": [],
+            "compileSupported": true
+          },
+          {
+            "file": "ui/game.css",
+            "line": 1004,
+            "selector": ".menu-btn.battle-cta::before",
+            "pseudoElements": [
+              "::before/::after(non-star)"
+            ],
+            "hasContentDeclaration": true,
+            "contentNonNone": true,
+            "contentValue": "\"\"",
+            "activationClasses": [
+              "battle-cta",
+              "menu-btn"
+            ],
+            "activationPseudoClasses": [],
+            "compileSupported": true
+          },
+          {
+            "file": "ui/game.css",
+            "line": 1082,
+            "selector": ".mini-card.empty::after",
+            "pseudoElements": [
+              "::before/::after(non-star)"
+            ],
+            "hasContentDeclaration": true,
+            "contentNonNone": true,
+            "contentValue": "\"+\"",
+            "activationClasses": [
+              "empty",
+              "mini-card"
+            ],
+            "activationPseudoClasses": [],
+            "compileSupported": true
+          },
+          {
+            "file": "ui/game.css",
+            "line": 1163,
+            "selector": ".slot-empty::before",
+            "pseudoElements": [
+              "::before/::after(non-star)"
+            ],
+            "hasContentDeclaration": true,
+            "contentNonNone": true,
+            "contentValue": "\"+\"",
+            "activationClasses": [
+              "slot-empty"
+            ],
+            "activationPseudoClasses": [],
+            "compileSupported": true
+          },
+          {
+            "file": "ui/game.css",
+            "line": 1393,
+            "selector": ".elixir-bar i::after",
+            "pseudoElements": [
+              "::before/::after(non-star)"
+            ],
+            "hasContentDeclaration": false,
+            "contentNonNone": false,
+            "contentValue": null,
+            "activationClasses": [
+              "elixir-bar"
+            ],
+            "activationPseudoClasses": [],
+            "compileSupported": true
+          },
+          {
+            "file": "ui/game.css",
+            "line": 1406,
+            "selector": ".next-card .card::after",
+            "pseudoElements": [
+              "::before/::after(non-star)"
+            ],
+            "hasContentDeclaration": false,
+            "contentNonNone": false,
+            "contentValue": null,
+            "activationClasses": [
+              "card",
+              "next-card"
+            ],
+            "activationPseudoClasses": [],
+            "compileSupported": true
+          },
+          {
+            "file": "ui/game.css",
+            "line": 1440,
+            "selector": ".hand .card.is-selected::before",
+            "pseudoElements": [
+              "::before/::after(non-star)"
+            ],
+            "hasContentDeclaration": false,
+            "contentNonNone": false,
+            "contentValue": null,
+            "activationClasses": [
+              "card",
+              "hand",
+              "is-selected"
+            ],
+            "activationPseudoClasses": [],
+            "compileSupported": true
+          },
+          {
+            "file": "ui/game.css",
+            "line": 1479,
+            "selector": ".result-card::before",
+            "pseudoElements": [
+              "::before/::after(non-star)"
+            ],
+            "hasContentDeclaration": true,
+            "contentNonNone": true,
+            "contentValue": "\"\"",
+            "activationClasses": [
+              "result-card"
+            ],
+            "activationPseudoClasses": [],
+            "compileSupported": true
+          },
+          {
+            "file": "ui/game.css",
+            "line": 1488,
+            "selector": ".result-card.defeat::before",
+            "pseudoElements": [
+              "::before/::after(non-star)"
+            ],
+            "hasContentDeclaration": false,
+            "contentNonNone": false,
+            "contentValue": null,
+            "activationClasses": [
+              "defeat",
+              "result-card"
+            ],
+            "activationPseudoClasses": [],
+            "compileSupported": true
+          },
+          {
+            "file": "ui/game.css",
+            "line": 1497,
+            "selector": ".modal-card::before",
+            "pseudoElements": [
+              "::before/::after(non-star)"
+            ],
+            "hasContentDeclaration": true,
+            "contentNonNone": true,
+            "contentValue": "\"\"",
+            "activationClasses": [
+              "modal-card"
+            ],
+            "activationPseudoClasses": [],
+            "compileSupported": true
+          },
+          {
+            "file": "ui/game.css",
+            "line": 1556,
+            "selector": ".slot-empty::before",
+            "pseudoElements": [
+              "::before/::after(non-star)"
+            ],
+            "hasContentDeclaration": false,
+            "contentNonNone": false,
+            "contentValue": null,
+            "activationClasses": [
+              "slot-empty"
+            ],
+            "activationPseudoClasses": [],
+            "compileSupported": true
+          },
+          {
+            "file": "ui/game.css",
+            "line": 1604,
+            "selector": ".result-card::before",
+            "pseudoElements": [
+              "::before/::after(non-star)"
+            ],
+            "hasContentDeclaration": false,
+            "contentNonNone": false,
+            "contentValue": null,
+            "activationClasses": [
+              "result-card"
+            ],
+            "activationPseudoClasses": [],
+            "compileSupported": true
+          }
+        ]
+      },
+      "failures": [],
+      "failureCount": 0,
+      "unsupportedExamples": [],
+      "representatives": [
+        {
+          "file": "ui/game.css",
+          "line": 36,
+          "selector": "*, *::before, *::after",
+          "reasons": [
+            "representative-compiled"
+          ]
+        },
+        {
+          "file": "ui/game.css",
+          "line": 51,
+          "selector": "[hidden]",
+          "reasons": [
+            "representative-compiled"
+          ]
+        },
+        {
+          "file": "ui/game.css",
+          "line": 53,
+          "selector": "button:focus",
+          "reasons": [
+            "representative-compiled"
+          ]
+        },
+        {
+          "file": "ui/game.css",
+          "line": 54,
+          "selector": ":focus-visible",
+          "reasons": [
+            "representative-compiled"
+          ]
+        },
+        {
+          "file": "ui/game.css",
+          "line": 115,
+          "selector": ".btn::before",
+          "reasons": [
+            "representative-compiled"
+          ]
+        },
+        {
+          "file": "ui/game.css",
+          "line": 124,
+          "selector": ".btn:hover",
+          "reasons": [
+            "representative-compiled"
+          ]
+        },
+        {
+          "file": "ui/game.css",
+          "line": 125,
+          "selector": ".btn:active",
+          "reasons": [
+            "representative-compiled"
+          ]
+        },
+        {
+          "file": "ui/game.css",
+          "line": 188,
+          "selector": ".screen[hidden]",
+          "reasons": [
+            "representative-compiled"
+          ]
+        },
+        {
+          "file": "ui/game.css",
+          "line": 262,
+          "selector": ".menu-btn:nth-child(1)",
+          "reasons": [
+            "representative-compiled"
+          ]
+        },
+        {
+          "file": "ui/game.css",
+          "line": 263,
+          "selector": ".menu-btn:nth-child(2)",
+          "reasons": [
+            "representative-compiled"
+          ]
+        },
+        {
+          "file": "ui/game.css",
+          "line": 264,
+          "selector": ".menu-btn:nth-child(3)",
+          "reasons": [
+            "representative-compiled"
+          ]
+        },
+        {
+          "file": "ui/game.css",
+          "line": 265,
+          "selector": ".menu-btn:nth-child(4)",
+          "reasons": [
+            "representative-compiled"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "boxhead",
+      "gitCommit": "069f3d250b396cad1d596550fae6286f900abd26",
+      "cssFiles": [
+        "ui/game.css"
+      ],
+      "inlineStyleBlockCount": 0,
+      "counts": {
+        "ruleCount": 353,
+        "selectorBranchCount": 380,
+        "parseAstBranchOk": 380,
+        "parseAstBranchSuccessRate": 1,
+        "compileBranchOk": 375,
+        "compileBranchSuccessRate": 0.9868,
+        "parseAstRuleOk": 353,
+        "parseAstRuleSuccessRate": 1,
+        "compileRuleOk": 348,
+        "compileRuleSuccessRate": 0.9858
+      },
+      "featureSupport": {
+        "simpleClassTagAttr": {
+          "supported": 373,
+          "total": 373,
+          "ratio": 1,
+          "denominatorNote": "分母为出现该特性的选择器分支数"
+        },
+        "descendantOrChildCombinator": {
+          "supported": 149,
+          "total": 149,
+          "ratio": 1,
+          "denominatorNote": "分母为出现该特性的选择器分支数"
+        },
+        "siblingCombinator": {
+          "supported": 0,
+          "total": 0,
+          "ratio": null,
+          "denominatorNote": "该游戏生产 CSS 中未出现此特性的分支，total=0、ratio=null"
+        },
+        "combinatorsAll": {
+          "supported": 149,
+          "total": 149,
+          "ratio": 1,
+          "denominatorNote": "分母为出现该特性的选择器分支数"
+        },
+        "structuralPseudo": {
+          "supported": 5,
+          "total": 5,
+          "ratio": 1,
+          "denominatorNote": "分母为出现该特性的选择器分支数"
+        },
+        "pseudoState": {
+          "supported": 28,
+          "total": 28,
+          "ratio": 1,
+          "denominatorNote": "分母为出现该特性的选择器分支数"
+        },
+        "relationalNotIsWhere": {
+          "supported": 2,
+          "total": 2,
+          "ratio": 1,
+          "denominatorNote": "分母为出现该特性的选择器分支数"
+        },
+        "pseudoElement": {
+          "supported": 9,
+          "total": 14,
+          "ratio": 0.6429,
+          "denominatorNote": "分母为出现该特性的选择器分支数"
+        },
+        "attributeSelector": {
+          "supported": 7,
+          "total": 7,
+          "ratio": 1,
+          "denominatorNote": "分母为出现该特性的选择器分支数"
+        }
+      },
+      "frequencies": {
+        "combinators": {
+          " ": 159,
+          ">": 1
+        },
+        "attrOps": {
+          "presence": 1,
+          "=": 6
+        },
+        "pseudoClasses": {
+          "root": 1,
+          "focus": 16,
+          "not": 2,
+          "hover": 11,
+          "active": 1,
+          "last-child": 3,
+          "first-child": 1
+        },
+        "pseudoElements": {
+          "before": 7,
+          "after": 2,
+          "-webkit-slider-runnable-track": 1,
+          "-webkit-slider-thumb": 2,
+          "-moz-range-track": 1,
+          "-moz-range-thumb": 1
+        },
+        "relationalPseudoCounts": {
+          "not": 2
+        }
+      },
+      "l2AndL3": {
+        "l1OnlyBranches": 375,
+        "l2Branches": 5,
+        "l3Branches": 0,
+        "l2OrL3Branches": 5,
+        "l2OrL3BranchRatio": 0.0132,
+        "l2OrL3RuleCount": 5,
+        "l2OrL3RuleRatio": 0.0142,
+        "l2OrL3Definition": "L1：可由 self/ancestors/pseudoStates/structural/attrChecks 纯字段在 O(条件数) 下直接求值；L2：依赖 + / ~ 兄弟组合器动态扇出、of-type 或未知/复杂伪类（保守回退 L2）；L3：:has() 后代/兄弟关系选择器，子树结构变化无法由局部祖先摘要判定，回退 L3 子树级联。"
+      },
+      "hasSelectors": {
+        "branchCount": 0,
+        "ruleCount": 0,
+        "branchRatio": 0,
+        "ruleRatio": 0
+      },
+      "siblingCombinators": {
+        "plusBranches": 0,
+        "tildeBranches": 0,
+        "anyBranches": 0,
+        "ruleCount": 0,
+        "branchRatio": 0,
+        "ruleRatio": 0
+      },
+      "pseudoElements": {
+        "beforeAfterNonStarSelectors": 5,
+        "beforeAfterStarSelectors": 4,
+        "beforeAfterNonStarRules": 4,
+        "beforeAfterStarRules": 2,
+        "otherPseudoElementSelectors": 5,
+        "otherPseudoElementRules": 5,
+        "contentNonNoneRuleCount": 3,
+        "contentNonNoneSelectorCount": 4,
+        "beforeAfterNonStarWithContentSelectors": 4,
+        "beforeAfterNonStarWithContentRules": 3,
+        "details": [
+          {
+            "file": "ui/game.css",
+            "line": 40,
+            "selector": "*::before",
+            "pseudoElements": [
+              "::before/::after(*)"
+            ],
+            "hasContentDeclaration": false,
+            "contentNonNone": false,
+            "contentValue": null,
+            "activationClasses": [],
+            "activationPseudoClasses": [],
+            "compileSupported": true
+          },
+          {
+            "file": "ui/game.css",
+            "line": 40,
+            "selector": "*::after",
+            "pseudoElements": [
+              "::before/::after(*)"
+            ],
+            "hasContentDeclaration": false,
+            "contentNonNone": false,
+            "contentValue": null,
+            "activationClasses": [],
+            "activationPseudoClasses": [],
+            "compileSupported": true
+          },
+          {
+            "file": "ui/game.css",
+            "line": 98,
+            "selector": ".btn::before",
+            "pseudoElements": [
+              "::before/::after(non-star)"
+            ],
+            "hasContentDeclaration": true,
+            "contentNonNone": true,
+            "contentValue": "\"\"",
+            "activationClasses": [
+              "btn"
+            ],
+            "activationPseudoClasses": [],
+            "compileSupported": true
+          },
+          {
+            "file": "ui/game.css",
+            "line": 98,
+            "selector": ".cut::before",
+            "pseudoElements": [
+              "::before/::after(non-star)"
+            ],
+            "hasContentDeclaration": true,
+            "contentNonNone": true,
+            "contentValue": "\"\"",
+            "activationClasses": [
+              "cut"
+            ],
+            "activationPseudoClasses": [],
+            "compileSupported": true
+          },
+          {
+            "file": "ui/game.css",
+            "line": 380,
+            "selector": ".info .tips li::before",
+            "pseudoElements": [
+              "::before/::after(non-star)"
+            ],
+            "hasContentDeclaration": true,
+            "contentNonNone": true,
+            "contentValue": "\"\"",
+            "activationClasses": [
+              "info",
+              "tips"
+            ],
+            "activationPseudoClasses": [],
+            "compileSupported": true
+          },
+          {
+            "file": "ui/game.css",
+            "line": 560,
+            "selector": "input[type=\"range\"]::-webkit-slider-runnable-track",
+            "pseudoElements": [
+              "::-webkit-slider-runnable-track"
+            ],
+            "hasContentDeclaration": false,
+            "contentNonNone": false,
+            "contentValue": null,
+            "activationClasses": [],
+            "activationPseudoClasses": [],
+            "compileSupported": false
+          },
+          {
+            "file": "ui/game.css",
+            "line": 561,
+            "selector": "input[type=\"range\"]::-webkit-slider-thumb",
+            "pseudoElements": [
+              "::-webkit-slider-thumb"
+            ],
+            "hasContentDeclaration": false,
+            "contentNonNone": false,
+            "contentValue": null,
+            "activationClasses": [],
+            "activationPseudoClasses": [],
+            "compileSupported": false
+          },
+          {
+            "file": "ui/game.css",
+            "line": 570,
+            "selector": "input[type=\"range\"]::-moz-range-track",
+            "pseudoElements": [
+              "::-moz-range-track"
+            ],
+            "hasContentDeclaration": false,
+            "contentNonNone": false,
+            "contentValue": null,
+            "activationClasses": [],
+            "activationPseudoClasses": [],
+            "compileSupported": false
+          },
+          {
+            "file": "ui/game.css",
+            "line": 571,
+            "selector": "input[type=\"range\"]::-moz-range-thumb",
+            "pseudoElements": [
+              "::-moz-range-thumb"
+            ],
+            "hasContentDeclaration": false,
+            "contentNonNone": false,
+            "contentValue": null,
+            "activationClasses": [],
+            "activationPseudoClasses": [],
+            "compileSupported": false
+          },
+          {
+            "file": "ui/game.css",
+            "line": 578,
+            "selector": "input[type=\"range\"]:focus::-webkit-slider-thumb",
+            "pseudoElements": [
+              "::-webkit-slider-thumb"
+            ],
+            "hasContentDeclaration": false,
+            "contentNonNone": false,
+            "contentValue": null,
+            "activationClasses": [],
+            "activationPseudoClasses": [
+              "focus"
+            ],
+            "compileSupported": false
+          },
+          {
+            "file": "ui/game.css",
+            "line": 621,
+            "selector": ".help-tips li::before",
+            "pseudoElements": [
+              "::before/::after(non-star)"
+            ],
+            "hasContentDeclaration": true,
+            "contentNonNone": true,
+            "contentValue": "\"\"",
+            "activationClasses": [
+              "help-tips"
+            ],
+            "activationPseudoClasses": [],
+            "compileSupported": true
+          },
+          {
+            "file": "ui/game.css",
+            "line": 1068,
+            "selector": "*::before",
+            "pseudoElements": [
+              "::before/::after(*)"
+            ],
+            "hasContentDeclaration": false,
+            "contentNonNone": false,
+            "contentValue": null,
+            "activationClasses": [],
+            "activationPseudoClasses": [],
+            "compileSupported": true
+          },
+          {
+            "file": "ui/game.css",
+            "line": 1068,
+            "selector": "*::after",
+            "pseudoElements": [
+              "::before/::after(*)"
+            ],
+            "hasContentDeclaration": false,
+            "contentNonNone": false,
+            "contentValue": null,
+            "activationClasses": [],
+            "activationPseudoClasses": [],
+            "compileSupported": true
+          },
+          {
+            "file": "ui/game.css",
+            "line": 1148,
+            "selector": ".btn.primary::before",
+            "pseudoElements": [
+              "::before/::after(non-star)"
+            ],
+            "hasContentDeclaration": false,
+            "contentNonNone": false,
+            "contentValue": null,
+            "activationClasses": [
+              "btn",
+              "primary"
+            ],
+            "activationPseudoClasses": [],
+            "compileSupported": true
+          }
+        ]
+      },
+      "failures": [],
+      "failureCount": 0,
+      "unsupportedExamples": [
+        {
+          "file": "ui/game.css",
+          "line": 560,
+          "selector": "input[type=\"range\"]::-webkit-slider-runnable-track",
+          "reasons": [
+            "Pseudo-element '::-webkit-slider-runnable-track' is outside built-in ::before/::after/::first-line/::first-letter subset"
+          ]
+        },
+        {
+          "file": "ui/game.css",
+          "line": 561,
+          "selector": "input[type=\"range\"]::-webkit-slider-thumb",
+          "reasons": [
+            "Pseudo-element '::-webkit-slider-thumb' is outside built-in ::before/::after/::first-line/::first-letter subset"
+          ]
+        },
+        {
+          "file": "ui/game.css",
+          "line": 570,
+          "selector": "input[type=\"range\"]::-moz-range-track",
+          "reasons": [
+            "Pseudo-element '::-moz-range-track' is outside built-in ::before/::after/::first-line/::first-letter subset"
+          ]
+        },
+        {
+          "file": "ui/game.css",
+          "line": 571,
+          "selector": "input[type=\"range\"]::-moz-range-thumb",
+          "reasons": [
+            "Pseudo-element '::-moz-range-thumb' is outside built-in ::before/::after/::first-line/::first-letter subset"
+          ]
+        },
+        {
+          "file": "ui/game.css",
+          "line": 578,
+          "selector": "input[type=\"range\"]:focus::-webkit-slider-thumb",
+          "reasons": [
+            "Pseudo-element '::-webkit-slider-thumb' is outside built-in ::before/::after/::first-line/::first-letter subset"
+          ]
+        }
+      ],
+      "representatives": [
+        {
+          "file": "ui/game.css",
+          "line": 40,
+          "selector": "*, *::before, *::after",
+          "reasons": [
+            "representative-compiled"
+          ]
+        },
+        {
+          "file": "ui/game.css",
+          "line": 58,
+          "selector": "[hidden]",
+          "reasons": [
+            "representative-compiled"
+          ]
+        },
+        {
+          "file": "ui/game.css",
+          "line": 71,
+          "selector": "button:focus, input:focus",
+          "reasons": [
+            "representative-compiled"
+          ]
+        },
+        {
+          "file": "ui/game.css",
+          "line": 84,
+          "selector": "html.in-game:not(.menu-open) #stage",
+          "reasons": [
+            "representative-compiled"
+          ]
+        },
+        {
+          "file": "ui/game.css",
+          "line": 98,
+          "selector": ".btn::before, .cut::before",
+          "reasons": [
+            "representative-compiled"
+          ]
+        },
+        {
+          "file": "ui/game.css",
+          "line": 126,
+          "selector": ".btn:hover, .btn:focus",
+          "reasons": [
+            "representative-compiled"
+          ]
+        },
+        {
+          "file": "ui/game.css",
+          "line": 128,
+          "selector": ".btn:active",
+          "reasons": [
+            "representative-compiled"
+          ]
+        },
+        {
+          "file": "ui/game.css",
+          "line": 130,
+          "selector": ".btn.primary:hover, .btn.primary:focus",
+          "reasons": [
+            "representative-compiled"
+          ]
+        },
+        {
+          "file": "ui/game.css",
+          "line": 133,
+          "selector": ".btn.ghost:hover, .btn.ghost:focus",
+          "reasons": [
+            "representative-compiled"
+          ]
+        },
+        {
+          "file": "ui/game.css",
+          "line": 136,
+          "selector": ".btn.danger:hover, .btn.danger:focus",
+          "reasons": [
+            "representative-compiled"
+          ]
+        },
+        {
+          "file": "ui/game.css",
+          "line": 156,
+          "selector": ".btn.primary kbd, .btn:hover kbd, .btn:focus kbd, .mi:focus kbd",
+          "reasons": [
+            "representative-compiled"
+          ]
+        },
+        {
+          "file": "ui/game.css",
+          "line": 195,
+          "selector": ".seg button:hover",
+          "reasons": [
+            "representative-compiled"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "brick-breaker",
+      "gitCommit": "9ca408fc87f88ce580fbf07aa7659b68fa7bb3d6",
+      "cssFiles": [
+        "styles.css"
+      ],
+      "inlineStyleBlockCount": 0,
+      "counts": {
+        "ruleCount": 204,
+        "selectorBranchCount": 215,
+        "parseAstBranchOk": 215,
+        "parseAstBranchSuccessRate": 1,
+        "compileBranchOk": 214,
+        "compileBranchSuccessRate": 0.9953,
+        "parseAstRuleOk": 204,
+        "parseAstRuleSuccessRate": 1,
+        "compileRuleOk": 203,
+        "compileRuleSuccessRate": 0.9951
+      },
+      "featureSupport": {
+        "simpleClassTagAttr": {
+          "supported": 208,
+          "total": 208,
+          "ratio": 1,
+          "denominatorNote": "分母为出现该特性的选择器分支数"
+        },
+        "descendantOrChildCombinator": {
+          "supported": 56,
+          "total": 56,
+          "ratio": 1,
+          "denominatorNote": "分母为出现该特性的选择器分支数"
+        },
+        "siblingCombinator": {
+          "supported": 0,
+          "total": 0,
+          "ratio": null,
+          "denominatorNote": "该游戏生产 CSS 中未出现此特性的分支，total=0、ratio=null"
+        },
+        "combinatorsAll": {
+          "supported": 56,
+          "total": 56,
+          "ratio": 1,
+          "denominatorNote": "分母为出现该特性的选择器分支数"
+        },
+        "structuralPseudo": {
+          "supported": 2,
+          "total": 2,
+          "ratio": 1,
+          "denominatorNote": "分母为出现该特性的选择器分支数"
+        },
+        "pseudoState": {
+          "supported": 12,
+          "total": 12,
+          "ratio": 1,
+          "denominatorNote": "分母为出现该特性的选择器分支数"
+        },
+        "relationalNotIsWhere": {
+          "supported": 0,
+          "total": 0,
+          "ratio": null,
+          "denominatorNote": "该游戏生产 CSS 中未出现此特性的分支，total=0、ratio=null"
+        },
+        "pseudoElement": {
+          "supported": 6,
+          "total": 7,
+          "ratio": 0.8571,
+          "denominatorNote": "分母为出现该特性的选择器分支数"
+        },
+        "attributeSelector": {
+          "supported": 1,
+          "total": 1,
+          "ratio": 1,
+          "denominatorNote": "分母为出现该特性的选择器分支数"
+        }
+      },
+      "frequencies": {
+        "combinators": {
+          ">": 5,
+          " ": 51
+        },
+        "attrOps": {
+          "presence": 1
+        },
+        "pseudoClasses": {
+          "root": 1,
+          "focus-visible": 1,
+          "hover": 11,
+          "first-child": 1
+        },
+        "pseudoElements": {
+          "selection": 1,
+          "after": 3,
+          "before": 3
+        },
+        "relationalPseudoCounts": {}
+      },
+      "l2AndL3": {
+        "l1OnlyBranches": 214,
+        "l2Branches": 1,
+        "l3Branches": 0,
+        "l2OrL3Branches": 1,
+        "l2OrL3BranchRatio": 0.0047,
+        "l2OrL3RuleCount": 1,
+        "l2OrL3RuleRatio": 0.0049,
+        "l2OrL3Definition": "L1：可由 self/ancestors/pseudoStates/structural/attrChecks 纯字段在 O(条件数) 下直接求值；L2：依赖 + / ~ 兄弟组合器动态扇出、of-type 或未知/复杂伪类（保守回退 L2）；L3：:has() 后代/兄弟关系选择器，子树结构变化无法由局部祖先摘要判定，回退 L3 子树级联。"
+      },
+      "hasSelectors": {
+        "branchCount": 0,
+        "ruleCount": 0,
+        "branchRatio": 0,
+        "ruleRatio": 0
+      },
+      "siblingCombinators": {
+        "plusBranches": 0,
+        "tildeBranches": 0,
+        "anyBranches": 0,
+        "ruleCount": 0,
+        "branchRatio": 0,
+        "ruleRatio": 0
+      },
+      "pseudoElements": {
+        "beforeAfterNonStarSelectors": 4,
+        "beforeAfterStarSelectors": 2,
+        "beforeAfterNonStarRules": 4,
+        "beforeAfterStarRules": 1,
+        "otherPseudoElementSelectors": 1,
+        "otherPseudoElementRules": 1,
+        "contentNonNoneRuleCount": 4,
+        "contentNonNoneSelectorCount": 4,
+        "beforeAfterNonStarWithContentSelectors": 4,
+        "beforeAfterNonStarWithContentRules": 4,
+        "details": [
+          {
+            "file": "styles.css",
+            "line": 39,
+            "selector": "::selection",
+            "pseudoElements": [
+              "::selection"
+            ],
+            "hasContentDeclaration": false,
+            "contentNonNone": false,
+            "contentValue": null,
+            "activationClasses": [],
+            "activationPseudoClasses": [],
+            "compileSupported": false
+          },
+          {
+            "file": "styles.css",
+            "line": 508,
+            "selector": ".mode-card::after",
+            "pseudoElements": [
+              "::before/::after(non-star)"
+            ],
+            "hasContentDeclaration": true,
+            "contentNonNone": true,
+            "contentValue": "\"\"",
+            "activationClasses": [
+              "mode-card"
+            ],
+            "activationPseudoClasses": [],
+            "compileSupported": true
+          },
+          {
+            "file": "styles.css",
+            "line": 621,
+            "selector": ".panel::before",
+            "pseudoElements": [
+              "::before/::after(non-star)"
+            ],
+            "hasContentDeclaration": true,
+            "contentNonNone": true,
+            "contentValue": "\"\"",
+            "activationClasses": [
+              "panel"
+            ],
+            "activationPseudoClasses": [],
+            "compileSupported": true
+          },
+          {
+            "file": "styles.css",
+            "line": 727,
+            "selector": ".level-card.is-locked::after",
+            "pseudoElements": [
+              "::before/::after(non-star)"
+            ],
+            "hasContentDeclaration": true,
+            "contentNonNone": true,
+            "contentValue": "\"未解锁\"",
+            "activationClasses": [
+              "is-locked",
+              "level-card"
+            ],
+            "activationPseudoClasses": [],
+            "compileSupported": true
+          },
+          {
+            "file": "styles.css",
+            "line": 755,
+            "selector": ".help-list li::before",
+            "pseudoElements": [
+              "::before/::after(non-star)"
+            ],
+            "hasContentDeclaration": true,
+            "contentNonNone": true,
+            "contentValue": "\"·\"",
+            "activationClasses": [
+              "help-list"
+            ],
+            "activationPseudoClasses": [],
+            "compileSupported": true
+          },
+          {
+            "file": "styles.css",
+            "line": 974,
+            "selector": "*::before",
+            "pseudoElements": [
+              "::before/::after(*)"
+            ],
+            "hasContentDeclaration": false,
+            "contentNonNone": false,
+            "contentValue": null,
+            "activationClasses": [],
+            "activationPseudoClasses": [],
+            "compileSupported": true
+          },
+          {
+            "file": "styles.css",
+            "line": 974,
+            "selector": "*::after",
+            "pseudoElements": [
+              "::before/::after(*)"
+            ],
+            "hasContentDeclaration": false,
+            "contentNonNone": false,
+            "contentValue": null,
+            "activationClasses": [],
+            "activationPseudoClasses": [],
+            "compileSupported": true
+          }
+        ]
+      },
+      "failures": [],
+      "failureCount": 0,
+      "unsupportedExamples": [
+        {
+          "file": "styles.css",
+          "line": 39,
+          "selector": "::selection",
+          "reasons": [
+            "Pseudo-element '::selection' is outside built-in ::before/::after/::first-line/::first-letter subset"
+          ]
+        }
+      ],
+      "representatives": [
+        {
+          "file": "styles.css",
+          "line": 38,
+          "selector": "[hidden]",
+          "reasons": [
+            "representative-compiled"
+          ]
+        },
+        {
+          "file": "styles.css",
+          "line": 39,
+          "selector": "::selection",
+          "reasons": [
+            "partially-unsupported"
+          ]
+        },
+        {
+          "file": "styles.css",
+          "line": 40,
+          "selector": ":focus-visible",
+          "reasons": [
+            "representative-compiled"
+          ]
+        },
+        {
+          "file": "styles.css",
+          "line": 97,
+          "selector": ".hud-score-line > span",
+          "reasons": [
+            "representative-compiled"
+          ]
+        },
+        {
+          "file": "styles.css",
+          "line": 190,
+          "selector": ".hud-icon:hover",
+          "reasons": [
+            "representative-compiled"
+          ]
+        },
+        {
+          "file": "styles.css",
+          "line": 265,
+          "selector": ".skill-slot:hover",
+          "reasons": [
+            "representative-compiled"
+          ]
+        },
+        {
+          "file": "styles.css",
+          "line": 277,
+          "selector": ".skill-slot.is-empty:hover",
+          "reasons": [
+            "representative-compiled"
+          ]
+        },
+        {
+          "file": "styles.css",
+          "line": 445,
+          "selector": ".title-progress > span:first-child",
+          "reasons": [
+            "representative-compiled"
+          ]
+        },
+        {
+          "file": "styles.css",
+          "line": 462,
+          "selector": ".difficulty-row > span",
+          "reasons": [
+            "representative-compiled"
+          ]
+        },
+        {
+          "file": "styles.css",
+          "line": 473,
+          "selector": ".diff-btn:hover",
+          "reasons": [
+            "representative-compiled"
+          ]
+        },
+        {
+          "file": "styles.css",
+          "line": 508,
+          "selector": ".mode-card::after",
+          "reasons": [
+            "representative-compiled"
+          ]
+        },
+        {
+          "file": "styles.css",
+          "line": 516,
+          "selector": ".mode-card:hover",
+          "reasons": [
+            "representative-compiled"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "sheep-sheep",
+      "gitCommit": "df3e7e0db3ba557926805ba12a40b6fcbdcc28d7",
+      "cssFiles": [
+        "styles.css"
+      ],
+      "inlineStyleBlockCount": 0,
+      "counts": {
+        "ruleCount": 156,
+        "selectorBranchCount": 173,
+        "parseAstBranchOk": 173,
+        "parseAstBranchSuccessRate": 1,
+        "compileBranchOk": 173,
+        "compileBranchSuccessRate": 1,
+        "parseAstRuleOk": 156,
+        "parseAstRuleSuccessRate": 1,
+        "compileRuleOk": 156,
+        "compileRuleSuccessRate": 1
+      },
+      "featureSupport": {
+        "simpleClassTagAttr": {
+          "supported": 168,
+          "total": 168,
+          "ratio": 1,
+          "denominatorNote": "分母为出现该特性的选择器分支数"
+        },
+        "descendantOrChildCombinator": {
+          "supported": 40,
+          "total": 40,
+          "ratio": 1,
+          "denominatorNote": "分母为出现该特性的选择器分支数"
+        },
+        "siblingCombinator": {
+          "supported": 0,
+          "total": 0,
+          "ratio": null,
+          "denominatorNote": "该游戏生产 CSS 中未出现此特性的分支，total=0、ratio=null"
+        },
+        "combinatorsAll": {
+          "supported": 40,
+          "total": 40,
+          "ratio": 1,
+          "denominatorNote": "分母为出现该特性的选择器分支数"
+        },
+        "structuralPseudo": {
+          "supported": 1,
+          "total": 1,
+          "ratio": 1,
+          "denominatorNote": "分母为出现该特性的选择器分支数"
+        },
+        "pseudoState": {
+          "supported": 11,
+          "total": 11,
+          "ratio": 1,
+          "denominatorNote": "分母为出现该特性的选择器分支数"
+        },
+        "relationalNotIsWhere": {
+          "supported": 2,
+          "total": 2,
+          "ratio": 1,
+          "denominatorNote": "分母为出现该特性的选择器分支数"
+        },
+        "pseudoElement": {
+          "supported": 2,
+          "total": 2,
+          "ratio": 1,
+          "denominatorNote": "分母为出现该特性的选择器分支数"
+        },
+        "attributeSelector": {
+          "supported": 1,
+          "total": 1,
+          "ratio": 1,
+          "denominatorNote": "分母为出现该特性的选择器分支数"
+        }
+      },
+      "frequencies": {
+        "combinators": {
+          " ": 39,
+          ">": 1
+        },
+        "attrOps": {
+          "presence": 1
+        },
+        "pseudoClasses": {
+          "root": 1,
+          "hover": 6,
+          "active": 2,
+          "disabled": 5,
+          "not": 2
+        },
+        "pseudoElements": {
+          "before": 1,
+          "after": 1
+        },
+        "relationalPseudoCounts": {
+          "not": 2
+        }
+      },
+      "l2AndL3": {
+        "l1OnlyBranches": 173,
+        "l2Branches": 0,
+        "l3Branches": 0,
+        "l2OrL3Branches": 0,
+        "l2OrL3BranchRatio": 0,
+        "l2OrL3RuleCount": 0,
+        "l2OrL3RuleRatio": 0,
+        "l2OrL3Definition": "L1：可由 self/ancestors/pseudoStates/structural/attrChecks 纯字段在 O(条件数) 下直接求值；L2：依赖 + / ~ 兄弟组合器动态扇出、of-type 或未知/复杂伪类（保守回退 L2）；L3：:has() 后代/兄弟关系选择器，子树结构变化无法由局部祖先摘要判定，回退 L3 子树级联。"
+      },
+      "hasSelectors": {
+        "branchCount": 0,
+        "ruleCount": 0,
+        "branchRatio": 0,
+        "ruleRatio": 0
+      },
+      "siblingCombinators": {
+        "plusBranches": 0,
+        "tildeBranches": 0,
+        "anyBranches": 0,
+        "ruleCount": 0,
+        "branchRatio": 0,
+        "ruleRatio": 0
+      },
+      "pseudoElements": {
+        "beforeAfterNonStarSelectors": 0,
+        "beforeAfterStarSelectors": 2,
+        "beforeAfterNonStarRules": 0,
+        "beforeAfterStarRules": 1,
+        "otherPseudoElementSelectors": 0,
+        "otherPseudoElementRules": 0,
+        "contentNonNoneRuleCount": 0,
+        "contentNonNoneSelectorCount": 0,
+        "beforeAfterNonStarWithContentSelectors": 0,
+        "beforeAfterNonStarWithContentRules": 0,
+        "details": [
+          {
+            "file": "styles.css",
+            "line": 400,
+            "selector": "*::before",
+            "pseudoElements": [
+              "::before/::after(*)"
+            ],
+            "hasContentDeclaration": false,
+            "contentNonNone": false,
+            "contentValue": null,
+            "activationClasses": [],
+            "activationPseudoClasses": [],
+            "compileSupported": true
+          },
+          {
+            "file": "styles.css",
+            "line": 400,
+            "selector": "*::after",
+            "pseudoElements": [
+              "::before/::after(*)"
+            ],
+            "hasContentDeclaration": false,
+            "contentNonNone": false,
+            "contentValue": null,
+            "activationClasses": [],
+            "activationPseudoClasses": [],
+            "compileSupported": true
+          }
+        ]
+      },
+      "failures": [],
+      "failureCount": 0,
+      "unsupportedExamples": [],
+      "representatives": [
+        {
+          "file": "styles.css",
+          "line": 26,
+          "selector": "[hidden]",
+          "reasons": [
+            "representative-compiled"
+          ]
+        },
+        {
+          "file": "styles.css",
+          "line": 59,
+          "selector": ".btn:hover",
+          "reasons": [
+            "representative-compiled"
+          ]
+        },
+        {
+          "file": "styles.css",
+          "line": 60,
+          "selector": ".btn:active",
+          "reasons": [
+            "representative-compiled"
+          ]
+        },
+        {
+          "file": "styles.css",
+          "line": 67,
+          "selector": ".btn.primary:hover",
+          "reasons": [
+            "representative-compiled"
+          ]
+        },
+        {
+          "file": "styles.css",
+          "line": 116,
+          "selector": ".level-card:hover:not(:disabled)",
+          "reasons": [
+            "representative-compiled"
+          ]
+        },
+        {
+          "file": "styles.css",
+          "line": 150,
+          "selector": ".icon-btn:hover",
+          "reasons": [
+            "representative-compiled"
+          ]
+        },
+        {
+          "file": "styles.css",
+          "line": 187,
+          "selector": ".tool:hover:not(:disabled)",
+          "reasons": [
+            "representative-compiled"
+          ]
+        },
+        {
+          "file": "styles.css",
+          "line": 218,
+          "selector": ".park-slot:hover",
+          "reasons": [
+            "representative-compiled"
+          ]
+        },
+        {
+          "file": "styles.css",
+          "line": 245,
+          "selector": ".step > span",
+          "reasons": [
+            "representative-compiled"
+          ]
+        },
+        {
+          "file": "styles.css",
+          "line": 283,
+          "selector": ".btn.primary:active",
+          "reasons": [
+            "representative-compiled"
+          ]
+        },
+        {
+          "file": "styles.css",
+          "line": 400,
+          "selector": "*, *::before, *::after",
+          "reasons": [
+            "representative-compiled"
+          ]
+        }
+      ]
+    }
+  ],
+  "representativeCompiledConditions": [
+    {
+      "file": "ui/game.css",
+      "line": 36,
+      "selector": "*, *::before, *::after",
+      "reasons": [
+        "representative-compiled"
+      ],
+      "compiled": {
+        "selectorText": "*, *::before, *::after",
+        "targetPseudo": null,
+        "pseudoElements": [
+          "before",
+          "after"
+        ],
+        "conditions": [
+          {
+            "selector": "*",
+            "targetPseudo": null,
+            "combinators": [],
+            "compounds": [
+              {
+                "tag": null,
+                "id": null,
+                "requiredClasses": [],
+                "forbiddenClasses": [],
+                "attrChecks": [],
+                "pseudoRequirements": {},
+                "structuralPseudos": [],
+                "relationalPseudos": [],
+                "hasComplexTerms": false
+              }
+            ],
+            "pseudoRequirements": {},
+            "ancestorPseudoRequirements": {},
+            "ancestorRequirements": [],
+            "siblingRequirements": [],
+            "hasComplexTerms": false,
+            "requiresStructural": false,
+            "requiresAncestors": false,
+            "requiresPrevSiblings": false,
+            "l2Only": false,
+            "l2Reasons": []
+          },
+          {
+            "selector": "*::before",
+            "targetPseudo": "before",
+            "combinators": [],
+            "compounds": [
+              {
+                "tag": null,
+                "id": null,
+                "requiredClasses": [],
+                "forbiddenClasses": [],
+                "attrChecks": [],
+                "pseudoRequirements": {},
+                "structuralPseudos": [],
+                "relationalPseudos": [],
+                "hasComplexTerms": false
+              }
+            ],
+            "pseudoRequirements": {},
+            "ancestorPseudoRequirements": {},
+            "ancestorRequirements": [],
+            "siblingRequirements": [],
+            "hasComplexTerms": false,
+            "requiresStructural": false,
+            "requiresAncestors": false,
+            "requiresPrevSiblings": false,
+            "l2Only": false,
+            "l2Reasons": []
+          },
+          {
+            "selector": "*::after",
+            "targetPseudo": "after",
+            "combinators": [],
+            "compounds": [
+              {
+                "tag": null,
+                "id": null,
+                "requiredClasses": [],
+                "forbiddenClasses": [],
+                "attrChecks": [],
+                "pseudoRequirements": {},
+                "structuralPseudos": [],
+                "relationalPseudos": [],
+                "hasComplexTerms": false
+              }
+            ],
+            "pseudoRequirements": {},
+            "ancestorPseudoRequirements": {},
+            "ancestorRequirements": [],
+            "siblingRequirements": [],
+            "hasComplexTerms": false,
+            "requiresStructural": false,
+            "requiresAncestors": false,
+            "requiresPrevSiblings": false,
+            "l2Only": false,
+            "l2Reasons": []
+          }
+        ],
+        "unsupported": []
+      },
+      "sampleContext": {
+        "self": {
+          "tag": "div",
+          "classes": [
+            "card",
+            "is-selected"
+          ],
+          "attrs": {
+            "data-rarity": "epic"
+          },
+          "pseudoStates": {
+            "hover": true,
+            "disabled": false
+          }
+        },
+        "ancestors": [
+          {
+            "tag": "div",
+            "classes": [
+              "deck",
+              "editing"
+            ],
+            "attrs": {},
+            "pseudoStates": {}
+          }
+        ],
+        "prevSiblings": [],
+        "structural": {
+          "index": 1,
+          "siblingCount": 3,
+          "hasChildren": false,
+          "hasText": false
+        }
+      },
+      "sampleResult": {
+        "matched": true,
+        "uncertain": false,
+        "targetPseudo": null,
+        "pseudoElements": [
+          "before",
+          "after"
+        ],
+        "reasons": [],
+        "branchResults": [
+          {
+            "selector": "*",
+            "matched": true,
+            "uncertain": false,
+            "reasons": []
+          },
+          {
+            "selector": "*::before",
+            "matched": true,
+            "uncertain": false,
+            "reasons": []
+          },
+          {
+            "selector": "*::after",
+            "matched": true,
+            "uncertain": false,
+            "reasons": []
+          }
+        ]
+      }
+    },
+    {
+      "file": "ui/game.css",
+      "line": 51,
+      "selector": "[hidden]",
+      "reasons": [
+        "representative-compiled"
+      ],
+      "compiled": {
+        "selectorText": "[hidden]",
+        "targetPseudo": null,
+        "pseudoElements": [],
+        "conditions": [
+          {
+            "selector": "[hidden]",
+            "targetPseudo": null,
+            "combinators": [],
+            "compounds": [
+              {
+                "tag": null,
+                "id": null,
+                "requiredClasses": [],
+                "forbiddenClasses": [],
+                "attrChecks": [
+                  {
+                    "name": "hidden",
+                    "op": null,
+                    "value": null,
+                    "caseInsensitive": false
+                  }
+                ],
+                "pseudoRequirements": {},
+                "structuralPseudos": [],
+                "relationalPseudos": [],
+                "hasComplexTerms": true
+              }
+            ],
+            "pseudoRequirements": {},
+            "ancestorPseudoRequirements": {},
+            "ancestorRequirements": [],
+            "siblingRequirements": [],
+            "hasComplexTerms": true,
+            "requiresStructural": false,
+            "requiresAncestors": false,
+            "requiresPrevSiblings": false,
+            "l2Only": false,
+            "l2Reasons": []
+          }
+        ],
+        "unsupported": []
+      },
+      "sampleContext": {
+        "self": {
+          "tag": "div",
+          "classes": [
+            "card",
+            "is-selected"
+          ],
+          "attrs": {
+            "data-rarity": "epic"
+          },
+          "pseudoStates": {
+            "hover": true,
+            "disabled": false
+          }
+        },
+        "ancestors": [
+          {
+            "tag": "div",
+            "classes": [
+              "deck",
+              "editing"
+            ],
+            "attrs": {},
+            "pseudoStates": {}
+          }
+        ],
+        "prevSiblings": [],
+        "structural": {
+          "index": 1,
+          "siblingCount": 3,
+          "hasChildren": false,
+          "hasText": false
+        }
+      },
+      "sampleResult": {
+        "matched": false,
+        "uncertain": false,
+        "targetPseudo": null,
+        "pseudoElements": [],
+        "reasons": [],
+        "branchResults": [
+          {
+            "selector": "[hidden]",
+            "matched": false,
+            "uncertain": false,
+            "reasons": []
+          }
+        ]
+      }
+    },
+    {
+      "file": "ui/game.css",
+      "line": 53,
+      "selector": "button:focus",
+      "reasons": [
+        "representative-compiled"
+      ],
+      "compiled": {
+        "selectorText": "button:focus",
+        "targetPseudo": null,
+        "pseudoElements": [],
+        "conditions": [
+          {
+            "selector": "button:focus",
+            "targetPseudo": null,
+            "combinators": [],
+            "compounds": [
+              {
+                "tag": "button",
+                "id": null,
+                "requiredClasses": [],
+                "forbiddenClasses": [],
+                "attrChecks": [],
+                "pseudoRequirements": {
+                  "focus": true
+                },
+                "structuralPseudos": [],
+                "relationalPseudos": [],
+                "hasComplexTerms": true
+              }
+            ],
+            "pseudoRequirements": {
+              "focus": true
+            },
+            "ancestorPseudoRequirements": {},
+            "ancestorRequirements": [],
+            "siblingRequirements": [],
+            "hasComplexTerms": true,
+            "requiresStructural": false,
+            "requiresAncestors": false,
+            "requiresPrevSiblings": false,
+            "l2Only": false,
+            "l2Reasons": []
+          }
+        ],
+        "unsupported": []
+      },
+      "sampleContext": {
+        "self": {
+          "tag": "div",
+          "classes": [
+            "card",
+            "is-selected"
+          ],
+          "attrs": {
+            "data-rarity": "epic"
+          },
+          "pseudoStates": {
+            "hover": true,
+            "disabled": false
+          }
+        },
+        "ancestors": [
+          {
+            "tag": "div",
+            "classes": [
+              "deck",
+              "editing"
+            ],
+            "attrs": {},
+            "pseudoStates": {}
+          }
+        ],
+        "prevSiblings": [],
+        "structural": {
+          "index": 1,
+          "siblingCount": 3,
+          "hasChildren": false,
+          "hasText": false
+        }
+      },
+      "sampleResult": {
+        "matched": false,
+        "uncertain": false,
+        "targetPseudo": null,
+        "pseudoElements": [],
+        "reasons": [],
+        "branchResults": [
+          {
+            "selector": "button:focus",
+            "matched": false,
+            "uncertain": false,
+            "reasons": []
+          }
+        ]
+      }
+    },
+    {
+      "file": "ui/game.css",
+      "line": 54,
+      "selector": ":focus-visible",
+      "reasons": [
+        "representative-compiled"
+      ],
+      "compiled": {
+        "selectorText": ":focus-visible",
+        "targetPseudo": null,
+        "pseudoElements": [],
+        "conditions": [
+          {
+            "selector": ":focus-visible",
+            "targetPseudo": null,
+            "combinators": [],
+            "compounds": [
+              {
+                "tag": null,
+                "id": null,
+                "requiredClasses": [],
+                "forbiddenClasses": [],
+                "attrChecks": [],
+                "pseudoRequirements": {
+                  "focus-visible": true
+                },
+                "structuralPseudos": [],
+                "relationalPseudos": [],
+                "hasComplexTerms": true
+              }
+            ],
+            "pseudoRequirements": {
+              "focus-visible": true
+            },
+            "ancestorPseudoRequirements": {},
+            "ancestorRequirements": [],
+            "siblingRequirements": [],
+            "hasComplexTerms": true,
+            "requiresStructural": false,
+            "requiresAncestors": false,
+            "requiresPrevSiblings": false,
+            "l2Only": false,
+            "l2Reasons": []
+          }
+        ],
+        "unsupported": []
+      },
+      "sampleContext": {
+        "self": {
+          "tag": "div",
+          "classes": [
+            "card",
+            "is-selected"
+          ],
+          "attrs": {
+            "data-rarity": "epic"
+          },
+          "pseudoStates": {
+            "hover": true,
+            "disabled": false
+          }
+        },
+        "ancestors": [
+          {
+            "tag": "div",
+            "classes": [
+              "deck",
+              "editing"
+            ],
+            "attrs": {},
+            "pseudoStates": {}
+          }
+        ],
+        "prevSiblings": [],
+        "structural": {
+          "index": 1,
+          "siblingCount": 3,
+          "hasChildren": false,
+          "hasText": false
+        }
+      },
+      "sampleResult": {
+        "matched": false,
+        "uncertain": false,
+        "targetPseudo": null,
+        "pseudoElements": [],
+        "reasons": [],
+        "branchResults": [
+          {
+            "selector": ":focus-visible",
+            "matched": false,
+            "uncertain": false,
+            "reasons": []
+          }
+        ]
+      }
+    },
+    {
+      "file": "ui/game.css",
+      "line": 115,
+      "selector": ".btn::before",
+      "reasons": [
+        "representative-compiled"
+      ],
+      "compiled": {
+        "selectorText": ".btn::before",
+        "targetPseudo": "before",
+        "pseudoElements": [
+          "before"
+        ],
+        "conditions": [
+          {
+            "selector": ".btn::before",
+            "targetPseudo": "before",
+            "combinators": [],
+            "compounds": [
+              {
+                "tag": null,
+                "id": null,
+                "requiredClasses": [
+                  "btn"
+                ],
+                "forbiddenClasses": [],
+                "attrChecks": [],
+                "pseudoRequirements": {},
+                "structuralPseudos": [],
+                "relationalPseudos": [],
+                "hasComplexTerms": false
+              }
+            ],
+            "pseudoRequirements": {},
+            "ancestorPseudoRequirements": {},
+            "ancestorRequirements": [],
+            "siblingRequirements": [],
+            "hasComplexTerms": false,
+            "requiresStructural": false,
+            "requiresAncestors": false,
+            "requiresPrevSiblings": false,
+            "l2Only": false,
+            "l2Reasons": []
+          }
+        ],
+        "unsupported": []
+      },
+      "sampleContext": {
+        "self": {
+          "tag": "div",
+          "classes": [
+            "card",
+            "is-selected"
+          ],
+          "attrs": {
+            "data-rarity": "epic"
+          },
+          "pseudoStates": {
+            "hover": true,
+            "disabled": false
+          }
+        },
+        "ancestors": [
+          {
+            "tag": "div",
+            "classes": [
+              "deck",
+              "editing"
+            ],
+            "attrs": {},
+            "pseudoStates": {}
+          }
+        ],
+        "prevSiblings": [],
+        "structural": {
+          "index": 1,
+          "siblingCount": 3,
+          "hasChildren": false,
+          "hasText": false
+        }
+      },
+      "sampleResult": {
+        "matched": false,
+        "uncertain": false,
+        "targetPseudo": "before",
+        "pseudoElements": [
+          "before"
+        ],
+        "reasons": [],
+        "branchResults": [
+          {
+            "selector": ".btn::before",
+            "matched": false,
+            "uncertain": false,
+            "reasons": []
+          }
+        ]
+      }
+    },
+    {
+      "file": "ui/game.css",
+      "line": 124,
+      "selector": ".btn:hover",
+      "reasons": [
+        "representative-compiled"
+      ],
+      "compiled": {
+        "selectorText": ".btn:hover",
+        "targetPseudo": null,
+        "pseudoElements": [],
+        "conditions": [
+          {
+            "selector": ".btn:hover",
+            "targetPseudo": null,
+            "combinators": [],
+            "compounds": [
+              {
+                "tag": null,
+                "id": null,
+                "requiredClasses": [
+                  "btn"
+                ],
+                "forbiddenClasses": [],
+                "attrChecks": [],
+                "pseudoRequirements": {
+                  "hover": true
+                },
+                "structuralPseudos": [],
+                "relationalPseudos": [],
+                "hasComplexTerms": true
+              }
+            ],
+            "pseudoRequirements": {
+              "hover": true
+            },
+            "ancestorPseudoRequirements": {},
+            "ancestorRequirements": [],
+            "siblingRequirements": [],
+            "hasComplexTerms": true,
+            "requiresStructural": false,
+            "requiresAncestors": false,
+            "requiresPrevSiblings": false,
+            "l2Only": false,
+            "l2Reasons": []
+          }
+        ],
+        "unsupported": []
+      },
+      "sampleContext": {
+        "self": {
+          "tag": "div",
+          "classes": [
+            "card",
+            "is-selected"
+          ],
+          "attrs": {
+            "data-rarity": "epic"
+          },
+          "pseudoStates": {
+            "hover": true,
+            "disabled": false
+          }
+        },
+        "ancestors": [
+          {
+            "tag": "div",
+            "classes": [
+              "deck",
+              "editing"
+            ],
+            "attrs": {},
+            "pseudoStates": {}
+          }
+        ],
+        "prevSiblings": [],
+        "structural": {
+          "index": 1,
+          "siblingCount": 3,
+          "hasChildren": false,
+          "hasText": false
+        }
+      },
+      "sampleResult": {
+        "matched": false,
+        "uncertain": false,
+        "targetPseudo": null,
+        "pseudoElements": [],
+        "reasons": [],
+        "branchResults": [
+          {
+            "selector": ".btn:hover",
+            "matched": false,
+            "uncertain": false,
+            "reasons": []
+          }
+        ]
+      }
+    },
+    {
+      "file": "ui/game.css",
+      "line": 125,
+      "selector": ".btn:active",
+      "reasons": [
+        "representative-compiled"
+      ],
+      "compiled": {
+        "selectorText": ".btn:active",
+        "targetPseudo": null,
+        "pseudoElements": [],
+        "conditions": [
+          {
+            "selector": ".btn:active",
+            "targetPseudo": null,
+            "combinators": [],
+            "compounds": [
+              {
+                "tag": null,
+                "id": null,
+                "requiredClasses": [
+                  "btn"
+                ],
+                "forbiddenClasses": [],
+                "attrChecks": [],
+                "pseudoRequirements": {
+                  "active": true
+                },
+                "structuralPseudos": [],
+                "relationalPseudos": [],
+                "hasComplexTerms": true
+              }
+            ],
+            "pseudoRequirements": {
+              "active": true
+            },
+            "ancestorPseudoRequirements": {},
+            "ancestorRequirements": [],
+            "siblingRequirements": [],
+            "hasComplexTerms": true,
+            "requiresStructural": false,
+            "requiresAncestors": false,
+            "requiresPrevSiblings": false,
+            "l2Only": false,
+            "l2Reasons": []
+          }
+        ],
+        "unsupported": []
+      },
+      "sampleContext": {
+        "self": {
+          "tag": "div",
+          "classes": [
+            "card",
+            "is-selected"
+          ],
+          "attrs": {
+            "data-rarity": "epic"
+          },
+          "pseudoStates": {
+            "hover": true,
+            "disabled": false
+          }
+        },
+        "ancestors": [
+          {
+            "tag": "div",
+            "classes": [
+              "deck",
+              "editing"
+            ],
+            "attrs": {},
+            "pseudoStates": {}
+          }
+        ],
+        "prevSiblings": [],
+        "structural": {
+          "index": 1,
+          "siblingCount": 3,
+          "hasChildren": false,
+          "hasText": false
+        }
+      },
+      "sampleResult": {
+        "matched": false,
+        "uncertain": false,
+        "targetPseudo": null,
+        "pseudoElements": [],
+        "reasons": [],
+        "branchResults": [
+          {
+            "selector": ".btn:active",
+            "matched": false,
+            "uncertain": false,
+            "reasons": []
+          }
+        ]
+      }
+    },
+    {
+      "file": "ui/game.css",
+      "line": 188,
+      "selector": ".screen[hidden]",
+      "reasons": [
+        "representative-compiled"
+      ],
+      "compiled": {
+        "selectorText": ".screen[hidden]",
+        "targetPseudo": null,
+        "pseudoElements": [],
+        "conditions": [
+          {
+            "selector": ".screen[hidden]",
+            "targetPseudo": null,
+            "combinators": [],
+            "compounds": [
+              {
+                "tag": null,
+                "id": null,
+                "requiredClasses": [
+                  "screen"
+                ],
+                "forbiddenClasses": [],
+                "attrChecks": [
+                  {
+                    "name": "hidden",
+                    "op": null,
+                    "value": null,
+                    "caseInsensitive": false
+                  }
+                ],
+                "pseudoRequirements": {},
+                "structuralPseudos": [],
+                "relationalPseudos": [],
+                "hasComplexTerms": true
+              }
+            ],
+            "pseudoRequirements": {},
+            "ancestorPseudoRequirements": {},
+            "ancestorRequirements": [],
+            "siblingRequirements": [],
+            "hasComplexTerms": true,
+            "requiresStructural": false,
+            "requiresAncestors": false,
+            "requiresPrevSiblings": false,
+            "l2Only": false,
+            "l2Reasons": []
+          }
+        ],
+        "unsupported": []
+      },
+      "sampleContext": {
+        "self": {
+          "tag": "div",
+          "classes": [
+            "card",
+            "is-selected"
+          ],
+          "attrs": {
+            "data-rarity": "epic"
+          },
+          "pseudoStates": {
+            "hover": true,
+            "disabled": false
+          }
+        },
+        "ancestors": [
+          {
+            "tag": "div",
+            "classes": [
+              "deck",
+              "editing"
+            ],
+            "attrs": {},
+            "pseudoStates": {}
+          }
+        ],
+        "prevSiblings": [],
+        "structural": {
+          "index": 1,
+          "siblingCount": 3,
+          "hasChildren": false,
+          "hasText": false
+        }
+      },
+      "sampleResult": {
+        "matched": false,
+        "uncertain": false,
+        "targetPseudo": null,
+        "pseudoElements": [],
+        "reasons": [],
+        "branchResults": [
+          {
+            "selector": ".screen[hidden]",
+            "matched": false,
+            "uncertain": false,
+            "reasons": []
+          }
+        ]
+      }
+    },
+    {
+      "file": "ui/game.css",
+      "line": 262,
+      "selector": ".menu-btn:nth-child(1)",
+      "reasons": [
+        "representative-compiled"
+      ],
+      "compiled": {
+        "selectorText": ".menu-btn:nth-child(1)",
+        "targetPseudo": null,
+        "pseudoElements": [],
+        "conditions": [
+          {
+            "selector": ".menu-btn:nth-child(1)",
+            "targetPseudo": null,
+            "combinators": [],
+            "compounds": [
+              {
+                "tag": null,
+                "id": null,
+                "requiredClasses": [
+                  "menu-btn"
+                ],
+                "forbiddenClasses": [],
+                "attrChecks": [],
+                "pseudoRequirements": {},
+                "structuralPseudos": [
+                  {
+                    "name": "nth-child",
+                    "arg": "1",
+                    "anPlusB": {
+                      "a": 0,
+                      "b": 1
+                    }
+                  }
+                ],
+                "relationalPseudos": [],
+                "hasComplexTerms": true
+              }
+            ],
+            "pseudoRequirements": {},
+            "ancestorPseudoRequirements": {},
+            "ancestorRequirements": [],
+            "siblingRequirements": [],
+            "hasComplexTerms": true,
+            "requiresStructural": true,
+            "requiresAncestors": false,
+            "requiresPrevSiblings": false,
+            "l2Only": false,
+            "l2Reasons": []
+          }
+        ],
+        "unsupported": []
+      },
+      "sampleContext": {
+        "self": {
+          "tag": "div",
+          "classes": [
+            "card",
+            "is-selected"
+          ],
+          "attrs": {
+            "data-rarity": "epic"
+          },
+          "pseudoStates": {
+            "hover": true,
+            "disabled": false
+          }
+        },
+        "ancestors": [
+          {
+            "tag": "div",
+            "classes": [
+              "deck",
+              "editing"
+            ],
+            "attrs": {},
+            "pseudoStates": {}
+          }
+        ],
+        "prevSiblings": [],
+        "structural": {
+          "index": 1,
+          "siblingCount": 3,
+          "hasChildren": false,
+          "hasText": false
+        }
+      },
+      "sampleResult": {
+        "matched": false,
+        "uncertain": false,
+        "targetPseudo": null,
+        "pseudoElements": [],
+        "reasons": [],
+        "branchResults": [
+          {
+            "selector": ".menu-btn:nth-child(1)",
+            "matched": false,
+            "uncertain": false,
+            "reasons": []
+          }
+        ]
+      }
+    },
+    {
+      "file": "ui/game.css",
+      "line": 263,
+      "selector": ".menu-btn:nth-child(2)",
+      "reasons": [
+        "representative-compiled"
+      ],
+      "compiled": {
+        "selectorText": ".menu-btn:nth-child(2)",
+        "targetPseudo": null,
+        "pseudoElements": [],
+        "conditions": [
+          {
+            "selector": ".menu-btn:nth-child(2)",
+            "targetPseudo": null,
+            "combinators": [],
+            "compounds": [
+              {
+                "tag": null,
+                "id": null,
+                "requiredClasses": [
+                  "menu-btn"
+                ],
+                "forbiddenClasses": [],
+                "attrChecks": [],
+                "pseudoRequirements": {},
+                "structuralPseudos": [
+                  {
+                    "name": "nth-child",
+                    "arg": "2",
+                    "anPlusB": {
+                      "a": 0,
+                      "b": 2
+                    }
+                  }
+                ],
+                "relationalPseudos": [],
+                "hasComplexTerms": true
+              }
+            ],
+            "pseudoRequirements": {},
+            "ancestorPseudoRequirements": {},
+            "ancestorRequirements": [],
+            "siblingRequirements": [],
+            "hasComplexTerms": true,
+            "requiresStructural": true,
+            "requiresAncestors": false,
+            "requiresPrevSiblings": false,
+            "l2Only": false,
+            "l2Reasons": []
+          }
+        ],
+        "unsupported": []
+      },
+      "sampleContext": {
+        "self": {
+          "tag": "div",
+          "classes": [
+            "card",
+            "is-selected"
+          ],
+          "attrs": {
+            "data-rarity": "epic"
+          },
+          "pseudoStates": {
+            "hover": true,
+            "disabled": false
+          }
+        },
+        "ancestors": [
+          {
+            "tag": "div",
+            "classes": [
+              "deck",
+              "editing"
+            ],
+            "attrs": {},
+            "pseudoStates": {}
+          }
+        ],
+        "prevSiblings": [],
+        "structural": {
+          "index": 1,
+          "siblingCount": 3,
+          "hasChildren": false,
+          "hasText": false
+        }
+      },
+      "sampleResult": {
+        "matched": false,
+        "uncertain": false,
+        "targetPseudo": null,
+        "pseudoElements": [],
+        "reasons": [],
+        "branchResults": [
+          {
+            "selector": ".menu-btn:nth-child(2)",
+            "matched": false,
+            "uncertain": false,
+            "reasons": []
+          }
+        ]
+      }
+    },
+    {
+      "file": "ui/game.css",
+      "line": 264,
+      "selector": ".menu-btn:nth-child(3)",
+      "reasons": [
+        "representative-compiled"
+      ],
+      "compiled": {
+        "selectorText": ".menu-btn:nth-child(3)",
+        "targetPseudo": null,
+        "pseudoElements": [],
+        "conditions": [
+          {
+            "selector": ".menu-btn:nth-child(3)",
+            "targetPseudo": null,
+            "combinators": [],
+            "compounds": [
+              {
+                "tag": null,
+                "id": null,
+                "requiredClasses": [
+                  "menu-btn"
+                ],
+                "forbiddenClasses": [],
+                "attrChecks": [],
+                "pseudoRequirements": {},
+                "structuralPseudos": [
+                  {
+                    "name": "nth-child",
+                    "arg": "3",
+                    "anPlusB": {
+                      "a": 0,
+                      "b": 3
+                    }
+                  }
+                ],
+                "relationalPseudos": [],
+                "hasComplexTerms": true
+              }
+            ],
+            "pseudoRequirements": {},
+            "ancestorPseudoRequirements": {},
+            "ancestorRequirements": [],
+            "siblingRequirements": [],
+            "hasComplexTerms": true,
+            "requiresStructural": true,
+            "requiresAncestors": false,
+            "requiresPrevSiblings": false,
+            "l2Only": false,
+            "l2Reasons": []
+          }
+        ],
+        "unsupported": []
+      },
+      "sampleContext": {
+        "self": {
+          "tag": "div",
+          "classes": [
+            "card",
+            "is-selected"
+          ],
+          "attrs": {
+            "data-rarity": "epic"
+          },
+          "pseudoStates": {
+            "hover": true,
+            "disabled": false
+          }
+        },
+        "ancestors": [
+          {
+            "tag": "div",
+            "classes": [
+              "deck",
+              "editing"
+            ],
+            "attrs": {},
+            "pseudoStates": {}
+          }
+        ],
+        "prevSiblings": [],
+        "structural": {
+          "index": 1,
+          "siblingCount": 3,
+          "hasChildren": false,
+          "hasText": false
+        }
+      },
+      "sampleResult": {
+        "matched": false,
+        "uncertain": false,
+        "targetPseudo": null,
+        "pseudoElements": [],
+        "reasons": [],
+        "branchResults": [
+          {
+            "selector": ".menu-btn:nth-child(3)",
+            "matched": false,
+            "uncertain": false,
+            "reasons": []
+          }
+        ]
+      }
+    },
+    {
+      "file": "ui/game.css",
+      "line": 265,
+      "selector": ".menu-btn:nth-child(4)",
+      "reasons": [
+        "representative-compiled"
+      ],
+      "compiled": {
+        "selectorText": ".menu-btn:nth-child(4)",
+        "targetPseudo": null,
+        "pseudoElements": [],
+        "conditions": [
+          {
+            "selector": ".menu-btn:nth-child(4)",
+            "targetPseudo": null,
+            "combinators": [],
+            "compounds": [
+              {
+                "tag": null,
+                "id": null,
+                "requiredClasses": [
+                  "menu-btn"
+                ],
+                "forbiddenClasses": [],
+                "attrChecks": [],
+                "pseudoRequirements": {},
+                "structuralPseudos": [
+                  {
+                    "name": "nth-child",
+                    "arg": "4",
+                    "anPlusB": {
+                      "a": 0,
+                      "b": 4
+                    }
+                  }
+                ],
+                "relationalPseudos": [],
+                "hasComplexTerms": true
+              }
+            ],
+            "pseudoRequirements": {},
+            "ancestorPseudoRequirements": {},
+            "ancestorRequirements": [],
+            "siblingRequirements": [],
+            "hasComplexTerms": true,
+            "requiresStructural": true,
+            "requiresAncestors": false,
+            "requiresPrevSiblings": false,
+            "l2Only": false,
+            "l2Reasons": []
+          }
+        ],
+        "unsupported": []
+      },
+      "sampleContext": {
+        "self": {
+          "tag": "div",
+          "classes": [
+            "card",
+            "is-selected"
+          ],
+          "attrs": {
+            "data-rarity": "epic"
+          },
+          "pseudoStates": {
+            "hover": true,
+            "disabled": false
+          }
+        },
+        "ancestors": [
+          {
+            "tag": "div",
+            "classes": [
+              "deck",
+              "editing"
+            ],
+            "attrs": {},
+            "pseudoStates": {}
+          }
+        ],
+        "prevSiblings": [],
+        "structural": {
+          "index": 1,
+          "siblingCount": 3,
+          "hasChildren": false,
+          "hasText": false
+        }
+      },
+      "sampleResult": {
+        "matched": false,
+        "uncertain": false,
+        "targetPseudo": null,
+        "pseudoElements": [],
+        "reasons": [],
+        "branchResults": [
+          {
+            "selector": ".menu-btn:nth-child(4)",
+            "matched": false,
+            "uncertain": false,
+            "reasons": []
+          }
+        ]
+      }
+    },
+    {
+      "file": "ui/game.css",
+      "line": 71,
+      "selector": "button:focus, input:focus",
+      "reasons": [
+        "representative-compiled"
+      ],
+      "compiled": {
+        "selectorText": "button:focus, input:focus",
+        "targetPseudo": null,
+        "pseudoElements": [],
+        "conditions": [
+          {
+            "selector": "button:focus",
+            "targetPseudo": null,
+            "combinators": [],
+            "compounds": [
+              {
+                "tag": "button",
+                "id": null,
+                "requiredClasses": [],
+                "forbiddenClasses": [],
+                "attrChecks": [],
+                "pseudoRequirements": {
+                  "focus": true
+                },
+                "structuralPseudos": [],
+                "relationalPseudos": [],
+                "hasComplexTerms": true
+              }
+            ],
+            "pseudoRequirements": {
+              "focus": true
+            },
+            "ancestorPseudoRequirements": {},
+            "ancestorRequirements": [],
+            "siblingRequirements": [],
+            "hasComplexTerms": true,
+            "requiresStructural": false,
+            "requiresAncestors": false,
+            "requiresPrevSiblings": false,
+            "l2Only": false,
+            "l2Reasons": []
+          },
+          {
+            "selector": "input:focus",
+            "targetPseudo": null,
+            "combinators": [],
+            "compounds": [
+              {
+                "tag": "input",
+                "id": null,
+                "requiredClasses": [],
+                "forbiddenClasses": [],
+                "attrChecks": [],
+                "pseudoRequirements": {
+                  "focus": true
+                },
+                "structuralPseudos": [],
+                "relationalPseudos": [],
+                "hasComplexTerms": true
+              }
+            ],
+            "pseudoRequirements": {
+              "focus": true
+            },
+            "ancestorPseudoRequirements": {},
+            "ancestorRequirements": [],
+            "siblingRequirements": [],
+            "hasComplexTerms": true,
+            "requiresStructural": false,
+            "requiresAncestors": false,
+            "requiresPrevSiblings": false,
+            "l2Only": false,
+            "l2Reasons": []
+          }
+        ],
+        "unsupported": []
+      },
+      "sampleContext": {
+        "self": {
+          "tag": "div",
+          "classes": [
+            "card",
+            "is-selected"
+          ],
+          "attrs": {
+            "data-rarity": "epic"
+          },
+          "pseudoStates": {
+            "hover": true,
+            "disabled": false
+          }
+        },
+        "ancestors": [
+          {
+            "tag": "div",
+            "classes": [
+              "deck",
+              "editing"
+            ],
+            "attrs": {},
+            "pseudoStates": {}
+          }
+        ],
+        "prevSiblings": [],
+        "structural": {
+          "index": 1,
+          "siblingCount": 3,
+          "hasChildren": false,
+          "hasText": false
+        }
+      },
+      "sampleResult": {
+        "matched": false,
+        "uncertain": false,
+        "targetPseudo": null,
+        "pseudoElements": [],
+        "reasons": [],
+        "branchResults": [
+          {
+            "selector": "button:focus",
+            "matched": false,
+            "uncertain": false,
+            "reasons": []
+          },
+          {
+            "selector": "input:focus",
+            "matched": false,
+            "uncertain": false,
+            "reasons": []
+          }
+        ]
+      }
+    },
+    {
+      "file": "ui/game.css",
+      "line": 84,
+      "selector": "html.in-game:not(.menu-open) #stage",
+      "reasons": [
+        "representative-compiled"
+      ],
+      "compiled": {
+        "selectorText": "html.in-game:not(.menu-open) #stage",
+        "targetPseudo": null,
+        "pseudoElements": [],
+        "conditions": [
+          {
+            "selector": "html.in-game:not(.menu-open) #stage",
+            "targetPseudo": null,
+            "combinators": [
+              " "
+            ],
+            "compounds": [
+              {
+                "tag": "html",
+                "id": null,
+                "requiredClasses": [
+                  "in-game"
+                ],
+                "forbiddenClasses": [
+                  "menu-open"
+                ],
+                "attrChecks": [],
+                "pseudoRequirements": {},
+                "structuralPseudos": [],
+                "relationalPseudos": [
+                  {
+                    "name": "not",
+                    "arg": ".menu-open",
+                    "branches": [
+                      {
+                        "selector": ".menu-open",
+                        "targetPseudo": null,
+                        "combinators": [],
+                        "compounds": [
+                          {
+                            "tag": null,
+                            "id": null,
+                            "requiredClasses": [
+                              "menu-open"
+                            ],
+                            "forbiddenClasses": [],
+                            "attrChecks": [],
+                            "pseudoRequirements": {},
+                            "structuralPseudos": [],
+                            "relationalPseudos": [],
+                            "hasComplexTerms": false
+                          }
+                        ],
+                        "pseudoRequirements": {},
+                        "ancestorPseudoRequirements": {},
+                        "ancestorRequirements": [],
+                        "siblingRequirements": [],
+                        "hasComplexTerms": false,
+                        "requiresStructural": false,
+                        "requiresAncestors": false,
+                        "requiresPrevSiblings": false,
+                        "l2Only": false,
+                        "l2Reasons": []
+                      }
+                    ]
+                  }
+                ],
+                "hasComplexTerms": true
+              },
+              {
+                "tag": null,
+                "id": "stage",
+                "requiredClasses": [],
+                "forbiddenClasses": [],
+                "attrChecks": [],
+                "pseudoRequirements": {},
+                "structuralPseudos": [],
+                "relationalPseudos": [],
+                "hasComplexTerms": true
+              }
+            ],
+            "pseudoRequirements": {},
+            "ancestorPseudoRequirements": {},
+            "ancestorRequirements": [
+              {
+                "compoundIndex": 0,
+                "combinatorToSubject": " ",
+                "ancestorIndex": 0,
+                "requiredClasses": [
+                  "in-game"
+                ],
+                "forbiddenClasses": [
+                  "menu-open"
+                ],
+                "tag": "html",
+                "id": null,
+                "attrChecks": [],
+                "pseudoRequirements": {},
+                "pseudoKeys": [],
+                "structuralPseudos": [],
+                "hasComplexTerms": true
+              }
+            ],
+            "siblingRequirements": [],
+            "hasComplexTerms": true,
+            "requiresStructural": false,
+            "requiresAncestors": true,
+            "requiresPrevSiblings": false,
+            "l2Only": false,
+            "l2Reasons": []
+          }
+        ],
+        "unsupported": []
+      },
+      "sampleContext": {
+        "self": {
+          "tag": "div",
+          "classes": [
+            "card",
+            "is-selected"
+          ],
+          "attrs": {
+            "data-rarity": "epic"
+          },
+          "pseudoStates": {
+            "hover": true,
+            "disabled": false
+          }
+        },
+        "ancestors": [
+          {
+            "tag": "div",
+            "classes": [
+              "deck",
+              "editing"
+            ],
+            "attrs": {},
+            "pseudoStates": {}
+          }
+        ],
+        "prevSiblings": [],
+        "structural": {
+          "index": 1,
+          "siblingCount": 3,
+          "hasChildren": false,
+          "hasText": false
+        }
+      },
+      "sampleResult": {
+        "matched": false,
+        "uncertain": false,
+        "targetPseudo": null,
+        "pseudoElements": [],
+        "reasons": [],
+        "branchResults": [
+          {
+            "selector": "html.in-game:not(.menu-open) #stage",
+            "matched": false,
+            "uncertain": false,
+            "reasons": []
+          }
+        ]
+      }
+    },
+    {
+      "file": "ui/game.css",
+      "line": 98,
+      "selector": ".btn::before, .cut::before",
+      "reasons": [
+        "representative-compiled"
+      ],
+      "compiled": {
+        "selectorText": ".btn::before, .cut::before",
+        "targetPseudo": null,
+        "pseudoElements": [
+          "before"
+        ],
+        "conditions": [
+          {
+            "selector": ".btn::before",
+            "targetPseudo": "before",
+            "combinators": [],
+            "compounds": [
+              {
+                "tag": null,
+                "id": null,
+                "requiredClasses": [
+                  "btn"
+                ],
+                "forbiddenClasses": [],
+                "attrChecks": [],
+                "pseudoRequirements": {},
+                "structuralPseudos": [],
+                "relationalPseudos": [],
+                "hasComplexTerms": false
+              }
+            ],
+            "pseudoRequirements": {},
+            "ancestorPseudoRequirements": {},
+            "ancestorRequirements": [],
+            "siblingRequirements": [],
+            "hasComplexTerms": false,
+            "requiresStructural": false,
+            "requiresAncestors": false,
+            "requiresPrevSiblings": false,
+            "l2Only": false,
+            "l2Reasons": []
+          },
+          {
+            "selector": ".cut::before",
+            "targetPseudo": "before",
+            "combinators": [],
+            "compounds": [
+              {
+                "tag": null,
+                "id": null,
+                "requiredClasses": [
+                  "cut"
+                ],
+                "forbiddenClasses": [],
+                "attrChecks": [],
+                "pseudoRequirements": {},
+                "structuralPseudos": [],
+                "relationalPseudos": [],
+                "hasComplexTerms": false
+              }
+            ],
+            "pseudoRequirements": {},
+            "ancestorPseudoRequirements": {},
+            "ancestorRequirements": [],
+            "siblingRequirements": [],
+            "hasComplexTerms": false,
+            "requiresStructural": false,
+            "requiresAncestors": false,
+            "requiresPrevSiblings": false,
+            "l2Only": false,
+            "l2Reasons": []
+          }
+        ],
+        "unsupported": []
+      },
+      "sampleContext": {
+        "self": {
+          "tag": "div",
+          "classes": [
+            "card",
+            "is-selected"
+          ],
+          "attrs": {
+            "data-rarity": "epic"
+          },
+          "pseudoStates": {
+            "hover": true,
+            "disabled": false
+          }
+        },
+        "ancestors": [
+          {
+            "tag": "div",
+            "classes": [
+              "deck",
+              "editing"
+            ],
+            "attrs": {},
+            "pseudoStates": {}
+          }
+        ],
+        "prevSiblings": [],
+        "structural": {
+          "index": 1,
+          "siblingCount": 3,
+          "hasChildren": false,
+          "hasText": false
+        }
+      },
+      "sampleResult": {
+        "matched": false,
+        "uncertain": false,
+        "targetPseudo": "before",
+        "pseudoElements": [
+          "before"
+        ],
+        "reasons": [],
+        "branchResults": [
+          {
+            "selector": ".btn::before",
+            "matched": false,
+            "uncertain": false,
+            "reasons": []
+          },
+          {
+            "selector": ".cut::before",
+            "matched": false,
+            "uncertain": false,
+            "reasons": []
+          }
+        ]
+      }
+    },
+    {
+      "file": "ui/game.css",
+      "line": 126,
+      "selector": ".btn:hover, .btn:focus",
+      "reasons": [
+        "representative-compiled"
+      ],
+      "compiled": {
+        "selectorText": ".btn:hover, .btn:focus",
+        "targetPseudo": null,
+        "pseudoElements": [],
+        "conditions": [
+          {
+            "selector": ".btn:hover",
+            "targetPseudo": null,
+            "combinators": [],
+            "compounds": [
+              {
+                "tag": null,
+                "id": null,
+                "requiredClasses": [
+                  "btn"
+                ],
+                "forbiddenClasses": [],
+                "attrChecks": [],
+                "pseudoRequirements": {
+                  "hover": true
+                },
+                "structuralPseudos": [],
+                "relationalPseudos": [],
+                "hasComplexTerms": true
+              }
+            ],
+            "pseudoRequirements": {
+              "hover": true
+            },
+            "ancestorPseudoRequirements": {},
+            "ancestorRequirements": [],
+            "siblingRequirements": [],
+            "hasComplexTerms": true,
+            "requiresStructural": false,
+            "requiresAncestors": false,
+            "requiresPrevSiblings": false,
+            "l2Only": false,
+            "l2Reasons": []
+          },
+          {
+            "selector": ".btn:focus",
+            "targetPseudo": null,
+            "combinators": [],
+            "compounds": [
+              {
+                "tag": null,
+                "id": null,
+                "requiredClasses": [
+                  "btn"
+                ],
+                "forbiddenClasses": [],
+                "attrChecks": [],
+                "pseudoRequirements": {
+                  "focus": true
+                },
+                "structuralPseudos": [],
+                "relationalPseudos": [],
+                "hasComplexTerms": true
+              }
+            ],
+            "pseudoRequirements": {
+              "focus": true
+            },
+            "ancestorPseudoRequirements": {},
+            "ancestorRequirements": [],
+            "siblingRequirements": [],
+            "hasComplexTerms": true,
+            "requiresStructural": false,
+            "requiresAncestors": false,
+            "requiresPrevSiblings": false,
+            "l2Only": false,
+            "l2Reasons": []
+          }
+        ],
+        "unsupported": []
+      },
+      "sampleContext": {
+        "self": {
+          "tag": "div",
+          "classes": [
+            "card",
+            "is-selected"
+          ],
+          "attrs": {
+            "data-rarity": "epic"
+          },
+          "pseudoStates": {
+            "hover": true,
+            "disabled": false
+          }
+        },
+        "ancestors": [
+          {
+            "tag": "div",
+            "classes": [
+              "deck",
+              "editing"
+            ],
+            "attrs": {},
+            "pseudoStates": {}
+          }
+        ],
+        "prevSiblings": [],
+        "structural": {
+          "index": 1,
+          "siblingCount": 3,
+          "hasChildren": false,
+          "hasText": false
+        }
+      },
+      "sampleResult": {
+        "matched": false,
+        "uncertain": false,
+        "targetPseudo": null,
+        "pseudoElements": [],
+        "reasons": [],
+        "branchResults": [
+          {
+            "selector": ".btn:hover",
+            "matched": false,
+            "uncertain": false,
+            "reasons": []
+          },
+          {
+            "selector": ".btn:focus",
+            "matched": false,
+            "uncertain": false,
+            "reasons": []
+          }
+        ]
+      }
+    },
+    {
+      "file": "ui/game.css",
+      "line": 130,
+      "selector": ".btn.primary:hover, .btn.primary:focus",
+      "reasons": [
+        "representative-compiled"
+      ],
+      "compiled": {
+        "selectorText": ".btn.primary:hover, .btn.primary:focus",
+        "targetPseudo": null,
+        "pseudoElements": [],
+        "conditions": [
+          {
+            "selector": ".btn.primary:hover",
+            "targetPseudo": null,
+            "combinators": [],
+            "compounds": [
+              {
+                "tag": null,
+                "id": null,
+                "requiredClasses": [
+                  "btn",
+                  "primary"
+                ],
+                "forbiddenClasses": [],
+                "attrChecks": [],
+                "pseudoRequirements": {
+                  "hover": true
+                },
+                "structuralPseudos": [],
+                "relationalPseudos": [],
+                "hasComplexTerms": true
+              }
+            ],
+            "pseudoRequirements": {
+              "hover": true
+            },
+            "ancestorPseudoRequirements": {},
+            "ancestorRequirements": [],
+            "siblingRequirements": [],
+            "hasComplexTerms": true,
+            "requiresStructural": false,
+            "requiresAncestors": false,
+            "requiresPrevSiblings": false,
+            "l2Only": false,
+            "l2Reasons": []
+          },
+          {
+            "selector": ".btn.primary:focus",
+            "targetPseudo": null,
+            "combinators": [],
+            "compounds": [
+              {
+                "tag": null,
+                "id": null,
+                "requiredClasses": [
+                  "btn",
+                  "primary"
+                ],
+                "forbiddenClasses": [],
+                "attrChecks": [],
+                "pseudoRequirements": {
+                  "focus": true
+                },
+                "structuralPseudos": [],
+                "relationalPseudos": [],
+                "hasComplexTerms": true
+              }
+            ],
+            "pseudoRequirements": {
+              "focus": true
+            },
+            "ancestorPseudoRequirements": {},
+            "ancestorRequirements": [],
+            "siblingRequirements": [],
+            "hasComplexTerms": true,
+            "requiresStructural": false,
+            "requiresAncestors": false,
+            "requiresPrevSiblings": false,
+            "l2Only": false,
+            "l2Reasons": []
+          }
+        ],
+        "unsupported": []
+      },
+      "sampleContext": {
+        "self": {
+          "tag": "div",
+          "classes": [
+            "card",
+            "is-selected"
+          ],
+          "attrs": {
+            "data-rarity": "epic"
+          },
+          "pseudoStates": {
+            "hover": true,
+            "disabled": false
+          }
+        },
+        "ancestors": [
+          {
+            "tag": "div",
+            "classes": [
+              "deck",
+              "editing"
+            ],
+            "attrs": {},
+            "pseudoStates": {}
+          }
+        ],
+        "prevSiblings": [],
+        "structural": {
+          "index": 1,
+          "siblingCount": 3,
+          "hasChildren": false,
+          "hasText": false
+        }
+      },
+      "sampleResult": {
+        "matched": false,
+        "uncertain": false,
+        "targetPseudo": null,
+        "pseudoElements": [],
+        "reasons": [],
+        "branchResults": [
+          {
+            "selector": ".btn.primary:hover",
+            "matched": false,
+            "uncertain": false,
+            "reasons": []
+          },
+          {
+            "selector": ".btn.primary:focus",
+            "matched": false,
+            "uncertain": false,
+            "reasons": []
+          }
+        ]
+      }
+    },
+    {
+      "file": "ui/game.css",
+      "line": 133,
+      "selector": ".btn.ghost:hover, .btn.ghost:focus",
+      "reasons": [
+        "representative-compiled"
+      ],
+      "compiled": {
+        "selectorText": ".btn.ghost:hover, .btn.ghost:focus",
+        "targetPseudo": null,
+        "pseudoElements": [],
+        "conditions": [
+          {
+            "selector": ".btn.ghost:hover",
+            "targetPseudo": null,
+            "combinators": [],
+            "compounds": [
+              {
+                "tag": null,
+                "id": null,
+                "requiredClasses": [
+                  "btn",
+                  "ghost"
+                ],
+                "forbiddenClasses": [],
+                "attrChecks": [],
+                "pseudoRequirements": {
+                  "hover": true
+                },
+                "structuralPseudos": [],
+                "relationalPseudos": [],
+                "hasComplexTerms": true
+              }
+            ],
+            "pseudoRequirements": {
+              "hover": true
+            },
+            "ancestorPseudoRequirements": {},
+            "ancestorRequirements": [],
+            "siblingRequirements": [],
+            "hasComplexTerms": true,
+            "requiresStructural": false,
+            "requiresAncestors": false,
+            "requiresPrevSiblings": false,
+            "l2Only": false,
+            "l2Reasons": []
+          },
+          {
+            "selector": ".btn.ghost:focus",
+            "targetPseudo": null,
+            "combinators": [],
+            "compounds": [
+              {
+                "tag": null,
+                "id": null,
+                "requiredClasses": [
+                  "btn",
+                  "ghost"
+                ],
+                "forbiddenClasses": [],
+                "attrChecks": [],
+                "pseudoRequirements": {
+                  "focus": true
+                },
+                "structuralPseudos": [],
+                "relationalPseudos": [],
+                "hasComplexTerms": true
+              }
+            ],
+            "pseudoRequirements": {
+              "focus": true
+            },
+            "ancestorPseudoRequirements": {},
+            "ancestorRequirements": [],
+            "siblingRequirements": [],
+            "hasComplexTerms": true,
+            "requiresStructural": false,
+            "requiresAncestors": false,
+            "requiresPrevSiblings": false,
+            "l2Only": false,
+            "l2Reasons": []
+          }
+        ],
+        "unsupported": []
+      },
+      "sampleContext": {
+        "self": {
+          "tag": "div",
+          "classes": [
+            "card",
+            "is-selected"
+          ],
+          "attrs": {
+            "data-rarity": "epic"
+          },
+          "pseudoStates": {
+            "hover": true,
+            "disabled": false
+          }
+        },
+        "ancestors": [
+          {
+            "tag": "div",
+            "classes": [
+              "deck",
+              "editing"
+            ],
+            "attrs": {},
+            "pseudoStates": {}
+          }
+        ],
+        "prevSiblings": [],
+        "structural": {
+          "index": 1,
+          "siblingCount": 3,
+          "hasChildren": false,
+          "hasText": false
+        }
+      },
+      "sampleResult": {
+        "matched": false,
+        "uncertain": false,
+        "targetPseudo": null,
+        "pseudoElements": [],
+        "reasons": [],
+        "branchResults": [
+          {
+            "selector": ".btn.ghost:hover",
+            "matched": false,
+            "uncertain": false,
+            "reasons": []
+          },
+          {
+            "selector": ".btn.ghost:focus",
+            "matched": false,
+            "uncertain": false,
+            "reasons": []
+          }
+        ]
+      }
+    },
+    {
+      "file": "ui/game.css",
+      "line": 136,
+      "selector": ".btn.danger:hover, .btn.danger:focus",
+      "reasons": [
+        "representative-compiled"
+      ],
+      "compiled": {
+        "selectorText": ".btn.danger:hover, .btn.danger:focus",
+        "targetPseudo": null,
+        "pseudoElements": [],
+        "conditions": [
+          {
+            "selector": ".btn.danger:hover",
+            "targetPseudo": null,
+            "combinators": [],
+            "compounds": [
+              {
+                "tag": null,
+                "id": null,
+                "requiredClasses": [
+                  "btn",
+                  "danger"
+                ],
+                "forbiddenClasses": [],
+                "attrChecks": [],
+                "pseudoRequirements": {
+                  "hover": true
+                },
+                "structuralPseudos": [],
+                "relationalPseudos": [],
+                "hasComplexTerms": true
+              }
+            ],
+            "pseudoRequirements": {
+              "hover": true
+            },
+            "ancestorPseudoRequirements": {},
+            "ancestorRequirements": [],
+            "siblingRequirements": [],
+            "hasComplexTerms": true,
+            "requiresStructural": false,
+            "requiresAncestors": false,
+            "requiresPrevSiblings": false,
+            "l2Only": false,
+            "l2Reasons": []
+          },
+          {
+            "selector": ".btn.danger:focus",
+            "targetPseudo": null,
+            "combinators": [],
+            "compounds": [
+              {
+                "tag": null,
+                "id": null,
+                "requiredClasses": [
+                  "btn",
+                  "danger"
+                ],
+                "forbiddenClasses": [],
+                "attrChecks": [],
+                "pseudoRequirements": {
+                  "focus": true
+                },
+                "structuralPseudos": [],
+                "relationalPseudos": [],
+                "hasComplexTerms": true
+              }
+            ],
+            "pseudoRequirements": {
+              "focus": true
+            },
+            "ancestorPseudoRequirements": {},
+            "ancestorRequirements": [],
+            "siblingRequirements": [],
+            "hasComplexTerms": true,
+            "requiresStructural": false,
+            "requiresAncestors": false,
+            "requiresPrevSiblings": false,
+            "l2Only": false,
+            "l2Reasons": []
+          }
+        ],
+        "unsupported": []
+      },
+      "sampleContext": {
+        "self": {
+          "tag": "div",
+          "classes": [
+            "card",
+            "is-selected"
+          ],
+          "attrs": {
+            "data-rarity": "epic"
+          },
+          "pseudoStates": {
+            "hover": true,
+            "disabled": false
+          }
+        },
+        "ancestors": [
+          {
+            "tag": "div",
+            "classes": [
+              "deck",
+              "editing"
+            ],
+            "attrs": {},
+            "pseudoStates": {}
+          }
+        ],
+        "prevSiblings": [],
+        "structural": {
+          "index": 1,
+          "siblingCount": 3,
+          "hasChildren": false,
+          "hasText": false
+        }
+      },
+      "sampleResult": {
+        "matched": false,
+        "uncertain": false,
+        "targetPseudo": null,
+        "pseudoElements": [],
+        "reasons": [],
+        "branchResults": [
+          {
+            "selector": ".btn.danger:hover",
+            "matched": false,
+            "uncertain": false,
+            "reasons": []
+          },
+          {
+            "selector": ".btn.danger:focus",
+            "matched": false,
+            "uncertain": false,
+            "reasons": []
+          }
+        ]
+      }
+    },
+    {
+      "file": "ui/game.css",
+      "line": 156,
+      "selector": ".btn.primary kbd, .btn:hover kbd, .btn:focus kbd, .mi:focus kbd",
+      "reasons": [
+        "representative-compiled"
+      ],
+      "compiled": {
+        "selectorText": ".btn.primary kbd, .btn:hover kbd, .btn:focus kbd, .mi:focus kbd",
+        "targetPseudo": null,
+        "pseudoElements": [],
+        "conditions": [
+          {
+            "selector": ".btn.primary kbd",
+            "targetPseudo": null,
+            "combinators": [
+              " "
+            ],
+            "compounds": [
+              {
+                "tag": null,
+                "id": null,
+                "requiredClasses": [
+                  "btn",
+                  "primary"
+                ],
+                "forbiddenClasses": [],
+                "attrChecks": [],
+                "pseudoRequirements": {},
+                "structuralPseudos": [],
+                "relationalPseudos": [],
+                "hasComplexTerms": false
+              },
+              {
+                "tag": "kbd",
+                "id": null,
+                "requiredClasses": [],
+                "forbiddenClasses": [],
+                "attrChecks": [],
+                "pseudoRequirements": {},
+                "structuralPseudos": [],
+                "relationalPseudos": [],
+                "hasComplexTerms": true
+              }
+            ],
+            "pseudoRequirements": {},
+            "ancestorPseudoRequirements": {},
+            "ancestorRequirements": [
+              {
+                "compoundIndex": 0,
+                "combinatorToSubject": " ",
+                "ancestorIndex": 0,
+                "requiredClasses": [
+                  "btn",
+                  "primary"
+                ],
+                "forbiddenClasses": [],
+                "tag": null,
+                "id": null,
+                "attrChecks": [],
+                "pseudoRequirements": {},
+                "pseudoKeys": [],
+                "structuralPseudos": [],
+                "hasComplexTerms": false
+              }
+            ],
+            "siblingRequirements": [],
+            "hasComplexTerms": true,
+            "requiresStructural": false,
+            "requiresAncestors": true,
+            "requiresPrevSiblings": false,
+            "l2Only": false,
+            "l2Reasons": []
+          },
+          {
+            "selector": ".btn:hover kbd",
+            "targetPseudo": null,
+            "combinators": [
+              " "
+            ],
+            "compounds": [
+              {
+                "tag": null,
+                "id": null,
+                "requiredClasses": [
+                  "btn"
+                ],
+                "forbiddenClasses": [],
+                "attrChecks": [],
+                "pseudoRequirements": {
+                  "hover": true
+                },
+                "structuralPseudos": [],
+                "relationalPseudos": [],
+                "hasComplexTerms": true
+              },
+              {
+                "tag": "kbd",
+                "id": null,
+                "requiredClasses": [],
+                "forbiddenClasses": [],
+                "attrChecks": [],
+                "pseudoRequirements": {},
+                "structuralPseudos": [],
+                "relationalPseudos": [],
+                "hasComplexTerms": true
+              }
+            ],
+            "pseudoRequirements": {},
+            "ancestorPseudoRequirements": {
+              "hover": true
+            },
+            "ancestorRequirements": [
+              {
+                "compoundIndex": 0,
+                "combinatorToSubject": " ",
+                "ancestorIndex": 0,
+                "requiredClasses": [
+                  "btn"
+                ],
+                "forbiddenClasses": [],
+                "tag": null,
+                "id": null,
+                "attrChecks": [],
+                "pseudoRequirements": {
+                  "hover": true
+                },
+                "pseudoKeys": [
+                  "hover"
+                ],
+                "structuralPseudos": [],
+                "hasComplexTerms": true
+              }
+            ],
+            "siblingRequirements": [],
+            "hasComplexTerms": true,
+            "requiresStructural": false,
+            "requiresAncestors": true,
+            "requiresPrevSiblings": false,
+            "l2Only": false,
+            "l2Reasons": []
+          },
+          {
+            "selector": ".btn:focus kbd",
+            "targetPseudo": null,
+            "combinators": [
+              " "
+            ],
+            "compounds": [
+              {
+                "tag": null,
+                "id": null,
+                "requiredClasses": [
+                  "btn"
+                ],
+                "forbiddenClasses": [],
+                "attrChecks": [],
+                "pseudoRequirements": {
+                  "focus": true
+                },
+                "structuralPseudos": [],
+                "relationalPseudos": [],
+                "hasComplexTerms": true
+              },
+              {
+                "tag": "kbd",
+                "id": null,
+                "requiredClasses": [],
+                "forbiddenClasses": [],
+                "attrChecks": [],
+                "pseudoRequirements": {},
+                "structuralPseudos": [],
+                "relationalPseudos": [],
+                "hasComplexTerms": true
+              }
+            ],
+            "pseudoRequirements": {},
+            "ancestorPseudoRequirements": {
+              "focus": true
+            },
+            "ancestorRequirements": [
+              {
+                "compoundIndex": 0,
+                "combinatorToSubject": " ",
+                "ancestorIndex": 0,
+                "requiredClasses": [
+                  "btn"
+                ],
+                "forbiddenClasses": [],
+                "tag": null,
+                "id": null,
+                "attrChecks": [],
+                "pseudoRequirements": {
+                  "focus": true
+                },
+                "pseudoKeys": [
+                  "focus"
+                ],
+                "structuralPseudos": [],
+                "hasComplexTerms": true
+              }
+            ],
+            "siblingRequirements": [],
+            "hasComplexTerms": true,
+            "requiresStructural": false,
+            "requiresAncestors": true,
+            "requiresPrevSiblings": false,
+            "l2Only": false,
+            "l2Reasons": []
+          },
+          {
+            "selector": ".mi:focus kbd",
+            "targetPseudo": null,
+            "combinators": [
+              " "
+            ],
+            "compounds": [
+              {
+                "tag": null,
+                "id": null,
+                "requiredClasses": [
+                  "mi"
+                ],
+                "forbiddenClasses": [],
+                "attrChecks": [],
+                "pseudoRequirements": {
+                  "focus": true
+                },
+                "structuralPseudos": [],
+                "relationalPseudos": [],
+                "hasComplexTerms": true
+              },
+              {
+                "tag": "kbd",
+                "id": null,
+                "requiredClasses": [],
+                "forbiddenClasses": [],
+                "attrChecks": [],
+                "pseudoRequirements": {},
+                "structuralPseudos": [],
+                "relationalPseudos": [],
+                "hasComplexTerms": true
+              }
+            ],
+            "pseudoRequirements": {},
+            "ancestorPseudoRequirements": {
+              "focus": true
+            },
+            "ancestorRequirements": [
+              {
+                "compoundIndex": 0,
+                "combinatorToSubject": " ",
+                "ancestorIndex": 0,
+                "requiredClasses": [
+                  "mi"
+                ],
+                "forbiddenClasses": [],
+                "tag": null,
+                "id": null,
+                "attrChecks": [],
+                "pseudoRequirements": {
+                  "focus": true
+                },
+                "pseudoKeys": [
+                  "focus"
+                ],
+                "structuralPseudos": [],
+                "hasComplexTerms": true
+              }
+            ],
+            "siblingRequirements": [],
+            "hasComplexTerms": true,
+            "requiresStructural": false,
+            "requiresAncestors": true,
+            "requiresPrevSiblings": false,
+            "l2Only": false,
+            "l2Reasons": []
+          }
+        ],
+        "unsupported": []
+      },
+      "sampleContext": {
+        "self": {
+          "tag": "div",
+          "classes": [
+            "card",
+            "is-selected"
+          ],
+          "attrs": {
+            "data-rarity": "epic"
+          },
+          "pseudoStates": {
+            "hover": true,
+            "disabled": false
+          }
+        },
+        "ancestors": [
+          {
+            "tag": "div",
+            "classes": [
+              "deck",
+              "editing"
+            ],
+            "attrs": {},
+            "pseudoStates": {}
+          }
+        ],
+        "prevSiblings": [],
+        "structural": {
+          "index": 1,
+          "siblingCount": 3,
+          "hasChildren": false,
+          "hasText": false
+        }
+      },
+      "sampleResult": {
+        "matched": false,
+        "uncertain": false,
+        "targetPseudo": null,
+        "pseudoElements": [],
+        "reasons": [],
+        "branchResults": [
+          {
+            "selector": ".btn.primary kbd",
+            "matched": false,
+            "uncertain": false,
+            "reasons": []
+          },
+          {
+            "selector": ".btn:hover kbd",
+            "matched": false,
+            "uncertain": false,
+            "reasons": []
+          },
+          {
+            "selector": ".btn:focus kbd",
+            "matched": false,
+            "uncertain": false,
+            "reasons": []
+          },
+          {
+            "selector": ".mi:focus kbd",
+            "matched": false,
+            "uncertain": false,
+            "reasons": []
+          }
+        ]
+      }
+    },
+    {
+      "file": "ui/game.css",
+      "line": 195,
+      "selector": ".seg button:hover",
+      "reasons": [
+        "representative-compiled"
+      ],
+      "compiled": {
+        "selectorText": ".seg button:hover",
+        "targetPseudo": null,
+        "pseudoElements": [],
+        "conditions": [
+          {
+            "selector": ".seg button:hover",
+            "targetPseudo": null,
+            "combinators": [
+              " "
+            ],
+            "compounds": [
+              {
+                "tag": null,
+                "id": null,
+                "requiredClasses": [
+                  "seg"
+                ],
+                "forbiddenClasses": [],
+                "attrChecks": [],
+                "pseudoRequirements": {},
+                "structuralPseudos": [],
+                "relationalPseudos": [],
+                "hasComplexTerms": false
+              },
+              {
+                "tag": "button",
+                "id": null,
+                "requiredClasses": [],
+                "forbiddenClasses": [],
+                "attrChecks": [],
+                "pseudoRequirements": {
+                  "hover": true
+                },
+                "structuralPseudos": [],
+                "relationalPseudos": [],
+                "hasComplexTerms": true
+              }
+            ],
+            "pseudoRequirements": {
+              "hover": true
+            },
+            "ancestorPseudoRequirements": {},
+            "ancestorRequirements": [
+              {
+                "compoundIndex": 0,
+                "combinatorToSubject": " ",
+                "ancestorIndex": 0,
+                "requiredClasses": [
+                  "seg"
+                ],
+                "forbiddenClasses": [],
+                "tag": null,
+                "id": null,
+                "attrChecks": [],
+                "pseudoRequirements": {},
+                "pseudoKeys": [],
+                "structuralPseudos": [],
+                "hasComplexTerms": false
+              }
+            ],
+            "siblingRequirements": [],
+            "hasComplexTerms": true,
+            "requiresStructural": false,
+            "requiresAncestors": true,
+            "requiresPrevSiblings": false,
+            "l2Only": false,
+            "l2Reasons": []
+          }
+        ],
+        "unsupported": []
+      },
+      "sampleContext": {
+        "self": {
+          "tag": "div",
+          "classes": [
+            "card",
+            "is-selected"
+          ],
+          "attrs": {
+            "data-rarity": "epic"
+          },
+          "pseudoStates": {
+            "hover": true,
+            "disabled": false
+          }
+        },
+        "ancestors": [
+          {
+            "tag": "div",
+            "classes": [
+              "deck",
+              "editing"
+            ],
+            "attrs": {},
+            "pseudoStates": {}
+          }
+        ],
+        "prevSiblings": [],
+        "structural": {
+          "index": 1,
+          "siblingCount": 3,
+          "hasChildren": false,
+          "hasText": false
+        }
+      },
+      "sampleResult": {
+        "matched": false,
+        "uncertain": false,
+        "targetPseudo": null,
+        "pseudoElements": [],
+        "reasons": [],
+        "branchResults": [
+          {
+            "selector": ".seg button:hover",
+            "matched": false,
+            "uncertain": false,
+            "reasons": []
+          }
+        ]
+      }
+    },
+    {
+      "file": "styles.css",
+      "line": 97,
+      "selector": ".hud-score-line > span",
+      "reasons": [
+        "representative-compiled"
+      ],
+      "compiled": {
+        "selectorText": ".hud-score-line > span",
+        "targetPseudo": null,
+        "pseudoElements": [],
+        "conditions": [
+          {
+            "selector": ".hud-score-line > span",
+            "targetPseudo": null,
+            "combinators": [
+              ">"
+            ],
+            "compounds": [
+              {
+                "tag": null,
+                "id": null,
+                "requiredClasses": [
+                  "hud-score-line"
+                ],
+                "forbiddenClasses": [],
+                "attrChecks": [],
+                "pseudoRequirements": {},
+                "structuralPseudos": [],
+                "relationalPseudos": [],
+                "hasComplexTerms": false
+              },
+              {
+                "tag": "span",
+                "id": null,
+                "requiredClasses": [],
+                "forbiddenClasses": [],
+                "attrChecks": [],
+                "pseudoRequirements": {},
+                "structuralPseudos": [],
+                "relationalPseudos": [],
+                "hasComplexTerms": true
+              }
+            ],
+            "pseudoRequirements": {},
+            "ancestorPseudoRequirements": {},
+            "ancestorRequirements": [
+              {
+                "compoundIndex": 0,
+                "combinatorToSubject": ">",
+                "ancestorIndex": 0,
+                "requiredClasses": [
+                  "hud-score-line"
+                ],
+                "forbiddenClasses": [],
+                "tag": null,
+                "id": null,
+                "attrChecks": [],
+                "pseudoRequirements": {},
+                "pseudoKeys": [],
+                "structuralPseudos": [],
+                "hasComplexTerms": false
+              }
+            ],
+            "siblingRequirements": [],
+            "hasComplexTerms": true,
+            "requiresStructural": false,
+            "requiresAncestors": true,
+            "requiresPrevSiblings": false,
+            "l2Only": false,
+            "l2Reasons": []
+          }
+        ],
+        "unsupported": []
+      },
+      "sampleContext": {
+        "self": {
+          "tag": "div",
+          "classes": [
+            "card",
+            "is-selected"
+          ],
+          "attrs": {
+            "data-rarity": "epic"
+          },
+          "pseudoStates": {
+            "hover": true,
+            "disabled": false
+          }
+        },
+        "ancestors": [
+          {
+            "tag": "div",
+            "classes": [
+              "deck",
+              "editing"
+            ],
+            "attrs": {},
+            "pseudoStates": {}
+          }
+        ],
+        "prevSiblings": [],
+        "structural": {
+          "index": 1,
+          "siblingCount": 3,
+          "hasChildren": false,
+          "hasText": false
+        }
+      },
+      "sampleResult": {
+        "matched": false,
+        "uncertain": false,
+        "targetPseudo": null,
+        "pseudoElements": [],
+        "reasons": [],
+        "branchResults": [
+          {
+            "selector": ".hud-score-line > span",
+            "matched": false,
+            "uncertain": false,
+            "reasons": []
+          }
+        ]
+      }
+    },
+    {
+      "file": "styles.css",
+      "line": 190,
+      "selector": ".hud-icon:hover",
+      "reasons": [
+        "representative-compiled"
+      ],
+      "compiled": {
+        "selectorText": ".hud-icon:hover",
+        "targetPseudo": null,
+        "pseudoElements": [],
+        "conditions": [
+          {
+            "selector": ".hud-icon:hover",
+            "targetPseudo": null,
+            "combinators": [],
+            "compounds": [
+              {
+                "tag": null,
+                "id": null,
+                "requiredClasses": [
+                  "hud-icon"
+                ],
+                "forbiddenClasses": [],
+                "attrChecks": [],
+                "pseudoRequirements": {
+                  "hover": true
+                },
+                "structuralPseudos": [],
+                "relationalPseudos": [],
+                "hasComplexTerms": true
+              }
+            ],
+            "pseudoRequirements": {
+              "hover": true
+            },
+            "ancestorPseudoRequirements": {},
+            "ancestorRequirements": [],
+            "siblingRequirements": [],
+            "hasComplexTerms": true,
+            "requiresStructural": false,
+            "requiresAncestors": false,
+            "requiresPrevSiblings": false,
+            "l2Only": false,
+            "l2Reasons": []
+          }
+        ],
+        "unsupported": []
+      },
+      "sampleContext": {
+        "self": {
+          "tag": "div",
+          "classes": [
+            "card",
+            "is-selected"
+          ],
+          "attrs": {
+            "data-rarity": "epic"
+          },
+          "pseudoStates": {
+            "hover": true,
+            "disabled": false
+          }
+        },
+        "ancestors": [
+          {
+            "tag": "div",
+            "classes": [
+              "deck",
+              "editing"
+            ],
+            "attrs": {},
+            "pseudoStates": {}
+          }
+        ],
+        "prevSiblings": [],
+        "structural": {
+          "index": 1,
+          "siblingCount": 3,
+          "hasChildren": false,
+          "hasText": false
+        }
+      },
+      "sampleResult": {
+        "matched": false,
+        "uncertain": false,
+        "targetPseudo": null,
+        "pseudoElements": [],
+        "reasons": [],
+        "branchResults": [
+          {
+            "selector": ".hud-icon:hover",
+            "matched": false,
+            "uncertain": false,
+            "reasons": []
+          }
+        ]
+      }
+    },
+    {
+      "file": "styles.css",
+      "line": 265,
+      "selector": ".skill-slot:hover",
+      "reasons": [
+        "representative-compiled"
+      ],
+      "compiled": {
+        "selectorText": ".skill-slot:hover",
+        "targetPseudo": null,
+        "pseudoElements": [],
+        "conditions": [
+          {
+            "selector": ".skill-slot:hover",
+            "targetPseudo": null,
+            "combinators": [],
+            "compounds": [
+              {
+                "tag": null,
+                "id": null,
+                "requiredClasses": [
+                  "skill-slot"
+                ],
+                "forbiddenClasses": [],
+                "attrChecks": [],
+                "pseudoRequirements": {
+                  "hover": true
+                },
+                "structuralPseudos": [],
+                "relationalPseudos": [],
+                "hasComplexTerms": true
+              }
+            ],
+            "pseudoRequirements": {
+              "hover": true
+            },
+            "ancestorPseudoRequirements": {},
+            "ancestorRequirements": [],
+            "siblingRequirements": [],
+            "hasComplexTerms": true,
+            "requiresStructural": false,
+            "requiresAncestors": false,
+            "requiresPrevSiblings": false,
+            "l2Only": false,
+            "l2Reasons": []
+          }
+        ],
+        "unsupported": []
+      },
+      "sampleContext": {
+        "self": {
+          "tag": "div",
+          "classes": [
+            "card",
+            "is-selected"
+          ],
+          "attrs": {
+            "data-rarity": "epic"
+          },
+          "pseudoStates": {
+            "hover": true,
+            "disabled": false
+          }
+        },
+        "ancestors": [
+          {
+            "tag": "div",
+            "classes": [
+              "deck",
+              "editing"
+            ],
+            "attrs": {},
+            "pseudoStates": {}
+          }
+        ],
+        "prevSiblings": [],
+        "structural": {
+          "index": 1,
+          "siblingCount": 3,
+          "hasChildren": false,
+          "hasText": false
+        }
+      },
+      "sampleResult": {
+        "matched": false,
+        "uncertain": false,
+        "targetPseudo": null,
+        "pseudoElements": [],
+        "reasons": [],
+        "branchResults": [
+          {
+            "selector": ".skill-slot:hover",
+            "matched": false,
+            "uncertain": false,
+            "reasons": []
+          }
+        ]
+      }
+    },
+    {
+      "file": "styles.css",
+      "line": 277,
+      "selector": ".skill-slot.is-empty:hover",
+      "reasons": [
+        "representative-compiled"
+      ],
+      "compiled": {
+        "selectorText": ".skill-slot.is-empty:hover",
+        "targetPseudo": null,
+        "pseudoElements": [],
+        "conditions": [
+          {
+            "selector": ".skill-slot.is-empty:hover",
+            "targetPseudo": null,
+            "combinators": [],
+            "compounds": [
+              {
+                "tag": null,
+                "id": null,
+                "requiredClasses": [
+                  "skill-slot",
+                  "is-empty"
+                ],
+                "forbiddenClasses": [],
+                "attrChecks": [],
+                "pseudoRequirements": {
+                  "hover": true
+                },
+                "structuralPseudos": [],
+                "relationalPseudos": [],
+                "hasComplexTerms": true
+              }
+            ],
+            "pseudoRequirements": {
+              "hover": true
+            },
+            "ancestorPseudoRequirements": {},
+            "ancestorRequirements": [],
+            "siblingRequirements": [],
+            "hasComplexTerms": true,
+            "requiresStructural": false,
+            "requiresAncestors": false,
+            "requiresPrevSiblings": false,
+            "l2Only": false,
+            "l2Reasons": []
+          }
+        ],
+        "unsupported": []
+      },
+      "sampleContext": {
+        "self": {
+          "tag": "div",
+          "classes": [
+            "card",
+            "is-selected"
+          ],
+          "attrs": {
+            "data-rarity": "epic"
+          },
+          "pseudoStates": {
+            "hover": true,
+            "disabled": false
+          }
+        },
+        "ancestors": [
+          {
+            "tag": "div",
+            "classes": [
+              "deck",
+              "editing"
+            ],
+            "attrs": {},
+            "pseudoStates": {}
+          }
+        ],
+        "prevSiblings": [],
+        "structural": {
+          "index": 1,
+          "siblingCount": 3,
+          "hasChildren": false,
+          "hasText": false
+        }
+      },
+      "sampleResult": {
+        "matched": false,
+        "uncertain": false,
+        "targetPseudo": null,
+        "pseudoElements": [],
+        "reasons": [],
+        "branchResults": [
+          {
+            "selector": ".skill-slot.is-empty:hover",
+            "matched": false,
+            "uncertain": false,
+            "reasons": []
+          }
+        ]
+      }
+    },
+    {
+      "file": "styles.css",
+      "line": 445,
+      "selector": ".title-progress > span:first-child",
+      "reasons": [
+        "representative-compiled"
+      ],
+      "compiled": {
+        "selectorText": ".title-progress > span:first-child",
+        "targetPseudo": null,
+        "pseudoElements": [],
+        "conditions": [
+          {
+            "selector": ".title-progress > span:first-child",
+            "targetPseudo": null,
+            "combinators": [
+              ">"
+            ],
+            "compounds": [
+              {
+                "tag": null,
+                "id": null,
+                "requiredClasses": [
+                  "title-progress"
+                ],
+                "forbiddenClasses": [],
+                "attrChecks": [],
+                "pseudoRequirements": {},
+                "structuralPseudos": [],
+                "relationalPseudos": [],
+                "hasComplexTerms": false
+              },
+              {
+                "tag": "span",
+                "id": null,
+                "requiredClasses": [],
+                "forbiddenClasses": [],
+                "attrChecks": [],
+                "pseudoRequirements": {},
+                "structuralPseudos": [
+                  {
+                    "name": "first-child",
+                    "arg": null
+                  }
+                ],
+                "relationalPseudos": [],
+                "hasComplexTerms": true
+              }
+            ],
+            "pseudoRequirements": {},
+            "ancestorPseudoRequirements": {},
+            "ancestorRequirements": [
+              {
+                "compoundIndex": 0,
+                "combinatorToSubject": ">",
+                "ancestorIndex": 0,
+                "requiredClasses": [
+                  "title-progress"
+                ],
+                "forbiddenClasses": [],
+                "tag": null,
+                "id": null,
+                "attrChecks": [],
+                "pseudoRequirements": {},
+                "pseudoKeys": [],
+                "structuralPseudos": [],
+                "hasComplexTerms": false
+              }
+            ],
+            "siblingRequirements": [],
+            "hasComplexTerms": true,
+            "requiresStructural": true,
+            "requiresAncestors": true,
+            "requiresPrevSiblings": false,
+            "l2Only": false,
+            "l2Reasons": []
+          }
+        ],
+        "unsupported": []
+      },
+      "sampleContext": {
+        "self": {
+          "tag": "div",
+          "classes": [
+            "card",
+            "is-selected"
+          ],
+          "attrs": {
+            "data-rarity": "epic"
+          },
+          "pseudoStates": {
+            "hover": true,
+            "disabled": false
+          }
+        },
+        "ancestors": [
+          {
+            "tag": "div",
+            "classes": [
+              "deck",
+              "editing"
+            ],
+            "attrs": {},
+            "pseudoStates": {}
+          }
+        ],
+        "prevSiblings": [],
+        "structural": {
+          "index": 1,
+          "siblingCount": 3,
+          "hasChildren": false,
+          "hasText": false
+        }
+      },
+      "sampleResult": {
+        "matched": false,
+        "uncertain": false,
+        "targetPseudo": null,
+        "pseudoElements": [],
+        "reasons": [],
+        "branchResults": [
+          {
+            "selector": ".title-progress > span:first-child",
+            "matched": false,
+            "uncertain": false,
+            "reasons": []
+          }
+        ]
+      }
+    },
+    {
+      "file": "styles.css",
+      "line": 462,
+      "selector": ".difficulty-row > span",
+      "reasons": [
+        "representative-compiled"
+      ],
+      "compiled": {
+        "selectorText": ".difficulty-row > span",
+        "targetPseudo": null,
+        "pseudoElements": [],
+        "conditions": [
+          {
+            "selector": ".difficulty-row > span",
+            "targetPseudo": null,
+            "combinators": [
+              ">"
+            ],
+            "compounds": [
+              {
+                "tag": null,
+                "id": null,
+                "requiredClasses": [
+                  "difficulty-row"
+                ],
+                "forbiddenClasses": [],
+                "attrChecks": [],
+                "pseudoRequirements": {},
+                "structuralPseudos": [],
+                "relationalPseudos": [],
+                "hasComplexTerms": false
+              },
+              {
+                "tag": "span",
+                "id": null,
+                "requiredClasses": [],
+                "forbiddenClasses": [],
+                "attrChecks": [],
+                "pseudoRequirements": {},
+                "structuralPseudos": [],
+                "relationalPseudos": [],
+                "hasComplexTerms": true
+              }
+            ],
+            "pseudoRequirements": {},
+            "ancestorPseudoRequirements": {},
+            "ancestorRequirements": [
+              {
+                "compoundIndex": 0,
+                "combinatorToSubject": ">",
+                "ancestorIndex": 0,
+                "requiredClasses": [
+                  "difficulty-row"
+                ],
+                "forbiddenClasses": [],
+                "tag": null,
+                "id": null,
+                "attrChecks": [],
+                "pseudoRequirements": {},
+                "pseudoKeys": [],
+                "structuralPseudos": [],
+                "hasComplexTerms": false
+              }
+            ],
+            "siblingRequirements": [],
+            "hasComplexTerms": true,
+            "requiresStructural": false,
+            "requiresAncestors": true,
+            "requiresPrevSiblings": false,
+            "l2Only": false,
+            "l2Reasons": []
+          }
+        ],
+        "unsupported": []
+      },
+      "sampleContext": {
+        "self": {
+          "tag": "div",
+          "classes": [
+            "card",
+            "is-selected"
+          ],
+          "attrs": {
+            "data-rarity": "epic"
+          },
+          "pseudoStates": {
+            "hover": true,
+            "disabled": false
+          }
+        },
+        "ancestors": [
+          {
+            "tag": "div",
+            "classes": [
+              "deck",
+              "editing"
+            ],
+            "attrs": {},
+            "pseudoStates": {}
+          }
+        ],
+        "prevSiblings": [],
+        "structural": {
+          "index": 1,
+          "siblingCount": 3,
+          "hasChildren": false,
+          "hasText": false
+        }
+      },
+      "sampleResult": {
+        "matched": false,
+        "uncertain": false,
+        "targetPseudo": null,
+        "pseudoElements": [],
+        "reasons": [],
+        "branchResults": [
+          {
+            "selector": ".difficulty-row > span",
+            "matched": false,
+            "uncertain": false,
+            "reasons": []
+          }
+        ]
+      }
+    },
+    {
+      "file": "styles.css",
+      "line": 473,
+      "selector": ".diff-btn:hover",
+      "reasons": [
+        "representative-compiled"
+      ],
+      "compiled": {
+        "selectorText": ".diff-btn:hover",
+        "targetPseudo": null,
+        "pseudoElements": [],
+        "conditions": [
+          {
+            "selector": ".diff-btn:hover",
+            "targetPseudo": null,
+            "combinators": [],
+            "compounds": [
+              {
+                "tag": null,
+                "id": null,
+                "requiredClasses": [
+                  "diff-btn"
+                ],
+                "forbiddenClasses": [],
+                "attrChecks": [],
+                "pseudoRequirements": {
+                  "hover": true
+                },
+                "structuralPseudos": [],
+                "relationalPseudos": [],
+                "hasComplexTerms": true
+              }
+            ],
+            "pseudoRequirements": {
+              "hover": true
+            },
+            "ancestorPseudoRequirements": {},
+            "ancestorRequirements": [],
+            "siblingRequirements": [],
+            "hasComplexTerms": true,
+            "requiresStructural": false,
+            "requiresAncestors": false,
+            "requiresPrevSiblings": false,
+            "l2Only": false,
+            "l2Reasons": []
+          }
+        ],
+        "unsupported": []
+      },
+      "sampleContext": {
+        "self": {
+          "tag": "div",
+          "classes": [
+            "card",
+            "is-selected"
+          ],
+          "attrs": {
+            "data-rarity": "epic"
+          },
+          "pseudoStates": {
+            "hover": true,
+            "disabled": false
+          }
+        },
+        "ancestors": [
+          {
+            "tag": "div",
+            "classes": [
+              "deck",
+              "editing"
+            ],
+            "attrs": {},
+            "pseudoStates": {}
+          }
+        ],
+        "prevSiblings": [],
+        "structural": {
+          "index": 1,
+          "siblingCount": 3,
+          "hasChildren": false,
+          "hasText": false
+        }
+      },
+      "sampleResult": {
+        "matched": false,
+        "uncertain": false,
+        "targetPseudo": null,
+        "pseudoElements": [],
+        "reasons": [],
+        "branchResults": [
+          {
+            "selector": ".diff-btn:hover",
+            "matched": false,
+            "uncertain": false,
+            "reasons": []
+          }
+        ]
+      }
+    },
+    {
+      "file": "styles.css",
+      "line": 508,
+      "selector": ".mode-card::after",
+      "reasons": [
+        "representative-compiled"
+      ],
+      "compiled": {
+        "selectorText": ".mode-card::after",
+        "targetPseudo": "after",
+        "pseudoElements": [
+          "after"
+        ],
+        "conditions": [
+          {
+            "selector": ".mode-card::after",
+            "targetPseudo": "after",
+            "combinators": [],
+            "compounds": [
+              {
+                "tag": null,
+                "id": null,
+                "requiredClasses": [
+                  "mode-card"
+                ],
+                "forbiddenClasses": [],
+                "attrChecks": [],
+                "pseudoRequirements": {},
+                "structuralPseudos": [],
+                "relationalPseudos": [],
+                "hasComplexTerms": false
+              }
+            ],
+            "pseudoRequirements": {},
+            "ancestorPseudoRequirements": {},
+            "ancestorRequirements": [],
+            "siblingRequirements": [],
+            "hasComplexTerms": false,
+            "requiresStructural": false,
+            "requiresAncestors": false,
+            "requiresPrevSiblings": false,
+            "l2Only": false,
+            "l2Reasons": []
+          }
+        ],
+        "unsupported": []
+      },
+      "sampleContext": {
+        "self": {
+          "tag": "div",
+          "classes": [
+            "card",
+            "is-selected"
+          ],
+          "attrs": {
+            "data-rarity": "epic"
+          },
+          "pseudoStates": {
+            "hover": true,
+            "disabled": false
+          }
+        },
+        "ancestors": [
+          {
+            "tag": "div",
+            "classes": [
+              "deck",
+              "editing"
+            ],
+            "attrs": {},
+            "pseudoStates": {}
+          }
+        ],
+        "prevSiblings": [],
+        "structural": {
+          "index": 1,
+          "siblingCount": 3,
+          "hasChildren": false,
+          "hasText": false
+        }
+      },
+      "sampleResult": {
+        "matched": false,
+        "uncertain": false,
+        "targetPseudo": "after",
+        "pseudoElements": [
+          "after"
+        ],
+        "reasons": [],
+        "branchResults": [
+          {
+            "selector": ".mode-card::after",
+            "matched": false,
+            "uncertain": false,
+            "reasons": []
+          }
+        ]
+      }
+    },
+    {
+      "file": "styles.css",
+      "line": 516,
+      "selector": ".mode-card:hover",
+      "reasons": [
+        "representative-compiled"
+      ],
+      "compiled": {
+        "selectorText": ".mode-card:hover",
+        "targetPseudo": null,
+        "pseudoElements": [],
+        "conditions": [
+          {
+            "selector": ".mode-card:hover",
+            "targetPseudo": null,
+            "combinators": [],
+            "compounds": [
+              {
+                "tag": null,
+                "id": null,
+                "requiredClasses": [
+                  "mode-card"
+                ],
+                "forbiddenClasses": [],
+                "attrChecks": [],
+                "pseudoRequirements": {
+                  "hover": true
+                },
+                "structuralPseudos": [],
+                "relationalPseudos": [],
+                "hasComplexTerms": true
+              }
+            ],
+            "pseudoRequirements": {
+              "hover": true
+            },
+            "ancestorPseudoRequirements": {},
+            "ancestorRequirements": [],
+            "siblingRequirements": [],
+            "hasComplexTerms": true,
+            "requiresStructural": false,
+            "requiresAncestors": false,
+            "requiresPrevSiblings": false,
+            "l2Only": false,
+            "l2Reasons": []
+          }
+        ],
+        "unsupported": []
+      },
+      "sampleContext": {
+        "self": {
+          "tag": "div",
+          "classes": [
+            "card",
+            "is-selected"
+          ],
+          "attrs": {
+            "data-rarity": "epic"
+          },
+          "pseudoStates": {
+            "hover": true,
+            "disabled": false
+          }
+        },
+        "ancestors": [
+          {
+            "tag": "div",
+            "classes": [
+              "deck",
+              "editing"
+            ],
+            "attrs": {},
+            "pseudoStates": {}
+          }
+        ],
+        "prevSiblings": [],
+        "structural": {
+          "index": 1,
+          "siblingCount": 3,
+          "hasChildren": false,
+          "hasText": false
+        }
+      },
+      "sampleResult": {
+        "matched": false,
+        "uncertain": false,
+        "targetPseudo": null,
+        "pseudoElements": [],
+        "reasons": [],
+        "branchResults": [
+          {
+            "selector": ".mode-card:hover",
+            "matched": false,
+            "uncertain": false,
+            "reasons": []
+          }
+        ]
+      }
+    },
+    {
+      "file": "styles.css",
+      "line": 67,
+      "selector": ".btn.primary:hover",
+      "reasons": [
+        "representative-compiled"
+      ],
+      "compiled": {
+        "selectorText": ".btn.primary:hover",
+        "targetPseudo": null,
+        "pseudoElements": [],
+        "conditions": [
+          {
+            "selector": ".btn.primary:hover",
+            "targetPseudo": null,
+            "combinators": [],
+            "compounds": [
+              {
+                "tag": null,
+                "id": null,
+                "requiredClasses": [
+                  "btn",
+                  "primary"
+                ],
+                "forbiddenClasses": [],
+                "attrChecks": [],
+                "pseudoRequirements": {
+                  "hover": true
+                },
+                "structuralPseudos": [],
+                "relationalPseudos": [],
+                "hasComplexTerms": true
+              }
+            ],
+            "pseudoRequirements": {
+              "hover": true
+            },
+            "ancestorPseudoRequirements": {},
+            "ancestorRequirements": [],
+            "siblingRequirements": [],
+            "hasComplexTerms": true,
+            "requiresStructural": false,
+            "requiresAncestors": false,
+            "requiresPrevSiblings": false,
+            "l2Only": false,
+            "l2Reasons": []
+          }
+        ],
+        "unsupported": []
+      },
+      "sampleContext": {
+        "self": {
+          "tag": "div",
+          "classes": [
+            "card",
+            "is-selected"
+          ],
+          "attrs": {
+            "data-rarity": "epic"
+          },
+          "pseudoStates": {
+            "hover": true,
+            "disabled": false
+          }
+        },
+        "ancestors": [
+          {
+            "tag": "div",
+            "classes": [
+              "deck",
+              "editing"
+            ],
+            "attrs": {},
+            "pseudoStates": {}
+          }
+        ],
+        "prevSiblings": [],
+        "structural": {
+          "index": 1,
+          "siblingCount": 3,
+          "hasChildren": false,
+          "hasText": false
+        }
+      },
+      "sampleResult": {
+        "matched": false,
+        "uncertain": false,
+        "targetPseudo": null,
+        "pseudoElements": [],
+        "reasons": [],
+        "branchResults": [
+          {
+            "selector": ".btn.primary:hover",
+            "matched": false,
+            "uncertain": false,
+            "reasons": []
+          }
+        ]
+      }
+    },
+    {
+      "file": "styles.css",
+      "line": 116,
+      "selector": ".level-card:hover:not(:disabled)",
+      "reasons": [
+        "representative-compiled"
+      ],
+      "compiled": {
+        "selectorText": ".level-card:hover:not(:disabled)",
+        "targetPseudo": null,
+        "pseudoElements": [],
+        "conditions": [
+          {
+            "selector": ".level-card:hover:not(:disabled)",
+            "targetPseudo": null,
+            "combinators": [],
+            "compounds": [
+              {
+                "tag": null,
+                "id": null,
+                "requiredClasses": [
+                  "level-card"
+                ],
+                "forbiddenClasses": [],
+                "attrChecks": [],
+                "pseudoRequirements": {
+                  "hover": true
+                },
+                "structuralPseudos": [],
+                "relationalPseudos": [
+                  {
+                    "name": "not",
+                    "arg": ":disabled",
+                    "branches": [
+                      {
+                        "selector": ":disabled",
+                        "targetPseudo": null,
+                        "combinators": [],
+                        "compounds": [
+                          {
+                            "tag": null,
+                            "id": null,
+                            "requiredClasses": [],
+                            "forbiddenClasses": [],
+                            "attrChecks": [],
+                            "pseudoRequirements": {
+                              "disabled": true
+                            },
+                            "structuralPseudos": [],
+                            "relationalPseudos": [],
+                            "hasComplexTerms": true
+                          }
+                        ],
+                        "pseudoRequirements": {
+                          "disabled": true
+                        },
+                        "ancestorPseudoRequirements": {},
+                        "ancestorRequirements": [],
+                        "siblingRequirements": [],
+                        "hasComplexTerms": true,
+                        "requiresStructural": false,
+                        "requiresAncestors": false,
+                        "requiresPrevSiblings": false,
+                        "l2Only": false,
+                        "l2Reasons": []
+                      }
+                    ]
+                  }
+                ],
+                "hasComplexTerms": true
+              }
+            ],
+            "pseudoRequirements": {
+              "hover": true
+            },
+            "ancestorPseudoRequirements": {},
+            "ancestorRequirements": [],
+            "siblingRequirements": [],
+            "hasComplexTerms": true,
+            "requiresStructural": false,
+            "requiresAncestors": false,
+            "requiresPrevSiblings": false,
+            "l2Only": false,
+            "l2Reasons": []
+          }
+        ],
+        "unsupported": []
+      },
+      "sampleContext": {
+        "self": {
+          "tag": "div",
+          "classes": [
+            "card",
+            "is-selected"
+          ],
+          "attrs": {
+            "data-rarity": "epic"
+          },
+          "pseudoStates": {
+            "hover": true,
+            "disabled": false
+          }
+        },
+        "ancestors": [
+          {
+            "tag": "div",
+            "classes": [
+              "deck",
+              "editing"
+            ],
+            "attrs": {},
+            "pseudoStates": {}
+          }
+        ],
+        "prevSiblings": [],
+        "structural": {
+          "index": 1,
+          "siblingCount": 3,
+          "hasChildren": false,
+          "hasText": false
+        }
+      },
+      "sampleResult": {
+        "matched": false,
+        "uncertain": false,
+        "targetPseudo": null,
+        "pseudoElements": [],
+        "reasons": [],
+        "branchResults": [
+          {
+            "selector": ".level-card:hover:not(:disabled)",
+            "matched": false,
+            "uncertain": false,
+            "reasons": []
+          }
+        ]
+      }
+    },
+    {
+      "file": "styles.css",
+      "line": 150,
+      "selector": ".icon-btn:hover",
+      "reasons": [
+        "representative-compiled"
+      ],
+      "compiled": {
+        "selectorText": ".icon-btn:hover",
+        "targetPseudo": null,
+        "pseudoElements": [],
+        "conditions": [
+          {
+            "selector": ".icon-btn:hover",
+            "targetPseudo": null,
+            "combinators": [],
+            "compounds": [
+              {
+                "tag": null,
+                "id": null,
+                "requiredClasses": [
+                  "icon-btn"
+                ],
+                "forbiddenClasses": [],
+                "attrChecks": [],
+                "pseudoRequirements": {
+                  "hover": true
+                },
+                "structuralPseudos": [],
+                "relationalPseudos": [],
+                "hasComplexTerms": true
+              }
+            ],
+            "pseudoRequirements": {
+              "hover": true
+            },
+            "ancestorPseudoRequirements": {},
+            "ancestorRequirements": [],
+            "siblingRequirements": [],
+            "hasComplexTerms": true,
+            "requiresStructural": false,
+            "requiresAncestors": false,
+            "requiresPrevSiblings": false,
+            "l2Only": false,
+            "l2Reasons": []
+          }
+        ],
+        "unsupported": []
+      },
+      "sampleContext": {
+        "self": {
+          "tag": "div",
+          "classes": [
+            "card",
+            "is-selected"
+          ],
+          "attrs": {
+            "data-rarity": "epic"
+          },
+          "pseudoStates": {
+            "hover": true,
+            "disabled": false
+          }
+        },
+        "ancestors": [
+          {
+            "tag": "div",
+            "classes": [
+              "deck",
+              "editing"
+            ],
+            "attrs": {},
+            "pseudoStates": {}
+          }
+        ],
+        "prevSiblings": [],
+        "structural": {
+          "index": 1,
+          "siblingCount": 3,
+          "hasChildren": false,
+          "hasText": false
+        }
+      },
+      "sampleResult": {
+        "matched": false,
+        "uncertain": false,
+        "targetPseudo": null,
+        "pseudoElements": [],
+        "reasons": [],
+        "branchResults": [
+          {
+            "selector": ".icon-btn:hover",
+            "matched": false,
+            "uncertain": false,
+            "reasons": []
+          }
+        ]
+      }
+    },
+    {
+      "file": "styles.css",
+      "line": 187,
+      "selector": ".tool:hover:not(:disabled)",
+      "reasons": [
+        "representative-compiled"
+      ],
+      "compiled": {
+        "selectorText": ".tool:hover:not(:disabled)",
+        "targetPseudo": null,
+        "pseudoElements": [],
+        "conditions": [
+          {
+            "selector": ".tool:hover:not(:disabled)",
+            "targetPseudo": null,
+            "combinators": [],
+            "compounds": [
+              {
+                "tag": null,
+                "id": null,
+                "requiredClasses": [
+                  "tool"
+                ],
+                "forbiddenClasses": [],
+                "attrChecks": [],
+                "pseudoRequirements": {
+                  "hover": true
+                },
+                "structuralPseudos": [],
+                "relationalPseudos": [
+                  {
+                    "name": "not",
+                    "arg": ":disabled",
+                    "branches": [
+                      {
+                        "selector": ":disabled",
+                        "targetPseudo": null,
+                        "combinators": [],
+                        "compounds": [
+                          {
+                            "tag": null,
+                            "id": null,
+                            "requiredClasses": [],
+                            "forbiddenClasses": [],
+                            "attrChecks": [],
+                            "pseudoRequirements": {
+                              "disabled": true
+                            },
+                            "structuralPseudos": [],
+                            "relationalPseudos": [],
+                            "hasComplexTerms": true
+                          }
+                        ],
+                        "pseudoRequirements": {
+                          "disabled": true
+                        },
+                        "ancestorPseudoRequirements": {},
+                        "ancestorRequirements": [],
+                        "siblingRequirements": [],
+                        "hasComplexTerms": true,
+                        "requiresStructural": false,
+                        "requiresAncestors": false,
+                        "requiresPrevSiblings": false,
+                        "l2Only": false,
+                        "l2Reasons": []
+                      }
+                    ]
+                  }
+                ],
+                "hasComplexTerms": true
+              }
+            ],
+            "pseudoRequirements": {
+              "hover": true
+            },
+            "ancestorPseudoRequirements": {},
+            "ancestorRequirements": [],
+            "siblingRequirements": [],
+            "hasComplexTerms": true,
+            "requiresStructural": false,
+            "requiresAncestors": false,
+            "requiresPrevSiblings": false,
+            "l2Only": false,
+            "l2Reasons": []
+          }
+        ],
+        "unsupported": []
+      },
+      "sampleContext": {
+        "self": {
+          "tag": "div",
+          "classes": [
+            "card",
+            "is-selected"
+          ],
+          "attrs": {
+            "data-rarity": "epic"
+          },
+          "pseudoStates": {
+            "hover": true,
+            "disabled": false
+          }
+        },
+        "ancestors": [
+          {
+            "tag": "div",
+            "classes": [
+              "deck",
+              "editing"
+            ],
+            "attrs": {},
+            "pseudoStates": {}
+          }
+        ],
+        "prevSiblings": [],
+        "structural": {
+          "index": 1,
+          "siblingCount": 3,
+          "hasChildren": false,
+          "hasText": false
+        }
+      },
+      "sampleResult": {
+        "matched": false,
+        "uncertain": false,
+        "targetPseudo": null,
+        "pseudoElements": [],
+        "reasons": [],
+        "branchResults": [
+          {
+            "selector": ".tool:hover:not(:disabled)",
+            "matched": false,
+            "uncertain": false,
+            "reasons": []
+          }
+        ]
+      }
+    },
+    {
+      "file": "styles.css",
+      "line": 218,
+      "selector": ".park-slot:hover",
+      "reasons": [
+        "representative-compiled"
+      ],
+      "compiled": {
+        "selectorText": ".park-slot:hover",
+        "targetPseudo": null,
+        "pseudoElements": [],
+        "conditions": [
+          {
+            "selector": ".park-slot:hover",
+            "targetPseudo": null,
+            "combinators": [],
+            "compounds": [
+              {
+                "tag": null,
+                "id": null,
+                "requiredClasses": [
+                  "park-slot"
+                ],
+                "forbiddenClasses": [],
+                "attrChecks": [],
+                "pseudoRequirements": {
+                  "hover": true
+                },
+                "structuralPseudos": [],
+                "relationalPseudos": [],
+                "hasComplexTerms": true
+              }
+            ],
+            "pseudoRequirements": {
+              "hover": true
+            },
+            "ancestorPseudoRequirements": {},
+            "ancestorRequirements": [],
+            "siblingRequirements": [],
+            "hasComplexTerms": true,
+            "requiresStructural": false,
+            "requiresAncestors": false,
+            "requiresPrevSiblings": false,
+            "l2Only": false,
+            "l2Reasons": []
+          }
+        ],
+        "unsupported": []
+      },
+      "sampleContext": {
+        "self": {
+          "tag": "div",
+          "classes": [
+            "card",
+            "is-selected"
+          ],
+          "attrs": {
+            "data-rarity": "epic"
+          },
+          "pseudoStates": {
+            "hover": true,
+            "disabled": false
+          }
+        },
+        "ancestors": [
+          {
+            "tag": "div",
+            "classes": [
+              "deck",
+              "editing"
+            ],
+            "attrs": {},
+            "pseudoStates": {}
+          }
+        ],
+        "prevSiblings": [],
+        "structural": {
+          "index": 1,
+          "siblingCount": 3,
+          "hasChildren": false,
+          "hasText": false
+        }
+      },
+      "sampleResult": {
+        "matched": false,
+        "uncertain": false,
+        "targetPseudo": null,
+        "pseudoElements": [],
+        "reasons": [],
+        "branchResults": [
+          {
+            "selector": ".park-slot:hover",
+            "matched": false,
+            "uncertain": false,
+            "reasons": []
+          }
+        ]
+      }
+    },
+    {
+      "file": "styles.css",
+      "line": 245,
+      "selector": ".step > span",
+      "reasons": [
+        "representative-compiled"
+      ],
+      "compiled": {
+        "selectorText": ".step > span",
+        "targetPseudo": null,
+        "pseudoElements": [],
+        "conditions": [
+          {
+            "selector": ".step > span",
+            "targetPseudo": null,
+            "combinators": [
+              ">"
+            ],
+            "compounds": [
+              {
+                "tag": null,
+                "id": null,
+                "requiredClasses": [
+                  "step"
+                ],
+                "forbiddenClasses": [],
+                "attrChecks": [],
+                "pseudoRequirements": {},
+                "structuralPseudos": [],
+                "relationalPseudos": [],
+                "hasComplexTerms": false
+              },
+              {
+                "tag": "span",
+                "id": null,
+                "requiredClasses": [],
+                "forbiddenClasses": [],
+                "attrChecks": [],
+                "pseudoRequirements": {},
+                "structuralPseudos": [],
+                "relationalPseudos": [],
+                "hasComplexTerms": true
+              }
+            ],
+            "pseudoRequirements": {},
+            "ancestorPseudoRequirements": {},
+            "ancestorRequirements": [
+              {
+                "compoundIndex": 0,
+                "combinatorToSubject": ">",
+                "ancestorIndex": 0,
+                "requiredClasses": [
+                  "step"
+                ],
+                "forbiddenClasses": [],
+                "tag": null,
+                "id": null,
+                "attrChecks": [],
+                "pseudoRequirements": {},
+                "pseudoKeys": [],
+                "structuralPseudos": [],
+                "hasComplexTerms": false
+              }
+            ],
+            "siblingRequirements": [],
+            "hasComplexTerms": true,
+            "requiresStructural": false,
+            "requiresAncestors": true,
+            "requiresPrevSiblings": false,
+            "l2Only": false,
+            "l2Reasons": []
+          }
+        ],
+        "unsupported": []
+      },
+      "sampleContext": {
+        "self": {
+          "tag": "div",
+          "classes": [
+            "card",
+            "is-selected"
+          ],
+          "attrs": {
+            "data-rarity": "epic"
+          },
+          "pseudoStates": {
+            "hover": true,
+            "disabled": false
+          }
+        },
+        "ancestors": [
+          {
+            "tag": "div",
+            "classes": [
+              "deck",
+              "editing"
+            ],
+            "attrs": {},
+            "pseudoStates": {}
+          }
+        ],
+        "prevSiblings": [],
+        "structural": {
+          "index": 1,
+          "siblingCount": 3,
+          "hasChildren": false,
+          "hasText": false
+        }
+      },
+      "sampleResult": {
+        "matched": false,
+        "uncertain": false,
+        "targetPseudo": null,
+        "pseudoElements": [],
+        "reasons": [],
+        "branchResults": [
+          {
+            "selector": ".step > span",
+            "matched": false,
+            "uncertain": false,
+            "reasons": []
+          }
+        ]
+      }
+    },
+    {
+      "file": "styles.css",
+      "line": 283,
+      "selector": ".btn.primary:active",
+      "reasons": [
+        "representative-compiled"
+      ],
+      "compiled": {
+        "selectorText": ".btn.primary:active",
+        "targetPseudo": null,
+        "pseudoElements": [],
+        "conditions": [
+          {
+            "selector": ".btn.primary:active",
+            "targetPseudo": null,
+            "combinators": [],
+            "compounds": [
+              {
+                "tag": null,
+                "id": null,
+                "requiredClasses": [
+                  "btn",
+                  "primary"
+                ],
+                "forbiddenClasses": [],
+                "attrChecks": [],
+                "pseudoRequirements": {
+                  "active": true
+                },
+                "structuralPseudos": [],
+                "relationalPseudos": [],
+                "hasComplexTerms": true
+              }
+            ],
+            "pseudoRequirements": {
+              "active": true
+            },
+            "ancestorPseudoRequirements": {},
+            "ancestorRequirements": [],
+            "siblingRequirements": [],
+            "hasComplexTerms": true,
+            "requiresStructural": false,
+            "requiresAncestors": false,
+            "requiresPrevSiblings": false,
+            "l2Only": false,
+            "l2Reasons": []
+          }
+        ],
+        "unsupported": []
+      },
+      "sampleContext": {
+        "self": {
+          "tag": "div",
+          "classes": [
+            "card",
+            "is-selected"
+          ],
+          "attrs": {
+            "data-rarity": "epic"
+          },
+          "pseudoStates": {
+            "hover": true,
+            "disabled": false
+          }
+        },
+        "ancestors": [
+          {
+            "tag": "div",
+            "classes": [
+              "deck",
+              "editing"
+            ],
+            "attrs": {},
+            "pseudoStates": {}
+          }
+        ],
+        "prevSiblings": [],
+        "structural": {
+          "index": 1,
+          "siblingCount": 3,
+          "hasChildren": false,
+          "hasText": false
+        }
+      },
+      "sampleResult": {
+        "matched": false,
+        "uncertain": false,
+        "targetPseudo": null,
+        "pseudoElements": [],
+        "reasons": [],
+        "branchResults": [
+          {
+            "selector": ".btn.primary:active",
+            "matched": false,
+            "uncertain": false,
+            "reasons": []
+          }
+        ]
+      }
+    }
+  ]
+}
