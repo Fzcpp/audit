@@ -167,3 +167,20 @@ test('关键跨文档统一口径锚点在各文档就位', () => {
     assert.ok(readme.includes(`docs/${name}`), `README 文档导航缺少 docs/${name}`);
   }
 });
+
+test('AGENTS.md 记录 audit-tencent 使用规范且不包含密码或私钥明文样式', () => {
+  const agents = readText('AGENTS.md');
+  assert.ok(agents.includes('## 5A. 腾讯云 Linux 执行机'), 'AGENTS.md 缺少 audit-tencent 使用规范小节');
+  for (const anchor of [
+    'audit-tencent',
+    '~/.ssh/audit_tencent_ed25519',
+    '~/audit-work/',
+    '/opt/audit-runner-tools',
+    'registry.npmmirror.com',
+  ]) {
+    assert.ok(agents.includes(anchor), `AGENTS.md 5A 缺少锚点 ${anchor}`);
+  }
+  assert.doesNotMatch(agents, /-----BEGIN [A-Z ]*PRIVATE KEY-----/);
+  assert.doesNotMatch(agents, /\b(?:password|passwd)\b\s*[:=]\s*\S+/i);
+  assert.doesNotMatch(agents, /sshpass/i);
+});

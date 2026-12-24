@@ -76,13 +76,13 @@ test('parseArgs 默认值与 --top/--games/--games-root/--out 参数解析', () 
   assert.deepEqual(def.games, ['clash-royale', 'boxhead', 'brick-breaker', 'sheep-sheep']);
   assert.deepEqual(def.topCutoffs, [10, 20, 50]);
   assert.equal(def.topListSize, 30);
-  assert.ok(def.out.replace(/\\/g, '/').endsWith('audit/reports/m0a'));
+  assert.equal(def.out, path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../reports/m0a'));
 
   const custom = parseArgs(['--games', 'a,b', '--games-root=/tmp/gr', '--out', '/tmp/out', '--top', '5,15']);
   assert.deepEqual(custom.games, ['a', 'b']);
   assert.equal(custom.gamesRoot, '/tmp/gr');
   assert.deepEqual(custom.topCutoffs, [5, 10, 15, 20, 50]);
-  assert.ok(custom.out.endsWith('out'));
+  assert.equal(custom.out, path.resolve('/tmp/out'));
 });
 
 test('统一门阈值边界：>=60% 支持组件 IR，<50% 建议收缩，50–60% 灰区', () => {

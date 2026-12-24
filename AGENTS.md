@@ -74,6 +74,43 @@
 - 正式计时 `windowValid=true` 必须同时满足并写入报告原始元数据：建锁前 `preSlotsBeforeLock=0`、`preChromeCount=0`、跑完 `postChromeCount=0`、`lockCreatedByWrapper=true`、`lockHeldThroughout=true`（或 `lockHeldThroughoutOuterRun=true`）、`lockReleased=true`（锁已释放且释放后文件不存在 `lockExistsAfterRelease=false`）、`scriptExitCode=0`、运行期 `foreignChromeMax=0`、context 无泄漏、`pageErrors` 符合门要求，以及锁内 pre/post 宿主探针漂移在协议门内（如 ±25% 探针门、loadAvg <60%，具体见 `06`）。**任何一项不满足则本次 A/B 作废重跑，禁止拿脏窗数字下切默认结论**（26.1fps 教训：`preChromeCount=16`）。
 - 临时 worktree 清理先摘 `node_modules` junction（`fs.unlinkSync(junctionPath)` 只摘链接不删目标），再 `git worktree remove --force`，最后 `git worktree prune`；永不删除任何备份目录（`06:12-14`）。
 
+## 5A. 腾讯云 Linux 执行机（audit-tencent）使用规范
+
+### 5A.1 连接方式与环境事实
+
+- **免密 SSH 别名**：本机 `~/.ssh/config` 已配置别名 `audit-tencent`（`HostName 192.144.189.93`、`User ubuntu`、`IdentityFile ~/.ssh/audit_tencent_ed25519`、`IdentitiesOnly yes`），直接执行 `ssh audit-tencent` 即可免密登录，不需要也不允许在命令中传递登录密码。
+- **系统与资源**：Ubuntu 24.04 LTS（24.04.4 LTS），4 vCPU、7.5GiB 内存（按 4 核 8G 预算控制负载）。
+- **Node 与 Playwright 位置**：Node 22.14.0 安装在 `/usr/local`（可执行文件 `/usr/local/bin/node`）；服务器上同时可能存在系统包自带的 Node，执行前先用 `/usr/local/bin/node -v` 或确认 PATH 核对版本。Playwright/Chromium 工具安装在 `/opt/audit-runner-tools`（运行浏览器脚本时按任务说明引用该目录下的依赖与浏览器，不要默认全局已装）。
+- **Playwright 与 Chromium 已验证路径**：远端 Playwright 安装目录为 `/opt/audit-runner-tools/node_modules/playwright`，Chromium 二进制路径通过环境变量 `PLAYWRIGHT_BROWSERS_PATH=/opt/audit-runner-tools/ms-playwright` 解析（Chromium 140 已实测可启动并渲染中文）；运行浏览器脚本时带上该环境变量并引用上述 `node_modules/playwright`。
+
+### 5A.2 凭据红线
+
+- **密码凭据禁止写入本文件或任何仓库文件**：服务器明文密码从未入库，今后也绝不入库；代码、文档、`.env`、测试夹具、提交信息、日志、截图与对话输出中都不得出现该密码。
+- **只可使用本机私钥 / SSH 别名**：登录与远程执行一律走 `ssh audit-tencent` 及对应专用私钥 `~/.ssh/audit_tencent_ed25519`；禁止用密码自动填充方式登录，禁止读取或复制私钥正文到仓库、远端目录或输出中。私钥缺失或免密失效时报 Chief 处理，不自行改回密码认证。
+
+### 5A.3 适用用途与授权边界
+
+- **Linux 全量 `npm test` 跨平台 / LF 校验**：验证测试与脚本在 Linux 路径分隔符、大小写敏感文件系统及 LF 换行下的表现。
+- **固定 Linux Chrome 像素与盒对拍**：使用 `/opt/audit-runner-tools` 中固定版本的 Playwright Chromium 做像素与盒对拍，减少 Windows 本机 Chrome 版本/字体环境波动；报告必须写明 OS、Chrome/Chromium 版本与运行环境，容差仍严格执行 §6（不得借换平台放宽 `inkMassMax`、盒容差等硬门）。
+- **Rust `layout-kernel` wasm 编译 / 重编一致性验证**：在 Linux 环境用 `wasm32-unknown-unknown` target 编译内核，对照重编产物与仓库提交 wasm 的一致性（哈希或导出行为）。
+- **与 Windows 对照的环境无关性判定**：同一 commit / 快照在 Linux 与 Windows 双端跑同一组门，区分代码逻辑缺陷与平台、换行、字体差异。
+- **授权边界**：§5.1 的分阶段浏览器权限同样适用于远端——任务单未明确授权浏览器门时，在 `audit-tencent` 上只跑纯 Node 测试与编译校验，不擅自启动 Playwright/Chromium。
+- **远端浏览器门与本机锁/槽隔离**：远端 `audit-tencent` 上的浏览器门在服务器本地独立执行，**不占本机主根 `.team/slots/` 槽位、不占用本机 Chrome 计时资源**；禁止在本机 `.team/` 下创建、改名或释放任何冒充远端运行的 `chrome.lock` 或槽文件（也不得在远端目录造无效的本机锁文件）；若同一任务需在本机同时跑 Chrome 对拍，本机部分仍严格按 §5.2–5.4 申请 slot / `chrome.lock`。
+
+### 5A.4 共享资源与操作纪律
+
+- **共享执行资源定位**：服务器属于全项目共享执行资源，不属任何单一 agent 独占，也不是生产部署机。
+- **工作目录隔离与清理**：所有代码检出、构建输出与临时文件一律放在 `~/audit-work/` 下按任务命名的专用子目录（如 `~/audit-work/<任务名>/`），不得散落在家目录根、`/tmp` 根或 `/opt/audit-runner-tools` 内；不在服务器上无限堆积旧检出与产物，任务结束后删除本任务不再需要的快照、构建产物与临时凭据，并确认无本任务遗留进程。`/opt/audit-runner-tools` 由 Chief 统一维护，普通任务只读使用，不随意升级、重装或清空。
+- **浏览器并发与进程收尾**：使用 Playwright / 浏览器时一次只开 **1 个 Chromium 实例**（4 核 8G 资源预算，不开多实例并行压测）；跑完在 `finally` 或退出清理逻辑中关闭 browser/context/page 以及临时静态服务器、HTTP 服务等子进程，结束后自查无残留 Chromium / 测试服务器进程。
+- **不改系统与其他服务**：日常以 `ubuntu` 普通用户身份操作，不用 root 身份持久改系统（不擅自 `sudo` 改全局配置、系统服务、apt 源或环境变量）；不停止、重启或改动服务器上其他服务与他人的进程/目录。确需系统级变更时先报 Chief 审批。
+- **Token 与私有仓代码获取**：不在服务器上保存 token 明文（含 `.env`、脚本、shell 历史与 git 配置），不在 git remote URL 里嵌 token。需要私有仓代码时，优先在本地用 `git archive` 导出指定 commit 的工作快照（保留仓库内 LF 换行，且不含 `.git` 凭据与远端配置），再用 `scp` 传到 `~/audit-work/<任务名>/` 解压；确需在线拉取时使用 deploy key 或临时认证（如临时 `http.extraheader` 环境变量注入，不落 `.git/config`），用完立即清理凭据文件与临时认证配置。服务器默认只跑验证、不执行 `git push`。
+
+### 5A.5 网络特性与软件安装（已实测）
+
+- `github.com` 主站网页 HTTPS **偶发超时**（网页访问与走主站的 HTTPS 克隆都可能卡住或超时），因此不要把服务器直接从 GitHub `git clone` 当作默认路径——优先按 §5A.4 从本地 `git archive` + `scp` 传快照。
+- **已实测可达**：`api.github.com`、`registry.npmjs.org` / `registry.npmmirror.com`，以及 `nodejs.org` / npmmirror 二进制源。
+- **npm 加速**：在服务器上安装 npm 依赖可使用 `npm ci --registry=https://registry.npmmirror.com`（或 `npm install --registry=https://registry.npmmirror.com`）加速；该镜像参数仅作为命令行临时参数使用，不为此在仓库内提交改写 registry 的配置文件。
+
 ## 6. 测试、性能与像素门纪律
 
 1. **每次交付必跑纯 Node 门**：在 `audit/` 下执行 `npm test`（等价 `node --test`）并确认 0 fail、0 非预期 skip。报告里写实际运行命令与 `pass`/`fail` 数，不要写「应该能过」。
