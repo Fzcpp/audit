@@ -30,12 +30,20 @@ function isFile(p) {
 }
 
 function findBaselineRoot() {
-  if (process.env.AUDIT_TYPORA_ROOT) {
-    const candidate = path.resolve(process.env.AUDIT_TYPORA_ROOT);
+  const candidates = [];
+  if (process.env.AUDIT_TYPORA_ROOT) candidates.push(path.resolve(process.env.AUDIT_TYPORA_ROOT));
+  candidates.push(path.resolve(AUDIT_DIR, '..', 'typora-wt-audit'));
+  candidates.push(path.resolve(AUDIT_DIR, '..', '..', 'typora-wt-audit'));
+  let dir = AUDIT_DIR;
+  for (let i = 0; i < 12; i += 1) {
+    candidates.push(path.join(dir, 'typora-wt-audit'));
+    const parent = path.dirname(dir);
+    if (parent === dir) break;
+    dir = parent;
+  }
+  for (const candidate of candidates) {
     if (isFile(path.join(candidate, 'layout-kernel', 'dist', 'layout_kernel.wasm'))) return candidate;
   }
-  const fallback = 'D:/Projects2027/lowpoly-game/typora-wt-audit';
-  if (isFile(path.join(fallback, 'layout-kernel', 'dist', 'layout_kernel.wasm'))) return fallback;
   return null;
 }
 

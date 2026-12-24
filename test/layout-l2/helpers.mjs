@@ -26,7 +26,6 @@ export function findTyporaRoot() {
   candidates.push(path.resolve(AUDIT_DIR, '..', 'typora-wt-audit'));
   candidates.push(path.resolve(AUDIT_DIR, '..', '..', 'typora-wt-audit'));
   candidates.push(path.resolve(mainRepoRoot(), 'typora-wt-audit'));
-  candidates.push('D:/Projects2027/lowpoly-game/typora-wt-audit');
   for (const dir of candidates) {
     const wasm = path.join(dir, 'layout-kernel', 'dist', 'layout_kernel.wasm');
     if (isFile(path.join(dir, 'package.json')) && isFile(wasm)) return { root: dir, wasmPath: wasm, wasmBytes: readFileSync(wasm) };

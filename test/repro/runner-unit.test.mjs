@@ -315,7 +315,7 @@ test('buildShimFixtureHtml：shim 安装与引导在原内联脚本之前按普�
 });
 
 test('buildShimEntrySource：水合宿主 body 子树、传入编译后的 rules、跳过 script/style/src 并注册布局 host', () => {
-  const typoraRoot = process.env.AUDIT_TYPORA_ROOT || 'D:/Projects2027/lowpoly-game/typora-wt-audit';
+  const typoraRoot = process.env.AUDIT_TYPORA_ROOT || path.resolve(auditRoot, '..', 'typora-wt-audit');
   const src = buildShimEntrySource(typoraRoot);
   assert.ok(src.includes('importHostNode'));
   assert.ok(src.includes('hostDoc.body.childNodes'), '从宿主真实 document.body 导入初始节点');
@@ -359,10 +359,10 @@ test('P1 round-2 回归：buildShimEntrySource 用无 scheme 绝对路径且 esb
   const candidates = [
     process.env.AUDIT_TYPORA_ROOT,
     path.resolve(auditRoot, '..', 'typora-wt-audit'),
-    'D:/Projects2027/lowpoly-game/typora-wt-audit',
+    path.resolve(auditRoot, '..', '..', 'typora-wt-audit'),
   ].filter(Boolean);
   const typoraRoot = candidates.find((dir) => fs.existsSync(path.join(dir, 'package.json')));
-  const rootForResolve = typoraRoot || path.join(auditRoot, '..', 'typora-wt-audit');
+  const rootForResolve = typoraRoot || path.resolve(auditRoot, '..', 'typora-wt-audit');
   let esbuild = null;
   try {
     esbuild = createRequire(path.join(rootForResolve, 'package.json'))('esbuild');
@@ -399,7 +399,7 @@ function typographyAbsPath(root, rel) {
 }
 
 test('P2 round-2 回归：shim 模式 overwriteGlobals + 夹具脚本经 shadow 参数作用域执行（getComputedStyle/ResizeObserver/Event 用 shim 版）', () => {
-  const typoraRoot = 'D:/Projects2027/lowpoly-game/typora-wt-audit';
+  const typoraRoot = process.env.AUDIT_TYPORA_ROOT || path.resolve(auditRoot, '..', 'typora-wt-audit');
   const entrySrc = buildShimEntrySource(typoraRoot);
   assert.ok(entrySrc.includes('overwriteGlobals: true'), 'installDomShim 传入 overwriteGlobals: true');
   assert.ok(entrySrc.includes('globalThis.__auditShimScope = {'), '暴露 __auditShimScope 供夹具脚本参数遮蔽');

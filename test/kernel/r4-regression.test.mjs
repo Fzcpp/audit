@@ -29,8 +29,19 @@ function isFile(p) {
 
 function findBaselineWasm() {
   const candidates = [];
-  if (process.env.AUDIT_TYPORA_ROOT) candidates.push(path.join(process.env.AUDIT_TYPORA_ROOT, 'layout-kernel', 'dist', 'layout_kernel.wasm'));
-  candidates.push('D:/Projects2027/lowpoly-game/typora-wt-audit/layout-kernel/dist/layout_kernel.wasm');
+  const pushRoot = (root) => {
+    if (root) candidates.push(path.join(root, 'layout-kernel', 'dist', 'layout_kernel.wasm'));
+  };
+  if (process.env.AUDIT_TYPORA_ROOT) pushRoot(path.resolve(process.env.AUDIT_TYPORA_ROOT));
+  pushRoot(path.resolve(AUDIT_DIR, '..', 'typora-wt-audit'));
+  pushRoot(path.resolve(AUDIT_DIR, '..', '..', 'typora-wt-audit'));
+  let dir = AUDIT_DIR;
+  for (let i = 0; i < 12; i += 1) {
+    pushRoot(path.join(dir, 'typora-wt-audit'));
+    const parent = path.dirname(dir);
+    if (parent === dir) break;
+    dir = parent;
+  }
   for (const c of candidates) if (isFile(c)) return c;
   return null;
 }
