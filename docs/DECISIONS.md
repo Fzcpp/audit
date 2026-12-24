@@ -1,6 +1,6 @@
-# DECISIONS · 架构决策记录（ADR-001 ～ ADR-012）
+# DECISIONS · 架构决策记录（ADR-001 ～ ADR-020）
 
-> 本文逐条记录 audit 立项阶段已拍板的 12 项架构决策、证据与理由、被否决的替代方案以及**可推翻条件**。状态除特别说明外均为「已批准（立项冻结）」。决策在 [`00-VISION-AND-BOUNDARIES.md`](00-VISION-AND-BOUNDARIES.md) 的硬边界内生效；关联机制规范在 [`01-ARCHITECTURE-OVERVIEW.md`](01-ARCHITECTURE-OVERVIEW.md) 与 `02`～`08` 专题文档（精确文件名见 [`../README.md`](../README.md) 导航表）。
+> 本文逐条记录 audit 已拍板的 20 项架构与工程决策、证据与理由、被否决的替代方案以及**可推翻条件**。其中 ADR-001～012 为立项阶段冻结决策（**保留原文不改写**；个别立项期标注【未证实待验】的状态——如 `Fzcpp/audit` 远端仓是否已建、M0a 扫描器是否已创建、M0b 运行时采样与批原型是否已实测——现已落地，最新事实以 ADR-013～ADR-020 及 [`09-CURRENT-STATUS-AND-ROADMAP.md`](09-CURRENT-STATUS-AND-ROADMAP.md) 为准），ADR-013～020 记录 M0a/M0b/批原型实测与多仓协作阶段的新增拍板。状态除特别说明外均为「已批准」。决策在 [`00-VISION-AND-BOUNDARIES.md`](00-VISION-AND-BOUNDARIES.md) 的硬边界内生效；关联机制规范在 [`01-ARCHITECTURE-OVERVIEW.md`](01-ARCHITECTURE-OVERVIEW.md) 与 `02`～`08` 专题文档，当前进展、工程手册与证据台账见 `09`～`11`（精确文件名见 [`../README.md`](../README.md) 导航表）。
 
 **通用规则**：
 
@@ -357,7 +357,227 @@
 
 ---
 
-## 附：ADR-001 ～ ADR-012 速查表
+## ADR-013：M0b 真机原版 Chrome DOM 运行时采样验证模板覆盖与 L1/L2 优先级
+
+- **状态**：已批准（M19 探针与报告已合入；作为 M0a 静态扫描的运行时交叉验证与后续 L1/L2 路由优先级输入）。
+- **决策**：
+  1. **保留并在里程碑中正式化「原版 Chrome 运行时 DOM 写入采样」这一独立证据层**：用注入式探针（`tools/m0b/lib/probe-inject.mjs`）在**不修改游戏源码**的原版游戏页面上包装 `innerHTML`、`createElement`、`textContent`、`classList`、`style.setProperty`、`setAttribute` 等写入入口，按真实用户交互脚本驱动页面，产出 `reports/m0b/` 报告。它回答「运行时实际写了什么、模板形态命中多少、哪些写入是同值重复写」，**不回答帧耗时多少**。
+  2. **模板命中统计强制双分母报告**：`innerHTML` 中的空串清空与纯文本写入不能解析为元素树，必须单列「不可解析写入」计数与占比；模板匹配率同时报告「占全部 `innerHTML` 写入」与「占可解析写入 / 可解析元素节点权重」两种口径，禁止只挑分母最大的或分母最小的数字宣传。
+  3. **`componentExtension` 作为组件 IR 的一等覆盖形态处理**：条件插值产生的同级元素 insertions 与列表展开（如 `detail-stat`）属于组件变体/列表槽（repeater/`variantId`）表达能力范围，不应误判为「模板未命中」；真正未命中（`unmatched`）单独计数。
+  4. **L1/L2 优化优先级同时看「写入次数占比」与「实际变化次数占比」**：同值短路（写前比较，值未变则跳过标脏与提交）作为 L1/L2 公共前置能力优先落地；探针的 `innerHTML` changed 只是「与上次写入字符串比较」的近似，后续正式收益核算必须用 DOM 子树实际变化与干净窗计时校准。
+- **理由与证据**（均来自已落盘 `reports/m0b/runtime-clash-royale.json`、`runtime-boxhead.json`、`M0B-RUNTIME-REPORT.md`【代码实证（报告实测）】）：
+  - **交互可行性已实证**：环境为 Chrome **159.0.8154.113**、390×844、DPR=1、硬件 GPU ANGLE AMD Radeon D3D11。`clash-royale` **18/18 步骤全 PASS**（真进卡组、滚动 0→420→1549→0、hover 骷髅兵 8 项详情、移出 8→7/加回 7→8、筛选法术 3/全部 22、预设、进战斗、稳态 10.035s timer 3:00→2:50 圣水 5→8、暂停恢复返回标题），`pageErrors=0`、`consoleErrors=0`；`boxhead` **15/15 步骤全 PASS**（帮助/设置/排行榜、大厅 18 地图、3D HUD、10.043s 内 `pointerTicks=64`、00:00→00:10、zombies 0→10 但 score 0→0 未击杀、暂停退出返回标题），`pageerror=0`，2 条 console error 均为本地静态服务 `favicon.ico` 404。证明注入探针不改变游戏主流程可玩性，且澄清了 boxhead 采样段「有 pointer 推进但 score 未变」的真实状态，避免后续把该段误当「击杀计分场景」。
+  - **组件模板覆盖在运行时同样成立**：clash 364 次 `innerHTML` 写入中 35 次为空串清空（9.62%），可解析 329 次（元素节点权重 1901）：`exactComponent` 114 次（31.32%）/228 节点（11.99%）、`componentExtension` 213 次（58.52%）/1649 节点（86.74%，其中 200 次条件插值 insertions、13 次 detail-stat 展开）、`tagExtension` 2 次（0.55%，`setCrowns` SVG）；**`componentMatched` 合计 327 次（89.84%）/1877 节点（98.74%）**，`anyTemplateMatched` 覆盖 **100% 节点权重**，`unmatched=0`。boxhead 134 次写入中 80 次为空串/纯文本（59.70% 不可解析为子元素树），可解析 54 次（节点权重 160）中 `componentMatched` **54/54（可解析口径 100%）**、占总写入 **40.30%**。这补足了 ADR-005「源码创建点主键」在运行时真实 DOM 形态上的证据，同时暴露了「条件插值多出同级元素」必须靠变体/列表槽精确建模（与 ADR-005 的 `variantId` 设计一致）。
+  - **同值短路红利实测巨大**：clash 全程 `innerHTML` 364/328（35 次空串清空）、`textContent` **3140/67**（unchanged 3073）、`classList` **6699/126**、`style.setProperty` **7309/650**（其中 `--p` **7230/571**）；稳态 10s 约 502 帧内 `--p` 写 5020 次仅 505 次变化、`textContent` 写 2008 次仅 13 次变化、`classList.toggle` 写 **4518 次 0 变化**。boxhead 全程 `innerHTML` 134/130（textOnly 70、emptyClear 10）、`textContent` 58/38、`setAttribute` 60/58。
+  - **L1/L2 路由分布因游戏而异**【估算/推断】：clash 总包装写入 18416 / 变化 2053 中 L1 10449（56.74%）/717（34.92%）、L2 7965（43.25%）/1334（64.98%）、L3 2（0.01%）；boxhead 738/646 中 L1 69（9.35%）/43（6.66%）、L2 655（88.75%）/589（91.18%）、L3 14（1.90%）。clash 更受益于 `--p`/样式变量同值短路 + L1 直写，boxhead 的 DOM 包装写入更集中在 L2——支持 `01`/`05` 按脏级分流而非一刀切。
+  - **与 M0a 静态结果互补而非矛盾**：M0a 静态扫描（`reports/m0a/`）47 个 `innerHTML` 赋值点 = 21 空串 + 25 静态还原 + 1 非字面量，45 个源码模板片段含 14 个循环子模板，最保守权重 Top-10 58.82% / Top-20 76.47% / Top-50 100%，静态判定 4 款均支持继续组件 IR；M0b 从运行时实际写入侧解释了「空串/纯文本不可解析」与「条件插值扩展」两块结构，二者口径不同但方向一致。
+- **被否替代方案**：
+  - **只做静态 AST 扫描、不做运行时采样**：静态无法区分循环插值在运行期多出多少同级节点、无法发现 `--p`/`classList.toggle` 的海量同值空转写，也无法验证探针与真实交互脚本在 Chrome 下的功能等价。
+  - **用 typora shim 代替原版 Chrome 跑 M0b 采样**：违反 ADR-011（shim 的 `classList`/`LAYOUT_CLASSES` 与 `innerHTML` 行为本身偏离 Chrome），测出的写入与脏级会被 shim 怪癖污染。
+  - **把 M0b 采样窗直接当 M0b 性能基线**：M19 探针本身有包装开销、也未满足 `chrome.lock` 严格排空计时协议；`c8b2f04` 干净窗四块切屏基线必须由专门的 M34 任务重测。
+- **可推翻条件**：
+  - 若后续 M23/M34 正式 harness 在 `windowValid=true` 干净窗重测时发现探针包装本身显著改变了写入时序或合并行为（例如同值短路在去掉探针后实际触发率偏差 >10 个百分点，或 `innerHTML` 计数因批处理合并大幅偏离），则修订同值短路收益估算，但不改变「以 Chrome 原版行为为 Oracle」（ADR-011）与「双分母报告」规则。
+  - 若 M1/M2 实测发现 `componentExtension` 中某类条件插入在 IR 变体展开后导致 `variantId` 组合爆炸、离线 IR 体积超包体预算或冷挂载超过 20ms，允许把该类高频条件插入降级为局部 keyed reconcile（M24 方向）而保留外层 `componentMatched`，但须在 `02`/`05` 明确记录降级模板范围。
+- **关联**：[`05-DOM-BRIDGE-AND-FALLBACK.md`](05-DOM-BRIDGE-AND-FALLBACK.md)；[`06-QUALITY-GATES-AND-MILESTONES.md`](06-QUALITY-GATES-AND-MILESTONES.md)；[`11-EVIDENCE-LEDGER.md`](11-EVIDENCE-LEDGER.md)；ADR-005、ADR-011；`reports/m0b/`、`reports/m0a/`。
+
+---
+
+## ADR-014：矢量实例批直绘 + 参数纹理取代 FBO 段缓存主路径（M21 验证 draw 低但像素尖刺留门）
+
+- **状态**：已批准方向（与 ADR-006/007/009 配套；本条记录 M21 原型实证结论与未过门项的硬性留门处理）。
+- **决策**：
+  1. 继续以 **ADR-006/007 的「参数化矢量实例批直绘 + 参数数据纹理 `texelFetch` + 固定槽实例缓冲按脏 `bufferSubData` + 数值 `clipSetId` 硬件 stencil」作为取代通用 FBO 段缓存的主路径**，不因 M21 的局部像素尖刺而退回 `runCache` FBO 段缓存或全屏预烘位图精灵。
+  2. M21 原型确立的工程结构作为 M1 渲染集成的基线骨架：固定实例槽 `VecInstance` stride **208B**（13 个声明 vec4 attribute + `a_pos`，location 0..13，预留未用 vec4 允许被驱动优化掉）+ **顺序索引/顺序发射顺序 IB** + **RGBA32F 参数纹理**（初始化一次 `texImage2D`，运行期默认不改纹理、靠实例 `paramRow` 索引）+ 按内容 intern 的数值 `clipSetId` 邻接分段。
+  3. **像素尖刺作为阻断 M1 渲染验收的未关闭门保留**：M1 渲染主路径只有同时满足 ① 对 Chrome golden 像素门（`paintMax=0.005`/`blobMax=16`/`inkMax=0.5`/`inkMassMax=0.15`、盒 ≤0.5px，DPR 1/2 双测）和 ② IR vs Old 同引擎两臂停稳 `delta>4=0` / `maxDelta≤2` 后才算过门。当前 M21 夹具的 `maxDelta=186`（DPR1）/ `166`（DPR2）与 `delta>4` 非零像素**明确判定为未达标**，禁止用「比例只有 0.0185%」「主体接近」放行。
+  4. 同槽更新 JS 计时必须区分「含 instrumentation 的原型均摊耗时」与「无插桩纯 L1 批处理计时」；正式 M1 ≤0.05ms 门按 `06` 冻结的标定批处理协议在无插桩路径上测量。
+- **理由与证据**（来自 `reports/m1/BATCH-PROTOTYPE-REPORT.md`、`reports/m1/batch-prototype.json`【代码实证（报告实测）】）：
+  - **draw 与上传侧结构性收益已被原型实证**：在 390×844、Chrome 159 headless、AMD Radeon D3D11、32 个内容实例槽（加 2 个 stencil 模板实例共 34×208B=7072B 缓冲）+ 32×8 RGBA32F 参数纹理 + 3 个 `clipSetId` 段（26/3/3）的夹具下：每帧 **GL draw calls = 6**（数据 `drawArraysInstanced` 3 次 + stencil 模板 draw 3 次，原型目标 ≤10 达成）；`useProgram` **1** 次，每帧 `bindFramebuffer` / uniform 调用 **0 / 0**；运行期参数纹理 `texSubImage2D` **0** 次；稳态无脏 `bufferSubData` **0 次 / 0B**；单帧「选中卡 1→2 + progress 0.62→0.78」更新只发 **7 次 `bufferSubData` / 112B**（7 个 16B 脏 vec4 合并区间），对比整缓冲 7072B 减少约 98.4% 上传字节。这直接验证了 ADR-006「不走 `buildRun` 整段重光栅」与 ADR-007「参数放实例/纹理而非 uniform」的方向。
+  - **像素尖刺是真实存在的小面积高对比偏差**：对拍结果 `maxDelta>4` 像素比例 DPR1 **0.0185%（61px）** / DPR2 **0.0066%（87px）**，但 **maxDelta 达 186（DPR1）/166（DPR2）**、blobs 21/5、最大连通块 **17px（DPR1）/35px（DPR2）**、`diffAny` 18.16%/17.90%。小面积 + 极高 `maxDelta` 是典型的局部边缘/参数细节错位特征（候选排查方向：渐变 stop 插值与圆角 AA 覆盖公式、选中态 halo/indicator 细节、stencil 模板光栅化边缘覆盖），不是全局色偏，适合定点修复，但**未修复前绝不能宣称像素等价**。
+  - **L1 耗时口径必须诚实**：同槽更新 K=200 均摊 JS 为 **0.1060ms（DPR1，write 0.0515 + submit 0.0545）** / **0.1150ms（DPR2，write 0.0530 + submit 0.0620）**，测试代码中包含 GL 包装计数与每次更新多次 `performance.now()` 采样；它证明「每次只提交 7 次 112B 小上传」的成本在亚毫秒量级，但**既非无插桩纯 L1 耗时，也高于 M1 单槽 ≤0.05ms 硬门**。
+- **被否替代方案**：
+  - **因为像素尖刺未消就回退 FBO `runCache` 段缓存**：ADR-006 已用 R-IMG-1/B5a/#279 正式 A/B 证明 FBO 段缓存命中率 95–97.9% 仍解决不了冷切 `Lp`/`buildRun` 重画峰值，退回属于逆证据方向。正确做法是定点修矢量/stencil 像素偏差。
+  - **把 M21 draw=6 直接写成「M1 draw 门已达标」**：M21 是 32 实例合成夹具，未包含真游戏 3D Three canvas、文字批 B、实时 backdrop 岛与图片纹理；M1 draw 门（对战 ≤40/≤120 等，见 `00`/`06`）必须在 `mountIR` 真组件与游戏场景上测真实 GL 计数。
+  - **把 0.1060ms 四舍五入或去插桩估算后写成「0.05ms 内达标」**：属于篡改口径。去插桩后的真实耗时必须实测，达标前统一写「未达标/待测」。
+- **可推翻条件**：
+  - 若后续专项排查证明 M21 尖刺根因是**硬件 MSAA stencil 圆角模板与解析矢量 AA 在几何上不可调和**（例如在 ADR-009 允许的调度优化穷尽后，DPR1/2 均无法达到 `delta>4=0` 或 Chrome 像素门，而切换片元 SDF 裁剪或局部形状绘制能过像素门且 draw 不超上限），可按 ADR-009 可推翻条件对新裁剪/边缘方案做单变量像素验证并记新 ADR；不因此恢复通用段缓存。
+  - 若 `texelFetch` 参数纹理在低端目标驱动实测导致片元瓶颈，按 ADR-007 可推翻条件调整 attribute/纹理分工。
+- **关联**：[`03-RENDERING-AND-BATCHING.md`](03-RENDERING-AND-BATCHING.md)；[`06-QUALITY-GATES-AND-MILESTONES.md`](06-QUALITY-GATES-AND-MILESTONES.md)；[`11-EVIDENCE-LEDGER.md`](11-EVIDENCE-LEDGER.md)；ADR-006、ADR-007、ADR-009；`reports/m1/`。
+
+---
+
+## ADR-015：全链路 LF 规范字节与 `.gitattributes`
+
+- **状态**：已批准（`audit-lab/.gitattributes` 已落地；`audit` 仓 `.gitattributes` 与测试规范化补强由 M39 评审推进，规则本身即刻生效）。
+- **决策**：
+  1. **仓库级强制 LF 检出**：`audit` 与 `audit-lab` 两个独立仓均通过 `.gitattributes` 声明 `* text=auto eol=lf`（二进制文件如 `*.png` 显式标 `binary`），保证 Windows（`core.autocrlf=true` 环境）、macOS 与 Linux 检出的文本文件 blob 与工作区换行一致。
+  2. **代码与测试侧双重规范化（不单独依赖 `.gitattributes`）**：所有读取报告 JSON/Markdown、采集 raw 快照、计算 sha256 或做跨平台字符串比较的工具与测试，在解析或哈希前统一执行 LF 规范化 `text.replace(/\r\n?/g, '\n')`。测试夹具字符串比较不得写死 `\r\n` 或依赖 `os.EOL`。
+  3. **跨机器/跨仓字节同步同样先规范化 LF 再比哈希**：从 Tower 基线 `tower-base-20261224` 镜像到内层 `Fzcpp/audit` / `Fzcpp/audit-lab` 工作树、或打包传输到 Linux 执行机时，以 LF 规范字节为准做逐文件一致性核对，避免「内容一字不差但 sha256 不同」的假漂移。
+- **理由与证据**：
+  - **Windows `core.autocrlf=true` 是已复现的真实干扰源**：在本机 Windows 检出环境下，未固定 `eol=lf` 的文本文件会被 Git 在 checkout 时写成 CRLF，导致同一份源码在 Windows 工作区读出 `\r\n`、在 Linux（腾讯云 Ubuntu）工作区读出 `\n`；任何直接比较原始字符串、按行号/行尾切片或对工作区文件算 sha256 的测试/工具都会跨平台翻车【代码实证（跨平台测试差异实证）】。
+  - **测试断言已出现平台相关差异并推进修复**：M0 扫描器路径/文本测试曾需要专门的跨平台断言修正（`audit` 提交 `60cd000 test(audit): make m0 parseArgs out path assertion cross-platform`【代码实证（git log）】）；`audit-lab/.gitattributes` 已配置 `* text=auto eol=lf` 与 `*.png binary`【代码实证（`audit-lab/.gitattributes` 实读）】；`audit` 侧 `.gitattributes` 与 LF 测试修复由并行 M39 负责（评审中，合并前本仓 `audit/.gitattributes` 可能尚未落盘，故代码内规范化不可省）。
+  - **看板 `data/report.json` 要求跨平台逐字节可复现**：`audit-lab/tools/refresh.mjs` 收集 `../audit/reports/**` 生成 `data/report.json`，若换行不统一，同一批 `audit` 报告在 Windows 刷出的 `report.json` 与在 Linux 刷出的字节不同，会造成看板仓无意义 diff 与 sha256 `?v=` 缓存键抖动。LF 规范化从源头消除该噪声。
+- **被否替代方案**：
+  - **要求所有开发者手动把本机 `git config core.autocrlf` 改成 `false`**：依赖每人机器配置不可审计，新 worktree / 远端执行机 / 贡献者随时会复发；必须靠仓库内 `.gitattributes` 固化。
+  - **只加 `.gitattributes` 不改测试/工具的字符串规范化**：已检出的存量工作树在 `.gitattributes` 变更后不会自动重写工作区换行（需重新 checkout/规范化），且外部传入的 JSON 字符串或 Playwright `innerHTML`/`textContent` 读回本身可能含 `\r\n`；读取端规范化仍然必要。
+  - **统一转成 CRLF 而不是 LF**：与 Linux 服务器、npm/Git 生态默认及现有 `audit-lab` 不一致，徒增跨平台冲突，否决。
+- **可推翻条件**：本规则属于跨平台可复现工程基础设施，agent 无权推翻。若未来引入特定必须保留 CRLF 的测试夹具（例如专门测试 CRLF 解析的用例），必须在 `.gitattributes` 中对**该具体夹具路径**显式声明 `eol=crlf` 或 `-text`（二进制原样保存），不得放宽全局 `* text=auto eol=lf`。
+- **关联**：[`10-ENGINEERING-HANDBOOK.md`](10-ENGINEERING-HANDBOOK.md)；ADR-016、ADR-018；[`../AGENTS.md`](../AGENTS.md) §2A、§5A。
+
+---
+
+## ADR-016：独立私有双仓（audit 与 audit-lab）双 `.git` 轨且不挂根仓 gitlink
+
+- **状态**：已批准（细化 ADR-001/ADR-003，把看板仓 `audit-lab` 纳入同一拓扑）。
+- **决策**：
+  1. **两个独立私有仓、各自独立 git 历史**：
+     - 引擎仓 **`Fzcpp/audit`**（private，`main`，PolyForm Noncommercial 1.0.0）：仓根即 `package.json`/`README.md`/`AGENTS.md`/`docs/`/`src/`/`tools/`/`reports/`。
+     - 看板仓 **`Fzcpp/audit-lab`**（private，`main`）：类比 `switch-lab` 的独立实验看板仓，仓根即 `index.html`/`app.css`/`app.js`/`tools/`/`data/`/`test/`。两者均**保持 private**，不开 Pages 公开展示（本地 HTTP 预览），不发布公共 npm。
+  2. **双 `.git` 轨并存**：
+     - **轨道 A（外层 Tower 本地集成）**：根仓本地分支 `tower-base-20261224` 同时把 `audit/**` 与 `audit-lab/**` 跟踪为**普通目录文件**（git tree `040000`，内部 blob mode `100644`/`100755`）。Tower worker 只在各自 worktree `.tower/worktrees/wt-N` 的对应子目录下按 scope 提交并走 Tower 评审合并。
+     - **轨道 B（内层私有仓工作树）**：主检出 `D:\Projects2027\lowpoly-game\audit` 与 `D:\Projects2027\lowpoly-game\audit-lab` 各自维护**内层独立 `.git`**，`origin` 分别指向 `Fzcpp/audit` 与 `Fzcpp/audit-lab`。worker 禁止在主检出的内层 `.git` 里 commit/push；只有 Chief 在 Tower 合并后执行镜像同步与推送。
+  3. **绝不挂根仓 gitlink、不改 `.gitmodules`、不碰根仓 `origin/main`**：严禁在外层根仓执行 `git add audit` / `git add audit-lab`（不带内部文件路径）或 `git add -A` 把含内层 `.git` 的目录加成 `160000` gitlink；合并前核查 `git ls-tree <branch> audit audit-lab` 必须为 `040000 tree`，且 `git ls-files --stage audit audit-lab` 无 `160000`。
+  4. **远端查询与推送安全纪律**：查私有仓最新 commit、PR 或分支状态一律用带 `Authorization: Bearer $GITHUB_TOKEN` 与 `User-Agent` 的 GitHub REST API；**绝不裸跑无认证的 `git ls-remote` / `git fetch` / `git clone`** 查私有仓（Windows 下会弹 Git Credential Manager 登录窗阻塞会话）。推送由 Chief 用临时 `http.extraheader` 注入凭据并设 `GIT_TERMINAL_PROMPT=0 GCM_INTERACTIVE=never`，token 不进 remote URL、不进 `.git/config` 持久项。
+- **理由与证据**：
+  - **两仓职责与变更节奏不同**：`audit` 是引擎 + 实验工具 + 报告源（PolyForm Noncommercial 许可，运行与离线编译代码重）；`audit-lab` 是面向人阅读的静态报告看板（零依赖 vanilla HTML/CSS/JS），它的构建输入是 `audit/reports/**`（`tools/refresh.mjs` 读 `../audit/reports/**` 产出 `data/report.json`）。分开成两个私有仓可以让看板独立检出、独立跑 `npm test`（当前 28/28 绿）与刷新数据，也避免看板静态代码混进引擎包体或 IR 包扫描。
+  - **双轨可核验已落地**：外层 Tower 分支 `tower-base-20261224` 的提交历史含 `Merge branch 'feat/audit-lab-dashboard-ui-and-smoke'`（`16c443c`），`git ls-tree HEAD` 实测 `audit` 与 `audit-lab` 均为 `040000 tree`【代码实证（本任务实跑核对）】；根仓 `.gitmodules` 实读只含 `games/*` 与 `typora`，**不含** `audit` 或 `audit-lab`【代码实证】；主检出 `D:\Projects2027\lowpoly-game\audit\.git` 与 `audit-lab` 内层 `.git` 均真实存在【代码实证】。
+  - **远端私有仓已真实建仓并接收推送**：`Fzcpp/audit`（private，`main`，PolyForm Noncommercial 1.0.0）远端最新提交已推进至 `5d0d67d`；`Fzcpp/audit-lab`（private，`main`）远端最新提交为 `81ea63d`（M30 看板 UI 已合并并推送）。这正式关闭了 ADR-001 中「`Fzcpp/audit` 是否已由 Chief 创建」的立项期【未证实待验】项。根仓 `origin/main` 未因这些工作发生任何变动。
+  - **裸 `git ls-remote` 触发登录弹窗是已知 Windows 陷阱**：未带认证的 git 子进程访问私有 GitHub 仓会返回 401 并唤起 Git Credential Manager GUI，非交互 agent 会话会被无限挂起；带 Bearer token 的 `api.github.com` REST 请求是纯 HTTP、无 GUI 副作用，且响应明确。
+- **被否替代方案**：
+  - **把 `audit` 和 `audit-lab` 合进同一个私有仓（如 `audit/board/`）**：引擎许可与看板工具链耦合，且 `audit` 仓根 `npm test` 的目录发现与纯 Node 约束会变复杂；分仓后各自 `npm test` 边界干净（`audit` 靠 `node --test` 自动发现，`audit-lab` 同理）。
+  - **像 `games/*` 或 `switch-lab` 一样作为第 11/12 个 submodule 挂到根仓 `main`**：直接违反 H8/ADR-003（改 `.gitmodules`、产生 `160000` gitlink、触发根仓 Pages CI），用户已明确否决。
+  - **worker 直接在主检出内层 `.git` 上提交并 push**：绕过 Tower worktree scope 隔离与独立评审，且内层仓根是 `audit/` 子树而 Tower 路径带 `audit/` 前缀，多人并发直推必然冲突。
+- **可推翻条件**：与 ADR-001/003 一致——托管位置与是否挂根仓 gitlink 只能由用户在明确发布节点拍板推翻。双仓镜像若出现 ≥2 次「`tower-base-20261224` 子树与私有仓 `main` 文件 sha256 不一致」的同步漂移，允许 Chief 引入强制的逐文件 sha256 导出校验脚本作为唯一同步入口（不改双仓独立历史拓扑）。
+- **关联**：[`10-ENGINEERING-HANDBOOK.md`](10-ENGINEERING-HANDBOOK.md)；[`../README.md`](../README.md) §6；[`00-VISION-AND-BOUNDARIES.md`](00-VISION-AND-BOUNDARIES.md) H7/H8；ADR-001、ADR-003、ADR-017、ADR-018。
+
+---
+
+## ADR-017：audit-lab 采用 switch-lab 式「收集器 + 零依赖静态 SPA 看板」形态
+
+- **状态**：已批准（数据收集/构建链路与 M30 UI 已合并推送；多报告类型接入 M38 进行中）。
+- **决策**：
+  1. **形态对标 `games/switch-lab`（机制判定实验室）**：`audit-lab` 采用「**离线收集器 `tools/refresh.mjs` → 受版本管理的 `data/report.json` → 零依赖构建 `tools/build.mjs` 产出 `site/` → 纯前端 hash 路由 SPA 读取 JSON 渲染**」架构，不引入 React/Vue/Vite 等前端框架、不引入外部字体、不建后端服务。
+  2. **技术栈与构建规则固定**：纯 HTML/CSS/原生 ESM JS（`index.html` / `app.css` / `app.js`）+ Node `tools/`；`refresh.mjs` 只读收集 `../audit/reports/**` 中的报告与原始 JSON（必要时附用例/报告源码摘要）写入 `data/report.json`，写入前统一 LF 规范化；`build.mjs` 把静态资源与 `data/` 拷入 `site/` 并把 HTML 中本地资源的 `?v=` 重写为该文件内容 **sha256 前 10 位**（防浏览器缓存旧 JS/CSS/JSON）。
+  3. **已刷新的 `data/` 随仓提交**：与 switch-lab 一样，刷新后的 `data/report.json`（及收集的 `data/raw/`）要提交进 `Fzcpp/audit-lab`，保证任何人 clone 后直接 `npm run build` 就能出完整 `site/`，不必先有本机 `../audit` 全量产物。
+  4. **UI 与嵌入契约**：全中文深色街机风；hash 深链（当前已实现 `#/overview`、`#/m0a/<game>`、`#/template/<game>/<encodedId>`、`#/raw`）；375px 窄屏无横向溢出；iframe 嵌入时退出按钮 `#exit-btn` 发送 `postMessage({ type: 'lowpoly:exit' })`（不直接改 `window.top.location`）；`fetch` 失败显示明确错误态与重试按钮。
+  5. **数据展示诚实分层**：看板首屏与卡片必须标明数据所属阶段与证据类型（静态扫描估算 / 运行时 DOM 采样 / 原型实测 / 干净窗正式基线），**不得把 M0a 静态覆盖率或 M0b DOM 采样展示成「M1/M2 性能已达标」**。M0b/M1 等多报告接入 UI 在 M38 合入前，不得宣称看板已上线完整多报告视图。
+- **理由与证据**：
+  - **switch-lab 模式已在生产流程验证**：`switch-lab`（机制判定实验室）在总站以「`npm run refresh` 收集结论/截图/用例 → 提交 `data/` → `npm run build` 出 `site/`」稳定运行，证明「静态生成 + 预收集数据进 git」非常适合证据展示类看板，免去托管后端与在线跑测试的风险。
+  - **M30 UI 已通过独立评审与远端浏览器实测**：M30 的 `index.html`/`app.css`/`app.js` 已合并并推送至 `Fzcpp/audit-lab`（`81ea63d`）。reviewer 在腾讯云 Linux Chromium 上实测 **22/22 项检查全过**（含 hash 深链、Top 表筛选与详情抽屉、`#exit-btn` postMessage、375px 无横向溢出、加载失败错误态与重试），6 张桌面/移动截图人工看图确认排版无重叠；`npm test` 当前 **28/28 绿**【代码实证（评审报告与 `audit-lab` 测试）】。
+  - **零依赖构建保证可复现与私有性**：`audit-lab/package.json` 无 `dependencies`/`devDependencies`，scripts 仅 `refresh`/`build`/`test`【代码实证（`audit-lab/package.json` 实读）】。`?v=` 用内容 sha256 前 10 位而非手填版本号，避免改了 `app.js` 忘 bump `?v=` 导致线上/预览读到旧缓存（总站 `hub` 需要手动 bump `?v=` 的教训）。
+- **被否替代方案**：
+  - **引入 Vite/React 单页应用框架**：增加 `npm install` 供应链与构建复杂度，与 `audit`/`audit-lab` 零依赖、纯 Node 快速验证的风格冲突，静态 JSON 渲染用原生 DOM 已足够。
+  - **搭在线后端实时跑 `audit` 扫描/测试返回结果**：会把只读看板变成能触发浏览器与写文件的有状态服务，既有安全与锁冲突风险，也破坏报告「以落盘留档证据为准」的可追溯性。
+  - **不提交 `data/`、让构建时实时读 `../audit/reports`**：独立 clone `Fzcpp/audit-lab` 时旁边未必有 `../audit/reports`，会导致构建缺数据失败；预收集进 `data/` 与 switch-lab 一致最稳。
+  - **用 `file://` 直接双击打开作为正式预览方式**：浏览器 `fetch` 本地文件受 CORS 限制必然失败；正式预览必须走本地静态 HTTP 服务器伺服 `site/`。
+- **可推翻条件**：若未来报告体量增长到 `data/report.json` 超过数 MB 导致首屏 fetch 与渲染卡顿（以实测 375px 移动端首屏可交互时间或文件大小超 5MB 为信号），允许把 `data/` 拆成「概览 summary JSON + 按需 fetch 的单游戏/单报告 detail JSON」（仍保持零依赖 SPA 与预收集提交 `data/` 原则），无需推翻收集器 + 静态 SPA 形态。接入总站线上 Pages 仍需用户明确点名发布节点（H8）。
+- **关联**：[`10-ENGINEERING-HANDBOOK.md`](10-ENGINEERING-HANDBOOK.md)；[`09-CURRENT-STATUS-AND-ROADMAP.md`](09-CURRENT-STATUS-AND-ROADMAP.md)；[`../README.md`](../README.md) §5；ADR-016。
+
+---
+
+## ADR-018：引入腾讯云 `audit-tencent` 执行跨平台与独立浏览器验证（密钥别名、密码不入库）
+
+- **状态**：已批准（机器已就绪并已在纯 Node 测试、M30 UI 浏览器验收与评审交叉测试中实测可用）。
+- **决策**：
+  1. **固定一台腾讯云 Ubuntu 执行机作为跨平台与独立浏览器验证环境**：SSH 别名 **`audit-tencent`**（IP `192.144.189.93`，用户 `ubuntu`，私钥 `~/.ssh/audit_tencent_ed25519`，配置于本机 `~/.ssh/config`）。用途包括：Linux 下全量 `npm test`（验证 LF/路径/大小写敏感）、固定版本 Chromium 下的像素/盒/DOM 对拍、评审独立交叉验证、以及授权范围内的内核/基线一致性检查。
+  2. **凭据铁律：只认密钥与别名，密码永不入库、永不进命令行**：服务器登录与远程执行一律 `ssh audit-tencent`（`IdentitiesOnly yes` 使用专用私钥）；**严禁**把服务器密码写进任何仓库文件、`.env`、文档、测试夹具、脚本、shell 历史、提交信息、日志或截图；禁止 `sshpass` 等密码自动填充。私钥正文不读取、不复制到仓库或远端目录。`sudo -n` 虽免密可用，系统级变更仍须先报 Chief 审批（紧急修复并发 dpkg 损坏等已授权运维场景除外，且操作须串行留痕）。
+  3. **使用固定工具链路径**：Node 用 `/usr/local/bin/node`（v22.14.0，npm 10.9.2）；浏览器脚本引用 `/opt/audit-runner-tools/node_modules`（Playwright 1.55.0）并显式设置 `PLAYWRIGHT_BROWSERS_PATH=/opt/audit-runner-tools/ms-playwright`（Chromium 140，中文渲染已实测正常）。不擅自升级或重装 `/opt/audit-runner-tools`。
+  4. **远端与本地资源/锁纪律隔离**：
+     - 远端工作目录一律放 `~/audit-work/<任务名>/`，跑完清理快照、产物与临时凭据并确认无残留进程。
+     - 远端浏览器门**不占本机 `.team/slots/`、不需要也不允许伪造本机 `chrome.lock` 或 slot 文件**；但远端机器自身**一次只开 1 个 Chromium 实例**（4 vCPU / 7.5GiB 内存预算），跑完在 `finally` 关闭 browser/context/page 与临时 HTTP 服务。
+     - 远端浏览器任务同样要求任务单明确授权浏览器门；纯文档或未授权任务连远端 Chromium 也不启动。
+  5. **代码传输、私有仓认证与运维红线**：
+     - 优先在本地 `git archive` 导出指定 commit 快照 + `scp` 传到 `~/audit-work/<任务>/` 解压（避开远端访问 `github.com` 主站 HTML 偶发超时的问题，且不携带 `.git` 凭据）；确需远端拉取私有仓时用临时 `http.extraheader` 或 deploy key，用完即清理，不在远端存 token 明文，远端默认只验证不 `git push`。
+     - npm 包安装使用 `--registry=https://registry.npmmirror.com`（已实测可达），不改仓库 registry 配置。
+     - **apt/dpkg 严格串行**：任何时刻只允许一个 apt/dpkg 进程运行，前一个未退出绝不启动下一个；若发生中断损坏，先执行 `sudo dpkg --configure -a` 串行修复。
+- **理由与证据**：
+  - **硬件、系统与工具链已就绪并实测**：远端为 Ubuntu **24.04.4 LTS**、**4 vCPU / 7.5GiB 内存 / 165GB 磁盘**、Node **v22.14.0**（`/usr/local/bin/node`）+ npm **10.9.2**、Playwright **1.55.0**（`/opt/audit-runner-tools/node_modules`）、Chromium **140**（`PLAYWRIGHT_BROWSERS_PATH=/opt/audit-runner-tools/ms-playwright`，中文渲染实测正常）【代码实证（远端环境实测记录）】。
+  - **跨平台价值已兑现**：
+    - Linux 纯 Node `npm test` 已多次实测全绿：在无外部 `games`/`typora` 兄弟目录的独立 clone 下，依赖外部目录的集成测试按设计 skip **5 项**，实测结果分别为 **60 pass / 0 fail / 5 skip** 及合并 M20 后 **98 pass / 0 fail / 5 skip**（pass 数对应当时测试集规模，随新测试合入增长，引用时须带时点）【代码实证（远端实测记录）】。
+    - M30 `audit-lab` 看板 UI 在远端固定 Chromium 上由 reviewer 跑出 **22/22 检查全过** 并完成 6 张截图人工确认，且已被多个评审任务用作交叉测试环境【代码实证（评审记录）】。
+  - **本机 Windows 环境存在字体/Chrome 版本/锁资源竞争三重噪声**：本机同时可能有其他 agent 持 slot 或 `chrome.lock`，而确定性像素/盒对拍与 Linux 干净环境对照在远端固定 Chromium 140 上更稳定、不占用本机浏览器槽位；同时它提供了真实 Linux 路径分隔符与 LF 环境，能提前暴露 CRLF 与大小写 bug（ADR-015）。
+  - **apt/dpkg 并发事故与网络实测均为真实教训**：远端曾因并发 dpkg 导致状态写入中断、需 `sudo dpkg --configure -a` 修复；`github.com` 主站网页 HTTPS 偶发超时，而 `api.github.com`、`registry.npmjs.org`/`registry.npmmirror.com` 可达——因此把「git archive + scp」和 npmmirror 写进操作规范，而不是让各 worker 在远端反复踩坑。
+- **被否替代方案**：
+  - **所有验证都在本机 Windows 上跑**：本机 Chrome 版本与系统字体更新不可控、`.team/slots` 并发竞争影响验证吞吐，且完全测不到 Linux 大小写敏感与 LF 差异。
+  - **在远端保存密码或 token 方便 `git pull` 与登录**：违反凭证最小暴露原则，一旦快照目录或日志外泄即泄露长期凭据；私钥别名 + `git archive` 临时快照更安全且已够用。
+  - **在远端多开 Chromium 并行压测省时间**：4 核 8G 下多 Chromium 实例互相抢 CPU/内存会造成渲染超时与像素/帧抖动假失败，明确禁止。
+- **可推翻条件**：
+  - 若执行机退役、IP 变更或团队整体迁移执行环境，可由 Chief 更新本机 `~/.ssh/config` 的 `audit-tencent` Host 解析并在 `10-ENGINEERING-HANDBOOK.md` 与本文档同步记录新连接事实；**「密钥别名认证、密码不入库、不占/不伪造本机 `.team` 锁、工作目录隔离与清理」四条安全纪律不可推翻**。
+  - 若后续需要把远端也用于正式 `windowValid` 性能计时基线（而不仅是功能/像素/跨平台对照），须另立 ADR 规定远端「干净窗」协议（CPU 频率策略、后台进程排空、宿主机负载上限与同窗 A/B 配对），在确立前远端性能数字只作辅助参考，不替代本机 `chrome.lock` 正式基线门。
+- **关联**：[`10-ENGINEERING-HANDBOOK.md`](10-ENGINEERING-HANDBOOK.md)；[`06-QUALITY-GATES-AND-MILESTONES.md`](06-QUALITY-GATES-AND-MILESTONES.md)；[`../AGENTS.md`](../AGENTS.md) `## 5A. 腾讯云 Linux 执行机`；ADR-015。
+
+---
+
+## ADR-019：AIR1 区段严格冻结 `02` §8.4 + 扩展区段 `0x0014`/`0x0015`/`0x0020`–`0x0022` 统一 loader 与编译器
+
+- **状态**：已批准（契约统一冻结；loader 由 M27 新 worker 接续开发中、离线编译器由 M37 开发中，两侧尚未合并，本条是两边实现必须共同遵守的接口契约）。
+- **决策**：
+  1. **冻结区段严格遵循 [`02-IR-SPEC-AND-SLOTS.md`](02-IR-SPEC-AND-SLOTS.md) §8.4**，编号、stride 与视图语义不得擅自更改：
+     - `SEC_ENV_BIND = 0x0001`（stride **32**，8×u32，详见 `02` §8.5）
+     - `SEC_STRINGS = 0x0002`（stride **0**，UTF-16 字符串池：12B 池头 + `(N+1)×u32` offsets + `unitCount×u16` units；统一用 `src/ir/container.mjs` 的 `buildStringsSection` 构建、`decodeStringPool` 解码，读取用 `viewU8`，不要拿 `viewU16` 解释偏移头）
+     - `SEC_TEMPLATES = 0x0003`（stride **32**，8×u32）
+     - `SEC_NODES = 0x0004`（stride **32**，8×u32）
+     - `SEC_SLOTS = 0x0005`（stride **32**，8×u32）
+     - `SEC_DRAW_PLAN = 0x0006`（stride **16**，4×u32）
+     - `SEC_STATE_PATCH_DIR = 0x0007`（stride **16**，4×u32）
+     - `SEC_STATE_PATCH_OPS = 0x0008`（stride **16**：16B entry 布局为 `@0 u32 slotByteOffsetInPool`、`@4 u32 valueType`（`PATCH_VALUE_TYPES` **1..6**）、`@8 8B 内联值`，`@12` 保留填 0）
+     - `SEC_STYLE_POOL_F32 = 0x000F`（stride **4**，`viewF32`）
+     - `SEC_STYLE_POOL_U32 = 0x0010`（stride **4**，`viewU32`）
+  2. **补齐两种窄整型默认样式池**（作为 §8.4 `0x000F`/`0x0010` 之外的默认池扩展编号，避免占用 `0x0011`–`0x0013` 已分配给的 LK2 区段）：
+     - `SEC_STYLE_POOL_U16 = 0x0014`（stride **2**，用 `viewU16` 读取）
+     - `SEC_STYLE_POOL_U8 = 0x0015`（stride **1**，用 `viewU8` 读取）
+  3. **定义三个 loader 扩展元数据区段**，让 loader 与离线编译器共用同一套显式索引映射，不靠隐式顺序猜测：
+     - **`SEC_TEMPLATE_EXT = 0x0020`**（stride **48** = 12×u32，与 `SEC_TEMPLATES` **1:1 同序**）：
+       字段序 `[templateKeyU32, templateId, statePatchStart, statePatchCount, f32ByteOffset, f32ByteLength, u32ByteOffset, u32ByteLength, u16ByteOffset, u16ByteLength, u8ByteOffset, u8ByteLength]`。
+       其中 4 组 `ByteOffset`/`ByteLength`（f32/u32/u16/u8 共 **8 个字段**）都是**相对于各自 `SEC_STYLE_POOL_*` 区段数据起点（section `byteOffset` 起算）的字节偏移与字节长度**，不是元素下标、也不是相对文件头或相对池头的偏移。`templateId` 字段的具体语义以 loader `load-template.mjs`（M27 交付）中的源码注释与校验逻辑为准；M27 合入前文档不另行发明第二种解释。
+     - **`SEC_SLOT_META_EXT = 0x0021`**（stride **20** = 5×u32，与 `SEC_SLOTS` **1:1 同序**）：
+       字段序 `[nameStrIdx, targetTypeEnum, extFlags, minBits, maxBits]`，其中 `targetTypeEnum` 枚举为 **1=f32、2=u32、4=u16、5=u8**（3 不用，刻意与池字节宽度/类型编码对齐约定）；`extFlags` **bit0 = `HAS_MIN`、bit1 = `HAS_MAX`**；`minBits`/`maxBits` 按目标类型的 32 位原始位模式存（f32 存 IEEE754 bits，未置对应 `HAS_*` 标志时填 0 忽略）。
+     - **`SEC_STATE_META_EXT = 0x0022`**（stride **8** = 2×u32，与 `SEC_STATE_PATCH_DIR` **1:1 同序**）：
+       字段序 `[stateId, reserved]`，`reserved` 固定写 **0**。
+  4. **loader 解析规则：对未知宽容、对已识别严格**：
+     - loader 遇到**不认识的扩展 `sectionType`**（包括未来新增的高编号扩展区段）**宽容忽略**（跳过该目录项即可，不报错、不拒载整包），保证前向兼容。
+     - 对**本 loader 识别的区段**（上述冻结区段 + 本 ADR 声明支持的扩展区段），必须**严格执行边界与 stride 校验**：`elementStride` 必须等于上表规定值；`byteOffset`/`byteLength` 不得超出容器总字节数、不得与 header/目录重叠（按 `container.mjs` 容器校验规则）；各记录区间、字符串池索引（`nameStrIdx`）、`statePatchStart + statePatchCount` 不得越界；`0x0020` 中相对四个 `SEC_STYLE_POOL_*` 的 `ByteOffset + ByteLength` 必须落在对应池 `byteLength` 内，且偏移/长度满足该池元素宽度的自然对齐；1:1 同序区段存在时记录数必须与被扩展区段的 `elementCount` 一致。任何一项不满足立即抛错拒绝加载，不静默 clamp。
+  5. **版本与哈希绑定**：新增/变更区段布局属于 AIR1 schema 变更，必须同步更新 schema 常量导出与 `schemaHash`（见 `02` §8.4），编译器（M37）产出的每个文件头/绑定元数据携带对应 `schemaHash`，loader（M27）校验不匹配即拒载，防止「旧编译器 + 新 loader」错位解释 `SEC_SLOTS` 或 `SEC_TEMPLATE_EXT`。
+- **理由与证据**：
+  - **冻结编号空间已经拥挤，必须显式避开冲突**：`02` §8.4 已把 `0x0001`–`0x0013` 分配完毕，其中 **`0x0011`–`0x0013` 已经分配给 `SEC_LK2_TEMPLATES`（stride 1）、`SEC_LK2_FRAME_DIR`（stride 16）、`SEC_LK2_VARINT5_SLOTS`（stride 16）**，`0x0009`–`0x000E` 也各有归属（`0x0009` 预留 `SEC_STATE_PATCH_VALUES`，`0x000A`/`0x000B` 变量反向索引，`0x000C` prop map，`0x000D`/`0x000E` 媒体变体）【代码实证（`02` §8.4 表实读核对）】。因此新增 u16/u8 样式默认池**不能**占用 `0x0011`/`0x0012`，放在 `0x0014`/`0x0015` 与扩展元数据 `0x0020`–`0x0022` 才能与 `02` 冻结表无冲突共存。
+  - **纯 JS 容器与字符串池已实现并有测试支撑**：M14 `src/ir/container.mjs` 已实现 28B 容器头 + 20B 目录项 + 4 字节对齐 + `buildStringsSection`/`decodeStringPool`（池头 12B，`elementStride = 0`），字符串池末尾 `byteLength` 允许是 2 的倍数而非 4 的倍数（下一个 section 由 `buildContainer` 向上 `align4` 对齐）【代码实证（`src/ir/container.mjs` 与 `02` §8.4 字符串池说明）】——这要求 loader 对 `SEC_STRINGS` 用 `viewU8` 校验和读取，不能一刀切要求所有区段 `byteLength % 4 === 0`。
+  - **M27 与 M37 由不同 worker 并行开发，没有统一 ADR 必生接口错位**：编译器与 loader 若各自约定偏移基准（例如一个写池内字节偏移、另一个当元素索引读）或 `targetTypeEnum` 编号，纯 Node 单测各自 mock 都能过、一联调全错。把编号、stride、字段序、相对基准、枚举值与「未知忽略/已知严校」规则写死在 ADR 里，两边可直接各自写对拍 fixture，M27/M37 合并后即可无缝互测。
+- **被否替代方案**：
+  - **不给扩展元数据分配区段，全塞进 `SEC_TEMPLATES`/`SEC_SLOTS` 的保留 `param0..2`**：`param0..2` 在 `02` §8.4 已按 `slotKind` 分别占用（fontKeyId、statePatchId 等），挤占保留字段会覆盖已有语义且无法表达 8 个样式池偏移/长度，否决。
+  - **用 `0x0011`/`0x0012` 当 U16/U8 池编号**：与 §8.4 已冻结的 LK2 模板区冲突，一票否决。
+  - **loader 对所有区段（包括不认识的）做严格 stride/语义校验**：会让旧 loader 无法读取带新可选扩展的新包，失去二进制容器「未知 section 可跳过」的演进能力；但对已识别区段放松校验又会把越界坏数据带进 typed array 视图引发更难查的内存错读，因此采用「未知宽容、已知严格」。
+  - **把字符串池改成 UTF-8 依赖 `TextDecoder`**：违背微信小游戏 `TextEncoder`/`TextDecoder` 可用性约束与 M14 已合入的 UTF-16 码元池零转码设计（`container.mjs` 保留 surrogate pair 原样码元），维持 UTF-16 池。
+- **可推翻条件**：
+  - **字段语义微调窗口（仅限 M27 首次合入前）**：`SEC_TEMPLATE_EXT` 中 `templateId` 的具体编码（如是否等于 `templateKeyU32` 哈希或独立自增序号）若在 M27 loader 实现中需要精确化，以 `load-template.mjs` 源码注释写明的定义为准并回填本 ADR 对应一句话说明；区段编号（`0x0014`/`0x0015`/`0x0020`/`0x0021`/`0x0022`）、stride（2/1/48/20/8）、12 字段顺序、相对各自池字节起点的偏移基准在编译器 M37 开工后视为冻结，任何一方变更都必须同时改另一侧并升 `schemaHash`。
+  - **未知区段处理策略不可放宽为「未知报错」**：除非遇到涉及安全/内存布局破坏的恶意版本标识，loader 必须保持对未知扩展 `sectionType` 的跳过能力。
+- **关联**：[`02-IR-SPEC-AND-SLOTS.md`](02-IR-SPEC-AND-SLOTS.md) §8.4–§8.5；[`01-ARCHITECTURE-OVERVIEW.md`](01-ARCHITECTURE-OVERVIEW.md)；[`07-WEIXIN-PLATFORM-CONSTRAINTS.md`](07-WEIXIN-PLATFORM-CONSTRAINTS.md)；ADR-010；`src/ir/container.mjs`、`src/ir/bytes.mjs`。
+
+---
+
+## ADR-020：Tower subagent 模型继承与 503 恢复纪律（不传死 model 名、断流保留 worktree 半成品由新 worker 接续）
+
+- **状态**：已批准（Tower 多代理编排协作纪律，适用于 Chief 调度 audit 各 worker 与 reviewer）。
+- **决策**：
+  1. **spawn subagent 默认继承当前会话/主代理的模型，不显式传死 `model` 参数**：Chief 通过 Tower/Agent 机制拉起 worker 或 reviewer 时，不硬编码一个具体的模型名字符串（例如某个旧的带专属配额/通道绑定的模型 ID）。硬编码旧模型名会把新 subagent 绑定到该模型名下的旧配额池或不可用通道，导致该模型配额耗尽或限流时新 agent 一启动就失败；省略 `model` 让其继承当前可用模型，可跟随当前会话的可用配额与路由。
+  2. **503 / 上游流式断流 / 配额类错误的恢复流程固定为「保留现场 → 新建 worker 接续」，绝不丢弃 worktree 重来**：
+     - worker 因 503、连接重置、上下文流式中断或模型服务异常退出时，**其 Tower worktree（`.tower/worktrees/wt-N`）与分支上的已修改文件、已 commit 的提交都保留原样**，不执行 `git reset --hard`、不 `git clean -fd`、不删 worktree。
+     - Tower/Chief 先只读检查该 worktree 现场：`git status --short`、`git diff`、`git log --oneline -5` 与未跟踪的 scope 内新文件，区分「已 commit 成果」「未 commit 但完整/半成品的修改」「临时产物」。
+     - 必要时先由原分支收尾 commit（或在 worktree 内把可保留的 scope 内修改做一个明确的 WIP/接续提交）保住成果，再派**新 worker**（同样继承可用模型、不传死 model 名）在**同一分支或基于该分支现场的新 worktree**上接续，任务单里明确写清：前序已完成哪些 task、半成品文件当前处于什么状态、剩余 task 是什么、禁止覆盖重做已完成且验证通过的部分。
+  3. **接续任务单与 mission task 对齐**：接续 prompt 必须给出原 mission 的 scope 白名单、统一数据口径（防止接续 agent 拿到不同版本的数字）、以及原 worktree 的实际文件清单；原 mission 若需换 owner，由 Tower 更新 mission owner/status，worker 不自行篡改 `.tower/comms/`。若原 worktree 分支名与新 worktree 冲突，由 Tower/Chief 用 `git worktree` 规则处理（例如让新 worker 直接在原 worktree 目录工作，或新建分支指向原分支 HEAD 并先拷贝/提交未落盘修改），不得出现两个 worktree 同时 checkout 同一分支互相踩踏。
+  4. **防止「重试风暴」与重复副作用**：遇到 503 恢复时不在同一秒并发拉起多个新 worker 抢同一 scope；接续 worker 开工第一件事是 `pwd` + `git rev-parse --show-toplevel` + `git status --short` 确认现场，然后先读半成品代码再动手，不把前人写了一半的文件当垃圾删了重写。
+- **理由与证据**：
+  - **硬编码 model 名会绑定旧配额桶**：多模型/多通道环境下，特定 `model` 名称对应特定的计费与限流桶；主会话模型已切换或扩容后，旧 model 名可能仍处于 503/配额耗尽状态。实测编排中出现「传死旧 model 名的 subagent 连续 503/启动失败，而不传 model 继承当前模型的 subagent 正常跑通」的现象，因此把「默认不传死 model 名」定为编排纪律【代码实证（Tower 编排运行记录）】。
+  - **断流丢弃 worktree 会丢失昂贵的已验证成果**：本批 audit 开发中多个任务（如 M27 AIR1 loader 的新 worker 接续、M29 离线夹具接续）正是「前序 worker 因流式中断/503 停下，但 worktree 里已有部分实现或提交」的场景。audit 单个模块常涉及数千行规范对照与几十项测试，删掉半成品重跑既浪费 token 又容易写出与已有测试/接口不一致的新版本；保留 worktree 让接续者站在已有 diff 上收尾，成功完成了 M27 等任务的接续推进【代码实证（Tower 分支与接续任务记录）】。
+  - **直接 `git reset --hard` 清现场会破坏 Tower scope 证据链**：Tower worktree 可能同时存有前序 agent 已 commit 未合并的分支提交与未 commit 的半成品，硬重置会静默丢掉未提交工作且无法从 reflog 以外恢复。
+- **被否替代方案**：
+  - **在 spawn 参数里写死一个「看起来最强」的 model 字符串**：短期看似指定了能力，长期把 subagent 绑死在特定配额/路由上，503 时全军覆没，否决。
+  - **503 后删掉 worktree 重新 `git worktree add` 从 base 重来**：丢失未提交半成品与前序上下文，重跑者重复犯前人已经修掉的编译/测试错误，否决。
+  - **让已断流死亡的旧进程无限原地重试或人工直接改 `.tower/comms/state.json`**：原地进程已断流无法恢复；手改 `.tower/comms/` 违反协议红线（所有状态修改必须走 `tower.*` API），均禁止。
+- **可推翻条件**：本 ADR 是模型路由与容错运维纪律。若未来 Tower/宿主 spawn API 原生实现了「模型不可用自动故障转移 + 断流自动原地 resume 同一会话且保证不重复执行已完成工具调用」，可将「不传死 model 名」升级为「仅在显式需要异构模型评审（如指定不同模型做交叉 reviewer）时才传 `model`」；但**「断流保留 worktree 半成品、经 `git status`/`git diff` 盘点后接续、绝不 `reset --hard` 清现场」的工作树保护纪律始终有效**。
+- **关联**：[`10-ENGINEERING-HANDBOOK.md`](10-ENGINEERING-HANDBOOK.md)；[`../AGENTS.md`](../AGENTS.md) §8 Tower 协作与汇报协议。
+
+---
+
+## 附：ADR-001 ～ ADR-020 速查表
 
 | ADR | 决策一句话 | 核心依据锚点 | 最关键可推翻信号 |
 |---|---|---|---|
@@ -373,3 +593,11 @@
 | ADR-010 | L2 直写 LK2 `kernel_step`（90 键 typed、真实 TextBundle、5B LEB128 槽）+ 有界隔离 `tree_key` 池 + 每次新 alloc | `v2.rs:480-489`（LEB128）、`:2081-2102`（同 ID 不同内容报错）、`lib.rs:43`（`from_raw_parts`）、`v2.rs:194`（无淘汰） | 现行 ABI 实测瓶颈在拷贝/全量输出解码且有上游 PR 落地时升基线 ABI |
 | ADR-011 | DOM 行为 Oracle = 原版 Chrome 同源码双跑，不是 typora shim | `tree.js:4460`（getter 返 `textContent`）、`:4307-4328`（无 `deleteProperty` vs `main.ts:575-576`） | Oracle 不可由 agent 推翻；仅 P0/P1/P2 API 归类可按游戏无调用证据调整 |
 | ADR-012 | 禁 prewarm / Live Self-Warm / manifest 复活；弃用死接线 Rust warm `TemplateCache` 支柱；离线 IR 数据装载不算 prewarm | LSW 揭幕 +54.65ms、恒 26,160px 差；`boot.js:405`（0 调用）与 `:1456`（恒 null）；`v2_template.rs:6`（live 只查不写）；`wasm-kernel.js:5398` | 须同时满足逐像素一致 + 只暖极小首帧集 + 干净窗揭幕总墙钟净减少三硬门并经用户批准才允许实验提案 |
+| ADR-013 | M0b 原版 Chrome DOM 采样验证运行时模板覆盖与 L1/L2 优先级；双分母报告 + 同值短路优先 | clash 18/18、boxhead 15/15 PASS；componentMatched 98.74% 节点；`--p` 7230/571；M34 干净窗计时另测 | 正式 harness 证探针显著改变写入行为时校准收益；variantId 组合爆炸时局部降级 keyed reconcile |
+| ADR-014 | 矢量实例批直绘 + 参数纹理取代 FBO 段缓存主路径；M21 draw=6 已证低 draw，像素尖刺与 L1 计时留门 | M21 draw 6、单帧 7 次 bufferSubData/112B；但 maxDelta 186/166 未过像素门、0.106ms 含插桩非 ≤0.05ms 达标 | 证明 MSAA stencil 与解析 AA 不可调和且 SDF/局部方案双 DPR 像素门全过时按 ADR-009 评审；绝不回退段缓存 |
+| ADR-015 | 全链路 LF 规范字节：`.gitattributes`（`* text=auto eol=lf`）+ 读取/哈希前 `replace(/\r\n?/g,'\n')` 双保险 | Windows `core.autocrlf=true` 检出 CRLF 致跨平台字符串/sha256 漂移；`audit-lab/.gitattributes` 已落地 | agent 不可推翻；特殊 CRLF 夹具仅限具体路径显式声明 |
+| ADR-016 | `Fzcpp/audit` 与 `Fzcpp/audit-lab` 独立私有双仓 + 外层普通文件/内层 `.git` 双轨，绝不挂根仓 gitlink | `git ls-tree` 两目录均 `040000 tree`；远端 `5d0d67d`/`81ea63d` 已推送；裸 `git ls-remote` 触发登录弹窗 | 托管拓扑仅用户可改；同步漂移 ≥2 次改强制 sha256 校验导出脚本 |
+| ADR-017 | `audit-lab` 采用 switch-lab 式收集器（`refresh`）+ 零依赖 hash SPA 看板 + sha256 `?v=` 静态构建（`build`） | `data/report.json` 随仓提交；M30 远端 Chromium 22/22 过、`npm test` 28/28 绿；本地 HTTP 预览禁 `file://` | 报告 JSON 过大（如 >5MB）可拆概览/详情按需 fetch，形态不变 |
+| ADR-018 | 腾讯云 `audit-tencent` 承载跨平台与固定 Chromium 验证：密钥别名、密码永不入库、工作目录隔离清理 | Ubuntu 24.04.4 / Node 22.14.0 / Playwright 1.55.0 / Chromium 140 实测；npm test 0 fail；apt/dpkg 串行红线 | 换机可更新别名解析记录；密码不入库/不伪造本机锁/工作区清理纪律不可推翻 |
+| ADR-019 | AIR1 区段严格冻结 `02` §8.4 + 扩展 `0x0014`/`0x0015`/`0x0020`–`0x0022`；loader 未知忽略、已知严校 stride 与越界 | `0x0011`–`0x0013` 已属 LK2 区段；扩展 stride 48/20/8、池相对字节偏移、`schemaHash` 绑定统一 M27/M37 | `templateId` 语义以 M27 `load-template.mjs` 源码注释为准回填；编号与 stride 冻结后变更须双侧同步升 schemaHash |
+| ADR-020 | Tower subagent 默认继承模型不传死 model 名；503/断流保留 worktree 半成品盘点后新 worker 接续 | 传死 model 绑旧配额桶致 503；M27/M29 接续实证保留半成品可复用 | 宿主原生自动故障转移后可放宽 model 选择；禁 `reset --hard` 清现场纪律永有效 |

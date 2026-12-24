@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { readFileSync, existsSync } from 'node:fs';
+import { readFileSync, existsSync, statSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -18,7 +18,29 @@ const EXPECTED_DOC_FILENAMES = [
   '06-QUALITY-GATES-AND-MILESTONES.md',
   '07-WEIXIN-PLATFORM-CONSTRAINTS.md',
   '08-BASELINE-DIVERGENCES.md',
+  '09-CURRENT-STATUS-AND-ROADMAP.md',
+  '10-ENGINEERING-HANDBOOK.md',
+  '11-EVIDENCE-LEDGER.md',
   'DECISIONS.md',
+];
+
+const BASE_REQUIRED_DOCS = [
+  '00-VISION-AND-BOUNDARIES.md',
+  '01-ARCHITECTURE-OVERVIEW.md',
+  '02-IR-SPEC-AND-SLOTS.md',
+  '03-RENDERING-AND-BATCHING.md',
+  '04-LAYOUT-AND-TEXT-PIPELINE.md',
+  '05-DOM-BRIDGE-AND-FALLBACK.md',
+  '06-QUALITY-GATES-AND-MILESTONES.md',
+  '07-WEIXIN-PLATFORM-CONSTRAINTS.md',
+  '08-BASELINE-DIVERGENCES.md',
+  'DECISIONS.md',
+];
+
+const OPTIONAL_PARALLEL_DOCS = [
+  '09-CURRENT-STATUS-AND-ROADMAP.md',
+  '10-ENGINEERING-HANDBOOK.md',
+  '11-EVIDENCE-LEDGER.md',
 ];
 
 const OWN_DOC_FILES = [
@@ -118,6 +140,17 @@ test('M10 自有文件齐备，文档间交叉链接只使用统一文件名白�
   for (const rel of OWN_DOC_FILES) {
     assert.ok(existsSync(join(auditRoot, rel)), `缺少文件 ${rel}`);
   }
+  for (const name of BASE_REQUIRED_DOCS) {
+    const rel = `docs/${name}`;
+    assert.ok(existsSync(join(auditRoot, rel)), `缺少基础文档 ${rel}`);
+    assert.ok(statSync(join(auditRoot, rel)).size > 0, `基础文档为空 ${rel}`);
+  }
+  for (const name of OPTIONAL_PARALLEL_DOCS) {
+    const rel = `docs/${name}`;
+    if (existsSync(join(auditRoot, rel))) {
+      assert.ok(statSync(join(auditRoot, rel)).size > 0, `并行文档存在但为空 ${rel}`);
+    }
+  }
 
   const allowedDocRefs = new Set(EXPECTED_DOC_FILENAMES);
   const docNameRe = /\b\d{2}-[A-Z0-9-]+\.md\b|\bDECISIONS\.md\b/g;
@@ -155,7 +188,7 @@ test('关键跨文档统一口径锚点在各文档就位', () => {
   assert.ok(readme.includes('git rev-parse --path-format=absolute --git-common-dir'), 'README 须写明 Tower worktree 下 git-common-dir 回退定位');
   assert.ok(readme.includes('npm run m0:template-scan'));
 
-  for (const n of Array.from({ length: 12 }, (_, i) => String(i + 1).padStart(3, '0'))) {
+  for (const n of Array.from({ length: 20 }, (_, i) => String(i + 1).padStart(3, '0'))) {
     assert.ok(decisions.includes(`ADR-${n}`), `DECISIONS.md 缺少 ADR-${n}`);
   }
 
