@@ -1,7 +1,7 @@
 {
   "schemaVersion": "dom-p0-results/1",
   "mission": "M116",
-  "generatedAt": "2026-12-25T01:25:35.490Z",
+  "generatedAt": "2026-12-25T23:30:08.022Z",
   "oracle": "Tencent Cloud native Chromium 140 real DOM (armMode=\"chrome-native\"); never typora shim",
   "coverageBoundary": {
     "formalTimingWindow": false,
@@ -61,30 +61,30 @@
     "arms": {
       "pure-js-bridge-core": {
         "armMode": "pure-js-bridge-core",
-        "pass": 134,
-        "fail": 12,
-        "passRate": 0.9178,
-        "passPercent": 91.78,
+        "pass": 146,
+        "fail": 0,
+        "passRate": 1,
+        "passPercent": 100,
         "byCategory": {
           "dataset": {
             "total": 16,
-            "pass": 15,
-            "fail": 1
+            "pass": 16,
+            "fail": 0
           },
           "classlist": {
             "total": 18,
-            "pass": 14,
-            "fail": 4
+            "pass": 18,
+            "fail": 0
           },
           "attributes": {
             "total": 18,
-            "pass": 14,
-            "fail": 4
+            "pass": 18,
+            "fail": 0
           },
           "innerhtml": {
             "total": 30,
-            "pass": 28,
-            "fail": 2
+            "pass": 30,
+            "fail": 0
           },
           "coalesce": {
             "total": 8,
@@ -103,23 +103,23 @@
           },
           "geometry": {
             "total": 8,
-            "pass": 7,
-            "fail": 1
+            "pass": 8,
+            "fail": 0
           }
         },
-        "mismatchCount": 12
+        "mismatchCount": 0
       },
       "bridge-over-dom-adapter": {
         "armMode": "bridge-over-dom-adapter",
-        "pass": 134,
-        "fail": 12,
-        "passRate": 0.9178,
-        "passPercent": 91.78,
+        "pass": 139,
+        "fail": 7,
+        "passRate": 0.9521,
+        "passPercent": 95.21,
         "byCategory": {
           "dataset": {
             "total": 16,
-            "pass": 15,
-            "fail": 1
+            "pass": 16,
+            "fail": 0
           },
           "classlist": {
             "total": 18,
@@ -128,8 +128,8 @@
           },
           "attributes": {
             "total": 18,
-            "pass": 15,
-            "fail": 3
+            "pass": 18,
+            "fail": 0
           },
           "innerhtml": {
             "total": 30,
@@ -153,15 +153,15 @@
           },
           "geometry": {
             "total": 8,
-            "pass": 7,
-            "fail": 1
+            "pass": 8,
+            "fail": 0
           }
         },
-        "mismatchCount": 12
+        "mismatchCount": 7
       }
     },
-    "bridgeCoreP0PassRate": 91.78,
-    "bridgeOverDomP0PassRate": 91.78
+    "bridgeCoreP0PassRate": 100,
+    "bridgeOverDomP0PassRate": 95.21
   },
   "selfCheck": {
     "chromeNativeDeterministic": true,
@@ -270,642 +270,10 @@
     "devicePixelRatio": 1,
     "localNodeVersion": "v24.15.0",
     "localPlatform": "win32",
-    "remoteRunDurationMsApprox": 1643
+    "remoteRunDurationMsApprox": 1609
   },
   "mismatchList": [
     {
-      "caseId": "ds-014",
-      "category": "dataset",
-      "title": "dataset 连写同值与改值对 data-* 属性与 MO 的影响",
-      "armMode": "pure-js-bridge-core",
-      "compareMo": true,
-      "diffs": [
-        {
-          "path": "$.moBatchCount",
-          "expected": 4,
-          "actual": 3
-        },
-        {
-          "path": "$.moBatches.length",
-          "expected": 4,
-          "actual": 3
-        },
-        {
-          "path": "$.moBatches[3]",
-          "expected": [
-            {
-              "addedCount": 0,
-              "attributeName": "data-counter",
-              "oldValue": "1",
-              "removedCount": 0,
-              "targetPath": "$root/div0",
-              "type": "attributes"
-            }
-          ]
-        },
-        {
-          "path": "$.moRecordCount",
-          "expected": 4,
-          "actual": 3
-        },
-        {
-          "path": "$.steps[5].moBatchCountSoFar",
-          "expected": 3,
-          "actual": 2
-        },
-        {
-          "path": "$.steps[7].moBatchCountSoFar",
-          "expected": 4,
-          "actual": 3
-        }
-      ],
-      "expectedSummary": {
-        "caseId": "ds-014",
-        "eventCount": 0,
-        "stepCount": 10,
-        "moBatchCount": 4,
-        "moRecordCount": 4,
-        "checkpointCount": 0,
-        "errorCount": 0,
-        "eventTypes": [],
-        "finalOuterHtml": "<div><div data-counter=\"2\"></div></div>",
-        "finalTextContent": "",
-        "finalChecked": null
-      },
-      "actualSummary": {
-        "caseId": "ds-014",
-        "eventCount": 0,
-        "stepCount": 10,
-        "moBatchCount": 3,
-        "moRecordCount": 3,
-        "checkpointCount": 0,
-        "errorCount": 0,
-        "eventTypes": [],
-        "finalOuterHtml": "<div><div data-counter=\"2\"></div></div>",
-        "finalTextContent": "",
-        "finalChecked": null
-      },
-      "reproPlan": [
-        {
-          "op": "createElement",
-          "tag": "div",
-          "as": "host",
-          "recordCheckpoint": false
-        },
-        {
-          "op": "appendChild",
-          "targetRef": "$root",
-          "childRef": "host",
-          "recordCheckpoint": false
-        },
-        {
-          "checkpoint": false,
-          "op": "datasetSet",
-          "targetRef": "host",
-          "key": "counter",
-          "value": 1
-        },
-        {
-          "checkpoint": false,
-          "op": "microtaskCheckpoint"
-        },
-        {
-          "checkpoint": false,
-          "op": "datasetSet",
-          "targetRef": "host",
-          "key": "counter",
-          "value": 1
-        },
-        {
-          "checkpoint": false,
-          "op": "microtaskCheckpoint"
-        },
-        {
-          "checkpoint": false,
-          "op": "datasetSet",
-          "targetRef": "host",
-          "key": "counter",
-          "value": 2
-        },
-        {
-          "checkpoint": false,
-          "op": "microtaskCheckpoint"
-        },
-        {
-          "checkpoint": false,
-          "op": "getAttribute",
-          "targetRef": "host",
-          "name": "data-counter"
-        },
-        {
-          "op": "snapshot",
-          "targetRef": "host",
-          "recordCheckpoint": false
-        }
-      ],
-      "chromeTraceExcerpt": {
-        "events": [],
-        "finalDom": {
-          "attributes": {},
-          "childCount": 0,
-          "classTokens": [],
-          "dataset": {},
-          "innerHTML": "<div data-counter=\"2\"></div>",
-          "outerHTML": "<div><div data-counter=\"2\"></div></div>",
-          "textContent": ""
-        },
-        "moBatches": [
-          [
-            {
-              "addedCount": 1,
-              "removedCount": 0,
-              "targetPath": "$root",
-              "type": "childList"
-            }
-          ],
-          [
-            {
-              "addedCount": 0,
-              "attributeName": "data-counter",
-              "removedCount": 0,
-              "targetPath": "$root/div0",
-              "type": "attributes"
-            }
-          ],
-          [
-            {
-              "addedCount": 0,
-              "attributeName": "data-counter",
-              "oldValue": "1",
-              "removedCount": 0,
-              "targetPath": "$root/div0",
-              "type": "attributes"
-            }
-          ],
-          [
-            {
-              "addedCount": 0,
-              "attributeName": "data-counter",
-              "oldValue": "1",
-              "removedCount": 0,
-              "targetPath": "$root/div0",
-              "type": "attributes"
-            }
-          ]
-        ]
-      },
-      "bridgeTraceExcerpt": {
-        "events": [],
-        "finalDom": {
-          "attributes": {},
-          "childCount": 0,
-          "classTokens": [],
-          "dataset": {},
-          "innerHTML": "<div data-counter=\"2\"></div>",
-          "outerHTML": "<div><div data-counter=\"2\"></div></div>",
-          "textContent": ""
-        },
-        "moBatches": [
-          [
-            {
-              "addedCount": 1,
-              "removedCount": 0,
-              "targetPath": "$root",
-              "type": "childList"
-            }
-          ],
-          [
-            {
-              "addedCount": 0,
-              "attributeName": "data-counter",
-              "removedCount": 0,
-              "targetPath": "$root/div0",
-              "type": "attributes"
-            }
-          ],
-          [
-            {
-              "addedCount": 0,
-              "attributeName": "data-counter",
-              "oldValue": "1",
-              "removedCount": 0,
-              "targetPath": "$root/div0",
-              "type": "attributes"
-            }
-          ]
-        ]
-      }
-    },
-    {
-      "caseId": "ds-014",
-      "category": "dataset",
-      "title": "dataset 连写同值与改值对 data-* 属性与 MO 的影响",
-      "armMode": "bridge-over-dom-adapter",
-      "compareMo": true,
-      "diffs": [
-        {
-          "path": "$.moBatchCount",
-          "expected": 4,
-          "actual": 3
-        },
-        {
-          "path": "$.moBatches.length",
-          "expected": 4,
-          "actual": 3
-        },
-        {
-          "path": "$.moBatches[3]",
-          "expected": [
-            {
-              "addedCount": 0,
-              "attributeName": "data-counter",
-              "oldValue": "1",
-              "removedCount": 0,
-              "targetPath": "$root/div0",
-              "type": "attributes"
-            }
-          ]
-        },
-        {
-          "path": "$.moRecordCount",
-          "expected": 4,
-          "actual": 3
-        },
-        {
-          "path": "$.steps[5].moBatchCountSoFar",
-          "expected": 3,
-          "actual": 2
-        },
-        {
-          "path": "$.steps[7].moBatchCountSoFar",
-          "expected": 4,
-          "actual": 3
-        }
-      ],
-      "expectedSummary": {
-        "caseId": "ds-014",
-        "eventCount": 0,
-        "stepCount": 10,
-        "moBatchCount": 4,
-        "moRecordCount": 4,
-        "checkpointCount": 0,
-        "errorCount": 0,
-        "eventTypes": [],
-        "finalOuterHtml": "<div><div data-counter=\"2\"></div></div>",
-        "finalTextContent": "",
-        "finalChecked": null
-      },
-      "actualSummary": {
-        "caseId": "ds-014",
-        "eventCount": 0,
-        "stepCount": 10,
-        "moBatchCount": 3,
-        "moRecordCount": 3,
-        "checkpointCount": 0,
-        "errorCount": 0,
-        "eventTypes": [],
-        "finalOuterHtml": "<div><div data-counter=\"2\"></div></div>",
-        "finalTextContent": "",
-        "finalChecked": null
-      },
-      "reproPlan": [
-        {
-          "op": "createElement",
-          "tag": "div",
-          "as": "host",
-          "recordCheckpoint": false
-        },
-        {
-          "op": "appendChild",
-          "targetRef": "$root",
-          "childRef": "host",
-          "recordCheckpoint": false
-        },
-        {
-          "checkpoint": false,
-          "op": "datasetSet",
-          "targetRef": "host",
-          "key": "counter",
-          "value": 1
-        },
-        {
-          "checkpoint": false,
-          "op": "microtaskCheckpoint"
-        },
-        {
-          "checkpoint": false,
-          "op": "datasetSet",
-          "targetRef": "host",
-          "key": "counter",
-          "value": 1
-        },
-        {
-          "checkpoint": false,
-          "op": "microtaskCheckpoint"
-        },
-        {
-          "checkpoint": false,
-          "op": "datasetSet",
-          "targetRef": "host",
-          "key": "counter",
-          "value": 2
-        },
-        {
-          "checkpoint": false,
-          "op": "microtaskCheckpoint"
-        },
-        {
-          "checkpoint": false,
-          "op": "getAttribute",
-          "targetRef": "host",
-          "name": "data-counter"
-        },
-        {
-          "op": "snapshot",
-          "targetRef": "host",
-          "recordCheckpoint": false
-        }
-      ],
-      "chromeTraceExcerpt": {
-        "events": [],
-        "finalDom": {
-          "attributes": {},
-          "childCount": 0,
-          "classTokens": [],
-          "dataset": {},
-          "innerHTML": "<div data-counter=\"2\"></div>",
-          "outerHTML": "<div><div data-counter=\"2\"></div></div>",
-          "textContent": ""
-        },
-        "moBatches": [
-          [
-            {
-              "addedCount": 1,
-              "removedCount": 0,
-              "targetPath": "$root",
-              "type": "childList"
-            }
-          ],
-          [
-            {
-              "addedCount": 0,
-              "attributeName": "data-counter",
-              "removedCount": 0,
-              "targetPath": "$root/div0",
-              "type": "attributes"
-            }
-          ],
-          [
-            {
-              "addedCount": 0,
-              "attributeName": "data-counter",
-              "oldValue": "1",
-              "removedCount": 0,
-              "targetPath": "$root/div0",
-              "type": "attributes"
-            }
-          ],
-          [
-            {
-              "addedCount": 0,
-              "attributeName": "data-counter",
-              "oldValue": "1",
-              "removedCount": 0,
-              "targetPath": "$root/div0",
-              "type": "attributes"
-            }
-          ]
-        ]
-      },
-      "bridgeTraceExcerpt": {
-        "events": [],
-        "finalDom": {
-          "attributes": {},
-          "childCount": 0,
-          "classTokens": [],
-          "dataset": {},
-          "innerHTML": "<div data-counter=\"2\"></div>",
-          "outerHTML": "<div><div data-counter=\"2\"></div></div>",
-          "textContent": ""
-        },
-        "moBatches": [
-          [
-            {
-              "addedCount": 1,
-              "removedCount": 0,
-              "targetPath": "$root",
-              "type": "childList"
-            }
-          ],
-          [
-            {
-              "addedCount": 0,
-              "attributeName": "data-counter",
-              "removedCount": 0,
-              "targetPath": "$root/div0",
-              "type": "attributes"
-            }
-          ],
-          [
-            {
-              "addedCount": 0,
-              "attributeName": "data-counter",
-              "oldValue": "1",
-              "removedCount": 0,
-              "targetPath": "$root/div0",
-              "type": "attributes"
-            }
-          ]
-        ]
-      }
-    },
-    {
-      "caseId": "cl-004",
-      "category": "classlist",
-      "title": "setAttribute class 含多空格与重复 token：token 集合去重但属性原文保留在 Chrome",
-      "armMode": "pure-js-bridge-core",
-      "compareMo": true,
-      "diffs": [
-        {
-          "path": "$.finalDom.innerHTML",
-          "expected": "<div class=\"b a b\"></div>",
-          "actual": "<div class=\"b a\"></div>"
-        },
-        {
-          "path": "$.finalDom.outerHTML",
-          "expected": "<div><div class=\"b a b\"></div></div>",
-          "actual": "<div><div class=\"b a\"></div></div>"
-        },
-        {
-          "path": "$.steps[5].value",
-          "expected": " b  a b ",
-          "actual": "b a"
-        },
-        {
-          "path": "$.steps[6].snapshot.attributes.class",
-          "expected": "b a b",
-          "actual": "b a"
-        },
-        {
-          "path": "$.steps[6].snapshot.outerHTML",
-          "expected": "<div class=\"b a b\"></div>",
-          "actual": "<div class=\"b a\"></div>"
-        },
-        {
-          "path": "$.steps[7].snapshot.attributes.class",
-          "expected": "b a b",
-          "actual": "b a"
-        },
-        {
-          "path": "$.steps[7].snapshot.outerHTML",
-          "expected": "<div class=\"b a b\"></div>",
-          "actual": "<div class=\"b a\"></div>"
-        }
-      ],
-      "expectedSummary": {
-        "caseId": "cl-004",
-        "eventCount": 0,
-        "stepCount": 8,
-        "moBatchCount": 2,
-        "moRecordCount": 2,
-        "checkpointCount": 0,
-        "errorCount": 0,
-        "eventTypes": [],
-        "finalOuterHtml": "<div><div class=\"b a b\"></div></div>",
-        "finalTextContent": "",
-        "finalChecked": null
-      },
-      "actualSummary": {
-        "caseId": "cl-004",
-        "eventCount": 0,
-        "stepCount": 8,
-        "moBatchCount": 2,
-        "moRecordCount": 2,
-        "checkpointCount": 0,
-        "errorCount": 0,
-        "eventTypes": [],
-        "finalOuterHtml": "<div><div class=\"b a\"></div></div>",
-        "finalTextContent": "",
-        "finalChecked": null
-      },
-      "reproPlan": [
-        {
-          "op": "createElement",
-          "tag": "div",
-          "as": "host",
-          "recordCheckpoint": false
-        },
-        {
-          "op": "appendChild",
-          "targetRef": "$root",
-          "childRef": "host",
-          "recordCheckpoint": false
-        },
-        {
-          "checkpoint": false,
-          "op": "setAttribute",
-          "targetRef": "host",
-          "name": "class",
-          "value": " b  a b "
-        },
-        {
-          "checkpoint": false,
-          "op": "classList",
-          "targetRef": "host",
-          "method": "contains",
-          "args": [
-            "b"
-          ]
-        },
-        {
-          "checkpoint": false,
-          "op": "classList",
-          "targetRef": "host",
-          "method": "contains",
-          "args": [
-            "a"
-          ]
-        },
-        {
-          "checkpoint": false,
-          "op": "classNameGet",
-          "targetRef": "host"
-        },
-        {
-          "checkpoint": false,
-          "op": "snapshot",
-          "targetRef": "host"
-        },
-        {
-          "op": "snapshot",
-          "targetRef": "host",
-          "recordCheckpoint": false
-        }
-      ],
-      "chromeTraceExcerpt": {
-        "events": [],
-        "finalDom": {
-          "attributes": {},
-          "childCount": 0,
-          "classTokens": [],
-          "dataset": {},
-          "innerHTML": "<div class=\"b a b\"></div>",
-          "outerHTML": "<div><div class=\"b a b\"></div></div>",
-          "textContent": ""
-        },
-        "moBatches": [
-          [
-            {
-              "addedCount": 1,
-              "removedCount": 0,
-              "targetPath": "$root",
-              "type": "childList"
-            }
-          ],
-          [
-            {
-              "addedCount": 0,
-              "attributeName": "class",
-              "removedCount": 0,
-              "targetPath": "$root/div0",
-              "type": "attributes"
-            }
-          ]
-        ]
-      },
-      "bridgeTraceExcerpt": {
-        "events": [],
-        "finalDom": {
-          "attributes": {},
-          "childCount": 0,
-          "classTokens": [],
-          "dataset": {},
-          "innerHTML": "<div class=\"b a\"></div>",
-          "outerHTML": "<div><div class=\"b a\"></div></div>",
-          "textContent": ""
-        },
-        "moBatches": [
-          [
-            {
-              "addedCount": 1,
-              "removedCount": 0,
-              "targetPath": "$root",
-              "type": "childList"
-            }
-          ],
-          [
-            {
-              "addedCount": 0,
-              "attributeName": "class",
-              "removedCount": 0,
-              "targetPath": "$root/div0",
-              "type": "attributes"
-            }
-          ]
-        ]
-      }
-    },
-    {
       "caseId": "cl-004",
       "category": "classlist",
       "title": "setAttribute class 含多空格与重复 token：token 集合去重但属性原文保留在 Chrome",
@@ -1083,220 +451,6 @@
             {
               "addedCount": 0,
               "attributeName": "class",
-              "removedCount": 0,
-              "targetPath": "$root/div0",
-              "type": "attributes"
-            }
-          ]
-        ]
-      }
-    },
-    {
-      "caseId": "cl-005",
-      "category": "classlist",
-      "title": "classList.add 重复添加已有类不改变顺序也不新增重复项",
-      "armMode": "pure-js-bridge-core",
-      "compareMo": true,
-      "diffs": [
-        {
-          "path": "$.moBatchCount",
-          "expected": 4,
-          "actual": 3
-        },
-        {
-          "path": "$.moBatches.length",
-          "expected": 4,
-          "actual": 3
-        },
-        {
-          "path": "$.moBatches[3]",
-          "expected": [
-            {
-              "addedCount": 0,
-              "attributeName": "class",
-              "oldValue": "x y",
-              "removedCount": 0,
-              "targetPath": "$root/div0",
-              "type": "attributes"
-            }
-          ]
-        },
-        {
-          "path": "$.moRecordCount",
-          "expected": 4,
-          "actual": 3
-        }
-      ],
-      "expectedSummary": {
-        "caseId": "cl-005",
-        "eventCount": 0,
-        "stepCount": 8,
-        "moBatchCount": 4,
-        "moRecordCount": 4,
-        "checkpointCount": 0,
-        "errorCount": 0,
-        "eventTypes": [],
-        "finalOuterHtml": "<div><div class=\"x y z\"></div></div>",
-        "finalTextContent": "",
-        "finalChecked": null
-      },
-      "actualSummary": {
-        "caseId": "cl-005",
-        "eventCount": 0,
-        "stepCount": 8,
-        "moBatchCount": 3,
-        "moRecordCount": 3,
-        "checkpointCount": 0,
-        "errorCount": 0,
-        "eventTypes": [],
-        "finalOuterHtml": "<div><div class=\"x y z\"></div></div>",
-        "finalTextContent": "",
-        "finalChecked": null
-      },
-      "reproPlan": [
-        {
-          "op": "createElement",
-          "tag": "div",
-          "as": "host",
-          "recordCheckpoint": false
-        },
-        {
-          "op": "appendChild",
-          "targetRef": "$root",
-          "childRef": "host",
-          "recordCheckpoint": false
-        },
-        {
-          "checkpoint": false,
-          "op": "classList",
-          "targetRef": "host",
-          "method": "add",
-          "args": [
-            "x",
-            "y"
-          ]
-        },
-        {
-          "checkpoint": false,
-          "op": "classList",
-          "targetRef": "host",
-          "method": "add",
-          "args": [
-            "x"
-          ]
-        },
-        {
-          "checkpoint": false,
-          "op": "classList",
-          "targetRef": "host",
-          "method": "add",
-          "args": [
-            "x",
-            "y",
-            "z"
-          ]
-        },
-        {
-          "checkpoint": false,
-          "op": "classNameGet",
-          "targetRef": "host"
-        },
-        {
-          "checkpoint": false,
-          "op": "snapshot",
-          "targetRef": "host"
-        },
-        {
-          "op": "snapshot",
-          "targetRef": "host",
-          "recordCheckpoint": false
-        }
-      ],
-      "chromeTraceExcerpt": {
-        "events": [],
-        "finalDom": {
-          "attributes": {},
-          "childCount": 0,
-          "classTokens": [],
-          "dataset": {},
-          "innerHTML": "<div class=\"x y z\"></div>",
-          "outerHTML": "<div><div class=\"x y z\"></div></div>",
-          "textContent": ""
-        },
-        "moBatches": [
-          [
-            {
-              "addedCount": 1,
-              "removedCount": 0,
-              "targetPath": "$root",
-              "type": "childList"
-            }
-          ],
-          [
-            {
-              "addedCount": 0,
-              "attributeName": "class",
-              "removedCount": 0,
-              "targetPath": "$root/div0",
-              "type": "attributes"
-            }
-          ],
-          [
-            {
-              "addedCount": 0,
-              "attributeName": "class",
-              "oldValue": "x y",
-              "removedCount": 0,
-              "targetPath": "$root/div0",
-              "type": "attributes"
-            }
-          ],
-          [
-            {
-              "addedCount": 0,
-              "attributeName": "class",
-              "oldValue": "x y",
-              "removedCount": 0,
-              "targetPath": "$root/div0",
-              "type": "attributes"
-            }
-          ]
-        ]
-      },
-      "bridgeTraceExcerpt": {
-        "events": [],
-        "finalDom": {
-          "attributes": {},
-          "childCount": 0,
-          "classTokens": [],
-          "dataset": {},
-          "innerHTML": "<div class=\"x y z\"></div>",
-          "outerHTML": "<div><div class=\"x y z\"></div></div>",
-          "textContent": ""
-        },
-        "moBatches": [
-          [
-            {
-              "addedCount": 1,
-              "removedCount": 0,
-              "targetPath": "$root",
-              "type": "childList"
-            }
-          ],
-          [
-            {
-              "addedCount": 0,
-              "attributeName": "class",
-              "removedCount": 0,
-              "targetPath": "$root/div0",
-              "type": "attributes"
-            }
-          ],
-          [
-            {
-              "addedCount": 0,
-              "attributeName": "class",
-              "oldValue": "x y",
               "removedCount": 0,
               "targetPath": "$root/div0",
               "type": "attributes"
@@ -1787,194 +941,6 @@
       "caseId": "cl-013",
       "category": "classlist",
       "title": "classList.replace oldName 不存在或同名替换的返回值",
-      "armMode": "pure-js-bridge-core",
-      "compareMo": true,
-      "diffs": [
-        {
-          "path": "$.moBatchCount",
-          "expected": 3,
-          "actual": 2
-        },
-        {
-          "path": "$.moBatches.length",
-          "expected": 3,
-          "actual": 2
-        },
-        {
-          "path": "$.moBatches[2]",
-          "expected": [
-            {
-              "addedCount": 0,
-              "attributeName": "class",
-              "oldValue": "present",
-              "removedCount": 0,
-              "targetPath": "$root/div0",
-              "type": "attributes"
-            }
-          ]
-        },
-        {
-          "path": "$.moRecordCount",
-          "expected": 3,
-          "actual": 2
-        }
-      ],
-      "expectedSummary": {
-        "caseId": "cl-013",
-        "eventCount": 0,
-        "stepCount": 7,
-        "moBatchCount": 3,
-        "moRecordCount": 3,
-        "checkpointCount": 0,
-        "errorCount": 0,
-        "eventTypes": [],
-        "finalOuterHtml": "<div><div class=\"present\"></div></div>",
-        "finalTextContent": "",
-        "finalChecked": null
-      },
-      "actualSummary": {
-        "caseId": "cl-013",
-        "eventCount": 0,
-        "stepCount": 7,
-        "moBatchCount": 2,
-        "moRecordCount": 2,
-        "checkpointCount": 0,
-        "errorCount": 0,
-        "eventTypes": [],
-        "finalOuterHtml": "<div><div class=\"present\"></div></div>",
-        "finalTextContent": "",
-        "finalChecked": null
-      },
-      "reproPlan": [
-        {
-          "op": "createElement",
-          "tag": "div",
-          "as": "host",
-          "recordCheckpoint": false
-        },
-        {
-          "op": "appendChild",
-          "targetRef": "$root",
-          "childRef": "host",
-          "recordCheckpoint": false
-        },
-        {
-          "checkpoint": false,
-          "op": "classList",
-          "targetRef": "host",
-          "method": "add",
-          "args": [
-            "present"
-          ]
-        },
-        {
-          "checkpoint": false,
-          "op": "classList",
-          "targetRef": "host",
-          "method": "replace",
-          "args": [
-            "absent",
-            "newOne"
-          ]
-        },
-        {
-          "checkpoint": false,
-          "op": "classList",
-          "targetRef": "host",
-          "method": "replace",
-          "args": [
-            "present",
-            "present"
-          ]
-        },
-        {
-          "checkpoint": false,
-          "op": "classNameGet",
-          "targetRef": "host"
-        },
-        {
-          "op": "snapshot",
-          "targetRef": "host",
-          "recordCheckpoint": false
-        }
-      ],
-      "chromeTraceExcerpt": {
-        "events": [],
-        "finalDom": {
-          "attributes": {},
-          "childCount": 0,
-          "classTokens": [],
-          "dataset": {},
-          "innerHTML": "<div class=\"present\"></div>",
-          "outerHTML": "<div><div class=\"present\"></div></div>",
-          "textContent": ""
-        },
-        "moBatches": [
-          [
-            {
-              "addedCount": 1,
-              "removedCount": 0,
-              "targetPath": "$root",
-              "type": "childList"
-            }
-          ],
-          [
-            {
-              "addedCount": 0,
-              "attributeName": "class",
-              "removedCount": 0,
-              "targetPath": "$root/div0",
-              "type": "attributes"
-            }
-          ],
-          [
-            {
-              "addedCount": 0,
-              "attributeName": "class",
-              "oldValue": "present",
-              "removedCount": 0,
-              "targetPath": "$root/div0",
-              "type": "attributes"
-            }
-          ]
-        ]
-      },
-      "bridgeTraceExcerpt": {
-        "events": [],
-        "finalDom": {
-          "attributes": {},
-          "childCount": 0,
-          "classTokens": [],
-          "dataset": {},
-          "innerHTML": "<div class=\"present\"></div>",
-          "outerHTML": "<div><div class=\"present\"></div></div>",
-          "textContent": ""
-        },
-        "moBatches": [
-          [
-            {
-              "addedCount": 1,
-              "removedCount": 0,
-              "targetPath": "$root",
-              "type": "childList"
-            }
-          ],
-          [
-            {
-              "addedCount": 0,
-              "attributeName": "class",
-              "removedCount": 0,
-              "targetPath": "$root/div0",
-              "type": "attributes"
-            }
-          ]
-        ]
-      }
-    },
-    {
-      "caseId": "cl-013",
-      "category": "classlist",
-      "title": "classList.replace oldName 不存在或同名替换的返回值",
       "armMode": "bridge-over-dom-adapter",
       "compareMo": true,
       "diffs": [
@@ -2136,191 +1102,6 @@
           "dataset": {},
           "innerHTML": "<div class=\"present\"></div>",
           "outerHTML": "<div><div class=\"present\"></div></div>",
-          "textContent": ""
-        },
-        "moBatches": [
-          [
-            {
-              "addedCount": 1,
-              "removedCount": 0,
-              "targetPath": "$root",
-              "type": "childList"
-            }
-          ],
-          [
-            {
-              "addedCount": 0,
-              "attributeName": "class",
-              "removedCount": 0,
-              "targetPath": "$root/div0",
-              "type": "attributes"
-            }
-          ]
-        ]
-      }
-    },
-    {
-      "caseId": "cl-014",
-      "category": "classlist",
-      "title": "classList.value setter 多空格字符串解析为 token 集合",
-      "armMode": "pure-js-bridge-core",
-      "compareMo": true,
-      "diffs": [
-        {
-          "path": "$.finalDom.innerHTML",
-          "expected": "<div class=\"first second first\"></div>",
-          "actual": "<div class=\"first second\"></div>"
-        },
-        {
-          "path": "$.finalDom.outerHTML",
-          "expected": "<div><div class=\"first second first\"></div></div>",
-          "actual": "<div><div class=\"first second\"></div></div>"
-        },
-        {
-          "path": "$.steps[5].value",
-          "expected": "  first   second  first  ",
-          "actual": "first second"
-        },
-        {
-          "path": "$.steps[6].snapshot.attributes.class",
-          "expected": "first second first",
-          "actual": "first second"
-        },
-        {
-          "path": "$.steps[6].snapshot.outerHTML",
-          "expected": "<div class=\"first second first\"></div>",
-          "actual": "<div class=\"first second\"></div>"
-        },
-        {
-          "path": "$.steps[7].snapshot.attributes.class",
-          "expected": "first second first",
-          "actual": "first second"
-        },
-        {
-          "path": "$.steps[7].snapshot.outerHTML",
-          "expected": "<div class=\"first second first\"></div>",
-          "actual": "<div class=\"first second\"></div>"
-        }
-      ],
-      "expectedSummary": {
-        "caseId": "cl-014",
-        "eventCount": 0,
-        "stepCount": 8,
-        "moBatchCount": 2,
-        "moRecordCount": 2,
-        "checkpointCount": 0,
-        "errorCount": 0,
-        "eventTypes": [],
-        "finalOuterHtml": "<div><div class=\"first second first\"></div></div>",
-        "finalTextContent": "",
-        "finalChecked": null
-      },
-      "actualSummary": {
-        "caseId": "cl-014",
-        "eventCount": 0,
-        "stepCount": 8,
-        "moBatchCount": 2,
-        "moRecordCount": 2,
-        "checkpointCount": 0,
-        "errorCount": 0,
-        "eventTypes": [],
-        "finalOuterHtml": "<div><div class=\"first second\"></div></div>",
-        "finalTextContent": "",
-        "finalChecked": null
-      },
-      "reproPlan": [
-        {
-          "op": "createElement",
-          "tag": "div",
-          "as": "host",
-          "recordCheckpoint": false
-        },
-        {
-          "op": "appendChild",
-          "targetRef": "$root",
-          "childRef": "host",
-          "recordCheckpoint": false
-        },
-        {
-          "checkpoint": false,
-          "op": "classNameSet",
-          "targetRef": "host",
-          "value": "  first   second  first  "
-        },
-        {
-          "checkpoint": false,
-          "op": "classList",
-          "targetRef": "host",
-          "method": "contains",
-          "args": [
-            "first"
-          ]
-        },
-        {
-          "checkpoint": false,
-          "op": "classList",
-          "targetRef": "host",
-          "method": "contains",
-          "args": [
-            "second"
-          ]
-        },
-        {
-          "checkpoint": false,
-          "op": "classNameGet",
-          "targetRef": "host"
-        },
-        {
-          "checkpoint": false,
-          "op": "snapshot",
-          "targetRef": "host"
-        },
-        {
-          "op": "snapshot",
-          "targetRef": "host",
-          "recordCheckpoint": false
-        }
-      ],
-      "chromeTraceExcerpt": {
-        "events": [],
-        "finalDom": {
-          "attributes": {},
-          "childCount": 0,
-          "classTokens": [],
-          "dataset": {},
-          "innerHTML": "<div class=\"first second first\"></div>",
-          "outerHTML": "<div><div class=\"first second first\"></div></div>",
-          "textContent": ""
-        },
-        "moBatches": [
-          [
-            {
-              "addedCount": 1,
-              "removedCount": 0,
-              "targetPath": "$root",
-              "type": "childList"
-            }
-          ],
-          [
-            {
-              "addedCount": 0,
-              "attributeName": "class",
-              "removedCount": 0,
-              "targetPath": "$root/div0",
-              "type": "attributes"
-            }
-          ]
-        ]
-      },
-      "bridgeTraceExcerpt": {
-        "events": [],
-        "finalDom": {
-          "attributes": {},
-          "childCount": 0,
-          "classTokens": [],
-          "dataset": {},
-          "innerHTML": "<div class=\"first second\"></div>",
-          "outerHTML": "<div><div class=\"first second\"></div></div>",
           "textContent": ""
         },
         "moBatches": [
@@ -2738,2036 +1519,6 @@
       }
     },
     {
-      "caseId": "attr-002",
-      "category": "attributes",
-      "title": "setAttribute 同名同值连续写：bridge 同值短路对 MO 批次数 vs Chrome 行为",
-      "armMode": "pure-js-bridge-core",
-      "compareMo": true,
-      "diffs": [
-        {
-          "path": "$.moBatchCount",
-          "expected": 4,
-          "actual": 2
-        },
-        {
-          "path": "$.moBatches.length",
-          "expected": 4,
-          "actual": 2
-        },
-        {
-          "path": "$.moBatches[2]",
-          "expected": [
-            {
-              "addedCount": 0,
-              "attributeName": "title",
-              "oldValue": "same",
-              "removedCount": 0,
-              "targetPath": "$root/div0",
-              "type": "attributes"
-            }
-          ]
-        },
-        {
-          "path": "$.moBatches[3]",
-          "expected": [
-            {
-              "addedCount": 0,
-              "attributeName": "title",
-              "oldValue": "same",
-              "removedCount": 0,
-              "targetPath": "$root/div0",
-              "type": "attributes"
-            }
-          ]
-        },
-        {
-          "path": "$.moRecordCount",
-          "expected": 4,
-          "actual": 2
-        },
-        {
-          "path": "$.steps[5].moBatchCountSoFar",
-          "expected": 3,
-          "actual": 2
-        },
-        {
-          "path": "$.steps[7].moBatchCountSoFar",
-          "expected": 4,
-          "actual": 2
-        }
-      ],
-      "expectedSummary": {
-        "caseId": "attr-002",
-        "eventCount": 0,
-        "stepCount": 11,
-        "moBatchCount": 4,
-        "moRecordCount": 4,
-        "checkpointCount": 0,
-        "errorCount": 0,
-        "eventTypes": [],
-        "finalOuterHtml": "<div><div title=\"same\"></div></div>",
-        "finalTextContent": "",
-        "finalChecked": null
-      },
-      "actualSummary": {
-        "caseId": "attr-002",
-        "eventCount": 0,
-        "stepCount": 11,
-        "moBatchCount": 2,
-        "moRecordCount": 2,
-        "checkpointCount": 0,
-        "errorCount": 0,
-        "eventTypes": [],
-        "finalOuterHtml": "<div><div title=\"same\"></div></div>",
-        "finalTextContent": "",
-        "finalChecked": null
-      },
-      "reproPlan": [
-        {
-          "op": "createElement",
-          "tag": "div",
-          "as": "host",
-          "recordCheckpoint": false
-        },
-        {
-          "op": "appendChild",
-          "targetRef": "$root",
-          "childRef": "host",
-          "recordCheckpoint": false
-        },
-        {
-          "checkpoint": false,
-          "op": "setAttribute",
-          "targetRef": "host",
-          "name": "title",
-          "value": "same"
-        },
-        {
-          "checkpoint": false,
-          "op": "microtaskCheckpoint"
-        },
-        {
-          "checkpoint": false,
-          "op": "setAttribute",
-          "targetRef": "host",
-          "name": "title",
-          "value": "same"
-        },
-        {
-          "checkpoint": false,
-          "op": "microtaskCheckpoint"
-        },
-        {
-          "checkpoint": false,
-          "op": "setAttribute",
-          "targetRef": "host",
-          "name": "title",
-          "value": "same"
-        },
-        {
-          "checkpoint": false,
-          "op": "microtaskCheckpoint"
-        },
-        {
-          "checkpoint": false,
-          "op": "getAttribute",
-          "targetRef": "host",
-          "name": "title"
-        },
-        {
-          "checkpoint": false,
-          "op": "snapshot",
-          "targetRef": "host"
-        },
-        {
-          "op": "snapshot",
-          "targetRef": "host",
-          "recordCheckpoint": false
-        }
-      ],
-      "chromeTraceExcerpt": {
-        "events": [],
-        "finalDom": {
-          "attributes": {},
-          "childCount": 0,
-          "classTokens": [],
-          "dataset": {},
-          "innerHTML": "<div title=\"same\"></div>",
-          "outerHTML": "<div><div title=\"same\"></div></div>",
-          "textContent": ""
-        },
-        "moBatches": [
-          [
-            {
-              "addedCount": 1,
-              "removedCount": 0,
-              "targetPath": "$root",
-              "type": "childList"
-            }
-          ],
-          [
-            {
-              "addedCount": 0,
-              "attributeName": "title",
-              "removedCount": 0,
-              "targetPath": "$root/div0",
-              "type": "attributes"
-            }
-          ],
-          [
-            {
-              "addedCount": 0,
-              "attributeName": "title",
-              "oldValue": "same",
-              "removedCount": 0,
-              "targetPath": "$root/div0",
-              "type": "attributes"
-            }
-          ],
-          [
-            {
-              "addedCount": 0,
-              "attributeName": "title",
-              "oldValue": "same",
-              "removedCount": 0,
-              "targetPath": "$root/div0",
-              "type": "attributes"
-            }
-          ]
-        ]
-      },
-      "bridgeTraceExcerpt": {
-        "events": [],
-        "finalDom": {
-          "attributes": {},
-          "childCount": 0,
-          "classTokens": [],
-          "dataset": {},
-          "innerHTML": "<div title=\"same\"></div>",
-          "outerHTML": "<div><div title=\"same\"></div></div>",
-          "textContent": ""
-        },
-        "moBatches": [
-          [
-            {
-              "addedCount": 1,
-              "removedCount": 0,
-              "targetPath": "$root",
-              "type": "childList"
-            }
-          ],
-          [
-            {
-              "addedCount": 0,
-              "attributeName": "title",
-              "removedCount": 0,
-              "targetPath": "$root/div0",
-              "type": "attributes"
-            }
-          ]
-        ]
-      }
-    },
-    {
-      "caseId": "attr-002",
-      "category": "attributes",
-      "title": "setAttribute 同名同值连续写：bridge 同值短路对 MO 批次数 vs Chrome 行为",
-      "armMode": "bridge-over-dom-adapter",
-      "compareMo": true,
-      "diffs": [
-        {
-          "path": "$.moBatchCount",
-          "expected": 4,
-          "actual": 2
-        },
-        {
-          "path": "$.moBatches.length",
-          "expected": 4,
-          "actual": 2
-        },
-        {
-          "path": "$.moBatches[2]",
-          "expected": [
-            {
-              "addedCount": 0,
-              "attributeName": "title",
-              "oldValue": "same",
-              "removedCount": 0,
-              "targetPath": "$root/div0",
-              "type": "attributes"
-            }
-          ]
-        },
-        {
-          "path": "$.moBatches[3]",
-          "expected": [
-            {
-              "addedCount": 0,
-              "attributeName": "title",
-              "oldValue": "same",
-              "removedCount": 0,
-              "targetPath": "$root/div0",
-              "type": "attributes"
-            }
-          ]
-        },
-        {
-          "path": "$.moRecordCount",
-          "expected": 4,
-          "actual": 2
-        },
-        {
-          "path": "$.steps[5].moBatchCountSoFar",
-          "expected": 3,
-          "actual": 2
-        },
-        {
-          "path": "$.steps[7].moBatchCountSoFar",
-          "expected": 4,
-          "actual": 2
-        }
-      ],
-      "expectedSummary": {
-        "caseId": "attr-002",
-        "eventCount": 0,
-        "stepCount": 11,
-        "moBatchCount": 4,
-        "moRecordCount": 4,
-        "checkpointCount": 0,
-        "errorCount": 0,
-        "eventTypes": [],
-        "finalOuterHtml": "<div><div title=\"same\"></div></div>",
-        "finalTextContent": "",
-        "finalChecked": null
-      },
-      "actualSummary": {
-        "caseId": "attr-002",
-        "eventCount": 0,
-        "stepCount": 11,
-        "moBatchCount": 2,
-        "moRecordCount": 2,
-        "checkpointCount": 0,
-        "errorCount": 0,
-        "eventTypes": [],
-        "finalOuterHtml": "<div><div title=\"same\"></div></div>",
-        "finalTextContent": "",
-        "finalChecked": null
-      },
-      "reproPlan": [
-        {
-          "op": "createElement",
-          "tag": "div",
-          "as": "host",
-          "recordCheckpoint": false
-        },
-        {
-          "op": "appendChild",
-          "targetRef": "$root",
-          "childRef": "host",
-          "recordCheckpoint": false
-        },
-        {
-          "checkpoint": false,
-          "op": "setAttribute",
-          "targetRef": "host",
-          "name": "title",
-          "value": "same"
-        },
-        {
-          "checkpoint": false,
-          "op": "microtaskCheckpoint"
-        },
-        {
-          "checkpoint": false,
-          "op": "setAttribute",
-          "targetRef": "host",
-          "name": "title",
-          "value": "same"
-        },
-        {
-          "checkpoint": false,
-          "op": "microtaskCheckpoint"
-        },
-        {
-          "checkpoint": false,
-          "op": "setAttribute",
-          "targetRef": "host",
-          "name": "title",
-          "value": "same"
-        },
-        {
-          "checkpoint": false,
-          "op": "microtaskCheckpoint"
-        },
-        {
-          "checkpoint": false,
-          "op": "getAttribute",
-          "targetRef": "host",
-          "name": "title"
-        },
-        {
-          "checkpoint": false,
-          "op": "snapshot",
-          "targetRef": "host"
-        },
-        {
-          "op": "snapshot",
-          "targetRef": "host",
-          "recordCheckpoint": false
-        }
-      ],
-      "chromeTraceExcerpt": {
-        "events": [],
-        "finalDom": {
-          "attributes": {},
-          "childCount": 0,
-          "classTokens": [],
-          "dataset": {},
-          "innerHTML": "<div title=\"same\"></div>",
-          "outerHTML": "<div><div title=\"same\"></div></div>",
-          "textContent": ""
-        },
-        "moBatches": [
-          [
-            {
-              "addedCount": 1,
-              "removedCount": 0,
-              "targetPath": "$root",
-              "type": "childList"
-            }
-          ],
-          [
-            {
-              "addedCount": 0,
-              "attributeName": "title",
-              "removedCount": 0,
-              "targetPath": "$root/div0",
-              "type": "attributes"
-            }
-          ],
-          [
-            {
-              "addedCount": 0,
-              "attributeName": "title",
-              "oldValue": "same",
-              "removedCount": 0,
-              "targetPath": "$root/div0",
-              "type": "attributes"
-            }
-          ],
-          [
-            {
-              "addedCount": 0,
-              "attributeName": "title",
-              "oldValue": "same",
-              "removedCount": 0,
-              "targetPath": "$root/div0",
-              "type": "attributes"
-            }
-          ]
-        ]
-      },
-      "bridgeTraceExcerpt": {
-        "events": [],
-        "finalDom": {
-          "attributes": {},
-          "childCount": 0,
-          "classTokens": [],
-          "dataset": {},
-          "innerHTML": "<div title=\"same\"></div>",
-          "outerHTML": "<div><div title=\"same\"></div></div>",
-          "textContent": ""
-        },
-        "moBatches": [
-          [
-            {
-              "addedCount": 1,
-              "removedCount": 0,
-              "targetPath": "$root",
-              "type": "childList"
-            }
-          ],
-          [
-            {
-              "addedCount": 0,
-              "attributeName": "title",
-              "removedCount": 0,
-              "targetPath": "$root/div0",
-              "type": "attributes"
-            }
-          ]
-        ]
-      }
-    },
-    {
-      "caseId": "attr-013",
-      "category": "attributes",
-      "title": "id 属性 setAttribute 与 removeAttribute 后 IDL id 与 getAttribute 同步",
-      "armMode": "pure-js-bridge-core",
-      "compareMo": true,
-      "diffs": [
-        {
-          "path": "$.moBatchCount",
-          "expected": 3,
-          "actual": 1
-        },
-        {
-          "path": "$.moBatches.length",
-          "expected": 3,
-          "actual": 1
-        },
-        {
-          "path": "$.moBatches[1]",
-          "expected": [
-            {
-              "addedCount": 0,
-              "attributeName": "id",
-              "removedCount": 0,
-              "targetPath": "$root/div0",
-              "type": "attributes"
-            }
-          ]
-        },
-        {
-          "path": "$.moBatches[2]",
-          "expected": [
-            {
-              "addedCount": 0,
-              "attributeName": "id",
-              "oldValue": "panel-main",
-              "removedCount": 0,
-              "targetPath": "$root/div0",
-              "type": "attributes"
-            }
-          ]
-        },
-        {
-          "path": "$.moRecordCount",
-          "expected": 3,
-          "actual": 1
-        }
-      ],
-      "expectedSummary": {
-        "caseId": "attr-013",
-        "eventCount": 0,
-        "stepCount": 12,
-        "moBatchCount": 3,
-        "moRecordCount": 3,
-        "checkpointCount": 0,
-        "errorCount": 0,
-        "eventTypes": [],
-        "finalOuterHtml": "<div><div></div></div>",
-        "finalTextContent": "",
-        "finalChecked": null
-      },
-      "actualSummary": {
-        "caseId": "attr-013",
-        "eventCount": 0,
-        "stepCount": 12,
-        "moBatchCount": 1,
-        "moRecordCount": 1,
-        "checkpointCount": 0,
-        "errorCount": 0,
-        "eventTypes": [],
-        "finalOuterHtml": "<div><div></div></div>",
-        "finalTextContent": "",
-        "finalChecked": null
-      },
-      "reproPlan": [
-        {
-          "op": "createElement",
-          "tag": "div",
-          "as": "host",
-          "recordCheckpoint": false
-        },
-        {
-          "op": "appendChild",
-          "targetRef": "$root",
-          "childRef": "host",
-          "recordCheckpoint": false
-        },
-        {
-          "checkpoint": false,
-          "op": "setAttribute",
-          "targetRef": "host",
-          "name": "id",
-          "value": "panel-main"
-        },
-        {
-          "checkpoint": false,
-          "op": "guardAttributeClassify",
-          "targetRef": "host",
-          "name": "id"
-        },
-        {
-          "checkpoint": false,
-          "op": "getAttribute",
-          "targetRef": "host",
-          "name": "id"
-        },
-        {
-          "checkpoint": false,
-          "op": "hasAttribute",
-          "targetRef": "host",
-          "name": "id"
-        },
-        {
-          "checkpoint": false,
-          "op": "snapshot",
-          "targetRef": "host"
-        },
-        {
-          "checkpoint": false,
-          "op": "removeAttribute",
-          "targetRef": "host",
-          "name": "id"
-        },
-        {
-          "checkpoint": false,
-          "op": "getAttribute",
-          "targetRef": "host",
-          "name": "id"
-        },
-        {
-          "checkpoint": false,
-          "op": "hasAttribute",
-          "targetRef": "host",
-          "name": "id"
-        },
-        {
-          "checkpoint": false,
-          "op": "snapshot",
-          "targetRef": "host"
-        },
-        {
-          "op": "snapshot",
-          "targetRef": "host",
-          "recordCheckpoint": false
-        }
-      ],
-      "chromeTraceExcerpt": {
-        "events": [],
-        "finalDom": {
-          "attributes": {},
-          "childCount": 0,
-          "classTokens": [],
-          "dataset": {},
-          "innerHTML": "<div></div>",
-          "outerHTML": "<div><div></div></div>",
-          "textContent": ""
-        },
-        "moBatches": [
-          [
-            {
-              "addedCount": 1,
-              "removedCount": 0,
-              "targetPath": "$root",
-              "type": "childList"
-            }
-          ],
-          [
-            {
-              "addedCount": 0,
-              "attributeName": "id",
-              "removedCount": 0,
-              "targetPath": "$root/div0",
-              "type": "attributes"
-            }
-          ],
-          [
-            {
-              "addedCount": 0,
-              "attributeName": "id",
-              "oldValue": "panel-main",
-              "removedCount": 0,
-              "targetPath": "$root/div0",
-              "type": "attributes"
-            }
-          ]
-        ]
-      },
-      "bridgeTraceExcerpt": {
-        "events": [],
-        "finalDom": {
-          "attributes": {},
-          "childCount": 0,
-          "classTokens": [],
-          "dataset": {},
-          "innerHTML": "<div></div>",
-          "outerHTML": "<div><div></div></div>",
-          "textContent": ""
-        },
-        "moBatches": [
-          [
-            {
-              "addedCount": 1,
-              "removedCount": 0,
-              "targetPath": "$root",
-              "type": "childList"
-            }
-          ]
-        ]
-      }
-    },
-    {
-      "caseId": "attr-015",
-      "category": "attributes",
-      "title": "applyAttributeDiff 批量差异更新只写真正变化的属性",
-      "armMode": "pure-js-bridge-core",
-      "compareMo": true,
-      "diffs": [
-        {
-          "path": "$.moBatches[3].length",
-          "expected": 3,
-          "actual": 2
-        },
-        {
-          "path": "$.moBatches[3][0].attributeName",
-          "expected": "data-a",
-          "actual": "data-b"
-        },
-        {
-          "path": "$.moBatches[3][0].oldValue",
-          "expected": "1",
-          "actual": "2"
-        },
-        {
-          "path": "$.moBatches[3][1].attributeName",
-          "expected": "data-b",
-          "actual": "data-c"
-        },
-        {
-          "path": "$.moBatches[3][1].oldValue",
-          "expected": "2",
-          "actual": null,
-          "reason": "missing-in-actual"
-        },
-        {
-          "path": "$.moBatches[3][2]",
-          "expected": {
-            "addedCount": 0,
-            "attributeName": "data-c",
-            "removedCount": 0,
-            "targetPath": "$root/div0",
-            "type": "attributes"
-          }
-        },
-        {
-          "path": "$.moRecordCount",
-          "expected": 6,
-          "actual": 5
-        }
-      ],
-      "expectedSummary": {
-        "caseId": "attr-015",
-        "eventCount": 0,
-        "stepCount": 11,
-        "moBatchCount": 4,
-        "moRecordCount": 6,
-        "checkpointCount": 0,
-        "errorCount": 0,
-        "eventTypes": [],
-        "finalOuterHtml": "<div><div data-a=\"1\" data-b=\"3\" data-c=\"4\"></div></div>",
-        "finalTextContent": "",
-        "finalChecked": null
-      },
-      "actualSummary": {
-        "caseId": "attr-015",
-        "eventCount": 0,
-        "stepCount": 11,
-        "moBatchCount": 4,
-        "moRecordCount": 5,
-        "checkpointCount": 0,
-        "errorCount": 0,
-        "eventTypes": [],
-        "finalOuterHtml": "<div><div data-a=\"1\" data-b=\"3\" data-c=\"4\"></div></div>",
-        "finalTextContent": "",
-        "finalChecked": null
-      },
-      "reproPlan": [
-        {
-          "op": "createElement",
-          "tag": "div",
-          "as": "host",
-          "recordCheckpoint": false
-        },
-        {
-          "op": "appendChild",
-          "targetRef": "$root",
-          "childRef": "host",
-          "recordCheckpoint": false
-        },
-        {
-          "checkpoint": false,
-          "op": "setAttribute",
-          "targetRef": "host",
-          "name": "data-a",
-          "value": "1"
-        },
-        {
-          "checkpoint": false,
-          "op": "setAttribute",
-          "targetRef": "host",
-          "name": "data-b",
-          "value": "2"
-        },
-        {
-          "checkpoint": false,
-          "op": "microtaskCheckpoint"
-        },
-        {
-          "checkpoint": false,
-          "op": "applyAttributeDiff",
-          "targetRef": "host",
-          "attrs": {
-            "data-a": "1",
-            "data-b": "3",
-            "data-c": "4"
-          }
-        },
-        {
-          "checkpoint": false,
-          "op": "microtaskCheckpoint"
-        },
-        {
-          "checkpoint": false,
-          "op": "getAttribute",
-          "targetRef": "host",
-          "name": "data-a"
-        },
-        {
-          "checkpoint": false,
-          "op": "getAttribute",
-          "targetRef": "host",
-          "name": "data-b"
-        },
-        {
-          "checkpoint": false,
-          "op": "getAttribute",
-          "targetRef": "host",
-          "name": "data-c"
-        },
-        {
-          "op": "snapshot",
-          "targetRef": "host",
-          "recordCheckpoint": false
-        }
-      ],
-      "chromeTraceExcerpt": {
-        "events": [],
-        "finalDom": {
-          "attributes": {},
-          "childCount": 0,
-          "classTokens": [],
-          "dataset": {},
-          "innerHTML": "<div data-a=\"1\" data-b=\"3\" data-c=\"4\"></div>",
-          "outerHTML": "<div><div data-a=\"1\" data-b=\"3\" data-c=\"4\"></div></div>",
-          "textContent": ""
-        },
-        "moBatches": [
-          [
-            {
-              "addedCount": 1,
-              "removedCount": 0,
-              "targetPath": "$root",
-              "type": "childList"
-            }
-          ],
-          [
-            {
-              "addedCount": 0,
-              "attributeName": "data-a",
-              "removedCount": 0,
-              "targetPath": "$root/div0",
-              "type": "attributes"
-            }
-          ],
-          [
-            {
-              "addedCount": 0,
-              "attributeName": "data-b",
-              "removedCount": 0,
-              "targetPath": "$root/div0",
-              "type": "attributes"
-            }
-          ],
-          [
-            {
-              "addedCount": 0,
-              "attributeName": "data-a",
-              "oldValue": "1",
-              "removedCount": 0,
-              "targetPath": "$root/div0",
-              "type": "attributes"
-            },
-            {
-              "addedCount": 0,
-              "attributeName": "data-b",
-              "oldValue": "2",
-              "removedCount": 0,
-              "targetPath": "$root/div0",
-              "type": "attributes"
-            },
-            {
-              "addedCount": 0,
-              "attributeName": "data-c",
-              "removedCount": 0,
-              "targetPath": "$root/div0",
-              "type": "attributes"
-            }
-          ]
-        ]
-      },
-      "bridgeTraceExcerpt": {
-        "events": [],
-        "finalDom": {
-          "attributes": {},
-          "childCount": 0,
-          "classTokens": [],
-          "dataset": {},
-          "innerHTML": "<div data-a=\"1\" data-b=\"3\" data-c=\"4\"></div>",
-          "outerHTML": "<div><div data-a=\"1\" data-b=\"3\" data-c=\"4\"></div></div>",
-          "textContent": ""
-        },
-        "moBatches": [
-          [
-            {
-              "addedCount": 1,
-              "removedCount": 0,
-              "targetPath": "$root",
-              "type": "childList"
-            }
-          ],
-          [
-            {
-              "addedCount": 0,
-              "attributeName": "data-a",
-              "removedCount": 0,
-              "targetPath": "$root/div0",
-              "type": "attributes"
-            }
-          ],
-          [
-            {
-              "addedCount": 0,
-              "attributeName": "data-b",
-              "removedCount": 0,
-              "targetPath": "$root/div0",
-              "type": "attributes"
-            }
-          ],
-          [
-            {
-              "addedCount": 0,
-              "attributeName": "data-b",
-              "oldValue": "2",
-              "removedCount": 0,
-              "targetPath": "$root/div0",
-              "type": "attributes"
-            },
-            {
-              "addedCount": 0,
-              "attributeName": "data-c",
-              "removedCount": 0,
-              "targetPath": "$root/div0",
-              "type": "attributes"
-            }
-          ]
-        ]
-      }
-    },
-    {
-      "caseId": "attr-015",
-      "category": "attributes",
-      "title": "applyAttributeDiff 批量差异更新只写真正变化的属性",
-      "armMode": "bridge-over-dom-adapter",
-      "compareMo": true,
-      "diffs": [
-        {
-          "path": "$.moBatches[3].length",
-          "expected": 3,
-          "actual": 2
-        },
-        {
-          "path": "$.moBatches[3][0].attributeName",
-          "expected": "data-a",
-          "actual": "data-b"
-        },
-        {
-          "path": "$.moBatches[3][0].oldValue",
-          "expected": "1",
-          "actual": "2"
-        },
-        {
-          "path": "$.moBatches[3][1].attributeName",
-          "expected": "data-b",
-          "actual": "data-c"
-        },
-        {
-          "path": "$.moBatches[3][1].oldValue",
-          "expected": "2",
-          "actual": null,
-          "reason": "missing-in-actual"
-        },
-        {
-          "path": "$.moBatches[3][2]",
-          "expected": {
-            "addedCount": 0,
-            "attributeName": "data-c",
-            "removedCount": 0,
-            "targetPath": "$root/div0",
-            "type": "attributes"
-          }
-        },
-        {
-          "path": "$.moRecordCount",
-          "expected": 6,
-          "actual": 5
-        }
-      ],
-      "expectedSummary": {
-        "caseId": "attr-015",
-        "eventCount": 0,
-        "stepCount": 11,
-        "moBatchCount": 4,
-        "moRecordCount": 6,
-        "checkpointCount": 0,
-        "errorCount": 0,
-        "eventTypes": [],
-        "finalOuterHtml": "<div><div data-a=\"1\" data-b=\"3\" data-c=\"4\"></div></div>",
-        "finalTextContent": "",
-        "finalChecked": null
-      },
-      "actualSummary": {
-        "caseId": "attr-015",
-        "eventCount": 0,
-        "stepCount": 11,
-        "moBatchCount": 4,
-        "moRecordCount": 5,
-        "checkpointCount": 0,
-        "errorCount": 0,
-        "eventTypes": [],
-        "finalOuterHtml": "<div><div data-a=\"1\" data-b=\"3\" data-c=\"4\"></div></div>",
-        "finalTextContent": "",
-        "finalChecked": null
-      },
-      "reproPlan": [
-        {
-          "op": "createElement",
-          "tag": "div",
-          "as": "host",
-          "recordCheckpoint": false
-        },
-        {
-          "op": "appendChild",
-          "targetRef": "$root",
-          "childRef": "host",
-          "recordCheckpoint": false
-        },
-        {
-          "checkpoint": false,
-          "op": "setAttribute",
-          "targetRef": "host",
-          "name": "data-a",
-          "value": "1"
-        },
-        {
-          "checkpoint": false,
-          "op": "setAttribute",
-          "targetRef": "host",
-          "name": "data-b",
-          "value": "2"
-        },
-        {
-          "checkpoint": false,
-          "op": "microtaskCheckpoint"
-        },
-        {
-          "checkpoint": false,
-          "op": "applyAttributeDiff",
-          "targetRef": "host",
-          "attrs": {
-            "data-a": "1",
-            "data-b": "3",
-            "data-c": "4"
-          }
-        },
-        {
-          "checkpoint": false,
-          "op": "microtaskCheckpoint"
-        },
-        {
-          "checkpoint": false,
-          "op": "getAttribute",
-          "targetRef": "host",
-          "name": "data-a"
-        },
-        {
-          "checkpoint": false,
-          "op": "getAttribute",
-          "targetRef": "host",
-          "name": "data-b"
-        },
-        {
-          "checkpoint": false,
-          "op": "getAttribute",
-          "targetRef": "host",
-          "name": "data-c"
-        },
-        {
-          "op": "snapshot",
-          "targetRef": "host",
-          "recordCheckpoint": false
-        }
-      ],
-      "chromeTraceExcerpt": {
-        "events": [],
-        "finalDom": {
-          "attributes": {},
-          "childCount": 0,
-          "classTokens": [],
-          "dataset": {},
-          "innerHTML": "<div data-a=\"1\" data-b=\"3\" data-c=\"4\"></div>",
-          "outerHTML": "<div><div data-a=\"1\" data-b=\"3\" data-c=\"4\"></div></div>",
-          "textContent": ""
-        },
-        "moBatches": [
-          [
-            {
-              "addedCount": 1,
-              "removedCount": 0,
-              "targetPath": "$root",
-              "type": "childList"
-            }
-          ],
-          [
-            {
-              "addedCount": 0,
-              "attributeName": "data-a",
-              "removedCount": 0,
-              "targetPath": "$root/div0",
-              "type": "attributes"
-            }
-          ],
-          [
-            {
-              "addedCount": 0,
-              "attributeName": "data-b",
-              "removedCount": 0,
-              "targetPath": "$root/div0",
-              "type": "attributes"
-            }
-          ],
-          [
-            {
-              "addedCount": 0,
-              "attributeName": "data-a",
-              "oldValue": "1",
-              "removedCount": 0,
-              "targetPath": "$root/div0",
-              "type": "attributes"
-            },
-            {
-              "addedCount": 0,
-              "attributeName": "data-b",
-              "oldValue": "2",
-              "removedCount": 0,
-              "targetPath": "$root/div0",
-              "type": "attributes"
-            },
-            {
-              "addedCount": 0,
-              "attributeName": "data-c",
-              "removedCount": 0,
-              "targetPath": "$root/div0",
-              "type": "attributes"
-            }
-          ]
-        ]
-      },
-      "bridgeTraceExcerpt": {
-        "events": [],
-        "finalDom": {
-          "attributes": {},
-          "childCount": 0,
-          "classTokens": [],
-          "dataset": {},
-          "innerHTML": "<div data-a=\"1\" data-b=\"3\" data-c=\"4\"></div>",
-          "outerHTML": "<div><div data-a=\"1\" data-b=\"3\" data-c=\"4\"></div></div>",
-          "textContent": ""
-        },
-        "moBatches": [
-          [
-            {
-              "addedCount": 1,
-              "removedCount": 0,
-              "targetPath": "$root",
-              "type": "childList"
-            }
-          ],
-          [
-            {
-              "addedCount": 0,
-              "attributeName": "data-a",
-              "removedCount": 0,
-              "targetPath": "$root/div0",
-              "type": "attributes"
-            }
-          ],
-          [
-            {
-              "addedCount": 0,
-              "attributeName": "data-b",
-              "removedCount": 0,
-              "targetPath": "$root/div0",
-              "type": "attributes"
-            }
-          ],
-          [
-            {
-              "addedCount": 0,
-              "attributeName": "data-b",
-              "oldValue": "2",
-              "removedCount": 0,
-              "targetPath": "$root/div0",
-              "type": "attributes"
-            },
-            {
-              "addedCount": 0,
-              "attributeName": "data-c",
-              "removedCount": 0,
-              "targetPath": "$root/div0",
-              "type": "attributes"
-            }
-          ]
-        ]
-      }
-    },
-    {
-      "caseId": "attr-016",
-      "category": "attributes",
-      "title": "setAttribute 写入 src 相对字符串保留原值（不解析成绝对 URL）",
-      "armMode": "pure-js-bridge-core",
-      "compareMo": true,
-      "diffs": [
-        {
-          "path": "$.moBatchCount",
-          "expected": 4,
-          "actual": 3
-        },
-        {
-          "path": "$.moBatches.length",
-          "expected": 4,
-          "actual": 3
-        },
-        {
-          "path": "$.moBatches[3]",
-          "expected": [
-            {
-              "addedCount": 0,
-              "attributeName": "src",
-              "oldValue": "assets/icon.png",
-              "removedCount": 0,
-              "targetPath": "$root/div0/img0",
-              "type": "attributes"
-            }
-          ]
-        },
-        {
-          "path": "$.moRecordCount",
-          "expected": 4,
-          "actual": 3
-        }
-      ],
-      "expectedSummary": {
-        "caseId": "attr-016",
-        "eventCount": 0,
-        "stepCount": 11,
-        "moBatchCount": 4,
-        "moRecordCount": 4,
-        "checkpointCount": 0,
-        "errorCount": 0,
-        "eventTypes": [],
-        "finalOuterHtml": "<div><div><img src=\"assets/icon.png\"></div></div>",
-        "finalTextContent": "",
-        "finalChecked": null
-      },
-      "actualSummary": {
-        "caseId": "attr-016",
-        "eventCount": 0,
-        "stepCount": 11,
-        "moBatchCount": 3,
-        "moRecordCount": 3,
-        "checkpointCount": 0,
-        "errorCount": 0,
-        "eventTypes": [],
-        "finalOuterHtml": "<div><div><img src=\"assets/icon.png\"></div></div>",
-        "finalTextContent": "",
-        "finalChecked": null
-      },
-      "reproPlan": [
-        {
-          "op": "createElement",
-          "tag": "div",
-          "as": "host",
-          "recordCheckpoint": false
-        },
-        {
-          "op": "appendChild",
-          "targetRef": "$root",
-          "childRef": "host",
-          "recordCheckpoint": false
-        },
-        {
-          "checkpoint": false,
-          "op": "createElement",
-          "tag": "img",
-          "as": "im"
-        },
-        {
-          "checkpoint": false,
-          "op": "appendChild",
-          "targetRef": "host",
-          "childRef": "im"
-        },
-        {
-          "checkpoint": false,
-          "op": "setAttribute",
-          "targetRef": "im",
-          "name": "src",
-          "value": "assets/icon.png"
-        },
-        {
-          "checkpoint": false,
-          "op": "getAttribute",
-          "targetRef": "im",
-          "name": "src"
-        },
-        {
-          "checkpoint": false,
-          "op": "srcGet",
-          "targetRef": "im"
-        },
-        {
-          "checkpoint": false,
-          "op": "setAttribute",
-          "targetRef": "im",
-          "name": "src",
-          "value": "assets/icon.png"
-        },
-        {
-          "checkpoint": false,
-          "op": "getAttribute",
-          "targetRef": "im",
-          "name": "src"
-        },
-        {
-          "checkpoint": false,
-          "op": "snapshot",
-          "targetRef": "im"
-        },
-        {
-          "op": "snapshot",
-          "targetRef": "host",
-          "recordCheckpoint": false
-        }
-      ],
-      "chromeTraceExcerpt": {
-        "events": [],
-        "finalDom": {
-          "attributes": {},
-          "childCount": 0,
-          "classTokens": [],
-          "dataset": {},
-          "innerHTML": "<div><img src=\"assets/icon.png\"></div>",
-          "outerHTML": "<div><div><img src=\"assets/icon.png\"></div></div>",
-          "textContent": ""
-        },
-        "moBatches": [
-          [
-            {
-              "addedCount": 1,
-              "removedCount": 0,
-              "targetPath": "$root",
-              "type": "childList"
-            }
-          ],
-          [
-            {
-              "addedCount": 1,
-              "removedCount": 0,
-              "targetPath": "$root/div0",
-              "type": "childList"
-            }
-          ],
-          [
-            {
-              "addedCount": 0,
-              "attributeName": "src",
-              "removedCount": 0,
-              "targetPath": "$root/div0/img0",
-              "type": "attributes"
-            }
-          ],
-          [
-            {
-              "addedCount": 0,
-              "attributeName": "src",
-              "oldValue": "assets/icon.png",
-              "removedCount": 0,
-              "targetPath": "$root/div0/img0",
-              "type": "attributes"
-            }
-          ]
-        ]
-      },
-      "bridgeTraceExcerpt": {
-        "events": [],
-        "finalDom": {
-          "attributes": {},
-          "childCount": 0,
-          "classTokens": [],
-          "dataset": {},
-          "innerHTML": "<div><img src=\"assets/icon.png\"></div>",
-          "outerHTML": "<div><div><img src=\"assets/icon.png\"></div></div>",
-          "textContent": ""
-        },
-        "moBatches": [
-          [
-            {
-              "addedCount": 1,
-              "removedCount": 0,
-              "targetPath": "$root",
-              "type": "childList"
-            }
-          ],
-          [
-            {
-              "addedCount": 1,
-              "removedCount": 0,
-              "targetPath": "$root/div0",
-              "type": "childList"
-            }
-          ],
-          [
-            {
-              "addedCount": 0,
-              "attributeName": "src",
-              "removedCount": 0,
-              "targetPath": "$root/div0/img0",
-              "type": "attributes"
-            }
-          ]
-        ]
-      }
-    },
-    {
-      "caseId": "attr-016",
-      "category": "attributes",
-      "title": "setAttribute 写入 src 相对字符串保留原值（不解析成绝对 URL）",
-      "armMode": "bridge-over-dom-adapter",
-      "compareMo": true,
-      "diffs": [
-        {
-          "path": "$.moBatchCount",
-          "expected": 4,
-          "actual": 3
-        },
-        {
-          "path": "$.moBatches.length",
-          "expected": 4,
-          "actual": 3
-        },
-        {
-          "path": "$.moBatches[3]",
-          "expected": [
-            {
-              "addedCount": 0,
-              "attributeName": "src",
-              "oldValue": "assets/icon.png",
-              "removedCount": 0,
-              "targetPath": "$root/div0/img0",
-              "type": "attributes"
-            }
-          ]
-        },
-        {
-          "path": "$.moRecordCount",
-          "expected": 4,
-          "actual": 3
-        }
-      ],
-      "expectedSummary": {
-        "caseId": "attr-016",
-        "eventCount": 0,
-        "stepCount": 11,
-        "moBatchCount": 4,
-        "moRecordCount": 4,
-        "checkpointCount": 0,
-        "errorCount": 0,
-        "eventTypes": [],
-        "finalOuterHtml": "<div><div><img src=\"assets/icon.png\"></div></div>",
-        "finalTextContent": "",
-        "finalChecked": null
-      },
-      "actualSummary": {
-        "caseId": "attr-016",
-        "eventCount": 0,
-        "stepCount": 11,
-        "moBatchCount": 3,
-        "moRecordCount": 3,
-        "checkpointCount": 0,
-        "errorCount": 0,
-        "eventTypes": [],
-        "finalOuterHtml": "<div><div><img src=\"assets/icon.png\"></div></div>",
-        "finalTextContent": "",
-        "finalChecked": null
-      },
-      "reproPlan": [
-        {
-          "op": "createElement",
-          "tag": "div",
-          "as": "host",
-          "recordCheckpoint": false
-        },
-        {
-          "op": "appendChild",
-          "targetRef": "$root",
-          "childRef": "host",
-          "recordCheckpoint": false
-        },
-        {
-          "checkpoint": false,
-          "op": "createElement",
-          "tag": "img",
-          "as": "im"
-        },
-        {
-          "checkpoint": false,
-          "op": "appendChild",
-          "targetRef": "host",
-          "childRef": "im"
-        },
-        {
-          "checkpoint": false,
-          "op": "setAttribute",
-          "targetRef": "im",
-          "name": "src",
-          "value": "assets/icon.png"
-        },
-        {
-          "checkpoint": false,
-          "op": "getAttribute",
-          "targetRef": "im",
-          "name": "src"
-        },
-        {
-          "checkpoint": false,
-          "op": "srcGet",
-          "targetRef": "im"
-        },
-        {
-          "checkpoint": false,
-          "op": "setAttribute",
-          "targetRef": "im",
-          "name": "src",
-          "value": "assets/icon.png"
-        },
-        {
-          "checkpoint": false,
-          "op": "getAttribute",
-          "targetRef": "im",
-          "name": "src"
-        },
-        {
-          "checkpoint": false,
-          "op": "snapshot",
-          "targetRef": "im"
-        },
-        {
-          "op": "snapshot",
-          "targetRef": "host",
-          "recordCheckpoint": false
-        }
-      ],
-      "chromeTraceExcerpt": {
-        "events": [],
-        "finalDom": {
-          "attributes": {},
-          "childCount": 0,
-          "classTokens": [],
-          "dataset": {},
-          "innerHTML": "<div><img src=\"assets/icon.png\"></div>",
-          "outerHTML": "<div><div><img src=\"assets/icon.png\"></div></div>",
-          "textContent": ""
-        },
-        "moBatches": [
-          [
-            {
-              "addedCount": 1,
-              "removedCount": 0,
-              "targetPath": "$root",
-              "type": "childList"
-            }
-          ],
-          [
-            {
-              "addedCount": 1,
-              "removedCount": 0,
-              "targetPath": "$root/div0",
-              "type": "childList"
-            }
-          ],
-          [
-            {
-              "addedCount": 0,
-              "attributeName": "src",
-              "removedCount": 0,
-              "targetPath": "$root/div0/img0",
-              "type": "attributes"
-            }
-          ],
-          [
-            {
-              "addedCount": 0,
-              "attributeName": "src",
-              "oldValue": "assets/icon.png",
-              "removedCount": 0,
-              "targetPath": "$root/div0/img0",
-              "type": "attributes"
-            }
-          ]
-        ]
-      },
-      "bridgeTraceExcerpt": {
-        "events": [],
-        "finalDom": {
-          "attributes": {},
-          "childCount": 0,
-          "classTokens": [],
-          "dataset": {},
-          "innerHTML": "<div><img src=\"assets/icon.png\"></div>",
-          "outerHTML": "<div><div><img src=\"assets/icon.png\"></div></div>",
-          "textContent": ""
-        },
-        "moBatches": [
-          [
-            {
-              "addedCount": 1,
-              "removedCount": 0,
-              "targetPath": "$root",
-              "type": "childList"
-            }
-          ],
-          [
-            {
-              "addedCount": 1,
-              "removedCount": 0,
-              "targetPath": "$root/div0",
-              "type": "childList"
-            }
-          ],
-          [
-            {
-              "addedCount": 0,
-              "attributeName": "src",
-              "removedCount": 0,
-              "targetPath": "$root/div0/img0",
-              "type": "attributes"
-            }
-          ]
-        ]
-      }
-    },
-    {
-      "caseId": "html-010",
-      "category": "innerhtml",
-      "title": "innerHTML 纯文本无标签无实体：走 textOnly 快路径且 DOM 为单个文本节点",
-      "armMode": "pure-js-bridge-core",
-      "compareMo": false,
-      "diffs": [
-        {
-          "path": "$.steps[7].value",
-          "expected": false,
-          "actual": true
-        },
-        {
-          "path": "$.steps[9].value",
-          "expected": false,
-          "actual": true
-        }
-      ],
-      "expectedSummary": {
-        "caseId": "html-010",
-        "eventCount": 0,
-        "stepCount": 11,
-        "moBatchCount": 0,
-        "moRecordCount": 0,
-        "checkpointCount": 0,
-        "errorCount": 0,
-        "eventTypes": [],
-        "finalOuterHtml": "<div><div>纯文本 123</div></div>",
-        "finalTextContent": "纯文本 123",
-        "finalChecked": null
-      },
-      "actualSummary": {
-        "caseId": "html-010",
-        "eventCount": 0,
-        "stepCount": 11,
-        "moBatchCount": 0,
-        "moRecordCount": 0,
-        "checkpointCount": 0,
-        "errorCount": 0,
-        "eventTypes": [],
-        "finalOuterHtml": "<div><div>纯文本 123</div></div>",
-        "finalTextContent": "纯文本 123",
-        "finalChecked": null
-      },
-      "reproPlan": [
-        {
-          "op": "createElement",
-          "tag": "div",
-          "as": "host",
-          "recordCheckpoint": false
-        },
-        {
-          "op": "appendChild",
-          "targetRef": "$root",
-          "childRef": "host",
-          "recordCheckpoint": false
-        },
-        {
-          "checkpoint": false,
-          "op": "setInnerHTML",
-          "targetRef": "host",
-          "html": "<b>old</b>"
-        },
-        {
-          "checkpoint": false,
-          "op": "setInnerHTML",
-          "targetRef": "host",
-          "html": "纯文本 123"
-        },
-        {
-          "checkpoint": false,
-          "op": "textContentGet",
-          "targetRef": "host"
-        },
-        {
-          "checkpoint": false,
-          "op": "getInnerHTML",
-          "targetRef": "host"
-        },
-        {
-          "checkpoint": false,
-          "op": "outerHTMLGet",
-          "targetRef": "host"
-        },
-        {
-          "checkpoint": false,
-          "op": "textContentIdentityCheck",
-          "targetRef": "host"
-        },
-        {
-          "checkpoint": false,
-          "op": "setInnerHTML",
-          "targetRef": "host",
-          "html": "纯文本 123"
-        },
-        {
-          "checkpoint": false,
-          "op": "textContentIdentityCheck",
-          "targetRef": "host"
-        },
-        {
-          "op": "snapshot",
-          "targetRef": "host",
-          "recordCheckpoint": false
-        }
-      ],
-      "chromeTraceExcerpt": {
-        "events": [],
-        "finalDom": {
-          "attributes": {},
-          "childCount": 0,
-          "classTokens": [],
-          "dataset": {},
-          "innerHTML": "<div>纯文本 123</div>",
-          "outerHTML": "<div><div>纯文本 123</div></div>",
-          "textContent": "纯文本 123"
-        },
-        "moBatches": [
-          [
-            {
-              "addedCount": 1,
-              "removedCount": 0,
-              "targetPath": "$root",
-              "type": "childList"
-            }
-          ],
-          [
-            {
-              "addedCount": 1,
-              "removedCount": 0,
-              "targetPath": "$root/div0",
-              "type": "childList"
-            }
-          ],
-          [
-            {
-              "addedCount": 1,
-              "removedCount": 1,
-              "targetPath": "$root/div0",
-              "type": "childList"
-            }
-          ],
-          [
-            {
-              "addedCount": 1,
-              "removedCount": 1,
-              "targetPath": "$root/div0",
-              "type": "childList"
-            }
-          ],
-          [
-            {
-              "addedCount": 1,
-              "removedCount": 1,
-              "targetPath": "$root/div0",
-              "type": "childList"
-            }
-          ],
-          [
-            {
-              "addedCount": 1,
-              "removedCount": 1,
-              "targetPath": "$root/div0",
-              "type": "childList"
-            }
-          ]
-        ]
-      },
-      "bridgeTraceExcerpt": {
-        "events": [],
-        "finalDom": {
-          "attributes": {},
-          "childCount": 0,
-          "classTokens": [],
-          "dataset": {},
-          "innerHTML": "<div>纯文本 123</div>",
-          "outerHTML": "<div><div>纯文本 123</div></div>",
-          "textContent": "纯文本 123"
-        },
-        "moBatches": [
-          [
-            {
-              "addedCount": 1,
-              "removedCount": 0,
-              "targetPath": "$root",
-              "type": "childList"
-            }
-          ],
-          [
-            {
-              "addedCount": 1,
-              "removedCount": 0,
-              "targetPath": "$root/div0",
-              "type": "childList"
-            }
-          ],
-          [
-            {
-              "addedCount": 0,
-              "removedCount": 1,
-              "targetPath": "$root/div0",
-              "type": "childList"
-            },
-            {
-              "addedCount": 1,
-              "removedCount": 0,
-              "targetPath": "$root/div0",
-              "type": "childList"
-            }
-          ]
-        ]
-      }
-    },
-    {
-      "caseId": "html-015",
-      "category": "innerhtml",
-      "title": "textContent 同值连续写入复用唯一 Text 节点且不破坏引用",
-      "armMode": "pure-js-bridge-core",
-      "compareMo": false,
-      "diffs": [
-        {
-          "path": "$.steps[3].value",
-          "expected": false,
-          "actual": true
-        }
-      ],
-      "expectedSummary": {
-        "caseId": "html-015",
-        "eventCount": 0,
-        "stepCount": 9,
-        "moBatchCount": 0,
-        "moRecordCount": 0,
-        "checkpointCount": 0,
-        "errorCount": 0,
-        "eventTypes": [],
-        "finalOuterHtml": "<div><div></div></div>",
-        "finalTextContent": "",
-        "finalChecked": null
-      },
-      "actualSummary": {
-        "caseId": "html-015",
-        "eventCount": 0,
-        "stepCount": 9,
-        "moBatchCount": 0,
-        "moRecordCount": 0,
-        "checkpointCount": 0,
-        "errorCount": 0,
-        "eventTypes": [],
-        "finalOuterHtml": "<div><div></div></div>",
-        "finalTextContent": "",
-        "finalChecked": null
-      },
-      "reproPlan": [
-        {
-          "op": "createElement",
-          "tag": "div",
-          "as": "host",
-          "recordCheckpoint": false
-        },
-        {
-          "op": "appendChild",
-          "targetRef": "$root",
-          "childRef": "host",
-          "recordCheckpoint": false
-        },
-        {
-          "checkpoint": false,
-          "op": "textContentSet",
-          "targetRef": "host",
-          "value": "stable"
-        },
-        {
-          "checkpoint": false,
-          "op": "textContentIdentityCheck",
-          "targetRef": "host"
-        },
-        {
-          "checkpoint": false,
-          "op": "textContentGet",
-          "targetRef": "host"
-        },
-        {
-          "checkpoint": false,
-          "op": "textContentSet",
-          "targetRef": "host",
-          "value": ""
-        },
-        {
-          "checkpoint": false,
-          "op": "textContentGet",
-          "targetRef": "host"
-        },
-        {
-          "checkpoint": false,
-          "op": "outerHTMLGet",
-          "targetRef": "host"
-        },
-        {
-          "op": "snapshot",
-          "targetRef": "host",
-          "recordCheckpoint": false
-        }
-      ],
-      "chromeTraceExcerpt": {
-        "events": [],
-        "finalDom": {
-          "attributes": {},
-          "childCount": 0,
-          "classTokens": [],
-          "dataset": {},
-          "innerHTML": "<div></div>",
-          "outerHTML": "<div><div></div></div>",
-          "textContent": ""
-        },
-        "moBatches": [
-          [
-            {
-              "addedCount": 1,
-              "removedCount": 0,
-              "targetPath": "$root",
-              "type": "childList"
-            }
-          ],
-          [
-            {
-              "addedCount": 1,
-              "removedCount": 0,
-              "targetPath": "$root/div0",
-              "type": "childList"
-            }
-          ],
-          [
-            {
-              "addedCount": 1,
-              "removedCount": 1,
-              "targetPath": "$root/div0",
-              "type": "childList"
-            }
-          ],
-          [
-            {
-              "addedCount": 0,
-              "removedCount": 1,
-              "targetPath": "$root/div0",
-              "type": "childList"
-            }
-          ]
-        ]
-      },
-      "bridgeTraceExcerpt": {
-        "events": [],
-        "finalDom": {
-          "attributes": {},
-          "childCount": 0,
-          "classTokens": [],
-          "dataset": {},
-          "innerHTML": "<div></div>",
-          "outerHTML": "<div><div></div></div>",
-          "textContent": ""
-        },
-        "moBatches": [
-          [
-            {
-              "addedCount": 1,
-              "removedCount": 0,
-              "targetPath": "$root",
-              "type": "childList"
-            }
-          ],
-          [
-            {
-              "addedCount": 1,
-              "removedCount": 0,
-              "targetPath": "$root/div0",
-              "type": "childList"
-            }
-          ],
-          [
-            {
-              "addedCount": 0,
-              "removedCount": 1,
-              "targetPath": "$root/div0",
-              "type": "childList"
-            }
-          ]
-        ]
-      }
-    },
-    {
       "caseId": "html-026",
       "category": "innerhtml",
       "title": "innerHTML 中 data URI 内联样式分号不截断且属性可读",
@@ -4940,540 +1691,42 @@
           ]
         ]
       }
-    },
-    {
-      "caseId": "geo-008",
-      "category": "geometry",
-      "title": "写入宽高相同的 setAttribute 后 rect 保持不变且偏移量稳定",
-      "armMode": "pure-js-bridge-core",
-      "compareMo": true,
-      "diffs": [
-        {
-          "path": "$.moBatchCount",
-          "expected": 3,
-          "actual": 2
-        },
-        {
-          "path": "$.moBatches.length",
-          "expected": 3,
-          "actual": 2
-        },
-        {
-          "path": "$.moBatches[2]",
-          "expected": [
-            {
-              "addedCount": 0,
-              "attributeName": "style",
-              "oldValue": "position:absolute;left:33px;top:44px;width:64px;height:28px;padding:0;border:0;box-sizing:border-box",
-              "removedCount": 0,
-              "targetPath": "$root/div0",
-              "type": "attributes"
-            }
-          ]
-        },
-        {
-          "path": "$.moRecordCount",
-          "expected": 3,
-          "actual": 2
-        }
-      ],
-      "expectedSummary": {
-        "caseId": "geo-008",
-        "eventCount": 0,
-        "stepCount": 7,
-        "moBatchCount": 3,
-        "moRecordCount": 3,
-        "checkpointCount": 0,
-        "errorCount": 0,
-        "eventTypes": [],
-        "finalOuterHtml": "<div><div style=\"border:0;box-sizing:border-box;height:28px;left:33px;padding:0;position:absolute;top:44px;width:64px\"></div></div>",
-        "finalTextContent": "",
-        "finalChecked": null
-      },
-      "actualSummary": {
-        "caseId": "geo-008",
-        "eventCount": 0,
-        "stepCount": 7,
-        "moBatchCount": 2,
-        "moRecordCount": 2,
-        "checkpointCount": 0,
-        "errorCount": 0,
-        "eventTypes": [],
-        "finalOuterHtml": "<div><div style=\"border:0;box-sizing:border-box;height:28px;left:33px;padding:0;position:absolute;top:44px;width:64px\"></div></div>",
-        "finalTextContent": "",
-        "finalChecked": null
-      },
-      "reproPlan": [
-        {
-          "op": "createElement",
-          "tag": "div",
-          "as": "host",
-          "recordCheckpoint": false
-        },
-        {
-          "op": "appendChild",
-          "targetRef": "$root",
-          "childRef": "host",
-          "recordCheckpoint": false
-        },
-        {
-          "checkpoint": false,
-          "op": "setAttribute",
-          "targetRef": "host",
-          "name": "style",
-          "value": "position:absolute;left:33px;top:44px;width:64px;height:28px;padding:0;border:0;box-sizing:border-box"
-        },
-        {
-          "checkpoint": false,
-          "op": "geometryGet",
-          "targetRef": "host"
-        },
-        {
-          "checkpoint": false,
-          "op": "setAttribute",
-          "targetRef": "host",
-          "name": "style",
-          "value": "position:absolute;left:33px;top:44px;width:64px;height:28px;padding:0;border:0;box-sizing:border-box"
-        },
-        {
-          "checkpoint": false,
-          "op": "geometryGet",
-          "targetRef": "host"
-        },
-        {
-          "op": "snapshot",
-          "targetRef": "host",
-          "recordCheckpoint": false
-        }
-      ],
-      "chromeTraceExcerpt": {
-        "events": [],
-        "finalDom": {
-          "attributes": {},
-          "childCount": 0,
-          "classTokens": [],
-          "dataset": {},
-          "innerHTML": "<div style=\"border:0;box-sizing:border-box;height:28px;left:33px;padding:0;position:absolute;top:44px;width:64px\"></div>",
-          "outerHTML": "<div><div style=\"border:0;box-sizing:border-box;height:28px;left:33px;padding:0;position:absolute;top:44px;width:64px\"></div></div>",
-          "textContent": ""
-        },
-        "moBatches": [
-          [
-            {
-              "addedCount": 1,
-              "removedCount": 0,
-              "targetPath": "$root",
-              "type": "childList"
-            }
-          ],
-          [
-            {
-              "addedCount": 0,
-              "attributeName": "style",
-              "removedCount": 0,
-              "targetPath": "$root/div0",
-              "type": "attributes"
-            }
-          ],
-          [
-            {
-              "addedCount": 0,
-              "attributeName": "style",
-              "oldValue": "position:absolute;left:33px;top:44px;width:64px;height:28px;padding:0;border:0;box-sizing:border-box",
-              "removedCount": 0,
-              "targetPath": "$root/div0",
-              "type": "attributes"
-            }
-          ]
-        ]
-      },
-      "bridgeTraceExcerpt": {
-        "events": [],
-        "finalDom": {
-          "attributes": {},
-          "childCount": 0,
-          "classTokens": [],
-          "dataset": {},
-          "innerHTML": "<div style=\"border:0;box-sizing:border-box;height:28px;left:33px;padding:0;position:absolute;top:44px;width:64px\"></div>",
-          "outerHTML": "<div><div style=\"border:0;box-sizing:border-box;height:28px;left:33px;padding:0;position:absolute;top:44px;width:64px\"></div></div>",
-          "textContent": ""
-        },
-        "moBatches": [
-          [
-            {
-              "addedCount": 1,
-              "removedCount": 0,
-              "targetPath": "$root",
-              "type": "childList"
-            }
-          ],
-          [
-            {
-              "addedCount": 0,
-              "attributeName": "style",
-              "removedCount": 0,
-              "targetPath": "$root/div0",
-              "type": "attributes"
-            }
-          ]
-        ]
-      }
-    },
-    {
-      "caseId": "geo-008",
-      "category": "geometry",
-      "title": "写入宽高相同的 setAttribute 后 rect 保持不变且偏移量稳定",
-      "armMode": "bridge-over-dom-adapter",
-      "compareMo": true,
-      "diffs": [
-        {
-          "path": "$.moBatchCount",
-          "expected": 3,
-          "actual": 2
-        },
-        {
-          "path": "$.moBatches.length",
-          "expected": 3,
-          "actual": 2
-        },
-        {
-          "path": "$.moBatches[2]",
-          "expected": [
-            {
-              "addedCount": 0,
-              "attributeName": "style",
-              "oldValue": "position:absolute;left:33px;top:44px;width:64px;height:28px;padding:0;border:0;box-sizing:border-box",
-              "removedCount": 0,
-              "targetPath": "$root/div0",
-              "type": "attributes"
-            }
-          ]
-        },
-        {
-          "path": "$.moRecordCount",
-          "expected": 3,
-          "actual": 2
-        }
-      ],
-      "expectedSummary": {
-        "caseId": "geo-008",
-        "eventCount": 0,
-        "stepCount": 7,
-        "moBatchCount": 3,
-        "moRecordCount": 3,
-        "checkpointCount": 0,
-        "errorCount": 0,
-        "eventTypes": [],
-        "finalOuterHtml": "<div><div style=\"border:0;box-sizing:border-box;height:28px;left:33px;padding:0;position:absolute;top:44px;width:64px\"></div></div>",
-        "finalTextContent": "",
-        "finalChecked": null
-      },
-      "actualSummary": {
-        "caseId": "geo-008",
-        "eventCount": 0,
-        "stepCount": 7,
-        "moBatchCount": 2,
-        "moRecordCount": 2,
-        "checkpointCount": 0,
-        "errorCount": 0,
-        "eventTypes": [],
-        "finalOuterHtml": "<div><div style=\"border:0;box-sizing:border-box;height:28px;left:33px;padding:0;position:absolute;top:44px;width:64px\"></div></div>",
-        "finalTextContent": "",
-        "finalChecked": null
-      },
-      "reproPlan": [
-        {
-          "op": "createElement",
-          "tag": "div",
-          "as": "host",
-          "recordCheckpoint": false
-        },
-        {
-          "op": "appendChild",
-          "targetRef": "$root",
-          "childRef": "host",
-          "recordCheckpoint": false
-        },
-        {
-          "checkpoint": false,
-          "op": "setAttribute",
-          "targetRef": "host",
-          "name": "style",
-          "value": "position:absolute;left:33px;top:44px;width:64px;height:28px;padding:0;border:0;box-sizing:border-box"
-        },
-        {
-          "checkpoint": false,
-          "op": "geometryGet",
-          "targetRef": "host"
-        },
-        {
-          "checkpoint": false,
-          "op": "setAttribute",
-          "targetRef": "host",
-          "name": "style",
-          "value": "position:absolute;left:33px;top:44px;width:64px;height:28px;padding:0;border:0;box-sizing:border-box"
-        },
-        {
-          "checkpoint": false,
-          "op": "geometryGet",
-          "targetRef": "host"
-        },
-        {
-          "op": "snapshot",
-          "targetRef": "host",
-          "recordCheckpoint": false
-        }
-      ],
-      "chromeTraceExcerpt": {
-        "events": [],
-        "finalDom": {
-          "attributes": {},
-          "childCount": 0,
-          "classTokens": [],
-          "dataset": {},
-          "innerHTML": "<div style=\"border:0;box-sizing:border-box;height:28px;left:33px;padding:0;position:absolute;top:44px;width:64px\"></div>",
-          "outerHTML": "<div><div style=\"border:0;box-sizing:border-box;height:28px;left:33px;padding:0;position:absolute;top:44px;width:64px\"></div></div>",
-          "textContent": ""
-        },
-        "moBatches": [
-          [
-            {
-              "addedCount": 1,
-              "removedCount": 0,
-              "targetPath": "$root",
-              "type": "childList"
-            }
-          ],
-          [
-            {
-              "addedCount": 0,
-              "attributeName": "style",
-              "removedCount": 0,
-              "targetPath": "$root/div0",
-              "type": "attributes"
-            }
-          ],
-          [
-            {
-              "addedCount": 0,
-              "attributeName": "style",
-              "oldValue": "position:absolute;left:33px;top:44px;width:64px;height:28px;padding:0;border:0;box-sizing:border-box",
-              "removedCount": 0,
-              "targetPath": "$root/div0",
-              "type": "attributes"
-            }
-          ]
-        ]
-      },
-      "bridgeTraceExcerpt": {
-        "events": [],
-        "finalDom": {
-          "attributes": {},
-          "childCount": 0,
-          "classTokens": [],
-          "dataset": {},
-          "innerHTML": "<div style=\"border:0;box-sizing:border-box;height:28px;left:33px;padding:0;position:absolute;top:44px;width:64px\"></div>",
-          "outerHTML": "<div><div style=\"border:0;box-sizing:border-box;height:28px;left:33px;padding:0;position:absolute;top:44px;width:64px\"></div></div>",
-          "textContent": ""
-        },
-        "moBatches": [
-          [
-            {
-              "addedCount": 1,
-              "removedCount": 0,
-              "targetPath": "$root",
-              "type": "childList"
-            }
-          ],
-          [
-            {
-              "addedCount": 0,
-              "attributeName": "style",
-              "removedCount": 0,
-              "targetPath": "$root/div0",
-              "type": "attributes"
-            }
-          ]
-        ]
-      }
     }
   ],
   "findings": [
     {
       "id": "D-ATTR-01",
-      "title": "同值短路跳过 W3C MutationObserver 属性记录（与 Chrome MO 批次计数不一致）",
-      "severity": "P2（设计取舍，需 M2 门口径裁决）",
+      "title": "同值写入 / classList update steps 未到达宿主存储或未投递 MutationObserver 属性记录（M348 修复后回归）",
+      "severity": "P2",
       "affectedArmModes": [
-        "pure-js-bridge-core",
         "bridge-over-dom-adapter"
       ],
       "affectedCaseIds": [
-        "attr-002",
-        "attr-013",
-        "attr-015",
-        "attr-016",
         "cl-005",
         "cl-012",
-        "cl-013",
-        "ds-014",
-        "geo-008"
+        "cl-013"
       ],
       "caseIdsByArm": {
-        "pure-js-bridge-core": [
-          "attr-002",
-          "attr-013",
-          "attr-015",
-          "attr-016",
-          "cl-005",
-          "cl-013",
-          "ds-014",
-          "geo-008"
-        ],
         "bridge-over-dom-adapter": [
-          "attr-002",
-          "attr-015",
-          "attr-016",
           "cl-005",
           "cl-012",
-          "cl-013",
-          "ds-014",
-          "geo-008"
+          "cl-013"
         ]
       },
       "affectedPairs": [
-        "bridge-over-dom-adapter::attr-002",
-        "bridge-over-dom-adapter::attr-015",
-        "bridge-over-dom-adapter::attr-016",
         "bridge-over-dom-adapter::cl-005",
         "bridge-over-dom-adapter::cl-012",
-        "bridge-over-dom-adapter::cl-013",
-        "bridge-over-dom-adapter::ds-014",
-        "bridge-over-dom-adapter::geo-008",
-        "pure-js-bridge-core::attr-002",
-        "pure-js-bridge-core::attr-013",
-        "pure-js-bridge-core::attr-015",
-        "pure-js-bridge-core::attr-016",
-        "pure-js-bridge-core::cl-005",
-        "pure-js-bridge-core::cl-013",
-        "pure-js-bridge-core::ds-014",
-        "pure-js-bridge-core::geo-008"
+        "bridge-over-dom-adapter::cl-013"
       ],
-      "mismatchCount": 16,
-      "location": "audit/src/dom-bridge/value-guards.mjs:855-883（setAttributeGuarded 同值早退）、:1347-1359（createGuardedClassList 集合相等早退）、applyAttributeDiff 复用同值早退",
-      "rootCause": "Chrome DOM 规范规定：即便 `setAttribute(\"title\",\"same\")` 与当前值相同、`classList.add` 添加已存在的类、`applyAttributeDiff` 写同值属性，Chrome **仍会**投递 `MutationObserver` 记录（但可不重算布局/样式）。桥 `value-guards` 做同值短路（`unchangedResult(\"same-value\")`）跳过一切变更通知（`docs/05 §6.3.2` 已声明的性能取舍：9 款游戏 `new MutationObserver` 源码实测为 0）。因此 MO 维度（批次计数 / 批内属性记录条数与 `oldValue`）与 Chrome 不一致，而 DOM 最终属性值一致。注：在 pure-js-bridge-core、bridge-over-dom-adapter 臂上均观测到该差异。",
-      "suggestedFix": "保持引擎内部 layout/paint 短路不动；若 M2 门要求 W3C MutationObserver 严格一致，则在独立轻量 W3C `MutationObserver` 缓冲中补记同值 `attributes` 记录（与 layout 脏解耦），或明确 M2 P0 口径不含 MO 批次计数。",
+      "mismatchCount": 3,
+      "location": "audit/src/dom-bridge/value-guards.mjs（setAttributeGuarded / removeAttributeGuarded / createGuardedClassList / applyAttributeDiff 的宿主存储写回）与 audit/tools/dom-p0-verify/pure-mo.mjs（同值写入与 class 记录投递）",
+      "rootCause": "Chrome DOM 规范规定：即便 `setAttribute(\"title\",\"same\")` 与当前值相同、`classList.add` 添加已存在的类、`applyAttributeDiff` 写同值属性，Chrome **仍会**投递 `MutationObserver` attributes 记录（oldValue 为操作前的原始属性串）；DOMTokenList update steps 则当 class 属性存在或 token 集合非空时投递一条 attributes 记录，两者都不存在时 update steps 早退不投递任何记录。M348 已让桥对齐该语义：`value-guards` 在同值 `setAttribute` / classList update steps 时仍写宿主存储（`attrs`/`_id`/`_classAttr`），同时保持 `changed:false` / `dirty:'none'` / 不调 `markDirty`/`recordMutation`、不重载图片的短路契约；`pure-mo` 由宿主存储写入产生记录，并把一次受守卫 class 调用内的中间写入合并为单条记录。若该规则再次命中，说明同值宿主存储写回或 pure-mo 投递发生了回归（DOM 终值仍一致、仅 MO 批次/oldValue 不一致）。注：在 bridge-over-dom-adapter 臂上均观测到该差异。",
+      "suggestedFix": "检查 `value-guards` 同值分支是否仍调用宿主存储写入（`applyAttributeValue` / `_classAttr` 写回）并保持 `unchangedResult('same-value')` 短路（不新增 dirty/mutation 钩子）；检查 `attr-013` 的 `_id` wrapId、`applyAttributeDiff` 同值键写回与 `pure-mo` 的 class 记录合并作用域（`__runClassRecordScope`）是否被破坏。不要回退到「同值完全不写宿主存储」的旧纯短路语义。",
       "reproExamples": [
         {
-          "caseId": "ds-014",
-          "armMode": "pure-js-bridge-core",
-          "title": "dataset 连写同值与改值对 data-* 属性与 MO 的影响",
-          "reproSteps": [
-            {
-              "op": "createElement",
-              "tag": "div",
-              "as": "host",
-              "recordCheckpoint": false
-            },
-            {
-              "op": "appendChild",
-              "targetRef": "$root",
-              "childRef": "host",
-              "recordCheckpoint": false
-            },
-            {
-              "checkpoint": false,
-              "op": "datasetSet",
-              "targetRef": "host",
-              "key": "counter",
-              "value": 1
-            },
-            {
-              "checkpoint": false,
-              "op": "microtaskCheckpoint"
-            },
-            {
-              "checkpoint": false,
-              "op": "datasetSet",
-              "targetRef": "host",
-              "key": "counter",
-              "value": 1
-            },
-            {
-              "checkpoint": false,
-              "op": "microtaskCheckpoint"
-            },
-            {
-              "checkpoint": false,
-              "op": "datasetSet",
-              "targetRef": "host",
-              "key": "counter",
-              "value": 2
-            },
-            {
-              "checkpoint": false,
-              "op": "microtaskCheckpoint"
-            },
-            {
-              "checkpoint": false,
-              "op": "getAttribute",
-              "targetRef": "host",
-              "name": "data-counter"
-            },
-            {
-              "op": "snapshot",
-              "targetRef": "host",
-              "recordCheckpoint": false
-            }
-          ],
-          "diffs": [
-            {
-              "path": "$.moBatchCount",
-              "expected": 4,
-              "actual": 3
-            },
-            {
-              "path": "$.moBatches.length",
-              "expected": 4,
-              "actual": 3
-            },
-            {
-              "path": "$.moBatches[3]",
-              "expected": [
-                {
-                  "addedCount": 0,
-                  "attributeName": "data-counter",
-                  "oldValue": "1",
-                  "removedCount": 0,
-                  "targetPath": "$root/div0",
-                  "type": "attributes"
-                }
-              ]
-            },
-            {
-              "path": "$.moRecordCount",
-              "expected": 4,
-              "actual": 3
-            },
-            {
-              "path": "$.steps[5].moBatchCountSoFar",
-              "expected": 3,
-              "actual": 2
-            },
-            {
-              "path": "$.steps[7].moBatchCountSoFar",
-              "expected": 4,
-              "actual": 3
-            }
-          ],
-          "chromeEvents": [],
-          "bridgeEvents": [],
-          "chromeOuterHtml": "<div><div data-counter=\"2\"></div></div>",
-          "bridgeOuterHtml": "<div><div data-counter=\"2\"></div></div>"
-        },
-        {
-          "caseId": "ds-014",
+          "caseId": "cl-005",
           "armMode": "bridge-over-dom-adapter",
-          "title": "dataset 连写同值与改值对 data-* 属性与 MO 的影响",
+          "title": "classList.add 重复添加已有类不改变顺序也不新增重复项",
           "reproSteps": [
             {
               "op": "createElement",
@@ -5489,42 +1742,43 @@
             },
             {
               "checkpoint": false,
-              "op": "datasetSet",
+              "op": "classList",
               "targetRef": "host",
-              "key": "counter",
-              "value": 1
+              "method": "add",
+              "args": [
+                "x",
+                "y"
+              ]
             },
             {
               "checkpoint": false,
-              "op": "microtaskCheckpoint"
-            },
-            {
-              "checkpoint": false,
-              "op": "datasetSet",
+              "op": "classList",
               "targetRef": "host",
-              "key": "counter",
-              "value": 1
+              "method": "add",
+              "args": [
+                "x"
+              ]
             },
             {
               "checkpoint": false,
-              "op": "microtaskCheckpoint"
-            },
-            {
-              "checkpoint": false,
-              "op": "datasetSet",
+              "op": "classList",
               "targetRef": "host",
-              "key": "counter",
-              "value": 2
+              "method": "add",
+              "args": [
+                "x",
+                "y",
+                "z"
+              ]
             },
             {
               "checkpoint": false,
-              "op": "microtaskCheckpoint"
+              "op": "classNameGet",
+              "targetRef": "host"
             },
             {
               "checkpoint": false,
-              "op": "getAttribute",
-              "targetRef": "host",
-              "name": "data-counter"
+              "op": "snapshot",
+              "targetRef": "host"
             },
             {
               "op": "snapshot",
@@ -5548,8 +1802,8 @@
               "expected": [
                 {
                   "addedCount": 0,
-                  "attributeName": "data-counter",
-                  "oldValue": "1",
+                  "attributeName": "class",
+                  "oldValue": "x y",
                   "removedCount": 0,
                   "targetPath": "$root/div0",
                   "type": "attributes"
@@ -5560,31 +1814,20 @@
               "path": "$.moRecordCount",
               "expected": 4,
               "actual": 3
-            },
-            {
-              "path": "$.steps[5].moBatchCountSoFar",
-              "expected": 3,
-              "actual": 2
-            },
-            {
-              "path": "$.steps[7].moBatchCountSoFar",
-              "expected": 4,
-              "actual": 3
             }
           ],
           "chromeEvents": [],
           "bridgeEvents": [],
-          "chromeOuterHtml": "<div><div data-counter=\"2\"></div></div>",
-          "bridgeOuterHtml": "<div><div data-counter=\"2\"></div></div>"
+          "chromeOuterHtml": "<div><div class=\"x y z\"></div></div>",
+          "bridgeOuterHtml": "<div><div class=\"x y z\"></div></div>"
         }
       ]
     },
     {
       "id": "D-CL-01",
-      "title": "setAttribute(\"class\", ...) 与 className setter 把 class 压平为去重 token 序列，丢失原始字符串空白/重复项/顺序语义",
-      "severity": "P2（宿主类模型设计差异）",
+      "title": "class 属性原文与 classList token 模型不对齐（M348 修复后回归：getAttribute/outerHTML 丢原文或 classList 误去重/误保留重复）",
+      "severity": "P2",
       "affectedArmModes": [
-        "pure-js-bridge-core",
         "bridge-over-dom-adapter"
       ],
       "affectedCaseIds": [
@@ -5593,10 +1836,6 @@
         "cl-017"
       ],
       "caseIdsByArm": {
-        "pure-js-bridge-core": [
-          "cl-004",
-          "cl-014"
-        ],
         "bridge-over-dom-adapter": [
           "cl-004",
           "cl-014",
@@ -5606,115 +1845,13 @@
       "affectedPairs": [
         "bridge-over-dom-adapter::cl-004",
         "bridge-over-dom-adapter::cl-014",
-        "bridge-over-dom-adapter::cl-017",
-        "pure-js-bridge-core::cl-004",
-        "pure-js-bridge-core::cl-014"
+        "bridge-over-dom-adapter::cl-017"
       ],
-      "mismatchCount": 5,
-      "location": "audit/src/dom-bridge/value-guards.mjs:861-872（setAttributeGuarded class 分支）与 :962（`delete node.attrs.class`）",
-      "rootCause": "Chrome 中 `class` 是普通字符串内容属性：`setAttribute(\"class\", \" b  a b \")` 后 `getAttribute(\"class\")` 保留字面 `\" b  a b \"`（`classList` token 集合另算为 `[\"b\",\"a\"]`）；`\"alpha beta\"` 改为 `\"beta alpha\"` 会更新字符串顺序。桥 `setAttributeGuarded` 用 `parseClassTokens` 去重后只存 `_classes` Set 并 `delete node.attrs.class`，序列化时输出规范化 token 串（`\"b a\"`、`\"alpha beta\"`）。这是 `UINode` 以 Set 存类名的架构取舍。",
-      "suggestedFix": "若需严格对齐 `getAttribute(\"class\")`/`outerHTML` 字符串，可在 `attrs.class` 额外缓存原始赋值字符串（`classList` 写操作时更新为 token 序列串）；若 M2 门只关心 token 集合语义，可声明为已知宿主模型差异。",
+      "mismatchCount": 3,
+      "location": "audit/src/dom-bridge/value-guards.mjs（setAttributeGuarded / removeAttributeGuarded / createGuardedClassList 的 `_classAttr` 原文写回）与 audit/tools/dom-p0-verify/{host-adapter,serializer,pure-mo,bridge-backends}.mjs（`_classAttr` 原文存储/读回/序列化/MO 记录）",
+      "rootCause": "Chrome 中 `class` 是普通字符串内容属性：`setAttribute(\"class\", \" b  a b \")` 后 `getAttribute(\"class\")`/`className` 保留字面 `\" b  a b \"`（`classList` token 集合另算为去重有序的 `[\"b\",\"a\"]`）；`classList` 的 DOMTokenList update steps 会把 `class` 重写为 token 序列串（`\"b a\"`）；`outerHTML`/属性快照只折叠 HTML 空白、不去重（`\"b a b\"`）。M348 宿主模型：声明 own `_classAttr` 字段的宿主（`MemoryUINode`，`undefined` = 属性不存在）保存原始赋值串，`_classes` 仍是去重有序 token Set 且 `attrs.class` 仍缺席；序列化读原文折叠空白不去重，无原文时回退 `_classes`。若该规则再次命中，说明 `_classAttr` 原文写回/读回或序列化被改回旧的 Set-only 压平模型。",
+      "suggestedFix": "确认守卫写入路径（setAttributeGuarded / removeAttributeGuarded / createGuardedClassList）每次受守卫调用只写一次 `_classAttr`（`setAttribute` 写原串、`removeAttribute` 清为 undefined、classList update steps 写 token 序列串）；确认 `host-adapter` 的 getAttribute/className/hasAttribute/getAttributeNames 与 `bridge-backends.readClassName/attributesOf`、`serializer` 原文读回与空白折叠不去重语义未被破坏。",
       "reproExamples": [
-        {
-          "caseId": "cl-004",
-          "armMode": "pure-js-bridge-core",
-          "title": "setAttribute class 含多空格与重复 token：token 集合去重但属性原文保留在 Chrome",
-          "reproSteps": [
-            {
-              "op": "createElement",
-              "tag": "div",
-              "as": "host",
-              "recordCheckpoint": false
-            },
-            {
-              "op": "appendChild",
-              "targetRef": "$root",
-              "childRef": "host",
-              "recordCheckpoint": false
-            },
-            {
-              "checkpoint": false,
-              "op": "setAttribute",
-              "targetRef": "host",
-              "name": "class",
-              "value": " b  a b "
-            },
-            {
-              "checkpoint": false,
-              "op": "classList",
-              "targetRef": "host",
-              "method": "contains",
-              "args": [
-                "b"
-              ]
-            },
-            {
-              "checkpoint": false,
-              "op": "classList",
-              "targetRef": "host",
-              "method": "contains",
-              "args": [
-                "a"
-              ]
-            },
-            {
-              "checkpoint": false,
-              "op": "classNameGet",
-              "targetRef": "host"
-            },
-            {
-              "checkpoint": false,
-              "op": "snapshot",
-              "targetRef": "host"
-            },
-            {
-              "op": "snapshot",
-              "targetRef": "host",
-              "recordCheckpoint": false
-            }
-          ],
-          "diffs": [
-            {
-              "path": "$.finalDom.innerHTML",
-              "expected": "<div class=\"b a b\"></div>",
-              "actual": "<div class=\"b a\"></div>"
-            },
-            {
-              "path": "$.finalDom.outerHTML",
-              "expected": "<div><div class=\"b a b\"></div></div>",
-              "actual": "<div><div class=\"b a\"></div></div>"
-            },
-            {
-              "path": "$.steps[5].value",
-              "expected": " b  a b ",
-              "actual": "b a"
-            },
-            {
-              "path": "$.steps[6].snapshot.attributes.class",
-              "expected": "b a b",
-              "actual": "b a"
-            },
-            {
-              "path": "$.steps[6].snapshot.outerHTML",
-              "expected": "<div class=\"b a b\"></div>",
-              "actual": "<div class=\"b a\"></div>"
-            },
-            {
-              "path": "$.steps[7].snapshot.attributes.class",
-              "expected": "b a b",
-              "actual": "b a"
-            },
-            {
-              "path": "$.steps[7].snapshot.outerHTML",
-              "expected": "<div class=\"b a b\"></div>",
-              "actual": "<div class=\"b a\"></div>"
-            }
-          ],
-          "chromeEvents": [],
-          "bridgeEvents": [],
-          "chromeOuterHtml": "<div><div class=\"b a b\"></div></div>",
-          "bridgeOuterHtml": "<div><div class=\"b a\"></div></div>"
-        },
         {
           "caseId": "cl-004",
           "armMode": "bridge-over-dom-adapter",
@@ -5814,117 +1951,6 @@
           "bridgeEvents": [],
           "chromeOuterHtml": "<div><div class=\"b a b\"></div></div>",
           "bridgeOuterHtml": "<div><div class=\"b a\"></div></div>"
-        }
-      ]
-    },
-    {
-      "id": "D-HTML-03",
-      "title": "textContent 同值赋值后 Text 节点身份保留（UINode 同值短路设计）与 Chrome DOM 替换文本节点行为不同",
-      "severity": "P2（宿主 UINode 已知性能优化，与 Chrome DOM 不同）",
-      "affectedArmModes": [
-        "pure-js-bridge-core"
-      ],
-      "affectedCaseIds": [
-        "html-010",
-        "html-015"
-      ],
-      "caseIdsByArm": {
-        "pure-js-bridge-core": [
-          "html-010",
-          "html-015"
-        ]
-      },
-      "affectedPairs": [
-        "pure-js-bridge-core::html-010",
-        "pure-js-bridge-core::html-015"
-      ],
-      "mismatchCount": 2,
-      "location": "宿主 UINode `textContent` setter 同值早退契约（typora tree.js:4339-4342 及 docs/05 §8.3 明确保留的同值短路）与 innerhtml-bridge textOnly 同值 noop",
-      "rootCause": "Chromium 140 实测：`el.textContent = el.textContent`（同值再赋）会替换旧 Text 节点（`firstChild` 引用变为新节点，`textContentIdentityCheck` 返回 `false`）。宿主 UINode / 桥 `textOnly` 同值短路保留原 Text 节点（返回 `true`）。这是 docs/05 §8.3 为消除 HUD 大量同值无效刷新而刻意设计的性能优化。",
-      "suggestedFix": "保持内部同值短路（不改变文本值与视觉结果）；若 M2 门不检查 Text 节点对象引用恒等性，建议在 P0 口径中显式豁免该引用同一性检查并记录为已知设计取舍。",
-      "reproExamples": [
-        {
-          "caseId": "html-010",
-          "armMode": "pure-js-bridge-core",
-          "title": "innerHTML 纯文本无标签无实体：走 textOnly 快路径且 DOM 为单个文本节点",
-          "reproSteps": [
-            {
-              "op": "createElement",
-              "tag": "div",
-              "as": "host",
-              "recordCheckpoint": false
-            },
-            {
-              "op": "appendChild",
-              "targetRef": "$root",
-              "childRef": "host",
-              "recordCheckpoint": false
-            },
-            {
-              "checkpoint": false,
-              "op": "setInnerHTML",
-              "targetRef": "host",
-              "html": "<b>old</b>"
-            },
-            {
-              "checkpoint": false,
-              "op": "setInnerHTML",
-              "targetRef": "host",
-              "html": "纯文本 123"
-            },
-            {
-              "checkpoint": false,
-              "op": "textContentGet",
-              "targetRef": "host"
-            },
-            {
-              "checkpoint": false,
-              "op": "getInnerHTML",
-              "targetRef": "host"
-            },
-            {
-              "checkpoint": false,
-              "op": "outerHTMLGet",
-              "targetRef": "host"
-            },
-            {
-              "checkpoint": false,
-              "op": "textContentIdentityCheck",
-              "targetRef": "host"
-            },
-            {
-              "checkpoint": false,
-              "op": "setInnerHTML",
-              "targetRef": "host",
-              "html": "纯文本 123"
-            },
-            {
-              "checkpoint": false,
-              "op": "textContentIdentityCheck",
-              "targetRef": "host"
-            },
-            {
-              "op": "snapshot",
-              "targetRef": "host",
-              "recordCheckpoint": false
-            }
-          ],
-          "diffs": [
-            {
-              "path": "$.steps[7].value",
-              "expected": false,
-              "actual": true
-            },
-            {
-              "path": "$.steps[9].value",
-              "expected": false,
-              "actual": true
-            }
-          ],
-          "chromeEvents": [],
-          "bridgeEvents": [],
-          "chromeOuterHtml": "<div><div>纯文本 123</div></div>",
-          "bridgeOuterHtml": "<div><div>纯文本 123</div></div>"
         }
       ]
     },
@@ -12289,14 +8315,14 @@
       "domAdapterArmDeterministic": true,
       "pureJsCoreDeterministic": true,
       "pure-js-bridge-core": {
-        "matched": false,
-        "diffCountSampled": 6,
+        "matched": true,
+        "diffCountSampled": 0,
         "traceSummary": {
           "caseId": "ds-014",
           "eventCount": 0,
           "stepCount": 10,
-          "moBatchCount": 3,
-          "moRecordCount": 3,
+          "moBatchCount": 4,
+          "moRecordCount": 4,
           "checkpointCount": 0,
           "errorCount": 0,
           "eventTypes": [],
@@ -12304,41 +8330,17 @@
           "finalTextContent": "",
           "finalChecked": null
         },
-        "firstDiffs": [
-          {
-            "path": "$.moBatchCount",
-            "expected": 4,
-            "actual": 3
-          },
-          {
-            "path": "$.moBatches.length",
-            "expected": 4,
-            "actual": 3
-          },
-          {
-            "path": "$.moBatches[3]",
-            "expected": [
-              {
-                "addedCount": 0,
-                "attributeName": "data-counter",
-                "oldValue": "1",
-                "removedCount": 0,
-                "targetPath": "$root/div0",
-                "type": "attributes"
-              }
-            ]
-          }
-        ]
+        "firstDiffs": []
       },
       "bridge-over-dom-adapter": {
-        "matched": false,
-        "diffCountSampled": 6,
+        "matched": true,
+        "diffCountSampled": 0,
         "traceSummary": {
           "caseId": "ds-014",
           "eventCount": 0,
           "stepCount": 10,
-          "moBatchCount": 3,
-          "moRecordCount": 3,
+          "moBatchCount": 4,
+          "moRecordCount": 4,
           "checkpointCount": 0,
           "errorCount": 0,
           "eventTypes": [],
@@ -12346,31 +8348,7 @@
           "finalTextContent": "",
           "finalChecked": null
         },
-        "firstDiffs": [
-          {
-            "path": "$.moBatchCount",
-            "expected": 4,
-            "actual": 3
-          },
-          {
-            "path": "$.moBatches.length",
-            "expected": 4,
-            "actual": 3
-          },
-          {
-            "path": "$.moBatches[3]",
-            "expected": [
-              {
-                "addedCount": 0,
-                "attributeName": "data-counter",
-                "oldValue": "1",
-                "removedCount": 0,
-                "targetPath": "$root/div0",
-                "type": "attributes"
-              }
-            ]
-          }
-        ]
+        "firstDiffs": []
       },
       "chromeTraceSummary": {
         "caseId": "ds-014",
@@ -12548,7 +8526,7 @@
             },
             {
               "index": 5,
-              "moBatchCountSoFar": 2,
+              "moBatchCountSoFar": 3,
               "op": "microtaskCheckpoint"
             },
             {
@@ -12558,7 +8536,7 @@
             },
             {
               "index": 7,
-              "moBatchCountSoFar": 3,
+              "moBatchCountSoFar": 4,
               "op": "microtaskCheckpoint"
             },
             {
@@ -12611,10 +8589,20 @@
                 "targetPath": "$root/div0",
                 "type": "attributes"
               }
+            ],
+            [
+              {
+                "addedCount": 0,
+                "attributeName": "data-counter",
+                "oldValue": "1",
+                "removedCount": 0,
+                "targetPath": "$root/div0",
+                "type": "attributes"
+              }
             ]
           ],
-          "moBatchCount": 3,
-          "moRecordCount": 3,
+          "moBatchCount": 4,
+          "moRecordCount": 4,
           "finalDom": {
             "attributes": {},
             "childCount": 0,
@@ -12659,7 +8647,7 @@
             },
             {
               "index": 5,
-              "moBatchCountSoFar": 2,
+              "moBatchCountSoFar": 3,
               "op": "microtaskCheckpoint"
             },
             {
@@ -12669,7 +8657,7 @@
             },
             {
               "index": 7,
-              "moBatchCountSoFar": 3,
+              "moBatchCountSoFar": 4,
               "op": "microtaskCheckpoint"
             },
             {
@@ -12722,10 +8710,20 @@
                 "targetPath": "$root/div0",
                 "type": "attributes"
               }
+            ],
+            [
+              {
+                "addedCount": 0,
+                "attributeName": "data-counter",
+                "oldValue": "1",
+                "removedCount": 0,
+                "targetPath": "$root/div0",
+                "type": "attributes"
+              }
             ]
           ],
-          "moBatchCount": 3,
-          "moRecordCount": 3,
+          "moBatchCount": 4,
+          "moRecordCount": 4,
           "finalDom": {
             "attributes": {},
             "childCount": 0,
@@ -15068,8 +11066,8 @@
       "domAdapterArmDeterministic": true,
       "pureJsCoreDeterministic": true,
       "pure-js-bridge-core": {
-        "matched": false,
-        "diffCountSampled": 7,
+        "matched": true,
+        "diffCountSampled": 0,
         "traceSummary": {
           "caseId": "cl-004",
           "eventCount": 0,
@@ -15079,27 +11077,11 @@
           "checkpointCount": 0,
           "errorCount": 0,
           "eventTypes": [],
-          "finalOuterHtml": "<div><div class=\"b a\"></div></div>",
+          "finalOuterHtml": "<div><div class=\"b a b\"></div></div>",
           "finalTextContent": "",
           "finalChecked": null
         },
-        "firstDiffs": [
-          {
-            "path": "$.finalDom.innerHTML",
-            "expected": "<div class=\"b a b\"></div>",
-            "actual": "<div class=\"b a\"></div>"
-          },
-          {
-            "path": "$.finalDom.outerHTML",
-            "expected": "<div><div class=\"b a b\"></div></div>",
-            "actual": "<div><div class=\"b a\"></div></div>"
-          },
-          {
-            "path": "$.steps[5].value",
-            "expected": " b  a b ",
-            "actual": "b a"
-          }
-        ]
+        "firstDiffs": []
       },
       "bridge-over-dom-adapter": {
         "matched": false,
@@ -15298,14 +11280,14 @@
             {
               "index": 5,
               "op": "classNameGet",
-              "value": "b a"
+              "value": " b  a b "
             },
             {
               "index": 6,
               "op": "snapshot",
               "snapshot": {
                 "attributes": {
-                  "class": "b a"
+                  "class": "b a b"
                 },
                 "childCount": 0,
                 "classTokens": [
@@ -15314,7 +11296,7 @@
                 ],
                 "dataset": {},
                 "innerHTML": "",
-                "outerHTML": "<div class=\"b a\"></div>",
+                "outerHTML": "<div class=\"b a b\"></div>",
                 "textContent": ""
               }
             },
@@ -15323,7 +11305,7 @@
               "op": "snapshot",
               "snapshot": {
                 "attributes": {
-                  "class": "b a"
+                  "class": "b a b"
                 },
                 "childCount": 0,
                 "classTokens": [
@@ -15332,7 +11314,7 @@
                 ],
                 "dataset": {},
                 "innerHTML": "",
-                "outerHTML": "<div class=\"b a\"></div>",
+                "outerHTML": "<div class=\"b a b\"></div>",
                 "textContent": ""
               }
             }
@@ -15363,8 +11345,8 @@
             "childCount": 0,
             "classTokens": [],
             "dataset": {},
-            "innerHTML": "<div class=\"b a\"></div>",
-            "outerHTML": "<div><div class=\"b a\"></div></div>",
+            "innerHTML": "<div class=\"b a b\"></div>",
+            "outerHTML": "<div><div class=\"b a b\"></div></div>",
             "textContent": ""
           },
           "checkpoints": [],
@@ -15542,14 +11524,14 @@
       "domAdapterArmDeterministic": true,
       "pureJsCoreDeterministic": true,
       "pure-js-bridge-core": {
-        "matched": false,
-        "diffCountSampled": 4,
+        "matched": true,
+        "diffCountSampled": 0,
         "traceSummary": {
           "caseId": "cl-005",
           "eventCount": 0,
           "stepCount": 8,
-          "moBatchCount": 3,
-          "moRecordCount": 3,
+          "moBatchCount": 4,
+          "moRecordCount": 4,
           "checkpointCount": 0,
           "errorCount": 0,
           "eventTypes": [],
@@ -15557,31 +11539,7 @@
           "finalTextContent": "",
           "finalChecked": null
         },
-        "firstDiffs": [
-          {
-            "path": "$.moBatchCount",
-            "expected": 4,
-            "actual": 3
-          },
-          {
-            "path": "$.moBatches.length",
-            "expected": 4,
-            "actual": 3
-          },
-          {
-            "path": "$.moBatches[3]",
-            "expected": [
-              {
-                "addedCount": 0,
-                "attributeName": "class",
-                "oldValue": "x y",
-                "removedCount": 0,
-                "targetPath": "$root/div0",
-                "type": "attributes"
-              }
-            ]
-          }
-        ]
+        "firstDiffs": []
       },
       "bridge-over-dom-adapter": {
         "matched": false,
@@ -15876,10 +11834,20 @@
                 "targetPath": "$root/div0",
                 "type": "attributes"
               }
+            ],
+            [
+              {
+                "addedCount": 0,
+                "attributeName": "class",
+                "oldValue": "x y",
+                "removedCount": 0,
+                "targetPath": "$root/div0",
+                "type": "attributes"
+              }
             ]
           ],
-          "moBatchCount": 3,
-          "moRecordCount": 3,
+          "moBatchCount": 4,
+          "moRecordCount": 4,
           "finalDom": {
             "attributes": {},
             "childCount": 0,
@@ -19220,14 +15188,14 @@
       "domAdapterArmDeterministic": true,
       "pureJsCoreDeterministic": true,
       "pure-js-bridge-core": {
-        "matched": false,
-        "diffCountSampled": 4,
+        "matched": true,
+        "diffCountSampled": 0,
         "traceSummary": {
           "caseId": "cl-013",
           "eventCount": 0,
           "stepCount": 7,
-          "moBatchCount": 2,
-          "moRecordCount": 2,
+          "moBatchCount": 3,
+          "moRecordCount": 3,
           "checkpointCount": 0,
           "errorCount": 0,
           "eventTypes": [],
@@ -19235,31 +15203,7 @@
           "finalTextContent": "",
           "finalChecked": null
         },
-        "firstDiffs": [
-          {
-            "path": "$.moBatchCount",
-            "expected": 3,
-            "actual": 2
-          },
-          {
-            "path": "$.moBatches.length",
-            "expected": 3,
-            "actual": 2
-          },
-          {
-            "path": "$.moBatches[2]",
-            "expected": [
-              {
-                "addedCount": 0,
-                "attributeName": "class",
-                "oldValue": "present",
-                "removedCount": 0,
-                "targetPath": "$root/div0",
-                "type": "attributes"
-              }
-            ]
-          }
-        ]
+        "firstDiffs": []
       },
       "bridge-over-dom-adapter": {
         "matched": false,
@@ -19496,10 +15440,20 @@
                 "targetPath": "$root/div0",
                 "type": "attributes"
               }
+            ],
+            [
+              {
+                "addedCount": 0,
+                "attributeName": "class",
+                "oldValue": "present",
+                "removedCount": 0,
+                "targetPath": "$root/div0",
+                "type": "attributes"
+              }
             ]
           ],
-          "moBatchCount": 2,
-          "moRecordCount": 2,
+          "moBatchCount": 3,
+          "moRecordCount": 3,
           "finalDom": {
             "attributes": {},
             "childCount": 0,
@@ -19665,8 +15619,8 @@
       "domAdapterArmDeterministic": true,
       "pureJsCoreDeterministic": true,
       "pure-js-bridge-core": {
-        "matched": false,
-        "diffCountSampled": 7,
+        "matched": true,
+        "diffCountSampled": 0,
         "traceSummary": {
           "caseId": "cl-014",
           "eventCount": 0,
@@ -19676,27 +15630,11 @@
           "checkpointCount": 0,
           "errorCount": 0,
           "eventTypes": [],
-          "finalOuterHtml": "<div><div class=\"first second\"></div></div>",
+          "finalOuterHtml": "<div><div class=\"first second first\"></div></div>",
           "finalTextContent": "",
           "finalChecked": null
         },
-        "firstDiffs": [
-          {
-            "path": "$.finalDom.innerHTML",
-            "expected": "<div class=\"first second first\"></div>",
-            "actual": "<div class=\"first second\"></div>"
-          },
-          {
-            "path": "$.finalDom.outerHTML",
-            "expected": "<div><div class=\"first second first\"></div></div>",
-            "actual": "<div><div class=\"first second\"></div></div>"
-          },
-          {
-            "path": "$.steps[5].value",
-            "expected": "  first   second  first  ",
-            "actual": "first second"
-          }
-        ]
+        "firstDiffs": []
       },
       "bridge-over-dom-adapter": {
         "matched": false,
@@ -19895,14 +15833,14 @@
             {
               "index": 5,
               "op": "classNameGet",
-              "value": "first second"
+              "value": "  first   second  first  "
             },
             {
               "index": 6,
               "op": "snapshot",
               "snapshot": {
                 "attributes": {
-                  "class": "first second"
+                  "class": "first second first"
                 },
                 "childCount": 0,
                 "classTokens": [
@@ -19911,7 +15849,7 @@
                 ],
                 "dataset": {},
                 "innerHTML": "",
-                "outerHTML": "<div class=\"first second\"></div>",
+                "outerHTML": "<div class=\"first second first\"></div>",
                 "textContent": ""
               }
             },
@@ -19920,7 +15858,7 @@
               "op": "snapshot",
               "snapshot": {
                 "attributes": {
-                  "class": "first second"
+                  "class": "first second first"
                 },
                 "childCount": 0,
                 "classTokens": [
@@ -19929,7 +15867,7 @@
                 ],
                 "dataset": {},
                 "innerHTML": "",
-                "outerHTML": "<div class=\"first second\"></div>",
+                "outerHTML": "<div class=\"first second first\"></div>",
                 "textContent": ""
               }
             }
@@ -19960,8 +15898,8 @@
             "childCount": 0,
             "classTokens": [],
             "dataset": {},
-            "innerHTML": "<div class=\"first second\"></div>",
-            "outerHTML": "<div><div class=\"first second\"></div></div>",
+            "innerHTML": "<div class=\"first second first\"></div>",
+            "outerHTML": "<div><div class=\"first second first\"></div></div>",
             "textContent": ""
           },
           "checkpoints": [],
@@ -22233,14 +18171,14 @@
       "domAdapterArmDeterministic": true,
       "pureJsCoreDeterministic": true,
       "pure-js-bridge-core": {
-        "matched": false,
-        "diffCountSampled": 7,
+        "matched": true,
+        "diffCountSampled": 0,
         "traceSummary": {
           "caseId": "attr-002",
           "eventCount": 0,
           "stepCount": 11,
-          "moBatchCount": 2,
-          "moRecordCount": 2,
+          "moBatchCount": 4,
+          "moRecordCount": 4,
           "checkpointCount": 0,
           "errorCount": 0,
           "eventTypes": [],
@@ -22248,41 +18186,17 @@
           "finalTextContent": "",
           "finalChecked": null
         },
-        "firstDiffs": [
-          {
-            "path": "$.moBatchCount",
-            "expected": 4,
-            "actual": 2
-          },
-          {
-            "path": "$.moBatches.length",
-            "expected": 4,
-            "actual": 2
-          },
-          {
-            "path": "$.moBatches[2]",
-            "expected": [
-              {
-                "addedCount": 0,
-                "attributeName": "title",
-                "oldValue": "same",
-                "removedCount": 0,
-                "targetPath": "$root/div0",
-                "type": "attributes"
-              }
-            ]
-          }
-        ]
+        "firstDiffs": []
       },
       "bridge-over-dom-adapter": {
-        "matched": false,
-        "diffCountSampled": 7,
+        "matched": true,
+        "diffCountSampled": 0,
         "traceSummary": {
           "caseId": "attr-002",
           "eventCount": 0,
           "stepCount": 11,
-          "moBatchCount": 2,
-          "moRecordCount": 2,
+          "moBatchCount": 4,
+          "moRecordCount": 4,
           "checkpointCount": 0,
           "errorCount": 0,
           "eventTypes": [],
@@ -22290,31 +18204,7 @@
           "finalTextContent": "",
           "finalChecked": null
         },
-        "firstDiffs": [
-          {
-            "path": "$.moBatchCount",
-            "expected": 4,
-            "actual": 2
-          },
-          {
-            "path": "$.moBatches.length",
-            "expected": 4,
-            "actual": 2
-          },
-          {
-            "path": "$.moBatches[2]",
-            "expected": [
-              {
-                "addedCount": 0,
-                "attributeName": "title",
-                "oldValue": "same",
-                "removedCount": 0,
-                "targetPath": "$root/div0",
-                "type": "attributes"
-              }
-            ]
-          }
-        ]
+        "firstDiffs": []
       },
       "chromeTraceSummary": {
         "caseId": "attr-002",
@@ -22500,7 +18390,7 @@
             },
             {
               "index": 5,
-              "moBatchCountSoFar": 2,
+              "moBatchCountSoFar": 3,
               "op": "microtaskCheckpoint"
             },
             {
@@ -22509,7 +18399,7 @@
             },
             {
               "index": 7,
-              "moBatchCountSoFar": 2,
+              "moBatchCountSoFar": 4,
               "op": "microtaskCheckpoint"
             },
             {
@@ -22565,10 +18455,30 @@
                 "targetPath": "$root/div0",
                 "type": "attributes"
               }
+            ],
+            [
+              {
+                "addedCount": 0,
+                "attributeName": "title",
+                "oldValue": "same",
+                "removedCount": 0,
+                "targetPath": "$root/div0",
+                "type": "attributes"
+              }
+            ],
+            [
+              {
+                "addedCount": 0,
+                "attributeName": "title",
+                "oldValue": "same",
+                "removedCount": 0,
+                "targetPath": "$root/div0",
+                "type": "attributes"
+              }
             ]
           ],
-          "moBatchCount": 2,
-          "moRecordCount": 2,
+          "moBatchCount": 4,
+          "moRecordCount": 4,
           "finalDom": {
             "attributes": {},
             "childCount": 0,
@@ -22611,7 +18521,7 @@
             },
             {
               "index": 5,
-              "moBatchCountSoFar": 2,
+              "moBatchCountSoFar": 3,
               "op": "microtaskCheckpoint"
             },
             {
@@ -22620,7 +18530,7 @@
             },
             {
               "index": 7,
-              "moBatchCountSoFar": 2,
+              "moBatchCountSoFar": 4,
               "op": "microtaskCheckpoint"
             },
             {
@@ -22676,10 +18586,30 @@
                 "targetPath": "$root/div0",
                 "type": "attributes"
               }
+            ],
+            [
+              {
+                "addedCount": 0,
+                "attributeName": "title",
+                "oldValue": "same",
+                "removedCount": 0,
+                "targetPath": "$root/div0",
+                "type": "attributes"
+              }
+            ],
+            [
+              {
+                "addedCount": 0,
+                "attributeName": "title",
+                "oldValue": "same",
+                "removedCount": 0,
+                "targetPath": "$root/div0",
+                "type": "attributes"
+              }
             ]
           ],
-          "moBatchCount": 2,
-          "moRecordCount": 2,
+          "moBatchCount": 4,
+          "moRecordCount": 4,
           "finalDom": {
             "attributes": {},
             "childCount": 0,
@@ -27459,14 +23389,14 @@
       "domAdapterArmDeterministic": true,
       "pureJsCoreDeterministic": true,
       "pure-js-bridge-core": {
-        "matched": false,
-        "diffCountSampled": 5,
+        "matched": true,
+        "diffCountSampled": 0,
         "traceSummary": {
           "caseId": "attr-013",
           "eventCount": 0,
           "stepCount": 12,
-          "moBatchCount": 1,
-          "moRecordCount": 1,
+          "moBatchCount": 3,
+          "moRecordCount": 3,
           "checkpointCount": 0,
           "errorCount": 0,
           "eventTypes": [],
@@ -27474,30 +23404,7 @@
           "finalTextContent": "",
           "finalChecked": null
         },
-        "firstDiffs": [
-          {
-            "path": "$.moBatchCount",
-            "expected": 3,
-            "actual": 1
-          },
-          {
-            "path": "$.moBatches.length",
-            "expected": 3,
-            "actual": 1
-          },
-          {
-            "path": "$.moBatches[1]",
-            "expected": [
-              {
-                "addedCount": 0,
-                "attributeName": "id",
-                "removedCount": 0,
-                "targetPath": "$root/div0",
-                "type": "attributes"
-              }
-            ]
-          }
-        ]
+        "firstDiffs": []
       },
       "bridge-over-dom-adapter": {
         "matched": true,
@@ -27779,10 +23686,29 @@
                 "targetPath": "$root",
                 "type": "childList"
               }
+            ],
+            [
+              {
+                "addedCount": 0,
+                "attributeName": "id",
+                "removedCount": 0,
+                "targetPath": "$root/div0",
+                "type": "attributes"
+              }
+            ],
+            [
+              {
+                "addedCount": 0,
+                "attributeName": "id",
+                "oldValue": "panel-main",
+                "removedCount": 0,
+                "targetPath": "$root/div0",
+                "type": "attributes"
+              }
             ]
           ],
-          "moBatchCount": 1,
-          "moRecordCount": 1,
+          "moBatchCount": 3,
+          "moRecordCount": 3,
           "finalDom": {
             "attributes": {},
             "childCount": 0,
@@ -28436,14 +24362,14 @@
       "domAdapterArmDeterministic": true,
       "pureJsCoreDeterministic": true,
       "pure-js-bridge-core": {
-        "matched": false,
-        "diffCountSampled": 7,
+        "matched": true,
+        "diffCountSampled": 0,
         "traceSummary": {
           "caseId": "attr-015",
           "eventCount": 0,
           "stepCount": 11,
           "moBatchCount": 4,
-          "moRecordCount": 5,
+          "moRecordCount": 6,
           "checkpointCount": 0,
           "errorCount": 0,
           "eventTypes": [],
@@ -28451,33 +24377,17 @@
           "finalTextContent": "",
           "finalChecked": null
         },
-        "firstDiffs": [
-          {
-            "path": "$.moBatches[3].length",
-            "expected": 3,
-            "actual": 2
-          },
-          {
-            "path": "$.moBatches[3][0].attributeName",
-            "expected": "data-a",
-            "actual": "data-b"
-          },
-          {
-            "path": "$.moBatches[3][0].oldValue",
-            "expected": "1",
-            "actual": "2"
-          }
-        ]
+        "firstDiffs": []
       },
       "bridge-over-dom-adapter": {
-        "matched": false,
-        "diffCountSampled": 7,
+        "matched": true,
+        "diffCountSampled": 0,
         "traceSummary": {
           "caseId": "attr-015",
           "eventCount": 0,
           "stepCount": 11,
           "moBatchCount": 4,
-          "moRecordCount": 5,
+          "moRecordCount": 6,
           "checkpointCount": 0,
           "errorCount": 0,
           "eventTypes": [],
@@ -28485,23 +24395,7 @@
           "finalTextContent": "",
           "finalChecked": null
         },
-        "firstDiffs": [
-          {
-            "path": "$.moBatches[3].length",
-            "expected": 3,
-            "actual": 2
-          },
-          {
-            "path": "$.moBatches[3][0].attributeName",
-            "expected": "data-a",
-            "actual": "data-b"
-          },
-          {
-            "path": "$.moBatches[3][0].oldValue",
-            "expected": "1",
-            "actual": "2"
-          }
-        ]
+        "firstDiffs": []
       },
       "chromeTraceSummary": {
         "caseId": "attr-015",
@@ -28783,6 +24677,14 @@
             [
               {
                 "addedCount": 0,
+                "attributeName": "data-a",
+                "oldValue": "1",
+                "removedCount": 0,
+                "targetPath": "$root/div0",
+                "type": "attributes"
+              },
+              {
+                "addedCount": 0,
                 "attributeName": "data-b",
                 "oldValue": "2",
                 "removedCount": 0,
@@ -28799,7 +24701,7 @@
             ]
           ],
           "moBatchCount": 4,
-          "moRecordCount": 5,
+          "moRecordCount": 6,
           "finalDom": {
             "attributes": {},
             "childCount": 0,
@@ -28922,6 +24824,14 @@
             [
               {
                 "addedCount": 0,
+                "attributeName": "data-a",
+                "oldValue": "1",
+                "removedCount": 0,
+                "targetPath": "$root/div0",
+                "type": "attributes"
+              },
+              {
+                "addedCount": 0,
                 "attributeName": "data-b",
                 "oldValue": "2",
                 "removedCount": 0,
@@ -28938,7 +24848,7 @@
             ]
           ],
           "moBatchCount": 4,
-          "moRecordCount": 5,
+          "moRecordCount": 6,
           "finalDom": {
             "attributes": {},
             "childCount": 0,
@@ -29032,14 +24942,14 @@
       "domAdapterArmDeterministic": true,
       "pureJsCoreDeterministic": true,
       "pure-js-bridge-core": {
-        "matched": false,
-        "diffCountSampled": 4,
+        "matched": true,
+        "diffCountSampled": 0,
         "traceSummary": {
           "caseId": "attr-016",
           "eventCount": 0,
           "stepCount": 11,
-          "moBatchCount": 3,
-          "moRecordCount": 3,
+          "moBatchCount": 4,
+          "moRecordCount": 4,
           "checkpointCount": 0,
           "errorCount": 0,
           "eventTypes": [],
@@ -29047,41 +24957,17 @@
           "finalTextContent": "",
           "finalChecked": null
         },
-        "firstDiffs": [
-          {
-            "path": "$.moBatchCount",
-            "expected": 4,
-            "actual": 3
-          },
-          {
-            "path": "$.moBatches.length",
-            "expected": 4,
-            "actual": 3
-          },
-          {
-            "path": "$.moBatches[3]",
-            "expected": [
-              {
-                "addedCount": 0,
-                "attributeName": "src",
-                "oldValue": "assets/icon.png",
-                "removedCount": 0,
-                "targetPath": "$root/div0/img0",
-                "type": "attributes"
-              }
-            ]
-          }
-        ]
+        "firstDiffs": []
       },
       "bridge-over-dom-adapter": {
-        "matched": false,
-        "diffCountSampled": 4,
+        "matched": true,
+        "diffCountSampled": 0,
         "traceSummary": {
           "caseId": "attr-016",
           "eventCount": 0,
           "stepCount": 11,
-          "moBatchCount": 3,
-          "moRecordCount": 3,
+          "moBatchCount": 4,
+          "moRecordCount": 4,
           "checkpointCount": 0,
           "errorCount": 0,
           "eventTypes": [],
@@ -29089,31 +24975,7 @@
           "finalTextContent": "",
           "finalChecked": null
         },
-        "firstDiffs": [
-          {
-            "path": "$.moBatchCount",
-            "expected": 4,
-            "actual": 3
-          },
-          {
-            "path": "$.moBatches.length",
-            "expected": 4,
-            "actual": 3
-          },
-          {
-            "path": "$.moBatches[3]",
-            "expected": [
-              {
-                "addedCount": 0,
-                "attributeName": "src",
-                "oldValue": "assets/icon.png",
-                "removedCount": 0,
-                "targetPath": "$root/div0/img0",
-                "type": "attributes"
-              }
-            ]
-          }
-        ]
+        "firstDiffs": []
       },
       "chromeTraceSummary": {
         "caseId": "attr-016",
@@ -29370,10 +25232,20 @@
                 "targetPath": "$root/div0/img0",
                 "type": "attributes"
               }
+            ],
+            [
+              {
+                "addedCount": 0,
+                "attributeName": "src",
+                "oldValue": "assets/icon.png",
+                "removedCount": 0,
+                "targetPath": "$root/div0/img0",
+                "type": "attributes"
+              }
             ]
           ],
-          "moBatchCount": 3,
-          "moRecordCount": 3,
+          "moBatchCount": 4,
+          "moRecordCount": 4,
           "finalDom": {
             "attributes": {},
             "childCount": 0,
@@ -29489,10 +25361,20 @@
                 "targetPath": "$root/div0/img0",
                 "type": "attributes"
               }
+            ],
+            [
+              {
+                "addedCount": 0,
+                "attributeName": "src",
+                "oldValue": "assets/icon.png",
+                "removedCount": 0,
+                "targetPath": "$root/div0/img0",
+                "type": "attributes"
+              }
             ]
           ],
-          "moBatchCount": 3,
-          "moRecordCount": 3,
+          "moBatchCount": 4,
+          "moRecordCount": 4,
           "finalDom": {
             "attributes": {},
             "childCount": 0,
@@ -32976,44 +28858,10 @@
                 "targetPath": "$root/div0",
                 "type": "childList"
               }
-            ],
-            [
-              {
-                "addedCount": 0,
-                "attributeName": "style",
-                "oldValue": "",
-                "removedCount": 0,
-                "targetPath": "$root/div0/div0",
-                "type": "attributes"
-              },
-              {
-                "addedCount": 0,
-                "attributeName": "style",
-                "oldValue": "",
-                "removedCount": 0,
-                "targetPath": "$root/div0/div0/span0",
-                "type": "attributes"
-              },
-              {
-                "addedCount": 0,
-                "attributeName": "style",
-                "oldValue": "",
-                "removedCount": 0,
-                "targetPath": "$root/div0/div0/b2",
-                "type": "attributes"
-              },
-              {
-                "addedCount": 0,
-                "attributeName": "style",
-                "oldValue": "",
-                "removedCount": 0,
-                "targetPath": "$root/div0/div0/input3",
-                "type": "attributes"
-              }
             ]
           ],
-          "moBatchCount": 3,
-          "moRecordCount": 6,
+          "moBatchCount": 2,
+          "moRecordCount": 2,
           "finalDom": {
             "attributes": {},
             "childCount": 0,
@@ -34389,8 +30237,8 @@
       "domAdapterArmDeterministic": true,
       "pureJsCoreDeterministic": true,
       "pure-js-bridge-core": {
-        "matched": false,
-        "diffCountSampled": 2,
+        "matched": true,
+        "diffCountSampled": 0,
         "traceSummary": {
           "caseId": "html-010",
           "eventCount": 0,
@@ -34404,18 +30252,7 @@
           "finalTextContent": "纯文本 123",
           "finalChecked": null
         },
-        "firstDiffs": [
-          {
-            "path": "$.steps[7].value",
-            "expected": false,
-            "actual": true
-          },
-          {
-            "path": "$.steps[9].value",
-            "expected": false,
-            "actual": true
-          }
-        ]
+        "firstDiffs": []
       },
       "bridge-over-dom-adapter": {
         "matched": true,
@@ -34667,7 +30504,7 @@
             {
               "index": 7,
               "op": "textContentIdentityCheck",
-              "value": true
+              "value": false
             },
             {
               "index": 8,
@@ -34676,7 +30513,7 @@
             {
               "index": 9,
               "op": "textContentIdentityCheck",
-              "value": true
+              "value": false
             },
             {
               "index": 10,
@@ -34722,10 +30559,38 @@
                 "targetPath": "$root/div0",
                 "type": "childList"
               }
+            ],
+            [
+              {
+                "addedCount": 0,
+                "removedCount": 1,
+                "targetPath": "$root/div0",
+                "type": "childList"
+              },
+              {
+                "addedCount": 1,
+                "removedCount": 0,
+                "targetPath": "$root/div0",
+                "type": "childList"
+              }
+            ],
+            [
+              {
+                "addedCount": 0,
+                "removedCount": 1,
+                "targetPath": "$root/div0",
+                "type": "childList"
+              },
+              {
+                "addedCount": 1,
+                "removedCount": 0,
+                "targetPath": "$root/div0",
+                "type": "childList"
+              }
             ]
           ],
-          "moBatchCount": 3,
-          "moRecordCount": 4,
+          "moBatchCount": 5,
+          "moRecordCount": 8,
           "finalDom": {
             "attributes": {},
             "childCount": 0,
@@ -36744,8 +32609,8 @@
       "domAdapterArmDeterministic": true,
       "pureJsCoreDeterministic": true,
       "pure-js-bridge-core": {
-        "matched": false,
-        "diffCountSampled": 1,
+        "matched": true,
+        "diffCountSampled": 0,
         "traceSummary": {
           "caseId": "html-015",
           "eventCount": 0,
@@ -36759,13 +32624,7 @@
           "finalTextContent": "",
           "finalChecked": null
         },
-        "firstDiffs": [
-          {
-            "path": "$.steps[3].value",
-            "expected": false,
-            "actual": true
-          }
-        ]
+        "firstDiffs": []
       },
       "bridge-over-dom-adapter": {
         "matched": true,
@@ -36935,7 +32794,7 @@
             {
               "index": 3,
               "op": "textContentIdentityCheck",
-              "value": true
+              "value": false
             },
             {
               "index": 4,
@@ -36993,11 +32852,25 @@
                 "removedCount": 1,
                 "targetPath": "$root/div0",
                 "type": "childList"
+              },
+              {
+                "addedCount": 1,
+                "removedCount": 0,
+                "targetPath": "$root/div0",
+                "type": "childList"
+              }
+            ],
+            [
+              {
+                "addedCount": 0,
+                "removedCount": 1,
+                "targetPath": "$root/div0",
+                "type": "childList"
               }
             ]
           ],
-          "moBatchCount": 3,
-          "moRecordCount": 3,
+          "moBatchCount": 4,
+          "moRecordCount": 5,
           "finalDom": {
             "attributes": {},
             "childCount": 0,
@@ -39741,33 +35614,9 @@
             [
               {
                 "addedCount": 0,
-                "attributeName": "style",
-                "oldValue": "",
-                "removedCount": 0,
-                "targetPath": "$root/div0/div0",
-                "type": "attributes"
-              },
-              {
-                "addedCount": 0,
-                "attributeName": "style",
-                "oldValue": "",
-                "removedCount": 0,
-                "targetPath": "$root/div0/div0/span0",
-                "type": "attributes"
-              },
-              {
-                "addedCount": 0,
                 "removedCount": 0,
                 "targetPath": "$root/div0/div0/span0/t0",
                 "type": "characterData"
-              },
-              {
-                "addedCount": 0,
-                "attributeName": "style",
-                "oldValue": "",
-                "removedCount": 0,
-                "targetPath": "$root/div0/div0/b1",
-                "type": "attributes"
               }
             ],
             [
@@ -39786,7 +35635,7 @@
             ]
           ],
           "moBatchCount": 4,
-          "moRecordCount": 8,
+          "moRecordCount": 5,
           "finalDom": {
             "attributes": {},
             "childCount": 0,
@@ -43511,8 +39360,8 @@
               },
               {
                 "addedCount": 0,
-                "attributeName": "style",
-                "oldValue": "",
+                "attributeName": "class",
+                "oldValue": "row active",
                 "removedCount": 0,
                 "targetPath": "$root/div0/div0",
                 "type": "attributes"
@@ -45673,14 +41522,6 @@
               },
               {
                 "addedCount": 0,
-                "attributeName": "style",
-                "oldValue": "",
-                "removedCount": 0,
-                "targetPath": "$root/div0/span0",
-                "type": "attributes"
-              },
-              {
-                "addedCount": 0,
                 "removedCount": 0,
                 "targetPath": "$root/div0/span0/t0",
                 "type": "characterData"
@@ -45688,7 +41529,7 @@
             ]
           ],
           "moBatchCount": 2,
-          "moRecordCount": 4,
+          "moRecordCount": 3,
           "finalDom": {
             "attributes": {},
             "childCount": 0,
@@ -47063,22 +42904,6 @@
             [
               {
                 "addedCount": 0,
-                "attributeName": "style",
-                "oldValue": "",
-                "removedCount": 0,
-                "targetPath": "$root/div0/div0",
-                "type": "attributes"
-              },
-              {
-                "addedCount": 0,
-                "attributeName": "style",
-                "oldValue": "",
-                "removedCount": 0,
-                "targetPath": "$root/div0/div0/span0",
-                "type": "attributes"
-              },
-              {
-                "addedCount": 0,
                 "removedCount": 0,
                 "targetPath": "$root/div0/div0/span0/t0",
                 "type": "characterData"
@@ -47086,7 +42911,7 @@
             ]
           ],
           "moBatchCount": 3,
-          "moRecordCount": 5,
+          "moRecordCount": 3,
           "finalDom": {
             "attributes": {},
             "childCount": 0,
@@ -47573,14 +43398,6 @@
             [
               {
                 "addedCount": 0,
-                "attributeName": "style",
-                "oldValue": "",
-                "removedCount": 0,
-                "targetPath": "$root/div0/p0",
-                "type": "attributes"
-              },
-              {
-                "addedCount": 0,
                 "removedCount": 0,
                 "targetPath": "$root/div0/p0/t0",
                 "type": "characterData"
@@ -47596,7 +43413,7 @@
             ]
           ],
           "moBatchCount": 4,
-          "moRecordCount": 5,
+          "moRecordCount": 4,
           "finalDom": {
             "attributes": {},
             "childCount": 0,
@@ -76891,14 +72708,14 @@
       "domAdapterArmDeterministic": true,
       "pureJsCoreDeterministic": true,
       "pure-js-bridge-core": {
-        "matched": false,
-        "diffCountSampled": 4,
+        "matched": true,
+        "diffCountSampled": 0,
         "traceSummary": {
           "caseId": "geo-008",
           "eventCount": 0,
           "stepCount": 7,
-          "moBatchCount": 2,
-          "moRecordCount": 2,
+          "moBatchCount": 3,
+          "moRecordCount": 3,
           "checkpointCount": 0,
           "errorCount": 0,
           "eventTypes": [],
@@ -76906,41 +72723,17 @@
           "finalTextContent": "",
           "finalChecked": null
         },
-        "firstDiffs": [
-          {
-            "path": "$.moBatchCount",
-            "expected": 3,
-            "actual": 2
-          },
-          {
-            "path": "$.moBatches.length",
-            "expected": 3,
-            "actual": 2
-          },
-          {
-            "path": "$.moBatches[2]",
-            "expected": [
-              {
-                "addedCount": 0,
-                "attributeName": "style",
-                "oldValue": "position:absolute;left:33px;top:44px;width:64px;height:28px;padding:0;border:0;box-sizing:border-box",
-                "removedCount": 0,
-                "targetPath": "$root/div0",
-                "type": "attributes"
-              }
-            ]
-          }
-        ]
+        "firstDiffs": []
       },
       "bridge-over-dom-adapter": {
-        "matched": false,
-        "diffCountSampled": 4,
+        "matched": true,
+        "diffCountSampled": 0,
         "traceSummary": {
           "caseId": "geo-008",
           "eventCount": 0,
           "stepCount": 7,
-          "moBatchCount": 2,
-          "moRecordCount": 2,
+          "moBatchCount": 3,
+          "moRecordCount": 3,
           "checkpointCount": 0,
           "errorCount": 0,
           "eventTypes": [],
@@ -76948,31 +72741,7 @@
           "finalTextContent": "",
           "finalChecked": null
         },
-        "firstDiffs": [
-          {
-            "path": "$.moBatchCount",
-            "expected": 3,
-            "actual": 2
-          },
-          {
-            "path": "$.moBatches.length",
-            "expected": 3,
-            "actual": 2
-          },
-          {
-            "path": "$.moBatches[2]",
-            "expected": [
-              {
-                "addedCount": 0,
-                "attributeName": "style",
-                "oldValue": "position:absolute;left:33px;top:44px;width:64px;height:28px;padding:0;border:0;box-sizing:border-box",
-                "removedCount": 0,
-                "targetPath": "$root/div0",
-                "type": "attributes"
-              }
-            ]
-          }
-        ]
+        "firstDiffs": []
       },
       "chromeTraceSummary": {
         "caseId": "geo-008",
@@ -77203,10 +72972,20 @@
                 "targetPath": "$root/div0",
                 "type": "attributes"
               }
+            ],
+            [
+              {
+                "addedCount": 0,
+                "attributeName": "style",
+                "oldValue": "position:absolute;left:33px;top:44px;width:64px;height:28px;padding:0;border:0;box-sizing:border-box",
+                "removedCount": 0,
+                "targetPath": "$root/div0",
+                "type": "attributes"
+              }
             ]
           ],
-          "moBatchCount": 2,
-          "moRecordCount": 2,
+          "moBatchCount": 3,
+          "moRecordCount": 3,
           "finalDom": {
             "attributes": {},
             "childCount": 0,
@@ -77309,10 +73088,20 @@
                 "targetPath": "$root/div0",
                 "type": "attributes"
               }
+            ],
+            [
+              {
+                "addedCount": 0,
+                "attributeName": "style",
+                "oldValue": "position:absolute;left:33px;top:44px;width:64px;height:28px;padding:0;border:0;box-sizing:border-box",
+                "removedCount": 0,
+                "targetPath": "$root/div0",
+                "type": "attributes"
+              }
             ]
           ],
-          "moBatchCount": 2,
-          "moRecordCount": 2,
+          "moBatchCount": 3,
+          "moRecordCount": 3,
           "finalDom": {
             "attributes": {},
             "childCount": 0,

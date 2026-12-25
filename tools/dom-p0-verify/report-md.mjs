@@ -11,94 +11,6 @@ const CATEGORY_LABELS = {
   geometry: '受控样式 getBoundingClientRect',
 };
 
-const SUGGESTED_FIX_LOCATIONS = [
-  {
-    match: (m) => m.category === 'events' && m.armMode === 'pure-js-bridge-core',
-    where: 'audit/src/dom-bridge/events.mjs',
-    hints: [
-      ['at-target-order', 'dispatchEventW3C 的 invokeOnNode 在 AT_TARGET 阶段当前只按注册序过滤执行（:638-642）；Chromium 140 实测在 target 处先执行全部 capture 监听（按注册序）再执行全部 bubble 监听（按注册序）。建议在 AT_TARGET 分两轮过滤（先 wantCapture=true 再 false），或按 Chrome 对拍更新设计口径。'],
-      ['listener-added-ancestor-snapshot', 'dispatchEventW3C 在 :616-621 一次性快照全部节点监听列表，导致目标派发期间祖先新注册的监听器本次不触发；Chrome 按「每个节点开始处理时快照该节点监听列表」执行（祖先尚未开始处理，其新监听器本次可触发，但同节点新加的不触发）。建议改为逐节点到达时快照 + addedSeq 检查仅限当前节点快照之后新增的项。'],
-      ['AT_TARGET', '检查 dispatchEventW3C 的 AT_TARGET 循环（:679-683）与 :639-642 相位过滤。'],
-      ['eventPhase', '检查 events.mjs :666-695 捕获/目标/冒泡阶段 eventPhase 与 currentTarget 设置。'],
-      ['passive', '检查 events.mjs preventDefaultFn（:586-594）passiveDepth 递减与派发循环。'],
-      ['stopPropagation', '检查 events.mjs state.propagationStopped / immediateStopped（:572-585, :628-695）与 cancelBubble 同步。'],
-      ['bubbles', '检查 dispatchEventW3C 对 `evt.bubbles !== false` 的默认处理（:540）以及 DOM 规范默认 bubbles=false 的差异。'],
-    ],
-  },
-  {
-    match: (m) => m.category === 'dataset',
-    where: 'audit/src/dom-bridge/value-guards.mjs',
-    hints: [
-      ['dataset', '检查 createDataset 的 toAttrKey（:1262-1266）与 Proxy get/set/has/ownKeys 陷阱（:1271-1315）：非法属性名（含连字符 foo-bar、前缀 data-foo）在 Chrome 中应抛 SyntaxError；`' + "'" + 'data-foo' + "'" + ' in dataset` 应为 false。'],
-      ['same-value', '检查 setAttributeGuarded 同值短路（:875-883）与 docs/08 A3.1 的 Oracle 口径：Chrome 同值 setAttribute 仍发 MutationObserver 属性记录，但 audit 的短路设计有意跳过该 MO 记录（docs/05 §6.3.2 已记录此取舍）。'],
-    ],
-  },
-  {
-    match: (m) => m.category === 'classlist',
-    where: 'audit/src/dom-bridge/value-guards.mjs',
-    hints: [
-      ['replace', 'createGuardedClassList.replace（:1385-1398）在 `cur.has(b) && a !== b` 分支先 `cur.delete(a)` 再 `guard(...)`，此时 guard 内 `prevSet` 读取的是已被删除 a 的 `_classes`（引用同一 Set 时甚至引用不同步），且 Chrome replace 在目标 token 已存在时会把 oldName 移除并将 newName 保留在原位置语义合并（Chrome 实测 `b a`.replace(a,b) => `b`，`c a b`.replace(a,b) => `c b`）。建议直接基于目标 token 序列一次性计算去重后的有序结果再 applyClassChange。'],
-      ['class', 'createGuardedClassList 的 add/remove/toggle（:1362-1384）静默 trim/忽略含空格 token，而 Chrome DOMTokenList 对空串抛 SyntaxError、含 HTML 空白抛 InvalidCharacterError。注意：在桥接 UINode 宿主上 class 属性由 `_classes` 规范化序列化，Chrome 原生 `setAttribute("class", " b  a ")` 则保留原始字符串到 getAttribute/className/outerHTML。'],
-      ['parseClassTokens', '检查 parseClassTokens（:185-190）的 `\\s+` 切分（JS \\s 含 \\u00a0 等非 ASCII 空白，而 HTML space 仅含 TAB/LF/FF/CR/space 五种字符！DOMTokenList 与 HTML 解析器均只按 HTML space 分割，非断行空格 \\u00a0 是合法类名一部分）。'],
-    ],
-  },
-  {
-    match: (m) => m.category === 'attributes',
-    where: 'audit/src/dom-bridge/value-guards.mjs',
-    hints: [
-      ['same-value', 'setAttributeGuarded 对同值写直接 unchangedResult("same-value")（:881-882），不会触发 W3C MutationObserver 的 attributes 记录（Chrome 每次 setAttribute 都会入队一条 oldValue 记录，无论值是否相同）。docs/05 §6.3.2 明确将此列为「不破坏布局/级联的性能短路取舍」，但与「与 Chrome 同输入 P0 行为 100% 含 MO 回调批次计数」口径不一致——若 M2 门要求 MO 严格一致，需在桥独立轻量 MO 缓冲中补记同值属性记录。'],
-      ['disabled', 'value-guards.mjs :720-725 对布尔属性 `disabled` 强制写 `attrs.disabled = "disabled"`，而 Chrome `setAttribute("disabled", "false")` 保留原字符串 `"false"` 在 getAttribute 与 outerHTML 中（布尔语义只看存在性）。建议对 disabled 存储原始 strValue（如 UINode disabled getter 需要非空字符串兼容，请核 UINode `!!attrs.disabled` 对 `""` 的特判）并单独核对。'],
-      ['src', '检查 setSrcGuarded / setSrcGuardedInternal（:1150-1226）与 IMG src 写入路径。'],
-      ['attrKeyFor', '检查 attrKeyFor / normalizeAttrName（:133-151）与 applyAttributeValue / applyRemoveAttrValue 属性名大小写处理。'],
-    ],
-  },
-  {
-    match: (m) => m.category === 'innerhtml',
-    where: 'audit/src/dom-bridge/innerhtml-bridge.mjs / value-guards.mjs / src/reconcile/skeleton.mjs',
-    hints: [
-      ['实体', '纯 JS 片段解析回退路径使用 tokenizeHtml + decodeHtmlEntities：ENTITY_RE（skeleton.mjs:207）要求实体必须以 `;` 结尾（Chrome HTML5 允许部分无分号命名实体如 `&amp `，且数值字符引用可无分号 `&#65`），codePointText（:212）对 C1 控制码（0x80–0x9F，如 `&#128;` 应为 € U+20AC）未做 Windows-1252 映射。建议扩展 decodeHtmlEntities 覆盖 HTML5 常见无分号实体与数字引用 C1 映射表。'],
-      ['table', '纯 JS 片段解析回退对 `<table><tr><td>` 未完整实现 HTML5 foster parenting / `<tbody>` 自动插入的所有上下文（innerhtml-bridge 对含 `<table>` 模板返回 `ineligible-template:table-markup` 走 fallback，回退解析在复杂表格边界与 Chrome HTML5 tree builder 可能有差异）。建议核对宿主 L3 fallback 是否直接走完整 HTML5 解析器，或在纯 JS parser 补齐 table 插入模式。'],
-      ['p ', 'HTML5 闭合标签恢复规则（如 `<p>a<div>b</div></p>` 末尾生成空 `<p></p>`）在纯 JS 简化片段解析器中按栈匹配处理，与完整 HTML5 tree builder 的「格式元素重建 / active formatting elements」规则存在边界差异。'],
-      ['script', 'innerHTML 写入含 `<script>` 或 `<style>` 或 `<canvas>` 时 parseTemplate 标记 `fastEligible:false`（skeleton.mjs ineligibleReasonOfFlags:1051-1063），makeInnerHTMLInterceptor 返回 `handled:false, fallback:"parseFragment"`（innerhtml-bridge.mjs:2482-2488）。在纯 JS 模式下回退解析器保留 `<script>` 文本且不执行，DOM 终态应与 Chrome 一致；若本类出现 mismatch 请看具体 diffs（如实体解码、`<p>` 自动闭合、属性序列化顺序）。'],
-      ['class', 'planReconcile / buildPlanTree 生成的 `classes` 数组（`staticClasses`）在部分路径会排序，或 `materializeVirtualNode` / `applyVirtualPlanOps` 把 class 写为 `classes.join(" ")`：若 Chrome 原始 innerHTML 属性 class 顺序/空白与写入字符串不同，需核对是 setAttributeGuarded 去重（parseClassTokens）还是模板 class 排序导致。'],
-      ['id', '检查 innerhtml-bridge.mjs materializeVirtualNode 对 `id` / `class` / `style` 的写入（:517-523、:546-565）以及 value-guards 对 `_id` 的存储（写入 `_id` 而非 `attrs.id`），核对宿主 `getAttribute("id")` 是否统一读 `_id`。'],
-    ],
-  },
-  {
-    match: (m) => m.category === 'coalesce',
-    where: 'audit/src/dom-bridge/innerhtml-bridge.mjs',
-    hints: [
-      ['coalesce', '检查 coalesceSameFrameWrites（:2909-3133）与桥接 coalescer 包装层的屏障触发时机。本 harness 的 coalescer 编排层在 barrier/flush 时调用 innerhtml-bridge 写入，若出现终态差异优先检查 merge 顺序（按目标去重保留最后一次写 seq）与屏障作用域。'],
-    ],
-  },
-  {
-    match: (m) => m.category === 'activation',
-    where: 'src/dom-bridge/events.mjs 与宿主输入激活层（docs/05 §6.2.1 tree.js:4888-4964 集成点）',
-    hints: [
-      ['label', '检查宿主激活层 label 转发（label 关联 `for` 或内部 labelable 子元素）与 `ev.defaultPrevented` 取消传播。本桥 `events.mjs` 本身只负责派发（不实现激活行为），因此 activation 类差异来自宿主激活适配层实现与 Chrome HTML 激活规范的差别，非 events.mjs 三阶段算法本身；已在报告口径中显式标注。'],
-      ['checkbox', '同上，checkbox checked 翻转时机、preventDefault 回滚、input/change 触发条件属于宿主激活层（对接 `dispatchEventW3C`）而非 events.mjs 核心；建议对照 Chrome 在 detached/connected 节点上的精确规则调整宿主层。'],
-    ],
-  },
-  {
-    match: (m) => m.category === 'geometry',
-    where: '宿主几何/布局内核（src/dom-bridge/computed-cache.mjs 仅管 _computed 缓存，不产生盒尺寸）',
-    hints: [
-      ['rect', '纯 JS 几何只近似 absolute/relative 受控样式下的盒模型计算（无完整 CSS 排版引擎）；在 bridge-over-dom-adapter 臂几何来自原生 DOM。若纯 JS 几何有差异属于纯 JS 简化几何近似边界（非 events/value-guards bug）。'],
-    ],
-  },
-];
-
-function suggestForMismatch(m) {
-  const group = SUGGESTED_FIX_LOCATIONS.find((g) => g.match(m)) || SUGGESTED_FIX_LOCATIONS[0];
-  const joined = m.title + ' ' + m.caseId + ' ' + JSON.stringify(m.diffs || []).slice(0, 600);
-  const hints = [];
-  for (const [kw, text] of group.hints) {
-    if (joined.toLowerCase().includes(kw.toLowerCase())) hints.push(text);
-  }
-  const unique = Array.from(new Set(hints)).slice(0, 3);
-  return { where: group.where, notes: unique.length ? unique : group.hints.slice(0, 1).map((h) => h[1]) };
-}
-
 export function renderMarkdownReport(report) {
   const lines = [];
   const total = report.stats.totalCases;
@@ -124,9 +36,13 @@ export function renderMarkdownReport(report) {
 
   lines.push('### 1.1 关于 MutationObserver（MO）比对口径的特别说明');
   lines.push('');
+  const moRecordMismatchArms = ['pure-js-bridge-core', 'bridge-over-dom-adapter']
+    .filter((arm) => (report.mismatchList || []).some((m) => m.armMode === arm && ['attributes', 'classlist', 'dataset'].includes(m.category)));
   lines.push('MO 是本轮差异的重要来源之一，必须分层看：');
-  lines.push('- **同值短路差异（真实桥与 Chrome 差异，已计入 mismatch）**：`setAttribute` 同值、`classList` 无变化写入等，Chrome 会产生 MO 记录，而 audit `value-guards` 有意同值短路不产生记录（docs/05 §6.3.2 已声明的设计取舍）。');
-  lines.push('- **innerHTML / activation / coalesce 类的中间态 MO（这些用例 `compareMo=false` 不比对 MO 条数，DOM 终态与事件仍严格比对）**：桥 `makeInnerHTMLInterceptor` 是 keyed-reconcile 桥，内部 `TreeMutationObserver` 与 W3C `MutationObserver` 不是同一机制（docs/08 A4.8 指出 audit 尚未对外暴露标准 `MutationObserver` 构造器）。在 innerHTML / activation / coalesce 类用例上，桥臂 MO 来自 harness 宿主适配器对中间 reconcile DOM 操作的记录，而 Chrome 来自原生 `innerHTML` 解析器，中间态批次天然不同。**因此这些用例严格比对 Chrome 与桥的事件序列、DOM outerHTML/innerHTML/textContent、属性与 dataset 终态，不比对中间态 MO 条数**；即便如此，`innerHTML` 终态差异（注释丢失、CRLF 未归一、HTML5 闭合规则等）仍被如实抓出并计入 mismatch。');
+  lines.push('- **属性同值写入与 classList update steps 的 MO 记录（M348 起 pure-js 臂与 Chrome 对齐）**：Chrome 对同值 `setAttribute`、`classList.add/remove/replace` 的 update steps 与受守卫 class 写入仍会投递 `MutationObserver` attributes 记录（`oldValue` 为操作前原始属性串）。M348 后 audit `value-guards` 在同值短路时仍写宿主存储（`attrs`/`_id`/`_classAttr`，一次受守卫 class 调用内的中间写入折叠为单条记录），使 `pure-mo` 投递 Chrome 同款 attributes 记录，同时保持 `changed:false`/`dirty:\'none\'`、不调 `markDirty`/`recordMutation` 钩子、不重载图片的短路契约（详见 docs/05 §6.3.2）。' + (moRecordMismatchArms.length
+    ? `本轮仍在 ${moRecordMismatchArms.map((a) => '`' + a + '`').join('、')} 臂观测到 class/属性记录类差异，逐条以第 6 节实际 mismatch 记录为准如实披露（不修饰）。`
+    : '本轮两臂均未出现同值/classList update steps 的 MO 记录差异。'));
+  lines.push('- **innerHTML / activation / coalesce 类的中间态 MO（这些用例 `compareMo=false` 不比对 MO 条数，DOM 终态与事件仍严格比对）**：桥 `makeInnerHTMLInterceptor` 是 keyed-reconcile 桥，内部 `TreeMutationObserver` 与 W3C `MutationObserver` 不是同一机制（docs/08 A4.8 指出 audit 尚未对外暴露标准 `MutationObserver` 构造器）。在 innerHTML / activation / coalesce 类用例上，桥臂 MO 来自 harness 宿主适配器对中间 reconcile DOM 操作的记录，而 Chrome 来自原生 `innerHTML` 解析器，中间态批次天然不同。**因此这些用例严格比对 Chrome 与桥的事件序列、DOM outerHTML/innerHTML/textContent、属性与 dataset 终态，不比对中间态 MO 条数**；若存在 `innerHTML` 终态差异（注释、换行归一、HTML5 闭合规则等边界）仍会被如实抓出并计入 mismatch。');
   lines.push('');
   lines.push('## 2. 三种 armMode 的精确代码覆盖边界（诚实披露，绝不混吹）');
   lines.push('');
