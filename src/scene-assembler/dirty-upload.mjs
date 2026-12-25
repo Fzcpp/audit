@@ -403,7 +403,19 @@ export class UploadTracker {
 
   markOriginDirty(instanceSlotOrSlots, byteOffsetOrOptions, byteLength) {
     if (Array.isArray(instanceSlotOrSlots) || isTypedArray(instanceSlotOrSlots)) {
-      return Array.from(instanceSlotOrSlots, (slot) => this.markOriginDirty(slot, byteOffsetOrOptions, byteLength));
+      const slots = Array.from(instanceSlotOrSlots);
+      for (const slot of slots) requireNonNegativeInt(slot, 'instanceSlot');
+      if (typeof byteOffsetOrOptions === 'number') {
+        requireNonNegativeInt(byteOffsetOrOptions, 'originByteOffset');
+        requireNonNegativeInt(byteLength !== undefined ? byteLength : this.originByteLength, 'originByteLength');
+      } else if (byteOffsetOrOptions && typeof byteOffsetOrOptions === 'object') {
+        if (byteOffsetOrOptions.byteOffset !== undefined) requireNonNegativeInt(byteOffsetOrOptions.byteOffset, 'originByteOffset');
+        else if (byteOffsetOrOptions.offset !== undefined) requireNonNegativeInt(byteOffsetOrOptions.offset, 'originByteOffset');
+        if (byteOffsetOrOptions.byteLength !== undefined) requireNonNegativeInt(byteOffsetOrOptions.byteLength, 'originByteLength');
+        else if (byteOffsetOrOptions.length !== undefined) requireNonNegativeInt(byteOffsetOrOptions.length, 'originByteLength');
+      }
+      for (const slot of slots) this.markOriginDirty(slot, byteOffsetOrOptions, byteLength);
+      return slots.map((slot) => this.getDirtyRanges(slot));
     }
     let offset = this.originByteOffset;
     let length = this.originByteLength;
