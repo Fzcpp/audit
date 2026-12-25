@@ -677,6 +677,40 @@ function validateAndCheckFrame(rawRec) {
   };
 }
 
+/**
+ * Validate one counter frame with the exact rules evaluateGlGates uses (required/optional field
+ * types, frame-level window flags/pageErrors, uiPassDepth, draw/FBO/instance accounting identities).
+ * Accepts the same frame shapes as the evaluator (flat object, JSON string, `{ gl: {...} }` envelope).
+ * Never throws: hostile accessors surface as `accessor-threw:*` invalid results.
+ * Returns { valid, structuralInvalid, reasons, record }.
+ */
+export function validateCounterFrame(raw) {
+  try {
+    const norm = normalizeFrameRecord(raw);
+    if (!norm.ok) {
+      return { valid: false, structuralInvalid: true, reasons: dedupe(norm.reasons || []), record: null };
+    }
+    const checked = validateAndCheckFrame(norm.record);
+    const reasons = dedupe([...(norm.reasons || []), ...(checked.reasons || [])]);
+    return {
+      valid: reasons.length === 0,
+      structuralInvalid: checked.structuralInvalid === true || reasons.length > 0,
+      reasons,
+      record: checked.record,
+    };
+  } catch (err) {
+    let label = 'unreadable-error';
+    try {
+      const rawErr = err && err.message ? err.message : err;
+      const text = typeof rawErr === 'string' ? rawErr : String(rawErr);
+      if (text) label = text;
+    } catch {
+      label = 'unreadable-error';
+    }
+    return { valid: false, structuralInvalid: true, reasons: ['accessor-threw:' + label], record: null };
+  }
+}
+
 function isHardInvalidReason(r) {
   return (
     r.startsWith('accessor-threw')

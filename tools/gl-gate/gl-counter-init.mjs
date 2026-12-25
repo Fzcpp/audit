@@ -30,6 +30,10 @@
 // - resetCounters() clears ONLY per-window counters. It NEVER clears uiPassDepth stack, passUnderflowCount
 //   or shadow binding state. Use resetAllStateForTesting() or resetCounters({ includeScopeState: true })
 //   explicitly to reset scope stack and underflow/overflow diagnostic counters.
+// - unwrap() defaults to a full teardown (shared prototype + getContext + all tracked instance-wrapped
+//   contexts); unwrapAllInstances:false is an explicit opt-out that verifyUnwrapped reports honestly.
+// - wrapSelfCheck() is strictly read-only on snapshot() (including passEnters/passExits) and fails closed
+//   when the wrapper install is incomplete (protoPatchFailedCount/errors => wrapperInstallOk=false).
 
 export const AUDIT_GL_COUNTER_VERSION = 2;
 export const AUDIT_GL_GATE_GLOBAL = '__auditGlGate';
@@ -456,7 +460,8 @@ export function buildAuditGlCounterInitScript(options = {}) {
   }
   function wrapDrawElementsInstancedBaseInstance(orig, st) {
     return function () {
-      countDrawInstanced(arguments.length > 5 ? (arguments[5] | 0) : 0);
+      // drawElementsInstancedBaseInstance(mode, count, type, offset, instanceCount, baseInstance)
+      countDrawInstanced(arguments.length > 4 ? (arguments[4] | 0) : 0);
       return orig.apply(this, arguments);
     };
   }
@@ -1010,9 +1015,16 @@ export function buildAuditGlCounterInitScript(options = {}) {
 
   function verifyUnwrapped(gl) {
     var target = gl || null;
+    var remainingInstanceWrapped = 0;
+    for (var ri = 0; ri < knownContexts.length; ri += 1) {
+      if (instanceWrappedContexts && instanceWrappedContexts.has(knownContexts[ri])) remainingInstanceWrapped += 1;
+    }
     var checks = {
       prototypeRestored: !protoPatched && protoOriginals.length === 0,
       getContextRestored: !getContextPatched,
+      noWrappedContextsRemain: target
+        ? !(instanceWrappedContexts && instanceWrappedContexts.has(target))
+        : remainingInstanceWrapped === 0,
       instanceofWebGL2: true,
       constructorIntact: true,
       prototypeChainIntact: true,
@@ -1047,7 +1059,7 @@ export function buildAuditGlCounterInitScript(options = {}) {
     } else {
       checks.functionalOk = !protoPatched && !getContextPatched;
     }
-    var pass = checks.prototypeRestored && checks.getContextRestored
+    var pass = checks.prototypeRestored && checks.getContextRestored && checks.noWrappedContextsRemain
       && checks.instanceofWebGL2 && checks.constructorIntact && checks.prototypeChainIntact
       && checks.methodReferencesRestored && checks.functionalOk;
     return { pass: pass, checks: checks };
@@ -1070,11 +1082,23 @@ export function buildAuditGlCounterInitScript(options = {}) {
     if (opts.allContexts !== false) {
       ok = restorePrototypeMethods() && ok;
       ok = restoreGetContext() && ok;
-      // Remove instance wrappers on any explicitly tracked instance-wrapped contexts as well.
-      if (opts.unwrapAllInstances === true) {
+      // Full unwrap by default: remove instance wrappers on every tracked instance-wrapped context too
+      // (unwrapAllInstances:false is an explicit opt-out; verification then reports noWrappedContextsRemain=false).
+      if (opts.unwrapAllInstances !== false) {
         for (var i = 0; i < knownContexts.length; i += 1) {
           if (instanceWrappedContexts && instanceWrappedContexts.has(knownContexts[i])) {
             ok = unwrapContext(knownContexts[i], { restoreSharedPrototype: false }) && ok;
+          }
+        }
+      }
+      // Shared prototype is restored: drop stale prototype-mode bookkeeping for contexts that fall back to native methods.
+      if (!protoPatched && contextRecords) {
+        for (var pi = 0; pi < knownContexts.length; pi += 1) {
+          var pctx = knownContexts[pi];
+          var prec = contextRecords.get(pctx);
+          if (prec && prec.mode === 'prototype') {
+            contextRecords.delete(pctx);
+            if (wrappedContexts) wrappedContexts.delete(pctx);
           }
         }
       }
@@ -1176,6 +1200,7 @@ export function buildAuditGlCounterInitScript(options = {}) {
     var gl = targetGl || null;
     var checks = {
       contextWrapperInstalled: false,
+      wrapperInstallOk: false,
       noProxyUsed: true,
       instanceofWebGL2: true,
       constructorIntact: true,
@@ -1198,6 +1223,9 @@ export function buildAuditGlCounterInitScript(options = {}) {
 
     var targetWrapped = isTargetWrapped(gl);
     checks.contextWrapperInstalled = targetWrapped;
+    // Partial prototype/instance installation (e.g. hostile read-only host method) leaves install errors or
+    // protoPatchFailedCount > 0; wrapOk=false must fail closed here rather than claiming a complete wrapper.
+    checks.wrapperInstallOk = protoPatchFailedCount === 0 && errors.length === 0;
     checks.drawMethodIsWrapped = Boolean(gl && gl.drawArrays && gl.drawArrays.__auditGlWrapped === true && targetWrapped);
 
     if (gl) {
@@ -1234,6 +1262,9 @@ export function buildAuditGlCounterInitScript(options = {}) {
     checks.scopeExceptionSafe = throwCaught && uiPassDepth === depthBefore
       && passEnters - entersBefore === 2 && passExits - exitsBefore === 2
       && passUnderflowCount === underflowBefore;
+    // Restore the diagnostic pass counters touched by the probe so snapshot() stays byte-identical (read-only contract).
+    passEnters = entersBefore;
+    passExits = exitsBefore;
 
     var after = snapshotCounters();
     var countersUnchanged = true;
@@ -1247,6 +1278,7 @@ export function buildAuditGlCounterInitScript(options = {}) {
     checks.uiPassDepthZero = uiPassDepth === 0;
 
     if (!targetWrapped) errorsLocal.push('target-not-wrapped');
+    if (!checks.wrapperInstallOk) errorsLocal.push('wrapper-install-not-ok');
     if (!checks.drawMethodIsWrapped) errorsLocal.push('draw-method-not-wrapped');
     if (!checks.uiPassDepthBalanced) errorsLocal.push('ui-pass-depth-not-balanced');
     if (passUnderflowCount > 0) errorsLocal.push('pass-underflow-nonzero');
