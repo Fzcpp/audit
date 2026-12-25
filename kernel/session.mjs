@@ -1,6 +1,8 @@
 import {
+  STYLE_FIELD_KEYS,
+  STYLE_SCHEMA_REV,
+  STYLE_TYPED_MARKER,
   computeFontMetricsId,
-  encodeNormalizedStyleRecord,
   encodeNormalizedTextBundle,
   encodeStyleRecord,
   encodeTextBundle,
@@ -85,6 +87,10 @@ export const AUDIT_OUT_COLUMNS = Object.freeze({
 
 const ROOT_SENTINEL = 0xffffffff;
 const MAX_EXACT_F32_ID = 0x00ffffff;
+// style field index lookup for the fast cursor encoder (STYLE_FIELD_KEYS order is the wire order)
+const STYLE_FIELD_INDEX_FAST = new Map(STYLE_FIELD_KEYS.map((key, index) => [key, index]));
+const STYLE_RECORD_SCRATCH = new Uint8Array(8);
+const STYLE_RECORD_SCRATCH_F64 = new Float64Array(STYLE_RECORD_SCRATCH.buffer);
 const EMPTY_TEXT_BUNDLE = Object.freeze({
   text: '',
   inline: null,
@@ -245,6 +251,134 @@ function sumF32(values) {
   let sum = 0;
   for (let i = 0; i < values.length; i += 1) sum += values[i];
   return sum;
+}
+
+function writeU32AtFast(buf, pos, value) {
+  const v = value | 0;
+  buf[pos] = v;
+  buf[pos + 1] = v >> 8;
+  buf[pos + 2] = v >> 16;
+  buf[pos + 3] = v >> 24;
+}
+
+function writeVarintAtFast(buf, pos, value) {
+  let v = value >>> 0;
+  while (v >= 0x80) {
+    buf[pos] = (v & 0x7f) | 0x80;
+    pos += 1;
+    v = v >>> 7;
+  }
+  buf[pos] = v;
+  return pos + 1;
+}
+
+function writeVarintSizeFast(value) {
+  let v = value >>> 0;
+  let size = 1;
+  while (v >= 0x80) {
+    v = v >>> 7;
+    size += 1;
+  }
+  return size;
+}
+
+function writeUtf8AtFast(buf, pos, str) {
+  const s = String(str);
+  for (let i = 0; i < s.length; i += 1) {
+    let code = s.charCodeAt(i);
+    if (code < 0x80) {
+      buf[pos] = code;
+      pos += 1;
+      continue;
+    }
+    if (code >= 0xd800 && code <= 0xdbff) {
+      const next = i + 1 < s.length ? s.charCodeAt(i + 1) : 0;
+      if (next >= 0xdc00 && next <= 0xdfff) {
+        code = 0x10000 + ((code - 0xd800) << 10) + (next - 0xdc00);
+        i += 1;
+      } else {
+        code = 0xfffd;
+      }
+    } else if (code >= 0xdc00 && code <= 0xdfff) {
+      code = 0xfffd;
+    }
+    if (code < 0x800) {
+      buf[pos] = 0xc0 | (code >> 6);
+      buf[pos + 1] = 0x80 | (code & 0x3f);
+      pos += 2;
+    } else if (code < 0x10000) {
+      buf[pos] = 0xe0 | (code >> 12);
+      buf[pos + 1] = 0x80 | ((code >> 6) & 0x3f);
+      pos += 2;
+      buf[pos] = 0x80 | (code & 0x3f);
+      pos += 1;
+    } else {
+      buf[pos] = 0xf0 | (code >> 18);
+      buf[pos + 1] = 0x80 | ((code >> 12) & 0x3f);
+      buf[pos + 2] = 0x80 | ((code >> 6) & 0x3f);
+      buf[pos + 3] = 0x80 | (code & 0x3f);
+      pos += 4;
+    }
+  }
+  return pos;
+}
+
+function utf8ByteLengthFast(str) {
+  const s = String(str);
+  let len = 0;
+  for (let i = 0; i < s.length; i += 1) {
+    let code = s.charCodeAt(i);
+    if (code >= 0xd800 && code <= 0xdbff) {
+      const next = i + 1 < s.length ? s.charCodeAt(i + 1) : 0;
+      if (next >= 0xdc00 && next <= 0xdfff) {
+        len += 4;
+        i += 1;
+        continue;
+      }
+      code = 0xfffd;
+    } else if (code >= 0xdc00 && code <= 0xdfff) {
+      code = 0xfffd;
+    }
+    if (code < 0x80) len += 1;
+    else if (code < 0x800) len += 2;
+    else len += 3;
+  }
+  return len;
+}
+
+function writeTaggedValueAtFast(buf, pos, value, key) {
+  if (value === null) {
+    buf[pos] = 0;
+    return pos + 1;
+  }
+  if (typeof value === 'string') {
+    buf[pos] = 1;
+    pos += 1;
+    const byteLen = utf8ByteLengthFast(value);
+    pos = writeVarintAtFast(buf, pos, byteLen);
+    return writeUtf8AtFast(buf, pos, value);
+  }
+  if (typeof value === 'number') {
+    if (!Number.isFinite(value)) throw new TypeError(`style.${key}: non-finite number ${value}`);
+    buf[pos] = 2;
+    STYLE_RECORD_SCRATCH_F64[0] = value;
+    buf.set(STYLE_RECORD_SCRATCH, pos + 1);
+    return pos + 9;
+  }
+  if (typeof value === 'boolean') {
+    buf[pos] = 3;
+    buf[pos + 1] = value ? 1 : 0;
+    return pos + 2;
+  }
+  throw new TypeError(`style.${key}: unsupported TaggedValue type ${typeof value}`);
+}
+
+function taggedValueByteLengthFast(value) {
+  if (value === null) return 1;
+  if (typeof value === 'string') return 1 + writeVarintSizeFast(utf8ByteLengthFast(value)) + utf8ByteLengthFast(value);
+  if (typeof value === 'number') return 9;
+  if (typeof value === 'boolean') return 2;
+  return 1;
 }
 
 function mapInlineEntries(bundle, resolveExternalKeyToKernelId) {
@@ -696,7 +830,51 @@ export class AuditKernelSession {
     if (bytes !== undefined) return bytes;
     const style = this._stylesById.get(id);
     if (style === undefined) return encodeStyleRecord(style);
-    bytes = encodeNormalizedStyleRecord(style, this._styleFontMetricsId(style));
+    const fontMetricsId = this._styleFontMetricsId(style);
+    const keys = Object.keys(style);
+    const known = [];
+    const extras = [];
+    let knownBytes = 0;
+    for (let i = 0; i < keys.length; i += 1) {
+      const key = keys[i];
+      const value = style[key];
+      const index = STYLE_FIELD_INDEX_FAST.get(key);
+      if (index !== undefined) {
+        known.push([index, key, value]);
+        knownBytes += writeVarintSizeFast(index) + taggedValueByteLengthFast(value);
+      } else {
+        extras.push([key, value]);
+      }
+    }
+    known.sort((a, b) => a[0] - b[0]);
+    extras.sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0));
+    let extraBytes = 0;
+    for (let i = 0; i < extras.length; i += 1) {
+      const keyLen = utf8ByteLengthFast(extras[i][0]);
+      extraBytes += writeVarintSizeFast(keyLen) + keyLen + taggedValueByteLengthFast(extras[i][1]);
+    }
+    const size = 2 + 4
+      + writeVarintSizeFast(known.length) + knownBytes
+      + writeVarintSizeFast(extras.length) + extraBytes;
+    bytes = new Uint8Array(size);
+    let pos = 0;
+    bytes[pos] = STYLE_TYPED_MARKER;
+    bytes[pos + 1] = STYLE_SCHEMA_REV;
+    pos += 2;
+    writeU32AtFast(bytes, pos, fontMetricsId >>> 0);
+    pos += 4;
+    pos = writeVarintAtFast(bytes, pos, known.length);
+    for (let i = 0; i < known.length; i += 1) {
+      pos = writeVarintAtFast(bytes, pos, known[i][0]);
+      pos = writeTaggedValueAtFast(bytes, pos, known[i][2], known[i][1]);
+    }
+    pos = writeVarintAtFast(bytes, pos, extras.length);
+    for (let i = 0; i < extras.length; i += 1) {
+      const keyBytes = utf8ByteLengthFast(extras[i][0]);
+      pos = writeVarintAtFast(bytes, pos, keyBytes);
+      pos = writeUtf8AtFast(bytes, pos, extras[i][0]);
+      pos = writeTaggedValueAtFast(bytes, pos, extras[i][1], extras[i][0]);
+    }
     this._cacheStats.styleRecordEncodes += 1;
     this._styleRecordsById.set(id, bytes);
     return bytes;
@@ -814,12 +992,9 @@ export class AuditKernelSession {
       this._styleScratch[3] = 0;
       return 4;
     }
-    const encoded = new Array(count);
     let total = 4;
     for (let i = 0; i < count; i += 1) {
-      const bytes = this._styleRecordBytes(styleIdsToUpload[i]);
-      encoded[i] = bytes;
-      total += 8 + bytes.byteLength;
+      total += 8 + this._styleRecordBytes(styleIdsToUpload[i]).byteLength;
     }
     if (total > this._styleScratch.length) {
       let cap = this._styleScratch.length;
@@ -827,14 +1002,13 @@ export class AuditKernelSession {
       this._styleScratch = new Uint8Array(cap);
     }
     const buf = this._styleScratch;
-    const view = new DataView(buf.buffer);
-    view.setUint32(0, count, true);
+    writeU32AtFast(buf, 0, count);
     let pos = 4;
     for (let i = 0; i < count; i += 1) {
       const id = styleIdsToUpload[i];
-      const bytes = encoded[i];
-      view.setUint32(pos, id, true);
-      view.setUint32(pos + 4, bytes.byteLength, true);
+      const bytes = this._styleRecordBytes(id);
+      writeU32AtFast(buf, pos, id >>> 0);
+      writeU32AtFast(buf, pos + 4, bytes.byteLength);
       pos += 8;
       buf.set(bytes, pos);
       pos += bytes.byteLength;
