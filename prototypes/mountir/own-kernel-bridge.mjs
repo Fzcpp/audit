@@ -35,6 +35,152 @@ function isPlainObject(v) {
   return v !== null && typeof v === 'object' && !Array.isArray(v) && !ArrayBuffer.isView(v);
 }
 
+function round6Ms(v) {
+  return typeof v === 'number' && Number.isFinite(v) ? Math.round(v * 1e6) / 1e6 : 0;
+}
+
+function perfNow() {
+  return typeof performance !== 'undefined' && typeof performance.now === 'function'
+    ? performance.now()
+    : Date.now();
+}
+
+/** M270: empty sub-segment record; every field stays finite >= 0 even when a segment is skipped. */
+export function emptyBridgeLayoutFullSegments() {
+  return {
+    totalMs: 0,
+    toLayoutModelMs: 0,
+    describeMs: 0,
+    mountTreeMs: 0,
+    buildModelMs: 0,
+    runCanonicalFullMs: 0,
+    buildFullRecordsMs: 0,
+    writeStyleBufferMs: 0,
+    writeBuffersToWasmMs: 0,
+    auditStepMs: 0,
+    commitMs: 0,
+    sessionOtherMs: 0,
+    wrapMs: 0,
+    cloneMs: 0,
+  };
+}
+
+/** M270: estimate of performance.now() call overhead (ms per call), measured once per process. */
+let _perfNowOverheadMsPerCall = null;
+export function estimatePerfNowOverheadMsPerCall() {
+  if (_perfNowOverheadMsPerCall !== null) return _perfNowOverheadMsPerCall;
+  const n = 2000;
+  const t0 = perfNow();
+  for (let i = 0; i < n; i += 1) perfNow();
+  const dt = perfNow() - t0;
+  _perfNowOverheadMsPerCall = Number.isFinite(dt) && dt > 0 ? dt / n : 0;
+  return _perfNowOverheadMsPerCall;
+}
+
+/**
+ * M270: time one kernel/session sub-segment without changing behaviour. The wrapped
+ * session sub-functions already exist in kernel/session.mjs (out of scope); bridge
+ * re-binds them here per-call only to read boundaries, restoring the originals in
+ * `finally` so nested/re-entrant calls and error paths keep identical behaviour.
+ * A segment whose wrapped function is missing on a foreign session stays 0 (never the whole
+ * fn() wall time). `sessionOtherMs` is not timed here: the bridge derives it afterwards in
+ * layoutFull as a residual (see there).
+ */
+export function timeKernelFullSubSegments(session, fn) {
+  const segments = emptyBridgeLayoutFullSegments();
+  const t0 = perfNow();
+  const exportsObj = session && session.exports && typeof session.exports === 'object' ? session.exports : null;
+  const auditStepOrig = exportsObj && typeof exportsObj.audit_step === 'function' ? exportsObj.audit_step : null;
+  const buildModelOrig = session && typeof session._buildModelFromDescriptor === 'function' ? session._buildModelFromDescriptor : null;
+  const canonicalOrig = session && typeof session._runCanonicalFull === 'function' ? session._runCanonicalFull : null;
+  const buildRecordsOrig = session && typeof session._buildFullRecords === 'function' ? session._buildFullRecords : null;
+  const writeStyleOrig = session && typeof session._writeStyleBuffer === 'function' ? session._writeStyleBuffer : null;
+  const writeBuffersOrig = session && typeof session._writeBuffersToWasm === 'function' ? session._writeBuffersToWasm : null;
+  const sessionDesc = (key) => {
+    if (!session) return undefined;
+    if (Object.prototype.hasOwnProperty.call(session, key)) {
+      return Object.getOwnPropertyDescriptor(session, key);
+    }
+    return undefined;
+  };
+  const auditStepDesc = exportsObj ? Object.getOwnPropertyDescriptor(exportsObj, 'audit_step') : undefined;
+  const buildModelDesc = buildModelOrig ? sessionDesc('_buildModelFromDescriptor') : undefined;
+  const canonicalDesc = canonicalOrig ? sessionDesc('_runCanonicalFull') : undefined;
+  const buildRecordsDesc = buildRecordsOrig ? sessionDesc('_buildFullRecords') : undefined;
+  const writeStyleDesc = writeStyleOrig ? sessionDesc('_writeStyleBuffer') : undefined;
+  const writeBuffersDesc = writeBuffersOrig ? sessionDesc('_writeBuffersToWasm') : undefined;
+  const wrap = () => {
+    if (buildModelOrig) {
+      session._buildModelFromDescriptor = function (...args) {
+        const s = perfNow();
+        try { return buildModelOrig.apply(this, args); } finally { segments.buildModelMs = round6Ms(perfNow() - s); }
+      };
+    }
+    if (canonicalOrig) {
+      session._runCanonicalFull = function (...args) {
+        const s = perfNow();
+        try { return canonicalOrig.apply(this, args); } finally { segments.runCanonicalFullMs = round6Ms(perfNow() - s); }
+      };
+    }
+    if (buildRecordsOrig) {
+      session._buildFullRecords = function (...args) {
+        const s = perfNow();
+        try { return buildRecordsOrig.apply(this, args); } finally { segments.buildFullRecordsMs = round6Ms(perfNow() - s); }
+      };
+    }
+    if (writeStyleOrig) {
+      session._writeStyleBuffer = function (...args) {
+        const s = perfNow();
+        try { return writeStyleOrig.apply(this, args); } finally { segments.writeStyleBufferMs = round6Ms(perfNow() - s); }
+      };
+    }
+    if (writeBuffersOrig) {
+      session._writeBuffersToWasm = function (...args) {
+        const s = perfNow();
+        try { return writeBuffersOrig.apply(this, args); } finally { segments.writeBuffersToWasmMs = round6Ms(perfNow() - s); }
+      };
+    }
+    if (auditStepOrig && exportsObj) {
+      const origStep = auditStepOrig;
+      exportsObj.audit_step = function (...args) {
+        const s = perfNow();
+        try { return origStep.apply(this, args); } finally { segments.auditStepMs = round6Ms(perfNow() - s); }
+      };
+    }
+  };
+  // M270-R2: restore the original property shape, not just the value. Session methods live
+  // on the prototype and audit_step on the wasm exports object (read-only, non-configurable);
+  // assigning back would leave a permanent own property (and throws in strict mode for
+  // audit_step). Capture each descriptor before wrapping; unwrap re-defines it, or deletes
+  // the shadowing own property when the original was inherited.
+  const restoreOne = (obj, key, origDesc) => {
+    if (!obj || !key) return;
+    if (origDesc) Object.defineProperty(obj, key, origDesc);
+    else delete obj[key];
+  };
+  const unwrap = () => {
+    if (buildModelOrig) restoreOne(session, '_buildModelFromDescriptor', buildModelDesc);
+    if (canonicalOrig) restoreOne(session, '_runCanonicalFull', canonicalDesc);
+    if (buildRecordsOrig) restoreOne(session, '_buildFullRecords', buildRecordsDesc);
+    if (writeStyleOrig) restoreOne(session, '_writeStyleBuffer', writeStyleDesc);
+    if (writeBuffersOrig) restoreOne(session, '_writeBuffersToWasm', writeBuffersDesc);
+    if (auditStepOrig && exportsObj) restoreOne(exportsObj, 'audit_step', auditStepDesc);
+  };
+  const wrapped = auditStepOrig !== null || buildModelOrig !== null || canonicalOrig !== null || buildRecordsOrig !== null || writeStyleOrig !== null || writeBuffersOrig !== null;
+  if (wrapped) { try { wrap(); } catch { /* foreign session: fall through untimed */ } }
+  let result;
+  try {
+    result = fn();
+  } finally {
+    if (wrapped) { try { unwrap(); } catch { /* best-effort restore */ } }
+    // M270-R2: a foreign session without _runCanonicalFull keeps runCanonicalFullMs at 0
+    // (it must not alias the whole fn() wall time). totalMs below still covers fn().
+    if (canonicalOrig === null) segments.runCanonicalFullMs = 0;
+    segments.totalMs = round6Ms(perfNow() - t0);
+  }
+  return { result, segments };
+}
+
 function kebabToCamel(name) {
   return String(name).replace(/-([a-z])/g, (_, ch) => ch.toUpperCase());
 }
@@ -1046,19 +1192,49 @@ export class MountIRKernelBridge {
 
   layoutFull(treeKey, componentsOrDescriptor, options = {}) {
     this._assertAlive();
+    // M270 sub-segment instrumentation (measurement only; never alters results,
+    // counters, or gate values). cloneMs covers only the getTreeModel clone path;
+    // layoutFull itself stores the model by reference, so cloneMs stays 0 here and
+    // is populated by getTreeModel() below.
+    const seg = emptyBridgeLayoutFullSegments();
+    const tStart = perfNow();
     const vp = options.viewport || (isPlainObject(componentsOrDescriptor) && componentsOrDescriptor.viewport) || this.defaultViewport;
+    const tModel0 = perfNow();
     const model = this._toLayoutModel(componentsOrDescriptor, vp);
+    seg.toLayoutModelMs = round6Ms(perfNow() - tModel0);
     model.textProvider = this.textProvider;
+    const tDesc0 = perfNow();
     const descriptor = modelToMountDescriptor(model, this.textProvider);
+    seg.describeMs = round6Ms(perfNow() - tDesc0);
 
     this.counters.layoutFullCalls += 1;
-    const res = this.session.mountTree(treeKey, descriptor);
+    const tMount0 = perfNow();
+    const { result: res, segments: fullSeg } = timeKernelFullSubSegments(this.session, () => this.session.mountTree(treeKey, descriptor));
+    seg.mountTreeMs = round6Ms(perfNow() - tMount0);
+    seg.buildModelMs = fullSeg.buildModelMs;
+    seg.runCanonicalFullMs = fullSeg.runCanonicalFullMs;
+    seg.buildFullRecordsMs = fullSeg.buildFullRecordsMs;
+    seg.writeStyleBufferMs = fullSeg.writeStyleBufferMs;
+    seg.writeBuffersToWasmMs = fullSeg.writeBuffersToWasmMs;
+    seg.auditStepMs = fullSeg.auditStepMs;
+    // commitMs / sessionOtherMs are DERIVED residuals, not separately timed: commitMs =
+    // mountTree minus its only two timed parts, covering session._commitModel +
+    // session._makeResult + any other untimed remainder inside mountTree; sessionOtherMs =
+    // runCanonicalFull minus its four timed sub-steps. Hierarchy sums through these fields
+    // are therefore tautological and must not be read as independent closure checks.
+    seg.commitMs = Math.max(0, round6Ms(seg.mountTreeMs - seg.buildModelMs - seg.runCanonicalFullMs));
+    seg.sessionOtherMs = Math.max(0, round6Ms(seg.runCanonicalFullMs - seg.buildFullRecordsMs - seg.writeStyleBufferMs - seg.writeBuffersToWasmMs - seg.auditStepMs));
     if (res.status !== AUDIT_STATUS_OK) this.counters.nonOkResultCount += 1;
     if (res.status === AUDIT_STATUS_OK) {
       this._trees.set(treeKey, { model, kind: 'mount' });
       this._ownedTreeKeys.add(treeKey);
     }
+    const tWrap0 = perfNow();
     const out = this._wrapResult(res, model, 'full', { descriptor });
+    seg.wrapMs = round6Ms(perfNow() - tWrap0);
+    seg.totalMs = round6Ms(perfNow() - tStart);
+    out.timingSegments = seg;
+    this.lastLayoutFullSegments = seg;
     this._lastResults.set(treeKey, out);
     return out;
   }
@@ -1149,7 +1325,14 @@ export class MountIRKernelBridge {
 
   getTreeModel(treeKey) {
     const rec = this._trees.get(treeKey);
-    return rec ? cloneModel(rec.model) : null;
+    if (!rec) return null;
+    const tClone0 = perfNow();
+    const cloned = cloneModel(rec.model);
+    const cloneMs = round6Ms(perfNow() - tClone0);
+    this.lastModelCloneMs = cloneMs;
+    const last = this._lastResults.get(treeKey);
+    if (last && last.timingSegments) last.timingSegments.cloneMs = cloneMs;
+    return cloned;
   }
 
   /** Read-only view of the stored authoritative model (no clone); callers must not mutate it. */

@@ -259,6 +259,18 @@ export function buildMarkdownReport(results) {
   L.push('| 指标 | DPR=1 | DPR=2 |');
   L.push('| --- | --- | --- |');
   L.push(`| 主运行 \`mountIR()\` 同步 JS 墙钟 \`syncMs\` (ms) | ${cold1.mountTiming.syncTotalMs} | ${d2.coldMount.mountTiming.syncTotalMs} |`);
+  if ((cold1.mountTiming && cold1.mountTiming.subSegmentsMs) || (d2.coldMount.mountTiming && d2.coldMount.mountTiming.subSegmentsMs)) {
+    const subCell = (mt) => {
+      const sub = mt && mt.subSegmentsMs;
+      if (!sub || typeof sub !== 'object') return 'n/a（本 DPR 未记录 M270 子段）';
+      const f = (v) => (typeof v === 'number' && Number.isFinite(v) ? `${v}ms` : 'n/a');
+      const ctrl = sub.controller || {};
+      const bridge = sub.bridge || {};
+      const atlas = sub.glyphAtlas || {};
+      return `ctrl=${f(ctrl.totalMs)}[drawPlan=${f(ctrl.drawPlanMountMs)} expand=${f(ctrl.expandComponentListMs)} bridge=${f(ctrl.bridgeLayoutFullMs)} mirror=${f(ctrl.mirrorSyncMs)} pool=${f(ctrl.poolSyncMs)}(apply=${f(ctrl.applyKernelDrawListMs)})]; bridge=${f(bridge.totalMs)}[toLayout=${f(bridge.toLayoutModelMs)} mountTree=${f(bridge.mountTreeMs)}(buildModel=${f(bridge.buildModelMs)} canonical=${f(bridge.runCanonicalFullMs)}[records=${f(bridge.buildFullRecordsMs)} style=${f(bridge.writeStyleBufferMs)} write=${f(bridge.writeBuffersToWasmMs)} audit_step=${f(bridge.auditStepMs)} sessionOther(残差)=${f(bridge.sessionOtherMs)}] commit(残差:_commitModel+_makeResult+其余未计时部分)=${f(bridge.commitMs)}) wrap(_wrapResult:SoA转Map)=${f(bridge.wrapMs)} clone=${f(bridge.cloneMs)}]; atlas=${f(atlas.totalMs)}[canvas=${f(atlas.canvasInitMs)} ctx=${f(atlas.contextInitMs)} bake=${f(atlas.bakeMs)}(measure=${f(atlas.measureTextMs)} fill=${f(atlas.fillTextMs)}) getImageDataMs(烘焙路径不回读像素,恒0)=${f(atlas.getImageDataMs)}]`;
+    };
+    L.push(`| M270 mount 子分段 \`mountTiming.subSegmentsMs\`（仅计量，不改 syncMs/门值） | ${subCell(cold1.mountTiming)} | ${subCell(d2.coldMount.mountTiming)} |`);
+  }
   L.push(`| 独立复跑 4 次 \`syncMs\` 样本（含主运行） | [${cr1.syncMsSamples.join(', ')}]（min=${cr1.syncMsMin}, median=${cr1.syncMsMedian}, max=${cr1.syncMsMax}） | [${cr2.syncMsSamples.join(', ')}]（min=${cr2.syncMsMin}, median=${cr2.syncMsMedian}, max=${cr2.syncMsMax}） |`);
   L.push(`| \`syncMs\` 复跑波动范围 | **${cr1.syncMsMin}–${cr1.syncMsMax} ms**（非单点代表上界） | **${cr2.syncMsMin}–${cr2.syncMsMax} ms** |`);
   L.push(`| GPU 管线页面 boot 一次性初始化（独立披露） | ${cold1.mountTiming.sharedGpuPipelineInitMsOnceAtPageBoot} ms | ${d2.coldMount.mountTiming.sharedGpuPipelineInitMsOnceAtPageBoot} ms |`);
