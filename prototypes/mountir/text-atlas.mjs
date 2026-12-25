@@ -172,6 +172,30 @@ export function layoutTextQuads(text, layout, glyphMetrics) {
   return { quads, drawnCount: count, advance: count > 0 ? (count - 1) * stepX : 0 };
 }
 
+function round6Ms(v) {
+  return typeof v === 'number' && Number.isFinite(v) ? Math.round(v * 1e6) / 1e6 : 0;
+}
+
+function perfNow() {
+  return typeof performance !== 'undefined' && typeof performance.now === 'function'
+    ? performance.now()
+    : Date.now();
+}
+
+/** M270: empty glyph-atlas build sub-segment record (measurement only). */
+export function emptyGlyphAtlasBuildSegments() {
+  return {
+    totalMs: 0,
+    canvasInitMs: 0,
+    contextInitMs: 0,
+    bakeMs: 0,
+    measureTextMs: 0,
+    fillTextMs: 0,
+    getImageDataMs: 0,
+    glyphCount: 0,
+  };
+}
+
 function configureAtlasContext(ctx) {
   ctx.font = ATLAS_FONT;
   ctx.fillStyle = '#ffffff';
@@ -179,36 +203,56 @@ function configureAtlasContext(ctx) {
   ctx.textAlign = 'center';
 }
 
-export function bakeGlyphsIntoAtlas(ctx, metrics, codePoints) {
+export function bakeGlyphsIntoAtlas(ctx, metrics, codePoints, segmentsOut = null) {
   if (!ctx) throw new Error('bakeGlyphsIntoAtlas: 2D context is required');
   if (!metrics || !metrics.advances) throw new Error('bakeGlyphsIntoAtlas: glyph metrics table is required');
+  const seg = segmentsOut || null;
+  const tBake0 = perfNow();
   configureAtlasContext(ctx);
   const baked = [];
   let measureTextCalls = 0;
+  let measureMs = 0;
+  let fillMs = 0;
   for (const codePoint of codePoints) {
     const slotIndex = glyphSlotIndex(codePoint);
     if (slotIndex < 0 || (metrics.bakedSlots && metrics.bakedSlots[slotIndex])) continue;
     const ch = String.fromCharCode(codePoint);
     measureTextCalls += 1;
+    const tm0 = perfNow();
     const measured = ctx.measureText(ch);
+    measureMs += perfNow() - tm0;
     metrics.advances[slotIndex] = measured.width;
     const origin = glyphCellOrigin(slotIndex);
     const cx = origin.x + ATLAS_CELL_W / 2;
     const baselineY = origin.y + ATLAS_CELL_H / 2 + ATLAS_FONT_SIZE * 0.35;
+    const tf0 = perfNow();
     ctx.fillText(ch, cx, baselineY);
+    fillMs += perfNow() - tf0;
     if (metrics.bakedSlots) metrics.bakedSlots[slotIndex] = 1;
     baked.push(slotIndex);
   }
   metrics.measureTextCallsAtBuild = (metrics.measureTextCallsAtBuild || 0) + measureTextCalls;
-  return { bakedSlots: baked, measureTextCalls };
+  if (seg) {
+    seg.bakeMs = round6Ms(perfNow() - tBake0);
+    seg.measureTextMs = round6Ms(measureMs);
+    seg.fillTextMs = round6Ms(fillMs);
+    seg.glyphCount = baked.length;
+  }
+  return { bakedSlots: baked, measureTextCalls, bakeMs: seg ? seg.bakeMs : 0, measureTextMs: seg ? seg.measureTextMs : 0, fillTextMs: seg ? seg.fillTextMs : 0 };
 }
 
 export function buildGlyphAtlas(codePoints) {
   if (typeof document === 'undefined') throw new Error('buildGlyphAtlas requires a browser document');
+  const seg = emptyGlyphAtlasBuildSegments();
+  const t0 = perfNow();
+  const tCanvas0 = perfNow();
   const canvas = document.createElement('canvas');
   canvas.width = ATLAS_WIDTH;
   canvas.height = ATLAS_HEIGHT;
+  seg.canvasInitMs = round6Ms(perfNow() - tCanvas0);
+  const tCtx0 = perfNow();
   const ctx = canvas.getContext('2d', { willReadFrequently: false });
+  seg.contextInitMs = round6Ms(perfNow() - tCtx0);
   if (!ctx) throw new Error('2D context unavailable for glyph atlas');
   ctx.clearRect(0, 0, ATLAS_WIDTH, ATLAS_HEIGHT);
   const metrics = {
@@ -221,6 +265,13 @@ export function buildGlyphAtlas(codePoints) {
     source: `canvas-2d-rasterized-ascii (${ATLAS_FONT})`,
   };
   const subset = codePoints ? [...codePoints].sort((a, b) => a - b) : ATLAS_CHARSET.map((_, i) => ATLAS_FIRST_CODE + i);
-  const { measureTextCalls } = bakeGlyphsIntoAtlas(ctx, metrics, subset);
-  return { canvas, metrics, ctx, measureTextCalls };
+  // M270-R2: the bake path never reads pixels back (uploadGlyphAtlasToRenderer sends the
+  // canvas straight to a texture), so getImageDataMs stays 0 by construction. The prior
+  // 1x1 probe in this timed window added a real GPU->CPU readback (~8.9ms DPR1) to the
+  // measured cold mount; pixel-readback cost, if ever needed, belongs in an opt-in probe
+  // outside the mountIR timing window.
+  seg.getImageDataMs = 0;
+  const { measureTextCalls } = bakeGlyphsIntoAtlas(ctx, metrics, subset, seg);
+  seg.totalMs = round6Ms(perfNow() - t0);
+  return { canvas, metrics, ctx, measureTextCalls, segments: seg };
 }

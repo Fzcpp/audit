@@ -30,6 +30,45 @@ function finite(v, fb = 0) {
   return typeof v === 'number' && Number.isFinite(v) ? v : fb;
 }
 
+function round6Ms(v) {
+  return typeof v === 'number' && Number.isFinite(v) ? Math.round(v * 1e6) / 1e6 : 0;
+}
+
+function perfNow() {
+  return typeof performance !== 'undefined' && typeof performance.now === 'function'
+    ? performance.now()
+    : Date.now();
+}
+
+/** M270: empty controller mount sub-segment record (measurement only). */
+export function emptyControllerMountSegments() {
+  return {
+    totalMs: 0,
+    drawPlanMountMs: 0,
+    expandComponentListMs: 0,
+    bridgeLayoutFullMs: 0,
+    mirrorSyncMs: 0,
+    poolSyncMs: 0,
+    applyKernelDrawListMs: 0,
+    poolSyncExcludingApplyMs: 0,
+    otherMs: 0,
+    poolStatDrawItemCount: null,
+    bridge: null,
+  };
+}
+
+/** M270-R2: cached like the bridge estimator; the 2000-call loop runs once per process. */
+let _controllerPerfNowOverheadMs = null;
+export function estimateControllerPerfNowOverheadMs() {
+  if (_controllerPerfNowOverheadMs !== null) return _controllerPerfNowOverheadMs;
+  const n = 2000;
+  const t0 = perfNow();
+  for (let i = 0; i < n; i += 1) perfNow();
+  const dt = perfNow() - t0;
+  _controllerPerfNowOverheadMs = Number.isFinite(dt) && dt > 0 ? dt / n : 0;
+  return _controllerPerfNowOverheadMs;
+}
+
 export function parseFixedPxWidth(rawWidth) {
   if (typeof rawWidth === 'number') {
     return Number.isFinite(rawWidth) && rawWidth > 0 ? rawWidth : null;
@@ -260,6 +299,8 @@ export class OwnRustKernelMountController {
     this.lastKernelResult = null;
     this.lastPoolDirtyByteRanges = [];
     this.lastPoolFullRepack = false;
+    this.lastMountSegments = null;
+    this.lastApplyKernelDrawListMs = 0;
     this._disposed = false;
     this.logicalBoxOracleMode = false;
     this.state = {
@@ -440,6 +481,8 @@ export class OwnRustKernelMountController {
 
   mount(instancesData, mountOptions = {}) {
     this._assertNotDisposed();
+    const seg = emptyControllerMountSegments();
+    const tStart = perfNow();
     const vp = mountOptions.width && mountOptions.height
       ? { width: mountOptions.width, height: mountOptions.height, dpr: mountOptions.dpr || 1 }
       : this.viewport;
@@ -448,7 +491,9 @@ export class OwnRustKernelMountController {
     if (this.bridge.hasTree(this.treeKey)) {
       this.bridge.dispose(this.treeKey);
     }
+    const tDraw0 = perfNow();
     const mounted = this.drawPlan.mount(instancesData, { deferPoolPacking: true });
+    seg.drawPlanMountMs = round6Ms(perfNow() - tDraw0);
     for (const item of instancesData) {
       const key = String(item.key !== undefined ? item.key : `${item.template || item.templateName || item.name}#0`);
       const comp = this.drawPlan.handlesByKey.get(key);
@@ -459,13 +504,33 @@ export class OwnRustKernelMountController {
         }
       }
     }
+    const tExpand0 = perfNow();
     const expandedLayout = this._expandComponentList(instancesData, vp);
+    seg.expandComponentListMs = round6Ms(perfNow() - tExpand0);
 
+    const tBridge0 = perfNow();
     const res = this.bridge.layoutFull(this.treeKey, expandedLayout, { viewport: vp });
+    seg.bridgeLayoutFullMs = round6Ms(perfNow() - tBridge0);
+    // M270-R3: copy the bridge segment at source. getTreeModel() backfills cloneMs into the
+    // live res.timingSegments object; aliasing it here would let a later clone rewrite this
+    // controller's lastMountSegments bridge record (and the mountTiming snapshot derived
+    // from it) after mount() returns.
+    const bridgeSegments = res && res.timingSegments ? res.timingSegments : (this.bridge.lastLayoutFullSegments || null);
+    seg.bridge = bridgeSegments ? { ...bridgeSegments } : null;
     this.lastKernelResult = res;
     this.state.mountedOnce = true;
+    const tMirror0 = perfNow();
     this._syncLocalMirrorFromBridge();
-    this._syncPoolFromKernel(res, { fullUpload: true });
+    seg.mirrorSyncMs = round6Ms(perfNow() - tMirror0);
+    const tPool0 = perfNow();
+    const poolSyncResult = this._syncPoolFromKernel(res, { fullUpload: true });
+    seg.poolSyncMs = round6Ms(perfNow() - tPool0);
+    seg.totalMs = round6Ms(perfNow() - tStart);
+    seg.applyKernelDrawListMs = typeof this.lastApplyKernelDrawListMs === 'number' ? this.lastApplyKernelDrawListMs : 0;
+    seg.poolSyncExcludingApplyMs = Math.max(0, round6Ms(seg.poolSyncMs - seg.applyKernelDrawListMs));
+    seg.otherMs = Math.max(0, round6Ms(seg.totalMs - seg.drawPlanMountMs - seg.expandComponentListMs - seg.bridgeLayoutFullMs - seg.mirrorSyncMs - seg.poolSyncMs));
+    seg.poolStatDrawItemCount = poolSyncResult && typeof poolSyncResult.drawItemCount === 'number' ? poolSyncResult.drawItemCount : null;
+    this.lastMountSegments = seg;
     return mounted;
   }
 
@@ -607,9 +672,12 @@ export class OwnRustKernelMountController {
       }
     }
 
+    const tApply0 = perfNow();
     const stats = this.drawPlan.applyKernelDrawList(drawItems, options);
+    const applyMs = round6Ms(perfNow() - tApply0);
+    this.lastApplyKernelDrawListMs = applyMs;
     this._capturePoolDirtySnapshot();
-    return { stats, drawItemCount: drawItems.length };
+    return { stats, drawItemCount: drawItems.length, applyKernelDrawListMs: applyMs };
   }
 
   _resolveComp(handleOrKey) {

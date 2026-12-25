@@ -266,6 +266,7 @@ export function buildMountirMeasurementBundle(results, options = {}) {
       syncMs: round6(c.syncMs),
       bootPrewarmMs: perDpr[dpr].bootPrewarm ? round6(perDpr[dpr].bootPrewarm.bootPrewarmMs) : null,
       mountTiming: c.mountTiming,
+      subSegments: (c.mountTiming && c.mountTiming.subSegmentsMs) || null,
       measureTextDuringMountIR,
     };
   }
@@ -566,6 +567,29 @@ export function buildMountirMeasurementBundle(results, options = {}) {
   };
 }
 
+export function summarizeMountSubSegments(subSegments) {
+  if (!subSegments || typeof subSegments !== 'object') return null;
+  const num = (v) => (typeof v === 'number' && Number.isFinite(v) ? v : null);
+  const ctrl = subSegments.controller || null;
+  const bridge = subSegments.bridge || null;
+  const atlas = subSegments.glyphAtlas || null;
+  const f = (v) => { const n = num(v); return n === null ? 'n/a' : `${n}ms`; };
+  const parts = [];
+  if (ctrl) {
+    parts.push(`mount total=${f(ctrl.totalMs)} drawPlan=${f(ctrl.drawPlanMountMs)} expand=${f(ctrl.expandComponentListMs)} bridge=${f(ctrl.bridgeLayoutFullMs)} mirror=${f(ctrl.mirrorSyncMs)} poolSync=${f(ctrl.poolSyncMs)}(apply=${f(ctrl.applyKernelDrawListMs)})`);
+  }
+  if (bridge) {
+    parts.push(`bridge total=${f(bridge.totalMs)} toLayout=${f(bridge.toLayoutModelMs)} describe=${f(bridge.describeMs)} mountTree=${f(bridge.mountTreeMs)}(buildModel=${f(bridge.buildModelMs)} canonicalFull=${f(bridge.runCanonicalFullMs)}[records=${f(bridge.buildFullRecordsMs)} styleBuf=${f(bridge.writeStyleBufferMs)} writeBufs=${f(bridge.writeBuffersToWasmMs)} audit_step=${f(bridge.auditStepMs)} sessionOther(residual)=${f(bridge.sessionOtherMs)}] commit(residual:_commitModel+_makeResult+untimed-rest)=${f(bridge.commitMs)}) wrap(_wrapResult:SoA->Map)=${f(bridge.wrapMs)} clone=${f(bridge.cloneMs)}`);
+  }
+  if (atlas) {
+    parts.push(`atlas total=${f(atlas.totalMs)} canvasInit=${f(atlas.canvasInitMs)} ctx=${f(atlas.contextInitMs)} bake=${f(atlas.bakeMs)}(measureText=${f(atlas.measureTextMs)} fillText=${f(atlas.fillTextMs)}) getImageDataMs=${f(atlas.getImageDataMs)}(bake-path-never-reads-pixels,always-0) glyphs=${atlas.glyphCount ?? 'n/a'}`);
+  }
+  if (typeof subSegments.overheadMsPerCall === 'number') {
+    parts.push(`timerOverhead=${subSegments.overheadMsPerCall}ms/call`);
+  }
+  return parts.length > 0 ? parts.join('； ') : null;
+}
+
 export function renderMeasurementBundleMarkdown(bundle) {
   const L = [];
   L.push('# M243 · mountIR own-rust 浏览器测量 bundle（非正式参考窗）');
@@ -585,6 +609,11 @@ export function renderMeasurementBundleMarkdown(bundle) {
   L.push(`| hudL1.kernelStep / measureText | ${bundle.hudL1.kernelStep} / ${bundle.hudL1.measureText}（kernelMode=${bundle.hudL1.kernelMode}, kernelLoaded=${bundle.hudL1.kernelLoaded}） |`);
   L.push(`| hudL1.slotJsMs median / max / samples | ${bundle.hudL1.slotJsMs.median} / ${bundle.hudL1.slotJsMs.max} / n=${bundle.hudL1.slotJsMs.samples.length} |`);
   L.push(`| disclosure.tierCounts | slotPatch=${bundle.disclosure.tierCounts.slotPatch}, componentLocal=${bundle.disclosure.tierCounts.componentLocal}, domFallback=${bundle.disclosure.tierCounts.domFallback}, pinnedL3=${bundle.disclosure.tierCounts.pinnedL3} |`);
+  for (const dpr of ['1', '2']) {
+    const sub = bundle.coldMount && bundle.coldMount.perDpr && bundle.coldMount.perDpr[dpr] ? bundle.coldMount.perDpr[dpr].subSegments : null;
+    const summary = summarizeMountSubSegments(sub);
+    if (summary) L.push(`| coldMount.perDpr.${dpr}.subSegments (M270) | ${summary} |`);
+  }
   const d1 = bundle.disclosure.dprReadback['1'];
   const d2 = bundle.disclosure.dprReadback['2'];
   L.push(`| disclosure.dprReadback | DPR1 dpr=${d1.devicePixelRatio} scale=${d1.renderScale} backing=${d1.canvasBackingWidth}x${d1.canvasBackingHeight}; DPR2 dpr=${d2.devicePixelRatio} scale=${d2.renderScale} backing=${d2.canvasBackingWidth}x${d2.canvasBackingHeight} |`);
