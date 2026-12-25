@@ -560,6 +560,50 @@ test('M243 M237 producer consumption: bundle schema identity accepted, non-forma
   assert.equal(schemaErrorPaths.includes('hudL1'), false);
 });
 
+test('M262-R2 run-mountir AIR1 accounting: gate residual requires raw - mountBake - lazyDelta === 0 and consistency', () => {
+  const { computeAir1MeasureTextAccounting } = runMountir;
+  assert.equal(typeof computeAir1MeasureTextAccounting, 'function', 'run-mountir must export the AIR1 accounting helper for regression tests');
+
+  // Real-AIR1 repro (R1 P1-1): subset {'0'} bake=1, updates '7'/'12' lazily bake 3, raw=4.
+  const repro = computeAir1MeasureTextAccounting({
+    measureTextRawDelta: 4,
+    glyphAtlasBakeMeasureTextCallsDuringMount: 1,
+    glyphAtlasLazyBakeMeasureTextCallsDelta: 3,
+  });
+  assert.equal(repro.measureTextDeltaDuringMountAndUpdates, 0);
+  assert.equal(repro.accountingConsistent, true);
+  assert.equal(repro.glyphAtlasLazyBakeMeasureTextCallsTotal, 3);
+
+  // Gate-shape mirror of dpr{1,2}.realM27Air1BoxesIndependentOk: boxes + residual 0 + consistent.
+  const gatePass = (air1) => air1.boxesOk === true && air1.maxAbsDiffPx <= 0.01 && air1.measureTextDeltaDuringMountAndUpdates === 0 && air1.glyphAtlasAccountingConsistent !== false;
+  assert.equal(gatePass({ boxesOk: true, maxAbsDiffPx: 0, ...repro }), true);
+
+  // An unexplained runtime measureText (positive residual) must fail the gate.
+  const unexplained = computeAir1MeasureTextAccounting({
+    measureTextRawDelta: 7,
+    glyphAtlasBakeMeasureTextCallsDuringMount: 1,
+    glyphAtlasLazyBakeMeasureTextCallsDelta: 3,
+  });
+  assert.equal(unexplained.measureTextDeltaDuringMountAndUpdates, 3);
+  assert.equal(gatePass({ boxesOk: true, maxAbsDiffPx: 0, ...unexplained }), false);
+
+  // Probe under-count (negative residual) must fail closed.
+  const inconsistent = computeAir1MeasureTextAccounting({
+    measureTextRawDelta: 2,
+    glyphAtlasBakeMeasureTextCallsDuringMount: 1,
+    glyphAtlasLazyBakeMeasureTextCallsDelta: 3,
+  });
+  assert.equal(inconsistent.accountingConsistent, false);
+  assert.equal(gatePass({ boxesOk: true, maxAbsDiffPx: 0, ...inconsistent }), false);
+
+  // Scenario source must actually use the three-term accounting (guards against reverting to
+  // the raw-minus-mountBake-only formula that broke the browser gate).
+  const src = fs.readFileSync(path.join(AUDIT_DIR, 'tools', 'mountir', 'run-mountir.mjs'), 'utf8');
+  assert.ok(src.includes('glyphAtlasLazyBakeMeasureTextCallsDelta'), 'AIR1 scenario must disclose the lazy-bake delta');
+  assert.ok(src.includes('glyphAtlasLazyBakeMeasureTextCallsTotal'), 'AIR1 scenario must disclose the lazy-bake total');
+  assert.ok(src.includes('measureTextRawDelta - glyphAtlasBake - glyphAtlasLazyBakeDelta'), 'AIR1 residual must subtract mount bake AND lazy delta');
+});
+
 test('M243 new/updated mountir files stay LF and browser-safe (no node:, eval, new Function)', () => {
   const bundleSrc = fs.readFileSync(path.join(AUDIT_DIR, 'tools', 'mountir', 'mountir-bundle.mjs'), 'utf8');
   assert.equal(bundleSrc.includes('\r'), false, 'mountir-bundle.mjs must use LF');

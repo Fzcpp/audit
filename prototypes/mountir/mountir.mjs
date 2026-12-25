@@ -14,7 +14,18 @@ import { compareLogicalBoxes as compareBoxesOracle } from './expected-boxes.mjs'
 import { MountDrawPlan } from './draw-plan.mjs';
 import { createMountRenderer, byteLengthOf as glDataByteLength } from './renderer.mjs';
 import { V_STRIDE } from './batch/instance-layout.mjs';
-import { buildGlyphAtlas, createFallbackGlyphMetrics } from './text-atlas.mjs';
+import {
+  ATLAS_CELL_H,
+  ATLAS_CELL_W,
+  ATLAS_GLYPH_COUNT,
+  bakeGlyphsIntoAtlas,
+  buildGlyphAtlas,
+  collectTextGlyphCodePoints,
+  collectUsedGlyphCodePoints,
+  createFallbackGlyphMetrics,
+  glyphCellOrigin,
+  glyphSlotIndex,
+} from './text-atlas.mjs';
 import { computeExpectedVecBoxes, compareLogicalBoxes } from './expected-boxes.mjs';
 import { OwnRustKernelMountController } from './own-kernel-session.mjs';
 import {
@@ -107,6 +118,36 @@ function uploadGlyphAtlasToRenderer(renderer, glyphTexture, glyphCanvas) {
     gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, false);
     gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, false);
     gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, glyphCanvas);
+    gl.activeTexture(prevActive);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function uploadGlyphCellsToRenderer(renderer, glyphTexture, glyphCanvas, slotIndices) {
+  const gl = renderer && renderer.gl;
+  if (!gl || !glyphTexture || !glyphCanvas || !Array.isArray(slotIndices) || slotIndices.length === 0) return false;
+  if (typeof document === 'undefined') return false;
+  try {
+    // texSubImage2D has no source-rectangle overload for canvas sources, so each baked cell is
+    // copied into a scratch canvas and sub-uploaded at its atlas cell offset.
+    const scratch = document.createElement('canvas');
+    scratch.width = ATLAS_CELL_W;
+    scratch.height = ATLAS_CELL_H;
+    const sctx = scratch.getContext('2d', { willReadFrequently: true });
+    if (!sctx || typeof sctx.drawImage !== 'function') return false;
+    const prevActive = gl.getParameter(gl.ACTIVE_TEXTURE);
+    gl.activeTexture(gl.TEXTURE1);
+    gl.bindTexture(gl.TEXTURE_2D, glyphTexture);
+    gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, false);
+    gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, false);
+    for (const slotIndex of slotIndices) {
+      const origin = glyphCellOrigin(slotIndex);
+      sctx.clearRect(0, 0, ATLAS_CELL_W, ATLAS_CELL_H);
+      sctx.drawImage(glyphCanvas, origin.x, origin.y, ATLAS_CELL_W, ATLAS_CELL_H, 0, 0, ATLAS_CELL_W, ATLAS_CELL_H);
+      gl.texSubImage2D(gl.TEXTURE_2D, 0, origin.x, origin.y, gl.RGBA, gl.UNSIGNED_BYTE, scratch);
+    }
     gl.activeTexture(prevActive);
     return true;
   } catch {
@@ -219,15 +260,37 @@ export function createMountIRPageApi(options = {}) {
     built: false,
     builtAt: null,
     canvas: null,
+    ctx: null,
     metrics: null,
     buildMs: 0,
     bakeMeasureTextCalls: 0,
+    initialBakeMeasureTextCalls: 0,
+    initialSubsetGlyphCount: null,
+    subsetBake: false,
+    bakedGlyphCount: 0,
+    lazyBakeMeasureTextCalls: 0,
+    lazyBakedGlyphCount: 0,
+    lastLazyBake: null,
+    pendingUploadSlots: [],
     uploadedToRenderer: false,
     uploadMs: 0,
   };
+  // M262-R2: a caller-supplied glyphMetrics table may omit bakedSlots (the pre-M262 shape).
+  // Normalize it on adoption so lazy-bake bookkeeping (which keys off bakedSlots) works instead
+  // of silently re-measuring every glyph on every update.
+  function normalizeGlyphMetrics(metrics) {
+    if (!metrics || typeof metrics !== 'object') return metrics;
+    if (!metrics.bakedSlots || typeof metrics.bakedSlots.length !== 'number' || metrics.bakedSlots.length !== ATLAS_GLYPH_COUNT) {
+      metrics.bakedSlots = new Uint8Array(ATLAS_GLYPH_COUNT);
+    }
+    if (!metrics.advances || typeof metrics.advances.length !== 'number' || metrics.advances.length !== ATLAS_GLYPH_COUNT) {
+      metrics.advances = new Float64Array(ATLAS_GLYPH_COUNT);
+    }
+    return metrics;
+  }
   let glyphMetrics = null;
   if (options.glyphMetrics) {
-    glyphMetrics = options.glyphMetrics;
+    glyphMetrics = normalizeGlyphMetrics(options.glyphMetrics);
     glyphAtlasState.metrics = glyphMetrics;
   } else if (!hasDom) {
     glyphMetrics = createFallbackGlyphMetrics();
@@ -364,26 +427,115 @@ export function createMountIRPageApi(options = {}) {
     ownKernelDisposed: false,
   };
 
-  function ensureGlyphAtlasForMount() {
-    if (glyphAtlasState.built || !hasDom) {
-      return { builtNow: false, buildMs: 0, bakeMeasureTextCalls: 0 };
-    }
-    const measureBeforeBake = measureTextProbe ? measureTextProbe.count : 0;
-    const tAtlas0 = performance.now();
-    const built = buildGlyphAtlas();
-    glyphAtlasState.canvas = built.canvas;
-    glyphAtlasState.built = true;
-    glyphAtlasState.builtAt = 'first-mountIR';
-    if (!glyphMetrics) glyphMetrics = options.glyphMetrics || built.metrics;
-    glyphAtlasState.metrics = glyphMetrics;
-    glyphAtlasState.buildMs = round6(performance.now() - tAtlas0);
-    glyphAtlasState.bakeMeasureTextCalls = measureTextProbe ? measureTextProbe.count - measureBeforeBake : 0;
-    // M252-R2 P2-2: keep atlasBuildMeasureTextCallsOnceAtInit populated when the atlas is built
-    // lazily inside the first timed mountIR (pre-M252 this value came from the boot-time build).
-    apiState.prototypeBuildMeasureTextCalls = glyphAtlasState.bakeMeasureTextCalls
+  function syncGlyphAtlasStateCounters() {
+    const baked = glyphMetrics && glyphMetrics.bakedSlots
+      ? Array.from(glyphMetrics.bakedSlots).reduce((sum, v) => sum + (v ? 1 : 0), 0)
+      : 0;
+    glyphAtlasState.bakedGlyphCount = baked;
+    // M252-R2 P2-2 / M262: atlasBuildMeasureTextCallsOnceAtInit tracks the one-time initial
+    // subset bake of the first timed mountIR; later lazy bakes are disclosed separately.
+    apiState.prototypeBuildMeasureTextCalls = glyphAtlasState.initialBakeMeasureTextCalls
       || (glyphMetrics && glyphMetrics.measureTextCallsAtBuild)
       || 0;
-    return { builtNow: true, buildMs: glyphAtlasState.buildMs, bakeMeasureTextCalls: glyphAtlasState.bakeMeasureTextCalls };
+  }
+
+  function bakeMissingGlyphsNow(codePoints, rendererForUpload) {
+    if (!hasDom || !glyphAtlasState.built || !glyphAtlasState.ctx || !glyphMetrics) {
+      return { bakedNow: false, bakedSlots: [], bakeMeasureTextCalls: 0, buildMs: 0 };
+    }
+    const missing = [];
+    for (const cp of codePoints) {
+      const slotIndex = glyphSlotIndex(cp);
+      if (slotIndex >= 0 && !(glyphMetrics.bakedSlots && glyphMetrics.bakedSlots[slotIndex])) missing.push(cp);
+    }
+    if (missing.length === 0) {
+      // M262-R2: nothing new to bake, but retry any pending GL sub-upload (a previous flush may
+      // have failed transiently); otherwise the pending cells would wait for the next new glyph.
+      flushPendingGlyphUploads(rendererForUpload || apiState.renderer);
+      return { bakedNow: false, bakedSlots: [], bakeMeasureTextCalls: 0, buildMs: 0 };
+    }
+    const measureBefore = measureTextProbe ? measureTextProbe.count : 0;
+    const t0 = performance.now();
+    const { bakedSlots, measureTextCalls } = bakeGlyphsIntoAtlas(glyphAtlasState.ctx, glyphMetrics, missing);
+    const buildMs = round6(performance.now() - t0);
+    const probeDelta = measureTextProbe ? measureTextProbe.count - measureBefore : measureTextCalls;
+    glyphAtlasState.bakeMeasureTextCalls += probeDelta;
+    glyphAtlasState.lazyBakeMeasureTextCalls += probeDelta;
+    glyphAtlasState.lazyBakedGlyphCount += bakedSlots.length;
+    glyphAtlasState.lastLazyBake = {
+      at: 'incremental-glyph-bake',
+      codePoints: missing.slice(),
+      bakedSlots: bakedSlots.slice(),
+      measureTextCalls: probeDelta,
+      buildMs,
+    };
+    for (const slotIndex of bakedSlots) {
+      if (!glyphAtlasState.pendingUploadSlots.includes(slotIndex)) glyphAtlasState.pendingUploadSlots.push(slotIndex);
+    }
+    syncGlyphAtlasStateCounters();
+    if (rendererForUpload && bakedSlots.length > 0) flushPendingGlyphUploads(rendererForUpload);
+    return { bakedNow: bakedSlots.length > 0, bakedSlots, bakeMeasureTextCalls: probeDelta, buildMs };
+  }
+
+  function flushPendingGlyphUploads(renderer) {
+    if (!glyphAtlasState.pendingUploadSlots.length || !renderer || renderer.headless) return false;
+    const gl = renderer.gl;
+    if (!gl || !sharedGlyphTexture) return false;
+    const slots = glyphAtlasState.pendingUploadSlots.slice();
+    const ok = uploadGlyphCellsToRenderer(renderer, sharedGlyphTexture, glyphAtlasState.canvas, slots);
+    if (ok) glyphAtlasState.pendingUploadSlots = [];
+    return ok;
+  }
+
+  function ensureGlyphAtlasForMount(bundle, instancesData) {
+    if (!hasDom) {
+      return { builtNow: false, buildMs: 0, bakeMeasureTextCalls: 0, subsetGlyphCount: null, supplementalBakeMeasureTextCalls: 0 };
+    }
+    const usedCodePoints = collectUsedGlyphCodePoints(bundle, instancesData);
+    if (!glyphAtlasState.built) {
+      const measureBeforeBake = measureTextProbe ? measureTextProbe.count : 0;
+      const tAtlas0 = performance.now();
+      const built = buildGlyphAtlas(usedCodePoints);
+      glyphAtlasState.canvas = built.canvas;
+      glyphAtlasState.ctx = built.ctx || null;
+      glyphAtlasState.built = true;
+      glyphAtlasState.builtAt = 'first-mountIR';
+      glyphAtlasState.subsetBake = true;
+      glyphAtlasState.initialSubsetGlyphCount = usedCodePoints.size;
+      if (!glyphMetrics) glyphMetrics = normalizeGlyphMetrics(options.glyphMetrics || built.metrics);
+      else if (glyphMetrics !== built.metrics && built.metrics.bakedSlots) {
+        // Caller-supplied metrics table: the subset bake above rasterized into built.metrics, so
+        // mirror its baked cells (and advances) into the supplied table or first updates would
+        // re-measure glyphs that are already in the atlas canvas.
+        for (let slot = 0; slot < ATLAS_GLYPH_COUNT; slot += 1) {
+          if (built.metrics.bakedSlots[slot]) {
+            glyphMetrics.bakedSlots[slot] = 1;
+            if (glyphMetrics.advances && built.metrics.advances) glyphMetrics.advances[slot] = built.metrics.advances[slot];
+          }
+        }
+      }
+      glyphAtlasState.metrics = glyphMetrics;
+      glyphAtlasState.buildMs = round6(performance.now() - tAtlas0);
+      glyphAtlasState.bakeMeasureTextCalls = measureTextProbe ? measureTextProbe.count - measureBeforeBake : (built.measureTextCalls || 0);
+      glyphAtlasState.initialBakeMeasureTextCalls = glyphAtlasState.bakeMeasureTextCalls;
+      syncGlyphAtlasStateCounters();
+      return {
+        builtNow: true,
+        buildMs: glyphAtlasState.buildMs,
+        bakeMeasureTextCalls: glyphAtlasState.bakeMeasureTextCalls,
+        subsetGlyphCount: usedCodePoints.size,
+        supplementalBakeMeasureTextCalls: 0,
+      };
+    }
+    // Subsequent mounts: bake only glyphs this mount uses that are not yet in the atlas.
+    const supplemental = bakeMissingGlyphsNow(usedCodePoints);
+    return {
+      builtNow: supplemental.bakedNow,
+      buildMs: supplemental.buildMs,
+      bakeMeasureTextCalls: supplemental.bakeMeasureTextCalls,
+      subsetGlyphCount: usedCodePoints.size,
+      supplementalBakeMeasureTextCalls: supplemental.bakeMeasureTextCalls,
+    };
   }
 
   function normalizeBundleForBootAwareness(input) {
@@ -664,10 +816,11 @@ export function createMountIRPageApi(options = {}) {
     }
     const tAfterNormalize = performance.now();
 
-    // Glyph atlas rasterization is forbidden at boot (M252); it is built once inside the timed
-    // first mountIR call (browser DOM) and disclosed via glyphAtlasBakeMeasureTextCallsDuringMountIR.
-    // It is part of runtimeAndTemplatePrepMs / syncTotalMs (never prewarmed at boot).
-    const glyphAtlasThisMount = ensureGlyphAtlasForMount();
+    // Glyph atlas rasterization is forbidden at boot (M252); the first mount bakes only the
+    // glyph subset this mount actually uses (M262) inside the timed mountIR call and discloses
+    // it via glyphAtlasBakeMeasureTextCallsDuringMountIR. Later mounts bake only their missing
+    // glyphs. Either way it is part of runtimeAndTemplatePrepMs / syncTotalMs (never prewarmed).
+    const glyphAtlasThisMount = ensureGlyphAtlasForMount(bundle, instancesData);
 
     const runtime = createRuntime({
       advanceProvider: (text, ctx) => ctx.view.f32[ctx.slot.fieldIndex],
@@ -728,13 +881,22 @@ export function createMountIRPageApi(options = {}) {
       renderer.updateParamRows(paramFloat32);
     }
     // Deferred glyph atlas upload happens inside the timed mountIR call (boot only created a 1x1
-    // blank glyph texture; atlas content is never prewarmed at boot).
+    // blank glyph texture; atlas content is never prewarmed at boot). A subsequent mount that
+    // lazily baked new glyph cells sub-uploads only those pending cells.
     let glyphAtlasUploadMsThisMount = 0;
     if (glyphAtlasState.built && glyphAtlasState.canvas && !renderer.headless && !glyphAtlasState.uploadedToRenderer) {
       const tGlyphUpload0 = performance.now();
       const uploaded = uploadGlyphAtlasToRenderer(renderer, sharedGlyphTexture, glyphAtlasState.canvas);
       if (uploaded) {
         glyphAtlasState.uploadedToRenderer = true;
+        glyphAtlasState.pendingUploadSlots = [];
+        glyphAtlasUploadMsThisMount = round6(performance.now() - tGlyphUpload0);
+        glyphAtlasState.uploadMs = glyphAtlasUploadMsThisMount;
+      }
+    } else if (glyphAtlasState.pendingUploadSlots.length > 0) {
+      const tGlyphUpload0 = performance.now();
+      const uploaded = flushPendingGlyphUploads(renderer);
+      if (uploaded) {
         glyphAtlasUploadMsThisMount = round6(performance.now() - tGlyphUpload0);
         glyphAtlasState.uploadMs = glyphAtlasUploadMsThisMount;
       }
@@ -820,6 +982,9 @@ export function createMountIRPageApi(options = {}) {
         glyphAtlasBuildMs: round6(glyphAtlasThisMount.buildMs),
         glyphAtlasUploadMs: glyphAtlasUploadMsThisMount,
         glyphAtlasBuiltThisMount: glyphAtlasThisMount.builtNow,
+        glyphAtlasSubsetGlyphCountThisMount: glyphAtlasThisMount.subsetGlyphCount !== undefined ? glyphAtlasThisMount.subsetGlyphCount : null,
+        glyphAtlasSupplementalBakeMeasureTextCallsThisMount: glyphAtlasThisMount.supplementalBakeMeasureTextCalls || 0,
+        glyphAtlasBakedGlyphCountTotal: glyphAtlasState.bakedGlyphCount || 0,
         gpuInstanceBufferAllocMs,
         gpuInstanceBufferAllocatedThisMount: Boolean(gpuInstanceBufferAlloc),
         gpuInstanceBufferCapacity: gpuInstanceBufferAlloc ? gpuInstanceBufferAlloc.capacity : null,
@@ -864,6 +1029,14 @@ export function createMountIRPageApi(options = {}) {
         glyphAtlasBuildMsThisMount: round6(glyphAtlasThisMount.buildMs),
         glyphAtlasBakeMeasureTextCallsDuringMountIR: glyphAtlasThisMount.bakeMeasureTextCalls,
         glyphAtlasMeasureTextCallsBakeTotal: glyphAtlasState.bakeMeasureTextCalls,
+        glyphAtlasSubsetBake: glyphAtlasState.subsetBake === true,
+        glyphAtlasInitialSubsetGlyphCount: glyphAtlasState.initialSubsetGlyphCount,
+        glyphAtlasInitialBakeMeasureTextCalls: glyphAtlasState.initialBakeMeasureTextCalls,
+        glyphAtlasSubsetGlyphCountThisMount: glyphAtlasThisMount.subsetGlyphCount !== undefined ? glyphAtlasThisMount.subsetGlyphCount : null,
+        glyphAtlasSupplementalBakeMeasureTextCallsThisMount: glyphAtlasThisMount.supplementalBakeMeasureTextCalls || 0,
+        glyphAtlasLazyBakeMeasureTextCallsTotal: glyphAtlasState.lazyBakeMeasureTextCalls,
+        glyphAtlasBakedGlyphCountTotal: glyphAtlasState.bakedGlyphCount || 0,
+        glyphAtlasTotalGlyphCount: ATLAS_GLYPH_COUNT,
         runtimeMetricsAfterMount: runtime.snapshotMetrics(),
         kernelMode,
         ownKernel: ownController ? {
@@ -890,8 +1063,70 @@ export function createMountIRPageApi(options = {}) {
       info: apiState.current,
     };
   }
+  function bakeGlyphsForTextValue(value) {
+    if (typeof value !== 'string' || !value) return { bakedNow: false, bakedSlots: [], bakeMeasureTextCalls: 0 };
+    return bakeMissingGlyphsNow(collectTextGlyphCodePoints(value), apiState.renderer);
+  }
+
+  function collectPatchTextCodePoints(patch) {
+    const used = new Set();
+    const addText = (value) => {
+      if (typeof value !== 'string' || !value) return;
+      for (const cp of collectTextGlyphCodePoints(value)) used.add(cp);
+    };
+    const addBundleText = (bundle) => {
+      if (bundle && typeof bundle === 'object' && typeof bundle.text === 'string') addText(bundle.text);
+    };
+    const visit = (node) => {
+      if (!node || typeof node !== 'object') return;
+      addText(node.text);
+      // own-kernel-session/bridge accept three text carriers on a node: text, textBundle, bundle.
+      addBundleText(node.textBundle);
+      addBundleText(node.bundle);
+      if (Array.isArray(node.children)) for (const child of node.children) visit(child);
+    };
+    if (Array.isArray(patch)) {
+      // Array-form patch: applyLayoutPatch([{ key, text }]) — same node shapes as patch.nodes.
+      for (const node of patch) visit(node);
+    } else if (patch && typeof patch === 'object') {
+      if (Array.isArray(patch.nodes)) for (const node of patch.nodes) visit(node);
+      if (Array.isArray(patch.setTextByNodeKey)) {
+        for (const entry of patch.setTextByNodeKey) {
+          if (entry && typeof entry === 'object') {
+            addText(entry.text !== undefined && entry.text !== null ? String(entry.text) : undefined);
+            addBundleText(entry.textBundle);
+            addBundleText(entry.bundle);
+          }
+        }
+      }
+      if (Array.isArray(patch.addComponents)) {
+        for (const comp of patch.addComponents) {
+          if (comp && typeof comp === 'object' && comp.slots && typeof comp.slots === 'object') {
+            for (const v of Object.values(comp.slots)) addText(v);
+          }
+          if (comp && Array.isArray(comp.nodes)) for (const node of comp.nodes) visit(node);
+        }
+      }
+      if (Array.isArray(patch.ops)) {
+        for (const op of patch.ops) {
+          if (!op || typeof op !== 'object') continue;
+          addText(op.text);
+          addText(op.value);
+          addBundleText(op.textBundle);
+          addBundleText(op.bundle);
+          // InsertNode carries its node under record/node (own-kernel-bridge upsert path).
+          visit(op.record);
+          visit(op.node);
+        }
+      }
+    }
+    return used;
+  }
+
   function updateSlot(handleOrKey, slotName, value) {
     if (!apiState.drawPlan) throw new Error('updateSlot called before mountIR');
+    // M262-R2: disposed own-rust check first, so a disposed controller refuses before any lazy bake
+    // spends measureText calls on a write that will never happen.
     if (isOwnRust) {
       if (apiState.ownKernelDisposed || !apiState.ownKernelController) {
         throw new Error('updateSlot: own-rust kernel controller is disposed; refusing silent prototype draw-plan fallback');
@@ -900,13 +1135,22 @@ export function createMountIRPageApi(options = {}) {
         throw new Error('updateSlot: own-rust kernel controller is disposed; refusing silent prototype draw-plan fallback');
       }
     }
+    // M262: a text value containing a glyph not yet baked lazily bakes exactly those cells
+    // (one measureText each, honestly counted) and sub-uploads them before the slot write, so
+    // already-baked L1 updates keep measureText=0 and no blank cell is ever sampled.
+    const lazyBake = typeof value === 'string' ? bakeGlyphsForTextValue(value) : { bakedNow: false, bakedSlots: [], bakeMeasureTextCalls: 0 };
     apiState.updateCallCount += 1;
     const key = typeof handleOrKey === 'string' ? handleOrKey : `slotId:${handleOrKey && handleOrKey.slotId}`;
     let resolved = handleOrKey;
     if (typeof resolved === 'string' && apiState.handlesByKey[resolved]) resolved = apiState.handlesByKey[resolved];
     else if (resolved && resolved.__handleKey && apiState.handlesByKey[resolved.__handleKey]) resolved = apiState.handlesByKey[resolved.__handleKey];
     void key;
-    return apiState.drawPlan.updateSlot(resolved, slotName, value);
+    const result = apiState.drawPlan.updateSlot(resolved, slotName, value);
+    if (result && typeof result === 'object' && lazyBake.bakedNow) {
+      result.glyphAtlasLazyBakeMeasureTextCalls = lazyBake.bakeMeasureTextCalls;
+      result.glyphAtlasLazyBakedSlots = lazyBake.bakedSlots.slice();
+    }
+    return result;
   }
 
   function resolveHandle(handleOrKey) {
@@ -1080,6 +1324,11 @@ export function createMountIRPageApi(options = {}) {
     const hudInst = buildHudInstances({ handCount: 5 });
     // Use a battle HUD prototype where timer/elixir slots are L1 numeric text slots.
     const mountRes = mountIR(hudBundle, hudInst, { dpr: window.devicePixelRatio || 1 });
+    // M262: the burst drives timer/elixir slots directly through drawPlan.updateSlot, bypassing
+    // the page-level lazy bake. Pre-bake the burst character pool (digits + colon) here — after
+    // mount, before the measured window — so the burst itself stays at measureText=0 with every
+    // sampled cell already rasterized. Any bake performed is counted in glyphAtlasState.
+    bakeMissingGlyphsNow(collectTextGlyphCodePoints('0123456789:'), apiState.renderer);
     await runNextRafFrame('hud-burst-warmup');
     await runNextRafFrame('hud-burst-warmup');
 
@@ -1104,6 +1353,7 @@ export function createMountIRPageApi(options = {}) {
     const metricsBeforeBurst = runtime.snapshotMetrics();
     const kernelBefore = activeKernelProbe.kernelStepCalls;
     const measureBefore = probe ? probe.count : 0;
+    const lazyBakeMeasureTextCallsBeforeBurst = glyphAtlasState.lazyBakeMeasureTextCalls;
     const perFrameBurst = [];
     // Own-rust kernel evidence (M243): when kernelMode is 'own-rust' the page actually loads the own
     // audit_layout_kernel.wasm, which exports audit_step (not kernel_step), so the wrapper probe above
@@ -1322,7 +1572,12 @@ export function createMountIRPageApi(options = {}) {
         kernelStepWrappedCallsTotal: activeKernelProbe.kernelStepCalls - kernelBefore,
         canvasMeasureTextCallsTotalDuringScenario: (probe ? probe.count : 0) - measureBefore,
         atlasBuildMeasureTextCallsOnceAtInit: apiState.prototypeBuildMeasureTextCalls,
-        atlasBuildMeasureTextCallsOnceAtInitNote: 'M252: ASCII glyph atlas is built lazily inside the first timed mountIR; this is the one-time atlas bake measureText count (excluded from measureTextCallsDuringMountIRExcludingGlyphAtlasBake)',
+        atlasBuildMeasureTextCallsOnceAtInitNote: 'M252/M262: ASCII glyph atlas is built lazily inside the first timed mountIR as a subset bake of the glyphs that mount actually uses (later glyphs bake incrementally); this is the one-time initial subset bake measureText count (excluded from measureTextCallsDuringMountIRExcludingGlyphAtlasBake)',
+        glyphAtlasSubsetBake: glyphAtlasState.subsetBake === true,
+        glyphAtlasInitialSubsetGlyphCount: glyphAtlasState.initialSubsetGlyphCount,
+        glyphAtlasLazyBakeMeasureTextCallsDuringScenario: glyphAtlasState.lazyBakeMeasureTextCalls - lazyBakeMeasureTextCallsBeforeBurst,
+        glyphAtlasBakeMeasureTextCallsTotal: glyphAtlasState.bakeMeasureTextCalls,
+        glyphAtlasBakedGlyphCountTotal: glyphAtlasState.bakedGlyphCount || 0,
         runtimeMetricsDelta: {
           slotWrites: afterBurst.slotWrites - metricsBeforeBurst.slotWrites,
           patchSlots: afterBurst.tierCounts.patchSlots - metricsBeforeBurst.tierCounts.patchSlots,
@@ -1743,6 +1998,8 @@ export function createMountIRPageApi(options = {}) {
       if (apiState.ownKernelDisposed) throw new Error('applyLayoutPatch: own kernel controller is disposed');
       throw new Error('applyLayoutPatch requires kernelMode "own-rust" and mounted scene');
     }
+    // M262: bake any glyph cells introduced by this patch (new text / added components) first.
+    bakeMissingGlyphsNow(collectPatchTextCodePoints(patch), apiState.renderer);
     return apiState.ownKernelController.applyLayoutPatch(patch, patchOptions);
   }
 
@@ -1754,6 +2011,7 @@ export function createMountIRPageApi(options = {}) {
     get kernelMode() { return kernelMode; },
     get bootPrewarm() { return bootPrewarmRecord; },
     get glyphAtlasState() { return { ...glyphAtlasState }; },
+    ensureGlyphsForText: (text) => bakeGlyphsForTextValue(text),
     ready: readyPromise,
     mountIR,
     mountIRAsync,

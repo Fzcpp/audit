@@ -450,9 +450,10 @@ test('M252 engine placeholder plan/bundle: no target bundle compile, no target i
   const src = fs.readFileSync(path.join(AUDIT_DIR, 'prototypes', 'mountir', 'mountir.mjs'), 'utf8');
   assert.equal(src.includes('normalizeBundle(createFullSceneBundle())'), false, 'boot must not compile the target full-scene bundle');
   assert.equal((src.match(/new MountDrawPlan\(/g) || []).length, 1, 'only the timed mountIR call constructs a target MountDrawPlan');
-  assert.equal((src.match(/buildGlyphAtlas\(\)/g) || []).length, 1, 'glyph atlas rasterization exists only inside the lazy mountIR path');
+  assert.equal((src.match(/buildGlyphAtlas\s*\(/g) || []).length, 1, 'exactly one glyph-atlas bake call site exists (M262 subset bake inside mountIR); a zero-arg full-charset buildGlyphAtlas() would fail this count');
+  assert.ok(src.includes('bakeGlyphsIntoAtlas('), 'incremental glyph bake exists only on the lazy mount/update path (M262)');
   assert.ok(src.includes('createEnginePlaceholderDrawPlan()'), 'boot renderer uses the inert engine placeholder plan');
-  assert.ok(src.includes('const glyphAtlasThisMount = ensureGlyphAtlasForMount();'), 'glyph atlas is built inside mountIR');
+  assert.ok(src.includes('const glyphAtlasThisMount = ensureGlyphAtlasForMount(bundle, instancesData);'), 'glyph atlas is built inside mountIR');
   assert.ok(src.includes("glyphCanvas: null"), 'boot creates a blank glyph texture; atlas content is uploaded during first mountIR');
   assert.ok(src.includes('createBootPrewarmRecord'), 'boot prewarm record is built via the shared manifest (carries gate disclosure)');
   assert.ok(src.includes('bootPrewarmIncludedInSyncMs: false'));
