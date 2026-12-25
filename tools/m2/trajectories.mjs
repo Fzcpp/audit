@@ -25,8 +25,41 @@
 //     Escape actually OPENED the pause modal and shifted every later
 //     Escape by one toggle; quit then found #quit-battle-btn hidden
 //     with the modal closed. The extra Escape is removed (see the
-//     CLASH_STEPS note); random-dice's demo-match floater layer stays
-//     a disclosed red (B-item, needs a ruling; not masked here).
+//     CLASH_STEPS note); random-dice's demo-match floater layer stayed
+//     a disclosed red at M301 (B-item); M310 supersedes that with an
+//     explicitly declared per-game ignored DOM region, see below.
+//
+// M310 follow-up (round 2 residuals after M301):
+//   - clash-royale #0 title-stable / #13 title-again Δ0.08px rect
+//     residual: the infinite .brand-crown float seek+pause was not
+//     committed before the snapshot read. settle-wait.mjs
+//     seekInfiniteInPage now waits for animation.ready + >=2 rAF frames
+//     and re-anchors currentTime=0; the caliber stays strict
+//     (ignoreRects=false, no geometry tolerance).
+//   - random-dice: the menu runs an AI-vs-AI demo battle seeded with
+//     Math.random() (src/app.ts startDemo) whose floating-text pool
+//     (#floaters children, src/render/fx/floater.ts) is random per arm
+//     at every step; no menu state stops the demo. The demo floater
+//     layer is declared as an explicit per-game ignored DOM region
+//     (GAME_IGNORED_DOM_REGIONS, child subtree only, disclosed in the
+//     report); the global live-field caliber is NOT widened.
+//   - fruit-ninja toggle-sound targeted #sound-btn inside the hidden
+//     #hud on the start screen; the start screen's own visible toggle
+//     is #start-sound (same toggleMute handler, aria-pressed/text
+//     witness). crossy-road's boot tutorial auto-opens on a fresh
+//     profile (!tutorialSeen(), src/main.ts) covering #help-btn; the
+//     trajectory closes the boot tutorial before clicking #help-btn.
+//     sheep-sheep #view-btn lives in the in-game HUD (hidden in menu)
+//     and #pause-btn is covered by #progress-wrap during play; the
+//     view toggle runs after the tutorial is dismissed and
+//     pause/resume use the game's Escape handler.
+//   - boxhead: the adaptive-quality boot lock (capLocked tier 0 ->
+//     #stage width 390) is awaited before the first snapshot so the
+//     transient 234x506 canvas backing size can no longer land on one
+//     arm only at step #2. The start-game click also declares a
+//     post-click waitFor (html.in-game:not(.loading)) because
+//     gameDemo.ts start() is async (loading -> await Game.create ->
+//     in-game); the snapshot must not sample that in-flight state.
 //
 // M281 follow-up (M265 run5 defects):
 //   - clash pause: the #pause-btn click timed out in run5 because the
@@ -135,6 +168,58 @@ export function unionLiveProbeFields(gameIds) {
   return out;
 }
 
+// M310: per-game declared KNOWN-RANDOM DOM regions that are removed
+// from the COMPARED tree only (the raw trace keeps the literal values;
+// the #floaters node itself — tag/id/attrs/rect — stays compared, only
+// its child subtree is dropped). This is a per-game explicit
+// declaration, not a global caliber change: every other game declares
+// none, the geometry caliber stays ignoreRects=false / zero tolerance,
+// and the live probe fields (GAME_LIVE_FIELDS) are unchanged.
+// random-dice evidence: games/random-dice/src/app.ts enterMenu() ->
+// startDemo() always starts an AI-vs-AI demo battle with
+// Math.random() seed and preset decks while the menu is up, and
+// src/render/battleView.ts handleEvents -> render/fx/floater.ts
+// spawn() writes random text/position/visibility into the 44-element
+// #floaters pool; no menu screen stops the demo, so the menu DOM
+// cannot avoid it (M301 sweep: every random-dice step differed only
+// inside #ui > #floaters).
+export const GAME_IGNORED_DOM_REGIONS = Object.freeze({
+  'clash-royale': Object.freeze([]),
+  boxhead: Object.freeze([]),
+  'metro-dash': Object.freeze([]),
+  'fruit-ninja': Object.freeze([]),
+  'brick-breaker': Object.freeze([]),
+  'crossy-road': Object.freeze([]),
+  'flippy-knife': Object.freeze([]),
+  'sheep-sheep': Object.freeze([]),
+  'random-dice': Object.freeze([
+    Object.freeze({
+      selector: '#floaters',
+      scope: 'child-subtree',
+      label: 'random-demo-floaters',
+      reason: '菜单背景 AI 演示对局（app.ts startDemo 用 Math.random 种子/卡组，floater.ts spawn 写入文本/坐标/显隐）无确定性菜单态可避开；仅忽略 #floaters 子节点，节点本身/其余 DOM/probes/pageErrors 照常比对',
+    }),
+  ]),
+});
+
+export function getGameIgnoredDomRegions(gameId) {
+  if (!Object.prototype.hasOwnProperty.call(GAME_IGNORED_DOM_REGIONS, gameId)) {
+    throw new Error(`Unsupported M2 game: ${gameId} (supported: ${M2_GAMES.join(', ')})`);
+  }
+  return GAME_IGNORED_DOM_REGIONS[gameId];
+}
+
+// Per-game ignored regions for a swept set; games without any are
+// omitted (an unknown gameId throws, like unionLiveProbeFields).
+export function ignoredDomRegionsMap(gameIds) {
+  const out = {};
+  for (const id of gameIds || []) {
+    const regions = getGameIgnoredDomRegions(id);
+    if (regions.length) out[id] = regions;
+  }
+  return out;
+}
+
 function step(name, action, extra = {}) {
   return { name, action, ...extra };
 }
@@ -168,6 +253,16 @@ export const CLASH_STEPS = Object.freeze([
 ].map((s) => Object.freeze(s)));
 
 export const BOXHEAD_STEPS = Object.freeze([
+  // M310: boxhead's adaptive-quality boot transiently downgrades its
+  // WebGL canvas backing store (site/demo/game-demo.js autoQualityTick:
+  // tier++ under boot load) and then locks at tier 0 once three checks
+  // pass (capLocked = true; tier = 0; applySettings()), which sets the
+  // #stage canvas width/height attributes to the full viewport
+  // (390x844 at DPR1). Step #2 previously straddled that wall-clock
+  // lock (native 234x506 vs bridge-guard 390x844). Waiting for the
+  // locked backing width before the first snapshot pins every step to
+  // the same settled DOM state.
+  step('stage-lock', 'waitFor', { expect: '#stage[width="390"]' }),
   step('title-stable', 'waitMs', { ms: 600 }),
   step('open-help', 'click', { selector: '#main-menu [data-act="help"]' }),
   step('close-help', 'click', { selector: '#m-help [data-close]' }),
@@ -179,7 +274,14 @@ export const BOXHEAD_STEPS = Object.freeze([
   step('enter-lobby', 'click', { selector: '#main-menu [data-act="play"]' }),
   step('toggle-adv-on', 'click', { selector: '#adv-toggle' }),
   step('toggle-adv-off', 'click', { selector: '#adv-toggle' }),
-  step('start-game', 'click', { selector: '#start-btn' }),
+  // M310: clicking #start-btn launches an ASYNC Game.create() (boxhead
+  // gameDemo.ts start(): root.classList.add('loading') ... await
+  // Game.create(...) ... root.classList.add('in-game') ... finally
+  // remove('loading')). The snapshot right after the click sampled that
+  // in-flight transition (native in-game vs native-again/bridge still
+  // loading in the M310 sweep). The declared post-click condition waits
+  // for the settled in-game DOM state before the snapshot is taken.
+  step('start-game', 'click', { selector: '#start-btn', waitFor: 'html.in-game:not(.loading)' }),
   step('in-game-ready', 'waitFor', { expect: '#hud' }),
   step('aim-move', 'mouseMove', { x: 240, y: 300 }),
   step('pause-game', 'pressKey', { key: 'Escape' }),
@@ -220,8 +322,13 @@ export const FRUIT_NINJA_STEPS = Object.freeze([
   step('title-stable', 'waitMs', { ms: 600 }),
   step('select-arcade', 'click', { selector: '.mode-card[data-mode="arcade"]' }),
   step('select-classic', 'click', { selector: '.mode-card[data-mode="classic"]' }),
-  step('toggle-sound', 'click', { selector: '#sound-btn', force: true }),
-  step('toggle-sound-back', 'click', { selector: '#sound-btn', force: true }),
+  // M310: #sound-btn lives in #hud, which is hidden on the start
+  // screen ("Element is not visible" in all three arms, M301). The
+  // start screen's own visible toggle is #start-sound (site/index.html
+  // start-foot), bound to the same toggleMute() handler and updating
+  // aria-pressed/text via applyMuteUi (src/main.ts).
+  step('toggle-sound', 'click', { selector: '#start-sound' }),
+  step('toggle-sound-back', 'click', { selector: '#start-sound' }),
   step('start-game', 'click', { selector: '#start-btn' }),
   step('running-stable', 'waitMs', { ms: 300 }),
   step('pause-game', 'click', { selector: '#pause-btn' }),
@@ -248,6 +355,13 @@ export const BRICK_BREAKER_STEPS = Object.freeze([
 export const CROSSY_ROAD_STEPS = Object.freeze([
   step('title-stable', 'waitMs', { ms: 600 }),
   step('play-ready', 'waitFor', { expect: '#play-btn:not([disabled])' }),
+  // M310: on a fresh profile (!tutorialSeen(), src/main.ts boot) the
+  // tutorial auto-opens and sets #menu inert, so a direct #help-btn
+  // click is intercepted by #tutorial (M301: all three arms timed out).
+  // Acknowledge the boot tutorial first, then exercise the real
+  // #help-btn open path and close it again.
+  step('tutorial-boot', 'waitFor', { expect: '#tutorial' }),
+  step('close-boot-tutorial', 'click', { selector: '#tutorial-close' }),
   step('open-tutorial', 'click', { selector: '#help-btn' }),
   step('close-tutorial', 'click', { selector: '#tutorial-close' }),
   step('open-records', 'click', { selector: '#records-btn' }),
@@ -280,14 +394,20 @@ export const SHEEP_SHEEP_STEPS = Object.freeze([
   step('title-stable', 'waitMs', { ms: 600 }),
   step('open-help', 'click', { selector: '#help-btn' }),
   step('close-help', 'click', { selector: '#help-close' }),
-  step('toggle-view', 'click', { selector: '#view-btn', force: true }),
-  step('toggle-view-back', 'click', { selector: '#view-btn', force: true }),
   step('start-level', 'click', { selector: '#start-btn' }),
   step('tutorial-ready', 'waitFor', { expect: '#tutorial' }),
   step('dismiss-tutorial', 'click', { selector: '#tutorial-start' }),
-  step('pause-game', 'click', { selector: '#pause-btn' }),
+  // M310: #view-btn lives in the in-game HUD (#hud is hidden on the
+  // menu — "Element is not visible" in all three arms, M301), so the
+  // view toggle runs after the level/tutorial opens. #pause-btn is
+  // overlapped by #progress-wrap during play (pointer interception,
+  // M301), so pause/resume use the game's own Escape handler
+  // (src/main.ts keydown: playing->paused, paused->playing).
+  step('toggle-view', 'click', { selector: '#view-btn', force: true }),
+  step('toggle-view-back', 'click', { selector: '#view-btn', force: true }),
+  step('pause-game', 'pressKey', { key: 'Escape' }),
   step('resume-game', 'click', { selector: '#resume-btn', force: true }),
-  step('pause-again', 'click', { selector: '#pause-btn' }),
+  step('pause-again', 'pressKey', { key: 'Escape' }),
   step('quit-to-menu', 'click', { selector: '#pause-menu-btn', force: true }),
 ].map((s) => Object.freeze(s)));
 
@@ -391,6 +511,10 @@ export function assertValidSteps(gameId, steps) {
     }
     if (s.force !== undefined && typeof s.force !== 'boolean') {
       throw new Error(`Trajectory ${gameId} step ${s.name} force must be boolean`);
+    }
+    if (s.waitFor !== undefined) {
+      if (s.action !== 'click') throw new Error(`Trajectory ${gameId} step ${s.name} waitFor is only supported on click steps`);
+      if (typeof s.waitFor !== 'string' || !s.waitFor) throw new Error(`Trajectory ${gameId} step ${s.name} (click) waitFor must be a non-empty selector string`);
     }
   }
   return true;

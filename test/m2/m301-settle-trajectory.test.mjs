@@ -192,14 +192,22 @@ test('M301 teeth: pause/resume touch only infinite running animations and round-
   assert.equal(ctx.__resume(), 0, 'second resume is a no-op (stash cleared)');
 });
 
-test('M301 teeth: seek anchors infinite phase (pause-in-place froze each arm at its own phase)', () => {
+test('M301/M310 teeth: seek anchors infinite phase (pause-in-place froze each arm at its own phase)', async () => {
   const infA = fakeAnimation({ iterations: Infinity, finishSynchronously: false });
   infA.currentTime = 1234;
   const fin = fakeAnimation({ iterations: 1, finishSynchronously: false });
   fin.currentTime = 50;
-  const { ctx } = fakePage([infA, fin]);
+  const { ctx, flushRaf } = fakePage([infA, fin]);
   vm.runInContext(`globalThis.__seek = (${String(seekInfiniteInPage)}); globalThis.__resume = (${String(resumeInfiniteInPage)});`, ctx);
-  assert.equal(ctx.__seek(), 1, 'only the running infinite animation is seeked+paused');
+  // M310: seek is now async — it waits for the pause commit +
+  // rendering frames before resolving (see m310 test file for the
+  // commit/teeth cases).
+  const p = ctx.__seek(4, 50);
+  await flushMicrotasksAndRaf(8, flushRaf);
+  const res = await p;
+  assert.equal(res.seeked, 1, 'only the running infinite animation is seeked+paused');
+  assert.equal(res.pending, 0, 'pause committed before seek resolved');
+  assert.ok(res.frames >= 2, 'seek waited at least two rendering frames after the seek');
   assert.equal(infA.currentTime, 0, 'phase anchor: every arm reads the same float keyframe');
   assert.equal(infA.playState, 'paused');
   assert.equal(fin.currentTime, 50, 'finite animations keep their own clock (settle awaits them)');

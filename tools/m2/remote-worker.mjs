@@ -8,9 +8,11 @@
 // pageErrors/consoleErrors. Before each snapshot it waits for finite
 // animations to settle (M301 A1, ./settle-wait.mjs is staged alongside
 // this file by the orchestrator): finite animations are awaited via
-// getAnimations()+finished, infinite ones are paused only for the
-// snapshot read and resumed after — three-arm symmetric, so a float
-// phase or an entrance tail can no longer be sampled mid-flight.
+// getAnimations()+finished, infinite ones are seeked to a fixed phase
+// anchor, paused for the snapshot read, and waited on until the pause
+// commits (ready + rendering frames; M310) before the read; resumed
+// after — three-arm symmetric, so a float phase or an entrance tail
+// can no longer be sampled mid-flight.
 // Writes raw JSON to argv[3], then closes
 // browser and server. Input payload: argv[2] JSON file:
 //   { games: [{ id, entry, steps, probes, screenSelectors }],
@@ -163,6 +165,13 @@ async function runArm(browser, game, arm, payload) {
           await page.waitForTimeout(Math.min(5000, Number(s.ms) || 0));
         } else if (s.action === 'click') {
           await page.locator(s.selector).first().click({ timeout: timeoutMs, force: s.force === true });
+          // M310: optional declared post-click condition (e.g. boxhead
+          // start-game: an async Game.create() transitions loading ->
+          // in-game). Waiting here keeps the snapshot out of the
+          // in-flight loading state instead of racing it.
+          if (typeof s.waitFor === 'string' && s.waitFor) {
+            await page.waitForSelector(s.waitFor, { state: 'attached', timeout: timeoutMs });
+          }
         } else if (s.action === 'hover') {
           await page.locator(s.selector).first().hover({ timeout: timeoutMs });
         } else if (s.action === 'pressKey') {
@@ -206,11 +215,22 @@ async function runArm(browser, game, arm, payload) {
       // read, then resumed — three-arm symmetric. Pausing in place
       // would freeze each arm at its own phase (stable but unequal,
       // sweep run1: Δ≈5px), so the anchor is what makes the read
-      // equal. Seek/resume failures degrade to the raw read, never
-      // to a failed step.
+      // equal. M310: the seek now waits for the pending pause task to
+      // commit (animation.ready) plus >= 2 rAF frames and re-anchors
+      // currentTime=0 before returning; a phase that still has not
+      // committed at the frame cap is logged as `seek PENDING` instead
+      // of being silently read at an arbitrary phase. Seek failures
+      // degrade to the raw read, never to a failed step.
       try {
-        await page.evaluate(seekInfiniteInPage);
-      } catch { /* degrade to the raw read */ }
+        const seekResult = await withStepTimeout(page.evaluate(seekInfiniteInPage), 8000, `seek(${s.name})`);
+        if (seekResult && seekResult.pending) {
+          rec.seekPending = seekResult.pending;
+          logLine(`seek PENDING ${s.name} pending=${seekResult.pending}/${seekResult.seeked} frames=${seekResult.frames} ready=${seekResult.ready} (infinite-animation phase not committed; snapshotting anyway)`);
+        }
+      } catch (err) {
+        rec.seekError = String(err && err.message ? err.message : err).slice(0, 200);
+        logLine(`seek FAIL ${s.name} (${rec.seekError.slice(0, 160)}); snapshotting anyway`);
+      }
       try {
         rec.snapshot = await withStepTimeout(page.evaluate((spec) => globalThis.__m2SnapshotFn(spec), {
           rootSelector: 'body',

@@ -74,7 +74,30 @@ export function structuralChildren(children) {
   return structural;
 }
 
-export function normalizeNode(node) {
+// M310: opt-in matcher for declared known-random DOM regions
+// (trajectories.mjs GAME_IGNORED_DOM_REGIONS, passed as
+// meta.ignoredDomRegions). Only simple `#id` and `.class` selectors
+// are recognized; any other shape never matches (a typo'd declaration
+// cannot silently widen the exclusion). The matching node itself
+// (tag/id/attrs/rect/classTokens) stays compared — only its child
+// subtree is replaced by an explicit `ignoredRegion` marker.
+export function matchesIgnoredDomRegion(node, region) {
+  if (!node || typeof node !== 'object' || !region || typeof region.selector !== 'string') return false;
+  const sel = region.selector.trim();
+  if (!sel) return false;
+  if (sel.startsWith('#') && sel.indexOf('#', 1) < 0 && !/[.\s>\[]/.test(sel)) {
+    return String(node.id || '') === sel.slice(1);
+  }
+  if (sel.startsWith('.') && sel.indexOf('.', 1) < 0 && !/[#\s>\[]/.test(sel)) {
+    const tokens = Array.isArray(node.classTokens)
+      ? node.classTokens.map(String)
+      : String((node.attrs && node.attrs.class) || '').split(/\s+/).filter(Boolean);
+    return tokens.includes(sel.slice(1));
+  }
+  return false;
+}
+
+export function normalizeNode(node, opts = {}) {
   if (!node || typeof node !== 'object') return node ?? null;
   if (node.node === 'text') {
     return { node: 'text', text: normalizeRunIds(String(node.text ?? '')) };
@@ -89,12 +112,15 @@ export function normalizeNode(node) {
     const v = attrs[k];
     sortedAttrs[k] = v === null || v === undefined ? null : String(v);
   }
+  const regions = Array.isArray(opts.ignoredDomRegions) ? opts.ignoredDomRegions : [];
+  const hitRegion = regions.find((r) => matchesIgnoredDomRegion(node, r)) || null;
+  const rawChildren = structuralChildren(Array.isArray(node.children) ? node.children : []);
   const out = {
     node: 'element',
     tag: String(node.tag || '').toLowerCase(),
     id: node.id ? String(node.id) : '',
     attrs: sortedAttrs,
-    children: structuralChildren(Array.isArray(node.children) ? node.children : []).map(normalizeNode),
+    children: hitRegion ? [] : rawChildren.map((c) => normalizeNode(c, opts)),
   };
   if (node.dataset && typeof node.dataset === 'object' && Object.keys(node.dataset).length) {
     const ds = {};
@@ -115,6 +141,13 @@ export function normalizeNode(node) {
       width: round2(node.rect.width), height: round2(node.rect.height),
     };
   }
+  if (hitRegion) {
+    // Explicit disclosure marker: the children subtree was dropped by
+    // a declared per-game region; the count is kept so a structural
+    // regression on the container is still visible in the trace.
+    out.ignoredRegion = String(hitRegion.label || hitRegion.selector);
+    out.ignoredChildCount = rawChildren.length;
+  }
   return out;
 }
 
@@ -124,7 +157,7 @@ export function normalizeSnapshot(snap, opts = {}) {
   if (snap.error !== undefined && snap.error !== null && snap.error !== '') {
     out.error = String(snap.error);
   }
-  if (snap.root) out.root = normalizeNode(snap.root);
+  if (snap.root) out.root = normalizeNode(snap.root, opts);
   if (snap.screens && typeof snap.screens === 'object') {
     const screens = {};
     for (const k of Object.keys(snap.screens).sort()) {
@@ -293,6 +326,9 @@ function isMissingTrace(trace) {
 //     layout may legitimately differ by sub-pixel AA/rounding; the DOM
 // behaviour contract is state/text/attributes, geometry is reported but
 // can be excluded explicitly rather than silently).
+//   - ignoredDomRegions: opt-in per-game declared known-random DOM
+//     regions (array of { selector, scope, label }); only the matching
+//     node's child subtree is replaced by an explicit marker.
 export function compareTraces(expectedTrace, actualTrace, meta = {}) {
   const exp = normalizeTrace(expectedTrace, meta);
   const act = normalizeTrace(actualTrace, meta);
