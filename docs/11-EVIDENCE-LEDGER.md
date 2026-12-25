@@ -2661,6 +2661,42 @@ DPR=2（目录 `reports/m1/batch-prototype/dpr2/`）：
 
 - **未变结论**：M0a 与 M0b-① 已完成；M0b-② attempt-5 `windowValid=true` 仍为唯一正式干净窗（§14.38 原样有效）；M1 正式窗冷挂载（M313 保守 48.8ms、M316 有效两跑保守 46.1ms 均仍 ≈2.3–2.4× 门，非正式窗；M319/M323 survey 不改总量口径）/官方 golden `vsChrome`（M318 dom-mirror 参考窗全项过门、正式门未复测）、GL 四档/滚动 `drawMs`、`irOriginal` DPR2 `irVsOld`、M2 真游戏 Chrome 双跑 P0 100%（M310 远程 sweep 9/9 报告口径、正式窗复测仍待做）、M3 微信四层证据（L1 静态 + M288 R1 一轮 L3 探针 + M296 L4 探针/矩阵模板恒 pending，EV-WASM-01/EV-FONT-01 仍 pending、无 L4 验收；M326 登录过期失败轮不改变该状态）仍未整体通过/未验；`reports/` 下仍无 `audit-m1-formal-gate-report/1` 产物。后续项：M318 正式窗/official golden 复测、M320→M327 合入与 PR #96 复绿（届时以实查为准）、M328 合入评审（M325 已合入，正式登记待下次 docs sync）、M321/M322/M324 浏览器收益复测、M2 正式窗复测、M3 登录恢复后 L3 复跑（均按 owner 推进）。
 
+### 14.62 M325/M320+M327/M333/M328/M340 同步、PR #100/#102/#103/#104/#105 对账、survey M332/M334/M338 与 ADR-024 登记、`cf6c0de7` 全量复跑
+
+> 本节登记 PR #100/#102/#103/#104/#105 公开轨对账、M325 冷批量写槽、M320+M327 getter 读序追平、M333 两页一行图集打包、M328 外尾融合与惰性轨迹、M340 熔断负例 drill，survey M332/M334/M338 与主管四裁决（ADR-024），以及在途未合入登记 M331/M335/M336/M337/M339。全部数字来自本任务落笔时真实命令输出（`git log --first-parent`、`git merge-base --is-ancestor`、带 token GitHub API 只读实查 PR #100–#105 状态、check-runs 与远端 `main` HEAD、wasm 字节与 SHA-256 复算）与独立全量复跑；**本任务为纯文档任务，未启动浏览器/模拟器、未手改任何 `reports/` JSON、未改任何硬门阈值、未新建任何 `docs/*.md`**。**证据分层**：git 图/代码/测试直读标【代码实证】；M332 为纯 Node 剖面产物直读【报告实测·剖面】；M334/M338 为离线 dry-run【代码实证（dry-run 实测）】；简报给定的 −40% 与 8–13 人日标【估算/推断】。**M1/M2/M3 仍未整体通过。**
+
+#### A. PR #100–#105 与 Tower 头对账【代码实证】
+
+- 带 token GitHub API 只读实查（仅输出编号/SHA/状态）：**PR #100** M325 `merged=true`（merge `8ea1fb2`，head `f2d8e279`）、**PR #102** M333 `merged=true`（merge `5a1c7ddf`，head `f39c2d5c`）、**PR #103** M320+M327 追平 `merged=true`（merge `ea4fcd02`，head `dd0f9ad6`）、**PR #104** M328 `merged=true`（merge `ed03e566`，head `4d200901`）、**PR #105** M340 `merged=true`（merge `d0d81387`，head `51c8d5ef`），`base=main`，五 PR head 的 `directed-tests`/`scope-guard` 均为 `success`；远端 `main` HEAD = `d0d81387`（2026-12-25T21:24:47Z），五 merge 均为其祖先。PR #101（M329 docs sync，merge `7a656df0`）在 §14.61 未登记、本节 §14.62 首次登记。**M340 状态订正**：首次 API 查询时 #105 显示 `open`，复查为 `merged=true` 且远端 HEAD 推进至其 merge `d0d81387`，本节以复查为准（与 §14.61「M320/M327 未合入」时点快照不冲突，属落笔后推进）。Tower 轨：`d20dea6f..cf6c0de7` 的 `--first-parent` 为 **4 个 merge**：`455a3472`（M333，04:59:46）→ `122a3cc8`（M327，05:01:50）→ `73ceec81`（M328，05:12:26）→ `cf6c0de7`（M340，05:23:20），与 PR 号序 #102→#103→#104→#105 一致；分支提交 M333 `409d1327`、M327 `e713c581`+`ec388ebd`+`d1816632`、M328 `fba1bf9d`+`e12ad22e`+`042edf28`+`4230011c`+`5bfcb4f1`、M340 `8713f021`+`425cddc4`。M325 tower merge `492c59aa`（分支 `cb4ec9a3`+`4ad2e7a3`）在 M329 之前，§14.61 已补记合入事实，本节补功能登记。两轨逐 blob 等价未在本节重验【未证实待验】。
+
+#### B. M325/M327/M333/M328/M340 落点（已合入）【代码实证】
+
+- **M325（PR #100，tower `492c59aa`）冷批量写槽【代码实证】**：`draw-plan.mjs`/`instances.mjs` 批量写槽快路径（direct view writes、延迟 dirty 合并），R2 预扫描缓存 + 单调用 fallback 重放（getter/provider 调用日志、错误与 partial state 对 base）；简报口径约 **−40%**【估算/推断】。新增 `m325-batch-slot-writes.test.mjs` 13 项，本任务复跑 13/13 exit 0。浏览器收益未复测【未证实待验】。
+- **M320+M327（PR #103 追平，tower `122a3cc8`）回 legacy + 保留 sniff【代码实证】**：R3 实测 descriptor 嗅探无形状稳定胜过 legacy 且预检可触 accessor，故 `normalizeTextBundle` 恒走 canonical 路径；`isAlreadyNormalizedBundleForMount`（`src/lk2/frame.mjs:912`）保留零 getter 读语义。新增 `m327-sniff-accessor-read-order.test.mjs`（4 项）+ `m327-r2-sniff-size-gate.test.mjs`（5 项），本任务复跑全过，`content-key.test.mjs` 隔离 10/10 exit 0（§14.61 时 9/10 确定性红解除；PR #96 failure 随追平消解）。
+- **M333（PR #102，tower `455a3472`）两页一行打包【代码实证】**：512×2160 单列改 1024×1296（base + 4 native 页两页一行，两轴 ≤2048），`text-atlas.mjs:24-32`/`147-157` 钉住布局与 2048 容量；2048 设备保留 4 页无 22px 回退，2048 计划与桌面未钳制几何一致（测试断言）。新增 `m333-packed-glyph-atlas.test.mjs`（6 项）+ `m333-packed-atlas-geometry.test.mjs`（2 项），本任务 8/8 exit 0；`m318-native-glyph-atlas.test.mjs` 扩展后复跑 10/10 exit 0。参考窗像素复测未做【未证实待验】。
+- **M328（PR #104，tower `73ceec81`）外尾融合 + 惰性轨迹【代码实证】**：单趟融合装配 + `lastInputTrajectory` 可枚举 accessor 惰性构建（`mountir.mjs:1221` 起注释与安装点实读；R2–R5 边界：失败暴露 `{}`、caller-owned 描述符路由、getter-merge setter 自解除）。新增四文件 40 项（19+6+10+5），本任务复跑 40/40 exit 0。冷总量口径不变（M313/M316 保守值）。
+- **M340（PR #105，tower `cf6c0de7`）熔断负例 drill【代码实证】**：`tools/m2/circuit-drill.mjs` 纯 Node 负例（fake-clock 真实 `TierController` + counting guard 零 IR 尝试断言 + 确定性 `O(slots)` 探针；CLI exit 0/1/2；`--skip-probe` fail-closed、浏览器臂 `not-run` 恒非 pass）。新增 `m340-circuit-drill.test.mjs` 17 项，本任务 17/17 exit 0；非正式窗真浏览器负例证据。
+
+#### C. survey 与裁决登记【代码实证（dry-run/剖面直读）】
+
+- **M332（只读 survey，wt-332 `out/m332/m332-analysis.json` 直读）**：2×2 V8 矩阵得编译占比 **86.1%（无 tier）/ 87.3%（默认 tier）**——落笔简报「85–88%」由本任务复算区间覆盖；top 编译 `layout_box_inner` 17.8% 等与 `analysis-report.txt` 一致；touched 129 函数、内部 92。候选 **11 项**仅简报口径（JSON 无 candidates 字段），标【未证实待验】待 wt-332 交卷记录复核。
+- **M334（只读 survey，wt-334 `out/m334/` 三 verdict 直读，另 `adapter-recheck.json` 与 `producer-missing-outermeta.json` 两份 JSON）**：三态均 `formalPass=false`（诚实 15 项 schema 缺失；自报 true 13 项 + 窗口来源拒收；伪造 true + 历史 outerMeta 冲突拒收），producer 缺 `outerMeta` 直接 fail-closed。adapter 复验收口径数值与 M318 一致。G1–G6 结构差距见 `09` §7.20。
+- **M338（只读 survey，wt-338 `out/m338/dry-run-results.json` 直读，checks 16/16）**：D1–D16 校验全过，结构差距 G1–G10 与估算 **8–13 人日**【估算/推断】见 `09` §7.20；四裁决全文落 `DECISIONS.md` ADR-024。
+- **在途未合入（`merge-base --is-ancestor` 实查）**：M331 tip `374521ad`、M335 tip `44dcb62f`、M336 tip `54ca3a4c`、M337 tip `c89b353c`、M339 tip `18312b10` 均不在 `cf6c0de7`、不在远端 `main`。
+
+#### D. 全量复跑（`cf6c0de7` 工作树，独立实测）【代码实证（纯 Node 实测）】
+
+- **命令与单跑结果（真实退出码 exit 1，不写成 exit 0）**：在 `wt-341/audit` 工作树下以 `AUDIT_TYPORA_ROOT=D:/Projects2027/lowpoly-game/typora-wt-audit AUDIT_GAMES_ROOT=D:/Projects2027/lowpoly-game/games` 运行默认并发 `node --test`（日志重定向到 gitignored `out/m341/full-node-test.log` 后取真实退出码）：**tests 4075 / suites 0 / pass 4071 / fail 2 / cancelled 0 / skipped 2 / todo 0 / duration_ms 117938.0101 / exit 1**。2 项失败均为墙钟齿：① `frozen 29-component mount ... canonical and stable`（`test/kernel/style-text-encode-cache.test.mjs:110`，全量负载下 cached remount median 127.45ms ≥ 40ms 门）；② `P1-3 后代链未命中性能`（`test/css-state-compiler/r1-review-regression.test.mjs`，实际断言失败为 `prevSiblings best 单次均值 2.0932ms 必须 < 2ms`、200ms 断言通过，2397.5056ms 为该测试整体耗时）。隔离双文件复跑（`--test-concurrency=1` 两文件）：**10/10 PASS exit 0**。2 项 skipped 为既定远端 opt-in。smoke 单独复跑 `test/smoke.test.mjs` **6/6 exit 0**；本批定向复跑：M325 13/13、M327 两文件 9/9、`content-key` 10/10、M328 四文件 40/40、M333 两文件 8/8 + `m318` 10/10、M340 17/17，均 exit 0。**增量对账**：4075 − 3988（§14.61 `df5c3e3` 口径）= **+87** = M325 13 + M327 9 + M328 40 + M333 8 + M340 17，逐项吻合（`m318` 扩展不新增顶层声明）。**静态口径分开登记**：442 个 `.test.mjs` 文件、顶层 `^test(` 声明 **3965**（子串 `.test(` 混计不入账，与运行时 tests 差额为 helper 文件计入与参数化展开，本任务不作等式宣称）。
+
+#### E. 资产计数、wasm 未变结论、本任务改动与自检
+
+- **资产计数（`cf6c0de7` 工作树实测）【代码实证】**：`src/` **32 个目录 / 114 个 `.mjs`**（未变）、`tools/` **36 个目录**（未变）、`reports/` **23 个目录**（未变，无新入库报告）、`test/` **76 个测试子目录** + `smoke.test.mjs`（未变）、`prototypes/` 4 个目录、`docs/` **14 篇**。committed wasm 未变：`crates/audit-layout-kernel/dist/audit_layout_kernel.wasm` **565,236 B** sha256 `223ba4bbdbf985c9f355524d6517e4b0938f52554a3d8ce5c7182d96b2aa7866`、FontShaper **120,527 B** sha256 `ca83ccb0fb06aed082d730b5a0536d8ff9e0ae21b485a8adfbf6241ee0e3669e`（本任务复算一致）。
+- **本任务改动与自检**：只改 `audit/docs/09-CURRENT-STATUS-AND-ROADMAP.md`（§7.20）、`audit/docs/10-ENGINEERING-HANDBOOK.md`（文首 M341 基点注记、§2.24）、`audit/docs/11-EVIDENCE-LEDGER.md`（§14.62）、`audit/docs/DECISIONS.md`（ADR-024 + 速查表行）、`audit/README.md` 与 `audit/AGENTS.md`（现行全量计数指针更新至本节口径并如实记 exit 1，wasm 表述复算未变、历史数字保留）六文件，纯 LF（自检见交卷记录：`git diff --check` 与 CR 字节扫描），未改 `reports/` JSON、未改任何硬门阈值、未启动浏览器/模拟器（全量日志落 gitignored `out/m341/`，未入库）。
+
+#### F. 未变结论
+
+- **未变结论**：M0a 与 M0b-① 已完成；M0b-② attempt-5 `windowValid=true` 仍为唯一正式干净窗（§14.38 原样有效）；M1 正式窗冷挂载/官方 golden、M2 正式窗双跑 P0 100%（M338 G1–G10 与 ADR-024 在案，正式窗仍待做）、M3 微信四层证据仍未整体通过/未验；`reports/` 下仍无 `audit-m1-formal-gate-report/1` 产物。后续项：M331/M335/M336/M337/M339 合入评审、M1/M2 正式窗执行（official golden 捕获 + 单一干净窗，ADR-024 口径）、M332 候选立项、M3 登录恢复后 L3 复跑（均按 owner 推进）。
+
 ## 15. 账本维护规则（后续更新本文时遵守）
 
 1. **新数据只追加/替换对应来源行，并同时改来源路径、commit 与生成日期**；历史 `eb90fb9` / `1df773d` 表保留作历史参照，除非 `DECISIONS.md` 明确归档废弃，不直接删旧行掩盖基线演进。

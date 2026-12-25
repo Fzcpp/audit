@@ -684,7 +684,30 @@
 
 ---
 
-## 附：ADR-001 ～ ADR-023 速查表
+## ADR-024：M2 正式门四个开放问题的主管裁决（显式排除披露、opt-in 培训臂选款、正式运行内录制轨迹、单一干净窗完成）
+
+- **状态**：已批准（主管对 M338（M2 正式门 readiness survey）留下的四个开放问题作出的裁决；本条由 M341 docs 同步批按裁决原文转录登记，数字以 `11` §14.62 与 M338 dry-run 产物（wt-338 `out/m338/dry-run-results.json`，16/16 校验全过）实查为准）。
+- **背景**：M338 盘点 M310 远程 sweep（9/9 原生确定与桥臂一致、`pageErrors` 0）到 M2 正式门的结构差 G1–G10（参考窗 schema、计时缺失、远程非干净窗、快照比较不含事件、桥臂非 IR 渲染、无冷卡组计时臂、无正式门 schema/evaluator 等），正式门工作量估算 8–13 人日【估算/推断】；四个问题需主管拍板后才能冻结正式门执行口径。
+- **决策（四裁决）**：
+  1. **显式披露排除**：`random-dice` 的 `#floaters` 子树与 `timerText`/`timeText` 活字段作为正式范围的排除项**显式披露在案**（沿 M310 声明的 per-game 忽略区与 live 字段披露口径：几何口径不变、全局 `ignoreRects=false` 不变）；排除必须随正式报告一并披露，不得静默过滤后宣称全量一致。
+  2. **opt-in 培训臂选款**：正式运行的 opt-in（IR 渲染）培训臂首选 **`clash-royale` + `boxhead`** 两款；9 款游戏 `pageerror` 全扫（正式报告须含 9 款全扫结论，任一款非零即如实登记）。
+  3. **正式运行内录制事件轨迹**：事件轨迹在正式运行内录制（同源码双跑内采集回调/事件序列），不以离线回放或轨迹比较器模拟替代正式证据（`src/opt-in` 的纯 Node 轨迹比较器仍属组件证据，不冒充正式运行轨迹）。
+  4. **单一干净窗完成**：计时（冷卡组 `frameMs`/`wallToSettled`）+ P0 双跑 + 9 款扫在**单一 `windowValid=true` 干净窗**内完成（持独占锁、outerMeta 原始证据完整、自报不采信，见 M334 dry-run 三态 fail-closed 实证）。
+- **理由与证据**：
+  - **裁决 1** 以 M310/M338 已披露口径为据（D6/D7：`ignored=["random-dice #floaters"]`、`liveFieldNames=["battleState.timerText","hudState.timeText"]`，几何比较口径未放宽）：把隐性过滤改为显式披露，排除范围可审计。
+  - **裁决 2** 以培训臂需真实 IR 渲染覆盖选款：`clash-royale`（卡牌 HUD/事件最密）+ `boxhead`（3D 场景与菜单流）覆盖两类主流轨迹形态；9 款全扫沿 M86/M310 口径防选款偏差。
+  - **裁决 3** 以 M338 D4/D15 为据：现有比较为 DOM 快照口径、事件语义不在比对内，opt-in manager 从未接入双跑臂；正式轨迹必须内录。
+  - **裁决 4** 以 M334 dry-run 为据：evaluator 对自报窗、历史 outerMeta 冒用均 fail-closed，只有单一干净窗原始证据可采信；分窗拼凑会被正式门 schema 拒收（`window-not-outer-meta-verified`/`self-reported-window-conflict`）。
+- **被否替代方案**：
+  - 把 `#floaters`/活字段过滤写成全量一致的静默口径：掩盖排除范围，否决（改为显式披露）。
+  - 用远程 sweep 报告口径（Linux Chromium 140、非干净窗、快照比较）冒充 M2 正式门：违反 `00` H3 证据分层与 M1 正式门先例（M334），否决。
+  - 以纯 Node drill（M340）或轨迹比较器代替正式运行内录制与干净窗负例：钻具为负例工具证据，不等于正式窗证据，否决。
+- **可推翻条件**：四裁决中任一项的变更须由主管（用户在 ADR-023 授权框架内）明确改判并留痕；agent 不得自行扩大排除范围、改选培训臂款目或拆分干净窗。硬门数值（`06` M2 口径）不因本条放宽。
+- **关联**：[`06-QUALITY-GATES-AND-MILESTONES.md`](06-QUALITY-GATES-AND-MILESTONES.md) M2 硬门；[`09-CURRENT-STATUS-AND-ROADMAP.md`](09-CURRENT-STATUS-AND-ROADMAP.md) §7.20；[`11-EVIDENCE-LEDGER.md`](11-EVIDENCE-LEDGER.md) §14.62；ADR-011（Chrome 同源码 Oracle）、ADR-018（腾讯云隔离）、ADR-023（持续自治授权）。
+
+---
+
+## 附：ADR-001 ～ ADR-024 速查表
 
 | ADR | 决策一句话 | 核心依据锚点 | 最关键可推翻信号 |
 |---|---|---|---|
@@ -711,3 +734,4 @@
 | ADR-021 | 布局内核与字体度量 Rust 核心收归 `audit/crates/audit-layout-kernel` 与 `audit-font-shaper` 自有 crate：移植 `c8b2f04` 算法保留 PolyForm 出处不改语义，自有零拷贝共享内存 ABI，提交 `dist/*.wasm`；基线降级为只读对拍 oracle | 基线 `wasmMs` 5.2ms 仅为 `Lp` 47.9ms 小头（`prepMs` 42.6ms 为大头）；自有布局 wasm **677,514 B**（merge `142a554`）< 基线 733,959 B，字体 wasm 105,858 B，`cargo test` 45/45 与 7/7；12 组盒对拍误差 0.000000px、SoA 读取提速约 11.3x | 用户本人拍板方可改变；基线仓只读、PolyForm 出处注释、`target/` 与字体二进制不入库纪律不可推翻 |
 | ADR-022 | `Fzcpp/audit` 与 `Fzcpp/audit-lab` 转为 GitHub 公开开源仓（public）；许可证保持 PolyForm Noncommercial 1.0.0 且与主仓 `LICENSE` 正文一致（`private: true` 仅防误发 npm、不发公共 npm、不单独开 Pages）；`audit-lab` 以 `games/audit-lab` 子模块接入总站 `main` | API 实测两仓 `private=false`/`public`；`LICENSE` LF 后 sha256 `ffcca388…cc8` 与主仓一致；PR #35（`a2badcc`）与 PR #36（`3812df3`）已合入根仓 `main`，`games/audit-lab` gitlink 在库 | 公开/私有与接入拓扑仅用户可改；密码/私钥/token 永不入库、远端凭据纪律、PolyForm 义务与外部基线只读不可推翻 |
 | ADR-023 | 用户 MS1 审核前（出差前）明确授权主管持续自治高并行推进：取代方案 A「MS1 后全部 Agent 停下等审核、未经拍板不开新方向」暂停条款；六闸自检工具、硬门不放宽、诚实证据口径与 scope 隔离/独立评审/Chief 统一同步纪律全部继续有效 | 用户原话「全权负责推进……不要在里程碑停止什么的，在我回来之前，一直推进，不要停」「你作为这个项目的主管，统筹一切」；`142a554` 后 M76–M96 批次经独立评审持续合入主干 | 持续自治安排仅用户本人可收回或变更；硬门阈值、诚实证据口径、凭据/PolyForm 许可与外部基线只读红线不因此放宽 |
+| ADR-024 | M2 正式门四裁决：① `random-dice #floaters` 子树与 `timerText`/`timeText` 活字段显式披露排除（几何口径不变）；② opt-in 培训臂首选 `clash-royale`+`boxhead`、9 款 `pageerror` 全扫；③ 事件轨迹正式运行内录制；④ 计时+P0+9 款扫单一干净窗完成 | M338 dry-run 16/16（D6/D7 披露口径、D4 快照不含事件、D15 opt-in 未接入臂）；M334 dry-run 三态 fail-closed（自报/历史 outerMeta 均拒收）；M310 远程 sweep 9/9 报告口径 | 主管明确改判留痕方可变更任一项；排除范围不得自行扩大、干净窗不得拆分拼凑；M2 硬门数值不放宽 |
