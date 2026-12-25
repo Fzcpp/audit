@@ -1,6 +1,6 @@
-# tools/pr-gate — PR 流程门禁脚本（第一阶段）
+# tools/pr-gate — PR 流程门禁脚本（第一阶段 + 第二阶段桥接）
 
-仓库侧 PR 流程第一阶段落地：只放仓库文件（模板、CODEOWNERS、workflow、两个纯 Node 门脚本及其单测），不改任何产品运行时代码。Tower 继续负责内部调度（规划/派工/评审/门禁），GitHub PR 是唯一可见交付界面。
+仓库侧 PR 流程第一、第二阶段落地：只放仓库文件（模板、CODEOWNERS、workflow、纯 Node 门脚本与桥接脚本及其单测），不改任何产品运行时代码。Tower 继续负责内部调度（规划/派工/评审/门禁），GitHub PR 是唯一可见交付界面；第二阶段 `pr-bridge.mjs` 负责把 Tower 状态自动化同步到 PR（开/更新 PR、评审评论镜像、状态标签切换），默认 dry-run。
 
 ## 路径映射（同步后最终路径）
 
@@ -18,6 +18,8 @@
 | `tools/pr-gate/scope-check.mjs` | 纯 Node scope-guard：比对 PR diff 文件清单与 PR 正文 Scope 段（或 `--scope` 入参），超出声明 scope 或混入污染类文件直接失败（退出码 1） |
 | `tools/pr-gate/directed-tests.mjs` | 纯 Node 定向测试：按改动路径映射到对应 `test/` 子目录单进程执行，透传子进程真实退出码；无映射时跑 `test/smoke.test.mjs` 兜底 |
 | `test/pr-gate/*.test.mjs` | 上述两个脚本的单测（超 scope、映射缺失、正常三类用例）；`node --test` 自动发现，不改 `package.json` |
+| `tools/pr-gate/pr-bridge.mjs` | 第二阶段自动化桥：worker 完工后推送短命分支并开/更新 PR 到 `dev`、评审结论镜像为 PR 评论并打 `review-clean`/`changes-requested` 标签、六种状态标签映射同步；默认 dry-run 只打印调用计划 |
+| `test/pr-gate/pr-bridge.test.mjs` | 桥接单测：注入式 mock fetch 覆盖创建/更新 PR、评论镜像、标签切换、dry-run 零请求、token 缺失拒绝、重复调用幂等、HTTP 错误诚实报错；无真实网络 |
 
 ## 用法
 
@@ -74,3 +76,77 @@ PR 标签是第一阶段的可见状态机，含义与 Tower 内部状态一一�
 5. 串行：合入 `main`（或 `release/vX.Y` backport PR）的合并队列同一时刻只放行一个 PR；入队后若基线分支推进导致冲突或 CI 变红，自动摘除 `ready-to-merge` 回 `ci-failing`/`changes-requested`，重新全绿后再入队。
 
 未放宽任何硬门阈值（`windowValid`、像素容差、退出码门一律沿用既有口径），未手改任何已落盘报告 JSON；本目录脚本不打印任何 token，不读取仓库外绝对路径。
+
+## 第二阶段：Tower 到 GitHub PR 自动化桥（pr-bridge.mjs）
+
+`tools/pr-gate/pr-bridge.mjs` 把上表 Tower 状态自动化同步到 GitHub PR：推送短命分支（可选 `--push`）、按 `head`+`base` 幂等开/更新 PR（先 lookup，已有则 PATCH；创建遇 422 already exists 回查收敛）、评审结论镜像为 PR 评论（带 `<!-- tower-pr-bridge mission=... head=... review=... -->` marker 去重）、状态标签差集同步（只增删桥接管理的 7 个标签，外部标签如 `enhancement` 永不删）。
+
+默认 **dry-run**：不加 `--apply` 只打印将执行的 GitHub API 调用计划（`lookup-pr`→`create-or-update-pr`→`list-comments`→`add-comment`→`list-labels`→`sync-labels`），零网络请求、不需要 token。显式 `--apply` 才真实调用（`fetch` + 环境变量 token）。
+
+### Tower 状态到 PR 标签与合并队列准入映射（第二阶段）
+
+| Tower 状态（`--state`） | PR 标签（脚本写入） | + `--review` 叠加 | 合并队列准入 |
+| --- | --- | --- | --- |
+| `coding` | `coding` | — | 否，继续迭代 |
+| `review-needed` | `review-needed` | `review=clean` 时加 `review-clean` | 否，等评审结论 |
+| `changes-requested` | `changes-requested` | `review=changes-requested` 时同名叠加（去重为一） | 否，作者改完重送审 |
+| `ci-failing` | `ci-failing` | — | 否，修门后重跑全绿再摘除 |
+| `blocked` | `blocked` | — | 否，正文写明阻断与解除条件 |
+| `ready-to-merge` | `ready-to-merge` | `review=clean` 时加 `review-clean`（**必填**，缺失直接拒绝） | 是：须同时满足下方五条 |
+
+合并队列准入 = 第一阶段五条（scope-guard PASS、directed-tests 退出码 0、正文必填齐全、`review-clean` 标签门、串行晋升）不变；桥接脚本在代码层强制最后一条的标签分量：`--state ready-to-merge` 而 `--review` 非 `clean` 时直接报错 `review-required-for-ready`，不放宽准入。
+
+### review-clean 标签门（第一阶段方案）与独立 bot 双人评审升级路径
+
+- 第一阶段（现行）：以标签门替代原生双人评审。独立评审结论 clean 后，桥接以 `--review clean` 镜像为 PR 评论（含 marker）并打 `review-clean` 标签；`ready-to-merge` 必须与之成对出现。不伪造 Approve、不自批（单人仓作者==owner 时双人评审无法真实成立）。
+- 评论去重与幂等：同 mission/head/review 的镜像评论只发一次；重复执行同一状态第二遍零写调用（PR 不重建、评论不重发、标签已一致）。
+- 升级路径（后续独立 bot 账号就绪后）：在内层仓 `Fzcpp/audit` 开启分支保护（`main`/`dev` 禁止直推、required reviews ≥1 名非作者 Approve + CODEOWNERS 覆盖路径评审），届时把「`review-clean` 标签」替换为「原生 Approve」作为准入分量，桥接的 `--review clean` 改为只写评论存档不再单独放行；切换前需在内层仓实测分支保护生效【未证实待验】。
+
+### 脚本用法与参数
+
+```bash
+cd audit
+# 1) 只看计划（默认 dry-run，零网络、不需要 token）
+node tools/pr-gate/pr-bridge.mjs --head feat/m198-pr-bridge --state review-needed --review clean --mission M198 --title 'feat(pr-gate): tower github pr bridge'
+
+# 2) 验证登录名（只调 GET /user，只输出 login）
+node tools/pr-gate/pr-bridge.mjs --check-auth
+
+# 3) 真实同步（token 只放环境变量，禁止拼进命令行/URL/文件）
+node tools/pr-gate/pr-bridge.mjs --apply --push --head feat/m198-pr-bridge --state review-needed --review clean --mission M198 --title '...' --comment 'Tower 评审记录见 mission M198'
+echo "exit=$?"
+```
+
+owner/repo/base/head 可由命令行 flag（`--owner/--repo/--base/--head`，支持 `--flag=value`）或环境变量 `PR_BRIDGE_OWNER/PR_BRIDGE_REPO/PR_BRIDGE_BASE/PR_BRIDGE_HEAD`（含 `PR_BRIDGE_TITLE/BODY/STATE/REVIEW/COMMENT/MISSION/API_URL/DRAFT/PUSH`）配置，优先级 flag > `PR_BRIDGE_*` > `GITHUB_REPOSITORY`（owner/repo）> 安全默认值 `owner=Fzcpp repo=audit base=dev api=https://api.github.com`。**例外：真实调用开关 `apply` 只认命令行 `--apply`，环境变量 `PR_BRIDGE_APPLY` 不启用真实调用（设了也保持 dry-run，fail-closed，M198 r1 P2-1）**。其余 flag：`--body/--comment`（正文/评论文本，`--body-file/--comment-file` 读文件）、`--draft`、`--api-url`（企业版 API 根，禁止带凭据）、`--dry-run`、`--help`。`head` 不猜测当前分支：缺失或与 `base` 相同、含 `..`/空格/`:`/`~` 等非法字符直接拒绝；未知 flag、位置参数、缺值 flag、`--apply` 与 `--dry-run`/`--check-auth` 冲突、以及 `--check-auth` 与 `--dry-run` 同传（M198 r1 P2-2，脚本不会带着 dry-run 发真实 `GET /user`；写 `--dry-run=false` 则不算冲突）均诚实拒绝。`ready-to-merge` 缺 `--review clean`、lookup 命中多个 open PR、需要创建却缺 `--title`、HTTP/网络错误均以 `BridgeError` 报错（stderr 含错误码与下一步人工操作，退出码 1），不假绿。
+
+凭据纪律：token 只从环境变量 `GITHUB_TOKEN`/`GH_TOKEN` 读取，绝不进入命令行参数（`--token` 直接拒绝）、计划、结果对象或日志；所有错误信息经 `redactSecrets` 脱敏。`--push` 推送时凭据只经子进程临时 extraheader 环境变量注入（`GIT_TERMINAL_PROMPT=0`），argv 只含 `git push origin HEAD:refs/heads/<head>` refspec，不拼 token 进 remote URL、不改 git 配置。验证只输出登录名或布尔值。
+
+### dry-run 示例输出（脱敏）
+
+```text
+[pr-gate] pr-bridge mode=dry-run owner=Fzcpp repo=audit base=dev head=feat/m198-pr-bridge state=review-needed review=clean
+[pr-gate] plan#1 lookup-pr GET /repos/Fzcpp/audit/pulls?state=open&base=dev&head=Fzcpp%3Afeat%2Fm198-pr-bridge&per_page=100
+[pr-gate] plan#2 create-or-update-pr POST/PATCH /repos/Fzcpp/audit/pulls
+[pr-gate]   body={"title":"feat(pr-gate): tower github pr bridge","head":"feat/m198-pr-bridge","base":"dev"}
+[pr-gate] plan#3 list-comments GET /repos/Fzcpp/audit/issues/{pr}/comments?per_page=100
+[pr-gate] plan#4 add-comment POST /repos/Fzcpp/audit/issues/{pr}/comments
+[pr-gate] plan#5 list-labels GET /repos/Fzcpp/audit/issues/{pr}/labels?per_page=100
+[pr-gate] plan#6 sync-labels POST/DELETE /repos/Fzcpp/audit/issues/{pr}/labels
+[pr-gate]   body={"labels":["review-clean","review-needed"]}
+[pr-gate] dry-run：未执行任何真实调用；确认计划无误后加 --apply 执行
+```
+
+### 回滚方式
+
+桥接脚本无持久状态、不写仓库文件，回滚分两层：
+
+1. 脚本层：删除 `tools/pr-gate/pr-bridge.mjs` 与 `test/pr-gate/pr-bridge.test.mjs`，或 `git revert` 本阶段提交即可；第一阶段两脚本（`scope-check.mjs`/`directed-tests.mjs`）与 workflow 不受影响，不依赖桥接存在。
+2. GitHub 侧（已 `--apply` 写入的远端状态）：PR 评论与标签可人工删除（评论删除、标签页面摘除），PR 本身可关闭；短命分支用 `git push origin --delete <head>` 删除（需人工确认无其他引用）。因每次执行幂等，误打标签最坏后果是多一个可直接摘掉的标签，不会重复建 PR 或刷屏评论。
+
+单测验证（只跑本模块定向测试，单进程，重定向日志查真实退出码）：
+
+```bash
+cd audit
+node --test test/pr-gate/*.test.mjs --test-concurrency=1 > pr-gate-test.log 2>&1
+echo "exit=$?"
+```
