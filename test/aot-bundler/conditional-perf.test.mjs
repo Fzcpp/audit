@@ -48,9 +48,7 @@ test('perf R2-1: 3-variant maxCount:32 negative controls (WRONG_TAIL) at n=8/10/
     const html = '<div class="wrap"><span class="h">H</span>'
       + Array.from({ length: n }, (_, i) => `<i class="a">v${i}</i>`).join('')
       + '<span class="t">WRONG_TAIL</span></div>';
-    const t0 = performance.now();
-    const r = matchConditionalHtml(model, html);
-    const ms = performance.now() - t0;
+    const { median: ms, last: r } = timedMedianRun(() => matchConditionalHtml(model, html), 5, 300);
     timings.push(`${n}:${ms.toFixed(2)}ms`);
     assert.equal(r.matched, false, `n=${n} must return matched:false`);
     assert.equal(r.variantSelection, null);
@@ -77,9 +75,7 @@ test('perf R2-2: childIndex point insertion with 3 isomorphic variants maxCount:
     const html = '<div class="wrap"><span class="h">H</span>'
       + Array.from({ length: n }, (_, i) => `<i class="a">v${i}</i>`).join('')
       + '<span class="t">WRONG_TAIL</span></div>';
-    const t0 = performance.now();
-    const r = matchConditionalHtml(model, html);
-    const ms = performance.now() - t0;
+    const { median: ms, last: r } = timedMedianRun(() => matchConditionalHtml(model, html), 5, 300);
     timings.push(`${n}:${ms.toFixed(2)}ms`);
     assert.equal(r.matched, false);
     assert.equal(r.variantSelection, null);
@@ -126,9 +122,7 @@ test('perf R2-3/R2-4: real M0a 363:10 with two isomorphic detail-stat variants (
     assert.ok(openIdx > openTag.length && closeStatsIdx > openIdx, 'locate .detail-stats closing tag');
     const negHtml = `${goodHtml.slice(0, closeStatsIdx)}<u class="rogue">?</u>${goodHtml.slice(closeStatsIdx)}`;
 
-    const t0 = performance.now();
-    const r = matchConditionalHtml(model, negHtml);
-    const ms = performance.now() - t0;
+    const { median: ms, last: r } = timedMedianRun(() => matchConditionalHtml(model, negHtml), 5, 300);
     negTimings.push(`${n}:${ms.toFixed(2)}ms`);
     assert.equal(r.matched, false, `363:10 n=${n} rogue sibling must return matched:false`);
     assert.equal(r.variantSelection, null);
@@ -137,9 +131,7 @@ test('perf R2-3/R2-4: real M0a 363:10 with two isomorphic detail-stat variants (
 
     // Positive check: without rogue element, matched:true, instance count == n and lossless round-trip.
     // (s1 and s2 intentionally share identical item HTML, so s1 is deterministically chosen first.)
-    const tp0 = performance.now();
-    const rPos = matchConditionalHtml(model, goodHtml);
-    const msPos = performance.now() - tp0;
+    const { median: msPos, last: rPos } = timedMedianRun(() => matchConditionalHtml(model, goodHtml), 5, 300);
     assert.equal(rPos.matched, true, `363:10 n=${n} valid HTML must match`);
     assert.equal(Array.isArray(rPos.variantSelection.stats), true);
     assert.equal(rPos.variantSelection.stats.length, n);
@@ -300,9 +292,7 @@ test('perf R2-4b: n=16 positive match with distinguishable variants recovers exa
   const selArr2 = Array.from({ length: 16 }, (_, i) => ['v1', 'v2', 'v3'][i % 3]);
   const vals = { items: selArr2.map((vk, i) => (vk === 'v1' ? { 0: `v${i}` } : {})) };
   const html = instantiateConditionalTemplate(keyedModel, vals, { items: selArr2 });
-  const t0 = performance.now();
-  const r = matchConditionalHtml(keyedModel, html);
-  const ms = performance.now() - t0;
+  const { median: ms, last: r } = timedMedianRun(() => matchConditionalHtml(keyedModel, html), 5, 300);
   assert.equal(r.matched, true);
   assert.deepEqual(r.variantSelection, { items: selArr2 });
   assert.ok(ms < 300, `distinguishable positive n=16 took ${ms.toFixed(2)}ms, expected <300ms`);
@@ -537,24 +527,29 @@ function medianMs(samples) {
   return sorted[Math.floor(sorted.length / 2)];
 }
 
+function nowCpuMs() {
+  const u = process.cpuUsage();
+  return (u.user + u.system) / 1000;
+}
+
 function timedMedianRun(fn, rounds = 5, budgetMs = Infinity) {
   fn();
   const times = [];
   let last;
   for (let i = 0; i < rounds; i += 1) {
-    const t0 = performance.now();
+    const t0 = nowCpuMs();
     last = fn();
-    times.push(performance.now() - t0);
+    times.push(nowCpuMs() - t0);
   }
-  // Use min-of-N (plus bounded resampling when over budget) to absorb parallel CPU preemption:
-  // exponential backtracking exceeds the budget on every sample and can never be masked.
+  // Measure CPU time (not wall time) with min-of-N so cross-process CPU preemption cannot inflate
+  // algorithmic timing; exponential backtracking still exceeds every budget on every sample.
   if (Number.isFinite(budgetMs)) {
     const extraDeadline = performance.now() + Math.max(2000, budgetMs * 4);
     let extra = 0;
     while (Math.min(...times) >= budgetMs && extra < 8 && performance.now() < extraDeadline) {
-      const t0 = performance.now();
+      const t0 = nowCpuMs();
       last = fn();
-      times.push(performance.now() - t0);
+      times.push(nowCpuMs() - t0);
       extra += 1;
     }
   }

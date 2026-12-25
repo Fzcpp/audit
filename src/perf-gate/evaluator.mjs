@@ -8,14 +8,24 @@
  * - windowValid !== true 或 exclusiveWindow !== true 时，性能计时类门 status='not-measured'、
  *   reason='unverified-window'；overallPass / allPass 只有在全部适用门均为 pass（或 notApplicable）
  *   且至少一门 pass 时才为 true。
+ * - 提供 outerMeta 原始证据时必须经 evaluateCleanWindow 现场复核，并与自报 windowValid /
+ *   exclusiveWindow 取 AND（任一方 false 即 false）；options.requireExclusiveWindow === false
+ *   绝不放宽计时硬门的独占窗要求。
  * - ink / inkMass 只有在 report.capabilities.textRendering === false 且明确声明
  *   textMode:'disabled' / notApplicable / 纯矢量无文本时才允许 notApplicable。
  */
+
+import { evaluateCleanWindow } from './window-validator.mjs';
 
 const hasOwn = (obj, key) => Object.prototype.hasOwnProperty.call(obj, key);
 
 function isPlainObject(value) {
   return value !== null && typeof value === 'object' && !Array.isArray(value);
+}
+
+function ownProp(obj, key) {
+  if (obj === null || (typeof obj !== 'object' && typeof obj !== 'function')) return undefined;
+  return hasOwn(obj, key) ? obj[key] : undefined;
 }
 
 function deepFreeze(obj) {
@@ -131,21 +141,45 @@ function readPath(root, path) {
 
 function isStatsLike(obj) {
   if (!isPlainObject(obj)) return false;
-  return 'mean' in obj || 'p50' in obj || 'p95' in obj || 'max' in obj || 'validCount' in obj
-    || 'nonFiniteCount' in obj || 'median' in obj;
+  return hasOwn(obj, 'mean') || hasOwn(obj, 'p50') || hasOwn(obj, 'p95') || hasOwn(obj, 'max') || hasOwn(obj, 'validCount')
+    || hasOwn(obj, 'nonFiniteCount') || hasOwn(obj, 'median');
 }
 
 function statsMetaProblem(stats) {
   if (!isPlainObject(stats)) return null;
-  if (typeof stats.nonFiniteCount === 'number' && stats.nonFiniteCount > 0) {
-    return 'stats contains non-finite samples';
+  for (const key of ['nonFiniteCount', 'invalidCount']) {
+    if (!hasOwn(stats, key) || stats[key] === undefined) continue;
+    const v = stats[key];
+    if (typeof v !== 'number' || !Number.isFinite(v) || v < 0 || !Number.isInteger(v)) {
+      return `stats ${key} 不是非负整数（${formatValue(v)}）`;
+    }
+    if (v > 0) {
+      return key === 'nonFiniteCount' ? 'stats contains non-finite samples' : 'stats contains invalid samples';
+    }
   }
-  if (typeof stats.invalidCount === 'number' && stats.invalidCount > 0) {
-    return 'stats contains invalid samples';
+  for (const key of ['count', 'validCount']) {
+    if (!hasOwn(stats, key) || stats[key] === undefined) continue;
+    const v = stats[key];
+    if (typeof v !== 'number' || !Number.isFinite(v) || v < 0 || !Number.isInteger(v)) {
+      return `stats ${key} 不是非负整数（${formatValue(v)}）`;
+    }
   }
-  if (typeof stats.count === 'number' && stats.count === 0) return 'stats matched 0 samples';
-  if (typeof stats.validCount === 'number' && stats.validCount === 0) return 'stats validCount is 0';
-  if (typeof stats.count === 'number' && typeof stats.validCount === 'number' && stats.validCount !== stats.count) {
+  if (hasOwn(stats, 'samples') && stats.samples !== undefined) {
+    if (!Array.isArray(stats.samples)) return 'stats.samples 不是数组';
+    if (stats.samples.length === 0) return 'stats.samples 为空数组（拒绝空样本冒充统计）';
+    for (let i = 0; i < stats.samples.length; i += 1) {
+      const s = stats.samples[i];
+      if (typeof s !== 'number' || !Number.isFinite(s)) {
+        return `stats.samples[${i}] 不是有限数值（${formatValue(s)}）`;
+      }
+      if (s < 0) {
+        return `stats.samples[${i}] 不能为负数（实测 ${s}）`;
+      }
+    }
+  }
+  if (hasOwn(stats, 'count') && stats.count === 0) return 'stats matched 0 samples';
+  if (hasOwn(stats, 'validCount') && stats.validCount === 0) return 'stats validCount is 0';
+  if (hasOwn(stats, 'count') && hasOwn(stats, 'validCount') && stats.count !== undefined && stats.validCount !== undefined && stats.validCount !== stats.count) {
     return `stats incomplete (validCount=${stats.validCount}, count=${stats.count})`;
   }
   return null;
@@ -155,7 +189,7 @@ function findInScenarioCollection(collection, names) {
   if (Array.isArray(collection)) {
     for (const entry of collection) {
       if (!isPlainObject(entry)) continue;
-      const id = entry.id ?? entry.scenario ?? entry.name ?? entry.key ?? entry.label;
+      const id = ownProp(entry, 'id') ?? ownProp(entry, 'scenario') ?? ownProp(entry, 'name') ?? ownProp(entry, 'key') ?? ownProp(entry, 'label');
       if (typeof id === 'string' && names.includes(id)) return entry;
     }
     return undefined;
@@ -248,9 +282,9 @@ function extractForDefinition(raw, def) {
         }
         if (val !== 0) extraProblems.push(`${label}=${val} > 0`);
       };
-      checkZeroCount(raw.rectDiffCount, 'rectDiffCount');
-      checkZeroCount(raw.onlyReference, 'onlyReference');
-      checkZeroCount(raw.onlyAdapted, 'onlyAdapted');
+      checkZeroCount(ownProp(raw, 'rectDiffCount'), 'rectDiffCount');
+      checkZeroCount(ownProp(raw, 'onlyReference'), 'onlyReference');
+      checkZeroCount(ownProp(raw, 'onlyAdapted'), 'onlyAdapted');
       if (extraProblems.length > 0) {
         return { values: [], measured: null, missingReason: null, problem: extraProblems.join('；'), problemReason: 'box-mismatch' };
       }
@@ -292,13 +326,26 @@ function extractForDefinition(raw, def) {
   return { values: [found.value], measured: found.value, missingReason: null, problem: null };
 }
 
+function toSafeString(value) {
+  try {
+    return String(value);
+  } catch {
+    try {
+      return Object.prototype.toString.call(value);
+    } catch {
+      return '[unprintable]';
+    }
+  }
+}
+
 function formatValue(value) {
   if (typeof value === 'number') return Number.isNaN(value) ? 'NaN' : String(value);
   if (value === undefined) return 'undefined';
   try {
-    return JSON.stringify(value);
+    const s = JSON.stringify(value);
+    return typeof s === 'string' ? s : toSafeString(value);
   } catch {
-    return String(value);
+    return toSafeString(value);
   }
 }
 
@@ -322,9 +369,18 @@ function pickScenario(container, scenarioNames) {
 function glCandidates(report, scenarioNames, flatKeys, groupKeys) {
   return [
     ...flatKeys.map((key) => (r) => (isPlainObject(r) && hasOwn(r, key) ? unwrapGlDrawValue(r[key]) : undefined)),
-    ...groupKeys.map((group) => (r) => (isPlainObject(r?.[group]) ? pickScenario(r[group], scenarioNames) : undefined)),
+    ...groupKeys.map((group) => (r) => (isPlainObject(ownProp(r, group)) ? pickScenario(ownProp(r, group), scenarioNames) : undefined)),
     (r) => {
-      const groups = [r?.gl, r?.glCounts, r?.glDraw, r?.glDrawCalls, r?.glDrawCallsUi, r?.metrics?.glDrawCallsUi, r?.metrics, r?.capabilities?.glDraw];
+      const groups = [
+        ownProp(r, 'gl'),
+        ownProp(r, 'glCounts'),
+        ownProp(r, 'glDraw'),
+        ownProp(r, 'glDrawCalls'),
+        ownProp(r, 'glDrawCallsUi'),
+        readPath(r, 'metrics.glDrawCallsUi'),
+        ownProp(r, 'metrics'),
+        readPath(r, 'capabilities.glDraw'),
+      ];
       for (const g of groups) {
         const picked = isPlainObject(g) ? pickScenario(g, scenarioNames) : undefined;
         if (picked !== undefined) return picked;
@@ -332,11 +388,11 @@ function glCandidates(report, scenarioNames, flatKeys, groupKeys) {
       return undefined;
     },
     (r) => {
-      const entry = findInScenarioCollection(r?.scenarios, scenarioNames)
-        ?? findInScenarioCollection(r?.scenes, scenarioNames)
-        ?? findInScenarioCollection(r?.cases, scenarioNames);
+      const entry = findInScenarioCollection(ownProp(r, 'scenarios'), scenarioNames)
+        ?? findInScenarioCollection(ownProp(r, 'scenes'), scenarioNames)
+        ?? findInScenarioCollection(ownProp(r, 'cases'), scenarioNames);
       if (!isPlainObject(entry)) return undefined;
-      const raw = pickFromContainers(entry, [entry, entry.gl, entry.glCounts, entry.metrics], ['glDrawCallsUi', 'drawCallsUi', 'glDrawCalls', 'drawCalls', 'glDraw', 'drawCallsMean']);
+      const raw = pickFromContainers(entry, [entry, ownProp(entry, 'gl'), ownProp(entry, 'glCounts'), ownProp(entry, 'metrics')], ['glDrawCallsUi', 'drawCallsUi', 'glDrawCalls', 'drawCalls', 'glDraw', 'drawCallsMean']);
       return unwrapGlDrawValue(raw);
     },
   ];
@@ -344,8 +400,8 @@ function glCandidates(report, scenarioNames, flatKeys, groupKeys) {
 
 function isScrollSegmentContainer(container) {
   if (!isPlainObject(container)) return false;
-  if (container.isScrollSegment === true || container.sceneKind === 'scroll') return true;
-  const tags = [container.segment, container.tag, container.scene, container.scenario, container.label, container.id, container.name];
+  if (ownProp(container, 'isScrollSegment') === true || ownProp(container, 'sceneKind') === 'scroll') return true;
+  const tags = ['segment', 'tag', 'scene', 'scenario', 'label', 'id', 'name'].map((k) => ownProp(container, k));
   return tags.some((t) => typeof t === 'string' && /scroll|滚动/i.test(t));
 }
 
@@ -353,7 +409,7 @@ function findScenarioEntryByNames(collection, names) {
   if (Array.isArray(collection)) {
     for (const entry of collection) {
       if (!isPlainObject(entry)) continue;
-      const id = entry.id ?? entry.scenario ?? entry.name ?? entry.key ?? entry.label;
+      const id = ownProp(entry, 'id') ?? ownProp(entry, 'scenario') ?? ownProp(entry, 'name') ?? ownProp(entry, 'key') ?? ownProp(entry, 'label');
       if (typeof id === 'string' && names.includes(id)) return entry;
     }
     return undefined;
@@ -372,60 +428,61 @@ function scrollDrawMsCandidates(r, modeKey, modeLabel) {
     : ['prebakedBackdrop', 'scroll-prebaked-backdrop', 'scrollPrebaked', 'scroll-prebaked', 'scrollPrebake', 'prebaked-backdrop'];
   const objDraw = (obj, basePath) => {
     if (!isPlainObject(obj)) return undefined;
-    if (obj.drawMsMean !== undefined) return wrapCandidate(obj.drawMsMean, `${basePath}.drawMsMean`);
-    if (obj.drawMs !== undefined) return wrapCandidate(obj.drawMs, `${basePath}.drawMs`);
+    if (hasOwn(obj, 'drawMsMean') && obj.drawMsMean !== undefined) return wrapCandidate(obj.drawMsMean, `${basePath}.drawMsMean`);
+    if (hasOwn(obj, 'drawMs') && obj.drawMs !== undefined) return wrapCandidate(obj.drawMs, `${basePath}.drawMs`);
     return undefined;
   };
   const shortKey = modeKey === 'live' ? 'liveBackdrop' : 'prebakedBackdrop';
   return [
-    (x) => objDraw(x.scroll?.[shortKey], `scroll.${shortKey}`),
-    (x) => wrapCandidate(x.scrollDrawMsMean?.[shortKey], `scrollDrawMsMean.${shortKey}`),
-    (x) => wrapCandidate(x.scrollDrawMs?.[shortKey], `scrollDrawMs.${shortKey}`),
-    (x) => wrapCandidate(x.drawMsMean?.[shortKey], `drawMsMean.${shortKey}`),
-    (x) => wrapCandidate(x.scroll?.drawMs?.[shortKey], `scroll.drawMs.${shortKey}`),
-    (x) => wrapCandidate(x.scroll?.drawMsMean?.[shortKey], `scroll.drawMsMean.${shortKey}`),
-    (x) => wrapCandidate(modeKey === 'live' ? x.drawMsLiveBackdrop : x.drawMsPrebakedBackdrop, modeKey === 'live' ? 'drawMsLiveBackdrop' : 'drawMsPrebakedBackdrop'),
-    (x) => wrapCandidate(modeKey === 'live' ? x.scrollLiveDrawMsMean : x.scrollPrebakedDrawMsMean, modeKey === 'live' ? 'scrollLiveDrawMsMean' : 'scrollPrebakedDrawMsMean'),
+    (x) => objDraw(readPath(x, `scroll.${shortKey}`), `scroll.${shortKey}`),
+    (x) => wrapCandidate(readPath(x, `scrollDrawMsMean.${shortKey}`), `scrollDrawMsMean.${shortKey}`),
+    (x) => wrapCandidate(readPath(x, `scrollDrawMs.${shortKey}`), `scrollDrawMs.${shortKey}`),
+    (x) => wrapCandidate(readPath(x, `drawMsMean.${shortKey}`), `drawMsMean.${shortKey}`),
+    (x) => wrapCandidate(readPath(x, `scroll.drawMs.${shortKey}`), `scroll.drawMs.${shortKey}`),
+    (x) => wrapCandidate(readPath(x, `scroll.drawMsMean.${shortKey}`), `scroll.drawMsMean.${shortKey}`),
+    (x) => wrapCandidate(ownProp(x, modeKey === 'live' ? 'drawMsLiveBackdrop' : 'drawMsPrebakedBackdrop'), modeKey === 'live' ? 'drawMsLiveBackdrop' : 'drawMsPrebakedBackdrop'),
+    (x) => wrapCandidate(ownProp(x, modeKey === 'live' ? 'scrollLiveDrawMsMean' : 'scrollPrebakedDrawMsMean'), modeKey === 'live' ? 'scrollLiveDrawMsMean' : 'scrollPrebakedDrawMsMean'),
     // metrics.drawMs / scroll.drawMs 仅在显式声明滚动段身份与对应 backdropMode 时采用，避免混入非滚动段均值
     (x) => {
       const candidates = [
-        { obj: x.metrics, path: 'metrics', parent: x },
-        { obj: x.scroll, path: 'scroll', parent: x },
+        { obj: ownProp(x, 'metrics'), path: 'metrics', parent: x },
+        { obj: ownProp(x, 'scroll'), path: 'scroll', parent: x },
         { obj: x, path: '', parent: x },
       ];
       for (const { obj, path, parent } of candidates) {
-        if (!isPlainObject(obj) || obj.drawMs === undefined) continue;
+        if (!isPlainObject(obj) || !hasOwn(obj, 'drawMs') || obj.drawMs === undefined) continue;
         const merged = { ...parent, ...obj };
-        if (merged.backdropMode === modeKey && isScrollSegmentContainer(merged)) {
+        if (ownProp(merged, 'backdropMode') === modeKey && isScrollSegmentContainer(merged)) {
           return wrapCandidate(obj.drawMs, path ? `${path}.drawMs` : 'drawMs');
         }
       }
       return undefined;
     },
     (x) => {
-      const segList = Array.isArray(x.segments)
-        ? x.segments.map((seg, i) => ({ seg, path: `segments[${i}]` }))
-        : (isPlainObject(x.segments) ? Object.entries(x.segments).map(([k, seg]) => ({ seg, path: `segments.${k}` })) : []);
+      const segments = ownProp(x, 'segments');
+      const segList = Array.isArray(segments)
+        ? segments.map((seg, i) => ({ seg, path: `segments[${i}]` }))
+        : (isPlainObject(segments) ? Object.entries(segments).map(([k, seg]) => ({ seg, path: `segments.${k}` })) : []);
       for (const { seg, path } of segList) {
         if (!isScrollSegmentContainer(seg)) continue;
-        const sub = findScenarioEntryByNames(seg.scenarios ?? seg.scenes ?? seg.byBackdrop, sceneKeys);
+        const sub = findScenarioEntryByNames(ownProp(seg, 'scenarios') ?? ownProp(seg, 'scenes') ?? ownProp(seg, 'byBackdrop'), sceneKeys);
         if (sub) {
-          const v = objDraw(sub.metrics ?? sub, `${path}.${sub.id ?? sub.segment ?? shortKey}`);
+          const v = objDraw(ownProp(sub, 'metrics') ?? sub, `${path}.${ownProp(sub, 'id') ?? ownProp(sub, 'segment') ?? shortKey}`);
           if (v) return v;
         }
-        const modeText = JSON.stringify([seg.backdropMode ?? '', seg.backdrop ?? '', seg.id ?? '', seg.segment ?? '', seg.tag ?? '', seg.name ?? '', seg.label ?? '']);
+        const modeText = JSON.stringify(['backdropMode', 'backdrop', 'id', 'segment', 'tag', 'name', 'label'].map((k) => ownProp(seg, k) ?? ''));
         const matchesMode = modeKey === 'live'
           ? /live|realtime|实时/i.test(modeText) && !/prebake|prebaked|预烘/i.test(modeText)
           : /prebake|prebaked|预烘/i.test(modeText);
         if (matchesMode) {
-          const v = objDraw(seg.metrics ?? seg, `${path}.metrics`);
+          const v = objDraw(ownProp(seg, 'metrics') ?? seg, `${path}.metrics`);
           if (v) return v;
         }
       }
-      const entry = findInScenarioCollection(x.scenarios, sceneKeys) ?? findInScenarioCollection(x.scenes, sceneKeys);
+      const entry = findInScenarioCollection(ownProp(x, 'scenarios'), sceneKeys) ?? findInScenarioCollection(ownProp(x, 'scenes'), sceneKeys);
       if (entry) {
-        const id = entry.id ?? entry.segment ?? entry.name ?? shortKey;
-        return objDraw(entry.metrics ?? entry, `scenarios.${id}`);
+        const id = ownProp(entry, 'id') ?? ownProp(entry, 'segment') ?? ownProp(entry, 'name') ?? shortKey;
+        return objDraw(ownProp(entry, 'metrics') ?? entry, `scenarios.${id}`);
       }
       return undefined;
     },
@@ -462,19 +519,19 @@ function buildGateDefinitions(t) {
       integer: true,
       statNames: ['sum'],
       candidates: [
-        (r) => r.hudL1?.kernelStep,
-        (r) => r.hudL1?.kernelSteps,
-        (r) => r.hudL1?.kernelStepCalls,
-        (r) => r.hudL1?.kernel_step,
-        (r) => r.hudL1?.layoutKernelSteps,
-        (r) => r.kernelStep,
-        (r) => r.kernelSteps,
-        (r) => r.kernelStepCalls,
-        (r) => r.layoutKernelSteps,
-        (r) => r.kernel_step,
-        (r) => r.domain?.kernelStepCalls,
-        (r) => r.metrics?.kernelStepCalls,
-        (r) => r.metrics?.layoutKernelSteps,
+        (r) => readPath(r, 'hudL1.kernelStep'),
+        (r) => readPath(r, 'hudL1.kernelSteps'),
+        (r) => readPath(r, 'hudL1.kernelStepCalls'),
+        (r) => readPath(r, 'hudL1.kernel_step'),
+        (r) => readPath(r, 'hudL1.layoutKernelSteps'),
+        (r) => readPath(r, 'kernelStep'),
+        (r) => readPath(r, 'kernelSteps'),
+        (r) => readPath(r, 'kernelStepCalls'),
+        (r) => readPath(r, 'layoutKernelSteps'),
+        (r) => readPath(r, 'kernel_step'),
+        (r) => readPath(r, 'domain.kernelStepCalls'),
+        (r) => readPath(r, 'metrics.kernelStepCalls'),
+        (r) => readPath(r, 'metrics.layoutKernelSteps'),
       ],
     },
     {
@@ -486,15 +543,15 @@ function buildGateDefinitions(t) {
       integer: true,
       statNames: ['sum'],
       candidates: [
-        (r) => r.hudL1?.measureText,
-        (r) => r.hudL1?.measureTextCalls,
-        (r) => r.hudL1?.canvasMeasureTextCalls,
-        (r) => r.measureText,
-        (r) => r.measureTextCalls,
-        (r) => r.canvasMeasureTextCalls,
-        (r) => r.domain?.canvasMeasureTextCalls,
-        (r) => r.metrics?.canvasMeasureTextCalls,
-        (r) => r.metrics?.measureTextCalls,
+        (r) => readPath(r, 'hudL1.measureText'),
+        (r) => readPath(r, 'hudL1.measureTextCalls'),
+        (r) => readPath(r, 'hudL1.canvasMeasureTextCalls'),
+        (r) => readPath(r, 'measureText'),
+        (r) => readPath(r, 'measureTextCalls'),
+        (r) => readPath(r, 'canvasMeasureTextCalls'),
+        (r) => readPath(r, 'domain.canvasMeasureTextCalls'),
+        (r) => readPath(r, 'metrics.canvasMeasureTextCalls'),
+        (r) => readPath(r, 'metrics.measureTextCalls'),
       ],
     },
     {
@@ -506,17 +563,17 @@ function buildGateDefinitions(t) {
       statMode: 'median-and-max',
       statNames: ['median', 'p50'],
       candidates: [
-        (r) => r.hudL1?.slotJsMs,
-        (r) => r.hudL1?.singleSlotJsMs,
-        (r) => r.hudL1?.slotJsMsPerSlot,
-        (r) => r.hudL1?.jsMs,
-        (r) => r.hudL1?.amortizedJsMs,
-        (r) => r.hudL1?.perSlotMs,
-        (r) => r.hudL1SlotJsMs,
-        (r) => r.slotJsMs,
-        (r) => r.singleSlotJsMs,
-        (r) => r.slotUpdateJsMs,
-        (r) => r.l1SlotJsMs,
+        (r) => readPath(r, 'hudL1.slotJsMs'),
+        (r) => readPath(r, 'hudL1.singleSlotJsMs'),
+        (r) => readPath(r, 'hudL1.slotJsMsPerSlot'),
+        (r) => readPath(r, 'hudL1.jsMs'),
+        (r) => readPath(r, 'hudL1.amortizedJsMs'),
+        (r) => readPath(r, 'hudL1.perSlotMs'),
+        (r) => readPath(r, 'hudL1SlotJsMs'),
+        (r) => readPath(r, 'slotJsMs'),
+        (r) => readPath(r, 'singleSlotJsMs'),
+        (r) => readPath(r, 'slotUpdateJsMs'),
+        (r) => readPath(r, 'l1SlotJsMs'),
       ],
     },
     {
@@ -528,13 +585,13 @@ function buildGateDefinitions(t) {
       thresholdLabel: `<= ${t.box}`,
       statNames: ['maxBoxDelta', 'max'],
       candidates: [
-        (r) => (isPlainObject(r.box) || Array.isArray(r.box) ? r.box : undefined),
-        (r) => r.box,
-        (r) => (isPlainObject(r.boxGate) ? r.boxGate : undefined),
-        (r) => (isPlainObject(r.geometry) ? r.geometry : undefined),
+        (r) => { const b = ownProp(r, 'box'); return isPlainObject(b) || Array.isArray(b) ? b : undefined; },
+        (r) => ownProp(r, 'box'),
+        (r) => { const b = ownProp(r, 'boxGate'); return isPlainObject(b) ? b : undefined; },
+        (r) => { const g = ownProp(r, 'geometry'); return isPlainObject(g) ? g : undefined; },
         (r) => (isPlainObject(r) && (hasOwn(r, 'maxBoxDelta') || hasOwn(r, 'boxDelta')) ? r : undefined),
-        (r) => r.maxBoxDelta,
-        (r) => r.boxDelta,
+        (r) => readPath(r, 'maxBoxDelta'),
+        (r) => readPath(r, 'boxDelta'),
       ],
     },
     ...['paint', 'blob', 'inkMass', 'ink'].map((metric) => ({
@@ -547,13 +604,13 @@ function buildGateDefinitions(t) {
       integer: metric === 'blob',
       statNames: metric === 'inkMass' || metric === 'paint' ? ['max', 'p95', 'mean'] : ['max', 'p95', 'mean'],
       candidates: [
-        (r) => r.vsChrome?.[metric],
-        (r) => r.pixels?.vsChrome?.[metric],
-        (r) => r.pixel?.vsChrome?.[metric],
-        (r) => r.chrome?.[metric],
-        (r) => r.vsChrome?.[metric === 'paint' ? 'paintRatio' : metric],
+        (r) => readPath(r, `vsChrome.${metric}`),
+        (r) => readPath(r, `pixels.vsChrome.${metric}`),
+        (r) => readPath(r, `pixel.vsChrome.${metric}`),
+        (r) => readPath(r, `chrome.${metric}`),
+        (r) => readPath(r, `vsChrome.${metric === 'paint' ? 'paintRatio' : metric}`),
         (r) => (hasOwn(r, metric) && typeof r[metric] === 'number' ? r[metric] : undefined),
-        (r) => r.metrics?.[metric],
+        (r) => readPath(r, `metrics.${metric}`),
       ],
     })),
     {
@@ -565,14 +622,14 @@ function buildGateDefinitions(t) {
       integer: true,
       statNames: ['sum'],
       candidates: [
-        (r) => r.irVsOld?.deltaGt4,
-        (r) => r.irVsOld?.['delta>4'],
-        (r) => r.irVsOld?.diffGt4Pixels,
-        (r) => r.irVsOld?.pixelsGt4,
-        (r) => r.irVsOld?.excessDiffPixels,
-        (r) => r.internal?.irVsOld?.deltaGt4,
-        (r) => r.pixels?.irVsOld?.deltaGt4,
-        (r) => r.deltaGt4,
+        (r) => readPath(r, 'irVsOld.deltaGt4'),
+        (r) => readPath(r, 'irVsOld.delta>4'),
+        (r) => readPath(r, 'irVsOld.diffGt4Pixels'),
+        (r) => readPath(r, 'irVsOld.pixelsGt4'),
+        (r) => readPath(r, 'irVsOld.excessDiffPixels'),
+        (r) => readPath(r, 'internal.irVsOld.deltaGt4'),
+        (r) => readPath(r, 'pixels.irVsOld.deltaGt4'),
+        (r) => readPath(r, 'deltaGt4'),
       ],
     },
     {
@@ -583,10 +640,10 @@ function buildGateDefinitions(t) {
       thresholdLabel: `<= ${t.irVsOld.maxDelta}`,
       statNames: ['max'],
       candidates: [
-        (r) => r.irVsOld?.maxDelta,
-        (r) => r.irVsOld?.maxChannelDelta,
-        (r) => r.internal?.irVsOld?.maxDelta,
-        (r) => r.pixels?.irVsOld?.maxDelta,
+        (r) => readPath(r, 'irVsOld.maxDelta'),
+        (r) => readPath(r, 'irVsOld.maxChannelDelta'),
+        (r) => readPath(r, 'internal.irVsOld.maxDelta'),
+        (r) => readPath(r, 'pixels.irVsOld.maxDelta'),
       ],
     },
     {
@@ -672,30 +729,34 @@ function buildGateDefinitions(t) {
 
 function explicitNaRequested(report, def, options) {
   if (def.kind !== 'ink-metric') return { allowed: false };
-  const capabilities = isPlainObject(report.capabilities) ? report.capabilities : {};
-  const textRenderingFalse = capabilities.textRendering === false;
+  const capabilities = isPlainObject(ownProp(report, 'capabilities')) ? ownProp(report, 'capabilities') : {};
+  const textRenderingFalse = ownProp(capabilities, 'textRendering') === false;
   if (!textRenderingFalse) return { allowed: false };
 
   const inkKey = def.inkKey;
-  const explicitTextMode = report.textMode === 'disabled'
-    || report.textMode?.[inkKey] === 'disabled'
-    || options.textMode === 'disabled';
-  const sceneIsVectorOnly = report.sceneKind === 'vector-only'
-    || report.sceneType === 'vector-only'
-    || report.pureVector === true
-    || report.hasText === false
-    || report.vectorOnly === true
-    || capabilities.sceneHasText === false;
+  const reportTextMode = ownProp(report, 'textMode');
+  const explicitTextMode = reportTextMode === 'disabled'
+    || ownProp(reportTextMode, inkKey) === 'disabled'
+    || ownProp(options, 'textMode') === 'disabled';
+  const sceneIsVectorOnly = ownProp(report, 'sceneKind') === 'vector-only'
+    || ownProp(report, 'sceneType') === 'vector-only'
+    || ownProp(report, 'pureVector') === true
+    || ownProp(report, 'hasText') === false
+    || ownProp(report, 'vectorOnly') === true
+    || ownProp(capabilities, 'sceneHasText') === false;
 
-  const fieldExplicitNa = report[inkKey] === 'notApplicable'
-    || report[inkKey] === 'N/A'
-    || report.vsChrome?.[inkKey] === 'notApplicable'
-    || report.vsChrome?.[inkKey] === 'N/A'
-    || report[inkKey + 'Applicable'] === false
-    || report.vsChrome?.[inkKey + 'Applicable'] === false
-    || report.notApplicable?.[inkKey] === true
-    || (Array.isArray(report.notApplicable) && report.notApplicable.includes(inkKey))
-    || options.notApplicable?.[inkKey] === true;
+  const reportVsChrome = ownProp(report, 'vsChrome');
+  const reportNotApplicable = ownProp(report, 'notApplicable');
+  const optNotApplicable = ownProp(options, 'notApplicable');
+  const fieldExplicitNa = ownProp(report, inkKey) === 'notApplicable'
+    || ownProp(report, inkKey) === 'N/A'
+    || ownProp(reportVsChrome, inkKey) === 'notApplicable'
+    || ownProp(reportVsChrome, inkKey) === 'N/A'
+    || ownProp(report, inkKey + 'Applicable') === false
+    || ownProp(reportVsChrome, inkKey + 'Applicable') === false
+    || ownProp(reportNotApplicable, inkKey) === true
+    || (Array.isArray(reportNotApplicable) && reportNotApplicable.includes(inkKey))
+    || ownProp(optNotApplicable, inkKey) === true;
 
   const basisOk = explicitTextMode || sceneIsVectorOnly || fieldExplicitNa;
   if (basisOk) {
@@ -711,20 +772,143 @@ function explicitNaRequested(report, def, options) {
   return { allowed: false };
 }
 
+function toTriBool(value) {
+  if (value === true) return true;
+  if (value === false) return false;
+  return null;
+}
 
+function buildWindowEvidence(windowInfo) {
+  return {
+    source: windowInfo.source,
+    windowValid: windowInfo.windowValid,
+    exclusiveWindow: windowInfo.exclusiveWindow,
+    verifiedWindowValid: windowInfo.verifiedWindowValid,
+    verifiedExclusiveWindow: windowInfo.verifiedExclusiveWindow,
+    selfDeclaredWindowValid: windowInfo.selfDeclaredWindowValid,
+    selfDeclaredExclusiveWindow: windowInfo.selfDeclaredExclusiveWindow,
+    failedChecks: windowInfo.failedChecks.slice(),
+    conflict: windowInfo.conflict === true,
+    message: windowInfo.detailMessage,
+  };
+}
 
+/**
+ * 解析计时门窗口上下文：
+ * - 有 outerMeta（report.outerMeta 或 options.outerMeta）时，必须用 evaluateCleanWindow 现场复核原始证据，
+ *   再与自报 windowValid / exclusiveWindow 取 AND（绝不轻信自报 true，也绝不把自报 false 洗成 true）。
+ * - options.windowPolicy 仅经 evaluateCleanWindow 内部只准收紧的 resolvePolicy 生效，默认即官方策略。
+ * - options.requireExclusiveWindow === false 从不放宽计时门的独占窗硬条件。
+ */
 function resolveWindowContext(report, options) {
-  const rawMeta = options.outerMeta;
-  if (isPlainObject(rawMeta) || isPlainObject(report.outerMeta)) {
-    const meta = isPlainObject(rawMeta) ? rawMeta : report.outerMeta;
-    if (report.windowValid === undefined && typeof meta.windowValid === 'boolean') {
-      return { windowValid: meta.windowValid, exclusiveWindow: report.exclusiveWindow === true || meta.exclusiveWindow === true };
+  const reportMeta = ownProp(report, 'outerMeta');
+  const optMeta = ownProp(options, 'outerMeta');
+  const reportWin = ownProp(report, 'windowValid');
+  const reportExcl = ownProp(report, 'exclusiveWindow');
+  const hasReportMeta = reportMeta !== undefined;
+  const hasOptMeta = optMeta !== undefined;
+
+  if (!hasReportMeta && !hasOptMeta) {
+    const windowValid = reportWin === true;
+    const exclusiveWindow = reportExcl === true;
+    const badParts = [];
+    if (!windowValid) badParts.push('windowValid !== true');
+    if (!exclusiveWindow) badParts.push('未声明 exclusiveWindow=true');
+    const detailMessage = badParts.length > 0
+      ? `${badParts.join('；')}（证据来源：self-declared 纯自报，未提供 outerMeta 原始证据）`
+      : 'windowValid=true 且 exclusiveWindow=true（证据来源：self-declared 纯自报，未提供 outerMeta 原始证据）';
+    const winInfo = {
+      windowValid,
+      exclusiveWindow,
+      source: 'self-declared',
+      verifiedWindowValid: null,
+      verifiedExclusiveWindow: null,
+      selfDeclaredWindowValid: toTriBool(reportWin),
+      selfDeclaredExclusiveWindow: toTriBool(reportExcl),
+      failedChecks: [],
+      conflict: false,
+      detailMessage,
+    };
+    winInfo.evidence = buildWindowEvidence(winInfo);
+    return winInfo;
+  }
+
+  const metaInputs = [];
+  if (hasOptMeta) metaInputs.push({ origin: 'options.outerMeta', meta: optMeta });
+  if (hasReportMeta && !(hasOptMeta && optMeta === reportMeta)) {
+    metaInputs.push({ origin: 'report.outerMeta', meta: reportMeta });
+  }
+
+  const reportBaseline = ownProp(report, 'baselineProbes');
+  const baselinePart = reportBaseline !== undefined ? { baselineProbes: reportBaseline } : {};
+  const winPolicy = ownProp(options, 'windowPolicy');
+  const verifiedList = metaInputs.map(({ origin, meta }) => {
+    const plain = isPlainObject(meta);
+    const res = evaluateCleanWindow(
+      { outerMeta: plain ? meta : {}, ...baselinePart },
+      { policy: winPolicy },
+    );
+    return { origin, meta: plain ? meta : {}, plainObject: plain, res };
+  });
+
+  const verifiedWindowValid = verifiedList.every((v) => v.res.windowValid === true);
+  const verifiedExclusiveWindow = verifiedList.every((v) => v.res.exclusiveWindow === true);
+  const failedChecks = [];
+  for (const v of verifiedList) {
+    for (const key of v.res.failedChecks) {
+      if (!failedChecks.includes(key)) failedChecks.push(key);
     }
   }
-  return {
-    windowValid: report.windowValid === true,
-    exclusiveWindow: report.exclusiveWindow === true,
+
+  const metaSelfWinFalse = verifiedList.some((v) => v.plainObject && ownProp(v.meta, 'windowValid') === false);
+  const metaSelfWinTrue = verifiedList.some((v) => v.plainObject && ownProp(v.meta, 'windowValid') === true);
+  const metaSelfExclFalse = verifiedList.some((v) => v.plainObject && ownProp(v.meta, 'exclusiveWindow') === false);
+
+  const windowValid = verifiedWindowValid && reportWin !== false && !metaSelfWinFalse;
+  const exclusiveWindow = verifiedExclusiveWindow && reportExcl !== false && !metaSelfExclFalse;
+
+  const conflictReport = reportWin === true && !verifiedWindowValid;
+  const conflictMeta = metaSelfWinTrue && !verifiedWindowValid;
+  const conflict = conflictReport || conflictMeta || (reportWin === true && !windowValid);
+
+  const parts = [];
+  if (conflictReport) {
+    parts.push(`report.windowValid=true 与 outerMeta 实测失败项冲突（failedChecks=${failedChecks.join(', ') || 'unknown'}）`);
+  } else if (!verifiedWindowValid) {
+    const nonObjOrigins = verifiedList.filter((v) => !v.plainObject).map((v) => v.origin);
+    const nonObjNote = nonObjOrigins.length > 0 ? `（非对象 outerMeta：${nonObjOrigins.join(', ')}）` : '';
+    parts.push(`outerMeta 实测复核 windowValid=false${nonObjNote}（failedChecks=${failedChecks.join(', ') || 'unknown'}）`);
+  }
+  if (conflictMeta && !conflictReport) {
+    parts.push('meta.windowValid=true 与 outerMeta 实测失败项冲突');
+  }
+  if (reportWin === false && verifiedWindowValid) {
+    parts.push('report.windowValid=false 自报更保守（与实测取 AND 判 false）');
+  } else if (metaSelfWinFalse && verifiedWindowValid) {
+    parts.push('outerMeta.windowValid=false 自报更保守（与实测取 AND 判 false）');
+  }
+  if (!exclusiveWindow && verifiedWindowValid) {
+    parts.push(`独占锁证据未同时满足：report.exclusiveWindow=${String(reportExcl)}，outerMeta 实测 exclusiveWindow=${verifiedExclusiveWindow}`);
+  }
+  if (parts.length === 0) {
+    parts.push('outerMeta 实测复核与自报窗口证据一致（windowValid=true，exclusiveWindow=true）');
+  }
+  const detailMessage = parts.join('；');
+
+  const winInfo = {
+    windowValid,
+    exclusiveWindow,
+    source: 'outerMeta-verified',
+    verifiedWindowValid,
+    verifiedExclusiveWindow,
+    selfDeclaredWindowValid: toTriBool(reportWin),
+    selfDeclaredExclusiveWindow: toTriBool(reportExcl),
+    failedChecks,
+    conflict,
+    detailMessage,
   };
+  winInfo.evidence = buildWindowEvidence(winInfo);
+  return winInfo;
 }
 
 function evaluateSingleGate(def, report, t, options, windowInfo) {
@@ -751,14 +935,14 @@ function evaluateSingleGate(def, report, t, options, windowInfo) {
 
   const isTimingGate = def.kind === 'timing-upper';
   if (isTimingGate) {
-    const wOk = windowInfo.windowValid === true
-      && (windowInfo.exclusiveWindow === true || options.requireExclusiveWindow === false);
+    const wOk = windowInfo.windowValid === true && windowInfo.exclusiveWindow === true;
     if (!wOk) {
       return {
         ...base,
         status: 'not-measured',
         reason: 'unverified-window',
-        message: `性能计时门未在有效独占窗内验证：${!windowInfo.windowValid ? 'windowValid !== true' : ''}${!windowInfo.windowValid && !windowInfo.exclusiveWindow ? '；' : ''}${!windowInfo.exclusiveWindow ? '未声明 exclusiveWindow=true' : ''}`,
+        message: `性能计时门未在有效独占窗内验证：${windowInfo.detailMessage}`,
+        windowEvidence: windowInfo.evidence,
       };
     }
   }
@@ -799,7 +983,16 @@ function evaluateSingleGate(def, report, t, options, windowInfo) {
     };
   }
 
-  const valuesToCheck = extracted.values;
+  const valuesToCheck = Array.isArray(extracted.values) ? extracted.values : [];
+  if (valuesToCheck.length === 0) {
+    return {
+      ...base,
+      status: 'fail',
+      measured: null,
+      reason: 'missing',
+      message: `missing：${label} 提取数值集为空（空样本/空值集拒绝放行）`,
+    };
+  }
   for (const v of valuesToCheck) {
     if (!isFiniteNumber(v)) {
       return {
@@ -901,15 +1094,31 @@ function resolveStrictThresholds(userThresholds) {
 
   const ut = userThresholds;
   const coldFrame = firstFiniteIn(ut, ['coldMountFrameMs', 'frameMs']);
-  const slotJs = firstFiniteIn(ut, ['slotJsMs']) ?? firstFiniteIn(ut.hudL1, ['slotJsMs']);
+  const utHud = ownProp(ut, 'hudL1');
+  const slotJs = firstFiniteIn(ut, ['slotJsMs']) ?? firstFiniteIn(utHud, ['slotJsMs']);
   const box = firstFiniteIn(ut, ['box', 'maxBoxDelta', 'maxBoxDeltaPx']);
 
-  const hudSrc = isPlainObject(ut.hudL1) ? ut.hudL1 : {};
-  const vsSrc = { ...(isPlainObject(ut.vsChrome) ? ut.vsChrome : {}) };
-  if (isPlainObject(ut.pixels?.vsChrome)) Object.assign(vsSrc, ut.pixels.vsChrome);
-  const irSrc = isPlainObject(ut.irVsOld) ? ut.irVsOld : {};
-  const glSrc = isPlainObject(ut.glDraw) ? ut.glDraw : (isPlainObject(ut.glDrawLimits) ? ut.glDrawLimits : {});
-  const scSrc = isPlainObject(ut.scrollDrawMsMean) ? ut.scrollDrawMsMean : (isPlainObject(ut.scrollDrawMs) ? ut.scrollDrawMs : {});
+  const copyOwnSafe = (target, src) => {
+    if (!isPlainObject(src)) return target;
+    for (const k of Object.keys(src)) {
+      if (k === '__proto__' || k === 'constructor' || k === 'prototype') continue;
+      target[k] = src[k];
+    }
+    return target;
+  };
+
+  const hudSrc = isPlainObject(utHud) ? utHud : {};
+  const utPixels = ownProp(ut, 'pixels');
+  const vsSrc = copyOwnSafe({}, ownProp(ut, 'vsChrome'));
+  copyOwnSafe(vsSrc, isPlainObject(utPixels) ? ownProp(utPixels, 'vsChrome') : undefined);
+  const utIr = ownProp(ut, 'irVsOld');
+  const irSrc = isPlainObject(utIr) ? utIr : {};
+  const utGl = ownProp(ut, 'glDraw');
+  const utGlLimits = ownProp(ut, 'glDrawLimits');
+  const glSrc = isPlainObject(utGl) ? utGl : (isPlainObject(utGlLimits) ? utGlLimits : {});
+  const utScMean = ownProp(ut, 'scrollDrawMsMean');
+  const utSc = ownProp(ut, 'scrollDrawMs');
+  const scSrc = isPlainObject(utScMean) ? utScMean : (isPlainObject(utSc) ? utSc : {});
 
   const frameMsVal = tryStrict('coldMountFrameMs/frameMs', coldFrame, 20, 'upper');
   const slotJsVal = tryStrict('hudL1.slotJsMs', slotJs, 0.05, 'upper');
@@ -917,10 +1126,10 @@ function resolveStrictThresholds(userThresholds) {
   const kernelStepVal = tryStrict('hudL1.kernelStep', firstFiniteIn(hudSrc, ['kernelStep', 'kernelSteps']), 0, 'upper');
   const measureTextVal = tryStrict('hudL1.measureText', firstFiniteIn(hudSrc, ['measureText', 'measureTextCalls']), 0, 'upper');
 
-  const paintVal = tryStrict('vsChrome.paint/paintMax', firstFiniteIn(vsSrc, ['paint', 'paintMax']) ?? ut.paintMax, 0.005, 'upper');
-  const blobVal = tryStrict('vsChrome.blob/blobMax', firstFiniteIn(vsSrc, ['blob', 'blobMax']) ?? ut.blobMax, 16, 'upper');
-  const inkMassVal = tryStrict('vsChrome.inkMass/inkMassMax', firstFiniteIn(vsSrc, ['inkMass', 'inkMassMax']) ?? ut.inkMassMax, 0.15, 'upper');
-  const inkVal = tryStrict('vsChrome.ink/inkMax', firstFiniteIn(vsSrc, ['ink', 'inkMax']) ?? ut.inkMax, 0.5, 'upper');
+  const paintVal = tryStrict('vsChrome.paint/paintMax', firstFiniteIn(vsSrc, ['paint', 'paintMax']) ?? ownProp(ut, 'paintMax'), 0.005, 'upper');
+  const blobVal = tryStrict('vsChrome.blob/blobMax', firstFiniteIn(vsSrc, ['blob', 'blobMax']) ?? ownProp(ut, 'blobMax'), 16, 'upper');
+  const inkMassVal = tryStrict('vsChrome.inkMass/inkMassMax', firstFiniteIn(vsSrc, ['inkMass', 'inkMassMax']) ?? ownProp(ut, 'inkMassMax'), 0.15, 'upper');
+  const inkVal = tryStrict('vsChrome.ink/inkMax', firstFiniteIn(vsSrc, ['ink', 'inkMax']) ?? ownProp(ut, 'inkMax'), 0.5, 'upper');
 
   const deltaGt4Val = tryStrict('irVsOld.deltaGt4', firstFiniteIn(irSrc, ['deltaGt4', 'delta>4']), 0, 'upper');
   const maxDeltaVal = tryStrict('irVsOld.maxDelta', firstFiniteIn(irSrc, ['maxDelta']), 2, 'upper');
@@ -991,33 +1200,39 @@ function firstDefinedNumber(list) {
     if (typeof v === 'number' && Number.isFinite(v)) return v;
     if (isStatsLike(v)) {
       for (const k of ['median', 'p50', 'mean', 'max']) {
-        if (typeof v[k] === 'number' && Number.isFinite(v[k])) return v[k];
+        if (hasOwn(v, k) && typeof v[k] === 'number' && Number.isFinite(v[k])) return v[k];
       }
     }
   }
   return null;
 }
 
-function renderSummaryMarkdown(report, gates, summary) {
+export function renderSummaryMarkdown(report, gates, summary) {
+  const r = isPlainObject(report) ? report : {};
+  const resolvedGates = Array.isArray(gates) ? gates : (Array.isArray(r.gates) ? r.gates : []);
+  const resolvedSummary = isPlainObject(summary)
+    ? summary
+    : (isPlainObject(r.summary) ? r.summary : r);
   const lines = [];
-  const milestone = report.milestone || 'M1';
-  lines.push(`## ${milestone} 运行指标与硬门裁决汇总`);
+  const milestone = ownProp(r, 'milestone') || 'M1';
+  lines.push(`## ${toSafeString(milestone)} 运行指标与硬门裁决汇总`);
   lines.push('');
-  lines.push(`- 总体结论：**${summary.overallPass ? 'PASS（通过）' : 'FAIL / 未达标'}**`);
-  if (summary.partial) {
-    lines.push(`- 评估范围：**子集评估（partial=true，scope='subset'）**，overallPass 恒为 false；所选子集门结论 gateSubsetPass=${summary.gateSubsetPass}`);
+  lines.push(`- 总体结论：**${resolvedSummary.overallPass ? 'PASS（通过）' : 'FAIL / 未达标'}**`);
+  if (resolvedSummary.partial) {
+    lines.push(`- 评估范围：**子集评估（partial=true，scope='subset'）**，overallPass 恒为 false；所选子集门结论 gateSubsetPass=${toSafeString(resolvedSummary.gateSubsetPass)}`);
   }
-  lines.push(`- 门统计：共 ${gates.length} 项，pass=${summary.passedCount}，fail=${summary.failedCount}，not-measured=${summary.notMeasuredCount}，notApplicable=${summary.notApplicableCount}（其中 missing=${summary.missingCount}）`);
-  lines.push(`- 窗口状态：windowValid=${JSON.stringify(summary.windowValid)}，exclusiveWindow=${JSON.stringify(summary.exclusiveWindow)}`);
+  lines.push(`- 门统计：共 ${resolvedGates.length} 项，pass=${toSafeString(resolvedSummary.passedCount)}，fail=${toSafeString(resolvedSummary.failedCount)}，not-measured=${toSafeString(resolvedSummary.notMeasuredCount)}，notApplicable=${toSafeString(resolvedSummary.notApplicableCount)}（其中 missing=${toSafeString(resolvedSummary.missingCount)}）`);
+  lines.push(`- 窗口状态：windowValid=${toSafeString(resolvedSummary.windowValid)}，exclusiveWindow=${toSafeString(resolvedSummary.exclusiveWindow)}，windowEvidenceSource=${toSafeString(resolvedSummary.windowEvidenceSource)}`);
   lines.push('');
   lines.push('| 序号 | 门 ID | 检查项 | 阈值 | 实测值 | 状态 | 原因说明 |');
   lines.push('| --- | --- | --- | --- | --- | --- | --- |');
-  gates.forEach((g, idx) => {
-    const measuredText = g.measured === null || g.measured === undefined
+  resolvedGates.forEach((g, idx) => {
+    const gate = isPlainObject(g) ? g : {};
+    const measuredText = (gate.measured === null || gate.measured === undefined
       ? '—'
-      : formatValue(g.measured).replace(/\|/g, '\\|');
-    const msg = String(g.message || g.reason || '').replace(/\|/g, '\\|');
-    lines.push(`| ${idx + 1} | \`${g.gateId}\` | ${g.label || g.gateId} | ${g.threshold} | ${measuredText} | ${g.status} | ${msg} |`);
+      : formatValue(gate.measured)).replace(/\|/g, '\\|');
+    const msg = toSafeString(gate.message || gate.reason || '').replace(/\|/g, '\\|');
+    lines.push(`| ${idx + 1} | \`${toSafeString(gate.gateId)}\` | ${toSafeString(gate.label || gate.gateId)} | ${toSafeString(gate.threshold)} | ${measuredText} | ${toSafeString(gate.status)} | ${msg} |`);
   });
   lines.push('');
   return lines.join('\n');
@@ -1027,18 +1242,24 @@ function renderSummaryMarkdown(report, gates, summary) {
  * 评估 M1 硬门。
  *
  * @param {object} report 测量 JSON（纯数据）
- * @param {{ thresholds?: object, only?: string[], include?: string[], exclude?: string[], notApplicable?: object, textMode?: string, requireExclusiveWindow?: boolean }} [options]
+ * @param {{ thresholds?: object, only?: string[], include?: string[], exclude?: string[], notApplicable?: object, textMode?: string, requireExclusiveWindow?: boolean, outerMeta?: object, windowPolicy?: object }} [options]
  */
 export function evaluateM1Gates(report, options = {}) {
   const r = isPlainObject(report) ? report : {};
   const opts = isPlainObject(options) ? options : {};
-  const { thresholds: t, warnings } = resolveStrictThresholds(opts.thresholds);
+  const { thresholds: t, warnings } = resolveStrictThresholds(ownProp(opts, 'thresholds'));
+  if (ownProp(opts, 'requireExclusiveWindow') === false) {
+    warnings.push('options.requireExclusiveWindow=false 已忽略：性能计时硬门始终要求 windowValid=true 且 exclusiveWindow=true，存在 outerMeta 时亦不绕过实测独占锁证据');
+  }
 
   const definitions = buildGateDefinitions(t);
-  const hasFilterOption = opts.only !== undefined || opts.include !== undefined || opts.exclude !== undefined;
-  const only = Array.isArray(opts.only) && opts.only.length > 0 ? new Set(opts.only) : null;
-  const include = Array.isArray(opts.include) && opts.include.length > 0 ? new Set(opts.include) : null;
-  const exclude = Array.isArray(opts.exclude) && opts.exclude.length > 0 ? new Set(opts.exclude) : null;
+  const onlyRaw = ownProp(opts, 'only');
+  const includeRaw = ownProp(opts, 'include');
+  const excludeRaw = ownProp(opts, 'exclude');
+  const hasFilterOption = onlyRaw !== undefined || includeRaw !== undefined || excludeRaw !== undefined;
+  const only = Array.isArray(onlyRaw) && onlyRaw.length > 0 ? new Set(onlyRaw) : null;
+  const include = Array.isArray(includeRaw) && includeRaw.length > 0 ? new Set(includeRaw) : null;
+  const exclude = Array.isArray(excludeRaw) && excludeRaw.length > 0 ? new Set(excludeRaw) : null;
 
   const canonicalIds = new Set(definitions.map((d) => d.gateId));
   const matchGateFilter = (gateId, token) => {
@@ -1119,18 +1340,20 @@ export function evaluateM1Gates(report, options = {}) {
     notMeasuredCount,
     applicableCount,
     totalCount: gates.length,
-    windowValid: r.windowValid === true,
-    exclusiveWindow: r.exclusiveWindow === true,
+    windowValid: windowInfo.windowValid,
+    exclusiveWindow: windowInfo.exclusiveWindow,
+    windowEvidenceSource: windowInfo.source,
+    windowEvidence: windowInfo.evidence,
     summaryMarkdown: '',
   };
   summary.summaryMarkdown = renderSummaryMarkdown(r, gates, summary);
 
   const disclosure = {
-    rowT: firstDefinedNumber([r.rowT, r.coldMount?.rowT, r.coldMount?.rowTMs, r.metrics?.rowT]),
-    wallToSettled: firstDefinedNumber([r.wallToSettled, r.coldMount?.wallToSettled, r.metrics?.wallToSettled]),
-    syncMs: firstDefinedNumber([r.syncMs, r.coldMount?.syncMs, r.metrics?.syncMs]),
-    gpuMs: firstDefinedNumber([r.gpuMs, r.scroll?.gpuMs, r.metrics?.gpuMs]),
-    frameIntervalP95: firstDefinedNumber([r.frameIntervalP95, r.scroll?.frameIntervalP95, r.metrics?.frameIntervalP95]),
+    rowT: firstDefinedNumber([ownProp(r, 'rowT'), readPath(r, 'coldMount.rowT'), readPath(r, 'coldMount.rowTMs'), readPath(r, 'metrics.rowT')]),
+    wallToSettled: firstDefinedNumber([ownProp(r, 'wallToSettled'), readPath(r, 'coldMount.wallToSettled'), readPath(r, 'metrics.wallToSettled')]),
+    syncMs: firstDefinedNumber([ownProp(r, 'syncMs'), readPath(r, 'coldMount.syncMs'), readPath(r, 'metrics.syncMs')]),
+    gpuMs: firstDefinedNumber([ownProp(r, 'gpuMs'), readPath(r, 'scroll.gpuMs'), readPath(r, 'metrics.gpuMs')]),
+    frameIntervalP95: firstDefinedNumber([ownProp(r, 'frameIntervalP95'), readPath(r, 'scroll.frameIntervalP95'), readPath(r, 'metrics.frameIntervalP95')]),
   };
 
   return {
