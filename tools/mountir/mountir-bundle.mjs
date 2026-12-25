@@ -17,6 +17,7 @@ import {
   assertBootPrewarmBoundary,
   assertBootPrewarmResultsCoverage,
 } from './boot-prewarm-manifest.mjs';
+import { buildM1ScrollSection, evaluateM1GlArm, summarizeM1GlArmError } from './m1-gl-scroll-arms.mjs';
 
 export const MOUNTIR_MEASUREMENT_BUNDLE_SCHEMA_VERSION = 'audit-m1-measurement-bundle/1';
 export const MOUNTIR_MEASUREMENT_BUNDLE_KIND = 'audit-m1-measurement-bundle';
@@ -258,6 +259,24 @@ export function buildMountirMeasurementBundle(results, options = {}) {
   // boot prewarm record per DPR; legacy results (no timingStart) still build with measured=false.
   assertBootPrewarmResultsCoverage(results);
   const { kernelMode, perDpr } = readDprEvidence(results);
+  // M336: glDraw (battleNoBackdrop via gl-counter-init uiPass wrapper + m1-evidence-adapter) and
+  // scroll (measured no-backdrop deck scroll + honest not-measured backdrop split) arms. Legacy
+  // results without the arm record / scroll stats stay explicit null sections.
+  const glArmRaw = (() => {
+    try { return Object.prototype.hasOwnProperty.call(results, 'm1GlArm') ? results.m1GlArm : undefined; } catch { return undefined; }
+  })();
+  // M336-R2 P2-2: the runner records collection failure on results.m1GlArmError (stack string)
+  // instead of results.m1GlArm. Surface it honestly instead of the legacy "not wired" wording.
+  const glArmErrorRaw = (() => {
+    try { return Object.prototype.hasOwnProperty.call(results, 'm1GlArmError') ? results.m1GlArmError : undefined; } catch { return undefined; }
+  })();
+  const glArmErrorSummary = glArmErrorRaw === undefined ? null : summarizeM1GlArmError(glArmErrorRaw);
+  const glArmErrorPresent = glArmErrorRaw !== undefined;
+  const glDrawSection = evaluateM1GlArm(glArmRaw).section;
+  const scrollRaw = (() => { try { return results.scroll; } catch { return undefined; } })();
+  const scrollSection = buildM1ScrollSection(scrollRaw);
+  const glDrawMeasured = glDrawSection !== null;
+  const scrollMeasured = scrollSection !== null;
 
   const allFrameSamples = [...perDpr['1'].cold.samples, ...perDpr['2'].cold.samples];
   const rawPeakMax = Math.max(...allFrameSamples);
@@ -532,12 +551,60 @@ export function buildMountirMeasurementBundle(results, options = {}) {
     '[估算/推断] tierCounts 映射：slotPatch←runtime Metrics.tierCounts.l1、componentLocal←l2、domFallback←l3（mountIR 原型无 DOM 适配器，l3 为 circuit fallback）、pinnedL3←pinnedComponents；数值为 DPR1+DPR2 600-burst delta 之和，逐 DPR 原始值见 disclosure.tierCountsSemantics.rawPerDpr',
     '[估算/推断] engine-level boot prewarm（wasm compile/instantiate、FontShaper/font open、WebGL2 context+shader compile/link、module load、engine init）单列为 bootPrewarmMs，不计入 20ms 冷挂载门；冷挂载门仍以 syncMs 与保守 coldMount.frameMs.max=max(raw rAF 样本, peak, syncMs) 为准',
   ];
+  const unmeasuredSectionNames = ['box', 'vsChrome', 'irVsOld'];
+  const unmeasuredSuffixParts = ['无 Chrome DOM getBoundingClientRect 盒对拍', '无官方 Chrome golden', '无旧管线臂'];
+  if (!glDrawMeasured) {
+    unmeasuredSectionNames.push('glDraw');
+    unmeasuredSuffixParts.push(glArmErrorPresent
+      ? `gl arm 采集失败（gl arm collection failed: ${glArmErrorSummary || 'unknown error'}）`
+      : '无 M1 GL 包装器四档 draw 场景');
+  }
+  if (!scrollMeasured) {
+    unmeasuredSectionNames.push('scroll');
+    unmeasuredSuffixParts.push('无 backdrop + gpuMs 场景');
+  }
   const unverified = [
     '[未证实待验] M1 正式窗（windowValid=true / exclusiveWindow=true）未取得：本轮为非独占参考窗，未持 .team/chrome.lock，未走 M1 干净窗协议；本 bundle 不构成正式门报告',
     `[未证实待验] coldMount.frameMs.max 采用保守口径 max(raw rAF frameMs 样本, syncMs)：本轮 raw render-only 峰 ${rawRenderOnlyMax}ms，syncMs ${syncMsMax}ms；rAF frameMs 只覆盖首帧提交/渲染、不含同步 mountIR 求解，M1 冷挂载 ≤20ms 门须以 syncMs 口径为准`,
-    '[未证实待验] box / vsChrome / irVsOld / glDraw / scroll 未测量，字段诚实为 null：无 Chrome DOM getBoundingClientRect 盒对拍、无官方 Chrome golden、无旧管线臂、无 M1 GL 包装器四档 draw 场景、无 backdrop + gpuMs 场景',
+    `[未证实待验] ${unmeasuredSectionNames.join(' / ')} 未测量，字段诚实为 null：${unmeasuredSuffixParts.join('、')}`,
     '[未证实待验] M1 靶子组件公开交互用例与 M2 真游戏接入未覆盖',
   ];
+  if (glDrawMeasured) {
+    const glM = glDrawSection.measured && glDrawSection.measured.battleNoBackdrop ? glDrawSection.measured.battleNoBackdrop : null;
+    const fmtGl = (v) => (typeof v === 'number' && Number.isFinite(v) ? String(v) : 'n/a');
+    // M336-R2 P2-1: the arm record exists but battleNoBackdrop fail-closed to null (missing
+    // DPR / invalid snapshot / adapter rejection). Such an arm must not be described as
+    // measured; keep it in unverified with the honest fail-closed reason instead.
+    const glMHasValue = glM !== null && typeof glM.value === 'number' && Number.isFinite(glM.value);
+    if (glMHasValue) {
+      measured.push(
+        `[报告实测·非独占参考窗] M336 GL draw 归属计数（gl-counter-init uiPass instance wrapper + m1-evidence-adapter；${glM.mountirScene}）：battleNoBackdrop=${fmtGl(glM.value)}（DPR1=${fmtGl(glM.perDprValues['1'])}, DPR2=${fmtGl(glM.perDprValues['2'])}; threshold=${glM.threshold}; basis=${glM.valueBasis}）；battleTwoBackdrops/scrollPrebakedBackdrop/scrollLiveBackdrop 未测量（原型渲染器无 backdrop 通路，诚实 null/not-measured）`,
+      );
+      estimatedOrInference.push('[估算/推断] M336 glDraw.battleNoBackdrop 取自 mountIR 原型页 battleHud×1+handCard×5 单 UI pass 场景的 max(mean, median) glDrawCallsUi（DPR1/DPR2 保守 max；adapter 强制 windowValid=false / chromeLockHeld=false / realGameRun=false，非真游戏正式门结论）；overhead 采样为 OFF/ON 页面逐帧 renderer drawMs（单页非隔离基准，含 rAF/合成噪声，仅作非正式参考，不单独归因包装器成本）');
+    } else {
+      unverified.push(
+        `[未证实待验] M336 gl arm 已采集但 battleNoBackdrop fail-closed 为 null（DPR 缺失/快照无效/被 adapter 拒绝；DPR1=${fmtGl(glM && glM.perDprValues ? glM.perDprValues['1'] : null)}, DPR2=${fmtGl(glM && glM.perDprValues ? glM.perDprValues['2'] : null)}；数值为 n/a，不写成已测出）`,
+      );
+    }
+    if (glDrawSection.scrollNoBackdrop && typeof glDrawSection.scrollNoBackdrop.value === 'number') {
+      const sn = glDrawSection.scrollNoBackdrop;
+      const sn1 = sn.perDpr && sn.perDpr['1'] ? sn.perDpr['1'].value : null;
+      const sn2 = sn.perDpr && sn.perDpr['2'] ? sn.perDpr['2'].value : null;
+      measured.push(
+        `[报告实测·非独占参考窗] M336 卡组滚动（无 backdrop，非门披露）：glDrawCallsUi value=${fmtGl(sn.value)}（DPR1=${fmtGl(sn1)}, DPR2=${fmtGl(sn2)}；${sn.valueBasis}）；formalGate=false`,
+      );
+    }
+    unverified.push('[未证实待验] M336 glDraw 四档硬门（≤40/≤120/≤45/≤100）未在真游戏正式窗测量：mountir 原型页 realGameRun=false、windowValid=false，仅 battleNoBackdrop（battleHud 场景）可测；battleTwoBackdrops/scrollPrebakedBackdrop/scrollLiveBackdrop 因原型渲染器无 backdrop 通路为 not-measured（诚实 null）');
+  }
+  if (scrollMeasured) {
+    const mn = scrollSection.measuredNoBackdrop;
+    const fmtSc = (v) => (typeof v === 'number' && Number.isFinite(v) ? String(v) : 'n/a');
+    measured.push(
+      `[报告实测·非独占参考窗] M336 卡组滚动（无 backdrop，backdropMode=none）：drawMsMean=${fmtSc(mn.drawMsMean)}ms（DPR1=${fmtSc(mn.perDpr['1'] && mn.perDpr['1'].drawMsMean)}, DPR2=${fmtSc(mn.perDpr['2'] && mn.perDpr['2'].drawMsMean)}）, gpuMs=${fmtSc(scrollSection.gpuMs)}, frameIntervalP95=${fmtSc(scrollSection.frameIntervalP95)}ms；liveBackdrop/prebakedBackdrop drawMsMean 未测量（原型无 backdrop，诚实 null/not-measured）`,
+    );
+    estimatedOrInference.push('[估算/推断] M336 scroll.gpuMs / frameIntervalP95 / measuredNoBackdrop.drawMsMean 取自无 backdrop（backdropMode=none）卡组滚动场景的 DPR1/DPR2 保守 max；live/prebaked backdrop 分档 drawMsMean 不可测为 null，不代表 0');
+    unverified.push('[未证实待验] M336 scroll live/prebaked backdrop 分档 drawMsMean 未测量（mountir 原型滚动无 backdrop 渲染）；measuredNoBackdrop 仅为无 backdrop 卡组滚动的非正式参考值');
+  }
   if (kernelMode === 'own-rust' && textProviderKind && !/font-shaper/.test(String(textProviderKind))) {
     unverified.push('[未证实待验] FontShaper 未运行：页面 textProviderKind 非 font-shaper-rs（缺少系统字体或 shaper 字节时回退 synthetic advances）');
   }
@@ -569,7 +636,13 @@ export function buildMountirMeasurementBundle(results, options = {}) {
     },
     dprReadback,
     golden: null,
-    glCounting: null,
+    glCounting: glDrawSection
+      ? {
+        source: glDrawSection.counting.source,
+        threeExcluded: glDrawSection.counting.threeExcluded === true,
+        method: glDrawSection.counting.method,
+      }
+      : null,
     kernelMode,
     kernelLoaded,
     textProviderKind,
@@ -616,16 +689,30 @@ export function buildMountirMeasurementBundle(results, options = {}) {
     box: null,
     vsChrome: null,
     irVsOld: null,
-    glDraw: null,
-    scroll: null,
-    unmeasuredSections: {
-      box: 'Chrome DOM getBoundingClientRect oracle not implemented in mountIR prototype (independent formula self-consistency checks stay in results.dprEvidence)',
-      vsChrome: 'no official-Chrome golden collected; paint/blob/ink/inkMass not measured',
-      irVsOld: 'old-pipeline arm not wired into the browser runner',
-      glDraw: 'M101 GL counter wrapper and four-tier backdrop scenarios not wired into mountIR prototype',
-      scroll: 'backdrop live/prebaked scroll drawMs + gpuMs + frameIntervalP95 not measured in this bundle',
-    },
+    glDraw: glDrawSection,
+    // M336-R2 P2-2: runner-side gl arm collection failure summary (first error line only).
+    // Key present only when results carried m1GlArmError, so legacy bundles keep the old shape.
+    ...(glArmErrorPresent ? { glArmError: glArmErrorSummary } : {}),
+    scroll: scrollSection,
+    unmeasuredSections: buildUnmeasuredSections(glDrawSection, scrollSection, glArmErrorSummary, glArmErrorPresent),
   };
+}
+
+function buildUnmeasuredSections(glDrawSection, scrollSection, glArmErrorSummary = null, glArmErrorPresent = false) {
+  const unmeasuredSections = {
+    box: 'Chrome DOM getBoundingClientRect oracle not implemented in mountIR prototype (independent formula self-consistency checks stay in results.dprEvidence)',
+    vsChrome: 'no official-Chrome golden collected; paint/blob/ink/inkMass not measured',
+    irVsOld: 'old-pipeline arm not wired into the browser runner',
+  };
+  if (!glDrawSection) {
+    unmeasuredSections.glDraw = glArmErrorPresent
+      ? `gl arm collection failed: ${glArmErrorSummary || 'unknown error'} (runner recorded results.m1GlArmError; glDraw stays null, honest failure not "not wired")`
+      : 'M101 GL counter wrapper and four-tier backdrop scenarios not wired into mountIR prototype';
+  }
+  if (!scrollSection) {
+    unmeasuredSections.scroll = 'backdrop live/prebaked scroll drawMs + gpuMs + frameIntervalP95 not measured in this bundle';
+  }
+  return unmeasuredSections;
 }
 
 export function summarizeMountSubSegments(subSegments) {
@@ -692,6 +779,36 @@ export function renderMeasurementBundleMarkdown(bundle) {
   const d1 = bundle.disclosure.dprReadback['1'];
   const d2 = bundle.disclosure.dprReadback['2'];
   L.push(`| disclosure.dprReadback | DPR1 dpr=${d1.devicePixelRatio} scale=${d1.renderScale} backing=${d1.canvasBackingWidth}x${d1.canvasBackingHeight}; DPR2 dpr=${d2.devicePixelRatio} scale=${d2.renderScale} backing=${d2.canvasBackingWidth}x${d2.canvasBackingHeight} |`);
+  // M336: glDraw / scroll arm rows render only when the arm sections exist (legacy bundles keep
+  // the pre-M336 markdown shape, with both sections listed under 未测量段 above).
+  if (bundle.glDraw) {
+    const g = bundle.glDraw;
+    const m = g.measured && g.measured.battleNoBackdrop ? g.measured.battleNoBackdrop : null;
+    const fv = (v) => (typeof v === 'number' && Number.isFinite(v) ? String(v) : 'n/a');
+    L.push(`| glDraw.battleNoBackdrop (M336) | ${fv(g.battleNoBackdrop)}（DPR1=${fv(m && m.perDprValues['1'])}, DPR2=${fv(m && m.perDprValues['2'])}; threshold=${m ? m.threshold : 'n/a'}; ${m ? m.valueBasis : ''}） |`);
+    const nmKeys = Object.keys(g.notMeasured || {});
+    L.push(`| glDraw 未测量档 (M336) | ${nmKeys.length > 0 ? nmKeys.map((k) => `${k}=null（not-measured：${g.notMeasured[k].code}）`).join('; ') : 'n/a'} |`);
+    L.push(`| disclosure.glCounting (M336) | source=${g.counting.source}; threeExcluded=${g.counting.threeExcluded}; method=${g.counting.method} |`);
+    const st = g.adapterStatus && g.adapterStatus.perDpr ? [g.adapterStatus.perDpr['1'], g.adapterStatus.perDpr['2']] : [null, null];
+    L.push(`| glDraw adapterStatus (M336) | DPR1=${st[0] ? `${st[0].gateStatus}/pass=${st[0].pass}/formalWindow=${st[0].formalWindow}/realGameRun=${st[0].realGameRun}` : 'n/a'}; DPR2=${st[1] ? `${st[1].gateStatus}/pass=${st[1].pass}/formalWindow=${st[1].formalWindow}/realGameRun=${st[1].realGameRun}` : 'n/a'}（reference window：windowValid=false、chromeLockHeld=false、realGameRun=false） |`);
+    if (g.scrollNoBackdrop) {
+      const sn = g.scrollNoBackdrop;
+      const s1v = sn.perDpr && sn.perDpr['1'] ? sn.perDpr['1'].value : null;
+      const s2v = sn.perDpr && sn.perDpr['2'] ? sn.perDpr['2'].value : null;
+      L.push(`| glDraw.scrollNoBackdrop (M336，非门披露) | formalGate=false；glDrawCallsUi value=${fv(sn.value)}（DPR1=${fv(s1v)}, DPR2=${fv(s2v)}；${sn.valueBasis}） |`);
+    }
+  }
+  // M336-R2 P2-2: collection-failure row renders only when the runner recorded m1GlArmError.
+  if (Object.prototype.hasOwnProperty.call(bundle, 'glArmError')) {
+    L.push(`| glDraw 采集失败 (M336-R2) | gl arm collection failed: ${bundle.glArmError || 'unknown error'}（results.m1GlArmError 首行；glDraw=null，诚实失败） |`);
+  }
+  if (bundle.scroll) {
+    const sc = bundle.scroll;
+    const fv = (v) => (typeof v === 'number' && Number.isFinite(v) ? String(v) : 'n/a');
+    const mn = sc.measuredNoBackdrop || {};
+    L.push(`| scroll.measuredNoBackdrop（无 backdrop 卡组滚动，M336） | drawMsMean=${fv(mn.drawMsMean)}ms（DPR1=${fv(mn.perDpr && mn.perDpr['1'] && mn.perDpr['1'].drawMsMean)}, DPR2=${fv(mn.perDpr && mn.perDpr['2'] && mn.perDpr['2'].drawMsMean)}）; gpuMs=${fv(sc.gpuMs)}; frameIntervalP95=${fv(sc.frameIntervalP95)}ms |`);
+    L.push(`| scroll.liveBackdrop / prebakedBackdrop drawMsMean (M336) | liveBackdrop=${fv(sc.liveBackdrop && sc.liveBackdrop.drawMsMean)}（${sc.liveBackdrop ? sc.liveBackdrop.notMeasuredCode : 'n/a'}）; prebakedBackdrop=${fv(sc.prebakedBackdrop && sc.prebakedBackdrop.drawMsMean)}（${sc.prebakedBackdrop ? sc.prebakedBackdrop.notMeasuredCode : 'n/a'}） |`);
+  }
   const bp = bundle.disclosure && bundle.disclosure.bootPrewarm;
   const fmtBootMs = (v) => (v === null || v === undefined ? 'n/a（旧结果未记录）' : `${v} ms`);
   if (bp) {
@@ -721,6 +838,23 @@ export function renderMeasurementBundleMarkdown(bundle) {
     L.push(`- \`${name}\` = null：${reason}`);
   }
   L.push('');
+  const partialNotMeasured = [];
+  if (bundle.glDraw) {
+    for (const [key, entry] of Object.entries(bundle.glDraw.notMeasured || {})) {
+      partialNotMeasured.push(`\`glDraw.${key}\` = null（not-measured：${entry.code}）：${entry.reason}`);
+    }
+  }
+  if (bundle.scroll) {
+    for (const [key, entry] of Object.entries(bundle.scroll.notMeasured || {})) {
+      partialNotMeasured.push(`\`scroll.${key}.drawMsMean\` = null（not-measured：${entry.code}）：${entry.reason}`);
+    }
+  }
+  if (partialNotMeasured.length > 0) {
+    L.push('## 部分可测臂的诚实 not-measured 字段（M336）');
+    L.push('');
+    for (const line of partialNotMeasured) L.push(`- ${line}`);
+    L.push('');
+  }
   L.push('## 证据分层');
   L.push('');
   for (const item of bundle.evidenceLayers.measured) L.push(`- 【measured】${item}`);

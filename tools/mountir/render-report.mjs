@@ -1,6 +1,7 @@
 // Pure Node report renderer for M35 mountIR prototype results (no browser required).
 
 import { readBootPrewarmRecordFromResults } from './boot-prewarm-manifest.mjs';
+import { buildM1ScrollSection, evaluateM1GlArm, summarizeM1GlArmError } from './m1-gl-scroll-arms.mjs';
 
 function fmt(v, digits = 4) {
   if (v === null || v === undefined) return 'n/a';
@@ -440,6 +441,87 @@ export function buildMarkdownReport(results) {
   L.push('- `screenshots/dpr2-initial.png` / `screenshots/dpr2-updated.png`');
   L.push('- `screenshots/dpr1-scroll-end.png` / `screenshots/dpr2-scroll-end.png`（修复绝对偏移后，滚动终态视口内 22 张卡正常可见）');
   L.push('');
+
+  const hasM1GlArm = results.m1GlArm !== undefined && results.m1GlArm !== null;
+  const hasM1GlArmError = Object.prototype.hasOwnProperty.call(results, 'm1GlArmError');
+  if (hasM1GlArmError && !hasM1GlArm) {
+    // M336-R2 P2-2: the runner failed to collect the gl arm (results.m1GlArmError holds the
+    // stack). Render the honest failure instead of the old "not wired" wording; legacy
+    // results without the field keep the byte-identical pre-M336 report.
+    const errSummary = summarizeM1GlArmError(results.m1GlArmError);
+    L.push('## 7A. M336 正式门 glDraw / scroll 两臂接线（非独占参考窗 · 非正式）');
+    L.push('');
+    L.push(`- gl arm collection failed: ${errSummary || 'unknown error'}（\`results.m1GlArmError\` 首行；glDraw 诚实记为 null，采集失败而非未接线）。`);
+    L.push('');
+  }
+  if (hasM1GlArm) {
+    const glSec = evaluateM1GlArm(results.m1GlArm).section;
+    const scrollSec = buildM1ScrollSection(results.scroll);
+    L.push('## 7A. M336 正式门 glDraw / scroll 两臂接线（非独占参考窗 · 非正式）');
+    L.push('');
+    L.push('- glDraw 臂采集：`tools/gl-gate/gl-counter-init.mjs` 包装器在页面 boot 后以 `wrapContext(gl, { mode: \'instance\' })` 包住原型渲染器的 WebGL2 context；runner 在每个测量帧调用 `renderer.renderFrame` 前后注入 `beginUiPass(\'batch\')` / `endUiPass()` 标记并逐帧 `snapshotCounters()`。`tools/gl-gate/m1-evidence-adapter.mjs` 把 `uiPassDepth>0` 的 draw 计为 `glDrawCallsUi`（`uiPassDepth==0` 的 draw 计入 `otherDrawCalls` 并排除），门统计口径为 UI 绘制帧的 `max(mean, median)`；bundle 强制 `windowValid=false`、`chromeLockHeld=false`、`realGameRun=false` 且从不转发阈值覆盖。');
+    L.push('- glDraw 场景映射：`battleNoBackdrop` ← mountIR 原型 `hud` preset（`battleHud`×1 + `handCard`×5，单 UI pass，`backdropMode="none"`）；`battleTwoBackdrops` / `scrollPrebakedBackdrop` / `scrollLiveBackdrop` 因原型渲染器无 backdrop 渲染通路而**诚实 not-measured（null，不伪造）**。');
+    if (glSec) {
+      const bm = glSec.measured && glSec.measured.battleNoBackdrop ? glSec.measured.battleNoBackdrop : null;
+      L.push(`- 门值保守聚合：\`glDraw.battleNoBackdrop = ${fmt(bm ? bm.value : null)}（DPR1=${fmt(bm && bm.perDprValues['1'])} / DPR2=${fmt(bm && bm.perDprValues['2'])}；threshold=${fmt(bm ? bm.threshold : null)}；要求 DPR1+DPR2 均有效，任一缺失/无效 fail-closed 为 null）\`；bundle 中其余三档 = null。`);
+      L.push('');
+      L.push('| M336 glDraw 项 | DPR=1 | DPR=2 |');
+      L.push('| --- | --- | --- |');
+      const detailCell = (d) => {
+        if (!d) return 'n/a（无有效证据）';
+        return `value=${fmt(d.value)}; mean=${fmt(d.mean)}; median=${fmt(d.median)}; max=${fmt(d.max)}; uiFrames=${fmt(d.uiFrameCount)}; invalidFrames=${fmt(d.invalidFrameCount)}; framesValid=${fmt(d.framesValid)}; gateStatus=${fmt(d.gateStatus)}; pass=${fmt(d.pass)}; scenarioLossless=${fmt(d.scenarioLosslessGateStatus)}（pixelMaxDelta=${fmt(d.scenarioLosslessPixelsMaxDelta)}/deltaGt4=${fmt(d.scenarioLosslessDeltaGt4)}/boxMaxDelta=${fmt(d.scenarioLosslessBoxesMaxDelta)}）; scenarioOverhead=${fmt(d.scenarioOverheadGateStatus)}（meetsTarget=${fmt(d.scenarioOverheadMeetsTarget)}/deltaMs=${fmt(d.scenarioOverheadDeltaMs)}/deltaPct=${fmt(d.scenarioOverheadDeltaPct)}）`;
+      };
+      L.push(`| battleNoBackdrop 详细（max(mean,median) glDrawCallsUi） | ${detailCell(bm ? bm.perDpr['1'] : null)} | ${detailCell(bm ? bm.perDpr['2'] : null)} |`);
+      const armDpr = results.m1GlArm && results.m1GlArm.scenarios && results.m1GlArm.scenarios.battleNoBackdrop && results.m1GlArm.scenarios.battleNoBackdrop.byDpr
+        ? results.m1GlArm.scenarios.battleNoBackdrop.byDpr
+        : {};
+      const armCell = (d) => {
+        const e = armDpr[d];
+        if (!e) return 'n/a';
+        const pc = e.pixelComparison || null;
+        const sc = e.wrapperSelfCheck || null;
+        return `wrapperSelfCheckPass=${fmt(sc ? sc.pass : null)}; uiPassDepthBalanced=${fmt(e.uiPassDepthBalanced)}; uiPassFrames=${e.uiPassFrames ? e.uiPassFrames.length : 0}; pixelMaxDelta=${fmt(pc ? pc.maxDelta : null)}; pixelDeltaGt4=${fmt(pc ? pc.deltaGt4Pixels : null)}; otherDrawCallsTotal=${fmt(e.otherDrawCallsTotal)}; uiDrawCallsTotal=${fmt(e.uiDrawCallsTotal)}; pageErrors(off/on)=${fmt(e.offPageErrors)}/${fmt(e.onPageErrors)}`;
+      };
+      L.push(`| 采集证据（OFF/ON lossless 对拍 + 包装器自检） | ${armCell('1')} | ${armCell('2')} |`);
+      const stCell = (st) => (st ? `gateStatus=${fmt(st.gateStatus)}; pass=${fmt(st.pass)}; formalWindow=${fmt(st.formalWindow)}; realGameRun=${fmt(st.realGameRun)}; lossless=${fmt(st.losslessGateStatus)}; overhead=${fmt(st.overheadGateStatus)}; wrapperSelfCheckPass=${fmt(st.wrapperSelfCheckPass)}` : 'n/a');
+      L.push(`| adapter 状态（m1-evidence-adapter） | ${stCell(glSec.adapterStatus.perDpr['1'])} | ${stCell(glSec.adapterStatus.perDpr['2'])} |`);
+      L.push(`| disclosure.glCounting | source=${glSec.counting.source}; threeExcluded=${glSec.counting.threeExcluded}; method=${glSec.counting.method} | 同左 |`);
+      L.push('');
+      const nmKeys = Object.keys(glSec.notMeasured || {});
+      L.push(`- 三档 **not-measured（诚实 null）**：${nmKeys.length > 0 ? nmKeys.map((k) => `\`${k}\`（${glSec.notMeasured[k].code}）`).join('、') : 'n/a'}。`);
+      if (glSec.scrollNoBackdrop) {
+        const sn = glSec.scrollNoBackdrop;
+        const snCell = (d) => {
+          const s = sn.perDpr && sn.perDpr[d] ? sn.perDpr[d] : null;
+          return s ? `value=${fmt(s.value)}; mean=${fmt(s.mean)}; median=${fmt(s.median)}; max=${fmt(s.max)}; uiFrames=${fmt(s.uiFrameCount)}; invalidFrames=${fmt(s.invalidFrameCount)}` : 'n/a';
+        };
+        L.push(`- 非门披露 \`glDraw.scrollNoBackdrop\`（deck scroll 无 backdrop，formalGate=false；DPR1: ${snCell('1')}；DPR2: ${snCell('2')}；保守 max value=${fmt(sn.value)}）：仅证明同一 uiPass 归属计数在滚动场景生效，不映射到四档正式 glDraw 门键。`);
+      }
+    } else {
+      L.push('- 本轮 `results.m1GlArm` 未能映射为有效 glDraw 证据（畸形或未采集），glDraw 诚实记为 null。');
+    }
+    if (scrollSec) {
+      const mn = scrollSec.measuredNoBackdrop;
+      L.push('');
+      L.push('- scroll 臂（bundle `scroll` 节）：');
+      L.push('');
+      L.push('| M336 scroll 项 | DPR=1 | DPR=2 |');
+      L.push('| --- | --- | --- |');
+      const scCell = (d) => {
+        const s = mn.perDpr ? mn.perDpr[d] : null;
+        if (!s) return 'n/a';
+        return `drawMsMean=${fmt(s.drawMsMean)}ms (n=${fmt(s.drawMsSampleCount)}); gpuMs=${fmt(s.gpuMs)}（${fmt(s.gpuMsBasis)}）; frameIntervalP95=${fmt(s.frameIntervalP95)}ms (n=${fmt(s.frameIntervalSampleCount)})`;
+      };
+      L.push(`| 无 backdrop 卡组滚动（measuredNoBackdrop，非 backdrop 门档） | ${scCell('1')} | ${scCell('2')} |`);
+      L.push(`| 正式 \`scroll.liveBackdrop.drawMsMean\` / \`scroll.prebakedBackdrop.drawMsMean\` | null（not-measured：${scrollSec.liveBackdrop.notMeasuredCode} / ${scrollSec.prebakedBackdrop.notMeasuredCode}） | 同左 |`);
+      L.push(`| \`scroll.gpuMs\` / \`scroll.frameIntervalP95\`（保守 max over DPR1/DPR2） | gpuMs=${fmt(scrollSec.gpuMs)}；frameIntervalP95=${fmt(scrollSec.frameIntervalP95)} | 同左 |`);
+      L.push('');
+      L.push(`- scroll 口径：measuredNoBackdrop.drawMsMean 取自 \`scroll.<dpr>.drawMsStats.mean\`（${mn.drawMsBasis}）；原型滚动场景无 backdrop（backdropMode=none），live/prebaked 分档 drawMsMean 诚实 null，**不是 0**，也不构成正式 backdrop 门值。`);
+    } else {
+      L.push('- 本轮 scroll 结果不含可映射的滚动统计（旧结果/缺失），bundle `scroll` 诚实为 null。');
+    }
+    L.push('');
+  }
 
   L.push('## 8. 本轮未覆盖项与后续正式 M1 门待办（诚实清单）');
   L.push('');
