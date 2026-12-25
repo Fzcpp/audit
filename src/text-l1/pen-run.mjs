@@ -139,6 +139,18 @@ function isBreakBetween(prevCp, nextCp) {
 // Positional kern lookup factory. Avoids allocating the intermediate
 // { kerningResolver, kerningTable, fontKeyId } options object that
 // createKerningLookup would otherwise need on every penRun call.
+function safeField(obj, key) {
+  try {
+    return obj != null ? obj[key] : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+function isTypedBufferView(v) {
+  return ArrayBuffer.isView(v) && !(v instanceof DataView);
+}
+
 function makeKernLookupPositional(kerningResolver, kerningTableRaw, specAdvancesRef, fontKeyId) {
   const hasExplicitKern = kerningTableRaw != null || typeof kerningResolver === 'function';
   if (hasExplicitKern) {
@@ -174,11 +186,24 @@ function makeKernLookupPositional(kerningResolver, kerningTableRaw, specAdvances
 }
 
 function resolvePenOutPositional(out, count) {
-  if (out && out.codePoints && out.x && out.widths && out.codePoints.length >= count && out.x.length >= count && out.widths.length >= count) {
+  let ocp;
+  let ox;
+  let ow;
+  try {
+    ocp = out ? out.codePoints : undefined;
+    ox = out ? out.x : undefined;
+    ow = out ? out.widths : undefined;
+  } catch {
+    ocp = undefined;
+    ox = undefined;
+    ow = undefined;
+  }
+  if (isTypedBufferView(ocp) && isTypedBufferView(ox) && isTypedBufferView(ow)
+    && ocp.length >= count && ox.length >= count && ow.length >= count) {
     return [
-      out.codePoints.subarray(0, count),
-      out.x.subarray(0, count),
-      out.widths.subarray(0, count),
+      ocp.subarray(0, count),
+      ox.subarray(0, count),
+      ow.subarray(0, count),
       true,
     ];
   }
@@ -188,6 +213,24 @@ function resolvePenOutPositional(out, count) {
     new Float32Array(count),
     false,
   ];
+}
+
+function cacheGenerationTag(ref) {
+  try {
+    if (ref != null && typeof ref === 'object' && typeof ref.generationTag === 'function') {
+      return ref.generationTag();
+    }
+  } catch {
+    return null;
+  }
+  return null;
+}
+
+function sameGenerationScalars(epochA, metricsRevA, readableA, epochB, metricsRevB, readableB) {
+  if (!readableA || !readableB) return true;
+  if (epochA === undefined && metricsRevA === undefined) return true;
+  if (epochB === undefined && metricsRevB === undefined) return true;
+  return epochA === epochB && metricsRevA === metricsRevB;
 }
 
 // Zero-allocation hot path. Every intermediate lives either in the
@@ -263,6 +306,23 @@ function penRunCore(
 
   const stepOrigins = new Float32Array(n);
 
+  // AdvanceCache reuses one tag object while the generation is stable
+  // (zero allocation), so copy its scalars out now: holding the object
+  // across the run would let a resolver callback rewrite the
+  // before-image to the after-values and hide a mid-run bump.
+  const genTagObjBefore = cacheGenerationTag(advancesRef);
+  let genEpochBefore;
+  let genMetricsRevBefore;
+  let genReadableBefore = false;
+  if (genTagObjBefore) {
+    try {
+      genEpochBefore = genTagObjBefore.epoch;
+      genMetricsRevBefore = genTagObjBefore.metricsRev;
+      genReadableBefore = true;
+    } catch {
+      genReadableBefore = false;
+    }
+  }
   const kernLookup = makeKernLookupPositional(kerningResolver, kerningTableRaw, kernFallbackRef, fontKeyId);
 
   const ls = Math.fround(letterSpacingToAdd);
@@ -448,19 +508,43 @@ function penRunCore(
   }
 
   const fastPath = fastPathFailReason === null;
-  const tier = fastPath && !needsLayout ? 1 : 2;
+  // Generation alignment: if the advances source is generation-bound
+  // (AdvanceCache with a controller), a callback that bumped the generation
+  // mid-run must not leave tier-1 geometry assembled from mixed generations.
+  let generationAligned = true;
+  {
+    const genTagObjAfter = cacheGenerationTag(advancesRef);
+    let genEpochAfter;
+    let genMetricsRevAfter;
+    let genReadableAfter = false;
+    if (genTagObjAfter) {
+      try {
+        genEpochAfter = genTagObjAfter.epoch;
+        genMetricsRevAfter = genTagObjAfter.metricsRev;
+        genReadableAfter = true;
+      } catch {
+        genReadableAfter = false;
+      }
+    }
+    generationAligned = sameGenerationScalars(genEpochBefore, genMetricsRevBefore, genReadableBefore, genEpochAfter, genMetricsRevAfter, genReadableAfter);
+  }
+
+  const tier = fastPath && !needsLayout && generationAligned ? 1 : 2;
   let reason = 'ok';
-  if (!fastPath) reason = fastPathFailReason || 'fast-path-rejected';
+  if (!generationAligned) reason = 'font-generation-mismatch';
+  else if (!fastPath) reason = fastPathFailReason || 'fast-path-rejected';
   else if (needsLayout) reason = layoutReason || 'needs-layout';
+  const alignedNeedsLayout = needsLayout || !generationAligned;
+  const alignedLayoutReason = generationAligned ? layoutReason : 'font-generation-mismatch';
 
   const advances = widths;
 
   return {
     fastPath,
-    needsLayout,
+    needsLayout: alignedNeedsLayout,
     tier,
     reason,
-    layoutReason,
+    layoutReason: alignedLayoutReason,
     codePoints,
     x: xs,
     widths,
@@ -548,7 +632,7 @@ export function penRun(spec = {}) {
   const dirRtl = String(spec.direction || '').toLowerCase() === 'rtl';
   const boxX = spec.x !== undefined ? spec.x : (spec.boxX !== undefined ? spec.boxX : spec.left);
 
-  const out = spec.out || spec.penOut || spec.buffer || null;
+  const out = safeField(spec, 'out') || safeField(spec, 'penOut') || safeField(spec, 'buffer') || null;
 
   return penRunCore(
     text,
@@ -655,22 +739,76 @@ function snapshotPen(pen) {
 }
 
 function generationTag(pen) {
-  return pen.epoch !== undefined ? pen.epoch : (pen.fontGeneration !== undefined ? pen.fontGeneration : undefined);
+  const e = safeField(pen, 'epoch');
+  return e !== undefined ? e : safeField(pen, 'fontGeneration');
+}
+
+function generationFieldsUnreadable(pen) {
+  // Distinguish "field absent" from "getter threw": safeField collapses
+  // both to undefined. A throwing epoch/fontGeneration/metricsRev getter
+  // means the generation comparison cannot be proven, so treat the pair
+  // as generation-changed (never patchable) rather than same-generation.
+  try {
+    void pen.epoch;
+    void pen.fontGeneration;
+    void pen.metricsRev;
+    void pen.fontProfileHash;
+    return false;
+  } catch {
+    return true;
+  }
 }
 
 function isGenerationChanged(prev, next) {
+  if (generationFieldsUnreadable(prev) || generationFieldsUnreadable(next)) return true;
   const ePrev = generationTag(prev);
   const eNext = generationTag(next);
   if (ePrev !== undefined && eNext !== undefined && ePrev !== eNext) return true;
-  if (prev.metricsRev !== undefined && next.metricsRev !== undefined && prev.metricsRev !== next.metricsRev) return true;
-  if (prev.fontProfileHash != null && next.fontProfileHash != null && prev.fontProfileHash !== next.fontProfileHash) return true;
+  const mPrev = safeField(prev, 'metricsRev');
+  const mNext = safeField(next, 'metricsRev');
+  if (mPrev !== undefined && mNext !== undefined && mPrev !== mNext) return true;
+  const hPrev = safeField(prev, 'fontProfileHash');
+  const hNext = safeField(next, 'fontProfileHash');
+  if (hPrev != null && hNext != null && hPrev !== hNext) return true;
   return false;
 }
 
-export function diffPenPositions(prevPenOrResult, nextPenOrResult, options = {}) {
+function missingPenResult() {
+  return {
+    sameTopology: false,
+    topologyChanged: true,
+    canPatch: false,
+    changed: true,
+    translationOnly: false,
+    reason: 'missing-pen',
+    dx: 0,
+    start: 0,
+    end: 0,
+    glyphStart: 0,
+    glyphEnd: 0,
+    glyphCount: 0,
+    ranges: [],
+    byteRanges: [],
+    xDelta: null,
+  };
+}
+
+export function diffPenPositions(prevPenOrResult, nextPenOrResult, optionsIn = {}) {
+  try {
+    return diffPenPositionsInner(prevPenOrResult, nextPenOrResult, optionsIn);
+  } catch {
+    return missingPenResult();
+  }
+}
+
+function diffPenPositionsInner(prevPenOrResult, nextPenOrResult, optionsIn = {}) {
+  const options = optionsIn && typeof optionsIn === 'object' ? optionsIn : {};
   const prev = unwrapPen(prevPenOrResult);
   const next = unwrapPen(nextPenOrResult);
   if (prev && next && isGenerationChanged(prev, next)) {
+    const prevCnt = safeField(prev, 'count');
+    const prevCp = safeField(prev, 'codePoints');
+    const c = prevCnt !== undefined ? prevCnt : (prevCp ? prevCp.length : 0);
     return {
       sameTopology: false,
       topologyChanged: true,
@@ -682,59 +820,53 @@ export function diffPenPositions(prevPenOrResult, nextPenOrResult, options = {})
       dx: 0,
       uniformDx: 0,
       start: 0,
-      end: prev.count !== undefined ? prev.count : (prev.codePoints ? prev.codePoints.length : 0),
+      end: c,
       glyphStart: 0,
-      glyphEnd: prev.count !== undefined ? prev.count : (prev.codePoints ? prev.codePoints.length : 0),
-      glyphCount: prev.count !== undefined ? prev.count : (prev.codePoints ? prev.codePoints.length : 0),
+      glyphEnd: c,
+      glyphCount: c,
       ranges: [],
       byteRanges: [],
       xDelta: null,
     };
   }
-  if (!prev || !next || !prev.codePoints || !next.codePoints || !prev.x || !next.x) {
-    return {
-      sameTopology: false,
-      topologyChanged: true,
-      canPatch: false,
-      changed: true,
-      translationOnly: false,
-      reason: 'missing-pen',
-      dx: 0,
-      start: 0,
-      end: 0,
-      glyphStart: 0,
-      glyphEnd: 0,
-      glyphCount: 0,
-      ranges: [],
-      byteRanges: [],
-      xDelta: null,
-    };
+  const prevCp0 = safeField(prev, 'codePoints');
+  const nextCp0 = safeField(next, 'codePoints');
+  const prevX0 = safeField(prev, 'x');
+  const nextX0 = safeField(next, 'x');
+  const prevW0 = safeField(prev, 'widths');
+  const nextW0 = safeField(next, 'widths');
+  if (!prev || !next || !prevCp0 || !nextCp0 || !prevX0 || !nextX0) {
+    return missingPenResult();
   }
 
-  const prevCount = prev.count !== undefined ? prev.count : prev.codePoints.length;
-  const nextCount = next.count !== undefined ? next.count : next.codePoints.length;
-  const ignoreCodePoints = options.ignoreCodePoints === true;
-  const ignoreWidths = options.ignoreWidths === true;
-  const tolerance = toFiniteNumber(options.tolerance, 0);
+  const prevCountRaw = safeField(prev, 'count');
+  const nextCountRaw = safeField(next, 'count');
+  const prevCount = prevCountRaw !== undefined ? prevCountRaw : prevCp0.length;
+  const nextCount = nextCountRaw !== undefined ? nextCountRaw : nextCp0.length;
+  const ignoreCodePoints = safeField(options, 'ignoreCodePoints') === true;
+  const ignoreWidths = safeField(options, 'ignoreWidths') === true;
+  const tolerance = toFiniteNumber(safeField(options, 'tolerance'), 0);
 
   const sameGlyphCount = prevCount === nextCount;
   let sameCodePoints = sameGlyphCount;
-  let sameWidths = sameGlyphCount && Boolean(prev.widths && next.widths);
+  let sameWidths = sameGlyphCount && Boolean(prevW0 && nextW0);
   if (sameGlyphCount) {
     for (let i = 0; i < nextCount; i += 1) {
-      if (prev.codePoints[i] !== next.codePoints[i]) sameCodePoints = false;
-      if (prev.widths && next.widths && prev.widths[i] !== next.widths[i]) sameWidths = false;
+      if (prevCp0[i] !== nextCp0[i]) sameCodePoints = false;
+      if (prevW0 && nextW0 && prevW0[i] !== nextW0[i]) sameWidths = false;
     }
   }
 
   const sameTopology = sameGlyphCount;
   const positionsOnly = canPositionsOnly(sameCodePoints, sameWidths, ignoreCodePoints, ignoreWidths);
-  const baselineSame = prev.baseline === undefined || next.baseline === undefined || prev.baseline === next.baseline;
-  const nonL1 = (prev.needsLayout === true || next.needsLayout === true || prev.fastPath === false || next.fastPath === false) && !options.allowNonL1;
+  const pBase = safeField(prev, 'baseline');
+  const nBase = safeField(next, 'baseline');
+  const baselineSame = pBase === undefined || nBase === undefined || pBase === nBase;
+  const nonL1 = (safeField(prev, 'needsLayout') === true || safeField(next, 'needsLayout') === true || safeField(prev, 'fastPath') === false || safeField(next, 'fastPath') === false) && safeField(options, 'allowNonL1') !== true;
   const canPatch = sameTopology && !nonL1;
   const xDelta = new Float32Array(nextCount);
   for (let i = 0; i < nextCount; i += 1) {
-    xDelta[i] = Math.fround(next.x[i] - prev.x[i]);
+    xDelta[i] = Math.fround(nextX0[i] - prevX0[i]);
   }
 
   const ranges = [];
@@ -769,9 +901,14 @@ export function diffPenPositions(prevPenOrResult, nextPenOrResult, options = {})
   const glyphEnd = hasChangedX ? ranges[ranges.length - 1][1] : nextCount;
   const translationOnly = canPatch && positionsOnly && hasChangedX && uniformDx && baselineSame;
 
-  const floatsPerGlyph = toFiniteNumber(options.floatsPerGlyph !== undefined ? options.floatsPerGlyph : options.strideFloats, 0);
-  const byteOffsetBase = toFiniteNumber(options.byteOffset !== undefined ? options.byteOffset : options.baseByteOffset, 0);
-  const byteStride = toFiniteNumber(options.byteStride !== undefined ? options.byteStride : (floatsPerGlyph > 0 ? floatsPerGlyph * 4 : 0), 0);
+  const fpgRaw = safeField(options, 'floatsPerGlyph');
+  const fpgRaw2 = fpgRaw !== undefined ? fpgRaw : safeField(options, 'strideFloats');
+  const floatsPerGlyph = toFiniteNumber(fpgRaw2, 0);
+  const boRaw = safeField(options, 'byteOffset');
+  const boRaw2 = boRaw !== undefined ? boRaw : safeField(options, 'baseByteOffset');
+  const byteOffsetBase = toFiniteNumber(boRaw2, 0);
+  const bsRaw = safeField(options, 'byteStride');
+  const byteStride = toFiniteNumber(bsRaw !== undefined ? bsRaw : (floatsPerGlyph > 0 ? floatsPerGlyph * 4 : 0), 0);
   const byteRanges = [];
   if (byteStride > 0) {
     for (const [s, e] of ranges) {
@@ -828,14 +965,31 @@ function isStaticAdvanceTable(ref) {
   return true;
 }
 
+function pickDefined(obj, keys) {
+  for (let i = 0; i < keys.length; i += 1) {
+    const v = safeField(obj, keys[i]);
+    if (v !== undefined) return v;
+  }
+  return undefined;
+}
+
+function pickNullish(obj, keys) {
+  // previousPen/out aliases keep the published `??` chain semantics: an
+  // explicit null means "inherit the next level", unlike pickDefined
+  // where null is a defined (e.g. epoch) value.
+  for (let i = 0; i < keys.length; i += 1) {
+    const v = safeField(obj, keys[i]);
+    if (v != null) return v;
+  }
+  return undefined;
+}
+
 function epochOfSource(source) {
   if (source == null || typeof source !== 'object') return undefined;
-  if (source.boundEpoch !== undefined) return source.boundEpoch;
-  if (source.prebakedEpoch !== undefined) return source.prebakedEpoch;
-  if (source.fontGeneration !== undefined) return source.fontGeneration;
-  if (source.epoch !== undefined) return source.epoch;
-  if (source.generation !== undefined && typeof source.generation === 'number') return source.generation;
-  return undefined;
+  const v = pickDefined(source, ['boundEpoch', 'prebakedEpoch', 'fontGeneration', 'epoch']);
+  if (v !== undefined) return v;
+  const g = safeField(source, 'generation');
+  return typeof g === 'number' ? g : undefined;
 }
 
 export function measureSlotText(slotSpec, text, deps = {}) {
@@ -911,8 +1065,12 @@ export function measureSlotText(slotSpec, text, deps = {}) {
   const dirRtl = String(slot.direction !== undefined ? slot.direction : d.direction || '').toLowerCase() === 'rtl';
   const epochVal = epochNow !== undefined ? epochNow : slotEpoch;
 
-  const previousPenEarly = slot.previousPen ?? slot.prevPen ?? d.previousPen ?? d.prevPen;
-  const outBufEarly = slot.out ?? d.out;
+  const slotPreviousPen = pickNullish(slot, ['previousPen', 'prevPen']);
+  const previousPenEarly = slotPreviousPen !== undefined
+    ? slotPreviousPen
+    : pickNullish(d, ['previousPen', 'prevPen']);
+  const slotOut = pickNullish(slot, ['out']);
+  const outBufEarly = slotOut !== undefined ? slotOut : pickNullish(d, ['out']);
   const prevSnapshot = previousPenEarly && outBufEarly && penSharesOutBuffersSafe(previousPenEarly, outBufEarly)
     ? trySnapshotPen(previousPenEarly)
     : null;
@@ -951,13 +1109,32 @@ export function measureSlotText(slotSpec, text, deps = {}) {
     undefined,
     metricsRevNow !== undefined ? metricsRevNow : slotMetricsRev,
     epochVal,
-    slot.out ?? d.out,
+    outBufEarly,
   );
-  const previousPen = prevSnapshot || (slot.previousPen ?? slot.prevPen ?? d.previousPen ?? d.prevPen);
-  const previousPenMismatch = Boolean(previousPen && epochNow !== undefined && (
-    (generationTag(previousPen) !== undefined && generationTag(previousPen) !== epochNow)
-    || (previousPen.metricsRev !== undefined && metricsRevNow !== undefined && previousPen.metricsRev !== metricsRevNow)
-  ));
+  const lateSlotPreviousPen = pickNullish(slot, ['previousPen', 'prevPen']);
+  const previousPenLate = lateSlotPreviousPen !== undefined
+    ? lateSlotPreviousPen
+    : pickNullish(d, ['previousPen', 'prevPen']);
+  const previousPen = prevSnapshot || previousPenLate;
+  let previousPenMismatch = false;
+  if (previousPen && epochNow !== undefined) {
+    const prevEpoch = generationTag(previousPen);
+    const prevRev = safeField(previousPen, 'metricsRev');
+    // A hostile epoch getter that throws makes safeField return undefined,
+    // which would be misread as "no tag". Probe the raw reads once under
+    // try/catch: only a genuine throw (not a merely absent field) counts
+    // as unreadable, so pens without any epoch field stay patchable.
+    let prevEpochUnreadable = false;
+    try {
+      void previousPen.epoch;
+      void previousPen.fontGeneration;
+    } catch {
+      prevEpochUnreadable = true;
+    }
+    previousPenMismatch = prevEpochUnreadable
+      || (prevEpoch !== undefined && prevEpoch !== epochNow)
+      || (prevRev !== undefined && metricsRevNow !== undefined && prevRev !== metricsRevNow);
+  }
 
   let tier = pen.fastPath && !pen.needsLayout ? 1 : 2;
   let reason = tier === 1 ? 'ok' : (pen.reason || 'l1-rejected');
@@ -977,7 +1154,8 @@ export function measureSlotText(slotSpec, text, deps = {}) {
   }
 
   const width = pen.width;
-  const delta = previousPen ? diffPenPositions(previousPen, pen, d.diffOptions || slot.diffOptions || {}) : null;
+  const diffOpts = safeField(d, 'diffOptions') !== undefined ? safeField(d, 'diffOptions') : safeField(slot, 'diffOptions');
+  const delta = previousPen ? diffPenPositions(previousPen, pen, diffOpts || {}) : null;
 
   return {
     tier,
