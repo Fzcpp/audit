@@ -645,9 +645,11 @@ export function evaluateBudget(budget, metrics, options = {}) {
 
 /**
  * 评估一组预算。空预算数组/0 匹配样本一律失败。
+ * 窗口门默认失败关闭：metrics.windowValid 必须严格为 true（缺失/null/异形值/ false 均拒绝）；
+ * 仅显式传 options.requireWindowValid === false 时才跳过该检查（windowValid=false 仍永远拒绝）。
  * @param {object[]} budgets
  * @param {object} metrics
- * @param {object} [options]
+ * @param {{ requireWindowValid?: boolean }} [options]
  */
 export function evaluateGate(budgets, metrics, options = {}) {
   const failures = [];
@@ -670,9 +672,10 @@ export function evaluateGate(budgets, metrics, options = {}) {
     }
   }
   const windowValid = isPlainObject(metrics) ? (metrics.windowValid ?? null) : null;
+  const requireWindowValid = options.requireWindowValid !== false;
   if (isPlainObject(metrics) && metrics.windowValid === false) {
     failures.push(budgetFailure('WINDOW_INVALID', 'metrics.windowValid is false; window cannot be used for gate decisions'));
-  } else if (options.requireWindowValid === true && windowValid !== true) {
+  } else if (requireWindowValid && windowValid !== true) {
     failures.push(budgetFailure('WINDOW_INVALID', `windowValid must be true (got ${String(windowValid)})`));
   }
   const passed = results.filter((r) => r.pass).length;

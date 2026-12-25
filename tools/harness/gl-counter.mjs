@@ -368,7 +368,7 @@ export function buildGlCounterInitScript(options = {}) {
     if (name === 'drawArraysInstanced') instIndex = 3;
     else if (name === 'drawElementsInstanced') instIndex = 4;
     else if (name === 'drawArraysInstancedBaseInstance') { instIndex = 3; baseIndex = 4; }
-    else if (name === 'drawElementsInstancedBaseInstance') { instIndex = 5; baseIndex = 4; }
+    else if (name === 'drawElementsInstancedBaseInstance') { instIndex = 4; baseIndex = 5; }
     if (instIndex < 0) {
       return function () {
         countDrawCall();
