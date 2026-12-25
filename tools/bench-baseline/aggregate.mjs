@@ -80,8 +80,9 @@ export function summarizeBlockRecords(block, list, options = {}) {
   const remainderVals = list.map((r) => Number(r.peak.frameMs) - Number(r.peak.layoutMs) - Number(r.peak.paintMs));
   const lpBareVals = list.map((r) => Number(r.peak.layoutMs));
   const syncVals = list.map((r) => Number(r.syncMs));
+  const pointerUpVals = list.map((r) => r.pointerUpSyncMs);
   const rowTVals = list.map((r) => Number(r.rowT));
-  const wallVals = list.map((r) => Number(r.wallToSettled)).filter((v) => Number.isFinite(v));
+  const wallVals = list.map((r) => r.wallToSettled);
   const gapPerSample = list.map((r) => Number(r.rowT) - Number(r.peak.frameMs) - Number(r.syncMs));
   const kpVals = mode === 'trace'
     ? list.map((r) => Number(r.peakTraceSum?.kernelMs ?? 0))
@@ -110,6 +111,7 @@ export function summarizeBlockRecords(block, list, options = {}) {
     backdropMs: statsOf(list, (r) => r.peak.diagBackdropMs ?? 0),
     backdropN: statsOf(list, (r) => r.peak.diagBackdropN ?? 0, 2),
     syncMs: statsOf(list, (r) => r.syncMs),
+    pointerUpSyncMs: { ...summarize(pointerUpVals), requestedN: list.length },
     rowT: statsOf(list, (r) => r.rowT),
     wallToSettled: { ...summarize(wallVals), requestedN: list.length },
     gapMsPerSample: summarize(gapPerSample),
@@ -129,6 +131,9 @@ export function summarizeBlockRecords(block, list, options = {}) {
           C: summarize(cVals),
           D: summarize(dVals),
           remainderMs: summarize(remainderVals),
+          layoutMsIncludesKernelMs: true,
+          lpExactAvailable: false,
+          lpUnavailableReason: '裸跑未开启 __typoraLayoutTrace，lastFrame 无 kernelMs 字段；精确 Lp=layoutMs-kernelMs 仅在另附插桩诊断轮给出，不得把裸跑 layoutMs 冒称 Lp。',
           note: '裸跑 __typoraLayoutTrace 未开启，lastFrame 不含 kernelMs；K/Lp 精确拆分仅在另附插桩诊断轮给出。Lp(裸)=layoutMs 未扣 K，非互斥同口径时请用互斥四项 layoutMs+C+D+remainderMs=frameMs。',
           LpUpperBoundEqualsLayoutMs: summarize(lpBareVals),
         },
@@ -246,9 +251,20 @@ export function validateFourBlockAggregate(aggregate, options = {}) {
       problems.push(`${block}: sampleCounts(${aggregate.sampleCounts?.[block]}) != block.sampleCount(${b.sampleCount})`);
     }
     const metrics = [
-      'frameMs', 'layoutMs', 'paintMs', 'collectMs', 'drawMs', 'syncMs', 'rowT', 'wallToSettled', 'gapMsPerSample',
+      'frameMs', 'layoutMs', 'paintMs', 'collectMs', 'drawMs', 'syncMs', 'pointerUpSyncMs', 'rowT', 'wallToSettled', 'gapMsPerSample',
     ];
-    for (const m of metrics) checkStatConsistency(b[m], `${block}.${m}`, problems);
+    for (const m of metrics) {
+      if (m === 'pointerUpSyncMs' && !b.pointerUpSyncMs) continue;
+      checkStatConsistency(b[m], `${block}.${m}`, problems);
+    }
+    if (b.pointerUpSyncMs) {
+      if (Number.isInteger(b.pointerUpSyncMs.requestedN) && b.pointerUpSyncMs.requestedN !== b.sampleCount) {
+        problems.push(`${block}: pointerUpSyncMs.requestedN(${b.pointerUpSyncMs.requestedN}) != sampleCount(${b.sampleCount})`);
+      }
+      if (b.pointerUpSyncMs.n > b.sampleCount) {
+        problems.push(`${block}: pointerUpSyncMs.n(${b.pointerUpSyncMs.n}) > sampleCount(${b.sampleCount})`);
+      }
+    }
     if (b.wallToSettled.n !== b.sampleCount) {
       problems.push(`${block}: wallToSettled.n(${b.wallToSettled.n}) != sampleCount(${b.sampleCount})`);
     }
