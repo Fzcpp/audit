@@ -1,4 +1,7 @@
 import {
+  computeFontMetricsId,
+  encodeNormalizedStyleRecord,
+  encodeNormalizedTextBundle,
   encodeStyleRecord,
   encodeTextBundle,
   normalizeFontMetrics,
@@ -7,6 +10,8 @@ import {
   normalizeTextMetrics,
   normalizeViewport,
   styleContentKey,
+  styleContentKeyNormalized,
+  styleFontMetricsCacheKey,
   textBundleContentKey,
 } from '../src/lk2/frame.mjs';
 
@@ -87,6 +92,10 @@ const EMPTY_TEXT_BUNDLE = Object.freeze({
   fontMetrics: null,
   metricsRev: 0,
 });
+const EMPTY_TEXT_BUNDLE_KEY = textBundleContentKey(EMPTY_TEXT_BUNDLE);
+const EMPTY_TEXT_BUNDLE_BYTES = encodeNormalizedTextBundle(EMPTY_TEXT_BUNDLE);
+const MAX_TAG_BYTES_CACHE = 512;
+const MAX_FONT_METRICS_ID_CACHE = 1024;
 
 export const AUDIT_ABI = Object.freeze({
   status: Object.freeze({ ok: AUDIT_STATUS_OK, resync: AUDIT_STATUS_RESYNC, protocolError: AUDIT_STATUS_PROTOCOL_ERROR }),
@@ -335,7 +344,8 @@ function normalizeBundleForNode(node, resolveExternalKeyToKernelId) {
   if (fontMetrics || textMetrics) {
     return normalizeTextBundle({ text: '', inline: null, textMetrics, fontMetrics, metricsRev: node.metricsRev || 0 });
   }
-  return { ...EMPTY_TEXT_BUNDLE };
+  // null = no bundle inputs: callers use the cached empty-bundle key, textRef and encoded bytes.
+  return null;
 }
 
 function normalizeFirstLineInput(firstLineRaw, fallbackStyleId, resolveStyleId) {
@@ -569,11 +579,24 @@ export class AuditKernelSession {
 
     this._styleIds = new Map();
     this._stylesById = new Map();
+    this._styleKeysById = new Map();
+    this._styleRecordsById = new Map();
+    this._fontMetricsIdCache = new Map();
     this._nextStyleId = 1;
     this._registerStyle({});
 
     this._textIds = new Map();
+    this._encodedTextById = new Map();
     this._nextTextId = 1;
+
+    this._tagBytesCache = new Map();
+    this._cacheStats = {
+      styleRecordEncodes: 0,
+      fontMetricsIdComputes: 0,
+      textBundleEncodes: 0,
+      emptyBundleSkips: 0,
+      tagEncodes: 0,
+    };
 
     this._inputScratch = new Uint8Array(8192);
     this._styleScratch = new Uint8Array(16384);
@@ -624,7 +647,7 @@ export class AuditKernelSession {
 
   _registerStyle(styleObj) {
     const style = normalizeStyle(styleObj || {});
-    const key = styleContentKey(style);
+    const key = styleContentKeyNormalized(style);
     const existing = this._styleIds.get(key);
     if (existing !== undefined) return { id: existing, style, isNew: false };
     const id = this._nextStyleId++;
@@ -633,17 +656,82 @@ export class AuditKernelSession {
     }
     this._styleIds.set(key, id);
     this._stylesById.set(id, style);
+    this._styleKeysById.set(id, key);
     return { id, style, isNew: true };
   }
 
-  _internTextBundle(bundle) {
-    const key = textBundleContentKey(bundle);
-    let id = this._textIds.get(key);
+  _internTextBundle(bundle, key) {
+    const resolvedKey = key === undefined ? textBundleContentKey(bundle) : key;
+    let id = this._textIds.get(resolvedKey);
     if (id === undefined) {
       id = this._nextTextId++;
-      this._textIds.set(key, id);
+      this._textIds.set(resolvedKey, id);
     }
     return id;
+  }
+
+  _internEmptyTextBundle() {
+    let id = this._textIds.get(EMPTY_TEXT_BUNDLE_KEY);
+    if (id === undefined) {
+      id = this._nextTextId++;
+      this._textIds.set(EMPTY_TEXT_BUNDLE_KEY, id);
+    }
+    this._cacheStats.emptyBundleSkips += 1;
+    return id;
+  }
+
+  _styleFontMetricsId(style) {
+    const key = styleFontMetricsCacheKey(style);
+    let id = this._fontMetricsIdCache.get(key);
+    if (id === undefined) {
+      id = computeFontMetricsId(style);
+      this._cacheStats.fontMetricsIdComputes += 1;
+      if (this._fontMetricsIdCache.size < MAX_FONT_METRICS_ID_CACHE) this._fontMetricsIdCache.set(key, id);
+    }
+    return id;
+  }
+
+  _styleRecordBytes(id) {
+    let bytes = this._styleRecordsById.get(id);
+    if (bytes !== undefined) return bytes;
+    const style = this._stylesById.get(id);
+    if (style === undefined) return encodeStyleRecord(style);
+    bytes = encodeNormalizedStyleRecord(style, this._styleFontMetricsId(style));
+    this._cacheStats.styleRecordEncodes += 1;
+    this._styleRecordsById.set(id, bytes);
+    return bytes;
+  }
+
+  _encodeTagBytes(tag) {
+    const text = String(tag || '');
+    let bytes = this._tagBytesCache.get(text);
+    if (bytes === undefined) {
+      bytes = encodeUtf8Local(text);
+      this._cacheStats.tagEncodes += 1;
+      if (this._tagBytesCache.size < MAX_TAG_BYTES_CACHE) this._tagBytesCache.set(text, bytes);
+    }
+    return bytes;
+  }
+
+  _encodedTextBundleBytes(textRef, bundle) {
+    if (bundle === undefined || bundle === null || bundle === EMPTY_TEXT_BUNDLE) return EMPTY_TEXT_BUNDLE_BYTES;
+    const normalized = typeof bundle.text === 'string'
+      && typeof bundle.metricsRev === 'number'
+      && 'inline' in bundle
+      && 'textMetrics' in bundle
+      && 'fontMetrics' in bundle;
+    if (!normalized) return encodeTextBundle(bundle);
+    if (bundle.text === '' && bundle.inline === null && bundle.textMetrics === null
+      && bundle.fontMetrics === null && bundle.metricsRev === 0) return EMPTY_TEXT_BUNDLE_BYTES;
+    if (Number.isInteger(textRef) && textRef > 0) {
+      const cached = this._encodedTextById.get(textRef);
+      if (cached !== undefined) return cached;
+      const bytes = encodeNormalizedTextBundle(bundle);
+      this._cacheStats.textBundleEncodes += 1;
+      this._encodedTextById.set(textRef, bytes);
+      return bytes;
+    }
+    return encodeNormalizedTextBundle(bundle);
   }
 
   _internWatermarks() {
@@ -655,11 +743,17 @@ export class AuditKernelSession {
     for (const [id, style] of Array.from(this._stylesById.entries())) {
       if (id >= mark.styleId) {
         this._stylesById.delete(id);
-        this._styleIds.delete(styleContentKey(style));
+        const key = this._styleKeysById.get(id);
+        this._styleKeysById.delete(id);
+        this._styleIds.delete(key !== undefined ? key : styleContentKey(style));
+        this._styleRecordsById.delete(id);
       }
     }
     for (const [key, id] of Array.from(this._textIds.entries())) {
-      if (id >= mark.textId) this._textIds.delete(key);
+      if (id >= mark.textId) {
+        this._textIds.delete(key);
+        this._encodedTextById.delete(id);
+      }
     }
   }
 
@@ -712,16 +806,21 @@ export class AuditKernelSession {
   }
 
   _writeStyleBuffer(styleIdsToUpload) {
-    if (styleIdsToUpload.length === 0) {
+    const count = styleIdsToUpload.length;
+    if (count === 0) {
       this._styleScratch[0] = 0;
       this._styleScratch[1] = 0;
       this._styleScratch[2] = 0;
       this._styleScratch[3] = 0;
       return 4;
     }
-    const encoded = styleIdsToUpload.map((id) => ({ id, bytes: encodeStyleRecord(this._stylesById.get(id)) }));
+    const encoded = new Array(count);
     let total = 4;
-    for (const entry of encoded) total += 8 + entry.bytes.byteLength;
+    for (let i = 0; i < count; i += 1) {
+      const bytes = this._styleRecordBytes(styleIdsToUpload[i]);
+      encoded[i] = bytes;
+      total += 8 + bytes.byteLength;
+    }
     if (total > this._styleScratch.length) {
       let cap = this._styleScratch.length;
       while (cap < total) cap *= 2;
@@ -729,14 +828,16 @@ export class AuditKernelSession {
     }
     const buf = this._styleScratch;
     const view = new DataView(buf.buffer);
-    view.setUint32(0, encoded.length, true);
+    view.setUint32(0, count, true);
     let pos = 4;
-    for (const entry of encoded) {
-      view.setUint32(pos, entry.id, true);
-      view.setUint32(pos + 4, entry.bytes.byteLength, true);
+    for (let i = 0; i < count; i += 1) {
+      const id = styleIdsToUpload[i];
+      const bytes = encoded[i];
+      view.setUint32(pos, id, true);
+      view.setUint32(pos + 4, bytes.byteLength, true);
       pos += 8;
-      buf.set(entry.bytes, pos);
-      pos += entry.bytes.byteLength;
+      buf.set(bytes, pos);
+      pos += bytes.byteLength;
     }
     return pos;
   }
@@ -914,8 +1015,19 @@ export class AuditKernelSession {
 
       const styleRaw = raw.style !== undefined ? raw.style : (raw.computedStyle !== undefined ? raw.computedStyle : raw.styleId);
       const styleId = this._resolveStyleId(styleRaw, undefined);
-      const bundle = normalizeBundleForNode(raw, resolveExternalKeyToKernelId);
-      const textRef = this._internTextBundle(bundle);
+      let bundle;
+      let bundleKey;
+      let textRef;
+      const normalizedBundle = normalizeBundleForNode(raw, resolveExternalKeyToKernelId);
+      if (normalizedBundle === null) {
+        bundle = { ...EMPTY_TEXT_BUNDLE };
+        bundleKey = EMPTY_TEXT_BUNDLE_KEY;
+        textRef = this._internEmptyTextBundle();
+      } else {
+        bundle = normalizedBundle;
+        bundleKey = textBundleContentKey(bundle);
+        textRef = this._internTextBundle(bundle, bundleKey);
+      }
 
       let firstLine = null;
       const firstLineRaw = pickField(raw, ['firstLine', 'first_line'], undefined);
@@ -935,7 +1047,7 @@ export class AuditKernelSession {
         styleId,
         textRef,
         bundle,
-        bundleKey: textBundleContentKey(bundle),
+        bundleKey,
         tag: String(pickField(raw, ['tag'], '') || ''),
         colSpan: (pickField(raw, ['colSpan', 'col_span'], 1) || 1) >>> 0,
         rowSpan: (pickField(raw, ['rowSpan', 'row_span'], 1) || 1) >>> 0,
@@ -1009,9 +1121,9 @@ export class AuditKernelSession {
     const records = [];
     for (let i = 0; i < model.orderedNodes.length; i += 1) {
       const node = model.orderedNodes[i];
-      const tagBytes = encodeUtf8Local(node.tag || '');
+      const tagBytes = this._encodeTagBytes(node.tag);
       const tagOff = this._auxPushBytes(tagBytes);
-      const textBundleOff = this._auxPushBytes(encodeTextBundle(node.bundle || EMPTY_TEXT_BUNDLE));
+      const textBundleOff = this._auxPushBytes(this._encodedTextBundleBytes(node.textRef, node.bundle));
       let flags = AUDIT_NODE_FLAGS.HAS_TEXT;
       let firstFontOff = 0;
       if (node.firstLine) {
@@ -1328,12 +1440,30 @@ export class AuditKernelSession {
 
       const bundleInputPresent = raw.text !== undefined || raw.textBundle !== undefined || raw.text_bundle !== undefined
         || raw.bundle !== undefined || raw.inline !== undefined || raw.textMetrics !== undefined || raw.fontMetrics !== undefined;
-      const bundle = bundleInputPresent
-        ? normalizeBundleForNode(raw, resolveInlineElementKernelId)
-        : (prevNode ? prevNode.bundle : (committed ? committed.bundle : normalizeBundleForNode(raw, resolveInlineElementKernelId)));
-      const bundleKey = textBundleContentKey(bundle);
+      let bundle;
+      let bundleKey;
+      let textRef;
+      if (!bundleInputPresent && prevNode) {
+        bundle = prevNode.bundle;
+        bundleKey = prevNode.bundleKey;
+        textRef = prevNode.textRef;
+      } else if (!bundleInputPresent && committed) {
+        bundle = committed.bundle;
+        bundleKey = committed.bundleKey;
+        textRef = committed.textRef;
+      } else {
+        const normalizedBundle = normalizeBundleForNode(raw, resolveInlineElementKernelId);
+        if (normalizedBundle === null) {
+          bundle = { ...EMPTY_TEXT_BUNDLE };
+          bundleKey = EMPTY_TEXT_BUNDLE_KEY;
+          textRef = this._internEmptyTextBundle();
+        } else {
+          bundle = normalizedBundle;
+          bundleKey = textBundleContentKey(bundle);
+          textRef = this._internTextBundle(bundle, bundleKey);
+        }
+      }
       const textChanged = !committed || committed.bundleKey !== bundleKey;
-      const textRef = this._internTextBundle(bundle);
 
       let parentKey = prevNode ? prevNode.parentKey : (committed ? committed.parentKey : null);
       let includeParent = defaultIncludeParent || !committed;
@@ -1707,6 +1837,7 @@ export class AuditKernelSession {
         firstLine: n.firstLine,
         transformContainingBlock: n.transformContainingBlock,
         bundle: n.bundle,
+        textRef: n.textRef,
         includeText: Boolean(meta.includeText),
         includeParent: Boolean(meta.includeParent),
         includeFirstLine: Boolean(meta.includeFirstLine),
@@ -1765,12 +1896,12 @@ export class AuditKernelSession {
 
     for (let i = 0; i < model.touchedEntries.length; i += 1) {
       const entry = model.touchedEntries[i];
-      const tagBytes = encodeUtf8Local(entry.tag || '');
+      const tagBytes = this._encodeTagBytes(entry.tag);
       const tagOff = this._auxPushBytes(tagBytes);
       let textBundleOff = 0;
       let flags = entry.extraFlags || 0;
       if (entry.includeText) {
-        textBundleOff = this._auxPushBytes(encodeTextBundle(entry.bundle || EMPTY_TEXT_BUNDLE));
+        textBundleOff = this._auxPushBytes(this._encodedTextBundleBytes(entry.textRef, entry.bundle));
         flags |= AUDIT_NODE_FLAGS.HAS_TEXT;
       }
       let firstFontOff = 0;
