@@ -75,14 +75,33 @@ export function parseFixedPxWidth(rawWidth) {
   }
   if (typeof rawWidth !== 'string') return null;
   const s = rawWidth.trim();
-  if (!/^\d+(?:\.\d+)?px$/.test(s)) return null;
+  const len = s.length;
+  if (len < 3 || s.charCodeAt(len - 2) !== 112 || s.charCodeAt(len - 1) !== 120) return null;
+  let seenDot = false;
+  for (let i = 0; i < len - 2; i += 1) {
+    const code = s.charCodeAt(i);
+    if (code >= 48 && code <= 57) continue;
+    if (code === 46 && !seenDot && i > 0 && i < len - 3) { seenDot = true; continue; }
+    return null;
+  }
   const n = Number.parseFloat(s.slice(0, -2));
   return Number.isFinite(n) && n > 0 ? n : null;
 }
 
+const FIXED_WIDTH_CACHE = new Map();
+
+function parseFixedPxWidthCached(rawWidth) {
+  if (typeof rawWidth !== 'string') return parseFixedPxWidth(rawWidth);
+  const cached = FIXED_WIDTH_CACHE.get(rawWidth);
+  if (cached !== undefined) return cached;
+  const parsed = parseFixedPxWidth(rawWidth);
+  if (FIXED_WIDTH_CACHE.size < 4096) FIXED_WIDTH_CACHE.set(rawWidth, parsed);
+  return parsed;
+}
+
 function styleHasExplicitFixedWidth(style) {
   if (!style || typeof style !== 'object') return false;
-  return parseFixedPxWidth(style.width) !== null;
+  return parseFixedPxWidthCached(style.width) !== null;
 }
 
 /**
@@ -91,9 +110,14 @@ function styleHasExplicitFixedWidth(style) {
 export function isModelNodeStyleL1Eligible(style, meta, l1Enabled = true) {
   if (!l1Enabled || !meta || !meta.isText || meta.isolationEnabled === false) return false;
   if (styleHasExplicitFixedWidth(style) === false) return false;
-  const ws = String(style.whiteSpace || '').toLowerCase();
-  if (ws !== 'nowrap') return false;
-  return true;
+  const ws = typeof style.whiteSpace === 'string' ? style.whiteSpace : String(style.whiteSpace || '');
+  if (ws.length !== 6) return false;
+  return (ws.charCodeAt(0) | 32) === 110
+    && (ws.charCodeAt(1) | 32) === 111
+    && (ws.charCodeAt(2) | 32) === 119
+    && (ws.charCodeAt(3) | 32) === 114
+    && (ws.charCodeAt(4) | 32) === 97
+    && (ws.charCodeAt(5) | 32) === 112;
 }
 
 export function isTextNodeL1Eligible(compiledNode, textSlotDef, options = {}) {
@@ -173,7 +197,12 @@ export function expandComponentsToLayoutTree(componentsOrInstances, templatesByN
       const node = compiled.nodes[ni];
       const nodeKey = `${compKey}::${node.id}`;
       const nOverride = (compOverride.nodes && compOverride.nodes[node.id]) || (layoutOverrides[nodeKey] || EMPTY_OVERRIDE);
-      const textSlotDef = (node.slots || []).find((s) => s.type === 'text');
+      let textSlotDef = null;
+      if (node.slots) {
+        for (let si = 0; si < node.slots.length; si += 1) {
+          if (node.slots[si].type === 'text') { textSlotDef = node.slots[si]; break; }
+        }
+      }
       const isText = node.kind === 'text';
       const nStyle = {};
       const positionOverride = nOverride.style && nOverride.style.position !== undefined ? nOverride.style.position : 'absolute';
@@ -226,11 +255,11 @@ export function expandComponentsToLayoutTree(componentsOrInstances, templatesByN
         }
       }
 
-      const explicitFixedWidth = parseFixedPxWidth(nStyle.width);
+      const explicitFixedWidth = parseFixedPxWidthCached(nStyle.width);
       if (isText) {
         l1Eligible = isolationEnabled
           && explicitFixedWidth !== null
-          && String(nStyle.whiteSpace || '').toLowerCase() === 'nowrap';
+          && isModelNodeStyleL1Eligible(nStyle, { isText: true, isolationEnabled: true }, true);
       }
 
       const initText = textSlotDef
@@ -430,7 +459,7 @@ export class OwnRustKernelMountController {
       const mn = model.byKey.get(key);
       if (mn && meta.isText) {
         meta.l1Eligible = isModelNodeStyleL1Eligible(mn.style, meta, this.l1Enabled);
-        meta.fixedWidthPx = parseFixedPxWidth(mn.style.width);
+        meta.fixedWidthPx = parseFixedPxWidthCached(mn.style.width);
       }
     }
   }
@@ -584,71 +613,106 @@ export class OwnRustKernelMountController {
     if (!this.drawPlan) return null;
     const rects = kernelResult.rects;
     const drawItems = [];
+    const store = this.runtime.store;
+    const glyphMetrics = this.glyphMetrics;
+    const modelByKey = kernelResult.model && kernelResult.model.byKey ? kernelResult.model.byKey : null;
+    const components = this.drawPlan.components;
 
-    for (const comp of this.drawPlan.components) {
-      const cm = this.tree.compMeta.get(comp.key);
+    for (let ci = 0; ci < components.length; ci += 1) {
+      const comp = components[ci];
+      const compKey = comp.key;
+      const cm = this.tree.compMeta.get(compKey);
       if (!cm) continue;
-      const rootBoxEntry = rects.get(comp.key);
+      const rootBoxEntry = rects.get(compKey);
       if (!rootBoxEntry) continue;
       const compScreenX = rootBoxEntry.x;
       const compScreenY = rootBoxEntry.y;
       comp.placement.x = compScreenX;
       comp.placement.y = compScreenY;
-      this.runtime.store.writeField(comp.handle, 'rect.x0', compScreenX);
-      this.runtime.store.writeField(comp.handle, 'rect.y0', compScreenY);
-      this.runtime.store.writeField(comp.handle, 'rect.x1', compScreenX + rootBoxEntry.w);
-      this.runtime.store.writeField(comp.handle, 'rect.y1', compScreenY + rootBoxEntry.h);
+      store.writeField(comp.handle, 'rect.x0', compScreenX);
+      store.writeField(comp.handle, 'rect.y0', compScreenY);
+      store.writeField(comp.handle, 'rect.x1', compScreenX + rootBoxEntry.w);
+      store.writeField(comp.handle, 'rect.y1', compScreenY + rootBoxEntry.h);
 
-      for (const n of comp.compiled.nodes) {
-        const nodeKey = `${comp.key}::${n.id}`;
-        const meta = this.tree.nodeMeta.get(nodeKey);
+      const compiledNodes = comp.compiled.nodes;
+      const bindings = comp.bindings;
+      const textValues = comp.textValues;
+      for (let ni = 0; ni < compiledNodes.length; ni += 1) {
+        const n = compiledNodes[ni];
+        const nodeKey = `${compKey}::${n.id}`;
         const b = rects.get(nodeKey);
         if (!b) continue;
         const localX = b.x - compScreenX;
         const localY = b.y - compScreenY;
-        const localBox = [localX, localY, b.w, b.h];
+        const bw = b.w;
+        const bh = b.h;
+        const localBox = [localX, localY, bw, bh];
 
         if (n.kind === 'progress') {
-          const slotDef = n.slots.find((s) => s.type === 'progress');
+          let slotDef = null;
+          if (n.slots) {
+            for (let si = 0; si < n.slots.length; si += 1) {
+              if (n.slots[si].type === 'progress') { slotDef = n.slots[si]; break; }
+            }
+          }
           if (slotDef) {
-            const progressBinding = comp.bindings.get(slotDef.name);
+            const progressBinding = bindings.get(slotDef.name);
             if (progressBinding) progressBinding.kernelBox = localBox;
           }
           const prog = comp.progressValues && slotDef && comp.progressValues.has(slotDef.name) ? comp.progressValues.get(slotDef.name) : n.initialProgress;
-          const trackR = rectFromXywh(localBox[0], localBox[1], localBox[2], localBox[3]);
+          const trackR = [localX, localY, localX + bw, localY + bh];
           const fillLocal = computeProgressBox(n, prog, localBox);
-          drawItems.push({ compKey: comp.key, nodeId: n.id, node: n, kindLabel: 'track', kind: 'track', localRect: trackR, rect: trackR, opacity: n.opacity, baseOpacity: n.opacity, kernelBox: localBox });
-          drawItems.push({ compKey: comp.key, nodeId: n.id, node: n, kindLabel: 'fill', kind: 'fill', localRect: fillLocal, rect: fillLocal, opacity: n.opacity, baseOpacity: n.opacity, kernelBox: localBox });
+          const opacity = n.opacity;
+          drawItems.push({ compKey, nodeId: n.id, node: n, kindLabel: 'track', kind: 'track', localRect: trackR, rect: trackR, opacity, baseOpacity: opacity, kernelBox: localBox });
+          drawItems.push({ compKey, nodeId: n.id, node: n, kindLabel: 'fill', kind: 'fill', localRect: fillLocal, rect: fillLocal, opacity, baseOpacity: opacity, kernelBox: localBox });
         } else if (n.kind === 'text') {
-          const textSlotDef = n.slots.find((s) => s.type === 'text');
-          const binding = textSlotDef ? comp.bindings.get(textSlotDef.name) : null;
+          let textSlotDef = null;
+          if (n.slots) {
+            for (let si = 0; si < n.slots.length; si += 1) {
+              if (n.slots[si].type === 'text') { textSlotDef = n.slots[si]; break; }
+            }
+          }
+          const binding = textSlotDef ? bindings.get(textSlotDef.name) : null;
           if (binding) binding.kernelBox = localBox;
           if (n.prototypeTextBlock) {
-            const r = rectFromXywh(localBox[0], localBox[1], localBox[2], localBox[3]);
-            drawItems.push({ compKey: comp.key, nodeId: n.id, node: n, kindLabel: 'prototypeTextBlock', localRect: r, opacity: n.opacity * 0.55, baseOpacity: n.opacity * 0.55, kernelBox: localBox });
+            const r = [localX, localY, localX + bw, localY + bh];
+            const dimmed = n.opacity * 0.55;
+            drawItems.push({ compKey, nodeId: n.id, node: n, kindLabel: 'prototypeTextBlock', localRect: r, opacity: dimmed, baseOpacity: dimmed, kernelBox: localBox });
           } else {
-            const geo = computeTextSlotGeometry(n, this.glyphMetrics, localBox);
-            const modelNode = kernelResult.model && kernelResult.model.byKey ? kernelResult.model.byKey.get(nodeKey) : null;
-            let curText = meta && meta.slotName && comp.textValues.has(meta.slotName)
-              ? comp.textValues.get(meta.slotName)
-              : undefined;
-            if (curText === undefined && modelNode && modelNode.text !== undefined) curText = modelNode.text;
+            const geo = computeTextSlotGeometry(n, glyphMetrics, localBox);
+            let curText;
+            if (binding && textValues.has(textSlotDef.name)) {
+              curText = textValues.get(textSlotDef.name);
+            } else if (textSlotDef) {
+              const meta = this.tree.nodeMeta.get(nodeKey);
+              if (meta && meta.slotName && textValues.has(meta.slotName)) curText = textValues.get(meta.slotName);
+            }
+            if (curText === undefined && modelByKey) {
+              const modelNode = modelByKey.get(nodeKey);
+              if (modelNode && modelNode.text !== undefined) curText = modelNode.text;
+            }
             if (curText === undefined) curText = n.text;
             const str = String(curText || '');
-            const codes = [];
-            for (let i = 0; i < str.length && codes.length < geo.maxChars; i += 1) {
+            const maxChars = geo.maxChars;
+            const codes = new Array(maxChars);
+            let codesLen = 0;
+            for (let i = 0; i < str.length && codesLen < maxChars; i += 1) {
               const gi = glyphSlotIndex(str.charCodeAt(i));
-              if (gi >= 0) codes.push(gi);
+              if (gi >= 0) codes[codesLen++] = gi;
             }
+            codes.length = codesLen;
             const quadW = geo.quadW;
             const quadH = geo.quadH;
             const startY = geo.startY;
-            for (let q = 0; q < geo.maxChars; q += 1) {
-              const gx = geo.baseX + q * geo.stepX;
-              const active = q < codes.length;
+            const baseX = geo.baseX;
+            const stepX = geo.stepX;
+            const opacity = n.opacity;
+            for (let q = 0; q < maxChars; q += 1) {
+              const gx = baseX + q * stepX;
+              const active = q < codesLen;
               const quadRect = [gx, startY, gx + quadW, startY + quadH];
               drawItems.push({
-                compKey: comp.key,
+                compKey,
                 nodeId: n.id,
                 node: n,
                 kindLabel: 'glyph',
@@ -658,16 +722,16 @@ export class OwnRustKernelMountController {
                 active,
                 localRect: quadRect,
                 rect: quadRect,
-                opacity: n.opacity,
-                baseOpacity: n.opacity,
+                opacity,
+                baseOpacity: opacity,
                 kernelBox: localBox,
               });
             }
           }
         } else {
-          const r = rectFromXywh(localBox[0], localBox[1], localBox[2], localBox[3]);
+          const r = [localX, localY, localX + bw, localY + bh];
           const label = n.kind === 'ring' ? 'ring' : (n.kind === 'gradient' ? 'gradient' : 'rect');
-          drawItems.push({ compKey: comp.key, nodeId: n.id, node: n, kindLabel: label, kind: n.kind, localRect: r, opacity: n.opacity, baseOpacity: n.opacity, kernelBox: localBox });
+          drawItems.push({ compKey, nodeId: n.id, node: n, kindLabel: label, kind: n.kind, localRect: r, opacity: n.opacity, baseOpacity: n.opacity, kernelBox: localBox });
         }
       }
     }
@@ -708,7 +772,7 @@ export class OwnRustKernelMountController {
 
     // LIVE style check against the authoritative bridge model (never a mount-time snapshot boolean):
     // width must be a concrete px length (no 'auto', undefined, %, etc.) and whiteSpace must be 'nowrap'.
-    const fixedPx = parseFixedPxWidth(style.width);
+    const fixedPx = parseFixedPxWidthCached(style.width);
     if (fixedPx === null) {
       meta.l1Eligible = false;
       return { allowed: false, tier: 2, reason: 'kernel-node-width-not-fixed', fixedW, naturalWidth: NaN };
