@@ -14,7 +14,7 @@
 
 import path from 'node:path';
 
-export const EVIDENCE_SCHEMA_VERSION = 'wx-evidence-prep/1';
+export const EVIDENCE_SCHEMA_VERSION = 'wx-evidence-prep/2';
 
 /** 四层证据缺口清单（依据 docs/07 §8.2、§8.3 编写；每项标明当前可达层级与待验层级）。
  *  layer 取值：'L1-mock-verifiable' | 'L3-simulator-needed' | 'L4-real-device-only'。
@@ -34,8 +34,8 @@ export function buildEvidenceGapChecklist() {
       topic: '包体 fail 门（主包/总包/分包上限）',
       layer: 'L1-mock-verifiable',
       status: 'covered-by-existing-tool',
-      detail: 'L1 静态字节层已由 audit/tools/wx-package-gate（M85/M116/M117，M215 加固）提供 fail 级硬门：主包 ≤4 MiB、总 ≤30 MiB、独立分包 ≤4 MiB（官方硬限），普通分包工程预算 ≤4 MiB 默认 fail；解析 game.json subpackages、按真实路径归属未压缩字节、硬 fail 退出码 1（禁止放宽阈值）。Web site 试算结果通过本报告 packageGateTrial 字段如实引用（非微信开发者工具分包产物）：L3 模拟器分包加载与 L4 真机/上传后台编译后包体仍待验。',
-      refs: ['audit/tools/wx-package-gate/package-gate.mjs', 'audit/tools/wx-package-gate/run-matrix.mjs', 'docs/07:42-73'],
+      detail: 'L1 静态字节层已由 audit/tools/wx-package-gate（M85/M116/M117，M215 加固）提供 fail 级硬门：主包 ≤4 MiB、总 ≤30 MiB、独立分包 ≤4 MiB（官方硬限），普通分包工程预算 ≤4 MiB 默认 fail；解析 game.json subpackages、按真实路径归属未压缩字节、硬 fail 退出码 1（禁止放宽阈值）。Web site 试算结果通过本报告 packageGateTrial 字段如实引用（非微信开发者工具分包产物）；真合集 minigame-1 的静态包门结果通过本报告 realCollectionStaticGate 字段记录（标注来源与层级 L1-static-bytes，不冒充 L3/L4）：L3 模拟器分包加载与 L4 真机/上传后台编译后包体仍待验。',
+      refs: ['audit/tools/wx-package-gate/package-gate.mjs', 'audit/tools/wx-package-gate/run-matrix.mjs', 'docs/07:42-73', 'docs/07:460'],
     },
     {
       id: 'EV-SYS-01',
@@ -170,6 +170,51 @@ function normalizePackageGateTrial(input) {
   };
 }
 
+/** 真合集静态包门记录（M276）：只记录调用方提供的真微信合集
+ *  （minigame-1）静态字节门读数，恒标 evidenceLayer='L1-static-bytes'、
+ *  realDeviceVerified/simulatorVerified=false。绝不冒称 L3 模拟器或 L4 真机
+ *  通过；未提供输入时返回 status='not-provided'，不伪造任何字节数。 */
+export function normalizeRealCollectionStaticGate(input) {
+  if (!input) {
+    return {
+      status: 'not-provided',
+      evidenceLayer: 'L1-static-bytes',
+      realDeviceVerified: false,
+      simulatorVerified: false,
+      note: '调用方未提供真合集静态包门结果（如 minigame-1 的 --dir 复测读数）；本函数不伪造字节数。真合集静态门只证 L1-static-bytes 层字节合规，不能冒充 L3 模拟器加载或 L4 真机结论（docs/07 §8.2）。',
+      source: null,
+      measuredAt: null,
+      mainBytes: null,
+      totalBytes: null,
+      subpackages: [],
+      subpackagePassCount: null,
+      subpackageFailCount: null,
+      pass: null,
+    };
+  }
+  const subs = Array.isArray(input.subpackages) ? input.subpackages : [];
+  const sourceText = input.source ? String(input.source) : '';
+  const sourceLabel = sourceText ? sourceText.split('（')[0].trim() : '';
+  const defaultNote = sourceLabel
+    ? `真合集静态包门（${sourceLabel}）按 game.json subpackages 归属的静态未压缩字节门读数；只证 L1-static-bytes 静态合规，不冒充 L3 模拟器分包加载或 L4 真机结论（docs/07 §8.2）。`
+    : '真合集静态包门（未记录来源）的静态未压缩字节门读数；只证 L1-static-bytes 静态合规，不冒充 L3 模拟器分包加载或 L4 真机结论（docs/07 §8.2）。';
+  return {
+    status: input.status || 'measured',
+    evidenceLayer: 'L1-static-bytes',
+    realDeviceVerified: false,
+    simulatorVerified: false,
+    note: input.note || defaultNote,
+    source: input.source || null,
+    measuredAt: input.measuredAt || null,
+    mainBytes: typeof input.mainBytes === 'number' ? input.mainBytes : null,
+    totalBytes: typeof input.totalBytes === 'number' ? input.totalBytes : null,
+    subpackages: subs,
+    subpackagePassCount: subs.filter((s) => s && s.pass === true).length,
+    subpackageFailCount: subs.filter((s) => s && s.pass === false).length,
+    pass: typeof input.pass === 'boolean' ? input.pass : null,
+  };
+}
+
 /** 组装完整证据检查清单对象（JSON 落盘形态）。全部字段确定性排序（API 名、游戏 id、规则 id）。 */
 export function buildEvidenceChecklist({
   enumeration,
@@ -178,6 +223,7 @@ export function buildEvidenceChecklist({
   gamesRootLabel,
   gamesRootSource = null,
   packageGateTrial = null,
+  realCollectionStaticGate = null,
   sourceRevision = null,
   generatedAt,
 }) {
@@ -201,6 +247,7 @@ export function buildEvidenceChecklist({
   }
 
   const normalizedTrial = normalizePackageGateTrial(packageGateTrial);
+  const normalizedRealGate = normalizeRealCollectionStaticGate(realCollectionStaticGate);
   const evidenceLayers = {
     'L1-mock': {
       reportTag: '[证据层级: L1-mock]',
@@ -303,10 +350,10 @@ export function buildEvidenceChecklist({
   return {
     schemaVersion: EVIDENCE_SCHEMA_VERSION,
     mission: 'M128',
-    updatedBy: 'M215',
+    updatedBy: 'M276',
     sourceRevision: sourceRevision || null,
     title: 'WX 胶囊与渲染层证据准备清单（离线准备，不含任何真机数字）',
-    evidencePolicy: 'docs/07 §8.2 四层铁律：浏览器 mock < 插件 H5 < 开发者工具模拟器 < 真机用户亲验；本报告全部结论停留在 L1 静态文件层（非 L1-mock 运行时），L1-mock/L3/L4 运行层均未执行并显式标 pending/not-executed，未验层不得冒称通过。',
+    evidencePolicy: 'docs/07 §8.2 四层铁律：浏览器 mock < 插件 H5 < 开发者工具模拟器 < 真机用户亲验；本报告全部结论停留在 L1 静态文件层（非 L1-mock 运行时），L1-mock/L3/L4 运行层均未执行并显式标 pending/not-executed，未验层不得冒称通过。真合集静态包门只证 L1-static-bytes 字节合规，与 9 款 Web site 试算分开记录，禁止冒充 L3/L4 分包通过。',
     generatedAt: generatedAt || null,
     gamesRootLabel: gamesRootLabel || null,
     gamesRootSource: gamesRootSource || null,
@@ -314,9 +361,10 @@ export function buildEvidenceChecklist({
     simulatorVerified: false,
     evidenceLayers,
     packageGateTrial: normalizedTrial,
+    realCollectionStaticGate: normalizedRealGate,
     scope: {
-      writePaths: ['audit/tools/wx-evidence-prep/**', 'audit/tools/wx-package-gate/**', 'audit/test/wx-evidence-prep/**', 'audit/test/wx-package-gate/**'],
-      readOnlySources: ['audit/src', 'audit/crates', 'games/<id>/site（只读扫描，不写游戏文件）', 'typora-wt-audit/tools/wx-smoke.mjs（只读核对 mock API 名单）'],
+      writePaths: ['audit/tools/wx-evidence-prep/**', 'audit/tools/wx-package-gate/**', 'audit/test/wx-evidence-prep/**', 'audit/test/wx-package-gate/**', 'audit/reports/wx-evidence-prep/**', 'audit/reports/wx-package-gate/**'],
+      readOnlySources: ['audit/src', 'audit/crates', 'games/<id>/site（只读扫描，不写游戏文件）', 'typora-wt-audit/tools/wx-smoke.mjs（只读核对 mock API 名单）', '真微信合集目录 minigame-1（只读静态字节门复测，不写工程文件）'],
       neverModified: ['games/** 源码', 'audit/src/**', 'package.json', 'docs/**', '已落盘 reports JSON（除非通过正式 CLI 生成，绝不手改数字）'],
     },
     evidenceGaps: gaps,
@@ -389,7 +437,7 @@ function mdEscapeCell(text) {
 /** 把清单对象渲染为 Markdown 报告（确定性输出：同样输入同样文本）。 */
 export function formatEvidenceChecklistMarkdown(report) {
   const lines = [];
-  lines.push('# WX 胶囊与渲染层证据准备清单（M128 离线准备，M215 字段对齐）');
+  lines.push('# WX 胶囊与渲染层证据准备清单（M128 离线准备，M276 真合集静态门分开记录）');
   lines.push('');
   lines.push(`> schema: \`${report.schemaVersion}\`；生成时间: \`${report.generatedAt || '（未记录）'}\`；游戏根标记: \`${report.gamesRootLabel || '（未记录）'}\`（来源：${report.gamesRootSource || '未指定'}）`);
   lines.push('>');
@@ -435,6 +483,26 @@ export function formatEvidenceChecklistMarkdown(report) {
       }
       for (const r of [...(t.extraToolPages || []), ...(t.games || [])].filter((x) => x.status !== 'measured')) {
         lines.push(`| ${r.gameId} | ${r.scope || 'game'} | ${r.status} | — | — | — |`);
+      }
+    }
+    lines.push('');
+  }
+  if (report.realCollectionStaticGate) {
+    const g = report.realCollectionStaticGate;
+    lines.push('## 真合集静态包门（与 9 款 Web 试算分开记录，非 L3/L4 结论）');
+    lines.push('');
+    lines.push(`- 证据层级: \`${g.evidenceLayer}\`（realDeviceVerified=false，simulatorVerified=false）；状态: \`${g.status}\``);
+    lines.push(`- 说明：${g.note}`);
+    if (g.status === 'measured') {
+      lines.push(`- 来源: ${g.source || '（未记录）'}；实测时间: ${g.measuredAt || '（未记录）'}`);
+      lines.push(`- 主包: ${g.mainBytes} B；总包: ${g.totalBytes} B；分包 PASS ${g.subpackagePassCount} / FAIL ${g.subpackageFailCount}（共 ${g.subpackages.length} 个）；整体静态门: **${g.pass ? 'PASS' : 'FAIL'}**（仅 L1-static-bytes）。`);
+      if (g.subpackages.length > 0) {
+        lines.push('');
+        lines.push('| 分包 | 字节 | 判定 |');
+        lines.push('| --- | ---: | --- |');
+        for (const s of g.subpackages) {
+          lines.push(`| ${mdEscapeCell(s.name || s.root || '')} | ${s.bytes} | **${s.pass ? 'PASS' : 'FAIL'}** |`);
+        }
       }
     }
     lines.push('');

@@ -64,7 +64,7 @@ test('报告组装：counts 与各分项一致，Markdown 确定性（同输入�
       gamesRootLabel: 'games',
       generatedAt: '2026-12-25T00:00:00.000Z',
     });
-    assert.equal(report.schemaVersion, 'wx-evidence-prep/1');
+    assert.equal(report.schemaVersion, 'wx-evidence-prep/2');
     assert.equal(report.counts.apiEntries, enumeration.apiCount);
     assert.equal(report.counts.stubMissingCount, completeness.missingCount);
     assert.ok(report.counts.stubMissingCount >= 2, '桩缺失计数应非零（audit 无真 stub 时）');
@@ -84,10 +84,10 @@ test('报告组装：counts 与各分项一致，Markdown 确定性（同输入�
 });
 
 test('CLI 参数解析：未知参数拒绝，--out/--games-root 支持 = 与空格两种写法', () => {
-  assert.deepEqual(parseCheckWxEvidenceArgs([]), { out: null, gamesRoot: null, help: false });
+  assert.deepEqual(parseCheckWxEvidenceArgs([]), { out: null, gamesRoot: null, realCollectionDir: null, help: false });
   assert.deepEqual(
     parseCheckWxEvidenceArgs(['--out', 'out-dir', '--games-root=D:/games']),
-    { out: 'out-dir', gamesRoot: 'D:/games', help: false },
+    { out: 'out-dir', gamesRoot: 'D:/games', realCollectionDir: null, help: false },
   );
   assert.throws(() => parseCheckWxEvidenceArgs(['--bogus']), /未知参数/);
   assert.throws(() => parseCheckWxEvidenceArgs(['--out']), /缺少有效取值/);
@@ -126,7 +126,7 @@ test('CLI 端到端：临时 out 目录落盘 JSON+MD，JSON 可解析且 counts
     assert.ok(fs.existsSync(jsonPath));
     assert.ok(fs.existsSync(mdPath));
     const report = JSON.parse(fs.readFileSync(jsonPath, 'utf8'));
-    assert.equal(report.schemaVersion, 'wx-evidence-prep/1');
+    assert.equal(report.schemaVersion, 'wx-evidence-prep/2');
     assert.equal(report.counts.evidenceGapItems, 12);
     assert.equal(report.capsuleAudits.length, 9);
     assert.equal(report.wxApiAudit.scannedFileCount > 0, true, '应扫到 audit/src+crates 文件');

@@ -1,14 +1,898 @@
 {
-  "schemaVersion": "wx-package-matrix/1",
-  "generatedAt": "2026-12-25T01:27:05.487Z",
+  "schemaVersion": "wx-package-matrix/2",
+  "generatedAt": "2026-12-25T14:29:26.964Z",
   "generatedBy": "audit/tools/wx-package-gate/run-matrix.mjs (script-computed; numbers must not be hand-edited)",
   "artifactKind": "Web site directory (games/<id>/site), NOT a real WX developer-tools package. No game.json/app.json manifest exists in any Web artifact, so every file is attributed to the main package. Volumes are trial estimates under WX limits; they do NOT constitute a real-device subpackage gate pass.",
-  "gamesRoot": "D:/Projects2027/lowpoly-game/games",
+  "evidenceLayer": "L1-static-web-site-trial",
+  "scopeNote": "本矩阵（schema wx-package-matrix/2）的 rows 是 9 款游戏 Web site 试算（kind=web-site-trial，恒标 L1-static-web-site-trial），与真微信合集（minigame-1）静态包门分开记录：真合集静态门由 check-wx-evidence.mjs --real-collection-dir 实测并记入 wx-evidence-checklist.json 的 realCollectionStaticGate（层级 L1-static-bytes，主包/总包/9 分包逐项）。两者都只是 L1 静态字节层结论，不得互相冒充，更不得冒充 L3 模拟器或 L4 真机分包通过（docs/07 §8.2、§8.3）。",
+  "realDeviceVerified": false,
+  "simulatorVerified": false,
+  "gamesRoot": "D:\\Projects2027\\lowpoly-game\\games",
   "limits": {
     "mainBytes": 4194304,
     "totalBytes": 31457280,
     "subpackageBytes": 4194304,
     "independentSubpackageBytes": 4194304
+  },
+  "m3GoNoGoTemplate": {
+    "schemaVersion": "wx-m3-gonogo-template/1",
+    "generatedBy": "audit/tools/wx-package-gate/run-matrix.mjs buildM3GoNoGoTemplate (M276; empty template, no verdict pre-filled)",
+    "purpose": "M3 逐款 Go/No-Go 空矩阵模板：只提供逐款 × 检查项的待验结构；全部恒为 pending/unverified，不升级任何结论。须在 L1-static-bytes / L3-simulator / L4-real-device 对应层级实测后由后续任务回填（docs/07 §8.2、§8.3）。",
+    "evidencePolicy": "Web site 试算（L1-static-web-site-trial）与真合集静态包门（L1-static-bytes）均不得冒充逐款 Go 结论；Go 必须逐项有对应层级实测证据，任一 check 未验则该款保持 No-Go/pending（docs/07 §8.2 四层不可僭越）。",
+    "overallVerdict": "pending",
+    "checks": [
+      {
+        "id": "pkg-static-bytes",
+        "topic": "包体静态字节门（主包/总包/分包未压缩字节 ≤ 硬限）",
+        "requiredLayer": "L1-static-bytes",
+        "requiredLayers": [
+          "L1-static-bytes"
+        ]
+      },
+      {
+        "id": "pkg-simulator-load",
+        "topic": "L3 模拟器分包加载与 game.js require 解析",
+        "requiredLayer": "L3-simulator",
+        "requiredLayers": [
+          "L3-simulator"
+        ]
+      },
+      {
+        "id": "jsvm-globals",
+        "topic": "JSVM 全局缺失与禁 eval/Function（TextEncoder/Path2D/Promise 时序）",
+        "requiredLayer": "L4-real-device",
+        "requiredLayers": [
+          "L4-real-device"
+        ]
+      },
+      {
+        "id": "wasm-instantiate",
+        "topic": "WXWebAssembly 包路径 instantiate（.wasm/.wasm.br、无 ?v=）",
+        "requiredLayer": "L3-simulator",
+        "requiredLayers": [
+          "L3-simulator"
+        ]
+      },
+      {
+        "id": "webgl-matrix",
+        "topic": "WebGL2/强制 WebGL1 可用性矩阵与单批实例数",
+        "requiredLayer": "L4-real-device",
+        "requiredLayers": [
+          "L4-real-device"
+        ]
+      },
+      {
+        "id": "gl-state-sync",
+        "topic": "共享 GL 上下文状态同步（ELEMENT_ARRAY_BUFFER null、WebGL1 顶点属性快照）",
+        "requiredLayer": "L4-real-device",
+        "requiredLayers": [
+          "L4-real-device"
+        ]
+      },
+      {
+        "id": "image-chain",
+        "topic": "图片链路（createImage 分包路径、SVG base64、禁 WebP、晚到局部更新）",
+        "requiredLayer": "L4-real-device",
+        "requiredLayers": [
+          "L4-real-device"
+        ]
+      },
+      {
+        "id": "font-text",
+        "topic": "字体与文本（wx.loadFont 返回、行高对拍、定宽数字槽、getTextLineHeight 耗时）",
+        "requiredLayer": "L4-real-device",
+        "requiredLayers": [
+          "L4-real-device"
+        ]
+      },
+      {
+        "id": "capsule-avoidance",
+        "topic": "胶囊避让（wx.getMenuButtonBoundingClientRect 实测 rect 回归）",
+        "requiredLayer": "L4-real-device",
+        "requiredLayers": [
+          "L4-real-device"
+        ]
+      },
+      {
+        "id": "system-info",
+        "topic": "wx.getSystemInfoSync 返回形态（safeArea/pixelRatio/benchmarkLevel）",
+        "requiredLayer": "L4-real-device",
+        "requiredLayers": [
+          "L4-real-device"
+        ]
+      }
+    ],
+    "rows": [
+      {
+        "gameId": "boxhead",
+        "scope": "game",
+        "verdict": "pending",
+        "checks": [
+          {
+            "id": "pkg-static-bytes",
+            "topic": "包体静态字节门（主包/总包/分包未压缩字节 ≤ 硬限）",
+            "requiredLayer": "L1-static-bytes",
+            "status": "unverified",
+            "verdict": "pending",
+            "evidence": null
+          },
+          {
+            "id": "pkg-simulator-load",
+            "topic": "L3 模拟器分包加载与 game.js require 解析",
+            "requiredLayer": "L3-simulator",
+            "status": "unverified",
+            "verdict": "pending",
+            "evidence": null
+          },
+          {
+            "id": "jsvm-globals",
+            "topic": "JSVM 全局缺失与禁 eval/Function（TextEncoder/Path2D/Promise 时序）",
+            "requiredLayer": "L4-real-device",
+            "status": "unverified",
+            "verdict": "pending",
+            "evidence": null
+          },
+          {
+            "id": "wasm-instantiate",
+            "topic": "WXWebAssembly 包路径 instantiate（.wasm/.wasm.br、无 ?v=）",
+            "requiredLayer": "L3-simulator",
+            "status": "unverified",
+            "verdict": "pending",
+            "evidence": null
+          },
+          {
+            "id": "webgl-matrix",
+            "topic": "WebGL2/强制 WebGL1 可用性矩阵与单批实例数",
+            "requiredLayer": "L4-real-device",
+            "status": "unverified",
+            "verdict": "pending",
+            "evidence": null
+          },
+          {
+            "id": "gl-state-sync",
+            "topic": "共享 GL 上下文状态同步（ELEMENT_ARRAY_BUFFER null、WebGL1 顶点属性快照）",
+            "requiredLayer": "L4-real-device",
+            "status": "unverified",
+            "verdict": "pending",
+            "evidence": null
+          },
+          {
+            "id": "image-chain",
+            "topic": "图片链路（createImage 分包路径、SVG base64、禁 WebP、晚到局部更新）",
+            "requiredLayer": "L4-real-device",
+            "status": "unverified",
+            "verdict": "pending",
+            "evidence": null
+          },
+          {
+            "id": "font-text",
+            "topic": "字体与文本（wx.loadFont 返回、行高对拍、定宽数字槽、getTextLineHeight 耗时）",
+            "requiredLayer": "L4-real-device",
+            "status": "unverified",
+            "verdict": "pending",
+            "evidence": null
+          },
+          {
+            "id": "capsule-avoidance",
+            "topic": "胶囊避让（wx.getMenuButtonBoundingClientRect 实测 rect 回归）",
+            "requiredLayer": "L4-real-device",
+            "status": "unverified",
+            "verdict": "pending",
+            "evidence": null
+          },
+          {
+            "id": "system-info",
+            "topic": "wx.getSystemInfoSync 返回形态（safeArea/pixelRatio/benchmarkLevel）",
+            "requiredLayer": "L4-real-device",
+            "status": "unverified",
+            "verdict": "pending",
+            "evidence": null
+          }
+        ]
+      },
+      {
+        "gameId": "brick-breaker",
+        "scope": "game",
+        "verdict": "pending",
+        "checks": [
+          {
+            "id": "pkg-static-bytes",
+            "topic": "包体静态字节门（主包/总包/分包未压缩字节 ≤ 硬限）",
+            "requiredLayer": "L1-static-bytes",
+            "status": "unverified",
+            "verdict": "pending",
+            "evidence": null
+          },
+          {
+            "id": "pkg-simulator-load",
+            "topic": "L3 模拟器分包加载与 game.js require 解析",
+            "requiredLayer": "L3-simulator",
+            "status": "unverified",
+            "verdict": "pending",
+            "evidence": null
+          },
+          {
+            "id": "jsvm-globals",
+            "topic": "JSVM 全局缺失与禁 eval/Function（TextEncoder/Path2D/Promise 时序）",
+            "requiredLayer": "L4-real-device",
+            "status": "unverified",
+            "verdict": "pending",
+            "evidence": null
+          },
+          {
+            "id": "wasm-instantiate",
+            "topic": "WXWebAssembly 包路径 instantiate（.wasm/.wasm.br、无 ?v=）",
+            "requiredLayer": "L3-simulator",
+            "status": "unverified",
+            "verdict": "pending",
+            "evidence": null
+          },
+          {
+            "id": "webgl-matrix",
+            "topic": "WebGL2/强制 WebGL1 可用性矩阵与单批实例数",
+            "requiredLayer": "L4-real-device",
+            "status": "unverified",
+            "verdict": "pending",
+            "evidence": null
+          },
+          {
+            "id": "gl-state-sync",
+            "topic": "共享 GL 上下文状态同步（ELEMENT_ARRAY_BUFFER null、WebGL1 顶点属性快照）",
+            "requiredLayer": "L4-real-device",
+            "status": "unverified",
+            "verdict": "pending",
+            "evidence": null
+          },
+          {
+            "id": "image-chain",
+            "topic": "图片链路（createImage 分包路径、SVG base64、禁 WebP、晚到局部更新）",
+            "requiredLayer": "L4-real-device",
+            "status": "unverified",
+            "verdict": "pending",
+            "evidence": null
+          },
+          {
+            "id": "font-text",
+            "topic": "字体与文本（wx.loadFont 返回、行高对拍、定宽数字槽、getTextLineHeight 耗时）",
+            "requiredLayer": "L4-real-device",
+            "status": "unverified",
+            "verdict": "pending",
+            "evidence": null
+          },
+          {
+            "id": "capsule-avoidance",
+            "topic": "胶囊避让（wx.getMenuButtonBoundingClientRect 实测 rect 回归）",
+            "requiredLayer": "L4-real-device",
+            "status": "unverified",
+            "verdict": "pending",
+            "evidence": null
+          },
+          {
+            "id": "system-info",
+            "topic": "wx.getSystemInfoSync 返回形态（safeArea/pixelRatio/benchmarkLevel）",
+            "requiredLayer": "L4-real-device",
+            "status": "unverified",
+            "verdict": "pending",
+            "evidence": null
+          }
+        ]
+      },
+      {
+        "gameId": "clash-royale",
+        "scope": "game",
+        "verdict": "pending",
+        "checks": [
+          {
+            "id": "pkg-static-bytes",
+            "topic": "包体静态字节门（主包/总包/分包未压缩字节 ≤ 硬限）",
+            "requiredLayer": "L1-static-bytes",
+            "status": "unverified",
+            "verdict": "pending",
+            "evidence": null
+          },
+          {
+            "id": "pkg-simulator-load",
+            "topic": "L3 模拟器分包加载与 game.js require 解析",
+            "requiredLayer": "L3-simulator",
+            "status": "unverified",
+            "verdict": "pending",
+            "evidence": null
+          },
+          {
+            "id": "jsvm-globals",
+            "topic": "JSVM 全局缺失与禁 eval/Function（TextEncoder/Path2D/Promise 时序）",
+            "requiredLayer": "L4-real-device",
+            "status": "unverified",
+            "verdict": "pending",
+            "evidence": null
+          },
+          {
+            "id": "wasm-instantiate",
+            "topic": "WXWebAssembly 包路径 instantiate（.wasm/.wasm.br、无 ?v=）",
+            "requiredLayer": "L3-simulator",
+            "status": "unverified",
+            "verdict": "pending",
+            "evidence": null
+          },
+          {
+            "id": "webgl-matrix",
+            "topic": "WebGL2/强制 WebGL1 可用性矩阵与单批实例数",
+            "requiredLayer": "L4-real-device",
+            "status": "unverified",
+            "verdict": "pending",
+            "evidence": null
+          },
+          {
+            "id": "gl-state-sync",
+            "topic": "共享 GL 上下文状态同步（ELEMENT_ARRAY_BUFFER null、WebGL1 顶点属性快照）",
+            "requiredLayer": "L4-real-device",
+            "status": "unverified",
+            "verdict": "pending",
+            "evidence": null
+          },
+          {
+            "id": "image-chain",
+            "topic": "图片链路（createImage 分包路径、SVG base64、禁 WebP、晚到局部更新）",
+            "requiredLayer": "L4-real-device",
+            "status": "unverified",
+            "verdict": "pending",
+            "evidence": null
+          },
+          {
+            "id": "font-text",
+            "topic": "字体与文本（wx.loadFont 返回、行高对拍、定宽数字槽、getTextLineHeight 耗时）",
+            "requiredLayer": "L4-real-device",
+            "status": "unverified",
+            "verdict": "pending",
+            "evidence": null
+          },
+          {
+            "id": "capsule-avoidance",
+            "topic": "胶囊避让（wx.getMenuButtonBoundingClientRect 实测 rect 回归）",
+            "requiredLayer": "L4-real-device",
+            "status": "unverified",
+            "verdict": "pending",
+            "evidence": null
+          },
+          {
+            "id": "system-info",
+            "topic": "wx.getSystemInfoSync 返回形态（safeArea/pixelRatio/benchmarkLevel）",
+            "requiredLayer": "L4-real-device",
+            "status": "unverified",
+            "verdict": "pending",
+            "evidence": null
+          }
+        ]
+      },
+      {
+        "gameId": "crossy-road",
+        "scope": "game",
+        "verdict": "pending",
+        "checks": [
+          {
+            "id": "pkg-static-bytes",
+            "topic": "包体静态字节门（主包/总包/分包未压缩字节 ≤ 硬限）",
+            "requiredLayer": "L1-static-bytes",
+            "status": "unverified",
+            "verdict": "pending",
+            "evidence": null
+          },
+          {
+            "id": "pkg-simulator-load",
+            "topic": "L3 模拟器分包加载与 game.js require 解析",
+            "requiredLayer": "L3-simulator",
+            "status": "unverified",
+            "verdict": "pending",
+            "evidence": null
+          },
+          {
+            "id": "jsvm-globals",
+            "topic": "JSVM 全局缺失与禁 eval/Function（TextEncoder/Path2D/Promise 时序）",
+            "requiredLayer": "L4-real-device",
+            "status": "unverified",
+            "verdict": "pending",
+            "evidence": null
+          },
+          {
+            "id": "wasm-instantiate",
+            "topic": "WXWebAssembly 包路径 instantiate（.wasm/.wasm.br、无 ?v=）",
+            "requiredLayer": "L3-simulator",
+            "status": "unverified",
+            "verdict": "pending",
+            "evidence": null
+          },
+          {
+            "id": "webgl-matrix",
+            "topic": "WebGL2/强制 WebGL1 可用性矩阵与单批实例数",
+            "requiredLayer": "L4-real-device",
+            "status": "unverified",
+            "verdict": "pending",
+            "evidence": null
+          },
+          {
+            "id": "gl-state-sync",
+            "topic": "共享 GL 上下文状态同步（ELEMENT_ARRAY_BUFFER null、WebGL1 顶点属性快照）",
+            "requiredLayer": "L4-real-device",
+            "status": "unverified",
+            "verdict": "pending",
+            "evidence": null
+          },
+          {
+            "id": "image-chain",
+            "topic": "图片链路（createImage 分包路径、SVG base64、禁 WebP、晚到局部更新）",
+            "requiredLayer": "L4-real-device",
+            "status": "unverified",
+            "verdict": "pending",
+            "evidence": null
+          },
+          {
+            "id": "font-text",
+            "topic": "字体与文本（wx.loadFont 返回、行高对拍、定宽数字槽、getTextLineHeight 耗时）",
+            "requiredLayer": "L4-real-device",
+            "status": "unverified",
+            "verdict": "pending",
+            "evidence": null
+          },
+          {
+            "id": "capsule-avoidance",
+            "topic": "胶囊避让（wx.getMenuButtonBoundingClientRect 实测 rect 回归）",
+            "requiredLayer": "L4-real-device",
+            "status": "unverified",
+            "verdict": "pending",
+            "evidence": null
+          },
+          {
+            "id": "system-info",
+            "topic": "wx.getSystemInfoSync 返回形态（safeArea/pixelRatio/benchmarkLevel）",
+            "requiredLayer": "L4-real-device",
+            "status": "unverified",
+            "verdict": "pending",
+            "evidence": null
+          }
+        ]
+      },
+      {
+        "gameId": "flippy-knife",
+        "scope": "game",
+        "verdict": "pending",
+        "checks": [
+          {
+            "id": "pkg-static-bytes",
+            "topic": "包体静态字节门（主包/总包/分包未压缩字节 ≤ 硬限）",
+            "requiredLayer": "L1-static-bytes",
+            "status": "unverified",
+            "verdict": "pending",
+            "evidence": null
+          },
+          {
+            "id": "pkg-simulator-load",
+            "topic": "L3 模拟器分包加载与 game.js require 解析",
+            "requiredLayer": "L3-simulator",
+            "status": "unverified",
+            "verdict": "pending",
+            "evidence": null
+          },
+          {
+            "id": "jsvm-globals",
+            "topic": "JSVM 全局缺失与禁 eval/Function（TextEncoder/Path2D/Promise 时序）",
+            "requiredLayer": "L4-real-device",
+            "status": "unverified",
+            "verdict": "pending",
+            "evidence": null
+          },
+          {
+            "id": "wasm-instantiate",
+            "topic": "WXWebAssembly 包路径 instantiate（.wasm/.wasm.br、无 ?v=）",
+            "requiredLayer": "L3-simulator",
+            "status": "unverified",
+            "verdict": "pending",
+            "evidence": null
+          },
+          {
+            "id": "webgl-matrix",
+            "topic": "WebGL2/强制 WebGL1 可用性矩阵与单批实例数",
+            "requiredLayer": "L4-real-device",
+            "status": "unverified",
+            "verdict": "pending",
+            "evidence": null
+          },
+          {
+            "id": "gl-state-sync",
+            "topic": "共享 GL 上下文状态同步（ELEMENT_ARRAY_BUFFER null、WebGL1 顶点属性快照）",
+            "requiredLayer": "L4-real-device",
+            "status": "unverified",
+            "verdict": "pending",
+            "evidence": null
+          },
+          {
+            "id": "image-chain",
+            "topic": "图片链路（createImage 分包路径、SVG base64、禁 WebP、晚到局部更新）",
+            "requiredLayer": "L4-real-device",
+            "status": "unverified",
+            "verdict": "pending",
+            "evidence": null
+          },
+          {
+            "id": "font-text",
+            "topic": "字体与文本（wx.loadFont 返回、行高对拍、定宽数字槽、getTextLineHeight 耗时）",
+            "requiredLayer": "L4-real-device",
+            "status": "unverified",
+            "verdict": "pending",
+            "evidence": null
+          },
+          {
+            "id": "capsule-avoidance",
+            "topic": "胶囊避让（wx.getMenuButtonBoundingClientRect 实测 rect 回归）",
+            "requiredLayer": "L4-real-device",
+            "status": "unverified",
+            "verdict": "pending",
+            "evidence": null
+          },
+          {
+            "id": "system-info",
+            "topic": "wx.getSystemInfoSync 返回形态（safeArea/pixelRatio/benchmarkLevel）",
+            "requiredLayer": "L4-real-device",
+            "status": "unverified",
+            "verdict": "pending",
+            "evidence": null
+          }
+        ]
+      },
+      {
+        "gameId": "fruit-ninja",
+        "scope": "game",
+        "verdict": "pending",
+        "checks": [
+          {
+            "id": "pkg-static-bytes",
+            "topic": "包体静态字节门（主包/总包/分包未压缩字节 ≤ 硬限）",
+            "requiredLayer": "L1-static-bytes",
+            "status": "unverified",
+            "verdict": "pending",
+            "evidence": null
+          },
+          {
+            "id": "pkg-simulator-load",
+            "topic": "L3 模拟器分包加载与 game.js require 解析",
+            "requiredLayer": "L3-simulator",
+            "status": "unverified",
+            "verdict": "pending",
+            "evidence": null
+          },
+          {
+            "id": "jsvm-globals",
+            "topic": "JSVM 全局缺失与禁 eval/Function（TextEncoder/Path2D/Promise 时序）",
+            "requiredLayer": "L4-real-device",
+            "status": "unverified",
+            "verdict": "pending",
+            "evidence": null
+          },
+          {
+            "id": "wasm-instantiate",
+            "topic": "WXWebAssembly 包路径 instantiate（.wasm/.wasm.br、无 ?v=）",
+            "requiredLayer": "L3-simulator",
+            "status": "unverified",
+            "verdict": "pending",
+            "evidence": null
+          },
+          {
+            "id": "webgl-matrix",
+            "topic": "WebGL2/强制 WebGL1 可用性矩阵与单批实例数",
+            "requiredLayer": "L4-real-device",
+            "status": "unverified",
+            "verdict": "pending",
+            "evidence": null
+          },
+          {
+            "id": "gl-state-sync",
+            "topic": "共享 GL 上下文状态同步（ELEMENT_ARRAY_BUFFER null、WebGL1 顶点属性快照）",
+            "requiredLayer": "L4-real-device",
+            "status": "unverified",
+            "verdict": "pending",
+            "evidence": null
+          },
+          {
+            "id": "image-chain",
+            "topic": "图片链路（createImage 分包路径、SVG base64、禁 WebP、晚到局部更新）",
+            "requiredLayer": "L4-real-device",
+            "status": "unverified",
+            "verdict": "pending",
+            "evidence": null
+          },
+          {
+            "id": "font-text",
+            "topic": "字体与文本（wx.loadFont 返回、行高对拍、定宽数字槽、getTextLineHeight 耗时）",
+            "requiredLayer": "L4-real-device",
+            "status": "unverified",
+            "verdict": "pending",
+            "evidence": null
+          },
+          {
+            "id": "capsule-avoidance",
+            "topic": "胶囊避让（wx.getMenuButtonBoundingClientRect 实测 rect 回归）",
+            "requiredLayer": "L4-real-device",
+            "status": "unverified",
+            "verdict": "pending",
+            "evidence": null
+          },
+          {
+            "id": "system-info",
+            "topic": "wx.getSystemInfoSync 返回形态（safeArea/pixelRatio/benchmarkLevel）",
+            "requiredLayer": "L4-real-device",
+            "status": "unverified",
+            "verdict": "pending",
+            "evidence": null
+          }
+        ]
+      },
+      {
+        "gameId": "metro-dash",
+        "scope": "game",
+        "verdict": "pending",
+        "checks": [
+          {
+            "id": "pkg-static-bytes",
+            "topic": "包体静态字节门（主包/总包/分包未压缩字节 ≤ 硬限）",
+            "requiredLayer": "L1-static-bytes",
+            "status": "unverified",
+            "verdict": "pending",
+            "evidence": null
+          },
+          {
+            "id": "pkg-simulator-load",
+            "topic": "L3 模拟器分包加载与 game.js require 解析",
+            "requiredLayer": "L3-simulator",
+            "status": "unverified",
+            "verdict": "pending",
+            "evidence": null
+          },
+          {
+            "id": "jsvm-globals",
+            "topic": "JSVM 全局缺失与禁 eval/Function（TextEncoder/Path2D/Promise 时序）",
+            "requiredLayer": "L4-real-device",
+            "status": "unverified",
+            "verdict": "pending",
+            "evidence": null
+          },
+          {
+            "id": "wasm-instantiate",
+            "topic": "WXWebAssembly 包路径 instantiate（.wasm/.wasm.br、无 ?v=）",
+            "requiredLayer": "L3-simulator",
+            "status": "unverified",
+            "verdict": "pending",
+            "evidence": null
+          },
+          {
+            "id": "webgl-matrix",
+            "topic": "WebGL2/强制 WebGL1 可用性矩阵与单批实例数",
+            "requiredLayer": "L4-real-device",
+            "status": "unverified",
+            "verdict": "pending",
+            "evidence": null
+          },
+          {
+            "id": "gl-state-sync",
+            "topic": "共享 GL 上下文状态同步（ELEMENT_ARRAY_BUFFER null、WebGL1 顶点属性快照）",
+            "requiredLayer": "L4-real-device",
+            "status": "unverified",
+            "verdict": "pending",
+            "evidence": null
+          },
+          {
+            "id": "image-chain",
+            "topic": "图片链路（createImage 分包路径、SVG base64、禁 WebP、晚到局部更新）",
+            "requiredLayer": "L4-real-device",
+            "status": "unverified",
+            "verdict": "pending",
+            "evidence": null
+          },
+          {
+            "id": "font-text",
+            "topic": "字体与文本（wx.loadFont 返回、行高对拍、定宽数字槽、getTextLineHeight 耗时）",
+            "requiredLayer": "L4-real-device",
+            "status": "unverified",
+            "verdict": "pending",
+            "evidence": null
+          },
+          {
+            "id": "capsule-avoidance",
+            "topic": "胶囊避让（wx.getMenuButtonBoundingClientRect 实测 rect 回归）",
+            "requiredLayer": "L4-real-device",
+            "status": "unverified",
+            "verdict": "pending",
+            "evidence": null
+          },
+          {
+            "id": "system-info",
+            "topic": "wx.getSystemInfoSync 返回形态（safeArea/pixelRatio/benchmarkLevel）",
+            "requiredLayer": "L4-real-device",
+            "status": "unverified",
+            "verdict": "pending",
+            "evidence": null
+          }
+        ]
+      },
+      {
+        "gameId": "random-dice",
+        "scope": "game",
+        "verdict": "pending",
+        "checks": [
+          {
+            "id": "pkg-static-bytes",
+            "topic": "包体静态字节门（主包/总包/分包未压缩字节 ≤ 硬限）",
+            "requiredLayer": "L1-static-bytes",
+            "status": "unverified",
+            "verdict": "pending",
+            "evidence": null
+          },
+          {
+            "id": "pkg-simulator-load",
+            "topic": "L3 模拟器分包加载与 game.js require 解析",
+            "requiredLayer": "L3-simulator",
+            "status": "unverified",
+            "verdict": "pending",
+            "evidence": null
+          },
+          {
+            "id": "jsvm-globals",
+            "topic": "JSVM 全局缺失与禁 eval/Function（TextEncoder/Path2D/Promise 时序）",
+            "requiredLayer": "L4-real-device",
+            "status": "unverified",
+            "verdict": "pending",
+            "evidence": null
+          },
+          {
+            "id": "wasm-instantiate",
+            "topic": "WXWebAssembly 包路径 instantiate（.wasm/.wasm.br、无 ?v=）",
+            "requiredLayer": "L3-simulator",
+            "status": "unverified",
+            "verdict": "pending",
+            "evidence": null
+          },
+          {
+            "id": "webgl-matrix",
+            "topic": "WebGL2/强制 WebGL1 可用性矩阵与单批实例数",
+            "requiredLayer": "L4-real-device",
+            "status": "unverified",
+            "verdict": "pending",
+            "evidence": null
+          },
+          {
+            "id": "gl-state-sync",
+            "topic": "共享 GL 上下文状态同步（ELEMENT_ARRAY_BUFFER null、WebGL1 顶点属性快照）",
+            "requiredLayer": "L4-real-device",
+            "status": "unverified",
+            "verdict": "pending",
+            "evidence": null
+          },
+          {
+            "id": "image-chain",
+            "topic": "图片链路（createImage 分包路径、SVG base64、禁 WebP、晚到局部更新）",
+            "requiredLayer": "L4-real-device",
+            "status": "unverified",
+            "verdict": "pending",
+            "evidence": null
+          },
+          {
+            "id": "font-text",
+            "topic": "字体与文本（wx.loadFont 返回、行高对拍、定宽数字槽、getTextLineHeight 耗时）",
+            "requiredLayer": "L4-real-device",
+            "status": "unverified",
+            "verdict": "pending",
+            "evidence": null
+          },
+          {
+            "id": "capsule-avoidance",
+            "topic": "胶囊避让（wx.getMenuButtonBoundingClientRect 实测 rect 回归）",
+            "requiredLayer": "L4-real-device",
+            "status": "unverified",
+            "verdict": "pending",
+            "evidence": null
+          },
+          {
+            "id": "system-info",
+            "topic": "wx.getSystemInfoSync 返回形态（safeArea/pixelRatio/benchmarkLevel）",
+            "requiredLayer": "L4-real-device",
+            "status": "unverified",
+            "verdict": "pending",
+            "evidence": null
+          }
+        ]
+      },
+      {
+        "gameId": "sheep-sheep",
+        "scope": "game",
+        "verdict": "pending",
+        "checks": [
+          {
+            "id": "pkg-static-bytes",
+            "topic": "包体静态字节门（主包/总包/分包未压缩字节 ≤ 硬限）",
+            "requiredLayer": "L1-static-bytes",
+            "status": "unverified",
+            "verdict": "pending",
+            "evidence": null
+          },
+          {
+            "id": "pkg-simulator-load",
+            "topic": "L3 模拟器分包加载与 game.js require 解析",
+            "requiredLayer": "L3-simulator",
+            "status": "unverified",
+            "verdict": "pending",
+            "evidence": null
+          },
+          {
+            "id": "jsvm-globals",
+            "topic": "JSVM 全局缺失与禁 eval/Function（TextEncoder/Path2D/Promise 时序）",
+            "requiredLayer": "L4-real-device",
+            "status": "unverified",
+            "verdict": "pending",
+            "evidence": null
+          },
+          {
+            "id": "wasm-instantiate",
+            "topic": "WXWebAssembly 包路径 instantiate（.wasm/.wasm.br、无 ?v=）",
+            "requiredLayer": "L3-simulator",
+            "status": "unverified",
+            "verdict": "pending",
+            "evidence": null
+          },
+          {
+            "id": "webgl-matrix",
+            "topic": "WebGL2/强制 WebGL1 可用性矩阵与单批实例数",
+            "requiredLayer": "L4-real-device",
+            "status": "unverified",
+            "verdict": "pending",
+            "evidence": null
+          },
+          {
+            "id": "gl-state-sync",
+            "topic": "共享 GL 上下文状态同步（ELEMENT_ARRAY_BUFFER null、WebGL1 顶点属性快照）",
+            "requiredLayer": "L4-real-device",
+            "status": "unverified",
+            "verdict": "pending",
+            "evidence": null
+          },
+          {
+            "id": "image-chain",
+            "topic": "图片链路（createImage 分包路径、SVG base64、禁 WebP、晚到局部更新）",
+            "requiredLayer": "L4-real-device",
+            "status": "unverified",
+            "verdict": "pending",
+            "evidence": null
+          },
+          {
+            "id": "font-text",
+            "topic": "字体与文本（wx.loadFont 返回、行高对拍、定宽数字槽、getTextLineHeight 耗时）",
+            "requiredLayer": "L4-real-device",
+            "status": "unverified",
+            "verdict": "pending",
+            "evidence": null
+          },
+          {
+            "id": "capsule-avoidance",
+            "topic": "胶囊避让（wx.getMenuButtonBoundingClientRect 实测 rect 回归）",
+            "requiredLayer": "L4-real-device",
+            "status": "unverified",
+            "verdict": "pending",
+            "evidence": null
+          },
+          {
+            "id": "system-info",
+            "topic": "wx.getSystemInfoSync 返回形态（safeArea/pixelRatio/benchmarkLevel）",
+            "requiredLayer": "L4-real-device",
+            "status": "unverified",
+            "verdict": "pending",
+            "evidence": null
+          }
+        ]
+      }
+    ],
+    "summary": {
+      "gamesRequested": 9,
+      "go": 0,
+      "noGo": 0,
+      "pending": 9
+    }
   },
   "summary": {
     "gamesRequested": 9,
@@ -29,9 +913,15 @@
     {
       "gameId": "boxhead",
       "scope": "game",
+      "kind": "web-site-trial",
       "status": "measured",
       "siteDir": "D:\\Projects2027\\lowpoly-game\\games\\boxhead\\site",
       "manifestFound": false,
+      "artifactKind": "web-site-trial-estimate",
+      "evidenceLayer": "L1-static-web-site-trial",
+      "realDeviceVerified": false,
+      "simulatorVerified": false,
+      "attributionNote": "被检查对象为无 game.json/app.json 的 Web site 产物，全部文件默认计入主包：PASS 仅为 Web site 静态字节试算（L1-static），不构成 L3 模拟器或 L4 真机分包门通过。",
       "mainBytes": 1682313,
       "mainMiB": 1.604,
       "totalBytes": 1682313,
@@ -285,9 +1175,15 @@
     {
       "gameId": "brick-breaker",
       "scope": "game",
+      "kind": "web-site-trial",
       "status": "measured",
       "siteDir": "D:\\Projects2027\\lowpoly-game\\games\\brick-breaker\\site",
       "manifestFound": false,
+      "artifactKind": "web-site-trial-estimate",
+      "evidenceLayer": "L1-static-web-site-trial",
+      "realDeviceVerified": false,
+      "simulatorVerified": false,
+      "attributionNote": "被检查对象为无 game.json/app.json 的 Web site 产物，全部文件默认计入主包：PASS 仅为 Web site 静态字节试算（L1-static），不构成 L3 模拟器或 L4 真机分包门通过。",
       "mainBytes": 188656,
       "mainMiB": 0.18,
       "totalBytes": 188656,
@@ -476,9 +1372,15 @@
     {
       "gameId": "clash-royale",
       "scope": "game",
+      "kind": "web-site-trial",
       "status": "measured",
       "siteDir": "D:\\Projects2027\\lowpoly-game\\games\\clash-royale\\site",
       "manifestFound": false,
+      "artifactKind": "web-site-trial-estimate",
+      "evidenceLayer": "L1-static-web-site-trial",
+      "realDeviceVerified": false,
+      "simulatorVerified": false,
+      "attributionNote": "被检查对象为无 game.json/app.json 的 Web site 产物，全部文件默认计入主包：PASS 仅为 Web site 静态字节试算（L1-static），不构成 L3 模拟器或 L4 真机分包门通过。",
       "mainBytes": 2599932,
       "mainMiB": 2.479,
       "totalBytes": 2599932,
@@ -722,9 +1624,15 @@
     {
       "gameId": "crossy-road",
       "scope": "game",
+      "kind": "web-site-trial",
       "status": "measured",
       "siteDir": "D:\\Projects2027\\lowpoly-game\\games\\crossy-road\\site",
       "manifestFound": false,
+      "artifactKind": "web-site-trial-estimate",
+      "evidenceLayer": "L1-static-web-site-trial",
+      "realDeviceVerified": false,
+      "simulatorVerified": false,
+      "attributionNote": "被检查对象为无 game.json/app.json 的 Web site 产物，全部文件默认计入主包：PASS 仅为 Web site 静态字节试算（L1-static），不构成 L3 模拟器或 L4 真机分包门通过。",
       "mainBytes": 1305859,
       "mainMiB": 1.245,
       "totalBytes": 1305859,
@@ -978,9 +1886,15 @@
     {
       "gameId": "flippy-knife",
       "scope": "game",
+      "kind": "web-site-trial",
       "status": "measured",
       "siteDir": "D:\\Projects2027\\lowpoly-game\\games\\flippy-knife\\site",
       "manifestFound": false,
+      "artifactKind": "web-site-trial-estimate",
+      "evidenceLayer": "L1-static-web-site-trial",
+      "realDeviceVerified": false,
+      "simulatorVerified": false,
+      "attributionNote": "被检查对象为无 game.json/app.json 的 Web site 产物，全部文件默认计入主包：PASS 仅为 Web site 静态字节试算（L1-static），不构成 L3 模拟器或 L4 真机分包门通过。",
       "mainBytes": 1328617,
       "mainMiB": 1.267,
       "totalBytes": 1328617,
@@ -1224,9 +2138,15 @@
     {
       "gameId": "fruit-ninja",
       "scope": "game",
+      "kind": "web-site-trial",
       "status": "measured",
       "siteDir": "D:\\Projects2027\\lowpoly-game\\games\\fruit-ninja\\site",
       "manifestFound": false,
+      "artifactKind": "web-site-trial-estimate",
+      "evidenceLayer": "L1-static-web-site-trial",
+      "realDeviceVerified": false,
+      "simulatorVerified": false,
+      "attributionNote": "被检查对象为无 game.json/app.json 的 Web site 产物，全部文件默认计入主包：PASS 仅为 Web site 静态字节试算（L1-static），不构成 L3 模拟器或 L4 真机分包门通过。",
       "mainBytes": 175079,
       "mainMiB": 0.167,
       "totalBytes": 175079,
@@ -1415,9 +2335,15 @@
     {
       "gameId": "metro-dash",
       "scope": "game",
+      "kind": "web-site-trial",
       "status": "measured",
       "siteDir": "D:\\Projects2027\\lowpoly-game\\games\\metro-dash\\site",
       "manifestFound": false,
+      "artifactKind": "web-site-trial-estimate",
+      "evidenceLayer": "L1-static-web-site-trial",
+      "realDeviceVerified": false,
+      "simulatorVerified": false,
+      "attributionNote": "被检查对象为无 game.json/app.json 的 Web site 产物，全部文件默认计入主包：PASS 仅为 Web site 静态字节试算（L1-static），不构成 L3 模拟器或 L4 真机分包门通过。",
       "mainBytes": 1187739,
       "mainMiB": 1.133,
       "totalBytes": 1187739,
@@ -1661,9 +2587,15 @@
     {
       "gameId": "random-dice",
       "scope": "game",
+      "kind": "web-site-trial",
       "status": "measured",
       "siteDir": "D:\\Projects2027\\lowpoly-game\\games\\random-dice\\site",
       "manifestFound": false,
+      "artifactKind": "web-site-trial-estimate",
+      "evidenceLayer": "L1-static-web-site-trial",
+      "realDeviceVerified": false,
+      "simulatorVerified": false,
+      "attributionNote": "被检查对象为无 game.json/app.json 的 Web site 产物，全部文件默认计入主包：PASS 仅为 Web site 静态字节试算（L1-static），不构成 L3 模拟器或 L4 真机分包门通过。",
       "mainBytes": 1446098,
       "mainMiB": 1.379,
       "totalBytes": 1446098,
@@ -1907,9 +2839,15 @@
     {
       "gameId": "sheep-sheep",
       "scope": "game",
+      "kind": "web-site-trial",
       "status": "measured",
       "siteDir": "D:\\Projects2027\\lowpoly-game\\games\\sheep-sheep\\site",
       "manifestFound": false,
+      "artifactKind": "web-site-trial-estimate",
+      "evidenceLayer": "L1-static-web-site-trial",
+      "realDeviceVerified": false,
+      "simulatorVerified": false,
+      "attributionNote": "被检查对象为无 game.json/app.json 的 Web site 产物，全部文件默认计入主包：PASS 仅为 Web site 静态字节试算（L1-static），不构成 L3 模拟器或 L4 真机分包门通过。",
       "mainBytes": 1160750,
       "mainMiB": 1.107,
       "totalBytes": 1160750,
@@ -2153,9 +3091,15 @@
     {
       "gameId": "switch-lab",
       "scope": "extra-tool-page",
+      "kind": "extra-tool-page-web-trial",
       "status": "measured",
       "siteDir": "D:\\Projects2027\\lowpoly-game\\games\\switch-lab\\site",
       "manifestFound": false,
+      "artifactKind": "web-site-trial-estimate",
+      "evidenceLayer": "L1-static-web-site-trial",
+      "realDeviceVerified": false,
+      "simulatorVerified": false,
+      "attributionNote": "被检查对象为无 game.json/app.json 的 Web site 产物，全部文件默认计入主包：PASS 仅为 Web site 静态字节试算（L1-static），不构成 L3 模拟器或 L4 真机分包门通过。",
       "mainBytes": 5385453,
       "mainMiB": 5.136,
       "totalBytes": 5385453,

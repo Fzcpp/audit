@@ -1,28 +1,373 @@
 {
-  "schemaVersion": "wx-evidence-prep/1",
+  "schemaVersion": "wx-evidence-prep/2",
   "mission": "M128",
+  "updatedBy": "M276",
+  "sourceRevision": "42d75e2f079d02d6d98df4024f3691696840bfe9",
   "title": "WX 胶囊与渲染层证据准备清单（离线准备，不含任何真机数字）",
-  "evidencePolicy": "docs/07 §8.2 四层铁律：浏览器 mock < 插件 H5 < 开发者工具模拟器 < 真机用户亲验；本报告全部结论停留在 L1 静态层，L3/L4 项一律标 pending，未验层不得冒称通过。",
-  "generatedAt": "2026-12-25T01:47:48.946Z",
+  "evidencePolicy": "docs/07 §8.2 四层铁律：浏览器 mock < 插件 H5 < 开发者工具模拟器 < 真机用户亲验；本报告全部结论停留在 L1 静态文件层（非 L1-mock 运行时），L1-mock/L3/L4 运行层均未执行并显式标 pending/not-executed，未验层不得冒称通过。真合集静态包门只证 L1-static-bytes 字节合规，与 9 款 Web site 试算分开记录，禁止冒充 L3/L4 分包通过。",
+  "generatedAt": "2026-12-25T14:29:32.935Z",
   "gamesRootLabel": "games",
+  "gamesRootSource": "git-common-dir main-checkout games (fallback: worktree sibling ../games has no site artifacts)",
+  "realDeviceVerified": false,
+  "simulatorVerified": false,
+  "evidenceLayers": {
+    "L1-mock": {
+      "reportTag": "[证据层级: L1-mock]",
+      "label": "L1 浏览器 mock（wx-smoke 在桌面 Chrome 跑 mock wx）",
+      "executed": false,
+      "verdict": "not-executed",
+      "evidenceLayer": "L1-mock",
+      "canProve": "小游戏入口在 JS mock 下基本流程可跑（本次未运行，无结论）",
+      "cannotProve": "不能证明任何微信运行时特性（canvas/Image/FS/GL/WebAssembly 均与真机不同）",
+      "note": "本工具仅做纯 Node 离线静态扫描与静态字节试算（offlineStaticLayer=offered），未启动浏览器执行 wx-smoke，故 L1-mock 运行时标未执行，绝不冒称通过。"
+    },
+    "L2-H5-plugin": {
+      "reportTag": "[证据层级: L2-H5插件]",
+      "label": "L2 插件 H5 近似预览（wechat-preview 插件）",
+      "executed": false,
+      "verdict": "not-executed",
+      "evidenceLayer": "L2-H5-plugin",
+      "canProve": "页面结构与初步报错粗筛（本次未运行）",
+      "cannotProve": "非微信官方 JSVM/WebGL，不能测 JSVM 禁 eval、真机 GL 与行高",
+      "note": "未运行 L2 插件预览。"
+    },
+    "L3-simulator": {
+      "reportTag": "[证据层级: L3-模拟器]",
+      "label": "L3 微信开发者工具模拟器（NW.js + JSVM 子上下文）",
+      "executed": false,
+      "verdict": "pending-simulator-verify",
+      "evidenceLayer": "L3-simulator",
+      "canProve": "模拟器下分包加载、JSVM 模块兼容、loadFont 是否执行、初筛截图",
+      "cannotProve": "模拟器 NW 自带 TextEncoder/Path2D/原生 Promise，GL 驱动 ≠ 真机 GLES，不能替代 L4",
+      "note": "按任务约束未启动微信开发者工具；L3 全部待验项保持 pending-simulator-verify。"
+    },
+    "L4-real-device": {
+      "reportTag": "[证据层级: L4-真机]",
+      "label": "L4 真机用户亲验（用户手机微信扫码运行）",
+      "executed": false,
+      "verdict": "pending-real-device-verify",
+      "evidenceLayer": "L4-real-device",
+      "canProve": "该台已验设备+微信版本+基础库组合下用户确认的画面、日志与帧率",
+      "cannotProve": "单台 Android 真机通过不等于 iOS 通过，真机预览通过不等于提审版通过",
+      "note": "未开真机；本报告不含任何真机帧率/像素/胶囊 rect 数字，全部 L4 项标 pending-real-device-verify。"
+    }
+  },
+  "packageGateTrial": {
+    "status": "measured-trial",
+    "evidenceLayer": "L1-static-web-site-trial",
+    "artifactKind": "Web site directory static trial (games/<id>/site) — not a WX DevTools package",
+    "realDeviceVerified": false,
+    "simulatorVerified": false,
+    "limits": {
+      "mainBytes": 4194304,
+      "totalBytes": 31457280,
+      "subpackageBytes": 4194304,
+      "independentSubpackageBytes": 4194304
+    },
+    "summary": {
+      "requested": 9,
+      "measured": 9,
+      "pass": 9,
+      "fail": 0,
+      "failingGameIds": [],
+      "pendingGameIds": [],
+      "extraToolPageFailIds": [
+        "switch-lab"
+      ]
+    },
+    "games": [
+      {
+        "gameId": "boxhead",
+        "scope": "game",
+        "siteDir": "D:\\Projects2027\\lowpoly-game\\games\\boxhead\\site",
+        "status": "measured",
+        "manifestFound": false,
+        "artifactKind": "web-site-trial-estimate",
+        "evidenceLayer": "L1-static-web-site-trial",
+        "realDeviceVerified": false,
+        "simulatorVerified": false,
+        "mainBytes": 1682313,
+        "totalBytes": 1682313,
+        "pass": true,
+        "exitCode": 0,
+        "verdict": "PASS",
+        "failures": []
+      },
+      {
+        "gameId": "brick-breaker",
+        "scope": "game",
+        "siteDir": "D:\\Projects2027\\lowpoly-game\\games\\brick-breaker\\site",
+        "status": "measured",
+        "manifestFound": false,
+        "artifactKind": "web-site-trial-estimate",
+        "evidenceLayer": "L1-static-web-site-trial",
+        "realDeviceVerified": false,
+        "simulatorVerified": false,
+        "mainBytes": 188656,
+        "totalBytes": 188656,
+        "pass": true,
+        "exitCode": 0,
+        "verdict": "PASS",
+        "failures": []
+      },
+      {
+        "gameId": "clash-royale",
+        "scope": "game",
+        "siteDir": "D:\\Projects2027\\lowpoly-game\\games\\clash-royale\\site",
+        "status": "measured",
+        "manifestFound": false,
+        "artifactKind": "web-site-trial-estimate",
+        "evidenceLayer": "L1-static-web-site-trial",
+        "realDeviceVerified": false,
+        "simulatorVerified": false,
+        "mainBytes": 2599932,
+        "totalBytes": 2599932,
+        "pass": true,
+        "exitCode": 0,
+        "verdict": "PASS",
+        "failures": []
+      },
+      {
+        "gameId": "crossy-road",
+        "scope": "game",
+        "siteDir": "D:\\Projects2027\\lowpoly-game\\games\\crossy-road\\site",
+        "status": "measured",
+        "manifestFound": false,
+        "artifactKind": "web-site-trial-estimate",
+        "evidenceLayer": "L1-static-web-site-trial",
+        "realDeviceVerified": false,
+        "simulatorVerified": false,
+        "mainBytes": 1305859,
+        "totalBytes": 1305859,
+        "pass": true,
+        "exitCode": 0,
+        "verdict": "PASS",
+        "failures": []
+      },
+      {
+        "gameId": "flippy-knife",
+        "scope": "game",
+        "siteDir": "D:\\Projects2027\\lowpoly-game\\games\\flippy-knife\\site",
+        "status": "measured",
+        "manifestFound": false,
+        "artifactKind": "web-site-trial-estimate",
+        "evidenceLayer": "L1-static-web-site-trial",
+        "realDeviceVerified": false,
+        "simulatorVerified": false,
+        "mainBytes": 1328617,
+        "totalBytes": 1328617,
+        "pass": true,
+        "exitCode": 0,
+        "verdict": "PASS",
+        "failures": []
+      },
+      {
+        "gameId": "fruit-ninja",
+        "scope": "game",
+        "siteDir": "D:\\Projects2027\\lowpoly-game\\games\\fruit-ninja\\site",
+        "status": "measured",
+        "manifestFound": false,
+        "artifactKind": "web-site-trial-estimate",
+        "evidenceLayer": "L1-static-web-site-trial",
+        "realDeviceVerified": false,
+        "simulatorVerified": false,
+        "mainBytes": 175079,
+        "totalBytes": 175079,
+        "pass": true,
+        "exitCode": 0,
+        "verdict": "PASS",
+        "failures": []
+      },
+      {
+        "gameId": "metro-dash",
+        "scope": "game",
+        "siteDir": "D:\\Projects2027\\lowpoly-game\\games\\metro-dash\\site",
+        "status": "measured",
+        "manifestFound": false,
+        "artifactKind": "web-site-trial-estimate",
+        "evidenceLayer": "L1-static-web-site-trial",
+        "realDeviceVerified": false,
+        "simulatorVerified": false,
+        "mainBytes": 1187739,
+        "totalBytes": 1187739,
+        "pass": true,
+        "exitCode": 0,
+        "verdict": "PASS",
+        "failures": []
+      },
+      {
+        "gameId": "random-dice",
+        "scope": "game",
+        "siteDir": "D:\\Projects2027\\lowpoly-game\\games\\random-dice\\site",
+        "status": "measured",
+        "manifestFound": false,
+        "artifactKind": "web-site-trial-estimate",
+        "evidenceLayer": "L1-static-web-site-trial",
+        "realDeviceVerified": false,
+        "simulatorVerified": false,
+        "mainBytes": 1446098,
+        "totalBytes": 1446098,
+        "pass": true,
+        "exitCode": 0,
+        "verdict": "PASS",
+        "failures": []
+      },
+      {
+        "gameId": "sheep-sheep",
+        "scope": "game",
+        "siteDir": "D:\\Projects2027\\lowpoly-game\\games\\sheep-sheep\\site",
+        "status": "measured",
+        "manifestFound": false,
+        "artifactKind": "web-site-trial-estimate",
+        "evidenceLayer": "L1-static-web-site-trial",
+        "realDeviceVerified": false,
+        "simulatorVerified": false,
+        "mainBytes": 1160750,
+        "totalBytes": 1160750,
+        "pass": true,
+        "exitCode": 0,
+        "verdict": "PASS",
+        "failures": []
+      }
+    ],
+    "extraToolPages": [
+      {
+        "gameId": "switch-lab",
+        "scope": "extra-tool-page",
+        "siteDir": "D:\\Projects2027\\lowpoly-game\\games\\switch-lab\\site",
+        "status": "measured",
+        "manifestFound": false,
+        "artifactKind": "web-site-trial-estimate",
+        "evidenceLayer": "L1-static-web-site-trial",
+        "realDeviceVerified": false,
+        "simulatorVerified": false,
+        "mainBytes": 5385453,
+        "totalBytes": 5385453,
+        "pass": false,
+        "exitCode": 1,
+        "verdict": "FAIL",
+        "failures": [
+          {
+            "code": "MAIN_PACKAGE_OVER_LIMIT",
+            "bytes": 5385453,
+            "limitBytes": 4194304,
+            "overBy": 1191149,
+            "message": "主包超出平台上限：实际 5385453 B，上限 4194304 B，超出 1191149 B"
+          }
+        ]
+      }
+    ]
+  },
+  "realCollectionStaticGate": {
+    "status": "measured",
+    "evidenceLayer": "L1-static-bytes",
+    "realDeviceVerified": false,
+    "simulatorVerified": false,
+    "note": "真合集静态包门（minigame-1）按 game.json subpackages 归属的静态未压缩字节门读数；只证 L1-static-bytes 静态合规，不冒充 L3 模拟器分包加载或 L4 真机结论（docs/07 §8.2）。",
+    "source": "minigame-1（wx-manifest-attributed，按 game.json subpackages 归属）",
+    "measuredAt": "2026-12-25T14:29:32.903Z",
+    "mainBytes": 1771423,
+    "totalBytes": 3773660,
+    "subpackages": [
+      {
+        "root": "games/boxhead",
+        "name": "boxhead",
+        "independent": false,
+        "bytes": 369258,
+        "pass": true,
+        "overBy": 0
+      },
+      {
+        "root": "games/brick-breaker",
+        "name": "brick-breaker",
+        "independent": false,
+        "bytes": 103360,
+        "pass": true,
+        "overBy": 0
+      },
+      {
+        "root": "games/clash-royale",
+        "name": "clash-royale",
+        "independent": false,
+        "bytes": 555234,
+        "pass": true,
+        "overBy": 0
+      },
+      {
+        "root": "games/crossy-road",
+        "name": "crossy-road",
+        "independent": false,
+        "bytes": 111549,
+        "pass": true,
+        "overBy": 0
+      },
+      {
+        "root": "games/flippy-knife",
+        "name": "flippy-knife",
+        "independent": false,
+        "bytes": 157443,
+        "pass": true,
+        "overBy": 0
+      },
+      {
+        "root": "games/fruit-ninja",
+        "name": "fruit-ninja",
+        "independent": false,
+        "bytes": 94232,
+        "pass": true,
+        "overBy": 0
+      },
+      {
+        "root": "games/metro-dash",
+        "name": "metro-dash",
+        "independent": false,
+        "bytes": 77057,
+        "pass": true,
+        "overBy": 0
+      },
+      {
+        "root": "games/random-dice",
+        "name": "random-dice",
+        "independent": false,
+        "bytes": 475020,
+        "pass": true,
+        "overBy": 0
+      },
+      {
+        "root": "games/sheep-sheep",
+        "name": "sheep-sheep",
+        "independent": false,
+        "bytes": 59084,
+        "pass": true,
+        "overBy": 0
+      }
+    ],
+    "subpackagePassCount": 9,
+    "subpackageFailCount": 0,
+    "pass": true
+  },
   "scope": {
     "writePaths": [
       "audit/tools/wx-evidence-prep/**",
+      "audit/tools/wx-package-gate/**",
       "audit/test/wx-evidence-prep/**",
-      "audit/reports/wx-evidence-prep/**"
+      "audit/test/wx-package-gate/**",
+      "audit/reports/wx-evidence-prep/**",
+      "audit/reports/wx-package-gate/**"
     ],
     "readOnlySources": [
       "audit/src",
       "audit/crates",
-      "games/<id>/site（经 AUDIT_GAMES_ROOT 只读）",
-      "typora-wt-audit/tools/wx-smoke.mjs（只读抄录 mock API 名单）"
+      "games/<id>/site（只读扫描，不写游戏文件）",
+      "typora-wt-audit/tools/wx-smoke.mjs（只读核对 mock API 名单）",
+      "真微信合集目录 minigame-1（只读静态字节门复测，不写工程文件）"
     ],
     "neverModified": [
       "games/** 源码",
-      "audit/tools/wx-package-gate/**（只读 import 其判定口径）",
-      "src/**",
+      "audit/src/**",
       "package.json",
-      "docs/**"
+      "docs/**",
+      "已落盘 reports JSON（除非通过正式 CLI 生成，绝不手改数字）"
     ]
   },
   "evidenceGaps": [
@@ -31,10 +376,16 @@
       "topic": "包体 fail 门（主包/总包/分包上限）",
       "layer": "L1-mock-verifiable",
       "status": "covered-by-existing-tool",
-      "detail": "已由 audit/tools/wx-package-gate（M85）+ M116 微信 Web site 试算矩阵覆盖：解析 game.json subpackages、按真实路径归属计字节、硬 fail 退出码。本清单只引用其判定，不重复实现。",
+      "detail": "L1 静态字节层已由 audit/tools/wx-package-gate（M85/M116/M117，M215 加固）提供 fail 级硬门：主包 ≤4 MiB、总 ≤30 MiB、独立分包 ≤4 MiB（官方硬限），普通分包工程预算 ≤4 MiB 默认 fail；解析 game.json subpackages、按真实路径归属未压缩字节、硬 fail 退出码 1（禁止放宽阈值）。Web site 试算结果通过本报告 packageGateTrial 字段如实引用（非微信开发者工具分包产物）；真合集 minigame-1 的静态包门结果通过本报告 realCollectionStaticGate 字段记录（标注来源与层级 L1-static-bytes，不冒充 L3/L4）：L3 模拟器分包加载与 L4 真机/上传后台编译后包体仍待验。",
       "refs": [
         "audit/tools/wx-package-gate/package-gate.mjs",
-        "docs/07:42-73"
+        "audit/tools/wx-package-gate/run-matrix.mjs",
+        "docs/07:42-73",
+        "docs/07:460"
+      ],
+      "pendingLayers": [
+        "L3-simulator",
+        "L4-real-device"
       ]
     },
     {
@@ -45,6 +396,9 @@
       "detail": "wx-smoke mock 写死 pixelRatio:1、platform:'devtools'，无 safeArea 等字段（docs/07:449）；真机返回形态须 L4 游戏内日志核对：字段存在性、safeArea 四边距、benchmarkLevel、窗口尺寸与渲染倍率口径。不得用 mock 返回值冒充真机系统信息。",
       "refs": [
         "docs/07:449,465"
+      ],
+      "pendingLayers": [
+        "L4-real-device"
       ]
     },
     {
@@ -56,6 +410,9 @@
       "refs": [
         "audit/tools/wx-evidence-prep/capsule-audit.mjs",
         "docs/07:452"
+      ],
+      "pendingLayers": [
+        "L4-real-device"
       ]
     },
     {
@@ -66,6 +423,10 @@
       "detail": "wx 真机 TextMetrics 可能无 fontBoundingBoxAscent/Descent，ascent 回退 actualBoundingBox 会随文案跳动（docs/07:327-334）；小 canvas getImageData 同步回读 6ms（96×96，docs/07:387-393）；假 style 对象使 fontVariantNumeric 名义有键实际无效（docs/07:341-348）。L3 模拟器 NW 的 canvas 行为与真机 JSVM 原生 2D 有差异（L4 终验）：L3 只能初筛 API 存在性与签名，真机渲染/度量差异须 L4 用户亲验。",
       "refs": [
         "docs/07:312-393,451"
+      ],
+      "pendingLayers": [
+        "L3-simulator",
+        "L4-real-device"
       ]
     },
     {
@@ -76,6 +437,9 @@
       "detail": "wx-smoke mock createCanvas 恒返回真实浏览器 canvas、恒走 WebGL2 且硬门要求 version===2（docs/07:170），完全测不到 WebGL1 退化路径与 iOS 实例化缺陷。真机矩阵（设备×系统×微信版本×基础库×高性能模式）须 L4 逐组合确认 getContext('webgl2') 返回与 gl.getParameter(gl.VERSION)；WebGL1 强制臂须模拟器 __typoraForceWebGL1 + 真机双验。",
       "refs": [
         "docs/07:156-170,188-195"
+      ],
+      "pendingLayers": [
+        "L4-real-device"
       ]
     },
     {
@@ -86,6 +450,10 @@
       "detail": "mock 无 WXWebAssembly 全局（走字节 fallback），模拟器探针 realm 与游戏 realm 不一致（docs/07:452），须在 L3 游戏 realm 确认包路径 instantiate 成功，再由 L4 真机确认 .wasm.br 解压与 Global/SIMD 边界。带 ?v= 查询串传给 WXWebAssembly 会因后缀校验抛 only support file type（docs/07:138-145）。",
       "refs": [
         "docs/07:30,138-150,452"
+      ],
+      "pendingLayers": [
+        "L3-simulator",
+        "L4-real-device"
       ]
     },
     {
@@ -96,6 +464,10 @@
       "detail": "wx.loadFont 官方只支持本地/代码包路径、失败返回 null（docs/07:31）；typora 全仓 0 调用且 document.fonts 是写死假壳（check 恒 true、ready 恒已 resolved，晚加载收不到通知）（docs/07:287-295）。L3 可验 loadFont 是否执行与 family 返回形态；晚到字体失效传播与渲染字体一致性须 L4 像素特征验。远程字体须先 downloadFile 判 statusCode===200 再 loadFont（docs/07:36）。",
       "refs": [
         "docs/07:31,287-310"
+      ],
+      "pendingLayers": [
+        "L3-simulator",
+        "L4-real-device"
       ]
     },
     {
@@ -106,17 +478,23 @@
       "detail": "wx.getTextLineHeight 不支持 Promise、fontWeight 仅 normal/bold、无 letterSpacing 等参数（docs/07:316-323），只宜低频校准；真机单次耗时官方未给指标，须 L4 实测（docs/07:465）。离线字体表 advance/行高表须与 Chrome DOM 对拍（盒 ≤0.5px 为 IR 目标），CJK 回退 40px 下 6px 行高差（46 vs 52）为历史基线（docs/07:398-408）。",
       "refs": [
         "docs/07:316-408"
+      ],
+      "pendingLayers": [
+        "L4-real-device"
       ]
     },
     {
       "id": "EV-JSVM-01",
       "topic": "JSVM 运行时限制（禁 eval/new Function、缺 TextEncoder/Path2D、Promise iOS15≤ 宏任务化）",
       "layer": "L4-real-device-only",
-      "status": "covered-by-existing-tool",
-      "detail": "静态守卫已由 audit/tools/wx-ir-audit（禁用 eval/Function/TextEncoder/TextDecoder 的 JSVM 检查器）+ test/ir-loader 无 TextEncoder 模拟覆盖（docs/07:29,90-95,474-478）。真机 JSVM 缺失全局的最终确认（JSVM 无 TextEncoder/Path2D/Request）须 L4 游戏日志逐个验（docs/07:122-125）；Promise 时序依赖在 iOS 15 及以下真机仍待验。",
+      "status": "pending-real-device-verify",
+      "detail": "L1/Node 静态层已由 audit/tools/wx-ir-audit（禁用 eval/Function/TextEncoder/TextDecoder 的 JSVM 检查器）+ test/ir-loader 无 TextEncoder 模拟提供静态守卫（docs/07:29,90-95,474-478）。但真机 JSVM 缺失全局的最终确认（JSVM 无 TextEncoder/Path2D/Request）与 iOS 15 及以下 Promise 宏任务化时序只能在 L4 真机游戏内日志亲验（docs/07:122-125,461），此前不得标为已覆盖闭环，故如实标 pending-real-device-verify。",
       "refs": [
         "audit/tools/wx-ir-audit/check-wx-sources.mjs",
         "docs/07:29,122-125,461"
+      ],
+      "pendingLayers": [
+        "L4-real-device"
       ]
     },
     {
@@ -127,6 +505,9 @@
       "detail": "mock 的 new Image() 支持任意相对路径（docs/07:255），测不出真机 RET_NOT_EXISTS 与 URL 编码 SVG 被当路径；所有进入 createImage 的 src 必须统一过 resolveLocalImageSrc（修 platform/wx.js:242 旁路，docs/07:258-260）。模拟器测不出 UNPACK_SKIP_* 真机忽略（docs/07:451）。图片晚到局部槽更新须 L4 验（docs/07:266-281）。",
       "refs": [
         "docs/07:252-281"
+      ],
+      "pendingLayers": [
+        "L4-real-device"
       ]
     },
     {
@@ -137,6 +518,9 @@
       "detail": "真机 getParameter 对 GL 对象返回 null 不可信、把 null 写回会毁 three 图标 VAO（docs/07:211-213）；WebGL1 无 VAO 时 saveGlState/restoreGlState 未快照顶点属性状态（docs/07:214-222）。模拟器读回非空测不出，须 L4 GL1 强制臂像素对拍（three 区域与单独 three 一致、图标采样点非背景）。",
       "refs": [
         "docs/07:204-222,463"
+      ],
+      "pendingLayers": [
+        "L4-real-device"
       ]
     },
     {
@@ -147,19 +531,24 @@
       "detail": "L2（wechat-preview 插件 H5）只能粗看页面结构与初步报错，不是微信官方 JSVM/WebGL 运行时（docs/07:450）。本离线清单不把任何 L2 静态结论升级为 L3/L4 结论；L2 证据仅作结构初筛标签。",
       "refs": [
         "docs/07:450"
+      ],
+      "pendingLayers": [
+        "L3-simulator",
+        "L4-real-device"
       ]
     }
   ],
   "gapSummary": {
     "total": 12,
-    "realDevicePendingCount": 6,
+    "realDevicePendingCount": 7,
     "simulatorPendingCount": 3,
-    "coveredCount": 3,
+    "coveredCount": 2,
     "realDevicePending": [
       "EV-SYS-01",
       "EV-CAP-01",
       "EV-WEBGL2-01",
       "EV-TEXT-01",
+      "EV-JSVM-01",
       "EV-IMG-01",
       "EV-GLSTATE-01"
     ],
@@ -170,12 +559,11 @@
     ],
     "covered": [
       "EV-PKG-01",
-      "EV-JSVM-01",
       "EV-H5-01"
     ]
   },
   "wxApiAudit": {
-    "scannedFileCount": 129,
+    "scannedFileCount": 133,
     "scannedFiles": [
       "audit/crates/audit-font-shaper/src/fixture.rs",
       "audit/crates/audit-font-shaper/src/lib.rs",
@@ -246,6 +634,10 @@
       "audit/src/ir/container.mjs",
       "audit/src/ir/lk2-patch.mjs",
       "audit/src/ir/slots.mjs",
+      "audit/src/layout-l2-own/bridge.mjs",
+      "audit/src/layout-l2-own/descriptor.mjs",
+      "audit/src/layout-l2-own/index.mjs",
+      "audit/src/layout-l2-own/style.mjs",
       "audit/src/layout-l2/bridge.mjs",
       "audit/src/layout-l2/descriptor.mjs",
       "audit/src/layout-l2/geometry-sync.mjs",
@@ -310,6 +702,8 @@
     "missingRoots": [],
     "apiCount": 0,
     "callSiteCount": 0,
+    "dynamicAccessSiteCount": 0,
+    "dynamicAccessSites": [],
     "apis": [],
     "stubDefinitions": [],
     "stubAssignmentCount": 0,
@@ -320,12 +714,16 @@
       "stubbed": [],
       "guarded-ref": [],
       "mock-only": [],
-      "unstubbed": []
+      "unstubbed": [],
+      "dynamic": []
     },
     "stubbedApis": [],
     "guardedRefApis": [],
     "mockOnlyApis": [],
     "unstubbedApis": [],
+    "dynamicAccessApis": [],
+    "dynamicAccessSites": [],
+    "dynamicAccessSiteCount": 0,
     "missing": [],
     "missingCount": 0,
     "complete": true,
@@ -353,6 +751,7 @@
           "position": null,
           "topPx": null,
           "rightPx": 19.2,
+          "bottomPx": null,
           "topRaw": null,
           "rightRaw": "1.2rem",
           "verdict": "candidate-overlap",
@@ -369,6 +768,7 @@
           "position": null,
           "topPx": null,
           "rightPx": null,
+          "bottomPx": null,
           "topRaw": null,
           "rightRaw": null,
           "verdict": "no-candidate",
@@ -407,6 +807,7 @@
           "position": null,
           "topPx": null,
           "rightPx": null,
+          "bottomPx": null,
           "topRaw": null,
           "rightRaw": null,
           "verdict": "candidate-overlap",
@@ -501,6 +902,7 @@
           "position": null,
           "topPx": null,
           "rightPx": null,
+          "bottomPx": null,
           "topRaw": null,
           "rightRaw": null,
           "verdict": "candidate-overlap",
@@ -550,6 +952,7 @@
           "position": null,
           "topPx": null,
           "rightPx": null,
+          "bottomPx": null,
           "topRaw": null,
           "rightRaw": null,
           "verdict": "candidate-overlap",
@@ -616,6 +1019,16 @@
       "hasCandidate": false,
       "topRightContainers": [
         {
+          "selector": ".hud",
+          "semanticTokens": [
+            "hud"
+          ],
+          "position": "absolute",
+          "topPx": 0,
+          "rightPx": 0,
+          "inMedia": false
+        },
+        {
           "selector": ".topbar",
           "semanticTokens": [
             "topbar"
@@ -652,6 +1065,7 @@
           "position": null,
           "topPx": null,
           "rightPx": null,
+          "bottomPx": null,
           "topRaw": null,
           "rightRaw": null,
           "verdict": "candidate-overlap",
@@ -684,6 +1098,8 @@
     }
   ],
   "capsuleSummary": {
+    "evidenceLayer": "pending-real-device-verify",
+    "realDeviceVerified": false,
     "gameCount": 9,
     "pendingGameCount": 0,
     "pendingGames": [],
@@ -695,8 +1111,248 @@
       "fruit-ninja",
       "sheep-sheep"
     ],
+    "candidateItemCount": 5,
+    "candidates": [
+      {
+        "gameId": "boxhead",
+        "selector": ".hud-tr",
+        "sourceFile": "ui/game.css",
+        "verdict": "candidate-overlap",
+        "evidenceLayer": "pending-real-device-verify"
+      },
+      {
+        "gameId": "brick-breaker",
+        "selector": ".hud-right",
+        "sourceFile": "styles.css",
+        "verdict": "candidate-overlap",
+        "evidenceLayer": "pending-real-device-verify"
+      },
+      {
+        "gameId": "flippy-knife",
+        "selector": ".hud-right",
+        "sourceFile": "styles.css",
+        "verdict": "candidate-overlap",
+        "evidenceLayer": "pending-real-device-verify"
+      },
+      {
+        "gameId": "fruit-ninja",
+        "selector": ".hud-right",
+        "sourceFile": "styles.css",
+        "verdict": "candidate-overlap",
+        "evidenceLayer": "pending-real-device-verify"
+      },
+      {
+        "gameId": "sheep-sheep",
+        "selector": ".hud-right",
+        "sourceFile": "styles.css",
+        "verdict": "candidate-overlap",
+        "evidenceLayer": "pending-real-device-verify"
+      }
+    ],
     "realDevicePendingCount": 5
   },
+  "unverifiedItems": [
+    {
+      "kind": "evidence-gap",
+      "id": "EV-SYS-01",
+      "topic": "wx.getSystemInfoSync 返回形态（windowWidth/pixelRatio/safeArea/statusBarHeight/platform/benchmarkLevel）",
+      "status": "pending-real-device-verify",
+      "layer": "L4-real-device-only",
+      "pendingLayers": [
+        "L4-real-device"
+      ]
+    },
+    {
+      "kind": "evidence-gap",
+      "id": "EV-CAP-01",
+      "topic": "右上角胶囊占位（wx.getMenuButtonBoundingClientRect）",
+      "status": "pending-real-device-verify",
+      "layer": "L4-real-device-only",
+      "pendingLayers": [
+        "L4-real-device"
+      ]
+    },
+    {
+      "kind": "evidence-gap",
+      "id": "EV-CANVAS2D-01",
+      "topic": "canvas 2d 在 wx JSVM 的差异（measureText 字体盒字段缺失、getImageData 同步回读、fontVariantNumeric 假 style 无效）",
+      "status": "pending-simulator-verify",
+      "layer": "L3-simulator-needed",
+      "pendingLayers": [
+        "L3-simulator",
+        "L4-real-device"
+      ]
+    },
+    {
+      "kind": "evidence-gap",
+      "id": "EV-WEBGL2-01",
+      "topic": "canvas WebGL2 在 wx JSVM 的可用性矩阵（基础库 ≥2.24.0、Android 8.0.24+、iOS 高性能 ≥15/高性能+ ≥14）",
+      "status": "pending-real-device-verify",
+      "layer": "L4-real-device-only",
+      "pendingLayers": [
+        "L4-real-device"
+      ]
+    },
+    {
+      "kind": "evidence-gap",
+      "id": "EV-WASM-01",
+      "topic": "WXWebAssembly.instantiate 包路径形态（.wasm/.wasm.br、基础库 ≥2.13/2.14、禁 ?v= 查询串）",
+      "status": "pending-simulator-verify",
+      "layer": "L3-simulator-needed",
+      "pendingLayers": [
+        "L3-simulator",
+        "L4-real-device"
+      ]
+    },
+    {
+      "kind": "evidence-gap",
+      "id": "EV-FONT-01",
+      "topic": "字体加载时序（wx.loadFont 同步返回 family/null、document.fonts 假壳、fontEpoch 失效）",
+      "status": "pending-simulator-verify",
+      "layer": "L3-simulator-needed",
+      "pendingLayers": [
+        "L3-simulator",
+        "L4-real-device"
+      ]
+    },
+    {
+      "kind": "evidence-gap",
+      "id": "EV-TEXT-01",
+      "topic": "文本度量（wx.getTextLineHeight 同步签名、逐前缀 measureText O(L²)、行高差 6px）",
+      "status": "pending-real-device-verify",
+      "layer": "L4-real-device-only",
+      "pendingLayers": [
+        "L4-real-device"
+      ]
+    },
+    {
+      "kind": "evidence-gap",
+      "id": "EV-JSVM-01",
+      "topic": "JSVM 运行时限制（禁 eval/new Function、缺 TextEncoder/Path2D、Promise iOS15≤ 宏任务化）",
+      "status": "pending-real-device-verify",
+      "layer": "L4-real-device-only",
+      "pendingLayers": [
+        "L4-real-device"
+      ]
+    },
+    {
+      "kind": "evidence-gap",
+      "id": "EV-IMG-01",
+      "topic": "图片链路（wx.createImage 分包路径 RET_NOT_EXISTS、SVG 须 base64、WebP 禁用、解码晚到）",
+      "status": "pending-real-device-verify",
+      "layer": "L4-real-device-only",
+      "pendingLayers": [
+        "L4-real-device"
+      ]
+    },
+    {
+      "kind": "evidence-gap",
+      "id": "EV-GLSTATE-01",
+      "topic": "共享 GL 上下文状态同步（ELEMENT_ARRAY_BUFFER 不可信 null、WebGL1 顶点属性快照）",
+      "status": "pending-real-device-verify",
+      "layer": "L4-real-device-only",
+      "pendingLayers": [
+        "L4-real-device"
+      ]
+    },
+    {
+      "kind": "capsule-candidate",
+      "id": "boxhead:.hud-tr",
+      "gameId": "boxhead",
+      "selector": ".hud-tr",
+      "sourceFile": "ui/game.css",
+      "status": "pending-real-device-verify",
+      "pendingLayers": [
+        "L4-real-device"
+      ],
+      "detail": "静态假定避让区候选命中，须真机 wx.getMenuButtonBoundingClientRect() 实测核对"
+    },
+    {
+      "kind": "capsule-candidate",
+      "id": "brick-breaker:.hud-right",
+      "gameId": "brick-breaker",
+      "selector": ".hud-right",
+      "sourceFile": "styles.css",
+      "status": "pending-real-device-verify",
+      "pendingLayers": [
+        "L4-real-device"
+      ],
+      "detail": "静态假定避让区候选命中，须真机 wx.getMenuButtonBoundingClientRect() 实测核对"
+    },
+    {
+      "kind": "capsule-candidate",
+      "id": "flippy-knife:.hud-right",
+      "gameId": "flippy-knife",
+      "selector": ".hud-right",
+      "sourceFile": "styles.css",
+      "status": "pending-real-device-verify",
+      "pendingLayers": [
+        "L4-real-device"
+      ],
+      "detail": "静态假定避让区候选命中，须真机 wx.getMenuButtonBoundingClientRect() 实测核对"
+    },
+    {
+      "kind": "capsule-candidate",
+      "id": "fruit-ninja:.hud-right",
+      "gameId": "fruit-ninja",
+      "selector": ".hud-right",
+      "sourceFile": "styles.css",
+      "status": "pending-real-device-verify",
+      "pendingLayers": [
+        "L4-real-device"
+      ],
+      "detail": "静态假定避让区候选命中，须真机 wx.getMenuButtonBoundingClientRect() 实测核对"
+    },
+    {
+      "kind": "capsule-candidate",
+      "id": "sheep-sheep:.hud-right",
+      "gameId": "sheep-sheep",
+      "selector": ".hud-right",
+      "sourceFile": "styles.css",
+      "status": "pending-real-device-verify",
+      "pendingLayers": [
+        "L4-real-device"
+      ],
+      "detail": "静态假定避让区候选命中，须真机 wx.getMenuButtonBoundingClientRect() 实测核对"
+    },
+    {
+      "kind": "package-gate-trial-gaps",
+      "id": "PKG-TRIAL-NONPASS",
+      "status": "fail-in-web-trial",
+      "failingIds": [
+        "switch-lab(tool-page)"
+      ],
+      "pendingGameIds": [],
+      "detail": "Web site 试算 FAIL=switch-lab(tool-page)；缺产物 pending=无（即使 Web 试算 PASS 也不构成 L3/L4 分包通过）"
+    },
+    {
+      "kind": "runtime-layer",
+      "id": "UNVERIFIED-L1-MOCK-RUNTIME",
+      "status": "not-executed",
+      "pendingLayers": [
+        "L1-mock"
+      ],
+      "detail": "未运行浏览器 wx-smoke 冒烟（本报告为纯 Node 静态审计）"
+    },
+    {
+      "kind": "runtime-layer",
+      "id": "UNVERIFIED-L3-SIMULATOR",
+      "status": "pending-simulator-verify",
+      "pendingLayers": [
+        "L3-simulator"
+      ],
+      "detail": "未启动微信开发者工具模拟器验证分包加载、WXWebAssembly 包路径、wx.loadFont、GL2/强制 GL1"
+    },
+    {
+      "kind": "runtime-layer",
+      "id": "UNVERIFIED-L4-REAL-DEVICE",
+      "status": "pending-real-device-verify",
+      "pendingLayers": [
+        "L4-real-device"
+      ],
+      "detail": "未开真机亲验；设备型号/OS/微信版本/基础库矩阵、胶囊 rect、真机 JSVM 全局与像素行高全部待用户亲验"
+    }
+  ],
   "blockers": [
     {
       "id": "BLK-WXSTUB-01",
@@ -716,9 +1372,13 @@
     "callSites": 0,
     "stubMissingCount": 0,
     "capsuleCandidateCount": 5,
+    "capsuleCandidateGames": 5,
     "capsulePendingGames": 0,
     "evidenceGapItems": 12,
-    "realDevicePendingItems": 6,
-    "simulatorPendingItems": 3
+    "realDevicePendingItems": 7,
+    "simulatorPendingItems": 3,
+    "coveredItems": 2,
+    "unverifiedItems": 19,
+    "packageGateTrialFailGames": 0
   }
 }
