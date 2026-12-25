@@ -192,7 +192,9 @@ test('orchestrator source enforces remote-only + lock + cleanup + no reports wri
   // remote temp dir (bridge-verdict.mjs was missed in run2 -> ESM
   // not-found inside the lock window).
   assert.ok(src.includes("'bridge-verdict.mjs'"), 'orchestrator must stage bridge-verdict.mjs alongside remote-worker.mjs');
-  // remote-worker imports ./bridge-verdict.mjs only; nothing else to stage.
+  // M361: remote-worker still imports ./bridge-verdict.mjs flat; its
+  // pageerror-collect dependency tree is staged separately by
+  // M2_PAGEERROR_COLLECTOR_STAGING_FILES (see m361-*.test.mjs).
   assert.ok(!src.includes("reports', 'dom-p0'"), 'must not write shared reports');
   assert.ok(src.includes('m265-m2-dom-p0'));
   // token env var names must never be referenced
