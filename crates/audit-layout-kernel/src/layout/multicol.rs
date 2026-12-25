@@ -52,6 +52,7 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
 
     /// 多列布局（v1）：先按列宽排一遍探针，再按「行（行内）/ 直接子盒（块）」为单位
     /// 平衡装箱到各列并整棵平移子树。块跨盒（column-span）与浮动不做特殊处理（按普通单位落位）。
+    #[inline(never)]
     pub(super) fn multicol_layout(
         &mut self,
         index: usize,

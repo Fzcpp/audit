@@ -325,6 +325,7 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
 
     /// 表格布局：网格放置（spans）+ 列宽（auto/fixed）+ border-spacing/collapse +
     /// caption 上下。单元格内容按 vertical-align 在格内落位（与旧实现同口径）。
+    #[inline(never)]
     pub(super) fn table_layout(
         &mut self,
         index: usize,

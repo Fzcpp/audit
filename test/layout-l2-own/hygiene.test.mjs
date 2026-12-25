@@ -136,7 +136,7 @@ test('⑥ scope guard self-check: isGitPathDirty detects dirty protected files a
   assert.equal(typeof isGitPathDirty(repoRoot, relProbe, 'HEAD'), 'boolean');
 });
 
-test('⑥ own kernel wasm provenance (M267 + M285/r2 + M306-r2 + M314-r2 + M337: 536,976 B) and 0 external imports', () => {
+test('⑥ own kernel wasm provenance (M267 + M285/r2 + M306-r2 + M314-r2 + M337 + M342: 531,906 B) and 0 external imports', () => {
   const bytes = readOwnWasm();
   // M267 pinned artifact: HashMap pre-sizing (audit_abi.rs register_styles /
   // build_full_session) + [profile.release] codegen-units=1, strip=true.
@@ -269,10 +269,45 @@ test('⑥ own kernel wasm provenance (M267 + M285/r2 + M306-r2 + M314-r2 + M337:
   // unchanged 8f3ea1b6...fb83 (29 handles, 194 JSON bytes); cargo test
   // --offline --locked 63 passed / 0 failed; new Rust sort/step tests +
   // test/layout-l2-own/m337-cold-path-sort.test.mjs.
-  assert.equal(bytes.byteLength, 536976, `audit_layout_kernel.wasm size expected 536976, got ${bytes.byteLength}`);
+  // M342 (cold-branch split round 5, semantics-preserving only): outline the
+  // remaining cold blocks of layout_box_inner (biggest touched function) plus
+  // cache_lookup's cold hit/template branches and shrink cold style sorts:
+  // - layout_box_inner: table auto natural width -> table_natural_content_width;
+  //   form-control width:auto shrink -> shrink_form_control_width; replaced
+  //   intrinsic sizing -> replaced_intrinsic_size; aspect-ratio parse/derive ->
+  //   apply_aspect_ratio; button vertical centering -> center_button_content;
+  //   -webkit-line-clamp height clamp -> clamp_content_h_by_line_clamp; all
+  //   #[inline(never)] and only called on their branches (all false in the
+  //   241-node FULL scene). table_layout / multicol_layout #[inline(never)] so
+  //   the two bodies that were inlined into layout_box_inner leave the touched
+  //   set. 241-box computeKernelBoxReport hash 8f3ea1b6...fb83 unchanged;
+  //   mixed-tree + cold-branch kitchen-sink mount/delta boxes bit-identical.
+  // - cache_lookup (inlined into layout_box_inner): the warm-hit restore block
+  //   -> cache_lookup_apply_fast_hit (called only when the slot already has
+  //   variants; none on a fresh FULL), live/warm template probe branches ->
+  //   cache_lookup_probe_live / cache_lookup_probe_warm (only when relative &&
+  //   template mode; 241-node abs leaves are relative=false, root exits early).
+  //   CallKey is cloned only on the rare template-hit path; key contents and
+  //   cache pairing/identity unchanged.
+  // - compiled_style: the five cold Vec<String>::sort() calls (fontVariantNumeric
+  //   tokens, extras/optional/unsupported/unresolved) use a local stable
+  //   insertion sort fs_sort_strings (guarded len>1 so the helper is not
+  //   called/miscompiled in the cold default-style path), dropping one whole
+  //   core::slice::sort monomorphization family without changing order.
+  // Before/after (same harness: 241-node FULL cold mount,
+  // --trace-wasm-compilation-times, fresh process): touched Liftoff functions
+  // 133 -> 133 (identical set), bodysizes 176,133 -> 160,422 B (-15,711),
+  // V8 codesizes 463,816 -> 418,164 B (-45,652 B, -9.8%); layout_box_inner
+  // 81,268 -> 35,712 codesize (26,040 -> 10,402 body). Artifact 536,976 ->
+  // 531,906 B (-5,070 B, under the unchanged 584,723 B budget and <= 536,976);
+  // two fresh offline rebuilds byte-identical sha256 c4fe76d1...6ca8.
+  // Exports 23 / imports 0 unchanged; cargo test --offline --locked 63/0;
+  // directed node suite (kernel/layout-l2-own/mountir/mountir-kernel) green;
+  // new test/layout-l2-own/m342-box-model-cold-split.test.mjs.
+  assert.equal(bytes.byteLength, 531906, `audit_layout_kernel.wasm size expected 531906, got ${bytes.byteLength}`);
   assert.ok(bytes.byteLength <= 584723, `wasm size budget 584723 exceeded: ${bytes.byteLength}`);
   const sha = createHash('sha256').update(bytes).digest('hex');
-  assert.equal(sha, 'f41c2ac77ad9db08c67e3b149fad6d7d14c07e1bf230bb3df6f1d1de33788e14', 'wasm sha256 matches M337 artifact');
+  assert.equal(sha, 'c4fe76d19f84e0b513602f49781a11340428bb62005e51f93e772a6471f96ca8', 'wasm sha256 matches M342 artifact');
   assert.ok(statSync(OWN_WASM_PATH).isFile());
 });
 
