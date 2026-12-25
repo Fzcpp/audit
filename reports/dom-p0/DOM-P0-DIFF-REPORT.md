@@ -7,8 +7,8 @@
 | 指标 | 结果 |
 |---|---:|
 | 独立 P0 用例总数（要求 ≥80） | **146** |
-| `pure-js-bridge-core` 通过数 / 通过率（`bridgeCoreP0PassRate`） | **134/146（91.78%）** |
-| `bridge-over-dom-adapter` 通过数 / 通过率 | **134/146（91.78%）** |
+| `pure-js-bridge-core` 通过数 / 通过率（`bridgeCoreP0PassRate`） | **146/146（100%）** |
+| `bridge-over-dom-adapter` 通过数 / 通过率 | **139/146（95.21%）** |
 | 原生 Chrome 臂重跑 2 次 trace 完全一致（确定性自检） | **PASS** |
 | `pure-js-bridge-core` 本机重跑 2 次一致 | **PASS** |
 | `bridge-over-dom-adapter` 重跑 2 次一致 | **PASS** |
@@ -17,8 +17,8 @@
 ### 1.1 关于 MutationObserver（MO）比对口径的特别说明
 
 MO 是本轮差异的重要来源之一，必须分层看：
-- **同值短路差异（真实桥与 Chrome 差异，已计入 mismatch）**：`setAttribute` 同值、`classList` 无变化写入等，Chrome 会产生 MO 记录，而 audit `value-guards` 有意同值短路不产生记录（docs/05 §6.3.2 已声明的设计取舍）。
-- **innerHTML / activation / coalesce 类的中间态 MO（这些用例 `compareMo=false` 不比对 MO 条数，DOM 终态与事件仍严格比对）**：桥 `makeInnerHTMLInterceptor` 是 keyed-reconcile 桥，内部 `TreeMutationObserver` 与 W3C `MutationObserver` 不是同一机制（docs/08 A4.8 指出 audit 尚未对外暴露标准 `MutationObserver` 构造器）。在 innerHTML / activation / coalesce 类用例上，桥臂 MO 来自 harness 宿主适配器对中间 reconcile DOM 操作的记录，而 Chrome 来自原生 `innerHTML` 解析器，中间态批次天然不同。**因此这些用例严格比对 Chrome 与桥的事件序列、DOM outerHTML/innerHTML/textContent、属性与 dataset 终态，不比对中间态 MO 条数**；即便如此，`innerHTML` 终态差异（注释丢失、CRLF 未归一、HTML5 闭合规则等）仍被如实抓出并计入 mismatch。
+- **属性同值写入与 classList update steps 的 MO 记录（M348 起 pure-js 臂与 Chrome 对齐）**：Chrome 对同值 `setAttribute`、`classList.add/remove/replace` 的 update steps 与受守卫 class 写入仍会投递 `MutationObserver` attributes 记录（`oldValue` 为操作前原始属性串）。M348 后 audit `value-guards` 在同值短路时仍写宿主存储（`attrs`/`_id`/`_classAttr`，一次受守卫 class 调用内的中间写入折叠为单条记录），使 `pure-mo` 投递 Chrome 同款 attributes 记录，同时保持 `changed:false`/`dirty:'none'`、不调 `markDirty`/`recordMutation` 钩子、不重载图片的短路契约（详见 docs/05 §6.3.2）。本轮仍在 `bridge-over-dom-adapter` 臂观测到 class/属性记录类差异，逐条以第 6 节实际 mismatch 记录为准如实披露（不修饰）。
+- **innerHTML / activation / coalesce 类的中间态 MO（这些用例 `compareMo=false` 不比对 MO 条数，DOM 终态与事件仍严格比对）**：桥 `makeInnerHTMLInterceptor` 是 keyed-reconcile 桥，内部 `TreeMutationObserver` 与 W3C `MutationObserver` 不是同一机制（docs/08 A4.8 指出 audit 尚未对外暴露标准 `MutationObserver` 构造器）。在 innerHTML / activation / coalesce 类用例上，桥臂 MO 来自 harness 宿主适配器对中间 reconcile DOM 操作的记录，而 Chrome 来自原生 `innerHTML` 解析器，中间态批次天然不同。**因此这些用例严格比对 Chrome 与桥的事件序列、DOM outerHTML/innerHTML/textContent、属性与 dataset 终态，不比对中间态 MO 条数**；若存在 `innerHTML` 终态差异（注释、换行归一、HTML5 闭合规则等边界）仍会被如实抓出并计入 mismatch。
 
 ## 2. 三种 armMode 的精确代码覆盖边界（诚实披露，绝不混吹）
 
@@ -44,14 +44,14 @@ MO 是本轮差异的重要来源之一，必须分层看：
 
 | 覆盖类别 | 用例数 | pure-js-bridge-core 通过 | bridge-over-dom-adapter 通过 |
 |---|---:|---:|---:|
-| dataset 与 data-* 属性同步（`dataset`） | 16 | 15/16 | 15/16 |
-| classList / class token 语义（`classlist`） | 18 | 14/18 | 12/18 |
-| setAttribute / removeAttribute 守卫（`attributes`） | 18 | 14/18 | 15/18 |
-| innerHTML 解析 / 实体 / 序列化（`innerhtml`） | 30 | 28/30 | 29/30 |
+| dataset 与 data-* 属性同步（`dataset`） | 16 | 16/16 | 16/16 |
+| classList / class token 语义（`classlist`） | 18 | 18/18 | 12/18 |
+| setAttribute / removeAttribute 守卫（`attributes`） | 18 | 18/18 | 18/18 |
+| innerHTML 解析 / 实体 / 序列化（`innerhtml`） | 30 | 30/30 | 29/30 |
 | 同帧多次写入 coalesce 与屏障（`coalesce`） | 8 | 8/8 | 8/8 |
 | W3C 事件捕获/冒泡/once/stop/passive（`events`） | 32 | 32/32 | 32/32 |
 | checkbox / label / button 默认激活（`activation`） | 16 | 16/16 | 16/16 |
-| 受控样式 getBoundingClientRect（`geometry`） | 8 | 7/8 | 7/8 |
+| 受控样式 getBoundingClientRect（`geometry`） | 8 | 8/8 | 8/8 |
 
 ## 5. 负对照（Negative Controls）与确定性自检明细
 
@@ -63,29 +63,27 @@ MO 是本轮差异的重要来源之一，必须分层看：
 
 ## 6. 发现的差异与缺陷清单（如实记录，未修改 `src/dom-bridge/`）
 
-下面按已核实的根因聚类列出全部差异（共 **24** 条「用例 × armMode」mismatch 记录，归为 **4** 个根因/分组条目）。所有 `src/dom-bridge/` 源码均保持只读未改。
+下面按已核实的根因聚类列出全部差异（共 **7** 条「用例 × armMode」mismatch 记录，归为 **3** 个根因/分组条目）。所有 `src/dom-bridge/` 源码均保持只读未改。
 
 ### 6.1 根因总索引
 
 | 编号 | 严重度 | 受影响臂 | 用例数 | 根因概述 | 主要修改位置 |
 |---|---|---|---:|---|---|
-| D-ATTR-01 | P2（设计取舍，需 M2 门口径裁决） | `pure-js-bridge-core`, `bridge-over-dom-adapter` | 9 | 同值短路跳过 W3C MutationObserver 属性记录（与 Chrome MO 批次计数不一致） | audit/src/dom-bridge/value-guards.mjs:855-883（setAttributeGuarded 同值早退）、:1347-1359（createGuardedClassList 集合相等早退）、applyAttributeDiff 复用同值早退 |
-| D-CL-01 | P2（宿主类模型设计差异） | `pure-js-bridge-core`, `bridge-over-dom-adapter` | 3 | setAttribute("class", ...) 与 className setter 把 class 压平为去重 token 序列，丢失原始字符串空白/重复项/顺序语义 | audit/src/dom-bridge/value-guards.mjs:861-872（setAttributeGuarded class 分支）与 :962（`delete node.attrs.class`） |
-| D-HTML-03 | P2（宿主 UINode 已知性能优化，与 Chrome DOM 不同） | `pure-js-bridge-core` | 2 | textContent 同值赋值后 Text 节点身份保留（UINode 同值短路设计）与 Chrome DOM 替换文本节点行为不同 | 宿主 UINode `textContent` setter 同值早退契约（typora tree.js:4339-4342 及 docs/05 §8.3 明确保留的同值短路）与 innerhtml-bridge textOnly 同值 noop |
+| D-ATTR-01 | P2 | `bridge-over-dom-adapter` | 3 | 同值写入 / classList update steps 未到达宿主存储或未投递 MutationObserver 属性记录（M348 修复后回归） | audit/src/dom-bridge/value-guards.mjs（setAttributeGuarded / removeAttributeGuarded / createGuardedClassList / applyAttributeDiff 的宿主存储写回）与 audit/tools/dom-p0-verify/pure-mo.mjs（同值写入与 class 记录投递） |
+| D-CL-01 | P2 | `bridge-over-dom-adapter` | 3 | class 属性原文与 classList token 模型不对齐（M348 修复后回归：getAttribute/outerHTML 丢原文或 classList 误去重/误保留重复） | audit/src/dom-bridge/value-guards.mjs（setAttributeGuarded / removeAttributeGuarded / createGuardedClassList 的 `_classAttr` 原文写回）与 audit/tools/dom-p0-verify/{host-adapter,serializer,pure-mo,bridge-backends}.mjs（`_classAttr` 原文存储/读回/序列化/MO 记录） |
 | D-HTML-05 | P2（DOM 存储适配层交互差异） | `bridge-over-dom-adapter` | 1 | innerHTML 拦截器直接写 style._values 再经 CSSOM 重序列化时给 url() 值额外加上引号（bridge-over-dom-adapter 存储适配层交互） | innerhtml-bridge.mjs applyVirtualPlanOps/updateAttr → setAttributeGuarded（attrs.style 保存原字符串）+ 桥材料化对 target.style._values 写入与宿主 DOM CSSOM setProperty 同步的组合路径 |
 
-### D-ATTR-01 · 同值短路跳过 W3C MutationObserver 属性记录（与 Chrome MO 批次计数不一致）（P2（设计取舍，需 M2 门口径裁决））
+### D-ATTR-01 · 同值写入 / classList update steps 未到达宿主存储或未投递 MutationObserver 属性记录（M348 修复后回归）（P2）
 
-- **受影响用例（9）**：`attr-002`、`attr-013`、`attr-015`、`attr-016`、`cl-005`、`cl-012`、`cl-013`、`ds-014`、`geo-008`
-- **受影响臂（由当次真实 mismatch 计算）**：`pure-js-bridge-core`、`bridge-over-dom-adapter`
-- **臂 `pure-js-bridge-core` 实际失败用例**：`attr-002`、`attr-013`、`attr-015`、`attr-016`、`cl-005`、`cl-013`、`ds-014`、`geo-008`
-- **臂 `bridge-over-dom-adapter` 实际失败用例**：`attr-002`、`attr-015`、`attr-016`、`cl-005`、`cl-012`、`cl-013`、`ds-014`、`geo-008`
-- **实际失败（臂 × 用例）对**：`bridge-over-dom-adapter::attr-002`、`bridge-over-dom-adapter::attr-015`、`bridge-over-dom-adapter::attr-016`、`bridge-over-dom-adapter::cl-005`、`bridge-over-dom-adapter::cl-012`、`bridge-over-dom-adapter::cl-013`、`bridge-over-dom-adapter::ds-014`、`bridge-over-dom-adapter::geo-008`、`pure-js-bridge-core::attr-002`、`pure-js-bridge-core::attr-013`、`pure-js-bridge-core::attr-015`、`pure-js-bridge-core::attr-016`、`pure-js-bridge-core::cl-005`、`pure-js-bridge-core::cl-013`、`pure-js-bridge-core::ds-014`、`pure-js-bridge-core::geo-008`
-- **建议修改位置**：audit/src/dom-bridge/value-guards.mjs:855-883（setAttributeGuarded 同值早退）、:1347-1359（createGuardedClassList 集合相等早退）、applyAttributeDiff 复用同值早退
-- **根因分析**：Chrome DOM 规范规定：即便 `setAttribute("title","same")` 与当前值相同、`classList.add` 添加已存在的类、`applyAttributeDiff` 写同值属性，Chrome **仍会**投递 `MutationObserver` 记录（但可不重算布局/样式）。桥 `value-guards` 做同值短路（`unchangedResult("same-value")`）跳过一切变更通知（`docs/05 §6.3.2` 已声明的性能取舍：9 款游戏 `new MutationObserver` 源码实测为 0）。因此 MO 维度（批次计数 / 批内属性记录条数与 `oldValue`）与 Chrome 不一致，而 DOM 最终属性值一致。注：在 pure-js-bridge-core、bridge-over-dom-adapter 臂上均观测到该差异。
-- **建议修复方案**：保持引擎内部 layout/paint 短路不动；若 M2 门要求 W3C MutationObserver 严格一致，则在独立轻量 W3C `MutationObserver` 缓冲中补记同值 `attributes` 记录（与 layout 脏解耦），或明确 M2 P0 口径不含 MO 批次计数。
+- **受影响用例（3）**：`cl-005`、`cl-012`、`cl-013`
+- **受影响臂（由当次真实 mismatch 计算）**：`bridge-over-dom-adapter`
+- **臂 `bridge-over-dom-adapter` 实际失败用例**：`cl-005`、`cl-012`、`cl-013`
+- **实际失败（臂 × 用例）对**：`bridge-over-dom-adapter::cl-005`、`bridge-over-dom-adapter::cl-012`、`bridge-over-dom-adapter::cl-013`
+- **建议修改位置**：audit/src/dom-bridge/value-guards.mjs（setAttributeGuarded / removeAttributeGuarded / createGuardedClassList / applyAttributeDiff 的宿主存储写回）与 audit/tools/dom-p0-verify/pure-mo.mjs（同值写入与 class 记录投递）
+- **根因分析**：Chrome DOM 规范规定：即便 `setAttribute("title","same")` 与当前值相同、`classList.add` 添加已存在的类、`applyAttributeDiff` 写同值属性，Chrome **仍会**投递 `MutationObserver` attributes 记录（oldValue 为操作前的原始属性串）；DOMTokenList update steps 则当 class 属性存在或 token 集合非空时投递一条 attributes 记录，两者都不存在时 update steps 早退不投递任何记录。M348 已让桥对齐该语义：`value-guards` 在同值 `setAttribute` / classList update steps 时仍写宿主存储（`attrs`/`_id`/`_classAttr`），同时保持 `changed:false` / `dirty:'none'` / 不调 `markDirty`/`recordMutation`、不重载图片的短路契约；`pure-mo` 由宿主存储写入产生记录，并把一次受守卫 class 调用内的中间写入合并为单条记录。若该规则再次命中，说明同值宿主存储写回或 pure-mo 投递发生了回归（DOM 终值仍一致、仅 MO 批次/oldValue 不一致）。注：在 bridge-over-dom-adapter 臂上均观测到该差异。
+- **建议修复方案**：检查 `value-guards` 同值分支是否仍调用宿主存储写入（`applyAttributeValue` / `_classAttr` 写回）并保持 `unchangedResult('same-value')` 短路（不新增 dirty/mutation 钩子）；检查 `attr-013` 的 `_id` wrapId、`applyAttributeDiff` 同值键写回与 `pure-mo` 的 class 记录合并作用域（`__runClassRecordScope`）是否被破坏。不要回退到「同值完全不写宿主存储」的旧纯短路语义。
 
-**精确复现示例**：`ds-014` — dataset 连写同值与改值对 data-* 属性与 MO 的影响（armMode=`pure-js-bridge-core`）
+**精确复现示例**：`cl-005` — classList.add 重复添加已有类不改变顺序也不新增重复项（armMode=`bridge-over-dom-adapter`）
 
 操作计划（JSON steps，可直接喂给 `executePlanOnBackend`）：
 ```json
@@ -104,42 +102,43 @@ MO 是本轮差异的重要来源之一，必须分层看：
   },
   {
     "checkpoint": false,
-    "op": "datasetSet",
+    "op": "classList",
     "targetRef": "host",
-    "key": "counter",
-    "value": 1
+    "method": "add",
+    "args": [
+      "x",
+      "y"
+    ]
   },
   {
     "checkpoint": false,
-    "op": "microtaskCheckpoint"
-  },
-  {
-    "checkpoint": false,
-    "op": "datasetSet",
+    "op": "classList",
     "targetRef": "host",
-    "key": "counter",
-    "value": 1
+    "method": "add",
+    "args": [
+      "x"
+    ]
   },
   {
     "checkpoint": false,
-    "op": "microtaskCheckpoint"
-  },
-  {
-    "checkpoint": false,
-    "op": "datasetSet",
+    "op": "classList",
     "targetRef": "host",
-    "key": "counter",
-    "value": 2
+    "method": "add",
+    "args": [
+      "x",
+      "y",
+      "z"
+    ]
   },
   {
     "checkpoint": false,
-    "op": "microtaskCheckpoint"
+    "op": "classNameGet",
+    "targetRef": "host"
   },
   {
     "checkpoint": false,
-    "op": "getAttribute",
-    "targetRef": "host",
-    "name": "data-counter"
+    "op": "snapshot",
+    "targetRef": "host"
   },
   {
     "op": "snapshot",
@@ -154,27 +153,25 @@ MO 是本轮差异的重要来源之一，必须分层看：
 |---|---|---|
 | `$.moBatchCount` | `4` | `3` |
 | `$.moBatches.length` | `4` | `3` |
-| `$.moBatches[3]` | `[{"addedCount":0,"attributeName":"data-counter","oldValue":"1","removedCount":0,"targetPath":"$root/div0","type":"attributes"}]` | `undefined` |
+| `$.moBatches[3]` | `[{"addedCount":0,"attributeName":"class","oldValue":"x y","removedCount":0,"targetPath":"$root/div0","type":"attributes"}]` | `undefined` |
 | `$.moRecordCount` | `4` | `3` |
-| `$.steps[5].moBatchCountSoFar` | `3` | `2` |
 
 - Chrome 事件轨迹：`[]`
 - 桥接事件轨迹：`[]`
-- Chrome outerHTML：`<div><div data-counter="2"></div></div>`
-- 桥 outerHTML：`<div><div data-counter="2"></div></div>`
+- Chrome outerHTML：`<div><div class="x y z"></div></div>`
+- 桥 outerHTML：`<div><div class="x y z"></div></div>`
 
-### D-CL-01 · setAttribute("class", ...) 与 className setter 把 class 压平为去重 token 序列，丢失原始字符串空白/重复项/顺序语义（P2（宿主类模型设计差异））
+### D-CL-01 · class 属性原文与 classList token 模型不对齐（M348 修复后回归：getAttribute/outerHTML 丢原文或 classList 误去重/误保留重复）（P2）
 
 - **受影响用例（3）**：`cl-004`、`cl-014`、`cl-017`
-- **受影响臂（由当次真实 mismatch 计算）**：`pure-js-bridge-core`、`bridge-over-dom-adapter`
-- **臂 `pure-js-bridge-core` 实际失败用例**：`cl-004`、`cl-014`
+- **受影响臂（由当次真实 mismatch 计算）**：`bridge-over-dom-adapter`
 - **臂 `bridge-over-dom-adapter` 实际失败用例**：`cl-004`、`cl-014`、`cl-017`
-- **实际失败（臂 × 用例）对**：`bridge-over-dom-adapter::cl-004`、`bridge-over-dom-adapter::cl-014`、`bridge-over-dom-adapter::cl-017`、`pure-js-bridge-core::cl-004`、`pure-js-bridge-core::cl-014`
-- **建议修改位置**：audit/src/dom-bridge/value-guards.mjs:861-872（setAttributeGuarded class 分支）与 :962（`delete node.attrs.class`）
-- **根因分析**：Chrome 中 `class` 是普通字符串内容属性：`setAttribute("class", " b  a b ")` 后 `getAttribute("class")` 保留字面 `" b  a b "`（`classList` token 集合另算为 `["b","a"]`）；`"alpha beta"` 改为 `"beta alpha"` 会更新字符串顺序。桥 `setAttributeGuarded` 用 `parseClassTokens` 去重后只存 `_classes` Set 并 `delete node.attrs.class`，序列化时输出规范化 token 串（`"b a"`、`"alpha beta"`）。这是 `UINode` 以 Set 存类名的架构取舍。
-- **建议修复方案**：若需严格对齐 `getAttribute("class")`/`outerHTML` 字符串，可在 `attrs.class` 额外缓存原始赋值字符串（`classList` 写操作时更新为 token 序列串）；若 M2 门只关心 token 集合语义，可声明为已知宿主模型差异。
+- **实际失败（臂 × 用例）对**：`bridge-over-dom-adapter::cl-004`、`bridge-over-dom-adapter::cl-014`、`bridge-over-dom-adapter::cl-017`
+- **建议修改位置**：audit/src/dom-bridge/value-guards.mjs（setAttributeGuarded / removeAttributeGuarded / createGuardedClassList 的 `_classAttr` 原文写回）与 audit/tools/dom-p0-verify/{host-adapter,serializer,pure-mo,bridge-backends}.mjs（`_classAttr` 原文存储/读回/序列化/MO 记录）
+- **根因分析**：Chrome 中 `class` 是普通字符串内容属性：`setAttribute("class", " b  a b ")` 后 `getAttribute("class")`/`className` 保留字面 `" b  a b "`（`classList` token 集合另算为去重有序的 `["b","a"]`）；`classList` 的 DOMTokenList update steps 会把 `class` 重写为 token 序列串（`"b a"`）；`outerHTML`/属性快照只折叠 HTML 空白、不去重（`"b a b"`）。M348 宿主模型：声明 own `_classAttr` 字段的宿主（`MemoryUINode`，`undefined` = 属性不存在）保存原始赋值串，`_classes` 仍是去重有序 token Set 且 `attrs.class` 仍缺席；序列化读原文折叠空白不去重，无原文时回退 `_classes`。若该规则再次命中，说明 `_classAttr` 原文写回/读回或序列化被改回旧的 Set-only 压平模型。
+- **建议修复方案**：确认守卫写入路径（setAttributeGuarded / removeAttributeGuarded / createGuardedClassList）每次受守卫调用只写一次 `_classAttr`（`setAttribute` 写原串、`removeAttribute` 清为 undefined、classList update steps 写 token 序列串）；确认 `host-adapter` 的 getAttribute/className/hasAttribute/getAttributeNames 与 `bridge-backends.readClassName/attributesOf`、`serializer` 原文读回与空白折叠不去重语义未被破坏。
 
-**精确复现示例**：`cl-004` — setAttribute class 含多空格与重复 token：token 集合去重但属性原文保留在 Chrome（armMode=`pure-js-bridge-core`）
+**精确复现示例**：`cl-004` — setAttribute class 含多空格与重复 token：token 集合去重但属性原文保留在 Chrome（armMode=`bridge-over-dom-adapter`）
 
 操作计划（JSON steps，可直接喂给 `executePlanOnBackend`）：
 ```json
@@ -247,95 +244,6 @@ MO 是本轮差异的重要来源之一，必须分层看：
 - 桥接事件轨迹：`[]`
 - Chrome outerHTML：`<div><div class="b a b"></div></div>`
 - 桥 outerHTML：`<div><div class="b a"></div></div>`
-
-### D-HTML-03 · textContent 同值赋值后 Text 节点身份保留（UINode 同值短路设计）与 Chrome DOM 替换文本节点行为不同（P2（宿主 UINode 已知性能优化，与 Chrome DOM 不同））
-
-- **受影响用例（2）**：`html-010`、`html-015`
-- **受影响臂（由当次真实 mismatch 计算）**：`pure-js-bridge-core`
-- **臂 `pure-js-bridge-core` 实际失败用例**：`html-010`、`html-015`
-- **实际失败（臂 × 用例）对**：`pure-js-bridge-core::html-010`、`pure-js-bridge-core::html-015`
-- **建议修改位置**：宿主 UINode `textContent` setter 同值早退契约（typora tree.js:4339-4342 及 docs/05 §8.3 明确保留的同值短路）与 innerhtml-bridge textOnly 同值 noop
-- **根因分析**：Chromium 140 实测：`el.textContent = el.textContent`（同值再赋）会替换旧 Text 节点（`firstChild` 引用变为新节点，`textContentIdentityCheck` 返回 `false`）。宿主 UINode / 桥 `textOnly` 同值短路保留原 Text 节点（返回 `true`）。这是 docs/05 §8.3 为消除 HUD 大量同值无效刷新而刻意设计的性能优化。
-- **建议修复方案**：保持内部同值短路（不改变文本值与视觉结果）；若 M2 门不检查 Text 节点对象引用恒等性，建议在 P0 口径中显式豁免该引用同一性检查并记录为已知设计取舍。
-
-**精确复现示例**：`html-010` — innerHTML 纯文本无标签无实体：走 textOnly 快路径且 DOM 为单个文本节点（armMode=`pure-js-bridge-core`）
-
-操作计划（JSON steps，可直接喂给 `executePlanOnBackend`）：
-```json
-[
-  {
-    "op": "createElement",
-    "tag": "div",
-    "as": "host",
-    "recordCheckpoint": false
-  },
-  {
-    "op": "appendChild",
-    "targetRef": "$root",
-    "childRef": "host",
-    "recordCheckpoint": false
-  },
-  {
-    "checkpoint": false,
-    "op": "setInnerHTML",
-    "targetRef": "host",
-    "html": "<b>old</b>"
-  },
-  {
-    "checkpoint": false,
-    "op": "setInnerHTML",
-    "targetRef": "host",
-    "html": "纯文本 123"
-  },
-  {
-    "checkpoint": false,
-    "op": "textContentGet",
-    "targetRef": "host"
-  },
-  {
-    "checkpoint": false,
-    "op": "getInnerHTML",
-    "targetRef": "host"
-  },
-  {
-    "checkpoint": false,
-    "op": "outerHTMLGet",
-    "targetRef": "host"
-  },
-  {
-    "checkpoint": false,
-    "op": "textContentIdentityCheck",
-    "targetRef": "host"
-  },
-  {
-    "checkpoint": false,
-    "op": "setInnerHTML",
-    "targetRef": "host",
-    "html": "纯文本 123"
-  },
-  {
-    "checkpoint": false,
-    "op": "textContentIdentityCheck",
-    "targetRef": "host"
-  },
-  {
-    "op": "snapshot",
-    "targetRef": "host",
-    "recordCheckpoint": false
-  }
-]
-```
-期望 vs 实际差异（字段级）：
-
-| 字段路径 | Chrome 期望 (Oracle) | 桥实际 |
-|---|---|---|
-| `$.steps[7].value` | `false` | `true` |
-| `$.steps[9].value` | `false` | `true` |
-
-- Chrome 事件轨迹：`[]`
-- 桥接事件轨迹：`[]`
-- Chrome outerHTML：`<div><div>纯文本 123</div></div>`
-- 桥 outerHTML：`<div><div>纯文本 123</div></div>`
 
 ### D-HTML-05 · innerHTML 拦截器直接写 style._values 再经 CSSOM 重序列化时给 url() 值额外加上引号（bridge-over-dom-adapter 存储适配层交互）（P2（DOM 存储适配层交互差异））
 
@@ -433,14 +341,14 @@ MO 是本轮差异的重要来源之一，必须分层看：
 | `ds-011` | dataset | dataset 非法属性名（含连字符或 data- 前缀）写入抛 SyntaxError 且不产生属性 | PASS | PASS | 是 |
 | `ds-012` | dataset | setAttribute 属性名大小写归一 DATA-Test 后 dataset.test 可读 | PASS | PASS | 是 |
 | `ds-013` | dataset | classList 与 dataset 同元素交替写入互不干扰 | PASS | PASS | 是 |
-| `ds-014` | dataset | dataset 连写同值与改值对 data-* 属性与 MO 的影响 | MISMATCH | MISMATCH | 是 |
+| `ds-014` | dataset | dataset 连写同值与改值对 data-* 属性与 MO 的影响 | PASS | PASS | 是 |
 | `ds-015` | dataset | removeAttribute(data-*) 后 dataset 读为 undefined / in 为 false | PASS | PASS | 是 |
 | `ds-016` | dataset | 子元素 dataset 删除不影响父元素同名 data 属性 | PASS | PASS | 是 |
 | `cl-001` | classlist | classList.add 单 token 与 contains/value | PASS | PASS | 是 |
 | `cl-002` | classlist | classList 多 token 按插入顺序输出 classList.value 与 length | PASS | PASS | 是 |
 | `cl-003` | classlist | classList.remove 删除部分类后剩余 token 保持原插入顺序 | PASS | PASS | 是 |
-| `cl-004` | classlist | setAttribute class 含多空格与重复 token：token 集合去重但属性原文保留在 Chrome | MISMATCH | MISMATCH | 是 |
-| `cl-005` | classlist | classList.add 重复添加已有类不改变顺序也不新增重复项 | MISMATCH | MISMATCH | 是 |
+| `cl-004` | classlist | setAttribute class 含多空格与重复 token：token 集合去重但属性原文保留在 Chrome | PASS | MISMATCH | 是 |
+| `cl-005` | classlist | classList.add 重复添加已有类不改变顺序也不新增重复项 | PASS | MISMATCH | 是 |
 | `cl-006` | classlist | classList.toggle 无 force 参数来回切换返回布尔值 | PASS | PASS | 是 |
 | `cl-007` | classlist | classList.toggle 显式 force true/false 幂等返回当前状态 | PASS | PASS | 是 |
 | `cl-008` | classlist | classList.toggle(name, 0/""/null) 非布尔 force 值按布尔转换 | PASS | PASS | 是 |
@@ -448,14 +356,14 @@ MO 是本轮差异的重要来源之一，必须分层看：
 | `cl-010` | classlist | classList.add 空字符串 token 抛 SyntaxError 且不产生 class 属性 | PASS | PASS | 是 |
 | `cl-011` | classlist | classList.toggle 含空格或空串 token 抛异常且不改变现有类 | PASS | PASS | 是 |
 | `cl-012` | classlist | classList.replace 正常替换与替换目标已存在时去重 | PASS | MISMATCH | 是 |
-| `cl-013` | classlist | classList.replace oldName 不存在或同名替换的返回值 | MISMATCH | MISMATCH | 是 |
-| `cl-014` | classlist | classList.value setter 多空格字符串解析为 token 集合 | MISMATCH | MISMATCH | 是 |
+| `cl-013` | classlist | classList.replace oldName 不存在或同名替换的返回值 | PASS | MISMATCH | 是 |
+| `cl-014` | classlist | classList.value setter 多空格字符串解析为 token 集合 | PASS | MISMATCH | 是 |
 | `cl-015` | classlist | removeAttribute(class) 清空所有类且不残留 token | PASS | PASS | 是 |
 | `cl-016` | classlist | classList.item 按顺序取 token 越界返回 null 与 length | PASS | PASS | 是 |
 | `cl-017` | classlist | 同集合不同空白的 class 重复写入对最终 token 序列一致 | PASS | MISMATCH | 是 |
 | `cl-018` | classlist | 连续 classList add/remove 后 getAttribute(class) 与 token 同步 | PASS | PASS | 是 |
 | `attr-001` | attributes | setAttribute 首次写 title 产生一次 MO attributes 批次 | PASS | PASS | 是 |
-| `attr-002` | attributes | setAttribute 同名同值连续写：bridge 同值短路对 MO 批次数 vs Chrome 行为 | MISMATCH | MISMATCH | 是 |
+| `attr-002` | attributes | setAttribute 同名同值连续写：bridge 同值短路对 MO 批次数 vs Chrome 行为 | PASS | PASS | 是 |
 | `attr-003` | attributes | setAttribute 同名不同值依次写触发对应 MO 记录 | PASS | PASS | 是 |
 | `attr-004` | attributes | 属性名大小写归一：DATA-Mode / ARIA-Label 存为小写属性名 | PASS | PASS | 是 |
 | `attr-005` | attributes | 属性名大小写不同读取同一属性：removeAttribute(DATA-FOO) 删除小写存储 | PASS | PASS | 是 |
@@ -466,10 +374,10 @@ MO 是本轮差异的重要来源之一，必须分层看：
 | `attr-010` | attributes | 布尔属性 hidden 写入空串存在即隐藏，removeAttribute 恢复 | PASS | PASS | 是 |
 | `attr-011` | attributes | button 布尔属性 disabled IDL 与属性存在性同步（disabled setter / setAttribute） | PASS | PASS | 是 |
 | `attr-012` | attributes | disabled 属性字面量字符串值保留探测（Chrome 原样 vs guard 规范化） | PASS | PASS | 是 |
-| `attr-013` | attributes | id 属性 setAttribute 与 removeAttribute 后 IDL id 与 getAttribute 同步 | MISMATCH | PASS | 是 |
+| `attr-013` | attributes | id 属性 setAttribute 与 removeAttribute 后 IDL id 与 getAttribute 同步 | PASS | PASS | 是 |
 | `attr-014` | attributes | style 内联属性写入含 data URI 分号不被截断且序列化保留完整 url | PASS | PASS | 是 |
-| `attr-015` | attributes | applyAttributeDiff 批量差异更新只写真正变化的属性 | MISMATCH | MISMATCH | 是 |
-| `attr-016` | attributes | setAttribute 写入 src 相对字符串保留原值（不解析成绝对 URL） | MISMATCH | MISMATCH | 是 |
+| `attr-015` | attributes | applyAttributeDiff 批量差异更新只写真正变化的属性 | PASS | PASS | 是 |
+| `attr-016` | attributes | setAttribute 写入 src 相对字符串保留原值（不解析成绝对 URL） | PASS | PASS | 是 |
 | `attr-017` | attributes | 多属性批量写入在同一微任务内合并为一个 MutationObserver 批次 | PASS | PASS | 是 |
 | `attr-018` | attributes | aria-* 与 data-* 多值覆盖后属性快照与 outerHTML 一致 | PASS | PASS | 是 |
 | `html-001` | innerhtml | innerHTML 解码常见实体 &amp; &lt; &gt; &quot; &#39; &nbsp; | PASS | PASS | 是 |
@@ -481,12 +389,12 @@ MO 是本轮差异的重要来源之一，必须分层看：
 | `html-007` | innerhtml | innerHTML 含 script 标签：脚本不执行且文本保留 | PASS | PASS | 是 |
 | `html-008` | innerhtml | innerHTML 含 onerror 属性与 <img>：属性字符串保留但不执行业务脚本 | PASS | PASS | 是 |
 | `html-009` | innerhtml | innerHTML 多层嵌套标签与文本混合查询 textContent 顺序 | PASS | PASS | 是 |
-| `html-010` | innerhtml | innerHTML 纯文本无标签无实体：走 textOnly 快路径且 DOM 为单个文本节点 | MISMATCH | PASS | 是 |
+| `html-010` | innerhtml | innerHTML 纯文本无标签无实体：走 textOnly 快路径且 DOM 为单个文本节点 | PASS | PASS | 是 |
 | `html-011` | innerhtml | innerHTML 赋纯空格 "   " 保留空白 Text 节点而不是清空 | PASS | PASS | 是 |
 | `html-012` | innerhtml | innerHTML 赋空串清空子节点，再次赋空串为 noop | PASS | PASS | 是 |
 | `html-013` | innerhtml | innerHTML 文本 \r\n 与 \r 归一化为 \n | PASS | PASS | 是 |
 | `html-014` | innerhtml | textContent 写入不解析 < 与 & 标签与实体 | PASS | PASS | 是 |
-| `html-015` | innerhtml | textContent 同值连续写入复用唯一 Text 节点且不破坏引用 | MISMATCH | PASS | 是 |
+| `html-015` | innerhtml | textContent 同值连续写入复用唯一 Text 节点且不破坏引用 | PASS | PASS | 是 |
 | `html-016` | innerhtml | void 元素 img/br/input 序列化不带闭合标签且保留属性 | PASS | PASS | 是 |
 | `html-017` | innerhtml | HTML 属性名与标签名大写输入归一为小写序列化 | PASS | PASS | 是 |
 | `html-018` | innerhtml | 未闭合 li 自动闭合与嵌套结构序列化 | PASS | PASS | 是 |
@@ -565,4 +473,4 @@ MO 是本轮差异的重要来源之一，必须分层看：
 | `geo-005` | geometry | 祖先 display:none 时子元素 getBoundingClientRect 与 offsetWidth 全为 0 | PASS | PASS | 是 |
 | `geo-006` | geometry | 受控 relative 流内块元素含 margin/left/top 偏移的几何数值 | PASS | PASS | 是 |
 | `geo-007` | geometry | document.body margin=0 下 absolute left/top 相对视口原点数值稳定 | PASS | PASS | 是 |
-| `geo-008` | geometry | 写入宽高相同的 setAttribute 后 rect 保持不变且偏移量稳定 | MISMATCH | MISMATCH | 是 |
+| `geo-008` | geometry | 写入宽高相同的 setAttribute 后 rect 保持不变且偏移量稳定 | PASS | PASS | 是 |
