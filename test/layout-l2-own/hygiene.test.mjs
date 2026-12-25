@@ -136,7 +136,7 @@ test('⑥ scope guard self-check: isGitPathDirty detects dirty protected files a
   assert.equal(typeof isGitPathDirty(repoRoot, relProbe, 'HEAD'), 'boolean');
 });
 
-test('⑥ own kernel wasm provenance (M267 + M285/r2 + M306-r2 + M314-r2 + M337 + M342: 531,906 B) and 0 external imports', () => {
+test('⑥ own kernel wasm provenance (M267 + M285/r2 + M306-r2 + M314-r2 + M337 + M342 + M351: 530,888 B) and 0 external imports', () => {
   const bytes = readOwnWasm();
   // M267 pinned artifact: HashMap pre-sizing (audit_abi.rs register_styles /
   // build_full_session) + [profile.release] codegen-units=1, strip=true.
@@ -304,10 +304,39 @@ test('⑥ own kernel wasm provenance (M267 + M285/r2 + M306-r2 + M314-r2 + M337 
   // Exports 23 / imports 0 unchanged; cargo test --offline --locked 63/0;
   // directed node suite (kernel/layout-l2-own/mountir/mountir-kernel) green;
   // new test/layout-l2-own/m342-box-model-cold-split.test.mjs.
-  assert.equal(bytes.byteLength, 531906, `audit_layout_kernel.wasm size expected 531906, got ${bytes.byteLength}`);
+  // M351 (cold-branch split round 6, semantics-preserving only): outline the
+  // cold blocks of inline_fill_entries (biggest touched function after M342)
+  // and block_fill:
+  // - inline.rs inline_fill_entries: inline Element entry handling ->
+  //   push_inline_element_entry; fallback "self text + inline kids" branch ->
+  //   inline_fill_fallback_items; advance-only entry -> push_advance_only_text_entry;
+  //   no-advances atomic entry -> push_atomic_text_entry; inline element box
+  //   placement in the emit loop -> place_inline_element; push_text_units
+  //   non-ASCII path -> push_text_units_non_ascii; ::first-line template
+  //   metrics -> apply_first_line_to_template; text.rs first_line_strut slow
+  //   path -> first_line_strut_slow (fast None check stays inline);
+  //   block.rs float_line_insets `#[inline(never)]` (only called with floats).
+  // - block.rs block_fill: leaf early return (no kids, no own text, no inline
+  //   entries => (0,0), identical to the first==true return); inline entry scan
+  //   -> scan_block_inline_entries; float child -> block_fill_float_child;
+  //   clear -> block_fill_clear_child; inline-level child -> block_fill_inline_level_child;
+  //   bare inline child -> block_fill_bare_inline_child; lay_anonymous_runs
+  //   `#[inline(never)]`.
+  // All logic/conditions/comments moved verbatim; no layout formula or cache
+  // key changes. 241-node FULL touched Liftoff functions 133 -> 133 (identical
+  // symbol set), bodysizes 160,422 -> 144,622 B (-15,800), codesizes 418,164 ->
+  // 371,564 B (-46,600 B, -11.1%): inline_fill_entries 55,116 -> 30,140
+  // (-24,976), block_fill 31,836 -> 10,212 (-21,624), all other touched
+  // functions byte-identical; cold helpers absent from touched set. Artifact
+  // 531,906 -> 530,888 B (-1,018 B, under the unchanged 584,723 B budget and
+  // <= 531,906); two fresh offline rebuilds byte-identical sha256
+  // 37c1a16e...e9cf. Exports 23 / imports 0 unchanged; cargo test 63/0; new
+  // test/layout-l2-own/m351-inline-block-cold-split.test.mjs (45-node
+  // inline/block cold-branch kitchen sink, 3 warm deltas + remount, FontSignature parity).
+  assert.equal(bytes.byteLength, 530888, `audit_layout_kernel.wasm size expected 530888, got ${bytes.byteLength}`);
   assert.ok(bytes.byteLength <= 584723, `wasm size budget 584723 exceeded: ${bytes.byteLength}`);
   const sha = createHash('sha256').update(bytes).digest('hex');
-  assert.equal(sha, 'c4fe76d19f84e0b513602f49781a11340428bb62005e51f93e772a6471f96ca8', 'wasm sha256 matches M342 artifact');
+  assert.equal(sha, '37c1a16ec7633f06e5998447c3221653904ffb500a8bfc1ba143b475d88ee9cf', 'wasm sha256 matches M351 artifact');
   assert.ok(statSync(OWN_WASM_PATH).isFile());
 });
 

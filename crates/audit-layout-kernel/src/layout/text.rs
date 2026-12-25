@@ -172,6 +172,11 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
     /// 无首行样式时返回 None，首行沿用基础 strut。
     pub(super) fn first_line_strut(&self, index: usize, fallback_font: f32) -> Option<(f32, f32, f32)> {
         let first_style_index = self.nodes.first_line_style_index(index)?;
+        Some(self.first_line_strut_slow(first_style_index, index, fallback_font))
+    }
+
+    #[inline(never)]
+    fn first_line_strut_slow(&self, first_style_index: usize, index: usize, fallback_font: f32) -> (f32, f32, f32) {
         let first_style = &self.styles[first_style_index];
         let font_size = first_style.resolved_px("fontSize", 16.0, fallback_font);
         let raw = first_style.raw("lineHeight");
@@ -218,7 +223,7 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
             line_height * 0.8
         };
         let ascent = ascent.max(0.0);
-        Some((line_height, ascent, line_height - ascent))
+        (line_height, ascent, line_height - ascent)
     }
 
 
