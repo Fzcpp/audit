@@ -1,7 +1,8 @@
 // audit 自有 wx 平台层入口（纯 JS，零 node: 导入，browser-safe/Node 双运行）。
-// 导出 wx-env shim 与最小 wx-entry 逻辑；不依赖 typora 运行时。
-// 证据层级：L1-static-host-shim——未在微信开发者工具模拟器（L3）或真机（L4）
-// 实跑，见 docs/07-WEIXIN-PLATFORM-CONSTRAINTS.md §8.2。
+// 导出 wx-env shim 与最小 wx-entry 逻辑（含 runL3Probe 探针：AIR1 池校验 +
+// wasm/loadFont/canvas2d 尽力触达，无包内资产时对应项 skipped）；不依赖
+// typora 运行时。证据层级：L1-static-host-shim——未在微信开发者工具
+// 模拟器（L3）或真机（L4）实跑，见 docs/07-WEIXIN-PLATFORM-CONSTRAINTS.md §8.2。
 
 export {
   WX_ENV_SCHEMA_VERSION,
@@ -17,6 +18,8 @@ export {
 export {
   WX_ENTRY_SCHEMA_VERSION,
   WX_ENTRY_EVIDENCE_LAYER,
+  PROBE_LOG_PREFIX,
+  WASM_URL_RE,
   WxEntryError,
   createWxEntry,
   createBootToken,
