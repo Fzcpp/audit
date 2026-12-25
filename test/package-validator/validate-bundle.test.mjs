@@ -841,7 +841,7 @@ test('adversarial: detached ArrayBuffer / detached view inputs return structured
 
   const ab = fix.buffer.slice(0);
   const view = new Uint8Array(ab);
-  ab.transfer();
+  structuredClone(ab, { transfer: [ab] });
   let res;
   assert.doesNotThrow(() => { res = validateAir1Bytes(ab); });
   assert.equal(res.ok, false);

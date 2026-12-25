@@ -133,29 +133,19 @@ function pushOptionReadError(errors, code, message) {
   errors.push({ code, message });
 }
 
-function isDetachedBuffer(buffer) {
-  try {
-    // Accessing byteLength on a detached ArrayBuffer throws in some engines; the
-    // detached accessor is feature-detected so older runtimes simply skip this.
-    const detached = buffer && buffer.detached;
-    if (typeof detached === 'boolean') return detached;
-  } catch {
-    return true;
-  }
-  return false;
-}
-
 function toBytes(input) {
   try {
     if (input instanceof Uint8Array) {
-      return isDetachedBuffer(input.buffer) ? null : input;
+      // Probe by constructing a view: detached (or out-of-bounds resizable)
+      // backing buffers throw on every runtime, including Node 20 where
+      // ArrayBuffer.prototype.detached is undefined (Node 21+).
+      new Uint8Array(input.buffer, input.byteOffset, input.byteLength);
+      return input;
     }
     if (ArrayBuffer.isView(input)) {
-      if (isDetachedBuffer(input.buffer)) return null;
       return new Uint8Array(input.buffer, input.byteOffset, input.byteLength);
     }
     if (input instanceof ArrayBuffer || Object.prototype.toString.call(input) === '[object ArrayBuffer]') {
-      if (isDetachedBuffer(input)) return null;
       return new Uint8Array(input);
     }
     if (typeof SharedArrayBuffer !== 'undefined' && input instanceof SharedArrayBuffer) {
