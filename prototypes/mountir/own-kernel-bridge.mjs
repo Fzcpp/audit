@@ -379,6 +379,56 @@ function makeTextBundleForNodeInner(node, style, textProvider, options) {
   return undefined;
 }
 
+// M320 cold path: mount-scoped memo for provider-shaped text bundles.
+// layoutFull builds the model (buildLayoutModel visit shapes every text node)
+// and then describes it (modelToMountDescriptor re-shapes any node that still
+// lacks a bundle). Distinct nodes very often carry the same (text, fontSize,
+// lineHeight, letterSpacing) shape input -- the deck scene emits 38 text
+// nodes but only 11 distinct bundles -- so shaping each one through the
+// FontShaper wasm twice over is pure duplicate work. The memo keys on the
+// exact shape input (String(text) + parsePx results), so a hit returns the
+// byte-identical bundle the provider would produce for that node; nodes with
+// explicit textBundle/advances never enter the provider path and are
+// unaffected. Lifecycle: each buildLayoutModel call creates its own memo and
+// attaches it to the returned model in a WeakMap; modelToMountDescriptor
+// reuses it only when the textProvider identity matches the one the model was
+// built with, otherwise it shapes with a fresh per-call memo. Nothing is
+// module-global or shared across providers/models/mounts, and errors are never
+// cached: a throwing shapeText propagates first and stores nothing.
+const SHAPED_BUNDLE_MEMO_MAX = 512;
+
+function shapedBundleMemoKey(node, style) {
+  const text = node.text !== undefined && node.text !== null ? String(node.text) : '';
+  if (!text) return null;
+  if (node.textBundle) return null;
+  if (node.advances) return null;
+  const fontSize = parsePx(style.fontSize, node.fontSize || 16);
+  const lineHeight = style.lineHeight !== undefined ? style.lineHeight : node.lineHeight;
+  const letterSpacing = style.letterSpacing !== undefined ? style.letterSpacing : 0;
+  const lhKey = lineHeight === undefined || lineHeight === null ? '' : String(lineHeight);
+  const lsKey = letterSpacing === undefined || letterSpacing === null ? '' : String(letterSpacing);
+  return fontSize + '|' + lhKey + '|' + lsKey + '|' + text;
+}
+
+function memoizeShapedBundle(memo, key, make) {
+  if (key === null || memo === null) return make();
+  const hit = memo.get(key);
+  if (hit !== undefined) return hit;
+  const bundle = make();
+  if (bundle !== undefined && memo.size < SHAPED_BUNDLE_MEMO_MAX) memo.set(key, bundle);
+  return bundle;
+}
+
+// model -> { provider, memo }. A model's memo is valid only for the provider
+// the model was built with; any other provider gets a fresh per-call memo.
+const _modelShapedBundleMemos = new WeakMap();
+
+function shapedBundleMemoForModel(model, provider) {
+  const entry = model !== null && typeof model === 'object' ? _modelShapedBundleMemos.get(model) : undefined;
+  if (entry !== undefined && entry.provider === provider) return entry.memo;
+  return new Map();
+}
+
 export function makeTextBundleForNode(node, style, textProvider, options = {}) {
   return makeTextBundleForNodeInner(node, style, textProvider, options);
 }
@@ -415,6 +465,9 @@ export function buildLayoutModel(input, options = {}) {
   // property lookup per node). visit() itself is unchanged.
   const textProvider = options.textProvider;
   const rootPx = options.rootPx || 16;
+  // M320: this build's shape memo; attached to the returned model so a
+  // following modelToMountDescriptor with the same provider can reuse it.
+  const shapeMemo = new Map();
   const visit = (raw, parentKey, orderHint) => {
     if (!isPlainObject(raw)) throw new TypeError('layout node must be a plain object');
     const key = raw.key !== undefined ? raw.key : (raw.nodeKey !== undefined ? raw.nodeKey : raw.id);
@@ -442,7 +495,10 @@ export function buildLayoutModel(input, options = {}) {
       children: [],
     };
     if (raw.text !== undefined && !entry.textBundle) {
-      const tb = makeTextBundleForNode(entry, style, textProvider);
+      const memoKey = shapedBundleMemoKey(entry, style);
+      const tb = memoKey === null
+        ? makeTextBundleForNode(entry, style, textProvider)
+        : memoizeShapedBundle(shapeMemo, memoKey, () => makeTextBundleForNode(entry, style, textProvider));
       if (tb) entry.textBundle = tb;
     }
     byKey.set(key, entry);
@@ -468,10 +524,13 @@ export function buildLayoutModel(input, options = {}) {
       byKey.get(n.parentKey).children.push(n);
     }
   }
-  return { viewport: { width: viewport.width, height: viewport.height, dpr: viewport.dpr === undefined ? 1 : viewport.dpr }, nodes, roots, byKey };
+  const model = { viewport: { width: viewport.width, height: viewport.height, dpr: viewport.dpr === undefined ? 1 : viewport.dpr }, nodes, roots, byKey };
+  _modelShapedBundleMemos.set(model, { provider: textProvider, memo: shapeMemo });
+  return model;
 }
 
 export function modelToMountDescriptor(model, textProvider) {
+  const shapeMemo = shapedBundleMemoForModel(model, textProvider);
   const siblingIndexByParent = new Map();
   const modelNodes = model.nodes;
   const modelByKey = model.byKey;
@@ -517,7 +576,12 @@ export function modelToMountDescriptor(model, textProvider) {
     let tb = n.textBundle;
     if (!tb && n.text !== undefined) {
       textStr = String(n.text);
-      if (textStr.length > 0) tb = makeTextBundleForNodeInner(n, n.style || {}, textProvider, emptyTextBundleOptions());
+      if (textStr.length > 0) {
+        const memoKey = shapedBundleMemoKey(n, n.style || {});
+        tb = memoKey === null
+          ? makeTextBundleForNodeInner(n, n.style || {}, textProvider, emptyTextBundleOptions())
+          : memoizeShapedBundle(shapeMemo, memoKey, () => makeTextBundleForNodeInner(n, n.style || {}, textProvider, emptyTextBundleOptions()));
+      }
     }
     if (tb) out.textBundle = tb;
     else if (textStr !== undefined) out.text = textStr;
