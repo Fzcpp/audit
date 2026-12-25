@@ -5,7 +5,13 @@
 //   - arm "native-again" : plain Chromium DOM (determinism self-check)
 //   - arm "bridge-guard" : audit bridge installer injected before game code
 // After every step it records a bounded observable-state snapshot plus
-// pageErrors/consoleErrors. Writes raw JSON to argv[3], then closes
+// pageErrors/consoleErrors. Before each snapshot it waits for finite
+// animations to settle (M301 A1, ./settle-wait.mjs is staged alongside
+// this file by the orchestrator): finite animations are awaited via
+// getAnimations()+finished, infinite ones are paused only for the
+// snapshot read and resumed after — three-arm symmetric, so a float
+// phase or an entrance tail can no longer be sampled mid-flight.
+// Writes raw JSON to argv[3], then closes
 // browser and server. Input payload: argv[2] JSON file:
 //   { games: [{ id, entry, steps, probes, screenSelectors }],
 //     sites: { <id>: "</tmp/.../sites/<id>" },
@@ -26,6 +32,7 @@ import fs from 'node:fs';
 import http from 'node:http';
 import path from 'node:path';
 import { bridgeArmVerdict } from './bridge-verdict.mjs';
+import { settleWaitInPage, resumeInfiniteInPage, seekInfiniteInPage, SETTLE_EVALUATE_MS } from './settle-wait.mjs';
 
 const require = createRequire('/opt/audit-runner-tools/node_modules/');
 const { chromium } = require('playwright');
@@ -169,12 +176,41 @@ async function runArm(browser, game, arm, payload) {
         } else {
           throw new Error(`unknown action ${s.action}`);
         }
-        await page.waitForTimeout(320);
+        // M301 A1 settle wait (replaces the fixed 320ms wait that caught
+        // finite entrance tails mid-flight): await finite animations
+        // (+ double rAF) with a bounded timeout, three-arm symmetric.
+        // A settle failure must never fail the step — the snapshot
+        // still records whatever state exists, honestly.
+        try {
+          const settleResult = await withStepTimeout(page.evaluate(settleWaitInPage, SETTLE_EVALUATE_MS), SETTLE_EVALUATE_MS + 1500, `settle(${s.name})`);
+          // Observability (M301-R1 P2-3): settleWaitInPage resolves
+          // silently when its internal deadline fires, so the outer
+          // settle FAIL line below cannot prove the fallback never
+          // ran. Log any internal timeout as its own line.
+          if (settleResult && settleResult.timedOut) {
+            rec.settleTimedOut = true;
+            rec.settleTimedOutCount = settleResult.timedOutCount || 1;
+            logLine(`settle TIMEOUT ${s.name} count=${rec.settleTimedOutCount} (internal deadline fallback; snapshotting anyway)`);
+          }
+        } catch (err) {
+          logLine(`settle FAIL ${s.name} (${String(err && err.message ? err.message : err).slice(0, 160)}); snapshotting anyway`);
+        }
+        await page.waitForTimeout(80);
       } catch (err) {
         rec.ok = false;
         rec.error = { message: String(err && err.message ? err.message : err).slice(0, 500) };
         logLine(`step FAIL ${s.name}: ${rec.error.message.slice(0, 200)}`);
       }
+      // Infinite animations (e.g. clash .brand-crown float) are SEEKED
+      // to a fixed phase anchor and paused only for the rect-bearing
+      // read, then resumed — three-arm symmetric. Pausing in place
+      // would freeze each arm at its own phase (stable but unequal,
+      // sweep run1: Δ≈5px), so the anchor is what makes the read
+      // equal. Seek/resume failures degrade to the raw read, never
+      // to a failed step.
+      try {
+        await page.evaluate(seekInfiniteInPage);
+      } catch { /* degrade to the raw read */ }
       try {
         rec.snapshot = await withStepTimeout(page.evaluate((spec) => globalThis.__m2SnapshotFn(spec), {
           rootSelector: 'body',
@@ -185,6 +221,10 @@ async function runArm(browser, game, arm, payload) {
       } catch (err) {
         rec.snapshot = { error: String(err && err.message ? err.message : err).slice(0, 300) };
         logLine(`snapshot FAIL ${s.name}: ${rec.snapshot.error.slice(0, 200)}`);
+      } finally {
+        try {
+          await page.evaluate(resumeInfiniteInPage);
+        } catch { /* ignore: next step re-pauses what still runs */ }
       }
       steps.push(rec);
     }
