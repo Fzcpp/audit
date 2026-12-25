@@ -1,4 +1,4 @@
-// Tower -> GitHub PR 自动化桥（阶段二）：短命分支推送、开/更新到 dev 的 PR、
+// Tower -> GitHub PR 自动化桥（阶段二）：短命分支推送、开/更新到 main 的 PR、
 // 评审结论镜像为 PR 评论、状态标签映射。默认 dry-run 只打印将执行的 GitHub API
 // 调用计划，显式 --apply 才真实调用；凭据只从环境变量 GITHUB_TOKEN/GH_TOKEN 读取，
 // 绝不出现在命令行、计划、日志或结果对象里（错误信息一律经 redactSecrets 脱敏）。
@@ -32,7 +32,7 @@ export const MANAGED_LABELS = [...new Set([...STATES, 'review-clean'])].sort();
 
 const DEFAULT_OWNER = 'Fzcpp';
 const DEFAULT_REPO = 'audit';
-const DEFAULT_BASE = 'dev';
+const DEFAULT_BASE = 'main';
 const DEFAULT_API_URL = 'https://api.github.com';
 const API_VERSION = '2022-11-28';
 
@@ -156,7 +156,7 @@ export const validateBridgeConfig = (config) => {
   }
   if (!isValidBranchName(config.base)) {
     throw new BridgeError('invalid-base', `base 非法：${JSON.stringify(config.base)}`, {
-      nextStep: '用 --base 给出合法目标分支名（如 dev），不要带多余前缀',
+      nextStep: '用 --base 给出合法目标分支名（如 main 或 release/v1.0），不要带多余前缀',
     });
   }
   if (config.mission != null && String(config.mission).trim() !== '' && !/^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(String(config.mission).trim())) {
@@ -781,7 +781,7 @@ const USAGE = [
   '  node tools/pr-gate/pr-bridge.mjs --head feat/<短命分支> [--state <状态>] [--review <结论>] [--title <标题>] [--comment <评论>] [--mission M198] [--push] [--draft]',
   '  node tools/pr-gate/pr-bridge.mjs --apply --head feat/<短命分支> --title "..." --state review-needed --review clean',
   '  node tools/pr-gate/pr-bridge.mjs --check-auth          # 只调 GET /user 并输出 login',
-  '配置优先级：命令行 flag > PR_BRIDGE_* 环境变量 > GITHUB_REPOSITORY > 默认 owner=Fzcpp repo=audit base=dev。',
+  '配置优先级：命令行 flag > PR_BRIDGE_* 环境变量 > GITHUB_REPOSITORY > 默认 owner=Fzcpp repo=audit base=main。',
   '凭据只从环境变量 GITHUB_TOKEN/GH_TOKEN 读取，禁止写进命令行、文件或日志。',
 ].join('\n');
 
