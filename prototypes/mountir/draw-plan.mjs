@@ -508,6 +508,15 @@ export class MountDrawPlan {
     return slot;
   }
 
+  // M278: claim the next pool slot without a temporary 52-float instance.
+  // Delegates to _addPoolSlot(null) so grow, capacity and slotAdds accounting
+  // (and any _addPoolSlot instrumentation) keep identical semantics; the
+  // *-At writers below then fill the slot in place. The legacy mount path no
+  // longer allocates one Float32Array per part plus a copy into the pool.
+  _claimPoolSlot() {
+    return this._addPoolSlot(null);
+  }
+
   reset() {
     for (const h of this.runtime.mounted.slice()) this.runtime.unmountInstance(h);
     this.runtime.metrics.reset();
@@ -588,39 +597,39 @@ export class MountDrawPlan {
       };
 
       if (!deferPoolPacking) {
+        // M278: per-component cache so a text node resolved both here and in
+        // the slot-binding loop reuses one computeTextSlotGeometry result
+        // instead of computing it twice per component.
+        const textGeometryByNode = new Map();
         for (const node of compiled.nodes) {
           const parts = [];
           if (node.kind === 'progress') {
-            const trackInst = packFillInstance({ rect: node.box, radii: node.radii, color: node.trackColor, opacity: node.opacity, axisAligned: false });
             const fillRect = computeProgressBox(node, node.initialProgress);
-            const fillInst = packFillInstance({ rect: [fillRect[0], fillRect[1], fillRect[2] - fillRect[0], fillRect[3] - fillRect[1]], radii: node.radii, color: node.fillColor, opacity: node.opacity, axisAligned: false });
-            const trackSlot = this._addPoolSlot(trackInst);
-            const fillSlot = this._addPoolSlot(fillInst);
-            for (const [kindLabel, sIdx, rect] of [['track', trackSlot, [node.box[0], node.box[1], node.box[0] + node.box[2], node.box[1] + node.box[3]]], ['fill', fillSlot, fillRect]]) {
-              component.poolSlots.push(sIdx);
-              component.localRects.push(rect);
-              component.baseOpacities.push(node.opacity);
-              parts.push({ kindLabel, poolSlot: sIdx, node, localRect: rect });
-            }
+            const trackSlot = this._claimPoolSlot();
+            writeFillInstanceAt(this.pool.slotF32, trackSlot * V_FLOATS, { rect: node.box, radii: node.radii, color: node.trackColor, opacity: node.opacity, axisAligned: false });
+            const fillSlot = this._claimPoolSlot();
+            writeFillInstanceAt(this.pool.slotF32, fillSlot * V_FLOATS, { rect: [fillRect[0], fillRect[1], fillRect[2] - fillRect[0], fillRect[3] - fillRect[1]], radii: node.radii, color: node.fillColor, opacity: node.opacity, axisAligned: false });
+            const trackRect = [node.box[0], node.box[1], node.box[0] + node.box[2], node.box[1] + node.box[3]];
+            component.poolSlots.push(trackSlot, fillSlot);
+            component.localRects.push(trackRect, fillRect);
+            component.baseOpacities.push(node.opacity, node.opacity);
+            parts.push({ kindLabel: 'track', poolSlot: trackSlot, node, localRect: trackRect });
+            parts.push({ kindLabel: 'fill', poolSlot: fillSlot, node, localRect: fillRect });
           } else if (node.kind === 'text') {
             if (node.prototypeTextBlock) {
-              const inst = packFillInstance({ rect: node.box, radii: node.radii, color: node.textColor, opacity: node.opacity * 0.55 });
-              const sIdx = this._addPoolSlot(inst);
+              const sIdx = this._claimPoolSlot();
+              writeFillInstanceAt(this.pool.slotF32, sIdx * V_FLOATS, { rect: node.box, radii: node.radii, color: node.textColor, opacity: node.opacity * 0.55 });
               component.poolSlots.push(sIdx);
               component.localRects.push(node.box.slice());
               component.baseOpacities.push(node.opacity * 0.55);
               parts.push({ kindLabel: 'prototypeTextBlock', poolSlot: sIdx, node, localRect: node.box.slice() });
             } else {
               const geometry = computeTextSlotGeometry(node, this.glyphMetrics);
+              textGeometryByNode.set(node.id, geometry);
               const { quads } = computeTextQuadsLocal(node.text, geometry);
               for (let q = 0; q < quads.length; q += 1) {
-                const inst = buildGlyphInstance({
-                  quadRect: quads[q].rect,
-                  color: node.textColor,
-                  opacity: node.opacity,
-                  glyphIndex: quads[q].glyphIndex,
-                });
-                const sIdx = this._addPoolSlot(inst);
+                const sIdx = this._claimPoolSlot();
+                writeGlyphInstanceAt(this.pool.slotF32, sIdx * V_FLOATS, quads[q].rect, node.textColor, node.opacity, quads[q].glyphIndex);
                 component.poolSlots.push(sIdx);
                 component.localRects.push(quads[q].rect.slice());
                 component.baseOpacities.push(node.opacity);
@@ -628,28 +637,24 @@ export class MountDrawPlan {
               }
             }
           } else {
-            let inst;
+            const sIdx = this._claimPoolSlot();
+            const base = sIdx * V_FLOATS;
             if (node.kind === 'ring') {
-              inst = packRingInstance({ rect: node.box, radii: node.radii, color: node.color, insets: node.insets, opacity: node.opacity });
+              writeRingInstanceAt(this.pool.slotF32, base, { rect: node.box, radii: node.radii, color: node.color, insets: node.insets, opacity: node.opacity });
             } else if (node.kind === 'gradient') {
-              inst = packGradientInstance({ rect: node.box, radii: node.radii, paramRow: node.gradientRow, opacity: node.opacity, color: node.color });
+              writeGradientInstanceAt(this.pool.slotF32, base, { rect: node.box, radii: node.radii, paramRow: node.gradientRow, opacity: node.opacity, color: node.color });
             } else {
-              inst = packFillInstance({ rect: node.box, radii: node.radii, color: node.color, opacity: node.opacity });
+              writeFillInstanceAt(this.pool.slotF32, base, { rect: node.box, radii: node.radii, color: node.color, opacity: node.opacity });
             }
-            const sIdx = this._addPoolSlot(inst);
+            const localRect = [node.box[0], node.box[1], node.box[0] + node.box[2], node.box[1] + node.box[3]];
             component.poolSlots.push(sIdx);
-            component.localRects.push([node.box[0], node.box[1], node.box[0] + node.box[2], node.box[1] + node.box[3]]);
+            component.localRects.push(localRect);
             component.baseOpacities.push(node.opacity);
-            parts.push({ kindLabel: node.kind, poolSlot: sIdx, node, localRect: [node.box[0], node.box[1], node.box[0] + node.box[2], node.box[1] + node.box[3]] });
+            parts.push({ kindLabel: node.kind, poolSlot: sIdx, node, localRect });
           }
           component.nodeParts.set(node.id, parts);
         }
-
-        const poolSlotToPart = new Map();
-        for (const id of component.nodeParts.keys()) {
-          const parts = component.nodeParts.get(id);
-          for (const p of parts) poolSlotToPart.set(p.poolSlot, p);
-        }
+        component._textGeometryByNode = textGeometryByNode;
       }
 
       for (const slotDef of compiled.slots) {
@@ -667,7 +672,8 @@ export class MountDrawPlan {
           } else {
             const parts = component.nodeParts.get(slotDef.nodeId) || [];
             binding.quadPoolSlots = parts.map((p) => p.poolSlot);
-            binding.geometry = computeTextSlotGeometry(node, this.glyphMetrics);
+            const cachedGeometry = component._textGeometryByNode ? component._textGeometryByNode.get(slotDef.nodeId) : undefined;
+            binding.geometry = cachedGeometry || computeTextSlotGeometry(node, this.glyphMetrics);
             binding.glyphFloatOffsets = new Int32Array(binding.quadPoolSlots.map((slotNum) => slotNum * V_FLOATS + AUX0_FLOAT));
             binding.scratchGlyphs = new Float32Array(node.maxChars || 1);
             binding.blockSlot = parts.length > 0 ? parts[0].poolSlot : -1;
@@ -704,17 +710,34 @@ export class MountDrawPlan {
             const chosen = slotDef.nodeId ? parts : [];
             const poolSlots = chosen.length ? chosen.map((p) => p.poolSlot) : component.poolSlots.slice();
             binding.poolSlots = poolSlots;
-            binding.visibleOpacities = poolSlots.map((s) => {
-              const idx = component.poolSlots.indexOf(s);
-              const partNodes = [];
-              for (const [nid, parts] of component.nodeParts.entries()) {
-                void nid;
-                for (const pt of parts) if (pt.poolSlot === s) partNodes.push(pt.node);
+            // baseOpacities is index-aligned with poolSlots (both pushed in
+            // part order), so the visible opacity for a slot comes from its
+            // own part/node rather than an indexOf + full nodeParts scan.
+            const visibleOpacities = new Array(poolSlots.length);
+            if (chosen.length) {
+              for (let i = 0; i < parts.length; i += 1) {
+                const baseOp = component.baseOpacities[component.poolSlots.indexOf(parts[i].poolSlot)];
+                visibleOpacities[i] = baseOp > 0 ? baseOp : parts[i].node.visibleOpacity;
               }
-              const baseOp = component.baseOpacities[idx];
-              void partNodes;
-              return baseOp > 0 ? baseOp : (partNodes[0] ? partNodes[0].visibleOpacity : 1);
-            });
+            } else {
+              for (let i = 0; i < poolSlots.length; i += 1) {
+                const baseOp = component.baseOpacities[i];
+                if (baseOp > 0) {
+                  visibleOpacities[i] = baseOp;
+                } else {
+                  // Find the owning node for this slot once (component-scope fallback).
+                  let node = null;
+                  for (const candParts of component.nodeParts.values()) {
+                    for (const pt of candParts) {
+                      if (pt.poolSlot === poolSlots[i]) { node = pt.node; break; }
+                    }
+                    if (node) break;
+                  }
+                  visibleOpacities[i] = node ? node.visibleOpacity : 1;
+                }
+              }
+            }
+            binding.visibleOpacities = visibleOpacities;
           }
         }
         component.bindings.set(slotDef.name, binding);
@@ -748,6 +771,17 @@ export class MountDrawPlan {
         }
       }
 
+      // M278: maintain this._order incrementally, but only append after every
+      // fallible step above (bindings, translation, initial overrides) has
+      // succeeded, so a thrown mount() leaves _order/pool.order/drawSegments
+      // at their pre-mount snapshot instead of leaking orphan slots.
+      if (!deferPoolPacking) {
+        for (let i = 0; i < component.poolSlots.length; i += 1) this._order.push(component.poolSlots[i]);
+      }
+      // The text-geometry cache is mount-local: every binding now holds its
+      // own geometry (and kernel repack recomputes it), so drop the reference
+      // on the published component.
+      delete component._textGeometryByNode;
       this.components.push(component);
       this.handlesByKey.set(placement.key, component);
       this.handlesBySlotId.set(handle.slotId, component);
@@ -755,7 +789,11 @@ export class MountDrawPlan {
       this.stats.mounts += 1;
       mounted.push({ handle, component });
     }
-    this._order = this.components.map((c) => c.poolSlots).flat();
+    // M278: in legacy mode this._order was already appended incrementally
+    // per component above. In defer mode no slots were claimed and _order
+    // stays empty or the kernel [0..N) identity until the next repack.
+    // _syncOrderAndSegments derives the packed order from components either
+    // way, so no full re-concatenation is needed here.
     this.orderDirty = true;
     this._syncOrderAndSegments();
     return mounted;
@@ -763,7 +801,16 @@ export class MountDrawPlan {
 
   _syncOrderAndSegments() {
     if (!this.orderDirty) return;
-    const identity = this._order.slice();
+    // Derive the packed order from the mounted components, never from the
+    // incremental _order cache: a caught mount() error must not be able to
+    // desynchronize pool.order/pack maps from drawSegments. Kernel repack
+    // stores poolSlots as [0..N) identity, so this covers kernel mode too.
+    const identity = new Array(this.components.reduce((n, c) => n + c.poolSlots.length, 0));
+    let at = 0;
+    for (const comp of this.components) {
+      for (let i = 0; i < comp.poolSlots.length; i += 1) identity[at++] = comp.poolSlots[i];
+    }
+    this._order = identity;
     this.pool.order = identity.slice();
     for (let i = 0; i < identity.length; i += 1) {
       this.pool.slotToPack[identity[i]] = i;
@@ -771,29 +818,45 @@ export class MountDrawPlan {
     }
     this.pool.pending.length = 0;
 
-    const scissorByPoolSlot = new Map();
-    const rectByScissor = new Map();
-    for (const comp of this.components) {
-      const sid = comp.compiled.scissorId || 0;
-      for (const s of comp.poolSlots) scissorByPoolSlot.set(s, sid);
-      if (sid && comp.compiled.scissorRect) rectByScissor.set(sid, comp.compiled.scissorRect.slice());
-    }
+    // M278: walk components in order instead of building per-slot Maps.
+    // Components contribute slots in mount order, so segments form one flat
+    // scan with a single scissorId lookup per component. scissorRect is
+    // last-wins per scissorId (the Map overwrite semantics of the previous
+    // implementation); templates share one rect per id in practice.
+    const scissorRectById = new Map();
     const segments = [];
     let current = null;
-    for (let i = 0; i < identity.length; i += 1) {
-      const poolSlot = identity[i];
-      const scissorId = scissorByPoolSlot.get(poolSlot) || 0;
-      if (current && current.scissorId === scissorId) {
-        current.count += 1;
-        current.poolSlots.push(poolSlot);
-      } else {
-        if (current) segments.push(current);
-        const batchKey = makeBatchKey({ programKind: 0, scissorId });
-        this.batchKeys.set(`scissor:${scissorId}`, batchKey);
-        current = { programKind: 0, scissorId, scissorRect: rectByScissor.get(scissorId) || null, firstInstance: i, count: 1, poolSlots: [poolSlot], batchKey: [batchKey.w0, batchKey.w1, batchKey.w2] };
+    let packIndex = 0;
+    for (let ci = 0; ci < this.components.length; ci += 1) {
+      const comp = this.components[ci];
+      const sid = comp.compiled.scissorId || 0;
+      if (sid && comp.compiled.scissorRect) scissorRectById.set(sid, comp.compiled.scissorRect.slice());
+      const slots = comp.poolSlots;
+      for (let k = 0; k < slots.length; k += 1) {
+        const poolSlot = slots[k];
+        if (current && current.scissorId === sid) {
+          current.count += 1;
+          current.poolSlots.push(poolSlot);
+        } else {
+          if (current) segments.push(current);
+          const cacheKey = `scissor:${sid}`;
+          let batchKey = this.batchKeys.get(cacheKey);
+          if (!batchKey) {
+            batchKey = makeBatchKey({ programKind: 0, scissorId: sid });
+            this.batchKeys.set(cacheKey, batchKey);
+          }
+          current = { programKind: 0, scissorId: sid, scissorRect: null, firstInstance: packIndex, count: 1, poolSlots: [poolSlot], batchKey: [batchKey.w0, batchKey.w1, batchKey.w2] };
+        }
+        packIndex += 1;
       }
     }
     if (current) segments.push(current);
+    // Second pass assigns scissorRect so the last component's rect for an id
+    // wins, identical to the previous rectByScissor overwrite semantics.
+    for (let i = 0; i < segments.length; i += 1) {
+      const sid = segments[i].scissorId;
+      segments[i].scissorRect = sid ? (scissorRectById.get(sid) || null) : null;
+    }
     this.drawSegments = segments;
     this.orderDirty = false;
   }
