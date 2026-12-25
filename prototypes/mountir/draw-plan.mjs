@@ -40,7 +40,14 @@ import {
   updateGeometryOffset,
 } from '../../src/runtime/slots-update.mjs';
 import { PRIM_MODE_GLYPH } from './shaders.mjs';
-import { glyphSlotIndex } from './text-atlas.mjs';
+import {
+  glyphSlotIndex,
+  encodeAtlasGlyphIndex,
+  decodeAtlasGlyphIndex,
+  ensureNativeGlyphPages,
+  nativeGlyphPageForFontSize,
+  ATLAS_PAGE_SLOTS,
+} from './text-atlas.mjs';
 
 export const PROGRAM_KIND = Object.freeze({ VECTOR: 0, TEXT: 1 });
 export const DEFAULT_UPLOAD_MERGE_GAP_BYTES = 32;
@@ -313,13 +320,49 @@ export function computeGlyphQuadSnap({ designStartY, fontSize, designQuadH, glyp
 // startY + integer designQuadH) computed in own-kernel-session.mjs (out of scope).
 // Snap each glyph item to the same quad geometry computeTextSlotGeometry produces so
 // both render arms stay byte-identical (irVsOld 0/0) and the glyph baseline lands on
-// the integer CSS pixel grid. x/width are untouched.
+// the integer CSS pixel grid. M318 extends the rewrite to the native 1:1 cell quad
+// and page-addressed glyph index when the node's (fontSize,dpr) has a native page;
+// the legacy branch below stays byte-identical for odd/unsupported DPRs.
 export function snapKernelGlyphItem(item, glyphMetrics) {
   if (!item || item.kindLabel !== 'glyph' || !item.node || !Array.isArray(item.localRect) || !glyphMetrics) return item;
   if (!(glyphMetrics.cellH > 0) || !(glyphMetrics.fontSize > 0)) return item;
   const r = item.localRect;
   if (r.length !== 4 || !Number.isFinite(r[0]) || !Number.isFinite(r[1]) || !Number.isFinite(r[2]) || !Number.isFinite(r[3])) return item;
   const designQuadH = Math.round(glyphMetrics.cellH * (item.node.fontSize / glyphMetrics.fontSize));
+  const nativeEntry = nativeGlyphEntryFor(glyphMetrics, item.node.fontSize);
+  if (nativeEntry) {
+    const dpr = glyphMetrics.nativePlan.dpr;
+    const scale = item.node.fontSize / glyphMetrics.fontSize;
+    const nominalOffset = (glyphMetrics.cellH / 2 + glyphMetrics.fontSize * 0.35) * scale;
+    const rasterBaseline = Math.round(glyphMetrics.cellH / 2 + glyphMetrics.fontSize * 0.35);
+    const nativeQuadW = (glyphMetrics.cellW - 1) / dpr;
+    const nativeQuadH = (glyphMetrics.cellH - 1) / dpr;
+    const designCenterX = (r[0] + r[2]) / 2;
+    // M318-R1: an item that already carries the native quad shape (integer
+    // design quads can never equal the fractional (cell-1)/dpr quad) is
+    // recovered from its own snapped rect so re-snapping is idempotent in Y as
+    // well as in the glyph index.
+    const alreadyNative = Math.abs((r[2] - r[0]) - nativeQuadW) < 1e-6
+      && Math.abs((r[3] - r[1]) - nativeQuadH) < 1e-6;
+    const baselineY = alreadyNative
+      ? Math.round(r[1] + (rasterBaseline - 0.5) / dpr)
+      : Math.round(Math.round(r[1]) + nominalOffset);
+    const x0 = designCenterX - nativeQuadW / 2;
+    const y0 = baselineY - (rasterBaseline - 0.5) / dpr;
+    const x1 = Math.fround(x0 + nativeQuadW);
+    const y1 = Math.fround(y0 + nativeQuadH);
+    // M318-R1: page-addressed glyph indexes (>= ATLAS_PAGE_SLOTS) are decoded
+    // back to the logical code-point slot before re-encoding so snapping a
+    // native glyph item twice is idempotent instead of double-adding slotBase.
+    const rawSlot = item.glyphIndex;
+    const baseSlot = rawSlot >= ATLAS_PAGE_SLOTS ? decodeAtlasGlyphIndex(rawSlot) : rawSlot;
+    const glyphIndex = item.active === false || !(baseSlot >= 0)
+      ? -1
+      : encodeAtlasGlyphIndex(nativeEntry.slotBase || 0, baseSlot);
+    if (r[0] === x0 && r[1] === y0 && r[2] === x1 && r[3] === y1 && item.glyphIndex === glyphIndex) return item;
+    const localRect = [x0, y0, x1, y1];
+    return { ...item, localRect, rect: localRect, glyphIndex };
+  }
   const snap = computeGlyphQuadSnap({
     designStartY: Math.round(r[1]),
     fontSize: item.node.fontSize,
@@ -332,6 +375,27 @@ export function snapKernelGlyphItem(item, glyphMetrics) {
   if (y0 === r[1] && y1 === r[3]) return item;
   const localRect = [r[0], y0, r[2], y1];
   return { ...item, localRect, rect: localRect };
+}
+
+// M318: pick the native 1:1 cell page for a text node, or null to keep the M315
+// supersampled geometry. Even integer DPR + even cell dims are required so the
+// (cell-1)-sized quad origin lands on a half-integer device pixel (exact texel
+// centers, no resampling).
+export function nativeGlyphEntryFor(glyphMetrics, fontSize) {
+  const plan = glyphMetrics && glyphMetrics.nativePlan;
+  if (!plan || !plan.ok) return null;
+  const dpr = plan.dpr;
+  if (typeof dpr !== 'number' || !Number.isInteger(dpr) || dpr < 2 || dpr % 2 !== 0) return null;
+  const cellW = glyphMetrics.cellW;
+  const cellH = glyphMetrics.cellH;
+  if (!(cellW > 2 && cellH > 2) || cellW % 2 !== 0 || cellH % 2 !== 0) return null;
+  return nativeGlyphPageForFontSize(plan, fontSize);
+}
+
+function glyphIndexForGeometry(geometry, slotIndex) {
+  if (!(slotIndex >= 0)) return -1;
+  const base = geometry && geometry.native ? (geometry.atlasSlotBase || 0) : 0;
+  return encodeAtlasGlyphIndex(base, slotIndex);
 }
 
 export function computeTextSlotGeometry(node, glyphMetrics, boxOverride) {
@@ -352,24 +416,54 @@ export function computeTextSlotGeometry(node, glyphMetrics, boxOverride) {
   else startX = box[0];
   const designStartY = Math.round(box[1] + (box[3] - designQuadH) / 2);
   const snap = computeGlyphQuadSnap({ designStartY, fontSize: node.fontSize, designQuadH, glyphMetrics });
+  const baseX = Math.round(startX);
   const xs = new Int32Array(maxChars);
   const fixedPositions = node.align === 'left';
   for (let i = 0; i < maxChars; i += 1) {
-    xs[i] = Math.round(startX) + i * stepX;
+    xs[i] = baseX + i * stepX;
   }
-  return {
+  const design = {
     maxChars,
     quadW,
     quadH: snap.quadH,
     stepX,
     fixedPositions,
-    baseX: Math.round(startX),
+    baseX,
     startY: snap.startY,
     designStartY,
+    designQuadW: quadW,
     designQuadH,
     baselineY: snap.baselineY,
     designBaseline: snap.designBaseline,
     xs,
+  };
+  const nativeEntry = nativeGlyphEntryFor(glyphMetrics, node.fontSize);
+  if (!nativeEntry) return design;
+  const dpr = glyphMetrics.nativePlan.dpr;
+  const fontPx = glyphMetrics.fontSize;
+  const rasterBaseline = Math.round(glyphMetrics.cellH / 2 + fontPx * 0.35);
+  const nativeQuadW = (glyphMetrics.cellW - 1) / dpr;
+  const nativeQuadH = (glyphMetrics.cellH - 1) / dpr;
+  // Glyph center and baseline stay on the M315 design positions: the wider native
+  // quad grows symmetrically around the design center, and its top moves up so the
+  // cell's raster baseline row lands on baselineY (integer CSS px -> even device).
+  const nativeBaseX = baseX + (quadW - nativeQuadW) / 2;
+  const nativeStartY = snap.baselineY - (rasterBaseline - 0.5) / dpr;
+  const nativeXs = new Float64Array(maxChars);
+  for (let i = 0; i < maxChars; i += 1) {
+    nativeXs[i] = nativeBaseX + i * stepX;
+  }
+  return {
+    ...design,
+    quadW: nativeQuadW,
+    quadH: nativeQuadH,
+    baseX: nativeBaseX,
+    startY: nativeStartY,
+    xs: nativeXs,
+    native: true,
+    nativeDpr: dpr,
+    nativeFontPx: nativeEntry.P,
+    atlasSlotBase: nativeEntry.slotBase || 0,
   };
 }
 
@@ -603,7 +697,7 @@ export function computeTextQuadsLocal(text, geometry) {
     const active = i < count;
     out.push({
       active,
-      glyphIndex: active ? codes[i] : -1,
+      glyphIndex: active ? glyphIndexForGeometry(geometry, codes[i]) : -1,
       rect: [gx, geometry.startY, gx + geometry.quadW, geometry.startY + geometry.quadH],
     });
   }
@@ -833,6 +927,10 @@ export class MountDrawPlan {
   mount(instancesData, options = {}) {
     if (!Array.isArray(instancesData)) throw new TypeError('MountDrawPlan.mount: instancesData must be an array');
     const deferPoolPacking = options && options.deferPoolPacking === true;
+    // M318: register/bake native-size atlas pages for this bundle's font sizes before
+    // any geometry is computed or any glyph is written (both render arms go through
+    // mount(); the atlas canvas is uploaded after mount returns).
+    if (this.glyphMetrics) ensureNativeGlyphPages(this.glyphMetrics, { bundle: this.bundle, instancesData });
     const mounted = [];
     for (let i = 0; i < instancesData.length; i += 1) {
       const item = instancesData[i];
@@ -1248,7 +1346,7 @@ export class MountDrawPlan {
       const gi = glyphSlotIndex(text.charCodeAt(cursor));
       cursor += 1;
       if (gi >= 0) {
-        tempVals[found] = gi;
+        tempVals[found] = glyphIndexForGeometry(geo, gi);
         found += 1;
       }
     }
@@ -1943,8 +2041,12 @@ export class MountDrawPlan {
         const opacity = this.pool.slotF32[base + OPACITY_FLOAT];
         const primRaw = this.pool.slotF32[base + PRIM_FLOAT];
         const primMode = primRaw % 256;
-        const glyphIndex = primMode === PRIM_MODE_GLYPH ? this.pool.slotF32[base + AUX0_FLOAT] : null;
-        out.push({
+        const rawGlyphIndex = primMode === PRIM_MODE_GLYPH ? this.pool.slotF32[base + AUX0_FLOAT] : null;
+        // M318: pool AUX0 carries the atlas-page-addressed glyph index (page*96+slot)
+        // for native-size pages; the logical box view reports the code-point slot and
+        // discloses the raw atlas index when the two differ.
+        const glyphIndex = rawGlyphIndex === null ? null : decodeAtlasGlyphIndex(rawGlyphIndex);
+        const box = {
           componentIndex: comp.index,
           componentKey: comp.key,
           templateName: comp.templateName,
@@ -1954,7 +2056,9 @@ export class MountDrawPlan {
           opacity,
           glyphIndex,
           rect: [rx0 + tx, ry0 + ty, rx1 + tx, ry1 + ty],
-        });
+        };
+        if (rawGlyphIndex !== null && rawGlyphIndex !== glyphIndex) box.atlasGlyphIndex = rawGlyphIndex;
+        out.push(box);
       }
     }
     return out;

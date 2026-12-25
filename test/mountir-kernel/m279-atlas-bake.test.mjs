@@ -488,6 +488,8 @@ test('M279 source teeth: bake never reads pixels back and never batch-measures (
     assert.ok(!/\.getImageData\s*\(/.test(src), 'text-atlas.mjs must contain no .getImageData( call');
     const measureCalls = (src.match(/ctx\.measureText\s*\(/g) || []).length;
     assert.equal(measureCalls, 1, 'exactly one ctx.measureText call site (per baked glyph); batch measuring would break advance honesty');
-    assert.equal((src.match(/configureAtlasContext\s*\(/g) || []).length, 2, 'configureAtlasContext defined once and called once (guarded)');
+    // M318: the helper is defined once, called once by the guarded 48px bake and
+    // once at the single guarded native-page bake call site (modal per page bake).
+    assert.equal((src.match(/configureAtlasContext\s*\(/g) || []).length, 3, 'configureAtlasContext defined once and called from the two guarded bake paths');
   });
 });

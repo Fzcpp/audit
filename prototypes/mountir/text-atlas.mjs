@@ -7,6 +7,20 @@
 // each, via bakeGlyphsIntoAtlas(). Slot index, grid layout and UVs are a pure function of
 // the code point, so a subset/lazily baked glyph lands in exactly the same cell with
 // exactly the same pixels as a full-charset bake.
+// M318: on even integer DPRs the atlas also stacks native-size pages
+// (pages 1..ATLAS_NATIVE_PAGE_MAX, one per device fontPx = fontSize*dpr) baked
+// with `bold Ppx Consolas`; the page's cell is sampled 1:1 by a
+// (cellW-1)/dpr x (cellH-1)/dpr quad (draw-plan native geometry), so the
+// candidate glyph raster matches Chrome's same-size DOM raster instead of the
+// 48px supersampled shape. Page addressing reuses glyphIndex (page*96+slot),
+// advance measuring stays on the 48px base page, and odd DPRs keep the legacy bake.
+// M318-R1: the atlas canvas height is sized by the resolved native page plan
+// (atlasRowsForNativePages) instead of always reserving all 30 rows: a plan with
+// no native page (DPR1/odd DPR/fallback) allocates only the base 512x432 page,
+// so DPR1 pays no extra canvas/clear/upload bytes. resolveNativeGlyphPlan clamps
+// the native page count to the renderer's MAX_TEXTURE_SIZE (WebGL2 guaranteed
+// minimum 2048 => at most 3 native pages, 1728px) and falls back to the base-only
+// plan when even the base page cannot fit (Renderer guards + discloses this).
 // M279: bake cost profiling (fake-DOM, pure Node) showed the per-batch context setup and
 // per-glyph fixed work were the only locally eliminable costs: ctx.font is now configured
 // at most once per context (re-checked by state read-back per bake, never assumed), a bake
@@ -27,11 +41,78 @@ export const ATLAS_FONT_SIZE = 48;
 export const ATLAS_CELL_W = ATLAS_FONT_SIZE * 2 / 3;
 export const ATLAS_CELL_H = ATLAS_FONT_SIZE * 3 / 2;
 export const ATLAS_COLS = 16;
-export const ATLAS_ROWS = Math.ceil(ATLAS_GLYPH_COUNT / ATLAS_COLS);
+export const ATLAS_BASE_ROWS = Math.ceil(ATLAS_GLYPH_COUNT / ATLAS_COLS);
+// M318: the atlas is a stack of full-charset pages. Page 0 is the legacy 48px
+// raster; pages 1..ATLAS_NATIVE_PAGE_MAX hold native-size rasters baked at the
+// device font size (fontSize*dpr) so an even-DPR quad can sample them 1:1. The
+// shader derives the cell from glyphIndex alone (col = g % 16, row = floor(g/16)),
+// so a page-addressed glyph is simply slotBase + slotIndex with slotBase =
+// pageIndex * ATLAS_PAGE_SLOTS; no shader or renderer change is needed.
+// M318-R1: ATLAS_ROWS / ATLAS_HEIGHT are the maximum stacked capacity, not the
+// allocation every mount pays; see atlasRowsForNativePages / atlasHeightForPlan.
+export const ATLAS_PAGE_SLOTS = ATLAS_BASE_ROWS * ATLAS_COLS;
+export const ATLAS_NATIVE_PAGE_MAX = 4;
+export const ATLAS_ROWS = ATLAS_BASE_ROWS + ATLAS_NATIVE_PAGE_MAX * ATLAS_BASE_ROWS;
 export const ATLAS_WIDTH = ATLAS_COLS * ATLAS_CELL_W;
 export const ATLAS_HEIGHT = ATLAS_ROWS * ATLAS_CELL_H;
+export const ATLAS_BASE_HEIGHT = ATLAS_BASE_ROWS * ATLAS_CELL_H;
+
+// M318-R1: rows/heights for a plan with `nativePageCount` native pages (0..4);
+// the base page is always present (rows 0..ATLAS_BASE_ROWS-1).
+export function atlasRowsForNativePages(nativePageCount) {
+  const n = typeof nativePageCount === 'number' && Number.isFinite(nativePageCount)
+    ? Math.floor(nativePageCount)
+    : 0;
+  return ATLAS_BASE_ROWS * (1 + Math.max(0, Math.min(ATLAS_NATIVE_PAGE_MAX, n)));
+}
+
+export function atlasHeightForNativePages(nativePageCount) {
+  return atlasRowsForNativePages(nativePageCount) * ATLAS_CELL_H;
+}
+
+export function atlasHeightForPlan(plan) {
+  if (!plan || !plan.ok || !(plan.maxPageIndex >= 0)) return ATLAS_BASE_HEIGHT;
+  return atlasHeightForNativePages(plan.maxPageIndex);
+}
+
+// M318-R1: shader u_atlasRect for an actual atlas width/height. The cell's
+// [0.5, cellW-0.5] x [0.5, cellH-0.5] texel-center mapping is independent of the
+// texture height, so a 512x432 DPR1 atlas and the taller capacity atlas sample
+// the base page identically.
+export function atlasRectUniform(atlasWidth = ATLAS_WIDTH, atlasHeight = ATLAS_HEIGHT) {
+  const w = atlasWidth > 0 ? atlasWidth : ATLAS_WIDTH;
+  const h = atlasHeight > 0 ? atlasHeight : ATLAS_HEIGHT;
+  return [ATLAS_CELL_W / w, ATLAS_CELL_H / h, 0.5 / w, 0.5 / h];
+}
+
+// M318-R1: WebGL2 guarantees MAX_TEXTURE_SIZE >= 2048. Used as the fail-safe
+// clamp for a live renderer whose limit could not be read (never allocate the
+// unguarded 2160px capacity atlas on an unknown device).
+export const WEBGL2_MIN_MAX_TEXTURE_SIZE = 2048;
+
+// M318-R1: how many native pages fit inside a WebGL2 MAX_TEXTURE_SIZE limit
+// (both width and height). Returns -1 when even the base page cannot fit.
+export function maxNativePagesForTextureSize(maxTextureSize) {
+  if (typeof maxTextureSize !== 'number' || !Number.isFinite(maxTextureSize) || maxTextureSize <= 0) {
+    return ATLAS_NATIVE_PAGE_MAX;
+  }
+  const limit = Math.floor(maxTextureSize);
+  if (limit < ATLAS_WIDTH || limit < ATLAS_BASE_HEIGHT) return -1;
+  const maxRows = Math.floor(limit / ATLAS_CELL_H);
+  return Math.max(0, Math.min(ATLAS_NATIVE_PAGE_MAX, Math.floor((maxRows - ATLAS_BASE_ROWS) / ATLAS_BASE_ROWS)));
+}
 export const ATLAS_FONT = `bold ${ATLAS_FONT_SIZE}px Consolas, "Courier New", monospace`;
 export const FALLBACK_ADVANCE_EM = 0.6;
+// M318: native glyph pages are enabled when the device font size lands on a
+// 1:1 texel grid. The shader maps the cell's [0.5, cellW-0.5] x [0.5, cellH-0.5]
+// texel-center range across the quad; with a quad of (cellW-1, cellH-1) device
+// pixels, every output pixel samples an exact texel center only when the quad
+// origin is a half-integer device pixel. That parity holds for even integer DPRs
+// (center*dpr and baseline*dpr are integers, (cellW-1)/2 is a half), so odd DPRs
+// keep the M315 supersampled path. The 48px base page already satisfies the
+// native cell layout (center 16, baseline 53) and is reused for fontPx 48.
+export const NATIVE_GLYPH_MIN_DPR = 2;
+export const NATIVE_GLYPH_MAX_FONT_PX = 50;
 // Nominal design baseline below the cell top (cellH/2 + 0.35*fontSize). At the
 // 48px bake this is 36 + 16.8 = 52.8 atlas px.
 export const ATLAS_BASELINE_OFFSET = ATLAS_CELL_H / 2 + ATLAS_FONT_SIZE * 0.35;
@@ -47,6 +128,109 @@ export const ATLAS_RASTER_BASELINE = Math.round(ATLAS_BASELINE_OFFSET);
 export function glyphQuadBaselineOffset(quadH, cellH = ATLAS_CELL_H, rasterBaseline = ATLAS_RASTER_BASELINE) {
   if (!(cellH > 1)) return 0;
   return ((rasterBaseline - 0.5) / (cellH - 1)) * quadH;
+}
+
+export function nativeAtlasFont(fontPx) {
+  return `bold ${fontPx}px Consolas, "Courier New", monospace`;
+}
+
+export function isNativeGlyphPxEligible(fontPx, dpr) {
+  if (typeof dpr !== 'number' || !Number.isInteger(dpr) || dpr < NATIVE_GLYPH_MIN_DPR || dpr % 2 !== 0) return false;
+  if (typeof fontPx !== 'number' || !Number.isFinite(fontPx) || !(fontPx > 0)) return false;
+  if (fontPx === ATLAS_FONT_SIZE) return true;
+  return fontPx <= NATIVE_GLYPH_MAX_FONT_PX;
+}
+
+export function collectTextFontSizes(bundle) {
+  const sizes = new Set();
+  const raw = bundle && bundle.templates;
+  const templates = Array.isArray(raw) ? raw : (raw && typeof raw === 'object' ? Object.values(raw) : []);
+  for (const tpl of templates) {
+    const nodes = tpl && Array.isArray(tpl.nodes) ? tpl.nodes : [];
+    for (const node of nodes) {
+      if (!node || node.kind !== 'text' || node.prototypeTextBlock) continue;
+      const fs = typeof node.fontSize === 'number' ? node.fontSize : Number(node.fontSize);
+      if (Number.isFinite(fs) && fs > 0) sizes.add(fs);
+    }
+  }
+  return sizes;
+}
+
+// Pure deterministic page plan shared by the engine (draw-plan mount) and the
+// DOM mirror (capture) so both resolve the same per-fontSize geometry. At most
+// ATLAS_NATIVE_PAGE_MAX distinct non-48px device font sizes get a native page
+// (ascending fontPx order); any extra size keeps the M315 legacy path. fontPx 48
+// always reuses the base page (pageIndex 0, slotBase 0).
+// M318-R1: maxTextureSize (optional, from renderer gl.getParameter(MAX_TEXTURE_SIZE))
+// clamps the page count to what fits the texture limit; sizes beyond the clamp
+// (or all sizes when even the base page cannot fit) stay on the legacy path.
+// maxPageIndex === 0 means only the base 48px page is needed (no extra rows).
+export function resolveNativeGlyphPlan({ fontSizes, dpr, maxTextureSize } = {}) {
+  const plan = {
+    dpr,
+    ok: false,
+    nativePxSet: new Set(),
+    pageByPx: new Map(),
+    maxPageIndex: 0,
+    pageLimit: ATLAS_NATIVE_PAGE_MAX,
+    requestedNativePages: 0,
+    maxTextureSize: null,
+    clampedByMaxTextureSize: false,
+    disabledReason: null,
+  };
+  if (typeof dpr !== 'number' || !Number.isInteger(dpr) || dpr < NATIVE_GLYPH_MIN_DPR || dpr % 2 !== 0) return plan;
+  const hasTextureLimit = typeof maxTextureSize === 'number' && Number.isFinite(maxTextureSize) && maxTextureSize > 0;
+  if (hasTextureLimit) {
+    plan.maxTextureSize = maxTextureSize;
+    const limit = maxNativePagesForTextureSize(maxTextureSize);
+    if (limit < 0) {
+      plan.disabledReason = 'max-texture-size';
+      return plan;
+    }
+    plan.pageLimit = limit;
+  }
+  if (isNativeGlyphPxEligible(ATLAS_FONT_SIZE, dpr)) {
+    plan.nativePxSet.add(ATLAS_FONT_SIZE);
+    plan.pageByPx.set(ATLAS_FONT_SIZE, { P: ATLAS_FONT_SIZE, pageIndex: 0, slotBase: 0 });
+  }
+  const eligible = [];
+  for (const f of fontSizes || []) {
+    const P = f * dpr;
+    if (isNativeGlyphPxEligible(P, dpr) && P !== ATLAS_FONT_SIZE) eligible.push(P);
+  }
+  const unique = [...new Set(eligible)].sort((a, b) => a - b);
+  plan.requestedNativePages = unique.length;
+  const cap = Math.min(ATLAS_NATIVE_PAGE_MAX, plan.pageLimit);
+  let pageIndex = 1;
+  for (const P of unique) {
+    if (pageIndex > cap) break;
+    plan.nativePxSet.add(P);
+    plan.pageByPx.set(P, { P, pageIndex, slotBase: pageIndex * ATLAS_PAGE_SLOTS });
+    pageIndex += 1;
+  }
+  plan.maxPageIndex = pageIndex - 1;
+  plan.clampedByMaxTextureSize = hasTextureLimit && plan.pageLimit < ATLAS_NATIVE_PAGE_MAX && unique.length > plan.pageLimit;
+  plan.ok = plan.nativePxSet.size > 0;
+  return plan;
+}
+
+export function nativeGlyphPageForFontSize(plan, fontSize) {
+  if (!plan || !plan.ok) return null;
+  const P = fontSize * plan.dpr;
+  if (!(typeof P === 'number' && Number.isFinite(P) && P > 0)) return null;
+  if (!plan.nativePxSet || typeof plan.nativePxSet.has !== 'function' || !plan.nativePxSet.has(P)) return null;
+  return plan.pageByPx && typeof plan.pageByPx.get === 'function' ? (plan.pageByPx.get(P) || null) : null;
+}
+
+export function encodeAtlasGlyphIndex(slotBase, slotIndex) {
+  if (!(slotIndex >= 0)) return -1;
+  const base = slotBase > 0 ? slotBase : 0;
+  return base > 0 ? base + slotIndex : slotIndex;
+}
+
+export function decodeAtlasGlyphIndex(atlasIndex) {
+  if (!(atlasIndex >= 0)) return atlasIndex;
+  return atlasIndex >= ATLAS_PAGE_SLOTS ? atlasIndex % ATLAS_PAGE_SLOTS : atlasIndex;
 }
 
 export function glyphSlotIndex(codePoint) {
@@ -220,11 +404,97 @@ export function emptyGlyphAtlasBuildSegments() {
   };
 }
 
-function configureAtlasContext(ctx) {
-  ctx.font = ATLAS_FONT;
+function configureAtlasContext(ctx, font = ATLAS_FONT) {
+  ctx.font = font;
   ctx.fillStyle = '#ffffff';
   ctx.textBaseline = 'alphabetic';
   ctx.textAlign = 'center';
+}
+
+function atlasContextMatches(ctx, font) {
+  return ctx.font === font && ctx.fillStyle === '#ffffff' && ctx.textBaseline === 'alphabetic' && ctx.textAlign === 'center';
+}
+
+// M318: bake glyph cells for one native page. Each cell is drawn at the shared
+// cell layout (center ATLAS_CELL_W/2, baseline ATLAS_RASTER_BASELINE) with the
+// page's device font (`bold ${P}px Consolas`) so the even-DPR quad samples the
+// cell 1:1 at device pixel centers (no supersampled 48px rescale).
+function bakeNativePageIntoAtlas(ctx, page, codePoints) {
+  const pending = [];
+  const seen = new Set();
+  for (const codePoint of codePoints) {
+    const slot = glyphSlotIndex(codePoint);
+    if (slot < 0 || page.baked[slot] || seen.has(slot)) continue;
+    seen.add(slot);
+    pending.push({ codePoint, slot });
+  }
+  if (pending.length === 0) return { bakedCells: [], fillTextCalls: 0 };
+  const font = nativeAtlasFont(page.P);
+  if (!atlasContextMatches(ctx, font)) configureAtlasContext(ctx, font);
+  const bakedCells = [];
+  for (const { codePoint, slot } of pending) {
+    const col = slot % ATLAS_COLS;
+    const row = page.pageIndex * ATLAS_BASE_ROWS + Math.floor(slot / ATLAS_COLS);
+    ctx.fillText(
+      String.fromCharCode(codePoint),
+      col * ATLAS_CELL_W + ATLAS_CELL_W / 2,
+      row * ATLAS_CELL_H + ATLAS_RASTER_BASELINE,
+    );
+    page.baked[slot] = 1;
+    bakedCells.push(page.slotBase + slot);
+  }
+  return { bakedCells, fillTextCalls: pending.length };
+}
+
+// M318: register native pages once per glyphMetrics (first mount) and bake every
+// used glyph into them. Pages are fixed after the first call: a later mount with
+// a new font size keeps the legacy geometry (its page cells would need a full GL
+// atlas re-upload, which mountir only does before the first upload).
+export function ensureNativeGlyphPages(glyphMetrics, { bundle, instancesData } = {}) {
+  if (!glyphMetrics || typeof glyphMetrics !== 'object') return null;
+  const dpr = glyphMetrics.nativeDpr;
+  if (typeof dpr !== 'number' || !Number.isInteger(dpr) || dpr < NATIVE_GLYPH_MIN_DPR || dpr % 2 !== 0) {
+    return glyphMetrics.nativePlan || null;
+  }
+  let state = glyphMetrics.nativePagesState;
+  if (!state) {
+    // M318-R1: buildGlyphAtlas pre-resolves the plan (with the renderer's
+    // MAX_TEXTURE_SIZE clamp) before allocating the canvas, so the pending bake
+    // must reuse that exact plan instead of re-resolving a taller one; metrics
+    // created outside buildGlyphAtlas (tests, custom tables) still resolve here.
+    const precomputed = glyphMetrics.precomputedNativePlan;
+    const plan = (precomputed && typeof precomputed === 'object' && precomputed.pageByPx instanceof Map)
+      ? precomputed
+      : resolveNativeGlyphPlan({ fontSizes: [...collectTextFontSizes(bundle)], dpr });
+    state = { dpr, pages: new Map(), plan, nativeFillTextCalls: 0 };
+    if (plan.ok && plan.maxPageIndex > 0) {
+      for (const entry of plan.pageByPx.values()) {
+        if (!entry || !(entry.pageIndex >= 1)) continue;
+        state.pages.set(entry.P, {
+          P: entry.P,
+          pageIndex: entry.pageIndex,
+          slotBase: entry.slotBase,
+          baked: new Uint8Array(ATLAS_GLYPH_COUNT),
+          fillTextCalls: 0,
+        });
+      }
+    }
+    glyphMetrics.nativePagesState = state;
+  }
+  const ctx = glyphMetrics.atlasCtx;
+  if (ctx && typeof ctx.fillText === 'function' && state.pages.size > 0) {
+    const used = collectUsedGlyphCodePoints(bundle, instancesData);
+    if (used.size > 0) {
+      const codes = [...used];
+      for (const page of state.pages.values()) {
+        const res = bakeNativePageIntoAtlas(ctx, page, codes);
+        page.fillTextCalls += res.fillTextCalls;
+        state.nativeFillTextCalls += res.fillTextCalls;
+      }
+    }
+  }
+  glyphMetrics.nativePlan = state.plan;
+  return state.plan;
 }
 
 export function bakeGlyphsIntoAtlas(ctx, metrics, codePoints, segmentsOut = null) {
@@ -250,7 +520,7 @@ export function bakeGlyphsIntoAtlas(ctx, metrics, codePoints, segmentsOut = null
       seg.fillTextMs = 0;
       seg.glyphCount = 0;
     }
-    return { bakedSlots: [], measureTextCalls: 0, bakeMs: 0, measureTextMs: 0, fillTextMs: 0 };
+    return { bakedSlots: [], pageCells: [], measureTextCalls: 0, bakeMs: 0, measureTextMs: 0, fillTextMs: 0 };
   }
   const tBake0 = seg ? perfNow() : 0;
   // M279: ctx.font (and the other bake state) is configured at most once per context.
@@ -289,29 +559,56 @@ export function bakeGlyphsIntoAtlas(ctx, metrics, codePoints, segmentsOut = null
     baked.push(slotIndex);
   }
   metrics.measureTextCallsAtBuild = (metrics.measureTextCallsAtBuild || 0) + measureTextCalls;
+  const nativeCells = [];
+  const nativeState = metrics.nativePagesState;
+  if (nativeState && nativeState.pages && nativeState.pages.size > 0 && typeof ctx.fillText === 'function') {
+    for (const page of nativeState.pages.values()) {
+      const res = bakeNativePageIntoAtlas(ctx, page, pending);
+      page.fillTextCalls += res.fillTextCalls;
+      nativeState.nativeFillTextCalls += res.fillTextCalls;
+      for (const cell of res.bakedCells) nativeCells.push(cell);
+    }
+  }
   if (seg) {
     seg.bakeMs = round6Ms(perfNow() - tBake0);
     seg.measureTextMs = round6Ms(measureMs);
     seg.fillTextMs = round6Ms(fillMs);
     seg.glyphCount = baked.length;
   }
-  return { bakedSlots: baked, measureTextCalls, bakeMs: seg ? seg.bakeMs : 0, measureTextMs: seg ? seg.measureTextMs : 0, fillTextMs: seg ? seg.fillTextMs : 0 };
+  // M318-R1: bakedSlots stays the M262 logical base-slot contract (one code-point
+  // slot per lazily baked glyph); native page cells are returned separately so
+  // mountir's lazyBakedGlyphCount counts glyphs, not page cells, while
+  // pendingUploadSlots still receives every cell that needs a GL sub-upload.
+  return {
+    bakedSlots: baked,
+    pageCells: nativeCells,
+    measureTextCalls,
+    bakeMs: seg ? seg.bakeMs : 0,
+    measureTextMs: seg ? seg.measureTextMs : 0,
+    fillTextMs: seg ? seg.fillTextMs : 0,
+  };
 }
 
-export function buildGlyphAtlas(codePoints) {
+export function buildGlyphAtlas(codePoints, options = {}) {
   if (typeof document === 'undefined') throw new Error('buildGlyphAtlas requires a browser document');
   const seg = emptyGlyphAtlasBuildSegments();
   const t0 = perfNow();
+  // M318-R1: allocate only the pages the resolved native plan needs. No native
+  // page (DPR1/odd DPR/fallback or a 48px-only plan) => base 512x432 canvas,
+  // exactly the M315 footprint; each native page adds ATLAS_BASE_ROWS rows.
+  const nativePlan = options && options.nativePlan && typeof options.nativePlan === 'object' ? options.nativePlan : null;
+  const atlasRows = atlasRowsForNativePages(nativePlan && nativePlan.ok ? nativePlan.maxPageIndex : 0);
+  const atlasHeight = atlasRows * ATLAS_CELL_H;
   const tCanvas0 = perfNow();
   const canvas = document.createElement('canvas');
   canvas.width = ATLAS_WIDTH;
-  canvas.height = ATLAS_HEIGHT;
+  canvas.height = atlasHeight;
   seg.canvasInitMs = round6Ms(perfNow() - tCanvas0);
   const tCtx0 = perfNow();
   const ctx = canvas.getContext('2d', { willReadFrequently: false });
   seg.contextInitMs = round6Ms(perfNow() - tCtx0);
   if (!ctx) throw new Error('2D context unavailable for glyph atlas');
-  ctx.clearRect(0, 0, ATLAS_WIDTH, ATLAS_HEIGHT);
+  ctx.clearRect(0, 0, ATLAS_WIDTH, atlasHeight);
   const metrics = {
     advances: new Float64Array(ATLAS_GLYPH_COUNT),
     bakedSlots: new Uint8Array(ATLAS_GLYPH_COUNT),
@@ -320,7 +617,17 @@ export function buildGlyphAtlas(codePoints) {
     cellH: ATLAS_CELL_H,
     measureTextCallsAtBuild: 0,
     source: `canvas-2d-rasterized-ascii (${ATLAS_FONT})`,
+    atlasRows,
+    atlasHeight,
+    precomputedNativePlan: nativePlan,
   };
+  // M318: expose the atlas surface + device DPR to draw-plan/ensureNativeGlyphPages
+  // so native pages can bake into this canvas before mountir uploads it.
+  metrics.atlasCanvas = canvas;
+  metrics.atlasCtx = ctx;
+  metrics.nativeDpr = (typeof window !== 'undefined' && window && typeof window.devicePixelRatio === 'number' && Number.isFinite(window.devicePixelRatio))
+    ? window.devicePixelRatio
+    : 1;
   const subset = codePoints ? [...codePoints].sort((a, b) => a - b) : ATLAS_CHARSET.map((_, i) => ATLAS_FIRST_CODE + i);
   // M270-R2: the bake path never reads pixels back (uploadGlyphAtlasToRenderer sends the
   // canvas straight to a texture), so getImageDataMs stays 0 by construction. The prior

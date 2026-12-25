@@ -10,7 +10,9 @@
 import { V_STRIDE, V_FLOATS, V_ATTRS } from './batch/instance-layout.mjs';
 import { PARAM_TEXELS_PER_ROW } from './batch/param-table.mjs';
 import { VERTEX_SHADER, FRAGMENT_SHADER } from './shaders.mjs';
-import { ATLAS_WIDTH, ATLAS_HEIGHT, ATLAS_CELL_W, ATLAS_CELL_H } from './text-atlas.mjs';
+import { ATLAS_WIDTH, ATLAS_BASE_HEIGHT, atlasRectUniform } from './text-atlas.mjs';
+
+const MAX_TEXTURE_SIZE_ENUM = 0x0d33;
 
 const DRAW_NAMES = Object.freeze(['drawArrays', 'drawArraysInstanced', 'drawElements', 'drawElementsInstanced']);
 const UNIFORM_NAMES = Object.freeze([
@@ -278,18 +280,47 @@ export function createMountRenderer({ canvas, cssWidth, cssHeight, drawPlanHost,
     gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, 1, 1, 0, gl.RGBA, gl.UNSIGNED_BYTE, new Uint8Array([255, 255, 255, 255]));
   }
 
+  // M318-R1: WebGL2 only guarantees MAX_TEXTURE_SIZE >= 2048, below the 2160px
+  // capacity atlas; expose the live limit so mountir can clamp the native page
+  // plan before building the atlas (unknown/non-positive fake GL values => null,
+  // which keeps the unclamped plan).
+  let maxTextureSize = null;
+  try {
+    const pname = typeof gl.MAX_TEXTURE_SIZE === 'number' ? gl.MAX_TEXTURE_SIZE : MAX_TEXTURE_SIZE_ENUM;
+    if (typeof gl.getParameter === 'function') {
+      const limit = gl.getParameter(pname);
+      if (typeof limit === 'number' && Number.isFinite(limit) && limit > 0) maxTextureSize = limit;
+    }
+  } catch {
+    maxTextureSize = null;
+  }
+
   const uCanvas = gl.getUniformLocation(program, 'u_canvas');
   const uScale = gl.getUniformLocation(program, 'u_scale');
   const uParamTex = gl.getUniformLocation(program, 'u_paramTex');
   const uGlyphTex = gl.getUniformLocation(program, 'u_glyphTex');
   const uAtlasRect = gl.getUniformLocation(program, 'u_atlasRect');
 
+  // M318-R1: u_atlasRect follows the actual atlas canvas dimensions (dynamic
+  // height: 512x432 base-only, up to 512x2160 with native pages). Called at boot
+  // with the initial glyph canvas (or the base height placeholder) and again on
+  // every full atlas upload.
+  function setGlyphAtlasRect(width, height) {
+    const rect = atlasRectUniform(width, height);
+    gl.useProgram(program);
+    gl.uniform4f(uAtlasRect, rect[0], rect[1], rect[2], rect[3]);
+    state.glyphAtlasWidth = width;
+    state.glyphAtlasHeight = height;
+  }
+
   gl.useProgram(program);
   gl.uniform2f(uCanvas, cssWidth, cssHeight);
   gl.uniform1f(uScale, scaleDpr);
   gl.uniform1i(uParamTex, 0);
   gl.uniform1i(uGlyphTex, 1);
-  gl.uniform4f(uAtlasRect, ATLAS_CELL_W / ATLAS_WIDTH, ATLAS_CELL_H / ATLAS_HEIGHT, 0.5 / ATLAS_WIDTH, 0.5 / ATLAS_HEIGHT);
+  const initialGlyphHeight = glyphCanvas && glyphCanvas.height > 0 ? glyphCanvas.height : ATLAS_BASE_HEIGHT;
+  const initialAtlasRect = atlasRectUniform(ATLAS_WIDTH, initialGlyphHeight);
+  gl.uniform4f(uAtlasRect, initialAtlasRect[0], initialAtlasRect[1], initialAtlasRect[2], initialAtlasRect[3]);
 
   const timerExt = gl.getExtension('EXT_disjoint_timer_query_webgl2');
   const pendingQueries = [];
@@ -338,6 +369,9 @@ export function createMountRenderer({ canvas, cssWidth, cssHeight, drawPlanHost,
     paramTextureRows: 0,
     paramTextureBytes: 0,
     paramTextureBootBlank: true,
+    glyphAtlasWidth: ATLAS_WIDTH,
+    glyphAtlasHeight: initialGlyphHeight,
+    maxTextureSize,
   };
 
   // M252 §2.4.1: the target-capacity GPU instance buffer (createBuffer + bufferData(capacity) +
@@ -556,6 +590,8 @@ export function createMountRenderer({ canvas, cssWidth, cssHeight, drawPlanHost,
     pollGpuQueries,
     resetFrameStats,
     setViewportAndUniforms,
+    setGlyphAtlasRect,
+    maxTextureSize,
     updateParamRows,
     ensureInstanceBuffer,
     ensureParamTexture,

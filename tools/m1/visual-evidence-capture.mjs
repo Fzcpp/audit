@@ -74,8 +74,10 @@ import { computeTextSlotGeometry } from '../../prototypes/mountir/draw-plan.mjs'
 import {
   ATLAS_BASELINE_OFFSET,
   ATLAS_FONT_SIZE,
+  collectTextFontSizes,
   createFallbackGlyphMetrics,
   glyphSlotIndex,
+  resolveNativeGlyphPlan,
 } from '../../prototypes/mountir/text-atlas.mjs';
 import { resolveOwnRustAssets } from '../mountir/run-mountir.mjs';
 
@@ -96,7 +98,15 @@ const FALLBACK_GLYPH_METRICS = Object.freeze(createFallbackGlyphMetrics());
 // baselineCss stable); geometry.baselineY is the integer CSS px baseline Chrome
 // rasterizes at round(designBaseline) and the engine snaps to. ATLAS_BASELINE_OFFSET
 // stays as the legacy startY+offset fallback when a caller passes no designBaseline.
-export const DOM_MIRROR_TEXT_GOLDEN_SOURCE = 'runner-authored DOM mirror of the frozen preset scene with M297 preset-slot text geometry (per-character absolute spans via computeTextSlotGeometry, Consolas bold atlas font), rendered by the local Chrome DOM engine in this run (same-browser synthetic reference); NOT the official golden corpus of docs/06 §2.1/§2.4 — the formal gate still requires an official golden on the same game source';
+export const DOM_MIRROR_TEXT_GOLDEN_SOURCE = 'runner-authored DOM mirror of the frozen preset scene with M297 preset-slot text geometry (per-character absolute spans via computeTextSlotGeometry, Consolas bold atlas font; M318 resolves the same per-(fontSize,dpr) native atlas page geometry the engine uses on even DPRs, preserving design glyph centers and baselines), rendered by the local Chrome DOM engine in this run (same-browser synthetic reference); NOT the official golden corpus of docs/06 §2.1/§2.4 — the formal gate still requires an official golden on the same game source';
+
+// M318: DOM-mirror geometry metrics for one DPR. Even DPRs resolve the same
+// native-page plan draw-plan uses (design centers/baselines preserved; native
+// quad width/height are (cellW-1)/dpr x (cellH-1)/dpr); odd DPRs stay legacy.
+export function domMirrorGlyphMetricsForDpr(bundle, dpr) {
+  const plan = resolveNativeGlyphPlan({ fontSizes: [...collectTextFontSizes(bundle)], dpr });
+  return plan.ok ? { ...FALLBACK_GLYPH_METRICS, nativePlan: plan } : FALLBACK_GLYPH_METRICS;
+}
 
 const MIME = Object.freeze({
   '.html': 'text/html; charset=utf-8',
@@ -315,8 +325,11 @@ function px(v, label) {
 // measured textRect/baselineCss stay unchanged). Chrome DOM rasterizes that
 // baseline on whole CSS px at round(designBaseline), and mountIR snaps its glyph
 // quad baseline to the same integer (data-slot-baseline-y, computeGlyphQuadSnap
-// in draw-plan.mjs). Legacy markup without data-slot-design-baseline falls back
-// to the M297 startY + atlas-offset target.
+// in draw-plan.mjs). M318: on even integer DPRs the mirror resolves the same
+// native atlas page plan as the engine (quadW/quadH = (cell-1)/dpr, design
+// glyph centers and baselines preserved; see domMirrorGlyphMetricsForDpr).
+// Legacy markup without data-slot-design-baseline falls back to the M297
+// startY + atlas-offset target.
 // M297 R1: text boxes collected under overflow:hidden ancestors (the cardTile
 // scissor wrapper and #stage) are clipped against every clipping ancestor's
 // rect in computeVsChromeMetrics; boxes with no visible intersection are
@@ -324,7 +337,8 @@ function px(v, label) {
 // ancestor clipping, so without this the below-the-deck card levelTexts
 // (y>=612) pollute ink/inkMass with empty-rect artifacts and mask the
 // capacity pill / elixir bar in paint/blob.
-export function buildDomMirrorHtml({ bundle, instances, slotValuesByKey, viewport = VIEWPORT }) {
+export function buildDomMirrorHtml({ bundle, instances, slotValuesByKey, viewport = VIEWPORT, dpr = 1, glyphMetrics = null }) {
+  const mirrorMetrics = glyphMetrics || domMirrorGlyphMetricsForDpr(bundle, dpr);
   const templateByName = new Map(bundle.templates.map((t) => [t.name, t]));
   const elementsForInstance = (inst) => {
     const tpl = templateByName.get(inst.template);
@@ -371,7 +385,7 @@ export function buildDomMirrorHtml({ bundle, instances, slotValuesByKey, viewpor
         // computeTextQuadsLocal, so slot indices stay aligned.
         const geometry = computeTextSlotGeometry(
           { ...node, fontSize },
-          FALLBACK_GLYPH_METRICS,
+          mirrorMetrics,
           [left, top, width, height],
         );
         const colorCss = cssColor(node.textColor || [1, 1, 1, 1], `${node.id}.textColor`);
@@ -1232,7 +1246,7 @@ async function captureDomMirrorArm({ browser, origin, dpr, shotPath, elementsOut
   page.on('pageerror', (err) => pageErrors.push(String(err && err.message ? err.message : err)));
   await guardLocalRoute(page);
   try {
-    await page.goto(`${origin}/__m264-dom-mirror.html`, { waitUntil: 'load' });
+    await page.goto(`${origin}/__m264-dom-mirror-${dpr}.html`, { waitUntil: 'load' });
     await page.waitForFunction(() => document.readyState === 'complete' && document.fonts.ready.then(() => true), null, { timeout: 30000 }).catch(() => {});
     const evidence = await page.evaluate(async (calibration) => {
       await document.fonts.ready;
@@ -1442,7 +1456,12 @@ async function runCapture(args) {
 
   const scenario = buildFrozenScenario();
   const slotValuesByKey = effectiveSlotValues(scenario.bundle, scenario.instances, scenario.updates);
-  const domHtml = buildDomMirrorHtml({ bundle: scenario.bundle, instances: scenario.instances, slotValuesByKey });
+  // M318: each DPR gets DOM mirror geometry matching the candidate's per-DPR plan.
+  const domHtmlByPath = {
+    '/__m264-dom-mirror.html': buildDomMirrorHtml({ bundle: scenario.bundle, instances: scenario.instances, slotValuesByKey, dpr: 1 }),
+    '/__m264-dom-mirror-1.html': buildDomMirrorHtml({ bundle: scenario.bundle, instances: scenario.instances, slotValuesByKey, dpr: 1 }),
+    '/__m264-dom-mirror-2.html': buildDomMirrorHtml({ bundle: scenario.bundle, instances: scenario.instances, slotValuesByKey, dpr: 2 }),
+  };
 
   const ownRustAssets = resolveOwnRustAssets({ kernelMode: 'own-rust', fontPath: args.fontPath || undefined });
   const ownRustProtoPath = ownRustAssets.protoPath;
@@ -1481,7 +1500,7 @@ async function runCapture(args) {
       boxPairing: 'stable id `${componentKey}:${nodeId}[:track|:fill]`, glyph quads excluded (no DOM counterpart) disclosed via glyphExcluded; DOM text container boxes excluded from vector pairing disclosed via textReferenceExcluded; text content compared for real by compareTextContents (DOM textBoxes[].text vs mountIR getLogicalSlotValues text slots, node->slot mapping) and emitted as textMismatches',
       goldenKind: GOLDEN_KIND_DOM_MIRROR,
       goldenSource: GOLDEN_SOURCE_DOM_MIRROR,
-      domMirror: 'in-memory HTML rendered by official Chrome DOM engine; progress fill width = w*fround(p) via computeProgressFillRect and fill border-radius = node.radii inside the overflow:hidden rounded track (M312, mirrors draw-plan fill radii); text = preset slot values as per-character absolute spans positioned by computeTextSlotGeometry (quadW/quadH/stepX/baseX/startY/designBaseline/baselineY, Consolas bold atlas font) with in-page baseline calibration to the design layout baseline designBaseline (M315; Chrome rasterizes DOM text baselines on whole CSS px at round(designBaseline) and mountIR snaps its glyph quad baseline to the same integer baselineY; legacy markup falls back to the M297 atlas-quad target; see buildDomMirrorHtml header). Text boxes fully clipped by overflow:hidden ancestors (#stage / cardTile scissor) paint no glyphs in either image and are skipped from ink/inkMass/paint masking, disclosed via per-DPR clippedTextBoxes (R1 P2-1); ink on the remaining painted text is the true residual (M297 R1 re-measure: <=0.68 DPR1 / <=1.41 DPR2 on visible text; the old 4.0/3.0 came from clipped empty rects).',
+      domMirror: 'in-memory HTML rendered by official Chrome DOM engine; progress fill width = w*fround(p) via computeProgressFillRect and fill border-radius = node.radii inside the overflow:hidden rounded track (M312, mirrors draw-plan fill radii); text = preset slot values as per-character absolute spans positioned by computeTextSlotGeometry (quadW/quadH/stepX/baseX/startY/designBaseline/baselineY, Consolas bold atlas font) with in-page baseline calibration to the design layout baseline designBaseline (M315; Chrome rasterizes DOM text baselines on whole CSS px at round(designBaseline) and mountIR snaps its glyph quad baseline to the same integer baselineY; legacy markup falls back to the M297 atlas-quad target; see buildDomMirrorHtml header). M318: on even integer DPRs the mirror resolves the same native-size atlas page plan as the engine (quadW=(cellW-1)/dpr, quadH=(cellH-1)/dpr, design glyph centers and baselines preserved; per-DPR DOM HTML is served at /__m264-dom-mirror-<dpr>.html). Text boxes fully clipped by overflow:hidden ancestors (#stage / cardTile scissor) paint no glyphs in either image and are skipped from ink/inkMass/paint masking, disclosed via per-DPR clippedTextBoxes (R1 P2-1); ink on the remaining painted text is the true residual (M297 R1 re-measure: <=0.68 DPR1 / <=1.41 DPR2 on visible text; the old 4.0/3.0 came from clipped empty rects).',
     },
     slot: null,
     perDpr: {},
@@ -1517,7 +1536,7 @@ async function runCapture(args) {
     serverHandle = await startStaticServer({
       rootDir: AUDIT_DIR,
       fontAbsPath: ownRustAssets.fontAbsPath,
-      domHtmlByPath: { '/__m264-dom-mirror.html': domHtml },
+      domHtmlByPath,
     });
     console.log(`[http] serving ${AUDIT_DIR} at ${serverHandle.origin}`);
 
@@ -1543,7 +1562,7 @@ async function runCapture(args) {
       const ctx = await browser.newContext({ viewport: { ...VIEWPORT }, deviceScaleFactor: 1 });
       const page = await ctx.newPage();
       try {
-        await page.goto(`${serverHandle.origin}/__m264-dom-mirror.html`, { waitUntil: 'load' });
+        await page.goto(`${serverHandle.origin}/__m264-dom-mirror-1.html`, { waitUntil: 'load' });
         rawEnvPages.push(await collectEnvironment(page));
       } finally {
         await ctx.close();
