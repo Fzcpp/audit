@@ -117,6 +117,22 @@ function finishResult(result, throwOnError, label) {
   return result;
 }
 
+// Reads one option field defensively: a hostile getter that throws or a
+// flip-flop accessor must not penetrate as an uncaught exception or silently
+// change the value between the presence check and the comparison.
+// Returns { ok: false } when the read itself failed.
+function safeReadOption(obj, key) {
+  try {
+    return { ok: true, value: obj[key] };
+  } catch {
+    return { ok: false, value: undefined };
+  }
+}
+
+function pushOptionReadError(errors, code, message) {
+  errors.push({ code, message });
+}
+
 function isDetachedBuffer(buffer) {
   try {
     // Accessing byteLength on a detached ArrayBuffer throws in some engines; the
@@ -440,6 +456,34 @@ function parseSections(bytes, dv, ctx, report) {
           currentByteOffset: cur.byteOffset,
         },
       });
+    } else if (prev.byteOffset + prev.byteLength < cur.byteOffset) {
+      // Gap between consecutive sections: only bytes the container builder
+      // emits as alignment padding (0..3, all zero) are legitimate. Anything
+      // larger or non-zero is unclaimed content hiding inside the file.
+      const gapStart = prev.byteOffset + prev.byteLength;
+      const gapEnd = cur.byteOffset;
+      // Only scan in-bounds gaps: an out-of-bounds section is already reported
+      // as SECTION_OUT_OF_BOUNDS, and reading it would throw through.
+      let gapAllZero = true;
+      if (prev.inBounds && cur.inBounds) {
+        for (let p = gapStart; p < gapEnd; p += 1) {
+          if (dv.getUint8(p) !== 0) { gapAllZero = false; break; }
+        }
+      }
+      if (gapEnd - gapStart > 3 || !gapAllZero) {
+        errors.push({
+          code: 'SECTION_GAP_UNCLAIMED',
+          sectionType: cur.sectionType,
+          message: `unclaimed ${gapEnd - gapStart}-byte gap [${gapStart}, ${gapEnd}) between ${sectionLabel(prev.sectionType)} and ${sectionLabel(cur.sectionType)} (only 0..3 zero alignment padding bytes are tolerated)`,
+          detail: {
+            previousSectionType: prev.sectionType,
+            previousEnd: gapStart,
+            currentByteOffset: gapEnd,
+            gapBytes: gapEnd - gapStart,
+            gapAllZero,
+          },
+        });
+      }
     }
   }
 
@@ -1429,14 +1473,51 @@ function detectNodeCyclesIterative(parents, templateIndex, push) {
 export function validateAir1Bytes(bytesInput, expectedManifestEntryOrOptions = undefined) {
   const arg = normalizeSingleFileArgs(expectedManifestEntryOrOptions);
   const options = arg;
-  const throwOnError = options.throwOnError === true;
   const errors = [];
   const warnings = [];
   const detail = {};
   const report = { errors, warnings, detail, dv: null };
+  const result = { ok: false, errors, warnings, info: detail };
+
+  // Snapshot every option field exactly once, behind safe reads. A throwing
+  // accessor is reported as OPTIONS_UNREADABLE and never penetrates; a
+  // flip-flop accessor can no longer change the compared value mid-call.
+  const optThrow = safeReadOption(options, 'throwOnError');
+  if (!optThrow.ok) pushOptionReadError(errors, 'OPTIONS_UNREADABLE', 'validateAir1Bytes: options.throwOnError accessor threw while reading');
+  const throwOnError = optThrow.ok && optThrow.value === true;
+  const optExpectedVersion = safeReadOption(options, 'expectedVersion');
+  const optFormatVersion = safeReadOption(options, 'formatVersion');
+  const optExpectedSchema = safeReadOption(options, 'expectedSchemaHash');
+  const optSchemaHash = safeReadOption(options, 'schemaHash');
+  const optExpected = safeReadOption(options, 'expected');
+  const optExpectedEngine = safeReadOption(options, 'expectedEngineHash');
+  const optEngineHash = safeReadOption(options, 'engineHash');
+  const optExpectedFont = safeReadOption(options, 'expectedFontProfileHash');
+  const optFontHash = safeReadOption(options, 'fontProfileHash');
+  const optSynthetic = safeReadOption(options, 'syntheticSlotOffsets');
+  const optAllowDupKeys = safeReadOption(options, 'allowDuplicateTemplateKeys');
+  const optAllowDupIds = safeReadOption(options, 'allowDuplicateTemplateIds');
+  const unreadableKeys = [
+    ['expectedVersion', optExpectedVersion], ['formatVersion', optFormatVersion],
+    ['expectedSchemaHash', optExpectedSchema], ['schemaHash', optSchemaHash],
+    ['expected', optExpected], ['expectedEngineHash', optExpectedEngine],
+    ['engineHash', optEngineHash], ['expectedFontProfileHash', optExpectedFont],
+    ['fontProfileHash', optFontHash], ['syntheticSlotOffsets', optSynthetic],
+    ['allowDuplicateTemplateKeys', optAllowDupKeys], ['allowDuplicateTemplateIds', optAllowDupIds],
+  ].filter(([, snap]) => !snap.ok).map(([key]) => key);
+  if (unreadableKeys.length > 0) {
+    pushOptionReadError(errors, 'OPTIONS_UNREADABLE', `validateAir1Bytes: option accessor(s) threw while reading: ${unreadableKeys.join(', ')}`);
+  }
+  const readFailed = (snap) => !snap.ok;
+  const nestedExpected = optExpected.ok && optExpected.value && typeof optExpected.value === 'object' ? optExpected.value : null;
+  const nestedSchema = nestedExpected ? safeReadOption(nestedExpected, 'schemaHash') : { ok: true, value: undefined };
+  const nestedEngine = nestedExpected ? safeReadOption(nestedExpected, 'engineHash') : { ok: true, value: undefined };
+  const nestedFont = nestedExpected ? safeReadOption(nestedExpected, 'fontProfileHash') : { ok: true, value: undefined };
+  if (!nestedSchema.ok || !nestedEngine.ok || !nestedFont.ok) {
+    pushOptionReadError(errors, 'OPTIONS_UNREADABLE', 'validateAir1Bytes: options.expected accessor threw while reading');
+  }
 
   const bytes = toBytes(bytesInput);
-  const result = { ok: false, errors, warnings, info: detail };
   if (!bytes) {
     errors.push({
       code: 'INVALID_INPUT',
@@ -1445,19 +1526,24 @@ export function validateAir1Bytes(bytesInput, expectedManifestEntryOrOptions = u
     return finishResult(result, throwOnError, 'validateAir1Bytes');
   }
 
-  const expectedVersion = options.expectedVersion !== undefined
-    ? options.expectedVersion
-    : (options.formatVersion !== undefined ? options.formatVersion : FORMAT_VERSION);
-  const explicitSchema = options.expectedSchemaHash !== undefined
-    ? options.expectedSchemaHash
-    : (options.expected && options.expected.schemaHash !== undefined ? options.expected.schemaHash : options.schemaHash);
+  const expectedVersion = !readFailed(optExpectedVersion) && optExpectedVersion.value !== undefined
+    ? optExpectedVersion.value
+    : (!readFailed(optFormatVersion) && optFormatVersion.value !== undefined ? optFormatVersion.value : FORMAT_VERSION);
+  const explicitSchema = !readFailed(optExpectedSchema) && optExpectedSchema.value !== undefined
+    ? optExpectedSchema.value
+    : (nestedSchema.ok && nestedSchema.value !== undefined ? nestedSchema.value : (!readFailed(optSchemaHash) ? optSchemaHash.value : undefined));
   const expectedSchemaHash = explicitSchema === undefined ? EXPECTED_SCHEMA_HASH : explicitSchema;
-  const expectedEngineHash = options.expectedEngineHash !== undefined
-    ? options.expectedEngineHash
-    : (options.expected && options.expected.engineHash !== undefined ? options.expected.engineHash : options.engineHash);
-  const expectedFontProfileHash = options.expectedFontProfileHash !== undefined
-    ? options.expectedFontProfileHash
-    : (options.expected && options.expected.fontProfileHash !== undefined ? options.expected.fontProfileHash : options.fontProfileHash);
+  const expectedEngineHash = !readFailed(optExpectedEngine) && optExpectedEngine.value !== undefined
+    ? optExpectedEngine.value
+    : (nestedEngine.ok && nestedEngine.value !== undefined ? nestedEngine.value : (!readFailed(optEngineHash) ? optEngineHash.value : undefined));
+  const expectedFontProfileHash = !readFailed(optExpectedFont) && optExpectedFont.value !== undefined
+    ? optExpectedFont.value
+    : (nestedFont.ok && nestedFont.value !== undefined ? nestedFont.value : (!readFailed(optFontHash) ? optFontHash.value : undefined));
+  const snapOptions = {
+    syntheticSlotOffsets: optSynthetic.ok && optSynthetic.value === true,
+    allowDuplicateTemplateKeys: optAllowDupKeys.ok && optAllowDupKeys.value === true,
+    allowDuplicateTemplateIds: optAllowDupIds.ok && optAllowDupIds.value === true,
+  };
 
   const ctx = { expectedVersion };
   const { header, sections } = parseSections(bytes, new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength), ctx, report);
@@ -1475,19 +1561,23 @@ export function validateAir1Bytes(bytesInput, expectedManifestEntryOrOptions = u
   }));
 
   if (header) {
+    // A zero schemaHash is never a legitimate package value, regardless of
+    // whether the caller pinned an expectation (null/false disables the
+    // comparison but must not bless a zero hash).
+    if (header.schemaHash === 0) {
+      errors.push({
+        code: 'SCHEMA_HASH_INVALID',
+        message: 'schemaHash must be non-zero',
+        detail: { actual: header.schemaHash },
+      });
+    }
     if (expectedSchemaHash !== null && expectedSchemaHash !== false) {
       const expectedNum = typeof expectedSchemaHash === 'string' ? Number(expectedSchemaHash) : expectedSchemaHash;
-      if (header.schemaHash !== expectedNum) {
+      if (header.schemaHash !== 0 && header.schemaHash !== expectedNum) {
         errors.push({
           code: 'SCHEMA_HASH_MISMATCH',
           message: `schemaHash mismatch (header ${hex32(header.schemaHash)} != expected ${hex32(expectedNum)})`,
           detail: { expected: expectedNum, actual: header.schemaHash },
-        });
-      } else if (header.schemaHash === 0) {
-        errors.push({
-          code: 'SCHEMA_HASH_MISMATCH',
-          message: 'schemaHash must be non-zero',
-          detail: { actual: header.schemaHash },
         });
       }
     }
@@ -1507,33 +1597,53 @@ export function validateAir1Bytes(bytesInput, expectedManifestEntryOrOptions = u
     }
   }
 
-  if (options.byteLength !== undefined) {
-    if (!Number.isInteger(options.byteLength) || options.byteLength < 0 || bytes.byteLength !== options.byteLength) {
+  // Snapshot the expectation fields exactly once: a hostile accessor must be
+  // reported, never silently change the compared value between reads.
+  const optByteLength = safeReadOption(options, 'byteLength');
+  if (!optByteLength.ok) {
+    pushOptionReadError(errors, 'OPTIONS_UNREADABLE', 'validateAir1Bytes: options.byteLength accessor threw while reading');
+  } else if (optByteLength.value !== undefined) {
+    const expectedByteLength = optByteLength.value;
+    if (!Number.isInteger(expectedByteLength) || expectedByteLength < 0 || bytes.byteLength !== expectedByteLength) {
       errors.push({
         code: 'BYTE_LENGTH_MISMATCH',
-        message: `byteLength ${bytes.byteLength} != expected manifest byteLength ${options.byteLength}`,
-        detail: { expected: options.byteLength, actual: bytes.byteLength },
+        message: `byteLength ${bytes.byteLength} != expected manifest byteLength ${String(expectedByteLength)}`,
+        detail: { expected: expectedByteLength, actual: bytes.byteLength },
       });
     }
   }
-  if (typeof options.sha256 === 'string' && options.sha256.length > 0) {
-    const actualSha = sha256Hex(bytes);
-    detail.sha256 = actualSha;
-    detail.expectedSha256 = options.sha256.toLowerCase();
-    detail.sha256Matches = actualSha === options.sha256.toLowerCase();
-    if (!detail.sha256Matches) {
+  const optSha256 = safeReadOption(options, 'sha256');
+  if (!optSha256.ok) {
+    pushOptionReadError(errors, 'OPTIONS_UNREADABLE', 'validateAir1Bytes: options.sha256 accessor threw while reading');
+  } else if (optSha256.value !== undefined) {
+    // A present-but-unusable expectation (empty string, non-string) must be
+    // rejected honestly instead of silently skipping the digest check.
+    if (typeof optSha256.value !== 'string' || optSha256.value.length === 0) {
       errors.push({
         code: 'SHA256_MISMATCH',
-        message: `SHA-256 mismatch: actual ${actualSha} != expected ${options.sha256.toLowerCase()}`,
-        detail: { expected: options.sha256.toLowerCase(), actual: actualSha },
+        message: 'validateAir1Bytes: options.sha256 must be a non-empty hex string when provided',
+        detail: { expected: optSha256.value, actual: null },
       });
+    } else {
+      const actualSha = sha256Hex(bytes);
+      const expectedSha = optSha256.value.toLowerCase();
+      detail.sha256 = actualSha;
+      detail.expectedSha256 = expectedSha;
+      detail.sha256Matches = actualSha === expectedSha;
+      if (!detail.sha256Matches) {
+        errors.push({
+          code: 'SHA256_MISMATCH',
+          message: `SHA-256 mismatch: actual ${actualSha} != expected ${expectedSha}`,
+          detail: { expected: expectedSha, actual: actualSha },
+        });
+      }
     }
   }
 
   const stringInfo = parseStringPool(byType.get(SEC_STRINGS), dv, bytes.byteLength, report);
   const patchInfo = checkStatePatches(byType, dv, report);
   const slotInfo = checkSlots(byType, dv, stringInfo, report);
-  const tplInfo = checkTemplatesAndNodes(byType, dv, stringInfo, slotInfo, patchInfo, bytes.byteLength, report, options);
+  const tplInfo = checkTemplatesAndNodes(byType, dv, stringInfo, slotInfo, patchInfo, bytes.byteLength, report, snapOptions);
 
   // Slots not owned by any template: validate ownerNodeLocalIndex against SEC_NODES when present.
   const totalNodes = byType.get(SEC_NODES)?.layoutOk ? byType.get(SEC_NODES).elementCount : null;
@@ -1571,7 +1681,7 @@ export function validateAir1Bytes(bytesInput, expectedManifestEntryOrOptions = u
     }
   }
 
-  const hasSyntheticFlag = tplInfo.syntheticByFlag || options.syntheticSlotOffsets === true;
+  const hasSyntheticFlag = tplInfo.syntheticByFlag || snapOptions.syntheticSlotOffsets;
   if (hasSyntheticFlag) {
     warnings.push(SYNTHETIC_SLOT_WARNING);
     warnings.push(SYNTHETIC_SLOT_WARNING_TAG);
@@ -1591,33 +1701,68 @@ export function validateAir1Bytes(bytesInput, expectedManifestEntryOrOptions = u
   return finishResult(result, throwOnError, 'validateAir1Bytes');
 }
 
-function normalizeFileEntries(filesInput) {
+function normalizeFileEntries(filesInput, errors) {
   const exact = new Map();
   const byBase = new Map();
   const ambiguousBase = new Set();
+  const reportUnreadable = (where) => {
+    if (errors && !errors.some((e) => e.code === 'FILES_UNREADABLE')) {
+      errors.push({ code: 'FILES_UNREADABLE', message: `validatePackageBundle: file collection could not be read (${where})` });
+    }
+  };
 
   const addEntry = (rawKey, rawValue) => {
-    const value = rawValue && typeof rawValue === 'object' && !ArrayBuffer.isView(rawValue) && !(rawValue instanceof ArrayBuffer)
-      && rawValue.bytes !== undefined ? rawValue.bytes
-      : (rawValue && rawValue.data !== undefined && !ArrayBuffer.isView(rawValue) && !(rawValue instanceof ArrayBuffer) ? rawValue.data : rawValue);
+    let value = rawValue;
+    try {
+      if (rawValue && typeof rawValue === 'object' && !ArrayBuffer.isView(rawValue) && !(rawValue instanceof ArrayBuffer)) {
+        const bytesField = safeReadOption(rawValue, 'bytes');
+        const dataField = safeReadOption(rawValue, 'data');
+        if (bytesField.ok && bytesField.value !== undefined) value = bytesField.value;
+        else if (dataField.ok && dataField.value !== undefined) value = dataField.value;
+      }
+    } catch {
+      reportUnreadable('entry value accessor');
+      return;
+    }
     const bytes = toBytes(value);
     if (!bytes || rawKey === undefined || rawKey === null) return;
-    const key = String(rawKey).replace(/\\/g, '/');
+    let key;
+    try {
+      key = String(rawKey).replace(/\\/g, '/');
+    } catch {
+      reportUnreadable('entry key conversion');
+      return;
+    }
     exact.set(key, bytes);
     const base = key.slice(key.lastIndexOf('/') + 1);
     if (byBase.has(base) && byBase.get(base) !== bytes) ambiguousBase.add(base);
     else byBase.set(base, bytes);
   };
 
-  if (filesInput instanceof Map) {
-    for (const [k, v] of filesInput.entries()) addEntry(k, v);
-  } else if (Array.isArray(filesInput)) {
-    for (const item of filesInput) {
-      if (Array.isArray(item) && item.length >= 2) addEntry(item[0], item[1]);
-      else if (item && typeof item === 'object') addEntry(item.file ?? item.path ?? item.fileName ?? item.name ?? item.gameId, item.bytes ?? item.data ?? item.buffer ?? item);
+  try {
+    if (filesInput instanceof Map) {
+      for (const [k, v] of filesInput.entries()) addEntry(k, v);
+    } else if (Array.isArray(filesInput)) {
+      for (const item of filesInput) {
+        if (Array.isArray(item) && item.length >= 2) addEntry(item[0], item[1]);
+        else if (item && typeof item === 'object') {
+          const pick = (keys) => {
+            for (const key of keys) {
+              const snap = safeReadOption(item, key);
+              if (snap.ok && snap.value !== undefined) return snap.value;
+            }
+            return undefined;
+          };
+          const keyValue = pick(['file', 'path', 'fileName', 'name', 'gameId']);
+          const bytesValue = pick(['bytes', 'data', 'buffer']);
+          addEntry(keyValue, bytesValue !== undefined ? bytesValue : item);
+        }
+      }
+    } else if (filesInput && typeof filesInput === 'object') {
+      for (const [k, v] of Object.entries(filesInput)) addEntry(k, v);
     }
-  } else if (filesInput && typeof filesInput === 'object') {
-    for (const [k, v] of Object.entries(filesInput)) addEntry(k, v);
+  } catch {
+    reportUnreadable('file collection iteration');
   }
 
   const resolve = (candidates) => {
@@ -1637,16 +1782,14 @@ function normalizeFileEntries(filesInput) {
   return { resolve, exactCount: exact.size };
 }
 
-function isSyntheticManifestEntry(entry) {
-  if (!entry || typeof entry !== 'object') return false;
-  return entry.syntheticSlotOffsets === true
-    || entry.slotOffsetsMode === SYNTHETIC_SLOT_OFFSETS_MODE
-    || entry.syntheticSlotOffsetsMode === SYNTHETIC_SLOT_OFFSETS_MODE;
+function isSyntheticManifestEntry(syntheticSlotOffsets, slotOffsetsMode, syntheticSlotOffsetsMode) {
+  return syntheticSlotOffsets === true
+    || slotOffsetsMode === SYNTHETIC_SLOT_OFFSETS_MODE
+    || syntheticSlotOffsetsMode === SYNTHETIC_SLOT_OFFSETS_MODE;
 }
 
 export function validatePackageBundle(filesMapOrArrayBufferMap, manifestJson, options = {}) {
-  const opts = options && typeof options === 'object' ? options : {};
-  const throwOnError = opts.throwOnError === true;
+  const optsRaw = options && typeof options === 'object' ? options : {};
   const errors = [];
   const warnings = [];
   const warningDetails = [];
@@ -1663,6 +1806,37 @@ export function validatePackageBundle(filesMapOrArrayBufferMap, manifestJson, op
     syntheticSlotOffsets: false,
   };
   const result = { ok: false, errors, warnings, info };
+
+  // Snapshot bundle options once (hostile accessors become structured errors).
+  const bThrow = safeReadOption(optsRaw, 'throwOnError');
+  const bStrict = safeReadOption(optsRaw, 'strictManifestVersion');
+  const bAllowKeys = safeReadOption(optsRaw, 'allowDuplicateTemplateKeys');
+  const bAllowIds = safeReadOption(optsRaw, 'allowDuplicateTemplateIds');
+  const bExpectedVersion = safeReadOption(optsRaw, 'expectedVersion');
+  const bExpectedSchema = safeReadOption(optsRaw, 'expectedSchemaHash');
+  const bExpectedEngine = safeReadOption(optsRaw, 'expectedEngineHash');
+  const bExpectedFont = safeReadOption(optsRaw, 'expectedFontProfileHash');
+  const bSyntheticFromManifest = safeReadOption(optsRaw, 'syntheticFromManifest');
+  const bundleOptSnaps = [
+    ['throwOnError', bThrow], ['strictManifestVersion', bStrict],
+    ['allowDuplicateTemplateKeys', bAllowKeys], ['allowDuplicateTemplateIds', bAllowIds],
+    ['expectedVersion', bExpectedVersion], ['expectedSchemaHash', bExpectedSchema],
+    ['expectedEngineHash', bExpectedEngine], ['expectedFontProfileHash', bExpectedFont],
+    ['syntheticFromManifest', bSyntheticFromManifest],
+  ];
+  const unreadableBundleOpts = bundleOptSnaps.filter(([, snap]) => !snap.ok).map(([key]) => key);
+  if (unreadableBundleOpts.length > 0) {
+    pushOptionReadError(errors, 'OPTIONS_UNREADABLE', `validatePackageBundle: option accessor(s) threw while reading: ${unreadableBundleOpts.join(', ')}`);
+  }
+  const throwOnError = bThrow.ok && bThrow.value === true;
+  const strictManifestVersion = bStrict.ok && bStrict.value === true;
+  const optAllowDupKeys = bAllowKeys.ok && bAllowKeys.value === true;
+  const optAllowDupIds = bAllowIds.ok && bAllowIds.value === true;
+  const optExpectedVersion = bExpectedVersion.ok ? bExpectedVersion.value : undefined;
+  const optExpectedSchemaHash = bExpectedSchema.ok ? bExpectedSchema.value : undefined;
+  const optExpectedEngineHash = bExpectedEngine.ok ? bExpectedEngine.value : undefined;
+  const optExpectedFontProfileHash = bExpectedFont.ok ? bExpectedFont.value : undefined;
+  const optSyntheticFromManifest = bSyntheticFromManifest.ok ? bSyntheticFromManifest.value : undefined;
 
   let manifest = manifestJson;
   if (typeof manifest === 'string') {
@@ -1681,44 +1855,73 @@ export function validatePackageBundle(filesMapOrArrayBufferMap, manifestJson, op
     return finishResult(result, throwOnError, 'validatePackageBundle');
   }
 
-  info.schemaVersion = manifest.schemaVersion ?? null;
-  if (manifest.schemaVersion === undefined || manifest.schemaVersion !== MANIFEST_SCHEMA_VERSION) {
-    if (opts.strictManifestVersion === true) {
-      errors.push({
-        code: 'MANIFEST_SCHEMA_VERSION_UNSUPPORTED',
-        message: `manifest schemaVersion '${String(manifest.schemaVersion)}' != expected '${MANIFEST_SCHEMA_VERSION}'`,
-        detail: { expected: MANIFEST_SCHEMA_VERSION, actual: manifest.schemaVersion },
-      });
-    } else {
-      warnings.push(`manifest schemaVersion '${String(manifest.schemaVersion)}' differs from '${MANIFEST_SCHEMA_VERSION}'`);
-    }
-  }
-  if (manifest.format !== undefined && manifest.format !== 'AIR1') {
-    warnings.push(`manifest format '${String(manifest.format)}' differs from 'AIR1'`);
+  // Snapshot manifest fields once behind safe reads; unreadable fields are
+  // reported instead of penetrating as uncaught exceptions.
+  const mSchemaVersion = safeReadOption(manifest, 'schemaVersion');
+  const mFormat = safeReadOption(manifest, 'format');
+  const mGames = safeReadOption(manifest, 'games');
+  const mAllowKeys = safeReadOption(manifest, 'allowDuplicateTemplateKeys');
+  const mAllowIds = safeReadOption(manifest, 'allowDuplicateTemplateIds');
+  const mHashes = safeReadOption(manifest, 'hashes');
+  const mFormatVersion = safeReadOption(manifest, 'formatVersion');
+  const mSynthetic = safeReadOption(manifest, 'syntheticSlotOffsets');
+  const mSlotOffsetsMode = safeReadOption(manifest, 'slotOffsetsMode');
+  const mSyntheticMode = safeReadOption(manifest, 'syntheticSlotOffsetsMode');
+  const unreadableManifestKeys = [
+    ['schemaVersion', mSchemaVersion], ['format', mFormat], ['games', mGames],
+    ['allowDuplicateTemplateKeys', mAllowKeys], ['allowDuplicateTemplateIds', mAllowIds],
+    ['hashes', mHashes], ['formatVersion', mFormatVersion],
+    ['syntheticSlotOffsets', mSynthetic], ['slotOffsetsMode', mSlotOffsetsMode],
+    ['syntheticSlotOffsetsMode', mSyntheticMode],
+  ].filter(([, snap]) => !snap.ok).map(([key]) => key);
+  if (unreadableManifestKeys.length > 0) {
+    pushOptionReadError(errors, 'MANIFEST_UNREADABLE', `validatePackageBundle: manifest accessor(s) threw while reading: ${unreadableManifestKeys.join(', ')}`);
+    return finishResult(result, throwOnError, 'validatePackageBundle');
   }
 
-  const games = manifest.games;
+  info.schemaVersion = mSchemaVersion.value ?? null;
+  if (mSchemaVersion.value === undefined || mSchemaVersion.value !== MANIFEST_SCHEMA_VERSION) {
+    if (strictManifestVersion) {
+      errors.push({
+        code: 'MANIFEST_SCHEMA_VERSION_UNSUPPORTED',
+        message: `manifest schemaVersion '${String(mSchemaVersion.value)}' != expected '${MANIFEST_SCHEMA_VERSION}'`,
+        detail: { expected: MANIFEST_SCHEMA_VERSION, actual: mSchemaVersion.value },
+      });
+    } else {
+      warnings.push(`manifest schemaVersion '${String(mSchemaVersion.value)}' differs from '${MANIFEST_SCHEMA_VERSION}'`);
+    }
+  }
+  if (mFormat.value !== undefined && mFormat.value !== 'AIR1') {
+    warnings.push(`manifest format '${String(mFormat.value)}' differs from 'AIR1'`);
+  }
+
+  const games = mGames.value;
   if (!Array.isArray(games) || games.length === 0) {
     errors.push({ code: 'MANIFEST_INVALID', message: 'manifest.games must be a non-empty array' });
     return finishResult(result, throwOnError, 'validatePackageBundle');
   }
 
-  const { resolve } = normalizeFileEntries(filesMapOrArrayBufferMap);
-  const allowDuplicateTemplateKeys = opts.allowDuplicateTemplateKeys === true
-    || manifest.allowDuplicateTemplateKeys === true;
-  const allowDuplicateTemplateIds = opts.allowDuplicateTemplateIds === true
-    || manifest.allowDuplicateTemplateIds === true;
-  const manifestHashes = manifest.hashes || {};
-  const expectedVersion = opts.expectedVersion !== undefined ? opts.expectedVersion : (manifest.formatVersion ?? FORMAT_VERSION);
-  const defaultSchemaHash = opts.expectedSchemaHash !== undefined
-    ? opts.expectedSchemaHash
-    : (manifestHashes.schemaHash !== undefined ? manifestHashes.schemaHash : EXPECTED_SCHEMA_HASH);
-  const defaultEngineHash = opts.expectedEngineHash !== undefined ? opts.expectedEngineHash : manifestHashes.engineHash;
-  const defaultFontProfileHash = opts.expectedFontProfileHash !== undefined ? opts.expectedFontProfileHash : manifestHashes.fontProfileHash;
+  const { resolve } = normalizeFileEntries(filesMapOrArrayBufferMap, errors);
+  const allowDuplicateTemplateKeys = optAllowDupKeys || mAllowKeys.value === true;
+  const allowDuplicateTemplateIds = optAllowDupIds || mAllowIds.value === true;
+  const manifestHashes = mHashes.value && typeof mHashes.value === 'object' ? mHashes.value : {};
+  const hSchema = safeReadOption(manifestHashes, 'schemaHash');
+  const hEngine = safeReadOption(manifestHashes, 'engineHash');
+  const hFont = safeReadOption(manifestHashes, 'fontProfileHash');
+  if (!hSchema.ok || !hEngine.ok || !hFont.ok) {
+    pushOptionReadError(errors, 'MANIFEST_UNREADABLE', 'validatePackageBundle: manifest.hashes accessor threw while reading');
+    return finishResult(result, throwOnError, 'validatePackageBundle');
+  }
+  const expectedVersion = optExpectedVersion !== undefined ? optExpectedVersion : (mFormatVersion.value ?? FORMAT_VERSION);
+  const defaultSchemaHash = optExpectedSchemaHash !== undefined
+    ? optExpectedSchemaHash
+    : (hSchema.value !== undefined ? hSchema.value : EXPECTED_SCHEMA_HASH);
+  const defaultEngineHash = optExpectedEngineHash !== undefined ? optExpectedEngineHash : hEngine.value;
+  const defaultFontProfileHash = optExpectedFontProfileHash !== undefined ? optExpectedFontProfileHash : hFont.value;
 
-  const globalSynthetic = manifest.syntheticSlotOffsets === true
-    || manifest.slotOffsetsMode === SYNTHETIC_SLOT_OFFSETS_MODE
-    || manifest.syntheticSlotOffsetsMode === SYNTHETIC_SLOT_OFFSETS_MODE;
+  const globalSynthetic = mSynthetic.value === true
+    || mSlotOffsetsMode.value === SYNTHETIC_SLOT_OFFSETS_MODE
+    || mSyntheticMode.value === SYNTHETIC_SLOT_OFFSETS_MODE;
 
   const keyOwners = new Map();
   const syntheticGames = [];
@@ -1731,8 +1934,32 @@ export function validatePackageBundle(filesMapOrArrayBufferMap, manifestJson, op
       errors.push({ code: 'MANIFEST_ENTRY_INVALID', message: `manifest.games[${gi}] must be an object` });
       continue;
     }
-    const gameId = typeof gm.gameId === 'string' ? gm.gameId : (typeof gm.id === 'string' ? gm.id : `index:${gi}`);
-    const file = gm.file ?? gm.fileName ?? `bin/${gameId}.air1`;
+    // Snapshot this entry's fields once behind safe reads.
+    const eGameId = safeReadOption(gm, 'gameId');
+    const eId = safeReadOption(gm, 'id');
+    const eFile = safeReadOption(gm, 'file');
+    const eFileName = safeReadOption(gm, 'fileName');
+    const eStandalone = safeReadOption(gm, 'standalone');
+    const eSha256 = safeReadOption(gm, 'sha256');
+    const eByteLength = safeReadOption(gm, 'byteLength');
+    const eTemplateCount = safeReadOption(gm, 'templateCount');
+    const eSchemaHash = safeReadOption(gm, 'schemaHash');
+    const eEngineHash = safeReadOption(gm, 'engineHash');
+    const eFontProfileHash = safeReadOption(gm, 'fontProfileHash');
+    const eSynthetic = safeReadOption(gm, 'syntheticSlotOffsets');
+    const eSlotOffsetsMode = safeReadOption(gm, 'slotOffsetsMode');
+    const eSyntheticMode = safeReadOption(gm, 'syntheticSlotOffsetsMode');
+    const entrySnaps = [
+      eGameId, eId, eFile, eFileName, eStandalone, eSha256, eByteLength,
+      eTemplateCount, eSchemaHash, eEngineHash, eFontProfileHash,
+      eSynthetic, eSlotOffsetsMode, eSyntheticMode,
+    ];
+    if (entrySnaps.some((snap) => !snap.ok)) {
+      errors.push({ code: 'MANIFEST_ENTRY_INVALID', message: `manifest.games[${gi}] field accessor threw while reading` });
+      continue;
+    }
+    const gameId = typeof eGameId.value === 'string' ? eGameId.value : (typeof eId.value === 'string' ? eId.value : `index:${gi}`);
+    const file = eFile.value ?? eFileName.value ?? `bin/${gameId}.air1`;
     if (seenGameIds.has(gameId)) {
       errors.push({
         code: 'MANIFEST_DUPLICATE_GAME',
@@ -1747,10 +1974,10 @@ export function validatePackageBundle(filesMapOrArrayBufferMap, manifestJson, op
       file,
       ok: false,
       sha256: null,
-      expectedSha256: typeof gm.sha256 === 'string' ? gm.sha256.toLowerCase() : null,
+      expectedSha256: typeof eSha256.value === 'string' ? eSha256.value.toLowerCase() : null,
       sha256Matches: null,
       byteLength: null,
-      expectedByteLength: gm.byteLength !== undefined ? gm.byteLength : null,
+      expectedByteLength: eByteLength.value !== undefined ? eByteLength.value : null,
       byteLengthMatches: null,
       templateCount: 0,
       templateKeys: [],
@@ -1759,7 +1986,7 @@ export function validatePackageBundle(filesMapOrArrayBufferMap, manifestJson, op
     info.packages.push(pkgInfo);
     info.fileCount += 1;
 
-    const bytes = resolve([gm.file, gm.fileName, `bin/${gameId}.air1`, `${gameId}.air1`, gameId, file]);
+    const bytes = resolve([eFile.value, eFileName.value, `bin/${gameId}.air1`, `${gameId}.air1`, gameId, file]);
     if (!bytes) {
       errors.push({
         code: 'FILE_MISSING',
@@ -1787,8 +2014,8 @@ export function validatePackageBundle(filesMapOrArrayBufferMap, manifestJson, op
 
     const actualSha = sha256Hex(bytes);
     pkgInfo.sha256 = actualSha;
-    if (typeof gm.sha256 === 'string' && gm.sha256.length > 0) {
-      const expectedSha = gm.sha256.toLowerCase();
+    if (typeof eSha256.value === 'string' && eSha256.value.length > 0) {
+      const expectedSha = eSha256.value.toLowerCase();
       pkgInfo.sha256Matches = actualSha === expectedSha;
       if (pkgInfo.sha256Matches) {
         info.sha256.verified += 1;
@@ -1810,9 +2037,9 @@ export function validatePackageBundle(filesMapOrArrayBufferMap, manifestJson, op
 
     const single = validateAir1Bytes(bytes, {
       expectedVersion,
-      expectedSchemaHash: gm.schemaHash !== undefined && gm.schemaHash !== null ? gm.schemaHash : defaultSchemaHash,
-      expectedEngineHash: gm.engineHash !== undefined && gm.engineHash !== null ? gm.engineHash : defaultEngineHash,
-      expectedFontProfileHash: gm.fontProfileHash !== undefined && gm.fontProfileHash !== null ? gm.fontProfileHash : defaultFontProfileHash,
+      expectedSchemaHash: eSchemaHash.value !== undefined && eSchemaHash.value !== null ? eSchemaHash.value : defaultSchemaHash,
+      expectedEngineHash: eEngineHash.value !== undefined && eEngineHash.value !== null ? eEngineHash.value : defaultEngineHash,
+      expectedFontProfileHash: eFontProfileHash.value !== undefined && eFontProfileHash.value !== null ? eFontProfileHash.value : defaultFontProfileHash,
       allowDuplicateTemplateKeys,
       allowDuplicateTemplateIds,
     });
@@ -1838,10 +2065,10 @@ export function validatePackageBundle(filesMapOrArrayBufferMap, manifestJson, op
       keyOwners.get(key).push({ gameId, file, templateIndex: pkgInfo.templateKeys.indexOf(key) });
     }
 
-    if (Number.isInteger(gm.templateCount) && single.info.templateCount !== gm.templateCount) {
-      warnings.push(`[${gameId}] manifest templateCount ${gm.templateCount} differs from parsed SEC_TEMPLATES count ${single.info.templateCount}`);
+    if (Number.isInteger(eTemplateCount.value) && single.info.templateCount !== eTemplateCount.value) {
+      warnings.push(`[${gameId}] manifest templateCount ${eTemplateCount.value} differs from parsed SEC_TEMPLATES count ${single.info.templateCount}`);
     }
-    if (single.info.syntheticSlotOffsets || isSyntheticManifestEntry(gm) || (globalSynthetic && opts.syntheticFromManifest !== false)) {
+    if (single.info.syntheticSlotOffsets || isSyntheticManifestEntry(eSynthetic.value, eSlotOffsetsMode.value, eSyntheticMode.value) || (globalSynthetic && optSyntheticFromManifest !== false)) {
       pkgInfo.syntheticSlotOffsets = true;
       info.syntheticSlotOffsets = true;
       syntheticGames.push(gameId);

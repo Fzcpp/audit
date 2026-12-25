@@ -871,3 +871,150 @@ test('adversarial: strictManifestVersion rejects missing schemaVersion; non-stri
   assert.equal(lax.ok, true, `missing schemaVersion without strict flag must warn, got errors=${JSON.stringify(lax.errors)}`);
   assert.ok(lax.warnings.some((w) => w.includes('schemaVersion')));
 });
+
+test('M203 adversarial: zero schemaHash is rejected even when the expectation is disabled (null/false/0)', () => {
+  const zeroSchema = makeAdvFixture();
+  new DataView(zeroSchema.buffer).setUint32(HEADER_OFFSETS.schemaHash, 0, true);
+  for (const opts of [undefined, {}, { expectedSchemaHash: null }, { expectedSchemaHash: false }, { expectedSchemaHash: 0 }]) {
+    const res = validateAir1Bytes(zeroSchema, opts);
+    assert.equal(res.ok, false, `zero schemaHash must be rejected for opts=${JSON.stringify(opts)}, got errors=${JSON.stringify(res.errors)}`);
+    assert.ok(hasErrorCode(res, 'SCHEMA_HASH_INVALID'), `expected SCHEMA_HASH_INVALID for opts=${JSON.stringify(opts)}, got ${JSON.stringify(res.errors.map((e) => e.code))}`);
+  }
+  // Disabling the comparison still accepts a well-formed non-zero hash.
+  const fix = makeAdvFixture();
+  assert.equal(validateAir1Bytes(fix, { expectedSchemaHash: null }).ok, true);
+  assert.equal(validateAir1Bytes(fix, { expectedSchemaHash: false }).ok, true);
+});
+
+test('M203 adversarial: unclaimed bytes hidden between sections are rejected; zero alignment padding stays legal', () => {
+  const base = makeAdvFixture();
+  const container = openContainer(base);
+  const secsSorted = container.sections.slice().sort((a, b) => a.byteOffset - b.byteOffset);
+  const insertAt = secsSorted[1].byteOffset;
+  const insertGap = (fillByte, gapLen) => {
+    const out = new Uint8Array(base.byteLength + gapLen);
+    out.set(base.subarray(0, insertAt), 0);
+    out.fill(fillByte, insertAt, insertAt + gapLen);
+    out.set(base.subarray(insertAt), insertAt + gapLen);
+    const dv = new DataView(out.buffer);
+    for (const s of secsSorted) {
+      if (s.byteOffset >= insertAt) dv.setUint32(FIXED_HEADER_SIZE + s.index * DIRECTORY_ENTRY_SIZE + 12, s.byteOffset + gapLen, true);
+    }
+    return out;
+  };
+
+  const dirtyRes = validateAir1Bytes(insertGap(0xee, 64));
+  assert.equal(dirtyRes.ok, false, `64 dirty gap bytes must be rejected, got errors=${JSON.stringify(dirtyRes.errors)}`);
+  assert.ok(hasErrorCode(dirtyRes, 'SECTION_GAP_UNCLAIMED'));
+
+  // 2 non-zero gap bytes in a 4-aligned slot also exceed the padding budget.
+  const tinyDirty = validateAir1Bytes(insertGap(0xee, 4));
+  assert.equal(tinyDirty.ok, false, `non-zero gap bytes must be rejected, got errors=${JSON.stringify(tinyDirty.errors)}`);
+  assert.ok(hasErrorCode(tinyDirty, 'SECTION_GAP_UNCLAIMED'));
+
+  // Positive controls: the real compiled packages contain 2-byte zero
+  // alignment gaps between sections and must keep passing.
+  const { map } = loadAllCompiled();
+  for (const name of REAL_FILES) {
+    const realBytes = map.get(`bin/${name}`);
+    assert.equal(validateAir1Bytes(realBytes).ok, true, `${name} (real builder zero padding) must stay legal, got errors=${JSON.stringify(validateAir1Bytes(realBytes).errors)}`);
+  }
+});
+
+test('M203 adversarial: present-but-unusable sha256 option is rejected instead of silently skipping the digest check', () => {
+  const fix = makeAdvFixture();
+  for (const bad of ['', 123, null, {}]) {
+    const res = validateAir1Bytes(fix, { sha256: bad });
+    assert.equal(res.ok, false, `sha256=${String(bad)} must be rejected, got errors=${JSON.stringify(res.errors)}`);
+    assert.ok(hasErrorCode(res, 'SHA256_MISMATCH'), `expected SHA256_MISMATCH for sha256=${String(bad)}, got ${JSON.stringify(res.errors.map((e) => e.code))}`);
+  }
+  // Correct digest (any case) still passes; absent option skips the check.
+  const good = sha256Node(fix);
+  assert.equal(validateAir1Bytes(fix, { sha256: good }).ok, true);
+  assert.equal(validateAir1Bytes(fix, { sha256: good.toUpperCase() }).ok, true);
+  assert.equal(validateAir1Bytes(fix).ok, true);
+});
+
+test('M203 adversarial: hostile option/manifest/files accessors are contained as structured errors, never thrown through', () => {
+  const fix = makeAdvFixture();
+
+  const hostileOpts = {};
+  Object.defineProperty(hostileOpts, 'expectedVersion', { get() { throw new Error('hostile getter'); } });
+  let res;
+  assert.doesNotThrow(() => { res = validateAir1Bytes(fix, hostileOpts); });
+  assert.equal(res.ok, false);
+  assert.ok(hasErrorCode(res, 'OPTIONS_UNREADABLE'), `expected OPTIONS_UNREADABLE, got ${JSON.stringify(res.errors.map((e) => e.code))}`);
+
+  // Flip-flop accessor: value must be snapshotted once (first read wins).
+  let reads = 0;
+  const flipOpts = {};
+  Object.defineProperty(flipOpts, 'byteLength', { get() { reads += 1; return reads % 2 === 1 ? 999999 : fix.byteLength; } });
+  let flipRes;
+  assert.doesNotThrow(() => { flipRes = validateAir1Bytes(fix, flipOpts); });
+  assert.equal(reads, 1, `byteLength must be read exactly once, got ${reads} reads`);
+  assert.equal(flipRes.ok, false, 'first-read (wrong) byteLength must be the compared value');
+  assert.ok(hasErrorCode(flipRes, 'BYTE_LENGTH_MISMATCH'));
+
+  const hostileManifest = { schemaVersion: 'compiled-ir-manifest-1' };
+  Object.defineProperty(hostileManifest, 'games', { get() { throw new Error('hostile games'); } });
+  let bundleRes;
+  assert.doesNotThrow(() => { bundleRes = validatePackageBundle(new Map(), hostileManifest); });
+  assert.equal(bundleRes.ok, false);
+  assert.ok(hasErrorCode(bundleRes, 'MANIFEST_UNREADABLE'), `expected MANIFEST_UNREADABLE, got ${JSON.stringify(bundleRes.errors.map((e) => e.code))}`);
+
+  class EvilMap extends Map { entries() { throw new Error('hostile entries'); } }
+  const oneManifest = {
+    schemaVersion: 'compiled-ir-manifest-1',
+    games: [{ gameId: 'g203', file: 'bin/g203.air1', sha256: sha256Node(fix), byteLength: fix.byteLength }],
+  };
+  let evilRes;
+  assert.doesNotThrow(() => { evilRes = validatePackageBundle(new EvilMap(), oneManifest); });
+  assert.equal(evilRes.ok, false);
+  assert.ok(hasErrorCode(evilRes, 'FILES_UNREADABLE'), `expected FILES_UNREADABLE, got ${JSON.stringify(evilRes.errors.map((e) => e.code))}`);
+});
+
+test('M203 adversarial: bundle with manifest hashes.schemaHash=null still rejects a zero-schema package', () => {
+  const zeroSchema = makeAdvFixture();
+  new DataView(zeroSchema.buffer).setUint32(HEADER_OFFSETS.schemaHash, 0, true);
+  const manifest = {
+    schemaVersion: 'compiled-ir-manifest-1',
+    hashes: { schemaHash: null },
+    games: [{ gameId: 'gz203', file: 'bin/gz203.air1', sha256: sha256Node(zeroSchema), byteLength: zeroSchema.byteLength }],
+  };
+  const res = validatePackageBundle(new Map([['bin/gz203.air1', zeroSchema]]), manifest);
+  assert.equal(res.ok, false, `bundle must reject zero-schema package even with null expected hash, got errors=${JSON.stringify(res.errors)}`);
+  assert.ok(hasErrorCode(res, 'SCHEMA_HASH_INVALID'));
+});
+
+test('M203 adversarial: hostile entry-level synthetic fields are snapshotted as structured errors; synthetic flags still honored', () => {
+  const fix = makeAdvFixture();
+  const baseEntry = () => ({
+    gameId: 'g203s',
+    file: 'bin/g203s.air1',
+    sha256: sha256Node(fix),
+    byteLength: fix.byteLength,
+  });
+  const files = new Map([['bin/g203s.air1', fix]]);
+  for (const field of ['syntheticSlotOffsets', 'slotOffsetsMode', 'syntheticSlotOffsetsMode']) {
+    const entry = baseEntry();
+    Object.defineProperty(entry, field, { get() { throw new Error(`hostile ${field}`); } });
+    let res;
+    assert.doesNotThrow(() => { res = validatePackageBundle(files, { schemaVersion: 'compiled-ir-manifest-1', games: [entry] }); },
+      `entry-level ${field} getter must not throw through`);
+    assert.equal(res.ok, false, `entry-level ${field} getter must reject the entry`);
+    assert.ok(hasErrorCode(res, 'MANIFEST_ENTRY_INVALID'), `expected MANIFEST_ENTRY_INVALID for ${field}, got ${JSON.stringify(res.errors.map((e) => e.code))}`);
+  }
+
+  for (const [field, value] of [
+    ['syntheticSlotOffsets', true],
+    ['slotOffsetsMode', 'synthetic-layout-v1'],
+    ['syntheticSlotOffsetsMode', 'synthetic-layout-v1'],
+  ]) {
+    const entry = baseEntry();
+    entry[field] = value;
+    const res = validatePackageBundle(files, { schemaVersion: 'compiled-ir-manifest-1', games: [entry] });
+    assert.equal(res.ok, true, `entry-level ${field} positive control errors: ${JSON.stringify(res.errors)}`);
+    assert.equal(res.info.syntheticSlotOffsets, true, `entry-level ${field}=${String(value)} must be honored`);
+    assert.ok(res.warnings.includes(SYNTHETIC_SLOT_WARNING), `expected synthetic warning for ${field}=${String(value)}`);
+  }
+});
