@@ -136,7 +136,7 @@ test('⑥ scope guard self-check: isGitPathDirty detects dirty protected files a
   assert.equal(typeof isGitPathDirty(repoRoot, relProbe, 'HEAD'), 'boolean');
 });
 
-test('⑥ own kernel wasm provenance (M267: codegen-units=1 + strip; M267-R2: register_styles count guard, 590,910 B) and 0 external imports', () => {
+test('⑥ own kernel wasm provenance (M267 + M285/r2: Fx hasher for internal maps, 584,723 B) and 0 external imports', () => {
   const bytes = readOwnWasm();
   // M267 pinned artifact: HashMap pre-sizing (audit_abi.rs register_styles /
   // build_full_session) + [profile.release] codegen-units=1, strip=true.
@@ -144,10 +144,37 @@ test('⑥ own kernel wasm provenance (M267: codegen-units=1 + strip; M267-R2: re
   // M267-R2: register_styles validates count <= (style_len - 4) / 8 before
   // reserve (forged counts returned PROTOCOL_ERROR instead of trapping /
   // forcing a ~1.3 GiB reserve); rebuild shrank the artifact by 151 B.
-  assert.equal(bytes.byteLength, 590910, `audit_layout_kernel.wasm size expected 590910, got ${bytes.byteLength}`);
-  assert.ok(bytes.byteLength <= 590910, `wasm size budget 590910 exceeded: ${bytes.byteLength}`);
+  // M285: all production HashMap/HashSet in the crate switched to a cheap
+  // Fx-style hasher (audit_abi.rs FxHasher) so the FULL first call no longer
+  // pays Liftoff for SipHash; profile stays opt-level=3+codegen-units=1+
+  // strip (opt-level=s/z, panic=abort, serde-derive removal measured
+  // byte-identical or cold/warm-worse and rejected). Artifact 590,910 ->
+  // 584,617 B; touched Liftoff codesize 662,480 -> 645,952 B (241-node FULL).
+  // M285-r2 (review P2 fixes, comment/visibility only): removed unused
+  // HashMap/HashSet import in layout/cache.rs, narrowed LayoutCache::new to
+  // pub(crate) (kills private_interfaces; all callers in-crate), and rewrote
+  // the FxHasher safety comment. Two fresh builds byte-identical. Codegen
+  // shift vs r1 (reviewer-measured on unstripped rebuilds; a controlled
+  // build with only the visibility change reproduces r2's code/func/export/
+  // elem sections exactly, so comments and the unused import have zero
+  // codegen effect): LayoutCache::new was already DCE'd in r1 and is not
+  // the body that disappeared; the removed body is
+  // LayoutCache::new_with_scratch (1,995 B standalone in r1), inlined into
+  // its sole remaining caller SessionTree::layout_and_write
+  // (12,890 -> 14,994 B, +2,104 B) - function count 526 -> 525, function
+  // order permuted, remaining bodies not all same-size (net body bytes
+  // +109: code section +107 incl. LEB, func section -1, total +106 =
+  // 584,723 B). The data section differs in 117 bytes but keeps its
+  // 30,751 B size: 104 bytes are 96 panic-location entries shifted +31 by
+  // the lines added to the audit_abi.rs doc comment, and 13 bytes are 13
+  // entries shifted -1 by removing the unused import line in
+  // layout/cache.rs (both 16-byte-stride location entries). Exports 23 /
+  // imports 0 unchanged. Behavior proven by cargo test + targeted node
+  // suite (see r2 commit message).
+  assert.equal(bytes.byteLength, 584723, `audit_layout_kernel.wasm size expected 584723, got ${bytes.byteLength}`);
+  assert.ok(bytes.byteLength <= 584723, `wasm size budget 584723 exceeded: ${bytes.byteLength}`);
   const sha = createHash('sha256').update(bytes).digest('hex');
-  assert.equal(sha, 'fe1390145d604824bc3fbb8f2dd2de852a1b2ce992d0bfc52c6df037a7768a6e', 'wasm sha256 matches M267-R2 artifact');
+  assert.equal(sha, 'cb12530099ae8b63e9c31f55a3b6228a6b0e35966df87aef7bf972f8efcef53f', 'wasm sha256 matches M285-r2 artifact');
   assert.ok(statSync(OWN_WASM_PATH).isFile());
 });
 

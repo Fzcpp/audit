@@ -1,6 +1,6 @@
 // Adapted from typora layout-kernel c8b2f04 (PolyForm Noncommercial 1.0.0)
 use super::*;
-use std::collections::HashMap;
+use crate::audit_abi::FxHashMap;
 
 
 /// 浮动盒的 margin box（绝对坐标，已经含四边 margin）：行盒需要避让的区域。
@@ -89,7 +89,7 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
         // 其后的第一个在流子盒，没有后继的归到末尾；脱流元素不打断匿名块。
         let entries = self.inline_of(index);
         let own_text = !self.nodes.text(index).trim().is_empty();
-        let mut runs_before: HashMap<usize, Vec<(usize, usize)>> = HashMap::new();
+        let mut runs_before: FxHashMap<usize, Vec<(usize, usize)>> = FxHashMap::default();
         let mut trailing_runs: Vec<(usize, usize)> = Vec::new();
         let mut pending_run: Option<(usize, usize)> = None;
         let mut pending_visible = false;

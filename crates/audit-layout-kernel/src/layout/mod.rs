@@ -64,7 +64,7 @@ pub const WASM_BODY11_FAST: bool = true;
 /// row flex 主轴宽 0 视为确定尺寸，子项照常收缩到 min-width/auto_min。
 pub const FLEX_END_OVERFLOW_COLLAPSE_FIX: bool = true;
 
-use std::collections::HashMap;
+use crate::audit_abi::FxHashMap;
 
 use crate::input::{Box0, FirstLineText, FontMetrics, InlineEntry, LineBox, Node, Request, Response, TextMetrics, Viewport};
 use crate::style;
@@ -265,7 +265,7 @@ pub(crate) trait LayoutSource<'a>: Copy {
 
 /// WasmBody7：行盒暂存容器。B7 用 slot 直存避免每节点 HashMap 哈希；回退档保持基线 HashMap。
 struct LinesOf {
-    map: HashMap<usize, Vec<LineBox>>,
+    map: FxHashMap<usize, Vec<LineBox>>,
     slots: Vec<Option<Vec<LineBox>>>,
     /// WasmBody11 C5：本帧由 None 写成 Some 的槽位（帧末只清这些槽）。
     touched: Vec<usize>,
@@ -276,7 +276,7 @@ impl LinesOf {
     #[inline]
     fn new(slot_count: usize) -> Self {
         Self {
-            map: HashMap::new(),
+            map: FxHashMap::default(),
             slots: if crate::layout::WASM_BODY7_FAST { vec![None; slot_count] } else { Vec::new() },
             touched: Vec::new(),
             count: 0,
@@ -516,9 +516,9 @@ struct Engine<'a, S: LayoutSource<'a>> {
     /// 祖先网格的已定尺寸轨道与命名线（栈）：subgrid 子容器从这里切片。
     grid_parents: Vec<GridInfo>,
     /// subgrid 子项的格子起源：节点下标 → (列线, 行线, 列跨, 行跨)，在父格定型时写入。
-    subgrid_origins: HashMap<usize, (usize, usize, usize, usize)>,
+    subgrid_origins: FxHashMap<usize, (usize, usize, usize, usize)>,
     /// 每帧缓存的子树 out-of-flow 判定（相对坐标缓存仅用于无 abs/fixed 的子树）。
-    out_of_flow_cache: HashMap<usize, bool>,
+    out_of_flow_cache: FxHashMap<usize, bool>,
     /// WasmBody2：按 slot 下标直存的 out-of-flow 判定（0=未算，1=无，2=有），避免热路径 HashMap 哈希。
     out_of_flow_cache_fast: Vec<u8>,
     /// WasmBody3：cache_store 遍历子树复用的显式栈，避免每次写入分配临时 Vec。
@@ -614,7 +614,7 @@ struct V1Source<'a> {
     parents: &'a [Option<usize>],
     roots: &'a [usize],
     live: &'a [usize],
-    paths: &'a HashMap<&'a str, usize>,
+    paths: &'a FxHashMap<&'a str, usize>,
     first_styles: &'a [Option<usize>],
 }
 
@@ -643,7 +643,7 @@ impl<'a> LayoutSource<'a> for V1Source<'a> {
 
 fn run_v1<'a>(viewport: &Viewport, nodes: &'a [Node], cache: Option<LayoutCache>) -> (Vec<Option<BoxRecord>>, Option<LayoutCache>) {
     let count = nodes.len();
-    let paths: HashMap<&'a str, usize> = nodes.iter().enumerate().map(|(index, node)| (node.path.as_str(), index)).collect();
+    let paths: FxHashMap<&'a str, usize> = nodes.iter().enumerate().map(|(index, node)| (node.path.as_str(), index)).collect();
     let parents: Vec<Option<usize>> = nodes.iter().map(|node| node.parent.as_deref().and_then(|path| paths.get(path).copied())).collect();
     let mut children: Vec<Vec<usize>> = vec![Vec::new(); count];
     let mut roots: Vec<usize> = Vec::new();
@@ -712,14 +712,14 @@ fn run_engine<'a, S: LayoutSource<'a>>(
             effective_fonts: std::mem::take(&mut scratch.effective_fonts),
             out: std::mem::take(&mut scratch.out),
             lines_of: LinesOf {
-                map: HashMap::new(),
+                map: FxHashMap::default(),
                 slots: std::mem::take(&mut scratch.lines_of_slots),
                 touched: std::mem::take(&mut scratch.lines_of_touched),
                 count: 0,
             },
             grid_parents: Vec::new(),
-            subgrid_origins: HashMap::new(),
-            out_of_flow_cache: HashMap::new(),
+            subgrid_origins: FxHashMap::default(),
+            out_of_flow_cache: FxHashMap::default(),
             out_of_flow_cache_fast: std::mem::take(&mut scratch.out_of_flow_cache_fast),
             cache_store_stack: std::mem::take(&mut scratch.cache_store_stack),
             template_preorder_scratch: std::mem::take(&mut scratch.template_preorder_scratch),
@@ -742,8 +742,8 @@ fn run_engine<'a, S: LayoutSource<'a>>(
             out: vec![None; slot_count],
             lines_of: LinesOf::new(slot_count),
             grid_parents: Vec::new(),
-            subgrid_origins: HashMap::new(),
-            out_of_flow_cache: HashMap::new(),
+            subgrid_origins: FxHashMap::default(),
+            out_of_flow_cache: FxHashMap::default(),
             out_of_flow_cache_fast: if crate::layout::WASM_BODY2_FAST { vec![0u8; slot_count] } else { Vec::new() },
             cache_store_stack: Vec::new(),
             template_preorder_scratch: Vec::new(),
@@ -967,7 +967,7 @@ mod tests {
     #[test]
     fn wasm_body11_lines_of_touched_tracks_none_to_some() {
         let mut lines = LinesOf {
-            map: HashMap::new(),
+            map: FxHashMap::default(),
             slots: vec![None, None, None],
             touched: Vec::new(),
             count: 0,

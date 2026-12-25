@@ -1,6 +1,6 @@
 // Adapted from typora layout-kernel c8b2f04 (PolyForm Noncommercial 1.0.0)
+use crate::audit_abi::{FxHashMap, FxHashSet};
 use super::*;
-use std::collections::{HashMap, HashSet};
 
 /// WasmBody10：LayoutCache 分配复用与 cache_store/lookup 瘦身（独立编译期回退开关）。
 /// 默认 true：复用跨帧 scratch/快照缓冲、扁平化行存储、cache_lookup 单次查表命中与命中早退。
@@ -176,7 +176,7 @@ pub struct CachedSubtree {
 pub(crate) enum TemplateMode {
     Off,
     Live,
-    Warm(HashMap<usize, u32>),
+    Warm(FxHashMap<usize, u32>),
 }
 
 #[derive(Clone)]
@@ -213,7 +213,7 @@ enum LiveProbePrep {
 pub(crate) struct CacheScratch {
     touched: Vec<usize>,
     fresh_slots: Vec<usize>,
-    canon_cache: HashMap<usize, CanonCacheEntry>,
+    canon_cache: FxHashMap<usize, CanonCacheEntry>,
     linebox_bufs: Vec<Vec<LineBox>>,
     /// WasmBody11 C5：Engine 每帧固定缓冲跨帧复用（随 LayoutCache 往返，独立于 W10 开关）。
     engine_scratch: EngineScratch,
@@ -244,12 +244,12 @@ impl CacheScratch {
 
 /// 每帧交给内核的失效集合 + 跨帧复用的子树缓存（键 = 稳定 slot 下标）。
 pub struct LayoutCache {
-    pub(super) dirty: HashSet<usize>,
-    touched: HashSet<usize>,
+    pub(super) dirty: FxHashSet<usize>,
+    touched: FxHashSet<usize>,
     touched_vec: Vec<usize>,
-    entries: HashMap<usize, Vec<CachedSubtree>>,
+    entries: FxHashMap<usize, Vec<CachedSubtree>>,
     /// 帧内模板规范结构备忘：同一帧内树/样式/文本不变，同槽位只规范一次。
-    canon_cache: HashMap<usize, CanonCacheEntry>,
+    canon_cache: FxHashMap<usize, CanonCacheEntry>,
     /// WasmBody4：本帧写入过的 fresh 变体槽位，into_parts 只转换这些槽位而不是扫全表。
     fresh_slots: Vec<usize>,
     /// WasmBody10：帧内可复用的输出行缓冲（仅 WASM_BODY10_FAST 下从 CacheScratch 移入）。
@@ -266,14 +266,14 @@ pub struct LayoutCache {
 }
 
 impl LayoutCache {
-    pub fn new(dirty: HashSet<usize>, entries: HashMap<usize, Vec<CachedSubtree>>) -> Self {
+    pub(crate) fn new(dirty: FxHashSet<usize>, entries: FxHashMap<usize, Vec<CachedSubtree>>) -> Self {
         Self::new_with_scratch(dirty, entries, CacheScratch::default())
     }
 
     /// WasmBody10：从会话级 CacheScratch 接管帧内簿记缓冲与输出行缓冲池。
     pub(crate) fn new_with_scratch(
-        dirty: HashSet<usize>,
-        mut entries: HashMap<usize, Vec<CachedSubtree>>,
+        dirty: FxHashSet<usize>,
+        mut entries: FxHashMap<usize, Vec<CachedSubtree>>,
         scratch: CacheScratch,
     ) -> Self {
         // 脏槽位的旧变体全部作废；本帧重新布局写入的新变体可直接参与普通命中。
@@ -306,9 +306,9 @@ impl LayoutCache {
         if !WASM_BODY10_FAST {
             return Self {
                 dirty,
-                touched: if crate::layout::WASM_BODY2_FAST && !crate::layout::WASM_BODY7_FAST { HashSet::with_capacity(touched_capacity) } else { HashSet::new() },
+                touched: if crate::layout::WASM_BODY2_FAST && !crate::layout::WASM_BODY7_FAST { FxHashSet::with_capacity_and_hasher(touched_capacity, Default::default()) } else { FxHashSet::default() },
                 touched_vec: if crate::layout::WASM_BODY7_FAST { Vec::with_capacity(touched_capacity.max(64)) } else { Vec::new() },
-                entries, canon_cache: HashMap::new(), fresh_slots: Vec::new(),
+                entries, canon_cache: FxHashMap::default(), fresh_slots: Vec::new(),
                 reuse_linebox_bufs: Vec::new(),
                 hits: 0, misses: 0,
                 reflow_nodes: 0, template_mode: TemplateMode::Off, template_disable: false,
@@ -326,7 +326,7 @@ impl LayoutCache {
         canon_cache.clear();
         Self {
             dirty,
-            touched: if crate::layout::WASM_BODY2_FAST && !crate::layout::WASM_BODY7_FAST { HashSet::with_capacity(touched_capacity) } else { HashSet::new() },
+            touched: if crate::layout::WASM_BODY2_FAST && !crate::layout::WASM_BODY7_FAST { FxHashSet::with_capacity_and_hasher(touched_capacity, Default::default()) } else { FxHashSet::default() },
             touched_vec: if crate::layout::WASM_BODY7_FAST { touched } else { Vec::new() },
             entries, canon_cache, fresh_slots,
             reuse_linebox_bufs: linebox_bufs,
@@ -368,7 +368,7 @@ impl LayoutCache {
 
     pub(crate) fn into_parts(
         self,
-    ) -> (HashMap<usize, Vec<CachedSubtree>>, u32, u32, u32, Vec<usize>, HashSet<usize>) {
+    ) -> (FxHashMap<usize, Vec<CachedSubtree>>, u32, u32, u32, Vec<usize>, FxHashSet<usize>) {
         let (entries, hits, misses, reflow_nodes, touched, dirty, _scratch) = self.into_parts_with_scratch();
         (entries, hits, misses, reflow_nodes, touched, dirty)
     }
@@ -376,7 +376,7 @@ impl LayoutCache {
     /// WasmBody10：交还 entries/dirty 的同时把跨帧可复用缓冲装回 CacheScratch。
     pub(crate) fn into_parts_with_scratch(
         mut self,
-    ) -> (HashMap<usize, Vec<CachedSubtree>>, u32, u32, u32, Vec<usize>, HashSet<usize>, CacheScratch) {
+    ) -> (FxHashMap<usize, Vec<CachedSubtree>>, u32, u32, u32, Vec<usize>, FxHashSet<usize>, CacheScratch) {
         if !WASM_BODY10_FAST {
             if crate::layout::WASM_BODY4_FAST {
                 let fresh_slots = std::mem::take(&mut self.fresh_slots);
@@ -1566,17 +1566,17 @@ mod tests {
 
     #[test]
     fn new_uses_frame_policy_after_dirty_retain() {
-        let mut entries = HashMap::new();
+        let mut entries = FxHashMap::default();
         entries.insert(2, vec![entry(20)]);
-        let dirty: HashSet<usize> = [1usize].into_iter().collect();
+        let dirty: FxHashSet<usize> = [1usize].into_iter().collect();
         let cache = LayoutCache::new(dirty, entries);
         assert_eq!(
             cache.measure_abs_skip(),
             measure_abs_skip_for_frame(MEASURE_ABS_SKIP_MODE, 1, true),
             "小 dirty + clean 槽旧变体"
         );
-        let dirty: HashSet<usize> = [2usize].into_iter().collect();
-        let mut entries = HashMap::new();
+        let dirty: FxHashSet<usize> = [2usize].into_iter().collect();
+        let mut entries = FxHashMap::default();
         entries.insert(2, vec![entry(20)]);
         let cache = LayoutCache::new(dirty, entries);
         assert_eq!(
@@ -1588,7 +1588,7 @@ mod tests {
 
     #[test]
     fn variant_cache_reuses_matching_keys_and_evicts_oldest() {
-        let mut cache = LayoutCache::new(HashSet::new(), HashMap::new());
+        let mut cache = LayoutCache::new(FxHashSet::default(), FxHashMap::default());
         cache.put_variant(7, entry(1));
         cache.put_variant(7, entry(2));
         assert!(cache.take_variant(7, &key(99)).is_none());
@@ -1613,7 +1613,7 @@ mod tests {
 
     #[test]
     fn variant_cache_put_back_preserves_mru_tail_and_cap() {
-        let mut cache = LayoutCache::new(HashSet::new(), HashMap::new());
+        let mut cache = LayoutCache::new(FxHashSet::default(), FxHashMap::default());
         cache.put_variant(3, entry(1));
         cache.put_variant(3, entry(2));
         let taken = cache.take_variant(3, &key(1)).expect("matching variant");
@@ -1637,10 +1637,10 @@ mod tests {
 
     #[test]
     fn new_drops_all_stale_variants_for_dirty_slots_only() {
-        let mut entries = HashMap::new();
+        let mut entries = FxHashMap::default();
         entries.insert(1, vec![entry(10), entry(11)]);
         entries.insert(2, vec![entry(20)]);
-        let dirty: HashSet<usize> = [1usize].into_iter().collect();
+        let dirty: FxHashSet<usize> = [1usize].into_iter().collect();
         let mut cache = LayoutCache::new(dirty, entries);
         assert!(cache.take_variant(1, &key(10)).is_none(), "dirty 槽旧变体 A 清除");
         assert!(cache.take_variant(1, &key(11)).is_none(), "dirty 槽旧变体 B 清除");
@@ -1741,10 +1741,10 @@ mod tests {
     fn wasm_body10_new_with_scratch_preserves_semantics_and_reuses_bookkeeping() {
         let mut scratch = CacheScratch::default();
         scratch.put_touched(Vec::with_capacity(128));
-        let mut entries = HashMap::new();
+        let mut entries = FxHashMap::default();
         entries.insert(1, vec![entry_with_buffers(10, 16, 8), entry_with_buffers(11, 32, 16)]);
         entries.insert(2, vec![entry_with_buffers(20, 8, 4)]);
-        let dirty: HashSet<usize> = [1usize].into_iter().collect();
+        let dirty: FxHashSet<usize> = [1usize].into_iter().collect();
         let mut cache = LayoutCache::new_with_scratch(dirty, entries, scratch);
         assert_eq!(cache.entry_count(), 1, "dirty 槽旧变体全部清除，clean 槽保留");
         assert!(cache.take_variant(1, &key(10)).is_none());
@@ -1790,7 +1790,7 @@ mod tests {
 
     #[test]
     fn wasm_body10_put_variant_evicts_oldest_with_flat_entries() {
-        let mut cache = LayoutCache::new(HashSet::new(), HashMap::new());
+        let mut cache = LayoutCache::new(FxHashSet::default(), FxHashMap::default());
         for id in 1..=(VARIANT_CAP as u32 + 3) {
             cache.put_variant(5, entry_with_buffers(id, 16, 8));
         }
@@ -1824,7 +1824,7 @@ mod tests {
         assert_eq!(scratch.linebox_bufs.len(), MAX_POOLED_LINEBOX_BUFS);
 
         if WASM_BODY10_FAST {
-            let mut cache = LayoutCache::new(HashSet::new(), HashMap::new());
+            let mut cache = LayoutCache::new(FxHashSet::default(), FxHashMap::default());
             let buf = cache.take_linebox_buf(3);
             assert!(buf.is_empty() && buf.capacity() >= 3);
         }

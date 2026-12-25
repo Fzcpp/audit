@@ -3,6 +3,101 @@ use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 
 use crate::input::{FirstLineText, FontMetrics, InlineEntry, TextMetrics, Viewport};
+
+/// M285: cheap Fx-style hasher (multiply-rotate) replacing SipHash for the
+/// kernel's internal maps. This drops the SipHash13 code that the FULL first
+/// call used to pay Liftoff for, shrinking touched codesize.
+///
+/// Safety invariant (verified against every consumer): no production
+/// iteration over these maps/sets can affect output order, because every
+/// iteration is one of:
+/// - membership-only: `seen_extra` (duplicate key rejection in
+///   `decode_style_typed`), `removed_set`, and `force_output` (write-only:
+///   inserted/removed/cleared, never read);
+/// - lookup-only: `id_to_slot`, `style_ids`, `texts`, `text_refs`,
+///   `text_ref_counts`, `subtree_cache` (`SESSIONS`), `digest_index`,
+///   `quick_index`, `children_map` (parent -> ordered child list),
+///   `LinesOf.map`, `subgrid_origins`, `out_of_flow_cache`, `runs_before`,
+///   and `V1Source.paths`;
+/// - per-list re-sort by an explicit order key: `build_full_session`
+///   sorts each `children_map` child list by its recorded node order;
+/// - independent per-entry mutation: `LayoutCache::into_parts*` only
+///   converts each entry in place (`entries.values_mut()`), and the
+///   `touched` Vec it returns is discarded/insertion-ordered by its
+///   caller (`WASM_BODY7_FAST` uses `touched_vec` insertion order);
+/// - membership-based name resolution: `parse_areas` results feed
+///   `add_area_names`, whose appends only matter through
+///   `find_named`/`find_named_span` membership tests
+///   (`any(|n| n == name)`), never through per-line name ordering.
+///
+/// Keys are host-generated (node/style ids, slot indices, style field
+/// names, template digests), not attacker-controlled, so a weak
+/// non-cryptographic hasher is sufficient. `Eq` resolves any collisions,
+/// so correctness never depends on hash quality.
+///
+/// Trailing-NUL tradeoff: `write` zero-pads the <8-byte remainder into a
+/// zeroed `[u8; 8]` word and mixes no length. Since `str` hashing is
+/// `write(bytes)` then `write_u8(0xff)`, `""` hashes like `"\0"` and
+/// `"a"` like `"a\0"` ... `"a\0\0\0\0\0\0\0"`. These extra collisions only
+/// cost a few `Eq` comparisons; string keys here are host-generated
+/// (area/style names), so this is acceptable. If future string keys ever
+/// matter, mix `rem.len()` / total length into the remainder word.
+#[derive(Default)]
+pub(crate) struct FxHasher {
+    hash: u64,
+}
+
+const FX_SEED: u64 = 0x51_7c_c1_b7_27_22_0a_95;
+
+impl FxHasher {
+    #[inline]
+    fn add(&mut self, word: u64) {
+        self.hash = (self.hash.rotate_left(5) ^ word).wrapping_mul(FX_SEED);
+    }
+}
+
+impl std::hash::Hasher for FxHasher {
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        let mut chunks = bytes.chunks_exact(8);
+        for c in &mut chunks {
+            self.add(u64::from_le_bytes(c.try_into().unwrap()));
+        }
+        let rem = chunks.remainder();
+        if !rem.is_empty() {
+            let mut buf = [0u8; 8];
+            buf[..rem.len()].copy_from_slice(rem);
+            self.add(u64::from_le_bytes(buf));
+        }
+    }
+
+    #[inline]
+    fn write_u8(&mut self, n: u8) { self.add(n as u64); }
+    #[inline]
+    fn write_u16(&mut self, n: u16) { self.add(n as u64); }
+    #[inline]
+    fn write_u32(&mut self, n: u32) { self.add(n as u64); }
+    #[inline]
+    fn write_u64(&mut self, n: u64) { self.add(n); }
+    #[inline]
+    fn write_usize(&mut self, n: usize) { self.add(n as u64); }
+    #[inline]
+    fn write_i32(&mut self, n: i32) { self.add(n as u64); }
+    #[inline]
+    fn write_i64(&mut self, n: i64) { self.add(n as u64); }
+    #[inline]
+    fn write_isize(&mut self, n: isize) { self.add(n as u64); }
+
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.hash
+    }
+}
+
+pub(crate) type FxBuildHasher = std::hash::BuildHasherDefault<FxHasher>;
+pub(crate) type FxHashMap<K, V> = HashMap<K, V, FxBuildHasher>;
+pub(crate) type FxHashSet<T> = HashSet<T, FxBuildHasher>;
+
 use crate::layout::{
     run_layout_source, style_field_index, style_field_key, CacheScratch, CachedSubtree, CompiledStyle,
     LayoutCache, LayoutSource, StyleRaw, TemplateMode, WASM_BODY10_FAST, WASM_BODY11_FAST,
@@ -129,21 +224,21 @@ struct NodeSlot {
 struct SessionTree {
     slots: Vec<Option<NodeSlot>>,
     free_slots: Vec<usize>,
-    id_to_slot: HashMap<u32, usize>,
+    id_to_slot: FxHashMap<u32, usize>,
     live_slots: Vec<usize>,
     live_order_dirty: bool,
     roots: Vec<usize>,
     fixed_slots: Vec<usize>,
     styles: Vec<CompiledStyle>,
-    style_ids: HashMap<u32, usize>,
-    texts: HashMap<u32, TextBundle>,
-    text_refs: HashMap<u32, u32>,
-    text_ref_counts: HashMap<u32, usize>,
+    style_ids: FxHashMap<u32, usize>,
+    texts: FxHashMap<u32, TextBundle>,
+    text_refs: FxHashMap<u32, u32>,
+    text_ref_counts: FxHashMap<u32, usize>,
     free_text_refs: Vec<u32>,
     next_text_ref: u32,
-    dirty: HashSet<usize>,
-    force_output: HashSet<usize>,
-    subtree_cache: HashMap<usize, Vec<CachedSubtree>>,
+    dirty: FxHashSet<usize>,
+    force_output: FxHashSet<usize>,
+    subtree_cache: FxHashMap<usize, Vec<CachedSubtree>>,
     cache_scratch: CacheScratch,
     last_viewport: Option<(u32, u32, u32)>,
     awaiting_full: bool,
@@ -154,21 +249,21 @@ impl SessionTree {
         Self {
             slots: Vec::new(),
             free_slots: Vec::new(),
-            id_to_slot: HashMap::new(),
+            id_to_slot: FxHashMap::default(),
             live_slots: Vec::new(),
             live_order_dirty: false,
             roots: Vec::new(),
             fixed_slots: Vec::new(),
             styles: Vec::new(),
-            style_ids: HashMap::new(),
-            texts: HashMap::new(),
-            text_refs: HashMap::new(),
-            text_ref_counts: HashMap::new(),
+            style_ids: FxHashMap::default(),
+            texts: FxHashMap::default(),
+            text_refs: FxHashMap::default(),
+            text_ref_counts: FxHashMap::default(),
             free_text_refs: Vec::new(),
             next_text_ref: 0,
-            dirty: HashSet::new(),
-            force_output: HashSet::new(),
-            subtree_cache: HashMap::new(),
+            dirty: FxHashSet::default(),
+            force_output: FxHashSet::default(),
+            subtree_cache: FxHashMap::default(),
             cache_scratch: CacheScratch::default(),
             last_viewport: None,
             awaiting_full: true,
@@ -726,7 +821,7 @@ fn decode_style_typed(r: &mut ByteReader) -> Result<CompiledStyle, ()> {
             entries.push((Cow::Owned(key.to_string()), value));
         }
         let extra_count = r.count()?;
-        let mut seen_extra: HashSet<String> = HashSet::with_capacity(extra_count);
+        let mut seen_extra: FxHashSet<String> = FxHashSet::with_capacity_and_hasher(extra_count, Default::default());
         for _ in 0..extra_count {
             let key = r.string_ref()?.to_owned();
             if style_field_index(&key).is_some() || !seen_extra.insert(key.clone()) {
@@ -757,7 +852,7 @@ fn decode_style_typed(r: &mut ByteReader) -> Result<CompiledStyle, ()> {
     }
     let extra_count = r.count()?;
     let mut extras: Vec<(Cow<'static, str>, StyleRaw)> = Vec::with_capacity(extra_count);
-    let mut seen_extra: HashSet<String> = HashSet::with_capacity(extra_count);
+    let mut seen_extra: FxHashSet<String> = FxHashSet::with_capacity_and_hasher(extra_count, Default::default());
     for _ in 0..extra_count {
         let key = r.string_ref()?.to_owned();
         if style_field_index(&key).is_some() || !seen_extra.insert(key.clone()) {
@@ -895,7 +990,7 @@ thread_local! {
     static STYLE_BUF: RefCell<Vec<u8>> = RefCell::new(Vec::new());
     static AUX_BUF: RefCell<Vec<u8>> = RefCell::new(Vec::new());
     static OUTPUT_BUF: RefCell<Vec<f32>> = RefCell::new(Vec::new());
-    static SESSIONS: RefCell<HashMap<u32, SessionTree>> = RefCell::new(HashMap::new());
+    static SESSIONS: RefCell<FxHashMap<u32, SessionTree>> = RefCell::new(FxHashMap::default());
     static STATUS: RefCell<u32> = const { RefCell::new(AUDIT_STATUS_OK) };
     static BOX_COUNT: RefCell<u32> = const { RefCell::new(0) };
     static INPUT_CAPACITY_CACHE: RefCell<u32> = const { RefCell::new(0) };
@@ -1120,7 +1215,7 @@ impl SessionTree {
                 }
             }
         }
-        let removed_set: HashSet<usize> = removed.iter().copied().collect();
+        let removed_set: FxHashSet<usize> = removed.iter().copied().collect();
         for &entry in &removed {
             if let Some(node) = self.slots[entry].take() {
                 self.id_to_slot.remove(&node.node_id);
@@ -1724,7 +1819,7 @@ fn build_full_session(
         session.id_to_slot.insert(node_id, slot);
     }
 
-    let mut children_map: HashMap<usize, Vec<(usize, u32)>> = HashMap::with_capacity(count);
+    let mut children_map: FxHashMap<usize, Vec<(usize, u32)>> = FxHashMap::with_capacity_and_hasher(count, Default::default());
     let mut roots_local: Vec<usize> = Vec::new();
     for i in 0..count {
         let base = i * AUDIT_NODE_STRIDE as usize;
