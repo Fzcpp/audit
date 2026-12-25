@@ -55,6 +55,7 @@ import {
 import {
   validateM1FormalEnvManifest,
   parseChromeMajor,
+  assertSameFormalEnv,
 } from './formal-env-manifest.mjs';
 import {
   computePaintBlob,
@@ -854,12 +855,48 @@ function cloneJson(value) {
 // captures. Arms recorded in `blockers` are omitted (adapter then fails closed with
 // missing-evidence — honest, never zero-filled). Environment objects are the same
 // measured manifest for every arm (same-browser-run identity).
-export function assembleVisualEvidence({ environment, perDpr }) {
+//
+// M335 seam: an optional `golden` descriptor lets a caller that consumed an
+// OFFICIAL golden corpus (docs/06 §2.1/§2.4, tools/m1/official-golden-capture.mjs)
+// declare it instead of the runner-authored DOM mirror:
+//   golden = { kind: 'official-golden', source: '<non-empty origin string>',
+//              environment: <formal env manifest recorded by the golden capture> }
+// The golden environment must be formal-clean AND share the exact formal
+// identity (os.platform + full Chrome version + GPU fingerprint) of
+// `environment` (assertSameFormalEnv); mismatches throw. Omitting `golden`
+// keeps the existing dom-mirror disclosure unchanged for current callers.
+export function assembleVisualEvidence({ environment, perDpr, golden = null }) {
   const manifestCheck = validateM1FormalEnvManifest(environment);
   if (!manifestCheck.ok) {
     throw new Error(`assembleVisualEvidence: environment is not formal-clean: ${manifestCheck.errors.map((e) => `${e.code}@${e.path}`).join(', ')}`);
   }
   const env = cloneJson(environment);
+  let goldenKind = GOLDEN_KIND_DOM_MIRROR;
+  let goldenSource = 'runner-authored DOM mirror of the frozen preset scene, rendered by the local Chrome DOM engine in this run (same-browser synthetic reference); NOT the official golden corpus of docs/06 §2.1/§2.4 — the formal gate still requires an official golden on the same game source';
+  let goldenEnv = env;
+  if (golden !== null && golden !== undefined) {
+    if (typeof golden !== 'object' || Array.isArray(golden)) {
+      throw new Error('assembleVisualEvidence: golden descriptor must be an object');
+    }
+    if (golden.kind !== 'official-golden') {
+      throw new Error(`assembleVisualEvidence: golden.kind must be 'official-golden' (got ${JSON.stringify(golden.kind)})`);
+    }
+    if (typeof golden.source !== 'string' || golden.source.length === 0) {
+      throw new Error('assembleVisualEvidence: official golden requires a non-empty golden.source');
+    }
+    const goldenEnvRaw = golden.environment === undefined ? environment : golden.environment;
+    const goldenCheck = validateM1FormalEnvManifest(goldenEnvRaw);
+    if (!goldenCheck.ok) {
+      throw new Error(`assembleVisualEvidence: golden environment is not formal-clean: ${goldenCheck.errors.map((e) => `${e.code}@${e.path}`).join(', ')}`);
+    }
+    const same = assertSameFormalEnv([{ name: 'manifest', env: environment }, { name: 'golden', env: goldenEnvRaw }]);
+    if (!same.ok) {
+      throw new Error(`assembleVisualEvidence: golden environment does not match manifest environment: ${same.errors.map((e) => `${e.code}@${e.path}: ${e.message}`).join('; ')}`);
+    }
+    goldenKind = 'official-golden';
+    goldenSource = golden.source;
+    goldenEnv = cloneJson(goldenEnvRaw);
+  }
   const pick = (arm) => {
     const out = {};
     for (const dpr of [1, 2]) {
@@ -877,9 +914,9 @@ export function assembleVisualEvidence({ environment, perDpr }) {
   if (Object.keys(vsPerDpr).length > 0) {
     input.vsChrome = {
       goldenProvenance: M1_GOLDEN_PROVENANCE,
-      goldenKind: 'dom-mirror',
-      goldenSource: 'runner-authored DOM mirror of the frozen preset scene, rendered by the local Chrome DOM engine in this run (same-browser synthetic reference); NOT the official golden corpus of docs/06 §2.1/§2.4 — the formal gate still requires an official golden on the same game source',
-      goldenEnvironment: env,
+      goldenKind,
+      goldenSource,
+      goldenEnvironment: goldenEnv,
       perDpr: vsPerDpr,
     };
   }
