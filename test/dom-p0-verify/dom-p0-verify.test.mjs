@@ -653,6 +653,9 @@ test('pure-mo classAttrState cache fidelity: read-only/no-op batches and direct 
       { op: 'microtaskCheckpoint' },
     ]),
   }, createBridgeBackend('pure-js-bridge-core'));
+  // remove('missing') is a guard no-op (changed === false, no `_classes`
+  // write), so pure-mo queues no record for it — the D-ATTR-01 same-value
+  // tradeoff; the harness must not synthesize one (M254 R2 revert).
   assert.deepEqual(classMoOldValues(t1), [null, ' b  a ']);
 
   function directClassOldValues(setup) {
@@ -722,6 +725,17 @@ test('cl-007 pure-js replay matches committed Chromium 140 trace on MO batches a
   assert.equal(cmp.matched, true, `cl-007 must match Chromium 140 oracle, diffs: ${JSON.stringify(cmp.diffs)}`);
 });
 
+test('attr-013 pure-js replay matches committed Chromium 140 trace: pure-mo observes host _id writes/removals (M254)', async () => {
+  const report = readCommittedReport();
+  const cr = report.caseResults.find((c) => c.caseId === 'attr-013');
+  assert.ok(cr, 'attr-013 must exist in committed oracle report');
+  const trace = await executePlanOnBackend({ id: cr.caseId, steps: cr.plan }, createBridgeBackend('pure-js-bridge-core'));
+  assert.equal(trace.errors.length, 0);
+  assert.deepEqual(trace.moBatches, cr.traces.chrome.moBatches, 'attr-013 MO batches must match Chrome');
+  const cmp = compareTraces(cr.traces.chrome, trace, { compareMo: cr.compareMo !== false, maxDiffs: 50 });
+  assert.equal(cmp.matched, true, `attr-013 must match Chromium 140 oracle, diffs: ${JSON.stringify(cmp.diffs)}`);
+});
+
 test('serializer class format matches Chrome oracle: canonicalize collapses HTML whitespace but never dedups tokens; empty class omitted in HTML/attributes but kept as MO oldValue', () => {
   assert.equal(canonicalizeOuterHtml('<div class=" b  a b "></div>'), '<div class="b a b"></div>');
   assert.equal(canonicalizeOuterHtml('<div title="x" class="first   second  first"></div>'), '<div class="first second first" title="x"></div>');
@@ -788,7 +802,7 @@ test('cl-004 and cl-014 are classified strictly as known bridge D-CL-01 conventi
   assert.deepEqual(findings[0].affectedCaseIds, ['cl-004', 'cl-014']);
 });
 
-test('full offline 146-case replay against committed Chrome oracle matches committed pure-js pass count, 0 pass->fail regressions, and no unclassified residuals', async () => {
+test('full offline 146-case replay against committed Chrome oracle: 135/146 honest (134 committed + attr-013 _id fix), 0 regressions, 11 documented residuals, no unclassified residuals', async () => {
   const report = readCommittedReport();
   assert.equal(report.caseResults.length, 146);
 
@@ -825,14 +839,24 @@ test('full offline 146-case replay against committed Chrome oracle matches commi
     }
   }
 
-  assert.equal(
-    passIds.size,
-    committedPassIds.length,
-    `offline replay pure-js PASS count (${passIds.size}) must equal committed report pass count (${committedPassIds.length}); replay fails: ${failIds.join(', ')}`,
-  );
+  // M254 honest count: the committed JSON is frozen evidence (134 pure-js
+  // PASS, not regenerated here). pure-mo now observes host `_id` writes
+  // (wrapId) — the genuine tools-model fix for attr-013 — lifting the
+  // replay honestly to 135/146 with zero regressions. The remaining 11
+  // failures are documented design tradeoffs, NOT fixed by synthesizing
+  // records the bridge never wrote (M254 R1 P1 revert):
+  //   7x D-ATTR-01 same-value short-circuit omits MO records
+  //     (attr-002, attr-015, attr-016, cl-005, cl-013, ds-014, geo-008)
+  //   2x D-CL-01  class-string model (cl-004, cl-014)
+  //   2x D-HTML-03 Text identity (html-010, html-015)
+  // Closing D-ATTR-01 would need a real bridge-level MO buffer affecting
+  // both arms, not a pure-js-only harness shim.
   for (const id of committedPassIds) {
     assert.ok(passIds.has(id), `committed PASS case ${id} regressed to FAIL in offline replay`);
   }
+  assert.equal(passIds.size, 135, `M254 honest replay count is 135/146 (134 committed + attr-013 _id fix); replay fails: ${failIds.join(', ')}`);
+  assert.deepEqual([...failIds].sort(), ['attr-002', 'attr-015', 'attr-016', 'cl-004', 'cl-005', 'cl-013', 'cl-014', 'ds-014', 'geo-008', 'html-010', 'html-015'], 'only the 11 documented design-tradeoff residuals may fail');
+  assert.equal(passIds.has('attr-013'), true, 'attr-013 must match after the pure-mo _id observation fix');
   assert.equal(passIds.has('cl-007'), true, 'cl-007 must match the Chromium 140 oracle after the pure-mo oldValue fix');
 
   const findings = buildRootCauseFindings(mismatchList, { caseResults: report.caseResults });

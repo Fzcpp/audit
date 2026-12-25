@@ -84,8 +84,10 @@ const CLASS_MODEL_ALLOWED_PATHS = new Set([
 // ===========================================================================
 // M212 triage verdict for the 12 pure-js residuals after M102/M106/M107/M112
 //  - 7 same-value MO cases: intentional perf contract (docs/05 §6.3.2, §8.3)
-//  - attr-013: pure-js `pure-mo` does not observe host `_id` (tools model gap;
-//    bridge DOM values match Chrome and _id-only storage is docs/05 §5.2.2)
+//  - attr-013: FIXED by M254 — pure-mo `wrapId` now observes host `_id`
+//    writes/removals (tools model gap closed; bridge DOM values matched
+//    Chrome all along and _id-only storage is docs/05 §5.2.2), so the case
+//    matches the Chromium 140 oracle outright and is no longer a residual
 //  - cl-004/cl-014: host `_classes` Set class model (docs/05 §5.2.2; D-CL-01)
 //  - html-010/html-015: Text identity retention (docs/05 §8.3; D-HTML-03)
 // The tests below pin the diff surface of each class so no residual silently
@@ -109,19 +111,18 @@ test('M212 triage: 7 same-value residuals differ from Chromium 140 only in MO ba
   }
 });
 
-test('M212 triage: attr-013 id residual differs only in pure-js MO batches (DOM steps match Chrome; _id-only host storage)', async () => {
+test('M254 triage update: attr-013 matches Chromium 140 outright — pure-mo wrapId observes host `_id` writes (tools gap fixed; _id-only host storage)', async () => {
   const report = readCommittedReport();
   const cr = report.caseResults.find((c) => c.caseId === ID_MO_RESIDUAL);
   assert.ok(cr);
   const { trace, cmp } = await replayCommitted(cr);
-  assert.equal(cmp.matched, false);
-  for (const d of cmp.diffs) {
-    assert.ok(MO_ONLY_PATH_RE.test(d.path), `attr-013 unexpected non-MO diff path: ${d.path}`);
-  }
+  assert.equal(cmp.matched, true, `attr-013 must match the Chromium 140 oracle after the wrapId fix, diffs: ${JSON.stringify(cmp.diffs)}`);
+  assert.deepEqual(cmp.diffs, []);
   assert.deepEqual(trace.events, cr.traces.chrome.events);
   assert.equal(trace.finalDom.outerHTML, cr.traces.chrome.finalDom.outerHTML);
-  assert.equal(trace.moBatches.some((b) => b.some((r) => r.attributeName === 'id')), false,
-    'pure-js MO has no id record because pure-mo does not observe host `_id` (tools/dom-p0-verify model limit)');
+  assert.deepEqual(trace.moBatches, cr.traces.chrome.moBatches, 'attr-013 MO batches must match Chrome (incl. id records via wrapId)');
+  assert.equal(trace.moBatches.some((b) => b.some((r) => r.attributeName === 'id')), true,
+    'pure-js MO observes host `_id` writes through the wrapId accessor (tools/dom-p0-verify)');
 
   // Bridge-side contract (docs/05 §5.2.2): id lives in `_id`, never in attrs.
   const node = makeNode('div');
