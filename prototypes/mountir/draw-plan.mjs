@@ -645,9 +645,25 @@ export class MountDrawPlan {
       }
       compiled.runtimeTemplate = runtime.registry.get(compiled.templateId);
     }
-    this.pool = new InstancePool(capacity);
+    // M311: start from a small live pool and grow slotF32/packedF32 on demand
+    // in _addPoolSlot. pool.capacity stays the logical cap (read by
+    // ensureInstanceBuffer), and the slot-index maps keep full-capacity size
+    // (they are small Int32Arrays), so every capacity guard and index write
+    // behaves exactly as with the old capacity-sized allocation. The defer
+    // (own-rust) cold mount never touches pool storage before the kernel
+    // repack replaces slotF32 with a live-count buffer (M250), so the old
+    // 16384-slot zero-fill (2 x 3.25 MiB) was pure cold cost there.
+    const poolInitial = Math.min(capacity, 512);
+    this.pool = new InstancePool(poolInitial);
+    if (poolInitial < capacity) {
+      this.pool.capacity = capacity;
+      this.pool.slotToPack = new Int32Array(capacity).fill(-1);
+      this.pool.packToSlot = new Int32Array(capacity).fill(-1);
+    }
     this._kernelSpareSlotF32 = null;
-    const dirtyCap = Math.max(8192, capacity * 32);
+    // M311: start dirty queues small and grow on demand (see _growDirtyQueues);
+    // the old capacity*32 (524288 entries at 16384) zero-fill was pure cold cost.
+    const dirtyCap = 8192;
     this.dirtyOffsets = new Int32Array(dirtyCap);
     this.dirtyLengths = new Int32Array(dirtyCap);
     this.dirtyCount = 0;
@@ -684,6 +700,13 @@ export class MountDrawPlan {
       const grown = new Float32Array(Math.max(neededFloats, this.pool.slotF32.length * 2));
       grown.set(this.pool.slotF32);
       this.pool.slotF32 = grown;
+      // M311: keep packedF32 covered too so pool.flush()/setOrder() consumers
+      // never see a short buffer on the lazily-grown pool.
+      if (neededFloats > this.pool.packedF32.length) {
+        const grownPacked = new Float32Array(Math.max(neededFloats, this.pool.packedF32.length * 2));
+        grownPacked.set(this.pool.packedF32);
+        this.pool.packedF32 = grownPacked;
+      }
     }
     const slot = this.pool.addSlot(initialF32);
     if (this.pool.slotCount > this.pool.capacity) throw new Error('pool capacity exceeded');
@@ -717,10 +740,27 @@ export class MountDrawPlan {
     this.touchedComponents.clear();
   }
 
+  // M311: dirty queues grow on demand once the (now small) initial allocation
+  // fills, instead of pre-allocating capacity*32 entries in the constructor.
+  // Explicit-capacity plans keep the same growth trigger, so overflow only
+  // happens if growth itself is impossible; _collectMergedUploadRanges still
+  // handles dirtyOverflow exactly as before.
+  _growDirtyQueues() {
+    const cap = this.dirtyOffsets.length;
+    const next = Math.max(cap * 2, cap + 1024);
+    const offsets = new Int32Array(next);
+    const lengths = new Int32Array(next);
+    offsets.set(this.dirtyOffsets);
+    lengths.set(this.dirtyLengths);
+    this.dirtyOffsets = offsets;
+    this.dirtyLengths = lengths;
+  }
+
   _markDirtyByteRange(absByteOffset, byteLength) {
     if (!Number.isInteger(absByteOffset) || absByteOffset < 0 || !Number.isInteger(byteLength) || byteLength <= 0) {
       throw new RangeError(`_markDirtyByteRange: invalid dirty byte interval [${absByteOffset}, +${byteLength})`);
     }
+    if (this.dirtyCount >= this.dirtyOffsets.length) this._growDirtyQueues();
     if (this.dirtyCount < this.dirtyOffsets.length) {
       this.dirtyOffsets[this.dirtyCount] = absByteOffset;
       this.dirtyLengths[this.dirtyCount] = byteLength;
@@ -848,7 +888,11 @@ export class MountDrawPlan {
           if (deferPoolPacking) {
             binding.quadPoolSlots = [];
             binding.glyphFloatOffsets = new Int32Array(0);
-            binding.scratchGlyphs = new Float32Array(node.maxChars || 1);
+            // M311: deferPoolPacking never calls _writeTextBinding before the kernel
+            // repack rebinds quadPoolSlots/geometry; allocating scratchGlyphs here
+            // per text slot was pure cold cost. _writeTextBinding lazily allocates
+            // it on first use, so behavior is identical for every later writer.
+            binding.scratchGlyphs = null;
             binding.blockSlot = -1;
             if (node.prototypeTextBlock) binding.geometry = computeTextSlotGeometry(node, this.glyphMetrics);
           } else {
@@ -1127,7 +1171,12 @@ export class MountDrawPlan {
     }
     const geo = binding.geometry;
     const maxChars = geo.maxChars;
-    const tempVals = binding.scratchGlyphs;
+    // M311: lazily allocate scratch on first write (defer-mounted bindings start null).
+    let tempVals = binding.scratchGlyphs;
+    if (!tempVals || tempVals.length < maxChars) {
+      tempVals = new Float32Array(maxChars);
+      binding.scratchGlyphs = tempVals;
+    }
     let cursor = 0;
     let found = 0;
     while (found < maxChars) {
@@ -1645,6 +1694,15 @@ export class MountDrawPlan {
     }
 
     this.pool.slotF32 = nextSlotF32;
+    // M311-R2: the kernel repack replaces slotF32 with a live-count buffer;
+    // grow packedF32 to cover it too so pool.setOrder()/flush() consumers
+    // never see a short packed buffer (the _addPoolSlot growth path already
+    // keeps both buffers covered — this was missing on the rebind path).
+    if (nextSlotF32.length > this.pool.packedF32.length) {
+      const grownPacked = new Float32Array(Math.max(nextSlotF32.length, this.pool.packedF32.length * 2));
+      grownPacked.set(this.pool.packedF32);
+      this.pool.packedF32 = grownPacked;
+    }
     try {
       for (const comp of this.components) {
         const rtTemplate = this.runtime.registry.get(comp.templateId);
@@ -1782,6 +1840,7 @@ export class MountDrawPlan {
         const byteStart = Math.floor(runStart / 4) * 16;
         const byteEnd = Math.ceil((i + 1) / 4) * 16;
         if (byteEnd > byteStart) {
+          if (this.dirtyCount >= this.dirtyOffsets.length) this._growDirtyQueues();
           if (this.dirtyCount < this.dirtyOffsets.length) {
             // Inline coalesce against the last queued entry, matching
             // mergeDirtyRanges (interval[0] <= lastEnd merges): runs arrive
