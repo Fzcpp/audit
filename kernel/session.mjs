@@ -233,6 +233,49 @@ function pickField(obj, keys, fallback) {
   return fallback;
 }
 
+// M305 cold-path: direct field reads for the fixed alias slots used on every
+// node. Semantics identical to pickField (first defined alias wins; prototype
+// chain reads included because pickField uses plain property access too).
+// The parent alias chain is inlined in _buildModelFromDescriptor (5 slots),
+// so there is deliberately no pickParentRef helper here.
+
+function pickOrderRef(raw) {
+  let v = raw.order;
+  if (v !== undefined) return v;
+  v = raw.orderIndex;
+  if (v !== undefined) return v;
+  v = raw.order_index;
+  return v === undefined ? undefined : v;
+}
+
+function pickFirstLineRef(raw) {
+  let v = raw.firstLine;
+  if (v !== undefined) return v;
+  v = raw.first_line;
+  return v === undefined ? undefined : v;
+}
+
+function pickColSpanRef(raw) {
+  let v = raw.colSpan;
+  if (v !== undefined) return v;
+  v = raw.col_span;
+  return v === undefined ? undefined : v;
+}
+
+function pickRowSpanRef(raw) {
+  let v = raw.rowSpan;
+  if (v !== undefined) return v;
+  v = raw.row_span;
+  return v === undefined ? undefined : v;
+}
+
+function pickTransformCbRef(raw) {
+  let v = raw.transformContainingBlock;
+  if (v !== undefined) return v;
+  v = raw.transform_containing_block;
+  return v === undefined ? undefined : v;
+}
+
 function assertFinite(value, label) {
   const n = Number(value);
   if (!Number.isFinite(n)) throw new TypeError(`${label}: expected finite number, got ${value}`);
@@ -392,14 +435,29 @@ function mapInlineEntries(bundle, resolveExternalKeyToKernelId) {
 }
 
 function normalizeBundleForNode(node, resolveExternalKeyToKernelId) {
-  const explicitBundle = pickField(node, ['textBundle', 'text_bundle', 'bundle'], undefined);
+  // M305 cold-path: most descriptor nodes carry none of the bundle inputs.
+  // Probe the same fields with direct reads first; only when any input is
+  // present fall through to the full normalization below (identical results).
+  // Explicit-bundle aliases keep their order textBundle > text_bundle > bundle.
+  let explicitBundle = node.textBundle;
+  if (explicitBundle === undefined) explicitBundle = node.text_bundle;
+  if (explicitBundle === undefined) explicitBundle = node.bundle;
   if (explicitBundle !== undefined && explicitBundle !== null) {
     return mapInlineEntries(normalizeTextBundle(explicitBundle), resolveExternalKeyToKernelId);
   }
-  const rawText = pickField(node, ['text'], undefined);
-  const rawInline = pickField(node, ['inline'], undefined);
-  const textMetrics = buildTextMetrics(pickField(node, ['textMetrics', 'text_metrics'], undefined));
-  const fontMetrics = buildFontMetrics(pickField(node, ['fontMetrics', 'font_metrics'], undefined));
+  const rawText = node.text;
+  const rawInline = node.inline;
+  let textMetricsInput = node.textMetrics;
+  if (textMetricsInput === undefined) textMetricsInput = node.text_metrics;
+  let fontMetricsInput = node.fontMetrics;
+  if (fontMetricsInput === undefined) fontMetricsInput = node.font_metrics;
+  if (rawInline == null
+    && !(rawText !== undefined && rawText !== null && String(rawText).length > 0)
+    && !fontMetricsInput && !textMetricsInput) {
+    return null;
+  }
+  const textMetrics = buildTextMetrics(textMetricsInput);
+  const fontMetrics = buildFontMetrics(fontMetricsInput);
 
   if (rawInline !== undefined && rawInline !== null) {
     const normalizedInline = rawInline.map((entry) => {
@@ -992,9 +1050,15 @@ export class AuditKernelSession {
       this._styleScratch[3] = 0;
       return 4;
     }
+    // M305 cold-path: single pass. Record bytes are cached after first encode,
+    // so resolving them twice (size pass + copy pass) was pure overhead on the
+    // cold mount. Collect once, size once, copy once; byte layout unchanged.
+    const records = new Array(count);
     let total = 4;
     for (let i = 0; i < count; i += 1) {
-      total += 8 + this._styleRecordBytes(styleIdsToUpload[i]).byteLength;
+      const bytes = this._styleRecordBytes(styleIdsToUpload[i]);
+      records[i] = bytes;
+      total += 8 + bytes.byteLength;
     }
     if (total > this._styleScratch.length) {
       let cap = this._styleScratch.length;
@@ -1006,7 +1070,7 @@ export class AuditKernelSession {
     let pos = 4;
     for (let i = 0; i < count; i += 1) {
       const id = styleIdsToUpload[i];
-      const bytes = this._styleRecordBytes(id);
+      const bytes = records[i];
       writeU32AtFast(buf, pos, id >>> 0);
       writeU32AtFast(buf, pos + 4, bytes.byteLength);
       pos += 8;
@@ -1184,7 +1248,15 @@ export class AuditKernelSession {
       const raw = inputNodes[idx];
       const extKey = keys[idx];
       const kernelNodeId = model.nodeIdByKey.get(extKey);
-      const parentRef = pickField(raw, ['parentKey', 'parent_key', 'parentId', 'parent_id', 'parent'], undefined);
+      // M305 cold-path: direct alias reads (no per-node keys-array allocation),
+      // keeping the full alias order parentKey > parent_key > parentId >
+      // parent_id > parent, identical to the old pickField call. First
+      // defined alias wins, so an explicit null parentKey shadows parent_key.
+      let parentRef = raw.parentKey;
+      if (parentRef === undefined) parentRef = raw.parent_key;
+      if (parentRef === undefined) parentRef = raw.parentId;
+      if (parentRef === undefined) parentRef = raw.parent_id;
+      if (parentRef === undefined) parentRef = raw.parent;
       const parentKey = resolveRefKey(parentRef);
 
       const styleRaw = raw.style !== undefined ? raw.style : (raw.computedStyle !== undefined ? raw.computedStyle : raw.styleId);
@@ -1204,13 +1276,13 @@ export class AuditKernelSession {
       }
 
       let firstLine = null;
-      const firstLineRaw = pickField(raw, ['firstLine', 'first_line'], undefined);
+      const firstLineRaw = pickFirstLineRef(raw);
       if (firstLineRaw != null) {
         firstLine = normalizeFirstLineInput(firstLineRaw, undefined, (s, fb) => this._resolveStyleId(s, fb));
       }
 
       const intrinsicRaw = raw.intrinsic;
-      const orderRaw = pickField(raw, ['order', 'orderIndex', 'order_index'], undefined);
+      const orderRaw = pickOrderRef(raw);
       const node = {
         key: extKey,
         kernelNodeId,
@@ -1222,12 +1294,12 @@ export class AuditKernelSession {
         textRef,
         bundle,
         bundleKey,
-        tag: String(pickField(raw, ['tag'], '') || ''),
-        colSpan: (pickField(raw, ['colSpan', 'col_span'], 1) || 1) >>> 0,
-        rowSpan: (pickField(raw, ['rowSpan', 'row_span'], 1) || 1) >>> 0,
+        tag: String(raw.tag || ''),
+        colSpan: (pickColSpanRef(raw) || 1) >>> 0,
+        rowSpan: (pickRowSpanRef(raw) || 1) >>> 0,
         intrinsic: intrinsicRaw != null ? [assertFinite(intrinsicRaw[0], 'intrinsic[0]'), assertFinite(intrinsicRaw[1], 'intrinsic[1]')] : null,
         firstLine,
-        transformContainingBlock: Boolean(pickField(raw, ['transformContainingBlock', 'transform_containing_block'], false)),
+        transformContainingBlock: Boolean(pickTransformCbRef(raw)),
       };
       model.nodes.set(extKey, node);
     }
@@ -1288,20 +1360,24 @@ export class AuditKernelSession {
 
   _buildFullRecords(model) {
     this._resetAux();
+    const ordered = model.orderedNodes;
+    const count = ordered.length;
     const localIndexByKey = new Map();
-    for (let i = 0; i < model.orderedNodes.length; i += 1) {
-      localIndexByKey.set(model.orderedNodes[i].key, i);
+    for (let i = 0; i < count; i += 1) {
+      localIndexByKey.set(ordered[i].key, i);
     }
-    const records = [];
-    for (let i = 0; i < model.orderedNodes.length; i += 1) {
-      const node = model.orderedNodes[i];
+    const records = new Array(count);
+    for (let i = 0; i < count; i += 1) {
+      const node = ordered[i];
       const tagBytes = this._encodeTagBytes(node.tag);
       const tagOff = this._auxPushBytes(tagBytes);
       const textBundleOff = this._auxPushBytes(this._encodedTextBundleBytes(node.textRef, node.bundle));
       let flags = AUDIT_NODE_FLAGS.HAS_TEXT;
       let firstFontOff = 0;
+      let firstStyleId = 0;
       if (node.firstLine) {
         flags |= AUDIT_NODE_FLAGS.FIRST_LINE;
+        firstStyleId = node.firstLine.styleId;
         if (node.firstLine.fontMetrics) {
           flags |= AUDIT_NODE_FLAGS.HAS_FIRST_FONT_METRICS;
           firstFontOff = this._auxPushFontMetrics(node.firstLine.fontMetrics);
@@ -1313,14 +1389,14 @@ export class AuditKernelSession {
       if (parentLocal === undefined && node.parentKey !== null) {
         throw new AuditKernelSessionError(`parent ${String(node.parentKey)} missing from Full snapshot`, { code: 'UNKNOWN_PARENT' });
       }
-      records.push({
+      records[i] = {
         kernelNodeId: node.kernelNodeId,
         parentLocal,
         parentKernelNodeId: node.parentKernelNodeId || 0,
         styleId: node.styleId,
         flags,
         order: node.order >>> 0,
-        firstStyleId: node.firstLine ? node.firstLine.styleId : 0,
+        firstStyleId,
         intrinsicW: node.intrinsic ? node.intrinsic[0] : 0,
         intrinsicH: node.intrinsic ? node.intrinsic[1] : 0,
         colSpan: node.colSpan || 1,
@@ -1329,7 +1405,7 @@ export class AuditKernelSession {
         firstFontOff,
         tagOff,
         tagLen: tagBytes.length,
-      });
+      };
     }
     return records;
   }
@@ -1339,15 +1415,20 @@ export class AuditKernelSession {
     const viewport = model.viewport;
     api.audit_session_new(record.sessionId, viewport.width, viewport.height, viewport.dpr || 1);
     const records = this._buildFullRecords(model);
-    const byteLength = records.length * AUDIT_NODE_STRIDE;
+    const count = records.length;
+    const byteLength = count * AUDIT_NODE_STRIDE;
     this._ensureInputScratch(byteLength);
-    for (let i = 0; i < records.length; i += 1) {
-      this._writeNodeRecord(i * AUDIT_NODE_STRIDE, records[i]);
+    // M305 cold-path: _buildFullRecords already materialized the ordered
+    // records (aux/tag/text offsets resolved, one loop over orderedNodes);
+    // this loop only serializes them into the input scratch in record order.
+    for (let i = 0; i < count; i += 1) {
+      const rec = records[i];
+      this._writeNodeRecord(i * AUDIT_NODE_STRIDE, rec);
     }
     const allStyleIds = Array.from(this._stylesById.keys());
     const styleByteLength = this._writeStyleBuffer(allStyleIds);
     this._writeBuffersToWasm(byteLength, styleByteLength);
-    const status = api.audit_step(record.sessionId, AUDIT_STEP_FULL, records.length, viewport.width, viewport.height) | 0;
+    const status = api.audit_step(record.sessionId, AUDIT_STEP_FULL, count, viewport.width, viewport.height) | 0;
     this._stats.fullCount += 1;
     if (status === AUDIT_STATUS_OK) {
       record.knownStyleIds = new Set(allStyleIds);
