@@ -367,7 +367,8 @@ export class FallbackPolicy {
     state.cooldownMs = isReopen
       ? Math.min(state.cooldownMs * 2, this.maxBackoffMs)
       : this.baseCooldownMs;
-    state.nextProbeAt = now + state.cooldownMs;
+    const probeAt = now + state.cooldownMs;
+    state.nextProbeAt = Number.isFinite(probeAt) ? probeAt : Number.MAX_VALUE;
     state.consecutiveSuccesses = 0;
     state.halfOpenEnteredAt = null;
     state.tripReason = reason || 'circuit-open';
