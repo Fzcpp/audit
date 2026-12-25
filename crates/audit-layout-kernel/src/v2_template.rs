@@ -8,7 +8,7 @@
 //!  - 词典/适配在 layout/cache.rs：本模块只做规范字节、约束键、LRU 与快照结构。
 
 use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
+use crate::audit_abi::FxHashMap;
 use std::rc::Rc;
 
 use crate::input::{FontMetrics, InlineEntry, TextMetrics};
@@ -128,9 +128,9 @@ impl TemplateKey {
 
 pub(crate) struct TemplateCache {
     entries: Vec<Rc<TemplateEntry>>,
-    digest_index: HashMap<u64, Vec<usize>>,
+    digest_index: FxHashMap<u64, Vec<usize>>,
     /// W2：结构快指纹 → 条目数（0 时移除键）；淘汰/重写时重建，用于 live probe 快拒。
-    quick_index: HashMap<u64, u32>,
+    quick_index: FxHashMap<u64, u32>,
     bytes: usize,
     clock: u64,
     hits: u64,
@@ -140,7 +140,7 @@ pub(crate) struct TemplateCache {
 impl TemplateCache {
     fn new() -> Self {
         Self {
-            entries: Vec::new(), digest_index: HashMap::new(), quick_index: HashMap::new(),
+            entries: Vec::new(), digest_index: FxHashMap::default(), quick_index: FxHashMap::default(),
             bytes: 0, clock: 0, hits: 0, misses: 0,
         }
     }
@@ -884,7 +884,7 @@ pub(crate) fn build_constraint_key(
 pub fn fnv1a64_of(parts: &[&[u8]]) -> u64 { digest_parts(parts) }
 
 #[allow(dead_code)]
-pub(crate) fn entry_map_for_tests() -> HashMap<u64, u32> {
+pub(crate) fn entry_map_for_tests() -> FxHashMap<u64, u32> {
     TEMPLATE_CACHE.with(|cache| cache.borrow().entries.iter().map(|entry| (entry.digest, entry.template_id)).collect())
 }
 

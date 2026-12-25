@@ -406,8 +406,8 @@ pub(super) fn parse_named_tracks(text: &str, available: f32, font: f32, gap: f32
 
 /// 解析 `grid-template-areas`：返回 名称 → (行起点, 列起点, 行跨, 列跨)，0 基。
 /// 形如 `"head head side" "body body side"`；`.` 是空位。
-pub(super) fn parse_areas(text: &str) -> HashMap<String, (usize, usize, usize, usize)> {
-    let mut out: HashMap<String, (usize, usize, usize, usize)> = HashMap::new();
+pub(super) fn parse_areas(text: &str) -> crate::audit_abi::FxHashMap<String, (usize, usize, usize, usize)> {
+    let mut out: crate::audit_abi::FxHashMap<String, (usize, usize, usize, usize)> = crate::audit_abi::FxHashMap::default();
     let mut row = 0usize;
     let mut quote: Option<char> = None;
     let mut buffer = String::new();
@@ -590,7 +590,7 @@ pub(super) fn subgrid_extra_names(raw: &str) -> Vec<String> {
 }
 
 /// 区域名生成隐式命名线：`<name>-start` / `<name>` 落在起点线，`<name>-end` 落在终点线。
-pub(super) fn add_area_names(lines: &mut Vec<Vec<String>>, areas: &HashMap<String, (usize, usize, usize, usize)>, is_row: bool) {
+pub(super) fn add_area_names(lines: &mut Vec<Vec<String>>, areas: &crate::audit_abi::FxHashMap<String, (usize, usize, usize, usize)>, is_row: bool) {
     for (name, (row, col, row_span, col_span)) in areas {
         let (start, span) = if is_row { (*row, *row_span) } else { (*col, *col_span) };
         while lines.len() <= start + span {
