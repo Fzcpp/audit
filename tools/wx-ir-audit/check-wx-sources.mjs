@@ -9,7 +9,10 @@ export const EXIT_CLEAN = 0;
 export const EXIT_VIOLATIONS = 1;
 export const EXIT_USAGE_ERROR = 2;
 
-const DEFAULT_EXTENSIONS = Object.freeze(['.js', '.mjs']);
+export const REPORT_SCHEMA_VERSION = 'wx-ir-audit-report/1';
+export const EVIDENCE_BOUNDARY = 'Static source scan only: PASS means no error-severity configured source patterns matched the scanned files (warn-severity matches and --warn-only downgrades do not block PASS). It is not a wx package build gate, not L1 browser-mock evidence, not L2 H5 plugin preview evidence, not L3 WeChat devtools simulator evidence, and not L4 real-device acceptance (docs/07-WEIXIN-PLATFORM-CONSTRAINTS.md §8.2).';
+
+const DEFAULT_EXTENSIONS = Object.freeze(['.js', '.mjs', '.cjs']);
 
 const PARSE_BASE_OPTIONS = Object.freeze({
   ecmaVersion: 'latest',
@@ -276,7 +279,8 @@ const GLOBAL_HOLDER_NAMES = new Set(['globalThis', 'window', 'self', 'global']);
 const TD_NAME = 'Text' + 'Decoder';
 const TE_NAME = 'Text' + 'Encoder';
 
-function isPropertyKeyOrLabelIdentifier(node, parent) {
+function isPropertyKeyOrLabelIdentifier(node, parent, inParamBinding = false) {
+  if (inParamBinding) return true;
   if (!parent) return false;
   if (parent.type === 'MemberExpression' && parent.property === node && !parent.computed) {
     if (parent.object && parent.object.type === 'Identifier' && GLOBAL_HOLDER_NAMES.has(parent.object.name)) return false;
@@ -288,7 +292,7 @@ function isPropertyKeyOrLabelIdentifier(node, parent) {
   if (parent.type === 'BreakStatement' && parent.label === node) return true;
   if (parent.type === 'ContinueStatement' && parent.label === node) return true;
   if (parent.type === 'ExportSpecifier' && (parent.exported === node || parent.local === node)) return true;
-  if (parent.type === 'ExportSpecifier' && (parent.exported === node || parent.local === node)) return true;
+  if (parent.type === 'CatchClause' && parent.param === node) return true;
   if ((parent.type === 'VariableDeclarator' && parent.id === node) || parent.type === 'FunctionDeclaration' || parent.type === 'ClassDeclaration' || parent.type === 'FunctionExpression' || parent.type === 'ClassExpression' || parent.type === 'ArrowFunctionExpression') {
     if (parent.id === node || parent.params === node || (Array.isArray(parent.params) && parent.params.includes(node))) return true;
   }
@@ -296,6 +300,61 @@ function isPropertyKeyOrLabelIdentifier(node, parent) {
 }
 
 const INFLATE_NAME_SET = new Set(['inflateSync', 'pako', 'inflateGzip']);
+const STREAMING_NAME_SET = new Set(['compileStreaming', 'instantiateStreaming']);
+
+function staticKeyExpressionName(expr) {
+  if (!expr) return null;
+  if (expr.type === 'Literal' && typeof expr.value === 'string') return expr.value;
+  if (expr.type === 'TemplateLiteral' && expr.expressions.length === 0 && expr.quasis.length === 1) {
+    const quasisValue = expr.quasis[0].value;
+    if (quasisValue && typeof quasisValue.cooked === 'string') return quasisValue.cooked;
+    return quasisValue ? quasisValue.raw : null;
+  }
+  return null;
+}
+
+function staticMemberName(member) {
+  if (!member || member.type !== 'MemberExpression') return null;
+  if (!member.computed && member.property && member.property.type === 'Identifier') return member.property.name;
+  if (member.computed) return staticKeyExpressionName(member.property);
+  return null;
+}
+
+function staticPropertyKeyName(prop) {
+  if (!prop || prop.type !== 'Property') return null;
+  if (!prop.computed && prop.key && prop.key.type === 'Identifier') return prop.key.name;
+  if (prop.computed) return staticKeyExpressionName(prop.key);
+  return null;
+}
+
+function ruleForHolderMember(holderName, memberName) {
+  if (!holderName || !memberName) return null;
+  if (GLOBAL_HOLDER_NAMES.has(holderName)) {
+    if (memberName === 'eval') return 'no-eval';
+    if (memberName === 'Function') return 'no-new-function';
+    if (memberName === TD_NAME) return 'no-text-decoder';
+    if (memberName === TE_NAME) return 'no-text-encoder';
+    if (INFLATE_NAME_SET.has(memberName)) return 'no-runtime-inflate';
+    return null;
+  }
+  if (holderName === 'WebAssembly' && STREAMING_NAME_SET.has(memberName)) return 'no-wasm-streaming';
+  if (holderName === 'zlib' && memberName === 'inflate') return 'no-runtime-inflate';
+  return null;
+}
+
+function reportDestructuredBindings(holderIdentifier, pattern, collector) {
+  if (!holderIdentifier || holderIdentifier.type !== 'Identifier') return;
+  if (!pattern || pattern.type !== 'ObjectPattern') return;
+  const holderName = holderIdentifier.name;
+  if (!GLOBAL_HOLDER_NAMES.has(holderName) && holderName !== 'WebAssembly' && holderName !== 'zlib') return;
+  for (const prop of pattern.properties || []) {
+    const name = staticPropertyKeyName(prop);
+    const rule = ruleForHolderMember(holderName, name);
+    if (!rule) continue;
+    const keyNode = prop.key;
+    collector.push(rule, keyNode.loc.start.line, keyNode.loc.start.column + 1, keyNode.start);
+  }
+}
 
 function computeLineOffsets(source) {
   const offsets = [0];
@@ -309,6 +368,28 @@ function computeLineOffsets(source) {
     }
   }
   return offsets;
+}
+
+function makeLineLookup(source) {
+  const lineOffsets = computeLineOffsets(source);
+  return (offset) => {
+    let lo = 0;
+    let hi = lineOffsets.length - 1;
+    while (lo < hi) {
+      const mid = (lo + hi + 1) >> 1;
+      if (lineOffsets[mid] <= offset) lo = mid;
+      else hi = mid - 1;
+    }
+    return lo + 1;
+  };
+}
+
+function annotateTokenLines(tokens, source) {
+  const lineOf = makeLineLookup(source);
+  for (const tok of tokens) {
+    tok._line = lineOf(tok.start);
+    tok._endLine = lineOf(Math.max(tok.start, tok.end - 1));
+  }
 }
 
 function makeSnippetBuilder(source, lineOffsets) {
@@ -367,10 +448,31 @@ function createViolationCollector(source, fileName, policies) {
   };
 }
 
+function bindingFlagForAstChild(node, key) {
+  if (node.type === 'FunctionDeclaration' || node.type === 'FunctionExpression' || node.type === 'ArrowFunctionExpression') {
+    return key === 'params';
+  }
+  return node.type === 'CatchClause' && key === 'param';
+}
+
+function bindingFlagInPattern(node, key, parentBinding) {
+  if (!parentBinding) return false;
+  if (node.type === 'ArrayPattern') return key === 'elements';
+  if (node.type === 'ObjectPattern') return key === 'properties';
+  if (node.type === 'Property') {
+    if (key === 'key') return !node.computed;
+    if (key === 'value') return true;
+    return false;
+  }
+  if (node.type === 'RestElement') return key === 'argument';
+  if (node.type === 'AssignmentPattern') return key === 'left';
+  return false;
+}
+
 function walkAst(root, policies, collector) {
-  const stack = [{ node: root, parent: null }];
+  const stack = [{ node: root, parent: null, binding: false }];
   while (stack.length > 0) {
-    const { node, parent } = stack.pop();
+    const { node, parent, binding } = stack.pop();
     if (!node || typeof node !== 'object' || typeof node.type !== 'string') continue;
 
     if (node.type === 'CallExpression' || node.type === 'NewExpression') {
@@ -379,40 +481,73 @@ function walkAst(root, policies, collector) {
         if (callee.name === 'eval' && node.type === 'CallExpression') {
           collector.push('no-eval', callee.loc.start.line, callee.loc.start.column + 1, callee.start);
         } else if (callee.name === 'Function') {
-          const start = node.type === 'NewExpression' ? node.loc.start : callee.loc.start;
-          const offset = node.type === 'NewExpression' ? node.start : callee.start;
+          const atNew = node.type === 'NewExpression';
+          const start = atNew ? node.loc.start : callee.loc.start;
+          const offset = atNew ? node.start : callee.start;
           collector.push('no-new-function', start.line, start.column + 1, offset);
         }
-      } else if (callee && callee.type === 'MemberExpression' && !callee.computed && callee.object.type === 'Identifier' && callee.property.type === 'Identifier') {
-        if (GLOBAL_HOLDER_NAMES.has(callee.object.name)) {
-          if (node.type === 'CallExpression' && callee.property.name === 'eval') {
+      } else if (callee && callee.type === 'MemberExpression') {
+        const propName = staticMemberName(callee);
+        const obj = callee.object;
+        if (propName && obj && obj.type === 'Identifier') {
+          if (GLOBAL_HOLDER_NAMES.has(obj.name)) {
+            if (node.type === 'CallExpression' && propName === 'eval') {
+              const loc = callee.property.loc.start;
+              collector.push('no-eval', loc.line, loc.column + 1, callee.property.start);
+            } else if (propName === 'Function') {
+              const atNew = node.type === 'NewExpression';
+              const loc = atNew ? node.loc.start : callee.property.loc.start;
+              const offset = atNew ? node.start : callee.property.start;
+              collector.push('no-new-function', loc.line, loc.column + 1, offset);
+            }
+          } else if (obj.name === 'WebAssembly' && STREAMING_NAME_SET.has(propName) && node.type === 'CallExpression') {
             const loc = callee.property.loc.start;
-            collector.push('no-eval', loc.line, loc.column + 1, callee.property.start);
-          } else if (callee.property.name === 'Function') {
-            const loc = node.type === 'NewExpression' ? node.loc.start : callee.property.loc.start;
-            const offset = node.type === 'NewExpression' ? node.start : callee.property.start;
-            collector.push('no-new-function', loc.line, loc.column + 1, offset);
+            collector.push('no-wasm-streaming', loc.line, loc.column + 1, callee.property.start);
+          } else if (obj.name === 'zlib' && propName === 'inflate' && node.type === 'CallExpression') {
+            const loc = callee.loc.start;
+            collector.push('no-runtime-inflate', loc.line, loc.column + 1, node.start);
           }
-        }
-        if (callee.object.name === 'WebAssembly' && (callee.property.name === 'compileStreaming' || callee.property.name === 'instantiateStreaming') && node.type === 'CallExpression') {
-          const loc = callee.property.loc.start;
-          collector.push('no-wasm-streaming', loc.line, loc.column + 1, callee.property.start);
-        }
-        if (callee.object.name === 'zlib' && callee.property.name === 'inflate' && node.type === 'CallExpression') {
-          const loc = callee.loc.start;
-          collector.push('no-runtime-inflate', loc.line, loc.column + 1, node.start);
         }
       }
     } else if (node.type === 'ImportExpression') {
       collector.push('no-dynamic-import', node.loc.start.line, node.loc.start.column + 1, node.start);
-    } else if (node.type === 'Identifier' && !isPropertyKeyOrLabelIdentifier(node, parent)) {
-      const name = node.name;
-      if (name === TD_NAME) {
-        collector.push('no-text-decoder', node.loc.start.line, node.loc.start.column + 1, node.start);
-      } else if (name === TE_NAME) {
-        collector.push('no-text-encoder', node.loc.start.line, node.loc.start.column + 1, node.start);
-      } else if (INFLATE_NAME_SET.has(name)) {
-        collector.push('no-runtime-inflate', node.loc.start.line, node.loc.start.column + 1, node.start);
+    } else if (node.type === 'MemberExpression') {
+      const propName = staticMemberName(node);
+      if (propName && node.object && node.object.type === 'Identifier' && GLOBAL_HOLDER_NAMES.has(node.object.name)) {
+        const rule = ruleForHolderMember(node.object.name, propName);
+        if (rule) {
+          const prop = node.property;
+          const isNewCallee = parent && parent.type === 'NewExpression' && parent.callee === node;
+          if (!(isNewCallee && rule === 'no-new-function')) {
+            collector.push(rule, prop.loc.start.line, prop.loc.start.column + 1, prop.start);
+          }
+        }
+      }
+    } else if (node.type === 'VariableDeclarator') {
+      if (node.id && node.id.type === 'ObjectPattern' && node.init && node.init.type === 'Identifier') {
+        reportDestructuredBindings(node.init, node.id, collector);
+      }
+    } else if (node.type === 'AssignmentExpression' && node.operator === '=') {
+      if (node.left && node.left.type === 'ObjectPattern' && node.right && node.right.type === 'Identifier') {
+        reportDestructuredBindings(node.right, node.left, collector);
+      }
+    } else if (node.type === 'Identifier' && !isPropertyKeyOrLabelIdentifier(node, parent, binding)) {
+      const isMemberProperty = parent && parent.type === 'MemberExpression' && parent.property === node && !parent.computed;
+      if (!isMemberProperty) {
+        const name = node.name;
+        const isCallCallee = parent && parent.type === 'CallExpression' && parent.callee === node;
+        const isNewCallee = parent && parent.type === 'NewExpression' && parent.callee === node;
+        if (name === 'eval' && !isCallCallee) {
+          collector.push('no-eval', node.loc.start.line, node.loc.start.column + 1, node.start);
+        } else if (name === 'Function' && !isCallCallee && !isNewCallee) {
+          collector.push('no-new-function', node.loc.start.line, node.loc.start.column + 1, node.start);
+        } else if (name === TD_NAME) {
+          collector.push('no-text-decoder', node.loc.start.line, node.loc.start.column + 1, node.start);
+        } else if (name === TE_NAME) {
+          collector.push('no-text-encoder', node.loc.start.line, node.loc.start.column + 1, node.start);
+        } else if (INFLATE_NAME_SET.has(name)) {
+          collector.push('no-runtime-inflate', node.loc.start.line, node.loc.start.column + 1, node.start);
+        }
       }
     } else if (node.type === 'Property' && parent && parent.type === 'ObjectExpression' && !node.computed && node.shorthand && node.key.type === 'Identifier') {
       if (INFLATE_NAME_SET.has(node.key.name)) {
@@ -423,13 +558,14 @@ function walkAst(root, policies, collector) {
     for (const key of Object.keys(node)) {
       if (key === 'loc' || key === 'start' || key === 'end' || key === 'range') continue;
       const value = node[key];
+      const childBinding = bindingFlagForAstChild(node, key) || bindingFlagInPattern(node, key, binding);
       if (Array.isArray(value)) {
         for (let i = value.length - 1; i >= 0; i -= 1) {
           const child = value[i];
-          if (child && typeof child === 'object' && typeof child.type === 'string') stack.push({ node: child, parent: node });
+          if (child && typeof child === 'object' && typeof child.type === 'string') stack.push({ node: child, parent: node, binding: childBinding });
         }
       } else if (value && typeof value === 'object' && typeof value.type === 'string') {
-        stack.push({ node: value, parent: node });
+        stack.push({ node: value, parent: node, binding: childBinding });
       }
     }
   }
@@ -452,9 +588,385 @@ function matchParenClose(tokens, openIdx) {
   return -1;
 }
 
-function walkTokens(tokens, policies, collector) {
+function isKeywordToken(t, keyword) {
+  return Boolean(t && t.type && t.type.keyword === keyword);
+}
+
+const OBJECT_LITERAL_PRECEDER_TYPES = new Set([
+  tt.eq, tt.assign, tt.comma, tt.parenL, tt.bracketL, tt.question, tt.ellipsis,
+  tt.plusMin, tt.star, tt.slash, tt.modulo, tt.starstar, tt.logicalOR, tt.logicalAND,
+  tt.coalesce, tt.bitwiseOR, tt.bitwiseXOR, tt.bitwiseAND, tt.equality, tt.relational,
+  tt.bitShift, tt.prefix,
+]);
+const OBJECT_LITERAL_PRECEDER_KEYWORDS = new Set([
+  'return', 'throw', 'typeof', 'void', 'delete', 'new', 'in', 'instanceof', 'case', 'default',
+]);
+const CLASS_HEADER_TERMINATOR_KEYWORDS = new Set([
+  'var', 'const', 'function', 'return', 'if', 'while', 'for', 'switch', 'try', 'throw', 'do',
+  'with', 'break', 'continue', 'export', 'import', 'debugger',
+]);
+const MEMBER_MODIFIER_NAMES = new Set([
+  'static', 'async', 'get', 'set', 'public', 'private', 'protected', 'readonly', 'abstract',
+  'override', 'declare', 'accessor',
+]);
+
+function tokenKeyword(t) {
+  return t && t.type ? t.type.keyword : undefined;
+}
+
+function findEnclosingParenOpen(tokens, i) {
+  let depth = 0;
+  for (let j = i - 1; j >= 0; j -= 1) {
+    const t = tokens[j];
+    if (t.type === tt.parenR) depth += 1;
+    else if (t.type === tt.parenL) {
+      if (depth === 0) return j;
+      depth -= 1;
+    }
+  }
+  return -1;
+}
+
+function isTernaryColon(tokens, colonIdx, contextAt) {
+  if (contextAt[colonIdx] === 'object' || contextAt[colonIdx] === 'template') return true;
+  let paren = 0;
+  let bracket = 0;
+  let brace = 0;
+  for (let j = colonIdx - 1; j >= 0; j -= 1) {
+    const t = tokens[j];
+    const ty = t.type;
+    if (ty === tt.parenR) paren += 1;
+    else if (ty === tt.parenL) {
+      if (paren === 0) return false;
+      paren -= 1;
+    } else if (ty === tt.bracketR) bracket += 1;
+    else if (ty === tt.bracketL) {
+      if (bracket === 0) return false;
+      bracket -= 1;
+    } else if (ty === tt.braceR) brace += 1;
+    else if (ty === tt.braceL) {
+      if (brace === 0) return false;
+      brace -= 1;
+    } else if (paren === 0 && bracket === 0 && brace === 0) {
+      if (ty === tt.question) return true;
+      if (ty === tt.colon || ty === tt.semi || ty === tt.comma) return false;
+      const kw = tokenKeyword(t);
+      if (kw === 'case' || kw === 'default' || kw === 'return' || kw === 'throw') return false;
+    }
+  }
+  return false;
+}
+
+function classifyBraceContext(tokens, i, contextAt) {
+  const prev = i > 0 ? tokens[i - 1] : null;
+  if (!prev) return 'block';
+  const type = prev.type;
+  if (type === tt.colon) return isTernaryColon(tokens, i - 1, contextAt) ? 'object' : 'block';
+  if (type === tt.dollarBraceL) return 'object';
+  if (OBJECT_LITERAL_PRECEDER_TYPES.has(type)) return 'object';
+  const kw = tokenKeyword(prev);
+  if (kw) return OBJECT_LITERAL_PRECEDER_KEYWORDS.has(kw) ? 'object' : 'block';
+  if (type === tt.name && (prev.value === 'yield' || prev.value === 'await' || prev.value === 'of')) return 'object';
+  return 'block';
+}
+
+function computeTokenBraceContexts(tokens) {
+  const contextAt = new Array(tokens.length).fill(null);
+  const stack = [];
+  const pendingClasses = [];
+  let parenDepth = 0;
+  let bracketDepth = 0;
+  for (let i = 0; i < tokens.length; i += 1) {
+    const t = tokens[i];
+    contextAt[i] = stack.length > 0 ? stack[stack.length - 1] : null;
+    const type = t.type;
+    if (type === tt.parenL) { parenDepth += 1; continue; }
+    if (type === tt.parenR) { parenDepth = Math.max(0, parenDepth - 1); continue; }
+    if (type === tt.bracketL) { bracketDepth += 1; continue; }
+    if (type === tt.bracketR) { bracketDepth = Math.max(0, bracketDepth - 1); continue; }
+    if (type === tt.dollarBraceL) { stack.push('template'); continue; }
+    if (type === tt.braceR) {
+      if (stack.length > 0) stack.pop();
+      continue;
+    }
+    if (tokenKeyword(t) === 'class') {
+      const prev = i > 0 ? tokens[i - 1] : null;
+      const next = i + 1 < tokens.length ? tokens[i + 1] : null;
+      const nextIsMemberKey = next && (next.type === tt.colon || next.type === tt.braceR || next.type === tt.comma || next.type === tt.semi);
+      if (!isDotToken(prev) && !nextIsMemberKey) pendingClasses.push({ parenDepth, bracketDepth });
+      continue;
+    }
+    if (type === tt.braceL) {
+      const top = pendingClasses.length > 0 ? pendingClasses[pendingClasses.length - 1] : null;
+      if (top && top.parenDepth === parenDepth && top.bracketDepth === bracketDepth) {
+        pendingClasses.pop();
+        stack.push('class');
+      } else {
+        stack.push(classifyBraceContext(tokens, i, contextAt));
+      }
+      continue;
+    }
+    if (pendingClasses.length > 0 && (type === tt.semi || type === tt.eq || CLASS_HEADER_TERMINATOR_KEYWORDS.has(tokenKeyword(t)))) {
+      for (let k = pendingClasses.length - 1; k >= 0; k -= 1) {
+        if (pendingClasses[k].parenDepth === parenDepth && pendingClasses[k].bracketDepth === bracketDepth) pendingClasses.splice(k, 1);
+      }
+    }
+  }
+  return contextAt;
+}
+
+function memberStartIndex(tokens, idx) {
+  let start = idx;
+  while (start > 0) {
+    const p = tokens[start - 1];
+    if (p.type === tt.star) { start -= 1; continue; }
+    if (p.type === tt.name && MEMBER_MODIFIER_NAMES.has(String(p.value))) { start -= 1; continue; }
+    break;
+  }
+  return start;
+}
+
+function isMemberBoundary(before, firstTok, ctx) {
+  if (!before) return false;
+  if (before.type === tt.braceL) return true;
+  if (before.type === tt.comma) return ctx === 'object';
+  if (before.type === tt.semi || before.type === tt.braceR) return ctx === 'class';
+  if (ctx === 'class' && before._endLine !== undefined && firstTok && firstTok._line !== undefined && before._endLine < firstTok._line) return true;
+  return false;
+}
+
+function isStatementStartBefore(tokens, i) {
+  const prev = i > 0 ? tokens[i - 1] : null;
+  if (!prev) return true;
+  if (prev.type === tt.braceL || prev.type === tt.braceR || prev.type === tt.semi || prev.type === tt.colon) return true;
+  const t = tokens[i];
+  if (prev._endLine !== undefined && t._line !== undefined && prev._endLine < t._line) return true;
+  return false;
+}
+
+function isDeclarationKeywordToken(t) {
+  if (!t) return false;
+  const kw = tokenKeyword(t);
+  if (kw === 'var' || kw === 'const') return true;
+  return t.type === tt.name && String(t.value) === 'let';
+}
+
+function isParamListParen(tokens, openIdx, contextAt) {
+  const closeIdx = matchParenClose(tokens, openIdx);
+  if (closeIdx === -1) return false;
+  const after = tokens[closeIdx + 1];
+  if (!after) return false;
+  if (after.type === tt.arrow) return true;
+  const before = openIdx > 0 ? tokens[openIdx - 1] : null;
+  if (isKeywordToken(before, 'catch')) return true;
+  if (after.type !== tt.braceL) return false;
+  if (isKeywordToken(before, 'function')) return true;
+  if (before && before.type === tt.star && openIdx >= 2 && isKeywordToken(tokens[openIdx - 2], 'function')) return true;
+  if (before && before.type === tt.name) {
+    const nameIdx = openIdx - 1;
+    const nameBefore = nameIdx > 0 ? tokens[nameIdx - 1] : null;
+    if (isKeywordToken(nameBefore, 'function')) return true;
+    if (nameBefore && nameBefore.type === tt.star && nameIdx >= 2 && isKeywordToken(tokens[nameIdx - 2], 'function')) return true;
+    const ctx = contextAt[nameIdx];
+    if (ctx === 'class' || ctx === 'object') {
+      const start = memberStartIndex(tokens, nameIdx);
+      const boundaryBefore = start > 0 ? tokens[start - 1] : null;
+      if (isMemberBoundary(boundaryBefore, tokens[start], ctx)) return true;
+    }
+  }
+  return false;
+}
+
+function findMatchingCloseInRange(tokens, openIdx, endIdx) {
+  const stack = [];
+  for (let j = openIdx; j < endIdx; j += 1) {
+    const ty = tokens[j].type;
+    if (ty === tt.parenL) stack.push(tt.parenR);
+    else if (ty === tt.bracketL) stack.push(tt.bracketR);
+    else if (ty === tt.braceL || ty === tt.dollarBraceL) stack.push(tt.braceR);
+    else if (ty === tt.parenR || ty === tt.bracketR || ty === tt.braceR) {
+      if (stack.length === 0 || stack[stack.length - 1] !== ty) return -1;
+      stack.pop();
+      if (stack.length === 0) return j;
+    }
+  }
+  return -1;
+}
+
+function skipInitializerExpression(tokens, startIdx, endIdx) {
+  let depth = 0;
+  for (let j = startIdx; j < endIdx; j += 1) {
+    const ty = tokens[j].type;
+    if (ty === tt.parenL || ty === tt.bracketL || ty === tt.braceL || ty === tt.dollarBraceL) depth += 1;
+    else if (ty === tt.parenR || ty === tt.bracketR || ty === tt.braceR) depth = Math.max(0, depth - 1);
+    else if (depth === 0 && ty === tt.comma) return j;
+  }
+  return endIdx;
+}
+
+function collectParameterBindingIndices(tokens, openIdx, closeIdx) {
+  const bindings = new Set();
+
+  const parseBindingTarget = (j, endIdx) => {
+    if (j >= endIdx) return -1;
+    const t = tokens[j];
+    if (t.type === tt.name) {
+      bindings.add(j);
+      return j + 1;
+    }
+    if (t.type === tt.bracketL) {
+      const close = findMatchingCloseInRange(tokens, j, endIdx);
+      if (close === -1) return -1;
+      let k = j + 1;
+      while (k < close) {
+        if (tokens[k].type === tt.comma) { k += 1; continue; }
+        if (tokens[k].type === tt.ellipsis) k = parseBindingTarget(k + 1, close);
+        else k = parseBindingElement(k, close);
+        if (k < 0) return -1;
+        if (k < close && tokens[k].type === tt.comma) { k += 1; continue; }
+        if (k === close) break;
+        return -1;
+      }
+      return close + 1;
+    }
+    if (t.type === tt.braceL) {
+      const close = findMatchingCloseInRange(tokens, j, endIdx);
+      if (close === -1) return -1;
+      let k = j + 1;
+      while (k < close) {
+        if (tokens[k].type === tt.comma) { k += 1; continue; }
+        if (tokens[k].type === tt.ellipsis) {
+          k = parseBindingTarget(k + 1, close);
+          if (k < 0) return -1;
+        } else if (tokens[k].type === tt.bracketL) {
+          const keyClose = findMatchingCloseInRange(tokens, k, close);
+          if (keyClose === -1 || keyClose + 1 >= close || tokens[keyClose + 1].type !== tt.colon) return -1;
+          k = parseBindingElement(keyClose + 2, close);
+          if (k < 0) return -1;
+        } else {
+          const keyIdx = k;
+          const keyIsName = tokens[keyIdx].type === tt.name;
+          k += 1;
+          if (k < close && tokens[k].type === tt.colon) {
+            k = parseBindingElement(k + 1, close);
+            if (k < 0) return -1;
+          } else if (k < close && tokens[k].type === tt.eq) {
+            if (keyIsName) bindings.add(keyIdx);
+            k = skipInitializerExpression(tokens, k + 1, close);
+          } else if (k === close || tokens[k].type === tt.comma) {
+            if (keyIsName) bindings.add(keyIdx);
+          } else {
+            return -1;
+          }
+        }
+        if (k < close && tokens[k].type === tt.comma) { k += 1; continue; }
+        if (k === close) break;
+        return -1;
+      }
+      return close + 1;
+    }
+    return -1;
+  };
+
+  const parseBindingElement = (j, endIdx) => {
+    if (j >= endIdx) return -1;
+    let k = tokens[j].type === tt.ellipsis ? parseBindingTarget(j + 1, endIdx) : parseBindingTarget(j, endIdx);
+    if (k < 0) return -1;
+    if (k < endIdx && tokens[k].type === tt.eq) k = skipInitializerExpression(tokens, k + 1, endIdx);
+    return k;
+  };
+
+  let k = openIdx + 1;
+  while (k < closeIdx) {
+    k = parseBindingElement(k, closeIdx);
+    if (k < 0) return null;
+    if (k < closeIdx) {
+      if (tokens[k].type !== tt.comma) return null;
+      k += 1;
+    }
+  }
+  return k === closeIdx ? bindings : null;
+}
+
+function isParameterBindingToken(tokens, i, contextAt) {
+  const next = i + 1 < tokens.length ? tokens[i + 1] : null;
+  if (next && next.type === tt.arrow) return true;
+  if (i === 0) return false;
+  const openIdx = findEnclosingParenOpen(tokens, i);
+  if (openIdx === -1) return false;
+  if (!isParamListParen(tokens, openIdx, contextAt)) return false;
+  const closeIdx = matchParenClose(tokens, openIdx);
+  if (closeIdx === -1 || i >= closeIdx) return false;
+  const bindings = collectParameterBindingIndices(tokens, openIdx, closeIdx);
+  return Boolean(bindings && bindings.has(i));
+}
+
+function isMethodOrPropertyKeyToken(tokens, i, contextAt) {
   const N = tokens.length;
+  const prev = i > 0 ? tokens[i - 1] : null;
+  const next = i + 1 < N ? tokens[i + 1] : null;
+  const ctx = contextAt[i];
+
+  if (next && next.type === tt.colon) {
+    if (isKeywordToken(prev, 'case') || (prev && prev.type === tt.question)) return false;
+    if (ctx === 'object' || ctx === 'class') return true;
+    return isStatementStartBefore(tokens, i);
+  }
+  if (isKeywordToken(prev, 'function') || isKeywordToken(prev, 'class')) return true;
+  if (isKeywordToken(prev, 'break') || isKeywordToken(prev, 'continue')) return true;
+  if (prev && prev.type === tt.star && i >= 2 && isKeywordToken(tokens[i - 2], 'function')) return true;
+  if (isDeclarationKeywordToken(prev)) return true;
+
+  if (ctx === 'class' || ctx === 'object') {
+    const start = memberStartIndex(tokens, i);
+    const before = start > 0 ? tokens[start - 1] : null;
+    if (isMemberBoundary(before, tokens[start], ctx)) {
+      if (next && next.type === tt.parenL) {
+        const closeIdx = matchParenClose(tokens, i + 1);
+        const afterClose = closeIdx !== -1 ? tokens[closeIdx + 1] : null;
+        if (afterClose && afterClose.type === tt.braceL) return true;
+      }
+      if (ctx === 'class' && (!next || next.type === tt.eq || next.type === tt.semi || next.type === tt.braceR)) return true;
+    }
+  }
+  return false;
+}
+
+function readStaticMemberAfter(tokens, i) {
+  const next = tokens[i + 1];
+  if (!next) return null;
+  let openIdx = -1;
+  if (next.type === tt.bracketL) openIdx = i + 1;
+  else if (isDotToken(next) && tokens[i + 2] && tokens[i + 2].type === tt.bracketL) openIdx = i + 2;
+  if (openIdx !== -1) {
+    const lit = tokens[openIdx + 1];
+    const close = tokens[openIdx + 2];
+    if (lit && lit.type === tt.string && close && close.type === tt.bracketR) {
+      return { name: String(lit.value), propIndex: openIdx + 1, endIndex: openIdx + 2 };
+    }
+    return null;
+  }
+  if (isDotToken(next)) {
+    const prop = tokens[i + 2];
+    if (prop && prop.type === tt.name) return { name: String(prop.value), propIndex: i + 2, endIndex: i + 2 };
+  }
+  return null;
+}
+
+function isCallStartAt(tokens, idx) {
+  const t = tokens[idx];
+  if (!t) return false;
+  if (t.type === tt.parenL) return true;
+  return isDotToken(t) && Boolean(tokens[idx + 1] && tokens[idx + 1].type === tt.parenL);
+}
+
+function walkTokens(tokens, policies, collector, source) {
+  const N = tokens.length;
+  const consumed = new Set();
+  annotateTokenLines(tokens, source);
+  const contextAt = computeTokenBraceContexts(tokens);
   for (let i = 0; i < N; i += 1) {
+    if (consumed.has(i)) continue;
     const t = tokens[i];
     const prev = i > 0 ? tokens[i - 1] : null;
     const next = i + 1 < N ? tokens[i + 1] : null;
@@ -462,51 +974,70 @@ function walkTokens(tokens, policies, collector) {
     if (t.type === tt.name) {
       const name = String(t.value);
       const afterDot = isDotToken(prev);
-      const holderToken = afterDot && i >= 2 && tokens[i - 2].type === tt.name ? tokens[i - 2] : null;
-      const afterGlobalHolderDot = holderToken !== null && GLOBAL_HOLDER_NAMES.has(String(holderToken.value));
 
-      if (name === 'eval' && next && next.type === tt.parenL && (!afterDot || afterGlobalHolderDot)) {
-        const prevIsMemberDot = afterDot && !afterGlobalHolderDot;
-        let isMethod = false;
-        if (prev && (prev.type === tt.braceL || prev.type === tt.comma)) {
-          const closeIdx = matchParenClose(tokens, i + 1);
-          const afterClose = closeIdx !== -1 ? tokens[closeIdx + 1] : null;
-          if (afterClose && afterClose.type === tt.braceL) isMethod = true;
-        }
-        if (!prevIsMemberDot && !isMethod) {
-          const pos = afterGlobalHolderDot && holderToken ? holderToken.start : t.start;
-          collector.pushAtOffset('no-eval', pos);
-        }
-      }
-
-      if (name === 'Function' && (!afterDot || afterGlobalHolderDot)) {
-        const prevIsNew = prev && prev.type.keyword === 'new';
-        const isCall = next && next.type === tt.parenL;
-        if (prevIsNew || isCall) {
-          let startToken = t;
-          if (prevIsNew) startToken = prev;
-          else if (afterGlobalHolderDot && holderToken) {
-            const holderPrev = i >= 3 ? tokens[i - 3] : null;
-            if (holderPrev && holderPrev.type.keyword === 'new') startToken = holderPrev;
+      if (!afterDot && GLOBAL_HOLDER_NAMES.has(name)) {
+        const member = readStaticMemberAfter(tokens, i);
+        if (member) {
+          consumed.add(member.propIndex);
+          const propToken = tokens[member.propIndex];
+          const rule = ruleForHolderMember(name, member.name);
+          if (rule) {
+            const prevIsNew = prev && prev.type.keyword === 'new';
+            if (rule === 'no-new-function' && prevIsNew) {
+              collector.pushAtOffset(rule, prev.start);
+            } else {
+              collector.pushAtOffset(rule, propToken.start);
+            }
           }
-          collector.pushAtOffset('no-new-function', startToken.start);
         }
+        continue;
       }
 
-      if ((name === TD_NAME || name === TE_NAME) && (!afterDot || (tokens[i - 2] && tokens[i - 2].type === tt.name && GLOBAL_HOLDER_NAMES.has(tokens[i - 2].value)))) {
+      if (!afterDot && (name === 'WebAssembly' || name === 'zlib')) {
+        const member = readStaticMemberAfter(tokens, i);
+        if (member) {
+          consumed.add(member.propIndex);
+          const propToken = tokens[member.propIndex];
+          if (isCallStartAt(tokens, member.endIndex + 1)) {
+            const rule = ruleForHolderMember(name, member.name);
+            if (rule === 'no-wasm-streaming') {
+              collector.pushAtOffset(rule, propToken.start);
+            } else if (rule === 'no-runtime-inflate') {
+              collector.pushAtOffset(rule, t.start);
+            }
+          }
+        }
+        continue;
+      }
+
+      if (name === 'eval') {
+        if (afterDot || isMethodOrPropertyKeyToken(tokens, i, contextAt) || isParameterBindingToken(tokens, i, contextAt)) continue;
+        collector.pushAtOffset('no-eval', t.start);
+        continue;
+      }
+
+      if (name === 'Function') {
+        if (afterDot) continue;
+        const prevIsNew = prev && prev.type.keyword === 'new';
+        if (prevIsNew) {
+          collector.pushAtOffset('no-new-function', prev.start);
+          continue;
+        }
+        if (isMethodOrPropertyKeyToken(tokens, i, contextAt) || isParameterBindingToken(tokens, i, contextAt)) continue;
+        collector.pushAtOffset('no-new-function', t.start);
+        continue;
+      }
+
+      if (name === TD_NAME || name === TE_NAME) {
+        if (afterDot || isMethodOrPropertyKeyToken(tokens, i, contextAt) || isParameterBindingToken(tokens, i, contextAt)) continue;
         collector.pushAtOffset(name === TD_NAME ? 'no-text-decoder' : 'no-text-encoder', t.start);
+        continue;
       }
 
-      if (INFLATE_NAME_SET.has(name) && (!afterDot || afterGlobalHolderDot)) {
+      if (INFLATE_NAME_SET.has(name)) {
+        if (afterDot || isMethodOrPropertyKeyToken(tokens, i, contextAt) || isParameterBindingToken(tokens, i, contextAt)) continue;
         collector.pushAtOffset('no-runtime-inflate', t.start);
-      }
-      if (name === 'inflate' && (!afterDot || (prev && i >= 2 && tokens[i - 2].value === 'zlib'))) {
-        if (next && next.type === tt.parenL) collector.pushAtOffset('no-runtime-inflate', t.start);
-      }
-      if ((name === 'compileStreaming' || name === 'instantiateStreaming') && next && next.type === tt.parenL) {
-        if (!afterDot || (tokens[i - 2] && tokens[i - 2].type === tt.name && tokens[i - 2].value === 'WebAssembly')) {
-          collector.pushAtOffset('no-wasm-streaming', t.start);
-        }
+        continue;
       }
     }
 
@@ -545,7 +1076,7 @@ function analyzeSource(sourceText, fileName, policies) {
   } catch (tokErr) {
     stream = { tokens: [], comments: [], errors: [{ message: tokErr && tokErr.message ? tokErr.message : String(tokErr) }] };
   }
-  walkTokens(stream.tokens, policies, collector);
+  walkTokens(stream.tokens, policies, collector, sourceText);
   const reasons = [parsed.error ? parsed.error.message : null, ...stream.errors.slice(0, 3).map((e) => e.message)].filter(Boolean);
   return {
     violations: collector.finish(),
@@ -602,43 +1133,91 @@ function isFileAllowed(absFile, cwd, allowEntries) {
   return false;
 }
 
-function collectFilesFromTarget(target, cwd, extensions, out, seen, isExplicitFile = false) {
+function makeInputError(message, code) {
+  const err = new Error(message);
+  err.code = code;
+  return err;
+}
+
+function safeRealpath(abs) {
+  const real = realpathNativeOrNull(abs);
+  return real !== null ? real : path.resolve(abs);
+}
+
+function addCollectedFile(absFile, extensions, out, seen, isExplicitFile) {
+  if (!isExplicitFile && !extensions.has(path.extname(absFile).toLowerCase())) return;
+  const key = safeRealpath(absFile);
+  if (seen.has(key)) return;
+  seen.add(key);
+  out.push(path.resolve(absFile));
+}
+
+function collectFilesFromTarget(target, cwd, extensions, out, seen, isExplicitFile, visitedDirs) {
   const abs = path.resolve(cwd, target);
   let stat;
   try {
     stat = fs.statSync(abs);
   } catch (err) {
-    const e = new Error(`wx-ir-audit: target not found or unreadable: ${target} (${err.code || err.message})`);
-    e.code = 'WX_AUDIT_TARGET_NOT_FOUND';
-    throw e;
+    throw makeInputError(`wx-ir-audit: target not found or unreadable: ${target} (${err.code || err.message})`, 'WX_AUDIT_TARGET_NOT_FOUND');
   }
 
   if (stat.isDirectory()) {
-    const entries = fs.readdirSync(abs, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name));
+    const realDir = safeRealpath(abs);
+    if (visitedDirs.has(realDir)) return;
+    visitedDirs.add(realDir);
+    let entries;
+    try {
+      entries = fs.readdirSync(abs, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name));
+    } catch (err) {
+      throw makeInputError(`wx-ir-audit: directory not readable: ${target} (${err.code || err.message})`, 'WX_AUDIT_TARGET_NOT_FOUND');
+    }
     for (const ent of entries) {
       if (ent.name === 'node_modules' || ent.name === '.git') continue;
       const child = path.join(abs, ent.name);
       if (ent.isDirectory()) {
-        collectFilesFromTarget(child, cwd, extensions, out, seen, false);
-      } else if (ent.isFile() && extensions.has(path.extname(ent.name).toLowerCase())) {
-        const key = path.resolve(child);
-        if (!seen.has(key)) {
-          seen.add(key);
-          out.push(key);
+        collectFilesFromTarget(child, cwd, extensions, out, seen, false, visitedDirs);
+      } else if (ent.isSymbolicLink()) {
+        let childStat;
+        try {
+          childStat = fs.statSync(child);
+        } catch (err) {
+          const relChild = normalizeRelativePath(path.relative(cwd, child)) || child;
+          throw makeInputError(`wx-ir-audit: unreadable symlink entry: ${relChild} (${err.code || err.message})`, 'WX_AUDIT_ENTRY_UNREADABLE');
         }
+        if (childStat.isDirectory()) {
+          collectFilesFromTarget(child, cwd, extensions, out, seen, false, visitedDirs);
+        } else if (childStat.isFile()) {
+          addCollectedFile(child, extensions, out, seen, false);
+        }
+      } else if (ent.isFile()) {
+        addCollectedFile(child, extensions, out, seen, false);
       }
     }
     return;
   }
 
   if (stat.isFile()) {
-    if (isExplicitFile || extensions.has(path.extname(abs).toLowerCase())) {
-      if (!seen.has(abs)) {
-        seen.add(abs);
-        out.push(abs);
+    addCollectedFile(abs, extensions, out, seen, isExplicitFile);
+    return;
+  }
+
+  throw makeInputError(`wx-ir-audit: input is neither a regular file nor a directory: ${target}`, 'WX_AUDIT_UNSUPPORTED_TARGET');
+}
+
+function normalizeAllowEntries(options) {
+  const entries = [];
+  for (const key of ['allowFile', 'allowFiles']) {
+    const value = options[key];
+    if (value === undefined || value === null) continue;
+    const list = Array.isArray(value) ? value : [value];
+    for (const entry of list) {
+      if (typeof entry !== 'string' || entry.length === 0) {
+        throw new TypeError(`checkWxSources: ${key} entries must be non-empty strings`);
       }
+      entries.push(entry);
     }
   }
+  return entries;
 }
 
 export function checkWxSources(options = {}) {
@@ -652,14 +1231,20 @@ export function checkWxSources(options = {}) {
     throw new TypeError('checkWxSources: cwd must be a string');
   }
   const cwd = path.resolve(options.cwd || process.cwd());
-  let inputs = options.inputs || options.files || options.paths || options.targets;
-  if (inputs === undefined && options.input !== undefined) inputs = [options.input];
-  if (inputs === undefined && options.dir) inputs = [options.dir];
+  let inputs;
+  if (options.inputs !== undefined) inputs = options.inputs;
+  else if (options.files !== undefined) inputs = options.files;
+  else if (options.paths !== undefined) inputs = options.paths;
+  else if (options.targets !== undefined) inputs = options.targets;
+  else if (options.input !== undefined) inputs = [options.input];
+  else if (options.dir !== undefined) inputs = [options.dir];
   if (typeof inputs === 'string') inputs = [inputs];
-  if (!Array.isArray(inputs) || inputs.length === 0) {
-    const err = new Error('checkWxSources: expected non-empty inputs (file paths or directories)');
-    err.code = 'WX_AUDIT_EMPTY_INPUT';
-    throw err;
+  if (!Array.isArray(inputs)) {
+    if (inputs !== undefined) throw new TypeError('checkWxSources: inputs must be a string, array of strings, or omitted');
+    throw makeInputError('checkWxSources: expected non-empty inputs (file paths or directories)', 'WX_AUDIT_EMPTY_INPUT');
+  }
+  if (inputs.length === 0) {
+    throw makeInputError('checkWxSources: expected non-empty inputs (file paths or directories)', 'WX_AUDIT_EMPTY_INPUT');
   }
 
   if (options.extensions !== undefined && options.extensions !== null && !Array.isArray(options.extensions)) {
@@ -674,18 +1259,16 @@ export function checkWxSources(options = {}) {
       return ext.startsWith('.') ? ext.toLowerCase() : `.${ext.toLowerCase()}`;
     }),
   );
-  const allowList = []
-    .concat(options.allowFile || [])
-    .concat(options.allowFiles || []);
-  const allowEntries = allowList.map(String);
+  const allowEntries = normalizeAllowEntries(options);
 
   const collected = [];
   const seen = new Set();
+  const visitedDirs = new Set();
   for (const target of inputs) {
     if (typeof target !== 'string' || target.length === 0) {
       throw new TypeError('checkWxSources: each input must be a non-empty string path');
     }
-    collectFilesFromTarget(target, cwd, extensions, collected, seen, true);
+    collectFilesFromTarget(target, cwd, extensions, collected, seen, true, visitedDirs);
   }
   collected.sort((a, b) => a.localeCompare(b));
 
@@ -695,17 +1278,24 @@ export function checkWxSources(options = {}) {
 
   const violations = [];
   const parseFallbackFiles = [];
+  const excludedFiles = [];
   let filesScanned = 0;
   let skippedFiles = 0;
 
   for (const absFile of collected) {
+    const relFile = normalizeRelativePath(path.relative(cwd, absFile)) || path.basename(absFile);
     if (isFileAllowed(absFile, cwd, allowEntries)) {
       skippedFiles += 1;
+      excludedFiles.push(relFile);
       continue;
     }
     filesScanned += 1;
-    const source = fs.readFileSync(absFile, 'utf8');
-    const relFile = normalizeRelativePath(path.relative(cwd, absFile)) || path.basename(absFile);
+    let source;
+    try {
+      source = fs.readFileSync(absFile, 'utf8');
+    } catch (err) {
+      throw makeInputError(`wx-ir-audit: failed to read source file: ${relFile} (${err.code || err.message})`, 'WX_AUDIT_READ_ERROR');
+    }
     const detailed = analyzeSource(source, relFile, policies);
     for (const v of detailed.violations) {
       summaryByRule[v.rule] = (summaryByRule[v.rule] || 0) + 1;
@@ -719,12 +1309,25 @@ export function checkWxSources(options = {}) {
   const errorCount = violations.reduce((acc, v) => acc + (v.severity === 'error' ? 1 : 0), 0);
   const warnCount = violations.length - errorCount;
   const scannedNothing = filesScanned === 0;
+  const filesAstParsed = filesScanned - parseFallbackFiles.length;
 
   return {
+    schemaVersion: REPORT_SCHEMA_VERSION,
+    tool: 'wx-ir-audit/check-wx-sources',
+    evidenceClass: 'static-source-scan',
+    staticScanOnly: true,
+    wxPlatformAcceptance: false,
+    wxEvidenceTiers: [],
+    evidenceBoundary: EVIDENCE_BOUNDARY,
     pass: errorCount === 0 && !scannedNothing,
     scannedNothing,
+    inputs: inputs.slice(),
+    extensions: [...extensions],
+    filesMatched: collected.length,
     filesScanned,
+    filesAstParsed,
     skippedFiles,
+    excludedFiles,
     violations,
     summaryByRule,
     errorCount,
@@ -732,6 +1335,7 @@ export function checkWxSources(options = {}) {
     ruleSeverities: Object.fromEntries(policies.entries()),
     parseFallbackCount: parseFallbackFiles.length,
     parseFallbackFiles,
+    parseCoverage: filesScanned === 0 ? 'none' : parseFallbackFiles.length === 0 ? 'full-ast' : 'partial-tokenizer-fallback',
   };
 }
 
@@ -743,6 +1347,7 @@ export function parseCheckWxSourcesArgs(argv) {
     allowFiles: [],
     strict: false,
     warnOnly: false,
+    force: false,
     ruleSeverities: {},
     help: false,
   };
@@ -762,21 +1367,28 @@ export function parseCheckWxSourcesArgs(argv) {
       options.warnOnly = true;
       continue;
     }
+    if (arg === '--force') {
+      options.force = true;
+      continue;
+    }
 
     const eq = arg.indexOf('=');
-    const flag = eq > 0 && arg.startsWith('--') ? arg.slice(0, eq) : arg;
+    const hasEq = eq > 0 && arg.startsWith('--');
+    const flag = hasEq ? arg.slice(0, eq) : arg;
     if (flag === '--out' || flag === '--allow-file' || flag === '--rules') {
       let value;
-      if (eq > 0) value = arg.slice(eq + 1);
+      if (hasEq) value = arg.slice(eq + 1);
       else {
         value = argv[i + 1];
         i += 1;
       }
-      if (typeof value !== 'string' || value.length === 0 || (value.startsWith('--') && value !== '--')) {
+      if (typeof value !== 'string' || value.length === 0 || value === '--' || (!hasEq && value.startsWith('--'))) {
         throw new Error(`Option ${flag} requires a value`);
       }
-      if (flag === '--out') options.out = value;
-      else if (flag === '--allow-file') options.allowFiles.push(value);
+      if (flag === '--out') {
+        if (options.out !== null) throw new Error('Option --out may be specified only once');
+        options.out = value;
+      } else if (flag === '--allow-file') options.allowFiles.push(value);
       else if (flag === '--rules') {
         for (const pair of value.split(',')) {
           if (!pair) continue;
@@ -811,7 +1423,8 @@ export function usageText() {
     '  node tools/wx-ir-audit/check-wx-sources.mjs <dir|file>... [options]',
     '',
     'Options:',
-    '  --out <path.json>          Write structured JSON report to file',
+    '  --out <path.json>          Write structured JSON report to file (refuses to overwrite existing files unless --force)',
+    '  --force                    Allow --out to overwrite an existing report file (never input source files)',
     '  --allow-file <relPath>     Exclude a known platform shim file (repeatable; exact path or basename)',
     '  --strict                   Promote warn-severity rules (no-wasm-streaming) to error',
     '  --warn-only                Downgrade all rules to warn (report still emitted; exit 0)',
@@ -823,13 +1436,152 @@ export function usageText() {
     'Rules and default severity:',
     ...RULE_INFO.map((r) => `  ${r.rule.padEnd(21)} ${r.severity.padEnd(6)} ${r.label}`),
     '',
-    'Static scan only: reports source-pattern violations; a PASS is not wx package, devtools, emulator, or device acceptance.',
+    'Static scan only (evidenceClass=static-source-scan, staticScanOnly=true, wxPlatformAcceptance=false): a PASS means no error-severity configured source patterns matched (warn matches and --warn-only downgrades still PASS); it is not wx package, L1 mock, L2 H5 plugin, L3 devtools simulator, or L4 device acceptance.',
+    'Output safety: --out refuses to overwrite existing files unless --force and never writes over scanned input files (including symlink/junction/hardlink aliases), nor scanned-extension outputs inside scanned input directories; use a temp directory for trial runs.',
     '',
     'Exit codes:',
     '  0  no error-severity violations',
     '  1  error-severity violations found, or the scan covered zero files',
-    '  2  invalid CLI arguments or input path errors',
+    '  2  invalid CLI arguments, input path errors, or unsafe --out paths',
   ].join('\n');
+}
+
+function pathIsInside(parent, child) {
+  const rel = path.relative(parent, child);
+  return rel.length > 0 && !rel.startsWith('..') && !path.isAbsolute(rel);
+}
+
+function realpathNativeOrNull(absPath) {
+  try {
+    return fs.realpathSync.native(absPath);
+  } catch {
+    try {
+      return fs.realpathSync(absPath);
+    } catch {
+      return null;
+    }
+  }
+}
+
+function canonicalizeOutputPath(absPath, depth = 0) {
+  const resolved = path.resolve(absPath);
+  if (depth > 40) return resolved;
+  let lstat = null;
+  try {
+    lstat = fs.lstatSync(resolved);
+  } catch (err) {
+    if (err.code !== 'ENOENT' && err.code !== 'ENOTDIR') throw err;
+  }
+  if (lstat) {
+    const real = realpathNativeOrNull(resolved);
+    if (real) return real;
+    if (lstat.isSymbolicLink()) {
+      try {
+        const linkTarget = fs.readlinkSync(resolved);
+        const targetAbs = path.resolve(path.dirname(resolved), linkTarget);
+        return canonicalizeOutputPath(targetAbs, depth + 1);
+      } catch {
+        return resolved;
+      }
+    }
+    return resolved;
+  }
+  const parent = path.dirname(resolved);
+  if (parent === resolved) return resolved;
+  return path.join(canonicalizeOutputPath(parent, depth + 1), path.basename(resolved));
+}
+
+function isSameFileIdentity(statA, statB) {
+  if (!statA || !statB) return false;
+  if (statA.ino === 0 || statB.ino === 0) return false;
+  return statA.dev === statB.dev && statA.ino === statB.ino;
+}
+
+function collectInputFileTargets(inputs, cwd) {
+  const out = [];
+  const seen = new Set();
+  const visitedDirs = new Set();
+  const extensions = new Set(DEFAULT_EXTENSIONS);
+  for (const input of inputs) {
+    if (typeof input !== 'string' || input.length === 0) continue;
+    try {
+      collectFilesFromTarget(input, cwd, extensions, out, seen, true, visitedDirs);
+    } catch {
+      // Missing/unreadable inputs are surfaced as input errors by checkWxSources.
+    }
+  }
+  return out;
+}
+
+function resolveOutputTarget(outArg, inputs, cwd, force) {
+  const outAbs = path.resolve(cwd, outArg);
+  let outStat = null;
+  try {
+    outStat = fs.statSync(outAbs);
+  } catch (err) {
+    if (err.code !== 'ENOENT') return { error: `cannot inspect --out path ${outArg} (${err.code || err.message})` };
+  }
+  if (outStat && outStat.isDirectory()) return { error: `--out path is a directory: ${outArg}` };
+  if (outStat && !outStat.isFile()) return { error: `--out path is not a regular file: ${outArg}` };
+
+  let outCanonical;
+  try {
+    outCanonical = canonicalizeOutputPath(outAbs);
+  } catch (err) {
+    return { error: `cannot inspect --out path ${outArg} (${err.code || err.message})` };
+  }
+
+  const refuseSource = (label) => ({ error: `refusing to write --out over input source file: ${label}` });
+
+  for (const input of inputs) {
+    if (typeof input !== 'string' || input.length === 0) continue;
+    const inAbs = path.resolve(cwd, input);
+    let inStat;
+    try {
+      inStat = fs.statSync(inAbs);
+    } catch {
+      continue;
+    }
+    const inReal = safeRealpath(inAbs);
+    if (inStat.isFile()) {
+      if (outAbs === inAbs || outCanonical === inReal || outCanonical === inAbs) return refuseSource(input);
+      if (outStat && isSameFileIdentity(outStat, inStat)) return refuseSource(input);
+    } else if (inStat.isDirectory()) {
+      const inside = pathIsInside(inAbs, outAbs)
+        || pathIsInside(inReal, outCanonical)
+        || pathIsInside(inAbs, outCanonical)
+        || pathIsInside(inReal, outAbs);
+      if (inside) {
+        const outExt = path.extname(outAbs).toLowerCase();
+        const canonicalExt = path.extname(outCanonical).toLowerCase();
+        if (DEFAULT_EXTENSIONS.includes(outExt) || DEFAULT_EXTENSIONS.includes(canonicalExt)) {
+          return { error: `refusing to write --out inside scanned input directory with a scanned extension: ${outArg}` };
+        }
+      }
+    }
+  }
+
+  if (outStat) {
+    for (const fileAbs of collectInputFileTargets(inputs, cwd)) {
+      let fileStat;
+      try {
+        fileStat = fs.statSync(fileAbs);
+      } catch {
+        continue;
+      }
+      if (!fileStat.isFile()) continue;
+      const relFile = normalizeRelativePath(path.relative(cwd, fileAbs)) || fileAbs;
+      if (outAbs === fileAbs || outCanonical === safeRealpath(fileAbs)) return refuseSource(relFile);
+      if (isSameFileIdentity(outStat, fileStat)) {
+        return { error: `refusing to write --out over input source file (same file identity / hardlink alias of ${relFile}): ${outArg}` };
+      }
+    }
+  }
+
+  if (outStat && !force) {
+    return { error: `refusing to overwrite existing --out file: ${outArg} (pass --force to overwrite; use a temp dir for trial runs)` };
+  }
+  return { outAbs };
 }
 
 export function runCli(argv, io = {}) {
@@ -861,6 +1613,16 @@ export function runCli(argv, io = {}) {
     }
   }
 
+  let outAbs = null;
+  if (opts.out) {
+    const outCheck = resolveOutputTarget(opts.out, opts.inputs, cwd, opts.force);
+    if (outCheck.error) {
+      stderr.write(`[wx-ir-audit] output error: ${outCheck.error}\n`);
+      return EXIT_USAGE_ERROR;
+    }
+    outAbs = outCheck.outAbs;
+  }
+
   let report;
   try {
     report = checkWxSources({
@@ -875,9 +1637,8 @@ export function runCli(argv, io = {}) {
     return EXIT_USAGE_ERROR;
   }
 
-  if (opts.out) {
+  if (outAbs) {
     try {
-      const outAbs = path.resolve(cwd, opts.out);
       fs.mkdirSync(path.dirname(outAbs), { recursive: true });
       fs.writeFileSync(outAbs, `${JSON.stringify(report, null, 2)}\n`, 'utf8');
     } catch (err) {
@@ -893,6 +1654,7 @@ export function runCli(argv, io = {}) {
   if (report.parseFallbackCount > 0) {
     stderr.write(`[wx-ir-audit] info: ${report.parseFallbackCount} file(s) used Acorn tokenizer fallback because full AST parsing failed (reported token violations above; parse fallback itself is non-blocking).\n`);
   }
+  stdout.write('[wx-ir-audit] evidence boundary: static source scan only; PASS means no error-severity configured pattern matched (warn matches and --warn-only do not block PASS); not wx platform acceptance (not wx package build, L1 browser mock, L2 H5 plugin preview, L3 devtools simulator, or L4 real-device evidence).\n');
   if (report.scannedNothing) {
     stdout.write(`[wx-ir-audit] FAIL: no files scanned (filesScanned=0, skipped=${report.skippedFiles}); refusing to report PASS for an empty scan.\n`);
     return EXIT_VIOLATIONS;
