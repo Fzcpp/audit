@@ -2,6 +2,7 @@
 // Pure ESM (runs in Node and browser); reuses src/runtime/templates.mjs and src/ir/container.mjs.
 
 import {
+  computeFieldLayout,
   normalizeTemplateDescriptor,
 } from '../../src/runtime/templates.mjs';
 import { isAir1Source, normalizeAir1Bundle } from './air1-loader-adapter.mjs';
@@ -10,6 +11,7 @@ import { V_OFFSETS, V_FLOATS } from './batch/instance-layout.mjs';
 
 export const TEMPLATE_SPEC_FORMAT = 'mountir-bundle/1';
 export const NODE_KINDS = Object.freeze(['rect', 'ring', 'gradient', 'progress', 'text']);
+const NODE_KIND_SET = new Set(NODE_KINDS);
 
 const DEFAULT_RADII = 0;
 const WHITE = Object.freeze([1, 1, 1, 1]);
@@ -158,38 +160,72 @@ function normalizeSlotOnNode(rawSlot, node, templateName) {
 function normalizeNode(raw, index, templateName, paramRows) {
   if (!raw || typeof raw !== 'object') throw new TypeError(`template '${templateName}' node[${index}] must be object`);
   const kind = raw.kind || 'rect';
-  if (!NODE_KINDS.includes(kind)) throw new Error(`template '${templateName}' node[${index}]: unsupported kind '${kind}'`);
+  if (!NODE_KIND_SET.has(kind)) throw new Error(`template '${templateName}' node[${index}]: unsupported kind '${kind}'`);
   const id = raw.id || `node-${index}`;
+  // Labels are formatted only when a property is present (box always formats
+  // one `node '<id>' box` label), avoiding the pre-M321 eager label strings
+  // for default-only nodes; failures still produce identical messages.
+  const label = (suffix) => `node '${id}' ${suffix}`;
   const box = assertBox(raw.box, `node '${id}' box`);
+  // Field evaluation follows the pre-M321 object-literal order exactly so
+  // validation errors and getter reads keep their precedence: group,
+  // scissorId, radii, insets, colors, opacities, visible, progress, text,
+  // fontSize, charAdvance, align, maxChars, textColor, prototypeTextBlock.
+  // Each color-ish raw property is read once here (base also read them once).
+  // raw.text is read once and converted once, unlike base which re-read it in
+  // the maxChars fallback and called String() again (see M321 getter pin).
+  const group = raw.group || 'root';
+  const scissorId = assertNonNegInt(raw.scissorId !== undefined ? raw.scissorId : 0, 'scissorId');
+  const radii = raw.radii !== undefined ? raw.radii : DEFAULT_RADII;
+  const insets = raw.insets !== undefined ? raw.insets : 2;
+  const rawColor = raw.color;
+  const color = rawColor === undefined || rawColor === null ? DEFAULT_NODE_COLOR : assertColor(rawColor, label('color'));
+  const rawTrackColor = raw.trackColor;
+  const trackColor = rawTrackColor === undefined || rawTrackColor === null ? DEFAULT_TRACK_COLOR : assertColor(rawTrackColor, label('trackColor'));
+  const rawFillColor = raw.fillColor;
+  const fillColor = rawFillColor === undefined || rawFillColor === null ? DEFAULT_FILL_COLOR : assertColor(rawFillColor, label('fillColor'));
+  const opacity = raw.opacity !== undefined ? finite(raw.opacity, label('opacity')) : 1;
+  const visibleOpacity = raw.visibleOpacity !== undefined ? finite(raw.visibleOpacity, label('visibleOpacity')) : 1;
+  const visible = raw.visible !== undefined ? Boolean(raw.visible) : true;
+  const initialProgress = raw.progress !== undefined ? finite(raw.progress, label('progress')) : 1;
+  const rawText = raw.text;
+  const text = rawText !== undefined ? String(rawText) : '';
+  const fontSize = raw.fontSize !== undefined ? finite(raw.fontSize, label('fontSize')) : 20;
+  const charAdvance = raw.charAdvance !== undefined ? finite(raw.charAdvance, label('charAdvance')) : undefined;
+  const align = raw.align || 'center';
+  const maxChars = raw.maxChars !== undefined ? assertNonNegInt(raw.maxChars, 'maxChars') : Math.max(1, rawText ? text.length : 0);
+  const rawTextColor = raw.textColor;
+  const textColor = rawTextColor === undefined || rawTextColor === null ? WHITE : assertColor(rawTextColor, label('textColor'));
+  const prototypeTextBlock = Boolean(raw.prototypeTextBlock);
+  if (initialProgress < 0 || initialProgress > 1) {
+    throw new RangeError(`node '${id}' progress must be in [0,1]`);
+  }
   const node = {
     index,
     id,
     kind,
-    group: raw.group || 'root',
-    scissorId: assertNonNegInt(raw.scissorId !== undefined ? raw.scissorId : 0, 'scissorId'),
+    group,
+    scissorId,
     box,
-    radii: raw.radii !== undefined ? raw.radii : DEFAULT_RADII,
-    insets: raw.insets !== undefined ? raw.insets : 2,
-    color: assertColor(raw.color, `node '${id}' color`) || DEFAULT_NODE_COLOR,
-    trackColor: assertColor(raw.trackColor, `node '${id}' trackColor`) || DEFAULT_TRACK_COLOR,
-    fillColor: assertColor(raw.fillColor, `node '${id}' fillColor`) || DEFAULT_FILL_COLOR,
-    opacity: finite(raw.opacity !== undefined ? raw.opacity : 1, `node '${id}' opacity`),
-    visibleOpacity: finite(raw.visibleOpacity !== undefined ? raw.visibleOpacity : 1, `node '${id}' visibleOpacity`),
-    visible: raw.visible !== undefined ? Boolean(raw.visible) : true,
-    initialProgress: raw.progress !== undefined ? finite(raw.progress, `node '${id}' progress`) : 1,
-    text: raw.text !== undefined ? String(raw.text) : '',
-    fontSize: finite(raw.fontSize !== undefined ? raw.fontSize : 20, `node '${id}' fontSize`),
-    charAdvance: raw.charAdvance !== undefined ? finite(raw.charAdvance, `node '${id}' charAdvance`) : undefined,
-    align: raw.align || 'center',
-    maxChars: raw.maxChars !== undefined ? assertNonNegInt(raw.maxChars, 'maxChars') : Math.max(1, (raw.text ? String(raw.text) : '').length),
-    textColor: assertColor(raw.textColor, `node '${id}' textColor`) || WHITE,
-    prototypeTextBlock: Boolean(raw.prototypeTextBlock),
+    radii,
+    insets,
+    color,
+    trackColor,
+    fillColor,
+    opacity,
+    visibleOpacity,
+    visible,
+    initialProgress,
+    text,
+    fontSize,
+    charAdvance,
+    align,
+    maxChars,
+    textColor,
+    prototypeTextBlock,
     gradientRow: -1,
     slots: [],
   };
-  if (node.initialProgress < 0 || node.initialProgress > 1) {
-    throw new RangeError(`node '${id}' progress must be in [0,1]`);
-  }
 
   if (kind === 'gradient') {
     const g = raw.gradient;
@@ -277,10 +313,10 @@ export function normalizeBundle(input) {
       throw new Error(`template '${name}' requires non-empty nodes array`);
     }
     const nodes = rt.nodes.map((n, i) => normalizeNode(n, i, name, paramRows));
-    const nodeIds = new Set();
+    const nodeById = new Map();
     for (const n of nodes) {
-      if (nodeIds.has(n.id)) throw new Error(`template '${name}' duplicate node id '${n.id}'`);
-      nodeIds.add(n.id);
+      if (nodeById.has(n.id)) throw new Error(`template '${name}' duplicate node id '${n.id}'`);
+      nodeById.set(n.id, n);
     }
 
     const slots = [];
@@ -308,12 +344,16 @@ export function normalizeBundle(input) {
       } else if (s.type === 'state') {
         fields.push({ name: s.stateFieldName, type: 'u32', default: s.initialValue });
         s.targets.forEach((t, ti) => {
-          const targetNode = nodes.find((n) => n.id === t.nodeId);
+          const targetNode = nodeById.get(t.nodeId);
           if (!targetNode) throw new Error(`state slot '${s.name}' target references unknown node '${t.nodeId}'`);
           if (t.kind === 'color') {
             t.states = t.states.map((c) => assertColor(c, `slot ${s.name} color state`));
-            const names = ['r', 'g', 'b', 'a'].map((ch) => `${s.name}__t${ti}_${ch}`);
-            names.forEach((fn, ci) => fields.push({ name: fn, type: 'f32', default: t.states[s.initialValue][ci] }));
+            const base = `${s.name}__t${ti}_`;
+            const names = [base + 'r', base + 'g', base + 'b', base + 'a'];
+            const init = t.states[s.initialValue];
+            for (let ci = 0; ci < 4; ci += 1) {
+              fields.push({ name: names[ci], type: 'f32', default: init[ci] });
+            }
             t.fields = names;
           } else {
             t.states = t.states.map((v) => {
@@ -348,13 +388,8 @@ export function normalizeBundle(input) {
     });
 
     if (stateDescriptors.length > 0) {
-      const pass1 = normalizeTemplateDescriptor({
-        templateId,
-        componentShapeKey,
-        skeletonElementCount: nodes.length,
-        fields,
-        slots: baseSlotsDescriptor,
-      });
+      // Layout-only pass1: state patch entries only consume field blockOffsets.
+      const pass1 = computeFieldLayout(fields, templateId);
       for (let i = 0; i < slots.length; i += 1) {
         const s = slots[i];
         if (s.type !== 'state') continue;
