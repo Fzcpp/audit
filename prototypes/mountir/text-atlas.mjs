@@ -23,9 +23,9 @@ export const ATLAS_CHARSET = Array.from(
   (_, i) => String.fromCharCode(ATLAS_FIRST_CODE + i),
 );
 export const ATLAS_GLYPH_COUNT = ATLAS_CHARSET.length;
-export const ATLAS_FONT_SIZE = 24;
-export const ATLAS_CELL_W = 16;
-export const ATLAS_CELL_H = 36;
+export const ATLAS_FONT_SIZE = 48;
+export const ATLAS_CELL_W = ATLAS_FONT_SIZE * 2 / 3;
+export const ATLAS_CELL_H = ATLAS_FONT_SIZE * 3 / 2;
 export const ATLAS_COLS = 16;
 export const ATLAS_ROWS = Math.ceil(ATLAS_GLYPH_COUNT / ATLAS_COLS);
 export const ATLAS_WIDTH = ATLAS_COLS * ATLAS_CELL_W;

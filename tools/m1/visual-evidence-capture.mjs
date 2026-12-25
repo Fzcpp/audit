@@ -92,7 +92,7 @@ const BOX_TOLERANCE_PX = 0.5;
 // scalars feed computeTextSlotGeometry; advances are never read here.
 const FALLBACK_GLYPH_METRICS = Object.freeze(createFallbackGlyphMetrics());
 // Atlas bake baseline offset below the cell middle (text-atlas.mjs bake:
-// baselineY = origin.y + ATLAS_CELL_H/2 + ATLAS_FONT_SIZE*0.35 at 24px).
+// baselineY = origin.y + ATLAS_CELL_H/2 + ATLAS_FONT_SIZE*0.35).
 const ATLAS_BASELINE_OFFSET = ATLAS_CELL_H / 2 + ATLAS_FONT_SIZE * 0.35;
 export const DOM_MIRROR_TEXT_GOLDEN_SOURCE = 'runner-authored DOM mirror of the frozen preset scene with M297 preset-slot text geometry (per-character absolute spans via computeTextSlotGeometry, Consolas bold atlas font), rendered by the local Chrome DOM engine in this run (same-browser synthetic reference); NOT the official golden corpus of docs/06 §2.1/§2.4 — the formal gate still requires an official golden on the same game source';
 
@@ -295,7 +295,7 @@ function px(v, label) {
 // M297: DOM-mirror text now follows preset slot geometry. Each text node is
 // emitted as one absolutely-positioned span per character slot, positioned with
 // computeTextSlotGeometry (quadW/quadH/stepX/baseX/startY from the shared atlas
-// metrics: 24px font, 16x36 cells) instead of CSS-flex centering of the whole
+// metrics) instead of CSS-flex centering of the whole
 // string. mountIR centers the whole maxChars slot segment and anchors each
 // glyph at baseX + i*stepX, skipping code points outside the 0x20..0x7e atlas;
 // flex centering by actual string length shifted e.g. a single crown digit by
@@ -303,7 +303,7 @@ function px(v, label) {
 // Consolas bold font family the glyph atlas bakes with (ATLAS_FONT).
 // Vertical placement is calibrated in-page (see captureDomMirrorArm): spans
 // are nudged so their measured alphabetic baseline lands where the atlas quad
-// puts it (startY + (cellH/2+24*0.35)*scale).
+// puts it (startY + (cellH/2+ATLAS_FONT_SIZE*0.35)*scale).
 // M297 R1: text boxes collected under overflow:hidden ancestors (the cardTile
 // scissor wrapper and #stage) are clipped against every clipping ancestor's
 // rect in computeVsChromeMetrics; boxes with no visible intersection are
@@ -1196,7 +1196,7 @@ async function captureMountirArm({ browser, origin, protoPath, dpr, scenario, sh
 // M297 vertical calibration (in-page, before measuring): each per-slot span is
 // flex-centered inside its quad box, whose glyph baseline then follows the CSS
 // line box rather than the atlas quad. mountIR's candidate glyphs sit with
-// their alphabetic baseline at startY + (ATLAS_CELL_H/2 + 24*0.35)*scale (the
+// their alphabetic baseline at startY + (ATLAS_CELL_H/2 + ATLAS_FONT_SIZE*0.35)*scale (the
 // bake baseline scaled into the quad). The calibration nudges every span so
 // its measured canvas baseline (fontBoundingBoxAscent on the same font
 // string) lands on that target, then exposure continues unchanged.
