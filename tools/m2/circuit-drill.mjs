@@ -23,17 +23,22 @@
 //      explicitly noisy evidence — a verdict never rests on them
 //      alone (see probe.timingCaliber).
 //
-// The browser-driven arm is an interface only: runBrowserCircuitDrill
-// refuses to launch anything unless explicitly opted in, and even
-// then it only reports `not-run` — driving a real page needs a host
-// driver (slot + page injection) that is out of scope here. Default
-// tests never start Chrome. This tool never writes reports/ and
-// never relaxes a hard-gate threshold; its verdicts are its own.
+// The browser-driven arm is wired to tools/m2/circuit-drill-browser.mjs
+// (M352): lazily imported when a driver is requested, it runs the REAL
+// runtime modules in a real browser page on performance.now(), leases
+// one .team/slots slot by atomic wx create + rename release, and fails
+// closed to `not-run` when no browser driver is resolvable. The pure-Node
+// fake-clock drill stays the primary evidence; `--browser` adds the real
+// browser negative drill. Default tests never start Chrome. This tool
+// never writes reports/ and never relaxes a hard-gate threshold; its
+// verdicts are its own.
 //
-// CLI exit codes: 0 = every check passed, 1 = drill ran and failed
-// (including --skip-probe, which deliberately fails closed), 2 = bad
-// arguments (unknown flag, missing/invalid value, or --browser with
-// no page driver). A `not-run` browser arm is never a pass.
+// CLI exit codes: 0 = every check passed (with --browser, the browser arm
+// must also be `driven` and all-green), 1 = drill ran and failed
+// (including --skip-probe, which deliberately fails closed, and a
+// `--browser` request that cannot resolve/launch a browser — honest
+// non-zero, never a fake pass), 2 = bad arguments (unknown flag,
+// missing/invalid option value). A `not-run` browser arm is never a pass.
 
 import fs from 'node:fs';
 import path from 'node:path';
@@ -621,7 +626,7 @@ export function runNodeCircuitDrill(options = {}) {
     },
     probe,
     checks,
-    browser: browserArmNotRun('node drill does not launch a browser; pass --browser to request the (currently interface-only) browser arm'),
+    browser: browserArmNotRun('node drill does not launch a browser; pass --browser to request the real browser driver arm (tools/m2/circuit-drill-browser.mjs)'),
   };
 }
 
@@ -702,31 +707,62 @@ export function runWindowResetDrill(options = {}) {
 
 function browserArmNotRun(reason) {
   return {
+    schemaVersion: CIRCUIT_DRILL_SCHEMA_VERSION,
+    mode: 'browser',
+    ok: false,
     status: 'not-run',
     requested: false,
     reason: String(reason),
-    note: 'browser arm is interface-only in this tool: a real page drive requires a host driver (slot + injected page) out of scope for the pure-Node drill; this state must never be read as a browser pass',
+    checks: [],
+    note: 'browser arm is fail-closed: a not-run state is never a pass; the real browser driver lives in tools/m2/circuit-drill-browser.mjs and is requested via --browser or an explicit driver',
   };
 }
 
-// Browser arm interface. Deliberately fail-closed: without an
-// explicit opt-in driver callback it reports not-run rather than
-// silently skipping. When opted in, the caller supplies
-// `drivePage({ TierController, metrics, clock })` (expected to run
-// inside a real page under a .team/slots 1-slot lease, rename-release,
-// never holding chrome.lock — see AGENTS.md §5). This module itself
-// never launches Chrome, never touches .team/, and its default tests
-// never call the opted-in path.
+function isPlainishRecord(value) {
+  return value !== null && typeof value === 'object' && !Array.isArray(value);
+}
+
+function browserArmRequested(o) {
+  if (!isPlainishRecord(o)) return false;
+  if (o.realBrowser === true) return true;
+  if (o.browser !== undefined && o.browser !== null) return true;
+  if (o.browserDriver !== undefined && o.browserDriver !== null) return true;
+  if (o.chromium !== undefined && o.chromium !== null) return true;
+  if (typeof o.launchBrowser === 'function') return true;
+  if (typeof o.loadChromium === 'function') return true;
+  if (isPlainishRecord(o.slot) && typeof o.slot.teamDir === 'string' && o.slot.teamDir) return true;
+  if (typeof o.teamDir === 'string' && o.teamDir) return true;
+  if (typeof o.typoraRoot === 'string' && o.typoraRoot) return true;
+  return false;
+}
+
+// Browser arm. Fail-closed by construction:
+//   - `{ drivePage }` keeps the original injectable callback interface
+//     (caller supplies drivePage({ TierController, metrics, clock }) and the
+//     returned `{ checks }` are validated fail-closed);
+//   - `{ realBrowser: true }` (used by CLI --browser) or an injected
+//     browser/chromium/slot/typoraRoot delegates to tools/m2/circuit-drill-browser.mjs,
+//     which lazily resolves a real browser driver, leases one .team/slots slot
+//     (atomic wx create, rename release, never chrome.lock), closes
+//     context/browser in finally, and reports not-run / driver-error /
+//     invalid-result with ok=false when it cannot genuinely run;
+//   - with neither, this function refuses to launch anything and reports
+//     not-run (never a pass). Default tests never call the real path.
 export async function runBrowserCircuitDrill(options = {}) {
   const o = isPlainishObject(options) ? options : {};
   const drivePage = typeof o.drivePage === 'function' ? o.drivePage : null;
   if (!drivePage) {
+    if (browserArmRequested(o)) {
+      const mod = await import('./circuit-drill-browser.mjs');
+      return mod.runCircuitDrillBrowserDriver(o);
+    }
     return {
       schemaVersion: CIRCUIT_DRILL_SCHEMA_VERSION,
       mode: 'browser',
       ok: false,
       status: 'not-run',
-      reason: 'no page driver supplied (pass { drivePage } to opt in); refusing to launch a browser implicitly',
+      requested: false,
+      reason: 'no page driver supplied (pass { drivePage }, or { realBrowser: true } / { browser } / --browser); refusing to launch a browser implicitly',
       checks: [{ id: 'browser-driven', ok: false, detail: 'not-run: no drivePage callback supplied' }],
     };
   }
@@ -740,6 +776,7 @@ export async function runBrowserCircuitDrill(options = {}) {
       mode: 'browser',
       ok: false,
       status: 'invalid-result',
+      requested: true,
       reason: 'page driver returned no { checks: [...] } result (fail-closed)',
       checks: [{ id: 'browser-driven', ok: false, detail: 'page driver result missing checks array' }],
     };
@@ -754,6 +791,7 @@ export async function runBrowserCircuitDrill(options = {}) {
     mode: 'browser',
     ok: checks.length > 0 && checks.every((c) => c.ok),
     status: 'driven',
+    requested: true,
     checks,
     raw: { ...raw, checks: undefined },
   };
@@ -774,6 +812,37 @@ export function buildCircuitDrillSection(nodeResult, windowResult, browserResult
   const browser = browserResult && typeof browserResult === 'object'
     ? browserResult
     : browserArmNotRun('no browser result supplied');
+  const browserChecks = Array.isArray(browser.checks)
+    ? browser.checks.map((c) => ({
+        id: c && c.id ? String(c.id) : 'unknown',
+        ok: Boolean(c && c.ok === true),
+        detail: c && c.detail !== undefined ? String(c.detail) : '',
+      }))
+    : [];
+  const browserRequested = browser.requested === true;
+  const browserStatus = browser.status || 'not-run';
+  // Defense-in-depth: browserOk is true only when the arm actually ran
+  // (status === 'driven'), reported ok, and carries a non-empty all-green
+  // check list. A contradictory { status: 'not-run', ok: true } arm can
+  // never leak browserOk/overallOk.
+  const browserOk = browserStatus === 'driven'
+    && browser.ok === true
+    && browserChecks.length > 0
+    && browserChecks.every((c) => c.ok === true);
+  const nodeOk = nodeResult.ok === true;
+  const windowOk = win.ok === true;
+  const summaryOk = nodeOk && windowOk;
+  const overallOk = summaryOk && (!browserRequested || browserOk);
+  const browserOut = {
+    status: browserStatus,
+    ok: browserOk,
+    requested: browserRequested,
+    reason: browser.reason || null,
+    checks: browserChecks,
+  };
+  for (const key of ['stage', 'driver', 'schemaVersion', 'slot', 'cleanup', 'environment', 'pageErrors', 'consoleErrors', 'readback', 'metrics', 'probe', 'drill', 'raw']) {
+    if (browser[key] !== undefined) browserOut[key] = browser[key];
+  }
   const allChecks = [
     ...nodeResult.checks.map((c) => ({ id: c.id, ok: c.ok === true, detail: c.detail, source: 'node' })),
     ...win.checks.map((c) => ({ id: c.id, ok: c.ok === true, detail: c.detail, source: 'window' })),
@@ -781,10 +850,13 @@ export function buildCircuitDrillSection(nodeResult, windowResult, browserResult
   return {
     schemaVersion: CIRCUIT_DRILL_SCHEMA_VERSION,
     summary: {
-      ok: nodeResult.ok === true && win.ok === true,
-      nodeOk: nodeResult.ok === true,
-      windowOk: win.ok === true,
-      browserStatus: browser.status || 'not-run',
+      ok: summaryOk,
+      nodeOk,
+      windowOk,
+      browserStatus,
+      browserRequested,
+      browserOk,
+      overallOk,
       probeSkipped: Boolean(nodeResult.probe && nodeResult.probe.skipped === true),
       checkCount: allChecks.length,
       failedChecks: allChecks.filter((c) => !c.ok).map((c) => c.id),
@@ -794,12 +866,7 @@ export function buildCircuitDrillSection(nodeResult, windowResult, browserResult
     metrics: nodeResult.metrics || null,
     probe: nodeResult.probe || null,
     windowDrill: { ok: win.ok === true, checks: win.checks },
-    browser: {
-      status: browser.status || 'not-run',
-      ok: browser.ok === true,
-      reason: browser.reason || null,
-      checks: Array.isArray(browser.checks) ? browser.checks : [],
-    },
+    browser: browserOut,
     checks: allChecks,
     fieldNotes: {
       'drill.forcedL3Events': 'per-event {index, atMs, tier, reasonCode, pinnedL3, circuitOpened, blocked, l3EventsInWindow} from the real runtime fallbackToL3 path under a fake clock',
@@ -809,7 +876,10 @@ export function buildCircuitDrillSection(nodeResult, windowResult, browserResult
       'probe.rows[].medianMsPerCall': 'wall-clock median, secondary/noisy evidence only; verdicts never rest on timings alone',
       'config.slotIdLabel vs drill.slotId': 'slotIdLabel is a display label only (DEFAULT_DRILL.slotIdLabel); drill.slotId is the real InstanceStore-assigned id TierController keys state by — do not correlate the label with controller state',
       'probe.status/skipped': 'when --skip-probe is passed the probe is not measured, probe checks fail closed and summary.ok is false; summary.probeSkipped mirrors this',
-      'browser.status': 'not-run unless a host page driver was explicitly supplied; not-run is never a pass; CLI --browser without a driver exits 2 (usage error)',
+      'browser.status': 'not-run unless a real browser driver actually ran and produced a valid readback; not-run is never a pass; --browser without a resolvable browser exits 1 (fail-closed, honest non-zero), never a pass',
+      'browser.checks': 'browser-* checks are re-evaluated in Node from raw page observations + readback hook; browser.ok is true only when status=driven and every check is ok',
+      'browser.raw/probe': 'raw in-page observations from the real runtime modules on performance.now(); probe deterministic counters are primary evidence, timings secondary only',
+      'summary.browserRequested/browserOk/overallOk': 'overallOk = nodeOk && windowOk && (!browserRequested || browserOk); browserOk requires browserStatus === driven, browser.ok === true and a non-empty all-green browserChecks list; CLI exit 0 requires overallOk',
     },
   };
 }
@@ -850,52 +920,62 @@ export function parseArgs(argv = process.argv.slice(2)) {
 export const CIRCUIT_DRILL_USAGE = 'Usage: node tools/m2/circuit-drill.mjs [--json] [--out <file>] [--step-ms <n>] [--reason-code <n>] [--skip-probe] [--browser]';
 
 if (process.argv[1] && path.resolve(process.argv[1]) === path.resolve(fileURLToPath(import.meta.url))) {
-  let opts;
-  try {
-    opts = parseArgs(process.argv.slice(2));
-    // --browser can only be satisfied by an injected page driver,
-    // which this CLI does not have; requesting it is a usage error,
-    // not a not-run pass.
-    if (opts.browser && !opts.help) {
-      throw new Error('--browser requested but this CLI has no page driver (browser arm is interface-only; supply a host driver via runBrowserCircuitDrill({ drivePage }))');
-    }
-  } catch (err) {
-    console.error(err && err.message ? err.message : String(err));
-    process.exit(2);
-  }
-  if (opts.help) {
-    console.log(CIRCUIT_DRILL_USAGE);
-    process.exit(0);
-  }
-  try {
-    const drillOptions = {
-      stepMs: opts.stepMs,
-      forcedReasonCode: opts.forcedReasonCode,
-      skipProbe: opts.skipProbe,
-    };
-    const nodeResult = runNodeCircuitDrill(drillOptions);
-    const windowResult = runWindowResetDrill({ forcedReasonCode: opts.forcedReasonCode });
-    const browserResult = browserArmNotRun('browser arm not requested (--browser not passed)');
-    const section = buildCircuitDrillSection(nodeResult, windowResult, browserResult);
-    const report = { circuitDrill: section };
-    const text = JSON.stringify(report, null, 2);
-    if (opts.out) {
-      fs.mkdirSync(path.dirname(opts.out), { recursive: true });
-      const tmp = `${opts.out}.tmp`;
-      fs.writeFileSync(tmp, `${text}\n`, 'utf8');
-      fs.renameSync(tmp, opts.out);
-    } else {
-      console.log(text);
-    }
-    process.exit(section.summary.ok ? 0 : 1);
-  } catch (err) {
-    // Invalid option values (RangeError from normalizeDrillOptions)
-    // are usage errors: exit 2, matching the documented contract.
-    if (err instanceof RangeError) {
-      console.error(err.message);
+  (async () => {
+    let opts;
+    try {
+      opts = parseArgs(process.argv.slice(2));
+    } catch (err) {
+      console.error(err && err.message ? err.message : String(err));
       process.exit(2);
     }
-    console.error(err && err.stack ? err.stack : String(err));
-    process.exit(1);
-  }
+    if (opts.help) {
+      console.log(CIRCUIT_DRILL_USAGE);
+      process.exit(0);
+    }
+    try {
+      const drillOptions = {
+        stepMs: opts.stepMs,
+        forcedReasonCode: opts.forcedReasonCode,
+        skipProbe: opts.skipProbe,
+      };
+      const nodeResult = runNodeCircuitDrill(drillOptions);
+      const windowResult = runWindowResetDrill({ forcedReasonCode: opts.forcedReasonCode });
+      let browserResult;
+      if (opts.browser) {
+        // Real browser arm (M352): lazy driver module; unavailable browser /
+        // slot / driver failure yields not-run or driver-error with ok=false
+        // and exit 1 (honest non-zero, never a fabricated pass).
+        browserResult = await runBrowserCircuitDrill({
+          realBrowser: true,
+          drillOptions: {
+            forcedReasonCode: opts.forcedReasonCode,
+            skipProbe: opts.skipProbe,
+          },
+        });
+      } else {
+        browserResult = browserArmNotRun('browser arm not requested (--browser not passed)');
+      }
+      const section = buildCircuitDrillSection(nodeResult, windowResult, browserResult);
+      const report = { circuitDrill: section };
+      const text = JSON.stringify(report, null, 2);
+      if (opts.out) {
+        fs.mkdirSync(path.dirname(opts.out), { recursive: true });
+        const tmp = `${opts.out}.tmp`;
+        fs.writeFileSync(tmp, `${text}\n`, 'utf8');
+        fs.renameSync(tmp, opts.out);
+      } else {
+        console.log(text);
+      }
+      process.exit(section.summary.overallOk ? 0 : 1);
+    } catch (err) {
+      // Invalid option values (RangeError from normalizeDrillOptions)
+      // are usage errors: exit 2, matching the documented contract.
+      if (err instanceof RangeError) {
+        console.error(err.message);
+        process.exit(2);
+      }
+      console.error(err && err.stack ? err.stack : String(err));
+      process.exit(1);
+    }
+  })();
 }
