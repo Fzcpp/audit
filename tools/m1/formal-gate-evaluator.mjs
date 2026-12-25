@@ -13,11 +13,13 @@ import {
   validateM1ReportSchema,
   M1_FORMAL_GATE_FIELDS,
   M1_FORMAL_VERIFIED_FIELDS,
+  M1_FORMAL_GOLDEN_KIND,
 } from './formal-gate-schema.mjs';
 
 export {
   M1_FORMAL_GATE_FIELDS,
   M1_FORMAL_VERIFIED_FIELDS,
+  M1_FORMAL_GOLDEN_KIND,
 };
 
 export const M1_FORMAL_VERDICT_SCHEMA_VERSION = 'audit-m1-formal-gate-verdict/1';
@@ -90,6 +92,8 @@ export function renderM1FormalVerdictMarkdown(verdict) {
   lines.push(`- 裁决 schema：\`${M1_FORMAL_VERDICT_SCHEMA_VERSION}\``);
   lines.push(`- 报告 schema：\`${safeText(v.reportSchemaVersion ?? '—')}\`（校验 ${schema.ok === true ? '通过' : `失败 ${safeText(schema.errorCount ?? 0)} 项`}）`);
   lines.push(`- 窗口：windowValid=${safeText(windowInfo.windowValid)}，exclusiveWindow=${safeText(windowInfo.exclusiveWindow)}，source=${safeText(windowInfo.source)}，outerMetaPresent=${safeText(windowInfo.outerMetaPresent)}`);
+  const golden = isPlainObject(v.disclosure) && isPlainObject(v.disclosure.golden) ? v.disclosure.golden : {};
+  lines.push(`- golden：provenance=${safeText(ownValue(golden, 'provenance') ?? '—')}，goldenKind=${safeText(ownValue(golden, 'goldenKind') ?? '—')}`);
   lines.push(`- 门统计：共 ${safeText(summary.totalCount ?? 0)} 项，pass=${safeText(summary.passedCount ?? 0)}，fail=${safeText(summary.failedCount ?? 0)}，not-measured=${safeText(summary.notMeasuredCount ?? 0)}，notApplicable=${safeText(summary.notApplicableCount ?? 0)}，missing=${safeText(summary.missingCount ?? 0)}，partial=${safeText(summary.partial)}`);
   if (reasons.length === 0) {
     lines.push('- 拒绝原因：无');
@@ -170,12 +174,28 @@ export function evaluateM1FormalGateReport(report, options = {}) {
   const notMeasuredGates = gates.filter((g) => isPlainObject(g) && g.status === 'not-measured');
   const notApplicableGates = gates.filter((g) => isPlainObject(g) && g.status === 'notApplicable');
 
+  const extras = readReportExtras(safeReport);
+  const goldenDisclosure = isPlainObject(extras.golden) ? extras.golden : null;
+  const goldenProvenance = goldenDisclosure && typeof ownValue(goldenDisclosure, 'provenance') === 'string'
+    ? ownValue(goldenDisclosure, 'provenance')
+    : null;
+  const goldenKind = goldenDisclosure && typeof ownValue(goldenDisclosure, 'goldenKind') === 'string'
+    ? ownValue(goldenDisclosure, 'goldenKind')
+    : null;
+
   const rejectedReasons = [];
   if (!schema.ok) {
     rejectedReasons.push({
       code: 'schema-invalid',
       message: `M1 正式门报告 schema 校验失败（${schema.errorCount} 项）`,
       paths: schema.errors.map((e) => e.path),
+    });
+  }
+  if (goldenKind !== M1_FORMAL_GOLDEN_KIND) {
+    rejectedReasons.push({
+      code: 'golden-kind-invalid',
+      message: `vsChrome golden 必须是官方黄金语料（goldenKind=${JSON.stringify(M1_FORMAL_GOLDEN_KIND)}），当前 goldenKind=${goldenKind === null ? 'missing' : JSON.stringify(goldenKind)}；dom-mirror 等合成参考证据不得通过正式门`,
+      goldenKind,
     });
   }
   if (!outerMetaPresent) {
@@ -256,9 +276,10 @@ export function evaluateM1FormalGateReport(report, options = {}) {
     windowValid: windowInfo.windowValid,
     exclusiveWindow: windowInfo.exclusiveWindow,
     windowEvidenceSource: windowInfo.source,
+    goldenProvenance,
+    goldenKind,
   };
 
-  const extras = readReportExtras(safeReport);
   const gateDisclosure = isPlainObject(gateResult.disclosure) ? gateResult.disclosure : {};
   const disclosure = {
     rowT: gateDisclosure.rowT ?? null,
@@ -287,6 +308,7 @@ export function evaluateM1FormalGateReport(report, options = {}) {
     && windowInfo.exclusiveWindow === true
     && windowInfo.source === 'outerMeta-verified'
     && outerMetaPresent === true
+    && goldenKind === M1_FORMAL_GOLDEN_KIND
     && rejectedReasons.length === 0;
 
   const verdict = {

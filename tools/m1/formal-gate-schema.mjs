@@ -9,6 +9,10 @@ import { M1_THRESHOLDS, M1_GATE_IDS } from '../../src/perf-gate/evaluator.mjs';
 export const M1_FORMAL_SCHEMA_VERSION = 'audit-m1-formal-gate-report/1';
 export const M1_FORMAL_REPORT_KIND = 'audit-m1-formal-gate-report';
 export const M1_FORMAL_MILESTONE = 'M1';
+// 正式 vsChrome 门只能对官方黄金语料（原版 Chrome 渲染同一游戏源码，M335
+// official-golden-capture.mjs 的 OFFICIAL_GOLDEN_KIND 口径）求差；capture
+// runner 自产的 dom-mirror 合成参考证据永远不得静默充当正式 golden。
+export const M1_FORMAL_GOLDEN_KIND = 'official-golden';
 
 export const M1_FORMAL_EVIDENCE_LAYER_KEYS = Object.freeze([
   'measured',
@@ -239,6 +243,7 @@ const VERIFIED_FIELDS = [
   'disclosure.dprReadback.2.renderScale',
   'disclosure.golden',
   'disclosure.golden.provenance',
+  'disclosure.golden.goldenKind',
   'disclosure.glCounting',
   'disclosure.glCounting.source',
   'disclosure.glCounting.threeExcluded',
@@ -885,6 +890,18 @@ function validateDisclosure(report, err) {
           err('disclosure.golden.provenance', 'invalid-value', 'golden 只能溯源原版 Chrome：provenance 必须等于 "official-chrome"');
         }
       }
+      const kindField = requireField(goldenField.value, 'goldenKind', 'disclosure.golden.goldenKind', err);
+      if (kindField) {
+        if (typeof kindField.value !== 'string') {
+          err('disclosure.golden.goldenKind', 'invalid-type', 'disclosure.golden.goldenKind 必须为字符串');
+        } else if (kindField.value !== M1_FORMAL_GOLDEN_KIND) {
+          err(
+            'disclosure.golden.goldenKind',
+            'invalid-value',
+            `golden 必须是官方黄金语料：goldenKind 必须等于 ${JSON.stringify(M1_FORMAL_GOLDEN_KIND)}（dom-mirror 等合成参考证据不得冒充正式 golden，收到 ${JSON.stringify(kindField.value)}）`,
+          );
+        }
+      }
     }
   }
 
@@ -1118,6 +1135,7 @@ export const M1_FORMAL_SCHEMA = Object.freeze({
   schemaVersion: M1_FORMAL_SCHEMA_VERSION,
   kind: M1_FORMAL_REPORT_KIND,
   milestone: M1_FORMAL_MILESTONE,
+  goldenKind: M1_FORMAL_GOLDEN_KIND,
   evidenceLayers: M1_FORMAL_EVIDENCE_LAYER_KEYS,
   requiredOuterMetaFields: M1_FORMAL_REQUIRED_OUTER_META_FIELDS,
   gateFields: M1_FORMAL_GATE_FIELDS,

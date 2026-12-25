@@ -70,11 +70,70 @@ test('producer: 合法 outerMeta + 合法 bundle 产出 audit-m1-formal-gate-rep
   assert.equal(result.verdict.summary.totalCount, 17);
   assert.equal(result.verdict.summary.passedCount, 17);
   assert.deepEqual(result.verdict.rejectedReasons, []);
+  assert.equal(result.report.disclosure.golden.goldenKind, 'official-golden');
+  assert.equal(result.verdict.disclosure.golden.goldenKind, 'official-golden');
+  assert.equal(result.verdict.summary.goldenKind, 'official-golden');
+  assert.equal(result.verdict.summary.goldenProvenance, 'official-chrome');
 
   const evaluatedAgain = evaluateM1FormalGateReport(roundTripped);
   assert.equal(evaluatedAgain.formalPass, result.verdict.formalPass);
   assert.deepEqual(evaluatedAgain.gates, result.verdict.gates);
   assert.deepEqual(evaluatedAgain.summary, result.verdict.summary);
+});
+
+test('producer: disclosure.golden.goldenKind 必填 official-golden（dom-mirror 拒绝 / 缺失由 schema 拒绝 / 伴随输入冲突拒绝）', () => {
+  const domMirror = produce({ bundle: cloneBundle((b) => { b.disclosure.golden.goldenKind = 'dom-mirror'; }) });
+  assert.equal(domMirror.ok, false);
+  assert.equal(domMirror.report, null);
+  assert.equal(domMirror.schema, null);
+  assert.equal(domMirror.verdict, null);
+  assert.ok(hasError(domMirror, 'golden-kind-invalid', 'disclosure.golden.goldenKind'), JSON.stringify(domMirror.errors));
+  assert.equal(domMirror.errors.find((e) => e.path === 'disclosure.golden.goldenKind').source, 'producer');
+
+  for (const [label, value] of [['空串', ''], ['大写变体', 'OFFICIAL-GOLDEN'], ['数字', 42], ['null', null], ['对象', { kind: 'official-golden' }]]) {
+    const res = produce({ bundle: cloneBundle((b) => { b.disclosure.golden.goldenKind = value; }) });
+    assert.equal(res.ok, false, label);
+    assert.equal(res.report, null, label);
+    assert.equal(res.verdict, null, label);
+    assert.ok(hasError(res, 'golden-kind-invalid', 'disclosure.golden.goldenKind'), `${label}: ${JSON.stringify(res.errors)}`);
+  }
+
+  // 缺失 goldenKind 不冻结在 producer 护栏，交由 schema 报 missing-field（同一路径）。
+  const missing = produce({ bundle: cloneBundle((b) => { delete b.disclosure.golden.goldenKind; }) });
+  assert.equal(missing.ok, false);
+  assert.equal(missing.report, null);
+  assert.equal(missing.verdict, null);
+  assert.equal(missing.schema.ok, false);
+  const missingErr = missing.errors.find((e) => e.path === 'disclosure.golden.goldenKind');
+  assert.ok(missingErr, JSON.stringify(missing.errors));
+  assert.equal(missingErr.code, 'missing-field');
+  assert.equal(missingErr.source, 'schema');
+
+  // golden 整段缺失仍由 schema 报 missing-field @ disclosure.golden。
+  const noGolden = produce({ bundle: cloneBundle((b) => { delete b.disclosure.golden; }) });
+  assert.equal(noGolden.ok, false);
+  assert.equal(noGolden.report, null);
+  assert.ok(noGolden.errors.some((e) => e.path === 'disclosure.golden' && e.code === 'missing-field'), JSON.stringify(noGolden.errors));
+
+  // 伴随输入与 bundle 的 goldenKind 矛盾 → conflict 拒绝。
+  const goodDisclosure = structuredClone(makeGoodReport().disclosure);
+  const conflictDisclosure = structuredClone(goodDisclosure);
+  conflictDisclosure.golden.goldenKind = 'dom-mirror';
+  const conflict = produce({ bundle: makeValidMeasurementBundle(), disclosure: conflictDisclosure });
+  assert.equal(conflict.ok, false);
+  assert.equal(conflict.report, null);
+  assert.equal(conflict.verdict, null);
+  assert.ok(hasError(conflict, 'conflict', 'disclosure'), JSON.stringify(conflict.errors));
+
+  // 伴随输入单独提供 official-golden disclosure（bundle 不含 disclosure）→ 透传到 report/verdict/summary。
+  const bundleOnly = cloneBundle((b) => { delete b.disclosure; });
+  const fromCompanion = produce({ bundle: bundleOnly, disclosure: structuredClone(goodDisclosure) });
+  assert.equal(fromCompanion.ok, true, JSON.stringify(fromCompanion.errors));
+  assert.deepEqual(fromCompanion.report.disclosure.golden, { provenance: 'official-chrome', goldenKind: 'official-golden' });
+  assert.deepEqual(fromCompanion.verdict.disclosure.golden, { provenance: 'official-chrome', goldenKind: 'official-golden' });
+  assert.equal(fromCompanion.verdict.summary.goldenKind, 'official-golden');
+  assert.equal(fromCompanion.verdict.summary.goldenProvenance, 'official-chrome');
+  assert.equal(fromCompanion.verdict.formalPass, true, JSON.stringify(fromCompanion.verdict.rejectedReasons));
 });
 
 test('producer: environment/evidenceLayers/disclosure 可由伴随输入提供，一致时接受、冲突时拒绝', () => {

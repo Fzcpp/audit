@@ -1602,7 +1602,15 @@ test('M335 visualize seam: assembleVisualEvidence official-golden override (defa
   const def = assembleVisualEvidence({ environment: env, perDpr });
   assert.equal(def.vsChrome.goldenKind, GOLDEN_KIND_DOM_MIRROR);
   assert.match(def.vsChrome.goldenSource, /NOT the official golden corpus/);
-  assert.equal(normalizeVisualEvidence(def).ok, true);
+  // M345: adapter now enforces goldenKind === 'official-golden' (fail-closed);
+  // this previously asserted normalizeVisualEvidence(def).ok === true.
+  const defNorm = normalizeVisualEvidence(def);
+  assert.equal(defNorm.ok, false);
+  assert.equal(defNorm.measurements, null);
+  assert.ok(
+    defNorm.errors.some((e) => e.code === 'golden-kind-invalid' && e.path === 'vsChrome.goldenKind'),
+    JSON.stringify(defNorm.errors),
+  );
 
   // Official golden descriptor path.
   const official = assembleVisualEvidence({ environment: env, perDpr, golden: { kind: 'official-golden', source: OFFICIAL_GOLDEN_SOURCE, environment: env } });

@@ -731,15 +731,24 @@ test('capture: assembleVisualEvidence feeds normalizeVisualEvidence (happy path)
     },
   };
   const input = assembleVisualEvidence({ environment: env, perDpr });
-  const res = normalizeVisualEvidence(input);
+  // DOM-mirror disclosure rides along on the assembled vsChrome arm; the M345
+  // adapter rejects it fail-closed (dom-mirror is NOT an official golden).
+  assert.equal(input.vsChrome.goldenKind, GOLDEN_KIND_DOM_MIRROR);
+  assert.match(input.vsChrome.goldenSource, /dom mirror/i);
+  assert.match(input.vsChrome.goldenSource, /NOT the official golden corpus/);
+  const domMirrorRes = normalizeVisualEvidence(input);
+  assert.equal(domMirrorRes.ok, false);
+  assert.equal(domMirrorRes.measurements, null);
+  assert.ok(hasError(domMirrorRes, 'golden-kind-invalid', 'vsChrome.goldenKind'), JSON.stringify(domMirrorRes.errors));
+
+  // Only an arm declaring goldenKind='official-golden' feeds the adapter happy path.
+  const officialInput = { ...input, vsChrome: { ...input.vsChrome, goldenKind: 'official-golden' } };
+  const res = normalizeVisualEvidence(officialInput);
   assert.equal(res.ok, true, JSON.stringify(res.errors));
   assert.equal(res.measurements.box.maxBoxDelta, 0.2);
   assert.equal(res.measurements.vsChrome.inkMass, 0.08);
   assert.equal(res.measurements.irVsOld.deltaGt4, 0);
-  // DOM-mirror disclosure rides along on the assembled vsChrome arm.
-  assert.equal(input.vsChrome.goldenKind, GOLDEN_KIND_DOM_MIRROR);
-  assert.match(input.vsChrome.goldenSource, /dom mirror/i);
-  assert.match(input.vsChrome.goldenSource, /NOT the official golden corpus/);
+  assert.equal(res.measurements.disclosure.golden.goldenKind, 'official-golden');
 
   // Blocked arm (e.g. irVsOld unsettled at DPR2) is omitted; adapter fails closed
   // with missing-dpr instead of consuming a fabricated zero.

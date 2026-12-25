@@ -6,8 +6,10 @@ import { fileURLToPath } from 'node:url';
 import {
   M1_FORMAL_SCHEMA_VERSION,
   M1_FORMAL_REPORT_KIND,
+  M1_FORMAL_GOLDEN_KIND,
   M1_FORMAL_REQUIRED_OUTER_META_FIELDS,
   M1_FORMAL_EVIDENCE_LAYER_KEYS,
+  M1_FORMAL_VERIFIED_FIELDS,
   validateM1ReportSchema,
 } from '../../tools/m1/formal-gate-schema.mjs';
 import {
@@ -60,6 +62,8 @@ test('schema: 合成 good 报告通过校验且返回稳定字段', () => {
   assert.equal(result.schemaVersion, M1_FORMAL_SCHEMA_VERSION);
   assert.equal(M1_FORMAL_SCHEMA_VERSION, 'audit-m1-formal-gate-report/1');
   assert.equal(M1_FORMAL_REPORT_KIND, 'audit-m1-formal-gate-report');
+  assert.equal(M1_FORMAL_GOLDEN_KIND, 'official-golden');
+  assert.equal(report.disclosure.golden.goldenKind, 'official-golden');
   assert.deepEqual([...M1_FORMAL_EVIDENCE_LAYER_KEYS], ['measured', 'estimatedOrInference', 'unverified']);
   assert.ok(Array.isArray(M1_FORMAL_REQUIRED_OUTER_META_FIELDS));
   assert.ok(M1_FORMAL_REQUIRED_OUTER_META_FIELDS.includes('lockCreatedByWrapper'));
@@ -246,6 +250,7 @@ test('schema: disclosure 强制 DPR 双测回读、golden 原版 Chrome 溯源�
     'disclosure.dprReadback.2',
     'disclosure.golden',
     'disclosure.golden.provenance',
+    'disclosure.golden.goldenKind',
     'disclosure.glCounting',
     'disclosure.glCounting.source',
     'disclosure.glCounting.threeExcluded',
@@ -268,6 +273,11 @@ test('schema: disclosure 强制 DPR 双测回读、golden 原版 Chrome 溯源�
     ['disclosure.dprReadback', []],
     ['disclosure.golden.provenance', 'typora'],
     ['disclosure.golden.provenance', ''],
+    ['disclosure.golden.goldenKind', 'dom-mirror'],
+    ['disclosure.golden.goldenKind', ''],
+    ['disclosure.golden.goldenKind', 'OFFICIAL-GOLDEN'],
+    ['disclosure.golden.goldenKind', 42],
+    ['disclosure.golden.goldenKind', null],
     ['disclosure.glCounting.threeExcluded', false],
     ['disclosure.glCounting.threeExcluded', 'true'],
     ['disclosure.glCounting.source', ''],
@@ -280,6 +290,82 @@ test('schema: disclosure 强制 DPR 双测回读、golden 原版 Chrome 溯源�
     const report = cloneReport((r) => setPath(r, path, value));
     assertHasPath(validateM1ReportSchema(report), path, `${path}=${JSON.stringify(value)}`);
   }
+});
+
+test('schema: disclosure.golden.goldenKind 必填 official-golden（缺失 missing-field / dom-mirror invalid-value / 非法类型 invalid-type）', () => {
+  assert.equal(M1_FORMAL_GOLDEN_KIND, 'official-golden');
+  assert.ok(M1_FORMAL_VERIFIED_FIELDS.includes('disclosure.golden.goldenKind'));
+  assert.equal(validateM1ReportSchema(makeGoodReport()).ok, true);
+
+  const missing = validateM1ReportSchema(cloneReport((r) => deletePath(r, 'disclosure.golden.goldenKind')));
+  const missingErr = missing.errors.find((e) => e.path === 'disclosure.golden.goldenKind');
+  assert.ok(missingErr, `缺失 goldenKind 应报告路径 disclosure.golden.goldenKind，实际 ${JSON.stringify(missing.errors.map((e) => e.path))}`);
+  assert.equal(missingErr.code, 'missing-field');
+
+  const invalid = [
+    ['dom-mirror 合成参考证据', 'dom-mirror', 'invalid-value'],
+    ['official-chrome 同值但非 goldenKind', 'official-chrome', 'invalid-value'],
+    ['空字符串', '', 'invalid-value'],
+    ['大写变体', 'OFFICIAL-GOLDEN', 'invalid-value'],
+    ['尾部空格', 'official-golden ', 'invalid-value'],
+    ['数字', 42, 'invalid-type'],
+    ['null', null, 'invalid-type'],
+    ['布尔', true, 'invalid-type'],
+    ['数组', ['official-golden'], 'invalid-type'],
+    ['对象', { kind: 'official-golden' }, 'invalid-type'],
+  ];
+  for (const [label, value, expectedCode] of invalid) {
+    const result = validateM1ReportSchema(cloneReport((r) => setPath(r, 'disclosure.golden.goldenKind', value)));
+    assertHasPath(result, 'disclosure.golden.goldenKind', label);
+    const err = result.errors.find((e) => e.path === 'disclosure.golden.goldenKind');
+    assert.equal(err.code, expectedCode, `${label}: code`);
+    if (label.startsWith('dom-mirror')) {
+      assert.match(err.message, /official-golden/);
+      assert.match(err.message, /dom-mirror/);
+    }
+  }
+
+  // 原型继承的 goldenKind 不是自有字段（missing-field），不得绕过必填校验。
+  const inherited = cloneReport((r) => {
+    const golden = Object.create({ goldenKind: 'official-golden' });
+    golden.provenance = 'official-chrome';
+    r.disclosure.golden = golden;
+  });
+  const inheritedResult = validateM1ReportSchema(inherited);
+  assertHasPath(inheritedResult, 'disclosure.golden.goldenKind', '原型继承 goldenKind');
+  assert.equal(inheritedResult.errors.find((e) => e.path === 'disclosure.golden.goldenKind').code, 'missing-field');
+
+  // Object.create(null) 自有字段仍被正常接受（纯 JSON 对象原型无关）。
+  const nullProto = cloneReport((r) => {
+    const golden = Object.create(null);
+    golden.provenance = 'official-chrome';
+    golden.goldenKind = 'official-golden';
+    r.disclosure.golden = golden;
+  });
+  const nullProtoResult = validateM1ReportSchema(nullProto);
+  assert.equal(nullProtoResult.ok, true, JSON.stringify(nullProtoResult.errors));
+
+  // 抛错 getter 不穿透，fail-closed 报 unreadable-field。
+  const hostile = makeGoodReport();
+  Object.defineProperty(hostile.disclosure.golden, 'goldenKind', {
+    enumerable: true,
+    configurable: true,
+    get() { throw new Error('boom'); },
+  });
+  let hostileResult;
+  assert.doesNotThrow(() => { hostileResult = validateM1ReportSchema(hostile); });
+  assert.equal(hostileResult.ok, false);
+  assertHasPath(hostileResult, 'disclosure.golden.goldenKind', 'getter 抛错');
+  assert.equal(hostileResult.errors.find((e) => e.path === 'disclosure.golden.goldenKind').code, 'unreadable-field');
+
+  // golden 整段缺失 / provenance 缺失仍各自在既有路径报 missing-field（不因 goldenKind 改变）。
+  assertHasPath(validateM1ReportSchema(cloneReport((r) => deletePath(r, 'disclosure.golden'))), 'disclosure.golden', '缺 golden 段');
+  assertHasPath(validateM1ReportSchema(cloneReport((r) => deletePath(r, 'disclosure.golden.provenance'))), 'disclosure.golden.provenance', '缺 provenance');
+
+  // golden 非对象时不被当作通过；仍报 disclosure.golden invalid-type。
+  const goldenNull = validateM1ReportSchema(cloneReport((r) => { r.disclosure.golden = null; }));
+  assertHasPath(goldenNull, 'disclosure.golden', 'golden=null');
+  assert.equal(goldenNull.errors.find((e) => e.path === 'disclosure.golden').code, 'invalid-type');
 });
 
 test('schema: environment 强制 chrome/gpu/viewport 与 DPR=1/2 双测声明', () => {

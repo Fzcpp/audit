@@ -4,6 +4,7 @@ import assert from 'node:assert/strict';
 import {
   M1_VISUAL_EVIDENCE_SCHEMA_VERSION,
   M1_VISUAL_EVIDENCE_KIND,
+  M1_GOLDEN_KIND,
   normalizeVisualEvidence,
   adaptVisualEvidenceToBundleSection,
 } from '../../tools/m1/visual-evidence-adapter.mjs';
@@ -130,6 +131,8 @@ test('adapter: 合法 Chrome box + official golden vsChrome + old-pipeline irVsO
   assert.deepEqual(res.measurements.vsChrome, { paint: 0.002, blob: 5, inkMass: 0.06, ink: 0.41 });
   assert.deepEqual(res.measurements.irVsOld, { deltaGt4: 0, maxDelta: 2 });
   assert.equal(res.measurements.disclosure.golden.provenance, 'official-chrome');
+  assert.equal(res.measurements.disclosure.golden.goldenKind, 'official-golden');
+  assert.deepEqual(res.measurements.disclosure.golden, { provenance: 'official-chrome', goldenKind: 'official-golden' });
   for (const dpr of [1, 2]) {
     assert.equal(res.measurements.disclosure.dprReadback[dpr].devicePixelRatio, dpr);
     assert.equal(res.measurements.disclosure.dprReadback[dpr].renderScale, dpr === 1 ? 1 : 2);
@@ -218,6 +221,109 @@ test('adapter: golden provenance 非 official-chrome（伪造/缺失）一律拒
     assert.equal(res.measurements, null, label);
     assert.ok(hasError(res, 'golden-provenance-invalid', 'vsChrome.goldenProvenance'), `${label}: ${errorPaths(res).join(', ')}`);
   }
+});
+
+test('adapter: goldenKind 只接受 official-golden（dom-mirror/缺失/变体/非字符串一律 golden-kind-invalid）', () => {
+  const cases = [
+    ['dom-mirror 合成参考证据', 'dom-mirror'],
+    ['official-chrome 同值', 'official-chrome'],
+    ['typora', 'typora'],
+    ['audit', 'audit'],
+    ['空字符串', ''],
+    ['大写变体', 'OFFICIAL-GOLDEN'],
+    ['尾部空格', 'official-golden '],
+    ['前缀空格', ' official-golden'],
+    ['数字', 42],
+    ['null', null],
+    ['布尔', true],
+    ['数组', ['official-golden']],
+    ['对象', { kind: 'official-golden' }],
+    ['缺失', undefined],
+  ];
+  for (const [label, value] of cases) {
+    const res = adaptVisualEvidenceToBundleSection(makeVisualEvidenceInput((i) => {
+      if (value === undefined) delete i.vsChrome.goldenKind;
+      else i.vsChrome.goldenKind = value;
+    }));
+    assert.equal(res.ok, false, label);
+    assert.equal(res.measurements, null, `${label}: 不得产出测量段`);
+    assert.ok(hasError(res, 'golden-kind-invalid', 'vsChrome.goldenKind'), `${label}: ${errorPaths(res).join(', ')}`);
+  }
+
+  // dom-mirror 证据即便 provenance 仍写 official-chrome 字面量、环境完全一致也拒绝。
+  const domMirror = adaptVisualEvidenceToBundleSection(makeVisualEvidenceInput((i) => {
+    i.vsChrome.goldenKind = 'dom-mirror';
+    i.vsChrome.goldenSource = 'runner-authored DOM mirror ... NOT the official golden corpus';
+  }));
+  assert.equal(domMirror.ok, false);
+  assert.equal(domMirror.measurements, null);
+  assert.deepEqual(
+    domMirror.errors.filter((e) => e.code === 'golden-kind-invalid').map((e) => e.path),
+    ['vsChrome.goldenKind'],
+  );
+});
+
+test('adapter: goldenKind 与 goldenProvenance 独立校验；official-golden 通过路径输出 disclosure.golden.goldenKind', () => {
+  assert.equal(M1_GOLDEN_KIND, 'official-golden');
+  const okRes = adaptVisualEvidenceToBundleSection(makeVisualEvidenceInput());
+  assert.equal(okRes.ok, true, JSON.stringify(okRes.errors));
+  assert.deepEqual(okRes.measurements.disclosure.golden, { provenance: 'official-chrome', goldenKind: 'official-golden' });
+  assert.equal(okRes.verdicts.vsChrome.pass, true);
+
+  // official-golden + 非 official-chrome provenance：仍按 provenance 规则拒绝，不报 golden-kind-invalid。
+  const badProv = adaptVisualEvidenceToBundleSection(makeVisualEvidenceInput((i) => {
+    i.vsChrome.goldenProvenance = 'typora';
+  }));
+  assert.equal(badProv.ok, false);
+  assert.equal(badProv.measurements, null);
+  assert.ok(hasError(badProv, 'golden-provenance-invalid', 'vsChrome.goldenProvenance'), errorPaths(badProv).join(', '));
+  assert.equal(badProv.errors.some((e) => e.code === 'golden-kind-invalid'), false);
+
+  // dom-mirror + 正确 provenance：只报 golden-kind-invalid。
+  const badKind = adaptVisualEvidenceToBundleSection(makeVisualEvidenceInput((i) => {
+    i.vsChrome.goldenKind = 'dom-mirror';
+  }));
+  assert.equal(badKind.ok, false);
+  assert.ok(hasError(badKind, 'golden-kind-invalid', 'vsChrome.goldenKind'), errorPaths(badKind).join(', '));
+  assert.equal(badKind.errors.some((e) => e.code === 'golden-provenance-invalid'), false);
+});
+
+test('adapter: goldenKind 边界（原型继承不算自有 / Object.create(null) 接受 / getter 抛错 fail-closed）', () => {
+  // 原型上的 goldenKind 不是自有字段：clonePlain 只复制自有可枚举键 → 缺失拒绝。
+  const inheritedInput = makeVisualEvidenceInput();
+  const vsInherited = Object.create({ goldenKind: 'official-golden' });
+  for (const key of Object.keys(inheritedInput.vsChrome)) {
+    if (key !== 'goldenKind') vsInherited[key] = inheritedInput.vsChrome[key];
+  }
+  inheritedInput.vsChrome = vsInherited;
+  const inherited = adaptVisualEvidenceToBundleSection(inheritedInput);
+  assert.equal(inherited.ok, false);
+  assert.ok(hasError(inherited, 'golden-kind-invalid', 'vsChrome.goldenKind'), errorPaths(inherited).join(', '));
+
+  // Object.create(null) 自有 goldenKind 正常接受。
+  const nullProtoInput = makeVisualEvidenceInput();
+  const vsNullProto = Object.create(null);
+  for (const key of Object.keys(nullProtoInput.vsChrome)) vsNullProto[key] = nullProtoInput.vsChrome[key];
+  nullProtoInput.vsChrome = vsNullProto;
+  const nullProto = adaptVisualEvidenceToBundleSection(nullProtoInput);
+  assert.equal(nullProto.ok, true, JSON.stringify(nullProto.errors));
+  assert.equal(nullProto.measurements.disclosure.golden.goldenKind, 'official-golden');
+
+  // throwing getter：不抛异常，unreadable-field 明确路径，不产出测量段。
+  const hostileInput = makeVisualEvidenceInput();
+  Object.defineProperty(hostileInput.vsChrome, 'goldenKind', {
+    enumerable: true,
+    configurable: true,
+    get() { throw new Error('boom'); },
+  });
+  let hostile;
+  assert.doesNotThrow(() => { hostile = adaptVisualEvidenceToBundleSection(hostileInput); });
+  assert.equal(hostile.ok, false);
+  assert.equal(hostile.measurements, null);
+  assert.ok(
+    hostile.errors.some((e) => e.code === 'unreadable-field' && e.path === 'input.vsChrome.goldenKind'),
+    errorPaths(hostile).join(', '),
+  );
 });
 
 test('adapter: 跨环境混用拒绝（Linux 臂 / golden 环境不一致 / 臂间环境不一致）', () => {
