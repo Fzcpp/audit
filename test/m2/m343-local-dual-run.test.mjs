@@ -378,14 +378,58 @@ test('M343 teeth: two games run ABBA independently and default games are the M2 
   const snapProj = report.p0.p0Projection.snapshot;
   assert.equal(snapProj.compared, 2);
   assert.equal(snapProj.passed, 2);
-  assert.equal(snapProj.onlyReference, null);
-  assert.equal(snapProj.onlyAdapted, null);
-  assert.equal(snapProj.onlyReferenceMeasured, false);
-  assert.equal(snapProj.onlyAdaptedMeasured, false);
+  assert.equal(snapProj.onlyReference, 0);
+  assert.equal(snapProj.onlyAdapted, 0);
+  assert.equal(snapProj.onlyReferenceMeasured, true);
+  assert.equal(snapProj.onlyAdaptedMeasured, true);
   assert.equal(snapProj.truncated, 0);
   assert.equal(snapProj.ignoreRects, false);
-  assert.equal(report.p0.p0Projection.formalSchemaCompliant, false);
+  assert.equal(report.p0.p0Projection.formalSchemaCompliant, false, 'pageErrors still only covers pageerror counts: formalSchemaCompliant stays false');
+  assert.ok(Array.isArray(report.p0.p0Projection.formalSchemaGaps) && report.p0.p0Projection.formalSchemaGaps.length > 0);
+  assert.ok(report.p0.p0Projection.formalSchemaGaps.some((g) => g.startsWith('pageErrors.perGame.clash-royale.nonFavicon404: unmeasured')));
+  assert.ok(report.p0.p0Projection.formalSchemaGaps.some((g) => g.startsWith('pageErrors.perGame.boxhead.nonFavicon404: unmeasured')));
+  assert.ok(report.p0.p0Projection.formalSchemaGaps.some((g) => g.startsWith('pageErrors.perGame.metro-dash: missing')));
+  assert.ok(!report.p0.p0Projection.formalSchemaGaps.some((g) => g.startsWith('p0.snapshot.onlyReference')));
   assert.equal(report.p0.p0Projection.pageErrors.coversAllNineGames, false);
+});
+
+test('M343 teeth: local dual-run end-to-end p0Projection reports measured node-set onlyReference/onlyAdapted when one adapted arm drops a node', async () => {
+  const { world, browser } = createFakeWorld({
+    snapshotFor: (runInfo, stepIndex) => {
+      const root = {
+        node: 'element',
+        tag: 'div',
+        id: 'app',
+        attrs: { class: 'state-' + stepIndex },
+        rect: { x: 0, y: 0, width: 390, height: 844 },
+        children: [{ node: 'text', text: 'step-' + stepIndex }],
+      };
+      if (runInfo.arm === 'opt-in' && stepIndex === 2) root.children = [];
+      return { root, screens: { '#screen-title': { hidden: stepIndex > 1, childCount: 1 } }, probes: {} };
+    },
+  });
+  const report = await runLocalDualRun({ games: ['clash-royale'], bundleScript: BUNDLE, browser, gameSpecs: [tinySpec()] });
+  assert.equal(report.status, 'completed');
+  assert.equal(report.ok, false, 'a dropped node must fail the P0 comparison');
+  const g = report.p0.gameResults[0];
+  assert.equal(g.snapshotMatchesNative, false);
+  assert.equal(g.snapshotMatchesNativeAgain, true);
+  const snapProj = report.p0.p0Projection.snapshot;
+  assert.equal(snapProj.onlyReference, 1, 'exactly the text node dropped from the opt-in snapshot is reference-only');
+  assert.equal(snapProj.onlyAdapted, 0);
+  assert.equal(snapProj.onlyReferenceMeasured, true);
+  assert.equal(snapProj.onlyAdaptedMeasured, true);
+  assert.equal(snapProj.passed, 0);
+  assert.deepEqual(snapProj.nodeDiffDetail, [{
+    gameId: 'clash-royale',
+    measured: true,
+    onlyReference: 1,
+    onlyAdapted: 0,
+    reason: null,
+    divergedSteps: [{ index: 1, name: 'step-1-click', onlyReference: 1, onlyAdapted: 0 }],
+  }]);
+  assert.equal(report.p0.p0Projection.formalSchemaCompliant, false);
+  assert.equal(report.p0.p0Projection.formalSchemaGaps.some((x) => x.startsWith('p0.snapshot.onlyReference')), false, 'measured onlyReference is not an unmeasured gap');
 });
 
 // ---------------------------------------------------------------------------

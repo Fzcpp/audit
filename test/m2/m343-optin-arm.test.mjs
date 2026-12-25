@@ -35,9 +35,11 @@ import {
   runTrajectoryArm,
   compareOptInGame,
   buildOptInP0Section,
+  optinP0FormalSchemaGaps,
   renderOptInMarkdownReport,
 } from '../../tools/m2/optin-arm.mjs';
-import { getGameSteps } from '../../tools/m2/trajectories.mjs';
+import { getGameSteps, M2_GAMES } from '../../tools/m2/trajectories.mjs';
+import { M2_FORMAL_GAMES, M2_FORMAL_PREFERRED_GAMES } from '../../tools/m2/formal-gate-schema.mjs';
 import { compareGameTraces } from '../../tools/m2/compare.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
@@ -873,13 +875,22 @@ test('M343 teeth: buildOptInP0Section passes only when all four arms agree on sn
   assert.equal(report.p0Projection.formalSchemaCompliant, false);
   assert.equal(report.p0Projection.partialProjection, true);
   assert.equal(report.p0Projection.evidenceGateOk, true);
+  assert.ok(Array.isArray(report.p0Projection.formalSchemaGaps) && report.p0Projection.formalSchemaGaps.length > 0);
+  assert.equal(Object.isFrozen(report.p0Projection.formalSchemaGaps), true);
+  assert.ok(report.p0Projection.formalSchemaGaps.some((g) => g.includes('pageErrors.perGame.clash-royale.nonFavicon404')), 'pageErrors 非 pageerror 通道缺项逐项列出');
+  assert.ok(report.p0Projection.formalSchemaGaps.some((g) => g === 'p0.games: missing M2 preferred game "boxhead"'));
+  assert.ok(!report.p0Projection.formalSchemaGaps.some((g) => g.startsWith('p0.snapshot.onlyReference') || g.startsWith('p0.snapshot.onlyAdapted')), 'measured onlyReference/onlyAdapted are not a gap');
+  assert.match(report.p0Projection.note, /formalSchemaCompliant=false/);
+  assert.match(report.p0Projection.note, /formalSchemaGaps/);
   const projSnap = report.p0Projection.snapshot;
   assert.equal(projSnap.compared, 1);
   assert.equal(projSnap.passed, 1);
-  assert.equal(projSnap.onlyReference, null, 'onlyReference is unmeasured (null), not a hardcoded 0');
-  assert.equal(projSnap.onlyAdapted, null, 'onlyAdapted is unmeasured (null), not a hardcoded 0');
-  assert.equal(projSnap.onlyReferenceMeasured, false);
-  assert.equal(projSnap.onlyAdaptedMeasured, false);
+  assert.equal(projSnap.onlyReference, 0, 'identical four-arm snapshots measure an exact 0');
+  assert.equal(projSnap.onlyAdapted, 0, 'identical four-arm snapshots measure an exact 0');
+  assert.equal(projSnap.onlyReferenceMeasured, true);
+  assert.equal(projSnap.onlyAdaptedMeasured, true);
+  assert.equal(projSnap.nodeDiffMeasured, true);
+  assert.deepEqual(projSnap.nodeDiffDetail, [{ gameId: 'clash-royale', measured: true, onlyReference: 0, onlyAdapted: 0, reason: null, divergedSteps: [] }]);
   assert.equal(projSnap.truncated, 0);
   assert.deepEqual(projSnap.truncatedGames, []);
   assert.equal(projSnap.ignoreRects, false);
@@ -1337,7 +1348,7 @@ test('M343 teeth: buildOptInP0Section rejects unknown games, empty games, and re
   assert.equal(injected.gameResults[0].p0Pass, true);
 });
 
-test('M343 teeth: p0Projection measures snapshot truncation from raw traces and marks onlyReference/onlyAdapted unmeasured', () => {
+test('M343 teeth: p0Projection measures snapshot truncation and node-set onlyReference/onlyAdapted from raw traces', () => {
   const kids = Array.from({ length: 24 }, (_, i) => ({ node: 'text', text: `k${i}` }));
   const truncSnap = () => ({
     root: {
@@ -1369,10 +1380,10 @@ test('M343 teeth: p0Projection measures snapshot truncation from raw traces and 
   assert.equal(snapProj.truncated, 1);
   assert.deepEqual(snapProj.truncatedGames, ['clash-royale']);
   assert.equal(snapProj.truncationDetail[0].arms.optIn.childCountTruncated, 1);
-  assert.equal(snapProj.onlyReference, null);
-  assert.equal(snapProj.onlyAdapted, null);
-  assert.equal(snapProj.onlyReferenceMeasured, false);
-  assert.equal(snapProj.onlyAdaptedMeasured, false);
+  assert.equal(snapProj.onlyReference, 0);
+  assert.equal(snapProj.onlyAdapted, 0);
+  assert.equal(snapProj.onlyReferenceMeasured, true);
+  assert.equal(snapProj.onlyAdaptedMeasured, true);
   assert.equal(report.stats.snapshotTruncatedGames, 1);
 
   // depth-cut node (element with childCount > 0 and no children) is measured too
@@ -1402,6 +1413,14 @@ test('M343 teeth: p0Projection measures snapshot truncation from raw traces and 
   const missing = buildOptInP0Section({ rawTraces: fourTraces().filter((t) => t.arm !== ARM_OPTIN), games: ['clash-royale'], bundleInjection: INJECTED });
   assert.deepEqual(missing.p0Projection.snapshot.unmeasuredGames, ['clash-royale']);
   assert.equal(missing.gameResults[0].snapshotTruncation.arms.optIn.measured, false);
+  assert.equal(missing.p0Projection.snapshot.onlyReference, null, 'missing adapted arm fails closed to unmeasured, never 0');
+  assert.equal(missing.p0Projection.snapshot.onlyAdapted, null);
+  assert.equal(missing.p0Projection.snapshot.onlyReferenceMeasured, false);
+  assert.equal(missing.p0Projection.snapshot.onlyAdaptedMeasured, false);
+  assert.equal(missing.p0Projection.snapshot.nodeDiffDetail[0].measured, false);
+  assert.equal(missing.p0Projection.snapshot.nodeDiffDetail[0].reason, 'optIn:missing-trace');
+  assert.ok(missing.p0Projection.formalSchemaGaps.some((g) => g.startsWith('p0.snapshot.onlyReference: unmeasured')));
+  assert.ok(missing.p0Projection.formalSchemaGaps.some((g) => g.startsWith('p0.snapshot.onlyAdapted: unmeasured')));
 });
 
 test('M343 teeth: markdown renderer is honest about missing stats, event mismatches and non-timing scope', () => {
@@ -1532,4 +1551,418 @@ test('M343 teeth: trace map keys preserve game::arm pairing and canonicalize arm
   const cross = buildOptInP0Section({ rawTraces: crossGame, games: ['clash-royale'] });
   assert.equal(cross.ok, false);
   assert.match(cross.gameResults[0].error, /missing trace/);
+});
+
+
+// ---------------------------------------------------------------------------
+// onlyReference / onlyAdapted node-set accounting (M357)
+// ---------------------------------------------------------------------------
+
+function nodeRootFixture() {
+  return {
+    node: 'element',
+    tag: 'div',
+    id: 'app',
+    attrs: { class: 'a' },
+    rect: { x: 0, y: 10, width: 100, height: 50 },
+    children: [{ node: 'text', text: 'hi' }],
+  };
+}
+
+function rootSetFixture() {
+  return { native: nodeRootFixture(), optIn: nodeRootFixture(), optInAgain: nodeRootFixture(), nativeAgain: nodeRootFixture() };
+}
+
+function traceWithRoot(gameId, arm, root, stepExtras = {}) {
+  return traceFor(gameId, arm, {
+    steps: [{ index: 0, name: 's0', action: 'waitMs', ok: true, snapshot: { root, screens: {}, probes: {} }, ...stepExtras }],
+  });
+}
+
+function buildWithRoots(roots, section = {}) {
+  return buildOptInP0Section({
+    rawTraces: [
+      traceWithRoot('clash-royale', ARM_NATIVE, roots.native),
+      traceWithRoot('clash-royale', ARM_OPTIN, roots.optIn),
+      traceWithRoot('clash-royale', ARM_OPTIN_AGAIN, roots.optInAgain),
+      traceWithRoot('clash-royale', ARM_NATIVE_AGAIN, roots.nativeAgain),
+    ],
+    games: ['clash-royale'],
+    bundleInjection: INJECTED,
+    ...section,
+  });
+}
+
+function projectionSnapshot(report) {
+  return report.p0Projection.snapshot;
+}
+
+test('M343 teeth: onlyReference/onlyAdapted measure the exact snapshot node-set difference (node/text/attribute/geometry)', () => {
+  const identical = projectionSnapshot(buildWithRoots(rootSetFixture()));
+  assert.equal(identical.onlyReference, 0);
+  assert.equal(identical.onlyAdapted, 0);
+  assert.equal(identical.onlyReferenceMeasured, true);
+  assert.equal(identical.onlyAdaptedMeasured, true);
+  assert.equal(identical.nodeDiffMeasured, true);
+  assert.deepEqual(identical.nodeDiffDetail, [{ gameId: 'clash-royale', measured: true, onlyReference: 0, onlyAdapted: 0, reason: null, divergedSteps: [] }]);
+
+  // element node only in the reference arm: 1 onlyReference, 0 onlyAdapted
+  const refExtra = rootSetFixture();
+  refExtra.native.children.push({ node: 'element', tag: 'span', attrs: {}, children: [] });
+  const refExtraSnap = projectionSnapshot(buildWithRoots(refExtra));
+  assert.equal(refExtraSnap.onlyReference, 1);
+  assert.equal(refExtraSnap.onlyAdapted, 0);
+  assert.deepEqual(refExtraSnap.nodeDiffDetail[0].divergedSteps, [{ index: 0, name: 's0', onlyReference: 1, onlyAdapted: 0 }]);
+
+  // element node only in the adapted arm, in BOTH adapted passes: counted once (worst pair), not doubled
+  const adaptedExtra = rootSetFixture();
+  adaptedExtra.optIn.children.push({ node: 'element', tag: 'em', attrs: {} });
+  adaptedExtra.optInAgain.children.push({ node: 'element', tag: 'em', attrs: {} });
+  const adaptedExtraSnap = projectionSnapshot(buildWithRoots(adaptedExtra));
+  assert.equal(adaptedExtraSnap.onlyReference, 0);
+  assert.equal(adaptedExtraSnap.onlyAdapted, 1);
+
+  // text node only in one adapted pass: 1 onlyAdapted (the other adapted pass cannot mask it)
+  const textExtra = rootSetFixture();
+  textExtra.optInAgain.children.push({ node: 'text', text: 'only-adapted' });
+  const textExtraSnap = projectionSnapshot(buildWithRoots(textExtra));
+  assert.equal(textExtraSnap.onlyReference, 0);
+  assert.equal(textExtraSnap.onlyAdapted, 1);
+
+  // text node missing from one adapted pass (present in reference and the other pass): 1 onlyReference
+  const textMissing = rootSetFixture();
+  textMissing.optIn.children = [];
+  const textMissingSnap = projectionSnapshot(buildWithRoots(textMissing));
+  assert.equal(textMissingSnap.onlyReference, 1);
+  assert.equal(textMissingSnap.onlyAdapted, 0);
+
+  // text content change: the reference text node form and the adapted text node form each exist on one side only
+  const textChanged = rootSetFixture();
+  textChanged.optIn.children[0].text = 'ho';
+  const textChangedSnap = projectionSnapshot(buildWithRoots(textChanged));
+  assert.equal(textChangedSnap.onlyReference, 1);
+  assert.equal(textChangedSnap.onlyAdapted, 1);
+
+  // attribute only on the adapted side: 1/1 (same path, different node signature)
+  const attrChanged = rootSetFixture();
+  attrChanged.optIn.attrs.class = 'b';
+  const attrChangedSnap = projectionSnapshot(buildWithRoots(attrChanged));
+  assert.equal(attrChangedSnap.onlyReference, 1);
+  assert.equal(attrChangedSnap.onlyAdapted, 1);
+
+  // attribute only on the reference side: 1/1
+  const attrAdded = rootSetFixture();
+  attrAdded.native.attrs['data-extra'] = '1';
+  const attrAddedSnap = projectionSnapshot(buildWithRoots(attrAdded));
+  assert.equal(attrAddedSnap.onlyReference, 1);
+  assert.equal(attrAddedSnap.onlyAdapted, 1);
+
+  // geometry: strict caliber includes rect in the node signature; ignoreRects=true excludes it
+  const rectShift = rootSetFixture();
+  rectShift.optIn.rect.y = 10.5;
+  const strictRectSnap = projectionSnapshot(buildWithRoots(rectShift));
+  assert.equal(strictRectSnap.onlyReference, 1);
+  assert.equal(strictRectSnap.onlyAdapted, 1);
+  assert.equal(strictRectSnap.ignoreRects, false);
+  const relaxedRectReport = buildWithRoots(rectShift, { ignoreRects: true });
+  const relaxedRectSnap = projectionSnapshot(relaxedRectReport);
+  assert.equal(relaxedRectSnap.ignoreRects, true);
+  assert.equal(relaxedRectSnap.onlyReference, 0);
+  assert.equal(relaxedRectSnap.onlyAdapted, 0);
+  assert.ok(relaxedRectReport.p0Projection.formalSchemaGaps.some((g) => g.startsWith('p0.snapshot.ignoreRects: must be false')));
+
+  // two extra adapted nodes: exact count of 2
+  const twoExtra = rootSetFixture();
+  twoExtra.optIn.children.push({ node: 'text', text: 'x' }, { node: 'text', text: 'y' });
+  const twoExtraSnap = projectionSnapshot(buildWithRoots(twoExtra));
+  assert.equal(twoExtraSnap.onlyReference, 0);
+  assert.equal(twoExtraSnap.onlyAdapted, 2);
+
+  // steps accumulate: step0 reference-only node + step1 adapted-only node => 1/1 across 2 steps
+  const step0Native = nodeRootFixture();
+  step0Native.children.push({ node: 'element', tag: 'b', attrs: {} });
+  const step1Adapted = nodeRootFixture();
+  step1Adapted.children.push({ node: 'element', tag: 'i', attrs: {} });
+  const multiStep = (arm) => traceFor('clash-royale', arm, {
+    steps: [
+      { index: 0, name: 's0', action: 'waitMs', ok: true, snapshot: { root: arm === ARM_NATIVE || arm === ARM_NATIVE_AGAIN ? step0Native : nodeRootFixture(), screens: {}, probes: {} } },
+      { index: 1, name: 's1', action: 'waitMs', ok: true, snapshot: { root: arm === ARM_OPTIN || arm === ARM_OPTIN_AGAIN ? step1Adapted : nodeRootFixture(), screens: {}, probes: {} } },
+    ],
+  });
+  const multiReport = buildOptInP0Section({
+    rawTraces: [multiStep(ARM_NATIVE), multiStep(ARM_OPTIN), multiStep(ARM_OPTIN_AGAIN), multiStep(ARM_NATIVE_AGAIN)],
+    games: ['clash-royale'],
+    bundleInjection: INJECTED,
+  });
+  const multiSnap = projectionSnapshot(multiReport);
+  assert.equal(multiSnap.onlyReference, 1);
+  assert.equal(multiSnap.onlyAdapted, 1);
+  assert.deepEqual(multiSnap.nodeDiffDetail[0].divergedSteps, [
+    { index: 0, name: 's0', onlyReference: 1, onlyAdapted: 0 },
+    { index: 1, name: 's1', onlyReference: 0, onlyAdapted: 1 },
+  ]);
+  assert.equal(multiReport.gameResults[0].snapshotMatchesNative, false, 'a node divergence also fails the strict snapshot comparison');
+  assert.equal(multiReport.p0Projection.snapshot.passed, 0);
+
+  // multi-game sum: clash-royale reference-only node + boxhead adapted-only node => 1/1
+  const gameTrace = (gameId, arm) => {
+    const root = nodeRootFixture();
+    if (gameId === 'clash-royale' && arm === ARM_NATIVE) root.children.push({ node: 'element', tag: 'span', attrs: {} });
+    if (gameId === 'boxhead' && arm === ARM_OPTIN) root.children.push({ node: 'text', text: 'extra' });
+    return traceWithRoot(gameId, arm, root);
+  };
+  const games = ['clash-royale', 'boxhead'];
+  const multiGameReport = buildOptInP0Section({
+    rawTraces: games.flatMap((gameId) => [ARM_NATIVE, ARM_OPTIN, ARM_OPTIN_AGAIN, ARM_NATIVE_AGAIN].map((arm) => gameTrace(gameId, arm))),
+    games,
+    bundleInjection: INJECTED,
+  });
+  const multiGameSnap = projectionSnapshot(multiGameReport);
+  assert.equal(multiGameSnap.onlyReference, 1);
+  assert.equal(multiGameSnap.onlyAdapted, 1);
+  assert.deepEqual(multiGameSnap.nodeDiffDetail.map((d) => [d.gameId, d.measured, d.onlyReference, d.onlyAdapted]), [
+    ['clash-royale', true, 1, 0],
+    ['boxhead', true, 0, 1],
+  ]);
+
+  // returned report is a frozen copy: mutating the input traces afterwards leaves the accounting untouched
+  const liveRoots = rootSetFixture();
+  const liveTraces = [
+    traceWithRoot('clash-royale', ARM_NATIVE, liveRoots.native),
+    traceWithRoot('clash-royale', ARM_OPTIN, liveRoots.optIn),
+    traceWithRoot('clash-royale', ARM_OPTIN_AGAIN, liveRoots.optInAgain),
+    traceWithRoot('clash-royale', ARM_NATIVE_AGAIN, liveRoots.nativeAgain),
+  ];
+  const copyReport = buildOptInP0Section({ rawTraces: liveTraces, games: ['clash-royale'], bundleInjection: INJECTED });
+  liveTraces[1].steps[0].snapshot.root.children.push({ node: 'text', text: 'mutated-after-build' });
+  liveRoots.optIn.children.push({ node: 'element', tag: 'del', attrs: {} });
+  assert.equal(copyReport.p0Projection.snapshot.onlyReference, 0);
+  assert.equal(copyReport.p0Projection.snapshot.onlyAdapted, 0);
+  assert.equal(Object.isFrozen(copyReport.p0Projection.snapshot.nodeDiffDetail), true);
+  assert.equal(Object.isFrozen(copyReport.p0Projection.snapshot.nodeDiffDetail[0].divergedSteps), true);
+  assert.equal(Object.isFrozen(copyReport.p0Projection.snapshot.truncationDetail), true);
+  assert.equal(Object.isFrozen(copyReport.p0Projection.formalSchemaGaps), true);
+});
+
+test('M343 teeth: node-set accounting reuses the declared ignored DOM region caliber (random-dice #floaters)', () => {
+  const snap = (text) => ({
+    root: {
+      node: 'element', tag: 'div', id: 'ui', attrs: {},
+      children: [
+        { node: 'element', tag: 'div', id: 'floaters', attrs: {}, children: [{ node: 'text', text }] },
+        { node: 'text', text: 'stable' },
+      ],
+    },
+    screens: {},
+    probes: {},
+  });
+  const trace = (arm, text) => traceFor('random-dice', arm, {
+    steps: [{ index: 0, name: 's0', action: 'waitMs', ok: true, snapshot: snap(text) }],
+  });
+  const raw = [trace(ARM_NATIVE, 'random-A'), trace(ARM_OPTIN, 'random-B'), trace(ARM_OPTIN_AGAIN, 'random-C'), trace(ARM_NATIVE_AGAIN, 'random-D')];
+  const withRegion = buildOptInP0Section({ rawTraces: raw, games: ['random-dice'], bundleInjection: INJECTED });
+  assert.equal(withRegion.ok, true);
+  assert.equal(withRegion.p0Projection.snapshot.onlyReference, 0);
+  assert.equal(withRegion.p0Projection.snapshot.onlyAdapted, 0);
+  assert.equal(withRegion.p0Projection.snapshot.onlyReferenceMeasured, true);
+  const withoutRegion = buildOptInP0Section({ rawTraces: raw, games: ['random-dice'], ignoredDomRegions: [], bundleInjection: INJECTED });
+  assert.equal(withoutRegion.ok, false);
+  assert.equal(withoutRegion.p0Projection.snapshot.onlyReference, 1, 'reference text node form is no longer ignored');
+  assert.equal(withoutRegion.p0Projection.snapshot.onlyAdapted, 1, 'adapted text node form is not in the reference set');
+  assert.equal(withoutRegion.p0Projection.snapshot.onlyReferenceMeasured, true);
+});
+
+test('M343 teeth: onlyReference/onlyAdapted fail closed (null + measured=false) on missing, incomplete and malformed traces', () => {
+  const baseTraces = () => ([
+    traceWithRoot('clash-royale', ARM_NATIVE, nodeRootFixture()),
+    traceWithRoot('clash-royale', ARM_OPTIN, nodeRootFixture()),
+    traceWithRoot('clash-royale', ARM_OPTIN_AGAIN, nodeRootFixture()),
+    traceWithRoot('clash-royale', ARM_NATIVE_AGAIN, nodeRootFixture()),
+  ]);
+  const buildMutated = (mutate) => {
+    const traces = baseTraces();
+    const next = mutate(traces) || traces;
+    return buildOptInP0Section({ rawTraces: next, games: ['clash-royale'], bundleInjection: INJECTED });
+  };
+  const cases = [
+    ['missing opt-in trace', (t) => t.filter((x) => x.arm !== ARM_OPTIN), 'optIn:missing-trace'],
+    ['missing native-again trace (four-arm evidence required)', (t) => t.filter((x) => x.arm !== ARM_NATIVE_AGAIN), 'nativeAgain:missing-trace'],
+    ['opt-in trace not an object', (t) => { t[1] = 'garbage'; return t; }, 'optIn:missing-trace'],
+    ['flowError on opt-in', (t) => { t[1].flowError = 'goto died'; t[1].steps = []; return t; }, 'optIn:flow-error'],
+    ['empty steps', (t) => { t[1].steps = []; return t; }, 'optIn:no-steps'],
+    ['non-array steps', (t) => { t[1].steps = 'not-an-array'; return t; }, 'optIn:no-steps'],
+    ['incomplete arm', (t) => { t[1].completedArm = false; return t; }, 'optIn:incomplete-arm'],
+    ['step ok=false on native-again', (t) => { t[3].steps[0].ok = false; return t; }, 'nativeAgain:failed-step'],
+    ['snapshot.error on opt-in', (t) => { t[1].steps[0].snapshot = { error: 'snapshot evaluate died' }; return t; }, 'optIn:snapshot-error'],
+    ['missing snapshot object', (t) => { delete t[1].steps[0].snapshot; return t; }, 'optIn:snapshot-missing'],
+    ['garbled snapshot (string)', (t) => { t[1].steps[0].snapshot = 'garbage'; return t; }, 'optIn:snapshot-missing'],
+    ['null root', (t) => { t[1].steps[0].snapshot.root = null; return t; }, 'optIn:snapshot-root-missing@step0'],
+    ['array root', (t) => { t[1].steps[0].snapshot.root = []; return t; }, 'optIn:snapshot-root-missing@step0'],
+    ['unknown node kind', (t) => { t[1].steps[0].snapshot.root = { node: 'bogus' }; return t; }, 'optIn:malformed-tree:invalid-node-kind@step0'],
+    ['missing node kind', (t) => { t[1].steps[0].snapshot.root = { tag: 'div' }; return t; }, 'optIn:malformed-tree:invalid-node-kind@step0'],
+    ['children not an array', (t) => { t[1].steps[0].snapshot.root.children = { 0: { node: 'text', text: 'x' } }; return t; }, 'optIn:malformed-tree:children-not-array@step0'],
+    ['null child', (t) => { t[1].steps[0].snapshot.root.children.push(null); return t; }, 'optIn:malformed-tree:child-not-object@step0'],
+    ['cyclic snapshot root reference', (t) => { const root = t[1].steps[0].snapshot.root; root.children.push(root); return t; }, 'optIn:malformed-tree:cycle@step0'],
+    ['over-deep snapshot chain (514 nodes)', (t) => {
+      let node = t[1].steps[0].snapshot.root;
+      for (let i = 0; i < 513; i += 1) {
+        const child = { node: 'element', tag: 'div', attrs: {}, children: [] };
+        node.children.push(child);
+        node = child;
+      }
+      return t;
+    }, 'optIn:malformed-tree:too-deep@step0'],
+    ['step count mismatch', (t) => { t[2].steps.push({ index: 1, name: 's1', action: 'waitMs', ok: true, snapshot: { root: nodeRootFixture(), screens: {}, probes: {} } }); return t; }, 'optInAgain:step-count-mismatch(2!=1)'],
+    ['settleError on opt-in', (t) => { t[1].steps[0].settleError = 'settle crashed'; return t; }, 'optIn:settle-error'],
+    ['seekError on opt-in', (t) => { t[1].steps[0].seekError = 'seek crashed'; return t; }, 'optIn:seek-error'],
+  ];
+  for (const [label, mutate, reasonPrefix] of cases) {
+    const report = buildMutated(mutate);
+    const snap = report.p0Projection.snapshot;
+    assert.equal(snap.onlyReference, null, `${label}: onlyReference must fail closed to null`);
+    assert.equal(snap.onlyAdapted, null, `${label}: onlyAdapted must fail closed to null`);
+    assert.equal(snap.onlyReferenceMeasured, false, `${label}: onlyReferenceMeasured must be false`);
+    assert.equal(snap.onlyAdaptedMeasured, false, `${label}: onlyAdaptedMeasured must be false`);
+    assert.equal(snap.nodeDiffMeasured, false, `${label}: nodeDiffMeasured must be false`);
+    assert.equal(snap.nodeDiffDetail[0].measured, false, `${label}: per-game detail must be unmeasured`);
+    assert.ok(snap.nodeDiffDetail[0].reason.startsWith(reasonPrefix), `${label}: reason=${snap.nodeDiffDetail[0].reason} expected prefix ${reasonPrefix}`);
+    assert.ok(report.p0Projection.formalSchemaGaps.some((g) => g.startsWith('p0.snapshot.onlyReference: unmeasured')), `${label}: onlyReference gap listed`);
+    assert.ok(report.p0Projection.formalSchemaGaps.some((g) => g.startsWith('p0.snapshot.onlyAdapted: unmeasured')), `${label}: onlyAdapted gap listed`);
+    assert.equal(report.p0Projection.formalSchemaCompliant, false, `${label}: never compliant while unmeasured`);
+    assert.equal(report.ok, false, `${label}: a malformed/failed trace can never produce a green report`);
+    assert.equal(report.gameResults[0].p0Pass, false, `${label}: game p0Pass must fail closed`);
+  }
+});
+
+function makeFormalProjection() {
+  return {
+    games: [...M2_FORMAL_PREFERRED_GAMES],
+    snapshot: {
+      compared: 2,
+      passed: 2,
+      onlyReference: 0,
+      onlyAdapted: 0,
+      onlyReferenceMeasured: true,
+      onlyAdaptedMeasured: true,
+      truncated: 0,
+      ignoreRects: false,
+    },
+    events: { compared: 2, passed: 2, truncated: 0 },
+    pageErrors: {
+      perGame: M2_GAMES.map((gameId) => ({
+        gameId,
+        measured: true,
+        pageErrors: 0,
+        nonFavicon404: 0,
+        unhandledRejections: 0,
+        whiteScreens: 0,
+        crashes: 0,
+      })),
+      pageErrorsTotal: 0,
+      nonFavicon404Total: 0,
+      unhandledRejectionsTotal: 0,
+      whiteScreenCount: 0,
+      crashCount: 0,
+      missingGames: [],
+    },
+  };
+}
+
+test('M343 teeth: optinP0FormalSchemaGaps truth table (M339-aligned) decides formalSchemaCompliant item by item', () => {
+  // alignment with the M339 formal schema constants
+  assert.deepEqual([...M2_FORMAL_GAMES], [...M2_GAMES]);
+  assert.deepEqual([...M2_FORMAL_PREFERRED_GAMES], ['clash-royale', 'boxhead']);
+  assert.equal(M2_FORMAL_GAMES.length, 9);
+
+  // fully measured formal projection: zero gaps
+  assert.deepEqual(optinP0FormalSchemaGaps(makeFormalProjection()), []);
+  // schema compliance is not a gate pass: a measured non-zero onlyReference is schema-valid (the M339 evaluator rejects it, not the schema)
+  const measuredNonZero = makeFormalProjection();
+  measuredNonZero.snapshot.onlyReference = 3;
+  measuredNonZero.snapshot.onlyAdapted = 2;
+  assert.deepEqual(optinP0FormalSchemaGaps(measuredNonZero), []);
+  // non-measured projection rows fail closed
+  assert.deepEqual(optinP0FormalSchemaGaps(null), ['p0Projection: missing or not an object']);
+  assert.deepEqual(optinP0FormalSchemaGaps([]), ['p0Projection: missing or not an object']);
+  assert.deepEqual(optinP0FormalSchemaGaps(42), ['p0Projection: missing or not an object']);
+
+  const rows = [
+    ['games missing preferred boxhead', (p) => { p.games = ['clash-royale']; }, (g) => g === 'p0.games: missing M2 preferred game "boxhead"'],
+    ['games unknown id', (p) => { p.games.push('not-a-game'); }, (g) => g.startsWith('p0.games: unknown game "not-a-game"')],
+    ['games not an array', (p) => { p.games = 'clash-royale'; }, (g) => g === 'p0.games: missing or not an array'],
+    ['games empty', (p) => { p.games = []; }, (g) => g === 'p0.games: empty array'],
+    ['games duplicate id', (p) => { p.games.push('clash-royale'); }, (g) => g === 'p0.games: duplicate game "clash-royale"'],
+    ['snapshot missing', (p) => { delete p.snapshot; }, (g) => g === 'p0.snapshot: missing or not an object'],
+    ['ignoreRects true', (p) => { p.snapshot.ignoreRects = true; }, (g) => g.startsWith('p0.snapshot.ignoreRects: must be false')],
+    ['onlyReference null', (p) => { p.snapshot.onlyReference = null; }, (g) => g.startsWith('p0.snapshot.onlyReference: unmeasured')],
+    ['onlyReferenceMeasured false', (p) => { p.snapshot.onlyReferenceMeasured = false; }, (g) => g.startsWith('p0.snapshot.onlyReference: unmeasured')],
+    ['onlyAdapted negative', (p) => { p.snapshot.onlyAdapted = -1; }, (g) => g.startsWith('p0.snapshot.onlyAdapted: unmeasured')],
+    ['onlyAdapted string', (p) => { p.snapshot.onlyAdapted = '0'; }, (g) => g.startsWith('p0.snapshot.onlyAdapted: unmeasured')],
+    ['compared 0', (p) => { p.snapshot.compared = 0; }, (g) => g.startsWith('p0.snapshot.compared: must be a positive integer')],
+    ['passed > compared', (p) => { p.snapshot.passed = 3; }, (g) => g === 'p0.snapshot.passed: 3 exceeds compared=2'],
+    ['snapshot truncated missing', (p) => { delete p.snapshot.truncated; }, (g) => g.startsWith('p0.snapshot.truncated: must be a non-negative integer')],
+    ['events missing', (p) => { delete p.events; }, (g) => g === 'p0.events: missing or not an object'],
+    ['events compared 0', (p) => { p.events.compared = 0; }, (g) => g.startsWith('p0.events.compared: must be a positive integer')],
+    ['events passed > compared', (p) => { p.events.passed = 3; }, (g) => g === 'p0.events.passed: 3 exceeds compared=2'],
+    ['events truncated null', (p) => { p.events.truncated = null; }, (g) => g.startsWith('p0.events.truncated: must be a non-negative integer')],
+    ['pageErrors missing', (p) => { delete p.pageErrors; }, (g) => g === 'pageErrors: missing or not an object'],
+    ['pageErrors perGame missing', (p) => { delete p.pageErrors.perGame; }, (g) => g === 'pageErrors.perGame: missing or not an array'],
+    ['channel null', (p) => { p.pageErrors.perGame[0].nonFavicon404 = null; }, (g) => g.startsWith('pageErrors.perGame.clash-royale.nonFavicon404: unmeasured')],
+    ['channel missing', (p) => { delete p.pageErrors.perGame[0].whiteScreens; }, (g) => g.startsWith('pageErrors.perGame.clash-royale.whiteScreens: unmeasured')],
+    ['per-game measured=false', (p) => { p.pageErrors.perGame[1].measured = false; }, (g) => g.startsWith('pageErrors.perGame.boxhead.measured: must be true')],
+    ['9-game sweep entry missing', (p) => { p.pageErrors.perGame = p.pageErrors.perGame.filter((e) => e.gameId !== 'metro-dash'); }, (g) => g.startsWith('pageErrors.perGame.metro-dash: missing')],
+    ['total missing', (p) => { delete p.pageErrors.crashCount; }, (g) => g.startsWith('pageErrors.crashCount: missing')],
+    ['missingGames non-empty', (p) => { p.pageErrors.missingGames = ['boxhead']; }, (g) => g === 'pageErrors.missingGames: non-empty (boxhead)'],
+    ['duplicate per-game entry', (p) => { p.pageErrors.perGame.push({ ...p.pageErrors.perGame[0] }); }, (g) => g === 'pageErrors.perGame.clash-royale: duplicate entry'],
+    ['unknown per-game game', (p) => { p.pageErrors.perGame.push({ ...p.pageErrors.perGame[0], gameId: 'not-a-game' }); }, (g) => g.startsWith('pageErrors.perGame.not-a-game: unknown game')],
+  ];
+  for (const [label, mutate, match] of rows) {
+    const projection = makeFormalProjection();
+    mutate(projection);
+    const gaps = optinP0FormalSchemaGaps(projection);
+    assert.ok(gaps.length > 0, `${label}: must produce at least one gap`);
+    assert.ok(gaps.some(match), `${label}: no gap matched; got ${JSON.stringify(gaps)}`);
+  }
+});
+
+test('M343 teeth: buildOptInP0Section derives formalSchemaCompliant from formalSchemaGaps and never loosens it to true with partial pageErrors', () => {
+  assert.equal(typeof optinP0FormalSchemaGaps, 'function');
+  const report = buildOptInP0Section({ rawTraces: fourTraces('clash-royale'), games: ['clash-royale'], bundleInjection: INJECTED });
+  const proj = report.p0Projection;
+  // formalSchemaCompliant is derived, not hardcoded: it equals (gaps.length === 0)
+  assert.deepEqual(proj.formalSchemaGaps, optinP0FormalSchemaGaps(proj));
+  assert.equal(proj.formalSchemaCompliant, proj.formalSchemaGaps.length === 0);
+  assert.equal(proj.formalSchemaCompliant, false);
+  assert.equal(proj.partialProjection, true);
+  // the onlyReference/onlyAdapted accounting is measured and therefore NOT a gap
+  assert.equal(proj.snapshot.onlyReference, 0);
+  assert.equal(proj.snapshot.onlyAdapted, 0);
+  assert.equal(proj.snapshot.onlyReferenceMeasured, true);
+  assert.equal(proj.snapshot.onlyAdaptedMeasured, true);
+  assert.equal(proj.formalSchemaGaps.some((g) => g.startsWith('p0.snapshot.')), false, 'snapshot section is formal once onlyReference/onlyAdapted are measured');
+  // remaining gaps are itemized one by one (pageErrors channels/totals/coverage + preferred games)
+  assert.equal(proj.formalSchemaGaps.length, 17);
+  assert.ok(proj.formalSchemaGaps.includes('p0.games: missing M2 preferred game "boxhead"'));
+  for (const channel of ['nonFavicon404', 'unhandledRejections', 'whiteScreens', 'crashes']) {
+    assert.ok(proj.formalSchemaGaps.includes(`pageErrors.perGame.clash-royale.${channel}: unmeasured (must be a measured non-negative integer)`), `channel gap ${channel}`);
+  }
+  for (const total of ['nonFavicon404Total', 'unhandledRejectionsTotal', 'whiteScreenCount', 'crashCount']) {
+    assert.ok(proj.formalSchemaGaps.includes(`pageErrors.${total}: missing (must be a non-negative integer)`), `total gap ${total}`);
+  }
+  for (const gameId of M2_GAMES.filter((id) => id !== 'clash-royale')) {
+    assert.ok(proj.formalSchemaGaps.includes(`pageErrors.perGame.${gameId}: missing (formal pageErrors requires the 9-game sweep)`), `missing game gap ${gameId}`);
+  }
+  // two-game run: still false, no preferred-game gap, 19 gaps
+  const two = buildOptInP0Section({ rawTraces: fourTraces('clash-royale').concat(fourTraces('boxhead')), games: ['clash-royale', 'boxhead'], bundleInjection: INJECTED });
+  assert.equal(two.p0Projection.formalSchemaCompliant, false);
+  assert.equal(two.p0Projection.formalSchemaGaps.length, 19);
+  assert.equal(two.p0Projection.formalSchemaGaps.some((g) => g.startsWith('p0.games:')), false);
+  assert.equal(two.p0Projection.snapshot.onlyReference, 0);
+  assert.equal(two.p0Projection.snapshot.onlyAdapted, 0);
+  // markdown renderer is honest about the measured values and the itemized gaps
+  const md = renderOptInMarkdownReport(report);
+  assert.match(md, /formalSchemaCompliant=false（formalSchemaGaps 17 项）/);
+  assert.match(md, /onlyReference=0 onlyAdapted=0/);
+  assert.match(md, /正式 schema 缺项（17 项）/);
+  assert.match(md, /pageErrors\.perGame\.clash-royale\.nonFavicon404: unmeasured/);
 });
