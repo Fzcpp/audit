@@ -108,7 +108,9 @@ test('evaluator: 合成 good 报告通过全部 17 项硬门并返回正式 PASS
     1: { devicePixelRatio: 1, renderScale: 1 },
     2: { devicePixelRatio: 2, renderScale: 2 },
   });
-  assert.deepEqual(verdict.disclosure.golden, { provenance: 'official-chrome' });
+  assert.deepEqual(verdict.disclosure.golden, { provenance: 'official-chrome', goldenKind: 'official-golden' });
+  assert.equal(verdict.summary.goldenProvenance, 'official-chrome');
+  assert.equal(verdict.summary.goldenKind, 'official-golden');
   assert.equal(verdict.disclosure.glCounting.threeExcluded, true);
   assert.equal(verdict.disclosure.evidenceLayers.measured.length, 1);
   assert.equal(verdict.disclosure.evidenceLayers.unverified.length, 1);
@@ -166,6 +168,7 @@ test('evaluator: M1_FORMAL_GATE_FIELDS 覆盖全部 17 门与官方阈值，VERI
     'disclosure.dprReadback',
     'disclosure.tierCounts',
     'disclosure.golden.provenance',
+    'disclosure.golden.goldenKind',
     'disclosure.glCounting.threeExcluded',
     'coldMount.frameMs',
     'coldMount.rowT',
@@ -423,6 +426,9 @@ test('evaluator: 证据分层/披露字段缺失或造假由 schema 层拒绝（
     ['measured 为空', (r) => { r.evidenceLayers.measured = []; }, 'evidenceLayers.measured'],
     ['unverified 非数组', (r) => { r.evidenceLayers.unverified = 'none'; }, 'evidenceLayers.unverified'],
     ['golden 非原版 Chrome', (r) => { r.disclosure.golden.provenance = 'typora'; }, 'disclosure.golden.provenance'],
+    ['goldenKind=dom-mirror', (r) => { r.disclosure.golden.goldenKind = 'dom-mirror'; }, 'disclosure.golden.goldenKind'],
+    ['goldenKind 缺失', (r) => deletePath(r, 'disclosure.golden.goldenKind'), 'disclosure.golden.goldenKind'],
+    ['goldenKind 非字符串', (r) => { r.disclosure.golden.goldenKind = 42; }, 'disclosure.golden.goldenKind'],
     ['GL 未剔除 Three', (r) => { r.disclosure.glCounting.threeExcluded = false; }, 'disclosure.glCounting.threeExcluded'],
     ['缺 GL 归属方法', (r) => deletePath(r, 'disclosure.glCounting.method'), 'disclosure.glCounting.method'],
     ['缺 DPR2 回读', (r) => deletePath(r, 'disclosure.dprReadback.2'), 'disclosure.dprReadback.2'],
@@ -646,6 +652,7 @@ test('evaluator: renderM1FormalVerdictMarkdown 输出 PASS/REJECT、门表与拒
   assert.ok(goodMd.includes('audit-m1-formal-gate-report/1'));
   assert.ok(goodMd.includes('cold-mount-frame-ms'));
   assert.ok(goodMd.includes('gl-draw-scroll-live-backdrop'));
+  assert.ok(goodMd.includes('golden：provenance=official-chrome，goldenKind=official-golden'));
   assert.ok(!goodMd.includes('REJECT'));
 
   const badVerdict = evaluateM1FormalGateReport(cloneReport((r) => { r.vsChrome.ink = 0.9; }));
@@ -659,4 +666,60 @@ test('evaluator: renderM1FormalVerdictMarkdown 输出 PASS/REJECT、门表与拒
   assert.ok(schemaBadMd.includes('REJECT'));
   assert.ok(schemaBadMd.includes('schema-invalid'));
   assert.doesNotThrow(() => renderM1FormalVerdictMarkdown(null));
+});
+
+test('evaluator: goldenKind 必填 official-golden（dom-mirror/缺失/畸形被 schema 拒绝且 formalPass=false，门引擎仍全绿）', () => {
+  const cases = [
+    ['dom-mirror 合成参考证据', (r) => { r.disclosure.golden.goldenKind = 'dom-mirror'; }, 'invalid-value', 'dom-mirror'],
+    ['缺失 goldenKind', (r) => deletePath(r, 'disclosure.golden.goldenKind'), 'missing-field', null],
+    ['空字符串', (r) => { r.disclosure.golden.goldenKind = ''; }, 'invalid-value', ''],
+    ['大小写变体', (r) => { r.disclosure.golden.goldenKind = 'OFFICIAL-GOLDEN'; }, 'invalid-value', 'OFFICIAL-GOLDEN'],
+    ['尾部空格', (r) => { r.disclosure.golden.goldenKind = 'official-golden '; }, 'invalid-value', 'official-golden '],
+    ['null', (r) => { r.disclosure.golden.goldenKind = null; }, 'invalid-type', null],
+    ['数字', (r) => { r.disclosure.golden.goldenKind = 1; }, 'invalid-type', null],
+    ['布尔', (r) => { r.disclosure.golden.goldenKind = true; }, 'invalid-type', null],
+    ['数组', (r) => { r.disclosure.golden.goldenKind = ['official-golden']; }, 'invalid-type', null],
+  ];
+  for (const [label, mutate, expectedCode, expectedKind] of cases) {
+    const verdict = evaluateM1FormalGateReport(cloneReport(mutate));
+    assert.equal(verdict.summary.overallPass, true, `${label}: 门引擎本身应仍全绿（证明 formal 层拦截）`);
+    assert.equal(verdict.schema.ok, false, `${label}: schema 必须拒绝`);
+    const err = verdict.schema.errors.find((e) => e.path === 'disclosure.golden.goldenKind');
+    assert.ok(err, `${label}: 应报告路径 disclosure.golden.goldenKind`);
+    assert.equal(err.code, expectedCode, `${label}: code`);
+    assert.equal(verdict.formalPass, false, `${label}: formalPass 必须 false`);
+    assert.equal(verdict.accepted, false, label);
+    const codes = rejectionCodes(verdict);
+    assert.ok(codes.includes('schema-invalid'), label);
+    assert.ok(codes.includes('golden-kind-invalid'), `${label}: 应含 golden-kind-invalid，实际 ${codes.join(',')}`);
+    const reason = verdict.rejectedReasons.find((r) => r.code === 'golden-kind-invalid');
+    assert.equal(reason.goldenKind, expectedKind, `${label}: 拒绝原因应回显 goldenKind`);
+    assert.equal(verdict.summary.goldenKind, expectedKind, `${label}: summary.goldenKind`);
+    const rawKind = verdict.disclosure.golden ? verdict.disclosure.golden.goldenKind : undefined;
+    assert.notEqual(rawKind, 'official-golden', `${label}: 原始披露不得被洗成 official-golden`);
+    if (expectedKind !== null) assert.equal(rawKind, expectedKind, `${label}: verdict 透传原始 goldenKind`);
+  }
+
+  // goldenKind 正确但 provenance 非 official-chrome 仍独立拒绝，不重复报 golden-kind-invalid。
+  const provenance = evaluateM1FormalGateReport(cloneReport((r) => { r.disclosure.golden.provenance = 'typora'; }));
+  assert.equal(provenance.formalPass, false);
+  assert.equal(provenance.schema.ok, false);
+  assert.ok(provenance.schema.errors.some((e) => e.path === 'disclosure.golden.provenance'));
+  assert.equal(provenance.rejectedReasons.some((r) => r.code === 'golden-kind-invalid'), false);
+  assert.equal(provenance.summary.goldenKind, 'official-golden');
+
+  // 官方 golden 正常路径：verdict 透传 disclosure.golden 与 summary 汇总。
+  const good = evaluateM1FormalGateReport(makeGoodReport());
+  assert.equal(good.formalPass, true, JSON.stringify(good.rejectedReasons));
+  assert.deepEqual(good.disclosure.golden, { provenance: 'official-chrome', goldenKind: 'official-golden' });
+  assert.equal(good.summary.goldenKind, 'official-golden');
+  assert.equal(good.summary.goldenProvenance, 'official-chrome');
+  assert.equal(good.rejectedReasons.some((r) => r.code === 'golden-kind-invalid'), false);
+
+  // 拒绝原因与 Markdown 摘要显式暴露 dom-mirror，便于审计定位。
+  const domMirror = evaluateM1FormalGateReport(cloneReport((r) => { r.disclosure.golden.goldenKind = 'dom-mirror'; }));
+  const md = renderM1FormalVerdictMarkdown(domMirror);
+  assert.ok(md.includes('REJECT'));
+  assert.ok(md.includes('golden-kind-invalid'));
+  assert.ok(md.includes('goldenKind=dom-mirror'));
 });

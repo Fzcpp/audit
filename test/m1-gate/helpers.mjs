@@ -83,7 +83,7 @@ export function makeGoodReport() {
         1: { devicePixelRatio: 1, renderScale: 1 },
         2: { devicePixelRatio: 2, renderScale: 2 },
       },
-      golden: { provenance: 'official-chrome' },
+      golden: { provenance: 'official-chrome', goldenKind: 'official-golden' },
       glCounting: {
         source: 'wrapped-context',
         threeExcluded: true,
@@ -203,6 +203,7 @@ export function makeVisualEvidenceInput(mutator) {
     },
     vsChrome: {
       goldenProvenance: 'official-chrome',
+      goldenKind: 'official-golden',
       goldenEnvironment: makeFormalEnvManifest(),
       perDpr: {
         1: { paint: 0.001, blob: 2, ink: 0.32, inkMass: 0.024, textRectsCount: 5, evaluatedInkMassBands: 3, textMismatches: 0 },

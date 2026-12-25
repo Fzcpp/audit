@@ -8,10 +8,13 @@
 //               set (per-DPR maxBoxDelta / rectDiffCount / onlyReference /
 //               onlyAdapted). Formula self-consistency boxes are rejected.
 //   - vsChrome: candidate vs official-Chrome golden captures (paint / blob /
-//               ink / inkMass). goldenProvenance MUST be 'official-chrome'
-//               and the golden environment MUST equal the formal manifest
-//               environment (same OS/GPU/Chrome major; M253: Windows Chrome
-//               159 + AMD D3D11, remote Linux is reference-only).
+//               ink / inkMass). goldenProvenance MUST be 'official-chrome',
+//               goldenKind MUST be 'official-golden' (docs/06 §2.1/§2.4
+//               official golden corpus; runner-authored 'dom-mirror' reference
+//               evidence is rejected), and the golden environment MUST equal
+//               the formal manifest environment (same OS/GPU/Chrome major;
+//               M253: Windows Chrome 159 + AMD D3D11, remote Linux is
+//               reference-only).
 //   - irVsOld:  IR arm vs the real old-pipeline arm, settled frame
 //               (deltaGt4 / maxDelta). L1 self-consistency arms are rejected.
 //
@@ -28,7 +31,7 @@
 
 import { M1_THRESHOLDS } from '../../src/perf-gate/evaluator.mjs';
 import { validateM1FormalEnvManifest } from './formal-env-manifest.mjs';
-import { computeM1ExpectedRenderScale } from './formal-gate-schema.mjs';
+import { computeM1ExpectedRenderScale, M1_FORMAL_GOLDEN_KIND } from './formal-gate-schema.mjs';
 
 export {
   M1_FORMAL_ENV_MANIFEST_SCHEMA_VERSION,
@@ -41,6 +44,10 @@ export const M1_VISUAL_EVIDENCE_KIND = 'audit-m1-visual-evidence';
 export const M1_VISUAL_EVIDENCE_ARMS = Object.freeze(['box', 'vsChrome', 'irVsOld']);
 export const M1_REQUIRED_DPRS = Object.freeze([1, 2]);
 export const M1_GOLDEN_PROVENANCE = 'official-chrome';
+// 正式 vsChrome 门只接受官方黄金语料（原版 Chrome 渲染同一游戏源码；M335
+// official-golden-capture.mjs 的 OFFICIAL_GOLDEN_KIND 同值）。capture runner
+// 自产的 dom-mirror 合成参考证据不得冒充正式 golden。
+export const M1_GOLDEN_KIND = M1_FORMAL_GOLDEN_KIND;
 export const M1_BOX_SOURCE = 'chrome-dom-boxes';
 export const M1_IRVSOLD_ARM = 'old-pipeline';
 
@@ -442,12 +449,19 @@ export function normalizeVisualEvidence(input, options = {}) {
 
   // --- vsChrome arm semantics ---
   let goldenProvenance = null;
+  let goldenKind = null;
   if (vsArm) {
     const prov = readOwn(vsArm, 'goldenProvenance');
     if (prov.unreadable || !prov.present || prov.value !== M1_GOLDEN_PROVENANCE) {
       errors.push({ code: 'golden-provenance-invalid', path: 'vsChrome.goldenProvenance', message: `golden 只能溯源原版 Chrome：goldenProvenance 必须等于 ${JSON.stringify(M1_GOLDEN_PROVENANCE)}（收到 ${describe(prov.present ? prov.value : undefined)}）` });
     } else {
       goldenProvenance = prov.value;
+    }
+    const kind = readOwn(vsArm, 'goldenKind');
+    if (kind.unreadable || !kind.present || kind.value !== M1_GOLDEN_KIND) {
+      errors.push({ code: 'golden-kind-invalid', path: 'vsChrome.goldenKind', message: `golden 必须是官方黄金语料：goldenKind 必须等于 ${JSON.stringify(M1_GOLDEN_KIND)}（dom-mirror 等合成参考证据不得冒充正式 golden，收到 ${describe(kind.present ? kind.value : undefined)}）` });
+    } else {
+      goldenKind = kind.value;
     }
     checkEnvArm(vsArm.goldenEnvironment, readOwn(vsArm, 'goldenEnvironment').value, manifestIdentity, 'vsChrome.goldenEnvironment', errors);
   }
@@ -546,7 +560,7 @@ export function normalizeVisualEvidence(input, options = {}) {
       maxDelta: Math.max(irByDpr[1].maxDelta, irByDpr[2].maxDelta),
     },
     disclosure: {
-      golden: { provenance: goldenProvenance },
+      golden: { provenance: goldenProvenance, goldenKind },
       dprReadback: {
         1: {
           devicePixelRatio: 1,
@@ -614,6 +628,7 @@ export const M1_VISUAL_EVIDENCE_ADAPTER = Object.freeze({
   arms: M1_VISUAL_EVIDENCE_ARMS,
   requiredDprs: M1_REQUIRED_DPRS,
   goldenProvenance: M1_GOLDEN_PROVENANCE,
+  goldenKind: M1_GOLDEN_KIND,
   boxSource: M1_BOX_SOURCE,
   irVsOldArm: M1_IRVSOLD_ARM,
   officialThresholds: Object.freeze({

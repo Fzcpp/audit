@@ -39,6 +39,7 @@ test('CLI: good 报告退出码 0，输出可解析 JSON 且 formalPass=true', (
     assert.equal(out.accepted, true);
     assert.equal(out.schema.ok, true);
     assert.equal(out.summary.passedCount, 17);
+    assert.equal(out.summary.goldenKind, 'official-golden');
     assert.equal(out.thresholds.coldMountFrameMs, 20);
     assert.deepEqual(out.rejectedReasons, []);
     assert.equal(fs.existsSync(path.join(dir, 'good.verdict.json')), false, 'CLI 是 dry evaluator，不得写盘');
@@ -207,6 +208,40 @@ test('CLI: P2 回归 — outerMeta 缺 preLock/锁字段与 renderScale 降倍�
     assert.equal(scaleOut.formalPass, false);
     assert.ok(scaleOut.schema.errors.some((e) => e.path === 'disclosure.dprReadback.1.renderScale'));
     assert.ok(scaleOut.schema.errors.some((e) => e.path === 'disclosure.dprReadback.2.renderScale'));
+  });
+});
+
+test('CLI: goldenKind 非 official-golden（dom-mirror/缺失）退出码 1 且 schema 报明确错误，不假绿', (t) => {
+  withTempDir(t, (dir) => {
+    const domMirrorPath = path.join(dir, 'dom-mirror.json');
+    fs.writeFileSync(domMirrorPath, JSON.stringify(cloneReport((r) => {
+      r.disclosure.golden.goldenKind = 'dom-mirror';
+    })), 'utf8');
+    const domMirror = runCli(['--report', domMirrorPath]);
+    assert.equal(domMirror.status, 1, `stdout=${domMirror.stdout}\nstderr=${domMirror.stderr}`);
+    const domOut = JSON.parse(domMirror.stdout);
+    assert.equal(domOut.formalPass, false);
+    assert.equal(domOut.accepted, false);
+    assert.equal(domOut.schema.ok, false);
+    assert.ok(domOut.schema.errors.some((e) => e.path === 'disclosure.golden.goldenKind' && e.code === 'invalid-value'));
+    assert.ok(domOut.rejectedReasons.some((r) => r.code === 'schema-invalid'));
+    assert.ok(domOut.rejectedReasons.some((r) => r.code === 'golden-kind-invalid'));
+    assert.equal(domOut.summary.goldenKind, 'dom-mirror');
+    assert.equal(domOut.disclosure.golden.goldenKind, 'dom-mirror');
+
+    const domSchemaOnly = runCli(['--report', domMirrorPath, '--schema-only']);
+    assert.equal(domSchemaOnly.status, 1, `stdout=${domSchemaOnly.stdout}\nstderr=${domSchemaOnly.stderr}`);
+    assert.equal(JSON.parse(domSchemaOnly.stdout).schema.ok, false);
+
+    const missingPath = path.join(dir, 'missing-kind.json');
+    fs.writeFileSync(missingPath, JSON.stringify(cloneReport((r) => deletePath(r, 'disclosure.golden.goldenKind'))), 'utf8');
+    const missing = runCli(['--report', missingPath]);
+    assert.equal(missing.status, 1, `stdout=${missing.stdout}\nstderr=${missing.stderr}`);
+    const missingOut = JSON.parse(missing.stdout);
+    assert.equal(missingOut.formalPass, false);
+    assert.ok(missingOut.schema.errors.some((e) => e.path === 'disclosure.golden.goldenKind' && e.code === 'missing-field'));
+    assert.ok(missingOut.rejectedReasons.some((r) => r.code === 'golden-kind-invalid'));
+    assert.ok(missingOut.rejectedReasons.some((r) => r.code === 'schema-invalid'));
   });
 });
 

@@ -22,6 +22,7 @@ import {
   M1_FORMAL_SCHEMA_VERSION,
   M1_FORMAL_REPORT_KIND,
   M1_FORMAL_MILESTONE,
+  M1_FORMAL_GOLDEN_KIND,
   validateM1ReportSchema,
 } from './formal-gate-schema.mjs';
 import { evaluateM1FormalGateReport } from './formal-gate-evaluator.mjs';
@@ -446,6 +447,26 @@ export function normalizeM1MeasurementBundle(bundleInput) {
   return result;
 }
 
+// disclosure.golden.goldenKind 透传护栏：正式 vsChrome 门只接受官方黄金语料
+// （'official-golden'，M335 OFFICIAL_GOLDEN_KIND 口径）。缺失或畸形字段留给
+// schema 报 missing-field/invalid-type；显式写入的非官方值（如 dom-mirror
+// 合成参考证据）在此 fail-closed，不产出报告。
+function checkGoldenDisclosure(disclosure, errors) {
+  if (!isPlainObject(disclosure)) return;
+  const golden = ownField(disclosure, 'golden');
+  if (!golden.present || golden.unreadable || !isPlainObject(golden.value)) return;
+  const kind = ownField(golden.value, 'goldenKind');
+  if (!kind.present || kind.unreadable) return;
+  if (kind.value !== M1_FORMAL_GOLDEN_KIND) {
+    errors.push({
+      source: 'producer',
+      code: 'golden-kind-invalid',
+      path: 'disclosure.golden.goldenKind',
+      message: `正式 M1 报告的 disclosure.golden.goldenKind 必须等于 ${JSON.stringify(M1_FORMAL_GOLDEN_KIND)}（dom-mirror 等合成参考证据不得冒充正式 golden，收到 ${describe(kind.value)}）`,
+    });
+  }
+}
+
 function verifyOuterMeta(outerMeta, errors) {
   const clean = { windowValid: false, exclusiveWindow: false, failedChecks: [] };
   if (!isPlainObject(outerMeta)) {
@@ -719,6 +740,11 @@ export function produceM1FormalGateReport(input = {}, options = {}) {
     });
   }
 
+  if (errors.length > 0) return finalize({});
+
+  if (bundleNorm && bundleNorm.identityOk) {
+    checkGoldenDisclosure(companions.disclosure, errors);
+  }
   if (errors.length > 0) return finalize({});
 
   const report = {

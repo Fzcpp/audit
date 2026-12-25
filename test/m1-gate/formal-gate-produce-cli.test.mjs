@@ -210,6 +210,28 @@ test('CLI: 缺字段/窗口声明矛盾输入 exit 2 并输出结构化 errors�
   });
 });
 
+test('CLI: bundle disclosure.golden.goldenKind 非 official-golden/缺失 exit 2 且不落盘', (t) => {
+  withTempDir(t, (dir) => {
+    const outPath = path.join(dir, 'should-not-exist.json');
+
+    const domMirrorBundle = cloneBundle((b) => { b.disclosure.golden.goldenKind = 'dom-mirror'; });
+    const first = writeInputs(dir, { bundle: domMirrorBundle });
+    const res = runProduce(['--outer-meta', first.outerPath, '--bundle', first.bundlePath, '--out', outPath]);
+    assert.equal(res.status, 2, `stdout=${res.stdout}\nstderr=${res.stderr}`);
+    assert.ok(res.stderr.includes('golden-kind-invalid'), res.stderr);
+    assert.ok(res.stderr.includes('disclosure.golden.goldenKind'), res.stderr);
+    assert.equal(fs.existsSync(outPath), false);
+
+    const missingBundle = cloneBundle((b) => { delete b.disclosure.golden.goldenKind; });
+    const second = writeInputs(dir, { bundle: missingBundle });
+    const res2 = runProduce(['--outer-meta', second.outerPath, '--bundle', second.bundlePath, '--out', outPath]);
+    assert.equal(res2.status, 2, `stdout=${res2.stdout}\nstderr=${res2.stderr}`);
+    assert.ok(res2.stderr.includes('disclosure.golden.goldenKind'), res2.stderr);
+    assert.ok(res2.stderr.includes('missing-field'), res2.stderr);
+    assert.equal(fs.existsSync(outPath), false);
+  });
+});
+
 test('CLI: 硬门超阈测量仍产出报告但 exit 1 且 verdict 标 REJECT', (t) => {
   withTempDir(t, (dir) => {
     const slow = cloneBundle((b) => {
