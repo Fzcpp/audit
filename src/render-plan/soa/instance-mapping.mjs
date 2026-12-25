@@ -777,6 +777,7 @@ export function computeSoaFieldPatches(soa, i, spec = {}, options = {}) {
     : (spec.stride !== undefined ? requirePositiveInt(spec.stride, 'spec.stride') : resolveInstanceStride(programFamily));
   const familyOffsets = family === 'vec' ? INSTANCE_FIELD_BYTE_OFFSETS.vec : INSTANCE_FIELD_BYTE_OFFSETS.tex;
   const patches = [];
+  let texAuxUvDefaultPending = false;
 
   const hasExplicitOrigin = spec.originX !== undefined || spec.originY !== undefined
     || spec.translateX !== undefined || spec.translateY !== undefined;
@@ -867,6 +868,10 @@ export function computeSoaFieldPatches(soa, i, spec = {}, options = {}) {
     }
     if (spec.auxUv !== undefined && spec.auxUv !== null) {
       pushF32Patch(patches, familyOffsets.auxUv, spec.auxUv, stride, 'auxUv');
+    } else if (spec.writeAuxUv !== false) {
+      // Deferred until after content/extra fields so an explicit field patch targeting
+      // AUX_UV is never clobbered (and never double-dirtied).
+      texAuxUvDefaultPending = true;
     }
   }
 
@@ -895,6 +900,37 @@ export function computeSoaFieldPatches(soa, i, spec = {}, options = {}) {
     const val = soaSourceValue(sourceName, soa, i);
     const values = isArrayLikeSequence(val) ? Array.from(val) : [val];
     pushF32Patch(patches, f.byteOffset !== undefined ? f.byteOffset : f.offset, values, stride, `fields[${k}]`);
+  }
+
+  if (texAuxUvDefaultPending) {
+    const auxOff = familyOffsets.auxUv;
+    const auxEnd = auxOff + 16;
+    if (auxEnd <= stride) {
+      // Zero only the 4-byte words of AUX_UV that no earlier patch covers: a partial explicit
+      // field keeps its words intact while the dropped auxUv words are still cleared (and no
+      // covered word is double-dirtied by a second overlapping patch).
+      const covered = [false, false, false, false];
+      for (const p of patches) {
+        const pStart = p.byteOffset;
+        const pEnd = p.byteOffset + p.values.length * 4;
+        if (pEnd <= auxOff || pStart >= auxEnd) continue;
+        for (let w = 0; w < covered.length; w += 1) {
+          const wordStart = auxOff + w * 4;
+          if (pStart < wordStart + 4 && pEnd > wordStart) covered[w] = true;
+        }
+      }
+      for (let w = 0; w < covered.length; ) {
+        if (covered[w]) {
+          w += 1;
+          continue;
+        }
+        let runEnd = w + 1;
+        while (runEnd < covered.length && !covered[runEnd]) runEnd += 1;
+        const zeros = new Array(runEnd - w).fill(0);
+        pushF32Patch(patches, auxOff + w * 4, zeros, stride, 'auxUv');
+        w = runEnd;
+      }
+    }
   }
 
   return patches;
@@ -1016,8 +1052,8 @@ export function writeSoaBoxesToInstancePool(boxesSoA, mapping, options = {}) {
   let writtenFieldValues = 0;
   let changedFieldValues = 0;
   let defaultStride = null;
-  const scratchF32 = new Float32Array(16);
-  const scratchU32 = new Uint32Array(scratchF32.buffer);
+  let scratchF32 = new Float32Array(16);
+  let scratchU32 = new Uint32Array(scratchF32.buffer);
 
   const writtenByNodeKey = new Map();
   const slotToNodeKey = new Map();
@@ -1048,6 +1084,12 @@ export function writeSoaBoxesToInstancePool(boxesSoA, mapping, options = {}) {
 
     for (const patch of patches) {
       const values = patch.values;
+      if (values.length > scratchF32.length) {
+        let nextLen = scratchF32.length;
+        while (nextLen < values.length) nextLen *= 2;
+        scratchF32 = new Float32Array(nextLen);
+        scratchU32 = new Uint32Array(scratchF32.buffer);
+      }
       scratchF32.set(values, 0);
       for (let j = 0; j < values.length; j += 1) {
         const byteOffsetInPool = slotByteBase + patch.byteOffset + j * 4;

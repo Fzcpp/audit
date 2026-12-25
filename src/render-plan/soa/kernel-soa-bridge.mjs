@@ -401,7 +401,8 @@ export class KernelSoaRenderBridge {
         sceneState: this._sceneState,
         maxMergeGapBytes: this.maxMergeGapBytes,
         cull: opts.cull === true,
-        viewport: opts.viewport !== undefined ? opts.viewport : null,
+        cullMargin: opts.cullMargin,
+        viewport: opts.viewport !== undefined ? opts.viewport : (opts.viewportRect !== undefined ? opts.viewportRect : null),
         gpuByteOffset: this.gpuByteOffset,
         packedBaseByteOffset: this.packedBaseByteOffset,
       });
@@ -631,6 +632,9 @@ export class KernelSoaRenderBridge {
 
     const slotIndexOf = (slotId) => {
       if (this.mode === 'pool') {
+        if (planResult && planResult.slotIdToPoolIndex && planResult.slotIdToPoolIndex.has(slotId)) {
+          return planResult.slotIdToPoolIndex.get(slotId);
+        }
         const p = this.slotIdToPoolIndex.get(slotId);
         if (p !== undefined) return p;
       } else if (planResult && planResult.slotIdToSceneSlot && planResult.slotIdToSceneSlot.has(slotId)) {
@@ -756,9 +760,10 @@ export class KernelSoaRenderBridge {
   _buildPackedStreamFromIb(planResult) {
     const ib = planResult.ib || planResult.orderIb;
     const runs = (ib && ib.runs) || [];
+    const packedBase = this.packedBaseByteOffset;
     let endByte = 0;
     for (const run of runs) {
-      const runEnd = run.byteStart + run.count * run.runStride;
+      const runEnd = (run.byteStart - packedBase) + run.count * run.runStride;
       if (runEnd > endByte) endByte = runEnd;
     }
     const neededFloats = Math.ceil((endByte + this.slotSpan * 4) / 4);
@@ -773,20 +778,23 @@ export class KernelSoaRenderBridge {
 
     const prevUsedEnd = this._prevPackedUsedEnd || 0;
     if (endByte < prevUsedEnd) {
-      this.packedBytes.fill(0, Math.max(0, endByte - this.packedBaseByteOffset), Math.min(this.packedBytes.length, prevUsedEnd - this.packedBaseByteOffset));
+      this.packedBytes.fill(0, endByte, Math.min(this.packedBytes.length, prevUsedEnd));
     }
 
     const isSceneBuilder = this.mode === 'scene-builder' && this.sceneBuilder;
     const slotPoolBytes = isSceneBuilder ? this.sceneBuilder.poolBytes : this.poolBytes;
     const cpuSlotSpan = isSceneBuilder ? this.sceneBuilder._poolSpan() : this.slotSpan;
     const orderIndex = ib.orderIndex;
+    const planSlotIndex = !isSceneBuilder && planResult && planResult.slotIdToPoolIndex
+      ? planResult.slotIdToPoolIndex
+      : null;
 
     for (const run of runs) {
       const runStride = run.runStride;
       for (let j = 0; j < run.count; j += 1) {
         const packIndex = run.firstInstance + j;
         const slotId = orderIndex[packIndex];
-        const dstRelByte = (run.byteStart - this.packedBaseByteOffset) + j * runStride;
+        const dstRelByte = (run.byteStart - packedBase) + j * runStride;
 
         let srcByteOffset;
         if (isSceneBuilder) {
@@ -795,7 +803,9 @@ export class KernelSoaRenderBridge {
             : this._sceneSlotForSlotId(planResult, slotId);
           srcByteOffset = sceneSlot !== undefined ? sceneSlot * cpuSlotSpan : -1;
         } else {
-          const poolIndex = this.slotIdToPoolIndex.get(slotId);
+          const poolIndex = planSlotIndex && planSlotIndex.has(slotId)
+            ? planSlotIndex.get(slotId)
+            : this.slotIdToPoolIndex.get(slotId);
           srcByteOffset = poolIndex !== undefined
             ? poolIndex * cpuSlotSpan
             : (ib.slotRange && ib.slotRange.get(slotId) ? ib.slotRange.get(slotId)[1] - this.poolByteOffset : slotId * cpuSlotSpan);
@@ -895,16 +905,24 @@ export class KernelSoaRenderBridge {
         && syncOptions.mapping === undefined
         && columnsNow === this._lastColumns
         && syncOptions.viewport === undefined
+        && syncOptions.viewportRect === undefined
         && syncOptions.cull === undefined
-        && syncOptions.programFamily === undefined;
+        && syncOptions.cullMargin === undefined
+        && syncOptions.programFamily === undefined
+        && syncOptions.defaultProgramFamily === undefined
+        && syncOptions.mapUnmapped === undefined;
       if (!planIsFresh || syncOptions.forcePlanRebuild === true) {
         planResult = this.commitFrame({
           boxesSoA: syncOptions.boxesSoA !== undefined ? syncOptions.boxesSoA : undefined,
           mapping: syncOptions.mapping !== undefined ? syncOptions.mapping : this.defaultMapping,
           programFamily: syncOptions.programFamily,
+          defaultProgramFamily: syncOptions.defaultProgramFamily,
+          mapUnmapped: syncOptions.mapUnmapped,
           columns: syncOptions.columns !== undefined ? syncOptions.columns : undefined,
           viewport: syncOptions.viewport,
+          viewportRect: syncOptions.viewportRect,
           cull: syncOptions.cull,
+          cullMargin: syncOptions.cullMargin,
         });
       } else {
         planResult = this._lastPlanResult;

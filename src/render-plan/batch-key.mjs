@@ -139,6 +139,7 @@ export function normalizeProgramKind(input) {
     const key = input.trim().toLowerCase();
     if (PROGRAM_FAMILY_ALIASES.has(key)) return PROGRAM_FAMILY_ALIASES.get(key);
     if (/^[0-7]$/.test(key)) return Number(key);
+    if (/^kind-[4-7]$/.test(key)) return Number(key.slice(5));
   }
   throw new RangeError(`programFamily: unsupported value ${String(input)}`);
 }
