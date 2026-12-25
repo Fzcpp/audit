@@ -1,6 +1,11 @@
 <!doctype html>
 <html lang="zh-CN">
 <head>
+  <script>
+    // M252: record boot-prewarm start BEFORE the module script is fetched/parsed/evaluated so the
+    // module-load stage covers the ES module graph load, not only the engine byte fetches inside it.
+    window.__mountIRBootPrewarmStartedAt = performance.now();
+  </script>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>M35 mountIR 原型靶子页</title>
@@ -30,6 +35,23 @@
     import { createTextMeasurementProvider } from './font-metrics-provider.mjs';
 
     const params = new URLSearchParams(window.location.search);
+    // M252: explicit engine-level boot prewarm window (ES module graph load + engine byte fetch +
+    // FontShaper/font open + WebGL context/shader compile + engine wasm compile/instantiate). It
+    // completes before any mountIR call, is disclosed as bootPrewarmMs, and is NOT counted toward
+    // the 20ms cold-mount gate. Start comes from the inline head script that runs before this module.
+    const bootPrewarmModuleBodyStartedAt = performance.now();
+    const bootPrewarmEarlyStartedAt = (typeof window.__mountIRBootPrewarmStartedAt === 'number'
+      && Number.isFinite(window.__mountIRBootPrewarmStartedAt)
+      && window.__mountIRBootPrewarmStartedAt <= bootPrewarmModuleBodyStartedAt)
+      ? window.__mountIRBootPrewarmStartedAt
+      : bootPrewarmModuleBodyStartedAt;
+    const bootPrewarmStartedAt = bootPrewarmEarlyStartedAt;
+    const bootPrewarmModuleLoadStartSource = bootPrewarmEarlyStartedAt === window.__mountIRBootPrewarmStartedAt
+      ? 'index-inline-pre-module-script'
+      : 'module-body-fallback';
+    const bootPrewarmStages = {
+      'module-graph-load': bootPrewarmModuleBodyStartedAt - bootPrewarmEarlyStartedAt,
+    };
     if (params.get('kernelMode') === 'own-rust') {
       // Opt-in own-kernel mode (M78, browser wiring M243). Default page load without query params stays on legacy prototype path.
       // Same-origin wasm/font paths may be overridden via query params (kernelWasm / fontShaperWasm / font).
@@ -69,8 +91,10 @@
         let fontByteLength = 0;
         let fontShaperSource = null;
         let fontShaperWasmByteLength = 0;
+        let fontBytes = null;
+        let shaperBytes = null;
         if (!textProvider) {
-          let fontBytes = window.__mountIRFontBytes || null;
+          fontBytes = window.__mountIRFontBytes || null;
           if (fontBytes) { fontSource = 'window.__mountIRFontBytes'; }
           else if (fontUrl) {
             const fontResp = await fetch(fontUrl);
@@ -78,7 +102,7 @@
             fontBytes = new Uint8Array(await fontResp.arrayBuffer());
             fontSource = fontUrl.pathname;
           }
-          let shaperBytes = window.__mountIRFontShaperWasmBytes || null;
+          shaperBytes = window.__mountIRFontShaperWasmBytes || null;
           if (shaperBytes) { fontShaperSource = 'window.__mountIRFontShaperWasmBytes'; }
           if (fontBytes && !shaperBytes) {
             const shaperResp = await fetch(fontShaperWasmUrl);
@@ -86,10 +110,17 @@
             shaperBytes = new Uint8Array(await shaperResp.arrayBuffer());
             fontShaperSource = fontShaperWasmUrl.pathname;
           }
+        }
+        const tAfterModuleFetch = performance.now();
+        bootPrewarmStages['module-byte-fetch'] = tAfterModuleFetch - bootPrewarmModuleBodyStartedAt;
+        bootPrewarmStages['module-load'] = tAfterModuleFetch - bootPrewarmStartedAt;
+        if (!textProvider) {
           if (fontBytes && shaperBytes) {
             fontByteLength = fontBytes.byteLength;
             fontShaperWasmByteLength = shaperBytes.byteLength;
+            const tFontShaperOpen0 = performance.now();
             textProvider = await createTextMeasurementProvider({ fontBytes, fontShaperWasmBytes: shaperBytes, fontSizePx: 24 });
+            bootPrewarmStages['font-shaper-open'] = performance.now() - tFontShaperOpen0;
             textProviderKind = textProvider.kind || 'font-shaper-rs';
             textProviderSource = textProvider.source || fontShaperSource;
           } else {
@@ -98,10 +129,19 @@
             textProviderSource = textProvider.source || 'synthetic-fixed-advance';
           }
         }
-        const harness = createMountIRPageApi({ kernelMode: 'own-rust', kernelWasmBytes, textProvider });
+        const harness = createMountIRPageApi({
+          kernelMode: 'own-rust',
+          kernelWasmBytes,
+          textProvider,
+          bootPrewarmStartedAt,
+          bootPrewarmStages,
+          moduleLoadStartSource: bootPrewarmModuleLoadStartSource,
+        });
         window.__mountIRHarness = harness;
         await harness.ready;
+        const bootPrewarm = harness.bootPrewarm;
         window.__mountIRKernelMode = 'own-rust';
+        window.__mountIRBootPrewarm = bootPrewarm;
         window.__mountIROwnRustBoot = {
           kernelMode: 'own-rust',
           kernelWasmUrl: kernelWasmUrl.pathname,
@@ -113,6 +153,8 @@
           fontByteLength,
           textProviderKind,
           textProviderSource,
+          bootPrewarm,
+          bootPrewarmMs: bootPrewarm ? bootPrewarm.bootPrewarmMs : null,
           search: window.location.search,
           viewport: { width: window.innerWidth, height: window.innerHeight, devicePixelRatio: window.devicePixelRatio },
         };
@@ -122,7 +164,11 @@
         throw err;
       }
     } else {
-      createMountIRPageApi();
+      const tAfterModuleFetch = performance.now();
+      bootPrewarmStages['module-byte-fetch'] = tAfterModuleFetch - bootPrewarmModuleBodyStartedAt;
+      bootPrewarmStages['module-load'] = tAfterModuleFetch - bootPrewarmStartedAt;
+      const harness = createMountIRPageApi({ bootPrewarmStartedAt, bootPrewarmStages, moduleLoadStartSource: bootPrewarmModuleLoadStartSource });
+      window.__mountIRBootPrewarm = harness.bootPrewarm;
       window.__mountIRKernelMode = 'prototype';
       window.__mountIRReady = true;
     }

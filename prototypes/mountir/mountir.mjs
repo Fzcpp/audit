@@ -12,10 +12,20 @@ import {
 import { normalizeAir1Bundle, decodeAir1WithM27 } from './air1-loader-adapter.mjs';
 import { compareLogicalBoxes as compareBoxesOracle } from './expected-boxes.mjs';
 import { MountDrawPlan } from './draw-plan.mjs';
-import { createMountRenderer } from './renderer.mjs';
+import { createMountRenderer, byteLengthOf as glDataByteLength } from './renderer.mjs';
+import { V_STRIDE } from './batch/instance-layout.mjs';
 import { buildGlyphAtlas, createFallbackGlyphMetrics } from './text-atlas.mjs';
 import { computeExpectedVecBoxes, compareLogicalBoxes } from './expected-boxes.mjs';
 import { OwnRustKernelMountController } from './own-kernel-session.mjs';
+import {
+  ENGINE_BOOT_PREWARM_ALLOWED_IDS,
+  createBootPrewarmRecord,
+  STYLE_TEXT_ENCODE_PROBE_OWN_KERNEL,
+  STYLE_TEXT_ENCODE_PROBE_PROTOTYPE_NA,
+  MODULE_LOAD_START_SOURCE_INLINE,
+  MODULE_LOAD_START_SOURCE_FALLBACK,
+  MODULE_LOAD_START_SOURCE_NOT_MEASURED,
+} from '../../tools/mountir/boot-prewarm-manifest.mjs';
 import {
   PROTOTYPE_VIEWPORT,
   DECK_VIEWPORT,
@@ -36,6 +46,72 @@ const PRESETS = Object.freeze({
 
 function round6(v) {
   return typeof v === 'number' && Number.isFinite(v) ? Math.round(v * 1e6) / 1e6 : v;
+}
+
+// M252 engine-level boot prewarm boundary:
+// - Allowed at boot: wasm compile/instantiate, FontShaper/font open, WebGL2 context + shader
+//   program compile/link + static GL pipeline resources, module load, core engine init.
+// - Forbidden at boot (fail-closed): target template compile, mountTree/audit_step for measured
+//   templates, style/text encode of target templates, MountDrawPlan/pool for target instances,
+//   glyph atlas rasterization, and any target data upload into GL buffers/textures.
+export const ENGINE_INSTANCE_BUFFER_CAPACITY = 16384;
+export const ENGINE_PLACEHOLDER_BUNDLE_ID = 'mountir-engine-placeholder-no-target-templates';
+
+export function createEnginePlaceholderBundle() {
+  return {
+    format: 'mountir-bundle/1',
+    bundleId: ENGINE_PLACEHOLDER_BUNDLE_ID,
+    order: [],
+    templates: {},
+    paramRows: { rows: [] },
+  };
+}
+
+// Inert engine-only stand-in handed to createMountRenderer at boot so the WebGL pipeline can be
+// built without compiling the measured target bundle, registering target templates or allocating
+// the 16384x52 target instance pool (pool.slotF32 stays null until the timed mountIR call). The
+// placeholder carries no pool capacity: the GPU instance buffer is allocated inside mountIR.
+export function createEnginePlaceholderDrawPlan() {
+  return {
+    enginePlaceholder: true,
+    targetBundleCompiled: false,
+    bundleId: ENGINE_PLACEHOLDER_BUNDLE_ID,
+    components: [],
+    handlesByKey: new Map(),
+    drawSegments: [],
+    pool: { capacity: 0, slotCount: 0, slotF32: null },
+    flushUploads() { return []; },
+    getDrawSegments() { return []; },
+  };
+}
+
+function captureRendererGlyphTexture(gl) {
+  if (!gl) return null;
+  try {
+    gl.activeTexture(gl.TEXTURE1);
+    const tex = gl.getParameter(gl.TEXTURE_BINDING_2D);
+    gl.activeTexture(gl.TEXTURE0);
+    return tex || null;
+  } catch {
+    return null;
+  }
+}
+
+function uploadGlyphAtlasToRenderer(renderer, glyphTexture, glyphCanvas) {
+  const gl = renderer && renderer.gl;
+  if (!gl || !glyphTexture || !glyphCanvas) return false;
+  try {
+    const prevActive = gl.getParameter(gl.ACTIVE_TEXTURE);
+    gl.activeTexture(gl.TEXTURE1);
+    gl.bindTexture(gl.TEXTURE_2D, glyphTexture);
+    gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, false);
+    gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, false);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, glyphCanvas);
+    gl.activeTexture(prevActive);
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 function summarizeStats(values) {
@@ -90,8 +166,22 @@ function createHeadlessFrameStub(width, height) {
     contextAttributes: null,
     headless: true,
     state: { lastFrame: null, firstFrame: null, frameHistory: [], segmentFboRebuilds: 0, segmentTextureRebuilds: 0 },
+    paramTextureAllocated: false,
     setPlan(plan) { planRef = plan; },
     setViewportAndUniforms(w, h) { stub.cssWidth = w; stub.cssHeight = h; },
+    ensureInstanceBuffer(capacity) {
+      const requested = Math.floor(Number(capacity));
+      if (!Number.isFinite(requested) || requested <= 0) throw new RangeError(`ensureInstanceBuffer: capacity must be a positive integer, got ${capacity}`);
+      if (!stub.instanceBufferCapacity || requested > stub.instanceBufferCapacity) {
+        stub.instanceBufferCapacity = requested;
+        stub.instanceBufferBytes = requested * V_STRIDE;
+      }
+      return { capacity: stub.instanceBufferCapacity, bytes: stub.instanceBufferBytes };
+    },
+    ensureParamTexture() {
+      stub.paramTextureAllocated = true;
+      return { rows: 32, bytes: null };
+    },
     updateParamRows() {},
     renderFrame(reason = 'frame') {
       const drawn = planRef ? planRef.pool.slotCount : 0;
@@ -106,6 +196,8 @@ function createHeadlessFrameStub(width, height) {
 }
 
 export function createMountIRPageApi(options = {}) {
+  const bootPhaseStartPerfNow = performance.now();
+  const tEngineInitStart = bootPhaseStartPerfNow;
   installMeasureTextCounter();
   const kernelMode = options.kernelMode || 'prototype';
   const isOwnRust = kernelMode === 'own-rust';
@@ -120,9 +212,77 @@ export function createMountIRPageApi(options = {}) {
     document.body.appendChild(currentCanvas);
   }
 
-  const atlasBuilt = hasDom ? buildGlyphAtlas() : { canvas: null, metrics: options.glyphMetrics || createFallbackGlyphMetrics() };
-  const glyphMetrics = options.glyphMetrics || atlasBuilt.metrics;
+  // M252 boot prewarm boundary: glyph atlas rasterization is component/font-atlas work forbidden at
+  // boot; it is deferred into the timed first mountIR call. Node/headless keeps pure fallback
+  // metrics only (no canvas rasterization exists there).
+  const glyphAtlasState = {
+    built: false,
+    builtAt: null,
+    canvas: null,
+    metrics: null,
+    buildMs: 0,
+    bakeMeasureTextCalls: 0,
+    uploadedToRenderer: false,
+    uploadMs: 0,
+  };
+  let glyphMetrics = null;
+  if (options.glyphMetrics) {
+    glyphMetrics = options.glyphMetrics;
+    glyphAtlasState.metrics = glyphMetrics;
+  } else if (!hasDom) {
+    glyphMetrics = createFallbackGlyphMetrics();
+    glyphAtlasState.metrics = glyphMetrics;
+  }
   const measureTextProbe = hasDom ? window.__mountIRMeasureTextProbe : null;
+
+  // Explicit engine-level boot prewarm phase (M252). The phase ends when the page API is ready
+  // (sync for prototype, after engine wasm instantiate/session for own-rust); bootPrewarmMs is
+  // disclosed separately and never counted toward the M1 cold-mount <=20ms gate.
+  const bootPrewarmStartedAtPerfNow = (typeof options.bootPrewarmStartedAt === 'number'
+    && Number.isFinite(options.bootPrewarmStartedAt)
+    && options.bootPrewarmStartedAt <= bootPhaseStartPerfNow)
+    ? options.bootPrewarmStartedAt
+    : bootPhaseStartPerfNow;
+  const bootPrewarmStages = {};
+  if (options.bootPrewarmStages && typeof options.bootPrewarmStages === 'object') {
+    for (const [stageId, ms] of Object.entries(options.bootPrewarmStages)) {
+      if (typeof ms === 'number' && Number.isFinite(ms) && ms >= 0) bootPrewarmStages[stageId] = round6(ms);
+    }
+  }
+  const moduleLoadStageMeasured = typeof bootPrewarmStages['module-load'] === 'number';
+  const moduleLoadStartSource = typeof options.moduleLoadStartSource === 'string' && options.moduleLoadStartSource
+    ? options.moduleLoadStartSource
+    : (moduleLoadStageMeasured ? MODULE_LOAD_START_SOURCE_FALLBACK : MODULE_LOAD_START_SOURCE_NOT_MEASURED);
+  let bootPrewarmPhaseActive = true;
+  let bootPrewarmFinalized = false;
+  let bootPrewarmRecord = null;
+  let bootTargetTemplateCompileCalls = 0;
+  let bootKernelWasmCompiledInPageBoot = false;
+  let bootWasmInstantiateBaseline = 0;
+  let bootGlUploadEvidence = {
+    texImage2DFromCanvasCalls: 0,
+    texImage2DCalls: 0,
+    texImage2DBytes: 0,
+    texImage2DLargeCalls: 0,
+    bufferSubDataCalls: 0,
+    bufferDataCalls: 0,
+    bufferDataBytes: 0,
+    createBufferCalls: 0,
+  };
+  function readStyleTextEncodeStatsFromSession(session) {
+    const cs = session && session._cacheStats;
+    if (!cs || typeof cs !== 'object') return null;
+    return {
+      styleRecordEncodes: typeof cs.styleRecordEncodes === 'number' ? cs.styleRecordEncodes : 0,
+      textBundleEncodes: typeof cs.textBundleEncodes === 'number' ? cs.textBundleEncodes : 0,
+      tagEncodes: typeof cs.tagEncodes === 'number' ? cs.tagEncodes : 0,
+    };
+  }
+  function readStyleTextEncodeStats(ctrl) {
+    return readStyleTextEncodeStatsFromSession(ctrl && ctrl.bridge ? ctrl.bridge.session : null);
+  }
+  let bootStyleTextEncodeBaseline = readStyleTextEncodeStats(options.ownKernelController || null)
+    || readStyleTextEncodeStatsFromSession(options.kernelSession || null);
 
   // Kernel/wasm interception for proof that L1 path never touches WebAssembly.
   const kernelTracker = {
@@ -178,6 +338,7 @@ export function createMountIRPageApi(options = {}) {
     }
   }
   const activeKernelProbe = (hasDom && window.__mountIRKernelProbe) || kernelTracker;
+  bootWasmInstantiateBaseline = activeKernelProbe.wasmInstantiateCalls + activeKernelProbe.wasmInstantiateStreamingCalls;
 
   const apiState = {
     canvas: currentCanvas,
@@ -194,7 +355,7 @@ export function createMountIRPageApi(options = {}) {
     rafLoopRunning: false,
     rafFrames: [],
     continuousRafActive: false,
-    prototypeBuildMeasureTextCalls: glyphMetrics.measureTextCallsAtBuild || 0,
+    prototypeBuildMeasureTextCalls: glyphMetrics ? (glyphMetrics.measureTextCallsAtBuild || 0) : 0,
     pageOriginNote: isOwnRust
       ? 'mountIR own-rust kernel mode — layout boxes solved by own audit_layout_kernel.wasm via createAuditKernelSession'
       : 'mountIR prototype only — no typora boot, no kernel wasm instantiated by mountIR',
@@ -202,6 +363,142 @@ export function createMountIRPageApi(options = {}) {
     ownKernelController: null,
     ownKernelDisposed: false,
   };
+
+  function ensureGlyphAtlasForMount() {
+    if (glyphAtlasState.built || !hasDom) {
+      return { builtNow: false, buildMs: 0, bakeMeasureTextCalls: 0 };
+    }
+    const measureBeforeBake = measureTextProbe ? measureTextProbe.count : 0;
+    const tAtlas0 = performance.now();
+    const built = buildGlyphAtlas();
+    glyphAtlasState.canvas = built.canvas;
+    glyphAtlasState.built = true;
+    glyphAtlasState.builtAt = 'first-mountIR';
+    if (!glyphMetrics) glyphMetrics = options.glyphMetrics || built.metrics;
+    glyphAtlasState.metrics = glyphMetrics;
+    glyphAtlasState.buildMs = round6(performance.now() - tAtlas0);
+    glyphAtlasState.bakeMeasureTextCalls = measureTextProbe ? measureTextProbe.count - measureBeforeBake : 0;
+    // M252-R2 P2-2: keep atlasBuildMeasureTextCallsOnceAtInit populated when the atlas is built
+    // lazily inside the first timed mountIR (pre-M252 this value came from the boot-time build).
+    apiState.prototypeBuildMeasureTextCalls = glyphAtlasState.bakeMeasureTextCalls
+      || (glyphMetrics && glyphMetrics.measureTextCallsAtBuild)
+      || 0;
+    return { builtNow: true, buildMs: glyphAtlasState.buildMs, bakeMeasureTextCalls: glyphAtlasState.bakeMeasureTextCalls };
+  }
+
+  function normalizeBundleForBootAwareness(input) {
+    if (bootPrewarmPhaseActive) bootTargetTemplateCompileCalls += 1;
+    return normalizeBundle(input);
+  }
+
+  function captureBootPrewarmEvidence() {
+    const counters = apiState.ownKernelController ? apiState.ownKernelController.getKernelCounters() : null;
+    const instantiateTotal = activeKernelProbe.wasmInstantiateCalls + activeKernelProbe.wasmInstantiateStreamingCalls;
+    const webglCreated = Boolean(sharedGpuRenderer && !sharedGpuRenderer.headless);
+    const rendererState = sharedGpuRenderer && sharedGpuRenderer.state ? sharedGpuRenderer.state : null;
+    const placeholderPlan = drawPlanHost.drawPlan && drawPlanHost.drawPlan.enginePlaceholder ? drawPlanHost.drawPlan : null;
+    const glInstanceBufferAllocated = Boolean(rendererState && rendererState.instanceBufferAllocated);
+    const glInstanceBufferBytes = rendererState && typeof rendererState.instanceBufferBytes === 'number' ? rendererState.instanceBufferBytes : 0;
+    const glParamTextureAllocated = Boolean(rendererState && rendererState.paramTextureAllocated);
+    const glTargetDataUploads = bootGlUploadEvidence.bufferSubDataCalls + bootGlUploadEvidence.texImage2DLargeCalls;
+    // Real style/text encode probe (M252-R2 P2-1): own-rust reads the audit kernel session's
+    // _cacheStats (styleRecordEncodes + textBundleEncodes + tagEncodes) delta over the boot window;
+    // prototype has no kernel session/encoder, which is recorded as an explicit not-applicable probe.
+    const styleCtrl = apiState.ownKernelController || options.ownKernelController || null;
+    const kernelBundleAtBootIsEnginePlaceholder = styleCtrl && styleCtrl.bundle
+      ? styleCtrl.bundle.bundleId === ENGINE_PLACEHOLDER_BUNDLE_ID
+      : !isOwnRust;
+    const styleTextNow = readStyleTextEncodeStats(styleCtrl);
+    let targetStyleTextEncodeCallsAtBoot = null;
+    let styleTextEncodeProbe = '';
+    let styleTextEncodeCountersAtBoot = null;
+    if (styleTextNow) {
+      const base = bootStyleTextEncodeBaseline || { styleRecordEncodes: 0, textBundleEncodes: 0, tagEncodes: 0 };
+      styleTextEncodeCountersAtBoot = {
+        styleRecordEncodes: Math.max(0, styleTextNow.styleRecordEncodes - base.styleRecordEncodes),
+        textBundleEncodes: Math.max(0, styleTextNow.textBundleEncodes - base.textBundleEncodes),
+        tagEncodes: Math.max(0, styleTextNow.tagEncodes - base.tagEncodes),
+      };
+      targetStyleTextEncodeCallsAtBoot = styleTextEncodeCountersAtBoot.styleRecordEncodes
+        + styleTextEncodeCountersAtBoot.textBundleEncodes
+        + styleTextEncodeCountersAtBoot.tagEncodes;
+      styleTextEncodeProbe = STYLE_TEXT_ENCODE_PROBE_OWN_KERNEL;
+    } else if (!isOwnRust) {
+      targetStyleTextEncodeCallsAtBoot = 0;
+      styleTextEncodeProbe = STYLE_TEXT_ENCODE_PROBE_PROTOTYPE_NA;
+      styleTextEncodeCountersAtBoot = null;
+    }
+    return {
+      kernelMode,
+      documentAvailable: hasDom,
+      webglPipelineCreated: webglCreated,
+      mountIRCallCountAtBoot: apiState.mountCallCount,
+      targetMountTreeCallsAtBoot: counters ? (counters.mountTreeCalls || 0) : 0,
+      targetUpdateDeltaCallsAtBoot: counters ? (counters.updateDeltaCalls || 0) : 0,
+      targetAuditStepCallsAtBoot: counters ? (counters.auditStepCalls || 0) : 0,
+      targetAuditStepFullCallsAtBoot: counters ? (counters.auditStepFullCalls || 0) : 0,
+      targetStyleTextEncodeCallsAtBoot,
+      styleTextEncodeProbe,
+      styleTextEncodeCountersAtBoot,
+      targetTemplatesCompiledAtBoot: bootTargetTemplateCompileCalls > 0,
+      targetDrawPlanConstructedAtBoot: Boolean(apiState.drawPlan),
+      targetInstancePoolAllocatedAtBoot: Boolean(placeholderPlan && placeholderPlan.pool && placeholderPlan.pool.slotF32)
+        || Boolean(apiState.drawPlan)
+        || glInstanceBufferAllocated
+        || glInstanceBufferBytes > 0,
+      enginePlaceholderDrawPlanOnly: Boolean(placeholderPlan) && !apiState.drawPlan,
+      glyphAtlasBuiltAtBoot: glyphAtlasState.built,
+      glyphAtlasDeferredToFirstMountIR: hasDom && !glyphAtlasState.built,
+      glTargetDataUploadsAtBoot: glTargetDataUploads,
+      glBufferSubDataCallsAtBoot: bootGlUploadEvidence.bufferSubDataCalls,
+      glTexImage2DFromCanvasCallsAtBoot: bootGlUploadEvidence.texImage2DFromCanvasCalls,
+      glBufferDataCallsAtBoot: bootGlUploadEvidence.bufferDataCalls,
+      glBufferDataBytesAtBoot: bootGlUploadEvidence.bufferDataBytes,
+      glTexImage2DCallsAtBoot: bootGlUploadEvidence.texImage2DCalls,
+      glTexImage2DBytesAtBoot: bootGlUploadEvidence.texImage2DBytes,
+      glTexImage2DLargeCallsAtBoot: bootGlUploadEvidence.texImage2DLargeCalls,
+      glInstanceBufferAllocatedAtBoot: glInstanceBufferAllocated,
+      glInstanceBufferBytesAtBoot: glInstanceBufferBytes,
+      glParamTextureAllocatedAtBoot: glParamTextureAllocated,
+      wasmKernelCompiledInPageBoot: bootKernelWasmCompiledInPageBoot,
+      wasmCompileInstantiateStageMs: typeof bootPrewarmStages['wasm-compile-instantiate'] === 'number'
+        ? round6(bootPrewarmStages['wasm-compile-instantiate'])
+        : null,
+      wasmInstantiateCallsAtBoot: Math.max(0, instantiateTotal - bootWasmInstantiateBaseline),
+      wasmInstantiateCallsTotalSeenByProbe: instantiateTotal,
+      kernelBundleAtBootIsEnginePlaceholder,
+      kernelCountersBeforeFirstMount: counters ? { ...counters } : null,
+      moduleLoadStageMeasured,
+      moduleLoadStartSource,
+    };
+  }
+
+  function deriveBootPrewarmPerformed(evidence) {
+    const performed = ['engine-init'];
+    if (evidence.moduleLoadStageMeasured === true) performed.push('module-load');
+    if (evidence.wasmKernelCompiledInPageBoot || evidence.wasmInstantiateCallsAtBoot > 0) performed.push('wasm-compile', 'wasm-instantiate');
+    if (typeof bootPrewarmStages['font-shaper-open'] === 'number') performed.push('font-shaper-open');
+    if (evidence.webglPipelineCreated) performed.push('webgl-context-shader-compile-link', 'gl-pipeline-static-resources');
+    return ENGINE_BOOT_PREWARM_ALLOWED_IDS.filter((id) => performed.includes(id));
+  }
+
+  function finalizeBootPrewarm() {
+    if (bootPrewarmFinalized) return bootPrewarmRecord;
+    const endedAtPerfNow = performance.now();
+    bootPrewarmPhaseActive = false;
+    const evidence = captureBootPrewarmEvidence();
+    bootPrewarmRecord = createBootPrewarmRecord({
+      kernelMode,
+      bootPrewarmMs: endedAtPerfNow - bootPrewarmStartedAtPerfNow,
+      startedAtPerfNow: bootPrewarmStartedAtPerfNow,
+      endedAtPerfNow,
+      stageTimingsMs: bootPrewarmStages,
+      performed: deriveBootPrewarmPerformed(evidence),
+      evidence,
+    });
+    bootPrewarmFinalized = true;
+    return bootPrewarmRecord;
+  }
 
   function syncCssViewport(width, height, dpr) {
     const targetDpr = dpr || (typeof window !== 'undefined' ? window.devicePixelRatio : 1) || 1;
@@ -216,6 +513,7 @@ export function createMountIRPageApi(options = {}) {
 
   let sharedGpuRenderer = null;
   let sharedGpuInitMs = 0;
+  let sharedGlyphTexture = null;
   const drawPlanHost = { drawPlan: null };
 
   function canUseWebGLRenderer() {
@@ -239,25 +537,96 @@ export function createMountIRPageApi(options = {}) {
     }
     if (!sharedGpuRenderer || sharedGpuRenderer.headless) {
       const initStart = performance.now();
-      drawPlanHost.drawPlan = new MountDrawPlan({
-        bundle: normalizeBundle(createFullSceneBundle()),
-        runtime: createRuntime(),
-        glyphMetrics,
-        capacity: 16384,
-      });
-      drawPlanHost.drawPlan.pool.slotCount = 0;
-      drawPlanHost.drawPlan.pool.fullRepack = false;
-      drawPlanHost.drawPlan.orderDirty = false;
-      drawPlanHost.drawPlan.drawSegments = [];
-      sharedGpuRenderer = createMountRenderer({
-        canvas: currentCanvas,
-        cssWidth: width,
-        cssHeight: height,
-        drawPlanHost,
-        paramRowsData: new Float32Array(32 * 4),
-        glyphCanvas: atlasBuilt.canvas,
-        dpr,
-      });
+      // Engine-level boot prewarm only: inert placeholder plan (no target bundle compile, no
+      // target templates registered, no 16384x52 pool allocation, no target GL uploads).
+      drawPlanHost.drawPlan = createEnginePlaceholderDrawPlan();
+      const bootGlProbe = {
+        texImage2DFromCanvasCalls: 0,
+        texImage2DCalls: 0,
+        texImage2DBytes: 0,
+        texImage2DLargeCalls: 0,
+        bufferSubDataCalls: 0,
+        bufferDataCalls: 0,
+        bufferDataBytes: 0,
+        createBufferCalls: 0,
+      };
+      // 1x1 blank placeholder textures are at most 16 bytes (RGBA32F); anything larger is target-sized.
+      const BOOT_BLANK_TEXEL_MAX_BYTES = 16;
+      let bootGlProbeActive = true;
+      let restoreGetContext = null;
+      if (currentCanvas && typeof currentCanvas.getContext === 'function') {
+        const origGetContext = currentCanvas.getContext;
+        const hadOwnGetContext = Object.prototype.hasOwnProperty.call(currentCanvas, 'getContext');
+        currentCanvas.getContext = function patchedBootGetContext(...args) {
+          const ctx = origGetContext.apply(this, args);
+          if (ctx && args[0] === 'webgl2' && !ctx.__mountIRBootUploadProbe) {
+            ctx.__mountIRBootUploadProbe = true;
+            const origCreateBuffer = ctx.createBuffer;
+            if (typeof origCreateBuffer === 'function') {
+              ctx.createBuffer = function patchedBootCreateBuffer(...cArgs) {
+                if (bootGlProbeActive) bootGlProbe.createBufferCalls += 1;
+                return origCreateBuffer.apply(this, cArgs);
+              };
+            }
+            const origBufferData = ctx.bufferData;
+            if (typeof origBufferData === 'function') {
+              ctx.bufferData = function patchedBootBufferData(...dArgs) {
+                if (bootGlProbeActive) {
+                  bootGlProbe.bufferDataCalls += 1;
+                  bootGlProbe.bufferDataBytes += glDataByteLength(dArgs[1], 0, undefined);
+                }
+                return origBufferData.apply(this, dArgs);
+              };
+            }
+            const origTexImage2D = ctx.texImage2D;
+            if (typeof origTexImage2D === 'function') {
+              ctx.texImage2D = function patchedBootTexImage2D(...tArgs) {
+                if (bootGlProbeActive) {
+                  bootGlProbe.texImage2DCalls += 1;
+                  const source = tArgs[tArgs.length - 1];
+                  if (source && typeof source === 'object' && typeof source.getContext === 'function') {
+                    bootGlProbe.texImage2DFromCanvasCalls += 1;
+                    bootGlProbe.texImage2DLargeCalls += 1;
+                  } else if (source && typeof source === 'object') {
+                    const bytes = glDataByteLength(source, 0, undefined);
+                    bootGlProbe.texImage2DBytes += bytes;
+                    if (bytes > BOOT_BLANK_TEXEL_MAX_BYTES) bootGlProbe.texImage2DLargeCalls += 1;
+                  }
+                }
+                return origTexImage2D.apply(this, tArgs);
+              };
+            }
+            const origBufferSubData = ctx.bufferSubData;
+            if (typeof origBufferSubData === 'function') {
+              ctx.bufferSubData = function patchedBootBufferSubData(...bArgs) {
+                if (bootGlProbeActive) bootGlProbe.bufferSubDataCalls += 1;
+                return origBufferSubData.apply(this, bArgs);
+              };
+            }
+          }
+          return ctx;
+        };
+        restoreGetContext = () => {
+          bootGlProbeActive = false;
+          if (hadOwnGetContext) currentCanvas.getContext = origGetContext;
+          else delete currentCanvas.getContext;
+        };
+      }
+      try {
+        sharedGpuRenderer = createMountRenderer({
+          canvas: currentCanvas,
+          cssWidth: width,
+          cssHeight: height,
+          drawPlanHost,
+          glyphCanvas: null,
+          dpr,
+        });
+      } finally {
+        bootGlProbeActive = false;
+        if (restoreGetContext) restoreGetContext();
+      }
+      bootGlUploadEvidence = bootGlProbe;
+      sharedGlyphTexture = captureRendererGlyphTexture(sharedGpuRenderer.gl);
       sharedGpuInitMs = performance.now() - initStart;
       apiState.sharedGpuRenderer = sharedGpuRenderer;
       apiState.renderer = sharedGpuRenderer;
@@ -285,14 +654,20 @@ export function createMountIRPageApi(options = {}) {
 
     let bundle;
     if (isAir1Source(normalizedInput)) {
+      if (bootPrewarmPhaseActive) bootTargetTemplateCompileCalls += 1;
       bundle = normalizeAir1Bundle(normalizedInput, mountOptions.air1Options || {});
     } else {
       normalizedInput = resolvePresetInput(normalizedInput);
       bundle = (normalizedInput && normalizedInput.templates && normalizedInput.order && normalizedInput.templates[normalizedInput.order[0]] && normalizedInput.templates[normalizedInput.order[0]].descriptor && normalizedInput.paramRows)
         ? normalizedInput
-        : normalizeBundle(normalizedInput);
+        : normalizeBundleForBootAwareness(normalizedInput);
     }
     const tAfterNormalize = performance.now();
+
+    // Glyph atlas rasterization is forbidden at boot (M252); it is built once inside the timed
+    // first mountIR call (browser DOM) and disclosed via glyphAtlasBakeMeasureTextCallsDuringMountIR.
+    // It is part of runtimeAndTemplatePrepMs / syncTotalMs (never prewarmed at boot).
+    const glyphAtlasThisMount = ensureGlyphAtlasForMount();
 
     const runtime = createRuntime({
       advanceProvider: (text, ctx) => ctx.view.f32[ctx.slot.fieldIndex],
@@ -333,11 +708,36 @@ export function createMountIRPageApi(options = {}) {
     drawPlanHost.drawPlan = drawPlan;
     if (renderer.headless && typeof renderer.setPlan === 'function') renderer.setPlan(drawPlan);
     drawPlan._needsInitialFullUpload = true;
+    // M252 §2.4.1: target-capacity GPU instance buffer + per-instance VAO attributes and the
+    // 32-row param table texture are allocated here, inside the timed mountIR call (never at boot).
+    let gpuInstanceBufferAllocMs = 0;
+    let gpuInstanceBufferAlloc = null;
+    if (typeof renderer.ensureInstanceBuffer === 'function') {
+      const tInstanceBuf0 = performance.now();
+      gpuInstanceBufferAlloc = renderer.ensureInstanceBuffer(drawPlan.pool.capacity);
+      gpuInstanceBufferAllocMs = round6(performance.now() - tInstanceBuf0);
+    }
+    let gpuParamTextureAlloc = null;
+    if (typeof renderer.ensureParamTexture === 'function') {
+      gpuParamTextureAlloc = renderer.ensureParamTexture();
+    }
     const paramRowList = (bundle.paramRows && Array.isArray(bundle.paramRows.rows)) ? bundle.paramRows.rows : [];
     if (paramRowList.length > 0) {
       const paramFloat32 = new Float32Array(paramRowList.length * 128);
       for (let i = 0; i < paramRowList.length; i += 1) paramFloat32.set(paramRowList[i], i * 128);
       renderer.updateParamRows(paramFloat32);
+    }
+    // Deferred glyph atlas upload happens inside the timed mountIR call (boot only created a 1x1
+    // blank glyph texture; atlas content is never prewarmed at boot).
+    let glyphAtlasUploadMsThisMount = 0;
+    if (glyphAtlasState.built && glyphAtlasState.canvas && !renderer.headless && !glyphAtlasState.uploadedToRenderer) {
+      const tGlyphUpload0 = performance.now();
+      const uploaded = uploadGlyphAtlasToRenderer(renderer, sharedGlyphTexture, glyphAtlasState.canvas);
+      if (uploaded) {
+        glyphAtlasState.uploadedToRenderer = true;
+        glyphAtlasUploadMsThisMount = round6(performance.now() - tGlyphUpload0);
+        glyphAtlasState.uploadMs = glyphAtlasUploadMsThisMount;
+      }
     }
 
     const tAfterRendererInit = performance.now();
@@ -410,16 +810,30 @@ export function createMountIRPageApi(options = {}) {
     apiState.current = {
       mountedAt: new Date().toISOString(),
       mountTiming: {
+        timingStart: 'mountIR-invocation',
+        coldTemplateState: 'fresh-normalizeBundle-inside-mountIR (no boot-time target template compile/cache)',
         syncTotalMs: round6(tAfterFirstFrame - t0),
         normalizeMs: round6(tAfterNormalize - t0),
         runtimeAndTemplatePrepMs: round6(tBeforeMount - tAfterNormalize),
         mountInstancesMs: round6(tAfterMount - tBeforeMount),
         gpuParamUploadMs: round6(tAfterRendererInit - tBeforeGpu),
+        glyphAtlasBuildMs: round6(glyphAtlasThisMount.buildMs),
+        glyphAtlasUploadMs: glyphAtlasUploadMsThisMount,
+        glyphAtlasBuiltThisMount: glyphAtlasThisMount.builtNow,
+        gpuInstanceBufferAllocMs,
+        gpuInstanceBufferAllocatedThisMount: Boolean(gpuInstanceBufferAlloc),
+        gpuInstanceBufferCapacity: gpuInstanceBufferAlloc ? gpuInstanceBufferAlloc.capacity : null,
+        gpuInstanceBufferBytes: gpuInstanceBufferAlloc ? gpuInstanceBufferAlloc.bytes : null,
+        gpuInstanceBufferAllocationDeferredFromBoot: true,
+        gpuParamTextureAllocatedThisMount: Boolean(gpuParamTextureAlloc),
+        gpuParamTextureRows: gpuParamTextureAlloc ? gpuParamTextureAlloc.rows : null,
         firstFrameSubmitMs: round6(tAfterFirstFrame - tAfterRendererInit),
         firstFrameSubmitMsInRenderer: firstFrameSync.frameMs,
         sharedGpuPipelineInitMsOnceAtPageBoot: round6(sharedGpuInitMs),
+        bootPrewarmMs: bootPrewarmRecord && typeof bootPrewarmRecord.bootPrewarmMs === 'number' ? bootPrewarmRecord.bootPrewarmMs : null,
+        bootPrewarmIncludedInSyncMs: false,
         gpuPipelinePreInitialized: true,
-        note: 'GPU pipeline (WebGL2 context + program/VAO/quad VBO/glyph texture) initialized once per page; mountIR compiles template slots, mounts instances, uploads instance VBO and submits 1 real first frame without hidden gl.finish.'
+        note: 'Engine-level boot prewarm (WebGL2 context + program/VAO shell/static quad VBO/1x1 blank param+glyph textures) initialized once per page before any mountIR call and disclosed separately as bootPrewarmMs (NOT counted in the 20ms cold-mount gate). mountIR timing starts at this invocation with cold template state: it compiles target template slots, builds drawPlan/pool, mounts instances (own-kernel mount/audit_step), allocates the target-capacity GPU instance buffer + instance VAO attributes + 32-row param table texture (ensureInstanceBuffer/ensureParamTexture), builds/upload the glyph atlas on first mount, uploads instance VBO/params and submits 1 real first frame without hidden gl.finish.'
       },
       firstFrame: firstFrameSync,
       componentCountsByTemplate,
@@ -443,6 +857,13 @@ export function createMountIRPageApi(options = {}) {
       kernelPathEvidence: {
         wasmInstantiateCallsDuringMountIR: activeKernelProbe.wasmInstantiateCalls + activeKernelProbe.wasmInstantiateStreamingCalls - kernelBefore,
         measureTextCallsDuringMountIR: measureTextProbe ? measureTextProbe.count - measureBefore : null,
+        measureTextCallsDuringMountIRExcludingGlyphAtlasBake: measureTextProbe
+          ? (measureTextProbe.count - measureBefore) - glyphAtlasThisMount.bakeMeasureTextCalls
+          : null,
+        glyphAtlasBakedThisMount: glyphAtlasThisMount.builtNow,
+        glyphAtlasBuildMsThisMount: round6(glyphAtlasThisMount.buildMs),
+        glyphAtlasBakeMeasureTextCallsDuringMountIR: glyphAtlasThisMount.bakeMeasureTextCalls,
+        glyphAtlasMeasureTextCallsBakeTotal: glyphAtlasState.bakeMeasureTextCalls,
         runtimeMetricsAfterMount: runtime.snapshotMetrics(),
         kernelMode,
         ownKernel: ownController ? {
@@ -533,7 +954,10 @@ export function createMountIRPageApi(options = {}) {
       }));
     }
     // Cold mount: component instances are fresh (newly created runtime + drawPlan + instances),
-    // mounted synchronously in one JS task after compositor warmup.
+    // mounted synchronously in one JS task after compositor warmup. fullBundle is the raw template
+    // spec (not compiled at boot); normalize/template compile happens inside the timed mountIR call.
+    // Engine-level boot prewarm already completed before tTrigger and is disclosed separately.
+    const bootPrewarmAtColdMount = bootPrewarmRecord;
     const tTrigger = performance.now();
     const mountRes = mountIR(fullBundle, instances, { dpr: window.devicePixelRatio || 1 });
     const tAfterMountSync = performance.now();
@@ -611,7 +1035,12 @@ export function createMountIRPageApi(options = {}) {
       templateBundleId: fullBundle.bundleId,
       inventory: mountRes.info.inventory,
       mountTiming: mountRes.info.mountTiming,
+      templateState: 'cold-fresh',
+      coldTemplateStateDefinition: 'target template bundle is normalized/compiled inside this mountIR call (no boot-time target template compile/cache)',
       coldSyncMs: round6(tAfterMountSync - tTrigger),
+      coldSyncMsDefinition: 'performance.now() taken immediately before window.mountIR(fullBundle, instances) invocation (tTrigger) to immediately after it returns (tAfterMountSync); includes target template normalize/compile, runtime+drawPlan+pool construction, own-kernel mountTree/audit_step, drawPlan mount, first-mount glyph atlas build/upload, GPU param upload and synchronous first-frame submit; excludes engine-level boot prewarm (bootPrewarmMs, disclosed separately, NOT counted in the 20ms cold-mount gate)',
+      bootPrewarm: bootPrewarmAtColdMount,
+      bootPrewarmIncludedInSyncMs: false,
       firstFrameMsAfterMount: mountRes.info.firstFrame.frameMs,
       firstFrameSubmitMsMeasured: mountRes.info.mountTiming.firstFrameSubmitMs,
       peakFrameMsWindow: Math.max(mountRes.info.firstFrame.frameMs, peakFrameMs),
@@ -893,6 +1322,7 @@ export function createMountIRPageApi(options = {}) {
         kernelStepWrappedCallsTotal: activeKernelProbe.kernelStepCalls - kernelBefore,
         canvasMeasureTextCallsTotalDuringScenario: (probe ? probe.count : 0) - measureBefore,
         atlasBuildMeasureTextCallsOnceAtInit: apiState.prototypeBuildMeasureTextCalls,
+        atlasBuildMeasureTextCallsOnceAtInitNote: 'M252: ASCII glyph atlas is built lazily inside the first timed mountIR; this is the one-time atlas bake measureText count (excluded from measureTextCallsDuringMountIRExcludingGlyphAtlasBake)',
         runtimeMetricsDelta: {
           slotWrites: afterBurst.slotWrites - metricsBeforeBurst.slotWrites,
           patchSlots: afterBurst.tierCounts.patchSlots - metricsBeforeBurst.tierCounts.patchSlots,
@@ -1202,10 +1632,17 @@ export function createMountIRPageApi(options = {}) {
   // while still calling the exact public drawPlan.updateSlot entry.
 
 
-  // Initialize GPU pipeline once at page boot and record cold GPU pipeline init wall time.
+  // Explicit engine-level boot prewarm phase (M252): engine init + WebGL pipeline only.
+  // Target template compile, MountDrawPlan/pool, glyph atlas and target GL uploads are forbidden
+  // here and happen inside the timed mountIR call.
+  const tBeforeBootGpu = performance.now();
+  bootPrewarmStages['engine-init'] = round6(tBeforeBootGpu - tEngineInitStart);
   const tGpuBoot0 = performance.now();
   ensureGpuPipeline(cssWidth, cssHeight, (typeof window !== 'undefined' ? window.devicePixelRatio : 1) || 1);
   const pageColdGpuPipelineInitMs = performance.now() - tGpuBoot0;
+  if (sharedGpuRenderer && !sharedGpuRenderer.headless) {
+    bootPrewarmStages['webgl-context-shader-compile-link'] = round6(pageColdGpuPipelineInitMs);
+  }
 
   async function runKernelStepWrapperTeethCheck() {
     const wasmBytes = new Uint8Array([
@@ -1241,15 +1678,19 @@ export function createMountIRPageApi(options = {}) {
   }
 
   let readyPromise;
+  let asyncKernelBootPending = false;
   if (isOwnRust && !options.ownKernelController && !options.kernelSession && !options.kernelExports) {
+    asyncKernelBootPending = true;
     const tpOpts = options.textProviderOptions || (options.fontBytes && options.fontShaperWasmBytes
       ? { fontBytes: options.fontBytes, fontShaperWasmBytes: options.fontShaperWasmBytes }
       : { mode: 'synthetic' });
+    const tKernelBoot0 = performance.now();
     readyPromise = OwnRustKernelMountController.create({
       kernelWasmBytes: options.kernelWasmBytes,
       exports: options.kernelExports,
       session: options.kernelSession,
-      bundle: normalizeBundle(createFullSceneBundle()),
+      // Boot only binds engine wasm/session; target bundle is compiled inside the timed mountIR.
+      bundle: createEnginePlaceholderBundle(),
       runtime: createRuntime(),
       drawPlan: null,
       glyphMetrics,
@@ -1263,14 +1704,19 @@ export function createMountIRPageApi(options = {}) {
       options: options.ownKernelOptions || {},
     }).then((ctrl) => {
       apiState.ownKernelController = ctrl;
+      if (!bootStyleTextEncodeBaseline) bootStyleTextEncodeBaseline = { styleRecordEncodes: 0, textBundleEncodes: 0, tagEncodes: 0 };
+      bootKernelWasmCompiledInPageBoot = true;
+      bootPrewarmStages['wasm-compile-instantiate'] = round6(performance.now() - tKernelBoot0);
+      finalizeBootPrewarm();
       return ctrl;
     });
   } else if (isOwnRust && !options.ownKernelController) {
+    const tKernelBoot0 = performance.now();
     const ctrl = OwnRustKernelMountController.createSync({
       kernelSession: options.kernelSession,
       kernelExports: options.kernelExports,
       textProvider: options.textProvider,
-      bundle: normalizeBundle(createFullSceneBundle()),
+      bundle: createEnginePlaceholderBundle(),
       runtime: createRuntime(),
       drawPlan: null,
       glyphMetrics,
@@ -1279,10 +1725,13 @@ export function createMountIRPageApi(options = {}) {
       options: options.ownKernelOptions || {},
     });
     apiState.ownKernelController = ctrl;
+    if (!bootStyleTextEncodeBaseline) bootStyleTextEncodeBaseline = { styleRecordEncodes: 0, textBundleEncodes: 0, tagEncodes: 0 };
+    bootPrewarmStages['engine-session-bind'] = round6(performance.now() - tKernelBoot0);
     readyPromise = Promise.resolve(ctrl);
   } else {
     readyPromise = Promise.resolve(options.ownKernelController || null);
   }
+  if (!asyncKernelBootPending) finalizeBootPrewarm();
 
   async function mountIRAsync(templateSpecOrAir1, instancesData = [], mountOptions = {}) {
     await readyPromise;
@@ -1303,6 +1752,8 @@ export function createMountIRPageApi(options = {}) {
     get runtime() { return apiState.runtime; },
     get renderer() { return apiState.renderer; },
     get kernelMode() { return kernelMode; },
+    get bootPrewarm() { return bootPrewarmRecord; },
+    get glyphAtlasState() { return { ...glyphAtlasState }; },
     ready: readyPromise,
     mountIR,
     mountIRAsync,
