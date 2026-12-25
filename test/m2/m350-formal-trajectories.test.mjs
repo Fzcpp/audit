@@ -39,9 +39,12 @@ import {
   BOXHEAD_FORMAL_TRAJECTORY,
   FORMAL_TRAJECTORIES,
   CLASH_JS_SCROLL_PLAN,
+  CLASH_JS_SCROLL_PLAN_NATIVE_ROUNDED,
   CLASH_TOUCH_TRAVEL_ASSERTION,
   CLASH_JS_TRAVEL_ASSERTION,
   FORMAL_DOM_READBACK_SPECS,
+  BOXHEAD_CANVAS_QUALITY_SCALES,
+  BOXHEAD_STAGE_LOCK_SELECTOR,
   M2_FORMAL_ONLY_DOM_HELPERS,
   M2_FORMAL_BROWSER_VERIFICATION,
   lcgNext,
@@ -190,6 +193,9 @@ function boxheadReadback(opts = {}) {
   }] : [];
   const hasModal = openModals.some((m) => m.visible && m.sheet.present && m.sheet.visible
     && m.sheet.rect && m.sheet.rect.width > 0 && m.sheet.rect.height > 0);
+  const backingScales = [1, 0.85, 0.72, 0.6];
+  const matchedBackingScale = backingScales.find((scale) => Math.floor(canvasRect.width * scale) === canvasBacking.w
+    && Math.floor(canvasRect.height * scale) === canvasBacking.h) ?? null;
   return {
     version: M2_FORMAL_DOM_READBACK_VERSION,
     seed: null,
@@ -213,6 +219,8 @@ function boxheadReadback(opts = {}) {
       backingWidth: canvasBacking.w, backingHeight: canvasBacking.h,
       attrWidth: canvasBacking.w, attrHeight: canvasBacking.h,
       styleWidth: '390px', styleHeight: inGame ? '292.5px' : '844px',
+      dpr: 1, backingScales, matchedBackingScale,
+      backingScaleMatches: opts.backingScaleMatches !== undefined ? opts.backingScaleMatches : matchedBackingScale !== null,
     },
     hud: {
       selector: '#hud', present: true, visible: hudVisible, display: hudDisplay, rect: canvasRect,
@@ -416,8 +424,14 @@ test('M350: every formal step uses only existing trajectories.mjs/M310/M343 cons
   for (const id of M2_FORMAL_PREFERRED_GAMES) {
     const formalSelectors = new Set(getFormalSteps(id).flatMap((s) => [s.selector, s.expect].filter(Boolean)));
     const m310Selectors = new Set(GAME_STEPS[id].flatMap((s) => [s.selector, s.expect].filter(Boolean)));
+    // boxhead stage-lock: M350/M358 generalizes the M310 tier0 wait
+    // `#stage[width="390"]` to the comma-separated adaptive-quality tier set
+    // (BOXHEAD_STAGE_LOCK_SELECTOR); the M310 selector must be one of its
+    // exact comma-separated alternatives (no fuzzy substring matching).
+    const covered = (sel) => formalSelectors.has(sel)
+      || [...formalSelectors].some((f) => f.split(',').map((part) => part.trim()).includes(sel));
     for (const sel of m310Selectors) {
-      assert.ok(formalSelectors.has(sel), `${id} formal trajectory must keep M310-proven selector ${sel}`);
+      assert.ok(covered(sel), `${id} formal trajectory must keep M310-proven selector ${sel}`);
     }
   }
 });
@@ -574,8 +588,10 @@ test('M350: boxhead key assertions pin hasModal (sheet visible + size >0 via rea
   assert.equal(hud.requiresReadback, true);
   assert.ok(hud.probeChecks.some((c) => c.probe === 'hudState' && c.path === 'hudVisible' && c.value === true));
   assert.ok(hud.probeChecks.some((c) => c.probe === 'hudState' && c.path === 'slots' && c.value === 10));
-  assert.ok(hud.readbackChecks.some((c) => c.path === 'canvas.backingWidth' && c.value === 390));
-  assert.ok(hud.readbackChecks.some((c) => c.path === 'canvas.backingHeight' && c.value === 292));
+  assert.ok(hud.readbackChecks.some((c) => c.path === 'canvas.backingScaleMatches' && c.op === 'eq' && c.value === true));
+  assert.ok(hud.readbackChecks.some((c) => c.path === 'canvas.matchedBackingScale' && c.op === 'between' && c.value[0] === 0.6 && c.value[1] === 1));
+  assert.ok(hud.readbackChecks.some((c) => c.path === 'canvas.backingWidth' && c.op === 'between' && c.value[0] === 234 && c.value[1] === 390));
+  assert.ok(hud.readbackChecks.some((c) => c.path === 'canvas.backingHeight' && c.op === 'between' && c.value[0] === 175 && c.value[1] === 292));
   assert.ok(hud.readbackChecks.some((c) => c.path === 'canvas.rect.width' && c.op === 'between'));
   assert.ok(hud.readbackChecks.some((c) => c.path === 'canvas.rect.height' && c.op === 'between'));
   assert.ok(hud.readbackChecks.some((c) => c.path === 'hud.missingChildren' && c.op === 'lengthEq' && c.value === 0));
@@ -900,6 +916,35 @@ test('M350: DOM readback helper captures in-game HUD children, canvas geometry, 
   assert.equal(out.canvas.rect.height, 292.5);
   assert.equal(out.canvas.backingWidth, 390);
   assert.equal(out.canvas.backingHeight, 292);
+  assert.equal(out.canvas.dpr, 1);
+  assert.deepEqual(out.canvas.backingScales, [1, 0.85, 0.72, 0.6]);
+  assert.equal(out.canvas.matchedBackingScale, 1);
+  assert.equal(out.canvas.backingScaleMatches, true);
+  // Adaptive quality backing policy (M358): exact floor(rect * dpr * scale) pairs.
+  for (const [w, h, scale] of [[331, 248, 0.85], [280, 210, 0.72], [234, 175, 0.6], [390, 292, 1]]) {
+    stage.width = w;
+    stage.height = h;
+    const tierOut = runDomReadbackInSandbox(FORMAL_DOM_READBACK_SPECS.boxhead, { nodes, lists: {}, rootClasses: ['in-game'] });
+    assert.equal(tierOut.canvas.matchedBackingScale, scale, `${w}x${h} must match scale ${scale}`);
+    assert.equal(tierOut.canvas.backingScaleMatches, true);
+  }
+  // Mismatched width/height pair, arbitrary backing size, and no-scales specs.
+  stage.width = 280;
+  stage.height = 292;
+  let policyOut = runDomReadbackInSandbox(FORMAL_DOM_READBACK_SPECS.boxhead, { nodes, lists: {}, rootClasses: ['in-game'] });
+  assert.equal(policyOut.canvas.backingScaleMatches, false);
+  assert.equal(policyOut.canvas.matchedBackingScale, null);
+  stage.width = 391;
+  stage.height = 292;
+  policyOut = runDomReadbackInSandbox(FORMAL_DOM_READBACK_SPECS.boxhead, { nodes, lists: {}, rootClasses: ['in-game'] });
+  assert.equal(policyOut.canvas.backingScaleMatches, false);
+  stage.width = 390;
+  stage.height = 292;
+  const noScaleSpec = { ...FORMAL_DOM_READBACK_SPECS.boxhead, canvasBackingScales: undefined };
+  policyOut = runDomReadbackInSandbox(noScaleSpec, { nodes, lists: {}, rootClasses: ['in-game'] });
+  assert.equal(policyOut.canvas.backingScaleMatches, null);
+  assert.equal(policyOut.canvas.matchedBackingScale, null);
+  assert.deepEqual(policyOut.canvas.backingScales, []);
   assert.equal(out.screens.hud.visible, true);
   assert.equal(out.screens.menu.visible, false);
 
@@ -1285,6 +1330,47 @@ test('M350: JS scroll plan evaluator enforces 64-point table, start/end 30, cumu
   tiny[63] = 30.1;
   // travel difference = 0.1 (within 0.2) and end within 0.2 -> passes
   assert.equal(evaluateTravelAssertion(a, { positions: tiny }).ok, true);
+  // docs/06 §2.4/§7.2 native integer rounding: pre-registered rounded expected
+  // table (Chrome DPR1 scrollTop snaps to integer px; M358 real Chrome readback
+  // 83.335 -> 83, 136.538 -> 137, 300.6 -> 301). Tolerance stays 0.2px.
+  const roundedPositions = [...CLASH_JS_SCROLL_PLAN_NATIVE_ROUNDED.positions];
+  assert.equal(roundedPositions.length, 64);
+  for (let i = 0; i < 64; i += 1) assert.equal(roundedPositions[i], Math.round(CLASH_JS_SCROLL_PLAN.positions[i]));
+  let roundedTravel = 0;
+  for (let i = 1; i < 64; i += 1) roundedTravel += Math.abs(roundedPositions[i] - roundedPositions[i - 1]);
+  assert.equal(CLASH_JS_SCROLL_PLAN_NATIVE_ROUNDED.expectedTravelPx, roundedTravel);
+  assert.equal(roundedTravel, 2140);
+  assert.ok(Math.abs(roundedTravel - CLASH_JS_SCROLL_PLAN.expectedTravelPx) > 0.2,
+    `native rounding travel ${roundedTravel} differs from math ${CLASH_JS_SCROLL_PLAN.expectedTravelPx} beyond 0.2px (why the rounded table must be pre-registered)`);
+  assert.equal(CLASH_JS_SCROLL_PLAN.expectedTravelPx, 2139.3348494817474, 'math exact expected table unchanged (threshold not relaxed)');
+  assert.equal(CLASH_JS_SCROLL_PLAN.tolerancePx, 0.2);
+  assert.equal(CLASH_JS_SCROLL_PLAN_NATIVE_ROUNDED.tolerancePx, 0.2);
+  assert.equal(CLASH_JS_SCROLL_PLAN_NATIVE_ROUNDED.positions[0], 30);
+  assert.equal(CLASH_JS_SCROLL_PLAN_NATIVE_ROUNDED.positions[63], 30);
+  assert.equal(CLASH_JS_SCROLL_PLAN_NATIVE_ROUNDED.rounding, 'Math.round');
+  const exactRes = evaluateTravelAssertion(a, { positions });
+  assert.equal(exactRes.ok, true);
+  assert.equal(exactRes.matchedTable, 'exact');
+  const roundedRes = evaluateTravelAssertion(a, { positions: roundedPositions });
+  assert.equal(roundedRes.ok, true, JSON.stringify(roundedRes.problems));
+  assert.equal(roundedRes.matchedTable, 'native-rounded');
+  assert.ok(Math.abs(roundedRes.travelPx - roundedTravel) < 1e-9);
+  assert.equal(roundedRes.matchedExpectedTravelPx, roundedTravel);
+  assert.equal(evaluateTravelAssertion(a, { nativePositions: roundedPositions, auditPositions: roundedPositions }).ok, true);
+  // Mixing exact/rounded tables per position must fail: measurements must
+  // match ONE pre-registered table within tolerance (no table shopping).
+  const mixed = positions.map((p, i) => (i % 2 === 0 ? p : roundedPositions[i]));
+  assert.equal(evaluateTravelAssertion(a, { positions: mixed }).ok, false);
+  // An interior +0.5px shift along a monotone segment telescopes to the same
+  // total travel; the per-position tolerance check must still reject it.
+  const shiftedInterior = [...roundedPositions];
+  shiftedInterior[10] += 0.5;
+  const shiftedRes = evaluateTravelAssertion(a, { positions: shiftedInterior });
+  assert.equal(shiftedRes.ok, false);
+  assert.ok(shiftedRes.problems.some((p) => p.includes('position[10]')), JSON.stringify(shiftedRes.problems));
+  // Clamped table fails both pre-registered tables (no pass by accident).
+  const clampedTable = positions.map((p) => Math.min(p, 300));
+  assert.equal(evaluateTravelAssertion(a, { positions: clampedTable }).ok, false);
   // malformed measurements/assertions
   for (const bad of [null, undefined, [], 'x', {}, { positions: 'x' }, { positions: [1, 2, 3] }]) {
     assert.equal(evaluateTravelAssertion(a, bad).ok, false);
@@ -1532,6 +1618,31 @@ test('M350: boxhead assertion mutation teeth — hasModal readback, HUD/canvas g
   assert.equal(res.ok, false);
   res = evalMut((r) => { stepRecord(r, 'in-game-ready').domReadback.canvas.backingHeight = 293; });
   assert.equal(res.ok, false);
+  res = evalMut((r) => { stepRecord(r, 'in-game-ready').domReadback.canvas.backingScaleMatches = false; });
+  assert.equal(res.ok, false);
+  res = evalMut((r) => { stepRecord(r, 'in-game-ready').domReadback.canvas.matchedBackingScale = 0.5; });
+  assert.equal(res.ok, false);
+  res = evalMut((r) => {
+    const canvas = stepRecord(r, 'in-game-ready').domReadback.canvas;
+    // Mismatched pair inside the allowed ranges must still fail via the scale policy.
+    canvas.backingWidth = 280;
+    canvas.backingHeight = 292;
+    canvas.matchedBackingScale = null;
+    canvas.backingScaleMatches = false;
+  });
+  assert.equal(res.ok, false);
+  assert.ok(res.assertions.find((a) => a.id === 'bh-in-game-hud').problems.some((p) => p.includes('canvas.backingScaleMatches')));
+  // Adaptive quality tier2 (280x210 = floor(390*0.72) x floor(292.5*0.72)) is accepted when the scale policy matches.
+  res = evalMut((r) => {
+    const canvas = stepRecord(r, 'in-game-ready').domReadback.canvas;
+    canvas.backingWidth = 280;
+    canvas.backingHeight = 210;
+    canvas.attrWidth = 280;
+    canvas.attrHeight = 210;
+    canvas.matchedBackingScale = 0.72;
+    canvas.backingScaleMatches = true;
+  });
+  assert.equal(res.ok, true, `tier2 adaptive backing must pass: ${JSON.stringify(res.assertions.filter((a) => !a.ok))}`);
   res = evalMut((r) => { stepRecord(r, 'in-game-ready').domReadback.canvas.rect.height = 844; });
   assert.equal(res.ok, false, 'non-letterboxed canvas height must fail');
   res = evalMut((r) => { stepRecord(r, 'in-game-ready').domReadback.hud.display = 'none'; });
@@ -1770,12 +1881,21 @@ test('M350: selectors and assertion facts match shipped game HTML/source (skips 
   };
   const bhPauseBlock = () => bounded(bhHtml, 'class="overlay" id="pause"', 'id="results"', '#pause');
   const boxheadGrounding = {
-    '#stage[width="390"]': () => {
+    [BOXHEAD_STAGE_LOCK_SELECTOR]: () => {
       assert.ok(bhDemo.includes("renderer.domElement.id = 'stage'"), '#stage canvas is created by gameDemo');
       assert.ok(bhDemo.includes('renderer.setSize(v.w, v.h)'), 'letterboxed stage size');
       assert.ok(bhDemo.includes('GAME_ASPECT = 4 / 3'), '4:3 stage aspect');
       assert.equal(M2_VIEWPORT.width, 390, 'letterboxed stage width equals viewport width');
       assert.equal(M2_VIEWPORT.height, 844, 'viewport height');
+      // Adaptive quality tiers from gameDemo.ts QUALITY (scale * viewport width, floored by Three setSize).
+      const qualityBlock = bhDemo.slice(bhDemo.indexOf('const QUALITY = ['), bhDemo.indexOf('];', bhDemo.indexOf('const QUALITY = [')));
+      for (const needle of ['scale: 1', 'scale: 0.85', 'scale: 0.72', 'scale: 0.6']) {
+        assert.ok(qualityBlock.includes(needle), `gameDemo QUALITY must declare ${needle}`);
+      }
+      assert.equal(BOXHEAD_STAGE_LOCK_SELECTOR, '#stage[width="390"], #stage[width="331"], #stage[width="280"], #stage[width="234"]');
+      assert.ok(BOXHEAD_STAGE_LOCK_SELECTOR.split(', ').includes('#stage[width="390"]'), 'keeps the M310 tier0 selector alternative');
+      assert.deepEqual([...BOXHEAD_CANVAS_QUALITY_SCALES], [1, 0.85, 0.72, 0.6]);
+      assert.equal(JSON.stringify(FORMAL_DOM_READBACK_SPECS.boxhead.canvasBackingScales), JSON.stringify([1, 0.85, 0.72, 0.6]));
     },
     '#main-menu [data-act="help"]': () => bhMenuAction('help'),
     '#m-help .sheet': () => { bhSheet('m-help'); },
