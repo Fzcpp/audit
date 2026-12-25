@@ -18,7 +18,7 @@
 | `tools/pr-gate/scope-check.mjs` | 纯 Node scope-guard：比对 PR diff 文件清单与 PR 正文 Scope 段（或 `--scope` 入参），超出声明 scope 或混入污染类文件直接失败（退出码 1） |
 | `tools/pr-gate/directed-tests.mjs` | 纯 Node 定向测试：按改动路径映射到对应 `test/` 子目录单进程执行，透传子进程真实退出码；无映射时跑 `test/smoke.test.mjs` 兜底 |
 | `test/pr-gate/*.test.mjs` | 上述两个脚本的单测（超 scope、映射缺失、正常三类用例）；`node --test` 自动发现，不改 `package.json` |
-| `tools/pr-gate/pr-bridge.mjs` | 第二阶段自动化桥：worker 完工后推送短命分支并开/更新 PR 到 `dev`、评审结论镜像为 PR 评论并打 `review-clean`/`changes-requested` 标签、六种状态标签映射同步；默认 dry-run 只打印调用计划 |
+| `tools/pr-gate/pr-bridge.mjs` | 第二阶段自动化桥：worker 完工后推送短命分支并开/更新 PR 到 `main`、评审结论镜像为 PR 评论并打 `review-clean`/`changes-requested` 标签、六种状态标签映射同步；默认 dry-run 只打印调用计划 |
 | `test/pr-gate/pr-bridge.test.mjs` | 桥接单测：注入式 mock fetch 覆盖创建/更新 PR、评论镜像、标签切换、dry-run 零请求、token 缺失拒绝、重复调用幂等、HTTP 错误诚实报错；无真实网络 |
 
 ## 用法
@@ -100,7 +100,7 @@ PR 标签是第一阶段的可见状态机，含义与 Tower 内部状态一一�
 
 - 第一阶段（现行）：以标签门替代原生双人评审。独立评审结论 clean 后，桥接以 `--review clean` 镜像为 PR 评论（含 marker）并打 `review-clean` 标签；`ready-to-merge` 必须与之成对出现。不伪造 Approve、不自批（单人仓作者==owner 时双人评审无法真实成立）。
 - 评论去重与幂等：同 mission/head/review 的镜像评论只发一次；重复执行同一状态第二遍零写调用（PR 不重建、评论不重发、标签已一致）。
-- 升级路径（后续独立 bot 账号就绪后）：在内层仓 `Fzcpp/audit` 开启分支保护（`main`/`dev` 禁止直推、required reviews ≥1 名非作者 Approve + CODEOWNERS 覆盖路径评审），届时把「`review-clean` 标签」替换为「原生 Approve」作为准入分量，桥接的 `--review clean` 改为只写评论存档不再单独放行；切换前需在内层仓实测分支保护生效【未证实待验】。
+- 升级路径（后续独立 bot 账号就绪后）：在内层仓 `Fzcpp/audit` 开启分支保护（`main` 与 `release/vX.Y` 禁止直推、required reviews ≥1 名非作者 Approve + CODEOWNERS 覆盖路径评审），届时把「`review-clean` 标签」替换为「原生 Approve」作为准入分量，桥接的 `--review clean` 改为只写评论存档不再单独放行；切换前需在内层仓实测分支保护生效【未证实待验】。
 
 ### 脚本用法与参数
 
@@ -117,17 +117,17 @@ node tools/pr-gate/pr-bridge.mjs --apply --push --head feat/m198-pr-bridge --sta
 echo "exit=$?"
 ```
 
-owner/repo/base/head 可由命令行 flag（`--owner/--repo/--base/--head`，支持 `--flag=value`）或环境变量 `PR_BRIDGE_OWNER/PR_BRIDGE_REPO/PR_BRIDGE_BASE/PR_BRIDGE_HEAD`（含 `PR_BRIDGE_TITLE/BODY/STATE/REVIEW/COMMENT/MISSION/API_URL/DRAFT/PUSH`）配置，优先级 flag > `PR_BRIDGE_*` > `GITHUB_REPOSITORY`（owner/repo）> 安全默认值 `owner=Fzcpp repo=audit base=dev api=https://api.github.com`。**例外：真实调用开关 `apply` 只认命令行 `--apply`，环境变量 `PR_BRIDGE_APPLY` 不启用真实调用（设了也保持 dry-run，fail-closed，M198 r1 P2-1）**。其余 flag：`--body/--comment`（正文/评论文本，`--body-file/--comment-file` 读文件）、`--draft`、`--api-url`（企业版 API 根，禁止带凭据）、`--dry-run`、`--help`。`head` 不猜测当前分支：缺失或与 `base` 相同、含 `..`/空格/`:`/`~` 等非法字符直接拒绝；未知 flag、位置参数、缺值 flag、`--apply` 与 `--dry-run`/`--check-auth` 冲突、以及 `--check-auth` 与 `--dry-run` 同传（M198 r1 P2-2，脚本不会带着 dry-run 发真实 `GET /user`；写 `--dry-run=false` 则不算冲突）均诚实拒绝。`ready-to-merge` 缺 `--review clean`、lookup 命中多个 open PR、需要创建却缺 `--title`、HTTP/网络错误均以 `BridgeError` 报错（stderr 含错误码与下一步人工操作，退出码 1），不假绿。
+owner/repo/base/head 可由命令行 flag（`--owner/--repo/--base/--head`，支持 `--flag=value`）或环境变量 `PR_BRIDGE_OWNER/PR_BRIDGE_REPO/PR_BRIDGE_BASE/PR_BRIDGE_HEAD`（含 `PR_BRIDGE_TITLE/BODY/STATE/REVIEW/COMMENT/MISSION/API_URL/DRAFT/PUSH`）配置，优先级 flag > `PR_BRIDGE_*` > `GITHUB_REPOSITORY`（owner/repo）> 安全默认值 `owner=Fzcpp repo=audit base=main api=https://api.github.com`（GitLab Flow 唯一长期主干；显式 `--base release/vX.Y` 供 backport 发布分支，`--base dev` 只按普通分支透传）。**例外：真实调用开关 `apply` 只认命令行 `--apply`，环境变量 `PR_BRIDGE_APPLY` 不启用真实调用（设了也保持 dry-run，fail-closed，M198 r1 P2-1）**。其余 flag：`--body/--comment`（正文/评论文本，`--body-file/--comment-file` 读文件）、`--draft`、`--api-url`（企业版 API 根，禁止带凭据）、`--dry-run`、`--help`。`head` 不猜测当前分支：缺失或与 `base` 相同、含 `..`/空格/`:`/`~` 等非法字符直接拒绝；未知 flag、位置参数、缺值 flag、`--apply` 与 `--dry-run`/`--check-auth` 冲突、以及 `--check-auth` 与 `--dry-run` 同传（M198 r1 P2-2，脚本不会带着 dry-run 发真实 `GET /user`；写 `--dry-run=false` 则不算冲突）均诚实拒绝。`ready-to-merge` 缺 `--review clean`、lookup 命中多个 open PR、需要创建却缺 `--title`、HTTP/网络错误均以 `BridgeError` 报错（stderr 含错误码与下一步人工操作，退出码 1），不假绿。
 
 凭据纪律：token 只从环境变量 `GITHUB_TOKEN`/`GH_TOKEN` 读取，绝不进入命令行参数（`--token` 直接拒绝）、计划、结果对象或日志；所有错误信息经 `redactSecrets` 脱敏。`--push` 推送时凭据只经子进程临时 extraheader 环境变量注入（`GIT_TERMINAL_PROMPT=0`），argv 只含 `git push origin HEAD:refs/heads/<head>` refspec，不拼 token 进 remote URL、不改 git 配置。验证只输出登录名或布尔值。
 
 ### dry-run 示例输出（脱敏）
 
 ```text
-[pr-gate] pr-bridge mode=dry-run owner=Fzcpp repo=audit base=dev head=feat/m198-pr-bridge state=review-needed review=clean
-[pr-gate] plan#1 lookup-pr GET /repos/Fzcpp/audit/pulls?state=open&base=dev&head=Fzcpp%3Afeat%2Fm198-pr-bridge&per_page=100
+[pr-gate] pr-bridge mode=dry-run owner=Fzcpp repo=audit base=main head=feat/m198-pr-bridge state=review-needed review=clean
+[pr-gate] plan#1 lookup-pr GET /repos/Fzcpp/audit/pulls?state=open&base=main&head=Fzcpp%3Afeat%2Fm198-pr-bridge&per_page=100
 [pr-gate] plan#2 create-or-update-pr POST/PATCH /repos/Fzcpp/audit/pulls
-[pr-gate]   body={"title":"feat(pr-gate): tower github pr bridge","head":"feat/m198-pr-bridge","base":"dev"}
+[pr-gate]   body={"title":"feat(pr-gate): tower github pr bridge","head":"feat/m198-pr-bridge","base":"main"}
 [pr-gate] plan#3 list-comments GET /repos/Fzcpp/audit/issues/{pr}/comments?per_page=100
 [pr-gate] plan#4 add-comment POST /repos/Fzcpp/audit/issues/{pr}/comments
 [pr-gate] plan#5 list-labels GET /repos/Fzcpp/audit/issues/{pr}/labels?per_page=100

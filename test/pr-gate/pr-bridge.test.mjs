@@ -27,7 +27,7 @@ const baseConfig = (overrides = {}) => ({
   apply: true,
   owner: 'Fzcpp',
   repo: 'audit',
-  base: 'dev',
+  base: 'main',
   head: 'feat/m198-bridge',
   title: 'feat(pr-gate): tower github pr bridge',
   body: 'bridge body',
@@ -104,10 +104,10 @@ const writeCalls = (calls) => calls.filter((c) => c.method !== 'GET');
 
 // ---- 配置解析（resolveConfig / parseBridgeArgs 层） ----
 
-test('resolveConfig：默认 dry-run（不加 --apply 不真实调用），base 默认 dev，owner/repo 默认 Fzcpp/audit', () => {
+test('resolveConfig：默认 dry-run（不加 --apply 不真实调用），base 默认 main（GitLab Flow 唯一长期主干，M208），owner/repo 默认 Fzcpp/audit', () => {
   const config = resolveConfig(['--head', 'feat/x'], {});
   assert.equal(config.apply, false);
-  assert.equal(config.base, 'dev');
+  assert.equal(config.base, 'main');
   assert.equal(config.owner, 'Fzcpp');
   assert.equal(config.repo, 'audit');
   assert.equal(config.state, 'coding');
@@ -122,13 +122,46 @@ test('resolveConfig：--apply 与 --flag=value 形式均可解析', () => {
   assert.equal(config.state, 'blocked');
 });
 
+// M208 回归：GitLab Flow 已删 dev、main 为唯一长期主干。显式 --base release/vX.Y（backport 发布分支）
+// 与 --base dev（普通分支名）都须原样透传，不得再对 dev 做默认/特殊处理；该用例在默认仍为 dev 时必红。
+test('resolveConfig：显式 --base release/vX.Y 仍可用，--base dev 不特殊处理（M208）', async () => {
+  // 缺省 base 必须落在 main（修复前为 dev，此断言使先红成立）
+  assert.equal(resolveConfig(['--head', 'feat/x'], {}).base, 'main');
+  // 显式 release 分支：两种 flag 写法与环境变量回退层均原样生效
+  assert.equal(resolveConfig(['--head', 'feat/x', '--base', 'release/v1.2'], {}).base, 'release/v1.2');
+  assert.equal(resolveConfig(['--head', 'feat/x', '--base=release/v1.2'], {}).base, 'release/v1.2');
+  assert.equal(
+    resolveConfig(['--head', 'feat/x'], { PR_BRIDGE_BASE: 'release/v1.2' }).base,
+    'release/v1.2',
+  );
+  // --base dev：只当普通显式目标分支透传——既不被改写成 main，也不触发任何默认分支特殊逻辑
+  assert.equal(resolveConfig(['--head', 'feat/x', '--base', 'dev'], {}).base, 'dev');
+  assert.equal(resolveConfig(['--head', 'feat/x'], { PR_BRIDGE_BASE: 'dev' }).base, 'dev');
+  assert.equal(resolveConfig(['--head', 'feat/x', '--base', 'dev'], { PR_BRIDGE_BASE: 'release/v1.2' }).base, 'dev');
+  // dry-run 计划同样只透传显式 base，不做 dev→main 改写
+  const plan = buildDryRunPlan(baseConfig({ apply: false, base: 'dev' }));
+  assert.equal(plan.find((s) => s.action === 'create-or-update-pr').body.base, 'dev');
+  assert.equal(new URLSearchParams(plan.find((s) => s.action === 'lookup-pr').path.split('?')[1]).get('base'), 'dev');
+  // 显式 --base release/vX.Y 同样原样进计划（不被强制回落到默认 main）
+  const releasePlan = buildDryRunPlan(baseConfig({ apply: false, base: 'release/v1.2' }));
+  assert.equal(releasePlan.find((s) => s.action === 'create-or-update-pr').body.base, 'release/v1.2');
+  // apply 路径（全程 mock fetch，无真实网络）：创建请求体与 lookup 查询的 base 均原样透传 dev
+  const { fetchImpl, calls } = makeStatefulFetch({ labels: [] });
+  const result = await runBridge(baseConfig({ base: 'dev' }), { token: FAKE_TOKEN, fetchImpl });
+  assert.equal(result.created, true);
+  const createCall = calls.find((c) => c.method === 'POST' && c.path.endsWith('/pulls'));
+  assert.equal(createCall.body.base, 'dev');
+  const lookupCall = calls.find((c) => c.method === 'GET' && c.path.endsWith('/pulls'));
+  assert.equal(lookupCall.searchParams.get('base'), 'dev');
+});
+
 test('resolveConfig：环境变量回退与优先级 flag > PR_BRIDGE_* > GITHUB_REPOSITORY > 默认值', () => {
   const fromRepoEnv = resolveConfig(['--head', 'feat/x'], { GITHUB_REPOSITORY: 'SomeOwner/some-repo' });
   assert.equal(fromRepoEnv.owner, 'SomeOwner');
   assert.equal(fromRepoEnv.repo, 'some-repo');
-  const fromBridgeEnv = resolveConfig(['--head', 'feat/x'], { PR_BRIDGE_OWNER: 'EnvOwner', PR_BRIDGE_BASE: 'main' });
+  const fromBridgeEnv = resolveConfig(['--head', 'feat/x'], { PR_BRIDGE_OWNER: 'EnvOwner', PR_BRIDGE_BASE: 'release/v1.0' });
   assert.equal(fromBridgeEnv.owner, 'EnvOwner');
-  assert.equal(fromBridgeEnv.base, 'main');
+  assert.equal(fromBridgeEnv.base, 'release/v1.0');
   const flagWins = resolveConfig(['--head', 'feat/x', '--owner', 'FlagOwner'], { PR_BRIDGE_OWNER: 'EnvOwner', GITHUB_REPOSITORY: 'A/b' });
   assert.equal(flagWins.owner, 'FlagOwner');
   const malformedRepoEnv = resolveConfig(['--head', 'feat/x'], { GITHUB_REPOSITORY: 'noslash' });
@@ -245,7 +278,8 @@ test('校验：非法 state / review 与 ready-to-merge 缺 review-clean 均拒�
 
 test('校验：head 缺失 / 与 base 相同 / 含非法字符均拒绝', () => {
   assert.throws(() => resolveConfig([], {}), (e) => e.code === 'missing-head');
-  assert.throws(() => resolveConfig(['--head', 'dev'], {}), (e) => e.code === 'invalid-head'); // head === 默认 base dev
+  assert.throws(() => resolveConfig(['--head', 'main'], {}), (e) => e.code === 'invalid-head'); // head === 默认 base main
+  assert.equal(resolveConfig(['--head', 'dev'], {}).head, 'dev'); // dev 已非默认 base，作普通 head 合法（见 M208 回归）
   assert.throws(() => resolveConfig(['--head', 'feat/../escape'], {}), (e) => e.code === 'invalid-head');
   assert.throws(() => resolveConfig(['--head', '-dash-start'], {}), (e) => e.code === 'invalid-head');
   assert.throws(() => resolveConfig(['--head', 'feat/with space'], {}), (e) => e.code === 'invalid-head');
@@ -326,11 +360,11 @@ test('dry-run：零 fetch 调用，只返回将执行的 API 调用计划（look
   assert.deepEqual(actions, ['lookup-pr', 'create-or-update-pr', 'list-comments', 'add-comment', 'list-labels', 'sync-labels']);
   const createStep = result.plan.find((s) => s.action === 'create-or-update-pr');
   assert.equal(createStep.body.head, 'feat/m198-bridge');
-  assert.equal(createStep.body.base, 'dev');
+  assert.equal(createStep.body.base, 'main');
   assert.equal(createStep.body.title, 'feat(pr-gate): tower github pr bridge');
   const lookup = result.plan.find((s) => s.action === 'lookup-pr');
   const lookupParams = new URLSearchParams(lookup.path.split('?')[1]);
-  assert.equal(lookupParams.get('base'), 'dev');
+  assert.equal(lookupParams.get('base'), 'main');
   assert.equal(lookupParams.get('head'), 'Fzcpp:feat/m198-bridge');
   assert.deepEqual(result.desiredLabels, ['ready-to-merge', 'review-clean']);
   assert.equal(JSON.stringify(result.plan).includes(FAKE_TOKEN), false);
@@ -391,7 +425,7 @@ test('apply 创建 PR：lookup 为空时 POST 创建，随后评论镜像与标�
   const createCall = calls.find((c) => c.method === 'POST' && c.path.endsWith('/pulls'));
   assert.deepEqual(
     { title: createCall.body.title, head: createCall.body.head, base: createCall.body.base },
-    { title: 'feat(pr-gate): tower github pr bridge', head: 'feat/m198-bridge', base: 'dev' },
+    { title: 'feat(pr-gate): tower github pr bridge', head: 'feat/m198-bridge', base: 'main' },
   );
   assert.ok(calls.every((c) => c.headers.Authorization === `Bearer ${FAKE_TOKEN}`));
   assert.ok(calls.every((c) => c.headers.Accept === 'application/vnd.github+json'));
