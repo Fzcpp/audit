@@ -13,6 +13,7 @@ export const FIELD_SIZES = Object.freeze({ f32: 4, u32: 4, i32: 4, u16: 2, u8: 1
 export const FIELD_ALIGN = Object.freeze({ f32: 4, u32: 4, i32: 4, u16: 2, u8: 1 });
 export const REGION_ORDER = FIELD_TYPES;
 export const SLOT_TYPES = Object.freeze(['text', 'image', 'progress', 'state', 'visibility']);
+const SLOT_TYPE_SET = new Set(SLOT_TYPES);
 export const MAX_BLOCK_BYTES = 65536;
 
 const SLOT_EXPECTED_FIELD_TYPE = Object.freeze({
@@ -458,7 +459,7 @@ function compileStatePatch(patchInput, stateId, ctx, label) {
   });
 }
 
-function normalizeFields(rawFields, templateId) {
+function normalizeFields(rawFields, templateId, allocateDefaults = true) {
   if (rawFields !== undefined && !Array.isArray(rawFields)) {
     throw new TypeError(`template '${templateId}': fields must be an array`);
   }
@@ -504,6 +505,7 @@ function normalizeFields(rawFields, templateId) {
       type: raw.type,
       default: normalizedDefault,
       explicitOffset,
+      offset: undefined,
     });
   }
 
@@ -517,7 +519,7 @@ function normalizeFields(rawFields, templateId) {
         throw new TypeError(`template '${templateId}' field '${conv.name}': conventional field must have type '${conv.type}', got '${existing.type}'`);
       }
     } else {
-      const injected = { name: conv.name, type: conv.type, default: conv.default, explicitOffset: undefined };
+      const injected = { name: conv.name, type: conv.type, default: conv.default, explicitOffset: undefined, offset: undefined };
       declared.set(conv.name, injected);
       ordered.push(injected);
     }
@@ -527,40 +529,43 @@ function normalizeFields(rawFields, templateId) {
   const nextFreeByType = {};
   for (const t of FIELD_TYPES) { occupiedByType[t] = []; nextFreeByType[t] = 0; }
 
+  // Pass 1: reject overlapping explicit offsets in declaration order (the
+  // pre-M321 scan also ran this before any allocation). Each type's interval
+  // list is kept sorted by start so both checks below can binary-search.
   for (const field of ordered) {
     if (field.explicitOffset === undefined) continue;
     const size = FIELD_SIZES[field.type];
     const list = occupiedByType[field.type];
-    for (const interval of list) {
-      if (field.explicitOffset < interval[1] && field.explicitOffset + size > interval[0]) {
-        throw new RangeError(`template '${templateId}' field '${field.name}': explicit offset ${field.explicitOffset} overlaps another ${field.type} field`);
-      }
+    const start = field.explicitOffset;
+    const end = start + size;
+    const at = firstIntervalAfter(list, start);
+    const hit = list[at];
+    if (hit && start < hit[1] && end > hit[0]) {
+      throw new RangeError(`template '${templateId}' field '${field.name}': explicit offset ${start} overlaps another ${field.type} field`);
     }
-    list.push([field.explicitOffset, field.explicitOffset + size]);
+    list.splice(at, 0, [start, end]);
   }
 
+  // Pass 2: declaration-order placement. nextFreeByType advances at each
+  // field's declaration position exactly like the pre-M321 scan, so an auto
+  // field declared before a same-type explicit field is placed from the lower
+  // watermark and only skips intervals it actually overlaps.
   for (const field of ordered) {
     const size = FIELD_SIZES[field.type];
-    const align = FIELD_ALIGN[field.type];
     let offset;
     if (field.explicitOffset !== undefined) {
       offset = field.explicitOffset;
     } else {
+      const align = FIELD_ALIGN[field.type];
       const list = occupiedByType[field.type];
       let candidate = Math.ceil(nextFreeByType[field.type] / align) * align;
-      let moved = true;
-      while (moved) {
-        moved = false;
-        for (const interval of list) {
-          if (candidate < interval[1] && candidate + size > interval[0]) {
-            candidate = Math.ceil(interval[1] / align) * align;
-            moved = true;
-            break;
-          }
-        }
+      let insertAt = firstIntervalAfter(list, candidate);
+      while (insertAt < list.length && candidate + size > list[insertAt][0]) {
+        candidate = Math.ceil(list[insertAt][1] / align) * align;
+        insertAt = firstIntervalAfter(list, candidate);
       }
       offset = candidate;
-      list.push([offset, offset + size]);
+      list.splice(insertAt, 0, [offset, offset + size]);
     }
     field.offset = offset;
     const end = offset + size;
@@ -589,6 +594,7 @@ function normalizeFields(rawFields, templateId) {
   const fieldMap = new Map();
   const fieldByRegionOffset = new Map();
   const fieldByBlockOffset = new Map();
+  const defaults = allocateDefaults ? emptyViews(regions) : null;
   for (const raw of ordered) {
     const size = FIELD_SIZES[raw.type];
     const align = FIELD_ALIGN[raw.type];
@@ -613,23 +619,44 @@ function normalizeFields(rawFields, templateId) {
     fieldMap.set(field.name, field);
     fieldByRegionOffset.set(`${field.type}:${field.offset}`, field);
     fieldByBlockOffset.set(field.blockOffset, field);
+    if (defaults !== null) defaults[field.type][field.index] = field.default;
   }
 
-  return { fields, fieldMap, fieldByRegionOffset, fieldByBlockOffset, regions, blockBytes };
+  return { fields, fieldMap, fieldByRegionOffset, fieldByBlockOffset, regions, blockBytes, defaults };
 }
 
-function buildDefaultViews(fields, regions) {
-  const views = {
+// First interval with end > offset, in a per-type list kept sorted by start
+// (starts are distinct and ascending, maintained by the sorted insertions in
+// normalizeFields).
+function firstIntervalAfter(list, offset) {
+  let lo = 0;
+  let hi = list.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >> 1;
+    if (list[mid][1] > offset) hi = mid;
+    else lo = mid + 1;
+  }
+  return lo;
+}
+
+// Layout-only entry used by mountIR state-slot patches: computes field
+// blockOffsets (the only thing pass1 consumers read) without building the
+// default views, slot metadata or compiled batches. On the returned object
+// `defaults` is always null; only fields/fieldMap/fieldBy*/regions/blockBytes
+// are meant for consumption. normalizeFields keeps the thrown error contract
+// identical because it is reused as-is.
+export function computeFieldLayout(fields, templateId) {
+  return normalizeFields(fields, templateId, false);
+}
+
+function emptyViews(regions) {
+  return {
     f32: new Float32Array(regions.f32.count),
     u32: new Uint32Array(regions.u32.count),
     i32: new Int32Array(regions.i32.count),
     u16: new Uint16Array(regions.u16.count),
     u8: new Uint8Array(regions.u8.count),
   };
-  for (const field of fields) {
-    views[field.type][field.index] = field.default;
-  }
-  return views;
 }
 
 function resolveSlotField(rawSlot, slotName, templateId, expectedType, normalized) {
@@ -710,7 +737,7 @@ export function normalizeTemplateDescriptor(descriptor) {
   }
 
   const normalized = normalizeFields(descriptor.fields, templateId);
-  const defaults = buildDefaultViews(normalized.fields, normalized.regions);
+  const defaults = normalized.defaults;
 
   const fieldMap = normalized.fieldMap;
   const visibleFlagField = fieldMap.get('visibleFlag');
@@ -729,7 +756,7 @@ export function normalizeTemplateDescriptor(descriptor) {
     if (slotMap.has(slotName)) {
       throw new Error(`template '${templateId}': duplicate slot name '${slotName}'`);
     }
-    if (!SLOT_TYPES.includes(rawSlot.type)) {
+    if (!SLOT_TYPE_SET.has(rawSlot.type)) {
       throw new Error(`template '${templateId}' slot '${slotName}': unsupported slot type '${String(rawSlot.type)}'`);
     }
     let intrinsicWidthIsolation = false;
