@@ -15,7 +15,11 @@ export const DEFAULT_PLANNER_GAME_ID = 'clash-royale';
 
 const IDENT_RE = /^[A-Za-z_$][\w$-]*$/;
 const INTRINSIC_WIDTH_ISOLATION_FLAG = 0x01;
-const RESERVED_COMPONENT_KEYS = new Set(['enabled', '__proto__']);
+// M154 src/opt-in/config.mjs ENGINE_SLOT_TYPES: opt-in manager has no image updater,
+// so validateSlotSpec rejects type:'image'. The planner must never emit such slots.
+const ENGINE_SLOT_TYPES = Object.freeze(['text', 'progress', 'state', 'visibility']);
+// M154 reserved/prototype-dangerous component keys rejected by validateOptInConfig.
+const RESERVED_COMPONENT_KEYS = new Set(['enabled', '__proto__', 'constructor', 'prototype']);
 
 const TARGET_TYPE_POOL = Object.freeze({
   f32: 'f32', float32: 'f32',
@@ -1116,15 +1120,8 @@ function resolveDomKindForSlot(descSlot, requestInfo) {
   const compatible = effectiveType === null || effectiveType === undefined
     ? WRITE_KINDS.filter((k) => k !== 'innerHTML' && k !== 'scroll')
     : (COMPATIBLE_DOM_KINDS[effectiveType] || []);
-  if (effectiveType === 'image' && requested === undefined) {
-    const fields = mergeDefined(descSlot, requestObj);
-    if (!fields.attrName) {
-      const attrMatch = /^AttrSlot_([A-Za-z_:][A-Za-z0-9_:.-]*)_[0-9]+(?:__[0-9]+)?$/.exec(descSlot.name);
-      if (attrMatch) fields.attrName = attrMatch[1];
-      else if (descSlot.m0aSlotType === 'AttrSlot') fields.attrName = 'src';
-    }
-    if (fields.attrName) return checkDomKindCompatibility(effectiveType, 'attr', fields);
-    return { domKind: null, error: `image 槽未提供可映射的 attrName（如 src）或兼容 domKind，且 M20 运行时无默认 image 槽直写方法，保守跳过` };
+  if (effectiveType === 'image') {
+    return { domKind: null, error: `image 槽被 M154 src/opt-in/config.mjs validateSlotSpec 拒绝（ENGINE_SLOT_TYPES 仅 ${ENGINE_SLOT_TYPES.join('|')}，opt-in manager 无 image updater），不写入 config.slots，保留 L3 降级` };
   }
 
   if (requested !== undefined) {
@@ -1633,7 +1630,7 @@ function buildCandidatePlan(candidate, context) {
     throw new Error(`组件 componentKey '${componentKey}' 不是合法标识符（需匹配 /^[A-Za-z_$][\\w$-]*$/）`);
   }
   if (RESERVED_COMPONENT_KEYS.has(componentKey)) {
-    throw new Error(`组件 componentKey '${componentKey}' 是保留/原型危险键：'enabled' 为 validateOptInConfig 保留键；'__proto__' 会被 config.mjs 内部普通对象累加触发原型 setter 静默丢弃（拒绝输出 config.components 与 plannedComponentCount 自相矛盾的配置）`);
+    throw new Error(`组件 componentKey '${componentKey}' 是保留/原型危险键：'enabled' 为 validateOptInConfig 保留键；'__proto__'、'constructor'、'prototype' 被 M154 validateOptInConfig 作为保留键拒绝（且 '__proto__' 会被普通对象累加触发原型 setter 静默丢弃），拒绝输出 config.components 与 plannedComponentCount 自相矛盾的配置`);
   }
 
   const candidateGameId = candidate.gameId !== undefined ? candidate.gameId : gameId;
@@ -1786,6 +1783,20 @@ function buildCandidatePlan(candidate, context) {
         reasonCode: 'synthetic-slot-name-unverified',
         source: 'synthetic-manifest',
       });
+      continue;
+    }
+
+    if (descSlot.type === 'image') {
+      context.unmappedSlots.push({
+        componentKey,
+        gameId: candidateGameId || null,
+        slotName,
+        type: descSlot.type,
+        reason: `槽 '${slotName}' 为 image 类型：M154 validateSlotSpec 的 ENGINE_SLOT_TYPES 仅接受 ${ENGINE_SLOT_TYPES.join('|')}（opt-in manager 无 image updater，image 槽在 manager 会落 L3），planner 不写入 config.slots，保留 L3 降级`,
+        reasonCode: 'engine-unsupported-image-slot',
+        source: 'engine-slot-types',
+      });
+      slotDecisions.push({ name: slotName, mapped: false, reasonCode: 'engine-unsupported-image-slot' });
       continue;
     }
 

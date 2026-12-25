@@ -215,7 +215,7 @@ test('R1-P1-1a: bridge slotMap 规则对齐——非文本 bit0=1、缺 targetTy
   });
 });
 
-test('R1-P1-2: __proto__ 显式中文拒绝不静默丢失；constructor/toString/stateMap/knownTemplates 自洽且过权威校验', () => {
+test('R1-P1-2: __proto__/constructor/prototype 显式中文拒绝；toString/valueOf 与 stateMap/knownTemplates 自洽且过权威校验', () => {
   assert.throws(
     () => planOptInConfig({
       gameId: 'clash-royale',
@@ -226,6 +226,25 @@ test('R1-P1-2: __proto__ 显式中文拒绝不静默丢失；constructor/toStrin
 
   const protoObjInput = JSON.parse('{"gameId":"clash-royale","components":{"__proto__":{"templateId":"t1","mode":"reconcile"}}}');
   assert.throws(() => planOptInConfig(protoObjInput), /__proto__/);
+
+  for (const reserved of ['constructor', 'prototype']) {
+    assert.throws(
+      () => planOptInConfig({
+        gameId: 'clash-royale',
+        candidates: [{ componentKey: reserved, templateId: 't1', slots: [] }],
+      }),
+      new RegExp(reserved),
+      `${reserved} 是 M154 validateOptInConfig 保留键，planner 必须显式拒绝`,
+    );
+    assert.throws(
+      () => planOptInConfig({
+        gameId: 'clash-royale',
+        components: { [reserved]: { templateId: 't1', mode: 'reconcile' } },
+      }),
+      new RegExp(reserved),
+      `${reserved} 作为 components 映射键也必须显式拒绝`,
+    );
+  }
 
   const protoStateMap = JSON.parse('{"normal":1,"__proto__":"mapped-proto"}');
   const { config, report } = planOptInConfig({
@@ -239,18 +258,18 @@ test('R1-P1-2: __proto__ 显式中文拒绝不静默丢失；constructor/toStrin
       ],
     }],
     candidates: [
-      { componentKey: 'constructor', templateId: 'tpl-proto-safe', mode: 'reconcile', slots: [{ name: 'st', stateMap: protoStateMap }] },
+      { componentKey: 'protoSafeComp', templateId: 'tpl-proto-safe', mode: 'reconcile', slots: [{ name: 'st', stateMap: protoStateMap }] },
       { componentKey: 'toString', templateId: 'tpl-proto-safe', mode: 'ir', l1Allowed: false, slots: ['hp'], knownTemplates: JSON.parse('{"__proto__":"air1:proto-tpl#v","a":"air1:a#b"}') },
       { componentKey: 'valueOf', templateId: 'tpl-proto-safe', mode: 'reconcile', slots: ['hp'] },
     ],
   });
 
   const validated = validateOptInConfig(config);
-  assert.deepEqual(Object.keys(config.components).sort(), ['constructor', 'toString', 'valueOf']);
+  assert.deepEqual(Object.keys(config.components).sort(), ['protoSafeComp', 'toString', 'valueOf']);
   assert.equal(Object.keys(config.components).length, report.summary.plannedComponentCount);
   assert.equal(Object.keys(validated.components).length, report.summary.plannedComponentCount);
 
-  const stSpec = config.components.constructor.slots[0];
+  const stSpec = config.components.protoSafeComp.slots[0];
   assert.ok(Object.prototype.hasOwnProperty.call(stSpec.stateMap, '__proto__'));
   assert.equal(stSpec.stateMap.__proto__, 'mapped-proto');
   const roundTrippedStateMap = JSON.parse(JSON.stringify(stSpec.stateMap));
@@ -261,7 +280,7 @@ test('R1-P1-2: __proto__ 显式中文拒绝不静默丢失；constructor/toStrin
   assert.equal(kt.__proto__.templateId, 'air1:proto-tpl#v');
   assert.equal(kt.a.templateId, 'air1:a#b');
 
-  for (const key of ['constructor', 'toString', 'valueOf']) {
+  for (const key of ['protoSafeComp', 'toString', 'valueOf']) {
     assert.equal(resolveComponentOptIn(validated, 'boxhead', key).engaged, true, `${key} 在 boxhead 下应 engaged`);
     assert.equal(resolveComponentOptIn(validated, 'clash-royale', key).engaged, false, `${key} 在未启用游戏下不应 engaged`);
   }
@@ -278,7 +297,7 @@ test('R1-P1-2: __proto__ 显式中文拒绝不静默丢失；constructor/toStrin
       enabled: true,
       enabledGames: ['boxhead'],
       components: Object.defineProperties({}, {
-        constructor: { value: { templateId: rtDesc.templateId, mode: 'reconcile', l1Allowed: false, slots: [{ name: 'hp', type: 'progress', domKind: 'progress' }] }, enumerable: true },
+        protoSafeComp: { value: { templateId: rtDesc.templateId, mode: 'reconcile', l1Allowed: false, slots: [{ name: 'hp', type: 'progress', domKind: 'progress' }] }, enumerable: true },
         toString: { value: { templateId: rtDesc.templateId, mode: 'reconcile', l1Allowed: false, slots: [{ name: 'hp', type: 'progress', domKind: 'progress' }] }, enumerable: true },
       }),
     },
@@ -286,7 +305,7 @@ test('R1-P1-2: __proto__ 显式中文拒绝不静默丢失；constructor/toStrin
     onL2Delta: () => ({ ok: true }),
     adapter: { writeNative: () => ({ ok: true }) },
   });
-  for (const key of ['constructor', 'toString']) {
+  for (const key of ['protoSafeComp', 'toString']) {
     const reg = mgr.registerComponent({ componentKey: key, gameId: 'boxhead', templateDescriptor: rtDesc, host: { key } });
     assert.equal(reg.engaged, true);
     const w = mgr.applyDomWrite(key, { kind: 'progress', slotName: 'hp', value: 0.33 });
