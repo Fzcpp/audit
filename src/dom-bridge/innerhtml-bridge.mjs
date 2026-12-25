@@ -65,6 +65,9 @@ function isTemplateStringsArray(value) {
 }
 
 export function describeInnerHTMLInput(input, slotDataArg, callOptions = {}) {
+  if (typeof input === 'symbol') {
+    throw new TypeError('DOMString conversion: innerHTML value must not be a Symbol');
+  }
   if (input !== null && typeof input === 'object' && !isTemplateStringsArray(input)) {
     if (Array.isArray(input.strings)) {
       const values = input.values || input.slotValues || slotDataArg || [];
@@ -1914,6 +1917,9 @@ function ensureHostTextContentAccessor(element) {
       return '_text' in element ? String(element._text || '') : '';
     },
     set(v) {
+      if (typeof v === 'symbol') {
+        throw new TypeError('DOMString conversion: textContent value must not be a Symbol');
+      }
       const s = v == null ? '' : String(v);
       const kids = fastPathChildNodesOf(element).filter((c) => c && !c._pseudo);
       if (kids.length === 1 && isTextNodeLike(kids[0])) {
