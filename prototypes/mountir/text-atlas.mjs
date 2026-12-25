@@ -7,6 +7,14 @@
 // each, via bakeGlyphsIntoAtlas(). Slot index, grid layout and UVs are a pure function of
 // the code point, so a subset/lazily baked glyph lands in exactly the same cell with
 // exactly the same pixels as a full-charset bake.
+// M279: bake cost profiling (fake-DOM, pure Node) showed the per-batch context setup and
+// per-glyph fixed work were the only locally eliminable costs: ctx.font is now configured
+// at most once per context (re-checked by state read-back per bake, never assumed), a bake
+// with nothing to do returns before touching the context at all, repeated code points
+// inside one batch are measured/filled once even without a bakedSlots table, and the
+// sub-segment timers run only when a segments record is actually requested. Advance values,
+// cell origins, fillText coordinates, baked-slot accounting and the boot boundary are
+// unchanged; see test/mountir-kernel/m279-atlas-bake.test.mjs.
 
 export const ATLAS_FIRST_CODE = 0x20;
 export const ATLAS_LAST_CODE = 0x7e;
@@ -207,27 +215,60 @@ export function bakeGlyphsIntoAtlas(ctx, metrics, codePoints, segmentsOut = null
   if (!ctx) throw new Error('bakeGlyphsIntoAtlas: 2D context is required');
   if (!metrics || !metrics.advances) throw new Error('bakeGlyphsIntoAtlas: glyph metrics table is required');
   const seg = segmentsOut || null;
-  const tBake0 = perfNow();
-  configureAtlasContext(ctx);
+  // M279: collect the code points that actually need baking before touching the context.
+  // Out-of-range values, already-baked slots and repeats within this batch are skipped
+  // exactly as before (a missing bakedSlots table previously re-measured repeats; the
+  // in-batch seen set now makes the once-per-glyph accounting hold either way).
+  const pending = [];
+  const seen = new Set();
+  for (const codePoint of codePoints) {
+    const slotIndex = glyphSlotIndex(codePoint);
+    if (slotIndex < 0 || (metrics.bakedSlots && metrics.bakedSlots[slotIndex]) || seen.has(slotIndex)) continue;
+    seen.add(slotIndex);
+    pending.push(codePoint);
+  }
+  if (pending.length === 0) {
+    if (seg) {
+      seg.bakeMs = 0;
+      seg.measureTextMs = 0;
+      seg.fillTextMs = 0;
+      seg.glyphCount = 0;
+    }
+    return { bakedSlots: [], measureTextCalls: 0, bakeMs: 0, measureTextMs: 0, fillTextMs: 0 };
+  }
+  const tBake0 = seg ? perfNow() : 0;
+  // M279: ctx.font (and the other bake state) is configured at most once per context.
+  // The read-back check also covers contexts whose state was changed between bakes
+  // (e.g. by unrelated drawing on this atlas ctx; the mountir scratch canvas keeps its
+  // own 2D context and never touches this one), so pixels and advances stay identical to
+  // configuring unconditionally on every batch. Caveat: a real browser's font getter may
+  // serialize ATLAS_FONT differently from the literal string, in which case this guard
+  // simply re-configures on every bake exactly as pre-M279 — correctness is unaffected,
+  // only the font-set saving is inert (the fake recording ctx stores the literal string,
+  // so it cannot prove the guard is a no-op in a real browser).
+  if (ctx.font !== ATLAS_FONT || ctx.fillStyle !== '#ffffff' || ctx.textBaseline !== 'alphabetic' || ctx.textAlign !== 'center') {
+    configureAtlasContext(ctx);
+  }
   const baked = [];
   let measureTextCalls = 0;
   let measureMs = 0;
   let fillMs = 0;
-  for (const codePoint of codePoints) {
+  for (const codePoint of pending) {
     const slotIndex = glyphSlotIndex(codePoint);
-    if (slotIndex < 0 || (metrics.bakedSlots && metrics.bakedSlots[slotIndex])) continue;
     const ch = String.fromCharCode(codePoint);
     measureTextCalls += 1;
-    const tm0 = perfNow();
+    let tm0 = 0;
+    if (seg) tm0 = perfNow();
     const measured = ctx.measureText(ch);
-    measureMs += perfNow() - tm0;
+    if (seg) measureMs += perfNow() - tm0;
     metrics.advances[slotIndex] = measured.width;
     const origin = glyphCellOrigin(slotIndex);
     const cx = origin.x + ATLAS_CELL_W / 2;
     const baselineY = origin.y + ATLAS_CELL_H / 2 + ATLAS_FONT_SIZE * 0.35;
-    const tf0 = perfNow();
+    let tf0 = 0;
+    if (seg) tf0 = perfNow();
     ctx.fillText(ch, cx, baselineY);
-    fillMs += perfNow() - tf0;
+    if (seg) fillMs += perfNow() - tf0;
     if (metrics.bakedSlots) metrics.bakedSlots[slotIndex] = 1;
     baked.push(slotIndex);
   }
