@@ -73,8 +73,11 @@ test('M281 teeth: minimal trajectories avoid exit/lethal controls', () => {
       }
     }
   }
-  // Deterministic entries must exist for the swept games.
-  assert.ok(GAME_STEPS['metro-dash'].some((s) => s.selector === '#start-btn'));
+  // Deterministic entries must exist for the swept games. (M301 A2:
+  // metro-dash deliberately has NO #start-btn step — post-start HUD
+  // texts are wall-clock integrals; its teeth live in
+  // m301-settle-trajectory.test.mjs.)
+  assert.equal(GAME_STEPS['metro-dash'].some((s) => s.selector === '#start-btn'), false, 'metro A2: no run start (wall-clock HUD texts)');
   assert.ok(GAME_STEPS['fruit-ninja'].some((s) => s.selector === '#start-btn'));
   assert.ok(GAME_STEPS['brick-breaker'].some((s) => s.selector === '#btn-endless'));
   assert.ok(GAME_STEPS['flippy-knife'].some((s) => s.selector === '#start-btn'));

@@ -10,6 +10,24 @@
 // deliberately excluded: traces compare observable state after each step,
 // not timing, and game timers keep running between steps in both arms.
 //
+// M301 follow-up (M295 survey of sweep2's remaining 4/9 nondeterminism):
+//   - A1 snapshot settle wait lives in ./settle-wait.mjs: the worker
+//     waits for finite animations to finish (+ double rAF) before each
+//     snapshot and pauses infinite animations only during the snapshot
+//     read (three-arm symmetric), retiring the fixed 320ms wait that
+//     caught finite entrance tails and infinite float phases mid-flight.
+//   - A2 metro-dash: trajectory no longer starts a run. Post-start
+//     #score/#distance HUD texts are wall-clock integrals (world.ts
+//     distance += speed*dt) sampled at different instants per arm, so
+//     the declared surface is the deterministic ready/menu state only.
+//   - clash exit parity: during the battle countdown selectCard() is
+//     gated off (game.ts phase check), so the old clear-selection
+//     Escape actually OPENED the pause modal and shifted every later
+//     Escape by one toggle; quit then found #quit-battle-btn hidden
+//     with the modal closed. The extra Escape is removed (see the
+//     CLASH_STEPS note); random-dice's demo-match floater layer stays
+//     a disclosed red (B-item, needs a ruling; not masked here).
+//
 // M281 follow-up (M265 run5 defects):
 //   - clash pause: the #pause-btn click timed out in run5 because the
 //     button sits under the battle canvas / notice layers at the
@@ -97,6 +115,15 @@ export const GAME_LIVE_FIELDS = Object.freeze({
 // exactly like getGameSteps/getGameProbes — silently treating an
 // unknown game as "no live fields" would let a typo'd swept set
 // shrink the declared caliber without any signal (M281-R3).
+// M301 guard (M2_ZERO_RECT_TOLERANCE, renamed in M301-R1): the M2
+// geometry caliber stays at ZERO tolerance. rect wobbles from
+// animation phase are removed by the settle wait (A1), never by
+// widening the comparison; a tolerance knob is a B-item that needs an
+// explicit ruling (M295 B1). Tests pin this object — and analytically
+// scan every tools/m2 source for any other declared value — so no
+// silent tolerance can creep into the caliber.
+export const M2_ZERO_RECT_TOLERANCE = Object.freeze({ rectTolerancePx: 0 });
+
 export function unionLiveProbeFields(gameIds) {
   const out = {};
   for (const id of gameIds || []) {
@@ -112,6 +139,17 @@ function step(name, action, extra = {}) {
   return { name, action, ...extra };
 }
 
+// M301 parity fix (sweep2: quit-to-title/title-again red in all three
+// arms): select-card during countdown selects nothing (game.ts
+// selectCard gates on phase normal/overtime), so the former
+// clear-selection Escape opened the pause modal and every following
+// Escape flipped resume/pause one step late; quit-to-title then ran
+// with the modal closed and #quit-battle-btn invisible. Removing the
+// extra Escape restores pause -> resume -> pause-again -> visible quit
+// in BOTH phases: if countdown already ended (selection active), the
+// first Escape clears it and the next opens the modal — quit still
+// lands in the paused-visible state. battleState.selectedCards stays
+// the per-step witness either way.
 export const CLASH_STEPS = Object.freeze([
   step('title-stable', 'waitMs', { ms: 600 }),
   step('open-deck', 'click', { selector: '#main-menu [data-action="deck"]' }),
@@ -122,7 +160,6 @@ export const CLASH_STEPS = Object.freeze([
   step('start-battle', 'click', { selector: '#start-battle' }),
   step('battle-ready', 'waitFor', { expect: '#hand > .card' }),
   step('select-card', 'click', { selector: '#hand > .card' }),
-  step('clear-selection', 'pressKey', { key: 'Escape' }),
   step('pause-battle', 'pressKey', { key: 'Escape' }),
   step('resume-battle', 'pressKey', { key: 'Escape' }),
   step('pause-again', 'pressKey', { key: 'Escape' }),
@@ -159,15 +196,24 @@ export const BOXHEAD_STEPS = Object.freeze([
 // dynamics. Selectors verified against each game's src/main.ts
 // bindings and site HTML (M281).
 
+// M301 A2: no start-run. Once running, #score/#distance are wall-clock
+// integrals written every frame from world.distance (speed*dt), so
+// identical arms sampled at different instants legitimately differ by
+// ~11-16 points (sweep2: 5 divergent steps, all HUD text). The
+// deterministic surface is the ready/menu state; typing KeyM toggles
+// the same sfx switch as the button and lands on the same
+// updateSoundButton DOM state, while Escape in ready state proves the
+// keyboard handler ignores it (no state change). Battle-entry proof
+// for metro is intentionally dropped here — the M2 bar is DOM-behaviour
+// determinism, and live-entry wall-clock texts would need a B-ruling
+// (root-text live masking) that was not granted.
 export const METRO_DASH_STEPS = Object.freeze([
   step('title-stable', 'waitMs', { ms: 600 }),
   step('toggle-sound', 'click', { selector: '#sound-btn', force: true }),
   step('toggle-sound-back', 'click', { selector: '#sound-btn', force: true }),
-  step('start-run', 'click', { selector: '#start-btn' }),
-  step('running-stable', 'waitMs', { ms: 300 }),
-  step('pause-run', 'click', { selector: '#pause-btn' }),
-  step('resume-run', 'click', { selector: '#resume-btn', force: true }),
-  step('pause-again', 'click', { selector: '#pause-btn' }),
+  step('escape-ready', 'pressKey', { key: 'Escape' }),
+  step('toggle-sound-key', 'pressKey', { key: 'm' }),
+  step('toggle-sound-key-back', 'pressKey', { key: 'm' }),
 ].map((s) => Object.freeze(s)));
 
 export const FRUIT_NINJA_STEPS = Object.freeze([

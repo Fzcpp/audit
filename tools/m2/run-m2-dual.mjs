@@ -231,8 +231,12 @@ export function runRemoteDualRun({ outDir, gamesRoot, games, ignoreRects, stepTi
     fs.writeFileSync(path.join(tmpRoot, 'input.json'), JSON.stringify(payload), 'utf8');
     fs.copyFileSync(path.join(HERE, 'remote-worker.mjs'), path.join(tmpRoot, 'remote-worker.mjs'));
     fs.copyFileSync(path.join(HERE, 'bridge-verdict.mjs'), path.join(tmpRoot, 'bridge-verdict.mjs'));
+    // M301 A1: remote-worker imports ./settle-wait.mjs (settle +
+    // infinite-pause helpers), so it must be staged next to the worker
+    // exactly like bridge-verdict.mjs (the run2 ESM-not-found lesson).
+    fs.copyFileSync(path.join(HERE, 'settle-wait.mjs'), path.join(tmpRoot, 'settle-wait.mjs'));
 
-    const scpArgs = ['-q', '-o', 'BatchMode=yes', path.join(tmpRoot, 'input.json'), path.join(tmpRoot, 'remote-worker.mjs'), path.join(tmpRoot, 'bridge-verdict.mjs')];
+    const scpArgs = ['-q', '-o', 'BatchMode=yes', path.join(tmpRoot, 'input.json'), path.join(tmpRoot, 'remote-worker.mjs'), path.join(tmpRoot, 'bridge-verdict.mjs'), path.join(tmpRoot, 'settle-wait.mjs')];
     for (const id of games) {
       const localSite = path.join(tmpRoot, 'sites', id);
       // stage via tar-over-ssh to keep file modes and avoid per-file scp churn
