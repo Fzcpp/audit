@@ -20,6 +20,7 @@ import os from 'node:os';
 import crypto from 'node:crypto';
 import { execFileSync, spawn, spawnSync } from 'node:child_process';
 import { pathToFileURL } from 'node:url';
+import { evaluateCleanWindow, DEFAULT_WINDOW_POLICY as PERF_GATE_WINDOW_POLICY } from '../../src/perf-gate/window-validator.mjs';
 
 export const CLEAN_WINDOW_VERSION = 1;
 
@@ -36,6 +37,38 @@ export const CLEAN_WINDOW_DEFAULTS = Object.freeze({
   postChromeWaitMs: 15000,
   postChromePollMs: 250,
 });
+
+// 阈值只准收紧、绝不放宽：调用方传入更严的值生效，更松的值会被钳回默认硬门。
+function clampUpperThreshold(value, fallback) {
+  if (typeof value !== 'number' || !Number.isFinite(value) || value <= 0) return fallback;
+  return value < fallback ? value : fallback;
+}
+
+function resolveMinSampleCounts(input) {
+  const src = input && typeof input === 'object' && !Array.isArray(input) ? input : {};
+  const out = {};
+  for (const block of Object.keys(PERF_GATE_WINDOW_POLICY.minSampleCounts)) {
+    const def = PERF_GATE_WINDOW_POLICY.minSampleCounts[block];
+    const raw = Object.prototype.hasOwnProperty.call(src, block) ? src[block] : undefined;
+    out[block] = typeof raw === 'number' && Number.isInteger(raw) && raw >= 0 ? Math.max(def, raw) : def;
+  }
+  return out;
+}
+
+function sampleCountsMeetMinimum(sampleCounts, minCounts) {
+  if (!sampleCounts || typeof sampleCounts !== 'object' || Array.isArray(sampleCounts)) return false;
+  for (const block of Object.keys(minCounts)) {
+    if (!Object.prototype.hasOwnProperty.call(sampleCounts, block)) return false;
+    const v = sampleCounts[block];
+    if (typeof v !== 'number' || !Number.isFinite(v) || !Number.isInteger(v) || v < 0) return false;
+    if (v < minCounts[block]) return false;
+  }
+  return true;
+}
+
+function ratioWithinPolicy(value, min, max) {
+  return typeof value === 'number' && Number.isFinite(value) && value >= min && value <= max;
+}
 
 // ---------------------------------------------------------------------------
 // lock 文件读写与释放
@@ -696,6 +729,7 @@ export function evaluateProbeDeviation(value, baseline) {
  * 计算 windowValid。严格按 docs/06 §4.3 全项，缺字段/null/非零一律 false。
  */
 export function computeWindowValid(record = {}) {
+  if (!isPlainObjectLike(record)) record = {};
   const conditions = {};
   const add = (name, ok, actual, expected) => {
     conditions[name] = { ok: Boolean(ok), actual, expected };
@@ -717,19 +751,24 @@ export function computeWindowValid(record = {}) {
   add('postSlotsBeforeRelease', isZero(record.postSlotsBeforeRelease), record.postSlotsBeforeRelease, 0);
   add('openContextsAfterClose', isZero(record.openContextsAfterClose), record.openContextsAfterClose, 0);
   add('contextsOpenAtEnd', isZero(record.contextsOpenAtEnd), record.contextsOpenAtEnd, 0);
+  add('contextLeakMax', isZero(record.contextLeakMax), record.contextLeakMax, 0);
+  add('contextTrackingValid', isTrue(record.contextTrackingValid), record.contextTrackingValid, true);
   add('foreignChromeMax', isZero(record.foreignChromeMax), record.foreignChromeMax, 0);
   add('foreignProbeInvalid', isFalse(record.foreignProbeInvalid), record.foreignProbeInvalid, false);
   add('foreignLockDetected', isFalse(record.foreignLockDetected), record.foreignLockDetected, false);
+  add('foreignAccountingConsistent', isTrue(record.foreignAccountingConsistent), record.foreignAccountingConsistent, true);
   add('scriptExitCode', isZero(record.scriptExitCode), record.scriptExitCode, 0);
   add('fatalError', isFalse(record.fatalError), record.fatalError, false);
   add('pageErrorsTotal', isZero(record.pageErrorsTotal), record.pageErrorsTotal, 0);
+  add('functionalPass', isTrue(record.functionalPass), record.functionalPass, true);
 
-  const preLockOk = record.preLockProbePass !== false;
-  add('preLockProbePass', preLockOk, record.preLockProbePass, true);
+  // 配置了冻结基线时锁前探针是必需项（PASS 后才能建锁）；未配置基线时沿用旧语义（可省略，但 probesPass 仍会失败）。
+  const preLockRequired = record.preLockProbeRequired === true;
+  const preLockOk = preLockRequired ? isTrue(record.preLockProbePass) : record.preLockProbePass !== false;
+  add('preLockProbePass', preLockOk, record.preLockProbePass, preLockRequired ? true : 'true|omitted');
 
-  const driftThreshold = typeof record.prePostDriftThreshold === 'number' && Number.isFinite(record.prePostDriftThreshold)
-    ? record.prePostDriftThreshold
-    : CLEAN_WINDOW_DEFAULTS.prePostDriftThreshold;
+  // 硬门阈值只准收紧：记录里的阈值若比默认更松，一律钳回默认值。
+  const driftThreshold = clampUpperThreshold(record.prePostDriftThreshold, CLEAN_WINDOW_DEFAULTS.prePostDriftThreshold);
   const preDrift = record.preWindowDrift;
   const postDrift = record.postWindowDrift;
   const driftValid = typeof preDrift === 'number' && Number.isFinite(preDrift) && preDrift >= 0
@@ -740,20 +779,70 @@ export function computeWindowValid(record = {}) {
   add('prePostDriftMax', driftMax !== null && driftMax <= driftThreshold, driftMax, `<= ${driftThreshold}`);
   add('probesPass', isTrue(record.probesPass), record.probesPass, true);
 
-  const loadMaxPct = typeof record.loadMaxPct === 'number' && Number.isFinite(record.loadMaxPct)
-    ? record.loadMaxPct
-    : CLEAN_WINDOW_DEFAULTS.loadMaxPct;
+  // probes 容器与 src/perf-gate/window-validator 同口径现场复核（防只用 probesPass 布尔自报洗绿）。
+  const probeMin = PERF_GATE_WINDOW_POLICY.probeRatioMin;
+  const probeMax = PERF_GATE_WINDOW_POLICY.probeRatioMax;
+  const probes = isPlainObjectLike(record.probes) ? record.probes : {};
+  const probeEntryOk = (entry) => {
+    if (!isPlainObjectLike(entry) || entry.pass !== true) return false;
+    const ratios = entry.ratioValues;
+    if (!Array.isArray(ratios) || ratios.length === 0) return false;
+    for (const r of ratios) if (!ratioWithinPolicy(r, probeMin, probeMax)) return false;
+    return true;
+  };
+  const preWindowProbeEntry = probes.preWindow;
+  const postWindowProbeEntry = probes.postWindow;
+  add('probesPreWindow', probeEntryOk(preWindowProbeEntry), preWindowProbeEntry ?? null, `pass=true & ratioValues in [${probeMin}, ${probeMax}]`);
+  add('probesPostWindow', probeEntryOk(postWindowProbeEntry), postWindowProbeEntry ?? null, `pass=true & ratioValues in [${probeMin}, ${probeMax}]`);
+  let preLockProbeEntryOk;
+  if (probes.preLock === undefined || probes.preLock === null) {
+    preLockProbeEntryOk = record.preLockProbeRequired !== true;
+  } else {
+    const pl = probes.preLock;
+    const devPct = isPlainObjectLike(pl) ? pl.maxDeviationPct : undefined;
+    const ratios = isPlainObjectLike(pl) && Array.isArray(pl.ratioValues) ? pl.ratioValues : [];
+    preLockProbeEntryOk = isPlainObjectLike(pl)
+      && pl.pass !== false
+      && typeof devPct === 'number' && Number.isFinite(devPct)
+      && Math.abs(devPct) < PERF_GATE_WINDOW_POLICY.preLockProbeMaxDeviationPct
+      && ratios.length > 0
+      && ratios.every((r) => ratioWithinPolicy(r, probeMin, probeMax));
+  }
+  add('probesPreLock', preLockProbeEntryOk, probes.preLock ?? null, 'preLock present & pass/maxDeviationPct<25/ratioValues OR not required');
+
+  // 锁内 post/pre 与锁外 post/pre 漂移比（docs/06 §4.3 + src/perf-gate 24 项同口径）。
+  const inLockDrift = record.inLockPostDriftRatio !== undefined && record.inLockPostDriftRatio !== null
+    ? record.inLockPostDriftRatio
+    : record.postDriftRatio;
+  const outerDrift = record.outerPostDriftRatio !== undefined && record.outerPostDriftRatio !== null
+    ? record.outerPostDriftRatio
+    : record.postDriftRatio;
+  const ratioMin = PERF_GATE_WINDOW_POLICY.driftRatioMin;
+  const ratioMax = PERF_GATE_WINDOW_POLICY.driftRatioMax;
+  add('inLockPostDriftRatio', ratioWithinPolicy(inLockDrift, ratioMin, ratioMax), inLockDrift, `[${ratioMin}, ${ratioMax}]`);
+  add('outerPostDriftRatio', ratioWithinPolicy(outerDrift, ratioMin, ratioMax), outerDrift, `[${ratioMin}, ${ratioMax}]`);
+
+  const loadMaxPct = clampUpperThreshold(record.loadMaxPct, CLEAN_WINDOW_DEFAULTS.loadMaxPct);
   const loadMax = record.loadAvgMaxPct;
+  const maxLoadObserved = record.maxLoadPctObserved !== undefined ? record.maxLoadPctObserved : record.loadAvgMaxPct;
   add('loadAvgMaxPct', typeof loadMax === 'number' && Number.isFinite(loadMax) && loadMax >= 0 && loadMax < loadMaxPct, loadMax, `< ${loadMaxPct}`);
+  add('maxLoadPctObserved', typeof maxLoadObserved === 'number' && Number.isFinite(maxLoadObserved) && maxLoadObserved >= 0 && maxLoadObserved < loadMaxPct, maxLoadObserved, `< ${loadMaxPct}`);
   add('allLoadsOk', isTrue(record.allLoadsOk), record.allLoadsOk, true);
+
+  const minCounts = resolveMinSampleCounts(record.minSampleCounts);
+  add('sampleCountsMeetMinimum', sampleCountsMeetMinimum(record.sampleCounts, minCounts), record.sampleCounts ?? null, minCounts);
 
   const failed = Object.keys(conditions).filter((name) => !conditions[name].ok);
   const reasons = failed.map((name) => ({
     code: name,
     message: `${name}: actual=${JSON.stringify(conditions[name].actual)} expected=${JSON.stringify(conditions[name].expected)}`,
   }));
+  const exclusiveWindow = record.lockCreatedByWrapper === true
+    && record.lockHeldThroughout === true
+    && (record.lockMissingDuringRunCount ?? 0) === 0;
   return {
     windowValid: failed.length === 0,
+    exclusiveWindow,
     conditions,
     failed,
     reasons,
@@ -810,6 +899,63 @@ function collectLoadValues(raw) {
   return [raw];
 }
 
+function emptyProbeResult(tolerance) {
+  return {
+    provided: false,
+    values: [],
+    value: null,
+    ratio: null,
+    ratioValues: [],
+    rawRatios: [],
+    deviation: null,
+    deviationPct: null,
+    pass: false,
+    tolerance,
+  };
+}
+
+function evaluateProbeSamples(raw, baseline, tolerance, aggregate, options = {}) {
+  const normalized = normalizeProbeRaw(raw);
+  if (!normalized.provided) return emptyProbeResult(tolerance);
+  const agg = aggregateProbeValues(normalized.values, aggregate);
+  const dev = evaluateProbeDeviation(agg, baseline);
+  const ratio = dev ? dev.ratio : null;
+  const rawRatios = normalized.values.map((v) => (
+    typeof v === 'number' && Number.isFinite(v) && v > 0 && typeof baseline === 'number' && baseline > 0
+      ? v / baseline
+      : null
+  ));
+  const pass = dev !== null && (options.strict === true ? dev.deviation < tolerance : dev.deviation <= tolerance);
+  return {
+    provided: true,
+    values: normalized.values.slice(),
+    value: agg,
+    ratio,
+    ratioValues: ratio !== null ? [ratio] : [],
+    rawRatios,
+    deviation: dev ? dev.deviation : null,
+    deviationPct: dev ? dev.deviationPct : null,
+    pass,
+    tolerance,
+  };
+}
+
+// 写进 outerMeta.probes 的形状必须能被 src/perf-gate/window-validator 的 evaluateCleanWindow 直接现场复核。
+function probeMetaEntry(result) {
+  if (!result || result.provided !== true) return null;
+  return {
+    provided: true,
+    pass: result.pass === true,
+    value: result.value,
+    ratio: result.ratio,
+    ratioValues: result.ratioValues.slice(),
+    rawRatioValues: result.rawRatios.slice(),
+    sampleValues: result.values.slice(),
+    maxDeviationPct: result.deviationPct,
+    tolerancePct: result.tolerance * 100,
+  };
+}
+
 /**
  * 运行一次干净窗：排空 → 独占建锁 → 子进程 → pre/post 探针/负载 → 释放 → windowValid。
  * @param {object} options
@@ -834,10 +980,13 @@ export async function runCleanWindow(options = {}) {
   const probeAggregate = options.probeAggregate || 'median';
   const baselineProbeRaw = options.probeBaseline ?? options.baselineProbe ?? options.baselineThroughput;
   const baselineProbe = typeof baselineProbeRaw === 'number' && Number.isFinite(baselineProbeRaw) && baselineProbeRaw > 0 ? baselineProbeRaw : null;
-  const preLockTolerance = options.preLockProbeMaxDeviation ?? CLEAN_WINDOW_DEFAULTS.preLockProbeMaxDeviation;
-  const windowTolerance = options.windowProbeMaxDeviation ?? options.prePostDriftThreshold ?? CLEAN_WINDOW_DEFAULTS.windowProbeMaxDeviation;
-  const driftThreshold = options.prePostDriftThreshold ?? CLEAN_WINDOW_DEFAULTS.prePostDriftThreshold;
-  const loadMaxPct = options.loadMaxPct ?? CLEAN_WINDOW_DEFAULTS.loadMaxPct;
+  const preLockTolerance = clampUpperThreshold(options.preLockProbeMaxDeviation, CLEAN_WINDOW_DEFAULTS.preLockProbeMaxDeviation);
+  const windowTolerance = clampUpperThreshold(
+    options.windowProbeMaxDeviation !== undefined ? options.windowProbeMaxDeviation : options.prePostDriftThreshold,
+    CLEAN_WINDOW_DEFAULTS.windowProbeMaxDeviation,
+  );
+  const driftThreshold = clampUpperThreshold(options.prePostDriftThreshold, CLEAN_WINDOW_DEFAULTS.prePostDriftThreshold);
+  const loadMaxPct = clampUpperThreshold(options.loadMaxPct, CLEAN_WINDOW_DEFAULTS.loadMaxPct);
   const postChromeWaitMs = options.postChromeWaitMs ?? CLEAN_WINDOW_DEFAULTS.postChromeWaitMs;
   const postChromePollMs = options.postChromePollMs ?? CLEAN_WINDOW_DEFAULTS.postChromePollMs;
   const healthPollMs = options.healthPollMs ?? CLEAN_WINDOW_DEFAULTS.healthPollMs;
@@ -887,11 +1036,36 @@ export async function runCleanWindow(options = {}) {
     postWindowDrift: null,
     prePostDriftMax: null,
     prePostDriftThreshold: driftThreshold,
+    windowProbeMaxDeviation: windowTolerance,
+    preLockProbeMaxDeviation: preLockTolerance,
+    preLockProbeRequired: baselineProbe !== null,
     probesPass: false,
     loadSamples: [],
     loadAvgMaxPct: null,
+    maxLoadPctObserved: null,
     loadMaxPct,
     allLoadsOk: false,
+    // 与 src/perf-gate/window-validator 对齐的现场复核字段（默认全部失败关闭）
+    probes: {
+      preLock: null,
+      preWindow: null,
+      postWindow: null,
+      preLockProbeRequired: baselineProbe !== null,
+      aggregate: probeAggregate,
+      baseline: baselineProbe,
+    },
+    inLockPostDriftRatio: null,
+    outerPostDriftRatio: null,
+    outerProbeProvided: false,
+    postDriftRatio: null,
+    functionalPass: null,
+    contextLeakMax: null,
+    contextTrackingValid: null,
+    sampleCounts: null,
+    foreignAccountingConsistent: false,
+    exclusiveWindow: false,
+    perfGateRecheck: null,
+    perfGateRecheckDivergence: null,
   };
 
   let aborted = null;
@@ -909,25 +1083,52 @@ export async function runCleanWindow(options = {}) {
   let foreignLockDetected = false;
   let browserRootPid = options.rootPid ?? null;
   let postChromeWait = null;
+  let preLockProbeResult = emptyProbeResult(preLockTolerance);
+
+  const finalizeWindowVerdict = (meta) => {
+    meta.exclusiveWindow = meta.lockCreatedByWrapper === true
+      && meta.lockHeldThroughout === true
+      && meta.lockMissingDuringRunCount === 0;
+    meta.foreignAccountingConsistent = meta.foreignProbeInvalid === false
+      && typeof meta.foreignChromeMax === 'number'
+      && Number.isFinite(meta.foreignChromeMax)
+      && meta.foreignChromeMax >= 0;
+    const validation = computeWindowValid(meta);
+    const perfGate = evaluateCleanWindow({ outerMeta: meta });
+    meta.perfGateRecheck = {
+      windowValid: perfGate.windowValid,
+      exclusiveWindow: perfGate.exclusiveWindow,
+      failedChecks: perfGate.failedChecks.slice(),
+      checks: perfGate.checks,
+    };
+    meta.perfGateRecheckDivergence = validation.windowValid !== perfGate.windowValid;
+    meta.windowValid = validation.windowValid && perfGate.windowValid;
+    meta.windowValidFailed = validation.failed;
+    meta.windowValidReasons = validation.reasons;
+    meta.windowValidConditions = validation.conditions;
+    return { validation, perfGate };
+  };
 
   const probeCtx = { now: nowFn, sleep: sleepFn };
 
-  // ---- 1. 锁前探针（可选；提供且失败则不带污染建锁）----
+  // ---- 1. 锁前探针（配置基线时必需；未提供或失败都不得建锁）----
   if (baselineProbe !== null) {
     const rawPreLock = await collectProbeValue(options.runProbes, 'preLock', { ...probeCtx, phase: 'preLock' });
-    const normalized = normalizeProbeRaw(rawPreLock);
-    if (normalized.provided) {
-      const agg = aggregateProbeValues(normalized.values, probeAggregate);
-      const dev = evaluateProbeDeviation(agg, baselineProbe);
+    preLockProbeResult = evaluateProbeSamples(rawPreLock, baselineProbe, preLockTolerance, probeAggregate, { strict: true });
+    if (preLockProbeResult.provided) {
       outerMeta.preLockProbeProvided = true;
-      outerMeta.preLockProbeValue = agg;
-      outerMeta.preLockProbeDrift = dev ? dev.deviation : null;
-      outerMeta.preLockProbePass = dev !== null && dev.deviation <= preLockTolerance;
+      outerMeta.preLockProbeValue = preLockProbeResult.value;
+      outerMeta.preLockProbeDrift = preLockProbeResult.deviation;
+      outerMeta.preLockProbeMaxDeviationPct = preLockProbeResult.deviationPct;
+      outerMeta.preLockProbePass = preLockProbeResult.pass;
+      outerMeta.probes.preLock = probeMetaEntry(preLockProbeResult);
       if (!outerMeta.preLockProbePass) {
         aborted = 'pre-lock-probe-failed';
       }
     } else {
       outerMeta.preLockProbePass = null;
+      outerMeta.probes.preLock = null;
+      aborted = 'pre-lock-probe-failed';
     }
   } else {
     outerMeta.preLockProbePass = null;
@@ -935,12 +1136,9 @@ export async function runCleanWindow(options = {}) {
   if (aborted) {
     outerMeta.fatalError = false;
     outerMeta.lockExistsAfterRelease = fs.existsSync(lockPath);
-    const validation = computeWindowValid(outerMeta);
-    outerMeta.windowValid = validation.windowValid;
-    outerMeta.windowValidFailed = validation.failed;
-    outerMeta.windowValidConditions = validation.conditions;
     outerMeta.endedAt = nowFn();
-    return { ok: false, windowValid: false, aborted, outerMeta };
+    finalizeWindowVerdict(outerMeta);
+    return { ok: false, windowValid: outerMeta.windowValid, aborted, outerMeta };
   }
 
   // ---- 2. 严格排空 ----
@@ -965,12 +1163,9 @@ export async function runCleanWindow(options = {}) {
   if (!drain.ok) {
     aborted = 'drain-timeout';
     outerMeta.lockExistsAfterRelease = fs.existsSync(lockPath);
-    const validation = computeWindowValid(outerMeta);
-    outerMeta.windowValid = validation.windowValid;
-    outerMeta.windowValidFailed = validation.failed;
-    outerMeta.windowValidConditions = validation.conditions;
     outerMeta.endedAt = nowFn();
-    return { ok: false, windowValid: false, aborted, outerMeta };
+    finalizeWindowVerdict(outerMeta);
+    return { ok: false, windowValid: outerMeta.windowValid, aborted, outerMeta };
   }
 
   const slotsBeforeLock = countActiveSlots(slotsDir);
@@ -996,12 +1191,9 @@ export async function runCleanWindow(options = {}) {
     outerMeta.lockCreateCode = create.code;
     outerMeta.lockCreateError = create.message;
     outerMeta.lockExistsAfterRelease = fs.existsSync(lockPath);
-    const validation = computeWindowValid(outerMeta);
-    outerMeta.windowValid = validation.windowValid;
-    outerMeta.windowValidFailed = validation.failed;
-    outerMeta.windowValidConditions = validation.conditions;
     outerMeta.endedAt = nowFn();
-    return { ok: false, windowValid: false, aborted, outerMeta };
+    finalizeWindowVerdict(outerMeta);
+    return { ok: false, windowValid: outerMeta.windowValid, aborted, outerMeta };
   }
   lockInfo = create;
   outerMeta.lockedAt = lockCreatedAt;
@@ -1140,17 +1332,14 @@ export async function runCleanWindow(options = {}) {
     outerMeta.scriptExitCode = null;
     outerMeta.fatalError = false;
     outerMeta.healthSamples = healthSamples;
-    const validation = computeWindowValid(outerMeta);
-    outerMeta.windowValid = validation.windowValid;
-    outerMeta.windowValidFailed = validation.failed;
-    outerMeta.windowValidConditions = validation.conditions;
     outerMeta.endedAt = nowFn();
-    return { ok: false, windowValid: false, aborted, outerMeta };
+    finalizeWindowVerdict(outerMeta);
+    return { ok: false, windowValid: outerMeta.windowValid, aborted, outerMeta };
   }
 
   // ---- 4. 锁内 preWindow 探针 ----
   const evaluatePhaseProbe = async (phase) => {
-    if (baselineProbe === null) return { provided: false, value: null, deviation: null, pass: false };
+    if (baselineProbe === null) return emptyProbeResult(windowTolerance);
     const raw = await collectProbeValue(options.runProbes, phase, {
       ...probeCtx,
       phase,
@@ -1159,21 +1348,11 @@ export async function runCleanWindow(options = {}) {
       slotsDir,
       health: healthSamples,
     });
-    const normalized = normalizeProbeRaw(raw);
-    if (!normalized.provided) return { provided: false, value: null, deviation: null, pass: false };
-    const agg = aggregateProbeValues(normalized.values, probeAggregate);
-    const dev = evaluateProbeDeviation(agg, baselineProbe);
-    return {
-      provided: true,
-      value: agg,
-      deviation: dev ? dev.deviation : null,
-      deviationPct: dev ? dev.deviationPct : null,
-      pass: dev !== null && dev.deviation <= windowTolerance,
-    };
+    return evaluateProbeSamples(raw, baselineProbe, windowTolerance, probeAggregate);
   };
 
-  let preWindowProbe = { provided: false, value: null, deviation: null, pass: false };
-  let postWindowProbe = { provided: false, value: null, deviation: null, pass: false };
+  let preWindowProbe = emptyProbeResult(windowTolerance);
+  let postWindowProbe = emptyProbeResult(windowTolerance);
   const runHostLoadCollector = async (phase, extra) => {
     const values = [];
     if (typeof options.runHostLoad === 'function') {
@@ -1200,6 +1379,7 @@ export async function runCleanWindow(options = {}) {
     preWindowProbe = await evaluatePhaseProbe('preWindow');
     outerMeta.preWindowProbeValue = preWindowProbe.value;
     outerMeta.preWindowDrift = preWindowProbe.deviation;
+    outerMeta.probes.preWindow = probeMetaEntry(preWindowProbe);
 
     // ---- 5. 子进程（测试用假 child；CLI 注入 spawnChild）----
     const loadSampleCollector = [];
@@ -1257,6 +1437,14 @@ export async function runCleanWindow(options = {}) {
     postWindowProbe = await evaluatePhaseProbe('postWindow');
     outerMeta.postWindowProbeValue = postWindowProbe.value;
     outerMeta.postWindowDrift = postWindowProbe.deviation;
+    outerMeta.probes.postWindow = probeMetaEntry(postWindowProbe);
+    const inLockPostDriftRatio = (
+      typeof preWindowProbe.value === 'number' && Number.isFinite(preWindowProbe.value) && preWindowProbe.value > 0
+      && typeof postWindowProbe.value === 'number' && Number.isFinite(postWindowProbe.value) && postWindowProbe.value > 0
+    ) ? postWindowProbe.value / preWindowProbe.value : null;
+    outerMeta.inLockPostDriftRatio = inLockPostDriftRatio;
+    outerMeta.outerPostDriftRatio = null;
+    outerMeta.postDriftRatio = inLockPostDriftRatio;
 
     // host load：子进程结果 + 注入 provider + 收集器
     const loadSamples = [];
@@ -1283,6 +1471,7 @@ export async function runCleanWindow(options = {}) {
       outerMeta.loadAvgMaxPct = null;
       outerMeta.allLoadsOk = false;
     }
+    outerMeta.maxLoadPctObserved = outerMeta.loadAvgMaxPct;
 
     // 周期巡检覆盖到 postWindow 结束；进入尾态 postChrome 轮询前停止，避免与尾态探针交错。
     await stopPoller();
@@ -1344,8 +1533,27 @@ export async function runCleanWindow(options = {}) {
   if (resultObj.contextsOpenAtEnd !== undefined) openAtEndRaw = resultObj.contextsOpenAtEnd;
   else if (resultObj.openContextsAtEnd !== undefined) openAtEndRaw = resultObj.openContextsAtEnd;
   outerMeta.contextsOpenAtEnd = openAtEndRaw;
+  outerMeta.contextTrackingValid = typeof resultObj.contextTrackingValid === 'boolean' ? resultObj.contextTrackingValid : null;
+  let contextLeakRaw = null;
+  if (typeof resultObj.contextLeakMax === 'number') contextLeakRaw = resultObj.contextLeakMax;
+  else if (typeof outerMeta.openContextsAfterClose === 'number' && typeof outerMeta.contextsOpenAtEnd === 'number') {
+    contextLeakRaw = Math.max(outerMeta.openContextsAfterClose, outerMeta.contextsOpenAtEnd);
+  }
+  outerMeta.contextLeakMax = contextLeakRaw;
+  outerMeta.functionalPass = typeof resultObj.functionalPass === 'boolean'
+    ? resultObj.functionalPass
+    : (typeof resultObj.functionalOk === 'boolean' ? resultObj.functionalOk : null);
+  outerMeta.sampleCounts = isPlainObjectLike(resultObj.sampleCounts) ? { ...resultObj.sampleCounts } : null;
 
-  outerMeta.probesPass = Boolean(preWindowProbe.provided && preWindowProbe.pass && postWindowProbe.provided && postWindowProbe.pass && outerMeta.preLockProbePass !== false);
+  const preLockPassed = baselineProbe === null
+    ? outerMeta.preLockProbePass !== false
+    : (preLockProbeResult.provided === true && preLockProbeResult.pass === true);
+  outerMeta.probesPass = Boolean(
+    baselineProbe !== null
+    && preLockPassed
+    && preWindowProbe.provided === true && preWindowProbe.pass === true
+    && postWindowProbe.provided === true && postWindowProbe.pass === true,
+  );
   outerMeta.preWindowDriftPct = preWindowProbe.deviation !== null && preWindowProbe.deviation !== undefined ? preWindowProbe.deviation * 100 : null;
   outerMeta.postWindowDriftPct = postWindowProbe.deviation !== null && postWindowProbe.deviation !== undefined ? postWindowProbe.deviation * 100 : null;
   const driftValues = [preWindowProbe.deviation, postWindowProbe.deviation];
@@ -1375,15 +1583,11 @@ export async function runCleanWindow(options = {}) {
     outerMeta.postSlotsBeforeRelease = countActiveSlots(slotsDir);
   }
 
-  const validation = computeWindowValid(outerMeta);
-  outerMeta.windowValid = validation.windowValid;
-  outerMeta.windowValidFailed = validation.failed;
-  outerMeta.windowValidReasons = validation.reasons;
-  outerMeta.windowValidConditions = validation.conditions;
+  finalizeWindowVerdict(outerMeta);
 
   return {
-    ok: validation.windowValid,
-    windowValid: validation.windowValid,
+    ok: outerMeta.windowValid,
+    windowValid: outerMeta.windowValid,
     aborted: null,
     outerMeta,
   };

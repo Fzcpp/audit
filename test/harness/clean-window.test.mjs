@@ -27,6 +27,7 @@ import {
   computeWindowValid,
   runCleanWindow,
 } from '../../tools/harness/clean-window.mjs';
+import { evaluateCleanWindow } from '../../src/perf-gate/window-validator.mjs';
 
 function makeTempTeam() {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'audit-clean-window-'));
@@ -72,20 +73,35 @@ function makeValidRecord(overrides = {}) {
     postSlotsBeforeRelease: 0,
     openContextsAfterClose: 0,
     contextsOpenAtEnd: 0,
+    contextLeakMax: 0,
+    contextTrackingValid: true,
     foreignChromeMax: 0,
     foreignProbeInvalid: false,
     foreignLockDetected: false,
+    foreignAccountingConsistent: true,
     scriptExitCode: 0,
     fatalError: false,
     pageErrorsTotal: 0,
+    functionalPass: true,
     preLockProbePass: true,
     preWindowDrift: 0.02,
     postWindowDrift: 0.08,
     prePostDriftThreshold: 0.25,
+    inLockPostDriftRatio: 1.0,
+    outerPostDriftRatio: null,
+    postDriftRatio: 1.0,
     probesPass: true,
+    probes: {
+      preLock: { pass: true, maxDeviationPct: 0, ratioValues: [1.0] },
+      preWindow: { pass: true, ratioValues: [1.0] },
+      postWindow: { pass: true, ratioValues: [1.0] },
+      preLockProbeRequired: false,
+    },
     loadAvgMaxPct: 25,
+    maxLoadPctObserved: 25,
     loadMaxPct: 60,
     allLoadsOk: true,
+    sampleCounts: { 'cold-deck': 8, 'cold-battle': 8, 'steady-deck': 16, 'steady-battle': 16 },
     ...overrides,
   };
 }
@@ -117,7 +133,10 @@ function defaultChildResult(extra = {}) {
     exitCode: 0,
     openContextsAfterClose: 0,
     contextsOpenAtEnd: 0,
+    contextTrackingValid: true,
     pageErrorsTotal: 0,
+    functionalPass: true,
+    sampleCounts: { 'cold-deck': 8, 'cold-battle': 8, 'steady-deck': 16, 'steady-battle': 16 },
     hostLoadSamples: [20, 25],
     ...extra,
   };
@@ -521,10 +540,13 @@ test('computeWindowValid：有效记录通过；逐项破坏任一硬条件必�
     'drainTimedOut', 'slotsBeforeLock', 'preSlotsBeforeLock', 'preChromeCount',
     'lockCreatedByWrapper', 'lockHeldThroughout', 'lockMissingDuringRunCount',
     'lockReleased', 'lockExistsAfterRelease', 'postChromeCount', 'postSlotsBeforeRelease',
-    'openContextsAfterClose', 'contextsOpenAtEnd', 'foreignChromeMax', 'foreignProbeInvalid',
-    'foreignLockDetected', 'scriptExitCode',
-    'fatalError', 'pageErrorsTotal', 'preLockProbePass', 'preWindowDrift', 'postWindowDrift',
-    'prePostDriftMax', 'probesPass', 'loadAvgMaxPct', 'allLoadsOk',
+    'openContextsAfterClose', 'contextsOpenAtEnd', 'contextLeakMax', 'contextTrackingValid',
+    'foreignChromeMax', 'foreignProbeInvalid',
+    'foreignLockDetected', 'foreignAccountingConsistent', 'scriptExitCode',
+    'fatalError', 'pageErrorsTotal', 'functionalPass', 'preLockProbePass', 'preWindowDrift', 'postWindowDrift',
+    'prePostDriftMax', 'probesPass', 'probesPreWindow', 'probesPostWindow', 'probesPreLock',
+    'inLockPostDriftRatio', 'outerPostDriftRatio',
+    'loadAvgMaxPct', 'maxLoadPctObserved', 'allLoadsOk', 'sampleCountsMeetMinimum',
   ]) {
     assert.ok(name in ok.conditions, `conditions 缺少 ${name}`);
   }
@@ -543,48 +565,112 @@ test('computeWindowValid：有效记录通过；逐项破坏任一硬条件必�
     ['postSlotsBeforeRelease', 1],
     ['openContextsAfterClose', 1],
     ['contextsOpenAtEnd', 1],
+    ['contextLeakMax', 1],
+    ['contextLeakMax', null],
+    ['contextTrackingValid', false],
+    ['contextTrackingValid', null],
     ['foreignChromeMax', 1],
     ['foreignChromeMax', null],
     ['foreignProbeInvalid', true],
     ['foreignProbeInvalid', null],
     ['foreignLockDetected', true],
+    ['foreignAccountingConsistent', false],
+    ['foreignAccountingConsistent', null],
     ['scriptExitCode', 1],
     ['scriptExitCode', null],
     ['fatalError', true],
     ['pageErrorsTotal', 1],
+    ['functionalPass', false],
+    ['functionalPass', null],
     ['preLockProbePass', false],
     ['probesPass', false],
     ['probesPass', null],
+    ['probes', undefined],
+    ['probes', { ...base.probes, preWindow: { pass: false, ratioValues: [1.0] } }],
+    ['probes', { ...base.probes, postWindow: { pass: true, ratioValues: [1.3] } }],
+    ['probes', { ...base.probes, postWindow: { pass: true, ratioValues: [] } }],
+    ['probes', { ...base.probes, preLock: { pass: true, maxDeviationPct: 25, ratioValues: [1.0] } }],
+    ['probes', { ...base.probes, preLock: { pass: false, maxDeviationPct: 5, ratioValues: [1.0] } }],
     ['preWindowDrift', 0.26],
     ['postWindowDrift', 0.26],
     ['preWindowDrift', null],
+    ['inLockPostDriftRatio', 1.26],
+    ['inLockPostDriftRatio', 0.74],
+    ['outerPostDriftRatio', 0.74],
+    ['postDriftRatio', 1.26],
     ['loadAvgMaxPct', 60],
     ['loadAvgMaxPct', null],
     ['loadAvgMaxPct', NaN],
+    ['maxLoadPctObserved', 60],
+    ['maxLoadPctObserved', null],
     ['allLoadsOk', false],
+    ['sampleCounts', { 'cold-deck': 7, 'cold-battle': 8, 'steady-deck': 16, 'steady-battle': 16 }],
+    ['sampleCounts', null],
   ];
   for (const [key, value] of mutations) {
     const res = computeWindowValid({ ...base, [key]: value });
     assert.equal(res.windowValid, false, `${key}=${JSON.stringify(value)} 应判 false`);
-    assert.ok(res.failed.includes(key) || (key === 'preWindowDrift' && res.failed.includes('prePostDriftMax')) || key === 'loadAvgMaxPct', `failed=${res.failed}`);
+    assert.ok(
+      res.failed.includes(key)
+        || (key === 'preWindowDrift' && res.failed.includes('prePostDriftMax'))
+        || key === 'loadAvgMaxPct'
+        || key === 'postDriftRatio'
+        || (key === 'sampleCounts' && res.failed.includes('sampleCountsMeetMinimum'))
+        || (key === 'probes' && (res.failed.includes('probesPreWindow') || res.failed.includes('probesPostWindow') || res.failed.includes('probesPreLock'))),
+      `failed=${res.failed}`,
+    );
   }
+  // preLockProbePass=null：未要求锁前探针时允许（旧语义），Required 语义下必须严格 true；
+  // 且 probes.preLock 缺失 + preLockProbeRequired=true 时 perf-gate 口径同样必须拒绝。
+  assert.equal(computeWindowValid({ ...base, preLockProbePass: null }).windowValid, true);
+  assert.equal(computeWindowValid({ ...base, preLockProbeRequired: true, preLockProbePass: null }).windowValid, false, 'Required 语义下 preLockProbePass=null 不得放行');
+  assert.equal(computeWindowValid({ ...base, preLockProbeRequired: true, preLockProbePass: null, probes: { ...base.probes, preLock: null } }).windowValid, false, 'Required 语义下缺 probes.preLock 不得放行');
+  assert.equal(computeWindowValid({ ...base, preLockProbePass: null, probesPass: false }).windowValid, false, 'probesPass 必须是 true');
 
   // 缺字段 / undefined 不放行
-  for (const key of ['drainTimedOut', 'preChromeCount', 'lockHeldThroughout', 'lockReleased', 'postChromeCount', 'foreignChromeMax', 'foreignProbeInvalid', 'scriptExitCode', 'probesPass', 'loadAvgMaxPct', 'allLoadsOk']) {
+  for (const key of ['drainTimedOut', 'preChromeCount', 'lockHeldThroughout', 'lockReleased', 'postChromeCount', 'foreignChromeMax', 'foreignProbeInvalid', 'foreignAccountingConsistent', 'scriptExitCode', 'probesPass', 'loadAvgMaxPct', 'allLoadsOk', 'functionalPass', 'contextLeakMax', 'contextTrackingValid', 'sampleCounts']) {
     const rec = { ...base };
     delete rec[key];
     assert.equal(computeWindowValid(rec).windowValid, false, `缺 ${key} 应 false`);
   }
+  // 漂移比三字段全缺必须 false；单独缺 inLock/outer 时按 perf-gate 同口径回退 postDriftRatio
+  const noDriftRatios = { ...base };
+  delete noDriftRatios.inLockPostDriftRatio;
+  delete noDriftRatios.outerPostDriftRatio;
+  delete noDriftRatios.postDriftRatio;
+  assert.equal(computeWindowValid(noDriftRatios).windowValid, false, '缺全部漂移比字段必须 false');
+  const fallbackDrift = { ...base };
+  delete fallbackDrift.inLockPostDriftRatio;
+  delete fallbackDrift.outerPostDriftRatio;
+  assert.equal(computeWindowValid(fallbackDrift).windowValid, true, 'inLock/outer 缺失时回退 postDriftRatio（与 perf-gate 一致）');
 
-  // preLockProbePass 可省略（未跑锁前探针时）
+  // preLockProbePass 在未配置基线（preLockProbeRequired 非 true）时可省略
   const noPreLock = { ...base };
   delete noPreLock.preLockProbePass;
   assert.equal(computeWindowValid(noPreLock).windowValid, true);
-  // 阈值可显式覆盖
+  // 配置了冻结基线（preLockProbeRequired=true）：preLockProbePass 必须严格为 true
+  assert.equal(computeWindowValid({ ...base, preLockProbeRequired: true, preLockProbePass: true }).windowValid, true);
+  assert.equal(computeWindowValid({ ...base, preLockProbeRequired: true, preLockProbePass: null }).windowValid, false);
+  assert.equal(computeWindowValid({ ...base, preLockProbeRequired: true, preLockProbePass: undefined }).windowValid, false);
+  // 非对象输入失败关闭（不抛错）
+  for (const bad of [null, undefined, [], 'x', 42]) {
+    assert.equal(computeWindowValid(bad).windowValid, false, `computeWindowValid(${JSON.stringify(bad)}) 必须 false`);
+  }
+  // 阈值可收紧
   assert.equal(computeWindowValid({ ...base, prePostDriftThreshold: 0.05 }).windowValid, false);
+  // 阈值不得放宽：记录里塞入更松的 prePostDriftThreshold/loadMaxPct 必须被钳回默认硬门
+  assert.equal(computeWindowValid({ ...base, prePostDriftThreshold: 0.5, preWindowDrift: 0.45, postWindowDrift: 0.45 }).windowValid, false, '45% 漂移不得靠 record 阈值放宽');
+  assert.equal(computeWindowValid({ ...base, loadMaxPct: 90, loadAvgMaxPct: 80, maxLoadPctObserved: 80 }).windowValid, false, '80% 负载不得靠 record 阈值放宽');
   // 边界：漂移恰为 0.25 通过，load 恰为 59.999 通过（严格 <60）
-  const boundary = computeWindowValid({ ...base, preWindowDrift: 0.25, postWindowDrift: 0.25, loadAvgMaxPct: 59.999 });
+  const boundary = computeWindowValid({ ...base, preWindowDrift: 0.25, postWindowDrift: 0.25, loadAvgMaxPct: 59.999, maxLoadPctObserved: 59.999 });
   assert.equal(boundary.windowValid, true, JSON.stringify(boundary.failed));
+  // 边界：锁内 post/pre 比值 0.75/1.25 含边界通过；post/pre 0.6 即使两边各自在 ±25% 内也必须失败
+  const driftEdgeOk = computeWindowValid({ ...base, inLockPostDriftRatio: 0.75, postDriftRatio: 0.75 });
+  assert.equal(driftEdgeOk.windowValid, true, JSON.stringify(driftEdgeOk.failed));
+  const driftEdgeBad = computeWindowValid({ ...base, preWindowDrift: 0.25, postWindowDrift: 0.25, inLockPostDriftRatio: 0.6, postDriftRatio: 0.6, probesPass: true });
+  assert.equal(driftEdgeBad.windowValid, false);
+  assert.ok(driftEdgeBad.failed.includes('inLockPostDriftRatio'));
+  assert.ok(driftEdgeBad.failed.includes('outerPostDriftRatio'));
 });
 
 // ---------------------------------------------------------------------------
@@ -663,6 +749,33 @@ test('runCleanWindow 干净窗全绿：排空→wx 建锁→假 child→探针/�
     assert.equal(countActiveSlots(team.slotsDir), 0);
     // outerMeta 可被独立 computeWindowValid 复算
     assert.equal(computeWindowValid(meta).windowValid, true);
+    // outerMeta 可直接交给 src/perf-gate 现场复核（24 项同口径，含 probes/functionalPass/contexts/sampleCounts/drift）
+    const recheck = evaluateCleanWindow({ outerMeta: meta });
+    assert.equal(recheck.windowValid, true, JSON.stringify(recheck.failedChecks));
+    assert.deepEqual(recheck.failedChecks, []);
+    assert.equal(recheck.exclusiveWindow, true);
+    assert.equal(meta.perfGateRecheck.windowValid, true);
+    assert.deepEqual(meta.perfGateRecheck.failedChecks, []);
+    assert.equal(meta.perfGateRecheckDivergence, false);
+    assert.equal(meta.exclusiveWindow, true);
+    assert.equal(meta.functionalPass, true);
+    assert.equal(meta.contextTrackingValid, true);
+    assert.equal(meta.contextLeakMax, 0);
+    assert.equal(meta.foreignAccountingConsistent, true);
+    assert.equal(meta.maxLoadPctObserved, 25);
+    assert.deepEqual(meta.sampleCounts, { 'cold-deck': 8, 'cold-battle': 8, 'steady-deck': 16, 'steady-battle': 16 });
+    // probes 结构：preLock maxDeviationPct 是百分数，pre/post 带 ratioValues（决策统计量/基线）
+    assert.equal(meta.probes.preLock.pass, true);
+    assert.equal(meta.probes.preLock.maxDeviationPct, 0);
+    assert.deepEqual(meta.probes.preLock.ratioValues, [1]);
+    assert.equal(meta.probes.preWindow.pass, true);
+    assert.deepEqual(meta.probes.preWindow.ratioValues, [0.98]);
+    assert.equal(meta.probes.postWindow.pass, true);
+    assert.deepEqual(meta.probes.postWindow.ratioValues, [0.92]);
+    assert.equal(meta.probes.preLockProbeRequired, true);
+    assert.ok(Math.abs(meta.inLockPostDriftRatio - 92 / 98) < 1e-12);
+    assert.equal(meta.outerPostDriftRatio, null);
+    assert.equal(meta.postDriftRatio, meta.inLockPostDriftRatio);
     // 负载来自 runHostLoad 也可通过
     const team2 = makeTempTeam();
     try {
@@ -1265,4 +1378,226 @@ test('对抗：computeWindowValid 对 foreignLockDetected 严格布尔（缺失/
     assert.ok(res.failed.includes('foreignLockDetected'), `failed 应包含 foreignLockDetected，value=${JSON.stringify(value)} failed=${res.failed}`);
   }
   assert.equal(computeWindowValid({ ...base, foreignLockDetected: true }).windowValid, false);
+});
+
+
+// ---------------------------------------------------------------------------
+// M210：硬门阈值只准收紧 / outerMeta → src/perf-gate 现场复核 / 负例有牙
+// ---------------------------------------------------------------------------
+
+test('M210 阈值只准收紧：options 传入更松的漂移/负载/锁前阈值不得放宽硬门；更严阈值仍生效', async () => {
+  const team = makeTempTeam();
+  try {
+    const probeChrome = async () => ({ totalChrome: 0, ownChrome: 0 });
+
+    // 更松的 windowProbeMaxDeviation=50%：postWindow 70（-30%）仍必须判 false
+    const relaxDrift = await baseOkChild(team, makeClock(), probeChrome, {}, {
+      runProbes: async (phase) => ({ preLock: 100, preWindow: 100, postWindow: 70 }[phase]),
+      windowProbeMaxDeviation: 0.5,
+    });
+    assert.equal(relaxDrift.windowValid, false);
+    assert.equal(relaxDrift.outerMeta.windowProbeMaxDeviation, 0.25, '窗口探针阈值必须被钳回默认 25%');
+    assert.equal(relaxDrift.outerMeta.probesPass, false);
+    assert.equal(relaxDrift.outerMeta.probes.postWindow.pass, false);
+    assert.ok(relaxDrift.outerMeta.windowValidFailed.includes('postWindowDrift'));
+    assert.ok(relaxDrift.outerMeta.windowValidFailed.includes('probesPass'));
+    assert.equal(evaluateCleanWindow({ outerMeta: relaxDrift.outerMeta }).windowValid, false);
+
+    // 更松的 loadMaxPct=90：负载 70% 仍必须判 false（严格 <60）
+    const relaxLoad = await baseOkChild(team, makeClock(), probeChrome, { hostLoadSamples: [70] }, { loadMaxPct: 90 });
+    assert.equal(relaxLoad.windowValid, false);
+    assert.equal(relaxLoad.outerMeta.loadMaxPct, 60, '负载阈值必须被钳回默认 60%');
+    assert.equal(relaxLoad.outerMeta.loadAvgMaxPct, 70);
+    assert.equal(relaxLoad.outerMeta.maxLoadPctObserved, 70);
+    assert.equal(relaxLoad.outerMeta.allLoadsOk, false);
+    assert.ok(relaxLoad.outerMeta.windowValidFailed.includes('loadAvgMaxPct'));
+    assert.ok(relaxLoad.outerMeta.windowValidFailed.includes('maxLoadPctObserved'));
+    assert.equal(evaluateCleanWindow({ outerMeta: relaxLoad.outerMeta }).windowValid, false);
+
+    // 更松的 preLockProbeMaxDeviation=90%：preLock 50（-50%）仍必须中止且不建锁
+    const relaxPreLock = await runCleanWindow(baseRunOptions(team, makeClock(), probeChrome, {
+      runProbes: async (phase) => ({ preLock: 50, preWindow: 100, postWindow: 100 }[phase]),
+      preLockProbeMaxDeviation: 0.9,
+      runChild: async () => { throw new Error('child must not run when preLock probe fails'); },
+    }));
+    assert.equal(relaxPreLock.ok, false);
+    assert.equal(relaxPreLock.aborted, 'pre-lock-probe-failed');
+    assert.equal(relaxPreLock.outerMeta.preLockProbeMaxDeviation, 0.2, '锁前探针阈值必须被钳回默认 20%');
+    assert.equal(relaxPreLock.outerMeta.preLockProbePass, false);
+    assert.equal(relaxPreLock.outerMeta.probes.preLock.pass, false);
+    assert.equal(relaxPreLock.outerMeta.lockCreatedByWrapper, false);
+    assert.equal(fs.existsSync(team.lockPath), false);
+
+    // 锁前探针 true 边界：19% 通过、21% 失败（默认 20% 硬门不得放宽）
+    const preLockOk = await baseOkChild(team, makeClock(), probeChrome, {}, {
+      runProbes: async (phase) => ({ preLock: 81, preWindow: 100, postWindow: 100 }[phase]),
+    });
+    assert.equal(preLockOk.windowValid, true, JSON.stringify(preLockOk.outerMeta.windowValidFailed));
+    assert.equal(preLockOk.outerMeta.probes.preLock.pass, true);
+    const preLockBad = await runCleanWindow(baseRunOptions(team, makeClock(), probeChrome, {
+      runProbes: async (phase) => ({ preLock: 79, preWindow: 100, postWindow: 100 }[phase]),
+      runChild: async () => { throw new Error('child must not run when preLock probe fails'); },
+    }));
+    assert.equal(preLockBad.aborted, 'pre-lock-probe-failed');
+    assert.equal(preLockBad.outerMeta.preLockProbePass, false);
+    assert.equal(fs.existsSync(team.lockPath), false);
+
+    // 更严的窗口漂移阈值（10%）：postWindow 85（15%）必须失败
+    const tighten = await baseOkChild(team, makeClock(), probeChrome, {}, {
+      runProbes: async (phase) => ({ preLock: 100, preWindow: 100, postWindow: 85 }[phase]),
+      windowProbeMaxDeviation: 0.1,
+    });
+    assert.equal(tighten.windowValid, false);
+    assert.equal(tighten.outerMeta.windowProbeMaxDeviation, 0.1);
+    assert.equal(tighten.outerMeta.probes.postWindow.pass, false);
+    assert.ok(tighten.outerMeta.windowValidFailed.includes('probesPass'));
+    assert.ok(tighten.outerMeta.windowValidFailed.includes('probesPostWindow'));
+    assert.equal(evaluateCleanWindow({ outerMeta: tighten.outerMeta }).windowValid, false);
+  } finally {
+    team.cleanup();
+  }
+});
+
+test('M210 预置基线但 runProbes 缺 preLock：必须中止不建锁（不得跳过锁前探针直接建锁）', async () => {
+  const team = makeTempTeam();
+  try {
+    const res = await runCleanWindow(baseRunOptions(team, makeClock(), async () => ({ totalChrome: 0, ownChrome: 0 }), {
+      runProbes: async (phase) => ({ preWindow: 98, postWindow: 92 }[phase]),
+      runChild: async () => { throw new Error('child must not run without preLock probe'); },
+    }));
+    assert.equal(res.ok, false);
+    assert.equal(res.aborted, 'pre-lock-probe-failed');
+    assert.equal(res.outerMeta.preLockProbeRequired, true);
+    assert.equal(res.outerMeta.preLockProbePass, null);
+    assert.equal(res.outerMeta.probes.preLock, null);
+    assert.equal(res.outerMeta.probesPass, false);
+    assert.equal(res.outerMeta.lockCreatedByWrapper, false);
+    assert.equal(fs.existsSync(team.lockPath), false);
+    assert.equal(computeWindowValid(res.outerMeta).windowValid, false);
+    assert.equal(evaluateCleanWindow({ outerMeta: res.outerMeta }).windowValid, false);
+  } finally {
+    team.cleanup();
+  }
+});
+
+test('M210 outerMeta 交给 src/perf-gate 现场复核：单项故障两侧同时拒绝（退出码/页面错误/上下文/功能/样本/负载/漂移）', async () => {
+  const probeChrome = async () => ({ totalChrome: 0, ownChrome: 0 });
+  const scenarios = [
+    { name: 'exitCode=1', child: { exitCode: 1 }, perf: 'scriptExitCodeZero' },
+    { name: 'pageErrorsTotal=1', child: { pageErrorsTotal: 1 }, perf: 'pageErrorsTotalZero' },
+    { name: 'openContextsAfterClose=1', child: { openContextsAfterClose: 1 }, perf: 'contextsClosedCleanly' },
+    { name: 'contextsOpenAtEnd=1', child: { contextsOpenAtEnd: 1 }, perf: 'contextsClosedCleanly' },
+    { name: 'contextTrackingValid=false', child: { contextTrackingValid: false }, perf: 'contextsClosedCleanly' },
+    { name: 'functionalPass=false', child: { functionalPass: false }, perf: 'functionalPass' },
+    { name: 'functionalPass missing', child: { functionalPass: undefined }, perf: 'functionalPass' },
+    { name: 'sampleCounts cold-deck=7', child: { sampleCounts: { 'cold-deck': 7, 'cold-battle': 8, 'steady-deck': 16, 'steady-battle': 16 } }, perf: 'sampleCountsMeetMinimum' },
+    { name: 'sampleCounts missing', child: { sampleCounts: undefined }, perf: 'sampleCountsMeetMinimum' },
+    { name: 'load 60 boundary', child: { hostLoadSamples: [60] }, perf: 'allLoadsOk' },
+    { name: 'load 65', child: { hostLoadSamples: [65] }, perf: 'allLoadsOk' },
+    { name: 'postWindow drift 30%', probes: { preLock: 100, preWindow: 100, postWindow: 70 }, perf: 'postWindowProbeWithin25Pct' },
+  ];
+  for (const scenario of scenarios) {
+    const team = makeTempTeam();
+    try {
+      const childExtra = {};
+      for (const [k, v] of Object.entries(scenario.child || {})) {
+        if (v !== undefined) childExtra[k] = v;
+      }
+      const opts = {
+        runChild: async () => {
+          const base = defaultChildResult(childExtra);
+          if (scenario.child && Object.prototype.hasOwnProperty.call(scenario.child, 'functionalPass') && scenario.child.functionalPass === undefined) {
+            delete base.functionalPass;
+          }
+          if (scenario.child && Object.prototype.hasOwnProperty.call(scenario.child, 'sampleCounts') && scenario.child.sampleCounts === undefined) {
+            delete base.sampleCounts;
+          }
+          return base;
+        },
+      };
+      if (scenario.probes) opts.runProbes = async (phase) => scenario.probes[phase];
+      const res = await runCleanWindow(baseRunOptions(team, makeClock(), probeChrome, opts));
+      assert.equal(res.windowValid, false, `${scenario.name}: runCleanWindow 必须判 false`);
+      const meta = res.outerMeta;
+      assert.equal(computeWindowValid(meta).windowValid, false, `${scenario.name}: computeWindowValid 必须判 false`);
+      const pg = evaluateCleanWindow({ outerMeta: meta });
+      assert.equal(pg.windowValid, false, `${scenario.name}: perf-gate evaluateCleanWindow 必须判 false`);
+      assert.ok(pg.failedChecks.includes(scenario.perf), `${scenario.name}: perf-gate failedChecks=${JSON.stringify(pg.failedChecks)} 应含 ${scenario.perf}`);
+      assert.equal(meta.perfGateRecheck.windowValid, false, `${scenario.name}: outerMeta.perfGateRecheck 必须为 false`);
+      assert.equal(meta.perfGateRecheckDivergence, false, `${scenario.name}: computeWindowValid 与 perf-gate 结论应一致`);
+      assert.equal(meta.exclusiveWindow, true, `${scenario.name}: 锁仍完整持有并释放`);
+    } finally {
+      team.cleanup();
+    }
+  }
+});
+
+test('M210 post/pre 漂移比 0.6（两边各自在 ±25% 内）必须被锁内/锁外 drift ratio 拒绝；边界 0.75/1.25 通过', async () => {
+  const team = makeTempTeam();
+  try {
+    const probeChrome = async () => ({ totalChrome: 0, ownChrome: 0 });
+    // pre=125 (+25%)、post=75 (-25%)：两边各自 pass，但 post/pre=0.6 超出 [0.75,1.25]
+    const hiddenDrift = await baseOkChild(team, makeClock(), probeChrome, {}, {
+      runProbes: async (phase) => ({ preLock: 100, preWindow: 125, postWindow: 75 }[phase]),
+    });
+    assert.equal(hiddenDrift.outerMeta.probes.preWindow.pass, true);
+    assert.equal(hiddenDrift.outerMeta.probes.postWindow.pass, true);
+    assert.ok(Math.abs(hiddenDrift.outerMeta.inLockPostDriftRatio - 0.6) < 1e-12);
+    assert.equal(hiddenDrift.outerMeta.postDriftRatio, hiddenDrift.outerMeta.inLockPostDriftRatio);
+    assert.equal(hiddenDrift.windowValid, false);
+    assert.ok(hiddenDrift.outerMeta.windowValidFailed.includes('inLockPostDriftRatio'));
+    assert.ok(hiddenDrift.outerMeta.windowValidFailed.includes('outerPostDriftRatio'));
+    const pg = evaluateCleanWindow({ outerMeta: hiddenDrift.outerMeta });
+    assert.equal(pg.windowValid, false);
+    assert.ok(pg.failedChecks.includes('postDriftWithinThreshold'), JSON.stringify(pg.failedChecks));
+    assert.equal(hiddenDrift.outerMeta.perfGateRecheck.windowValid, false);
+    assert.equal(hiddenDrift.outerMeta.perfGateRecheckDivergence, false);
+
+    // 边界：pre=125、post=125（比值 1.0，两侧恰在 1.25 含边界）仍通过
+    const boundaryOk = await baseOkChild(team, makeClock(), probeChrome, {}, {
+      runProbes: async (phase) => ({ preLock: 100, preWindow: 125, postWindow: 125 }[phase]),
+    });
+    assert.equal(boundaryOk.windowValid, true, JSON.stringify(boundaryOk.outerMeta.windowValidFailed));
+    assert.equal(evaluateCleanWindow({ outerMeta: boundaryOk.outerMeta }).windowValid, true);
+    assert.equal(boundaryOk.outerMeta.perfGateRecheckDivergence, false);
+  } finally {
+    team.cleanup();
+  }
+});
+
+test('M210 阈值字段伪造：直接篡改 outerMeta 的 maxLoadPctObserved / probes 比值 / foreignAccountingConsistent 会被双侧拒绝', async () => {
+  const team = makeTempTeam();
+  try {
+    const probeChrome = async () => ({ totalChrome: 0, ownChrome: 0 });
+    const res = await baseOkChild(team, makeClock(), probeChrome);
+    assert.equal(res.windowValid, true);
+    const meta = res.outerMeta;
+
+    const forgedLoad = { ...meta, maxLoadPctObserved: 60 };
+    assert.equal(computeWindowValid(forgedLoad).windowValid, false);
+    assert.equal(evaluateCleanWindow({ outerMeta: forgedLoad }).windowValid, false);
+
+    const forgedProbe = {
+      ...meta,
+      probes: { ...meta.probes, postWindow: { ...meta.probes.postWindow, ratioValues: [1.4], pass: true } },
+    };
+    assert.equal(evaluateCleanWindow({ outerMeta: forgedProbe }).windowValid, false, '伪造 ratioValues 超 25% 不得通过 perf-gate');
+    assert.equal(evaluateCleanWindow({ outerMeta: forgedProbe }).failedChecks.includes('postWindowProbeWithin25Pct'), true);
+
+    const forgedAccounting = { ...meta, foreignAccountingConsistent: false };
+    assert.equal(computeWindowValid(forgedAccounting).windowValid, false);
+    assert.equal(evaluateCleanWindow({ outerMeta: forgedAccounting }).windowValid, false);
+
+    const forgedSample = { ...meta, sampleCounts: { ...meta.sampleCounts, 'steady-deck': 15 } };
+    assert.equal(computeWindowValid(forgedSample).windowValid, false);
+    assert.equal(evaluateCleanWindow({ outerMeta: forgedSample }).windowValid, false);
+
+    // 去掉 probes 容器：两侧都必须拒绝（不得因缺失探针证据放行）
+    const noProbes = { ...meta, probes: undefined };
+    delete noProbes.probes;
+    assert.equal(computeWindowValid(noProbes).windowValid, false);
+    assert.equal(evaluateCleanWindow({ outerMeta: noProbes }).windowValid, false);
+  } finally {
+    team.cleanup();
+  }
 });

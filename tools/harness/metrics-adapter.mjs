@@ -484,7 +484,7 @@ export function buildReportMetrics(input, options = {}) {
   if (isPlainObject(container.extensions)) Object.assign(reportExtensions, container.extensions);
   if (isPlainObject(container.extra)) Object.assign(reportExtensions, container.extra);
 
-  return {
+  const report = {
     irMetricsSchemaVersion: IR_METRICS_SCHEMA_VERSION,
     adapterVersion: METRICS_ADAPTER_VERSION,
     source: options.source ?? container.source ?? 'audit-harness',
@@ -500,6 +500,15 @@ export function buildReportMetrics(input, options = {}) {
     env: container.env ?? null,
     extensions: reportExtensions,
   };
+  // outerMeta/exclusiveWindow 仅在输入显式提供时透传：绝不在缺省时写入 null，
+  // 否则 perf-gate 会把「属性存在但为 null」当成已提供的外层证据而失败关闭。
+  if (Object.prototype.hasOwnProperty.call(container, 'outerMeta') && container.outerMeta !== undefined) {
+    report.outerMeta = container.outerMeta;
+  }
+  if (Object.prototype.hasOwnProperty.call(container, 'exclusiveWindow') && container.exclusiveWindow !== undefined) {
+    report.exclusiveWindow = container.exclusiveWindow;
+  }
+  return report;
 }
 
 /** buildReportMetrics 的等价别名（便于调用方按“适配器”命名使用）。 */

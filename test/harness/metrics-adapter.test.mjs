@@ -430,3 +430,28 @@ test('buildReportMetrics 支持数组输入、顶层 tierCounts 回填、extensi
   assert.equal(empty.metrics.frameMs.mean, null);
   assert.equal(empty.tierCounts.slotPatch.mean, null);
 });
+
+
+test('M210 buildReportMetrics：outerMeta / exclusiveWindow 仅在显式提供时透传，缺省绝不写入 null 键', () => {
+  const outerMeta = { windowValid: true, probes: { preWindow: { pass: true, ratioValues: [1] } } };
+  const withMeta = buildReportMetrics({
+    frames: [{ frameMs: 10 }],
+    windowValid: true,
+    outerMeta,
+    exclusiveWindow: true,
+  });
+  assert.equal(withMeta.outerMeta, outerMeta);
+  assert.equal(withMeta.exclusiveWindow, true);
+  assert.equal(Object.prototype.hasOwnProperty.call(withMeta, 'outerMeta'), true);
+
+  const withoutMeta = buildReportMetrics({ frames: [{ frameMs: 10 }], windowValid: true });
+  assert.equal(Object.prototype.hasOwnProperty.call(withoutMeta, 'outerMeta'), false, '缺省不得含 outerMeta 键（null 会被 perf-gate 判为已提供但失败关闭）');
+  assert.equal(Object.prototype.hasOwnProperty.call(withoutMeta, 'exclusiveWindow'), false);
+
+  const arrayInput = buildReportMetrics([{ frameMs: 10 }]);
+  assert.equal(Object.prototype.hasOwnProperty.call(arrayInput, 'outerMeta'), false);
+
+  // 显式传 outerMeta: null 时原样透传（由 perf-gate 失败关闭，不在 adapter 洗白）
+  const explicitNull = buildReportMetrics({ frames: [{ frameMs: 10 }], outerMeta: null });
+  assert.equal(explicitNull.outerMeta, null);
+});

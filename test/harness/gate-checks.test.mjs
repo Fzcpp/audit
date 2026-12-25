@@ -408,7 +408,7 @@ test('evaluateBudget P2 残余：stats 对象缺 count/validCount 元数据时�
 
   // ③ 标准 metrics-adapter 产出的完整 stats（全有效样本）仍正常 PASS
   const frames = Array.from({ length: 10 }, () => ({ frameMs: 10, kernelStepCalls: 0, canvasMeasureTextCalls: 0 }));
-  const report = buildReportMetrics({ frames });
+  const report = buildReportMetrics({ frames, windowValid: true });
   const kp = report.metrics.kernelStepCalls;
   assert.equal(kp.count, 10);
   assert.equal(kp.validCount, 10);
@@ -464,6 +464,48 @@ test('evaluateGate：空预算/未知指标/windowValid=false 全部失败，全
   const requireWindow = evaluateGate(budgets, { ...metrics, windowValid: null }, { requireWindowValid: true });
   assert.equal(requireWindow.pass, false);
   assert.ok(requireWindow.failures.some((f) => f.code === 'WINDOW_INVALID'));
+});
+
+test('M210 evaluateGate 窗口门默认失败关闭：windowValid 缺失/null/异形值/ false 一律拒绝，空样本报告拒绝', () => {
+  const metrics = makeMetrics();
+  const budgets = [
+    { id: 'frame-p95', metric: 'frameMs', stat: 'p95', op: '<=', limit: 25, confirmed: true, minSamples: 10 },
+  ];
+  // 显式 false 永远拒绝，即使 requireWindowValid:false
+  for (const opts of [{}, { requireWindowValid: true }, { requireWindowValid: false }]) {
+    const r = evaluateGate(budgets, { ...metrics, windowValid: false }, opts);
+    assert.equal(r.pass, false, `windowValid=false opts=${JSON.stringify(opts)} 必须拒绝`);
+    assert.ok(r.failures.some((f) => f.code === 'WINDOW_INVALID'));
+  }
+  // 缺失 / null / 异形值：默认（requireWindowValid 未传）必须拒绝
+  const badWindows = [undefined, null, 0, 1, 'true', 'false', {}, []];
+  for (const value of badWindows) {
+    const m = { ...metrics };
+    if (value === undefined) delete m.windowValid;
+    else m.windowValid = value;
+    const r = evaluateGate(budgets, m);
+    assert.equal(r.pass, false, `windowValid=${JSON.stringify(value)} 默认必须拒绝`);
+    assert.ok(r.failures.some((f) => f.code === 'WINDOW_INVALID'), `windowValid=${JSON.stringify(value)} failed=${JSON.stringify(r.failures.map((f) => f.code))}`);
+  }
+  // 显式 opt-out（requireWindowValid:false）只允许非 false 的缺省值；true 正常通过
+  const optOut = evaluateGate(budgets, { ...metrics, windowValid: null }, { requireWindowValid: false });
+  assert.equal(optOut.pass, true, JSON.stringify(optOut.failures));
+  const okTrue = evaluateGate(budgets, metrics);
+  assert.equal(okTrue.pass, true);
+
+  // 空样本报告（0 帧、windowValid 未声明）必须拒绝
+  const emptyReport = buildReportMetrics({ frames: [] });
+  assert.equal(emptyReport.sampleCount, 0);
+  assert.equal(emptyReport.windowValid, null);
+  const emptyGate = evaluateGate(budgets, emptyReport);
+  assert.equal(emptyGate.pass, false);
+  assert.ok(emptyGate.failures.some((f) => f.code === 'WINDOW_INVALID'));
+  assert.ok(emptyGate.failures.some((f) => f.code === 'NO_MATCHING_SAMPLES' || f.code === 'METRIC_MISSING' || f.code === 'INSUFFICIENT_SAMPLES'));
+
+  // 空预算 / 非数组预算同样拒绝
+  assert.equal(evaluateGate([], metrics).pass, false);
+  assert.equal(evaluateGate(null, metrics).pass, false);
+  assert.equal(evaluateGate([{ metric: 'frameMs', stat: 'p95', op: '<=', limit: 25, confirmed: true }], { ...metrics, windowValid: undefined }).pass, false);
 });
 
 // ---------------------------------------------------------------------------

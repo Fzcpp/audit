@@ -483,3 +483,46 @@ test('instanceRangeResubmits 按帧重置：跨帧相同范围不重复计', () 
   assert.deepEqual(plain(snap).frames.map((f) => f.instanceDrawCalls), [2, 2]);
   assert.deepEqual(plain(snap).frames.map((f) => f.instancesDrawnTotal), [8, 8]);
 });
+
+
+test('M210 drawElementsInstancedBaseInstance / drawArraysInstancedBaseInstance：instanceCount 与 baseInstance 参数位不得互换', () => {
+  function BaseInstanceGL() {}
+  BaseInstanceGL.prototype.drawArrays = function () { return 1; };
+  BaseInstanceGL.prototype.drawArraysInstancedBaseInstance = function () { return 2; };
+  BaseInstanceGL.prototype.drawElementsInstancedBaseInstance = function () { return 3; };
+  const gl = new BaseInstanceGL();
+  const sandbox = createSandbox({ WebGL2RenderingContext: BaseInstanceGL });
+  vm.runInContext(buildGlCounterInitScript({ capacity: 4, autoFlush: false, patchGetContext: false }), sandbox);
+  const mgr = sandbox.__irProbe.gl;
+  mgr.wrapContext(gl);
+  vm.runInContext('__irProbe.gl.mark("ui")', sandbox);
+
+  // WebGL2 扩展签名：drawElementsInstancedBaseInstance(mode, count, type, offset, instanceCount, baseInstance)
+  assert.equal(gl.drawElementsInstancedBaseInstance(4, 6, 5123, 0, 30, 500), 3);
+  let snap = mgr.snapshot();
+  assert.equal(snap.pending.instanceDrawCalls, 1);
+  assert.equal(snap.pending.instancesDrawnTotal, 30, 'instanceCount 必须取第 5 个参数（index 4），不得误取 baseInstance');
+  assert.equal(snap.pending.instanceRangeResubmits, 0);
+
+  // 同 baseInstance=500 / count=30 → [500,530) 重叠重提
+  gl.drawElementsInstancedBaseInstance(4, 6, 5123, 0, 30, 500);
+  snap = mgr.snapshot();
+  assert.equal(snap.pending.instanceDrawCalls, 2);
+  assert.equal(snap.pending.instancesDrawnTotal, 60);
+  assert.equal(snap.pending.instanceRangeResubmits, 1);
+
+  // 不同 baseInstance=0 / count=5 → [0,5) 与 [500,530) 不重叠，不得计 resubmit
+  gl.drawElementsInstancedBaseInstance(4, 6, 5123, 0, 5, 0);
+  snap = mgr.snapshot();
+  assert.equal(snap.pending.instanceDrawCalls, 3);
+  assert.equal(snap.pending.instancesDrawnTotal, 65);
+  assert.equal(snap.pending.instanceRangeResubmits, 1, '不重叠实例区间不得计 resubmit');
+
+  // drawArraysInstancedBaseInstance(mode, first, count, instanceCount, baseInstance)
+  gl.drawArraysInstancedBaseInstance(4, 0, 3, 7, 900);
+  snap = mgr.snapshot();
+  assert.equal(snap.pending.instanceDrawCalls, 4);
+  assert.equal(snap.pending.instancesDrawnTotal, 72);
+  assert.equal(snap.pending.instanceRangeResubmits, 1, '[900,907) 与既有区间不重叠');
+  assert.equal(snap.pending.glDrawCallsUi, 4);
+});
