@@ -1,4 +1,5 @@
 import {
+  Lk2EncodeError,
   STYLE_FIELD_KEYS,
   STYLE_SCHEMA_REV,
   STYLE_TYPED_MARKER,
@@ -13,7 +14,6 @@ import {
   normalizeViewport,
   styleContentKey,
   styleContentKeyNormalized,
-  styleFontMetricsCacheKey,
   textBundleContentKey,
 } from '../src/lk2/frame.mjs';
 
@@ -103,6 +103,32 @@ const EMPTY_TEXT_BUNDLE_BYTES = encodeNormalizedTextBundle(EMPTY_TEXT_BUNDLE);
 const MAX_TAG_BYTES_CACHE = 512;
 const MAX_FONT_METRICS_ID_CACHE = 1024;
 const MAX_STYLE_RAW_MEMO = 1024;
+const IS_LITTLE_ENDIAN = new Uint8Array(new Uint32Array([1]).buffer)[0] === 1;
+// Same 19 keys, same order, as frame.mjs FONT_SIGNATURE_STYLE_KEYS used by
+// styleFontMetricsCacheKey(). Kept local so the session can build an equivalent
+// injective cache key without the temporary present[] array + JSON.stringify on
+// every style record encode (cache partition is unchanged).
+const FONT_SIGNATURE_STYLE_KEYS = Object.freeze([
+  'fontFamily',
+  'fontSize',
+  'fontWeight',
+  'fontStyle',
+  'fontStretch',
+  'letterSpacing',
+  'wordSpacing',
+  'textTransform',
+  'fontVariantNumeric',
+  'fontFeatureSettings',
+  'fontKerning',
+  'direction',
+  'writingMode',
+  'textOrientation',
+  'unicodeBidi',
+  'lang',
+  'opticalSizing',
+  'variationSettings',
+  'synthesis',
+]);
 
 export const AUDIT_ABI = Object.freeze({
   status: Object.freeze({ ok: AUDIT_STATUS_OK, resync: AUDIT_STATUS_RESYNC, protocolError: AUDIT_STATUS_PROTOCOL_ERROR }),
@@ -234,6 +260,183 @@ function pickField(obj, keys, fallback) {
   return fallback;
 }
 
+// Same cache partition as frame.mjs styleFontMetricsCacheKey() (own enumerable
+// string values of the 19 font-signature keys, read once each) with an injective
+// length-prefixed encoding instead of present[] + JSON.stringify. Keys are walked
+// once in lexicographic order (normalizeStyle's insertion order is already
+// sorted, so the sortedness check avoids the sort; other objects sort keys), so
+// equal field subsets always produce the same key. Accessors are read once.
+const FONT_SIGNATURE_KEY_INDEX_FAST = new Map(FONT_SIGNATURE_STYLE_KEYS.map((key, index) => [key, index + 1]));
+function styleFontMetricsCacheKeyFast(style) {
+  if (style === null || typeof style !== 'object') return '';
+  const keys = Object.keys(style);
+  const keyCount = keys.length;
+  let sorted = true;
+  for (let i = 1; i < keyCount; i += 1) {
+    if (!(keys[i - 1] < keys[i])) { sorted = false; break; }
+  }
+  if (!sorted) keys.sort();
+  let out = '';
+  for (let i = 0; i < keyCount; i += 1) {
+    const key = keys[i];
+    const index = FONT_SIGNATURE_KEY_INDEX_FAST.get(key);
+    if (index === undefined) continue;
+    const value = style[key];
+    if (typeof value !== 'string') continue;
+    out += index + ':' + value.length + ':' + value + ';';
+  }
+  return out;
+}
+
+// frame.mjs isPlainObject() semantics (used by normalizeStyle for the error contract).
+function isPlainStyleObject(value) {
+  if (value === null || typeof value !== 'object') return false;
+  if (Array.isArray(value) || ArrayBuffer.isView(value) || value instanceof ArrayBuffer) return false;
+  return Object.prototype.toString.call(value) === '[object Object]';
+}
+
+// Same escaping as frame.mjs escapeContentToken().
+function escapeStyleContentToken(value) {
+  if (value.indexOf('|') === -1 && value.indexOf('%') === -1) return value;
+  return value.replace(/%/g, '%25').replace(/\|/g, '%7C');
+}
+
+// Fused normalizeStyle() + styleContentKeyNormalized() for the _registerStyle cold path.
+// Output style object and content key / error messages are identical to the frame.mjs
+// pair: Object.keys enumeration, one value read per key in Object.keys order (filtering
+// undefined), lexicographic key sort, then one value read per key in sorted order -- so
+// accessor read counts/order match normalizeStyle(). Anything non-plain (or with a
+// __proto__/empty key) delegates to the frame functions for the exact error behaviour.
+function normalizeStyleWithContentKey(input, inputIsPlain) {
+  if (!inputIsPlain) {
+    const style = normalizeStyle(input);
+    return { style, key: styleContentKeyNormalized(style), exotic: true, hasNegZero: false };
+  }
+  const keys = Object.keys(input);
+  let keyCount = 0;
+  for (let i = 0; i < keys.length; i += 1) {
+    const key = keys[i];
+    if (input[key] !== undefined) {
+      keys[keyCount] = key;
+      keyCount += 1;
+    }
+  }
+  keys.length = keyCount;
+  if (keyCount === 0) return { style: {}, key: '', exotic: false, hasNegZero: false };
+  for (let i = 0; i < keyCount; i += 1) {
+    const key = keys[i];
+    if (key.length === 0 || key === '__proto__') {
+      const style = normalizeStyle(input);
+      return { style, key: styleContentKeyNormalized(style), exotic: true, hasNegZero: false };
+    }
+  }
+  let sorted = true;
+  for (let i = 1; i < keyCount; i += 1) {
+    if (!(keys[i - 1] < keys[i])) { sorted = false; break; }
+  }
+  if (!sorted) keys.sort();
+  const style = {};
+  const chunkCount = ((keyCount + 24) / 25) | 0;
+  const parts = new Array(chunkCount + keyCount * 2);
+  let p = chunkCount;
+  let c = 0;
+  let bits = 1;
+  let hasNegZero = false;
+  for (let i = 0; i < keyCount; i += 1) {
+    const key = keys[i];
+    const rawValue = input[key];
+    let value;
+    let tag;
+    let token;
+    if (rawValue === null) {
+      value = null;
+      tag = 0;
+      token = '';
+    } else if (typeof rawValue === 'string') {
+      value = rawValue;
+      tag = 1;
+      token = escapeStyleContentToken(rawValue);
+    } else if (typeof rawValue === 'number') {
+      if (!Number.isFinite(rawValue)) {
+        throw new Lk2EncodeError(`style.${key}: non-finite number ${rawValue}`, 'INVALID_STYLE_VALUE');
+      }
+      if (Object.is(rawValue, -0)) {
+        hasNegZero = true;
+        value = 0;
+      } else {
+        value = rawValue;
+      }
+      tag = 2;
+      token = value === 0 ? 0 : value;
+    } else if (typeof rawValue === 'boolean') {
+      value = rawValue;
+      tag = 3;
+      token = rawValue ? '1' : '0';
+    } else {
+      throw new Lk2EncodeError(`style.${key}: unsupported TaggedValue type ${typeof rawValue}`, 'INVALID_STYLE_VALUE');
+    }
+    style[key] = value;
+    bits = bits * 4 + tag;
+    parts[p] = escapeStyleContentToken(key);
+    parts[p + 1] = token;
+    p += 2;
+    if ((i + 1) % 25 === 0 || i + 1 === keyCount) {
+      parts[c] = bits;
+      c += 1;
+      bits = 1;
+    }
+  }
+  return { style, key: parts.join('|'), exotic: false, hasNegZero };
+}
+
+// M320 raw-content memo compatibility (tower-base behavior): base ran
+// rawStyleMemoKey() with the session's loose isPlainObject() BEFORE
+// normalizeStyle(). Loose-plain exotic objects (Map, Date, ArrayBuffer, ...)
+// with primitive own data fields therefore hit an earlier raw-key memo entry
+// (e.g. [] -> the default style) instead of failing normalizeStyle()'s strict
+// plain-object check. rawStyleMemoEntries() reproduces that raw key check;
+// isBaseRawMemoEligible() tells whether a style newly registered through the
+// fused path would have stored such a raw-key entry in base (a getter, symbol
+// key or -0 value makes rawStyleMemoKey() return null, so no entry existed).
+function rawStyleMemoEntries(styleObj) {
+  try {
+    if (!isPlainObject(styleObj)) return null;
+    const keys = Object.keys(styleObj);
+    if (Object.getOwnPropertySymbols(styleObj).length > 0) return null;
+    const entries = [];
+    for (let i = 0; i < keys.length; i += 1) {
+      const key = keys[i];
+      if (key.length === 0) return null;
+      const desc = Object.getOwnPropertyDescriptor(styleObj, key);
+      if (desc !== undefined && (desc.get !== undefined || desc.set !== undefined)) return null;
+      const value = styleObj[key];
+      if (value === undefined) continue;
+      if (value === null || typeof value === 'string' || typeof value === 'boolean') {
+        entries.push([key, value]);
+      } else if (typeof value === 'number') {
+        if (!Number.isFinite(value) || Object.is(value, -0)) return null;
+        entries.push([key, value]);
+      } else {
+        return null;
+      }
+    }
+    entries.sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0));
+    return entries;
+  } catch {
+    return null;
+  }
+}
+
+function isBaseRawMemoEligible(styleObj) {
+  if (Object.getOwnPropertySymbols(styleObj).length > 0) return false;
+  const keys = Object.keys(styleObj);
+  for (let i = 0; i < keys.length; i += 1) {
+    const desc = Object.getOwnPropertyDescriptor(styleObj, keys[i]);
+    if (desc !== undefined && (desc.get !== undefined || desc.set !== undefined)) return false;
+  }
+  return true;
+}
+
 // M305 cold-path: direct field reads for the fixed alias slots used on every
 // node. Semantics identical to pickField (first defined alias wins; prototype
 // chain reads included because pickField uses plain property access too).
@@ -295,14 +498,6 @@ function sumF32(values) {
   let sum = 0;
   for (let i = 0; i < values.length; i += 1) sum += values[i];
   return sum;
-}
-
-function writeU32AtFast(buf, pos, value) {
-  const v = value | 0;
-  buf[pos] = v;
-  buf[pos + 1] = v >> 8;
-  buf[pos + 2] = v >> 16;
-  buf[pos + 3] = v >> 24;
 }
 
 function writeVarintAtFast(buf, pos, value) {
@@ -390,7 +585,9 @@ function utf8ByteLengthFast(str) {
   return len;
 }
 
-function writeTaggedValueAtFast(buf, pos, value, key) {
+// TaggedValue writer with the string UTF-8 length precomputed during the size
+// pass (avoids the repeated byteLength scan); same bytes/errors as frame.mjs.
+function writeTaggedValueKnownLen(buf, pos, value, key, strByteLen) {
   if (value === null) {
     buf[pos] = 0;
     return pos + 1;
@@ -398,8 +595,7 @@ function writeTaggedValueAtFast(buf, pos, value, key) {
   if (typeof value === 'string') {
     buf[pos] = 1;
     pos += 1;
-    const byteLen = utf8ByteLengthFast(value);
-    pos = writeVarintAtFast(buf, pos, byteLen);
+    pos = writeVarintAtFast(buf, pos, strByteLen);
     return writeUtf8AtFast(buf, pos, value);
   }
   if (typeof value === 'number') {
@@ -415,55 +611,6 @@ function writeTaggedValueAtFast(buf, pos, value, key) {
     return pos + 2;
   }
   throw new TypeError(`style.${key}: unsupported TaggedValue type ${typeof value}`);
-}
-
-function taggedValueByteLengthFast(value) {
-  if (value === null) return 1;
-  if (typeof value === 'string') return 1 + writeVarintSizeFast(utf8ByteLengthFast(value)) + utf8ByteLengthFast(value);
-  if (typeof value === 'number') return 9;
-  if (typeof value === 'boolean') return 2;
-  return 1;
-}
-
-// M320 cold path: exact content key of a RAW style object for the
-// _registerStyle mount memo. Returns null (memo miss -> canonical path) for
-// anything that is not a plain object with only string/number/boolean/null
-// values. undefined-valued fields are dropped (normalizeStyle semantics);
-// entries are serialized as [key, value] pairs sorted by key so equal keys
-// imply equal normalized styles (pairing is preserved -- swapping values
-// between two keys never produces the same key). Never throws: exotic inputs
-// (symbol keys, getters that throw, non-finite numbers, -0) simply miss.
-function rawStyleMemoKey(styleObj) {
-  try {
-    if (styleObj === null || styleObj === undefined) return '';
-    if (!isPlainObject(styleObj)) return null;
-    const keys = Object.keys(styleObj);
-    if (Object.getOwnPropertySymbols(styleObj).length > 0) return null;
-    const entries = [];
-    for (let i = 0; i < keys.length; i += 1) {
-      const key = keys[i];
-      if (key.length === 0) return null;
-      // Accessor properties cannot be keyed safely: normalizeStyle reads each
-      // value twice (.filter + loop), so a non-idempotent getter can produce
-      // a different normalized style than the single read used for the key.
-      const desc = Object.getOwnPropertyDescriptor(styleObj, key);
-      if (desc !== undefined && (desc.get !== undefined || desc.set !== undefined)) return null;
-      const value = styleObj[key];
-      if (value === undefined) continue;
-      if (value === null || typeof value === 'string' || typeof value === 'boolean') {
-        entries.push([key, value]);
-      } else if (typeof value === 'number') {
-        if (!Number.isFinite(value) || Object.is(value, -0)) return null;
-        entries.push([key, value]);
-      } else {
-        return null;
-      }
-    }
-    entries.sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0));
-    return JSON.stringify(entries);
-  } catch {
-    return null;
-  }
 }
 
 function mapInlineEntries(bundle, resolveExternalKeyToKernelId) {
@@ -611,8 +758,12 @@ function normalizeFirstLineInput(firstLineRaw, fallbackStyleId, resolveStyleId) 
 
 function extractExternalKey(raw) {
   if (raw !== null && typeof raw === 'object') {
-    const key = pickField(raw, ['key', 'nodeKey', 'node_key', 'externalKey', 'id'], undefined);
-    if (key !== undefined && key !== null) return key;
+    let v = raw.key;
+    if (v === undefined) v = raw.nodeKey;
+    if (v === undefined) v = raw.node_key;
+    if (v === undefined) v = raw.externalKey;
+    if (v === undefined) v = raw.id;
+    if (v !== undefined && v !== null) return v;
     if (raw.nodeId !== undefined && raw.nodeId !== null) return raw.nodeId;
     return raw;
   }
@@ -715,9 +866,9 @@ function ensureSoaCapacity(soa, needed) {
   soa.capacity = nextCap;
 }
 
-function copySharedOutputToSoa(soa, sharedFloats, boxCount, stride) {
+function copySharedOutputToSoa(soa, sharedFloats, boxCount, stride, keyByNodeId) {
   ensureSoaCapacity(soa, boxCount);
-  soa.raw.set(sharedFloats.subarray(0, boxCount * stride));
+  soa.raw.set(sharedFloats);
   const src = soa.raw;
   const nodeIds = soa.nodeIds;
   const xs = soa.x;
@@ -734,10 +885,18 @@ function copySharedOutputToSoa(soa, sharedFloats, boxCount, stride) {
   const boxIds = soa.boxIds;
   const rects = soa.boxRect;
   const contents = soa.boxContent;
+  const nodeKeys = new Array(boxCount);
+  const mapKeys = keyByNodeId !== null && keyByNodeId !== undefined;
   for (let i = 0, p = 0; i < boxCount; i += 1, p += stride) {
     const id = src[p] >>> 0;
     nodeIds[i] = id;
     boxIds[i] = id;
+    if (mapKeys) {
+      const key = keyByNodeId.get(id);
+      nodeKeys[i] = key !== undefined ? key : id;
+    } else {
+      nodeKeys[i] = id;
+    }
     const x = src[p + 1];
     const y = src[p + 2];
     const w = src[p + 3];
@@ -767,7 +926,9 @@ function copySharedOutputToSoa(soa, sharedFloats, boxCount, stride) {
     contents[q + 2] = cw;
     contents[q + 3] = ch;
   }
+  soa.nodeKeys = nodeKeys;
   soa.boxCount = boxCount;
+  return nodeKeys;
 }
 
 export function validateAuditWasmExports(candidate) {
@@ -820,7 +981,10 @@ export class AuditKernelSession {
     this._styleKeysById = new Map();
     this._styleObjectIds = new WeakMap();
     this._styleMemoByRawKey = new Map();
+    this._styleRawMemoEligibleIds = new Set();
     this._styleRecordsById = new Map();
+    this._styleRecordList = null;
+    this._styleStringBytesCache = new Map();
     this._fontMetricsIdCache = new Map();
     this._nextStyleId = 1;
     this._registerStyle({});
@@ -839,6 +1003,9 @@ export class AuditKernelSession {
     };
 
     this._inputScratch = new Uint8Array(8192);
+    this._inputU32 = new Uint32Array(this._inputScratch.buffer, this._inputScratch.byteOffset, this._inputScratch.length >>> 2);
+    this._inputF32 = new Float32Array(this._inputScratch.buffer, this._inputScratch.byteOffset, this._inputScratch.length >>> 2);
+    this._inputDataView = IS_LITTLE_ENDIAN ? null : new DataView(this._inputScratch.buffer, this._inputScratch.byteOffset, this._inputScratch.byteLength);
     this._styleScratch = new Uint8Array(16384);
     this._auxScratch = new Uint8Array(16384);
     this._auxLength = 0;
@@ -885,62 +1052,101 @@ export class AuditKernelSession {
     throw new AuditKernelSessionError('no free u32 session id', { code: 'SESSION_ID_EXHAUSTED' });
   }
 
-  _registerStyle(styleObj) {
-    // M320 cold path: identity fast path. _styleObjectIds holds only the
-    // normalized style objects this session created and never hands out (the
-    // registry object is private; callers always receive a fresh copy below),
-    // so an identity hit cannot observe caller mutation. Re-registering one
-    // skips normalizeStyle + styleContentKeyNormalized, which are pure
-    // functions of the object. Content-key semantics and the error contract
-    // are identical to the canonical path.
-    if (styleObj !== null && typeof styleObj === 'object') {
+  _registerStyleResolved(styleObj) {
+    // Identity fast path: _styleObjectIds holds only normalized style objects this
+    // session created and never hands out (the registry object is private; callers
+    // always receive a fresh copy), so an identity hit cannot observe caller mutation.
+    const isObject = styleObj !== null && typeof styleObj === 'object';
+    if (isObject) {
       const knownId = this._styleObjectIds.get(styleObj);
       if (knownId !== undefined) {
         const liveStyle = this._stylesById.get(knownId);
-        if (liveStyle !== undefined) return { id: knownId, style: { ...liveStyle }, isNew: false };
-        this._styleObjectIds.delete(styleObj); // stale after rollback: fall through
+        if (liveStyle !== undefined) return { id: knownId, style: liveStyle, isNew: false };
+        this._styleObjectIds.delete(styleObj);
       }
     }
-    // M320 cold path (candidate 1): mount-scoped content memo. The bridge
-    // builds a fresh style object per node (241 nodes, 65 distinct styles),
-    // so identity alone never hits on the production cold mount. A raw style
-    // object whose exact content (own enumerable string/number/boolean/null
-    // fields, undefined-valued fields dropped -- normalizeStyle semantics)
-    // was already registered this session reuses the canonical normalized
-    // style + computed content key. The memo key is built from the RAW
-    // fields only (never a normalized object), so a hit can only occur for
-    // byte-identical raw input; anything unusual (non-plain object, symbol
-    // keys, non-finite numbers, -0, getters that throw) misses to the
-    // canonical path and keeps the exact error contract.
-    const memoKey = rawStyleMemoKey(styleObj);
-    if (memoKey !== null) {
-      const hit = this._styleMemoByRawKey.get(memoKey);
-      if (hit !== undefined) {
-        const liveStyle = this._stylesById.get(hit.id);
-        if (liveStyle !== undefined) return { id: hit.id, style: { ...liveStyle }, isNew: false };
-        this._styleMemoByRawKey.delete(memoKey); // stale after rollback: fall through
+    const input = styleObj || {};
+    const inputIsPlain = isPlainStyleObject(input);
+    // Base raw-content memo ran before normalizeStyle() and used the loose
+    // isPlainObject(): non-strict-plain loose objects (Map/Date/ArrayBuffer...)
+    // could hit a previously stored raw entry instead of throwing. Reconstruct
+    // that lookup only for those exotic inputs; strict-plain inputs stay on the
+    // fused canonical path below.
+    if (!inputIsPlain && isObject) {
+      const baseMemoHit = this._lookupBaseRawStyleMemo(styleObj);
+      if (baseMemoHit !== undefined) return baseMemoHit;
+    }
+    // Mount-scoped content memo: the bridge builds a fresh style object per node
+    // (241 nodes, 66 distinct styles), so identity alone never hits on the
+    // production cold mount. normalizeStyleWithContentKey() computes the
+    // canonical normalized style + frame.mjs content key in a single sorted pass
+    // (same object/key/error/accessor-read semantics as normalizeStyle() +
+    // styleContentKeyNormalized()), so the memo key preserves exact key/value
+    // pairing and type tags. A hit reuses the canonical registered style.
+    const normalized = normalizeStyleWithContentKey(input, inputIsPlain);
+    const style = normalized.style;
+    const key = normalized.key;
+    if (!normalized.exotic) {
+      const memoHit = this._styleMemoByRawKey.get(key);
+      if (memoHit !== undefined) {
+        const liveStyle = this._stylesById.get(memoHit.id);
+        if (liveStyle !== undefined) return { id: memoHit.id, style: liveStyle, isNew: false };
+        this._styleMemoByRawKey.delete(key);
       }
     }
-    // Canonical style objects stay private to the registry: every branch
-    // returns a shallow copy so caller mutation cannot corrupt _stylesById.
-    const style = normalizeStyle(styleObj || {});
-    const key = styleContentKeyNormalized(style);
     const existing = this._styleIds.get(key);
     if (existing !== undefined) {
-      return { id: existing, style: { ...style }, isNew: false };
+      if (!normalized.exotic && this._styleMemoByRawKey.size < MAX_STYLE_RAW_MEMO) {
+        const liveStyle = this._stylesById.get(existing);
+        if (liveStyle !== undefined) this._styleMemoByRawKey.set(key, { id: existing, style: liveStyle });
+      }
+      // Canonical style objects stay private to the registry: callers receive a copy
+      // (the fresh normalized style on this path already is one; _registerStyle copies).
+      return { id: existing, style, isNew: false };
     }
     const id = this._nextStyleId++;
     if (id === 0 || id >= MAX_EXACT_F32_ID) {
       throw new AuditKernelSessionError('style_id space exhausted', { code: 'STYLE_ID_EXHAUSTED' });
     }
+    const rawMemoEligible = !normalized.exotic && isObject
+      && !normalized.hasNegZero && isBaseRawMemoEligible(styleObj);
     this._styleIds.set(key, id);
     this._stylesById.set(id, style);
     this._styleKeysById.set(id, key);
     this._styleObjectIds.set(style, id);
-    if (memoKey !== null && this._styleMemoByRawKey.size < MAX_STYLE_RAW_MEMO) {
-      this._styleMemoByRawKey.set(memoKey, { id, style });
+    if (rawMemoEligible && this._styleRawMemoEligibleIds.size < MAX_STYLE_RAW_MEMO) {
+      this._styleRawMemoEligibleIds.add(id);
     }
-    return { id, style: { ...style }, isNew: true };
+    if (!normalized.exotic && this._styleMemoByRawKey.size < MAX_STYLE_RAW_MEMO) {
+      this._styleMemoByRawKey.set(key, { id, style });
+    }
+    return { id, style, isNew: true };
+  }
+
+  _lookupBaseRawStyleMemo(styleObj) {
+    const entries = rawStyleMemoEntries(styleObj);
+    if (entries === null) return undefined;
+    const style = {};
+    for (let i = 0; i < entries.length; i += 1) {
+      const entryKey = entries[i][0];
+      if (entryKey === '__proto__') return undefined;
+      style[entryKey] = entries[i][1];
+    }
+    const key = styleContentKeyNormalized(style);
+    const existing = this._styleIds.get(key);
+    if (existing === undefined || !this._styleRawMemoEligibleIds.has(existing)) return undefined;
+    const liveStyle = this._stylesById.get(existing);
+    if (liveStyle === undefined) return undefined;
+    return { id: existing, style: liveStyle, isNew: false };
+  }
+
+  _registerStyle(styleObj) {
+    const resolved = this._registerStyleResolved(styleObj);
+    return { id: resolved.id, style: { ...resolved.style }, isNew: resolved.isNew };
+  }
+
+  _registerStyleId(styleObj) {
+    return this._registerStyleResolved(styleObj).id;
   }
 
   _internTextBundle(bundle, key) {
@@ -964,7 +1170,7 @@ export class AuditKernelSession {
   }
 
   _styleFontMetricsId(style) {
-    const key = styleFontMetricsCacheKey(style);
+    const key = styleFontMetricsCacheKeyFast(style);
     let id = this._fontMetricsIdCache.get(key);
     if (id === undefined) {
       id = computeFontMetricsId(style);
@@ -975,57 +1181,216 @@ export class AuditKernelSession {
   }
 
   _styleRecordBytes(id) {
-    let bytes = this._styleRecordsById.get(id);
-    if (bytes !== undefined) return bytes;
+    const cached = this._styleRecordsById.get(id);
+    if (cached !== undefined) return cached;
     const style = this._stylesById.get(id);
     if (style === undefined) return encodeStyleRecord(style);
     const fontMetricsId = this._styleFontMetricsId(style);
+    const simple = this._encodeSimpleStyleRecord(style, fontMetricsId);
+    if (simple !== null) {
+      this._cacheStats.styleRecordEncodes += 1;
+      this._styleRecordsById.set(id, simple);
+      return simple;
+    }
     const keys = Object.keys(style);
-    const known = [];
-    const extras = [];
+    const knownIndex = [];
+    const knownKey = [];
+    const knownVal = [];
+    const knownLen = [];
+    const knownStrLen = [];
+    const extraKey = [];
+    const extraVal = [];
+    const extraLen = [];
+    const extraStrLen = [];
+    const extraKeyLen = [];
     let knownBytes = 0;
+    let extraBytes = 0;
     for (let i = 0; i < keys.length; i += 1) {
       const key = keys[i];
       const value = style[key];
+      let valueLen;
+      let strLen = 0;
+      if (value === null) valueLen = 1;
+      else if (typeof value === 'string') {
+        strLen = utf8ByteLengthFast(value);
+        valueLen = 1 + writeVarintSizeFast(strLen) + strLen;
+      } else if (typeof value === 'number') valueLen = 9;
+      else if (typeof value === 'boolean') valueLen = 2;
+      else valueLen = 1;
       const index = STYLE_FIELD_INDEX_FAST.get(key);
       if (index !== undefined) {
-        known.push([index, key, value]);
-        knownBytes += writeVarintSizeFast(index) + taggedValueByteLengthFast(value);
+        knownIndex.push(index);
+        knownKey.push(key);
+        knownVal.push(value);
+        knownLen.push(valueLen);
+        knownStrLen.push(strLen);
+        knownBytes += writeVarintSizeFast(index) + valueLen;
       } else {
-        extras.push([key, value]);
+        const keyLen = utf8ByteLengthFast(key);
+        extraKey.push(key);
+        extraVal.push(value);
+        extraLen.push(valueLen);
+        extraStrLen.push(strLen);
+        extraKeyLen.push(keyLen);
+        extraBytes += writeVarintSizeFast(keyLen) + keyLen + valueLen;
       }
     }
-    known.sort((a, b) => a[0] - b[0]);
-    extras.sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0));
-    let extraBytes = 0;
-    for (let i = 0; i < extras.length; i += 1) {
-      const keyLen = utf8ByteLengthFast(extras[i][0]);
-      extraBytes += writeVarintSizeFast(keyLen) + keyLen + taggedValueByteLengthFast(extras[i][1]);
+    // Stable insertion sorts: known by wire field index, extras by key.
+    for (let i = 1; i < knownIndex.length; i += 1) {
+      const index = knownIndex[i];
+      let j = i - 1;
+      while (j >= 0 && knownIndex[j] > index) j -= 1;
+      if (j !== i - 1) {
+        const k = knownKey[i];
+        const v = knownVal[i];
+        const l = knownLen[i];
+        const sl = knownStrLen[i];
+        for (let m = i; m > j + 1; m -= 1) {
+          knownIndex[m] = knownIndex[m - 1];
+          knownKey[m] = knownKey[m - 1];
+          knownVal[m] = knownVal[m - 1];
+          knownLen[m] = knownLen[m - 1];
+          knownStrLen[m] = knownStrLen[m - 1];
+        }
+        knownIndex[j + 1] = index;
+        knownKey[j + 1] = k;
+        knownVal[j + 1] = v;
+        knownLen[j + 1] = l;
+        knownStrLen[j + 1] = sl;
+      }
     }
+    let extrasSorted = true;
+    for (let i = 1; i < extraKey.length; i += 1) {
+      if (!(extraKey[i - 1] < extraKey[i])) { extrasSorted = false; break; }
+    }
+    if (!extrasSorted) {
+      for (let i = 1; i < extraKey.length; i += 1) {
+        const key = extraKey[i];
+        let j = i - 1;
+        while (j >= 0 && !(extraKey[j] < key)) j -= 1;
+        if (j !== i - 1) {
+          const v = extraVal[i];
+          const l = extraLen[i];
+          const sl = extraStrLen[i];
+          const kl = extraKeyLen[i];
+          for (let m = i; m > j + 1; m -= 1) {
+            extraKey[m] = extraKey[m - 1];
+            extraVal[m] = extraVal[m - 1];
+            extraLen[m] = extraLen[m - 1];
+            extraStrLen[m] = extraStrLen[m - 1];
+            extraKeyLen[m] = extraKeyLen[m - 1];
+          }
+          extraKey[j + 1] = key;
+          extraVal[j + 1] = v;
+          extraLen[j + 1] = l;
+          extraStrLen[j + 1] = sl;
+          extraKeyLen[j + 1] = kl;
+        }
+      }
+    }
+    const knownCount = knownIndex.length;
+    const extraCount = extraKey.length;
     const size = 2 + 4
-      + writeVarintSizeFast(known.length) + knownBytes
-      + writeVarintSizeFast(extras.length) + extraBytes;
-    bytes = new Uint8Array(size);
+      + writeVarintSizeFast(knownCount) + knownBytes
+      + writeVarintSizeFast(extraCount) + extraBytes;
+    const bytes = new Uint8Array(size);
     let pos = 0;
     bytes[pos] = STYLE_TYPED_MARKER;
     bytes[pos + 1] = STYLE_SCHEMA_REV;
     pos += 2;
-    writeU32AtFast(bytes, pos, fontMetricsId >>> 0);
+    const fontMetricsBits = fontMetricsId >>> 0;
+    bytes[pos] = fontMetricsBits & 0xff;
+    bytes[pos + 1] = (fontMetricsBits >>> 8) & 0xff;
+    bytes[pos + 2] = (fontMetricsBits >>> 16) & 0xff;
+    bytes[pos + 3] = (fontMetricsBits >>> 24) & 0xff;
     pos += 4;
-    pos = writeVarintAtFast(bytes, pos, known.length);
-    for (let i = 0; i < known.length; i += 1) {
-      pos = writeVarintAtFast(bytes, pos, known[i][0]);
-      pos = writeTaggedValueAtFast(bytes, pos, known[i][2], known[i][1]);
+    pos = writeVarintAtFast(bytes, pos, knownCount);
+    for (let i = 0; i < knownCount; i += 1) {
+      pos = writeVarintAtFast(bytes, pos, knownIndex[i]);
+      pos = writeTaggedValueKnownLen(bytes, pos, knownVal[i], knownKey[i], knownStrLen[i]);
     }
-    pos = writeVarintAtFast(bytes, pos, extras.length);
-    for (let i = 0; i < extras.length; i += 1) {
-      const keyBytes = utf8ByteLengthFast(extras[i][0]);
-      pos = writeVarintAtFast(bytes, pos, keyBytes);
-      pos = writeUtf8AtFast(bytes, pos, extras[i][0]);
-      pos = writeTaggedValueAtFast(bytes, pos, extras[i][1], extras[i][0]);
+    pos = writeVarintAtFast(bytes, pos, extraCount);
+    for (let i = 0; i < extraCount; i += 1) {
+      const keyLen = extraKeyLen[i];
+      pos = writeVarintAtFast(bytes, pos, keyLen);
+      pos = writeUtf8AtFast(bytes, pos, extraKey[i]);
+      pos = writeTaggedValueKnownLen(bytes, pos, extraVal[i], extraKey[i], extraStrLen[i]);
     }
     this._cacheStats.styleRecordEncodes += 1;
     this._styleRecordsById.set(id, bytes);
+    return bytes;
+  }
+
+  // Fast path for the bridge's canonical cold-mount style shape: every field is
+  // a known wire field (index < 128) holding a short (<128 byte) pure-ASCII
+  // string. Emits the exact canonical StyleRecord bytes directly; any other
+  // shape (numeric/bool/null values, extras, non-ASCII, long values) returns
+  // null and takes the general encoder below with the same bytes/errors.
+  _encodeSimpleStyleRecord(style, fontMetricsId) {
+    const keys = Object.keys(style);
+    const keyCount = keys.length;
+    if (keyCount > 127) return null;
+    const idx = new Array(keyCount);
+    const vals = new Array(keyCount);
+    const cache = this._styleStringBytesCache;
+    for (let i = 0; i < keyCount; i += 1) {
+      const key = keys[i];
+      const index = STYLE_FIELD_INDEX_FAST.get(key);
+      if (index === undefined || index > 127) return null;
+      const value = style[key];
+      if (typeof value !== 'string') return null;
+      const len = value.length;
+      if (len > 127) return null;
+      let encoded = cache.get(value);
+      if (encoded === undefined) {
+        const bytes = new Uint8Array(len);
+        for (let j = 0; j < len; j += 1) {
+          const code = value.charCodeAt(j);
+          if (code > 0x7f) return null;
+          bytes[j] = code;
+        }
+        encoded = bytes;
+        if (cache.size < 512) cache.set(value, encoded);
+      }
+      idx[i] = index;
+      vals[i] = encoded;
+    }
+    for (let i = 1; i < keyCount; i += 1) {
+      const index = idx[i];
+      let j = i - 1;
+      while (j >= 0 && idx[j] > index) j -= 1;
+      if (j !== i - 1) {
+        const v = vals[i];
+        for (let m = i; m > j + 1; m -= 1) {
+          idx[m] = idx[m - 1];
+          vals[m] = vals[m - 1];
+        }
+        idx[j + 1] = index;
+        vals[j + 1] = v;
+      }
+    }
+    let size = 8;
+    for (let i = 0; i < keyCount; i += 1) size += 3 + vals[i].length;
+    const bytes = new Uint8Array(size);
+    bytes[0] = STYLE_TYPED_MARKER;
+    bytes[1] = STYLE_SCHEMA_REV;
+    const fm = fontMetricsId >>> 0;
+    bytes[2] = fm & 0xff;
+    bytes[3] = (fm >>> 8) & 0xff;
+    bytes[4] = (fm >>> 16) & 0xff;
+    bytes[5] = (fm >>> 24) & 0xff;
+    bytes[6] = keyCount;
+    let pos = 7;
+    for (let i = 0; i < keyCount; i += 1) {
+      const valueBytes = vals[i];
+      bytes[pos] = idx[i];
+      bytes[pos + 1] = 1;
+      bytes[pos + 2] = valueBytes.length;
+      pos += 3;
+      bytes.set(valueBytes, pos);
+      pos += valueBytes.length;
+    }
+    bytes[pos] = 0;
     return bytes;
   }
 
@@ -1075,6 +1440,7 @@ export class AuditKernelSession {
         this._styleIds.delete(key !== undefined ? key : styleContentKey(style));
         this._styleRecordsById.delete(id);
         this._styleObjectIds.delete(style);
+        this._styleRawMemoEligibleIds.delete(id);
       }
     }
     for (const [key, id] of Array.from(this._textIds.entries())) {
@@ -1083,16 +1449,16 @@ export class AuditKernelSession {
         this._encodedTextById.delete(id);
       }
     }
-    // M320: raw-content memo entries pointing at rolled-back style ids must
-    // not survive; a later mount must re-register instead of reusing a dead id.
+    // Raw-content memo entries pointing at rolled-back style ids must not survive;
+    // a later mount must re-register instead of reusing a dead id.
     for (const [memoKey, hit] of Array.from(this._styleMemoByRawKey.entries())) {
       if (hit.id >= mark.styleId) this._styleMemoByRawKey.delete(memoKey);
     }
   }
 
   _resolveStyleId(raw, fallbackStyleId) {
-    if (raw === undefined || raw === null) return fallbackStyleId || this._registerStyle({}).id;
-    if (isPlainObject(raw)) return this._registerStyle(raw).id;
+    if (raw === undefined || raw === null) return fallbackStyleId || this._registerStyleId({});
+    if (isPlainObject(raw)) return this._registerStyleId(raw);
     if (typeof raw === 'number' && this._stylesById.has(raw)) return raw;
     throw new TypeError(`cannot resolve styleId from ${String(raw)}`);
   }
@@ -1140,39 +1506,55 @@ export class AuditKernelSession {
 
   _writeStyleBuffer(styleIdsToUpload) {
     const count = styleIdsToUpload.length;
+    const scratch = this._styleScratch;
     if (count === 0) {
-      this._styleScratch[0] = 0;
-      this._styleScratch[1] = 0;
-      this._styleScratch[2] = 0;
-      this._styleScratch[3] = 0;
+      scratch[0] = 0;
+      scratch[1] = 0;
+      scratch[2] = 0;
+      scratch[3] = 0;
       return 4;
     }
     // M305 cold-path: single pass. Record bytes are cached after first encode,
     // so resolving them twice (size pass + copy pass) was pure overhead on the
     // cold mount. Collect once, size once, copy once; byte layout unchanged.
-    const records = new Array(count);
+    let records = this._styleRecordList;
+    if (records === null || records.length < count) {
+      records = new Array(count);
+      this._styleRecordList = records;
+    }
     let total = 4;
     for (let i = 0; i < count; i += 1) {
       const bytes = this._styleRecordBytes(styleIdsToUpload[i]);
       records[i] = bytes;
       total += 8 + bytes.byteLength;
     }
-    if (total > this._styleScratch.length) {
-      let cap = this._styleScratch.length;
+    let buf = scratch;
+    if (total > buf.length) {
+      let cap = buf.length;
       while (cap < total) cap *= 2;
-      this._styleScratch = new Uint8Array(cap);
+      buf = new Uint8Array(cap);
+      this._styleScratch = buf;
     }
-    const buf = this._styleScratch;
-    writeU32AtFast(buf, 0, count);
+    buf[0] = count & 0xff;
+    buf[1] = (count >>> 8) & 0xff;
+    buf[2] = (count >>> 16) & 0xff;
+    buf[3] = (count >>> 24) & 0xff;
     let pos = 4;
     for (let i = 0; i < count; i += 1) {
-      const id = styleIdsToUpload[i];
+      const id = styleIdsToUpload[i] >>> 0;
       const bytes = records[i];
-      writeU32AtFast(buf, pos, id >>> 0);
-      writeU32AtFast(buf, pos + 4, bytes.byteLength);
+      const byteLength = bytes.byteLength >>> 0;
+      buf[pos] = id & 0xff;
+      buf[pos + 1] = (id >>> 8) & 0xff;
+      buf[pos + 2] = (id >>> 16) & 0xff;
+      buf[pos + 3] = (id >>> 24) & 0xff;
+      buf[pos + 4] = byteLength & 0xff;
+      buf[pos + 5] = (byteLength >>> 8) & 0xff;
+      buf[pos + 6] = (byteLength >>> 16) & 0xff;
+      buf[pos + 7] = (byteLength >>> 24) & 0xff;
       pos += 8;
       buf.set(bytes, pos);
-      pos += bytes.byteLength;
+      pos += byteLength;
     }
     return pos;
   }
@@ -1182,12 +1564,41 @@ export class AuditKernelSession {
       let cap = this._inputScratch.length;
       while (cap < byteLength) cap *= 2;
       this._inputScratch = new Uint8Array(cap);
+      this._inputU32 = new Uint32Array(this._inputScratch.buffer, this._inputScratch.byteOffset, cap >>> 2);
+      this._inputF32 = new Float32Array(this._inputScratch.buffer, this._inputScratch.byteOffset, cap >>> 2);
+      this._inputDataView = IS_LITTLE_ENDIAN ? null : new DataView(this._inputScratch.buffer, this._inputScratch.byteOffset, this._inputScratch.byteLength);
     }
   }
 
   _writeNodeRecord(base, rec) {
-    const view = new DataView(this._inputScratch.buffer);
+    if (IS_LITTLE_ENDIAN && (base & 3) === 0) {
+      const i = base >>> 2;
+      const u32 = this._inputU32;
+      const f32 = this._inputF32;
+      u32[i] = rec.kernelNodeId >>> 0;
+      u32[i + 1] = rec.parentLocal | 0;
+      u32[i + 2] = rec.styleId >>> 0;
+      u32[i + 3] = rec.flags >>> 0;
+      u32[i + 4] = (rec.textBundleOff || 0) >>> 0;
+      u32[i + 5] = rec.order >>> 0;
+      u32[i + 6] = (rec.firstFontOff || 0) >>> 0;
+      u32[i + 7] = (rec.firstStyleId || 0) >>> 0;
+      f32[i + 8] = rec.intrinsicW || 0;
+      f32[i + 9] = rec.intrinsicH || 0;
+      u32[i + 10] = (rec.colSpan || 1) >>> 0;
+      u32[i + 11] = (rec.rowSpan || 1) >>> 0;
+      u32[i + 12] = (rec.tagOff || 0) >>> 0;
+      u32[i + 13] = (rec.tagLen || 0) >>> 0;
+      u32[i + 14] = (rec.parentKernelNodeId || 0) >>> 0;
+      u32[i + 15] = 0;
+      return;
+    }
     const p = base;
+    let view = this._inputDataView;
+    if (view === null || view === undefined) {
+      view = new DataView(this._inputScratch.buffer, this._inputScratch.byteOffset, this._inputScratch.byteLength);
+      this._inputDataView = view;
+    }
     view.setUint32(p + 0, rec.kernelNodeId >>> 0, true);
     view.setInt32(p + 4, rec.parentLocal | 0, true);
     view.setUint32(p + 8, rec.styleId >>> 0, true);
@@ -1306,9 +1717,12 @@ export class AuditKernelSession {
       }
       aliasToKey.set(key, key);
       if (raw && typeof raw === 'object') {
-        for (const prop of ['id', 'nodeId', 'node_id']) {
-          if (raw[prop] !== undefined && !aliasToKey.has(raw[prop])) aliasToKey.set(raw[prop], key);
-        }
+        let alias = raw.id;
+        if (alias !== undefined && !aliasToKey.has(alias)) aliasToKey.set(alias, key);
+        alias = raw.nodeId;
+        if (alias !== undefined && !aliasToKey.has(alias)) aliasToKey.set(alias, key);
+        alias = raw.node_id;
+        if (alias !== undefined && !aliasToKey.has(alias)) aliasToKey.set(alias, key);
       }
     }
 
@@ -1363,7 +1777,7 @@ export class AuditKernelSession {
       let textRef;
       const normalizedBundle = normalizeBundleForNode(raw, resolveExternalKeyToKernelId);
       if (normalizedBundle === null) {
-        bundle = { ...EMPTY_TEXT_BUNDLE };
+        bundle = EMPTY_TEXT_BUNDLE;
         bundleKey = EMPTY_TEXT_BUNDLE_KEY;
         textRef = this._internEmptyTextBundle();
       } else {
@@ -1456,7 +1870,7 @@ export class AuditKernelSession {
   }
 
   _buildFullRecords(model) {
-    this._resetAux();
+    this._auxLength = 0;
     const ordered = model.orderedNodes;
     const count = ordered.length;
     const localIndexByKey = new Map();
@@ -1464,27 +1878,83 @@ export class AuditKernelSession {
       localIndexByKey.set(ordered[i].key, i);
     }
     const records = new Array(count);
+    const F = AUDIT_NODE_FLAGS;
+    const FLAG_HAS_TEXT = F.HAS_TEXT;
+    const FLAG_FIRST_LINE = F.FIRST_LINE;
+    const FLAG_HAS_FIRST_FONT_METRICS = F.HAS_FIRST_FONT_METRICS;
+    const FLAG_HAS_INTRINSIC = F.HAS_INTRINSIC;
+    const FLAG_TRANSFORM_CB = F.TRANSFORM_CB;
+    let auxLen = 0;
+    let auxBuf = this._auxScratch;
+    let prevTagText = null;
+    let prevTagBytes = null;
     for (let i = 0; i < count; i += 1) {
       const node = ordered[i];
-      const tagBytes = this._encodeTagBytes(node.tag);
-      const tagOff = this._auxPushBytes(tagBytes);
-      const textBundleOff = this._auxPushBytes(this._encodedTextBundleBytes(node.textRef, node.bundle));
-      let flags = AUDIT_NODE_FLAGS.HAS_TEXT;
+      const tagText = node.tag;
+      let tagBytes;
+      if (tagText === prevTagText) {
+        tagBytes = prevTagBytes;
+      } else {
+        tagBytes = this._encodeTagBytes(tagText);
+        prevTagText = tagText;
+        prevTagBytes = tagBytes;
+      }
+      const tagBytesLen = tagBytes.length;
+      if (auxLen + tagBytesLen > auxBuf.length) {
+        this._auxLength = auxLen;
+        this._auxReserve(tagBytesLen);
+        auxBuf = this._auxScratch;
+      }
+      const tagOff = auxLen;
+      auxBuf.set(tagBytes, auxLen);
+      auxLen += tagBytesLen;
+      const bundleForNode = node.bundle;
+      const bundleBytes = bundleForNode === EMPTY_TEXT_BUNDLE
+        ? EMPTY_TEXT_BUNDLE_BYTES
+        : this._encodedTextBundleBytes(node.textRef, bundleForNode);
+      const bundleLen = bundleBytes.length;
+      if (auxLen + bundleLen > auxBuf.length) {
+        this._auxLength = auxLen;
+        this._auxReserve(bundleLen);
+        auxBuf = this._auxScratch;
+      }
+      const textBundleOff = auxLen;
+      auxBuf.set(bundleBytes, auxLen);
+      auxLen += bundleLen;
+      let flags = FLAG_HAS_TEXT;
       let firstFontOff = 0;
       let firstStyleId = 0;
-      if (node.firstLine) {
-        flags |= AUDIT_NODE_FLAGS.FIRST_LINE;
-        firstStyleId = node.firstLine.styleId;
-        if (node.firstLine.fontMetrics) {
-          flags |= AUDIT_NODE_FLAGS.HAS_FIRST_FONT_METRICS;
-          firstFontOff = this._auxPushFontMetrics(node.firstLine.fontMetrics);
+      const firstLine = node.firstLine;
+      if (firstLine) {
+        flags |= FLAG_FIRST_LINE;
+        firstStyleId = firstLine.styleId;
+        const firstFont = firstLine.fontMetrics;
+        if (firstFont) {
+          flags |= FLAG_HAS_FIRST_FONT_METRICS;
+          this._auxLength = auxLen;
+          firstFontOff = this._auxPushFontMetrics(firstFont);
+          auxLen = this._auxLength;
+          auxBuf = this._auxScratch;
         }
       }
-      if (node.intrinsic) flags |= AUDIT_NODE_FLAGS.HAS_INTRINSIC;
-      if (node.transformContainingBlock) flags |= AUDIT_NODE_FLAGS.TRANSFORM_CB;
-      const parentLocal = node.parentKey === null ? AUDIT_ROOT_LOCAL : localIndexByKey.get(node.parentKey);
-      if (parentLocal === undefined && node.parentKey !== null) {
-        throw new AuditKernelSessionError(`parent ${String(node.parentKey)} missing from Full snapshot`, { code: 'UNKNOWN_PARENT' });
+      let intrinsicW = 0;
+      let intrinsicH = 0;
+      const intrinsic = node.intrinsic;
+      if (intrinsic) {
+        flags |= FLAG_HAS_INTRINSIC;
+        intrinsicW = intrinsic[0];
+        intrinsicH = intrinsic[1];
+      }
+      if (node.transformContainingBlock) flags |= FLAG_TRANSFORM_CB;
+      const parentKey = node.parentKey;
+      let parentLocal;
+      if (parentKey === null) {
+        parentLocal = AUDIT_ROOT_LOCAL;
+      } else {
+        parentLocal = localIndexByKey.get(parentKey);
+        if (parentLocal === undefined) {
+          throw new AuditKernelSessionError(`parent ${String(parentKey)} missing from Full snapshot`, { code: 'UNKNOWN_PARENT' });
+        }
       }
       records[i] = {
         kernelNodeId: node.kernelNodeId,
@@ -1494,16 +1964,17 @@ export class AuditKernelSession {
         flags,
         order: node.order >>> 0,
         firstStyleId,
-        intrinsicW: node.intrinsic ? node.intrinsic[0] : 0,
-        intrinsicH: node.intrinsic ? node.intrinsic[1] : 0,
+        intrinsicW,
+        intrinsicH,
         colSpan: node.colSpan || 1,
         rowSpan: node.rowSpan || 1,
         textBundleOff,
         firstFontOff,
         tagOff,
-        tagLen: tagBytes.length,
+        tagLen: tagBytesLen,
       };
     }
+    this._auxLength = auxLen;
     return records;
   }
 
@@ -1542,7 +2013,7 @@ export class AuditKernelSession {
     record.nodeIdByKey = model.nodeIdByKey;
     record.keyByNodeId = model.keyByNodeId;
     record.nextKernelNodeId = model.nextKernelNodeId;
-    record.liveKeyByNodeId = new Map(model.keyByNodeId);
+    record.liveKeyByNodeId = model.keyByNodeId;
     record.lastRemovedKeys = Array.isArray(model.removedKeys) ? model.removedKeys.slice() : [];
     record.lastIgnoredMissingRemoveCount = model.ignoredMissingRemoveCount || 0;
     this._stats.ignoredMissingRemoveCount = (this._stats.ignoredMissingRemoveCount || 0) + (model.ignoredMissingRemoveCount || 0);
@@ -1806,7 +2277,7 @@ export class AuditKernelSession {
       } else {
         const normalizedBundle = normalizeBundleForNode(raw, resolveInlineElementKernelId);
         if (normalizedBundle === null) {
-          bundle = { ...EMPTY_TEXT_BUNDLE };
+          bundle = EMPTY_TEXT_BUNDLE;
           bundleKey = EMPTY_TEXT_BUNDLE_KEY;
           textRef = this._internEmptyTextBundle();
         } else {
@@ -2473,13 +2944,17 @@ export class AuditKernelSession {
     return this.updateDelta(treeKey, patch, { ...opts, refSpace: AUDIT_REF_SPACE.KERNEL_NODE_ID });
   }
 
-  _buildPublicSoa(boxCount, keyByNodeId) {
+  _buildPublicSoa(boxCount, keyByNodeId, nodeKeysPreset) {
     const s = this._soa;
     const count = boxCount;
-    const nodeKeys = new Array(count);
-    for (let i = 0; i < count; i += 1) {
-      const kernelId = s.nodeIds[i];
-      nodeKeys[i] = keyByNodeId && keyByNodeId.has(kernelId) ? keyByNodeId.get(kernelId) : kernelId;
+    let nodeKeys = nodeKeysPreset;
+    if (nodeKeys === undefined) {
+      nodeKeys = new Array(count);
+      for (let i = 0; i < count; i += 1) {
+        const kernelId = s.nodeIds[i];
+        const key = keyByNodeId !== null ? keyByNodeId.get(kernelId) : undefined;
+        nodeKeys[i] = key !== undefined ? key : kernelId;
+      }
     }
     s.nodeKeys = nodeKeys;
     return {
@@ -2510,17 +2985,18 @@ export class AuditKernelSession {
   _makeResult(status, viewport, meta = {}) {
     const api = this.exports;
     const boxCount = status === AUDIT_STATUS_OK ? (api.audit_box_count() >>> 0) : 0;
+    let nodeKeysPreset;
     if (boxCount > 0) {
       const stride = api.audit_output_stride() >>> 0;
       const ptr = api.audit_output_ptr() >>> 0;
       const sharedFloats = new Float32Array(api.memory.buffer, ptr, boxCount * stride);
-      copySharedOutputToSoa(this._soa, sharedFloats, boxCount, stride);
+      nodeKeysPreset = copySharedOutputToSoa(this._soa, sharedFloats, boxCount, stride, meta.keyByNodeId || null);
     } else {
       this._soa.boxCount = 0;
     }
     return {
       status,
-      boxesSoA: this._buildPublicSoa(boxCount, meta.keyByNodeId || null),
+      boxesSoA: this._buildPublicSoa(boxCount, meta.keyByNodeId || null, nodeKeysPreset),
       boxCount,
       needsFull: meta.needsFull !== undefined ? Boolean(meta.needsFull) : status === AUDIT_STATUS_RESYNC,
       resyncRecovered: Boolean(meta.resyncRecovered),

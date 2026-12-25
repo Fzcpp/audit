@@ -40,12 +40,134 @@ const STRETCH_KEYWORDS = {
   'ultra-expanded': 200,
 };
 
+// Same 19 keys, same order, as frame.mjs FONT_SIGNATURE_STYLE_KEYS. computeFontMetricsKey()
+// only projects own enumerable string values of these keys (filterFontSignatureInputs semantics).
+const FONT_SIGNATURE_KEYS = [
+  'fontFamily',
+  'fontSize',
+  'fontWeight',
+  'fontStyle',
+  'fontStretch',
+  'letterSpacing',
+  'wordSpacing',
+  'textTransform',
+  'fontVariantNumeric',
+  'fontFeatureSettings',
+  'fontKerning',
+  'direction',
+  'writingMode',
+  'textOrientation',
+  'unicodeBidi',
+  'lang',
+  'opticalSizing',
+  'variationSettings',
+  'synthesis',
+];
+const FONT_SIGNATURE_KEY_INDEX = new Map(FONT_SIGNATURE_KEYS.map((key, index) => [key, index]));
+const FONT_SIGNATURE_SLOT_COUNT = FONT_SIGNATURE_KEYS.length;
+
+// Equivalent to Object.keys(style) + filterFontSignatureInputs() for the font-signature keys:
+// reads every own enumerable key exactly once in Object.keys order (and string values a second
+// time for the assignment, like filterFontSignatureInputs' typeof/assign pair), keeping string
+// values by fixed slot. Returns null when no font-signature key carries a string value.
+function readFontSignatureStrings(style) {
+  if (style === null || typeof style !== 'object') return null;
+  let out = null;
+  let mask = 0;
+  const keys = Object.keys(style);
+  for (let i = 0; i < keys.length; i += 1) {
+    const key = keys[i];
+    if (typeof style[key] === 'string') {
+      const value = style[key];
+      const index = FONT_SIGNATURE_KEY_INDEX.get(key);
+      if (index !== undefined) {
+        if (out === null) out = new Array(FONT_SIGNATURE_SLOT_COUNT);
+        out[index] = value;
+        mask |= 1 << index;
+      }
+    }
+  }
+  if (out !== null) out.presentMask = mask;
+  return out;
+}
+
 function normalizeWhitespace(value) {
-  return String(value == null ? '' : value).replace(/\s+/g, ' ').trim();
+  const source = value == null ? '' : String(value);
+  const len = source.length;
+  if (len === 0) return '';
+  // Fast path: ASCII printable with at most single interior spaces and no edge whitespace.
+  // normalizeWhitespace(s) === s for this shape, so skip the replace()/trim() regexes.
+  let prevSpace = false;
+  let simple = true;
+  for (let i = 0; i < len; i += 1) {
+    const code = source.charCodeAt(i);
+    if (code === 0x20) {
+      if (i === 0 || i === len - 1 || prevSpace) {
+        simple = false;
+        break;
+      }
+      prevSpace = true;
+    } else if (code > 0x20 && code < 0x7f) {
+      prevSpace = false;
+    } else {
+      simple = false;
+      break;
+    }
+  }
+  if (simple) return source;
+  return source.replace(/\s+/g, ' ').trim();
 }
 
 function isCssNumber(text) {
-  return typeof text === 'string' && CSS_NUMBER_RE.test(text.trim());
+  if (typeof text !== 'string') return false;
+  const s = text.trim();
+  const len = s.length;
+  if (len === 0) return false;
+  let i = 0;
+  let code = s.charCodeAt(i);
+  if (code === 0x2b || code === 0x2d) {
+    i += 1;
+    if (i >= len) return false;
+  }
+  let intDigits = 0;
+  while (i < len) {
+    code = s.charCodeAt(i);
+    if (code < 0x30 || code > 0x39) break;
+    i += 1;
+    intDigits += 1;
+  }
+  if (i < len && s.charCodeAt(i) === 0x2e) {
+    i += 1;
+    let fracDigits = 0;
+    while (i < len) {
+      code = s.charCodeAt(i);
+      if (code < 0x30 || code > 0x39) break;
+      i += 1;
+      fracDigits += 1;
+    }
+    if (intDigits === 0 && fracDigits === 0) return false;
+  } else if (intDigits === 0) {
+    return false;
+  }
+  if (i < len) {
+    code = s.charCodeAt(i);
+    if (code === 0x65 || code === 0x45) {
+      i += 1;
+      if (i < len) {
+        code = s.charCodeAt(i);
+        if (code === 0x2b || code === 0x2d) i += 1;
+      }
+      let expDigits = 0;
+      while (i < len) {
+        code = s.charCodeAt(i);
+        if (code < 0x30 || code > 0x39) break;
+        i += 1;
+        expDigits += 1;
+      }
+      if (expDigits === 0) return false;
+    }
+  }
+  return i === len;
 }
 
 function f32BitsOf(value) {
@@ -113,6 +235,32 @@ function splitFamilyTokens(source) {
 
 export function normalizeFamilyList(value) {
   const source = value == null ? '' : String(value);
+  if (source.length > 0) {
+    // Fast path: single unquoted family token that is already whitespace-normalized.
+    // Quotes, escapes and commas need splitFamilyTokens(); tabs/newlines/multi-spaces/edge
+    // whitespace/non-ASCII need normalizeWhitespace()'s regex path.
+    let prevSpace = false;
+    let simple = true;
+    for (let i = 0; i < source.length; i += 1) {
+      const code = source.charCodeAt(i);
+      if (code === 0x20) {
+        if (i === 0 || prevSpace) {
+          simple = false;
+          break;
+        }
+        prevSpace = true;
+      } else if (code > 0x20 && code < 0x7f && code !== 0x22 && code !== 0x27 && code !== 0x5c && code !== 0x2c) {
+        prevSpace = false;
+      } else {
+        simple = false;
+        break;
+      }
+    }
+    if (simple && !prevSpace && !source.endsWith(' ')) {
+      const lower = source.toLowerCase();
+      return [GENERIC_FAMILIES.has(lower) ? lower : source];
+    }
+  }
   const tokens = [];
   for (const part of splitFamilyTokens(source)) {
     const token = normalizeWhitespace(part);
@@ -315,29 +463,36 @@ function normalizeDirection(value) {
   return { resolved: false, value: raw, raw };
 }
 
-function normalizeOptionalFields(source) {
+function normalizeOptionalFields(sig) {
   const extra = [];
   const optional = [];
-  const writingMode = source.writingMode == null ? '' : normalizeWhitespace(source.writingMode).toLowerCase();
+  const writingModeRaw = sig[12];
+  const writingMode = writingModeRaw == null ? '' : normalizeWhitespace(writingModeRaw).toLowerCase();
   if (writingMode && writingMode !== 'horizontal-tb') extra.push('writingMode=' + writingMode);
-  const textOrientation = source.textOrientation == null ? '' : normalizeWhitespace(source.textOrientation).toLowerCase();
+  const textOrientationRaw = sig[13];
+  const textOrientation = textOrientationRaw == null ? '' : normalizeWhitespace(textOrientationRaw).toLowerCase();
   if (textOrientation && textOrientation !== 'mixed') extra.push('textOrientation=' + textOrientation);
-  const unicodeBidi = source.unicodeBidi == null ? '' : normalizeWhitespace(source.unicodeBidi).toLowerCase();
+  const unicodeBidiRaw = sig[14];
+  const unicodeBidi = unicodeBidiRaw == null ? '' : normalizeWhitespace(unicodeBidiRaw).toLowerCase();
   if (unicodeBidi && unicodeBidi !== 'normal') extra.push('unicodeBidi=' + unicodeBidi);
   extra.sort();
 
-  if (source.lang != null && normalizeWhitespace(source.lang)) {
-    optional.push('lang=' + normalizeWhitespace(source.lang).toLowerCase());
+  const langRaw = sig[15];
+  if (langRaw != null && normalizeWhitespace(langRaw)) {
+    optional.push('lang=' + normalizeWhitespace(langRaw).toLowerCase());
   }
-  if (source.opticalSizing != null && normalizeWhitespace(source.opticalSizing)) {
-    const value = normalizeWhitespace(source.opticalSizing).toLowerCase();
+  const opticalSizingRaw = sig[16];
+  if (opticalSizingRaw != null && normalizeWhitespace(opticalSizingRaw)) {
+    const value = normalizeWhitespace(opticalSizingRaw).toLowerCase();
     if (value !== 'auto') optional.push('opticalSizing=' + value);
   }
-  if (source.variationSettings != null && normalizeWhitespace(source.variationSettings)) {
-    optional.push('variationSettings=' + normalizeWhitespace(source.variationSettings).toLowerCase());
+  const variationSettingsRaw = sig[17];
+  if (variationSettingsRaw != null && normalizeWhitespace(variationSettingsRaw)) {
+    optional.push('variationSettings=' + normalizeWhitespace(variationSettingsRaw).toLowerCase());
   }
-  if (source.synthesis != null && normalizeWhitespace(source.synthesis)) {
-    const value = normalizeWhitespace(source.synthesis).toLowerCase();
+  const synthesisRaw = sig[18];
+  if (synthesisRaw != null && normalizeWhitespace(synthesisRaw)) {
+    const value = normalizeWhitespace(synthesisRaw).toLowerCase();
     if (value !== 'weight style') optional.push('synthesis=' + value);
   }
   optional.sort();
@@ -346,11 +501,22 @@ function normalizeOptionalFields(source) {
 
 function jsonQuoteAscii(value) {
   const text = String(value == null ? '' : value);
+  const len = text.length;
+  // Fast path: printable ASCII without quote/backslash needs no per-char escaping.
+  let simple = true;
+  for (let i = 0; i < len; i += 1) {
+    const code = text.charCodeAt(i);
+    if (code < 0x20 || code >= 0x7f || code === 0x22 || code === 0x5c) {
+      simple = false;
+      break;
+    }
+  }
+  if (simple) return '"' + text + '"';
   let out = '"';
-  for (let i = 0; i < text.length; i += 1) {
+  for (let i = 0; i < len; i += 1) {
     let code = text.charCodeAt(i);
     if (code >= 0xd800 && code <= 0xdbff) {
-      const next = i + 1 < text.length ? text.charCodeAt(i + 1) : 0;
+      const next = i + 1 < len ? text.charCodeAt(i + 1) : 0;
       if (next >= 0xdc00 && next <= 0xdfff) {
         out += '\\u' + code.toString(16).padStart(4, '0');
         out += '\\u' + next.toString(16).padStart(4, '0');
@@ -370,7 +536,16 @@ function jsonQuoteAscii(value) {
 }
 
 function canonicalJsonValue(value) {
-  if (Array.isArray(value)) return '[' + value.map(canonicalJsonValue).join(',') + ']';
+  if (Array.isArray(value)) {
+    const len = value.length;
+    let out = '[';
+    for (let i = 0; i < len; i += 1) {
+      if (i > 0) out += ',';
+      // Match map()+join(): holes render as empty tokens, explicit undefined as "".
+      if (i in value) out += canonicalJsonValue(value[i]);
+    }
+    return out + ']';
+  }
   if (typeof value === 'number') return Number.isFinite(value) ? String(value) : 'null';
   return jsonQuoteAscii(value);
 }
@@ -391,6 +566,25 @@ export function fnv1a32Bytes(bytes) {
   return hash >>> 0;
 }
 
+// Same bytes as asciiBytes(text) + fnv1a32Bytes(...) without allocating the byte array.
+function fnv1a32AsciiString(text) {
+  const len = text.length;
+  if (len === 0) return 0;
+  let hash = 0x811c9dc5;
+  let index = 0;
+  const end4 = len - 3;
+  for (; index < end4; index += 4) {
+    hash = Math.imul(hash ^ (text.charCodeAt(index) & 0x7f), 0x01000193);
+    hash = Math.imul(hash ^ (text.charCodeAt(index + 1) & 0x7f), 0x01000193);
+    hash = Math.imul(hash ^ (text.charCodeAt(index + 2) & 0x7f), 0x01000193);
+    hash = Math.imul(hash ^ (text.charCodeAt(index + 3) & 0x7f), 0x01000193);
+  }
+  for (; index < len; index += 1) {
+    hash = Math.imul(hash ^ (text.charCodeAt(index) & 0x7f), 0x01000193);
+  }
+  return hash >>> 0;
+}
+
 // typed StyleRecord 的 Rust CompiledStyle 只在字段是可 trim 的非空字符串 Span（wire tag=1）时
 // 把值暴露给 FontSignature（field_span_from_value / raw_text_in 对 Num/Bool/Null 返回空串）。
 // 因此这里必须像 wasm-kernel.js 的 styleFontMetricsIdOf/computeStyleFontMetricsId 一样先过滤
@@ -405,24 +599,36 @@ export function filterFontSignatureInputs(style = {}) {
 }
 
 export function computeFontMetricsKey(style = {}) {
-  const source = filterFontSignatureInputs(style);
-  const family = normalizeFamilyList(source.fontFamily);
+  const sig = readFontSignatureStrings(style);
+  // Fast path 0: no font-signature string fields -> the canonical default key.
+  if (sig === null) return DEFAULT_FONT_METRICS_KEY;
+  // Fast path 1: only fontSize is present (the common cold-mount HUD/text style signature).
+  if (sig.presentMask === 2) {
+    const onlySize = canonicalPx(sig[1]);
+    if (onlySize.resolved) {
+      return FONT_SIZE_KEY_PREFIX + onlySize.bits + FONT_SIZE_KEY_SUFFIX;
+    }
+    if (!onlySize.raw) {
+      return FONT_SIZE_KEY_PREFIX + DEFAULT_FONT_SIZE_BITS + FONT_SIZE_KEY_SUFFIX;
+    }
+  }
+  const family = normalizeFamilyList(sig[0]);
 
-  const sizeField = canonicalPx(source.fontSize);
+  const sizeField = canonicalPx(sig[1]);
   const sizeResolved = sizeField.resolved
     ? sizeField
     : (sizeField.raw ? sizeField : { resolved: true, bits: f32BitsOf(Math.fround(16)), raw: '' });
-  const weightField = normalizeWeight(source.fontWeight);
-  const styleField = normalizeFontStyle(source.fontStyle);
-  const stretchField = normalizeStretch(source.fontStretch);
-  const letterSpacingField = normalizeSpacing(source.letterSpacing);
-  const wordSpacingField = normalizeSpacing(source.wordSpacing);
-  const textTransformField = normalizeTextTransform(source.textTransform);
-  const numericField = normalizeVariantNumeric(source.fontVariantNumeric);
-  const featureField = parseFeatureSettings(source.fontFeatureSettings);
-  const kerningField = normalizeKerning(source.fontKerning);
-  const directionField = normalizeDirection(source.direction);
-  const optionalFields = normalizeOptionalFields(source);
+  const weightField = normalizeWeight(sig[2]);
+  const styleField = normalizeFontStyle(sig[3]);
+  const stretchField = normalizeStretch(sig[4]);
+  const letterSpacingField = normalizeSpacing(sig[5]);
+  const wordSpacingField = normalizeSpacing(sig[6]);
+  const textTransformField = normalizeTextTransform(sig[7]);
+  const numericField = normalizeVariantNumeric(sig[8]);
+  const featureField = parseFeatureSettings(sig[9]);
+  const kerningField = normalizeKerning(sig[10]);
+  const directionField = normalizeDirection(sig[11]);
+  const optionalFields = normalizeOptionalFields(sig);
 
   let styleRep;
   if (!styleField.resolved) styleRep = ['raw', styleField.raw];
@@ -464,9 +670,18 @@ export function computeFontMetricsKey(style = {}) {
   return canonicalJsonValue(keyTuple);
 }
 
+// Constant pieces of computeFontMetricsKey()'s canonical JSON for the default signature
+// and the fontSize-only signature (verified against the canonical builder in tests).
+const DEFAULT_FONT_SIZE_BITS = 1098907648; // f32 bits of 16px
+const DEFAULT_FONT_METRICS_KEY = '["L2FS1",["sans-serif"],["px",1098907648],["w",400],["n"],["pct",1120403456],["px",0],["px",0],"none",[],["entries"],"auto","ltr",[],[]]';
+const FONT_SIZE_KEY_PREFIX = '["L2FS1",["sans-serif"],["px",';
+const FONT_SIZE_KEY_SUFFIX = '],["w",400],["n"],["pct",1120403456],["px",0],["px",0],"none",[],["entries"],"auto","ltr",[],[]]';
+const DEFAULT_FONT_METRICS_ID = fnv1a32AsciiString(DEFAULT_FONT_METRICS_KEY);
+
 export function computeFontMetricsId(style = {}) {
   const key = computeFontMetricsKey(style);
-  return fnv1a32Bytes(asciiBytes(key));
+  if (key === DEFAULT_FONT_METRICS_KEY) return DEFAULT_FONT_METRICS_ID;
+  return fnv1a32AsciiString(key);
 }
 
 export const computeStyleFontMetricsId = computeFontMetricsId;
