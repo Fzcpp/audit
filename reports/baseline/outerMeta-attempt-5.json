@@ -1,0 +1,1417 @@
+{
+  "schemaVersion": 1,
+  "mission": "M34",
+  "runTag": "attempt-5",
+  "startedAt": "2026-12-25T07:36:15.898Z",
+  "startedAtMs": 1798184175898,
+  "finishedAt": "2026-12-25T07:42:35.358Z",
+  "finishedAtMs": 1798184555358,
+  "wrapperPid": 32428,
+  "tokenSha256Prefix": "c19553f19d28",
+  "typoraRoot": "D:/Projects2027/lowpoly-game/typora-wt-audit",
+  "gamesRoot": "D:/Projects2027/lowpoly-game/games",
+  "chromePath": "C:/Program Files/Google/Chrome/Application/chrome.exe",
+  "buildInfo": {
+    "command": [
+      "C:\\nvm4w\\nodejs\\node.exe",
+      "D:\\Projects2027\\lowpoly-game\\typora-wt-audit\\tools\\build-game.mjs",
+      "clash-royale",
+      "--src",
+      "D:\\Projects2027\\lowpoly-game\\games\\clash-royale\\site",
+      "--out",
+      "D:\\Projects2027\\lowpoly-game\\.tower\\worktrees\\wt-232\\audit\\out\\baseline-runs\\attempt-5-formal\\build\\clash-royale",
+      "--viewport",
+      "390x844",
+      "--wasm",
+      "./layout_kernel.wasm"
+    ],
+    "cwd": "D:/Projects2027/lowpoly-game/typora-wt-audit",
+    "outDir": "D:\\Projects2027\\lowpoly-game\\.tower\\worktrees\\wt-232\\audit\\out\\baseline-runs\\attempt-5-formal\\build\\clash-royale",
+    "srcDir": "D:\\Projects2027\\lowpoly-game\\games\\clash-royale\\site",
+    "viewport": "390x844",
+    "startedAtIso": "2026-12-25T07:36:15.092Z",
+    "endedAtIso": "2026-12-25T07:36:15.546Z",
+    "startedAtMs": 1798184175092,
+    "endedAtMs": 1798184175546,
+    "durationMs": 454,
+    "exitCode": 0,
+    "stdout": "[typora-build] clash-royale → D:\\Projects2027\\lowpoly-game\\.tower\\worktrees\\wt-232\\audit\\out\\baseline-runs\\attempt-5-formal\\build\\clash-royale\n  compat : ../../../../../../../../../typora-wt-audit/compat/src\n  runtime: ../../src\n  wasm   : ./layout_kernel.wasm",
+    "stderrTail": "",
+    "files": {
+      "runtime": {
+        "rel": "typora-runtime.js",
+        "bytes": 1342761,
+        "mtimeMs": 1798184175486.7795,
+        "mtimeIso": "2026-12-25T07:36:15.486Z",
+        "sha256": "d34f54b85f78c8db3d4b7f46d808795da670eb33be154cc4f0caa3cf1feccd22"
+      },
+      "compat": {
+        "rel": "typora-compat.js",
+        "bytes": 488363,
+        "mtimeMs": 1798184175529.8953,
+        "mtimeIso": "2026-12-25T07:36:15.529Z",
+        "sha256": "20229a6f2916ccdac019d2575779dfabd0091d5a588c37b75a10ab50141ae9f0"
+      },
+      "boot": {
+        "rel": "typora-boot.js",
+        "bytes": 359,
+        "mtimeMs": 1798184175530.952,
+        "mtimeIso": "2026-12-25T07:36:15.530Z",
+        "sha256": "e6eb2223a769c3364e8435e463354054cefcc102ae168d3bcd18bdfe4f8826b1"
+      },
+      "html": {
+        "rel": "index.html",
+        "bytes": 647,
+        "mtimeMs": 1798184175530.952,
+        "mtimeIso": "2026-12-25T07:36:15.530Z",
+        "sha256": "83357bb8e5d9c0193f354a83581eb0d5f56e08870054821b016c5ac9b68f17ad"
+      },
+      "compiled": {
+        "rel": "compiled.json",
+        "bytes": 546571,
+        "mtimeMs": 1798184175358.9795,
+        "mtimeIso": "2026-12-25T07:36:15.358Z",
+        "sha256": "b7a25421c89dc3390a538ea771cedf79542fc5a41a23a39c1829d0cdb89a31eb"
+      },
+      "gameBundle": {
+        "rel": "game.iife.js",
+        "bytes": 1281769,
+        "mtimeMs": 1798184175353.4631,
+        "mtimeIso": "2026-12-25T07:36:15.353Z",
+        "sha256": "3c908257afad3c3ed4d7f6a6c32cad43e90fc161b9016975e42c628500561b35"
+      },
+      "copiedWasm": {
+        "rel": "layout_kernel.wasm",
+        "bytes": 733959,
+        "mtimeMs": 1798097297382.346,
+        "mtimeIso": "2026-12-24T07:28:17.382Z",
+        "sha256": "28cc01e7387ea27a22fe581b456ca1b26e40621e09df467405ce40ef5841c526"
+      }
+    },
+    "baselineWasm": {
+      "path": "D:\\Projects2027\\lowpoly-game\\typora-wt-audit\\layout-kernel\\dist\\layout_kernel.wasm",
+      "bytes": 733959,
+      "sha256": "28cc01e7387ea27a22fe581b456ca1b26e40621e09df467405ce40ef5841c526"
+    },
+    "wasmShaMatchesBaselineSource": "28cc01e7387ea27a22fe581b456ca1b26e40621e09df467405ce40ef5841c526",
+    "copiedWasmMatchesBaselineWasm": true,
+    "wasmUrlInBoot": "./layout_kernel.wasm",
+    "wasmUrlSelfContained": true,
+    "wasmLoadedOverHttpPath": "layout_kernel.wasm",
+    "bootUsesBundle": true,
+    "runtimeMarkers": {
+      "u_uvClamp": true,
+      "__typoraEnableScrollLayerOffsetCache": true,
+      "__typoraLayoutTrace": true
+    },
+    "compatMarkers": {
+      "__typoraDisableDispatchFastPath": true,
+      "__typoraDisableRefreshHoverFastPath": true,
+      "mutationEpoch": true
+    },
+    "markerPass": true,
+    "freshMtimePass": true,
+    "sha256VerificationPass": true
+  },
+  "baselineBeforeLock": {
+    "typoraRoot": "D:\\Projects2027\\lowpoly-game\\typora-wt-audit",
+    "head": "c8b2f0486828f30492b4a9345bcd1f486a4a868e",
+    "expectedCommit": "c8b2f0486828f30492b4a9345bcd1f486a4a868e",
+    "commitMatch": true,
+    "gitStatusClean": true,
+    "gitStatusPorcelain": "",
+    "wasmPath": "D:\\Projects2027\\lowpoly-game\\typora-wt-audit\\layout-kernel\\dist\\layout_kernel.wasm",
+    "wasmBytes": 733959,
+    "expectedWasmBytes": 733959,
+    "wasmBytesMatch": true,
+    "wasmSha256": "28cc01e7387ea27a22fe581b456ca1b26e40621e09df467405ce40ef5841c526",
+    "expectedWasmSha256": "28cc01e7387ea27a22fe581b456ca1b26e40621e09df467405ce40ef5841c526",
+    "wasmSha256Match": true,
+    "ok": true
+  },
+  "drainTimedOut": false,
+  "waitForQuietSec": 5.581,
+  "outerDrainLog": [
+    {
+      "ts": "2026-12-25T07:36:16.128Z",
+      "elapsedSec": 0,
+      "lockExists": false,
+      "activeSlots": 0,
+      "chromeProcs": 0,
+      "ok": true
+    },
+    {
+      "ts": "2026-12-25T07:36:21.427Z",
+      "elapsedSec": 5.3,
+      "lockExists": false,
+      "activeSlots": 0,
+      "chromeProcs": 0,
+      "ok": true
+    }
+  ],
+  "drainLastSample": {
+    "ts": "2026-12-25T07:36:21.427Z",
+    "epochMs": 1798184181427,
+    "elapsedSec": 5.3,
+    "lockExists": false,
+    "activeSlots": 0,
+    "activeSlotNames": [],
+    "chromeProcs": 0,
+    "ok": true,
+    "consecutiveOk": 2
+  },
+  "slotsBeforeLock": 0,
+  "preSlotsBeforeLock": 0,
+  "postSlotsBeforeRelease": 0,
+  "preChromeCount": 0,
+  "postChromeCount": 0,
+  "foreignChromeMax": 0,
+  "lockCreatedByWrapper": true,
+  "lockHeldThroughout": true,
+  "lockHeldThroughoutOuterRun": true,
+  "lockMissingDuringRunCount": 0,
+  "outerLockMissingCount": 0,
+  "outerLockChecksCount": 182,
+  "lockReleased": true,
+  "lockExistsAfterRelease": false,
+  "scriptExitCode": 0,
+  "pageErrorsTotal": 0,
+  "contextsOpenAtEnd": 0,
+  "openContextsAfterClose": 0,
+  "contextLeakMax": 0,
+  "contextTrackingValid": true,
+  "probesPass": true,
+  "probes": {
+    "preLockAttempts": [
+      {
+        "mode": "kernel_step-38frame-41fca03-segmented-median-v2",
+        "method": "segmented-median-v2",
+        "deviationBasis": "current-median-vs-frozen-baseline-405bc22（非 post/pre 比值；post/pre 见 wrapper outerMeta.inLockPostDriftRatio）",
+        "label": "pre-lock-attempt-5-1",
+        "ts": "2026-12-25T07:36:21.737Z",
+        "endedAt": "2026-12-25T07:36:24.445Z",
+        "elapsedMs": 2708.34,
+        "frames": 38,
+        "rounds": 45,
+        "warmupRounds": 7,
+        "warmupConverged": true,
+        "warmupCvPct": 2.298,
+        "warmupCvMaxPct": 3,
+        "warmupMinRounds": 6,
+        "warmupCvWindow": 5,
+        "warmupMaxRounds": 20,
+        "warmupWindowValuesUs": [
+          15995.3,
+          15542.8,
+          15800,
+          15550.4,
+          16531.2
+        ],
+        "warmupMetric": "aggregate18Us",
+        "segmentCount": 9,
+        "passesPerSegment": 5,
+        "totalMeasuredPasses": 45,
+        "segmentAggregatesUs": [
+          15190,
+          15131.1,
+          15154.5,
+          15054.9,
+          14949.4,
+          15013.7,
+          15106.2,
+          15026.7,
+          14932.4
+        ],
+        "rawPassAggregateUs": [
+          15062.5,
+          14984.2,
+          15768,
+          15419.1,
+          14931.2,
+          15122.2,
+          15667.3,
+          15482.5,
+          15068.3,
+          14967.8,
+          14940,
+          15280.4,
+          15164.1,
+          15083.4,
+          15265.9,
+          14947.4,
+          14586.4,
+          15082.3,
+          15152.6,
+          15220.6,
+          14813.6,
+          15051.2,
+          14767.5,
+          15654,
+          15158.3,
+          15011.9,
+          14783.4,
+          15073.9,
+          15164,
+          15361.1,
+          15225.7,
+          15087.7,
+          15303.5,
+          14837.1,
+          15500.3,
+          15054.3,
+          14867.5,
+          15162.9,
+          15026.9,
+          19072.3,
+          15277.7,
+          15301.2,
+          14639.9,
+          14900.6,
+          14856.4
+        ],
+        "rawSegmentTimer9Us": [
+          [
+            4010.4,
+            3973.9,
+            4265.8,
+            4039.7,
+            3934.6
+          ],
+          [
+            3978.6,
+            4339,
+            4001.9,
+            3938.6,
+            3923.9
+          ],
+          [
+            3931,
+            4038,
+            4002.4,
+            3964.4,
+            4156.9
+          ],
+          [
+            4015.7,
+            3942.6,
+            3977.4,
+            4002.8,
+            3963.2
+          ],
+          [
+            3970.8,
+            4054.8,
+            3901.8,
+            4033.4,
+            3934.3
+          ],
+          [
+            4005.4,
+            3922.3,
+            3930.8,
+            4002.5,
+            4194.8
+          ],
+          [
+            4048.6,
+            3968.6,
+            4101.2,
+            3938.3,
+            4316.9
+          ],
+          [
+            4077,
+            3884.6,
+            3965.1,
+            4009,
+            3963.1
+          ],
+          [
+            4040.6,
+            4264.1,
+            3763,
+            3913.5,
+            3905.4
+          ]
+        ],
+        "segmentAggregateRatiosToWindowMedian": [
+          1.009,
+          1.0051,
+          1.0066,
+          1,
+          0.993,
+          0.9973,
+          1.0034,
+          0.9981,
+          0.9919
+        ],
+        "maxSegmentSpreadPct": 1.71,
+        "medianSegmentIntraCvPct": 1.708,
+        "current": {
+          "runs": 45,
+          "timer9MedUs": 3978.6,
+          "elixir3MedUs": 1812.9,
+          "deckUs": 5952.5,
+          "battleUs": 1810.9,
+          "idle16TotalUs": 7291.5,
+          "aggregate18Us": 15054.9
+        },
+        "baseline": {
+          "timer9MedUs": 4152.7,
+          "elixir3MedUs": 1905.7,
+          "idle16TotalUs": 7620.7,
+          "deckUs": 6220.1,
+          "battleUs": 1883.7,
+          "aggregate18Us": 15733.5
+        },
+        "ratios": {
+          "timer9MedUs": 0.9581,
+          "elixir3MedUs": 0.9513,
+          "idle16TotalUs": 0.9568,
+          "deckUs": 0.957,
+          "battleUs": 0.9614,
+          "aggregate18Us": 0.9569
+        },
+        "ratioValues": [
+          0.9581,
+          0.9513,
+          0.9568,
+          0.957,
+          0.9614,
+          0.9569
+        ],
+        "deviationsPct": {
+          "timer9MedUs": -4.2,
+          "elixir3MedUs": -4.9,
+          "idle16TotalUs": -4.3,
+          "deckUs": -4.3,
+          "battleUs": -3.9,
+          "aggregate18Us": -4.3
+        },
+        "primaryUs": 15054.9,
+        "maxDeviationPct": 4.9,
+        "thresholdPct": 25,
+        "hostLoadPctDuringProbe": 11.89,
+        "pass": true
+      }
+    ],
+    "preLock": {
+      "mode": "kernel_step-38frame-41fca03-segmented-median-v2",
+      "method": "segmented-median-v2",
+      "deviationBasis": "current-median-vs-frozen-baseline-405bc22（非 post/pre 比值；post/pre 见 wrapper outerMeta.inLockPostDriftRatio）",
+      "label": "pre-lock-attempt-5-1",
+      "ts": "2026-12-25T07:36:21.737Z",
+      "endedAt": "2026-12-25T07:36:24.445Z",
+      "elapsedMs": 2708.34,
+      "frames": 38,
+      "rounds": 45,
+      "warmupRounds": 7,
+      "warmupConverged": true,
+      "warmupCvPct": 2.298,
+      "warmupCvMaxPct": 3,
+      "warmupMinRounds": 6,
+      "warmupCvWindow": 5,
+      "warmupMaxRounds": 20,
+      "warmupWindowValuesUs": [
+        15995.3,
+        15542.8,
+        15800,
+        15550.4,
+        16531.2
+      ],
+      "warmupMetric": "aggregate18Us",
+      "segmentCount": 9,
+      "passesPerSegment": 5,
+      "totalMeasuredPasses": 45,
+      "segmentAggregatesUs": [
+        15190,
+        15131.1,
+        15154.5,
+        15054.9,
+        14949.4,
+        15013.7,
+        15106.2,
+        15026.7,
+        14932.4
+      ],
+      "rawPassAggregateUs": [
+        15062.5,
+        14984.2,
+        15768,
+        15419.1,
+        14931.2,
+        15122.2,
+        15667.3,
+        15482.5,
+        15068.3,
+        14967.8,
+        14940,
+        15280.4,
+        15164.1,
+        15083.4,
+        15265.9,
+        14947.4,
+        14586.4,
+        15082.3,
+        15152.6,
+        15220.6,
+        14813.6,
+        15051.2,
+        14767.5,
+        15654,
+        15158.3,
+        15011.9,
+        14783.4,
+        15073.9,
+        15164,
+        15361.1,
+        15225.7,
+        15087.7,
+        15303.5,
+        14837.1,
+        15500.3,
+        15054.3,
+        14867.5,
+        15162.9,
+        15026.9,
+        19072.3,
+        15277.7,
+        15301.2,
+        14639.9,
+        14900.6,
+        14856.4
+      ],
+      "rawSegmentTimer9Us": [
+        [
+          4010.4,
+          3973.9,
+          4265.8,
+          4039.7,
+          3934.6
+        ],
+        [
+          3978.6,
+          4339,
+          4001.9,
+          3938.6,
+          3923.9
+        ],
+        [
+          3931,
+          4038,
+          4002.4,
+          3964.4,
+          4156.9
+        ],
+        [
+          4015.7,
+          3942.6,
+          3977.4,
+          4002.8,
+          3963.2
+        ],
+        [
+          3970.8,
+          4054.8,
+          3901.8,
+          4033.4,
+          3934.3
+        ],
+        [
+          4005.4,
+          3922.3,
+          3930.8,
+          4002.5,
+          4194.8
+        ],
+        [
+          4048.6,
+          3968.6,
+          4101.2,
+          3938.3,
+          4316.9
+        ],
+        [
+          4077,
+          3884.6,
+          3965.1,
+          4009,
+          3963.1
+        ],
+        [
+          4040.6,
+          4264.1,
+          3763,
+          3913.5,
+          3905.4
+        ]
+      ],
+      "segmentAggregateRatiosToWindowMedian": [
+        1.009,
+        1.0051,
+        1.0066,
+        1,
+        0.993,
+        0.9973,
+        1.0034,
+        0.9981,
+        0.9919
+      ],
+      "maxSegmentSpreadPct": 1.71,
+      "medianSegmentIntraCvPct": 1.708,
+      "current": {
+        "runs": 45,
+        "timer9MedUs": 3978.6,
+        "elixir3MedUs": 1812.9,
+        "deckUs": 5952.5,
+        "battleUs": 1810.9,
+        "idle16TotalUs": 7291.5,
+        "aggregate18Us": 15054.9
+      },
+      "baseline": {
+        "timer9MedUs": 4152.7,
+        "elixir3MedUs": 1905.7,
+        "idle16TotalUs": 7620.7,
+        "deckUs": 6220.1,
+        "battleUs": 1883.7,
+        "aggregate18Us": 15733.5
+      },
+      "ratios": {
+        "timer9MedUs": 0.9581,
+        "elixir3MedUs": 0.9513,
+        "idle16TotalUs": 0.9568,
+        "deckUs": 0.957,
+        "battleUs": 0.9614,
+        "aggregate18Us": 0.9569
+      },
+      "ratioValues": [
+        0.9581,
+        0.9513,
+        0.9568,
+        0.957,
+        0.9614,
+        0.9569
+      ],
+      "deviationsPct": {
+        "timer9MedUs": -4.2,
+        "elixir3MedUs": -4.9,
+        "idle16TotalUs": -4.3,
+        "deckUs": -4.3,
+        "battleUs": -3.9,
+        "aggregate18Us": -4.3
+      },
+      "primaryUs": 15054.9,
+      "maxDeviationPct": 4.9,
+      "thresholdPct": 25,
+      "hostLoadPctDuringProbe": 11.89,
+      "pass": true
+    },
+    "preWindow": {
+      "mode": "kernel_step-38frame-41fca03-segmented-median-v2",
+      "method": "segmented-median-v2",
+      "deviationBasis": "current-median-vs-frozen-baseline-405bc22（非 post/pre 比值；post/pre 见 wrapper outerMeta.inLockPostDriftRatio）",
+      "label": "pre-window-attempt-5",
+      "ts": "2026-12-25T07:36:25.033Z",
+      "endedAt": "2026-12-25T07:36:27.585Z",
+      "elapsedMs": 2551.74,
+      "frames": 38,
+      "rounds": 45,
+      "warmupRounds": 6,
+      "warmupConverged": true,
+      "warmupCvPct": 1.221,
+      "warmupCvMaxPct": 3,
+      "warmupMinRounds": 6,
+      "warmupCvWindow": 5,
+      "warmupMaxRounds": 20,
+      "warmupWindowValuesUs": [
+        15311,
+        15215.2,
+        15078.3,
+        15233.8,
+        14787.8
+      ],
+      "warmupMetric": "aggregate18Us",
+      "segmentCount": 9,
+      "passesPerSegment": 5,
+      "totalMeasuredPasses": 45,
+      "segmentAggregatesUs": [
+        15008.6,
+        14915.9,
+        14948.5,
+        15085.4,
+        14849.4,
+        14943.9,
+        14917.2,
+        15021.7,
+        14930.9
+      ],
+      "rawPassAggregateUs": [
+        14975.3,
+        15022,
+        15079.3,
+        15025.4,
+        15003.8,
+        14814.3,
+        14892,
+        14940.2,
+        15358,
+        14967.1,
+        14893.9,
+        14972.3,
+        14918.9,
+        15322.1,
+        15051,
+        14995.8,
+        14891.7,
+        15088.9,
+        15230.6,
+        15233.9,
+        14891.7,
+        14902.2,
+        14924.3,
+        16025.4,
+        14785.8,
+        15279.4,
+        14933,
+        14852.7,
+        15054.3,
+        15077.5,
+        15032.9,
+        14872,
+        15036.1,
+        14818.9,
+        15055.8,
+        15136.6,
+        14874.1,
+        15010.6,
+        15189.7,
+        14943.9,
+        14992.8,
+        14934.7,
+        15045.3,
+        15015.4,
+        14607.4
+      ],
+      "rawSegmentTimer9Us": [
+        [
+          3878.4,
+          3978,
+          4097.3,
+          3963.4,
+          3959.6
+        ],
+        [
+          3926,
+          3911.5,
+          3935,
+          4137.6,
+          3927.6
+        ],
+        [
+          3949.9,
+          3932.2,
+          3955,
+          3973.5,
+          3996
+        ],
+        [
+          3997.6,
+          3895.9,
+          3981.5,
+          3922,
+          3968.3
+        ],
+        [
+          3978.2,
+          3975.6,
+          3957,
+          3930,
+          3907.1
+        ],
+        [
+          4046.2,
+          3974.1,
+          3918.4,
+          4047.8,
+          3919.7
+        ],
+        [
+          3933.2,
+          3908.9,
+          4055.6,
+          3925.3,
+          3958
+        ],
+        [
+          4127.1,
+          3945.8,
+          3981.3,
+          3922.6,
+          4013.3
+        ],
+        [
+          3997.9,
+          3912.9,
+          3925.8,
+          3928.3,
+          3732
+        ]
+      ],
+      "segmentAggregateRatiosToWindowMedian": [
+        1.0042,
+        0.998,
+        1.0002,
+        1.0093,
+        0.9936,
+        0.9999,
+        0.9981,
+        1.0051,
+        0.999
+      ],
+      "maxSegmentSpreadPct": 1.58,
+      "medianSegmentIntraCvPct": 0.966,
+      "current": {
+        "runs": 45,
+        "timer9MedUs": 3957,
+        "elixir3MedUs": 1814.6,
+        "deckUs": 5931.4,
+        "battleUs": 1777.4,
+        "idle16TotalUs": 7237,
+        "aggregate18Us": 14945.8
+      },
+      "baseline": {
+        "timer9MedUs": 4152.7,
+        "elixir3MedUs": 1905.7,
+        "idle16TotalUs": 7620.7,
+        "deckUs": 6220.1,
+        "battleUs": 1883.7,
+        "aggregate18Us": 15733.5
+      },
+      "ratios": {
+        "timer9MedUs": 0.9529,
+        "elixir3MedUs": 0.9522,
+        "idle16TotalUs": 0.9497,
+        "deckUs": 0.9536,
+        "battleUs": 0.9436,
+        "aggregate18Us": 0.9499
+      },
+      "ratioValues": [
+        0.9529,
+        0.9522,
+        0.9497,
+        0.9536,
+        0.9436,
+        0.9499
+      ],
+      "deviationsPct": {
+        "timer9MedUs": -4.7,
+        "elixir3MedUs": -4.8,
+        "idle16TotalUs": -5,
+        "deckUs": -4.6,
+        "battleUs": -5.6,
+        "aggregate18Us": -5
+      },
+      "primaryUs": 14945.8,
+      "maxDeviationPct": 5.6,
+      "thresholdPct": 25,
+      "hostLoadPctDuringProbe": 8.09,
+      "pass": true
+    },
+    "postWindow": {
+      "mode": "kernel_step-38frame-41fca03-segmented-median-v2",
+      "method": "segmented-median-v2",
+      "deviationBasis": "current-median-vs-frozen-baseline-405bc22（非 post/pre 比值；post/pre 见 wrapper outerMeta.inLockPostDriftRatio）",
+      "label": "post-window-attempt-5",
+      "ts": "2026-12-25T07:42:32.228Z",
+      "endedAt": "2026-12-25T07:42:35.117Z",
+      "elapsedMs": 2889.47,
+      "frames": 38,
+      "rounds": 45,
+      "warmupRounds": 6,
+      "warmupConverged": true,
+      "warmupCvPct": 1.708,
+      "warmupCvMaxPct": 3,
+      "warmupMinRounds": 6,
+      "warmupCvWindow": 5,
+      "warmupMaxRounds": 20,
+      "warmupWindowValuesUs": [
+        17584,
+        17097.3,
+        17197.2,
+        17757.9,
+        16986
+      ],
+      "warmupMetric": "aggregate18Us",
+      "segmentCount": 9,
+      "passesPerSegment": 5,
+      "totalMeasuredPasses": 45,
+      "segmentAggregatesUs": [
+        17051.3,
+        16984.7,
+        16965.5,
+        16758.1,
+        16925.4,
+        17072.4,
+        16873.7,
+        16923.6,
+        16904
+      ],
+      "rawPassAggregateUs": [
+        17283.1,
+        16873.7,
+        17449.2,
+        17305.2,
+        17051.3,
+        16916.3,
+        17117.1,
+        16519.6,
+        17182.7,
+        17418.2,
+        16974.7,
+        17078.6,
+        16811.5,
+        16816.5,
+        16994.4,
+        17217.9,
+        16737,
+        16820.9,
+        16677.9,
+        16939.7,
+        16756.6,
+        16860.5,
+        17383.4,
+        16870,
+        17066,
+        16883.2,
+        17041.9,
+        17315.8,
+        17111.4,
+        17110.5,
+        17262.6,
+        16877.1,
+        17016.8,
+        16987.2,
+        16830.8,
+        17096.4,
+        16789.1,
+        16869.9,
+        16604.3,
+        17120.1,
+        17410.4,
+        16799.2,
+        16924.2,
+        16748.7,
+        16978.1
+      ],
+      "rawSegmentTimer9Us": [
+        [
+          4537.6,
+          4453.4,
+          4449.4,
+          4592.7,
+          4516.3
+        ],
+        [
+          4481.3,
+          4437.4,
+          4444.2,
+          4545.7,
+          4659
+        ],
+        [
+          4442.9,
+          4474,
+          4419.2,
+          4434.7,
+          4429.9
+        ],
+        [
+          4725.4,
+          4434.9,
+          4417.9,
+          4409.9,
+          4621.8
+        ],
+        [
+          4422.4,
+          4541.3,
+          4605.2,
+          4428.3,
+          4604.1
+        ],
+        [
+          4441.8,
+          4461.5,
+          4531.5,
+          4523.4,
+          4477.3
+        ],
+        [
+          4514.1,
+          4429,
+          4537.9,
+          4399.7,
+          4420.4
+        ],
+        [
+          4629.3,
+          4473.5,
+          4630.7,
+          4382.1,
+          4572.5
+        ],
+        [
+          4459.8,
+          4419.9,
+          4498.2,
+          4421.9,
+          4525.7
+        ]
+      ],
+      "segmentAggregateRatiosToWindowMedian": [
+        1.0055,
+        1.0016,
+        1.0005,
+        0.9882,
+        0.9981,
+        1.0068,
+        0.9951,
+        0.998,
+        0.9968
+      ],
+      "maxSegmentSpreadPct": 1.86,
+      "medianSegmentIntraCvPct": 1.146,
+      "current": {
+        "runs": 45,
+        "timer9MedUs": 4477.3,
+        "elixir3MedUs": 2037.9,
+        "deckUs": 6745.3,
+        "battleUs": 2014.8,
+        "idle16TotalUs": 8197.5,
+        "aggregate18Us": 16957.6
+      },
+      "baseline": {
+        "timer9MedUs": 4152.7,
+        "elixir3MedUs": 1905.7,
+        "idle16TotalUs": 7620.7,
+        "deckUs": 6220.1,
+        "battleUs": 1883.7,
+        "aggregate18Us": 15733.5
+      },
+      "ratios": {
+        "timer9MedUs": 1.0782,
+        "elixir3MedUs": 1.0694,
+        "idle16TotalUs": 1.0757,
+        "deckUs": 1.0844,
+        "battleUs": 1.0696,
+        "aggregate18Us": 1.0778
+      },
+      "ratioValues": [
+        1.0782,
+        1.0694,
+        1.0757,
+        1.0844,
+        1.0696,
+        1.0778
+      ],
+      "deviationsPct": {
+        "timer9MedUs": 7.8,
+        "elixir3MedUs": 6.9,
+        "idle16TotalUs": 7.6,
+        "deckUs": 8.4,
+        "battleUs": 7,
+        "aggregate18Us": 7.8
+      },
+      "primaryUs": 16957.6,
+      "maxDeviationPct": 8.4,
+      "thresholdPct": 25,
+      "hostLoadPctDuringProbe": 7.99,
+      "pass": true
+    },
+    "outerPreCpu": {
+      "mode": "node-cpu-workload-fixed-segmented-median-v2",
+      "method": "segmented-median-v2",
+      "label": "outer-pre-cpu-attempt-5",
+      "ts": "2026-12-25T07:36:15.991Z",
+      "endedAt": "2026-12-25T07:36:16.117Z",
+      "elapsedMs": 125.94,
+      "iterations": 20000000,
+      "aluIterationsPerPass": 1000000,
+      "scanPassesPerPass": 4,
+      "workArrayLength": 8192,
+      "segmentCount": 9,
+      "passesPerSegment": 5,
+      "warmupRounds": 7,
+      "warmupConverged": true,
+      "warmupCvPct": 0.344,
+      "warmupMinRounds": 4,
+      "warmupMaxRounds": 12,
+      "warmupCvWindow": 3,
+      "warmupCvMaxPct": 3,
+      "warmupWindowValuesMs": [
+        2.028,
+        2.019,
+        2.011
+      ],
+      "timesMs": [
+        2.018,
+        2.009,
+        2.012,
+        2.011,
+        2.016,
+        2.024,
+        2.024,
+        2.033,
+        2.015
+      ],
+      "segmentPassTimesMs": [
+        [
+          2.043,
+          2.025,
+          2.011,
+          2.005,
+          2.018
+        ],
+        [
+          2.017,
+          2.023,
+          2.005,
+          2,
+          2.009
+        ],
+        [
+          2.012,
+          2.003,
+          2.018,
+          2.017,
+          2.012
+        ],
+        [
+          2.004,
+          2.013,
+          2.059,
+          1.984,
+          2.011
+        ],
+        [
+          2.016,
+          2.009,
+          2.014,
+          2.024,
+          2.016
+        ],
+        [
+          2.014,
+          2.005,
+          2.029,
+          2.043,
+          2.024
+        ],
+        [
+          2.053,
+          2.002,
+          2.009,
+          2.024,
+          2.034
+        ],
+        [
+          2.046,
+          2.044,
+          2.015,
+          2.012,
+          2.033
+        ],
+        [
+          1.998,
+          2.015,
+          2.019,
+          2.015,
+          2.023
+        ]
+      ],
+      "segmentMediansMs": [
+        2.018,
+        2.009,
+        2.012,
+        2.011,
+        2.016,
+        2.024,
+        2.024,
+        2.033,
+        2.015
+      ],
+      "primaryMs": 2.016,
+      "primaryUs": 2016,
+      "maxDeviationPct": 0.84,
+      "thresholdPct": 25,
+      "hostLoadPctDuringProbe": 17.96,
+      "pass": true
+    },
+    "outerPostCpu": {
+      "mode": "node-cpu-workload-fixed-segmented-median-v2",
+      "method": "segmented-median-v2",
+      "label": "outer-post-cpu-attempt-5",
+      "ts": "2026-12-25T07:42:35.221Z",
+      "endedAt": "2026-12-25T07:42:35.347Z",
+      "elapsedMs": 125.86,
+      "iterations": 20000000,
+      "aluIterationsPerPass": 1000000,
+      "scanPassesPerPass": 4,
+      "workArrayLength": 8192,
+      "segmentCount": 9,
+      "passesPerSegment": 5,
+      "warmupRounds": 7,
+      "warmupConverged": true,
+      "warmupCvPct": 0.517,
+      "warmupMinRounds": 4,
+      "warmupMaxRounds": 12,
+      "warmupCvWindow": 3,
+      "warmupCvMaxPct": 3,
+      "warmupWindowValuesMs": [
+        2.225,
+        2.252,
+        2.246
+      ],
+      "timesMs": [
+        2.114,
+        2.015,
+        1.997,
+        2.014,
+        1.994,
+        1.988,
+        1.968,
+        1.962,
+        1.975
+      ],
+      "segmentPassTimesMs": [
+        [
+          2.21,
+          2.16,
+          2.114,
+          2.074,
+          2.04
+        ],
+        [
+          2.029,
+          2.02,
+          2.015,
+          2.005,
+          1.995
+        ],
+        [
+          1.994,
+          1.988,
+          1.997,
+          2.005,
+          2.045
+        ],
+        [
+          1.986,
+          2.014,
+          2.025,
+          2.026,
+          2.012
+        ],
+        [
+          2.018,
+          2.034,
+          1.988,
+          1.994,
+          1.988
+        ],
+        [
+          1.988,
+          1.989,
+          1.988,
+          1.987,
+          1.982
+        ],
+        [
+          1.988,
+          1.987,
+          1.968,
+          1.965,
+          1.963
+        ],
+        [
+          1.957,
+          1.962,
+          1.961,
+          1.972,
+          1.97
+        ],
+        [
+          1.971,
+          1.97,
+          1.975,
+          1.975,
+          2.013
+        ]
+      ],
+      "segmentMediansMs": [
+        2.114,
+        2.015,
+        1.997,
+        2.014,
+        1.994,
+        1.988,
+        1.968,
+        1.962,
+        1.975
+      ],
+      "primaryMs": 1.994,
+      "primaryUs": 1994,
+      "maxDeviationPct": 6.02,
+      "thresholdPct": 25,
+      "hostLoadPctDuringProbe": 12.58,
+      "pass": true
+    },
+    "policy": {
+      "drainTimeoutMs": 1200000,
+      "drainIntervalMs": 15000,
+      "drainConfirmRounds": 2,
+      "drainConfirmGapMs": 5000,
+      "postChromeDrainMaxMs": 15000,
+      "preLockProbeMaxAttempts": 3,
+      "preLockProbeMaxDeviationPct": 25,
+      "postProbeRunsFixed": 1,
+      "probeRatioMin": 0.75,
+      "probeRatioMax": 1.25,
+      "driftRatioMin": 0.75,
+      "driftRatioMax": 1.25,
+      "maxLoadPct": 60,
+      "probeMethod": "segmented-median-v2",
+      "probeMethodFrozenRules": {
+        "methodId": "segmented-median-v2",
+        "wasmVersion": "41fca03",
+        "segmentCount": 9,
+        "passesPerSegment": 5,
+        "warmupMinRounds": 6,
+        "warmupMaxRounds": 20,
+        "warmupCvWindow": 5,
+        "warmupCvMax": 0.03,
+        "thresholdPct": 25
+      },
+      "cpuProbeMethodFrozenRules": {
+        "methodId": "segmented-median-v2",
+        "segmentCount": 9,
+        "passesPerSegment": 5,
+        "aluIterationsPerPass": 1000000,
+        "scanPassesPerPass": 4,
+        "workArrayLength": 8192,
+        "workSeed": 2654435769,
+        "warmupMinRounds": 4,
+        "warmupMaxRounds": 12,
+        "warmupCvWindow": 3,
+        "warmupCvMax": 0.03,
+        "thresholdPct": 25
+      },
+      "minSampleCounts": {
+        "cold-deck": 8,
+        "cold-battle": 8,
+        "steady-deck": 16,
+        "steady-battle": 16
+      }
+    }
+  },
+  "outerCpuProbeTransport": {
+    "isolation": "fresh-node-child-process",
+    "pre": {
+      "childPid": 33272,
+      "exitCode": 0,
+      "ok": true
+    },
+    "post": {
+      "childPid": 30112,
+      "exitCode": 0,
+      "ok": true
+    }
+  },
+  "outerCpuProbeFailure": null,
+  "inLockPostDriftRatio": 1.1346,
+  "outerPostDriftRatio": 0.9891,
+  "postDriftRatio": 1.1346,
+  "allLoadsOk": true,
+  "maxLoadPctObserved": 8.47,
+  "functionalPass": true,
+  "sampleCounts": {
+    "cold-deck": 16,
+    "cold-battle": 16,
+    "steady-deck": 32,
+    "steady-battle": 32
+  },
+  "fatalError": null,
+  "windowValid": true,
+  "windowValidFailedChecks": [],
+  "windowValidChecks": {
+    "drainTimedOutFalse": true,
+    "slotsBeforeLockZero": true,
+    "preSlotsBeforeLockZero": true,
+    "preChromeCountZero": true,
+    "postChromeCountZero": true,
+    "lockCreatedByWrapper": true,
+    "lockHeldThroughout": true,
+    "lockMissingDuringRunCountZero": true,
+    "lockReleased": true,
+    "lockExistsAfterReleaseFalse": true,
+    "postSlotsBeforeReleaseZero": true,
+    "contextsClosedCleanly": true,
+    "foreignChromeMaxZero": true,
+    "foreignAccountingConsistent": true,
+    "scriptExitCodeZero": true,
+    "pageErrorsTotalZero": true,
+    "functionalPass": true,
+    "probesPass": true,
+    "preWindowProbeWithin25Pct": true,
+    "postWindowProbeWithin25Pct": true,
+    "preLockProbeWithinThreshold": true,
+    "postDriftWithinThreshold": true,
+    "allLoadsOk": true,
+    "sampleCountsMeetMinimum": true
+  },
+  "postChromeDrainWaitMs": 312,
+  "foreignCheckCount": 48,
+  "foreignProcessListFailureCount": 0,
+  "foreignAccountingConsistent": true,
+  "servedIntegrityNote": "内存快照 HTTP 服务 sha 核对见 runner 侧记录；构建 sha 与 served sha 由 server 侧强一致保证。",
+  "runnerEnvironment": {
+    "chromeVersion": "159.0.8154.113",
+    "chromeExecutable": "C:/Program Files/Google/Chrome/Application/chrome.exe",
+    "host": {
+      "platform": "win32",
+      "release": "v24.15.0",
+      "node": "v24.15.0",
+      "arch": "x64",
+      "cpuModel": "AMD Ryzen 7 5800H with Radeon Graphics         ",
+      "cpuCount": 16,
+      "totalMemGB": 20.92
+    },
+    "gpuVendor": "Google Inc. (AMD)",
+    "gpuRenderer": "ANGLE (AMD, AMD Radeon(TM) Graphics (0x00001638) Direct3D11 vs_5_0 ps_5_0, D3D11)"
+  },
+  "gameCommit": "e75e363eb4ff01a8574707dbf6c0f57016a02f76",
+  "baselineIntegrityAfter": {
+    "typoraRoot": "D:\\Projects2027\\lowpoly-game\\typora-wt-audit",
+    "head": "c8b2f0486828f30492b4a9345bcd1f486a4a868e",
+    "expectedCommit": "c8b2f0486828f30492b4a9345bcd1f486a4a868e",
+    "commitMatch": true,
+    "gitStatusClean": true,
+    "gitStatusPorcelain": "",
+    "wasmPath": "D:\\Projects2027\\lowpoly-game\\typora-wt-audit\\layout-kernel\\dist\\layout_kernel.wasm",
+    "wasmBytes": 733959,
+    "expectedWasmBytes": 733959,
+    "wasmBytesMatch": true,
+    "wasmSha256": "28cc01e7387ea27a22fe581b456ca1b26e40621e09df467405ce40ef5841c526",
+    "expectedWasmSha256": "28cc01e7387ea27a22fe581b456ca1b26e40621e09df467405ce40ef5841c526",
+    "wasmSha256Match": true,
+    "ok": true
+  },
+  "lockReleaseInfo": {
+    "ok": true,
+    "lockReleased": true,
+    "releasedTo": "D:\\Projects2027\\lowpoly-game\\.team\\chrome.lock.released-1798184555118",
+    "releasedFileName": "chrome.lock.released-1798184555118",
+    "lockExistsAfterRelease": false
+  },
+  "preLockProbeRequired": true
+}
