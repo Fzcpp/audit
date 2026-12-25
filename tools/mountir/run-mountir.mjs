@@ -28,6 +28,7 @@ import {
   buildMountirMeasurementBundle,
   renderMeasurementBundleMarkdown,
   MOUNTIR_MEASUREMENT_BUNDLE_SCHEMA_VERSION,
+  MOUNTIR_REFERENCE_WINDOW_DECLARATION,
 } from './mountir-bundle.mjs';
 import {
   buildResultsBootPrewarmSummary,
@@ -35,6 +36,18 @@ import {
   findBootPrewarmBoundaryViolations,
   resultsRequireBootPrewarm,
 } from './boot-prewarm-manifest.mjs';
+import { buildAuditGlCounterInitScript } from '../gl-gate/gl-counter-init.mjs';
+import { compareWrapperPixels } from '../gl-gate/baseline-integration.mjs';
+import {
+  MOUNTIR_M1_GL_ARM_SCHEMA_VERSION,
+  MOUNTIR_M1_GL_ARM_KIND,
+  M1_GL_ARM_NOT_MEASURED_CODE,
+  M1_GL_ARM_NOT_MEASURED_REASONS,
+  MOUNTIR_GL_COUNTING_ATTESTATION,
+  normalizeM1GlArmDprEvidence,
+  summarizeGlDrawFrames,
+  evaluateM1GlArm,
+} from './m1-gl-scroll-arms.mjs';
 
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -122,6 +135,18 @@ export const TEX_SUB_IMAGE_2D_PROBE_INIT_SCRIPT = `(() => {
     window.__mountIRTexSubImage2DProbe = probe;
   } catch {}
 })();`;
+
+// M336: glDraw arm counter wrapper. Installed via addInitScript WITHOUT automatic prototype /
+// getContext patching: the mountIR prototype renderer installs its own per-instance GL counters
+// at boot, so the runner wraps the renderer's WebGL2 context AFTER page boot via
+// window.__auditGlGate.wrapContext(gl, { mode: 'instance' }) and injects uiPass begin/end marks
+// around renderer.renderFrame (m1-evidence-adapter attributes draws inside uiPassDepth>0 to
+// glDrawCallsUi; draws at uiPassDepth==0 are excluded into otherDrawCalls).
+export const GL_COUNTER_INIT_SCRIPT = buildAuditGlCounterInitScript({
+  patchPrototype: false,
+  patchGetContext: false,
+  autoWrapPrototype: false,
+});
 
 const MIME = Object.freeze({
   '.html': 'text/html; charset=utf-8',
@@ -990,6 +1015,330 @@ async function runScroll(browser, origin, dpr, shotDirTarget, PNG, pageSetup) {
   }
 }
 
+// ---------------- M336: glDraw arm (battleNoBackdrop) + non-gate scroll UI-draw disclosure ----------------
+
+const M1_GL_ARM_FRAMES = 30;
+
+async function runGlArmBattlePage(browser, origin, dpr, pageSetup, { wrapperOn = false, frames = M1_GL_ARM_FRAMES } = {}) {
+  const context = await browser.newContext({ viewport: { width: 390, height: 844 }, deviceScaleFactor: dpr });
+  const page = await context.newPage();
+  const pageErrors = [];
+  page.on('pageerror', (err) => pageErrors.push(String(err && err.message ? err.message : err)));
+  if (wrapperOn) await page.addInitScript(GL_COUNTER_INIT_SCRIPT);
+  await page.route('**/*', (route) => {
+    const u = route.request().url();
+    if (u.startsWith('http://127.0.0.1:') || u.startsWith('data:') || u.startsWith('blob:')) return route.continue();
+    return route.abort();
+  });
+  try {
+    await page.goto(`${origin}${pageSetup.protoPath}`, { waitUntil: 'load' });
+    await page.waitForFunction(() => window.__mountIRReady === true || Boolean(window.__mountIRBootError), null, { timeout: 30000 });
+    const bootError = await page.evaluate(() => window.__mountIRBootError || null);
+    if (bootError) throw new Error(`prototype page boot failed (m1-gl-arm battle): ${bootError}`);
+    const out = await page.evaluate(async ({ wrapperOn: on, frames: frameCount }) => {
+      const harness = window.__mountIR;
+      const api = on ? window.__auditGlGate : null;
+      const renderer = harness.renderer;
+      let selfCheck = null;
+      let wrapperStatus = null;
+      let wrapperError = null;
+      if (on) {
+        try {
+          api.wrapContext(renderer.gl, { mode: 'instance' });
+          wrapperStatus = api.status();
+          selfCheck = api.wrapSelfCheck(renderer.gl);
+        } catch (err) {
+          wrapperError = String(err && err.message ? err.message : err);
+        }
+      }
+      const bundle = harness.presets.hud();
+      const instances = harness.presets.hudInstances({ handCount: 5 });
+      harness.mountIR(bundle, instances, { dpr: window.devicePixelRatio || 1 });
+      for (let w = 0; w < 2; w += 1) {
+        await new Promise((resolve) => requestAnimationFrame((ts) => {
+          renderer.renderFrame('m1-gl-arm-warmup', { syncGpu: false, rafTimestamp: ts });
+          resolve();
+        }));
+      }
+      const uiPassFrames = [];
+      const perFrame = [];
+      for (let i = 0; i < frameCount; i += 1) {
+        const step = await new Promise((resolve) => requestAnimationFrame((ts) => {
+          let summary;
+          let snap = null;
+          if (on && api) {
+            api.resetCounters();
+            api.beginUiPass('batch');
+            try {
+              summary = renderer.renderFrame('m1-gl-arm-battle-ui', { syncGpu: false, rafTimestamp: ts });
+            } finally {
+              api.endUiPass();
+            }
+            snap = api.snapshotCounters();
+          } else {
+            summary = renderer.renderFrame('m1-gl-arm-battle-ui', { syncGpu: false, rafTimestamp: ts });
+          }
+          resolve({ summary, snap });
+        }));
+        if (on) uiPassFrames.push(step.snap);
+        perFrame.push({
+          drawMs: step.summary.drawMs,
+          frameMs: step.summary.frameMs,
+          drawCallsTotal: step.summary.drawCallsTotal,
+          instancesDrawn: step.summary.instancesDrawn,
+        });
+      }
+      const logicalBoxes = harness.drawPlan.getLogicalBoxes().map((b, idx) => ({
+        id: `${b.componentKey || 'box'}::${b.primMode ?? 0}::${idx}`,
+        x: b.rect[0],
+        y: b.rect[1],
+        width: b.rect[2] - b.rect[0],
+        height: b.rect[3] - b.rect[1],
+      }));
+      const roundedBoxes = logicalBoxes.map((b) => [
+        b.id,
+        Math.round(b.x * 1e4) / 1e4,
+        Math.round(b.y * 1e4) / 1e4,
+        Math.round(b.width * 1e4) / 1e4,
+        Math.round(b.height * 1e4) / 1e4,
+      ]);
+      const trajectoryEndState = {
+        scenario: 'battleNoBackdrop',
+        frames: frameCount,
+        componentCount: harness.drawPlan.components.length,
+        instanceCount: instances.length,
+        drawSegments: harness.drawPlan.getDrawSegments().length,
+        logicalBoxes: roundedBoxes,
+      };
+      let uiPassDepthBalanced = false;
+      let identitiesOk = false;
+      let otherDrawCallsTotal = 0;
+      let uiDrawCallsTotal = 0;
+      if (on && api) {
+        uiPassDepthBalanced = api.isUiPassDepthBalanced() === true;
+        let allOk = uiPassFrames.length === frameCount;
+        for (const snap of uiPassFrames) {
+          if (!snap || snap.uiPassDepth !== 0 || snap.uiPassDepthBalanced === false) allOk = false;
+          try {
+            const ids = api.checkCounterIdentities(snap);
+            if (!Object.keys(ids).every((k) => ids[k] === true)) allOk = false;
+          } catch {
+            allOk = false;
+          }
+          if (snap && Number.isInteger(snap.otherDrawCalls)) otherDrawCallsTotal += snap.otherDrawCalls;
+          if (snap && Number.isInteger(snap.glDrawCallsUi)) uiDrawCallsTotal += snap.glDrawCallsUi;
+        }
+        identitiesOk = allOk;
+      }
+      return {
+        selfCheck,
+        wrapperStatus,
+        wrapperError,
+        uiPassFrames,
+        perFrame,
+        boxes: logicalBoxes,
+        trajectoryEndState,
+        uiPassDepthBalanced,
+        identitiesOk,
+        otherDrawCallsTotal,
+        uiDrawCallsTotal,
+      };
+    }, { wrapperOn, frames });
+    await page.evaluate(() => new Promise((resolve) => requestAnimationFrame(() => resolve(null))));
+    const screenshotPng = await page.screenshot({ type: 'png' });
+    return { ...out, pageErrors, screenshotPng };
+  } finally {
+    await context.close();
+  }
+}
+
+async function runGlArmScrollPage(browser, origin, dpr, pageSetup) {
+  const context = await browser.newContext({ viewport: { width: 390, height: 844 }, deviceScaleFactor: dpr });
+  const page = await context.newPage();
+  const pageErrors = [];
+  page.on('pageerror', (err) => pageErrors.push(String(err && err.message ? err.message : err)));
+  await page.addInitScript(GL_COUNTER_INIT_SCRIPT);
+  await page.route('**/*', (route) => {
+    const u = route.request().url();
+    if (u.startsWith('http://127.0.0.1:') || u.startsWith('data:') || u.startsWith('blob:')) return route.continue();
+    return route.abort();
+  });
+  try {
+    await page.goto(`${origin}${pageSetup.protoPath}`, { waitUntil: 'load' });
+    await page.waitForFunction(() => window.__mountIRReady === true || Boolean(window.__mountIRBootError), null, { timeout: 30000 });
+    const bootError = await page.evaluate(() => window.__mountIRBootError || null);
+    if (bootError) throw new Error(`prototype page boot failed (m1-gl-arm scroll): ${bootError}`);
+    const out = await page.evaluate(async () => {
+      const harness = window.__mountIR;
+      const api = window.__auditGlGate;
+      const renderer = harness.renderer;
+      let selfCheck = null;
+      let wrapperStatus = null;
+      let wrapperError = null;
+      try {
+        api.wrapContext(renderer.gl, { mode: 'instance' });
+        wrapperStatus = api.status();
+        selfCheck = api.wrapSelfCheck(renderer.gl);
+      } catch (err) {
+        wrapperError = String(err && err.message ? err.message : err);
+      }
+      const origRender = renderer.renderFrame;
+      const frames = [];
+      let capture = false;
+      renderer.renderFrame = function (reason) {
+        if (!capture || reason !== 'deck-scroll-geometry-offset') return origRender.apply(renderer, arguments);
+        api.resetCounters();
+        api.beginUiPass('batch');
+        let summary;
+        try {
+          summary = origRender.apply(renderer, arguments);
+        } finally {
+          api.endUiPass();
+        }
+        frames.push(api.snapshotCounters());
+        return summary;
+      };
+      let scenario = null;
+      let scenarioError = null;
+      capture = true;
+      try {
+        scenario = await harness.runScrollScenario({ frames: 30, travelPx: 120 });
+      } catch (err) {
+        scenarioError = String(err && err.message ? err.message : err);
+      } finally {
+        capture = false;
+        renderer.renderFrame = origRender;
+      }
+      let uiPassDepthBalanced = false;
+      try {
+        uiPassDepthBalanced = api.isUiPassDepthBalanced() === true;
+      } catch {}
+      return {
+        selfCheck,
+        wrapperStatus,
+        wrapperError,
+        scenarioError,
+        uiPassFrames: frames,
+        capturedFrames: frames.length,
+        expectedFrames: scenario ? scenario.framesCount : 30,
+        uiPassDepthBalanced,
+        scenario: scenario
+          ? {
+            scenario: scenario.scenario,
+            framesCount: scenario.framesCount,
+            travelPx: scenario.travelPx,
+            drawMsMean: scenario.drawMsStats ? scenario.drawMsStats.mean : null,
+          }
+          : null,
+      };
+    });
+    return { ...out, pageErrors };
+  } finally {
+    await context.close();
+  }
+}
+
+async function runM1GlArm(browser, origin, dprs, pageSetup, PNG) {
+  const byDpr = {};
+  const scrollByDpr = {};
+  for (const dpr of dprs) {
+    const dprKey = String(dpr);
+    const off = await runGlArmBattlePage(browser, origin, dpr, pageSetup, { wrapperOn: false, frames: M1_GL_ARM_FRAMES });
+    const on = await runGlArmBattlePage(browser, origin, dpr, pageSetup, { wrapperOn: true, frames: M1_GL_ARM_FRAMES });
+    let pixelComparison = null;
+    try {
+      const offPixels = PNG.sync.read(off.screenshotPng);
+      const onPixels = PNG.sync.read(on.screenshotPng);
+      const cmp = compareWrapperPixels(offPixels, onPixels);
+      pixelComparison = {
+        deltaGt4Pixels: cmp.deltaGt4Pixels,
+        maxDelta: cmp.maxDelta,
+        diffAnyPixels: cmp.diffAnyPixels,
+        alphaDiffPixels: cmp.alphaDiffPixels,
+        width: cmp.width,
+        height: cmp.height,
+        totalPixels: cmp.totalPixels,
+      };
+    } catch (err) {
+      console.error(`[m1-gl-arm] DPR=${dpr} pixel comparison failed:`, err && err.message ? err.message : err);
+      pixelComparison = null;
+    }
+    const numericSamples = (list) => list
+      .map((entry) => (entry ? entry.drawMs : undefined))
+      .filter((v) => typeof v === 'number' && Number.isFinite(v) && v >= 0);
+    const normalized = normalizeM1GlArmDprEvidence({
+      off: { boxes: off.boxes, pageErrors: off.pageErrors, trajectoryEndState: off.trajectoryEndState },
+      on: { boxes: on.boxes, pageErrors: on.pageErrors, trajectoryEndState: on.trajectoryEndState },
+      pixelComparison,
+      uiPassFrames: on.uiPassFrames,
+      overheadSamples: { offSamplesMs: numericSamples(off.perFrame), onSamplesMs: numericSamples(on.perFrame) },
+      wrapperSelfCheck: on.selfCheck,
+      wrapperStatus: on.wrapperStatus,
+      uiPassDepthBalanced: on.uiPassDepthBalanced === true,
+    });
+    byDpr[dprKey] = normalized
+      ? {
+        ...normalized,
+        frameCount: M1_GL_ARM_FRAMES,
+        wrapperError: on.wrapperError || null,
+        identitiesOk: on.identitiesOk === true,
+        otherDrawCallsTotal: on.otherDrawCallsTotal,
+        uiDrawCallsTotal: on.uiDrawCallsTotal,
+        offPageErrors: off.pageErrors.length,
+        onPageErrors: on.pageErrors.length,
+      }
+      : null;
+    const scrollOn = await runGlArmScrollPage(browser, origin, dpr, pageSetup);
+    const scrollFrames = Array.isArray(scrollOn.uiPassFrames) ? scrollOn.uiPassFrames : [];
+    scrollByDpr[dprKey] = {
+      uiPassFrames: scrollFrames,
+      summary: summarizeGlDrawFrames(scrollFrames),
+      capturedFrames: scrollOn.capturedFrames,
+      expectedFrames: scrollOn.expectedFrames,
+      uiPassDepthBalanced: scrollOn.uiPassDepthBalanced === true,
+      wrapperSelfCheckPass: Boolean(scrollOn.selfCheck && scrollOn.selfCheck.pass === true),
+      wrapperError: scrollOn.wrapperError || null,
+      scenarioError: scrollOn.scenarioError || null,
+      pageErrors: scrollOn.pageErrors,
+    };
+    console.log(`[m1-gl-arm] DPR=${dpr} battleNoBackdrop uiPassFrames=${on.uiPassFrames.length}, wrapperSelfCheck=${on.selfCheck ? on.selfCheck.pass : 'n/a'}, pixelDelta=${pixelComparison ? `max=${pixelComparison.maxDelta}/gt4=${pixelComparison.deltaGt4Pixels}` : 'n/a'}, scrollNoBackdrop frames=${scrollFrames.length}/${scrollOn.expectedFrames}`);
+  }
+  const dprEntries = dprs.map((dpr) => byDpr[String(dpr)]);
+  const allSelfChecksPass = dprEntries.every((entry) => entry
+    && entry.wrapperSelfCheck && entry.wrapperSelfCheck.pass === true
+    && entry.wrapperStatus && entry.wrapperStatus.wrapOk === true);
+  const allIdentitiesOk = dprEntries.every((entry) => entry && entry.identitiesOk === true && entry.uiPassDepthBalanced === true);
+  const threeExcluded = allSelfChecksPass && allIdentitiesOk;
+  return {
+    schema: MOUNTIR_M1_GL_ARM_SCHEMA_VERSION,
+    kind: MOUNTIR_M1_GL_ARM_KIND,
+    generatedAt: new Date().toISOString(),
+    collectedBy: 'tools/mountir/run-mountir.mjs (M336 glDraw/scroll arms)',
+    framesPerDpr: M1_GL_ARM_FRAMES,
+    counting: {
+      source: MOUNTIR_GL_COUNTING_ATTESTATION.source,
+      method: MOUNTIR_GL_COUNTING_ATTESTATION.method,
+      threeExcluded,
+      threeExcludedBasis: 'threeExcluded=true only when every DPR page wrapperSelfCheck passed, wrapper.status().wrapOk=true, every uiPass snapshot has uiPassDepth=0 and all counter identities hold; non-UI draws (uiPassDepth==0) are counted in otherDrawCalls and excluded from glDrawCallsUi (mountIR prototype page renders no Three.js)',
+      allSelfChecksPass,
+      allIdentitiesOk,
+    },
+    scenarios: {
+      battleNoBackdrop: {
+        scenario: 'mountIR hud preset: battleHud x1 + handCard x5, single instanced UI pass (renderer backdropMode=none)',
+        formalGateScenario: 'battleNoBackdrop',
+        measured: true,
+        byDpr,
+      },
+      battleTwoBackdrops: { measured: false, notMeasured: { code: M1_GL_ARM_NOT_MEASURED_CODE, reason: M1_GL_ARM_NOT_MEASURED_REASONS.battleTwoBackdrops } },
+      scrollPrebakedBackdrop: { measured: false, notMeasured: { code: M1_GL_ARM_NOT_MEASURED_CODE, reason: M1_GL_ARM_NOT_MEASURED_REASONS.scrollPrebakedBackdrop } },
+      scrollLiveBackdrop: { measured: false, notMeasured: { code: M1_GL_ARM_NOT_MEASURED_CODE, reason: M1_GL_ARM_NOT_MEASURED_REASONS.scrollLiveBackdrop } },
+    },
+    scrollNoBackdrop: { measured: true, formalGate: false, byDpr: scrollByDpr },
+    windowDeclaration: MOUNTIR_REFERENCE_WINDOW_DECLARATION,
+  };
+}
+
 // Real offline-compiler AIR1 packages loaded via M27 src/ir-loader through window.mountIR.
 async function runRealAir1Scenario(browser, origin, dpr, realCrAir1B64, m0aFirstB64, m0aFirstName, pageSetup) {
   const context = await browser.newContext({ viewport: { width: 390, height: 844 }, deviceScaleFactor: dpr });
@@ -1320,6 +1669,30 @@ function computePostChecks(results) {
   // a present-but-null delta (probe installed but unreadable) fails closed because null !== 1.
   checks.push({ name: 'texSubImage2DProbeTeethDelta1', pass: kt && kt.texSubImage2DProbeTeethDelta === undefined ? true : Boolean(kt && kt.texSubImage2DProbeTeethDelta === 1), value: kt ? (kt.texSubImage2DProbeTeethDelta === undefined ? 'n/a (legacy results)' : kt.texSubImage2DProbeTeethDelta) : null });
   checks.push(...evaluateBootPrewarmPostChecks(results));
+  if (results.m1GlArm !== undefined || results.m1GlArmError !== undefined) {
+    if (results.m1GlArmError !== undefined) {
+      checks.push({ name: 'm1GlArmCollected', pass: false, value: { error: String(results.m1GlArmError).slice(0, 400) } });
+    } else {
+      const arm = results.m1GlArm;
+      const byDpr = arm && arm.scenarios && arm.scenarios.battleNoBackdrop && arm.scenarios.battleNoBackdrop.byDpr
+        ? arm.scenarios.battleNoBackdrop.byDpr
+        : {};
+      const selfChecksOk = ['1', '2'].every((d) => byDpr[d] && byDpr[d].wrapperSelfCheck && byDpr[d].wrapperSelfCheck.pass === true);
+      checks.push({ name: 'm1GlArmWrapperSelfCheckAllPass', pass: selfChecksOk, value: selfChecksOk });
+      const framesOk = ['1', '2'].every((d) => byDpr[d]
+        && Array.isArray(byDpr[d].uiPassFrames)
+        && byDpr[d].uiPassFrames.length === arm.framesPerDpr
+        && byDpr[d].uiPassDepthBalanced === true);
+      checks.push({ name: 'm1GlArmUiPassFramesBalanced', pass: framesOk, value: framesOk });
+      const glEval = evaluateM1GlArm(arm);
+      const battleValue = glEval.section ? glEval.section.battleNoBackdrop : null;
+      checks.push({
+        name: 'm1GlArmBattleNoBackdropMeasured',
+        pass: typeof battleValue === 'number' && Number.isFinite(battleValue) && battleValue >= 0,
+        value: battleValue,
+      });
+    }
+  }
   results.prototypeFunctionalChecks = checks;
   results.prototypeFunctionalAllPass = checks.every((c) => c.pass);
   return buildMarkdownReport(results);
@@ -1813,6 +2186,17 @@ async function main() {
       console.log(`[scenario] DPR=${dpr} real offline-compiler AIR1 via src/ir-loader`);
       results.realAir1[String(dpr)] = await runRealAir1Scenario(browser, serverHandle.origin, dpr, crAir1B64, m0aFirstB64, m0aFirstName, pageSetup);
       console.log(`  -> real AIR1 bytes=${results.realAir1[String(dpr)].clashRoyaleAir1.inputByteLength}, sections=${results.realAir1[String(dpr)].clashRoyaleAir1.sectionCount}, templates=${results.realAir1[String(dpr)].clashRoyaleAir1.packageTemplateCount}, boxesOk=${results.realAir1[String(dpr)].clashRoyaleAir1.boxesOk}, m0aBytes=${results.realAir1[String(dpr)].m0aCompiledAir1.inputByteLength}`);
+    }
+
+    console.log('[scenario] M336 glDraw arm (battleNoBackdrop OFF/ON lossless + uiPass frames) + scroll no-backdrop UI draw disclosure');
+    try {
+      results.m1GlArm = await runM1GlArm(browser, serverHandle.origin, [1, 2], pageSetup, modules.PNG);
+      const battle1 = results.m1GlArm.scenarios.battleNoBackdrop.byDpr['1'];
+      const battle2 = results.m1GlArm.scenarios.battleNoBackdrop.byDpr['2'];
+      console.log(`  -> glDraw arm: battleNoBackdrop uiPassFrames DPR1=${battle1 ? battle1.uiPassFrames.length : 0}, DPR2=${battle2 ? battle2.uiPassFrames.length : 0}, threeExcluded=${results.m1GlArm.counting.threeExcluded}, scrollNoBackdrop DPR1 frames=${results.m1GlArm.scrollNoBackdrop.byDpr['1'].capturedFrames}/${results.m1GlArm.scrollNoBackdrop.byDpr['1'].expectedFrames}`);
+    } catch (armErr) {
+      results.m1GlArmError = String(armErr && armErr.stack ? armErr.stack : armErr);
+      console.error('[m1-gl-arm] collection failed:', results.m1GlArmError);
     }
 
     {
