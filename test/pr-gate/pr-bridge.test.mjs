@@ -155,6 +155,19 @@ test('resolveConfig：显式 --base release/vX.Y 仍可用，--base dev 不特�
   assert.equal(lookupCall.searchParams.get('base'), 'dev');
 });
 
+// M274 回归：默认 base 必须落在 main（GitLab Flow 已删 dev；M208 已定锚，本条防回潮），
+// 且显式 --base dev 仍只按普通目标分支透传、不回落 main。
+test('resolveConfig：默认 base=main 钉住（M274），显式 --base dev 仍可覆盖', async () => {
+  assert.equal(resolveConfig(['--head', 'feat/x'], {}).base, 'main');
+  assert.equal(resolveConfig(['--head', 'feat/x', '--base', 'dev'], {}).base, 'dev');
+  assert.equal(resolveConfig(['--head', 'feat/x'], { PR_BRIDGE_BASE: 'dev' }).base, 'dev');
+  // 不带 --base 的 dry-run 计划同样面向 main；显式 dev 计划原样透传
+  const defaultPlan = buildDryRunPlan(resolveConfig(['--head', 'feat/x'], {}));
+  assert.equal(defaultPlan.find((s) => s.action === 'create-or-update-pr').body.base, 'main');
+  const devPlan = buildDryRunPlan(baseConfig({ apply: false, base: 'dev' }));
+  assert.equal(devPlan.find((s) => s.action === 'create-or-update-pr').body.base, 'dev');
+});
+
 test('resolveConfig：环境变量回退与优先级 flag > PR_BRIDGE_* > GITHUB_REPOSITORY > 默认值', () => {
   const fromRepoEnv = resolveConfig(['--head', 'feat/x'], { GITHUB_REPOSITORY: 'SomeOwner/some-repo' });
   assert.equal(fromRepoEnv.owner, 'SomeOwner');
