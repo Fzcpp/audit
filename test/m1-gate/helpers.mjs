@@ -125,6 +125,32 @@ export function cloneReport(mutator) {
   return report;
 }
 
+export const GOOD_BUNDLE_SCHEMA_VERSION = 'audit-m1-measurement-bundle/1';
+
+export function makeValidMeasurementBundle() {
+  const r = makeGoodReport();
+  return {
+    schemaVersion: GOOD_BUNDLE_SCHEMA_VERSION,
+    generatedAt: r.generatedAt,
+    environment: structuredClone(r.environment),
+    evidenceLayers: structuredClone(r.evidenceLayers),
+    disclosure: structuredClone(r.disclosure),
+    coldMount: structuredClone(r.coldMount),
+    hudL1: structuredClone(r.hudL1),
+    box: structuredClone(r.box),
+    vsChrome: structuredClone(r.vsChrome),
+    irVsOld: structuredClone(r.irVsOld),
+    glDraw: structuredClone(r.glDraw),
+    scroll: structuredClone(r.scroll),
+  };
+}
+
+export function cloneBundle(mutator) {
+  const bundle = structuredClone(makeValidMeasurementBundle());
+  if (typeof mutator === 'function') mutator(bundle);
+  return bundle;
+}
+
 export function getPath(obj, dottedPath) {
   let cur = obj;
   for (const part of dottedPath.split('.')) {
