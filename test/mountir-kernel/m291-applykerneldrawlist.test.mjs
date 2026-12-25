@@ -28,6 +28,7 @@ import {
   packGradientInstance,
 } from '../../prototypes/mountir/batch/instance-layout.mjs';
 import { mergeDirtyRanges } from '../../src/ir/slots.mjs';
+import { computeGlyphQuadSnap } from '../../prototypes/mountir/draw-plan.mjs';
 import { readOwnKernelWasm } from './helpers.mjs';
 
 function syntheticProvider() {
@@ -382,6 +383,19 @@ test('M291: non-scalar shapes still route through the original writers (fallback
       const glyphNode = comp.compiled.nodes.find((n) => n.kind === 'text' && !n.prototypeTextBlock);
       assert.ok(glyphNode, 'hud has a plain text node');
       const glyphRect = [3, 4, 30, 21];
+      // M315: applyKernelDrawList snaps glyph items to the integer-CSS text
+      // baseline (computeGlyphQuadSnap): integer startY, fractional quadH.
+      const snapGlyphRect = (rect, node) => {
+        const gm = plan.glyphMetrics;
+        const designQuadH = Math.round(gm.cellH * (node.fontSize / gm.fontSize));
+        const snap = computeGlyphQuadSnap({
+          designStartY: Math.round(rect[1]),
+          fontSize: node.fontSize,
+          designQuadH,
+          glyphMetrics: gm,
+        });
+        return [rect[0], snap.startY, rect[2], Math.fround(snap.startY + snap.quadH)];
+      };
       const glyphColor = new Float32Array([0.2, 0.4, 0.6, 0.8]);
       const glyphItems = [{
         compKey: comp.key,
@@ -408,7 +422,7 @@ test('M291: non-scalar shapes still route through the original writers (fallback
       glyphNode.textColor = glyphColor;
       try {
         plan.applyKernelDrawList(glyphItems, {});
-        const expectedGlyph = expectedGlyphFloats(glyphRect, glyphColor, 0.75, 7);
+        const expectedGlyph = expectedGlyphFloats(snapGlyphRect(glyphRect, glyphNode), glyphColor, 0.75, 7);
         // applyKernelDrawList rewrites the translation floats from the
         // component placement (hud sits at the origin); compare the rest.
         const base = 0;
@@ -452,7 +466,7 @@ test('M291: non-scalar shapes still route through the original writers (fallback
       scalarGlyphNode.textColor = scalarGlyphColor;
       try {
         plan.applyKernelDrawList(scalarGlyphItems, {});
-        const expectedScalarGlyph = expectedGlyphFloats([5, 6, 35, 24], scalarGlyphColor, 0.6, 11);
+        const expectedScalarGlyph = expectedGlyphFloats(snapGlyphRect([5, 6, 35, 24], scalarGlyphNode), scalarGlyphColor, 0.6, 11);
         for (let f = 0; f < V_FLOATS; f += 1) {
           if (f === TRANS_FLOAT || f === TRANS_FLOAT + 1) continue;
           assert.equal(plan.pool.slotF32[f], expectedScalarGlyph[f], `scalar glyph float ${f}`);

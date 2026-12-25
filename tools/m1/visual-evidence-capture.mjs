@@ -72,7 +72,7 @@ import {
 } from '../../prototypes/mountir/presets.mjs';
 import { computeTextSlotGeometry } from '../../prototypes/mountir/draw-plan.mjs';
 import {
-  ATLAS_CELL_H,
+  ATLAS_BASELINE_OFFSET,
   ATLAS_FONT_SIZE,
   createFallbackGlyphMetrics,
   glyphSlotIndex,
@@ -91,9 +91,11 @@ const BOX_TOLERANCE_PX = 0.5;
 // M297: shared atlas metrics for DOM-mirror slot geometry. Only fontSize/cell
 // scalars feed computeTextSlotGeometry; advances are never read here.
 const FALLBACK_GLYPH_METRICS = Object.freeze(createFallbackGlyphMetrics());
-// Atlas bake baseline offset below the cell middle (text-atlas.mjs bake:
-// baselineY = origin.y + ATLAS_CELL_H/2 + ATLAS_FONT_SIZE*0.35).
-const ATLAS_BASELINE_OFFSET = ATLAS_CELL_H / 2 + ATLAS_FONT_SIZE * 0.35;
+// M315: geometry.designBaseline (fractional CSS layout baseline) is the
+// authoritative calibration target for the mirror (keeps measured textRect /
+// baselineCss stable); geometry.baselineY is the integer CSS px baseline Chrome
+// rasterizes at round(designBaseline) and the engine snaps to. ATLAS_BASELINE_OFFSET
+// stays as the legacy startY+offset fallback when a caller passes no designBaseline.
 export const DOM_MIRROR_TEXT_GOLDEN_SOURCE = 'runner-authored DOM mirror of the frozen preset scene with M297 preset-slot text geometry (per-character absolute spans via computeTextSlotGeometry, Consolas bold atlas font), rendered by the local Chrome DOM engine in this run (same-browser synthetic reference); NOT the official golden corpus of docs/06 §2.1/§2.4 — the formal gate still requires an official golden on the same game source';
 
 const MIME = Object.freeze({
@@ -308,8 +310,13 @@ function px(v, label) {
 // ~1 step (~11px) relative to the candidate. The DOM mirror keeps the same
 // Consolas bold font family the glyph atlas bakes with (ATLAS_FONT).
 // Vertical placement is calibrated in-page (see captureDomMirrorArm): spans
-// are nudged so their measured alphabetic baseline lands where the atlas quad
-// puts it (startY + (cellH/2+ATLAS_FONT_SIZE*0.35)*scale).
+// are nudged so their measured alphabetic baseline lands on the design layout
+// baseline (data-slot-design-baseline, the M297 target; M315 keeps this so the
+// measured textRect/baselineCss stay unchanged). Chrome DOM rasterizes that
+// baseline on whole CSS px at round(designBaseline), and mountIR snaps its glyph
+// quad baseline to the same integer (data-slot-baseline-y, computeGlyphQuadSnap
+// in draw-plan.mjs). Legacy markup without data-slot-design-baseline falls back
+// to the M297 startY + atlas-offset target.
 // M297 R1: text boxes collected under overflow:hidden ancestors (the cardTile
 // scissor wrapper and #stage) are clipped against every clipping ancestor's
 // rect in computeVsChromeMetrics; boxes with no visible intersection are
@@ -379,7 +386,7 @@ export function buildDomMirrorHtml({ bundle, instances, slotValuesByKey, viewpor
           slotIndex += 1;
         }
         els.push(
-          `<div data-box-id="${inst.key}:${node.id}:text" data-box-kind="text" data-font-size-css="${fontSize}" data-slot-base-x="${geometry.baseX}" data-slot-start-y="${geometry.startY}" data-slot-quad-w="${geometry.quadW}" data-slot-quad-h="${geometry.quadH}" data-slot-step-x="${geometry.stepX}" data-slot-max-chars="${geometry.maxChars}" style="${base}color:${colorCss};overflow:visible;">${glyphEls.join('')}</div>`,
+          `<div data-box-id="${inst.key}:${node.id}:text" data-box-kind="text" data-font-size-css="${fontSize}" data-slot-base-x="${geometry.baseX}" data-slot-start-y="${geometry.startY}" data-slot-design-baseline="${geometry.designBaseline}" data-slot-baseline-y="${geometry.baselineY}" data-slot-quad-w="${geometry.quadW}" data-slot-quad-h="${geometry.quadH}" data-slot-step-x="${geometry.stepX}" data-slot-max-chars="${geometry.maxChars}" style="${base}color:${colorCss};overflow:visible;">${glyphEls.join('')}</div>`,
         );
       } else if (node.kind === 'ring') {
         // Outer rect holds the preset box exactly (this is the measured element).
@@ -451,8 +458,16 @@ export function clipVisibleRect(textRect, clipRects) {
 // current baselines are both stage-relative, so the correction is independent
 // of the stage's viewport offset. spanTopCss is the span range top relative
 // to the stage; fontAscentCss is the canvas fontBoundingBoxAscent.
-export function computeVerticalCorrectionPx({ startY, atlasBaselineOffset, scale, spanTopCss, fontAscentCss }) {
-  const targetBaseline = finite(startY, 'startY') + finite(atlasBaselineOffset, 'atlasBaselineOffset') * finite(scale, 'scale');
+// M315: when geometry.designBaseline (fractional CSS layout baseline, the same
+// model the M297 mirror always used) is supplied it is the target directly; the
+// mirror keeps the Chrome layout baseline while Chrome's rasterizer snaps the
+// painted glyph baseline to round(designBaseline) and mountIR snaps its quad
+// baseline to the same integer. startY/atlasBaselineOffset/scale stay as the
+// legacy fallback.
+export function computeVerticalCorrectionPx({ designBaseline, startY, atlasBaselineOffset, scale, spanTopCss, fontAscentCss }) {
+  const targetBaseline = designBaseline !== undefined && designBaseline !== null
+    ? finite(designBaseline, 'designBaseline')
+    : finite(startY, 'startY') + finite(atlasBaselineOffset, 'atlasBaselineOffset') * finite(scale, 'scale');
   const currentBaseline = finite(spanTopCss, 'spanTopCss') + finite(fontAscentCss, 'fontAscentCss');
   return Math.round((targetBaseline - currentBaseline) * 100) / 100;
 }
@@ -1202,11 +1217,14 @@ async function captureMountirArm({ browser, origin, protoPath, dpr, scenario, sh
 // screenshot the golden. Also proves the page itself renders (non-blank pixel probe).
 // M297 vertical calibration (in-page, before measuring): each per-slot span is
 // flex-centered inside its quad box, whose glyph baseline then follows the CSS
-// line box rather than the atlas quad. mountIR's candidate glyphs sit with
-// their alphabetic baseline at startY + (ATLAS_CELL_H/2 + ATLAS_FONT_SIZE*0.35)*scale (the
-// bake baseline scaled into the quad). The calibration nudges every span so
-// its measured canvas baseline (fontBoundingBoxAscent on the same font
-// string) lands on that target, then exposure continues unchanged.
+// line box rather than the atlas quad. M315: the target stays the design layout
+// baseline (data-slot-design-baseline = designStartY + ATLAS_BASELINE_OFFSET*scale);
+// Chrome's rasterizer paints DOM text baselines on whole CSS px at
+// round(designBaseline), and mountIR snaps its glyph quad baseline to the same
+// integer baselineY (computeGlyphQuadSnap) so candidate and golden glyph baselines
+// coincide while the mirror's measured textRect/baselineCss stay unchanged.
+// Legacy markup without data-slot-design-baseline falls back to
+// startY + (ATLAS_CELL_H/2 + ATLAS_FONT_SIZE*0.35)*scale.
 async function captureDomMirrorArm({ browser, origin, dpr, shotPath, elementsOutPath }) {
   const context = await browser.newContext({ viewport: { ...VIEWPORT }, deviceScaleFactor: dpr });
   const page = await context.newPage();
@@ -1232,6 +1250,8 @@ async function captureDomMirrorArm({ browser, origin, dpr, shotPath, elementsOut
             || Number.parseFloat(getComputedStyle(span).fontSize) || 20;
           const startY = Number(holder.getAttribute('data-slot-start-y') || NaN);
           const quadH = Number(holder.getAttribute('data-slot-quad-h') || NaN);
+          const designBaselineAttr = holder.getAttribute('data-slot-design-baseline');
+          const designBaseline = designBaselineAttr !== null && designBaselineAttr !== '' ? Number(designBaselineAttr) : NaN;
           if (!Number.isFinite(startY) || !Number.isFinite(quadH) || !(fontSize > 0)) continue;
           probe.font = `bold ${fontSize}px Consolas, "Courier New", monospace`;
           const ch = span.textContent || '';
@@ -1253,7 +1273,13 @@ async function captureDomMirrorArm({ browser, origin, dpr, shotPath, elementsOut
           // the range top is converted with base.top). The in-page mirror of
           // computeVerticalCorrectionPx keeps the two implementations from
           // drifting apart; the shared helper is unit-tested in Node.
-          const targetBaseline = startY + calibration.atlasBaselineOffset * scale;
+          // M315: Chrome DOM paints the text baseline on Math.round(range.top +
+          // fontAscent) (whole CSS px; measured Chrome 159 DPR1/DPR2). The mirror
+          // calibrates each span to the design layout baseline (data-slot-design-baseline,
+          // the M297 target) so the measured textRect/baselineCss stay unchanged; Chrome
+          // then rasterizes the glyph baseline at baselineY = round(designBaseline), the
+          // same integer mountIR snaps its glyph quad baseline to.
+          const targetBaseline = Number.isFinite(designBaseline) ? designBaseline : startY + calibration.atlasBaselineOffset * scale;
           const currentBaseline = (gr.top - base.top) + fontAscent;
           const dy = Math.round((targetBaseline - currentBaseline) * 100) / 100;
           if (Math.abs(dy) >= 0.01) {
@@ -1455,7 +1481,7 @@ async function runCapture(args) {
       boxPairing: 'stable id `${componentKey}:${nodeId}[:track|:fill]`, glyph quads excluded (no DOM counterpart) disclosed via glyphExcluded; DOM text container boxes excluded from vector pairing disclosed via textReferenceExcluded; text content compared for real by compareTextContents (DOM textBoxes[].text vs mountIR getLogicalSlotValues text slots, node->slot mapping) and emitted as textMismatches',
       goldenKind: GOLDEN_KIND_DOM_MIRROR,
       goldenSource: GOLDEN_SOURCE_DOM_MIRROR,
-      domMirror: 'in-memory HTML rendered by official Chrome DOM engine; progress fill width = w*fround(p) via computeProgressFillRect and fill border-radius = node.radii inside the overflow:hidden rounded track (M312, mirrors draw-plan fill radii); text = preset slot values as per-character absolute spans positioned by computeTextSlotGeometry (quadW/quadH/stepX/baseX/startY, Consolas bold atlas font) with in-page baseline calibration to the atlas quad (M297; see buildDomMirrorHtml header). Text boxes fully clipped by overflow:hidden ancestors (#stage / cardTile scissor) paint no glyphs in either image and are skipped from ink/inkMass/paint masking, disclosed via per-DPR clippedTextBoxes (R1 P2-1); ink on the remaining painted text is the true residual (M297 R1 re-measure: <=0.68 DPR1 / <=1.41 DPR2 on visible text; the old 4.0/3.0 came from clipped empty rects).',
+      domMirror: 'in-memory HTML rendered by official Chrome DOM engine; progress fill width = w*fround(p) via computeProgressFillRect and fill border-radius = node.radii inside the overflow:hidden rounded track (M312, mirrors draw-plan fill radii); text = preset slot values as per-character absolute spans positioned by computeTextSlotGeometry (quadW/quadH/stepX/baseX/startY/designBaseline/baselineY, Consolas bold atlas font) with in-page baseline calibration to the design layout baseline designBaseline (M315; Chrome rasterizes DOM text baselines on whole CSS px at round(designBaseline) and mountIR snaps its glyph quad baseline to the same integer baselineY; legacy markup falls back to the M297 atlas-quad target; see buildDomMirrorHtml header). Text boxes fully clipped by overflow:hidden ancestors (#stage / cardTile scissor) paint no glyphs in either image and are skipped from ink/inkMass/paint masking, disclosed via per-DPR clippedTextBoxes (R1 P2-1); ink on the remaining painted text is the true residual (M297 R1 re-measure: <=0.68 DPR1 / <=1.41 DPR2 on visible text; the old 4.0/3.0 came from clipped empty rects).',
     },
     slot: null,
     perDpr: {},

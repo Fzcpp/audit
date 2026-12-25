@@ -14,6 +14,7 @@ import {
   ATLAS_FONT,
   ATLAS_FONT_SIZE,
   ATLAS_GLYPH_COUNT,
+  ATLAS_RASTER_BASELINE,
   bakeGlyphsIntoAtlas,
   emptyGlyphAtlasBuildSegments,
   glyphCellOrigin,
@@ -96,7 +97,9 @@ test('M279 bake equivalence: subset, order and split batches land byte-identical
     const slot = glyphSlotIndex(call.ch.charCodeAt(0));
     const origin = glyphCellOrigin(slot);
     assert.equal(call.x, origin.x + ATLAS_CELL_W / 2);
-    assert.equal(call.y, origin.y + ATLAS_CELL_H / 2 + ATLAS_FONT_SIZE * 0.35);
+    // M315: the bake uses the explicit integer raster baseline (53) that canvas 2D
+    // snaps 52.8 to; pixels are unchanged on Chrome.
+    assert.equal(call.y, origin.y + ATLAS_RASTER_BASELINE);
   }
   // Reversed order: same table, same fills (order-independent slots).
   const revCtx = makeRecordingCtx(widthFor);
