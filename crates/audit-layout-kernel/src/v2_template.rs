@@ -13,6 +13,7 @@ use std::rc::Rc;
 
 use crate::input::{FontMetrics, InlineEntry, TextMetrics};
 use crate::layout::{CompiledStyle, LayoutSource};
+use crate::style;
 
 pub(crate) const TEMPLATE_ENGINE_REV: u32 = 2;
 pub(crate) const TEMPLATE_STYLE_SCHEMA_REV: u32 = 2;
@@ -605,10 +606,10 @@ fn subtree_is_grid<'a, S: LayoutSource<'a>>(source: &S, index: usize, styles: &[
         }
         return false;
     }
-    if style.display().contains("grid") { return true; }
+    if style::contains_sub(style.display(), "grid") { return true; }
     if let Some(parent) = source.parent(index) {
         if let Some(parent_style) = styles.get(source.style_index(parent)) {
-            if parent_style.display().contains("grid") { return true; }
+            if style::contains_sub(parent_style.display(), "grid") { return true; }
         }
     }
     false

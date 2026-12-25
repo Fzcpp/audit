@@ -83,33 +83,33 @@ mod positioning;
 mod table;
 mod text;
 
-pub use cache::{CachedSubtree, LayoutCache};
+pub(crate) use cache::{CachedSubtree, LayoutCache};
 pub(crate) use cache::{CacheScratch, WASM_BODY10_FAST};
 pub(crate) use cache::TemplateMode;
 pub(crate) const WASM_BODY9_FAST: bool = true;
-pub use compiled_style::CompiledStyle;
+pub(crate) use compiled_style::CompiledStyle;
 pub(crate) use compiled_style::StyleRaw;
 pub(crate) use compiled_style::{style_field_index, style_field_key, STYLE_FIELD_COUNT};
 
 /// 跨语言字体签名向量测试/调试辅助：解析样式 JSON 并返回规范 key 字节。
 /// 仅用于测试与开发对拍，不参与布局热路径。
-pub fn font_signature_key_of_style_json(style_json: &str) -> Option<Vec<u8>> {
+pub(crate) fn font_signature_key_of_style_json(style_json: &str) -> Option<Vec<u8>> {
     let value: serde_json::Value = serde_json::from_str(style_json).ok()?;
     let compiled = CompiledStyle::from_value(&value);
     Some(compiled.font_signature_key().to_vec())
 }
 
 /// C6 跨语言向量测试/调试辅助：返回 CompiledStyle 的 font_metrics_id（FNV-1a32 canonical key）。
-pub fn font_metrics_id_of_style_json(style_json: &str) -> Option<u32> {
+pub(crate) fn font_metrics_id_of_style_json(style_json: &str) -> Option<u32> {
     let value: serde_json::Value = serde_json::from_str(style_json).ok()?;
     Some(CompiledStyle::from_value(&value).font_metrics_id())
 }
 
 /// 直接按 canonical FontSignature key bytes 计算 FNV-1a32（供向量/协议测试共用）。
-pub fn font_metrics_id_of_key(key: &[u8]) -> u32 { compiled_style::fnv1a32(key) }
+pub(crate) fn font_metrics_id_of_key(key: &[u8]) -> u32 { compiled_style::fnv1a32(key) }
 
 /// 测试/开发辅助：规范 style key → Field 下标（typed CompiledStyle 帧构造）。
-pub fn style_field_index_of(key: &str) -> Option<usize> { compiled_style::style_field_index(key) }
+pub(crate) fn style_field_index_of(key: &str) -> Option<usize> { compiled_style::style_field_index(key) }
 
 #[derive(Clone, Copy, Default)]
 struct Edges {
@@ -197,7 +197,7 @@ fn cached_length(raw: &str) -> CachedLength {
             Err(_) => CachedLength::Dynamic,
         };
     }
-    if raw.contains('%') || raw.contains("em") || style::contains_ch_unit(raw) {
+    if raw.contains('%') || style::contains_sub(raw, "em") || style::contains_ch_unit(raw) {
         CachedLength::Dynamic
     } else {
         CachedLength::Known(style::resolved(raw, 0.0, 0.0, 0.0))
@@ -563,18 +563,18 @@ type Forced = Option<(f32, Option<f32>)>;
 /// grid 里的匿名文本项：它没有自己的节点下标，用哨兵值表示。
 const ANON: usize = usize::MAX;
 
-pub fn run(request: &Request) -> Response {
+pub(crate) fn run(request: &Request) -> Response {
     run_nodes(&request.viewport, &request.nodes)
 }
 
 /// 布局入口（v1 JSON ABI / oracle）：把节点切片接到同一 CompiledStyle + 布局引擎。
-pub fn run_nodes(viewport: &Viewport, nodes: &[Node]) -> Response {
+pub(crate) fn run_nodes(viewport: &Viewport, nodes: &[Node]) -> Response {
     let (out, _) = run_v1(viewport, nodes, None);
     v1_response(nodes, out)
 }
 
 /// 兼容旧 v1 会话缓存入口（v2 已改走 run_layout_source + NodeSlot 缓存）。
-pub fn run_nodes_cached(viewport: &Viewport, nodes: &[Node], cache: LayoutCache) -> (Response, LayoutCache) {
+pub(crate) fn run_nodes_cached(viewport: &Viewport, nodes: &[Node], cache: LayoutCache) -> (Response, LayoutCache) {
     let (out, cache) = run_v1(viewport, nodes, Some(cache));
     (v1_response(nodes, out), cache.expect("cached layout must return cache"))
 }
