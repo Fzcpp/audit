@@ -1706,6 +1706,84 @@ DPR=2（目录 `reports/m1/batch-prototype/dpr2/`）：
 
 ---
 
+### 14.37 M198–M225 合入批次、真实 PR #1–#29、M224 回归与 M225 修复及全量复验（`66530ce` → `1321dc1`，2026-12-25 13:4x +0800 实测）
+
+> 本节沿 §14.35/§14.36 惯例单列追加：`381131e`/`d12be51`/`66530ce` 三套快照数字保留在 §14.20–§14.36 原处不改写，本节给出后继基点 `1321dc1` 的真实证据。所有数字来自本任务落笔时真实命令输出（`git rev-parse` / `git log --first-parent` / `git ls-tree -r` / GitHub REST API 只读查询只输出编号与 SHA 统计 / `node --test` TAP 汇总），**未启动浏览器、未手改任何 `reports/` JSON、未改任何硬门阈值**。**证据分层**：git 图、API 统计、blob 比对与本节独立复跑的测试结果标【代码实证】；未入库的 M224 原始日志、未拉取的 PR checks/标签/评审评论及其他未验证事项标【未证实待验】。本节不改变 §5 与 §14.34 C 表结论：**M0b-② 仍未达成，M1/M2/M3 仍未整体通过**。
+
+#### A. Tower 合入批次（27 个 merge，`66530ce..1321dc1`）与远端真实 PR #1–#29
+
+- **Tower 头（`git rev-parse tower-base-20261224`）**：`1321dc17ca6e4b86314412712868b63ed54f3bea`（短 `1321dc1`，`Merge branch 'feat/m225-fix-text-l1-penrun-generationtag-re'`，2026-12-25 13:41:27 +0800）。`git rev-list --first-parent --count 66530ce..1321dc1` = **27**，其中 `--merges` = **27**、`--no-merges` = **0**；时间跨度 12:19:33–13:41:27（+0800）。M198 的 Tower merge `91ac818` 在 `66530ce` 之前，已见 §14.36。
+
+| #（旧→新） | 时间（+0800） | Tower merge | 第二父提交（分支提交主题） | 远端 PR（merge commit 短 SHA） |
+|---:|---|---|---|---|
+| 1 | 12:19:33 | `a7223a7` | `fix(pr-gate): default pr-bridge base to main (M208)` | PR #4（`4fc2d808`） |
+| 2 | 12:19:48 | `7bc754d` | `fix(opt-in): M154 R6 — forged knownTemplates hidden-key parity ...` | PR #5（`35d34d07`） |
+| 3 | 12:21:38 | `fb40920` | `fix(batch-prototype): close residual honesty gaps from M206 review r1 (M206)` | PR #7（`0a8b7433`） |
+| 4 | 12:21:44 | `215ff5e` | `fix(fallback-policy): read nested reason-count maps defensively in diagnose (M202)` | PR #6（`09b8f05d`） |
+| 5 | 12:23:19 | `2fab273` | `fix(package-validator): snapshot game-entry synthetic fields against hostile accessors (M203)` | PR #8（`a01a2b1d`） |
+| 6 | 12:25:37 | `0eda2b9` | `fix(scene-assembler): M201 r2 — unify progress clear semantics across plan and pool bytes` | PR #9（`99f0be1a`） |
+| 7 | 12:26:57 | `ea3dd91` | `fix(bench-baseline): M209 close clean-window formal readiness gaps` | PR #10（`50d3fba2`） |
+| 8 | 12:31:08 | `0690e2e` | `fix(harness): harden clean-window gates and perf-gate outerMeta handoff (M210)` | PR #11（`88fc4b19`） |
+| 9 | 12:32:58 | `c11feb6` | `ci(pr-gate): trigger required checks on docs-only PRs (M222)` | PR #12（`eb038c7b`） |
+| 10 | 12:33:33 | `3abde28` | `feat(audit): M221 font-authority and text-l1 advance consistency verifier` | PR #13（`13422b0c`） |
+| 11 | 12:34:25 | `2a928de` | `fix(runtime): M204 recheck harden G0 f32 bounds, content intern atomics, AIR1 bridge validation ...` | PR #14（`00ec408a`） |
+| 12 | 12:35:02 | `4e407c5` | `fix(dom-bridge): M212 enforce WebIDL Symbol rejection and pin P0 residual triage` | PR #15（`1225802a`） |
+| 13 | 12:37:28 | `e11a722` | `docs(audit): fix tower-base full SHA typo and trailing blank line in 11 (M207 R2)` | PR #16（`a0469aef`） |
+| 14 | 12:37:56 | `b4da91f` | `fix(fragment-replay): honest L3 truncation summary and seedInitialHtml validation (M216)` | PR #17（`6de50538`） |
+| 15 | 12:41:36 | `4ee56e4` | `feat(mountir): M211 own-kernel end-to-end assembly verification and fixes` | PR #20（`b5ac91b6`） |
+| 16 | 12:41:49 | `6f17dff` | `fix(lk2-baker): stage shared delta layout module in remote verification list (M205)` | PR #18（`45eff707`） |
+| 17 | 12:43:16 | `415085a` | `fix(m1-gate): reject notApplicable exemptions, require outerMeta probe/lock fields, validate renderScale (M219)` | PR #19（`50758618`） |
+| 18 | 12:46:05 | `6fc2abd` | `fix(opt-in-planner): M213 r2 align image slots with M154 and harden game-plan fixtures` | PR #21（`5bff52f7`） |
+| 19 | 12:47:18 | `df42255` | `fix(package-validator): M223 r2 probe detached buffers without Node 21 APIs` | 无 PR 条目（远端 main 提交 `4e1f5573`） |
+| 20 | 12:48:22 | `d3bb44c` | `fix(render-plan): preserve recycle dirty, reject untrackable stride, ... (M217)` | PR #22（`f05a6bd2`） |
+| 21 | 12:51:51 | `79ea14b` | `fix(gl-gate): harden M218 baseline-integration honesty edges per R1 review (M218)` | PR #23（`c4da23eb`） |
+| 22 | 13:08:51 | `b9e4454` | `fix(audit): M215 R2 fix CSS parse loop, typeof guard direction, bottom anchor and inline style boundary` | PR #24（`13cefb9d`） |
+| 23 | 13:12:19 | `eb675f5` | `fix(gpu-uploader): M199 r3 — reject nested order uploads, shared binding epoch, restore guard (M199)` | PR #25（`03a12681`） |
+| 24 | 13:12:32 | `86dcb48` | `fix(audit): M214 verifier fail-open edges, non-pure admission flag, and fullwidth-punct coverage claim` | PR #26（`f86549b4`） |
+| 25 | 13:13:55 | `0fbbccc` | `fix(template-matcher): M200 r3 isolate result fields and align sort key with clone order` | PR #27（`684a88b4`） |
+| 26 | 13:16:42 | `073b81a` | `fix(wx-ir-audit): prove parameter binding position in tokenizer fallback (M220 r3)` | PR #28（`881c14dd`） |
+| 27 | 13:41:27 | `1321dc1` | `fix(text-l1): stable generation snapshot for read-counting sources (M225)` | PR #29（`cf1db45b`） |
+
+- **真实 PR 统计【API 实证，`GET /repos/Fzcpp/audit/pulls?state=all&per_page=100`，2026-12-25 13:4x +0800 只读查询，仅输出编号/SHA/状态，不输出任何凭据】**：共 **29 个 PR**，全部 `state=closed`、`merged=true`、`base=main`，open 0、closed 未合并 0。PR #1–#3（M198 `372ef35b`、M192 `9e76db66`、M196 `8503a96e`）见 §14.36；**PR #4–#29 共 26 个** merged_at 范围为 2026-12-25T04:19:17Z（#4）–05:42:42Z（#29）＝ 12:19:17–13:42:42 +0800，与上表 26 个 Tower merge 对应（PR 编号顺序与 Tower 合入顺序不同）。
+- **M223 说明【代码实证 + 未证实待验】**：API 返回的 29 条 PR 中无 M223 编号条目；远端 `main` 上 `src/package-validator/validate-bundle.mjs` 的提交历史含 `4e1f5573`（`fix(package-validator): M223 Node 20 detached-buffer probe and test portability (Refs: M223)`，04:47:29Z），且其 blob 与本地 `1321dc1` 一致。是否曾开 PR 后直接合入或以直推方式进入远端 `main`，API PR 列表未体现，标【未证实待验】。
+- **远端 `main` 头与 tree【API 实证】**：`cf1db45bcc0f67f83d712c1a898358ef1b42f377`（`Merge pull request #29 from Fzcpp/fix/m225-text-l1-generationtag`，committer date 2026-12-25T05:42:42Z），tree `4e39beca598414078f4dbfb045859ce422d1b61b`；`1321dc1:audit` tree = `3e3d06d91f51b1d3ac8482949021e152f2234c4f`（两轨提交图不同）。
+
+#### B. 双轨逐 blob 比对（`1321dc1:audit` vs 远端 `main` `cf1db45`）【代码实证】
+
+- 本地 `git ls-tree -r 1321dc1:audit`：**1034 个 blob**；远端 `GET /repos/Fzcpp/audit/git/trees/cf1db45bcc0f67f83d712c1a898358ef1b42f377?recursive=1`：**1033 个 blob**。
+- 逐路径核对：**1031 个 blob SHA 完全一致**；**0 个仅远端存在**；差异 3 个文件：
+  1. `test/css-state-compiler/adversarial-audit.test.mjs`：仅本地存在（本地 blob `e223c3f2…`）；
+  2. `tools/css-state-compiler/selector-ast.mjs`：本地 `6967da02…`（M159 后）≠ 远端 `f4580e75…`（= 本地 `ab0dde9^1` M159 前版本）；
+  3. `tools/css-state-compiler/state-conditions.mjs`：本地 `64b9281b…`（M159 后）≠ 远端 `e8d42b4a…`（= 本地 `ab0dde9^1` M159 前版本）。
+- 归因【代码实证】：3 个差异文件均只被 Tower 侧 `ab0dde9`（`Merge branch 'feat/m159-css-state-compiler-adversarial-audi'`，11:56，M159）改动；该 merge 在 API 29 条 PR 中无对应 PR 条目，其内容未进入远端 `main`。`docs/` 全部文档与 `src/`、其余 `tools/`/`test/` 均逐 blob 一致。**修复归属**：Chief 按 `10` §1.2 镜像 SOP 补同步 M159；M227 scope 仅三篇文档，已通过 `tower.finding` 登记，未改任何代码文件。双轨「是否逐文件等价」由 §14.36 的【未证实待验】升级为本节对当前头的逐 blob 实测结论（差异 3 文件，非逐字节一致）。
+
+#### C. 资产计数（`1321dc1` 工作树 `ls`/`find`/`grep` 实测）【代码实证】
+
+- `src/` **31 个目录 / 111 个 `.mjs` / `node:` 导入 0 处**（与 `66530ce` 相同，未变）；`docs/` **14 篇**未变。
+- `tools/` **33 个目录**：较 `66530ce`（32 个）新增 `tools/font-authority-verify/`（M221）；较 `381131e`（27 个）累计 +6（`aot-baseline`、`font-authority-verify`、`gpu-uploader-verify`、`opt-in-planner`、`pr-gate`、`wx-evidence-prep`，其中 `pr-gate` 在 `c361fa2` 合入）。
+- `reports/` **23 个目录**：与 `66530ce` 相同（未变；本轮未修改任何已入库报告 JSON）。
+- `test/` **72 个测试子目录** + `smoke.test.mjs`：较 `66530ce`（70 个）新增 `test/font-authority-verify/`（M221）与 `test/m1-gate/`（M219）。新/变化目录定向测试（M227 实跑 `--test-concurrency=1`，带外部 env 口径）：`test/font-authority-verify` **17/17/0/0**、`test/m1-gate` **44/44/0/0**、`test/font-shaper-rs` **59/59/0/0**、`test/text-l1` **88/88/0/0**、`test/pr-gate` **56/56/0/0**（exit 0）。
+
+#### D. M224 发现 4 fail → M225 修复 → M226 全量复验（纯 Node 前后对照）【代码实证（本任务独立复跑）】
+
+- **M224 发现 4 fail（Tower 记录 + 本任务复现）**：Tower 侧 M224 全量校验在 M225 之前报告 **4 fail**，归属 PR #3/M196 的 `test/font-shaper-rs/penrun-ligature-regression.test.mjs`；M224 原始全量日志未入库（其原始统计标【未证实待验】）。本任务用 `git archive 1321dc1^1 audit`（`1321dc1^1` = `073b81ae6df92cfb7631e3a95d456963856b18f5`，M220 merge）在系统临时目录导出精确快照复跑：
+  - 全量 `node --test`（带 `AUDIT_TYPORA_ROOT`/`AUDIT_GAMES_ROOT`）：**tests 3439 / pass 3430 / fail 4 / skipped 5 / exit 1**（5 skip = 2 个远端 SSH opt-in + 3 个系统临时目录非 git 检出/无 sibling 条件 skip）；4 个失败测试为：
+    1. `R3 P1-2: ffi refuses L1 via toAdvanceResolver(cp_prev) AdvanceCache; fi control tier 1`；
+    2. `R4 P1-1: external cp_prev AdvanceCache is order-independent (fi->ffi, ff->fi->ffi, fresh fi)`；
+    3. `R5 P1-1: unbound external AdvanceCache fails closed (fi->ffi, ffi again, fresh ffi)`；
+    4. `R5 P1-2: bound cache fillAdvances refuses ffi; advanceOf triple/pair-start chains refuse`。
+  - 失败根因【代码实证】：4 例报错均为 `font-generation-mismatch`（`penRun` 前后 `generationTag()` 不相等）或由此导致的 `fi` 控制组掉到 tier 2；M196 R4 为了让绑定的 `AdvanceCache` 每次 lookup 都丢弃缓存店并重放 run 窗口，把 `toAdvanceResolver()` 默认 generation source 设为 read-counting（每读一次 `epoch` 自增）；`penRun` 在同一次调用前后各读一次 `generationTag()`，读到两个不同 `epoch` 便被判代次变化，掩盖了 `advance-missing` 且使 `fi` 合法路径也被降级。
+- **M225 修复【代码实证】**：Tower merge `1321dc1`（13:41:27 +0800），分支提交 `67d98ecca79db793a1923b2ccda0958f2c86cd13`（`fix(text-l1): stable generation snapshot for read-counting sources (M225)`），4 文件 +159/−19：`src/font-shaper-rs/index.mjs`、`src/text-l1/advance-cache.mjs`、`test/font-shaper-rs/penrun-ligature-regression.test.mjs`、`test/text-l1/advance-cache.test.mjs`。改法：`advance-cache.mjs` 新增 `STABLE_GENERATION_SNAPSHOT = Symbol.for('audit.text-l1.stableGenerationSnapshot')`；`generationTag()` 在 source 提供该 snapshot 时读取逻辑快照（read-counting source 发布冻结的 `{epoch:'read-counting', metricsRev:0}`）做前后比对，不再被逐次自增的计数 epoch 欺骗；`FontShaper` 包装用户 generation source 时转发 snapshot；同时 `_syncGeneration()` 仍读取实时 `epoch`，每次 lookup 照旧丢弃缓存店（回归断言 `generationDrops` 递增、`stats.charHits===0`，M124 R4 语义不回退）。新增 4 项回归测试（1 项在 `penrun-ligature-regression.test.mjs`，3 项在 `advance-cache.test.mjs`）。
+- **M226 全量复验与 M227 独立复跑【代码实证】**：在 `1321dc1` 工作树带 `AUDIT_TYPORA_ROOT=D:/Projects2027/lowpoly-game/typora-wt-audit` 与 `AUDIT_GAMES_ROOT=D:/Projects2027/lowpoly-game/games` 跑 `node --test`：**tests 3443 / pass 3441 / fail 0 / skipped 2 / exit 0**（duration_ms 65357.92；2 skip 为 `AUDIT_RUN_REMOTE_DOM_P0=1` 与 `AUDIT_RUN_REMOTE_GL_TESTS=1` 远端 opt-in），与 M226 记录一致。同树不设外部 env 实测 **tests 3443 / pass 3437 / fail 0 / skipped 6 / exit 0**（额外 4 skip 为 oracle/外部路径条件 skip，非失败）。修复后定向两文件 **30 tests / 30 pass / 0 fail / 0 skipped / exit 0**（较修复前 26 项新增 M225 的 4 项回归测试）。**前后对比**：M225 前快照全量 **3439 tests / 4 fail / exit 1** → M225 后 **3443 tests / 0 fail / exit 0**；测试总数净增 **+4**（全部为 M225 新增回归测试），4 个失败全部转绿，无原通过用例退化。
+
+#### E. 证据分层与硬门边界
+
+- 【代码实证】Tower `--first-parent` 27 个 merge（27 merge / 0 非 merge）与 `1321dc1` 头；API 返回 29 个 PR 全部 merged/base=main、0 open/0 unmerged；远端 `main` HEAD `cf1db45` 与 tree `4e39bec`；`1321dc1:audit` vs 远端逐 blob 比对（1031 一致 / 1 仅本地 / 2 内容不同 / 0 仅远端，差异全部归属 M159）；资产计数（31/111、33、23、72+smoke、14 篇）；M225 前后全量/定向测试实测；M225 commit `67d98ec` 文件与 diff 统计。
+- 【未证实待验】M224 会话的原始全量输出未入库（本任务已在同一提交快照复现同 4 个失败）；各 PR 的 CI checks、评审评论、标签与合并准入流程是否全部按 `12-WORKFLOW-PR-FLOW.md` 执行未逐项查 API；M223 是否曾经 PR 流程未在 API 列表体现；M159 漏同步由 Chief 补同步前，远端 `Fzcpp/audit` `main` 与本地 `tower-base` 仍差该 3 个文件；`10` §9.1.5 内层 bump 自动化仍未落地。
+- **不改变里程碑结论**：本节仅证明协作流程、合入批次与纯 Node 测试证据。`reports/ms1/`（`142a554` 快照）、`reports/gl-gate/`、`reports/dom-p0/` 等已入库报告 JSON 本轮均未修改、未手改数字；M0b-② `windowValid=true` 干净窗基线仍未达成（M34 两次 `windowValid=false` 账本原样），M1 正式窗冷挂载/像素/GL 四档、M2 真游戏 Chrome 双跑 P0 100% 与 IR 臂 9 款巡检、M3 微信四层证据均**仍未整体通过**（§5 与 §14.34 C 表原样有效）。
+
+---
+
 ## 15. 账本维护规则（后续更新本文时遵守）
 
 1. **新数据只追加/替换对应来源行，并同时改来源路径、commit 与生成日期**；历史 `eb90fb9` / `1df773d` 表保留作历史参照，除非 `DECISIONS.md` 明确归档废弃，不直接删旧行掩盖基线演进。

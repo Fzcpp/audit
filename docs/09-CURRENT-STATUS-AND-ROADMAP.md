@@ -309,3 +309,46 @@ MS1 方案 A 的收口项（M71/M72/M73/M74/M75）与公开开源决策落地（
 - `node --test "test/pr-gate/*.test.mjs" --test-concurrency=1` → **exit 0，tests 55 / pass 55 / fail 0 / skipped 0**（`scope-check`/`directed-tests`/`pr-bridge` 单测）。
 
 上述两项是纯 Node 本地定向证据：**不等于**内层仓 CI 双 job 已在本机复现全绿（CI 结果以对应 PR 的 checks 为准，本地未查）、**不等于**任何里程碑硬门通过，更不改变 §6 的止损准则。桥接脚本真实 `--apply` 行为以 PR #1 的真实合入为据【代码实证：PR #1 merged】，但默认 `base=dev` 与现行 `main` 规范的差距仍须操作时显式 `--base main`（`10` §9.1.3 第 4 条），该差距未标已修复。M0b-② `windowValid=true` 基线、M1/M2/M3 整体硬门状态与 §1.4 原样：仍未整体通过（见 `11` §14.36 对照）。
+
+### 7.5 M198–M225 批次合入、真实 PR #1–#29 与 M224/M225/M226 全量复验（`66530ce` → `1321dc1`，2026-12-25 13:4x +0800 实测）
+
+> 本节继续按「旧快照留档、新节更新」追加：§7.1–§7.4 的 `66530ce` 时点数字、PR #1–#3 状态与「默认 `base=dev` 待修」等表述原样保留为历史记录；与本节冲突的「在途 / 尚未推送 / 默认 `base=dev` / 未逐文件比对」以本节实测为准。下列数字来自本任务落笔时真实命令输出（`git rev-parse` / `git log --first-parent` / `git ls-tree -r`、GitHub REST API 只读查询仅输出编号与 SHA 统计、`node --test` TAP 汇总），**未启动浏览器、未手改任何 `reports/` JSON、未改任何硬门阈值**；本节只证明协作流程与纯 Node 测试证据，**不改变 §1.4/§6 的硬门结论：M0a 与 M0b-① 已完成；M0b-② `windowValid=true` 干净窗基线仍未达成；M1/M2/M3 仍未整体通过**。
+
+- **当前 Tower 头【代码实证】**：`git rev-parse tower-base-20261224` = **`1321dc17ca6e4b86314412712868b63ed54f3bea`**（短 `1321dc1`，`Merge branch 'feat/m225-fix-text-l1-penrun-generationtag-re'`，2026-12-25 **13:41:27 +0800**）。`66530ce..1321dc1` 的 `--first-parent` 实测 **27 个提交 = 27 个 merge commit + 0 个非 merge 提交**（12:19:33–13:41:27 +0800）；M198（Tower `91ac818`）已在上一节 `66530ce` 之前合入。
+- **27 个 merge 明细与远端 PR 对照【代码实证】**（Tower merge 与远端 PR merge 是两条并行轨，提交对象与时间不同，逐文件等价见下条）：
+
+| 时间（+0800） | `tower-base` merge | 分支 / 任务（第二父提交主题） | 远端对应 PR（merge commit 短 SHA） |
+|---|---|---|---|
+| 12:19:33 | `a7223a7` | `feat/m208-fix-pr-bridge-default-base-to-main`（M208 pr-bridge 默认 base 改 main） | PR #4（`4fc2d808`） |
+| 12:19:48 | `7bc754d` | `feat/m154-opt-in-adversarial-audit-config-val`（M154 R6 opt-in 配置校验） | PR #5（`35d34d07`） |
+| 12:21:38 | `fb40920` | `feat/prototypes-batch-recheck-audit-webgl2-ba`（M206 批原型复核） | PR #7（`0a8b7433`） |
+| 12:21:44 | `215ff5e` | `feat/fallback-policy-recheck-audit-downgrade`（M202 L3 降级策略复核） | PR #6（`09b8f05d`） |
+| 12:23:19 | `2fab273` | `feat/package-validator-recheck-audit-rejectio`（M203 包校验拒绝加固） | PR #8（`a01a2b1d`） |
+| 12:25:37 | `0eda2b9` | `feat/scene-assembler-recheck-audit-assembly-i`（M201 场景组装不变量） | PR #9（`99f0be1a`） |
+| 12:26:57 | `ea3dd91` | `feat/m209-bench-baseline-clean-window-formal`（M209 干净窗就绪缺口） | PR #10（`50d3fba2`） |
+| 12:31:08 | `0690e2e` | `feat/m210-harness-clean-window-protocol-and-o`（M210 harness 干净窗/outerMeta） | PR #11（`88fc4b19`） |
+| 12:32:58 | `c11feb6` | `feat/m222-ci-pr-gate-trigger-docs-paths-so-do`（M222 CI 触发含 docs 路径） | PR #12（`eb038c7b`） |
+| 12:33:33 | `3abde28` | `feat/m221-font-authority-and-text-l1-end-to-e`（M221 字体权威/文字 L1 校验器） | PR #13（`13422b0c`） |
+| 12:34:25 | `2a928de` | `feat/runtime-recheck-audit-instances-dirty-fa`（M204 runtime 复核） | PR #14（`00ec408a`） |
+| 12:35:02 | `4e407c5` | `feat/m212-dom-bridge-close-residual-dom-p0-pu`（M212 DOM 桥 P0 残余项） | PR #15（`1225802a`） |
+| 12:37:28 | `e11a722` | `feat/docs-evidence-ledger-sync-pr-flow-and-me`（M207 R2 证据台账/PR Flow 文档同步） | PR #16（`a0469aef`） |
+| 12:37:56 | `b4da91f` | `feat/m216-fragment-pipeline-reduce-clash-inne`（M216 fragment-replay 复核） | PR #17（`6de50538`） |
+| 12:41:36 | `4ee56e4` | `feat/m211-mountir-own-kernel-end-to-end-assem`（M211 mountIR 接自有内核组装验证） | PR #20（`b5ac91b6`） |
+| 12:41:49 | `6f17dff` | `feat/lk2-baker-recheck-audit-section-decode-s`（M205 lk2-baker 复核） | PR #18（`45eff707`） |
+| 12:43:16 | `415085a` | `feat/m219-m1-formal-gate-report-evaluator-and`（M219 M1 正式门报告裁决器） | PR #19（`50758618`） |
+| 12:46:05 | `6fc2abd` | `feat/m213-opt-in-planner-real-game-static-pla`（M213 opt-in 静态计划生成） | PR #21（`5bff52f7`） |
+| 12:47:18 | `df42255` | `feat/m223-fix-package-validator-test-detach-h`（M223 package-validator 测试 detached buffer 兼容） | 无 PR 条目（远端 main 以直接提交 `4e1f5573` 出现，见下） |
+| 12:48:22 | `d3bb44c` | `feat/m217-render-plan-soa-integration-invaria`（M217 render-plan SoA 不变量） | PR #22（`f05a6bd2`） |
+| 12:51:51 | `79ea14b` | `feat/m218-gl-gate-formal-baseline-integration`（M218 gl-gate 基线集成就绪） | PR #23（`c4da23eb`） |
+| 13:08:51 | `b9e4454` | `feat/m215-m3-wx-evidence-prep-and-package-gat`（M215 wx 证据准备与包体门对齐） | PR #24（`13cefb9d`） |
+| 13:12:19 | `eb675f5` | `feat/gpu-uploader-recheck-audit-growth-zero-a`（M199 gpu-uploader 复核） | PR #25（`03a12681`） |
+| 13:12:32 | `86dcb48` | `feat/m214-text-pixel-gate-full-chain-textmism`（M214 text-pixel-gate 全文链与 textMismatches） | PR #26（`f86549b4`） |
+| 13:13:55 | `0fbbccc` | `feat/template-matcher-recheck-audit-determini`（M200 template-matcher 复核） | PR #27（`684a88b4`） |
+| 13:16:42 | `073b81a` | `feat/m220-wx-ir-audit-m3-evidence-completenes`（M220 wx-ir-audit 证据完整性） | PR #28（`881c14dd`） |
+| 13:41:27 | `1321dc1` | `feat/m225-fix-text-l1-penrun-generationtag-re`（M225 text-l1 penRun generationTag 修复） | PR #29（`cf1db45b`） |
+
+- **真实 PR #1–#29 与远端状态【API 实证，2026-12-25 13:4x +0800 只读查询，仅输出编号/SHA/状态统计】**：`GET /repos/Fzcpp/audit/pulls?state=all&per_page=100` 返回 **29 个 PR 全部 `state=closed`、`merged=true`、`base=main`**（open 0、closed 未合并 0）；PR #1–#3（M198/M192/M196）见 §7.3，**PR #4–#29 共 26 个**对应本节 27 个 merge 中的 26 个。M223（Tower merge `df42255`）在 API 的 29 条 PR 中无独立条目，其改动在远端 `main` 以提交 `4e1f5573`（`fix(package-validator): M223 Node 20 detached-buffer probe and test portability (Refs: M223)`，04:47:29Z）出现，是否经 PR 流程未在 API 列表体现，标【未证实待验】。远端 `Fzcpp/audit` `main` HEAD = **`cf1db45bcc0f67f83d712c1a898358ef1b42f377`**（PR #29 merge commit，2026-12-25 05:42:42Z = 13:42:42 +0800，tree `4e39beca598414078f4dbfb045859ce422d1b61b`）。各 PR 的 CI checks、评审评论与标签状态本轮未逐项拉取，标【未证实待验】。
+- **双轨逐 blob 比对【代码实证】**：`git ls-tree -r 1321dc1:audit` 共 **1034 个 blob**，远端 `cf1db45` 递归 tree 共 **1033 个 blob**；逐路径比对 **1031 个 blob SHA 完全一致、0 个仅远端存在**，差异仅 3 个文件且全部来自 Tower 侧 11:56 合入的 M159（`ab0dde9`，API 29 条 PR 中无对应条目）：`test/css-state-compiler/adversarial-audit.test.mjs` 仅本地存在；`tools/css-state-compiler/selector-ast.mjs` 与 `state-conditions.mjs` 远端 blob 等于本地 `ab0dde9^1`（M159 前）版本。`docs/` 全部文档与 `src/`、其余 `tools/`/`test/` 均逐 blob 一致。该缺口属 Chief 镜像 SOP 补同步事项（`10` §9.1.5；M227 已登记 finding，未改 scope 外文件）。
+- **资产计数（`1321dc1` 工作树实测）**：`src/` **31 个目录 / 111 个 `.mjs` / 0 处 `node:` 导入**；`tools/` **33 个目录**（较 §7.4 的 `66530ce` 32 个新增 `font-authority-verify`，M221）；`reports/` **23 个目录**（未变）；`test/` **72 个测试子目录** + `smoke.test.mjs`（较 `66530ce` 70 个新增 `font-authority-verify`、`m1-gate` 两个，分别对应 M221/M219）；`docs/` **14 篇**（未变）。`crates/*/dist/*.wasm` 与已入库报告 JSON 本轮均未修改。
+- **M224 回归、M225 修复与 M226 全量复验【代码实证（本任务独立复跑）】**：Tower 侧 M224 全量校验发现 **4 fail**，全部归属 PR #3/M196 的 `test/font-shaper-rs/penrun-ligature-regression.test.mjs`。本任务在 M225 前一提交 `1321dc1^1`（`073b81ae6df92cfb7631e3a95d456963856b18f5`）的 `git archive` 精确快照上复跑全量 `node --test`：**tests 3439 / pass 3430 / fail 4 / skipped 5 / exit 1**（5 skip 为 2 个远端 opt-in + 3 个系统临时目录非 git 检出/无 sibling 条件 skip；4 个失败测试为 `R3 P1-2`、`R4 P1-1`、`R5 P1-1`、`R5 P1-2`，断言报 `font-generation-mismatch`——M196 R4 的 read-counting generation source 每次读取 `epoch` 都自增，`penRun` 前后 `generationTag()` 比对被误判为代次变化）。**M225**（merge `1321dc1`，分支提交 `67d98ec`，4 文件 +159/−19：`src/font-shaper-rs/index.mjs`、`src/text-l1/advance-cache.mjs` 与两个测试文件）在 `AdvanceCache` 新增 `STABLE_GENERATION_SNAPSHOT`（`Symbol.for('audit.text-l1.stableGenerationSnapshot')`），read-counting source 发布冻结逻辑快照 `{epoch:'read-counting', metricsRev:0}` 供 `generationTag()` 比对，同时保留每次 lookup 丢弃缓存店（`generationDrops` 继续递增、`charHits=0`，M124 R4 不回退）；`FontShaper` 包装层转发该快照。修复后 `1321dc1` 全量复验（带 `AUDIT_TYPORA_ROOT`/`AUDIT_GAMES_ROOT`）**tests 3443 / pass 3441 / fail 0 / skipped 2 / exit 0**（2 skip 为 `AUDIT_RUN_REMOTE_DOM_P0=1` 与 `AUDIT_RUN_REMOTE_GL_TESTS=1` 远端 opt-in；duration_ms 65357.92），与 M226 记录一致且由 M227 独立复跑；同树不设外部 env 实测 **tests 3443 / pass 3437 / fail 0 / skipped 6 / exit 0**；修复后定向两文件 **30 / 30 / 0 / 0**（较修复前 26 项新增 M225 的 4 项回归测试）。
+- **诚实边界**：以上均为纯 Node 定向/全量测试与 API/git 静态证据，**不构成**任何里程碑硬门通过证明。M224 原始全量日志未入库（本任务已独立复现同 4 个失败）；各 PR 的 CI checks、标签与评审评论本轮未查（【未证实待验】）；M0b-② `windowValid=true` 干净窗基线、M1 正式窗冷挂载/像素/GL 四档、M2 真游戏 Chrome 双跑 P0 100% 与 IR 臂 9 款巡检、M3 微信四层证据均**仍未整体通过**（详见 `11` §14.37 与 §14.34 C 表）。
