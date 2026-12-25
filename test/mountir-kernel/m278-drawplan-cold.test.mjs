@@ -196,9 +196,11 @@ test('M278: in-place pool writes are byte-identical to pack* packing', () => {
     const slot = labelBinding.quadPoolSlots[q];
     const base = slot * V_FLOATS;
     assert.equal(packPlan.pool.slotF32[base + AUX0], quads[q].glyphIndex, `glyph ${q} AUX0 matches computeTextQuadsLocal`);
+    // M315: quadH is fractional (baseline snapped to integer CSS px) and the pool
+    // stores Float32, so compare the Float32-rounded rect.
     assert.deepEqual(
       [packPlan.pool.slotF32[base], packPlan.pool.slotF32[base + 1], packPlan.pool.slotF32[base + 2], packPlan.pool.slotF32[base + 3]],
-      quads[q].rect,
+      quads[q].rect.map((v) => Math.fround(v)),
       `glyph ${q} rect matches computeTextQuadsLocal`,
     );
   }
@@ -285,8 +287,8 @@ test('M278: text binding geometry matches pool quad rects and AUX0 glyph indices
         assert.equal(rect[0], geo.baseX + qi * geo.stepX, `glyph ${qi} x0 matches geometry baseX+step`);
         assert.equal(rect[1], geo.startY, `glyph ${qi} y0 matches geometry startY`);
         assert.equal(rect[2] - rect[0], geo.quadW, `glyph ${qi} quadW`);
-        assert.equal(rect[3] - rect[1], geo.quadH, `glyph ${qi} quadH`);
-        assert.deepEqual(rect, expectedQuads[qi].rect, `glyph ${qi} rect matches computeTextQuadsLocal`);
+        assert.ok(Math.abs((rect[3] - rect[1]) - geo.quadH) < 1e-4, `glyph ${qi} quadH (Float32 storage of snapped quadH)`);
+        assert.deepEqual(rect, expectedQuads[qi].rect.map((v) => Math.fround(v)), `glyph ${qi} rect matches computeTextQuadsLocal`);
         assert.equal(
           drawPlan.pool.slotF32[base + V_OFFSETS.AUX0 / 4],
           expectedQuads[qi].glyphIndex,

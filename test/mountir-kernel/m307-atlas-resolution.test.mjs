@@ -22,6 +22,9 @@ import {
   ATLAS_WIDTH,
   ATLAS_HEIGHT,
   ATLAS_FONT,
+  ATLAS_BASELINE_OFFSET,
+  ATLAS_RASTER_BASELINE,
+  glyphQuadBaselineOffset,
   glyphCellOrigin,
   glyphUvRect,
   createFallbackGlyphMetrics,
@@ -48,8 +51,15 @@ test('M307: UV inset stretch and baseline offset shrink with the larger cell', (
   assert.ok(ATLAS_CELL_H / (ATLAS_CELL_H - 1) < 36 / 35, 'vertical inset stretch must improve vs the 36px cell');
   // Bake baseline sits at cellH/2 + 0.35*fontSize below the cell top; with the
   // doubled cell this is 36 + 16.8 = 52.8 atlas px (26.4 at the old 24px bake).
+  // M315: canvas 2D snaps that baseline to the integer row 53, so the bake uses
+  // ATLAS_RASTER_BASELINE and the quad UV mapping references the same value.
   const baselineOffset = ATLAS_CELL_H / 2 + ATLAS_FONT_SIZE * 0.35;
   assert.ok(Math.abs(baselineOffset - 52.8) < 1e-9, `baseline offset ${baselineOffset}`);
+  assert.equal(ATLAS_BASELINE_OFFSET, baselineOffset);
+  assert.equal(ATLAS_RASTER_BASELINE, 53);
+  // Rendered atlas baseline below a quad top through the shader's [0.5, cellH-0.5]
+  // texel-center mapping: 24px quad (24 CSS px) maps 52.5/71 * 24 = 17.7465 CSS px.
+  assert.ok(Math.abs(glyphQuadBaselineOffset(24) - (52.5 / 71) * 24) < 1e-12);
   // The glyph UV rect of slot 0 spans [0.5, cellW-0.5] x [0.5, cellH-0.5].
   const [u0, v0, u1, v1] = glyphUvRect(0);
   assert.ok(Math.abs(u0 - 0.5 / ATLAS_WIDTH) < 1e-12);
@@ -59,6 +69,9 @@ test('M307: UV inset stretch and baseline offset shrink with the larger cell', (
 test('M307: preset slot geometry is unchanged by the resolution doubling', () => {
   // quadW/quadH/stepX for every preset font size must match the M297-era
   // 24px/16x36 numbers exactly (cell/fontSize ratios 2/3 and 3/2 preserved).
+  // M315: quadH is now fractional (the quad height absorbs the integer-CSS
+  // baseline snap); designQuadH keeps the old resolution-derived value and
+  // startY stays the design round plus the M315 integer snap shift.
   const metrics = createFallbackGlyphMetrics();
   const expected = new Map([
     [16, [11, 24, 11]],
@@ -67,15 +80,18 @@ test('M307: preset slot geometry is unchanged by the resolution doubling', () =>
     [22, [15, 33, 15]],
     [24, [16, 36, 16]],
   ]);
-  for (const [fontSize, [quadW, quadH, stepX]] of expected) {
+  for (const [fontSize, [quadW, designQuadH, stepX]] of expected) {
     const g = computeTextSlotGeometry(
       { fontSize, maxChars: 4, align: 'center', box: [0, 0, 100, 40] },
       metrics,
       [0, 0, 100, 40],
     );
     assert.equal(g.quadW, quadW, `fontSize ${fontSize} quadW`);
-    assert.equal(g.quadH, quadH, `fontSize ${fontSize} quadH`);
+    assert.equal(g.designQuadH, designQuadH, `fontSize ${fontSize} designQuadH`);
     assert.equal(g.stepX, stepX, `fontSize ${fontSize} stepX`);
+    assert.ok(Number.isInteger(g.startY), `fontSize ${fontSize} startY integer`);
+    assert.equal(g.baselineY, Math.round(g.designBaseline), `fontSize ${fontSize} baselineY`);
+    assert.ok(Math.abs(g.startY + glyphQuadBaselineOffset(g.quadH) - g.baselineY) < 1e-9, `fontSize ${fontSize} baseline snap`);
   }
 });
 
@@ -95,8 +111,9 @@ test('M307: bake places glyphs centered at the doubled-cell baseline', () => {
   assert.equal(calls.length, 1);
   const origin = glyphCellOrigin(0x41 - 0x20);
   assert.equal(calls[0].x, origin.x + ATLAS_CELL_W / 2);
-  assert.equal(calls[0].y, origin.y + ATLAS_CELL_H / 2 + ATLAS_FONT_SIZE * 0.35);
-  assert.ok(Math.abs(calls[0].y - (origin.y + 52.8)) < 1e-9);
+  // M315: explicit integer raster baseline (53); Chrome already rasterized 52.8 there.
+  assert.equal(calls[0].y, origin.y + ATLAS_RASTER_BASELINE);
+  assert.equal(calls[0].y, origin.y + 53);
   assert.equal(metrics.fontSize, 48);
   assert.equal(metrics.cellW, 32);
   assert.equal(metrics.cellH, 72);

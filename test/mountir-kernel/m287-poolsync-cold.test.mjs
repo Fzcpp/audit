@@ -12,7 +12,7 @@ import crypto from 'node:crypto';
 import { createMountIRPageApi } from '../../prototypes/mountir/mountir.mjs';
 import { createSyntheticAdvanceTable } from '../../prototypes/mountir/font-metrics-provider.mjs';
 import { createFullSceneBundle, buildDeckShellInstances, buildDeckCardInstances, buildHudInstances } from '../../prototypes/mountir/presets.mjs';
-import { computeTextSlotGeometry } from '../../prototypes/mountir/draw-plan.mjs';
+import { computeTextSlotGeometry, computeGlyphQuadSnap } from '../../prototypes/mountir/draw-plan.mjs';
 import { readOwnKernelWasm } from './helpers.mjs';
 
 function syntheticProvider() {
@@ -130,13 +130,24 @@ test('M287: inline glyph geometry scalars equal computeTextSlotGeometry', async 
           else baseX = box[0];
           baseX = Math.round(baseX);
           const startY = Math.round(box[1] + (box[3] - quadH) / 2);
+          // M315: computeTextSlotGeometry snaps the rendered glyph baseline to the
+          // integer CSS px grid Chrome DOM text uses; the legacy inline startY/quadH
+          // stay the design center start and design quad height, and the shared
+          // helper derives the snapped quad (own-rust repositions glyph items through
+          // snapKernelGlyphItem in applyKernelDrawList).
+          const snapped = computeGlyphQuadSnap({ designStartY: startY, fontSize: n.fontSize, designQuadH: quadH, glyphMetrics: gm });
           const label = `${comp.key}::${n.id} box=${box}`;
           assert.equal(geo.maxChars, maxChars, label);
           assert.equal(geo.quadW, quadW, label);
-          assert.equal(geo.quadH, quadH, label);
           assert.equal(geo.stepX, stepX, label);
           assert.equal(geo.baseX, baseX, label);
-          assert.equal(geo.startY, startY, label);
+          assert.equal(geo.designStartY, startY, label);
+          assert.equal(geo.designQuadH, quadH, label);
+          assert.equal(geo.startY, snapped.startY, label);
+          assert.equal(geo.baselineY, snapped.baselineY, label);
+          assert.ok(Number.isInteger(geo.startY) && Number.isInteger(geo.baselineY), label);
+          assert.equal(geo.quadH, snapped.quadH, label);
+          assert.ok(Math.abs(geo.startY + ((53 - 0.5) / 71) * geo.quadH - geo.baselineY) < 1e-9, label);
           checked += 1;
         }
       }

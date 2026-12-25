@@ -32,6 +32,22 @@ export const ATLAS_WIDTH = ATLAS_COLS * ATLAS_CELL_W;
 export const ATLAS_HEIGHT = ATLAS_ROWS * ATLAS_CELL_H;
 export const ATLAS_FONT = `bold ${ATLAS_FONT_SIZE}px Consolas, "Courier New", monospace`;
 export const FALLBACK_ADVANCE_EM = 0.6;
+// Nominal design baseline below the cell top (cellH/2 + 0.35*fontSize). At the
+// 48px bake this is 36 + 16.8 = 52.8 atlas px.
+export const ATLAS_BASELINE_OFFSET = ATLAS_CELL_H / 2 + ATLAS_FONT_SIZE * 0.35;
+// M315: Canvas 2D snaps the alphabetic baseline to an integer device pixel; measured
+// on Chrome 159 at 48px, fillText baselines 52.5/52.8/53.0 rasterize identically with
+// the glyph bottom edge at row 53. Bake at the explicit integer so the atlas bitmap's
+// baseline is exactly the value the engine's geometry model references on every
+// rasterizer (pixels unchanged on Chrome).
+export const ATLAS_RASTER_BASELINE = Math.round(ATLAS_BASELINE_OFFSET);
+// M315: the glyph shader samples atlas texel centers [0.5, cellH-0.5] across the
+// quad height (u_atlasRect inset 0.5px on both cell edges). This returns where the
+// atlas baseline actually lands below the quad top for a quad of height quadH.
+export function glyphQuadBaselineOffset(quadH, cellH = ATLAS_CELL_H, rasterBaseline = ATLAS_RASTER_BASELINE) {
+  if (!(cellH > 1)) return 0;
+  return ((rasterBaseline - 0.5) / (cellH - 1)) * quadH;
+}
 
 export function glyphSlotIndex(codePoint) {
   if (!Number.isInteger(codePoint) || codePoint < ATLAS_FIRST_CODE || codePoint > ATLAS_LAST_CODE) {
@@ -264,7 +280,7 @@ export function bakeGlyphsIntoAtlas(ctx, metrics, codePoints, segmentsOut = null
     metrics.advances[slotIndex] = measured.width;
     const origin = glyphCellOrigin(slotIndex);
     const cx = origin.x + ATLAS_CELL_W / 2;
-    const baselineY = origin.y + ATLAS_CELL_H / 2 + ATLAS_FONT_SIZE * 0.35;
+    const baselineY = origin.y + ATLAS_RASTER_BASELINE;
     let tf0 = 0;
     if (seg) tf0 = perfNow();
     ctx.fillText(ch, cx, baselineY);

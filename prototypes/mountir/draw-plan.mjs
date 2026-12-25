@@ -279,12 +279,67 @@ function writeGradientInstanceAt(out, base, { rect, radii = 0, paramRow, opacity
   out[base + HOLE_FLOAT + 3] = paramRow;
 }
 
+// M315: Chrome paints DOM text with its alphabetic baseline on integer CSS pixels
+// (measured on Chrome 159 at DPR1 and DPR2: baseline shifts occur in whole CSS-px
+// steps at half-CSS thresholds; canvas 2D bakes glyphs the same way, so the atlas
+// baseline sits at Math.round(cellH/2 + fontSize*0.35) = 53). The glyph shader maps
+// atlas texel centers [0.5, cellH-0.5] across the quad height, so a quad of height
+// quadH renders the atlas baseline glyphQuadBaselineOffset(quadH) below its top.
+// For the same slot geometry to paint on the DOM's integer CSS baseline, the quad
+// top stays an integer CSS px (designStartY plus the rounded snap shift; out-of-scope
+// layout/oracle contracts keep an integer startY) and the quad height absorbs the
+// fractional remainder: startY + glyphQuadBaselineOffset(quadH) === baselineY exactly.
+export function computeGlyphQuadSnap({ designStartY, fontSize, designQuadH, glyphMetrics }) {
+  const cellH = glyphMetrics && glyphMetrics.cellH;
+  const fontPx = glyphMetrics && glyphMetrics.fontSize;
+  const ok = cellH > 1 && fontPx > 0 && fontSize > 0
+    && Number.isFinite(designStartY) && Number.isFinite(designQuadH);
+  if (!ok) {
+    return { designStartY, designBaseline: designStartY, baselineY: designStartY, designQuadH, quadH: designQuadH, startY: designStartY, snapped: false };
+  }
+  const scale = fontSize / fontPx;
+  const nominalOffset = (cellH / 2 + fontPx * 0.35) * scale;
+  const designBaseline = designStartY + nominalOffset;
+  const baselineY = Math.round(designBaseline);
+  const rasterBaseline = Math.round(cellH / 2 + fontPx * 0.35);
+  const perQuad = (rasterBaseline - 0.5) / (cellH - 1);
+  const renderedOffset = perQuad * designQuadH;
+  const startY = designStartY + Math.round(baselineY - designStartY - renderedOffset);
+  const quadH = perQuad > 0 ? (baselineY - startY) / perQuad : designQuadH;
+  return { designStartY, designBaseline, baselineY, designQuadH, quadH, startY, renderedOffset, snapped: perQuad > 0 };
+}
+
+// M315: own-rust kernel draw items carry the legacy inline glyph quad (integer
+// startY + integer designQuadH) computed in own-kernel-session.mjs (out of scope).
+// Snap each glyph item to the same quad geometry computeTextSlotGeometry produces so
+// both render arms stay byte-identical (irVsOld 0/0) and the glyph baseline lands on
+// the integer CSS pixel grid. x/width are untouched.
+export function snapKernelGlyphItem(item, glyphMetrics) {
+  if (!item || item.kindLabel !== 'glyph' || !item.node || !Array.isArray(item.localRect) || !glyphMetrics) return item;
+  if (!(glyphMetrics.cellH > 0) || !(glyphMetrics.fontSize > 0)) return item;
+  const r = item.localRect;
+  if (r.length !== 4 || !Number.isFinite(r[0]) || !Number.isFinite(r[1]) || !Number.isFinite(r[2]) || !Number.isFinite(r[3])) return item;
+  const designQuadH = Math.round(glyphMetrics.cellH * (item.node.fontSize / glyphMetrics.fontSize));
+  const snap = computeGlyphQuadSnap({
+    designStartY: Math.round(r[1]),
+    fontSize: item.node.fontSize,
+    designQuadH,
+    glyphMetrics,
+  });
+  if (!snap.snapped) return item;
+  const y0 = snap.startY;
+  const y1 = Math.fround(y0 + snap.quadH);
+  if (y0 === r[1] && y1 === r[3]) return item;
+  const localRect = [r[0], y0, r[2], y1];
+  return { ...item, localRect, rect: localRect };
+}
+
 export function computeTextSlotGeometry(node, glyphMetrics, boxOverride) {
   const box = boxOverride || node.box;
   const maxChars = node.maxChars || 1;
   const scale = node.fontSize / glyphMetrics.fontSize;
   const quadW = Math.round(glyphMetrics.cellW * scale);
-  const quadH = Math.round(glyphMetrics.cellH * scale);
+  const designQuadH = Math.round(glyphMetrics.cellH * scale);
   const requestedStepX = Math.round(node.charAdvance !== undefined
     ? node.charAdvance
     : (node.advanceEm || 0.6) * node.fontSize);
@@ -295,7 +350,8 @@ export function computeTextSlotGeometry(node, glyphMetrics, boxOverride) {
   if (node.align === 'right') startX = box[0] + box[2] - fixedQuadW;
   else if (node.align === 'center') startX = box[0] + (box[2] - fixedQuadW) / 2;
   else startX = box[0];
-  const startY = box[1] + (box[3] - quadH) / 2;
+  const designStartY = Math.round(box[1] + (box[3] - designQuadH) / 2);
+  const snap = computeGlyphQuadSnap({ designStartY, fontSize: node.fontSize, designQuadH, glyphMetrics });
   const xs = new Int32Array(maxChars);
   const fixedPositions = node.align === 'left';
   for (let i = 0; i < maxChars; i += 1) {
@@ -304,11 +360,15 @@ export function computeTextSlotGeometry(node, glyphMetrics, boxOverride) {
   return {
     maxChars,
     quadW,
-    quadH,
+    quadH: snap.quadH,
     stepX,
     fixedPositions,
     baseX: Math.round(startX),
-    startY: Math.round(startY),
+    startY: snap.startY,
+    designStartY,
+    designQuadH,
+    baselineY: snap.baselineY,
+    designBaseline: snap.designBaseline,
     xs,
   };
 }
@@ -1675,7 +1735,8 @@ export class MountDrawPlan {
       const baseOps = new Array(itemCount);
       const runStart = runStarts[ci];
       for (let k = 0; k < itemCount; k += 1) {
-        const item = drawItems[flatOrder[runStart + k]];
+        const rawItem = drawItems[flatOrder[runStart + k]];
+        const item = this.glyphMetrics ? snapKernelGlyphItem(rawItem, this.glyphMetrics) : rawItem;
         const poolSlot = cursor;
         cursor += 1;
         writeKernelInstanceF32(nextSlotF32, poolSlot * V_FLOATS, item);

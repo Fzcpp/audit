@@ -27,7 +27,7 @@ import {
 } from '../../tools/m1/visual-evidence-capture.mjs';
 import { normalizeVisualEvidence } from '../../tools/m1/visual-evidence-adapter.mjs';
 import { computeTextSlotGeometry } from '../../prototypes/mountir/draw-plan.mjs';
-import { createFallbackGlyphMetrics } from '../../prototypes/mountir/text-atlas.mjs';
+import { createFallbackGlyphMetrics, glyphQuadBaselineOffset } from '../../prototypes/mountir/text-atlas.mjs';
 import { makeFormalEnvManifest, makeLinuxReferenceEnvManifest } from './helpers.mjs';
 import { fileURLToPath } from 'node:url';
 import { execFileSync } from 'node:child_process';
@@ -127,14 +127,22 @@ test('capture M297: DOM mirror text spans follow preset slot geometry (computeTe
   // hud instance at (0,0), offset (0,0): timerText box [137,12,116,42].
   const timerNode = s.bundle.templates.find((t) => t.name === 'battleHud').nodes.find((n) => n.id === 'timerText');
   const geo = computeTextSlotGeometry(timerNode, gm);
-  const container = html.match(/data-box-id="hud:timerText:text"[^>]*data-slot-base-x="(\d+)" data-slot-start-y="(\d+)" data-slot-quad-w="(\d+)" data-slot-quad-h="(\d+)" data-slot-step-x="(\d+)" data-slot-max-chars="(\d+)"/);
+  const container = html.match(/data-box-id="hud:timerText:text"[^>]*data-slot-base-x="(\d+)" data-slot-start-y="([\d.-]+)" data-slot-design-baseline="([\d.-]+)" data-slot-baseline-y="([\d.-]+)" data-slot-quad-w="(\d+)" data-slot-quad-h="([\d.-]+)" data-slot-step-x="(\d+)" data-slot-max-chars="(\d+)"/);
   assert.ok(container, 'timerText container must carry slot geometry attributes');
   assert.equal(Number(container[1]), geo.baseX);
   assert.equal(Number(container[2]), geo.startY);
-  assert.equal(Number(container[3]), geo.quadW);
-  assert.equal(Number(container[4]), geo.quadH);
-  assert.equal(Number(container[5]), geo.stepX);
-  assert.equal(Number(container[6]), geo.maxChars);
+  assert.equal(Number(container[3]), geo.designBaseline);
+  assert.equal(Number(container[4]), geo.baselineY);
+  assert.equal(Number(container[5]), geo.quadW);
+  assert.equal(Number(container[6]), geo.quadH);
+  assert.equal(Number(container[7]), geo.stepX);
+  assert.equal(Number(container[8]), geo.maxChars);
+  // M315: snapped integer CSS baseline + integer startY, fractional quadH so the
+  // atlas baseline lands on baselineY.
+  assert.ok(Number.isInteger(geo.startY), 'startY stays an integer CSS px');
+  assert.ok(Number.isInteger(geo.baselineY), 'baselineY is an integer CSS px');
+  assert.equal(geo.baselineY, Math.round(geo.designBaseline));
+  assert.equal(geo.startY + glyphQuadBaselineOffset(geo.quadH), geo.baselineY);
   // Each span sits at quad index * stepX from the segment base (container-
   // relative left = xs[i] - boxLeft), glyph chars in slot order ('1:45').
   const spanBlock = html.match(/data-box-id="hud:timerText:text"[^>]*>(.*?)<\/div>/s);
@@ -163,6 +171,51 @@ test('capture M297: DOM mirror text spans follow preset slot geometry (computeTe
   assert.ok(!/justify-content:(center|flex-start|flex-end);[^"]*white-space/.test(html), 'old flex-centered string container must be gone');
   const boldSpans = (html.match(/font-weight:bold/g) || []).length;
   assert.ok(boldSpans >= 38, `expected >=38 bold slot spans, got ${boldSpans}`);
+});
+
+test('capture M315: DOM mirror keeps the design layout baseline and exposes the snapped integer baseline', () => {
+  const s = buildFrozenScenario();
+  const vals = effectiveSlotValues(s.bundle, s.instances, s.updates);
+  const html = buildDomMirrorHtml({ bundle: s.bundle, instances: s.instances, slotValuesByKey: vals });
+  const gm = createFallbackGlyphMetrics();
+  const timerNode = s.bundle.templates.find((t) => t.name === 'battleHud').nodes.find((n) => n.id === 'timerText');
+  const geo = computeTextSlotGeometry(timerNode, gm, [137, 12, 116, 42]);
+  // timerText 24px: design layout baseline 41.4 CSS -> Chrome paints round(41.4)=41;
+  // mountIR snaps its glyph quad baseline to 41 exactly (startY 14, quadH 36.514).
+  assert.equal(geo.designStartY, 15);
+  assert.equal(geo.designBaseline, 41.4);
+  assert.equal(geo.baselineY, 41);
+  assert.equal(geo.startY, 14);
+  assert.equal(geo.startY + glyphQuadBaselineOffset(geo.quadH), geo.baselineY);
+  const container = html.match(/data-box-id="hud:timerText:text"[^>]*data-slot-base-x="[\d.-]+" data-slot-start-y="([\d.-]+)" data-slot-design-baseline="([\d.-]+)" data-slot-baseline-y="([\d.-]+)" data-slot-quad-w="[\d.-]+" data-slot-quad-h="([\d.-]+)"/);
+  assert.ok(container, 'timerText container must expose design + snapped baselines');
+  assert.equal(Number(container[1]), geo.startY);
+  assert.equal(Number(container[2]), geo.designBaseline);
+  assert.equal(Number(container[3]), geo.baselineY);
+  assert.equal(Number(container[4]), geo.quadH);
+  const spanBlock = html.match(/data-box-id="hud:timerText:text"[^>]*>(.*?)<\/div>/s);
+  const spans = [...spanBlock[1].matchAll(/<span data-glyph-slot="(\d+)" style="[^"]*left:([\d.]+)px;top:([\d.]+)px;width:([\d.]+)px;height:([\d.]+)px;[^"]*">([^<]*)<\/span>/g)];
+  assert.equal(spans.length, 4);
+  spans.forEach((m, i) => {
+    assert.equal(Number(m[1]), i);
+    assert.equal(Number(m[3]), geo.startY - 12, `slot ${i} top uses snapped integer startY`);
+    assert.equal(Number(m[5]), geo.quadH, `slot ${i} height is the snapped fractional quadH`);
+  });
+  // Calibration targets the design layout baseline (not the snapped integer):
+  assert.equal(
+    computeVerticalCorrectionPx({ designBaseline: geo.designBaseline, spanTopCss: 19.39, fontAscentCss: 22 }),
+    0.01,
+  );
+  assert.equal(
+    computeVerticalCorrectionPx({ designBaseline: geo.designBaseline, spanTopCss: 19.4, fontAscentCss: 22 }),
+    0,
+  );
+  // Level text 16px: design baseline 125.6 -> Chrome paints 126; snapped quad lands on 126.
+  const levelNode = s.bundle.templates.find((t) => t.name === 'cardTile').nodes.find((n) => n.id === 'levelText');
+  const levelGeo = computeTextSlotGeometry(levelNode, gm);
+  assert.equal(levelGeo.designBaseline, 125.6);
+  assert.equal(levelGeo.baselineY, 126);
+  assert.equal(levelGeo.startY + glyphQuadBaselineOffset(levelGeo.quadH), 126);
 });
 
 test('capture M297: slot geometry skips out-of-atlas code points like mountIR', () => {
@@ -575,6 +628,20 @@ test('capture R1 P2-3: vertical correction is stage-space (independent of stage 
   );
   assert.throws(
     () => computeVerticalCorrectionPx({ startY: NaN, atlasBaselineOffset: 26.4, scale: 1, spanTopCss: 35, fontAscentCss: 8.4 }),
+    /finite/,
+  );
+  // M315: explicit layout designBaseline wins over the legacy startY+offset model;
+  // Chrome paints the callee's Chrome DOM glyphs at round(designBaseline).
+  assert.equal(
+    computeVerticalCorrectionPx({ designBaseline: 41.4, startY: 14, atlasBaselineOffset: 26.4, scale: 1, spanTopCss: 19.4, fontAscentCss: 22 }),
+    0,
+  );
+  assert.equal(
+    computeVerticalCorrectionPx({ designBaseline: 41.4, spanTopCss: 19, fontAscentCss: 22 }),
+    0.4,
+  );
+  assert.throws(
+    () => computeVerticalCorrectionPx({ designBaseline: NaN, spanTopCss: 19, fontAscentCss: 22 }),
     /finite/,
   );
   // The three R1 source fixes must be present (anti-regression on stale text):
