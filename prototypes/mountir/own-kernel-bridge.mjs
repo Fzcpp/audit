@@ -92,11 +92,20 @@ function formatKernelStyleValue(key, value) {
 export function normalizeKernelStyle(input, rootPx = 16) {
   const out = {};
   if (!isPlainObject(input)) return out;
-  for (const rawKey of Object.keys(input)) {
+  const keys = Object.keys(input);
+  for (let ki = 0; ki < keys.length; ki += 1) {
+    const rawKey = keys[ki];
     const rawVal = input[rawKey];
     if (rawVal === undefined) continue;
-    const key = rawKey.startsWith('--') ? rawKey : (rawKey.includes('-') ? kebabToCamel(rawKey) : rawKey);
-    if (key.startsWith('--') || NON_LAYOUT_STYLE_KEYS.has(key)) continue;
+    let key = rawKey;
+    const firstCode = rawKey.charCodeAt(0);
+    if (firstCode === 45) {
+      if (rawKey.charCodeAt(1) === 45) continue;
+      if (rawKey.indexOf('-') !== -1) key = kebabToCamel(rawKey);
+    } else if (rawKey.indexOf('-') !== -1) {
+      key = kebabToCamel(rawKey);
+    }
+    if (NON_LAYOUT_STYLE_KEYS.has(key)) continue;
     if (key === 'padding' || key === 'paddingBlock') {
       expandBoxShorthand('padding', '', rawVal, out);
       continue;
@@ -124,12 +133,33 @@ export function normalizeKernelStyle(input, rootPx = 16) {
       if (parts.length >= 3) out.flexBasis = parts[2];
       continue;
     }
-    let formatted = formatKernelStyleValue(key, rawVal);
-    if (typeof formatted === 'string') {
-      const lower = formatted.toLowerCase();
-      if (lower.endsWith('rem')) {
+    if (typeof rawVal === 'string') {
+      const len = rawVal.length;
+      if (len >= 3
+        && (rawVal.charCodeAt(len - 3) | 32) === 114
+        && (rawVal.charCodeAt(len - 2) | 32) === 101
+        && (rawVal.charCodeAt(len - 1) | 32) === 109) {
+        const lower = rawVal.toLowerCase();
         const n = Number.parseFloat(lower.slice(0, -3));
-        if (Number.isFinite(n)) formatted = `${n * rootPx}px`;
+        out[key] = Number.isFinite(n) ? `${n * rootPx}px` : rawVal;
+        continue;
+      }
+      out[key] = rawVal;
+      continue;
+    }
+    const formatted = formatKernelStyleValue(key, rawVal);
+    if (typeof formatted === 'string') {
+      const len = formatted.length;
+      if (len >= 3
+        && (formatted.charCodeAt(len - 3) | 32) === 114
+        && (formatted.charCodeAt(len - 2) | 32) === 101
+        && (formatted.charCodeAt(len - 1) | 32) === 109) {
+        const lower = formatted.toLowerCase();
+        const n = Number.parseFloat(lower.slice(0, -3));
+        if (Number.isFinite(n)) {
+          out[key] = `${n * rootPx}px`;
+          continue;
+        }
       }
     }
     if (formatted !== undefined) out[key] = formatted;
@@ -265,11 +295,37 @@ export function buildLayoutModel(input, options = {}) {
 }
 
 export function modelToMountDescriptor(model, textProvider) {
+  const siblingIndexByParent = new Map();
+  const indexSiblings = (parentKey, list) => {
+    if (!Array.isArray(list) || list.length === 0) return;
+    let byKey = siblingIndexByParent.get(parentKey);
+    if (!byKey) { byKey = new Map(); siblingIndexByParent.set(parentKey, byKey); }
+    for (let i = 0; i < list.length; i += 1) {
+      const child = list[i];
+      if (!child || child.key === undefined) continue;
+      if (!byKey.has(child.key)) byKey.set(child.key, i);
+    }
+  };
+  indexSiblings(null, model.roots);
+  if (Array.isArray(model.nodes)) {
+    for (const n of model.nodes) {
+      if (n && Array.isArray(n.children) && n.children.length > 0) indexSiblings(n.key, n.children);
+    }
+  }
+  const siblingIndexFor = (n) => {
+    if (!model.byKey || !model.byKey.has(n.key)) return -1;
+    const parentKey = n.parentKey === null || n.parentKey === undefined ? null : n.parentKey;
+    const effectiveParent = parentKey !== null && !model.byKey.has(parentKey) ? null : parentKey;
+    const byKey = siblingIndexByParent.get(effectiveParent);
+    if (!byKey) return -1;
+    return byKey.has(n.key) ? byKey.get(n.key) : -1;
+  };
   const nodes = model.nodes.map((n, idx) => {
+    const siblingIndex = siblingIndexFor(n);
     const out = {
       key: n.key,
       parentKey: n.parentKey === undefined ? null : n.parentKey,
-      order: siblingIndexInModel(model, n.key) >= 0 ? siblingIndexInModel(model, n.key) : (n.order !== undefined ? n.order : idx),
+      order: siblingIndex >= 0 ? siblingIndex : (n.order !== undefined ? n.order : idx),
       tag: n.tag || 'div',
       style: n.style || {},
     };
@@ -853,10 +909,6 @@ export class MountIRKernelBridge {
 
   _wrapResult(res, model, kind, extra = {}) {
     const rectMap = soaToRectMap(res.boxesSoA, res.boxCount);
-    const componentRects = new Map();
-    for (const [key, entry] of rectMap) {
-      componentRects.set(key, entry.rect.slice());
-    }
     const out = {
       ok: res.status === AUDIT_STATUS_OK,
       status: res.status,
@@ -866,11 +918,22 @@ export class MountIRKernelBridge {
       boxCount: res.boxCount,
       boxesSoA: res.boxesSoA,
       rects: rectMap,
-      componentRects,
       viewport: res.viewport,
       model,
       ...extra,
     };
+    let componentRectsCache = null;
+    Object.defineProperty(out, 'componentRects', {
+      enumerable: true,
+      configurable: true,
+      get() {
+        if (!componentRectsCache) {
+          componentRectsCache = new Map();
+          for (const [key, entry] of rectMap) componentRectsCache.set(key, entry.rect.slice());
+        }
+        return componentRectsCache;
+      },
+    });
     return out;
   }
 
@@ -995,6 +1058,12 @@ export class MountIRKernelBridge {
   getTreeModel(treeKey) {
     const rec = this._trees.get(treeKey);
     return rec ? cloneModel(rec.model) : null;
+  }
+
+  /** Read-only view of the stored authoritative model (no clone); callers must not mutate it. */
+  getTreeModelRef(treeKey) {
+    const rec = this._trees.get(treeKey);
+    return rec ? rec.model : null;
   }
 
   hasTree(treeKey) {

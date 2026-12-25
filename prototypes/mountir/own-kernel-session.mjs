@@ -16,7 +16,7 @@
 import { MountIRKernelBridge } from './own-kernel-bridge.mjs';
 import { createAuditKernelSessionSync } from '../../kernel/session.mjs';
 import { createTextMeasurementProvider } from './font-metrics-provider.mjs';
-import { computeTextSlotGeometry, computeTextQuadsLocal, computeProgressBox } from './draw-plan.mjs';
+import { computeTextSlotGeometry, computeProgressBox } from './draw-plan.mjs';
 import { computeExpectedVecBoxes, compareLogicalBoxes } from './expected-boxes.mjs';
 import { glyphSlotIndex } from './text-atlas.mjs';
 import { normalizeBundle } from './template-compiler.mjs';
@@ -76,6 +76,8 @@ export function isTextNodeL1Eligible(compiledNode, textSlotDef, options = {}) {
  * Expands mountIR instancesData + compiled templates into a layout node tree for M71 kernel,
  * plus bookkeeping metadata per component and per logical node.
  */
+const EMPTY_OVERRIDE = Object.freeze({});
+
 export function expandComponentsToLayoutTree(componentsOrInstances, templatesByName, options = {}) {
   const viewport = options.viewport || { width: 390, height: 844, dpr: 1 };
   const rootKey = options.rootKey || '__mountir_root__';
@@ -94,21 +96,26 @@ export function expandComponentsToLayoutTree(componentsOrInstances, templatesByN
     const compKey = String(item.key !== undefined ? item.key : `${templateName}#${ci}`);
     const ox = finite(item.x, 0);
     const oy = finite(item.y, 0);
-    const compOverride = layoutOverrides[compKey] || {};
+    const compOverride = layoutOverrides[compKey] || EMPTY_OVERRIDE;
     const compStyle = {
       position: 'absolute',
       left: `${ox}px`,
       top: `${oy}px`,
       boxSizing: 'border-box',
-      ...(compOverride.style || item.layoutStyle || {}),
+      ...(compOverride.style || item.layoutStyle || EMPTY_OVERRIDE),
     };
-    if (compStyle.width === undefined) {
-      const maxRight = Math.max(0, ...compiled.nodes.map((n) => n.box[0] + n.box[2]));
-      compStyle.width = `${maxRight}px`;
-    }
-    if (compStyle.height === undefined) {
-      const maxBottom = Math.max(0, ...compiled.nodes.map((n) => n.box[1] + n.box[3]));
-      compStyle.height = `${maxBottom}px`;
+    if (compStyle.width === undefined || compStyle.height === undefined) {
+      let maxRight = 0;
+      let maxBottom = 0;
+      for (let i = 0; i < compiled.nodes.length; i += 1) {
+        const box = compiled.nodes[i].box;
+        const right = box[0] + box[2];
+        const bottom = box[1] + box[3];
+        if (right > maxRight) maxRight = right;
+        if (bottom > maxBottom) maxBottom = bottom;
+      }
+      if (compStyle.width === undefined) compStyle.width = `${maxRight}px`;
+      if (compStyle.height === undefined) compStyle.height = `${maxBottom}px`;
     }
     nodes.push({ key: compKey, parentKey: rootKey, order: ci, tag: 'section', style: compStyle, kindHint: 'component' });
 
@@ -126,7 +133,7 @@ export function expandComponentsToLayoutTree(componentsOrInstances, templatesByN
     for (let ni = 0; ni < compiled.nodes.length; ni += 1) {
       const node = compiled.nodes[ni];
       const nodeKey = `${compKey}::${node.id}`;
-      const nOverride = (compOverride.nodes && compOverride.nodes[node.id]) || (layoutOverrides[nodeKey] || {});
+      const nOverride = (compOverride.nodes && compOverride.nodes[node.id]) || (layoutOverrides[nodeKey] || EMPTY_OVERRIDE);
       const textSlotDef = (node.slots || []).find((s) => s.type === 'text');
       const isText = node.kind === 'text';
       const nStyle = {};
@@ -140,7 +147,8 @@ export function expandComponentsToLayoutTree(componentsOrInstances, templatesByN
       let isolationEnabled = false;
       let l1Eligible = false;
       if (isText) {
-        const slotDefForCheck = textSlotDef ? { ...textSlotDef, ...(nOverride.slotOverrides || {}) } : null;
+        const slotOverrides = nOverride.slotOverrides;
+        const slotDefForCheck = textSlotDef ? (slotOverrides ? { ...textSlotDef, ...slotOverrides } : textSlotDef) : null;
         isolationEnabled = l1ByDefault
           && nOverride.intrinsicWidthIsolation !== false
           && nOverride.textWidthMode !== 'auto'
@@ -172,14 +180,17 @@ export function expandComponentsToLayoutTree(componentsOrInstances, templatesByN
         nStyle.flexShrink = '0';
       }
 
-      const extraStyle = nOverride.style || {};
-      for (const [k, v] of Object.entries(extraStyle)) {
-        if (v !== undefined) nStyle[k] = v;
+      const extraStyle = nOverride.style;
+      if (extraStyle) {
+        for (const k in extraStyle) {
+          if (Object.prototype.hasOwnProperty.call(extraStyle, k) && extraStyle[k] !== undefined) nStyle[k] = extraStyle[k];
+        }
       }
 
+      const explicitFixedWidth = parseFixedPxWidth(nStyle.width);
       if (isText) {
         l1Eligible = isolationEnabled
-          && styleHasExplicitFixedWidth(nStyle)
+          && explicitFixedWidth !== null
           && String(nStyle.whiteSpace || '').toLowerCase() === 'nowrap';
       }
 
@@ -209,7 +220,7 @@ export function expandComponentsToLayoutTree(componentsOrInstances, templatesByN
         isolationEnabled,
         l1Eligible,
         slotName: textSlotDef ? textSlotDef.name : null,
-        fixedWidthPx: styleHasExplicitFixedWidth(nStyle) ? parseFixedPxWidth(nStyle.width) : (l1Eligible ? node.box[2] : null),
+        fixedWidthPx: explicitFixedWidth,
       });
       if (textSlotDef) cm.slots[textSlotDef.name] = { slotName: textSlotDef.name, nodeKey, l1Eligible };
     }
@@ -366,7 +377,9 @@ export class OwnRustKernelMountController {
   }
 
   _syncLocalMirrorFromBridge() {
-    const model = this._bridgeModel();
+    const model = typeof this.bridge.getTreeModelRef === 'function'
+      ? this.bridge.getTreeModelRef(this.treeKey)
+      : this._bridgeModel();
     if (!model) return;
     this.tree.viewport = { ...model.viewport };
     this.tree.nodes = model.nodes.map((n) => ({ ...n, style: { ...n.style } }));
@@ -436,7 +449,7 @@ export class OwnRustKernelMountController {
     if (this.bridge.hasTree(this.treeKey)) {
       this.bridge.dispose(this.treeKey);
     }
-    const mounted = this.drawPlan.mount(instancesData);
+    const mounted = this.drawPlan.mount(instancesData, { deferPoolPacking: true });
     for (const item of instancesData) {
       const key = String(item.key !== undefined ? item.key : `${item.template || item.templateName || item.name}#0`);
       const comp = this.drawPlan.handlesByKey.get(key);
@@ -447,12 +460,9 @@ export class OwnRustKernelMountController {
         }
       }
     }
-    this._expandComponentList(instancesData.map((it, i) => ({
-      ...it,
-      key: String(it.key !== undefined ? it.key : `${it.template || it.templateName || it.name}#${i}`),
-    })), vp);
+    const expandedLayout = this._expandComponentList(instancesData, vp);
 
-    const res = this.bridge.layoutFull(this.treeKey, { __mountIRComponents: true, __mountIRList: instancesData }, { viewport: vp });
+    const res = this.bridge.layoutFull(this.treeKey, expandedLayout, { viewport: vp });
     this.lastKernelResult = res;
     this.state.mountedOnce = true;
     this._syncLocalMirrorFromBridge();
@@ -538,29 +548,41 @@ export class OwnRustKernelMountController {
           const slotDef = n.slots.find((s) => s.type === 'progress');
           if (slotDef) {
             const progressBinding = comp.bindings.get(slotDef.name);
-            if (progressBinding) progressBinding.kernelBox = localBox.slice();
+            if (progressBinding) progressBinding.kernelBox = localBox;
           }
           const prog = comp.progressValues && slotDef && comp.progressValues.has(slotDef.name) ? comp.progressValues.get(slotDef.name) : n.initialProgress;
           const trackR = rectFromXywh(localBox[0], localBox[1], localBox[2], localBox[3]);
-          const fillLocal = computeProgressBox({ ...n, box: localBox }, prog);
+          const fillLocal = computeProgressBox(n, prog, localBox);
           drawItems.push({ compKey: comp.key, nodeId: n.id, node: n, kindLabel: 'track', kind: 'track', localRect: trackR, rect: trackR, opacity: n.opacity, baseOpacity: n.opacity, kernelBox: localBox });
           drawItems.push({ compKey: comp.key, nodeId: n.id, node: n, kindLabel: 'fill', kind: 'fill', localRect: fillLocal, rect: fillLocal, opacity: n.opacity, baseOpacity: n.opacity, kernelBox: localBox });
         } else if (n.kind === 'text') {
-          const binding = n.slots.find((s) => s.type === 'text') ? comp.bindings.get(n.slots.find((s) => s.type === 'text').name) : null;
-          if (binding) binding.kernelBox = localBox.slice();
+          const textSlotDef = n.slots.find((s) => s.type === 'text');
+          const binding = textSlotDef ? comp.bindings.get(textSlotDef.name) : null;
+          if (binding) binding.kernelBox = localBox;
           if (n.prototypeTextBlock) {
             const r = rectFromXywh(localBox[0], localBox[1], localBox[2], localBox[3]);
             drawItems.push({ compKey: comp.key, nodeId: n.id, node: n, kindLabel: 'prototypeTextBlock', localRect: r, opacity: n.opacity * 0.55, baseOpacity: n.opacity * 0.55, kernelBox: localBox });
           } else {
-            const geo = computeTextSlotGeometry({ ...n, box: localBox }, this.glyphMetrics);
+            const geo = computeTextSlotGeometry(n, this.glyphMetrics, localBox);
             const modelNode = kernelResult.model && kernelResult.model.byKey ? kernelResult.model.byKey.get(nodeKey) : null;
             let curText = meta && meta.slotName && comp.textValues.has(meta.slotName)
               ? comp.textValues.get(meta.slotName)
               : undefined;
             if (curText === undefined && modelNode && modelNode.text !== undefined) curText = modelNode.text;
             if (curText === undefined) curText = n.text;
-            const { quads } = computeTextQuadsLocal(curText || '', geo);
-            for (let q = 0; q < quads.length; q += 1) {
+            const str = String(curText || '');
+            const codes = [];
+            for (let i = 0; i < str.length && codes.length < geo.maxChars; i += 1) {
+              const gi = glyphSlotIndex(str.charCodeAt(i));
+              if (gi >= 0) codes.push(gi);
+            }
+            const quadW = geo.quadW;
+            const quadH = geo.quadH;
+            const startY = geo.startY;
+            for (let q = 0; q < geo.maxChars; q += 1) {
+              const gx = geo.baseX + q * geo.stepX;
+              const active = q < codes.length;
+              const quadRect = [gx, startY, gx + quadW, startY + quadH];
               drawItems.push({
                 compKey: comp.key,
                 nodeId: n.id,
@@ -568,10 +590,10 @@ export class OwnRustKernelMountController {
                 kindLabel: 'glyph',
                 kind: 'glyph',
                 quadIndex: q,
-                glyphIndex: quads[q].active ? quads[q].glyphIndex : -1,
-                active: quads[q].active,
-                localRect: quads[q].rect.slice(),
-                rect: quads[q].rect.slice(),
+                glyphIndex: active ? codes[q] : -1,
+                active,
+                localRect: quadRect,
+                rect: quadRect,
                 opacity: n.opacity,
                 baseOpacity: n.opacity,
                 kernelBox: localBox,
@@ -687,7 +709,7 @@ export class OwnRustKernelMountController {
     this.runtime.tierController.recordTier(handle, 1, 0);
 
     binding.kernelBox = binding.kernelBox || binding.node.box.slice();
-    binding.geometry = computeTextSlotGeometry({ ...binding.node, box: binding.kernelBox }, this.glyphMetrics);
+    binding.geometry = computeTextSlotGeometry(binding.node, this.glyphMetrics, binding.kernelBox);
     const beforeDirtyCount = this.drawPlan.dirtyCount;
     const glyphChanged = binding.prototypeTextBlock ? false : this.drawPlan._writeTextBinding(handle, comp, binding, value, true);
     if (binding.prototypeTextBlock) this.drawPlan.stats.prototypeTextBlockUpdates += 1;
