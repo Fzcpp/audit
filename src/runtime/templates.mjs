@@ -94,25 +94,25 @@ export function validateFieldValue(fieldOrType, value, label = 'value') {
     if (!Number.isInteger(value) || value < 0 || value > 0xffffffff) {
       throw new RangeError(`${name}: expected u32 integer in [0, 4294967295], got ${value}`);
     }
-    return value;
+    return value === 0 ? 0 : value;
   }
   if (type === 'i32') {
     if (!Number.isInteger(value) || value < -0x80000000 || value > 0x7fffffff) {
       throw new RangeError(`${name}: expected i32 integer in [-2147483648, 2147483647], got ${value}`);
     }
-    return value;
+    return value === 0 ? 0 : value;
   }
   if (type === 'u16') {
     if (!Number.isInteger(value) || value < 0 || value > 0xffff) {
       throw new RangeError(`${name}: expected u16 integer in [0, 65535], got ${value}`);
     }
-    return value;
+    return value === 0 ? 0 : value;
   }
   if (type === 'u8') {
     if (!Number.isInteger(value) || value < 0 || value > 0xff) {
       throw new RangeError(`${name}: expected u8 integer in [0, 255], got ${value}`);
     }
-    return value;
+    return value === 0 ? 0 : value;
   }
   throw new Error(`${name}: unsupported field type '${type}'`);
 }
@@ -317,7 +317,12 @@ function compileStatePatch(patchInput, stateId, ctx, label) {
         rawEntries.push({ blockOffset: ctx.regions.i32.base + offset, valueTypeName: 'i32', value });
       } else if (code === SET_VISIBLE) {
         const { byteOffset, value } = resolveVisibilityOperand(op, opLabel);
-        rawEntries.push({ blockOffset: ctx.regions.u16.base + byteOffset, valueTypeName: 'u16', value });
+        const blockOffset = ctx.regions.u16.base + byteOffset;
+        const targetField = ctx.fieldByBlockOffset.get(blockOffset);
+        if (targetField && targetField.type === 'u16' && targetField.name !== 'visibleFlag') {
+          throw new Error(`${opLabel}: SET_VISIBLE must target 'visibleFlag', got '${targetField.name}'`);
+        }
+        rawEntries.push({ blockOffset, valueTypeName: 'u16', value });
       } else if (code === APPLY_STATE_PATCH) {
         const { table, basePoolOffset } = extractApplyStatePatchOperand(op, opLabel);
         addTable(table, basePoolOffset, `${opLabel}.table`);

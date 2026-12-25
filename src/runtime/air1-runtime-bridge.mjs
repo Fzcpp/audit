@@ -135,7 +135,7 @@ export function deriveAir1RuntimeTemplateId(decodedTemplate, options = {}) {
 export function deriveAir1ComponentShapeKey(decodedTemplate, options = {}) {
   const opts = normalizeOptions(options, 'deriveAir1ComponentShapeKey');
   const desc = unwrapTemplateDescriptor(decodedTemplate) || decodedTemplate;
-  if (!desc || typeof desc !== 'object') {
+  if (!desc || typeof desc !== 'object' || Array.isArray(desc)) {
     throw new TypeError('deriveAir1ComponentShapeKey: expected a decoded AIR1 template descriptor object');
   }
   if (isNonEmptyString(opts.componentShapeKey)) return opts.componentShapeKey;
@@ -307,6 +307,9 @@ function translateEntryToM20(entry, regions, label) {
   const bpe = FIELD_BYTES[poolKey];
   if (off % bpe !== 0) throw new RangeError(`${label}: AIR1 patch offset ${off} is not ${bpe}-byte aligned for ${poolKey}`);
   if (vt === PATCH_VALUE_TYPES.F32) {
+    if (typeof rawValue !== 'number') {
+      throw new TypeError(`${label}: value for f32 must be a number, got ${typeof rawValue}`);
+    }
     const value = Math.fround(rawValue);
     if (!Number.isFinite(value)) throw new RangeError(`${label}: f32 patch value ${rawValue} is not finite`);
     return { poolKey: 'f32', blockOffset: base + off, valueTypeCode: PATCH_VALUE_TYPES.F32, value, tableEntry: [base + off, PATCH_VALUE_TYPES.F32, value] };
@@ -314,11 +317,23 @@ function translateEntryToM20(entry, regions, label) {
   if (vt === PATCH_VALUE_TYPES.I32) {
     // AIR1 stores I32 patches in the U32 pool (load-template VALUE_TYPE_POOL_KEY 3 -> 'u32').
     // M20 u32 fields take u32 integers, so write the exact two's-complement bit pattern.
+    if (typeof rawValue !== 'number') {
+      throw new TypeError(`${label}: value for i32 must be a number, got ${typeof rawValue}`);
+    }
+    if (!Number.isInteger(rawValue) || rawValue < -0x80000000 || rawValue > 0x7fffffff) {
+      throw new RangeError(`${label}: i32 patch value must be an integer in [-2147483648, 2147483647], got ${rawValue}`);
+    }
     const bits = rawValue >>> 0;
     return { poolKey: 'u32', blockOffset: base + off, valueTypeCode: PATCH_VALUE_TYPES.U32, value: bits, tableEntry: [base + off, PATCH_VALUE_TYPES.U32, bits] };
   }
   if (vt === 6) {
     // AIR1 stores I16 patches in the U16 pool; M20 u16 fields take unsigned 16-bit integers.
+    if (typeof rawValue !== 'number') {
+      throw new TypeError(`${label}: value for i16 must be a number, got ${typeof rawValue}`);
+    }
+    if (!Number.isInteger(rawValue) || rawValue < -0x8000 || rawValue > 0x7fff) {
+      throw new RangeError(`${label}: i16 patch value must be an integer in [-32768, 32767], got ${rawValue}`);
+    }
     const bits = rawValue < 0 ? rawValue + 0x10000 : rawValue;
     return { poolKey: 'u16', blockOffset: base + off, valueTypeCode: PATCH_VALUE_TYPES.U16, value: bits, tableEntry: [base + off, PATCH_VALUE_TYPES.U16, bits] };
   }
@@ -876,9 +891,16 @@ function adaptSingleTemplate(decodedTemplate, options) {
         // M20-shaped caller patch: translate AIR1-pool entry offsets [slotByteOffsetInPool, valueType, value]
         // only if caller marked air1Offsets=true; otherwise pass through M20-native statePatch verbatim.
         if (targetPlan.m20StatePatch.air1Offsets === true) {
-          const lists = (targetPlan.m20StatePatch.patchesPerState || []).map((list, i) =>
-            (Array.isArray(list) ? list : []).map((e) => translateEntryToM20(normalizePatchTuple(e, `statePatch[${i}]`), regions, label).tableEntry),
-          );
+          const rawLists = targetPlan.m20StatePatch.patchesPerState;
+          if (!Array.isArray(rawLists)) {
+            throw new TypeError(`${label}: options.statePatch.patchesPerState must be an array`);
+          }
+          const lists = rawLists.map((list, i) => {
+            if (!Array.isArray(list)) {
+              throw new TypeError(`${label}: options.statePatch.patchesPerState[${i}] must be an array`);
+            }
+            return list.map((e) => translateEntryToM20(normalizePatchTuple(e, `statePatch[${i}]`), regions, label).tableEntry);
+          });
           slot.statePatch = { stateCount: targetPlan.m20StatePatch.stateCount, patchesPerState: lists };
         } else {
           slot.statePatch = targetPlan.m20StatePatch;
@@ -1129,6 +1151,14 @@ function buildM20StatePatch(states, regions, label, indexMode) {
       stateCount = Math.max(states.length, 1);
       patchesPerState = compiled.length ? compiled : new Array(stateCount).fill(null).map(() => []);
     } else {
+      const seenStateIds = new Set();
+      for (let i = 0; i < stateIds.length; i += 1) {
+        const id = stateIds[i];
+        if (seenStateIds.has(id)) {
+          throw new RangeError(`${label}: duplicate stateId ${id} in statePatch table cannot be mapped by state-id; use statePatchIndexMode:'slot-index'`);
+        }
+        seenStateIds.add(id);
+      }
       stateCount = Math.max(maxId + 1, 1);
       patchesPerState = new Array(stateCount).fill(null).map(() => []);
       compiled.forEach((list, i) => {
@@ -1237,9 +1267,14 @@ export function buildRuntimeTemplatesFromAir1(packageOrBytesOrDescriptors, optio
 
     const adapted = adaptSingleTemplate(d, perTemplateOpts);
     if (seenRuntimeIds.has(adapted.templateId)) {
-      const occurrence = seenRuntimeIds.get(adapted.templateId) + 1;
+      let occurrence = seenRuntimeIds.get(adapted.templateId) + 1;
+      let finalId = `${adapted.templateId}#dup${occurrence}`;
+      while (seenRuntimeIds.has(finalId)) {
+        occurrence += 1;
+        finalId = `${adapted.templateId}#dup${occurrence}`;
+      }
       seenRuntimeIds.set(adapted.templateId, occurrence);
-      const finalId = `${adapted.templateId}#dup${occurrence}`;
+      seenRuntimeIds.set(finalId, 1);
       warnings.push(`duplicate-template-id-renamed: '${adapted.templateId}' occurred multiple times in package; renamed later instance to '${finalId}'`);
       pushResult(finalizeRenamedDescriptor(adapted, finalId));
     } else {

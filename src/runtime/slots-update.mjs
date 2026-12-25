@@ -1,7 +1,7 @@
 import { SET_F32, SET_U32, SET_VISIBLE } from '../ir/slots.mjs';
 import { createTemplateRegistry } from './templates.mjs';
 import { InstanceStore, resolveHandleRecord } from './instances.mjs';
-import { FALLBACK_REASON_CODES, createMetrics } from './metrics.mjs';
+import { FALLBACK_REASON_CODES, FALLBACK_REASON_COUNT, createMetrics } from './metrics.mjs';
 import { TierController, defaultClock } from './fallback.mjs';
 import {
   absoluteRect,
@@ -149,6 +149,23 @@ function resolveTextSlotFramePlan(runtime, template, slot, opts) {
   };
 }
 
+function internContentId(runtime, text) {
+  let contentId = runtime.contentIntern.get(text);
+  if (contentId === undefined) {
+    const next = runtime.nextContentId;
+    if (!Number.isInteger(next) || next < 1 || next > 0xffffffff) {
+      throw new RangeError(`updateTextSlot: content intern table exhausted u32 ids (nextContentId ${String(next)})`);
+    }
+    contentId = next;
+    runtime.nextContentId = next + 1;
+    runtime.contentIntern.set(text, contentId);
+  }
+  if (!Number.isInteger(contentId) || contentId < 0 || contentId > 0xffffffff) {
+    throw new RangeError(`updateTextSlot: content intern table contains invalid id ${String(contentId)}`);
+  }
+  return contentId;
+}
+
 function countExplicitLines(text) {
   let lines = 1;
   for (let i = 0; i < text.length; i += 1) {
@@ -234,15 +251,7 @@ function updateTextSlotInFixedFrame(runtime, handle, record, slot, text, measure
     };
   }
 
-  let contentId = runtime.contentIntern.get(text);
-  if (contentId === undefined) {
-    contentId = runtime.nextContentId;
-    runtime.nextContentId += 1;
-    runtime.contentIntern.set(text, contentId);
-  }
-  if (contentId > 0xffffffff) {
-    throw new RangeError('updateTextSlot: content intern table exhausted u32 ids');
-  }
+  const contentId = internContentId(runtime, text);
 
   const ops = mainIsFrameField
     ? [[SET_U32, slot.contentFieldOffset, contentId]]
@@ -375,15 +384,7 @@ export function updateTextSlot(runtime, handle, slotName, text, options) {
     };
   }
 
-  let contentId = runtime.contentIntern.get(text);
-  if (contentId === undefined) {
-    contentId = runtime.nextContentId;
-    runtime.nextContentId += 1;
-    runtime.contentIntern.set(text, contentId);
-  }
-  if (contentId > 0xffffffff) {
-    throw new RangeError('updateTextSlot: content intern table exhausted u32 ids');
-  }
+  const contentId = internContentId(runtime, text);
 
   const result = runtime.store.writeSlotOps(handle, [
     [SET_F32, slot.fieldOffset, width],
@@ -547,6 +548,14 @@ export function updateGeometryOffset(runtime, handle, dx, dy, guard) {
   if (typeof dy !== 'number' || !Number.isFinite(dy)) {
     throw new TypeError(`updateGeometryOffset: dy must be a finite number, got ${String(dy)}`);
   }
+  const nextX = Math.fround(dx);
+  const nextY = Math.fround(dy);
+  if (!Number.isFinite(nextX)) {
+    throw new RangeError(`updateGeometryOffset: dx overflows float32 (${dx})`);
+  }
+  if (!Number.isFinite(nextY)) {
+    throw new RangeError(`updateGeometryOffset: dy overflows float32 (${dy})`);
+  }
   if (runtime.tierController.isPinned(handle)) return blockedResponse(runtime, handle);
 
   if (!canUseG0(handle, guard)) {
@@ -564,8 +573,6 @@ export function updateGeometryOffset(runtime, handle, dx, dy, guard) {
     };
   }
 
-  const nextX = Math.fround(dx);
-  const nextY = Math.fround(dy);
   const before = getOffset(handle);
   const applied = setOffset(handle, nextX, nextY);
   const changed = before.x !== applied.x || before.y !== applied.y || applied.changed;
@@ -583,6 +590,9 @@ export function updateGeometryOffset(runtime, handle, dx, dy, guard) {
 
 export function fallbackToL3(runtime, handle, reasonCode = FALLBACK_REASON_CODES.OTHER) {
   const record = requireRuntimeRecord(runtime, handle);
+  if (!Number.isInteger(reasonCode) || reasonCode < 0 || reasonCode >= FALLBACK_REASON_COUNT) {
+    throw new RangeError(`fallbackToL3: reasonCode must be an integer in [0, ${FALLBACK_REASON_COUNT - 1}], got ${String(reasonCode)}`);
+  }
   const template = record.template;
   if (runtime.tierController.isPinned(handle)) {
     const blocked = runtime.tierController.recordBlocked(handle);
@@ -670,8 +680,12 @@ export function createRuntime(options = {}) {
       store._requireRecord(handle);
       tierController.detach(handle);
       const info = store.unmountInstance(handle);
-      const index = runtime.mounted.indexOf(handle);
-      if (index >= 0) runtime.mounted.splice(index, 1);
+      for (let i = runtime.mounted.length - 1; i >= 0; i -= 1) {
+        const entry = runtime.mounted[i];
+        if (entry === handle || (entry && entry.store === store && entry.slotId === info.slotId)) {
+          runtime.mounted.splice(i, 1);
+        }
+      }
       return info;
     },
     getDirty(handle) {

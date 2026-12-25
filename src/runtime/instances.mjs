@@ -386,6 +386,7 @@ export class InstanceStore {
 
   applyCompiledBatches(handle, batches) {
     const record = this._requireRecord(handle);
+    const template = record.template;
     if (!Array.isArray(batches)) {
       throw new TypeError('applyCompiledBatches: batches must be an array');
     }
@@ -412,6 +413,13 @@ export class InstanceStore {
       const validationTarget = buildRegionTarget(validationViews, viewKey, batch.poolByteOffset);
       const validationScratch = [];
       applySlotOps(validationTarget, batch.ops, validationScratch);
+      if (viewKey !== region) {
+        throw new Error(`applyCompiledBatches: batch viewKey '${String(viewKey)}' does not match region '${region}'`);
+      }
+      const regionBase = template.regions[region].base;
+      if (batch.poolByteOffset !== regionBase) {
+        throw new RangeError(`applyCompiledBatches: batch poolByteOffset ${String(batch.poolByteOffset)} does not match '${region}' region base ${regionBase}`);
+      }
       prepared.push({ batch, target, viewKey });
       writes += batch.writeCount === undefined ? batch.ops.length : batch.writeCount;
     }

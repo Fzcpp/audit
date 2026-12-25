@@ -73,6 +73,8 @@ export function setOffset(handle, x, y) {
   const record = resolveHandleRecord(handle);
   const nextX = f32(x);
   const nextY = f32(y);
+  assertFiniteNumber(nextX, 'setOffset.x');
+  assertFiniteNumber(nextY, 'setOffset.y');
   const changed = record.g0.offsetX !== nextX || record.g0.offsetY !== nextY;
   record.g0.offsetX = nextX;
   record.g0.offsetY = nextY;
