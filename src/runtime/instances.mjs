@@ -57,6 +57,84 @@ function buildFieldOp(field, value) {
   return [APPLY_STATE_PATCH, [[field.blockOffset, field.type, value]]];
 }
 
+// M325: cold batch slot-write fast path. All-or-nothing gate: every op must be
+// an array-form SET_F32/SET_U32/SET_I32/SET_VISIBLE targeting a declared field
+// (SET_VISIBLE only the flag field) with a validateFieldValue-clean value.
+// Any deviation returns null and the caller runs the original generic path,
+// which reproduces the exact error type/message. On success the caller writes
+// views directly (no per-op arrays, no applySlotOps double pass) and records
+// dirty ranges in the generic path's FIELD_TYPES group order, so slot bytes
+// and raw/merged dirty ranges stay identical to base.
+const FAST_REGION_BY_CODE = { [SET_F32]: 'f32', [SET_U32]: 'u32', [SET_I32]: 'i32' };
+const FAST_REGION_SIZE = { f32: 4, u32: 4, i32: 4, u16: 2 };
+
+function fastValidate(type, value) {
+  if (type === 'f32') {
+    if (typeof value !== 'number' || !Number.isFinite(value)) return null;
+    const rounded = Math.fround(value);
+    return Number.isFinite(rounded) ? rounded : null;
+  }
+  if (type === 'u32') {
+    return Number.isInteger(value) && value >= 0 && value <= 0xffffffff ? (value === 0 ? 0 : value) : null;
+  }
+  if (type === 'i32') {
+    return Number.isInteger(value) && value >= -0x80000000 && value <= 0x7fffffff ? (value === 0 ? 0 : value) : null;
+  }
+  if (type === 'u16') {
+    return Number.isInteger(value) && value >= 0 && value <= 0xffff ? (value === 0 ? 0 : value) : null;
+  }
+  return null;
+}
+
+function tryFastWriteSlotOps(record, ops) {
+  const template = record.template;
+  const views = record.views;
+  const byRegionOffset = template.fieldByRegionOffset;
+  const prepared = [];
+  for (let i = 0; i < ops.length; i += 1) {
+    const op = ops[i];
+    if (!Array.isArray(op) || op.length !== 3) return null;
+    const code = op[0];
+    const offset = op[1];
+    if (!Number.isInteger(offset) || offset < 0) return null;
+    if (code === SET_VISIBLE) {
+      const rawValue = op[2];
+      let value;
+      if (typeof rawValue === 'boolean') value = rawValue ? 1 : 0;
+      else if (rawValue === 0 || rawValue === 1) value = rawValue;
+      else return null;
+      if (offset % 2 !== 0 || offset + 2 > template.regions.u16.bytes) return null;
+      const field = byRegionOffset.get(`u16:${offset}`);
+      if (!field || field.name !== template.visibleFlagField.name) return null;
+      prepared.push({ region: 'u16', index: field.index, value, blockOffset: field.blockOffset });
+    } else {
+      const region = FAST_REGION_BY_CODE[code];
+      if (!region) return null;
+      if (offset % FAST_REGION_SIZE[region] !== 0 || offset + 4 > template.regions[region].bytes) return null;
+      const field = byRegionOffset.get(`${region}:${offset}`);
+      if (!field) return null;
+      const value = fastValidate(region, op[2]);
+      if (value === null) return null;
+      prepared.push({ region, index: field.index, value, blockOffset: field.blockOffset });
+    }
+  }
+  for (let i = 0; i < prepared.length; i += 1) {
+    const p = prepared[i];
+    views[p.region][p.index] = p.value;
+  }
+  for (let r = 0; r < FIELD_TYPES.length; r += 1) {
+    const region = FIELD_TYPES[r];
+    if (region === 'u8') continue;
+    const size = FAST_REGION_SIZE[region];
+    for (let i = 0; i < prepared.length; i += 1) {
+      const p = prepared[i];
+      if (p.region !== region) continue;
+      record.dirty.addFieldRange(p.blockOffset, p.blockOffset + size);
+    }
+  }
+  return prepared.length;
+}
+
 export class InstanceStore {
   constructor(registry) {
     if (!registry || typeof registry.get !== 'function') {
@@ -156,7 +234,12 @@ export class InstanceStore {
           if (!field) {
             throw new Error(`mountInstance: unknown field '${key}' for template '${template.templateId}'`);
           }
-          const normalized = validateFieldValue(field, initialSlotValues[key], `mountInstance field '${key}'`);
+          // M325: inline fast validate for the mount shape; any value the fast
+          // check cannot prove delegates to validateFieldValue, which throws
+          // the identical error (and normalizes -0 to 0 for integer types).
+          const rawValue = initialSlotValues[key];
+          const fast = fastValidate(field.type, rawValue);
+          const normalized = fast !== null ? fast : validateFieldValue(field, rawValue, `mountInstance field '${key}'`);
           record.views[field.type][field.index] = normalized;
         }
       } catch (err) {
@@ -295,6 +378,19 @@ export class InstanceStore {
     const record = this._requireRecord(handle);
     if (ops == null || typeof ops === 'string' || typeof ops[Symbol.iterator] !== 'function') {
       throw new TypeError('writeSlotOps: ops must be an iterable of slot ops');
+    }
+    // M325 fast path: array ops only (the cold-mount shape). Non-array
+    // iterables keep the generic path below with identical semantics.
+    if (Array.isArray(ops)) {
+      const fastWrites = tryFastWriteSlotOps(record, ops);
+      if (fastWrites !== null) {
+        return {
+          changed: fastWrites > 0,
+          writes: fastWrites,
+          appliedOps: fastWrites,
+          dirtyRanges: record.dirty.snapshot().dirtyRanges,
+        };
+      }
     }
     const template = record.template;
     const groups = new Map();
