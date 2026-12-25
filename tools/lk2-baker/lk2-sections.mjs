@@ -7,6 +7,8 @@ import {
   patchNodeIds,
   validateLk2Header,
 } from '../../src/ir/lk2-patch.mjs';
+import { normalizeViewport } from '../../src/lk2/frame.mjs';
+import { assertFrameSlotsMatchLayout, parseSelfContainedDeltaTemplateLayout } from './lk2-delta-layout.mjs';
 import {
   DEFAULT_SCHEMA_HASH,
   SEC_LK2_FRAME_DIR,
@@ -153,9 +155,6 @@ function normalizeFrameSlots(frame, frameIndex, frameByteLength, frameHeaderByte
     if (!isRoot && parentIdOffset !== undefined && parentIdOffset !== null && parentIdOffset !== -1) {
       assertNonNegInt(parentIdOffset, `frames[${frameIndex}].slots[${k}].parentIdOffset`);
       encodedParentOffset = parentIdOffset;
-    } else if (isRoot && s.encodeRootParentSlot === true && parentIdOffset !== undefined && parentIdOffset !== null && parentIdOffset !== -1) {
-      assertNonNegInt(parentIdOffset, `frames[${frameIndex}].slots[${k}].parentIdOffset`);
-      encodedParentOffset = parentIdOffset;
     } else if (isRoot) {
       const rootParentIdOffset = s.parentIdOffset !== undefined ? s.parentIdOffset : (s.sourceParentIdOffset !== undefined ? s.sourceParentIdOffset : null);
       if (rootParentIdOffset !== undefined && rootParentIdOffset !== null && rootParentIdOffset !== -1) {
@@ -213,8 +212,11 @@ export function encodeLk2Sections(framesInput) {
     const frame = framesInput[fi];
     if (!frame || typeof frame !== 'object') throw new TypeError(`frames[${fi}] must be an object`);
     const rawBytes = asUint8Array(frame.bytes !== undefined ? frame.bytes : frame.frameBytes);
-    const headerBytes = rawBytes.byteLength > 0 ? frameHeaderByteLength(rawBytes) : 0;
+    if (rawBytes.byteLength === 0) throw new RangeError(`encodeLk2Sections: frames[${fi}] has empty LK2 bytes (lk2ByteLength 0 is invalid)`);
+    const headerBytes = frameHeaderByteLength(rawBytes);
     const normalizedSlots = normalizeFrameSlots(frame, fi, rawBytes.byteLength, headerBytes);
+    const frameLayout = parseSelfContainedDeltaTemplateLayout(rawBytes);
+    assertFrameSlotsMatchLayout(normalizedSlots, frameLayout);
     const frameBytes = new Uint8Array(rawBytes.byteLength);
     frameBytes.set(rawBytes);
 
@@ -459,6 +461,11 @@ export function decodeLk2Sections(source, options = {}) {
       throw new Error(`decodeLk2Sections: SEC_LK2_VARINT5_SLOTS row ${gi} is unreferenced or referenced multiple times`);
     }
   }
+  for (let fi = 0; fi < frames.length; fi += 1) {
+    const frame = frames[fi];
+    const layout = parseSelfContainedDeltaTemplateLayout(frame.bytes);
+    assertFrameSlotsMatchLayout(frame.slots, layout);
+  }
 
   return {
     container,
@@ -480,8 +487,11 @@ export function instantiatePrebakedLk2Frame(decodedOrContainer, frameIndex, opti
   }
   const entry = decoded.frames[frameIndex];
   const { nodeBaseId, frameId = 1, viewport } = options;
-  const out = new Uint8Array(entry.bytes.byteLength);
-  out.set(entry.bytes);
+  const entryBytes = asUint8Array(entry.bytes);
+  const entryLayout = parseSelfContainedDeltaTemplateLayout(entryBytes);
+  assertFrameSlotsMatchLayout(entry.slots, entryLayout);
+  const out = new Uint8Array(entryBytes.byteLength);
+  out.set(entryBytes);
 
   const patchDescriptors = entry.slots.map((s) => {
     const desc = {
@@ -493,8 +503,13 @@ export function instantiatePrebakedLk2Frame(decodedOrContainer, frameIndex, opti
     return desc;
   });
   patchNodeIds(out, nodeBaseId, patchDescriptors);
-  if (viewport) patchFrameAndViewport(out, frameId, viewport.width, viewport.height, viewport.dpr);
-  else if (frameId !== undefined) {
+  if (viewport) {
+    const normalizedViewport = normalizeViewport(viewport);
+    patchFrameAndViewport(out, frameId, normalizedViewport.width, normalizedViewport.height, normalizedViewport.dpr);
+  } else if (frameId !== undefined) {
+    if (!Number.isInteger(frameId) || frameId < 0 || frameId > 0xffffffff) {
+      throw new RangeError(`instantiatePrebakedLk2Frame: frameId must be a u32 integer, got ${String(frameId)}`);
+    }
     const dv = new DataView(out.buffer, out.byteOffset, out.byteLength);
     dv.setUint32(8, frameId, true);
   }
@@ -513,9 +528,22 @@ export function extractSectionsFromContainer(container) {
 
 export function mergeLk2IntoAir1(baseAir1, lk2Encoded, options = {}) {
   const baseContainer = openContainer(baseAir1);
+  if (!lk2Encoded || typeof lk2Encoded !== 'object') {
+    throw new TypeError('mergeLk2IntoAir1: lk2Encoded must be encodeLk2Sections output');
+  }
   const lk2Sections = Array.isArray(lk2Encoded) ? lk2Encoded : lk2Encoded.sections;
   if (!Array.isArray(lk2Sections) || lk2Sections.length !== 3) {
     throw new TypeError('mergeLk2IntoAir1: lk2Encoded must be encodeLk2Sections output');
+  }
+  const seenLk2Types = new Set();
+  for (const sec of lk2Sections) {
+    if (!sec || typeof sec !== 'object') throw new TypeError('mergeLk2IntoAir1: lk2Encoded must be encodeLk2Sections output');
+    if (!isLk2SectionType(sec.sectionType)) throw new Error(`mergeLk2IntoAir1: unexpected sectionType 0x${Number(sec.sectionType).toString(16)}`);
+    if (seenLk2Types.has(sec.sectionType)) throw new Error(`mergeLk2IntoAir1: duplicate LK2 section 0x${sec.sectionType.toString(16)}`);
+    seenLk2Types.add(sec.sectionType);
+  }
+  for (const required of [SEC_LK2_TEMPLATES, SEC_LK2_FRAME_DIR, SEC_LK2_VARINT5_SLOTS]) {
+    if (!seenLk2Types.has(required)) throw new Error(`mergeLk2IntoAir1: missing required LK2 section 0x${required.toString(16)}`);
   }
   const byType = new Map();
   for (const sec of extractSectionsFromContainer(baseContainer)) {
@@ -523,7 +551,6 @@ export function mergeLk2IntoAir1(baseAir1, lk2Encoded, options = {}) {
     byType.set(sec.sectionType, sec);
   }
   for (const sec of lk2Sections) {
-    if (!isLk2SectionType(sec.sectionType)) throw new Error(`mergeLk2IntoAir1: unexpected sectionType 0x${Number(sec.sectionType).toString(16)}`);
     byType.set(sec.sectionType, {
       sectionType: sec.sectionType,
       flags: sec.flags || 0,

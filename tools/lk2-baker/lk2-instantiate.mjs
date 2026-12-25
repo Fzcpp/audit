@@ -3,339 +3,23 @@ import {
   asUint8Array,
   decodeUtf8,
   encodeUtf8,
-  readVarint5,
   writeVarint5At,
 } from '../../src/ir/bytes.mjs';
 import {
-  LK2_OPCODES,
   ROOT_SENTINEL,
+  patchFrameAndViewport,
   patchNodeIds,
-  STYLE_FIELD_KEYS,
-  STYLE_TYPED_MARKER,
   validateLk2Header,
 } from '../../src/ir/lk2-patch.mjs';
+import { normalizeViewport } from '../../src/lk2/frame.mjs';
 import { decodeLk2Sections } from './lk2-sections.mjs';
+import {
+  assertFrameSlotsMatchLayout,
+  parseSelfContainedDeltaTemplateLayout,
+} from './lk2-delta-layout.mjs';
 import { DEFAULT_TEMPLATE_TREE_KEY_BYTE_LENGTH } from './lk2-template-plan.mjs';
 
-function readUtf8Str(r) {
-  return decodeUtf8(r.raw(r.varint()));
-}
-
-function skipTagged(r) {
-  const tag = r.u8();
-  if (tag === 0) return null;
-  if (tag === 1) return readUtf8Str(r);
-  if (tag === 2) return r.f64();
-  if (tag === 3) {
-    const b = r.u8();
-    if (b !== 0 && b !== 1) throw new Error(`invalid bool tag byte ${b}`);
-    return b === 1;
-  }
-  throw new Error(`unknown TaggedValue tag ${tag}`);
-}
-
-function skipFontMetrics(r) {
-  if (!r.u8()) return null;
-  const out = { ascent: r.f32(), descent: r.f32(), strutAscent: r.f32(), normalLineHeight: r.u8() ? r.f32() : null, lineAscent: r.f32(), lineBoxHeight: r.f32() };
-  out.primaryNormalLineHeight = null;
-  out.primaryLineAscent = null;
-  return out;
-}
-
-function skipFirstLineText(r) {
-  if (!r.u8()) return null;
-  const out = {
-    width: r.f32(), ascent: r.f32(), descent: r.f32(),
-    normalLineHeight: r.u8() ? r.f32() : null,
-    trimWidth: r.u8() ? r.f32() : null,
-    strutAscent: r.f32(), lineAscent: r.f32(), lineBoxHeight: r.f32(), naturalLineHeight: null, advances: null,
-  };
-  out.naturalLineHeight = r.u8() ? r.f32() : null;
-  if (r.u8()) {
-    const n = r.varint();
-    const arr = [];
-    for (let i = 0; i < n; i += 1) arr.push(r.f32());
-    out.advances = arr;
-  }
-  return out;
-}
-
-function skipOptF32Array(r) {
-  if (!r.u8()) return null;
-  const n = r.varint();
-  const arr = [];
-  for (let i = 0; i < n; i += 1) arr.push(r.f32());
-  return arr;
-}
-
-function readStyleRecord(r) {
-  const marker = r.u8();
-  if (marker !== STYLE_TYPED_MARKER) throw new Error(`bad typed style marker 0x${marker.toString(16)}`);
-  const rev = r.u8();
-  r.u32();
-  const out = {};
-  const knownCount = r.varint();
-  for (let i = 0; i < knownCount; i += 1) {
-    const idx = r.varint();
-    out[STYLE_FIELD_KEYS[idx]] = skipTagged(r);
-  }
-  const extraCount = r.varint();
-  for (let i = 0; i < extraCount; i += 1) {
-    const k = readUtf8Str(r);
-    out[k] = skipTagged(r);
-  }
-  void rev;
-  return out;
-}
-
-function readTextBundle(r) {
-  const text = readUtf8Str(r);
-  let inline = null;
-  if (r.u8()) {
-    const n = r.varint();
-    inline = [];
-    for (let i = 0; i < n; i += 1) {
-      const kind = r.u8();
-      if (kind === 1) {
-        inline.push({ kind: 'element', nodeId: r.varint() });
-      } else if (kind === 0) {
-        inline.push({
-          kind: 'text',
-          width: r.f32(), ascent: r.f32(), descent: r.f32(),
-          normalLineHeight: r.u8() ? r.f32() : null,
-          trimWidth: r.u8() ? r.f32() : null,
-          strutAscent: r.f32(),
-          text: r.u8() ? readUtf8Str(r) : null,
-          textOffset: r.u8() ? r.varint() : null,
-          advances: skipOptF32Array(r),
-          lineAscent: r.f32(), lineBoxHeight: r.f32(),
-          advanceOnly: r.u8() === 1,
-          naturalLineHeight: r.u8() ? r.f32() : null,
-          firstLine: skipFirstLineText(r),
-        });
-      } else {
-        throw new Error(`bad inline kind ${kind}`);
-      }
-    }
-  }
-  let textMetrics = null;
-  if (r.u8()) {
-    textMetrics = {
-      width: r.f32(), ascent: r.f32(), descent: r.f32(),
-      normalLineHeight: r.u8() ? r.f32() : null,
-      xHeight: r.f32(), strutAscent: r.f32(), lineAscent: r.f32(), lineBoxHeight: r.f32(),
-    };
-  }
-  let fontMetrics = null;
-  if (r.u8()) {
-    fontMetrics = {
-      ascent: r.f32(), descent: r.f32(), strutAscent: r.f32(),
-      normalLineHeight: r.u8() ? r.f32() : null,
-      lineAscent: r.f32(), lineBoxHeight: r.f32(),
-      primaryNormalLineHeight: r.u8() ? r.f32() : null,
-      primaryLineAscent: r.u8() ? r.f32() : null,
-    };
-  }
-  const metricsRev = r.u32();
-  return { text, inline, textMetrics, fontMetrics, metricsRev };
-}
-
-// Parse offsets of tree_key, style_id/text_id slots and node_id/parent_id 5-byte slots directly from a prebaked Delta frame.
-export function parseSelfContainedDeltaTemplateLayout(frameBytesInput) {
-  const frameBytes = asUint8Array(frameBytesInput);
-  const header = validateLk2Header(frameBytes);
-  const treeKeyByteLength = encodeUtf8(header.treeKey).byteLength;
-  const hr = new ByteReader(frameBytes);
-  hr.seek(24);
-  hr.varint();
-  const treeKeyByteOffsetExact = hr.offset;
-  const r = new ByteReader(frameBytes);
-  r.seek(header.bodyOffset);
-
-  const opCount = r.varint();
-  const styleDefinitions = [];
-  const textDefinitions = [];
-  const nodeStyleRefSlots = [];
-  const nodeTextRefSlots = [];
-  const rootParentSlotOffsets = [];
-  const nodeSlots = [];
-  const stylesByLocalId = new Map();
-  const textsByLocalId = new Map();
-  const records = [];
-
-  for (let opIndex = 0; opIndex < opCount; opIndex += 1) {
-    const op = r.u8();
-    if (op === LK2_OPCODES.UPSERT_STYLE) {
-      const byteOffset = r.offset;
-      const localStyleId = readVarint5(frameBytes, byteOffset);
-      r.offset = byteOffset + 5;
-      if (stylesByLocalId.has(localStyleId)) {
-        throw new Error(`parseSelfContainedDeltaTemplateLayout: duplicate UpsertStyle definition slot for style_id ${localStyleId} at byte offset ${byteOffset}`);
-      }
-      const style = readStyleRecord(r);
-      stylesByLocalId.set(localStyleId, style);
-      styleDefinitions.push({
-        styleOrdinal: styleDefinitions.length,
-        localStyleId,
-        byteOffset,
-        varintSlotBytes: 5,
-        style,
-      });
-    } else if (op === LK2_OPCODES.UPSERT_TEXT) {
-      const byteOffset = r.offset;
-      const localTextId = readVarint5(frameBytes, byteOffset);
-      r.offset = byteOffset + 5;
-      if (textsByLocalId.has(localTextId)) {
-        throw new Error(`parseSelfContainedDeltaTemplateLayout: duplicate UpsertText definition slot for text_id ${localTextId} at byte offset ${byteOffset}`);
-      }
-      const bundle = readTextBundle(r);
-      textsByLocalId.set(localTextId, bundle);
-      textDefinitions.push({
-        textOrdinal: textDefinitions.length,
-        localTextId,
-        byteOffset,
-        varintSlotBytes: 5,
-        bundle,
-      });
-    } else if (op === LK2_OPCODES.INSERT_NODE) {
-      const nodeIdOffset = r.offset;
-      const nodeId = readVarint5(frameBytes, nodeIdOffset);
-      r.offset = nodeIdOffset + 5;
-      const parentSlotOffset = r.offset;
-      const parentRaw = readVarint5(frameBytes, parentSlotOffset);
-      r.offset = parentSlotOffset + 5;
-      const orderByteOffset = r.offset;
-      const order = r.varint();
-      const styleIdBodyOffset = r.offset;
-      const localStyleRef = r.varint();
-      const textRefBodyOffset = r.offset;
-      const localTextRef = r.varint();
-      const tag = readUtf8Str(r);
-      const colSpan = r.varint();
-      const rowSpan = r.varint();
-      const flags = r.u8();
-      let intrinsic = null;
-      if (flags & 0x01) intrinsic = [r.f32(), r.f32()];
-      if (flags & 0x02) throw new Error('self-contained Delta template must not contain first_line node payload');
-
-      const isPlaceholderRoot = parentRaw === ROOT_SENTINEL;
-      const localIndex = nodeSlots.length;
-      const slot = {
-        localIndex,
-        nodeIdOffset,
-        parentIdOffset: parentSlotOffset,
-        sourceParentIdOffset: parentSlotOffset,
-        localParentIndex: null,
-        isRoot: isPlaceholderRoot,
-        placeholderIsRoot: isPlaceholderRoot,
-      };
-      if (isPlaceholderRoot) {
-        rootParentSlotOffsets.push(parentSlotOffset);
-      } else {
-        slot._parentIdPlaceholder = parentRaw;
-      }
-      nodeSlots.push(slot);
-      nodeStyleRefSlots.push({ localIndex, localStyleId: localStyleRef, byteOffset: styleIdBodyOffset, varintSlotBytes: 5 });
-      nodeTextRefSlots.push({ localIndex, localTextId: localTextRef, byteOffset: textRefBodyOffset, varintSlotBytes: 5 });
-      records.push({ localIndex, order, orderByteOffset, styleId: localStyleRef, textRef: localTextRef, tag, colSpan, rowSpan, intrinsic, isRoot: isPlaceholderRoot, nodeIdPlaceholder: nodeId, parentRaw, flags });
-    } else {
-      throw new Error(`parseSelfContainedDeltaTemplateLayout: unsupported opcode 0x${Number(op).toString(16)} at ${r.offset - 1}`);
-    }
-  }
-  if (r.remaining() !== 0) {
-    throw new Error(`parseSelfContainedDeltaTemplateLayout: trailing ${r.remaining()} byte(s) after Delta ops`);
-  }
-
-  const indexByPlaceholderId = new Map();
-  for (let i = 0; i < records.length; i += 1) {
-    const placeholderId = records[i].nodeIdPlaceholder;
-    if (indexByPlaceholderId.has(placeholderId)) {
-      throw new Error(`parseSelfContainedDeltaTemplateLayout: duplicate InsertNode id ${placeholderId} at node ${i} (first defined at node ${indexByPlaceholderId.get(placeholderId)})`);
-    }
-    indexByPlaceholderId.set(placeholderId, i);
-  }
-  for (let i = 0; i < nodeSlots.length; i += 1) {
-    const s = nodeSlots[i];
-    if (!s.placeholderIsRoot) {
-      const placeholder = s._parentIdPlaceholder;
-      const pIdx = indexByPlaceholderId.get(placeholder);
-      if (pIdx === undefined) {
-        // An instantiated frame's root parent slot holds the external host id
-        // instead of ROOT_SENTINEL, so that placeholder never resolves locally.
-        // Record it explicitly: the slot is a rootParentSlotOffset and the slot
-        // is marked isRoot so re-instantiation rewrites it deterministically.
-        records[i].externalParentId = placeholder;
-        s.externalParentId = placeholder;
-        s.localParentIndex = null;
-        s.isRoot = true;
-        s.placeholderIsRoot = true;
-        rootParentSlotOffsets.push(s.parentIdOffset);
-      } else if (pIdx >= i) {
-        throw new Error(`parseSelfContainedDeltaTemplateLayout: node ${i} parent placeholder ${placeholder} resolves to node ${pIdx} which does not precede it (localParentIndex must be < ${i})`);
-      } else {
-        s.localParentIndex = pIdx;
-      }
-    }
-    delete s._parentIdPlaceholder;
-  }
-
-  // Map local styleId/textRef ordinals (0..N-1 in definition order).
-  const styleOrdByLocalId = new Map(styleDefinitions.map((d, idx) => { d.styleOrdinal = idx; return [d.localStyleId, idx]; }));
-  const textOrdByLocalId = new Map(textDefinitions.map((d, idx) => { d.textOrdinal = idx; return [d.localTextId, idx]; }));
-  for (const ref of nodeStyleRefSlots) ref.styleOrdinal = styleOrdByLocalId.get(ref.localStyleId) ?? -1;
-  for (const ref of nodeTextRefSlots) ref.textOrdinal = textOrdByLocalId.get(ref.localTextId) ?? -1;
-
-  const nodes = records.map((rec, i) => {
-    const parentIdx = nodeSlots[i].localParentIndex;
-    const styleOrd = nodeStyleRefSlots[i].styleOrdinal;
-    const textOrd = nodeTextRefSlots[i].textOrdinal;
-    if (styleOrd < 0 || textOrd < 0) throw new Error(`node ${i} references unknown local style/text slot`);
-    return {
-      localIndex: i,
-      parentLocalIndex: parentIdx === undefined ? null : parentIdx,
-      order: rec.order,
-      tag: rec.tag,
-      colSpan: rec.colSpan,
-      rowSpan: rec.rowSpan,
-      ...(rec.intrinsic ? { intrinsic: rec.intrinsic } : {}),
-      style: stylesByLocalId.get(styleDefinitions[styleOrd].localStyleId),
-      textBundle: textsByLocalId.get(textDefinitions[textOrd].localTextId),
-    };
-  });
-
-  return {
-    treeKeyMeta: {
-      lengthPrefixOffset: 24,
-      byteOffset: treeKeyByteOffsetExact,
-      byteLength: treeKeyByteLength,
-      value: header.treeKey,
-    },
-    headerByteLength: header.bodyOffset,
-    styleDefinitions: styleDefinitions.map((d) => ({
-      styleOrdinal: d.styleOrdinal, localStyleId: d.localStyleId, byteOffset: d.byteOffset, varintSlotBytes: 5,
-    })),
-    textDefinitions: textDefinitions.map((d) => ({
-      textOrdinal: d.textOrdinal, localTextId: d.localTextId, byteOffset: d.byteOffset, varintSlotBytes: 5,
-    })),
-    nodeStyleRefSlots: nodeStyleRefSlots.map((d) => ({
-      localIndex: d.localIndex, styleOrdinal: d.styleOrdinal, byteOffset: d.byteOffset, varintSlotBytes: 5,
-    })),
-    nodeTextRefSlots: nodeTextRefSlots.map((d) => ({
-      localIndex: d.localIndex, textOrdinal: d.textOrdinal, byteOffset: d.byteOffset, varintSlotBytes: 5,
-    })),
-    rootParentSlotOffsets: rootParentSlotOffsets.slice(),
-    nodeOrderOffsets: records.map((r) => r.orderByteOffset),
-    slots: nodeSlots,
-    nodes,
-    styleCount: styleDefinitions.length,
-    textCount: textDefinitions.length,
-    nodeCount: nodeSlots.length,
-    viewport: header.viewport,
-    treeKey: header.treeKey,
-    frameId: header.frameId,
-    flags: header.flags,
-  };
-}
+export { parseSelfContainedDeltaTemplateLayout };
 
 function assertTreeKeyMetaMatchesLayout(meta, authoritative, label) {
   if (!meta || !Number.isInteger(meta.byteOffset) || !Number.isInteger(meta.byteLength)) {
@@ -402,6 +86,15 @@ export function patchTemplateTreeKeyInPlace(bytesInput, poolTreeKey, treeKeyMeta
       throw new RangeError(`patchTemplateTreeKeyInPlace: length prefix at offset ${treeKeyMeta.lengthPrefixOffset} declares ${declaredLength} byte(s) ending at ${prefix.offset}, but treeKeyMeta is { byteOffset: ${treeKeyMeta.byteOffset}, byteLength: ${treeKeyMeta.byteLength} }`);
     }
   }
+  const header = validateLk2Header(bytes);
+  const headerKeyReader = new ByteReader(bytes);
+  headerKeyReader.seek(24);
+  headerKeyReader.varint();
+  const headerKeyOffset = headerKeyReader.offset;
+  const headerKeyLength = encodeUtf8(header.treeKey).byteLength;
+  if (headerKeyOffset !== treeKeyMeta.byteOffset || headerKeyLength !== treeKeyMeta.byteLength) {
+    throw new RangeError(`patchTemplateTreeKeyInPlace: treeKeyMeta { byteOffset: ${treeKeyMeta.byteOffset}, byteLength: ${treeKeyMeta.byteLength} } does not match parsed LK2 header tree_key at { byteOffset: ${headerKeyOffset}, byteLength: ${headerKeyLength} }`);
+  }
   if (keyBytes.byteLength !== treeKeyMeta.byteLength) {
     throw new RangeError(`poolTreeKey UTF-8 byte length ${keyBytes.byteLength} != fixed template tree_key slot byte length ${treeKeyMeta.byteLength} (use an equal-length pool key such as ir:l2:0 or pad pool naming consistently)`);
   }
@@ -420,9 +113,24 @@ export function instantiateLk2TemplateForSession(source, templateIndex, options 
   const targetParentNodeId = options.targetParentNodeId !== undefined ? options.targetParentNodeId : -1;
   const rootOrderStart = options.rootOrderStart !== undefined ? options.rootOrderStart : 0;
 
+  if (!Number.isInteger(nodeIdBase) || nodeIdBase < 1 || nodeIdBase > 0xffffffff) throw new RangeError(`nodeIdBase must be integer in [1, 4294967295], got ${String(nodeIdBase)}`);
   if (!Number.isInteger(styleIdBase) || styleIdBase < 1) throw new RangeError('styleIdBase must be integer >= 1');
   if (!Number.isInteger(textIdBase) || textIdBase < 1) throw new RangeError('textIdBase must be integer >= 1');
   assertRebaseRanges(layout, { styleIdBase, textIdBase, nodeIdBase });
+  if (!Number.isInteger(frameId) || frameId < 0 || frameId > 0xffffffff) throw new RangeError(`frameId must be a u32 integer, got ${String(frameId)}`);
+  if (!Number.isInteger(rootOrderStart) || rootOrderStart < 0 || rootOrderStart > 0x7f) throw new RangeError(`rootOrderStart must be an integer in [0, 127], got ${String(options.rootOrderStart)}`);
+  const hasExternalParent = targetParentNodeId !== null && targetParentNodeId !== undefined && targetParentNodeId !== -1 && targetParentNodeId !== ROOT_SENTINEL;
+  if (hasExternalParent) {
+    if (!Number.isInteger(targetParentNodeId) || targetParentNodeId < 1 || targetParentNodeId >= ROOT_SENTINEL) {
+      throw new RangeError(`targetParentNodeId must be a positive NodeId or -1/null for top-level roots, got ${String(targetParentNodeId)}`);
+    }
+    if (layout.slots.length > 0) {
+      const lastNodeId = nodeIdBase + layout.slots.length - 1;
+      if (targetParentNodeId >= nodeIdBase && targetParentNodeId <= lastNodeId) {
+        throw new RangeError(`targetParentNodeId ${targetParentNodeId} collides with the template's rebased node id range [${nodeIdBase}, ${lastNodeId}]`);
+      }
+    }
+  }
 
   const bytes = new Uint8Array(resolved.bytes.byteLength);
   bytes.set(resolved.bytes);
@@ -441,10 +149,6 @@ export function instantiateLk2TemplateForSession(source, templateIndex, options 
   patchNodeIds(bytes, nodeIdBase, patchDesc);
 
   // 3) External targetParentNodeId for roots (write ROOT_SENTINEL or targetParentNodeId into root parent slot).
-  const hasExternalParent = targetParentNodeId !== null && targetParentNodeId !== undefined && targetParentNodeId !== -1 && targetParentNodeId !== ROOT_SENTINEL;
-  if (hasExternalParent && (!Number.isInteger(targetParentNodeId) || targetParentNodeId < 1 || targetParentNodeId >= ROOT_SENTINEL)) {
-    throw new RangeError(`targetParentNodeId must be a positive NodeId or -1/null for top-level roots, got ${String(targetParentNodeId)}`);
-  }
   for (const rootOffset of layout.rootParentSlotOffsets) {
     writeVarint5At(bytes, rootOffset, hasExternalParent ? targetParentNodeId : ROOT_SENTINEL);
   }
@@ -465,33 +169,38 @@ export function instantiateLk2TemplateForSession(source, templateIndex, options 
     writeVarint5At(bytes, ref.byteOffset, textIdBase + ref.textOrdinal);
   }
 
-  // 6) Root sibling order normalization (rootOrderStart + rootIdx; order is a 1-byte varint for small sibling indices).
+  // 6) Root sibling order normalization (rootOrderStart + rootIdx; in-place slots are fixed 1-byte varints).
   let rootIdx = 0;
   for (let i = 0; i < layout.slots.length; i += 1) {
-    if (layout.slots[i].placeholderIsRoot && layout.nodeOrderOffsets && Number.isInteger(layout.nodeOrderOffsets[i])) {
-      const nextOrder = (options.rootOrderStart !== undefined ? options.rootOrderStart : 0) + rootIdx;
-      const ordOff = layout.nodeOrderOffsets[i];
-      if (nextOrder < 0x80 && bytes[ordOff] < 0x80) bytes[ordOff] = nextOrder;
-      rootIdx += 1;
+    if (!layout.slots[i].placeholderIsRoot) continue;
+    const ordOff = layout.nodeOrderOffsets && layout.nodeOrderOffsets[i];
+    if (!Number.isInteger(ordOff) || ordOff < 0 || ordOff >= bytes.byteLength) {
+      throw new Error(`root ${i} order slot offset ${String(ordOff)} is invalid`);
     }
+    if (bytes[ordOff] >= 0x80) {
+      throw new RangeError(`root ${i} order at byte offset ${ordOff} is a multi-byte varint; in-place root order renumbering requires a 1-byte slot`);
+    }
+    const nextOrder = rootOrderStart + rootIdx;
+    if (nextOrder > 0x7f) {
+      throw new RangeError(`root order ${nextOrder} (rootOrderStart ${rootOrderStart} + root index ${rootIdx}) cannot be encoded in the fixed 1-byte order varint slot`);
+    }
+    bytes[ordOff] = nextOrder;
+    rootIdx += 1;
   }
 
   validateLk2Header(bytes);
-  patchHeaderFrameId(bytes, frameId);
-  if (options.viewport) patchViewportF32(bytes, options.viewport);
+  if (options.viewport) {
+    const viewport = normalizeViewport(options.viewport);
+    patchFrameAndViewport(bytes, frameId, viewport.width, viewport.height, viewport.dpr);
+  } else {
+    patchHeaderFrameId(bytes, frameId);
+  }
   return bytes;
 }
 
 function patchHeaderFrameId(bytes, frameId) {
   const dv = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
   dv.setUint32(8, frameId, true);
-}
-
-function patchViewportF32(bytes, viewport) {
-  const dv = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
-  dv.setFloat32(12, viewport.width, true);
-  dv.setFloat32(16, viewport.height, true);
-  dv.setFloat32(20, viewport.dpr, true);
 }
 
 function resolveTemplateEntry(source, templateIndex) {
@@ -528,30 +237,11 @@ function resolveTemplateEntry(source, templateIndex) {
   }
   if (slotsFromDir && slotsFromDir.length === layout.slots.length) {
     // Cross-check and prefer authoritative SEC_LK2_VARINT5_SLOTS (0x0013) descriptors.
+    assertFrameSlotsMatchLayout(slotsFromDir, layout);
     const byLocalIndex = slotsFromDir.slice().sort((a, b) => a.localIndex - b.localIndex);
     for (let i = 0; i < layout.slots.length; i += 1) {
       const fromDir = byLocalIndex[i];
-      const parsed = layout.slots[i];
-      const dirRowLabel = fromDir.globalSlotIndex !== undefined ? `SEC_LK2_VARINT5_SLOTS row ${fromDir.globalSlotIndex}` : `SEC_LK2_VARINT5_SLOTS localIndex ${i}`;
-      if (fromDir.localIndex !== parsed.localIndex) {
-        throw new Error(`${dirRowLabel} localIndex ${fromDir.localIndex} disagrees with parsed frame localIndex ${parsed.localIndex} (nodeIdOffset ${parsed.nodeIdOffset})`);
-      }
-      if (fromDir.nodeIdOffset !== parsed.nodeIdOffset) {
-        throw new Error(`SEC_LK2_VARINT5_SLOTS nodeIdOffset ${fromDir.nodeIdOffset} disagrees with parsed frame offset ${parsed.nodeIdOffset}`);
-      }
       const dirParentIndex = fromDir.localParentIndex === -1 || fromDir.localParentIndex === null || fromDir.localParentIndex === undefined ? null : fromDir.localParentIndex;
-      const parsedParentIndex = parsed.localParentIndex === undefined ? null : parsed.localParentIndex;
-      if (dirParentIndex !== parsedParentIndex) {
-        throw new Error(`${dirRowLabel} localParentIndex ${fromDir.localParentIndex} disagrees with parsed frame parent index ${parsedParentIndex} at nodeIdOffset ${parsed.nodeIdOffset} (SEC_LK2_VARINT5_SLOTS vs frame bytes)`);
-      }
-      if (dirParentIndex === null) {
-        const dirParentOffset = fromDir.parentIdOffset === undefined ? null : fromDir.parentIdOffset;
-        if (dirParentOffset !== null && dirParentOffset !== -1 && dirParentOffset !== parsed.parentIdOffset) {
-          throw new Error(`${dirRowLabel} root parentIdOffset ${dirParentOffset} disagrees with parsed frame offset ${parsed.parentIdOffset} (nodeIdOffset ${parsed.nodeIdOffset})`);
-        }
-      } else if (fromDir.parentIdOffset !== parsed.parentIdOffset) {
-        throw new Error(`${dirRowLabel} parentIdOffset ${fromDir.parentIdOffset} disagrees with parsed frame offset ${parsed.parentIdOffset} (nodeIdOffset ${parsed.nodeIdOffset})`);
-      }
       layout.slots[i].nodeIdOffset = fromDir.nodeIdOffset;
       layout.slots[i].localParentIndex = dirParentIndex;
       layout.slots[i].parentIdOffset = fromDir.parentIdOffset;
@@ -576,15 +266,23 @@ export function buildLk2SessionDeltaPayload(source, templateIndex, options = {})
   const targetParentNodeId = options.targetParentNodeId !== undefined ? options.targetParentNodeId : -1;
   const viewport = options.viewport || layout.viewport;
   const hasExternalParent = targetParentNodeId !== null && targetParentNodeId !== undefined && targetParentNodeId !== -1 && targetParentNodeId !== ROOT_SENTINEL;
+  if (hasExternalParent) {
+    if (!Number.isInteger(targetParentNodeId) || targetParentNodeId < 1 || targetParentNodeId >= ROOT_SENTINEL) {
+      throw new RangeError(`targetParentNodeId must be a positive NodeId or -1/null for top-level roots, got ${String(targetParentNodeId)}`);
+    }
+    if (layout.slots.length > 0) {
+      const lastNodeId = nodeIdBase + layout.slots.length - 1;
+      if (targetParentNodeId >= nodeIdBase && targetParentNodeId <= lastNodeId) {
+        throw new RangeError(`targetParentNodeId ${targetParentNodeId} collides with the template's rebased node id range [${nodeIdBase}, ${lastNodeId}]`);
+      }
+    }
+  }
+  if (options.rootOrderStart !== undefined && (!Number.isInteger(options.rootOrderStart) || options.rootOrderStart < 0 || options.rootOrderStart > 0xffffffff)) {
+    throw new RangeError(`rootOrderStart must be a u32 integer, got ${String(options.rootOrderStart)}`);
+  }
 
-  const styles = layout.styleDefinitions.map((d, ord) => ({
-    id: styleIdBase + ord,
-    style: layout.nodes.find((n) => layout.nodeStyleRefSlots[n.localIndex].styleOrdinal === ord).style,
-  }));
-  const texts = layout.textDefinitions.map((d, ord) => ({
-    id: textIdBase + ord,
-    bundle: layout.nodes.find((n) => layout.nodeTextRefSlots[n.localIndex].textOrdinal === ord).textBundle,
-  }));
+  const styles = layout.styleDefinitions.map((d, ord) => ({ id: styleIdBase + ord, style: d.style }));
+  const texts = layout.textDefinitions.map((d, ord) => ({ id: textIdBase + ord, bundle: d.bundle }));
 
   const childrenOrderByParent = new Map();
   let rootOrderCounter = 0;
