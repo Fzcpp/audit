@@ -11,6 +11,12 @@ export const ADVANCE_CACHE_DEFAULTS = Object.freeze({
   kerningCapacity: DEFAULT_KERNING_CAPACITY,
 });
 
+// Generation sources that advance their live epoch on every read (a
+// read-counting cache-busting source, e.g. FontShaper.toAdvanceResolver's
+// default) publish a stable logical snapshot under this key so
+// generationTag() can compare runs without consuming the counter.
+export const STABLE_GENERATION_SNAPSHOT = Symbol.for('audit.text-l1.stableGenerationSnapshot');
+
 export function normalizeCodePoint(value) {
   if (typeof value === 'number') {
     if (Number.isInteger(value) && value >= 0 && value <= MAX_CODE_POINT) return value;
@@ -464,6 +470,19 @@ function readSourceField(source, key) {
   }
 }
 
+function readStableGenerationSnapshot(source) {
+  if (source == null || typeof source !== 'object') return null;
+  try {
+    const provider = source[STABLE_GENERATION_SNAPSHOT];
+    if (typeof provider !== 'function') return null;
+    const snapshot = provider.call(source);
+    if (snapshot == null || typeof snapshot !== 'object') return null;
+    return snapshot;
+  } catch {
+    return null;
+  }
+}
+
 function lruTouch(orderMap, entry) {
   orderMap.delete(entry);
   orderMap.set(entry, true);
@@ -893,8 +912,19 @@ export class AdvanceCache {
 
   generationTag() {
     this._syncGeneration();
-    const epoch = this._lastEpoch !== undefined ? this._lastEpoch : this._lastRawGeneration;
-    const metricsRev = this._lastMetricsRev !== undefined ? this._lastMetricsRev : (typeof this._lastRawGeneration === 'number' ? this._lastRawGeneration : undefined);
+    const stable = readStableGenerationSnapshot(this._generationSource);
+    let epoch;
+    let metricsRev;
+    if (stable !== null) {
+      // A read-counting source advances its live epoch on every read to
+      // force per-lookup cache drops (M124 R4); its stable snapshot is the
+      // logical generation a single run's before/after tags compare.
+      epoch = readSourceField(stable, 'epoch');
+      metricsRev = readSourceField(stable, 'metricsRev');
+    } else {
+      epoch = this._lastEpoch !== undefined ? this._lastEpoch : this._lastRawGeneration;
+      metricsRev = this._lastMetricsRev !== undefined ? this._lastMetricsRev : (typeof this._lastRawGeneration === 'number' ? this._lastRawGeneration : undefined);
+    }
     const cached = this._cachedGenTag;
     if (cached !== null && cached.epoch === epoch && cached.metricsRev === metricsRev) {
       if (cached.epoch === this._cachedGenTagEpoch && cached.metricsRev === this._cachedGenTagMetricsRev) {

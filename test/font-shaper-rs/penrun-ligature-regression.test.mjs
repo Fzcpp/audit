@@ -540,3 +540,34 @@ test('R5 P1-2: wrapped cache advanceOf pair-start chain refuses at the completin
   const ffi = penRun({ text: 'ffi', fontKeyId: 0, advancesRef: cache, advanceResolverArg: 'cp_prev', whiteSpace: 'nowrap' });
   assert.equal(ffi.tier, 2);
 });
+
+// M225: toAdvanceResolver()'s bundled generation source counts every epoch
+// read (M124 R4: a bound AdvanceCache drops its stores on each lookup and
+// re-resolves every cp so the noted window sees the true run). penRun's
+// before/after generation snapshots must compare the source's stable
+// logical generation, not two consecutive reads of that counter, or every
+// bound cache degrades to font-generation-mismatch and masks advance-missing.
+test('M225: bound toAdvanceResolver().generation keeps fi tier 1 and ffi reason advance-missing', async () => {
+  const shaper = await loadFontShaper(WASM_BYTES);
+  shaper.openFont(ffiFont(), { fontSizePx: 16 });
+  const resolver = shaper.toAdvanceResolver({ mode: 'cp_prev' });
+  const firstEpoch = resolver.generation.epoch;
+  const secondEpoch = resolver.generation.epoch;
+  assert.ok(secondEpoch > firstEpoch, 'default generation source stays read-counting (M124 R4)');
+  const cache = createAdvanceCache({ ...resolver, advanceResolverArg: 'cp_prev' });
+
+  const fi = penRun({ text: 'fi', fontKeyId: 0, advancesRef: cache, advanceResolverArg: 'cp_prev', whiteSpace: 'nowrap' });
+  assert.equal(fi.tier, 1, `bound fi must stay tier 1, got tier=${fi.tier} reason=${fi.reason}`);
+  assert.equal(fi.fastPath, true);
+  assert.equal(fi.reason, 'ok');
+
+  const dropsBefore = cache.generationDrops;
+  const ffi = penRun({ text: 'ffi', fontKeyId: 0, advancesRef: cache, advanceResolverArg: 'cp_prev', whiteSpace: 'nowrap' });
+  assert.equal(ffi.tier, 2, `bound ffi must refuse L1, got tier=${ffi.tier} width=${ffi.width}`);
+  assert.equal(ffi.fastPath, false);
+  assert.equal(ffi.reason, 'advance-missing', `bound ffi must surface advance-missing, got ${ffi.reason}`);
+  assert.ok(cache.generationDrops > dropsBefore, 'bound cache still drops its stores per lookup (M124 R4)');
+  cache.resolveBaseAdvance(0, 102);
+  cache.resolveBaseAdvance(0, 102);
+  assert.equal(cache.stats.charHits, 0, 'read-counting bound cache never serves char hits');
+});
