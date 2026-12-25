@@ -17,16 +17,25 @@ import path from 'node:path';
 export const EVIDENCE_SCHEMA_VERSION = 'wx-evidence-prep/1';
 
 /** 四层证据缺口清单（依据 docs/07 §8.2、§8.3 编写；每项标明当前可达层级与待验层级）。
- *  layer 可达性取值：'L1-mock-verifiable' | 'L3-simulator-needed' | 'L4-real-device-only'。 */
+ *  layer 取值：'L1-mock-verifiable' | 'L3-simulator-needed' | 'L4-real-device-only'。
+ *  status 取值：'covered-by-existing-tool'（仅表示该项在 L1/离线层已有工具覆盖，绝不表示 L3/L4 已通过）
+ *  | 'pending-simulator-verify' | 'pending-real-device-verify'。
+ *  每项 pendingLayers 显式列出仍需实测闭环的证据层（'L3-simulator' / 'L4-real-device'）。 */
 export function buildEvidenceGapChecklist() {
-  return [
+  const pendingLayersFor = (layer, status) => {
+    if (status === 'covered-by-existing-tool' && layer === 'L1-mock-verifiable') return ['L3-simulator', 'L4-real-device'];
+    if (status === 'pending-simulator-verify') return ['L3-simulator', 'L4-real-device'];
+    if (status === 'pending-real-device-verify') return ['L4-real-device'];
+    return [];
+  };
+  const raw = [
     {
       id: 'EV-PKG-01',
       topic: '包体 fail 门（主包/总包/分包上限）',
       layer: 'L1-mock-verifiable',
       status: 'covered-by-existing-tool',
-      detail: '已由 audit/tools/wx-package-gate（M85）+ M116 微信 Web site 试算矩阵覆盖：解析 game.json subpackages、按真实路径归属计字节、硬 fail 退出码。本清单只引用其判定，不重复实现。',
-      refs: ['audit/tools/wx-package-gate/package-gate.mjs', 'docs/07:42-73'],
+      detail: 'L1 静态字节层已由 audit/tools/wx-package-gate（M85/M116/M117，M215 加固）提供 fail 级硬门：主包 ≤4 MiB、总 ≤30 MiB、独立分包 ≤4 MiB（官方硬限），普通分包工程预算 ≤4 MiB 默认 fail；解析 game.json subpackages、按真实路径归属未压缩字节、硬 fail 退出码 1（禁止放宽阈值）。Web site 试算结果通过本报告 packageGateTrial 字段如实引用（非微信开发者工具分包产物）：L3 模拟器分包加载与 L4 真机/上传后台编译后包体仍待验。',
+      refs: ['audit/tools/wx-package-gate/package-gate.mjs', 'audit/tools/wx-package-gate/run-matrix.mjs', 'docs/07:42-73'],
     },
     {
       id: 'EV-SYS-01',
@@ -88,8 +97,8 @@ export function buildEvidenceGapChecklist() {
       id: 'EV-JSVM-01',
       topic: 'JSVM 运行时限制（禁 eval/new Function、缺 TextEncoder/Path2D、Promise iOS15≤ 宏任务化）',
       layer: 'L4-real-device-only',
-      status: 'covered-by-existing-tool',
-      detail: '静态守卫已由 audit/tools/wx-ir-audit（禁用 eval/Function/TextEncoder/TextDecoder 的 JSVM 检查器）+ test/ir-loader 无 TextEncoder 模拟覆盖（docs/07:29,90-95,474-478）。真机 JSVM 缺失全局的最终确认（JSVM 无 TextEncoder/Path2D/Request）须 L4 游戏日志逐个验（docs/07:122-125）；Promise 时序依赖在 iOS 15 及以下真机仍待验。',
+      status: 'pending-real-device-verify',
+      detail: 'L1/Node 静态层已由 audit/tools/wx-ir-audit（禁用 eval/Function/TextEncoder/TextDecoder 的 JSVM 检查器）+ test/ir-loader 无 TextEncoder 模拟提供静态守卫（docs/07:29,90-95,474-478）。但真机 JSVM 缺失全局的最终确认（JSVM 无 TextEncoder/Path2D/Request）与 iOS 15 及以下 Promise 宏任务化时序只能在 L4 真机游戏内日志亲验（docs/07:122-125,461），此前不得标为已覆盖闭环，故如实标 pending-real-device-verify。',
       refs: ['audit/tools/wx-ir-audit/check-wx-sources.mjs', 'docs/07:29,122-125,461'],
     },
     {
@@ -117,6 +126,7 @@ export function buildEvidenceGapChecklist() {
       refs: ['docs/07:450'],
     },
   ];
+  return raw.map((g) => ({ ...g, pendingLayers: pendingLayersFor(g.layer, g.status) }));
 }
 
 /** 汇总四层缺口的阻塞项视图：L3 待验项、L4 待验项、已被现有工具覆盖项。 */
@@ -135,25 +145,179 @@ export function summarizeEvidenceGaps(gaps) {
   };
 }
 
+function normalizePackageGateTrial(input) {
+  if (!input) {
+    return {
+      status: 'not-computed',
+      evidenceLayer: 'L1-static-web-site-trial',
+      realDeviceVerified: false,
+      simulatorVerified: false,
+      note: '调用方未提供包体门试算结果（本函数不伪造包体读数）；请通过 check-wx-evidence.mjs 运行获取实测试算字段。',
+      games: [],
+      extraToolPages: [],
+    };
+  }
+  return {
+    status: input.status || 'measured-trial',
+    evidenceLayer: input.evidenceLayer || 'L1-static-web-site-trial',
+    artifactKind: input.artifactKind || 'Web site directory trial (not a WX DevTools package)',
+    realDeviceVerified: false,
+    simulatorVerified: false,
+    limits: input.limits || null,
+    summary: input.summary || null,
+    games: Array.isArray(input.games) ? input.games : [],
+    extraToolPages: Array.isArray(input.extraToolPages) ? input.extraToolPages : [],
+  };
+}
+
 /** 组装完整证据检查清单对象（JSON 落盘形态）。全部字段确定性排序（API 名、游戏 id、规则 id）。 */
-export function buildEvidenceChecklist({ enumeration, completeness, capsuleAudits, gamesRootLabel, generatedAt }) {
+export function buildEvidenceChecklist({
+  enumeration,
+  completeness,
+  capsuleAudits,
+  gamesRootLabel,
+  gamesRootSource = null,
+  packageGateTrial = null,
+  sourceRevision = null,
+  generatedAt,
+}) {
   const gaps = buildEvidenceGapChecklist();
   const gapSummary = summarizeEvidenceGaps(gaps);
   const sortedCapsuleAudits = [...(capsuleAudits || [])].sort((a, b) => (a.gameId < b.gameId ? -1 : a.gameId > b.gameId ? 1 : 0));
   const pendingGames = sortedCapsuleAudits.filter((a) => a.status !== 'ok').map((a) => a.gameId);
   const candidateGames = sortedCapsuleAudits.filter((a) => a.hasCandidate).map((a) => a.gameId);
+  const candidateItems = [];
+  for (const a of sortedCapsuleAudits) {
+    for (const f of (a.findings || [])) {
+      if (f.verdict !== 'candidate-overlap') continue;
+      candidateItems.push({
+        gameId: a.gameId,
+        selector: f.selector,
+        sourceFile: f.sourceFile,
+        verdict: f.verdict,
+        evidenceLayer: 'pending-real-device-verify',
+      });
+    }
+  }
+
+  const normalizedTrial = normalizePackageGateTrial(packageGateTrial);
+  const evidenceLayers = {
+    'L1-mock': {
+      reportTag: '[证据层级: L1-mock]',
+      label: 'L1 浏览器 mock（wx-smoke 在桌面 Chrome 跑 mock wx）',
+      executed: false,
+      verdict: 'not-executed',
+      evidenceLayer: 'L1-mock',
+      canProve: '小游戏入口在 JS mock 下基本流程可跑（本次未运行，无结论）',
+      cannotProve: '不能证明任何微信运行时特性（canvas/Image/FS/GL/WebAssembly 均与真机不同）',
+      note: '本工具仅做纯 Node 离线静态扫描与静态字节试算（offlineStaticLayer=offered），未启动浏览器执行 wx-smoke，故 L1-mock 运行时标未执行，绝不冒称通过。',
+    },
+    'L2-H5-plugin': {
+      reportTag: '[证据层级: L2-H5插件]',
+      label: 'L2 插件 H5 近似预览（wechat-preview 插件）',
+      executed: false,
+      verdict: 'not-executed',
+      evidenceLayer: 'L2-H5-plugin',
+      canProve: '页面结构与初步报错粗筛（本次未运行）',
+      cannotProve: '非微信官方 JSVM/WebGL，不能测 JSVM 禁 eval、真机 GL 与行高',
+      note: '未运行 L2 插件预览。',
+    },
+    'L3-simulator': {
+      reportTag: '[证据层级: L3-模拟器]',
+      label: 'L3 微信开发者工具模拟器（NW.js + JSVM 子上下文）',
+      executed: false,
+      verdict: 'pending-simulator-verify',
+      evidenceLayer: 'L3-simulator',
+      canProve: '模拟器下分包加载、JSVM 模块兼容、loadFont 是否执行、初筛截图',
+      cannotProve: '模拟器 NW 自带 TextEncoder/Path2D/原生 Promise，GL 驱动 ≠ 真机 GLES，不能替代 L4',
+      note: '按任务约束未启动微信开发者工具；L3 全部待验项保持 pending-simulator-verify。',
+    },
+    'L4-real-device': {
+      reportTag: '[证据层级: L4-真机]',
+      label: 'L4 真机用户亲验（用户手机微信扫码运行）',
+      executed: false,
+      verdict: 'pending-real-device-verify',
+      evidenceLayer: 'L4-real-device',
+      canProve: '该台已验设备+微信版本+基础库组合下用户确认的画面、日志与帧率',
+      cannotProve: '单台 Android 真机通过不等于 iOS 通过，真机预览通过不等于提审版通过',
+      note: '未开真机；本报告不含任何真机帧率/像素/胶囊 rect 数字，全部 L4 项标 pending-real-device-verify。',
+    },
+  };
+
+  const unverifiedItems = [];
+  for (const g of gaps) {
+    if (g.status === 'covered-by-existing-tool') continue;
+    unverifiedItems.push({
+      kind: 'evidence-gap',
+      id: g.id,
+      topic: g.topic,
+      status: g.status,
+      layer: g.layer,
+      pendingLayers: [...g.pendingLayers],
+    });
+  }
+  for (const item of candidateItems) {
+    unverifiedItems.push({
+      kind: 'capsule-candidate',
+      id: `${item.gameId}:${item.selector}`,
+      gameId: item.gameId,
+      selector: item.selector,
+      sourceFile: item.sourceFile,
+      status: 'pending-real-device-verify',
+      pendingLayers: ['L4-real-device'],
+      detail: '静态假定避让区候选命中，须真机 wx.getMenuButtonBoundingClientRect() 实测核对',
+    });
+  }
+  if (pendingGames.length > 0) {
+    unverifiedItems.push({
+      kind: 'capsule-site-pending',
+      id: 'CAPSULE-SITE-PENDING',
+      status: 'pending-artifact',
+      games: [...pendingGames],
+      detail: '以下游戏 site/ 目录或 HTML 入口缺失，胶囊静态审计未覆盖：' + pendingGames.join(', '),
+    });
+  }
+  if (normalizedTrial.status !== 'not-computed') {
+    const failing = [
+      ...((normalizedTrial.summary && normalizedTrial.summary.failingGameIds) || []),
+      ...normalizedTrial.extraToolPages.filter((e) => e.status === 'measured' && e.pass === false).map((e) => `${e.gameId}(tool-page)`),
+    ];
+    const pendingPkg = (normalizedTrial.summary && normalizedTrial.summary.pendingGameIds) || [];
+    if (failing.length > 0 || pendingPkg.length > 0) {
+      unverifiedItems.push({
+        kind: 'package-gate-trial-gaps',
+        id: 'PKG-TRIAL-NONPASS',
+        status: failing.length > 0 ? 'fail-in-web-trial' : 'pending-artifact',
+        failingIds: failing,
+        pendingGameIds: pendingPkg,
+        detail: `Web site 试算 FAIL=${failing.join(', ') || '无'}；缺产物 pending=${pendingPkg.join(', ') || '无'}（即使 Web 试算 PASS 也不构成 L3/L4 分包通过）`,
+      });
+    }
+  }
+  unverifiedItems.push(
+    { kind: 'runtime-layer', id: 'UNVERIFIED-L1-MOCK-RUNTIME', status: 'not-executed', pendingLayers: ['L1-mock'], detail: '未运行浏览器 wx-smoke 冒烟（本报告为纯 Node 静态审计）' },
+    { kind: 'runtime-layer', id: 'UNVERIFIED-L3-SIMULATOR', status: 'pending-simulator-verify', pendingLayers: ['L3-simulator'], detail: '未启动微信开发者工具模拟器验证分包加载、WXWebAssembly 包路径、wx.loadFont、GL2/强制 GL1' },
+    { kind: 'runtime-layer', id: 'UNVERIFIED-L4-REAL-DEVICE', status: 'pending-real-device-verify', pendingLayers: ['L4-real-device'], detail: '未开真机亲验；设备型号/OS/微信版本/基础库矩阵、胶囊 rect、真机 JSVM 全局与像素行高全部待用户亲验' },
+  );
 
   return {
     schemaVersion: EVIDENCE_SCHEMA_VERSION,
     mission: 'M128',
+    updatedBy: 'M215',
+    sourceRevision: sourceRevision || null,
     title: 'WX 胶囊与渲染层证据准备清单（离线准备，不含任何真机数字）',
-    evidencePolicy: 'docs/07 §8.2 四层铁律：浏览器 mock < 插件 H5 < 开发者工具模拟器 < 真机用户亲验；本报告全部结论停留在 L1 静态层，L3/L4 项一律标 pending，未验层不得冒称通过。',
+    evidencePolicy: 'docs/07 §8.2 四层铁律：浏览器 mock < 插件 H5 < 开发者工具模拟器 < 真机用户亲验；本报告全部结论停留在 L1 静态文件层（非 L1-mock 运行时），L1-mock/L3/L4 运行层均未执行并显式标 pending/not-executed，未验层不得冒称通过。',
     generatedAt: generatedAt || null,
     gamesRootLabel: gamesRootLabel || null,
+    gamesRootSource: gamesRootSource || null,
+    realDeviceVerified: false,
+    simulatorVerified: false,
+    evidenceLayers,
+    packageGateTrial: normalizedTrial,
     scope: {
-      writePaths: ['audit/tools/wx-evidence-prep/**', 'audit/test/wx-evidence-prep/**', 'audit/reports/wx-evidence-prep/**'],
-      readOnlySources: ['audit/src', 'audit/crates', 'games/<id>/site（经 AUDIT_GAMES_ROOT 只读）', 'typora-wt-audit/tools/wx-smoke.mjs（只读抄录 mock API 名单）'],
-      neverModified: ['games/** 源码', 'audit/tools/wx-package-gate/**（只读 import 其判定口径）', 'src/**', 'package.json', 'docs/**'],
+      writePaths: ['audit/tools/wx-evidence-prep/**', 'audit/tools/wx-package-gate/**', 'audit/test/wx-evidence-prep/**', 'audit/test/wx-package-gate/**'],
+      readOnlySources: ['audit/src', 'audit/crates', 'games/<id>/site（只读扫描，不写游戏文件）', 'typora-wt-audit/tools/wx-smoke.mjs（只读核对 mock API 名单）'],
+      neverModified: ['games/** 源码', 'audit/src/**', 'package.json', 'docs/**', '已落盘 reports JSON（除非通过正式 CLI 生成，绝不手改数字）'],
     },
     evidenceGaps: gaps,
     gapSummary,
@@ -173,13 +337,18 @@ export function buildEvidenceChecklist({ enumeration, completeness, capsuleAudit
     stubCompleteness: completeness,
     capsuleAudits: sortedCapsuleAudits,
     capsuleSummary: {
+      evidenceLayer: 'pending-real-device-verify',
+      realDeviceVerified: false,
       gameCount: sortedCapsuleAudits.length,
       pendingGameCount: pendingGames.length,
       pendingGames,
       candidateGameCount: candidateGames.length,
       candidateGames,
-      realDevicePendingCount: sortedCapsuleAudits.reduce((sum, a) => sum + (a.candidateCount || 0), 0),
+      candidateItemCount: candidateItems.length,
+      candidates: candidateItems,
+      realDevicePendingCount: candidateItems.length,
     },
+    unverifiedItems,
     blockers: [
       {
         id: 'BLK-WXSTUB-01',
@@ -200,11 +369,15 @@ export function buildEvidenceChecklist({ enumeration, completeness, capsuleAudit
       apiEntries: enumeration.apiCount,
       callSites: enumeration.callSiteCount,
       stubMissingCount: completeness.missingCount,
-      capsuleCandidateCount: sortedCapsuleAudits.reduce((sum, a) => sum + (a.candidateCount || 0), 0),
+      capsuleCandidateCount: candidateItems.length,
+      capsuleCandidateGames: candidateGames.length,
       capsulePendingGames: pendingGames.length,
       evidenceGapItems: gaps.length,
       realDevicePendingItems: gapSummary.realDevicePendingCount,
       simulatorPendingItems: gapSummary.simulatorPendingCount,
+      coveredItems: gapSummary.coveredCount,
+      unverifiedItems: unverifiedItems.length,
+      packageGateTrialFailGames: (normalizedTrial.summary && Array.isArray(normalizedTrial.summary.failingGameIds)) ? normalizedTrial.summary.failingGameIds.length : 0,
     },
   };
 }
@@ -216,32 +389,68 @@ function mdEscapeCell(text) {
 /** 把清单对象渲染为 Markdown 报告（确定性输出：同样输入同样文本）。 */
 export function formatEvidenceChecklistMarkdown(report) {
   const lines = [];
-  lines.push('# WX 胶囊与渲染层证据准备清单（M128 离线准备）');
+  lines.push('# WX 胶囊与渲染层证据准备清单（M128 离线准备，M215 字段对齐）');
   lines.push('');
-  lines.push(`> schema: \`${report.schemaVersion}\`；生成时间: \`${report.generatedAt || '（未记录）'}\`；游戏根标记: \`${report.gamesRootLabel || '（未记录）'}\``);
+  lines.push(`> schema: \`${report.schemaVersion}\`；生成时间: \`${report.generatedAt || '（未记录）'}\`；游戏根标记: \`${report.gamesRootLabel || '（未记录）'}\`（来源：${report.gamesRootSource || '未指定'}）`);
   lines.push('>');
   lines.push(`> ${report.evidencePolicy}`);
   lines.push('>');
-  lines.push('> 本报告为 L1 静态层离线准备产物：不跑真机、不启微信工具、不含任何真机数字。L3/L4 待验项全部显式标注，未验层不得冒称通过（docs/07 §8.2）。');
+  lines.push('> 本报告为纯 Node L1 静态文件层离线准备产物：不跑浏览器 wx-smoke、不跑真机、不启微信工具、不含任何真机数字。realDeviceVerified=false、simulatorVerified=false；L1-mock/L2/L3/L4 运行层均未执行，未验层不得冒称通过（docs/07 §8.2）。');
   lines.push('');
+  if (report.evidenceLayers) {
+    lines.push('## 四层证据矩阵（docs/07 §8.2 汇报标签）');
+    lines.push('');
+    lines.push('| 层级 | 汇报前缀标签 | 本次是否执行 | 状态 | 证据边界 |');
+    lines.push('| --- | --- | --- | --- | --- |');
+    for (const key of ['L1-mock', 'L2-H5-plugin', 'L3-simulator', 'L4-real-device']) {
+      const l = report.evidenceLayers[key];
+      if (!l) continue;
+      lines.push(`| ${key} | ${mdEscapeCell(l.reportTag)} | ${l.executed ? '是' : '否'} | \`${l.verdict}\` | ${mdEscapeCell(l.cannotProve)} |`);
+    }
+    lines.push('');
+  }
   lines.push('## 汇总计数');
   lines.push('');
   lines.push(`- wx API 条目: **${report.counts.apiEntries}**；调用点: **${report.counts.callSites}**；桩完整性缺失: **${report.counts.stubMissingCount}**`);
-  lines.push(`- 胶囊候选重叠: **${report.counts.capsuleCandidateCount}**（${report.capsuleSummary.candidateGames.length} 款游戏）；site 缺失 pending 游戏: **${report.counts.capsulePendingGames}**`);
-  lines.push(`- 证据缺口条目: **${report.counts.evidenceGapItems}**；其中 L4 真机待验 **${report.counts.realDevicePendingItems}**、L3 模拟器待验 **${report.counts.simulatorPendingItems}**`);
+  lines.push(`- 胶囊候选重叠选择器项: **${report.counts.capsuleCandidateCount}**（${report.capsuleSummary.candidateGames.length} 款游戏）；site 缺失 pending 游戏: **${report.counts.capsulePendingGames}**`);
+  lines.push(`- 证据缺口条目: **${report.counts.evidenceGapItems}**；其中 L4 真机待验 **${report.counts.realDevicePendingItems}**、L3 模拟器待验 **${report.counts.simulatorPendingItems}**、L1 静态层已有工具覆盖 **${report.counts.coveredItems ?? report.gapSummary.coveredCount}**（仅离线层覆盖，L3/L4 仍待验）`);
   lines.push('');
+  if (report.packageGateTrial) {
+    const t = report.packageGateTrial;
+    lines.push('## 包体 fail 级包体门试算（引用 wx-package-gate 静态字节判定，非 L3/L4 通过结论）');
+    lines.push('');
+    lines.push(`- 证据层级: \`${t.evidenceLayer}\`（realDeviceVerified=false，simulatorVerified=false）；状态: \`${t.status}\``);
+    lines.push('- 硬门阈值（不可放宽）：主包 ≤ 4 MiB（4,194,304 B）、总包 ≤ 30 MiB（31,457,280 B）、独立分包 ≤ 4 MiB；普通分包 audit 工程预算 ≤ 4 MiB 默认 fail（docs/07:48-51,542）。');
+    lines.push(`- 口径说明：${t.artifactKind || 'Web site 试算'}。Web 产物无 game.json 时全部文件计入主包——试算 PASS 不代表微信分包真包通过。`);
+    if (t.summary) {
+      lines.push(`- 9 款游戏试算：measured=${t.summary.measured}，PASS=${t.summary.pass}，FAIL=${t.summary.fail}${t.summary.failingGameIds && t.summary.failingGameIds.length ? `（${t.summary.failingGameIds.join(', ')}）` : ''}；缺产物 pending=${(t.summary.pendingGameIds || []).length}。`);
+    }
+    const measuredRows = [...(t.extraToolPages || []), ...(t.games || [])].filter((r) => r.status === 'measured');
+    if (measuredRows.length > 0) {
+      lines.push('');
+      lines.push('| 对象 | 范围 | 状态 | 主包字节 | 判定 | 失败原因代码 |');
+      lines.push('| --- | --- | --- | --- | --- | --- |');
+      for (const r of measuredRows) {
+        lines.push(`| ${r.gameId} | ${r.scope || 'game'} | ${r.status} | ${r.mainBytes} | **${r.verdict || (r.pass ? 'PASS' : 'FAIL')}** | ${(r.failures && r.failures.map((f) => f.code || f).join(', ')) || '—'} |`);
+      }
+      for (const r of [...(t.extraToolPages || []), ...(t.games || [])].filter((x) => x.status !== 'measured')) {
+        lines.push(`| ${r.gameId} | ${r.scope || 'game'} | ${r.status} | — | — | — |`);
+      }
+    }
+    lines.push('');
+  }
   lines.push('## 四层证据缺口清单');
   lines.push('');
-  lines.push('| 编号 | 主题 | 可达层级 | 状态 |');
-  lines.push('| --- | --- | --- | --- |');
+  lines.push('| 编号 | 主题 | 可达层级 | 状态 | 仍需实测层 |');
+  lines.push('| --- | --- | --- | --- | --- |');
   for (const g of report.evidenceGaps) {
-    lines.push(`| ${g.id} | ${mdEscapeCell(g.topic)} | ${g.layer} | ${g.status} |`);
+    lines.push(`| ${g.id} | ${mdEscapeCell(g.topic)} | ${g.layer} | ${g.status} | ${(g.pendingLayers || []).join(', ') || '—'} |`);
   }
   lines.push('');
   for (const g of report.evidenceGaps) {
     lines.push(`### ${g.id} · ${g.topic}`);
     lines.push('');
-    lines.push(`- 可达层级: \`${g.layer}\`；状态: \`${g.status}\``);
+    lines.push(`- 可达层级: \`${g.layer}\`；状态: \`${g.status}\`；仍需实测层: \`${(g.pendingLayers || []).join(', ') || '—'}\``);
     lines.push(`- 说明: ${g.detail}`);
     lines.push(`- 依据: ${g.refs.map((r) => `\`${r}\``).join('、')}`);
     lines.push('');
@@ -255,7 +464,8 @@ export function formatEvidenceChecklistMarkdown(report) {
   lines.push('| API | 分类 | mock 有 | mock 发散 | 守卫调用 | 裸调用 | 证据层级 |');
   lines.push('| --- | --- | --- | --- | --- | --- | --- |');
   for (const api of report.wxApiAudit.apis) {
-    lines.push(`| wx.${api.api} | ${api.classification} | ${api.inWxSmokeMock ? '是' : '否'} | ${api.mockDivergent ? '是' : '否'} | ${api.guardedCallSites} | ${api.unguardedCallSites} | ${api.evidenceLayer} |`);
+    const apiName = api.api === 'WXWebAssembly' || api.api === '(dynamic)' ? api.api : `wx.${api.api}`;
+    lines.push(`| ${apiName} | ${api.classification} | ${api.inWxSmokeMock ? '是' : '否'} | ${api.mockDivergent ? '是' : '否'} | ${api.guardedCallSites} | ${api.unguardedCallSites} | ${api.evidenceLayer} |`);
   }
   lines.push('');
   if (report.wxApiAudit.apis.length === 0) {
@@ -275,7 +485,8 @@ export function formatEvidenceChecklistMarkdown(report) {
     lines.push('| API | 缺失原因 | 证据层级 |');
     lines.push('| --- | --- | --- |');
     for (const m of report.stubCompleteness.missing) {
-      lines.push(`| wx.${m.api} | ${mdEscapeCell(m.reason)} | ${m.evidenceLayer} |`);
+      const label = m.api === 'WXWebAssembly' || m.api === '(dynamic)' ? m.api : `wx.${m.api}`;
+      lines.push(`| ${label} | ${mdEscapeCell(m.reason)} | ${m.evidenceLayer} |`);
     }
     lines.push('');
   }
@@ -307,6 +518,18 @@ export function formatEvidenceChecklistMarkdown(report) {
     lines.push(`- **${b.id}**（${b.topic}，层级 \`${b.evidenceLayer}\`）：${b.detail}`);
   }
   lines.push('');
+  if (Array.isArray(report.unverifiedItems) && report.unverifiedItems.length > 0) {
+    lines.push('## 未验证项清单（全部如实保留，未在任何层标记通过）');
+    lines.push('');
+    lines.push('| 编号 | 类别 | 状态 | 待验层级 | 说明 |');
+    lines.push('| --- | --- | --- | --- | --- |');
+    for (const u of report.unverifiedItems) {
+      const layers = (u.pendingLayers || []).join(', ') || '—';
+      const detail = u.detail || u.topic || `${u.gameId || ''} ${u.selector || ''}`.trim();
+      lines.push(`| ${mdEscapeCell(u.id)} | ${u.kind} | \`${u.status}\` | ${mdEscapeCell(layers)} | ${mdEscapeCell(detail)} |`);
+    }
+    lines.push('');
+  }
   lines.push('## 范围与纪律');
   lines.push('');
   lines.push(`- 只写: ${report.scope.writePaths.map((p) => `\`${p}\``).join('、')}`);

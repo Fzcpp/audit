@@ -155,7 +155,7 @@ test('枚举确定性：同一输入两次枚举结果逐字节一致，apis 按
     }
     assert.equal(first.scannedFileCount, 2);
     assert.deepEqual(first.apis.find((a) => a.api === 'createCanvas').classification, 'mock-only');
-    assert.deepEqual(first.apis.find((a) => a.api === 'WXWebAssembly').classification, 'mock-only');
+    assert.deepEqual(first.apis.find((a) => a.api === 'WXWebAssembly').classification, 'guarded-ref');
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }
@@ -193,7 +193,8 @@ test('桩完整性审计：未 stub API 报告非空，分类与原因齐全', (
     assert.ok(comp.unstubbedApis.includes('customUnstubbedApi'));
     assert.ok(comp.mockOnlyApis.includes('createCanvas'));
     assert.ok(comp.guardedRefApis.includes('loadFont'));
-    assert.ok(comp.mockOnlyApis.includes('WXWebAssembly'));
+    assert.ok(comp.unstubbedApis.includes('WXWebAssembly'), '裸用 WXWebAssembly 而 audit 无 stub 应归 unstubbed（mock 无此全局）');
+    assert.ok(!comp.mockOnlyApis.includes('WXWebAssembly'), 'mock 未定义 WXWebAssembly，不得归入 mock-only');
     assert.equal(comp.hasAnyStubAssignment, false);
     assert.equal(comp.complete, false);
     for (const m of comp.missing) {
@@ -221,8 +222,9 @@ test('桩完整性审计：有真 stub 时相关 API 归 stubbed 且完整审计
   }
 });
 
-test('WX_SMOKE_MOCK_APIS 名单与 wx-smoke mock 抄录一致（18 项，含 wx 键的来源说明）', () => {
-  assert.equal(WX_SMOKE_MOCK_APIS.length, 18);
+test('WX_SMOKE_MOCK_APIS 名单与 wx-smoke mock 抄录一致（17 个真实方法，mock 字面量无 wx 键）', () => {
+  assert.equal(WX_SMOKE_MOCK_APIS.length, 17);
+  assert.ok(!WX_SMOKE_MOCK_APIS.includes('wx'));
   assert.ok(WX_SMOKE_MOCK_APIS.includes('createCanvas'));
   assert.ok(WX_SMOKE_MOCK_APIS.includes('getSystemInfoSync'));
   assert.ok(!WX_SMOKE_MOCK_APIS.includes('loadFont'), 'mock 无 wx.loadFont（docs/07:449）');

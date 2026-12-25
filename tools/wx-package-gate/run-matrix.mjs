@@ -50,6 +50,9 @@ export function buildMatrix(gamesRoot) {
         scope: isExtra ? 'extra-tool-page' : 'game',
         status: 'pending-missing-artifact',
         siteDir: siteDir || null,
+        evidenceLayer: 'pending-artifact',
+        realDeviceVerified: false,
+        simulatorVerified: false,
         note: 'No site/ artifact found; not fabricated. Rebuild the game or point AUDIT_GAMES_ROOT at a checkout that has it.',
       });
       continue;
@@ -62,6 +65,11 @@ export function buildMatrix(gamesRoot) {
       status: 'measured',
       siteDir,
       manifestFound: Boolean(inspection.manifest),
+      artifactKind: result.artifactKind,
+      evidenceLayer: result.evidenceLayer,
+      realDeviceVerified: false,
+      simulatorVerified: false,
+      attributionNote: result.attributionNote,
       mainBytes: result.actual.mainBytes,
       mainMiB: mib(result.actual.mainBytes),
       totalBytes: result.actual.totalBytes,
@@ -99,6 +107,9 @@ export function buildMatrix(gamesRoot) {
     generatedAt: new Date().toISOString(),
     generatedBy: 'audit/tools/wx-package-gate/run-matrix.mjs (script-computed; numbers must not be hand-edited)',
     artifactKind: 'Web site directory (games/<id>/site), NOT a real WX developer-tools package. No game.json/app.json manifest exists in any Web artifact, so every file is attributed to the main package. Volumes are trial estimates under WX limits; they do NOT constitute a real-device subpackage gate pass.',
+    evidenceLayer: 'L1-static-web-site-trial',
+    realDeviceVerified: false,
+    simulatorVerified: false,
     gamesRoot: gamesRoot || null,
     limits: { ...DEFAULT_LIMITS },
     summary: {
@@ -123,6 +134,7 @@ export function renderMarkdownReport(matrix) {
   lines.push(`- Generated: ${matrix.generatedAt} by \`tools/wx-package-gate/run-matrix.mjs\` (all numbers script-computed; do not hand-edit).`);
   lines.push(`- Games root scanned (read-only): \`${matrix.gamesRoot || '(unresolved)'}\``);
   lines.push(`- Limits: main ≤ ${L.mainBytes} B (4 MiB), total ≤ ${L.totalBytes} B (30 MiB), independent sub ≤ ${L.independentSubpackageBytes} B, normal-sub audit budget ≤ ${L.subpackageBytes} B.`);
+  lines.push(`- 证据层级: \`${matrix.evidenceLayer || 'L1-static-web-site-trial'}\`（L1 静态字节试算；L3 模拟器 = 未执行，L4 真机 = 未执行，realDeviceVerified=false, simulatorVerified=false）。`);
   lines.push('');
   lines.push('> **口径警告（必读）**：被扫描对象是 9 款游戏的 **Web `site/` 目录**，不是微信开发者工具打出的真 WX 包。任何 Web 产物里都没有 `game.json`/`app.json`，因此检查器把全部文件归入主包——这是**试算口径**（体积估算），**不能冒充真机分包门通过**。真 WX 包必须在微信开发者工具里按 `subpackages[].root` 分包后，用 `--zip`/`--dir` 对真包复测。是否超限（如 `switch-lab`）只是 Web 产物视角的结论。');
   lines.push('');
@@ -155,6 +167,7 @@ export function renderMarkdownReport(matrix) {
     lines.push('');
     lines.push(`### ${r.gameId} — ${r.status === 'measured' ? r.verdict : r.status}`);
     if (r.status !== 'measured') { lines.push(`- ${r.note}`); continue; }
+    lines.push(`- 证据层级: \`${r.evidenceLayer || 'L1-static-web-site-trial'}\`（非 L3 模拟器 / L4 真机结论）。`);
     lines.push(`- Site (read-only): \`${r.siteDir}\`; files: ${r.fileCount}; manifest found: ${r.manifestFound ? 'yes' : 'no (Web artifact — all files attributed to main)'}.`);
     lines.push(`- Main: ${r.mainBytes} B (${r.mainMiB} MiB) vs limit ${L.mainBytes} B; total: ${r.totalBytes} B vs ${L.totalBytes} B; gzip estimate: ${r.mainGzipBytes} B.`);
     lines.push(`- By kind: ${r.byKind.map((k) => `${k.kind}=${k.bytes}B/${k.fileCount}`).join(', ')}.`);

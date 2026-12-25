@@ -441,6 +441,8 @@ function assertEmptyDirectoryEntry(buffer, entry) {
   }
 }
 
+export const DEFAULT_MAX_ZIP_UNCOMPRESSED_READ_BYTES = 512 * 1024 * 1024;
+
 export function readZipEntryData(archive, entryOrPath) {
   const buffer = archive._buffer || archive;
   const entry = typeof entryOrPath === 'string'

@@ -4,6 +4,7 @@ import { fileURLToPath } from 'node:url';
 
 import {
   formatPackageGateReport,
+  resolveCliExitCode,
   runPackageGate,
 } from './package-gate.mjs';
 
@@ -127,8 +128,8 @@ export function runCli(argv = process.argv.slice(2), streams = {}) {
 
     stdout.write(`${formatPackageGateReport(result)}\n`);
     stderr.write(result.pass
-      ? '[wx-package-gate] PASS: all wx package size hard gates passed.\n'
-      : `[wx-package-gate] FAIL: ${result.failures.length} size gate failure(s); exitCode=${result.exitCode}.\n`);
+      ? '[wx-package-gate] PASS: all wx package size hard gates passed (L1-static bytes only; L3/L4 not verified).\n'
+      : `[wx-package-gate] FAIL: ${result.failures.length} package gate failure(s); exitCode=${result.exitCode}.\n`);
 
     if (opts.json) {
       const written = writeJsonReport(opts.json, result);
@@ -136,7 +137,7 @@ export function runCli(argv = process.argv.slice(2), streams = {}) {
     }
 
     // docs/07:542 明确：先完整打印报告再以 process.exitCode 结束，绝不 process.exit 提前截断输出。
-    return result.pass ? EXIT_PASS : EXIT_SIZE_LIMIT_FAIL;
+    return resolveCliExitCode(result);
   } catch (err) {
     const message = err && err.message ? err.message : String(err);
     const code = err && err.code ? err.code : 'ERROR';

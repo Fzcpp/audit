@@ -94,13 +94,15 @@ test('CLI 参数解析：未知参数拒绝，--out/--games-root 支持 = 与空
   assert.equal(parseCheckWxEvidenceArgs(['--help']).help, true);
 });
 
-test('games root 解析优先级：CLI > AUDIT_GAMES_ROOT > sibling', () => {
+test('games root 解析优先级：CLI > AUDIT_GAMES_ROOT > sibling（worktree sibling 无产物时回退主检出 games）', () => {
   assert.equal(resolveGamesRoot('D:/explicit', { AUDIT_GAMES_ROOT: 'D:/env' }).source, 'cli');
   assert.equal(resolveGamesRoot('D:/explicit', {}).dir, path.resolve('D:/explicit'));
   assert.equal(resolveGamesRoot(null, { AUDIT_GAMES_ROOT: 'D:/env-games' }).source, 'env AUDIT_GAMES_ROOT');
-  const sibling = resolveGamesRoot(null, {});
-  assert.equal(sibling.source, 'sibling ../games');
-  assert.ok(sibling.dir.endsWith('games'));
+  const resolved = resolveGamesRoot(null, {});
+  // Tower worktree 下 sibling ../games 的子模块目录为空时，M215 起回退 git-common-dir 主检出 games（只读）；
+  // 主检出缺产物时仍保留 sibling ../games 并标 pending（不伪造产物）。
+  assert.ok(resolved.source === 'sibling ../games' || resolved.source.includes('git-common-dir'), resolved.source);
+  assert.ok(path.basename(resolved.dir) === 'games' || resolved.dir.endsWith('games'));
 });
 
 test('GAME_IDS 为 9 款游戏（与总站 games/ 子模块一一对应）', () => {
