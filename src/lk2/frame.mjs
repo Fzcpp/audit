@@ -276,8 +276,107 @@ export function normalizeStyle(input = {}) {
   return out;
 }
 
+const contentKeyHasOwn = Object.prototype.hasOwnProperty;
+const EMPTY_BUNDLE_INPUT = Object.freeze({});
+
+function escapeContentToken(value) {
+  if (value.indexOf('|') === -1 && value.indexOf('%') === -1) return value;
+  return value.replace(/%/g, '%25').replace(/\|/g, '%7C');
+}
+
+function ownContentField(source, key) {
+  return contentKeyHasOwn.call(source, key) && source[key] !== undefined ? source[key] : undefined;
+}
+
+function pickContentField2(source, keyA, keyB) {
+  if (contentKeyHasOwn.call(source, keyA) && source[keyA] !== undefined) return source[keyA];
+  if (contentKeyHasOwn.call(source, keyB) && source[keyB] !== undefined) return source[keyB];
+  return undefined;
+}
+
+function pickContentField3(source, keyA, keyB, keyC) {
+  if (contentKeyHasOwn.call(source, keyA) && source[keyA] !== undefined) return source[keyA];
+  if (contentKeyHasOwn.call(source, keyB) && source[keyB] !== undefined) return source[keyB];
+  if (contentKeyHasOwn.call(source, keyC) && source[keyC] !== undefined) return source[keyC];
+  return undefined;
+}
+
+function sortContentKeys(keys, count) {
+  if (count <= 64) {
+    for (let i = 1; i < count; i++) {
+      const value = keys[i];
+      let j = i - 1;
+      while (j >= 0 && keys[j] > value) {
+        keys[j + 1] = keys[j];
+        j -= 1;
+      }
+      keys[j + 1] = value;
+    }
+  } else {
+    keys.sort();
+  }
+}
+
 export function styleContentKey(styleInput = {}) {
-  return JSON.stringify(normalizeStyle(styleInput));
+  if (styleInput == null) return '';
+  if (!isPlainObject(styleInput)) fail('INVALID_TYPE', 'style: expected plain object');
+  const keys = Object.keys(styleInput);
+  let keyCount = 0;
+  let emitCount = 0;
+  for (let i = 0; i < keys.length; i += 1) {
+    const key = keys[i];
+    if (styleInput[key] !== undefined) {
+      if (key !== '__proto__') emitCount += 1;
+      keys[keyCount] = key;
+      keyCount += 1;
+    }
+  }
+  keys.length = keyCount;
+  if (keyCount === 0) return '';
+  sortContentKeys(keys, keyCount);
+
+  const chunkCount = emitCount === 0 ? 0 : ((emitCount + 24) / 25) | 0;
+  const parts = new Array(chunkCount + emitCount * 2);
+  let emitted = 0;
+  let p = chunkCount;
+  let c = 0;
+  let bits = 1;
+  for (let i = 0; i < keyCount; i += 1) {
+    const key = keys[i];
+    if (key.length === 0) fail('INVALID_STYLE_KEY', `style: invalid key '${key}'`);
+    const value = styleInput[key];
+    let tag;
+    let token;
+    if (value === null) {
+      tag = 0;
+      token = '';
+    } else if (typeof value === 'string') {
+      tag = 1;
+      token = escapeContentToken(value);
+    } else if (typeof value === 'number') {
+      if (!Number.isFinite(value)) fail('INVALID_STYLE_VALUE', `style.${key}: non-finite number ${value}`);
+      tag = 2;
+      token = value === 0 ? 0 : value;
+    } else if (typeof value === 'boolean') {
+      tag = 3;
+      token = value ? '1' : '0';
+    } else {
+      fail('INVALID_STYLE_VALUE', `style.${key}: unsupported TaggedValue type ${typeof value}`);
+    }
+    if (key === '__proto__') continue;
+    bits = bits * 4 + tag;
+    parts[p] = escapeContentToken(key);
+    parts[p + 1] = token;
+    p += 2;
+    emitted += 1;
+    if (emitted % 25 === 0 || emitted === emitCount) {
+      parts[c] = bits;
+      c += 1;
+      bits = 1;
+    }
+  }
+  if (emitCount === 0) return '';
+  return parts.join('|');
 }
 
 function writeTaggedValue(w, value, key) {
@@ -548,8 +647,215 @@ export function normalizeTextBundle(input = {}) {
   };
 }
 
+function contentF32(value, label, field) {
+  if (typeof value !== 'number' || !Number.isFinite(value)) {
+    fail('INVALID_NUMBER', `${label}.${field}: expected finite number, got ${typeof value === 'number' ? String(value) : typeof value}`);
+  }
+  const rounded = Math.fround(value);
+  if (!Number.isFinite(rounded)) fail('OUT_OF_RANGE', `${label}.${field}: value ${value} overflows f32`);
+  return rounded === 0 ? 0 : rounded;
+}
+
+function contentF32OrZero(value, label, field) {
+  return value == null ? 0 : contentF32(value, label, field);
+}
+
+function writeContentOptF32(parts, p, value, label, field) {
+  parts[p] = value == null ? 'n' : contentF32(value, label, field);
+}
+
+function writeContentAdvances(parts, p, input, label, field) {
+  if (input == null) {
+    parts[p] = 'n';
+    return p + 1;
+  }
+  if (!Array.isArray(input) && !(input instanceof Float32Array)) {
+    fail('INVALID_TYPE', `${label}.${field}: expected array of finite numbers or null`);
+  }
+  parts[p] = 'a';
+  parts[p + 1] = input.length;
+  p += 2;
+  for (let i = 0; i < input.length; i += 1) {
+    const value = input[i];
+    if (typeof value !== 'number' || !Number.isFinite(value)) {
+      fail('INVALID_NUMBER', `${label}.${field}[${i}]: expected finite number, got ${typeof value === 'number' ? String(value) : typeof value}`);
+    }
+    const rounded = Math.fround(value);
+    if (!Number.isFinite(rounded)) fail('OUT_OF_RANGE', `${label}.${field}[${i}]: value ${value} overflows f32`);
+    parts[p] = rounded === 0 ? 0 : rounded;
+    p += 1;
+  }
+  return p;
+}
+
+function writeContentFirstLineHead(parts, p, input, label) {
+  if (input == null) {
+    parts[p] = 'n';
+    return p + 1;
+  }
+  if (!isPlainObject(input)) fail('INVALID_TYPE', `${label}.firstLine: expected object or null`);
+  parts[p] = 'f';
+  parts[p + 1] = contentF32OrZero(ownContentField(input, 'width'), label, 'firstLine.width');
+  parts[p + 2] = contentF32OrZero(ownContentField(input, 'ascent'), label, 'firstLine.ascent');
+  parts[p + 3] = contentF32OrZero(ownContentField(input, 'descent'), label, 'firstLine.descent');
+  p += 4;
+  writeContentOptF32(parts, p, pickContentField2(input, 'normalLineHeight', 'normal_line_height'), label, 'firstLine.normalLineHeight');
+  writeContentOptF32(parts, p + 1, pickContentField2(input, 'trimWidth', 'trim_width'), label, 'firstLine.trimWidth');
+  parts[p + 2] = contentF32OrZero(pickContentField2(input, 'strutAscent', 'strut_ascent'), label, 'firstLine.strutAscent');
+  p += 3;
+  writeContentOptF32(parts, p, pickContentField2(input, 'naturalLineHeight', 'natural_line_height'), label, 'firstLine.naturalLineHeight');
+  parts[p + 1] = contentF32OrZero(pickContentField2(input, 'lineAscent', 'line_ascent'), label, 'firstLine.lineAscent');
+  parts[p + 2] = contentF32OrZero(pickContentField2(input, 'lineBoxHeight', 'line_box_height'), label, 'firstLine.lineBoxHeight');
+  return p + 3;
+}
+
+function growContentParts(parts, p, extra) {
+  let nextCap = parts.length * 2 + 16;
+  while (nextCap < p + extra) nextCap *= 2;
+  const next = new Array(nextCap);
+  for (let i = 0; i < p; i += 1) next[i] = parts[i];
+  return next;
+}
+
 export function textBundleContentKey(input = {}) {
-  return JSON.stringify(normalizeTextBundle(input));
+  if (input == null) input = EMPTY_BUNDLE_INPUT;
+  if (!isPlainObject(input)) fail('INVALID_TYPE', 'textBundle: expected plain object');
+  const textRaw = ownContentField(input, 'text');
+  const text = textRaw === undefined ? '' : assertString(textRaw, 'textBundle.text');
+  const inlineRaw = ownContentField(input, 'inline');
+  const inlineLen = inlineRaw == null ? 0 : (Array.isArray(inlineRaw) ? inlineRaw.length : -1);
+  if (inlineRaw != null && inlineLen < 0) fail('INVALID_TYPE', 'textBundle.inline: expected array or null');
+
+  const tmPossible = contentKeyHasOwn.call(input, 'textMetrics') || contentKeyHasOwn.call(input, 'text_metrics');
+  const fmPossible = contentKeyHasOwn.call(input, 'fontMetrics') || contentKeyHasOwn.call(input, 'font_metrics');
+  const tailCap = (tmPossible ? 9 : 1) + (fmPossible ? 9 : 1) + 1;
+  const inlineCapLen = inlineLen > 0 && inlineLen < 100000 ? inlineLen : 0;
+  const cap = inlineRaw == null ? 2 + tailCap + 1 : 4 + tailCap + inlineCapLen * 26 + 8;
+
+  let parts = new Array(cap);
+  let p = 0;
+  parts[p] = escapeContentToken(text);
+  p += 1;
+  if (inlineRaw == null) {
+    parts[p] = 'n';
+    p += 1;
+  } else {
+    parts[p] = 'a';
+    parts[p + 1] = inlineLen;
+    p += 2;
+    for (let i = 0; i < inlineLen; i += 1) {
+      if (!(i in inlineRaw)) {
+        parts[p] = 'h';
+        p += 1;
+        continue;
+      }
+      const entry = inlineRaw[i];
+      const label = `inline[${i}]`;
+      if (!isPlainObject(entry)) fail('INVALID_TYPE', `${label}: expected object`);
+      const rawKind = pickContentField2(entry, 'kind', 'type');
+      let kind;
+      if (rawKind === undefined) kind = pickContentField2(entry, 'nodeId', 'node_id') !== undefined ? 'element' : 'text';
+      else if (rawKind === 0 || rawKind === 'text' || rawKind === 'Text') kind = 'text';
+      else if (rawKind === 1 || rawKind === 'element' || rawKind === 'Element') kind = 'element';
+      else fail('INVALID_ENUM', `${label}.kind: expected 'text'/'element' or 0/1, got ${JSON.stringify(rawKind)}`);
+      if (kind === 'element') {
+        parts[p] = 'e';
+        parts[p + 1] = assertNodeId(pickContentField3(entry, 'nodeId', 'node_id', 'id'), `${label}.nodeId`);
+        p += 2;
+        continue;
+      }
+      parts[p] = 't';
+      parts[p + 1] = contentF32OrZero(ownContentField(entry, 'width'), label, 'width');
+      parts[p + 2] = contentF32OrZero(ownContentField(entry, 'ascent'), label, 'ascent');
+      parts[p + 3] = contentF32OrZero(ownContentField(entry, 'descent'), label, 'descent');
+      p += 4;
+      writeContentOptF32(parts, p, pickContentField2(entry, 'normalLineHeight', 'normal_line_height'), label, 'normalLineHeight');
+      writeContentOptF32(parts, p + 1, pickContentField2(entry, 'trimWidth', 'trim_width'), label, 'trimWidth');
+      parts[p + 2] = contentF32OrZero(pickContentField2(entry, 'strutAscent', 'strut_ascent'), label, 'strutAscent');
+      p += 3;
+      const entryText = ownContentField(entry, 'text');
+      if (entryText == null) {
+        parts[p] = 'n';
+        p += 1;
+      } else {
+        parts[p] = 's';
+        parts[p + 1] = escapeContentToken(assertString(entryText, `${label}.text`));
+        p += 2;
+      }
+      const textOffset = pickContentField2(entry, 'textOffset', 'text_offset');
+      parts[p] = textOffset == null ? 'n' : assertU32(textOffset, `${label}.textOffset`);
+      p += 1;
+      const adv = ownContentField(entry, 'advances');
+      const advLen = adv != null && (Array.isArray(adv) || adv instanceof Float32Array) ? adv.length : 0;
+      if (p + advLen + 8 > parts.length) parts = growContentParts(parts, p, advLen + 8);
+      p = writeContentAdvances(parts, p, adv, label, 'advances');
+      parts[p] = contentF32OrZero(pickContentField2(entry, 'lineAscent', 'line_ascent'), label, 'lineAscent');
+      parts[p + 1] = contentF32OrZero(pickContentField2(entry, 'lineBoxHeight', 'line_box_height'), label, 'lineBoxHeight');
+      p += 2;
+      const aoRaw = pickContentField2(entry, 'advanceOnly', 'advance_only');
+      parts[p] = aoRaw === undefined ? '0' : assertBoolean(aoRaw, `${label}.advanceOnly`) ? '1' : '0';
+      p += 1;
+      writeContentOptF32(parts, p, pickContentField2(entry, 'naturalLineHeight', 'natural_line_height'), label, 'naturalLineHeight');
+      p += 1;
+      const fl = pickContentField2(entry, 'firstLine', 'first_line');
+      if (p + 12 > parts.length) parts = growContentParts(parts, p, 12);
+      p = writeContentFirstLineHead(parts, p, fl, label);
+      if (fl !== null && fl !== undefined) {
+        const flAdv = ownContentField(fl, 'advances');
+        const flAdvLen = Array.isArray(flAdv) || flAdv instanceof Float32Array ? flAdv.length : 0;
+        if (p + flAdvLen + 4 > parts.length) parts = growContentParts(parts, p, flAdvLen + 4);
+        p = writeContentAdvances(parts, p, flAdv, label, 'firstLine.advances');
+      }
+    }
+  }
+
+  if (p + tailCap + 1 > parts.length) parts = growContentParts(parts, p, tailCap + 1);
+  const metricsRevRaw = pickContentField2(input, 'metricsRev', 'metrics_rev');
+  const tm = pickContentField2(input, 'textMetrics', 'text_metrics');
+  if (tm == null) {
+    parts[p] = 'n';
+    p += 1;
+  } else {
+    const tmLabel = 'textBundle.textMetrics';
+    if (!isPlainObject(tm)) fail('INVALID_TYPE', `${tmLabel}: expected object or null`);
+    parts[p] = 'm';
+    parts[p + 1] = contentF32OrZero(ownContentField(tm, 'width'), tmLabel, 'width');
+    parts[p + 2] = contentF32OrZero(ownContentField(tm, 'ascent'), tmLabel, 'ascent');
+    parts[p + 3] = contentF32OrZero(ownContentField(tm, 'descent'), tmLabel, 'descent');
+    p += 4;
+    writeContentOptF32(parts, p, pickContentField2(tm, 'normalLineHeight', 'normal_line_height'), tmLabel, 'normalLineHeight');
+    parts[p + 1] = contentF32OrZero(pickContentField2(tm, 'xHeight', 'x_height'), tmLabel, 'xHeight');
+    parts[p + 2] = contentF32OrZero(pickContentField2(tm, 'strutAscent', 'strut_ascent'), tmLabel, 'strutAscent');
+    parts[p + 3] = contentF32OrZero(pickContentField2(tm, 'lineAscent', 'line_ascent'), tmLabel, 'lineAscent');
+    parts[p + 4] = contentF32OrZero(pickContentField2(tm, 'lineBoxHeight', 'line_box_height'), tmLabel, 'lineBoxHeight');
+    p += 5;
+  }
+
+  const fm = pickContentField2(input, 'fontMetrics', 'font_metrics');
+  if (fm == null) {
+    parts[p] = 'n';
+    p += 1;
+  } else {
+    const fmLabel = 'textBundle.fontMetrics';
+    if (!isPlainObject(fm)) fail('INVALID_TYPE', `${fmLabel}: expected object or null`);
+    parts[p] = 'm';
+    parts[p + 1] = contentF32OrZero(ownContentField(fm, 'ascent'), fmLabel, 'ascent');
+    parts[p + 2] = contentF32OrZero(ownContentField(fm, 'descent'), fmLabel, 'descent');
+    parts[p + 3] = contentF32OrZero(pickContentField2(fm, 'strutAscent', 'strut_ascent'), fmLabel, 'strutAscent');
+    p += 4;
+    writeContentOptF32(parts, p, pickContentField2(fm, 'normalLineHeight', 'normal_line_height'), fmLabel, 'normalLineHeight');
+    parts[p + 1] = contentF32OrZero(pickContentField2(fm, 'lineAscent', 'line_ascent'), fmLabel, 'lineAscent');
+    parts[p + 2] = contentF32OrZero(pickContentField2(fm, 'lineBoxHeight', 'line_box_height'), fmLabel, 'lineBoxHeight');
+    p += 3;
+    writeContentOptF32(parts, p, pickContentField2(fm, 'primaryNormalLineHeight', 'primary_normal_line_height'), fmLabel, 'primaryNormalLineHeight');
+    writeContentOptF32(parts, p + 1, pickContentField2(fm, 'primaryLineAscent', 'primary_line_ascent'), fmLabel, 'primaryLineAscent');
+    p += 2;
+  }
+
+  parts[p] = metricsRevRaw === undefined ? 0 : assertU32(metricsRevRaw, 'textBundle.metricsRev');
+  p += 1;
+  parts.length = p;
+  return parts.join('|');
 }
 
 export function encodeTextBundle(bundleInput = {}) {

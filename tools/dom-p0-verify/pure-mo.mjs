@@ -17,6 +17,21 @@ export function createPureMutationObserver(ctx) {
     observing: true,
   };
   const pathOf = (n) => ctx.pathOf(n);
+  const classAttrStateByNode = new WeakMap();
+
+  function readClassAttrState(node) {
+    let st = classAttrStateByNode.get(node);
+    if (st) return st;
+    if (node && node.attrs && Object.prototype.hasOwnProperty.call(node.attrs, 'class') && node.attrs.class !== undefined) {
+      st = { present: true, value: String(node.attrs.class == null ? '' : node.attrs.class) };
+    } else if (node && node._classes && node._classes.size > 0) {
+      st = { present: true, value: Array.from(node._classes).join(' ') };
+    } else {
+      st = { present: false, value: '' };
+    }
+    classAttrStateByNode.set(node, st);
+    return st;
+  }
 
   function isObserved(node) {
     if (!state.observing || !node) return false;
@@ -57,6 +72,7 @@ export function createPureMutationObserver(ctx) {
       set(target, prop, value) {
         const old = Object.prototype.hasOwnProperty.call(target, prop) ? target[prop] : undefined;
         target[prop] = value;
+        if (prop === 'class') classAttrStateByNode.set(node, { present: true, value: String(value == null ? '' : value) });
         if (typeof prop === 'string') notifyAttr(node, prop, old);
         return true;
       },
@@ -64,6 +80,7 @@ export function createPureMutationObserver(ctx) {
         if (Object.prototype.hasOwnProperty.call(target, prop)) {
           const old = target[prop];
           delete target[prop];
+          if (prop === 'class') classAttrStateByNode.delete(node);
           if (typeof prop === 'string') notifyAttr(node, prop, old);
         }
         return true;
@@ -80,27 +97,30 @@ export function createPureMutationObserver(ctx) {
     const origClear = set.clear.bind(set);
     set.add = (v) => {
       const had = set.has(v);
+      const prevState = readClassAttrState(node);
       const r = origAdd(v);
       if (!had) {
-        const oldCls = Array.from(set).filter((x) => x !== v).join(' ');
-        pushRecord({ __batchClassNode: node, type: 'attributes', target: node, attributeName: 'class', oldValue: oldCls || null, targetPath: pathOf(node), addedCount: 0, removedCount: 0 });
+        pushRecord({ __batchClassNode: node, type: 'attributes', target: node, attributeName: 'class', oldValue: prevState.present ? prevState.value : null, targetPath: pathOf(node), addedCount: 0, removedCount: 0 });
+        classAttrStateByNode.set(node, { present: true, value: Array.from(set).join(' ') });
       }
       return r;
     };
     set.delete = (v) => {
       const had = set.has(v);
+      const prevState = readClassAttrState(node);
       const r = origDelete(v);
       if (had) {
-        const oldCls = Array.from(set).concat([String(v)]).join(' ');
-        pushRecord({ type: 'attributes', target: node, attributeName: 'class', oldValue: oldCls, targetPath: pathOf(node), addedCount: 0, removedCount: 0 });
+        pushRecord({ type: 'attributes', target: node, attributeName: 'class', oldValue: prevState.present ? prevState.value : null, targetPath: pathOf(node), addedCount: 0, removedCount: 0 });
+        classAttrStateByNode.set(node, { present: true, value: Array.from(set).join(' ') });
       }
       return r;
     };
     set.clear = () => {
       if (set.size > 0) {
-        const oldCls = Array.from(set).join(' ');
+        const prevState = readClassAttrState(node);
         origClear();
-        pushRecord({ __batchClassNode: node, type: 'attributes', target: node, attributeName: 'class', oldValue: oldCls, targetPath: pathOf(node), addedCount: 0, removedCount: 0 });
+        pushRecord({ __batchClassNode: node, type: 'attributes', target: node, attributeName: 'class', oldValue: prevState.present ? prevState.value : null, targetPath: pathOf(node), addedCount: 0, removedCount: 0 });
+        classAttrStateByNode.set(node, { present: true, value: '' });
       } else origClear();
     };
   }
@@ -236,12 +256,12 @@ export function createPureMutationObserver(ctx) {
 
   const batchDepthByNode = new WeakMap();
   const batchMetaByNode = new WeakMap();
-  function runClassBatch(node, fn) {
+  function runClassBatch(node, fn, hint) {
     const depth = batchDepthByNode.get(node) || 0;
     if (depth === 0) {
       const toks = node._classes ? Array.from(node._classes) : [];
-      const hasClsAttr = toks.length > 0;
-      batchMetaByNode.set(node, { oldTokens: toks, oldVal: hasClsAttr ? toks.join(' ') : null, startIdx: state.queue.length });
+      const prevState = readClassAttrState(node);
+      batchMetaByNode.set(node, { oldTokens: toks, oldVal: prevState.present ? prevState.value : null, prevPresent: prevState.present, startIdx: state.queue.length });
     }
     batchDepthByNode.set(node, depth + 1);
     try {
@@ -259,9 +279,16 @@ export function createPureMutationObserver(ctx) {
           }
         }
         const afterToks = node._classes ? Array.from(node._classes) : [];
-        const newVal = afterToks.length ? afterToks.join(' ') : null;
-        const changed = meta.oldTokens.length !== afterToks.length || meta.oldTokens.some((t, idx) => t !== afterToks[idx]) || (meta.oldVal === null) !== (newVal === null);
-        if (changed && isObserved(node)) {
+        const afterJoined = afterToks.join(' ');
+        const tokensChanged = meta.oldTokens.length !== afterToks.length || meta.oldTokens.some((t, idx) => t !== afterToks[idx]);
+        if (hint && hint.type === 'set') {
+          classAttrStateByNode.set(node, { present: true, value: String(hint.value == null ? '' : hint.value) });
+        } else if (hint && hint.type === 'remove') {
+          classAttrStateByNode.set(node, { present: false, value: '' });
+        } else if (tokensChanged) {
+          classAttrStateByNode.set(node, { present: true, value: afterJoined });
+        }
+        if (tokensChanged && isObserved(node)) {
           state.queue.push({ type: 'attributes', target: node, attributeName: 'class', oldValue: meta.oldVal });
         }
         batchMetaByNode.delete(node);

@@ -295,12 +295,12 @@ export function createBridgeBackend(armMode, deps = {}) {
 
     setAttribute(ctx, el, name, value) {
       ctxCurrent = ctx;
-      if (String(name).toLowerCase() === 'class') return runClassBatchOn(el, () => setAttributeGuarded(el, name, value, getVgCtx(ctx, el)));
+      if (String(name).toLowerCase() === 'class') return runClassBatchOn(el, () => setAttributeGuarded(el, name, value, getVgCtx(ctx, el)), { type: 'set', value: String(value) });
       return setAttributeGuarded(el, name, value, getVgCtx(ctx, el));
     },
     removeAttribute(ctx, el, name) {
       ctxCurrent = ctx;
-      if (String(name).toLowerCase() === 'class') return runClassBatchOn(el, () => removeAttributeGuarded(el, name, getVgCtx(ctx, el)));
+      if (String(name).toLowerCase() === 'class') return runClassBatchOn(el, () => removeAttributeGuarded(el, name, getVgCtx(ctx, el)), { type: 'remove' });
       return removeAttributeGuarded(el, name, getVgCtx(ctx, el));
     },
     toggleAttribute(ctx, el, name, force) {
@@ -621,9 +621,9 @@ export function createBridgeBackend(armMode, deps = {}) {
 
   // -------------------------------------------------------------------------
   let ctxCurrent = null;
-  function runClassBatchOn(el, fn) {
+  function runClassBatchOn(el, fn, hint) {
     if (useDom && el.__runClassBatch) return el.__runClassBatch(fn);
-    if (!useDom && ctxCurrent && ctxCurrent.pureMo) return ctxCurrent.pureMo.runClassBatch(el, fn);
+    if (!useDom && ctxCurrent && ctxCurrent.pureMo) return ctxCurrent.pureMo.runClassBatch(el, fn, hint);
     return fn();
   }
 

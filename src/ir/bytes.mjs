@@ -26,8 +26,16 @@ export function checkRange(bytes, byteOffset, size, label = 'byte access') {
   }
 }
 
+const bufferDataViewCache = new WeakMap();
+
 function dataViewOf(bytes) {
-  return new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  const buffer = bytes.buffer;
+  let dv = bufferDataViewCache.get(buffer);
+  if (dv === undefined) {
+    dv = new DataView(buffer);
+    bufferDataViewCache.set(buffer, dv);
+  }
+  return dv;
 }
 
 function assertInt(value, min, max, label) {
@@ -49,31 +57,31 @@ export function readU8(source, byteOffset = 0) {
 export function readU16(source, byteOffset = 0) {
   const bytes = asUint8Array(source);
   checkRange(bytes, byteOffset, 2, 'readU16');
-  return dataViewOf(bytes).getUint16(byteOffset, true);
+  return dataViewOf(bytes).getUint16(bytes.byteOffset + byteOffset, true);
 }
 
 export function readU32(source, byteOffset = 0) {
   const bytes = asUint8Array(source);
   checkRange(bytes, byteOffset, 4, 'readU32');
-  return dataViewOf(bytes).getUint32(byteOffset, true);
+  return dataViewOf(bytes).getUint32(bytes.byteOffset + byteOffset, true);
 }
 
 export function readI32(source, byteOffset = 0) {
   const bytes = asUint8Array(source);
   checkRange(bytes, byteOffset, 4, 'readI32');
-  return dataViewOf(bytes).getInt32(byteOffset, true);
+  return dataViewOf(bytes).getInt32(bytes.byteOffset + byteOffset, true);
 }
 
 export function readF32(source, byteOffset = 0) {
   const bytes = asUint8Array(source);
   checkRange(bytes, byteOffset, 4, 'readF32');
-  return dataViewOf(bytes).getFloat32(byteOffset, true);
+  return dataViewOf(bytes).getFloat32(bytes.byteOffset + byteOffset, true);
 }
 
 export function readF64(source, byteOffset = 0) {
   const bytes = asUint8Array(source);
   checkRange(bytes, byteOffset, 8, 'readF64');
-  return dataViewOf(bytes).getFloat64(byteOffset, true);
+  return dataViewOf(bytes).getFloat64(bytes.byteOffset + byteOffset, true);
 }
 
 export function writeU8(target, byteOffset, value) {
@@ -88,7 +96,7 @@ export function writeU16(target, byteOffset, value) {
   const bytes = asUint8Array(target);
   checkRange(bytes, byteOffset, 2, 'writeU16');
   assertInt(value, 0, 0xffff, 'writeU16');
-  dataViewOf(bytes).setUint16(byteOffset, value, true);
+  dataViewOf(bytes).setUint16(bytes.byteOffset + byteOffset, value, true);
   return bytes;
 }
 
@@ -96,7 +104,7 @@ export function writeU32(target, byteOffset, value) {
   const bytes = asUint8Array(target);
   checkRange(bytes, byteOffset, 4, 'writeU32');
   assertU32(value, 'writeU32');
-  dataViewOf(bytes).setUint32(byteOffset, value, true);
+  dataViewOf(bytes).setUint32(bytes.byteOffset + byteOffset, value, true);
   return bytes;
 }
 
@@ -104,7 +112,7 @@ export function writeI32(target, byteOffset, value) {
   const bytes = asUint8Array(target);
   checkRange(bytes, byteOffset, 4, 'writeI32');
   assertInt(value, -0x80000000, 0x7fffffff, 'writeI32');
-  dataViewOf(bytes).setInt32(byteOffset, value, true);
+  dataViewOf(bytes).setInt32(bytes.byteOffset + byteOffset, value, true);
   return bytes;
 }
 
@@ -112,7 +120,7 @@ export function writeF32(target, byteOffset, value) {
   const bytes = asUint8Array(target);
   checkRange(bytes, byteOffset, 4, 'writeF32');
   if (typeof value !== 'number') throw new TypeError(`writeF32: expected number, got ${typeof value}`);
-  dataViewOf(bytes).setFloat32(byteOffset, value, true);
+  dataViewOf(bytes).setFloat32(bytes.byteOffset + byteOffset, value, true);
   return bytes;
 }
 
@@ -120,7 +128,7 @@ export function writeF64(target, byteOffset, value) {
   const bytes = asUint8Array(target);
   checkRange(bytes, byteOffset, 8, 'writeF64');
   if (typeof value !== 'number') throw new TypeError(`writeF64: expected number, got ${typeof value}`);
-  dataViewOf(bytes).setFloat64(byteOffset, value, true);
+  dataViewOf(bytes).setFloat64(bytes.byteOffset + byteOffset, value, true);
   return bytes;
 }
 
@@ -400,8 +408,10 @@ export function readUtf16Units(source, byteOffset = 0, unitCount) {
   assertInt(count, 0, 0x7fffffff, 'readUtf16Units count');
   checkRange(bytes, byteOffset, count * 2, 'readUtf16Units');
   const dv = dataViewOf(bytes);
+  void dv.byteLength;
+  const base = bytes.byteOffset + byteOffset;
   const out = new Uint16Array(count);
-  for (let i = 0; i < count; i += 1) out[i] = dv.getUint16(byteOffset + i * 2, true);
+  for (let i = 0; i < count; i += 1) out[i] = dv.getUint16(base + i * 2, true);
   return out;
 }
 
@@ -411,9 +421,11 @@ export function writeUtf16Units(target, byteOffset, unitsOrString) {
   if (!units || typeof units.length !== 'number') throw new TypeError('writeUtf16Units: expected string or code unit array');
   checkRange(bytes, byteOffset, units.length * 2, 'writeUtf16Units');
   const dv = dataViewOf(bytes);
+  void dv.byteLength;
+  const base = bytes.byteOffset + byteOffset;
   for (let i = 0; i < units.length; i += 1) {
     assertInt(units[i], 0, 0xffff, 'writeUtf16Units unit');
-    dv.setUint16(byteOffset + i * 2, units[i], true);
+    dv.setUint16(base + i * 2, units[i], true);
   }
   return bytes;
 }
@@ -463,7 +475,7 @@ export class ByteReader {
     const length = byteLength === undefined ? bytes.byteLength - byteOffset : byteLength;
     checkRange(bytes, byteOffset, length, 'ByteReader');
     this._bytes = byteOffset === 0 && length === bytes.byteLength ? bytes : bytes.subarray(byteOffset, byteOffset + length);
-    this.view = dataViewOf(this._bytes);
+    this.view = new DataView(this._bytes.buffer, this._bytes.byteOffset, this._bytes.byteLength);
     this.offset = 0;
   }
 
@@ -555,7 +567,7 @@ export class ByteWriter {
       this.bytes = asUint8Array(initial);
       this.fixed = true;
     }
-    this.view = dataViewOf(this.bytes);
+    this.view = new DataView(this.bytes.buffer, this.bytes.byteOffset, this.bytes.byteLength);
     this.length = 0;
   }
 
@@ -578,7 +590,7 @@ export class ByteWriter {
     const next = new Uint8Array(nextCapacity);
     next.set(this.bytes.subarray(0, this.length));
     this.bytes = next;
-    this.view = dataViewOf(this.bytes);
+    this.view = new DataView(this.bytes.buffer, this.bytes.byteOffset, this.bytes.byteLength);
   }
 
   u8(value) { assertInt(value, 0, 0xff, 'ByteWriter.u8'); this.reserve(1); this.bytes[this.length++] = value; return this; }

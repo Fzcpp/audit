@@ -13,9 +13,12 @@ import {
   diffValues,
   stableStringify,
 } from '../../tools/dom-p0-verify/normalizer.mjs';
-import { canonicalizeOuterHtml } from '../../tools/dom-p0-verify/serializer.mjs';
+import { canonicalizeOuterHtml, serializeNodeOuter, serializeNodeInner, attributesSnapshot } from '../../tools/dom-p0-verify/serializer.mjs';
 import { executePlanOnBackend } from '../../tools/dom-p0-verify/plan-executor.mjs';
 import { createBridgeBackend } from '../../tools/dom-p0-verify/bridge-backends.mjs';
+import { createPureMutationObserver } from '../../tools/dom-p0-verify/pure-mo.mjs';
+import { makeHostFacade } from '../../tools/dom-p0-verify/host-adapter.mjs';
+import { buildRootCauseFindings } from '../../tools/dom-p0-verify/findings.mjs';
 import { buildBrowserRunnerSource } from '../../tools/dom-p0-verify/bundle.mjs';
 import { buildComparisonReport } from '../../tools/dom-p0-verify/run-dom-p0.mjs';
 import { renderMarkdownReport } from '../../tools/dom-p0-verify/report-md.mjs';
@@ -515,4 +518,315 @@ test('ssh remote re-run on Tencent Cloud is skipped by default (runs only when A
   } finally {
     fs.rmSync(outTmp, { recursive: true, force: true });
   }
+});
+
+// ---------------------------------------------------------------------------
+// Harness fidelity regression tests (MO class oldValue & serializer class format)
+
+function classMoOldValues(trace) {
+  return trace.moBatches
+    .flat()
+    .filter((r) => r.type === 'attributes' && r.attributeName === 'class')
+    .map((r) => (Object.prototype.hasOwnProperty.call(r, 'oldValue') ? r.oldValue : null));
+}
+
+function makeClassSteps(ops) {
+  return [
+    { op: 'createElement', tag: 'div', as: 'host', recordCheckpoint: false },
+    { op: 'appendChild', targetRef: '$root', childRef: 'host', recordCheckpoint: false },
+    ...ops.map((o) => ({ ...o, targetRef: 'host', recordCheckpoint: false })),
+  ];
+}
+
+test('pure-mo oldValue fidelity: absent class -> add (null), class="" -> remove/clear (""), class="a" -> remove ("a"), removeAttribute resets to null', async () => {
+  // 1. Initial no class -> add: class attribute absent before mutation -> oldValue is null (omitted in normalized trace).
+  const t1 = await executePlanOnBackend({
+    id: 'mo-no-class-add',
+    steps: makeClassSteps([
+      { op: 'classList', method: 'add', args: ['a'] },
+      { op: 'microtaskCheckpoint' },
+    ]),
+  }, createBridgeBackend('pure-js-bridge-core'));
+  assert.deepEqual(classMoOldValues(t1), [null]);
+  assert.equal(t1.moBatches.flat().find((r) => r.attributeName === 'class').oldValue, undefined);
+
+  // 2a. class="" present (after removing only token, Chrome keeps class="") -> add another token: oldValue must be ''.
+  const t2a = await executePlanOnBackend({
+    id: 'mo-empty-class-add',
+    steps: makeClassSteps([
+      { op: 'classList', method: 'add', args: ['a'] },
+      { op: 'classList', method: 'remove', args: ['a'] },
+      { op: 'classList', method: 'add', args: ['b'] },
+      { op: 'microtaskCheckpoint' },
+    ]),
+  }, createBridgeBackend('pure-js-bridge-core'));
+  assert.deepEqual(classMoOldValues(t2a), [null, 'a', '']);
+
+  // 2b. class="a" -> remove "a" (clears tokens, class="" remains in Chrome): oldValue must be 'a', and the
+  //     immediately following re-add in the next microtask must observe oldValue ''.
+  const t2b = await executePlanOnBackend({
+    id: 'mo-remove-last-token',
+    steps: makeClassSteps([
+      { op: 'setAttribute', name: 'class', value: 'a' },
+      { op: 'classList', method: 'remove', args: ['a'] },
+      { op: 'microtaskCheckpoint' },
+      { op: 'classList', method: 'add', args: ['c'] },
+      { op: 'microtaskCheckpoint' },
+    ]),
+  }, createBridgeBackend('pure-js-bridge-core'));
+  assert.deepEqual(classMoOldValues(t2b), [null, 'a', '']);
+
+  // 2c. Direct createPureMutationObserver unit check on raw _classes Set (non-batched Set.add / Set.clear):
+  //     starting from empty _classes with present empty class string, set.add must report oldValue '' (not null).
+  {
+    const host = makeHostFacade({});
+    const root = host.createElement('div');
+    const child = host.createElement('span');
+    child.attrs.class = '';
+    root._children.push(child);
+    child.parentNode = root;
+    child.parentElement = root;
+    const ctx = {
+      rootHandle: root,
+      moBatches: [],
+      moRecordCount: 0,
+      pathOf: (n) => (n === root ? '$root' : (n === child ? '$root/span0' : '?detached')),
+    };
+    const mo = createPureMutationObserver(ctx);
+    mo.attachTo(root);
+    child._classes.add('a');
+    child._classes.add('b');
+    mo.flush();
+    mo.disconnect();
+    assert.deepEqual(ctx.moBatches.flat().map((r) => ('oldValue' in r ? r.oldValue : null)), ['', 'a']);
+  }
+
+  // 3. Explicit removeAttribute('class') removes the attribute itself: a subsequent classList.add must see oldValue null.
+  const t3 = await executePlanOnBackend({
+    id: 'mo-remove-attribute-then-add',
+    steps: makeClassSteps([
+      { op: 'classList', method: 'add', args: ['x'] },
+      { op: 'setAttribute', name: 'class', value: '' },
+      { op: 'classList', method: 'add', args: ['y'] },
+      { op: 'removeAttribute', name: 'class' },
+      { op: 'classList', method: 'add', args: ['z'] },
+      { op: 'microtaskCheckpoint' },
+    ]),
+  }, createBridgeBackend('pure-js-bridge-core'));
+  assert.deepEqual(classMoOldValues(t3), [null, 'x', '', 'y', null]);
+
+  // Source-level guard: pure-mo must never collapse an empty-string class value to null via `|| null`.
+  const pureMoSrc = fs.readFileSync(path.join(AUDIT_ROOT, 'tools', 'dom-p0-verify', 'pure-mo.mjs'), 'utf8');
+  assert.ok(!/oldCls\s*\|\|\s*null/.test(pureMoSrc), 'pure-mo must not use `oldCls || null` which loses empty-string oldValue');
+});
+
+test('pure-mo classAttrState cache fidelity: read-only/no-op batches and direct attrs.class writes never drift oldValue (P2)', async () => {
+  // P2-1 (backend path): backend.classList wraps EVERY method (incl. read-only contains
+  // and no-op remove) in runClassBatchOn without a hint. A tokensChanged===false batch
+  // must not overwrite the cached class string with the normalized join: after
+  // setAttribute('class', ' b  a ') (hint 'set' caches the RAW string), a contains()
+  // read-only batch, then add('c') must report oldValue ' b  a ' (the raw string),
+  // not the normalized 'b a'.
+  const t1 = await executePlanOnBackend({
+    id: 'p2-readonly-batch-keeps-raw-class',
+    steps: makeClassSteps([
+      { op: 'setAttribute', name: 'class', value: ' b  a ' },
+      { op: 'classList', method: 'contains', args: ['b'] },
+      { op: 'classList', method: 'remove', args: ['missing'] },
+      { op: 'microtaskCheckpoint' },
+      { op: 'classList', method: 'add', args: ['c'] },
+      { op: 'microtaskCheckpoint' },
+    ]),
+  }, createBridgeBackend('pure-js-bridge-core'));
+  assert.deepEqual(classMoOldValues(t1), [null, ' b  a ']);
+
+  function directClassOldValues(setup) {
+    const host = makeHostFacade({});
+    const root = host.createElement('div');
+    const child = host.createElement('span');
+    root._children.push(child);
+    child.parentNode = root;
+    child.parentElement = root;
+    const ctx = {
+      rootHandle: root,
+      moBatches: [],
+      moRecordCount: 0,
+      pathOf: (n) => (n === root ? '$root' : '$root/span0'),
+    };
+    const mo = createPureMutationObserver(ctx);
+    mo.attachTo(root);
+    setup(child, mo);
+    mo.flush();
+    mo.disconnect();
+    return ctx.moBatches.flat()
+      .filter((r) => r.type === 'attributes' && r.attributeName === 'class')
+      .map((r) => (Object.prototype.hasOwnProperty.call(r, 'oldValue') ? r.oldValue : null));
+  }
+
+  // P2-2a: direct attrs.class write (initial present class with raw whitespace) ->
+  // empty no-op batch -> _classes.add. The attrs write itself emits the leading null
+  // record; the batch add must then read the RAW ' b  a ' from the synced cache
+  // (previously the stale cache said present:false/value:'' and reported '').
+  assert.deepEqual(directClassOldValues((el, mo) => {
+    el.attrs.class = ' b  a ';
+    mo.runClassBatch(el, () => {});
+    mo.runClassBatch(el, () => el._classes.add('c'));
+  }), [null, ' b  a ']);
+
+  // P2-2b: cache primed to {present:true, value:'a'} by a batch add, then a direct
+  // attrs.class='z' write (through the Proxy), then a batch add('b'): oldValue must
+  // be 'z', not the stale cached 'a'. (Middle null is the attrs write's own record,
+  // whose previous attrs.class was absent.)
+  assert.deepEqual(directClassOldValues((el, mo) => {
+    mo.runClassBatch(el, () => el._classes.add('a'));
+    el.attrs.class = 'z';
+    mo.runClassBatch(el, () => el._classes.add('b'));
+  }), [null, null, 'z']);
+
+  // P2-2d control: deleting attrs.class through the Proxy must restore present:false
+  // (cache deleted -> re-derived as absent), so the next batch add reports null —
+  // never the empty string of the deleted class="".
+  const deletedSeq = directClassOldValues((el, mo) => {
+    el.attrs.class = '';
+    delete el.attrs.class;
+    mo.runClassBatch(el, () => el._classes.add('c'));
+  });
+  assert.deepEqual(deletedSeq, [null, '', null]);
+  assert.equal(deletedSeq[deletedSeq.length - 1], null);
+});
+
+test('cl-007 pure-js replay matches committed Chromium 140 trace on MO batches and oldValue', async () => {
+  const report = readCommittedReport();
+  const cr = report.caseResults.find((c) => c.caseId === 'cl-007');
+  assert.ok(cr, 'cl-007 must exist in committed oracle report');
+  const plan = { id: cr.caseId, steps: cr.plan };
+  const trace = await executePlanOnBackend(plan, createBridgeBackend('pure-js-bridge-core'));
+  assert.equal(trace.errors.length, 0);
+  assert.deepEqual(classMoOldValues(trace), classMoOldValues(cr.traces.chrome));
+  const cmp = compareTraces(cr.traces.chrome, trace, { compareMo: cr.compareMo !== false, maxDiffs: 50 });
+  assert.equal(cmp.matched, true, `cl-007 must match Chromium 140 oracle, diffs: ${JSON.stringify(cmp.diffs)}`);
+});
+
+test('serializer class format matches Chrome oracle: canonicalize collapses HTML whitespace but never dedups tokens; empty class omitted in HTML/attributes but kept as MO oldValue', () => {
+  assert.equal(canonicalizeOuterHtml('<div class=" b  a b "></div>'), '<div class="b a b"></div>');
+  assert.equal(canonicalizeOuterHtml('<div title="x" class="first   second  first"></div>'), '<div class="first second first" title="x"></div>');
+
+  assert.equal(
+    serializeNodeOuter({ nodeType: 1, tagName: 'DIV', _classes: new Set(['b', 'a']), attrs: {}, _children: [] }),
+    '<div class="b a"></div>',
+  );
+
+  assert.equal(canonicalizeOuterHtml('<div class=""></div>'), '<div></div>');
+  assert.equal(canonicalizeOuterHtml('<div class="   "></div>'), '<div></div>');
+  assert.equal(
+    serializeNodeOuter({ nodeType: 1, tagName: 'DIV', attrs: { class: '' }, _classes: new Set(), _children: [] }),
+    '<div></div>',
+  );
+  assert.deepEqual(
+    attributesSnapshot({ nodeType: 1, tagName: 'DIV', attrs: { class: '', 'data-on': '' }, _classes: new Set(), _children: [] }),
+    { 'data-on': '' },
+  );
+
+  const report = readCommittedReport();
+  const attr010 = report.caseResults.find((c) => c.caseId === 'attr-010');
+  const sHidden = attr010.traces.chrome.steps.find((s) => s.snapshot && s.snapshot.attributes.hidden === '');
+  assert.ok(sHidden, 'attr-010 Chrome oracle must retain empty-string hidden="" in snapshot.attributes');
+  assert.ok(sHidden.snapshot.outerHTML.includes('hidden=""'), 'attr-010 Chrome oracle outerHTML retains hidden=""');
+  for (const c of report.caseResults) {
+    const t = c.traces.chrome;
+    assert.ok(!t.finalDom.outerHTML.includes('class=""'), `${c.caseId} Chrome finalDom must not contain class=""`);
+    assert.notEqual(t.finalDom.attributes.class, '', `${c.caseId} Chrome finalDom.attributes.class must not be ''`);
+  }
+});
+
+test('cl-004 and cl-014 are classified strictly as known bridge D-CL-01 convention differences (not harness/serializer or MO noise)', async () => {
+  const report = readCommittedReport();
+  const mismatches = [];
+  for (const id of ['cl-004', 'cl-014']) {
+    const cr = report.caseResults.find((c) => c.caseId === id);
+    const trace = await executePlanOnBackend({ id: cr.caseId, steps: cr.plan }, createBridgeBackend('pure-js-bridge-core'));
+    const cmp = compareTraces(cr.traces.chrome, trace, { compareMo: cr.compareMo !== false, maxDiffs: 50 });
+    assert.equal(cmp.matched, false, `${id} is expected to remain mismatched under D-CL-01`);
+
+    assert.deepEqual(trace.moBatches, cr.traces.chrome.moBatches, `${id} MO batches must match Chrome`);
+    assert.equal(trace.moRecordCount, cr.traces.chrome.moRecordCount);
+
+    const allowedPaths = [
+      '$.finalDom.innerHTML', '$.finalDom.outerHTML',
+      '$.steps[5].value', '$.steps[6].snapshot.attributes.class', '$.steps[6].snapshot.outerHTML',
+      '$.steps[7].snapshot.attributes.class', '$.steps[7].snapshot.outerHTML',
+    ];
+    for (const d of cmp.diffs) {
+      assert.ok(allowedPaths.includes(d.path), `${id} unexpected non-D-CL-01 diff path: ${d.path}`);
+    }
+
+    mismatches.push({
+      caseId: id, category: cr.category, title: cr.title, armMode: 'pure-js-bridge-core',
+      compareMo: cr.compareMo !== false, diffs: cmp.diffs, reproPlan: cr.plan,
+      chromeTraceExcerpt: { events: cr.traces.chrome.events, finalDom: cr.traces.chrome.finalDom, moBatches: cr.traces.chrome.moBatches },
+      bridgeTraceExcerpt: { events: trace.events, finalDom: trace.finalDom, moBatches: trace.moBatches },
+    });
+  }
+  const findings = buildRootCauseFindings(mismatches, { caseResults: [] });
+  assert.equal(findings.length, 1);
+  assert.equal(findings[0].id, 'D-CL-01');
+  assert.deepEqual(findings[0].affectedCaseIds, ['cl-004', 'cl-014']);
+});
+
+test('full offline 146-case replay against committed Chrome oracle: >= 134/146 PASS (measured 134), 0 pass->fail regressions from committed 117 or pre-fix 133, and cl-007 turns PASS', async () => {
+  const report = readCommittedReport();
+  assert.equal(report.caseResults.length, 146);
+
+  // Pre-fix pass set on the merged tower-base-20261224 baseline (M106 R3 + M107, commit 381131e):
+  // committed M102 117 PASS plus bridge cases fixed by M106/M107 = 133 PASS (verified by live replay before pure-mo edit).
+  const committedPassIds = report.caseResults.filter((c) => c['pure-js-bridge-core'].matched).map((c) => c.caseId);
+  assert.equal(committedPassIds.length, 117);
+  const preFixExtraPassIds = [
+    'ds-011', 'cl-009', 'cl-010', 'cl-011', 'cl-012', 'cl-017',
+    'attr-012', 'html-013', 'html-019', 'html-020', 'html-029',
+    'ev-002', 'ev-004', 'ev-024', 'ev-025', 'act-008',
+  ];
+  const preFixPassIds = new Set([...committedPassIds, ...preFixExtraPassIds]);
+  assert.equal(preFixPassIds.size, 133);
+
+  const passIds = new Set();
+  const failIds = [];
+  const mismatchList = [];
+  for (const cr of report.caseResults) {
+    const trace = await executePlanOnBackend(
+      { id: cr.caseId, steps: cr.plan },
+      createBridgeBackend('pure-js-bridge-core'),
+    );
+    assert.equal(trace.errors.length, 0, `${cr.caseId} pure-js executor must have 0 errors`);
+    const cmp = compareTraces(cr.traces.chrome, trace, {
+      caseId: cr.caseId,
+      category: cr.category,
+      armMode: 'pure-js-bridge-core',
+      compareMo: cr.compareMo !== false,
+      maxDiffs: 12,
+    });
+    if (cmp.matched) passIds.add(cr.caseId);
+    else {
+      failIds.push(cr.caseId);
+      mismatchList.push({
+        caseId: cr.caseId, category: cr.category, title: cr.title, armMode: 'pure-js-bridge-core',
+        compareMo: cr.compareMo !== false, diffs: cmp.diffs, reproPlan: cr.plan,
+        chromeTraceExcerpt: { events: cr.traces.chrome.events, finalDom: cr.traces.chrome.finalDom, moBatches: cr.traces.chrome.moBatches },
+        bridgeTraceExcerpt: { events: trace.events, finalDom: trace.finalDom, moBatches: trace.moBatches },
+      });
+    }
+  }
+
+  assert.ok(passIds.size >= 134, `expected >= 134/146 pure-js PASS, got ${passIds.size} (fails: ${failIds.join(', ')})`);
+  for (const id of preFixPassIds) {
+    assert.ok(passIds.has(id), `pre-fix PASS case ${id} regressed to FAIL`);
+  }
+  for (const id of committedPassIds) {
+    assert.ok(passIds.has(id), `committed M102 PASS case ${id} regressed to FAIL`);
+  }
+  assert.equal(passIds.has('cl-007'), true, 'cl-007 must flip from FAIL to PASS after pure-mo fix');
+
+  const findings = buildRootCauseFindings(mismatchList, { caseResults: report.caseResults });
+  const residualFindings = findings.filter((f) => f.id.startsWith('D-RESIDUAL'));
+  assert.deepEqual(residualFindings, [], `unexpected unclassified harness residuals: ${JSON.stringify(residualFindings.map((f) => f.affectedCaseIds))}`);
 });
