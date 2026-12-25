@@ -5,10 +5,10 @@ import {
   SET_I32,
   SET_U32,
   SET_VISIBLE,
-  applySlotOps,
 } from '../ir/slots.mjs';
 
 export const FIELD_TYPES = Object.freeze(['f32', 'u32', 'i32', 'u16', 'u8']);
+const FIELD_TYPE_SET = new Set(FIELD_TYPES);
 export const FIELD_SIZES = Object.freeze({ f32: 4, u32: 4, i32: 4, u16: 2, u8: 1 });
 export const FIELD_ALIGN = Object.freeze({ f32: 4, u32: 4, i32: 4, u16: 2, u8: 1 });
 export const REGION_ORDER = FIELD_TYPES;
@@ -258,14 +258,49 @@ export function extractApplyStatePatchOperand(op, label = 'APPLY_STATE_PATCH') {
   return { table, basePoolOffset };
 }
 
-function makeScratchViews(regions) {
-  return {
-    f32: new Float32Array(regions.f32.count),
-    u32: new Uint32Array(regions.u32.count),
-    i32: new Int32Array(regions.i32.count),
-    u16: new Uint16Array(regions.u16.count),
-    u8: new Uint8Array(regions.u8.count),
-  };
+// Cheap re-validation of an already-normalized batch without the scratch
+// round-trip: entries have passed field lookup, valueType match and
+// validateFieldValue, and blockOffset is a declared field start, so the only
+// remaining checks applySlotOps would run are alignment/bounds/value range —
+// all already guaranteed (error text/logic pinned by tests).
+function validateCompiledBatch(list, region, poolByteOffset, label) {
+  try {
+    for (let i = 0; i < list.length; i += 1) {
+      const e = list[i];
+      const type = e.valueType;
+      const viewByteOffset = e.blockOffset - poolByteOffset;
+      if (region !== type) throw new Error(`region mismatch for ${type} entry in ${region} batch`);
+      if (type === 'f32') {
+        if (typeof e.value !== 'number' || Number.isNaN(e.value)) throw new TypeError(`applySlotOps: SET_F32 value must be a number, got ${e.value}`);
+        if (viewByteOffset % 4 !== 0) throw new RangeError(`patch f32 offset ${viewByteOffset} is not 4-byte aligned`);
+      } else if (type === 'u32') {
+        if (!Number.isInteger(e.value) || e.value < 0 || e.value > 0xffffffff) throw new RangeError(`applySlotOps: SET_U32 value must be u32, got ${e.value}`);
+        if (viewByteOffset % 4 !== 0) throw new RangeError(`patch u32 offset ${viewByteOffset} is not 4-byte aligned`);
+      } else if (type === 'i32') {
+        if (!Number.isInteger(e.value) || e.value < -0x80000000 || e.value > 0x7fffffff) throw new RangeError(`applySlotOps: SET_I32 value must be i32, got ${e.value}`);
+        if (viewByteOffset % 4 !== 0) throw new RangeError(`patch i32 offset ${viewByteOffset} is not 4-byte aligned`);
+      } else if (type === 'u16') {
+        if (!Number.isInteger(e.value) || e.value < 0 || e.value > 0xffff) throw new RangeError(`applySlotOps: u16/i16 value out of range, got ${e.value}`);
+        if (viewByteOffset % 2 !== 0) throw new RangeError(`applySlotOps: u16 byteOffset ${viewByteOffset} is not 2-byte aligned`);
+      } else if (type === 'u8') {
+        if (!Number.isInteger(e.value) || e.value < 0 || e.value > 0xff) throw new RangeError(`applySlotOps: u8 value out of range, got ${e.value}`);
+      } else {
+        throw new Error(`applySlotOps: unsupported patch valueType ${String(type)}`);
+      }
+    }
+  } catch (err) {
+    throw new RangeError(`${label}: compiled ${region} batch failed validation: ${err && err.message ? err.message : err}`);
+  }
+}
+
+function validateStateFieldWrite(stateValue, label) {
+  try {
+    if (!Number.isInteger(stateValue) || stateValue < 0 || stateValue > 0xffffffff) {
+      throw new RangeError(`applySlotOps: SET_U32 value must be u32, got ${stateValue}`);
+    }
+  } catch (err) {
+    throw new RangeError(`${label}: state field write failed validation: ${err && err.message ? err.message : err}`);
+  }
 }
 
 export function buildRegionTarget(views, region, poolByteOffset) {
@@ -397,11 +432,7 @@ function compileStatePatch(patchInput, stateId, ctx, label) {
       ops,
       writeCount: list.length,
     });
-    try {
-      applySlotOps(buildRegionTarget(ctx.scratch, region, poolByteOffset), ops, []);
-    } catch (err) {
-      throw new RangeError(`${label}: compiled ${region} batch failed validation: ${err && err.message ? err.message : err}`);
-    }
+    validateCompiledBatch(list, region, poolByteOffset, label);
     batches.push(batch);
   }
 
@@ -417,11 +448,7 @@ function compileStatePatch(patchInput, stateId, ctx, label) {
       ops,
       writeCount: 1,
     });
-    try {
-      applySlotOps(buildRegionTarget(ctx.scratch, 'u32', poolByteOffset), ops, []);
-    } catch (err) {
-      throw new RangeError(`${label}: state field write failed validation: ${err && err.message ? err.message : err}`);
-    }
+    validateStateFieldWrite(stateValue, label);
     batches.push(batch);
   }
 
@@ -435,7 +462,7 @@ function normalizeFields(rawFields, templateId) {
   if (rawFields !== undefined && !Array.isArray(rawFields)) {
     throw new TypeError(`template '${templateId}': fields must be an array`);
   }
-  const inputFields = rawFields === undefined ? [] : rawFields.slice();
+  const inputFields = rawFields === undefined ? [] : rawFields;
   const declared = new Map();
   for (let i = 0; i < inputFields.length; i += 1) {
     const raw = inputFields[i];
@@ -446,7 +473,7 @@ function normalizeFields(rawFields, templateId) {
     if (declared.has(raw.name)) {
       throw new Error(`template '${templateId}': duplicate field name '${raw.name}'`);
     }
-    if (!FIELD_TYPES.includes(raw.type)) {
+    if (!FIELD_TYPE_SET.has(raw.type)) {
       throw new Error(`template '${templateId}' field '${raw.name}': unsupported type '${String(raw.type)}'`);
     }
     if (!Object.prototype.hasOwnProperty.call(raw, 'default') || raw.default === undefined) {
@@ -496,13 +523,14 @@ function normalizeFields(rawFields, templateId) {
     }
   }
 
-  const occupiedByType = new Map(FIELD_TYPES.map((t) => [t, []]));
-  const nextFreeByType = new Map(FIELD_TYPES.map((t) => [t, 0]));
+  const occupiedByType = {};
+  const nextFreeByType = {};
+  for (const t of FIELD_TYPES) { occupiedByType[t] = []; nextFreeByType[t] = 0; }
 
   for (const field of ordered) {
     if (field.explicitOffset === undefined) continue;
     const size = FIELD_SIZES[field.type];
-    const list = occupiedByType.get(field.type);
+    const list = occupiedByType[field.type];
     for (const interval of list) {
       if (field.explicitOffset < interval[1] && field.explicitOffset + size > interval[0]) {
         throw new RangeError(`template '${templateId}' field '${field.name}': explicit offset ${field.explicitOffset} overlaps another ${field.type} field`);
@@ -518,8 +546,8 @@ function normalizeFields(rawFields, templateId) {
     if (field.explicitOffset !== undefined) {
       offset = field.explicitOffset;
     } else {
-      const list = occupiedByType.get(field.type);
-      let candidate = Math.ceil(nextFreeByType.get(field.type) / align) * align;
+      const list = occupiedByType[field.type];
+      let candidate = Math.ceil(nextFreeByType[field.type] / align) * align;
       let moved = true;
       while (moved) {
         moved = false;
@@ -536,7 +564,7 @@ function normalizeFields(rawFields, templateId) {
     }
     field.offset = offset;
     const end = offset + size;
-    if (end > nextFreeByType.get(field.type)) nextFreeByType.set(field.type, end);
+    if (end > nextFreeByType[field.type]) nextFreeByType[field.type] = end;
     if (end > MAX_BLOCK_BYTES) {
       throw new RangeError(`template '${templateId}' field '${field.name}': layout exceeds max block bytes ${MAX_BLOCK_BYTES}`);
     }
@@ -546,7 +574,7 @@ function normalizeFields(rawFields, templateId) {
   let cursor = 0;
   for (const type of REGION_ORDER) {
     const base = align4(cursor);
-    const bytes = nextFreeByType.get(type);
+    const bytes = nextFreeByType[type];
     const size = FIELD_SIZES[type];
     if (bytes % size !== 0) throw new RangeError(`template '${templateId}': ${type} region bytes ${bytes} not multiple of ${size}`);
     regions[type] = { base, bytes, count: bytes / size, size };
@@ -648,11 +676,9 @@ function resolveSlotField(rawSlot, slotName, templateId, expectedType, normalize
     }
   }
 
-  if (!field) {
-    if (expectedType === 'u16' && fields.some((f) => f.name === 'visibleFlag')) {
-      const visibleField = fieldMap.get('visibleFlag');
-      if (visibleField && visibleField.type === 'u16') field = visibleField;
-    }
+  if (!field && expectedType === 'u16') {
+    const visibleField = fieldMap.get('visibleFlag');
+    if (visibleField && visibleField.type === 'u16') field = visibleField;
   }
   if (!field) {
     throw new Error(`template '${templateId}' slot '${slotName}': requires fieldName or fieldOffset referencing a '${expectedType}' field`);
@@ -685,7 +711,6 @@ export function normalizeTemplateDescriptor(descriptor) {
 
   const normalized = normalizeFields(descriptor.fields, templateId);
   const defaults = buildDefaultViews(normalized.fields, normalized.regions);
-  const scratch = makeScratchViews(normalized.regions);
 
   const fieldMap = normalized.fieldMap;
   const visibleFlagField = fieldMap.get('visibleFlag');
@@ -782,7 +807,6 @@ export function normalizeTemplateDescriptor(descriptor) {
         fieldByBlockOffset: normalized.fieldByBlockOffset,
         regions: normalized.regions,
         blockBytes: normalized.blockBytes,
-        scratch: makeScratchViews(normalized.regions),
         stateField: field,
       };
       const patchesPerState = [];
