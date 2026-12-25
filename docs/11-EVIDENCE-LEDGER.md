@@ -444,7 +444,7 @@ DPR=2（目录 `reports/m1/batch-prototype/dpr2/`）：
 
 | # | M1 硬门条目 | 目标门值 | 当前已有证据与实测状态 | 结论 |
 |---|---|---|---|---|
-| M1-1 | 冷挂载峰值 `frameMs` | **≤ 20 ms**（`windowValid=true` 干净窗正式计时，同时披露 `row.t` 与 `wallToSettled`） | M35 `mountIR` 原型已合入并在腾讯云非独占参考窗实测：`chromeLockHeld=false`、`exclusiveWindowValid=false`；DPR1 `mountIR()` 同步 `syncMs` 4 次 `[17.4, 21.8, 23.7, 24.1]`（中位 **23.7ms**，波动跨 20ms），DPR2 `[16, 16.2, 18.3, 19.8]`（中位 **18.3ms**）；rAF 内峰值 `frameMs` 0.2/0.2ms（headless SwiftShader rAF 间隔 150–550ms，`row.t` 283.3/1719.3ms、`wallToSettled` 761.8/1719.6ms，非正式计时口径）。M34 基线侧两次正式窗均 `windowValid=false`。**M243（PR #41 merge `b7e5d67`）** own-rust 远程参考窗（`windowValid=false`、`exclusiveWindow=false`）实测 `kernelModeLive=own-rust`、`mountTreeCalls=1`/`auditStepCalls=1`/`kernelBoxCount=241`，cold mount `syncMs` 首轮 67.2/77.0ms、R4 `coldSyncMs` 89.1/67.6ms（4 次复跑 65.2–80.1 / 65–74.2ms），保守 `coldMount.frameMs.max=89.1ms`（raw render-only 0.5ms）——仍远高于 ≤20ms 且非正式窗（§14.40） | **未达标 / 未获正式窗达标确认** |
+| M1-1 | 冷挂载峰值 `frameMs` | **≤ 20 ms（保守 `max(frameMs, syncMs)`）**（`windowValid=true` 干净窗正式计时，本机 Windows Chrome 159 + AMD D3D11；计时自 `mountIR` 调用开始，引擎级 boot 预热单列 `bootPrewarmMs` 披露、不计入门值，禁止模板/组件级预热，见 `06` §2.4；同时披露 `row.t` 与 `wallToSettled`） | M35 `mountIR` 原型已合入并在腾讯云非独占参考窗实测：`chromeLockHeld=false`、`exclusiveWindowValid=false`；DPR1 `mountIR()` 同步 `syncMs` 4 次 `[17.4, 21.8, 23.7, 24.1]`（中位 **23.7ms**，波动跨 20ms），DPR2 `[16, 16.2, 18.3, 19.8]`（中位 **18.3ms**）；rAF 内峰值 `frameMs` 0.2/0.2ms（headless SwiftShader rAF 间隔 150–550ms，`row.t` 283.3/1719.3ms、`wallToSettled` 761.8/1719.6ms，非正式计时口径）。M34 基线侧两次正式窗均 `windowValid=false`。**M243（PR #41 merge `b7e5d67`）** own-rust 远程参考窗（`windowValid=false`、`exclusiveWindow=false`）实测 `kernelModeLive=own-rust`、`mountTreeCalls=1`/`auditStepCalls=1`/`kernelBoxCount=241`，cold mount `syncMs` 首轮 67.2/77.0ms、R4 `coldSyncMs` 89.1/67.6ms（4 次复跑 65.2–80.1 / 65–74.2ms），保守 `coldMount.frameMs.max=89.1ms`（raw render-only 0.5ms）——仍远高于 ≤20ms 且非正式窗（§14.40）。**M250（§14.41）** 远程参考窗复测 `coldSyncMs` DPR1 **57.8** / DPR2 **62.7**ms（保守 `coldMount.frameMs.max=62.7ms`），仍约 2.9–3.14× 门值且 `windowValid=false`。**2026-12-25 用户拍板（§14.42 / `06` §2.4）**：允许引擎级 boot 预热单列 `bootPrewarmMs` 披露（不计入 ≤20ms 门、禁止模板/组件级预热），计时自 `mountIR` 开始、门继续保守 `max(frameMs, syncMs)`；正式 golden/浏览器环境固定本机 Windows Chrome 159 + AMD D3D11，远程 Linux Chromium 140 SwiftShader 仅参考；拍板不放宽门、不改变本行「未达标」结论 | **未达标 / 未获正式窗达标确认** |
 | M1-2a | 定宽数值 HUD L1 `kernel_step` 次数 | **= 0**（在完整挂载了布局内核的 IR 管线里测） | M35 旧原型不加载内核；M73 场景 B 在纯 Node MS1 管线（GL mock、`l2Mode=real-lk2` 外部 LK2）600 次 L1 `kernel_step`/`sendDelta` 增量 0。**新增（`294d0bc`）**：M78 `mountIR` 自有内核桥在**纯 Node** 自检（`run-own-kernel-check.mjs`）中接入了真实 `audit_layout_kernel.wasm`：600 次定宽 L1 `wasmAuditStepDelta=0` 且 `jsUpdateDeltaDelta=0`（负对照关闭 L1 或去掉宽度约束后 `wasmAuditStepDelta=1`）；M90 白名单 4 场景 600 次 L1 的 `kernelSteps=0` 由 `L1TextSlotPacker` 返回且报告注明该 pack 路径本就不调用布局内核 wasm。以上均为纯 Node 或 pack 局部计数；**M243（merge `b7e5d67`）** 腾讯云非独占参考窗 `?kernelMode=own-rust` 600-burst：`kernel_step` wrapper 增量 0（自有内核导出 `audit_step`，wrapper 有牙性由合成 wasm teeth delta=1 自证）、own-kernel 控制器 600-burst 增量 0、`measureText` 0、每 DPR tier l1=1200（§14.40），仍非正式窗 | **纯 Node 接内核局部为 0（有负对照有牙）；浏览器正式 `windowValid=true` 完整管线未验** |
 | M1-2b | 定宽数值 HUD L1 canvas `measureText` 次数 | **= 0** | M35 HUD burst（DPR1/2）与真实 AIR1 挂载+槽更新 `measureText` 增量均实测 **0**（包装 prototype `measureText` 实测，自检 +1 有牙通过）；M58 文字批原型 L1 更新 `measureText` 亦为 0（非独占参考窗）；均非 `windowValid=true` 正式 M1 管线验收；**M243 own-rust 参考窗** 600-burst `measureText=0`（§14.40） | **子项参考证据通过，正式窗整门未验** |
 | M1-2c | 定宽数值 HUD L1 单槽 JS 耗时 | **≤ 0.05 ms**（无插桩污染，按 `06` §7 批处理摊薄 + 逐槽校准口径） | M35 原型快路径 K=100 批摊销 mean **0.00100ms（DPR1）/ 0.00143ms（DPR2）**，K=1000 校准 mean 0.00088/0.00106ms（`performance.now` 钳制约 0.1ms，`crossOriginIsolated=false`），对照通用 `src/runtime` 包装路径 K=100 mean 0.0516/0.0477ms；M58 文字批原型 K 批摊销 mean **0.00660/0.00646ms**（参考窗 `passBothMean=true`）；而 M21 旧整场景批更新含插桩均摊仍为 **0.1060/0.1150ms**。全部为**非独占窗原型参考值**，非正式 M1 门读数；**M243 own-rust 参考窗** 600-burst K=100 中位 0.029（DPR1）/ 0.033ms（DPR2）、max 0.035/0.053ms（DPR2 max 略超 0.05ms，§14.40），仍非正式门 | **非独占原型参考值低于 0.05ms，正式 `windowValid=true` 无插桩门未验** |
@@ -2126,6 +2126,42 @@ DPR=2（目录 `reports/m1/batch-prototype/dpr2/`）：
 #### H. M251 文档同步自检【代码实证】
 
 - 本任务只改 `audit/docs/09-CURRENT-STATUS-AND-ROADMAP.md`（追加 §7.9）、`audit/docs/10-ENGINEERING-HANDBOOK.md`（文首 M251 注记、§2.1 测试速查与全量计数、§2.13 测试数字补注、新增 §2.14）、`audit/docs/11-EVIDENCE-LEDGER.md`（追加 §14.41）三文件，纯 LF；`git diff --check` 干净；`node --test test/smoke.test.mjs --test-concurrency=1` → **6/6/0/0 exit 0**；`git status --short` 仅三文档。未改 `reports/`、`src/`、`tools/`、`test/`、阈值或 `package.json`。
+
+### 14.42 M253 M1 cold mount 引擎级 boot 预热与正式环境固定用户拍板落档（`cbd157a` 起，2026-12-25）
+
+> 本节沿 §14.35–§14.41 惯例单列追加：`cbd157a` 及更早各套快照数字保留在 §14.20–§14.41 原处不改写，本节记录用户 2026-12-25 对 §14.41 F「待用户拍板项」第 1、2 项的正式裁决及其影响。**本任务为纯文档任务，未启动浏览器、未手改任何 `reports/` JSON、未改任何硬门阈值**。**证据分层**：用户拍板内容标【用户拍板 2026-12-25】；git 头、文件落档位置、文档/测试自检结果标【代码实证】；M250/M90 等历史读数沿用【报告实测·非独占参考窗】或原报告限定，仅作参考证据。**M0a/M0b-① 已完成；M0b-② attempt-5 `windowValid=true` 仍为唯一正式干净窗（§14.38，无新增）；M1/M2/M3 仍未整体通过；M1 cold mount >20ms 现状不变**。
+
+#### A. 用户拍板（2026-12-25，正式决策）
+
+- **拍板原文**：用户 2026-12-25 明确确认**按推荐执行**：①「**M1 cold mount 允许引擎级 boot 预热并披露，禁止组件级预热，计时从 mountIR 开始、门用保守 max**」；②「**M1 正式 golden/浏览器环境统一为本机 Windows Chrome 159 + AMD D3D11，远程 Linux Chromium 140 仅参考**」。
+- **裁决对象**：§14.41 F 与 `09` §7.9 登记的待拍板项 **第 1 项**（boot 期 wasm 预热是否计入 M1 cold mount 门）与 **第 2 项**（跨环境 golden 与测量口径）由本拍板正式裁决；**第 3 项**（是否立项浏览器细粒度仪表）不在本次拍板范围内，仍按 §14.41 F 登记待定。
+- **单一事实源**：正式决策口径写在 [`06-QUALITY-GATES-AND-MILESTONES.md`](06-QUALITY-GATES-AND-MILESTONES.md) **§2.4**（「2026-12-25 用户拍板：M1 cold mount boot 预热与正式环境固定」），并对齐 §2.3 M1 行、§4.1 环境记录、§4.3 后注、§8 M1 行；`09` 新增 §7.10 并补 §1.4 M1-c 行；本节为证据/决策账本条目。
+
+#### B. 正式口径摘要（以 `06` §2.4 为准）【用户拍板 2026-12-25 + 代码实证（落档核对）】
+
+1. **M1 cold mount 允许引擎级 boot 预热，必须单列披露**：
+   - 允许范围仅限与**被测模板/组件无关**的引擎级一次性初始化：wasm compile/instantiate（自有布局内核 `audit_layout_kernel.wasm`、`audit_font_shaper.wasm`）、FontShaper/系统字体打开与解析、WebGL context 创建与 shader 编译/链接、引擎模块加载。
+   - 耗时单独记为 **`bootPrewarmMs`**，按项目分项清单（至少拆分 wasm compile/instantiate、FontShaper/字体打开、WebGL context/shader 编译、模块加载等）写入报告与 M1 manifest；**不计入 cold mount ≤20ms 门**，但必须与冷挂载读数并列披露，不得省略或混入其它桶。
+   - 报告/manifest 须含 `bootPrewarmMs` 分项清单与各项耗时、引擎级预热调用点，以及「`wasmInstantiateCallsDuringMountIR=0` / 模板级预热点为 0」的负向核验；任何被测模板/组件工作发生在 `mountIR` 之前的测量判 **invalid**。
+2. **禁止任何被测模板/组件级预热**：`mountTree`、`audit_step`、style/text 编码、`drawPlan` 构建、组件池/实例池/缓冲预分配、glyph atlas 生成，以及被测模板的任何布局/绘制/字形/纹理预热等，均不得前置到 boot 或 `mountIR` 计时开始之前；不得以「预热」为名把冷挂载工作量搬到计时外。
+3. **计时与门**：cold mount 计时**从 `mountIR` 调用开始**；冷挂载峰值门**继续保守 `max(frameMs, syncMs)` ≤20ms**（不改为仅 `frameMs`、不放宽到只看 rAF 帧）；同时按 `06` §2.3 继续强制披露 `row.t` 与 `wallToSettled`。
+4. **M1 正式 golden/浏览器环境固定**：
+   - 正式门与 official golden 固定**本机 Windows Chrome 159（基准完整版本 `159.0.8154.113`）+ AMD D3D11 硬件后端**（`ANGLE (AMD, AMD Radeon(TM) Graphics (0x00001638) Direct3D11 vs_5_0 ps_5_0, D3D11)`），同时满足 `06` §4 的 `chrome.lock` 干净窗与 `windowValid=true` 协议。
+   - Chrome 完整版本号与机器指纹（OS/平台、GPU vendor/renderer、字体环境等）写入 M1 报告与 manifest（`env` 字段）；**M1 期间不升级** Chrome/GPU 驱动/字体环境。
+   - 远程 Linux Chromium 140（SwiftShader，`audit-tencent`，如 M243/M250 参考窗）**仅用于开发/回归参考**，**不用于正式门或 official golden**；其 `windowValid=false` 读数不得写成 M1 正式门结论。
+   - **golden 必须与正式门同环境、同 Chrome 版本采集**（本机 Windows Chrome 159 + AMD D3D11），仍只能由原版官方 Chrome 在同一游戏源码上生成。
+   - 改环境（升级 Chrome、换机器/GPU/驱动/OS/字体环境等）须**重新采集 golden 并单独记录**（变更内容、新环境指纹、重采前后 golden 差异与原因），不得沿用旧环境 golden 顶替或静默换环境。
+
+#### C. 影响与未变结论【代码实证 + 报告限定沿用】
+
+- **不放宽任何数值硬门**：`06` §2.3 / §8 的 ≤20ms、盒 ≤0.5px、`inkMassMax=0.15`、`paint≤0.005`/`blob≤16`/`ink≤0.5`、GL 四档 ≤40/≤120/≤45/≤100、滚动 `drawMs` ≤2.2/≤1.0ms、`irVsOld` `delta>4=0`/`maxDelta≤2`、`windowValid` 全条件均原样保留；拍板只明确「boot 引擎级预热的归属与披露方式」与「正式环境固定」。
+- **M1 整体未通过、cold mount >20ms 现状不变**：M250 结果仍为腾讯云 Linux 非独占参考窗（`windowValid=false`、`exclusiveWindow=false`、`chromeLockHeld=false`、`formalWindow=false`），DPR1 `coldSyncMs` **57.8ms** / DPR2 **62.7ms**、保守 `coldMount.frameMs.max=62.7ms`（约 2.9–3.14× 门值，§14.41 E）；按新拍板它仍只是**远程参考证据**，不是正式门结论。要通过 M1 冷挂载门，仍须在**本机 Windows Chrome 159 + AMD D3D11** 的 `windowValid=true` 干净窗跑出正式报告（单列 `bootPrewarmMs`、守组件级预热禁令、用保守 `max(frameMs, syncMs)`）。
+- M90 的腾讯云 Linux Chromium 140 SwiftShader 白名单 4 场景像素参考（24/24，`environmentLabel` 已明写「非 M1 全链路组装正式达标窗」）按新拍板同样仅作**参考证据**，不用于 official golden 或正式 M1 像素门。
+- **未变结论**：M0a 与 M0b-① 已完成；M0b-② attempt-5 `windowValid=true` 仍为唯一正式干净窗（§14.38 原样有效）；M1 其余门（全场景盒 ≤0.5px 与像素门、GL 四档、含 backdrop 滚动 `drawMs`、`irOriginal` DPR2 `irVsOld`）、M2 真游戏 Chrome 双跑 P0 100% 与 IR 臂 9 款 `pageerror=0`、M3 微信四层证据仍未整体通过/未验；`reports/` 下仍无 `audit-m1-formal-gate-report/1` 产物、无新入库报告。§5.1 M1-1 行已按 `06` §2.4 同步门定义并补 M250 读数与拍板注记。
+
+#### D. 文档同步自检【代码实证】
+
+- 本任务只改 `audit/docs/06-QUALITY-GATES-AND-MILESTONES.md`（新增 §2.4 并对齐 §2.3 M1 行、§4.1 第 4 条、§4.3 后注、§8 M1 行）、`audit/docs/09-CURRENT-STATUS-AND-ROADMAP.md`（§1.4 M1-c 行补第 ⑥ 项、追加 §7.10）与 `audit/docs/11-EVIDENCE-LEDGER.md`（§5.1 M1-1 行同步门定义/M250/拍板注记、追加 §14.42）三文件，纯 LF；`git diff --check` 干净；`node --test test/smoke.test.mjs --test-concurrency=1` → **6/6/0/0 exit 0**；`git status --short` 仅三文档。未改 `reports/`、`src/`、`tools/`、`test/`、阈值或 `package.json`。
 
 ---
 
