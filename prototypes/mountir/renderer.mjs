@@ -280,10 +280,10 @@ export function createMountRenderer({ canvas, cssWidth, cssHeight, drawPlanHost,
     gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, 1, 1, 0, gl.RGBA, gl.UNSIGNED_BYTE, new Uint8Array([255, 255, 255, 255]));
   }
 
-  // M318-R1: WebGL2 only guarantees MAX_TEXTURE_SIZE >= 2048, below the 2160px
-  // capacity atlas; expose the live limit so mountir can clamp the native page
-  // plan before building the atlas (unknown/non-positive fake GL values => null,
-  // which keeps the unclamped plan).
+  // M318-R1 / M333: WebGL2 guarantees MAX_TEXTURE_SIZE >= 2048; the 2-column
+  // page packing fits the full 1024x1296 capacity inside that limit, and the
+  // live limit is still clamped by mountir before building the atlas
+  // (unknown/non-positive fake GL values => null, which keeps the unclamped plan).
   let maxTextureSize = null;
   try {
     const pname = typeof gl.MAX_TEXTURE_SIZE === 'number' ? gl.MAX_TEXTURE_SIZE : MAX_TEXTURE_SIZE_ENUM;
@@ -301,10 +301,10 @@ export function createMountRenderer({ canvas, cssWidth, cssHeight, drawPlanHost,
   const uGlyphTex = gl.getUniformLocation(program, 'u_glyphTex');
   const uAtlasRect = gl.getUniformLocation(program, 'u_atlasRect');
 
-  // M318-R1: u_atlasRect follows the actual atlas canvas dimensions (dynamic
-  // height: 512x432 base-only, up to 512x2160 with native pages). Called at boot
-  // with the initial glyph canvas (or the base height placeholder) and again on
-  // every full atlas upload.
+  // M318-R1 / M333: u_atlasRect follows the actual atlas canvas dimensions
+  // (dynamic width/height: 512x432 base-only up to 1024x1296 two-column
+  // capacity). Called at boot with the initial glyph canvas (or the 512x432
+  // base placeholder) and again on every full atlas upload.
   function setGlyphAtlasRect(width, height) {
     const rect = atlasRectUniform(width, height);
     gl.useProgram(program);

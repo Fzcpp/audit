@@ -2,6 +2,18 @@
 // Vector primModes 0/1/2 mirror audit/prototypes/batch/shader-source.mjs (from M21 commit 0df0ed6),
 // extended with primMode 5 (glyph quad sampling u_glyphTex using UV rect in a_aux0) so vector SDF
 // primitives and glyph quads share ONE program, ONE VAO and ONE instance pool.
+// M333: glyph primMode 5 decodes the packed atlas page from g (page = floor(g / 96),
+// slot = g - page * 96) and maps it to the 2-column page layout (page p at column
+// band p % 2, row band floor(p / 2)); non-glyph primModes ignore v_uv and keep
+// their own geometry paths unchanged.
+
+import { ATLAS_PAGE_SLOTS, ATLAS_COLS, ATLAS_BASE_ROWS, ATLAS_PAGE_COLS } from './text-atlas.mjs';
+
+const glslFloat = (value) => (Number.isInteger(value) ? `${value}.0` : String(value));
+const GLYPH_PAGE_SLOTS_GLSL = glslFloat(ATLAS_PAGE_SLOTS);
+const GLYPH_COLS_GLSL = glslFloat(ATLAS_COLS);
+const GLYPH_ROWS_GLSL = glslFloat(ATLAS_BASE_ROWS);
+const GLYPH_PAGE_COLS_GLSL = glslFloat(ATLAS_PAGE_COLS);
 
 export const PRIM_MODE_GLYPH = 5;
 
@@ -63,8 +75,13 @@ export const VERTEX_SHADER = [
   '  gl_Position = vec4(q.x / u_canvas.x * 2.0 - 1.0, 1.0 - q.y / u_canvas.y * 2.0, 0.0, 1.0);',
   '  v_pos = (a_pos - 0.5) * size * u_scale;',
   '  float g = a_aux0.x;',
-  '  float col = mod(max(g, 0.0), 16.0);',
-  '  float row = floor(max(g, 0.0) / 16.0);',
+  '  float gPos = max(g, 0.0);',
+  `  float page = floor(gPos / ${GLYPH_PAGE_SLOTS_GLSL});`,
+  `  float slot = gPos - page * ${GLYPH_PAGE_SLOTS_GLSL};`,
+  `  float pageRow = floor(page / ${GLYPH_PAGE_COLS_GLSL});`,
+  `  float pageCol = page - pageRow * ${GLYPH_PAGE_COLS_GLSL};`,
+  `  float col = pageCol * ${GLYPH_COLS_GLSL} + mod(slot, ${GLYPH_COLS_GLSL});`,
+  `  float row = pageRow * ${GLYPH_ROWS_GLSL} + floor(slot / ${GLYPH_COLS_GLSL});`,
   '  vec2 uv0 = vec2(col * u_atlasRect.x + u_atlasRect.z, row * u_atlasRect.y + u_atlasRect.w);',
   '  vec2 uv1 = vec2((col + 1.0) * u_atlasRect.x - u_atlasRect.z, (row + 1.0) * u_atlasRect.y - u_atlasRect.w);',
   '  v_uv = mix(uv0, uv1, a_pos);',

@@ -19,7 +19,11 @@ import {
   ATLAS_FONT_SIZE,
   ATLAS_GLYPH_COUNT,
   ATLAS_HEIGHT,
+  ATLAS_MAX_WIDTH,
   ATLAS_NATIVE_PAGE_MAX,
+  ATLAS_PAGE_COLS,
+  ATLAS_PAGE_MAX,
+  ATLAS_PAGE_ROW_BANDS,
   ATLAS_PAGE_SLOTS,
   ATLAS_RASTER_BASELINE,
   ATLAS_ROWS,
@@ -27,8 +31,11 @@ import {
   NATIVE_GLYPH_MAX_FONT_PX,
   atlasHeightForNativePages,
   atlasHeightForPlan,
+  atlasPageLayout,
   atlasRectUniform,
   atlasRowsForNativePages,
+  atlasWidthForNativePages,
+  atlasWidthForPlan,
   bakeGlyphsIntoAtlas,
   buildGlyphAtlas,
   collectTextFontSizes,
@@ -86,26 +93,69 @@ function makeRecordingCtx() {
   return { ctx, calls };
 }
 
-test('M318: atlas layout stacks full-charset pages without changing the shader grid', () => {
+test('M318: atlas layout packs full-charset pages two per row band (M333 compact grid)', () => {
   assert.equal(ATLAS_COLS, 16);
   assert.equal(ATLAS_BASE_ROWS, 6);
   assert.equal(ATLAS_PAGE_SLOTS, 96);
   assert.equal(ATLAS_NATIVE_PAGE_MAX, 4);
-  assert.equal(ATLAS_ROWS, ATLAS_BASE_ROWS + ATLAS_NATIVE_PAGE_MAX * ATLAS_BASE_ROWS);
+  // M333: pages are packed in two side-by-side columns (page p at column band
+  // p % 2, row band floor(p / 2)) so base + 4 native pages need 1024x1296
+  // instead of the 512x2160 stack; both capacity axes stay <= 2048.
+  assert.equal(ATLAS_PAGE_COLS, 2);
+  assert.equal(ATLAS_PAGE_MAX, 5);
+  assert.equal(ATLAS_PAGE_ROW_BANDS, 3);
+  assert.equal(ATLAS_ROWS, ATLAS_PAGE_ROW_BANDS * ATLAS_BASE_ROWS);
+  assert.equal(ATLAS_ROWS, 18);
   assert.equal(ATLAS_WIDTH, ATLAS_COLS * ATLAS_CELL_W);
+  assert.equal(ATLAS_WIDTH, 512);
+  assert.equal(ATLAS_MAX_WIDTH, ATLAS_PAGE_COLS * ATLAS_WIDTH);
+  assert.equal(ATLAS_MAX_WIDTH, 1024);
   assert.equal(ATLAS_HEIGHT, ATLAS_ROWS * ATLAS_CELL_H);
-  // shader: col = g % 16, row = floor(g / 16). Page p slot s must land on the
-  // page's own rows p*6 + floor(s/16).
+  assert.equal(ATLAS_HEIGHT, 1296);
+  assert.ok(ATLAS_MAX_WIDTH <= WEBGL2_MIN_MAX_TEXTURE_SIZE);
+  assert.ok(ATLAS_HEIGHT <= WEBGL2_MIN_MAX_TEXTURE_SIZE);
+  // shader (M333): page = floor(g / 96), slot = g - page * 96,
+  // pageCol = page % 2, pageRow = floor(page / 2),
+  // col = pageCol * 16 + slot % 16, row = pageRow * 6 + floor(slot / 16).
+  // Page p slot s must land on its packed page rect, disjoint across pages.
+  const pageRects = [];
   for (let p = 0; p <= ATLAS_NATIVE_PAGE_MAX; p += 1) {
+    const layout = atlasPageLayout(p);
+    assert.equal(layout.colBand, p % ATLAS_PAGE_COLS);
+    assert.equal(layout.rowBand, Math.floor(p / ATLAS_PAGE_COLS));
+    assert.equal(layout.originX, (p % ATLAS_PAGE_COLS) * ATLAS_WIDTH);
+    assert.equal(layout.originY, Math.floor(p / ATLAS_PAGE_COLS) * ATLAS_BASE_HEIGHT);
+    pageRects.push([layout.originX, layout.originY, layout.originX + ATLAS_WIDTH, layout.originY + ATLAS_BASE_HEIGHT]);
     for (const slot of [0, 1, 15, 16, 26, 58, 94]) {
       const g = p * ATLAS_PAGE_SLOTS + slot;
-      assert.equal(g % ATLAS_COLS, slot % ATLAS_COLS);
-      assert.equal(Math.floor(g / ATLAS_COLS), p * ATLAS_BASE_ROWS + Math.floor(slot / ATLAS_COLS));
+      const pid = Math.floor(g / ATLAS_PAGE_SLOTS);
+      const s = g - pid * ATLAS_PAGE_SLOTS;
+      assert.equal(pid, p);
+      assert.equal(s, slot);
+      const pageCol = pid % ATLAS_PAGE_COLS;
+      const pageRow = Math.floor(pid / ATLAS_PAGE_COLS);
+      const col = pageCol * ATLAS_COLS + (s % ATLAS_COLS);
+      const row = pageRow * ATLAS_BASE_ROWS + Math.floor(s / ATLAS_COLS);
       const origin = glyphCellOrigin(g);
-      assert.equal(origin.x, (slot % ATLAS_COLS) * ATLAS_CELL_W);
-      assert.equal(origin.y, (p * ATLAS_BASE_ROWS + Math.floor(slot / ATLAS_COLS)) * ATLAS_CELL_H);
+      assert.equal(origin.col, col);
+      assert.equal(origin.row, row);
+      assert.equal(origin.x, col * ATLAS_CELL_W);
+      assert.equal(origin.y, row * ATLAS_CELL_H);
+      assert.ok(origin.x >= layout.originX && origin.x + ATLAS_CELL_W <= layout.originX + ATLAS_WIDTH);
+      assert.ok(origin.y >= layout.originY && origin.y + ATLAS_CELL_H <= layout.originY + ATLAS_BASE_HEIGHT);
     }
   }
+  for (let a = 0; a < pageRects.length; a += 1) {
+    for (let b = a + 1; b < pageRects.length; b += 1) {
+      const A = pageRects[a];
+      const B = pageRects[b];
+      const disjoint = A[2] <= B[0] || B[2] <= A[0] || A[3] <= B[1] || B[3] <= A[1];
+      assert.ok(disjoint, `pages ${a} and ${b} overlap`);
+    }
+  }
+  // Base page (page 0) keeps its exact 16x6 cell coordinates: 512x432 atlas.
+  assert.deepEqual(glyphCellOrigin(0), { col: 0, row: 0, x: 0, y: 0 });
+  assert.deepEqual(glyphCellOrigin(94), { col: 14, row: 5, x: 448, y: 360 });
   assert.equal(encodeAtlasGlyphIndex(0, 16), 16);
   assert.equal(encodeAtlasGlyphIndex(384, 17), 401);
   assert.equal(encodeAtlasGlyphIndex(384, -1), -1);
@@ -279,8 +329,9 @@ test('M318: ensureNativeGlyphPages bakes native pages at the device font and laz
     assert.equal(pageCalls.length, used.length, `page P=${page.P} baked every used glyph`);
     for (const call of pageCalls) {
       const slot = glyphSlotIndex(call.ch.charCodeAt(0));
-      const col = slot % ATLAS_COLS;
-      const row = page.pageIndex * ATLAS_BASE_ROWS + Math.floor(slot / ATLAS_COLS);
+      // M333: page p is packed at column band p % 2, row band floor(p / 2).
+      const col = (page.pageIndex % ATLAS_PAGE_COLS) * ATLAS_COLS + (slot % ATLAS_COLS);
+      const row = Math.floor(page.pageIndex / ATLAS_PAGE_COLS) * ATLAS_BASE_ROWS + Math.floor(slot / ATLAS_COLS);
       assert.equal(call.x, col * ATLAS_CELL_W + ATLAS_CELL_W / 2);
       assert.equal(call.y, row * ATLAS_CELL_H + ATLAS_RASTER_BASELINE);
       assert.equal(page.baked[slot], 1);
@@ -365,7 +416,9 @@ test('M318: prototype mount at DPR2 writes page-addressed AUX0 while logical box
     const plan = page.drawPlan.glyphMetrics.nativePlan;
     assert.equal(plan.ok, true);
     assert.equal(page.drawPlan.glyphMetrics.nativePagesState.pages.size, 4);
-    // M318-R1: the DPR2 preset plan needs 4 native pages => base + 4 pages = 2160 rows.
+    // M333: the DPR2 preset plan needs 4 native pages packed two per row band
+    // (base + 4 pages = 18 rows, 1024x1296).
+    assert.equal(page.glyphAtlasState.canvas.width, ATLAS_MAX_WIDTH, 'DPR2 plan allocates both page columns');
     assert.equal(page.glyphAtlasState.canvas.height, ATLAS_HEIGHT, 'DPR2 plan allocates all planned pages');
     assert.equal(res.info.kernelPathEvidence.glyphAtlasHeight, ATLAS_HEIGHT);
     assert.equal(res.info.kernelPathEvidence.glyphAtlasNativePageCount, 4);
@@ -461,29 +514,53 @@ test('M318-R1: atlas height follows the native page plan and clamps to MAX_TEXTU
   assert.equal(baseOnly.maxPageIndex, 0);
   assert.equal(atlasHeightForPlan(baseOnly), ATLAS_BASE_HEIGHT);
 
-  // Full preset plan on a desktop GL limit: base + 4 native pages = 2160px, unclamped.
+  // Full preset plan on a desktop GL limit: base + 4 native pages = 18 packed
+  // rows (1024x1296), unclamped.
   const full = resolveNativeGlyphPlan({ fontSizes: [16, 18, 20, 22, 24], dpr: 2, maxTextureSize: 16384 });
   assert.equal(full.maxPageIndex, 4);
   assert.equal(full.clampedByMaxTextureSize, false);
   assert.equal(atlasHeightForPlan(full), ATLAS_HEIGHT);
+  assert.equal(atlasWidthForPlan(full), ATLAS_MAX_WIDTH);
+  assert.equal(atlasHeightForPlan(full), 1296);
+  assert.equal(atlasWidthForPlan(full), 1024);
+  assert.ok(atlasHeightForPlan(full) <= 2048 && atlasWidthForPlan(full) <= 2048);
 
-  // WebGL2 guaranteed minimum MAX_TEXTURE_SIZE is 2048: a 2160px upload would fail
-  // (incomplete texture -> opaque glyph blocks), so the plan clamps to 3 native
-  // pages (base + 3 = 24 rows = 1728px <= 2048); 22px falls back to legacy geometry
-  // while 16/18/20px and the 24px base page keep native raster fidelity.
-  assert.equal(maxNativePagesForTextureSize(2048), 3);
+  // M333: the 2-column packing (1024x1296) fits the WebGL2 guaranteed minimum
+  // MAX_TEXTURE_SIZE 2048 on both axes, so all 4 native pages stay available and
+  // 22px keeps its native page (no legacy fallback, no clamp).
+  assert.equal(maxNativePagesForTextureSize(2048), 4);
   assert.equal(maxNativePagesForTextureSize(2160), 4);
   assert.equal(maxNativePagesForTextureSize(16384), 4);
   assert.equal(maxNativePagesForTextureSize(512), 0);
   assert.equal(maxNativePagesForTextureSize(511), -1);
   assert.equal(maxNativePagesForTextureSize(undefined), ATLAS_NATIVE_PAGE_MAX);
-  const clamped = resolveNativeGlyphPlan({ fontSizes: [16, 18, 20, 22, 24], dpr: 2, maxTextureSize: 2048 });
+  const atMin = resolveNativeGlyphPlan({ fontSizes: [16, 18, 20, 22, 24], dpr: 2, maxTextureSize: 2048 });
+  assert.equal(atMin.ok, true);
+  assert.equal(atMin.maxPageIndex, 4);
+  assert.equal(atMin.clampedByMaxTextureSize, false);
+  assert.equal(atMin.maxTextureSize, 2048);
+  assert.equal(atlasHeightForPlan(atMin), ATLAS_HEIGHT);
+  assert.equal(atlasWidthForPlan(atMin), ATLAS_MAX_WIDTH);
+  assert.ok(atlasHeightForPlan(atMin) <= 2048 && atlasWidthForPlan(atMin) <= 2048);
+  assert.equal(nativeGlyphPageForFontSize(atMin, 16).slotBase, 96);
+  assert.equal(nativeGlyphPageForFontSize(atMin, 20).slotBase, 288);
+  assert.equal(nativeGlyphPageForFontSize(atMin, 22).slotBase, 384, '22px keeps its native page at 2048');
+  assert.equal(nativeGlyphPageForFontSize(atMin, 24).slotBase, 0, '48px base page still fits');
+
+  // M333: a 1024 limit fits only two page row bands (2 columns x 2 bands = 4
+  // pages): the plan clamps to 3 native pages (1024x864 <= 1024) and 22px falls
+  // back to legacy geometry while 16/18/20px and the 24px base page stay native.
+  assert.equal(maxNativePagesForTextureSize(1024), 3);
+  assert.equal(maxNativePagesForTextureSize(1296), 4);
+  assert.equal(maxNativePagesForTextureSize(1295), 3);
+  const clamped = resolveNativeGlyphPlan({ fontSizes: [16, 18, 20, 22, 24], dpr: 2, maxTextureSize: 1024 });
   assert.equal(clamped.ok, true);
   assert.equal(clamped.maxPageIndex, 3);
   assert.equal(clamped.clampedByMaxTextureSize, true);
-  assert.equal(clamped.maxTextureSize, 2048);
-  assert.equal(atlasHeightForPlan(clamped), 24 * ATLAS_CELL_H);
-  assert.ok(atlasHeightForPlan(clamped) <= 2048);
+  assert.equal(clamped.maxTextureSize, 1024);
+  assert.equal(atlasHeightForPlan(clamped), 12 * ATLAS_CELL_H);
+  assert.equal(atlasWidthForPlan(clamped), ATLAS_MAX_WIDTH);
+  assert.ok(atlasHeightForPlan(clamped) <= 1024 && atlasWidthForPlan(clamped) <= 1024);
   assert.equal(nativeGlyphPageForFontSize(clamped, 16).slotBase, 96);
   assert.equal(nativeGlyphPageForFontSize(clamped, 20).slotBase, 288);
   assert.equal(nativeGlyphPageForFontSize(clamped, 22), null, 'clamped size falls back to legacy geometry');
@@ -495,21 +572,29 @@ test('M318-R1: atlas height follows the native page plan and clamps to MAX_TEXTU
   assert.equal(atlasHeightForPlan(tooSmall), ATLAS_BASE_HEIGHT);
 });
 
-test('M318-R1: u_atlasRect follows the dynamic height; buildGlyphAtlas allocates only planned pages', () => {
+test('M318-R1: u_atlasRect follows the dynamic dims; buildGlyphAtlas allocates only planned pages', () => {
   const base = atlasRectUniform(ATLAS_WIDTH, ATLAS_BASE_HEIGHT);
-  const full = atlasRectUniform(ATLAS_WIDTH, ATLAS_HEIGHT);
+  // M333: the full capacity atlas is two page columns wide (1024x1296).
+  const full = atlasRectUniform(ATLAS_MAX_WIDTH, ATLAS_HEIGHT);
   assert.deepEqual(base, [ATLAS_CELL_W / ATLAS_WIDTH, ATLAS_CELL_H / ATLAS_BASE_HEIGHT, 0.5 / ATLAS_WIDTH, 0.5 / ATLAS_BASE_HEIGHT]);
-  assert.equal(base[0], full[0]);
-  assert.equal(base[2], full[2]);
-  // Base-page cell texel mapping is height-independent: row r maps to the same
-  // texel coordinate in a 432px atlas and in a 2160px atlas, so DPR1 sampling is
-  // unchanged by the dynamic height.
+  assert.deepEqual(full, [ATLAS_CELL_W / ATLAS_MAX_WIDTH, ATLAS_CELL_H / ATLAS_HEIGHT, 0.5 / ATLAS_MAX_WIDTH, 0.5 / ATLAS_HEIGHT]);
+  // Cell texel-center mapping is dimension-independent: cell (col, row) maps to
+  // the same texel coordinates in the 512x432 DPR1 atlas and the 1024x1296
+  // capacity atlas, so DPR1/DPR2 sampling is unchanged by the packed dimensions.
   for (let row = 0; row < ATLAS_BASE_ROWS; row += 1) {
-    const expected0 = row * ATLAS_CELL_H + 0.5;
-    const expected1 = (row + 1) * ATLAS_CELL_H - 0.5;
+    const expectedY0 = row * ATLAS_CELL_H + 0.5;
+    const expectedY1 = (row + 1) * ATLAS_CELL_H - 0.5;
     for (const [rect, height] of [[base, ATLAS_BASE_HEIGHT], [full, ATLAS_HEIGHT]]) {
-      assert.ok(Math.abs((row * rect[1] + rect[3]) * height - expected0) < 1e-9);
-      assert.ok(Math.abs(((row + 1) * rect[1] - rect[3]) * height - expected1) < 1e-9);
+      assert.ok(Math.abs((row * rect[1] + rect[3]) * height - expectedY0) < 1e-9);
+      assert.ok(Math.abs(((row + 1) * rect[1] - rect[3]) * height - expectedY1) < 1e-9);
+    }
+  }
+  for (let col = 0; col < ATLAS_COLS; col += 1) {
+    const expectedX0 = col * ATLAS_CELL_W + 0.5;
+    const expectedX1 = (col + 1) * ATLAS_CELL_W - 0.5;
+    for (const [rect, width] of [[base, ATLAS_WIDTH], [full, ATLAS_MAX_WIDTH]]) {
+      assert.ok(Math.abs((col * rect[0] + rect[2]) * width - expectedX0) < 1e-9);
+      assert.ok(Math.abs(((col + 1) * rect[0] - rect[2]) * width - expectedX1) < 1e-9);
     }
   }
 
@@ -544,15 +629,31 @@ test('M318-R1: u_atlasRect follows the dynamic height; buildGlyphAtlas allocates
 
     const fullPlan = resolveNativeGlyphPlan({ fontSizes: [16, 18, 20, 22, 24], dpr: 2, maxTextureSize: 16384 });
     const dpr2 = buildGlyphAtlas(new Set(['1', '2']), { nativePlan: fullPlan });
+    assert.equal(dpr2.canvas.width, ATLAS_MAX_WIDTH, 'M333: two page columns are allocated for native pages');
     assert.equal(dpr2.canvas.height, ATLAS_HEIGHT);
+    assert.ok(dpr2.canvas.width <= 2048 && dpr2.canvas.height <= 2048);
+    assert.equal(dpr2.metrics.atlasWidth, ATLAS_MAX_WIDTH);
     assert.equal(dpr2.metrics.atlasRows, ATLAS_ROWS);
     assert.equal(dpr2.metrics.precomputedNativePlan, fullPlan);
 
-    const clampedPlan = resolveNativeGlyphPlan({ fontSizes: [16, 18, 20, 22, 24], dpr: 2, maxTextureSize: 2048 });
+    // M333: at the WebGL2 minimum 2048 the full 5-page plan still allocates the
+    // 1024x1296 capacity atlas (no clamp, 22px native keeps its page).
+    const minPlan = resolveNativeGlyphPlan({ fontSizes: [16, 18, 20, 22, 24], dpr: 2, maxTextureSize: WEBGL2_MIN_MAX_TEXTURE_SIZE });
+    assert.equal(minPlan.maxPageIndex, 4);
+    assert.equal(minPlan.clampedByMaxTextureSize, false);
+    const minBuilt = buildGlyphAtlas(new Set(['1', '2']), { nativePlan: minPlan });
+    assert.equal(minBuilt.canvas.width, ATLAS_MAX_WIDTH);
+    assert.equal(minBuilt.canvas.height, ATLAS_HEIGHT);
+    assert.ok(minBuilt.canvas.width <= 2048 && minBuilt.canvas.height <= 2048);
+    assert.equal(minBuilt.metrics.atlasRows, ATLAS_ROWS);
+
+    // A 1024 limit fits 4 pages (2 columns x 2 row bands) => 1024x864, 3 native pages.
+    const clampedPlan = resolveNativeGlyphPlan({ fontSizes: [16, 18, 20, 22, 24], dpr: 2, maxTextureSize: 1024 });
     const clamped = buildGlyphAtlas(new Set(['1', '2']), { nativePlan: clampedPlan });
-    assert.equal(clamped.canvas.height, 24 * ATLAS_CELL_H);
-    assert.ok(clamped.canvas.height <= 2048);
-    assert.equal(clamped.metrics.atlasRows, 24);
+    assert.equal(clamped.canvas.width, ATLAS_MAX_WIDTH);
+    assert.equal(clamped.canvas.height, 12 * ATLAS_CELL_H);
+    assert.ok(clamped.canvas.height <= 1024 && clamped.canvas.width <= 1024);
+    assert.equal(clamped.metrics.atlasRows, 12);
   } finally {
     if (prevDocument === undefined) delete globalThis.document;
     else globalThis.document = prevDocument;
@@ -587,7 +688,9 @@ test('M318-R1: snapKernelGlyphItem is idempotent on already page-addressed nativ
       assert.equal(twice.glyphIndex, once.glyphIndex, `${node.id} slot ${q}: page index is not double-encoded`);
       if (active) {
         assert.equal(once.glyphIndex, native.atlasSlotBase + baseSlot);
-        assert.ok(once.glyphIndex < ATLAS_ROWS * ATLAS_COLS, 'page index stays inside the capacity atlas');
+        // M333: page-addressed indexes range over page*ATLAS_PAGE_SLOTS + slot
+        // for the 5 packed pages (4 native + base), not a linear 30-row grid.
+        assert.ok(once.glyphIndex < ATLAS_PAGE_MAX * ATLAS_PAGE_SLOTS, 'page index stays inside the packed page capacity');
         assert.equal(decodeAtlasGlyphIndex(once.glyphIndex), baseSlot);
       } else {
         assert.equal(once.glyphIndex, -1);
@@ -731,9 +834,10 @@ test('M318-R1: MAX_TEXTURE_SIZE guard clamps native pages, sizes the atlas and u
     return comp.bindings.get(name);
   };
 
-  // WebGL2 guaranteed minimum MAX_TEXTURE_SIZE = 2048: 2160px would fail
-  // texImage2D; clamp to 3 native pages (1728px), keep 16/18/20px native and
-  // fall back to legacy geometry for 22px, then push the actual u_atlasRect.
+  // WebGL2 guaranteed minimum MAX_TEXTURE_SIZE = 2048: M333 packs the 5 pages
+  // into 1024x1296 (both axes <= 2048), so all 4 native pages stay available —
+  // 22px keeps its native page (no legacy fallback, no clamp) — and u_atlasRect
+  // follows the 1024x1296 canvas.
   {
     const gl = makeGuardFakeGl(2048);
     withFakeDomGl(gl, 2, (makeCanvas) => {
@@ -743,14 +847,46 @@ test('M318-R1: MAX_TEXTURE_SIZE guard clamps native pages, sizes the atlas and u
       assert.equal(res.ok, true);
       const plan = page.drawPlan.glyphMetrics.nativePlan;
       assert.equal(plan.maxTextureSize, 2048);
-      assert.equal(plan.maxPageIndex, 3, 'base + 3 native pages fit 2048');
+      assert.equal(plan.maxPageIndex, 4, 'base + 4 native pages fit 2048 with 2-column packing');
+      assert.equal(plan.clampedByMaxTextureSize, false);
+      assert.equal(page.drawPlan.glyphMetrics.nativePagesState.pages.size, 4);
+      assert.equal(page.glyphAtlasState.canvas.width, ATLAS_MAX_WIDTH);
+      assert.equal(page.glyphAtlasState.canvas.height, ATLAS_HEIGHT);
+      assert.ok(page.glyphAtlasState.canvas.width <= 2048 && page.glyphAtlasState.canvas.height <= 2048);
+      assert.equal(res.info.kernelPathEvidence.glyphAtlasWidth, ATLAS_MAX_WIDTH);
+      assert.equal(res.info.kernelPathEvidence.glyphAtlasHeight, ATLAS_HEIGHT);
+      assert.equal(res.info.kernelPathEvidence.glyphAtlasNativePageCount, 4);
+      assert.equal(res.info.kernelPathEvidence.glyphAtlasMaxTextureSize, 2048);
+      assert.equal(res.info.kernelPathEvidence.glyphAtlasNativePlanClampedByMaxTextureSize, false);
+      const crowns = findBinding(page, 'hud', 'leftCrowns');
+      assert.equal(crowns.geometry.native, true, '22px stays native at 2048');
+      assert.equal(crowns.geometry.atlasSlotBase, 384, '22px is native page 4');
+      const level = findBinding(page, 'hand-0', 'level');
+      assert.equal(level.geometry.native, true, '16px stays on its native page');
+      assert.equal(level.geometry.atlasSlotBase, 96);
+      const rectCalls = gl.calls.uniform4f.filter((c) => c.loc === 'u_atlasRect');
+      assert.ok(rectCalls.length >= 1);
+      assert.deepEqual(rectCalls.at(-1).v, atlasRectUniform(ATLAS_MAX_WIDTH, ATLAS_HEIGHT));
+    });
+  }
+
+  // M333 clamp coverage: a 1024 limit fits 4 pages (1024x864) => 3 native pages,
+  // 16/18/20px stay native and 22px falls back to legacy geometry.
+  {
+    const gl = makeGuardFakeGl(1024);
+    withFakeDomGl(gl, 2, (makeCanvas) => {
+      const page = createMountIRPageApi({ kernelMode: 'prototype', canvas: makeCanvas() });
+      const res = page.mountIR(bundle, instances);
+      assert.equal(res.ok, true);
+      const plan = page.drawPlan.glyphMetrics.nativePlan;
+      assert.equal(plan.maxPageIndex, 3, 'base + 3 native pages fit 1024');
       assert.equal(plan.clampedByMaxTextureSize, true);
       assert.equal(page.drawPlan.glyphMetrics.nativePagesState.pages.size, 3);
-      assert.equal(page.glyphAtlasState.canvas.height, 24 * ATLAS_CELL_H);
-      assert.ok(page.glyphAtlasState.canvas.height <= 2048);
-      assert.equal(res.info.kernelPathEvidence.glyphAtlasHeight, 24 * ATLAS_CELL_H);
+      assert.equal(page.glyphAtlasState.canvas.width, ATLAS_MAX_WIDTH);
+      assert.equal(page.glyphAtlasState.canvas.height, 12 * ATLAS_CELL_H);
+      assert.ok(page.glyphAtlasState.canvas.width <= 1024 && page.glyphAtlasState.canvas.height <= 1024);
+      assert.equal(res.info.kernelPathEvidence.glyphAtlasHeight, 12 * ATLAS_CELL_H);
       assert.equal(res.info.kernelPathEvidence.glyphAtlasNativePageCount, 3);
-      assert.equal(res.info.kernelPathEvidence.glyphAtlasMaxTextureSize, 2048);
       assert.equal(res.info.kernelPathEvidence.glyphAtlasNativePlanClampedByMaxTextureSize, true);
       assert.equal(findBinding(page, 'hud', 'leftCrowns').geometry.native, undefined, '22px falls back to legacy geometry');
       const level = findBinding(page, 'hand-0', 'level');
@@ -758,17 +894,18 @@ test('M318-R1: MAX_TEXTURE_SIZE guard clamps native pages, sizes the atlas and u
       assert.equal(level.geometry.atlasSlotBase, 96);
       const rectCalls = gl.calls.uniform4f.filter((c) => c.loc === 'u_atlasRect');
       assert.ok(rectCalls.length >= 1);
-      assert.deepEqual(rectCalls.at(-1).v, atlasRectUniform(ATLAS_WIDTH, 24 * ATLAS_CELL_H));
+      assert.deepEqual(rectCalls.at(-1).v, atlasRectUniform(ATLAS_MAX_WIDTH, 12 * ATLAS_CELL_H));
     });
   }
 
-  // DPR1: base-only 512x432 atlas (M315 footprint), legacy geometry, 432px u_atlasRect.
+  // DPR1: base-only 512x432 atlas (M315/M318-R1 footprint, byte-identical), legacy geometry, 432px u_atlasRect.
   {
     const gl = makeGuardFakeGl(2048);
     withFakeDomGl(gl, 1, (makeCanvas) => {
       const page = createMountIRPageApi({ kernelMode: 'prototype', canvas: makeCanvas() });
       const res = page.mountIR(bundle, instances);
       assert.equal(res.ok, true);
+      assert.equal(page.glyphAtlasState.canvas.width, ATLAS_WIDTH);
       assert.equal(page.glyphAtlasState.canvas.height, ATLAS_BASE_HEIGHT);
       assert.equal(page.drawPlan.glyphMetrics.nativePlan, undefined, 'odd DPR leaves geometry metrics legacy');
       assert.equal(page.glyphAtlasState.nativePlan.ok, false);
@@ -782,7 +919,8 @@ test('M318-R1: MAX_TEXTURE_SIZE guard clamps native pages, sizes the atlas and u
   }
 
   // Live renderer whose MAX_TEXTURE_SIZE could not be read (0/null): fail safe
-  // to the WebGL2 guaranteed minimum 2048 rather than allocating 2160 unguarded.
+  // to the WebGL2 guaranteed minimum 2048, where the packed 1024x1296 fulfils
+  // the full 4-native-page plan unclamped.
   {
     assert.equal(WEBGL2_MIN_MAX_TEXTURE_SIZE, 2048);
     const gl = makeGuardFakeGl(0);
@@ -792,13 +930,14 @@ test('M318-R1: MAX_TEXTURE_SIZE guard clamps native pages, sizes the atlas and u
       const res = page.mountIR(bundle, instances);
       assert.equal(res.ok, true);
       assert.equal(page.glyphAtlasState.maxTextureSize, WEBGL2_MIN_MAX_TEXTURE_SIZE);
-      assert.equal(page.drawPlan.glyphMetrics.nativePlan.maxPageIndex, 3);
-      assert.equal(page.drawPlan.glyphMetrics.nativePlan.clampedByMaxTextureSize, true);
-      assert.equal(page.glyphAtlasState.canvas.height, 24 * ATLAS_CELL_H);
+      assert.equal(page.drawPlan.glyphMetrics.nativePlan.maxPageIndex, 4);
+      assert.equal(page.drawPlan.glyphMetrics.nativePlan.clampedByMaxTextureSize, false);
+      assert.equal(page.glyphAtlasState.canvas.width, ATLAS_MAX_WIDTH);
+      assert.equal(page.glyphAtlasState.canvas.height, ATLAS_HEIGHT);
     });
   }
 
-  // Desktop GL limit: full 4 native pages (2160px) and the matching u_atlasRect.
+  // Desktop GL limit: full 4 native pages (1024x1296 packed) and the matching u_atlasRect.
   {
     const gl = makeGuardFakeGl(16384);
     withFakeDomGl(gl, 2, (makeCanvas) => {
@@ -808,11 +947,12 @@ test('M318-R1: MAX_TEXTURE_SIZE guard clamps native pages, sizes the atlas and u
       const plan = page.drawPlan.glyphMetrics.nativePlan;
       assert.equal(plan.maxPageIndex, 4);
       assert.equal(plan.clampedByMaxTextureSize, false);
+      assert.equal(page.glyphAtlasState.canvas.width, ATLAS_MAX_WIDTH);
       assert.equal(page.glyphAtlasState.canvas.height, ATLAS_HEIGHT);
       assert.equal(res.info.kernelPathEvidence.glyphAtlasNativePlanClampedByMaxTextureSize, false);
       const rectCalls = gl.calls.uniform4f.filter((c) => c.loc === 'u_atlasRect');
       assert.ok(rectCalls.length >= 1);
-      assert.deepEqual(rectCalls.at(-1).v, atlasRectUniform(ATLAS_WIDTH, ATLAS_HEIGHT));
+      assert.deepEqual(rectCalls.at(-1).v, atlasRectUniform(ATLAS_MAX_WIDTH, ATLAS_HEIGHT));
     });
   }
 });
