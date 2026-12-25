@@ -101,17 +101,28 @@ function finiteOr(value, fallback) {
   return typeof value === 'number' && Number.isFinite(value) ? value : fallback;
 }
 
+const REPLACEMENT_CODE_POINT = 0xfffd;
+
+function normalizeSurrogate(key) {
+  return typeof key === 'number' && key >= 0xd800 && key <= 0xdfff ? REPLACEMENT_CODE_POINT : key;
+}
+
+function normalizeCp(value) {
+  const n = normalizeCodePoint(value);
+  return n >= 0 ? normalizeSurrogate(n) : -1;
+}
+
 function normalizeCodePointOrKey(cp) {
   if (typeof cp === 'string') {
     if (cp.length === 0) return -1;
     const first = cp.codePointAt(0);
     const units = first > 0xffff ? 2 : 1;
     if (cp.length !== units) return cp;
-    return first;
+    return normalizeSurrogate(first);
   }
   const n = normalizeCodePoint(cp);
-  if (n >= 0) return n;
-  if (typeof cp === 'number' && Number.isFinite(cp)) return Math.trunc(cp);
+  if (n >= 0) return normalizeSurrogate(n);
+  if (typeof cp === 'number' && Number.isFinite(cp)) return normalizeSurrogate(Math.trunc(cp));
   return -1;
 }
 
@@ -613,8 +624,8 @@ export class GlyphAtlasTable {
       return this._fillResult(false, ATLAS_OVERFLOW.CAPACITY_EXCEEDED, ATLAS_RESULT_CODE.CAPACITY_EXCEEDED, null, page, page, true, pageSwitched, fromPage);
     }
 
-    const cpNorm = normalizeCodePoint(rawCp);
-    const codePointValue = cpNorm >= 0 ? cpNorm : (typeof keyCp === 'number' ? keyCp : 0);
+    const cpNorm = normalizeCp(rawCp);
+    const codePointValue = cpNorm >= 0 ? cpNorm : (typeof keyCp === 'number' ? normalizeSurrogate(keyCp) : 0);
     const advanceFromTable = this._lookupAdvanceOnly(fk, codePointValue);
     const record = {
       key: makeGlyphAtlasKey(fk, keyCp, bucket, subkey),
@@ -743,7 +754,7 @@ export class GlyphAtlasTable {
       cp = q.codePoint !== undefined ? q.codePoint : (q.cp !== undefined ? q.cp : q.ch);
       bucket = q.sizeBucketPx !== undefined ? q.sizeBucketPx : this.sizeBucketOf(q.fontSizePx || 0);
     }
-    const cpNorm = normalizeCodePoint(cp);
+    const cpNorm = normalizeCp(cp);
     const normCp = cpNorm >= 0 ? cpNorm : cp;
     const normBucket = bucket !== undefined ? bucket : 0;
     const meta = this._queryGlyphSource(fk, normCp, normBucket, fontKeyIdOrQuery);
@@ -767,15 +778,14 @@ export class GlyphAtlasTable {
     return this.resolveFromGlyphSource(fontKeyIdOrQuery, codePoint, sizeBucketPx);
   }
 
+  // Explicit-sizeBucketPx calls are exact-bucket only (miss -> null) so a
+  // wrong-size glyph is never substituted; omit the bucket for any-bucket.
   getGlyph(fontKeyId, codePoint, sizeBucketPx) {
     if (sizeBucketPx !== undefined) {
-      const direct = this.lookup(fontKeyId, codePoint, sizeBucketPx);
-      if (direct) return direct;
+      return this.lookup(fontKeyId, codePoint, sizeBucketPx);
     }
     const byBucket = this._bucketMapFor(fontKeyId, normalizeCodePointOrKey(codePoint), false);
     if (byBucket && byBucket.size > 0) {
-      const exact = sizeBucketPx !== undefined ? byBucket.get(sizeBucketPx) : undefined;
-      if (exact) return exact;
       return byBucket.values().next().value || null;
     }
     return null;
@@ -825,7 +835,7 @@ export class GlyphAtlasTable {
       value = codePoint;
       fk = this.defaultFontKeyId;
     }
-    const normCp = normalizeCodePoint(cp);
+    const normCp = normalizeCp(cp);
     const num = Number(value);
     if (normCp < 0 || !Number.isFinite(num)) return false;
     let inner = this._advanceMap.get(fk);
@@ -865,7 +875,7 @@ export class GlyphAtlasTable {
             if (this.registerAdvance(k, cpRaw, Number(adv))) count += 1;
           }
         } else if (typeof v === 'number') {
-          const cpNorm = normalizeCodePoint(k);
+          const cpNorm = normalizeCp(k);
           if (cpNorm >= 0) {
             if (this.registerAdvance(fk, cpNorm, v)) count += 1;
           } else if (typeof k === 'string' && k.includes('\0')) {
@@ -894,11 +904,11 @@ export class GlyphAtlasTable {
         const v = source[key];
         if (v && typeof v === 'object' && !ArrayBuffer.isView(v)) {
           for (const sub of Object.keys(v)) {
-            const cp = normalizeCodePoint(/^\d+$/.test(sub) ? Number(sub) : sub);
+            const cp = normalizeCp(/^\d+$/.test(sub) ? Number(sub) : sub);
             if (cp >= 0 && this.registerAdvance(key, cp, Number(v[sub]))) count += 1;
           }
         } else {
-          const cp = normalizeCodePoint(/^\d+$/.test(key) ? Number(key) : key);
+          const cp = normalizeCp(/^\d+$/.test(key) ? Number(key) : key);
           if (cp >= 0 && this.registerAdvance(fk, cp, Number(v))) count += 1;
         }
       }
@@ -913,7 +923,7 @@ export class GlyphAtlasTable {
       cp = fontKeyId;
       fk = this.defaultFontKeyId;
     }
-    const normCp = normalizeCodePoint(cp);
+    const normCp = normalizeCp(cp);
     if (normCp < 0) return undefined;
     const direct = this._lookupAdvanceOnly(fk, normCp);
     if (direct !== undefined) return direct;
@@ -1016,8 +1026,8 @@ export class GlyphAtlasTable {
   }
 
   _setKernPair(fk, left, right, value) {
-    const l = normalizeCodePoint(left);
-    const r = normalizeCodePoint(right);
+    const l = normalizeCp(left);
+    const r = normalizeCp(right);
     if (l < 0 || r < 0 || !Number.isFinite(value)) return false;
     let inner = this._kernExplicit.get(fk);
     if (!inner) { inner = new Map(); this._kernExplicit.set(fk, inner); }
@@ -1034,8 +1044,8 @@ export class GlyphAtlasTable {
       l = b;
       r = c;
     }
-    const ln = normalizeCodePoint(l);
-    const rn = normalizeCodePoint(r);
+    const ln = normalizeCp(l);
+    const rn = normalizeCp(r);
     if (ln < 0 || rn < 0) return 0;
     const pairKey = ln * 0x110000 + rn;
     const inner = this._kernExplicit.get(fk);
@@ -1063,6 +1073,10 @@ export class GlyphAtlasTable {
     return glyphAtlasBatchKey(page, options);
   }
 
+  // Data-only reset: records, indexes, page counts, fixed ids, explicit
+  // advance/kerning tables. Generation binding (_epoch/_metricsRev),
+  // per-page limits (_pageLimits) and the registered advance source are
+  // configuration and survive clear() (legacy behavior; pinned by M134-D1/D2/D3).
   clear() {
     this._records.length = 0;
     this._index.clear();
@@ -1071,6 +1085,9 @@ export class GlyphAtlasTable {
     this._pageCounts.clear();
     this._activePage = 0;
     this._fixedIds.clear();
+    this._nextFixedId = 1;
+    this._advanceMap.clear();
+    this._kernExplicit.clear();
   }
 }
 

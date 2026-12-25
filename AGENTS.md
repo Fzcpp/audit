@@ -13,24 +13,35 @@
 3. [`docs/00-VISION-AND-BOUNDARIES.md`](docs/00-VISION-AND-BOUNDARIES.md)（愿景、与 typora 关系、H1–H8 不可让渡硬边界、统一硬门数字、性能账本与防回潮红线）。
 4. [`docs/01-ARCHITECTURE-OVERVIEW.md`](docs/01-ARCHITECTURE-OVERVIEW.md)（数据流、模块目录单向依赖、adapter 接口、INV-01～20 不变量）。
 5. [`docs/DECISIONS.md`](docs/DECISIONS.md)（ADR-001～ADR-023 拍板理由、被否方案与可推翻条件；特别注意 **ADR-021** 已取代 ADR-002 中「不移植 Rust、仅外部引用 `layout_kernel.wasm`」的约定并修订 ADR-010 外部 ABI 外壳；**ADR-022** 已将 `Fzcpp/audit` 与 `Fzcpp/audit-lab` 转为 GitHub 公开开源仓、修订 ADR-001/H7 私有定位并把 `audit-lab` 以 `games/audit-lab` 子模块接入总站 `main`；**ADR-023** 记录用户出差前明确授予的持续自治高并行推进授权，取代方案 A 的「MS1 后停机等待审核」条款）。
-6. 当前进展、工程操作与证据台账：[`docs/09-CURRENT-STATUS-AND-ROADMAP.md`](docs/09-CURRENT-STATUS-AND-ROADMAP.md)、[`docs/10-ENGINEERING-HANDBOOK.md`](docs/10-ENGINEERING-HANDBOOK.md)、[`docs/11-EVIDENCE-LEDGER.md`](docs/11-EVIDENCE-LEDGER.md)（若本 worktree 已合入则阅读）。
+6. 当前进展、工程操作、证据台账与 PR 工作流：[`docs/09-CURRENT-STATUS-AND-ROADMAP.md`](docs/09-CURRENT-STATUS-AND-ROADMAP.md)、[`docs/10-ENGINEERING-HANDBOOK.md`](docs/10-ENGINEERING-HANDBOOK.md)、[`docs/11-EVIDENCE-LEDGER.md`](docs/11-EVIDENCE-LEDGER.md)、[`docs/12-WORKFLOW-PR-FLOW.md`](docs/12-WORKFLOW-PR-FLOW.md)（若本 worktree 已合入则阅读）。
 7. 与你任务相关的专题文档：`02`～`08`（精确文件名见下方白名单）。
 
 ### 单一事实源与冲突裁决
 
 - **硬边界与统一数字**：以 `00` §3（H1–H8）与 §4/§5 的硬门和账本为准；里程碑执行细节与报告 schema 在 `06` 展开，但 `06` 不得把 `00` 已定的容差/阈值放宽。
-- **跨文档统一文件名（交叉链接与新建文档只能用这 13 篇 `docs/*.md` 精确文件名，即 00～11 与 `DECISIONS.md`）**：
-  `00-VISION-AND-BOUNDARIES.md`、`01-ARCHITECTURE-OVERVIEW.md`、`02-IR-SPEC-AND-SLOTS.md`、`03-RENDERING-AND-BATCHING.md`、`04-LAYOUT-AND-TEXT-PIPELINE.md`、`05-DOM-BRIDGE-AND-FALLBACK.md`、`06-QUALITY-GATES-AND-MILESTONES.md`、`07-WEIXIN-PLATFORM-CONSTRAINTS.md`、`08-BASELINE-DIVERGENCES.md`、`09-CURRENT-STATUS-AND-ROADMAP.md`、`10-ENGINEERING-HANDBOOK.md`、`11-EVIDENCE-LEDGER.md`、`DECISIONS.md`；外加根级 `README.md` 与 `AGENTS.md`（共 13 篇 `docs/*.md` + 2 份入口文件）。其中 `09`/`10`/`11` 是用户/Chief 明确批准新增的文档，原「白名单 10 篇」口径作废。除这 13 篇外**禁止**自造 `12-*.md`、`IR-SPEC.md`、`overview.md` 等未登记文件名，也不要创建本表之外的文档（除非用户/Chief 再次明确批准）。
+- **跨文档统一文件名（交叉链接与新建文档只能用这 14 篇 `docs/*.md` 精确文件名，即 00～12 与 `DECISIONS.md`）**：
+  `00-VISION-AND-BOUNDARIES.md`、`01-ARCHITECTURE-OVERVIEW.md`、`02-IR-SPEC-AND-SLOTS.md`、`03-RENDERING-AND-BATCHING.md`、`04-LAYOUT-AND-TEXT-PIPELINE.md`、`05-DOM-BRIDGE-AND-FALLBACK.md`、`06-QUALITY-GATES-AND-MILESTONES.md`、`07-WEIXIN-PLATFORM-CONSTRAINTS.md`、`08-BASELINE-DIVERGENCES.md`、`09-CURRENT-STATUS-AND-ROADMAP.md`、`10-ENGINEERING-HANDBOOK.md`、`11-EVIDENCE-LEDGER.md`、`12-WORKFLOW-PR-FLOW.md`、`DECISIONS.md`；外加根级 `README.md` 与 `AGENTS.md`（共 14 篇 `docs/*.md` + 2 份入口文件）。其中 `09`/`10`/`11` 是用户/Chief 明确批准新增的文档，`12-WORKFLOW-PR-FLOW.md` 是用户于 2026-12-25 明确要求新增的 PR 协作工作流文档。除这 14 篇外**禁止**自造 `13-*.md`、`IR-SPEC.md`、`overview.md` 等未登记文件名，也不要创建本表之外的文档（除非用户/Chief 再次明确批准）。
 - **代码引用行号基准**：所有 `src/`、`compat/`、`layout-kernel/`、`tools/`、`perf-cases/`、`conformance/` 开头的 `路径:行号` 一律相对 typora 仓根、锁定基线 **`c8b2f0486828f30492b4a9345bcd1f486a4a868e`（短 sha `c8b2f04`）**，并在引用前于只读目录 `D:/Projects2027/lowpoly-game/typora-wt-audit` 打开核对；游戏代码写 `games/<id>/...:行号`。禁止抄旧报告里已过期的行号（例如基线里字形 `metaOf` 在 `text-batch.js:74` 而非旧报告的 `:89`，`bitmapForCanvas` 在 `scene.js:281`，`url` 背景新数组 `setClip` 在 `src/gl/renderer.js:4618` 而非 `scene.js`）。
 - **判定集与 npm 数字**：基线 `c8b2f04` 的 `conformance/cases.json` 实测 **208 例 / `next=221`**【代码实证】；线上 `switch-lab`/Pages 停在 199 例（历史发布版 `03776d2`）。禁止把根 `AGENTS.md` 的 136、子仓旧 `docs/` 文首的 136/192/198 或过渡期的 199/202/206 当成当前 `c8b2f04` 判定集计数；引用历史测试通过数时必须写明当时 commit。
 - **证据分层标签**：所有关键论断必须标【代码实证】、【估算/推断】或【未证实待验】之一。静态代码能证明的事实标【代码实证】，未跑浏览器验证的动态行为附注「未做浏览器动态复现」；推算收益标【估算/推断】；未在干净窗/模拟器/真机跑出的性能与像素结果标【未证实待验】并指明里程碑。禁止空话套话、禁止承诺未验证的微信真机流畅（`00` H5）。
+
+### 1A. PR 协作工作流（2026-12-25 起生效，GitHub Flow 精简版）
+
+完整流程以 [`docs/12-WORKFLOW-PR-FLOW.md`](docs/12-WORKFLOW-PR-FLOW.md) 为单一事实源；要点：
+
+1. **唯一长期分支 `main`**（`Fzcpp/audit`，已开启分支保护：仅 PR、必需检查 `scope-guard` + `directed-tests`、禁强推禁删除、合并后自动删分支）。**不设 `dev` 分支**——单仓单包无独立生产流水线，本地 Tower 集成分支已承担缓冲；曾建远端 `dev` 已删除。
+2. **短命分支**：`feat/<mission>-<slug>`、`fix/<slug>`、`docs/<slug>`、`chore/<slug>`，从 `main` 切出，合并后自动删除；里程碑才按需切 `release/<milestone>`，紧急修复切 `hotfix/<slug>`。
+3. **PR 生命周期**：Draft PR → Ready → 独立评审（结论同步为 PR 评论）→ 必需检查全绿 + `review-clean` 标签 → 串行合并 → 自动删分支。PR 模板（`.github/pull_request_template.md`）必填 mission、scope、基线 commit、定向测试命令与真实退出码、硬门未改声明与证据分层标签。
+4. **标签语义**：`coding`（在途）/ `review-needed`（待评审）/ `changes-requested`（返工）/ `review-clean`（评审 clean）/ `ready-to-merge`（可进队列）/ `ci-failing`（CI 红）/ `blocked`（阻断）。同一 GitHub 账号不能 approve 自己的 PR，第一阶段以 `review-clean` 标签门 + 独立评审记录为准入；独立 bot 账号原生 Approve 双人评审为后续升级项。
+5. **合并队列**：Tower 串行合并（一次一个 merge）在过渡期充当合并队列；GitHub REST API 的 merge-queue 端点当前计划不支持（实测 404）。合并后由 Chief 或评审通过的 `tools/pr-gate/pr-bridge.mjs --apply` 执行同步。
+6. **过渡期 worker 纪律**：worker 仍只在 Tower worktree 明确 pathspec 提交并 `tower.complete`，**不得直接 push、不得直接开 PR**；由 Tower 评审合并到本地集成分支，再由 Chief 按 §7 同步并推送。待 `pr-bridge`（M198 阶段二）交卷并通过评审后，再切到 PR 驱动的推送/评论/标签自动化；切换时同步更新本文件与 `docs/12-WORKFLOW-PR-FLOW.md`。
 
 ## 2. 文件 scope 与工作树纪律
 
 1. **先确认工作目录**：每个会话开始先运行 `pwd` 和 `git rev-parse --show-toplevel`，确认自己在分配的 Tower worktree（形如 `D:/Projects2027/lowpoly-game/.tower/worktrees/wt-N`）。所有新建/修改文件路径必须在**本 worktree 内的相对路径** `audit/...` 下。**绝对禁止**写主工作树的 `D:/Projects2027/lowpoly-game/audit`（主检出的 `audit/` 在本地还维护指向 `Fzcpp/audit` 的独立 `.git`，写它会绕过 Tower 评审直接污染工作树）。
 2. **严格文件白名单**：只创建/修改你当前 mission 或任务单 `Scope` 列出的文件，其他文件（包括同目录下其他 agent 负责的文档）**一个字都不动**。不要顺手「修复」scope 外的拼写、格式化或过期数字——发现 scope 外问题用 `tower.finding` 记录或通过 `tower.send` 报给 tower，由负责该文件的 owner 修改。
 3. **`package.json` 保护**：`scripts.test` 固定为 `'node --test'`。后续 agent 新增测试只需在 `test/` 下新建 `<feature>.test.mjs`，**不要为了挂新测试去改 `package.json` 的 `scripts.test` 列表**（`node --test` 会自动发现测试文件），避免多 agent 抢改 `package.json` 冲突。修改 `package.json` 任何字段都必须确认它在你的 scope 内。
-4. **并行期 `npm test` 兼容性**：在测试里校验文档存在性时，只强制断言**本任务负责创建的文件**与立项基础文档（`00`～`08`、`DECISIONS.md`）存在；对并行期新增文档 `09`/`10`/`11` 采用「存在则校验非空、未落盘不报错」，对其他并行 agent 负责的文件校验链接拼写属于 13 篇白名单即可，不要在合并前因别的分支文件尚未出现而让 `npm test` 失败。
+4. **并行期 `npm test` 兼容性**：在测试里校验文档存在性时，只强制断言**本任务负责创建的文件**与立项基础文档（`00`～`08`、`DECISIONS.md`）存在；对并行期新增文档 `09`/`10`/`11`/`12` 采用「存在则校验非空、未落盘不报错」，对其他并行 agent 负责的文件校验链接拼写属于 14 篇白名单即可，不要在合并前因别的分支文件尚未出现而让 `npm test` 失败。
 
 ### 2A. 已合入代码模块地图与协作禁区
 
@@ -227,7 +238,7 @@
    - 不提交 `out/`、`verify-output/`、`.cache/`、`node_modules/`、`*.log`、截图或测试生成的大 JSON；`.gitignore` 只忽略本地产物不忽略源码/docs。
    - 在 worktree 内确认 `git ls-files --stage audit`（对已跟踪项）mode 为 `100644` 普通文件，不是 `160000` gitlink；若发现 `audit/.git` 意外出现在你的 worktree（正常不应出现），不要 stage `audit` 目录，改为逐个文件显式 `git add audit/<file>` 并排查原因。
    - 提交后记录 `git rev-parse HEAD` 写入汇报。
-3. **不 push、不开 PR**：不要 push 到 `origin`（`Fzcpp/lowpoly-game`）、不要建 GitHub PR、不要直接 push 到 `https://github.com/Fzcpp/audit.git`。本地提交完成后调用 `tower.complete({ report })`；Tower 独立评审后合并进本地 `tower-base-20261224`，由 Chief 统一镜像发布到公开开源仓 `Fzcpp/audit`（ADR-001/022）。`audit` 引擎发布不适用根仓 gitlink 规则（`audit` 无根仓 gitlink）；`audit-lab` 子模块 gitlink 规则仅适用于 Chief 按 ADR-022 在根仓发布分支执行 `games/audit-lab` 接入。
+3. **不 push、不开 PR（过渡期仍生效；PR Flow 目标态由 Chief/桥脚本执行）**：worker 不要 push 到 `origin`（`Fzcpp/lowpoly-game`）、不要建 GitHub PR、不要直接 push 到 `https://github.com/Fzcpp/audit.git`。本地提交完成后调用 `tower.complete({ report })`；Tower 独立评审后合并进本地 `tower-base-20261224`，由 Chief（或评审通过的 `tools/pr-gate/pr-bridge.mjs --apply`）按 [`docs/12-WORKFLOW-PR-FLOW.md`](docs/12-WORKFLOW-PR-FLOW.md) 统一镜像发布到公开开源仓 `Fzcpp/audit`（ADR-001/022），并在 PR Flow 切换后以 `main` 唯一长期主干 + 短命分支 + PR 必需检查 + 串行合并队列运作。`audit` 引擎发布不适用根仓 gitlink 规则（`audit` 无根仓 gitlink）；`audit-lab` 子模块 gitlink 规则仅适用于 Chief 按 ADR-022 在根仓发布分支执行 `games/audit-lab` 接入。
 
 ## 8. Tower 协作与汇报协议
 

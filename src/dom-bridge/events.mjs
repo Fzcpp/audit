@@ -135,10 +135,17 @@ function getRawCollection(target, type, create) {
     }
     return entry || null;
   }
-  let entry = s.map[type];
+  // Own-property reads only: '__proto__'/'constructor' types must not resolve
+  // to inherited Object.prototype members (which silently swallowed records).
+  let entry = Object.prototype.hasOwnProperty.call(s.map, type) ? s.map[type] : undefined;
   if (!entry && create) {
     entry = [];
-    s.map[type] = entry;
+    Object.defineProperty(s.map, type, {
+      value: entry,
+      writable: true,
+      enumerable: true,
+      configurable: true,
+    });
   }
   return entry || null;
 }
@@ -424,7 +431,9 @@ export function removeAllListenersW3C(target, type) {
   } else {
     const types = type !== undefined ? [type] : Object.keys(s.map);
     for (const t of types) {
-      const col = s.map[t];
+      // Own-property reads only (same rule as getRawCollection): inherited
+      // collections belong to the store's prototype, not to this target.
+      const col = Object.prototype.hasOwnProperty.call(s.map, t) ? s.map[t] : undefined;
       if (col) for (const raw of Array.from(col || [])) if (raw && typeof raw === 'object') raw.removed = true;
       delete s.map[t];
     }
@@ -554,6 +563,8 @@ export function dispatchEventW3C(target, event, pathNodes) {
     defaultPrevented: !!evt.defaultPrevented,
     passiveDepth: 0,
     active: true,
+    firstListenerError: null,
+    hasListenerError: false,
   };
 
   // Preserve prior own property descriptors / field values so reuse leaves no residue.
@@ -662,6 +673,14 @@ export function dispatchEventW3C(target, event, pathNodes) {
       if (meta.passive) state.passiveDepth += 1;
       try {
         invokeListener(meta.handler, node, evt);
+      } catch (err) {
+        // Chrome reports listener exceptions and keeps dispatching the
+        // remaining listeners; remember only the first and surface it after
+        // dispatch completes (pure-JS callers have no global error channel).
+        if (!state.hasListenerError) {
+          state.hasListenerError = true;
+          state.firstListenerError = err;
+        }
       } finally {
         if (meta.passive) state.passiveDepth -= 1;
       }
@@ -704,7 +723,6 @@ export function dispatchEventW3C(target, event, pathNodes) {
       }
     }
 
-    return !state.defaultPrevented;
   } finally {
     state.active = false;
     activeDispatchDepth -= 1;
@@ -742,6 +760,8 @@ export function dispatchEventW3C(target, event, pathNodes) {
       try { evt.immediatePropagationStopped = false; } catch { /* read-only */ }
     }
   }
+  if (state.hasListenerError) throw state.firstListenerError;
+  return !state.defaultPrevented;
 }
 
 // Create a minimal pure-JS event-target node wired to addEventListenerW3C / dispatchEventW3C.

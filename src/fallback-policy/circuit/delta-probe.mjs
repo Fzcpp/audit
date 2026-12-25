@@ -557,6 +557,12 @@ export class DirtyProbeLayout {
     const m = this._readAndMergeRanges(ranges, 'collectFromDirtyRanges', poolByteOffset);
     if (m === 0) { out.length = 0; return out; }
     if (!reuseStamp) this._nextStamp();
+    return this._appendMergedRanges(table, out, m, reuseStamp);
+  }
+
+  _appendMergedRanges(table, out, m, reuseStamp = false) {
+    if (m === 0) return out;
+    if (!reuseStamp) this._nextStamp();
     const sArr = this._rangeS;
     const eArr = this._rangeE;
     const n = table.count;
@@ -610,8 +616,9 @@ export class DirtyProbeLayout {
         }
       }
     }
-    out.length = w;
-    for (let k = 0; k < w; k += 1) out[k] = scratch[k];
+    const baseLen = reuseStamp ? out.length : 0;
+    for (let k = 0; k < w; k += 1) out[baseLen + k] = scratch[k];
+    out.length = baseLen + w;
     this.stats.binarySearchSteps += steps;
     this.stats.strideVisits += visits;
     this.stats.emittedSlots += emitted;
@@ -648,7 +655,10 @@ export class DirtyProbeLayout {
     for (const region of Object.keys(map)) {
       const norm = normalizeRegion(region);
       if (!norm) continue;
-      this._appendRanges(map[region], this._byRegion[norm], out, true, 0);
+      const ranges = map[region];
+      if (ranges == null || (Array.isArray(ranges) && ranges.length === 0) || (ArrayBuffer.isView(ranges) && ranges.length === 0)) continue;
+      const m = this._readAndMergeRanges(ranges, 'collectFromRegionRanges', 0);
+      this._appendMergedRanges(this._byRegion[norm], out, m, true);
     }
     return out;
   }
@@ -851,7 +861,7 @@ export class DirtyProbeLayout {
       const len = iterable.length;
       for (let i = 0; i < len; i += 1) {
         const item = iterable[i];
-        if (typeof item === 'number' && item >= 0 && item < maxIdx) {
+        if (Number.isInteger(item) && item >= 0 && item < maxIdx) {
           if (seen[item] !== stamp) { seen[item] = stamp; scratch[w] = slotIds[item]; w += 1; }
         } else {
           throw new RangeError(`Slot index out of range [0, ${maxIdx}): ${String(item)}`);
@@ -859,7 +869,7 @@ export class DirtyProbeLayout {
       }
     } else {
       for (const item of iterable) {
-        if (typeof item === 'number' && item >= 0 && item < maxIdx) {
+        if (Number.isInteger(item) && item >= 0 && item < maxIdx) {
           if (seen[item] !== stamp) { seen[item] = stamp; scratch[w] = slotIds[item]; w += 1; }
         } else if (typeof item === 'string' && map.has(item)) {
           const idx = map.get(item);

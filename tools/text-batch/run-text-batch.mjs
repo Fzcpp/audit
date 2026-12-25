@@ -17,20 +17,103 @@ import os from 'node:os';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { createRequire } from 'node:module';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const AUDIT_DIR = path.resolve(__dirname, '..', '..');
 const PROTO_DIR = path.join(AUDIT_DIR, 'prototypes', 'text-batch');
+const DEFAULT_REPORT_DIR = path.join(AUDIT_DIR, 'reports', 'text-batch');
+
+export const USAGE = `Usage: node tools/text-batch/run-text-batch.mjs [--local|--remote] [--report-dir <dir>] [--help]
+
+Modes:
+  (default) / --remote  Copy the prototype to audit-tencent and run it there under
+                        /usr/local/bin/audit-with-browser-lock, then pull the report back.
+  --local               Run the browser probe in this process (Linux audit host).
+  --help, -h            Print this help and exit 0.
+
+Options:
+  --report-dir <dir>    Directory for JSON/PNG artifacts. Accepts --report-dir=<dir>.
+                        Falls back to $TEXT_BATCH_REPORT_DIR, then audit/reports/text-batch/.
+                        Trial runs must pass an explicit temporary directory.
+Exit codes: 0 = help or successful run, 1 = runtime failure, 2 = usage error.`;
+
+function usageError(message) {
+  const err = new Error(message);
+  err.code = 'E_USAGE';
+  return err;
+}
+
+function expandLeadingTilde(p) {
+  if (p === '~') return os.homedir();
+  if (p.startsWith(`~${path.sep}`) || p.startsWith('~/')) {
+    return path.join(os.homedir(), p.slice(2));
+  }
+  return p;
+}
+
+export function resolveReportDir({ cliDir = null, envDir = null, defaultDir = DEFAULT_REPORT_DIR, cwd = process.cwd() } = {}) {
+  const chosen = cliDir || envDir || defaultDir;
+  return path.resolve(cwd, expandLeadingTilde(chosen));
+}
+
+export function parseRunnerArgs(argv = process.argv.slice(2), env = process.env) {
+  let mode = 'remote';
+  let cliDir = null;
+  let help = false;
+  for (let i = 0; i < argv.length; i += 1) {
+    const arg = argv[i];
+    if (arg === '--local') {
+      mode = 'local';
+    } else if (arg === '--remote') {
+      mode = 'remote';
+    } else if (arg === '--help' || arg === '-h') {
+      help = true;
+    } else if (arg === '--report-dir') {
+      const next = argv[i + 1];
+      if (next === undefined || next === '' || next.startsWith('-')) {
+        throw usageError('--report-dir requires a directory value\n' + USAGE);
+      }
+      cliDir = next;
+      i += 1;
+    } else if (arg.startsWith('--report-dir=')) {
+      const value = arg.slice('--report-dir='.length);
+      if (!value) throw usageError('--report-dir requires a directory value\n' + USAGE);
+      cliDir = value;
+    } else {
+      throw usageError(`unknown argument: ${arg}\n` + USAGE);
+    }
+  }
+  const envDir = typeof env?.TEXT_BATCH_REPORT_DIR === 'string' && env.TEXT_BATCH_REPORT_DIR !== ''
+    ? env.TEXT_BATCH_REPORT_DIR
+    : null;
+  return { mode, help, cliDir, reportDir: resolveReportDir({ cliDir, envDir }) };
+}
+
+export function resolveStaticFile(rawPathname, rootDir = PROTO_DIR) {
+  let decoded;
+  try {
+    decoded = decodeURIComponent(rawPathname || '/');
+  } catch {
+    return null;
+  }
+  if (decoded.includes('\0')) return null;
+  const rel = decoded.replace(/^\/+/, '') || 'index.html';
+  const full = path.resolve(rootDir, rel);
+  if (full === rootDir) return path.join(rootDir, 'index.html');
+  if (!full.startsWith(`${rootDir}${path.sep}`)) return null;
+  return full;
+}
+
 const CLI_ARGS = process.argv.slice(2);
-const reportDirArgIndex = CLI_ARGS.indexOf('--report-dir');
-const REPORT_DIR = reportDirArgIndex >= 0 && CLI_ARGS[reportDirArgIndex + 1]
-  ? path.resolve(CLI_ARGS[reportDirArgIndex + 1])
-  : (process.env.TEXT_BATCH_REPORT_DIR
-    ? path.resolve(process.env.TEXT_BATCH_REPORT_DIR)
-    : path.join(AUDIT_DIR, 'reports', 'text-batch'));
-const REPORT_JSON = path.join(REPORT_DIR, 'text-batch-results.json');
-const REPORT_ENV_JSON = path.join(REPORT_DIR, 'environment.json');
+let REPORT_DIR = DEFAULT_REPORT_DIR;
+let REPORT_JSON = path.join(REPORT_DIR, 'text-batch-results.json');
+let REPORT_ENV_JSON = path.join(REPORT_DIR, 'environment.json');
+function setReportDir(dir) {
+  REPORT_DIR = dir;
+  REPORT_JSON = path.join(REPORT_DIR, 'text-batch-results.json');
+  REPORT_ENV_JSON = path.join(REPORT_DIR, 'environment.json');
+}
 
 const REMOTE_HOST = process.env.AUDIT_REMOTE_HOST || 'audit-tencent';
 const REMOTE_NODE_MODULES = '/opt/audit-runner-tools/node_modules';
@@ -101,9 +184,8 @@ function startStaticServer() {
   return new Promise((resolve, reject) => {
     const server = http.createServer((req, res) => {
       const url = new URL(req.url || '/', 'http://127.0.0.1');
-      const rel = decodeURIComponent(url.pathname).replace(/^\/+/, '') || 'index.html';
-      const full = path.resolve(PROTO_DIR, rel);
-      if (!full.startsWith(`${PROTO_DIR}${path.sep}`) && full !== path.join(PROTO_DIR, 'index.html')) {
+      const full = resolveStaticFile(url.pathname, PROTO_DIR);
+      if (full === null) {
         res.writeHead(403);
         res.end('forbidden');
         return;
@@ -853,8 +935,24 @@ function runRemoteOrchestrated() {
 }
 
 function main() {
-  const argv = CLI_ARGS;
-  if (argv.includes('--local')) {
+  let parsed;
+  try {
+    parsed = parseRunnerArgs(CLI_ARGS, process.env);
+  } catch (err) {
+    if (err && err.code === 'E_USAGE') {
+      console.error(err.message);
+      process.exitCode = 2;
+      return undefined;
+    }
+    throw err;
+  }
+  if (parsed.help) {
+    console.log(USAGE);
+    process.exitCode = 0;
+    return undefined;
+  }
+  setReportDir(parsed.reportDir);
+  if (parsed.mode === 'local') {
     return runLocalBrowser().then((res) => {
       console.log(JSON.stringify({ ok: true, gates: res.gates }, null, 2));
     }).catch((err) => {
@@ -863,6 +961,17 @@ function main() {
     });
   }
   runRemoteOrchestrated();
+  return undefined;
 }
 
-main();
+const isMainModule = (() => {
+  try {
+    return process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href;
+  } catch {
+    return false;
+  }
+})();
+
+if (isMainModule) {
+  main();
+}

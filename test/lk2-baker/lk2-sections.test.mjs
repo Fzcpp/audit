@@ -243,7 +243,8 @@ test('decodeLk2Sections rejects bad strides, out-of-range frames, overlapping sl
       { sectionType: SEC_LK2_VARINT5_SLOTS, flags: 0, elementStride: rows.slotStride, elementCount: rows.slotRows.length, bytes: new Uint8Array(slotI32.buffer, 0, rows.slotRows.length * 16).slice() },
     ];
     const all = [...baseSections, ...extra].sort((a, b) => a.sectionType - b.sectionType);
-    return new Uint8Array(buildContainer({ sections: all, schemaHash: baseContainer.schemaHash })).buffer;
+    // 本用例专门构造 stride 与目录/字节不一致的坏包喂给 decodeLk2Sections 拒绝层，须显式放行 buildContainer 默认强校验
+    return new Uint8Array(buildContainer({ allowInconsistentStrideCount: true, sections: all, schemaHash: baseContainer.schemaHash })).buffer;
   };
 
   assert.throws(() => decodeLk2Sections(buildWith((r) => { r.dirStride = 32; })), /stride/);

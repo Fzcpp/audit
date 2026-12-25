@@ -961,6 +961,31 @@ test('external v2.rs protocol constants and encoder order remain aligned', (t) =
   assert.equal(STYLE_FIELD_KEYS[89], 'zIndex');
 });
 
+test('M153 adversarial: lone-surrogate font hashing follows wire replacement and sparse arrays reject honestly', () => {
+  const loneHigh = { fontFamily: '\ud800abc' };
+  const replacement = { fontFamily: '\ufffdabc' };
+  assert.equal(computeFontMetricsKey(loneHigh), computeFontMetricsKey(replacement));
+  assert.equal(computeFontMetricsId(loneHigh), computeFontMetricsId(replacement));
+  assert.equal(computeFontMetricsId({ fontFamily: '\udc00x' }), computeFontMetricsId({ fontFamily: '\ufffdx' }));
+  assert.equal(computeFontMetricsId({ fontFamily: 'a\ud800' }), computeFontMetricsId({ fontFamily: 'a\ufffd' }));
+  const pairKey = computeFontMetricsKey({ fontFamily: '\ud800\udc00' });
+  assert.ok(pairKey.includes('\\ud800\\udc00'), `valid pair must keep double escape, got ${pairKey}`);
+  assert.notEqual(computeFontMetricsId({ fontFamily: '\ud800\udc00' }), computeFontMetricsId({ fontFamily: '\ufffd\ufffd' }));
+
+  const recordBytes = encodeStyleRecord({ fontFamily: '\ud800abc' });
+  const validated = validateTypedStyleRecord(recordBytes);
+  assert.equal(validated.fontMetricsId, computeFontMetricsId(replacement));
+
+  const sparseInline = [{ kind: 'element', nodeId: 1 }, , { kind: 'element', nodeId: 2 }];
+  const normalized = normalizeTextBundle({ inline: sparseInline });
+  assert.equal(normalized.inline.length, 3);
+  assert.equal(0 in normalized.inline, true);
+  assert.equal(1 in normalized.inline, false);
+  assert.equal(2 in normalized.inline, true);
+  assertThrowsCode(() => encodeTextBundle({ inline: sparseInline }), 'INVALID_TYPE', /sparse|inline/i);
+  assertThrowsCode(() => normalizeDeltaOps((() => { const a = new Array(2); a[1] = { op: 'SetStyle', nodeId: 1, styleId: 1 }; return a; })()), 'INVALID_TYPE', /ops\[0\]/);
+});
+
 test('src/lk2 is browser-safe: no Node builtin imports, no eval/new Function, only local imports', () => {
   const lk2Dir = path.join(AUDIT_DIR, 'src', 'lk2');
   const files = readdirSync(lk2Dir).filter((name) => name.endsWith('.mjs')).sort();

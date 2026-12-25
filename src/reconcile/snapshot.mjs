@@ -13,11 +13,12 @@ function enc(value) {
   return `${s.length}:${s}`;
 }
 
-export function collectNodeRefs(root, options = {}) {
+export function collectNodeRefs(root, options) {
+  const opts = options && typeof options === 'object' ? options : {};
   const out = [];
-  const elementsOnly = options.elementsOnly === true;
-  const textsOnly = options.textsOnly === true;
-  const maxDepth = options.maxDepth === undefined ? Infinity : options.maxDepth;
+  const elementsOnly = opts.elementsOnly === true;
+  const textsOnly = opts.textsOnly === true;
+  const maxDepth = opts.maxDepth === undefined ? Infinity : opts.maxDepth;
   if (!root || !Array.isArray(root.children)) return out;
   const visit = (node, depth) => {
     if (!node || depth > maxDepth) return;
@@ -32,13 +33,15 @@ export function collectNodeRefs(root, options = {}) {
   return out;
 }
 
-export function collectElementRefs(root, options = {}) {
-  return collectNodeRefs(root, { ...options, elementsOnly: true });
+export function collectElementRefs(root, options) {
+  const opts = options && typeof options === 'object' ? options : {};
+  return collectNodeRefs(root, { ...opts, elementsOnly: true });
 }
 
-export function indexNodesById(root, options = {}) {
+export function indexNodesById(root, options) {
+  const opts = options && typeof options === 'object' ? options : {};
   const map = new Map();
-  if (options.includeRoot === true && root && root.id) map.set(root.id, root);
+  if (opts.includeRoot === true && root && root.id) map.set(root.id, root);
   for (const node of collectNodeRefs(root)) {
     if (node && typeof node.id === 'string' && node.id) map.set(node.id, node);
   }
@@ -90,17 +93,18 @@ export function treeDepth(root) {
 // All strings are length-prefixed so concatenation is unambiguous. Attributes and
 // style declarations are sorted by name and classes are de-duplicated/sorted, so
 // attribute order and class order do not change the fingerprint.
-export function treeFingerprint(root, options = {}) {
-  const includeText = options.includeText !== false;
-  const includeAttrs = options.includeAttrs !== false;
-  const includeClasses = options.includeClasses !== false;
-  const includeStyle = options.includeStyle !== false;
-  const includeKey = options.includeKey === true;
-  const projectText = typeof options.projectText === 'function' ? options.projectText : null;
-  const nodeProject = typeof options.nodeProject === 'function' ? options.nodeProject : null;
-  const attrFilter = typeof options.attrFilter === 'function' ? options.attrFilter : null;
-  const classFilter = typeof options.classFilter === 'function' ? options.classFilter : null;
-  const styleFilter = typeof options.styleFilter === 'function' ? options.styleFilter : null;
+export function treeFingerprint(root, options) {
+  const opts = options && typeof options === 'object' ? options : {};
+  const includeText = opts.includeText !== false;
+  const includeAttrs = opts.includeAttrs !== false;
+  const includeClasses = opts.includeClasses !== false;
+  const includeStyle = opts.includeStyle !== false;
+  const includeKey = opts.includeKey === true;
+  const projectText = typeof opts.projectText === 'function' ? opts.projectText : null;
+  const nodeProject = typeof opts.nodeProject === 'function' ? opts.nodeProject : null;
+  const attrFilter = typeof opts.attrFilter === 'function' ? opts.attrFilter : null;
+  const classFilter = typeof opts.classFilter === 'function' ? opts.classFilter : null;
+  const styleFilter = typeof opts.styleFilter === 'function' ? opts.styleFilter : null;
 
   let out = '';
   const visit = (node, path, siblingIndex) => {

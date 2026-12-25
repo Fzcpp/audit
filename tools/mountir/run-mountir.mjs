@@ -43,7 +43,29 @@ const MIME = Object.freeze({
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
-function parseArgs(argv) {
+function requireValue(argv, index, flag) {
+  const value = argv[index + 1];
+  if (value === undefined || value.startsWith('--')) {
+    throw new Error(`${flag} requires a value`);
+  }
+  return value;
+}
+
+function requireNonNegativeInt(argv, index, flag) {
+  const raw = requireValue(argv, index, flag);
+  if (!/^\d+$/.test(raw)) throw new Error(`${flag} requires a non-negative integer, got: ${raw}`);
+  return Number.parseInt(raw, 10);
+}
+
+function requirePositiveInt(argv, index, flag) {
+  const raw = requireValue(argv, index, flag);
+  if (!/^\d+$/.test(raw) || Number.parseInt(raw, 10) <= 0) {
+    throw new Error(`${flag} requires a positive integer, got: ${raw}`);
+  }
+  return Number.parseInt(raw, 10);
+}
+
+export function parseArgs(argv) {
   const args = {
     lockPollMs: 10000,
     lockMaxWaitMs: 15 * 60 * 1000,
@@ -54,16 +76,30 @@ function parseArgs(argv) {
   };
   for (let i = 0; i < argv.length; i += 1) {
     const t = argv[i];
-    if (t === '--lock-poll-ms') args.lockPollMs = Number.parseInt(argv[++i], 10);
-    else if (t === '--lock-max-wait-ms') args.lockMaxWaitMs = Number.parseInt(argv[++i], 10);
-    else if (t === '--chrome') args.chromePath = argv[++i];
+    if (t === '--lock-poll-ms') { args.lockPollMs = requirePositiveInt(argv, i, '--lock-poll-ms'); i += 1; }
+    else if (t === '--lock-max-wait-ms') { args.lockMaxWaitMs = requireNonNegativeInt(argv, i, '--lock-max-wait-ms'); i += 1; }
+    else if (t === '--chrome') { args.chromePath = requireValue(argv, i, '--chrome'); i += 1; }
     else if (t === '--remote-linux') args.remoteLinux = true;
-    else if (t === '--out-dir') args.outDir = path.resolve(argv[++i]);
-    else if (t === '--tools-node-modules') args.toolsNodeModules = argv[++i];
+    else if (t === '--out-dir') { args.outDir = path.resolve(requireValue(argv, i, '--out-dir')); i += 1; }
+    else if (t === '--tools-node-modules') { args.toolsNodeModules = requireValue(argv, i, '--tools-node-modules'); i += 1; }
     else if (t === '--help' || t === '-h') args.help = true;
     else throw new Error(`unknown argument ${t}`);
   }
   return args;
+}
+
+export function parsePostProcessArgs(argv) {
+  const postIdx = argv.indexOf('--post-process-only');
+  if (postIdx < 0) return null;
+  const raw = argv[postIdx + 1];
+  if (raw === undefined || raw.startsWith('--')) {
+    throw new Error('--post-process-only requires the results JSON path as the next argument');
+  }
+  const outIdx = argv.indexOf('--out-dir');
+  if (outIdx < 0) {
+    throw new Error('--post-process-only requires --out-dir <dir>');
+  }
+  return { rawPath: path.resolve(raw), outDir: path.resolve(requireValue(argv, outIdx, '--out-dir')) };
 }
 
 function gitCommonDir() {
@@ -757,10 +793,9 @@ function computePostChecks(results) {
 }
 
 async function main() {
-  const postIdx = process.argv.indexOf('--post-process-only');
-  if (postIdx >= 0) {
-    const rawPath = process.argv[postIdx + 1];
-    const outDir = path.resolve(process.argv[process.argv.indexOf('--out-dir') + 1]);
+  const postProcess = parsePostProcessArgs(process.argv);
+  if (postProcess) {
+    const { rawPath, outDir } = postProcess;
     const results = JSON.parse(fs.readFileSync(rawPath, 'utf8'));
     const md = computePostChecks(results);
     fs.mkdirSync(outDir, { recursive: true });

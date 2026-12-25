@@ -1,0 +1,94 @@
+# PR Gate — 第一阶段仓库侧门禁（外层仓 audit/.github/workflows/，同步到内层仓 Fzcpp/audit 后即仓库根 .github/workflows/pr-gate.yml）
+#
+# 触发：pull_request 目标分支 main/dev。GitHub Flow 约定分支角色：
+#   main = 生产（仅合入经评审 PR）；dev = 集成入口（短命 feat/fix/audit 分支先在此汇合再晋升 main）。
+#   本 workflow 两路触发，合并准入见 tools/pr-gate/README.md（第一阶段为 review-clean 标签门 + 本门双 job 全绿）。
+#
+# 两个 job：
+#   scope-guard     读取 PR diff 文件清单与 PR 正文 Scope 段，超出声明 scope 或混入污染类文件直接失败。
+#   directed-tests  按改动路径映射到对应 test/ 子目录，单进程（--test-concurrency=1）执行，透传真实退出码；无映射跑 smoke。
+#
+# 路径过滤：仅 src/**、tools/**、test/**、.github/**、crates/**、kernel/** 触发（纯 docs/reports 变更不在本门范围，避免无关 PR 全量空跑）。
+# 注意：路径过滤在本文件写内层仓根相对形式（src/** 等）。若 workflows/ 被同步到外层 tower 仓的 audit/ 前缀之下，
+# 需保持触发过滤与仓库根一致；第一阶段以同步到内层仓 Fzcpp/audit 为准（路径写法依据见 tools/pr-gate/README.md）。
+
+name: PR Gate
+
+on:
+  pull_request:
+    branches: [main, dev]
+    types: [opened, synchronize, reopened]
+    paths:
+      - 'src/**'
+      - 'tools/**'
+      - 'test/**'
+      - '.github/**'
+      - 'crates/**'
+      - 'kernel/**'
+
+permissions:
+  contents: read
+  pull-requests: read
+
+jobs:
+  scope-guard:
+    name: scope-guard
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout（浅克隆取 base/head 兼容取数，完整 diff 由 gh api 读取）
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: 读取 PR 文件清单与正文 Scope 段并执行 scope-guard
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          PR_BODY: ${{ github.event.pull_request.body }}
+          PR_BASE_REF: ${{ github.event.pull_request.base.ref }}
+          PR_HEAD_REF: ${{ github.event.pull_request.head.ref }}
+        run: |
+          set -euo pipefail
+          # 取数优先级：gh api 的 PR 文件清单 > git diff base...head 兜底；正文经环境变量传入后写临时文件供脚本解析。
+          if gh api "repos/${{ github.repository }}/pulls/${PR_NUMBER}/files" --paginate --jq '.[].filename' > pr-files.txt 2>/dev/null && [ -s pr-files.txt ]; then
+            echo "[pr-gate] 文件清单来源：gh api"
+          else
+            echo "[pr-gate] 文件清单来源：git diff ${PR_BASE_REF}...${PR_HEAD_REF}"
+            git diff --name-only "${PR_BASE_REF}...${PR_HEAD_REF}" > pr-files.txt
+          fi
+          printf '%s' "${PR_BODY:-}" > pr-body.txt
+          cat pr-files.txt
+          echo "[pr-gate] base=${PR_BASE_REF} head=${PR_HEAD_REF}"
+          node tools/pr-gate/scope-check.mjs --files-file pr-files.txt --body-file pr-body.txt
+
+  directed-tests:
+    name: directed-tests
+    runs-on: ubuntu-latest
+    needs: scope-guard
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      - name: 读取 PR 文件清单并执行定向测试（单进程，透传真实退出码）
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          PR_BASE_REF: ${{ github.event.pull_request.base.ref }}
+          PR_HEAD_REF: ${{ github.event.pull_request.head.ref }}
+        run: |
+          set -euo pipefail
+          if gh api "repos/${{ github.repository }}/pulls/${PR_NUMBER}/files" --paginate --jq '.[].filename' > pr-files.txt 2>/dev/null && [ -s pr-files.txt ]; then
+            echo "[pr-gate] 文件清单来源：gh api"
+          else
+            echo "[pr-gate] 文件清单来源：git diff ${PR_BASE_REF}...${PR_HEAD_REF}"
+            git diff --name-only "${PR_BASE_REF}...${PR_HEAD_REF}" > pr-files.txt
+          fi
+          cat pr-files.txt
+          node tools/pr-gate/directed-tests.mjs --files-file pr-files.txt

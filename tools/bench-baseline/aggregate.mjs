@@ -35,8 +35,14 @@ function isFiniteNum(v) {
   return typeof v === 'number' && Number.isFinite(v);
 }
 
+function resolveMaxLoadPct(value) {
+  return isFiniteNum(value) && value >= 0
+    ? Math.min(value, DEFAULT_WINDOW_POLICY.maxLoadPct)
+    : DEFAULT_WINDOW_POLICY.maxLoadPct;
+}
+
 export function partitionSamples(records, options = {}) {
-  const maxLoadPct = options.maxLoadPct ?? DEFAULT_WINDOW_POLICY.maxLoadPct;
+  const maxLoadPct = resolveMaxLoadPct(options?.maxLoadPct);
   const kept = [];
   const excluded = [];
   for (const r of records || []) {
@@ -46,9 +52,10 @@ export function partitionSamples(records, options = {}) {
       if (r.excluded === true) reasons.push(`explicit-excluded:${r.excludeReason || 'unspecified'}`);
       if (r.assertOk !== true) reasons.push('assertOk-false');
       if (r.targetVisibleEnd !== true) reasons.push('targetVisibleEnd-false');
-      if (!r.peak || !isFiniteNum(Number(r.peak.frameMs))) reasons.push('peak-frameMs-missing');
+      if (!r.peak || !isFiniteNum(r.peak.frameMs)) reasons.push('peak-frameMs-missing');
       const loadPct = r.loadPct;
-      if (isFiniteNum(loadPct) && loadPct >= maxLoadPct) reasons.push(`loadPct>=${maxLoadPct}`);
+      if (loadPct !== null && loadPct !== undefined && !isFiniteNum(loadPct)) reasons.push('loadPct-invalid');
+      else if (isFiniteNum(loadPct) && loadPct >= maxLoadPct) reasons.push(`loadPct>=${maxLoadPct}`);
       if (!FOUR_BLOCKS.includes(r.block)) reasons.push('unknown-block');
     }
     if (reasons.length) excluded.push({ sampleId: r?.sampleId ?? null, block: r?.block ?? null, reasons });
@@ -255,7 +262,11 @@ export function validateFourBlockAggregate(aggregate, options = {}) {
       problems.push(`${block}: perSampleMaxAbsIdentityResidual too large (${b.perSampleMaxAbsIdentityResidual})`);
     }
     if (options.checkMinimums !== false) {
-      const minN = (options.minSampleCounts || DEFAULT_WINDOW_POLICY.minSampleCounts)[block] ?? 0;
+      const defaultMin = DEFAULT_WINDOW_POLICY.minSampleCounts[block] ?? 0;
+      const providedMin = (options.minSampleCounts || {})[block];
+      const minN = (typeof providedMin === 'number' && Number.isInteger(providedMin) && providedMin >= 0)
+        ? Math.max(defaultMin, providedMin)
+        : defaultMin;
       if (b.sampleCount < minN) problems.push(`${block}: sampleCount ${b.sampleCount} < minimum ${minN}`);
     }
   }

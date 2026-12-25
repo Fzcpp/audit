@@ -195,8 +195,130 @@ export function buildCustomTtf(options = {}) {
   }
   if (kernEntries.length > 0) tables.push(['kern', buildKernFormat0(kernEntries)]);
 
+  if (options.gsubLigature === true) tables.push(['GSUB', buildGsubLigaAndCcmp(cpToGlyph)]);
+  if (options.gsubLigatureFFI === true) tables.push(['GSUB', buildGsubLigaFFI(cpToGlyph)]);
+  if (options.cmapFormat === 0 || options.cmapFormat === 6) {
+    tables[0] = ['cmap', options.cmapFormat === 0 ? buildCmapFormat0() : buildCmapFormat6()];
+  }
+
   return assembleSfnt(tables, 0);
 }
+
+function buildCmapFormat0() {
+  const sub = new Uint8Array(262);
+  const dv = new DataView(sub.buffer);
+  dv.setUint16(2, 262);
+  sub[6 + 65] = 1;
+  sub[6 + 86] = 2;
+  return bytesOf((b) => {
+    pushU16(b, 0); pushU16(b, 2);
+    pushU16(b, 0); pushU16(b, 3); pushU32(b, 20);
+    pushU16(b, 3); pushU16(b, 1); pushU32(b, 20);
+    b.push(...sub);
+  });
+}
+
+function buildCmapFormat6() {
+  const sub = bytesOf((b) => {
+    pushU16(b, 6); pushU16(b, 14); pushU16(b, 0);
+    pushU16(b, 65); pushU16(b, 2);
+    pushU16(b, 1); pushU16(b, 2);
+  });
+  return bytesOf((b) => {
+    pushU16(b, 0); pushU16(b, 2);
+    pushU16(b, 0); pushU16(b, 3); pushU32(b, 20);
+    pushU16(b, 3); pushU16(b, 1); pushU32(b, 20);
+    b.push(...sub);
+  });
+}
+
+function buildGsubLigaAndCcmp(cpToGlyph) {
+  const gA = cpToGlyph.get(65) || 1;
+  const gV = cpToGlyph.get(86) || 2;
+  const scriptList = bytesOf((b) => {
+    pushU16(b, 1); b.push(...ascii('dflt')); pushU16(b, 8);
+    pushU16(b, 4); pushU16(b, 0); pushU16(b, 0); pushU16(b, 0xffff);
+    pushU16(b, 2); pushU16(b, 0); pushU16(b, 1);
+  });
+  const featureList = bytesOf((b) => {
+    pushU16(b, 2);
+    b.push(...ascii('ccmp')); pushU16(b, 14);
+    b.push(...ascii('liga')); pushU16(b, 20);
+    pushU16(b, 0); pushU16(b, 1); pushU16(b, 1);
+    pushU16(b, 0); pushU16(b, 1); pushU16(b, 0);
+  });
+  const ligSub = bytesOf((b) => {
+    pushU16(b, 1); pushU16(b, 8); pushU16(b, 1); pushU16(b, 14);
+    pushU16(b, 1); pushU16(b, 1); pushU16(b, 1); pushU16(b, 1);
+    pushU16(b, 4); pushU16(b, 4); pushU16(b, 2); pushU16(b, gV);
+  });
+  const lookup0 = bytesOf((b) => {
+    pushU16(b, 4); pushU16(b, 0); pushU16(b, 1); pushU16(b, 8);
+    b.push(...ligSub);
+  });
+  const ctxSub = bytesOf((b) => {
+    pushU16(b, 1); pushU16(b, 8); pushU16(b, 1); push_u16_helper(b, 14);
+    pushU16(b, 1); pushU16(b, 1); pushU16(b, 1); pushU16(b, 1);
+    pushU16(b, 4); pushU16(b, 2); pushU16(b, 0); pushU16(b, gV);
+  });
+  const lookup1 = bytesOf((b) => {
+    pushU16(b, 5); pushU16(b, 0); pushU16(b, 1); pushU16(b, 8);
+    b.push(...ctxSub);
+  });
+  const lookupList = bytesOf((b) => {
+    pushU16(b, 2); pushU16(b, 6); pushU16(b, 38);
+    b.push(...lookup0); b.push(...lookup1);
+  });
+  return bytesOf((b) => {
+    pushU16(b, 1); pushU16(b, 0);
+    pushU16(b, 10); pushU16(b, 32); pushU16(b, 58);
+    b.push(...scriptList); b.push(...featureList); b.push(...lookupList);
+  });
+}
+
+function buildGsubLigaFFI(cpToGlyph) {
+  const gF = cpToGlyph.get(102) || 1;
+  const gI = cpToGlyph.get(105) || 2;
+  const gLig = Math.max(gF, gI) + 1;
+  const scriptList = bytesOf((b) => {
+    pushU16(b, 1); b.push(...ascii('dflt')); pushU16(b, 8);
+    pushU16(b, 4); pushU16(b, 0); pushU16(b, 0); pushU16(b, 0xffff);
+    pushU16(b, 2); pushU16(b, 0); pushU16(b, 1);
+  });
+  const featureList = bytesOf((b) => {
+    pushU16(b, 2);
+    b.push(...ascii('ccmp')); pushU16(b, 14);
+    b.push(...ascii('liga')); pushU16(b, 20);
+    pushU16(b, 0); pushU16(b, 1); pushU16(b, 1);
+    pushU16(b, 0); pushU16(b, 1); pushU16(b, 0);
+  });
+  // LigatureSubst format 1: coverage=[gF], one set at +14 (2+2+2+2+6=14)
+  // holding a single 3-component ligature f+f+i -> gLig (record: ligGlyph,
+  // componentCount=3, components=[gF,gI]). No ff/fi pair rules exist, so an
+  // adjacent-pair probe can never see this substitution; only the full
+  // triple matches (M124 R2 P1).
+  const ligSub = bytesOf((b) => {
+    pushU16(b, 1); pushU16(b, 8); pushU16(b, 1); pushU16(b, 14);
+    pushU16(b, 1); pushU16(b, 1); pushU16(b, gF);
+    pushU16(b, 1); pushU16(b, 4); pushU16(b, gLig); pushU16(b, 3);
+    pushU16(b, gF); pushU16(b, gI);
+  });
+  const lookup0 = bytesOf((b) => {
+    pushU16(b, 4); pushU16(b, 0); pushU16(b, 1); pushU16(b, 8);
+    b.push(...ligSub);
+  });
+  const lookupList = bytesOf((b) => {
+    pushU16(b, 1); pushU16(b, 4);
+    b.push(...lookup0);
+  });
+  return bytesOf((b) => {
+    pushU16(b, 1); pushU16(b, 0);
+    pushU16(b, 10); pushU16(b, 32); pushU16(b, 58);
+    b.push(...scriptList); b.push(...featureList); b.push(...lookupList);
+  });
+}
+
+function push_u16_helper(arr, v) { pushU16(arr, v); }
 
 export function buildTtc(sfntList) {
   const headerSize = 12 + sfntList.length * 4;

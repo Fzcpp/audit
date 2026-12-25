@@ -1,9 +1,9 @@
 // Runs inside a real Chromium page against real WebGL2 contexts.
 // Pure browser ES module: no node:* imports, no Node globals.
 
-import { createInstanceBufferUploader } from '/src/gpu-uploader/buffer-uploader.mjs';
-import { createGLStateCache } from '/src/gpu-uploader/state-cache.mjs';
-import { instrumentGL } from '/src/gpu-uploader/renderer-stats.mjs';
+import { createInstanceBufferUploader } from '../../src/gpu-uploader/buffer-uploader.mjs';
+import { createGLStateCache } from '../../src/gpu-uploader/state-cache.mjs';
+import { instrumentGL } from '../../src/gpu-uploader/renderer-stats.mjs';
 
 function lcgBytes(length, seed) {
   const out = new Uint8Array(length);
@@ -24,22 +24,40 @@ function fnv1aHex(bytes) {
   return h.toString(16).padStart(8, '0');
 }
 
-function compareBytes(actual, expected, label) {
+export function compareBytes(actual, expected, label) {
+  const actualLen = actual && typeof actual.byteLength === 'number' ? actual.byteLength : -1;
+  const expectedLen = expected && typeof expected.byteLength === 'number' ? expected.byteLength : -1;
+  if (actualLen < 0 || expectedLen < 0) {
+    return {
+      label,
+      bytesCompared: Math.max(expectedLen, 0),
+      mismatchedBytes: Math.max(expectedLen, 1),
+      matchPercent: 0,
+      equal: false,
+      fnv1aActual: actualLen >= 0 ? fnv1aHex(actual) : null,
+      fnv1aExpected: expectedLen >= 0 ? fnv1aHex(expected) : null,
+      firstMismatches: [],
+      invalidInput: true,
+    };
+  }
   const mismatches = [];
-  let mismatchedBytes = Math.abs(actual.byteLength - expected.byteLength);
-  const n = Math.min(actual.byteLength, expected.byteLength);
+  let mismatchedBytes = Math.abs(actualLen - expectedLen);
+  const n = Math.min(actualLen, expectedLen);
+  let inRangeMismatches = 0;
   for (let i = 0; i < n; i += 1) {
     if (actual[i] !== expected[i]) {
       mismatchedBytes += 1;
+      inRangeMismatches += 1;
       if (mismatches.length < 8) mismatches.push({ offset: i, expected: expected[i], actual: actual[i] });
     }
   }
+  const matchedBytes = Math.max(0, n - inRangeMismatches);
   return {
     label,
-    bytesCompared: expected.byteLength,
+    bytesCompared: expectedLen,
     mismatchedBytes,
-    matchPercent: expected.byteLength === 0 ? 100 : Number((((n - mismatchedBytes) / expected.byteLength) * 100).toFixed(6)),
-    equal: mismatchedBytes === 0 && actual.byteLength === expected.byteLength,
+    matchPercent: expectedLen === 0 ? (actualLen === 0 ? 100 : 0) : Number(((matchedBytes / expectedLen) * 100).toFixed(6)),
+    equal: mismatchedBytes === 0 && actualLen === expectedLen,
     fnv1aActual: fnv1aHex(actual),
     fnv1aExpected: fnv1aHex(expected),
     firstMismatches: mismatches,

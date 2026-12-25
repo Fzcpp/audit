@@ -150,6 +150,34 @@ function isSessTreeKeyConflict(err) {
     || err.code === 'POOL_EXHAUSTED' || err.code === 'TREE_KEY_OVERLAP';
 }
 
+function assertKernelResponse(response, method) {
+  if (!isPlainObject(response) || typeof response.status !== 'number' || !Number.isFinite(response.status)) {
+    const err = new Error(`bridge: ${method} returned an invalid LK2 response (expected a plain object with a finite numeric status)`);
+    err.name = 'Lk2SessionError';
+    err.code = 'RESULT_DECODE_ERROR';
+    err.status = 2;
+    err.response = response;
+    throw err;
+  }
+  return response;
+}
+
+function assertLocalIndex(localIndex, count, caller) {
+  if (!Number.isInteger(localIndex) || localIndex < 0 || localIndex >= count) {
+    throw new RangeError(`${caller}: localIndex ${String(localIndex)} out of range (count=${count})`);
+  }
+}
+
+function cloneSummaryNodeIds(summary) {
+  if (!summary || typeof summary !== 'object') return summary;
+  const copy = { ...summary };
+  if (Array.isArray(summary.nodeIds)) copy.nodeIds = summary.nodeIds.slice();
+  for (const key of ['rects', 'relativeRects', 'screenRects']) {
+    if (ArrayBuffer.isView(summary[key]) || Array.isArray(summary[key])) copy[key] = summary[key].slice();
+  }
+  return copy;
+}
+
 export function createBoundedTreeKeyPool(input, options = {}) {
   if (input && typeof input === 'object' && typeof input.acquire === 'function' && typeof input.release === 'function') return input;
   let keys = null;
@@ -171,8 +199,8 @@ export function createBoundedTreeKeyPool(input, options = {}) {
   const owned = new Set();
   return {
     keys: Object.freeze(keys.slice()),
-    free,
-    owned,
+    get free() { return free.slice(); },
+    get owned() { return new Set(owned); },
     acquire(preferredKey) {
       if (preferredKey !== undefined && preferredKey !== null) {
         const idx = free.indexOf(preferredKey);
@@ -234,6 +262,7 @@ export function createLk2LayoutBridge(options = {}) {
   const instances = new Map();
   const instanceById = instances;
   const templateContexts = new Map();
+  const templateContextsByRef = new WeakMap();
   const air1TemplateCache = new Map();
   const air1TemplateList = Array.isArray(opts.templates) ? opts.templates : null;
   const dirtyMetadata = new Map();
@@ -269,14 +298,16 @@ export function createLk2LayoutBridge(options = {}) {
     const raw = resolveTemplateFromRegistry(registry, templateInput) || (typeof templateInput === 'string' ? air1TemplateCache.get(templateInput) || (air1TemplateList ? air1TemplateList.find((t) => t.templateId === templateInput) : null) : null);
     const effective = raw || (typeof templateInput === 'string' ? { templateId: templateInput, nodes: [{ tag: 'div' }] } : templateInput);
     if (!effective) throw new Error(`createLk2LayoutBridge: cannot resolve template '${String(templateInput)}'`);
-    const tid = effective.templateId;
-    if (tid !== undefined && templateContexts.has(tid)) return templateContexts.get(tid);
+    const cacheableRef = isObject(effective) ? effective : null;
+    if (cacheableRef && templateContextsByRef.has(cacheableRef) && templateContextsByRef.get(cacheableRef).templateRef === cacheableRef) {
+      return templateContextsByRef.get(cacheableRef);
+    }
     const plan = (effective.nodes && effective.nodes[0]?.localIndex !== undefined && Array.isArray(effective.slotList))
       ? effective
       : buildTemplatePlan(effective);
     const ctx = createTemplateDescriptorContext(plan, { fontMetricsProvider, rootPx: defaultRootPx });
     ctx.templateRef = effective;
-    if (tid !== undefined) templateContexts.set(tid, ctx);
+    if (cacheableRef) templateContextsByRef.set(cacheableRef, ctx);
     return ctx;
   }
 
@@ -576,9 +607,10 @@ export function createLk2LayoutBridge(options = {}) {
     entry.geometryTable._kernelRootY = undefined;
 
     const { payload, init } = buildFullPayload(entry, viewport, ids);
-    const response = lk2Session.sendFull(payload);
-    const status = response && response.status !== undefined ? response.status : 0;
-    const needsFull = Boolean(response && (response.needsFull === true || response.needFull === true));
+    const rawResponse = lk2Session.sendFull(payload);
+    const response = assertKernelResponse(rawResponse, 'sendFull');
+    const status = response.status;
+    const needsFull = Boolean(response.needsFull === true || response.needFull === true);
     if (status !== 0 || needsFull) {
       const err = new Error(`bridge: sendFull returned status=${status}${needsFull ? ' needsFull=true' : ''} on treeKey ${entry.treeKey}`);
       err.status = status;
@@ -713,9 +745,6 @@ export function createLk2LayoutBridge(options = {}) {
     entry.needsFullPending = true;
     entry.lastFullError = lastError;
     entry.lastFallbackReason = cause;
-    if (strictErrors && !isFallback) {
-      throw lastError || new Error(`bridge: initial Full failed for ${String(entry.instanceId)}`);
-    }
     return {
       ok: false,
       status: (lastError && (lastError.status || (lastError.code === 'PROTOCOL_ERROR' ? 2 : 1))) || 1,
@@ -762,7 +791,15 @@ export function createLk2LayoutBridge(options = {}) {
 
     if (allowEncodeThrow) {
       if (error) throw error;
-      return { response, status: response?.status ?? 0, needsFull: false, error: null };
+      const checked = assertKernelResponse(response, 'sendDelta');
+      return { response: checked, status: checked.status, needsFull: Boolean(checked.needsFull === true || checked.needFull === true || checked.needs_full === true), error: null };
+    }
+    if (!error) {
+      try {
+        assertKernelResponse(response, 'sendDelta');
+      } catch (shapeErr) {
+        return { response: null, status: 2, needsFull: true, error: shapeErr };
+      }
     }
 
     if (error && (error.name === 'Lk2EncodeError' || ENCODE_CODES.has(error.code))) {
@@ -838,7 +875,7 @@ export function createLk2LayoutBridge(options = {}) {
         if (spec.remount === true || spec.allowReplace === true) bridge.detach(instanceId);
         else {
           const existing = instances.get(instanceId);
-          return { ...(existing.lastMountSummary || { ok: true, status: 0, kind: 'full' }), reused: true, instanceId };
+          return { ...cloneSummaryNodeIds(existing.lastMountSummary || { ok: true, status: 0, kind: 'full' }), reused: true, instanceId };
         }
       }
 
@@ -911,16 +948,22 @@ export function createLk2LayoutBridge(options = {}) {
       }
 
       const summary = runLocalFull(entry, spec.reason || 'mount-initial-full', false, entry.viewport);
-      entry.lastMountSummary = summary;
+      entry.lastMountSummary = cloneSummaryNodeIds(summary);
       if (!summary.ok && strictErrors) {
         bridge.detach(instanceId);
-        throw summary.error || new Error(`bridge.mount: initial Full failed for ${String(instanceId)}`);
+        const err = summary.error || new Error(`bridge.mount: initial Full failed for ${String(instanceId)}`);
+        err.summary = summary;
+        throw err;
       }
 
       if (bridge.scheduler && spec.registerInScheduler !== false) {
-        ensureRegisteredInScheduler(entry, spec);
+        ensureRegisteredInScheduler(entry, spec, bridge.scheduler, summary.ok);
       } else if (bridge.scheduler && bridge.scheduler.records.has(instanceId)) {
         entry.schedulerRecord = bridge.scheduler.records.get(instanceId);
+        if (!summary.ok) {
+          entry.schedulerRecord.hasLayoutBaseline = false;
+          entry.schedulerRecord.g0Valid = false;
+        }
         writeSchedulerAbsolute(entry);
       }
 
@@ -953,12 +996,19 @@ export function createLk2LayoutBridge(options = {}) {
       const entry = requireInstance(instanceId);
       const current = snapshotCurrentForDelta(entry);
       if (!current) return { needsFull: true, ops: [], reason: 'no-baseline' };
-      return entry.templateContext.diffForChanges(current, changedSlots, {
+      const diff = entry.templateContext.diffForChanges(current, changedSlots, {
         instance: entry.handle || entry.instance || entry,
         rootPx: entry.rootPx,
         metricsRev: getMetricsRev(),
         ...options2,
       });
+      if (diff && diff.unknownSlots && diff.unknownSlots.length > 0) {
+        const err = new Error(`bridge.buildDeltaOps: unknown slot(s) for instance ${String(entry.instanceId)}: ${diff.unknownSlots.join(', ')}`);
+        err.code = 'UNKNOWN_SLOT';
+        err.unknownSlots = diff.unknownSlots.slice();
+        throw err;
+      }
+      return diff;
     },
 
     applyDelta(instanceId, changedSlots = null, options2 = {}) {
@@ -1223,7 +1273,11 @@ export function createLk2LayoutBridge(options = {}) {
     },
 
     markStyleChange(instanceId, change = {}) {
+      requireInstance(instanceId);
       const kind = change.kind || 'layout';
+      if (kind !== 'layout' && kind !== 'field' && kind !== 'geom' && kind !== 'offset') {
+        throw new TypeError(`bridge.markStyleChange: unsupported kind ${String(kind)}`);
+      }
       const incomingSlots = change.changedSlots || change.slots || change.fields;
       if (kind === 'layout' && incomingSlots !== undefined && incomingSlots !== null) {
         const prev = dirtyMetadata.get(instanceId);
@@ -1296,13 +1350,14 @@ export function createLk2LayoutBridge(options = {}) {
       const entry = requireInstance(instanceId);
       bridge.syncGeometryStore(entry);
       const rel = entry.geometryTable.relativeRects;
+      assertLocalIndex(localIndex, rel.length >>> 2, 'getRelativeRect');
       const b = localIndex * 4;
-      if (b + 3 >= rel.length) throw new RangeError(`getRelativeRect: localIndex ${localIndex} out of range`);
       return makeRect(rel[b], rel[b + 1], rel[b + 2], rel[b + 3]);
     },
 
     getRect(instanceId, localIndex = 0) {
       const entry = requireInstance(instanceId);
+      assertLocalIndex(localIndex, entry.geometryTable.relativeRects.length >>> 2, 'getRect');
       if (bridge.scheduler && bridge.scheduler.records.has(instanceId)) {
         if (entry.schedulerRecord && (entry.scrollX !== 0 || entry.scrollY !== 0)) {
           bridge.syncGeometryStore(entry);
@@ -1333,6 +1388,7 @@ export function createLk2LayoutBridge(options = {}) {
 
     getKernelNodeId(instanceId, localNodeIndex) {
       const entry = requireInstance(instanceId);
+      assertLocalIndex(localNodeIndex, entry.nodeIds.length, 'getKernelNodeId');
       return entry.localToKernel.get(localNodeIndex);
     },
 
@@ -1390,7 +1446,9 @@ export function createLk2LayoutBridge(options = {}) {
     },
 
     buildPatchedLk2TemplateFrame(templateBytes, nodeBaseId, slots, frameId, viewport) {
-      const bytes = new Uint8Array(templateBytes);
+      const bytes = templateBytes instanceof ArrayBuffer
+        ? new Uint8Array(templateBytes.slice(0))
+        : new Uint8Array(templateBytes);
       if (frameId !== undefined && frameId !== null && viewport) {
         patchFrameAndViewport(bytes, frameId, viewport.width, viewport.height, viewport.dpr);
       }
@@ -1415,7 +1473,23 @@ export function createLk2LayoutBridge(options = {}) {
       const bytes = bridge.buildPatchedLk2TemplateFrame(templateFrame.bytes || templateFrame, nodeBaseId, templateFrame.slots || spec.slots || [], frameId, vp);
       const targetSoa = spec.soa || createResultSoA({ capacity: Math.max(64, nodeBaseId + 64) });
       const result = lk2Session.rawStep(bytes, { soa: targetSoa });
-      return { bytes, header: result.header, summary: result.result, soa: targetSoa };
+      if (!result || typeof result !== 'object') {
+        const err = new Error('bridge.runPatchedLk2Frame: lk2Session.rawStep returned an invalid result (expected an object with header and result)');
+        err.name = 'Lk2SessionError';
+        err.code = 'RESULT_DECODE_ERROR';
+        err.status = 2;
+        throw err;
+      }
+      const summary = result.result !== undefined ? result.result : result.summary;
+      if (!isPlainObject(summary) || typeof summary.status !== 'number' || !Number.isFinite(summary.status)) {
+        const err = new Error('bridge.runPatchedLk2Frame: lk2Session.rawStep returned an invalid LK2 summary (expected a plain object with a finite numeric status)');
+        err.name = 'Lk2SessionError';
+        err.code = 'RESULT_DECODE_ERROR';
+        err.status = 2;
+        err.response = result;
+        throw err;
+      }
+      return { bytes, header: result.header, summary, soa: targetSoa };
     },
 
     /**
@@ -1432,17 +1506,50 @@ export function createLk2LayoutBridge(options = {}) {
       const baseTemplate = spec.template || (spec.nodes ? { templateId: `${String(instanceId)}:patched`, nodes: spec.nodes, slots: spec.slots } : null);
       if (!baseTemplate) throw new TypeError('mountPatchedTemplate: spec.template or spec.nodes (skeleton for Full fallback) is required');
       const mountRes = bridge.mount(tempInstanceId, baseTemplate, { ...spec, treeKey: spec.treeKey });
+      if (!mountRes || !mountRes.ok) {
+        // The initial Full never committed a kernel baseline; the patched raw frame would
+        // run against a key with no live tree. Detach the half-mounted entry (releasing its
+        // tree key) and report the mount failure instead of leaking a zombie instance.
+        bridge.detach(tempInstanceId);
+        return { ok: false, status: mountRes?.status ?? 1, mount: mountRes, instanceId: tempInstanceId };
+      }
       const entry = requireInstance(tempInstanceId);
 
       const nodeBaseId = spec.nodeBaseId !== undefined ? spec.nodeBaseId : entry.nodeIds[0];
       const frameId = (bridge._rawFrameSeq = (bridge._rawFrameSeq || 2000) + 1);
       const vp = normalizeViewport(spec.viewport || entry.viewport, entry.viewport);
       const targetSoa = createSoaForMapping(entry.nodeIds);
-      const bytes = bridge.buildPatchedLk2TemplateFrame(templateFrame.bytes || templateFrame, nodeBaseId, templateFrame.slots || [], frameId, vp);
-      const raw = lk2Session.rawStep(bytes, { soa: targetSoa });
-      if (raw.result.status !== 0) {
-        return { ok: false, status: raw.result.status, mount: mountRes, raw };
+      let bytes;
+      try {
+        bytes = bridge.buildPatchedLk2TemplateFrame(templateFrame.bytes || templateFrame, nodeBaseId, templateFrame.slots || [], frameId, vp);
+      } catch (err) {
+        bridge.detach(tempInstanceId);
+        throw err;
       }
+      let raw;
+      try {
+        raw = lk2Session.rawStep(bytes, { soa: targetSoa });
+      } catch (err) {
+        bridge.detach(tempInstanceId);
+        throw err;
+      }
+      const rawStatus = raw && raw.result && typeof raw.result.status === 'number' ? raw.result.status : NaN;
+      const rawSummaryStatus = raw && raw.summary && typeof raw.summary.status === 'number' ? raw.summary.status : NaN;
+      const effectiveStatus = Number.isFinite(rawStatus) ? rawStatus : rawSummaryStatus;
+      if (!raw || typeof raw !== 'object' || !Number.isFinite(effectiveStatus)) {
+        bridge.detach(tempInstanceId);
+        const err = new Error('bridge.mountPatchedTemplate: lk2Session.rawStep returned an invalid LK2 result (expected an object with a finite numeric status)');
+        err.name = 'Lk2SessionError';
+        err.code = 'RESULT_DECODE_ERROR';
+        err.status = 2;
+        err.response = raw;
+        throw err;
+      }
+      if (effectiveStatus !== 0) {
+        bridge.detach(tempInstanceId);
+        return { ok: false, status: effectiveStatus, mount: mountRes, raw, instanceId: entry.instanceId, treeKey: entry.treeKey };
+      }
+      const rawResult = raw.result && typeof raw.result === 'object' ? raw.result : raw.summary;
       entry.soa = targetSoa;
       // Map kernel output ids back into localNodeIndex by template slot order
       const slotsArr = templateFrame.slots || [];
@@ -1452,7 +1559,7 @@ export function createLk2LayoutBridge(options = {}) {
       entry.kernelToLocal = new Map(mappedIds.map((kid, idx) => [kid, idx]));
       entry.geometryTable.nodeIds = mappedIds.slice();
       entry.geometryTable.localIndicesByKernelId = new Map(mappedIds.map((kid, idx) => [kid, idx]));
-      syncGeometryTableFromSoA(entry.geometryTable, targetSoa, { kind: raw.summary.fullSnapshot ? 'full' : 'delta', fullSnapshot: true });
+      syncGeometryTableFromSoA(entry.geometryTable, targetSoa, { kind: rawResult.fullSnapshot ? 'full' : 'delta', fullSnapshot: true });
       if (entry.schedulerRecord) writeSchedulerAbsolute(entry);
       bridge.syncGeometryStore(entry);
       mountInstanceGuard(entry, raw);
@@ -1498,6 +1605,7 @@ export function createLk2LayoutBridge(options = {}) {
       const rec = resolveHandleRecord(handle);
       const fm = rec.template && rec.template.fieldMap;
       if (!fm || !fm.get('rect.x0') || !fm.get('rect.y0') || !fm.get('rect.x1') || !fm.get('rect.y1')) return null;
+      assertLocalIndex(localIndex, entry.geometryTable.relativeRects.length >>> 2, 'writeInstanceHandleRect');
       const b = localIndex * 4;
       const rel = entry.geometryTable.relativeRects;
       rec.views.f32[fm.get('rect.x0').index] = rel[b];
@@ -1518,12 +1626,16 @@ export function createLk2LayoutBridge(options = {}) {
     },
   });
 
-  function ensureRegisteredInScheduler(entry, spec = {}, schedulerArg) {
+  function ensureRegisteredInScheduler(entry, spec = {}, schedulerArg, baselineCommitted = entry.baseline !== null) {
     const scheduler = schedulerArg || bridge.scheduler;
     if (!scheduler) return null;
     if (scheduler.records.has(entry.instanceId)) {
       entry.schedulerRecord = scheduler.records.get(entry.instanceId);
       entry.schedulerRecord.nodeIds = entry.nodeIds.slice();
+      if (!baselineCommitted) {
+        entry.schedulerRecord.hasLayoutBaseline = false;
+        entry.schedulerRecord.g0Valid = false;
+      }
       writeSchedulerAbsolute(entry);
       if (bridge.geometryStore) {
         bridge.geometryStore.register(entry.instanceId, {
@@ -1548,8 +1660,8 @@ export function createLk2LayoutBridge(options = {}) {
       rootPx: entry.rootPx,
       treeKey: entry.treeKey,
       boxCoordSpace: 'component-relative',
-      hasLayoutBaseline: true,
-      g0Valid: true,
+      hasLayoutBaseline: baselineCommitted,
+      g0Valid: baselineCommitted,
       dependsOnViewport: spec.dependsOnViewport !== undefined ? Boolean(spec.dependsOnViewport) : false,
       dependsOnRootPx: spec.dependsOnRootPx !== undefined ? Boolean(spec.dependsOnRootPx) : false,
       dependsOnAdvances: false,
@@ -1663,7 +1775,7 @@ export function createLk2LayoutBridge(options = {}) {
             rootPx: entry.rootPx,
             metricsRev: getMetricsRev(),
           });
-          if (fbDiff && fbDiff.next) applyDiffNextToCurrentState(entry, fbDiff.next, meta.changedSlots);
+          if (fbDiff && (!fbDiff.unknownSlots || fbDiff.unknownSlots.length === 0) && fbDiff.next) applyDiffNextToCurrentState(entry, fbDiff.next, meta.changedSlots);
         } else if (handleMeta) {
           applyDiffNextToCurrentState(entry, handleMeta, null);
         }

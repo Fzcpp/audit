@@ -84,7 +84,8 @@ function entryForSelector(template, air1Slots) {
     variantKey: 'default',
   };
   const slots = Array.isArray(air1Slots) ? air1Slots : [];
-  const textSlots = slots.filter((s) => s && (s.type === 'text' || s.type === 'TextSlot' || s.kind === 'text'));
+  // Numeric kind=1 is the AIR1 text slot code (slotKind in descriptors).
+  const textSlots = slots.filter((s) => s && (s.type === 'text' || s.type === 'TextSlot' || s.kind === 1 || s.slotKind === 1));
   if (textSlots.length > 0) {
     entry.intrinsicWidthIsolation = textSlots.every((s) => s.intrinsicWidthIsolation === true);
     entry.textSlotCount = textSlots.length;
@@ -201,13 +202,18 @@ export function parseAuditCliArgs(argv) {
     gamesRoot: null,
     generatedAt: 'deterministic',
   };
-  for (let i = 0; i < args.length; i += 1) {
+  let i = 0;
+  const valueOf = (flag) => {
+    if (i + 1 >= args.length) throw new Error(`aot-baseline: ${flag} requires a value`);
+    return args[++i];
+  };
+  for (; i < args.length; i += 1) {
     const a = args[i];
-    if (a === '--m0a') opts.m0aPath = path.resolve(args[++i]);
-    else if (a === '--compiled-ir-dir') opts.compiledIrDir = path.resolve(args[++i]);
-    else if (a === '--out-dir') opts.outDir = path.resolve(args[++i]);
-    else if (a === '--games-root') opts.gamesRoot = path.resolve(args[++i]);
-    else if (a === '--generated-at') opts.generatedAt = String(args[++i]);
+    if (a === '--m0a') opts.m0aPath = path.resolve(valueOf('--m0a'));
+    else if (a === '--compiled-ir-dir') opts.compiledIrDir = path.resolve(valueOf('--compiled-ir-dir'));
+    else if (a === '--out-dir') opts.outDir = path.resolve(valueOf('--out-dir'));
+    else if (a === '--games-root') opts.gamesRoot = path.resolve(valueOf('--games-root'));
+    else if (a === '--generated-at') opts.generatedAt = String(valueOf('--generated-at'));
     else if (a === '--help' || a === '-h') opts.help = true;
     else throw new Error(`aot-baseline: unknown argument ${a} (see --help)`);
   }

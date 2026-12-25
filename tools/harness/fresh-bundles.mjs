@@ -107,12 +107,17 @@ export function resolveWasmUrlTarget(gameSiteDir, wasmUrl) {
   return { wasmUrl: String(wasmUrl), cleanUrl: decoded, resolvedPath, relative };
 }
 
+function invalidMarkerSpec(file) {
+  return { file: file ?? null, text: '', kind: 'contains', required: true };
+}
+
 function normalizeMarkers(markersOption) {
   if (markersOption === undefined) return DEFAULT_MARKERS.map((m) => ({ ...m }));
   if (markersOption === null) return [];
   if (Array.isArray(markersOption)) {
     return markersOption.map((m) => {
       if (typeof m === 'string') return { file: null, text: m, kind: 'contains' };
+      if (!m || typeof m !== 'object') return invalidMarkerSpec(null);
       return {
         file: m.file ?? m.fileName ?? null,
         text: m.text ?? m.marker ?? m.string ?? '',
@@ -135,12 +140,14 @@ function normalizeMarkers(markersOption) {
             kind: item.kind ?? (item.not ? 'notContains' : 'contains'),
             required: item.required !== false,
           });
+        } else {
+          out.push(invalidMarkerSpec(file));
         }
       }
     }
     return out;
   }
-  return [];
+  return [invalidMarkerSpec(null)];
 }
 
 /**

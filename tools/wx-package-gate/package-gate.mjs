@@ -530,14 +530,28 @@ export function inspectWxPackageDir(dirPath, options = {}) {
   attachTextReadersForDir(files, rootDir);
 
   let manifestPath = null;
+  let manifestObject = null;
   if (options.manifest !== undefined && options.manifest !== null) {
-    manifestPath = typeof options.manifest === 'string' ? path.resolve(options.manifest) : null;
+    if (typeof options.manifest === 'string') {
+      manifestPath = path.resolve(options.manifest);
+    } else if (typeof options.manifest === 'object' && !Array.isArray(options.manifest)) {
+      manifestObject = options.manifest;
+    } else {
+      throw new PackageGateError('--manifest 参数必须是文件路径字符串或 JSON 对象', 'INVALID_MANIFEST');
+    }
   } else {
     manifestPath = detectManifestInDir(rootDir);
   }
 
   let inspection;
-  if (manifestPath) {
+  if (manifestObject) {
+    inspection = inspectWxPackageFiles(files, {
+      ...options,
+      manifest: manifestObject,
+      source: { type: 'dir', path: rootDir },
+      symlinkEntries,
+    });
+  } else if (manifestPath) {
     const loaded = loadPackageManifest(manifestPath);
     inspection = inspectWxPackageFiles(files, {
       ...options,
@@ -732,11 +746,18 @@ export function extractStaticModuleSpecifiers(sourceText) {
     /\brequire\s*\(\s*(['"])([^'"\r\n]+)\1\s*\)/g,
     /\bimport\s*\(\s*(['"])([^'"\r\n]+)\1\s*\)/g,
     /\b(?:import|export)\s+(?:[\s\S]*?\s+from\s+)?(['"])([^'"\r\n]+)\1/g,
+    // Template-literal (backtick) forms: import(`../x.js`) / require(`../x.js`) are
+    // valid static specifiers when they contain no ${} interpolation. Interpolated
+    // templates are unresolvable statically and must not be guessed here.
+    /\b(?:require|import)\s*\(\s*`([^`$\r\n]+)`\s*\)/g,
   ];
+  // Quoted patterns capture the specifier in group 2; the backtick pattern has
+  // a single capture group, so take the last defined group instead of m[2].
   for (const re of patterns) {
     let m;
     while ((m = re.exec(text)) !== null) {
-      specifiers.push(m[2]);
+      const specifier = m[2] !== undefined ? m[2] : m[1];
+      if (typeof specifier === 'string' && specifier.length > 0) specifiers.push(specifier);
     }
   }
   return [...new Set(specifiers)];

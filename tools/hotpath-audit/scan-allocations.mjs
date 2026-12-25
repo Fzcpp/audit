@@ -118,7 +118,8 @@ function isDigit(code) {
 }
 
 export function tokenizeJavaScript(source) {
-  const s = String(source).replace(/\r\n?/g, '\n');
+  if (typeof source !== 'string') throw new TypeError(`tokenizeJavaScript: source must be a string, got ${source === null ? 'null' : typeof source}`);
+  const s = source.replace(/\r\n?/g, '\n');
   const n = s.length;
   const lineStarts = [0];
   for (let k = 0; k < n; k++) {
@@ -1125,6 +1126,15 @@ function findInnermostFunctionIndex(tokenIdx, functions) {
   return best ? best.index : -1;
 }
 
+function makeStatelessTest(re) {
+  return (value) => {
+    re.lastIndex = 0;
+    const matched = re.test(value);
+    re.lastIndex = 0;
+    return matched;
+  };
+}
+
 function buildHotPredicate(options = {}) {
   const entryPatterns = [];
   const entries = options.entries || options.entry || [];
@@ -1143,20 +1153,21 @@ function buildHotPredicate(options = {}) {
       entryPatterns.push(new RegExp(escapeRegExp(raw)));
     }
   }
-  const namePattern = options.namePattern instanceof RegExp ? options.namePattern : DEFAULT_HOT_METHOD_PATTERN;
+  const entryTests = entryPatterns.map(makeStatelessTest);
+  const namePatternTest = makeStatelessTest(options.namePattern instanceof RegExp ? options.namePattern : DEFAULT_HOT_METHOD_PATTERN);
   const useDefaults = options.useDefaultHotFilter !== false;
 
   return (fn, relPath) => {
     const reasons = [];
-    for (const re of entryPatterns) {
-      if (re.test(fn.name) || re.test(fn.qualifiedName)) {
+    for (const testRe of entryTests) {
+      if (testRe(fn.name) || testRe(fn.qualifiedName)) {
         reasons.push('entry-filter');
         break;
       }
     }
     if (!useDefaults && reasons.length === 0) return { hot: false, reasons };
     if (fn.exported) reasons.push('exported');
-    if (fn.name && namePattern.test(fn.name)) reasons.push('name-pattern');
+    if (fn.name && namePatternTest(fn.name)) reasons.push('name-pattern');
     if (!relPath || relPath.replace(/\\/g, '/').endsWith('kernel/session.mjs')) {
       if (KERNEL_SESSION_HOT_SEGMENTS.includes(fn.name) || KERNEL_SESSION_HOT_SEGMENTS.some((s) => fn.qualifiedName.endsWith(`.${s}`))) {
         reasons.push('kernel-session-hot-segment');
@@ -1171,8 +1182,9 @@ function escapeRegExp(s) {
 }
 
 export function scanSource(source, options = {}) {
+  if (typeof source !== 'string') throw new TypeError(`scanSource: source must be a string, got ${source === null ? 'null' : typeof source}`);
   const relPath = options.relPath || options.filePath || 'input.mjs';
-  const rawSource = String(source).replace(/\r\n?/g, '\n');
+  const rawSource = source.replace(/\r\n?/g, '\n');
   const sourceLines = rawSource.split('\n');
   const tokens = tokenizeJavaScript(rawSource);
   const match = buildMatching(tokens);
@@ -1199,7 +1211,7 @@ export function scanSource(source, options = {}) {
     const tok = tokens[idx];
     const depth = loopDepthAt(idx, loops);
     const baseWeight = (ALLOCATION_WEIGHTS[type] || 5) + extraWeight;
-    const loopMultiplier = Math.pow(LOOP_DEPTH_WEIGHT_BASE, depth);
+    const loopMultiplier = Math.min(Math.pow(LOOP_DEPTH_WEIGHT_BASE, depth), 10 ** 15);
     const startCol = Math.max(0, tok.start - rawSource.lastIndexOf('\n', tok.start - 1) - 1);
     const snippet = (sourceLines[tok.line - 1] || '').trim().slice(0, 140);
     const isThrowExpr = isInThrowExpression(tokens, idx, match);
@@ -1485,34 +1497,62 @@ export function collectTargetFiles(options = {}) {
   const targets = Array.isArray(rawTargets) ? rawTargets : [rawTargets];
   const extraFiles = options.files || [];
   const set = new Set();
+  const missingTargets = [];
+  const skippedTargets = [];
+  const explicitTargets = options.targets !== undefined;
 
   for (const t of targets) {
+    if (typeof t !== 'string' || t.trim() === '') {
+      throw new TypeError(`collectTargetFiles target must be a non-empty string, got ${JSON.stringify(t)} (empty target would resolve to the audit root and trigger a full scan)`);
+    }
     const abs = path.resolve(auditRoot, t);
-    if (!fs.existsSync(abs)) continue;
+    if (!fs.existsSync(abs)) {
+      missingTargets.push(String(t).replace(/\\/g, '/'));
+      continue;
+    }
     const stat = fs.statSync(abs);
     if (stat.isDirectory()) {
       for (const f of walkMjsFiles(abs)) set.add(f);
     } else if (stat.isFile() && abs.endsWith('.mjs') && !isTestFilePath(abs)) {
       set.add(abs);
+    } else if (explicitTargets) {
+      skippedTargets.push(String(t).replace(/\\/g, '/'));
     }
   }
   for (const f of extraFiles) {
+    if (typeof f !== 'string' || f.trim() === '') {
+      throw new TypeError(`collectTargetFiles file must be a non-empty string, got ${JSON.stringify(f)}`);
+    }
     const abs = path.resolve(auditRoot, f);
-    if (fs.existsSync(abs) && fs.statSync(abs).isFile() && abs.endsWith('.mjs') && !isTestFilePath(abs)) set.add(abs);
+    if (!fs.existsSync(abs)) missingTargets.push(String(f).replace(/\\/g, '/'));
+    else if (fs.statSync(abs).isFile() && abs.endsWith('.mjs') && !isTestFilePath(abs)) set.add(abs);
+    else skippedTargets.push(String(f).replace(/\\/g, '/'));
   }
 
   const absList = Array.from(set).sort((a, b) => compareCodeUnits(a, b));
-  return absList.map((abs) => ({
+  const collected = absList.map((abs) => ({
     absPath: abs,
     relPath: path.relative(auditRoot, abs).replace(/\\/g, '/'),
   }));
+  collected.missingTargets = missingTargets;
+  collected.skippedTargets = skippedTargets;
+  return collected;
+}
+
+export function validateTopLimit(topLimit) {
+  if (topLimit === undefined || topLimit === null) return 20;
+  if (!Number.isInteger(topLimit) || topLimit < 0) throw new RangeError(`topLimit must be a non-negative integer, got ${topLimit}`);
+  return topLimit;
 }
 
 export function scanHotpathAllocations(options = {}) {
   const auditRoot = path.resolve(options.auditRoot || AUDIT_ROOT);
-  const files = options.files && options.files.length && options.fileObjects
+  const collected = options.fileObjects && options.fileObjects.length
     ? options.fileObjects
     : collectTargetFiles({ ...options, auditRoot });
+  const files = collected;
+  const missingTargets = collected.missingTargets || [];
+  const skippedTargets = collected.skippedTargets || [];
 
   const fileResults = [];
   for (const item of files) {
@@ -1571,7 +1611,7 @@ export function scanHotpathAllocations(options = {}) {
   const compareOffenders = (a, b) => b.weight - a.weight || compareCodeUnits(a.path, b.path) || a.line - b.line || a.column - b.column || compareCodeUnits(a.type, b.type);
   topOffendersAll.sort(compareOffenders);
 
-  const topLimit = options.topLimit || 20;
+  const topLimit = validateTopLimit(options.topLimit);
   allHotFunctions.sort((a, b) => b.allocScore - a.allocScore || compareCodeUnits(a.path, b.path) || a.line - b.line);
   const nonThrowFunctions = allHotFunctions.slice().sort((a, b) => b.nonThrowAllocScore - a.nonThrowAllocScore || compareCodeUnits(a.path, b.path) || a.line - b.line);
   const nonThrowOffenders = topOffendersAll.filter((o) => !o.isThrowBranch);
@@ -1590,16 +1630,21 @@ export function scanHotpathAllocations(options = {}) {
   return {
     schemaVersion: 1,
     kind: 'hotpath-allocation-static-scan',
+    targets: (options.targets !== undefined ? (Array.isArray(options.targets) ? options.targets : [options.targets]) : [...DEFAULT_TARGETS]).map((t) => String(t).replace(/\\/g, '/')),
+    missingTargets: [...missingTargets],
+    skippedTargets: [...skippedTargets],
     methodology: {
       lexer: '纯 JS 词法扫描：跳过 // 与 /* */ 注释、单双引号字符串与正则字面量；模板字符串按 ${...} 平衡递归切回代码 token，模板文本本身不参与节点匹配；/ 与正则以语法前驱判定并带回退。',
       hotFunctionRule: '默认候选：export 导出函数、名称匹配 update|write|pack|apply|penRun|measure|flush|step|merge|read|view|build（不区分大小写）的函数/类方法，以及 kernel/session.mjs 的 mountTree/updateDelta 等热路径段；--entry 可追加指定名称或正则。',
-      scoringFormula: `weight = baseWeight × ${LOOP_DEPTH_WEIGHT_BASE}^loopDepth；loopDepth 为节点所在 for/while/do-while/for-of 循环体嵌套层数（1 层 ×10，2 层 ×100）。allocScore 为函数内直属分配节点（不含嵌套函数体内节点，嵌套闭包本身计 closure）weight 之和。`,
+      scoringFormula: `weight = baseWeight × ${LOOP_DEPTH_WEIGHT_BASE}^loopDepth（乘数在 10^15 饱和截断，避免极深嵌套把权重推到 Infinity 后被 JSON 编码成 null）；loopDepth 为节点所在 for/while/do-while/for-of 循环体嵌套层数（1 层 ×10，2 层 ×100）。allocScore 为函数内直属分配节点（不含嵌套函数体内节点，嵌套闭包本身计 closure）weight 之和。`,
       weights: ALLOCATION_WEIGHTS,
       labels: ALLOCATION_LABELS,
       disclaimer: '这是静态启发式候选清单，标明源码位置与结构特征；不能证明全部节点都在每帧必达路径上，分支短路/逃逸分析/引擎内联可能改变实际分配，需结合 measure-hotpath.mjs 实测与调用链复核。',
     },
     summary: {
       fileCount: fileResults.length,
+      missingTargets: [...missingTargets],
+      skippedTargets: [...skippedTargets],
       totalFunctionCount,
       candidateFunctionCount,
       functionsWithAllocations,
@@ -1656,7 +1701,7 @@ if (isMainModule()) {
       targets: opts.targets.length ? opts.targets : undefined,
       files: opts.files.length ? opts.files : undefined,
       entries: opts.entries,
-      topLimit: Number.isInteger(opts.top) && opts.top > 0 ? opts.top : 20,
+      topLimit: opts.top,
     });
     const text = JSON.stringify(result, null, 2) + '\n';
     if (opts.out) {

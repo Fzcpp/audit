@@ -20,7 +20,13 @@ export const OWN_KERNEL_WASM = path.join(AUDIT_ROOT, 'crates', 'audit-layout-ker
 export const FONT_SHAPER_WASM = path.join(AUDIT_ROOT, 'crates', 'audit-font-shaper', 'dist', 'audit_font_shaper.wasm');
 
 export function resolveSystemFont(fontPathOption) {
-  const candidates = fontPathOption ? [fontPathOption] : [
+  if (fontPathOption) {
+    // An explicitly requested font must exist; silently falling back to synthetic
+    // advances would let pass=true hide that the requested shaping never ran.
+    if (fs.existsSync(fontPathOption) && fs.statSync(fontPathOption).isFile()) return fontPathOption;
+    throw new Error(`explicit font path not found (refusing silent fallback): ${fontPathOption}`);
+  }
+  const candidates = [
     process.env.AUDIT_TEST_FONT || '',
     'C:/Windows/Fonts/arial.ttf',
     'C:/Windows/Fonts/msyh.ttc',
@@ -33,8 +39,15 @@ export function resolveSystemFont(fontPathOption) {
 }
 
 export function resolveBaselineWasm(baselineRoot) {
+  // An explicitly requested root must contain the baseline wasm; falling through to
+  // the env var or the hardcoded typora-wt-audit path would silently compare against
+  // a different oracle than the one requested.
+  if (baselineRoot) {
+    const explicit = path.join(baselineRoot, 'layout-kernel', 'dist', 'layout_kernel.wasm');
+    if (fs.existsSync(explicit) && fs.statSync(explicit).isFile()) return explicit;
+    throw new Error(`explicit baseline root contains no layout-kernel/dist/layout_kernel.wasm (refusing silent fallback): ${baselineRoot}`);
+  }
   const roots = [];
-  if (baselineRoot) roots.push(baselineRoot);
   if (process.env.AUDIT_TYPORA_ROOT) roots.push(process.env.AUDIT_TYPORA_ROOT);
   roots.push('D:/Projects2027/lowpoly-game/typora-wt-audit');
   for (const r of roots) {
@@ -61,6 +74,9 @@ function makeMixedBundle() {
 }
 
 export async function runOwnKernelSummary(options = {}) {
+  const seedEarly = options.seed !== undefined ? options.seed : 20261224;
+  // mulberry32 coerces via >>> 0, which would silently turn NaN/'abc' into seed 0.
+  if (!Number.isInteger(seedEarly)) throw new Error(`seed must be an integer, got: ${String(seedEarly)}`);
   const kernelWasmBytes = fs.readFileSync(options.ownKernelWasmPath || OWN_KERNEL_WASM);
   const fontShaperWasmBytes = fs.readFileSync(options.fontShaperWasmPath || FONT_SHAPER_WASM);
   const sysFontPath = resolveSystemFont(options.fontPath);

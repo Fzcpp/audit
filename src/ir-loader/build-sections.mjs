@@ -542,6 +542,8 @@ export function buildTemplatePackage(input = {}, options = {}) {
 
   const templateU32 = new Uint32Array(templateCount * TEMPLATE_U32_FIELDS);
   const templateExtU32 = new Uint32Array(templateCount * TEMPLATE_EXT_U32_FIELDS);
+  const seenTemplateIdsForBuild = new Map();
+  const seenTemplateKeysForBuild = new Set();
   let nodeCursor = 0;
 
   for (let ti = 0; ti < templateCount; ti += 1) {
@@ -550,14 +552,9 @@ export function buildTemplatePackage(input = {}, options = {}) {
     const label = `templates[${ti}]`;
 
     const explicitTemplateId = t.templateId;
+    const templateIdIsDefault = explicitTemplateId === undefined;
     const templateId = typeof explicitTemplateId === 'string' ? internString(explicitTemplateId)
-      : explicitTemplateId === undefined ? ti : assertU32(explicitTemplateId, `${label}.templateId`);
-    const templateKeyU32 = assertU32(
-      t.templateKeyU32 !== undefined ? t.templateKeyU32
-        : typeof t.templateKey === 'number' ? t.templateKey
-          : typeof t.templateKey === 'string' ? fnv1a32Text(t.templateKey) : templateId,
-      `${label}.templateKeyU32`,
-    );
+      : templateIdIsDefault ? ti : assertU32(explicitTemplateId, `${label}.templateId`);
 
     const templateSourceStrIdx = t.templateSourceStrIdx !== undefined ? assertU32(t.templateSourceStrIdx, `${label}.templateSourceStrIdx`)
       : t.templateSourceId !== undefined ? internString(t.templateSourceId) : internString('');
@@ -566,6 +563,39 @@ export function buildTemplatePackage(input = {}, options = {}) {
         : t.variantKey !== undefined && typeof t.variantKey === 'number' ? assertU32(t.variantKey, `${label}.variantKeyStrIdx`) : U32_NONE;
     const variantOfTemplateId = t.variantOfTemplateId !== undefined ? assertU32(t.variantOfTemplateId, `${label}.variantOfTemplateId`)
       : t.variantOf !== undefined ? assertU32(t.variantOf, `${label}.variantOf`) : U32_NONE;
+    const isVariantRow = variantKeyStrIdx !== U32_NONE || variantOfTemplateId !== U32_NONE;
+
+    let templateKeyU32;
+    let templateKeyIsDefault = false;
+    if (t.templateKeyU32 !== undefined) {
+      templateKeyU32 = assertU32(t.templateKeyU32, `${label}.templateKeyU32`);
+    } else if (typeof t.templateKey === 'number') {
+      templateKeyU32 = assertU32(t.templateKey, `${label}.templateKeyU32`);
+    } else if (typeof t.templateKey === 'string') {
+      templateKeyU32 = assertU32(fnv1a32Text(t.templateKey), `${label}.templateKeyU32`);
+    } else if (isVariantRow) {
+      templateKeyU32 = assertU32(fnv1a32Text(`${templateId}#${variantKeyStrIdx === U32_NONE ? '' : variantKeyStrIdx}#${variantOfTemplateId === U32_NONE ? '' : variantOfTemplateId}:${ti}`), `${label}.templateKeyU32`);
+      templateKeyIsDefault = true;
+    } else {
+      templateKeyU32 = templateId;
+      templateKeyIsDefault = true;
+    }
+
+    const identityKey = `${templateId}#${variantKeyStrIdx}#${variantOfTemplateId}`;
+    if (seenTemplateIdsForBuild.has(identityKey)) {
+      const origin = templateIdIsDefault
+        ? `templates[${ti}] omits templateId (defaults to ${templateId}, its row index) and collides with templates[${seenTemplateIdsForBuild.get(identityKey)}] on (templateId, variantKey, variantOf); give templates[${ti}] an explicit templateId`
+        : `templates[${ti}] has the same (templateId, variantKey, variantOf) identity as templates[${seenTemplateIdsForBuild.get(identityKey)}]`;
+      throw new Error(`buildTemplatePackage: duplicate templateId ${templateId} (${origin})`);
+    }
+    seenTemplateIdsForBuild.set(identityKey, ti);
+    if (seenTemplateKeysForBuild.has(templateKeyU32) && (validate || !templateKeyIsDefault)) {
+      const origin = templateKeyIsDefault
+        ? `templates[${ti}] default templateKeyU32 ${templateKeyU32} collides with an earlier template; give templates[${ti}] an explicit templateKeyU32`
+        : `templates[${ti}] collides with an earlier template`;
+      throw new Error(`buildTemplatePackage: duplicate templateKeyU32 ${templateKeyU32} (${origin})`);
+    }
+    seenTemplateKeysForBuild.add(templateKeyU32);
 
     let nodeCount;
     let firstNodeIndex;

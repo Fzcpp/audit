@@ -348,7 +348,19 @@ function jsonQuoteAscii(value) {
   const text = String(value == null ? '' : value);
   let out = '"';
   for (let i = 0; i < text.length; i += 1) {
-    const code = text.charCodeAt(i);
+    let code = text.charCodeAt(i);
+    if (code >= 0xd800 && code <= 0xdbff) {
+      const next = i + 1 < text.length ? text.charCodeAt(i + 1) : 0;
+      if (next >= 0xdc00 && next <= 0xdfff) {
+        out += '\\u' + code.toString(16).padStart(4, '0');
+        out += '\\u' + next.toString(16).padStart(4, '0');
+        i += 1;
+        continue;
+      }
+      code = 0xfffd;
+    } else if (code >= 0xdc00 && code <= 0xdfff) {
+      code = 0xfffd;
+    }
     if (code === 0x22) out += '\\"';
     else if (code === 0x5c) out += '\\\\';
     else if (code < 0x20 || code >= 0x7f) out += '\\u' + code.toString(16).padStart(4, '0');

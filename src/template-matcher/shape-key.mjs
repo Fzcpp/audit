@@ -684,7 +684,7 @@ function signatureNodeToInternal(node) {
   const attrs = node.classes && node.classes.length
     ? [{ name: 'class', nameLower: 'class', value: node.classes.join(' '), hasValue: true }]
     : [];
-  return { tag: node.tag, attrs, children };
+  return { tag: normalizeTagName(node.tag), attrs, children };
 }
 
 export function shapeKeysFromSignature(signature, options = {}) {

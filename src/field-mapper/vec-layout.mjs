@@ -484,7 +484,10 @@ function parseRadiusQuadTokens(raw) {
 
 function parseCornerRadiiPairs(raw, ctx) {
   const context = ctx || {};
-  if (typeof raw === 'number' || (Array.isArray(raw) && raw.length === 4)) {
+  if (Array.isArray(raw) && raw.length !== 4) {
+    throw new RangeError(`radius array must have 4 entries [TL, TR, BR, BL], got ${raw.length}`);
+  }
+  if (typeof raw === 'number' || Array.isArray(raw)) {
     const values = typeof raw === 'number' ? [raw, raw, raw, raw] : raw;
     return values.map((v, i) => {
       const n = toFiniteNumber(v, `radius[${i}]`);
@@ -500,7 +503,8 @@ function parseCornerRadiiPairs(raw, ctx) {
     if (t.endsWith('%')) {
       if (typeof base !== 'number' || !Number.isFinite(base)) throw new Error(`border-radius percentage requires ctx.boxWidthPx/boxHeightPx`);
       const pct = toFiniteNumber(t.slice(0, -1), `radius${axis}`);
-      return Math.max(0, (pct / 100) * base);
+      if (pct < 0) throw new RangeError(`border-radius${axis}: negative percentage '${t}' is not allowed`);
+      return (pct / 100) * base;
     }
     return parseLengthPx(t, context, { label: `border-radius${axis}`, allowNegative: false });
   };
@@ -588,10 +592,15 @@ export function encodeZIndex(z, bias = Z_INDEX_BIAS) {
 }
 
 export function decodeZIndex(encoded, bias = Z_INDEX_BIAS) {
-  if (!Number.isInteger(encoded) || encoded < 0 || encoded > 0xffffffff) {
+  const value = typeof encoded === 'string' ? toFiniteNumber(encoded.trim(), 'decodeZIndex') : encoded;
+  if (!Number.isInteger(value) || value < 0 || value > 0xffffffff) {
     throw new RangeError(`decodeZIndex: expected u32 integer, got ${encoded}`);
   }
-  return encoded - bias;
+  const b = typeof bias === 'string' ? toFiniteNumber(bias.trim(), 'zIndexBias') : bias;
+  if (!Number.isInteger(b) || b < 0 || b > 0xffffffff) {
+    throw new RangeError(`zIndexBias must be a non-negative integer in u32 range, got ${bias}`);
+  }
+  return value - b;
 }
 
 export function encodePrimParam(primMode, subFlags = 0) {
@@ -602,15 +611,23 @@ export function encodePrimParam(primMode, subFlags = 0) {
 
 export function decodePrimParam(primParam) {
   if (typeof primParam !== 'number' || !Number.isFinite(primParam)) throw new RangeError(`primParam must be finite: ${primParam}`);
-  const intVal = Math.round(primParam);
-  return { primMode: intVal % 256, subFlags: Math.floor(intVal / 256) };
+  if (!Number.isInteger(primParam) || primParam < 0 || primParam > 15 + 255 * 256) {
+    throw new RangeError(`primParam must be an integer in encodable range [0, ${15 + 255 * 256}], got ${primParam}`);
+  }
+  return { primMode: primParam % 256, subFlags: Math.floor(primParam / 256) };
 }
 
 function zIndexTransform(raw, ctx) {
   const context = ctx || {};
   const bias = context.zIndexBias !== undefined ? context.zIndexBias : Z_INDEX_BIAS;
   if (raw === 'auto' || (typeof raw === 'string' && raw.trim().toLowerCase() === 'auto')) {
-    if (context.zIndexAutoValue !== undefined) return zIndexTransform(context.zIndexAutoValue, context);
+    if (context.zIndexAutoValue !== undefined) {
+      const autoValue = context.zIndexAutoValue;
+      if (autoValue === 'auto' || (typeof autoValue === 'string' && autoValue.trim().toLowerCase() === 'auto')) {
+        throw new RangeError('z-index: cyclic zIndexAutoValue (auto resolves to auto)');
+      }
+      return encodeZIndex(autoValue, bias);
+    }
     return encodeZIndex(0, bias);
   }
   return encodeZIndex(raw, bias);
@@ -1044,23 +1061,45 @@ function parseTransformOriginPair(raw, ctx) {
   if (tokens.length > 2) throw new RangeError(`transform-origin: expects 1 or 2 tokens, got '${raw}'`);
   const boxW = context.boxWidthPx !== undefined ? context.boxWidthPx : (Array.isArray(context.rect) ? context.rect[2] - context.rect[0] : undefined);
   const boxH = context.boxHeightPx !== undefined ? context.boxHeightPx : (Array.isArray(context.rect) ? context.rect[3] - context.rect[1] : undefined);
-  const resolve = (tok, axis, base, centerDefault) => {
+  const resolve = (tok, axis, base) => {
     const t = String(tok).trim().toLowerCase();
     if (t === 'center') {
       if (typeof base === 'number') return base * 0.5;
-      return context[centerDefault] !== undefined ? context[centerDefault] : 0;
+      return axis === 'x'
+        ? (context.originCenterXPx !== undefined ? context.originCenterXPx : 0)
+        : (context.originCenterYPx !== undefined ? context.originCenterYPx : 0);
     }
-    if (t === 'left') return 0;
-    if (t === 'top') return 0;
-    if (t === 'right') return typeof base === 'number' ? base : parseLengthPx('100%', { percentBasePx: base }, { label: 'right' });
-    if (t === 'bottom') {
-      if (typeof base !== 'number') throw new Error(`transform-origin bottom requires ctx.boxHeightPx`);
+    if (t === 'left' || t === 'top') return 0;
+    if (t === 'right' || t === 'bottom') {
+      if (typeof base !== 'number') throw new Error(`transform-origin ${t} requires ctx.${axis === 'x' ? 'boxWidthPx' : 'boxHeightPx'}`);
       return base;
     }
     return parseLengthPx(t, { ...context, percentBasePx: context.percentBasePx !== undefined ? context.percentBasePx : base }, { label: 'transform-origin' });
   };
-  const ox = resolve(tokens[0], 'x', boxW, 'originCenterXPx');
-  const oy = tokens.length === 2 ? resolve(tokens[1], 'y', boxH, 'originCenterYPx') : (typeof boxH === 'number' ? boxH * 0.5 : (context.originCenterYPx !== undefined ? context.originCenterYPx : 0));
+  const lower = tokens.map((t) => String(t).trim().toLowerCase());
+  const isVerticalKeyword = (t) => t === 'top' || t === 'bottom';
+  const isHorizontalKeyword = (t) => t === 'left' || t === 'right';
+  let xToken;
+  let yToken;
+  if (tokens.length === 1) {
+    // A single vertical keyword pins the y axis; x defaults to center (and vice versa).
+    if (isVerticalKeyword(lower[0])) {
+      xToken = 'center';
+      yToken = tokens[0];
+    } else {
+      xToken = tokens[0];
+      yToken = 'center';
+    }
+  } else if (isVerticalKeyword(lower[0]) && isHorizontalKeyword(lower[1])) {
+    // Keyword order is axis-insensitive: "top left" === "left top".
+    xToken = tokens[1];
+    yToken = tokens[0];
+  } else {
+    xToken = tokens[0];
+    yToken = tokens[1];
+  }
+  const ox = resolve(xToken, 'x', boxW);
+  const oy = resolve(yToken, 'y', boxH);
   return [ox === 0 ? 0 : ox, oy === 0 ? 0 : oy];
 }
 
@@ -1215,10 +1254,12 @@ export function getCssFieldDescriptor(property) {
   if (trimmed.startsWith('--')) return undefined;
   if (Object.prototype.hasOwnProperty.call(CSS_TO_FIELD, trimmed)) return CSS_TO_FIELD[trimmed];
   const kebab = normalizeCssPropertyName(trimmed);
-  if (CSS_TO_FIELD[kebab]) return CSS_TO_FIELD[kebab];
+  if (Object.prototype.hasOwnProperty.call(CSS_TO_FIELD, kebab)) return CSS_TO_FIELD[kebab];
   const stripped = kebab.replace(/^-/, '');
   if (stripped.startsWith('webkit-') || stripped.startsWith('moz-') || stripped.startsWith('ms-')) {
-    return CSS_TO_FIELD[stripped] || CSS_TO_FIELD[`-${stripped}`];
+    const prefixed = Object.prototype.hasOwnProperty.call(CSS_TO_FIELD, stripped) ? CSS_TO_FIELD[stripped] : undefined;
+    const dashedPrefixed = Object.prototype.hasOwnProperty.call(CSS_TO_FIELD, `-${stripped}`) ? CSS_TO_FIELD[`-${stripped}`] : undefined;
+    return prefixed || dashedPrefixed;
   }
   return undefined;
 }
@@ -1259,7 +1300,7 @@ export function computeComposedTransformSlots(transformRaw, originRaw, ctx) {
       [ox, oy] = parseTransformOriginPair(String(originRaw), context);
     }
   } else if (context.transformOrigin !== undefined && context.transformOrigin !== null) {
-    if (Array.isArray(context.transformOrigin)) {
+    if (Array.isArray(context.transformOrigin) || ArrayBuffer.isView(context.transformOrigin)) {
       ox = toFiniteNumber(context.transformOrigin[0], 'transformOrigin[0]');
       oy = toFiniteNumber(context.transformOrigin[1], 'transformOrigin[1]');
     } else {

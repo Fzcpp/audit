@@ -14,7 +14,7 @@
 
 具体拆解（本次核对时点快照：`tower-base-20261224` 核对至 **`381131ec8206c040577c29369a701dfcc6105301`**（短 `381131e`，M110 merge commit，**2026-12-25 09:00:06 +0800** 用 `git rev-parse tower-base-20261224` 实查；上一次 M104 同步核对基点 `294d0bc` 仅作历史快照保留）。**在途任务仍在继续合入，实时判断「已合入」以最新 `git log`、`git rev-parse tower-base-20261224` 与 git tree 实际文件为准**）：
 
-- **设计规范与 ADR**：`docs/` 固定 **13 篇白名单文档**（`00`～`11` 与 `DECISIONS.md`），`DECISIONS.md` 已扩展至 **ADR-023**：ADR-021（Rust 自有化，取代 ADR-002 中「不移植 Rust、仅外部引用 wasm」约定，外部基线保留只读 sha256 锁定对拍 oracle）；ADR-022（`Fzcpp/audit` 与 `Fzcpp/audit-lab` 公开开源、许可证 PolyForm Noncommercial 1.0.0 与主仓一致、`audit-lab` 以 `games/audit-lab` 子模块接入总站 `main`）；ADR-023（持续自治推进授权与工程纪律延续）。
+- **设计规范、ADR 与工作流**：`docs/` 固定 **14 篇白名单文档**（`00`～`12` 与 `DECISIONS.md`；`12-WORKFLOW-PR-FLOW.md` 为 2026-12-25 用户批准新增的 PR 协作工作流），`DECISIONS.md` 已扩展至 **ADR-023**：ADR-021（Rust 自有化，取代 ADR-002 中「不移植 Rust、仅外部引用 wasm」约定，外部基线保留只读 sha256 锁定对拍 oracle）；ADR-022（`Fzcpp/audit` 与 `Fzcpp/audit-lab` 公开开源、许可证 PolyForm Noncommercial 1.0.0 与主仓一致、`audit-lab` 以 `games/audit-lab` 子模块接入总站 `main`）；ADR-023（持续自治推进授权与工程纪律延续）。
 - **已合入代码与工具（真实落盘，可核对）**：
   - `src/` **30 个模块目录全部合入**（递归共 **107 个 `.mjs`**，扫描 **0 个 `node:` 导入**）：早期 26 个（`ir`、`ir-loader`、`package-validator`、`runtime`、`lk2`、`lk2-pool`、`layout-l2`、`layout-scheduler`、`field-mapper`、`text-l1`、`font-shaper-rs`、`text-pack`、`transition`、`reconcile`、`reconcile-ir`、`dom-bridge`、`event-geometry`、`scroll-controller`、`template-matcher`、`render-plan`、`scene-assembler`、`gpu-uploader`、`perf-gate`、`fallback-policy`、`contracts`、`viewport-env`）+ M88 的 **`opt-in`** + `294d0bc` 后新增的 **`font-authority`**（M100，merge `abaca6a`，5 文件，统一字体度量权威源）、**`ir-wx`**（M97，merge `b102cc2`，2 文件，零 `TextDecoder` UTF-16 字符串池读取）与 **`fragment-pipeline`**（M98，merge `1faca15`，3 文件，统一片段更新调度管线）。其中 `runtime` 8 文件、`font-shaper-rs` 3 文件，`render-plan` 含 M95 `soa/` 子目录 4 文件共 **8 文件**，`fallback-policy` 含 M82 `circuit/` 子目录 2 文件共 **5 文件**；`dom-bridge` 已含 **M106**（merge `44c2660`）Chromium 140 P0 语义修复，`reconcile` 已含 **M107**（merge `a81c958`）HTML5 换行/注释/游离 `</p>` 保真，`perf-gate` 已含 **M111**（merge `8523fc0`）`outerMeta` 交叉核验与硬门防篡改，`kernel/session.mjs` 已含 **M110**（merge `381131e`）外部 key 隔离与原子性。
   - `tools/` **27 个工具目录合入**：原 22 个（`m0`、`m0b`、`m1`、`harness`、`compiler`、`bench-baseline`（M34+M83 v2 探针，**M105** 已去除资产路径 `D:/` 硬编码并加 `FROZEN_THROUGHPUT_BASELINE_405BC22` 内置冻结基线）、`mountir`（M35+M78）、`repro`、`pixel-gates`、`golden-compare`、`state-baker`、`lk2-baker`、`font-baker`、`text-batch`、`aot-bundler`（M70 + **M89 `conditional-fragments.mjs`** 条件片段 AOT 预烘焙，merge `9dc9f41`）、`css-state-compiler`、`ms1`、`remote-verify`、`wx-package-gate`、`safety-audit`、`text-pixel-gate`、`rust-font-baker`）+ **本批新增 5 个**：**`gl-gate`（M101）**、**`dom-p0-verify`（M102）**、**`hotpath-audit`（M103）**、**`wx-ir-audit`（M97）**、**`fragment-replay`（M98）**。
@@ -140,7 +140,7 @@
 
 ## 3. 文档导航（精确文件名白名单）
 
-`docs/` 下全部 **13 篇固定文件名文档（00～11 与 `DECISIONS.md`）**及本目录 `AGENTS.md` 如下。交叉链接只允许使用这些精确文件名；`09`/`10`/`11` 为用户/Chief 明确批准新增的文档。
+`docs/` 下全部 **14 篇固定文件名文档（00～12 与 `DECISIONS.md`）**及本目录 `AGENTS.md` 如下。交叉链接只允许使用这些精确文件名；`09`/`10`/`11` 为用户/Chief 明确批准新增的文档，`12-WORKFLOW-PR-FLOW.md` 为用户于 2026-12-25 批准的 PR 协作工作流文档。
 
 | 文件 | 内容概要 |
 |---|---|
@@ -157,6 +157,7 @@
 | [`docs/09-CURRENT-STATUS-AND-ROADMAP.md`](docs/09-CURRENT-STATUS-AND-ROADMAP.md) | 当前持续自治推进阶段（ADR-023）与 MS1 方案 A 演进、六道闸快照、**30 个 `src/` 模块与 27 个 `tools/` 目录**（核对基点 `381131e`）/crate 资产清单、持续推进方向与止损准则 |
 | [`docs/10-ENGINEERING-HANDBOOK.md`](docs/10-ENGINEERING-HANDBOOK.md) | 工程操作手册：公开仓双 `.git` 轨同步与 `audit-lab` 总站子模块发布、新工具目录 CLI 入口、LF/`.gitattributes`、GitHub API/推送认证纪律、腾讯云执行机操作与排障 |
 | [`docs/11-EVIDENCE-LEDGER.md`](docs/11-EVIDENCE-LEDGER.md) | 证据台账：M0a/M0b/M21、M33/M47/M57/M34/M35/M71/M72/M50、MS1 六道闸与 §14 `142a554` 后持续自治批次（§14.1–§14.19 为 `142a554`/`294d0bc` 历史核对快照；**§14.20–§14.34 为 `294d0bc` 后至核对基点 `381131e` 最新合入批次与公开仓证据**） |
+| [`docs/12-WORKFLOW-PR-FLOW.md`](docs/12-WORKFLOW-PR-FLOW.md) | PR 协作工作流（2026-12-25 起）：`main` 唯一长期主干（不设 `dev`）、短命分支与 PR 模板、必需检查 `scope-guard`/`directed-tests`、标签门与 Tower 状态映射、串行合并队列、合并后删分支、PR 桥接第二阶段与过渡期双轨 |
 | [`docs/DECISIONS.md`](docs/DECISIONS.md) | ADR-001～ADR-023 拍板决策、证据与理由、被否替代方案与可推翻条件（含 ADR-021 Rust 自有化、ADR-022 公开开源发布与 ADR-023 持续自治推进授权） |
 
 推荐阅读顺序：`AGENTS.md` → 本 `README.md` → `00` → `01` → `DECISIONS.md` → `09`（当前状态）→ 按任务选读 `02`～`08`、`10`（工程操作）、`11`（证据台账）。若并行期本 worktree 尚未合入 `09`/`10`/`11`，可先读 `10` 对应的 `AGENTS.md` §2A/§5A/§7 规则。
@@ -173,9 +174,9 @@ audit/                          # 在根仓本地 tower-base-20261224 上的路�
 ├── .gitattributes              # * text=auto eol=lf，*.png binary（M39 已合入）
 ├── README.md                   # 本文件
 ├── AGENTS.md                   # 执行 agent 硬约束
-├── docs/                       # 固定白名单 13 篇：00～11（11 篇编号文档）与 DECISIONS.md（严禁新建第 14 篇）
+├── docs/                       # 固定白名单 14 篇：00～12（12 篇编号文档）与 DECISIONS.md（严禁新建第 15 篇）
 ├── test/                       # 测试目录：node --test 自动发现 test/ 下测试文件（smoke.test.mjs + 64 个测试子目录，见 11 §14.20 对 helpers.mjs 计数的说明）
-│   └── smoke.test.mjs          # 包配置、锁定清单、.gitignore、13 篇文档白名单链接与口径锚点（含 ADR-001～022 检查，ADR-023 已向后兼容并存）、AGENTS 5A 检查
+│   └── smoke.test.mjs          # 包配置、锁定清单、.gitignore、14 篇文档白名单链接与口径锚点（含 ADR-001～022 检查，ADR-023 已向后兼容并存）、AGENTS 5A 检查
 ├── crates/                     # audit 自有 Rust crate（ADR-021；源码 + Cargo.lock + dist/*.wasm 入库，target/ 永不入库）
 │   ├── audit-font-shaper/      # 已合入（M72，merge d359d8e）：字体度量整形（ttf-parser），wasm dist/audit_font_shaper.wasm = 105,858 B
 │   │   ├── Cargo.toml, Cargo.lock, .gitignore（/target）
@@ -399,6 +400,6 @@ node --test test/font-shaper-rs/*.test.mjs
 
 - **纯文档 / 未授权浏览器任务**：禁止启动 Chrome、Playwright、任何浏览器（含在腾讯云 `audit-tencent` 远程启动）或微信开发者工具模拟器；禁止 `npm install`；禁止联网。只允许纯 Node 脚本、`npm test` 和只读 `git`/`rg` 查询。
 - **已授权浏览器任务**：严格遵守 [`AGENTS.md`](AGENTS.md) §5 的本机 slot / `chrome.lock` 规则（锁与槽在主工作树根 `.team/` 下；释放一律 rename，禁止 `Remove-Item`），或按 §5A 使用腾讯云 `audit-tencent`（一次只开 1 个 Chromium、工作目录在 `~/audit-work/<任务>/`、跑完清理、不占也不伪造本机 `.team` 锁槽、密码永不入库）。
-- 禁止修改 `games/*`、`typora-wt-audit`（按 ADR-021 它是只读对拍 oracle，仓库本身永久只读不改）、根仓 `typora/`、根仓 `docs/`、根仓 `AGENTS.md`、根仓 `.gitignore`、根仓 `.gitmodules`、`.team/` 下任何文件内容（锁/槽文件按 §5 协议由 wrapper 原子创建与改名释放除外）；Tower worker 不修改非自己 `Scope` 的 `audit/**` 或 `audit-lab/**` 文件；`docs/` 严格保持 13 篇白名单文件名，不新建第 14 篇文档。
+- 禁止修改 `games/*`、`typora-wt-audit`（按 ADR-021 它是只读对拍 oracle，仓库本身永久只读不改）、根仓 `typora/`、根仓 `docs/`、根仓 `AGENTS.md`、根仓 `.gitignore`、根仓 `.gitmodules`、`.team/` 下任何文件内容（锁/槽文件按 §5 协议由 wrapper 原子创建与改名释放除外）；Tower worker 不修改非自己 `Scope` 的 `audit/**` 或 `audit-lab/**` 文件；`docs/` 严格保持 14 篇白名单文件名（00～12 与 `DECISIONS.md`），不新建第 15 篇文档。
 - 禁止 worker push 到 `origin`（`Fzcpp/lowpoly-game`）、禁止向 `Fzcpp/lowpoly-game` 开 PR、禁止 worker 直接 push 到 `Fzcpp/audit` 或 `Fzcpp/audit-lab`。本地明确 pathspec 提交后用 `tower.complete` 汇报，由 Tower 评审合并进 `tower-base-20261224`，再由 Chief 同步公开仓并推送至 `Fzcpp/audit`（独立 git 历史）。
 - 完整约束请阅读 [`AGENTS.md`](AGENTS.md)、[`docs/00-VISION-AND-BOUNDARIES.md`](docs/00-VISION-AND-BOUNDARIES.md) 与 [`docs/10-ENGINEERING-HANDBOOK.md`](docs/10-ENGINEERING-HANDBOOK.md)。

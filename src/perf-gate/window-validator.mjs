@@ -27,7 +27,29 @@ export const DEFAULT_WINDOW_POLICY = Object.freeze({
 });
 
 function isPlainObject(value) {
-  return value !== null && typeof value === 'object' && !Array.isArray(value);
+  try {
+    return value !== null && typeof value === 'object' && !Array.isArray(value);
+  } catch {
+    return false;
+  }
+}
+
+const READ_FAILED = Symbol('perf-gate-read-failed');
+
+function safeGet(obj, key) {
+  try {
+    return obj[key];
+  } catch {
+    return READ_FAILED;
+  }
+}
+
+function toSafeClampString(value) {
+  try {
+    return String(value);
+  } catch {
+    return '[unprintable]';
+  }
 }
 
 function ratioWithin(value, min, max) {
@@ -37,12 +59,32 @@ function ratioWithin(value, min, max) {
 function normalizeRatioList(input, baseline) {
   if (input === undefined || input === null) return null;
   if (isPlainObject(input)) {
-    if (input.ratioValues !== undefined) return normalizeRatioList(input.ratioValues);
-    if (input.ratios !== undefined && isPlainObject(input.ratios)) {
-      return normalizeRatioList(Object.values(input.ratios));
+    const ratioValues = safeGet(input, 'ratioValues');
+    if (ratioValues === READ_FAILED) return [NaN];
+    if (ratioValues !== undefined) return normalizeRatioList(ratioValues);
+    const ratios = safeGet(input, 'ratios');
+    if (ratios === READ_FAILED) return [NaN];
+    if (ratios !== undefined && isPlainObject(ratios)) {
+      let values;
+      try {
+        values = Object.values(ratios);
+      } catch {
+        return [NaN];
+      }
+      return normalizeRatioList(values);
     }
-    if (input.values !== undefined) return normalizeRawValuesWithBaseline(input.values, input.baseline ?? baseline);
-    if (input.value !== undefined) return normalizeRawValuesWithBaseline([input.value], input.baseline ?? baseline);
+    const values = safeGet(input, 'values');
+    if (values === READ_FAILED) return [NaN];
+    if (values !== undefined) {
+      const baseLine = safeGet(input, 'baseline');
+      return normalizeRawValuesWithBaseline(values, baseLine === READ_FAILED ? NaN : (baseLine ?? baseline));
+    }
+    const singleValue = safeGet(input, 'value');
+    if (singleValue === READ_FAILED) return [NaN];
+    if (singleValue !== undefined) {
+      const baseLine = safeGet(input, 'baseline');
+      return normalizeRawValuesWithBaseline([singleValue], baseLine === READ_FAILED ? NaN : (baseLine ?? baseline));
+    }
     return null;
   }
   if (!Array.isArray(input)) {
@@ -52,15 +94,30 @@ function normalizeRatioList(input, baseline) {
     return null;
   }
   const out = [];
-  for (let i = 0; i < input.length; i += 1) {
-    const v = input[i];
-    if (isPlainObject(v)) {
-      const current = v.primaryUs ?? v.current ?? v.value ?? v.us ?? v.throughput;
-      const base = v.baseline ?? v.base;
-      if (typeof current !== 'number' || !Number.isFinite(current) || typeof base !== 'number' || !Number.isFinite(base) || base <= 0) {
+  let len;
+  try {
+    len = input.length;
+  } catch {
+    return [NaN];
+  }
+  if (typeof len !== 'number' || !Number.isInteger(len) || len < 0) return [NaN];
+  for (let i = 0; i < len; i += 1) {
+    const v = safeGet(input, i);
+    if (v === READ_FAILED) {
+      out.push(NaN);
+    } else if (isPlainObject(v)) {
+      const current = safeGet(v, 'primaryUs');
+      const cur = current === READ_FAILED ? current
+        : (current ?? safeGet(v, 'current'));
+      const cur2 = cur === undefined ? safeGet(v, 'value') : cur;
+      const cur3 = cur2 === undefined ? safeGet(v, 'us') : cur2;
+      const cur4 = cur3 === undefined ? safeGet(v, 'throughput') : cur3;
+      const baseFirst = safeGet(v, 'baseline');
+      const base = baseFirst === READ_FAILED ? baseFirst : (baseFirst ?? safeGet(v, 'base'));
+      if (typeof cur4 !== 'number' || !Number.isFinite(cur4) || typeof base !== 'number' || !Number.isFinite(base) || base <= 0) {
         out.push(NaN);
       } else {
-        out.push(current / base);
+        out.push(cur4 / base);
       }
     } else {
       out.push(v);
@@ -69,12 +126,32 @@ function normalizeRatioList(input, baseline) {
   return out;
 }
 
+function ownValueOrUndefined(obj, key) {
+  if (!hasOwnKey(obj, key)) return undefined;
+  return safeGet(obj, key);
+}
+
 function normalizeRawValuesWithBaseline(values, baseline) {
   if (!Array.isArray(values) || values.length === 0) return [];
+  let len;
+  try {
+    len = values.length;
+  } catch {
+    return [NaN];
+  }
+  if (typeof len !== 'number' || !Number.isInteger(len) || len < 0) return [NaN];
   const out = [];
-  for (let i = 0; i < values.length; i += 1) {
-    const base = Array.isArray(baseline) ? baseline[i] : (isPlainObject(baseline) ? baseline.primaryUs ?? baseline.value : baseline);
-    const cur = values[i];
+  for (let i = 0; i < len; i += 1) {
+    let base;
+    if (Array.isArray(baseline)) {
+      base = safeGet(baseline, i);
+    } else if (isPlainObject(baseline)) {
+      const primary = safeGet(baseline, 'primaryUs');
+      base = primary === READ_FAILED ? primary : (primary ?? safeGet(baseline, 'value'));
+    } else {
+      base = baseline;
+    }
+    const cur = safeGet(values, i);
     if (typeof cur !== 'number' || !Number.isFinite(cur) || typeof base !== 'number' || !Number.isFinite(base) || base <= 0) {
       out.push(NaN);
     } else {
@@ -85,32 +162,67 @@ function normalizeRawValuesWithBaseline(values, baseline) {
 }
 
 function ratioListOk(list, p) {
-  return Array.isArray(list) && list.length > 0
-    && list.every((r) => ratioWithin(r, p.probeRatioMin, p.probeRatioMax));
+  if (!Array.isArray(list) || list.length === 0) return false;
+  let len;
+  try {
+    len = list.length;
+  } catch {
+    return false;
+  }
+  if (typeof len !== 'number' || !Number.isInteger(len) || len === 0) return false;
+  for (let i = 0; i < len; i += 1) {
+    const r = safeGet(list, i);
+    if (!ratioWithin(r === READ_FAILED ? NaN : r, p.probeRatioMin, p.probeRatioMax)) return false;
+  }
+  return true;
 }
 
 function extraProbeWindowOk(extra, p, baseline) {
   if (extra === undefined || extra === null) return true;
-  if (isPlainObject(extra) && extra.pass === false) return false;
+  if (isPlainObject(extra)) {
+    const passFlag = ownValueOrUndefined(extra, 'pass');
+    if (passFlag === READ_FAILED || passFlag === false) return false;
+  }
   const ratios = normalizeRatioList(extra, baseline);
   if (ratios === null) return false;
   return ratioListOk(ratios, p);
 }
 
-const hasOwnKey = (obj, key) => Object.prototype.hasOwnProperty.call(obj, key);
+const hasOwnKey = (obj, key) => {
+  try {
+    return Object.prototype.hasOwnProperty.call(obj, key);
+  } catch {
+    return false;
+  }
+};
 
 function ownProp(obj, key) {
   if (obj === null || (typeof obj !== 'object' && typeof obj !== 'function')) return undefined;
-  return hasOwnKey(obj, key) ? obj[key] : undefined;
+  if (!hasOwnKey(obj, key)) return undefined;
+  return safeGet(obj, key);
 }
 
 function safeStringify(value) {
   try {
     const s = JSON.stringify(value, (_k, v) => (typeof v === 'bigint' ? String(v) : v));
-    return s === undefined ? String(value) : s;
+    if (s !== undefined) return s;
   } catch {
-    return String(value);
+    // 落入安全回退（抛错 toString / 循环引用都不得穿透公开 API）
   }
+  try {
+    return String(value);
+  } catch {
+    try {
+      return Object.prototype.toString.call(value);
+    } catch {
+      return '[unprintable]';
+    }
+  }
+}
+
+function strictNotFalse(meta, key) {
+  const v = ownProp(meta, key);
+  return v !== READ_FAILED && v !== false;
 }
 
 function isPositiveFinite(value) {
@@ -151,7 +263,7 @@ function resolvePolicy(policy) {
     policyClampDetails[key] = {
       requested: typeof requested === 'number' || typeof requested === 'string' || typeof requested === 'boolean' || requested === null
         ? requested
-        : String(requested),
+        : toSafeClampString(requested),
       applied,
       defaultValue: key.startsWith('minSampleCounts.')
         ? def.minSampleCounts[key.slice('minSampleCounts.'.length)]
@@ -162,10 +274,10 @@ function resolvePolicy(policy) {
 
   const resolveUpper = (key) => {
     const d = def[key];
-    const raw = hasOwnKey(src, key) ? src[key] : undefined;
+    const raw = hasOwnKey(src, key) ? safeGet(src, key) : undefined;
     if (raw === undefined) return d;
     if (!isPositiveFinite(raw)) {
-      markClamped(key, raw, d, 'invalid-value-fallback-default');
+      markClamped(key, raw === READ_FAILED ? '[unreadable]' : raw, d, 'invalid-value-fallback-default');
       return d;
     }
     const applied = Math.min(d, raw);
@@ -175,10 +287,10 @@ function resolvePolicy(policy) {
 
   const resolveLower = (key) => {
     const d = def[key];
-    const raw = hasOwnKey(src, key) ? src[key] : undefined;
+    const raw = hasOwnKey(src, key) ? safeGet(src, key) : undefined;
     if (raw === undefined) return d;
     if (!isPositiveFinite(raw)) {
-      markClamped(key, raw, d, 'invalid-value-fallback-default');
+      markClamped(key, raw === READ_FAILED ? '[unreadable]' : raw, d, 'invalid-value-fallback-default');
       return d;
     }
     const applied = Math.max(d, raw);
@@ -186,30 +298,30 @@ function resolvePolicy(policy) {
     return applied;
   };
 
-  const srcCountsRaw = hasOwnKey(src, 'minSampleCounts') ? src.minSampleCounts : undefined;
+  const srcCountsRaw = hasOwnKey(src, 'minSampleCounts') ? safeGet(src, 'minSampleCounts') : undefined;
   const srcCounts = isPlainObject(srcCountsRaw) ? srcCountsRaw : null;
-  if (hasOwnKey(src, 'minSampleCounts') && src.minSampleCounts !== undefined && srcCounts === null) {
-    markClamped('minSampleCounts', src.minSampleCounts, def.minSampleCounts, 'invalid-container-fallback-default');
+  if (hasOwnKey(src, 'minSampleCounts') && srcCountsRaw !== undefined && srcCounts === null) {
+    markClamped('minSampleCounts', srcCountsRaw === READ_FAILED ? '[unreadable]' : srcCountsRaw, def.minSampleCounts, 'invalid-container-fallback-default');
   }
   const minSampleCounts = {};
   for (const block of Object.keys(def.minSampleCounts)) {
     const d = def.minSampleCounts[block];
-    const raw = srcCounts && hasOwnKey(srcCounts, block) ? srcCounts[block] : undefined;
+    const raw = srcCounts && hasOwnKey(srcCounts, block) ? safeGet(srcCounts, block) : undefined;
     if (raw === undefined) {
       minSampleCounts[block] = d;
       continue;
     }
     if (!isNonNegativeInt(raw)) {
       minSampleCounts[block] = d;
-      markClamped(`minSampleCounts.${block}`, raw, d, 'invalid-value-fallback-default');
-      markClamped('minSampleCounts', src.minSampleCounts, minSampleCounts, 'item-clamped');
+      markClamped(`minSampleCounts.${block}`, raw === READ_FAILED ? '[unreadable]' : raw, d, 'invalid-value-fallback-default');
+      markClamped('minSampleCounts', srcCountsRaw === READ_FAILED ? '[unreadable]' : srcCountsRaw, minSampleCounts, 'item-clamped');
       continue;
     }
     const applied = Math.max(d, raw);
     minSampleCounts[block] = applied;
     if (applied !== raw) {
       markClamped(`minSampleCounts.${block}`, raw, applied, 'relaxation-clamped-to-default');
-      markClamped('minSampleCounts', src.minSampleCounts, minSampleCounts, 'item-clamped');
+      markClamped('minSampleCounts', srcCountsRaw, minSampleCounts, 'item-clamped');
     }
   }
 
@@ -264,7 +376,7 @@ export function evaluateCleanWindow(input = {}, options = {}) {
     && (ownProp(m, 'contextLeakMax') ?? -1) === 0
     && ownProp(m, 'contextTrackingValid') === true;
   checks.foreignChromeMaxZero = ownProp(m, 'foreignChromeMax') === 0;
-  checks.foreignAccountingConsistent = ownProp(m, 'foreignAccountingConsistent') !== false;
+  checks.foreignAccountingConsistent = strictNotFalse(m, 'foreignAccountingConsistent');
   checks.scriptExitCodeZero = ownProp(m, 'scriptExitCode') === 0;
   checks.pageErrorsTotalZero = ownProp(m, 'pageErrorsTotal') === 0;
   checks.functionalPass = ownProp(m, 'functionalPass') === true;
@@ -321,7 +433,8 @@ export function evaluateCleanWindow(input = {}, options = {}) {
 
   let preLockOk;
   if (!preLockProbe) {
-    preLockOk = ownProp(m, 'preLockProbeRequired') !== true;
+    const preLockRequired = ownProp(m, 'preLockProbeRequired');
+    preLockOk = preLockRequired !== READ_FAILED && preLockRequired !== true;
   } else {
     const preLockRatios = Array.isArray(ownProp(preLockProbe, 'ratioValues')) ? ownProp(preLockProbe, 'ratioValues') : [];
     const preLockDev = ownProp(preLockProbe, 'maxDeviationPct');
@@ -338,7 +451,7 @@ export function evaluateCleanWindow(input = {}, options = {}) {
   const inLockDriftOk = ratioWithin(inLockDrift, p.driftRatioMin, p.driftRatioMax);
   const outerDriftOk = ratioWithin(outerDrift, p.driftRatioMin, p.driftRatioMax);
 
-  checks.probesPass = ownProp(m, 'probesPass') !== false && preWindowOk && postWindowOk && preLockOk;
+  checks.probesPass = strictNotFalse(m, 'probesPass') && preWindowOk && postWindowOk && preLockOk;
   checks.preWindowProbeWithin25Pct = preWindowOk;
   checks.postWindowProbeWithin25Pct = postWindowOk;
   checks.preLockProbeWithinThreshold = preLockOk;
@@ -346,13 +459,16 @@ export function evaluateCleanWindow(input = {}, options = {}) {
 
   const maxLoad = ownProp(m, 'maxLoadPctObserved');
   checks.allLoadsOk = maxLoad === null || maxLoad === undefined
-    ? ownProp(m, 'allLoadsOk') !== false
-    : typeof maxLoad === 'number' && Number.isFinite(maxLoad) && maxLoad < p.maxLoadPct && ownProp(m, 'allLoadsOk') !== false;
+    ? strictNotFalse(m, 'allLoadsOk')
+    : typeof maxLoad === 'number' && Number.isFinite(maxLoad) && maxLoad >= 0 && maxLoad < p.maxLoadPct && strictNotFalse(m, 'allLoadsOk');
 
   const sampleCounts = isPlainObject(ownProp(m, 'sampleCounts')) ? ownProp(m, 'sampleCounts') : {};
-  checks.sampleCountsMeetMinimum = Object.entries(p.minSampleCounts).every(
-    ([block, minN]) => (hasOwnKey(sampleCounts, block) && typeof sampleCounts[block] === 'number' ? sampleCounts[block] : 0) >= minN,
-  );
+  checks.sampleCountsMeetMinimum = Object.keys(p.minSampleCounts).every((block) => {
+    const minN = p.minSampleCounts[block];
+    if (!hasOwnKey(sampleCounts, block)) return 0 >= minN;
+    const observed = safeGet(sampleCounts, block);
+    return (typeof observed === 'number' && Number.isFinite(observed) ? observed : 0) >= minN;
+  });
 
   const failedChecks = Object.keys(checks).filter((key) => !checks[key]);
   const reasons = failedChecks.map((check) => ({

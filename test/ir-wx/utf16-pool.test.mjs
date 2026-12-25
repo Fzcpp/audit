@@ -190,7 +190,8 @@ test('air1-pool-view resolves SEC_STRINGS from container directory with multiple
   assert.throws(() => openAir1StringPoolReader(buildContainer([dummyBefore])), /no section with sectionType/);
   assert.throws(() => openAir1StringPoolReader(containerBuffer, { sectionIndex: 0 }), /sectionType/);
   assert.throws(() => openAir1StringPoolReader(containerBuffer, { sectionIndex: 99 }), RangeError);
-  const badStride = buildContainer([{ ...stringsSec, elementStride: 2 }]);
+  // SEC_STRINGS 混合池规范 stride=0；改成 stride=2 是解码层应拒绝的坏包，必须用显式放行开关构造（默认严格校验拦截）
+  const badStride = buildContainer({ allowInconsistentStrideCount: true, sections: [{ ...stringsSec, elementStride: 2 }] });
   assert.throws(() => openAir1StringPoolReader(badStride), /elementStride must be 0/);
 
   const mismatchBuffer = containerBuffer.slice(0);

@@ -13,6 +13,14 @@ import {
 
 export { diffOrderIndex };
 
+// Internal storage: pool slots are 4-byte aligned; instance strides stay at their
+// documented sizes (208B vec / 128B tex) while the fixed pool occupies whole spans.
+const POOL_SLOT_ALIGNMENT = 4;
+
+function ceilToMultiple(value, multiple) {
+  return Math.ceil(value / multiple) * multiple;
+}
+
 export const VEC_STRIDE = 208;
 export const TEX_STRIDE = 128;
 export const DEFAULT_SLOT_SPAN = 256;
@@ -213,15 +221,19 @@ function normalizeRadiiNumbers(entry, boxW, boxH) {
           radiusRaw = Number.parseFloat(tok) || 0;
         }
       }
-      if (typeof radiusRaw === 'number') return new Array(8).fill(fround(Math.max(0, radiusRaw)));
+      if (typeof radiusRaw === 'number') {
+        return new Array(8).fill(fround(Math.max(0, requireFiniteNumber(radiusRaw, 'clip entry radius'))));
+      }
       if (radiusRaw && typeof radiusRaw === 'object' && radiusRaw.pxW !== undefined) {
-        return new Array(8).fill(0).map((_, i) => fround(Math.max(0, i % 2 === 0 ? radiusRaw.pxW : radiusRaw.pxH)));
+        const pxW = fround(Math.max(0, requireFiniteNumber(Number(radiusRaw.pxW), 'clip entry radius.pxW')));
+        const pxH = fround(Math.max(0, requireFiniteNumber(Number(radiusRaw.pxH), 'clip entry radius.pxH')));
+        return new Array(8).fill(0).map((_, i) => (i % 2 === 0 ? pxW : pxH));
       }
     }
     return new Array(8).fill(0);
   }
   if (typeof raw === 'number') {
-    const v = fround(Math.max(0, raw));
+    const v = fround(Math.max(0, requireFiniteNumber(raw, 'clip entry radius')));
     return [v, v, v, v, v, v, v, v];
   }
   if (isArrayLike(raw)) {
@@ -231,7 +243,7 @@ function normalizeRadiiNumbers(entry, boxW, boxH) {
       for (let i = 0; i < 4; i += 1) {
         const p = raw[i];
         if (typeof p === 'number') {
-          const v = fround(Math.max(0, p));
+          const v = fround(Math.max(0, requireFiniteNumber(p, `radii[${i}]`)));
           out.push(v, v);
         } else if (isArrayLike(p) && p.length === 2) {
           out.push(
@@ -245,8 +257,8 @@ function normalizeRadiiNumbers(entry, boxW, boxH) {
       return out;
     }
     if (raw.length === 2 && typeof raw[0] === 'number') {
-      const a = fround(Math.max(0, Number(raw[0])));
-      const b = fround(Math.max(0, Number(raw[1])));
+      const a = fround(Math.max(0, requireFiniteNumber(raw[0], 'radii[0]')));
+      const b = fround(Math.max(0, requireFiniteNumber(raw[1], 'radii[1]')));
       return [a, b, a, b, a, b, a, b];
     }
   }
@@ -471,7 +483,7 @@ export class NumericClipInterner {
         rect: Object.freeze([n[1], n[2], n[3] - n[1], n[4] - n[2]]),
         world: Object.freeze(Array.from(n.subarray(5, 11))),
         radii: Object.freeze(Array.from(n.subarray(11, 19))),
-        numbers: n,
+        numbers: Float64Array.from(n),
       }));
     }
     return Object.freeze(chain);
@@ -479,7 +491,7 @@ export class NumericClipInterner {
 
   getNumbers(id) {
     if (!Number.isInteger(id) || id < 0 || id >= this._nodes.length) return null;
-    return this._nodes[id].chainNumbers;
+    return Float64Array.from(this._nodes[id].chainNumbers);
   }
 }
 
@@ -568,6 +580,14 @@ export function normalizeProgressValue(value, label = 'progress') {
   return num < 0 ? 0 : (num > 1 ? 1 : num);
 }
 
+export function normalizeColorAlpha(value) {
+  try {
+    return normalizeColorValue(value)[3];
+  } catch {
+    return null;
+  }
+}
+
 export function normalizeVisibilityValue(value) {
   if (value === false || value === 0 || value === 'hidden' || value === 'none' || value === null) return false;
   if (value === true || value === 1 || value === 'visible') return true;
@@ -603,6 +623,31 @@ function cloneValue(value) {
     return out;
   }
   return value;
+}
+
+function cloneClipChain(chain) {
+  if (chain === undefined || chain === null) return null;
+  if (!Array.isArray(chain) && !isArrayLike(chain)) {
+    throw new TypeError('clip chain must be an array of clip entries');
+  }
+  return Object.freeze(Array.from(chain, (entry) => (
+    entry && typeof entry === 'object' ? freezeDeepClonedValue(entry) : entry
+  )));
+}
+
+function freezeDeepClonedValue(value) {
+  const cloned = cloneValue(value);
+  if (Array.isArray(cloned)) return Object.freeze(cloned.map((item) => (
+    item && typeof item === 'object' ? freezeDeepClonedValue(item) : item
+  )));
+  if (cloned && typeof cloned === 'object') {
+    for (const key of Object.keys(cloned)) {
+      const child = cloned[key];
+      if (child && typeof child === 'object') cloned[key] = freezeDeepClonedValue(child);
+    }
+    return Object.freeze(cloned);
+  }
+  return cloned;
 }
 
 function defaultByteLengthForKind(kind, _fieldByteOffset, binding) {
@@ -800,7 +845,7 @@ function normalizeTemplateItem(raw, index, templateId) {
     localOrder: raw.localOrder !== undefined ? requireFiniteNumber(raw.localOrder, `${label}.localOrder`) : index,
     positioned,
     isOutOfFlow: raw.isOutOfFlow === true || raw.positioned === true,
-    clipChainLocal: clipChainLocal ? Object.freeze(Array.from(clipChainLocal, (c) => (c && typeof c === 'object' ? Object.freeze({ ...c }) : c))) : null,
+    clipChainLocal: cloneClipChain(clipChainLocal),
     explicitClipSetId: raw.clipSetId !== undefined && raw.clipSetId !== null ? requireNonNegativeInt(raw.clipSetId, `${label}.clipSetId`) : null,
     renderGroupChain: Object.freeze(itemGroupChain),
     passIsland,
@@ -823,19 +868,30 @@ export function packRadiiFlat(radii) {
     return [r, r, r, r, r, r, r, r];
   }
   if (isArrayLike(radii)) {
-    if (radii.length === 8) return Array.from(radii, (v) => Number(v));
+    if (radii.length === 8) {
+      return Array.from(radii, (v, i) => requireFiniteNumber(Number(v), `radii[${i}]`));
+    }
     if (radii.length === 4) {
       const out = [];
-      for (const p of radii) {
-        if (typeof p === 'number') out.push(p, p);
-        else if (isArrayLike(p) && p.length >= 2) out.push(Number(p[0]), Number(p[1]));
-        else throw new TypeError('radii corner must be a number or [rx, ry]');
+      for (let i = 0; i < radii.length; i += 1) {
+        const p = radii[i];
+        if (typeof p === 'number') {
+          const v = requireFiniteNumber(p, `radii[${i}]`);
+          out.push(v, v);
+        } else if (isArrayLike(p) && p.length === 2) {
+          out.push(
+            requireFiniteNumber(Number(p[0]), `radii[${i}][0]`),
+            requireFiniteNumber(Number(p[1]), `radii[${i}][1]`),
+          );
+        } else {
+          throw new TypeError('radii corner must be a number or [rx, ry]');
+        }
       }
       return out;
     }
     if (radii.length === 2 && typeof radii[0] === 'number') {
-      const a = Number(radii[0]);
-      const b = Number(radii[1]);
+      const a = requireFiniteNumber(radii[0], 'radii[0]');
+      const b = requireFiniteNumber(radii[1], 'radii[1]');
       return [a, b, a, b, a, b, a, b];
     }
   }
@@ -939,7 +995,7 @@ export class SceneBuilder {
   }
 
   _poolSpan() {
-    return Math.max(DEFAULT_SLOT_SPAN, this._maxInstanceStride(), this.slotSpan);
+    return ceilToMultiple(Math.max(DEFAULT_SLOT_SPAN, this._maxInstanceStride(), this.slotSpan), POOL_SLOT_ALIGNMENT);
   }
 
   registerTemplateDrawItems(templateId, drawTemplateItems) {
@@ -948,13 +1004,40 @@ export class SceneBuilder {
       throw new TypeError('registerTemplateDrawItems: drawTemplateItems must be an array');
     }
     const normalized = drawTemplateItems.map((item, i) => normalizeTemplateItem(item, i, templateId));
+    const affected = [...this.components.values()].filter((comp) => comp.templateId === templateId);
+    const previousTemplate = this.templates.get(templateId);
+    // Preflight every affected expansion before swapping the template, so an
+    // invalid re-registration leaves the previous working template untouched.
+    const expansions = affected.map((comp) => this._prepareComponentItems(comp, normalized, true));
     this.templates.set(templateId, Object.freeze(normalized));
-
-    // Re-expand already registered components that use this template (e.g. re-registration).
-    for (const comp of this.components.values()) {
-      if (comp.templateId === templateId) {
-        this._expandComponentItems(comp, normalized, true);
+    try {
+      const slotsToAllocate = expansions.reduce(
+        (total, expansion) => total + expansion.newSlotCount,
+        0,
+      );
+      if (slotsToAllocate > 0) {
+        const firstNewSlot = this._allocateSlots(slotsToAllocate);
+        let cursor = firstNewSlot;
+        for (const expansion of expansions) {
+          for (const item of expansion.items) {
+            if (item.slotId < 0) {
+              item.slotId = cursor++;
+              item.instanceSlot = item.slotId;
+              item.poolIndex = item.slotId - this.firstSlotId;
+            }
+          }
+        }
       }
+      this._ensurePoolCapacity();
+      for (const { comp, items } of expansions) this._commitComponentItems(comp, items);
+    } catch (error) {
+      this.templates.set(templateId, previousTemplate);
+      if (previousTemplate) {
+        // Template contents were normalized once and pool rewrites are idempotent
+        // from component slot/default state; restore the prior items.
+        for (const comp of affected) this._expandComponentItems(comp, previousTemplate, true);
+      }
+      throw error;
     }
     this._needsRebuild = true;
     return this;
@@ -983,21 +1066,23 @@ export class SceneBuilder {
     return span;
   }
 
-  _expandComponentItems(comp, templateItems, isReExpand) {
+  _prepareComponentItems(comp, templateItems, isReExpand) {
     const oldByTemplateIndex = new Map();
     if (isReExpand) {
       for (const item of comp.items) {
         oldByTemplateIndex.set(item.templateIndex, item);
       }
     }
+    let newSlotCount = 0;
 
     const nextItems = [];
     for (let i = 0; i < templateItems.length; i += 1) {
       const tItem = templateItems[i];
       const existing = oldByTemplateIndex.get(i);
-      const slotId = existing ? existing.slotId : comp.firstSlot + i;
+      if (!existing) newSlotCount += 1;
+      const slotId = existing ? existing.slotId : -1;
       const slotStride = this._strideForTemplateItem(tItem);
-      const slotSpan = Math.max(this.slotSpan, slotStride, this.defaultSlotSpan);
+      const slotSpan = ceilToMultiple(Math.max(this.slotSpan, slotStride, this.defaultSlotSpan), POOL_SLOT_ALIGNMENT);
 
       const item = {
         componentId: comp.componentId,
@@ -1035,13 +1120,47 @@ export class SceneBuilder {
         }
       }
 
-      // Write initial static instance fields into poolF32.
-      this._writeStaticInstanceFields(item);
+      // Validate binding defaults/current values before any pool byte is written.
+      for (const binding of tItem.fieldBindings) {
+        this._computeBindingBytes(binding, item.slotValues.get(binding.slotName), item);
+      }
       nextItems.push(item);
     }
 
-    comp.items = nextItems;
+    return { comp, items: nextItems, newSlotCount };
+  }
+
+  _commitComponentItems(comp, items) {
+    const liveSlotIds = new Set(items.map((item) => item.slotId));
+    for (const item of comp.items) {
+      if (!liveSlotIds.has(item.slotId)) this.itemsBySlot.delete(item.slotId);
+    }
+    for (const item of items) {
+      this._writeStaticInstanceFields(item, comp);
+      this.itemsBySlot.set(item.slotId, item);
+      item._poolSpanAllocated = this._poolSpan();
+      item._initialMarked = false;
+    }
+    comp.firstSlot = items.length > 0 ? items[0].slotId : comp.firstSlot;
+    comp.items = items;
     this._needsRebuild = true;
+  }
+
+  _expandComponentItems(comp, templateItems, isReExpand) {
+    const prepared = this._prepareComponentItems(comp, templateItems, isReExpand);
+    if (!isReExpand) {
+      const first = this._nextSlotId;
+      let cursor = first;
+      for (const item of prepared.items) {
+        if (item.slotId < 0) item.slotId = cursor++;
+        item.instanceSlot = item.slotId;
+        item.poolIndex = item.slotId - this.firstSlotId;
+      }
+      this._allocateSlots(prepared.items.length);
+      comp.firstSlot = first;
+    }
+    this._ensurePoolCapacity();
+    this._commitComponentItems(comp, prepared.items);
   }
 
   _initialSlotValue(comp, binding) {
@@ -1072,7 +1191,7 @@ export class SceneBuilder {
     }
   }
 
-  _writeStaticInstanceFields(item) {
+  _writeStaticInstanceFields(item, compOfItem) {
     const t = item.template;
     const span = this._poolSpan();
     const f32 = this.poolF32;
@@ -1121,7 +1240,7 @@ export class SceneBuilder {
       this._applyBindingBytesDirect(item.slotId - this.firstSlotId, span, bytes);
     }
     // Write component origin translation into C_x/C_y for initial state.
-    this._writeOriginDirect(item, baseByte, isTex);
+    this._writeOriginDirect(item, baseByte, isTex, compOfItem);
   }
 
   _applyBindingBytesDirect(slotIndexInSpan, slotSpan, patches) {
@@ -1158,10 +1277,10 @@ export class SceneBuilder {
       : 0;
 
     const parentClipChain = descriptor.parentClipChain !== undefined && descriptor.parentClipChain !== null
-      ? Object.freeze(Array.from(descriptor.parentClipChain))
+      ? cloneClipChain(descriptor.parentClipChain)
       : null;
 
-    const firstSlot = this._allocateSlots(templateItems.length);
+    const firstSlot = this._nextSlotId;
     const comp = {
       componentId,
       templateId,
@@ -1200,12 +1319,22 @@ export class SceneBuilder {
       }
     }
 
+    // Expand (which validates every bound slot value) before publishing the
+    // component, so a rejected descriptor leaves no half-registered state.
+    const slotCursorBefore = this._nextSlotId;
+    const poolSlotCountBefore = this._poolSlotCount;
+    try {
+      this._expandComponentItems(comp, templateItems, false);
+    } catch (error) {
+      for (const item of comp.items) this.itemsBySlot.delete(item.slotId);
+      this._nextSlotId = slotCursorBefore;
+      this._poolSlotCount = poolSlotCountBefore;
+      comp.items = [];
+      throw error;
+    }
     this._nextComponentSeq += 1;
     this.components.set(componentId, comp);
     this.componentOrder.push(componentId);
-
-    this._ensurePoolCapacity();
-    this._expandComponentItems(comp, templateItems, false);
     this._markComponentStaticInitial(comp);
 
     return this.getComponentInfo(componentId);
@@ -1262,51 +1391,62 @@ export class SceneBuilder {
     if (!patch || typeof patch !== 'object') throw new TypeError('updateComponent: patch must be an object');
     const comp = this.components.get(componentId);
     if (!comp) throw new RangeError(`updateComponent: unknown componentId ${String(componentId)}`);
+    // Validate the whole patch (including every bound slot) before applying
+    // any field, so an invalid patch is atomic.
+    let nextOriginX = comp.originX;
+    let nextOriginY = comp.originY;
+    let originChanged = false;
     if (patch.originX !== undefined || patch.originY !== undefined || patch.x !== undefined || patch.y !== undefined
       || (isArrayLike(patch.origin) && patch.origin.length >= 2)) {
-      const nx = patch.originX !== undefined ? requireFiniteNumber(patch.originX, 'originX')
+      nextOriginX = patch.originX !== undefined ? requireFiniteNumber(patch.originX, 'originX')
         : (patch.x !== undefined ? requireFiniteNumber(patch.x, 'x')
           : (isArrayLike(patch.origin) ? requireFiniteNumber(Number(patch.origin[0]), 'origin[0]') : comp.originX));
-      const ny = patch.originY !== undefined ? requireFiniteNumber(patch.originY, 'originY')
+      nextOriginY = patch.originY !== undefined ? requireFiniteNumber(patch.originY, 'originY')
         : (patch.y !== undefined ? requireFiniteNumber(patch.y, 'y')
           : (isArrayLike(patch.origin) ? requireFiniteNumber(Number(patch.origin[1]), 'origin[1]') : comp.originY));
-      if (nx !== comp.originX || ny !== comp.originY) {
-        comp.originX = nx;
-        comp.originY = ny;
-        comp.dirtyOrigin = true;
-        comp.dirtyClip = true;
+      originChanged = nextOriginX !== comp.originX || nextOriginY !== comp.originY;
+    }
+    const nextZIndex = patch.zIndex !== undefined ? requireFiniteNumber(patch.zIndex, 'zIndex') : comp.zIndex;
+    const nextVisible = patch.visible !== undefined ? Boolean(patch.visible) : comp.visible;
+    const nextOpacity = patch.opacity !== undefined ? requireFiniteNumber(patch.opacity, 'opacity') : comp.opacity;
+    const nextParentClipChain = patch.parentClipChain !== undefined
+      ? (patch.parentClipChain ? cloneClipChain(patch.parentClipChain) : null)
+      : comp.parentClipChain;
+    const slotPatches = [];
+    if (patch.slots && typeof patch.slots === 'object') {
+      for (const k of Object.keys(patch.slots)) {
+        const value = cloneValue(patch.slots[k]);
+        for (const item of comp.items) {
+          for (const binding of item.template.fieldBindings) {
+            if (binding.slotName === k) this._computeBindingBytes(binding, value, item);
+          }
+        }
+        slotPatches.push([k, value]);
       }
     }
-    if (patch.zIndex !== undefined) {
-      const nz = requireFiniteNumber(patch.zIndex, 'zIndex');
-      if (nz !== comp.zIndex) comp.zIndex = nz;
+    if (originChanged) {
+      comp.originX = nextOriginX;
+      comp.originY = nextOriginY;
+      comp.dirtyOrigin = true;
+      comp.dirtyClip = true;
     }
-    if (patch.visible !== undefined) {
-      const nv = Boolean(patch.visible);
-      if (nv !== comp.visible) {
-        comp.visible = nv;
-        comp.dirtyVisibility = true;
-      }
+    if (nextZIndex !== comp.zIndex) comp.zIndex = nextZIndex;
+    if (nextVisible !== comp.visible) {
+      comp.visible = nextVisible;
+      comp.dirtyVisibility = true;
     }
-    if (patch.opacity !== undefined) {
-      const no = requireFiniteNumber(patch.opacity, 'opacity');
-      if (no !== comp.opacity) {
-        comp.opacity = no;
-        this._markComponentOpacity(comp);
-      }
+    if (nextOpacity !== comp.opacity) {
+      comp.opacity = nextOpacity;
+      this._markComponentOpacity(comp);
     }
     if (patch.parentClipChain !== undefined) {
-      comp.parentClipChain = patch.parentClipChain ? Object.freeze(Array.from(patch.parentClipChain)) : null;
+      comp.parentClipChain = nextParentClipChain;
       comp.dirtyClip = true;
     }
     if (patch.renderGroupChain !== undefined) {
       comp.renderGroupChain = patch.renderGroupChain ? Object.freeze(Array.from(patch.renderGroupChain)) : Object.freeze([]);
     }
-    if (patch.slots && typeof patch.slots === 'object') {
-      for (const k of Object.keys(patch.slots)) {
-        this.updateSlot(componentId, k, patch.slots[k]);
-      }
-    }
+    for (const [k, value] of slotPatches) this.updateSlot(componentId, k, value);
     this._needsRebuild = true;
     return true;
   }
@@ -1322,14 +1462,30 @@ export class SceneBuilder {
   markOriginDirty(componentIdOrSlot) {
     if (this.components.has(componentIdOrSlot)) {
       const comp = this.components.get(componentIdOrSlot);
-      comp.dirtyOrigin = true;
+      this._syncOriginField(comp);
       for (const item of comp.items) {
-        if (!item.template.barrier) this.uploadTracker.markOriginDirty(item.slotId - this.firstSlotId);
+        if (item.template.barrier) continue;
+        const matOff = this._originByteOffsetForItem(item);
+        this.uploadTracker.markInstanceFieldDirty(item.slotId - this.firstSlotId, matOff, 8);
       }
       return;
     }
     const slotIndex = this._resolveSlotIndex(componentIdOrSlot);
+    const item = [...this.itemsBySlot.values()].find((it) => it.slotId - this.firstSlotId === slotIndex);
+    if (item) {
+      const comp = this.components.get(item.componentId);
+      if (comp) this._syncOriginField(comp);
+      this.uploadTracker.markInstanceFieldDirty(slotIndex, this._originByteOffsetForItem(item), 8);
+      return;
+    }
     this.uploadTracker.markOriginDirty(slotIndex);
+  }
+
+  _originByteOffsetForItem(item) {
+    const family = typeof item.template.programFamily === 'string'
+      ? item.template.programFamily
+      : (item.template.programFamily === 1 || item.template.programFamily === 2 ? 'tex-b' : 'vec-a');
+    return isTexFamily(family) ? TEX_OFFSETS.MAT_T_OP : VEC_OFFSETS.MAT_T;
   }
 
   _resolveSlotIndex(slotOrSlotId) {
@@ -1349,30 +1505,35 @@ export class SceneBuilder {
     if (comp.slots.has(slotName) && valuesEqual(prev, normalizedInput)) {
       return { changed: false, slotName, value: normalizedInput, dirtyCount: 0 };
     }
+
+    // Compute every bound patch first; only publish the new slot value once
+    // all bindings accept it, so an invalid value cannot poison later frames.
+    const planned = [];
+    for (const item of comp.items) {
+      const matching = item.template.fieldBindings.filter((b) => b.slotName === slotName);
+      for (const binding of matching) {
+        planned.push({ item, patches: this._computeBindingBytes(binding, normalizedInput, item) });
+      }
+    }
     comp.slots.set(slotName, normalizedInput);
 
     const span = this._poolSpan();
     let dirtyCount = 0;
-    for (const item of comp.items) {
-      item.slotValues.set(slotName, normalizedInput);
-      const matching = item.template.fieldBindings.filter((b) => b.slotName === slotName);
-      if (matching.length === 0) continue;
+    for (const item of comp.items) item.slotValues.set(slotName, normalizedInput);
+    for (const { item, patches } of planned) {
       const slotIndexInSpan = item.slotId - this.firstSlotId;
-      for (const binding of matching) {
-        const patches = this._computeBindingBytes(binding, normalizedInput, item);
-        const currentBytes = this.poolBytes;
-        for (const patch of patches) {
-          if (patch.byteOffset !== null && patch.byteLength > 0) {
-            const curSlice = currentBytes.subarray(slotIndexInSpan * span + patch.byteOffset, slotIndexInSpan * span + patch.byteOffset + patch.byteLength);
-            let differs = curSlice.length !== patch.byteLength;
-            for (let i = 0; i < patch.byteLength && !differs; i += 1) {
-              if (curSlice[i] !== patch.bytes[i]) differs = true;
-            }
-            if (differs) {
-              currentBytes.set(patch.bytes.subarray(0, patch.byteLength), slotIndexInSpan * span + patch.byteOffset);
-              this.uploadTracker.markInstanceFieldDirty(slotIndexInSpan, patch.byteOffset, patch.byteLength);
-              dirtyCount += 1;
-            }
+      const currentBytes = this.poolBytes;
+      for (const patch of patches) {
+        if (patch.byteOffset !== null && patch.byteLength > 0) {
+          const curSlice = currentBytes.subarray(slotIndexInSpan * span + patch.byteOffset, slotIndexInSpan * span + patch.byteOffset + patch.byteLength);
+          let differs = curSlice.length !== patch.byteLength;
+          for (let i = 0; i < patch.byteLength && !differs; i += 1) {
+            if (curSlice[i] !== patch.bytes[i]) differs = true;
+          }
+          if (differs) {
+            currentBytes.set(patch.bytes.subarray(0, patch.byteLength), slotIndexInSpan * span + patch.byteOffset);
+            this.uploadTracker.markInstanceFieldDirty(slotIndexInSpan, patch.byteOffset, patch.byteLength);
+            dirtyCount += 1;
           }
         }
       }
@@ -1506,8 +1667,8 @@ export class SceneBuilder {
     }
   }
 
-  _writeOriginDirect(item, baseByte, isTex) {
-    const comp = this.components.get(item.componentId);
+  _writeOriginDirect(item, baseByte, isTex, compOfItem) {
+    const comp = compOfItem || this.components.get(item.componentId);
     const matOff = isTex ? TEX_OFFSETS.MAT_T_OP : VEC_OFFSETS.MAT_T;
     const start = (baseByte + matOff) / 4;
     this.poolF32[start] = comp.originX;
@@ -1635,10 +1796,7 @@ export class SceneBuilder {
       if (binding.kind === 'visibility') {
         if (!normalizeVisibilityValue(val)) return false;
       } else if (binding.kind === 'color') {
-        if (isArrayLike(val) && val.length >= 4 && Number(val[3]) === 0) {
-          // alpha=0 on color slot hides emission when binding explicitly binds alpha or item alpha slot.
-          if (binding.alphaControlsVisibility !== false) return false;
-        }
+        if (binding.alphaControlsVisibility !== false && normalizeColorAlpha(val) === 0) return false;
       } else if (binding.kind === 'opacity') {
         if (Number(val) === 0) return false;
       }
@@ -1863,8 +2021,9 @@ export class SceneBuilder {
       if (tuple) {
         slotByteRanges.set(item.slotId, tuple);
       } else {
-        // Hidden/culled slots keep their fixed pool byte offset; tuple[0] packIndex is -1 (not drawn).
-        slotByteRanges.set(item.slotId, Object.freeze([-1, poolByteOffset, item.stride]));
+        // Hidden/culled slots keep their fixed pool byte offset; packIndex is -1 (not drawn)
+        // and the range covers only the instance stride, never the wider pool span.
+        slotByteRanges.set(item.slotId, Object.freeze([-1, poolByteOffset, ceilToMultiple(item.stride, POOL_SLOT_ALIGNMENT)]));
       }
     }
 

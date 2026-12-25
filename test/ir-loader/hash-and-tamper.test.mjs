@@ -450,7 +450,8 @@ test('unknown extra sections (future or M37 compiler sections) are tolerated whi
       { sectionType: SEC_ENV_BIND, elementStride: 8, elementCount: 2, bytes: new Uint32Array(4) },
       { sectionType: SEC_MEDIA_VARIANTS, elementStride: 24, elementCount: 2, bytes: new Uint32Array(12) },
       { sectionType: SEC_VAR_INDEX_DIR, elementStride: 16, elementCount: 1, bytes: new Uint32Array(4) },
-      { sectionType: SEC_LK2_TEMPLATES, elementStride: 1, elementCount: 4, bytes: Uint8Array.of(1, 2, 3, 4, 5) },
+      // 不透明字节区段按 SEC_LK2_TEMPLATES 规范以 stride=1、count=byteLength 表达（buildContainer 默认强校验乘积一致）
+      { sectionType: SEC_LK2_TEMPLATES, elementStride: 1, elementCount: 5, bytes: Uint8Array.of(1, 2, 3, 4, 5) },
     ],
   });
 

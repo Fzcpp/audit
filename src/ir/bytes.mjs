@@ -420,11 +420,13 @@ export function writeUtf16Units(target, byteOffset, unitsOrString) {
   const units = typeof unitsOrString === 'string' ? encodeUtf16Units(unitsOrString) : unitsOrString;
   if (!units || typeof units.length !== 'number') throw new TypeError('writeUtf16Units: expected string or code unit array');
   checkRange(bytes, byteOffset, units.length * 2, 'writeUtf16Units');
+  for (let i = 0; i < units.length; i += 1) {
+    assertInt(units[i], 0, 0xffff, 'writeUtf16Units unit');
+  }
   const dv = dataViewOf(bytes);
   void dv.byteLength;
   const base = bytes.byteOffset + byteOffset;
   for (let i = 0; i < units.length; i += 1) {
-    assertInt(units[i], 0, 0xffff, 'writeUtf16Units unit');
     dv.setUint16(base + i * 2, units[i], true);
   }
   return bytes;
@@ -543,6 +545,9 @@ export class ByteReader {
   string() { return this.utf8(); }
 
   utf16(unitCount) {
+    if (!Number.isInteger(unitCount) || unitCount < 0) {
+      throw new RangeError(`ByteReader.utf16: unitCount must be a non-negative integer, got ${unitCount}`);
+    }
     const units = readUtf16Units(this._bytes, this.offset, unitCount);
     this.offset += unitCount * 2;
     return decodeUtf16Units(units);
@@ -633,8 +638,16 @@ export class ByteWriter {
   bytesData(source) { return this.raw(source); }
 
   fixedAscii(str, fixedLength) {
+    assertInt(fixedLength, 0, 0x7fffffff, 'ByteWriter.fixedAscii length');
+    if (typeof str !== 'string') throw new TypeError('ByteWriter.fixedAscii: expected string value');
     this.reserve(fixedLength);
-    writeFixedAscii(this.bytes, this.length, str, fixedLength);
+    const startLength = this.length;
+    try {
+      writeFixedAscii(this.bytes, this.length, str, fixedLength);
+    } catch (error) {
+      this.bytes.fill(0, startLength, startLength + fixedLength);
+      throw error;
+    }
     this.length += fixedLength;
     return this;
   }

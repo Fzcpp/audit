@@ -496,3 +496,47 @@ test('CLI --typora --game-site --out：只读核验写报告到临时目录；�
     fx.cleanup();
   }
 });
+
+test('对抗：markers 非法项 fail-closed（null/undefined/数字/布尔项不抛错也不静默跳过）', () => {
+  const fx = makeFixture();
+  try {
+    for (const spec of [null, undefined, 42, true]) {
+      const result = verifyFreshBundles({
+        typoraDir: fx.typoraDir,
+        gameSiteDir: fx.gameSiteDir,
+        baseline: fx.baseline,
+        markers: [spec],
+      });
+      assert.equal(result.ok, false, `markers=[${String(spec)}] 应失败关闭`);
+      assert.ok(failureCodes(result).includes('MARKER_INVALID'), `markers=[${String(spec)}] 应贡献 MARKER_INVALID failures=${failureCodes(result)}`);
+    }
+    // 对象形式中非法项同样不得静默丢弃（此前 markers:{file:[null]} 返回 ok:true 的假绿）
+    const objNull = verifyFreshBundles({
+      typoraDir: fx.typoraDir,
+      gameSiteDir: fx.gameSiteDir,
+      baseline: fx.baseline,
+      markers: { 'typora-runtime.js': [null] },
+    });
+    assert.equal(objNull.ok, false, '对象形式 null marker 项必须失败关闭，不得静默跳过');
+    assert.ok(failureCodes(objNull).includes('MARKER_INVALID'));
+    // markers 错误类型（字符串）不得静默当作未配置
+    const wrongType = verifyFreshBundles({
+      typoraDir: fx.typoraDir,
+      gameSiteDir: fx.gameSiteDir,
+      baseline: fx.baseline,
+      markers: 'nope',
+    });
+    assert.equal(wrongType.ok, false, 'markers 为字符串（错误类型）必须失败关闭');
+    assert.ok(failureCodes(wrongType).includes('MARKER_INVALID'));
+    // 合法 markers 不受影响（正控）
+    const good = verifyFreshBundles({
+      typoraDir: fx.typoraDir,
+      gameSiteDir: fx.gameSiteDir,
+      baseline: fx.baseline,
+      markers: [{ file: 'typora-runtime.js', text: 'startTypora', kind: 'contains' }],
+    });
+    assert.equal(good.ok, true, JSON.stringify(good.failures));
+  } finally {
+    fx.cleanup();
+  }
+});

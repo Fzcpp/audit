@@ -918,3 +918,26 @@ test('evaluateSampleValidity：未配对/单臂缺失/零行程/无效样本/wor
   assert.equal(custom.valid, true);
   assert.equal(custom.nativeRequired, 2);
 });
+
+test('对抗：resolveMetric 不得把原型链成员当幻影指标（constructor/toString/__proto__）', () => {
+  const metrics = makeMetrics();
+  for (const name of ['constructor', 'toString', '__proto__', 'hasOwnProperty']) {
+    const r = resolveMetric(metrics, { metric: name });
+    assert.equal(r.ok, false, `metric=${name} 不应 resolve 成功`);
+    assert.equal(r.code, 'UNKNOWN_METRIC', `metric=${name} code=${r.code}`);
+  }
+  const nested = resolveMetric(metrics, { metric: 'metrics.toString' });
+  assert.equal(nested.ok, false);
+  assert.equal(nested.code, 'UNKNOWN_METRIC');
+  const nested2 = resolveMetric(metrics, { metric: 'metrics.constructor' });
+  assert.equal(nested2.ok, false);
+  assert.equal(nested2.code, 'UNKNOWN_METRIC');
+  // 预算端到端同样失败关闭（不得因原型函数值假通过）
+  const budget = evaluateBudget({ metric: 'toString', op: '<=', limit: 1e18, confirmed: true }, metrics);
+  assert.equal(budget.pass, false);
+  assert.equal(budget.code, 'UNKNOWN_METRIC');
+  // 正常自有指标不受影响
+  const good = resolveMetric(metrics, { metric: 'frameMs', stat: 'p95' });
+  assert.equal(good.ok, true);
+  assert.equal(good.value, 22);
+});

@@ -457,7 +457,11 @@ test('M122 nested scroll + translate: client coordinates map to local rounded va
   assert.deepEqual(clientToLocal(-12.5, -5, [{ translateX: 0, translateY: 0, scrollLeft: 0, scrollTop: 0, scale: 1 }]), [-12, -5]);
 
   // DPR: scheduler viewport carries dpr=2; guard reads must stay in CSS px.
-  const state = { x: 10, y: 20, width: 100, height: 40 };
+  // The scheduler default boxCoordSpace is component-relative: session boxes
+  // are stored as relative rects and the origin is added by _writeAbsoluteInto.
+  // The mock session therefore returns the relative box (0,0,100,40); with
+  // origin (10,20) the committed absolute box is (10,20,100,40) in CSS px.
+  const state = { x: 0, y: 0, width: 100, height: 40 };
   const session = makeSession(state);
   const scheduler = createLayoutScheduler({ session });
   scheduler.registerInstance({
@@ -687,4 +691,160 @@ test('M122 fuzz: 2000+ random points match independent naive hit reference', () 
       // Another box may legitimately paint above; just record consistency.
     }
   }
+});
+
+// ---------------------------------------------------------------------------
+// M158 二次对抗复核回归：display 归一、pointer-events initial、faulted 读
+// ---------------------------------------------------------------------------
+
+test('M158 display values normalize case and whitespace on the node and ancestors', () => {
+  const dispatchDomEvent = makeDispatcher();
+  const root = makeNode('DIV');
+  const upperNone = connect(root, makeNode('DIV'));
+  upperNone.style.display = 'NONE';
+  const underUpper = connect(upperNone, makeNode('BUTTON'));
+  const spacedNone = connect(root, makeNode('DIV'));
+  spacedNone.style.display = ' none ';
+  const underSpaced = connect(spacedNone, makeNode('BUTTON'));
+  const fieldNone = connect(root, makeNode('DIV'));
+  fieldNone.display = 'None';
+  const underField = connect(fieldNone, makeNode('BUTTON'));
+  const shown = connect(root, makeNode('DIV'));
+  shown.style.display = ' block ';
+  const underShown = connect(shown, makeNode('BUTTON'));
+
+  const hits = new Map();
+  const router = createPointerRouter({
+    hitTest: (x, y) => hits.get(`${x},${y}`) ?? null,
+    dispatchDomEvent,
+  });
+
+  hits.set('1,1', [{ shell: underUpper }]);
+  assert.equal(router.elementFromPoint(1, 1), null, 'display:"NONE" 祖先拦截子孙');
+  assert.equal(
+    router.handleEvent({ type: 'click', pointerId: 1, clientX: 1, clientY: 1 }).dispatched,
+    false,
+    'display:"NONE" 子孙不可命中 (handleEvent)',
+  );
+
+  hits.set('2,2', [{ shell: underSpaced }]);
+  assert.equal(router.elementFromPoint(2, 2), null, 'display:" none " 祖先拦截子孙');
+
+  hits.set('3,3', [{ shell: underField }]);
+  assert.equal(router.elementFromPoint(3, 3), null, 'display 字段 "None" 祖先拦截子孙');
+
+  hits.set('4,4', [{ shell: underShown }]);
+  assert.equal(router.elementFromPoint(4, 4), underShown, 'display:" block " 不拦截子孙');
+});
+
+test('M158 pointer-events initial resolves to auto instead of inheriting ancestor none', () => {
+  const dispatchDomEvent = makeDispatcher();
+  const root = makeNode('DIV');
+  const wrap = connect(root, makeNode('DIV'));
+  wrap.style.pointerEvents = 'none';
+  const initialLeaf = connect(wrap, makeNode('BUTTON'));
+  initialLeaf.style.pointerEvents = 'initial';
+  const under = connect(root, makeNode('BUTTON'));
+
+  const hits = new Map();
+  const router = createPointerRouter({
+    hitTest: (x, y) => hits.get(`${x},${y}`) ?? null,
+    dispatchDomEvent,
+  });
+
+  hits.set('1,1', [{ shell: under }, { shell: initialLeaf }]);
+  const res = router.handleEvent({ type: 'click', pointerId: 1, clientX: 1, clientY: 1 });
+  assert.equal(res.dispatched, true);
+  assert.equal(res.target, initialLeaf, 'pointer-events:initial 子节点按初始值 auto 命中，不穿透到下层');
+  assert.equal(router.elementFromPoint(1, 1), initialLeaf);
+});
+
+test('M158 flush failure is loud once; faulted isolation is scheduler baseline, recovery via a new write re-flushes fresh', () => {
+  const state = { width: 100 };
+  let failFlush = true;
+  const session = {
+    sendDelta() {
+      if (failFlush) throw new Error('kernel down');
+      return { status: 0, boxesSoA: Float32Array.of(0, 0, state.width, 40) };
+    },
+    sendFull() {
+      if (failFlush) throw new Error('kernel down');
+      return { status: 0, boxesSoA: Float32Array.of(0, 0, state.width, 40) };
+    },
+  };
+  const scheduler = createLayoutScheduler({ session });
+  scheduler.registerInstance({ instanceId: 'f-inst', relativeRects: [0, 0, 100, 40] });
+  const guard = createSyncReadGuard({ scheduler });
+
+  scheduler.markStyleChange('f-inst', { kind: 'layout', ops: [{ op: 0x05, nodeId: 1, styleId: 1 }] });
+  assert.throws(
+    () => guard.offsetWidth('f-inst'),
+    (err) => err.name === 'SyncReadFlushError' && err.instanceId === 'f-inst',
+    '首次 flush 失败响亮抛 SyncReadFlushError，不返回旧几何冒充新鲜值',
+  );
+  const record = scheduler.records.get('f-inst');
+  assert.equal(record.faulted, true, '失败后记录隔离为 faulted（scheduler 基线语义）');
+
+  // Baseline (recorded by the M122 review): while faulted, ordinary flushes
+  // skip the record and reads serve the last committed box. The guard must
+  // not change scheduler dirty semantics to force a retry here.
+  assert.equal(guard.offsetWidth('f-inst'), 100, 'faulted 隔离期间读返回最后提交盒（基线 evaluateNeed 语义）');
+
+  // Recovery path: a new layout write clears faulted; the next read flushes
+  // exactly once and serves the refreshed geometry.
+  failFlush = false;
+  state.width = 176;
+  scheduler.markStyleChange('f-inst', { kind: 'layout', ops: [{ op: 0x05, nodeId: 1, styleId: 2 }] });
+  const flushesBefore = guard.syncFlushCount;
+  assert.equal(guard.offsetWidth('f-inst'), 176, '新写清除 faulted 后读经 flush 拿到新几何');
+  assert.equal(guard.syncFlushCount, flushesBefore + 1, '恢复读恰好 flush 一次');
+  assert.equal(guard.offsetWidth('f-inst'), 176);
+  assert.equal(guard.syncFlushCount, flushesBefore + 1, '干净后不再 flush');
+});
+
+test('M158 faulted record with only an origin move stays readable and keeps local origin commit working', () => {
+  let failFlush = true;
+  const session = {
+    sendDelta: () => {
+      if (failFlush) throw new Error('kernel down');
+      return { status: 0, boxesSoA: Float32Array.of(0, 0, 100, 40) };
+    },
+    sendFull: () => {
+      if (failFlush) throw new Error('kernel down');
+      return { status: 0, boxesSoA: Float32Array.of(0, 0, 100, 40) };
+    },
+  };
+  const scheduler = createLayoutScheduler({ session });
+  scheduler.registerInstance({ instanceId: 'fo-inst', relativeRects: [0, 0, 100, 40], originX: 0, originY: 0 });
+  const guard = createSyncReadGuard({ scheduler });
+
+  scheduler.markStyleChange('fo-inst', { kind: 'layout', ops: [{ op: 0x05, nodeId: 1, styleId: 1 }] });
+  assert.throws(() => guard.offsetWidth('fo-inst'), (err) => err.name === 'SyncReadFlushError');
+
+  // Pure origin move on the faulted record: the read must reflect the new
+  // origin (scheduler commits it locally) instead of erroring or going stale.
+  scheduler.setOrigin('fo-inst', 30, 40);
+  failFlush = false;
+  const rect = guard.getBoundingClientRect('fo-inst');
+  assert.equal(rect.left, 30, 'faulted 记录纯 origin 平移后 guard 读反映新原点');
+  assert.equal(rect.top, 40);
+  assert.equal(rect.width, 100);
+
+  // A clean-armed child under a faulted parent: the child's absolute box
+  // depends only on its relative rect plus the origin chain (already
+  // committed), so the child read is a legitimate clean hit while the
+  // parent stays isolated. This pins the baseline boundary instead of
+  // forcing scheduler dirty semantics from the guard side.
+  const cleanBefore = guard.cleanReadHits;
+  const parent = scheduler.registerInstance({ instanceId: 'fo-parent', relativeRects: [0, 0, 200, 200] });
+  scheduler.registerInstance({ instanceId: 'fo-child', parentInstanceId: 'fo-parent', relativeRects: [5, 5, 80, 30], originX: 0, originY: 0 });
+  failFlush = true;
+  scheduler.markStyleChange('fo-parent', { kind: 'layout', ops: [{ op: 0x05, nodeId: 1, styleId: 1 }] });
+  assert.throws(() => guard.offsetWidth('fo-parent'), (err) => err.name === 'SyncReadFlushError');
+  failFlush = false;
+  const childRect = guard.getBoundingClientRect('fo-child');
+  assert.equal(childRect.width, 80);
+  assert.equal(childRect.left, 5);
+  assert.equal(guard.cleanReadHits, cleanBefore + 1, '子盒只依赖已提交 origin 链，干净命中成立');
+  assert.equal(parent.faulted, true, '父 faulted 隔离语义不变（不被子读反复重试）');
 });

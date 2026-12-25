@@ -273,6 +273,12 @@ export const SAFETY_TRAJECTORIES = Object.freeze([
   },
 ]);
 
+for (const traj of SAFETY_TRAJECTORIES) {
+  traj.viewport = Object.freeze({ ...traj.viewport });
+  traj.steps = Object.freeze(traj.steps.slice());
+  Object.freeze(traj);
+}
+
 function withPublicStepShape(step) {
   const out = {};
   for (const field of PUBLIC_STEP_FIELDS) {

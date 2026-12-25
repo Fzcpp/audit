@@ -307,7 +307,9 @@ export class L1TextSlotPacker {
     }
     this._hasValue = false;
     this._lastText = null;
+    this._lastSignature = '';
     this._lastCount = 0;
+    this._lastBoundInput = targetInput;
     this._result.visibleU16 = this.visibleU16;
     this._result.count = 0;
     this._result.glyphCount = 0;

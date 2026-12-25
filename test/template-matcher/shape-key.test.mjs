@@ -14,6 +14,7 @@ import {
   normalizeClasses,
   parseShapeSignature,
   sha256Hex,
+  shapeKeysFromSignature,
   tagShapeKey,
 } from '../../src/template-matcher/shape-key.mjs';
 import { analyzeSkeleton } from '../../tools/m0/skeleton.mjs';
@@ -204,4 +205,13 @@ test('src/template-matcher/*.mjs browser-safe：无 node: 导入、无 DOM 全�
     assert.ok(!/\bwindow\s*\./.test(text), `${f} references window global`);
     assert.ok(!/\bdocument\s*\./.test(text), `${f} references document global`);
   }
+});
+test('M131 对抗回归：shapeKeysFromSignature 标签大小写不敏感，与 HTML 直算一致', () => {
+  const fromSig = shapeKeysFromSignature('root(DIV.Box())');
+  const fromHtml = computeShapeKeys('<div class="Box"></div>');
+  assert.equal(fromSig.componentShapeKey, fromHtml.componentShapeKey, '大写标签签名应与小写 HTML 同键');
+  assert.equal(fromSig.tagShapeKey, 'root(div())');
+  const nested = shapeKeysFromSignature('root(DIV(SPAN.Box(),B()))');
+  assert.equal(nested.tagShapeKey, 'root(div(span(),b()))');
+  assert.equal(shapeKeysFromSignature('root(div.b.a())').componentShapeKey, shapeKeysFromSignature('root(div.a.b())').componentShapeKey, '签名类序不影响 componentShapeKey');
 });

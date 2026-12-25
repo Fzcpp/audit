@@ -220,6 +220,53 @@ function parentChildListOf(base, parentIndex) {
   return base.nodes[parentIndex].childIndices || [];
 }
 
+function validateExplicitPlacement(placement, base, fragIndex, slotName) {
+  const fail = (msg) => { throw new Error(`conditional slot "${slotName}" (${fragIndex}): ${msg}`); };
+  if (placement.type === 'slot') {
+    const { slotIndex, nodeIndex, partIndex } = placement;
+    if (!Number.isInteger(slotIndex) || slotIndex < 0 || slotIndex >= base.slots.length) {
+      fail(`explicit placement invalid slotIndex ${slotIndex} (template has ${base.slots.length} local slots)`);
+    }
+    const desc = base.slots[slotIndex];
+    const node = base.nodes[nodeIndex];
+    if (!Number.isInteger(nodeIndex) || !node || desc.nodeIndex !== nodeIndex || desc.attrName) {
+      fail(`explicit placement slotIndex ${slotIndex} does not match node ${nodeIndex} text position`);
+    }
+    if (!Number.isInteger(partIndex) || partIndex < 0) {
+      fail(`explicit placement invalid partIndex ${partIndex} for slot ${slotIndex}`);
+    }
+    const expectedPart = findTextSlotPartIndex(node, slotIndex);
+    if (expectedPart === -1) fail(`slot ${slotIndex} not found in node ${nodeIndex} textParts`);
+    if (partIndex !== expectedPart) fail(`invalid partIndex ${partIndex} for slot ${slotIndex} at node ${nodeIndex} (expected ${expectedPart})`);
+    return { type: 'slot', slotIndex, nodeIndex, partIndex };
+  }
+  if (placement.type === 'childSpan') {
+    const { parentIndex, startChildIdx, endChildIdx } = placement;
+    if (!Number.isInteger(parentIndex) || (parentIndex !== -1 && (!base.nodes[parentIndex] || base.nodes[parentIndex].tag === '#text'))) {
+      fail(`explicit placement invalid parentNodeIndex ${parentIndex}`);
+    }
+    const childList = parentChildListOf(base, parentIndex);
+    if (!Number.isInteger(startChildIdx) || !Number.isInteger(endChildIdx)
+      || startChildIdx < 0 || endChildIdx < startChildIdx || endChildIdx > childList.length) {
+      fail(`explicit placement invalid childSpan ${startChildIdx}..${endChildIdx} (parent ${parentIndex} has ${childList.length} children)`);
+    }
+    return { type: 'childSpan', parentIndex, startChildIdx, endChildIdx };
+  }
+  if (placement.type === 'childIndex') {
+    const { parentIndex, childIndex } = placement;
+    if (!Number.isInteger(parentIndex) || (parentIndex !== -1 && (!base.nodes[parentIndex] || base.nodes[parentIndex].tag === '#text'))) {
+      fail(`explicit placement invalid parentNodeIndex ${parentIndex}`);
+    }
+    const childList = parentChildListOf(base, parentIndex);
+    if (!Number.isInteger(childIndex) || childIndex < 0 || childIndex > childList.length) {
+      fail(`explicit placement childIndex ${childIndex} out of range 0..${childList.length}`);
+    }
+    return { type: 'childIndex', parentIndex, childIndex };
+  }
+  fail(`unknown placement type "${placement.type}"`);
+  return placement;
+}
+
 function gapSpanForElementIndex(childList, nodes, elementIndex) {
   const elemPositions = [];
   for (let i = 0; i < childList.length; i += 1) {
@@ -711,7 +758,7 @@ function buildConditionalModel(baseInput, slotSpecs, options = {}) {
     usedSlotNames.add(name);
 
     let placement = rawSpec.placement && rawSpec.placement.type
-      ? rawSpec.placement
+      ? validateExplicitPlacement(rawSpec.placement, baseAst, i, name)
       : normalizePlacementForSlot(rawSpec, baseAst, i);
     // Wrap fields (emptyHtml / beforeHtml / afterHtml / separator) ALWAYS store plain decoded text.
     // On emit they are escaped with escapeHtmlText(...); callers wanting HTML child markup must use variantTemplates.
@@ -741,11 +788,15 @@ function buildConditionalModel(baseInput, slotSpecs, options = {}) {
       throw new RangeError(`conditional slot "${name}" maxCount must be an integer between 1 and 10000 (got ${maxCount})`);
     }
 
+    const minCount = rawSpec.minCount !== undefined ? Number(rawSpec.minCount) : 0;
+    if (typeof rawSpec.minCount === 'boolean' || !Number.isInteger(minCount) || minCount < 0 || minCount > maxCount) {
+      throw new RangeError(`conditional slot "${name}" minCount must be an integer between 0 and maxCount (${maxCount}) (got ${minCount})`);
+    }
     conditionalSlots.push({
       index: i,
       name,
       maxCount,
-      minCount: rawSpec.minCount !== undefined ? Math.max(0, Number(rawSpec.minCount)) : 0,
+      minCount,
       position: placement.type === 'slot' ? { slotIndex: placement.slotIndex } : placement.type === 'childSpan'
         ? { parentNodeIndex: placement.parentIndex, startChildIdx: placement.startChildIdx, endChildIdx: placement.endChildIdx }
         : { parentNodeIndex: placement.parentIndex, childIndex: placement.childIndex },
@@ -850,6 +901,10 @@ function selectSubValuesForInstance(rawInstanceValues, instanceIndex, isMultiIns
   return rawInstanceValues;
 }
 
+function setOwnValue(obj, key, value) {
+  Object.defineProperty(obj, key, { value, enumerable: true, writable: true, configurable: true });
+}
+
 function normalizeSlotSelections(model, slotValues, variantSelection) {
   const cond = model && model.conditional;
   if (!cond || !Array.isArray(cond.slots)) {
@@ -861,13 +916,27 @@ function normalizeSlotSelections(model, slotValues, variantSelection) {
   if (variantSelection !== undefined && variantSelection !== null && !isMapSel && !isArrSel && typeof variantSelection !== 'object') {
     throw new TypeError('variantSelection must be an object map ({ [slotName]: null | variantKey }), Map or array');
   }
+  if (isArrSel && variantSelection.length > cond.slots.length) {
+    throw new RangeError(`variantSelection array length ${variantSelection.length} exceeds conditional slot count ${cond.slots.length}`);
+  }
+  if (isMapSel) {
+    const known = new Set(cond.slots.map((s) => s.name));
+    for (const key of variantSelection.keys()) {
+      if (!known.has(key)) throw new Error(`unknown conditional slot "${String(key)}" in variantSelection (known: ${cond.slots.map((s) => s.name).join(', ')})`);
+    }
+  } else if (!isArrSel && variantSelection !== undefined && variantSelection !== null) {
+    const known = new Set(cond.slots.map((s) => s.name));
+    for (const key of Object.keys(variantSelection)) {
+      if (!known.has(key)) throw new Error(`unknown conditional slot "${key}" in variantSelection (known: ${cond.slots.map((s) => s.name).join(', ')})`);
+    }
+  }
 
   for (let fi = 0; fi < cond.slots.length; fi += 1) {
     const slotModel = cond.slots[fi];
     let rawSel;
     if (isArrSel) rawSel = variantSelection[fi];
     else if (isMapSel) rawSel = variantSelection.get(slotModel.name);
-    else if (variantSelection !== undefined && variantSelection !== null) rawSel = variantSelection[slotModel.name];
+    else if (variantSelection !== undefined && variantSelection !== null) rawSel = hasOwn(variantSelection, slotModel.name) ? variantSelection[slotModel.name] : undefined;
 
     if (rawSel !== undefined && rawSel !== null && typeof rawSel === 'object' && !Array.isArray(rawSel) && !isMapSel && hasOwn(rawSel, 'variant')) {
       rawSel = rawSel.variant;
@@ -903,9 +972,9 @@ function normalizeSlotSelections(model, slotValues, variantSelection) {
       throw new RangeError(`variantSelection for "${slotModel.name}" selects ${selectors.length} instances, below minCount ${slotModel.minCount}`);
     }
 
-    const rawFragValues = slotValues === undefined || slotValues === null
+    const rawFragValues = slotValues === undefined || slotValues === null || !isObjectLike(slotValues)
       ? undefined
-      : slotValues instanceof Map ? slotValues.get(slotModel.name) : slotValues[slotModel.name];
+      : slotValues instanceof Map ? slotValues.get(slotModel.name) : hasOwn(slotValues, slotModel.name) ? slotValues[slotModel.name] : undefined;
     const instances = [];
     const isMulti = selectors.length > 1;
     for (let j = 0; j < selectors.length; j += 1) {
@@ -1802,25 +1871,25 @@ function matchParsedConditional(model, parsed, options = {}) {
 function buildMatchSuccess(model, draft, ctx) {
   const variantSelection = {};
   for (const slotModel of model.conditional.slots) {
-    variantSelection[slotModel.name] = null;
+    setOwnValue(variantSelection, slotModel.name, null);
   }
   const scopeMaps = [];
   collectAssignmentsFromLog(draft.log, scopeMaps);
   const slotValues = scopeMaps[0] ? { ...scopeMaps[0] } : {};
 
   for (const slotModel of model.conditional.slots) {
-    const choice = draft.fragChoices[slotModel.name];
+    const choice = hasOwn(draft.fragChoices, slotModel.name) ? draft.fragChoices[slotModel.name] : undefined;
     if (!choice || choice.variantKeys.length === 0) {
-      variantSelection[slotModel.name] = null;
+      setOwnValue(variantSelection, slotModel.name, null);
       continue;
     }
     if (choice.variantKeys.length === 1) {
-      variantSelection[slotModel.name] = choice.variantKeys[0];
+      setOwnValue(variantSelection, slotModel.name, choice.variantKeys[0]);
       const m = scopeMaps[choice.scopeIdxs[0]] || {};
-      slotValues[slotModel.name] = { ...m };
+      setOwnValue(slotValues, slotModel.name, { ...m });
     } else {
-      variantSelection[slotModel.name] = choice.variantKeys.slice();
-      slotValues[slotModel.name] = choice.scopeIdxs.map((scIdx) => ({ ...(scopeMaps[scIdx] || {}) }));
+      setOwnValue(variantSelection, slotModel.name, choice.variantKeys.slice());
+      setOwnValue(slotValues, slotModel.name, choice.scopeIdxs.map((scIdx) => ({ ...(scopeMaps[scIdx] || {}) })));
     }
   }
 

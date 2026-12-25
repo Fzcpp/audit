@@ -154,7 +154,11 @@ export function instrumentGL(gl, options = {}) {
 
   const externalScopeSet = new Set(DEFAULT_EXTERNAL_SCOPES);
   if (options.externalScopes) {
-    for (const name of options.externalScopes) externalScopeSet.add(name);
+    if (typeof options.externalScopes === 'string') {
+      externalScopeSet.add(options.externalScopes);
+    } else {
+      for (const name of options.externalScopes) externalScopeSet.add(name);
+    }
   }
   const scopeStack = [options.defaultScope || UI_SCOPE];
 
@@ -185,17 +189,33 @@ export function instrumentGL(gl, options = {}) {
       cumulative[name] += 1;
       currentFrame[`${prefix}${cap}`] += 1;
       cumulative[`${prefix}${cap}`] += 1;
+      currentFrame.methodCounts[name] += 1;
+      cumulative.methodCounts[name] += 1;
+      if (external) {
+        currentFrame.externalMethodCounts[name] += 1;
+        cumulative.externalMethodCounts[name] += 1;
+      } else {
+        currentFrame.uiMethodCounts[name] += 1;
+        cumulative.uiMethodCounts[name] += 1;
+      }
 
       let instances = 0;
-      if (name === 'drawArraysInstanced') instances = args[3] || 0;
-      else if (name === 'drawElementsInstanced') instances = args[4] || 0;
+      if (name === 'drawArraysInstanced') instances = Number(args[3]) || 0;
+      else if (name === 'drawElementsInstanced') instances = Number(args[4]) || 0;
+      instances = typeof instances === 'number' && Number.isFinite(instances) && instances > 0 ? instances : 0;
       if (instances > 0) {
         currentFrame.instancesDrawn += instances;
         cumulative.instancesDrawn += instances;
         currentFrame[`${prefix}InstancesDrawn`] += instances;
         cumulative[`${prefix}InstancesDrawn`] += instances;
       }
-      if (typeof options.onDraw === 'function') options.onDraw(name, args, scopeLabel);
+      if (typeof options.onDraw === 'function') {
+        try {
+          options.onDraw(name, args, scopeLabel);
+        } catch {
+          // Observer errors must never suppress the underlying draw call.
+        }
+      }
       return;
     }
 
@@ -237,22 +257,20 @@ export function instrumentGL(gl, options = {}) {
         const isDefaultTarget = target === gl.FRAMEBUFFER || gl.FRAMEBUFFER === undefined;
         const isDrawTarget = target === gl.DRAW_FRAMEBUFFER || isDefaultTarget;
         const isReadTarget = target === gl.READ_FRAMEBUFFER || isDefaultTarget;
+        let switched = false;
         if (isDrawTarget) {
-          if (!hasDrawFramebuffer || !Object.is(drawFramebuffer, fb)) {
-            currentFrame.fboSwitches += 1;
-            cumulative.fboSwitches += 1;
-          }
+          if (!hasDrawFramebuffer || !Object.is(drawFramebuffer, fb)) switched = true;
           drawFramebuffer = fb;
           hasDrawFramebuffer = true;
-        } else if (isReadTarget) {
-          if (!hasReadFramebuffer || !Object.is(readFramebuffer, fb)) {
-            currentFrame.fboSwitches += 1;
-            cumulative.fboSwitches += 1;
-          }
         }
         if (isReadTarget) {
+          if (!hasReadFramebuffer || !Object.is(readFramebuffer, fb)) switched = true;
           readFramebuffer = fb;
           hasReadFramebuffer = true;
+        }
+        if (switched) {
+          currentFrame.fboSwitches += 1;
+          cumulative.fboSwitches += 1;
         }
         if (!hasBoundFramebuffer || !Object.is(lastBoundFramebuffer, fb)) {
           lastBoundFramebuffer = fb;
@@ -325,11 +343,12 @@ export function instrumentGL(gl, options = {}) {
       if (typeof fn !== 'function') {
         throw new TypeError('markExternalThreeFrame: fn must be a function');
       }
+      const savedLength = scopeStack.length;
       scopeStack.push(EXTERNAL_THREE_SCOPE);
       try {
         return fn();
       } finally {
-        scopeStack.pop();
+        scopeStack.length = savedLength;
       }
     },
 

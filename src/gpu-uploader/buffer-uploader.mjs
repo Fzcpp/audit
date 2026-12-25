@@ -31,6 +31,15 @@ function requirePositiveInt(value, label) {
   return value;
 }
 
+const MAX_INT32_BYTE_LENGTH = 0x7fffffff;
+
+function requireByteLengthWithinInt32(byteLength, label) {
+  if (!(byteLength <= MAX_INT32_BYTE_LENGTH)) {
+    throw new RangeError(`${label}: byteLength ${String(byteLength)} exceeds the Int32 dirty-range limit ${MAX_INT32_BYTE_LENGTH}`);
+  }
+  return byteLength;
+}
+
 function byteViewOf(source, label) {
   if (source instanceof Uint8Array) return source;
   if (ArrayBuffer.isView(source)) {
@@ -291,6 +300,10 @@ export function createInstanceBufferUploader(gl, options = {}) {
   if (typeof growthFactor !== 'number' || !Number.isFinite(growthFactor) || growthFactor < 1) {
     throw new RangeError(`createInstanceBufferUploader: invalid growthFactor ${String(growthFactor)}`);
   }
+  const orderMergeGapOption = options.orderMergeGapBytes !== undefined ? options.orderMergeGapBytes : 0;
+  if (typeof orderMergeGapOption !== 'number' || !Number.isFinite(orderMergeGapOption) || orderMergeGapOption < 0) {
+    throw new RangeError(`createInstanceBufferUploader: invalid orderMergeGapBytes ${String(orderMergeGapOption)}`);
+  }
 
   const orderTarget = options.orderTarget !== undefined ? options.orderTarget
     : (gl.ELEMENT_ARRAY_BUFFER !== undefined ? gl.ELEMENT_ARRAY_BUFFER : target);
@@ -309,7 +322,7 @@ export function createInstanceBufferUploader(gl, options = {}) {
   let orderInitialized = false;
   let orderCapacityIndices = 0;
   let prevOrderLength = 0;
-  const orderMergeGapBytes = options.orderMergeGapBytes !== undefined ? options.orderMergeGapBytes : 0;
+  const orderMergeGapBytes = orderMergeGapOption;
   let orderMirror = new Uint32Array(0);
   let orderBytes = new Uint8Array(0);
 
@@ -445,7 +458,7 @@ export function createInstanceBufferUploader(gl, options = {}) {
   }
 
   function allocateInstanceBuffer(cap, stride, isGrowth) {
-    const byteLength = cap * stride;
+    const byteLength = requireByteLengthWithinInt32(cap * stride, 'allocateInstanceBuffer');
     const nextStaging = new Uint8Array(byteLength);
     if (staging && staging.byteLength > 0 && nextStaging.byteLength > 0) {
       if (stride === strideBytes) {
@@ -477,6 +490,7 @@ export function createInstanceBufferUploader(gl, options = {}) {
   }
 
   function ensureOrderCapacity(minIndices, preserveUsedIndices) {
+    requireByteLengthWithinInt32(minIndices * 4, 'ensureOrderCapacity');
     if (!orderInitialized || minIndices > orderCapacityIndices) {
       const required = Math.max(minIndices, 1);
       const nextCap = !orderInitialized
@@ -586,7 +600,8 @@ export function createInstanceBufferUploader(gl, options = {}) {
     init(cap, stride, initOptions = {}) {
       requireNonNegInt(cap, 'init.capacityInstances');
       requirePositiveInt(stride, 'init.strideBytes');
-      if (initialized && initOptions.force !== true) {
+      const opts = initOptions && typeof initOptions === 'object' ? initOptions : {};
+      if (initialized && opts.force !== true) {
         if (cap > capacityInstances || stride !== strideBytes) {
           if (stride !== strideBytes && cap < capacityInstances) {
             throw new RangeError(`init: changing stride from ${strideBytes} to ${stride} requires force=true`);
@@ -654,6 +669,7 @@ export function createInstanceBufferUploader(gl, options = {}) {
     writeInstance(instanceIndex, f32ViewOrBytes, byteOffsetWithinInstance = 0, byteLength) {
       requireNonNegInt(instanceIndex, 'writeInstance.instanceIndex');
       requireNonNegInt(byteOffsetWithinInstance, 'writeInstance.byteOffsetWithinInstance');
+      if (byteLength !== undefined && byteLength !== null) requireNonNegInt(byteLength, 'writeInstance.byteLength');
       if (!initialized) {
         if (strideBytes > 0) init(Math.max(capacityInstances, instanceIndex + 1), strideBytes);
         else throw new Error('writeInstance: uploader is not initialized; call init(capacityInstances, strideBytes) first');
@@ -685,6 +701,7 @@ export function createInstanceBufferUploader(gl, options = {}) {
 
     writeBytes(bufferByteOffset, source, byteLength) {
       requireNonNegInt(bufferByteOffset, 'writeBytes.bufferByteOffset');
+      if (byteLength !== undefined && byteLength !== null) requireNonNegInt(byteLength, 'writeBytes.byteLength');
       if (!initialized) {
         if (strideBytes > 0) init(Math.max(capacityInstances, 1), strideBytes);
         else throw new Error('writeBytes: uploader is not initialized');
@@ -738,14 +755,38 @@ export function createInstanceBufferUploader(gl, options = {}) {
       stateCache.bindBuffer(target, buffer);
       let calls = 0;
       let bytesUploaded = 0;
-      for (let i = 0; i < mergedCount; i += 1) {
-        const start = mergeScratch[i * 2];
-        const end = mergeScratch[i * 2 + 1];
-        lastFlushFlat[i * 2] = start;
-        lastFlushFlat[i * 2 + 1] = end;
-        gl.bufferSubData(target, start, staging.subarray(start, end));
-        calls += 1;
-        bytesUploaded += end - start;
+      try {
+        for (let i = 0; i < mergedCount; i += 1) {
+          const start = mergeScratch[i * 2];
+          const end = mergeScratch[i * 2 + 1];
+          lastFlushFlat[i * 2] = start;
+          lastFlushFlat[i * 2 + 1] = end;
+          gl.bufferSubData(target, start, staging.subarray(start, end));
+          calls += 1;
+          bytesUploaded += end - start;
+        }
+      } catch (error) {
+        lastFlushCount = calls;
+        // Flush may have added dirty pairs via reentrancy; only re-queue uploaded-but-unwritten ranges.
+        const notYetUploaded = mergedCount - calls;
+        if (notYetUploaded > 0) {
+          const requeued = new Int32Array(notYetUploaded * 2);
+          for (let i = 0; i < notYetUploaded; i += 1) {
+            requeued[i * 2] = mergeScratch[(calls + i) * 2];
+            requeued[i * 2 + 1] = mergeScratch[(calls + i) * 2 + 1];
+          }
+          const neededInts = (notYetUploaded + dirtyCount) * 2;
+          if (neededInts > dirtyFlat.length) {
+            const grown = new Int32Array(Math.max(neededInts, dirtyFlat.length * 2));
+            grown.set(dirtyFlat);
+            dirtyFlat = grown;
+          }
+          dirtyFlat.set(requeued, dirtyCount * 2);
+          dirtyCount += notYetUploaded;
+        }
+        totalBufferSubDataCalls += calls;
+        totalBufferSubDataBytes += bytesUploaded;
+        throw error;
       }
       totalBufferSubDataCalls += calls;
       totalBufferSubDataBytes += bytesUploaded;
@@ -784,22 +825,30 @@ export function createInstanceBufferUploader(gl, options = {}) {
       if (!indices || (typeof indices.length !== 'number')) {
         throw new TypeError('setOrderIndex: indices must be a Uint32Array or array of u32 integers');
       }
+      const orderOpts = orderOptions && typeof orderOptions === 'object' ? orderOptions : {};
       let nextU32;
       if (indices instanceof Uint32Array) {
         nextU32 = indices;
       } else if (ArrayBuffer.isView(indices)) {
         nextU32 = new Uint32Array(indices.length);
-        for (let i = 0; i < indices.length; i += 1) nextU32[i] = indices[i] >>> 0;
+        for (let i = 0; i < indices.length; i += 1) {
+          const v = indices[i];
+          if (typeof v !== 'number' || !Number.isInteger(v) || v < 0 || v > 0xffffffff) {
+            throw new RangeError(`setOrderIndex: invalid u32 index at [${i}]: ${String(v)}`);
+          }
+          nextU32[i] = v >>> 0;
+        }
       } else if (Array.isArray(indices)) {
-        nextU32 = Uint32Array.from(indices);
+        nextU32 = new Uint32Array(indices.length);
+        for (let i = 0; i < indices.length; i += 1) {
+          const v = indices[i];
+          if (typeof v !== 'number' || !Number.isInteger(v) || v < 0 || v > 0xffffffff) {
+            throw new RangeError(`setOrderIndex: invalid u32 index at [${i}]: ${String(v)}`);
+          }
+          nextU32[i] = v >>> 0;
+        }
       } else {
         throw new TypeError('setOrderIndex: indices must be a Uint32Array or array');
-      }
-      for (let i = 0; i < nextU32.length; i += 1) {
-        const v = nextU32[i];
-        if (typeof v !== 'number' || !Number.isInteger(v) || v < 0 || v > 0xffffffff) {
-          throw new RangeError(`setOrderIndex: invalid u32 index at [${i}]: ${String(v)}`);
-        }
       }
 
       const hadOrderData = orderInitialized && prevOrderLength > 0;
@@ -873,7 +922,7 @@ export function createInstanceBufferUploader(gl, options = {}) {
       const mergedCount = mergeNormalizedFlatInto(
         orderRangesFlat,
         rangeCount,
-        orderOptions.mergeGapBytes !== undefined ? orderOptions.mergeGapBytes : orderMergeGapBytes,
+        orderOpts.mergeGapBytes !== undefined ? orderOpts.mergeGapBytes : orderMergeGapBytes,
         4,
         orderBytes.byteLength,
         orderMergedFlat,
@@ -887,15 +936,29 @@ export function createInstanceBufferUploader(gl, options = {}) {
       stateCache.bindBuffer(orderTarget, orderBuffer);
       let calls = 0;
       let bytesUploaded = 0;
-      for (let i = 0; i < mergedCount; i += 1) {
-        const start = orderMergedFlat[i * 2];
-        const end = orderMergedFlat[i * 2 + 1];
-        const wordStart = start >>> 2;
-        const wordEnd = end >>> 2;
-        for (let w = wordStart; w < wordEnd; w += 1) orderMirror[w] = nextU32[w];
-        gl.bufferSubData(orderTarget, start, orderBytes.subarray(start, end));
-        calls += 1;
-        bytesUploaded += end - start;
+      try {
+        for (let i = 0; i < mergedCount; i += 1) {
+          const start = orderMergedFlat[i * 2];
+          const end = orderMergedFlat[i * 2 + 1];
+          // Upload from nextU32 bytes: the mirror is written only after a
+          // successful upload, so on failure it already matches the GPU for
+          // completed ranges and keeps the pre-call words for the failed
+          // tail; the retry re-uploads exactly that tail. No full-mirror
+          // snapshot is allocated on the success path.
+          gl.bufferSubData(orderTarget, start, new Uint8Array(nextU32.buffer, nextU32.byteOffset + start, end - start));
+          const wordStart = start >>> 2;
+          const wordEnd = end >>> 2;
+          for (let w = wordStart; w < wordEnd; w += 1) orderMirror[w] = nextU32[w];
+          calls += 1;
+          bytesUploaded += end - start;
+        }
+      } catch (error) {
+        prevOrderLength = prevOrderLengthSnapshot;
+        totalBufferSubDataCalls += calls;
+        totalBufferSubDataBytes += bytesUploaded;
+        lastOrderCalls = calls;
+        lastOrderBytes = bytesUploaded;
+        throw error;
       }
       totalBufferSubDataCalls += calls;
       totalBufferSubDataBytes += bytesUploaded;
@@ -919,6 +982,7 @@ export function createInstanceBufferUploader(gl, options = {}) {
         if (nextGl !== gl) {
           gl = nextGl;
           if (ownsStateCache) stateCache = createGLStateCache(gl);
+          else if (typeof stateCache.setContext === 'function') stateCache.setContext(gl);
           else stateCache.invalidateAll();
         } else {
           stateCache.invalidateAll();

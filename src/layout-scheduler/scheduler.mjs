@@ -692,6 +692,7 @@ export class LayoutScheduler {
     this.flushing = false;
     this.flushCount = 0;
     this.flushCalls = 0;
+    this._nextInsertionOrder = 0;
     this._lastSessionKernelStepCount = typeof this.session.kernelStepCount === 'number' ? this.session.kernelStepCount : undefined;
 
     this.metrics = this._createInitialMetrics();
@@ -781,6 +782,15 @@ export class LayoutScheduler {
       ? toF32Array(spec.relativeRects, 'relativeRects')
       : (spec.rects !== undefined ? toF32Array(spec.rects, 'rects') : new Float32Array(4));
     if (relativeRects.length === 0) relativeRects = new Float32Array(4);
+    if (relativeRects.length % 4 !== 0) {
+      throw new RangeError(`registerInstance: relativeRects length must be a multiple of 4, got ${relativeRects.length}`);
+    }
+    if (spec.cbW !== undefined || spec.cbWidth !== undefined) {
+      assertFiniteNumber(spec.cbW !== undefined ? spec.cbW : spec.cbWidth, 'cbW');
+    }
+    if (spec.cbH !== undefined || spec.cbHeight !== undefined) {
+      assertFiniteNumber(spec.cbH !== undefined ? spec.cbH : spec.cbHeight, 'cbH');
+    }
 
     const originX = Math.fround(assertFiniteNumber(pick(spec, ['originX'], 0), 'originX'));
     const originY = Math.fround(assertFiniteNumber(pick(spec, ['originY'], 0), 'originY'));
@@ -854,7 +864,7 @@ export class LayoutScheduler {
       parentInstanceId: parentInstanceId === undefined ? null : parentInstanceId,
       parentId: parentInstanceId === undefined ? null : parentInstanceId,
       depth: 0,
-      insertionOrder: this.records.size,
+      insertionOrder: this._nextInsertionOrder++,
       dependsOn: new Set(Array.isArray(spec.dependsOn) ? spec.dependsOn : []),
       viewportDependencies: spec.viewportDependencies ? new Set(spec.viewportDependencies) : null,
       dependsOnViewport: spec.dependsOnViewport !== undefined ? Boolean(spec.dependsOnViewport) : true,
@@ -887,14 +897,24 @@ export class LayoutScheduler {
     };
 
     this.records.set(instanceId, record);
-    this._recomputeDepths();
-    if (this.sessionMode === 'm22' && this.sessionAdapter && typeof this.sessionAdapter.resolveTreeKey === 'function') {
-      try {
-        const resolvedKey = this.sessionAdapter.resolveTreeKey(record);
-        if (resolvedKey && !record.treeKey) record.treeKey = resolvedKey;
-      } catch {}
+    try {
+      this._recomputeDepths();
+      if (this.sessionMode === 'm22' && this.sessionAdapter && typeof this.sessionAdapter.resolveTreeKey === 'function') {
+        try {
+          const resolvedKey = this.sessionAdapter.resolveTreeKey(record);
+          if (resolvedKey && !record.treeKey) record.treeKey = resolvedKey;
+        } catch {}
+      }
+      this.geometryStore.set(instanceId, record);
+    } catch (err) {
+      this.records.delete(instanceId);
+      this.circuits.delete(instanceId);
+      try { this._recomputeDepths(); } catch {}
+      if (this.geometryStore && typeof this.geometryStore.delete === 'function') {
+        try { this.geometryStore.delete(instanceId); } catch {}
+      }
+      throw err;
     }
-    this.geometryStore.set(instanceId, record);
     this._writeAbsoluteInto(record);
     record.lastCommittedAbsRects.set(record.absoluteRects);
     return record;
@@ -942,6 +962,7 @@ export class LayoutScheduler {
         item.dirtyEpoch += 1;
         this.originQueue.add(item.instanceId);
         if (item.dirtyLevel < DIRTY_LAYOUT) this._syncDirtyLevel(item);
+        if (this.flushing) this.metrics.marksDuringFlush += 1;
       }
     }
     return record;
@@ -1060,11 +1081,12 @@ export class LayoutScheduler {
     const wasKernelLayoutQueued = (record.dirtyMask & MASK_LAYOUT) !== 0 && record._layoutRequiresKernel === true;
 
     if (kind === 'field') {
-      const wasAlreadyOnlyField = record.dirtyLevel === DIRTY_FIELD && this.fieldQueue.has(record.instanceId);
+      const wasAlreadyField = (record.dirtyMask & MASK_FIELD) !== 0 && this.fieldQueue.has(record.instanceId);
       record.dirtyMask |= MASK_FIELD;
       this.fieldQueue.add(record.instanceId);
-      if (wasAlreadyOnlyField) this.metrics.dedupedMarks += 1;
+      if (wasAlreadyField) this.metrics.dedupedMarks += 1;
       record.dirtyEpoch += 1;
+      if (this.flushing) this.metrics.marksDuringFlush += 1;
       this._syncDirtyLevel(record);
       return record.dirtyLevel;
     }
@@ -1075,6 +1097,7 @@ export class LayoutScheduler {
       this.geomQueue.add(record.instanceId);
       if (alreadyGeom) this.metrics.dedupedMarks += 1;
       record.dirtyEpoch += 1;
+      if (this.flushing) this.metrics.marksDuringFlush += 1;
       this._syncDirtyLevel(record);
       return record.dirtyLevel;
     }
@@ -1211,7 +1234,12 @@ export class LayoutScheduler {
   markDirty(instanceId, level = DIRTY_LAYOUT, ops = null) {
     if (level === 'field' || level === DIRTY_FIELD) return this.markStyleChange(instanceId, { kind: 'field' });
     if (level === 'geom' || level === DIRTY_GEOM) return this.markStyleChange(instanceId, { kind: 'geom' });
-    return this.markStyleChange(instanceId, { kind: 'layout', ops });
+    if (level === 'layout' || level === DIRTY_LAYOUT) return this.markStyleChange(instanceId, { kind: 'layout', ops });
+    if (level === 'paint' || level === 'paint-only') return this.markStyleChange(instanceId, { kind: 'field' });
+    // Legacy cross-module trap (see contracts/dirty.mjs): raw DIRTY_MASK.FIELD (4)
+    // is not a DIRTY_LEVEL; preserve its historical escalation to LAYOUT.
+    if (level === 4) return this.markStyleChange(instanceId, { kind: 'layout', ops });
+    throw new TypeError(`markDirty: unsupported dirty level ${String(level)}`);
   }
 
   setOrigin(instanceId, x, y) {
@@ -1220,11 +1248,12 @@ export class LayoutScheduler {
     assertFiniteNumber(y, 'setOrigin.y');
     const nextX = Math.fround(x);
     const nextY = Math.fround(y);
-    if (Object.is(record.originX, nextX) && Object.is(record.originY, nextY)) return false;
+    if ((record.originX === nextX) && (record.originY === nextY)) return false;
     record.originX = nextX;
     record.originY = nextY;
     record.originDirty = true;
     record.dirtyEpoch += 1;
+    if (this.flushing) this.metrics.marksDuringFlush += 1;
     this.originQueue.add(record.instanceId);
     return true;
   }
@@ -1240,6 +1269,9 @@ export class LayoutScheduler {
     }
     assertFiniteNumber(viewportW, 'setViewport.viewportW');
     assertFiniteNumber(viewportH, 'setViewport.viewportH');
+    if (viewportW < 0 || viewportH < 0) {
+      throw new RangeError(`setViewport: viewport size must be non-negative, got ${viewportW}x${viewportH}`);
+    }
     assertFiniteNumber(rootPx, 'setViewport.rootPx');
 
     const dpr = options.dpr !== undefined ? assertFiniteNumber(options.dpr, 'setViewport.dpr') : this.viewport.dpr;
@@ -1294,11 +1326,9 @@ export class LayoutScheduler {
         record.needsLayoutRetry = false;
         record.dirtyEpoch += 1;
         record.layoutEpoch += 1;
-        if (queueInvalidations) {
-          this.layoutQueue.set(record.instanceId, true);
-          record.pendingInvalidation = record.pendingInvalidation || 'viewport';
-          invalidated += 1;
-        }
+        this.layoutQueue.set(record.instanceId, true);
+        record.pendingInvalidation = record.pendingInvalidation || 'viewport';
+        if (queueInvalidations) invalidated += 1;
       } else if (!record.originDirty && record.dirtyLevel === DIRTY_CLEAN) {
         this._writeAbsoluteInto(record);
         record.committedViewportKey = record.dependsOnViewport ? record.committedViewportKey : nextKey;
@@ -1450,24 +1480,24 @@ export class LayoutScheduler {
     originItems.sort(compareByDepthThenInsertion);
 
     const inOrigin = new Set(originItems.map((r) => r.instanceId));
-    const fieldItems = [];
-    for (const id of this.fieldQueue) {
-      const record = this.records.get(id);
-      if (!record || inLayout.has(id) || inOrigin.has(id)) continue;
-      if (record.faulted && !includeFaulted) continue;
-      if (record.dirtyMask === MASK_FIELD) fieldItems.push(record);
-    }
-    fieldItems.sort(compareByDepthThenInsertion);
-
-    const fieldIds = new Set(fieldItems.map((r) => r.instanceId));
     const geomItems = [];
     for (const id of this.geomQueue) {
       const record = this.records.get(id);
-      if (!record || inLayout.has(id) || inOrigin.has(id) || fieldIds.has(id)) continue;
+      if (!record || inLayout.has(id) || inOrigin.has(id)) continue;
       if (record.faulted && !includeFaulted) continue;
       if ((record.dirtyMask & MASK_GEOM) !== 0) geomItems.push(record);
     }
     geomItems.sort(compareByDepthThenInsertion);
+
+    const inGeom = new Set(geomItems.map((r) => r.instanceId));
+    const fieldItems = [];
+    for (const id of this.fieldQueue) {
+      const record = this.records.get(id);
+      if (!record || inLayout.has(id) || inOrigin.has(id) || inGeom.has(id)) continue;
+      if (record.faulted && !includeFaulted) continue;
+      if ((record.dirtyMask & MASK_FIELD) !== 0) fieldItems.push(record);
+    }
+    fieldItems.sort(compareByDepthThenInsertion);
 
     return { layoutItems, originItems, fieldItems, geomItems };
   }
@@ -1582,10 +1612,11 @@ export class LayoutScheduler {
   }
 
   _restoreSingleRecordToQueues(record) {
+    if (!this.records.has(record.instanceId)) return;
     if (record.originDirty) this.originQueue.add(record.instanceId);
     if ((record.dirtyMask & MASK_LAYOUT) !== 0 && !record.needsLayoutRetry) {
       this.layoutQueue.set(record.instanceId, true);
-    } else if ((record.dirtyMask & MASK_FIELD) !== 0 && (record.dirtyMask & MASK_GEOM) === 0) {
+    } else if ((record.dirtyMask & MASK_FIELD) !== 0) {
       this.fieldQueue.add(record.instanceId);
     }
     if ((record.dirtyMask & MASK_GEOM) !== 0) {
@@ -1626,7 +1657,7 @@ export class LayoutScheduler {
     }
     for (const id of this.fieldQueue) {
       const record = this.records.get(id);
-      if (!record || (record.dirtyMask & MASK_FIELD) === 0 || record.dirtyMask !== MASK_FIELD) this.fieldQueue.delete(id);
+      if (!record || (record.dirtyMask & MASK_FIELD) === 0) this.fieldQueue.delete(id);
     }
     for (const id of this.geomQueue) {
       const record = this.records.get(id);
@@ -1644,7 +1675,7 @@ export class LayoutScheduler {
       if ((record.dirtyMask & MASK_LAYOUT) !== 0 && !record.needsLayoutRetry) {
         this.layoutQueue.set(record.instanceId, true);
       }
-      if (record.dirtyMask === MASK_FIELD) this.fieldQueue.add(record.instanceId);
+      if ((record.dirtyMask & MASK_FIELD) !== 0) this.fieldQueue.add(record.instanceId);
       if ((record.dirtyMask & MASK_GEOM) !== 0) this.geomQueue.add(record.instanceId);
       if (record.originDirty) this.originQueue.add(record.instanceId);
       this._syncDirtyLevel(record);
@@ -1791,6 +1822,7 @@ export class LayoutScheduler {
         this._commitG0(record, reason, layoutCommitContext(record, startLayoutEpoch, startDirtyEpoch));
         return;
       }
+      if (explicitG0) this.metrics.g0Misses += 1;
 
       const deltaFn = record.buildDeltaFn || this.buildDeltaFn;
       let shouldSendDelta = false;
@@ -1906,7 +1938,11 @@ export class LayoutScheduler {
         appliedBoxes: committed,
       });
     } catch (err) {
-      if (!isLayoutRecoverableError(err) && record.dirtyMask !== 0) {
+      if (!isLayoutRecoverableError(err) && record.dirtyMask !== 0 && this.records.has(record.instanceId)) {
+        const exc = err;
+        if (exc && exc.layoutFaultedDiscardOps === true) {
+          record.pendingDeltaOps = [];
+        }
         this.layoutQueue.set(record.instanceId, true);
       }
       throw err;
@@ -2063,17 +2099,21 @@ export class LayoutScheduler {
       const failCause = thrown ? `full-throw-${thrown.code || thrown.status || 'error'}` : `full-status-${statusInfo.status}`;
       const ctx = commitCtx || layoutCommitContext(record, record.layoutEpoch, record.dirtyEpoch);
       this._enterL3(record, failCause, reason);
-      if (record.layoutEpoch === ctx.startLayoutEpoch) {
+      const reenteredLayout = record.layoutEpoch !== ctx.startLayoutEpoch;
+      if (!reenteredLayout) {
         record.dirtyMask &= ~MASK_LAYOUT;
         record.needsLayoutRetry = false;
       }
       record.pendingDeltaOps = [];
       record.pendingInvalidation = null;
-      record.originDirty = false;
-      record.committedOriginX = record.originX;
-      record.committedOriginY = record.originY;
-      this.originQueue.delete(record.instanceId);
+      if (!reenteredLayout) {
+        record.originDirty = false;
+        record.committedOriginX = record.originX;
+        record.committedOriginY = record.originY;
+        this.originQueue.delete(record.instanceId);
+      }
       this.layoutQueue.delete(record.instanceId);
+      if (reenteredLayout) this.layoutQueue.set(record.instanceId, true);
       this._writeAbsoluteInto(record);
       record.lastCommittedAbsRects.set(record.absoluteRects);
       if ((record.dirtyMask & MASK_FIELD) !== 0) this.fieldQueue.add(record.instanceId);

@@ -17,6 +17,7 @@ import { createRuntime } from '../../src/runtime/slots-update.mjs';
 import { createMetrics, FALLBACK_REASON_CODES } from '../../src/runtime/metrics.mjs';
 import { TierController } from '../../src/runtime/fallback.mjs';
 import { FALLBACK_DIAGNOSES, summarizeFallbackMetrics } from '../../src/fallback-policy/diagnose.mjs';
+import { createDirtyProbeLayout } from '../../src/fallback-policy/circuit/delta-probe.mjs';
 
 const TEST_DIR = path.dirname(fileURLToPath(import.meta.url));
 const SRC_DIR = path.resolve(TEST_DIR, '..', '..', 'src', 'fallback-policy');
@@ -858,4 +859,149 @@ test('P1-2b regression: bypass l3Fn returning { ok:true, tier:1 } does not consu
   resolveProbe2({ tier: 3, reasonCode: 5 });
   await p2;
   assert.equal(policy.getState('b').state, POLICY_STATE.CLOSED, 'late result from invalidated probe does not trip closed circuit');
+});
+
+test('M133 adversarial: collectFromRegionRangesMap unions every region instead of keeping only the first', () => {
+  const layout = createDirtyProbeLayout({
+    slots: [
+      { slotId: 'f0', spans: [[0, 4, 'f32']] },
+      { slotId: 'u0', spans: [[100, 104, 'u32']] },
+    ],
+    regions: { f32: { base: 0 }, u32: { base: 100 } },
+  });
+  assert.deepEqual([...layout.collectFromRegionRangesMap({ f32: [[0, 4]], u32: [[0, 4]], i32: [[0, 4]] })].sort(), ['f0', 'u0']);
+  // An empty first region must not wipe slots collected from later regions.
+  assert.deepEqual([...layout.collectFromRegionRangesMap({ i32: [[0, 4]], u32: [[0, 4]] })], ['u0']);
+  // An empty map returns no slots, never the previous call's stale buffer.
+  assert.deepEqual([...layout.collectFromRegionRangesMap({})], []);
+});
+
+test('M133 adversarial: fractional slot indices throw instead of silently emitting undefined slot ids', () => {
+  const layout = createDirtyProbeLayout({ slots: [{ slotId: 'a', spans: [[0, 4]] }, { slotId: 'b', spans: [[4, 8]] }] });
+  assert.throws(() => layout.collectFromSlotIndices([1.5]), RangeError);
+  assert.throws(() => layout.collectFromSlotIndices(new Set([0.5])), RangeError);
+  assert.throws(() => layout.collectFromSlotIndices([NaN]), RangeError);
+  assert.deepEqual([...layout.collectFromSlotIndices([1, 0, 1])], ['b', 'a']);
+});
+
+test('M133 adversarial: clock rollback must not permanently drop future window events', () => {
+  const { policy, time } = makeHarness({ maxL3PerWindow: 10 });
+  time.set(500);
+  policy.classifyResult('x', { tier: 3, reasonCode: FALLBACK_REASON_CODES.BOX_TOLERANCE_EXCEEDED });
+  assert.equal(policy.getState('x').l3EventsInWindow, 1);
+
+  // Roll the clock back: the future event is outside the current window, but
+  // it must be retained by the prune so it counts again once time moves forward.
+  // The cumulative reasonCounts prove retention without relying on window reads.
+  time.set(100);
+  assert.equal(policy.getState('x').reasonCounts[FALLBACK_REASON_CODES.BOX_TOLERANCE_EXCEEDED], 1);
+  assert.equal(policy.getState('x').windowReasonCounts.BOX_TOLERANCE_EXCEEDED, 0);
+  assert.equal(policy.getState('x').l3EventsInWindow, 0, 'future event is retained but outside the rolled-back window');
+
+  // Rolling forward again makes the retained event count once more.
+  time.set(600);
+  assert.equal(policy.getState('x').l3EventsInWindow, 1);
+  assert.equal(policy.getState('x').windowReasonCounts.BOX_TOLERANCE_EXCEEDED, 1);
+});
+
+test('M133 adversarial: late async probe settling after reset() must not resurrect the forgotten instance', async () => {
+  const { policy, time } = makeHarness({ recoveryCooldownMs: 1000, recoverySuccessThreshold: 2 });
+  tripDefaultPolicy({ policy, time }, 'a');
+  time.advance(1000);
+
+  let resolveProbe;
+  const routed = policy.routeUpdate('a', () => new Promise((r) => { resolveProbe = r; }), () => ({ tier: 3 }));
+  policy.reset();
+  assert.equal(policy.getState('a'), null);
+
+  resolveProbe({ tier: 1, reason: 'ok', changed: true });
+  await routed;
+  assert.equal(policy.getState('a'), null, 'late probe outcome must not recreate a reset instance');
+  assert.equal(policy.snapshot().trackedInstances, 0);
+  assert.equal(policy.snapshot().tierCounts.l1, 0);
+});
+
+test('M133 adversarial: late async probe settling after detach() must not resurrect the forgotten instance', async () => {
+  const { policy, time } = makeHarness({ recoveryCooldownMs: 1000, recoverySuccessThreshold: 2 });
+  tripDefaultPolicy({ policy, time }, 'a');
+  time.advance(1000);
+
+  let resolveProbe;
+  const routed = policy.routeUpdate('a', () => new Promise((r) => { resolveProbe = r; }), () => ({ tier: 3 }));
+  assert.equal(policy.detach('a'), true);
+  assert.equal(policy.getState('a'), null);
+
+  resolveProbe({ tier: 3, reasonCode: FALLBACK_REASON_CODES.BOX_TOLERANCE_EXCEEDED });
+  await routed;
+  assert.equal(policy.getState('a'), null, 'late probe outcome must not recreate a detached instance');
+  assert.equal(policy.snapshot().trackedInstances, 0);
+});
+
+test('M133 adversarial: numeric-string reasonCode validation matches numeric validation', () => {
+  const { policy } = makeHarness();
+  assert.throws(() => policy.classifyResult('a', { tier: 3, reasonCode: '-1' }), RangeError);
+  assert.throws(() => policy.classifyResult('a', { tier: 2, reasonCode: '1.5' }), RangeError);
+  assert.throws(() => policy.classifyResult('a', { tier: 3, reasonCode: '99' }), RangeError);
+  assert.equal(policy.classifyResult('a', { tier: 3, reasonCode: '7' }).reasonCode, FALLBACK_REASON_CODES.BRIDGE_REJECT);
+  assert.equal(policy.classifyResult('a', { tier: 3, reasonCode: ' 7 ' }).reasonCode, FALLBACK_REASON_CODES.BRIDGE_REJECT);
+});
+
+test('M133 adversarial: observation-only classification preserves the changed flag', () => {
+  const { policy } = makeHarness();
+  const res = policy._classify('obs', { tier: 3, changed: true, reasonCode: FALLBACK_REASON_CODES.BRIDGE_REJECT }, true);
+  assert.equal(res.changed, true);
+});
+
+test('M133 adversarial: snapshot() reports pinnedComponents without mutating the caller metricsSink', () => {
+  const realMetrics = createMetrics();
+  const { policy, time } = makeHarness({ metricsSink: realMetrics });
+  tripDefaultPolicy({ policy, time }, 'sink-inst');
+  assert.equal(policy.snapshot().tierCounts.pinnedComponents, 1);
+  assert.equal(realMetrics.tierCounts.pinnedComponents, 0, 'read-only snapshot must not write back into the caller sink');
+});
+
+// makeHarness wraps metricsSink in a forwarding function, which hides the
+// object-sink branch; construct the policy directly for the real sink shape.
+test('M133 adversarial: snapshot() reads must not write back into a createMetrics() object sink', () => {
+  const time = makeClock(0);
+  const realMetrics = createMetrics();
+  const policy = createFallbackPolicy({
+    windowMs: DEFAULT_WINDOW_MS,
+    recoveryCooldownMs: 5000,
+    clock: time.clock,
+    metricsSink: realMetrics,
+  });
+  tripDefaultPolicy({ policy, time }, 'sink-direct');
+  assert.equal(policy.snapshot().tierCounts.pinnedComponents, 1);
+  assert.equal(realMetrics.tierCounts.pinnedComponents, 0, 'read-only snapshot must not write back into the caller sink');
+});
+
+test('M133 adversarial: an L3 during a rolled-back window must not trip early from future events', () => {
+  const { policy, time } = makeHarness({ maxL3PerWindow: 1 });
+  time.set(500);
+  policy.classifyResult('y', { tier: 3, reasonCode: FALLBACK_REASON_CODES.BOX_TOLERANCE_EXCEEDED });
+  assert.equal(policy.classifyResult('y', { tier: 3, reasonCode: FALLBACK_REASON_CODES.BOX_TOLERANCE_EXCEEDED }).circuitOpened, true);
+
+  time.set(100);
+  const res = policy.classifyResult('z', { tier: 3, reasonCode: FALLBACK_REASON_CODES.BOX_TOLERANCE_EXCEEDED });
+  assert.equal(res.l3EventsInWindow, 1);
+  assert.equal(res.circuitOpened, false, 'a single in-window L3 must not exceed maxL3PerWindow=1');
+  assert.equal(res.pinned, false);
+  // The second in-window L3 at the rolled-back time trips on its own merit.
+  assert.equal(policy.classifyResult('z', { tier: 3, reasonCode: FALLBACK_REASON_CODES.BOX_TOLERANCE_EXCEEDED }).circuitOpened, true);
+});
+
+test('M133 adversarial: late async bypass L3 settling after reset() must not resurrect the forgotten instance', async () => {
+  const { policy, time } = makeHarness();
+  tripDefaultPolicy({ policy, time }, 'a');
+
+  let resolveL3;
+  const routed = policy.routeUpdate('a', () => assert.fail('pinned must bypass'), () => new Promise((r) => { resolveL3 = r; }));
+  policy.reset();
+  assert.equal(policy.getState('a'), null);
+
+  resolveL3({ tier: 3, reason: 'circuit-open', reasonCode: FALLBACK_REASON_CODES.CIRCUIT_OPEN });
+  await routed;
+  assert.equal(policy.getState('a'), null, 'late bypass outcome must not recreate a reset instance');
+  assert.equal(policy.snapshot().trackedInstances, 0);
 });

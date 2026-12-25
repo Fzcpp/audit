@@ -505,3 +505,63 @@ test('malformed LKO2 frames fail with clear truncation/magic/flags/count errors'
   dv.setUint8(last, 1);
   assert.throws(() => decodeLko2(badErrorFrame, { allowNonZeroStatus: true }), /zero box\/line counts/);
 });
+
+test('M153 adversarial: duplicate removed/box/line ids are rejected before touching SoA', () => {
+  const dupBoxes = buildResult({
+    flags: 1,
+    boxes: [
+      { id: 5, flags: 3, rect: [0, 0, 1, 1], content: [0, 0, 1, 1] },
+      { id: 5, flags: 3, rect: [9, 9, 9, 9], content: [9, 9, 9, 9] },
+    ],
+    lines: [],
+  });
+  assert.throws(() => decodeLko2(dupBoxes), (error) => {
+    assert.equal(error.code, 'DUPLICATE_ID');
+    assert.match(error.message, /box\[1\]: duplicate node id 5/);
+    return true;
+  });
+
+  const dupLines = buildResult({
+    flags: 1,
+    boxes: [],
+    lines: [
+      { id: 5, rev: 1, lines: [{ start: 0, end: 1, x: 1, width: 2, baseline: 3 }] },
+      { id: 5, rev: 2, lines: [{ start: 0, end: 2, x: 4, width: 5, baseline: 6 }] },
+    ],
+  });
+  assert.throws(() => decodeLko2(dupLines), (error) => {
+    assert.equal(error.code, 'DUPLICATE_ID');
+    assert.match(error.message, /line\[1\]: duplicate node id 5/);
+    return true;
+  });
+
+  const w = new ByteWriter(256);
+  for (const byte of LKO2_MAGIC_BYTES) w.u8(byte);
+  w.u16(LKO2_VERSION);
+  w.u8(0);
+  w.u32(1);
+  w.u8(0);
+  for (let i = 0; i < 8; i += 1) w.varint(0);
+  w.varint(3);
+  w.varint(7);
+  w.varint(7);
+  w.varint(8);
+  w.varint(0);
+  w.varint(0);
+  const dupRemoved = w.finish().slice();
+  assert.throws(() => decodeLko2(dupRemoved), (error) => {
+    assert.equal(error.code, 'DUPLICATE_ID');
+    assert.match(error.message, /removed\[1\]: duplicate node id 7/);
+    return true;
+  });
+
+  const soa = createResultSoA({ capacity: 8, lineCapacity: 8 });
+  readResultToSoA(sampleFull(), soa);
+  const beforeRect = Array.from(soa.boxRect);
+  const beforeStamp = soa.frameStamp;
+  const beforeIds = Array.from(soa.boxIds);
+  assert.throws(() => readResultToSoA(dupBoxes, soa), (error) => error.code === 'DUPLICATE_ID');
+  assert.deepEqual(Array.from(soa.boxRect), beforeRect);
+  assert.equal(soa.frameStamp, beforeStamp);
+  assert.deepEqual(Array.from(soa.boxIds), beforeIds);
+});

@@ -48,6 +48,10 @@ export function parseCheckWxPackageArgs(argv) {
     if (typeof value !== 'string' || value.length === 0 || (value.startsWith('--') && value !== '--')) {
       throw new Error(`参数 ${flag} 缺少有效取值`);
     }
+    const valueKey = flag === '--dir' ? 'dir' : flag === '--zip' ? 'zip' : flag === '--manifest' ? 'manifest' : 'json';
+    if (options[valueKey] !== null) {
+      throw new Error(`参数 ${flag} 重复指定，拒绝用最后一个值覆盖前面的值以免误判检查对象`);
+    }
     if (flag === '--dir') options.dir = value;
     else if (flag === '--zip') options.zip = value;
     else if (flag === '--manifest') options.manifest = value;
@@ -158,7 +162,18 @@ export function runCli(argv = process.argv.slice(2), streams = {}) {
   }
 }
 
-const invokedPath = process.argv[1] ? path.resolve(process.argv[1]) : null;
-if (invokedPath && invokedPath === path.resolve(fileURLToPath(import.meta.url))) {
+function isInvokedAsMainModule() {
+  if (!process.argv[1]) return false;
+  const selfPath = path.resolve(fileURLToPath(import.meta.url));
+  const invokedPath = path.resolve(process.argv[1]);
+  if (invokedPath === selfPath) return true;
+  try {
+    return fs.realpathSync(invokedPath) === fs.realpathSync(selfPath);
+  } catch {
+    return false;
+  }
+}
+
+if (isInvokedAsMainModule()) {
   process.exitCode = runCli(process.argv.slice(2));
 }

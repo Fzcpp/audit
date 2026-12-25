@@ -8,6 +8,14 @@ function isContainerLike(value) {
   return value !== null && typeof value === 'object' && Array.isArray(value.sections) && typeof value.viewU8 === 'function';
 }
 
+function assertViewOptions(options) {
+  if (options === undefined) return {};
+  if (options === null || typeof options !== 'object' || Array.isArray(options)) {
+    throw new TypeError('openAir1StringPoolReader: options must be an object');
+  }
+  return options;
+}
+
 function toContainer(source, options) {
   if (isContainerLike(source)) return source;
   const openOptions = {};
@@ -41,10 +49,12 @@ function selectPoolSections(container, options = {}) {
 }
 
 export function listAir1StringPoolSections(source, options = {}) {
-  const container = toContainer(source, options);
+  const opts = assertViewOptions(options);
+  const container = toContainer(source, opts);
+  const sectionTypeFilter = opts.sectionType;
   const baseOffset = container.byteOffset !== undefined ? container.byteOffset : (container.bytes ? container.bytes.byteOffset : 0);
   return container.sections
-    .filter((s) => options.sectionType !== undefined ? s.sectionType === options.sectionType : s.sectionType === SEC_STRINGS)
+    .filter((s) => sectionTypeFilter !== undefined ? s.sectionType === sectionTypeFilter : s.sectionType === SEC_STRINGS)
     .map((s) => ({
       index: s.index,
       sectionType: s.sectionType,
@@ -58,19 +68,18 @@ export function listAir1StringPoolSections(source, options = {}) {
 }
 
 export function openAir1StringPoolReader(source, options = {}) {
-  if (options === null || typeof options !== 'object' || Array.isArray(options)) {
-    throw new TypeError('openAir1StringPoolReader: options must be an object');
-  }
-  const container = toContainer(source, options);
-  const [sec] = selectPoolSections(container, options);
+  const opts = assertViewOptions(options);
+  const container = toContainer(source, opts);
+  const [sec] = selectPoolSections(container, opts);
   if (sec.elementStride !== 0) {
     throw new Error(`openAir1StringPoolReader: string pool section[${sec.index}] elementStride must be 0, got ${sec.elementStride}`);
   }
 
   const sectionView = container.viewU8(sec.index);
   const reader = createUtf16StringPoolReader(sectionView, {
-    cacheSize: options.cacheSize,
-    allowSharedArrayBuffer: options.allowSharedArrayBuffer,
+    cacheSize: opts.cacheSize,
+    allowSharedArrayBuffer: opts.allowSharedArrayBuffer,
+    allowTrailingBytes: opts.allowTrailingBytes,
   });
 
   const poolCount = reader.size;

@@ -85,7 +85,8 @@ function buildRawAir1({ tplBytes, dirRows, slotRows, tplStride = 1, dirStride = 
     { sectionType: SEC_LK2_VARINT5_SLOTS, flags: 0, elementStride: slotStride, elementCount: slotRows.length, bytes: packRows(slotRows, Int32Array) },
     ...extraSections,
   ].sort((a, b) => a.sectionType - b.sectionType);
-  return new Uint8Array(buildContainer({ sections, schemaHash: baseContainer.schemaHash }));
+  // adversarial 用例必须能造出目录/字节不一致的坏包给解码层拒绝，须显式放行 buildContainer 默认强校验；好包同样可经此路径构造
+  return new Uint8Array(buildContainer({ allowInconsistentStrideCount: true, sections, schemaHash: baseContainer.schemaHash }));
 }
 
 function goodAir1() {

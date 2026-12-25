@@ -329,7 +329,8 @@ test('evaluateTextPixelGateResult refuses empty textRects and zero evaluated ink
     warnings: [],
     textEnabled: true,
     thresholds: { inkMax: 0.5, inkMassMax: 0.15, paintMax: 0.005, blobMax: 16 },
-    metrics: { ink: 0.05, inkMass: 0.01, paint: 0.001, blob: 3 },
+    metrics: { ink: 0.05, inkMass: 0.01, paint: 0.001, blob: 3, maxBoxDeltaPx: 0, rects: 0, text: 0, onlyReference: 0, onlyAdapted: 0 },
+    boxes: { mismatches: 0, textMismatches: 0, onlyReference: 0, onlyAdapted: 0, pass: true },
     inkMassDetail: { evaluatedBands: 2, skippedLowMassBands: 0 },
     inkDetail: { samples: [{ dx: 0, dy: 0, worst: 0 }] },
   };

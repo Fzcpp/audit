@@ -328,7 +328,8 @@ class EnvState {
     const nextDpr = nextDprRaw !== undefined ? nextDprRaw : prevDpr;
 
     const prevRootPx = this.rootPx;
-    const nextRootPx = patch.rootPx !== undefined ? positive(patch.rootPx, 'rootPx') : prevRootPx;
+    const nextRootPxRaw = patch.rootPx !== undefined ? patch.rootPx : patch.rootFontPx;
+    const nextRootPx = nextRootPxRaw !== undefined ? positive(nextRootPxRaw, 'rootPx') : prevRootPx;
     const nextOrientationOverride = patch.orientation !== undefined
       ? normalizeOrientation(patch.orientation)
       : this._orientationOverride;
@@ -583,7 +584,7 @@ function parseLengthLiteral(raw) {
   if (!m) return null;
   const num = Number(m[1]);
   const unit = (m[2] || 'px').toLowerCase();
-  if (!Number.isFinite(num)) return null;
+  if (!Number.isFinite(num) || num < 0) return null;
   return { value: num, unit };
 }
 
@@ -631,7 +632,7 @@ function parseResolutionLiteral(raw) {
   if (!m) return null;
   const n = Number(m[1]);
   const unit = m[2].toLowerCase();
-  if (!Number.isFinite(n)) return null;
+  if (!Number.isFinite(n) || n < 0) return null;
   if (unit === 'dpi') return n / 96;
   if (unit === 'dpcm') return (n * 2.54) / 96;
   return n;
@@ -737,8 +738,38 @@ function makeConditionEvaluator(info, valueNode) {
   return () => false;
 }
 
+function invertRangeOp(op) {
+  return op === '<=' ? '>=' : op === '>=' ? '<=' : op === '<' ? '>' : op === '>' ? '<' : op;
+}
+
 function parseCondition(rawInner) {
   const inner = rawInner.trim().toLowerCase();
+  const colonIdx = inner.indexOf(':');
+  if (colonIdx >= 0 && /(<=|>=|<|>|=)/.test(inner.slice(colonIdx + 1))) {
+    const info = classifyFeature(inner.slice(0, colonIdx).trim());
+    return { evaluate: () => false, mask: info.mask };
+  }
+  const chainedMatch = /^(.+?)\s*(<=|>=|<|>|=)\s*([a-z][\w-]*)\s*(<=|>=|<|>|=)\s*(.+)$/.exec(inner);
+  if (chainedMatch) {
+    const leftText = chainedMatch[1].trim();
+    const featureName = chainedMatch[3].trim();
+    const info = classifyFeature(featureName);
+    const leftNode = buildValueNode(info, leftText);
+    const rightNode = buildValueNode(info, chainedMatch[5].trim());
+    const mask = info.mask | (leftNode ? leftNode.mask : 0) | (rightNode ? rightNode.mask : 0);
+    const leftCmp = invertRangeOp(chainedMatch[2]);
+    const rightCmp = chainedMatch[4];
+    const mapCmp = (op) => (op === '<=' ? 'max' : op === '>=' ? 'min' : op === '<' ? 'lt' : op === '>' ? 'gt' : 'eq');
+    const leftInfo = Object.assign({}, info, { cmp: mapCmp(leftCmp) });
+    const rightInfo = Object.assign({}, info, { cmp: mapCmp(rightCmp) });
+    const leftEval = makeConditionEvaluator(leftInfo, leftNode);
+    const rightEval = makeConditionEvaluator(rightInfo, rightNode);
+    return {
+      evaluate: (env) => Boolean(leftEval(env) && rightEval(env)),
+      mask,
+    };
+  }
+
   const rangeMatch = /^([a-z][\w-]*)\s*(<=|>=|<|>|=)\s*(.+)$/.exec(inner)
     || /^(.+?)\s*(<=|>=|<|>|=)\s*([a-z][\w-]*)$/.exec(inner);
 
@@ -752,7 +783,7 @@ function parseCondition(rawInner) {
       valueText = rangeMatch[3];
     } else {
       valueText = rangeMatch[1];
-      cmpOp = rangeMatch[2];
+      cmpOp = invertRangeOp(rangeMatch[2]);
       featureName = rangeMatch[3].trim();
     }
     const info = classifyFeature(featureName);

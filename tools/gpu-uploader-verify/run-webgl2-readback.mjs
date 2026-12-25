@@ -31,21 +31,100 @@ const UPLOAD_FILES = [
   'tools/gpu-uploader-verify/remote-worker.mjs',
 ];
 
-function parseArgs(argv) {
+export const HOST_ALIAS_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
+
+function takeValue(argv, i, flag) {
+  const value = argv[i + 1];
+  if (value === undefined || value.startsWith('--')) {
+    throw new Error(`${flag} requires a value`);
+  }
+  return value;
+}
+
+export function parseArgs(argv) {
   const opts = { host: 'audit-tencent', out: DEFAULT_OUT, help: false };
   for (let i = 0; i < argv.length; i += 1) {
     const a = argv[i];
     if (a === '--help' || a === '-h') opts.help = true;
-    else if (a === '--host') opts.host = argv[++i];
+    else if (a === '--host') { opts.host = takeValue(argv, i, a); i += 1; }
     else if (a.startsWith('--host=')) opts.host = a.slice('--host='.length);
-    else if (a === '--out') opts.out = argv[++i];
+    else if (a === '--out') { opts.out = takeValue(argv, i, a); i += 1; }
     else if (a.startsWith('--out=')) opts.out = a.slice('--out='.length);
     else throw new Error(`Unknown argument: ${a}`);
   }
-  if (!opts.help && !/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/.test(opts.host)) {
+  if (typeof opts.out !== 'string' || opts.out.trim() === '') {
+    throw new Error('--out requires a non-empty path');
+  }
+  if (!opts.help && (typeof opts.host !== 'string' || !HOST_ALIAS_PATTERN.test(opts.host))) {
     throw new Error(`Invalid SSH host alias: ${opts.host}`);
   }
   return opts;
+}
+
+export const REQUIRED_LAUNCH_ARGS = Object.freeze([
+  '--no-sandbox',
+  '--use-gl=angle',
+  '--use-angle=swiftshader',
+  '--enable-unsafe-swiftshader',
+]);
+export const REQUIRED_CHROMIUM_EXECUTABLE = '/opt/audit-runner-tools/ms-playwright/chromium-1187/chrome-linux/chrome';
+export const REQUIRED_BROWSER_LOCK_TIMEOUT_SEC = 900;
+
+function sectionPasses(result) {
+  const sections = result && result.sections;
+  if (!sections || typeof sections !== 'object') return false;
+  return sections.instanceVbo?.pass === true
+    && sections.orderVbo?.pass === true
+    && sections.vaoDrawAcrossGrowth?.pass === true
+    && sections.multiContextAndContextLoss?.pass === true
+    && (sections.instanceVbo.glErrors === undefined
+      || (Array.isArray(sections.instanceVbo.glErrors) && sections.instanceVbo.glErrors.every((code) => code === 0)));
+}
+
+export function evaluateRemoteWorkerPass(raw) {
+  try {
+    if (!raw || typeof raw !== 'object') return false;
+    if (raw.pass !== true) return false;
+    if (!raw.result || raw.result.pass !== true) return false;
+    if (!sectionPasses(raw.result)) return false;
+    if (raw.fatalError !== null) return false;
+    if (!Array.isArray(raw.pageErrors) || raw.pageErrors.length !== 0) return false;
+    if (!Array.isArray(raw.consoleErrors) || raw.consoleErrors.length !== 0) return false;
+    if (raw.browserProcessExitedAfterClose !== true) return false;
+    if (!Array.isArray(raw.browserProcessPids) || raw.browserProcessPids.length === 0) return false;
+    if (!raw.browserProcessPids.every((pid) => Number.isInteger(pid) && pid > 0)) return false;
+    if (!Array.isArray(raw.remainingBrowserProcessPidsAfterClose) || raw.remainingBrowserProcessPidsAfterClose.length !== 0) return false;
+    const env = raw.environment;
+    if (!env || typeof env !== 'object') return false;
+    if (env.browserLockTimeoutSec !== REQUIRED_BROWSER_LOCK_TIMEOUT_SEC) return false;
+    if (env.chromiumExecutable !== REQUIRED_CHROMIUM_EXECUTABLE) return false;
+    if (!Array.isArray(env.chromiumLaunchArgs)) return false;
+    if (!REQUIRED_LAUNCH_ARGS.every((arg) => env.chromiumLaunchArgs.includes(arg))) return false;
+    const unmasked = raw.result.gpu?.unmaskedRenderer;
+    if (typeof unmasked !== 'string' || !unmasked.includes('ANGLE')) return false;
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export function heapAllocSummaryIsConsistent(summary) {
+  try {
+    if (!summary || typeof summary !== 'object') return false;
+    const reductions = summary.reductions;
+    if (!reductions || typeof reductions !== 'object' || Object.keys(reductions).length === 0) return false;
+    for (const entry of Object.values(reductions)) {
+      if (!entry || typeof entry !== 'object') return false;
+      const { beforeHeapBytesPerOp: before, afterHeapBytesPerOp: after, reductionPercent, meets40PercentTarget } = entry;
+      if (!Number.isFinite(before) || !Number.isFinite(after) || !(before > 0) || !(after >= 0)) return false;
+      const recomputed = Number(((1 - after / before) * 100).toFixed(2));
+      if (reductionPercent !== recomputed) return false;
+      if (meets40PercentTarget !== ((1 - after / before) >= 0.4)) return false;
+    }
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 function runCmd(cmd, args, timeoutMs = 60000) {
@@ -99,7 +178,10 @@ function loadHeapAllocSummary() {
 }
 
 export async function runWebGL2ReadbackVerify(options = {}) {
-  const host = options.host || 'audit-tencent';
+  const host = options.host === undefined ? 'audit-tencent' : options.host;
+  if (typeof host !== 'string' || !HOST_ALIAS_PATTERN.test(host)) {
+    throw new Error(`Invalid SSH host alias: ${host}`);
+  }
   const log = options.onLog || ((line) => console.error(line));
   const startedAt = new Date().toISOString();
 
@@ -160,7 +242,7 @@ export async function runWebGL2ReadbackVerify(options = {}) {
     if (mkdirRel.exitCode !== 0) throw new Error(`Remote mkdir failed: ${mkdirRel.stderr}`);
 
     for (const rel of UPLOAD_FILES) {
-      const remoteTarget = `audit-tencent:${remoteDir}/${rel}`;
+      const remoteTarget = `${host}:${remoteDir}/${rel}`;
       const scp = runCmd('scp', ['-q', '-o', 'BatchMode=yes', path.join(localStage, rel), remoteTarget], 120000);
       if (scp.exitCode !== 0) throw new Error(`scp failed for ${rel}: ${scp.stderr}`);
     }
@@ -181,7 +263,7 @@ export async function runWebGL2ReadbackVerify(options = {}) {
     remoteStderr = exec.stderr;
 
     scpRawResult = runCmd('scp', [
-      '-q', '-o', 'BatchMode=yes', `audit-tencent:${remoteDir}/raw.json`, path.join(localStage, 'raw.json'),
+      '-q', '-o', 'BatchMode=yes', `${host}:${remoteDir}/raw.json`, path.join(localStage, 'raw.json'),
     ], 120000);
     if (scpRawResult.exitCode === 0) {
       raw = JSON.parse(fs.readFileSync(path.join(localStage, 'raw.json'), 'utf8').replace(/\r\n?/g, '\n'));
@@ -205,7 +287,8 @@ export async function runWebGL2ReadbackVerify(options = {}) {
   }
 
   const finishedAt = new Date().toISOString();
-  const remoteWorkerPass = Boolean(raw && raw.pass === true);
+  const heapAllocBenchmark = loadHeapAllocSummary();
+  const remoteWorkerPass = evaluateRemoteWorkerPass(raw);
   // Exact per-run Chromium process cleanup is attributed via CDP-tracked browser process PIDs
   // (the host is shared, so pgrep PID-set diffs can include other workers' concurrent browsers).
   const runChromeLeftoverCount = raw && Array.isArray(raw.remainingBrowserProcessPidsAfterClose)
@@ -226,14 +309,7 @@ export async function runWebGL2ReadbackVerify(options = {}) {
     remoteWorkerPass
     && remoteScriptExitCode === 0
     && cleanupPass
-    && raw
-    && raw.environment
-    && raw.environment.browserLockTimeoutSec === 900
-    && Array.isArray(raw.environment.chromiumLaunchArgs)
-    && raw.environment.chromiumLaunchArgs.includes('--no-sandbox')
-    && raw.environment.chromiumLaunchArgs.includes('--use-gl=angle')
-    && raw.environment.chromiumLaunchArgs.includes('--use-angle=swiftshader')
-    && raw.environment.chromiumLaunchArgs.includes('--enable-unsafe-swiftshader'),
+    && heapAllocSummaryIsConsistent(heapAllocBenchmark),
   );
 
   return {
@@ -254,7 +330,7 @@ export async function runWebGL2ReadbackVerify(options = {}) {
     },
     sourceSha256,
     remoteWorker: raw,
-    heapAllocBenchmark: loadHeapAllocSummary(),
+    heapAllocBenchmark,
   };
 }
 

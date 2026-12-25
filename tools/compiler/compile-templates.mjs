@@ -586,9 +586,16 @@ function bytesOfTypedArray(arr) {
 const CODE_MARKER_DYNAMIC_CALL = ['ev', 'al('].join('');
 const CODE_MARKER_CONSTRUCTOR = ['new ', 'Function'].join('');
 const FUNCTION_KEYWORD_RE = /(?:^|[^A-Za-z0-9_$])function\s*[A-Za-z0-9_$]*\s*\(/;
+// Case/whitespace evasions of the same markers must not intern either. The
+// boundary lookarounds keep ordinary identifiers containing these substrings
+// (e.g. `myfunctionName`, `previewalValue`) allowed.
+const DYNAMIC_CALL_EVASION_RE = /(?:^|[^A-Za-z0-9_$])eval\s*\(/i;
+const CONSTRUCTOR_EVASION_RE = /(?:^|[^A-Za-z0-9_$])new\s+Function\b/i;
+const FUNCTION_EVASION_RE = /(?:^|[^A-Za-z0-9_$])function\s*[A-Za-z0-9_$]*\s*\(/i;
 
 function containsCodeMarker(s) {
-  return s.includes(CODE_MARKER_DYNAMIC_CALL) || s.includes(CODE_MARKER_CONSTRUCTOR) || FUNCTION_KEYWORD_RE.test(s);
+  return s.includes(CODE_MARKER_DYNAMIC_CALL) || s.includes(CODE_MARKER_CONSTRUCTOR) || FUNCTION_KEYWORD_RE.test(s)
+    || DYNAMIC_CALL_EVASION_RE.test(s) || CONSTRUCTOR_EVASION_RE.test(s) || FUNCTION_EVASION_RE.test(s);
 }
 
 function normalizeStringList(value, label) {
@@ -889,12 +896,14 @@ function normalizeTemplatesInput(input, strings, intern, proofConfig = null) {
       let maxVal = null;
       if (s.min !== undefined && s.min !== null) {
         if (typeof s.min !== 'number' || !Number.isFinite(s.min)) throw new TypeError(`${sl}.min must be a finite number`);
+        if (!Number.isFinite(Math.fround(s.min))) throw new RangeError(`${sl}.min overflows float32 (${s.min})`);
         extFlags |= EXT_FLAG_HAS_MIN;
         minBits = float32ToBits(s.min);
         minVal = bitsToFloat32(minBits);
       }
       if (s.max !== undefined && s.max !== null) {
         if (typeof s.max !== 'number' || !Number.isFinite(s.max)) throw new TypeError(`${sl}.max must be a finite number`);
+        if (!Number.isFinite(Math.fround(s.max))) throw new RangeError(`${sl}.max overflows float32 (${s.max})`);
         extFlags |= EXT_FLAG_HAS_MAX;
         maxBits = float32ToBits(s.max);
         maxVal = bitsToFloat32(maxBits);
@@ -1288,11 +1297,13 @@ export function compileAir1Package(input = {}) {
   };
 
   const allGlobalStates = [...globalStatePatches];
-  const hasPerTemplateStates = templates.some((t) => t.states.length > 0 || (t.raw.statePatches !== undefined || t.raw.states !== undefined));
+  const hasPerTemplateStates = templates.some((t) => t.states.length > 0 || (t.raw.statePatches != null || t.raw.states != null));
 
   let globalStateRecords = [];
   if (!hasPerTemplateStates && allGlobalStates.length > 0) {
     globalStateRecords = allGlobalStates;
+  } else if (hasPerTemplateStates && allGlobalStates.length > 0) {
+    throw new Error('compileAir1Package: provide either top-level statePatches (global) or per-template statePatches, not both (global patches would be silently dropped)');
   }
 
   for (let ti = 0; ti < templateCount; ti += 1) {
@@ -1370,10 +1381,11 @@ export function compileAir1Package(input = {}) {
     const f32Arr = new Float32Array(Math.max(Math.ceil(def.f32.length), Math.ceil(templatePatchSpans.f32 / 4), ...t.slots.filter((s) => s.targetType === 1).map((s) => Math.ceil((s.byteOffset + s.byteLength) / 4)), 0));
     f32Arr.set(def.f32);
     // Also write explicit defaults[i].byteOffset if slots specify defaultValue.
+    // Each slot is routed to its OWN view pool exactly once (targetType -> view).
     for (let si = 0; si < t.slots.length; si += 1) {
       const sr = t.slots[si];
       const rawSlot = t.raw.slots[si];
-      if (rawSlot && rawSlot.defaultValue !== undefined && rawSlot.defaultValue !== null) {
+      if (rawSlot && rawSlot.defaultValue !== undefined && rawSlot.defaultValue !== null && sr.targetType === 1) {
         writeSlotDefaultIntoArray(f32Arr, sr.byteOffset, sr.targetType, rawSlot.defaultValue, `${label}.slots[${si}].defaultValue`, 'f32');
       }
     }
@@ -1385,7 +1397,7 @@ export function compileAir1Package(input = {}) {
     for (let si = 0; si < t.slots.length; si += 1) {
       const sr = t.slots[si];
       const rawSlot = t.raw.slots[si];
-      if (rawSlot && rawSlot.defaultValue !== undefined && rawSlot.defaultValue !== null) {
+      if (rawSlot && rawSlot.defaultValue !== undefined && rawSlot.defaultValue !== null && (sr.targetType === 2 || sr.targetType === 3)) {
         writeSlotDefaultIntoArray(u32Arr, sr.byteOffset, sr.targetType, rawSlot.defaultValue, `${label}.slots[${si}].defaultValue`, 'u32');
       }
     }
@@ -1402,6 +1414,13 @@ export function compileAir1Package(input = {}) {
 
     const u8Arr = new Uint8Array(Math.max(def.u8.length, Math.ceil(templatePatchSpans.u8), ...t.slots.filter((s) => s.targetType === 5).map((s) => Math.ceil((s.byteOffset + s.byteLength))), 0));
     u8Arr.set(def.u8);
+    for (let si = 0; si < t.slots.length; si += 1) {
+      const sr = t.slots[si];
+      const rawSlot = t.raw.slots[si];
+      if (rawSlot && rawSlot.defaultValue !== undefined && rawSlot.defaultValue !== null && sr.targetType === 5) {
+        writeSlotDefaultIntoArray(u8Arr, sr.byteOffset, sr.targetType, rawSlot.defaultValue, `${label}.slots[${si}].defaultValue`, 'u8');
+      }
+    }
 
     // Hard-bound enforcement: when a template explicitly provides a default array for a TypedArray view or an
     // explicit instanceBlockByteLength, every slot and statePatch write into that view must fit inside it.
@@ -1559,7 +1578,14 @@ export function compileAir1Package(input = {}) {
     if (!Array.isArray(input.envBind)) throw new TypeError('envBind must be an array of 8-u32 rows');
     envBindRows = input.envBind.map((row, i) => {
       if (!Array.isArray(row) || row.length !== 8) throw new RangeError(`envBind[${i}] must have 8 u32 values`);
-      return row.map((v, k) => (k >= 1 && k <= 6 && typeof v === 'number' && !Number.isInteger(v) ? float32ToBits(v) : assertU32(v, `envBind[${i}][${k}]`)));
+      return row.map((v, k) => {
+        if (k >= 1 && k <= 6 && typeof v === 'number' && !Number.isInteger(v)) {
+          if (!Number.isFinite(v)) throw new RangeError(`envBind[${i}][${k}]: expected finite float32 number, got ${String(v)}`);
+          if (!Number.isFinite(Math.fround(v))) throw new RangeError(`envBind[${i}][${k}]: float32 value overflows float32 (${v})`);
+          return float32ToBits(v);
+        }
+        return assertU32(v, `envBind[${i}][${k}]`);
+      });
     });
     for (let i = 0; i < envBindRows.length; i += 1) {
       if (envBindRows[i][7] !== 0) throw new Error(`envBind[${i}].reserved must be 0`);
@@ -1690,6 +1716,9 @@ function writeSlotDefaultIntoArray(arr, byteOffset, targetType, value, label, ex
     check(targetType === 4 || targetType === 6, `targetType ${targetType} not u16/i16`);
     const v = validateNumberForType(targetType, value, label);
     arr[byteOffset / 2] = v < 0 ? v + 0x10000 : v;
+  } else if (expectedView === 'u8') {
+    check(targetType === 5, `targetType ${targetType} not u8`);
+    arr[byteOffset] = validateNumberForType(5, value, label);
   }
 }
 

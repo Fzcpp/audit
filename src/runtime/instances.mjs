@@ -389,6 +389,7 @@ export class InstanceStore {
     if (!Array.isArray(batches)) {
       throw new TypeError('applyCompiledBatches: batches must be an array');
     }
+    const prepared = [];
     let writes = 0;
     for (let i = 0; i < batches.length; i += 1) {
       const batch = batches[i];
@@ -399,10 +400,49 @@ export class InstanceStore {
       if (!FIELD_TYPES.includes(region)) {
         throw new Error(`applyCompiledBatches: invalid batch region '${String(region)}'`);
       }
-      const target = buildRegionTarget(record.views, batch.viewKey || region, batch.poolByteOffset);
-      applySlotOps(target, batch.ops, record.scratchDirty);
-      absorbScratchDirty(record);
+      const viewKey = batch.viewKey || region;
+      const target = buildRegionTarget(record.views, viewKey, batch.poolByteOffset);
+      const validationViews = {
+        f32: record.views.f32.slice(),
+        u32: record.views.u32.slice(),
+        i32: record.views.i32.slice(),
+        u16: record.views.u16.slice(),
+        u8: record.views.u8.slice(),
+      };
+      const validationTarget = buildRegionTarget(validationViews, viewKey, batch.poolByteOffset);
+      const validationScratch = [];
+      applySlotOps(validationTarget, batch.ops, validationScratch);
+      prepared.push({ batch, target, viewKey });
       writes += batch.writeCount === undefined ? batch.ops.length : batch.writeCount;
+    }
+    const savedViews = {
+      f32: record.views.f32.slice(),
+      u32: record.views.u32.slice(),
+      i32: record.views.i32.slice(),
+      u16: record.views.u16.slice(),
+      u8: record.views.u8.slice(),
+    };
+    const savedDirty = record.dirty.snapshot();
+    const savedRawRanges = record.dirty.fieldRanges.slice();
+    try {
+      for (const item of prepared) {
+        applySlotOps(item.target, item.batch.ops, record.scratchDirty);
+        absorbScratchDirty(record);
+      }
+    } catch (err) {
+      record.views.f32.set(savedViews.f32);
+      record.views.u32.set(savedViews.u32);
+      record.views.i32.set(savedViews.i32);
+      record.views.u16.set(savedViews.u16);
+      record.views.u8.set(savedViews.u8);
+      record.dirty.clear();
+      record.dirty.flags = savedDirty.flags;
+      record.dirty.counts.layout = savedDirty.counts.layout;
+      record.dirty.counts.geom = savedDirty.counts.geom;
+      record.dirty.counts.field = savedDirty.counts.field;
+      record.dirty.fieldRanges.push(...savedRawRanges);
+      record.scratchDirty.length = 0;
+      throw err;
     }
     return {
       writes,

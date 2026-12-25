@@ -44,6 +44,23 @@ function isTypedArray(value) {
   return value != null && ArrayBuffer.isView(value) && typeof value.BYTES_PER_ELEMENT === 'number' && typeof value.length === 'number';
 }
 
+function viewKindOf(view) {
+  if (view instanceof Float32Array) return 'f32';
+  if (view instanceof Uint32Array) return 'u32';
+  if (view instanceof Int32Array) return 'i32';
+  if (view instanceof Uint16Array) return 'u16';
+  if (view instanceof Int16Array) return 'i16';
+  if (view instanceof Uint8Array) return 'u8';
+  const name = Object.prototype.toString.call(view);
+  if (name === '[object Float32Array]') return 'f32';
+  if (name === '[object Uint32Array]') return 'u32';
+  if (name === '[object Int32Array]') return 'i32';
+  if (name === '[object Uint16Array]') return 'u16';
+  if (name === '[object Int16Array]') return 'i16';
+  if (name === '[object Uint8Array]') return 'u8';
+  return null;
+}
+
 function pickView(target, names) {
   if (!target) return null;
   for (const name of names) {
@@ -96,7 +113,10 @@ export function applySlotOps(target, ops, dirtyRanges) {
     throw new TypeError('applySlotOps: dirtyRanges must be an array when provided');
   }
 
-  const targetObj = isTypedArray(target) ? { f32: target } : target;
+  const targetKind = isTypedArray(target) ? viewKindOf(target) : null;
+  const targetObj = isTypedArray(target)
+    ? (targetKind ? { [targetKind]: target } : { f32: target })
+    : target;
   const f32 = pickView(targetObj, ['f32', 'float32', 'f32View', 'float32View']);
   const u32 = pickView(targetObj, ['u32', 'uint32', 'u32View', 'uint32View']);
   const i32 = pickView(targetObj, ['i32', 'int32', 'i32View', 'int32View']);
@@ -108,6 +128,8 @@ export function applySlotOps(target, ops, dirtyRanges) {
   const viewBasePoolOffset = targetObj.poolByteOffset !== undefined ? targetObj.poolByteOffset : (targetObj.viewByteOffset || 0);
   assertNonNegInt(viewBasePoolOffset, 'target.poolByteOffset');
   const visibleBasePoolOffset = targetObj.visiblePoolByteOffset !== undefined ? targetObj.visiblePoolByteOffset : viewBasePoolOffset;
+
+  let applying = false;
 
   const pushDirty = (poolStart, byteSize) => {
     const poolEnd = poolStart + byteSize;
@@ -125,16 +147,20 @@ export function applySlotOps(target, ops, dirtyRanges) {
     requireView(f32, 'f32');
     if (typeof value !== 'number' || Number.isNaN(value)) throw new TypeError(`applySlotOps: SET_F32 value must be a number, got ${value}`);
     if (byteOffset + 4 > f32.byteLength) throw new RangeError(`applySlotOps: f32 write at byteOffset ${byteOffset} out of bounds (${f32.byteLength})`);
-    f32[byteOffset / 4] = value;
-    pushDirty(viewBasePoolOffset + byteOffset, 4);
+    if (applying) {
+      f32[byteOffset / 4] = value;
+      pushDirty(viewBasePoolOffset + byteOffset, 4);
+    }
   };
 
   const writeU32 = (byteOffset, value) => {
     requireView(u32, 'u32');
     if (!Number.isInteger(value) || value < 0 || value > 0xffffffff) throw new RangeError(`applySlotOps: SET_U32 value must be u32, got ${value}`);
     if (byteOffset + 4 > u32.byteLength) throw new RangeError(`applySlotOps: u32 write at byteOffset ${byteOffset} out of bounds (${u32.byteLength})`);
-    u32[byteOffset / 4] = value >>> 0;
-    pushDirty(viewBasePoolOffset + byteOffset, 4);
+    if (applying) {
+      u32[byteOffset / 4] = value >>> 0;
+      pushDirty(viewBasePoolOffset + byteOffset, 4);
+    }
   };
 
   const writeI32 = (byteOffset, value) => {
@@ -144,8 +170,10 @@ export function applySlotOps(target, ops, dirtyRanges) {
       throw new RangeError(`applySlotOps: SET_I32 value must be i32, got ${value}`);
     }
     if (byteOffset + 4 > view.byteLength) throw new RangeError(`applySlotOps: i32 write at byteOffset ${byteOffset} out of bounds (${view.byteLength})`);
-    view[byteOffset / 4] = i32 ? value : (value >>> 0);
-    pushDirty(viewBasePoolOffset + byteOffset, 4);
+    if (applying) {
+      view[byteOffset / 4] = i32 ? value : (value >>> 0);
+      pushDirty(viewBasePoolOffset + byteOffset, 4);
+    }
   };
 
   const writeU16Value = (byteOffset, value, signed = false) => {
@@ -158,16 +186,20 @@ export function applySlotOps(target, ops, dirtyRanges) {
     }
     if (byteOffset % 2 !== 0) throw new RangeError(`applySlotOps: u16 byteOffset ${byteOffset} is not 2-byte aligned`);
     if (byteOffset + 2 > view.byteLength) throw new RangeError(`applySlotOps: u16 write at byteOffset ${byteOffset} out of bounds (${view.byteLength})`);
-    view[byteOffset / 2] = signed && !i16 ? value & 0xffff : value;
-    pushDirty(viewBasePoolOffset + byteOffset, 2);
+    if (applying) {
+      view[byteOffset / 2] = signed && !i16 ? value & 0xffff : value;
+      pushDirty(viewBasePoolOffset + byteOffset, 2);
+    }
   };
 
   const writeU8 = (byteOffset, value) => {
     requireView(u8, 'u8');
     if (!Number.isInteger(value) || value < 0 || value > 0xff) throw new RangeError(`applySlotOps: u8 value out of range, got ${value}`);
     if (byteOffset + 1 > u8.byteLength) throw new RangeError(`applySlotOps: u8 write at byteOffset ${byteOffset} out of bounds (${u8.byteLength})`);
-    u8[byteOffset] = value;
-    pushDirty(viewBasePoolOffset + byteOffset, 1);
+    if (applying) {
+      u8[byteOffset] = value;
+      pushDirty(viewBasePoolOffset + byteOffset, 1);
+    }
   };
 
   const applyOne = (op) => {
@@ -207,8 +239,10 @@ export function applySlotOps(target, ops, dirtyRanges) {
           assertNonNegInt(byteOffset, 'SET_VISIBLE byteOffset');
           if (byteOffset % bpe !== 0) throw new RangeError(`SET_VISIBLE byteOffset ${byteOffset} is not ${bpe}-byte aligned`);
           if (byteOffset + bpe > visible.byteLength) throw new RangeError(`SET_VISIBLE write out of bounds at byteOffset ${byteOffset}`);
-          visible[byteOffset / bpe] = value;
-          pushDirty(visibleBasePoolOffset + byteOffset, bpe);
+          if (applying) {
+            visible[byteOffset / bpe] = value;
+            pushDirty(visibleBasePoolOffset + byteOffset, bpe);
+          }
           break;
         }
 
@@ -221,8 +255,10 @@ export function applySlotOps(target, ops, dirtyRanges) {
         assertNonNegInt(byteOffset, 'SET_VISIBLE byteOffset');
         if (byteOffset % bpe !== 0) throw new RangeError(`SET_VISIBLE byteOffset ${byteOffset} is not ${bpe}-byte aligned`);
         if (byteOffset + bpe > view.byteLength) throw new RangeError(`SET_VISIBLE write out of bounds at byteOffset ${byteOffset}`);
-        view[byteOffset / bpe] = value;
-        pushDirty(viewBasePoolOffset + byteOffset, bpe);
+        if (applying) {
+          view[byteOffset / bpe] = value;
+          pushDirty(viewBasePoolOffset + byteOffset, bpe);
+        }
         break;
       }
       case APPLY_STATE_PATCH: {
@@ -289,7 +325,11 @@ export function applySlotOps(target, ops, dirtyRanges) {
     }
   };
 
-  for (const op of ops) applyOne(op);
+  const opList = Array.isArray(ops) ? ops : Array.from(ops);
+  applying = false;
+  for (const op of opList) applyOne(op);
+  applying = true;
+  for (const op of opList) applyOne(op);
   return dirty;
 }
 

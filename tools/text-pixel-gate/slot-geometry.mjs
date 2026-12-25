@@ -49,7 +49,15 @@ export const STAGE_SIZE = Object.freeze({ width: 960, height: 480 });
 export const DEFAULT_BG_RGB = Object.freeze([255, 255, 255]);
 export const FIXED_DIGIT_ALPHABET = '0123456789:/.%+- ';
 
+function assertGateFiniteNumber(value, label) {
+  if (typeof value !== 'number' || !Number.isFinite(value)) {
+    throw new RangeError(`${label} must be a finite number, got ${String(value)}`);
+  }
+  return value;
+}
+
 export function formatFixedTimer(secondsLeft) {
+  assertGateFiniteNumber(secondsLeft, 'formatFixedTimer secondsLeft');
   const s = Math.max(0, Math.min(5999, Math.floor(secondsLeft)));
   const mm = Math.floor(s / 60);
   const ss = s % 60;
@@ -57,6 +65,7 @@ export function formatFixedTimer(secondsLeft) {
 }
 
 export function formatFixedElixir(stepIndex) {
+  assertGateFiniteNumber(stepIndex, 'formatFixedElixir stepIndex');
   const tenths = ((Math.floor(stepIndex) % 100) + 100) % 100;
   const whole = Math.floor(tenths / 10);
   const frac = tenths % 10;
@@ -64,7 +73,9 @@ export function formatFixedElixir(stepIndex) {
 }
 
 export function l1StepTexts(stepIndex, options = {}) {
+  assertGateFiniteNumber(stepIndex, 'l1StepTexts stepIndex');
   const timerSeconds = options.timerSeconds !== undefined ? options.timerSeconds : (179 - (stepIndex % 180));
+  assertGateFiniteNumber(timerSeconds, 'l1StepTexts timerSeconds');
   const useShortTimer = options.shortTimer !== undefined ? options.shortTimer : false;
   const timerText = useShortTimer ? formatFixedTimer(timerSeconds) : `0${formatFixedTimer(timerSeconds)}`;
   return [timerText, formatFixedElixir(stepIndex)];
@@ -86,11 +97,12 @@ export function collectSceneCodePoints(scenes = SCENE_DEFINITIONS, extraTexts = 
   const addText = (t) => {
     for (const cp of codePointsOfText(t)) set.add(cp);
   };
-  for (const sc of scenes) {
+  for (const sc of Array.isArray(scenes) ? scenes : []) {
+    if (!sc || typeof sc !== 'object') continue;
     for (const t of sc.initial || []) addText(t);
     for (const t of sc.target || []) addText(t);
   }
-  for (const t of extraTexts) addText(t);
+  for (const t of Array.isArray(extraTexts) ? extraTexts : []) addText(t);
   return Array.from(set).sort((a, b) => a - b);
 }
 
@@ -313,6 +325,15 @@ export function verifyCodePointCoverage(fontBytes, codePoints) {
 }
 
 export function scaleRectToDevice(rect, dpr) {
+  if (rect == null || typeof rect.length !== 'number') {
+    throw new TypeError('scaleRectToDevice: rect must be an array-like [x, y, w, h]');
+  }
+  if (rect.length < 4) {
+    throw new RangeError(`scaleRectToDevice: rect must have at least 4 components, got ${rect.length}`);
+  }
+  assertGateFiniteNumber(dpr, 'scaleRectToDevice dpr');
+  if (!(dpr > 0)) throw new RangeError(`scaleRectToDevice: dpr must be positive, got ${dpr}`);
+  for (let i = 0; i < 4; i += 1) assertGateFiniteNumber(rect[i], `scaleRectToDevice rect[${i}]`);
   return [
     Number((rect[0] * dpr).toFixed(4)),
     Number((rect[1] * dpr).toFixed(4)),
@@ -327,14 +348,25 @@ export function buildDeviceGoldenTable(cssGolden, dpr) {
   }
   if (!(dpr > 0) || !Number.isFinite(dpr)) throw new RangeError(`invalid dpr ${dpr}`);
   const nodes = cssGolden.nodes.map((node) => {
+    if (!node || typeof node !== 'object') throw new TypeError('buildDeviceGoldenTable: node must be an object');
+    if (!Array.isArray(node.rect)) throw new TypeError('buildDeviceGoldenTable: node.rect must be an array');
+    if (!Array.isArray(node.layout)) throw new TypeError('buildDeviceGoldenTable: node.layout must be an array');
     const fontSizeCss = Number.parseFloat(String((node.style && node.style.fontSize) || '16px')) || 16;
-    const lines = (node.lines || []).map((line) => ({
-      ...line,
-      x: Number((line.x * dpr).toFixed(4)),
-      width: Number((line.width * dpr).toFixed(4)),
-      baseline: Number((line.baseline * dpr).toFixed(4)),
-      starts: Array.isArray(line.starts) ? line.starts.map((s) => Number((s * dpr).toFixed(4))) : undefined,
-    }));
+    const lines = (node.lines || []).map((line) => {
+      for (const k of ['x', 'width', 'baseline']) assertGateFiniteNumber(line && line[k], `buildDeviceGoldenTable line.${k}`);
+      const starts = line.starts === undefined || line.starts === null
+        ? undefined
+        : Array.isArray(line.starts)
+          ? line.starts.map((s, i) => Number((assertGateFiniteNumber(s, `buildDeviceGoldenTable line.starts[${i}]`) * dpr).toFixed(4)))
+          : (() => { throw new TypeError('buildDeviceGoldenTable: line.starts must be an array'); })();
+      return {
+        ...line,
+        x: Number((line.x * dpr).toFixed(4)),
+        width: Number((line.width * dpr).toFixed(4)),
+        baseline: Number((line.baseline * dpr).toFixed(4)),
+        starts,
+      };
+    });
     return {
       ...node,
       rect: scaleRectToDevice(node.rect, dpr),
@@ -351,10 +383,14 @@ export function buildDeviceGoldenTable(cssGolden, dpr) {
       },
     };
   });
+  const viewport = cssGolden.viewport
+    ? {
+      width: Number((assertGateFiniteNumber(cssGolden.viewport.width, 'buildDeviceGoldenTable viewport.width') * dpr).toFixed(4)),
+      height: Number((assertGateFiniteNumber(cssGolden.viewport.height, 'buildDeviceGoldenTable viewport.height') * dpr).toFixed(4)),
+    }
+    : undefined;
   return {
-    viewport: cssGolden.viewport
-      ? { width: cssGolden.viewport.width * dpr, height: cssGolden.viewport.height * dpr }
-      : undefined,
+    viewport,
     coordinateSpace: `device-px (CSS px * dpr=${dpr})`,
     nodes,
   };
@@ -383,17 +419,29 @@ export function toCssGoldenTable(rawNodes, stageWidth, stageHeight) {
 }
 
 export function computeBaselineFromSlot(slot, metrics) {
-  if (slot.baselineY !== undefined && slot.baselineY !== null) return Number(slot.baselineY);
+  if (!slot || typeof slot !== 'object') throw new TypeError('computeBaselineFromSlot: slot must be an object');
+  assertGateFiniteNumber(slot.y, 'computeBaselineFromSlot slot.y');
+  assertGateFiniteNumber(slot.fontPx, 'computeBaselineFromSlot slot.fontPx');
+  if (slot.baselineY !== undefined && slot.baselineY !== null) {
+    return assertGateFiniteNumber(Number(slot.baselineY), 'computeBaselineFromSlot slot.baselineY');
+  }
   const ascent = metrics && Number.isFinite(metrics.ascent) ? metrics.ascent : slot.fontPx * 0.88;
   const descent = metrics && Number.isFinite(metrics.descent) ? metrics.descent : slot.fontPx * 0.12;
-  const lineHeight = slot.lineHeight || slot.fontPx * 1.2;
+  const lineHeight = Number.isFinite(slot.lineHeight) && slot.lineHeight ? slot.lineHeight : slot.fontPx * 1.2;
   const halfLeading = (lineHeight - (ascent + descent)) * 0.5;
   return Number((slot.y + halfLeading + ascent).toFixed(4));
 }
 
 export function computeGlyphQuadFromCrop(crop, dpr) {
+  if (!crop || typeof crop !== 'object') throw new TypeError('computeGlyphQuadFromCrop: crop must be an object');
   if (!(dpr > 0) || !Number.isFinite(dpr)) throw new RangeError('dpr must be positive');
   const { cropX0, cropY0, cropX1, cropY1, penDevX, penDevY } = crop;
+  for (const [k, v] of Object.entries({ cropX0, cropY0, cropX1, cropY1, penDevX, penDevY })) {
+    assertGateFiniteNumber(v, `computeGlyphQuadFromCrop ${k}`);
+  }
+  if (!(cropX1 > cropX0) || !(cropY1 > cropY0)) {
+    throw new RangeError(`computeGlyphQuadFromCrop: crop must be non-empty (got [${cropX0},${cropY0},${cropX1},${cropY1}])`);
+  }
   const widthPx = (cropX1 - cropX0) / dpr;
   const heightPx = (cropY1 - cropY0) / dpr;
   const bearingX = (cropX0 - penDevX) / dpr;
@@ -408,25 +456,79 @@ export function computeGlyphQuadFromCrop(crop, dpr) {
 }
 
 export function evaluateTextPixelGateResult(evaled, options = {}) {
-  const thresholds = resolveThresholds(options.thresholds || {});
-  if (!evaled || typeof evaled !== 'object' || !evaled.metrics) {
+  const opts = options && typeof options === 'object' ? options : {};
+  const thresholds = resolveThresholds(opts.thresholds || {});
+  if (!evaled || typeof evaled !== 'object' || !evaled.metrics || typeof evaled.metrics !== 'object') {
     return { pass: false, reasons: ['invalid-eval-result'], warnings: [], thresholds };
   }
   const reasons = Array.isArray(evaled.reasons) ? [...evaled.reasons] : [];
   const warnings = Array.isArray(evaled.warnings) ? [...evaled.warnings] : [];
-  const requireNonEmptyTextRects = options.requireNonEmptyTextRects !== false;
-  const requireEvaluatedInkMassBands = options.requireEvaluatedInkMassBands !== false;
-  const textRectsCount = Number(options.textRectsCount ?? countTextRects(evaled));
+  if (evaled.pass === false && reasons.length === 0) reasons.push('upstream-fail');
+  // Cross-check every locked gate against the raw metrics so a stale/empty
+  // reasons array or an upstream pass flag can never produce a false green.
+  const metrics = evaled.metrics;
+  const metricChecks = [
+    ['ink', thresholds.inkMax, 'ink'],
+    ['inkMass', thresholds.inkMassMax, 'ink-mass'],
+    ['paint', thresholds.paintMax, 'paint'],
+    ['blob', thresholds.blobMax, 'blob'],
+  ];
+  for (const [key, max, reason] of metricChecks) {
+    const v = metrics[key];
+    const textMetricDisabled = evaled.textEnabled === false && (key === 'ink' || key === 'inkMass');
+    if (textMetricDisabled && (v === null || v === undefined)) continue;
+    if (!(typeof v === 'number' && Number.isFinite(v) && v >= 0 && v <= max)) reasons.push(reason);
+  }
+  const boxesObj = evaled.boxes && typeof evaled.boxes === 'object' ? evaled.boxes : null;
+  const countStatus = (v) => {
+    if (v === null || v === undefined) return 'absent';
+    if (typeof v === 'number' && Number.isFinite(v) && v >= 0 && Number.isInteger(v)) return v > 0 ? 'positive' : 'zero';
+    return 'corrupt';
+  };
+  const countBad = (boxesName, metricsName) => {
+    const a = boxesObj ? countStatus(boxesObj[boxesName]) : 'absent';
+    const b = countStatus(metrics[metricsName]);
+    return a === 'positive' || a === 'corrupt' || b === 'positive' || b === 'corrupt';
+  };
+  const rectsBad = countBad('mismatches', 'rects') || countBad('rects', 'rects');
+  const textBad = countBad('textMismatches', 'text') || countBad('text', 'text');
+  const structureBad = countBad('onlyReference', 'onlyReference') || countBad('onlyAdapted', 'onlyAdapted');
+  if (rectsBad) reasons.push('rects');
+  if (textBad) reasons.push('text');
+  if (structureBad) reasons.push('structure');
+  if (boxesObj && boxesObj.pass === false && !rectsBad && !textBad && !structureBad) {
+    reasons.push('boxes-fail');
+  }
+  const hasBoxEvidence = boxesObj !== null
+    || Object.prototype.hasOwnProperty.call(metrics, 'maxBoxDeltaPx')
+    || Object.prototype.hasOwnProperty.call(metrics, 'rects')
+    || Object.prototype.hasOwnProperty.call(metrics, 'text')
+    || Object.prototype.hasOwnProperty.call(metrics, 'onlyReference')
+    || Object.prototype.hasOwnProperty.call(metrics, 'onlyAdapted');
+  const optionBoxDelta = opts.maxBoxDelta;
+  const hasOptionBoxDelta = optionBoxDelta !== undefined && optionBoxDelta !== null;
+  const effectiveBoxDelta = hasOptionBoxDelta ? optionBoxDelta : metrics.maxBoxDeltaPx;
+  const hasBoxDeltaValue = effectiveBoxDelta !== undefined && effectiveBoxDelta !== null;
+  if (hasOptionBoxDelta) {
+    if (!(typeof effectiveBoxDelta === 'number' && Number.isFinite(effectiveBoxDelta) && effectiveBoxDelta >= 0 && effectiveBoxDelta <= thresholds.boxTolerancePx)) {
+      reasons.push('box-tolerance');
+    }
+  } else if (hasBoxEvidence) {
+    const deltaOk = typeof effectiveBoxDelta === 'number' && Number.isFinite(effectiveBoxDelta) && effectiveBoxDelta >= 0 && effectiveBoxDelta <= thresholds.boxTolerancePx;
+    if (!hasBoxDeltaValue || !deltaOk) reasons.push('box-tolerance');
+  }
+  const rawTextRectsCount = opts.textRectsCount ?? countTextRects(evaled);
+  const textRectsCountValid = Number.isInteger(rawTextRectsCount) && rawTextRectsCount >= 0;
+  const textRectsCount = textRectsCountValid ? rawTextRectsCount : -1;
   const evaluatedBands = evaled.inkMassDetail ? evaled.inkMassDetail.evaluatedBands : 0;
 
-  if (requireNonEmptyTextRects && textRectsCount === 0) {
+  // The M57 anti-blindness checks are hard gates: opt-out flags are ignored
+  // so no caller can re-enable the ink-always-0 trap by passing false.
+  if (!textRectsCountValid || textRectsCount === 0) {
     reasons.push('ink-textrects-empty');
   }
-  if (evaled.textEnabled && requireEvaluatedInkMassBands && !(evaluatedBands > 0)) {
+  if (evaled.textEnabled !== false && !(evaluatedBands > 0)) {
     reasons.push('inkmass-no-evaluated-bands');
-  }
-  if (options.maxBoxDelta !== undefined && options.maxBoxDelta !== null) {
-    if (!(options.maxBoxDelta <= thresholds.boxTolerancePx)) reasons.push('box-tolerance');
   }
   const uniqueReasons = Array.from(new Set(reasons));
   return {
@@ -445,12 +547,15 @@ function countTextRects(evaled) {
 }
 
 export function summarizeSlotAdmission(updateInfo) {
-  const raw = updateInfo && (Array.isArray(updateInfo.slots) ? updateInfo.slots : (Array.isArray(updateInfo.results) ? updateInfo.results : []));
+  const fromSlots = updateInfo && Array.isArray(updateInfo.slots) && updateInfo.slots.length > 0 ? updateInfo.slots : null;
+  const fromResults = updateInfo && Array.isArray(updateInfo.results) ? updateInfo.results : null;
+  const raw = fromSlots || fromResults || [];
   const slots = raw;
   const tierCounts = { tier1: 0, tier2: 0, tier3: 0 };
   let needsLayoutCount = 0;
   let pureL1AdmittedCount = 0;
   for (const s of slots) {
+    if (!s || typeof s !== 'object') continue;
     if (s.tier === 1) tierCounts.tier1 += 1;
     else if (s.tier === 2) tierCounts.tier2 += 1;
     else if (s.tier === 3) tierCounts.tier3 += 1;
@@ -469,32 +574,36 @@ export function summarizeSlotAdmission(updateInfo) {
 }
 
 export function summarizeGateMetrics(evaled, gateCheck, extra = {}) {
-  const m = evaled.metrics || {};
+  const m = (evaled && evaled.metrics) || {};
+  const thresholds = (evaled && evaled.thresholds) || (gateCheck && gateCheck.thresholds) || GOLDEN_THRESHOLDS;
+  const gatePass = Boolean(gateCheck && gateCheck.pass);
+  // extra is payload only: verdict/limit fields are re-applied after the
+  // spread so a caller cannot flip a failing gate green via ...extra.
   return {
-    pass: Boolean(gateCheck.pass),
-    reasons: gateCheck.reasons,
-    warnings: gateCheck.warnings,
-    textRectsSource: evaled.textRectsSource,
-    textRectsCount: gateCheck.textRectsCount,
-    evaluatedInkMassBands: gateCheck.evaluatedBands,
-    skippedLowMassBands: evaled.inkMassDetail ? evaled.inkMassDetail.skippedLowMassBands : null,
+    ...(extra && typeof extra === 'object' ? extra : {}),
+    pass: gatePass,
+    reasons: gateCheck ? gateCheck.reasons : ['invalid-gate-check'],
+    warnings: gateCheck ? gateCheck.warnings : [],
+    textRectsSource: evaled ? evaled.textRectsSource : undefined,
+    textRectsCount: gateCheck ? gateCheck.textRectsCount : undefined,
+    evaluatedInkMassBands: gateCheck ? gateCheck.evaluatedBands : undefined,
+    skippedLowMassBands: evaled && evaled.inkMassDetail ? evaled.inkMassDetail.skippedLowMassBands : null,
     ink: m.ink,
-    inkMax: evaled.thresholds.inkMax,
-    inkPass: m.ink !== null && m.ink <= evaled.thresholds.inkMax,
+    inkMax: thresholds.inkMax,
+    inkPass: typeof m.ink === 'number' && Number.isFinite(m.ink) && m.ink <= thresholds.inkMax,
     inkMass: m.inkMass,
-    inkMassMax: evaled.thresholds.inkMassMax,
-    inkMassPass: m.inkMass !== null && m.inkMass <= evaled.thresholds.inkMassMax,
+    inkMassMax: thresholds.inkMassMax,
+    inkMassPass: typeof m.inkMass === 'number' && Number.isFinite(m.inkMass) && m.inkMass <= thresholds.inkMassMax,
     paint: m.paint,
-    paintMax: evaled.thresholds.paintMax,
-    paintPass: m.paint !== null && m.paint <= evaled.thresholds.paintMax,
+    paintMax: thresholds.paintMax,
+    paintPass: typeof m.paint === 'number' && Number.isFinite(m.paint) && m.paint <= thresholds.paintMax,
     blob: m.blob,
-    blobMax: evaled.thresholds.blobMax,
-    blobPass: m.blob !== null && m.blob <= evaled.thresholds.blobMax,
+    blobMax: thresholds.blobMax,
+    blobPass: typeof m.blob === 'number' && Number.isFinite(m.blob) && m.blob <= thresholds.blobMax,
     centroidWorst: m.centroidWorst,
     shiftTotal: m.shiftTotal,
     inkMassWorstAt: m.inkMassWorstAt || '',
-    shiftWorstAt: evaled.inkDetail ? evaled.inkDetail.shiftWorstAt : '',
-    pixelPassFour: Boolean(gateCheck.pass),
-    ...extra,
+    shiftWorstAt: evaled && evaled.inkDetail ? evaled.inkDetail.shiftWorstAt : '',
+    pixelPassFour: gatePass,
   };
 }

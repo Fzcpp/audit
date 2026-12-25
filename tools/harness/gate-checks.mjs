@@ -287,7 +287,7 @@ function lookupPath(root, pathStr) {
     if (current === null || current === undefined || typeof current !== 'object') {
       return { found: false, existed: false, value: undefined };
     }
-    if (!(parts[i] in current)) {
+    if (!Object.prototype.hasOwnProperty.call(current, parts[i])) {
       return { found: false, existed: false, value: undefined };
     }
     current = current[parts[i]];
@@ -298,9 +298,13 @@ function lookupPath(root, pathStr) {
   return { found: false, existed: false, value: undefined };
 }
 
+function hasOwn(value, key) {
+  return Object.prototype.hasOwnProperty.call(value, key);
+}
+
 function isStatsLike(value) {
   if (!isPlainObject(value)) return false;
-  return 'mean' in value || 'p50' in value || 'p95' in value || 'p99' in value || 'min' in value || 'max' in value || 'validCount' in value || 'nonFiniteCount' in value;
+  return ['mean', 'p50', 'p95', 'p99', 'min', 'max', 'validCount', 'nonFiniteCount'].some((key) => hasOwn(value, key));
 }
 
 function normalizeStatKey(stat) {
@@ -339,10 +343,10 @@ export function resolveMetric(metrics, budget) {
       candidates.push({ root: metrics, path: `${metricName}.${explicitStat}` });
     }
   } else {
-    if (metricsRoot && metricName in metricsRoot) {
+    if (metricsRoot && hasOwn(metricsRoot, metricName)) {
       candidates.push({ root: metricsRoot, path: metricName });
     }
-    if (metricName in metrics) {
+    if (hasOwn(metrics, metricName)) {
       candidates.push({ root: metrics, path: metricName });
     }
     // 兼容旧式嵌套指标路径（如 engine.avg.runBuilds）作为 metric 名：仅在根上按整体路径找
@@ -363,7 +367,7 @@ export function resolveMetric(metrics, budget) {
   const target = resolved.value;
   if (isStatsLike(target)) {
     if (explicitStat !== undefined) {
-      if (!(explicitStat in target)) {
+      if (!hasOwn(target, explicitStat)) {
         return makeResolveFailure('UNKNOWN_METRIC', `unknown stat ${JSON.stringify(explicitStat)} for metric ${JSON.stringify(metricName)}`, metricName);
       }
     }

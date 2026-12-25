@@ -11,18 +11,29 @@ function isFiniteNumber(value) {
   return typeof value === 'number' && Number.isFinite(value);
 }
 
-function assertNonEmptyFiniteArray(values, name) {
+function snapshotFiniteArray(values, name) {
   if (!Array.isArray(values)) {
     throw new TypeError(`${name} must be an array`);
   }
   if (values.length === 0) {
     throw new RangeError(`${name} must not be empty (refusing to return 0/null as fake data)`);
   }
+  const snapshot = [];
   for (let i = 0; i < values.length; i += 1) {
-    if (!isFiniteNumber(values[i])) {
-      throw new TypeError(`${name}[${i}] must be a finite number, got ${String(values[i])}`);
+    let element;
+    try {
+      element = values[i];
+    } catch {
+      throw new TypeError(`${name}[${i}] is unreadable (getter threw, refusing to trust it)`);
     }
+    if (!isFiniteNumber(element)) {
+      let shown;
+      try { shown = String(element); } catch { shown = '[unprintable]'; }
+      throw new TypeError(`${name}[${i}] must be a finite number, got ${shown}`);
+    }
+    snapshot.push(element);
   }
+  return snapshot;
 }
 
 /**
@@ -31,8 +42,8 @@ function assertNonEmptyFiniteArray(values, name) {
  * @returns {number}
  */
 export function median(values) {
-  assertNonEmptyFiniteArray(values, 'values');
-  const sorted = values.slice().sort((a, b) => a - b);
+  const snapshot = snapshotFiniteArray(values, 'values');
+  const sorted = snapshot.slice().sort((a, b) => a - b);
   const n = sorted.length;
   const mid = Math.floor(n / 2);
   return n % 2 === 1 ? sorted[mid] : (sorted[mid - 1] + sorted[mid]) / 2;
@@ -46,11 +57,11 @@ export function median(values) {
  * @returns {number}
  */
 export function percentile(sortedArr, p) {
-  assertNonEmptyFiniteArray(sortedArr, 'sortedArr');
+  const snapshot = snapshotFiniteArray(sortedArr, 'sortedArr');
   if (!isFiniteNumber(p) || p < 0 || p > 100) {
     throw new RangeError(`p must be a finite number in [0, 100], got ${String(p)}`);
   }
-  const sorted = sortedArr.slice().sort((a, b) => a - b);
+  const sorted = snapshot.slice().sort((a, b) => a - b);
   const rank = (p / 100) * (sorted.length - 1);
   const lo = Math.floor(rank);
   const hi = Math.ceil(rank);
@@ -101,8 +112,14 @@ export function summarizeSamples(values, options = {}) {
 
   for (let i = 0; i < values.length; i += 1) {
     if (hasLoadPcts) {
-      const load = opts.loadPcts[i];
-      if (!isFiniteNumber(load)) {
+      let load;
+      try {
+        load = opts.loadPcts[i];
+      } catch {
+        invalidLoadExcludedCount += 1;
+        continue;
+      }
+      if (!isFiniteNumber(load) || load < 0) {
         invalidLoadExcludedCount += 1;
         continue;
       }
@@ -111,8 +128,14 @@ export function summarizeSamples(values, options = {}) {
         continue;
       }
     }
-    const v = values[i];
-    if (!isFiniteNumber(v)) {
+    let v;
+    try {
+      v = values[i];
+    } catch {
+      invalidExcludedCount += 1;
+      continue;
+    }
+    if (!isFiniteNumber(v) || v < 0) {
       invalidExcludedCount += 1;
       continue;
     }
@@ -299,6 +322,16 @@ export function measureBatchLoop(iterations, K, fn, options = {}) {
   if (!isFiniteNumber(timerResolutionMs) || timerResolutionMs <= 0) {
     throw new RangeError(`timerResolutionMs must be a positive finite number, got ${String(opts.timerResolutionMs)}`);
   }
+  // 校验须在首次调用 fn 前完成：参数错误不得先产生时钟/被测函数副作用
+  if (opts.loadPcts !== undefined && opts.loadPcts !== null) {
+    if (!Array.isArray(opts.loadPcts) || opts.loadPcts.length !== iterations) {
+      throw new RangeError(`loadPcts must be an array with the same length as iterations (${iterations}), got ${Array.isArray(opts.loadPcts) ? opts.loadPcts.length : typeof opts.loadPcts}`);
+    }
+  }
+  if (opts.maxLoadPct !== undefined && (!isFiniteNumber(opts.maxLoadPct) || opts.maxLoadPct <= 0)) {
+    throw new RangeError(`maxLoadPct must be a positive finite number, got ${String(opts.maxLoadPct)}`);
+  }
+  normalizeMinSamples(opts);
 
   const batchElapsedMs = [];
   const perBatchAmortizedMs = [];

@@ -9,10 +9,46 @@ import os from 'node:os';
 import path from 'node:path';
 
 const require = createRequire('/opt/audit-runner-tools/node_modules/');
-const { chromium } = require('playwright');
 
-const CHROMIUM_EXECUTABLE = '/opt/audit-runner-tools/ms-playwright/chromium-1187/chrome-linux/chrome';
-const LAUNCH_ARGS = ['--no-sandbox', '--use-gl=angle', '--use-angle=swiftshader', '--enable-unsafe-swiftshader'];
+export const CHROMIUM_EXECUTABLE = '/opt/audit-runner-tools/ms-playwright/chromium-1187/chrome-linux/chrome';
+export const LAUNCH_ARGS = ['--no-sandbox', '--use-gl=angle', '--use-angle=swiftshader', '--enable-unsafe-swiftshader'];
+
+const ALLOWED_STATIC_PREFIXES = ['src/gpu-uploader/', 'tools/gpu-uploader-verify/'];
+
+export function resolveStaticFile(rootDir, urlPath) {
+  if (typeof urlPath !== 'string' || urlPath.includes('\\') || !urlPath.startsWith('/')) return null;
+  let decoded;
+  try {
+    decoded = decodeURIComponent(urlPath);
+  } catch {
+    return null;
+  }
+  if (decoded.includes('\\') || decoded.includes('\0')) return null;
+  if (!decoded.endsWith('.mjs')) return null;
+  const segments = decoded.split('/').filter((seg) => seg !== '');
+  if (segments.some((seg) => seg === '.' || seg === '..')) return null;
+  const relPosix = segments.join('/');
+  if (!ALLOWED_STATIC_PREFIXES.some((prefix) => relPosix.startsWith(prefix))) return null;
+  const rootResolved = path.resolve(rootDir);
+  const abs = path.resolve(rootResolved, ...segments);
+  if (abs !== rootResolved && !abs.startsWith(rootResolved + path.sep)) return null;
+  if (!fs.existsSync(abs) || !fs.statSync(abs).isFile()) return null;
+  return abs;
+}
+
+export function evaluateWorkerPass({ result, fatalError, pageErrors, consoleErrors, browserPids, remainingBrowserPids } = {}) {
+  const tracked = Array.isArray(browserPids) && browserPids.length > 0 && browserPids.every((pid) => Number.isInteger(pid) && pid > 0);
+  const remaining = Array.isArray(remainingBrowserPids) ? remainingBrowserPids : [-1];
+  return Boolean(
+    result
+    && result.pass === true
+    && fatalError === null
+    && Array.isArray(pageErrors) && pageErrors.length === 0
+    && Array.isArray(consoleErrors) && consoleErrors.length === 0
+    && tracked
+    && remaining.length === 0,
+  );
+}
 
 function playwrightVersion() {
   try {
@@ -37,15 +73,8 @@ function startStaticServer(rootDir) {
         res.end(html);
         return;
       }
-      if (!urlPath.endsWith('.mjs') || (!urlPath.startsWith('/src/gpu-uploader/') && !urlPath.startsWith('/tools/gpu-uploader-verify/'))) {
-        res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' });
-        res.end('not found');
-        return;
-      }
-      const rel = urlPath.replace(/^\/+/, '');
-      const abs = path.resolve(rootDir, rel);
-      const rootResolved = path.resolve(rootDir);
-      if (!abs.startsWith(rootResolved + path.sep) || !fs.existsSync(abs)) {
+      const abs = resolveStaticFile(rootDir, urlPath);
+      if (!abs) {
         res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' });
         res.end('not found');
         return;
@@ -78,6 +107,9 @@ async function isPidAlive(pid) {
 }
 
 async function main() {
+  if (!process.argv[2] || !process.argv[3]) {
+    throw new Error('Usage: node remote-worker.mjs <rootDir> <outPath>');
+  }
   const rootDir = path.resolve(process.argv[2]);
   const outPath = path.resolve(process.argv[3]);
   const startedAt = new Date().toISOString();
@@ -92,6 +124,8 @@ async function main() {
   let fatalError = null;
   const pageErrors = [];
   const consoleErrors = [];
+
+  const { chromium } = require('playwright');
 
   try {
     serverHandle = await startStaticServer(rootDir);
@@ -138,18 +172,18 @@ async function main() {
     }
   }
 
-  let remainingBrowserPids = browserPids.slice();
-  if (browserPids.length > 0 || browserPid) {
+  const trackedBrowserPids = browserPids.length > 0 ? browserPids.slice() : (browserPid ? [browserPid] : []);
+  let remainingBrowserPids = trackedBrowserPids.slice();
+  if (trackedBrowserPids.length > 0) {
     for (let i = 0; i < 30; i += 1) {
-      const checkList = browserPids.length > 0 ? browserPids : [browserPid];
       const alive = [];
-      for (const pid of checkList) if (await isPidAlive(pid)) alive.push(pid);
+      for (const pid of trackedBrowserPids) if (await isPidAlive(pid)) alive.push(pid);
       remainingBrowserPids = alive;
       if (alive.length === 0) break;
       await new Promise((resolve) => setTimeout(resolve, 100));
     }
   }
-  const browserProcessExitedAfterClose = remainingBrowserPids.length === 0;
+  const browserProcessExitedAfterClose = trackedBrowserPids.length > 0 && remainingBrowserPids.length === 0;
 
   const payload = {
     startedAt,
@@ -168,28 +202,35 @@ async function main() {
       timingScope: 'Correctness / GPU readback verification inside serial lock; not a formal windowValid=true timing benchmark.',
     },
     browserPid,
-    browserProcessPids: browserPids,
+    browserProcessPids: trackedBrowserPids,
     remainingBrowserProcessPidsAfterClose: remainingBrowserPids,
     browserProcessExitedAfterClose,
     fatalError,
     pageErrors,
     consoleErrors,
     result,
-    pass: Boolean(
-      result
-      && result.pass === true
-      && fatalError === null
-      && pageErrors.length === 0
-      && browserProcessExitedAfterClose === true
-    ),
+    pass: evaluateWorkerPass({
+      result,
+      fatalError,
+      pageErrors,
+      consoleErrors,
+      browserPids: trackedBrowserPids,
+      remainingBrowserPids,
+    }),
   };
 
   fs.writeFileSync(outPath, `${JSON.stringify(payload, null, 2)}\n`, 'utf8');
   process.stdout.write(`REMOTE_WORKER_PASS=${payload.pass}\n`);
-  process.exit(0);
+  process.exit(payload.pass ? 0 : 1);
 }
 
-main().catch((err) => {
-  console.error(err && err.stack ? err.stack : String(err));
-  process.exit(1);
-});
+function isMainEntry() {
+  return Boolean(process.argv[1]) && path.resolve(process.argv[1]) === path.resolve(decodeURIComponent(new URL(import.meta.url).pathname).replace(/^\/([A-Za-z]:)/, '$1'));
+}
+
+if (isMainEntry()) {
+  main().catch((err) => {
+    console.error(err && err.stack ? err.stack : String(err));
+    process.exit(1);
+  });
+}

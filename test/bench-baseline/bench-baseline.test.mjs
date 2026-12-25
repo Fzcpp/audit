@@ -17,6 +17,7 @@ import {
 } from '../../tools/bench-baseline/stats.mjs';
 import {
   evaluateWindowValid,
+  resolveWindowPolicy,
   verifyLockOwnership,
   isActiveSlotName,
   countActiveSlotsFromNames,
@@ -446,6 +447,87 @@ test('P2 评审修正回归：Attempt-1 时间线不作伪干扰断言、pointer
   assert.ok(md.includes('实际间隔与历史并不完全相同'));
   assert.ok(!md.includes('卡组切换的重排大头发生在'));
   assert.ok(!md.includes('与历史 `phase1-ab-rebench.mjs:1005-1007` 同轨迹'));
+});
+
+test('M166 对抗回归：preLock 缺 ratioValues / ratioValues 为空 / pass=false 均失败关闭不抛错', () => {
+  const missing = makeValidMeta();
+  delete missing.probes.preLock.ratioValues;
+  let r;
+  assert.doesNotThrow(() => { r = evaluateWindowValid(missing, DEFAULT_WINDOW_POLICY); });
+  assert.equal(r.windowValid, false);
+  assert.ok(r.failedChecks.includes('preLockProbeWithinThreshold'));
+
+  const empty = makeValidMeta();
+  empty.probes.preLock.ratioValues = [];
+  assert.equal(evaluateWindowValid(empty, DEFAULT_WINDOW_POLICY).windowValid, false);
+
+  const passFalse = makeValidMeta();
+  passFalse.probes.preLock.pass = false;
+  assert.equal(evaluateWindowValid(passFalse, DEFAULT_WINDOW_POLICY).windowValid, false);
+
+  const ratiosObj = makeValidMeta();
+  ratiosObj.probes.preLock.ratioValues = { a: 1.0 };
+  assert.equal(evaluateWindowValid(ratiosObj, DEFAULT_WINDOW_POLICY).windowValid, false);
+});
+
+test('M166 对抗回归：调用方 policy 只准收紧（放宽被钳回默认，空 minSampleCounts 不洗绿）', () => {
+  const widenedDrift = makeValidMeta({ inLockPostDriftRatio: 1.9, maxLoadPctObserved: 89 });
+  const r1 = evaluateWindowValid(widenedDrift, { ...DEFAULT_WINDOW_POLICY, driftRatioMin: 0.1, driftRatioMax: 2.0, maxLoadPct: 90 });
+  assert.equal(r1.windowValid, false);
+
+  const badRatio = makeValidMeta();
+  badRatio.probes.postWindow.ratioValues = [1.9];
+  const r2 = evaluateWindowValid(badRatio, { ...DEFAULT_WINDOW_POLICY, probeRatioMin: 0.5, probeRatioMax: 2.0 });
+  assert.equal(r2.windowValid, false);
+
+  const r3 = evaluateWindowValid(makeValidMeta({ sampleCounts: {} }), { ...DEFAULT_WINDOW_POLICY, minSampleCounts: {} });
+  assert.equal(r3.windowValid, false);
+  assert.ok(r3.failedChecks.includes('sampleCountsMeetMinimum'));
+
+  const resolved = resolveWindowPolicy({ driftRatioMax: 2.0, probeRatioMin: 0.1, maxLoadPct: 90, minSampleCounts: { 'cold-deck': 0 } });
+  assert.equal(resolved.driftRatioMax, 1.25);
+  assert.equal(resolved.probeRatioMin, 0.75);
+  assert.equal(resolved.maxLoadPct, 60);
+  assert.equal(resolved.minSampleCounts['cold-deck'], 8);
+  assert.equal(resolveWindowPolicy({ driftRatioMax: 1.1 }).driftRatioMax, 1.1);
+  assert.equal(resolveWindowPolicy({}).probeRatioMax, 1.25);
+});
+
+test('M166 对抗回归：槽名含 released 单词不得误判为已释放；frameMs/loadPct 非数值类型剔除', () => {
+  assert.equal(isActiveSlotName('slot-audit-released-check-4242-ab.lock'), true);
+  assert.equal(isActiveSlotName('slot-audit-unreleased-1-x.lock'), true);
+  assert.equal(isActiveSlotName('released-slot-a-123.lock'), false);
+  assert.equal(isActiveSlotName('slot-a.lock.released-1798'), false);
+  assert.equal(countActiveSlotsFromNames(['slot-audit-released-check-1-a.lock', 'released-slot-a-2.lock']), 1);
+
+  const nullFrame = makeMockRecord('cold-deck', 900, { peak: { frameMs: null, layoutMs: 40, paintMs: 65, collectMs: 15, drawMs: 18, kernelMs: 5 } });
+  const emptyFrame = makeMockRecord('cold-deck', 901, { peak: { frameMs: '', layoutMs: 40, paintMs: 65, collectMs: 15, drawMs: 18, kernelMs: 5 } });
+  const part = partitionSamples([nullFrame, emptyFrame], {});
+  assert.equal(part.kept.length, 0);
+  assert.equal(part.excluded.length, 2);
+
+  const strLoad = makeMockRecord('cold-deck', 902, { loadPct: '75' });
+  assert.equal(partitionSamples([strLoad], {}).kept.length, 0);
+  assert.equal(partitionSamples([strLoad], { maxLoadPct: 90 }).kept.length, 0);
+});
+
+test('M166-R1 回归：partitionSamples 数值负载经 caller.maxLoadPct 不得放宽 60% 硬门，非有限值回退默认', () => {
+  const hot75 = makeMockRecord('cold-deck', 910, { loadPct: 75 });
+  const widened = partitionSamples([hot75], { maxLoadPct: 90 });
+  assert.equal(widened.kept.length, 0, '数值 loadPct=75 配合 maxLoadPct=90 不得洗入 kept');
+  assert.ok(widened.excluded[0].reasons.some((r) => r.startsWith('loadPct>=60')), '应以载荷硬门 60 而非放宽值 90 剔除');
+
+  const mid55 = makeMockRecord('cold-deck', 911, { loadPct: 55 });
+  const tightened = partitionSamples([mid55], { maxLoadPct: 50 });
+  assert.equal(tightened.kept.length, 0, 'caller 收紧到 50 时 loadPct=55 应剔除');
+  assert.equal(partitionSamples([mid55], {}).kept.length, 1, '默认 60 下 loadPct=55 应保留');
+
+  for (const bad of [Infinity, NaN, '90', null]) {
+    const p = partitionSamples([hot75], { maxLoadPct: bad });
+    assert.equal(p.kept.length, 0, `非有限 maxLoadPct=${String(bad)} 应回退 60 并剔除 loadPct=75`);
+  }
+  assert.equal(partitionSamples([hot75], null).kept.length, 0, 'options 为 null 不得抛错且按默认 60 剔除');
+  assert.equal(aggregateFourBlocks([hot75], { maxLoadPct: 90 }).keptSamples, 0, 'aggregateFourBlocks 透传放宽选项同样不得洗入');
 });
 
 test('bench-baseline 工具代码无 eval( / new Function 字面量，不调用 npm install', () => {

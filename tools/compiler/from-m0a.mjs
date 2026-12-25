@@ -17,6 +17,10 @@ import {
   verifyCompiledPackage,
 } from './compile-templates.mjs';
 
+function isPlainObject(v) {
+  return v !== null && typeof v === 'object' && !Array.isArray(v) && !ArrayBuffer.isView(v);
+}
+
 export const SYNTHETIC_SLOT_OFFSETS_MODE = 'synthetic-layout-v1';
 export const SLOT_OFFSETS_MODE = SYNTHETIC_SLOT_OFFSETS_MODE;
 export const FROM_M0A_MANIFEST_SCHEMA_VERSION = 'compiled-ir-manifest-1';
@@ -203,6 +207,20 @@ export function templateFromM0aEntry(entry, context = {}) {
   let nodes = buildNodesFromShapeSignature(signature, skeletonElementCount);
 
   const slotCounts = entry.slotCounts || {};
+  if (!isPlainObject(slotCounts)) throw new TypeError(`${label}: slotCounts must be an object`);
+  for (const key of Object.keys(slotCounts)) {
+    if (!M0A_SLOT_TYPE_ORDER.includes(key)) {
+      throw new Error(`${label}: unknown slotCounts bucket '${key}' (allowed: ${M0A_SLOT_TYPE_ORDER.join(', ')})`);
+    }
+  }
+  const declaredSlotTotal = M0A_SLOT_TYPE_ORDER.reduce((acc, k) => {
+    const c = slotCounts[k] || 0;
+    if (!Number.isInteger(c) || c < 0) throw new RangeError(`${label}: invalid slotCounts.${k}=${c}`);
+    return acc + c;
+  }, 0);
+  if (entry.slotTotal !== undefined && entry.slotTotal !== null && entry.slotTotal !== declaredSlotTotal) {
+    throw new RangeError(`${label}: slotTotal ${entry.slotTotal} disagrees with sum of slotCounts ${declaredSlotTotal}`);
+  }
   const slotsWithOrigin = [];
   for (const m0aType of M0A_SLOT_TYPE_ORDER) {
     const count = slotCounts[m0aType] || 0;
@@ -416,9 +434,15 @@ export function compileM0aReportToAir1(m0aReport, options = {}) {
   let totalRawBytes = 0;
   let totalGzipBytes = 0;
 
+  const seenGameIds = new Set();
   for (const g of m0aReport.games) {
-    if (!g || typeof g.id !== 'string') throw new TypeError('compileM0aReportToAir1: each game entry requires string id');
+    if (!g || typeof g.id !== 'string' || !g.id.trim()) throw new TypeError('compileM0aReportToAir1: each game entry requires a non-empty string id');
     const gameId = g.id;
+    if (gameId !== gameId.trim() || gameId === '.' || gameId === '..' || /[/\\]/.test(gameId) || gameId.includes('\0')) {
+      throw new Error(`compileM0aReportToAir1: invalid game id '${gameId}' (path separators and dot segments are not allowed)`);
+    }
+    if (seenGameIds.has(gameId)) throw new Error(`compileM0aReportToAir1: duplicate game id '${gameId}'`);
+    seenGameIds.add(gameId);
     const topTemplates = Array.isArray(g.topTemplates) ? g.topTemplates : [];
 
     // Preserve report order (already rank-sorted); resolve parentTemplateSourceId -> templateIndex for variantOfTemplateId.
@@ -727,21 +751,25 @@ export function parseCompilerCliArgs(argv = process.argv.slice(2)) {
     if (arg === '--help' || arg === '-h') { opts.help = true; continue; }
     if (arg === '--json') { opts.json = true; continue; }
     if (arg === '--report' || arg === '--m0a-report') {
-      if (i + 1 >= argv.length) throw new Error(`Missing value for ${arg}`);
+      if (i + 1 >= argv.length || !String(argv[i + 1]).trim()) throw new Error(`Missing value for ${arg}`);
       opts.reportPath = path.resolve(argv[++i]);
       continue;
     }
     if (arg.startsWith('--report=') || arg.startsWith('--m0a-report=')) {
-      opts.reportPath = path.resolve(arg.slice(arg.indexOf('=') + 1));
+      const v = arg.slice(arg.indexOf('=') + 1);
+      if (!v.trim()) throw new Error(`Missing value for ${arg.startsWith('--m0a-report') ? '--m0a-report' : '--report'}`);
+      opts.reportPath = path.resolve(v);
       continue;
     }
     if (arg === '--out' || arg === '--out-dir') {
-      if (i + 1 >= argv.length) throw new Error(`Missing value for ${arg}`);
+      if (i + 1 >= argv.length || !String(argv[i + 1]).trim()) throw new Error(`Missing value for ${arg}`);
       opts.outDir = path.resolve(argv[++i]);
       continue;
     }
     if (arg.startsWith('--out=') || arg.startsWith('--out-dir=')) {
-      opts.outDir = path.resolve(arg.slice(arg.indexOf('=') + 1));
+      const v = arg.slice(arg.indexOf('=') + 1);
+      if (!v.trim()) throw new Error(`Missing value for ${arg.startsWith('--out-dir') ? '--out-dir' : '--out'}`);
+      opts.outDir = path.resolve(v);
       continue;
     }
     throw new Error(`Unknown CLI argument: ${arg}`);

@@ -19,7 +19,8 @@ export function isActiveSlotName(name) {
   const text = String(name || '');
   if (!text) return false;
   const lower = text.toLowerCase();
-  if (lower.includes('released')) return false;
+  if (lower.startsWith('released')) return false;
+  if (lower.includes('.released-')) return false;
   if (lower.startsWith('readme')) return false;
   if (lower.startsWith('v5-cleanup')) return false;
   return true;
@@ -120,9 +121,37 @@ export function ratioWithin(value, min, max) {
   return typeof value === 'number' && Number.isFinite(value) && value >= min && value <= max;
 }
 
+function isPositiveFiniteNumber(value) {
+  return typeof value === 'number' && Number.isFinite(value) && value > 0;
+}
+
+export function resolveWindowPolicy(policy) {
+  const src = policy && typeof policy === 'object' ? policy : {};
+  const def = DEFAULT_WINDOW_POLICY;
+  const upper = (key) => (isPositiveFiniteNumber(src[key]) ? Math.min(def[key], src[key]) : def[key]);
+  const lower = (key) => (isPositiveFiniteNumber(src[key]) ? Math.max(def[key], src[key]) : def[key]);
+  const srcCounts = src.minSampleCounts && typeof src.minSampleCounts === 'object' ? src.minSampleCounts : {};
+  const minSampleCounts = {};
+  for (const block of Object.keys(def.minSampleCounts)) {
+    const raw = srcCounts[block];
+    minSampleCounts[block] = (typeof raw === 'number' && Number.isInteger(raw) && raw >= 0)
+      ? Math.max(def.minSampleCounts[block], raw)
+      : def.minSampleCounts[block];
+  }
+  return Object.freeze({
+    probeRatioMin: lower('probeRatioMin'),
+    probeRatioMax: upper('probeRatioMax'),
+    preLockProbeMaxDeviationPct: upper('preLockProbeMaxDeviationPct'),
+    driftRatioMin: lower('driftRatioMin'),
+    driftRatioMax: upper('driftRatioMax'),
+    maxLoadPct: upper('maxLoadPct'),
+    minSampleCounts: Object.freeze(minSampleCounts),
+  });
+}
+
 export function evaluateWindowValid(meta, policy = DEFAULT_WINDOW_POLICY) {
   const m = meta && typeof meta === 'object' ? meta : {};
-  const p = { ...DEFAULT_WINDOW_POLICY, ...(policy || {}) };
+  const p = resolveWindowPolicy(policy);
   const checks = {};
   checks.drainTimedOutFalse = m.drainTimedOut === false;
   checks.slotsBeforeLockZero = m.slotsBeforeLock === 0;
@@ -156,12 +185,15 @@ export function evaluateWindowValid(meta, policy = DEFAULT_WINDOW_POLICY) {
     && preWindowRatios.every((r) => ratioWithin(r, p.probeRatioMin, p.probeRatioMax));
   const postWindowOk = !!postWindow && postWindow.pass === true && postWindowRatios.length > 0
     && postWindowRatios.every((r) => ratioWithin(r, p.probeRatioMin, p.probeRatioMax));
+  const preLockRatios = preLockProbe && Array.isArray(preLockProbe.ratioValues) ? preLockProbe.ratioValues : [];
   const preLockOk = !preLockProbe
     ? m.preLockProbeRequired !== true
-    : preLockProbe.maxDeviationPct !== null
+    : preLockProbe.pass !== false
+      && preLockProbe.maxDeviationPct !== null
       && preLockProbe.maxDeviationPct !== undefined
       && Math.abs(Number(preLockProbe.maxDeviationPct)) < p.preLockProbeMaxDeviationPct
-      && preLockProbe.ratioValues.every((r) => ratioWithin(r, p.probeRatioMin, p.probeRatioMax));
+      && preLockRatios.length > 0
+      && preLockRatios.every((r) => ratioWithin(r, p.probeRatioMin, p.probeRatioMax));
 
   const inLockDrift = m.inLockPostDriftRatio ?? m.postDriftRatio;
   const outerDrift = m.outerPostDriftRatio ?? m.postDriftRatio;

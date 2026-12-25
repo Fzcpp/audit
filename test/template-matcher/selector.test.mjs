@@ -5,7 +5,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import { createTemplateSelector } from '../../src/template-matcher/selector.mjs';
-import { computeShapeKeys } from '../../src/template-matcher/shape-key.mjs';
+import { computeShapeKeys, shapeKeysFromSignature } from '../../src/template-matcher/shape-key.mjs';
 
 const auditRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
 
@@ -436,4 +436,141 @@ test('P2 回归：entry 仅有 tagShapeKey 时根 tagName 前置一致性检查�
   );
   assert.equal(templateOk.matched, true);
   assert.equal(templateOk.matchTier, 'exactTemplate');
+});
+test('M131 对抗回归：同分候选裁决与注册顺序无关（exact / exactTemplate / componentVariant / batch）', () => {
+  const shape = computeShapeKeys('<span class="num">1</span>');
+  const mk = (id) => ({
+    templateId: id, templateSourceId: 'src/' + id + '.ts:1:1',
+    componentShapeKey: shape.componentShapeKey, tagShapeKey: shape.tagShapeKey,
+    variantKeys: ['default'], intrinsicWidthIsolation: false, supportedSlotTypes: ['text'],
+  });
+  const el = { tagName: 'span', html: '<span class="num">1</span>' };
+  const fwd = createTemplateSelector({ registryEntries: [mk('aaa-entry'), mk('bbb-entry')] });
+  const rev = createTemplateSelector({ registryEntries: [mk('bbb-entry'), mk('aaa-entry')] });
+  const rf = fwd.matchElement(el);
+  const rr = rev.matchElement(el);
+  assert.equal(rf.matched, true);
+  assert.equal(rf.matchTier, 'exactComponent');
+  assert.equal(rr.templateId, rf.templateId, 'exact 平局胜出者不得随注册顺序变化');
+  const bf = fwd.batchMatchSnapshot([{ tagName: 'span', classes: ['num'], children: [] }]);
+  const br = rev.batchMatchSnapshot([{ tagName: 'span', classes: ['num'], children: [] }]);
+  assert.deepEqual(br.records.map((r) => r.templateId), bf.records.map((r) => r.templateId), 'batch 记录不得随注册顺序变化');
+  assert.equal(br.matchedWrites, bf.matchedWrites);
+
+  const e1 = { ...mk('t-one'), templateSourceId: 'src/same.ts:1:1', componentShapeKey: 'cs_0000000000000001' };
+  const e2 = { ...mk('t-two'), templateSourceId: 'src/same.ts:1:1', componentShapeKey: 'cs_0000000000000002' };
+  const ctx = { context: { templateSourceId: 'src/same.ts:1:1', variantKey: 'default' } };
+  const tf = createTemplateSelector({ registryEntries: [e1, e2] }).matchElement(el, ctx);
+  const tr = createTemplateSelector({ registryEntries: [e2, e1] }).matchElement(el, ctx);
+  assert.equal(tf.matchTier, 'exactTemplate');
+  assert.equal(tr.templateId, tf.templateId, 'exactTemplate 平局胜出者不得随注册顺序变化');
+
+  const stateShape = computeShapeKeys('<div class="box is-active"><b>1</b></div>');
+  const varEl = { html: '<div class="box is-active"><b>1</b></div>' };
+  const mkVarEntry = (id) => ({
+    templateId: id, templateSourceId: 'src/' + id + '.ts:1:1',
+    componentShapeKey: 'cs_00000000000000bb', tagShapeKey: stateShape.tagShapeKey,
+    variants: { only: { componentShapeKey: stateShape.componentShapeKey } },
+  });
+  const vf = createTemplateSelector({ registryEntries: [mkVarEntry('aaa-var'), mkVarEntry('bbb-var')] }).matchElement(varEl);
+  const vr = createTemplateSelector({ registryEntries: [mkVarEntry('bbb-var'), mkVarEntry('aaa-var')] }).matchElement(varEl);
+  assert.equal(vf.matchTier, 'componentVariant');
+  assert.equal(vr.templateId, vf.templateId, 'componentVariant 平局胜出者不得随注册顺序变化');
+
+  const isoShape = computeShapeKeys('<span class="num"></span>');
+  const isoBase = {
+    componentShapeKey: isoShape.componentShapeKey, tagShapeKey: isoShape.tagShapeKey,
+    variantKeys: ['default'], supportedSlotTypes: ['text'], textSlotCount: 2,
+  };
+  const iso = { ...isoBase, templateId: 'hud-text', templateSourceId: 'src/hud.ts:10:5', intrinsicWidthIsolation: true };
+  const notIso = { ...isoBase, templateId: 'hud-text-not-iso', templateSourceId: 'src/hud-not-iso.ts:10:5', intrinsicWidthIsolation: false };
+  const isoEl = { tagName: 'span', html: '<span class="num">1</span>', textSlots: ['a', 'b'] };
+  const lf = createTemplateSelector({ registryEntries: [iso, notIso] }).matchElement(isoEl, { context: { target: 'text' } });
+  const lr = createTemplateSelector({ registryEntries: [notIso, iso] }).matchElement(isoEl, { context: { target: 'text' } });
+  assert.equal(lr.templateId, lf.templateId, 'L1 隔离候选胜出者不得随注册顺序变化');
+  assert.equal(lr.tier, lf.tier);
+});
+
+test('M131 对抗回归：variants 对象键序不得改变返回 variantKey（同分取排序首项）', () => {
+  const stateShape = computeShapeKeys('<div class="box is-active"><b>1</b></div>');
+  const mkEntry = (firstKey) => {
+    const variants = firstKey === 'zKey'
+      ? { zKey: { componentShapeKey: stateShape.componentShapeKey }, aKey: { componentShapeKey: stateShape.componentShapeKey } }
+      : { aKey: { componentShapeKey: stateShape.componentShapeKey }, zKey: { componentShapeKey: stateShape.componentShapeKey } };
+    return {
+      templateId: 'var-tie', templateSourceId: 'src/v.ts:1:1',
+      componentShapeKey: 'cs_00000000000000bb', tagShapeKey: stateShape.tagShapeKey, variants,
+    };
+  };
+  const el = { html: '<div class="box is-active"><b>1</b></div>' };
+  const r1 = createTemplateSelector({ registryEntries: [mkEntry('zKey')] }).matchElement(el);
+  const r2 = createTemplateSelector({ registryEntries: [mkEntry('aKey')] }).matchElement(el);
+  assert.equal(r1.matched, true);
+  assert.equal(r1.matchTier, 'componentVariant');
+  assert.equal(r2.variantKey, r1.variantKey, '对象键序变化不得改变胜出 variantKey');
+  assert.equal(r1.variantKey, 'aKey', '同分变体按 variantKey 码元序确定性裁决');
+});
+
+test('M131 对抗回归：数值 templateSourceId 与字符串请求同值（exact 来源偏好）', () => {
+  const shape = computeShapeKeys('<span class="num">1</span>');
+  const numeric = {
+    templateId: 'num-source', templateSourceId: 44119,
+    componentShapeKey: shape.componentShapeKey, tagShapeKey: shape.tagShapeKey, variantKeys: ['default'],
+  };
+  const textual = {
+    templateId: 'str-source', templateSourceId: 'src/other.ts:1:1',
+    componentShapeKey: shape.componentShapeKey, tagShapeKey: shape.tagShapeKey, variantKeys: ['default'],
+  };
+  const sel = createTemplateSelector({ registryEntries: [textual, numeric] });
+  const res = sel.matchElement(
+    { tagName: 'span', html: '<span class="num">1</span>' },
+    { context: { templateSourceId: '44119' } },
+  );
+  assert.equal(res.matched, true);
+  assert.equal(res.templateId, 'num-source', '数值来源 ID 应与等值字符串请求同值偏好');
+});
+
+test('M131 对抗回归：注册后外部突变与暴露 entries 推送不得改变裁决', () => {
+  const shape = computeShapeKeys('<span class="num">1</span>');
+  const entry = {
+    templateId: 'before-mutation', templateSourceId: 'src/m.ts:1:1',
+    componentShapeKey: shape.componentShapeKey, tagShapeKey: shape.tagShapeKey, variantKeys: ['default'],
+  };
+  const sel = createTemplateSelector({ registryEntries: [entry] });
+  const el = { tagName: 'span', html: '<span class="num">1</span>' };
+  const before = sel.matchElement(el);
+  assert.equal(before.templateId, 'before-mutation');
+  entry.templateId = 'after-mutation';
+  entry.componentShapeKey = 'cs_ffffffffffffffff';
+  entry.variantKeys = ['changed'];
+  const after = sel.matchElement(el);
+  assert.equal(after.matched, true);
+  assert.equal(after.templateId, 'before-mutation', '注册后突变原 entry 不得改变已建索引裁决');
+  assert.equal(after.componentShapeKey, shape.componentShapeKey);
+  assert.equal(Object.isFrozen(sel.entries), true, '暴露的 entries 应为冻结副本');
+  assert.throws(() => { sel.entries.push({ templateId: 'sneaked' }); }, TypeError);
+  assert.equal(sel.matchElement(el).templateId, 'before-mutation');
+  assert.equal(sel.size, 1);
+});
+
+test('M131 对抗回归：空/非法输入统一未命中且不抛错', () => {
+  const shape = computeShapeKeys('<span class="num">1</span>');
+  const sel = createTemplateSelector({ registryEntries: [{
+    templateId: 'only', templateSourceId: 'src/o.ts:1:1',
+    componentShapeKey: shape.componentShapeKey, tagShapeKey: shape.tagShapeKey, variantKeys: ['default'],
+  }] });
+  for (const input of [null, undefined, {}, { html: '' }, { html: '   ' }, { html: '<!--x-->' }, 'str', 42, []]) {
+    const res = sel.matchElement(input);
+    assert.equal(res.matched, false, '空/非法输入应统一未命中: ' + JSON.stringify(input));
+    assert.equal(res.tier, 3);
+  }
+  const emptySel = createTemplateSelector();
+  assert.equal(emptySel.matchElement({ tagName: 'span', html: '<span class="num">1</span>' }).matched, false);
+  assert.equal(emptySel.size, 0);
+});
+
+test('M131 对抗回归：签名派生 base key 对类序不敏感且与 HTML 直算一致', () => {
+  const sigA = shapeKeysFromSignature('root(div.box.is-active())', { normalized: true }).componentShapeKey;
+  const sigB = shapeKeysFromSignature('root(div.is-active.box())', { normalized: true }).componentShapeKey;
+  assert.equal(sigA, sigB, '签名类序变化不得改变 normalized base key');
 });

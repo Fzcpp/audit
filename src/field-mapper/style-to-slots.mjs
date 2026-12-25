@@ -450,7 +450,8 @@ function compileInternal(inputEntries, options, mode) {
     }
 
     const overrideMap = opts.fieldOverrides || ctx.fieldOverrides;
-    const override = overrideMap && (overrideMap[trimmedProp] || overrideMap[canonical] || overrideMap[canonical.replace(/-([a-z])/g, (_, c) => c.toUpperCase())]);
+    const ownOverride = (key) => (overrideMap && Object.prototype.hasOwnProperty.call(overrideMap, key) ? overrideMap[key] : undefined);
+    const override = ownOverride(trimmedProp) || ownOverride(canonical) || ownOverride(canonical.replace(/-([a-z])/g, (_, c) => c.toUpperCase()));
     const baseDesc = getCssFieldDescriptor(canonical);
     let desc = baseDesc;
     if (override) {

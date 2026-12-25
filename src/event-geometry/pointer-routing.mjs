@@ -99,7 +99,10 @@ function effectivePointerEvents(node, deps) {
     const value = getStyleProp(current, 'pointer-events', deps) ?? current.pointerEvents;
     if (value !== undefined && value !== null) {
       const normalized = String(value).trim().toLowerCase();
-      if (normalized && normalized !== 'inherit' && normalized !== 'unset' && normalized !== 'initial') {
+      if (normalized && normalized !== 'inherit' && normalized !== 'unset') {
+        // `initial` resolves to the property's initial value (auto for
+        // pointer-events), so it stops the ancestor walk instead of
+        // inheriting through to a `none` ancestor.
         return normalized === 'none' ? 'none' : 'auto';
       }
     }
@@ -112,12 +115,21 @@ function isPointerEventsNone(node, deps) {
   return effectivePointerEvents(node, deps) === 'none';
 }
 
+function isDisplayNoneValue(value) {
+  return typeof value === 'string' && value.trim().toLowerCase() === 'none';
+}
+
+function hasDisplayNone(node, deps) {
+  if (!isObject(node)) return false;
+  if (isDisplayNoneValue(node.display)) return true;
+  return isDisplayNoneValue(getStyleProp(node, 'display', deps));
+}
+
 function isSingleNodeHidden(node, deps) {
   if (!isObject(node)) return true;
   if (node.visible === false || node.isVisible === false) return true;
   if (node.hidden === true || hasAttr(node, 'hidden')) return true;
-  if (node.display === 'none') return true;
-  if (getStyleProp(node, 'display', deps) === 'none') return true;
+  if (hasDisplayNone(node, deps)) return true;
   const vis = getStyleProp(node, 'visibility', deps) ?? node.visibility;
   if (typeof vis === 'string'
     && (vis.trim().toLowerCase() === 'hidden' || vis.trim().toLowerCase() === 'collapse')) return true;
@@ -144,7 +156,7 @@ function isNodeVisible(node, deps) {
   let current = node.parentElement || node.parentNode || node.logicalParent || node.parent || node.hostParent || null;
   for (let i = 0; current && i < MAX_WALK && !seen.has(current); i += 1) {
     seen.add(current);
-    if (current.display === 'none' || getStyleProp(current, 'display', deps) === 'none'
+    if (hasDisplayNone(current, deps)
       || current.hidden === true || hasAttr(current, 'hidden')) return false;
     if (!visibilityResolved) {
       const ancestorVis = normalizedVisibilityValue(current, deps);
@@ -366,8 +378,7 @@ export function createPointerRouter(deps = {}) {
     if (!isObject(node)) return true;
     if (node.isConnected === false) return true;
     if (node.hidden === true || hasAttr(node, 'hidden')) return true;
-    if (node.display === 'none') return true;
-    if (getStyleProp(node, 'display', deps) === 'none') return true;
+    if (hasDisplayNone(node, deps)) return true;
     return false;
   }
 

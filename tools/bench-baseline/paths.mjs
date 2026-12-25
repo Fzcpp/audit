@@ -70,12 +70,14 @@ export function resolveTyporaRoot({ cliArg = '', auditDir = AUDIT_DIR, env = pro
 
 export function resolveGamesRoot({ cliArg = '', auditDir = AUDIT_DIR, env = process.env, manifest = loadBaselineManifest(auditDir) } = {}) {
   const relMarkers = manifest.games.markerFiles;
-  const tryCandidate = (candidate) => {
+  const tryCandidate = (candidate, explicit = false) => {
     if (!candidate) return null;
     const abs = path.resolve(candidate);
-    return hasAllFiles(abs, relMarkers) ? abs : null;
+    if (hasAllFiles(abs, relMarkers)) return abs;
+    if (explicit) throw new Error(`显式 games root 无效 (cli): ${abs}`);
+    return null;
   };
-  return tryCandidate(cliArg)
+  return tryCandidate(cliArg, true)
     || tryCandidate(env.AUDIT_GAMES_ROOT)
     || tryCandidate(path.resolve(auditDir, manifest.games.defaultLocalPath))
     || tryCandidate(path.join(getMainCheckoutRoot(auditDir), 'games'))

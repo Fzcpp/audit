@@ -4,8 +4,13 @@ import { TransitionController, TransitionTrack } from '../../src/transition/time
 import {
   ColorTransitionTrack,
   TransitionManager,
+  interpolateByKind,
   linearLightToSrgb,
+  mixCssInteger,
+  mixDiscrete,
+  mixDisplay,
   mixRgba,
+  mixVisibility,
   parseTimeMs,
   srgbToLinearLight,
 } from '../../src/transition/color-tween.mjs';
@@ -169,4 +174,230 @@ test('M123 [extra] easing: every non-bezier exported shape rejects NaN/non-numer
   assert.equal(steps(4, 'jump-end')(-Infinity), 0);
   assert.equal(parseEasing('linear')(Infinity), Infinity);
   void cubicBezier;
+});
+
+test('M182 timeline boundaries: jump-start/both easings take their jumped value at local==0 (active-phase start), held fromVal only strictly before', () => {
+  // CSS Easing 1: steps(n, jump-start)(0) === 1/n and step-start(0) === 1, i.e. the
+  // active phase already begins on the first jumped step at exactly local==0. The
+  // track-level `local <= 0` shortcut returned fromVal for one extra instant frame,
+  // delaying every jump-start/jump-both first step by a frame (and the whole
+  // transition for step-start, which should read as the end value from the start).
+  const defs = [
+    ['steps(4, jump-start)', 0, 40, 10],
+    ['steps(4, jump-both)', 0, 50, 10],
+    ['step-start', 10, 20, 20],
+  ];
+  for (const [easing, fromVal, toVal, atStart] of defs) {
+    const tr = new TransitionTrack();
+    const tv = new Float32Array(1);
+    tr.configure(tv, 0, fromVal, toVal, { duration: 100, delay: 0, easingFn: parseEasing(easing), kind: 'linear' }, 0);
+    assert.equal(tr.valueAt(-0.001), fromVal, `${easing}: strictly before start holds fromVal`);
+    assert.equal(tr.valueAt(0), atStart, `${easing}: exactly at active-phase start takes easing(0)`);
+    assert.equal(tr.valueAt(0.001), atStart, `${easing}: immediately after start matches t=0 value`);
+    assert.equal(tv[0], atStart, `${easing}: configure writes the t=0 value into the view`);
+  }
+  // Same boundary through a positive delay: value jumps exactly at startTime+delay.
+  {
+    const tr = new TransitionTrack();
+    const tv = new Float32Array(1);
+    tr.configure(tv, 0, 0, 40, { duration: 100, delay: 50, easingFn: parseEasing('steps(4, jump-start)'), kind: 'linear' }, 0);
+    assert.equal(tr.valueAt(49.999), 0, 'still in delay -> fromVal');
+    assert.equal(tr.valueAt(50), 10, 'delay elapsed -> first jumped step');
+  }
+  // Discrete tracks and color tracks share the same boundary rule.
+  {
+    const tr = new TransitionTrack();
+    const tv = new Float32Array(1);
+    tr.configure(tv, 0, 3, 7, { duration: 100, delay: 0, easingFn: parseEasing('steps(2, jump-start)'), kind: 'discrete' }, 0);
+    assert.equal(tr.valueAt(0), 7, 'discrete jump-start(n=2) flips at local==0 (eased p=0.5)');
+
+    const ctr = new ColorTransitionTrack();
+    const cv = new Float32Array(4);
+    ctr.configure(cv, 0, [1, 0, 0, 1], [0, 0, 1, 1], { duration: 100, delay: 0, easingFn: parseEasing('step-start') }, 0);
+    const out = [0, 0, 0, 0];
+    ctr.sampleAt(0, out);
+    assert.deepEqual(out, [0, 0, 1, 1], 'color step-start reads the end color at local==0');
+    assert.deepEqual([...cv], [0, 0, 1, 1], 'color configure writes the t=0 color into the view');
+  }
+  // End-to-end through the manager: the very first tick at the start instant is already jumped.
+  {
+    const v = new Float32Array(1);
+    const mgr = new TransitionManager();
+    mgr.startProperty(v, 0, 0, 40, { duration: 100, easing: 'steps(4, jump-start)' }, 0);
+    mgr.tick(0);
+    assert.equal(v[0], 10, 'tick(0) shows the first jumped step');
+    mgr.tick(-50);
+    assert.equal(v[0], 0, 'tick before start still holds fromVal (time travel never jumps)');
+  }
+});
+
+test('M182 timeline boundaries: cubic-bezier with extreme finite y stays finite on (0,1) (no Infinity coefficient poisoning)', () => {
+  // y1 === y2 === 1e308: the polynomial coefficient 3*y overflowed to Infinity and
+  // every interior evaluation degenerated to NaN even though inputs and the true
+  // curve values are finite.
+  for (const mag of [1e6, 1e15, 1e100, 1e300, 1e307, 1e308]) {
+    const fn = cubicBezier(0.5, mag, 0.5, mag);
+    for (const x of [0.25, 0.5, 0.75]) {
+      const y = fn(x);
+      assert.ok(Number.isFinite(y), `cubic-bezier(0.5,${mag},0.5,${mag})(${x}) must be finite, got ${y}`);
+    }
+    assert.equal(fn(0), 0);
+    assert.equal(fn(1), 1);
+  }
+  // First-step value of the symmetric extremum curve is still the 3/4-weighted blend at x=0.5.
+  assert.ok(Math.abs(cubicBezier(0.5, 1e308, 0.5, 1e308)(0.5) - 0.75e308) <= 1e293);
+  // Mixed-sign extremes must not cancel through Infinity the same way.
+  const mixed = cubicBezier(0.42, 1e308, 0.58, -1e308);
+  for (const x of [0.25, 0.5, 0.75]) {
+    assert.ok(Number.isFinite(mixed(x)), `mixed-extreme bezier(${x}) finite`);
+  }
+  // Endpoint tangents stay finite whenever the true extension fits in a double.
+  // Neg slope = y1/x1 = 2e307; pos slope = (1-y2)/(1-x2) = -2e307 (the curve peaks
+  // then falls back to 1), so (-1) -> -2e307 and (2) -> 1 - 2e307.
+  const steep = cubicBezier(0.5, 1e307, 0.5, 1e307);
+  assert.ok(Number.isFinite(steep(-1)), 'negative extension stays finite');
+  assert.ok(Math.abs(steep(-1) + 2e307) <= 1e292, 'negative extension follows the endpoint tangent');
+  assert.ok(Number.isFinite(steep(2)), 'positive extension stays finite');
+  assert.ok(Math.abs(steep(2) - (1 - 2e307)) <= 1e292, 'positive extension follows the endpoint tangent');
+  // At |y| = 1e308 the true extensions (+/-2e308) exceed Number.MAX_VALUE, so the
+  // honest double result is +/-Infinity by IEEE overflow of the tangent product —
+  // never NaN from Infinity coefficient poisoning.
+  assert.equal(cubicBezier(0.5, 1e308, 0.5, 1e308)(-1), -Infinity);
+  assert.equal(cubicBezier(0.5, 1e308, 0.5, 1e308)(2), -Infinity);
+});
+
+test('M182 honest rejection: NaN eased progress is a TypeError from the mixers (never a silent endpoint pick)', () => {
+  // NaN comparisons are all false, so the discrete family quietly returned the
+  // `to` endpoint — a plausible-looking value that masks an upstream non-finite
+  // easing result. The module contract is to reject non-finite progress loudly;
+  // the linear/color paths reject it too (M182 r1, reviewer P2-1, next test).
+  assert.throws(() => mixDiscrete(10, 20, NaN), TypeError);
+  assert.throws(() => mixVisibility(1, 0, NaN), TypeError);
+  assert.throws(() => mixVisibility(0, 2, NaN), TypeError);
+  assert.throws(() => mixDisplay(0, 3, NaN), TypeError);
+  assert.throws(() => mixDisplay(3, 0, NaN), TypeError);
+  assert.throws(() => mixDisplay(1, 2, NaN), TypeError);
+  assert.throws(() => mixCssInteger(0, 10, NaN), TypeError);
+  // Finite progress (incl. overshoot/undershoot) keeps the documented rules.
+  assert.equal(mixDiscrete(10, 20, 0.5), 20);
+  assert.equal(mixVisibility(1, 0, 1.5), 0);
+  assert.equal(mixDisplay(1, 2, -0.5), 1);
+  assert.equal(mixCssInteger(0, 10, 0.5), 5);
+});
+
+test('M182 r1 honest rejection: NaN eased progress throws in mixRgba / linear paths and never writes NaN into a track view', () => {
+  // mixRgba: NaN t previously fell through (premul -> [0,0,0,NaN], straight ->
+  // [NaN x4]) writing NaN into the caller's out4; now a loud TypeError and
+  // out4 left untouched. Finite overshoot (bezier overshoot t>1 / t<0) and
+  // endpoint exactness are unchanged.
+  for (const premul of [false, true]) {
+    const out = [9, 9, 9, 9];
+    assert.throws(() => mixRgba([0, 0, 0, 1], [1, 1, 1, 1], NaN, out, premul), TypeError);
+    assert.deepEqual(out, [9, 9, 9, 9], 'rejected mixRgba leaves out4 untouched');
+  }
+  const over = [0, 0, 0, 0];
+  mixRgba([0, 0, 0, 1], [1, 1, 1, 1], 1.5, over, false);
+  assert.equal(over[0], 1.5, 'finite overshoot still extrapolates (t>1 bezier overshoot)');
+  mixRgba([0, 0, 0, 1], [1, 1, 1, 1], 0, over, true);
+  assert.deepEqual(over, [0, 0, 0, 1], 'endpoint exactness unchanged');
+
+  // interpolateByKind linear: NaN p previously returned NaN silently.
+  assert.throws(() => interpolateByKind(0, 10, NaN, 'linear'), TypeError);
+  assert.equal(interpolateByKind(0, 10, 0.25, 'linear'), 2.5);
+  assert.equal(interpolateByKind(0, 10, 1.5, 'linear'), 15, 'finite overshoot unchanged');
+
+  // Custom easingFn returning NaN (parseEasing easings reject NaN input, but a
+  // user-supplied easingFn is accepted verbatim) must not silently corrupt the
+  // caller's Float32Array view: configure() throws TypeError before writing.
+  const sv = new Float32Array([7]);
+  assert.throws(
+    () => new TransitionTrack().configure(sv, 0, 0, 10, { duration: 100, delay: 0, easingFn: () => NaN, kind: 'linear' }, 0),
+    TypeError,
+  );
+  assert.equal(sv[0], 7, 'scalar view untouched by NaN easing');
+
+  const cv = new Float32Array([7, 7, 7, 7]);
+  assert.throws(
+    () => new ColorTransitionTrack().configure(cv, 0, [0, 0, 0, 1], [1, 1, 1, 1], { duration: 100, delay: 0, easingFn: () => NaN, premul: true }, 0),
+    TypeError,
+  );
+  assert.deepEqual([...cv], [7, 7, 7, 7], 'color view untouched by NaN easing');
+
+  // A track that later degrades to NaN easing: valueAt throws instead of
+  // returning NaN, so advance() never writes NaN into the view either.
+  let bad = false;
+  const tr = new TransitionTrack();
+  const tv = new Float32Array([3]);
+  tr.configure(tv, 0, 0, 10, { duration: 100, delay: 0, easingFn: () => (bad ? NaN : 0.5), kind: 'linear' }, 0);
+  assert.equal(tv[0], 5);
+  bad = true;
+  assert.throws(() => tr.valueAt(50), TypeError);
+  assert.throws(() => tr.advance(50), TypeError);
+  assert.equal(tv[0], 5, 'advance with NaN easing writes nothing');
+  const ctr = new ColorTransitionTrack();
+  const cv2 = new Float32Array(4);
+  ctr.configure(cv2, 0, [0, 0, 0, 1], [1, 1, 1, 1], { duration: 100, delay: 0, easingFn: (x) => x, premul: false }, 0);
+  ctr.easingFn = () => NaN;
+  assert.throws(() => ctr.sampleAt(50, [0, 0, 0, 0]), TypeError);
+});
+
+test('M182 timeline boundaries: negative-combined-duration retarget lands on the target immediately in both controllers (CSS Transitions 1 §3)', () => {
+  // Manager path
+  {
+    const v = new Float32Array(1);
+    const mgr = new TransitionManager();
+    mgr.startProperty(v, 0, 0, 10, { duration: 200, easing: 'linear' }, 1000000);
+    mgr.tick(1000100);
+    assert.ok(Math.abs(v[0] - 5) < 1e-6, 'mid-flight halfway');
+    mgr.startProperty(v, 0, undefined, 20, { duration: 100, delay: -300, easing: 'linear' }, 1000100);
+    assert.equal(v[0], 20, 'combined duration <= 0 -> immediate exact target (never frozen/thrown)');
+    assert.equal(mgr.activeCount, 0);
+    mgr.tick(1000200);
+    assert.equal(v[0], 20, 'settled');
+  }
+  // Controller path must agree with the manager.
+  {
+    const v = new Float32Array(1);
+    const ctrl = new TransitionController({ target: v });
+    ctrl.start(0, 0, 10, { duration: 200, easing: 'linear' }, 0);
+    ctrl.step(100);
+    ctrl.start(0, 20, { duration: 100, delay: -300, easing: 'linear' }, 100);
+    assert.equal(v[0], 20);
+    assert.equal(ctrl.activeCount, 0);
+  }
+});
+
+test('M182 honest rejection: same-target writes validate the new spec on every path (bogus easing / negative duration throw, running track untouched)', () => {
+  // Manager scalar: timing spec is normalized before the same-target early return,
+  // so a bogus spec is rejected even though the write would be a no-op.
+  {
+    const v = new Float32Array(1);
+    const mgr = new TransitionManager();
+    const t1 = mgr.startProperty(v, 0, 0, 10, { duration: 200, easing: 'linear' }, 0);
+    assert.throws(() => mgr.startProperty(v, 0, undefined, 10, { duration: 100, easing: 'bogus-ease' }, 50), SyntaxError);
+    assert.throws(() => mgr.startProperty(v, 0, undefined, 10, { duration: -50, easing: 'linear' }, 50), RangeError);
+    assert.equal(mgr.getTrack(v, 0), t1, 'running scalar track survives rejected same-target writes');
+    mgr.tick(300);
+    assert.equal(v[0], 10);
+  }
+  // Manager color: same.
+  {
+    const v = new Float32Array(4);
+    const mgr = new TransitionManager();
+    const t1 = mgr.startProperty(v, 0, [1, 0, 0, 1], [0, 0, 1, 1], { duration: 200, easing: 'linear' }, 0);
+    assert.throws(() => mgr.startProperty(v, 0, undefined, [0, 0, 1, 1], { duration: 100, easing: 'bogus-ease' }, 50), SyntaxError);
+    assert.equal(mgr.getTrack(v, 0), t1, 'running color track survives rejected same-target write');
+    mgr.tick(300);
+    assert.deepEqual([...v], [0, 0, 1, 1]);
+  }
+  // Controller scalar: same.
+  {
+    const v = new Float32Array(1);
+    const ctrl = new TransitionController({ target: v });
+    const t1 = ctrl.start(0, 0, 10, { duration: 200, easing: 'linear' }, 0);
+    assert.throws(() => ctrl.start(0, 10, { duration: 100, easing: 'bogus-ease' }, 50), SyntaxError);
+    assert.equal(ctrl.getTrack(0), t1, 'running controller track survives rejected same-target write');
+    ctrl.step(300);
+    assert.equal(v[0], 10);
+  }
 });

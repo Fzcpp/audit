@@ -456,6 +456,9 @@ export function buildGeometryStore(options = {}) {
     getRelativeRect(key, localIndex = 0) {
       if (isRuntimeHandle(key)) return runtimeRelativeRect(key);
       if (isObject(key) && key.store) return runtimeRelativeRect(key);
+      if (!Number.isInteger(localIndex) || localIndex < 0) {
+        throw new RangeError(`getRelativeRect: localIndex must be a non-negative integer, got ${String(localIndex)}`);
+      }
       const bound = bindings.get(key);
       const rel = bound ? bound.table.relativeRects : records.get(key)?.relativeRects;
       if (!rel) return null;
@@ -471,6 +474,9 @@ export function buildGeometryStore(options = {}) {
     getAbsoluteRect(key, localIndex = 0) {
       if (isRuntimeHandle(key) || (isObject(key) && key.store && key.slotIndex !== undefined)) {
         return runtimeAbsoluteRect(key);
+      }
+      if (!Number.isInteger(localIndex) || localIndex < 0) {
+        throw new RangeError(`getAbsoluteRect: localIndex must be a non-negative integer, got ${String(localIndex)}`);
       }
       const rec = records.get(key);
       const bound = bindings.get(key);

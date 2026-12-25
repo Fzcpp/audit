@@ -239,9 +239,12 @@ function scanSections(scanner, header, limits, options) {
     if (boxCount > capacity) {
       scanner.error('SOA_CAPACITY', `box count ${boxCount} exceeds SoA capacity ${capacity}`);
     }
+    const seenBoxIds = new Set();
     for (let i = 0; i < boxCount; i += 1) {
       const id = scanner.varint(`box[${i}].node_id`);
       checkId(id, `box[${i}]`);
+      if (seenBoxIds.has(id)) scanner.error('DUPLICATE_ID', `box[${i}]: duplicate node id ${id}`);
+      seenBoxIds.add(id);
       const flags = scanner.u8(`box[${i}].flags`);
       if ((flags & ~0x03) !== 0) scanner.error('BAD_BOX_FLAGS', `box[${i}]: reserved flags bits set in 0x${flags.toString(16)}`);
       if (header.fullSnapshot ? flags !== 0x03 : flags === 0) {
@@ -258,9 +261,12 @@ function scanSections(scanner, header, limits, options) {
     if (lineGroupCount > capacity) {
       scanner.error('SOA_CAPACITY', `line group count ${lineGroupCount} exceeds SoA capacity ${capacity}`);
     }
+    const seenLineIds = new Set();
     for (let i = 0; i < lineGroupCount; i += 1) {
       const id = scanner.varint(`line[${i}].node_id`);
       checkId(id, `line[${i}]`);
+      if (seenLineIds.has(id)) scanner.error('DUPLICATE_ID', `line[${i}]: duplicate node id ${id}`);
+      seenLineIds.add(id);
       scanner.u32(`line[${i}].lines_rev`);
       const count = scanner.count(`line[${i}].lines`, maxCount);
       lineCount += count;
@@ -285,9 +291,12 @@ function scanSections(scanner, header, limits, options) {
     if (removedCount > capacity) {
       scanner.error('SOA_CAPACITY', `removed count ${removedCount} exceeds SoA capacity ${capacity}`);
     }
+    const seenRemovedIds = new Set();
     for (let i = 0; i < removedCount; i += 1) {
       const id = scanner.varint(`removed[${i}]`);
       checkId(id, `removed[${i}]`);
+      if (seenRemovedIds.has(id)) scanner.error('DUPLICATE_ID', `removed[${i}]: duplicate node id ${id}`);
+      seenRemovedIds.add(id);
     }
     scanBoxes();
     scanLines();

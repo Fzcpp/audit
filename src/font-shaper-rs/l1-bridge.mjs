@@ -1,4 +1,14 @@
-import { FontShaper, FontShaperError, loadFontShaper } from './index.mjs';
+import {
+  FontShaper,
+  FontShaperError,
+  isUnsupportedShapingCode,
+  loadFontShaper,
+  SHAPING_OK,
+  SHAPING_UNSUPPORTED_CONTEXTUAL,
+  SHAPING_UNSUPPORTED_LIGATURE,
+  shapingReasonForCode,
+  UnsupportedShapingError,
+} from './index.mjs';
 import { createSfntGlyphLookup, readSfntFaceInfo, resolveSfntOffset } from './sfnt-info.mjs';
 import { createAdvanceCache, normalizeCodePoint } from '../text-l1/advance-cache.mjs';
 import { encodeTextBundle, normalizeTextBundle } from '../lk2/frame.mjs';
@@ -6,6 +16,21 @@ import { encodeTextBundle, normalizeTextBundle } from '../lk2/frame.mjs';
 const DEFAULT_FONT_SIZE_PX = 16;
 const MAX_KERN_CACHE_PER_FACE = 65536;
 const MAX_UNIT_CACHE_ENTRIES = 32768;
+
+function isCombiningMarkOrVariationSelector(cp) {
+  return (cp >= 0x0300 && cp <= 0x036f)
+    || (cp >= 0x0483 && cp <= 0x0489)
+    || (cp >= 0x0591 && cp <= 0x05bd)
+    || (cp >= 0x0610 && cp <= 0x061a)
+    || (cp >= 0x064b && cp <= 0x065f)
+    || (cp >= 0x1ab0 && cp <= 0x1aff)
+    || (cp >= 0x1dc0 && cp <= 0x1dff)
+    || (cp >= 0x20d0 && cp <= 0x20ff)
+    || (cp >= 0xfe20 && cp <= 0xfe2f)
+    || (cp >= 0x3099 && cp <= 0x309a)
+    || (cp >= 0xfe00 && cp <= 0xfe0f)
+    || (cp >= 0xe0100 && cp <= 0xe01ef);
+}
 
 export class FontShaperBridgeError extends Error {
   constructor(message, code = 'FONT_SHAPER_BRIDGE_ERROR', details = undefined) {
@@ -294,6 +319,7 @@ function createBridgeCore(initialArg, maybeOptions) {
       findEntriesForSpec: (s) => baseCore.findEntriesForSpec(s),
       lookupByFontKeyId: (fk) => baseCore.lookupByFontKeyId(fk),
       resolveBaseAdvanceFor: (fk, cp, boundSize, policy) => baseCore.resolveBaseAdvanceFor(fk, cp, boundSize, policy),
+      checkShapingForFontKeyId: (fk, cps, boundSize) => baseCore.checkShapingForFontKeyId(fk, cps, boundSize),
       kernPxForFontKeyId: (fk, left, right, boundSize, respect) => baseCore.kernPxForFontKeyId(fk, left, right, boundSize, respect),
       getFaceMeta: (entry, fi) => baseCore.getFaceMeta(entry, fi),
       hasGlyphInEntry: (entry, cp, fi) => baseCore.hasGlyphInEntry(entry, cp, fi),
@@ -802,6 +828,7 @@ function createStandaloneCore(options, primaryShaper) {
   }
 
   function kernPxForPair(entry, faceIndex, fontSizePx, left, right) {
+    if (isCombiningMarkOrVariationSelector(left) || isCombiningMarkOrVariationSelector(right)) return 0;
     const faceMeta = getFaceMeta(entry, faceIndex);
     if (!faceMeta) return 0;
     const upem = faceMeta.unitsPerEm || entry.unitsPerEm;
@@ -902,6 +929,29 @@ function createStandaloneCore(options, primaryShaper) {
     return null;
   }
 
+  function checkShapingForEntry(entry, faceIndex, fontSizePx, cps) {
+    try {
+      const shaper = openShaperAt(entry, faceIndex, fontSizePx);
+      if (typeof shaper.checkShaping !== 'function') return { code: 0, ok: true, reason: 'ok' };
+      const result = shaper.checkShaping(cps);
+      if (typeof result === 'number') {
+        return { code: result, ok: result === 0, reason: shapingReasonForCode(result) };
+      }
+      if (result && typeof result === 'object') {
+        const code = result.code !== undefined ? result.code : (result.ok ? 0 : 41);
+        return { code, ok: code === 0, reason: result.reason || shapingReasonForCode(code) };
+      }
+      return { code: 0, ok: true, reason: 'ok' };
+    } catch (err) {
+      // Fail closed: a font that cannot be checked must never be treated as
+      // shapeable. report the exception in the result instead of silently
+      // returning ok; callers that probe sequence support (penRun gating)
+      // must refuse unsupported sequences rather than meter them as plain
+      // dual-glyph advances.
+      return { code: 41, ok: false, reason: 'unsupported-ligature', error: err && err.message ? err.message : String(err) };
+    }
+  }
+
   function missingRunResult(text, reason, spec, entry, cause) {
     return {
       ok: false,
@@ -959,6 +1009,16 @@ function createStandaloneCore(options, primaryShaper) {
       codeUnitOffsets.push(i);
     }
 
+    if (cps.length >= 2) {
+      const shaping = checkShapingForEntry(entry, faceIndex, fontSizePx, cps);
+      if (!shaping.ok && isUnsupportedShapingCode(shaping.code)) {
+        const rejected = missingRunResult(value, 'unsupported-shaping', { ...spec, fontSizePx }, entry);
+        rejected.shapingCode = shaping.code;
+        rejected.shapingReason = shaping.reason;
+        return rejected;
+      }
+    }
+
     const includeKerning = spec.includeKerningExplicit
       ? spec.includeKerning
       : (entry.defaultIncludeKerning !== undefined ? entry.defaultIncludeKerning : defaultIncludeKerning);
@@ -981,6 +1041,12 @@ function createStandaloneCore(options, primaryShaper) {
       }
       let srcEntry = entry;
       let srcFace = faceIndex;
+      if (isCombiningMarkOrVariationSelector(cp)) {
+        baseAdvances[i] = 0;
+        advances[i] = 0;
+        glyphSources[i] = { entry, faceIndex };
+        continue;
+      }
       if (!hasGlyphInEntry(entry, cp, faceIndex)) {
         if (policy === 'missing' || policy === 'fail' || policy === 'nan') {
           anyMissing = true;
@@ -1008,6 +1074,7 @@ function createStandaloneCore(options, primaryShaper) {
     if (includeKerning) {
       for (let i = 0; i + 1 < n; i += 1) {
         if (cps[i] === 0x0a || cps[i] === 0x0d || cps[i + 1] === 0x0a || cps[i + 1] === 0x0d) continue;
+        if (isCombiningMarkOrVariationSelector(cps[i]) || isCombiningMarkOrVariationSelector(cps[i + 1])) continue;
         const a = glyphSources[i];
         const b = glyphSources[i + 1];
         if (a.entry !== b.entry || a.faceIndex !== b.faceIndex) continue;
@@ -1173,6 +1240,7 @@ function createStandaloneCore(options, primaryShaper) {
     const policy = policyOverride || entry.defaultMissingGlyphPolicy || defaultMissingGlyphPolicy;
 
     try {
+      if (isCombiningMarkOrVariationSelector(cp)) return 0;
       if (!hasGlyphInEntry(entry, cp, faceIndex)) {
         if (policy === 'missing' || policy === 'fail' || policy === 'nan') {
           return undefined;
@@ -1190,6 +1258,13 @@ function createStandaloneCore(options, primaryShaper) {
     } catch {
       return undefined;
     }
+  }
+
+  function checkShapingForFontKeyId(fontKeyId, codePoints, boundSizePx) {
+    const entry = lookupByFontKeyId(fontKeyId);
+    if (!entry) return { code: 0, ok: true, reason: 'ok' };
+    const sizePx = Number.isFinite(boundSizePx) && boundSizePx >= 0 ? boundSizePx : entry.registeredFontSizePx;
+    return checkShapingForEntry(entry, entry.faceIndex, sizePx, codePoints);
   }
 
   function registerInitialFonts() {
@@ -1269,6 +1344,7 @@ function createStandaloneCore(options, primaryShaper) {
     findEntriesForSpec,
     lookupByFontKeyId,
     resolveBaseAdvanceFor,
+    checkShapingForFontKeyId,
     kernPxForFontKeyId,
     getFaceMeta,
     hasGlyphInEntry,
@@ -1348,12 +1424,19 @@ function attachCommonMethods(target, core, boundOpts = {}) {
     return core.kernPxForFontKeyId(fontKeyId, left, right, boundSizePx, true);
   };
 
+  // Burst-reset hooks shared with the per-char resolver below (defined
+  // before the window machinery): kerning calls end a burst, exactly as
+  // kerningResolverPoisoned does for the object advancesRef.
+  const burstResetHooks = [];
+
   target.kerningResolver = function kerningResolver(fontKeyId, left, right) {
+    for (const reset of burstResetHooks) reset();
     if (!defaultIncludeKerning) return 0;
     return core.kernPxForFontKeyId(fontKeyId, left, right, boundSizePx, true);
   };
 
   target.getKerning = function getKerning(a, b, c) {
+    for (const reset of burstResetHooks) reset();
     if (!defaultIncludeKerning) return 0;
     if (c === undefined) {
       return core.kernPxForFontKeyId(defaultFontKeyIdRef(), a, b, boundSizePx, true);
@@ -1368,35 +1451,159 @@ function attachCommonMethods(target, core, boundOpts = {}) {
     return core.kernPxForFontKeyId(defaultFontKeyIdRef(), left, right, boundSizePx, true);
   };
 
-  // Per-char advance provider for penRun advancesRef: returns base advances when kerning is disabled or a
-  // real prevCodePoint is supplied. When kerning is enabled and penRun calls (fk, cp, -1) without a kernLookup
-  // (bare callable advancesRef/advanceProvider), returning undefined forces advance-missing -> tier 2 (L2)
-  // instead of silently emitting an un-kerned L1 width. Use provider.advancesRef, ...provider.toAdvanceResolver(),
+  // Per-char advance provider for penRun advancesRef (bare callable path):
+  // penRun calls it with prev=-1 for every cp, so the bare callable must
+  // carry the same sliding-window burst poisoning as the object
+  // advancesRef. When kerning is enabled and penRun calls (fk, cp, -1)
+  // without a kernLookup, returning undefined for non-first cps still
+  // forces advance-missing -> tier 2 (L2) instead of silently emitting an
+  // un-kerned L1 width. A prev-only pair probe cannot see >=3-component
+  // GSUB ligatures (e.g. f+f+i with no pair rules), so each call probes
+  // every suffix ending at cp within a per-fk window; the window resets
+  // on kern calls (target.kerningResolver/getKerning above), which
+  // penRun only issues after its base-advance burst. Calls arriving with
+  // a real prev: prev is the caller's stated prefix; when the window is
+  // continuous with prev it is probed the same way, otherwise on GSUB
+  // fonts continuity is unproven and the step fails closed (undefined).
+  // Use provider.advancesRef, ...provider.toAdvanceResolver(),
   // provider.toPenRunSpec() or provider.penRunSpec for kern-aware L1.
+  const PER_CHAR_WINDOW = 8;
+  const perCharByFk = new Map();
+  const perCharSeqCache = new Map();
+  const MAX_PER_CHAR_SEQ_CACHE = 8192;
+  function perCharSeqIsUnsupported(fk, cps) {
+    const key = `${fk}|${cps.join(',')}`;
+    let hit = perCharSeqCache.get(key);
+    if (hit === undefined) {
+      const res = core.checkShapingForFontKeyId(fk, cps, boundSizePx);
+      hit = !res.ok && isUnsupportedShapingCode(res.code);
+      if (perCharSeqCache.size < MAX_PER_CHAR_SEQ_CACHE) perCharSeqCache.set(key, hit);
+    }
+    return hit;
+  }
+  function perCharSuffixIsUnsupported(fk, prevWin, cp) {
+    for (let k = prevWin.length - 1; k >= 0; k -= 1) {
+      const seq = prevWin.slice(k).concat(cp);
+      if (!perCharSeqIsUnsupported(fk, seq)) continue;
+      if (seq.length <= 2) return true;
+      if (!perCharSeqIsUnsupported(fk, seq.slice(0, -1))) return true;
+    }
+    return false;
+  }
+  const perCharGsubCache = new Map();
+  function perCharFontHasGsub(fk) {
+    let hit = perCharGsubCache.get(fk);
+    if (hit !== undefined) return hit;
+    hit = false;
+    try {
+      const entry = core.lookupByFontKeyId(fk);
+      const bytes = entry && entry.fontBytes;
+      if (bytes && bytes.length >= 12) {
+        const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+        const sfntOffset = resolveSfntOffset(bytes, entry.faceIndex || 0);
+        if (sfntOffset >= 0 && sfntOffset + 6 <= bytes.byteLength) {
+          const numTables = view.getUint16(sfntOffset + 4, false);
+          for (let i = 0; i < numTables; i += 1) {
+            const rec = sfntOffset + 12 + i * 16;
+            if (rec + 4 > bytes.byteLength) break;
+            // 'GSUB' = 0x47535542
+            if (view.getUint32(rec, false) === 0x47535542) { hit = true; break; }
+          }
+        }
+      }
+    } catch {
+      hit = false;
+    }
+    if (perCharGsubCache.size < 1024) perCharGsubCache.set(fk, hit);
+    return hit;
+  }
+  burstResetHooks.push(() => { perCharByFk.clear(); });
+  function perCharNote(fk, cp) {
+    let win = perCharByFk.get(fk);
+    if (!win) {
+      win = [];
+      perCharByFk.set(fk, win);
+    }
+    win.push(cp);
+    if (win.length > PER_CHAR_WINDOW) win.shift();
+    return win;
+  }
   const perCharAdvanceResolver = function resolvePerCharAdvance(fontKeyId, codePoint, prevCodePoint) {
     const prev = normalizeCodePoint(prevCodePoint);
-    if (!defaultIncludeKerning || prev >= 0) {
-      if (prev >= 0) {
-        const base = core.resolveBaseAdvanceFor(fontKeyId, codePoint, boundSizePx, boundOpts.missingGlyphPolicy);
-        if (!Number.isFinite(base)) return undefined;
-        return base + core.kernPxForFontKeyId(fontKeyId, prev, normalizeCodePoint(codePoint), boundSizePx, true);
+    const cp = normalizeCodePoint(codePoint);
+    if (cp < 0) return undefined;
+    const win = perCharByFk.get(fontKeyId) || [];
+    const continuous = prev >= 0 && win.length > 0 && win[win.length - 1] === prev;
+    if (prev >= 0) {
+      if (!continuous && perCharFontHasGsub(fontKeyId)) {
+        perCharByFk.set(fontKeyId, [prev, cp]);
+        return undefined;
       }
+      const baseWin = continuous ? win : [prev];
+      if (baseWin.length >= PER_CHAR_WINDOW && perCharFontHasGsub(fontKeyId)) {
+        perCharByFk.set(fontKeyId, baseWin.concat(cp).slice(-PER_CHAR_WINDOW));
+        return undefined;
+      }
+      const poisoned = perCharSuffixIsUnsupported(fontKeyId, baseWin, cp);
+      perCharByFk.set(fontKeyId, baseWin.concat(cp).length > PER_CHAR_WINDOW
+        ? baseWin.concat(cp).slice(-PER_CHAR_WINDOW)
+        : baseWin.concat(cp));
+      if (poisoned) return undefined;
+      const base = core.resolveBaseAdvanceFor(fontKeyId, codePoint, boundSizePx, boundOpts.missingGlyphPolicy);
+      if (!Number.isFinite(base)) return undefined;
+      return base + core.kernPxForFontKeyId(fontKeyId, prev, cp, boundSizePx, true);
+    }
+    // No prev (bare callable burst): one cp's answer cannot prove a
+    // >=3-component rule does not complete at cp from earlier cps on
+    // GSUB fonts, so the window probe is the only evidence; when
+    // kerning is enabled the historical kern-loss refusal still applies
+    // to every non-first cp (undefined -> tier 2 via advance-missing).
+    const poisoned = win.length > 0
+      && (perCharSuffixIsUnsupported(fontKeyId, win, cp)
+        || (win.length >= PER_CHAR_WINDOW && perCharFontHasGsub(fontKeyId)));
+    perCharNote(fontKeyId, cp);
+    if (poisoned) return undefined;
+    if (!defaultIncludeKerning) {
       return core.resolveBaseAdvanceFor(fontKeyId, codePoint, boundSizePx, boundOpts.missingGlyphPolicy);
     }
-    if (boundOpts.allowBaseOnlyPerChar === true) {
+    if (win.length === 0 && boundOpts.allowBaseOnlyPerChar === true) {
       return core.resolveBaseAdvanceFor(fontKeyId, codePoint, boundSizePx, boundOpts.missingGlyphPolicy);
     }
     return undefined;
   };
 
   target.advanceOf = function advanceOf(fontKeyId, codePoint, prevCodePoint) {
-    const base = target.resolveBaseAdvance(fontKeyId, codePoint);
-    if (!Number.isFinite(base)) return undefined;
-    if (prevCodePoint !== undefined && prevCodePoint !== null && prevCodePoint !== -1) {
-      const k = core.kernPxForFontKeyId(fontKeyId, prevCodePoint, codePoint, boundSizePx, true);
-      return base + k;
+    const cp = normalizeCodePoint(codePoint);
+    const prev = normalizeCodePoint(prevCodePoint);
+    if (cp < 0) return undefined;
+    const hasPrev = prevCodePoint !== undefined && prevCodePoint !== null && prevCodePoint !== -1 && prev >= 0;
+    const win = perCharByFk.get(fontKeyId) || [];
+    const continuous = hasPrev && win.length > 0 && win[win.length - 1] === prev;
+    if (hasPrev) {
+      if (!continuous && perCharFontHasGsub(fontKeyId)) {
+        perCharByFk.set(fontKeyId, [prev, cp]);
+        return undefined;
+      }
+      const baseWin = continuous ? win : [prev];
+      if (baseWin.length >= PER_CHAR_WINDOW && perCharFontHasGsub(fontKeyId)) {
+        perCharByFk.set(fontKeyId, baseWin.concat(cp).slice(-PER_CHAR_WINDOW));
+        return undefined;
+      }
+      const poisoned = perCharSuffixIsUnsupported(fontKeyId, baseWin, cp);
+      perCharByFk.set(fontKeyId, baseWin.concat(cp).length > PER_CHAR_WINDOW
+        ? baseWin.concat(cp).slice(-PER_CHAR_WINDOW)
+        : baseWin.concat(cp));
+      if (poisoned) return undefined;
+      const base = target.resolveBaseAdvance(fontKeyId, codePoint);
+      if (!Number.isFinite(base)) return undefined;
+      return base + core.kernPxForFontKeyId(fontKeyId, prev, cp, boundSizePx, true);
     }
-    return base;
+    const poisoned = win.length > 0
+      && (perCharSuffixIsUnsupported(fontKeyId, win, cp)
+        || (win.length >= PER_CHAR_WINDOW && perCharFontHasGsub(fontKeyId)));
+    perCharNote(fontKeyId, cp);
+    if (poisoned) return undefined;
+    return target.resolveBaseAdvance(fontKeyId, codePoint);
   };
 
   target.toAdvanceResolver = (resolverOptions = {}) => ({
@@ -1413,50 +1620,406 @@ function attachCommonMethods(target, core, boundOpts = {}) {
     fontKeyId: resolverOptions.fontKeyId !== undefined ? resolverOptions.fontKeyId : defaultFontKeyIdRef(),
   });
 
-  target.createAdvanceCache = (cacheOptions = {}) => createAdvanceCache({
-    ...cacheOptions,
-    advanceTable: null,
-    advanceResolver: (fk, cp) => target.resolveBaseAdvance(fk, cp),
-    advanceResolverArg: 'fontKeyId_cp',
-    kerningResolver: target.kerningResolver,
-  });
+  // Same run-level burst guard as FontShaper.createAdvanceCache: the
+  // cache asks for plain per-cp base advances and deduplicates repeats, so
+  // a >=3-component GSUB rule never reaches any resolver probe on a fresh
+  // cache. Wrap resolveBaseAdvance/fillAdvances/advanceOf with the shared
+  // suffix probe (poisonCache/burstSuffixIsUnsupported): a suffix-
+  // completing rule refuses the whole run, and any burst past the window
+  // on a GSUB font fails closed instead of silently metering plain widths.
+  // Fonts without a GSUB table keep the plain cache behaviour (long runs
+  // stay honest). Kern calls end a burst, exactly as kerningResolverPoisoned.
+  target.createAdvanceCache = (cacheOptions = {}) => {
+    const cache = createAdvanceCache({
+      ...cacheOptions,
+      advanceTable: null,
+      advanceResolver: (fk, cp) => target.resolveBaseAdvance(fk, cp),
+      advanceResolverArg: 'fontKeyId_cp',
+      kerningResolver: target.kerningResolver,
+    });
+    const guardedFks = new Map(); // fk -> true if any registered entry behind fk has a GSUB table
+    const cacheFontHasGsub = (fk) => {
+      let hit = guardedFks.get(fk);
+      if (hit !== undefined) return hit;
+      let answer = false;
+      try {
+        const entry = core.lookupByFontKeyId(fk);
+        if (entry && fontHasGsubTable(entry.fontKeyIds[0])) {
+          answer = true;
+        } else {
+          for (const e of core.entries) {
+            if (fontHasGsubTable(e.fontKeyIds[0])) { answer = true; break; }
+          }
+        }
+      } catch {
+        answer = false;
+      }
+      if (guardedFks.size < 1024) guardedFks.set(fk, answer);
+      return answer;
+    };
+    const runGuardByFk = new Map();
+    const clearRunGuard = () => { runGuardByFk.clear(); };
+    burstResetHooks.push(clearRunGuard);
+    const probeStep = (fk, cpRaw) => {
+      const cp = normalizeCodePoint(cpRaw);
+      if (cp < 0 || isCombiningMarkOrVariationSelector(cp)) return true;
+      if (!cacheFontHasGsub(fk)) return true;
+      const prevWin = runGuardByFk.get(fk) || [];
+      if (prevWin.length >= BURST_WINDOW_SIZE) return false;
+      const poisoned = prevWin.length > 0 && burstSuffixIsUnsupported(fk, prevWin, cp);
+      const candidate = prevWin.concat(cp);
+      runGuardByFk.set(fk, candidate.length > BURST_WINDOW_SIZE
+        ? candidate.slice(candidate.length - BURST_WINDOW_SIZE)
+        : candidate);
+      return !poisoned;
+    };
+    const rawResolve = cache.resolveBaseAdvance.bind(cache);
+    cache.resolveBaseAdvance = (fontKeyId, codePoint) => {
+      if (!probeStep(fontKeyId, codePoint)) return undefined;
+      return rawResolve(fontKeyId, codePoint);
+    };
+    cache.getCharAdvance = cache.resolveBaseAdvance;
+    const rawAdvanceOf = cache.advanceOf.bind(cache);
+    cache.advanceOf = (fontKeyId, codePoint, prevCodePoint) => {
+      const hasPrev = prevCodePoint !== undefined && prevCodePoint !== null && prevCodePoint !== -1;
+      if (hasPrev) {
+        const cp = normalizeCodePoint(codePoint);
+        const prev = normalizeCodePoint(prevCodePoint);
+        if (cp >= 0 && prev >= 0 && cacheFontHasGsub(fontKeyId)) {
+          if (isCombiningMarkOrVariationSelector(cp) || isCombiningMarkOrVariationSelector(prev)) return rawResolve(fontKeyId, codePoint);
+          const win = runGuardByFk.get(fontKeyId) || [];
+          const continuous = win.length > 0 && win[win.length - 1] === prev;
+          const baseWin = continuous ? win : [prev];
+          if (baseWin.length >= BURST_WINDOW_SIZE) return undefined;
+          if (burstSuffixIsUnsupported(fontKeyId, baseWin, cp)) {
+            const candidate = baseWin.concat(cp);
+            runGuardByFk.set(fontKeyId, candidate.length > BURST_WINDOW_SIZE
+              ? candidate.slice(candidate.length - BURST_WINDOW_SIZE)
+              : candidate);
+            return undefined;
+          }
+          const candidate = baseWin.concat(cp);
+          runGuardByFk.set(fontKeyId, candidate.length > BURST_WINDOW_SIZE
+            ? candidate.slice(candidate.length - BURST_WINDOW_SIZE)
+            : candidate);
+          // The raw cache advanceOf would re-enter the wrapped
+          // resolveBaseAdvance and double-note this cp; compose the
+          // kerned step from the raw resolve + cache kerning instead.
+          // The kern lookup fires target.kerningResolver, which clears
+          // the run guard (burst boundary); restore this step's window
+          // afterwards so a prev-qualified chain keeps its history.
+          // A pair step seeds the window with its evidenced prefix
+          // ([prev, cp]): a following prev-qualified step then probes
+          // the full triple. The kern lookup below seals the burst,
+          // so a following no-prev step starts fresh instead of
+          // chaining the seed into a phantom triple.
+          const base = rawResolve(fontKeyId, codePoint);
+          if (base === undefined) return undefined;
+          const stepped = baseWin.concat(cp);
+          const value = typeof cache.getKerning === 'function' && cache.hasKerning
+            ? base + cache.getKerning(fontKeyId, prev, cp)
+            : base;
+          runGuardByFk.set(fontKeyId, stepped.length > BURST_WINDOW_SIZE
+            ? stepped.slice(stepped.length - BURST_WINDOW_SIZE)
+            : stepped);
+          return value;
+        }
+        return rawAdvanceOf(fontKeyId, codePoint, prevCodePoint);
+      }
+      if (!probeStep(fontKeyId, codePoint)) return undefined;
+      return rawResolve(fontKeyId, codePoint);
+    };
+    const rawFill = cache.fillAdvances.bind(cache);
+    cache.fillAdvances = (fontKeyId, text, out, fillOptions) => {
+      const value = text == null ? '' : String(text);
+      const cps = [];
+      for (let i = 0; i < value.length;) {
+        const cp = value.codePointAt(i);
+        cps.push(cp);
+        i += cp > 0xffff ? 2 : 1;
+      }
+      if (cps.length > 0 && cacheFontHasGsub(fontKeyId)) {
+        const rawMode = Boolean(fillOptions && fillOptions.rawAdvances);
+        if (!rawMode || defaultIncludeKerning) {
+          const window = (runGuardByFk.get(fontKeyId) || []).slice();
+          for (let idx = 0; idx < cps.length; idx += 1) {
+            const cp = cps[idx];
+            if (isCombiningMarkOrVariationSelector(cp)) continue;
+            if (window.length >= BURST_WINDOW_SIZE || burstSuffixIsUnsupported(fontKeyId, window, cp)) return -1;
+            window.push(cp);
+            if (window.length > BURST_WINDOW_SIZE) window.shift();
+          }
+          const snapshot = (runGuardByFk.get(fontKeyId) || []).slice();
+          const result = rawFill(fontKeyId, text, out, fillOptions);
+          runGuardByFk.set(fontKeyId, snapshot.concat(cps.filter((c) => !isCombiningMarkOrVariationSelector(c))).slice(-BURST_WINDOW_SIZE));
+          return result;
+        }
+      }
+      return rawFill(fontKeyId, text, out, fillOptions);
+    };
+    const rawClear = typeof cache.clear === 'function' ? cache.clear.bind(cache) : null;
+    if (rawClear) {
+      cache.clear = () => { clearRunGuard(); return rawClear(); };
+    }
+    return cache;
+  };
 
   // Object view for penRun advancesRef auto-discovery: pen-run.mjs checks `typeof ref === 'object'`
   // before reading `ref.getKerning`, so expose a non-function advancesRef alongside the callable provider.
+  //
+  // P1 (M124 R1+R2) sequence poisoning: penRun resolves advances strictly per
+  // code point via resolveBaseAdvance(fk, cp) — it never calls checkShaping. A
+  // bare advancesRef therefore metered GSUB ligature sequences (e.g. 'AV') as
+  // plain dual-glyph widths at tier 1. penRun calls resolveBaseAdvance once
+  // per code point in run order, then calls the kerning resolver for every
+  // adjacent pair. The ref exploits that order: it remembers the recent cps
+  // of the current burst and poisons (returns undefined) the current cp when
+  // any suffix ending at the current cp is an unsupported GSUB substitution.
+  //
+  // R2: an adjacent-pair probe alone cannot see ligatures/contextual rules
+  // whose input length is >= 3 (e.g. 'ffi' -> one glyph with no ff/fi pair
+  // rules): checkShaping([f,f,i]) is 41 while both pairs are ok. The probe
+  // therefore keeps a sliding window of the last BURST_WINDOW_SIZE cps and,
+  // for each new cp, checks every suffix of that window (smallest first, so
+  // the >=2 pair case is the first probe and longer hits follow). Rust
+  // check_supported_shaping scans every start position, so suffix probes
+  // cover backtrack/lookahead context inside the window as well. Ligature
+  // component counts have no spec cap, so a burst longer than the window
+  // cannot be cleared by suffix probes alone: it fails closed (poison)
+  // when the font actually carries a GSUB table — probed once per fontKeyId
+  // via the entry's sfntInfo/glyphLookup presence. Fonts without GSUB (the
+  // common case) short-circuit in Rust and keep metering long runs at tier 1.
+  // Any kern call ends the burst (penRun always kerns after its base-advance
+  // burst), so the tracker resets between runs. Probes are cached per
+  // (fk, suffix sequence); fonts without GSUB lookups short-circuit in Rust.
+  const BURST_WINDOW_SIZE = 8;
+  const poisonCache = new Map();
+  const MAX_POISON_CACHE_ENTRIES = 8192;
+  function seqIsUnsupported(fk, cps) {
+    const key = `${fk}|${cps.join(',')}`;
+    let hit = poisonCache.get(key);
+    if (hit === undefined) {
+      const res = core.checkShapingForFontKeyId(fk, cps, boundSizePx);
+      hit = !res.ok && isUnsupportedShapingCode(res.code);
+      if (poisonCache.size < MAX_POISON_CACHE_ENTRIES) poisonCache.set(key, hit);
+    }
+    return hit;
+  }
+  function pairIsUnsupported(fk, a, b) {
+    return seqIsUnsupported(fk, [a, b]);
+  }
+  // Past the window, a rule longer than the window could complete with its
+  // head clipped off. Suffix probes already catch every rule fully inside
+  // the window; the residual risk is a rule longer than the window itself.
+  // For GSUB fonts the burst therefore also probes the whole retained
+  // window as one sequence (Rust scans every start inside it): a hit there
+  // means a rule reaching into the window exists even though no suffix
+  // ending at the current cp matched yet, so the run is already dishonest
+  // and must refuse now. A clean full-window probe does not prove safety
+  // against a >window rule, so overflowed GSUB bursts keep failing closed
+  // at the overflow point (tier 2, never a wrong width); the window probe
+  // is defense in depth for rules that end before the current cp. Fonts
+  // without a GSUB table (sfnt directory check, cached per fontKeyId)
+  // short-circuit: no rule can fire, long runs meter honestly at tier 1.
+  const gsubPresenceCache = new Map();
+  function fontHasGsubTable(fk) {
+    let hit = gsubPresenceCache.get(fk);
+    if (hit !== undefined) return hit;
+    hit = false;
+    try {
+      const entry = core.lookupByFontKeyId(fk);
+      const bytes = entry && entry.fontBytes;
+      if (bytes && bytes.length >= 12) {
+        const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+        const sfntOffset = resolveSfntOffset(bytes, entry.faceIndex || 0);
+        if (sfntOffset >= 0 && sfntOffset + 6 <= bytes.byteLength) {
+          const numTables = view.getUint16(sfntOffset + 4, false);
+          for (let i = 0; i < numTables; i += 1) {
+            const rec = sfntOffset + 12 + i * 16;
+            if (rec + 4 > bytes.byteLength) break;
+            // 'GSUB' = 0x47535542
+            if (view.getUint32(rec, false) === 0x47535542) { hit = true; break; }
+          }
+        }
+      }
+    } catch {
+      hit = false;
+    }
+    if (gsubPresenceCache.size < 1024) gsubPresenceCache.set(fk, hit);
+    return hit;
+  }
+  // Two phases share the sequence probes but must never pair across phase
+  // boundaries: the pen phase (resolveBaseAdvance burst, cleared by kern
+  // calls) and the glyph phase (packTextRun replays each run's cps through
+  // getGlyph after penRun). Each phase keeps its own per-fk window; a kern
+  // call clears the pen window, and the glyph window is cleared whenever a
+  // pen burst starts (mode switch), so consecutive packTextRun calls and
+  // consecutive penRuns never see each other's tail cps.
+  const burstByFk = new Map();
+  const glyphBurstByFk = new Map();
+  let burstPhase = 'pen';
+  function noteBurstCp(fk, cp) {
+    let win = burstByFk.get(fk);
+    if (!win) {
+      win = [];
+      burstByFk.set(fk, win);
+    }
+    win.push(cp);
+    if (win.length > BURST_WINDOW_SIZE) win.shift();
+    return win;
+  }
+  function noteGlyphBurstCp(fk, cp) {
+    let win = glyphBurstByFk.get(fk);
+    if (!win) {
+      win = [];
+      glyphBurstByFk.set(fk, win);
+    }
+    win.push(cp);
+    if (win.length > BURST_WINDOW_SIZE) win.shift();
+    return win;
+  }
+  function burstSuffixIsUnsupported(fk, prevWin, cp) {
+    // prevWin holds the previous cps of this burst (current cp not yet
+    // pushed). Probe every suffix ending at cp, smallest (pair) first so
+    // the common AV case hits on the first probe. A suffix only poisons
+    // when its rule COMPLETES at cp: the full suffix is unsupported while
+    // the same suffix without cp is supported. Without the delta, a rule
+    // that completed earlier in the window (already poisoned in this burst,
+    // or stale tail cps from a previous run whose kern path did not clear
+    // the tracker) would keep poisoning every later cp.
+    for (let k = prevWin.length - 1; k >= 0; k -= 1) {
+      const seq = prevWin.slice(k).concat(cp);
+      if (!seqIsUnsupported(fk, seq)) continue;
+      if (seq.length <= 2) return true;
+      if (!seqIsUnsupported(fk, seq.slice(0, -1))) return true;
+    }
+    return false;
+  }
+  function resolveBaseAdvancePoisoned(fk, cpRaw) {
+    const cp = normalizeCodePoint(cpRaw);
+    if (cp >= 0 && !isCombiningMarkOrVariationSelector(cp)) {
+      // Poison only fires for adjacent cps inside one penRun burst: the
+      // tracker holds at most the recent window, kern calls clear it, so a
+      // lone per-cp lookup (or a fresh burst) can never pair across runs.
+      if (burstPhase !== 'pen') {
+        burstPhase = 'pen';
+        glyphBurstByFk.clear();
+      }
+      const prevWin = burstByFk.get(fk) || [];
+      const overflowing = prevWin.length >= BURST_WINDOW_SIZE;
+      const poisoned = prevWin.length > 0
+        && (burstSuffixIsUnsupported(fk, prevWin, cp)
+          || (overflowing && fontHasGsubTable(fk)));
+      const candidate = prevWin.concat(cp);
+      burstByFk.set(fk, candidate.length > BURST_WINDOW_SIZE
+        ? candidate.slice(candidate.length - BURST_WINDOW_SIZE)
+        : candidate);
+      if (poisoned) return undefined;
+    }
+    return target.resolveBaseAdvance(fk, cpRaw);
+  }
+  // NOTE: target.resolveBaseAdvance stays the plain per-cp lookup — direct
+  // callers querying a single code point must still get its advance (existing
+  // tests pin provider.resolveBaseAdvance(fk, cp) for every cp). Only the
+  // advancesRef handed to penRun carries burst poisoning, because penRun's
+  // per-run call order (base burst, then kern calls) is what makes the burst
+  // boundary observable. Kern calls also end a burst: they only happen after
+  // a run's base-advance burst has finished.
+  // Shared with createFontShaperGlyphProvider (packTextRun path): resolveChar-
+  // Advance falls back to getGlyph synthesis when resolveBaseAdvance returns
+  // undefined, so glyph synthesis must consult the same burst tracker rather
+  // than the plain lookup, or the pack path resurrects the refused ligature.
+  const burstPoison = {
+    resolveBaseAdvance: resolveBaseAdvancePoisoned,
+    resetBurst: () => { burstByFk.clear(); glyphBurstByFk.clear(); burstPhase = 'pen'; },
+    isPoisoned: (fk, cpRaw) => {
+      const cp = normalizeCodePoint(cpRaw);
+      if (cp < 0 || isCombiningMarkOrVariationSelector(cp)) return false;
+      if (burstPhase !== 'glyph') {
+        burstPhase = 'glyph';
+        burstByFk.clear();
+      }
+      const prevWin = glyphBurstByFk.get(fk) || [];
+      if (prevWin.length === 0) return false;
+      if (burstSuffixIsUnsupported(fk, prevWin, cp)) return true;
+      return prevWin.length >= BURST_WINDOW_SIZE && fontHasGsubTable(fk);
+    },
+    noteCp: (fk, cpRaw) => {
+      const cp = normalizeCodePoint(cpRaw);
+      if (cp >= 0 && !isCombiningMarkOrVariationSelector(cp)) noteGlyphBurstCp(fk, cp);
+    },
+  };
+  function kerningResolverPoisoned(fontKeyId, left, right) {
+    burstByFk.clear();
+    glyphBurstByFk.clear();
+    burstPhase = 'pen';
+    return kernPxForPairPub(fontKeyId, left, right);
+  }
+  function kernPxForPairPub(fontKeyId, left, right) {
+    if (!defaultIncludeKerning) return 0;
+    return core.kernPxForFontKeyId(fontKeyId, left, right, boundSizePx, true);
+  }
   const advancesObject = {
     advanceResolverArg: 'fontKeyId_cp',
     hasKerning: defaultIncludeKerning,
     usesStaticPrebaked: false,
     isRuntimeCharCache: true,
-    resolveBaseAdvance: (fk, cp) => target.resolveBaseAdvance(fk, cp),
-    getCharAdvance: (fk, cp) => target.resolveBaseAdvance(fk, cp),
+    resolveBaseAdvance: resolveBaseAdvancePoisoned,
+    getCharAdvance: resolveBaseAdvancePoisoned,
     getAdvance: (cp) => target.getAdvance(cp),
+    checkShaping: (fk, codePoints) => core.checkShapingForFontKeyId(fk, codePoints, boundSizePx),
     getKerning: function getKerning(fontKeyId, left, right) {
-      return target.kerningResolver(fontKeyId, left, right);
+      // Auto-discovery kern path used by penRun when no explicit kerningResolver
+      // is supplied: it also only runs after the base-advance burst, so it
+      // clears the burst tracker exactly like kerningResolverPoisoned.
+      burstByFk.clear();
+      glyphBurstByFk.clear();
+      burstPhase = 'pen';
+      return kernPxForPairPub(fontKeyId, left, right);
     },
-    kerningResolver: target.kerningResolver,
+    kerningResolver: kerningResolverPoisoned,
   };
   target.advancesRef = advancesObject;
   target.penRef = advancesObject;
   target.perCharAdvanceResolver = perCharAdvanceResolver;
+  Object.defineProperty(target, '_burstPoison', { value: burstPoison, enumerable: false, configurable: true });
 
   Object.defineProperty(target, 'penRunSpec', {
     get: () => ({
       advancesRef: advancesObject,
       advanceResolverArg: 'fontKeyId_cp',
-      kerningResolver: target.kerningResolver,
+      kerningResolver: kerningResolverPoisoned,
     }),
     enumerable: true,
   });
 
-  target.toPenRunSpec = (text, extra = {}) => ({
-    ...extra,
-    text: text == null ? '' : String(text),
-    fontKeyId: extra.fontKeyId !== undefined ? extra.fontKeyId : defaultFontKeyIdRef(),
-    advancesRef: advancesObject,
-    advanceResolverArg: 'fontKeyId_cp',
-    kerningResolver: target.kerningResolver,
-  });
+  target.toPenRunSpec = (text, extra = {}) => {
+    const value = text == null ? '' : String(text);
+    const fontKeyId = extra.fontKeyId !== undefined ? extra.fontKeyId : defaultFontKeyIdRef();
+    let advancesRef = advancesObject;
+    if (extra.strict !== false && value.length > 0) {
+      const cps = [];
+      for (let i = 0; i < value.length;) {
+        const cp = value.codePointAt(i);
+        cps.push(cp);
+        i += cp > 0xffff ? 2 : 1;
+      }
+      if (cps.length >= 2) {
+        const shaping = core.checkShapingForFontKeyId(fontKeyId, cps, boundSizePx);
+        if (!shaping.ok && isUnsupportedShapingCode(shaping.code)) {
+          advancesRef = { ...advancesObject, resolveBaseAdvance: () => undefined, getCharAdvance: () => undefined };
+        }
+      }
+    }
+    return {
+      ...extra,
+      text: value,
+      fontKeyId,
+      advancesRef,
+      advanceResolverArg: 'fontKeyId_cp',
+      kerningResolver: kerningResolverPoisoned,
+    };
+  };
 
   target.forFontSize = (sizePx, viewOptions = {}) => {
     const px = toFiniteNonNegative(sizePx, NaN);
@@ -1698,6 +2261,23 @@ export function createFontShaperGlyphProvider(shaperOrProvider, options = {}) {
     ? provider.kerningResolver
     : (fk, l, r) => provider.getKerning(l, r);
 
+  // P1 (M124 R1) production pack path: packTextRun resolves advances through
+  // this glyph provider per code point (pack-text-slots
+  // createAdvanceResolverForPen -> resolveCharAdvance -> resolveBaseAdvance)
+  // and only checks pen.reason afterwards, so a bare penRunSpec fix alone
+  // leaves packTextRun metering ligatures at tier 1. Reuse the bridge's own
+  // poisoned advancesRef when the provider carries one (createFontShaper-
+  // AdvanceProvider): its resolveBaseAdvance is burst-poisoned by penRun's
+  // call order, and this provider's getCharAdvance now delegates to it.
+  // resolveCharAdvance also falls back to getGlyph synthesis when the advance
+  // lookup refuses, so getGlyph consults the same burst tracker (isPoisoned)
+  // and records the cp (noteCp); kern calls reset the burst via the shared
+  // kerningResolver. Providers without an advancesRef keep plain resolution.
+  const burst = provider._burstPoison || null;
+  const refBase = provider.advancesRef && typeof provider.advancesRef.resolveBaseAdvance === 'function'
+    ? (fk, cp) => provider.advancesRef.resolveBaseAdvance(fk, cp)
+    : (fk, cp) => provider.resolveBaseAdvance(fk, cp);
+
   return {
     fontKeyId: fkDefault,
     defaultFontKeyId: fkDefault,
@@ -1706,26 +2286,43 @@ export function createFontShaperGlyphProvider(shaperOrProvider, options = {}) {
     usesStaticPrebaked: false,
     isRuntimeCharCache: true,
     hasKerning: provider.hasKerning !== undefined ? Boolean(provider.hasKerning) : true,
-    getCharAdvance: (fk, cp) => provider.resolveBaseAdvance(fk, cp),
-    resolveBaseAdvance: (fk, cp) => provider.resolveBaseAdvance(fk, cp),
-    getAdvance: (fkOrCp, maybeCp) => (maybeCp !== undefined ? provider.resolveBaseAdvance(fkOrCp, maybeCp) : provider.getAdvance(fkOrCp)),
+    getCharAdvance: (fk, cp) => refBase(fk, cp),
+    resolveBaseAdvance: (fk, cp) => refBase(fk, cp),
+    getAdvance: (fkOrCp, maybeCp) => (maybeCp !== undefined ? refBase(fkOrCp, maybeCp) : provider.getAdvance(fkOrCp)),
     // Length-2 (left, right) closures bound to opts.fontKeyId (or provider default): M53 resolveKernDelta
     // calls fn(left, right) when fn.length <= 2, and length >= 3 as fn(fontKeyId, left, right).
+    // Kern calls end a poison burst: packTextRun's glyph pass starts from the
+    // first glyph of the next run, so without this reset the previous run's
+    // last cp would falsely pair with the next run's first cp.
     getKerning: function getKerning(left, right) {
+      if (burst) burst.resetBurst();
       return kernResolver(fkDefault, left, right);
     },
     kern: function kern(left, right) {
+      if (burst) burst.resetBurst();
       return kernResolver(fkDefault, left, right);
     },
     measureRun: (text, fontSpec) => provider.measureRun(text, fontSpec),
     buildTextBundle: (text, fontSpec) => provider.buildTextBundle(text, fontSpec),
     sizeBucketOf: (fontSizePx) => (glyphTable && typeof glyphTable.sizeBucketOf === 'function' ? glyphTable.sizeBucketOf(fontSizePx) : 0),
     getGlyph: (fk, cp, sizeBucketPx) => {
+      // packTextRun replays each run's cps through getGlyph after penRun.
+      // isPoisoned/noteCp use the glyph-phase window (separate from the pen
+      // burst window, cleared on phase switch and on kern calls), so a run's
+      // tail cps never pair with the next run's head cps.
+      if (burst && burst.isPoisoned(fk, cp)) {
+        burst.noteCp(fk, cp);
+        return null;
+      }
       if (glyphTable && typeof glyphTable.getGlyph === 'function') {
         const hit = glyphTable.getGlyph(fk, cp, sizeBucketPx);
-        if (hit) return hit;
+        if (hit) {
+          if (burst) burst.noteCp(fk, cp);
+          return hit;
+        }
       }
       if (!syntheticGlyphUv) return null;
+      if (burst) burst.noteCp(fk, cp);
       const baseAdv = provider.resolveBaseAdvance(fk, cp);
       if (!Number.isFinite(baseAdv)) return null;
       const bucket = sizeBucketPx && sizeBucketPx > 0 ? sizeBucketPx : opts.fontSizePx;
@@ -1746,5 +2343,15 @@ export function createFontShaperGlyphProvider(shaperOrProvider, options = {}) {
   };
 }
 
-export { FontShaper, FontShaperError, loadFontShaper };
+export {
+  FontShaper,
+  FontShaperError,
+  isUnsupportedShapingCode,
+  loadFontShaper,
+  SHAPING_OK,
+  SHAPING_UNSUPPORTED_CONTEXTUAL,
+  SHAPING_UNSUPPORTED_LIGATURE,
+  shapingReasonForCode,
+  UnsupportedShapingError,
+};
 export default createFontShaperAdvanceProvider;

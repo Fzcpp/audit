@@ -61,7 +61,7 @@ export function buildOptimizationRecommendations(benchmarks = [], supplementary 
       evidenceType: '【代码实证 + Node 实测】',
       measured: pickMeasured(byId.get('text-l1-pen-run')),
       supplementaryEvidence: byId.get('supp-pen-run-reuse-out')
-        ? `对照探针：仅给 penRun 传入预分配 out 后，heapBytesPerOp 中位数仍约 ${fmtNum(byId.get('supp-pen-run-reuse-out').heapBytesPerOp.median, 1)} B/op（下降有限）【代码实证 + Node 实测】`
+        ? `对照探针：仅给 penRun 传入预分配 out 后，heapBytesPerOp 中位数仍约 ${fmtNum(byId.get('supp-pen-run-reuse-out').heapBytesPerOp?.median, 1)} B/op（下降有限）【代码实证 + Node 实测】`
         : '',
       rootCauses: [
         '即使调用方传入 out，penRun 内部仍每次无条件分配 codePointsOf 的 Uint32Array（:213）以及 adv0 / kernPrev / kernNext / glyphAdv / lineBaselines / stepOrigins 共 6 块新 TypedArray（:221-223, :248, :320, :341）。',
@@ -104,7 +104,7 @@ export function buildOptimizationRecommendations(benchmarks = [], supplementary 
       evidenceType: '【代码实证 + Node 实测】',
       measured: pickMeasured(byId.get('ir-apply-slot-ops')),
       supplementaryEvidence: byId.get('supp-ir-read-u32')
-        ? `对照探针：readU32（每次经 dataViewOf 新建 DataView）实测 heapBytesPerOp 中位 ${fmtNum(byId.get('supp-ir-read-u32').heapBytesPerOp.median, 1)} B/op，说明单次 DataView 视图对象本身产生真实堆分配【代码实证 + Node 实测】`
+        ? `对照探针：readU32（每次经 dataViewOf 新建 DataView）实测 heapBytesPerOp 中位 ${fmtNum(byId.get('supp-ir-read-u32').heapBytesPerOp?.median, 1)} B/op，说明单次 DataView 视图对象本身产生真实堆分配【代码实证 + Node 实测】`
         : '',
       rootCauses: [
         'applySlotOps 每次调用新建 pushDirty / requireView / writeF32 / writeU32 / writeI32 / applyOne 等一组闭包（源码扫描在函数内闭包节点密集），并调用 mergeDirtyRanges/新建 dirty 元素对象 { start, end }（pushDirty 每次 dirty.push({ start, end })）。',
@@ -126,7 +126,7 @@ export function buildOptimizationRecommendations(benchmarks = [], supplementary 
       evidenceType: '【代码实证 + Node 实测】',
       measured: pickMeasured(byId.get('reconcile-coalesce-writes')),
       supplementaryEvidence: byId.get('reconcile-plan-small-slot')
-        ? `planReconcile 3 节点模板单槽数字变更实测 heapBytesPerOp 中位 ${fmtNum(byId.get('reconcile-plan-small-slot').heapBytesPerOp.median, 0)} B/op、ns/op 中位 ${fmtNum(byId.get('reconcile-plan-small-slot').nsPerOp.median, 0)} ns/op【代码实证 + Node 实测】`
+        ? `planReconcile 3 节点模板单槽数字变更实测 heapBytesPerOp 中位 ${fmtNum(byId.get('reconcile-plan-small-slot').heapBytesPerOp?.median, 0)} B/op、ns/op 中位 ${fmtNum(byId.get('reconcile-plan-small-slot').nsPerOp?.median, 0)} ns/op【代码实证 + Node 实测】`
         : '',
       rootCauses: [
         'coalesceWrites 每次调用创建 batches/barriers/dropped 三个数组、openBatch/flushBatch 两个闭包、每批 new Map()、Array.from(map.values()).sort(...) 新建数组、map(x => x.write) 再建数组和闭包、多处 batch/marker/stats 字面量对象（:999-1072）。',
@@ -162,11 +162,11 @@ export function buildOptimizationRecommendations(benchmarks = [], supplementary 
 function pickMeasured(m) {
   if (!m) return null;
   return {
-    heapBytesPerOpMedian: round(m.heapBytesPerOp.median, 3),
-    heapBytesPerOpP95: round(m.heapBytesPerOp.p95, 3),
-    nsPerOpMedian: round(m.nsPerOp.median, 2),
-    nsPerOpP95: round(m.nsPerOp.p95, 2),
-    nsPerOpExcludingGcMedian: round(m.nsPerOpExcludingGc.median, 2),
+    heapBytesPerOpMedian: round(m.heapBytesPerOp?.median, 3),
+    heapBytesPerOpP95: round(m.heapBytesPerOp?.p95, 3),
+    nsPerOpMedian: round(m.nsPerOp?.median, 2),
+    nsPerOpP95: round(m.nsPerOp?.p95, 2),
+    nsPerOpExcludingGcMedian: round(m.nsPerOpExcludingGc?.median, 2),
     jsonStringifyCallsPerOp: round(m.jsonStringifyCallsPerOp, 6),
   };
 }
@@ -196,7 +196,16 @@ export function buildMarkdownReport(report) {
   lines.push('');
   lines.push('### 1.1 覆盖范围与默认规则');
   lines.push('');
-  lines.push(`- 默认扫描目标（相对 \`audit/\`）：\`${DEFAULT_TARGETS.join('`, `')}\`，排除路径含 \`test/\` 或 \`*.test.mjs\` 的文件。`);
+  const scanTargets = report.scan.targets && report.scan.targets.length ? report.scan.targets : DEFAULT_TARGETS;
+  lines.push(`- 默认扫描目标（相对 \`audit/\`）：\`${scanTargets.join('`, `')}\`，排除路径含 \`test/\` 或 \`*.test.mjs\` 的文件。`);
+  const missingTargets = report.scan.summary.missingTargets || report.scan.missingTargets || [];
+  if (missingTargets.length) {
+    lines.push(`- **未找到的目标（本次扫描未覆盖，不计为「干净」）**：${missingTargets.map((t) => `\`${t}\``).join(', ')}。【代码实证（collectTargetFiles 缺失披露）】`);
+  }
+  const skippedTargets = report.scan.summary.skippedTargets || report.scan.skippedTargets || [];
+  if (skippedTargets.length) {
+    lines.push(`- **存在但被扫描规则过滤的目标（本次扫描未覆盖，不计为「干净」）**：${skippedTargets.map((t) => `\`${t}\``).join(', ')}（非 \`.mjs\` 文件或命中 \`test/\` / \`*.test.mjs\` 排除规则）。【代码实证（collectTargetFiles 过滤披露）】`);
+  }
   lines.push('- 默认候选热路径函数规则：导出函数（`export function` / 导出的顶层函数表达式与箭头函数绑定）、类方法或函数名匹配 `update|write|pack|apply|penRun|measure|flush|step|merge|read|view|build`（不区分大小写）、以及 `kernel/session.mjs` 中的 `mountTree` / `updateDelta` / `_applyPatchToModel` / `_runDeltaBatch` 等热路径段；CLI 支持 `--entry <名称或正则>` 追加指定入口。');
   lines.push(`- 权重公式：\`weight = baseWeight × ${LOOP_DEPTH_WEIGHT_BASE}^loopDepth\`（1 层循环 ×${LOOP_DEPTH_WEIGHT_BASE}，2 层 ×100）。函数体直属节点计入该函数 \`allocScore\`，嵌套函数/闭包体内节点归嵌套函数自身统计（外层函数仅计一次 \`closure\` 创建）。`);
   lines.push('');
@@ -273,7 +282,7 @@ export function buildMarkdownReport(report) {
     lines.push(`- **噪声与非正式硬门声明**：${m.methodology.noiseAndValidityCaveat}【未证实待验】指浏览器帧内端到端表现需正式窗另验；本表所有 ns/op 与 heapBytesPerOp 均为【Node 实测（非浏览器正式硬门窗）】。`);
     lines.push('');
 
-    lines.push('### 2.2 10 个真实热路径函数实测结果表');
+    lines.push(`### 2.2 ${m.benchmarks.length} 个真实热路径函数实测结果表`);
     lines.push('');
     lines.push('> 口径对齐说明：任务单同时出现「每千次操作堆增长字节数」字样与 `heapBytesPerOp` 字段名，两者存在 1000 倍歧义。本报告主口径以 `heapBytesPerOp` 字段名与「单次操作均摊」为准（`(批后heapUsed - 批前heapUsed) / B`），并同时给出每千次操作列 `KB/千次操作` 供直接换算核对。');
     lines.push('');
@@ -282,15 +291,33 @@ export function buildMarkdownReport(report) {
     for (let i = 0; i < m.benchmarks.length; i++) {
       const b = m.benchmarks[i];
       const label = b.qualifiedName && b.qualifiedName !== b.name ? `${b.name} (${b.modulePath})` : `${b.name} (${b.modulePath})`;
-      lines.push(`| ${i + 1} | \`${escapeMd(label)}\` | ${escapeMd(b.inputNote)} | **${fmtNum(b.heapBytesPerOp.median, 1)}**（${fmtNum(b.heapBytesPerOp.p95, 1)}） | ${fmtNum(b.heapBytesPerOp.median / 1024 * 1000, 1)} KiB | **${fmtNum(b.nsPerOp.median, 1)}**（${fmtNum(b.nsPerOp.p95, 1)}） | ${fmtNum(b.nsPerOpExcludingGc.median, 1)} | ${b.jsonStringifyCallsPerOp} |`);
+      lines.push(`| ${i + 1} | \`${escapeMd(label)}\` | ${escapeMd(b.inputNote)} | **${fmtNum(b.heapBytesPerOp?.median, 1)}**（${fmtNum(b.heapBytesPerOp?.p95, 1)}） | ${fmtNum(b.heapBytesPerOp?.median != null ? b.heapBytesPerOp.median / 1024 * 1000 : undefined, 1)} KiB | **${fmtNum(b.nsPerOp?.median, 1)}**（${fmtNum(b.nsPerOp?.p95, 1)}） | ${fmtNum(b.nsPerOpExcludingGc?.median, 1)} | ${b.jsonStringifyCallsPerOp} |`);
     }
     lines.push('');
-    lines.push('所有 10 个基准的 `JSON.stringify` 钩子测试后均已恢复原引用（`jsonHookRestored=true`）。【代码实证（运行断言）】');
+    const hookRestoredCount = m.benchmarks.filter((b) => b.jsonHookRestored).length;
+    lines.push(`本次 ${m.benchmarks.length} 个基准中 ${hookRestoredCount}/${m.benchmarks.length} 个基准已恢复原引用（\`jsonHookRestored=true\` 计入分子）。【代码实证（运行断言计数）】`);
     lines.push('');
     lines.push('如何阅读上表的关键点【代码实证 + 推断】：');
     lines.push('');
     lines.push(`- \`heapBytesPerOp\` 是「批前后 \`heapUsed\` 净差 ÷ 批次数」：当一批内部分死亡对象刚好在批内被 Scavenge 清掉时，净差会低于真实分配速率（因此堆差口径是分配量下限，与 \`nsPerOp\` 和源码静态分配节点交叉验证）。worker 使用 ${m.environment.semiSpaceSizeMb}MB 小 nursery 与有界老生代上限控制 GC 行为，详见 JSON 中 \`heapPhaseInBatchGcMsSamples\`。`);
-    lines.push('- 自设参考预算 0.05ms（50,000ns/op）在本次 Node 环境没有被任何一个基准触及（最慢项也在几千 ns/op 量级），但 **`penRun`/`measureSlotText` 每次 3.6–4.1KB 的堆分配在浏览器 60fps 高频 HUD 更新下意味着每帧每槽数千字节垃圾、秒级数十 MB GC 压力**，与「帧内 0 GC 压力」目标直接冲突。具体浏览器 L1 槽 ≤0.05ms 是否达标仍需在浏览器正式窗按 `docs/06` §7 `m1-hud-l1-slot-burst` 验收【未证实待验】。');
+    const budgetNs = 50000;
+    const slowest = m.benchmarks.slice().sort((a, b) => (b.nsPerOp?.median ?? -1) - (a.nsPerOp?.median ?? -1))[0];
+    const overBudget = m.benchmarks.filter((b) => Number.isFinite(b.nsPerOp?.median) && b.nsPerOp.median > budgetNs);
+    if (slowest) {
+      if (overBudget.length === 0) {
+        lines.push(`- 自设参考预算 0.05ms（50,000ns/op）在本次 Node 环境没有被任何一个基准触及（最慢项 \`${slowest.name}\` 中位 ${fmtNum(slowest.nsPerOp?.median, 1)} ns/op）。`);
+      } else {
+        lines.push(`- 自设参考预算 0.05ms（50,000ns/op）在本次 Node 环境被 ${overBudget.length}/${m.benchmarks.length} 个基准超过：${overBudget.map((b) => `\`${b.name}\` 中位 ${fmtNum(b.nsPerOp.median, 1)} ns/op`).join('、')}；最慢项 \`${slowest.name}\` 中位 ${fmtNum(slowest.nsPerOp?.median, 1)} ns/op。`);
+      }
+    }
+    const penRunBench = m.benchmarks.find((b) => b.id === 'text-l1-pen-run' || b.name === 'penRun');
+    const measureBench = m.benchmarks.find((b) => b.id === 'text-l1-measure-slot-text' || b.name === 'measureSlotText');
+    if (penRunBench || measureBench) {
+      const parts = [];
+      if (penRunBench) parts.push(`\`penRun\` 每 op 中位堆分配约 ${fmtNum(penRunBench.heapBytesPerOp?.median, 1)} B（≈ ${fmtNum((penRunBench.heapBytesPerOp?.median ?? 0) / 1024, 1)} KiB）`);
+      if (measureBench) parts.push(`\`measureSlotText\` 每 op 中位堆分配约 ${fmtNum(measureBench.heapBytesPerOp?.median, 1)} B（≈ ${fmtNum((measureBench.heapBytesPerOp?.median ?? 0) / 1024, 1)} KiB）`);
+      lines.push(`- ${parts.join('、')}，在浏览器 60fps 高频 HUD 更新下意味着每帧每槽数千字节垃圾、秒级数十 MB GC 压力，与「帧内 0 GC 压力」目标直接冲突。具体浏览器 L1 槽 ≤0.05ms 是否达标仍需在浏览器正式窗按 \`docs/06\` §7 \`m1-hud-l1-slot-burst\` 验收【未证实待验】。`);
+    }
     lines.push('');
 
     if (m.supplementaryProbes && m.supplementaryProbes.length) {
@@ -299,7 +326,7 @@ export function buildMarkdownReport(report) {
       lines.push('| 对照探针 | 说明 | heapBytesPerOp 中位（p95） | ns/op 中位（p95） |');
       lines.push('| --- | --- | ---: | ---: |');
       for (const p of m.supplementaryProbes) {
-        lines.push(`| \`${escapeMd(p.name)} (${p.modulePath})\` | ${escapeMd(p.inputNote)} | ${fmtNum(p.heapBytesPerOp.median, 1)}（${fmtNum(p.heapBytesPerOp.p95, 1)}） | ${fmtNum(p.nsPerOp.median, 1)}（${fmtNum(p.nsPerOp.p95, 1)}） |`);
+        lines.push(`| \`${escapeMd(p.name)} (${p.modulePath})\` | ${escapeMd(p.inputNote)} | ${fmtNum(p.heapBytesPerOp?.median, 1)}（${fmtNum(p.heapBytesPerOp?.p95, 1)}） | ${fmtNum(p.nsPerOp?.median, 1)}（${fmtNum(p.nsPerOp?.p95, 1)}） |`);
       }
       lines.push('');
     }
@@ -354,7 +381,7 @@ export async function runFullAudit(options = {}) {
   const auditRoot = path.resolve(options.auditRoot || AUDIT_ROOT);
   const outDir = path.resolve(options.outDir || DEFAULT_OUT_DIR);
   const writeFiles = options.writeFiles !== false;
-  const topLimit = options.topLimit || 20;
+  const topLimit = options.topLimit === undefined || options.topLimit === null ? 20 : options.topLimit;
 
   const scan = scanHotpathAllocations({
     auditRoot,

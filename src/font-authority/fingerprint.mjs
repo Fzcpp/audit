@@ -16,8 +16,13 @@ export function toByteView(input) {
 
 export function fnv1a32(input, start = 0, end = undefined) {
   const bytes = toByteView(input);
-  const from = start === undefined ? 0 : Math.trunc(start);
-  const to = end === undefined ? bytes.byteLength : Math.min(bytes.byteLength, Math.trunc(end));
+  const clampIndex = (value, fallback) => {
+    const n = value === undefined ? fallback : Number(value);
+    if (Number.isNaN(n)) return fallback === bytes.byteLength ? bytes.byteLength : 0;
+    return Math.min(bytes.byteLength, Math.max(0, Math.trunc(n)));
+  };
+  const from = clampIndex(start, 0);
+  const to = clampIndex(end, bytes.byteLength);
   let hash = FNV1A32_OFFSET_BASIS;
   for (let i = from; i < to; i += 1) {
     hash ^= bytes[i] & 0xff;
@@ -154,17 +159,17 @@ export function normalizeHashValue(value) {
     return { kind: 'u32', value: value >>> 0, hex: toHex32(value) };
   }
   if (typeof value === 'string') {
-    const s = value.trim().toLowerCase();
-    if (s.startsWith('0x') && /^[0-9a-f]{1,8}$/.test(s)) {
+    const trimmed = value.trim();
+    if (trimmed.length === 0) return { kind: 'empty', value: trimmed, hex: null };
+    const s = trimmed.toLowerCase();
+    if (s.startsWith('0x') && /^[0-9a-f]{1,8}$/.test(s.slice(2))) {
       const n = parseInt(s.slice(2), 16) >>> 0;
       return { kind: 'u32', value: n, hex: toHex32(n) };
     }
     if (/^[0-9a-f]{8}$/.test(s)) {
       return { kind: 'u32', value: parseInt(s, 16) >>> 0, hex: toHex32(parseInt(s, 16)) };
     }
-    if (s.startsWith('fnv:') || s.length > 0) {
-      return { kind: 'string', value: value.trim(), hex: null };
-    }
+    return { kind: 'string', value: trimmed, hex: null };
   }
   return { kind: 'raw', value };
 }
@@ -174,7 +179,11 @@ export function hashValuesEqual(a, b) {
   const nb = normalizeHashValue(b);
   if (!na || !nb) return false;
   if (na.kind === 'u32' && nb.kind === 'u32') return na.value === nb.value;
-  if (na.kind === 'u32' && nb.kind === 'string') return na.hex === nb.value.trim().toLowerCase().replace(/^0x/, '') || nb.value === toHex32(na.value);
+  if (na.kind === 'u32' && nb.kind === 'string') {
+    const other = normalizeHashValue(nb.value.trim());
+    return other !== null && other.kind === 'u32' && other.value === na.value;
+  }
   if (na.kind === 'string' && nb.kind === 'u32') return hashValuesEqual(b, a);
-  return na.value === nb.value;
+  if (na.kind === 'string' && nb.kind === 'string') return na.value === nb.value;
+  return false;
 }

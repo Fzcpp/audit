@@ -6,6 +6,7 @@ import {
   NumericClipInterner,
   createNumericClipInterner,
   VEC_OFFSETS,
+  packRadiiFlat,
 } from '../../src/scene-assembler/scene-builder.mjs';
 import { createUploadTracker, buildUploadBatches } from '../../src/scene-assembler/dirty-upload.mjs';
 import { buildDrawPlan, planItemIds } from '../../src/render-plan/order.mjs';
@@ -448,4 +449,232 @@ test('extra validation: invalid inputs throw deterministic errors without side e
   const bMap = buildUploadBatches(new Map([[2, [[0, 4], [4, 16]]]]));
   const bObj = buildUploadBatches({ 2: [[0, 16]] });
   assert.deepEqual(Array.from(bMap), Array.from(bObj));
+});
+
+test('adversarial NaN radii: interning stays idempotent and rejects or normalizes deterministically', () => {
+  const interner = createNumericClipInterner();
+  assert.throws(
+    () => interner.internClipSet([{ rect: [0, 0, 10, 10], radii: NaN }]),
+    RangeError,
+    'scalar NaN radii must be rejected instead of minting a fresh clipSetId on every intern',
+  );
+  assert.throws(
+    () => interner.internClipSet([{ rect: [0, 0, 10, 10], style: { borderRadius: NaN } }]),
+    RangeError,
+    'NaN style.borderRadius must be rejected',
+  );
+  assert.throws(
+    () => interner.internClipSet([{ rect: [0, 0, 10, 10], radii: [NaN, 1, 2, 3] }]),
+    RangeError,
+    'NaN corner radii must be rejected',
+  );
+  assert.throws(() => packRadiiFlat([NaN, 1, 1, 1, 1, 1, 1, 1]), RangeError, 'packRadiiFlat must reject NaN');
+  assert.throws(() => packRadiiFlat([Infinity, 1]), RangeError, 'packRadiiFlat must reject Infinity');
+  for (const bad of [[NaN, 1], [Infinity, 1, 1, 1], 'x', {}]) {
+    assert.throws(() => packRadiiFlat(bad), undefined, `packRadiiFlat(${JSON.stringify(bad)}) must throw instead of returning undefined`);
+  }
+  assert.equal(interner.size, 0, 'rejected clip entries must not allocate clipSetIds');
+});
+
+test('adversarial illegal slot updates are atomic and never poison commitFrame', () => {
+  const builder = createSceneBuilder();
+  builder.registerTemplateDrawItems('progCard', [{
+    localRect: [0, 0, 100, 10],
+    programFamily: 'vec-a',
+    fieldBindings: [{ slotName: 'prog', kind: 'progressWidth', fieldByteOffset: VEC_OFFSETS.RECT + 8, trackWidth: 100 }],
+  }]);
+  builder.addComponent({ componentId: 'c', templateId: 'progCard', originX: 0, originY: 0 });
+  builder.updateSlot('c', 'prog', 0.5);
+  builder.commitFrame([0, 0, 800, 600]);
+  builder.consumeUploads();
+
+  assert.throws(() => builder.updateSlot('c', 'prog', NaN), RangeError);
+  assert.equal(builder.updateSlot('c', 'prog', 0.5).changed, false, 'previous slot value must survive a rejected update');
+  assert.equal(builder.uploadTracker.hasDirty, false, 'rejected update must not mark dirty ranges');
+  const frame = builder.commitFrame([0, 0, 800, 600]);
+  assert.equal(frame.items.length, 1, 'commitFrame stays healthy after a rejected updateSlot');
+  assert.equal(builder.updateSlot('c', 'prog', 0.6).changed, true, 'a later valid update still applies');
+
+  // addComponent with an invalid initial slot must not half-register the component.
+  const builder2 = createSceneBuilder();
+  builder2.registerTemplateDrawItems('progCard', [{
+    localRect: [0, 0, 100, 10],
+    programFamily: 'vec-a',
+    fieldBindings: [{ slotName: 'prog', kind: 'progressWidth', fieldByteOffset: VEC_OFFSETS.RECT + 8, trackWidth: 100 }],
+  }]);
+  assert.throws(
+    () => builder2.addComponent({ componentId: 'bad', templateId: 'progCard', slots: { prog: NaN } }),
+    RangeError,
+  );
+  assert.equal(builder2.getComponentInfo('bad'), null, 'failed addComponent must leave no component behind');
+  builder2.addComponent({ componentId: 'bad', templateId: 'progCard', slots: { prog: 0.25 } });
+  assert.equal(builder2.commitFrame([0, 0, 800, 600]).items.length, 1, 'same componentId is reusable after a rejected add');
+
+  // updateComponent must validate the whole patch before applying any field.
+  const builder3 = createSceneBuilder();
+  builder3.registerTemplateDrawItems('box', [{ localRect: [0, 0, 10, 10], programFamily: 'vec-a' }]);
+  builder3.addComponent({ componentId: 'c', templateId: 'box', originX: 1, originY: 2, zIndex: 3 });
+  assert.throws(() => builder3.updateComponent('c', { originX: 42, zIndex: NaN }), RangeError);
+  assert.equal(builder3.getComponentInfo('c').originX, 1, 'rejected patch must not partially apply originX');
+  assert.equal(builder3.getComponentInfo('c').zIndex, 3, 'rejected patch must not partially apply zIndex');
+});
+
+test('adversarial template re-registration: shrink drops stale slots, grow never collides slots', () => {
+  const shrink = createSceneBuilder();
+  shrink.registerTemplateDrawItems('t', [
+    { localRect: [0, 0, 10, 10], programFamily: 'vec-a' },
+    { localRect: [20, 0, 10, 10], programFamily: 'vec-a' },
+  ]);
+  shrink.addComponent({ componentId: 'c', templateId: 't' });
+  shrink.commitFrame([0, 0, 800, 600]);
+  shrink.registerTemplateDrawItems('t', [{ localRect: [0, 0, 10, 10], programFamily: 'vec-a' }]);
+  const shrunk = shrink.commitFrame([0, 0, 800, 600]);
+  assert.deepEqual(shrunk.items.map((it) => it.id), ['c::t0'], 'shrunk template leaves exactly the live item');
+  assert.deepEqual([...shrunk.slotByteRanges.keys()], [0], 'dropped template index must not linger in slotByteRanges');
+
+  const grow = createSceneBuilder();
+  grow.registerTemplateDrawItems('t1', [{ localRect: [0, 0, 10, 10], programFamily: 'vec-a' }]);
+  grow.registerTemplateDrawItems('t2', [{ localRect: [0, 0, 10, 10], programFamily: 'vec-a' }]);
+  grow.addComponent({ componentId: 'c1', templateId: 't1' });
+  grow.addComponent({ componentId: 'c2', templateId: 't2' });
+  grow.commitFrame([0, 0, 800, 600]);
+  grow.registerTemplateDrawItems('t1', [
+    { localRect: [0, 0, 10, 10], programFamily: 'vec-a' },
+    { localRect: [20, 0, 10, 10], programFamily: 'vec-a' },
+    { localRect: [40, 0, 10, 10], programFamily: 'vec-a' },
+  ]);
+  const grown = grow.commitFrame([0, 0, 800, 600]);
+  assert.equal(grown.items.length, 4, 'grown template expands every component');
+  assert.equal(new Set(grown.items.map((it) => it.slotId)).size, 4, 'every live item owns a distinct slotId');
+  assert.equal(new Set(grown.items.map((it) => it.id)).size, 4, 'every live item owns a distinct id');
+
+  // An immediately-invalid re-registration must keep the previously working template.
+  const keep = createSceneBuilder();
+  keep.registerTemplateDrawItems('t', [{ localRect: [0, 0, 10, 10], programFamily: 'vec-a' }]);
+  keep.addComponent({ componentId: 'c', templateId: 't' });
+  keep.commitFrame([0, 0, 800, 600]);
+  assert.throws(
+    () => keep.registerTemplateDrawItems('t', [{
+      localRect: [0, 0, 10, 10],
+      programFamily: 'vec-a',
+      fieldBindings: [{ slotName: 'tint', kind: 'color', fieldByteOffset: VEC_OFFSETS.COLOR, defaultValue: [NaN, 0, 0, 1] }],
+    }]),
+    RangeError,
+  );
+  const kept = keep.commitFrame([0, 0, 800, 600]);
+  assert.deepEqual(kept.items.map((it) => it.id), ['c::t0'], 'failed re-registration leaves the old template working');
+  assert.equal(new Set(kept.items.map((it) => it.slotId)).size, kept.items.length);
+});
+
+test('adversarial alpha=0 hides items for every color representation', () => {
+  const mk = () => {
+    const b = createSceneBuilder();
+    b.registerTemplateDrawItems('u', [{
+      localRect: [0, 0, 40, 40],
+      programFamily: 'vec-a',
+      fieldBindings: [{ slotName: 'tint', kind: 'color', fieldByteOffset: VEC_OFFSETS.COLOR }],
+    }]);
+    b.addComponent({ componentId: 'c', templateId: 'u' });
+    return b;
+  };
+  for (const value of ['rgba(255,0,0,0)', '#ff000000', { r: 1, g: 0, b: 0, a: 0 }, [1, 0, 0, 0]]) {
+    const b = mk();
+    b.updateSlot('c', 'tint', value);
+    const frame = b.commitFrame([0, 0, 800, 600]);
+    assert.equal(frame.items[0].visible, false, `alpha=0 color ${JSON.stringify(value)} must hide the item`);
+    assert.equal(frame.stats.hiddenCount, 1, `alpha=0 color ${JSON.stringify(value)} counts as hidden`);
+  }
+  const shown = mk();
+  shown.updateSlot('c', 'tint', 'rgba(255,0,0,0.5)');
+  assert.equal(shown.commitFrame([0, 0, 800, 600]).items[0].visible, true, 'alpha>0 stays visible');
+});
+
+test('adversarial clip inputs are deep-copied so caller mutation cannot rewrite assembled clips', () => {
+  const entry = { rect: [0, 0, 100, 100], radii: 4 };
+  const b = createSceneBuilder();
+  b.registerTemplateDrawItems('t', [{ localRect: [0, 0, 10, 10], programFamily: 'vec-a' }]);
+  b.addComponent({ componentId: 'c', templateId: 't', parentClipChain: [entry] });
+  entry.rect[2] = 999;
+  entry.radii = 40;
+  const frame = b.commitFrame([0, 0, 800, 600]);
+  const chain = b.clipInterner.getChain(frame.items[0].clipSetId);
+  assert.equal(chain[0].rect[2], 100, 'mutating the caller rect array must not change the assembled clip');
+  assert.equal(chain[0].radii[0], 4, 'mutating the caller entry must not change the assembled radii');
+
+  const localEntry = { rect: [0, 0, 50, 50] };
+  const b2 = createSceneBuilder();
+  b2.registerTemplateDrawItems('t', [{ localRect: [0, 0, 10, 10], programFamily: 'vec-a', clipChainLocal: [localEntry] }]);
+  localEntry.rect[2] = 777;
+  b2.addComponent({ componentId: 'c', templateId: 't' });
+  const frame2 = b2.commitFrame([0, 0, 800, 600]);
+  assert.equal(b2.clipInterner.getChain(frame2.items[0].clipSetId)[0].rect[2], 50, 'template-local clip entries are copied at registration');
+});
+
+test('adversarial interner reads are immutable snapshots (getChain/getNumbers cannot poison the trie)', () => {
+  const interner = createNumericClipInterner();
+  const entry = { rect: [0, 0, 10, 10], radii: 4 };
+  const id = interner.internClipSet([entry]);
+  const chain = interner.getChain(id);
+  chain[0].numbers[1] = 9999;
+  const numbers = interner.getNumbers(id);
+  numbers[0] = 7;
+  assert.equal(interner.internClipSet([entry]), id, 'mutating returned numbers must not mint a new clipSetId');
+  assert.equal(interner.lookup([entry]), id, 'mutating returned numbers must not break lookup');
+  assert.equal(interner.getChain(id)[0].rect[2], 10, 'chain reads stay intact after attempted mutation');
+});
+
+test('adversarial markOriginDirty uploads the bytes currently in the pool at the right offset', () => {
+  const b = createSceneBuilder();
+  b.registerTemplateDrawItems('box', [{ localRect: [0, 0, 30, 30], programFamily: 'vec-a' }]);
+  b.addComponent({ componentId: 'c', templateId: 'box', originX: 10, originY: 20 });
+  b.commitFrame([0, 0, 800, 600]);
+  b.consumeUploads();
+  b.setOrigin('c', 99, 88);
+  b.markOriginDirty('c');
+  const uploads = b.consumeUploads();
+  assert.deepEqual(uploads.map((x) => ({ ...x })), [{ slotStart: 0, slotCount: 1, byteOffset: 32, byteLength: 8 }]);
+  const f32 = new Float32Array(b.poolBytes.buffer, b.poolBytes.byteOffset, 10);
+  assert.deepEqual([f32[8], f32[9]], [99, 88], 'origin bytes are synced into the pool before being marked dirty');
+
+  const tex = createSceneBuilder();
+  tex.registerTemplateDrawItems('tex', [{ localRect: [0, 0, 30, 30], programFamily: 'tex-b' }]);
+  tex.addComponent({ componentId: 'c', templateId: 'tex', originX: 5, originY: 6 });
+  tex.commitFrame([0, 0, 800, 600]);
+  tex.consumeUploads();
+  tex.markOriginDirty('c');
+  const texRanges = tex.uploadTracker.getDirtyRangesBySlot().get(0);
+  assert.deepEqual(texRanges, [[80, 88]], 'tex origin dirty span uses the TEX MAT_T_OP offset (80), not the vec offset (32)');
+});
+
+test('adversarial assembly is deterministic and idempotent at scale; empty scenes stay empty', () => {
+  const batchesA = buildUploadBatches(new Map([[3, [[0, 16]]], [1, [[32, 40]]], [2, [[0, 16]]]]));
+  const batchesB = buildUploadBatches(new Map([[2, [[0, 16]]], [1, [[32, 40]]], [3, [[0, 16]]]]));
+  assert.deepEqual(
+    batchesA.map((x) => ({ ...x })),
+    batchesB.map((x) => ({ ...x })),
+    'upload batches do not depend on Map insertion order',
+  );
+
+  const empty = createSceneBuilder();
+  const emptyFrame = empty.commitFrame([0, 0, 800, 600]);
+  assert.equal(emptyFrame.orderIndex.length, 0);
+  assert.equal(emptyFrame.stats.instanceCount, 0);
+  empty.registerTemplateDrawItems('empty', []);
+  empty.addComponent({ componentId: 'e', templateId: 'empty' });
+  assert.equal(empty.commitFrame([0, 0, 800, 600]).items.length, 0, 'empty template assembles to zero items');
+
+  const big = createSceneBuilder();
+  big.registerTemplateDrawItems('t', [
+    { localRect: [0, 0, 10, 10], programFamily: 'vec-a' },
+    { localRect: [20, 0, 10, 10], programFamily: 'vec-a' },
+  ]);
+  for (let i = 0; i < 1000; i += 1) {
+    big.addComponent({ componentId: `c${i}`, templateId: 't', originX: (i % 50) * 20, originY: Math.floor(i / 50) * 20 });
+  }
+  const first = big.commitFrame([0, 0, 1100, 500]);
+  const second = big.commitFrame([0, 0, 1100, 500]);
+  assert.equal(first.stats.instanceCount, 2000);
+  assert.deepEqual([...second.orderIndex], [...first.orderIndex], 'repeat commitFrame is idempotent');
+  assert.deepEqual(second.items.map((it) => it.id), first.items.map((it) => it.id), 'repeat assembly yields identical item ids');
+  assert.equal(big.consumeUploads().length, 0, 'a second commit with no changes uploads nothing new');
 });

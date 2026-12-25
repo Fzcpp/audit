@@ -157,20 +157,41 @@ function findEocd(buffer) {
     throw new ZipPackageError(`不是有效的 ZIP 文件（仅 ${buffer.length} 字节，小于 EOCD 最小 22 字节）`);
   }
   const minOffset = Math.max(0, buffer.length - EOCD_FIXED_SIZE - MAX_COMMENT_SIZE);
+  const candidates = [];
   for (let i = buffer.length - EOCD_FIXED_SIZE; i >= minOffset; i -= 1) {
     if (buffer.readUInt32LE(i) !== EOCD_SIGNATURE) continue;
     const commentLength = buffer.readUInt16LE(i + 20);
     if (i + EOCD_FIXED_SIZE + commentLength !== buffer.length) continue;
-    const totalEntries = buffer.readUInt16LE(i + 10);
-    const cdSize = buffer.readUInt32LE(i + 12);
-    const cdOffset = buffer.readUInt32LE(i + 16);
-    if (cdOffset !== 0xffffffff && cdSize !== 0xffffffff && cdOffset + cdSize !== i) continue;
-    if (totalEntries !== 0xffff && totalEntries > 0 && cdOffset + 4 <= buffer.length) {
-      if (buffer.readUInt32LE(cdOffset) !== CENTRAL_SIGNATURE) continue;
-    }
-    return i;
+    candidates.push(i);
   }
-  throw new ZipPackageError('找不到合法的 ZIP End of Central Directory (EOCD) 记录（文件截断、注释内含伪造 EOCD 或尾部有多余数据）');
+  if (candidates.length === 0) {
+    throw new ZipPackageError('找不到合法的 ZIP End of Central Directory (EOCD) 记录（文件截断、注释内含伪造 EOCD 或尾部有多余数据）');
+  }
+  // Candidates are scanned newest-first. A forged EOCD embedded in the archive
+  // comment also satisfies i + 22 + commentLength == buffer.length, so validate
+  // each candidate's central directory and prefer the earliest valid one: the
+  // real EOCD always precedes its comment, while a comment-embedded forgery
+  // points its central directory into the comment region itself.
+  const valid = candidates.filter((i) => isValidEocdCandidate(buffer, i));
+  if (valid.length === 0) {
+    throw new ZipPackageError('找不到合法的 ZIP End of Central Directory (EOCD) 记录（文件截断、注释内含伪造 EOCD 或尾部有多余数据）');
+  }
+  const chosen = Math.min(...valid);
+  if (chosen !== Math.max(...valid)) {
+    throw new ZipPackageError('ZIP 存在多个合法 EOCD 候选（疑似注释内伪造 EOCD 劫持中央目录），拒绝解析以防隐藏文件逃逸包体统计');
+  }
+  return chosen;
+}
+
+function isValidEocdCandidate(buffer, i) {
+  const totalEntries = buffer.readUInt16LE(i + 10);
+  const cdSize = buffer.readUInt32LE(i + 12);
+  const cdOffset = buffer.readUInt32LE(i + 16);
+  if (cdOffset !== 0xffffffff && cdSize !== 0xffffffff && cdOffset + cdSize !== i) return false;
+  if (totalEntries !== 0xffff && totalEntries > 0 && cdOffset + 4 <= buffer.length) {
+    if (buffer.readUInt32LE(cdOffset) !== CENTRAL_SIGNATURE) return false;
+  }
+  return true;
 }
 
 function readDirectoryMeta(buffer, eocdOffset) {

@@ -27,6 +27,7 @@ export const INTERP_INTEGER = 'integer';
  * (premultiplied zero -> straight zero), avoiding transparent-black fringes.
  */
 export function mixRgba(a, b, t, out4, premul = false) {
+  if (Number.isNaN(t)) throw new TypeError(`color progress must not be NaN (got ${String(t)})`);
   if (!out4 || out4.length < 4) {
     throw new RangeError('mixRgba: out4 must be an array or TypedArray of length >= 4');
   }
@@ -89,6 +90,7 @@ export function linearLightToSrgb(c) {
  * keywords rather than CSS <integer> numbers.
  */
 export function mixDiscrete(a, b, p) {
+  if (Number.isNaN(p)) throw new TypeError(`discrete progress must not be NaN (got ${String(p)})`);
   return p < 0.5 ? a : b;
 }
 
@@ -109,6 +111,7 @@ export const mixEnum = mixDiscrete;
  * `visibilityType` including easeInOutBack overshoot/undershoot checks.
  */
 export function mixVisibility(fromVal, toVal, p) {
+  if (Number.isNaN(p)) throw new TypeError(`visibility progress must not be NaN (got ${String(p)})`);
   const fromVisible = fromVal !== 0;
   const toVisible = toVal !== 0;
   if (fromVisible || toVisible) {
@@ -130,6 +133,7 @@ export function mixVisibility(fromVal, toVal, p) {
  * Between two non-`none` values (neither is `none`), ordinary discrete p >= 0.5 flip.
  */
 export function mixDisplay(fromVal, toVal, p) {
+  if (Number.isNaN(p)) throw new TypeError(`display progress must not be NaN (got ${String(p)})`);
   const fromNone = fromVal === 0;
   const toNone = toVal === 0;
   if (fromNone !== toNone) {
@@ -148,6 +152,7 @@ export function mixDisplay(fromVal, toVal, p) {
  * mixDiscrete (p >= 0.5 flip) instead — pass mode='discrete'/'enum' to interpolateValueByKind.
  */
 export function mixCssInteger(fromVal, toVal, p) {
+  if (Number.isNaN(p)) throw new TypeError(`integer progress must not be NaN (got ${String(p)})`);
   return Math.round((1 - p) * fromVal + p * toVal);
 }
 
@@ -157,6 +162,7 @@ export function interpolateByKind(fromVal, toVal, p, kind = INTERP_LINEAR) {
     case INTERP_LINEAR:
     case 'number':
     case 'float':
+      if (Number.isNaN(p)) throw new TypeError(`linear progress must not be NaN (got ${String(p)})`);
       return fromVal + (toVal - fromVal) * p;
     case INTERP_DISCRETE:
     case INTERP_ENUM:
@@ -344,7 +350,8 @@ function computeLinearOrDiscrete(track, p, localMs) {
     case INTERP_LINEAR:
     case 'number':
     case 'float':
-      if (localMs <= 0) return track.fromVal;
+      if (Number.isNaN(p)) throw new TypeError(`linear progress must not be NaN (got ${String(p)})`);
+      if (localMs < 0) return track.fromVal;
       if (localMs >= track.duration) return track.toVal;
       return track.fromVal + (track.toVal - track.fromVal) * p;
     case INTERP_VISIBILITY:
@@ -366,7 +373,9 @@ function computeLinearOrDiscrete(track, p, localMs) {
  * Timeline (CSS Transitions 1 §4):
  *   local = nowMs - (startTime + delay)
  *   - duration <= 0: fromVal while local < 0 (positive delay respected), toVal once local >= 0.
- *   - local <= 0 (before/at start time, i.e. during positive delay): hold `fromVal`.
+ *   - local < 0 (strictly before start time, i.e. during positive delay): hold `fromVal`;
+ *     at local == 0 the active phase begins, so jump-start/bump easings already read
+ *     as their jumped easing(0) value (CSS Easing 1 §2.3.1).
  *     With negative delay, local = -delay > 0 at nowMs = startTime -> pre-advanced immediately.
  *   - local >= duration: exact `toVal` (no easing overshoot residue at completion).
  *   - else: ease(local / duration) -> property interpolation rule for `kind`.
@@ -399,7 +408,7 @@ export class TransitionTrack {
     if (!Number.isFinite(nowMs)) throw new RangeError(`nowMs must be finite, got ${nowMs}`);
     const local = nowMs - (this.startTime + this.delay);
     if (this.duration <= 0) return local < 0 ? this.fromVal : this.toVal;
-    if (local <= 0) return this.fromVal;
+    if (local < 0) return this.fromVal;
     if (local >= this.duration) return this.toVal;
     return computeLinearOrDiscrete(this, this.easingFn(local / this.duration), local);
   }
@@ -507,7 +516,7 @@ export class ColorTransitionTrack {
     if (this.duration <= 0) {
       return mixRgba(this.from, this.to, local < 0 ? 0 : 1, out4, this.premul);
     }
-    if (local <= 0) {
+    if (local < 0) {
       out4[0] = this.from[0];
       out4[1] = this.from[1];
       out4[2] = this.from[2];

@@ -1,4 +1,4 @@
-import { readGlyphAdvanceFromSource, createKerningLookup } from './advance-cache.mjs';
+import { readGlyphAdvanceFromSource, createKerningLookup, numericOrUndefined } from './advance-cache.mjs';
 
 const DEFAULT_WHITE_SPACE = 'normal';
 
@@ -151,8 +151,24 @@ function makeKernLookupPositional(kerningResolver, kerningTableRaw, specAdvances
   // Fallback only when the ref was supplied as spec.advancesRef itself
   // (legacy makeKernLookup semantics): the cache/advanceTable/glyphAdvances
   // aliases resolve advances but never enabled the getKerning fallback.
-  if (specAdvancesRef != null && typeof specAdvancesRef === 'object' && specAdvancesRef.hasKerning && typeof specAdvancesRef.getKerning === 'function') {
-    return (left, right, fk) => specAdvancesRef.getKerning(fk !== undefined ? fk : fontKeyId, left, right);
+  // Guard the accessor reads too: a hostile hasKerning/getKerning getter
+  // must degrade to "no kern fallback", never escape penRun.
+  let kernFallbackOk = false;
+  try {
+    kernFallbackOk = specAdvancesRef != null && typeof specAdvancesRef === 'object'
+      && Boolean(specAdvancesRef.hasKerning)
+      && typeof specAdvancesRef.getKerning === 'function';
+  } catch {
+    kernFallbackOk = false;
+  }
+  if (kernFallbackOk) {
+    return (left, right, fk) => {
+      try {
+        return specAdvancesRef.getKerning(fk !== undefined ? fk : fontKeyId, left, right);
+      } catch {
+        return 0;
+      }
+    };
   }
   return null;
 }
@@ -254,11 +270,15 @@ function penRunCore(
   for (let i = 0; i < n; i += 1) {
     const cp = codePoints[i];
     let base;
-    if (advancesRef != null && typeof advancesRef !== 'function' && typeof advancesRef.resolveBaseAdvance === 'function') {
-      base = advancesRef.resolveBaseAdvance(fontKeyId, cp);
-    } else if (advancesRef != null) {
-      base = readGlyphAdvanceFromSource(advancesRef, fontKeyId, cp, -1, advanceResolverArg);
-    } else {
+    try {
+      if (advancesRef != null && typeof advancesRef !== 'function' && typeof advancesRef.resolveBaseAdvance === 'function') {
+        base = numericOrUndefined(advancesRef.resolveBaseAdvance(fontKeyId, cp));
+      } else if (advancesRef != null) {
+        base = readGlyphAdvanceFromSource(advancesRef, fontKeyId, cp, -1, advanceResolverArg);
+      } else {
+        base = undefined;
+      }
+    } catch {
       base = undefined;
     }
     if (typeof base === 'number' && Number.isFinite(base)) {
@@ -582,6 +602,58 @@ function unwrapPen(penOrResult) {
   return penOrResult;
 }
 
+function typedRangesOverlap(a, b) {
+  if (!a || !b || !a.buffer || a.buffer !== b.buffer) return false;
+  const aEnd = a.byteOffset + a.byteLength;
+  const bEnd = b.byteOffset + b.byteLength;
+  return a.byteOffset < bEnd && b.byteOffset < aEnd;
+}
+
+function penSharesOutBuffers(penObj, outObj) {
+  if (!penObj || !outObj) return false;
+  // Compare every previous-pen field against every out field: cross-field
+  // sharing (e.g. previousPen.x over out.widths) corrupts the diff just as
+  // same-field sharing does, because penRunCore overwrites all three out
+  // buffers through shared scratch roles during the run.
+  const prevFields = [penObj.codePoints, penObj.x, penObj.widths];
+  const outFields = [outObj.codePoints, outObj.x, outObj.widths];
+  for (let p = 0; p < prevFields.length; p += 1) {
+    for (let o = 0; o < outFields.length; o += 1) {
+      if (typedRangesOverlap(prevFields[p], outFields[o])) return true;
+    }
+  }
+  return false;
+}
+
+function penSharesOutBuffersSafe(penObj, outObj) {
+  try {
+    return penSharesOutBuffers(penObj, outObj);
+  } catch {
+    // A hostile previous-pen getter must not abort measurement: treat the
+    // buffers as shared so the snapshot fallback below runs (and itself
+    // degrades to the live pen if snapshotting throws).
+    return true;
+  }
+}
+
+function trySnapshotPen(pen) {
+  try {
+    return snapshotPen(pen);
+  } catch {
+    return null;
+  }
+}
+
+function snapshotPen(pen) {
+  return {
+    ...pen,
+    codePoints: pen.codePoints ? Uint32Array.from(pen.codePoints) : pen.codePoints,
+    x: pen.x ? Float32Array.from(pen.x) : pen.x,
+    widths: pen.widths ? Float32Array.from(pen.widths) : pen.widths,
+    advances: pen.widths ? Float32Array.from(pen.widths) : pen.advances,
+  };
+}
+
 function generationTag(pen) {
   return pen.epoch !== undefined ? pen.epoch : (pen.fontGeneration !== undefined ? pen.fontGeneration : undefined);
 }
@@ -839,6 +911,12 @@ export function measureSlotText(slotSpec, text, deps = {}) {
   const dirRtl = String(slot.direction !== undefined ? slot.direction : d.direction || '').toLowerCase() === 'rtl';
   const epochVal = epochNow !== undefined ? epochNow : slotEpoch;
 
+  const previousPenEarly = slot.previousPen ?? slot.prevPen ?? d.previousPen ?? d.prevPen;
+  const outBufEarly = slot.out ?? d.out;
+  const prevSnapshot = previousPenEarly && outBufEarly && penSharesOutBuffersSafe(previousPenEarly, outBufEarly)
+    ? trySnapshotPen(previousPenEarly)
+    : null;
+
   const pen = penRunCore(
     textStr,
     fontKeyId,
@@ -875,7 +953,7 @@ export function measureSlotText(slotSpec, text, deps = {}) {
     epochVal,
     slot.out ?? d.out,
   );
-  const previousPen = slot.previousPen ?? slot.prevPen ?? d.previousPen ?? d.prevPen;
+  const previousPen = prevSnapshot || (slot.previousPen ?? slot.prevPen ?? d.previousPen ?? d.prevPen);
   const previousPenMismatch = Boolean(previousPen && epochNow !== undefined && (
     (generationTag(previousPen) !== undefined && generationTag(previousPen) !== epochNow)
     || (previousPen.metricsRev !== undefined && metricsRevNow !== undefined && previousPen.metricsRev !== metricsRevNow)

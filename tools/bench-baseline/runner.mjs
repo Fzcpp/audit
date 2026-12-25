@@ -61,25 +61,39 @@ export function parseCli(argv) {
     reuseBuild: false,
     expectedBuildJsonPath: '',
   };
-  for (let i = 2; i < argv.length; i += 1) {
+  let i = 2;
+  const needValue = (flag) => {
+    if (i + 1 >= argv.length || String(argv[i + 1]).startsWith('--')) {
+      throw new Error(`参数 ${flag} 需要一个值`);
+    }
+    i += 1;
+    return argv[i];
+  };
+  const needNumber = (flag) => {
+    const raw = needValue(flag);
+    const v = Number(raw);
+    if (!Number.isFinite(v)) throw new Error(`参数 ${flag} 必须是有限数字，收到 ${raw}`);
+    return v;
+  };
+  for (; i < argv.length; i += 1) {
     const a = argv[i];
     if (a === '--smoke') out.mode = 'smoke';
     else if (a === '--reuse-build') out.reuseBuild = true;
-    else if (a === '--expected-build-json') out.expectedBuildJsonPath = argv[++i] || '';
+    else if (a === '--expected-build-json') out.expectedBuildJsonPath = needValue(a);
     else if (a === '--formal') out.mode = 'formal';
-    else if (a === '--json-out') out.jsonOut = argv[++i] || '';
-    else if (a === '--build-out') out.buildOut = argv[++i] || '';
-    else if (a === '--typora-root') out.typoraRoot = argv[++i] || '';
-    else if (a === '--games-root') out.gamesRoot = argv[++i] || '';
-    else if (a === '--chrome') out.chromePath = argv[++i] || '';
-    else if (a === '--token') out.token = argv[++i] || '';
-    else if (a === '--lock-pid') out.lockPid = Number(argv[++i] || 0);
-    else if (a === '--chrome-lock-path') out.chromeLockPath = argv[++i] || '';
-    else if (a === '--cold-pairs') out.coldPairs = Number(argv[++i] || 8);
-    else if (a === '--steady-pairs') out.steadyPairs = Number(argv[++i] || 8);
-    else if (a === '--steady-cycles') out.steadyCycles = Number(argv[++i] || 2);
-    else if (a === '--trace-pairs') out.tracePairs = Number(argv[++i] || 2);
-    else if (a === '--seed') out.seed = Number(argv[++i] || 1592594996);
+    else if (a === '--json-out') out.jsonOut = needValue(a);
+    else if (a === '--build-out') out.buildOut = needValue(a);
+    else if (a === '--typora-root') out.typoraRoot = needValue(a);
+    else if (a === '--games-root') out.gamesRoot = needValue(a);
+    else if (a === '--chrome') out.chromePath = needValue(a);
+    else if (a === '--token') out.token = needValue(a);
+    else if (a === '--lock-pid') out.lockPid = needNumber(a);
+    else if (a === '--chrome-lock-path') out.chromeLockPath = needValue(a);
+    else if (a === '--cold-pairs') out.coldPairs = needNumber(a);
+    else if (a === '--steady-pairs') out.steadyPairs = needNumber(a);
+    else if (a === '--steady-cycles') out.steadyCycles = needNumber(a);
+    else if (a === '--trace-pairs') out.tracePairs = needNumber(a);
+    else if (a === '--seed') out.seed = needNumber(a);
     else if (a === '--skip-trace-diagnostic') out.skipTraceDiagnostic = true;
     else throw new Error(`未知参数: ${a}`);
   }

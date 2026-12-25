@@ -393,6 +393,9 @@ export function readKernelSoa(source, options = {}) {
 
   const nodeKeysCol = isArrayLikeSequence(soa.nodeKeys) ? soa.nodeKeys
     : (isArrayLikeSequence(soa.keys) ? soa.keys : null);
+  if (nodeKeysCol && nodeKeysCol.length < boxCount) {
+    throw new RangeError(`readKernelSoa: column nodeKeys length ${nodeKeysCol.length} < boxCount ${boxCount}`);
+  }
   const nodeIdsCol = isArrayLikeSequence(soa.nodeIds) ? soa.nodeIds
     : (isArrayLikeSequence(soa.boxIds) ? soa.boxIds : null);
 
@@ -547,11 +550,17 @@ export function resolveSoaMapping(source, mappingInput, options = {}) {
   }
 
   const claimedPoolSlots = new Map();
-  const claimedByNodeKey = new Map();
   const slotReassignments = [];
   const slotConflicts = [];
 
   const inBounds = (slot) => Number.isInteger(slot) && slot >= 0 && (capacitySlots === null || slot < capacitySlots);
+
+  // Slot claims are per-ROW so duplicate nodeKeys from fn/resolver mappings or malformed SoA
+  // never alias onto one pool slot. SlotCache still reads/writes the shared nodeKey slot
+  // (first resolved row wins the cache write) for stable-slot callers.
+  const claimedByPre = new Map();
+  const cachedSlotsUsedByCache = new Set();
+  for (const pre of preEntries) pre.claimKey = Symbol('soaRow');
 
   // Pass 1: assign non-conflicting explicit slots first so auto claims never steal them.
   for (const pre of preEntries) {
@@ -564,22 +573,23 @@ export function resolveSoaMapping(source, mappingInput, options = {}) {
       continue;
     }
     if (pre.explicitSlot !== undefined && inBounds(pre.explicitSlot) && !claimedPoolSlots.has(pre.explicitSlot)) {
-      claimedPoolSlots.set(pre.explicitSlot, pre.nodeKey);
-      claimedByNodeKey.set(pre.nodeKey, pre.explicitSlot);
+      claimedPoolSlots.set(pre.explicitSlot, pre.claimKey);
+      claimedByPre.set(pre, pre.explicitSlot);
     }
   }
 
   // Pass 2: assign auto (or conflicted explicit) slots.
   for (const pre of preEntries) {
     if (pre.overflowReason) continue;
-    if (claimedByNodeKey.get(pre.nodeKey) === pre.explicitSlot && pre.explicitSlot !== undefined) continue;
+    if (claimedByPre.get(pre) === pre.explicitSlot && pre.explicitSlot !== undefined) continue;
 
     const key = pre.nodeKey;
     const hadExplicit = pre.rawExplicit !== undefined;
     const cached = slotCache && slotCache.has(key) ? slotCache.get(key) : undefined;
     const preferCached = !hadExplicit && inBounds(cached)
       && !claimedPoolSlots.has(cached)
-      && !reservedSlots.has(cached);
+      && !reservedSlots.has(cached)
+      && !cachedSlotsUsedByCache.has(cached);
     let chosen = preferCached ? cached : null;
     if (chosen === null) {
       let candidate = firstSlotIndex;
@@ -594,7 +604,10 @@ export function resolveSoaMapping(source, mappingInput, options = {}) {
 
     if (chosen === null || chosen === undefined) {
       pre.overflowReason = hadExplicit ? 'slot-conflict-no-free-slot' : 'no-free-slot-in-capacity';
-      if (hadExplicit) slotConflicts.push({ nodeKey: key, requestedSlot: pre.explicitSlot, holderKey: claimedPoolSlots.get(pre.explicitSlot) ?? null });
+      if (hadExplicit) {
+        const holder = preEntries.find((p) => p.claimKey === claimedPoolSlots.get(pre.explicitSlot));
+        slotConflicts.push({ nodeKey: key, requestedSlot: pre.explicitSlot, holderKey: holder ? holder.nodeKey : null });
+      }
       continue;
     }
 
@@ -602,12 +615,14 @@ export function resolveSoaMapping(source, mappingInput, options = {}) {
       slotReassignments.push({ nodeKey: key, fromSlot: pre.explicitSlot, toSlot: chosen, reason: pre.explicitSlot >= 0 ? 'slot-conflict' : 'invalid-explicit-slot' });
       slotConflicts.push({ nodeKey: key, requestedSlot: pre.explicitSlot, resolvedSlot: chosen });
     }
-    claimedPoolSlots.set(chosen, key);
-    claimedByNodeKey.set(key, chosen);
-    if (slotCache) slotCache.set(key, chosen);
+    claimedPoolSlots.set(chosen, pre.claimKey);
+    claimedByPre.set(pre, chosen);
+    if (slotCache && !cachedSlotsUsedByCache.has(chosen) && !slotCache.has(key)) slotCache.set(key, chosen);
+    cachedSlotsUsedByCache.add(chosen);
   }
 
   const resolved = [];
+  const slotCacheWritten = new Set();
   const claimedSlotIds = new Map();
   let overflowCountFromSlots = 0;
 
@@ -627,17 +642,20 @@ export function resolveSoaMapping(source, mappingInput, options = {}) {
       });
       continue;
     }
-    const slotIndexInPool = claimedByNodeKey.get(pre.nodeKey);
+    const slotIndexInPool = claimedByPre.get(pre);
     let slotId = pre.spec.slotId !== undefined && pre.spec.slotId !== null
       ? requireNonNegativeInt(pre.spec.slotId, 'spec.slotId')
       : slotIndexInPool;
-    if (claimedSlotIds.has(slotId) && claimedSlotIds.get(slotId) !== pre.nodeKey) {
+    if (claimedSlotIds.has(slotId) && claimedSlotIds.get(slotId) !== pre.claimKey) {
       let alt = slotIndexInPool;
       while (claimedSlotIds.has(alt)) alt += 1;
       slotId = alt;
     }
-    if (slotCache) slotCache.set(pre.nodeKey, slotIndexInPool);
-    claimedSlotIds.set(slotId, pre.nodeKey);
+    if (slotCache && !slotCacheWritten.has(pre.nodeKey)) {
+      slotCacheWritten.add(pre.nodeKey);
+      slotCache.set(pre.nodeKey, slotIndexInPool);
+    }
+    claimedSlotIds.set(slotId, pre.claimKey);
     resolved.push({
       soaIndex: pre.soaIndex,
       nodeKey: pre.nodeKey,

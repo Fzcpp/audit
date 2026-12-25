@@ -116,6 +116,10 @@ export class TierController {
   recordTier(handle, tier, reasonCode = 0) {
     assertTier(tier);
     assertReasonCode(reasonCode);
+    const now = this.clock();
+    if (typeof now !== 'number' || !Number.isFinite(now)) {
+      throw new TypeError(`TierController: clock must return a finite number, got ${String(now)}`);
+    }
     const state = this._ensure(handle);
     const previous = state.currentTier;
     if (tier === 1) this.metrics.tierCounts.l1 += 1;
@@ -137,10 +141,6 @@ export class TierController {
       this.metrics.recordFallback(effectiveReason);
       state.l3FallbackCount += 1;
       state.l3ReasonCounts[effectiveReason] += 1;
-      const now = this.clock();
-      if (typeof now !== 'number' || !Number.isFinite(now)) {
-        throw new TypeError(`TierController: clock must return a finite number, got ${String(now)}`);
-      }
       state.timestamps[state.ringPtr] = now;
       state.ringPtr = (state.ringPtr + 1) % L3_RING_SIZE;
       const eventsInWindow = countInWindow(state, now);

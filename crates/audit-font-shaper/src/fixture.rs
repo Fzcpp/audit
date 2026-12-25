@@ -60,6 +60,160 @@ pub fn build_cmap_format4() -> Vec<u8> {
     cmap
 }
 
+fn build_cmap_with_single_format(format: u16, subtable: &[u8]) -> Vec<u8> {
+    let mut cmap = Vec::new();
+    push_u16(&mut cmap, 0);
+    push_u16(&mut cmap, 2);
+    push_u16(&mut cmap, 0);
+    push_u16(&mut cmap, 3);
+    push_u32(&mut cmap, 20);
+    push_u16(&mut cmap, 3);
+    push_u16(&mut cmap, 1);
+    push_u32(&mut cmap, 20);
+    let _ = format;
+    cmap.extend_from_slice(subtable);
+    cmap
+}
+
+pub fn build_cmap_format0() -> Vec<u8> {
+    let mut sub = Vec::new();
+    push_u16(&mut sub, 0);
+    push_u16(&mut sub, 262);
+    push_u16(&mut sub, 0);
+    for _ in 0..256 {
+        sub.push(0);
+    }
+    sub[6 + 65] = 1;
+    sub[6 + 86] = 2;
+    assert_eq!(sub.len(), 262);
+    build_cmap_with_single_format(0, &sub)
+}
+
+pub fn build_cmap_format6() -> Vec<u8> {
+    let mut sub = Vec::new();
+    push_u16(&mut sub, 6);
+    push_u16(&mut sub, 14);
+    push_u16(&mut sub, 0);
+    push_u16(&mut sub, 65);
+    push_u16(&mut sub, 2);
+    push_u16(&mut sub, 1);
+    push_u16(&mut sub, 2);
+    assert_eq!(sub.len(), 14);
+    build_cmap_with_single_format(6, &sub)
+}
+
+pub fn build_gsub_liga_and_ccmp() -> Vec<u8> {
+    // Glyphs in the minimal fixture: 0=.notdef 1=A(65) 2=V(86) 3=CJK, plus a ligature glyph 4
+    // appended by build_minimal_ttf_with_gsub (hmtx has 5 advances there).
+    // GSUB feature 0 (liga, lookup 0=Ligature): f -> glyph(lig) with components [1,2]
+    // i.e. 'A' followed by 'V' shapes into ligature glyph 4 (advance differs from 1+2).
+    // GSUB feature 1 (ccmp, lookup 1=Context Format1): coverage [1], rule input [2]
+    // i.e. 'A' followed by 'V' also has a contextual rule -- ligature wins by order in the
+    // checker (liga is checked first at each start), yielding code 41 for "AV" and the
+    // contextual code is exercised with a font that only carries ccmp (see below).
+    // ScriptList: 'dflt' -> LangSys at 4, features [0 = ccmp, 1 = liga]
+    let mut script_list = Vec::new();
+    push_u16(&mut script_list, 1);
+    script_list.extend_from_slice(b"dflt");
+    push_u16(&mut script_list, 8);
+    push_u16(&mut script_list, 4);
+    push_u16(&mut script_list, 0);
+    push_u16(&mut script_list, 0);
+    push_u16(&mut script_list, 0xFFFF);
+    push_u16(&mut script_list, 2);
+    push_u16(&mut script_list, 0);
+    push_u16(&mut script_list, 1);
+    assert_eq!(script_list.len(), 22);
+
+    // FeatureList: record 0 'ccmp' -> feature table at 14 (lookup 1, Context);
+    // record 1 'liga' -> feature table at 20 (lookup 0, Ligature).
+    let mut feature_list = Vec::new();
+    push_u16(&mut feature_list, 2);
+    feature_list.extend_from_slice(b"ccmp");
+    push_u16(&mut feature_list, 14);
+    feature_list.extend_from_slice(b"liga");
+    push_u16(&mut feature_list, 20);
+    // feature 0 table (ccmp): params, count=1, lookup=1
+    push_u16(&mut feature_list, 0);
+    push_u16(&mut feature_list, 1);
+    push_u16(&mut feature_list, 1);
+    // feature 1 table (liga): params, count=1, lookup=0
+    push_u16(&mut feature_list, 0);
+    push_u16(&mut feature_list, 1);
+    push_u16(&mut feature_list, 0);
+    assert_eq!(feature_list.len(), 26);
+
+    // Lookup 0: LigatureSubstitution Format1, coverage [1] at 8, LigatureSet at 14:
+    //   set: count=1, ligatureOffset=4 (record at set+4); record: glyph=4, componentCount=2, components=[2]
+    let mut lig_sub = Vec::new();
+    push_u16(&mut lig_sub, 1);
+    push_u16(&mut lig_sub, 8);
+    push_u16(&mut lig_sub, 1);
+    push_u16(&mut lig_sub, 14);
+    push_u16(&mut lig_sub, 1);
+    push_u16(&mut lig_sub, 1);
+    push_u16(&mut lig_sub, 1);
+    push_u16(&mut lig_sub, 1);
+    push_u16(&mut lig_sub, 4);
+    push_u16(&mut lig_sub, 4);
+    push_u16(&mut lig_sub, 2);
+    push_u16(&mut lig_sub, 2);
+    assert_eq!(lig_sub.len(), 24);
+
+    let mut lookup0 = Vec::new();
+    push_u16(&mut lookup0, 4);
+    push_u16(&mut lookup0, 0);
+    push_u16(&mut lookup0, 1);
+    push_u16(&mut lookup0, 8);
+    lookup0.extend_from_slice(&lig_sub);
+    assert_eq!(lookup0.len(), 32);
+
+    // Lookup 1: ContextLookup Format1, coverage [1] at 8, RuleSet at 14:
+    //   set: count=1, ruleOffset=4; rule: inputCount=2, lookupCount=0, input=[2]
+    let mut ctx_sub = Vec::new();
+    push_u16(&mut ctx_sub, 1);
+    push_u16(&mut ctx_sub, 8);
+    push_u16(&mut ctx_sub, 1);
+    push_u16(&mut ctx_sub, 14);
+    push_u16(&mut ctx_sub, 1);
+    push_u16(&mut ctx_sub, 1);
+    push_u16(&mut ctx_sub, 1);
+    push_u16(&mut ctx_sub, 1);
+    push_u16(&mut ctx_sub, 4);
+    push_u16(&mut ctx_sub, 2);
+    push_u16(&mut ctx_sub, 0);
+    push_u16(&mut ctx_sub, 2);
+    assert_eq!(ctx_sub.len(), 24);
+
+    let mut lookup1 = Vec::new();
+    push_u16(&mut lookup1, 5);
+    push_u16(&mut lookup1, 0);
+    push_u16(&mut lookup1, 1);
+    push_u16(&mut lookup1, 8);
+    lookup1.extend_from_slice(&ctx_sub);
+    assert_eq!(lookup1.len(), 32);
+
+    let mut lookup_list = Vec::new();
+    push_u16(&mut lookup_list, 2);
+    push_u16(&mut lookup_list, 6);
+    push_u16(&mut lookup_list, 38);
+    lookup_list.extend_from_slice(&lookup0);
+    lookup_list.extend_from_slice(&lookup1);
+    assert_eq!(lookup_list.len(), 70);
+
+    let mut gsub = Vec::new();
+    push_u16(&mut gsub, 1);
+    push_u16(&mut gsub, 0);
+    push_u16(&mut gsub, 10);
+    push_u16(&mut gsub, 32);
+    push_u16(&mut gsub, 58);
+    gsub.extend_from_slice(&script_list);
+    gsub.extend_from_slice(&feature_list);
+    gsub.extend_from_slice(&lookup_list);
+    assert_eq!(gsub.len(), 128);
+    gsub
+}
+
 pub fn build_kern_format0() -> Vec<u8> {
     let mut kern = Vec::new();
     push_u16(&mut kern, 0); // version (OpenType)
@@ -292,6 +446,45 @@ pub fn build_minimal_ttf_with_options(
 
 pub fn build_minimal_ttf() -> Vec<u8> {
     build_minimal_ttf_with_options(1000, true, false)
+}
+
+pub fn build_minimal_ttf_with_gsub() -> Vec<u8> {
+    let mut tables = vec![
+        (*b"cmap", build_cmap_format4()),
+        (*b"glyf", Vec::new()),
+        (*b"GSUB", build_gsub_liga_and_ccmp()),
+        (*b"head", build_head(1000)),
+        (*b"hhea", build_hhea(800, -200, 0, 5)),
+        (*b"hmtx", {
+            let mut hmtx = build_hmtx();
+            push_u16(&mut hmtx, 400);
+            push_i16(&mut hmtx, 0);
+            hmtx
+        }),
+        (*b"loca", build_loca(5)),
+        (*b"maxp", build_maxp(5)),
+        (*b"kern", build_kern_format0()),
+    ];
+    tables.dedup_by(|a, b| a.0 == b.0);
+    build_sfnt_with_tables(tables, 0)
+}
+
+pub fn build_minimal_ttf_with_cmap_format(format: u16) -> Vec<u8> {
+    let cmap = match format {
+        0 => build_cmap_format0(),
+        6 => build_cmap_format6(),
+        _ => build_cmap_format4(),
+    };
+    let tables = vec![
+        (*b"cmap", cmap),
+        (*b"glyf", Vec::new()),
+        (*b"head", build_head(1000)),
+        (*b"hhea", build_hhea(800, -200, 0, 4)),
+        (*b"hmtx", build_hmtx()),
+        (*b"loca", build_loca(4)),
+        (*b"maxp", build_maxp(4)),
+    ];
+    build_sfnt_with_tables(tables, 0)
 }
 
 pub fn build_minimal_ttc() -> Vec<u8> {

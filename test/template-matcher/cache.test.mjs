@@ -120,3 +120,74 @@ test('normalizeMatchCacheKey 对键顺序不同的同值对象生成相同规范
   assert.equal(normalizeMatchCacheKey(k1), normalizeMatchCacheKey(k2));
   assert.notEqual(normalizeMatchCacheKey({ a: 1 }), normalizeMatchCacheKey({ a: 2 }));
 });
+test('M131 对抗回归：原始类型键按类型区分不碰撞（number/string/boolean/null/bigint/symbol）', () => {
+  const cache = createMatchCache();
+  cache.set(1, 'number-1');
+  assert.equal(cache.get('1'), undefined, "数值键 1 不得与字符串键 '1' 碰撞");
+  cache.set('1', 'string-1');
+  assert.equal(cache.get(1), 'number-1');
+  assert.equal(cache.get('1'), 'string-1');
+
+  const cBool = createMatchCache();
+  cBool.set(true, 'bool-true');
+  assert.equal(cBool.get('true'), undefined);
+  cBool.set(false, 'bool-false');
+  assert.equal(cBool.get(true), 'bool-true');
+  assert.equal(cBool.get(false), 'bool-false');
+
+  const cNull = createMatchCache();
+  cNull.set(null, 'null-val');
+  assert.equal(cNull.get('null'), undefined);
+  assert.equal(cNull.get(null), 'null-val');
+
+  const cBig = createMatchCache();
+  cBig.set(1n, 'bigint-1');
+  assert.equal(cBig.get(1), undefined, 'bigint 键不得与 number 键碰撞');
+  assert.equal(cBig.get(1n), 'bigint-1');
+
+  const s1 = Symbol('k');
+  const s2 = Symbol('k');
+  const cSym = createMatchCache({ maxEntries: 2 });
+  cSym.set(s1, 'sym1');
+  cSym.set(s2, 'sym2');
+  assert.equal(cSym.get(s1), 'sym1');
+  assert.equal(cSym.get(s2), 'sym2', '不同 Symbol 实例不得碰撞（同描述也不等同）');
+  assert.equal(cSym.stats().size, 0, 'Symbol 键不占 LRU Map 容量');
+
+  assert.notEqual(normalizeMatchCacheKey(1), normalizeMatchCacheKey('1'));
+  assert.notEqual(normalizeMatchCacheKey(1), normalizeMatchCacheKey(1n));
+  assert.notEqual(normalizeMatchCacheKey(null), normalizeMatchCacheKey('null'));
+  assert.notEqual(normalizeMatchCacheKey(true), normalizeMatchCacheKey('true'));
+});
+
+test('M131 对抗回归：嵌套非有限数/-0/Date/RegExp/符号键不碰撞', () => {
+  assert.notEqual(normalizeMatchCacheKey({ x: NaN }), normalizeMatchCacheKey({ x: null }));
+  assert.notEqual(normalizeMatchCacheKey({ x: Infinity }), normalizeMatchCacheKey({ x: null }));
+  assert.notEqual(normalizeMatchCacheKey({ x: -Infinity }), normalizeMatchCacheKey({ x: Infinity }));
+  assert.notEqual(normalizeMatchCacheKey({ x: -0 }), normalizeMatchCacheKey({ x: 0 }));
+  assert.notEqual(normalizeMatchCacheKey({ d: new Date(0) }), normalizeMatchCacheKey({ d: new Date(1000) }));
+  assert.notEqual(normalizeMatchCacheKey({ d: new Date(0) }), normalizeMatchCacheKey({ d: {} }));
+  assert.notEqual(normalizeMatchCacheKey({ r: /a/g }), normalizeMatchCacheKey({ r: /a/i }));
+  assert.notEqual(normalizeMatchCacheKey({ r: /a/g }), normalizeMatchCacheKey({ r: {} }));
+  const symKey = Symbol('variant');
+  assert.notEqual(
+    normalizeMatchCacheKey({ a: 1, [symKey]: 'x' }),
+    normalizeMatchCacheKey({ a: 1 }),
+    '符号键属性不得被静默忽略',
+  );
+  assert.equal(
+    normalizeMatchCacheKey({ s: new Set([1, 2]) }),
+    normalizeMatchCacheKey({ s: new Set([2, 1]) }),
+    'Set 插入序无关保持（同值集合同键）',
+  );
+  assert.equal(
+    normalizeMatchCacheKey({ m: new Map([['a', 1], ['b', 2]]) }),
+    normalizeMatchCacheKey({ m: new Map([['b', 2], ['a', 1]]) }),
+    'Map 插入序无关保持（同值映射同键）',
+  );
+
+  const viaNormalize = createMatchCache({ normalizeKey: (k) => k });
+  viaNormalize.set({ x: NaN }, 'nan-val');
+  assert.equal(viaNormalize.get({ x: Infinity }), undefined, 'normalizeKey 路径同样区分 NaN/Infinity');
+  assert.equal(viaNormalize.get({ x: NaN }), 'nan-val');
+});

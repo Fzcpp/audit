@@ -73,6 +73,33 @@ function clamp01(v) {
   return n < 0 ? 0 : (n > 1 ? 1 : n);
 }
 
+const REPLACEMENT_CODE_POINT = 0xfffd;
+
+function normalizeSurrogateCodePoint(cp) {
+  return cp >= 0xd800 && cp <= 0xdfff ? REPLACEMENT_CODE_POINT : cp;
+}
+
+function sanitizeLoneSurrogates(text) {
+  let out = '';
+  for (let i = 0; i < text.length; i += 1) {
+    const unit = text.charCodeAt(i);
+    if (unit >= 0xd800 && unit <= 0xdbff) {
+      const next = i + 1 < text.length ? text.charCodeAt(i + 1) : 0;
+      if (next >= 0xdc00 && next <= 0xdfff) {
+        out += text[i] + text[i + 1];
+        i += 1;
+      } else {
+        out += '\uFFFD';
+      }
+    } else if (unit >= 0xdc00 && unit <= 0xdfff) {
+      out += '\uFFFD';
+    } else {
+      out += text[i];
+    }
+  }
+  return out;
+}
+
 function parseCssColorString(str, out, outOffset) {
   const s = str.trim().toLowerCase();
   if (s === 'white') { out[outOffset] = 1; out[outOffset + 1] = 1; out[outOffset + 2] = 1; out[outOffset + 3] = 1; return out; }
@@ -80,14 +107,14 @@ function parseCssColorString(str, out, outOffset) {
   if (s === 'transparent') { out[outOffset] = 0; out[outOffset + 1] = 0; out[outOffset + 2] = 0; out[outOffset + 3] = 0; return out; }
   if (s[0] === '#') {
     const hex = s.slice(1);
-    if (hex.length === 3 || hex.length === 4) {
+    if (/^[0-9a-f]+$/.test(hex) && (hex.length === 3 || hex.length === 4)) {
       out[outOffset] = parseInt(hex[0] + hex[0], 16) / 255;
       out[outOffset + 1] = parseInt(hex[1] + hex[1], 16) / 255;
       out[outOffset + 2] = parseInt(hex[2] + hex[2], 16) / 255;
       out[outOffset + 3] = hex.length === 4 ? parseInt(hex[3] + hex[3], 16) / 255 : 1;
       return out;
     }
-    if (hex.length === 6 || hex.length === 8) {
+    if (/^[0-9a-f]+$/.test(hex) && (hex.length === 6 || hex.length === 8)) {
       out[outOffset] = parseInt(hex.slice(0, 2), 16) / 255;
       out[outOffset + 1] = parseInt(hex.slice(2, 4), 16) / 255;
       out[outOffset + 2] = parseInt(hex.slice(4, 6), 16) / 255;
@@ -130,12 +157,26 @@ export function writeColorRgba(color, out, outOffset = 0) {
     } else {
       r = color.r; g = color.g; b = color.b; a = color.a !== undefined ? color.a : 1;
     }
-    const maxRgb = Math.max(Number(r), Number(g), Number(b));
-    const scale = maxRgb > 1.0001 ? 1 / 255 : 1;
-    out[outOffset] = finiteOr(Number(r) * scale, 1);
-    out[outOffset + 1] = finiteOr(Number(g) * scale, 1);
-    out[outOffset + 2] = finiteOr(Number(b) * scale, 1);
-    out[outOffset + 3] = a !== undefined && Number.isFinite(Number(a)) ? Number(a) : 1;
+    const finiteRgb = [r, g, b].map((v) => {
+      const n = Number(v);
+      return Number.isFinite(n) ? n : 0;
+    });
+    const maxRgb = Math.max(...finiteRgb);
+    const minRgb = Math.min(...finiteRgb);
+    // Byte-range contract (pinned by M134-C4/C5/C6): integer typed views are
+    // always byte range; any input whose RGB looks byte-range (max > 1.0001,
+    // min >= 0, the legacy heuristic) scales all four channels by 1/255.
+    // Otherwise channels are already 0..1 floats and only clamp.
+    const isIntView = ArrayBuffer.isView(color)
+      && !(color instanceof Float32Array)
+      && !(color instanceof Float64Array)
+      && !(typeof Float16Array !== 'undefined' && color instanceof Float16Array);
+    const byteRange = isIntView || (maxRgb > 1.0001 && minRgb >= 0);
+    const scale = byteRange ? 1 / 255 : 1;
+    out[outOffset] = clamp01(finiteOr(Number(r) * scale, 1));
+    out[outOffset + 1] = clamp01(finiteOr(Number(g) * scale, 1));
+    out[outOffset + 2] = clamp01(finiteOr(Number(b) * scale, 1));
+    out[outOffset + 3] = a !== undefined && Number.isFinite(Number(a)) ? clamp01(Number(a) * scale) : 1;
     return out;
   }
   out[outOffset] = 1; out[outOffset + 1] = 1; out[outOffset + 2] = 1; out[outOffset + 3] = 1;
@@ -221,7 +262,7 @@ export function resolveSizeBucketPx(glyphProvider, fontSizePx, explicitSizeBucke
 export function lookupGlyphEntry(provider, fontKeyId, codePoint, sizeBucketPx = 0, allowFallbackBucket = true) {
   if (!provider) return null;
   const cp = normalizeCodePoint(codePoint);
-  const cpArg = cp >= 0 ? cp : codePoint;
+  const cpArg = cp >= 0 ? normalizeSurrogateCodePoint(cp) : codePoint;
 
   const getters = ['getGlyph', 'getGlyphUv', 'glyphUv', 'getEntry', 'lookup', 'find', 'getGlyphInfo', 'glyph'];
   for (let i = 0; i < getters.length; i += 1) {
@@ -285,8 +326,9 @@ export function lookupGlyphEntry(provider, fontKeyId, codePoint, sizeBucketPx = 
 
 export function resolveCharAdvance(provider, fontKeyId, codePoint, sizeBucketPx = 0) {
   if (!provider) return undefined;
-  const cp = normalizeCodePoint(codePoint);
-  if (cp < 0) return undefined;
+  const rawCp = normalizeCodePoint(codePoint);
+  if (rawCp < 0) return undefined;
+  const cp = normalizeSurrogateCodePoint(rawCp);
 
   const methodNames = ['resolveBaseAdvance', 'getCharAdvance', 'getAdvance'];
   for (let i = 0; i < methodNames.length; i += 1) {
@@ -390,9 +432,11 @@ function safeCallAdvanceFn(fn, fontKeyId, cp) {
 
 export function resolveKernDelta(provider, fontKeyId, leftCp, rightCp) {
   if (!provider) return 0;
-  const left = normalizeCodePoint(leftCp);
-  const right = normalizeCodePoint(rightCp);
-  if (left < 0 || right < 0) return 0;
+  const rawLeft = normalizeCodePoint(leftCp);
+  const rawRight = normalizeCodePoint(rightCp);
+  if (rawLeft < 0 || rawRight < 0) return 0;
+  const left = normalizeSurrogateCodePoint(rawLeft);
+  const right = normalizeSurrogateCodePoint(rawRight);
 
   if (typeof provider.getKerning === 'function') {
     try {
@@ -579,7 +623,7 @@ export function normalizeGlyphUvRecord(raw, defaults = {}) {
   const rawPage = entry.atlasPage !== undefined ? entry.atlasPage
     : (entry.page !== undefined && Number.isInteger(entry.page) ? entry.page
       : (entry.texLayer !== undefined ? entry.texLayer : defaults.atlasPage));
-  const atlasPage = Math.max(0, Math.trunc(finiteOr(Number(rawPage), 0)));
+  const atlasPage = Math.min(0xffff, Math.max(0, Math.trunc(finiteOr(Number(rawPage), 0))));
 
   const texMode = entry.texMode !== undefined ? Math.trunc(Number(entry.texMode)) : (defaults.texMode !== undefined ? defaults.texMode : TEX_MODE.WHITE_ALPHA_MASK);
   const texSubFlags = entry.texSubFlags !== undefined ? Math.trunc(Number(entry.texSubFlags)) : (defaults.texSubFlags || 0);
@@ -592,7 +636,7 @@ export function normalizeGlyphUvRecord(raw, defaults = {}) {
     bearingX, bearingY,
     advance: advance !== undefined ? advance : widthPx,
     atlasPage,
-    texLayer: entry.texLayer !== undefined ? Number(entry.texLayer) : atlasPage,
+    texLayer: entry.texLayer !== undefined ? Math.min(0xffff, Math.max(0, Math.trunc(finiteOr(Number(entry.texLayer), atlasPage)))) : atlasPage,
     texWidth: safeTexW,
     texHeight: safeTexH,
     texMode,
@@ -825,7 +869,7 @@ export function packTextRun(spec = {}, glyphProvider, options = {}) {
   if (spec == null || typeof spec !== 'object') spec = {};
   if (options == null || typeof options !== 'object') options = {};
 
-  const text = (spec.text == null ? '' : String(spec.text)).replace(/\r\n/g, '\n').replace(/\r/g, '\n');
+  const text = sanitizeLoneSurrogates(spec.text == null ? '' : String(spec.text)).replace(/\r\n/g, '\n').replace(/\r/g, '\n');
   const fontKeyId = spec.fontKeyId !== undefined
     ? spec.fontKeyId
     : (options.fontKeyId !== undefined
@@ -924,7 +968,7 @@ export function packTextRun(spec = {}, glyphProvider, options = {}) {
 
   const colorRgba = new Float32Array(4);
   writeColorRgba(spec.color !== undefined ? spec.color : (options.color !== undefined ? options.color : WHITE_RGBA), colorRgba, 0);
-  const opacityInput = finiteOr(Number(options.opacity !== undefined ? options.opacity : spec.opacity), 1);
+  const opacityInput = clamp01(finiteOr(Number(options.opacity !== undefined ? options.opacity : spec.opacity), 1));
   const respectColoredTintRule = options.enforceColoredTintRule === true;
   const texModeDefault = options.texMode !== undefined ? Number(options.texMode) : TEX_MODE.WHITE_ALPHA_MASK;
   const texSubFlagsDefault = options.texSubFlags !== undefined ? Number(options.texSubFlags) : 0;
@@ -1228,7 +1272,7 @@ export function packTextRun(spec = {}, glyphProvider, options = {}) {
     fontSizePx,
     sizeBucketPx,
     text,
-    color: colorRgba,
+    color: colorRgba.slice(),
     overflow,
     missingAdvance,
     missingGlyph,

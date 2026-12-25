@@ -6,6 +6,7 @@ import { execFileSync } from 'node:child_process';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
 import {
+  encodeFontMetricsBinary,
   decodeFontMetricsBinary,
   lookupAdvance,
   computeFontMetricsId,
@@ -264,10 +265,14 @@ export function buildFontBakeTasks(options = {}) {
   const environmentTag = options.environmentTag || 'linux-audit-tencent';
   const tasks = [];
   const seenIds = new Set();
+  const seenBakeKeys = new Set();
   for (const family of families) {
     for (const size of sizes) {
       const fontSizePx = Number(size);
       if (!Number.isFinite(fontSizePx) || fontSizePx <= 0) throw new RangeError(`invalid font size ${size}`);
+      const bakeKey = `${family}\n${fontSizePx}\n${options.fontWeight !== undefined ? String(options.fontWeight) : '400'}\n${options.fontStyle || 'normal'}\n${options.fontKerning || 'normal'}`;
+      if (seenBakeKeys.has(bakeKey)) continue;
+      seenBakeKeys.add(bakeKey);
       const style = {
         fontFamily: family,
         fontSize: `${fontSizePx}px`,
@@ -435,23 +440,26 @@ export function runLocalReproducibilityChecks(record, options = {}) {
 
   const metricsRevA = decodedA.metricsRev;
   const metricsRevB = decodedB.metricsRev;
-  const binaryDeterministic = Buffer.compare(
-    Buffer.from(record.binary),
-    Buffer.from((() => {
-      const copy = new Uint8Array(bin1.length);
-      copy.set(bin1);
-      return copy;
-    })()),
-  ) === 0;
+  let binaryDeterministic = false;
+  try {
+    const reencoded = encodeFontMetricsBinary(decodedA);
+    const rebound = encodeFontMetricsBinary(decodedB);
+    const original = new Uint8Array(bin1);
+    binaryDeterministic = Buffer.compare(Buffer.from(original), Buffer.from(reencoded)) === 0
+      && Buffer.compare(Buffer.from(reencoded), Buffer.from(rebound)) === 0;
+  } catch {
+    binaryDeterministic = false;
+  }
 
   const thresholdPx = options.thresholdPx !== undefined ? options.thresholdPx : DEFAULT_MAX_WIDTH_ERROR_PX;
   const widthPass = record.raw.widthError.max <= thresholdPx && record.raw.widthError.pass === true;
-  const generationPass = hashA === hashB
+  const generationPass = binaryDeterministic
+    && hashA === hashB
     && hashA === record.raw.fontProfileHash
     && metricsRevA === metricsRevB
     && hashMutated !== hashA
-    && record.raw.generationCheck.twoDecodeHashStable
-    && record.raw.generationCheck.referenceProbeMutationChangesHash;
+    && record.raw.generationCheck.twoDecodeHashStable === true
+    && record.raw.generationCheck.referenceProbeMutationChangesHash === true;
 
   return {
     twoDecodeProfileHashIdentical: hashA === hashB,
@@ -469,6 +477,7 @@ export function runLocalReproducibilityChecks(record, options = {}) {
 }
 
 export function buildFontBakeManifest(records, context) {
+  const decodedAdvanceCount = (rec) => rec.decoded.advanceRuns.reduce((a, r) => a + (r.endCp - r.startCp + 1), 0);
   const files = records.map((rec) => {
     const sha256 = sha256Hex(rec.binary);
     return {
@@ -489,7 +498,7 @@ export function buildFontBakeManifest(records, context) {
       revision: rec.decoded.revision,
       fontProfileHash: rec.decoded.fontProfileHash,
       referenceProbeCount: rec.decoded.referenceProbes.length,
-      advanceCount: rec.raw.advanceCount,
+      advanceCount: decodedAdvanceCount(rec),
       advanceRunCount: rec.decoded.advanceRuns.length,
       kernPairCount: rec.decoded.kernPairs.length,
       kernEncoding: rec.decoded.kernEncoding,
@@ -548,7 +557,7 @@ export function buildFontBakeManifest(records, context) {
       stressWidthError5000: rec.raw.stressWidthError5000,
       letterSpacingProbe: rec.raw.letterSpacingProbe,
       candidateCodePointCount: rec.raw.candidateCodePointCount,
-      advanceCount: rec.raw.advanceCount,
+      advanceCount: decodedAdvanceCount(rec),
       excludedCodePointCount: rec.raw.excludedCodePoints ? rec.raw.excludedCodePoints.length : 0,
       screeningRounds: rec.raw.screeningRounds,
       generationCheck: rec.raw.generationCheck,
@@ -695,13 +704,26 @@ export async function runFontBake(options = {}) {
       timeoutMs: options.timeoutMs || 20 * 60 * 1000,
     });
 
+  const remoteResults = remote && Array.isArray(remote.results) ? remote.results : [];
+  if (remoteResults.length !== tasks.length) {
+    throw new Error(`expected ${tasks.length} bake result(s), got ${remoteResults.length}`);
+  }
   const tasksById = new Map(tasks.map((t) => [t.id, t]));
+  const seenResultIds = new Set();
   const records = [];
-  for (const raw of remote.results) {
+  for (const raw of remoteResults) {
     const task = tasksById.get(raw.id);
     if (!task) throw new Error(`browser returned unknown task id ${raw.id}`);
+    if (seenResultIds.has(raw.id)) throw new Error(`duplicate bake result id ${raw.id}`);
+    seenResultIds.add(raw.id);
+    if (typeof raw.fbmBase64 !== 'string' || raw.fbmBase64 === '') {
+      throw new Error(`missing fbmBase64 for task ${raw.id}`);
+    }
     const binary = decodeBase64ToUint8(raw.fbmBase64);
     const decoded = decodeFontMetricsBinary(binary);
+    if (raw.fontProfileHash !== undefined && raw.fontProfileHash !== decoded.fontProfileHash) {
+      throw new Error(`fontProfileHash mismatch for ${raw.id}: expected ${decoded.fontProfileHash}, got ${raw.fontProfileHash}`);
+    }
     if (decoded.fontKeyId !== task.fontMetricsId || decoded.fontKey !== task.fontKey) {
       throw new Error(`fontKey mismatch for ${raw.id}: expected ${task.fontMetricsId}/${task.fontKey}, got ${decoded.fontKeyId}/${decoded.fontKey}`);
     }
@@ -715,6 +737,9 @@ export async function runFontBake(options = {}) {
       raw,
       checks,
     });
+  }
+  for (const task of tasks) {
+    if (!seenResultIds.has(task.id)) throw new Error(`missing bake result for task ${task.id}`);
   }
 
   const generatedAt = options.generatedAt || new Date().toISOString().slice(0, 10);
@@ -800,66 +825,104 @@ export async function runFontBake(options = {}) {
 
 export function parseCliArgs(argv = process.argv.slice(2)) {
   const options = {};
+  const VALUE_FLAGS = new Map([
+    ['--out', 'outDir'],
+    ['--families', 'fontFamilies'],
+    ['--font-families', 'fontFamilies'],
+    ['--sizes', 'fontSizes'],
+    ['--font-sizes', 'fontSizes'],
+    ['--max-han', 'maxHan'],
+    ['--sample-count', 'sampleCount'],
+    ['--max-width-error', 'maxWidthErrorPx'],
+    ['--font-kerning', 'fontKerning'],
+    ['--seed', 'seed'],
+    ['--games-root', 'gamesRoot'],
+    ['--ssh-host', 'sshHost'],
+    ['--generated-at', 'generatedAt'],
+  ]);
   const takeValue = (i, flag) => {
     const arg = argv[i];
     const eq = arg.indexOf('=');
     if (eq !== -1) return { value: arg.slice(eq + 1), next: i };
-    if (i + 1 >= argv.length) throw new Error(`missing value for ${flag}`);
+    if (i + 1 >= argv.length || (typeof argv[i + 1] === 'string' && argv[i + 1].startsWith('--'))) {
+      throw new Error(`missing value for ${flag}`);
+    }
     return { value: argv[i + 1], next: i + 1 };
+  };
+  const parseFinite = (flag, value) => {
+    if (value === '') throw new Error(`missing value for ${flag}`);
+    const n = Number(value);
+    if (!Number.isFinite(n)) throw new RangeError(`${flag} must be a finite number, got ${JSON.stringify(value)}`);
+    return n;
+  };
+  const applyValue = (flag, value) => {
+    switch (flag) {
+      case '--out':
+        if (value === '') throw new Error('missing value for --out');
+        options.outDir = path.resolve(value);
+        break;
+      case '--families':
+      case '--font-families':
+        if (value === '') throw new Error(`missing value for ${flag} (expected at least one family)`);
+        options.fontFamilies = value.split(';').map((s) => s.trim()).filter(Boolean);
+        if (options.fontFamilies.length === 0) throw new Error(`missing value for ${flag} (expected at least one family)`);
+        break;
+      case '--sizes':
+      case '--font-sizes': {
+        if (value === '') throw new Error(`missing value for ${flag} (expected at least one size)`);
+        const parts = value.split(',').map((s) => s.trim()).filter((s) => s !== '');
+        if (parts.length === 0) throw new Error(`missing value for ${flag} (expected at least one size)`);
+        options.fontSizes = parts.map((part) => {
+          const n = Number(part);
+          if (!Number.isFinite(n) || n <= 0) throw new RangeError(`${flag} contains a non-numeric entry ${JSON.stringify(part)}`);
+          return n;
+        });
+        break;
+      }
+      case '--max-han':
+        options.maxHan = parseFinite(flag, value);
+        break;
+      case '--sample-count':
+        options.sampleCount = parseFinite(flag, value);
+        break;
+      case '--max-width-error':
+        options.maxWidthErrorPx = parseFinite(flag, value);
+        break;
+      case '--seed':
+        options.seed = parseFinite(flag, value);
+        break;
+      case '--font-kerning':
+        options.fontKerning = value;
+        break;
+      case '--games-root':
+        options.gamesRoot = value;
+        break;
+      case '--ssh-host':
+        options.sshHost = value;
+        break;
+      case '--generated-at':
+        options.generatedAt = value;
+        break;
+      default:
+        throw new Error(`unknown CLI argument: ${flag}`);
+    }
   };
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i];
     if (arg === '--help' || arg === '-h') {
       options.help = true;
-    } else if (arg.startsWith('--out')) {
-      const { value, next } = takeValue(i, '--out');
-      options.outDir = path.resolve(value);
-      i = next;
-    } else if (arg.startsWith('--families') || arg.startsWith('--font-families')) {
-      const { value, next } = takeValue(i, '--families');
-      options.fontFamilies = value.split(';').map((s) => s.trim()).filter(Boolean);
-      i = next;
-    } else if (arg.startsWith('--sizes') || arg.startsWith('--font-sizes')) {
-      const { value, next } = takeValue(i, '--sizes');
-      options.fontSizes = value.split(',').map((s) => Number(s.trim())).filter((n) => Number.isFinite(n) && n > 0);
-      i = next;
-    } else if (arg.startsWith('--max-han')) {
-      const { value, next } = takeValue(i, '--max-han');
-      options.maxHan = Number(value);
-      i = next;
-    } else if (arg.startsWith('--sample-count')) {
-      const { value, next } = takeValue(i, '--sample-count');
-      options.sampleCount = Number(value);
-      i = next;
-    } else if (arg.startsWith('--max-width-error')) {
-      const { value, next } = takeValue(i, '--max-width-error');
-      options.maxWidthErrorPx = Number(value);
-      i = next;
-    } else if (arg.startsWith('--font-kerning')) {
-      const { value, next } = takeValue(i, '--font-kerning');
-      options.fontKerning = value;
-      i = next;
-    } else if (arg.startsWith('--seed')) {
-      const { value, next } = takeValue(i, '--seed');
-      options.seed = Number(value);
-      i = next;
-    } else if (arg.startsWith('--games-root')) {
-      const { value, next } = takeValue(i, '--games-root');
-      options.gamesRoot = value;
-      i = next;
-    } else if (arg.startsWith('--ssh-host')) {
-      const { value, next } = takeValue(i, '--ssh-host');
-      options.sshHost = value;
-      i = next;
-    } else if (arg.startsWith('--generated-at')) {
-      const { value, next } = takeValue(i, '--generated-at');
-      options.generatedAt = value;
-      i = next;
-    } else if (arg === '--quantize-kern') {
-      options.quantizeKern = true;
-    } else {
-      throw new Error(`unknown CLI argument: ${arg}`);
+      continue;
     }
+    if (arg === '--quantize-kern') {
+      options.quantizeKern = true;
+      continue;
+    }
+    const eq = arg.indexOf('=');
+    const flag = eq === -1 ? arg : arg.slice(0, eq);
+    if (!VALUE_FLAGS.has(flag)) throw new Error(`unknown CLI argument: ${arg}`);
+    const { value, next } = takeValue(i, flag);
+    applyValue(flag, value);
+    i = next;
   }
   return options;
 }

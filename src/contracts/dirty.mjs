@@ -65,20 +65,31 @@ export function isLevel(value) {
   return Number.isInteger(value) && value >= DIRTY_LEVEL.CLEAN && value <= DIRTY_LEVEL.LAYOUT;
 }
 
+// Describe a rejected value without ever throwing: String() itself throws on
+// null-prototype objects, and a hostile toString can throw anything.
+function describeValue(value) {
+  try {
+    return String(value);
+  } catch {
+    return `<${typeof value}>`;
+  }
+}
+
 function assertMask(mask, label = 'mask') {
   // Use arithmetic range check via isMask, never `mask & ~7`, because JS bitwise
   // operators coerce to int32 and silently truncate multiples of 2**32 (e.g. 2**32 -> 0).
   if (!isMask(mask)) {
-    throw new RangeError(`${label}: expected a DIRTY_MASK bitmask integer in [0, 7], got ${String(mask)}`);
+    throw new RangeError(`${label}: expected a DIRTY_MASK bitmask integer in [0, 7], got ${describeValue(mask)}`);
   }
-  return mask;
+  // Canonicalize -0 to +0 so downstream SameValue/serialization never sees a negative zero mask.
+  return mask === 0 ? 0 : mask;
 }
 
 function assertLevel(level, label = 'level') {
   if (!isLevel(level)) {
-    throw new RangeError(`${label}: expected a DIRTY_LEVEL integer in [0, 3], got ${String(level)}`);
+    throw new RangeError(`${label}: expected a DIRTY_LEVEL integer in [0, 3], got ${describeValue(level)}`);
   }
-  return level;
+  return level === 0 ? 0 : level;
 }
 
 export function maskToLevel(mask) {
@@ -101,7 +112,7 @@ export function levelToSchedulerMask(level) {
 
 export function schedulerMaskToLevel(mask) {
   if (!isMask(mask)) {
-    throw new RangeError(`schedulerMaskToLevel: expected scheduler-internal bitmask in [0, 7], got ${String(mask)}`);
+    throw new RangeError(`schedulerMaskToLevel: expected scheduler-internal bitmask in [0, 7], got ${describeValue(mask)}`);
   }
   if ((mask & 4) !== 0) return DIRTY_LEVEL.LAYOUT;
   if ((mask & 2) !== 0) return DIRTY_LEVEL.GEOM;
@@ -111,10 +122,13 @@ export function schedulerMaskToLevel(mask) {
 
 // Force the caller to declare inputKind ('mask' or 'level'); returns canonical DIRTY_MASK.
 export function normalizeDirtyToMask(input, options) {
-  if (!options || typeof options !== 'object' || (options.inputKind !== 'mask' && options.inputKind !== 'level')) {
+  // Read inputKind exactly once: a getter that flips between calls must not silently
+  // remap the value (1 is LAYOUT as mask but FIELD as level).
+  const inputKind = options && typeof options === 'object' ? options.inputKind : undefined;
+  if (inputKind !== 'mask' && inputKind !== 'level') {
     throw new TypeError('normalizeDirtyToMask: options.inputKind must be explicitly "mask" or "level" (never inferred from value)');
   }
-  if (options.inputKind === 'mask') {
+  if (inputKind === 'mask') {
     return assertMask(input, 'normalizeDirtyToMask(inputKind="mask")');
   }
   return levelToMask(input);
@@ -122,10 +136,11 @@ export function normalizeDirtyToMask(input, options) {
 
 // Convenience counterpart: normalize a declared input to a DIRTY_LEVEL for LayoutScheduler.
 export function normalizeDirtyToLevel(input, options) {
-  if (!options || typeof options !== 'object' || (options.inputKind !== 'mask' && options.inputKind !== 'level')) {
+  const inputKind = options && typeof options === 'object' ? options.inputKind : undefined;
+  if (inputKind !== 'mask' && inputKind !== 'level') {
     throw new TypeError('normalizeDirtyToLevel: options.inputKind must be explicitly "mask" or "level" (never inferred from value)');
   }
-  if (options.inputKind === 'level') {
+  if (inputKind === 'level') {
     return assertLevel(input, 'normalizeDirtyToLevel(inputKind="level")');
   }
   return maskToLevel(input);

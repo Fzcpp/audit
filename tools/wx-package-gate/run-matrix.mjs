@@ -204,12 +204,59 @@ export function writeMatrixReports(matrix, reportDir = REPORT_DIR) {
   return { jsonPath, mdPath };
 }
 
-const invoked = process.argv[1] ? path.resolve(process.argv[1]) : null;
-if (invoked && invoked === path.resolve(fileURLToPath(import.meta.url))) {
-  const root = resolveGamesRoot();
-  const matrix = buildMatrix(root);
-  const { jsonPath, mdPath } = writeMatrixReports(matrix);
-  process.stdout.write(`WX package matrix written: ${jsonPath}\n${mdPath}\n`);
-  process.stdout.write(`games root: ${root || '(unresolved — all pending)'}\n`);
-  process.stdout.write(`summary: ${JSON.stringify(matrix.summary)}\n`);
+export function parseMatrixArgs(argv) {
+  if (!Array.isArray(argv)) throw new Error('argv 必须是字符串数组');
+  let out = null;
+  for (let i = 0; i < argv.length; i += 1) {
+    const arg = argv[i];
+    if (typeof arg !== 'string') throw new Error(`CLI 参数必须是字符串：${String(arg)}`);
+    if (arg === '--out' || arg.startsWith('--out=')) {
+      if (out !== null) throw new Error('参数 --out 重复指定');
+      let value;
+      if (arg.startsWith('--out=')) {
+        value = arg.slice('--out='.length);
+      } else {
+        value = argv[i + 1];
+        i += 1;
+      }
+      if (typeof value !== 'string' || value.length === 0 || (value.startsWith('--') && value !== '--')) {
+        throw new Error('参数 --out 缺少有效取值');
+      }
+      out = value;
+      continue;
+    }
+    throw new Error(`未知或不支持的参数：${arg}（仅支持 --out <目录>，试跑请用 --out 指向临时目录，避免改写已落盘报告）`);
+  }
+  return { out };
+}
+
+function isInvokedAsMainModule() {
+  if (!process.argv[1]) return false;
+  const selfPath = path.resolve(fileURLToPath(import.meta.url));
+  const invokedPath = path.resolve(process.argv[1]);
+  if (invokedPath === selfPath) return true;
+  try {
+    return fs.realpathSync(invokedPath) === fs.realpathSync(selfPath);
+  } catch {
+    return false;
+  }
+}
+
+if (isInvokedAsMainModule()) {
+  let matrixArgs;
+  try {
+    matrixArgs = parseMatrixArgs(process.argv.slice(2));
+  } catch (err) {
+    process.stderr.write(`[wx-package-matrix] 参数错误：${err.message}\n`);
+    process.exitCode = 2;
+  }
+  if (matrixArgs) {
+    const root = resolveGamesRoot();
+    const matrix = buildMatrix(root);
+    const reportDir = matrixArgs.out ? path.resolve(matrixArgs.out) : REPORT_DIR;
+    const { jsonPath, mdPath } = writeMatrixReports(matrix, reportDir);
+    process.stdout.write(`WX package matrix written: ${jsonPath}\n${mdPath}\n`);
+    process.stdout.write(`games root: ${root || '(unresolved — all pending)'}\n`);
+    process.stdout.write(`summary: ${JSON.stringify(matrix.summary)}\n`);
+  }
 }

@@ -1252,3 +1252,17 @@ test('runCleanWindow：默认 drain 参数来自 docs/06 常量（1500s / 15s）
   assert.equal(CLEAN_WINDOW_DEFAULTS.loadMaxPct, 60);
   assert.equal(CLEAN_WINDOW_DEFAULTS.postChromeWaitMs, 15000);
 });
+
+test('对抗：computeWindowValid 对 foreignLockDetected 严格布尔（缺失/null/非布尔不放行）', () => {
+  const base = makeValidRecord();
+  assert.equal(computeWindowValid({ ...base, foreignLockDetected: false }).windowValid, true);
+  for (const value of [undefined, null, 0, 1, 'true', 'false', {}]) {
+    const rec = { ...base };
+    if (value === undefined) delete rec.foreignLockDetected;
+    else rec.foreignLockDetected = value;
+    const res = computeWindowValid(rec);
+    assert.equal(res.windowValid, false, `foreignLockDetected=${JSON.stringify(value)} 应判 false`);
+    assert.ok(res.failed.includes('foreignLockDetected'), `failed 应包含 foreignLockDetected，value=${JSON.stringify(value)} failed=${res.failed}`);
+  }
+  assert.equal(computeWindowValid({ ...base, foreignLockDetected: true }).windowValid, false);
+});

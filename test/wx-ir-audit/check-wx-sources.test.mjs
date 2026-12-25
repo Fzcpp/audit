@@ -318,8 +318,8 @@ test('--allow-file precisely excludes the specified relative file only (CLI and 
       '--allow-file', 'src/app.mjs',
       '--allow-file', 'src/nested/deep.js',
     ], dir);
-    assert.equal(cliExcludedAll.status, 0, cliExcludedAll.stdout);
-    assert.match(cliExcludedAll.stdout, /PASS: filesScanned=0, skipped=3/);
+    assert.equal(cliExcludedAll.status, 1, cliExcludedAll.stdout);
+    assert.match(cliExcludedAll.stdout, /FAIL: no files scanned \(filesScanned=0, skipped=3\)/);
   });
 });
 

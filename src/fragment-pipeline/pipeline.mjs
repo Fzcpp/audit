@@ -2853,6 +2853,20 @@ export function createFragmentPipeline(options = {}) {
   function commitCoalescedHtmlToDom(host, targetHtml, lastWriteOptions) {
     host._decisionPlanStart = host.stats.planReconcileCalls;
     const wOpts = lastWriteOptions || {};
+    // The circuit may have pinned (e.g. via a shared circuitKey tripped by another host)
+    // after this write was enqueued. Commit-time pin state wins: honest pinned L3, never an
+    // incremental patch against a host that is supposed to be fully rebuilt by L3 only.
+    if (circuitIsPinned(host)) {
+      const pinnedDecision = runL3Path(host, targetHtml, wOpts, {
+        reason: 'circuit-open-pinned',
+        reasonCode: FALLBACK_REASON_CODES.CIRCUIT_OPEN,
+        pinned: true,
+        extraReasons: ['host-pinned-at-coalesced-flush'],
+      });
+      pinnedDecision.coalescedCommit = true;
+      pinnedDecision.lastCommittedHtml = host.lastCommittedHtml;
+      return pinnedDecision;
+    }
     const currentDomHtml = serializeLiveDom(host);
     if (currentDomHtml === targetHtml && canTrustStringNoop(host, targetHtml)) {
       bump(host, 'noopCount');
@@ -2871,10 +2885,59 @@ export function createFragmentPipeline(options = {}) {
     }
     const oldHtml = currentDomHtml;
     const cls = classifyMarkupForHost(host, oldHtml, targetHtml, wOpts);
-    const d = executeMarkupImmediate(host, cls, wOpts, oldHtml);
+    let d;
+    try {
+      d = executeMarkupImmediate(host, cls, wOpts, oldHtml);
+    } catch (err) {
+      // A coalesced commit must never throw out of flush() (one bad host commit would abort
+      // every remaining host in a global flush). Degrade to honest L3; if the adapter also
+      // fails there, count this commit as suppressed so the ledger still balances.
+      const msg = 'coalesced-commit-error:' + (err && err.message ? String(err.message) : String(err));
+      try {
+        d = runL3Path(host, targetHtml, wOpts, {
+          reason: msg,
+          reasonCode: FALLBACK_REASON_CODES.BRIDGE_REJECT,
+          extraReasons: ['coalesced-commit-fell-back-l3'],
+        });
+      } catch {
+        bump(host, 'coalescedSuppressedCount', 1);
+        bump(host, 'coalescedSupersededCount', 1);
+        d = finishDecision(host, {
+          route: 'l3',
+          reasons: [msg, 'coalesced-commit-unrecoverable'],
+          slotDetails: [],
+          noop: false,
+          action: 'fallback-l3',
+          error: msg,
+          domWriteCount: 0,
+          kernelStepCalls: 0,
+        }, host._decisionPlanStart);
+      }
+    }
     d.coalescedCommit = true;
     d.lastCommittedHtml = host.lastCommittedHtml;
     return d;
+  }
+
+  // Post-commit settlement for one host's coalesced batch. Runs inside the queue flushFn so
+  // pipeline.flush(), barrier() and direct commitQueue.flush() all converge to the same
+  // ledger. Any writeHtml total not explained by an execution bucket is a merged/suppressed
+  // coalesced request. When the commit re-entered writeHtml() and enqueued a fresh pending
+  // write, keep its options/count untouched for the next flush.
+  function settlePendingForHost(host) {
+    let sumBuckets = 0;
+    for (const k of EXECUTION_BUCKET_KEYS) sumBuckets += host.stats[k] || 0;
+    const stillPending = commitQueue.hasPending(host.hostId);
+    if (!stillPending) {
+      const unaccounted = (host.stats.totalWrites || 0) - sumBuckets - (host.stats.coalescedSuppressedCount || 0);
+      if (unaccounted > 0) {
+        bump(host, 'coalescedSuppressedCount', unaccounted);
+        bump(host, 'coalescedSupersededCount', unaccounted);
+      }
+      host._pendingWriteOptions = null;
+      host._pendingQueueWriteCount = 0;
+    }
+    syncCommittedFromDom(host);
   }
 
   const commitQueue = createCommitQueue({
@@ -2882,9 +2945,15 @@ export function createFragmentPipeline(options = {}) {
       const host = hosts.get(hid);
       if (!host || !descriptor) return;
       const targetHtml = typeof descriptor.html === 'string' ? descriptor.html : descriptor.finalHtml;
-      if (typeof targetHtml === 'string') {
+      if (typeof targetHtml !== 'string') return;
+      try {
         commitCoalescedHtmlToDom(host, targetHtml, host._pendingWriteOptions || {});
+      } catch {
+        // Never let one host's failing commit abort the remaining hosts in a global flush.
+        bump(host, 'coalescedSuppressedCount', 1);
+        bump(host, 'coalescedSupersededCount', 1);
       }
+      settlePendingForHost(host);
     },
   });
 
@@ -3069,7 +3138,9 @@ export function createFragmentPipeline(options = {}) {
       // previously pending request that will not get its own commit execution is superseded.
       const pendingBefore = commitQueue.hasPending(hostId) ? (host._pendingQueueWriteCount || 0) : 0;
       host.lastRequestedHtml = strHtml;
-      host._pendingWriteOptions = wOpts;
+      // Snapshot the top-level options so later caller-side mutation of the passed object
+      // (or reuse of one shared bag) cannot rewrite an already-enqueued commit's behaviour.
+      host._pendingWriteOptions = { ...wOpts };
       commitQueue.enqueue(hostId, { html: strHtml });
       host._pendingQueueWriteCount = pendingBefore + 1;
       bump(host, 'coalescedEnqueuedCount');
@@ -3143,16 +3214,9 @@ export function createFragmentPipeline(options = {}) {
       bumpGlobalOnly('flushCalls', 1);
       if (pendingCount > 0) {
         host._decisionPlanStart = host.stats.planReconcileCalls;
-        const queuedRequests = Math.max(1, host._pendingQueueWriteCount || 1);
-        // Superseded coalesced requests = queuedRequests - 1 (the remaining 1 is executed by flushFn).
-        if (queuedRequests > 1) {
-          bump(host, 'coalescedSuppressedCount', queuedRequests - 1);
-          bump(host, 'coalescedSupersededCount', queuedRequests - 1);
-        }
+        // Superseded accounting and pending cleanup happen in settlePendingForHost()
+        // inside the queue flushFn, so direct commitQueue.flush() settles identically.
         commitQueue.flush(hostId);
-        host._pendingWriteOptions = null;
-        host._pendingQueueWriteCount = 0;
-        syncCommittedFromDom(host);
       }
       return {
         flushedHosts: pendingCount > 0 ? 1 : 0,
@@ -3172,14 +3236,6 @@ export function createFragmentPipeline(options = {}) {
     commitQueue.flush();
     for (const item of pendingHosts) {
       bump(item.h, 'flushCalls', 1);
-      const queuedRequests = Math.max(1, item.h._pendingQueueWriteCount || 1);
-      if (queuedRequests > 1) {
-        bump(item.h, 'coalescedSuppressedCount', queuedRequests - 1);
-        bump(item.h, 'coalescedSupersededCount', queuedRequests - 1);
-      }
-      item.h._pendingWriteOptions = null;
-      item.h._pendingQueueWriteCount = 0;
-      syncCommittedFromDom(item.h);
     }
     return {
       flushedHosts: pendingHosts.length,
@@ -3201,6 +3257,16 @@ export function createFragmentPipeline(options = {}) {
   function unregisterFragmentHost(hostId) {
     const host = hosts.get(hostId);
     if (!host) return false;
+    // Discarding uncommitted coalesced writes is suppression, not execution: account for them
+    // on both host and global ledgers so sum(executionBuckets) + coalescedSuppressedCount
+    // === totalWrites holds globally after the host is gone.
+    if (commitQueue.hasPending(hostId)) {
+      const discarded = Math.max(1, host._pendingQueueWriteCount || 1);
+      host._pendingWriteOptions = null;
+      host._pendingQueueWriteCount = 0;
+      bump(host, 'coalescedSuppressedCount', discarded);
+      bump(host, 'coalescedSupersededCount', discarded);
+    }
     commitQueue.clear(hostId);
     try {
       if (host.policy && typeof host.policy.detach === 'function') host.policy.detach(host.circuitKey);

@@ -82,14 +82,37 @@ function readPath(data, path) {
 
 function cloneAttrs(attrs) {
   const out = {};
-  for (const name of Object.keys(attrs)) out[name] = attrs[name];
+  for (const name of Object.keys(attrs)) {
+    Object.defineProperty(out, name, {
+      value: attrs[name], enumerable: true, writable: true, configurable: true,
+    });
+  }
   return out;
 }
 
 function cloneStyle(style) {
   const out = {};
-  for (const name of Object.keys(style)) out[name] = style[name];
+  for (const name of Object.keys(style)) {
+    Object.defineProperty(out, name, {
+      value: style[name], enumerable: true, writable: true, configurable: true,
+    });
+  }
   return out;
+}
+
+function setOwnProperty(obj, name, value) {
+  Object.defineProperty(obj, name, {
+    value, enumerable: true, writable: true, configurable: true,
+  });
+}
+
+function keyPartLengthPrefix(value) {
+  const s = String(value == null ? '' : value);
+  return `${s.length}:${s}`;
+}
+
+function escapeKeyPart(value) {
+  return String(value).replace(/[\\\u0000]/g, (ch) => (ch === '\\' ? '\\\\' : '\\u0000'));
 }
 
 // ---------------------------------------------------------------------------
@@ -145,11 +168,21 @@ function resolveFragmentItems(slotPlan, data) {
   }
   const baseKeys = rawItems.map((item, index) => deriveItemKeyBase(spec, item, index));
   const seen = new Map();
+  const usedKeys = new Set();
   const items = rawItems.map((item, index) => {
     const base = baseKeys[index];
     const n = seen.get(base) || 0;
     seen.set(base, n + 1);
-    const key = n === 0 ? base : `${base}\u0000${n + 1}`;
+    let key = n === 0 ? base : `${base}\u0000${n + 1}`;
+    if (usedKeys.has(key)) {
+      let suffix = n + 2;
+      key = `${base}\u0000${suffix}`;
+      while (usedKeys.has(key)) {
+        suffix += 1;
+        key = `${base}\u0000${suffix}`;
+      }
+    }
+    usedKeys.add(key);
     return { plan: spec.itemRoot, data: item, key, itemIndex: index };
   });
   return { spec, expr: slotPlan.expr, slotIndex: slotPlan.slotIndex, items };
@@ -165,7 +198,7 @@ function deriveItemKeyBase(spec, item, index) {
       const v = readPath(item, p);
       return v == null ? '' : String(v);
     });
-    if (vals.some((v) => v !== '')) key = vals.join('|');
+    if (vals.some((v) => v !== '')) key = vals.map(keyPartLengthPrefix).join('|');
   } else if (typeof keySpec === 'string') {
     const v = readPath(item, keySpec);
     if (v != null && v !== '') key = v;
@@ -177,14 +210,14 @@ function deriveItemKeyBase(spec, item, index) {
     else if (attrs.id !== undefined && attrs.id !== '') key = attrs.id;
   }
   if (key == null || key === '') return `pos:${index}`;
-  return `k:${String(key)}`;
+  return `k:${escapeKeyPart(key)}`;
 }
 
 function oldBaseKey(node, index) {
-  if (node && typeof node.key === 'string' && node.key !== '') return node.key;
+  if (node && typeof node.key === 'string' && node.key !== '' && !node.key.includes('\u0000')) return node.key;
   if (node && node.type === 'element' && node.attrs) {
-    if (node.attrs['data-key']) return `k:${node.attrs['data-key']}`;
-    if (node.attrs.id) return `k:${node.attrs.id}`;
+    if (node.attrs['data-key']) return `k:${escapeKeyPart(node.attrs['data-key'])}`;
+    if (node.attrs.id) return `k:${escapeKeyPart(node.attrs.id)}`;
   }
   return `pos:${index}`;
 }
@@ -740,12 +773,22 @@ function diffAnchoredChildren(ctx, parentOld, parentId, oldChildren, entries, da
 function diffFragmentEntry(ctx, parentOld, parentId, regionOld, items, afterRef) {
   const oldEntries = [];
   const seenKeys = new Map();
+  const usedOldKeys = new Set();
   for (let i = 0; i < regionOld.length; i += 1) {
     const node = regionOld[i];
     const base = oldBaseKey(node, i);
     const n = seenKeys.get(base) || 0;
     seenKeys.set(base, n + 1);
-    const key = n === 0 ? base : `${base}\u0000${n + 1}`;
+    let key = n === 0 ? base : `${base}\u0000${n + 1}`;
+    if (usedOldKeys.has(key)) {
+      let suffix = n + 2;
+      key = `${base}\u0000${suffix}`;
+      while (usedOldKeys.has(key)) {
+        suffix += 1;
+        key = `${base}\u0000${suffix}`;
+      }
+    }
+    usedOldKeys.add(key);
     oldEntries.push({ key, node, consumed: false });
   }
   const byKey = new Map();
@@ -870,6 +913,52 @@ function normalizeOldRoot(oldTree) {
   throw new TypeError('planReconcile: oldTree must be null, an array, a root node, or a node');
 }
 
+const MAX_TREE_DEPTH = 1000;
+
+function inspectOldTree(oldRoot) {
+  const seen = new Set();
+  let stackExceeded = false;
+  let aliased = false;
+  const visit = (node, depth) => {
+    if (!node || typeof node !== 'object') return;
+    if (seen.has(node)) {
+      aliased = true;
+      return;
+    }
+    seen.add(node);
+    if (depth > MAX_TREE_DEPTH) stackExceeded = true;
+    if (Array.isArray(node.children)) {
+      for (const child of node.children) visit(child, depth + 1);
+    }
+  };
+  if (Array.isArray(oldRoot.children)) {
+    for (const child of oldRoot.children) visit(child, 1);
+  }
+  return { stackExceeded, aliased };
+}
+
+function planTreeDepth(root) {
+  let maxDepth = 0;
+  const visit = (node, depth) => {
+    if (!node || typeof node !== 'object') return;
+    if (depth > maxDepth) maxDepth = depth;
+    if (Array.isArray(node.children)) {
+      for (const child of node.children) visit(child, depth + 1);
+    }
+    if (node.type === 'element' && node.itemRoot) visit(node.itemRoot, depth + 1);
+  };
+  if (Array.isArray(root.children)) {
+    for (const child of root.children) visit(child, 1);
+  }
+  if (root.fragments) {
+    for (const expr of Object.keys(root.fragments)) {
+      const spec = root.fragments[expr];
+      if (spec && spec.itemRoot) visit(spec.itemRoot, 1);
+    }
+  }
+  return maxDepth;
+}
+
 // planReconcile(oldTree, template, slotData, options?) -> {
 //   fullReplace, reason, ops, counters, tree, templateKey, shapeKey, tagShapeKey
 // }
@@ -898,13 +987,28 @@ function normalizeOldRoot(oldTree) {
 // bridges fall back to the host HTML5 parser rather than dropping comments. Callers
 // using planReconcile as a pure virtual-tree planner can pass preserveComments:true
 // to parseTemplate plus options.allowIneligible:true to diff/reuse comment vnodes.
-export function planReconcile(oldTree, template, slotData, options = {}) {
+export function planReconcile(oldTree, template, slotData, options) {
+  const opts = options && typeof options === 'object' ? options : {};
   const parsed = template && template.isParsedTemplate === true ? template : parseTemplate(template);
-  if (!parsed.fastEligible && options.allowIneligible !== true) {
+  if (!parsed.fastEligible && opts.allowIneligible !== true) {
     return fullReplaceResult(parsed, `ineligible-template:${parsed.ineligibleReason}`);
   }
 
+  if (planTreeDepth(parsed.root) > MAX_TREE_DEPTH) {
+    return fullReplaceResult(parsed, `shape-mismatch:max-depth>${MAX_TREE_DEPTH}`);
+  }
+
   const oldRoot = normalizeOldRoot(oldTree);
+
+  if (oldRoot) {
+    const inspection = inspectOldTree(oldRoot);
+    if (inspection.stackExceeded) {
+      return fullReplaceResult(parsed, `shape-mismatch:max-depth>${MAX_TREE_DEPTH}`);
+    }
+    if (inspection.aliased) {
+      return fullReplaceResult(parsed, 'shape-mismatch:aliased-old-tree');
+    }
+  }
 
   if (oldRoot) {
     const hasShapeMeta = typeof oldRoot.shapeKey === 'string' && oldRoot.shapeKey !== '';

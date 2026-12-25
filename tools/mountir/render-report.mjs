@@ -6,7 +6,123 @@ function fmt(v, digits = 4) {
   return String(v);
 }
 
+const REQUIRED_SECTIONS = ['dprEvidence', 'hudBurst', 'scroll', 'realAir1', 'coldMountRepeats', 'kernelStepTeeth', 'slot', 'environment', 'versions', 'cleanup'];
+
+function assertReportSections(results) {
+  if (!results || typeof results !== 'object') {
+    throw new Error('buildMarkdownReport: missing required section(s): ' + REQUIRED_SECTIONS.join(', ') + ' (results is not an object)');
+  }
+  const missing = REQUIRED_SECTIONS.filter((name) => results[name] === undefined || results[name] === null);
+  if (missing.length > 0) {
+    throw new Error('buildMarkdownReport: missing required section(s): ' + missing.join(', '));
+  }
+}
+
+function childObject(parent, key) {
+  if (parent === null || typeof parent !== 'object') return undefined;
+  const value = parent[key];
+  return value !== null && typeof value === 'object' ? value : undefined;
+}
+
+function assertReportSubpaths(results, remoteLinux) {
+  const missing = [];
+  const need = (label, value) => {
+    if (value === undefined) missing.push(label);
+    return value;
+  };
+  const needArray = (label, value) => {
+    if (!Array.isArray(value)) missing.push(label);
+  };
+
+  for (const dpr of ['1', '2']) {
+    const d = need(`dprEvidence.${dpr}`, childObject(results.dprEvidence, dpr));
+    if (!d) continue;
+    const cold = need(`dprEvidence.${dpr}.coldMount`, childObject(d, 'coldMount'));
+    if (cold) {
+      need(`dprEvidence.${dpr}.coldMount.inventory`, childObject(cold, 'inventory'));
+      need(`dprEvidence.${dpr}.coldMount.mountTiming`, childObject(cold, 'mountTiming'));
+      need(`dprEvidence.${dpr}.coldMount.frameMsStatsRafWindow`, childObject(cold, 'frameMsStatsRafWindow'));
+      need(`dprEvidence.${dpr}.coldMount.frameIntervalStatsMs`, childObject(cold, 'frameIntervalStatsMs'));
+      need(`dprEvidence.${dpr}.coldMount.kernelPathEvidence`, childObject(cold, 'kernelPathEvidence'));
+    }
+    needArray(`dprEvidence.${dpr}.pageErrors`, d.pageErrors);
+    needArray(`dprEvidence.${dpr}.consoleErrors`, d.consoleErrors);
+    need(`dprEvidence.${dpr}.initialBoxes`, childObject(d, 'initialBoxes'));
+    need(`dprEvidence.${dpr}.boxesAfterUpdate`, childObject(d, 'boxesAfterUpdate'));
+    need(`dprEvidence.${dpr}.negativeControl`, childObject(d, 'negativeControl'));
+    need(`dprEvidence.${dpr}.viewportActual`, childObject(d, 'viewportActual'));
+    const shots = need(`dprEvidence.${dpr}.screenshots`, childObject(d, 'screenshots'));
+    if (shots) {
+      need(`dprEvidence.${dpr}.screenshots.initial`, childObject(shots, 'initial'));
+      need(`dprEvidence.${dpr}.screenshots.initialVsUpdatedPixelDiff`, childObject(shots, 'initialVsUpdatedPixelDiff'));
+    }
+  }
+
+  for (const dpr of ['1', '2']) {
+    const hud = need(`hudBurst.${dpr}`, childObject(results.hudBurst, dpr));
+    if (!hud) continue;
+    const kernelPath = need(`hudBurst.${dpr}.kernelPathEvidence`, childObject(hud, 'kernelPathEvidence'));
+    if (kernelPath) need(`hudBurst.${dpr}.kernelPathEvidence.runtimeMetricsDelta`, childObject(kernelPath, 'runtimeMetricsDelta'));
+    const burst = need(`hudBurst.${dpr}.burst600PerRaf`, childObject(hud, 'burst600PerRaf'));
+    if (burst) {
+      need(`hudBurst.${dpr}.burst600PerRaf.engineFrameMsStats`, childObject(burst, 'engineFrameMsStats'));
+      need(`hudBurst.${dpr}.burst600PerRaf.drawCallsStats`, childObject(burst, 'drawCallsStats'));
+    }
+    for (const batch of ['batchAmortizedK100', 'calibrationK1000', 'genericRuntimeWrapperK100']) {
+      const entry = need(`hudBurst.${dpr}.${batch}`, childObject(hud, batch));
+      if (entry) need(`hudBurst.${dpr}.${batch}.amortizedMsStats`, childObject(entry, 'amortizedMsStats'));
+    }
+    need(`hudBurst.${dpr}.timerPrecision`, childObject(hud, 'timerPrecision'));
+  }
+
+  for (const dpr of ['1', '2']) {
+    const entry = need(`scroll.${dpr}`, childObject(results.scroll, dpr));
+    if (!entry) continue;
+    for (const key of ['drawMsStats', 'frameMsStats', 'drawCallsPerFrameStats', 'bufferSubData', 'noSegmentFboRasterEvidence', 'independentPositionChecks', 'viewportPixelProbe', 'kernelAndMeasureEvidence']) {
+      need(`scroll.${dpr}.${key}`, childObject(entry, key));
+    }
+  }
+
+  for (const dpr of ['1', '2']) {
+    const air = need(`realAir1.${dpr}`, childObject(results.realAir1, dpr));
+    if (!air) continue;
+    const clash = need(`realAir1.${dpr}.clashRoyaleAir1`, childObject(air, 'clashRoyaleAir1'));
+    if (clash) {
+      needArray(`realAir1.${dpr}.clashRoyaleAir1.sections`, clash.sections);
+      needArray(`realAir1.${dpr}.clashRoyaleAir1.measuredSlotOffsets`, clash.measuredSlotOffsets);
+      needArray(`realAir1.${dpr}.clashRoyaleAir1.updates`, clash.updates);
+    }
+    if (dpr === '1') need('realAir1.1.m0aCompiledAir1', childObject(air, 'm0aCompiledAir1'));
+  }
+
+  for (const dpr of ['1', '2']) {
+    const repeats = need(`coldMountRepeats.${dpr}`, childObject(results.coldMountRepeats, dpr));
+    if (repeats) needArray(`coldMountRepeats.${dpr}.syncMsSamples`, repeats.syncMsSamples);
+  }
+
+  if (remoteLinux) {
+    need('cleanup.slotRelease', childObject(results.cleanup, 'slotRelease'));
+  }
+
+  if (missing.length > 0) {
+    throw new Error('buildMarkdownReport: missing required subpath(s): ' + missing.join(', '));
+  }
+}
+
+function isRemoteLinuxRun(results) {
+  const declaration = String(results.windowDeclaration || '');
+  if (declaration.includes('本地')) return false;
+  if (declaration.includes('远端') || declaration.includes('腾讯云') || declaration.includes('audit-tencent')) return true;
+  const lockScope = String((results.slot && results.slot.lockScope) || '');
+  if (lockScope.includes('local')) return false;
+  if (lockScope.includes('remote')) return true;
+  return String((results.environment && results.environment.platform) || '') === 'linux';
+}
+
 export function buildMarkdownReport(results) {
+  assertReportSections(results);
+  const remoteLinux = isRemoteLinuxRun(results);
+  assertReportSubpaths(results, remoteLinux);
   const d1 = results.dprEvidence['1'];
   const d2 = results.dprEvidence['2'];
   const cold1 = d1.coldMount;
@@ -23,9 +139,15 @@ export function buildMarkdownReport(results) {
   const cr2 = results.coldMountRepeats['2'];
 
   const L = [];
-  L.push('# M35 · mountIR 端到端原型验证报告（腾讯云 Linux 非独占参考实测 · 修订版 R2）');
+  L.push(remoteLinux
+    ? '# M35 · mountIR 端到端原型验证报告（腾讯云 Linux 非独占参考实测 · 修订版 R2）'
+    : '# M35 · mountIR 端到端原型验证报告（本地非独占参考窗实测 · 修订版 R2）');
   L.push('');
-  L.push('> **窗口声明（必须首先阅读）**：本轮所有性能与像素数字均在**腾讯云 Linux（audit-tencent，Ubuntu 24.04）非独占参考窗**测得（远端每次只开 1 个 Chromium，远端工作目录 `~/audit-work/m35-mountir/`，跑完已清理删除）。**完全不占用本机 Windows `.team/slots`、不启动本机 Chrome、不触碰本机 `chrome.lock`**。');
+  if (remoteLinux) {
+    L.push('> **窗口声明（必须首先阅读）**：本轮所有性能与像素数字均在**腾讯云 Linux（audit-tencent，Ubuntu 24.04）非独占参考窗**测得（远端每次只开 1 个 Chromium，远端工作目录 `~/audit-work/m35-mountir/`，跑完已清理删除）。**完全不占用本机 Windows `.team/slots`、不启动本机 Chrome、不触碰本机 `chrome.lock`**。');
+  } else {
+    L.push('> **窗口声明（必须首先阅读）**：本轮所有性能与像素数字均在**本地非独占参考窗**测得（使用本机 `.team/slots` 槽位，全程只启动 1 个 Chromium/Chrome 实例）。**未持有本机 `chrome.lock`，非正式达标窗**。');
+  }
   L.push('> **非正式达标窗声明**：本报告所有耗时（`syncMs`、`frameMs`、`drawMs`、L1 摊销）均为非独占窗原型参考值。**M1 正式验收须在满足 `windowValid=true` 的干净窗重测**。');
   L.push('> **像素等价边界声明**：本轮**未做原版 Chrome 字体像素等价对拍**（无 Chrome golden、未跑 `vsChrome`/`irVsOld`）。盒核对属于**矢量实例逻辑几何自洽盒核对**（`rect + translation` 与独立公式 oracle 比对），不等于完整 Chrome DOM 盒对拍，也不等于 shader 实际光栅四边形顶点对拍。');
   L.push('> **历史作废数据声明**：早期本机 19:26 非独占试跑（与 M34 窗口重叠）的数字已全部作废，不作为本报告任何结论依据。');
@@ -35,9 +157,15 @@ export function buildMarkdownReport(results) {
   L.push('');
   L.push(`- worktree 分支：\`${results.environment.branch}\`；合入主干 ` + '`tower-base-20261224`（M27 `src/ir-loader`、M37 `tools/compiler`）后运行。');
   L.push(`- 实测 OS：${results.environment.platform} ${results.environment.release}；Node ${results.environment.node}；Playwright ${results.versions.playwright}；Chromium ${results.browserVersion}。`);
-  L.push(`- 远端隔离：使用远端临时进程互斥锁（释放方式：${results.cleanup.slotRelease.renamedTo}，释放成功=${results.cleanup.slotRelease.released}），全程远端并发 Chromium 实例 = 1；Chromium/Chrome 进程数启动前 ${results.cleanup.chromeCountBefore}、关闭后 ${results.cleanup.chromeCountAfterClose}。`);
+  if (remoteLinux) {
+    L.push(`- 远端隔离：使用远端临时进程互斥锁（释放方式：${results.cleanup.slotRelease.renamedTo}，释放成功=${results.cleanup.slotRelease.released}），全程远端并发 Chromium 实例 = 1；Chromium/Chrome 进程数启动前 ${results.cleanup.chromeCountBefore}、关闭后 ${results.cleanup.chromeCountAfterClose}。`);
+  } else {
+    L.push(`- 本地隔离：使用本机槽位锁（释放方式：${results.cleanup.slotRelease ? results.cleanup.slotRelease.renamedTo : 'n/a'}，释放成功=${results.cleanup.slotRelease ? results.cleanup.slotRelease.released : 'n/a'}），全程本机并发 Chromium 实例 = 1；Chromium/Chrome 进程数启动前 ${results.cleanup.chromeCountBefore}、关闭后 ${results.cleanup.chromeCountAfterClose}。`);
+  }
   L.push(`- 网络与错误：HTTP 服务仅绑定 \`127.0.0.1\`；非本地请求全部 abort；DPR=1 非本地请求数 = ${d1.nonLocalRequestCount}，pageErrors = ${d1.pageErrors.length}，consoleErrors = ${d1.consoleErrors.length}。`);
-  L.push('- 证据标签约定：所有运行数字为**【原型实测·腾讯云 Linux 非独占参考窗】**；静态代码事实为**【代码实证】**；正式窗达标、Chrome 像素等价与真机表现为**【未证实待验】**。');
+  L.push(remoteLinux
+    ? '- 证据标签约定：所有运行数字为**【原型实测·腾讯云 Linux 非独占参考窗】**；静态代码事实为**【代码实证】**；正式窗达标、Chrome 像素等价与真机表现为**【未证实待验】**。'
+    : '- 证据标签约定：所有运行数字为**【原型实测·本地非独占参考窗】**；静态代码事实为**【代码实证】**；正式窗达标、Chrome 像素等价与真机表现为**【未证实待验】**。');
   L.push('');
 
   L.push('## 2. 原型架构与本轮 R2 修复要点');

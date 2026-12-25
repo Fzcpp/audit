@@ -30,6 +30,58 @@ function assertPngLike(png, label = 'png') {
   }
 }
 
+function assertFiniteNumber(value, label) {
+  if (typeof value !== 'number' || !Number.isFinite(value)) {
+    throw new TypeError(`${label} must be a finite number`);
+  }
+  return value;
+}
+
+function clampToOfficialMax(value, officialMax, label, clamped) {
+  assertFiniteNumber(value, label);
+  if (value < 0) throw new TypeError(`${label} must be >= 0`);
+  if (value > officialMax) {
+    clamped.push(label);
+    return officialMax;
+  }
+  return value;
+}
+
+function pickClampedThreshold(options, key, officialMax, clamped) {
+  const raw = options[key];
+  if (raw === undefined) return officialMax;
+  return clampToOfficialMax(raw, officialMax, key, clamped);
+}
+
+function clampToOfficialMin(value, officialMin, label, clamped) {
+  assertFiniteNumber(value, label);
+  if (value < 0) throw new TypeError(`${label} must be >= 0`);
+  if (value < officialMin) {
+    clamped.push(label);
+    return officialMin;
+  }
+  return value;
+}
+
+function pickClampedMinThreshold(options, key, officialMin, clamped) {
+  const raw = options[key];
+  if (raw === undefined) return officialMin;
+  return clampToOfficialMin(raw, officialMin, key, clamped);
+}
+
+function officialVsChromeThresholds(options, clamped) {
+  return {
+    paintMax: pickClampedThreshold(options, 'paintMax', OFFICIAL_GATE_THRESHOLDS.paintMax, clamped),
+    blobMax: pickClampedThreshold(options, 'blobMax', OFFICIAL_GATE_THRESHOLDS.blobMax, clamped),
+    inkMax: pickClampedThreshold(options, 'inkMax', OFFICIAL_GATE_THRESHOLDS.inkMax, clamped),
+    inkMassMax: pickClampedThreshold(options, 'inkMassMax', OFFICIAL_GATE_THRESHOLDS.inkMassMax, clamped),
+    boxMaxDelta: pickClampedThreshold(options, 'boxMaxDelta', OFFICIAL_GATE_THRESHOLDS.boxMaxDelta, clamped),
+    blobDelta: pickClampedThreshold(options, 'blobDelta', OFFICIAL_GATE_THRESHOLDS.blobDelta, clamped),
+    pixelmatchThreshold: pickClampedThreshold(options, 'pixelmatchThreshold', OFFICIAL_GATE_THRESHOLDS.pixelmatchThreshold, clamped),
+    edgeGradientThreshold: pickClampedMinThreshold(options, 'edgeGradientThreshold', OFFICIAL_GATE_THRESHOLDS.edgeGradientThreshold, clamped),
+  };
+}
+
 function cloneData(data) {
   const copy = new Uint8Array(data.length);
   copy.set(data);
@@ -43,9 +95,10 @@ function cloneData(data) {
  */
 export function buildReferenceEdgeMask(expectedPng, options = {}) {
   assertPngLike(expectedPng, 'expectedPng');
+  const gradientClamped = [];
   const gradientThreshold = options.gradientThreshold === undefined
     ? OFFICIAL_GATE_THRESHOLDS.edgeGradientThreshold
-    : options.gradientThreshold;
+    : pickClampedMinThreshold(options, 'gradientThreshold', OFFICIAL_GATE_THRESHOLDS.edgeGradientThreshold, gradientClamped);
   const width = expectedPng.width;
   const height = expectedPng.height;
   const expected = expectedPng.data;
@@ -76,6 +129,10 @@ export function buildReferenceEdgeMask(expectedPng, options = {}) {
 }
 
 export function whitenEdgePixels(actualData, expectedData, edge) {
+  if (!actualData || !expectedData || !edge
+    || actualData.length !== expectedData.length || actualData.length !== edge.length * 4) {
+    throw new TypeError('whitenEdgePixels: actualData/expectedData lengths must be 4x edge length');
+  }
   for (let index = 0; index < edge.length; index += 1) {
     if (!edge[index]) continue;
     const at = index * 4;
@@ -89,6 +146,15 @@ export function whitenEdgePixels(actualData, expectedData, edge) {
 }
 
 export function largestBlobSize(diffMask, width, height) {
+  if (!diffMask || typeof diffMask.length !== 'number') {
+    throw new TypeError('largestBlobSize: diffMask with a numeric length is required');
+  }
+  if (!Number.isInteger(width) || !Number.isInteger(height) || width <= 0 || height <= 0) {
+    throw new TypeError('largestBlobSize: width and height must be positive integers');
+  }
+  if (diffMask.length !== width * height) {
+    throw new TypeError(`largestBlobSize: diffMask length must be width*height (${width * height}), got ${diffMask.length}`);
+  }
   let largest = 0;
   let blobCount = 0;
   let areaPixels = 0;
@@ -126,6 +192,12 @@ export function largestBlobSize(diffMask, width, height) {
 }
 
 export function computeBlobMask(actualData, expectedData, edge, blobDelta = OFFICIAL_GATE_THRESHOLDS.blobDelta) {
+  if (!actualData || !expectedData || !edge
+    || actualData.length !== expectedData.length || actualData.length !== edge.length * 4) {
+    throw new TypeError('computeBlobMask: actualData/expectedData lengths must be 4x edge length');
+  }
+  const clamped = [];
+  const effectiveBlobDelta = pickClampedThreshold({ blobDelta }, 'blobDelta', OFFICIAL_GATE_THRESHOLDS.blobDelta, clamped);
   const diffMask = new Uint8Array(edge.length);
   for (let i = 0; i < diffMask.length; i += 1) {
     if (edge[i]) continue;
@@ -135,7 +207,7 @@ export function computeBlobMask(actualData, expectedData, edge, blobDelta = OFFI
       Math.abs(actualData[at + 1] - expectedData[at + 1]),
       Math.abs(actualData[at + 2] - expectedData[at + 2]),
     );
-    if (delta > blobDelta) diffMask[i] = 1;
+    if (delta > effectiveBlobDelta) diffMask[i] = 1;
   }
   return diffMask;
 }
@@ -156,12 +228,18 @@ export function computeOfficialVsChrome(actualInput, expectedInput, pixelmatchFn
   if (typeof pixelmatchFn !== 'function') {
     throw new TypeError('computeOfficialVsChrome requires pixelmatch function');
   }
-  const blobDelta = options.blobDelta === undefined ? OFFICIAL_GATE_THRESHOLDS.blobDelta : options.blobDelta;
+  if (options === null || typeof options !== 'object') {
+    throw new TypeError('computeOfficialVsChrome: options must be an object');
+  }
+  if (options.text !== undefined && typeof options.text !== 'boolean') {
+    throw new TypeError('computeOfficialVsChrome: options.text must be a boolean when provided');
+  }
+  const thresholdClamped = [];
+  const thresholds = officialVsChromeThresholds(options, thresholdClamped);
+  const blobDelta = thresholds.blobDelta;
   const textEnabled = options.text === true;
   const edge = buildReferenceEdgeMask(expectedInput, {
-    gradientThreshold: options.edgeGradientThreshold === undefined
-      ? OFFICIAL_GATE_THRESHOLDS.edgeGradientThreshold
-      : options.edgeGradientThreshold,
+    gradientThreshold: thresholds.edgeGradientThreshold,
   });
 
   // Raw reference metrics (before edge whitening) for transparent reporting.
@@ -173,11 +251,16 @@ export function computeOfficialVsChrome(actualInput, expectedInput, pixelmatchFn
   whitenEdgePixels(actualData, expectedData, edge);
 
   const diff = options.diffPng || { width, height, data: new Uint8Array(width * height * 4) };
-  const threshold = options.pixelmatchThreshold === undefined
-    ? OFFICIAL_GATE_THRESHOLDS.pixelmatchThreshold
-    : options.pixelmatchThreshold;
-  const changed = pixelmatchFn(actualData, expectedData, diff.data, width, height, { threshold });
+  if (options.diffPng && (options.diffPng.width !== width || options.diffPng.height !== height
+    || !options.diffPng.data || options.diffPng.data.length !== width * height * 4)) {
+    throw new TypeError(`diffPng must be ${width}x${height} with data length ${width * height * 4}`);
+  }
+  const threshold = thresholds.pixelmatchThreshold;
   const total = width * height;
+  const changed = pixelmatchFn(actualData, expectedData, diff.data, width, height, { threshold });
+  if (!Number.isInteger(changed) || changed < 0 || changed > total) {
+    throw new TypeError(`computeOfficialVsChrome: pixelmatch must return an integer in [0, ${total}], got ${String(changed)}`);
+  }
   const paint = changed / total;
 
   const diffMask = computeBlobMask(actualData, expectedData, edge, blobDelta);
@@ -207,16 +290,27 @@ export function computeOfficialVsChrome(actualInput, expectedInput, pixelmatchFn
   }
 
   // Official render-golden.mjs:437-438 `!config.text` branch: non-text fixtures skip text checks.
+  // Text fixtures fail closed: a missing/null/non-finite ink (the empty-textRects trap where
+  // ink is identically 0) must throw instead of silently passing as 0.
   const inkApplicable = Boolean(textEnabled);
-  const ink = inkApplicable && options.ink !== undefined ? options.ink : (inkApplicable ? 0 : null);
-  const inkMass = inkApplicable && options.inkMass !== undefined ? options.inkMass : (inkApplicable ? 0 : null);
-  const paintPass = paint <= (options.paintMax ?? OFFICIAL_GATE_THRESHOLDS.paintMax);
-  const blobPass = blobs.largest <= (options.blobMax ?? OFFICIAL_GATE_THRESHOLDS.blobMax);
-  const inkPass = !inkApplicable || ink <= (options.inkMax ?? OFFICIAL_GATE_THRESHOLDS.inkMax);
-  const inkMassPass = !inkApplicable || inkMass <= (options.inkMassMax ?? OFFICIAL_GATE_THRESHOLDS.inkMassMax);
-  const boxPass = options.maxBoxDelta === undefined || options.maxBoxDelta === null
-    ? null
-    : options.maxBoxDelta <= (options.boxMaxDelta ?? OFFICIAL_GATE_THRESHOLDS.boxMaxDelta);
+  let ink = null;
+  let inkMass = null;
+  if (inkApplicable) {
+    ink = assertFiniteNumber(options.ink, 'ink');
+    inkMass = assertFiniteNumber(options.inkMass, 'inkMass');
+    if (ink < 0) throw new TypeError('ink must be >= 0');
+    if (inkMass < 0) throw new TypeError('inkMass must be >= 0');
+  }
+  const paintPass = paint <= thresholds.paintMax;
+  const blobPass = blobs.largest <= thresholds.blobMax;
+  const inkPass = !inkApplicable || ink <= thresholds.inkMax;
+  const inkMassPass = !inkApplicable || inkMass <= thresholds.inkMassMax;
+  let maxBoxDelta = null;
+  if (options.maxBoxDelta !== undefined && options.maxBoxDelta !== null) {
+    maxBoxDelta = assertFiniteNumber(options.maxBoxDelta, 'maxBoxDelta');
+    if (maxBoxDelta < 0) throw new TypeError('maxBoxDelta must be >= 0');
+  }
+  const boxPass = maxBoxDelta === null ? null : maxBoxDelta <= thresholds.boxMaxDelta;
 
   return {
     width,
@@ -243,7 +337,9 @@ export function computeOfficialVsChrome(actualInput, expectedInput, pixelmatchFn
     notApplicableReason: inkApplicable
       ? null
       : '本纯矢量夹具无文本节点，ink/inkMass 在官方 render-golden 中非文本夹具即为 null/notApplicable；若后续加文本必须按 TYPORA_TEXT=1 开测',
-    maxBoxDelta: options.maxBoxDelta ?? null,
+    maxBoxDelta,
+    thresholds,
+    thresholdClamped,
     passFlags: {
       paint: paintPass,
       blob: blobPass,
@@ -258,6 +354,12 @@ export function computeOfficialVsChrome(actualInput, expectedInput, pixelmatchFn
 }
 
 export function computeRawDeltaStats(actualData, expectedData, width, height, options = {}) {
+  if (!Number.isInteger(width) || width <= 0 || !Number.isInteger(height) || height <= 0) {
+    throw new TypeError('computeRawDeltaStats: width and height must be positive integers');
+  }
+  if (!actualData || !expectedData || typeof actualData.length !== 'number' || typeof expectedData.length !== 'number') {
+    throw new TypeError('computeRawDeltaStats: actualData and expectedData with numeric length are required');
+  }
   const total = width * height;
   if (actualData.length !== total * 4 || expectedData.length !== total * 4) {
     throw new Error('computeRawDeltaStats: buffer size mismatch');
@@ -371,6 +473,9 @@ export function computeIrVsOld(actualInput, expectedInput, options = {}) {
 export function buildDiffHighlightPng(actualInput, expectedInput, options = {}) {
   assertPngLike(actualInput, 'actual');
   assertPngLike(expectedInput, 'expected');
+  if (expectedInput.width !== actualInput.width || expectedInput.height !== actualInput.height) {
+    throw new Error(`buildDiffHighlightPng dimension mismatch: ${actualInput.width}x${actualInput.height} vs ${expectedInput.width}x${expectedInput.height}`);
+  }
   const width = actualInput.width;
   const height = actualInput.height;
   const data = new Uint8Array(width * height * 4);
@@ -407,19 +512,27 @@ function boxValues(box) {
  * Compare two box records { id, x, y, width, height } matched strictly by id (never zip by index).
  */
 export function compareBoxes(referenceBoxes, candidateBoxes, options = {}) {
-  const tolerance = options.tolerance === undefined ? OFFICIAL_GATE_THRESHOLDS.boxMaxDelta : options.tolerance;
-  const refList = Array.isArray(referenceBoxes) ? referenceBoxes : [];
-  const candList = Array.isArray(candidateBoxes) ? candidateBoxes : [];
-  const refMap = new Map();
-  for (const box of refList) {
-    if (!box || typeof box.id !== 'string' || !box.id) throw new TypeError('reference box requires non-empty string id');
-    refMap.set(box.id, box);
+  if (!Array.isArray(referenceBoxes) || !Array.isArray(candidateBoxes)) {
+    throw new TypeError('compareBoxes requires referenceBoxes and candidateBoxes arrays');
   }
-  const candMap = new Map();
-  for (const box of candList) {
-    if (!box || typeof box.id !== 'string' || !box.id) throw new TypeError('candidate box requires non-empty string id');
-    candMap.set(box.id, box);
-  }
+  const clamped = [];
+  const requestedTolerance = options.tolerance === undefined ? OFFICIAL_GATE_THRESHOLDS.boxMaxDelta : options.tolerance;
+  const tolerance = clampToOfficialMax(requestedTolerance, OFFICIAL_GATE_THRESHOLDS.boxMaxDelta, 'tolerance', clamped);
+  const toleranceClamped = clamped.length > 0;
+  const buildMap = (list, side) => {
+    const map = new Map();
+    for (const box of list) {
+      if (!box || typeof box.id !== 'string' || !box.id) throw new TypeError(`${side} box requires non-empty string id`);
+      if (map.has(box.id)) throw new TypeError(`${side} duplicate box id: ${box.id}`);
+      for (const field of ['x', 'y', 'width', 'height']) {
+        assertFiniteNumber(box[field], `${side} box ${box.id}.${field}`);
+      }
+      map.set(box.id, box);
+    }
+    return map;
+  };
+  const refMap = buildMap(referenceBoxes, 'reference');
+  const candMap = buildMap(candidateBoxes, 'candidate');
   const compared = [];
   const onlyReference = [];
   const onlyAdapted = [];
@@ -450,7 +563,8 @@ export function compareBoxes(referenceBoxes, candidateBoxes, options = {}) {
   }
   onlyReference.sort();
   onlyAdapted.sort();
-  const pass = maxBoxDelta <= tolerance
+  const pass = compared.length > 0
+    && maxBoxDelta <= tolerance
     && rectDiffCount === 0
     && onlyReference.length === 0
     && onlyAdapted.length === 0;
@@ -464,21 +578,35 @@ export function compareBoxes(referenceBoxes, candidateBoxes, options = {}) {
     maxBoxDeltaAt,
     rectDiffCount,
     tolerance,
+    requestedTolerance,
+    toleranceClamped,
     pass,
     details: compared,
   };
 }
 
+function isNonNegativeFinite(value) {
+  return typeof value === 'number' && Number.isFinite(value) && value >= 0;
+}
+
 export function evaluateIrVsOldPass(stats) {
-  return Boolean(stats && stats.diffGt4Pixels === 0 && stats.maxDelta <= 2);
+  if (!stats) return false;
+  return stats.diffGt4Pixels === 0 && isNonNegativeFinite(stats.maxDelta) && stats.maxDelta <= IR_VS_OLD_THRESHOLDS.maxDeltaMax;
 }
 
 export function evaluateVsChromePass(metrics) {
-  if (!metrics) return false;
+  if (!metrics || typeof metrics !== 'object') return false;
+  if (!isNonNegativeFinite(metrics.paint) || !isNonNegativeFinite(metrics.blob)) return false;
+  // maxBoxDelta: null = explicitly not measured (skip); undefined = malformed record (fail).
+  if (metrics.maxBoxDelta === undefined) return false;
+  if (metrics.maxBoxDelta !== null
+    && !(isNonNegativeFinite(metrics.maxBoxDelta) && metrics.maxBoxDelta <= OFFICIAL_GATE_THRESHOLDS.boxMaxDelta)) return false;
+  if (metrics.textEnabled) {
+    if (!isNonNegativeFinite(metrics.inkValue) || !isNonNegativeFinite(metrics.inkMassValue)) return false;
+    if (metrics.inkValue > OFFICIAL_GATE_THRESHOLDS.inkMax || metrics.inkMassValue > OFFICIAL_GATE_THRESHOLDS.inkMassMax) return false;
+  }
   return metrics.paint <= OFFICIAL_GATE_THRESHOLDS.paintMax
-    && metrics.blob <= OFFICIAL_GATE_THRESHOLDS.blobMax
-    && (metrics.maxBoxDelta === null || metrics.maxBoxDelta === undefined || metrics.maxBoxDelta <= OFFICIAL_GATE_THRESHOLDS.boxMaxDelta)
-    && (metrics.textEnabled ? (metrics.inkValue <= OFFICIAL_GATE_THRESHOLDS.inkMax && metrics.inkMassValue <= OFFICIAL_GATE_THRESHOLDS.inkMassMax) : true);
+    && metrics.blob <= OFFICIAL_GATE_THRESHOLDS.blobMax;
 }
 
 export function computeM21LegacyRawMetrics(candidateInput, referenceInput, pixelmatchFn, options = {}) {
@@ -534,9 +662,15 @@ export function computeM21LegacyRawMetrics(candidateInput, referenceInput, pixel
 export function attributeDiffByRegions(candidateInput, referenceInput, regions, options = {}) {
   assertPngLike(candidateInput, 'candidate');
   assertPngLike(referenceInput, 'reference');
+  if (referenceInput.width !== candidateInput.width || referenceInput.height !== candidateInput.height) {
+    throw new Error(`attributeDiffByRegions dimension mismatch: ${candidateInput.width}x${candidateInput.height} vs ${referenceInput.width}x${referenceInput.height}`);
+  }
   const { width, height } = candidateInput;
-  const cssScale = options.cssScale || 1;
+  const cssScale = options.cssScale === undefined ? 1 : options.cssScale;
+  assertFiniteNumber(cssScale, 'cssScale');
+  if (cssScale <= 0) throw new TypeError('cssScale must be > 0');
   const deltaThreshold = options.deltaThreshold === undefined ? 4 : options.deltaThreshold;
+  assertFiniteNumber(deltaThreshold, 'deltaThreshold');
   const maxCoords = options.maxCoords === undefined ? 200 : options.maxCoords;
   const summary = {};
   for (const [name, r] of Object.entries(regions || {})) {
@@ -567,7 +701,7 @@ export function attributeDiffByRegions(candidateInput, referenceInput, regions, 
         }
       }
       target.diffPixels += 1;
-      if (d > 4) target.diffGt4Pixels += 1;
+      if (d > deltaThreshold) target.diffGt4Pixels += 1;
       if (d > target.maxDelta) target.maxDelta = d;
       if (target.sampleCoords.length < Math.min(20, maxCoords)) {
         target.sampleCoords.push({ px: [x, y], css: [Number(xCss.toFixed(2)), Number(yCss.toFixed(2))], delta: d });

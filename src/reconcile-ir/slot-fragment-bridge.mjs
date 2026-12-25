@@ -2,6 +2,7 @@
 // Pure JS, browser-safe: no builtin imports, no host DOM globals, no code evaluation.
 
 import {
+  VOID_TAGS,
   decodeHtmlEntities,
   parseHtml,
   parseTemplate,
@@ -22,6 +23,10 @@ const COMPLEX_UNREGISTERED_TAGS = new Set([
 ]);
 
 const FRAG_EXPR = '__fragItems';
+
+// Downstream skeleton parsing is recursive; fragments nested deeper than this are
+// classified malformed (fallback-l3) instead of exhausting the call stack.
+const MAX_FRAGMENT_DEPTH = 1000;
 
 function codeUnitCompare(a, b) {
   return a < b ? -1 : a > b ? 1 : 0;
@@ -271,6 +276,14 @@ function isUnsafeUrlValue(rawValue, attrName) {
   return false;
 }
 
+const SMIL_VALUE_ATTRS = new Set(['values', 'to', 'from']);
+const SMIL_ANIMATION_TAGS = new Set(['animate', 'set', 'animateTransform', 'animateMotion']);
+
+function isScriptCapableSvgDataUrl(rawValue) {
+  const raw = rawValue == null ? '' : String(rawValue);
+  return /data\s*:\s*image\s*\/\s*svg\s*\+xml/i.test(decodeHtmlEntities(raw));
+}
+
 function inspectHtml(html) {
   const flags = { malformedInterpolation: false };
   const tokens = tokenizeHtml(html, { interpolate: false, flags });
@@ -279,20 +292,99 @@ function inspectHtml(html) {
   let eventAttr = null;
   let unsafeUrl = null;
   let malformed = false;
+  let maxDepth = 0;
+  // Depth tracking mirrors buildPlanTree in skeleton.mjs: void/self-closing
+  // elements never enter the stack, implied end tags pop, and a close tag
+  // truncates the stack at its matching open (no match = no-op). Counting
+  // raw open/close tokens instead would inflate depth for flat void-element
+  // siblings and let mismatched closes shrink the count.
+  const openStack = [];
+  const pCloserTags = new Set([
+    'address', 'article', 'aside', 'blockquote', 'center', 'details', 'dialog', 'dir',
+    'div', 'dl', 'fieldset', 'figcaption', 'figure', 'footer', 'form', 'h1', 'h2', 'h3',
+    'h4', 'h5', 'h6', 'header', 'hgroup', 'hr', 'listing', 'main', 'menu', 'nav', 'ol',
+    'p', 'plaintext', 'pre', 'search', 'section', 'summary', 'table', 'ul', 'xmp',
+  ]);
+  const buttonScopeBoundaryTags = new Set([
+    'applet', 'caption', 'html', 'table', 'td', 'th', 'marquee', 'object', 'template', 'button',
+  ]);
+  const impliesCloseTag = (openTag, topTag) => {
+    if (openTag === 'li') return topTag === 'li';
+    if (pCloserTags.has(openTag)) return topTag === 'p';
+    if (openTag === 'tr') return topTag === 'tr' || topTag === 'td' || topTag === 'th';
+    if (openTag === 'td' || openTag === 'th') return topTag === 'td' || topTag === 'th';
+    if (openTag === 'option') return topTag === 'option';
+    return false;
+  };
+  const closeOpenTag = (tag) => {
+    if (tag === 'p') {
+      for (let s = openStack.length - 1; s >= 0; s -= 1) {
+        if (openStack[s] === 'p') { openStack.length = s; break; }
+        if (buttonScopeBoundaryTags.has(openStack[s])) break;
+      }
+      return;
+    }
+    for (let s = openStack.length - 1; s >= 0; s -= 1) {
+      if (openStack[s] === tag) { openStack.length = s; break; }
+    }
+  };
+  let smilValueUnsafe = false;
+  let smilUnsafeAttr = null;
 
-  for (const tok of tokens) {
-    if (tok.type !== 'open') continue;
+  for (let ti = 0; ti < tokens.length; ti += 1) {
+    const tok = tokens[ti];
+    if (tok.type === 'open') {
+      if (!tok.selfClosing && !VOID_TAGS.has(tok.tag)) {
+        while (openStack.length > 0 && impliesCloseTag(tok.tag, openStack[openStack.length - 1])) openStack.pop();
+        openStack.push(tok.tag);
+        if (openStack.length > maxDepth) maxDepth = openStack.length;
+      }
+      if (maxDepth > MAX_FRAGMENT_DEPTH) {
+        malformed = true;
+        flags.malformedInterpolationReason = 'deeply-nested';
+        break;
+      }
+    } else if (tok.type === 'close') {
+      closeOpenTag(tok.tag);
+      continue;
+    } else {
+      continue;
+    }
     openTokens.push(tok);
     if (!tok.closed) malformed = true;
     if (tok.tag === 'script') hasScript = true;
+    const tokLower = String(tok.tag || '').toLowerCase();
+    const isSmil = SMIL_ANIMATION_TAGS.has(tok.tag) || SMIL_ANIMATION_TAGS.has(tokLower);
+    let smilTargetsUrl = false;
+    if (isSmil) {
+      const tgt = tok.attrs.find((a) => a.nameLower === 'attributename');
+      if (tgt && /^(?:xlink:)?href$/i.test(stripJsWhitespaceAndControls(String(tgt.hasValue ? tgt.value : '')))) {
+        smilTargetsUrl = true;
+      }
+    }
     for (const attr of tok.attrs) {
       const name = attr.nameLower;
       if (!eventAttr && name.length > 2 && name.startsWith('on')) eventAttr = name;
       if (!unsafeUrl && isUnsafeUrlValue(attr.value, name)) unsafeUrl = name;
+      if (!unsafeUrl && tokLower === 'object' && name === 'data' && isScriptCapableSvgDataUrl(attr.value)) unsafeUrl = name;
+      if (smilTargetsUrl && SMIL_VALUE_ATTRS.has(name)) {
+        // SMIL `values` is a semicolon-separated list; every segment is a candidate URL.
+        const parts = String(attr.hasValue ? attr.value : '').split(';');
+        for (const part of parts) {
+          if (isUnsafeUrlValue(part, 'href')) {
+            smilValueUnsafe = true;
+            if (smilUnsafeAttr === null) smilUnsafeAttr = name;
+          }
+        }
+      }
     }
+    if (smilValueUnsafe && unsafeUrl === null) unsafeUrl = smilUnsafeAttr;
   }
+  if (maxDepth > MAX_FRAGMENT_DEPTH) malformed = true;
 
-  const tree = parseHtml(html);
+  const tree = malformed && maxDepth > MAX_FRAGMENT_DEPTH
+    ? { type: 'root', id: 'root', tag: '#root', children: [], shapeKey: null, componentShapeKey: null, tagShapeKey: null }
+    : parseHtml(html);
   return {
     html,
     tokens,
@@ -303,6 +395,7 @@ function inspectHtml(html) {
     eventAttr,
     unsafeUrl,
     malformed,
+    maxDepth,
   };
 }
 
@@ -586,7 +679,7 @@ export function extractFragmentSkeleton(input, options = {}) {
   const signature = `R(${rootSigs.join('')})`;
   const skeletonKey = `sk_${sha256Hex(signature).slice(0, 32)}`;
   const slotValues = slots.map((s) => s.value);
-  const slotMap = {};
+  const slotMap = Object.create(null);
   for (const slot of slots) slotMap[slot.name] = slot.value;
 
   return {
@@ -1241,6 +1334,11 @@ function keyValueMapEqual(a, b) {
     if (ak[i] !== bk[i]) return false;
     if (String(ao[ak[i]]) !== String(bo[bk[i]])) return false;
   }
+  // Own-property check: '__proto__' inherited from Object.prototype must not
+  // masquerade as a present attribute/style key on either side.
+  for (const k of ak) {
+    if (!Object.prototype.hasOwnProperty.call(ao, k) || !Object.prototype.hasOwnProperty.call(bo, k)) return false;
+  }
   return true;
 }
 
@@ -1543,16 +1641,30 @@ export function classifyFragmentUpdate(args, options = {}) {
       attrName: rawInspected.unsafeUrl,
     });
   }
+  if (rawInspected.malformed && rawInspected.maxDepth > MAX_FRAGMENT_DEPTH) {
+    return fallbackL3(templateId, fragmentSlotName, 'malformed-deeply-nested');
+  }
   if (rawInspected.malformed) {
     return fallbackL3(templateId, fragmentSlotName, 'malformed-html');
   }
+
+  let oldInspected = null;
+  if (hasOldHtml) {
+    oldInspected = inspectHtml(oldHtml);
+    if (oldInspected.malformed && oldInspected.maxDepth > MAX_FRAGMENT_DEPTH) {
+      return fallbackL3(templateId, fragmentSlotName, 'malformed-deeply-nested');
+    }
+  }
+  let oldInfo = null;
 
   const templatePlan = findSkeletonTemplatePlan(
     extractFragmentSkeleton(newHtml, { _inspected: rawInspected }),
     entries,
   );
   const newInfo = extractFragmentSkeleton(newHtml, { _inspected: rawInspected, template: templatePlan || undefined });
-  const oldInfo = hasOldHtml ? extractFragmentSkeleton(oldHtml, { template: templatePlan || undefined }) : null;
+  if (hasOldHtml) {
+    oldInfo = extractFragmentSkeleton(oldHtml, { _inspected: oldInspected, template: templatePlan || undefined });
+  }
   const matchedEntry = templateMatchesSkeleton(newInfo, entries);
 
   const sameSkeleton = Boolean(oldInfo && oldInfo.signature === newInfo.signature);

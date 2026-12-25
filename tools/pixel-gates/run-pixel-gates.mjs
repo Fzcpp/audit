@@ -52,17 +52,29 @@ export function parseArgs(argv = process.argv.slice(2)) {
     executablePath: process.env.CHROME || '',
     help: false,
   };
-  for (let i = 0; i < argv.length; i += 1) {
-    const token = argv[i];
-    if (token === '--out') out.out = path.resolve(argv[++i]);
-    else if (token === '--typora-root') out.typoraRoot = path.resolve(argv[++i]);
-    else if (token === '--audit-root') out.auditRoot = path.resolve(argv[++i]);
-    else if (token === '--samples') out.samples = Number.parseInt(argv[++i], 10);
-    else if (token === '--state') out.state = argv[++i];
-    else if (token === '--executable-path') out.executablePath = argv[++i];
+  let cursor = 0;
+  const takeValue = (flag) => {
+    const value = argv[cursor + 1];
+    if (value === undefined) throw new Error(`${flag} requires a value`);
+    cursor += 1;
+    return value;
+  };
+  const parseSamples = (raw) => {
+    if (!/^\d+$/.test(String(raw))) throw new Error('--samples must be a non-negative integer');
+    return Number.parseInt(raw, 10);
+  };
+  for (cursor = 0; cursor < argv.length; cursor += 1) {
+    const token = argv[cursor];
+    if (token === '--out') out.out = path.resolve(takeValue('--out'));
+    else if (token === '--typora-root') out.typoraRoot = path.resolve(takeValue('--typora-root'));
+    else if (token === '--audit-root') out.auditRoot = path.resolve(takeValue('--audit-root'));
+    else if (token === '--samples') out.samples = parseSamples(takeValue('--samples'));
+    else if (token === '--state') out.state = takeValue('--state');
+    else if (token === '--executable-path') out.executablePath = takeValue('--executable-path');
     else if (token === '--help' || token === '-h') out.help = true;
     else throw new Error(`unknown argument: ${token}`);
   }
+  if (out.state !== 'base' && out.state !== 'updated') throw new Error('--state must be base|updated');
   if (!Number.isInteger(out.samples) || out.samples < 0) throw new Error('--samples must be a non-negative integer');
   if (!out.typoraRoot) out.typoraRoot = '/d/Projects2027/lowpoly-game/typora-wt-audit';
   if (process.platform !== 'win32' && out.typoraRoot.startsWith('/d/')) {
@@ -116,11 +128,31 @@ const MIME = Object.freeze({
   '.png': 'image/png',
 });
 
-function safeResolveInside(root, relPath) {
+export function safeResolveInside(root, relPath) {
   const abs = path.resolve(root, relPath);
   const normalizedRoot = path.resolve(root);
   if (abs !== normalizedRoot && !abs.startsWith(normalizedRoot + path.sep)) return null;
   return abs;
+}
+
+function resolveInsideRealRoot(root, candidate) {
+  const normalizedRoot = path.resolve(root);
+  let realRoot;
+  try {
+    realRoot = fs.realpathSync(normalizedRoot);
+  } catch {
+    return null;
+  }
+  const lexical = safeResolveInside(normalizedRoot, path.relative(normalizedRoot, candidate));
+  if (!lexical) return null;
+  let realCandidate;
+  try {
+    realCandidate = fs.realpathSync(lexical);
+  } catch {
+    return lexical;
+  }
+  if (realCandidate !== realRoot && !realCandidate.startsWith(realRoot + path.sep)) return null;
+  return realCandidate;
 }
 
 export function startStaticServer({ auditRoot, typoraRoot, prototypeSubpath = '/prototypes/pixel-gates', batchSubpath = '/prototypes/batch' }) {
@@ -132,15 +164,19 @@ export function startStaticServer({ auditRoot, typoraRoot, prototypeSubpath = '/
       const rawUrl = String(req.url || '/').split('?')[0];
       const url = decodeURIComponent(rawUrl);
       let file = null;
+      let serveRoot = protoDir;
       if (url.startsWith('/__typora_src__/')) {
         const rel = url.slice('/__typora_src__/'.length);
+        serveRoot = srcDir;
         file = safeResolveInside(srcDir, rel);
       } else if (url.startsWith('/batch/')) {
+        serveRoot = batchDir;
         file = safeResolveInside(batchDir, url.slice('/batch/'.length));
       } else {
         const rel = url === '/' ? 'index.html' : url.replace(/^\/+/, '');
         file = safeResolveInside(protoDir, rel);
       }
+      if (file) file = resolveInsideRealRoot(serveRoot, file);
       if (!file || !fs.existsSync(file) || !fs.statSync(file).isFile()) {
         res.statusCode = 404;
         res.setHeader('content-type', 'text/plain; charset=utf-8');

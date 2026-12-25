@@ -727,6 +727,11 @@ export function parseArgs(argv = process.argv.slice(2)) {
 
   for (let i = 0; i < argv.length; i += 1) {
     const raw = argv[i];
+    if (raw === '-h') {
+      config.help = true;
+      config.helpText = HELP_TEXT;
+      return config;
+    }
     if (typeof raw !== 'string' || !raw.startsWith('--')) {
       throw new Error(`未知参数（位置参数不受支持）: ${String(raw)}`);
     }
@@ -1067,6 +1072,22 @@ function isInsideOrSame(parent, target) {
   return rel === '' || (!rel.startsWith('..' + path.sep) && rel !== '..' && !path.isAbsolute(rel));
 }
 
+function realPathForCheck(target) {
+  let current = path.resolve(target);
+  const suffix = [];
+  for (;;) {
+    try {
+      const real = fs.realpathSync(current);
+      return suffix.length ? path.join(real, ...suffix) : real;
+    } catch {
+      const parent = path.dirname(current);
+      if (parent === current) return path.resolve(target);
+      suffix.unshift(path.basename(current));
+      current = parent;
+    }
+  }
+}
+
 export function validateOutDir(outDir, options = {}) {
   if (!outDir || typeof outDir !== 'string' || !String(outDir).trim()) {
     throw new Error('报告输出目录 --out 不能为空');
@@ -1089,6 +1110,13 @@ export function validateOutDir(outDir, options = {}) {
   for (const protectedDir of protectedSubtrees) {
     if (isInsideOrSame(protectedDir, resolved) || isInsideOrSame(resolved, protectedDir)) {
       throw new Error(`拒绝把 --out 指向游戏源码/只读报告/源码目录或其父级: ${resolved}（受保护: ${protectedDir}）`);
+    }
+  }
+  const realResolved = realPathForCheck(resolved);
+  for (const protectedDir of protectedSubtrees) {
+    const realProtected = realPathForCheck(protectedDir);
+    if (isInsideOrSame(realProtected, realResolved) || isInsideOrSame(realResolved, realProtected)) {
+      throw new Error(`拒绝把 --out 指向游戏源码/只读报告/源码目录或其父级（真实路径复核）: ${resolved} -> ${realResolved}（受保护: ${protectedDir}）`);
     }
   }
   return resolved;
@@ -1612,14 +1640,18 @@ export function buildChiefCliExamples(options = {}) {
 
 export function renderMarkdownReport(report) {
   const lines = [];
-  const suite = report.summary || summarizeSuiteResults(report.games || [], {});
-  const m2m3Pass = suite.pass && !report.partialSelection;
+  const recomputed = summarizeSuiteResults(report.games || [], {});
+  const suite = report.summary || recomputed;
+  const reportedPass = typeof report.pass === 'boolean' ? report.pass : recomputed.pass;
+  const m2m3Pass = typeof report.m2m3HardGatePass === 'boolean'
+    ? report.m2m3HardGatePass
+    : (reportedPass && !report.partialSelection && recomputed.pass);
 
   lines.push('# 9 款游戏 pageerror 安全巡检报告');
   lines.push('');
   lines.push(`- 生成时间：${report.generatedAt}`);
   lines.push(`- 报告口径：\`${report.schemaVersion}\`（M2 / M3 安全巡检硬门：9 款 \`pageErrors=0\`、\`crashes=0\`、无白屏、巡检轨迹全部完成）`);
-  lines.push(`- 本轮子集是否全过：**${suite.pass ? 'PASS' : 'FAIL'}**（${suite.passedGames}/${report.partialSelection ? report.games.length : suite.expectedGames}）`);
+  lines.push(`- 本轮子集是否全过：**${reportedPass ? 'PASS' : 'FAIL'}**（${suite.passedGames}/${report.partialSelection ? report.games.length : suite.expectedGames}）`);
   lines.push(`- **M2/M3 九款完整硬门结论（m2m3HardGatePass）**：**${m2m3Pass ? 'PASS' : (report.partialSelection ? 'N/A —— 本次为 --games 子集运行，不能据此宣布九款硬门达标' : 'FAIL')}**`);
   if (report.partialSelection) {
     lines.push(`- ⚠️ 本次通过 \`--games\` 仅运行子集（${report.selectedGameIds.join(', ')}），缺少：${(report.missingNineIds || []).join(', ') || '无'}。正式 M2/M3 验收必须跑满全部 9 款。`);
@@ -1734,11 +1766,11 @@ export async function runSafetyAudit(options = {}) {
   const log = options.log === false ? null : (typeof options.log === 'function' ? options.log : console.log);
 
   let selectedIds = Array.isArray(options.games) && options.games.length ? options.games.slice() : GAME_IDS.slice();
-  if (options.strictOrder !== false) {
-    selectedIds = GAME_IDS.filter((id) => selectedIds.includes(id));
-  }
   for (const id of selectedIds) {
     if (!GAME_IDS.includes(id)) throw new Error(`未知游戏 ID: ${id}`);
+  }
+  if (options.strictOrder !== false) {
+    selectedIds = GAME_IDS.filter((id) => selectedIds.includes(id));
   }
 
   validateTrajectories(SAFETY_TRAJECTORIES);

@@ -588,6 +588,9 @@ function normalizeOptString(value, label) {
 }
 
 function writeInlineEntry(w, entry) {
+  if (entry === null || entry === undefined || typeof entry !== 'object') {
+    fail('INVALID_TYPE', 'textBundle.inline: sparse inline array hole is not a valid inline entry');
+  }
   if (entry.kind === 'element') {
     w.u8(1);
     w.varint(entry.nodeId);
@@ -635,7 +638,11 @@ export function normalizeTextBundle(input = {}) {
   let inline = null;
   if (inlineRaw != null) {
     if (!Array.isArray(inlineRaw)) fail('INVALID_TYPE', 'textBundle.inline: expected array or null');
-    inline = inlineRaw.map((entry, index) => normalizeInlineEntry(entry, index));
+    inline = new Array(inlineRaw.length);
+    for (let index = 0; index < inlineRaw.length; index += 1) {
+      if (!(index in inlineRaw)) continue;
+      inline[index] = normalizeInlineEntry(inlineRaw[index], index);
+    }
   }
   const metricsRevRaw = pick(input, ['metricsRev', 'metrics_rev']);
   return {
@@ -1288,7 +1295,10 @@ function deltaOpRank(op) {
 
 export function normalizeDeltaOps(rawOps, options = {}) {
   if (!Array.isArray(rawOps)) fail('INVALID_TYPE', 'delta frame: ops must be an array');
-  const ops = rawOps.map((op, index) => normalizeDeltaOp(op, index));
+  const ops = new Array(rawOps.length);
+  for (let index = 0; index < rawOps.length; index += 1) {
+    ops[index] = normalizeDeltaOp(rawOps[index], index);
+  }
   if (ops.length === 0) return ops;
   const resetCount = ops.filter((op) => op.op === LK2_OPCODES.RESET).length;
   if (resetCount > 0) {

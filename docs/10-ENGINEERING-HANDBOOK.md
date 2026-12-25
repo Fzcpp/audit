@@ -2,7 +2,7 @@
 
 > 本手册面向在 `audit` 与 `audit-lab` 上干活的执行 agent、评审与 Chief 发布人。所有命令的参数名均**实读脚本源码核对**；命令示例默认在 **Git Bash**（Windows，`bash.exe`）中执行，PowerShell 差异处单独给出。与 `DECISIONS.md` 的对应关系：ADR-001/003/016（`audit` 引擎独立仓双 `.git` 轨、Tower 普通文件跟踪与镜像发布纪律）、**ADR-022（MS1 收口用户拍板：`Fzcpp/audit` 与 `Fzcpp/audit-lab` 转为 GitHub 公开开源仓 `public`、许可证保持 PolyForm Noncommercial 1.0.0 且与主仓 `lowpoly-game` `LICENSE` 正文一致、`package.json` `private: true` 仅防误发 npm、不发公共 npm 包且不为 `audit` 单独开 Pages；`audit-lab` 经用户明确点名以 `games/audit-lab` 子模块接入根仓 `main`——修订 ADR-001/H7 私有定位与 ADR-016 中 `audit-lab` 不挂 gitlink 的旧约定，`audit` 引擎本体仍不挂根仓 gitlink）**、ADR-015（全链路 LF 规范字节）、ADR-018（腾讯云执行机与锁隔离）、ADR-019（AIR1 区段冻结与扩展区段契约）、ADR-020（Tower 默认继承模型与 503/断流保留 worktree 现场接续纪律）、**ADR-021（MS1 用户拍板：布局与字体 Rust 核心收归 audit 自有 crate `crates/audit-layout-kernel`（M71 已合入主干 merge `142a554`）与 `crates/audit-font-shaper`（M72 已合入），外部 `typora-wt-audit` 降级为只读对拍 oracle；`dist/*.wasm` 提交入库，`target/` 与字体二进制永不入库，改 Rust 源码必须重编 `dist/`）**。**ADR-023（用户出差前明确拍板：持续自治高并行推进授权，取代方案 A 的「MS1 后全部 Agent 停机等待用户审核、未经拍板不开新方向」暂停条款；六道闸自检工具、硬门不放宽、诚实证据口径、scope 隔离、独立评审、worker 不直接 push 公开仓而由 Chief 统一同步等纪律全部继续有效）**。自有 Rust crate 的构建与重编命令见 [`../README.md`](../README.md)「Rust 自有 crate 构建与直接使用」小节；MS1 方案 A 历史演进、ADR-023 当前阶段与六道闸快照说明见 [`09-CURRENT-STATUS-AND-ROADMAP.md`](09-CURRENT-STATUS-AND-ROADMAP.md) §1.1–§1.3（M73 merge `7cc4dcb`、M76 merge `16e6763` 在 `142a554` 生成 `reports/ms1/` 快照；试跑命令 `node tools/ms1/run-ms1-audit.mjs --out out/ms1-recheck` 不覆盖入库快照）。上一次（M104）同步核对基点为 `294d0bc6a6ffc07f5fbebcbb375eefc93e844d22`（历史快照）；**本次（M115）同步核对基点为 `tower-base-20261224 = 381131ec8206c040577c29369a701dfcc6105301`**（短 `381131e`，2026-12-25 09:00:06 +0800 用 `git rev-parse` 实查；在途 merge 持续追加，实时以 `git rev-parse tower-base-20261224` 为准）；该核对基点下 `src/` 实测 **30 个目录**（107 个 `.mjs`）、`tools/` **27 个目录**、`reports/` **19 个目录**、`test/` **64 个测试子目录**（新增目录与明细见 `09` §2 与 `11` §14.20）。本手册其余小节若标注特定历史 commit（如 `c134922`、PR #36 时点 gitlink）属原时点留档；看板 `data/report.json` 条数、`probe.mjs` 资产路径解析等现行状态以本节下方 M115 注记为准。
 >
-> 阅读顺序与边界：硬约束见 `../AGENTS.md`（许可证 PolyForm Noncommercial 1.0.0、H1–H8 边界、文档白名单 **13 篇（00～11 与 `DECISIONS.md`）**），当前进度见 [`09-CURRENT-STATUS-AND-ROADMAP.md`](09-CURRENT-STATUS-AND-ROADMAP.md)，数据出处与数字见 [`11-EVIDENCE-LEDGER.md`](11-EVIDENCE-LEDGER.md)，硬门与像素判据见 [`06-QUALITY-GATES-AND-MILESTONES.md`](06-QUALITY-GATES-AND-MILESTONES.md) 与 [`00-VISION-AND-BOUNDARIES.md`](00-VISION-AND-BOUNDARIES.md)。本文不再另立门值。
+> 阅读顺序与边界：硬约束见 `../AGENTS.md`（许可证 PolyForm Noncommercial 1.0.0、H1–H8 边界、文档白名单 **14 篇（00～12 与 `DECISIONS.md`）**），当前进度见 [`09-CURRENT-STATUS-AND-ROADMAP.md`](09-CURRENT-STATUS-AND-ROADMAP.md)，数据出处与数字见 [`11-EVIDENCE-LEDGER.md`](11-EVIDENCE-LEDGER.md)，硬门与像素判据见 [`06-QUALITY-GATES-AND-MILESTONES.md`](06-QUALITY-GATES-AND-MILESTONES.md) 与 [`00-VISION-AND-BOUNDARIES.md`](00-VISION-AND-BOUNDARIES.md)。本文不再另立门值。
 
 ---
 
@@ -26,7 +26,7 @@ D:/Projects2027/lowpoly-game/                         ← 外层主工作树（�
 ├── audit/                                            ← 在主检出里带【内层独立 .git】
 │   ├── .git/        独立 git 仓库：origin = https://github.com/Fzcpp/audit.git（public 公开开源仓，main，ADR-022）
 │   │                PolyForm Noncommercial 1.0.0（与主仓 LICENSE 正文一致）；package.json private:true 仅防误发 npm；远端 HEAD 由 Chief 同步发布更新
-│   ├── docs/        13 篇固定文件名文档（00～11 + DECISIONS.md）
+│   ├── docs/        14 篇固定文件名文档（00～12 + DECISIONS.md）
 │   ├── src/(27 目录)  tools/(22 目录)  test/  reports/(16 目录)  prototypes/  crates/  kernel/（顶层 compiler/ 未建，离线编译器在 tools/compiler/）
 │   └── typora-baseline.json   指向外部只读基线 ../typora-wt-audit（c8b2f04，只读对拍 oracle）
 │
@@ -981,8 +981,12 @@ try {
 
 ## 8. 文档文件名白名单（交叉链接唯一允许集合）
 
-`audit/docs/` 下固定 **13 篇（00～11 与 `DECISIONS.md`）**，任何 `docs/*.md` 交叉链接只能使用以下精确文件名，外加 `../README.md`（`README.md`）与 `../AGENTS.md`（`AGENTS.md`）：
+`audit/docs/` 下固定 **14 篇（00～12 与 `DECISIONS.md`）**，任何 `docs/*.md` 交叉链接只能使用以下精确文件名，外加 `../README.md`（`README.md`）与 `../AGENTS.md`（`AGENTS.md`）：
 
-`00-VISION-AND-BOUNDARIES.md`、`01-ARCHITECTURE-OVERVIEW.md`、`02-IR-SPEC-AND-SLOTS.md`、`03-RENDERING-AND-BATCHING.md`、`04-LAYOUT-AND-TEXT-PIPELINE.md`、`05-DOM-BRIDGE-AND-FALLBACK.md`、`06-QUALITY-GATES-AND-MILESTONES.md`、`07-WEIXIN-PLATFORM-CONSTRAINTS.md`、`08-BASELINE-DIVERGENCES.md`、`09-CURRENT-STATUS-AND-ROADMAP.md`、`10-ENGINEERING-HANDBOOK.md`、`11-EVIDENCE-LEDGER.md`、`DECISIONS.md`。
+`00-VISION-AND-BOUNDARIES.md`、`01-ARCHITECTURE-OVERVIEW.md`、`02-IR-SPEC-AND-SLOTS.md`、`03-RENDERING-AND-BATCHING.md`、`04-LAYOUT-AND-TEXT-PIPELINE.md`、`05-DOM-BRIDGE-AND-FALLBACK.md`、`06-QUALITY-GATES-AND-MILESTONES.md`、`07-WEIXIN-PLATFORM-CONSTRAINTS.md`、`08-BASELINE-DIVERGENCES.md`、`09-CURRENT-STATUS-AND-ROADMAP.md`、`10-ENGINEERING-HANDBOOK.md`、`11-EVIDENCE-LEDGER.md`、`12-WORKFLOW-PR-FLOW.md`、`DECISIONS.md`。
 
 禁止自造 `IR-SPEC.md`、`overview.md`、带日期后缀的报告 md 放进 `docs/`（实验报告统一放 `reports/<阶段>/`）。并行期其它 worker 负责的文档可能尚未合入当前 worktree，新增测试对文档的断言应遵守 `AGENTS.md` §2.4：本任务自建文件强制断言存在，对其他并行文件只校验链接拼写属于白名单（由 M40 在 `test/smoke.test.mjs` 统一更新，本文作者不改测试文件）。
+
+## 9. PR 协作工作流（2026-12-25 起）
+
+GitHub Flow 精简版：`main` 唯一长期主干 + 短命分支 + PR + 必需检查 `scope-guard`/`directed-tests` + `review-clean` 标签门 + 串行合并队列 + 合并后自动删分支；**不设 `dev` 分支**（曾建远端 `dev` 已删除，理由见 `docs/12-WORKFLOW-PR-FLOW.md` §1）。标签语义与 Tower 状态映射：`coding` / `review-needed` / `changes-requested` / `review-clean` / `ready-to-merge` / `ci-failing` / `blocked`。PR 模板、CODEOWNERS、网关脚本在 `.github/` 与 `tools/pr-gate/`（M188 已合入）；Tower→GitHub 自动化桥接 `pr-bridge.mjs` 属第二阶段（M198 进行中，默认 dry-run，`--apply` 才真实调用）。过渡期 worker 仍不 push、不开 PR，由 Chief 按 `docs/12-WORKFLOW-PR-FLOW.md` 与 §6 双轨规则同步公开仓。

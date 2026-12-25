@@ -29,6 +29,8 @@ import {
   PROTOCOL_POLICY,
   parseWrapperArgs,
 } from '../../tools/bench-baseline/wrapper.mjs';
+import { parseCli as parseRunnerCli } from '../../tools/bench-baseline/runner.mjs';
+import { resolveGamesRoot } from '../../tools/bench-baseline/paths.mjs';
 import {
   evaluateWindowValid,
   DEFAULT_WINDOW_POLICY,
@@ -478,6 +480,19 @@ test('M34 两次归档 outerMeta 只读取证：postWindow.maxDeviationPct 是�
 
   assert.deepEqual(a1.probes.outerPostCpu.timesMs, [76.328, 78.328, 85.713, 79.599, 79.451]);
   assert.equal(upperMedian(a1.probes.outerPostCpu.timesMs), 79.451);
+});
+
+test('M166 对抗回归：wrapper/runner CLI 缺值与非法数字抛错，显式无效 games root 失败关闭', () => {
+  assert.throws(() => parseWrapperArgs(['node', 'wrapper.mjs', '--seed', 'abc']), /有限数字/);
+  assert.throws(() => parseWrapperArgs(['node', 'wrapper.mjs', '--run-tag']), /需要一个值/);
+  assert.throws(() => parseWrapperArgs(['node', 'wrapper.mjs', '--cold-pairs']), /需要一个值/);
+  assert.throws(() => parseRunnerCli(['node', 'runner.mjs', '--seed', 'abc']), /有限数字/);
+  assert.throws(() => parseRunnerCli(['node', 'runner.mjs', '--json-out']), /需要一个值/);
+  assert.throws(() => parseRunnerCli(['node', 'runner.mjs', '--json-out', '--smoke']), /需要一个值/);
+  assert.equal(parseRunnerCli(['node', 'runner.mjs', '--seed', '42']).seed, 42);
+
+  const fakeGames = path.join(os.tmpdir(), `audit-m166-no-games-${process.pid}`);
+  assert.throws(() => resolveGamesRoot({ cliArg: fakeGames, auditDir: AUDIT_ROOT, env: {} }), /显式 games root 无效/);
 });
 
 test('bench-baseline 全部工具脚本无 eval( / new Function( / worker_threads，LF 行尾', () => {

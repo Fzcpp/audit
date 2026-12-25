@@ -236,6 +236,9 @@ export function compareDecodedAgainstChrome(decodedBlock, expectedChromeComputed
 
 export function bakeOneFixture(fixtureSpec, collected, options = {}) {
   const opts = { ...options };
+  if (!collected || !Array.isArray(collected.states) || collected.states.length === 0) {
+    throw new RangeError(`bakeOneFixture(${fixtureSpec && fixtureSpec.id}): collected.states must be a non-empty array`);
+  }
   const { skipPropertyKeys, keywordSkipReasons } = preflightKeywordSkips(collected);
   const skippedProperties = classifySkippedProperties(fixtureSpec, collected, { skipPropertyKeys, keywordSkipReasons });
 
@@ -779,15 +782,25 @@ export function runBakeFromCollected(collectedById, options = {}) {
 
 export function parseArgs(argv) {
   const out = { mode: 'remote', out: DEFAULT_REPORT_DIR };
+  const requireValue = (flag, idx) => {
+    const v = argv[idx];
+    if (v === undefined) throw new Error(`parseArgs: ${flag} requires a value`);
+    return v;
+  };
   for (let i = 0; i < argv.length; i += 1) {
     const a = argv[i];
-    if (a === '--mode') out.mode = argv[++i];
-    else if (a === '--out') out.out = path.resolve(argv[++i]);
-    else if (a === '--games-root') out.gamesRoot = path.resolve(argv[++i]);
-    else if (a === '--collected-json') out.collectedJson = path.resolve(argv[++i]);
-    else if (a === '--random-sequences') out.randomSequences = Number(argv[++i]);
-    else if (a === '--remote-dir') out.remoteDirName = argv[++i];
+    if (a === '--mode') out.mode = requireValue(a, ++i);
+    else if (a === '--out') out.out = path.resolve(requireValue(a, ++i));
+    else if (a === '--games-root') out.gamesRoot = path.resolve(requireValue(a, ++i));
+    else if (a === '--collected-json') out.collectedJson = path.resolve(requireValue(a, ++i));
+    else if (a === '--random-sequences') {
+      const raw = requireValue(a, ++i);
+      const n = Number(raw);
+      if (!Number.isInteger(n) || n < 0) throw new RangeError(`parseArgs: --random-sequences expects a non-negative integer, got ${JSON.stringify(raw)}`);
+      out.randomSequences = n;
+    } else if (a === '--remote-dir') out.remoteDirName = requireValue(a, ++i);
     else if (a === '--help' || a === '-h') out.help = true;
+    else throw new Error(`parseArgs: unknown argument ${JSON.stringify(a)}`);
   }
   return out;
 }

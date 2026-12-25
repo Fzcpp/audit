@@ -1284,7 +1284,7 @@ test('④ fault injection: mid-patch throws and non-OK wasm results roll back mo
         nodes: [{ key: 'c', style: { width: '155px', height: '20px' } }, { key: 'uncommitted-style-node', parentKey: 'r1', style: { width: '61px', height: '13px' } }],
       }, { autoResync: false });
       session.exports = realApi;
-      assert.equal(failed.status, 1, 'status 2 from delta auto-mapped to RESYNC(1) with needsFull');
+      assert.equal(failed.status, 2, 'real wasm PROTOCOL_ERROR(2) passes through with needsFull (M180: no longer rewritten to RESYNC(1))');
       assert.equal(failed.needsFull, true);
       const afterFailRec = session._trees.get(treeKey);
       assert.equal(afterFailRec.nodes, before.refs.nodesMap);

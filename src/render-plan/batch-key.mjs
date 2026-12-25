@@ -363,19 +363,105 @@ function checkReservedInput(input) {
 
 function isPackedShape(value) {
   return Boolean(value) && typeof value === 'object'
-    && value.word0 !== undefined && value.word1 !== undefined && value.word2 !== undefined
-    && value.programKind === undefined && value.programFamily === undefined
-    && value.blendMode === undefined && value.blendState === undefined
-    && value.textureSet === undefined && value.clipSetId === undefined;
+    && value.word0 !== undefined && value.word1 !== undefined && value.word2 !== undefined;
+}
+
+function checkPackedDescriptiveConsistency(input, unpacked) {
+  const desc = [
+    ['programKind', input.programKind, unpacked.programKind],
+    ['programFamily', input.programFamily, unpacked.programFamily],
+    ['samplerMode', input.samplerMode, unpacked.samplerMode],
+    ['targetId', input.targetId, unpacked.targetId],
+    ['blendState', input.blendState, unpacked.blendState],
+    ['blendMode', input.blendMode, unpacked.blendMode],
+    ['scissorId', input.scissorId, unpacked.scissorId],
+    ['fragVariant', input.fragVariant, unpacked.fragVariant],
+    ['flags', input.flags, unpacked.fragVariant],
+    ['clipSetId', input.clipSetId, unpacked.clipSetId],
+    ['texBinding', input.texBinding, unpacked.texBinding],
+    ['auxTexId', input.auxTexId, unpacked.auxTexId],
+  ];
+  for (const [field, provided, canonical] of desc) {
+    if (provided === undefined) continue;
+    if (field === 'flags') {
+      requireInteger(provided, 0, 15, 'flags');
+      if (provided !== canonical) {
+        throw new RangeError(`normalizeBatchKey: packed words disagree with descriptive field ${field} (${String(provided)} vs ${canonical})`);
+      }
+    } else if (field === 'programKind') {
+      const normalized = normalizeProgramKind(provided);
+      if (normalized !== canonical) {
+        throw new RangeError(`normalizeBatchKey: packed words disagree with descriptive field ${field} (${normalized} vs ${canonical})`);
+      }
+    } else if (field === 'blendState') {
+      const normalized = requireInteger(provided, 0, 3, 'blendState');
+      if (normalized !== canonical) {
+        throw new RangeError(`normalizeBatchKey: packed words disagree with descriptive field ${field} (${normalized} vs ${canonical})`);
+      }
+    } else if (field === 'samplerMode') {
+      const normalized = normalizeSamplerMode(provided);
+      if (normalized !== canonical) {
+        throw new RangeError(`normalizeBatchKey: packed words disagree with descriptive field ${field} (${normalized} vs ${canonical})`);
+      }
+    } else if (field === 'programFamily') {
+      const normalized = normalizeProgramKind(provided);
+      if (normalized !== unpacked.programKind) {
+        throw new RangeError(`normalizeBatchKey: packed words disagree with descriptive field ${field} (${normalized} vs ${unpacked.programKind})`);
+      }
+    } else if (field === 'blendMode') {
+      const normalized = normalizeBlendState(provided);
+      if (normalized !== unpacked.blendState) {
+        throw new RangeError(`normalizeBatchKey: packed words disagree with descriptive field ${field} (${normalized} vs ${unpacked.blendState})`);
+      }
+    } else if (field === 'targetId') {
+      requireInteger(provided, 0, 63, 'targetId');
+      if (provided !== canonical) {
+        throw new RangeError(`normalizeBatchKey: packed words disagree with descriptive field ${field} (${String(provided)} vs ${canonical})`);
+      }
+    } else if (field === 'scissorId' || field === 'fragVariant' || field === 'clipSetId' || field === 'texBinding' || field === 'auxTexId') {
+      requireInteger(provided, 0, field === 'clipSetId' ? U32_MAX : (field === 'texBinding' ? 0xffff : (field === 'auxTexId' ? 0xff : (field === 'fragVariant' ? 15 : 0xff))), field);
+      if (provided !== canonical) {
+        throw new RangeError(`normalizeBatchKey: packed words disagree with descriptive field ${field} (${String(provided)} vs ${canonical})`);
+      }
+    }
+  }
+  if (input.textureSet !== undefined) {
+    const tex = normalizeTextureSet(input.textureSet);
+    if (tex.texBinding !== unpacked.texBinding || tex.auxTexId !== unpacked.auxTexId) {
+      throw new RangeError('normalizeBatchKey: packed words disagree with descriptive field textureSet');
+    }
+    if (tex.samplerMode !== undefined && tex.samplerMode !== unpacked.samplerMode) {
+      throw new RangeError('normalizeBatchKey: packed words disagree with descriptive field textureSet.samplerMode');
+    }
+  }
+  if (input.passIsland !== undefined && input.passIsland !== null) {
+    const island = normalizePassIsland(input.passIsland);
+    if (island.targetId !== unpacked.targetId) {
+      throw new RangeError('normalizeBatchKey: packed words disagree with descriptive field passIsland');
+    }
+  }
 }
 
 export function normalizeBatchKey(input) {
   if (!input || typeof input !== 'object') throw new TypeError('normalizeBatchKey: expected an object');
-  if (isPackedShape(input)) return normalizeBatchKey(unpackBatchKey(input));
+  if (isPackedShape(input)) {
+    const unpacked = unpackBatchKey(input);
+    checkPackedDescriptiveConsistency(input, unpacked);
+    return normalizeBatchKey(unpacked);
+  }
   checkReservedInput(input);
 
-  const programKindRaw = input.programFamily !== undefined ? input.programFamily
-    : (input.programKind !== undefined ? input.programKind : PROGRAM_KIND.VEC_A);
+  const hasProgramFamily = input.programFamily !== undefined;
+  const hasProgramKind = input.programKind !== undefined;
+  if (hasProgramFamily && hasProgramKind) {
+    const fromFamily = normalizeProgramKind(input.programFamily);
+    const fromKind = normalizeProgramKind(input.programKind);
+    if (fromFamily !== fromKind) {
+      throw new RangeError(`normalizeBatchKey: programFamily/programKind mismatch (${fromFamily} vs ${fromKind})`);
+    }
+  }
+  const programKindRaw = hasProgramFamily ? input.programFamily
+    : (hasProgramKind ? input.programKind : PROGRAM_KIND.VEC_A);
   const programKind = normalizeProgramKind(programKindRaw);
 
   let blendState;
@@ -424,6 +510,11 @@ export function normalizeBatchKey(input) {
     targetId = input.targetId !== undefined ? requireInteger(input.targetId, 0, 63, 'targetId') : 0;
   }
 
+  if (input.samplerMode !== undefined && textureSet.samplerMode !== undefined) {
+    if (normalizeSamplerMode(input.samplerMode) !== textureSet.samplerMode) {
+      throw new RangeError('normalizeBatchKey: samplerMode/textureSet.samplerMode mismatch');
+    }
+  }
   const samplerModeRaw = input.samplerMode !== undefined ? input.samplerMode : textureSet.samplerMode;
   let samplerMode;
   if (samplerModeRaw !== undefined) samplerMode = normalizeSamplerMode(samplerModeRaw);
@@ -458,6 +549,7 @@ export function normalizeBatchKey(input) {
 
 export function packBatchKey(input) {
   if (isPackedShape(input)) {
+    checkPackedDescriptiveConsistency(input, unpackBatchKey(input));
     const [word0, word1, word2] = readTriple(input);
     const reserved0 = (word0 >>> 26) & 0x3f;
     const reserved2 = (word2 >>> 24) & 0xff;
@@ -636,6 +728,31 @@ function readRectLike(value, label) {
     }
   }
   throw new TypeError(`${label}: unsupported rect shape`);
+}
+
+function fnv1a32Reverse(input) {
+  if (input === null || input === undefined) throw new TypeError('fnv1a32Reverse: expected string or numeric sequence');
+  let hash = 0x811c9dc5;
+  if (typeof input === 'string') {
+    for (let i = input.length - 1; i >= 0; i -= 1) {
+      const code = input.charCodeAt(i);
+      hash ^= code & 0xff;
+      hash = Math.imul(hash, 0x01000193);
+      hash ^= (code >>> 8) & 0xff;
+      hash = Math.imul(hash, 0x01000193);
+    }
+    return hash >>> 0;
+  }
+  const list = typeof input?.length === 'number' ? input : Array.from(input);
+  for (let i = list.length - 1; i >= 0; i -= 1) {
+    let word = Number(list[i]) >>> 0;
+    for (let b = 0; b < 4; b += 1) {
+      hash ^= word & 0xff;
+      hash = Math.imul(hash, 0x01000193);
+      word >>>= 8;
+    }
+  }
+  return hash >>> 0;
 }
 
 function canonicalizeClipPathString(raw) {
@@ -890,7 +1007,7 @@ export class ClipSetInterner {
   constructor(options = {}) {
     const hash = options.hash !== undefined ? options.hash : fnv1a32;
     if (typeof hash !== 'function') throw new TypeError('ClipSetInterner: hash must be a function');
-    const secondaryHash = options.secondaryHash !== undefined ? options.secondaryHash : fnv1a32;
+    const secondaryHash = options.secondaryHash !== undefined ? options.secondaryHash : fnv1a32Reverse;
     if (typeof secondaryHash !== 'function') throw new TypeError('ClipSetInterner: secondaryHash must be a function');
     this._hash = hash;
     this._secondaryHash = secondaryHash;

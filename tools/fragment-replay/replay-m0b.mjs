@@ -1,6 +1,11 @@
 #!/usr/bin/env node
 // M0b real innerHTML write-trace offline replay analyzer for createFragmentPipeline.
 // Pure Node CLI + ESM library (node:fs allowed here under tools/; never launches a browser).
+// Determinism: the default replay clock is logical and derived from the recorded
+// trace timestamps (`sample.t` -> `event.traceTimeMs`), clamped monotonic within
+// one replay. The pipeline's L3 circuit breaker is time-windowed, so replaying
+// against the process wall clock would let bucket counts drift with host load;
+// wall-clock replay is therefore intentionally unsupported (see clockMode).
 //
 // Usage:
 //   node tools/fragment-replay/replay-m0b.mjs
@@ -58,19 +63,49 @@ function targetSelectorOf(sample) {
 }
 
 export function loadM0bReport(filePath) {
+  if (typeof filePath !== 'string' || filePath.length === 0) {
+    throw new TypeError(`loadM0bReport: filePath must be a non-empty string, got ${typeof filePath}`);
+  }
   const raw = fs.readFileSync(filePath, 'utf8');
   return JSON.parse(raw);
 }
 
+function assertReportObject(report, caller) {
+  if (!report || typeof report !== 'object' || Array.isArray(report)) {
+    throw new TypeError(`${caller}: report must be an object, got ${report === null ? 'null' : typeof report}`);
+  }
+}
+
+function assertGameId(report, caller) {
+  if (typeof report.game !== 'string' || report.game.length === 0) {
+    throw new TypeError(`${caller}: report.game must be a non-empty string`);
+  }
+}
+
+function assertSampleText(sample, ordinal) {
+  if (typeof sample.text !== 'string') {
+    throw new TypeError(
+      `${'extractInnerHTMLSamples'}: sample #${ordinal} (seq=${String(sample.seq)}) text must be a string, got ${typeof sample.text}; refusing to coerce non-string innerHTML payloads`,
+    );
+  }
+}
+
 export function extractInnerHTMLSamples(report) {
+  assertReportObject(report, 'extractInnerHTMLSamples');
   const rc = (report && report.runtimeCapture) || {};
+  if (rc.markupSamples !== undefined && !Array.isArray(rc.markupSamples)) {
+    throw new TypeError(
+      `extractInnerHTMLSamples: runtimeCapture.markupSamples must be an array, got ${typeof rc.markupSamples}`,
+    );
+  }
   const all = Array.isArray(rc.markupSamples) ? rc.markupSamples : [];
   const samples = [];
   let skippedKind = 0;
   let skippedTruncated = 0;
   let skippedTextOmitted = 0;
+  let innerOrdinal = 0;
   for (const s of all) {
-    if (!s || s.kind !== 'innerHTML') {
+    if (!s || typeof s !== 'object' || s.kind !== 'innerHTML') {
       skippedKind += 1;
       continue;
     }
@@ -82,9 +117,28 @@ export function extractInnerHTMLSamples(report) {
       skippedTextOmitted += 1;
       continue;
     }
+    innerOrdinal += 1;
+    assertSampleText(s, innerOrdinal);
     samples.push(s);
   }
-  const ordered = samples.slice().sort((a, b) => (Number(a.seq) || 0) - (Number(b.seq) || 0));
+  // Deterministic order: seq first; missing/duplicated seq falls back to the
+  // recorded trace time `t`, then to original file order (stable).
+  const seqKey = (s) => (Number.isFinite(Number(s.seq)) ? Number(s.seq) : null);
+  const timeKey = (s) => (Number.isFinite(Number(s.t)) ? Number(s.t) : 0);
+  const ordered = samples
+    .map((s, i) => ({ s, i }))
+    .sort((a, b) => {
+      const qa = seqKey(a.s);
+      const qb = seqKey(b.s);
+      if (qa !== null && qb !== null && qa !== qb) return qa - qb;
+      if (qa !== null && qb === null) return -1;
+      if (qa === null && qb !== null) return 1;
+      const ta = timeKey(a.s);
+      const tb = timeKey(b.s);
+      if (ta !== tb) return ta - tb;
+      return a.i - b.i;
+    })
+    .map((x) => x.s);
   return {
     samples: ordered,
     totalMarkupSamples: all.length,
@@ -105,6 +159,9 @@ export function extractInnerHTMLSamples(report) {
 // We group non-factory calls by selector using most-recently-used active element semantics and
 // verify the model's `prevInner !== text` prediction against every recorded `sample.changed` flag.
 export function reconstructPhysicalElementEvents(samples, options = {}) {
+  if (!Array.isArray(samples)) {
+    throw new TypeError(`reconstructPhysicalElementEvents: samples must be an array, got ${typeof samples}`);
+  }
   const factoryFunctions = new Set(
     Array.isArray(options.factoryFunctions) && options.factoryFunctions.length > 0
       ? options.factoryFunctions
@@ -164,6 +221,7 @@ export function reconstructPhysicalElementEvents(samples, options = {}) {
     events.push({
       index: events.length,
       seq: s.seq,
+      traceTimeMs: Number.isFinite(Number(s.t)) ? Number(s.t) : 0,
       instanceId,
       selector,
       topFunction: fn,
@@ -235,36 +293,84 @@ function deepEqualJson(a, b) {
 }
 
 export const REPLAY_PROFILES = Object.freeze({
-  'physical-m63-strict': {
+  'physical-m63-strict': Object.freeze({
     id: 'physical-m63-strict',
     description: '按物理元素 LRU 重建序列回放，仅使用 M63 classifyFragmentUpdate 原生分类（不额外合成 keyed 模板）',
     grouping: 'physical',
     allowBridgeKeyedAdaptation: false,
     useTracePreexistingSeed: true,
-  },
-  'physical-bridge-keyed': {
+  }),
+  'physical-bridge-keyed': Object.freeze({
     id: 'physical-bridge-keyed',
     description: '物理元素序列 + 开启桥内槽模板适配（对 M63 unknown-skeleton 的非安全类结构变化用真实 planReconcile 增量结构 op 替代整段 innerHTML）',
     grouping: 'physical',
     allowBridgeKeyedAdaptation: true,
     useTracePreexistingSeed: true,
-  },
-  'site-m63-strict': {
+  }),
+  'site-m63-strict': Object.freeze({
     id: 'site-m63-strict',
     description: '按组件挂载站点（selector + 栈顶函数）分组回放的敏感性对照（同一选择器下多次写入同一逻辑组件槽位）',
     grouping: 'site',
     allowBridgeKeyedAdaptation: false,
     useTracePreexistingSeed: false,
-  },
+  }),
 });
 
+const KNOWN_GROUPINGS = new Set(['physical', 'site', 'target-key']);
+
+// Snapshot a caller-supplied profile spec so later caller-side mutation of
+// the object (or nested fields) cannot rewrite a replay already computed
+// from it, and so validation reads one stable copy.
+function snapshotProfileSpec(spec, label) {
+  if (!spec || typeof spec !== 'object' || Array.isArray(spec)) {
+    throw new TypeError(`replayEvents: profile ${label} must be an object`);
+  }
+  const snap = Object.freeze({ ...spec });
+  if (typeof snap.id !== 'string' || snap.id.length === 0) {
+    throw new TypeError(`replayEvents: profile ${label} id must be a non-empty string`);
+  }
+  if (!KNOWN_GROUPINGS.has(snap.grouping)) {
+    throw new Error(
+      `Unknown replay grouping '${String(snap.grouping)}' for profile '${snap.id}'; known groupings: ${[...KNOWN_GROUPINGS].join(', ')}`,
+    );
+  }
+  return snap;
+}
+
 export function replayEvents(events, profile, options = {}) {
-  const profileSpec = typeof profile === 'string' ? REPLAY_PROFILES[profile] : profile;
+  if (!Array.isArray(events)) {
+    throw new TypeError(`replayEvents: events must be an array, got ${events === null ? 'null' : typeof events}`);
+  }
+  if (options.clockMode !== undefined && options.clockMode !== 'trace' && options.clockMode !== 'custom') {
+    throw new Error(
+      `replayEvents: clockMode '${String(options.clockMode)}' is not supported; offline replay is deterministic — use 'trace' (recorded sample.t) or 'custom' (options.clock)`,
+    );
+  }
+  if (options.clock !== undefined && typeof options.clock !== 'function') {
+    throw new TypeError('replayEvents: options.clock must be a function');
+  }
+  const profileSpec = typeof profile === 'string'
+    ? (Object.prototype.hasOwnProperty.call(REPLAY_PROFILES, profile)
+      ? snapshotProfileSpec(REPLAY_PROFILES[profile], `'${profile}'`)
+      : null)
+    : (profile ? snapshotProfileSpec(profile, '(custom object)') : null);
   if (!profileSpec) throw new Error(`Unknown replay profile: ${String(profile)}`);
+
+  // Deterministic logical clock: advance to the current event's recorded
+  // trace time before each write, clamped monotonic so out-of-order or
+  // duplicated timestamps can never rewind the circuit-breaker window.
+  // An explicit caller clock (clockMode 'custom', or options.clock given
+  // without clockMode for backward compatibility) still wins.
+  let logicalNow = 0;
+  const traceClock = () => logicalNow;
+  const effectiveClock = (typeof options.clock === 'function'
+    ? options.clock
+    : traceClock);
+  const useTraceClock = typeof options.clock !== 'function';
 
   const pipeline = createFragmentPipeline({
     allowBridgeKeyedAdaptation: Boolean(profileSpec.allowBridgeKeyedAdaptation),
-    clock: options.clock,
+    clock: effectiveClock,
   });
   const adapter = pipeline.domAdapter;
 
@@ -294,6 +400,18 @@ export function replayEvents(events, profile, options = {}) {
   const planReconcileCallsTotalBefore = pipeline.getGlobalStats().planReconcileCalls;
 
   for (const event of events) {
+    if (!event || typeof event !== 'object') {
+      throw new TypeError(`replayEvents: event #${totalWrites} must be an object`);
+    }
+    if (typeof event.html !== 'string') {
+      throw new TypeError(
+        `replayEvents: event #${totalWrites} (seq=${String(event.seq)}) html must be a string, got ${typeof event.html}`,
+      );
+    }
+    if (useTraceClock) {
+      const t = Number(event.traceTimeMs);
+      if (Number.isFinite(t) && t > logicalNow) logicalNow = t;
+    }
     const hk = hostKeyOf(event);
     if (!registeredHosts.has(hk)) {
       const rootNode = adapter.createElement(event.targetTag || 'div');
@@ -456,13 +574,26 @@ export function computeM0bEstimateBaseline(report, replayedInnerHTMLCount) {
 }
 
 export function replayGameReport(report, options = {}) {
+  assertReportObject(report, 'replayGameReport');
+  assertGameId(report, 'replayGameReport');
   const extracted = extractInnerHTMLSamples(report);
   const samples = extracted.samples;
   const physical = reconstructPhysicalElementEvents(samples, {
     factoryFunctions: options.factoryFunctions,
   });
 
-  const profileIds = options.profiles || ['physical-m63-strict', 'physical-bridge-keyed', 'site-m63-strict'];
+  if (options.profiles !== undefined && !Array.isArray(options.profiles)) {
+    throw new TypeError(`replayGameReport: options.profiles must be an array, got ${typeof options.profiles}`);
+  }
+  // Snapshot + dedupe the requested profile ids so later caller-side
+  // mutation of the array cannot rewrite this result.
+  const requestedIds = (options.profiles
+    ? [...options.profiles]
+    : ['physical-m63-strict', 'physical-bridge-keyed', 'site-m63-strict']);
+  const profileIds = [...new Set(requestedIds)];
+  if (profileIds.length === 0) {
+    throw new Error('replayGameReport: options.profiles must contain at least one profile id');
+  }
   const profiles = {};
   for (const pid of profileIds) {
     // Reconstruct fresh events per profile run so host tracking state is pristine.
@@ -470,7 +601,12 @@ export function replayGameReport(report, options = {}) {
     profiles[pid] = p;
   }
 
-  const primaryProfileId = options.primaryProfile || 'physical-m63-strict';
+  const primaryProfileId = options.primaryProfile || profileIds[0];
+  if (!Object.prototype.hasOwnProperty.call(profiles, primaryProfileId)) {
+    throw new Error(
+      `replayGameReport: primaryProfile '${String(primaryProfileId)}' is not in profiles [${profileIds.join(', ')}]`,
+    );
+  }
   const primary = profiles[primaryProfileId];
 
   // Ground-truth invariants from M0b probe's per-element innerHTML tracking:
@@ -533,12 +669,63 @@ export function runM0bReplay(options = {}) {
     ['boxhead', 'runtime-boxhead.json'],
     ['clash-royale', 'runtime-clash-royale.json'],
   ];
+  if (!Array.isArray(gameFiles)) {
+    throw new TypeError('runM0bReplay: options.gameFiles must be an array of [gameId, fileName] pairs');
+  }
+  const wanted = options.games ? [...options.games] : null;
+  if (wanted !== null && wanted.some((g) => typeof g !== 'string' || g.length === 0)) {
+    throw new TypeError('runM0bReplay: options.games must be an array of non-empty game id strings');
+  }
 
-  const games = {};
+  // Validate the full manifest up front: duplicate ids would silently
+  // overwrite an earlier game, and a traversing file name could read
+  // report-shaped JSON from outside reportsDir.
+  const seenIds = new Set();
+  const knownIds = new Set();
+  for (const pair of gameFiles) {
+    if (!Array.isArray(pair) || pair.length !== 2) {
+      throw new TypeError('runM0bReplay: each gameFiles entry must be a [gameId, fileName] pair');
+    }
+    const [gameId, fileName] = pair;
+    if (typeof gameId !== 'string' || gameId.length === 0) {
+      throw new TypeError('runM0bReplay: game id must be a non-empty string');
+    }
+    if (seenIds.has(gameId)) {
+      throw new Error(`runM0bReplay: duplicate game id '${gameId}' in gameFiles`);
+    }
+    seenIds.add(gameId);
+    knownIds.add(gameId);
+    if (
+      typeof fileName !== 'string'
+      || fileName !== path.basename(fileName)
+      || fileName.includes('/')
+      || fileName.includes('\\')
+    ) {
+      throw new Error(
+        `runM0bReplay: file name for game '${gameId}' must be a plain file name, got '${String(fileName)}'`,
+      );
+    }
+  }
+  if (wanted !== null) {
+    for (const g of wanted) {
+      if (!knownIds.has(g)) {
+        throw new Error(`runM0bReplay: unknown game '${g}'; known games: ${[...knownIds].join(', ')}`);
+      }
+    }
+  }
+
+  // Null-prototype map so a manifest id of '__proto__' round-trips through
+  // JSON instead of being swallowed by the Object.prototype setter.
+  const games = Object.create(null);
   for (const [gameId, fileName] of gameFiles) {
-    if (options.games && !options.games.includes(gameId)) continue;
+    if (wanted !== null && !wanted.includes(gameId)) continue;
     const fullPath = path.join(reportsDir, fileName);
     const report = loadM0bReport(fullPath);
+    if (report.game !== gameId) {
+      throw new Error(
+        `runM0bReplay: report game mismatch for '${gameId}': ${fileName} declares game '${String(report.game)}'`,
+      );
+    }
     games[gameId] = replayGameReport(report, options);
   }
 
@@ -552,6 +739,9 @@ export function runM0bReplay(options = {}) {
 }
 
 export function formatReplaySummary(result) {
+  if (!result || typeof result !== 'object' || !result.games || typeof result.games !== 'object') {
+    throw new TypeError('formatReplaySummary: result.games must be an object');
+  }
   const lines = [];
   lines.push('M0b 真实轨迹 innerHTML 子集离线回放（createFragmentPipeline 实测）');
   lines.push('分母口径：仅 innerHTML 写入子集（非 M0b 全包装 API 分母）；数字全部来自回放执行计数。');
@@ -587,18 +777,50 @@ export function formatReplaySummary(result) {
   return lines.join('\n');
 }
 
+const CLI_VALUE_FLAGS = Object.freeze({
+  '--out': 'out',
+  '--reports-dir': 'reportsDir',
+  '--game': 'game',
+  '--profile': 'profile',
+});
+
+const CLI_FLAG_FLAGS = Object.freeze({
+  '--json': 'json',
+  '--help': 'help',
+  '-h': 'help',
+});
+
 function parseCliArgs(argv) {
   const out = {};
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i];
-    if (arg === '--out') out.out = argv[++i];
-    else if (arg === '--reports-dir') out.reportsDir = argv[++i];
-    else if (arg === '--game') out.game = argv[++i];
-    else if (arg === '--profile') out.profile = argv[++i];
-    else if (arg === '--json') out.json = true;
-    else if (arg === '--help' || arg === '-h') out.help = true;
+    if (Object.prototype.hasOwnProperty.call(CLI_VALUE_FLAGS, arg)) {
+      const value = argv[i + 1];
+      if (value === undefined || (typeof value === 'string' && value.startsWith('--'))) {
+        throw new Error(`missing value for ${arg}`);
+      }
+      out[CLI_VALUE_FLAGS[arg]] = value;
+      i += 1;
+    } else if (Object.prototype.hasOwnProperty.call(CLI_FLAG_FLAGS, arg)) {
+      out[CLI_FLAG_FLAGS[arg]] = true;
+    } else {
+      throw new Error(`unknown argument '${arg}' (known: ${[...Object.keys(CLI_VALUE_FLAGS), ...Object.keys(CLI_FLAG_FLAGS)].join(' ')})`);
+    }
   }
   return out;
+}
+
+function isPathInsideDir(candidate, dir) {
+  const rel = path.relative(dir, candidate);
+  return rel === '' || (!rel.startsWith('..') && !path.isAbsolute(rel));
+}
+
+// True when `candidate` is the same directory as `dir` or an ancestor of it:
+// writing a replay file there would nest the baselined reports path inside
+// it, defeating the guard below for `--out reports`.
+function isPathAncestorOfDir(candidate, dir) {
+  const rel = path.relative(candidate, dir);
+  return rel === '' || (!rel.startsWith('..') && !path.isAbsolute(rel));
 }
 
 function isMainModule() {
@@ -608,25 +830,48 @@ function isMainModule() {
 }
 
 if (isMainModule()) {
-  const cli = parseCliArgs(process.argv.slice(2));
-  if (cli.help) {
-    process.stdout.write(
-      'Usage: node tools/fragment-replay/replay-m0b.mjs [--out <dir>] [--reports-dir <dir>] [--game <id>] [--json]\n',
-    );
-  } else {
-    const result = runM0bReplay({
-      reportsDir: cli.reportsDir,
-      games: cli.game ? [cli.game] : undefined,
-      primaryProfile: cli.profile,
-    });
-    if (cli.out) {
-      const outDir = path.resolve(cli.out);
-      fs.mkdirSync(outDir, { recursive: true });
-      const outFile = path.join(outDir, 'fragment-pipeline-m0b-replay.json');
-      fs.writeFileSync(outFile, JSON.stringify(result, null, 2) + '\n', 'utf8');
-      process.stderr.write(`Replay JSON written to ${outFile}\n`);
+  try {
+    const cli = parseCliArgs(process.argv.slice(2));
+    if (cli.help) {
+      process.stdout.write(
+        'Usage: node tools/fragment-replay/replay-m0b.mjs [--out <dir>] [--reports-dir <dir>] [--game <id>] [--profile <id>] [--json]\n',
+      );
+    } else {
+      if (cli.out) {
+        const outDir = path.resolve(cli.out);
+        // Baselined reports must never be overwritten by a trial replay:
+        // refuse any --out inside (or equal to) the reports directory,
+        // and if a custom --reports-dir points elsewhere, the default
+        // baselined reports directory is still protected.
+        const reportsDirAbs = cli.reportsDir ? path.resolve(cli.reportsDir) : DEFAULT_REPORTS_DIR;
+        if (
+          isPathInsideDir(outDir, reportsDirAbs)
+          || isPathInsideDir(outDir, DEFAULT_REPORTS_DIR)
+          || isPathAncestorOfDir(outDir, reportsDirAbs)
+          || isPathAncestorOfDir(outDir, DEFAULT_REPORTS_DIR)
+        ) {
+          throw new Error(
+            `--out '${outDir}' must not be inside the baselined reports directory '${reportsDirAbs}'; pass --out <temp dir> for trial runs`,
+          );
+        }
+      }
+      const result = runM0bReplay({
+        reportsDir: cli.reportsDir,
+        games: cli.game ? [cli.game] : undefined,
+        primaryProfile: cli.profile,
+      });
+      if (cli.out) {
+        const outDir = path.resolve(cli.out);
+        fs.mkdirSync(outDir, { recursive: true });
+        const outFile = path.join(outDir, 'fragment-pipeline-m0b-replay.json');
+        fs.writeFileSync(outFile, JSON.stringify(result, null, 2) + '\n', 'utf8');
+        process.stderr.write(`Replay JSON written to ${outFile}\n`);
+      }
+      if (cli.json) process.stdout.write(JSON.stringify(result, null, 2) + '\n');
+      else process.stdout.write(formatReplaySummary(result));
     }
-    if (cli.json) process.stdout.write(JSON.stringify(result, null, 2) + '\n');
-    else process.stdout.write(formatReplaySummary(result));
+  } catch (err) {
+    process.stderr.write(`replay-m0b: ${err && err.message ? err.message : String(err)}\n`);
+    process.exitCode = 1;
   }
 }

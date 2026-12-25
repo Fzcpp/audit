@@ -79,12 +79,21 @@ const RULE_DEFS = [
 export const RULE_INFO = Object.freeze(RULE_DEFS.map((r) => Object.freeze({ ...r })));
 
 function normalizeSeverity(value) {
-  if (value === 'off' || value === false) return null;
+  if (value === 'off' || value === false || value === null) return null;
   if (value === 'error' || value === 'warn') return value;
   return undefined;
 }
 
+function assertKnownRule(rule, origin) {
+  if (!RULE_DEFS.some((r) => r.rule === rule)) {
+    throw new TypeError(`${origin}: unknown rule ${JSON.stringify(rule)}`);
+  }
+}
+
 export function buildRulePolicies(options = {}) {
+  if (!options || typeof options !== 'object' || Array.isArray(options)) {
+    throw new TypeError('buildRulePolicies: options must be an object');
+  }
   const policies = new Map(RULE_DEFS.map((r) => [r.rule, r.severity]));
   if (options.strict === true) {
     for (const [rule, sev] of policies) {
@@ -93,14 +102,39 @@ export function buildRulePolicies(options = {}) {
   }
 
   const overrides = options.ruleSeverities || options.severities || options.rules;
-  if (overrides && typeof overrides === 'object') {
+  if (overrides !== undefined && overrides !== null) {
+    if (typeof overrides !== 'object' || Array.isArray(overrides)) {
+      throw new TypeError('buildRulePolicies: ruleSeverities must be a plain object mapping rule to severity');
+    }
     for (const [rule, value] of Object.entries(overrides)) {
-      if (!policies.has(rule)) continue;
+      assertKnownRule(rule, 'buildRulePolicies');
       const sev = normalizeSeverity(value);
-      if (sev !== undefined) policies.set(rule, sev);
+      if (sev === undefined) {
+        throw new TypeError(`buildRulePolicies: invalid severity ${JSON.stringify(value)} for rule ${rule} (expected error|warn|off)`);
+      }
+      policies.set(rule, sev);
     }
   }
   return policies;
+}
+
+function normalizePolicies(policies) {
+  if (policies instanceof Map) {
+    const normalized = buildRulePolicies();
+    for (const [rule, value] of policies) {
+      assertKnownRule(rule, 'scanSourceText: options.policies');
+      const sev = normalizeSeverity(value);
+      if (sev === undefined) {
+        throw new TypeError(`scanSourceText: options.policies: invalid severity ${JSON.stringify(value)} for rule ${rule} (expected error|warn|off)`);
+      }
+      normalized.set(rule, sev);
+    }
+    return normalized;
+  }
+  if (policies && typeof policies === 'object' && !Array.isArray(policies)) {
+    return buildRulePolicies({ ruleSeverities: policies });
+  }
+  throw new TypeError('scanSourceText: options.policies must be a Map or a plain rule-severity object');
 }
 
 function isLineTerminator(ch) {
@@ -428,10 +462,11 @@ function walkTokens(tokens, policies, collector) {
     if (t.type === tt.name) {
       const name = String(t.value);
       const afterDot = isDotToken(prev);
-      const afterGlobalThisDot = afterDot && i >= 2 && tokens[i - 2].type === tt.name && tokens[i - 2].value === 'globalThis';
+      const holderToken = afterDot && i >= 2 && tokens[i - 2].type === tt.name ? tokens[i - 2] : null;
+      const afterGlobalHolderDot = holderToken !== null && GLOBAL_HOLDER_NAMES.has(String(holderToken.value));
 
-      if (name === 'eval' && next && next.type === tt.parenL && (!afterDot || afterGlobalThisDot)) {
-        const prevIsMemberDot = afterDot && !afterGlobalThisDot;
+      if (name === 'eval' && next && next.type === tt.parenL && (!afterDot || afterGlobalHolderDot)) {
+        const prevIsMemberDot = afterDot && !afterGlobalHolderDot;
         let isMethod = false;
         if (prev && (prev.type === tt.braceL || prev.type === tt.comma)) {
           const closeIdx = matchParenClose(tokens, i + 1);
@@ -439,16 +474,21 @@ function walkTokens(tokens, policies, collector) {
           if (afterClose && afterClose.type === tt.braceL) isMethod = true;
         }
         if (!prevIsMemberDot && !isMethod) {
-          const pos = afterGlobalThisDot && i >= 2 ? tokens[i - 2].start : t.start;
+          const pos = afterGlobalHolderDot && holderToken ? holderToken.start : t.start;
           collector.pushAtOffset('no-eval', pos);
         }
       }
 
-      if (name === 'Function' && (!afterDot || afterGlobalThisDot)) {
+      if (name === 'Function' && (!afterDot || afterGlobalHolderDot)) {
         const prevIsNew = prev && prev.type.keyword === 'new';
         const isCall = next && next.type === tt.parenL;
         if (prevIsNew || isCall) {
-          const startToken = prevIsNew ? prev : t;
+          let startToken = t;
+          if (prevIsNew) startToken = prev;
+          else if (afterGlobalHolderDot && holderToken) {
+            const holderPrev = i >= 3 ? tokens[i - 3] : null;
+            if (holderPrev && holderPrev.type.keyword === 'new') startToken = holderPrev;
+          }
           collector.pushAtOffset('no-new-function', startToken.start);
         }
       }
@@ -457,7 +497,7 @@ function walkTokens(tokens, policies, collector) {
         collector.pushAtOffset(name === TD_NAME ? 'no-text-decoder' : 'no-text-encoder', t.start);
       }
 
-      if (INFLATE_NAME_SET.has(name) && (!afterDot || afterGlobalThisDot)) {
+      if (INFLATE_NAME_SET.has(name) && (!afterDot || afterGlobalHolderDot)) {
         collector.pushAtOffset('no-runtime-inflate', t.start);
       }
       if (name === 'inflate' && (!afterDot || (prev && i >= 2 && tokens[i - 2].value === 'zlib'))) {
@@ -519,13 +559,15 @@ function analyzeSource(sourceText, fileName, policies) {
 
 export function scanSourceText(sourceText, fileName = '<input>', options = {}) {
   if (typeof sourceText !== 'string') throw new TypeError('scanSourceText: sourceText must be a string');
-  const policies = options.policies || buildRulePolicies(options);
+  if (!options || typeof options !== 'object') throw new TypeError('scanSourceText: options must be an object');
+  const policies = options.policies ? normalizePolicies(options.policies) : buildRulePolicies(options);
   return analyzeSource(sourceText, fileName, policies).violations;
 }
 
 export function scanSourceDetailed(sourceText, fileName = '<input>', options = {}) {
   if (typeof sourceText !== 'string') throw new TypeError('scanSourceText: sourceText must be a string');
-  const policies = options.policies || buildRulePolicies(options);
+  if (!options || typeof options !== 'object') throw new TypeError('scanSourceText: options must be an object');
+  const policies = options.policies ? normalizePolicies(options.policies) : buildRulePolicies(options);
   return analyzeSource(sourceText, fileName, policies);
 }
 
@@ -553,7 +595,7 @@ function isFileAllowed(absFile, cwd, allowEntries) {
       if (relCwd === entry) return true;
       const absCandidate = normalizeRelativePath(path.resolve(cwd, entry));
       if (absCandidate === absPosix) return true;
-    } else if (base === entry || relCwd === entry) {
+    } else if (base === entry) {
       return true;
     }
   }
@@ -603,6 +645,12 @@ export function checkWxSources(options = {}) {
   if (typeof options === 'string' || Array.isArray(options)) {
     options = { inputs: typeof options === 'string' ? [options] : options };
   }
+  if (!options || typeof options !== 'object' || Array.isArray(options)) {
+    throw new TypeError('checkWxSources: options must be an object');
+  }
+  if (options.cwd !== undefined && typeof options.cwd !== 'string') {
+    throw new TypeError('checkWxSources: cwd must be a string');
+  }
   const cwd = path.resolve(options.cwd || process.cwd());
   let inputs = options.inputs || options.files || options.paths || options.targets;
   if (inputs === undefined && options.input !== undefined) inputs = [options.input];
@@ -614,8 +662,17 @@ export function checkWxSources(options = {}) {
     throw err;
   }
 
+  if (options.extensions !== undefined && options.extensions !== null && !Array.isArray(options.extensions)) {
+    if (typeof options.extensions !== 'string') {
+      throw new TypeError('checkWxSources: extensions must be an array of strings');
+    }
+    options = { ...options, extensions: [options.extensions] };
+  }
   const extensions = new Set(
-    (options.extensions || DEFAULT_EXTENSIONS).map((ext) => (ext.startsWith('.') ? ext.toLowerCase() : `.${ext.toLowerCase()}`)),
+    (options.extensions ?? DEFAULT_EXTENSIONS).map((ext) => {
+      if (typeof ext !== 'string' || ext.length === 0) throw new TypeError('checkWxSources: each extension must be a non-empty string');
+      return ext.startsWith('.') ? ext.toLowerCase() : `.${ext.toLowerCase()}`;
+    }),
   );
   const allowList = []
     .concat(options.allowFile || [])
@@ -661,9 +718,11 @@ export function checkWxSources(options = {}) {
 
   const errorCount = violations.reduce((acc, v) => acc + (v.severity === 'error' ? 1 : 0), 0);
   const warnCount = violations.length - errorCount;
+  const scannedNothing = filesScanned === 0;
 
   return {
-    pass: errorCount === 0,
+    pass: errorCount === 0 && !scannedNothing,
+    scannedNothing,
     filesScanned,
     skippedFiles,
     violations,
@@ -721,8 +780,17 @@ export function parseCheckWxSourcesArgs(argv) {
       else if (flag === '--rules') {
         for (const pair of value.split(',')) {
           if (!pair) continue;
-          const [rule, sev] = pair.split(':');
-          options.ruleSeverities[rule] = sev || 'off';
+          const colon = pair.indexOf(':');
+          const rule = colon === -1 ? pair : pair.slice(0, colon);
+          const sevText = colon === -1 ? '' : pair.slice(colon + 1);
+          const severity = sevText ? sevText.toLowerCase() : 'off';
+          if (!RULE_DEFS.some((r) => r.rule === rule)) {
+            throw new Error(`Unknown rule in --rules: ${rule}`);
+          }
+          if (!['error', 'warn', 'off'].includes(severity)) {
+            throw new Error(`Invalid severity in --rules for ${rule}: ${JSON.stringify(sevText)} (expected error|warn|off)`);
+          }
+          options.ruleSeverities[rule] = severity;
         }
       }
       continue;
@@ -755,9 +823,11 @@ export function usageText() {
     'Rules and default severity:',
     ...RULE_INFO.map((r) => `  ${r.rule.padEnd(21)} ${r.severity.padEnd(6)} ${r.label}`),
     '',
+    'Static scan only: reports source-pattern violations; a PASS is not wx package, devtools, emulator, or device acceptance.',
+    '',
     'Exit codes:',
     '  0  no error-severity violations',
-    '  1  one or more error-severity violations found',
+    '  1  error-severity violations found, or the scan covered zero files',
     '  2  invalid CLI arguments or input path errors',
   ].join('\n');
 }
@@ -822,6 +892,10 @@ export function runCli(argv, io = {}) {
   }
   if (report.parseFallbackCount > 0) {
     stderr.write(`[wx-ir-audit] info: ${report.parseFallbackCount} file(s) used Acorn tokenizer fallback because full AST parsing failed (reported token violations above; parse fallback itself is non-blocking).\n`);
+  }
+  if (report.scannedNothing) {
+    stdout.write(`[wx-ir-audit] FAIL: no files scanned (filesScanned=0, skipped=${report.skippedFiles}); refusing to report PASS for an empty scan.\n`);
+    return EXIT_VIOLATIONS;
   }
   stdout.write(`[wx-ir-audit] ${report.pass ? 'PASS' : 'FAIL'}: filesScanned=${report.filesScanned}, skipped=${report.skippedFiles}, errors=${report.errorCount}, warnings=${report.warnCount}\n`);
 

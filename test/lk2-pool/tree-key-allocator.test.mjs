@@ -78,8 +78,8 @@ test('acquire/release leases carry monotonically increasing generation per slot'
   const a = pool.acquire('comp-A');
   const b = pool.acquire('comp-B');
   assert.notEqual(a.treeKey, b.treeKey);
-  assert.deepEqual(a, { slotIndex: 0, treeKey: 'ir:l2:0', generation: 1 });
-  assert.deepEqual(b, { slotIndex: 1, treeKey: 'ir:l2:1', generation: 1 });
+  assert.deepEqual(a, { slotIndex: 0, treeKey: 'ir:l2:0', generation: 1, ownerId: 'comp-A' });
+  assert.deepEqual(b, { slotIndex: 1, treeKey: 'ir:l2:1', generation: 1, ownerId: 'comp-B' });
 
   assert.deepEqual(pool.release(a.slotIndex, a.generation, 'comp-A'), { released: true });
   const c = pool.acquire('comp-C');

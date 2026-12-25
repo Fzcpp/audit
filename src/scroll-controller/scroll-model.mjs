@@ -101,8 +101,30 @@ function defineAliases(target, descriptors) {
   return target;
 }
 
-function makeViewportObject(rect) {
-  const obj = { x: rect.x, y: rect.y, w: rect.w, h: rect.h };
+function makeViewportObject(rect, owner = null) {
+  // x/y/w/h are accessor fields when an owner is given: direct field writes (e.g.
+  // model.viewportRect.x = 25) notify the owner so target bases/origins re-sync, and
+  // invalid values are rejected before assignment, matching setViewportRect.
+  const obj = {};
+  const defineField = (name, initial, nonNegative) => {
+    let value = initial;
+    Object.defineProperty(obj, name, {
+      enumerable: true,
+      configurable: true,
+      get() { return value; },
+      set(next) {
+        if (value === next) return;
+        if (nonNegative) assertNonNegative(next, `viewportRect.${name}`);
+        else assertFiniteNumber(next, `viewportRect.${name}`);
+        value = next;
+        if (owner) owner._onViewportRectFieldMutation(name);
+      },
+    });
+  };
+  defineField('x', rect.x, false);
+  defineField('y', rect.y, false);
+  defineField('w', rect.w, true);
+  defineField('h', rect.h, true);
   return defineAliases(obj, {
     width: { get() { return this.w; }, enumerable: false },
     height: { get() { return this.h; }, enumerable: false },
@@ -203,7 +225,19 @@ export class ScrollModel {
       w: options.clientWidth !== undefined ? options.clientWidth : (options.width !== undefined ? options.width : 0),
       h: options.clientHeight !== undefined ? options.clientHeight : (options.height !== undefined ? options.height : 0),
     };
-    this._viewportRect = makeViewportObject(readViewportParts(vpInput));
+    // Child/dirty state must exist before the viewport object (whose field setters notify
+    // the owner on later direct writes) is created.
+    this._children = new Map();
+    this._originTable = new Map();
+    this._dirtyChildKeys = new Set();
+    this._dirtyUnapplied = false;
+    this._unappliedSyncCount = 0;
+    this._sensitiveKeys = new Set();
+    this._targetKeys = new Set();
+    this._originTableDirty = false;
+    this._dirtyIntervalX = null;
+    this._dirtyIntervalY = null;
+    this._viewportRect = makeViewportObject(readViewportParts(vpInput), this);
 
     const csInput = options.contentSize || {
       w: options.contentWidth !== undefined ? options.contentWidth : this._viewportRect.w,
@@ -222,22 +256,13 @@ export class ScrollModel {
     this._scrollTop = 0;
     this.overscanPx = options.overscanPx !== undefined ? assertNonNegative(options.overscanPx, 'overscanPx') : 0;
 
-    this._children = new Map();
-    this._originTable = new Map();
     this._listeners = new Set();
     this._nextInsertionOrder = 1;
     this._autoApplyOrigins = options.autoApplyOrigins === true;
     this.g0MissCount = 0;
     this.g0ApplyCount = 0;
-    // M120 incremental state (all O(1) to touch on a pure scroll write).
-    this._originTableDirty = false;
-    this._dirtyIntervalX = null;
-    this._dirtyIntervalY = null;
-    this._dirtyChildKeys = new Set();
-    this._dirtyUnapplied = false;
-    this._unappliedSyncCount = 0;
-    this._sensitiveKeys = new Set();
-    this._targetKeys = new Set();
+    // M120 incremental counters (all O(1) to touch on a pure scroll write); the dirty sets
+    // themselves were initialized above alongside the viewport object.
     this._nodeVisitCount = 0;
     this._stickyEvalCount = 0;
     this._originSyncCount = 0;
@@ -459,8 +484,12 @@ export class ScrollModel {
   }
 
   setOverflow(overflowX, overflowY) {
-    if (overflowX !== undefined) this._overflowX = validateOverflow(overflowX, 'overflowX');
-    if (overflowY !== undefined) this._overflowY = validateOverflow(overflowY, 'overflowY');
+    // Validate both axes before assigning either: a rejected second axis must not leave
+    // the first axis applied (same atomicity contract as setScroll).
+    const nextX = overflowX !== undefined ? validateOverflow(overflowX, 'overflowX') : this._overflowX;
+    const nextY = overflowY !== undefined ? validateOverflow(overflowY, 'overflowY') : this._overflowY;
+    this._overflowX = nextX;
+    this._overflowY = nextY;
     this._originTableDirty = true;
     return this.clampToBounds();
   }
@@ -482,6 +511,8 @@ export class ScrollModel {
         h: h !== undefined ? h : this._viewportRect.h,
       });
     }
+    // Field setters notify _onViewportRectFieldMutation (target-base invalidation) per
+    // changed field; the trailing dirty marking below is the no-change safety net.
     this._viewportRect.x = parts.x;
     this._viewportRect.y = parts.y;
     this._viewportRect.w = parts.w;
@@ -511,6 +542,55 @@ export class ScrollModel {
     return { x, y, w, h, width: w, height: h, x0: x, y0: y, x1: x + w, y1: y + h };
   }
 
+  _onViewportRectFieldMutation(field) {
+    // Guard: the viewport object is created before the child/dirty fields exist during
+    // construction; a mutation can only be observed after the constructor completes.
+    if (!this._children) return;
+    // Target bases depend only on viewport x/y (the origin), never on w/h (the size):
+    // a size-only resize moves no target, so invalidating applied state here would wedge
+    // _unappliedSyncCount (no later shift ever re-applies the child) and degrade every
+    // idle probe to a full-table scan. Size effects (bounds/clamp) ride the dirty path.
+    if (field !== 'x' && field !== 'y') return;
+    this._invalidateTargetBases();
+  }
+
+  // Drifting the viewport origin re-bases every target: cached baseX/baseY (and any
+  // applied-origin bookkeeping) were computed against the old origin, so targets must
+  // be re-captured from their relative rects and re-applied at the next flush.
+  _invalidateTargetBases() {
+    this._originTableDirty = true;
+    this._dirtyIntervalX = mergeDirtyInterval(this._dirtyIntervalX, this._scrollLeft, this._scrollLeft);
+    this._dirtyIntervalY = mergeDirtyInterval(this._dirtyIntervalY, this._scrollTop, this._scrollTop);
+    for (const child of this._children.values()) {
+      if (child.targetHandles.length > 0) {
+        for (const target of child.targetHandles) {
+          const rel = relativeRect(target.handle);
+          target.baseX = normZero((this._viewportRect.x + child.localX) - rel.x0);
+          target.baseY = normZero((this._viewportRect.y + child.localY) - rel.y0);
+        }
+      }
+      if (child.scheduler && typeof child.scheduler.getInstance === 'function'
+        && child.instanceId !== undefined) {
+        try {
+          const rec = child.scheduler.getInstance(child.instanceId);
+          child.baseSchedulerOrigin = {
+            x: normZero((this._viewportRect.x + child.localX) - rec.relativeRects[0]),
+            y: normZero((this._viewportRect.y + child.localY) - rec.relativeRects[1]),
+          };
+        } catch {
+          // Scheduler instance vanished after registration: leave the cached base; the
+          // next flush probes it via _childNeedsTargetSync and reports drift honestly.
+        }
+      }
+      if (child._originApplied && this._childMayNeedOriginSync(child)) {
+        child._originApplied = false;
+        this._unappliedSyncCount += 1;
+      }
+      this._dirtyChildKeys.add(child.key);
+    }
+    this._dirtyUnapplied = this._unappliedSyncCount > 0;
+  }
+
   subscribe(listener) {
     if (typeof listener !== 'function') throw new TypeError('subscribe: listener must be a function');
     this._listeners.add(listener);
@@ -525,6 +605,11 @@ export class ScrollModel {
   setScroll(offsetX, offsetY) {
     let reqX = offsetX;
     let reqY = offsetY;
+    if (Array.isArray(offsetX)) {
+      // No array form is documented for setScroll (only {left,top}/{x,y} objects): reject
+      // instead of silently keeping the current offsets, which looks like an applied write.
+      throw new TypeError('setScroll: expected finite number offsets or {left, top}/{x, y} object, got array');
+    }
     if (offsetX !== null && typeof offsetX === 'object') {
       reqX = offsetX.left !== undefined ? offsetX.left : offsetX.x;
       reqY = offsetX.top !== undefined ? offsetX.top : offsetX.y;
@@ -615,6 +700,11 @@ export class ScrollModel {
   }
 
   scrollBy(dx, dy) {
+    if (Array.isArray(dx)) {
+      // No array form is documented for scrollBy (only {left,top}/{x,y} objects): reject
+      // instead of silently defaulting both axes to 0, which looks like an applied write.
+      throw new TypeError('scrollBy: expected finite number offsets or {left, top}/{x, y} object, got array');
+    }
     let offX = dx;
     let offY = dy;
     if (dx !== null && typeof dx === 'object') {
@@ -780,11 +870,12 @@ export class ScrollModel {
     this._dirtyChildKeys.delete(childKey);
     this._sensitiveKeys.delete(childKey);
     this._targetKeys.delete(childKey);
+    const existed = prev !== undefined;
     if (existed && wasTarget && prev && !prev._originApplied && this._unappliedSyncCount > 0) {
       this._unappliedSyncCount -= 1;
       this._dirtyUnapplied = this._unappliedSyncCount > 0;
     }
-    return wasTarget || Boolean(prev);
+    return wasTarget || existed;
   }
 
   _childMayNeedOriginSync(child) {

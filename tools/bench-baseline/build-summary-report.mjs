@@ -18,10 +18,14 @@ function writeJsonAtomic(filePath, value) {
 
 const MEDIANS_ROWS = ['frameMs', 'layoutMs', 'collectMs', 'paintMs', 'drawMs', 'syncMs', 'pointerUpSyncMs', 'rowT', 'wallToSettled'];
 
-export function computeFourBlockCoreSummary(records, { loadCeilingPct = 60 } = {}) {
+export function computeFourBlockCoreSummary(records, options = {}) {
+  const requestedCeiling = options?.loadCeilingPct;
+  const loadCeilingPct = (typeof requestedCeiling === 'number' && Number.isFinite(requestedCeiling) && requestedCeiling >= 0)
+    ? Math.min(requestedCeiling, 60)
+    : 60;
   const loadPassing = (records || []).filter(
-    (r) => r.assertOk === true && r.targetVisibleEnd === true && r.peak && Number.isFinite(r.peak.frameMs)
-      && (r.loadPct === null || r.loadPct === undefined || r.loadPct < loadCeilingPct),
+    (r) => r && r.assertOk === true && r.targetVisibleEnd === true && r.peak && typeof r.peak.frameMs === 'number' && Number.isFinite(r.peak.frameMs)
+      && (r.loadPct === null || r.loadPct === undefined || (typeof r.loadPct === 'number' && Number.isFinite(r.loadPct) && r.loadPct < loadCeilingPct)),
   );
   const buildBlock = (block, list) => {
     const sub = list.filter((r) => r.block === block);

@@ -110,7 +110,7 @@ export function parseFontRouteKey(rawRequestUrl) {
   return { type: 'font', key: m[1], ext: `.${m[2].toLowerCase()}` };
 }
 
-const SENSITIVE_KEY_RE = /^(password|passwd|pwd|token|secret|secretKey|apiKey|api_key|accessToken|access_token|refreshToken|refresh_token|authorization|privateKey|private_key|clientSecret|client_secret|id_token|sessionKey)$/i;
+const SENSITIVE_KEY_RE = /(?:password|passwd|pwd|token|secret|api[_-]?key|authorization|private[_-]?key|credential|client[_-]?secret|session[_-]?key|id[_-]?token)/i;
 
 export function redactString(text, extraSecrets = []) {
   if (typeof text !== 'string') return text;
@@ -136,23 +136,24 @@ export function redactString(text, extraSecrets = []) {
   return out;
 }
 
-export function redactSensitive(value, extraSecrets = [], seen = new WeakSet(), depth = 0) {
+export function redactSensitive(value, extraSecrets = [], pathSeen = new WeakSet(), depth = 0) {
   if (typeof value === 'string') return redactString(value, extraSecrets);
   if (value == null || typeof value !== 'object') return value;
   if (depth > 40) return '[MAX_DEPTH]';
-  if (seen.has(value)) return '[CIRCULAR]';
-  seen.add(value);
+  if (pathSeen.has(value)) return '[CIRCULAR]';
+  pathSeen.add(value);
+  let out;
   if (Array.isArray(value)) {
-    return value.map((item) => redactSensitive(item, extraSecrets, seen, depth + 1));
-  }
-  const out = {};
-  for (const [key, val] of Object.entries(value)) {
-    if (SENSITIVE_KEY_RE.test(key)) {
-      out[key] = '[REDACTED]';
-    } else {
-      out[key] = redactSensitive(val, extraSecrets, seen, depth + 1);
+    out = value.map((item) => redactSensitive(item, extraSecrets, pathSeen, depth + 1));
+  } else {
+    out = {};
+    for (const [key, val] of Object.entries(value)) {
+      out[key] = SENSITIVE_KEY_RE.test(key)
+        ? '[REDACTED]'
+        : redactSensitive(val, extraSecrets, pathSeen, depth + 1);
     }
   }
+  pathSeen.delete(value);
   return out;
 }
 
@@ -163,6 +164,7 @@ export function containsCredentialPattern(text) {
   if (/\bgithub_pat_[A-Za-z0-9_]{16,}\b/.test(text)) return true;
   if (/\bBearer\s+(?!\[REDACTED\])[A-Za-z0-9._~+/=-]{8,}/i.test(text)) return true;
   if (/\b(?:password|passwd|pwd|api[_-]?key|secret)\s*["']?\s*[:=]\s*["']?(?!\[REDACTED\])[^\s"'&,;}\]]{3,}/i.test(text)) return true;
+  if (/\bsshpass\s+(?:-[a-zA-Z]\s+)*-[pP]\s+(?!\[REDACTED\])\S{3,}/i.test(text)) return true;
   return false;
 }
 
@@ -181,6 +183,11 @@ export function validateRemoteWorkDir(remoteDir) {
   }
   const tildePattern = /^~\/audit-work\/(?:m84-remote(?:\/[A-Za-z0-9][A-Za-z0-9._-]*)*|m84-remote-upload)$/;
   const absHomePattern = /^\/home\/[a-z_][a-z0-9_-]*\/audit-work\/(?:m84-remote(?:\/[A-Za-z0-9][A-Za-z0-9._-]*)*|m84-remote-upload)$/;
+  const anyUploadPattern = /^~?\/audit-work\/m84-remote-upload\//.test(remoteDir)
+    || /^\/home\/[a-z_][a-z0-9_-]*\/audit-work\/m84-remote-upload\//.test(remoteDir);
+  if (anyUploadPattern) {
+    return { ok: false, reason: 'upload-root-has-no-subdirectories' };
+  }
   if (!tildePattern.test(remoteDir) && !absHomePattern.test(remoteDir)) {
     return { ok: false, reason: 'outside-allowed-m84-work-root' };
   }
@@ -218,12 +225,12 @@ export function parseNodeTestSummary(output) {
   };
   const durationMatch = text.match(/^[#\u2139]\s*duration_ms\s+([0-9.]+)\s*$/m);
   const summary = {
-    tests: readMetric(['tests']),
-    pass: readMetric(['pass']),
-    fail: readMetric(['fail']),
-    skipped: readMetric(['skipped', 'skip']),
-    cancelled: readMetric(['cancelled']),
-    todo: readMetric(['todo']),
+    tests: readMetric(['tests']) ?? 0,
+    pass: readMetric(['pass']) ?? 0,
+    fail: readMetric(['fail']) ?? 0,
+    skipped: readMetric(['skipped', 'skip']) ?? 0,
+    cancelled: readMetric(['cancelled']) ?? 0,
+    todo: readMetric(['todo']) ?? 0,
     durationMs: durationMatch ? Number(durationMatch[1]) : null,
   };
   const failures = [];
@@ -245,25 +252,27 @@ export function parseNodeTestSummary(output) {
   return summary;
 }
 
+const BOX_SNAPSHOT_COLUMNS = Object.freeze([
+  'x', 'y', 'w', 'h', 'contentX', 'contentY', 'contentW', 'contentH', 'baselineY', 'lineCount',
+]);
+
 export function boxesToSnapshot(boxesSoA) {
   if (!boxesSoA || !Array.isArray(boxesSoA.nodeKeys)) {
     throw new TypeError('boxesToSnapshot expects boxesSoA with nodeKeys array');
   }
+  for (const column of BOX_SNAPSHOT_COLUMNS) {
+    const values = boxesSoA[column];
+    if (!values || typeof values.length !== 'number' || values.length < boxesSoA.nodeKeys.length) {
+      throw new TypeError(`boxesToSnapshot expects ${column} with at least nodeKeys.length entries`);
+    }
+  }
   const out = {};
   for (let i = 0; i < boxesSoA.nodeKeys.length; i += 1) {
     const key = String(boxesSoA.nodeKeys[i]);
-    out[key] = [
-      boxesSoA.x[i],
-      boxesSoA.y[i],
-      boxesSoA.w[i],
-      boxesSoA.h[i],
-      boxesSoA.contentX[i],
-      boxesSoA.contentY[i],
-      boxesSoA.contentW[i],
-      boxesSoA.contentH[i],
-      boxesSoA.baselineY[i],
-      boxesSoA.lineCount[i],
-    ];
+    if (Object.prototype.hasOwnProperty.call(out, key)) {
+      throw new TypeError(`duplicate nodeKey in boxesToSnapshot: ${key}`);
+    }
+    out[key] = BOX_SNAPSHOT_COLUMNS.map((column) => boxesSoA[column][i]);
   }
   return out;
 }
@@ -280,7 +289,7 @@ export function compareBoxSnapshots(actual, expected) {
   let maxAbsError = 0;
   let maxErrorLocation = null;
   let comparedValues = 0;
-  let bitExact = onlyInActual.length === 0 && onlyInExpected.length === 0;
+  let bitExact = keysA.length > 0 && onlyInActual.length === 0 && onlyInExpected.length === 0;
   const mismatches = [];
   const f32BufA = new Float32Array(1);
   const u32ViewA = new Uint32Array(f32BufA.buffer);
@@ -292,14 +301,24 @@ export function compareBoxSnapshots(actual, expected) {
     const rowA = actual[key];
     const rowB = expected[key];
     for (let c = 0; c < SNAPSHOT_COLUMN_NAMES.length; c += 1) {
-      const va = Number(rowA[c]);
-      const vb = Number(rowB[c]);
+      const va = Number(rowA ? rowA[c] : undefined);
+      const vb = Number(rowB ? rowB[c] : undefined);
       comparedValues += 1;
       f32BufA[0] = va;
       f32BufB[0] = vb;
       const diff = Math.abs(va - vb);
-      if (u32ViewA[0] !== u32ViewB[0] || diff > 0) {
+      const finiteDiff = Number.isFinite(diff);
+      if (!Number.isFinite(va) || !Number.isFinite(vb) || !finiteDiff || u32ViewA[0] !== u32ViewB[0] || diff > 0) {
         bitExact = false;
+      }
+      if (!finiteDiff) {
+        if (mismatches.length < 20) {
+          mismatches.push({ key, column: SNAPSHOT_COLUMN_NAMES[c], actual: va, expected: vb, diff: null });
+        }
+        if (maxErrorLocation === null) {
+          maxErrorLocation = { key, column: SNAPSHOT_COLUMN_NAMES[c] };
+        }
+        continue;
       }
       if (diff > 0) {
         if (mismatches.length < 20) {

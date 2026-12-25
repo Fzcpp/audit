@@ -9,6 +9,47 @@ import {
 
 const STATE_CLASS_SET = new Set(DEFAULT_STATE_CLASSES);
 
+function compareCodeUnits(a, b) {
+  return a < b ? -1 : a > b ? 1 : 0;
+}
+
+function entrySortKey(entry) {
+  const templateId = entry.templateId === undefined || entry.templateId === null ? '' : String(entry.templateId);
+  const templateSourceId = entry.templateSourceId === undefined || entry.templateSourceId === null ? '' : String(entry.templateSourceId);
+  const componentShapeKey = entry.componentShapeKey === undefined || entry.componentShapeKey === null ? '' : String(entry.componentShapeKey);
+  return `${templateId}\u0000${templateSourceId}\u0000${componentShapeKey}`;
+}
+
+function stableEntryOrder(entries) {
+  return entries
+    .map((entry, index) => ({ entry, index, sortKey: entrySortKey(entry) }))
+    .sort((a, b) => compareCodeUnits(a.sortKey, b.sortKey) || (a.index - b.index))
+    .map((item) => item.entry);
+}
+
+function cloneRegistryValue(value, seen) {
+  if (value === null || typeof value !== 'object') return value;
+  const cache = seen || new Map();
+  if (cache.has(value)) return cache.get(value);
+  if (Array.isArray(value)) {
+    const out = [];
+    cache.set(value, out);
+    for (const item of value) out.push(cloneRegistryValue(item, cache));
+    return out;
+  }
+  const proto = Object.getPrototypeOf(value);
+  if (proto !== Object.prototype && proto !== null) return value;
+  const out = {};
+  cache.set(value, out);
+  for (const key of Object.keys(value)) out[key] = cloneRegistryValue(value[key], cache);
+  for (const key of Object.getOwnPropertySymbols(value)) {
+    if (Object.prototype.propertyIsEnumerable.call(value, key)) {
+      out[key] = cloneRegistryValue(value[key], cache);
+    }
+  }
+  return out;
+}
+
 function collectStateClasses(elInfo) {
   const out = new Set();
   const visit = (node) => {
@@ -299,13 +340,13 @@ function collectVariantShapes(entry) {
   if (Array.isArray(entry.variants)) {
     for (const v of entry.variants) pushItem(v);
   } else if (entry.variants && typeof entry.variants === 'object') {
-    for (const k of Object.keys(entry.variants)) pushItem(entry.variants[k], k);
+    for (const k of Object.keys(entry.variants).sort(compareCodeUnits)) pushItem(entry.variants[k], k);
   }
 
   if (Array.isArray(entry.variantShapes)) {
     for (const v of entry.variantShapes) pushItem(v);
   } else if (entry.variantShapes && typeof entry.variantShapes === 'object') {
-    for (const k of Object.keys(entry.variantShapes)) pushItem(entry.variantShapes[k], k);
+    for (const k of Object.keys(entry.variantShapes).sort(compareCodeUnits)) pushItem(entry.variantShapes[k], k);
   }
 
   if (Array.isArray(entry.allowedVariants)) {
@@ -313,9 +354,16 @@ function collectVariantShapes(entry) {
       if (item && typeof item === 'object') pushItem(item);
     }
   } else if (entry.allowedVariants && typeof entry.allowedVariants === 'object') {
-    for (const k of Object.keys(entry.allowedVariants)) pushItem(entry.allowedVariants[k], k);
+    for (const k of Object.keys(entry.allowedVariants).sort(compareCodeUnits)) pushItem(entry.allowedVariants[k], k);
   }
-  return out;
+  return out
+    .map((item, index) => ({
+      item,
+      index,
+      sortKey: `${String(item.variantKey)}\u0000${String(item.componentShapeKey)}`,
+    }))
+    .sort((a, b) => compareCodeUnits(a.sortKey, b.sortKey) || (a.index - b.index))
+    .map((wrapped) => wrapped.item);
 }
 
 function isTextTarget(elInfo, context) {
@@ -395,13 +443,15 @@ function dedupeCandidates(lists) {
       out.push(item);
     }
   }
-  return out;
+  return stableEntryOrder(out);
 }
 
 function preferContextCandidates(candidates, requestedTemplateSourceId, requestedVariant) {
-  let pool = candidates;
+  let pool = stableEntryOrder(candidates);
   if (requestedTemplateSourceId !== undefined && requestedTemplateSourceId !== null) {
-    const sameSource = pool.filter((e) => e.templateSourceId === requestedTemplateSourceId);
+    const sameSource = pool.filter(
+      (e) => e.templateSourceId !== undefined && e.templateSourceId !== null && String(e.templateSourceId) === String(requestedTemplateSourceId),
+    );
     if (sameSource.length > 0) pool = sameSource;
   }
   if (requestedVariant !== undefined && requestedVariant !== null) {
@@ -432,11 +482,12 @@ function tagShapeCompatibleForVariant(entry, elInfo, elShape) {
 }
 
 function matchComponentVariant(entries, elInfo, elShape, context, requestedTemplateSourceId, requestedVariant) {
-  let candidates = entries;
+  let candidates = stableEntryOrder(entries);
   if (requestedTemplateSourceId !== undefined && requestedTemplateSourceId !== null) {
-    candidates = entries.slice().sort((a, b) => {
-      const as = a.templateSourceId === requestedTemplateSourceId ? 0 : 1;
-      const bs = b.templateSourceId === requestedTemplateSourceId ? 0 : 1;
+    const requestedSource = String(requestedTemplateSourceId);
+    candidates = candidates.slice().sort((a, b) => {
+      const as = a.templateSourceId !== undefined && a.templateSourceId !== null && String(a.templateSourceId) === requestedSource ? 0 : 1;
+      const bs = b.templateSourceId !== undefined && b.templateSourceId !== null && String(b.templateSourceId) === requestedSource ? 0 : 1;
       return as - bs;
     });
   }
@@ -495,8 +546,10 @@ function round6(n) {
 }
 
 export function createTemplateSelector(options = {}) {
-  const rawEntries = Array.isArray(options && options.registryEntries) ? options.registryEntries : [];
-  const entries = rawEntries.filter((e) => e && typeof e === 'object');
+  const rawEntries = Array.isArray(options && options.registryEntries) ? options.registryEntries.slice() : [];
+  const entries = rawEntries
+    .filter((e) => e && typeof e === 'object')
+    .map((e) => cloneRegistryValue(e));
   const byComponentShapeKey = new Map();
   const byVariantShapeKey = new Map();
   const byBaseShapeKey = new Map();
@@ -587,12 +640,16 @@ export function createTemplateSelector(options = {}) {
       requestedVariant,
     );
     if (exactCandidates.length > 0) {
-      const entry = exactCandidates[0];
+      let entry = exactCandidates[0];
+      if (isTextTarget(elInfo, context)) {
+        const admitted = exactCandidates.find((candidate) => checkL1Admission(candidate, elInfo, context));
+        if (admitted) entry = admitted;
+      }
       return finishMatch(entry, 'exactComponent', resolveDefaultVariant(entry, requestedVariant), elInfo, context);
     }
 
     if (requestedTemplateSourceStr !== null) {
-      const templateCandidates = byTemplateSourceId.get(requestedTemplateSourceStr) || [];
+      const templateCandidates = stableEntryOrder(byTemplateSourceId.get(requestedTemplateSourceStr) || []);
       for (const entry of templateCandidates) {
         if (!isTagConsistent(entry, elInfo, elShape, true)) continue;
         if (typeof elInfo.componentShapeKey === 'string' && elInfo.componentShapeKey && entry.componentShapeKey && elInfo.componentShapeKey !== entry.componentShapeKey) {
@@ -768,7 +825,7 @@ export function createTemplateSelector(options = {}) {
   return {
     matchElement,
     batchMatchSnapshot,
-    entries,
+    entries: Object.freeze(entries.slice()),
     size: entries.length,
   };
 }

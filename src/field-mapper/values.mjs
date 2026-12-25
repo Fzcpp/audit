@@ -382,6 +382,8 @@ export function splitTopLevel(input, delimiter = ',') {
   return parts;
 }
 
+const VAR_OPEN_RE = /var\(/i;
+
 export function splitTopLevelWords(input) {
   const text = normalizeNewlines(input).trim();
   if (!text) return [];
@@ -401,12 +403,15 @@ export function splitTopLevelWords(input) {
       continue;
     }
     if (ch === '(') depth += 1;
-    else if (ch === ')') depth -= 1;
-    else if (depth === 0 && /\s/.test(ch)) {
+    else if (ch === ')') {
+      depth -= 1;
+      if (depth < 0) throw new RangeError(`splitTopLevelWords: unbalanced brackets in ${JSON.stringify(text)}`);
+    } else if (depth === 0 && /\s/.test(ch)) {
       if (i > start) words.push(text.slice(start, i));
       start = i + 1;
     }
   }
+  if (quote || depth !== 0) throw new RangeError(`splitTopLevelWords: unbalanced brackets or quotes in ${JSON.stringify(text)}`);
   if (text.length > start) words.push(text.slice(start));
   return words;
 }
@@ -429,7 +434,9 @@ export function parseColor(raw, ctx) {
   if (typeof raw !== 'string') {
     throw new TypeError(`${label}: expected CSS color string or [r,g,b,a] array, got ${typeof raw}`);
   }
-  const text = normalizeNewlines(raw).trim().toLowerCase();
+  // Custom property names are case-sensitive: keep original case when a var() reference is present.
+  const rawText = normalizeNewlines(raw).trim();
+  const text = VAR_OPEN_RE.test(rawText) ? rawText : rawText.toLowerCase();
   if (!text) throw new RangeError(`${label}: empty color string`);
 
   if (text === 'transparent') return [0, 0, 0, 0];
@@ -485,7 +492,8 @@ export function resolveCssVars(raw, ctx, label = 'value') {
     let out = '';
     let i = 0;
     while (i < text.length) {
-      if (text.startsWith('var(', i)) {
+      // The var() function name is ASCII case-insensitive; the custom property name inside is case-sensitive.
+      if (text.slice(i, i + 4).toLowerCase() === 'var(') {
         let depth = 1;
         let j = i + 4;
         for (; j < text.length && depth > 0; j += 1) {
@@ -519,9 +527,9 @@ export function resolveCssVars(raw, ctx, label = 'value') {
     }
     text = out.trim();
     if (!changed) return text;
-    if (!text.includes('var(')) return text;
+    if (!VAR_OPEN_RE.test(text)) return text;
   }
-  if (text.includes('var(')) throw new Error(`${label}: CSS variable recursion exceeds 8 levels`);
+  if (VAR_OPEN_RE.test(text)) throw new Error(`${label}: CSS variable recursion exceeds 8 levels`);
   return text;
 }
 
@@ -624,7 +632,8 @@ export function normalizeCssPropertyName(property) {
   const trimmed = property.trim();
   if (trimmed.startsWith('--')) return trimmed;
   const kebab = trimmed
-    .replace(/([A-Z])/g, (ch) => `-${ch.toLowerCase()}`)
+    .replace(/([a-z0-9])([A-Z])/g, '$1-$2')
+    .replace(/([A-Z]+)([A-Z][a-z])/g, '$1-$2')
     .toLowerCase()
     .replace(/^-?(webkit|moz|ms)-/, '-$1-')
     .replace(/-{2,}/g, '-');
@@ -652,6 +661,10 @@ export function parseQuadTokens(raw) {
 }
 
 export function expandQuadTokens(tokens) {
+  if (!Array.isArray(tokens) || tokens.length < 1 || tokens.length > 4) {
+    const got = Array.isArray(tokens) ? tokens.length : typeof tokens;
+    throw new RangeError(`expandQuadTokens: expects 1..4 tokens, got ${got}`);
+  }
   const [a, b = a, c = a, d = b] = tokens;
   return { top: a, right: b, bottom: c, left: d };
 }

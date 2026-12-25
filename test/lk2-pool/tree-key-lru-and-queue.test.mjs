@@ -65,7 +65,7 @@ test('evict-lru evicts least-recently-used unpinned slot and bumps generation; p
 
   pool.touch(a.slotIndex, a.generation, 'owner-A');
   pool.touch(b.slotIndex, b.generation, 'owner-B');
-  pool.pin(c.slotIndex, c.generation);
+  pool.pin(c.slotIndex, c.generation, 'owner-C');
 
   const d = pool.acquire('owner-D');
   assert.equal(d.slotIndex, a.slotIndex, 'pinned c is skipped and LRU a is evicted');
@@ -83,19 +83,19 @@ test('evict-lru evicts least-recently-used unpinned slot and bumps generation; p
     return err.code === 'EVICTED';
   });
 
-  pool.unpin(c.slotIndex, c.generation);
+  pool.unpin(c.slotIndex, c.generation, 'owner-C');
   const e = pool.acquire('owner-E');
   assert.equal(e.slotIndex, b.slotIndex, 'once unpinned, b (older tick than c) becomes the LRU victim');
   assert.ok(e.generation > b.generation);
 
   pool.release(c.slotIndex, c.generation, 'owner-C');
-  assert.throws(() => pool.pin(c.slotIndex, c.generation), StaleLeaseError);
+  assert.throws(() => pool.pin(c.slotIndex, c.generation, 'owner-C'), StaleLeaseError);
 });
 
 test('evict-lru throws PoolExhaustedError when every slot is pinned, and pin/unpin refcounts are exact', () => {
   const pool = createTreeKeyPool({ size: 2, policy: 'evict-lru' });
   const a = pool.acquire('A', { pin: true });
-  pool.pin(a.slotIndex, a.generation);
+  pool.pin(a.slotIndex, a.generation, 'A');
   const b = pool.acquire('B');
 
   const bNext = pool.acquire('C');
@@ -103,7 +103,7 @@ test('evict-lru throws PoolExhaustedError when every slot is pinned, and pin/unp
   assert.ok(bNext.generation > b.generation);
   assert.equal(pool.checkLease(b.slotIndex, b.generation, 'B').status, 'evicted');
 
-  pool.pin(bNext.slotIndex, bNext.generation);
+  pool.pin(bNext.slotIndex, bNext.generation, 'C');
   assert.throws(() => pool.acquire('D'), PoolExhaustedError, 'all slots pinned -> PoolExhaustedError');
 
   pool.unpin(a.slotIndex, a.generation, 'A');
@@ -111,8 +111,8 @@ test('evict-lru throws PoolExhaustedError when every slot is pinned, and pin/unp
   pool.unpin(a.slotIndex, a.generation, 'A');
   assert.equal(pool.isPinned(a.slotIndex, a.generation), false);
 
-  pool.unpin(bNext.slotIndex, bNext.generation);
-  pool.unpin(bNext.slotIndex, bNext.generation);
+  pool.unpin(bNext.slotIndex, bNext.generation, 'C');
+  pool.unpin(bNext.slotIndex, bNext.generation, 'C');
   const f = pool.acquire('F');
   assert.equal(pool.isPinned(f.slotIndex, f.generation), false);
 });

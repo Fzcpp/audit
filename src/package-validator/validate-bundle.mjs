@@ -117,14 +117,36 @@ function finishResult(result, throwOnError, label) {
   return result;
 }
 
-function toBytes(input) {
-  if (input instanceof Uint8Array) return input;
-  if (ArrayBuffer.isView(input)) return new Uint8Array(input.buffer, input.byteOffset, input.byteLength);
-  if (input instanceof ArrayBuffer || Object.prototype.toString.call(input) === '[object ArrayBuffer]') {
-    return new Uint8Array(input);
+function isDetachedBuffer(buffer) {
+  try {
+    // Accessing byteLength on a detached ArrayBuffer throws in some engines; the
+    // detached accessor is feature-detected so older runtimes simply skip this.
+    const detached = buffer && buffer.detached;
+    if (typeof detached === 'boolean') return detached;
+  } catch {
+    return true;
   }
-  if (typeof SharedArrayBuffer !== 'undefined' && input instanceof SharedArrayBuffer) {
-    return new Uint8Array(input);
+  return false;
+}
+
+function toBytes(input) {
+  try {
+    if (input instanceof Uint8Array) {
+      return isDetachedBuffer(input.buffer) ? null : input;
+    }
+    if (ArrayBuffer.isView(input)) {
+      if (isDetachedBuffer(input.buffer)) return null;
+      return new Uint8Array(input.buffer, input.byteOffset, input.byteLength);
+    }
+    if (input instanceof ArrayBuffer || Object.prototype.toString.call(input) === '[object ArrayBuffer]') {
+      if (isDetachedBuffer(input)) return null;
+      return new Uint8Array(input);
+    }
+    if (typeof SharedArrayBuffer !== 'undefined' && input instanceof SharedArrayBuffer) {
+      return new Uint8Array(input);
+    }
+  } catch {
+    return null;
   }
   return null;
 }
@@ -425,7 +447,13 @@ function parseSections(bytes, dv, ctx, report) {
     const lastEnd = nonEmpty.reduce((acc, s) => Math.max(acc, s.byteOffset + s.byteLength), 0);
     detail.payloadEnd = lastEnd;
     if (fileLength > alignUp4(lastEnd)) {
-      detail.trailingUnclaimedBytes = fileLength - lastEnd;
+      const trailingBytes = fileLength - lastEnd;
+      detail.trailingUnclaimedBytes = trailingBytes;
+      errors.push({
+        code: 'TRAILING_UNCLAIMED_BYTES',
+        message: `${trailingBytes} trailing byte(s) after the last section end ${lastEnd} are not claimed by any section (file byteLength ${fileLength})`,
+        detail: { trailingBytes, payloadEnd: lastEnd, byteLength: fileLength },
+      });
     }
   }
 
@@ -776,9 +804,10 @@ function checkSlots(byType, dv, stringInfo, report) {
     }
 
     let targetType = null;
+    let nameStrIdx = null;
     if (extSec && extSec.layoutOk && extSec.elementCount === slotCount) {
       const ep = extSec.byteOffset + s * SLOT_META_EXT_STRIDE;
-      const nameStrIdx = dv.getUint32(ep, true);
+      nameStrIdx = dv.getUint32(ep, true);
       targetType = dv.getUint32(ep + 4, true);
       const extFlags = dv.getUint32(ep + 8, true);
       const minBits = dv.getUint32(ep + 12, true);
@@ -841,7 +870,7 @@ function checkSlots(byType, dv, stringInfo, report) {
       }
     }
 
-    meta[s] = { slotKind, ownerNodeLocalIndex, byteOffset, targetType, targetPoolKey: targetType ? VALUE_TYPE_POOL_KEY[targetType] : null };
+    meta[s] = { slotKind, ownerNodeLocalIndex, byteOffset, targetType, nameStrIdx, targetPoolKey: targetType ? VALUE_TYPE_POOL_KEY[targetType] : null };
   }
 
   return { slotCount, meta };
@@ -854,7 +883,24 @@ function f32FromBits(bits) {
   return f32Scratch.getFloat32(0, true);
 }
 
+function stringTextKey(stringInfo, dv, stringsSec, idx) {
+  if (!stringInfo || !stringsSec || !stringInfo.offsets || idx < 0 || idx >= stringInfo.stringCount) return null;
+  const start = stringInfo.offsets[idx];
+  const end = stringInfo.offsets[idx + 1];
+  if (start === undefined || end === undefined || end < start || end > stringInfo.unitCount) return null;
+  const unitsBase = stringsSec.byteOffset + 12 + (stringInfo.stringCount + 1) * 4;
+  const parts = [];
+  for (let u = start; u < end; u += 8192) {
+    const chunkEnd = Math.min(end, u + 8192);
+    const chunk = [];
+    for (let p = u; p < chunkEnd; p += 1) chunk.push(dv.getUint16(unitsBase + p * 2, true));
+    parts.push(String.fromCharCode.apply(null, chunk));
+  }
+  return parts.join('');
+}
+
 function checkTemplatesAndNodes(byType, dv, stringInfo, slotInfo, patchInfo, fileLength, report, options) {
+  const stringsSecForNames = byType.get(SEC_STRINGS);
   const { errors } = report;
   const tplSec = byType.get(SEC_TEMPLATES);
   const tplExtSec = byType.get(SEC_TEMPLATE_EXT);
@@ -892,6 +938,11 @@ function checkTemplatesAndNodes(byType, dv, stringInfo, slotInfo, patchInfo, fil
   const templateKeys = [];
   const templateIds = [];
   const seenTemplateKeys = new Map();
+  const seenTemplateIds = new Map();
+  const variantEdges = new Array(templateCount === null ? 0 : templateCount).fill(U32_NONE);
+  const ownedNodeRanges = [];
+  const ownedSlotRanges = [];
+  const ownedPatchRanges = [];
   const templates = [];
   let syntheticByFlag = false;
 
@@ -927,6 +978,7 @@ function checkTemplatesAndNodes(byType, dv, stringInfo, slotInfo, patchInfo, fil
       }
     }
 
+    if (templateCount !== null && t < variantEdges.length) variantEdges[t] = variantOfTemplateId;
     if (variantOfTemplateId !== U32_NONE) {
       if (variantOfTemplateId >= templateCount) {
         push({
@@ -1010,6 +1062,18 @@ function checkTemplatesAndNodes(byType, dv, stringInfo, slotInfo, patchInfo, fil
       } else {
         seenTemplateKeys.set(templateKeyU32, t);
       }
+      if (seenTemplateIds.has(templateId)) {
+        if (!options.allowDuplicateTemplateIds) {
+          errors.push({
+            code: 'TEMPLATE_ID_DUPLICATE',
+            sectionType: SEC_TEMPLATE_EXT,
+            message: `duplicate templateId ${templateId} at template[${seenTemplateIds.get(templateId)}] and template[${t}] within the same package`,
+            detail: { templateId, firstTemplateIndex: seenTemplateIds.get(templateId), duplicateTemplateIndex: t },
+          });
+        }
+      } else {
+        seenTemplateIds.set(templateId, t);
+      }
       templateKeys.push(templateKeyU32);
       templateIds.push(templateId);
 
@@ -1058,14 +1122,57 @@ function checkTemplatesAndNodes(byType, dv, stringInfo, slotInfo, patchInfo, fil
       syntheticSlotOffsets: (flags & TEMPLATE_FLAG_SYNTHETIC_SLOTS) !== 0,
       blockRanges,
     });
+    if (totalNodes !== null && nodeCount > 0 && firstNodeIndex <= totalNodes && nodeCount <= totalNodes - firstNodeIndex) {
+      ownedNodeRanges.push({ start: firstNodeIndex, end: firstNodeIndex + nodeCount, templateIndex: t, kind: 'node' });
+    }
+    if (totalSlots !== null && slotCountT > 0 && firstSlotIndex <= totalSlots && slotCountT <= totalSlots - firstSlotIndex) {
+      ownedSlotRanges.push({ start: firstSlotIndex, end: firstSlotIndex + slotCountT, templateIndex: t, kind: 'slot' });
+    }
+    if (tplExtOk && stateDirCount !== null && statePatchCount > 0 && statePatchStart <= stateDirCount && statePatchCount <= stateDirCount - statePatchStart) {
+      ownedPatchRanges.push({ start: statePatchStart, end: statePatchStart + statePatchCount, templateIndex: t, kind: 'statePatch' });
+    }
 
     // Per-template slot owner bounds, slot/patch instance block bounds, stateId uniqueness.
     if (slotInfo.meta.length > 0 && firstSlotIndex <= (totalSlots ?? 0) && slotCountT <= (totalSlots ?? 0) - firstSlotIndex) {
       const effectiveLimit = (key) => (blockRanges[key][1] > 0 ? blockRanges[key][1] : poolByteLength[key]);
+      const seenSlotNames = new Map();
+      const claimedCells = [];
       for (let i = 0; i < slotCountT; i += 1) {
         const s = firstSlotIndex + i;
         const sm = slotInfo.meta[s];
         if (!sm) continue;
+        const nameStrIdx = sm.nameStrIdx;
+        if (nameStrIdx !== null && nameStrIdx !== undefined && !(stringInfo && stringInfo.valid && nameStrIdx >= stringInfo.stringCount)) {
+          const nameText = stringTextKey(stringInfo, dv, stringsSecForNames, nameStrIdx);
+          const nameKey = nameText !== null ? `t:${nameText}` : `i:${nameStrIdx}`;
+          if (seenSlotNames.has(nameKey)) {
+            push({
+              code: 'SLOT_NAME_DUPLICATE',
+              sectionType: SEC_SLOT_META_EXT,
+              message: `template[${t}] duplicate slot name '${nameText !== null ? nameText : nameStrIdx}' at slot[${seenSlotNames.get(nameKey)}] and slot[${s}]`,
+              detail: { templateIndex: t, slotIndex: s, firstSlotIndex: seenSlotNames.get(nameKey), nameStrIdx, nameText },
+            });
+          } else {
+            seenSlotNames.set(nameKey, s);
+          }
+        }
+        if (sm.targetType !== null && sm.targetPoolKey) {
+          const cellBpe = TARGET_TYPE_BYTES_LOOKUP[sm.targetType];
+          if (cellBpe) {
+            for (const cell of claimedCells) {
+              if (cell.poolKey === sm.targetPoolKey && sm.byteOffset < cell.end && cell.start < sm.byteOffset + cellBpe) {
+                push({
+                  code: 'SLOT_TARGET_OVERLAP',
+                  sectionType: SEC_SLOTS,
+                  message: `template[${t}] slot[${s}] target cell [${sm.byteOffset}, ${sm.byteOffset + cellBpe}) overlaps slot[${cell.slotIndex}] in ${sm.targetPoolKey} pool`,
+                  detail: { templateIndex: t, slotIndex: s, firstSlotIndex: cell.slotIndex, byteOffset: sm.byteOffset, poolKey: sm.targetPoolKey },
+                });
+                break;
+              }
+            }
+            claimedCells.push({ poolKey: sm.targetPoolKey, start: sm.byteOffset, end: sm.byteOffset + cellBpe, slotIndex: s });
+          }
+        }
         if (nodeCount > 0 && sm.ownerNodeLocalIndex >= nodeCount) {
           push({
             code: 'SLOT_OWNER_NODE_OUT_OF_BOUNDS',
@@ -1132,6 +1239,53 @@ function checkTemplatesAndNodes(byType, dv, stringInfo, slotInfo, patchInfo, fil
           }
         }
       }
+    }
+  }
+
+  for (const ranges of [ownedNodeRanges, ownedSlotRanges, ownedPatchRanges]) {
+    const sorted = ranges.slice().sort((a, b) => (a.start - b.start) || (a.end - b.end));
+    for (let i = 1; i < sorted.length; i += 1) {
+      const prev = sorted[i - 1];
+      const cur = sorted[i];
+      if (cur.start < prev.end) {
+        push({
+          code: 'TEMPLATE_RANGE_OVERLAP',
+          sectionType: cur.kind === 'node' ? SEC_NODES : cur.kind === 'slot' ? SEC_SLOTS : SEC_TEMPLATE_EXT,
+          message: `template[${cur.templateIndex}] ${cur.kind} range [${cur.start}, ${cur.end}) overlaps template[${prev.templateIndex}] range [${prev.start}, ${prev.end})`,
+          detail: { kind: cur.kind, templateIndex: cur.templateIndex, firstTemplateIndex: prev.templateIndex, start: cur.start, end: cur.end, firstStart: prev.start, firstEnd: prev.end },
+        });
+      }
+    }
+  }
+
+  if (templateCount !== null && templateCount > 0) {
+    const state = new Uint8Array(templateCount);
+    for (let start = 0; start < templateCount; start += 1) {
+      if (state[start] !== 0) continue;
+      const path = [];
+      let cur = start;
+      while (cur !== U32_NONE && cur < templateCount && state[cur] === 0) {
+        state[cur] = 1;
+        path.push(cur);
+        const next = variantEdges[cur];
+        cur = next === U32_NONE || next >= templateCount ? U32_NONE : next;
+      }
+      if (cur !== U32_NONE && cur < templateCount && state[cur] === 1) {
+        const cycleAt = path.indexOf(cur);
+        if (cycleAt >= 0) {
+          const cycleNodes = path.slice(cycleAt);
+          // Single-node self-loops are already reported as VARIANT_SELF_REFERENCE above.
+          if (cycleNodes.length > 1) {
+            push({
+              code: 'VARIANT_CYCLE',
+              sectionType: SEC_TEMPLATES,
+              message: `variant chain cycle detected among templates [${cycleNodes.join(', ')}]`,
+              detail: { cycleTemplateIndices: cycleNodes },
+            });
+          }
+        }
+      }
+      for (const node of path) state[node] = 2;
     }
   }
 
@@ -1225,7 +1379,7 @@ function checkNodesAndDrawPlan(dv, stringInfo, slotInfo, nodesSec, drawSec, temp
     const totalSlotsGlobal = slotInfo.slotCount;
     for (let i = 0; i < drawSec.elementCount; i += 1) {
       const owner = dv.getUint32(drawSec.byteOffset + i * DRAW_PLAN_STRIDE, true);
-      if (totalSlotsGlobal > 0 && owner >= totalSlotsGlobal) {
+      if (owner >= totalSlotsGlobal) {
         push({
           code: 'DRAW_PLAN_OWNER_SLOT_OUT_OF_BOUNDS',
           sectionType: SEC_DRAW_PLAN,
@@ -1353,12 +1507,14 @@ export function validateAir1Bytes(bytesInput, expectedManifestEntryOrOptions = u
     }
   }
 
-  if (options.byteLength !== undefined && Number.isInteger(options.byteLength) && bytes.byteLength !== options.byteLength) {
-    errors.push({
-      code: 'BYTE_LENGTH_MISMATCH',
-      message: `byteLength ${bytes.byteLength} != expected manifest byteLength ${options.byteLength}`,
-      detail: { expected: options.byteLength, actual: bytes.byteLength },
-    });
+  if (options.byteLength !== undefined) {
+    if (!Number.isInteger(options.byteLength) || options.byteLength < 0 || bytes.byteLength !== options.byteLength) {
+      errors.push({
+        code: 'BYTE_LENGTH_MISMATCH',
+        message: `byteLength ${bytes.byteLength} != expected manifest byteLength ${options.byteLength}`,
+        detail: { expected: options.byteLength, actual: bytes.byteLength },
+      });
+    }
   }
   if (typeof options.sha256 === 'string' && options.sha256.length > 0) {
     const actualSha = sha256Hex(bytes);
@@ -1526,7 +1682,7 @@ export function validatePackageBundle(filesMapOrArrayBufferMap, manifestJson, op
   }
 
   info.schemaVersion = manifest.schemaVersion ?? null;
-  if (manifest.schemaVersion !== undefined && manifest.schemaVersion !== MANIFEST_SCHEMA_VERSION) {
+  if (manifest.schemaVersion === undefined || manifest.schemaVersion !== MANIFEST_SCHEMA_VERSION) {
     if (opts.strictManifestVersion === true) {
       errors.push({
         code: 'MANIFEST_SCHEMA_VERSION_UNSUPPORTED',
@@ -1550,6 +1706,8 @@ export function validatePackageBundle(filesMapOrArrayBufferMap, manifestJson, op
   const { resolve } = normalizeFileEntries(filesMapOrArrayBufferMap);
   const allowDuplicateTemplateKeys = opts.allowDuplicateTemplateKeys === true
     || manifest.allowDuplicateTemplateKeys === true;
+  const allowDuplicateTemplateIds = opts.allowDuplicateTemplateIds === true
+    || manifest.allowDuplicateTemplateIds === true;
   const manifestHashes = manifest.hashes || {};
   const expectedVersion = opts.expectedVersion !== undefined ? opts.expectedVersion : (manifest.formatVersion ?? FORMAT_VERSION);
   const defaultSchemaHash = opts.expectedSchemaHash !== undefined
@@ -1592,7 +1750,7 @@ export function validatePackageBundle(filesMapOrArrayBufferMap, manifestJson, op
       expectedSha256: typeof gm.sha256 === 'string' ? gm.sha256.toLowerCase() : null,
       sha256Matches: null,
       byteLength: null,
-      expectedByteLength: Number.isInteger(gm.byteLength) ? gm.byteLength : null,
+      expectedByteLength: gm.byteLength !== undefined ? gm.byteLength : null,
       byteLengthMatches: null,
       templateCount: 0,
       templateKeys: [],
@@ -1614,15 +1772,17 @@ export function validatePackageBundle(filesMapOrArrayBufferMap, manifestJson, op
     info.totalBytes += bytes.byteLength;
     info.validatedFileCount += 1;
 
-    if (pkgInfo.expectedByteLength !== null && bytes.byteLength !== pkgInfo.expectedByteLength) {
-      pkgInfo.byteLengthMatches = false;
-      errors.push({
-        code: 'BYTE_LENGTH_MISMATCH',
-        message: `[${gameId}] byteLength ${bytes.byteLength} != manifest byteLength ${pkgInfo.expectedByteLength} (${file})`,
-        detail: { gameId, file, expected: pkgInfo.expectedByteLength, actual: bytes.byteLength },
-      });
-    } else if (pkgInfo.expectedByteLength !== null) {
-      pkgInfo.byteLengthMatches = true;
+    if (pkgInfo.expectedByteLength !== null) {
+      if (!Number.isInteger(pkgInfo.expectedByteLength) || pkgInfo.expectedByteLength < 0 || bytes.byteLength !== pkgInfo.expectedByteLength) {
+        pkgInfo.byteLengthMatches = false;
+        errors.push({
+          code: 'BYTE_LENGTH_MISMATCH',
+          message: `[${gameId}] byteLength ${bytes.byteLength} != manifest byteLength ${pkgInfo.expectedByteLength} (${file})`,
+          detail: { gameId, file, expected: pkgInfo.expectedByteLength, actual: bytes.byteLength },
+        });
+      } else {
+        pkgInfo.byteLengthMatches = true;
+      }
     }
 
     const actualSha = sha256Hex(bytes);
@@ -1654,6 +1814,7 @@ export function validatePackageBundle(filesMapOrArrayBufferMap, manifestJson, op
       expectedEngineHash: gm.engineHash !== undefined && gm.engineHash !== null ? gm.engineHash : defaultEngineHash,
       expectedFontProfileHash: gm.fontProfileHash !== undefined && gm.fontProfileHash !== null ? gm.fontProfileHash : defaultFontProfileHash,
       allowDuplicateTemplateKeys,
+      allowDuplicateTemplateIds,
     });
     for (const e of single.errors) {
       errors.push({

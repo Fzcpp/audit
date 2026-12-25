@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -41,18 +42,12 @@ test('run-own-kernel-check CLI writes only to --out (never reports/) and stdout'
   const reportsTarget = path.resolve(new URL('../../reports/mountir/should-not-write.json', import.meta.url).pathname.replace(/^\/([A-Za-z]:)/, '$1'));
   await assert.rejects(() => main(['--out', reportsTarget]), /refusing --out inside committed reports/);
 
-  // Writes to a temp directory outside repo
+  // Writes to a temp directory outside repo. Run the CLI as a subprocess so its
+  // stdout is captured in isolation: monkey-patching process.stdout.write here also
+  // captures the test runner's own diagnostic frames when a parallel test completes.
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'm78-own-kernel-cli-'));
-  let captured = '';
-  const origWrite = process.stdout.write.bind(process.stdout);
-  process.stdout.write = (chunk) => { captured += String(chunk); return true; };
-  let code;
-  try {
-    code = await main(['--out', tmpDir, '--synthetic', '--seed', '99']);
-  } finally {
-    process.stdout.write = origWrite;
-  }
-  assert.equal(code, 0);
+  const cliPath = path.resolve(new URL('../../tools/mountir/run-own-kernel-check.mjs', import.meta.url).pathname.replace(/^\/([A-Za-z]:)/, '$1'));
+  const captured = execFileSync(process.execPath, [cliPath, '--out', tmpDir, '--synthetic', '--seed', '99'], { encoding: 'utf8' });
   const parsedStdout = JSON.parse(captured);
   assert.equal(parsedStdout.pass, true);
   assert.equal(parsedStdout.random100StepSequence.seed, 99);

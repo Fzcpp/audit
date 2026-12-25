@@ -14,10 +14,13 @@ import {
 } from '../../src/ir/container.mjs';
 import {
   EXPECTED_SCHEMA_HASH,
+  SEC_DRAW_PLAN,
   SEC_NODES,
+  SEC_SLOT_META_EXT,
   SEC_SLOTS,
   SEC_STRINGS,
   SEC_TEMPLATES,
+  SEC_TEMPLATE_EXT,
 } from '../../src/ir-loader/format.mjs';
 import { openTemplateDescriptors } from '../../src/ir-loader/load-template.mjs';
 import { compileAir1Package } from '../../tools/compiler/compile-templates.mjs';
@@ -570,4 +573,301 @@ test('M27 buildTemplatePackage non-synthetic packages pass with 0 errors and no 
   assert.equal(res.ok, true, JSON.stringify(res.errors));
   assert.equal(res.errors.length, 0);
   assert.equal(res.warnings.length, 0, `non-synthetic packages must not emit synthetic warnings: ${JSON.stringify(res.warnings)}`);
+});
+
+function makeAdvFixture() {
+  return new Uint8Array(compileAir1Package({
+    schemaHash: EXPECTED_SCHEMA_HASH,
+    templates: [{
+      templateSourceId: 'adv/f.ts:1:1',
+      templateKeyU32: 0x0badf00d,
+      nodes: [
+        { parentLocalIndex: null, tag: 'div', staticClasses: 'a', childStartIndex: 1, childCount: 1 },
+        { parentLocalIndex: 0, tag: 'span', staticClasses: '', childStartIndex: 1, childCount: 0 },
+      ],
+      slots: [{ name: 'title', kind: 'text', targetType: 'u32', byteOffset: 0, ownerNodeLocalIndex: 1 }],
+      defaultU32: [0, 0],
+      statePatches: [{ stateId: 1, entries: [[0, 'u32', 42]], dirtyClassMask: 4 }],
+    }],
+  })).slice();
+}
+
+function withDrawPlanRecord(owner, base) {
+  const container = openContainer(base);
+  const sections = container.sections.map((sec) => ({
+    sectionType: sec.sectionType,
+    flags: sec.flags,
+    elementStride: sec.elementStride,
+    elementCount: sec.elementCount,
+    bytes: new Uint8Array(container.buffer, container.byteOffset + sec.byteOffset, sec.byteLength).slice(),
+  }));
+  const rec = new Uint8Array(16);
+  new DataView(rec.buffer).setUint32(0, owner, true);
+  sections.push({ sectionType: SEC_DRAW_PLAN, flags: 0, elementStride: 16, elementCount: 1, bytes: rec });
+  return new Uint8Array(buildContainer({ sections, schemaHash: container.schemaHash }));
+}
+
+test('adversarial: multi-node variant cycle is rejected (self-reference fast path is not the whole chain check)', () => {
+  const cyc2 = new Uint8Array(compileAir1Package({
+    schemaHash: EXPECTED_SCHEMA_HASH,
+    templates: [
+      { templateSourceId: 'v/a.ts:1:1', templateKeyU32: 0xaaaa0001, variantOfTemplateId: 1, slots: [] },
+      { templateSourceId: 'v/b.ts:1:1', templateKeyU32: 0xaaaa0002, variantOfTemplateId: 0, slots: [] },
+    ],
+  })).slice();
+  const res2 = validateAir1Bytes(cyc2);
+  assert.equal(res2.ok, false, `2-node variant cycle must be rejected, got errors=${JSON.stringify(res2.errors)}`);
+  assert.ok(hasErrorCode(res2, 'VARIANT_CYCLE'));
+
+  const chainIntoCycle = new Uint8Array(compileAir1Package({
+    schemaHash: EXPECTED_SCHEMA_HASH,
+    templates: [
+      { templateSourceId: 'v/a.ts:1:1', templateKeyU32: 0xaaaa0001, variantOfTemplateId: 1, slots: [] },
+      { templateSourceId: 'v/b.ts:1:1', templateKeyU32: 0xaaaa0002, variantOfTemplateId: 0, slots: [] },
+      { templateSourceId: 'v/c.ts:1:1', templateKeyU32: 0xaaaa0003, variantOfTemplateId: 1, slots: [] },
+    ],
+  })).slice();
+  const res3 = validateAir1Bytes(chainIntoCycle);
+  assert.equal(res3.ok, false, `chain feeding a variant cycle must be rejected, got errors=${JSON.stringify(res3.errors)}`);
+  assert.ok(hasErrorCode(res3, 'VARIANT_CYCLE'));
+
+  // Forward edge alone is legal (real packages use it: boxhead 19->20).
+  const forward = new Uint8Array(compileAir1Package({
+    schemaHash: EXPECTED_SCHEMA_HASH,
+    templates: [
+      { templateSourceId: 'v/a.ts:1:1', templateKeyU32: 0xaaaa0011, variantOfTemplateId: 1, slots: [] },
+      { templateSourceId: 'v/b.ts:1:1', templateKeyU32: 0xaaaa0012, slots: [] },
+    ],
+  })).slice();
+  assert.equal(validateAir1Bytes(forward).ok, true, JSON.stringify(validateAir1Bytes(forward).errors));
+});
+
+test('adversarial: duplicate templateId in SEC_TEMPLATE_EXT is rejected', () => {
+  const pkg = new Uint8Array(compileAir1Package({
+    schemaHash: EXPECTED_SCHEMA_HASH,
+    templates: [
+      { templateSourceId: 't/a.ts:1:1', templateKeyU32: 0xbbbb0001, templateId: 7, slots: [] },
+      { templateSourceId: 't/b.ts:1:1', templateKeyU32: 0xbbbb0002, templateId: 7, slots: [] },
+    ],
+  })).slice();
+  const res = validateAir1Bytes(pkg);
+  assert.equal(res.ok, false, `duplicate templateId must be rejected, got errors=${JSON.stringify(res.errors)}`);
+  assert.ok(hasErrorCode(res, 'TEMPLATE_ID_DUPLICATE'));
+
+  // Symmetric opt-out with allowDuplicateTemplateKeys (R1 P2-2): the compiler
+  // defaults templateId to templateSourceStrIdx, so two templates compiled
+  // from the same source string legitimately share an id.
+  assert.equal(validateAir1Bytes(pkg, { allowDuplicateTemplateIds: true }).ok, true,
+    JSON.stringify(validateAir1Bytes(pkg, { allowDuplicateTemplateIds: true }).errors));
+});
+
+test('adversarial: overlapping template node/slot/statePatch ranges are rejected', () => {
+  const nodePkg = new Uint8Array(compileAir1Package({
+    schemaHash: EXPECTED_SCHEMA_HASH,
+    templates: [
+      { templateSourceId: 'o/a.ts:1:1', templateKeyU32: 0x11110001, nodes: [{ parentLocalIndex: null, tag: 'div' }], slots: [] },
+      { templateSourceId: 'o/b.ts:1:1', templateKeyU32: 0x11110002, nodes: [{ parentLocalIndex: null, tag: 'span' }], slots: [] },
+    ],
+  })).slice();
+  assert.equal(validateAir1Bytes(nodePkg).ok, true, JSON.stringify(validateAir1Bytes(nodePkg).errors));
+  const tplEntry = findSectionEntry(nodePkg, SEC_TEMPLATES);
+  new DataView(nodePkg.buffer).setUint32(tplEntry.byteOffset + 32 + 16, 0, true); // template1 firstNodeIndex 1 -> 0
+  const nodeRes = validateAir1Bytes(nodePkg);
+  assert.equal(nodeRes.ok, false, `overlapping node ranges must be rejected, got errors=${JSON.stringify(nodeRes.errors)}`);
+  assert.ok(hasErrorCode(nodeRes, 'TEMPLATE_RANGE_OVERLAP'));
+
+  const patchPkg = new Uint8Array(compileAir1Package({
+    schemaHash: EXPECTED_SCHEMA_HASH,
+    templates: [
+      { templateSourceId: 'r/a.ts:1:1', templateKeyU32: 0x44440001, slots: [], defaultU32: [0], statePatches: [{ stateId: 1, entries: [[0, 'u32', 1]], dirtyClassMask: 4 }] },
+      { templateSourceId: 'r/b.ts:1:1', templateKeyU32: 0x44440002, slots: [], defaultU32: [0], statePatches: [{ stateId: 2, entries: [[0, 'u32', 2]], dirtyClassMask: 4 }] },
+    ],
+  })).slice();
+  assert.equal(validateAir1Bytes(patchPkg).ok, true, JSON.stringify(validateAir1Bytes(patchPkg).errors));
+  const extEntry = findSectionEntry(patchPkg, SEC_TEMPLATE_EXT);
+  new DataView(patchPkg.buffer).setUint32(extEntry.byteOffset + 48 + 8, 0, true); // template1 statePatchStart 1 -> 0
+  const patchRes = validateAir1Bytes(patchPkg);
+  assert.equal(patchRes.ok, false, `overlapping statePatch ranges must be rejected, got errors=${JSON.stringify(patchRes.errors)}`);
+  assert.ok(hasErrorCode(patchRes, 'TEMPLATE_RANGE_OVERLAP'));
+});
+
+test('adversarial: trailing unclaimed bytes beyond the last section are rejected; declared zero padding stays legal', () => {
+  const fix = makeAdvFixture();
+  assert.equal(validateAir1Bytes(fix).ok, true, JSON.stringify(validateAir1Bytes(fix).errors));
+
+  const zeroTail = new Uint8Array(fix.byteLength + 1024);
+  zeroTail.set(fix);
+  const zeroRes = validateAir1Bytes(zeroTail);
+  assert.equal(zeroRes.ok, false, `1024 trailing zero bytes must be rejected, got errors=${JSON.stringify(zeroRes.errors)}`);
+  assert.ok(hasErrorCode(zeroRes, 'TRAILING_UNCLAIMED_BYTES'));
+
+  const dirtyTail = new Uint8Array(fix.byteLength + 1024);
+  dirtyTail.set(fix);
+  dirtyTail.fill(0xee, fix.byteLength);
+  const dirtyRes = validateAir1Bytes(dirtyTail);
+  assert.equal(dirtyRes.ok, false);
+  assert.ok(hasErrorCode(dirtyRes, 'TRAILING_UNCLAIMED_BYTES'));
+});
+
+test('adversarial: duplicate slot name and overlapping slot target cells within one template are rejected', () => {
+  const pkg = new Uint8Array(compileAir1Package({
+    schemaHash: EXPECTED_SCHEMA_HASH,
+    templates: [{
+      templateSourceId: 'dn/a.ts:1:1',
+      templateKeyU32: 0x55550001,
+      nodes: [{ parentLocalIndex: null, tag: 'div' }],
+      slots: [
+        { name: 'alpha', kind: 'text', targetType: 'u32', byteOffset: 0, ownerNodeLocalIndex: 0 },
+        { name: 'beta', kind: 'image', targetType: 'u32', byteOffset: 4, ownerNodeLocalIndex: 0 },
+      ],
+      defaultU32: [0, 0],
+    }],
+  })).slice();
+  assert.equal(validateAir1Bytes(pkg).ok, true, JSON.stringify(validateAir1Bytes(pkg).errors));
+
+  const dupName = pkg.slice();
+  const extEntry = findSectionEntry(dupName, SEC_SLOT_META_EXT);
+  const name0 = new DataView(dupName.buffer).getUint32(extEntry.byteOffset, true);
+  new DataView(dupName.buffer).setUint32(extEntry.byteOffset + 20, name0, true); // slot1 name := slot0 name
+  const dupRes = validateAir1Bytes(dupName);
+  assert.equal(dupRes.ok, false, `duplicate slot name in one template must be rejected, got errors=${JSON.stringify(dupRes.errors)}`);
+  assert.ok(hasErrorCode(dupRes, 'SLOT_NAME_DUPLICATE'));
+
+  const aliasCell = pkg.slice();
+  const slotsEntry = findSectionEntry(aliasCell, SEC_SLOTS);
+  new DataView(aliasCell.buffer).setUint32(slotsEntry.byteOffset + 32 + 8, 0, true); // slot1 offset 4 -> 0 (same u32 cell)
+  const aliasRes = validateAir1Bytes(aliasCell);
+  assert.equal(aliasRes.ok, false, `overlapping slot target cells in one template must be rejected, got errors=${JSON.stringify(aliasRes.errors)}`);
+  assert.ok(hasErrorCode(aliasRes, 'SLOT_TARGET_OVERLAP'));
+});
+
+test('adversarial R1: two slots naming equal text via different string-pool indices are rejected', () => {
+  const pkg = new Uint8Array(compileAir1Package({
+    schemaHash: EXPECTED_SCHEMA_HASH,
+    templates: [{
+      templateSourceId: 'dn2/a.ts:1:1',
+      templateKeyU32: 0x55550002,
+      nodes: [{ parentLocalIndex: null, tag: 'div' }],
+      slots: [
+        { name: 'aaaaa', kind: 'text', targetType: 'u32', byteOffset: 0, ownerNodeLocalIndex: 0 },
+        { name: 'bbbbb', kind: 'image', targetType: 'u32', byteOffset: 4, ownerNodeLocalIndex: 0 },
+      ],
+      defaultU32: [0, 0],
+    }],
+  })).slice();
+  assert.equal(validateAir1Bytes(pkg).ok, true, JSON.stringify(validateAir1Bytes(pkg).errors));
+
+  // Hand-craft a pool alias: rewrite slot1's string units in place so its
+  // decoded text equals slot0's, while nameStrIdx values stay distinct.
+  const aliasName = pkg.slice();
+  const dv = new DataView(aliasName.buffer, aliasName.byteOffset, aliasName.byteLength);
+  const stringsEntry = findSectionEntry(aliasName, SEC_STRINGS);
+  const stringCount = dv.getUint32(stringsEntry.byteOffset, true);
+  const offsetsBase = stringsEntry.byteOffset + 12;
+  const unitsBase = offsetsBase + (stringCount + 1) * 4;
+  const readUnits = (idx) => {
+    const start = dv.getUint32(offsetsBase + idx * 4, true);
+    const end = dv.getUint32(offsetsBase + (idx + 1) * 4, true);
+    const out = [];
+    for (let u = start; u < end; u += 1) out.push(dv.getUint16(unitsBase + u * 2, true));
+    return out;
+  };
+  const extEntry = findSectionEntry(aliasName, SEC_SLOT_META_EXT);
+  const name0 = dv.getUint32(extEntry.byteOffset, true);
+  const name1 = dv.getUint32(extEntry.byteOffset + 20, true);
+  assert.notEqual(name0, name1, 'fixture must start with distinct name indices');
+  const name0Units = readUnits(name0);
+  const start1 = dv.getUint32(offsetsBase + name1 * 4, true);
+  const len1 = dv.getUint32(offsetsBase + (name1 + 1) * 4, true) - start1;
+  assert.equal(len1, name0Units.length, 'fixture slot names must have equal unit length');
+  for (let u = 0; u < name0Units.length; u += 1) {
+    dv.setUint16(unitsBase + (start1 + u) * 2, name0Units[u], true);
+  }
+  assert.deepEqual(readUnits(name1), name0Units, 'fixture must decode to identical text at both indices');
+
+  const res = validateAir1Bytes(aliasName);
+  assert.equal(res.ok, false, `equal slot name text via different pool indices must be rejected, got errors=${JSON.stringify(res.errors)}`);
+  assert.ok(hasErrorCode(res, 'SLOT_NAME_DUPLICATE'));
+});
+
+test('adversarial: drawPlan owner is checked even when slotCount=0', () => {
+  const fix = makeAdvFixture();
+
+  const zeroSlotPkg = new Uint8Array(compileAir1Package({
+    schemaHash: EXPECTED_SCHEMA_HASH,
+    templates: [{ templateSourceId: 'z/a.ts:1:1', templateKeyU32: 0xcccc0002, slots: [] }],
+  })).slice();
+  assert.equal(validateAir1Bytes(zeroSlotPkg).ok, true, JSON.stringify(validateAir1Bytes(zeroSlotPkg).errors));
+  const drawRes = validateAir1Bytes(withDrawPlanRecord(0, zeroSlotPkg));
+  assert.equal(drawRes.ok, false, `drawPlan owner 0 with slotCount=0 must be rejected, got errors=${JSON.stringify(drawRes.errors)}`);
+  assert.ok(hasErrorCode(drawRes, 'DRAW_PLAN_OWNER_SLOT_OUT_OF_BOUNDS'));
+
+  // Positive control: owner 0 with one slot stays legal.
+  assert.equal(validateAir1Bytes(withDrawPlanRecord(0, fix)).ok, true, JSON.stringify(validateAir1Bytes(withDrawPlanRecord(0, fix)).errors));
+});
+
+test('adversarial: non-integer expected byteLength is rejected instead of silently skipped (single + bundle paths)', () => {
+  const { manifest, map } = loadAllCompiled();
+  const clashFile = manifest.games[0].file;
+  const clashBytes = map.get(clashFile);
+
+  for (const bad of ['999999', clashBytes.byteLength + 0.5, -4]) {
+    const single = validateAir1Bytes(clashBytes, { byteLength: bad });
+    assert.equal(single.ok, false, `single byteLength=${String(bad)} must be rejected, got errors=${JSON.stringify(single.errors)}`);
+    assert.ok(hasErrorCode(single, 'BYTE_LENGTH_MISMATCH'));
+  }
+
+  const oneGame = JSON.parse(JSON.stringify(manifest));
+  oneGame.games = oneGame.games.slice(0, 1);
+  const files = new Map([[clashFile, clashBytes]]);
+  for (const bad of [String(clashBytes.byteLength), clashBytes.byteLength + 0.5, NaN]) {
+    const m = JSON.parse(JSON.stringify(oneGame));
+    m.games[0].byteLength = bad;
+    const res = validatePackageBundle(files, m);
+    assert.equal(res.ok, false, `bundle byteLength=${String(bad)} must be rejected, got errors=${JSON.stringify(res.errors)}`);
+    assert.ok(hasErrorCode(res, 'BYTE_LENGTH_MISMATCH'), `expected BYTE_LENGTH_MISMATCH for ${String(bad)}, got ${JSON.stringify(res.errors.map((e) => e.code))}`);
+  }
+
+  // Matching integer byteLength stays legal on both paths.
+  assert.equal(validateAir1Bytes(clashBytes, { byteLength: clashBytes.byteLength }).ok, true);
+  const okManifest = JSON.parse(JSON.stringify(oneGame));
+  okManifest.games[0].byteLength = clashBytes.byteLength;
+  assert.equal(validatePackageBundle(files, okManifest).ok, true, JSON.stringify(validatePackageBundle(files, okManifest).errors));
+});
+
+test('adversarial: detached ArrayBuffer / detached view inputs return structured INVALID_INPUT instead of throwing', () => {
+  const fix = makeAdvFixture();
+  assert.equal(validateAir1Bytes(fix).ok, true);
+
+  const ab = fix.buffer.slice(0);
+  const view = new Uint8Array(ab);
+  ab.transfer();
+  let res;
+  assert.doesNotThrow(() => { res = validateAir1Bytes(ab); });
+  assert.equal(res.ok, false);
+  assert.ok(hasErrorCode(res, 'INVALID_INPUT'));
+  assert.doesNotThrow(() => { res = validateAir1Bytes(view); });
+  assert.equal(res.ok, false);
+  assert.ok(hasErrorCode(res, 'INVALID_INPUT'));
+
+  // Resizable buffer with exact length stays a legal input.
+  const rab = new ArrayBuffer(fix.byteLength, { maxByteLength: fix.byteLength * 2 });
+  new Uint8Array(rab).set(fix);
+  assert.equal(validateAir1Bytes(rab).ok, true, JSON.stringify(validateAir1Bytes(rab).errors));
+});
+
+test('adversarial: strictManifestVersion rejects missing schemaVersion; non-strict missing schemaVersion warns', () => {
+  const { manifest, map } = loadAllCompiled();
+  const oneGame = JSON.parse(JSON.stringify(manifest));
+  oneGame.games = oneGame.games.slice(0, 1);
+  delete oneGame.schemaVersion;
+  const files = new Map(oneGame.games.map((g) => [g.file, map.get(g.file)]));
+
+  const strict = validatePackageBundle(files, oneGame, { strictManifestVersion: true });
+  assert.equal(strict.ok, false, `missing schemaVersion under strictManifestVersion must be rejected, got errors=${JSON.stringify(strict.errors)}`);
+  assert.ok(hasErrorCode(strict, 'MANIFEST_SCHEMA_VERSION_UNSUPPORTED'));
+
+  const lax = validatePackageBundle(files, oneGame);
+  assert.equal(lax.ok, true, `missing schemaVersion without strict flag must warn, got errors=${JSON.stringify(lax.errors)}`);
+  assert.ok(lax.warnings.some((w) => w.includes('schemaVersion')));
 });

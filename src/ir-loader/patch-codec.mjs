@@ -302,7 +302,7 @@ export function decodeAndValidatePatchEntries(opBytes, startByteOffset, entryCou
     out[i] = Object.freeze([slotByteOffsetInPool, valueTypeCode, spec.isFloat ? Math.fround(value) : value]);
   }
   if (pos !== end) throw new Error(`${label}: internal decode cursor mismatch`);
-  return out;
+  return Object.freeze(out);
 }
 
 export function buildSlotMinMaxBits(min, max, label = 'slot') {

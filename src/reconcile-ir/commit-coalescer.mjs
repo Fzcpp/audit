@@ -18,11 +18,20 @@ function slotKeyOf(update, index) {
 function mergeSlotUpdates(prevUpdates, nextUpdates) {
   const merged = [];
   const indexByKey = new Map();
+  const mapKeyOf = (key, entry) => {
+    // Numeric slot indexes arrive as both numbers (slotIndex) and strings (slotName); canonicalize
+    // plain integer strings onto their numeric key so the two spellings alias to one slot.
+    if (typeof key === 'string' && /^-?\d+$/.test(key)) {
+      const n = Number(key);
+      if (Number.isSafeInteger(n) && String(n) === key) return n;
+    }
+    return typeof key === 'object' && key !== null ? entry : key;
+  };
   const pushAll = (list) => {
     if (!Array.isArray(list)) return;
     list.forEach((entry, index) => {
       const key = slotKeyOf(entry, index);
-      const mapKey = typeof key === 'object' && key !== null ? entry : key;
+      const mapKey = mapKeyOf(key, entry);
       if (indexByKey.has(mapKey)) {
         merged[indexByKey.get(mapKey)] = entry;
       } else {
@@ -189,16 +198,15 @@ export function createCommitQueue(options = {}) {
   }
 
   const pending = new Map();
-  const flushCountByHost = {};
+  const flushCountByHost = Object.create(null);
   const lastCommittedHtmlByHost = new Map();
-  if (isPlainObject(options.initialHtmlByHost)) {
-    for (const key of Object.keys(options.initialHtmlByHost)) {
-      const hostId = /^\d+$/.test(key) ? Number(key) : key;
-      if (typeof options.initialHtmlByHost[key] === 'string') lastCommittedHtmlByHost.set(hostId, options.initialHtmlByHost[key]);
-    }
-  } else if (options.initialHtmlByHost instanceof Map) {
+  if (options.initialHtmlByHost instanceof Map) {
     for (const [key, value] of options.initialHtmlByHost.entries()) {
       if (typeof value === 'string') lastCommittedHtmlByHost.set(key, value);
+    }
+  } else if (isPlainObject(options.initialHtmlByHost)) {
+    for (const key of Object.keys(options.initialHtmlByHost)) {
+      if (typeof options.initialHtmlByHost[key] === 'string') lastCommittedHtmlByHost.set(key, options.initialHtmlByHost[key]);
     }
   }
 
@@ -211,13 +219,21 @@ export function createCommitQueue(options = {}) {
   const bumpFlushCount = (hostId) => {
     if (typeof hostId === 'string' || typeof hostId === 'number') {
       const key = String(hostId);
-      flushCountByHost[key] = (Object.prototype.hasOwnProperty.call(flushCountByHost, key)
-        ? flushCountByHost[key]
-        : 0) + 1;
+      flushCountByHost[key] = (flushCountByHost[key] || 0) + 1;
     }
   };
 
+  let flushing = false;
+  const deferredResult = () => ({
+    flushedCount: 0,
+    coalescedCount: 0,
+    descriptors: [],
+    flushCountByHost: { ...flushCountByHost },
+    deferred: true,
+  });
+
   const flushHosts = (hostIds) => {
+    if (flushing) return deferredResult();
     const targets = [];
     for (const key of hostIds) {
       if (pending.has(key)) targets.push(key);
@@ -227,41 +243,65 @@ export function createCommitQueue(options = {}) {
     let coalescedCount = 0;
     const descriptors = [];
 
-    for (const key of targets) {
-      const entry = pending.get(key);
-      pending.delete(key);
-      coalescedCount += Math.max(0, entry.count - 1);
-      totalCoalesced += Math.max(0, entry.count - 1);
-      totalFlushed += 1;
-      flushedCount += 1;
-      bumpFlushCount(entry.hostId);
-      const committedTarget = entry.descriptor && typeof entry.descriptor === 'object'
-        ? (typeof entry.descriptor.finalHtml === 'string' ? entry.descriptor.finalHtml : targetHtmlOf(entry.descriptor))
-        : undefined;
-      if (committedTarget !== undefined) {
-        lastCommittedHtmlByHost.set(entry.hostId, committedTarget);
+    flushing = true;
+    try {
+      for (const key of targets) {
+        const entry = pending.get(key);
+        if (!entry) continue;
+        pending.delete(key);
+        let committedTarget;
+        try {
+          committedTarget = entry.descriptor && typeof entry.descriptor === 'object'
+            ? (typeof entry.descriptor.finalHtml === 'string' ? entry.descriptor.finalHtml : targetHtmlOf(entry.descriptor))
+            : undefined;
+          flushFn(entry.hostId, entry.descriptor);
+        } catch (err) {
+          pending.set(key, entry);
+          throw err;
+        }
+        coalescedCount += Math.max(0, entry.count - 1);
+        totalCoalesced += Math.max(0, entry.count - 1);
+        totalFlushed += 1;
+        flushedCount += 1;
+        bumpFlushCount(entry.hostId);
+        if (committedTarget !== undefined) {
+          lastCommittedHtmlByHost.set(entry.hostId, committedTarget);
+        }
+        descriptors.push(entry.descriptor);
       }
-      descriptors.push(entry.descriptor);
-      flushFn(entry.hostId, entry.descriptor);
+    } finally {
+      flushing = false;
     }
 
-    return { flushedCount, coalescedCount, descriptors, flushCountByHost };
+    return { flushedCount, coalescedCount, descriptors, flushCountByHost: { ...flushCountByHost } };
   };
 
   const api = {
     enqueue(hostId, descriptor) {
       assertHostId(hostId);
       const t = now();
-      totalEnqueued += 1;
-      if (!lastCommittedHtmlByHost.has(hostId)) {
+      const hadCommitted = lastCommittedHtmlByHost.has(hostId);
+      const priorCommitted = hadCommitted ? lastCommittedHtmlByHost.get(hostId) : undefined;
+      if (!hadCommitted) {
         const base = baseHtmlOf(descriptor);
         if (base !== undefined) lastCommittedHtmlByHost.set(hostId, base);
       }
       const existing = pending.get(hostId);
+      let merged;
       if (existing) {
-        existing.descriptor = mergeCommitDescriptors(existing.descriptor, descriptor, {
-          lastCommittedHtml: lastCommittedHtmlByHost.get(hostId),
-        });
+        try {
+          merged = mergeCommitDescriptors(existing.descriptor, descriptor, {
+            lastCommittedHtml: lastCommittedHtmlByHost.get(hostId),
+          });
+        } catch (err) {
+          if (hadCommitted) lastCommittedHtmlByHost.set(hostId, priorCommitted);
+          else lastCommittedHtmlByHost.delete(hostId);
+          throw err;
+        }
+      }
+      totalEnqueued += 1;
+      if (existing) {
+        existing.descriptor = merged;
         existing.count += 1;
         existing.lastAt = t;
       } else {
@@ -323,7 +363,8 @@ export function createCommitQueue(options = {}) {
 
     getFlushCount(hostId) {
       if (typeof hostId !== 'string' && typeof hostId !== 'number') return 0;
-      return flushCountByHost[String(hostId)] || 0;
+      const count = flushCountByHost[String(hostId)];
+      return typeof count === 'number' ? count : 0;
     },
 
     clear(hostId) {
@@ -349,7 +390,7 @@ export function createCommitQueue(options = {}) {
   Object.defineProperty(api, 'flushCountByHost', {
     enumerable: true,
     get() {
-      return flushCountByHost;
+      return { ...flushCountByHost };
     },
   });
 

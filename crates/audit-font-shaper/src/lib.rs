@@ -12,12 +12,24 @@
 //! 2. Legacy `kern` table horizontal, non-variable, non-cross-stream subtables (OpenType/Apple
 //!    formats 0, 2, 3 via `face.tables().kern`); state-machine subtables are skipped.
 //! 3. `0.0` when neither source has a matching rule.
+//!
+//! Combining marks and variation selectors are zero-width by definition: their advance is
+//! always `0.0` and kerning pairs involving them are `0.0`.
+//!
+//! Complex shaping honesty: this crate implements advance + direct pair kerning only, with no
+//! GSUB substitution. `fs_check_shaping` (same code-point input buffer as `fs_fill_advances`)
+//! reports `41` when a GSUB `liga`/`clig` ligature rule matches a subsequence and `42` when a
+//! GSUB contextual / chained contextual / reverse-chaining rule matches; callers must treat
+//! such sequences as unsupported instead of presenting summed plain advances as shaped width.
+//! Fonts whose Unicode cmap offers no format 4 / 12 subtable are rejected at parse time (9).
 
 mod shaper;
 
 pub mod fixture;
 
-pub use shaper::{fnv1a_32, kern_table_kern_units, ShaperError};
+pub use shaper::{
+    fnv1a_32, is_combining_mark_or_variation_selector, kern_table_kern_units, ShaperError, ShapingCode,
+};
 
 use shaper::FaceMetrics;
 use std::cell::RefCell;
@@ -63,17 +75,12 @@ impl Engine {
         }
     }
 
-    pub fn fill_advances(&mut self, code_point_count: u32) -> u32 {
+    pub fn read_code_points(&self, code_point_count: u32) -> Option<Vec<u32>> {
         let count = code_point_count as usize;
-        let Some(byte_len) = count.checked_mul(4) else {
-            return 0;
-        };
+        let byte_len = count.checked_mul(4)?;
         if byte_len > self.input.len() {
-            return 0;
+            return None;
         }
-        let Some(metrics) = self.metrics.as_ref() else {
-            return 0;
-        };
         let mut cps = Vec::with_capacity(count);
         for i in 0..count {
             let off = i * 4;
@@ -85,7 +92,27 @@ impl Engine {
             ]);
             cps.push(cp);
         }
+        Some(cps)
+    }
+
+    pub fn fill_advances(&mut self, code_point_count: u32) -> u32 {
+        let Some(cps) = self.read_code_points(code_point_count) else {
+            return 0;
+        };
+        let Some(metrics) = self.metrics.as_ref() else {
+            return 0;
+        };
         metrics.fill_advances(&cps, &mut self.advance_output)
+    }
+
+    pub fn check_shaping(&self, code_point_count: u32) -> i32 {
+        let Some(metrics) = self.metrics.as_ref() else {
+            return ShapingCode::Ok.code();
+        };
+        let Some(cps) = self.read_code_points(code_point_count) else {
+            return ShapingCode::Ok.code();
+        };
+        metrics.check_supported_shaping(&cps).code()
     }
 
     pub fn metrics(&self) -> Option<&FaceMetrics> {
@@ -180,6 +207,11 @@ pub extern "C" fn fs_output_ptr() -> *mut f32 {
 #[no_mangle]
 pub extern "C" fn fs_fill_advances(code_point_count: u32) -> u32 {
     ENGINE.with(|e| e.borrow_mut().fill_advances(code_point_count))
+}
+
+#[no_mangle]
+pub extern "C" fn fs_check_shaping(code_point_count: u32) -> i32 {
+    ENGINE.with(|e| e.borrow().check_shaping(code_point_count))
 }
 
 #[cfg(test)]
@@ -328,6 +360,70 @@ mod tests {
             kern_table_kern_units(&face, ttf_parser::GlyphId(1), ttf_parser::GlyphId(2)),
             -50
         );
+    }
+
+    #[test]
+    fn combining_marks_have_zero_advance_and_no_kerning() {
+        let ttf = fixture::build_minimal_ttf();
+        let m = FaceMetrics::parse(&ttf, 0, 16.0).unwrap();
+        assert_eq!(m.advance_of(0x0301), 0.0);
+        assert_eq!(m.advance_of(0xFE0F), 0.0);
+        assert_eq!(m.advance_of(0xE0100), 0.0);
+        assert_eq!(m.kern_of(65, 0x0301), 0.0);
+        assert_eq!(m.kern_of(0x0301, 65), 0.0);
+        assert!(is_combining_mark_or_variation_selector(0x0301));
+        assert!(is_combining_mark_or_variation_selector(0xFE00));
+        assert!(!is_combining_mark_or_variation_selector(65));
+        assert!(!is_combining_mark_or_variation_selector(0x4E00));
+    }
+
+    #[test]
+    fn gsub_ligature_and_contextual_sequences_are_reported_not_silently_summed() {
+        let ttf = fixture::build_minimal_ttf_with_gsub();
+        let m = FaceMetrics::parse(&ttf, 0, 16.0).unwrap();
+        // Ligature A+V is checked before the ccmp contextual rule at the same start.
+        assert_eq!(
+            m.check_supported_shaping(&[65, 86]),
+            ShapingCode::UnsupportedLigature
+        );
+        assert_eq!(m.check_supported_shaping(&[65, 86]).code(), 41);
+        // Non-matching sequences stay Ok (checked at every start position).
+        assert_eq!(m.check_supported_shaping(&[86, 65]), ShapingCode::Ok);
+        assert_eq!(m.check_supported_shaping(&[65]), ShapingCode::Ok);
+        assert_eq!(m.check_supported_shaping(&[]), ShapingCode::Ok);
+        assert_eq!(m.check_supported_shaping(&[0x4E00, 0x4E00]), ShapingCode::Ok);
+        // Plain advances still meter individually; the checker is what forbids summing them.
+        assert!((m.advance_of(65) - 9.6).abs() < 1e-4);
+        assert!((m.advance_of(86) - 9.92).abs() < 1e-4);
+    }
+
+    #[test]
+    fn unsupported_cmap_formats_are_rejected_at_parse() {
+        for format in [0u16, 6] {
+            let ttf = fixture::build_minimal_ttf_with_cmap_format(format);
+            let err = FaceMetrics::parse(&ttf, 0, 16.0).unwrap_err();
+            assert_eq!(err, ShaperError::UnsupportedCmapFormat, "format {format}");
+            assert_eq!(err.code(), 9);
+        }
+        // Format 4 remains accepted (existing fixture).
+        assert!(FaceMetrics::parse(&fixture::build_minimal_ttf(), 0, 16.0).is_ok());
+    }
+
+    #[test]
+    fn check_shaping_engine_buffer_path_matches_face_metrics() {
+        let ttf = fixture::build_minimal_ttf_with_gsub();
+        let mut engine = Engine::new();
+        let ptr = engine.ensure_input_capacity(ttf.len() as u32);
+        unsafe {
+            std::ptr::copy_nonoverlapping(ttf.as_ptr(), ptr, ttf.len());
+        }
+        assert_eq!(engine.parse_face(0, 16.0), 0);
+        let cps = [65u32, 86];
+        let ptr = engine.ensure_input_capacity(cps.len() as u32 * 4);
+        unsafe {
+            std::ptr::copy_nonoverlapping(cps.as_ptr() as *const u8, ptr, cps.len() * 4);
+        }
+        assert_eq!(engine.check_shaping(2), ShapingCode::UnsupportedLigature.code());
     }
 
     #[test]

@@ -20,7 +20,7 @@ const AUDIT_DIR = path.resolve(__dirname, '..', '..');
 const REMOTE_DIR = process.env.M47_REMOTE_DIR || '/home/ubuntu/audit-work/m47-pixel-gates';
 const SSH_TARGET = 'audit-tencent';
 
-function parseArgs(argv = process.argv.slice(2)) {
+export function parseArgs(argv = process.argv.slice(2)) {
   const out = {
     out: path.join(AUDIT_DIR, 'reports', 'pixel-gates'),
     typoraRoot: '',
@@ -29,16 +29,29 @@ function parseArgs(argv = process.argv.slice(2)) {
     keepRemote: false,
     skipCleanup: false,
   };
-  for (let i = 0; i < argv.length; i += 1) {
-    const t = argv[i];
-    if (t === '--out') out.out = path.resolve(argv[++i]);
-    else if (t === '--typora-root') out.typoraRoot = path.resolve(argv[++i]);
-    else if (t === '--samples') out.samples = Number.parseInt(argv[++i], 10);
-    else if (t === '--state') out.state = argv[++i];
+  let cursor = 0;
+  const takeValue = (flag) => {
+    const value = argv[cursor + 1];
+    if (value === undefined) throw new Error(`${flag} requires a value`);
+    cursor += 1;
+    return value;
+  };
+  const parseSamples = (raw) => {
+    if (!/^\d+$/.test(String(raw))) throw new Error('--samples must be a non-negative integer');
+    return Number.parseInt(raw, 10);
+  };
+  for (cursor = 0; cursor < argv.length; cursor += 1) {
+    const t = argv[cursor];
+    if (t === '--out') out.out = path.resolve(takeValue('--out'));
+    else if (t === '--typora-root') out.typoraRoot = path.resolve(takeValue('--typora-root'));
+    else if (t === '--samples') out.samples = parseSamples(takeValue('--samples'));
+    else if (t === '--state') out.state = takeValue('--state');
     else if (t === '--keep-remote') out.keepRemote = true;
     else if (t === '--help' || t === '-h') out.help = true;
     else throw new Error(`unknown argument: ${t}`);
   }
+  if (out.state !== 'base' && out.state !== 'updated') throw new Error('--state must be base|updated');
+  if (!Number.isInteger(out.samples) || out.samples < 0) throw new Error('--samples must be a non-negative integer');
   if (!out.typoraRoot) out.typoraRoot = resolveTyporaRoot();
   return out;
 }

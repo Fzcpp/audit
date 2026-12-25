@@ -97,7 +97,7 @@ test('real wasm: concurrent L2 tenants on pooled tree_keys with disjoint NodeId 
   assert.deepEqual(Array.from(session.soa.boxIds.slice(0, session.soa.boxCount)), [blockB.baseId], 'tenant B tree contains zero IDs from tenant A');
   assert.deepEqual(Array.from(session.soa.boxRect.slice(0, 4)), [0, 0, 240, 50], 'tenant B geometry not touched by tenant A frames');
 
-  treePool.pin(leaseA.slotIndex, leaseA.generation);
+  treePool.pin(leaseA.slotIndex, leaseA.generation, 'comp-A');
   const leaseC = treePool.acquire('comp-C');
   assert.equal(leaseC.treeKey, leaseB.treeKey, 'unpinned LRU tenant B slot evicted for C');
   assert.ok(leaseC.generation > leaseB.generation);

@@ -867,7 +867,9 @@ export function styleObjectFromDeclarations(declarations) {
     let name = String(decl.property).trim();
     if (!name) continue;
     if (!name.startsWith('--')) name = name.toLowerCase();
-    style[name] = decl.value;
+    Object.defineProperty(style, name, {
+      value: decl.value, enumerable: true, writable: true, configurable: true,
+    });
   }
   return style;
 }
@@ -1378,7 +1380,9 @@ export function renderStyle(parts, resolveValue) {
 export function renderAttrMap(planElement, resolveValue) {
   const attrs = {};
   for (const attr of planElement.attrs) {
-    attrs[attr.name] = renderPartsToString(attr.parts, resolveValue);
+    Object.defineProperty(attrs, attr.name, {
+      value: renderPartsToString(attr.parts, resolveValue), enumerable: true, writable: true, configurable: true,
+    });
   }
   return attrs;
 }
@@ -1487,7 +1491,8 @@ function normalizeFragmentSpecs(fragmentsInput) {
 // Shape keys never depend on comments.
 // Returned plan records expose shapeKey/componentShapeKey/tagShapeKey, slots, flags,
 // fastEligible/ineligibleReason and the parsed root plan (no DOM side effects).
-export function parseTemplate(input, options = {}) {
+export function parseTemplate(input, options) {
+  const opts = options && typeof options === 'object' ? options : {};
   if (input && input.isParsedTemplate === true) return input;
   let source;
   let explicitKey = null;
@@ -1509,11 +1514,11 @@ export function parseTemplate(input, options = {}) {
     throw new TypeError('parseTemplate: expected template string or object');
   }
 
-  const preserveComments = options.preserveComments !== undefined
-    ? options.preserveComments === true
+  const preserveComments = opts.preserveComments !== undefined
+    ? opts.preserveComments === true
     : inputPreserveComments === true;
-  const allowCommentFallbackPlan = options.allowCommentFallbackPlan !== undefined
-    ? options.allowCommentFallbackPlan === true
+  const allowCommentFallbackPlan = opts.allowCommentFallbackPlan !== undefined
+    ? opts.allowCommentFallbackPlan === true
     : inputAllowCommentPlan === true;
 
   const fragmentSpecs = normalizeFragmentSpecs(fragmentsInput);
@@ -1523,7 +1528,7 @@ export function parseTemplate(input, options = {}) {
     fragmentSpecs,
     state,
     preserveComments,
-    normalizeNewlines: options.normalizeNewlines,
+    normalizeNewlines: opts.normalizeNewlines,
   });
   const shape = shapeKeysOfPlan(built.root);
   let ineligibleReason = ineligibleReasonOfFlags(built.flags);
@@ -1619,16 +1624,17 @@ function materializePlanNode(planNode, idState) {
 // Default contract is element + text only (base compatibility: comments are skipped without
 // merging boundary text nodes or shifting node ids). Pass { preserveComments: true } to
 // materialize comment nodes ({ type: 'comment', nodeType: 8, tag: '#comment', text }).
-export function parseHtml(input, options = {}) {
+export function parseHtml(input, options) {
+  const opts = options && typeof options === 'object' ? options : {};
   const source = String(input == null ? '' : input);
-  const preserveComments = options.preserveComments === true;
+  const preserveComments = opts.preserveComments === true;
   const state = { slots: [], slotCounter: 0 };
   const built = buildPlanTree(source, {
     interpolate: false,
     fragmentSpecs: null,
     state,
     preserveComments,
-    normalizeNewlines: options.normalizeNewlines,
+    normalizeNewlines: opts.normalizeNewlines,
   });
   const shape = shapeKeysOfPlan(built.root);
   const idState = { next: 1 };

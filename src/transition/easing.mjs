@@ -79,9 +79,20 @@ export function cubicBezier(x1, y1, x2, y2) {
   const cx = 3 * p1x;
   const bx = 3 * (p2x - p1x) - cx;
   const ax = 1 - cx - bx;
+  // Extreme finite y (|y| near Number.MAX_VALUE) overflows 3*y to Infinity and
+  // poisons every interior evaluation with NaN. Evaluate the y polynomial in
+  // Bernstein form with the finite control values directly instead of the
+  // expanded coefficients; the x polynomial keeps the fast Horner form.
   const cy = 3 * p1y;
   const by = 3 * (p2y - p1y) - cy;
   const ay = 1 - cy - by;
+  const yFinite = Number.isFinite(cy) && Number.isFinite(by) && Number.isFinite(ay);
+  const sampleY = yFinite
+    ? (t) => ((ay * t + by) * t + cy) * t
+    : (t) => {
+      const omt = 1 - t;
+      return 3 * omt * omt * t * p1y + 3 * omt * t * t * p2y + t * t * t;
+    };
 
   // Endpoint tangent slopes for out-of-range input progress (CSS Easing 1 §2.2.1
   // rules 2 & 3; vertical tangent fallback to 0 slope matches WebKit UnitBezier.h
@@ -115,7 +126,7 @@ export function cubicBezier(x1, y1, x2, y2) {
     let high = 1;
     for (let i = 0; i < 8; i += 1) {
       const error = sampleCubic(ax, bx, cx, t) - progress;
-      if (Math.abs(error) < 1e-11) return sampleCubic(ay, by, cy, t);
+      if (Math.abs(error) < 1e-11) return sampleY(t);
       if (error > 0) high = t;
       else low = t;
       const slope = sampleSlope(ax, bx, cx, t);
@@ -129,16 +140,16 @@ export function cubicBezier(x1, y1, x2, y2) {
     // so |t - t_exact| < 1e-9 and y error is far below 1e-6.
     t = (low + high) * 0.5;
     for (let i = 0; i < 40; i += 1) {
-      if (high - low <= 1e-11) return sampleCubic(ay, by, cy, t);
+      if (high - low <= 1e-11) return sampleY(t);
       const x = sampleCubic(ax, bx, cx, t);
       if (Math.abs(x - progress) < 1e-11 && Math.abs(sampleSlope(ax, bx, cx, t)) > 1e-4) {
-        return sampleCubic(ay, by, cy, t);
+        return sampleY(t);
       }
       if (x < progress) low = t;
       else high = t;
       t = (low + high) * 0.5;
     }
-    return sampleCubic(ay, by, cy, t);
+    return sampleY(t);
   }
 
   return evaluate;

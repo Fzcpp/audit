@@ -689,6 +689,43 @@ export function summarizeSafetyResult(rawCapture) {
   };
 }
 
+const SUITE_COUNT_FIELDS = Object.freeze([
+  'pageErrors',
+  'crashes',
+  'windowErrorEvents',
+  'unhandledRejections',
+  'consoleErrors',
+  'faviconConsoleErrors',
+  'nonFaviconConsoleErrors',
+  'blankScreenEvents',
+  'expectedSteps',
+  'stepsCompleted',
+]);
+
+function readSuiteCount(item, field) {
+  const counts = item && typeof item === 'object' ? item.counts : null;
+  if (!counts || typeof counts !== 'object') return null;
+  const value = counts[field];
+  return Number.isFinite(value) ? value : null;
+}
+
+function isGenuinelyPassing(item) {
+  if (!item || typeof item !== 'object') return false;
+  if (item.pass !== true) return false;
+  if (item.trajectoryCompleted !== true) return false;
+  for (const field of SUITE_COUNT_FIELDS) {
+    if (readSuiteCount(item, field) === null) return false;
+  }
+  if (readSuiteCount(item, 'pageErrors') > 0) return false;
+  if (readSuiteCount(item, 'crashes') > 0) return false;
+  if (readSuiteCount(item, 'blankScreenEvents') > 0) return false;
+  const expectedSteps = readSuiteCount(item, 'expectedSteps');
+  const stepsCompleted = readSuiteCount(item, 'stepsCompleted');
+  if (!(expectedSteps > 0)) return false;
+  if (stepsCompleted < expectedSteps) return false;
+  return true;
+}
+
 export function summarizeSuiteResults(results, options = {}) {
   const list = Array.isArray(results) ? results : [];
   const expectedGameIds = Array.isArray(options.expectedGameIds) ? options.expectedGameIds : GAME_IDS_FOR_SUMMARY;
@@ -702,13 +739,21 @@ export function summarizeSuiteResults(results, options = {}) {
   }
   const missingIds = expectedGameIds.filter((id) => !seen.has(id));
   const unexpectedIds = list.map((item) => item && item.id).filter((id) => !expectedSet.has(id));
-  const passed = list.filter((item) => item && item.pass === true).length;
+  const passed = list.filter((item) => isGenuinelyPassing(item)).length;
   const failed = list.length - passed;
   const pass = list.length > 0
     && missingIds.length === 0
     && duplicateIds.length === 0
     && unexpectedIds.length === 0
     && failed === 0;
+
+  const totals = {};
+  for (const field of ['pageErrors', 'crashes', 'windowErrorEvents', 'unhandledRejections', 'consoleErrors', 'faviconConsoleErrors']) {
+    totals[field] = list.reduce((sum, item) => {
+      const value = readSuiteCount(item, field);
+      return sum + (Number.isFinite(value) ? value : 0);
+    }, 0);
+  }
 
   return {
     pass,
@@ -720,14 +765,7 @@ export function summarizeSuiteResults(results, options = {}) {
     missingIds,
     duplicateIds,
     unexpectedIds,
-    totals: {
-      pageErrors: list.reduce((sum, item) => sum + (item && item.counts ? item.counts.pageErrors : 0), 0),
-      crashes: list.reduce((sum, item) => sum + (item && item.counts ? item.counts.crashes : 0), 0),
-      windowErrorEvents: list.reduce((sum, item) => sum + (item && item.counts ? item.counts.windowErrorEvents : 0), 0),
-      unhandledRejections: list.reduce((sum, item) => sum + (item && item.counts ? item.counts.unhandledRejections : 0), 0),
-      consoleErrors: list.reduce((sum, item) => sum + (item && item.counts ? item.counts.consoleErrors : 0), 0),
-      faviconConsoleErrors: list.reduce((sum, item) => sum + (item && item.counts ? item.counts.faviconConsoleErrors : 0), 0),
-    },
+    totals,
   };
 }
 

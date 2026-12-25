@@ -27,17 +27,44 @@ import { PerformanceObserver } from 'node:perf_hooks';
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 export const AUDIT_ROOT = path.resolve(HERE, '..', '..');
 
-function parseArgs(argv) {
+function takeValue(argv, i, flag) {
+  const value = argv[i + 1];
+  if (value === undefined || value.startsWith('--')) {
+    throw new Error(`${flag} requires a value`);
+  }
+  return value;
+}
+
+function parsePositiveIntArg(raw, flag) {
+  if (!/^\d+$/.test(raw)) {
+    throw new Error(`${flag}: expected a positive integer, got ${raw}`);
+  }
+  const value = Number(raw);
+  if (!Number.isSafeInteger(value) || value < 1) {
+    throw new Error(`${flag}: expected a positive integer, got ${raw}`);
+  }
+  return value;
+}
+
+export function parseArgs(argv) {
   const opts = { baselineRef: null, out: null, batches: 30, batchFrames: 500 };
   for (let i = 0; i < argv.length; i += 1) {
     const a = argv[i];
-    if (a === '--baseline-ref') opts.baselineRef = argv[++i];
+    if (a === '--baseline-ref') { opts.baselineRef = takeValue(argv, i, a); i += 1; }
     else if (a.startsWith('--baseline-ref=')) opts.baselineRef = a.slice('--baseline-ref='.length);
-    else if (a === '--out') opts.out = argv[++i];
+    else if (a === '--out') { opts.out = takeValue(argv, i, a); i += 1; }
     else if (a.startsWith('--out=')) opts.out = a.slice('--out='.length);
-    else if (a === '--batches') opts.batches = Number(argv[++i]);
-    else if (a === '--batch-frames') opts.batchFrames = Number(argv[++i]);
+    else if (a === '--batches') { opts.batches = parsePositiveIntArg(takeValue(argv, i, a), a); i += 1; }
+    else if (a.startsWith('--batches=')) opts.batches = parsePositiveIntArg(a.slice('--batches='.length), '--batches');
+    else if (a === '--batch-frames') { opts.batchFrames = parsePositiveIntArg(takeValue(argv, i, a), a); i += 1; }
+    else if (a.startsWith('--batch-frames=')) opts.batchFrames = parsePositiveIntArg(a.slice('--batch-frames='.length), '--batch-frames');
     else throw new Error(`Unknown argument: ${a}`);
+  }
+  if (opts.out !== null && opts.out.trim() === '') {
+    throw new Error('--out requires a non-empty path');
+  }
+  if (opts.baselineRef !== null && opts.baselineRef.trim() === '') {
+    throw new Error('--baseline-ref requires a non-empty ref');
   }
   return opts;
 }

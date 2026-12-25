@@ -71,24 +71,38 @@ export function parseWrapperArgs(argv) {
     skipBuild: false,
     probeMethod: PROBE_METHOD_SEGMENTED_V2,
   };
-  for (let i = 2; i < argv.length; i += 1) {
+  let i = 2;
+  const needValue = (flag) => {
+    if (i + 1 >= argv.length || String(argv[i + 1]).startsWith('--')) {
+      throw new Error(`参数 ${flag} 需要一个值`);
+    }
+    i += 1;
+    return argv[i];
+  };
+  const needNumber = (flag) => {
+    const raw = needValue(flag);
+    const v = Number(raw);
+    if (!Number.isFinite(v)) throw new Error(`参数 ${flag} 必须是有限数字，收到 ${raw}`);
+    return v;
+  };
+  for (; i < argv.length; i += 1) {
     const a = argv[i];
-    if (a === '--run-tag') out.runTag = argv[++i] || 'attempt-1';
-    else if (a === '--work-dir') out.workDir = argv[++i] || '';
-    else if (a === '--result-out') out.resultOut = argv[++i] || '';
-    else if (a === '--outer-meta-out') out.outerMetaOut = argv[++i] || '';
-    else if (a === '--typora-root') out.typoraRoot = argv[++i] || '';
-    else if (a === '--games-root') out.gamesRoot = argv[++i] || '';
-    else if (a === '--chrome') out.chromePath = argv[++i] || '';
-    else if (a === '--drain-timeout-sec') out.drainTimeoutSec = Number(argv[++i] || 1200);
-    else if (a === '--cold-pairs') out.coldPairs = Number(argv[++i] || 8);
-    else if (a === '--steady-pairs') out.steadyPairs = Number(argv[++i] || 8);
-    else if (a === '--steady-cycles') out.steadyCycles = Number(argv[++i] || 2);
-    else if (a === '--trace-pairs') out.tracePairs = Number(argv[++i] || 2);
-    else if (a === '--seed') out.seed = Number(argv[++i] || 1592594996);
+    if (a === '--run-tag') out.runTag = needValue(a);
+    else if (a === '--work-dir') out.workDir = needValue(a);
+    else if (a === '--result-out') out.resultOut = needValue(a);
+    else if (a === '--outer-meta-out') out.outerMetaOut = needValue(a);
+    else if (a === '--typora-root') out.typoraRoot = needValue(a);
+    else if (a === '--games-root') out.gamesRoot = needValue(a);
+    else if (a === '--chrome') out.chromePath = needValue(a);
+    else if (a === '--drain-timeout-sec') out.drainTimeoutSec = needNumber(a);
+    else if (a === '--cold-pairs') out.coldPairs = needNumber(a);
+    else if (a === '--steady-pairs') out.steadyPairs = needNumber(a);
+    else if (a === '--steady-cycles') out.steadyCycles = needNumber(a);
+    else if (a === '--trace-pairs') out.tracePairs = needNumber(a);
+    else if (a === '--seed') out.seed = needNumber(a);
     else if (a === '--skip-trace-diagnostic') out.skipTraceDiagnostic = true;
     else if (a === '--skip-build') out.skipBuild = true;
-    else if (a === '--probe-method') out.probeMethod = normalizeProbeMethod(argv[++i] || '');
+    else if (a === '--probe-method') out.probeMethod = normalizeProbeMethod(needValue(a));
     else throw new Error(`未知 wrapper 参数: ${a}`);
   }
   return out;

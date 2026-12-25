@@ -1,5 +1,25 @@
 // Cross-module slot change event envelopes and unified contract error codes.
 
+// Describe a rejected value without ever throwing: String() itself throws on
+// null-prototype objects, and a hostile toString can throw anything.
+function describeValue(value) {
+  try {
+    return String(value);
+  } catch {
+    return `<${typeof value}>`;
+  }
+}
+
+// Read an optional property without letting a throwing getter escape: a
+// hostile rejection reason must still normalize into a ContractError.
+function safeRead(obj, key) {
+  try {
+    return obj != null ? obj[key] : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
 export const CONTRACT_ERRORS = Object.freeze({
   ERR_DIRTY_AMBIGUOUS: 'ERR_DIRTY_AMBIGUOUS',
   ERR_NAN_VALUE: 'ERR_NAN_VALUE',
@@ -85,7 +105,7 @@ function isValidInstanceId(value) {
 function assertSlotValueForKind(kind, value, label, { allowAbsent = false } = {}) {
   if (allowAbsent && (value === undefined || value === null)) return value;
   if (typeof value === 'number' && Number.isNaN(value)) {
-    throw new ContractError(CONTRACT_ERRORS.ERR_NAN_VALUE, `${label}: slot value must not be NaN (kind='${kind}')`, { kind, value: String(value) });
+    throw new ContractError(CONTRACT_ERRORS.ERR_NAN_VALUE, `${label}: slot value must not be NaN (kind='${kind}')`, { kind, value: describeValue(value) });
   }
   switch (kind) {
     case 'text':
@@ -95,21 +115,24 @@ function assertSlotValueForKind(kind, value, label, { allowAbsent = false } = {}
       break;
     case 'progress':
       if (typeof value !== 'number' || !Number.isFinite(value)) {
-        throw new ContractError(CONTRACT_ERRORS.ERR_INVALID_SLOT_VALUE, `${label}: kind 'progress' expects finite number value, got ${String(value)}`, { kind });
+        throw new ContractError(CONTRACT_ERRORS.ERR_INVALID_SLOT_VALUE, `${label}: kind 'progress' expects finite number value, got ${describeValue(value)}`, { kind });
       }
       break;
     case 'state':
       if (!(Number.isInteger(value) && value >= 0 && value <= 0xffffffff) && !(typeof value === 'string' && value.length > 0)) {
-        throw new ContractError(CONTRACT_ERRORS.ERR_INVALID_SLOT_VALUE, `${label}: kind 'state' expects u32 stateId or non-empty state name, got ${String(value)}`, { kind });
+        throw new ContractError(CONTRACT_ERRORS.ERR_INVALID_SLOT_VALUE, `${label}: kind 'state' expects u32 stateId or non-empty state name, got ${describeValue(value)}`, { kind });
       }
       break;
     case 'visibility':
       if (typeof value !== 'boolean' && value !== 0 && value !== 1) {
-        throw new ContractError(CONTRACT_ERRORS.ERR_INVALID_SLOT_VALUE, `${label}: kind 'visibility' expects boolean or 0/1, got ${String(value)}`, { kind });
+        throw new ContractError(CONTRACT_ERRORS.ERR_INVALID_SLOT_VALUE, `${label}: kind 'visibility' expects boolean or 0/1, got ${describeValue(value)}`, { kind });
       }
       break;
-    case 'offset':
+    case 'offset': {
       if (value !== null && typeof value === 'object') {
+        // Snapshot each component exactly once and RETURN the frozen snapshot:
+        // createSlotChangeEvent stores the validated values verbatim and never
+        // re-reads the caller's object (a getter could flip to NaN/shape-shift).
         const ox = Array.isArray(value) ? value[0] : value.x;
         const oy = Array.isArray(value) ? value[1] : value.y;
         if (typeof ox === 'number' && Number.isNaN(ox) || typeof oy === 'number' && Number.isNaN(oy)) {
@@ -118,10 +141,10 @@ function assertSlotValueForKind(kind, value, label, { allowAbsent = false } = {}
         if (typeof ox !== 'number' || !Number.isFinite(ox) || typeof oy !== 'number' || !Number.isFinite(oy)) {
           throw new ContractError(CONTRACT_ERRORS.ERR_INVALID_SLOT_VALUE, `${label}: offset must have finite x/y`, { kind });
         }
-      } else {
-        throw new ContractError(CONTRACT_ERRORS.ERR_INVALID_SLOT_VALUE, `${label}: kind 'offset' expects { x, y } or [x, y], got ${String(value)}`, { kind });
+        return Object.freeze({ x: ox, y: oy });
       }
-      break;
+      throw new ContractError(CONTRACT_ERRORS.ERR_INVALID_SLOT_VALUE, `${label}: kind 'offset' expects { x, y } or [x, y], got ${describeValue(value)}`, { kind });
+    }
     default:
       break;
   }
@@ -139,26 +162,27 @@ export function createSlotChangeEvent(init) {
   }
   const { instanceId, slotName, kind, oldValue, newValue, timestamp } = init;
   if (!isValidInstanceId(instanceId)) {
-    throw new ContractError(CONTRACT_ERRORS.ERR_INVALID_INSTANCE_ID, `createSlotChangeEvent: invalid instanceId ${String(instanceId)}`, { instanceId });
+    throw new ContractError(CONTRACT_ERRORS.ERR_INVALID_INSTANCE_ID, `createSlotChangeEvent: invalid instanceId ${describeValue(instanceId)}`, { instanceId });
   }
   if (typeof slotName !== 'string' || slotName.length === 0) {
     throw new ContractError(CONTRACT_ERRORS.ERR_INVALID_SLOT_VALUE, 'createSlotChangeEvent: slotName must be a non-empty string', { slotName });
   }
   if (!SLOT_CHANGE_KIND_SET.has(kind)) {
-    throw new ContractError(CONTRACT_ERRORS.ERR_INVALID_SLOT_KIND, `createSlotChangeEvent: unsupported kind '${String(kind)}' (expected ${SLOT_CHANGE_KINDS.join(' | ')})`, { kind });
+    throw new ContractError(CONTRACT_ERRORS.ERR_INVALID_SLOT_KIND, `createSlotChangeEvent: unsupported kind '${describeValue(kind)}' (expected ${SLOT_CHANGE_KINDS.join(' | ')})`, { kind });
   }
   const ts = timestamp === undefined ? Date.now() : timestamp;
   if (typeof ts !== 'number' || !Number.isFinite(ts) || ts < 0) {
-    throw new ContractError(CONTRACT_ERRORS.ERR_INVALID_SLOT_VALUE, `createSlotChangeEvent: timestamp must be a finite non-negative number, got ${String(ts)}`, { timestamp: ts });
+    throw new ContractError(CONTRACT_ERRORS.ERR_INVALID_SLOT_VALUE, `createSlotChangeEvent: timestamp must be a finite non-negative number, got ${describeValue(ts)}`, { timestamp: ts });
   }
+  // Canonicalize -0 to +0 so the frozen envelope never leaks a negative zero id/timestamp.
+  const outInstanceId = instanceId === 0 ? 0 : instanceId;
+  const outTimestamp = ts === 0 ? 0 : ts;
 
   const oldAbsent = oldValue === undefined || oldValue === null;
-  assertSlotValueForKind(kind, oldValue, 'createSlotChangeEvent.oldValue', { allowAbsent: true });
-  assertSlotValueForKind(kind, newValue, 'createSlotChangeEvent.newValue');
-
-  const keepOffset = (v) => Object.freeze({ x: Array.isArray(v) ? v[0] : v.x, y: Array.isArray(v) ? v[1] : v.y });
-  const outOld = oldAbsent ? oldValue : (kind === 'offset' ? keepOffset(oldValue) : oldValue);
-  const outNew = kind === 'offset' ? keepOffset(newValue) : newValue;
+  const validatedOld = assertSlotValueForKind(kind, oldValue, 'createSlotChangeEvent.oldValue', { allowAbsent: true });
+  const validatedNew = assertSlotValueForKind(kind, newValue, 'createSlotChangeEvent.newValue');
+  const outOld = oldAbsent ? oldValue : validatedOld;
+  const outNew = validatedNew;
 
   let changed;
   if (kind === 'offset') {
@@ -175,36 +199,33 @@ export function createSlotChangeEvent(init) {
 
   return Object.freeze({
     type: 'slot-change',
-    instanceId,
+    instanceId: outInstanceId,
     slotName,
     kind,
     oldValue: outOld,
     newValue: outNew,
-    timestamp: ts,
+    timestamp: outTimestamp,
     changed,
   });
 }
 
+const CANONICAL_ERROR_CODES = new Set(Object.values(CONTRACT_ERRORS));
+
 // Map known upstream error/reason codes from runtime, slots, LK2 and scheduler
-// modules onto canonical CONTRACT_ERRORS codes.
+// modules onto canonical CONTRACT_ERRORS codes. Canonical codes pass through
+// unchanged so normalizeContractError never re-derives (and can mis-derive) them
+// from message patterns; unknown codes map to null (never silently remapped).
 export function mapUpstreamErrorCode(code) {
   if (typeof code !== 'string') return null;
+  if (CANONICAL_ERROR_CODES.has(code)) return code;
   switch (code) {
     case 'state-patch-missing':
-    case 'ERR_STATE_PATCH_MISSING':
       return CONTRACT_ERRORS.ERR_STATE_PATCH_MISSING;
     case 'TREE_KEY_IN_USE':
-    case 'ERR_TREE_KEY_COLLISION':
       return CONTRACT_ERRORS.ERR_TREE_KEY_COLLISION;
     case 'POOL_EXHAUSTED':
     case 'TREE_KEY_NOT_IN_POOL':
       return CONTRACT_ERRORS.ERR_POOL_OUT_OF_BOUNDS;
-    case 'ERR_SLOT_NOT_FOUND':
-      return CONTRACT_ERRORS.ERR_SLOT_NOT_FOUND;
-    case 'ERR_NAN_VALUE':
-      return CONTRACT_ERRORS.ERR_NAN_VALUE;
-    case 'ERR_DIRTY_AMBIGUOUS':
-      return CONTRACT_ERRORS.ERR_DIRTY_AMBIGUOUS;
     default:
       return null;
   }
@@ -213,9 +234,15 @@ export function mapUpstreamErrorCode(code) {
 // Normalize an arbitrary upstream Error or rejection reason into a ContractError.
 export function normalizeContractError(err, fallbackCode = CONTRACT_ERRORS.ERR_INVALID_SLOT_VALUE, fallbackDetails = {}) {
   if (err instanceof ContractError) return err;
-  const message = err && typeof err.message === 'string' ? err.message : String(err);
-  let code = err && typeof err.code === 'string' ? mapUpstreamErrorCode(err.code) : null;
-  if (!code && err && typeof err.reason === 'string') code = mapUpstreamErrorCode(err.reason);
+  // Every property read goes through safeRead: a hostile rejection reason
+  // (throwing getter, null-prototype object) must still normalize into a
+  // ContractError instead of re-throwing the getter's own error.
+  const rawMessage = safeRead(err, 'message');
+  const message = typeof rawMessage === 'string' ? rawMessage : describeValue(err);
+  const rawCode = safeRead(err, 'code');
+  let code = typeof rawCode === 'string' ? mapUpstreamErrorCode(rawCode) : null;
+  const rawReason = safeRead(err, 'reason');
+  if (!code && typeof rawReason === 'string') code = mapUpstreamErrorCode(rawReason);
   if (!code && /unknown slot/i.test(message)) code = CONTRACT_ERRORS.ERR_SLOT_NOT_FOUND;
   if (!code && /state-patch-missing|statePatch is missing/i.test(message)) code = CONTRACT_ERRORS.ERR_STATE_PATCH_MISSING;
   if (!code && /out of bounds/i.test(message)) code = CONTRACT_ERRORS.ERR_POOL_OUT_OF_BOUNDS;
@@ -223,7 +250,7 @@ export function normalizeContractError(err, fallbackCode = CONTRACT_ERRORS.ERR_I
   if (!code) code = fallbackCode;
   return new ContractError(code, message, {
     ...fallbackDetails,
-    upstreamCode: err && err.code !== undefined ? err.code : undefined,
+    upstreamCode: rawCode !== undefined ? rawCode : undefined,
     cause: err instanceof Error ? err : undefined,
   });
 }

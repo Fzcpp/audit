@@ -16,9 +16,19 @@ function isObject(value) {
   return value !== null && typeof value === 'object';
 }
 
+// Describe a rejected value without ever throwing: String() itself throws on
+// null-prototype objects, and a hostile toString can throw anything.
+function describeValue(value) {
+  try {
+    return String(value);
+  } catch {
+    return `<${typeof value}>`;
+  }
+}
+
 function assertFiniteNumber(value, label) {
   if (typeof value !== 'number' || !Number.isFinite(value)) {
-    throw new TypeError(`${label}: expected finite number, got ${String(value)}`);
+    throw new TypeError(`${label}: expected finite number, got ${describeValue(value)}`);
   }
   return value;
 }
@@ -40,14 +50,32 @@ function extractRectFields(input, label) {
   if (!isObject(input)) {
     throw new TypeError(`${label}: expected a rect object { x, y, width, height }`);
   }
-  const x = input.x !== undefined ? input.x : (input.x0 !== undefined ? input.x0 : input.left);
-  const y = input.y !== undefined ? input.y : (input.y0 !== undefined ? input.y0 : input.top);
+  // Read every field exactly once into locals: a getter that changes value between
+  // reads must not smuggle an unvalidated value past the finite-number checks.
+  const xPrimary = input.x;
+  const x0 = xPrimary === undefined ? input.x0 : undefined;
+  const x = xPrimary !== undefined ? xPrimary : (x0 !== undefined ? x0 : input.left);
+  const yPrimary = input.y;
+  const y0 = yPrimary === undefined ? input.y0 : undefined;
+  const y = yPrimary !== undefined ? yPrimary : (y0 !== undefined ? y0 : input.top);
   let width = input.width;
   let height = input.height;
-  if (width === undefined && input.w !== undefined) width = input.w;
-  if (height === undefined && input.h !== undefined) height = input.h;
-  if (width === undefined && input.x1 !== undefined && x !== undefined) width = input.x1 - x;
-  if (height === undefined && input.y1 !== undefined && y !== undefined) height = input.y1 - y;
+  if (width === undefined) {
+    const wAlias = input.w;
+    if (wAlias !== undefined) width = wAlias;
+  }
+  if (height === undefined) {
+    const hAlias = input.h;
+    if (hAlias !== undefined) height = hAlias;
+  }
+  if (width === undefined) {
+    const x1 = input.x1;
+    if (x1 !== undefined && x !== undefined) width = x1 - x;
+  }
+  if (height === undefined) {
+    const y1 = input.y1;
+    if (y1 !== undefined && y !== undefined) height = y1 - y;
+  }
   return { x, y, width, height };
 }
 
@@ -57,9 +85,11 @@ export function normalizeRect(input, options = {}) {
   assertFiniteNumber(y, 'rect.y');
   assertFiniteNumber(width, 'rect.width');
   assertFiniteNumber(height, 'rect.height');
-  const allowNegative = isNonNegativeSizeAllowed(options);
-  const allowNegW = allowNegative || options.allowNegativeWidth === true;
-  const allowNegH = allowNegative || options.allowNegativeHeight === true;
+  // null/undefined options mean "absent options"; never read properties off them.
+  const opts = options == null ? {} : options;
+  const allowNegative = isNonNegativeSizeAllowed(opts);
+  const allowNegW = allowNegative || opts.allowNegativeWidth === true;
+  const allowNegH = allowNegative || opts.allowNegativeHeight === true;
   if (!allowNegW && width < 0) {
     throw new RangeError(`normalizeRect: rect.width must be non-negative (pass { allowNegativeSize: true } to allow), got ${width}`);
   }
@@ -105,6 +135,9 @@ export function rectToBounds(rect, options = {}) {
   const r = normalizeRect(rect, options);
   const x1 = Math.fround(r.x + r.width);
   const y1 = Math.fround(r.y + r.height);
+  if (!Number.isFinite(x1) || !Number.isFinite(y1)) {
+    throw new RangeError(`rectToBounds: computed bounds (${String(x1)}, ${String(y1)}) overflow finite f32`);
+  }
   return Object.freeze({ x0: r.x, y0: r.y, x1, y1, width: r.width, height: r.height });
 }
 
@@ -155,7 +188,7 @@ export function screenToLocal(rect, originX, originY, options = {}) {
 
 export function convertRectSpace(rect, fromSpace, toSpace, originX = 0, originY = 0, options = {}) {
   if (!COORD_SPACES.includes(fromSpace) || !COORD_SPACES.includes(toSpace)) {
-    throw new RangeError(`convertRectSpace: spaces must be one of ${COORD_SPACES.join(', ')}; got '${String(fromSpace)}' -> '${String(toSpace)}'`);
+    throw new RangeError(`convertRectSpace: spaces must be one of ${COORD_SPACES.join(', ')}; got '${describeValue(fromSpace)}' -> '${describeValue(toSpace)}'`);
   }
   if (fromSpace === toSpace) return normalizeRect(rect, options);
   if (fromSpace === COORD_COMPONENT_RELATIVE) return localToScreen(rect, originX, originY, options);
@@ -176,6 +209,9 @@ export function intersectRects(a, b, options = {}) {
   const y = Math.max(ra.y, rb.y);
   const right = Math.min(ra.x + ra.width, rb.x + rb.width);
   const bottom = Math.min(ra.y + ra.height, rb.y + rb.height);
+  if (!Number.isFinite(right) || !Number.isFinite(bottom)) {
+    throw new RangeError('intersectRects: computed right/bottom edge overflowed to Infinity');
+  }
   if (right < x || bottom < y) return null;
   if (right === x || bottom === y) {
     return options && options.includeEmpty === true
@@ -192,14 +228,19 @@ export function unionRects(a, b, options = {}) {
   const y = Math.min(ra.y, rb.y);
   const right = Math.max(ra.x + ra.width, rb.x + rb.width);
   const bottom = Math.max(ra.y + ra.height, rb.y + rb.height);
-  return Object.freeze({ x, y, width: right - x, height: bottom - y });
+  const width = right - x;
+  const height = bottom - y;
+  if (!Number.isFinite(width) || !Number.isFinite(height)) {
+    throw new RangeError('unionRects: computed union size overflowed to Infinity');
+  }
+  return Object.freeze({ x, y, width, height });
 }
 
 // Subtract `cut` from `rect`; returns array of 0..4 non-overlapping {x,y,width,height} rects.
 export function subtractRect(rect, cut, options = {}) {
   const r = normalizeRect(rect, options);
   const c = normalizeRect(cut, options);
-  const inter = intersectRects(r, c, { includeEmpty: false });
+  const inter = intersectRects(r, c, { ...(options || {}), includeEmpty: false });
   if (!inter) return [r];
   const rRight = r.x + r.width;
   const rBottom = r.y + r.height;
@@ -242,12 +283,42 @@ export function subtractRects(rect, cuts, options = {}) {
 export function mergeByteRanges(ranges, maxGap = 0, options = {}) {
   let opts = options;
   let gap = maxGap;
+  // Canonicalize -0 to +0 so gap arithmetic and downstream comparisons never see -0.
+  if (gap === 0) gap = 0;
   if (maxGap !== null && typeof maxGap === 'object') {
-    opts = maxGap;
+    const secondOpts = maxGap;
+    // When a third options argument is also declared, the two options objects must
+    // agree on every shared key; differing declarations are ambiguous and must
+    // never silently drop one (same rule as positional-vs-options maxGap below).
+    const thirdDeclared = arguments.length >= 3 && arguments[2] !== undefined
+      && arguments[2] !== null && typeof arguments[2] === 'object';
+    if (thirdDeclared) {
+      const thirdOpts = arguments[2];
+      for (const key of ['maxGap', 'format', 'maxByteLength', 'keepEmpty']) {
+        if (secondOpts[key] !== undefined && thirdOpts[key] !== undefined && secondOpts[key] !== thirdOpts[key]) {
+          throw new RangeError(`mergeByteRanges: conflicting ${key} declarations (${describeValue(secondOpts[key])} vs ${describeValue(thirdOpts[key])})`);
+        }
+      }
+      opts = { ...thirdOpts, ...secondOpts };
+    } else {
+      opts = secondOpts;
+    }
     gap = opts.maxGap !== undefined ? opts.maxGap : 0;
+    if (gap === 0) gap = 0;
+  } else if (opts && typeof opts === 'object' && opts.maxGap !== undefined) {
+    // A caller that declares maxGap twice must agree with itself: differing values are
+    // ambiguous and must never silently drop one declaration. Callers who pass only
+    // options.maxGap (positional omitted, defaulting to 0) are unaffected.
+    const optGap = opts.maxGap;
+    // Raw arguments[1]: the defaulted parameter cannot distinguish omitted/undefined from explicit 0.
+    const positionalDeclared = arguments.length >= 2 && arguments[1] !== undefined;
+    if (positionalDeclared && optGap !== maxGap) {
+      throw new RangeError(`mergeByteRanges: conflicting maxGap declarations (positional ${describeValue(maxGap)} vs options.maxGap ${describeValue(optGap)})`);
+    }
+    if (!positionalDeclared) gap = optGap;
   }
   if (!Number.isInteger(gap) || gap < 0) {
-    throw new RangeError(`mergeByteRanges: maxGap must be a non-negative integer, got ${String(gap)}`);
+    throw new RangeError(`mergeByteRanges: maxGap must be a non-negative integer, got ${describeValue(gap)}`);
   }
   if (ranges == null) return [];
   if (typeof ranges === 'string' || typeof ranges[Symbol.iterator] !== 'function') {
@@ -257,11 +328,11 @@ export function mergeByteRanges(ranges, maxGap = 0, options = {}) {
   const input = Array.from(ranges);
   let format = opts && opts.format !== undefined ? opts.format : null;
   if (format !== null && format !== 'tuple' && format !== 'object') {
-    throw new RangeError(`mergeByteRanges: options.format must be 'tuple' or 'object', got '${String(format)}'`);
+    throw new RangeError(`mergeByteRanges: options.format must be 'tuple' or 'object', got '${describeValue(format)}'`);
   }
   const maxByteLength = opts && opts.maxByteLength !== undefined ? opts.maxByteLength : undefined;
   if (maxByteLength !== undefined && (!Number.isSafeInteger(maxByteLength) || maxByteLength < 0)) {
-    throw new RangeError(`mergeByteRanges: options.maxByteLength must be a non-negative safe integer, got ${String(maxByteLength)}`);
+    throw new RangeError(`mergeByteRanges: options.maxByteLength must be a non-negative safe integer, got ${describeValue(maxByteLength)}`);
   }
 
   const intervals = [];
@@ -288,25 +359,40 @@ export function mergeByteRanges(ranges, maxGap = 0, options = {}) {
         format = 'object';
         formatDecided = true;
       }
-      if (item.start !== undefined || item.end !== undefined) {
-        start = item.start;
-        end = item.end;
-      } else if (item.startByte !== undefined || item.endByte !== undefined) {
-        start = item.startByte;
-        end = item.endByte;
-      } else if (item.byteOffset !== undefined && item.byteLength !== undefined) {
-        start = item.byteOffset;
-        end = item.byteOffset + item.byteLength;
+      // Read each candidate field exactly once: a getter that flips between the
+      // presence probe and the value read must not smuggle an unvalidated value.
+      const itemStart = item.start;
+      const itemEnd = item.end;
+      if (itemStart !== undefined || itemEnd !== undefined) {
+        start = itemStart;
+        end = itemEnd;
       } else {
-        throw new TypeError(`mergeByteRanges: object range at index ${i} lacks start/end (or byteOffset/byteLength)`);
+        const itemStartByte = item.startByte;
+        const itemEndByte = item.endByte;
+        if (itemStartByte !== undefined || itemEndByte !== undefined) {
+          start = itemStartByte;
+          end = itemEndByte;
+        } else {
+          const itemByteOffset = item.byteOffset;
+          const itemByteLength = item.byteLength;
+          if (itemByteOffset !== undefined && itemByteLength !== undefined) {
+            start = itemByteOffset;
+            end = itemByteOffset + itemByteLength;
+          } else {
+            throw new TypeError(`mergeByteRanges: object range at index ${i} lacks start/end (or byteOffset/byteLength)`);
+          }
+        }
       }
     } else {
-      throw new TypeError(`mergeByteRanges: unsupported range entry at index ${i}: ${String(item)}`);
+      throw new TypeError(`mergeByteRanges: unsupported range entry at index ${i}: ${describeValue(item)}`);
     }
 
     if (!Number.isSafeInteger(start) || !Number.isSafeInteger(end) || start < 0 || end < start) {
-      throw new RangeError(`mergeByteRanges: invalid byte range [${String(start)}, ${String(end)}) at index ${i} (expected safe integers with 0 <= start <= end)`);
+      throw new RangeError(`mergeByteRanges: invalid byte range [${describeValue(start)}, ${describeValue(end)}) at index ${i} (expected safe integers with 0 <= start <= end)`);
     }
+    // Canonicalize -0 boundaries to +0 (Number.isSafeInteger(-0) is true and start < 0 is false).
+    if (start === 0) start = 0;
+    if (end === 0) end = 0;
     if (maxByteLength !== undefined && end > maxByteLength) {
       throw new RangeError(`mergeByteRanges: byte range [${start}, ${end}) exceeds maxByteLength ${maxByteLength} at index ${i}`);
     }

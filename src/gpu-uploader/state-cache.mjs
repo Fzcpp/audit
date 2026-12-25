@@ -10,6 +10,7 @@ function isObjectLike(value) {
 
 export function createGLStateCache(gl) {
   if (!isObjectLike(gl)) throw new TypeError('createGLStateCache: gl must be a WebGL2 context or mock object');
+  let currentGl = gl;
 
   let program = UNKNOWN;
   let drawFramebuffer = UNKNOWN;
@@ -51,11 +52,11 @@ export function createGLStateCache(gl) {
   let invalidations = 0;
 
   function callGL(method, args) {
-    const fn = gl[method];
+    const fn = currentGl[method];
     if (typeof fn !== 'function') {
       throw new TypeError(`createGLStateCache: underlying gl.${method} is not a function`);
     }
-    fn.apply(gl, args);
+    fn.apply(currentGl, args);
     appliedCalls += 1;
   }
 
@@ -64,22 +65,22 @@ export function createGLStateCache(gl) {
   }
 
   function isFramebufferTarget(target, kind) {
-    if (kind === 'draw') return gl.DRAW_FRAMEBUFFER !== undefined && target === gl.DRAW_FRAMEBUFFER;
-    if (kind === 'read') return gl.READ_FRAMEBUFFER !== undefined && target === gl.READ_FRAMEBUFFER;
-    return target === gl.FRAMEBUFFER;
+    if (kind === 'draw') return currentGl.DRAW_FRAMEBUFFER !== undefined && target === currentGl.DRAW_FRAMEBUFFER;
+    if (kind === 'read') return currentGl.READ_FRAMEBUFFER !== undefined && target === currentGl.READ_FRAMEBUFFER;
+    return target === currentGl.FRAMEBUFFER;
   }
 
   function isElementArrayBufferTarget(target) {
-    return gl.ELEMENT_ARRAY_BUFFER !== undefined && target === gl.ELEMENT_ARRAY_BUFFER;
+    return currentGl.ELEMENT_ARRAY_BUFFER !== undefined && target === currentGl.ELEMENT_ARRAY_BUFFER;
   }
 
   function isArrayBufferTarget(target) {
-    return gl.ARRAY_BUFFER !== undefined && target === gl.ARRAY_BUFFER;
+    return currentGl.ARRAY_BUFFER !== undefined && target === currentGl.ARRAY_BUFFER;
   }
 
   function currentArrayBufferBinding() {
-    if (!isArrayBufferTarget(gl.ARRAY_BUFFER)) return UNKNOWN;
-    return bufferBindings.has(gl.ARRAY_BUFFER) ? bufferBindings.get(gl.ARRAY_BUFFER) : UNKNOWN;
+    if (!isArrayBufferTarget(currentGl.ARRAY_BUFFER)) return UNKNOWN;
+    return bufferBindings.has(currentGl.ARRAY_BUFFER) ? bufferBindings.get(currentGl.ARRAY_BUFFER) : UNKNOWN;
   }
 
   function textureBucketForCurrentUnit() {
@@ -111,7 +112,13 @@ export function createGLStateCache(gl) {
 
   const api = {
     get gl() {
-      return gl;
+      return currentGl;
+    },
+
+    setContext(nextGl) {
+      if (!isObjectLike(nextGl)) throw new TypeError('createGLStateCache.setContext: nextGl must be a WebGL2 context or mock object');
+      currentGl = nextGl;
+      api.invalidateAll();
     },
 
     get skippedRedundantCalls() {
@@ -381,9 +388,9 @@ export function createGLStateCache(gl) {
       for (const [target, buf] of bufferBindings) {
         buffers[String(target)] = buf;
       }
-      if (currentVao !== UNKNOWN && isElementArrayBufferTarget(gl.ELEMENT_ARRAY_BUFFER)
+      if (currentVao !== UNKNOWN && isElementArrayBufferTarget(currentGl.ELEMENT_ARRAY_BUFFER)
         && elementBufferByVao.has(currentVao)) {
-        buffers[String(gl.ELEMENT_ARRAY_BUFFER)] = elementBufferByVao.get(currentVao);
+        buffers[String(currentGl.ELEMENT_ARRAY_BUFFER)] = elementBufferByVao.get(currentVao);
       }
       const textures = {};
       for (const [unit, bucket] of textureBindingsByUnit) {

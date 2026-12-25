@@ -5,9 +5,10 @@ const CHUNK_SIZE = 8192;
 export class WxPoolViewError extends Error {
   constructor(message, info = {}) {
     super(message);
+    const meta = info === null || info === undefined ? {} : info;
     this.name = 'WxPoolViewError';
-    this.code = info.code || 'WX_POOL_VIEW_ERROR';
-    if (info.index !== undefined) this.index = info.index;
+    this.code = meta.code || 'WX_POOL_VIEW_ERROR';
+    if (meta.index !== undefined) this.index = meta.index;
   }
 }
 
@@ -58,10 +59,13 @@ function assertByteRange(buffer, byteOffset, byteLength, label) {
   if (!Number.isInteger(byteOffset) || byteOffset < 0) {
     throw new RangeError(`${label}: byteOffset must be a non-negative integer, got ${byteOffset}`);
   }
+  if (byteOffset > total) {
+    throw new RangeError(`${label}: byteOffset ${byteOffset} exceeds buffer byteLength ${total}`);
+  }
   if (!Number.isInteger(byteLength) || byteLength < 0) {
     throw new RangeError(`${label}: byteLength must be a non-negative integer, got ${byteLength}`);
   }
-  if (byteOffset > total || byteLength > total - byteOffset) {
+  if (byteLength > total - byteOffset) {
     throw new RangeError(`${label}: range [${byteOffset}, ${byteOffset + byteLength}) exceeds buffer byteLength ${total}`);
   }
 }
@@ -112,6 +116,12 @@ function normalizeByteSource(input, options, label) {
   throw new TypeError(`${label}: unsupported source type; expected ArrayBuffer or byte view`);
 }
 
+function assertBufferLive(buffer, label) {
+  if (bufferIsDetachedOrDetachedZero(buffer)) {
+    throw new WxPoolViewError(`${label}: backing ArrayBuffer is detached`, { code: 'WX_POOL_DETACHED' });
+  }
+}
+
 function assertUint16Array(value, label, allowShared) {
   if (!(value instanceof Uint16Array)) {
     throw new TypeError(`${label}: expected a Uint16Array`);
@@ -122,9 +132,10 @@ function assertUint16Array(value, label, allowShared) {
   if (value.byteOffset % 2 !== 0) {
     throw new RangeError(`${label}: Uint16Array byteOffset ${value.byteOffset} must be 2-byte aligned`);
   }
-  if (value.byteLength > 0 && bufferIsDetachedOrDetachedZero(value.buffer)) {
-    throw new WxPoolViewError(`${label}: Uint16Array buffer is detached`, { code: 'WX_POOL_DETACHED' });
+  if (value.buffer.byteLength < value.byteOffset + value.byteLength) {
+    throw new WxPoolViewError(`${label}: backing ArrayBuffer was resized below the view range`, { code: 'WX_POOL_DETACHED' });
   }
+  assertBufferLive(value.buffer, `${label} Uint16Array`);
 }
 
 function assertUint32Array(value, label, allowShared) {
@@ -137,9 +148,10 @@ function assertUint32Array(value, label, allowShared) {
   if (value.byteOffset % 4 !== 0) {
     throw new RangeError(`${label}: Uint32Array byteOffset ${value.byteOffset} must be 4-byte aligned`);
   }
-  if (value.byteLength > 0 && bufferIsDetachedOrDetachedZero(value.buffer)) {
-    throw new WxPoolViewError(`${label}: Uint32Array buffer is detached`, { code: 'WX_POOL_DETACHED' });
+  if (value.buffer.byteLength < value.byteOffset + value.byteLength) {
+    throw new WxPoolViewError(`${label}: backing ArrayBuffer was resized below the view range`, { code: 'WX_POOL_DETACHED' });
   }
+  assertBufferLive(value.buffer, `${label} Uint32Array`);
 }
 
 function validateExplicitOffsets(offsets, codeUnits) {
@@ -200,11 +212,31 @@ class LruStringCache {
 
 export function createUtf16StringPoolReader(input, options = undefined) {
   const opts = assertValidOptions(options);
+  const label = 'createUtf16StringPoolReader';
   const cacheCapacity = assertCacheSize(opts.cacheSize);
   const allowShared = opts.allowSharedArrayBuffer === true;
-  const label = 'createUtf16StringPoolReader';
+  const optOffsets = opts.offsets;
+  const optCodeUnits = opts.codeUnits;
+  const optUnits = opts.units;
+  const optByteOffset = opts.byteOffset;
+  const optByteLength = opts.byteLength;
+  const optOffsetByteOffset = opts.offsetByteOffset;
+  const optOffsetByteLength = opts.offsetByteLength;
+  const optCodeUnitByteOffset = opts.codeUnitByteOffset;
+  const optCodeUnitByteLength = opts.codeUnitByteLength;
+  const optAllowTrailingBytes = opts.allowTrailingBytes;
 
-  const explicit = opts.offsets !== undefined || opts.codeUnits !== undefined || opts.units !== undefined
+  if (Array.isArray(input)) {
+    throw new TypeError(`${label}: unsupported source type; expected ArrayBuffer, byte view, or { offsets, codeUnits } directory`);
+  }
+  const inputIsByteSource = input !== null && input !== undefined
+    && (isArrayBufferLike(input) || ArrayBuffer.isView(input));
+  const optsExplicit = optOffsets !== undefined || optCodeUnits !== undefined || optUnits !== undefined;
+  if (optsExplicit && inputIsByteSource) {
+    throw new TypeError(`${label}: pass either a byte source (ArrayBuffer/byte view) or a directory ({ offsets, codeUnits }), not both`);
+  }
+
+  const explicit = optsExplicit
     || (input && typeof input === 'object' && !isArrayBufferLike(input) && !ArrayBuffer.isView(input));
 
   let byteOffset = 0;
@@ -218,33 +250,53 @@ export function createUtf16StringPoolReader(input, options = undefined) {
   if (explicit) {
     layout = 'directory';
     const inputIsDirectoryObject = input !== null && typeof input === 'object' && !isArrayBufferLike(input) && !ArrayBuffer.isView(input);
-    const dirObj = inputIsDirectoryObject ? input : opts;
-    const offInput = opts.offsets !== undefined ? opts.offsets : dirObj.offsets;
-    const unitInput = opts.codeUnits !== undefined
-      ? opts.codeUnits
-      : (opts.units !== undefined ? opts.units : (dirObj.codeUnits !== undefined ? dirObj.codeUnits : dirObj.units));
+    if (inputIsDirectoryObject && inputIsByteSource) {
+      throw new TypeError(`${label}: pass either a byte source (ArrayBuffer/byte view) or a directory ({ offsets, codeUnits })`);
+    }
+    const dirObj = inputIsDirectoryObject ? input : null;
+    const inOffsets = dirObj ? dirObj.offsets : undefined;
+    const inCodeUnits = dirObj ? dirObj.codeUnits : undefined;
+    const inUnits = dirObj ? dirObj.units : undefined;
+    if (optCodeUnits !== undefined && optUnits !== undefined && optCodeUnits !== optUnits) {
+      throw new TypeError(`${label}: options.codeUnits and options.units conflict; pass only one`);
+    }
+    if (inCodeUnits !== undefined && inUnits !== undefined && inCodeUnits !== inUnits) {
+      throw new TypeError(`${label}: directory.codeUnits and directory.units conflict; pass only one`);
+    }
+    if (optOffsets !== undefined && inOffsets !== undefined && optOffsets !== inOffsets) {
+      throw new TypeError(`${label}: options.offsets conflicts with directory.offsets; pass only one`);
+    }
+    const optUnitsAll = optCodeUnits !== undefined ? optCodeUnits : optUnits;
+    const inUnitsAll = inCodeUnits !== undefined ? inCodeUnits : inUnits;
+    if (optUnitsAll !== undefined && inUnitsAll !== undefined && optUnitsAll !== inUnitsAll) {
+      throw new TypeError(`${label}: options codeUnits conflicts with directory codeUnits; pass only one`);
+    }
+    const offInput = optOffsets !== undefined ? optOffsets : inOffsets;
+    const unitInput = optUnitsAll !== undefined ? optUnitsAll : inUnitsAll;
 
-    if (offInput instanceof Uint32Array && unitInput instanceof Uint16Array) {
-      assertUint32Array(offInput, `${label} offsets`, allowShared);
-      assertUint16Array(unitInput, `${label} codeUnits`, allowShared);
-      validateExplicitOffsets(offInput, unitInput);
+    if (offInput instanceof Uint32Array) {
       offsets = offInput;
-      codeUnits = unitInput;
     } else {
-      const offNorm = normalizeByteSource(offInput, { allowSharedArrayBuffer: allowShared, byteOffset: opts.offsetByteOffset, byteLength: opts.offsetByteLength }, `${label} offsets`);
-      const unitNorm = normalizeByteSource(unitInput, { allowSharedArrayBuffer: allowShared, byteOffset: opts.codeUnitByteOffset, byteLength: opts.codeUnitByteLength }, `${label} codeUnits`);
+      const offNorm = normalizeByteSource(offInput, { allowSharedArrayBuffer: allowShared, byteOffset: optOffsetByteOffset, byteLength: optOffsetByteLength }, `${label} offsets`);
       if (offNorm.byteOffset % 4 !== 0 || offNorm.byteLength % 4 !== 0) {
         throw new RangeError(`${label}: offsets byte range must be 4-byte aligned (byteOffset=${offNorm.byteOffset}, byteLength=${offNorm.byteLength})`);
       }
+      offsets = new Uint32Array(offNorm.buffer, offNorm.byteOffset, offNorm.byteLength / 4);
+    }
+    if (unitInput instanceof Uint16Array) {
+      codeUnits = unitInput;
+    } else {
+      const unitNorm = normalizeByteSource(unitInput, { allowSharedArrayBuffer: allowShared, byteOffset: optCodeUnitByteOffset, byteLength: optCodeUnitByteLength }, `${label} codeUnits`);
       if (unitNorm.byteOffset % 2 !== 0 || unitNorm.byteLength % 2 !== 0) {
         throw new RangeError(`${label}: codeUnits byte range must be 2-byte aligned (byteOffset=${unitNorm.byteOffset}, byteLength=${unitNorm.byteLength})`);
       }
-      offsets = new Uint32Array(offNorm.buffer, offNorm.byteOffset, offNorm.byteLength / 4);
       codeUnits = new Uint16Array(unitNorm.buffer, unitNorm.byteOffset, unitNorm.byteLength / 2);
-      validateExplicitOffsets(offsets, codeUnits);
     }
+    if (offInput instanceof Uint32Array) assertUint32Array(offInput, `${label} offsets`, allowShared);
+    if (unitInput instanceof Uint16Array) assertUint16Array(unitInput, `${label} codeUnits`, allowShared);
+    validateExplicitOffsets(offsets, codeUnits);
   } else {
-    const source = normalizeByteSource(input, opts, label);
+    const source = normalizeByteSource(input, { byteOffset: optByteOffset, byteLength: optByteLength, allowSharedArrayBuffer: allowShared }, label);
     const buffer = source.buffer;
     byteOffset = source.byteOffset;
     byteLength = source.byteLength;
@@ -271,7 +323,7 @@ export function createUtf16StringPoolReader(input, options = undefined) {
       throw new RangeError(`${label}: pool byteLength ${byteLength} smaller than required ${expectedByteLength} (stringCount=${stringCount}, unitCount=${unitCount})`);
     }
     const trailing = byteLength - expectedByteLength;
-    if (trailing > 0 && opts.allowTrailingBytes !== true) {
+    if (trailing > 0 && optAllowTrailingBytes !== true) {
       const tailStart = byteOffset + expectedByteLength;
       if (trailing > 3 || !isZeroRange(buffer, tailStart, trailing)) {
         throw new RangeError(`${label}: unexpected trailing bytes (${trailing}) after AIR1 string pool (expected ${expectedByteLength} bytes)`);
@@ -330,6 +382,16 @@ export function createUtf16StringPoolReader(input, options = undefined) {
     }
   }
 
+  function stringRange(index) {
+    checkIndex(index);
+    const start = offsets[index];
+    const end = offsets[index + 1];
+    if (start > end || end > codeUnits.length) {
+      throw new WxPoolViewError(`Utf16StringPoolReader: offsets[${index}..${index + 1}] = [${start}, ${end}) out of bounds (unitCount=${codeUnits.length}); re-mount the IR pool view`, { code: 'WX_POOL_CORRUPT' });
+    }
+    return { start, end, len: end - start };
+  }
+
   const reader = {
     get size() {
       return countOf();
@@ -375,13 +437,10 @@ export function createUtf16StringPoolReader(input, options = undefined) {
       lru.clear();
     },
     lengthOf(index) {
-      checkIndex(index);
-      return offsets[index + 1] - offsets[index];
+      return stringRange(index).len;
     },
     codeUnitAt(index, charIdx) {
-      checkIndex(index);
-      const start = offsets[index];
-      const len = offsets[index + 1] - start;
+      const { start, len } = stringRange(index);
       if (!Number.isInteger(charIdx) || charIdx < 0 || charIdx >= len) {
         throw new RangeError(`codeUnitAt: charIdx ${charIdx} out of range [0, ${len}) for string ${index}`);
       }
@@ -392,9 +451,7 @@ export function createUtf16StringPoolReader(input, options = undefined) {
     },
     equalsAscii(index, asciiString) {
       if (typeof asciiString !== 'string') throw new TypeError('equalsAscii: asciiString must be a string');
-      checkIndex(index);
-      const start = offsets[index];
-      const len = offsets[index + 1] - start;
+      const { start, len } = stringRange(index);
       if (asciiString.length !== len) return false;
       for (let i = 0; i < len; i += 1) {
         const expected = asciiString.charCodeAt(i);
@@ -404,9 +461,7 @@ export function createUtf16StringPoolReader(input, options = undefined) {
     },
     equalsString(index, jsString) {
       if (typeof jsString !== 'string') throw new TypeError('equalsString: jsString must be a string');
-      checkIndex(index);
-      const start = offsets[index];
-      const len = offsets[index + 1] - start;
+      const { start, len } = stringRange(index);
       if (jsString.length !== len) return false;
       for (let i = 0; i < len; i += 1) {
         if (codeUnits[start + i] !== jsString.charCodeAt(i)) return false;
@@ -417,12 +472,10 @@ export function createUtf16StringPoolReader(input, options = undefined) {
       if (!(targetUint16Array instanceof Uint16Array)) {
         throw new TypeError('fillUint16View: targetUint16Array must be a Uint16Array');
       }
-      checkIndex(index);
+      const { start, len } = stringRange(index);
       if (bufferIsDetachedOrDetachedZero(targetUint16Array.buffer)) {
         throw new WxPoolViewError('fillUint16View: target Uint16Array backing buffer is detached', { code: 'WX_POOL_DETACHED' });
       }
-      const start = offsets[index];
-      const len = offsets[index + 1] - start;
       if (!Number.isInteger(offset) || offset < 0 || offset > targetUint16Array.length || len > targetUint16Array.length - offset) {
         throw new RangeError(`fillUint16View: cannot write ${len} code units at offset ${offset} of target length ${targetUint16Array.length}`);
       }
@@ -430,13 +483,11 @@ export function createUtf16StringPoolReader(input, options = undefined) {
       return len;
     },
     materializeString(index) {
-      checkIndex(index);
+      const { start, end } = stringRange(index);
       if (cacheCapacity > 0) {
         const cached = lru.get(index);
         if (cached !== undefined) return cached;
       }
-      const start = offsets[index];
-      const end = offsets[index + 1];
       if (end === start) return '';
       const parts = [];
       for (let pos = start; pos < end; pos += CHUNK_SIZE) {

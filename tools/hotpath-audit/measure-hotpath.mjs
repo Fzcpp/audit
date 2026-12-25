@@ -220,7 +220,14 @@ export function buildDefaultBenchmarks(auditRoot = AUDIT_ROOT) {
 }
 
 export function percentile(sortedValues, p) {
-  if (!Array.isArray(sortedValues) || sortedValues.length === 0) return 0;
+  if (!Array.isArray(sortedValues)) throw new TypeError('percentile: values must be an array');
+  if (sortedValues.length === 0) throw new TypeError('percentile: cannot compute a percentile of an empty sample set');
+  if (typeof p !== 'number' || !Number.isFinite(p) || p < 0 || p > 1) throw new RangeError(`percentile: p must be a finite number in [0, 1], got ${p}`);
+  for (let i = 0; i < sortedValues.length; i += 1) {
+    const v = sortedValues[i];
+    if (typeof v !== 'number' || !Number.isFinite(v)) throw new TypeError(`percentile: sample ${i} is not a finite number: ${v}`);
+    if (i > 0 && v < sortedValues[i - 1]) throw new TypeError('percentile: values must be sorted ascending');
+  }
   const n = sortedValues.length;
   if (n === 1) return sortedValues[0];
   const pos = (n - 1) * p;
@@ -228,6 +235,24 @@ export function percentile(sortedValues, p) {
   const hi = Math.ceil(pos);
   if (lo === hi) return sortedValues[lo];
   return sortedValues[lo] + (sortedValues[hi] - sortedValues[lo]) * (pos - lo);
+}
+
+export function validateMeasureOptions(options = {}) {
+  const iterations = Math.floor(options.iterations ?? DEFAULT_MEASURE_OPTIONS.iterations);
+  const warmupBatches = Math.floor(options.warmupBatches ?? DEFAULT_MEASURE_OPTIONS.warmupBatches);
+  const batches = Math.floor(options.batches ?? DEFAULT_MEASURE_OPTIONS.batches);
+  if (!Number.isFinite(iterations) || iterations < 1) throw new RangeError(`iterations must be a finite integer >= 1, got ${options.iterations}`);
+  if (!Number.isFinite(warmupBatches) || warmupBatches < 0) throw new RangeError(`warmupBatches must be a finite integer >= 0, got ${options.warmupBatches}`);
+  if (!Number.isFinite(batches) || batches < 3) throw new RangeError(`batches must be a finite integer >= 3, got ${options.batches}`);
+  return { iterations, warmupBatches, batches };
+}
+
+export function validateMemoryOptions(options = {}) {
+  const semiSpaceSizeMb = Number(options.semiSpaceSizeMb ?? DEFAULT_MEASURE_OPTIONS.semiSpaceSizeMb);
+  const maxOldSpaceSizeMb = Number(options.maxOldSpaceSizeMb ?? DEFAULT_MEASURE_OPTIONS.maxOldSpaceSizeMb);
+  if (!Number.isFinite(semiSpaceSizeMb) || semiSpaceSizeMb <= 0) throw new RangeError(`semiSpaceSizeMb must be a positive finite number, got ${options.semiSpaceSizeMb}`);
+  if (!Number.isFinite(maxOldSpaceSizeMb) || maxOldSpaceSizeMb <= 0) throw new RangeError(`maxOldSpaceSizeMb must be a positive finite number, got ${options.maxOldSpaceSizeMb}`);
+  return { semiSpaceSizeMb, maxOldSpaceSizeMb };
 }
 
 function median(values) {
@@ -261,13 +286,15 @@ export function makeFullGcCleaner(globalObj = globalThis) {
   };
 }
 
+let measureHotpathActive = false;
+
 export async function measureHotpath(target, options = {}) {
   const fn = typeof target === 'function' ? target : target && target.fn;
   if (typeof fn !== 'function') throw new TypeError('measureHotpath: target must be a function or { fn }');
+  if (measureHotpathActive) throw new Error('measureHotpath: concurrent invocations are not supported (the global JSON.stringify hook would be clobbered)');
   const name = options.name || (typeof target === 'object' && target.name) || fn.name || '<anonymous>';
-  const iterations = Math.max(1, Math.floor(options.iterations ?? DEFAULT_MEASURE_OPTIONS.iterations));
-  const warmupBatches = Math.max(0, Math.floor(options.warmupBatches ?? DEFAULT_MEASURE_OPTIONS.warmupBatches));
-  const batches = Math.max(3, Math.floor(options.batches ?? DEFAULT_MEASURE_OPTIONS.batches));
+  const { iterations, warmupBatches, batches } = validateMeasureOptions(options);
+  measureHotpathActive = true;
   const globalObj = options.globalObject || globalThis;
   const jsonRef = globalObj.JSON;
   const origStringify = jsonRef.stringify;
@@ -426,6 +453,7 @@ export async function measureHotpath(target, options = {}) {
   } finally {
     jsonRef.stringify = origStringify;
     if (gcObserver) gcObserver.disconnect();
+    measureHotpathActive = false;
   }
 }
 
@@ -491,8 +519,8 @@ export function buildSupplementaryProbes(auditRoot = AUDIT_ROOT) {
 
 export async function runWorkerSuite(options = {}) {
   const auditRoot = path.resolve(options.auditRoot || AUDIT_ROOT);
-  const semiSpaceMb = Number(options.semiSpaceSizeMb ?? DEFAULT_MEASURE_OPTIONS.semiSpaceSizeMb);
-  const maxOldSpaceMb = Number(options.maxOldSpaceSizeMb ?? DEFAULT_MEASURE_OPTIONS.maxOldSpaceSizeMb);
+  const { semiSpaceSizeMb: semiSpaceMb, maxOldSpaceSizeMb: maxOldSpaceMb } = validateMemoryOptions(options);
+  validateMeasureOptions(options);
   const list = options.benchmarks || buildDefaultBenchmarks(auditRoot);
   const runOne = async (bench) => {
     const prepared = await bench.setup();
@@ -555,18 +583,22 @@ export async function runWorkerSuite(options = {}) {
 }
 
 function buildChildExecFlags(options = {}) {
-  const semiMb = Number(options.semiSpaceSizeMb ?? DEFAULT_MEASURE_OPTIONS.semiSpaceSizeMb);
-  const oldMb = Number(options.maxOldSpaceSizeMb ?? DEFAULT_MEASURE_OPTIONS.maxOldSpaceSizeMb);
+  const { semiSpaceSizeMb: semiMb, maxOldSpaceSizeMb: oldMb } = validateMemoryOptions(options);
   const flags = [
     '--expose-gc',
     `--max-semi-space-size=${semiMb}`,
     `--min-semi-space-size=${semiMb}`,
   ];
-  if (Number.isFinite(oldMb) && oldMb > 0) flags.push(`--max-old-space-size=${oldMb}`);
+  flags.push(`--max-old-space-size=${oldMb}`);
   return flags;
 }
 
 export function runBenchmarkSuite(options = {}) {
+  validateMemoryOptions(options);
+  validateMeasureOptions(options);
+  if (options.benchmarks !== undefined && !options.runInProcess) {
+    throw new Error('runBenchmarkSuite: options.benchmarks cannot cross into the child process (functions/setup are not serializable); pass runInProcess: true to run function benchmarks in-process, or use benchmarksFile for serializable definitions');
+  }
   const needGc = typeof globalThis.gc !== 'function' || options.forceChildProcess !== false;
   if (options.runInProcess || (!needGc && process.argv.includes('--worker'))) {
     return runWorkerSuite(options);

@@ -151,6 +151,12 @@ export function buildContainer(sectionsOrOptions, maybeOptions = {}) {
     else if (elementStride > 0 && byteLength % elementStride === 0) elementCount = byteLength / elementStride;
     else elementCount = byteLength;
 
+    if (elementStride > 0 && elementCount * elementStride !== byteLength && options.allowInconsistentStrideCount !== true) {
+      throw new RangeError(
+        `buildContainer: section[${index}] elementCount (${elementCount}) * elementStride (${elementStride}) = ${elementCount * elementStride} does not match byteLength ${byteLength}`,
+      );
+    }
+
     return { sectionType, flags: sectionFlags, elementStride, elementCount, byteLength, raw };
   });
 

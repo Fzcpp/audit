@@ -1,0 +1,32 @@
+# CODEOWNERS — 路径分工占位（第一阶段）
+#
+# 路径写法以内层仓 Fzcpp/audit 仓库根为准（src/**、tools/**、test/**）。
+# 同步到外层 tower 仓时整体位于 audit/ 前缀之下（audit/src/** 等价）。
+#
+# 第一阶段为单 owner 占位：全部路径归 @Fzcpp，作用是先行声明评审归属与
+# 分工边界。待引入独立 bot/评审账号后，再按模块拆分到具体 reviewer，
+# 并配合分支保护升级为「CODEOWNERS 评审 + 原生 Approve」双人评审门
+# （详见 tools/pr-gate/README.md 合并队列准入条件）。
+
+# 运行时源码
+/src/        @Fzcpp
+
+# 离线工具（含 pr-gate 门禁脚本）
+/tools/      @Fzcpp
+
+# 测试
+/test/       @Fzcpp
+
+# 自有 Rust crate 与内核绑定
+/crates/     @Fzcpp
+/kernel/     @Fzcpp
+
+# CI 与模板（本文件所在）
+/.github/    @Fzcpp
+
+# 文档与报告（只放行显式评审，禁止顺手混入生成产物）
+/docs/       @Fzcpp
+/reports/    @Fzcpp
+
+# 兜底默认 owner
+*            @Fzcpp

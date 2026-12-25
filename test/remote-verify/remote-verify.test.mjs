@@ -33,6 +33,7 @@ import {
 import {
   HELP_TEXT,
   buildRemoteSetupScript,
+  buildSkippedReport,
   parseArgs,
   renderMarkdownReport,
 } from '../../tools/remote-verify/run-remote-verify.mjs';
@@ -234,6 +235,28 @@ test('redactSensitive removes passwords, tokens, bearer headers, private keys, s
   assertNoCredentials(serialized);
 
   assert.throws(() => assertNoCredentials('token = "ghp_1234567890abcdefghijklmno"'));
+  // Keys that merely contain a credential word must not leak plaintext, and
+  // values shared between paths must be fully redacted (aliases and DAGs).
+  const aliased = redactSensitive({
+    user_credentials: 'hunter2secret',
+    'api-key': 'sk-ABCDEFGHIJKLMNOPQRSTUVWXYZ1234',
+    passwd: 'hunter2secret',
+  });
+  assert.equal(aliased.user_credentials, '[REDACTED]');
+  assert.equal(aliased['api-key'], '[REDACTED]');
+  assert.equal(aliased.passwd, '[REDACTED]');
+  const shared = { token: 'ghp_1234567890abcdefghijklmno', plain: 'value-ok' };
+  const dag = redactSensitive({ first: shared, second: shared });
+  assert.equal(dag.second.plain, 'value-ok');
+  assert.equal(containsCredentialPattern(JSON.stringify(dag)), false);
+  assert.equal(containsCredentialPattern('passwd=hunter2secret'), true);
+  assert.equal(containsCredentialPattern('sshpass -p hunter2secret run'), true);
+  // A true cycle is still collapsed without recursing forever.
+  const cyclic = { plain: 'value-ok' };
+  cyclic.self = cyclic;
+  const cyclicClean = redactSensitive(cyclic);
+  assert.equal(cyclicClean.plain, 'value-ok');
+  assert.equal(cyclicClean.self, '[CIRCULAR]');
 });
 
 test('validateRemoteWorkDir and buildRemoteCleanupCommand accept only ~/audit-work/m84-remote subtree', () => {
@@ -275,6 +298,21 @@ test('validateRemoteWorkDir and buildRemoteCleanupCommand accept only ~/audit-wo
     assert.equal(cmd.command, undefined);
   }
 
+  // Nested subdirectories of every allowed form must be accepted; a
+  // trailing dot in the last segment must not be mistaken for a dot segment.
+  for (const good of [
+    '~/audit-work/m84-remote/run-1/sub_2/deeper-3',
+    '/home/ubuntu/audit-work/m84-remote/run-1/sub_2',
+    '~/audit-work/m84-remote/a.',
+    '~/audit-work/m84-remote/a..',
+  ]) {
+    assert.equal(validateRemoteWorkDir(good).ok, true, good);
+    assert.equal(buildRemoteCleanupCommand(good).ok, true, good);
+  }
+  // The upload root itself has no subdirectories.
+  assert.equal(validateRemoteWorkDir('~/audit-work/m84-remote-upload/sub').ok, false);
+  assert.equal(validateRemoteWorkDir('/home/ubuntu/audit-work/m84-remote-upload/sub').ok, false);
+
   const setup = buildRemoteSetupScript('~/audit-work/m84-remote/run-test');
   assert.equal(setup.includes('\r'), false);
   assert.ok(setup.includes('set -eu'));
@@ -296,6 +334,13 @@ test('parseArgs defaults, flags, validation and --help dry-run via CLI', () => {
 
   assert.throws(() => parseArgs(['--host', 'bad host; rm -rf /']));
   assert.throws(() => parseArgs(['--remote-dir', '/tmp']));
+  // A value-taking flag without a value must fail honestly instead of
+  // silently storing undefined (which later crashes mkdir/write).
+  assert.throws(() => parseArgs(['--out-dir']));
+  assert.throws(() => parseArgs(['--out-dir=']));
+  assert.throws(() => parseArgs(['--host']));
+  // Unknown flags must be rejected even when --help is also present.
+  assert.throws(() => parseArgs(['--help', '--bogus-flag']));
 
   const cli = spawnSync(process.execPath, [path.join(TOOLS_DIR, 'run-remote-verify.mjs'), '--help'], {
     encoding: 'utf8',
@@ -305,6 +350,23 @@ test('parseArgs defaults, flags, validation and --help dry-run via CLI', () => {
   assert.equal(cli.stdout, HELP_TEXT);
   assert.match(cli.stdout, /--host <alias>/);
   assert.match(cli.stdout, /--keep-remote/);
+});
+
+test('parseArgs remote opt-in gate: defaults off, --remote/--no-remote toggle, env AUDIT_REMOTE_VERIFY=1 enables', () => {
+  const savedEnv = process.env.AUDIT_REMOTE_VERIFY;
+  try {
+    delete process.env.AUDIT_REMOTE_VERIFY;
+    assert.equal(parseArgs([]).remote, false, 'no opt-in must default to not contacting the remote');
+    assert.equal(parseArgs(['--remote']).remote, true);
+    assert.equal(parseArgs(['--remote', '--no-remote']).remote, false);
+    assert.equal(parseArgs(['--no-remote', '--remote']).remote, true);
+    process.env.AUDIT_REMOTE_VERIFY = '1';
+    assert.equal(parseArgs([]).remote, true, 'AUDIT_REMOTE_VERIFY=1 is an explicit opt-in');
+    assert.equal(parseArgs(['--no-remote']).remote, false, 'explicit --no-remote overrides the env opt-in');
+  } finally {
+    if (savedEnv === undefined) delete process.env.AUDIT_REMOTE_VERIFY;
+    else process.env.AUDIT_REMOTE_VERIFY = savedEnv;
+  }
 });
 
 test('orchestration source files use LF only, no eval(/new Function, and orchestrator spawns ssh/scp with BatchMode', () => {
@@ -322,7 +384,12 @@ test('orchestration source files use LF only, no eval(/new Function, and orchest
     assert.equal(raw.includes('\r'), false, `${rel} must use LF only`);
     assert.equal(raw.includes('eval('), false, `${rel} must not contain eval(`);
     assert.equal(raw.includes('new Function'), false, `${rel} must not contain new Function`);
-    assert.equal(raw.includes('sshpass'), false, `${rel} must not contain sshpass usage`);
+    // The password-helper pattern name may appear only as a credential
+    // detector in lib/common.mjs, never as a spawned command.
+    if (rel !== 'lib/common.mjs') {
+      assert.equal(raw.includes('sshpass'), false, `${rel} must not contain sshpass usage`);
+    }
+    assert.equal(/spawn\w*\([^)]*sshpass/.test(raw), false, `${rel} must not spawn sshpass`);
   }
   const orch = fs.readFileSync(path.join(TOOLS_DIR, 'run-remote-verify.mjs'), 'utf8');
   assert.ok(orch.includes("'-o', 'BatchMode=yes'"));
@@ -369,6 +436,22 @@ test('boxesToSnapshot and compareBoxSnapshots detect bit differences and exact p
   assert.equal(cmp.equal, false);
   assert.equal(cmp.bitExact, false);
   assert.ok(cmp.maxAbsError > 0);
+  // Empty snapshots never prove parity, and one-sided boxes break equality.
+  assert.equal(compareBoxSnapshots({}, {}).bitExact, false);
+  assert.equal(compareBoxSnapshots({}, {}).equal, false);
+  assert.equal(compareBoxSnapshots(a, {}).bitExact, false);
+  // Missing or malformed columns compare as NaN, never as an exact match.
+  const shortRow = compareBoxSnapshots({ r: [0, 0, 100] }, b);
+  assert.equal(shortRow.bitExact, false);
+  const nanRow = compareBoxSnapshots({ r: [NaN, 0, 100, 40, 0, 0, 100, 40, 14, 2] }, a);
+  assert.equal(nanRow.bitExact, false);
+  // Duplicate keys in boxesToSnapshot must not silently overwrite each other.
+  assert.throws(() => boxesToSnapshot({
+    nodeKeys: ['r', 'r'], x: [0, 1], y: [0, 0], w: [1, 1], h: [1, 1],
+    contentX: [0, 0], contentY: [0, 0], contentW: [1, 1], contentH: [1, 1],
+    baselineY: [0, 0], lineCount: [1, 1],
+  }));
+  assert.throws(() => boxesToSnapshot({ nodeKeys: ['r'] }));
 });
 
 test('buildDeltaPlan + buildCleanDescriptorFromPlan and real wasm runKernelCoreVerification pass 100 deltas in Node', async () => {
@@ -414,3 +497,137 @@ test('renderMarkdownReport renders valid Chinese markdown from minimal report an
   assert.match(md, /M84 远端 Linux Chromium 自有内核与字体度量验证报告/);
   assertNoCredentials(md);
 });
+
+test('renderMarkdownReport never fabricates pass evidence for skipped or fatal reports', () => {
+  const skippedMd = renderMarkdownReport({
+    skipped: true,
+    reason: 'remote verification not explicitly enabled',
+    overallPass: false,
+    generatedAt: '2026-12-25T00:00:00.000Z',
+    gitCommit: 'abc123',
+    environment: { hostAlias: 'audit-tencent' },
+    browserFindings: [],
+    remoteCleanup: { keptRemote: false, validationOk: false },
+  });
+  assert.match(skippedMd, /SKIP/);
+  assert.equal(skippedMd.includes('全部通过 **'), false);
+  assert.equal(skippedMd.includes('未发现 M71'), false);
+  assert.equal(skippedMd.includes('0**（公开仓'), false);
+  assert.equal(skippedMd.includes('undefined'), false, 'skipped markdown must not print undefined evidence');
+
+  const fatalMd = renderMarkdownReport({
+    fatalError: 'Remote runner did not produce structured JSON result',
+    overallPass: false,
+    generatedAt: '2026-12-25T00:00:00.000Z',
+    gitCommit: 'abc123',
+    environment: { hostAlias: 'audit-tencent' },
+    browserFindings: [],
+    remoteCleanup: { keptRemote: false, validationOk: false },
+  });
+  assert.match(fatalMd, /FAIL/);
+  assert.equal(fatalMd.includes('全部通过 **'), false);
+  assert.equal(fatalMd.includes('未发现 M71'), false);
+  assert.equal(fatalMd.includes('0**（公开仓'), false);
+  assert.equal(fatalMd.includes('undefined'), false, 'fatal markdown must not print undefined evidence');
+
+  // Section 6 must not claim remote transfer/cleanup that never happened.
+  const skippedS6 = skippedMd.split('## 6.')[1] || '';
+  assert.equal(skippedS6.includes('传输 tar 包'), false, 'skipped section 6 must not claim a tar transfer happened');
+  assert.equal(skippedS6.includes('已清理'), false, 'skipped section 6 must not claim the remote temp dir was cleaned');
+  assert.match(skippedS6, /未连接远端/);
+  assert.match(skippedS6, /未执行/);
+
+  const fatalS6 = fatalMd.split('## 6.')[1] || '';
+  assert.equal(fatalS6.includes('传输 tar 包'), false, 'fatal section 6 must not claim a tar transfer happened');
+  assert.equal(fatalS6.includes('已清理'), false, 'fatal section 6 must not claim cleanup when validation did not pass');
+  assert.match(fatalS6, /不声称/);
+
+  // The real fatalReport shape carries no remoteCleanup at all (no-result branch).
+  const fatalNoCleanupMd = renderMarkdownReport({
+    fatalError: 'Remote runner did not produce structured JSON result',
+    overallPass: false,
+    generatedAt: '2026-12-25T00:00:00.000Z',
+    gitCommit: 'abc123',
+    environment: { hostAlias: 'audit-tencent' },
+    browserFindings: [],
+  });
+  const fatalNoCleanupS6 = fatalNoCleanupMd.split('## 6.')[1] || '';
+  assert.equal(fatalNoCleanupMd.includes('undefined'), false, 'fatal report without remoteCleanup must not print undefined');
+  assert.equal(fatalNoCleanupS6.includes('已清理'), false);
+  assert.equal(fatalNoCleanupS6.includes('传输 tar 包'), false);
+});
+
+test('parseNodeTestSummary keeps counters honest when counts are missing or duplicated', () => {
+  assert.deepEqual(extractSummaryCounts('plain output without counters'), {
+    tests: 0, pass: 0, fail: 0, skipped: 0, cancelled: 0, todo: 0,
+  });
+  const duplicated = [
+    'ℹ tests 10', 'ℹ tests 99',
+    'ℹ pass 8', 'ℹ pass 0',
+    'ℹ fail 2', 'ℹ fail 0',
+    'ℹ cancelled 0', 'ℹ skipped 1', 'ℹ todo 0',
+  ].join('\n');
+  assert.deepEqual(extractSummaryCounts(duplicated), {
+    tests: 10, pass: 8, fail: 2, skipped: 1, cancelled: 0, todo: 0,
+  });
+  const zeroByDefault = [
+    'ℹ tests 10', 'ℹ pass 10', 'ℹ fail 0',
+    'ℹ cancelled 0', 'ℹ skipped 0', 'ℹ todo 0',
+  ].join('\n');
+  assert.deepEqual(extractSummaryCounts(zeroByDefault), {
+    tests: 10, pass: 10, fail: 0, skipped: 0, cancelled: 0, todo: 0,
+  });
+});
+
+test('buildSkippedReport produces the honest skipped shape the renderer expects', () => {
+  const report = buildSkippedReport({ host: 'audit-tencent' }, 'abc123');
+  assert.equal(report.skipped, true);
+  assert.equal(report.overallPass, false);
+  assert.equal(report.gitCommit, 'abc123');
+  assert.equal(report.environment.hostAlias, 'audit-tencent');
+  assert.equal('remoteCleanup' in report, false, 'a report that never contacted the host must not carry cleanup claims');
+  assert.match(report.reason, /not explicitly enabled/);
+  const md = renderMarkdownReport(report);
+  assert.match(md, /SKIP/);
+  assert.equal(md.includes('undefined'), false);
+});
+
+test('CLI without opt-in writes an honest SKIP report to --out-dir and never contacts the host', () => {
+  const outDir = makeTempRoot('m84-skip-out-');
+  try {
+    const env = { ...process.env };
+    delete env.AUDIT_REMOTE_VERIFY;
+    const cli = spawnSync(process.execPath, [path.join(TOOLS_DIR, 'run-remote-verify.mjs'), '--out-dir', outDir], {
+      encoding: 'utf8',
+      timeout: 15000,
+      env,
+    });
+    assert.equal(cli.status, 0, cli.stderr);
+    const report = JSON.parse(fs.readFileSync(path.join(outDir, 'linux-chromium-results.json'), 'utf8'));
+    assert.equal(report.skipped, true);
+    assert.equal(report.overallPass, false);
+    assert.equal('remoteCleanup' in report, false);
+    const md = fs.readFileSync(path.join(outDir, 'REMOTE-VERIFY-REPORT.md'), 'utf8');
+    assert.match(md, /SKIP（未显式启用远端验证/);
+    assert.equal(md.includes('undefined'), false);
+    const s6 = md.split('## 6.')[1] || '';
+    assert.equal(s6.includes('传输 tar 包'), false);
+    assert.equal(s6.includes('已清理'), false);
+  } finally {
+    fs.rmSync(outDir, { recursive: true, force: true });
+  }
+});
+
+test('CLI --remote is accepted as an explicit opt-in (parse-only, never connects in test)', () => {
+  assert.equal(parseArgs(['--remote']).remote, true);
+  assert.equal(parseArgs(['--remote', '--out-dir', '/tmp/m84-out']).remote, true);
+  assert.throws(() => parseArgs(['--remote', '--bogus-flag']));
+});
+
+function extractSummaryCounts(text) {
+  const summary = parseNodeTestSummary(text);
+  return {
+    tests: summary.tests, pass: summary.pass, fail: summary.fail,
+    skipped: summary.skipped, cancelled: summary.cancelled, todo: summary.todo,
+  };
+}

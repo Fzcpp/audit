@@ -719,7 +719,7 @@ export function computeWindowValid(record = {}) {
   add('contextsOpenAtEnd', isZero(record.contextsOpenAtEnd), record.contextsOpenAtEnd, 0);
   add('foreignChromeMax', isZero(record.foreignChromeMax), record.foreignChromeMax, 0);
   add('foreignProbeInvalid', isFalse(record.foreignProbeInvalid), record.foreignProbeInvalid, false);
-  add('foreignLockDetected', record.foreignLockDetected !== true, record.foreignLockDetected, false);
+  add('foreignLockDetected', isFalse(record.foreignLockDetected), record.foreignLockDetected, false);
   add('scriptExitCode', isZero(record.scriptExitCode), record.scriptExitCode, 0);
   add('fatalError', isFalse(record.fatalError), record.fatalError, false);
   add('pageErrorsTotal', isZero(record.pageErrorsTotal), record.pageErrorsTotal, 0);

@@ -489,6 +489,61 @@ function chooseNodeDescriptor(entries) {
   return best;
 }
 
+function compareOrderPaths(a, b) {
+  const count = Math.min(a.length, b.length);
+  for (let i = 0; i < count; i += 1) {
+    if (a[i] !== b[i]) return a[i] - b[i];
+  }
+  return a.length - b.length;
+}
+
+function fallbackTextPassPath(entry, entries) {
+  let candidatePath = entry.orderPath;
+  let resolved = null;
+  while (true) {
+    const bucket = entries.filter((e) => e !== entry && e.explicitBarrier === null
+      && !e.isTextPass && samePath(e.orderPath, candidatePath));
+    if (bucket.some((e) => e.zValue >= 0 || (entry.zValue !== 0 && e.zValue === entry.zValue))) {
+      resolved = candidatePath;
+      break;
+    }
+    if (candidatePath.length === 0) break;
+    candidatePath = candidatePath.slice(0, -1);
+  }
+  return resolved || entry.orderPath;
+}
+
+// Follows the hostId chain to its terminal so chained textPass hosts resolve to the
+// ultimate host path regardless of input order. Cycles resolve to the
+// lexicographically smallest orderPath in the cycle, keeping the result
+// permutation-invariant.
+function resolveTextPassEffectivePath(entry, entries, byId) {
+  if (entry.hostPath) return entry.hostPath;
+  if (entry.hostId === null) return fallbackTextPassPath(entry, entries);
+  const chain = [entry];
+  const seen = new Set([entry]);
+  let cur = entry;
+  while (cur.hostId !== null && !cur.hostPath) {
+    const host = byId.get(`${typeof cur.hostId}:${String(cur.hostId)}`);
+    if (!host) break;
+    if (seen.has(host)) {
+      const cycle = chain.slice(chain.indexOf(host));
+      let best = cycle[0].orderPath;
+      for (const member of cycle) {
+        if (compareOrderPaths(member.orderPath, best) < 0) best = member.orderPath;
+      }
+      return best;
+    }
+    chain.push(host);
+    seen.add(host);
+    cur = host;
+    if (!cur.isTextPass) break;
+  }
+  if (cur.hostPath) return cur.hostPath;
+  if (!cur.isTextPass) return cur.orderPath;
+  return fallbackTextPassPath(cur, entries);
+}
+
 function prepareSortMetadata(entries) {
   const nodeBuckets = new Map();
   const byId = new Map();
@@ -499,32 +554,10 @@ function prepareSortMetadata(entries) {
 
   // Resolve textPass effective path: textPass belongs to its host node even when
   // its orderPath is the host path or collides with a negative-z child path.
+  // Host chains resolve transitively so the outcome never depends on input order.
   for (const entry of entries) {
     if (!entry.isTextPass) continue;
-    if (entry.hostPath) {
-      entry.effectivePath = entry.hostPath;
-      continue;
-    }
-    if (entry.hostId !== null) {
-      const host = byId.get(`${typeof entry.hostId}:${String(entry.hostId)}`);
-      if (host) {
-        entry.effectivePath = host.effectivePath || host.orderPath;
-        continue;
-      }
-    }
-    let candidatePath = entry.orderPath;
-    let resolved = null;
-    while (true) {
-      const bucket = entries.filter((e) => e !== entry && e.explicitBarrier === null
-        && !e.isTextPass && samePath(e.orderPath, candidatePath));
-      if (bucket.some((e) => e.zValue >= 0 || (entry.zValue !== 0 && e.zValue === entry.zValue))) {
-        resolved = candidatePath;
-        break;
-      }
-      if (candidatePath.length === 0) break;
-      candidatePath = candidatePath.slice(0, -1);
-    }
-    entry.effectivePath = resolved || entry.orderPath;
+    entry.effectivePath = resolveTextPassEffectivePath(entry, entries, byId);
   }
 
   for (const entry of entries) {
@@ -624,14 +657,18 @@ export function compareDrawItems(a, b) {
     throw new TypeError('compareDrawItems: expected two item objects');
   }
   const make = (raw, index) => {
-    const id = raw.id !== undefined ? normalizeId(raw.id, `compareDrawItems[${index}].id`) : index;
+    const id = raw.id !== undefined ? normalizeId(raw.id, `compareDrawItems[${index}].id`) : 0;
     const positioned = raw.positioned === undefined ? false : requireBoolean(raw.positioned, `compareDrawItems[${index}].positioned`);
-    const orderPath = normalizeOrderPath(raw.orderPath, `compareDrawItems[${index}].orderPath`, index);
+    const orderPath = normalizeOrderPath(raw.orderPath, `compareDrawItems[${index}].orderPath`, 0);
     const zInfo = normalizeZInfo(raw, `compareDrawItems[${index}]`);
     const subOrder = raw.subOrder === undefined ? 0 : requireFiniteNumber(raw.subOrder, `compareDrawItems[${index}].subOrder`);
     const explicitSeq = raw.dfsIndex !== undefined ? requireFiniteNumber(raw.dfsIndex, 'dfsIndex')
       : (raw.localOrder !== undefined ? requireFiniteNumber(raw.localOrder, 'localOrder') : null);
     const numericPath = typeof raw.orderPath === 'number' ? requireFiniteNumber(raw.orderPath, 'orderPath') : null;
+    const hostPath = raw.hostPath !== undefined && raw.hostPath !== null
+      ? normalizeOrderPath(raw.hostPath, `compareDrawItems[${index}].hostPath`, 0) : null;
+    const hostId = raw.hostId !== undefined && raw.hostId !== null
+      ? normalizeId(raw.hostId, `compareDrawItems[${index}].hostId`) : null;
     return {
       raw,
       inputIndex: index,
@@ -647,8 +684,8 @@ export function compareDrawItems(a, b) {
       explicitBarrier: null,
       explicitSeq,
       sequenceOrder: explicitSeq !== null ? explicitSeq : numericPath,
-      hostPath: null,
-      hostId: null,
+      hostPath,
+      hostId,
     };
   };
   const ea = make(a, 0);
@@ -692,6 +729,30 @@ function explicitBarrierCommand(barrierKind, island, extra) {
   return cmd;
 }
 
+function cloneSnapshotValue(value, seen = new Map()) {
+  if (value === null || typeof value !== 'object') return value;
+  if (seen.has(value)) return seen.get(value);
+  if (Array.isArray(value)) {
+    const out = [];
+    seen.set(value, out);
+    for (const entry of value) out.push(cloneSnapshotValue(entry, seen));
+    return out;
+  }
+  if (ArrayBuffer.isView(value)) return Array.from(value);
+  const proto = Object.getPrototypeOf(value);
+  if (proto !== Object.prototype && proto !== null) return value;
+  const out = {};
+  seen.set(value, out);
+  for (const k of Object.keys(value)) out[k] = cloneSnapshotValue(value[k], seen);
+  return out;
+}
+
+function snapshotItem(raw) {
+  const out = {};
+  for (const k of Object.keys(raw)) out[k] = cloneSnapshotValue(raw[k]);
+  return out;
+}
+
 function buildDrawCommand(kind, entries, packed, island, arrayMode) {
   const keyInfo = unpackBatchKey(packed);
   const slots = new Array(entries.length);
@@ -715,7 +776,7 @@ function buildDrawCommand(kind, entries, packed, island, arrayMode) {
     passIslandId: island ? island.passIslandId : 0,
     count: entries.length,
     instanceIndices,
-    items: entries.map((entry) => entry.raw),
+    items: entries.map((entry) => snapshotItem(entry.raw)),
   };
 }
 

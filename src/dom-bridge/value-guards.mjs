@@ -170,6 +170,9 @@ function isHtmlDocumentNode(node) {
 }
 
 export function attrKeyFor(node, name) {
+  if (typeof name === 'symbol') {
+    throw new TypeError('attribute name must not be a Symbol');
+  }
   return isHtmlDocumentNode(node) ? asciiLower(name) : String(name);
 }
 
@@ -179,6 +182,33 @@ function getAttrs(node) {
     node.attrs = {};
   }
   return node.attrs;
+}
+
+// Plain assignment `attrs['__proto__'] = v` invokes the inherited setter and
+// silently drops string values; defineProperty always lands an own entry.
+// Ordinary keys go through Reflect.set so host Proxy set traps stay observable
+// (mutation-observer shims wrap `attrs` in a Proxy whose set trap is the
+// record channel); only '__proto__' needs the defineProperty path because
+// the inherited setter would swallow the write.
+export function setOwnAttr(attrs, key, value) {
+  if (key === '__proto__') {
+    Object.defineProperty(attrs, key, {
+      value,
+      writable: true,
+      enumerable: true,
+      configurable: true,
+    });
+  } else {
+    Reflect.set(attrs, key, value);
+  }
+  return attrs;
+}
+
+export function toGuardedString(value, what = 'attribute value') {
+  if (typeof value === 'symbol') {
+    throw new TypeError(`setAttributeGuarded: ${what} must not be a Symbol`);
+  }
+  return String(value);
 }
 
 export function hasOwnAttr(node, key) {
@@ -340,6 +370,12 @@ function normalizeAttrDep(raw, ctx) {
   return null;
 }
 
+function builtinAttrKind(key) {
+  return Object.prototype.hasOwnProperty.call(DEFAULT_ATTRIBUTE_CSS_DEPENDENCIES, key)
+    ? DEFAULT_ATTRIBUTE_CSS_DEPENDENCIES[key].kind
+    : undefined;
+}
+
 function lookupAttrDependency(key, ctx, node) {
   const depSource = ctx && (ctx.attrDependencies || ctx.attributeDependencies);
   if (depSource && typeof depSource.get === 'function' && depSource.has(key)) {
@@ -349,7 +385,9 @@ function lookupAttrDependency(key, ctx, node) {
     const custom = normalizeAttrDep(depSource[key], ctx);
     if (custom) return custom;
   }
-  const builtin = DEFAULT_ATTRIBUTE_CSS_DEPENDENCIES[key];
+  const builtin = Object.prototype.hasOwnProperty.call(DEFAULT_ATTRIBUTE_CSS_DEPENDENCIES, key)
+    ? DEFAULT_ATTRIBUTE_CSS_DEPENDENCIES[key]
+    : undefined;
   if (builtin && builtin.props.length === 0 && builtin.kind !== 'style') {
     return { dirty: 'none', layout: false, paint: false, style: false, inherited: false, hasVar: false, props: [], layoutProps: [], kind: builtin.kind, needsMatch: key !== 'title' && key !== 'tabindex' };
   }
@@ -482,7 +520,7 @@ function resolveSelectorAwareImpact(key, baseImpact, kind, node, ctx, changedKey
     return { ...baseImpact, kind: baseImpact.kind || kind };
   }
 
-  if (attrReferenced && (kind === 'data' || kind === 'aria') && rules.length === 0) {
+  if (attrReferenced && (kind === 'data' || kind === 'aria') && (!rules || rules.length === 0)) {
     return { dirty: 'style', layout: false, paint: false, style: true, inherited: false, hasVar: false, props: [], layoutProps: [], kind };
   }
 
@@ -491,7 +529,7 @@ function resolveSelectorAwareImpact(key, baseImpact, kind, node, ctx, changedKey
   let paint = false;
   const layoutPropNames = new Set();
 
-  for (const rule of rules) {
+  for (const rule of rules || []) {
     const affectsLayout = ruleAffectsLayout(rule, ctx);
     const beforeMatch = beforeSnapshot ? matchesBeforeSnapshot(node, rule, beforeSnapshot, changedKeyList, kind) : false;
     const afterMatch = ruleMatches(node, rule, ctx, changedKeyList);
@@ -602,7 +640,7 @@ export function classifyCssProperties(props, ctx = {}) {
 
 export function classifyAttributeChange(node, name, ctx = {}) {
   const key = attrKeyFor(node, name);
-  const kind = key === 'class' ? 'class' : (key.startsWith('data-') ? 'data' : (key.startsWith('aria-') ? 'aria' : (DEFAULT_ATTRIBUTE_CSS_DEPENDENCIES[key] ? DEFAULT_ATTRIBUTE_CSS_DEPENDENCIES[key].kind : 'attr')));
+  const kind = key === 'class' ? 'class' : (key.startsWith('data-') ? 'data' : (key.startsWith('aria-') ? 'aria' : (builtinAttrKind(key) || 'attr')));
   const base = lookupAttrDependency(key, ctx, node);
   return resolveSelectorAwareImpact(key, { ...base, kind }, kind, node, ctx, [key, kind === 'class' ? '.class' : `[${key}]`], null);
 }
@@ -752,7 +790,7 @@ function applyAttributeValue(node, key, strValue, isBooleanAttr, ctx = {}) {
   }
   if (key === 'style') {
     const parsed = parseInlineStyleObject(strValue);
-    attrs.style = strValue;
+    setOwnAttr(attrs, 'style', strValue);
     if (shouldUseNativeMethods(node, ctx) && node.style && typeof node.style.setProperty === 'function') {
       const prevBag = styleValuesBag(node, false) || {};
       const allKeys = new Set([...Object.keys(prevBag), ...Object.keys(parsed)]);
@@ -779,10 +817,10 @@ function applyAttributeValue(node, key, strValue, isBooleanAttr, ctx = {}) {
   }
   if (key === 'hidden') {
     node._hidden = true;
-    attrs.hidden = strValue;
+    setOwnAttr(attrs, 'hidden', strValue);
     return;
   }
-  attrs[key] = strValue;
+  setOwnAttr(attrs, key, strValue);
   if (key === 'disabled') {
     if (isBooleanAttr) node._disabledAttr = true;
     syncDisabledIdlProperty(node);
@@ -931,7 +969,7 @@ function unchangedResult(reason) {
 export function setAttributeGuarded(node, name, value, ctx = {}) {
   if (!node) throw new TypeError('setAttributeGuarded: node is required');
   const key = attrKeyFor(node, name);
-  const strValue = String(value);
+  const strValue = toGuardedString(value);
   const isBooleanAttr = BOOLEAN_ATTRIBUTES.has(key) && isHtmlDocumentNode(node);
 
   if (key === 'class') {
@@ -962,7 +1000,7 @@ export function setAttributeGuarded(node, name, value, ctx = {}) {
     return unchangedResult('same-value');
   }
 
-  const beforeSnapshot = snapshotBefore(node, key, key.startsWith('data-') ? 'data' : (key.startsWith('aria-') ? 'aria' : (DEFAULT_ATTRIBUTE_CSS_DEPENDENCIES[key] || {}).kind || 'attr'), ctx);
+  const beforeSnapshot = snapshotBefore(node, key, key.startsWith('data-') ? 'data' : (key.startsWith('aria-') ? 'aria' : (builtinAttrKind(key) || 'attr')), ctx);
   const prevInlineStyle = key === 'style' ? Object.assign(Object.create(null), styleValuesBag(node, false) || {}) : null;
   applyAttributeValue(node, key, strValue, isBooleanAttr, ctx);
   if (key === 'style') {
@@ -991,7 +1029,7 @@ export function setAttributeGuarded(node, name, value, ctx = {}) {
     return setSrcGuardedInternal(node, strValue, ctx, { alreadyApplied: true, previousValue: hadKey ? String(prevVal) : undefined, beforeSnapshot });
   }
 
-  const kind = key.startsWith('data-') ? 'data' : (key.startsWith('aria-') ? 'aria' : ((DEFAULT_ATTRIBUTE_CSS_DEPENDENCIES[key] || {}).kind || 'attr'));
+  const kind = key.startsWith('data-') ? 'data' : (key.startsWith('aria-') ? 'aria' : (builtinAttrKind(key) || 'attr'));
   const baseImpact = lookupAttrDependency(key, ctx, node);
   const impact = resolveSelectorAwareImpact(key, { ...baseImpact, kind }, kind, node, ctx, [key], beforeSnapshot);
 
@@ -1178,7 +1216,7 @@ export function removeAttributeGuarded(node, name, ctx = {}) {
   }
 
   const prevVal = readAttrRaw(node, key);
-  const beforeSnapshot = snapshotBefore(node, key, key.startsWith('data-') ? 'data' : (key.startsWith('aria-') ? 'aria' : ((DEFAULT_ATTRIBUTE_CSS_DEPENDENCIES[key] || {}).kind || 'attr')), ctx);
+  const beforeSnapshot = snapshotBefore(node, key, key.startsWith('data-') ? 'data' : (key.startsWith('aria-') ? 'aria' : (builtinAttrKind(key) || 'attr')), ctx);
   const prevInlineStyle = key === 'style' ? Object.assign(Object.create(null), styleValuesBag(node, false) || {}) : null;
   applyRemoveAttrValue(node, key);
 
@@ -1218,7 +1256,7 @@ export function removeAttributeGuarded(node, name, ctx = {}) {
     );
   }
 
-  const kind = key.startsWith('data-') ? 'data' : (key.startsWith('aria-') ? 'aria' : ((DEFAULT_ATTRIBUTE_CSS_DEPENDENCIES[key] || {}).kind || 'attr'));
+  const kind = key.startsWith('data-') ? 'data' : (key.startsWith('aria-') ? 'aria' : (builtinAttrKind(key) || 'attr'));
   const baseImpact = lookupAttrDependency(key, ctx, node);
   const impact = resolveSelectorAwareImpact(key, { ...baseImpact, kind }, kind, node, ctx, [key], beforeSnapshot);
 
@@ -1246,7 +1284,7 @@ export function removeAttributeGuarded(node, name, ctx = {}) {
 
 export function setSrcGuarded(node, value, ctx = {}) {
   if (!node) throw new TypeError('setSrcGuarded: node is required');
-  const strValue = String(value == null ? '' : value);
+  const strValue = value == null ? '' : toGuardedString(value, 'src value');
   const hadKey = hasOwnAttr(node, 'src');
   const prevRaw = hadKey ? node.attrs.src : undefined;
   const isImg = String(node.tagName || '').toUpperCase() === 'IMG';
@@ -1264,7 +1302,7 @@ function setSrcGuardedInternal(node, strValue, ctx, opts) {
 
   const attrs = getAttrs(node);
   if (!opts.alreadyApplied) {
-    attrs.src = strValue;
+    setOwnAttr(attrs, 'src', strValue);
   }
 
   if (sameValue) {
@@ -1330,14 +1368,25 @@ function setSrcGuardedInternal(node, strValue, ctx, opts) {
 // on each bridged UINode instance (or `UINode.prototype` once globally) makes both
 // `el.dataset.foo` reads AND `delete el.dataset.dragged` go through our proxy.
 // Pass `{ install: false }` if the caller only wants the standalone Proxy object.
+function tryDefineDatasetAccessor(node, proxy) {
+  try {
+    Object.defineProperty(node, 'dataset', {
+      get() { return proxy; },
+      configurable: true,
+      enumerable: true,
+    });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 export function installDataset(node, ctx = {}) {
   if (!node) throw new TypeError('installDataset: node is required');
   const proxy = createDataset(node, Object.assign({}, ctx, { install: false, forceNew: !!ctx.forceNew }));
-  Object.defineProperty(node, 'dataset', {
-    get() { return proxy; },
-    configurable: true,
-    enumerable: true,
-  });
+  // Non-extensible host node: the returned standalone proxy still works;
+  // only the `node.dataset` shadowing install is skipped.
+  tryDefineDatasetAccessor(node, proxy);
   return proxy;
 }
 
@@ -1345,14 +1394,7 @@ export function createDataset(node, ctx = {}) {
   if (!node) throw new TypeError('createDataset: node is required');
   const shouldInstall = ctx.install !== false;
   if (node._datasetProxy && !ctx.forceNew) {
-    if (shouldInstall) {
-      const cached = node._datasetProxy;
-      Object.defineProperty(node, 'dataset', {
-        get() { return cached; },
-        configurable: true,
-        enumerable: true,
-      });
-    }
+    if (shouldInstall) tryDefineDatasetAccessor(node, node._datasetProxy);
     return node._datasetProxy;
   }
 
@@ -1431,19 +1473,9 @@ export function createDataset(node, ctx = {}) {
       enumerable: false,
     });
   } catch {
-    node._datasetProxy = proxy;
+    try { node._datasetProxy = proxy; } catch { /* non-extensible: standalone proxy only */ }
   }
-  if (shouldInstall) {
-    try {
-      Object.defineProperty(node, 'dataset', {
-        get() { return proxy; },
-        configurable: true,
-        enumerable: true,
-      });
-    } catch {
-      // Non-extensible node: _datasetProxy remains available on return value.
-    }
-  }
+  if (shouldInstall) tryDefineDatasetAccessor(node, proxy);
   return proxy;
 }
 

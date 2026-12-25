@@ -51,7 +51,24 @@ function assertOwnerId(ownerId, label) {
   return ownerId;
 }
 
-function makeHandle(ownerId, baseId, nodeCount, span, alignTo) {
+const HANDLE_BRAND = Symbol('lk2-pool.nodeIdHandle');
+const SNAPSHOT_TOKEN = Symbol('lk2-pool.nodeIdSnapshot');
+const SNAPSHOT_OWNER = Symbol('lk2-pool.nodeIdSnapshotOwner');
+
+function snapshotOfRecord(record, allocator) {
+  const snapshot = {
+    ownerId: record.ownerId,
+    baseId: record.baseId,
+    nodeCount: record.nodeCount,
+    span: record.span,
+    alignTo: record.alignTo,
+  };
+  Object.defineProperty(snapshot, SNAPSHOT_TOKEN, { value: record._snapshotToken, enumerable: false });
+  Object.defineProperty(snapshot, SNAPSHOT_OWNER, { value: allocator, enumerable: false });
+  return snapshot;
+}
+
+function makeHandle(ownerId, baseId, nodeCount, span, alignTo, record, allocator) {
   const endId = baseId + span - 1;
   const idLimit = baseId + nodeCount;
   const handle = {
@@ -63,7 +80,7 @@ function makeHandle(ownerId, baseId, nodeCount, span, alignTo) {
     endId,
     endExclusive: baseId + span,
     lastUsedId: idLimit - 1,
-    nodeIds: Array.from({ length: nodeCount }, (_, i) => baseId + i),
+    nodeIds: Object.freeze(Array.from({ length: nodeCount }, (_, i) => baseId + i)),
     [Symbol.iterator]() {
       let value = baseId;
       const limit = idLimit;
@@ -77,12 +94,24 @@ function makeHandle(ownerId, baseId, nodeCount, span, alignTo) {
     valueOf() { return baseId; },
     toString() { return String(baseId); },
   };
+  Object.defineProperty(handle, HANDLE_BRAND, { value: true, enumerable: false });
+  Object.defineProperty(handle, '_owner', { value: allocator, enumerable: false });
+  Object.defineProperty(handle, '_record', { value: record, enumerable: false });
   return Object.freeze(handle);
+}
+
+function isHandleLike(value) {
+  return typeof value === 'object' && value !== null && value[HANDLE_BRAND] === true;
 }
 
 export class NodeIdAllocator {
   constructor(options = {}) {
-    if (options === null || typeof options !== 'object') {
+    if (
+      options === null
+      || typeof options !== 'object'
+      || Array.isArray(options)
+      || Object.prototype.toString.call(options) !== '[object Object]'
+    ) {
       throw new TypeError('createNodeIdAllocator: options must be an object');
     }
     const alignTo = options.alignTo === undefined ? DEFAULT_NODE_ID_ALIGN : options.alignTo;
@@ -113,13 +142,14 @@ export class NodeIdAllocator {
       normalizePositiveInt(this._defaultBlockSize, 'defaultBlockSize', 1, maxNodeId);
     }
 
-    if (firstBaseId > this._endExclusive) {
+    if (firstBaseId > maxNodeId) {
       throw new RangeError(`createNodeIdAllocator: aligned minBaseId ${firstBaseId} exceeds maxNodeId ${maxNodeId}`);
     }
 
     this._free = [{ start: firstBaseId, end: this._endExclusive }];
     this._blocks = new Map();
     this._sortedBases = [];
+    this._snapshotSeq = 0;
   }
 
   get alignTo() { return this._alignTo; }
@@ -153,10 +183,13 @@ export class NodeIdAllocator {
     let exactSpan = false;
     if (typeof options === 'number') {
       alignTo = options;
-    } else if (options !== null && typeof options === 'object') {
-      if (options.alignTo !== undefined) alignTo = options.alignTo;
-      exactSpan = options.exactSpan === true;
-    } else if (options !== undefined) {
+    } else if (
+      options === undefined
+      || (options !== null && typeof options === 'object' && !Array.isArray(options))
+    ) {
+      if (options !== undefined && options.alignTo !== undefined) alignTo = options.alignTo;
+      exactSpan = options !== undefined && options.exactSpan === true;
+    } else {
       throw new TypeError('allocateBlock: options must be an object or alignTo integer');
     }
     normalizePositiveInt(alignTo, 'allocateBlock.alignTo', this._alignTo, this._maxNodeId);
@@ -185,8 +218,10 @@ export class NodeIdAllocator {
       if (nextFreeBase < range.end) replacements.push({ start: nextFreeBase, end: range.end });
       this._free.splice(i, 1, ...replacements);
 
-      const handle = makeHandle(ownerId, baseId, nodeCount, span, alignTo);
-      this._blocks.set(baseId, { ownerId, baseId, nodeCount, span, alignTo });
+      this._snapshotSeq += 1;
+      const record = { ownerId, baseId, nodeCount, span, alignTo, _snapshotToken: this._snapshotSeq };
+      const handle = makeHandle(ownerId, baseId, nodeCount, span, alignTo, record, this);
+      this._blocks.set(baseId, record);
       insertSorted(this._sortedBases, baseId);
       return handle;
     }
@@ -197,14 +232,31 @@ export class NodeIdAllocator {
     );
   }
 
-  freeBlock(ownerIdOrBaseId, baseIdArg) {
+  freeBlock(ownerIdOrHandle, baseIdArg) {
     let ownerId;
     let baseId;
-    if (typeof ownerIdOrBaseId === 'object' && ownerIdOrBaseId !== null) {
-      ownerId = ownerIdOrBaseId.ownerId;
-      baseId = ownerIdOrBaseId.baseId;
+    let handleIdentity = null;
+    if (
+      typeof ownerIdOrHandle === 'object'
+      && ownerIdOrHandle !== null
+      && arguments.length > 1
+    ) {
+      throw new TypeError('freeBlock: pass either the handle object or positional owner/baseId arguments, not both');
+    }
+    if (typeof ownerIdOrHandle === 'object' && ownerIdOrHandle !== null) {
+      ownerId = ownerIdOrHandle.ownerId;
+      baseId = ownerIdOrHandle.baseId;
+      if (isHandleLike(ownerIdOrHandle)) {
+        handleIdentity = ownerIdOrHandle;
+      } else if (
+        Object.prototype.hasOwnProperty.call(ownerIdOrHandle, 'nodeCount')
+        || Object.prototype.hasOwnProperty.call(ownerIdOrHandle, 'span')
+        || Object.prototype.hasOwnProperty.call(ownerIdOrHandle, 'alignTo')
+      ) {
+        handleIdentity = ownerIdOrHandle;
+      }
     } else {
-      ownerId = ownerIdOrBaseId;
+      ownerId = ownerIdOrHandle;
       baseId = baseIdArg;
     }
     assertOwnerId(ownerId, 'freeBlock');
@@ -215,6 +267,29 @@ export class NodeIdAllocator {
     const record = this._blocks.get(baseId);
     if (!record || record.ownerId !== ownerId) {
       throw new StaleBlockError(`freeBlock: block [baseId=${baseId}] is not owned by owner ${String(ownerId)} or was already freed`, { baseId });
+    }
+    if (handleIdentity !== null) {
+      let identityOk = true;
+      if (isHandleLike(handleIdentity)) {
+        identityOk = handleIdentity._owner === this
+          && handleIdentity.ownerId === record.ownerId
+          && handleIdentity.baseId === record.baseId
+          && handleIdentity.nodeCount === record.nodeCount
+          && handleIdentity.span === record.span
+          && handleIdentity.alignTo === record.alignTo
+          && handleIdentity._record === record;
+      } else {
+        identityOk = handleIdentity[SNAPSHOT_OWNER] === this
+          && handleIdentity.ownerId === record.ownerId
+          && handleIdentity.baseId === record.baseId
+          && handleIdentity.nodeCount === record.nodeCount
+          && handleIdentity.span === record.span
+          && handleIdentity.alignTo === record.alignTo
+          && handleIdentity[SNAPSHOT_TOKEN] === record._snapshotToken;
+      }
+      if (!identityOk) {
+        throw new StaleBlockError(`freeBlock: handle [baseId=${baseId}] does not match the live block identity`, { baseId });
+      }
     }
 
     this._blocks.delete(baseId);
@@ -288,14 +363,14 @@ export class NodeIdAllocator {
     if (!Number.isInteger(nodeId)) return null;
     const record = this._recordForNodeId(nodeId);
     if (!record || nodeId >= record.baseId + record.span) return null;
-    return { ...record };
+    return snapshotOfRecord(record, this);
   }
 
   blocksOf(ownerId) {
     assertOwnerId(ownerId, 'blocksOf');
     const out = [];
     for (const record of this._blocks.values()) {
-      if (record.ownerId === ownerId) out.push({ ...record });
+      if (record.ownerId === ownerId) out.push(snapshotOfRecord(record, this));
     }
     out.sort((a, b) => a.baseId - b.baseId);
     return out;
@@ -303,7 +378,7 @@ export class NodeIdAllocator {
 
   listBlocks() {
     const out = [];
-    for (const record of this._blocks.values()) out.push({ ...record });
+    for (const record of this._blocks.values()) out.push(snapshotOfRecord(record, this));
     out.sort((a, b) => a.baseId - b.baseId);
     return out;
   }

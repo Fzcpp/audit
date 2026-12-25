@@ -16,6 +16,8 @@ import {
 } from './env-state.mjs';
 
 const VP_GEOM_MASK = ENV_W | ENV_H | ENV_DPR | ENV_ORIENTATION | ENV_ASPECT;
+const VP_AXIS_MASK = ENV_W | ENV_H;
+const NON_AXIS_MASK = ~(ENV_W | ENV_H | ENV_ORIENTATION | ENV_ASPECT);
 
 const ENV_BIT_LIST = [
   ENV_W,
@@ -526,7 +528,7 @@ export class EnvDependencyRegistry {
       ? instanceActions.concat(templateActions.filter((a) => !templateIdsWithInstances.has(a.templateId)))
       : templateActions;
 
-    const schedulerResult = this._forwardToScheduler(prevSnapshot, nextSnapshot, changedEnvBits, affectedSet, opts);
+    const schedulerResult = this._forwardToScheduler(prevSnapshot, nextSnapshot, changedEnvBits, affectedSet, opts, prepared);
 
     const result = {
       changedEnvBits,
@@ -543,8 +545,21 @@ export class EnvDependencyRegistry {
     if (schedulerResult !== undefined) result.schedulerResult = schedulerResult;
 
     this.lastResult = result;
-    if (this.onEnvChange) this.onEnvChange(result, this.envState);
+    if (changedEnvBits !== 0 && this.onEnvChange) this.onEnvChange(result, this.envState);
     return result;
+  }
+
+  _instanceAxisHit(entry, info, changedEnvBits) {
+    if (!info) return true;
+    if ((changedEnvBits & NON_AXIS_MASK & entry.envMask) !== 0) return true;
+    if (info.dependsOnViewport === false) return false;
+    if (Array.isArray(info.dims) && info.dims.length > 0) {
+      if (info.dims.includes('width') && (changedEnvBits & ENV_W)) return true;
+      if (info.dims.includes('height') && (changedEnvBits & ENV_H)) return true;
+      return false;
+    }
+    if (info.allViewport) return true;
+    return (changedEnvBits & VP_AXIS_MASK) !== 0;
   }
 
   _makeTemplateAction(entry, affected, templateFlips, changedEnvBits, nextSnapshot, prevSnapshot, info = null) {
@@ -554,6 +569,14 @@ export class EnvDependencyRegistry {
       templateId: entry.templateId,
     };
     if (info) base.instanceId = info.instanceId;
+
+    if (!this._instanceAxisHit(entry, info, changedEnvBits)) {
+      return {
+        ...base,
+        action: 'keep-g0',
+        reason: `instance-opted-out: instance axes do not intersect changedEnvBits=${changedEnvBits}`,
+      };
+    }
 
     if (templateFlips.length > 0) {
       const first = templateFlips[0];
@@ -594,7 +617,7 @@ export class EnvDependencyRegistry {
     };
   }
 
-  _forwardToScheduler(prevEnv, nextEnv, changedEnvBits, affectedSet, opts) {
+  _forwardToScheduler(prevEnv, nextEnv, changedEnvBits, affectedSet, opts, prepared = null) {
     const scheduler = this.scheduler;
     if (!scheduler) return undefined;
 
@@ -618,11 +641,20 @@ export class EnvDependencyRegistry {
             viewportDependencies: record.viewportDependencies,
             cbFollowsViewport: record.cbFollowsViewport,
           });
-          const isAffected = affectedSet.has(entry.templateId);
+          let isAffected = affectedSet.has(entry.templateId);
+          if (isAffected) {
+            const info = this.instances.get(id);
+            if (info && !this._instanceAxisHit(entry, info, changedEnvBits)) {
+              isAffected = false;
+            }
+          }
+          const savedViewportDeps = record.viewportDependencies;
+          const followsCb = record.cbFollowsViewport === true
+            || (savedViewportDeps && (savedViewportDeps.has('cbW') || savedViewportDeps.has('cbH')));
           record.dependsOnViewport = isAffected;
           record.dependsOnRootPx = isAffected && (entry.envMask & ENV_ROOT_PX) !== 0;
-          record.cbFollowsViewport = false;
-          record.viewportDependencies = null;
+          record.cbFollowsViewport = followsCb ? true : false;
+          record.viewportDependencies = followsCb ? savedViewportDeps : null;
           void id;
         }
       }
@@ -647,6 +679,8 @@ export class EnvDependencyRegistry {
     if (schedulerEnvChanged && typeof scheduler.invalidateG0 === 'function') {
       for (const info of this.instances.values()) {
         if (!affectedSet.has(info.templateId)) continue;
+        const entry = this.templates.get(info.templateId);
+        if (!entry || !this._instanceAxisHit(entry, info, changedEnvBits)) continue;
         const record = scheduler.getInstance ? scheduler.getInstance(info.instanceId) : null;
         if (record && record.g0) scheduler.invalidateG0(record);
       }

@@ -26,6 +26,8 @@ Usage:
   node tools/remote-verify/run-remote-verify.mjs [options]
 
 Options:
+  --remote               Explicitly enable remote verification (required to contact the host)
+  --no-remote            Do not contact the host; write an honest SKIP report instead (default)
   --host <alias>         Passwordless SSH host alias (default: audit-tencent)
   --keep-remote          Keep remote temporary directory after run (default: clean up)
   --remote-dir <dir>     Remote work directory under ~/audit-work/m84-remote (default: ${DEFAULT_REMOTE_DIR})
@@ -35,6 +37,7 @@ Options:
 Security:
   Uses ssh -o BatchMode=yes and scp -o BatchMode=yes only (passwordless key auth only; no passwords, no private key reads).
   Never runs git push or writes git config or tokens on the remote host.
+  Without --remote (or AUDIT_REMOTE_VERIFY=1) the tool never contacts the host and writes an honest SKIP report instead.
 `;
 
 const SKIP_DIR_NAMES = new Set(['node_modules', 'target', '.git', 'out', 'verify-output', '.cache']);
@@ -46,34 +49,48 @@ export function parseArgs(argv) {
     remoteDir: DEFAULT_REMOTE_DIR,
     outDir: DEFAULT_REPORT_DIR,
     help: false,
+    remote: process.env.AUDIT_REMOTE_VERIFY === '1',
   };
   const args = Array.from(argv || []);
   for (let i = 0; i < args.length; i += 1) {
     const arg = args[i];
     if (arg === '--help' || arg === '-h') {
       options.help = true;
+    } else if (arg === '--remote') {
+      options.remote = true;
+    } else if (arg === '--no-remote') {
+      options.remote = false;
     } else if (arg === '--keep-remote') {
       options.keepRemote = true;
     } else if (arg === '--host') {
-      options.host = args[++i];
+      i += 1;
+      if (i >= args.length) throw new Error('Missing value for --host');
+      options.host = args[i];
     } else if (arg.startsWith('--host=')) {
       options.host = arg.slice('--host='.length);
     } else if (arg === '--remote-dir') {
-      options.remoteDir = args[++i];
+      i += 1;
+      if (i >= args.length) throw new Error('Missing value for --remote-dir');
+      options.remoteDir = args[i];
     } else if (arg.startsWith('--remote-dir=')) {
       options.remoteDir = arg.slice('--remote-dir='.length);
     } else if (arg === '--out-dir') {
-      options.outDir = args[++i];
+      i += 1;
+      if (i >= args.length) throw new Error('Missing value for --out-dir');
+      options.outDir = args[i];
     } else if (arg.startsWith('--out-dir=')) {
       options.outDir = arg.slice('--out-dir='.length);
     } else {
       throw new Error(`Unknown argument: ${arg}`);
     }
   }
+  if (typeof options.host !== 'string' || !/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/.test(options.host)) {
+    throw new Error(`Invalid --host alias: ${String(options.host)}`);
+  }
+  if (typeof options.outDir !== 'string' || options.outDir.length === 0) {
+    throw new Error('Missing value for --out-dir');
+  }
   if (!options.help) {
-    if (typeof options.host !== 'string' || !/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/.test(options.host)) {
-      throw new Error(`Invalid --host alias: ${String(options.host)}`);
-    }
     const dirCheck = validateRemoteWorkDir(options.remoteDir);
     if (!dirCheck.ok) {
       throw new Error(`Invalid --remote-dir (${dirCheck.reason}); must be under ~/audit-work/m84-remote`);
@@ -159,6 +176,16 @@ function fmtNum(n, digits = 4) {
   return typeof n === 'number' && Number.isFinite(n) ? Number(n.toFixed(digits)).toString() : 'n/a';
 }
 
+const NOT_RUN = '未执行 / 无数据';
+
+function fmtValue(value) {
+  return value === undefined || value === null ? NOT_RUN : String(value);
+}
+
+function fmtCountAt(value, total) {
+  return value === undefined || value === null ? NOT_RUN : String(value);
+}
+
 export function renderMarkdownReport(report) {
   const env = report.environment || {};
   const npm = report.npmTest || {};
@@ -177,9 +204,32 @@ export function renderMarkdownReport(report) {
   lines.push(`- 生成时间（UTC）：\`${report.finishedAt || report.generatedAt || ''}\``);
   lines.push(`- 本地基础提交：\`${report.gitCommit || ''}\``);
   lines.push(`- 目标主机别名：\`${env.hostAlias || 'audit-tencent'}\`（腾讯云 Ubuntu，4 核 8G；报告中不记录任何凭据）`);
-  lines.push(`- 总体结论：**${report.overallPass ? 'PASS（浏览器核心验证与跨环境确定性全通过）' : 'FAIL / PARTIAL（见下文各项实测结果）'}**【代码实证】`);
-  const npmOk = npm.exitCode === 0 && (npmSummary.fail || 0) === 0;
-  lines.push(`- 补充说明：本任务核心验证对象（自有 Rust 内核与字体 shaper 在 Linux Node 与 Linux Chromium 中的运行）${report.browser && report.browser.ok ? '全部通过' : '未全部通过'}；远端公开仓独立 \`npm test\`（无外部基线路径）${npmOk ? '全部通过' : '存在外部基线依赖用例失败，见 §2 完整报错与诊断'}。`);
+  const skipped = report.skipped === true;
+  const fatal = typeof report.fatalError === 'string' && report.fatalError.length > 0;
+  const npmSummaryComplete = [
+    npmSummary.tests, npmSummary.pass, npmSummary.fail,
+    npmSummary.skipped, npmSummary.cancelled, npmSummary.todo,
+  ].every((value) => typeof value === 'number' && Number.isFinite(value));
+  const npmRan = Boolean(npmSummaryComplete && typeof npm.exitCode === 'number' && Number.isFinite(npm.exitCode));
+  const npmOk = npmRan && npm.exitCode === 0 && npmSummary.fail === 0;
+  const browserRan = Boolean(report.browser && typeof browser.ok === 'boolean');
+  const browserOk = browserRan && browser.ok === true;
+  const overallClaim = skipped
+    ? 'SKIP（未显式启用远端验证，未连接远端主机，不得据此认定远端通过）'
+    : fatal
+      ? 'FAIL（远端执行未产出结构化结果，见下文 fatalError）'
+      : report.overallPass
+        ? 'PASS（浏览器核心验证与跨环境确定性全通过）'
+        : 'FAIL / PARTIAL（见下文各项实测结果）';
+  lines.push(`- 总体结论：**${overallClaim}**【代码实证】`);
+  lines.push(`- 远端是否执行：**${skipped ? 'SKIP（未连接远端主机）' : (fatal ? 'FAIL（远端未产出可信结构化结果）' : (browserRan || npmRan ? '已执行（以本报告实测字段为准）' : '未产出远端执行证据'))}**`);
+  lines.push(`- 补充说明：本任务核心验证对象（自有 Rust 内核与字体 shaper 在 Linux Node 与 Linux Chromium 中的运行）${skipped ? '未执行远端验证，结论为 SKIP' : (fatal ? '未完成（远端未产出结构化结果）' : (browserRan ? (browserOk ? '全部通过' : '未全部通过') : '未产出浏览器执行证据'))}；远端公开仓独立 \`npm test\`（无外部基线路径）${skipped ? '未执行（SKIP，不代表远端通过）' : (npmRan ? (npmOk ? '全部通过' : '存在失败，见 §2 完整报错与诊断') : '未产出可用的 npm 统计证据')}。`);
+  if (typeof report.reason === 'string' && report.reason.length > 0) {
+    lines.push(`- SKIP 原因：${report.reason}`);
+  }
+  if (fatal) {
+    lines.push(`- fatalError：${report.fatalError}`);
+  }
   lines.push('');
 
   lines.push('## 1. 远端环境信息');
@@ -198,8 +248,8 @@ export function renderMarkdownReport(report) {
 
   lines.push('## 2. Linux 原生 Node 自包含验证（不设 AUDIT_TYPORA_ROOT / AUDIT_GAMES_ROOT）');
   lines.push('');
-  lines.push(`- \`npm test\`（\`node --test\`）退出码：**${npm.exitCode}**，耗时：${fmtNum((npm.durationMs || 0) / 1000, 2)}s`);
-  lines.push(`- 精确统计：tests=**${npmSummary.tests}**，pass=**${npmSummary.pass}**，fail=**${npmSummary.fail}**，skipped=**${npmSummary.skipped}**，cancelled=**${npmSummary.cancelled}**，todo=**${npmSummary.todo}**`);
+  lines.push(`- \`npm test\`（\`node --test\`）退出码：**${npmRan ? npm.exitCode : '未执行'}**，耗时：${npmRan ? fmtNum((npm.durationMs || 0) / 1000, 2) + 's' : NOT_RUN}`);
+  lines.push(`- 精确统计：tests=**${npmRan ? npmSummary.tests : NOT_RUN}**，pass=**${npmRan ? npmSummary.pass : NOT_RUN}**，fail=**${npmRan ? npmSummary.fail : NOT_RUN}**，skipped=**${npmRan ? npmSummary.skipped : NOT_RUN}**，cancelled=**${npmRan ? npmSummary.cancelled : NOT_RUN}**，todo=**${npmRan ? npmSummary.todo : NOT_RUN}**`);
   if (Array.isArray(npmSummary.failures) && npmSummary.failures.length > 0) {
     lines.push('- Linux 下失败用例与报错摘录【代码实证】：');
     for (const failure of npmSummary.failures) {
@@ -208,8 +258,10 @@ export function renderMarkdownReport(report) {
       lines.push(normalizeRemotePaths(failure).slice(0, 2500));
       lines.push('```');
     }
-  } else {
+  } else if (npmRan) {
     lines.push('- Linux 下失败用例：**0**（公开仓在无外部 typora / games 基线路径环境下纯 Node 测试全部通过，相关基线对拍用例按预期 skip）。');
+  } else {
+    lines.push('- Linux 下失败用例：**未执行 / 无可用统计**（本报告未产出远端 npm test 的可信计数，此项不得认定为 0 失败或通过）。');
   }
   if (Array.isArray(npmSummary.failures) && npmSummary.failures.length > 0) {
     lines.push('');
@@ -223,27 +275,29 @@ export function renderMarkdownReport(report) {
     }
   }
   lines.push('');
-  lines.push(`- 远端 \`cargo\` 状态：${report.cargo && report.cargo.note}。`);
-  lines.push(`- Node WebAssembly 直测 \`audit_layout_kernel.wasm\`（${report.nodeSelfContained && report.nodeSelfContained.layoutWasmByteLength} B）：`);
-  lines.push(`  - flex / grid / 中文多行文本 3 组场景 mountTree：盒几何非零合理 = **${nodeKernel.mount && nodeKernel.mount.allNonZeroOk}**`);
-  lines.push(`  - 100 次文本+样式 updateDelta：非 OK 次数 = **${nodeKernel.delta100 && nodeKernel.delta100.nonOkCount}**，与 Clean Full 对比最大绝对误差 = **${fmtNum(nodeKernel.delta100 && nodeKernel.delta100.vsCleanFull && nodeKernel.delta100.vsCleanFull.maxAbsError, 6)} px**（逐位一致 = ${nodeKernel.delta100 && nodeKernel.delta100.vsCleanFull && nodeKernel.delta100.vsCleanFull.bitExact}）`);
-  lines.push(`  - input 共享缓冲容量稳定：${nodeKernel.delta100 && nodeKernel.delta100.inputCapacityStable}（首 ${nodeKernel.delta100 && nodeKernel.delta100.inputCapacityFirst} B → 末 ${nodeKernel.delta100 && nodeKernel.delta100.inputCapacityLast} B）`);
-  lines.push(`  - 大文本扩容测试：内存 ${nodeKernel.memoryGrowth && nodeKernel.memoryGrowth.memoryBytesAfterDeltas} B → ${nodeKernel.memoryGrowth && nodeKernel.memoryGrowth.memoryBytesAfterBigText} B（发生扩容=${nodeKernel.memoryGrowth && nodeKernel.memoryGrowth.memoryGrew}），扩容后与 Clean Full 最大误差 = ${fmtNum(nodeKernel.memoryGrowth && nodeKernel.memoryGrowth.bigCompareVsCleanFull && nodeKernel.memoryGrowth.bigCompareVsCleanFull.maxAbsError, 6)} px`);
-  lines.push(`  - dispose 干净释放：hasTree 清空 = ${nodeKernel.dispose && nodeKernel.dispose.afterDisposeHasTree === false}，dispose 后再 mount 正确抛错 = ${nodeKernel.dispose && nodeKernel.dispose.mountAfterDisposeThrows}`);
-  lines.push(`- Node WebAssembly 直测 \`audit_font_shaper.wasm\`（${report.nodeSelfContained && report.nodeSelfContained.fontWasmByteLength} B）：模块加载成功，并用真实系统字体 \`openFont\` 解析成功 ${(report.nodeSelfContained && report.nodeSelfContained.fontShaperRealFonts || []).filter((f) => f.ok).length}/${(report.nodeSelfContained && report.nodeSelfContained.fontShaperRealFonts || []).length} 个。`);
+  lines.push(`- 远端 \`cargo\` 状态：${fmtValue(report.cargo && report.cargo.note)}。`);
+  const nodeRan = Boolean(report.nodeSelfContained && report.nodeSelfContained.layoutKernel);
+  lines.push(`- Node WebAssembly 直测 \`audit_layout_kernel.wasm\`（${fmtValue(report.nodeSelfContained && report.nodeSelfContained.layoutWasmByteLength)} B）：`);
+  lines.push(`  - flex / grid / 中文多行文本 3 组场景 mountTree：盒几何非零合理 = **${nodeRan ? Boolean(nodeKernel.mount && nodeKernel.mount.allNonZeroOk) : NOT_RUN}**`);
+  lines.push(`  - 100 次文本+样式 updateDelta：非 OK 次数 = **${nodeRan ? fmtValue(nodeKernel.delta100 && nodeKernel.delta100.nonOkCount) : NOT_RUN}**，与 Clean Full 对比最大绝对误差 = **${nodeRan ? fmtNum(nodeKernel.delta100 && nodeKernel.delta100.vsCleanFull && nodeKernel.delta100.vsCleanFull.maxAbsError, 6) : NOT_RUN} px**（逐位一致 = ${nodeRan ? fmtValue(nodeKernel.delta100 && nodeKernel.delta100.vsCleanFull && nodeKernel.delta100.vsCleanFull.bitExact) : NOT_RUN}）`);
+  lines.push(`  - input 共享缓冲容量稳定：${nodeRan ? fmtValue(nodeKernel.delta100 && nodeKernel.delta100.inputCapacityStable) : NOT_RUN}（首 ${nodeRan ? fmtValue(nodeKernel.delta100 && nodeKernel.delta100.inputCapacityFirst) : NOT_RUN} B → 末 ${nodeRan ? fmtValue(nodeKernel.delta100 && nodeKernel.delta100.inputCapacityLast) : NOT_RUN} B）`);
+  lines.push(`  - 大文本扩容测试：内存 ${nodeRan ? fmtValue(nodeKernel.memoryGrowth && nodeKernel.memoryGrowth.memoryBytesAfterDeltas) : NOT_RUN} B → ${nodeRan ? fmtValue(nodeKernel.memoryGrowth && nodeKernel.memoryGrowth.memoryBytesAfterBigText) : NOT_RUN} B（发生扩容=${nodeRan ? fmtValue(nodeKernel.memoryGrowth && nodeKernel.memoryGrowth.memoryGrew) : NOT_RUN}），扩容后与 Clean Full 最大误差 = ${nodeRan ? fmtNum(nodeKernel.memoryGrowth && nodeKernel.memoryGrowth.bigCompareVsCleanFull && nodeKernel.memoryGrowth.bigCompareVsCleanFull.maxAbsError, 6) : NOT_RUN} px`);
+  lines.push(`  - dispose 干净释放：hasTree 清空 = ${nodeRan ? Boolean(nodeKernel.dispose && nodeKernel.dispose.afterDisposeHasTree === false) : NOT_RUN}，dispose 后再 mount 正确抛错 = ${nodeRan ? fmtValue(nodeKernel.dispose && nodeKernel.dispose.mountAfterDisposeThrows) : NOT_RUN}`);
+  const nodeFonts = (report.nodeSelfContained && report.nodeSelfContained.fontShaperRealFonts) || [];
+  lines.push(`- Node WebAssembly 直测 \`audit_font_shaper.wasm\`（${fmtValue(report.nodeSelfContained && report.nodeSelfContained.fontWasmByteLength)} B）：${nodeRan ? '模块加载成功，并用真实系统字体 `openFont` 解析成功 ' + fmtCountAt(nodeFonts.filter((f) => f.ok).length, nodeFonts.length) + '/' + nodeFonts.length + ' 个。' : NOT_RUN + '（未执行 Node 自包含验证）。'}`);
   lines.push('');
 
   lines.push('## 3. Linux Chromium 页面环境自有内核验证与跨环境确定性');
   lines.push('');
   lines.push('页面通过本地随机端口 HTTP 服务（仅绑定 `127.0.0.1`，正确伺服 `.mjs → text/javascript`、`.wasm → application/wasm`）动态 `import()` `kernel/session.mjs` 与 `src/font-shaper-rs/index.mjs`，并在页面内 `fetch` wasm 字节后实例化。');
   lines.push('');
-  lines.push(`- 页面内 \`WebAssembly.instantiateStreaming\`（依赖 \`application/wasm\` MIME）：**${bResult.wasmInstantiateKinds && bResult.wasmInstantiateKinds.layout && bResult.wasmInstantiateKinds.layout.instantiateStreaming}**；` +
-    `浏览器原生 \`TextEncoder\` 可用：**${bResult.wasmInstantiateKinds && bResult.wasmInstantiateKinds.TextEncoderNative}**`);
-  lines.push(`- 页面内 mountTree flex/grid/中文多行文本非零合理：**${bKernel.mount && bKernel.mount.allNonZeroOk}**`);
-  lines.push(`- 100 次文本与样式 updateDelta：非 OK 次数 **${bDelta.nonOkCount}**，RESYNC 次数 **${bDelta.resyncCount}**，更新后与 Clean Full 最大绝对误差 **${fmtNum(bDelta.vsCleanFull && bDelta.vsCleanFull.maxAbsError, 6)} px**（逐位一致 = ${bDelta.vsCleanFull && bDelta.vsCleanFull.bitExact}），detached 视图异常 = **${bDelta.detachedError}**`);
-  lines.push(`- input 缓冲容量：${bDelta.inputCapacityFirst} B → ${bDelta.inputCapacityLast} B（稳定=${bDelta.inputCapacityStable}）；内存总线 ${bDelta.memoryBytesBefore} B → 100 delta 后 ${bDelta.memoryBytesAfterDeltas} B → 大文本扩容后 ${bDelta.memoryBytesAfterBig} B`);
-  lines.push(`- memory 扩容后与 Clean Full 最大误差：**${fmtNum(bKernel.memoryGrowth && bKernel.memoryGrowth.bigCompareVsCleanFull && bKernel.memoryGrowth.bigCompareVsCleanFull.maxAbsError, 6)} px**；扩容后继续增量与 Clean 对照误差：**${fmtNum(bKernel.memoryGrowth && bKernel.memoryGrowth.postGrowDeltaVsClean && bKernel.memoryGrowth.postGrowDeltaVsClean.maxAbsError, 6)} px**`);
-  lines.push(`- dispose 释放：树表已清空 = ${bKernel.dispose && bKernel.dispose.afterDisposeHasTree === false}，释放后调用按预期抛错 = ${bKernel.dispose && bKernel.dispose.mountAfterDisposeThrows}`);
+  lines.push(`- 页面内 \`WebAssembly.instantiateStreaming\`（依赖 \`application/wasm\` MIME）：**${browserRan ? fmtValue(bResult.wasmInstantiateKinds && bResult.wasmInstantiateKinds.layout && bResult.wasmInstantiateKinds.layout.instantiateStreaming) : NOT_RUN}**；` +
+    `浏览器原生 \`TextEncoder\` 可用：**${browserRan ? fmtValue(bResult.wasmInstantiateKinds && bResult.wasmInstantiateKinds.TextEncoderNative) : NOT_RUN}**`);
+  lines.push(`- 页面内 mountTree flex/grid/中文多行文本非零合理：**${browserRan ? Boolean(bKernel.mount && bKernel.mount.allNonZeroOk) : NOT_RUN}**`);
+  lines.push(`- 100 次文本与样式 updateDelta：非 OK 次数 **${browserRan ? fmtValue(bDelta.nonOkCount) : NOT_RUN}**，RESYNC 次数 **${browserRan ? fmtValue(bDelta.resyncCount) : NOT_RUN}**，更新后与 Clean Full 最大绝对误差 **${browserRan ? fmtNum(bDelta.vsCleanFull && bDelta.vsCleanFull.maxAbsError, 6) : NOT_RUN} px**（逐位一致 = ${browserRan ? fmtValue(bDelta.vsCleanFull && bDelta.vsCleanFull.bitExact) : NOT_RUN}），detached 视图异常 = **${browserRan ? fmtValue(bDelta.detachedError) : NOT_RUN}**`);
+  lines.push(`- input 缓冲容量：${browserRan ? fmtValue(bDelta.inputCapacityFirst) : NOT_RUN} B → ${browserRan ? fmtValue(bDelta.inputCapacityLast) : NOT_RUN} B（稳定=${browserRan ? fmtValue(bDelta.inputCapacityStable) : NOT_RUN}）；内存总线 ${browserRan ? fmtValue(bDelta.memoryBytesBefore) : NOT_RUN} B → 100 delta 后 ${browserRan ? fmtValue(bDelta.memoryBytesAfterDeltas) : NOT_RUN} B → 大文本扩容后 ${browserRan ? fmtValue(bDelta.memoryBytesAfterBig) : NOT_RUN} B`);
+  lines.push(`- memory 扩容后与 Clean Full 最大误差：**${browserRan ? fmtNum(bKernel.memoryGrowth && bKernel.memoryGrowth.bigCompareVsCleanFull && bKernel.memoryGrowth.bigCompareVsCleanFull.maxAbsError, 6) : NOT_RUN} px**；扩容后继续增量与 Clean 对照误差：**${browserRan ? fmtNum(bKernel.memoryGrowth && bKernel.memoryGrowth.postGrowDeltaVsClean && bKernel.memoryGrowth.postGrowDeltaVsClean.maxAbsError, 6) : NOT_RUN} px**`);
+  lines.push(`- dispose 释放：树表已清空 = ${browserRan ? Boolean(bKernel.dispose && bKernel.dispose.afterDisposeHasTree === false) : NOT_RUN}，释放后调用按预期抛错 = ${browserRan ? fmtValue(bKernel.dispose && bKernel.dispose.mountAfterDisposeThrows) : NOT_RUN}`);
   lines.push(`- **Linux Node vs Linux Chromium 跨环境 wasm 确定性**（同一 wasm、同一输入，Float32 逐位比较）：`);
   lines.push('');
   lines.push('| 场景 | 比较浮点数 | 最大绝对误差 | 逐位一致 |');
@@ -252,7 +306,7 @@ export function renderMarkdownReport(report) {
     lines.push(`| \`${name}\` | ${cmp.comparedValues ?? 0} | ${fmtNum(cmp.maxAbsError, 6)} px | ${cmp.bitExact === true} |`);
   }
   lines.push('');
-  lines.push(`- 页面事件计数：\`pageerror\` = **${browser.pageErrorCount}**（要求 0），\`console.error\` = **${browser.consoleErrorCount}**。`);
+  lines.push(`- 页面事件计数：\`pageerror\` = **${browserRan ? fmtValue(browser.pageErrorCount) : NOT_RUN}**（要求 0），\`console.error\` = **${browserRan ? fmtValue(browser.consoleErrorCount) : NOT_RUN}**。`);
   if (report.staticServer && report.staticServer.stats) {
     const ss = report.staticServer.stats;
     lines.push(`- 本地静态 HTTP 服务统计：总请求 ${ss.requests}，正常伺服文件 ${ss.servedFiles} 次、字体 ${ss.servedFonts} 次，拒绝 ${ss.rejected} 次，404 ${ss.notFound} 次。`);
@@ -299,7 +353,13 @@ export function renderMarkdownReport(report) {
   lines.push('## 5. 发现的 M71 / M72 浏览器环境问题与精确复现');
   lines.push('');
   const knownIssues = report.browserFindings || [];
-  if (knownIssues.length === 0) {
+  if (skipped) {
+    lines.push('- 本报告为 SKIP：未连接远端主机，未执行任何远端浏览器或 Node 验证，不得据此认定远端通过。');
+  } else if (fatal) {
+    lines.push('- 远端未产出结构化结果，未能完成 M71 / M72 浏览器环境验证；不得认定为未发现缺陷或通过。');
+  } else if (!browserRan) {
+    lines.push('- 未产出可用的浏览器执行证据，未能完成 M71 / M72 浏览器环境验证；不得认定为未发现缺陷或通过。');
+  } else if (knownIssues.length === 0) {
     const memB = bDelta.memoryBytesBefore || 0;
     const memAB = bDelta.memoryBytesAfterBig || 0;
     lines.push(`- **未发现 M71 / M72 代码在 Linux Chromium 浏览器环境中的崩溃级或数值级 bug**【代码实证】：大文本触发 \`memory.grow\`（内存总线 ${memB} B → ${memAB} B，增长 ${(memB > 0 ? ((memAB - memB) / memB * 100) : 0).toFixed(1)}%）后，\`session.mjs\` 每次写入前从 \`api.memory.buffer\` 重新构造视图，未出现 detached ArrayBuffer 访问崩溃；浏览器原生 \`TextEncoder\` 正常，\`instantiateStreaming\`（\`application/wasm\`）正常；\`loadFontShaper\` 接受 \`Uint8Array\`（\`fetch\` 获取）在页面内实例化与真实 TTF/TTC 解析均正常。`);
@@ -315,12 +375,46 @@ export function renderMarkdownReport(report) {
 
   lines.push('## 6. 远端安全与清理');
   lines.push('');
-  lines.push('- 全程仅用免密 SSH 别名（`ssh -o BatchMode=yes`）与 `scp -o BatchMode=yes` 传输 tar 包，仅走免密密钥认证（不用密码工具）、无私钥读取、远端无 token 落盘、无 `git push`、无远端 `git config` 写入。');
-  lines.push(`- 远端临时目录保留策略：\`${cleanup.keptRemote ? '已保留 (--keep-remote)' : '已清理'}\`；清理路径校验通过=${cleanup.validationOk}，清理命令退出码=${cleanup.exitCode ?? 'n/a'}。`);
-  lines.push('- 系统字体文件仅经远端临时 HTTP 在内存/网络中供给测试页，未复制进仓库或提交。');
+  const cleanupExecuted = cleanup.validationOk === true && typeof cleanup.exitCode === 'number' && Number.isFinite(cleanup.exitCode);
+  if (skipped) {
+    lines.push('- 本报告为 SKIP：未显式启用远端验证，未连接远端主机，未执行任何传输与清理，不得据此认定远端通过。');
+  } else if (fatal) {
+    lines.push('- 远端执行未产出结构化结果：本报告不声称已执行远端传输或清理；工具的安全约束为仅用免密 SSH 别名（`ssh -o BatchMode=yes`）与 `scp -o BatchMode=yes`，仅走免密密钥认证（不用密码工具）、无私钥读取、远端无 token 落盘、无 `git push`、无远端 `git config` 写入。');
+  } else if (!browserRan && !npmRan) {
+    lines.push('- 本报告未产出远端执行证据：未连接远端或未完成传输，不声称已执行远端传输与清理。');
+  } else {
+    lines.push('- 全程仅用免密 SSH 别名（`ssh -o BatchMode=yes`）与 `scp -o BatchMode=yes` 传输 tar 包，仅走免密密钥认证（不用密码工具）、无私钥读取、远端无 token 落盘、无 `git push`、无远端 `git config` 写入。');
+  }
+  if (skipped) {
+    lines.push('- 远端临时目录：未创建，未清理（无 `remoteCleanup` 记录）。系统字体文件未经远端供给测试页。');
+  } else if (cleanup.keptRemote) {
+    lines.push('- 远端临时目录保留策略：已保留 (--keep-remote)。');
+  } else if (cleanupExecuted) {
+    lines.push('- 远端临时目录保留策略：已清理；清理路径校验通过=true，清理命令退出码=' + cleanup.exitCode + '。');
+  } else if (fatal || (!browserRan && !npmRan)) {
+    lines.push('- 远端临时目录：本报告无已验证的清理记录，不对清理状态作结论；清理路径校验通过=' + fmtValue(cleanup.validationOk) + '，清理命令退出码=' + fmtValue(cleanup.exitCode) + '。');
+  } else {
+    lines.push('- 远端临时目录保留策略：未验证清理（清理路径校验通过=' + fmtValue(cleanup.validationOk) + '，清理命令退出码=' + fmtValue(cleanup.exitCode) + '），不对清理状态作结论。');
+  }
+  if (!skipped && browserRan) {
+    lines.push('- 系统字体文件仅经远端临时 HTTP 在内存/网络中供给测试页，未复制进仓库或提交。');
+  }
   lines.push('');
 
   return lines.join('\n');
+}
+
+export function buildSkippedReport(options, gitCommit) {
+  return {
+    mission: 'M84',
+    skipped: true,
+    reason: 'remote verification not explicitly enabled (pass --remote or set AUDIT_REMOTE_VERIFY=1 to contact the host); no remote host was contacted',
+    generatedAt: new Date().toISOString(),
+    gitCommit,
+    overallPass: false,
+    environment: { hostAlias: options.host },
+    browserFindings: [],
+  };
 }
 
 export function main(argv = process.argv.slice(2)) {
@@ -332,6 +426,22 @@ export function main(argv = process.argv.slice(2)) {
 
   const gitHead = runLocal('git', ['rev-parse', 'HEAD'], { cwd: REPO_ROOT });
   const gitCommit = gitHead.exitCode === 0 ? gitHead.stdout.trim() : 'unknown';
+
+  if (!options.remote) {
+    const skippedReport = buildSkippedReport(options, gitCommit);
+    const skippedJson = JSON.stringify(skippedReport, null, 2) + '\n';
+    assertNoCredentials(skippedJson, 'linux-chromium-results.json');
+    const skippedMdText = renderMarkdownReport(skippedReport);
+    assertNoCredentials(skippedMdText, 'REMOTE-VERIFY-REPORT.md');
+    fs.mkdirSync(options.outDir, { recursive: true });
+    fs.writeFileSync(path.join(options.outDir, 'linux-chromium-results.json'), skippedJson, 'utf8');
+    fs.writeFileSync(path.join(options.outDir, 'REMOTE-VERIFY-REPORT.md'), skippedMdText, 'utf8');
+    process.stdout.write(`Report written: ${path.join(options.outDir, 'linux-chromium-results.json')}\n`);
+    process.stdout.write(`Markdown report: ${path.join(options.outDir, 'REMOTE-VERIFY-REPORT.md')}\n`);
+    process.stdout.write('Overall pass: false (SKIP: remote verification not explicitly enabled; no remote host was contacted)\n');
+    process.exitCode = 0;
+    return { exitCode: 0, report: skippedReport };
+  }
 
   const stagingRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'm84-remote-staging-'));
   const stagingAudit = path.join(stagingRoot, 'audit');
@@ -400,6 +510,8 @@ export function main(argv = process.argv.slice(2)) {
         generatedAt: new Date().toISOString(),
         gitCommit,
         overallPass: false,
+        environment: { hostAlias: options.host },
+        remoteCleanup,
         fatalError: 'Remote runner did not produce structured JSON result',
         sshExitCode: sshRun.exitCode,
         sshStderrTail: redactString(normalizedStderr),
@@ -511,7 +623,7 @@ export function main(argv = process.argv.slice(2)) {
 
     if (report.overallPass) {
       orchestratorExitCode = 0;
-    } else if (report.npmTest && report.npmTest.summary && report.npmTest.summary.fail === 0 && orchestratorExitCode === 0) {
+    } else if (orchestratorExitCode === 0) {
       orchestratorExitCode = 1;
     }
   } finally {
