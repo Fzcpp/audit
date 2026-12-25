@@ -35,8 +35,24 @@ export function zeroCounters() {
   };
 }
 
+function isCommentNode(node) {
+  return !!node && (node.type === 'comment' || node.nodeType === 8);
+}
+
+function makeCommentVNode(id, text, key) {
+  return { type: 'comment', id, nodeType: 8, tag: '#comment', text, key: key == null ? null : key };
+}
+
+function commentTextOf(node) {
+  if (!node) return '';
+  if (node.text !== undefined) return String(node.text);
+  if (node.data !== undefined) return String(node.data);
+  if (node.nodeValue !== undefined) return String(node.nodeValue);
+  return '';
+}
+
 function countSubtree(node) {
-  if (!node) return 0;
+  if (!node || isCommentNode(node)) return 0;
   if (node.type === 'text') return 1;
   let total = 1;
   if (Array.isArray(node.children)) {
@@ -83,7 +99,7 @@ function collectOldIds(root, ctx) {
   if (!root || !Array.isArray(root.children)) return;
   let fallback = 1;
   const visit = (node) => {
-    if (!node || (node.type !== 'element' && node.type !== 'text')) return;
+    if (!node || (node.type !== 'element' && node.type !== 'text' && !isCommentNode(node))) return;
     let id = node.id;
     if (typeof id !== 'string' || id === '' || ctx.usedIds.has(id)) {
       do {
@@ -190,7 +206,8 @@ function expandPlanChildren(planChildren, data) {
 
 function compatPair(oldNode, plan) {
   if (!oldNode || !plan) return false;
-  if (plan.type === 'text') return oldNode.type === 'text';
+  if (plan.type === 'text') return oldNode.type === 'text' && !isCommentNode(oldNode);
+  if (plan.type === 'comment') return isCommentNode(oldNode);
   if (plan.type === 'element') return oldNode.type === 'element' && oldNode.tag === plan.tag;
   return false;
 }
@@ -208,12 +225,16 @@ function shallowElementCompatible(oldNode, planElement) {
 function compatFixedNode(oldNode, plan, data) {
   if (!oldNode || !plan) return false;
   if (plan.type === 'text') {
-    if (oldNode.type !== 'text') return false;
+    if (oldNode.type !== 'text' || isCommentNode(oldNode)) return false;
     if (partsAllStatic(plan.parts)) {
       const expected = renderTextPlan(plan, resolverFor(data));
       return oldNode.text === expected;
     }
     return true;
+  }
+  if (plan.type === 'comment') {
+    if (!isCommentNode(oldNode)) return false;
+    return commentTextOf(oldNode) === String(plan.text || '');
   }
   if (plan.type === 'element') return shallowElementCompatible(oldNode, plan);
   return false;
@@ -265,7 +286,10 @@ function alignFixedEntries(fixedList, oldChildren, data) {
 
 function structuralNodeCompatible(oldNode, planNode) {
   if (!oldNode || !planNode) return false;
-  if (planNode.type === 'text') return oldNode.type === 'text';
+  if (planNode.type === 'text') return oldNode.type === 'text' && !isCommentNode(oldNode);
+  if (planNode.type === 'comment') {
+    return isCommentNode(oldNode) && commentTextOf(oldNode) === String(planNode.text || '');
+  }
   if (planNode.type === 'element') {
     if (!shallowElementCompatible(oldNode, planNode)) return false;
     return structuralChildrenCompatible(oldNode.children || [], planNode.children || []);
@@ -276,13 +300,16 @@ function structuralNodeCompatible(oldNode, planNode) {
 function fixedAnchorMatch(oldNode, planNode) {
   if (!oldNode || !planNode) return false;
   if (planNode.type === 'text') {
-    if (oldNode.type !== 'text') return false;
+    if (oldNode.type !== 'text' || isCommentNode(oldNode)) return false;
     if (partsAllStatic(planNode.parts)) {
       let expected = '';
       for (const part of planNode.parts) expected += part.value;
       return oldNode.text === expected;
     }
     return true;
+  }
+  if (planNode.type === 'comment') {
+    return isCommentNode(oldNode) && commentTextOf(oldNode) === String(planNode.text || '');
   }
   if (planNode.type === 'element') return shallowElementCompatible(oldNode, planNode);
   return false;
@@ -338,6 +365,9 @@ function buildFresh(ctx, plan, data, key) {
     const id = allocateId(ctx);
     ctx.counters.createdNodes += 1;
     return { type: 'text', id, text, key: key == null ? null : key };
+  }
+  if (plan.type === 'comment') {
+    return makeCommentVNode(allocateId(ctx), String(plan.text || ''), key);
   }
   if (plan.type === 'element') {
     const id = allocateId(ctx);
@@ -482,6 +512,15 @@ function replaceWithFresh(ctx, parentOld, parentId, oldNode, plan, data, key) {
 // node & children diffing
 
 function diffNode(ctx, oldNode, plan, data, key) {
+  if (plan.type === 'comment') {
+    const text = String(plan.text || '');
+    const id = oldIdOf(ctx, oldNode);
+    const oldText = commentTextOf(oldNode);
+    if (oldText !== text) {
+      ctx.ops.push({ op: 'updateComment', node: oldNode, nodeId: id, oldText, text });
+    }
+    return makeCommentVNode(id, text, key);
+  }
   if (plan.type === 'text') {
     const text = renderTextPlan(plan, resolverFor(data));
     const id = oldIdOf(ctx, oldNode);
@@ -824,7 +863,7 @@ function normalizeOldRoot(oldTree) {
       if (!Array.isArray(oldTree.children)) throw new TypeError('planReconcile: root oldTree must have a children array');
       return oldTree;
     }
-    if (oldTree.type === 'element' || oldTree.type === 'text') {
+    if (oldTree.type === 'element' || oldTree.type === 'text' || isCommentNode(oldTree)) {
       return { type: 'root', id: 'root', tag: '#root', children: [oldTree] };
     }
   }
@@ -855,6 +894,10 @@ function normalizeOldRoot(oldTree) {
 //   adjacent fragment slots can be re-partitioned exactly on the next reconcile.
 // - different shape/template-key or ineligible templates return
 //   { fullReplace: true, reason, ops: [{ op:'fullReplace', reason }], counters: zero, tree: null }.
+// Comment-bearing templates default to fastEligible=false ('comment-nodes') so DOM
+// bridges fall back to the host HTML5 parser rather than dropping comments. Callers
+// using planReconcile as a pure virtual-tree planner can pass preserveComments:true
+// to parseTemplate plus options.allowIneligible:true to diff/reuse comment vnodes.
 export function planReconcile(oldTree, template, slotData, options = {}) {
   const parsed = template && template.isParsedTemplate === true ? template : parseTemplate(template);
   if (!parsed.fastEligible && options.allowIneligible !== true) {

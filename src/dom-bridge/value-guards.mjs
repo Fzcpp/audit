@@ -13,7 +13,7 @@
 // - LAYOUT_CLASSES (tree.js:2295-2314) regex-extracts every `.foo` token from any
 //   selector containing a layout property (including ancestor classes), so toggling
 //   a paint-only class elsewhere falsely marks layout.
-// This bridge compares normalized values (plus boolean-attr presence), writes strings,
+// This bridge compares normalized string values (boolean state via attribute presence), writes strings,
 // never calls node.markDirty (routes effects through ctx hooks or dirty lists), and
 // classifies layout impact from an explicit resolved CSS property dependency table
 // (layoutProps set / exact prop mapping / candidate rule matching), never LAYOUT_CLASSES.
@@ -90,6 +90,29 @@ const BOOLEAN_ATTRIBUTES = new Set([
 const PSEUDO_STATE_CLASSES = new Set(['hover', 'pressed']);
 
 const VALID_PROP_RE = /^-?[a-zA-Z][a-zA-Z0-9-]*$/;
+const ASCII_UPPER_TEST_RE = /[A-Z]/;
+const ASCII_UPPER_RE = /[A-Z]/g;
+const DATASET_UPPER_RE = /[A-Z]/g;
+const DATASET_KEBAB_LOWER_RE = /-([a-z])/g;
+const HTML_SPACE_RUN_RE = /[\t\n\f\r ]+/;
+const JS_SPACE_RE = /\s/;
+
+function asciiLowerChar(ch) {
+  return ch.toLowerCase();
+}
+
+function asciiLower(value) {
+  const s = String(value);
+  return ASCII_UPPER_TEST_RE.test(s) ? s.replace(ASCII_UPPER_RE, asciiLowerChar) : s;
+}
+
+function datasetUpperToKebab(ch) {
+  return '-' + ch.toLowerCase();
+}
+
+function datasetKebabToUpper(_m, ch) {
+  return ch.toUpperCase();
+}
 
 export function kebabToCamel(name) {
   const s = String(name);
@@ -134,7 +157,7 @@ export function normalizeAttrName(node, name) {
   const s = String(name);
   const tag = node && typeof node.tagName === 'string' ? node.tagName.toLowerCase() : '';
   const isSvg = tag === 'svg' || !!(node && node._namespace === 'http://www.w3.org/2000/svg') || !!(node && node.namespaceURI === 'http://www.w3.org/2000/svg');
-  return isSvg ? s : s.toLowerCase();
+  return isSvg ? s : asciiLower(s);
 }
 
 function isHtmlDocumentNode(node) {
@@ -147,7 +170,7 @@ function isHtmlDocumentNode(node) {
 }
 
 export function attrKeyFor(node, name) {
-  return isHtmlDocumentNode(node) ? String(name).toLowerCase() : String(name);
+  return isHtmlDocumentNode(node) ? asciiLower(name) : String(name);
 }
 
 function getAttrs(node) {
@@ -177,16 +200,23 @@ function currentClassSet(node) {
     return new Set(Array.from(node._classes, (x) => String(x)));
   }
   if (node && typeof node.className === 'string' && node.className !== '') {
-    return new Set(node.className.split(/\s+/).filter(Boolean));
+    return new Set(parseClassTokens(node.className));
   }
   return new Set();
 }
 
 export function parseClassTokens(value) {
-  const s = String(value == null ? '' : value).trim();
-  if (!s) return [];
-  const tokens = s.split(/\s+/).filter(Boolean);
-  return Array.from(new Set(tokens));
+  const parts = String(value == null ? '' : value).split(HTML_SPACE_RUN_RE);
+  const tokens = [];
+  const seen = new Set();
+  for (let i = 0; i < parts.length; i += 1) {
+    const t = parts[i];
+    if (t !== '' && !seen.has(t)) {
+      seen.add(t);
+      tokens.push(t);
+    }
+  }
+  return tokens;
 }
 
 function setsEqual(a, b) {
@@ -675,6 +705,41 @@ function parseInlineStyleObject(strValue) {
   return values;
 }
 
+const DISABLED_IDL_TAGS = new Set(['button', 'fieldset', 'input', 'optgroup', 'option', 'select', 'textarea']);
+
+function syncDisabledIdlProperty(node) {
+  const tag = String(node && node.tagName || '').toLowerCase();
+  const isControl = DISABLED_IDL_TAGS.has(tag);
+  const ownDesc = Object.getOwnPropertyDescriptor(node, 'disabled');
+  if (ownDesc && !ownDesc.configurable) return;
+  try {
+    if (isControl) {
+      if (ownDesc && typeof ownDesc.get === 'function') return;
+      Object.defineProperty(node, 'disabled', {
+        configurable: true,
+        enumerable: ownDesc ? ownDesc.enumerable : true,
+        get() { return hasOwnAttr(this, 'disabled'); },
+        set(v) {
+          if (v) setAttributeGuarded(this, 'disabled', '', this._guardCtx || undefined);
+          else removeAttributeGuarded(this, 'disabled', this._guardCtx || undefined);
+        },
+      });
+    } else if (!ownDesc || ownDesc.get) {
+      // HTMLDivElement/HTMLSpanElement etc. have no `disabled` IDL reflection; a host
+      // base-class getter that treats `disabled` as an IDL boolean on all tags must be
+      // shadowed so `el.disabled` stays `undefined` (Chrome `!!div.disabled === false`).
+      Object.defineProperty(node, 'disabled', {
+        value: undefined,
+        writable: true,
+        configurable: true,
+        enumerable: true,
+      });
+    }
+  } catch {
+    // Non-extensible host node: attrs.disabled still reflects presence via hasAttribute.
+  }
+}
+
 function applyAttributeValue(node, key, strValue, isBooleanAttr, ctx = {}) {
   const attrs = getAttrs(node);
   if (key === 'id') {
@@ -717,14 +782,11 @@ function applyAttributeValue(node, key, strValue, isBooleanAttr, ctx = {}) {
     attrs.hidden = strValue;
     return;
   }
-  if (key === 'disabled' && isBooleanAttr) {
-    // Real UINode getter is `!!this.attrs.disabled` (tree.js:4173): '' would be falsy.
-    attrs.disabled = 'disabled';
-    node._disabledAttr = true;
-    return;
-  }
   attrs[key] = strValue;
-  if (isBooleanAttr && key === 'disabled') node._disabledAttr = true;
+  if (key === 'disabled') {
+    if (isBooleanAttr) node._disabledAttr = true;
+    syncDisabledIdlProperty(node);
+  }
 }
 
 function applyClassesDirect(node, tokens) {
@@ -758,13 +820,27 @@ function applyRemoveAttrValue(node, key) {
     }
     if (key === 'disabled') {
       delete node._disabledAttr;
+      const tag = String(node.tagName || '').toLowerCase();
+      const ownDesc = Object.getOwnPropertyDescriptor(node, 'disabled');
+      if (ownDesc && ownDesc.configurable && !DISABLED_IDL_TAGS.has(tag) && 'value' in ownDesc) {
+        delete node.disabled;
+      }
     }
   }
 }
 
 function invokeObserverHooks(node, key, dirtyInfo, ctx, removed) {
   if (ctx && typeof ctx.recordMutation === 'function') {
-    ctx.recordMutation(node, { attribute: key, dirty: dirtyInfo.dirty, removed: !!removed });
+    if (key === 'class') {
+      ctx.recordMutation(node, {
+        attribute: key,
+        dirty: dirtyInfo.dirty,
+        removed: !!removed,
+        oldValue: dirtyInfo.oldValue !== undefined ? dirtyInfo.oldValue : null,
+      });
+    } else {
+      ctx.recordMutation(node, { attribute: key, dirty: dirtyInfo.dirty, removed: !!removed });
+    }
   }
   const dirty = dirtyInfo.dirty;
   if (dirty === 'none') {
@@ -862,7 +938,15 @@ export function setAttributeGuarded(node, name, value, ctx = {}) {
     const prevSet = currentClassSet(node);
     const nextTokens = parseClassTokens(strValue);
     const nextSet = new Set(nextTokens);
-    if (setsEqual(prevSet, nextSet)) {
+    let sameOrder = prevSet.size === nextTokens.length;
+    if (sameOrder) {
+      let i = 0;
+      for (const c of prevSet) {
+        if (c !== nextTokens[i]) { sameOrder = false; break; }
+        i += 1;
+      }
+    }
+    if (sameOrder) {
       return unchangedResult('same-value');
     }
     const removed = [];
@@ -872,13 +956,9 @@ export function setAttributeGuarded(node, name, value, ctx = {}) {
     return applyClassChange(node, nextTokens, nextSet, { added, removed }, ctx);
   }
 
-  const hadKey = key === 'id' ? !!(node._id || hasOwnAttr(node, 'id')) : hasOwnAttr(node, key);
+  const hadKey = key === 'id' ? (!!node._id || hasOwnAttr(node, 'id')) : hasOwnAttr(node, key);
   const prevVal = readAttrRaw(node, key);
-  if (isBooleanAttr) {
-    if (hadKey) {
-      return unchangedResult('same-value');
-    }
-  } else if (hadKey && String(prevVal) === strValue) {
+  if (hadKey && String(prevVal) === strValue) {
     return unchangedResult('same-value');
   }
 
@@ -933,6 +1013,7 @@ export function setAttributeGuarded(node, name, value, ctx = {}) {
 function applyClassChange(node, nextTokens, nextSet, diff, ctx) {
   const { added, removed } = diff;
   const beforeClasses = currentClassSet(node);
+  const beforeClassString = beforeClasses.size > 0 ? Array.from(beforeClasses).join(' ') : null;
   const removedRules = [];
   if (ctx && ctx.classRules && typeof ctx.classRules === 'object') {
     for (const cls of removed) {
@@ -942,20 +1023,29 @@ function applyClassChange(node, nextTokens, nextSet, diff, ctx) {
   }
 
   let nativeClassRecordsPushed = false;
-  if (shouldUseNativeMethods(node, ctx) && node.classList && typeof node.classList.add === 'function' && typeof node.classList.remove === 'function') {
-    // Use native ClassList methods so clearRuleCandidateCache(RULE_CANDIDATE_CACHE),
-    // notePseudoClassChange, invalidateSelectorCache and invalidateComputedForClassChange
-    // all run on real UINode (direct _classes writes bypass RULE_CANDIDATE_CACHE and fail
-    // when class count stays identical: .narrow -> .wide).
-    // For replacement sets, setting classList.value once is atomic and clears candidate cache.
-    if (typeof node.classList.value === 'string' || 'value' in Object(node.classList)) {
+  if (shouldUseNativeMethods(node, ctx) && node.classList && typeof node.classList.add === 'function' && typeof node.classList.remove === 'function' && 'value' in Object(node.classList)) {
+    // Single native classList.value assignment runs notePseudoClassChange,
+    // clearRuleCandidateCache, recordStyleMutation (exactly 1 TreeMutationObserver record),
+    // markDirty and invalidateSelectorCache once with no intermediate remove/add state.
+    // Host ClassList.value setter (tree.js:913-927) splits on /\s+/: safe only when no
+    // nextToken contains any JS whitespace (\u00A0, \v, \u2003 etc. would be split/dropped).
+    const hasUnsafeToken = nextTokens.some((t) => JS_SPACE_RE.test(t));
+    if (!hasUnsafeToken) {
       node.classList.value = nextTokens.join(' ');
-      nativeClassRecordsPushed = true;
     } else {
-      node.classList.remove(...removed);
-      node.classList.add(...added);
-      nativeClassRecordsPushed = true;
+      // Stage prevSet + unsafe added tokens in _classes and pass safe next tokens so host
+      // computes `changed` containing every real added/removed token verbatim, then write
+      // exact ordered nextTokens and drop the intermediate _computed resolved by markDirty.
+      const nextSafeTokens = [];
+      for (const t of nextTokens) if (!JS_SPACE_RE.test(t)) nextSafeTokens.push(t);
+      const prevPlusUnsafeAdded = new Set(beforeClasses);
+      for (const t of added) if (JS_SPACE_RE.test(t)) prevPlusUnsafeAdded.add(t);
+      node._classes = prevPlusUnsafeAdded;
+      node.classList.value = nextSafeTokens.join(' ');
+      applyClassesDirect(node, nextTokens);
+      if (typeof node.invalidateComputed === 'function') node.invalidateComputed();
     }
+    nativeClassRecordsPushed = true;
   } else {
     applyClassesDirect(node, nextTokens);
   }
@@ -1024,6 +1114,11 @@ function applyClassChange(node, nextTokens, nextSet, diff, ctx) {
     }
   }
 
+  // Pure order-only rewrite ('a b' -> 'b a') changes the class attribute string even
+  // though class token membership diff is empty; [class="..."] selectors can still match
+  // differently, so route through normal invalidation + single notification (never 'none').
+  if (dirty === 'none' && added.length === 0 && removed.length === 0) dirty = 'style';
+
   const info = {
     dirty,
     layout: dirty === 'layout',
@@ -1033,6 +1128,7 @@ function applyClassChange(node, nextTokens, nextSet, diff, ctx) {
     hasVar: false,
     props: candidateProps,
     layoutProps: Array.from(layoutPropsFound),
+    oldValue: beforeClassString,
   };
   if (dirty !== 'none' && !nativeClassRecordsPushed) {
     invokeObserverHooks(node, 'class', info, ctx, false);
@@ -1043,7 +1139,7 @@ function applyClassChange(node, nextTokens, nextSet, diff, ctx) {
   } else {
     node._attrsRev = ((node._attrsRev || 0) + 1) | 0;
     if (ctx && typeof ctx.recordMutation === 'function') {
-      ctx.recordMutation(node, { attribute: 'class', dirty: 'none', classChange: { added, removed } });
+      ctx.recordMutation(node, { attribute: 'class', dirty: 'none', classChange: { added, removed }, oldValue: beforeClassString });
     }
   }
 
@@ -1053,6 +1149,7 @@ function applyClassChange(node, nextTokens, nextSet, diff, ctx) {
       added: added.slice(),
       removed: removed.slice(),
       classes: nextTokens.slice(),
+      oldValue: beforeClassString,
       cssProps: info.props,
       layoutProps: info.layoutProps,
       nativeRecordsPushed: nativeClassRecordsPushed,
@@ -1259,11 +1356,10 @@ export function createDataset(node, ctx = {}) {
     return node._datasetProxy;
   }
 
-  const toAttrKey = (prop) => {
-    const s = String(prop);
-    if (s === '' || s.startsWith('data-')) return 'data-' + camelToKebab(s.startsWith('data-') ? s.slice(5) : s);
-    return 'data-' + camelToKebab(s);
-  };
+  const datasetPropToSuffix = (prop) => String(prop).replace(DATASET_UPPER_RE, datasetUpperToKebab);
+  const suffixToDatasetProp = (suffix) => String(suffix).replace(DATASET_KEBAB_LOWER_RE, datasetKebabToUpper);
+  const toAttrKey = (prop) => attrKeyFor(node, 'data-' + datasetPropToSuffix(prop));
+  const isValidDatasetName = (prop) => !/-[a-z]/.test(String(prop));
 
   const target = Object.create(null);
   Object.defineProperty(target, Symbol.toStringTag, { value: 'DOMStringMap', enumerable: false, configurable: true });
@@ -1271,6 +1367,7 @@ export function createDataset(node, ctx = {}) {
   const proxy = new Proxy(target, {
     get(_t, prop) {
       if (typeof prop === 'symbol') return target[prop];
+      if (!isValidDatasetName(prop)) return undefined;
       const key = toAttrKey(prop);
       if (hasOwnAttr(node, key) && node.attrs[key] !== undefined) {
         return String(node.attrs[key]);
@@ -1279,30 +1376,34 @@ export function createDataset(node, ctx = {}) {
     },
     set(_t, prop, value) {
       if (typeof prop === 'symbol') return false;
+      if (!isValidDatasetName(prop)) throwDomException('SyntaxError', `Failed to set a named property on 'DOMStringMap': '${String(prop)}' is not a valid property name because it contains a hyphen ('-').`);
       setAttributeGuarded(node, toAttrKey(prop), String(value), ctx);
       return true;
     },
     deleteProperty(_t, prop) {
       if (typeof prop === 'symbol') return true;
+      if (!isValidDatasetName(prop)) return true;
       removeAttributeGuarded(node, toAttrKey(prop), ctx);
       return true;
     },
     has(_t, prop) {
-      if (typeof prop !== 'string') return false;
+      if (typeof prop !== 'string' || !isValidDatasetName(prop)) return false;
       return hasOwnAttr(node, toAttrKey(prop));
     },
     ownKeys() {
       if (!node.attrs) return [];
       const out = [];
-      for (const key of Object.keys(node.attrs)) {
-        if (key.startsWith('data-') && key.length > 5) {
-          out.push(kebabToCamel(key.slice(5)));
+      for (const rawKey of Object.keys(node.attrs)) {
+        const key = attrKeyFor(node, rawKey);
+        if (key.startsWith('data-') && key.length >= 5) {
+          const camel = suffixToDatasetProp(key.slice(5));
+          if (isValidDatasetName(camel)) out.push(camel);
         }
       }
       return out;
     },
     getOwnPropertyDescriptor(_t, prop) {
-      if (typeof prop !== 'string') return undefined;
+      if (typeof prop !== 'string' || !isValidDatasetName(prop)) return undefined;
       const key = toAttrKey(prop);
       if (!hasOwnAttr(node, key)) return undefined;
       return {
@@ -1311,6 +1412,14 @@ export function createDataset(node, ctx = {}) {
         enumerable: true,
         configurable: true,
       };
+    },
+    defineProperty(_t, prop, descriptor) {
+      if (typeof prop === 'symbol') return Reflect.defineProperty(target, prop, descriptor);
+      if (!isValidDatasetName(prop)) throwDomException('SyntaxError', `Failed to set a named property on 'DOMStringMap': '${String(prop)}' is not a valid property name because it contains a hyphen ('-').`);
+      if (descriptor && 'value' in descriptor) {
+        setAttributeGuarded(node, toAttrKey(prop), String(descriptor.value), ctx);
+      }
+      return true;
     },
   });
 
@@ -1344,11 +1453,38 @@ export const dataset = Object.assign(
   { forNode: createDataset, get: createDataset, create: createDataset },
 );
 
+const ASCII_WHITESPACE_RE = /[\t\n\f\r ]/;
+
+function throwDomException(name, message) {
+  if (typeof DOMException !== 'undefined') throw new DOMException(message, name);
+  const err = new Error(message);
+  err.name = name;
+  throw err;
+}
+
+function validateTokenArg(token) {
+  if (token.length === 0) {
+    throwDomException('SyntaxError', "Failed to execute on 'DOMTokenList': The token provided must not be empty.");
+  }
+  if (ASCII_WHITESPACE_RE.test(token)) {
+    throwDomException('InvalidCharacterError', "Failed to execute on 'DOMTokenList': The token provided ('" + token + "') contains HTML space characters, which are not valid in tokens.");
+  }
+}
+
+function orderedSetEquals(a, b) {
+  if (a.size !== b.size) return false;
+  const itB = b.values();
+  for (const x of a) {
+    if (itB.next().value !== x) return false;
+  }
+  return true;
+}
+
 export function createGuardedClassList(node, ctx = {}) {
-  const guard = (tokens, nextSetFn) => {
+  const guard = (nextSetFn) => {
     const prevSet = currentClassSet(node);
     const nextSet = nextSetFn(new Set(prevSet));
-    if (setsEqual(prevSet, nextSet)) {
+    if (setsEqual(prevSet, nextSet) && orderedSetEquals(prevSet, nextSet)) {
       return unchangedResult('same-value');
     }
     const added = [];
@@ -1359,22 +1495,23 @@ export function createGuardedClassList(node, ctx = {}) {
   };
 
   return {
-    add(...names) {
-      const clean = names.map((n) => String(n || '').trim()).filter((n) => n && !/\s/.test(n));
-      return guard(clean, (set) => {
-        for (const c of clean) set.add(c);
+    add() {
+      for (let i = 0; i < arguments.length; i += 1) validateTokenArg(String(arguments[i]));
+      return guard((set) => {
+        for (let i = 0; i < arguments.length; i += 1) set.add(String(arguments[i]));
         return set;
       });
     },
-    remove(...names) {
-      const clean = names.map((n) => String(n || '').trim()).filter(Boolean);
-      return guard(clean, (set) => {
-        for (const c of clean) set.delete(c);
+    remove() {
+      for (let i = 0; i < arguments.length; i += 1) validateTokenArg(String(arguments[i]));
+      return guard((set) => {
+        for (let i = 0; i < arguments.length; i += 1) set.delete(String(arguments[i]));
         return set;
       });
     },
     toggle(name, force) {
       const cls = String(name);
+      validateTokenArg(cls);
       const cur = currentClassSet(node);
       const has = cur.has(cls);
       const on = force === undefined ? !has : !!force;
@@ -1385,15 +1522,20 @@ export function createGuardedClassList(node, ctx = {}) {
     replace(oldName, newName) {
       const a = String(oldName);
       const b = String(newName);
+      validateTokenArg(a);
+      validateTokenArg(b);
       const cur = currentClassSet(node);
       if (!cur.has(a)) return false;
-      if (cur.has(b) && a !== b) {
-        cur.delete(a);
-        const prev = currentClassSet(node);
-        return guard([a, b], (set) => { set.delete(a); set.add(b); return set; }).changed;
-      }
-      if (cur.has(b) && a === b) return true;
-      guard([a, b], (set) => { set.delete(a); set.add(b); return set; });
+      guard((set) => {
+        if (a !== b) {
+          const rebuilt = new Set();
+          for (const c of set) {
+            rebuilt.add(c === a ? b : c);
+          }
+          return rebuilt;
+        }
+        return set;
+      });
       return true;
     },
     contains(name) { return currentClassSet(node).has(String(name)); },

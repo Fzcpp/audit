@@ -100,6 +100,45 @@ export const AUDIT_ABI = Object.freeze({
   outColumns: AUDIT_OUT_COLUMNS,
 });
 
+/**
+ * Ref namespace contract for AuditKernelSession node references (refs):
+ *
+ * - 'externalKey' (DEFAULT everywhere):
+ *   Caller's own node keys (strings, numbers, etc.), mapped 1:1 to internal u32 kernelNodeId via
+ *   nodeIdByKey (external key -> kernelNodeId) and keyByNodeId (kernelNodeId -> external key).
+ *   Fields in this namespace:
+ *     mountTree: descriptor.nodes[i].key (also nodeKey/id/nodeId via extractExternalKey),
+ *                parentKey/parentId/parent (plus explicit mount aliases id/nodeId of descriptor items).
+ *     updateDelta: patch.remove / patch.removeKeys items, patch.nodes[i].remove refs,
+ *                op target refs (op.key / op.nodeId / op.node_id / op.id) for SetStyle, SetText,
+ *                MoveNode, RemoveSubtree, RemoveNode, Remove, Invalidate,
+ *                parent refs (parentKey / parentId / parent / newParentId),
+ *                child list refs in SetChildrenOrder / ReplaceChildren (childKeys / childIds / children / ids).
+ *   External-key refs NEVER fall back to keyByNodeId. When an external key is absent from live nodes,
+ *   remove targets are ignored idempotently (not pushed to removedKeys; counted in ignoredMissingRemoveCount),
+ *   while non-remove target refs throw AuditKernelSessionError with code 'UNKNOWN_NODE_KEY'.
+ *   Node identity fields (patch.nodes[i].key and InsertNode record.key) are ALWAYS external keys.
+ *
+ * - 'kernelNodeId' (EXPLICIT OPT-IN ONLY):
+ *   Internal u32 kernelNodeId values (1..2^24-1), resolved through keyByNodeId restricted to live nodes
+ *   (a kernelNodeId never resolves to a removed/dead node or falls back to external keys).
+ *   Ways to opt in (never implicit):
+ *     1. Call/batch option: session.updateDelta(treeKey, patch, { refSpace: 'kernelNodeId' })
+ *        or patch.refSpace = 'kernelNodeId'. Bare numeric refs in reference fields above then mean kernelNodeId.
+ *     2. Dedicated method: session.updateDeltaByKernelNodeId(treeKey, patch, options).
+ *     3. Per-op / per-ref override: op.refSpace = 'kernelNodeId' (or 'externalKey'), op.kernelNodeId = <u32>,
+ *        or wrapper ref { kernelNodeId: <u32> } (no external key fields). Explicit { key: <externalKey> } always
+ *        selects externalKey space for that ref. Parent root sentinels null / undefined / -1 / 0xffffffff
+ *        always mean root in either namespace.
+ *
+ * TextBundle inline element entries are encoded with kernelNodeId for the Rust ABI; structural ops reuse a
+ * node's existing normalized bundle directly so inline kernelNodeIds are never remapped a second time.
+ */
+export const AUDIT_REF_SPACE = Object.freeze({
+  EXTERNAL_KEY: 'externalKey',
+  KERNEL_NODE_ID: 'kernelNodeId',
+});
+
 export class AuditKernelSessionError extends Error {
   constructor(message, info = {}) {
     super(message);
@@ -143,6 +182,20 @@ function isPlainObject(value) {
   return value !== null && typeof value === 'object' && !Array.isArray(value) && !ArrayBuffer.isView(value);
 }
 
+function normalizeAuditRefSpace(space) {
+  if (space === undefined || space === null) return AUDIT_REF_SPACE.EXTERNAL_KEY;
+  if (space === AUDIT_REF_SPACE.EXTERNAL_KEY) return space;
+  if (space === AUDIT_REF_SPACE.KERNEL_NODE_ID) return space;
+  throw new TypeError(`unknown refSpace '${String(space)}'; expected 'externalKey' or 'kernelNodeId'`);
+}
+
+function hasExternalKeyField(obj) {
+  return Boolean(obj) && (
+    obj.key !== undefined || obj.nodeKey !== undefined || obj.node_key !== undefined
+    || obj.externalKey !== undefined || obj.id !== undefined || obj.nodeId !== undefined || obj.node_id !== undefined
+  );
+}
+
 function pickField(obj, keys, fallback) {
   if (!obj) return fallback;
   for (const key of keys) {
@@ -175,7 +228,7 @@ function mapInlineEntries(bundle, resolveExternalKeyToKernelId) {
   if (!bundle.inline) return bundle;
   const inline = bundle.inline.map((entry) => {
     if (entry.kind !== 'element') return entry;
-    const kernelId = resolveExternalKeyToKernelId(entry.nodeId);
+    const kernelId = resolveExternalKeyToKernelId(entry.nodeId, true);
     return { kind: 'element', nodeId: kernelId };
   });
   return { ...bundle, inline };
@@ -304,26 +357,46 @@ function extractExternalKey(raw) {
   return raw;
 }
 
-const UTF8_ENCODER = typeof TextEncoder !== 'undefined' ? new TextEncoder() : null;
-
 function encodeUtf8Local(str) {
-  if (UTF8_ENCODER) return UTF8_ENCODER.encode(str);
-  const out = [];
-  for (let i = 0; i < str.length; i += 1) {
-    let code = str.charCodeAt(i);
-    if (code >= 0xd800 && code <= 0xdbff && i + 1 < str.length) {
-      const next = str.charCodeAt(i + 1);
+  const s = String(str);
+  const out = new Uint8Array(s.length * 3);
+  let p = 0;
+  for (let i = 0; i < s.length; i += 1) {
+    let code = s.charCodeAt(i);
+    if (code < 0x80) {
+      out[p] = code;
+      p += 1;
+      continue;
+    }
+    if (code >= 0xd800 && code <= 0xdbff) {
+      const next = i + 1 < s.length ? s.charCodeAt(i + 1) : 0;
       if (next >= 0xdc00 && next <= 0xdfff) {
         code = 0x10000 + ((code - 0xd800) << 10) + (next - 0xdc00);
         i += 1;
+      } else {
+        code = 0xfffd;
       }
+    } else if (code >= 0xdc00 && code <= 0xdfff) {
+      code = 0xfffd;
     }
-    if (code < 0x80) out.push(code);
-    else if (code < 0x800) out.push(0xc0 | (code >> 6), 0x80 | (code & 0x3f));
-    else if (code < 0x10000) out.push(0xe0 | (code >> 12), 0x80 | ((code >> 6) & 0x3f), 0x80 | (code & 0x3f));
-    else out.push(0xf0 | (code >> 18), 0x80 | ((code >> 12) & 0x3f), 0x80 | ((code >> 6) & 0x3f), 0x80 | (code & 0x3f));
+    if (code < 0x800) {
+      out[p] = 0xc0 | (code >> 6);
+      out[p + 1] = 0x80 | (code & 0x3f);
+      p += 2;
+    } else if (code < 0x10000) {
+      out[p] = 0xe0 | (code >> 12);
+      out[p + 1] = 0x80 | ((code >> 6) & 0x3f);
+      out[p + 2] = 0x80 | (code & 0x3f);
+      p += 3;
+    } else {
+      out[p] = 0xf0 | (code >> 18);
+      out[p + 1] = 0x80 | ((code >> 12) & 0x3f);
+      out[p + 2] = 0x80 | ((code >> 6) & 0x3f);
+      out[p + 3] = 0x80 | (code & 0x3f);
+      p += 4;
+    }
   }
-  return Uint8Array.from(out);
+  return p === out.length ? out : out.subarray(0, p);
 }
 
 function createSoaBuffers(capacity) {
@@ -502,6 +575,7 @@ export class AuditKernelSession {
       maxInputCapacity: 0,
       maxStyleCapacity: 0,
       maxAuxCapacity: 0,
+      ignoredMissingRemoveCount: 0,
     };
   }
 
@@ -555,6 +629,23 @@ export class AuditKernelSession {
       this._textIds.set(key, id);
     }
     return id;
+  }
+
+  _internWatermarks() {
+    return { styleId: this._nextStyleId, textId: this._nextTextId };
+  }
+
+  _rollbackUncommittedInterns(mark) {
+    if (!mark) return;
+    for (const [id, style] of Array.from(this._stylesById.entries())) {
+      if (id >= mark.styleId) {
+        this._stylesById.delete(id);
+        this._styleIds.delete(styleContentKey(style));
+      }
+    }
+    for (const [key, id] of Array.from(this._textIds.entries())) {
+      if (id >= mark.textId) this._textIds.delete(key);
+    }
   }
 
   _resolveStyleId(raw, fallbackStyleId) {
@@ -966,6 +1057,9 @@ export class AuditKernelSession {
     record.keyByNodeId = model.keyByNodeId;
     record.nextKernelNodeId = model.nextKernelNodeId;
     record.liveKeyByNodeId = new Map(model.keyByNodeId);
+    record.lastRemovedKeys = Array.isArray(model.removedKeys) ? model.removedKeys.slice() : [];
+    record.lastIgnoredMissingRemoveCount = model.ignoredMissingRemoveCount || 0;
+    this._stats.ignoredMissingRemoveCount = (this._stats.ignoredMissingRemoveCount || 0) + (model.ignoredMissingRemoveCount || 0);
     record.live = true;
     record.hasMountedOnce = true;
   }
@@ -1024,7 +1118,23 @@ export class AuditKernelSession {
     };
   }
 
-  _applyPatchToModel(record, patch) {
+  /**
+   * Applies an external-key patch to shadow model Maps and commits nothing on throw.
+   * options.refSpace defaults to 'externalKey' (see AUDIT_REF_SPACE contract at top of file).
+   * Returns a model descriptor consumed by _runCanonicalFull / _runDeltaBatch and _commitModel.
+   */
+  _applyPatchToModel(record, patch, options = {}) {
+    const internMark = this._internWatermarks();
+    try {
+      return this._applyPatchToModelInner(record, patch, options);
+    } catch (err) {
+      this._rollbackUncommittedInterns(internMark);
+      throw err;
+    }
+  }
+
+  _applyPatchToModelInner(record, patch, options = {}) {
+    const patchOptions = isPlainObject(options) ? options : {};
     const committedNodes = record.nodes;
     const nodes = new Map();
     for (const [k, n] of committedNodes) {
@@ -1039,6 +1149,35 @@ export class AuditKernelSession {
     let forceFull = !record.live || !record.hasMountedOnce;
     const touchedKeys = new Set();
     const removedKeys = [];
+    const removedKeySet = new Set();
+    const explicitParentByNodeKey = new Map();
+    let ignoredMissingRemoveCount = 0;
+
+    const defaultRefSpace = normalizeAuditRefSpace(
+      patchOptions.refSpace !== undefined
+        ? patchOptions.refSpace
+        : (patch.refSpace !== undefined ? patch.refSpace : AUDIT_REF_SPACE.EXTERNAL_KEY),
+    );
+
+    const childrenByParent = new Map();
+    const detachFromParent = (k, pk) => {
+      if (pk === null || pk === undefined || pk === k) return;
+      const sibs = childrenByParent.get(pk);
+      if (sibs) {
+        sibs.delete(k);
+        if (sibs.size === 0) childrenByParent.delete(pk);
+      }
+    };
+    const attachToParent = (k, pk) => {
+      if (pk === null || pk === undefined || pk === k) return;
+      let sibs = childrenByParent.get(pk);
+      if (!sibs) {
+        sibs = new Set();
+        childrenByParent.set(pk, sibs);
+      }
+      sibs.add(k);
+    };
+    for (const [k, n] of nodes) attachToParent(k, n.parentKey);
 
     const vpPatch = patch.viewport;
     if (vpPatch || patch.width !== undefined || patch.height !== undefined) {
@@ -1048,32 +1187,81 @@ export class AuditKernelSession {
       viewport = normalizeViewport({ width: w, height: h, dpr: d });
     }
 
-    const mapExternalFromRef = (ref) => {
+    const keyForKernelNodeId = (rawId) => {
+      const id = typeof rawId === 'number' ? rawId : Number(rawId);
+      if (!Number.isInteger(id) || id <= 0) return undefined;
+      const mappedKey = keyByNodeId.get(id);
+      if (mappedKey === undefined || !nodes.has(mappedKey)) return undefined;
+      return nodes.get(mappedKey).kernelNodeId === id ? mappedKey : undefined;
+    };
+
+    // Returns an external key (or null for root sentinels). In 'externalKey' space keyByNodeId is NEVER consulted.
+    const mapExternalFromRef = (ref, refSpace = defaultRefSpace) => {
       if (ref === undefined || ref === null || ref === ROOT_SENTINEL || ref === -1) return null;
-      const target = extractExternalKey(ref);
-      if (nodes.has(target)) return target;
-      if (typeof target === 'number' && keyByNodeId.has(target)) return keyByNodeId.get(target);
-      return target;
+      const space = normalizeAuditRefSpace(refSpace);
+      if (ref !== null && typeof ref === 'object') {
+        if (ref.refSpace !== undefined && normalizeAuditRefSpace(ref.refSpace) === AUDIT_REF_SPACE.KERNEL_NODE_ID) {
+          return keyForKernelNodeId(ref.kernelNodeId !== undefined ? ref.kernelNodeId : ref.nodeId);
+        }
+        if (!hasExternalKeyField(ref) && ref.kernelNodeId !== undefined && ref.kernelNodeId !== null) {
+          return keyForKernelNodeId(ref.kernelNodeId);
+        }
+        return extractExternalKey(ref);
+      }
+      if (space === AUDIT_REF_SPACE.KERNEL_NODE_ID) return keyForKernelNodeId(ref);
+      return extractExternalKey(ref);
     };
 
-    const resolveExternalKeyToKernelId = (refKey) => {
-      const key = mapExternalFromRef(refKey);
-      if (key === null || key === undefined) {
-        throw new AuditKernelSessionError(`unknown node reference ${String(refKey)} in patch`, { code: 'UNKNOWN_NODE_KEY' });
+    const opTargetRef = (op) => {
+      if (op.kernelNodeId !== undefined && op.kernelNodeId !== null && op.key === undefined
+        && op.refSpace !== AUDIT_REF_SPACE.EXTERNAL_KEY) {
+        return { kernelNodeId: op.kernelNodeId };
       }
-      if (!nodeIdByKey.has(key)) {
-        if (nextKernelNodeId >= MAX_EXACT_F32_ID) throw new RangeError('kernel node_id exhausted');
-        const id = nextKernelNodeId++;
-        nodeIdByKey.set(key, id);
-        keyByNodeId.set(id, key);
-      }
-      return nodeIdByKey.get(key);
+      return pickField(op, ['key', 'nodeId', 'node_id', 'id'], undefined);
     };
 
-    const removedKeySet = new Set();
+    // TextBundle inline element entries carry kernelNodeIds for the Rust ABI.
+    // Normalized textBundle entries pass preferKernelNodeId=true (already numeric node_id); raw inline fields
+    // (nodeKey/key/nodeId) default to external key first and only then a live numeric kernelNodeId match.
+    const resolveInlineElementKernelId = (refKey, preferKernelNodeId = false) => {
+      if (refKey !== undefined && refKey !== null && refKey !== ROOT_SENTINEL) {
+        if (refKey !== null && typeof refKey === 'object' && !hasExternalKeyField(refKey) && refKey.kernelNodeId !== undefined) {
+          const byId = keyForKernelNodeId(refKey.kernelNodeId);
+          if (byId !== undefined) return nodes.get(byId).kernelNodeId;
+        } else {
+          const extKey = extractExternalKey(refKey);
+          if (preferKernelNodeId && typeof extKey === 'number' && Number.isInteger(extKey)) {
+            const byId = keyForKernelNodeId(extKey);
+            if (byId !== undefined) return nodes.get(byId).kernelNodeId;
+          }
+          if (extKey !== null && extKey !== undefined && nodes.has(extKey)) return nodes.get(extKey).kernelNodeId;
+          if (typeof extKey === 'number' && Number.isInteger(extKey)) {
+            const byId = keyForKernelNodeId(extKey);
+            if (byId !== undefined) return nodes.get(byId).kernelNodeId;
+          }
+        }
+      }
+      throw new AuditKernelSessionError(`unknown inline element node reference ${String(refKey)} in patch`, { code: 'UNKNOWN_NODE_KEY' });
+    };
 
-    const applyNodeUpsert = (raw, defaultIncludeParent = false) => {
-      const extKey = extractExternalKey(raw);
+    // Reuses an existing node's already-normalized bundle and working parent without re-mapping kernelNodeIds.
+    const rawForExisting = (node) => {
+      const raw = this._publicNodeToRaw(node);
+      delete raw.textBundle;
+      delete raw.parentKey;
+      return raw;
+    };
+
+    const applyNodeUpsert = (raw, defaultIncludeParent = false, upsertRefSpace = defaultRefSpace) => {
+      let extKey;
+      if (raw && typeof raw === 'object' && !hasExternalKeyField(raw) && raw.kernelNodeId !== undefined && raw.kernelNodeId !== null) {
+        extKey = keyForKernelNodeId(raw.kernelNodeId);
+        if (extKey === undefined) {
+          throw new AuditKernelSessionError(`unknown kernelNodeId ${String(raw.kernelNodeId)} in upsert`, { code: 'UNKNOWN_NODE_KEY' });
+        }
+      } else {
+        extKey = extractExternalKey(raw);
+      }
       if (extKey === undefined || extKey === null) throw new TypeError('patch node entry requires key or id');
       const committed = committedNodes.get(extKey) || null;
       const prevNode = nodes.get(extKey) || null;
@@ -1083,12 +1271,10 @@ export class AuditKernelSession {
         forceFull = true;
       }
 
-      let kernelNodeId = prevNode
-        ? prevNode.kernelNodeId
-        : (removedKeySet.has(extKey) ? 0 : (nodeIdByKey.get(extKey) || 0));
+      let kernelNodeId = prevNode ? prevNode.kernelNodeId : 0;
       if (!kernelNodeId) {
-        kernelNodeId = nextKernelNodeId++;
         if (nextKernelNodeId >= MAX_EXACT_F32_ID) throw new RangeError('kernel node_id exhausted');
+        kernelNodeId = nextKernelNodeId++;
         nodeIdByKey.set(extKey, kernelNodeId);
         keyByNodeId.set(kernelNodeId, extKey);
       }
@@ -1103,8 +1289,8 @@ export class AuditKernelSession {
       const bundleInputPresent = raw.text !== undefined || raw.textBundle !== undefined || raw.text_bundle !== undefined
         || raw.bundle !== undefined || raw.inline !== undefined || raw.textMetrics !== undefined || raw.fontMetrics !== undefined;
       const bundle = bundleInputPresent
-        ? normalizeBundleForNode(raw, resolveExternalKeyToKernelId)
-        : (prevNode ? prevNode.bundle : (committed ? committed.bundle : normalizeBundleForNode(raw, resolveExternalKeyToKernelId)));
+        ? normalizeBundleForNode(raw, resolveInlineElementKernelId)
+        : (prevNode ? prevNode.bundle : (committed ? committed.bundle : normalizeBundleForNode(raw, resolveInlineElementKernelId)));
       const bundleKey = textBundleContentKey(bundle);
       const textChanged = !committed || committed.bundleKey !== bundleKey;
       const textRef = this._internTextBundle(bundle);
@@ -1119,9 +1305,11 @@ export class AuditKernelSession {
         const rawParent = raw.parentKey !== undefined ? raw.parentKey
           : raw.parentId !== undefined ? raw.parentId
           : raw.newParentId !== undefined ? raw.newParentId : raw.parent;
-        const mapped = mapExternalFromRef(rawParent);
+        const mapped = mapExternalFromRef(rawParent, upsertRefSpace);
         if (mapped !== parentKey) includeParent = true;
         parentKey = mapped;
+        if (parentKey === null || parentKey === undefined) explicitParentByNodeKey.delete(extKey);
+        else explicitParentByNodeKey.set(extKey, parentKey);
       }
 
       const orderRaw = pickField(raw, ['order', 'orderIndex'], undefined);
@@ -1181,7 +1369,7 @@ export class AuditKernelSession {
         kernelNodeId,
         id: kernelNodeId,
         parentKey,
-        parentId: parentKey === null ? null : resolveExternalKeyToKernelId(parentKey),
+        parentId: null,
         order,
         styleId,
         textRef,
@@ -1195,36 +1383,49 @@ export class AuditKernelSession {
         transformContainingBlock,
         _meta: mergedMeta,
       };
+      if (prevNode) detachFromParent(extKey, prevNode.parentKey);
       nodes.set(extKey, node);
+      attachToParent(extKey, parentKey);
       touchedKeys.add(extKey);
     };
 
-    const removeRef = (ref) => {
-      const key = mapExternalFromRef(ref);
-      if (!nodes.has(key)) return;
-      const subtreeKeys = new Set([key]);
-      let grew = true;
-      while (grew) {
-        grew = false;
-        for (const [k, node] of nodes) {
-          if (!subtreeKeys.has(k) && node.parentKey !== null && subtreeKeys.has(node.parentKey)) {
-            subtreeKeys.add(k);
-            grew = true;
-          }
+    // Iterative BFS over childrenByParent: O(subtree size), no recursion, deterministic root-first order.
+    // Missing external keys are ignored idempotently and never fall back to keyByNodeId.
+    const removeRef = (ref, refSpace = defaultRefSpace, countIgnored = true) => {
+      const key = mapExternalFromRef(ref, refSpace);
+      if (key === null || key === undefined || !nodes.has(key)) {
+        if (countIgnored) ignoredMissingRemoveCount += 1;
+        return false;
+      }
+      const queue = [key];
+      const inSubtree = new Set(queue);
+      for (let qi = 0; qi < queue.length; qi += 1) {
+        const cur = queue[qi];
+        const kids = childrenByParent.get(cur);
+        if (!kids) continue;
+        for (const childKey of kids) {
+          if (inSubtree.has(childKey) || !nodes.has(childKey)) continue;
+          inSubtree.add(childKey);
+          queue.push(childKey);
         }
       }
-      for (const k of subtreeKeys) {
-        if (nodes.has(k)) {
-          nodes.delete(k);
-          removedKeys.push(k);
-          removedKeySet.add(k);
-          // Also drop any pending delta touches for removed nodes
-          if (nodes.get(k) && nodes.get(k)._meta) nodes.get(k)._meta = null;
-        }
+      for (const k of queue) {
+        const node = nodes.get(k);
+        if (!node) continue;
+        detachFromParent(k, node.parentKey);
+        childrenByParent.delete(k);
+        nodes.delete(k);
+        removedKeys.push(k);
+        removedKeySet.add(k);
+        explicitParentByNodeKey.delete(k);
+        touchedKeys.delete(k);
+        if (nodeIdByKey.get(k) === node.kernelNodeId) nodeIdByKey.delete(k);
+        if (keyByNodeId.get(node.kernelNodeId) === k) keyByNodeId.delete(node.kernelNodeId);
       }
+      return true;
     };
 
-    for (const ref of patch.remove || patch.removeKeys || []) removeRef(ref);
+    for (const ref of patch.remove || patch.removeKeys || []) removeRef(ref, defaultRefSpace, true);
 
     const rawNodes = Array.isArray(patch.nodes)
       ? patch.nodes
@@ -1232,13 +1433,15 @@ export class AuditKernelSession {
         ? Array.from(patch.nodes.values())
         : (patch.node ? [patch.node] : []);
     for (const raw of rawNodes) {
-      if (raw && raw.remove === true) removeRef(extractExternalKey(raw));
-      else applyNodeUpsert(raw, raw && raw.parentKey !== undefined);
+      const rawSpace = raw && raw.refSpace !== undefined ? raw.refSpace : defaultRefSpace;
+      if (raw && raw.remove === true) removeRef(raw, rawSpace, true);
+      else applyNodeUpsert(raw, raw && raw.parentKey !== undefined, rawSpace);
     }
 
     const ops = Array.isArray(patch.ops) ? patch.ops : [];
     for (const op of ops) {
       if (!isPlainObject(op)) throw new TypeError('patch op must be an object');
+      const opSpace = op.refSpace !== undefined ? op.refSpace : defaultRefSpace;
       const opName = String(pickField(op, ['op', 'type', 'kind'], '')).toLowerCase().replace(/_/g, '');
       switch (opName) {
         case 'setviewport': {
@@ -1251,17 +1454,19 @@ export class AuditKernelSession {
           break;
         }
         case 'setstyle': {
-          const ref = pickField(op, ['key', 'nodeId', 'node_id', 'id']);
-          const key = mapExternalFromRef(ref);
+          const key = mapExternalFromRef(opTargetRef(op), opSpace);
           const prev = nodes.get(key);
-          const st = op.style !== undefined ? op.style : (this._stylesById.get(op.styleId) || {});
           if (!prev) throw new AuditKernelSessionError(`SetStyle on unknown node ${String(key)}`, { code: 'UNKNOWN_NODE_KEY' });
-          applyNodeUpsert({ key, style: st }, false);
+          let st = {};
+          if (op.style !== undefined) st = op.style;
+          else if (op.styleId !== undefined && op.styleId !== null) {
+            st = this._stylesById.get(this._resolveStyleId(op.styleId, undefined));
+          }
+          applyNodeUpsert({ key, style: st }, false, opSpace);
           break;
         }
         case 'settext': {
-          const ref = pickField(op, ['key', 'nodeId', 'node_id', 'id']);
-          const key = mapExternalFromRef(ref);
+          const key = mapExternalFromRef(opTargetRef(op), opSpace);
           const prev = nodes.get(key);
           if (!prev) throw new AuditKernelSessionError(`SetText on unknown node ${String(key)}`, { code: 'UNKNOWN_NODE_KEY' });
           const textInput = op.bundle || op.textBundle || (op.text !== undefined ? op.text : '');
@@ -1272,58 +1477,64 @@ export class AuditKernelSession {
               advances: op.advances,
               fontMetrics: op.fontMetrics || (prev.bundle && prev.bundle.fontMetrics),
               textMetrics: op.textMetrics,
-            }, false);
+            }, false, opSpace);
           } else {
-            applyNodeUpsert({ key, textBundle: textInput }, false);
+            applyNodeUpsert({ key, textBundle: textInput }, false, opSpace);
           }
           break;
         }
         case 'insertnode':
         case 'insert': {
-          applyNodeUpsert(op.record || op.node || op, true);
+          const rec = op.record || op.node || op;
+          applyNodeUpsert(rec, true, rec && rec.refSpace !== undefined ? rec.refSpace : opSpace);
           break;
         }
         case 'removesubtree':
         case 'remove':
         case 'removenode': {
-          removeRef(pickField(op, ['key', 'nodeId', 'node_id', 'id']));
+          removeRef(opTargetRef(op), opSpace, true);
           break;
         }
         case 'movenode':
         case 'move': {
-          const ref = pickField(op, ['key', 'nodeId', 'node_id', 'id']);
-          const key = mapExternalFromRef(ref);
+          const key = mapExternalFromRef(opTargetRef(op), opSpace);
           const prev = nodes.get(key);
           if (!prev) throw new AuditKernelSessionError(`Move on unknown node ${String(key)}`, { code: 'UNKNOWN_NODE_KEY' });
           const newParentRaw = op.parentKey !== undefined ? op.parentKey : (op.parentId !== undefined ? op.parentId : op.parent);
           const order = op.order === undefined ? prev.order : (Number(op.order) >>> 0);
           applyNodeUpsert({
-            ...this._publicNodeToRaw(prev),
-            parentKey: newParentRaw === null ? null : mapExternalFromRef(newParentRaw),
+            ...rawForExisting(prev),
+            parentKey: newParentRaw === undefined ? null : newParentRaw,
             order,
-          }, true);
+          }, true, opSpace);
           break;
         }
         case 'setchildrenorder': {
           const parentRef = pickField(op, ['parentKey', 'parentId', 'parent'], null);
-          const parentKey = parentRef === null ? null : mapExternalFromRef(parentRef);
+          const parentKey = parentRef === null ? null : mapExternalFromRef(parentRef, opSpace);
+          if (parentKey !== null && parentKey !== undefined && !nodes.has(parentKey)) {
+            throw new AuditKernelSessionError(`SetChildrenOrder on unknown parent ${String(parentKey)}`, { code: 'UNKNOWN_NODE_KEY' });
+          }
           const childRefs = op.childKeys || op.childIds || op.children || op.ids || [];
           for (let i = 0; i < childRefs.length; i += 1) {
-            const ck = mapExternalFromRef(childRefs[i]);
+            const ck = mapExternalFromRef(childRefs[i], opSpace);
             const childNode = nodes.get(ck);
             if (!childNode) throw new AuditKernelSessionError(`child ${String(ck)} not found`, { code: 'UNKNOWN_NODE_KEY' });
-            applyNodeUpsert({ ...this._publicNodeToRaw(childNode), parentKey, order: i }, true);
+            applyNodeUpsert({ ...rawForExisting(childNode), parentKey: parentRef, order: i }, true, opSpace);
           }
           break;
         }
         case 'replacechildren': {
           const parentRef = pickField(op, ['parentKey', 'parentId', 'parent'], null);
-          const parentKey = parentRef === null ? null : mapExternalFromRef(parentRef);
+          const parentKey = parentRef === null ? null : mapExternalFromRef(parentRef, opSpace);
+          if (parentKey !== null && parentKey !== undefined && !nodes.has(parentKey)) {
+            throw new AuditKernelSessionError(`ReplaceChildren on unknown parent ${String(parentKey)}`, { code: 'UNKNOWN_NODE_KEY' });
+          }
           const childRefs = op.childKeys || op.childIds || op.children || op.ids || [];
           // Snapshot child descriptors BEFORE removing any subtree so cross-level descendants never fail lookup.
           const collected = [];
           for (let i = 0; i < childRefs.length; i += 1) {
-            const ck = mapExternalFromRef(childRefs[i]);
+            const ck = mapExternalFromRef(childRefs[i], opSpace);
             const found = nodes.get(ck) || committedNodes.get(ck) || null;
             if (!found) throw new AuditKernelSessionError(`child ${String(ck)} not found`, { code: 'UNKNOWN_NODE_KEY' });
             collected.push({ key: ck, node: { ...found } });
@@ -1333,31 +1544,31 @@ export class AuditKernelSession {
           for (const [k, n] of nodes) {
             if (n.parentKey === parentKey && !keepKeys.has(k)) toRemove.push(k);
           }
-          for (const k of toRemove) removeRef(k);
+          for (const k of toRemove) removeRef(k, AUDIT_REF_SPACE.EXTERNAL_KEY, false);
           for (let i = 0; i < collected.length; i += 1) {
             const { key: ck, node: saved } = collected[i];
             applyNodeUpsert({
-              ...this._publicNodeToRaw(saved),
+              ...rawForExisting(saved),
               key: ck,
-              parentKey,
+              parentKey: parentRef,
               order: i,
-            }, true);
+            }, true, opSpace);
           }
           forceFull = true;
           break;
         }
         case 'reset': {
-          for (const key of Array.from(nodes.keys())) removeRef(key);
+          for (const key of Array.from(nodes.keys())) removeRef(key, AUDIT_REF_SPACE.EXTERNAL_KEY, false);
           forceFull = true;
           break;
         }
         case 'invalidate': {
-          const nodeRef = op.key !== undefined ? op.key : op.nodeId;
+          const nodeRef = opTargetRef(op);
           if (nodeRef !== null && nodeRef !== undefined) {
-            const key = mapExternalFromRef(nodeRef);
+            const key = mapExternalFromRef(nodeRef, opSpace);
             if (nodes.has(key)) {
               const prev = nodes.get(key);
-              applyNodeUpsert({ ...this._publicNodeToRaw(prev) }, false);
+              applyNodeUpsert(rawForExisting(prev), false, opSpace);
               const n = nodes.get(key);
               if (!n._meta) n._meta = { includeText: false, includeParent: false, includeFirstLine: false, extraFlags: 0 };
               n._meta = {
@@ -1376,6 +1587,17 @@ export class AuditKernelSession {
         }
         default:
           throw new TypeError(`unsupported delta op '${op.op || op.type || op.kind}'`);
+      }
+    }
+
+    // Validate explicitly supplied parent refs after all upserts/ops so same-batch forward refs resolve,
+    // while nonexistent parents (including removed external keys colliding with kernelNodeIds) fail atomically.
+    for (const [nodeKey, parentKey] of explicitParentByNodeKey) {
+      if (!nodes.has(nodeKey)) continue;
+      if (parentKey !== null && parentKey !== undefined && parentKey !== nodeKey && !nodes.has(parentKey)) {
+        throw new AuditKernelSessionError(`parent ${String(parentKey)} not found for node ${String(nodeKey)} in patch`, {
+          code: 'UNKNOWN_NODE_KEY',
+        });
       }
     }
 
@@ -1414,7 +1636,9 @@ export class AuditKernelSession {
       const kids = childrenMap.get(key);
       if (kids) for (let i = kids.length - 1; i >= 0; i -= 1) stack.push(kids[i]);
     }
-    if (orderedNodes.length !== nodes.size) forceFull = true;
+    if (orderedNodes.length !== nodes.size) {
+      throw new AuditKernelSessionError('patch produces unreachable/cyclic nodes', { code: 'CYCLE' });
+    }
 
     for (const n of orderedNodes) {
       n.parentKernelNodeId = n.parentKey !== null ? (nodes.get(n.parentKey) ? nodes.get(n.parentKey).kernelNodeId : null) : null;
@@ -1451,25 +1675,26 @@ export class AuditKernelSession {
       });
     }
 
+    // Emit REMOVE records only for kernelNodeIds that existed in the committed Rust tree and are gone now.
+    // Insert-then-remove inside one batch never sends unknown node_ids (which Rust rejects with status 2).
     const removedKernelIds = [];
     const cleanedRemovedKernelIds = new Set();
     for (const key of removedKeys) {
       const committedNode = committedNodes.get(key);
-      const id = committedNode ? committedNode.kernelNodeId : nodeIdByKey.get(key);
+      if (!committedNode || nodes.has(key)) continue;
+      const id = committedNode.kernelNodeId;
       if (id !== undefined && !cleanedRemovedKernelIds.has(id)) {
         removedKernelIds.push(id);
         cleanedRemovedKernelIds.add(id);
       }
-      if (!nodes.has(key)) {
-        const mappedId = nodeIdByKey.get(key);
-        nodeIdByKey.delete(key);
-        if (mappedId !== undefined) keyByNodeId.delete(mappedId);
-      } else {
-        // Key was removed and re-inserted in the same batch; ensure maps point to the surviving node.
-        const survivingId = nodes.get(key).kernelNodeId;
-        nodeIdByKey.set(key, survivingId);
-        keyByNodeId.set(survivingId, key);
-      }
+    }
+
+    // Committed key <-> kernelNodeId bijection covers live nodes only (no ghost or stale entries).
+    const liveNodeIdByKey = new Map();
+    const liveKeyByNodeId = new Map();
+    for (const [key, n] of nodes) {
+      liveNodeIdByKey.set(key, n.kernelNodeId);
+      liveKeyByNodeId.set(n.kernelNodeId, key);
     }
 
     return {
@@ -1480,8 +1705,10 @@ export class AuditKernelSession {
       localIndexByKey,
       touchedEntries,
       removedKernelIds,
-      nodeIdByKey,
-      keyByNodeId,
+      removedKeys,
+      ignoredMissingRemoveCount,
+      nodeIdByKey: liveNodeIdByKey,
+      keyByNodeId: liveKeyByNodeId,
       nextKernelNodeId,
       forceFull,
       liveFlag: true,
@@ -1611,77 +1838,111 @@ export class AuditKernelSession {
     return status;
   }
 
+  /**
+   * Applies a delta patch atomically. All node refs default to external keys ('externalKey' refSpace) and never
+   * fall back to keyByNodeId. Pass options.refSpace='kernelNodeId' (or patch.refSpace, or explicit { kernelNodeId }
+   * wrappers / op.refSpace) for explicit internal kernelNodeId addressing — see AUDIT_REF_SPACE.
+   * On JS throw or uncommitted non-OK result, record.nodes / nodeIdByKey / keyByNodeId / viewport and uncommitted
+   * style/text intern entries stay at their pre-patch state (kernelNodeId/style id counters may keep monotonic holes).
+   */
   updateDelta(treeKey, patch = {}, options = {}) {
     this._assertAlive();
     const record = this._resolveTree(treeKey, true);
+    const opts = isPlainObject(options) ? options : {};
     const patchObj = Array.isArray(patch) ? { ops: patch } : (isPlainObject(patch) ? patch : {});
-    const model = this._applyPatchToModel(record, patchObj);
-    const viewport = model.viewport;
+    const internMark = this._internWatermarks();
+    try {
+      const model = this._applyPatchToModel(record, patchObj, opts);
+      const viewport = model.viewport;
 
-    if (!record.live || model.forceFull) {
-      const status = this._runCanonicalFull(record, model);
-      if (status === AUDIT_STATUS_OK) {
-        this._commitModel(record, model);
-        return this._makeResult(AUDIT_STATUS_OK, viewport, {
+      if (!record.live || model.forceFull) {
+        const status = this._runCanonicalFull(record, model);
+        if (status === AUDIT_STATUS_OK) {
+          this._commitModel(record, model);
+          return this._makeResult(AUDIT_STATUS_OK, viewport, {
+            kind: 'full',
+            treeKey,
+            keyByNodeId: record.liveKeyByNodeId,
+            resyncRecovered: false,
+          });
+        }
+        record.live = false;
+        this._rollbackUncommittedInterns(internMark);
+        return this._makeResult(status, viewport, {
           kind: 'full',
           treeKey,
           keyByNodeId: record.liveKeyByNodeId,
           resyncRecovered: false,
+          needsFull: true,
         });
       }
-      return this._makeResult(status, viewport, { kind: 'full', treeKey, keyByNodeId: record.liveKeyByNodeId, resyncRecovered: false });
-    }
 
-    this._stats.deltaCount += 1;
-    let status = this._runDeltaBatch(record, model);
+      this._stats.deltaCount += 1;
+      const status = this._runDeltaBatch(record, model);
 
-    if (status === AUDIT_STATUS_RESYNC || status === AUDIT_STATUS_PROTOCOL_ERROR) {
-      if (status === AUDIT_STATUS_RESYNC) this._stats.resyncCount += 1;
-      if (options.autoResync !== false) {
-        const retryStatus = this._runCanonicalFull(record, model);
-        if (retryStatus === AUDIT_STATUS_OK) {
-          this._stats.resyncRecoveredCount += 1;
-          this._commitModel(record, model);
-          return this._makeResult(AUDIT_STATUS_OK, viewport, {
+      if (status === AUDIT_STATUS_RESYNC || status === AUDIT_STATUS_PROTOCOL_ERROR) {
+        if (status === AUDIT_STATUS_RESYNC) this._stats.resyncCount += 1;
+        if (opts.autoResync !== false) {
+          const retryStatus = this._runCanonicalFull(record, model);
+          if (retryStatus === AUDIT_STATUS_OK) {
+            this._stats.resyncRecoveredCount += 1;
+            this._commitModel(record, model);
+            return this._makeResult(AUDIT_STATUS_OK, viewport, {
+              kind: 'delta',
+              treeKey,
+              keyByNodeId: record.liveKeyByNodeId,
+              resyncRecovered: true,
+            });
+          }
+          this._rollbackUncommittedInterns(internMark);
+          return this._makeResult(retryStatus, viewport, {
             kind: 'delta',
             treeKey,
             keyByNodeId: record.liveKeyByNodeId,
-            resyncRecovered: true,
+            resyncRecovered: false,
           });
         }
-        return this._makeResult(retryStatus, viewport, {
+        record.live = false;
+        this._rollbackUncommittedInterns(internMark);
+        return this._makeResult(AUDIT_STATUS_RESYNC, viewport, {
+          kind: 'delta',
+          treeKey,
+          keyByNodeId: record.keyByNodeId,
+          resyncRecovered: false,
+        });
+      }
+
+      if (status === AUDIT_STATUS_OK) {
+        this._commitModel(record, model);
+        return this._makeResult(AUDIT_STATUS_OK, viewport, {
           kind: 'delta',
           treeKey,
           keyByNodeId: record.liveKeyByNodeId,
           resyncRecovered: false,
         });
       }
-      record.live = false;
-      return this._makeResult(AUDIT_STATUS_RESYNC, viewport, {
-        kind: 'delta',
-        treeKey,
-        keyByNodeId: record.keyByNodeId,
-        resyncRecovered: false,
-      });
-    }
 
-    if (status === AUDIT_STATUS_OK) {
-      this._commitModel(record, model);
-      return this._makeResult(AUDIT_STATUS_OK, viewport, {
+      record.live = false;
+      this._rollbackUncommittedInterns(internMark);
+      return this._makeResult(status, viewport, {
         kind: 'delta',
         treeKey,
         keyByNodeId: record.liveKeyByNodeId,
         resyncRecovered: false,
       });
+    } catch (err) {
+      this._rollbackUncommittedInterns(internMark);
+      throw err;
     }
+  }
 
-    record.live = false;
-    return this._makeResult(status, viewport, {
-      kind: 'delta',
-      treeKey,
-      keyByNodeId: record.liveKeyByNodeId,
-      resyncRecovered: false,
-    });
+  /**
+   * Explicit internal kernelNodeId refSpace entry: same semantics and return shape as updateDelta, with
+   * options.refSpace forced to 'kernelNodeId' (bare numeric refs resolve via keyByNodeId to live nodes only).
+   */
+  updateDeltaByKernelNodeId(treeKey, patch = {}, options = {}) {
+    const opts = isPlainObject(options) ? options : {};
+    return this.updateDelta(treeKey, patch, { ...opts, refSpace: AUDIT_REF_SPACE.KERNEL_NODE_ID });
   }
 
   _buildPublicSoa(boxCount, keyByNodeId) {
@@ -1733,7 +1994,7 @@ export class AuditKernelSession {
       status,
       boxesSoA: this._buildPublicSoa(boxCount, meta.keyByNodeId || null),
       boxCount,
-      needsFull: status === AUDIT_STATUS_RESYNC,
+      needsFull: meta.needsFull !== undefined ? Boolean(meta.needsFull) : status === AUDIT_STATUS_RESYNC,
       resyncRecovered: Boolean(meta.resyncRecovered),
       kind: meta.kind || 'delta',
       viewport,

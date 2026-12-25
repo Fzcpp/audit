@@ -191,9 +191,9 @@ test('events: preventDefault returns false on dispatchEvent and is ignored when 
   assert.equal(dispatchEventW3C(target, { type: 'wheel', cancelable: true }), true);
 });
 
-test('events: add during dispatch does NOT fire this dispatch; remove during dispatch DOES skip removed listener', () => {
+test('events: add during dispatch on current node does NOT fire this turn, on unreached bubble ancestor DOES fire; remove skips listener', () => {
   const { nodes, target } = makeChain(['body', 'div', 'button']);
-  const [body, div, button] = nodes;
+  const [body, , button] = nodes;
   const log = [];
 
   const lateOnButton = () => log.push('added-during-dispatch-on-target');
@@ -203,7 +203,8 @@ test('events: add during dispatch does NOT fire this dispatch; remove during dis
   addEventListenerW3C(button, 'click', () => {
     log.push('first');
     addEventListenerW3C(button, 'click', lateOnButton);
-    // Adding to body AFTER capture phase already ran, BEFORE bubble reaches body:
+    // Chromium 140 (M102 ev-024): body bubble phase has not started yet, so a bubble
+    // listener added to body now IS invoked when bubbling reaches body this dispatch.
     addEventListenerW3C(body, 'click', lateOnBody);
     removeEventListenerW3C(button, 'click', victim);
   });
@@ -211,12 +212,18 @@ test('events: add during dispatch does NOT fire this dispatch; remove during dis
   addEventListenerW3C(button, 'click', () => log.push('third-survives'));
 
   dispatchEventW3C(target, { type: 'click', bubbles: true });
-  assert.deepEqual(log, ['first', 'third-survives']);
+  assert.deepEqual(log, ['first', 'third-survives', 'added-during-dispatch-on-body-ancestor']);
+  assert.equal(log.includes('added-during-dispatch-on-target'), false, 'addition on target AT_TARGET visit must wait until next dispatch');
 
-  // On next dispatch lateOnButton and lateOnBody DO run.
+  // On next dispatch lateOnButton and lateOnBody DO run (lateOnButton once — deduped).
+  log.length = 0;
   dispatchEventW3C(target, { type: 'click', bubbles: true });
-  assert.ok(log.includes('added-during-dispatch-on-target'));
-  assert.ok(log.includes('added-during-dispatch-on-body-ancestor'));
+  assert.deepEqual(log, [
+    'first',
+    'third-survives',
+    'added-during-dispatch-on-target',
+    'added-during-dispatch-on-body-ancestor',
+  ]);
   assert.equal(log.filter((x) => x === 'victim-should-not-run').length, 0);
 });
 

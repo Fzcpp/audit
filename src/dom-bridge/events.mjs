@@ -25,17 +25,24 @@
 //
 // How this bridge fixes it:
 // - `dispatchEventW3C(target, event, pathNodes)` runs CAPTURING (root -> parent in
-//   reverse pathNodes) -> AT_TARGET (capture & bubble listeners together in
-//   registration order) -> BUBBLING (parent -> root only when `event.bubbles !== false`).
-//   Even non-bubbling events run ancestor capture listeners and AT_TARGET listeners.
+//   reverse pathNodes) -> AT_TARGET (capture group first in registration order, then
+//   bubble group in registration order, matching Chromium 140) -> BUBBLING (parent ->
+//   root only when `event.bubbles !== false`). Even non-bubbling events run ancestor
+//   capture listeners and AT_TARGET listeners.
 // - Local dispatch state holds propagationStopped / immediateStopped / passiveDepth
-//   (never read from leftover global flags on the event object). In `finally` we
-//   restore eventPhase=0, currentTarget=null and clear stop flags on `event`, and
-//   restore any pre-existing methods we shadowed, so event objects can be reused.
-// - Per-phase snapshot per node + `record.removed` / liveness checks + `addedSeq >
-//   dispatchStartSeq` check: listeners removed during dispatch are skipped immediately;
-//   listeners added during dispatch do not fire during that dispatch; `once` removes
-//   ONLY that exact record before invoking; `addEventListener` dedups by
+//   (never read from leftover global flags on the event object). `stopPropagation()`
+//   finishes the current listener group on the current node and blocks subsequent
+//   phases/groups/nodes; `stopImmediatePropagation()` halts the current node at once.
+//   In `finally` we restore eventPhase=0, currentTarget=null and clear stop flags on
+//   `event`, and restore any pre-existing methods we shadowed, so event objects can
+//   be reused.
+// - Per-phase-group listener list snapshot taken when that phase group begins
+//   processing on a node (with `addedSeq > nodeStartSeq` guard) + `record.removed` /
+//   liveness checks: listeners removed during dispatch are skipped immediately;
+//   AT_TARGET capture and bubble sub-stages take separate snapshots (a bubble
+//   listener added on target during its capture sub-stage fires in target bubble),
+//   and listeners added to a node/group the path has not reached yet DO fire;
+//   `once` removes ONLY that exact record before invoking; `addEventListener` dedups by
 //   `(type, handler, capture)` and `removeEventListener` matches `capture` and never
 //   touches other-capture or duplicate-removed entries. Records with `passive: true`
 //   cannot `preventDefault()`.
@@ -531,8 +538,8 @@ export function dispatchEventW3C(target, event, pathNodes) {
 
   const path = computeEventPath(target, pathNodes);
   // Convert direct `node.onclick = fn` data properties into tracked listener records
-  // before `state.startSeq` is taken so pre-dispatch on* handlers are not treated as
-  // dynamically added during this dispatch.
+  // before any `nodeStartSeq` is recorded so pre-dispatch on* handlers are not treated
+  // as dynamically added during this dispatch.
   for (const node of path) {
     if (node != null) ensureOnHandlerSynced(node, type);
   }
@@ -547,7 +554,6 @@ export function dispatchEventW3C(target, event, pathNodes) {
     defaultPrevented: !!evt.defaultPrevented,
     passiveDepth: 0,
     active: true,
-    startSeq: ++globalListenerSeq,
   };
 
   // Preserve prior own property descriptors / field values so reuse leaves no residue.
@@ -573,7 +579,6 @@ export function dispatchEventW3C(target, event, pathNodes) {
     if (!state.active) return;
     state.propagationStopped = true;
     defineField(evt, 'cancelBubble', true);
-    defineField(evt, 'propagationStopped', true);
   };
   const stopImmediateFn = function stopImmediatePropagation() {
     if (!state.active) return;
@@ -611,35 +616,40 @@ export function dispatchEventW3C(target, event, pathNodes) {
   defineField(evt, 'defaultPrevented', !!state.defaultPrevented);
   defineField(evt, 'cancelBubble', false);
 
-  // Snapshot all nodes' listener lists BEFORE dispatch begins: listeners added while the
-  // event is propagating (even on an ancestor that has not run yet) do not fire this time.
-  const snapshotsByNode = new Map();
-  for (const node of path) {
-    if (node != null && !snapshotsByNode.has(node)) {
-      snapshotsByNode.set(node, entriesOfType(node, type).slice());
+  // A node's listener list and `nodeStartSeq` are captured when that node begins
+  // processing a given visit group (ancestor capture visit, AT_TARGET capture group,
+  // AT_TARGET bubble group, or ancestor bubble visit), never globally at dispatch
+  // start. Blink invokes capture and bubble listener groups on target as two separate
+  // passes with independent snapshots: a bubble listener added on target during its
+  // capture sub-stage DOES fire in the following bubble sub-stage (Chromium 140),
+  // whereas a bubble listener added during the bubble sub-stage waits until the next
+  // dispatch. Listeners removed before their turn never run (`removed` / liveness).
+  const visitSnapshots = new Map();
+  const invokeOnNodeGroup = (node, phaseKind, wantCapture) => {
+    let entry = visitSnapshots.get(node);
+    if (!entry) {
+      entry = { capture: null, bubble: null, targetCapture: null, targetBubble: null };
+      visitSnapshots.set(node, entry);
     }
-  }
+    const slot = phaseKind === CAPTURING_PHASE
+      ? 'capture'
+      : (phaseKind === AT_TARGET ? (wantCapture ? 'targetCapture' : 'targetBubble') : 'bubble');
+    let snap = entry[slot];
+    if (!snap) {
+      snap = { list: entriesOfType(node, type), nodeStartSeq: ++globalListenerSeq };
+      entry[slot] = snap;
+    }
+    const list = snap.list;
+    const nodeStartSeq = snap.nodeStartSeq;
 
-  const invokeOnNode = (node, phase) => {
-    const snapshot = snapshotsByNode.get(node) || [];
-    const isTargetPhase = phase === AT_TARGET;
-
-    for (const raw of snapshot) {
-      if (!state.active) break;
-      if (state.immediateStopped) break;
+    for (const raw of list) {
+      if (!state.active || state.immediateStopped) break;
 
       const meta = readRecordMeta(raw);
       if (!meta || !meta.handler) continue;
       if (meta.removed || meta.removedNow) continue;
-
-      // Listener added during THIS dispatch never fires during this dispatch.
-      if (meta.addedSeq > state.startSeq) continue;
-
-      // Phase filtering: AT_TARGET invokes capture & non-capture in registration order.
-      if (!isTargetPhase) {
-        const wantCapture = phase === CAPTURING_PHASE;
-        if (meta.capture !== wantCapture) continue;
-      }
+      if (meta.capture !== wantCapture) continue;
+      if (meta.addedSeq > nodeStartSeq) continue;
 
       // Liveness check for external stores or records removed earlier in this loop.
       if (raw && typeof raw === 'object' && raw.removed === true) continue;
@@ -649,7 +659,6 @@ export function dispatchEventW3C(target, event, pathNodes) {
         removeRecordByRef(node, type, raw);
       }
 
-      if (state.passiveDepth === undefined) state.passiveDepth = 0;
       if (meta.passive) state.passiveDepth += 1;
       try {
         invokeListener(meta.handler, node, evt);
@@ -657,29 +666,30 @@ export function dispatchEventW3C(target, event, pathNodes) {
         if (meta.passive) state.passiveDepth -= 1;
       }
     }
-
   };
 
   activeDispatchDepth += 1;
   try {
-    // 1. Capture phase: ancestors from root down to target's parent.
+    // 1. Capture phase: ancestors from root down to target's parent (capture listeners only).
     for (let i = 0; i < path.length - 1; i += 1) {
       if (state.propagationStopped || state.immediateStopped) break;
       const node = path[i];
       if (node == null) continue;
       defineField(evt, 'eventPhase', CAPTURING_PHASE);
       defineField(evt, 'currentTarget', node);
-      defineField(evt, 'cancelBubble', state.propagationStopped);
-      invokeOnNode(node, CAPTURING_PHASE);
+      invokeOnNodeGroup(node, CAPTURING_PHASE, true);
     }
 
-    // 2. AT_TARGET phase: runs unless stopPropagation was already called in capture on a strict ancestor.
-    // DOM spec: stopPropagation in capture prevents reaching target? Per DOM spec, stopPropagation sets
-    // "stop propagation flag" which inner invoke checks BEFORE each struct in the path (including target).
+    // 2. AT_TARGET phase (Chromium 140): capture sub-stage then bubble sub-stage.
+    // stopPropagation() inside capture stops before the bubble sub-stage, but never
+    // interrupts remaining listeners inside the current capture sub-stage.
     if (!state.propagationStopped && !state.immediateStopped) {
       defineField(evt, 'eventPhase', AT_TARGET);
       defineField(evt, 'currentTarget', target);
-      invokeOnNode(target, AT_TARGET);
+      invokeOnNodeGroup(target, AT_TARGET, true);
+      if (!state.propagationStopped && !state.immediateStopped) {
+        invokeOnNodeGroup(target, AT_TARGET, false);
+      }
     }
 
     // 3. Bubble phase: parent up to root (reverse of ancestors) only if bubbles.
@@ -690,7 +700,7 @@ export function dispatchEventW3C(target, event, pathNodes) {
         if (node == null) continue;
         defineField(evt, 'eventPhase', BUBBLING_PHASE);
         defineField(evt, 'currentTarget', node);
-        invokeOnNode(node, BUBBLING_PHASE);
+        invokeOnNodeGroup(node, BUBBLING_PHASE, false);
       }
     }
 

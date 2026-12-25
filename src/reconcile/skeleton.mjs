@@ -18,7 +18,16 @@ const TABLE_TAGS = new Set([
   'table', 'thead', 'tbody', 'tfoot', 'tr', 'td', 'th', 'caption', 'colgroup',
 ]);
 
-const P_CLOSERS = new Set(['p', 'div', 'section', 'ul', 'ol', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6']);
+const P_CLOSERS = new Set([
+  'address', 'article', 'aside', 'blockquote', 'center', 'details', 'dialog', 'dir',
+  'div', 'dl', 'fieldset', 'figcaption', 'figure', 'footer', 'form', 'h1', 'h2', 'h3',
+  'h4', 'h5', 'h6', 'header', 'hgroup', 'hr', 'listing', 'main', 'menu', 'nav', 'ol',
+  'p', 'plaintext', 'pre', 'search', 'section', 'summary', 'table', 'ul', 'xmp',
+]);
+
+const BUTTON_SCOPE_BOUNDARY_TAGS = new Set([
+  'applet', 'caption', 'html', 'table', 'td', 'th', 'marquee', 'object', 'template', 'button',
+]);
 
 function impliesClose(openTag, topTag) {
   if (openTag === 'li') return topTag === 'li';
@@ -476,6 +485,92 @@ function skipM0Marker(s, start) {
   return j + 2;
 }
 
+function scanCommentToken(s, start) {
+  const n = s.length;
+  let j = start + 4;
+  if (j < n && s[j] === '>') return { end: j + 1, data: '' };
+  if (j < n && s[j] === '-' && s[j + 1] === '>') return { end: j + 2, data: '' };
+  let data = '';
+  while (j < n) {
+    if (s[j] !== '-') {
+      data += s[j];
+      j += 1;
+      continue;
+    }
+    if (j + 1 >= n) return { end: n, data };
+    if (s[j + 1] !== '-') {
+      data += '-';
+      j += 1;
+      continue;
+    }
+    let k = j + 2;
+    while (k < n) {
+      if (s[k] === '>') return { end: k + 1, data };
+      if (s[k] === '!') {
+        if (s[k + 1] === '>') return { end: k + 2, data };
+        if (k + 1 >= n) return { end: n, data };
+        data += '--!';
+        j = k + 1;
+        break;
+      }
+      if (s[k] === '-') {
+        data += '-';
+        k += 1;
+        continue;
+      }
+      data += '--';
+      j = k;
+      break;
+    }
+    if (k >= n) return { end: n, data };
+  }
+  return { end: n, data };
+}
+
+function scanBogusCommentToken(s, start, dataStart) {
+  const gt = s.indexOf('>', dataStart);
+  const end = gt === -1 ? s.length : gt + 1;
+  return { end, data: s.slice(dataStart, gt === -1 ? s.length : gt) };
+}
+
+function scanLfCharRefEnd(s, start) {
+  const n = s.length;
+  if (s[start] !== '&' || s[start + 1] !== '#') return -1;
+  let j = start + 2;
+  let isHex = false;
+  if (j < n && (s[j] === 'x' || s[j] === 'X')) {
+    isHex = true;
+    j += 1;
+  }
+  const digitsStart = j;
+  while (j < n) {
+    const c = s.charCodeAt(j);
+    const ok = isHex
+      ? ((c >= 48 && c <= 57) || (c >= 65 && c <= 70) || (c >= 97 && c <= 102))
+      : (c >= 48 && c <= 57);
+    if (!ok) break;
+    j += 1;
+  }
+  if (j === digitsStart) return -1;
+  let firstNonZero = digitsStart;
+  while (firstNonZero < j && s[firstNonZero] === '0') firstNonZero += 1;
+  const significant = s.slice(firstNonZero, j);
+  const isTen = isHex ? (significant === 'a' || significant === 'A') : significant === '10';
+  if (!isTen) return -1;
+  return s[j] === ';' ? j + 1 : j;
+}
+
+const TEMPLATE_KEEP_INSERTION_MODE_TAGS = new Set(['col', 'link', 'meta', 'script', 'style']);
+
+export function commentDataFromRaw(raw) {
+  const s = String(raw == null ? '' : raw);
+  if (s.startsWith('<!--')) return scanCommentToken(s, 0).data;
+  if (s.startsWith('<?')) return s.slice(1, s.endsWith('>') ? -1 : undefined);
+  if (s.startsWith('<!')) return s.slice(2, s.endsWith('>') ? -1 : undefined);
+  if (s.startsWith('</')) return s.slice(2, s.endsWith('>') ? -1 : undefined);
+  return s;
+}
+
 function findRawTextClose(s, lower, tag, from) {
   const needle = `</${tag}`;
   let pos = from;
@@ -492,7 +587,10 @@ function findRawTextClose(s, lower, tag, from) {
 }
 
 export function tokenizeHtml(input, options = {}) {
-  const s = String(input == null ? '' : input);
+  const rawInput = String(input == null ? '' : input);
+  const s = options.normalizeNewlines === false || rawInput.indexOf('\r') === -1
+    ? rawInput
+    : rawInput.replace(/\r\n?/g, '\n');
   const n = s.length;
   const lower = s.toLowerCase();
   const interpolate = options.interpolate !== false;
@@ -533,35 +631,59 @@ export function tokenizeHtml(input, options = {}) {
     }
 
     if (s.startsWith('<!--', i)) {
-      const close = s.indexOf('-->', i + 4);
-      const end = close === -1 ? n : close + 3;
-      tokens.push({ type: 'comment', raw: s.slice(i, end) });
-      i = end;
+      const c = scanCommentToken(s, i);
+      tokens.push({ type: 'comment', raw: s.slice(i, c.end), data: c.data, text: c.data });
+      i = c.end;
       continue;
     }
 
-    if (s.startsWith('<!', i) || s.startsWith('<?', i)) {
-      const gt = s.indexOf('>', i + 2);
-      const end = gt === -1 ? n : gt + 1;
-      tokens.push({ type: 'decl', raw: s.slice(i, end) });
-      i = end;
+    if (s.startsWith('<!', i)) {
+      if (s.slice(i + 2, i + 9).toLowerCase() === 'doctype') {
+        const gt = s.indexOf('>', i + 9);
+        const end = gt === -1 ? n : gt + 1;
+        tokens.push({ type: 'decl', raw: s.slice(i, end) });
+        i = end;
+        continue;
+      }
+      const b = scanBogusCommentToken(s, i, i + 2);
+      tokens.push({ type: 'comment', raw: s.slice(i, b.end), data: b.data, text: b.data });
+      i = b.end;
+      continue;
+    }
+
+    if (s.startsWith('<?', i)) {
+      const b = scanBogusCommentToken(s, i, i + 1);
+      tokens.push({ type: 'comment', raw: s.slice(i, b.end), data: b.data, text: b.data });
+      i = b.end;
       continue;
     }
 
     if (s.startsWith('</', i)) {
-      let j = i + 2;
-      while (j < n && isSpaceCode(s.charCodeAt(j))) j += 1;
-      const ts = j;
-      while (j < n && !isSpaceCode(s.charCodeAt(j)) && s[j] !== '>') j += 1;
-      const rawTag = s.slice(ts, j);
-      const gt = s.indexOf('>', j);
-      if (rawTag && isAsciiAlpha(rawTag.charCodeAt(0)) && gt !== -1) {
-        tokens.push({ type: 'close', tag: rawTag.toLowerCase(), raw: s.slice(i, gt + 1) });
-        i = gt + 1;
-      } else {
-        pushText('<');
-        i += 1;
+      if (i + 2 >= n) {
+        pushText('</');
+        i = n;
+        continue;
       }
+      if (s[i + 2] === '>') {
+        i += 3;
+        continue;
+      }
+      if (!isAsciiAlpha(s.charCodeAt(i + 2))) {
+        const b = scanBogusCommentToken(s, i, i + 2);
+        tokens.push({ type: 'comment', raw: s.slice(i, b.end), data: b.data, text: b.data });
+        i = b.end;
+        continue;
+      }
+      const gt = s.indexOf('>', i + 3);
+      if (gt === -1) {
+        i = n;
+        continue;
+      }
+      let j = i + 2;
+      while (j < n && !isSpaceCode(s.charCodeAt(j)) && s[j] !== '>' && s[j] !== '/') j += 1;
+      const rawTag = s.slice(i + 2, j);
+      tokens.push({ type: 'close', tag: rawTag.toLowerCase(), raw: s.slice(i, gt + 1) });
+      i = gt + 1;
       continue;
     }
 
@@ -650,6 +772,15 @@ export function tokenizeHtml(input, options = {}) {
 
       tokens.push({ type: 'open', tag, attrs, selfClosing, closed, raw: s.slice(i, j) });
       i = j;
+
+      if (!selfClosing && (tag === 'pre' || tag === 'listing' || tag === 'textarea')) {
+        if (s[i] === '\n') {
+          i += 1;
+        } else if (s[i] === '&') {
+          const lfEnd = scanLfCharRefEnd(s, i);
+          if (lfEnd !== -1) i = lfEnd;
+        }
+      }
 
       if (RAW_TEXT_TAGS.has(tag) && !selfClosing) {
         const closePos = findRawTextClose(s, lower, tag, i);
@@ -879,7 +1010,7 @@ function scanFragmentPieces(raw, fragmentSpecs) {
 }
 
 function buildPlanTree(source, options) {
-  const { interpolate, fragmentSpecs, state } = options;
+  const { interpolate, fragmentSpecs, state, preserveComments = false, normalizeNewlines } = options;
   const flags = {
     hasScriptTag: false,
     hasStyleTag: false,
@@ -893,9 +1024,12 @@ function buildPlanTree(source, options) {
     malformedInterpolationReason: null,
   };
   state.flags = flags;
-  const tokens = tokenizeHtml(source, { interpolate, flags });
+  const tokens = tokenizeHtml(source, { interpolate, flags, normalizeNewlines });
   const root = { type: 'root', children: [] };
   const stack = [root];
+  let hasCommentNode = false;
+  let hasSourceComment = false;
+  const templateInsertionModeByNode = new Map();
 
   const emitFragment = (top, expr) => {
     const slotIndex = state.slotCounter;
@@ -949,7 +1083,20 @@ function buildPlanTree(source, options) {
   };
 
   for (const tok of tokens) {
-    if (tok.type === 'comment' || tok.type === 'decl') continue;
+    if (tok.type === 'comment') {
+      hasSourceComment = true;
+      if (preserveComments) {
+        hasCommentNode = true;
+        const top = stack[stack.length - 1];
+        top.children.push({
+          type: 'comment',
+          nodeType: 8,
+          text: tok.data !== undefined ? tok.data : commentDataFromRaw(tok.raw),
+        });
+      }
+      continue;
+    }
+    if (tok.type === 'decl') continue;
     if (tok.type === 'text') {
       pushTextNodes(tok.text, null);
       continue;
@@ -967,6 +1114,17 @@ function buildPlanTree(source, options) {
       if (SVG_TAGS.has(tag)) flags.hasSvg = true;
 
       while (stack.length > 1 && impliesClose(tag, stack[stack.length - 1].tag)) stack.pop();
+
+      if (tag !== 'template' && !TEMPLATE_KEEP_INSERTION_MODE_TAGS.has(tag)) {
+        for (let s = stack.length - 1; s >= 1; s -= 1) {
+          if (stack[s].tag === 'template') {
+            if (templateInsertionModeByNode.get(stack[s]) === 'in template') {
+              templateInsertionModeByNode.set(stack[s], 'in body');
+            }
+            break;
+          }
+        }
+      }
 
       const seen = new Set();
       const attrs = [];
@@ -1019,10 +1177,45 @@ function buildPlanTree(source, options) {
       };
       const top = stack[stack.length - 1];
       top.children.push(node);
+      if (tag === 'template') templateInsertionModeByNode.set(node, 'in template');
       if (!tok.selfClosing && !VOID_TAGS.has(tag)) stack.push(node);
       continue;
     }
     if (tok.type === 'close') {
+      if (tok.tag === 'p') {
+        let pIndex = -1;
+        for (let s = stack.length - 1; s >= 1; s -= 1) {
+          const openTag = stack[s].tag;
+          if (openTag === 'p') {
+            pIndex = s;
+            break;
+          }
+          if (BUTTON_SCOPE_BOUNDARY_TAGS.has(openTag)) break;
+        }
+        let inTemplateInsertionMode = false;
+        if (pIndex === -1) {
+          for (let s = stack.length - 1; s >= 1; s -= 1) {
+            if (stack[s].tag === 'template') {
+              inTemplateInsertionMode = templateInsertionModeByNode.get(stack[s]) === 'in template';
+              break;
+            }
+          }
+        }
+        if (pIndex !== -1) {
+          stack.length = pIndex;
+        } else if (!inTemplateInsertionMode) {
+          stack[stack.length - 1].children.push({
+            type: 'element',
+            tag: 'p',
+            attrs: [],
+            classParts: null,
+            styleParts: null,
+            staticClasses: [],
+            children: [],
+          });
+        }
+        continue;
+      }
       for (let s = stack.length - 1; s >= 1; s -= 1) {
         if (stack[s].tag === tok.tag) {
           stack.length = s;
@@ -1032,7 +1225,7 @@ function buildPlanTree(source, options) {
     }
   }
 
-  return { root, flags };
+  return { root, flags, hasCommentNode, hasSourceComment };
 }
 
 function ineligibleReasonOfFlags(flags) {
@@ -1284,14 +1477,24 @@ function normalizeFragmentSpecs(fragmentsInput) {
 // Registered fragment placeholders are split at placeholder boundaries even when
 // mixed with static text, other slots, adjacent fragment placeholders or comments.
 // Malformed/suspicious interpolation is flagged fastEligible=false for fullReplace.
+// By default comments are omitted from the plan skeleton (keeping comment-separated
+// fragment/text anchors adjacent) and templates containing HTML comments are marked
+// fastEligible=false with ineligibleReason 'comment-nodes' (unless allowCommentFallbackPlan
+// is set), so innerHTML callers fall back to the host HTML5 parser instead of losing
+// comments or their text boundaries. Pass { preserveComments: true } (or the same field
+// on an input object) to keep `{ type: 'comment', nodeType: 8, text }` plan nodes; pair
+// with planReconcile(..., { allowIneligible: true }) in pure-JS virtual-tree planners.
+// Shape keys never depend on comments.
 // Returned plan records expose shapeKey/componentShapeKey/tagShapeKey, slots, flags,
 // fastEligible/ineligibleReason and the parsed root plan (no DOM side effects).
-export function parseTemplate(input) {
+export function parseTemplate(input, options = {}) {
   if (input && input.isParsedTemplate === true) return input;
   let source;
   let explicitKey = null;
   let templateSourceId = null;
   let fragmentsInput = null;
+  let inputPreserveComments;
+  let inputAllowCommentPlan;
   if (typeof input === 'string') {
     source = input;
   } else if (input && typeof input === 'object') {
@@ -1300,9 +1503,18 @@ export function parseTemplate(input) {
     if (input.key !== undefined && input.key !== null) explicitKey = String(input.key);
     if (input.templateSourceId !== undefined && input.templateSourceId !== null) templateSourceId = String(input.templateSourceId);
     if (input.fragments !== undefined) fragmentsInput = input.fragments;
+    if (input.preserveComments !== undefined) inputPreserveComments = input.preserveComments === true;
+    if (input.allowCommentFallbackPlan !== undefined) inputAllowCommentPlan = input.allowCommentFallbackPlan === true;
   } else {
     throw new TypeError('parseTemplate: expected template string or object');
   }
+
+  const preserveComments = options.preserveComments !== undefined
+    ? options.preserveComments === true
+    : inputPreserveComments === true;
+  const allowCommentFallbackPlan = options.allowCommentFallbackPlan !== undefined
+    ? options.allowCommentFallbackPlan === true
+    : inputAllowCommentPlan === true;
 
   const fragmentSpecs = normalizeFragmentSpecs(fragmentsInput);
   const state = { slots: [], slotCounter: 0 };
@@ -1310,9 +1522,14 @@ export function parseTemplate(input) {
     interpolate: true,
     fragmentSpecs,
     state,
+    preserveComments,
+    normalizeNewlines: options.normalizeNewlines,
   });
   const shape = shapeKeysOfPlan(built.root);
   let ineligibleReason = ineligibleReasonOfFlags(built.flags);
+  if (ineligibleReason === null && built.hasSourceComment && !allowCommentFallbackPlan) {
+    ineligibleReason = 'comment-nodes';
+  }
   if (ineligibleReason === null) {
     for (const expr of Object.keys(fragmentSpecs).sort(codeUnitCompare)) {
       const itemTpl = fragmentSpecs[expr].itemTemplate;
@@ -1330,6 +1547,8 @@ export function parseTemplate(input) {
     templateSourceId,
     root: built.root,
     fragments: fragmentSpecs,
+    hasComments: built.hasSourceComment,
+    preserveComments,
     slots: state.slots,
     slotCounts: countSlotKinds(state.slots),
     flags: built.flags,
@@ -1360,12 +1579,26 @@ function concreteResolve(part) {
   return part.value;
 }
 
+function makeCommentNodeShape(text, id) {
+  const node = { type: 'comment', id, nodeType: 8, tag: '#comment', text: String(text == null ? '' : text), key: null };
+  const read = () => node.text;
+  for (const key of ['nodeValue', 'data']) {
+    Object.defineProperty(node, key, { get: read, set: (v) => { node.text = String(v == null ? '' : v); }, enumerable: false, configurable: true });
+  }
+  return node;
+}
+
 function materializePlanNode(planNode, idState) {
   if (planNode.type === 'text') {
     const text = renderPartsToString(planNode.parts, concreteResolve);
     const id = `n${idState.next}`;
     idState.next += 1;
     return { type: 'text', id, text, key: null };
+  }
+  if (planNode.type === 'comment') {
+    const id = `n${idState.next}`;
+    idState.next += 1;
+    return makeCommentNodeShape(planNode.text, id);
   }
   if (planNode.type === 'element') {
     const attrs = renderAttrMap(planNode, concreteResolve);
@@ -1383,10 +1616,20 @@ function materializePlanNode(planNode, idState) {
   throw new Error(`materializePlanNode: unsupported plan node "${planNode.type}"`);
 }
 
-export function parseHtml(input) {
+// Default contract is element + text only (base compatibility: comments are skipped without
+// merging boundary text nodes or shifting node ids). Pass { preserveComments: true } to
+// materialize comment nodes ({ type: 'comment', nodeType: 8, tag: '#comment', text }).
+export function parseHtml(input, options = {}) {
   const source = String(input == null ? '' : input);
+  const preserveComments = options.preserveComments === true;
   const state = { slots: [], slotCounter: 0 };
-  const built = buildPlanTree(source, { interpolate: false, fragmentSpecs: null, state });
+  const built = buildPlanTree(source, {
+    interpolate: false,
+    fragmentSpecs: null,
+    state,
+    preserveComments,
+    normalizeNewlines: options.normalizeNewlines,
+  });
   const shape = shapeKeysOfPlan(built.root);
   const idState = { next: 1 };
   const children = [];
@@ -1410,3 +1653,146 @@ export function parseHtml(input) {
 }
 
 export { partsAllStatic };
+
+// ---------------------------------------------------------------------------
+// HTML / textContent serialization (matches Chrome's innerHTML / textContent rules)
+
+function escapeHtmlText(value) {
+  const s = String(value == null ? '' : value);
+  if (s === '') return '';
+  let out = '';
+  for (let i = 0; i < s.length; i += 1) {
+    const ch = s[i];
+    if (ch === '&') out += '&amp;';
+    else if (ch === '<') out += '&lt;';
+    else if (ch === '>') out += '&gt;';
+    else if (ch === '\u00a0') out += '&nbsp;';
+    else out += ch;
+  }
+  return out;
+}
+
+function escapeHtmlAttr(value) {
+  const s = String(value == null ? '' : value);
+  if (s === '') return '';
+  let out = '';
+  for (let i = 0; i < s.length; i += 1) {
+    const ch = s[i];
+    if (ch === '&') out += '&amp;';
+    else if (ch === '<') out += '&lt;';
+    else if (ch === '>') out += '&gt;';
+    else if (ch === '"') out += '&quot;';
+    else if (ch === '\u00a0') out += '&nbsp;';
+    else out += ch;
+  }
+  return out;
+}
+
+function escapeCommentData(data) {
+  return String(data == null ? '' : data).replace(/--!?>/g, (m) => (m === '-->' ? '--&gt;' : '--!&gt;'));
+}
+
+function formatStyleAttr(style) {
+  const keys = Object.keys(style).sort(codeUnitCompare);
+  return keys.map((k) => `${k}: ${style[k]}`).join('; ');
+}
+
+function serializeNodeInnerHtml(node, rawTextParent, resolveValue) {
+  if (!node || typeof node !== 'object') return '';
+  if (node.type === 'text') {
+    const text = node.text !== undefined
+      ? String(node.text)
+      : (Array.isArray(node.parts) ? renderPartsToString(node.parts, resolveValue) : '');
+    return rawTextParent ? text : escapeHtmlText(text);
+  }
+  if (node.type === 'comment') {
+    const text = node.text !== undefined
+      ? String(node.text)
+      : (node.data !== undefined ? String(node.data) : String(node._text || ''));
+    return `<!--${escapeCommentData(text)}-->`;
+  }
+  if (node.type === 'root' || node.tag === '#root') {
+    const children = Array.isArray(node.children) ? node.children : [];
+    return children.map((c) => serializeNodeInnerHtml(c, false, resolveValue)).join('');
+  }
+  if (node.type !== 'element') return '';
+  const tag = String(node.tag || 'div');
+  let attrHtml = '';
+  if (Array.isArray(node.attrs)) {
+    const classParts = node.classParts || (node.attrs.find((a) => a.name === 'class') || {}).parts || null;
+    const styleParts = node.styleParts || (node.attrs.find((a) => a.name === 'style') || {}).parts || null;
+    for (const attr of node.attrs) {
+      if (attr.name === 'class' || attr.name === 'style') continue;
+      const value = Array.isArray(attr.parts) ? renderPartsToString(attr.parts, resolveValue) : '';
+      attrHtml += ` ${attr.name}="${escapeHtmlAttr(value)}"`;
+    }
+    if (classParts) {
+      attrHtml += ` class="${escapeHtmlAttr(renderPartsToString(classParts, resolveValue))}"`;
+    }
+    if (styleParts) {
+      const styleObj = renderStyle(styleParts, resolveValue);
+      const styleStr = formatStyleAttr(styleObj);
+      if (styleStr) attrHtml += ` style="${escapeHtmlAttr(styleStr)}"`;
+    }
+  } else {
+    const attrs = node.attrs || {};
+    for (const name of Object.keys(attrs)) {
+      if (name === 'class' || name === 'style') continue;
+      attrHtml += ` ${name}="${escapeHtmlAttr(attrs[name])}"`;
+    }
+    const classes = Array.isArray(node.classes)
+      ? node.classes
+      : (typeof attrs.class === 'string' ? attrs.class.split(/\s+/).filter(Boolean) : []);
+    if (classes.length > 0) attrHtml += ` class="${escapeHtmlAttr(classes.join(' '))}"`;
+    const style = node.style || (attrs.style && typeof attrs.style === 'object' ? attrs.style : null);
+    if (style && typeof style === 'object' && Object.keys(style).length > 0) {
+      attrHtml += ` style="${escapeHtmlAttr(formatStyleAttr(style))}"`;
+    } else if (typeof attrs.style === 'string' && attrs.style !== '') {
+      attrHtml += ` style="${escapeHtmlAttr(attrs.style)}"`;
+    }
+  }
+  const tagLower = tag.toLowerCase();
+  if (VOID_TAGS.has(tagLower)) return `<${tag}${attrHtml}>`;
+  const isRaw = tagLower === 'script' || tagLower === 'style';
+  const children = Array.isArray(node.children) ? node.children : [];
+  const inner = children.map((c) => serializeNodeInnerHtml(c, isRaw, resolveValue)).join('');
+  return `<${tag}${attrHtml}>${inner}</${tag}>`;
+}
+
+export function nodeToHtml(node, options = {}) {
+  const resolveValue = typeof options.resolveValue === 'function'
+    ? options.resolveValue
+    : (part) => (part && part.expr ? String(options.slotData ? options.slotData[part.expr] ?? '' : '') : '');
+  return serializeNodeInnerHtml(node, false, resolveValue);
+}
+
+export function serializeNodeToHtml(node, options = {}) {
+  return nodeToHtml(node, options);
+}
+
+export function serializeHtml(rootOrNodes, options = {}) {
+  const resolveValue = typeof options.resolveValue === 'function'
+    ? options.resolveValue
+    : (part) => (part && part.expr ? String(options.slotData ? options.slotData[part.expr] ?? '' : '') : '');
+  if (Array.isArray(rootOrNodes)) {
+    return rootOrNodes.map((c) => serializeNodeInnerHtml(c, false, resolveValue)).join('');
+  }
+  return serializeNodeInnerHtml(rootOrNodes, false, resolveValue);
+}
+
+export function textContentOf(node) {
+  if (!node || typeof node !== 'object') return '';
+  if (node.type === 'comment' || node.nodeType === 8 || node.tag === '#comment' || node.tagName === '#COMMENT') {
+    return node.text !== undefined ? String(node.text) : String(node.data || '');
+  }
+  if (node.type === 'text' || node.nodeType === 3 || node.tag === '#text' || node.tagName === '#TEXT') {
+    return node.text !== undefined ? String(node.text) : '';
+  }
+  if (!Array.isArray(node.children)) return '';
+  let out = '';
+  for (const child of node.children) {
+    if (!child || child.type === 'comment' || child.nodeType === 8) continue;
+    out += textContentOf(child);
+  }
+  return out;
+}

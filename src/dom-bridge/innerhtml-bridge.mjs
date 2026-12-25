@@ -2461,6 +2461,10 @@ export function makeInnerHTMLInterceptor(options = {}) {
       return makeMissResult(reason, extra);
     };
 
+    if (typeof input === 'string' && input.indexOf('\r') !== -1) {
+      input = input.replace(/\r\n?/g, '\n');
+    }
+
     const desc = describeInnerHTMLInput(input, slotDataArg, callOpts);
     const targetTag = targetTagOf(element, callOpts);
     const contextFingerprint = contextFingerprintOfTarget(contextFingerprintOf, element, callOpts);
@@ -2861,7 +2865,10 @@ export function makeInnerHTMLInterceptor(options = {}) {
   writeInnerHTML.fastPathStats = fastPathStats;
   writeInnerHTML.stateOf = (element) => INTERCEPTOR_STATE.get(element) || null;
   writeInnerHTML.computeKey = (element, htmlString, slotDataArg, callOptions = {}) => {
-    const desc = describeInnerHTMLInput(htmlString, slotDataArg, callOptions);
+    const normalizedHtml = typeof htmlString === 'string' && htmlString.indexOf('\r') !== -1
+      ? htmlString.replace(/\r\n?/g, '\n')
+      : htmlString;
+    const desc = describeInnerHTMLInput(normalizedHtml, slotDataArg, callOptions);
     const targetTag = targetTagOf(element, callOptions);
     const contextFingerprint = contextFingerprintOfTarget(contextFingerprintOf, element, callOptions);
     return {

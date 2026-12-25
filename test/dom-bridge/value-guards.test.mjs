@@ -113,11 +113,17 @@ test('value-guards: hidden boolean attribute uses presence semantics and marks l
   assert.equal(node._hidden, true);
   assert.equal(node.attrs.hidden, 'false');
 
-  // Present boolean attribute: even different literal value is same presence.
+  // Chromium 140: boolean attribute stores the literal string value, so writing a different
+  // string updates attrs (presence/_hidden stay true); only identical string is same-value.
   const r2 = setAttributeGuarded(node, 'hidden', '', ctx);
-  assert.equal(r2.changed, false);
-  assert.equal(r2.dirty, 'none');
-  assert.equal(r2.reloaded, false);
+  assert.equal(r2.changed, true);
+  assert.equal(node.attrs.hidden, '');
+  assert.equal(node._hidden, true);
+
+  const r2Same = setAttributeGuarded(node, 'hidden', '', ctx);
+  assert.equal(r2Same.changed, false);
+  assert.equal(r2Same.dirty, 'none');
+  assert.equal(r2Same.reloaded, false);
   assert.equal(node._hidden, true);
 
   const rm1 = removeAttributeGuarded(node, 'hidden', ctx);

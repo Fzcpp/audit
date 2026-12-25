@@ -66,6 +66,15 @@ test('tokenizer handles quotes, > inside quoted values, comments, void tags, br 
   assert.deepEqual(div.children.map((n) => n.tag), ['img', 'br', 'br', 'input']);
   assert.equal(div.children[0].attrs.alt, 'a>b');
   assert.equal(div.children[3].attrs.value, 'q');
+  const rootNoComments = parseHtml(html, { preserveComments: false });
+  assert.deepEqual(rootNoComments, root);
+  const divKeep = parseHtml(html, { preserveComments: true }).children[0];
+  assert.deepEqual(divKeep.children.map((n) => n.tag), ['#comment', 'img', 'br', 'br', 'input']);
+  assert.equal(divKeep.children[0].type, 'comment');
+  assert.equal(divKeep.children[0].nodeType, 8);
+  assert.equal(divKeep.children[0].text, ' <b>comment</b> ');
+  assert.equal(divKeep.children[1].attrs.alt, 'a>b');
+  assert.equal(divKeep.children[4].attrs.value, 'q');
 
   const textOnly = parseHtml('<p>a < b and c<3</p>');
   assert.equal(textOnly.children[0].children[0].text, 'a < b and c<3');
@@ -129,11 +138,16 @@ test('parseTemplate flags canvas/svg/table/stylesheet-link and fragment-item ine
 });
 
 test('template interpolation splits text/attr/class/style and standalone fragment placeholders', () => {
-  const tpl = parseTemplate({
+  const input = {
     key: 'card',
     html: '<button class="card rarity-${rarity} ${state}" title="${label}" style="--rarity:${color}; color: red" data-id="${id}">${text}<!-- c --></button><div class="stats">\n  ${stats}\n</div>',
     fragments: { stats: { itemTemplate: '<div class="stat"><span>${label}</span><b>${value}</b></div>', key: 'label' } },
-  });
+  };
+  const defaultCommentTpl = parseTemplate(input);
+  assert.equal(defaultCommentTpl.hasComments, true);
+  assert.equal(defaultCommentTpl.fastEligible, false);
+  assert.equal(defaultCommentTpl.ineligibleReason, 'comment-nodes');
+  const tpl = parseTemplate({ ...input, allowCommentFallbackPlan: true });
   assert.deepEqual(tpl.slotCounts, { text: 1, attr: 2, class: 2, style: 1, fragment: 1 });
   assert.equal(tpl.fastEligible, true);
   const button = tpl.root.children.find((c) => c.type === 'element' && c.tag === 'button');

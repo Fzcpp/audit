@@ -782,8 +782,22 @@ test('registered FragmentSlots mixed with static text, other slots, adjacent slo
       data1: { label: '手牌', items: [mkItem('i2', '二改'), mkItem('i1', '一'), mkItem('i3', '三')] },
     },
     {
-      name: 'comment-separated',
+      name: 'comment-separated-fallback',
       tpl: { key: 'mix-comment', html: '<div class="cmt">${as}<!-- gap -->${bs}</div>', fragments: { as: ITEM_FRAG, bs: ITEM_FRAG } },
+      expectsCommentFallback: true,
+      expectedFragments: 2,
+      data0: { as: [mkItem('a1', 'A1')], bs: [mkItem('b1', 'B1'), mkItem('b2', 'B2')] },
+      data1: { as: [mkItem('a2', 'A2'), mkItem('a1', 'A1改')], bs: [mkItem('b2', 'B2改', 'on')] },
+    },
+    {
+      name: 'comment-separated-preserving',
+      tpl: {
+        key: 'mix-comment-preserve',
+        html: '<div class="cmt">${as}<!-- gap -->${bs}</div>',
+        preserveComments: true,
+        fragments: { as: ITEM_FRAG, bs: ITEM_FRAG },
+      },
+      allowIneligible: true,
       expectedFragments: 2,
       data0: { as: [mkItem('a1', 'A1')], bs: [mkItem('b1', 'B1'), mkItem('b2', 'B2')] },
       data1: { as: [mkItem('a2', 'A2'), mkItem('a1', 'A1改')], bs: [mkItem('b2', 'B2改', 'on')] },
@@ -791,17 +805,31 @@ test('registered FragmentSlots mixed with static text, other slots, adjacent slo
   ];
 
   for (const c of cases) {
+    const defaultParsed = parseTemplate(c.tpl);
+    if (c.expectsCommentFallback) {
+      assert.equal(defaultParsed.fastEligible, false, `${c.name} comment template defaults to host fallback`);
+      assert.equal(defaultParsed.ineligibleReason, 'comment-nodes');
+      assert.equal(defaultParsed.slotCounts.fragment, c.expectedFragments, `${c.name} fragment slots registered`);
+      const fb = planReconcile(null, defaultParsed, c.data0);
+      assert.equal(fb.fullReplace, true);
+      assert.equal(fb.reason, 'ineligible-template:comment-nodes');
+      continue;
+    } else if (!c.allowIneligible) {
+      assert.equal(defaultParsed.fastEligible, true, c.name);
+    }
     const tpl = parseTemplate(c.tpl);
-    assert.equal(tpl.fastEligible, true, c.name);
+    const reconcileOpts = c.allowIneligible ? { allowIneligible: true } : {};
+    assert.equal(tpl.fastEligible, !c.allowIneligible, c.name);
+    if (c.allowIneligible) assert.equal(tpl.ineligibleReason, 'comment-nodes');
     assert.equal(tpl.slotCounts.fragment, c.expectedFragments, `${c.name} fragment slots registered`);
 
-    const r0 = planReconcile(null, tpl, c.data0);
+    const r0 = planReconcile(null, tpl, c.data0, reconcileOpts);
     assert.equal(r0.fullReplace, false, c.name);
     assert.equal(JSON.stringify(r0.tree).includes('[object Object]'), false, `${c.name} initial tree has no [object Object]`);
     assert.equal(r0.counters.fragmentInserted >= c.expectedFragments, true, c.name);
     assert.ok(r0.tree.fragmentCounts, `${c.name} records fragment counts metadata`);
 
-    const r1 = planReconcile(r0.tree, tpl, c.data1);
+    const r1 = planReconcile(r0.tree, tpl, c.data1, reconcileOpts);
     assert.equal(r1.fullReplace, false, c.name);
     assert.equal(JSON.stringify(r1.tree).includes('[object Object]'), false, `${c.name} updated tree has no [object Object]`);
     assert.ok(r1.ops.some((op) => op.op === 'insertBefore' || op.op === 'remove' || op.op === 'moveBefore' || op.op === 'updateText'), `${c.name} emitted real changes`);
@@ -812,6 +840,8 @@ test('registered FragmentSlots mixed with static text, other slots, adjacent slo
       if (op.op === 'reuse') continue;
       const arrOf = (parent) => (parent ? parent.children : oldRoot.children);
       if (op.op === 'updateText') {
+        op.node.text = op.text;
+      } else if (op.op === 'updateComment') {
         op.node.text = op.text;
       } else if (op.op === 'updateAttr') {
         if (op.removed) delete op.node.attrs[op.name];
@@ -846,7 +876,7 @@ test('registered FragmentSlots mixed with static text, other slots, adjacent slo
     }
     assert.deepEqual(oldRoot.children, r1.tree.children, `${c.name} simulated DOM matches returned tree`);
 
-    const r2 = planReconcile(r1.tree, tpl, c.data1);
+    const r2 = planReconcile(r1.tree, tpl, c.data1, reconcileOpts);
     assert.equal(r2.fullReplace, false, c.name);
     assert.deepEqual(r2.counters, {
       reusedNodes: treeStats(r1.tree).nodes,
