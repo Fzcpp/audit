@@ -1,0 +1,303 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import vm from 'node:vm';
+
+import {
+  WX_BUILD_MARKER_FILE,
+  WX_BUILD_SCHEMA_VERSION,
+  WxBuildError,
+  buildMinimalAir1,
+  buildWxPackage,
+  parseBuildWxArgs,
+  planWxBuild,
+  runCli,
+  slugFromAir1Path,
+} from '../../tools/wx-build/build-wx.mjs';
+import { openContainer } from '../../src/ir/container.mjs';
+import { inspectWxPackageDir, runPackageGate } from '../../tools/wx-package-gate/package-gate.mjs';
+import { buildMinimalAir1BytesForTest } from './helpers.mjs';
+
+function withTempDir(prefix, fn) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+  try {
+    return fn(dir);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true, maxRetries: 3, retryDelay: 50 });
+  }
+}
+
+test('buildMinimalAir1 produces a valid AIR1 container', () => {
+  const bytes = buildMinimalAir1();
+  assert.ok(bytes.byteLength > 0);
+  const container = openContainer(bytes);
+  assert.equal(container.magic, 'AIR1');
+  assert.ok(container.sections.length >= 2);
+});
+
+test('synthetic build writes main+subpackage layout and passes package gate', () => {
+  withTempDir('audit-wx-build-', (tmp) => {
+    const { buildInfo, gate } = buildWxPackage({
+      cwd: tmp,
+      synthetic: true,
+      gameId: 'audit-smoke',
+      outDir: 'out/wx',
+    });
+    assert.equal(buildInfo.schemaVersion, WX_BUILD_SCHEMA_VERSION);
+    assert.equal(buildInfo.markerFile, WX_BUILD_MARKER_FILE);
+    assert.equal(gate.pass, true, `gate must pass, failures=${JSON.stringify(gate.failures)}`);
+    assert.equal(gate.exitCode, 0);
+
+    const outDir = path.join(tmp, 'out', 'wx');
+    const manifest = JSON.parse(fs.readFileSync(path.join(outDir, 'game.json'), 'utf8'));
+    assert.deepEqual(manifest.subpackages, [{ name: 'audit-smoke', root: 'games/audit-smoke' }]);
+    const launcherSrc = fs.readFileSync(path.join(outDir, 'game.js'), 'utf8');
+    assert.ok(!launcherSrc.includes('App('), 'launcher must not use mini-program App()');
+    assert.ok(launcherSrc.includes('loadSubpackage'), 'launcher must trigger subpackage load');
+    const bin = fs.readFileSync(path.join(outDir, 'games', 'audit-smoke', 'package.bin'));
+    const container = openContainer(new Uint8Array(bin.buffer, bin.byteOffset, bin.byteLength));
+    assert.equal(container.magic, 'AIR1');
+    assert.ok(fs.existsSync(path.join(outDir, 'games', 'audit-smoke', 'game.js')));
+    assert.ok(fs.existsSync(path.join(outDir, WX_BUILD_MARKER_FILE)), 'wx-build marker must be written');
+
+    // 独立复核：既有包体门对产物目录 exit 语义为 PASS（fail 门接入证据）。
+    const again = runPackageGate({ dir: outDir });
+    assert.equal(again.pass, true);
+    assert.equal(again.actual.mainBytes > 0, true);
+    assert.equal(again.actual.subpackages.length, 1);
+    assert.equal(again.actual.subpackages[0].pass, true);
+    const inspection = inspectWxPackageDir(outDir);
+    assert.ok(inspection.stats.air1Files.length === 0, '.bin is ir-binary, not .air1 (expected: package.bin keeps .bin)');
+  });
+});
+
+test('--ir build copies a real AIR1 file into its subpackage', () => {
+  withTempDir('audit-wx-build-ir-', (tmp) => {
+    const srcDir = path.join(tmp, 'src');
+    fs.mkdirSync(srcDir, { recursive: true });
+    const air1Path = path.join(srcDir, 'my-game.air1');
+    fs.writeFileSync(air1Path, buildMinimalAir1BytesForTest({ strings: ['hello-entry'] }));
+    const { buildInfo, gate } = buildWxPackage({
+      cwd: tmp,
+      ir: [air1Path],
+      outDir: 'out/wx2',
+    });
+    assert.equal(gate.pass, true);
+    assert.equal(buildInfo.air1[0].gameId, 'my-game');
+    const bin = fs.readFileSync(path.join(tmp, 'out', 'wx2', 'games', 'my-game', 'package.bin'));
+    assert.equal(bin.byteLength, buildInfo.air1[0].bytes);
+  });
+});
+
+test('invalid AIR1 input is rejected before writing (outDir stays absent)', () => {
+  withTempDir('audit-wx-build-bad-', (tmp) => {
+    const badPath = path.join(tmp, 'bad.air1');
+    fs.writeFileSync(badPath, Uint8Array.from([0x00, 0x01, 0x02, 0x03]));
+    assert.throws(
+      () => buildWxPackage({ cwd: tmp, ir: [badPath], outDir: 'out/bad' }),
+      (e) => e instanceof WxBuildError && e.code === 'WX_BUILD_INVALID_AIR1',
+    );
+    const outDir = path.join(tmp, 'out', 'bad');
+    assert.equal(fs.existsSync(outDir), false, 'no partial artifacts may be written on invalid AIR1');
+    const code = runCli(['--ir', badPath, '--out', 'out/bad'], {
+      stdout: { write: () => undefined },
+      stderr: { write: () => undefined },
+      cwd: tmp,
+    });
+    assert.equal(code, 2);
+    assert.equal(fs.existsSync(outDir), false);
+  });
+});
+
+test('rebuild into same outDir clears stale subpackages', () => {
+  withTempDir('audit-wx-build-rebuild-', (tmp) => {
+    buildWxPackage({ cwd: tmp, synthetic: true, gameId: 'first-game', outDir: 'out/re' });
+    assert.ok(fs.existsSync(path.join(tmp, 'out', 're', 'games', 'first-game', 'package.bin')));
+    const second = buildWxPackage({ cwd: tmp, synthetic: true, gameId: 'second-game', outDir: 'out/re' });
+    assert.equal(second.gate.pass, true);
+    assert.equal(fs.existsSync(path.join(tmp, 'out', 're', 'games', 'first-game')), false, 'stale subpackage must be removed');
+    assert.ok(fs.existsSync(path.join(tmp, 'out', 're', 'games', 'second-game', 'package.bin')));
+    const again = runPackageGate({ dir: path.join(tmp, 'out', 're') });
+    assert.equal(again.pass, true);
+    assert.equal(again.actual.subpackages.length, 1);
+  });
+});
+
+test('launcher runs in a wx-only vm sandbox without ReferenceError and triggers loadSubpackage', () => {
+  withTempDir('audit-wx-build-launcher-', (tmp) => {
+    buildWxPackage({ cwd: tmp, synthetic: true, gameId: 'audit-smoke', outDir: 'out/vm' });
+    const src = fs.readFileSync(path.join(tmp, 'out', 'vm', 'game.js'), 'utf8');
+    const calls = [];
+    const sandbox = {
+      console: { log: () => undefined, error: () => undefined },
+      module: { exports: {} },
+      exports: {},
+      wx: {
+        loadSubpackage(opts) {
+          calls.push(opts.name);
+          if (opts && typeof opts.success === 'function') opts.success({});
+          return undefined;
+        },
+      },
+    };
+    vm.createContext(sandbox);
+    assert.doesNotThrow(() => vm.runInContext(src, sandbox));
+    assert.deepEqual(calls, ['audit-smoke']);
+    // 无 wx 宿主时仅 console/module/exports：也不应抛 ReferenceError。
+    const bare = { console: sandbox.console, module: { exports: {} }, exports: {} };
+    vm.createContext(bare);
+    assert.doesNotThrow(() => vm.runInContext(src, bare));
+  });
+});
+
+test('P2-1 negative controls: dangerous --out values are refused and nothing is deleted', () => {
+  withTempDir('audit-wx-build-guard-', (tmp) => {
+    const keepFile = path.join(tmp, 'keep-me.txt');
+    const subDir = path.join(tmp, 'sub');
+    const keepSub = path.join(subDir, 'important.txt');
+    fs.mkdirSync(subDir, { recursive: true });
+    fs.writeFileSync(keepFile, 'keep');
+    fs.writeFileSync(keepSub, 'important');
+    const isInvalidOutDir = (e) => e instanceof WxBuildError && e.code === 'WX_BUILD_INVALID_OUT_DIR';
+
+    assert.throws(
+      () => buildWxPackage({ cwd: tmp, synthetic: true, gameId: 'probe', outDir: '.' }),
+      isInvalidOutDir,
+    );
+    assert.throws(
+      () => buildWxPackage({ cwd: tmp, synthetic: true, gameId: 'probe', outDir: '..' }),
+      isInvalidOutDir,
+    );
+    assert.throws(
+      () => buildWxPackage({ cwd: tmp, synthetic: true, gameId: 'probe', outDir: path.parse(tmp).root }),
+      isInvalidOutDir,
+    );
+    assert.equal(fs.readFileSync(keepFile, 'utf8'), 'keep', 'keep-me.txt must survive refused --out .');
+    assert.equal(fs.readFileSync(keepSub, 'utf8'), 'important', 'sub/important.txt must survive refused --out .');
+    assert.equal(fs.existsSync(path.join(tmp, 'game.json')), false, 'no build artifacts may be written into cwd on refusal');
+
+    // outDir 含有模板输入（自身或祖先）时整单拒绝，源文件不被删。
+    const air1Path = path.join(tmp, 'tpl', 'guarded-game.air1');
+    fs.mkdirSync(path.dirname(air1Path), { recursive: true });
+    fs.writeFileSync(air1Path, buildMinimalAir1BytesForTest());
+    assert.throws(
+      () => buildWxPackage({ cwd: tmp, ir: [air1Path], outDir: path.dirname(air1Path) }),
+      isInvalidOutDir,
+    );
+    assert.ok(fs.existsSync(air1Path), 'template input must survive refused --out at its directory');
+
+    const silent = {
+      stdout: { write: () => undefined },
+      stderr: { write: () => undefined },
+      cwd: tmp,
+    };
+    assert.equal(runCli(['--synthetic', '--game', 'probe', '--out', '.'], silent), 2);
+    assert.equal(runCli(['--synthetic', '--game', 'probe', '--out', '..'], silent), 2);
+    assert.equal(fs.readFileSync(keepFile, 'utf8'), 'keep', 'CLI refused --out must not delete files either');
+  });
+});
+
+test('non-empty unmarked outDir is refused; --force reuses it but preserves unknown files', () => {
+  withTempDir('audit-wx-build-force-', (tmp) => {
+    const outRel = 'out/reused';
+    const outAbs = path.join(tmp, 'out', 'reused');
+    fs.mkdirSync(outAbs, { recursive: true });
+    fs.writeFileSync(path.join(outAbs, 'user-data.txt'), 'do-not-delete');
+    const isInvalidOutDir = (e) => e instanceof WxBuildError && e.code === 'WX_BUILD_INVALID_OUT_DIR';
+
+    assert.throws(
+      () => buildWxPackage({ cwd: tmp, synthetic: true, gameId: 'audit-smoke', outDir: outRel }),
+      isInvalidOutDir,
+    );
+    assert.equal(fs.readFileSync(path.join(outAbs, 'user-data.txt'), 'utf8'), 'do-not-delete', 'refused non-empty dir must keep user files');
+    assert.equal(fs.existsSync(path.join(outAbs, 'game.json')), false, 'refused build must not write into the directory');
+
+    const forced = buildWxPackage({ cwd: tmp, synthetic: true, gameId: 'audit-smoke', outDir: outRel, force: true });
+    assert.equal(forced.gate.pass, true);
+    assert.equal(fs.readFileSync(path.join(outAbs, 'user-data.txt'), 'utf8'), 'do-not-delete', '--force must preserve unknown files (only known generated entries refresh)');
+    assert.ok(fs.existsSync(path.join(outAbs, WX_BUILD_MARKER_FILE)), '--force build must write the marker');
+
+    // 标记后普通重建直接放行，且仍不删未知文件。
+    const again = buildWxPackage({ cwd: tmp, synthetic: true, gameId: 'second-game', outDir: outRel });
+    assert.equal(again.gate.pass, true);
+    assert.equal(fs.readFileSync(path.join(outAbs, 'user-data.txt'), 'utf8'), 'do-not-delete', 'marked rebuild must still preserve unknown files');
+  });
+});
+
+test('empty ir array counts as not provided (direct API callers)', () => {
+  withTempDir('audit-wx-build-emptyir-', (tmp) => {
+    const { gate } = buildWxPackage({ cwd: tmp, ir: [], synthetic: true, gameId: 'audit-smoke', outDir: 'out/empty-ir' });
+    assert.equal(gate.pass, true);
+    assert.throws(
+      () => buildWxPackage({ cwd: tmp, ir: ['x.air1'], synthetic: true }),
+      (e) => e instanceof WxBuildError && e.code === 'WX_BUILD_INVALID_INPUT_MODE',
+    );
+  });
+});
+
+test('mutually exclusive input modes and missing templates dir are usage errors', () => {
+  assert.throws(
+    () => buildWxPackage({ synthetic: true, ir: ['x.air1'] }),
+    (e) => e instanceof WxBuildError && e.code === 'WX_BUILD_INVALID_INPUT_MODE',
+  );
+  const silent = { stdout: { write: () => undefined }, stderr: { write: () => undefined } };
+  assert.equal(runCli(['--ir', 'x.air1', '--synthetic'], silent), 2);
+  assert.equal(runCli(['--ir', 'x.air1', '--templates', 'tpl'], silent), 2);
+  assert.equal(runCli(['--templates', 'no-such-dir-xyz'], silent), 2);
+});
+
+test('plan rejects empty input and duplicate game ids', () => {
+  assert.throws(() => planWxBuild({}), (e) => e.code === 'WX_BUILD_NO_INPUT');
+  assert.throws(() => slugFromAir1Path('!!!.air1'), WxBuildError);
+  withTempDir('audit-wx-build-dup-', (tmp) => {
+    const a = path.join(tmp, 'same.air1');
+    const b = path.join(tmp, 'same.air1');
+    fs.writeFileSync(a, buildMinimalAir1BytesForTest());
+    assert.throws(
+      () => planWxBuild({ cwd: tmp, ir: [a, b] }),
+      (e) => e.code === 'WX_BUILD_DUPLICATE_GAME_ID',
+    );
+  });
+});
+
+test('CLI synthetic run exits 0 and unknown option exits 2', () => {
+  withTempDir('audit-wx-build-cli-', (tmp) => {
+    const chunks = [];
+    const streams = {
+      stdout: { write: (s) => chunks.push(String(s)) },
+      stderr: { write: (s) => chunks.push(String(s)) },
+    };
+    const code = runCli(['--synthetic', '--game', 'audit-smoke', '--out', 'out/cli'], { ...streams, cwd: tmp });
+    assert.equal(code, 0);
+    assert.match(chunks.join(''), /PASS/);
+    assert.ok(fs.existsSync(path.join(tmp, 'out', 'cli', 'games', 'audit-smoke', 'package.bin')));
+    const bad = runCli(['--nonsense'], { ...streams, cwd: tmp });
+    assert.equal(bad, 2);
+  });
+});
+
+test('parseBuildWxArgs handles = forms and repeated singleton rejection', () => {
+  const opts = parseBuildWxArgs(['--ir=foo.air1', '--out=out/x', '--synthetic']);
+  assert.equal(opts.outDir, 'out/x');
+  assert.throws(() => parseBuildWxArgs(['--out', 'a', '--out', 'b']), /only once/);
+  assert.throws(() => parseBuildWxArgs(['--bogus']), /unknown option/);
+});
+
+test('package budget: oversized subpackage payload fails the gate (fail-level proof)', () => {
+  withTempDir('audit-wx-build-big-', (tmp) => {
+    // 合成一个 >4MiB 的合法 AIR1 不现实（节头校验）；改为直接在产物目录
+    // 追加大文件后重跑既有门，证明 fail 门对本链路产物同样有牙。
+    const { outDir } = (() => {
+      const r = buildWxPackage({ cwd: tmp, synthetic: true, gameId: 'audit-smoke', outDir: 'out/big' });
+      return { outDir: r.outDir };
+    })();
+    const pad = path.join(outDir, 'games', 'audit-smoke', 'pad.bin');
+    fs.writeFileSync(pad, Buffer.alloc(5 * 1024 * 1024, 0x61));
+    const gate = runPackageGate({ dir: outDir });
+    assert.equal(gate.pass, false, 'oversized subpackage must FAIL the existing gate');
+    assert.equal(gate.exitCode, 1);
+    assert.ok(gate.failures.some((f) => f.code === 'SUBPACKAGE_BUDGET_OVER_LIMIT'));
+  });
+});

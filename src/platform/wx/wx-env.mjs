@@ -1,0 +1,1163 @@
+// audit 自有微信小游戏环境 shim（纯 Node 可测，不依赖 typora）。
+//
+// 证据层级声明：本模块仅提供 L1-static / L0-host-adapter 形态——在 Node 或
+// 浏览器中以可注入的读写回调模拟 wx 宿主接口面。未在微信开发者工具模拟器
+// （L3）或真机 JSVM（L4）实跑，故任何「微信可用」结论都不由此模块导出。
+// 约束依据 docs/07-WEIXIN-PLATFORM-CONSTRAINTS.md §1/§3/§4/§8.2 与
+// §9.4 第 1 条（audit 自有 wx shim + 最小 wx-entry/构建链路）。
+//
+// 设计红线：
+// - 无强制第三方依赖、无 node: 导入，browser-safe/Node 双运行。
+// - 无 globalThis 污染：createWxEnv 返回隔离实例；installWxEnv 显式把
+//   wx 挂到指定宿主才生效，且 dispose() 可回收。
+// - 未实现的 API 一律 fail-closed：wx.<api> 调用即抛 WxShimUnsupportedError
+//   （errCode='WX_SHIM_UNSUPPORTED_API'），绝不静默 no-op。
+// - 语义面只收最小集合：系统信息、胶囊 rect、画布/图片、文件系统、
+//   分包加载状态、字体加载、动画帧；其余高频 API 显式拒绝或走记录型事件注册。
+
+export const WX_ENV_SCHEMA_VERSION = 'audit-wx-env/1';
+export const WX_ENV_EVIDENCE_LAYER = 'L1-static-host-shim';
+
+export class WxShimUnsupportedError extends Error {
+  constructor(apiName, hint) {
+    super(`wx.${apiName} is not implemented by audit wx-env shim (fail-closed); ${hint || 'provide real wx host or extend shim explicitly'}`);
+    this.name = 'WxShimUnsupportedError';
+    this.code = 'WX_SHIM_UNSUPPORTED_API';
+    this.errCode = 'WX_SHIM_UNSUPPORTED_API';
+    this.apiName = apiName;
+  }
+}
+
+export class WxShimError extends Error {
+  constructor(message, code) {
+    super(message);
+    this.name = 'WxShimError';
+    this.code = code || 'WX_SHIM_ERROR';
+    this.errCode = this.code;
+  }
+}
+
+// 已实现（有真实行为）的 API 面——枚举非零 stub 的机器可查清单。
+export const WX_ENV_IMPLEMENTED_APIS = Object.freeze([
+  'getSystemInfoSync',
+  'getWindowInfo',
+  'getDeviceInfo',
+  'getMenuButtonBoundingClientRect',
+  'createCanvas',
+  'createImage',
+  'createOffscreenCanvas',
+  'getFileSystemManager',
+  'loadSubpackage',
+  'preDownloadSubpackage',
+  'loadFont',
+  'getTextLineHeight',
+  'requestAnimationFrame',
+  'cancelAnimationFrame',
+  'onTouchStart',
+  'onTouchMove',
+  'onTouchEnd',
+  'onTouchCancel',
+  'onWindowResize',
+  'onShow',
+  'onHide',
+  'getLaunchOptionsSync',
+  '__audit_listApis',
+  '__audit_dispatchTouch',
+  '__audit_dispatchResize',
+  '__audit_dispatchLifecycle',
+  '__audit_getState',
+]);
+
+// 显式拒绝面（89 项）：常见但未实现，一律 fail-closed（枚举可查，便于审计）。
+export const WX_ENV_UNSUPPORTED_APIS = Object.freeze([
+  'login',
+  'checkout',
+  'getUserInfo',
+  'authorize',
+  'openSetting',
+  'navigateToMiniProgram',
+  'shareAppMessage',
+  'showShareMenu',
+  'updateShareMenu',
+  'getStorageSync',
+  'setStorageSync',
+  'removeStorageSync',
+  'clearStorageSync',
+  'getStorage',
+  'setStorage',
+  'request',
+  'uploadFile',
+  'downloadFile',
+  'connectSocket',
+  'createWebAudioContext',
+  'createInnerAudioContext',
+  'createVideoContext',
+  'vibrateShort',
+  'vibrateLong',
+  'setClipboardData',
+  'getClipboardData',
+  'scanCode',
+  'openDocument',
+  'getRecorderManager',
+  'getBackgroundAudioManager',
+  'createLivePlayerContext',
+  'createLivePusherContext',
+  'createVKSession',
+  'createXRSession',
+  'loadFontFace',
+  'requestSubscribeMessage',
+  'reportEvent',
+  'reportAnalytics',
+  'checkIsAddedToMyMiniProgram',
+  'getRealtimeLogManager',
+  'getLogManager',
+  'getUpdateManager',
+  'exitMiniProgram',
+  'restartMiniProgram',
+  'onCopyUrl',
+  'onMemoryWarning',
+  'onAudioInterruptionBegin',
+  'onAudioInterruptionEnd',
+  'onNetworkStatusChange',
+  'onUnhandledRejection',
+  'offTouchStart',
+  'offTouchMove',
+  'offTouchEnd',
+  'offTouchCancel',
+  'offWindowResize',
+  'offShow',
+  'offHide',
+  'showToast',
+  'hideToast',
+  'showLoading',
+  'hideLoading',
+  'showModal',
+  'showActionSheet',
+  'previewImage',
+  'saveImageToPhotosAlbum',
+  'getImageInfo',
+  'chooseImage',
+  'chooseMedia',
+  'chooseVideo',
+  'getVideoInfo',
+  'createCameraContext',
+  'requestPointerLock',
+  'exitPointerLock',
+  'setKeepScreenOn',
+  'getBatteryInfoSync',
+  'createIntersectionObserver',
+  'createSelectorQuery',
+  'createMediaQueryObserver',
+  'pageScrollTo',
+  'setNavigationBarTitle',
+  'setNavigationBarColor',
+  'showNavigationBarLoading',
+  'hideNavigationBarLoading',
+  'setTabBarItem',
+  'hideTabBar',
+  'showTabBar',
+  'setTabBarStyle',
+  'setTabBarBadge',
+  'removeTabBarBadge',
+]);
+
+const DEFAULT_SYSTEM_INFO = Object.freeze({
+  brand: 'audit-shim',
+  model: 'audit-shim-model',
+  system: 'audit-shim-os',
+  platform: 'devtools',
+  pixelRatio: 2,
+  screenWidth: 390,
+  screenHeight: 844,
+  windowWidth: 390,
+  windowHeight: 844,
+  statusBarHeight: 44,
+  safeArea: { left: 0, right: 390, top: 44, bottom: 834, width: 390, height: 790 },
+  language: 'zh_CN',
+  version: '8.0.0',
+  SDKVersion: '3.4.9',
+  benchmarkLevel: 30,
+  host: { appId: 'audit-shim' },
+});
+
+const DEFAULT_MENU_BUTTON = Object.freeze({
+  left: 296,
+  top: 48,
+  width: 87,
+  height: 32,
+  right: 383,
+  bottom: 80,
+});
+
+function isPlainObject(v) {
+  return v !== null && typeof v === 'object' && !Array.isArray(v);
+}
+
+function clonePlain(v) {
+  if (Array.isArray(v)) return v.map(clonePlain);
+  if (isPlainObject(v)) {
+    const o = {};
+    for (const k of Object.keys(v)) o[k] = clonePlain(v[k]);
+    return o;
+  }
+  return v;
+}
+
+function mergeSystemInfo(base, override) {
+  const out = clonePlain(base);
+  if (!isPlainObject(override)) return out;
+  for (const k of Object.keys(override)) {
+    const v = override[k];
+    if (v === undefined) continue;
+    if (isPlainObject(v) && isPlainObject(out[k])) {
+      out[k] = { ...out[k], ...clonePlain(v) };
+    } else {
+      out[k] = clonePlain(v);
+    }
+  }
+  return out;
+}
+
+function validateSystemInfo(info, label) {
+  const w = info.windowWidth;
+  const h = info.windowHeight;
+  if (typeof w !== 'number' || !Number.isFinite(w) || w <= 0) {
+    throw new WxShimError(`${label}: windowWidth must be a positive finite number, got ${String(w)}`, 'WX_SHIM_INVALID_SYSTEM_INFO');
+  }
+  if (typeof h !== 'number' || !Number.isFinite(h) || h <= 0) {
+    throw new WxShimError(`${label}: windowHeight must be a positive finite number, got ${String(h)}`, 'WX_SHIM_INVALID_SYSTEM_INFO');
+  }
+}
+
+function normalizePath(p) {
+  let s = String(p).replace(/\\/g, '/');
+  while (s.startsWith('./')) s = s.slice(2);
+  return s;
+}
+
+function dirnamePosix(p) {
+  const i = p.lastIndexOf('/');
+  return i < 0 ? '.' : p.slice(0, i) || '/';
+}
+
+function basenamePosix(p) {
+  const i = p.lastIndexOf('/');
+  return i < 0 ? p : p.slice(i + 1);
+}
+
+function validateMenuButton(rect, label) {
+  if (!isPlainObject(rect)) throw new WxShimError(`${label}: menu button rect must be an object`, 'WX_SHIM_INVALID_MENU_BUTTON');
+  const keys = ['left', 'top', 'width', 'height', 'right', 'bottom'];
+  for (const k of keys) {
+    if (typeof rect[k] !== 'number' || !Number.isFinite(rect[k])) {
+      throw new WxShimError(`${label}: menu button rect.${k} must be a finite number, got ${String(rect[k])}`, 'WX_SHIM_INVALID_MENU_BUTTON');
+    }
+  }
+  if (rect.width < 0 || rect.height < 0) {
+    throw new WxShimError(`${label}: menu button rect width/height must be >= 0`, 'WX_SHIM_INVALID_MENU_BUTTON');
+  }
+  return {
+    left: rect.left,
+    top: rect.top,
+    width: rect.width,
+    height: rect.height,
+    right: rect.right !== undefined ? rect.right : rect.left + rect.width,
+    bottom: rect.bottom !== undefined ? rect.bottom : rect.top + rect.height,
+  };
+}
+
+// 路径型文件系统错误工厂——形态对齐真实 wx fail 回调 { errMsg, errCode }。
+function fsError(api, msg, code) {
+  const e = { errMsg: `${api}:fail ${msg}`, errCode: code || 1 };
+  return e;
+}
+
+function assertFsPath(p, api) {
+  if (typeof p !== 'string' || p.length === 0) {
+    throw new WxShimError(`wx.getFileSystemManager().${api}: filePath must be a non-empty string`, 'WX_SHIM_INVALID_PATH');
+  }
+  if (p.includes('\0')) {
+    throw new WxShimError(`wx.getFileSystemManager().${api}: filePath contains NUL`, 'WX_SHIM_INVALID_PATH');
+  }
+  return p;
+}
+
+// ---------------------------------------------------------------------------
+// ShimCanvas / ShimImage
+// ---------------------------------------------------------------------------
+
+class ShimCanvas {
+  constructor(env, kind, opts) {
+    this._env = env;
+    this.kind = kind;
+    this._width = validateDimension(opts && opts.width !== undefined ? opts.width : env._systemInfo.windowWidth, 'canvas.width');
+    this._height = validateDimension(opts && opts.height !== undefined ? opts.height : env._systemInfo.windowHeight, 'canvas.height');
+    this._contextType = null;
+    this._context = null;
+    this.style = { width: '', height: '', display: '' };
+    this._isScreen = kind === 'screen';
+  }
+  get width() { return this._width; }
+  set width(v) { this._width = validateDimension(v, 'canvas.width'); this._context = null; this._contextType = null; }
+  get height() { return this._height; }
+  set height(v) { this._height = validateDimension(v, 'canvas.height'); this._context = null; this._contextType = null; }
+  getContext(type) {
+    const t = String(type === undefined ? '2d' : type);
+    if (t !== '2d' && t !== 'webgl' && t !== 'webgl2' && t !== 'experimental-webgl') {
+      throw new WxShimError(`canvas.getContext: unsupported context type "${t}" (fail-closed)`, 'WX_SHIM_UNSUPPORTED_CONTEXT');
+    }
+    if (this._context && this._contextType === t) return this._context;
+    if (this._context && this._contextType !== t) {
+      throw new WxShimError(`canvas.getContext: canvas already has a "${this._contextType}" context; cannot create "${t}"`, 'WX_SHIM_CONTEXT_TYPE_MISMATCH');
+    }
+    if (this._contextType === '2d' && t !== '2d') {
+      throw new WxShimError('canvas.getContext: 2d canvas cannot become webgl', 'WX_SHIM_CONTEXT_TYPE_MISMATCH');
+    }
+    const ctx = this._env._createContext(this, t);
+    this._context = ctx;
+    this._contextType = t;
+    return ctx;
+  }
+  toDataURL(mime) {
+    // 静态形态：返回 1x1 透明 PNG data URL 占位，不伪造绘制内容。
+    const m = mime === undefined ? 'image/png' : String(mime);
+    if (m !== 'image/png' && m !== 'image/jpeg' && m !== 'image/webp') {
+      throw new WxShimError(`canvas.toDataURL: unsupported mime "${m}"`, 'WX_SHIM_UNSUPPORTED_MIME');
+    }
+    return 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==';
+  }
+  requestPointerLock() {
+    throw new WxShimUnsupportedError('canvas.requestPointerLock', 'pointer lock is not part of the minimal shim surface');
+  }
+}
+
+function validateDimension(v, label) {
+  const n = typeof v === 'string' ? Number(v) : v;
+  if (typeof n !== 'number' || !Number.isFinite(n) || n < 0) {
+    throw new WxShimError(`${label}: must be a non-negative finite number, got ${String(v)}`, 'WX_SHIM_INVALID_DIMENSION');
+  }
+  return Math.floor(n);
+}
+
+class ShimImage {
+  constructor(env) {
+    this._env = env;
+    this._src = '';
+    this.width = 0;
+    this.height = 0;
+    this.naturalWidth = 0;
+    this.naturalHeight = 0;
+    this.complete = false;
+    this.onload = null;
+    this.onerror = null;
+  }
+  get src() { return this._src; }
+  set src(v) {
+    const s = v === null || v === undefined ? '' : String(v);
+    this._src = s;
+    this.complete = false;
+    this.width = 0; this.height = 0; this.naturalWidth = 0; this.naturalHeight = 0;
+    if (!s) return;
+    // 异步解码形态：队列后回调，等同真实 wx.createImage 的异步 onload。
+    const env = this._env;
+    if (typeof env._schedule !== 'function') {
+      this._fail(new Error('shim scheduler unavailable'));
+      return;
+    }
+    env._schedule(() => {
+      const res = env._resolveImage(s);
+      if (!res || res.ok !== true) {
+        this._fail(new Error(`image load failed: ${s}`));
+        return;
+      }
+      this.width = res.width || 0;
+      this.height = res.height || 0;
+      this.naturalWidth = this.width;
+      this.naturalHeight = this.height;
+      this.complete = true;
+      if (typeof this.onload === 'function') {
+        try { this.onload({ type: 'load', target: this }); } catch { /* consumer error must not break shim */ }
+      }
+    });
+  }
+  _fail(err) {
+    this.complete = false;
+    if (typeof this.onerror === 'function') {
+      try { this.onerror({ type: 'error', target: this, error: err }); } catch { /* ignore */ }
+    }
+  }
+}
+
+function isWebpPath(p) {
+  return /\.webp(?:[?#]|$)/i.test(String(p));
+}
+
+// ---------------------------------------------------------------------------
+// 事件注册表（只登记、不通知宿主；dispatch 由测试/宿主主动触发）
+// ---------------------------------------------------------------------------
+
+class ListenerBag {
+  constructor() { this._map = new Map(); }
+  add(name, fn) {
+    if (typeof fn !== 'function') throw new TypeError(`wx.on${name}: handler must be a function`);
+    let set = this._map.get(name);
+    if (!set) { set = new Set(); this._map.set(name, set); }
+    set.add(fn);
+  }
+  dispatch(name, payload) {
+    const set = this._map.get(name);
+    let count = 0;
+    if (set) {
+      for (const fn of [...set]) { fn(payload); count += 1; }
+    }
+    return count;
+  }
+  count(name) {
+    const set = this._map.get(name);
+    return set ? set.size : 0;
+  }
+  names() { return [...this._map.keys()]; }
+  clear() { this._map.clear(); }
+}
+
+// ---------------------------------------------------------------------------
+// 文件系统（内存 Map；packageFiles 只读视图 + writable 面）
+// ---------------------------------------------------------------------------
+
+class ShimFileSystem {
+  constructor(env, opts) {
+    this._env = env;
+    this._files = new Map();
+    this._dirs = new Set(['.']);
+    const seed = opts.files || {};
+    if (isPlainObject(seed)) {
+      for (const k of Object.keys(seed)) {
+        const v = seed[k];
+        if (v instanceof Uint8Array || v instanceof ArrayBuffer || typeof v === 'string') {
+          this._files.set(normalizePath(k), v);
+          this._addParentDirs(k);
+        }
+      }
+    }
+    this._packageFiles = new Set();
+    const pf = opts.packageFiles || [];
+    if (Array.isArray(pf)) {
+      for (const p of pf) if (typeof p === 'string') this._packageFiles.add(normalizePath(p));
+    }
+    this._userDataPath = opts.userDataPath !== undefined ? String(opts.userDataPath) : 'wxfile://usr';
+  }
+  _addParentDirs(filePath) {
+    let d = dirnamePosix(normalizePath(filePath));
+    while (d && d !== '.' && d !== '/') {
+      this._dirs.add(d);
+      const nd = dirnamePosix(d);
+      if (nd === d) break;
+      d = nd;
+    }
+  }
+  _lookup(p) {
+    const np = normalizePath(p);
+    if (this._files.has(np)) return { found: true, value: this._files.get(np), inPackage: this._packageFiles.has(np) };
+    if (this._packageFiles.has(np)) return { found: true, value: null, inPackage: true, packageOnly: true };
+    return { found: false };
+  }
+  getFileSystemManager() {
+    const self = this;
+    const env = this._env;
+    const callbacks = (opts, api) => {
+      const o = isPlainObject(opts) ? opts : {};
+      return {
+        success: typeof o.success === 'function' ? o.success : null,
+        fail: typeof o.fail === 'function' ? o.fail : null,
+        complete: typeof o.complete === 'function' ? o.complete : null,
+        api,
+      };
+    };
+    const invoke = (cb, kind, payload) => {
+      const fn = cb[kind];
+      if (typeof fn === 'function') { try { fn(payload); } catch { /* consumer errors isolated */ } }
+    };
+    const done = (cb, err, okPayload) => {
+      if (err) {
+        invoke(cb, 'fail', err);
+        invoke(cb, 'complete', err);
+        return err;
+      }
+      invoke(cb, 'success', okPayload);
+      invoke(cb, 'complete', okPayload);
+      return okPayload;
+    };
+    return {
+      readFile(opts) {
+        const o = isPlainObject(opts) ? opts : {};
+        const cb = callbacks(o, 'readFile');
+        try {
+          assertFsPath(o.filePath, 'readFile');
+          const p = normalizePath(o.filePath);
+          const hit = self._lookup(p);
+          if (!hit.found) return done(cb, fsError('readFile', `no such file ${p}`, 'WX_SHIM_FILE_NOT_FOUND'));
+          if (hit.packageOnly) return done(cb, fsError('readFile', `package file ${p} is read-only via packageFiles; seed files map to read bytes`, 'WX_SHIM_PACKAGE_READONLY'));
+          const bytes = toUint8Array(hit.value);
+          if (o.encoding) return done(cb, null, { data: bytesToString(bytes, o.encoding), errMsg: 'readFile:ok' });
+          return done(cb, null, { data: bytes.slice().buffer, errMsg: 'readFile:ok' });
+        } catch (e) { return done(cb, fsError('readFile', e.message, e.code || 1)); }
+      },
+      readFileSync(filePath, encoding) {
+        assertFsPath(filePath, 'readFileSync');
+        const p = normalizePath(filePath);
+        const hit = self._lookup(p);
+        if (!hit.found) throw Object.assign(new Error(`readFileSync:fail no such file ${p}`), { errCode: 'WX_SHIM_FILE_NOT_FOUND' });
+        if (hit.packageOnly) throw Object.assign(new Error(`readFileSync:fail package file ${p} has no seeded bytes`), { errCode: 'WX_SHIM_PACKAGE_READONLY' });
+        const bytes = toUint8Array(hit.value);
+        if (encoding) return bytesToString(bytes, encoding);
+        return bytes.slice();
+      },
+      writeFile(opts) {
+        const o = isPlainObject(opts) ? opts : {};
+        const cb = callbacks(o, 'writeFile');
+        try {
+          assertFsPath(o.filePath, 'writeFile');
+          const p = normalizePath(o.filePath);
+          if (self._packageFiles.has(p)) return done(cb, fsError('writeFile', `cannot overwrite package file ${p}`, 'WX_SHIM_PACKAGE_READONLY'));
+          let bytes;
+          if (typeof o.data === 'string') bytes = stringToBytes(o.data, o.encoding);
+          else bytes = toUint8Array(o.data);
+          self._files.set(p, bytes);
+          self._addParentDirs(p);
+          return done(cb, null, { errMsg: 'writeFile:ok' });
+        } catch (e) { return done(cb, fsError('writeFile', e.message, e.code || 1)); }
+      },
+      writeFileSync(filePath, data, encoding) {
+        assertFsPath(filePath, 'writeFileSync');
+        const p = normalizePath(filePath);
+        if (self._packageFiles.has(p)) throw Object.assign(new Error(`writeFileSync:fail cannot overwrite package file ${p}`), { errCode: 'WX_SHIM_PACKAGE_READONLY' });
+        const bytes = typeof data === 'string' ? stringToBytes(data, encoding) : toUint8Array(data);
+        self._files.set(p, bytes);
+        self._addParentDirs(p);
+      },
+      access(opts) {
+        const o = isPlainObject(opts) ? opts : {};
+        const cb = callbacks(o, 'access');
+        const p = normalizePath(String(o.filePath || ''));
+        if (self._lookup(p).found || self._dirs.has(p)) return done(cb, null, { errMsg: 'access:ok' });
+        return done(cb, fsError('access', `no such file ${p}`, 'WX_SHIM_FILE_NOT_FOUND'));
+      },
+      accessSync(filePath) {
+        const p = normalizePath(assertFsPath(filePath, 'accessSync'));
+        if (!self._lookup(p).found && !self._dirs.has(p)) throw Object.assign(new Error(`accessSync:fail no such file ${p}`), { errCode: 'WX_SHIM_FILE_NOT_FOUND' });
+      },
+      mkdir(opts) {
+        const o = isPlainObject(opts) ? opts : {};
+        const cb = callbacks(o, 'mkdir');
+        try {
+          assertFsPath(o.dirPath, 'mkdir');
+          const p = normalizePath(o.dirPath);
+          if (self._dirs.has(p) || self._files.has(p)) {
+            if (o.recursive !== true) return done(cb, fsError('mkdir', `directory already exists ${p}`, 'WX_SHIM_DIR_EXISTS'));
+          }
+          self._dirs.add(p);
+          self._addParentDirs(p + '/_');
+          return done(cb, null, { errMsg: 'mkdir:ok' });
+        } catch (e) { return done(cb, fsError('mkdir', e.message, e.code || 1)); }
+      },
+      rmdir(opts) {
+        const o = isPlainObject(opts) ? opts : {};
+        const cb = callbacks(o, 'rmdir');
+        try {
+          assertFsPath(o.dirPath, 'rmdir');
+          const p = normalizePath(o.dirPath);
+          if (!self._dirs.has(p)) return done(cb, fsError('rmdir', `no such directory ${p}`, 'WX_SHIM_DIR_NOT_FOUND'));
+          for (const f of self._files.keys()) {
+            if (f.startsWith(p + '/')) return done(cb, fsError('rmdir', `directory not empty ${p}`, 'WX_SHIM_DIR_NOT_EMPTY'));
+          }
+          for (const d of self._dirs) {
+            if (d !== p && d.startsWith(p + '/')) return done(cb, fsError('rmdir', `directory not empty ${p}`, 'WX_SHIM_DIR_NOT_EMPTY'));
+          }
+          for (const pk of self._packageFiles) {
+            if (pk.startsWith(p + '/')) return done(cb, fsError('rmdir', `directory not empty ${p}`, 'WX_SHIM_DIR_NOT_EMPTY'));
+          }
+          self._dirs.delete(p);
+          return done(cb, null, { errMsg: 'rmdir:ok' });
+        } catch (e) { return done(cb, fsError('rmdir', e.message, e.code || 1)); }
+      },
+      unlink(opts) {
+        const o = isPlainObject(opts) ? opts : {};
+        const cb = callbacks(o, 'unlink');
+        try {
+          assertFsPath(o.filePath, 'unlink');
+          const p = normalizePath(o.filePath);
+          if (self._packageFiles.has(p)) return done(cb, fsError('unlink', `cannot unlink package file ${p}`, 'WX_SHIM_PACKAGE_READONLY'));
+          if (!self._files.delete(p)) return done(cb, fsError('unlink', `no such file ${p}`, 'WX_SHIM_FILE_NOT_FOUND'));
+          return done(cb, null, { errMsg: 'unlink:ok' });
+        } catch (e) { return done(cb, fsError('unlink', e.message, e.code || 1)); }
+      },
+      unlinkSync(filePath) {
+        assertFsPath(filePath, 'unlinkSync');
+        const p = normalizePath(filePath);
+        if (self._packageFiles.has(p)) throw Object.assign(new Error(`unlinkSync:fail cannot unlink package file ${p}`), { errCode: 'WX_SHIM_PACKAGE_READONLY' });
+        if (!self._files.delete(p)) throw Object.assign(new Error(`unlinkSync:fail no such file ${p}`), { errCode: 'WX_SHIM_FILE_NOT_FOUND' });
+      },
+      readdir(opts) {
+        const o = isPlainObject(opts) ? opts : {};
+        const cb = callbacks(o, 'readdir');
+        const p = normalizePath(String(o.dirPath || '.')) || '.';
+        if (!self._dirs.has(p) && p !== '.') return done(cb, fsError('readdir', `no such directory ${p}`, 'WX_SHIM_DIR_NOT_FOUND'));
+        const names = new Set();
+        for (const f of self._files.keys()) {
+          if (dirnamePosix(f) === p) names.add(basenamePosix(f));
+        }
+        for (const d of self._dirs) {
+          if (d !== p && dirnamePosix(d) === p) names.add(basenamePosix(d));
+        }
+        for (const pk of self._packageFiles) {
+          if (dirnamePosix(pk) === p) names.add(basenamePosix(pk));
+        }
+        return done(cb, null, { files: [...names].sort(), errMsg: 'readdir:ok' });
+      },
+      readdirSync(dirPath) {
+        const p = normalizePath(assertFsPath(dirPath, 'readdirSync')) || '.';
+        if (!self._dirs.has(p) && p !== '.') throw Object.assign(new Error(`readdirSync:fail no such directory ${p}`), { errCode: 'WX_SHIM_DIR_NOT_FOUND' });
+        const names = new Set();
+        for (const f of self._files.keys()) if (dirnamePosix(f) === p) names.add(basenamePosix(f));
+        for (const d of self._dirs) {
+          if (d !== p && dirnamePosix(d) === p) names.add(basenamePosix(d));
+        }
+        for (const pk of self._packageFiles) if (dirnamePosix(pk) === p) names.add(basenamePosix(pk));
+        return [...names].sort();
+      },
+      stat(opts) {
+        const o = isPlainObject(opts) ? opts : {};
+        const cb = callbacks(o, 'stat');
+        const p = normalizePath(String(o.path || ''));
+        const hit = self._lookup(p);
+        if (hit.found) {
+          const size = hit.packageOnly ? 0 : toUint8Array(hit.value).byteLength;
+          return done(cb, null, { stats: { size, mode: 0o100644, isDirectory: false, isFile: true, lastAccessedTime: 0, lastModifiedTime: 0, creationTime: 0 }, errMsg: 'stat:ok' });
+        }
+        if (self._dirs.has(p)) return done(cb, null, { stats: { size: 0, mode: 0o40755, isDirectory: true, isFile: false, lastAccessedTime: 0, lastModifiedTime: 0, creationTime: 0 }, errMsg: 'stat:ok' });
+        return done(cb, fsError('stat', `no such file ${p}`, 'WX_SHIM_FILE_NOT_FOUND'));
+      },
+      statSync(pathArg) {
+        const p = normalizePath(assertFsPath(pathArg, 'statSync'));
+        const hit = self._lookup(p);
+        if (hit.found) return { size: hit.packageOnly ? 0 : toUint8Array(hit.value).byteLength, isDirectory: false, isFile: true };
+        if (self._dirs.has(p)) return { size: 0, isDirectory: true, isFile: false };
+        throw Object.assign(new Error(`statSync:fail no such file ${p}`), { errCode: 'WX_SHIM_FILE_NOT_FOUND' });
+      },
+      saveFile(opts) {
+        const o = isPlainObject(opts) ? opts : {};
+        const cb = callbacks(o, 'saveFile');
+        try {
+          assertFsPath(o.tempFilePath, 'saveFile');
+          const tempNorm = normalizePath(o.tempFilePath);
+          const hit = self._lookup(tempNorm);
+          if (!hit.found) return done(cb, fsError('saveFile', `temp file not found ${tempNorm}`, 'WX_SHIM_FILE_NOT_FOUND'));
+          if (hit.packageOnly || self._packageFiles.has(tempNorm)) {
+            return done(cb, fsError('saveFile', `cannot save package file ${tempNorm}`, 'WX_SHIM_PACKAGE_READONLY'));
+          }
+          const saved = `${self._userDataPath}/${basenamePosix(tempNorm)}`;
+          self._files.set(normalizePath(saved), toUint8Array(hit.value).slice());
+          return done(cb, null, { savedFilePath: saved, errMsg: 'saveFile:ok' });
+        } catch (e) { return done(cb, fsError('saveFile', e.message, e.code || 1)); }
+      },
+      appendFile(opts) {
+        const o = isPlainObject(opts) ? opts : {};
+        const cb = callbacks(o, 'appendFile');
+        try {
+          assertFsPath(o.filePath, 'appendFile');
+          const p = normalizePath(o.filePath);
+          if (self._packageFiles.has(p)) return done(cb, fsError('appendFile', `cannot append to package file ${p}`, 'WX_SHIM_PACKAGE_READONLY'));
+          const prev = self._files.has(p) ? toUint8Array(self._files.get(p)) : new Uint8Array(0);
+          const add = typeof o.data === 'string' ? stringToBytes(o.data, o.encoding) : toUint8Array(o.data);
+          const merged = new Uint8Array(prev.length + add.length);
+          merged.set(prev, 0); merged.set(add, prev.length);
+          self._files.set(p, merged);
+          self._addParentDirs(p);
+          return done(cb, null, { errMsg: 'appendFile:ok' });
+        } catch (e) { return done(cb, fsError('appendFile', e.message, e.code || 1)); }
+      },
+      getFileInfo(opts) {
+        const o = isPlainObject(opts) ? opts : {};
+        const cb = callbacks(o, 'getFileInfo');
+        const p = normalizePath(String(o.filePath || ''));
+        const hit = self._lookup(p);
+        if (!hit.found) return done(cb, fsError('getFileInfo', `no such file ${p}`, 'WX_SHIM_FILE_NOT_FOUND'));
+        const size = hit.packageOnly ? 0 : toUint8Array(hit.value).byteLength;
+        return done(cb, null, { size, digest: '', errMsg: 'getFileInfo:ok' });
+      },
+    };
+  }
+  // 供 wx-env 内部解析图片/子包文件时查询
+  hasFile(p) { return this._lookup(normalizePath(p)).found; }
+  listFiles() { return [...this._files.keys()].sort(); }
+}
+
+function toUint8Array(v) {
+  if (v instanceof Uint8Array) return v;
+  if (v instanceof ArrayBuffer) return new Uint8Array(v);
+  if (ArrayBuffer.isView(v)) return new Uint8Array(v.buffer, v.byteOffset, v.byteLength);
+  if (typeof v === 'string') return stringToBytes(v);
+  throw new WxShimError('shim file value must be Uint8Array/ArrayBuffer/string', 'WX_SHIM_INVALID_FILE_VALUE');
+}
+
+function stringToBytes(s, encoding) {
+  const enc = encoding === 'base64' ? 'base64' : 'utf8';
+  if (enc === 'base64') {
+    // 纯 JS base64 解码（不依赖宿主 TextDecoder/btoa）。
+    const clean = String(s).replace(/\s+/g, '');
+    const lut = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
+    const out = [];
+    let val = 0; let bits = 0;
+    for (let i = 0; i < clean.length; i += 1) {
+      const ch = clean[i];
+      if (ch === '=') break;
+      const idx = lut.indexOf(ch);
+      if (idx < 0) continue;
+      val = (val << 6) | idx; bits += 6;
+      if (bits >= 8) { bits -= 8; out.push((val >> bits) & 0xff); }
+    }
+    return Uint8Array.from(out);
+  }
+  // utf8 编码（纯 JS，codePoint 迭代）。
+  const out = [];
+  for (const ch of String(s)) {
+    const cp = ch.codePointAt(0);
+    if (cp < 0x80) out.push(cp);
+    else if (cp < 0x800) { out.push(0xc0 | (cp >> 6), 0x80 | (cp & 63)); }
+    else if (cp < 0x10000) { out.push(0xe0 | (cp >> 12), 0x80 | ((cp >> 6) & 63), 0x80 | (cp & 63)); }
+    else { out.push(0xf0 | (cp >> 12), 0x80 | ((cp >> 10) & 63), 0x80 | ((cp >> 4) & 63), 0x80 | (cp & 63)); }
+  }
+  return Uint8Array.from(out);
+}
+
+function bytesToString(bytes, encoding) {
+  const enc = encoding === 'base64' ? 'base64' : 'utf8';
+  if (enc === 'base64') {
+    const lut = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
+    let out = '';
+    for (let i = 0; i < bytes.length; i += 3) {
+      const a = bytes[i]; const b = i + 1 < bytes.length ? bytes[i + 1] : 0; const c = i + 2 < bytes.length ? bytes[i + 2] : 0;
+      out += lut[a >> 2];
+      out += lut[((a & 3) << 4) | (b >> 4)];
+      out += i + 1 < bytes.length ? lut[((b & 15) << 2) | (c >> 2)] : '=';
+      out += i + 2 < bytes.length ? lut[(c & 15) | (a & 3)] : '=';
+    }
+    return out;
+  }
+  let out = '';
+  let i = 0;
+  while (i < bytes.length) {
+    const b = bytes[i];
+    if (b < 0x80) { out += String.fromCharCode(b); i += 1; }
+    else if ((b & 0xe0) === 0xc0 && i + 1 < bytes.length) {
+      out += String.fromCharCode(((b & 0x1f) << 6) | (bytes[i + 1] & 63)); i += 2;
+    } else if ((b & 0xf0) === 0xe0 && i + 2 < bytes.length) {
+      out += String.fromCharCode(((b & 0x0f) << 12) | ((bytes[i + 1] & 63) << 6) | (bytes[i + 2] & 63)); i += 3;
+    } else if ((b & 0xf8) === 0xf0 && i + 3 < bytes.length) {
+      const cp = ((b & 0x07) << 18) | ((bytes[i + 1] & 63) << 12) | ((bytes[i + 2] & 63) << 6) | (bytes[i + 3] & 63);
+      out += String.fromCodePoint(cp); i += 4;
+    } else { out += '�'; i += 1; }
+  }
+  return out;
+}
+
+// ---------------------------------------------------------------------------
+// createWxEnv
+// ---------------------------------------------------------------------------
+
+export function createWxEnv(options = {}) {
+  if (!isPlainObject(options)) throw new TypeError('createWxEnv: options must be a plain object');
+  const systemInfo = mergeSystemInfo(DEFAULT_SYSTEM_INFO, options.systemInfo);
+  validateSystemInfo(systemInfo, 'createWxEnv systemInfo');
+  const menuButton = validateMenuButton(
+    options.menuButton !== undefined ? options.menuButton : DEFAULT_MENU_BUTTON,
+    'createWxEnv menuButton',
+  );
+  const schedule = typeof options.schedule === 'function'
+    ? options.schedule
+    : (typeof queueMicrotask === 'function'
+      ? (fn) => { queueMicrotask(fn); }
+      : (fn) => { Promise.resolve().then(fn); });
+  const now = typeof options.now === 'function' ? options.now : () => Date.now();
+  const rafIdGen = (() => { let n = 0; return () => { n += 1; return n; }; })();
+  const rafQueue = new Map();
+
+  const ctxState = {
+    created: 0,
+    byType: {},
+  };
+
+  function defaultCreateContext(canvas, type) {
+    ctxState.created += 1;
+    ctxState.byType[type] = (ctxState.byType[type] || 0) + 1;
+    const ctx = {
+      canvas,
+      _type: type,
+    };
+    // 2d 最小面；measureText 为近似公式（每字符 0.6em），非真实字体度量。
+    ctx.measureText = (text) => {
+      const s = String(text === null || text === undefined ? '' : text);
+      const fontSize = typeof ctx.fontSize === 'number' ? ctx.fontSize : 16;
+      const w = s.length * fontSize * 0.6;
+      return {
+        width: w,
+        actualBoundingBoxLeft: 0,
+        actualBoundingBoxRight: w,
+        actualBoundingBoxAscent: fontSize * 0.8,
+        actualBoundingBoxDescent: fontSize * 0.2,
+        fontBoundingBoxAscent: fontSize * 0.8,
+        fontBoundingBoxDescent: fontSize * 0.2,
+      };
+    };
+    ctx.fontSize = 16;
+    ctx.font = '';
+    ctx.fillStyle = '#000';
+    ctx.strokeStyle = '#000';
+    ctx.lineWidth = 1;
+    ctx.globalAlpha = 1;
+    ctx.globalCompositeOperation = 'source-over';
+    const noop = () => undefined;
+    for (const m of ['fillRect', 'strokeRect', 'clearRect', 'fillText', 'strokeText', 'beginPath', 'moveTo', 'lineTo', 'closePath', 'stroke', 'fill', 'save', 'restore', 'translate', 'rotate', 'scale', 'rect', 'arc', 'bezierCurveTo', 'quadraticCurveTo', 'drawImage', 'setTransform', 'resetTransform', 'clip']) {
+      ctx[m] = noop;
+    }
+    ctx.getImageData = (x, y, w, h) => {
+      const width = Math.max(0, Math.floor(Number(w) || 0));
+      const height = Math.max(0, Math.floor(Number(h) || 0));
+      return { data: new Uint8ClampedArray(width * height * 4), width, height, colorSpace: 'srgb' };
+    };
+    ctx.putImageData = (imageData) => {
+      if (!imageData || !(imageData.data instanceof Uint8ClampedArray)) {
+        throw new WxShimError('2d.putImageData: expected ImageData with Uint8ClampedArray data', 'WX_SHIM_INVALID_IMAGE_DATA');
+      }
+    };
+    ctx.createLinearGradient = (x0, y0, x1, y1) => ({ addColorStop: () => undefined });
+    ctx.createRadialGradient = (x0, y0, x1, y1) => ({ addColorStop: () => undefined });
+    // webgl 最小占位：常量定义与 getParameter 共用（不承诺渲染）。
+    // 0x1F02 为 gl.VERSION；字符串经 gl.getParameter(gl.VERSION) 返回。
+    ctx.VERSION = 0x1f02;
+    ctx.VERSION_STRING = type === 'webgl2' ? 'WebGL 2.0 (audit-shim)' : 'WebGL 1.0 (audit-shim)';
+    ctx.getParameter = (pname) => {
+      if (pname === ctx.VERSION) return ctx.VERSION_STRING;
+      return 0;
+    };
+    ctx.getExtension = () => null;
+    ctx.isContextLost = () => false;
+    ctx.viewport = noop;
+    ctx.clear = noop;
+    ctx.drawArrays = noop;
+    ctx.drawElements = noop;
+    ctx.createBuffer = () => ({ _shimBuffer: true });
+    ctx.bindBuffer = noop;
+    ctx.bufferData = noop;
+    ctx.createProgram = () => ({ _shimProgram: true });
+    ctx.createShader = () => ({ _shimShader: true });
+    return ctx;
+  }
+
+  const createContext = typeof options.createContext === 'function' ? options.createContext : defaultCreateContext;
+
+  const fs = new ShimFileSystem({ _systemInfo: systemInfo }, {
+    files: options.files || {},
+    packageFiles: options.packageFiles || [],
+    userDataPath: options.userDataPath,
+  });
+
+  const listeners = new ListenerBag();
+  const loadedSubpackages = new Set();
+  const declaredSubpackages = new Map(); // name -> { root, independent }
+  const declaredList = Array.isArray(options.subpackages) ? options.subpackages : [];
+  for (const s of declaredList) {
+    if (isPlainObject(s) && typeof s.name === 'string' && typeof s.root === 'string') {
+      declaredSubpackages.set(s.name, { root: normalizePath(s.root), independent: s.independent === true });
+    }
+  }
+  const fontRegistry = new Map(); // path -> family
+  const imageRegistry = new Map(); // src -> { width, height }
+  if (isPlainObject(options.images)) {
+    for (const k of Object.keys(options.images)) {
+      const v = options.images[k];
+      if (isPlainObject(v)) imageRegistry.set(k, { width: Number(v.width) || 0, height: Number(v.height) || 0 });
+    }
+  }
+
+  const env = {
+    _systemInfo: systemInfo,
+    _menuButton: menuButton,
+    _schedule: schedule,
+    _now: now,
+    _createContext: (canvas, type) => {
+      const ctx = createContext(canvas, type);
+      if (!ctx || typeof ctx !== 'object') throw new WxShimError('createContext must return a context object', 'WX_SHIM_INVALID_CONTEXT');
+      return ctx;
+    },
+    _resolveImage(src) {
+      if (imageRegistry.has(src)) return { ok: true, ...imageRegistry.get(src) };
+      const clean = src.split('?')[0].split('#')[0];
+      if (clean.startsWith('data:')) {
+        // data URI 形态只验语法，不解码像素。
+        return { ok: true, width: 1, height: 1 };
+      }
+      if (isWebpPath(clean)) return { ok: false, reason: 'webp-not-supported' };
+      if (fs.hasFile(clean)) {
+        // 仅知存在性：尺寸未知时回 0（不伪造解码尺寸）。
+        const reg = imageRegistry.get(clean);
+        return { ok: true, width: reg ? reg.width : 0, height: reg ? reg.height : 0 };
+      }
+      // https 远程：shim 不联网，一律失败（fail-closed 的诚实形态）。
+      return { ok: false, reason: 'not-found-or-remote' };
+    },
+    _fs: fs,
+    _listeners: listeners,
+    _loadedSubpackages: loadedSubpackages,
+    _declaredSubpackages: declaredSubpackages,
+    _fontRegistry: fontRegistry,
+    _imageRegistry: imageRegistry,
+    _ctxState: ctxState,
+    _systemInfoRaw: () => clonePlain(systemInfo),
+    _setSystemInfo(override) {
+      const merged = mergeSystemInfo(systemInfo, override);
+      validateSystemInfo(merged, 'setSystemInfo');
+      env._systemInfo = merged;
+      return clonePlain(merged);
+    },
+  };
+
+  function unsupported(name) {
+    return function wxUnsupported() {
+      throw new WxShimUnsupportedError(name, `extend the shim explicitly or inject a real wx host for "${name}"`);
+    };
+  }
+
+  function callbackApi(name, handler) {
+    return function wxCallbackApi(opts) {
+      const o = isPlainObject(opts) ? opts : {};
+      const success = typeof o.success === 'function' ? o.success : null;
+      const fail = typeof o.fail === 'function' ? o.fail : null;
+      const complete = typeof o.complete === 'function' ? o.complete : null;
+      let result;
+      let error = null;
+      try {
+        result = handler(o);
+      } catch (e) {
+        error = e;
+      }
+      if (error) {
+        const errCode = error && error.errCode !== undefined ? error.errCode : (error && error.code) || 1;
+        const payload = error && typeof error === 'object' && 'errMsg' in error
+          ? { ...error, errCode }
+          : { errMsg: `${name}:fail ${error && error.message ? error.message : String(error)}`, errCode };
+        if (fail) fail(payload);
+        if (complete) complete(payload);
+        return undefined;
+      }
+      const payload = result && typeof result === 'object' ? { ...result, errMsg: `${name}:ok` } : { errMsg: `${name}:ok` };
+      if (success) success(payload);
+      if (complete) complete(payload);
+      return payload;
+    };
+  }
+
+  const wx = {
+    env: Object.freeze({
+      USER_DATA_PATH: fs._userDataPath,
+    }),
+
+    getSystemInfoSync() {
+      return clonePlain(env._systemInfo);
+    },
+    getWindowInfo() {
+      const s = env._systemInfo;
+      return {
+        pixelRatio: s.pixelRatio,
+        screenWidth: s.screenWidth,
+        screenHeight: s.screenHeight,
+        windowWidth: s.windowWidth,
+        windowHeight: s.windowHeight,
+        statusBarHeight: s.statusBarHeight,
+        safeArea: clonePlain(s.safeArea),
+        language: s.language,
+      };
+    },
+    getDeviceInfo() {
+      const s = env._systemInfo;
+      return { brand: s.brand, model: s.model, system: s.system, platform: s.platform, benchmarkLevel: s.benchmarkLevel };
+    },
+    getMenuButtonBoundingClientRect() {
+      return { ...env._menuButton };
+    },
+    getLaunchOptionsSync() {
+      return { scene: 1001, query: {}, referrerInfo: {} };
+    },
+
+    createCanvas() {
+      // wx 语义：首次创建上屏画布，之后为离屏。本 shim 用 kind 区分供测试断言。
+      const isFirst = !env._screenCanvasCreated;
+      env._screenCanvasCreated = true;
+      return new ShimCanvas(env, isFirst ? 'screen' : 'offscreen', {});
+    },
+    createOffscreenCanvas(opts) {
+      const o = isPlainObject(opts) ? opts : {};
+      return new ShimCanvas(env, 'offscreen', { width: o.width, height: o.height });
+    },
+    createImage() {
+      const img = new ShimImage(env);
+      // data URI 形态：真实 wx Image 对 data: 同样走异步；shim 保持一致异步。
+      return img;
+    },
+
+    getFileSystemManager() {
+      return fs.getFileSystemManager();
+    },
+
+    loadSubpackage: callbackApi('loadSubpackage', (o) => {
+      const name = o.name;
+      if (typeof name !== 'string' || !name) throw Object.assign(new Error('name required'), { errCode: 'WX_SHIM_INVALID_SUBPACKAGE' });
+      if (name === '__GAME__') {
+        // 官方允许独立分包下载主包；shim 形态只记账不下载。
+        loadedSubpackages.add('__GAME__');
+        return {};
+      }
+      const decl = declaredSubpackages.get(name);
+      if (!decl) {
+        throw Object.assign(new Error(`unknown subpackage "${name}" (not declared in env options.subpackages)`), { errCode: 'WX_SHIM_SUBPACKAGE_NOT_FOUND' });
+      }
+      loadedSubpackages.add(name);
+      return {};
+    }),
+    preDownloadSubpackage: callbackApi('preDownloadSubpackage', (o) => {
+      const name = o.name;
+      if (typeof name !== 'string' || !name) throw Object.assign(new Error('name required'), { errCode: 'WX_SHIM_INVALID_SUBPACKAGE' });
+      // 只记账为已预下载，不算已加载执行（与官方「只下载不执行」形态对齐）。
+      if (name !== '__GAME__' && !declaredSubpackages.has(name)) {
+        throw Object.assign(new Error(`unknown subpackage "${name}"`), { errCode: 'WX_SHIM_SUBPACKAGE_NOT_FOUND' });
+      }
+      env._predownloaded = env._predownloaded || new Set();
+      env._predownloaded.add(name);
+      return {};
+    }),
+
+    loadFont(pathArg) {
+      // 官方形态：同步返回 family 字符串；失败返回 null（不抛）。
+      const p = typeof pathArg === 'string' ? pathArg : '';
+      if (!p) return null;
+      if (isWebpPath(p)) return null;
+      const has = fontRegistry.has(p) || fs.hasFile(p);
+      if (!has) return null;
+      if (!fontRegistry.has(p)) {
+        fontRegistry.set(p, `audit-shim-font-${fontRegistry.size + 1}`);
+      }
+      return fontRegistry.get(p);
+    },
+    getTextLineHeight(opts) {
+      const o = isPlainObject(opts) ? opts : {};
+      if (typeof o.fontFamily !== 'string' || !o.fontFamily) {
+        throw new WxShimError('wx.getTextLineHeight: fontFamily is required', 'WX_SHIM_INVALID_ARGUMENT');
+      }
+      if (typeof o.text !== 'string') {
+        throw new WxShimError('wx.getTextLineHeight: text is required', 'WX_SHIM_INVALID_ARGUMENT');
+      }
+      const size = typeof o.fontSize === 'number' && Number.isFinite(o.fontSize) && o.fontSize > 0 ? o.fontSize : 16;
+      // 粗粒度：自然行高近似 1.2em（只作校准样本，不作热路径度量；见 docs/07 §7.2A）。
+      return Math.round(size * 1.2);
+    },
+
+    requestAnimationFrame(cb) {
+      if (typeof cb !== 'function') throw new TypeError('wx.requestAnimationFrame: callback must be a function');
+      const id = rafIdGen();
+      rafQueue.set(id, cb);
+      schedule(() => {
+        if (!rafQueue.has(id)) return;
+        rafQueue.delete(id);
+        cb(now());
+      });
+      return id;
+    },
+    cancelAnimationFrame(id) {
+      rafQueue.delete(id);
+    },
+
+    onTouchStart(fn) { listeners.add('touchstart', fn); },
+    onTouchMove(fn) { listeners.add('touchmove', fn); },
+    onTouchEnd(fn) { listeners.add('touchend', fn); },
+    onTouchCancel(fn) { listeners.add('touchcancel', fn); },
+    onWindowResize(fn) { listeners.add('windowresize', fn); },
+    onShow(fn) { listeners.add('show', fn); },
+    onHide(fn) { listeners.add('hide', fn); },
+
+    __audit_listApis() {
+      return {
+        implemented: [...WX_ENV_IMPLEMENTED_APIS],
+        unsupported: [...WX_ENV_UNSUPPORTED_APIS],
+        schemaVersion: WX_ENV_SCHEMA_VERSION,
+        evidenceLayer: WX_ENV_EVIDENCE_LAYER,
+      };
+    },
+    __audit_dispatchTouch(type, payload) {
+      const map = { start: 'touchstart', move: 'touchmove', end: 'touchend', cancel: 'touchcancel' };
+      const name = map[type] || type;
+      if (!['touchstart', 'touchmove', 'touchend', 'touchcancel'].includes(name)) {
+        throw new WxShimError(`__audit_dispatchTouch: unknown type "${String(type)}"`, 'WX_SHIM_INVALID_EVENT');
+      }
+      return listeners.dispatch(name, payload === undefined ? { touches: [], changedTouches: [] } : payload);
+    },
+    __audit_dispatchResize(payload) {
+      const p = isPlainObject(payload) ? payload : {};
+      if (p.windowWidth !== undefined || p.windowHeight !== undefined) {
+        env._setSystemInfo({ windowWidth: p.windowWidth, windowHeight: p.windowHeight });
+      }
+      return listeners.dispatch('windowresize', p);
+    },
+    __audit_dispatchLifecycle(kind, payload) {
+      if (kind !== 'show' && kind !== 'hide') throw new WxShimError(`__audit_dispatchLifecycle: kind must be show|hide, got "${String(kind)}"`, 'WX_SHIM_INVALID_EVENT');
+      return listeners.dispatch(kind, payload === undefined ? {} : payload);
+    },
+    __audit_getState() {
+      return {
+        schemaVersion: WX_ENV_SCHEMA_VERSION,
+        evidenceLayer: WX_ENV_EVIDENCE_LAYER,
+        systemInfo: clonePlain(env._systemInfo),
+        menuButton: { ...env._menuButton },
+        loadedSubpackages: [...loadedSubpackages].sort(),
+        predownloadedSubpackages: env._predownloaded ? [...env._predownloaded].sort() : [],
+        declaredSubpackages: [...declaredSubpackages.entries()].map(([name, v]) => ({ name, root: v.root, independent: v.independent })),
+        fonts: [...fontRegistry.entries()].map(([path, family]) => ({ path, family })),
+        files: fs.listFiles(),
+        packageFiles: [...fs._packageFiles].sort(),
+        contextsCreated: ctxState.created,
+        contextsByType: { ...ctxState.byType },
+        listeners: listeners.names().map((n) => ({ event: n, count: listeners.count(n) })),
+        screenCanvasCreated: env._screenCanvasCreated === true,
+      };
+    },
+  };
+
+  // 显式拒绝面：挂成会抛 WxShimUnsupportedError 的函数（存在但 fail-closed）。
+  for (const name of WX_ENV_UNSUPPORTED_APIS) {
+    if (name in wx) continue;
+    wx[name] = unsupported(name);
+  }
+
+  return { wx, env, fs };
+}
+
+export function installWxEnv(host, options = {}) {
+  if (!host || (typeof host !== 'object' && typeof host !== 'function')) {
+    throw new TypeError('installWxEnv: host must be an object (e.g. globalThis-style target)');
+  }
+  const hadOwn = Object.prototype.hasOwnProperty.call(host, 'wx');
+  const prev = host.wx;
+  const { wx, env, fs } = createWxEnv(options);
+  host.wx = wx;
+  let disposed = false;
+  return {
+    wx,
+    env,
+    fs,
+    dispose() {
+      if (disposed) return;
+      disposed = true;
+      if (hadOwn) host.wx = prev;
+      else delete host.wx;
+    },
+  };
+}
