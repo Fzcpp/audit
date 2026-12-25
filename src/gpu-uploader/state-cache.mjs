@@ -37,9 +37,13 @@ export function createGLStateCache(gl) {
   let scissorY = UNKNOWN;
   let scissorW = UNKNOWN;
   let scissorH = UNKNOWN;
+  let currentVao = UNKNOWN;
 
   const enabledCaps = new Map();
   const bufferBindings = new Map();
+  const elementBufferByVao = new Map();
+  const vaoAttribPointers = new Map();
+  const vaoAttribEnabled = new Map();
   const textureBindingsByUnit = new Map();
 
   let skippedRedundantCalls = 0;
@@ -65,11 +69,42 @@ export function createGLStateCache(gl) {
     return target === gl.FRAMEBUFFER;
   }
 
+  function isElementArrayBufferTarget(target) {
+    return gl.ELEMENT_ARRAY_BUFFER !== undefined && target === gl.ELEMENT_ARRAY_BUFFER;
+  }
+
+  function isArrayBufferTarget(target) {
+    return gl.ARRAY_BUFFER !== undefined && target === gl.ARRAY_BUFFER;
+  }
+
+  function currentArrayBufferBinding() {
+    if (!isArrayBufferTarget(gl.ARRAY_BUFFER)) return UNKNOWN;
+    return bufferBindings.has(gl.ARRAY_BUFFER) ? bufferBindings.get(gl.ARRAY_BUFFER) : UNKNOWN;
+  }
+
   function textureBucketForCurrentUnit() {
     let bucket = textureBindingsByUnit.get(activeTextureUnit);
     if (!bucket) {
       bucket = new Map();
       textureBindingsByUnit.set(activeTextureUnit, bucket);
+    }
+    return bucket;
+  }
+
+  function attribPointerBucketForCurrentVao() {
+    let bucket = vaoAttribPointers.get(currentVao);
+    if (!bucket) {
+      bucket = new Map();
+      vaoAttribPointers.set(currentVao, bucket);
+    }
+    return bucket;
+  }
+
+  function attribEnabledBucketForCurrentVao() {
+    let bucket = vaoAttribEnabled.get(currentVao);
+    if (!bucket) {
+      bucket = new Map();
+      vaoAttribEnabled.set(currentVao, bucket);
     }
     return bucket;
   }
@@ -206,9 +241,78 @@ export function createGLStateCache(gl) {
     },
 
     bindBuffer(target, buffer) {
+      if (isElementArrayBufferTarget(target)) {
+        if (currentVao === UNKNOWN) {
+          callGL('bindBuffer', [target, buffer]);
+          return undefined;
+        }
+        if (elementBufferByVao.has(currentVao) && Object.is(elementBufferByVao.get(currentVao), buffer)) return skip();
+        callGL('bindBuffer', [target, buffer]);
+        elementBufferByVao.set(currentVao, buffer);
+        return undefined;
+      }
       if (bufferBindings.has(target) && Object.is(bufferBindings.get(target), buffer)) return skip();
       callGL('bindBuffer', [target, buffer]);
       bufferBindings.set(target, buffer);
+      return undefined;
+    },
+
+    bindVertexArray(vao) {
+      if (currentVao !== UNKNOWN && Object.is(currentVao, vao)) return skip();
+      callGL('bindVertexArray', [vao]);
+      currentVao = vao;
+    },
+
+    vertexAttribPointer(index, size, type, normalized, stride, offset) {
+      const arrayBuffer = currentArrayBufferBinding();
+      if (currentVao === UNKNOWN) {
+        callGL('vertexAttribPointer', [index, size, type, normalized, stride, offset]);
+        return undefined;
+      }
+      const bucket = attribPointerBucketForCurrentVao();
+      const prev = bucket.get(index);
+      if (prev
+        && prev.size === size
+        && prev.type === type
+        && prev.normalized === normalized
+        && prev.stride === stride
+        && prev.offset === offset
+        && Object.is(prev.buffer, arrayBuffer)) {
+        return skip();
+      }
+      callGL('vertexAttribPointer', [index, size, type, normalized, stride, offset]);
+      if (prev) {
+        prev.size = size;
+        prev.type = type;
+        prev.normalized = normalized;
+        prev.stride = stride;
+        prev.offset = offset;
+        prev.buffer = arrayBuffer;
+      } else {
+        bucket.set(index, { size, type, normalized, stride, offset, buffer: arrayBuffer });
+      }
+    },
+
+    enableVertexAttribArray(index) {
+      if (currentVao === UNKNOWN) {
+        callGL('enableVertexAttribArray', [index]);
+        return undefined;
+      }
+      const bucket = attribEnabledBucketForCurrentVao();
+      if (bucket.get(index) === true) return skip();
+      callGL('enableVertexAttribArray', [index]);
+      bucket.set(index, true);
+    },
+
+    disableVertexAttribArray(index) {
+      if (currentVao === UNKNOWN) {
+        callGL('disableVertexAttribArray', [index]);
+        return undefined;
+      }
+      const bucket = attribEnabledBucketForCurrentVao();
+      if (bucket.get(index) === false) return skip();
+      callGL('disableVertexAttribArray', [index]);
+      bucket.set(index, false);
     },
 
     activeTexture(unit) {
@@ -251,8 +355,12 @@ export function createGLStateCache(gl) {
       scissorY = UNKNOWN;
       scissorW = UNKNOWN;
       scissorH = UNKNOWN;
+      currentVao = UNKNOWN;
       enabledCaps.clear();
       bufferBindings.clear();
+      elementBufferByVao.clear();
+      vaoAttribPointers.clear();
+      vaoAttribEnabled.clear();
       textureBindingsByUnit.clear();
       invalidations += 1;
     },
@@ -272,6 +380,10 @@ export function createGLStateCache(gl) {
       const buffers = {};
       for (const [target, buf] of bufferBindings) {
         buffers[String(target)] = buf;
+      }
+      if (currentVao !== UNKNOWN && isElementArrayBufferTarget(gl.ELEMENT_ARRAY_BUFFER)
+        && elementBufferByVao.has(currentVao)) {
+        buffers[String(gl.ELEMENT_ARRAY_BUFFER)] = elementBufferByVao.get(currentVao);
       }
       const textures = {};
       for (const [unit, bucket] of textureBindingsByUnit) {
@@ -299,6 +411,8 @@ export function createGLStateCache(gl) {
         viewport: viewportX === UNKNOWN ? null : [viewportX, viewportY, viewportW, viewportH],
         scissor: scissorX === UNKNOWN ? null : [scissorX, scissorY, scissorW, scissorH],
         bindBuffer: buffers,
+        bindVertexArray: currentVao === UNKNOWN ? null : currentVao,
+        bindVertexArrayKnown: currentVao !== UNKNOWN,
         activeTexture: activeTextureUnit === UNKNOWN ? null : activeTextureUnit,
         bindTexture: textures,
       };

@@ -1,15 +1,17 @@
 // WebGL2 instance / order-index VBO dirty-range uploader.
 // Pure JS, browser-safe: inject a real WebGL2 context or a mock gl object.
-// Initial allocation uses one bufferData; steady-state uploads use only bufferSubData
-// over merged dirty byte ranges (with bindBuffer deduplicated via GLStateCache).
+// Initial allocation and low-frequency capacity growth reuse the same WebGLBuffer
+// handle and upload the full CPU mirror once (preserving every previously valid byte).
+// Steady-state uploads only merge dirty byte ranges and issue bufferSubData.
 
-import { diffOrderIndex } from '../render-plan/order-ib.mjs';
 import { createGLStateCache } from './state-cache.mjs';
 
 export const DEFAULT_MERGE_GAP_BYTES = 64;
 export const MERGE_GAP_BYTES = DEFAULT_MERGE_GAP_BYTES;
 export const DEFAULT_GROWTH_FACTOR = 2;
 export const MIN_ORDER_CAPACITY_INDICES = 16;
+
+const BOUNDS_SCRATCH = [0, 0];
 
 function isObjectLike(value) {
   return value !== null && (typeof value === 'object' || typeof value === 'function');
@@ -30,12 +32,13 @@ function requirePositiveInt(value, label) {
 }
 
 function byteViewOf(source, label) {
+  if (source instanceof Uint8Array) return source;
+  if (ArrayBuffer.isView(source)) {
+    return new Uint8Array(source.buffer, source.byteOffset, source.byteLength);
+  }
   if (source instanceof ArrayBuffer) return new Uint8Array(source);
   if (typeof SharedArrayBuffer !== 'undefined' && source instanceof SharedArrayBuffer) {
     return new Uint8Array(source);
-  }
-  if (ArrayBuffer.isView(source)) {
-    return new Uint8Array(source.buffer, source.byteOffset, source.byteLength);
   }
   if (Array.isArray(source)) {
     return Uint8Array.from(source);
@@ -43,7 +46,7 @@ function byteViewOf(source, label) {
   throw new TypeError(`${label}: expected Float32Array, Uint8Array, typed array view, or ArrayBuffer`);
 }
 
-function normalizeDirtyRangeBounds(raw, label) {
+function normalizeBoundsInto(raw, label, out) {
   let start;
   let end;
   if (Array.isArray(raw) || (ArrayBuffer.isView(raw) && typeof raw.BYTES_PER_ELEMENT === 'number')) {
@@ -71,49 +74,195 @@ function normalizeDirtyRangeBounds(raw, label) {
   if (!Number.isInteger(start) || !Number.isInteger(end) || start < 0 || end < start) {
     throw new RangeError(`${label}: invalid byte range [${String(start)}, ${String(end)})`);
   }
-  return [start, end];
+  out[0] = start;
+  out[1] = end;
 }
 
-function collectExplicitByteRanges(dirtyRanges, label) {
-  if (dirtyRanges === undefined || dirtyRanges === null) return [];
-  const list = [];
-  if (Array.isArray(dirtyRanges) && dirtyRanges.length === 2
-    && typeof dirtyRanges[0] === 'number' && typeof dirtyRanges[1] === 'number') {
-    list.push(dirtyRanges);
-  } else if (typeof dirtyRanges[Symbol.iterator] === 'function' && typeof dirtyRanges !== 'string') {
-    for (const entry of dirtyRanges) list.push(entry);
-  } else {
-    list.push(dirtyRanges);
+function normalizeMergeBoundsInto(raw, out) {
+  let start;
+  let end;
+  if (Array.isArray(raw) || ArrayBuffer.isView(raw)) {
+    start = raw[0];
+    end = raw[1];
+  } else if (raw && typeof raw === 'object') {
+    if (raw.start !== undefined || raw.end !== undefined) {
+      start = raw.start;
+      end = raw.end;
+    } else if (raw.byteOffset !== undefined && raw.byteLength !== undefined) {
+      start = raw.byteOffset;
+      end = raw.byteOffset + raw.byteLength;
+    } else {
+      start = raw.byteStart;
+      end = raw.byteEnd;
+    }
   }
-  return list.map((entry, i) => normalizeDirtyRangeBounds(entry, `${label}[${i}]`));
+  out[0] = start;
+  out[1] = end;
 }
 
-function mergeByteRanges(ranges, { gapBytes = 0, alignBytes = 1, maxByteLength = Infinity } = {}) {
-  const cleaned = [];
-  for (const [rawStart, rawEnd] of ranges) {
-    let start = Math.max(0, rawStart);
-    let end = Math.min(maxByteLength, rawEnd);
+function siftDownFlatPairs(arr, root, size) {
+  for (;;) {
+    let child = root * 2 + 1;
+    if (child >= size) return;
+    const leftStart = arr[child * 2];
+    const rightStart = child + 1 < size ? arr[(child + 1) * 2] : -1;
+    if (child + 1 < size
+      && (rightStart > leftStart
+        || (rightStart === leftStart && arr[(child + 1) * 2 + 1] > arr[child * 2 + 1]))) {
+      child += 1;
+    }
+    const rootStart = arr[root * 2];
+    const rootEnd = arr[root * 2 + 1];
+    const childStart = arr[child * 2];
+    const childEnd = arr[child * 2 + 1];
+    if (rootStart > childStart || (rootStart === childStart && rootEnd >= childEnd)) return;
+    arr[root * 2] = childStart;
+    arr[root * 2 + 1] = childEnd;
+    arr[child * 2] = rootStart;
+    arr[child * 2 + 1] = rootEnd;
+    root = child;
+  }
+}
+
+function sortFlatPairs(arr, pairCount) {
+  if (pairCount < 2) return;
+  if (pairCount <= 32) {
+    for (let i = 1; i < pairCount; i += 1) {
+      const s = arr[i * 2];
+      const e = arr[i * 2 + 1];
+      let j = i - 1;
+      while (j >= 0) {
+        const js = arr[j * 2];
+        const je = arr[j * 2 + 1];
+        if (js < s || (js === s && je <= e)) break;
+        arr[(j + 1) * 2] = js;
+        arr[(j + 1) * 2 + 1] = je;
+        j -= 1;
+      }
+      arr[(j + 1) * 2] = s;
+      arr[(j + 1) * 2 + 1] = e;
+    }
+    return;
+  }
+  for (let start = (pairCount >> 1) - 1; start >= 0; start -= 1) {
+    siftDownFlatPairs(arr, start, pairCount);
+  }
+  for (let end = pairCount - 1; end > 0; end -= 1) {
+    const ts = arr[0];
+    const te = arr[1];
+    arr[0] = arr[end * 2];
+    arr[1] = arr[end * 2 + 1];
+    arr[end * 2] = ts;
+    arr[end * 2 + 1] = te;
+    siftDownFlatPairs(arr, 0, end);
+  }
+}
+
+function normalizeGap(gapBytes) {
+  return typeof gapBytes === 'number' && Number.isFinite(gapBytes) && gapBytes > 0 ? gapBytes : 0;
+}
+
+function mergeFlatPairsInPlace(flat, pairCount, gapBytes) {
+  if (pairCount === 0) return 0;
+  sortFlatPairs(flat, pairCount);
+  const gap = normalizeGap(gapBytes);
+  let outCount = 1;
+  for (let i = 1; i < pairCount; i += 1) {
+    const s = flat[i * 2];
+    const e = flat[i * 2 + 1];
+    const lastEnd = flat[outCount * 2 - 1];
+    if (s - lastEnd <= gap) {
+      if (e > lastEnd) flat[outCount * 2 - 1] = e;
+    } else {
+      flat[outCount * 2] = s;
+      flat[outCount * 2 + 1] = e;
+      outCount += 1;
+    }
+  }
+  return outCount;
+}
+
+function mergeNormalizedFlatInto(srcFlat, srcCount, gapBytes, alignBytes, maxByteLength, outFlat) {
+  let n = 0;
+  for (let i = 0; i < srcCount; i += 1) {
+    let start = srcFlat[i * 2];
+    let end = srcFlat[i * 2 + 1];
+    if (start < 0) start = 0;
+    if (end > maxByteLength) end = maxByteLength;
     if (alignBytes > 1) {
       start = Math.floor(start / alignBytes) * alignBytes;
       end = Math.min(maxByteLength, Math.ceil(end / alignBytes) * alignBytes);
     }
-    if (end > start) cleaned.push([start, end]);
-  }
-  if (cleaned.length === 0) return [];
-  cleaned.sort((a, b) => (a[0] - b[0]) || (a[1] - b[1]));
-  const merged = [cleaned[0]];
-  for (let i = 1; i < cleaned.length; i += 1) {
-    const current = cleaned[i];
-    const last = merged[merged.length - 1];
-    const adjacentOrOverlapping = current[0] <= last[1];
-    const withinGap = gapBytes > 0 && current[0] - last[1] < gapBytes;
-    if (adjacentOrOverlapping || withinGap) {
-      if (current[1] > last[1]) last[1] = current[1];
-    } else {
-      merged.push(current);
+    if (end > start) {
+      outFlat[n * 2] = start;
+      outFlat[n * 2 + 1] = end;
+      n += 1;
     }
   }
-  return merged;
+  return mergeFlatPairsInPlace(outFlat, n, gapBytes);
+}
+
+function isPairTuple(value) {
+  return Array.isArray(value) && value.length === 2
+    && typeof value[0] === 'number' && typeof value[1] === 'number';
+}
+
+function mergeByteRanges(ranges, options = {}) {
+  let gapBytes = 0;
+  let alignBytes = 1;
+  let maxByteLength = Infinity;
+  if (typeof options === 'number') {
+    gapBytes = options;
+  } else if (options && typeof options === 'object') {
+    if (options.gapBytes !== undefined) gapBytes = options.gapBytes;
+    else if (options.maxGapBytes !== undefined) gapBytes = options.maxGapBytes;
+    else if (options.maxGap !== undefined) gapBytes = options.maxGap;
+    if (options.alignBytes !== undefined) alignBytes = options.alignBytes;
+    if (options.maxByteLength !== undefined) maxByteLength = options.maxByteLength;
+  }
+  if (ranges === undefined || ranges === null) return [];
+
+  let entries = ranges;
+  let entryCount = 0;
+  let singleEntry = false;
+  if (isPairTuple(ranges)) {
+    singleEntry = true;
+    entryCount = 1;
+  } else if (Array.isArray(ranges)) {
+    entryCount = ranges.length;
+  } else if (typeof ranges !== 'string' && typeof ranges[Symbol.iterator] === 'function') {
+    entries = Array.from(ranges);
+    entryCount = entries.length;
+  } else {
+    singleEntry = true;
+    entryCount = 1;
+  }
+
+  const flat = [];
+  let pairCount = 0;
+  for (let i = 0; i < entryCount; i += 1) {
+    const raw = singleEntry ? entries : entries[i];
+    normalizeMergeBoundsInto(raw, BOUNDS_SCRATCH);
+    let start = BOUNDS_SCRATCH[0];
+    let end = BOUNDS_SCRATCH[1];
+    if (typeof start !== 'number' || typeof end !== 'number' || Number.isNaN(start) || Number.isNaN(end)) continue;
+    if (start < 0) start = 0;
+    if (end > maxByteLength) end = maxByteLength;
+    if (alignBytes > 1) {
+      start = Math.floor(start / alignBytes) * alignBytes;
+      end = Math.min(maxByteLength, Math.ceil(end / alignBytes) * alignBytes);
+    }
+    if (end > start) {
+      flat.push(start, end);
+      pairCount += 1;
+    }
+  }
+  const mergedCount = mergeFlatPairsInPlace(flat, pairCount, gapBytes);
+  const result = new Array(mergedCount);
+  for (let i = 0; i < mergedCount; i += 1) {
+    result[i] = [flat[i * 2], flat[i * 2 + 1]];
+  }
+  return result;
 }
 
 function nextPowerOfTwo(value) {
@@ -146,7 +295,8 @@ export function createInstanceBufferUploader(gl, options = {}) {
   const orderTarget = options.orderTarget !== undefined ? options.orderTarget
     : (gl.ELEMENT_ARRAY_BUFFER !== undefined ? gl.ELEMENT_ARRAY_BUFFER : target);
   const orderUsage = options.orderUsage !== undefined ? options.orderUsage : usage;
-  const stateCache = options.stateCache || createGLStateCache(gl);
+  const ownsStateCache = !options.stateCache;
+  let stateCache = options.stateCache || createGLStateCache(gl);
 
   let buffer = options.buffer !== undefined ? options.buffer : null;
   let orderBuffer = options.orderBuffer !== undefined ? options.orderBuffer : null;
@@ -158,18 +308,129 @@ export function createInstanceBufferUploader(gl, options = {}) {
 
   let orderInitialized = false;
   let orderCapacityIndices = 0;
+  let prevOrderLength = 0;
+  const orderMergeGapBytes = options.orderMergeGapBytes !== undefined ? options.orderMergeGapBytes : 0;
   let orderMirror = new Uint32Array(0);
   let orderBytes = new Uint8Array(0);
 
-  let dirtyRanges = [];
+  let dirtyFlat = new Int32Array(512);
+  let dirtyCount = 0;
+  let mergeScratch = new Int32Array(512);
+  let lastFlushFlat = new Int32Array(512);
+  let lastFlushCount = 0;
+  let orderRangesFlat = new Int32Array(1024);
+  let orderMergedFlat = new Int32Array(1024);
+  const boundsScratch = [0, 0];
+
+  let viewMemoBuffer = null;
+  let viewMemoOffset = -1;
+  let viewMemoLength = -1;
+  let viewMemoBytes = null;
+
   let fullInitBytes = 0;
   let growthEvents = 0;
   let instanceBufferDataCalls = 0;
   let orderBufferDataCalls = 0;
   let totalBufferSubDataCalls = 0;
   let totalBufferSubDataBytes = 0;
-  let lastFlushRanges = [];
-  let lastOrderUpload = { calls: 0, bytesUploaded: 0 };
+  let lastOrderCalls = 0;
+  let lastOrderBytes = 0;
+
+  function byteViewCached(source, label) {
+    if (source instanceof Uint8Array) return source;
+    if (ArrayBuffer.isView(source)) {
+      const buf = source.buffer;
+      const off = source.byteOffset;
+      const len = source.byteLength;
+      if (buf === viewMemoBuffer && off === viewMemoOffset && len === viewMemoLength) {
+        return viewMemoBytes;
+      }
+      const view = new Uint8Array(buf, off, len);
+      viewMemoBuffer = buf;
+      viewMemoOffset = off;
+      viewMemoLength = len;
+      viewMemoBytes = view;
+      return view;
+    }
+    return byteViewOf(source, label);
+  }
+
+  function copySourcePrefix(dst, dstOffset, src, length) {
+    if (length === src.byteLength) dst.set(src, dstOffset);
+    else dst.set(src.subarray(0, length), dstOffset);
+  }
+
+  function pushDirtyPair(start, end) {
+    if (end <= start) return;
+    const neededInts = (dirtyCount + 1) * 2;
+    if (neededInts > dirtyFlat.length) {
+      const grown = new Int32Array(Math.max(neededInts, dirtyFlat.length * 2));
+      grown.set(dirtyFlat);
+      dirtyFlat = grown;
+    }
+    dirtyFlat[dirtyCount * 2] = start;
+    dirtyFlat[dirtyCount * 2 + 1] = end;
+    dirtyCount += 1;
+  }
+
+  function ensureMergeScratch(pairCapacity) {
+    const neededInts = pairCapacity * 2;
+    if (neededInts > mergeScratch.length) {
+      mergeScratch = new Int32Array(Math.max(neededInts, mergeScratch.length * 2));
+    }
+    if (neededInts > lastFlushFlat.length) {
+      const grown = new Int32Array(Math.max(neededInts, lastFlushFlat.length * 2, lastFlushCount * 2));
+      grown.set(lastFlushFlat);
+      lastFlushFlat = grown;
+    }
+  }
+
+  function ensureOrderScratch(pairCapacity) {
+    if (pairCapacity * 2 > orderRangesFlat.length) {
+      orderRangesFlat = new Int32Array(Math.max(pairCapacity * 2, orderRangesFlat.length * 2));
+    }
+    if (pairCapacity * 2 > orderMergedFlat.length) {
+      orderMergedFlat = new Int32Array(Math.max(pairCapacity * 2, orderMergedFlat.length * 2));
+    }
+  }
+
+  function appendOrderClampedPair(s, e, limit, count) {
+    const cs = s < 0 ? 0 : (s > limit ? limit : s);
+    const ce = e < 0 ? 0 : (e > limit ? limit : e);
+    if (ce <= cs) return count;
+    if ((count + 1) * 2 > orderRangesFlat.length) {
+      orderRangesFlat = new Int32Array(Math.max((count + 1) * 2, orderRangesFlat.length * 2));
+    }
+    orderRangesFlat[count * 2] = cs;
+    orderRangesFlat[count * 2 + 1] = ce;
+    return count + 1;
+  }
+
+  function appendOrderExplicitRanges(rangesInput, limit, startPairCount) {
+    let count = startPairCount;
+    if (isPairTuple(rangesInput)) {
+      normalizeBoundsInto(rangesInput, 'setOrderIndex.dirtyRanges[0]', boundsScratch);
+      return appendOrderClampedPair(boundsScratch[0], boundsScratch[1], limit, count);
+    }
+    let entries = rangesInput;
+    let entryCount = 0;
+    let singleEntry = false;
+    if (Array.isArray(rangesInput)) {
+      entryCount = rangesInput.length;
+    } else if (rangesInput && typeof rangesInput !== 'string' && typeof rangesInput[Symbol.iterator] === 'function') {
+      entries = Array.from(rangesInput);
+      entryCount = entries.length;
+    } else {
+      singleEntry = true;
+      entryCount = 1;
+    }
+    for (let i = 0; i < entryCount; i += 1) {
+      const raw = singleEntry ? entries : entries[i];
+      normalizeBoundsInto(raw, `setOrderIndex.dirtyRanges[${i}]`, boundsScratch);
+      count = appendOrderClampedPair(boundsScratch[0], boundsScratch[1], limit, count);
+    }
+    return count;
+  }
 
   function ensureInstanceBufferObject() {
     if (buffer === null && typeof gl.createBuffer === 'function') {
@@ -186,8 +447,16 @@ export function createInstanceBufferUploader(gl, options = {}) {
   function allocateInstanceBuffer(cap, stride, isGrowth) {
     const byteLength = cap * stride;
     const nextStaging = new Uint8Array(byteLength);
-    if (staging && staging.byteLength > 0) {
-      nextStaging.set(staging.subarray(0, Math.min(staging.byteLength, nextStaging.byteLength)));
+    if (staging && staging.byteLength > 0 && nextStaging.byteLength > 0) {
+      if (stride === strideBytes) {
+        nextStaging.set(staging.subarray(0, Math.min(staging.byteLength, nextStaging.byteLength)));
+      } else {
+        const copyStride = Math.min(stride, strideBytes);
+        const copyCount = Math.min(cap, capacityInstances);
+        for (let i = 0; i < copyCount; i += 1) {
+          nextStaging.set(staging.subarray(i * strideBytes, i * strideBytes + copyStride), i * stride);
+        }
+      }
     }
     staging = nextStaging;
     stagingF32 = new Float32Array(staging.buffer, staging.byteOffset, Math.floor(staging.byteLength / 4));
@@ -198,15 +467,16 @@ export function createInstanceBufferUploader(gl, options = {}) {
     gl.bufferData(target, staging, usage);
     instanceBufferDataCalls += 1;
     initialized = true;
+    dirtyCount = 0;
+    lastFlushCount = 0;
     if (isGrowth) {
       growthEvents += 1;
-      dirtyRanges.length = 0;
     } else if (fullInitBytes === 0 || byteLength > fullInitBytes) {
       fullInitBytes = byteLength;
     }
   }
 
-  function ensureOrderCapacity(minIndices, uploadFull, preserveUsedIndices) {
+  function ensureOrderCapacity(minIndices, preserveUsedIndices) {
     if (!orderInitialized || minIndices > orderCapacityIndices) {
       const required = Math.max(minIndices, 1);
       const nextCap = !orderInitialized
@@ -215,8 +485,9 @@ export function createInstanceBufferUploader(gl, options = {}) {
       const isGrowth = orderInitialized;
       const nextMirror = new Uint32Array(nextCap);
       const nextBytes = new Uint8Array(nextMirror.buffer);
-      if (orderMirror.length > 0) {
-        nextMirror.set(orderMirror.subarray(0, Math.min(orderMirror.length, preserveUsedIndices)));
+      if (orderMirror.length > 0 && preserveUsedIndices > 0) {
+        const keep = Math.min(orderMirror.length, preserveUsedIndices);
+        nextMirror.set(orderMirror.subarray(0, keep));
       }
       orderMirror = nextMirror;
       orderBytes = nextBytes;
@@ -229,29 +500,7 @@ export function createInstanceBufferUploader(gl, options = {}) {
       if (isGrowth) growthEvents += 1;
       return true;
     }
-    void uploadFull;
     return false;
-  }
-
-  function uploadByteRangesToOrder(ranges) {
-    let calls = 0;
-    let bytesUploaded = 0;
-    if (ranges.length === 0) {
-      lastOrderUpload = { calls, bytesUploaded };
-      return lastOrderUpload;
-    }
-    stateCache.bindBuffer(orderTarget, orderBuffer);
-    for (let i = 0; i < ranges.length; i += 1) {
-      const [start, end] = ranges[i];
-      const view = orderBytes.subarray(start, end);
-      gl.bufferSubData(orderTarget, start, view);
-      calls += 1;
-      bytesUploaded += end - start;
-    }
-    totalBufferSubDataCalls += calls;
-    totalBufferSubDataBytes += bytesUploaded;
-    lastOrderUpload = { calls, bytesUploaded };
-    return lastOrderUpload;
   }
 
   const uploader = {
@@ -319,13 +568,19 @@ export function createInstanceBufferUploader(gl, options = {}) {
       return orderMirror;
     },
     get pendingDirtyCount() {
-      return dirtyRanges.length;
+      return dirtyCount;
     },
     get lastUploads() {
-      return lastFlushRanges.map(([start, end]) => ({ byteOffset: start, byteLength: end - start }));
+      const result = new Array(lastFlushCount);
+      for (let i = 0; i < lastFlushCount; i += 1) {
+        const start = lastFlushFlat[i * 2];
+        const end = lastFlushFlat[i * 2 + 1];
+        result[i] = { byteOffset: start, byteLength: end - start };
+      }
+      return result;
     },
     get lastOrderUpload() {
-      return { ...lastOrderUpload };
+      return { calls: lastOrderCalls, bytesUploaded: lastOrderBytes };
     },
 
     init(cap, stride, initOptions = {}) {
@@ -344,7 +599,7 @@ export function createInstanceBufferUploader(gl, options = {}) {
         return uploader.snapshot();
       }
       allocateInstanceBuffer(cap, stride, false);
-      dirtyRanges.length = 0;
+      dirtyCount = 0;
       return uploader.snapshot();
     },
 
@@ -353,28 +608,47 @@ export function createInstanceBufferUploader(gl, options = {}) {
         if (strideBytes > 0) init(Math.max(capacityInstances, 1), strideBytes);
         else throw new Error('markDirtyRanges: uploader is not initialized');
       }
-      const explicit = collectExplicitByteRanges(ranges, 'markDirtyRanges.ranges');
-      if (explicit.length === 0) return 0;
+      if (ranges === undefined || ranges === null) return 0;
+      let entries = ranges;
+      let entryCount = 0;
+      let singleEntry = false;
+      if (isPairTuple(ranges)) {
+        singleEntry = true;
+        entryCount = 1;
+      } else if (Array.isArray(ranges)) {
+        entryCount = ranges.length;
+      } else if (typeof ranges !== 'string' && typeof ranges[Symbol.iterator] === 'function') {
+        entries = Array.from(ranges);
+        entryCount = entries.length;
+      } else {
+        singleEntry = true;
+        entryCount = 1;
+      }
+      if (entryCount === 0) return 0;
       const hasExternalSrc = sourceBytes !== undefined && sourceBytes !== null;
-      const src = hasExternalSrc
-        ? byteViewOf(sourceBytes, 'markDirtyRanges.sourceBytes')
-        : staging;
+      const src = hasExternalSrc ? byteViewCached(sourceBytes, 'markDirtyRanges.sourceBytes') : staging;
       let maxEnd = 0;
-      for (let i = 0; i < explicit.length; i += 1) {
-        const [start, end] = explicit[i];
+      for (let i = 0; i < entryCount; i += 1) {
+        const raw = singleEntry ? entries : entries[i];
+        normalizeBoundsInto(raw, `markDirtyRanges.ranges[${i}]`, boundsScratch);
+        const start = boundsScratch[0];
+        const end = boundsScratch[1];
         if (end > maxEnd) maxEnd = end;
         if (hasExternalSrc && end - start > src.byteLength) {
           throw new RangeError(`markDirtyRanges: range [${start}, ${end}) byteLength ${end - start} exceeds sourceBytes (${src.byteLength})`);
         }
       }
       if (maxEnd > capacityInstances * strideBytes) uploader.grow(Math.ceil(maxEnd / strideBytes));
-      for (let i = 0; i < explicit.length; i += 1) {
-        const [start, end] = explicit[i];
+      for (let i = 0; i < entryCount; i += 1) {
+        const raw = singleEntry ? entries : entries[i];
+        normalizeBoundsInto(raw, `markDirtyRanges.ranges[${i}]`, boundsScratch);
+        const start = boundsScratch[0];
+        const end = boundsScratch[1];
         if (end <= start) continue;
-        if (hasExternalSrc) staging.set(src.subarray(0, end - start), start);
-        dirtyRanges.push([start, end]);
+        if (hasExternalSrc) copySourcePrefix(staging, start, src, end - start);
+        pushDirtyPair(start, end);
       }
-      return explicit.length;
+      return entryCount;
     },
 
     writeInstance(instanceIndex, f32ViewOrBytes, byteOffsetWithinInstance = 0, byteLength) {
@@ -387,7 +661,7 @@ export function createInstanceBufferUploader(gl, options = {}) {
       if (byteOffsetWithinInstance > strideBytes) {
         throw new RangeError(`writeInstance: byteOffsetWithinInstance ${byteOffsetWithinInstance} exceeds stride ${strideBytes}`);
       }
-      const src = byteViewOf(f32ViewOrBytes, 'writeInstance.f32ViewOrBytes');
+      const src = byteViewCached(f32ViewOrBytes, 'writeInstance.f32ViewOrBytes');
       const length = byteLength === undefined || byteLength === null ? src.byteLength : byteLength;
       requireNonNegInt(length, 'writeInstance.byteLength');
       if (byteOffsetWithinInstance + length > strideBytes) {
@@ -404,8 +678,8 @@ export function createInstanceBufferUploader(gl, options = {}) {
       if (requiredInstances > capacityInstances) uploader.grow(requiredInstances);
 
       const dstByteOffset = instanceIndex * strideBytes + byteOffsetWithinInstance;
-      staging.set(src.subarray(0, length), dstByteOffset);
-      dirtyRanges.push([dstByteOffset, dstByteOffset + length]);
+      copySourcePrefix(staging, dstByteOffset, src, length);
+      pushDirtyPair(dstByteOffset, dstByteOffset + length);
       return { byteOffset: dstByteOffset, byteLength: length };
     },
 
@@ -415,7 +689,7 @@ export function createInstanceBufferUploader(gl, options = {}) {
         if (strideBytes > 0) init(Math.max(capacityInstances, 1), strideBytes);
         else throw new Error('writeBytes: uploader is not initialized');
       }
-      const src = byteViewOf(source, 'writeBytes.source');
+      const src = byteViewCached(source, 'writeBytes.source');
       const length = byteLength === undefined || byteLength === null ? src.byteLength : byteLength;
       requireNonNegInt(length, 'writeBytes.byteLength');
       if (length > src.byteLength) throw new RangeError('writeBytes: byteLength exceeds source byteLength');
@@ -425,8 +699,8 @@ export function createInstanceBufferUploader(gl, options = {}) {
         const requiredInstances = Math.ceil(endByte / strideBytes);
         uploader.grow(requiredInstances);
       }
-      staging.set(src.subarray(0, length), bufferByteOffset);
-      dirtyRanges.push([bufferByteOffset, endByte]);
+      copySourcePrefix(staging, bufferByteOffset, src, length);
+      pushDirtyPair(bufferByteOffset, endByte);
       return { byteOffset: bufferByteOffset, byteLength: length };
     },
 
@@ -444,24 +718,31 @@ export function createInstanceBufferUploader(gl, options = {}) {
     },
 
     flushUploads() {
-      if (!initialized || dirtyRanges.length === 0) {
-        lastFlushRanges = [];
+      if (!initialized || dirtyCount === 0) {
+        lastFlushCount = 0;
         return { calls: 0, bytesUploaded: 0, fullUploads: 0 };
       }
-      const merged = mergeByteRanges(dirtyRanges, {
-        gapBytes: mergeGapBytes,
+      ensureMergeScratch(dirtyCount);
+      const mergedCount = mergeNormalizedFlatInto(
+        dirtyFlat,
+        dirtyCount,
+        mergeGapBytes,
         alignBytes,
-        maxByteLength: staging.byteLength,
-      });
-      dirtyRanges = [];
-      lastFlushRanges = merged;
-      if (merged.length === 0) return { calls: 0, bytesUploaded: 0, fullUploads: 0 };
+        staging.byteLength,
+        mergeScratch,
+      );
+      dirtyCount = 0;
+      lastFlushCount = mergedCount;
+      if (mergedCount === 0) return { calls: 0, bytesUploaded: 0, fullUploads: 0 };
 
       stateCache.bindBuffer(target, buffer);
       let calls = 0;
       let bytesUploaded = 0;
-      for (let i = 0; i < merged.length; i += 1) {
-        const [start, end] = merged[i];
+      for (let i = 0; i < mergedCount; i += 1) {
+        const start = mergeScratch[i * 2];
+        const end = mergeScratch[i * 2 + 1];
+        lastFlushFlat[i * 2] = start;
+        lastFlushFlat[i * 2 + 1] = end;
         gl.bufferSubData(target, start, staging.subarray(start, end));
         calls += 1;
         bytesUploaded += end - start;
@@ -476,15 +757,27 @@ export function createInstanceBufferUploader(gl, options = {}) {
     },
 
     clearDirty() {
-      dirtyRanges.length = 0;
+      dirtyCount = 0;
     },
 
     getDirtyRanges() {
-      return mergeByteRanges(dirtyRanges, {
-        gapBytes: mergeGapBytes,
+      if (!staging || dirtyCount === 0) return [];
+      ensureMergeScratch(dirtyCount);
+      const mergedCount = mergeNormalizedFlatInto(
+        dirtyFlat,
+        dirtyCount,
+        mergeGapBytes,
         alignBytes,
-        maxByteLength: staging ? staging.byteLength : 0,
-      }).map(([start, end]) => ({ byteOffset: start, byteLength: end - start }));
+        staging.byteLength,
+        mergeScratch,
+      );
+      const result = new Array(mergedCount);
+      for (let i = 0; i < mergedCount; i += 1) {
+        const start = mergeScratch[i * 2];
+        const end = mergeScratch[i * 2 + 1];
+        result[i] = { byteOffset: start, byteLength: end - start };
+      }
+      return result;
     },
 
     setOrderIndex(indices, dirtyRangesInput, orderOptions = {}) {
@@ -510,53 +803,150 @@ export function createInstanceBufferUploader(gl, options = {}) {
       }
 
       const hadOrderData = orderInitialized && prevOrderLength > 0;
-      const prevSnapshot = hadOrderData ? orderMirror.slice(0, prevOrderLength) : new Uint32Array(0);
-      const prevByteLength = prevSnapshot.byteLength;
-      const prevCapacityIndices = orderCapacityIndices;
-      ensureOrderCapacity(nextU32.length, false, prevOrderLength);
-      const grewOrder = orderInitialized && orderCapacityIndices > prevCapacityIndices;
+      const prevOrderLengthSnapshot = prevOrderLength;
+      const prevByteLength = prevOrderLengthSnapshot * 4;
+      ensureOrderCapacity(nextU32.length, prevOrderLengthSnapshot);
 
-      orderMirror.set(nextU32, 0);
       const nextByteLength = nextU32.byteLength;
+      let rangeCount = 0;
+      ensureOrderScratch(Math.max(nextU32.length, 16) + 64);
 
-      let byteRanges;
       if (dirtyRangesInput === undefined || dirtyRangesInput === null) {
         if (!hadOrderData) {
-          byteRanges = nextByteLength > 0 ? [[0, nextByteLength]] : [];
+          if (nextByteLength > 0) {
+            orderRangesFlat[0] = 0;
+            orderRangesFlat[1] = nextByteLength;
+            rangeCount = 1;
+          }
         } else {
-          const diff = diffOrderIndex(prevSnapshot, nextU32);
-          byteRanges = diff
-            .map((r) => [r.byteStart, Math.min(r.byteEnd, nextByteLength)])
-            .filter(([start, end]) => end > start);
-          if (grewOrder && nextByteLength > prevByteLength) {
-            byteRanges.push([prevByteLength, nextByteLength]);
+          const maxLen = Math.max(prevOrderLengthSnapshot, nextU32.length);
+          let openStart = -1;
+          for (let i = 0; i <= maxLen; i += 1) {
+            const changed = i < maxLen
+              && (i >= prevOrderLengthSnapshot || i >= nextU32.length || orderMirror[i] !== nextU32[i]);
+            if (changed) {
+              if (openStart === -1) openStart = i;
+            } else if (openStart !== -1) {
+              const byteStart = openStart * 4;
+              const byteEnd = Math.min(i * 4, nextByteLength);
+              if (byteEnd > byteStart) {
+                if ((rangeCount + 1) * 2 > orderRangesFlat.length) {
+                  const grown = new Int32Array(orderRangesFlat.length * 2);
+                  grown.set(orderRangesFlat);
+                  orderRangesFlat = grown;
+                }
+                orderRangesFlat[rangeCount * 2] = byteStart;
+                orderRangesFlat[rangeCount * 2 + 1] = byteEnd;
+                rangeCount += 1;
+              }
+              openStart = -1;
+            }
           }
         }
       } else if (!hadOrderData) {
-        byteRanges = nextByteLength > 0 ? [[0, nextByteLength]] : [];
+        if (nextByteLength > 0) {
+          orderRangesFlat[0] = 0;
+          orderRangesFlat[1] = nextByteLength;
+          rangeCount = 1;
+        }
       } else {
-        const explicit = collectExplicitByteRanges(dirtyRangesInput, 'setOrderIndex.dirtyRanges');
-        byteRanges = explicit
-          .map(([start, end]) => [Math.max(0, start), Math.min(nextByteLength, end)])
-          .filter(([start, end]) => end > start);
+        rangeCount = appendOrderExplicitRanges(dirtyRangesInput, nextByteLength, 0);
+        if (nextByteLength > prevByteLength) {
+          if ((rangeCount + 1) * 2 > orderRangesFlat.length) {
+            const grown = new Int32Array(orderRangesFlat.length * 2);
+            grown.set(orderRangesFlat);
+            orderRangesFlat = grown;
+          }
+          orderRangesFlat[rangeCount * 2] = prevByteLength;
+          orderRangesFlat[rangeCount * 2 + 1] = nextByteLength;
+          rangeCount += 1;
+        }
       }
 
       prevOrderLength = nextU32.length;
-      const merged = mergeByteRanges(byteRanges, {
-        gapBytes: orderOptions.mergeGapBytes !== undefined ? orderOptions.mergeGapBytes : orderMergeGapBytes,
-        alignBytes: 4,
-        maxByteLength: orderBytes.byteLength,
-      });
-      return uploadByteRangesToOrder(merged);
+      if (rangeCount === 0) {
+        lastOrderCalls = 0;
+        lastOrderBytes = 0;
+        return { calls: 0, bytesUploaded: 0 };
+      }
+
+      const mergedCount = mergeNormalizedFlatInto(
+        orderRangesFlat,
+        rangeCount,
+        orderOptions.mergeGapBytes !== undefined ? orderOptions.mergeGapBytes : orderMergeGapBytes,
+        4,
+        orderBytes.byteLength,
+        orderMergedFlat,
+      );
+      if (mergedCount === 0) {
+        lastOrderCalls = 0;
+        lastOrderBytes = 0;
+        return { calls: 0, bytesUploaded: 0 };
+      }
+
+      stateCache.bindBuffer(orderTarget, orderBuffer);
+      let calls = 0;
+      let bytesUploaded = 0;
+      for (let i = 0; i < mergedCount; i += 1) {
+        const start = orderMergedFlat[i * 2];
+        const end = orderMergedFlat[i * 2 + 1];
+        const wordStart = start >>> 2;
+        const wordEnd = end >>> 2;
+        for (let w = wordStart; w < wordEnd; w += 1) orderMirror[w] = nextU32[w];
+        gl.bufferSubData(orderTarget, start, orderBytes.subarray(start, end));
+        calls += 1;
+        bytesUploaded += end - start;
+      }
+      totalBufferSubDataCalls += calls;
+      totalBufferSubDataBytes += bytesUploaded;
+      lastOrderCalls = calls;
+      lastOrderBytes = bytesUploaded;
+      return { calls, bytesUploaded };
     },
 
     initOrder(capacityIndices) {
       requireNonNegInt(capacityIndices, 'initOrder.capacityIndices');
       if (!orderInitialized || capacityIndices > orderCapacityIndices) {
-        ensureOrderCapacity(capacityIndices, true, orderInitialized ? prevOrderLength : 0);
+        ensureOrderCapacity(capacityIndices, orderInitialized ? prevOrderLength : 0);
         prevOrderLength = Math.min(prevOrderLength, capacityIndices);
       }
       return orderCapacityIndices;
+    },
+
+    restoreContext(nextGl) {
+      if (nextGl !== undefined && nextGl !== null) {
+        if (!isObjectLike(nextGl)) throw new TypeError('restoreContext: nextGl must be a WebGL2 context or mock object');
+        if (nextGl !== gl) {
+          gl = nextGl;
+          if (ownsStateCache) stateCache = createGLStateCache(gl);
+          else stateCache.invalidateAll();
+        } else {
+          stateCache.invalidateAll();
+        }
+      } else {
+        stateCache.invalidateAll();
+      }
+
+      buffer = null;
+      orderBuffer = null;
+      if (initialized && staging && strideBytes > 0) {
+        ensureInstanceBufferObject();
+        stateCache.bindBuffer(target, buffer);
+        gl.bufferData(target, staging, usage);
+        instanceBufferDataCalls += 1;
+      }
+      dirtyCount = 0;
+      lastFlushCount = 0;
+
+      if (orderInitialized && orderBytes.byteLength > 0) {
+        ensureOrderBufferObject();
+        stateCache.bindBuffer(orderTarget, orderBuffer);
+        gl.bufferData(orderTarget, orderBytes, orderUsage);
+        orderBufferDataCalls += 1;
+      }
+      lastOrderCalls = 0;
+      lastOrderBytes = 0;
+      return uploader.snapshot();
     },
 
     snapshot() {
@@ -574,7 +964,7 @@ export function createInstanceBufferUploader(gl, options = {}) {
         orderCapacityIndices: orderInitialized ? orderCapacityIndices : 0,
         bufferSubDataCalls: totalBufferSubDataCalls,
         bufferSubDataBytes: totalBufferSubDataBytes,
-        pendingDirtyRanges: dirtyRanges.length,
+        pendingDirtyRanges: dirtyCount,
         fullUploads: 0,
       };
     },
@@ -583,9 +973,6 @@ export function createInstanceBufferUploader(gl, options = {}) {
       return uploader.snapshot();
     },
   };
-
-  let prevOrderLength = 0;
-  const orderMergeGapBytes = options.orderMergeGapBytes !== undefined ? options.orderMergeGapBytes : 0;
 
   const hasInitCap = options.capacityInstances !== undefined && options.capacityInstances !== null;
   const hasStride = options.strideBytes !== undefined && options.strideBytes !== null;

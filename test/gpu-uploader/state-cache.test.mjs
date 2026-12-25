@@ -84,6 +84,7 @@ test('state-cache: all 15 setters dedupe only exact same state and update on cha
   c.scissor(1, 2, 3, 5);
   assert.equal(gl.callsTo('scissor').length, 2);
 
+  c.bindVertexArray(null);
   c.bindBuffer(gl.ARRAY_BUFFER, b1);
   c.bindBuffer(gl.ARRAY_BUFFER, b1);
   c.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, b2);

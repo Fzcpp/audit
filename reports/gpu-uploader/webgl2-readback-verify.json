@@ -1,0 +1,524 @@
+{
+  "mission": "M110 (M111) GPU uploader VBO growth retention & real WebGL2 getBufferSubData readback verification",
+  "generatedAt": "2026-12-25T00:29:17.910Z",
+  "startedAt": "2026-12-25T00:29:07.687Z",
+  "pass": true,
+  "environmentNote": "【实测】环境说明：在腾讯云 audit-tencent（Linux 6.8.0-138-generic x64）上，通过 ssh -o BatchMode=yes 传输未改写的 src/gpu-uploader/*.mjs 源码，在 audit-with-browser-lock（AUDIT_BROWSER_LOCK_TIMEOUT_SEC=900）串行锁内启动真实 Chromium 140.0.7339.16（executablePath=/opt/audit-runner-tools/ms-playwright/chromium-1187/chrome-linux/chrome，launch args=[\"--no-sandbox\",\"--use-gl=angle\",\"--use-angle=swiftshader\",\"--enable-unsafe-swiftshader\"]），Playwright 1.55.0 来自 /opt/audit-runner-tools/node_modules；GPU/ANGLE 渲染器为 SwiftShader 软件渲染。页面内通过 loopback HTTP 加载原生 ES 模块（无打包重写），执行 gl.getBufferSubData 全字节读回逐字节比对、instrumentGL 调用计数与 VAO 实际绘制验证。",
+  "evidenceScopeNote": "证据边界：本报告是 src/gpu-uploader（buffer-uploader / state-cache / instrumentGL）模块级真 WebGL2 功能正确性与上传调用形态实证，不是 M1 全链路组装正式窗，也不作为 windowValid=true 性能计时基线。heapBytesPerOp 为本地 Node（--expose-gc --max-semi-space-size=32）非录制 GL 桩实测。",
+  "environmentSummary": {
+    "hostAlias": "audit-tencent",
+    "remoteOs": "Linux 6.8.0-138-generic x64",
+    "remoteNodeVersion": "v22.14.0",
+    "playwrightVersion": "1.55.0",
+    "chromiumVersion": "140.0.7339.16",
+    "chromiumExecutable": "/opt/audit-runner-tools/ms-playwright/chromium-1187/chrome-linux/chrome",
+    "chromiumLaunchArgs": [
+      "--no-sandbox",
+      "--use-gl=angle",
+      "--use-angle=swiftshader",
+      "--enable-unsafe-swiftshader"
+    ],
+    "browserLock": "audit-with-browser-lock",
+    "browserLockTimeoutSec": 900,
+    "moduleLoading": "loopback HTTP server serving unmodified ES module files (import() in Chromium page, zero source rewriting, zero node:* deps)",
+    "timingScope": "Correctness / GPU readback verification inside serial lock; not a formal windowValid=true timing benchmark."
+  },
+  "cleanup": {
+    "remoteDir": "/home/ubuntu/audit-work/gpu-uploader-verify-e0WdYo",
+    "remoteDirCreated": true,
+    "rmRfExitCode": 0,
+    "remoteTmpDirRemoved": true,
+    "preRunChromePids": [
+      478433
+    ],
+    "postRunChromePids": [
+      479186
+    ],
+    "leftoverChromePidsFromRun": [],
+    "leftoverChromeCountFromRun": 0,
+    "sharedHostNewPgrepPids": [
+      479186
+    ],
+    "sharedHostPgrepNote": "preRun/postRun chrome PIDs from pgrep on shared host may include other agents browsers outside this run; exact per-run Chromium cleanup is verified via CDP browser process PIDs below.",
+    "runChromiumPidsTracked": [
+      478874,
+      478952,
+      478953,
+      478905,
+      478907,
+      478919
+    ],
+    "leftoverChromiumPidsFromRunExact": []
+  },
+  "remoteExecution": {
+    "hostAlias": "audit-tencent",
+    "remoteScriptExitCode": 0,
+    "scpRawExitCode": 0,
+    "stdoutTail": [
+      "REMOTE_WORKER_PASS=true"
+    ],
+    "stderrTail": [
+      "[browser-lock] waiting up to 900s (pid=478859)...",
+      "[browser-lock] acquired (pid=478859) at 2026-12-25T08:30:36+08:00",
+      "[browser-lock] released (pid=478859) at 2026-12-25T08:30:38+08:00"
+    ]
+  },
+  "sourceSha256": {
+    "src/gpu-uploader/state-cache.mjs": "56e805e3a24cee017615ccde4e2ebca3195d58fa902f4135c15efded4118920b",
+    "src/gpu-uploader/buffer-uploader.mjs": "b8e6beda5435714f077da66f8f1e9bab4c3dfd46c917a0c08ead170de169d74c",
+    "src/gpu-uploader/renderer-stats.mjs": "2963cba9b15b2694509bb67e0576fbc16f0a0e37ecd61d3081b18e68a78f9538",
+    "src/gpu-uploader/index.mjs": "ff7d61348b73c259b90a306344fbce94fd9fd075ad56d823fd527f9021a16d2e",
+    "tools/gpu-uploader-verify/browser-scenario.mjs": "76d0be69ef6a1edeb71d6efc2322c1d0134cec073a3a1d33f2454763e339b011",
+    "tools/gpu-uploader-verify/remote-worker.mjs": "1d1f6015e66d63314637a2f1202a2b9249794259d7599ee7080aa56f305e2a29"
+  },
+  "remoteWorker": {
+    "startedAt": "2026-12-25T00:30:37.270Z",
+    "finishedAt": "2026-12-25T00:30:38.077Z",
+    "environment": {
+      "hostAlias": "audit-tencent",
+      "remoteOs": "Linux 6.8.0-138-generic x64",
+      "remoteNodeVersion": "v22.14.0",
+      "playwrightVersion": "1.55.0",
+      "chromiumVersion": "140.0.7339.16",
+      "chromiumExecutable": "/opt/audit-runner-tools/ms-playwright/chromium-1187/chrome-linux/chrome",
+      "chromiumLaunchArgs": [
+        "--no-sandbox",
+        "--use-gl=angle",
+        "--use-angle=swiftshader",
+        "--enable-unsafe-swiftshader"
+      ],
+      "browserLock": "audit-with-browser-lock",
+      "browserLockTimeoutSec": 900,
+      "moduleLoading": "loopback HTTP server serving unmodified ES module files (import() in Chromium page, zero source rewriting, zero node:* deps)",
+      "timingScope": "Correctness / GPU readback verification inside serial lock; not a formal windowValid=true timing benchmark."
+    },
+    "browserPid": 478874,
+    "browserProcessPids": [
+      478874,
+      478952,
+      478953,
+      478905,
+      478907,
+      478919
+    ],
+    "remainingBrowserProcessPidsAfterClose": [],
+    "browserProcessExitedAfterClose": true,
+    "fatalError": null,
+    "pageErrors": [],
+    "consoleErrors": [],
+    "result": {
+      "pass": true,
+      "userAgent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) HeadlessChrome/140.0.0.0 Safari/537.36",
+      "hardwareConcurrency": 4,
+      "devicePixelRatio": 1,
+      "gpu": {
+        "version": "WebGL 2.0 (OpenGL ES 3.0 Chromium)",
+        "shadingLanguageVersion": "WebGL GLSL ES 3.00 (OpenGL ES GLSL ES 3.0 Chromium)",
+        "vendor": "WebKit",
+        "renderer": "WebKit WebGL",
+        "debugRendererInfoExtensionAvailable": true,
+        "unmaskedVendor": "Google Inc. (Google)",
+        "unmaskedRenderer": "ANGLE (Google, Vulkan 1.3.0 (SwiftShader Device (Subzero) (0x0000C0DE)), SwiftShader driver)"
+      },
+      "sections": {
+        "instanceVbo": {
+          "initialGpuBufferSize": 106496,
+          "initialByteLength": 106496,
+          "initialFullReadback": {
+            "label": "initial 512x208 full VBO readback",
+            "bytesCompared": 106496,
+            "mismatchedBytes": 0,
+            "matchPercent": 100,
+            "equal": true,
+            "fnv1aActual": "e190d192",
+            "fnv1aExpected": "e190d192",
+            "firstMismatches": []
+          },
+          "localDirtySubview": {
+            "uploadResult": {
+              "calls": 2,
+              "bytesUploaded": 28,
+              "fullUploads": 0
+            },
+            "instrumentGL": {
+              "bufferSubData": 2,
+              "bufferSubDataBytes": 28,
+              "bufferData": 0
+            },
+            "expectedCalls": 2,
+            "expectedBytes": 28,
+            "readback": {
+              "label": "after subview local dirty flush",
+              "bytesCompared": 106496,
+              "mismatchedBytes": 0,
+              "matchPercent": 100,
+              "equal": true,
+              "fnv1aActual": "d4ff48d6",
+              "fnv1aExpected": "d4ff48d6",
+              "firstMismatches": []
+            },
+            "pass": true
+          },
+          "neighborNonPollution": {
+            "patchRangeUnaligned": [
+              10421,
+              10430
+            ],
+            "fullReadback": {
+              "label": "neighbor non-pollution full buffer",
+              "bytesCompared": 106496,
+              "mismatchedBytes": 0,
+              "matchPercent": 100,
+              "equal": true,
+              "fnv1aActual": "4057a0ec",
+              "fnv1aExpected": "4057a0ec",
+              "firstMismatches": []
+            },
+            "slot49Untouched": true,
+            "slot51Untouched": true,
+            "pass": true
+          },
+          "explicitGrowthRetention": {
+            "capBefore": 512,
+            "capAfter": 2048,
+            "newBufferSizeBytes": 425984,
+            "handleReused": true,
+            "bufferDataDuringGrow": 1,
+            "bufferDataBytesDuringGrow": 425984,
+            "bufferSubDataDuringGrow": 0,
+            "readback": {
+              "label": "full VBO after explicit grow with unflushed dirty writes",
+              "bytesCompared": 425984,
+              "mismatchedBytes": 0,
+              "matchPercent": 100,
+              "equal": true,
+              "fnv1aActual": "4cacccdb",
+              "fnv1aExpected": "4cacccdb",
+              "firstMismatches": []
+            },
+            "pass": true
+          },
+          "autoGrowViaWriteInstance": {
+            "capacityAfter": 4096,
+            "handleReused": true,
+            "readback": {
+              "label": "full VBO after writeInstance auto-grow",
+              "bytesCompared": 851968,
+              "mismatchedBytes": 0,
+              "matchPercent": 100,
+              "equal": true,
+              "fnv1aActual": "d5543ddd",
+              "fnv1aExpected": "d5543ddd",
+              "firstMismatches": []
+            },
+            "pass": true
+          },
+          "autoGrowViaMarkDirtyRanges": {
+            "capacityAfter": 8192,
+            "handleReused": true,
+            "readback": {
+              "label": "full VBO after markDirtyRanges auto-grow",
+              "bytesCompared": 1703936,
+              "mismatchedBytes": 0,
+              "matchPercent": 100,
+              "equal": true,
+              "fnv1aActual": "64f34c9c",
+              "fnv1aExpected": "64f34c9c",
+              "firstMismatches": []
+            },
+            "pass": true
+          },
+          "steadyStateAfterGrowth": {
+            "frames": 60,
+            "groupsPerFrame": 12,
+            "cumulativeInstrumentGL": {
+              "bufferSubData": 720,
+              "bufferSubDataBytes": 28800,
+              "bufferData": 0,
+              "bufferDataBytes": 0
+            },
+            "expectedCumulativeBufferSubData": 720,
+            "expectedCumulativeBufferSubDataBytes": 28800,
+            "stateCacheSkippedBindBufferDelta": 60,
+            "sampleFrameStats": [
+              {
+                "frame": 0,
+                "resultCalls": 12,
+                "resultBytes": 480,
+                "glBufferSubData": 12,
+                "glBufferSubDataBytes": 480,
+                "glBufferData": 0,
+                "glBufferDataBytes": 0
+              },
+              {
+                "frame": 1,
+                "resultCalls": 12,
+                "resultBytes": 480,
+                "glBufferSubData": 12,
+                "glBufferSubDataBytes": 480,
+                "glBufferData": 0,
+                "glBufferDataBytes": 0
+              },
+              {
+                "frame": 2,
+                "resultCalls": 12,
+                "resultBytes": 480,
+                "glBufferSubData": 12,
+                "glBufferSubDataBytes": 480,
+                "glBufferData": 0,
+                "glBufferDataBytes": 0
+              },
+              {
+                "frame": 59,
+                "resultCalls": 12,
+                "resultBytes": 480,
+                "glBufferSubData": 12,
+                "glBufferSubDataBytes": 480,
+                "glBufferData": 0,
+                "glBufferDataBytes": 0
+              }
+            ],
+            "fullReadback": {
+              "label": "full VBO after 60 steady-state frames (1200 field updates)",
+              "bytesCompared": 1703936,
+              "mismatchedBytes": 0,
+              "matchPercent": 100,
+              "equal": true,
+              "fnv1aActual": "366be75f",
+              "fnv1aExpected": "366be75f",
+              "firstMismatches": []
+            },
+            "pass": true
+          },
+          "growthEvents": 3,
+          "uploaderSnapshot": {
+            "initialized": true,
+            "capacityInstances": 8192,
+            "strideBytes": 208,
+            "byteLength": 1703936,
+            "target": 34962,
+            "fullInitBytes": 106496,
+            "growthEvents": 3,
+            "bufferDataCalls": 4,
+            "instanceBufferDataCalls": 4,
+            "orderBufferDataCalls": 0,
+            "orderCapacityIndices": 0,
+            "bufferSubDataCalls": 726,
+            "bufferSubDataBytes": 135372,
+            "pendingDirtyRanges": 0,
+            "fullUploads": 0
+          },
+          "glErrors": [
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0
+          ],
+          "pass": true
+        },
+        "orderVbo": {
+          "subByteOffset": 36,
+          "subByteLength": 720,
+          "orderHandleReusedAcrossGrowth": true,
+          "orderCapacityIndices": 256,
+          "explicitUploadResult": {
+            "calls": 2,
+            "bytesUploaded": 212
+          },
+          "autoUploadResult": {
+            "calls": 1,
+            "bytesUploaded": 4
+          },
+          "initialReadback": {
+            "label": "order VBO initial 128 u32",
+            "bytesCompared": 512,
+            "mismatchedBytes": 0,
+            "matchPercent": 100,
+            "equal": true,
+            "fnv1aActual": "acd5d1f9",
+            "fnv1aExpected": "acd5d1f9",
+            "firstMismatches": []
+          },
+          "explicitReadback": {
+            "label": "order VBO after growth + explicit dirtyRanges (non-dirty index 2 kept old, appended tail uploaded)",
+            "bytesCompared": 720,
+            "mismatchedBytes": 0,
+            "matchPercent": 100,
+            "equal": true,
+            "fnv1aActual": "e0f6098a",
+            "fnv1aExpected": "e0f6098a",
+            "firstMismatches": []
+          },
+          "autoReadback": {
+            "label": "order VBO after follow-up auto-diff converges to full subarray contents",
+            "bytesCompared": 720,
+            "mismatchedBytes": 0,
+            "matchPercent": 100,
+            "equal": true,
+            "fnv1aActual": "eebaa5bb",
+            "fnv1aExpected": "eebaa5bb",
+            "firstMismatches": []
+          },
+          "glErrors": [
+            0
+          ],
+          "pass": true
+        },
+        "vaoDrawAcrossGrowth": {
+          "beforeGrowth": {
+            "litPixels": 64,
+            "neighborhoodHits": [
+              16,
+              16,
+              16,
+              16
+            ],
+            "glError": 0
+          },
+          "afterGrowth": {
+            "litPixels": 64,
+            "neighborhoodHits": [
+              16,
+              16,
+              16,
+              16
+            ],
+            "glError": 0
+          },
+          "afterMoveInstance1": {
+            "movedNewLocationHits": 16,
+            "oldLocationHits": 0,
+            "flushCalls": 1,
+            "flushFullUploads": 0
+          },
+          "handleReusedAcrossGrowth": true,
+          "vaoAttribBufferMatchesUploaderVbo": true,
+          "stateCacheVaoDedupeVerified": true,
+          "glErrorAfterDraw": 0,
+          "pass": true
+        },
+        "multiContextAndContextLoss": {
+          "multiContextIsolationReadback": {
+            "label": "context 1 VBO unchanged after context 2 uploads",
+            "bytesCompared": 1703936,
+            "mismatchedBytes": 0,
+            "matchPercent": 100,
+            "equal": true,
+            "fnv1aActual": "366be75f",
+            "fnv1aExpected": "366be75f",
+            "firstMismatches": []
+          },
+          "invalidateAllRecovery": {
+            "readback": {
+              "label": "context 2 VBO after external bind + invalidateAll + flush",
+              "bytesCompared": 4096,
+              "mismatchedBytes": 0,
+              "matchPercent": 100,
+              "equal": true,
+              "fnv1aActual": "ef56edb1",
+              "fnv1aExpected": "ef56edb1",
+              "firstMismatches": []
+            },
+            "rogueBufferUntouched": true
+          },
+          "contextLoss": {
+            "isContextLostDuringLoss": true,
+            "isContextLostAfterRestore": false,
+            "glErrorImmediatelyAfterRestore": 0,
+            "freshVboHandleCreatedByRestoreContext": true,
+            "fullInstanceMirrorReadback": {
+              "label": "context 2 full instance VBO re-uploaded after real context loss + restoreContext()",
+              "bytesCompared": 4096,
+              "mismatchedBytes": 0,
+              "matchPercent": 100,
+              "equal": true,
+              "fnv1aActual": "ef56edb1",
+              "fnv1aExpected": "ef56edb1",
+              "firstMismatches": []
+            },
+            "orderMirrorReadback": {
+              "label": "context 2 order VBO re-uploaded after real context loss + restoreContext()",
+              "bytesCompared": 200,
+              "mismatchedBytes": 0,
+              "matchPercent": 100,
+              "equal": true,
+              "fnv1aActual": "d239b3b2",
+              "fnv1aExpected": "d239b3b2",
+              "firstMismatches": []
+            },
+            "postRestoreIncrementalFlush": {
+              "calls": 1,
+              "bytesUploaded": 16,
+              "fullUploads": 0
+            },
+            "postRestoreIncrementalReadback": {
+              "label": "context 2 incremental bufferSubData after context restore",
+              "bytesCompared": 4096,
+              "mismatchedBytes": 0,
+              "matchPercent": 100,
+              "equal": true,
+              "fnv1aActual": "24f927fb",
+              "fnv1aExpected": "24f927fb",
+              "firstMismatches": []
+            },
+            "finalGlError": 0
+          },
+          "pass": true
+        }
+      }
+    },
+    "pass": true
+  },
+  "heapAllocBenchmark": {
+    "sourceReport": "reports/gpu-uploader/heap-alloc-bench.json",
+    "generatedAt": "2026-12-25T00:29:07.386Z",
+    "nodeVersion": "v24.15.0",
+    "platform": "win32 x64",
+    "method": "GC-free batch heapUsed deltas: 32MB semi-space nursery, escape-sink non-recording GL stub, 50k-frame warmup, single initial gc (no per-batch gc to avoid code-flush re-JIT), batches with PerformanceObserver gc count > 0 discarded",
+    "baselineRef": "HEAD",
+    "reductions": {
+      "writeInstance-f32": {
+        "beforeHeapBytesPerOp": 12380.325,
+        "afterHeapBytesPerOp": 2929.482,
+        "beforeHeapBytesPerDirtyWrite": 619.016,
+        "afterHeapBytesPerDirtyWrite": 146.474,
+        "reductionPercent": 76.34,
+        "meets40PercentTarget": true
+      },
+      "writeBytes-u8": {
+        "beforeHeapBytesPerOp": 11627.292,
+        "afterHeapBytesPerOp": 2928.776,
+        "beforeHeapBytesPerDirtyWrite": 581.365,
+        "afterHeapBytesPerDirtyWrite": 146.439,
+        "reductionPercent": 74.81,
+        "meets40PercentTarget": true
+      },
+      "markDirtyRanges-direct-staging": {
+        "beforeHeapBytesPerOp": 9595.362,
+        "afterHeapBytesPerOp": 4048.676,
+        "beforeHeapBytesPerDirtyWrite": 479.768,
+        "afterHeapBytesPerDirtyWrite": 202.434,
+        "reductionPercent": 57.81,
+        "meets40PercentTarget": true
+      }
+    },
+    "logicalModelVerification": {
+      "beforeBaseline": {
+        "checksRun": 516,
+        "instanceByteDiffs": 0,
+        "orderByteDiffs": 192102,
+        "pass": false
+      },
+      "afterOptimized": {
+        "checksRun": 516,
+        "instanceByteDiffs": 0,
+        "orderByteDiffs": 0,
+        "pass": true
+      }
+    },
+    "environmentNote": "Heap allocation figures measured locally on Node with --expose-gc --max-semi-space-size=32 (non-recording escape-sink GL stub); WebGL2 readback results measured remotely on audit-tencent Chromium."
+  }
+}

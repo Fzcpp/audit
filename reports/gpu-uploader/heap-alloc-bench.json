@@ -1,0 +1,159 @@
+{
+  "generatedAt": "2026-12-25T00:29:07.386Z",
+  "nodeVersion": "v24.15.0",
+  "execArgv": [
+    "--expose-gc",
+    "--max-semi-space-size=32"
+  ],
+  "platform": "win32 x64",
+  "method": "GC-free batch heapUsed deltas: 32MB semi-space nursery, escape-sink non-recording GL stub, 50k-frame warmup, single initial gc (no per-batch gc to avoid code-flush re-JIT), batches with PerformanceObserver gc count > 0 discarded",
+  "baselineRef": "HEAD",
+  "results": {
+    "before": {
+      "writeInstance-f32": {
+        "scenario": "writeInstance-f32",
+        "instances": 10000,
+        "strideBytes": 64,
+        "dirtyWritesPerFrame": 20,
+        "flushesPerFrame": 1,
+        "opsPerFrameDefinition": "1 op (frame) = 20 dirty range updates + 1 flushUploads; heapBytesPerWrite also reported",
+        "meanHeapBytesPerOp": 12380.325,
+        "medianHeapBytesPerOp": 12379.6,
+        "meanHeapBytesPerFrame": 12380.325,
+        "meanHeapBytesPerDirtyWrite": 619.016,
+        "validBatches": 30,
+        "attempts": 173,
+        "batchFrames": 500,
+        "cumulativeBufferDataCalls": 1,
+        "cumulativeBufferSubDataCalls": 2730000
+      },
+      "writeBytes-u8": {
+        "scenario": "writeBytes-u8",
+        "instances": 10000,
+        "strideBytes": 64,
+        "dirtyWritesPerFrame": 20,
+        "flushesPerFrame": 1,
+        "opsPerFrameDefinition": "1 op (frame) = 20 dirty range updates + 1 flushUploads; heapBytesPerWrite also reported",
+        "meanHeapBytesPerOp": 11627.292,
+        "medianHeapBytesPerOp": 11627.248,
+        "meanHeapBytesPerFrame": 11627.292,
+        "meanHeapBytesPerDirtyWrite": 581.365,
+        "validBatches": 30,
+        "attempts": 107,
+        "batchFrames": 500,
+        "cumulativeBufferDataCalls": 1,
+        "cumulativeBufferSubDataCalls": 2070000
+      },
+      "markDirtyRanges-direct-staging": {
+        "scenario": "markDirtyRanges-direct-staging",
+        "instances": 10000,
+        "strideBytes": 64,
+        "dirtyWritesPerFrame": 20,
+        "flushesPerFrame": 1,
+        "opsPerFrameDefinition": "1 op (frame) = 20 dirty range updates + 1 flushUploads; heapBytesPerWrite also reported",
+        "meanHeapBytesPerOp": 9595.362,
+        "medianHeapBytesPerOp": 9595.36,
+        "meanHeapBytesPerFrame": 9595.362,
+        "meanHeapBytesPerDirtyWrite": 479.768,
+        "validBatches": 30,
+        "attempts": 74,
+        "batchFrames": 500,
+        "cumulativeBufferDataCalls": 1,
+        "cumulativeBufferSubDataCalls": 1740000
+      }
+    },
+    "after": {
+      "writeInstance-f32": {
+        "scenario": "writeInstance-f32",
+        "instances": 10000,
+        "strideBytes": 64,
+        "dirtyWritesPerFrame": 20,
+        "flushesPerFrame": 1,
+        "opsPerFrameDefinition": "1 op (frame) = 20 dirty range updates + 1 flushUploads; heapBytesPerWrite also reported",
+        "meanHeapBytesPerOp": 2929.482,
+        "medianHeapBytesPerOp": 2929.216,
+        "meanHeapBytesPerFrame": 2929.482,
+        "meanHeapBytesPerDirtyWrite": 146.474,
+        "validBatches": 30,
+        "attempts": 37,
+        "batchFrames": 500,
+        "cumulativeBufferDataCalls": 1,
+        "cumulativeBufferSubDataCalls": 1370000
+      },
+      "writeBytes-u8": {
+        "scenario": "writeBytes-u8",
+        "instances": 10000,
+        "strideBytes": 64,
+        "dirtyWritesPerFrame": 20,
+        "flushesPerFrame": 1,
+        "opsPerFrameDefinition": "1 op (frame) = 20 dirty range updates + 1 flushUploads; heapBytesPerWrite also reported",
+        "meanHeapBytesPerOp": 2928.776,
+        "medianHeapBytesPerOp": 2928.64,
+        "meanHeapBytesPerFrame": 2928.776,
+        "meanHeapBytesPerDirtyWrite": 146.439,
+        "validBatches": 30,
+        "attempts": 37,
+        "batchFrames": 500,
+        "cumulativeBufferDataCalls": 1,
+        "cumulativeBufferSubDataCalls": 1370000
+      },
+      "markDirtyRanges-direct-staging": {
+        "scenario": "markDirtyRanges-direct-staging",
+        "instances": 10000,
+        "strideBytes": 64,
+        "dirtyWritesPerFrame": 20,
+        "flushesPerFrame": 1,
+        "opsPerFrameDefinition": "1 op (frame) = 20 dirty range updates + 1 flushUploads; heapBytesPerWrite also reported",
+        "meanHeapBytesPerOp": 4048.676,
+        "medianHeapBytesPerOp": 4048.656,
+        "meanHeapBytesPerFrame": 4048.676,
+        "meanHeapBytesPerDirtyWrite": 202.434,
+        "validBatches": 30,
+        "attempts": 39,
+        "batchFrames": 500,
+        "cumulativeBufferDataCalls": 1,
+        "cumulativeBufferSubDataCalls": 1390000
+      }
+    },
+    "reductions": {
+      "writeInstance-f32": {
+        "beforeHeapBytesPerOp": 12380.325,
+        "afterHeapBytesPerOp": 2929.482,
+        "beforeHeapBytesPerDirtyWrite": 619.016,
+        "afterHeapBytesPerDirtyWrite": 146.474,
+        "reductionPercent": 76.34,
+        "meets40PercentTarget": true
+      },
+      "writeBytes-u8": {
+        "beforeHeapBytesPerOp": 11627.292,
+        "afterHeapBytesPerOp": 2928.776,
+        "beforeHeapBytesPerDirtyWrite": 581.365,
+        "afterHeapBytesPerDirtyWrite": 146.439,
+        "reductionPercent": 74.81,
+        "meets40PercentTarget": true
+      },
+      "markDirtyRanges-direct-staging": {
+        "beforeHeapBytesPerOp": 9595.362,
+        "afterHeapBytesPerOp": 4048.676,
+        "beforeHeapBytesPerDirtyWrite": 479.768,
+        "afterHeapBytesPerDirtyWrite": 202.434,
+        "reductionPercent": 57.81,
+        "meets40PercentTarget": true
+      }
+    },
+    "logicalModelVerification": {
+      "beforeBaseline": {
+        "checksRun": 516,
+        "instanceByteDiffs": 0,
+        "orderByteDiffs": 192102,
+        "pass": false
+      },
+      "afterOptimized": {
+        "checksRun": 516,
+        "instanceByteDiffs": 0,
+        "orderByteDiffs": 0,
+        "pass": true
+      }
+    }
+  }
+}

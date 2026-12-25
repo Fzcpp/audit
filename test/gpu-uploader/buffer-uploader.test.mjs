@@ -284,6 +284,49 @@ test('buffer-uploader P2 fix: lastUploads reports end-start byteLength for non-z
   ]);
 });
 
+test('buffer-uploader R1 P2-2: getDirtyRanges growing scratch never corrupts previous lastUploads before next flush', () => {
+  const gl = createMockGL();
+  const uploader = createInstanceBufferUploader(gl, {
+    capacityInstances: 1024,
+    strideBytes: 64,
+    mergeGapBytes: 0,
+    alignBytes: 4,
+  });
+
+  uploader.writeBytes(16, Uint8Array.of(1, 2, 3, 4));
+  uploader.writeBytes(1024, Uint8Array.of(5, 6, 7, 8));
+  uploader.flushUploads();
+  const expectedLast = [
+    { byteOffset: 16, byteLength: 4 },
+    { byteOffset: 1024, byteLength: 4 },
+  ];
+  assert.deepEqual(uploader.lastUploads, expectedLast);
+
+  const many = Array.from({ length: 300 }, (_, i) => [i * 64, i * 64 + 4]);
+  uploader.markDirtyRanges(many);
+  const dirtyPreview = uploader.getDirtyRanges();
+  assert.equal(dirtyPreview.length, 300);
+  assert.deepEqual(dirtyPreview[0], { byteOffset: 0, byteLength: 4 });
+  assert.deepEqual(dirtyPreview[299], { byteOffset: 299 * 64, byteLength: 4 });
+  assert.deepEqual(uploader.lastUploads, expectedLast, 'lastUploads unchanged after growing getDirtyRanges()');
+  assert.equal(uploader.pendingDirtyCount, 300, 'getDirtyRanges() does not consume dirty ranges');
+  assert.equal(gl.callsTo('bufferSubData').length, 2, 'getDirtyRanges() does not upload');
+
+  uploader.getDirtyRanges();
+  assert.deepEqual(uploader.lastUploads, expectedLast, 'repeated getDirtyRanges() leaves lastUploads unchanged');
+
+  uploader.markDirtyRanges([[50000, 50004]]);
+  const largerPreview = uploader.getDirtyRanges();
+  assert.equal(largerPreview.length, 301);
+  assert.deepEqual(uploader.lastUploads, expectedLast, 'second growth of mergeScratch also preserves lastUploads');
+
+  const res = uploader.flushUploads();
+  assert.equal(res.calls, 301);
+  assert.equal(uploader.pendingDirtyCount, 0);
+  assert.deepEqual(uploader.lastUploads, largerPreview, 'lastUploads updates to new merged ranges after flushUploads()');
+  assert.equal(gl.callsTo('bufferSubData').length, 301 + 2);
+});
+
 test('buffer-uploader P2 fix: markDirtyRanges with sourceBytes copies from source start [0..count) into [start, end)', () => {
   const gl = createMockGL();
   const uploader = createInstanceBufferUploader(gl, { capacityInstances: 4, strideBytes: 64 });

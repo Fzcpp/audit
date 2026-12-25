@@ -78,8 +78,23 @@ export function createMockGL() {
     };
   }
 
+  let nextBufferId = 1;
+  let boundVertexArray = null;
+  const vertexArrays = new Map();
+
+  function vaoRecord(vao) {
+    const key = vao === null ? '__default__' : vao;
+    let rec = vertexArrays.get(key);
+    if (!rec) {
+      rec = { attribs: new Map(), elementBuffer: null };
+      vertexArrays.set(key, rec);
+    }
+    return rec;
+  }
+
   const gl = {
     ...GL_CONSTANTS,
+    VERTEX_ATTRIB_ARRAY_BUFFER_BINDING: 0x889F,
     calls,
     boundBuffers,
     boundFramebuffers,
@@ -89,14 +104,46 @@ export function createMockGL() {
     callsTo(method) {
       return calls.filter((c) => c.method === method);
     },
-    createBuffer: makeFn('createBuffer', () => ({ id: `buf-${calls.length}`, gpuBytes: new Uint8Array(0) })),
-    deleteBuffer: makeFn('deleteBuffer'),
+    get boundVertexArray() {
+      return boundVertexArray;
+    },
+    getBufferSubData: makeFn('getBufferSubData', (target, srcByteOffset, dstBuffer, dstOffset = 0, length) => {
+      const buf = currentBuffer(target);
+      if (!buf || !dstBuffer) return;
+      const dst = bytesOf(dstBuffer, dstOffset, length);
+      dst.set(buf.gpuBytes.subarray(srcByteOffset, srcByteOffset + dst.byteLength));
+    }),
+    vertexAttribPointer: makeFn('vertexAttribPointer', (index, size, type, normalized, stride, offset) => {
+      vaoRecord(boundVertexArray).attribs.set(index, {
+        size, type, normalized, stride, offset, buffer: currentBuffer(GL_CONSTANTS.ARRAY_BUFFER),
+      });
+    }),
+    enableVertexAttribArray: makeFn('enableVertexAttribArray', (index) => {
+      vaoRecord(boundVertexArray).enabled ??= new Map();
+      vaoRecord(boundVertexArray).enabled.set(index, true);
+    }),
+    disableVertexAttribArray: makeFn('disableVertexAttribArray', (index) => {
+      vaoRecord(boundVertexArray).enabled ??= new Map();
+      vaoRecord(boundVertexArray).enabled.set(index, false);
+    }),
+    getVertexAttrib: makeFn('getVertexAttrib', (index, pname) => {
+      const attrib = vaoRecord(boundVertexArray).attribs.get(index);
+      if (pname === 0x889F) return attrib ? attrib.buffer : null;
+      return attrib || null;
+    }),
+    createBuffer: makeFn('createBuffer', () => ({ id: `buf-${nextBufferId++}`, gpuBytes: new Uint8Array(0) })),
+    deleteBuffer: makeFn('deleteBuffer', (buf) => {
+      if (buf) buf.deleted = true;
+    }),
     createTexture: makeFn('createTexture', () => ({ id: `tex-${calls.length}` })),
     createFramebuffer: makeFn('createFramebuffer', () => ({ id: `fbo-${calls.length}` })),
     createProgram: makeFn('createProgram', () => ({ id: `prog-${calls.length}` })),
 
     bindBuffer: makeFn('bindBuffer', (target, buf) => {
       boundBuffers.set(bindSlot(target), buf);
+      if (target === GL_CONSTANTS.ELEMENT_ARRAY_BUFFER) {
+        vaoRecord(boundVertexArray).elementBuffer = buf;
+      }
     }),
     bufferData: makeFn('bufferData', (target, dataOrSize) => {
       const buf = currentBuffer(target);
@@ -137,7 +184,10 @@ export function createMockGL() {
     scissor: makeFn('scissor'),
     activeTexture: makeFn('activeTexture'),
     bindTexture: makeFn('bindTexture'),
-    bindVertexArray: makeFn('bindVertexArray'),
+    bindVertexArray: makeFn('bindVertexArray', (vao) => {
+      boundVertexArray = vao;
+      boundBuffers.set('element', vaoRecord(vao).elementBuffer);
+    }),
 
     drawArrays: makeFn('drawArrays'),
     drawArraysInstanced: makeFn('drawArraysInstanced'),
