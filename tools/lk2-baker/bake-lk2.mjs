@@ -219,7 +219,7 @@ export function planTemplateBake(templateInput, options = {}) {
     gameId,
     treeKey,
     treeKeyByteLength: prebake.treeKeyMeta.byteLength,
-    viewport: { width: viewport.width, height: viewport.height, dpr: viewport.dpr },
+    viewport: { width: prebake.viewport.width, height: prebake.viewport.height, dpr: prebake.viewport.dpr },
     nodeCount: lk2Nodes.length,
     nodeIdBaseHint: nodeIdBase,
     bytes: prebake.bytes,

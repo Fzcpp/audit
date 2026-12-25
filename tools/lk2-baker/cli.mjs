@@ -38,6 +38,24 @@ export const DEFAULT_REPORT_DIR = path.join(DEFAULT_AUDIT_ROOT, 'reports', 'lk2-
 export const REMOTE_HOST = 'audit-tencent';
 export const REMOTE_WORK_SUBDIR = 'm51-lk2-baker';
 
+// 远端验证 staging 清单：必须覆盖 bake-lk2.mjs 的传递相对导入闭包（由 test/lk2-baker/recheck-boundaries.test.mjs 守门）。
+export const REMOTE_STAGING_SRC_FILES = Object.freeze([
+  'src/ir/bytes.mjs',
+  'src/ir/container.mjs',
+  'src/ir/slots.mjs',
+  'src/ir/lk2-patch.mjs',
+  'src/lk2/style-font-id.mjs',
+  'src/lk2/result.mjs',
+  'src/lk2/frame.mjs',
+  'src/lk2/session.mjs',
+  'tools/compiler/compile-templates.mjs',
+  'tools/lk2-baker/lk2-delta-layout.mjs',
+  'tools/lk2-baker/lk2-sections.mjs',
+  'tools/lk2-baker/lk2-template-plan.mjs',
+  'tools/lk2-baker/lk2-instantiate.mjs',
+  'tools/lk2-baker/bake-lk2.mjs',
+]);
+
 export function sha256Hex(bytes) {
   return createHash('sha256').update(bytes).digest('hex');
 }
@@ -212,22 +230,7 @@ function runRemoteWasmVerificationOnTencent(combinedAir1Bytes, gameAir1List, was
   const runnerSource = "import fs from 'node:fs';\nimport path from 'node:path';\nimport crypto from 'node:crypto';\nimport { pathToFileURL } from 'node:url';\nconst root = process.argv[2];\nconst wasmBytes = fs.readFileSync(path.join(root, 'layout_kernel.wasm'));\nconst bakeMod = await import(pathToFileURL(path.join(root, 'audit/tools/lk2-baker/bake-lk2.mjs')).href);\nconst { verifyPrebakedAir1InWasm, runPrebakedVsRuntimeComparison } = bakeMod;\nconst out = { nodeVersion: process.version, platform: process.platform, arch: process.arch, packages: [] };\nfor (const f of fs.readdirSync(path.join(root, 'jobs')).filter(x => x.endsWith('.json')).sort()) {\n  const job = JSON.parse(fs.readFileSync(path.join(root, 'jobs', f), 'utf8').replace(/\\r\\n?/g, '\\n'));\n  const air1 = fs.readFileSync(path.join(root, 'jobs', job.air1File));\n  const directPlans = job.plans.map(p => ({ ...p, frame: { ...p.frame, slots: p.slots, bytes: new Uint8Array(Buffer.from(p.frameBytesBase64, 'base64')) } }));\n  const direct = runPrebakedVsRuntimeComparison(directPlans, wasmBytes, { tolerancePx: 0.01 });\n  const air1Res = verifyPrebakedAir1InWasm(directPlans, air1, wasmBytes, { tolerancePx: 0.01 });\n  out.packages.push({ packageId: job.packageId, air1Sha256: crypto.createHash('sha256').update(air1).digest('hex'), direct, air1: air1Res, pass: direct.pass && air1Res.pass });\n}\nprocess.stdout.write(JSON.stringify(out));";
 
   const srcOutRoot = path.join(stageDir, 'audit');
-  const srcFiles = [
-    'src/ir/bytes.mjs',
-    'src/ir/container.mjs',
-    'src/ir/slots.mjs',
-    'src/ir/lk2-patch.mjs',
-    'src/lk2/style-font-id.mjs',
-    'src/lk2/result.mjs',
-    'src/lk2/frame.mjs',
-    'src/lk2/session.mjs',
-    'tools/compiler/compile-templates.mjs',
-    'tools/lk2-baker/lk2-sections.mjs',
-    'tools/lk2-baker/lk2-template-plan.mjs',
-    'tools/lk2-baker/lk2-instantiate.mjs',
-    'tools/lk2-baker/bake-lk2.mjs',
-  ];
-  for (const rel of srcFiles) {
+  for (const rel of REMOTE_STAGING_SRC_FILES) {
     const dest = path.join(srcOutRoot, rel);
     fs.mkdirSync(path.dirname(dest), { recursive: true });
     const text = normalizeSourceLf(fs.readFileSync(path.join(DEFAULT_AUDIT_ROOT, rel), 'utf8'));
