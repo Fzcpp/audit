@@ -373,6 +373,22 @@ impl LayoutCache {
         (entries, hits, misses, reflow_nodes, touched, dirty)
     }
 
+    /// M337: warm small-dirty path of into_parts_with_scratch kept out-of-line
+    /// so the cold FULL first call (convert_all) does not compile it.
+    #[inline(never)]
+    fn convert_fresh_slots_by_list(&mut self) {
+        for pos in 0..self.fresh_slots.len() {
+            let slot = self.fresh_slots[pos];
+            if let Some(variants) = self.entries.get_mut(&slot) {
+                for entry in variants.iter_mut() {
+                    if entry.fresh_laid.is_some() {
+                        entry.convert_fresh_to_relative();
+                    }
+                }
+            }
+        }
+    }
+
     /// WasmBody10：交还 entries/dirty 的同时把跨帧可复用缓冲装回 CacheScratch。
     pub(crate) fn into_parts_with_scratch(
         mut self,
@@ -431,16 +447,7 @@ impl LayoutCache {
                     }
                 }
             } else {
-                for pos in 0..self.fresh_slots.len() {
-                    let slot = self.fresh_slots[pos];
-                    if let Some(variants) = self.entries.get_mut(&slot) {
-                        for entry in variants.iter_mut() {
-                            if entry.fresh_laid.is_some() {
-                                entry.convert_fresh_to_relative();
-                            }
-                        }
-                    }
-                }
+                self.convert_fresh_slots_by_list();
             }
         } else {
             for variants in self.entries.values_mut() {
