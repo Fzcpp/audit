@@ -5,6 +5,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import { KNOWN_GAME_IDS } from '../../src/opt-in/config.mjs';
 import { validateOptInConfig } from '../../src/opt-in/config.mjs';
 import { openTemplateDescriptors } from '../../src/ir-loader/load-template.mjs';
+import { planGameOptInConfig } from './game-plan-core.mjs';
 import { planOptInConfig } from './planner-core.mjs';
 
 const SCRIPT_DIR = path.dirname(fileURLToPath(import.meta.url));
@@ -23,6 +24,7 @@ export const USAGE = `用法:
   --game <id>                目标 gameId（默认 clash-royale，须属于 KNOWN_GAME_IDS）
   --mode <mode>              给候选统一指定默认 mode（auto|ir|reconcile|off，默认 auto）
   --builtin-example <game>   基于仓库内真实 reports/compiled-ir 与 reports/m0a 生成指定游戏的内置示例候选
+  --game-plan <game>         基于只读 reports/m0a 与 reports/m0b 生成游戏级 opt-in 静态计划（未知 gameId / 夹具缺失 / 组件缺失均拒绝）
   --out <path>               输出文件路径（仅写 JSON；拒绝指向 reports/、src/、docs/、kernel/、games/、.git、package.json 等受保护路径；
                              已存在文件默认拒绝覆盖，需显式传 --force；父目录 realpath 防符号链接越界）
   --force                    允许覆盖 --out 指定的已存在文件（受保护目录与受保护文件仍拒绝）
@@ -31,7 +33,11 @@ export const USAGE = `用法:
 
 说明:
   未传 --out 时仅向 stdout 输出格式化 JSON，不往仓库写任何文件。
-  输出结构: { config, report }，其中 config 已通过 src/opt-in/config.mjs 的 validateOptInConfig 权威校验。`;
+  输出结构: { config, report }，其中 config 已通过 src/opt-in/config.mjs 的 validateOptInConfig 权威校验。
+  --game-plan 仅生成静态配置计划（基于只读 M0a/M0b 报告与可选模板描述符），与 --candidates/--builtin-example/--mode/--no-m0b 互斥，
+  不代表真游戏 Chrome 同源码双跑或任何硬门结论；
+  --game-plan 未显式传 --m0a-report / --m0b-report 时读取默认只读报告 reports/m0a/m0a-results.json 与 reports/m0b/runtime-<game>.json，
+  任一夹具缺失或报告缺少目标游戏数据时明确报错退出，不臆造组件。`;
 
 const VALUE_FLAGS = new Map([
   ['--manifest', 'manifest'],
@@ -43,6 +49,7 @@ const VALUE_FLAGS = new Map([
   ['--game', 'gameId'],
   ['--mode', 'defaultMode'],
   ['--builtin-example', 'builtinExample'],
+  ['--game-plan', 'gamePlan'],
   ['--out', 'out'],
 ]);
 
@@ -388,6 +395,87 @@ export function parseCliArgs(argv) {
   return out;
 }
 
+export function loadGamePlanInputsForCli(parsed, options = {}) {
+  const auditRoot = options.auditRoot ? path.resolve(options.auditRoot) : AUDIT_ROOT;
+  const gameId = parsed.gamePlan;
+  if (typeof gameId !== 'string' || !KNOWN_GAME_IDS.includes(gameId)) {
+    throw new Error(`未知 gameId '${String(gameId)}'，必须属于 KNOWN_GAME_IDS（${KNOWN_GAME_IDS.join(', ')}）`);
+  }
+
+  const defaultM0aPath = path.join(auditRoot, 'reports', 'm0a', 'm0a-results.json');
+  const m0aPath = parsed.m0aReport ? path.resolve(parsed.m0aReport) : defaultM0aPath;
+  if (!fs.existsSync(m0aPath)) {
+    const sourceLabel = parsed.m0aReport ? '--m0a-report 指定路径' : '默认 reports/m0a/m0a-results.json';
+    throw new Error(`夹具缺失：未找到只读 M0a 报告文件 ${m0aPath}（${sourceLabel}；拒绝在缺少夹具时臆造游戏级计划）`);
+  }
+  const m0aReport = readJsonFile(m0aPath, 'M0a 报告');
+
+  const m0bPaths = parsed.m0bReports && parsed.m0bReports.length > 0
+    ? parsed.m0bReports.map((p) => path.resolve(p))
+    : [path.join(auditRoot, 'reports', 'm0b', `runtime-${gameId}.json`)];
+  const m0bReports = [];
+  for (const p of m0bPaths) {
+    if (!fs.existsSync(p)) {
+      throw new Error(`夹具缺失：未找到只读 M0b 运行时采样报告文件 ${p}（拒绝在缺少夹具时臆造游戏级计划）`);
+    }
+    m0bReports.push(readJsonFile(p, 'M0b 报告'));
+  }
+
+  const defaultManifestPath = path.join(auditRoot, 'reports', 'compiled-ir', 'manifest.json');
+  const explicitManifest = parsed.manifest || parsed.air1Manifest;
+  const manifestPath = explicitManifest
+    ? path.resolve(explicitManifest)
+    : (fs.existsSync(defaultManifestPath) ? defaultManifestPath : null);
+  const binaryRefs = [];
+  let manifest;
+  if (manifestPath) {
+    if (!fs.existsSync(manifestPath)) {
+      throw new Error(`夹具缺失：未找到模板描述符 manifest 文件 ${manifestPath}（拒绝在缺少夹具时臆造槽位映射）`);
+    }
+    manifest = readJsonFile(manifestPath, '编译 IR manifest');
+    binaryRefs.push(...collectPackageBinaryFiles(manifest, manifestPath, 'manifest'));
+  }
+  if (parsed.lk2Manifest) {
+    const lk2Path = path.resolve(parsed.lk2Manifest);
+    if (!fs.existsSync(lk2Path)) {
+      throw new Error(`夹具缺失：未找到 lk2-prebake manifest 文件 ${lk2Path}（拒绝在缺少夹具时臆造槽位映射）`);
+    }
+    const lk2Manifest = readJsonFile(lk2Path, 'lk2-prebake manifest');
+    binaryRefs.push(...collectPackageBinaryFiles(lk2Manifest, lk2Path, 'lk2-manifest'));
+  }
+  for (const ref of binaryRefs) {
+    if (!fs.existsSync(ref.absPath)) {
+      throw new Error(`夹具缺失：模板描述符 manifest 引用的 AIR1 二进制文件不存在 ${ref.absPath}（${ref.sourceLabel}；拒绝在缺少夹具时静默降级为 M0a 占位 templateId）`);
+    }
+  }
+
+  const decoded = loadBinaryDescriptors(binaryRefs);
+  const templateDescriptors = {};
+  for (const [gid, list] of Object.entries(decoded.byGame)) templateDescriptors[gid] = list;
+  return {
+    gameId,
+    m0aReport,
+    m0bReports,
+    manifest,
+    templateDescriptors: Object.keys(templateDescriptors).length > 0 ? templateDescriptors : undefined,
+  };
+}
+
+function emitPlanResult(result, parsed, io) {
+  const serialized = `${JSON.stringify(result, null, 2)}\n`;
+  if (parsed.out) {
+    const safeOut = validateOutputFilePath(parsed.out, { auditRoot: io.auditRoot, force: parsed.force === true });
+    fs.mkdirSync(path.dirname(safeOut), { recursive: true });
+    const revalidatedOut = validateOutputFilePath(safeOut, { auditRoot: io.auditRoot, force: parsed.force === true });
+    fs.writeFileSync(revalidatedOut, serialized, 'utf8');
+    const summaryLine = `[opt-in-planner] 已写出 ${result.report.summary.plannedComponentCount} 个组件（unmapped=${result.report.summary.unmappedSlotCount}）\n`;
+    io.stderr(summaryLine);
+    return { exitCode: 0, result, outPath: revalidatedOut, serialized };
+  }
+  io.stdout(serialized);
+  return { exitCode: 0, result, serialized };
+}
+
 export function runCli(argv, io = {}) {
   const stdout = io.stdout || ((text) => process.stdout.write(text));
   const stderr = io.stderr || ((text) => process.stderr.write(text));
@@ -397,6 +485,31 @@ export function runCli(argv, io = {}) {
   if (parsed.help) {
     stdout(`${USAGE}\n`);
     return { exitCode: 0, help: true };
+  }
+
+  if (parsed.gamePlan !== undefined) {
+    if (parsed.candidates !== undefined) {
+      throw new Error('--game-plan 与 --candidates 相互排斥，不能同时使用');
+    }
+    if (parsed.builtinExample !== undefined) {
+      throw new Error('--game-plan 与 --builtin-example 相互排斥，不能同时使用');
+    }
+    if (parsed.defaultMode !== undefined) {
+      throw new Error('--game-plan 与 --mode 相互排斥，不能同时使用（游戏级计划不接收人工 mode 覆盖）');
+    }
+    if (parsed.noM0b === true) {
+      throw new Error('--game-plan 与 --no-m0b 相互排斥，不能同时使用（游戏级计划必须读取只读 M0b 报告）');
+    }
+    if (parsed.gameId !== undefined && parsed.gameId !== parsed.gamePlan) {
+      throw new Error(`--game 参数 '${parsed.gameId}' 与 --game-plan '${parsed.gamePlan}' 冲突`);
+    }
+    if (!KNOWN_GAME_IDS.includes(parsed.gamePlan)) {
+      throw new Error(`未知 gameId '${parsed.gamePlan}'，必须属于 KNOWN_GAME_IDS（${KNOWN_GAME_IDS.join(', ')}）`);
+    }
+    const gameInputs = loadGamePlanInputsForCli(parsed, { auditRoot });
+    const result = planGameOptInConfig(gameInputs, { gameId: parsed.gamePlan });
+    validateOptInConfig(result.config);
+    return emitPlanResult(result, parsed, { stdout, stderr, auditRoot });
   }
 
   const loaded = loadInputsForCli(parsed, { auditRoot });
@@ -461,20 +574,7 @@ export function runCli(argv, io = {}) {
 
   const result = planOptInConfig(input, planOptions);
   validateOptInConfig(result.config);
-
-  const serialized = `${JSON.stringify(result, null, 2)}\n`;
-  if (parsed.out) {
-    const safeOut = validateOutputFilePath(parsed.out, { auditRoot, force: parsed.force === true });
-    fs.mkdirSync(path.dirname(safeOut), { recursive: true });
-    const revalidatedOut = validateOutputFilePath(safeOut, { auditRoot, force: parsed.force === true });
-    fs.writeFileSync(revalidatedOut, serialized, 'utf8');
-    const summaryLine = `[opt-in-planner] 已写出 ${result.report.summary.plannedComponentCount} 个组件（unmapped=${result.report.summary.unmappedSlotCount}）\n`;
-    stderr(summaryLine);
-    return { exitCode: 0, result, outPath: revalidatedOut, serialized };
-  }
-
-  stdout(serialized);
-  return { exitCode: 0, result, serialized };
+  return emitPlanResult(result, parsed, { stdout, stderr, auditRoot });
 }
 
 function manifestHasInlineDescriptors(manifest) {

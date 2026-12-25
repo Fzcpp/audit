@@ -183,7 +183,8 @@ test('02. 对照 30+ 组合法/非法 slot 输入：输出 100% 过 validateOptI
     { label: '合法 progress 槽', slots: ['hpBar'], expectNames: ['hpBar'], expectUnmapped: [] },
     { label: '合法 visibility 槽', slots: ['visible'], expectNames: ['visible'], expectUnmapped: [] },
     { label: '合法 state 槽 + stateMap', slots: [{ name: 'cardState', stateMap: { idle: 0, active: 1 } }], expectNames: ['cardState'], expectUnmapped: [] },
-    { label: '合法 image 槽显式 attr src', slots: [{ name: 'icon', domKind: 'attr', attrName: 'src' }], expectNames: ['icon'], expectUnmapped: [] },
+    { label: 'image 槽按 M154 ENGINE_SLOT_TYPES 不进入 config.slots（记入 unmappedSlots 保留 L3 降级）', slots: [{ name: 'icon', domKind: 'attr', attrName: 'src' }], expectNames: [], expectUnmapped: ['icon'], expectReasonCodes: { icon: 'engine-unsupported-image-slot' } },
+    { label: 'image 槽自动槽位模式也不进入 config.slots 且记入 unmappedSlots', slots: undefined, expectNames: ['cardState', 'hpBar', 'title', 'visible'], expectUnmapped: ['icon'], expectReasonCodes: { icon: 'engine-unsupported-image-slot' } },
     { label: '不存在的槽名', slots: ['missingSlot'], expectNames: [], expectUnmapped: ['missingSlot'] },
     { label: '请求内重复槽名', slots: ['hpBar', 'hpBar'], expectNames: ['hpBar'], expectUnmapped: ['hpBar'] },
     { label: '三次重复同一槽名', slots: ['hpBar', 'hpBar', 'hpBar'], expectNames: ['hpBar'], expectUnmapped: ['hpBar'] },
@@ -201,7 +202,7 @@ test('02. 对照 30+ 组合法/非法 slot 输入：输出 100% 过 validateOptI
     { label: 'domKind style 缺 prop', slots: [{ name: 'hpBar', domKind: 'style' }], expectNames: [], expectUnmapped: ['hpBar'] },
     { label: 'text 类型搭配 domKind class 不兼容', slots: [{ name: 'title', domKind: 'class' }], expectNames: [], expectUnmapped: ['title'] },
     { label: 'progress 类型搭配 domKind class 不兼容', slots: [{ name: 'hpBar', domKind: 'class' }], expectNames: [], expectUnmapped: ['hpBar'] },
-    { label: '含连字符的特殊 attr 名合法映射', slots: [{ name: 'icon', domKind: 'attr', attrName: 'data-card-id' }], expectNames: ['icon'], expectUnmapped: [] },
+    { label: '含连字符的特殊 attr 名合法映射（progress 槽 attr 写入）', slots: [{ name: 'hpBar', domKind: 'attr', attrName: 'data-card-id' }], expectNames: ['hpBar'], expectUnmapped: [] },
     { label: '含连字符的 CSS property（含厂商前缀）合法映射', slots: [{ name: 'hpBar', domKind: 'style', prop: '--hp-pct' }], expectNames: ['hpBar'], expectUnmapped: [] },
     { label: '含连字符 selector 合法映射', slots: [{ name: 'title', selector: '.card-title[data-active]' }], expectNames: ['title'], expectUnmapped: [] },
     { label: '含连字符 target 合法映射', slots: [{ name: 'hpBar', target: 'hp-bar-node' }], expectNames: ['hpBar'], expectUnmapped: [] },
@@ -223,7 +224,7 @@ test('02. 对照 30+ 组合法/非法 slot 输入：输出 100% 过 validateOptI
       const candidate = {
         componentKey: 'testWidget',
         templateId: 'fixture.isolated-card',
-        slots: item.slots,
+        ...(item.slots !== undefined ? { slots: item.slots } : {}),
         ...(item.mode ? { mode: item.mode } : {}),
         ...(item.candidate || {}),
       };
@@ -234,6 +235,7 @@ test('02. 对照 30+ 组合法/非法 slot 输入：输出 100% 过 validateOptI
       for (const slot of planned.slots) {
         assert.ok(!Object.prototype.hasOwnProperty.call(slot, 'extraKey'));
         assert.ok(!Object.prototype.hasOwnProperty.call(slot, 'note'));
+        assert.notEqual(slot.type, 'image', `${item.label}: M154 拒收 type:'image'，config.slots 不得发出`);
         if (slot.type === 'text') {
           assert.ok(slot.domKind === undefined || slot.domKind === 'text');
         }
@@ -245,6 +247,12 @@ test('02. 对照 30+ 组合法/非法 slot 输入：输出 100% 过 validateOptI
         assert.ok(
           report.unmappedSlots.some((u) => u.componentKey === 'testWidget' && String(u.slotName) === String(expectedMissing)),
           `${item.label}: unmappedSlots 应包含 '${expectedMissing}'，实际 ${JSON.stringify(report.unmappedSlots)}`,
+        );
+      }
+      for (const [expectedSlot, expectedCode] of Object.entries(item.expectReasonCodes || {})) {
+        assert.ok(
+          report.unmappedSlots.some((u) => u.componentKey === 'testWidget' && String(u.slotName) === String(expectedSlot) && u.reasonCode === expectedCode),
+          `${item.label}: unmappedSlots 应含 ${expectedSlot}:${expectedCode}，实际 ${JSON.stringify(report.unmappedSlots)}`,
         );
       }
       if (item.expectUnmapped.length === 0) {
