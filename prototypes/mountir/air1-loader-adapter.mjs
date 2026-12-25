@@ -5,6 +5,7 @@
 // ZERO JSON.parse on AIR1 bytes, ZERO custom JSON envelope sections.
 
 import {
+  createValidatedContext,
   openTemplateDescriptors,
   openTemplatePackage,
 } from '../../src/ir-loader/index.mjs';
@@ -58,6 +59,56 @@ function bumpCount(counter, bag, index) {
   counts[index] = (counts[index] || 0) + 1;
 }
 
+// M298 validate-once reuse: mountIR callers routinely decode then normalize
+// the same byte range in one chain (e2e-assembly, decodeAir1Meta + mountIR),
+// which used to re-run the whole-package validation of ir-loader on every
+// adapter call. Cache one M272 validatedContext per (buffer, byteOffset,
+// byteLength) — exactly the binding ir-loader itself enforces — so repeat
+// opens on the identical range reuse the single validation, while clones,
+// subranges, and other buffers always miss and validate fresh. The cache is
+// a WeakMap keyed by the underlying ArrayBuffer, so entries die with the
+// source and never retain user bytes. Failures are never cached. As with
+// M272, bytes must not be mutated in place between calls on the same range:
+// the token path trusts the creation-time validation while a fresh open
+// would re-read the mutated bytes.
+const VALIDATED_CONTEXT_CACHE = new WeakMap();
+const VALIDATED_CONTEXT_CACHE_MAX_RANGES = 8;
+
+function bumpValidateCount(counter) {
+  if (!counter) return;
+  counter.validateCounts = (counter.validateCounts || 0) + 1;
+}
+
+function getOrCreateValidatedContext(bytes, counter) {
+  let ranges = VALIDATED_CONTEXT_CACHE.get(bytes.buffer);
+  if (ranges) {
+    const token = ranges.get(`${bytes.byteOffset}:${bytes.byteLength}`);
+    if (token) return token;
+  }
+  bumpValidateCount(counter);
+  let token;
+  try {
+    token = createValidatedContext(bytes);
+  } catch (err) {
+    if (err && typeof err.message === 'string') {
+      err.message = err.message.replace(/^createValidatedContext(?=:|\s)/, 'openTemplateDescriptors');
+    }
+    throw err;
+  }
+  if (!ranges) {
+    ranges = new Map();
+    VALIDATED_CONTEXT_CACHE.set(bytes.buffer, ranges);
+  }
+  if (ranges.size >= VALIDATED_CONTEXT_CACHE_MAX_RANGES) ranges.clear();
+  ranges.set(`${bytes.byteOffset}:${bytes.byteLength}`, token);
+  return token;
+}
+
+function openDescriptorsValidated(bytes, counter) {
+  const token = getOrCreateValidatedContext(bytes, counter);
+  return openTemplateDescriptors(bytes, { validatedContext: token });
+}
+
 // Deterministic visual layout for nodes of an M27 template descriptor, driven by explicit
 // style parameters (static M0a-derived AIR1 carries tag skeletons + slot layout, not prebaked CSS boxes).
 // When options.styleParams[nodeIndex] or options.nodeBoxWidth/Height is provided it is used;
@@ -87,7 +138,7 @@ function defaultBoxForNode(nodeIndex, tag, nodeCount, opts) {
 export function decodeAir1WithM27(air1Bytes, adapterOptions = {}) {
   const opts = adapterOptions || {};
   const bytes = normalizeAir1Bytes(air1Bytes);
-  const descriptors = openTemplateDescriptors(bytes);
+  const descriptors = openDescriptorsValidated(bytes, opts._diagnosticCounter);
   const container = openContainer(bytes);
   const stringsSec = container.sectionByType(SEC_STRINGS);
   const pool = decodeStringPool(container.viewU8(stringsSec.index));
@@ -363,7 +414,7 @@ function hasOnlyNormalizeOptionKeys(options) {
 
 export function normalizeAir1Bundle(air1Bytes, options = {}) {
   const bytes = normalizeAir1Bytes(air1Bytes);
-  const descriptors = openTemplateDescriptors(bytes);
+  const descriptors = openDescriptorsValidated(bytes, options._diagnosticCounter);
   const container = openContainer(bytes);
   const stringsSec = container.sectionByType(SEC_STRINGS);
   const pool = decodeStringPool(container.viewU8(stringsSec.index));
