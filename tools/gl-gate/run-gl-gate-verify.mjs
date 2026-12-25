@@ -6,7 +6,7 @@
 //       Pure Node fake-GL self-check (no network, no ssh, no browser). Used by node --test.
 //   node tools/gl-gate/run-gl-gate-verify.mjs [--out-dir audit/reports/gl-gate] [--host audit-tencent]
 //       Orchestrates real Chromium verification on Tencent Cloud:
-//         - uploads gl-counter-init.mjs, gl-gate-evaluator.mjs, run-gl-gate-verify.mjs via tar over ssh
+//         - uploads gl-counter-init.mjs, gl-gate-evaluator.mjs, baseline-integration.mjs, run-gl-gate-verify.mjs via tar over ssh
 //         - creates remote work dir with `mktemp -d /tmp/m101-gl-gate-XXXXXX`
 //         - runs Chromium INSIDE `audit-with-browser-lock` (AUDIT_BROWSER_LOCK_TIMEOUT_SEC=900)
 //           with args ['--no-sandbox', '--use-gl=angle', '--use-angle=swiftshader']
@@ -31,6 +31,11 @@ import {
   evaluateGlGates,
   GL_GATE_THRESHOLDS,
 } from './gl-gate-evaluator.mjs';
+import {
+  runBaselineIntegrationSelfCheck,
+  compareWrapperPixels,
+  compareWrapperBoxes,
+} from './baseline-integration.mjs';
 
 const SCRIPT_DIR = path.dirname(fileURLToPath(import.meta.url));
 const AUDIT_DIR = path.resolve(SCRIPT_DIR, '..', '..');
@@ -884,6 +889,7 @@ export function runLocalMockSelfCheck(options = {}) {
     && api.snapshotCounters().allGlDrawCalls === 0;
 
   const evaluatorNegatives = runEvaluatorNegativeTests();
+  const baselineIntegration = runBaselineIntegrationSelfCheck();
 
   const sections = {
     fboProgramUniform: { pass: Object.values(fboChecks).every(Boolean), checks: fboChecks, measured: pickCountersFields(fboSnap) },
@@ -912,6 +918,7 @@ export function runLocalMockSelfCheck(options = {}) {
       forbiddenFound: wrapperSrcForbidden,
       noProxy: !usesProxyConstructor,
     },
+    baselineIntegrationHelpers: baselineIntegration,
   };
 
   const allPass = Object.values(sections).every((s) => s.pass === true);
@@ -1576,42 +1583,21 @@ async function resolvePixelDeps() {
 }
 
 function rawPixelCompare(a, b) {
-  if (a.width !== b.width || a.height !== b.height) {
-    throw new Error(`pixel dimension mismatch ${a.width}x${a.height} vs ${b.width}x${b.height}`);
-  }
-  let maxDelta = 0;
-  let diffGt4Pixels = 0;
-  let diffAnyPixels = 0;
-  for (let i = 0; i < a.data.length; i += 4) {
-    const dr = Math.abs(a.data[i] - b.data[i]);
-    const dg = Math.abs(a.data[i + 1] - b.data[i + 1]);
-    const db = Math.abs(a.data[i + 2] - b.data[i + 2]);
-    const d = Math.max(dr, dg, db);
-    if (d > 0 || a.data[i + 3] !== b.data[i + 3]) diffAnyPixels += 1;
-    if (d > 4) diffGt4Pixels += 1;
-    if (d > maxDelta) maxDelta = d;
-  }
-  return { maxDelta, diffGt4Pixels, diffAnyPixels, totalPixels: a.width * a.height };
+  // Delegates to the reusable baseline-integration comparator (same delta>4=0 / maxDelta<=2 contract).
+  const r = compareWrapperPixels(a, b);
+  return {
+    maxDelta: r.maxDelta,
+    diffGt4Pixels: r.deltaGt4Pixels,
+    diffAnyPixels: r.diffAnyPixels,
+    totalPixels: r.totalPixels,
+  };
 }
 
 function compareBoxLists(boxesOff, boxesOn) {
-  const mapOff = new Map(boxesOff.map((b) => [b.id, b]));
-  let maxBoxDelta = 0;
-  const perBox = [];
-  for (const b of boxesOn) {
-    const ref = mapOff.get(b.id);
-    if (!ref) return { pass: false, maxBoxDelta: Infinity, reason: 'missing box ' + b.id };
-    const delta = Math.max(
-      Math.abs(ref.x - b.x),
-      Math.abs(ref.y - b.y),
-      Math.abs(ref.width - b.width),
-      Math.abs(ref.height - b.height),
-    );
-    if (delta > maxBoxDelta) maxBoxDelta = delta;
-    perBox.push({ id: b.id, maxDelta: delta });
-  }
-  if (mapOff.size !== boxesOn.length) return { pass: false, maxBoxDelta: Infinity, reason: 'box count mismatch' };
-  return { pass: maxBoxDelta <= 0.5, maxBoxDelta, perBox };
+  // Delegates to the reusable baseline-integration box comparator (same <=0.5px contract).
+  const r = compareWrapperBoxes(boxesOff, boxesOn);
+  if (!r.valid) return { pass: false, maxBoxDelta: Infinity, reason: r.reason };
+  return { pass: r.pass, maxBoxDelta: r.maxBoxDelta, perBox: r.perBox };
 }
 
 function pageMainExpression(runA) {
@@ -2560,11 +2546,11 @@ export function runRemoteVerification(options = {}) {
   let browserStderr = '';
 
   try {
-    // Stage exactly the 3 files in tools/gl-gate (self-contained, no external imports).
+    // Stage the self-contained tools/gl-gate modules (no external imports).
     const stageToolDir = path.join(staging, 'tools', 'gl-gate');
     fs.mkdirSync(stageToolDir, { recursive: true });
     fs.writeFileSync(path.join(staging, 'package.json'), '{"name":"m101-gl-gate-remote","private":true,"type":"module"}\n', 'utf8');
-    for (const f of ['gl-counter-init.mjs', 'gl-gate-evaluator.mjs', 'run-gl-gate-verify.mjs']) {
+    for (const f of ['gl-counter-init.mjs', 'gl-gate-evaluator.mjs', 'baseline-integration.mjs', 'run-gl-gate-verify.mjs']) {
       fs.copyFileSync(path.join(SCRIPT_DIR, f), path.join(stageToolDir, f));
     }
 
