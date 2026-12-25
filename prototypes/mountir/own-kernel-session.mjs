@@ -326,6 +326,7 @@ export class OwnRustKernelMountController {
     this.tree = { viewport: { ...this.viewport }, rootKey: options.rootKey || '__mountir_root__', nodes: [], roots: [], nodesByKey: new Map(), compMeta: new Map(), nodeMeta: new Map() };
     this.compInstanceByKey = new Map();
     this._poolSyncPlanByComp = new WeakMap();
+    this._poolSyncSkeletonByNodes = new WeakMap();
     this._poolSyncGlyphScratch = new Int32Array(64);
     this.lastKernelResult = null;
     this.lastPoolDirtyByteRanges = [];
@@ -507,6 +508,7 @@ export class OwnRustKernelMountController {
     }
     this.compInstanceByKey.clear();
     this._poolSyncPlanByComp = new WeakMap();
+    this._poolSyncSkeletonByNodes = new WeakMap();
     this.lastKernelResult = null;
     return this;
   }
@@ -616,13 +618,19 @@ export class OwnRustKernelMountController {
   // (node order/slot-def identity, binding objects, meta slot names, template rect
   // field indexes); every rect/text/progress value is read live on each sync, so a
   // structural patch that mounts new components simply builds fresh plans.
-  _poolSyncPlanFor(comp) {
-    const cached = this._poolSyncPlanByComp.get(comp);
+  // M322: the template-invariant skeleton (per-node slotDef scan + rect field
+  // indexes) is built once per compiled.nodes array identity and shared by every
+  // instance of that template; only the per-instance fields (nodeKey prefix,
+  // binding object, meta slot name) are resolved per component. No boot/template
+  // prewarm: the skeleton is built lazily on first sync of each template.
+  _poolSyncSkeletonFor(comp) {
     const compiledNodes = comp.compiled.nodes;
-    if (cached && cached.compiledNodes === compiledNodes && cached.bindings === comp.bindings && cached.drawPlan === this.drawPlan) return cached;
-    const compKey = comp.key;
-    const steps = new Array(compiledNodes.length);
-    for (let ni = 0; ni < compiledNodes.length; ni += 1) {
+    let skeleton = this._poolSyncSkeletonByNodes.get(compiledNodes);
+    if (skeleton && skeleton.templateId === comp.templateId) return skeleton;
+    const nodeCount = compiledNodes.length;
+    const slotDefs = new Array(nodeCount);
+    const slotNames = new Array(nodeCount);
+    for (let ni = 0; ni < nodeCount; ni += 1) {
       const n = compiledNodes[ni];
       let slotDef = null;
       if (n.slots) {
@@ -631,20 +639,20 @@ export class OwnRustKernelMountController {
           if (n.slots[si].type === wanted) { slotDef = n.slots[si]; break; }
         }
       }
-      const nodeKey = `${compKey}::${n.id}`;
-      const meta = this.tree.nodeMeta.get(nodeKey);
-      steps[ni] = {
-        node: n,
-        nodeId: n.id,
-        nodeKey,
-        kind: n.kind,
-        slotDef,
-        slotName: slotDef ? slotDef.name : null,
-        binding: slotDef ? comp.bindings.get(slotDef.name) : undefined,
-        metaSlotName: meta && meta.slotName ? meta.slotName : null,
-      };
+      slotDefs[ni] = slotDef;
+      slotNames[ni] = slotDef ? slotDef.name : null;
     }
-    let rectIdx = null;
+    const rectIdx = this._resolvePoolSyncRectIdx(comp);
+    skeleton = { compiledNodes, templateId: comp.templateId, slotDefs, slotNames, rectIdx };
+    this._poolSyncSkeletonByNodes.set(compiledNodes, skeleton);
+    return skeleton;
+  }
+
+  // Resolves the conventional rect.x0/y0/x1/y1 f32 field indexes for one
+  // component handle, or null on any shape mismatch / stale handle (the
+  // caller then falls back to per-field writeField). Extracted verbatim
+  // from the pre-M322 per-component plan build.
+  _resolvePoolSyncRectIdx(comp) {
     try {
       const record = this.runtime.store._requireRecord(comp.handle);
       const fieldMap = record.template.fieldMap;
@@ -657,9 +665,53 @@ export class OwnRustKernelMountController {
         && fx0.type === 'f32' && fy0.type === 'f32' && fx1.type === 'f32' && fy1.type === 'f32'
         && Number.isInteger(fx0.index) && Number.isInteger(fy0.index)
         && Number.isInteger(fx1.index) && Number.isInteger(fy1.index)) {
-        rectIdx = [fx0.index, fy0.index, fx1.index, fy1.index];
+        return [fx0.index, fy0.index, fx1.index, fy1.index];
       }
-    } catch { rectIdx = null; }
+    } catch { /* fall through to null */ }
+    return null;
+  }
+
+  _poolSyncPlanFor(comp) {
+    const cached = this._poolSyncPlanByComp.get(comp);
+    const compiledNodes = comp.compiled.nodes;
+    if (cached && cached.compiledNodes === compiledNodes && cached.bindings === comp.bindings && cached.drawPlan === this.drawPlan) return cached;
+    const skeleton = this._poolSyncSkeletonFor(comp);
+    const compKey = comp.key;
+    const nodeMeta = this.tree.nodeMeta;
+    const bindings = comp.bindings;
+    const steps = new Array(compiledNodes.length);
+    for (let ni = 0; ni < compiledNodes.length; ni += 1) {
+      const n = compiledNodes[ni];
+      const slotDef = skeleton.slotDefs[ni];
+      const nodeKey = `${compKey}::${n.id}`;
+      const meta = nodeMeta.get(nodeKey);
+      steps[ni] = {
+        node: n,
+        nodeId: n.id,
+        nodeKey,
+        kind: n.kind,
+        slotDef,
+        slotName: skeleton.slotNames[ni],
+        binding: slotDef ? bindings.get(slotDef.name) : undefined,
+        metaSlotName: meta && meta.slotName ? meta.slotName : null,
+      };
+    }
+    // A null skeleton rectIdx (shape mismatch or a stale first handle) keeps
+    // the pre-M322 per-component resolution, so one bad handle cannot poison
+    // healthy same-template instances; non-null indexes are template facts.
+    // M322-R2: a skeleton resolved for a different templateId (only possible
+    // when two templates alias one compiled.nodes array), or a handle mounted
+    // from a different template than comp.templateId, must not donate its
+    // rectIdx either — resolve per component, like base (which yields null
+    // for a mismatched handle). The handle check reads the frozen handle's
+    // own templateId, so the healthy fast path pays no _requireRecord call.
+    let reuseSkeletonRect = skeleton.rectIdx !== null && skeleton.templateId === comp.templateId;
+    if (reuseSkeletonRect) {
+      try {
+        reuseSkeletonRect = Boolean(comp.handle) && comp.handle.templateId === comp.templateId;
+      } catch { reuseSkeletonRect = false; }
+    }
+    const rectIdx = reuseSkeletonRect ? skeleton.rectIdx : this._resolvePoolSyncRectIdx(comp);
     const plan = { compiledNodes, bindings: comp.bindings, drawPlan: this.drawPlan, steps, rectIdx };
     this._poolSyncPlanByComp.set(comp, plan);
     return plan;
@@ -679,6 +731,11 @@ export class OwnRustKernelMountController {
     const v3 = Math.fround(y1);
     if (!Number.isFinite(v0) || !Number.isFinite(v1) || !Number.isFinite(v2) || !Number.isFinite(v3)) return false;
     const record = this.runtime.store._requireRecord(comp.handle);
+    // M322-R2: the cached indexes belong to the handle's own template; a
+    // mismatched handle (only reachable by hand-pairing one template's
+    // compiled nodes with another instance's handle) falls back to
+    // writeField, which resolves fields on the handle's record — base parity.
+    if (record.templateId !== comp.templateId) return false;
     const view = record.views.f32;
     const base = record.template.regions.f32.base;
     const dirty = record.dirty;
