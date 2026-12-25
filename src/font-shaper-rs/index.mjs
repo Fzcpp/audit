@@ -1,4 +1,4 @@
-import { createAdvanceCache } from '../text-l1/advance-cache.mjs';
+import { createAdvanceCache, STABLE_GENERATION_SNAPSHOT } from '../text-l1/advance-cache.mjs';
 
 const REQUIRED_EXPORTS = [
   'fs_input_capacity',
@@ -653,7 +653,7 @@ export class FontShaper {
     const generationSource = options.generation !== undefined
       ? (() => {
           const userGen = options.generation;
-          return {
+          const wrapper = {
             // Wrap a caller-supplied source so bound sequential steps
             // stay detectable (see consumeBoundRead) while the caller's
             // own epoch/revision bumps still take effect.
@@ -665,22 +665,45 @@ export class FontShaper {
             get revision() { return userGen.revision; },
             get fontProfileHash() { return userGen.fontProfileHash; },
           };
+          // Forward a wrapped source's stable snapshot so a read-counting
+          // source keeps its logical generation after wrapping (M225).
+          try {
+            const provider = userGen != null ? userGen[STABLE_GENERATION_SNAPSHOT] : undefined;
+            if (typeof provider === 'function') {
+              Object.defineProperty(wrapper, STABLE_GENERATION_SNAPSHOT, {
+                value: () => provider.call(userGen),
+                enumerable: false,
+                configurable: true,
+              });
+            }
+          } catch {
+            // hostile accessor: fall back to the live epoch comparison
+          }
+          return wrapper;
         })()
-      : {
-          // Read-counting epoch: AdvanceCache._syncGeneration reads
-          // `epoch` exactly once per lookup, so a bound cache sees a
-          // fresh epoch on every lookup, drops its stores, and
-          // re-resolves every cp through this resolver — the noted
-          // window then accumulates the true run sequence and
-          // suffix-completing rules refuse at any call order.
-          get epoch() {
-            generationReads += 1;
-            return ++epochCounter;
-          },
-          metricsRev: 0,
-          revision: 1,
-          fontProfileHash: null,
-        };
+      : (() => {
+          const stableSnapshot = Object.freeze({ epoch: 'read-counting', metricsRev: 0 });
+          return {
+            // Read-counting epoch: AdvanceCache._syncGeneration reads
+            // `epoch` exactly once per lookup, so a bound cache sees a
+            // fresh epoch on every lookup, drops its stores, and
+            // re-resolves every cp through this resolver — the noted
+            // window then accumulates the true run sequence and
+            // suffix-completing rules refuse at any call order.
+            get epoch() {
+              generationReads += 1;
+              return ++epochCounter;
+            },
+            metricsRev: 0,
+            revision: 1,
+            fontProfileHash: null,
+            // The read count busts cache stores; it is not a logical
+            // generation change. Publish a stable snapshot so penRun's
+            // before/after generation comparison is not fooled by two
+            // consecutive counter reads (M225).
+            [STABLE_GENERATION_SNAPSHOT]: () => stableSnapshot,
+          };
+        })();
     // A no-prev step is proven-continuous only when a generation-bound
     // cache synced (read the epoch) since the previous resolver step:
     // the cache syncs on every lookup, then misses and calls us, so a

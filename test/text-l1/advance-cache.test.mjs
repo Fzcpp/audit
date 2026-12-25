@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import {
   ADVANCE_CACHE_DEFAULTS,
   AdvanceCache,
+  STABLE_GENERATION_SNAPSHOT,
   kerningPairKey,
   splitKerningPairKey,
 } from '../../src/text-l1/advance-cache.mjs';
@@ -247,4 +248,59 @@ test('default capacities exported match spec and custom capacities bound entries
   assert.equal(cache.setRun('a', 1, 0, 0, 1), false);
   assert.equal(cache.charSize, 0);
   assert.equal(cache.runSize, 0);
+});
+
+test('M225: read-counting generation source stable snapshot keeps generationTag stable while per-lookup drops stay', () => {
+  let reads = 0;
+  const stable = Object.freeze({ epoch: 'read-counting', metricsRev: 0 });
+  const source = {
+    get epoch() { reads += 1; return reads; },
+    metricsRev: 0,
+    [STABLE_GENERATION_SNAPSHOT]: () => stable,
+  };
+  const cache = new AdvanceCache({ generation: source, advanceTable: new Map([[65, 10]]) });
+  const readsAfterBind = reads;
+  const tag1 = cache.generationTag();
+  const tag2 = cache.generationTag();
+  assert.equal(tag1, tag2, 'stable snapshot tag reused while the logical generation is stable');
+  assert.equal(tag1.epoch, 'read-counting');
+  assert.equal(tag1.metricsRev, 0);
+  assert.ok(reads > readsAfterBind, 'generationTag still syncs against the read-counting source');
+
+  cache.setCharAdvance(1, 65, 10);
+  const dropsBefore = cache.generationDrops;
+  assert.equal(cache.getCharAdvance(1, 65), undefined, 'read-counting source still drops stores on every lookup');
+  assert.ok(cache.generationDrops > dropsBefore);
+});
+
+test('M225: stable snapshot changes still surface as a fresh generationTag', () => {
+  let snapshot = { epoch: 'gen-a', metricsRev: 0 };
+  const source = {
+    get epoch() { return 42; },
+    metricsRev: 0,
+    [STABLE_GENERATION_SNAPSHOT]: () => snapshot,
+  };
+  const cache = new AdvanceCache({ generation: source, advanceTable: new Map([[65, 10]]) });
+  const t1 = cache.generationTag();
+  assert.equal(t1.epoch, 'gen-a');
+  snapshot = { epoch: 'gen-b', metricsRev: 0 };
+  const t2 = cache.generationTag();
+  assert.notEqual(t2, t1);
+  assert.equal(t2.epoch, 'gen-b');
+  assert.equal(cache.generationTag(), t2);
+});
+
+test('M225: hostile stable snapshot accessor degrades to live generation comparison', () => {
+  const source = { epoch: 1, metricsRev: 0 };
+  Object.defineProperty(source, STABLE_GENERATION_SNAPSHOT, {
+    enumerable: false,
+    get() { throw new Error('snapshot boom'); },
+  });
+  const cache = new AdvanceCache({ generation: source, advanceTable: new Map([[65, 10]]) });
+  const t1 = cache.generationTag();
+  assert.equal(t1.epoch, 1);
+  source.epoch = 2;
+  const t2 = cache.generationTag();
+  assert.equal(t2.epoch, 2);
+  assert.notEqual(t2, t1);
 });
