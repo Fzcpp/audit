@@ -16,6 +16,9 @@ import {
   crossArmSignatureMismatch,
   computeVsChromeMetrics,
   computeIrVsOldMetrics,
+  intersectRects,
+  clipVisibleRect,
+  computeVerticalCorrectionPx,
   assembleVisualEvidence,
   buildEnvironmentManifest,
   GOLDEN_KIND_DOM_MIRROR,
@@ -23,6 +26,8 @@ import {
   resolveCaptureOutDir,
 } from '../../tools/m1/visual-evidence-capture.mjs';
 import { normalizeVisualEvidence } from '../../tools/m1/visual-evidence-adapter.mjs';
+import { computeTextSlotGeometry } from '../../prototypes/mountir/draw-plan.mjs';
+import { createFallbackGlyphMetrics } from '../../prototypes/mountir/text-atlas.mjs';
 import { makeFormalEnvManifest, makeLinuxReferenceEnvManifest } from './helpers.mjs';
 import { fileURLToPath } from 'node:url';
 import { execFileSync } from 'node:child_process';
@@ -98,11 +103,87 @@ test('capture: DOM mirror emits one stable-id element per expected box (no glyph
   assert.ok(ids.includes('hud:timerText:text'));
   assert.ok(ids.includes('shell:pageBg'));
   assert.ok(ids.includes('hand-0:selectedRing'));
-  assert.ok(!ids.some((id) => id.includes('glyph')), 'glyph quads must not get DOM elements');
-  // Updated text values must be what the golden page actually paints.
-  assert.ok(html.includes('>1:45<'));
-  assert.ok(html.includes('>14<'));
-  assert.ok(html.includes('>8<'));
+  assert.ok(!ids.some((id) => id.includes('glyph')), 'glyph quads must not get data-box-id elements');
+  // M297: text paints as per-character slot spans (no whole-string node), so
+  // updated values appear char by char in slot order within their container.
+  const spanText = [...html.matchAll(/<span data-glyph-slot="\d+"[^>]*>([^<]*)<\/span>/g)].map((m) => m[1]);
+  assert.ok(spanText.length > 0, 'M297 per-slot spans must exist');
+  assert.ok(!html.includes('>1:45<'), 'whole-string text node must be gone (no flex centering)');
+  for (const expected of ['1', ':', '4', '5', '1', '8']) {
+    assert.ok(spanText.includes(expected), `span char ${expected} must be painted`);
+  }
+  // The timerText container carries the full value in slot order.
+  const timerContainer = html.match(/data-box-id="hud:timerText:text"[^>]*>(.*?)<\/div>/);
+  assert.ok(timerContainer, 'timerText container must exist');
+  const timerChars = [...timerContainer[1].matchAll(/<span data-glyph-slot="\d+"[^>]*>([^<]*)<\/span>/g)].map((m) => m[1]).join('');
+  assert.equal(timerChars, '1:45');
+});
+
+test('capture M297: DOM mirror text spans follow preset slot geometry (computeTextSlotGeometry)', () => {
+  const s = buildFrozenScenario();
+  const vals = effectiveSlotValues(s.bundle, s.instances, s.updates);
+  const html = buildDomMirrorHtml({ bundle: s.bundle, instances: s.instances, slotValuesByKey: vals });
+  const gm = createFallbackGlyphMetrics();
+  // hud instance at (0,0), offset (0,0): timerText box [137,12,116,42].
+  const timerNode = s.bundle.templates.find((t) => t.name === 'battleHud').nodes.find((n) => n.id === 'timerText');
+  const geo = computeTextSlotGeometry(timerNode, gm);
+  const container = html.match(/data-box-id="hud:timerText:text"[^>]*data-slot-base-x="(\d+)" data-slot-start-y="(\d+)" data-slot-quad-w="(\d+)" data-slot-quad-h="(\d+)" data-slot-step-x="(\d+)" data-slot-max-chars="(\d+)"/);
+  assert.ok(container, 'timerText container must carry slot geometry attributes');
+  assert.equal(Number(container[1]), geo.baseX);
+  assert.equal(Number(container[2]), geo.startY);
+  assert.equal(Number(container[3]), geo.quadW);
+  assert.equal(Number(container[4]), geo.quadH);
+  assert.equal(Number(container[5]), geo.stepX);
+  assert.equal(Number(container[6]), geo.maxChars);
+  // Each span sits at quad index * stepX from the segment base (container-
+  // relative left = xs[i] - boxLeft), glyph chars in slot order ('1:45').
+  const spanBlock = html.match(/data-box-id="hud:timerText:text"[^>]*>(.*?)<\/div>/s);
+  assert.ok(spanBlock);
+  const spans = [...spanBlock[1].matchAll(/<span data-glyph-slot="(\d+)" style="[^"]*left:([\d.]+)px;top:([\d.]+)px;width:([\d.]+)px;height:([\d.]+)px;[^"]*">([^<]*)<\/span>/g)];
+  assert.equal(spans.length, 4, 'timer "1:45" must paint 4 slot spans');
+  assert.equal(spans.map((m) => m[6]).join(''), '1:45');
+  spans.forEach((m, i) => {
+    assert.equal(Number(m[1]), i);
+    assert.equal(Number(m[2]), geo.xs[i] - timerNode.box[0], `slot ${i} left`);
+    assert.equal(Number(m[3]), geo.startY - timerNode.box[1], `slot ${i} top`);
+    assert.equal(Number(m[4]), geo.quadW);
+    assert.equal(Number(m[5]), geo.quadH);
+  });
+  // Short centered values anchor to the maxChars segment, NOT string center:
+  // elixirNum '8' (maxChars 2) starts at slot 0 of the centered segment.
+  const elixirNode = s.bundle.templates.find((t) => t.name === 'battleHud').nodes.find((n) => n.id === 'elixirNum');
+  const elixirGeo = computeTextSlotGeometry(elixirNode, gm);
+  const elixirBlock = html.match(/data-box-id="hud:elixirNum:text"[^>]*>(.*?)<\/div>/s);
+  assert.ok(elixirBlock);
+  const elixirSpans = [...elixirBlock[1].matchAll(/<span data-glyph-slot="(\d+)" style="[^"]*left:([\d.]+)px;[^"]*">([^<]*)<\/span>/g)];
+  assert.equal(elixirSpans.length, 1);
+  assert.equal(elixirSpans[0][3], '8');
+  assert.equal(Number(elixirSpans[0][2]), elixirGeo.xs[0] - elixirNode.box[0]);
+  // Consolas bold atlas font on every span; no whole-string flex container.
+  assert.ok(!/justify-content:(center|flex-start|flex-end);[^"]*white-space/.test(html), 'old flex-centered string container must be gone');
+  const boldSpans = (html.match(/font-weight:bold/g) || []).length;
+  assert.ok(boldSpans >= 38, `expected >=38 bold slot spans, got ${boldSpans}`);
+});
+
+test('capture M297: slot geometry skips out-of-atlas code points like mountIR', () => {
+  const bundle = {
+    templates: [{
+      name: 't',
+      nodes: [{
+        id: 'label', kind: 'text', box: [0, 0, 120, 30], text: 'A中B', fontSize: 20,
+        charAdvance: 12, maxChars: 4, align: 'left', textColor: [1, 1, 1, 1],
+        slot: { name: 'label', type: 'text' },
+      }],
+    }],
+  };
+  const html = buildDomMirrorHtml({
+    bundle,
+    instances: [{ template: 't', key: 'inst', x: 0, y: 0 }],
+    slotValuesByKey: { inst: { label: 'A中B' } },
+  });
+  const spans = [...html.matchAll(/<span data-glyph-slot="(\d+)"[^>]*>([^<]*)<\/span>/g)];
+  // '中' (U+4E2D) is outside 0x20..0x7e: skipped, B lands in slot 1.
+  assert.deepEqual(spans.map((m) => [Number(m[1]), m[2]]), [[0, 'A'], [1, 'B']]);
 });
 
 // --------------------------------------------------------------- box pairing
@@ -394,6 +475,118 @@ test('capture: computeVsChromeMetrics tight textRect does not mask ring/pill dif
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }
+});
+
+test('capture R1 P2-1: clipVisibleRect intersects tight rects with every clipping ancestor', () => {
+  // Fully below the cardTile scissor (reviewer geometry): no visible overlap.
+  assert.equal(clipVisibleRect([55.09, 754.59, 19.8, 19], [[12, 92, 366, 520], [0, 0, 390, 844]]), null);
+  // Partial overlap shrinks to the visible part.
+  assert.deepEqual(clipVisibleRect([50, 600, 40, 30], [[12, 92, 366, 520]]), [50, 600, 40, 12]);
+  // Fully inside: unchanged.
+  assert.deepEqual(clipVisibleRect([50, 100, 40, 30], [[12, 92, 366, 520], [0, 0, 390, 844]]), [50, 100, 40, 30]);
+  // No clips / empty clips: unchanged; invalid rects rejected.
+  assert.deepEqual(clipVisibleRect([50, 100, 40, 30], []), [50, 100, 40, 30]);
+  assert.deepEqual(clipVisibleRect([50, 100, 40, 30], undefined), [50, 100, 40, 30]);
+  assert.equal(clipVisibleRect([50, 100, 0, 30], []), null);
+  assert.equal(clipVisibleRect([50, 100, 40, NaN], []), null);
+  assert.equal(clipVisibleRect(null, []), null);
+  assert.deepEqual(intersectRects([0, 0, 10, 10], [5, 5, 10, 10]), [5, 5, 5, 5]);
+  assert.equal(intersectRects([0, 0, 10, 10], [10, 0, 10, 10]), null, 'touching edges have no visible area');
+  assert.equal(intersectRects([0, 0, 10, 10], null), null);
+});
+
+test('capture R1 P2-1: fully clipped textBox is skipped from ink/inkMass/paint and disclosed', async (t) => {
+  const deps = await loadTestDeps();
+  if (!deps) { t.skip('pngjs/pixelmatch unavailable in this env (clean clone without typora-wt-audit); browser run covers the wiring'); return; }
+  const { PNG, pixelmatch } = deps;
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'm264-test-'));
+  try {
+    const goldenPath = path.join(tmp, 'golden.png');
+    const candPath = path.join(tmp, 'cand.png');
+    // Visible text block + a bright "elixir bar" band below the scissor line.
+    // The clipped box rect sits on that bar, so pre-R1 it measured the bar as
+    // fake text ink; post-R1 it must be skipped entirely.
+    const draw = (x, y) => {
+      if (x >= 20 && x < 120 && y >= 20 && y < 40) return [240, 240, 240];
+      if (y >= 200 && y < 220) return [240, 240, 240];
+      return [13, 21, 38];
+    };
+    fs.writeFileSync(goldenPath, PNG.sync.write(makePng(PNG, 390, 844, null, draw)));
+    fs.writeFileSync(candPath, PNG.sync.write(makePng(PNG, 390, 844, null, draw)));
+    const domEvidence = {
+      textBoxes: [
+        {
+          id: 'hud:timerText:text', x: 20, y: 20, width: 100, height: 20,
+          text: '1:45', fontSizeCss: 24, baselineCss: 36, textWidthCss: 100,
+          textRect: [20, 20, 100, 20], clipRects: [[0, 0, 390, 844]],
+        },
+        {
+          id: 'card-12:levelText:text', x: 50, y: 200, width: 20, height: 20,
+          text: '12', fontSizeCss: 16, baselineCss: 215, textWidthCss: 20,
+          textRect: [50, 200, 20, 20], clipRects: [[12, 92, 366, 100], [0, 0, 390, 844]],
+        },
+      ],
+    };
+    const res = computeVsChromeMetrics({ PNG, pixelmatch, candidatePath: candPath, goldenPath, domEvidence, dpr: 1 });
+    assert.equal(res.clippedTextBoxCount, 1);
+    assert.equal(res.clippedTextBoxes[0].id, 'card-12:levelText:text');
+    assert.match(res.clippedTextBoxes[0].reason, /fully-clipped/);
+    assert.equal(res.textRectsCount, 1, 'clipped box must not enter paint/blob masking');
+    assert.ok(!res.inkMassRows.some((r) => r.path === 'card-12:levelText:text'), 'clipped box must not enter inkMass bands');
+    assert.ok(res.inkMassRows.some((r) => r.path === 'hud:timerText:text'), 'visible box must still be measured');
+    assert.ok(!res.inkSamples.some((s) => s.path === 'card-12:levelText:text'), 'clipped box must not enter ink shift');
+    // Partially visible box: shrunk to the visible part, not skipped.
+    const partial = computeVsChromeMetrics({
+      PNG, pixelmatch, candidatePath: candPath, goldenPath, dpr: 1,
+      domEvidence: {
+        textBoxes: [{
+          id: 'card-0:levelText:text', x: 50, y: 180, width: 40, height: 30,
+          text: '10', fontSizeCss: 16, baselineCss: 195, textWidthCss: 40,
+          textRect: [50, 180, 40, 30], clipRects: [[12, 92, 366, 100]],
+        }],
+      },
+    });
+    assert.equal(partial.clippedTextBoxCount, 0);
+    assert.equal(partial.textRectsCount, 1);
+    assert.ok(partial.inkMassRows.some((r) => r.path === 'card-0:levelText:text'), 'partially visible box stays measurable');
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('capture R1 P2-3: vertical correction is stage-space (independent of stage viewport offset)', () => {
+  // target = startY + offset*scale; current = spanTop(stage) + fontAscent.
+  assert.equal(
+    computeVerticalCorrectionPx({ startY: 15, atlasBaselineOffset: 26.4, scale: 1, spanTopCss: 35, fontAscentCss: 8.4 }),
+    -2,
+  );
+  // Same geometry with the stage shifted down 40px in the viewport: spanTop
+  // in stage space is unchanged, so the correction must be identical. The
+  // pre-R1 formula subtracted base.top from the target only, so a non-zero
+  // base.top silently shifted dy by -base.top.
+  assert.equal(
+    computeVerticalCorrectionPx({ startY: 15, atlasBaselineOffset: 26.4, scale: 1, spanTopCss: 35, fontAscentCss: 8.4 }),
+    Math.round(((15 + 26.4) - (35 + 8.4)) * 100) / 100,
+  );
+  // Scaled atlas (fontSize 16 -> scale 2/3): target shrinks with the quad.
+  assert.equal(
+    computeVerticalCorrectionPx({ startY: 100, atlasBaselineOffset: 26.4, scale: 16 / 24, spanTopCss: 112, fontAscentCss: 12 }),
+    Math.round((100 + 26.4 * (16 / 24) - 124) * 100) / 100,
+  );
+  assert.throws(
+    () => computeVerticalCorrectionPx({ startY: NaN, atlasBaselineOffset: 26.4, scale: 1, spanTopCss: 35, fontAscentCss: 8.4 }),
+    /finite/,
+  );
+  // The three R1 source fixes must be present (anti-regression on stale text):
+  // no viewport-mixed targetBaseline, no actualBoundingBoxAscent baseline
+  // comments, and the clipped-attribution wording replaced.
+  const src = fs.readFileSync(path.join(AUDIT_ROOT, 'tools', 'm1', 'visual-evidence-capture.mjs'), 'utf8').replace(/\r\n?/g, '\n');
+  assert.ok(!src.includes('atlasBaselineOffset * scale - base.top'), 'P2-3: targetBaseline must not mix viewport space');
+  assert.ok(!src.includes('(actualBoundingBoxAscent)'), 'P2-2: stale actualBoundingBoxAscent comment must be gone');
+  assert.ok(!src.includes('measured canvas baseline (actualBoundingBoxAscent'), 'P2-2: stale header comment must be gone');
+  assert.ok(!src.includes('remaining vsChrome text residuals are engine raster/scale differences'), 'P2-1: false attribution must be gone');
+  assert.ok(src.includes('fontBoundingBoxAscent'), 'P2-2: font ascent口径 must be present');
+  assert.ok(src.includes('clippedTextBoxes'), 'P2-1: clipped disclosure must be present');
 });
 
 // --------------------------------------------------------------- assembly + adapter wiring

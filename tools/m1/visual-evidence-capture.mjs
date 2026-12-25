@@ -70,6 +70,13 @@ import {
   buildDeckCardInstances,
   buildHudInstances,
 } from '../../prototypes/mountir/presets.mjs';
+import { computeTextSlotGeometry } from '../../prototypes/mountir/draw-plan.mjs';
+import {
+  ATLAS_CELL_H,
+  ATLAS_FONT_SIZE,
+  createFallbackGlyphMetrics,
+  glyphSlotIndex,
+} from '../../prototypes/mountir/text-atlas.mjs';
 import { resolveOwnRustAssets } from '../mountir/run-mountir.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -81,6 +88,13 @@ const FONT_FAMILIES = Object.freeze(['Consolas', 'Courier New', 'Arial', 'Segoe 
 const SETTLE_REQUIRED_STABLE_FRAMES = 4;
 const SETTLE_COLLECT_FRAMES = 12;
 const BOX_TOLERANCE_PX = 0.5;
+// M297: shared atlas metrics for DOM-mirror slot geometry. Only fontSize/cell
+// scalars feed computeTextSlotGeometry; advances are never read here.
+const FALLBACK_GLYPH_METRICS = Object.freeze(createFallbackGlyphMetrics());
+// Atlas bake baseline offset below the cell middle (text-atlas.mjs bake:
+// baselineY = origin.y + ATLAS_CELL_H/2 + ATLAS_FONT_SIZE*0.35 at 24px).
+const ATLAS_BASELINE_OFFSET = ATLAS_CELL_H / 2 + ATLAS_FONT_SIZE * 0.35;
+export const DOM_MIRROR_TEXT_GOLDEN_SOURCE = 'runner-authored DOM mirror of the frozen preset scene with M297 preset-slot text geometry (per-character absolute spans via computeTextSlotGeometry, Consolas bold atlas font), rendered by the local Chrome DOM engine in this run (same-browser synthetic reference); NOT the official golden corpus of docs/06 §2.1/§2.4 — the formal gate still requires an official golden on the same game source';
 
 const MIME = Object.freeze({
   '.html': 'text/html; charset=utf-8',
@@ -278,12 +292,25 @@ function px(v, label) {
 // box reference). Element outer boxes equal preset node boxes (border-box), placed at
 // instance x/y. Progress fill width = w * effective progress (exact float px).
 //
-// DOM-mirror text is an approximation, NOT preset text geometry: this page
-// centers real Consolas bold glyphs with CSS flex, while mountIR shapes text
-// with charAdvance+maxChars fixed slot geometry (computeTextSlotGeometry
-// centers the whole maxChars slot segment) using arial.ttf. Text placement /
-// advance differences of several px therefore come from the mirror itself
-// and must not be read as pure engine gaps in vsChrome ink/inkMass.
+// M297: DOM-mirror text now follows preset slot geometry. Each text node is
+// emitted as one absolutely-positioned span per character slot, positioned with
+// computeTextSlotGeometry (quadW/quadH/stepX/baseX/startY from the shared atlas
+// metrics: 24px font, 16x36 cells) instead of CSS-flex centering of the whole
+// string. mountIR centers the whole maxChars slot segment and anchors each
+// glyph at baseX + i*stepX, skipping code points outside the 0x20..0x7e atlas;
+// flex centering by actual string length shifted e.g. a single crown digit by
+// ~1 step (~11px) relative to the candidate. The DOM mirror keeps the same
+// Consolas bold font family the glyph atlas bakes with (ATLAS_FONT).
+// Vertical placement is calibrated in-page (see captureDomMirrorArm): spans
+// are nudged so their measured alphabetic baseline lands where the atlas quad
+// puts it (startY + (cellH/2+24*0.35)*scale).
+// M297 R1: text boxes collected under overflow:hidden ancestors (the cardTile
+// scissor wrapper and #stage) are clipped against every clipping ancestor's
+// rect in computeVsChromeMetrics; boxes with no visible intersection are
+// skipped and disclosed via clippedTextBoxes. getBoundingClientRect ignores
+// ancestor clipping, so without this the below-the-deck card levelTexts
+// (y>=612) pollute ink/inkMass with empty-rect artifacts and mask the
+// capacity pill / elixir bar in paint/blob.
 export function buildDomMirrorHtml({ bundle, instances, slotValuesByKey, viewport = VIEWPORT }) {
   const templateByName = new Map(bundle.templates.map((t) => [t.name, t]));
   const elementsForInstance = (inst) => {
@@ -324,10 +351,28 @@ export function buildDomMirrorHtml({ bundle, instances, slotValuesByKey, viewpor
       } else if (node.kind === 'text') {
         const textSlot = slots.find((s) => s.type === 'text');
         const text = textSlot && values[textSlot.name] !== undefined ? String(values[textSlot.name]) : String(node.text || '');
-        const align = node.align || 'center';
-        const justify = align === 'right' ? 'flex-end' : align === 'left' ? 'flex-start' : 'center';
+        const fontSize = finite(node.fontSize !== undefined ? node.fontSize : 20, `${node.id}.fontSize`);
+        // M297: per-slot spans at mountIR slot geometry (see header). Glyph
+        // codes outside the atlas range are skipped exactly like
+        // computeTextQuadsLocal, so slot indices stay aligned.
+        const geometry = computeTextSlotGeometry(
+          { ...node, fontSize },
+          FALLBACK_GLYPH_METRICS,
+          [left, top, width, height],
+        );
+        const colorCss = cssColor(node.textColor || [1, 1, 1, 1], `${node.id}.textColor`);
+        const glyphEls = [];
+        let slotIndex = 0;
+        for (let ci = 0; ci < text.length && slotIndex < geometry.maxChars; ci += 1) {
+          if (glyphSlotIndex(text.charCodeAt(ci)) < 0) continue;
+          const gx = geometry.xs[slotIndex];
+          glyphEls.push(
+            `<span data-glyph-slot="${slotIndex}" style="position:absolute;left:${px(gx - left, `${node.id}.glyphLeft`)};top:${px(geometry.startY - top, `${node.id}.glyphTop`)};width:${px(geometry.quadW, `${node.id}.quadW`)};height:${px(geometry.quadH, `${node.id}.quadH`)};display:flex;align-items:center;justify-content:center;font-family:Consolas,'Courier New',monospace;font-weight:bold;font-size:${px(fontSize, `${node.id}.fontSize`)};line-height:1;color:${colorCss};">${escapeHtmlText(text[ci])}</span>`,
+          );
+          slotIndex += 1;
+        }
         els.push(
-          `<div data-box-id="${inst.key}:${node.id}:text" data-box-kind="text" style="${base}display:flex;align-items:center;justify-content:${justify};font-family:Consolas,'Courier New',monospace;font-weight:bold;font-size:${px(node.fontSize || 20, `${node.id}.fontSize`)};line-height:1;color:${cssColor(node.textColor || [1, 1, 1, 1], `${node.id}.textColor`)};white-space:nowrap;">${escapeHtmlText(text)}</div>`,
+          `<div data-box-id="${inst.key}:${node.id}:text" data-box-kind="text" data-font-size-css="${fontSize}" data-slot-base-x="${geometry.baseX}" data-slot-start-y="${geometry.startY}" data-slot-quad-w="${geometry.quadW}" data-slot-quad-h="${geometry.quadH}" data-slot-step-x="${geometry.stepX}" data-slot-max-chars="${geometry.maxChars}" style="${base}color:${colorCss};overflow:visible;">${glyphEls.join('')}</div>`,
         );
       } else if (node.kind === 'ring') {
         // Outer rect holds the preset box exactly (this is the measured element).
@@ -364,6 +409,46 @@ export function buildDomMirrorHtml({ bundle, instances, slotValuesByKey, viewpor
 
 
 // --------------------------------------------------------------- box pairing
+
+// ------------------------------------------------------ clipping / calibration
+
+// Rect intersection in CSS px, [x, y, width, height] form. Returns the visible
+// overlap or null when there is none (touching edges count as no area).
+export function intersectRects(a, b) {
+  if (!Array.isArray(a) || a.length !== 4 || !Array.isArray(b) || b.length !== 4) return null;
+  if (!a.every(isFiniteNumber) || !b.every(isFiniteNumber)) return null;
+  const x0 = Math.max(a[0], b[0]);
+  const y0 = Math.max(a[1], b[1]);
+  const x1 = Math.min(a[0] + a[2], b[0] + b[2]);
+  const y1 = Math.min(a[1] + a[3], b[1] + b[3]);
+  if (!(x1 > x0 && y1 > y0)) return null;
+  return [x0, y0, x1 - x0, y1 - y0];
+}
+
+// Visible part of a textRect after intersecting every ancestor clipping rect
+// (CSS px, [x, y, w, h]). Returns null when the text is fully clipped away.
+export function clipVisibleRect(textRect, clipRects) {
+  if (!Array.isArray(textRect) || textRect.length !== 4 || !textRect.every(isFiniteNumber)) return null;
+  if (!(textRect[2] > 0 && textRect[3] > 0)) return null;
+  let visible = [...textRect];
+  if (Array.isArray(clipRects)) {
+    for (const clip of clipRects) {
+      visible = intersectRects(visible, clip);
+      if (!visible) return null;
+    }
+  }
+  return visible;
+}
+
+// DOM-mirror vertical calibration offset in stage space (R1 P2-3): target and
+// current baselines are both stage-relative, so the correction is independent
+// of the stage's viewport offset. spanTopCss is the span range top relative
+// to the stage; fontAscentCss is the canvas fontBoundingBoxAscent.
+export function computeVerticalCorrectionPx({ startY, atlasBaselineOffset, scale, spanTopCss, fontAscentCss }) {
+  const targetBaseline = finite(startY, 'startY') + finite(atlasBaselineOffset, 'atlasBaselineOffset') * finite(scale, 'scale');
+  const currentBaseline = finite(spanTopCss, 'spanTopCss') + finite(fontAscentCss, 'fontAscentCss');
+  return Math.round((targetBaseline - currentBaseline) * 100) / 100;
+}
 
 function normalizeRect(rect) {
   if (!Array.isArray(rect) || rect.length !== 4) return null;
@@ -631,19 +716,40 @@ export function computeVsChromeMetrics({ PNG, pixelmatch, candidatePath, goldenP
     throw new Error(`vsChrome dimension mismatch at DPR=${dpr}: candidate ${candidate.width}x${candidate.height} vs golden ${golden.width}x${golden.height}`);
   }
   const scale = candidate.width / VIEWPORT.width;
+  // R1 P2-1: a text box fully clipped by an overflow:hidden ancestor (the
+  // cardTile scissor wrapper / #stage) paints no glyphs in either image, so
+  // it must not enter ink/inkMass/paint masking at all. Visible tight rects
+  // are intersected with every clipping ancestor; fully clipped boxes are
+  // skipped and disclosed via clippedTextBoxes (count + ids). Text-content
+  // cross-checks elsewhere keep using the full textBoxes list.
+  const clippedTextBoxes = [];
+  const visibleTextBoxes = [];
+  for (const t of domEvidence.textBoxes) {
+    const hasTight = Array.isArray(t.textRect) && t.textRect.length === 4
+      && t.textRect.every(isFiniteNumber) && t.textRect[2] > 0 && t.textRect[3] > 0;
+    const baseRect = hasTight ? t.textRect : [t.x, t.y, t.width, t.height];
+    const visible = Array.isArray(t.clipRects) && t.clipRects.length > 0
+      ? clipVisibleRect(baseRect, t.clipRects)
+      : (Array.isArray(baseRect) && baseRect.every(isFiniteNumber) && baseRect[2] > 0 && baseRect[3] > 0 ? baseRect : null);
+    if (!visible) {
+      const fullyClipped = hasTight && Array.isArray(t.clipRects) && t.clipRects.length > 0;
+      clippedTextBoxes.push({ id: t.id, reason: fullyClipped ? 'fully-clipped by overflow:hidden ancestor' : 'invalid text rect' });
+      continue;
+    }
+    visibleTextBoxes.push({ ...t, visibleTextRect: visible, hasTightVisible: hasTight });
+  }
   // textRects must be the tight glyph rect (t.textRect * scale), matching the
   // official render-golden corpus (tight glyph boxes, not the element box).
   // The DOM text container box equals its pill/ring sibling box, so whitening
   // the container would mask real ring/pill differences. Container fallback
   // only when textRect is missing/invalid, disclosed via textRectFallbackCount.
   let textRectFallbackCount = 0;
-  const textNodes = domEvidence.textBoxes.map((t) => {
-    const hasTight = Array.isArray(t.textRect) && t.textRect.length === 4
-      && t.textRect.every(isFiniteNumber) && t.textRect[2] > 0 && t.textRect[3] > 0;
-    if (!hasTight) textRectFallbackCount += 1;
-    const rect = hasTight
-      ? [t.textRect[0] * scale, t.textRect[1] * scale, t.textRect[2] * scale, t.textRect[3] * scale]
-      : [t.x * scale, t.y * scale, t.width * scale, t.height * scale];
+  const textNodes = visibleTextBoxes.map((t) => {
+    if (!t.hasTightVisible) textRectFallbackCount += 1;
+    const rect = [
+      t.visibleTextRect[0] * scale, t.visibleTextRect[1] * scale,
+      t.visibleTextRect[2] * scale, t.visibleTextRect[3] * scale,
+    ];
     return { path: t.id, textRects: [rect] };
   });
   const paintBlob = computePaintBlob(candidate, golden, {
@@ -651,21 +757,16 @@ export function computeVsChromeMetrics({ PNG, pixelmatch, candidatePath, goldenP
     golden: { nodes: textNodes },
   });
   const inkResult = computeInkShift({ nodes: textNodes }, candidate, { referencePng: golden, text: true });
-  // Ink-mass line bands must cover the painted glyphs: x = textRect left, width =
-  // textRect width (the actual rendered text run), NOT the full container box.
-  // The baseline comes from the same canvas font metrics fixture the DOM evidence
-  // collected (actualBoundingBoxAscent), so the band tracks the glyph row.
-  const goldenNodes = domEvidence.textBoxes.map((t) => {
-    const glyphLeft = Array.isArray(t.textRect) && isFiniteNumber(t.textRect[0]) && isFiniteNumber(t.textRect[2]) && t.textRect[2] > 0
-      ? t.textRect[0] : t.x;
-    const glyphWidth = Array.isArray(t.textRect) && isFiniteNumber(t.textRect[2]) && t.textRect[2] > 0
-      ? t.textRect[2] : t.textWidthCss;
-    return {
-      path: t.id,
-      style: { fontSize: `${t.fontSizeCss * scale}px`, opacity: 1 },
-      lines: [{ x: glyphLeft * scale, baseline: t.baselineCss * scale, width: glyphWidth * scale, text: t.text }],
-    };
-  });
+  // Ink-mass line bands must cover the painted glyphs: x = visible textRect
+  // left, width = visible textRect width (the actual rendered text run), NOT
+  // the full container box. The baseline comes from the same canvas font
+  // metrics fixture the DOM evidence collected (fontBoundingBoxAscent), so the
+  // band tracks the glyph row.
+  const goldenNodes = visibleTextBoxes.map((t) => ({
+    path: t.id,
+    style: { fontSize: `${t.fontSizeCss * scale}px`, opacity: 1 },
+    lines: [{ x: t.visibleTextRect[0] * scale, baseline: t.baselineCss * scale, width: t.visibleTextRect[2] * scale, text: t.text }],
+  }));
   const inkMassResult = computeInkMass(goldenNodes, candidate, golden, { text: true });
   const textRectsCount = textNodes.reduce((n, node) => n + node.textRects.length, 0);
   return {
@@ -684,8 +785,10 @@ export function computeVsChromeMetrics({ PNG, pixelmatch, candidatePath, goldenP
     inkSamples: inkResult.samples,
     centroidWorst: inkResult.centroidWorst,
     textRectFallbackCount,
-    textRectShape: 'tight glyph rect (t.textRect * scale); container-box fallback only when tight rect missing/invalid (see textRectFallbackCount)',
-    note: 'paint/blob whiten tight DOM glyph textRects (pad=1) per official render-golden order; ink/inkMass computed on raw screenshots before masking. ink is in device px (official profileOf operates on screenshot pixels).',
+    clippedTextBoxes,
+    clippedTextBoxCount: clippedTextBoxes.length,
+    textRectShape: 'tight glyph rect clipped to visible ancestor overflow (visibleTextRect * scale); container-box fallback only when tight rect missing/invalid (see textRectFallbackCount); fully clipped boxes skipped (see clippedTextBoxes)',
+    note: 'paint/blob whiten tight DOM glyph textRects (pad=1) per official render-golden order; ink/inkMass computed on raw screenshots before masking. ink is in device px (official profileOf operates on screenshot pixels). Text boxes fully clipped by overflow:hidden ancestors (cardTile scissor / #stage) are skipped and disclosed via clippedTextBoxes so empty rects cannot manufacture ink shifts or mask pill/elixir differences.',
   };
 }
 
@@ -1001,7 +1104,7 @@ async function collectEnvironment(page) {
 }
 
 export const GOLDEN_KIND_DOM_MIRROR = 'dom-mirror';
-export const GOLDEN_SOURCE_DOM_MIRROR = 'runner-authored DOM mirror of the frozen preset scene, rendered by the local Chrome DOM engine in this run (same-browser synthetic reference); NOT the official golden corpus of docs/06 §2.1/§2.4 — the formal gate still requires an official golden on the same game source';
+export const GOLDEN_SOURCE_DOM_MIRROR = DOM_MIRROR_TEXT_GOLDEN_SOURCE;
 
 // Environment manifest values are DERIVED from the live run (process.platform,
 // os.arch(), the DPRs actually captured, the launch headless flag), never
@@ -1090,6 +1193,13 @@ async function captureMountirArm({ browser, origin, protoPath, dpr, scenario, sh
 
 // Official Chrome DOM mirror page: collect getBoundingClientRect boxes + text evidence,
 // screenshot the golden. Also proves the page itself renders (non-blank pixel probe).
+// M297 vertical calibration (in-page, before measuring): each per-slot span is
+// flex-centered inside its quad box, whose glyph baseline then follows the CSS
+// line box rather than the atlas quad. mountIR's candidate glyphs sit with
+// their alphabetic baseline at startY + (ATLAS_CELL_H/2 + 24*0.35)*scale (the
+// bake baseline scaled into the quad). The calibration nudges every span so
+// its measured canvas baseline (fontBoundingBoxAscent on the same font
+// string) lands on that target, then exposure continues unchanged.
 async function captureDomMirrorArm({ browser, origin, dpr, shotPath, elementsOutPath }) {
   const context = await browser.newContext({ viewport: { ...VIEWPORT }, deviceScaleFactor: dpr });
   const page = await context.newPage();
@@ -1099,10 +1209,53 @@ async function captureDomMirrorArm({ browser, origin, dpr, shotPath, elementsOut
   try {
     await page.goto(`${origin}/__m264-dom-mirror.html`, { waitUntil: 'load' });
     await page.waitForFunction(() => document.readyState === 'complete' && document.fonts.ready.then(() => true), null, { timeout: 30000 }).catch(() => {});
-    const evidence = await page.evaluate(async () => {
+    const evidence = await page.evaluate(async (calibration) => {
       await document.fonts.ready;
       const stage = document.getElementById('stage');
       const base = stage.getBoundingClientRect();
+      // M297 vertical calibration: nudge each slot span so its measured
+      // alphabetic baseline matches the atlas-quad baseline position.
+      const corrections = [];
+      {
+        const probe = document.createElement('canvas').getContext('2d');
+        for (const span of document.querySelectorAll('[data-glyph-slot]')) {
+          const holder = span.parentElement;
+          if (!holder) continue;
+          const fontSize = Number(holder.getAttribute('data-font-size-css') || 0)
+            || Number.parseFloat(getComputedStyle(span).fontSize) || 20;
+          const startY = Number(holder.getAttribute('data-slot-start-y') || NaN);
+          const quadH = Number(holder.getAttribute('data-slot-quad-h') || NaN);
+          if (!Number.isFinite(startY) || !Number.isFinite(quadH) || !(fontSize > 0)) continue;
+          probe.font = `bold ${fontSize}px Consolas, "Courier New", monospace`;
+          const ch = span.textContent || '';
+          const m = probe.measureText(ch);
+          // Font ascent is the baseline offset from the textRect top the
+          // engine paints (strut-based), whereas actualBoundingBoxAscent is
+          // the ink top of this single glyph. Using the ink ascent
+          // overshoots by the cap-height gap (~0.35*fontSize); the font
+          // ascent keeps the painted baseline on the atlas target.
+          const fontAscent = typeof m.fontBoundingBoxAscent === 'number' && Number.isFinite(m.fontBoundingBoxAscent)
+            ? m.fontBoundingBoxAscent : null;
+          if (fontAscent === null) continue;
+          const scale = fontSize / calibration.atlasFontSize;
+          const range = document.createRange();
+          range.selectNodeContents(span);
+          const gr = range.getBoundingClientRect();
+          if (!(gr.height > 0)) continue;
+          // R1 P2-3: both baselines in stage space (startY is stage-relative;
+          // the range top is converted with base.top). The in-page mirror of
+          // computeVerticalCorrectionPx keeps the two implementations from
+          // drifting apart; the shared helper is unit-tested in Node.
+          const targetBaseline = startY + calibration.atlasBaselineOffset * scale;
+          const currentBaseline = (gr.top - base.top) + fontAscent;
+          const dy = Math.round((targetBaseline - currentBaseline) * 100) / 100;
+          if (Math.abs(dy) >= 0.01) {
+            const curTop = Number.parseFloat(span.style.top) || 0;
+            span.style.top = `${curTop + dy}px`;
+            corrections.push({ slot: span.getAttribute('data-glyph-slot'), dy });
+          }
+        }
+      }
       const boxes = [];
       const textBoxes = [];
       for (const el of document.querySelectorAll('[data-box-id]')) {
@@ -1113,26 +1266,73 @@ async function captureDomMirrorArm({ browser, origin, dpr, shotPath, elementsOut
         boxes.push({ id, kind, rect, text: kind === 'text' ? el.textContent : undefined });
         if (kind === 'text') {
           const cs = getComputedStyle(el);
-          const fontSizeCss = parseFloat(cs.fontSize) || 16;
-          const range = document.createRange();
-          range.selectNodeContents(el);
-          const textRect = range.getBoundingClientRect();
-          let baselineCss = textRect.bottom - base.top;
+          // M297: the container carries no font-size (spans do); prefer the
+          // emitted data-font-size-css, fall back to the first span's
+          // computed size, then the container's for legacy shapes.
+          const firstSpan = el.querySelector('[data-glyph-slot]');
+          const fontSizeCss = Number(el.getAttribute('data-font-size-css') || NaN)
+            || (firstSpan ? Number.parseFloat(getComputedStyle(firstSpan).fontSize) : NaN)
+            || parseFloat(cs.fontSize) || 16;
+          // M297: tight rect is the union of the per-slot glyph range rects
+          // (mounted geometry), still a real DOM measurement — never the
+          // container box, so paint/blob stay sensitive to ring/pill bands
+          // outside the glyphs (P1-1 anti-masking kept).
+          let union = null;
+          for (const span of el.querySelectorAll('[data-glyph-slot]')) {
+            const sr = document.createRange();
+            sr.selectNodeContents(span);
+            const br = sr.getBoundingClientRect();
+            if (!(br.width > 0 && br.height > 0)) continue;
+            if (!union) union = { left: br.left, top: br.top, right: br.right, bottom: br.bottom };
+            else {
+              union.left = Math.min(union.left, br.left);
+              union.top = Math.min(union.top, br.top);
+              union.right = Math.max(union.right, br.right);
+              union.bottom = Math.max(union.bottom, br.bottom);
+            }
+          }
+          let textRect;
+          let baselineCss;
+          if (union) {
+            textRect = {
+              left: union.left, top: union.top,
+              width: union.right - union.left, height: union.bottom - union.top,
+              bottom: union.bottom,
+            };
+          } else {
+            const range = document.createRange();
+            range.selectNodeContents(el);
+            textRect = range.getBoundingClientRect();
+          }
+          baselineCss = textRect.bottom - base.top;
           try {
             const probe = document.createElement('canvas').getContext('2d');
-            probe.font = `${cs.fontWeight} ${fontSizeCss}px ${cs.fontFamily}`;
+            probe.font = `bold ${fontSizeCss}px Consolas, "Courier New", monospace`;
             const m = probe.measureText(el.textContent || '');
-            // Real baseline from Canvas2D font metrics: the flex-centered glyph run's
-            // bottom edge minus the actual descent approximates the alphabetic
-            // baseline; fall back to the textRect bottom when metrics are absent.
-            const ascent = typeof m.actualBoundingBoxAscent === 'number' && Number.isFinite(m.actualBoundingBoxAscent)
-              ? m.actualBoundingBoxAscent : null;
-            const descent = typeof m.actualBoundingBoxDescent === 'number' && Number.isFinite(m.actualBoundingBoxDescent)
-              ? m.actualBoundingBoxDescent : null;
-            if (ascent !== null && descent !== null && ascent + descent > 0) {
-              baselineCss = textRect.bottom - base.top - descent;
+            // Alphabetic baseline = tight-rect top + font ascent (the same
+            // strut measure the calibration used); fall back to the
+            // tight-rect bottom when font metrics are absent.
+            const fontAscent = typeof m.fontBoundingBoxAscent === 'number' && Number.isFinite(m.fontBoundingBoxAscent)
+              ? m.fontBoundingBoxAscent : null;
+            if (fontAscent !== null) {
+              baselineCss = textRect.top - base.top + fontAscent;
             }
           } catch {}
+          // R1 P2-1: ancestor clipping boxes (overflow:hidden ancestors up to
+          // #stage, stage-relative) so fully clipped text (e.g. below-deck
+          // card levelTexts outside the cardTile scissor) can be intersected
+          // away instead of polluting ink/inkMass/paint masking.
+          const clipRects = [];
+          for (let anc = el.parentElement; anc && anc !== document.body; anc = anc.parentElement) {
+            const csAnc = getComputedStyle(anc);
+            if (csAnc.overflow !== 'visible' || csAnc.overflowX !== 'visible' || csAnc.overflowY !== 'visible') {
+              const ar = anc.getBoundingClientRect();
+              if (ar.width > 0 && ar.height > 0) {
+                clipRects.push([ar.left - base.left, ar.top - base.top, ar.width, ar.height]);
+              }
+            }
+            if (anc.id === 'stage') break;
+          }
           textBoxes.push({
             id,
             x: rect[0], y: rect[1], width: rect[2] - rect[0], height: rect[3] - rect[1],
@@ -1140,12 +1340,37 @@ async function captureDomMirrorArm({ browser, origin, dpr, shotPath, elementsOut
             fontSizeCss,
             baselineCss,
             textWidthCss: (textRect.width > 0 ? textRect.width : r.width),
+            clipRects,
             textRect: [textRect.left - base.left, textRect.top - base.top, textRect.width, textRect.height],
+            slotGeometry: {
+              baseX: Number(el.getAttribute('data-slot-base-x')),
+              startY: Number(el.getAttribute('data-slot-start-y')),
+              quadW: Number(el.getAttribute('data-slot-quad-w')),
+              quadH: Number(el.getAttribute('data-slot-quad-h')),
+              stepX: Number(el.getAttribute('data-slot-step-x')),
+              maxChars: Number(el.getAttribute('data-slot-max-chars')),
+            },
           });
         }
       }
-      return { boxes, textBoxes, dprNow: window.devicePixelRatio || 1, innerWidth: window.innerWidth, innerHeight: window.innerHeight };
-    });
+      // R1 P2-1 (in-page): compute which text boxes are fully clipped so the
+      // disclosure travels with the arm (arms.dom), not only with vsChrome.
+      const clippedTextBoxesRaw = [];
+      for (const t of textBoxes) {
+        if (!Array.isArray(t.clipRects) || t.clipRects.length === 0) continue;
+        let visible = [...t.textRect];
+        for (const c of t.clipRects) {
+          const x0 = Math.max(visible[0], c[0]);
+          const y0 = Math.max(visible[1], c[1]);
+          const x1 = Math.min(visible[0] + visible[2], c[0] + c[2]);
+          const y1 = Math.min(visible[1] + visible[3], c[1] + c[3]);
+          visible = (x1 > x0 && y1 > y0) ? [x0, y0, x1 - x0, y1 - y0] : null;
+          if (!visible) break;
+        }
+        if (!visible) clippedTextBoxesRaw.push({ id: t.id, reason: 'fully-clipped by overflow:hidden ancestor', textRect: t.textRect, clipRects: t.clipRects });
+      }
+      return { boxes, textBoxes, dprNow: window.devicePixelRatio || 1, innerWidth: window.innerWidth, innerHeight: window.innerHeight, verticalCorrections: corrections, clippedTextBoxes: clippedTextBoxesRaw };
+    }, { atlasFontSize: ATLAS_FONT_SIZE, atlasBaselineOffset: ATLAS_BASELINE_OFFSET });
     await page.screenshot({ path: shotPath });
     if (elementsOutPath) fs.writeFileSync(elementsOutPath, `${JSON.stringify(evidence, null, 2)}\n`, 'utf8');
     return { ...evidence, pageErrors };
@@ -1223,7 +1448,7 @@ async function runCapture(args) {
       boxPairing: 'stable id `${componentKey}:${nodeId}[:track|:fill]`, glyph quads excluded (no DOM counterpart) disclosed via glyphExcluded; DOM text container boxes excluded from vector pairing disclosed via textReferenceExcluded; text content compared for real by compareTextContents (DOM textBoxes[].text vs mountIR getLogicalSlotValues text slots, node->slot mapping) and emitted as textMismatches',
       goldenKind: GOLDEN_KIND_DOM_MIRROR,
       goldenSource: GOLDEN_SOURCE_DOM_MIRROR,
-      domMirror: 'in-memory HTML rendered by official Chrome DOM engine; progress fill width = w*fround(p) via computeProgressFillRect; text = preset slot values centered by CSS flex in Consolas bold — an approximation of preset charAdvance/maxChars slot geometry with arial.ttf (see buildDomMirrorHtml header); vsChrome ink/inkMass differences partly stem from this mirror approximation, not pure engine gaps',
+      domMirror: 'in-memory HTML rendered by official Chrome DOM engine; progress fill width = w*fround(p) via computeProgressFillRect; text = preset slot values as per-character absolute spans positioned by computeTextSlotGeometry (quadW/quadH/stepX/baseX/startY, Consolas bold atlas font) with in-page baseline calibration to the atlas quad (M297; see buildDomMirrorHtml header). Text boxes fully clipped by overflow:hidden ancestors (#stage / cardTile scissor) paint no glyphs in either image and are skipped from ink/inkMass/paint masking, disclosed via per-DPR clippedTextBoxes (R1 P2-1); ink on the remaining painted text is the true residual (M297 R1 re-measure: <=0.68 DPR1 / <=1.41 DPR2 on visible text; the old 4.0/3.0 came from clipped empty rects).',
     },
     slot: null,
     perDpr: {},
@@ -1308,6 +1533,8 @@ async function runCapture(args) {
       entry.arms.dom = {
         boxes: domEvidence.boxes.length,
         textBoxes: domEvidence.textBoxes.length,
+        clippedTextBoxes: domEvidence.clippedTextBoxes ?? [],
+        clippedTextBoxCount: (domEvidence.clippedTextBoxes ?? []).length,
         dprNow: domEvidence.dprNow,
         screenshot: path.relative(outDir, domShot).split(path.sep).join('/'),
         screenshotSha256: sha256Hex(fs.readFileSync(domShot)),
@@ -1560,7 +1787,8 @@ async function runCapture(args) {
     `- fatalError: ${results.fatalError ? 'yes (see JSON)' : 'no'}`,
     `- allArmsCaptured: ${allArmsCaptured}; adapterOk: ${results.adapterOk}`,
     `- goldenKind: dom-mirror (runner-authored DOM mirror rendered by the local Chrome DOM engine this run; same-browser synthetic reference, NOT the official golden corpus of docs/06 §2.1/§2.4 — the formal gate still requires an official golden on the same game source; goldenProvenance in adapter input is the literal 'official-chrome' the adapter checks)`,
-    `- dom-mirror text approximation: CSS flex centers Consolas bold glyph runs, while mountIR uses charAdvance+maxChars fixed slot geometry with arial.ttf; vsChrome ink/inkMass differences partly come from this mirror approximation and must not be read as pure engine gaps`,
+    `- dom-mirror text geometry (M297): per-character absolute spans at preset slot geometry (computeTextSlotGeometry quadW/stepX/baseX/startY, Consolas bold atlas font) with in-page baseline calibration`,
+    `- clipped text boxes (R1 P2-1): text boxes fully clipped by overflow:hidden ancestors (#stage / cardTile scissor) paint no glyphs in either image and are skipped from ink/inkMass/paint masking; per-DPR counts and ids in results JSON (arms.dom.clippedTextBoxes, arms.vsChrome.clippedTextBoxes). The M297 first-pass ink 4.0/3.0 worst samples were such clipped empty rects; the painted-text residual measured on review was <=0.68 (DPR1) / <=1.41 (DPR2)`,
     `- text content cross-check: DOM textBoxes[].text vs mountIR getLogicalSlotValues text slots compared per node->slot mapping (compareTextContents); counts are measured, never hardcoded`,
     `- environment derivation: os/arch from process.platform/os.arch(), dprs = actually captured DPRs, renderScale = mountIR canvas backing width / viewport width (see results JSON environmentManifest.dprReadbacks)`,
     '',
@@ -1572,7 +1800,7 @@ async function runCapture(args) {
       const b = e.arms.box;
       const v = e.arms.vsChrome;
       const ir = e.arms.irVsOld;
-      return `- DPR${d}: box=${b ? `maxDelta=${b.maxBoxDelta} rectDiff=${b.rectDiffCount} onlyRef=${b.onlyReference} onlyAdapt=${b.onlyAdapted} compared=${b.compared} glyphExcluded=${b.glyphExcluded} textRefExcluded=${b.textReferenceExcluded ?? 'n/a'} textMis=${b.textMismatches} textCompared=${b.textCompared ?? 'n/a'}` : 'BLOCKED'}; vsChrome=${v ? `paint=${v.paint} blob=${v.blob} ink=${v.ink} inkMass=${v.inkMass} textRects=${v.textRectsCount} bands=${v.evaluatedInkMassBands} textRectFallback=${v.textRectFallbackCount ?? 'n/a'}` : 'BLOCKED'}; irVsOld=${ir ? `deltaGt4=${ir.deltaGt4} maxDelta=${ir.maxDelta} diffPixels=${ir.diffPixels}` : 'BLOCKED'}`;
+      return `- DPR${d}: box=${b ? `maxDelta=${b.maxBoxDelta} rectDiff=${b.rectDiffCount} onlyRef=${b.onlyReference} onlyAdapt=${b.onlyAdapted} compared=${b.compared} glyphExcluded=${b.glyphExcluded} textRefExcluded=${b.textReferenceExcluded ?? 'n/a'} textMis=${b.textMismatches} textCompared=${b.textCompared ?? 'n/a'}` : 'BLOCKED'}; vsChrome=${v ? `paint=${v.paint} blob=${v.blob} ink=${v.ink} inkMass=${v.inkMass} textRects=${v.textRectsCount} bands=${v.evaluatedInkMassBands} textRectFallback=${v.textRectFallbackCount ?? 'n/a'} clippedTextBoxes=${v.clippedTextBoxCount ?? 'n/a'}` : 'BLOCKED'}; irVsOld=${ir ? `deltaGt4=${ir.deltaGt4} maxDelta=${ir.maxDelta} diffPixels=${ir.diffPixels}` : 'BLOCKED'}`;
     }),
     '',
     '## Blockers',
