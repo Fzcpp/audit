@@ -95,13 +95,34 @@ function assertFiniteNumber(value, label) {
   return value;
 }
 
+function froundFinite(value, label) {
+  const rounded = Math.fround(value);
+  if (!Number.isFinite(rounded)) {
+    throw new TypeError(`${label}: expected finite number representable as float32, got ${String(value)}`);
+  }
+  return rounded;
+}
+
 function sameValue(a, b) {
   return Object.is(a, b) || a === b;
 }
 
+function assertFiniteRectComponents(flat, label = 'rects') {
+  for (let i = 0; i < flat.length; i += 1) {
+    if (!Number.isFinite(flat[i])) {
+      throw new TypeError(`${label}[${i}]: expected finite number, got ${String(flat[i])}`);
+    }
+  }
+  return flat;
+}
+
 function toF32Array(value, label = 'rects') {
   if (value == null) return new Float32Array(0);
-  if (Array.isArray(value) || ArrayBuffer.isView(value)) return Float32Array.from(value);
+  if (Array.isArray(value) || ArrayBuffer.isView(value)) {
+    for (let i = 0; i < value.length; i += 1) assertFiniteNumber(value[i], `${label}[${i}]`);
+    const out = Float32Array.from(value);
+    return assertFiniteRectComponents(out, `${label} (float32 overflow)`);
+  }
   if (isObject(value) && Array.isArray(value.rect)) {
     const out = new Float32Array(value.rect.length * 4);
     value.rect.forEach((r, i) => {
@@ -110,7 +131,7 @@ function toF32Array(value, label = 'rects') {
       out[i * 4 + 2] = r[2] !== undefined ? r[2] : (r.w !== undefined ? r.w : r.width);
       out[i * 4 + 3] = r[3] !== undefined ? r[3] : (r.h !== undefined ? r.h : r.height);
     });
-    return out;
+    return assertFiniteRectComponents(out, label);
   }
   throw new TypeError(`${label}: expected array or TypedArray of x,y,w,h values`);
 }
@@ -401,11 +422,28 @@ function extractResponseEntries(response, options = {}) {
     if (source.length < 4) {
       return { entries: [], fullSnapshot: options.forceFullSnapshot === true, hasBoxes: false, totalFrameBoxes: 0 };
     }
-    const flat = source instanceof Float32Array ? source : toF32Array(source);
+    const flat = toF32Array(source);
     const ids = response.boxIds || source.boxIds || options.nodeIds || null;
     return { entries: flatToEntries(flat, ids), fullSnapshot: options.forceFullSnapshot === true, hasBoxes: flat.length >= 4, totalFrameBoxes: flat.length >>> 2 };
   }
   return null;
+}
+
+function validateResponseRects(entriesResult) {
+  if (!entriesResult || !Array.isArray(entriesResult.entries)) return entriesResult;
+  for (let i = 0; i < entriesResult.entries.length; i += 1) {
+    const rect = entriesResult.entries[i] && entriesResult.entries[i].rect;
+    if (!Array.isArray(rect) || rect.length !== 4) {
+      throw new TypeError(`kernel response boxes[${i}]: expected rect with 4 components`);
+    }
+    for (let k = 0; k < 4; k += 1) {
+      assertFiniteNumber(rect[k], `kernel response boxes[${i}] rect[${k}]`);
+      if (!Number.isFinite(Math.fround(rect[k]))) {
+        throw new TypeError(`kernel response boxes[${i}] rect[${k}] (float32 overflow): expected finite number representable as float32, got ${String(rect[k])}`);
+      }
+    }
+  }
+  return entriesResult;
 }
 
 function flatToEntries(flat, ids) {
@@ -661,13 +699,20 @@ export class LayoutScheduler {
     this.l3Handler = typeof deps.l3Handler === 'function' ? deps.l3Handler : null;
     this.onL3Fallback = typeof deps.onL3Fallback === 'function' ? deps.onL3Fallback : null;
 
-    this.maxFlushIterations = Number.isInteger(deps.maxFlushIterations) && deps.maxFlushIterations > 0
-      ? deps.maxFlushIterations
-      : DEFAULT_MAX_FLUSH_ITERATIONS;
+    if (deps.maxFlushIterations !== undefined
+      && !(Number.isInteger(deps.maxFlushIterations) && deps.maxFlushIterations > 0)) {
+      throw new TypeError(`LayoutScheduler: maxFlushIterations must be a positive integer, got ${String(deps.maxFlushIterations)}`);
+    }
+    this.maxFlushIterations = deps.maxFlushIterations !== undefined ? deps.maxFlushIterations : DEFAULT_MAX_FLUSH_ITERATIONS;
     this.l3WindowMs = deps.l3WindowMs !== undefined ? assertFiniteNumber(deps.l3WindowMs, 'l3WindowMs') : DEFAULT_L3_WINDOW_MS;
-    this.l3MaxFallbacks = Number.isInteger(deps.l3MaxFallbacks) && deps.l3MaxFallbacks >= 1
-      ? deps.l3MaxFallbacks
-      : DEFAULT_L3_MAX_FALLBACKS;
+    if (this.l3WindowMs < 0) {
+      throw new TypeError(`LayoutScheduler: l3WindowMs must be non-negative, got ${this.l3WindowMs}`);
+    }
+    if (deps.l3MaxFallbacks !== undefined
+      && !(Number.isInteger(deps.l3MaxFallbacks) && deps.l3MaxFallbacks >= 1)) {
+      throw new TypeError(`LayoutScheduler: l3MaxFallbacks must be a positive integer, got ${String(deps.l3MaxFallbacks)}`);
+    }
+    this.l3MaxFallbacks = deps.l3MaxFallbacks !== undefined ? deps.l3MaxFallbacks : DEFAULT_L3_MAX_FALLBACKS;
 
     this.viewport = {
       width: 0,
@@ -792,8 +837,8 @@ export class LayoutScheduler {
       assertFiniteNumber(spec.cbH !== undefined ? spec.cbH : spec.cbHeight, 'cbH');
     }
 
-    const originX = Math.fround(assertFiniteNumber(pick(spec, ['originX'], 0), 'originX'));
-    const originY = Math.fround(assertFiniteNumber(pick(spec, ['originY'], 0), 'originY'));
+    const originX = froundFinite(assertFiniteNumber(pick(spec, ['originX'], 0), 'originX'), 'originX');
+    const originY = froundFinite(assertFiniteNumber(pick(spec, ['originY'], 0), 'originY'), 'originY');
     const width = spec.width !== undefined ? assertFiniteNumber(spec.width, 'width') : relativeRects[2];
     const height = spec.height !== undefined ? assertFiniteNumber(spec.height, 'height') : relativeRects[3];
 
@@ -802,8 +847,22 @@ export class LayoutScheduler {
     const cbH = spec.cbH !== undefined ? Number(spec.cbH) : (spec.cbHeight !== undefined ? Number(spec.cbHeight) : (this.viewport.initialized ? this.viewport.height : height));
     const textAdvancesKey = pick(spec, ['textAdvancesKey', 'advancesKey'], '');
     const metricsRev = spec.metricsRev !== undefined ? spec.metricsRev : (this.globalMetricsRev !== undefined ? this.globalMetricsRev : 0);
-    const rootPx = spec.rootPx !== undefined ? Number(spec.rootPx) : this.viewport.rootPx;
+    const rootPx = spec.rootPx !== undefined ? assertFiniteNumber(Number(spec.rootPx), 'rootPx') : this.viewport.rootPx;
     const viewportKey = spec.viewportKey !== undefined ? spec.viewportKey : this.viewport.key;
+
+    let nodeIds = spec.nodeIds ? Array.from(spec.nodeIds) : null;
+    if (nodeIds) {
+      const seenNodeIds = new Set();
+      for (const nodeId of nodeIds) {
+        if (nodeId === undefined || nodeId === null) {
+          throw new TypeError('registerInstance: nodeIds must not contain null/undefined entries');
+        }
+        if (seenNodeIds.has(nodeId)) {
+          throw new TypeError(`registerInstance: duplicate nodeId ${String(nodeId)}`);
+        }
+        seenNodeIds.add(nodeId);
+      }
+    }
 
     let supportsLocalLayout = spec.supportsLocalLayout;
     if (supportsLocalLayout === undefined) supportsLocalLayout = spec.canLocalLayout;
@@ -877,7 +936,7 @@ export class LayoutScheduler {
       treeDescriptor: spec.treeDescriptor !== undefined ? spec.treeDescriptor : (spec.fullPayload !== undefined ? spec.fullPayload : null),
       treeKey: spec.treeKey !== undefined ? spec.treeKey : undefined,
       fullDescriptor: spec.fullDescriptor !== undefined ? spec.fullDescriptor : (spec.fullPayload !== undefined ? spec.fullPayload : undefined),
-      nodeIds: spec.nodeIds ? Array.from(spec.nodeIds) : null,
+      nodeIds,
       localRectIndex: Number.isInteger(spec.localRectIndex) ? spec.localRectIndex : 0,
       boxCoordSpace: initialBoxCoordSpace,
       absoluteRects: new Float32Array(relativeRects.length),
@@ -896,6 +955,33 @@ export class LayoutScheduler {
       _extraG0Context: null,
     };
 
+    const prevRecord = this.records.has(instanceId) ? this.records.get(instanceId) : null;
+    const prevSnapshot = prevRecord ? {
+      inLayoutQueue: this.layoutQueue.has(instanceId),
+      inOriginQueue: this.originQueue.has(instanceId),
+      inFieldQueue: this.fieldQueue.has(instanceId),
+      inGeomQueue: this.geomQueue.has(instanceId),
+      circuit: this.circuits.has(instanceId) ? this.circuits.get(instanceId) : undefined,
+      hasCircuit: this.circuits.has(instanceId),
+      geometry: this.geometryStore && typeof this.geometryStore.get === 'function'
+        ? this.geometryStore.get(instanceId)
+        : undefined,
+      hasGeometry: this.geometryStore && typeof this.geometryStore.has === 'function'
+        ? this.geometryStore.has(instanceId)
+        : this.geometryStore && typeof this.geometryStore.get === 'function'
+          ? this.geometryStore.get(instanceId) !== undefined
+          : false,
+    } : null;
+    if (prevRecord) {
+      if (this.sessionAdapter && typeof this.sessionAdapter.releaseTreeKeyFor === 'function') {
+        try { this.sessionAdapter.releaseTreeKeyFor({ instanceId }); } catch {}
+      }
+      this.layoutQueue.delete(instanceId);
+      this.originQueue.delete(instanceId);
+      this.fieldQueue.delete(instanceId);
+      this.geomQueue.delete(instanceId);
+      this.circuits.delete(instanceId);
+    }
     this.records.set(instanceId, record);
     try {
       this._recomputeDepths();
@@ -907,16 +993,59 @@ export class LayoutScheduler {
       }
       this.geometryStore.set(instanceId, record);
     } catch (err) {
-      this.records.delete(instanceId);
-      this.circuits.delete(instanceId);
-      try { this._recomputeDepths(); } catch {}
-      if (this.geometryStore && typeof this.geometryStore.delete === 'function') {
-        try { this.geometryStore.delete(instanceId); } catch {}
+      if (prevRecord) {
+        this.records.set(instanceId, prevRecord);
+        if (prevSnapshot.inLayoutQueue) this.layoutQueue.set(instanceId, true); else this.layoutQueue.delete(instanceId);
+        if (prevSnapshot.inOriginQueue) this.originQueue.add(instanceId); else this.originQueue.delete(instanceId);
+        if (prevSnapshot.inFieldQueue) this.fieldQueue.add(instanceId); else this.fieldQueue.delete(instanceId);
+        if (prevSnapshot.inGeomQueue) this.geomQueue.add(instanceId); else this.geomQueue.delete(instanceId);
+        if (prevSnapshot.hasCircuit) this.circuits.set(instanceId, prevSnapshot.circuit); else this.circuits.delete(instanceId);
+        if (this.geometryStore && typeof this.geometryStore.set === 'function') {
+          if (prevSnapshot.hasGeometry) {
+            try { this.geometryStore.set(instanceId, prevSnapshot.geometry); } catch {}
+          } else if (typeof this.geometryStore.delete === 'function') {
+            try { this.geometryStore.delete(instanceId); } catch {}
+          }
+        }
+      } else {
+        this.records.delete(instanceId);
+        this.circuits.delete(instanceId);
+        if (this.geometryStore && typeof this.geometryStore.delete === 'function') {
+          try { this.geometryStore.delete(instanceId); } catch {}
+        }
       }
+      try { this._recomputeDepths(); } catch { /* keep original error; restored graph was acyclic before */ }
       throw err;
     }
-    this._writeAbsoluteInto(record);
+    try {
+      this._writeAbsoluteInto(record);
+    } catch (err) {
+      if (prevRecord) {
+        this.records.set(instanceId, prevRecord);
+        if (prevSnapshot.inLayoutQueue) this.layoutQueue.set(instanceId, true); else this.layoutQueue.delete(instanceId);
+        if (prevSnapshot.inOriginQueue) this.originQueue.add(instanceId); else this.originQueue.delete(instanceId);
+        if (prevSnapshot.inFieldQueue) this.fieldQueue.add(instanceId); else this.fieldQueue.delete(instanceId);
+        if (prevSnapshot.inGeomQueue) this.geomQueue.add(instanceId); else this.geomQueue.delete(instanceId);
+        if (prevSnapshot.hasCircuit) this.circuits.set(instanceId, prevSnapshot.circuit); else this.circuits.delete(instanceId);
+        if (this.geometryStore && typeof this.geometryStore.set === 'function') {
+          if (prevSnapshot.hasGeometry) {
+            try { this.geometryStore.set(instanceId, prevSnapshot.geometry); } catch {}
+          } else if (typeof this.geometryStore.delete === 'function') {
+            try { this.geometryStore.delete(instanceId); } catch {}
+          }
+        }
+      } else {
+        this.records.delete(instanceId);
+        this.circuits.delete(instanceId);
+        if (this.geometryStore && typeof this.geometryStore.delete === 'function') {
+          try { this.geometryStore.delete(instanceId); } catch {}
+        }
+      }
+      try { this._recomputeDepths(); } catch { /* keep original error; restored graph was acyclic before */ }
+      throw err;
+    }
     record.lastCommittedAbsRects.set(record.absoluteRects);
+    this._invalidateDescendantOrigins(record);
     return record;
   }
 
@@ -939,6 +1068,36 @@ export class LayoutScheduler {
       this.geometryStore.delete(instanceId);
     }
     this._recomputeDepths();
+    this._invalidateDescendantOrigins(null, instanceId);
+  }
+
+  _invalidateDescendantOrigins(ancestor, removedInstanceId = undefined) {
+    for (const item of this.records.values()) {
+      if (ancestor) {
+        if (item === ancestor || !this._isDescendantOf(item, ancestor)) continue;
+      } else if (item.parentInstanceId !== removedInstanceId && !this._hasMissingAncestor(item, removedInstanceId)) {
+        continue;
+      }
+      item.originDirty = true;
+      item.dirtyEpoch += 1;
+      this.originQueue.add(item.instanceId);
+      if (item.dirtyLevel < DIRTY_LAYOUT) this._syncDirtyLevel(item);
+      if (this.flushing) this.metrics.marksDuringFlush += 1;
+    }
+  }
+
+  _hasMissingAncestor(candidate, missingInstanceId) {
+    let current = candidate;
+    const seen = new Set();
+    while (current) {
+      if (seen.has(current.instanceId)) return false;
+      seen.add(current.instanceId);
+      const parentId = current.parentInstanceId;
+      if (parentId === missingInstanceId) return true;
+      if (parentId == null || !this.records.has(parentId)) return false;
+      current = this.records.get(parentId);
+    }
+    return false;
   }
 
   setParent(instanceId, parentInstanceId) {
@@ -1056,6 +1215,13 @@ export class LayoutScheduler {
     return record.dirtyLevel;
   }
 
+  _validateContextPatch(patch) {
+    if (!isObject(patch)) return;
+    if (hasOwn(patch, 'cbW') || hasOwn(patch, 'cbWidth')) assertFiniteNumber(Number(pick(patch, ['cbW', 'cbWidth'])), 'cbW');
+    if (hasOwn(patch, 'cbH') || hasOwn(patch, 'cbHeight')) assertFiniteNumber(Number(pick(patch, ['cbH', 'cbHeight'])), 'cbH');
+    if (hasOwn(patch, 'rootPx')) assertFiniteNumber(Number(patch.rootPx), 'rootPx');
+  }
+
   markStyleChange(instanceId, change = {}) {
     if (!isObject(change)) throw new TypeError('markStyleChange: change must be an object');
     const record = this._requireInstance(instanceId);
@@ -1066,6 +1232,9 @@ export class LayoutScheduler {
       kind = 'field';
     }
 
+    this._validateContextPatch(change);
+    if (isPlainObject(change.context)) this._validateContextPatch(change.context);
+    if (isPlainObject(change.patch)) this._validateContextPatch(change.patch);
     this._applyContextFields(record, change);
     if (isPlainObject(change.context)) {
       this._applyContextFields(record, change.context);
@@ -1149,9 +1318,11 @@ export class LayoutScheduler {
   markLayout(instanceId, ops = null, extra = {}) {
     const record = this._requireInstance(instanceId);
     record._retainedFailedOps = [];
-    if (ops == null) {
-      record.pendingDeltaOps = [];
-      record.pendingInvalidation = null;
+    if (ops == null && !hasOwn(extra, 'ops')) {
+      if (record.faulted) {
+        record.pendingDeltaOps = [];
+        record.pendingInvalidation = null;
+      }
     }
     record._opsContaminatedByFailure = false;
     return this.markStyleChange(instanceId, Object.assign({}, extra, { kind: 'layout', ops }));
@@ -1171,6 +1342,7 @@ export class LayoutScheduler {
 
   setDependencies(instanceId, context = {}) {
     const record = this._requireInstance(instanceId);
+    this._validateContextPatch(context);
     this._applyContextFields(record, context);
     return record;
   }
@@ -1246,8 +1418,8 @@ export class LayoutScheduler {
     const record = this._requireInstance(instanceId);
     assertFiniteNumber(x, 'setOrigin.x');
     assertFiniteNumber(y, 'setOrigin.y');
-    const nextX = Math.fround(x);
-    const nextY = Math.fround(y);
+    const nextX = froundFinite(x, 'setOrigin.x');
+    const nextY = froundFinite(y, 'setOrigin.y');
     if ((record.originX === nextX) && (record.originY === nextY)) return false;
     record.originX = nextX;
     record.originY = nextY;
@@ -1474,7 +1646,7 @@ export class LayoutScheduler {
     for (const id of this.originQueue) {
       const record = this.records.get(id);
       if (!record || inLayout.has(id)) continue;
-      if (!record.faulted && (record.dirtyMask & MASK_LAYOUT) !== 0) continue;
+      if (!record.faulted && !record.needsLayoutRetry && (record.dirtyMask & MASK_LAYOUT) !== 0) continue;
       if (record.originDirty) originItems.push(record);
     }
     originItems.sort(compareByDepthThenInsertion);
@@ -1712,10 +1884,10 @@ export class LayoutScheduler {
 
   _processFieldOnly(record, reason) {
     const startFieldEpoch = record.dirtyEpoch;
+    this._writeAbsoluteInto(record);
     record.dirtyMask &= ~MASK_FIELD;
     this.metrics.fieldOnlySkips += 1;
     this.tierCounts.l1 += 1;
-    this._writeAbsoluteInto(record);
     record.lastFlushReason = reason;
     this._finishNonLayoutItem(record, startFieldEpoch, false);
     this._emitCommit(record, { kind: 'field', tier: 'L1', reason, kernelSteps: 0 });
@@ -1724,10 +1896,10 @@ export class LayoutScheduler {
 
   _processGeomOnly(record, reason) {
     const startGeomEpoch = record.dirtyEpoch;
+    this._writeAbsoluteInto(record);
     record.dirtyMask &= ~MASK_GEOM;
     this.metrics.geomOnlySkips += 1;
     this.tierCounts.l1 += 1;
-    this._writeAbsoluteInto(record);
     record.lastCommittedAbsRects.set(record.absoluteRects);
     record.lastFlushReason = reason;
     this._finishNonLayoutItem(record, startGeomEpoch, false);
@@ -1737,14 +1909,15 @@ export class LayoutScheduler {
 
   _processOriginOnly(record, reason) {
     const prevAbs = new Float32Array(record.absoluteRects);
+    const retryPending = record.needsLayoutRetry === true && (record.dirtyMask & MASK_LAYOUT) !== 0;
+    this._writeAbsoluteInto(record);
     record.originDirty = false;
     record.committedOriginX = record.originX;
     record.committedOriginY = record.originY;
 
-    record.dirtyMask &= ~MASK_GEOM;
+    if (!retryPending) record.dirtyMask &= ~MASK_GEOM;
     this.metrics.originOnlyFlushes += 1;
     this.tierCounts.l1 += 1;
-    this._writeAbsoluteInto(record);
     const diff = compareRects(prevAbs, record.absoluteRects);
     record.lastCompare = diff;
     record.lastCommittedAbsRects.set(record.absoluteRects);
@@ -1752,7 +1925,7 @@ export class LayoutScheduler {
 
     this._emitCommit(record, { kind: 'origin', tier: 'G0', reason, kernelSteps: 0, diff });
     this._syncDirtyLevel(record);
-    if ((record.dirtyMask & MASK_GEOM) !== 0) this.geomQueue.add(record.instanceId);
+    if (!retryPending && (record.dirtyMask & MASK_GEOM) !== 0) this.geomQueue.add(record.instanceId);
   }
 
   _finishNonLayoutItem(record, startEpoch, clearOrigin) {
@@ -1773,13 +1946,14 @@ export class LayoutScheduler {
   _writeAbsoluteInto(record) {
     const eff = this._computeEffectiveOrigin(record);
     const n = record.relativeRects.length;
-    if (record.absoluteRects.length !== n) record.absoluteRects = new Float32Array(n);
+    const next = new Float32Array(n);
     for (let i = 0; i < n; i += 4) {
-      record.absoluteRects[i] = Math.fround(record.relativeRects[i] + eff.x);
-      record.absoluteRects[i + 1] = Math.fround(record.relativeRects[i + 1] + eff.y);
-      record.absoluteRects[i + 2] = record.relativeRects[i + 2];
-      record.absoluteRects[i + 3] = record.relativeRects[i + 3];
+      next[i] = froundFinite(record.relativeRects[i] + eff.x, `absoluteRects[${i}] (float32 overflow)`);
+      next[i + 1] = froundFinite(record.relativeRects[i + 1] + eff.y, `absoluteRects[${i + 1}] (float32 overflow)`);
+      next[i + 2] = record.relativeRects[i + 2];
+      next[i + 3] = record.relativeRects[i + 3];
     }
+    record.absoluteRects = next;
   }
 
   _processLayoutRecord(record, reason) {
@@ -2276,6 +2450,8 @@ export class LayoutScheduler {
 
   _applyKernelBoxes(record, response, info = {}) {
     const prevAbs = new Float32Array(record.absoluteRects);
+    const prevRelativeRects = record.relativeRects;
+    const prevNodeIds = record.nodeIds;
     const kind = info.kind || 'delta';
 
     if (!isObject(response)) return false;
@@ -2303,6 +2479,7 @@ export class LayoutScheduler {
       };
     }
 
+    validateResponseRects(entriesResult);
     if (!entriesResult) {
       return false;
     }
@@ -2317,7 +2494,11 @@ export class LayoutScheduler {
 
     const normalizeRectToRelative = (r) => {
       if (!isScreenAbsolute) return [r[0], r[1], r[2], r[3]];
-      return [Math.fround(r[0] - eff.x), Math.fround(r[1] - eff.y), r[2], r[3]];
+      return [
+        froundFinite(r[0] - eff.x, 'kernel response normalized x (float32 overflow)'),
+        froundFinite(r[1] - eff.y, 'kernel response normalized y (float32 overflow)'),
+        r[2], r[3],
+      ];
     };
 
     const isFullSnapshot = entriesResult.fullSnapshot === true || kind === 'full';
@@ -2343,7 +2524,17 @@ export class LayoutScheduler {
       }
       return false;
     }
+    // Entries are about to overwrite record.relativeRects; any later overflow
+    // (normalization or absolute write) must leave the previous boxes intact.
+    const rollbackKernelBoxes = () => {
+      record.relativeRects = prevRelativeRects;
+      record.absoluteRects = prevAbs;
+      record.nodeIds = prevNodeIds;
+    };
 
+    let pendingNodeIds = null;
+    let appliedEntries = false;
+    try {
     const byId = new Map();
     let hasIds = true;
     for (let i = 0; i < entriesResult.entries.length; i += 1) {
@@ -2373,7 +2564,7 @@ export class LayoutScheduler {
         }
         record.relativeRects = flat;
         if (!record.nodeIds && hasIds) {
-          record.nodeIds = entriesResult.entries.map((e) => e.id);
+          pendingNodeIds = entriesResult.entries.map((e) => e.id);
         }
       }
     } else {
@@ -2425,8 +2616,14 @@ export class LayoutScheduler {
       if (applied === 0) return false;
       record.relativeRects = next;
     }
+    appliedEntries = true;
 
     this._writeAbsoluteInto(record);
+    } catch (err) {
+      if (appliedEntries || record.relativeRects !== prevRelativeRects) rollbackKernelBoxes();
+      throw err;
+    }
+    if (pendingNodeIds) record.nodeIds = pendingNodeIds;
     record.lastCompare = compareAbsRectLists(prevAbs, record.absoluteRects);
     return true;
   }
@@ -2496,12 +2693,12 @@ export class LayoutScheduler {
   }
 
   _commitOriginLocallyForRead(record) {
+    this._writeAbsoluteInto(record);
     record.originDirty = false;
     record.committedOriginX = record.originX;
     record.committedOriginY = record.originY;
     this.originQueue.delete(record.instanceId);
     if (!record.faulted && record.dirtyLevel < DIRTY_GEOM) record.dirtyMask &= ~MASK_GEOM;
-    this._writeAbsoluteInto(record);
     record.lastCommittedAbsRects.set(record.absoluteRects);
   }
 
