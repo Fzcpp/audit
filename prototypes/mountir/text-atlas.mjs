@@ -29,6 +29,14 @@
 // sub-segment timers run only when a segments record is actually requested. Advance values,
 // cell origins, fillText coordinates, baked-slot accounting and the boot boundary are
 // unchanged; see test/mountir-kernel/m279-atlas-bake.test.mjs.
+// M324: canvas measureText (in the bold 48px Consolas atlas face) stays the default source
+// of metrics.advances: the boot FontShaper is opened on a different face (system Arial),
+// and Chrome 159 probe shows 0/95 ASCII advances equal the atlas face while a FontShaper
+// opened on Consolas matches 95/95 bit-for-bit (24..48px). bakeGlyphsIntoAtlas therefore
+// accepts an explicit opt-in metrics.advanceSource (function / advanceFor / getAdvance /
+// Map) whose finite non-negative values replace ctx.measureText for those glyphs; invalid
+// or missing values fall back to canvas measureText per glyph and are counted honestly.
+// See test/mountir-kernel/m324-atlas-advance-source.test.mjs.
 
 export const ATLAS_FIRST_CODE = 0x20;
 export const ATLAS_LAST_CODE = 0x7e;
@@ -497,6 +505,44 @@ export function ensureNativeGlyphPages(glyphMetrics, { bundle, instancesData } =
   return state.plan;
 }
 
+// M324: resolve an opt-in external advance source (an atlas-face FontShaper/provider, a
+// Map<codePoint, advance> or a function) into a per-glyph reader. Any missing/ambiguous
+// source resolves to null so the canvas measureText path stays the fail-safe default.
+function resolveAdvanceSourceReader(source) {
+  if (source === undefined || source === null) return null;
+  try {
+    if (typeof source === 'function') {
+      return (codePoint, ch) => source(codePoint, ch);
+    }
+    if (typeof source.advanceFor === 'function') {
+      const fn = source.advanceFor.bind(source);
+      return (codePoint) => fn(codePoint, ATLAS_FONT_SIZE);
+    }
+    if (typeof source.getAdvance === 'function') {
+      const fn = source.getAdvance.bind(source);
+      return (codePoint) => fn(codePoint);
+    }
+    if (typeof source.get === 'function') {
+      const fn = source.get.bind(source);
+      return (codePoint) => fn(codePoint);
+    }
+  } catch {
+    return null;
+  }
+  return null;
+}
+
+function readSourceAdvance(reader, codePoint, ch) {
+  if (!reader) return null;
+  try {
+    const value = reader(codePoint, ch);
+    if (typeof value !== 'number' || !Number.isFinite(value) || value < 0) return null;
+    return value === 0 ? 0 : value;
+  } catch {
+    return null;
+  }
+}
+
 export function bakeGlyphsIntoAtlas(ctx, metrics, codePoints, segmentsOut = null) {
   if (!ctx) throw new Error('bakeGlyphsIntoAtlas: 2D context is required');
   if (!metrics || !metrics.advances) throw new Error('bakeGlyphsIntoAtlas: glyph metrics table is required');
@@ -520,9 +566,16 @@ export function bakeGlyphsIntoAtlas(ctx, metrics, codePoints, segmentsOut = null
       seg.fillTextMs = 0;
       seg.glyphCount = 0;
     }
-    return { bakedSlots: [], pageCells: [], measureTextCalls: 0, bakeMs: 0, measureTextMs: 0, fillTextMs: 0 };
+    return { bakedSlots: [], pageCells: [], measureTextCalls: 0, advanceSourceCalls: 0, bakeMs: 0, measureTextMs: 0, fillTextMs: 0 };
   }
   const tBake0 = seg ? perfNow() : 0;
+  let rawAdvanceSource;
+  try {
+    rawAdvanceSource = metrics.advanceSource;
+  } catch {
+    rawAdvanceSource = undefined;
+  }
+  const advanceReader = resolveAdvanceSourceReader(rawAdvanceSource);
   // M279: ctx.font (and the other bake state) is configured at most once per context.
   // The read-back check also covers contexts whose state was changed between bakes
   // (e.g. by unrelated drawing on this atlas ctx; the mountir scratch canvas keeps its
@@ -537,17 +590,24 @@ export function bakeGlyphsIntoAtlas(ctx, metrics, codePoints, segmentsOut = null
   }
   const baked = [];
   let measureTextCalls = 0;
+  let advanceSourceCalls = 0;
   let measureMs = 0;
   let fillMs = 0;
   for (const codePoint of pending) {
     const slotIndex = glyphSlotIndex(codePoint);
     const ch = String.fromCharCode(codePoint);
-    measureTextCalls += 1;
-    let tm0 = 0;
-    if (seg) tm0 = perfNow();
-    const measured = ctx.measureText(ch);
-    if (seg) measureMs += perfNow() - tm0;
-    metrics.advances[slotIndex] = measured.width;
+    let advance = readSourceAdvance(advanceReader, codePoint, ch);
+    if (advance !== null) {
+      advanceSourceCalls += 1;
+    } else {
+      measureTextCalls += 1;
+      let tm0 = 0;
+      if (seg) tm0 = perfNow();
+      const measured = ctx.measureText(ch);
+      if (seg) measureMs += perfNow() - tm0;
+      advance = measured.width;
+    }
+    metrics.advances[slotIndex] = advance;
     const origin = glyphCellOrigin(slotIndex);
     const cx = origin.x + ATLAS_CELL_W / 2;
     const baselineY = origin.y + ATLAS_RASTER_BASELINE;
@@ -559,6 +619,7 @@ export function bakeGlyphsIntoAtlas(ctx, metrics, codePoints, segmentsOut = null
     baked.push(slotIndex);
   }
   metrics.measureTextCallsAtBuild = (metrics.measureTextCallsAtBuild || 0) + measureTextCalls;
+  if (advanceSourceCalls > 0) metrics.advanceSourceCallsAtBuild = (metrics.advanceSourceCallsAtBuild || 0) + advanceSourceCalls;
   const nativeCells = [];
   const nativeState = metrics.nativePagesState;
   if (nativeState && nativeState.pages && nativeState.pages.size > 0 && typeof ctx.fillText === 'function') {
@@ -583,6 +644,7 @@ export function bakeGlyphsIntoAtlas(ctx, metrics, codePoints, segmentsOut = null
     bakedSlots: baked,
     pageCells: nativeCells,
     measureTextCalls,
+    advanceSourceCalls,
     bakeMs: seg ? seg.bakeMs : 0,
     measureTextMs: seg ? seg.measureTextMs : 0,
     fillTextMs: seg ? seg.fillTextMs : 0,
@@ -621,6 +683,10 @@ export function buildGlyphAtlas(codePoints, options = {}) {
     atlasHeight,
     precomputedNativePlan: nativePlan,
   };
+  // M324: only an explicit options.advanceSource activates the measureText-free path;
+  // default metrics keep the exact pre-M324 shape and always measure with canvas.
+  const advanceSource = options && options.advanceSource !== undefined ? options.advanceSource : undefined;
+  if (advanceSource !== undefined) metrics.advanceSource = advanceSource;
   // M318: expose the atlas surface + device DPR to draw-plan/ensureNativeGlyphPages
   // so native pages can bake into this canvas before mountir uploads it.
   metrics.atlasCanvas = canvas;
