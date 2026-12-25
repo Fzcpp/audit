@@ -9,7 +9,7 @@
 #   scope-guard     读取 PR diff 文件清单与 PR 正文 Scope 段，超出声明 scope 或混入污染类文件直接失败。
 #   directed-tests  按改动路径映射到对应 test/ 子目录，单进程（--test-concurrency=1）执行，透传真实退出码；无映射跑 smoke。
 #
-# 路径过滤：仅 src/**、tools/**、test/**、.github/**、crates/**、kernel/** 触发（纯 docs/reports 变更不在本门范围，避免无关 PR 全量空跑）。
+# 路径过滤：src/**、tools/**、test/**、.github/**、crates/**、kernel/**、docs/** 触发（含纯 docs-only PR：必需检查 scope-guard + directed-tests（unmapped→smoke）须出现且全绿才能合入，避免 docs-only PR 永不触发必需检查无法合并；纯 reports/** 仍不触发）。
 # 注意：路径过滤在本文件写内层仓根相对形式（src/** 等）。若 workflows/ 被同步到外层 tower 仓的 audit/ 前缀之下，
 # 需保持触发过滤与仓库根一致；第一阶段以同步到内层仓 Fzcpp/audit 为准（路径写法依据见 tools/pr-gate/README.md）。
 
@@ -26,6 +26,7 @@ on:
       - '.github/**'
       - 'crates/**'
       - 'kernel/**'
+      - 'docs/**'
 
 permissions:
   contents: read

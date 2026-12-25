@@ -14,7 +14,7 @@
 | --- | --- |
 | `.github/pull_request_template.md` | PR 必填项：mission 编号、scope 路径、基线 commit、定向测试命令与真实退出码、硬门未改声明、证据分层标签【代码实证】【估算/推断】【未证实待验】 |
 | `.github/CODEOWNERS` | 按 `src/`、`tools/`、`test/`、`crates/`、`kernel/`、`.github/` 分工占位，owner 用 `@Fzcpp` |
-| `.github/workflows/pr-gate.yml` | 触发 `pull_request` 到 `main` 与 `release/**`（GitLab Flow release-branch 模型）；`scope-guard` 与 `directed-tests` 两个 job；路径过滤避免无关 PR 全量空跑 |
+| `.github/workflows/pr-gate.yml` | 触发 `pull_request` 到 `main` 与 `release/**`（GitLab Flow release-branch 模型）；`scope-guard` 与 `directed-tests` 两个 job；路径过滤含 `src/**`、`tools/**`、`test/**`、`.github/**`、`crates/**`、`kernel/**`、`docs/**`（含 docs-only PR 也跑两 job，`docs/**` 无测试映射时走 `unmapped→smoke` 兜底，确保必需检查出现且全绿才能合入）；纯 `reports/**` 仍不触发 |
 | `tools/pr-gate/scope-check.mjs` | 纯 Node scope-guard：比对 PR diff 文件清单与 PR 正文 Scope 段（或 `--scope` 入参），超出声明 scope 或混入污染类文件直接失败（退出码 1） |
 | `tools/pr-gate/directed-tests.mjs` | 纯 Node 定向测试：按改动路径映射到对应 `test/` 子目录单进程执行，透传子进程真实退出码；无映射时跑 `test/smoke.test.mjs` 兜底 |
 | `test/pr-gate/*.test.mjs` | 上述两个脚本的单测（超 scope、映射缺失、正常三类用例）；`node --test` 自动发现，不改 `package.json` |
