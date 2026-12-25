@@ -168,10 +168,24 @@ enum CachedLength {
     Ch(f32),
 }
 
+#[inline(never)]
 fn cached_length(raw: &str) -> CachedLength {
     if raw.is_empty() || raw == "auto" || raw == "none" || raw == "normal" {
         return CachedLength::Known(None);
     }
+    let last = raw.as_bytes()[raw.len() - 1];
+    if last == b'%' || last == b'm' || last == b'h' {
+        return cached_length_suffix(raw);
+    }
+    if raw.contains('%') || style::contains_sub(raw, "em") || style::contains_ch_unit(raw) {
+        CachedLength::Dynamic
+    } else {
+        CachedLength::Known(style::resolved(raw, 0.0, 0.0, 0.0))
+    }
+}
+
+#[inline(never)]
+fn cached_length_suffix(raw: &str) -> CachedLength {
     if let Some(number) = raw.strip_suffix('%') {
         return match number.trim().parse::<f32>() {
             Ok(value) => CachedLength::Percent(value),

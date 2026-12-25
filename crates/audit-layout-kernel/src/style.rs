@@ -226,6 +226,15 @@ pub fn eval_math(expr: &str, basis: f32, font: f32, ch: f32) -> f32 {
 fn resolved_single(token: &str, basis: f32, font: f32, ch: f32) -> Option<f32> {
     let text = token.trim();
     if text.is_empty() { return None; }
+    let last = text.as_bytes()[text.len() - 1];
+    if last == b'%' || last == b'm' || last == b'h' {
+        return resolved_single_suffix(text, basis, font, ch);
+    }
+    length(text)
+}
+
+#[inline(never)]
+fn resolved_single_suffix(text: &str, basis: f32, font: f32, ch: f32) -> Option<f32> {
     if let Some(number) = text.strip_suffix('%') {
         return number.trim().parse::<f32>().ok().map(|value| basis * value / 100.0);
     }

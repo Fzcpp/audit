@@ -494,10 +494,16 @@ impl SessionTree {
 
     fn sorted_live_slots(&mut self) -> &[usize] {
         if self.live_order_dirty {
-            self.live_slots.sort_unstable();
-            self.live_order_dirty = false;
+            self.sort_live_slots_cold();
         }
         self.live_slots.as_slice()
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn sort_live_slots_cold(&mut self) {
+        self.live_slots.sort_unstable();
+        self.live_order_dirty = false;
     }
 
     fn validate_tree(&self) -> bool {

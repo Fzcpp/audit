@@ -176,10 +176,16 @@ struct StyleLengths {
     text_indent: CachedLength,
 }
 
+#[inline(never)]
 fn cached_edge_value(raw: &str, ch_width: f32) -> Option<f32> {
     if raw.is_empty() {
         return Some(0.0);
     }
+    cached_edge_value_nonempty(raw, ch_width)
+}
+
+#[inline(never)]
+fn cached_edge_value_nonempty(raw: &str, ch_width: f32) -> Option<f32> {
     if raw.contains('%') || style::contains_sub(raw, "em") || style::contains_ch_unit(raw) {
         return None;
     }
@@ -722,6 +728,13 @@ fn fs_push_quote(out: &mut String, text: &str) {
     out.push('"');
 }
 
+#[inline(never)]
+fn fs_push_raw_pair(out: &mut String, raw: &str) {
+    out.push_str("[\"raw\",");
+    fs_push_quote(out, raw);
+    out.push(']');
+}
+
 fn fs_push_str_array(out: &mut String, items: &[String]) {
     out.push('[');
     for (index, item) in items.iter().enumerate() {
@@ -740,11 +753,7 @@ fn fs_push_tagged_bits(out: &mut String, tag: &str, field: &FsField<u32>) {
             crate::style::push_u32_dec(out, *bits);
             out.push(']');
         }
-        FsField::Raw(raw) => {
-            out.push_str("[\"raw\",");
-            fs_push_quote(out, raw);
-            out.push(']');
-        }
+        FsField::Raw(raw) => fs_push_raw_pair(out, raw),
     }
 }
 
@@ -755,11 +764,7 @@ fn fs_push_weight_rep(out: &mut String, field: &FsField<u16>) {
             crate::style::push_u32_dec(out, *weight as u32);
             out.push(']');
         }
-        FsField::Raw(raw) => {
-            out.push_str("[\"raw\",");
-            fs_push_quote(out, raw);
-            out.push(']');
-        }
+        FsField::Raw(raw) => fs_push_raw_pair(out, raw),
     }
 }
 
@@ -776,22 +781,14 @@ fn fs_push_style_rep(out: &mut String, field: &FsStyleField) {
                 out.push_str("[\"o\"]");
             }
         }
-        _ => {
-            out.push_str("[\"raw\",");
-            fs_push_quote(out, &field.raw);
-            out.push(']');
-        }
+        _ => fs_push_raw_pair(out, &field.raw),
     }
 }
 
 fn fs_push_keyword_rep(out: &mut String, field: &FsField<String>) {
     match field {
         FsField::Value(value) => fs_push_quote(out, value),
-        FsField::Raw(raw) => {
-            out.push_str("[\"raw\",");
-            fs_push_quote(out, raw);
-            out.push_str("]");
-        }
+        FsField::Raw(raw) => fs_push_raw_pair(out, raw),
     }
 }
 
@@ -812,11 +809,7 @@ fn fs_push_feature_rep(out: &mut String, field: &FsField<Vec<(String, String)>>)
             }
             out.push(']');
         }
-        FsField::Raw(raw) => {
-            out.push_str("[\"raw\",");
-            fs_push_quote(out, raw);
-            out.push(']');
-        }
+        FsField::Raw(raw) => fs_push_raw_pair(out, raw),
     }
 }
 
@@ -852,11 +845,28 @@ fn font_signature_inputs(style: &CompiledStyle) -> [&str; 19] {
     inputs[10] = style.get(Field::FontKerning);
     inputs[11] = style.get(Field::Direction);
     if style.has_extra_keys {
-        for (slot, key) in inputs[12..].iter_mut().zip(FONT_SIGNATURE_EXTRA_KEYS) {
-            *slot = style.raw(key);
-        }
+        inputs[12..].copy_from_slice(&font_signature_extra_inputs(style));
     }
     inputs
+}
+
+#[inline(never)]
+fn font_signature_extra_inputs<'a>(style: &'a CompiledStyle) -> [&'a str; 7] {
+    let mut extra: [&str; 7] = [""; 7];
+    for (slot, key) in extra.iter_mut().zip(FONT_SIGNATURE_EXTRA_KEYS) {
+        *slot = style.raw(key);
+    }
+    extra
+}
+
+#[inline(never)]
+fn fs_fingerprint_chunks(bytes: &[u8], mut hash: u64) -> u64 {
+    for chunk in bytes.chunks_exact(8) {
+        let word = u64::from_le_bytes(chunk.try_into().unwrap());
+        hash ^= word;
+        hash = hash.wrapping_mul(0x94d049bb133111eb).rotate_left(27);
+    }
+    hash
 }
 
 fn font_inputs_fingerprint(inputs: &[&str; 19]) -> u64 {
@@ -865,13 +875,10 @@ fn font_inputs_fingerprint(inputs: &[&str; 19]) -> u64 {
         let bytes = input.as_bytes();
         hash ^= bytes.len() as u64;
         hash = hash.wrapping_mul(0xbf58476d1ce4e5b9);
-        let mut chunks = bytes.chunks_exact(8);
-        for chunk in &mut chunks {
-            let word = u64::from_le_bytes(chunk.try_into().unwrap());
-            hash ^= word;
-            hash = hash.wrapping_mul(0x94d049bb133111eb).rotate_left(27);
+        if bytes.len() >= 8 {
+            hash = fs_fingerprint_chunks(bytes, hash);
         }
-        let rem = chunks.remainder();
+        let rem = &bytes[bytes.len() & !7usize..];
         if !rem.is_empty() {
             let mut tail = [0u8; 8];
             tail[..rem.len()].copy_from_slice(rem);
@@ -922,7 +929,7 @@ fn cached_font_signature(style: &CompiledStyle) -> (Rc<FontSignature>, u32) {
     }
     FONT_SIGNATURE_CACHE.with(|cell| {
         let mut cache = cell.borrow_mut();
-        if cache.len() >= FONT_SIGNATURE_CACHE_LIMIT { cache.remove(0); }
+        if cache.len() >= FONT_SIGNATURE_CACHE_LIMIT { fs_font_cache_evict_oldest(&mut cache); }
         cache.push(FontSignatureCacheEntry {
             fingerprint,
             packed,
@@ -931,6 +938,102 @@ fn cached_font_signature(style: &CompiledStyle) -> (Rc<FontSignature>, u32) {
         });
     });
     (signature, font_metrics_id)
+}
+
+#[inline(never)]
+fn fs_font_cache_evict_oldest(cache: &mut Vec<FontSignatureCacheEntry>) {
+    cache.remove(0);
+}
+
+const FS_UNRESOLVED_SIZE: u32 = 1 << 0;
+const FS_UNRESOLVED_WEIGHT: u32 = 1 << 1;
+const FS_UNRESOLVED_STYLE: u32 = 1 << 2;
+const FS_UNRESOLVED_STRETCH: u32 = 1 << 3;
+const FS_UNRESOLVED_LETTER_SPACING: u32 = 1 << 4;
+const FS_UNRESOLVED_WORD_SPACING: u32 = 1 << 5;
+const FS_UNRESOLVED_TEXT_TRANSFORM: u32 = 1 << 6;
+const FS_UNRESOLVED_VARIANT_NUMERIC: u32 = 1 << 7;
+const FS_UNRESOLVED_FEATURE_SETTINGS: u32 = 1 << 8;
+const FS_UNRESOLVED_KERNING: u32 = 1 << 9;
+const FS_UNRESOLVED_DIRECTION: u32 = 1 << 10;
+
+#[inline(never)]
+fn fs_font_extra_fields(style: &CompiledStyle) -> (Vec<String>, Vec<String>, Vec<String>) {
+    let mut extra: Vec<String> = Vec::new();
+    let mut optional: Vec<String> = Vec::new();
+    let mut unsupported: Vec<String> = Vec::new();
+    let raw_writing_mode = style.raw("writingMode");
+    if !raw_writing_mode.is_empty() {
+        let writing_mode = fs_ascii_lowercase_cow(fs_trim_collapse_cow(raw_writing_mode));
+        if !writing_mode.is_empty() && writing_mode != "horizontal-tb" {
+            extra.push(key_value_string("writingMode", writing_mode.as_ref()));
+        }
+    }
+    let raw_text_orientation = style.raw("textOrientation");
+    if !raw_text_orientation.is_empty() {
+        let text_orientation = fs_ascii_lowercase_cow(fs_trim_collapse_cow(raw_text_orientation));
+        if !text_orientation.is_empty() && text_orientation != "mixed" {
+            extra.push(key_value_string("textOrientation", text_orientation.as_ref()));
+        }
+    }
+    let raw_unicode_bidi = style.raw("unicodeBidi");
+    if !raw_unicode_bidi.is_empty() {
+        let unicode_bidi = fs_ascii_lowercase_cow(fs_trim_collapse_cow(raw_unicode_bidi));
+        if !unicode_bidi.is_empty() && unicode_bidi != "normal" {
+            extra.push(key_value_string("unicodeBidi", unicode_bidi.as_ref()));
+        }
+    }
+    if extra.len() > 1 { fs_sort_strings(&mut extra); }
+    let raw_lang = style.raw("lang");
+    if !raw_lang.is_empty() {
+        let lang = fs_trim_collapse_cow(raw_lang);
+        if !lang.is_empty() {
+            optional.push(key_value_string("lang", fs_ascii_lowercase_cow(lang).as_ref()));
+            unsupported.push("lang".to_string());
+        }
+    }
+    let raw_optical_sizing = style.raw("opticalSizing");
+    if !raw_optical_sizing.is_empty() {
+        let optical_sizing = fs_ascii_lowercase_cow(fs_trim_collapse_cow(raw_optical_sizing));
+        if !optical_sizing.is_empty() && optical_sizing != "auto" {
+            optional.push(key_value_string("opticalSizing", optical_sizing.as_ref()));
+            unsupported.push("opticalSizing".to_string());
+        }
+    }
+    let raw_variation_settings = style.raw("variationSettings");
+    if !raw_variation_settings.is_empty() {
+        let variation_settings = fs_ascii_lowercase_cow(fs_trim_collapse_cow(raw_variation_settings));
+        if !variation_settings.is_empty() {
+            optional.push(key_value_string("variationSettings", variation_settings.as_ref()));
+            unsupported.push("variationSettings".to_string());
+        }
+    }
+    let raw_synthesis = style.raw("synthesis");
+    if !raw_synthesis.is_empty() {
+        let synthesis = fs_ascii_lowercase_cow(fs_trim_collapse_cow(raw_synthesis));
+        if !synthesis.is_empty() && synthesis != "weight style" {
+            optional.push(key_value_string("synthesis", synthesis.as_ref()));
+            unsupported.push("synthesis".to_string());
+        }
+    }
+    if optional.len() > 1 { fs_sort_strings(&mut optional); }
+    if unsupported.len() > 1 { fs_sort_strings(&mut unsupported); }
+    (extra, optional, unsupported)
+}
+
+const FS_UNRESOLVED_NAMES: [&str; 11] = [
+    "size", "weight", "style", "stretch", "letterSpacing", "wordSpacing",
+    "textTransform", "variantNumeric", "featureSettings", "kerning", "direction",
+];
+
+#[inline(never)]
+fn fs_font_unresolved_names(mask: u32) -> Vec<String> {
+    let mut unresolved: Vec<String> = Vec::new();
+    for (index, name) in FS_UNRESOLVED_NAMES.iter().enumerate() {
+        if mask & (1u32 << index) != 0 { unresolved.push((*name).to_string()); }
+    }
+    if unresolved.len() > 1 { fs_sort_strings(&mut unresolved); }
+    unresolved
 }
 
 fn compile_font_signature(style: &CompiledStyle) -> FontSignature {
@@ -1008,79 +1111,25 @@ fn compile_font_signature(style: &CompiledStyle) -> FontSignature {
         fs_parse_enum(raw_direction, "ltr", &["ltr", "rtl"])
     };
 
-    let mut extra: Vec<String> = Vec::new();
-    let mut optional: Vec<String> = Vec::new();
-    let mut unsupported: Vec<String> = Vec::new();
-    let raw_writing_mode = style.raw("writingMode");
-    if !raw_writing_mode.is_empty() {
-        let writing_mode = fs_ascii_lowercase_cow(fs_trim_collapse_cow(raw_writing_mode));
-        if !writing_mode.is_empty() && writing_mode != "horizontal-tb" {
-            extra.push(key_value_string("writingMode", writing_mode.as_ref()));
-        }
-    }
-    let raw_text_orientation = style.raw("textOrientation");
-    if !raw_text_orientation.is_empty() {
-        let text_orientation = fs_ascii_lowercase_cow(fs_trim_collapse_cow(raw_text_orientation));
-        if !text_orientation.is_empty() && text_orientation != "mixed" {
-            extra.push(key_value_string("textOrientation", text_orientation.as_ref()));
-        }
-    }
-    let raw_unicode_bidi = style.raw("unicodeBidi");
-    if !raw_unicode_bidi.is_empty() {
-        let unicode_bidi = fs_ascii_lowercase_cow(fs_trim_collapse_cow(raw_unicode_bidi));
-        if !unicode_bidi.is_empty() && unicode_bidi != "normal" {
-            extra.push(key_value_string("unicodeBidi", unicode_bidi.as_ref()));
-        }
-    }
-    if extra.len() > 1 { fs_sort_strings(&mut extra); }
-    let raw_lang = style.raw("lang");
-    if !raw_lang.is_empty() {
-        let lang = fs_trim_collapse_cow(raw_lang);
-        if !lang.is_empty() {
-            optional.push(key_value_string("lang", fs_ascii_lowercase_cow(lang).as_ref()));
-            unsupported.push("lang".to_string());
-        }
-    }
-    let raw_optical_sizing = style.raw("opticalSizing");
-    if !raw_optical_sizing.is_empty() {
-        let optical_sizing = fs_ascii_lowercase_cow(fs_trim_collapse_cow(raw_optical_sizing));
-        if !optical_sizing.is_empty() && optical_sizing != "auto" {
-            optional.push(key_value_string("opticalSizing", optical_sizing.as_ref()));
-            unsupported.push("opticalSizing".to_string());
-        }
-    }
-    let raw_variation_settings = style.raw("variationSettings");
-    if !raw_variation_settings.is_empty() {
-        let variation_settings = fs_ascii_lowercase_cow(fs_trim_collapse_cow(raw_variation_settings));
-        if !variation_settings.is_empty() {
-            optional.push(key_value_string("variationSettings", variation_settings.as_ref()));
-            unsupported.push("variationSettings".to_string());
-        }
-    }
-    let raw_synthesis = style.raw("synthesis");
-    if !raw_synthesis.is_empty() {
-        let synthesis = fs_ascii_lowercase_cow(fs_trim_collapse_cow(raw_synthesis));
-        if !synthesis.is_empty() && synthesis != "weight style" {
-            optional.push(key_value_string("synthesis", synthesis.as_ref()));
-            unsupported.push("synthesis".to_string());
-        }
-    }
-    if optional.len() > 1 { fs_sort_strings(&mut optional); }
-    if unsupported.len() > 1 { fs_sort_strings(&mut unsupported); }
+    let (extra, optional, unsupported) = if style.has_extra_keys {
+        fs_font_extra_fields(style)
+    } else {
+        (Vec::new(), Vec::new(), Vec::new())
+    };
 
-    let mut unresolved: Vec<String> = Vec::new();
-    if matches!(size_field, FsField::Raw(_)) { unresolved.push("size".to_string()); }
-    if matches!(weight_field, FsField::Raw(_)) { unresolved.push("weight".to_string()); }
-    if style_field.kind == 3 { unresolved.push("style".to_string()); }
-    if matches!(stretch_field, FsField::Raw(_)) { unresolved.push("stretch".to_string()); }
-    if matches!(letter_spacing_field, FsField::Raw(_)) { unresolved.push("letterSpacing".to_string()); }
-    if matches!(word_spacing_field, FsField::Raw(_)) { unresolved.push("wordSpacing".to_string()); }
-    if matches!(text_transform, FsField::Raw(_)) { unresolved.push("textTransform".to_string()); }
-    if variant_numeric_unresolved { unresolved.push("variantNumeric".to_string()); }
-    if matches!(feature_field, FsField::Raw(_)) { unresolved.push("featureSettings".to_string()); }
-    if matches!(kerning, FsField::Raw(_)) { unresolved.push("kerning".to_string()); }
-    if matches!(direction, FsField::Raw(_)) { unresolved.push("direction".to_string()); }
-    if unresolved.len() > 1 { fs_sort_strings(&mut unresolved); }
+    let mut unresolved_mask = 0u32;
+    if matches!(size_field, FsField::Raw(_)) { unresolved_mask |= FS_UNRESOLVED_SIZE; }
+    if matches!(weight_field, FsField::Raw(_)) { unresolved_mask |= FS_UNRESOLVED_WEIGHT; }
+    if style_field.kind == 3 { unresolved_mask |= FS_UNRESOLVED_STYLE; }
+    if matches!(stretch_field, FsField::Raw(_)) { unresolved_mask |= FS_UNRESOLVED_STRETCH; }
+    if matches!(letter_spacing_field, FsField::Raw(_)) { unresolved_mask |= FS_UNRESOLVED_LETTER_SPACING; }
+    if matches!(word_spacing_field, FsField::Raw(_)) { unresolved_mask |= FS_UNRESOLVED_WORD_SPACING; }
+    if matches!(text_transform, FsField::Raw(_)) { unresolved_mask |= FS_UNRESOLVED_TEXT_TRANSFORM; }
+    if variant_numeric_unresolved { unresolved_mask |= FS_UNRESOLVED_VARIANT_NUMERIC; }
+    if matches!(feature_field, FsField::Raw(_)) { unresolved_mask |= FS_UNRESOLVED_FEATURE_SETTINGS; }
+    if matches!(kerning, FsField::Raw(_)) { unresolved_mask |= FS_UNRESOLVED_KERNING; }
+    if matches!(direction, FsField::Raw(_)) { unresolved_mask |= FS_UNRESOLVED_DIRECTION; }
+    let unresolved = if unresolved_mask == 0 { Vec::new() } else { fs_font_unresolved_names(unresolved_mask) };
 
     let mut key = String::with_capacity(160 + style.get(Field::FontFamily).len());
     key.push_str("[\"L2FS1\",");
@@ -1247,6 +1296,38 @@ fn overflow_axis_visible_raw(primary: &str, fallback: &str) -> bool {
     let chosen = if primary.trim().is_empty() { fallback } else { primary };
     let token = chosen.split_whitespace().next().unwrap_or("visible");
     token.is_empty() || token == "visible"
+}
+
+#[inline(never)]
+fn display_layout_flags(display: &str) -> u32 {
+    let mut flags = 0u32;
+    if display == "none" { flags |= LF_DISPLAY_NONE; }
+    if style::contains_sub(display, "flex") { flags |= LF_FLEX_CONTAINER; }
+    if style::contains_sub(display, "grid") { flags |= LF_GRID_CONTAINER; }
+    if style::contains_sub(display, "inline") { flags |= LF_INLINE_DISPLAY; }
+    if display.starts_with("inline") { flags |= LF_INLINE_START; }
+    if matches!(display, "table" | "inline-table") { flags |= LF_TABLE_CONTAINER; }
+    if style::contains_sub(display, "inline-block") || style::contains_sub(display, "inline-flex")
+        || style::contains_sub(display, "inline-grid") || style::contains_sub(display, "inline-table")
+        || display == "flow-root" || display == "table-cell" || display == "flex" || display == "grid" {
+        flags |= LF_BFC_STYLE;
+    }
+    if display == "table-cell" { flags |= LF_TABLE_CELL; }
+    if display == "inline" { flags |= LF_DISPLAY_INLINE_EXACT; }
+    flags
+}
+
+#[inline(never)]
+fn container_layout_flags(container_type: &str) -> u32 {
+    let mut flags = 0u32;
+    if container_type == "size" || container_type == "inline-size" { flags |= LF_CONTAINER_SIZE_INLINE; }
+    if container_type == "size" { flags |= LF_CONTAINER_STRICT_SIZE; }
+    flags
+}
+
+#[inline(never)]
+fn fs_ch_width_slow(raw: &str) -> f32 {
+    style::length(raw).unwrap_or(0.0).max(0.0)
 }
 
 #[inline]
@@ -1560,7 +1641,7 @@ impl CompiledStyle {
 
     fn finish_compile(&mut self) {
         let ch_raw = self.get(Field::ChWidth);
-        let ch_width = if ch_raw.is_empty() { 0.0 } else { style::length(ch_raw).unwrap_or(0.0).max(0.0) };
+        let ch_width = if ch_raw.is_empty() { 0.0 } else { fs_ch_width_slow(ch_raw) };
         self.ch_width = ch_width;
         let lh = self.get(Field::LineHeight);
         self.lengths = StyleLengths {
@@ -1612,7 +1693,8 @@ impl CompiledStyle {
     }
 
     fn compute_text_align_kind(&self) -> u8 {
-        normalized_text_align_kind(self.keyword("textAlign", "start"), self.keyword("direction", "ltr") == "rtl")
+        let rtl = self.fields[Field::Direction as usize].is_some() && self.raw("direction") == "rtl";
+        normalized_text_align_kind(self.keyword("textAlign", "start"), rtl)
     }
 
     fn compute_layout_flags(&self) -> u32 {
@@ -1620,48 +1702,66 @@ impl CompiledStyle {
         let position = self.position();
         let overflow = self.keyword("overflow", "visible");
         let float_value = self.keyword("float", "none");
-        let mut flags = 0u32;
-        if display == "none" { flags |= LF_DISPLAY_NONE; }
-        if style::contains_sub(display, "flex") { flags |= LF_FLEX_CONTAINER; }
-        if style::contains_sub(display, "grid") { flags |= LF_GRID_CONTAINER; }
-        if style::contains_sub(display, "inline") { flags |= LF_INLINE_DISPLAY; }
-        if display.starts_with("inline") { flags |= LF_INLINE_START; }
-        if matches!(display, "table" | "inline-table") { flags |= LF_TABLE_CONTAINER; }
+        let mut flags = if display == "block" { 0 } else { display_layout_flags(display) };
         if matches!(position, "absolute" | "fixed") { flags |= LF_OUT_OF_FLOW; }
         if position == "fixed" { flags |= LF_FIXED; }
         if position != "static" { flags |= LF_POSITIONED; }
-        if overflow != "visible" || float_value != "none" || matches!(position, "absolute" | "fixed")
-            || style::contains_sub(display, "inline-block") || style::contains_sub(display, "inline-flex")
-            || style::contains_sub(display, "inline-grid") || style::contains_sub(display, "inline-table")
-            || display == "flow-root" || display == "table-cell" || display == "flex" || display == "grid" {
+        if overflow != "visible" || float_value != "none" || matches!(position, "absolute" | "fixed") {
             flags |= LF_BFC_STYLE;
         }
         if self.keyword("boxSizing", "content-box") == "border-box" { flags |= LF_BOX_SIZING_BORDER_BOX; }
-        if display == "table-cell" { flags |= LF_TABLE_CELL; }
+        if self.fields[Field::MarginTop as usize].is_some()
+            || self.fields[Field::MarginRight as usize].is_some()
+            || self.fields[Field::MarginBottom as usize].is_some()
+            || self.fields[Field::MarginLeft as usize].is_some()
+        {
+            flags |= self.margin_auto_flags();
+        }
+        let overflow = self.raw("overflow");
+        if !self.has_extra_keys && self.fields[Field::OverflowX as usize].is_none() {
+            if overflow_axis_visible_raw("", overflow) {
+                flags |= LF_OVERFLOW_X_VISIBLE | LF_OVERFLOW_Y_VISIBLE;
+            }
+        } else {
+            flags |= self.overflow_axis_flags();
+        }
+        let white_space = self.keyword("whiteSpace", "normal");
+        if style::contains_sub(white_space, "pre") { flags |= LF_WHITE_SPACE_PRE; }
+        if style::contains_sub(white_space, "nowrap") || white_space == "pre" { flags |= LF_WHITE_SPACE_NOWRAP; }
+        if self.fields[Field::Direction as usize].is_some() && self.raw("direction") == "rtl" { flags |= LF_RTL; }
+        if self.fields[Field::ContainerType as usize].is_some() {
+            flags |= container_layout_flags(self.raw("containerType"));
+        }
+        if self.fields[Field::AspectRatio as usize].is_some() {
+            let aspect_ratio = self.raw("aspectRatio");
+            if !aspect_ratio.is_empty() && aspect_ratio != "auto" { flags |= LF_HAS_ASPECT_RATIO; }
+        }
+        if crate::layout::WASM_BODY6_FAST
+            && (self.fields[Field::ColumnCount as usize].is_some()
+                || self.fields[Field::ColumnWidth as usize].is_some()
+                || self.fields[Field::Columns as usize].is_some())
+        {
+            flags |= LF_MULTICOL_RAW;
+        }
+        flags
+    }
+
+    #[inline(never)]
+    fn margin_auto_flags(&self) -> u32 {
+        let mut flags = 0u32;
         if self.raw("marginTop") == "auto" { flags |= LF_MARGIN_TOP_AUTO; }
         if self.raw("marginRight") == "auto" { flags |= LF_MARGIN_RIGHT_AUTO; }
         if self.raw("marginBottom") == "auto" { flags |= LF_MARGIN_BOTTOM_AUTO; }
         if self.raw("marginLeft") == "auto" { flags |= LF_MARGIN_LEFT_AUTO; }
+        flags
+    }
+
+    #[inline(never)]
+    fn overflow_axis_flags(&self) -> u32 {
         let overflow = self.raw("overflow");
+        let mut flags = 0u32;
         if overflow_axis_visible_raw(self.raw("overflowX"), overflow) { flags |= LF_OVERFLOW_X_VISIBLE; }
         if overflow_axis_visible_raw(self.raw("overflowY"), overflow) { flags |= LF_OVERFLOW_Y_VISIBLE; }
-        if display == "inline" { flags |= LF_DISPLAY_INLINE_EXACT; }
-        let white_space = self.keyword("whiteSpace", "normal");
-        if style::contains_sub(white_space, "pre") { flags |= LF_WHITE_SPACE_PRE; }
-        if style::contains_sub(white_space, "nowrap") || white_space == "pre" { flags |= LF_WHITE_SPACE_NOWRAP; }
-        if self.keyword("direction", "ltr") == "rtl" { flags |= LF_RTL; }
-        let container_type = self.keyword("containerType", "normal");
-        if container_type == "size" || container_type == "inline-size" { flags |= LF_CONTAINER_SIZE_INLINE; }
-        if container_type == "size" { flags |= LF_CONTAINER_STRICT_SIZE; }
-        let aspect_ratio = self.raw("aspectRatio");
-        if !aspect_ratio.is_empty() && aspect_ratio != "auto" { flags |= LF_HAS_ASPECT_RATIO; }
-        if crate::layout::WASM_BODY6_FAST
-            && (!self.get(Field::ColumnCount).is_empty()
-                || !self.get(Field::ColumnWidth).is_empty()
-                || !self.get(Field::Columns).is_empty())
-        {
-            flags |= LF_MULTICOL_RAW;
-        }
         flags
     }
 

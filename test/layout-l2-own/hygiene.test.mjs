@@ -136,7 +136,7 @@ test('⑥ scope guard self-check: isGitPathDirty detects dirty protected files a
   assert.equal(typeof isGitPathDirty(repoRoot, relProbe, 'HEAD'), 'boolean');
 });
 
-test('⑥ own kernel wasm provenance (M267 + M285/r2 + M306-r2 + M314-r2 + M337 + M342 + M351: 530,888 B) and 0 external imports', () => {
+test('⑥ own kernel wasm provenance (M267 + M285/r2 + M306-r2 + M314-r2 + M337 + M342 + M351 + M355: 530,643 B) and 0 external imports', () => {
   const bytes = readOwnWasm();
   // M267 pinned artifact: HashMap pre-sizing (audit_abi.rs register_styles /
   // build_full_session) + [profile.release] codegen-units=1, strip=true.
@@ -333,10 +333,61 @@ test('⑥ own kernel wasm provenance (M267 + M285/r2 + M306-r2 + M314-r2 + M337 
   // 37c1a16e...e9cf. Exports 23 / imports 0 unchanged; cargo test 63/0; new
   // test/layout-l2-own/m351-inline-block-cold-split.test.mjs (45-node
   // inline/block cold-branch kitchen sink, 3 warm deltas + remount, FontSignature parity).
-  assert.equal(bytes.byteLength, 530888, `audit_layout_kernel.wasm size expected 530888, got ${bytes.byteLength}`);
+  // M355 (cold-branch split round 7, semantics-preserving only): outline the
+  // cold blocks of compiled_style finish_compile + compile_font_signature
+  // (top remaining touched cold-code pair after M342/M351) and the cold
+  // length-parser/layout-flag helpers they call:
+  // - compiled_style.rs finish_compile: chWidth slow parse -> fs_ch_width_slow;
+  //   compute_layout_flags display classification -> display_layout_flags
+  //   (only when display != "block"; default display "block" contributes 0);
+  //   marginTop/Right/Bottom/Left auto checks gated on field presence ->
+  //   margin_auto_flags; overflowX/overflowY axis checks gated on
+  //   !has_extra_keys && OverflowX absent -> fast fallback from overflow,
+  //   else overflow_axis_flags (overflowY is an unknown extra key, so the
+  //   has_extra_keys gate is required); direction RTL gated on Direction
+  //   field; containerType -> container_layout_flags gated on field;
+  //   aspectRatio/multicol gated on field presence; compute_text_align_kind
+  //   direction gate. cached_edge_value non-empty branch -> cold
+  //   cached_edge_value_nonempty; cached_length suffix branches gated by last
+  //   byte %/m/h -> cold cached_length_suffix (style.rs resolved_single the
+  //   same way -> resolved_single_suffix).
+  // - cached_font_signature/compile_font_signature: font_signature_inputs
+  //   has_extra_keys 7-key lookup -> font_signature_extra_inputs;
+  //   font_inputs_fingerprint >=8-byte chunk loop -> fs_fingerprint_chunks;
+  //   cache eviction cache.remove(0) -> fs_font_cache_evict_oldest;
+  //   extra/optional/unsupported key collection -> fs_font_extra_fields gated
+  //   on has_extra_keys (all 7 keys are unknown Fields, so raw() is empty
+  //   when false); unresolved pushes -> bitmask + fs_font_unresolved_names
+  //   name table; fs_push_* Raw arms -> shared fs_push_raw_pair.
+  // - audit_abi.rs SessionTree::sorted_live_slots sort branch ->
+  //   #[cold] #[inline(never)] sort_live_slots_cold.
+  // All logic/conditions/comments moved verbatim; no layout formula, output
+  // byte or cache key changes. 241-node FULL touched Liftoff functions 133 ->
+  // 130 (cold helpers absent from touched set), bodysizes 144,622 -> 136,671 B
+  // (-7,951 B), codesizes 371,564 -> 352,904 B (-18,660 B, -5.02%);
+  // finish_compile (38,136) + compile_font_signature (28,348) were folded by
+  // LLVM after the split into from_fields_and_raw 23,304 + cached_font_signature
+  // 29,772 (= 53,076, -13,408); from_typed_entries 7,484 -> 6,084,
+  // fs_push_tagged_bits 1,348 -> 1,100, cached_edge_value 1,260 -> 300,
+  // cached_length 1,724 -> 1,352, style::resolved 2,220 -> 2,532 (inlined
+  // resolved_single 1,332; net -1,020), layout_and_write 15,408 -> 15,240,
+  // fs_push_keyword_rep 492 -> inlined. Artifact 530,888 -> 530,643 B (-245 B,
+  // under the unchanged 584,723 B budget and <= 530,888); two fresh offline
+  // rebuilds byte-identical sha256 26c4d4be...20ac. Exports 23 / imports 0
+  // unchanged; cargo test --offline --locked 63 passed / 0 failed; directed
+  // node suite (kernel/layout-l2-own/mountir/mountir-kernel) 520 tests / 517
+  // pass / 0 fail / 3 skipped (AUDIT_TYPORA_ROOT unset oracle checks) exit 0;
+  // 241-box computeKernelBoxReport hash 8f3ea1b6...fb83 unchanged; new
+  // test/layout-l2-own/m355-compiled-style-cold-split.test.mjs (64-node
+  // compiled_style cold-branch kitchen sink, 3 warm deltas incl. insert op +
+  // remount, FontSignature parity, >32 signature cache eviction) passes 4/4
+  // on both the base and M355 wasm and fails 1/4 on a writingMode extra-key
+  // mutation (FontSignature parity) and 2/4 on a cached_length percent
+  // mutation (baseline + delta geometry).
+  assert.equal(bytes.byteLength, 530643, `audit_layout_kernel.wasm size expected 530643, got ${bytes.byteLength}`);
   assert.ok(bytes.byteLength <= 584723, `wasm size budget 584723 exceeded: ${bytes.byteLength}`);
   const sha = createHash('sha256').update(bytes).digest('hex');
-  assert.equal(sha, '37c1a16ec7633f06e5998447c3221653904ffb500a8bfc1ba143b475d88ee9cf', 'wasm sha256 matches M351 artifact');
+  assert.equal(sha, '26c4d4bebb57801888668766c39cc99c30474774306888f1104b21a26f3e20ac', 'wasm sha256 matches M355 artifact');
   assert.ok(statSync(OWN_WASM_PATH).isFile());
 });
 
