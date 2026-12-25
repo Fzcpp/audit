@@ -16,7 +16,7 @@ import {
 import { createRuntime } from '../../src/runtime/slots-update.mjs';
 import { createMetrics, FALLBACK_REASON_CODES } from '../../src/runtime/metrics.mjs';
 import { TierController } from '../../src/runtime/fallback.mjs';
-import { FALLBACK_DIAGNOSES, summarizeFallbackMetrics } from '../../src/fallback-policy/diagnose.mjs';
+import { FALLBACK_DIAGNOSES, summarizeFallbackMetrics, diagnosePolicySnapshot } from '../../src/fallback-policy/diagnose.mjs';
 import { createDirtyProbeLayout } from '../../src/fallback-policy/circuit/delta-probe.mjs';
 
 const TEST_DIR = path.dirname(fileURLToPath(import.meta.url));
@@ -1004,4 +1004,184 @@ test('M133 adversarial: late async bypass L3 settling after reset() must not res
   await routed;
   assert.equal(policy.getState('a'), null, 'late bypass outcome must not recreate a reset instance');
   assert.equal(policy.snapshot().trackedInstances, 0);
+});
+
+// ---------------------------------------------------------------------------
+// M202 二次对抗复核（先红后绿）：退避溢出确定性 + diagnose 诚实拒绝不变量。
+// 这里只新增回归，不改动既有用例；D1/D2 修复前以下期望为红，修复后转绿。
+// ---------------------------------------------------------------------------
+
+test('M202 D1: reopen backoff never overflows nextProbeAt to Infinity (instance must stay recoverable)', () => {
+  const { policy, time } = makeHarness({
+    pinDurationMs: 1e308,
+    maxBackoffMs: 1.5e308,
+    maxL3PerWindow: 0,
+    recoverySuccessThreshold: 1,
+  });
+  const r = policy.classifyResult('a', { tier: 3, reasonCode: FALLBACK_REASON_CODES.BOX_TOLERANCE_EXCEEDED });
+  assert.equal(r.pinned, true);
+  assert.equal(r.circuitOpened, true);
+  assert.ok(Number.isFinite(r.nextProbeAt), `nextProbeAt must stay finite, got ${r.nextProbeAt}`);
+  assert.ok(Number.isFinite(policy.getState('a').cooldownMs));
+
+  // Probe at cooldown expiry fails -> reopen doubles but must cap finitely.
+  time.set(r.nextProbeAt);
+  policy.classifyResult('a', { tier: 3, reasonCode: FALLBACK_REASON_CODES.BOX_TOLERANCE_EXCEEDED });
+  const st = policy.getState('a');
+  assert.equal(st.state, POLICY_STATE.OPEN);
+  assert.ok(Number.isFinite(st.cooldownMs), `reopened cooldown must stay finite, got ${st.cooldownMs}`);
+  assert.ok(Number.isFinite(st.nextProbeAt), `reopened nextProbeAt must stay finite, got ${st.nextProbeAt}`);
+  assert.ok(st.nextProbeAt > time.clock(), 'reopened probe must be scheduled in the future, not at Infinity');
+
+  // At the (finite) probe time the instance enters half-open instead of being pinned forever.
+  time.set(st.nextProbeAt);
+  assert.equal(policy.beforeUpdate('a').action, 'allow', 'half-open probe must be admitted after finite cooldown');
+  assert.equal(policy.snapshot().halfOpen.rounds, 2);
+});
+
+test('M202 D2a: diagnose skips null/undefined instance entries instead of throwing on property reads', () => {
+  const { policy, time } = makeHarness();
+  tripDefaultPolicy({ policy, time }, 'real');
+
+  assert.doesNotThrow(() => diagnosePolicySnapshot({ instances: [null, undefined] }));
+  const diag = diagnosePolicySnapshot({ instances: [null, undefined, policy.getState('real')] });
+  assert.equal(diag.instances.length, 1, 'null/undefined entries are skipped, real entries still diagnosed');
+  assert.equal(diag.instances[0].instanceId, 'real');
+  assert.equal(diag.instances[0].pinned, true);
+
+  assert.doesNotThrow(() => summarizeFallbackMetrics({}, { instances: [null, undefined] }));
+  const summary = summarizeFallbackMetrics({}, { instances: [null, undefined, policy.getState('real')] });
+  assert.equal(summary.pinnedCount, 1, 'real pinned instance still counted despite junk neighbours');
+  assert.equal(summary.closedCount + summary.pinnedCount + summary.halfOpenCount, 1);
+});
+
+test('M202 D2b: diagnose contains hostile instance accessors instead of crashing the summary', () => {
+  const hostileState = {};
+  Object.defineProperty(hostileState, 'state', { enumerable: true, get() { throw new Error('bang-state'); } });
+  const hostilePinned = {};
+  Object.defineProperty(hostilePinned, 'pinned', { enumerable: true, get() { throw new Error('bang-pinned'); } });
+
+  assert.doesNotThrow(() => diagnosePolicySnapshot({ instances: [hostileState] }));
+  assert.doesNotThrow(() => diagnosePolicySnapshot({ instances: [hostilePinned] }));
+  const diag = diagnosePolicySnapshot({ instances: [hostileState, { instanceId: 'ok-inst', state: 'closed' }] });
+  assert.ok(diag.instances.some((item) => item.instanceId === 'ok-inst'), 'healthy neighbours survive a hostile entry');
+
+  assert.doesNotThrow(() => summarizeFallbackMetrics({}, { instances: [hostileState] }));
+  const summary = summarizeFallbackMetrics({}, { instances: [hostileState, { instanceId: 'ok-inst', pinned: true }] });
+  assert.equal(summary.pinnedCount, 1, 'healthy pinned neighbour still counted');
+});
+
+test('M202 locks: read paths stay tolerant for untracked/illegal ids while the write path rejects them (unchanged contract)', () => {
+  const { policy } = makeHarness();
+  for (const bad of [null, undefined, NaN, true, () => {}]) {
+    assert.equal(policy.isPinned(bad), false);
+    assert.equal(policy.getState(bad), null);
+    assert.equal(policy.beforeUpdate(bad).action, 'allow');
+    assert.equal(policy.resetInstance(bad), false);
+    assert.equal(policy.detach(bad), false);
+  }
+  assert.equal(policy.snapshot().trackedInstances, 0, 'read paths never create instances');
+  assert.throws(() => policy.classifyResult(null, { tier: 1 }), TypeError);
+  assert.throws(() => policy.classifyResult('a', { tier: 3, reasonCode: true === true ? 99 : 0 }), RangeError);
+});
+
+test('M202 locks: explicit tier wins over failure flags, string reason aliases resolve, _finishBypassL3 never mutates caller object', () => {
+  const { policy, time } = makeHarness({ maxL3PerWindow: 0 });
+  // Explicit tier:1 stays tier 1 even when failure flags are set (documented normalization order).
+  assert.equal(policy.classifyResult('t', { tier: 1, ok: false }).tier, 1);
+  assert.equal(policy.classifyResult('t', { tier: 1, failed: true }).reasonCode, 0);
+  // Reason string aliases (snake/camel/lower) resolve to canonical codes.
+  assert.equal(policy.classifyResult('t', { tier: 3, reason: 'bridgeReject' }).reasonCode, FALLBACK_REASON_CODES.BRIDGE_REJECT);
+  assert.equal(policy.classifyResult('t', { tier: 'L3' }).tier, 3);
+
+  // Pinned bypass returns a view; the caller's shared result object is never mutated.
+  policy.classifyResult('pin', { tier: 3, reasonCode: FALLBACK_REASON_CODES.BOX_TOLERANCE_EXCEEDED });
+  const shared = { tier: 3, reason: 'circuit-open', reasonCode: FALLBACK_REASON_CODES.CIRCUIT_OPEN };
+  const out = policy.routeUpdate('pin', () => { throw new Error('must bypass'); }, () => shared);
+  assert.equal(out.action, 'bypass-l3');
+  assert.equal(shared.action, undefined, 'caller object must not gain policy fields');
+  assert.equal(out === shared, false);
+  time.advance(0);
+});
+
+test('M202 D2c: diagnose safely downgrades hostile nested reason-count accessors', () => {
+  const hostileByKey = { BRIDGE_REJECT: 2 };
+  Object.defineProperty(hostileByKey, 'BOX_TOLERANCE_EXCEEDED', {
+    enumerable: true,
+    get() { throw new Error('bang-nested-by-key'); },
+  });
+  const nestedByKey = {
+    instanceId: 'nested-by-key',
+    state: POLICY_STATE.OPEN,
+    pinned: true,
+    reasonCountsByKey: hostileByKey,
+  };
+
+  const hostileWindow = { FONT_NOT_VERIFIED_OR_CHAR_MISS: 3 };
+  Object.defineProperty(hostileWindow, 'SELF_HEAL_FULL_FAILED', {
+    enumerable: true,
+    get() { throw new Error('bang-nested-window'); },
+  });
+  const nestedWindow = {
+    instanceId: 'nested-window',
+    state: POLICY_STATE.CLOSED,
+    windowReasonCounts: hostileWindow,
+  };
+
+  const coercive = { EXTRA_KEY_CHANGE: { valueOf() { throw new Error('bang-valueof'); } }, CONTEXT_FINGERPRINT_MISS: 1 };
+  const nestedCoercive = {
+    instanceId: 'nested-coercive',
+    state: POLICY_STATE.CLOSED,
+    reasonCountsByKey: coercive,
+  };
+
+  const hostileProxyCounts = new Proxy({}, {
+    getOwnPropertyDescriptor() { throw new Error('bang-desc'); },
+    get() { throw new Error('bang-get'); },
+  });
+  const nestedProxy = {
+    instanceId: 'nested-proxy',
+    state: POLICY_STATE.CLOSED,
+    reasonCountsByKey: hostileProxyCounts,
+  };
+
+  assert.doesNotThrow(() => diagnosePolicySnapshot({
+    instances: [nestedByKey, nestedWindow, nestedCoercive, nestedProxy],
+  }));
+  const diag = diagnosePolicySnapshot({
+    instances: [nestedByKey, nestedWindow, nestedCoercive, nestedProxy],
+  });
+
+  const byKey = diag.instances.find((item) => item.instanceId === 'nested-by-key');
+  assert.equal(byKey.primary.key, 'BRIDGE_REJECT');
+  assert.deepEqual(byKey.topReasons.map((item) => [item.key, item.count]), [['BRIDGE_REJECT', 2]]);
+
+  const byWindow = diag.instances.find((item) => item.instanceId === 'nested-window');
+  assert.equal(byWindow.primary.key, 'FONT_NOT_VERIFIED_OR_CHAR_MISS');
+  assert.deepEqual(byWindow.topReasons.map((item) => [item.key, item.count]), [['FONT_NOT_VERIFIED_OR_CHAR_MISS', 3]]);
+
+  const byCoercive = diag.instances.find((item) => item.instanceId === 'nested-coercive');
+  assert.deepEqual(byCoercive.topReasons.map((item) => [item.key, item.count]), [['CONTEXT_FINGERPRINT_MISS', 1]]);
+
+  const byProxy = diag.instances.find((item) => item.instanceId === 'nested-proxy');
+  assert.equal(byProxy.primary.key, 'OK');
+  assert.deepEqual(byProxy.topReasons, []);
+
+  assert.doesNotThrow(() => summarizeFallbackMetrics({}, {
+    instances: [nestedByKey, nestedWindow, nestedCoercive, nestedProxy],
+  }));
+  const summary = summarizeFallbackMetrics({}, {
+    instances: [nestedByKey, nestedWindow, nestedCoercive, nestedProxy],
+  });
+  assert.equal(summary.pinnedCount, 1);
+  assert.ok(summary.diagnosis.instances.some((item) => item.instanceId === 'nested-window'));
+});
+
+test('M202 locks: delta-probe honest rejection and coordinator null-id contract unchanged', () => {
+  const layout = createDirtyProbeLayout({ slots: [{ slotId: 'a', spans: [[0, 4]] }, { slotId: 'b', spans: [[4, 8]] }] });
+  assert.throws(() => layout.collectFromDirtyRanges([[4, 2]]), RangeError);
+  assert.throws(() => layout.collectFromDirtyRanges([[0, 4], [NaN, 4]]), RangeError);
+  assert.throws(() => layout.collectFromSlotIndices([1.5]), RangeError);
+  assert.throws(() => layout.collectChangedSlots('<div>'), TypeError);
+  assert.deepEqual([...layout.collectFromSlotOps([{ op: 999999 }])], [], 'unknown opcodes collect nothing instead of fabricating slots');
 });
