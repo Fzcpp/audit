@@ -33,11 +33,17 @@ import { createRequire } from 'node:module';
 import fs from 'node:fs';
 import http from 'node:http';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { bridgeArmVerdict } from './bridge-verdict.mjs';
 import { settleWaitInPage, resumeInfiniteInPage, seekInfiniteInPage, SETTLE_EVALUATE_MS } from './settle-wait.mjs';
 
 const require = createRequire('/opt/audit-runner-tools/node_modules/');
-const { chromium } = require('playwright');
+// M361: playwright is required lazily so pure-Node tests can import this
+// module's exported helpers without the remote-only playwright path.
+function loadChromium() {
+  const { chromium } = require('playwright');
+  return chromium;
+}
 
 const MIME = {
   '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8',
@@ -106,27 +112,609 @@ async function withStepTimeout(promise, ms, label) {
   }
 }
 
+// ---------------------------------------------------------------------------
+// M361: M2 page-error five-channel collector wiring (fail-closed)
+// ---------------------------------------------------------------------------
+//
+// Every arm attaches the M356 collector (./pageerror-collect.mjs) right after
+// newPage and collects + detaches it BEFORE context.close(); a normal
+// context close while attached would be recorded by the collector as a crash.
+// The collected snapshot's traceChannels (pageErrors / http404s /
+// unhandledRejections / whiteScreens / crashes) are spread into the arm
+// trace so the M349 §2.1 formal builder can measure all five raw channels.
+// Unmeasured channels (module unavailable, attach/collect failure, tainted
+// probe/readout, malformed snapshot) stay ABSENT from the trace — never a
+// fabricated 0 — and `pageErrorCollector` metadata records the reasons.
+// The collector is loaded with a dynamic import so a host where the
+// orchestrator has not staged it next to this worker keeps the legacy trace
+// shape (channels unmeasured) instead of failing module load mid-sweep.
+
+export const M2_REMOTE_PAGEERROR_CHANNELS = Object.freeze([
+  'pageErrors',
+  'http404s',
+  'unhandledRejections',
+  'whiteScreens',
+  'crashes',
+]);
+
+const MAX_COLLECTOR_EVENT_COUNT = 10000;
+const MAX_COLLECTOR_ERROR_LENGTH = 300;
+const MAX_COLLECTOR_ERRORS = 20;
+const MAX_COLLECTOR_URL_LENGTH = 4096;
+
+function clipCollectorText(value, max) {
+  let text;
+  try {
+    text = typeof value === 'string' ? value : String(value);
+  } catch {
+    text = '[unprintable]';
+  }
+  return text.length > max ? text.slice(0, max) : text;
+}
+
+function isSafeArray(value) {
+  try {
+    return Array.isArray(value);
+  } catch {
+    return false;
+  }
+}
+
+function isPlainRecord(value) {
+  if (value === null || typeof value !== 'object') return false;
+  if (isSafeArray(value)) return false;
+  let proto;
+  try {
+    proto = Object.getPrototypeOf(value);
+  } catch {
+    return false;
+  }
+  return proto === Object.prototype || proto === null;
+}
+
+function readOwnSafe(obj, key) {
+  let has;
+  try {
+    has = Object.prototype.hasOwnProperty.call(obj, key);
+  } catch {
+    return { ok: false, present: false, value: undefined };
+  }
+  if (!has) return { ok: true, present: false, value: undefined };
+  let value;
+  try {
+    value = obj[key];
+  } catch {
+    return { ok: false, present: true, value: undefined };
+  }
+  return { ok: true, present: true, value };
+}
+
+function copyCollectorValue(value, depth = 0) {
+  if (value === null || typeof value !== 'object') return value;
+  if (depth > 8) return '[max-depth]';
+  if (isSafeArray(value)) {
+    let len = 0;
+    try {
+      len = value.length;
+    } catch {
+      return [];
+    }
+    const out = [];
+    const cap = Math.min(Number.isSafeInteger(len) && len > 0 ? len : 0, MAX_COLLECTOR_EVENT_COUNT);
+    for (let i = 0; i < cap; i += 1) {
+      let item;
+      try {
+        item = value[i];
+      } catch {
+        item = null;
+      }
+      out.push(copyCollectorValue(item, depth + 1));
+    }
+    return out;
+  }
+  const out = {};
+  let keys = [];
+  try {
+    keys = Object.keys(value);
+  } catch {
+    return out;
+  }
+  for (const key of keys) {
+    if (key === '__proto__') continue;
+    let item;
+    try {
+      item = value[key];
+    } catch {
+      continue;
+    }
+    out[key] = copyCollectorValue(item, depth + 1);
+  }
+  return out;
+}
+
+function collectorErrCode(err, fallback) {
+  try {
+    return err && typeof err === 'object' && typeof err.code === 'string' && err.code
+      ? clipCollectorText(err.code, 80)
+      : fallback;
+  } catch {
+    return fallback;
+  }
+}
+
+function collectorErrMessage(err) {
+  try {
+    if (err && typeof err === 'object' && typeof err.message === 'string' && err.message) {
+      return clipCollectorText(err.message, MAX_COLLECTOR_ERROR_LENGTH);
+    }
+    return clipCollectorText(err, MAX_COLLECTOR_ERROR_LENGTH);
+  } catch {
+    return '[unprintable error]';
+  }
+}
+
+// Import specifiers tried relative to this worker file: in the repo checkout
+// the collector sits next to the worker (./pageerror-collect.mjs); on the
+// remote staging layout the worker stays flat at the temp-dir root while the
+// collector dependency tree is staged under tools/m2/ (preserving its
+// ../m1 and ../../src relative imports). A host without either layout fails
+// closed via the caller (collector-unavailable, channels unmeasured).
+export const M2_REMOTE_PAGEERROR_COLLECTOR_SPECIFIERS = Object.freeze([
+  './pageerror-collect.mjs',
+  './tools/m2/pageerror-collect.mjs',
+]);
+
+async function loadPageErrorCollectorModule() {
+  const failures = [];
+  for (const specifier of M2_REMOTE_PAGEERROR_COLLECTOR_SPECIFIERS) {
+    let mod;
+    try {
+      mod = await import(specifier);
+    } catch (err) {
+      failures.push(`${specifier}: ${collectorErrMessage(err)}`);
+      continue;
+    }
+    const attach = mod && typeof mod.attachPageErrorCollector === 'function'
+      ? mod.attachPageErrorCollector
+      : (mod && typeof mod.default === 'function' ? mod.default : null);
+    if (typeof attach !== 'function') {
+      throw new Error(`${specifier} 未导出 attachPageErrorCollector`);
+    }
+    return { attachPageErrorCollector: attach, specifier };
+  }
+  throw new Error(failures.join(' | ') || 'pageerror-collect.mjs 无法加载');
+}
+
+function unavailableCollectorOutcome(status, error, pageErrorsSource) {
+  const outcome = {
+    status,
+    schemaVersion: null,
+    traceChannels: {},
+    measuredChannels: [],
+    unmeasuredChannels: [...M2_REMOTE_PAGEERROR_CHANNELS],
+    unmeasuredReasons: {},
+    errors: error
+      ? [{ stage: error.stage, code: error.code, message: error.message }]
+      : [],
+    pageErrorsSource: pageErrorsSource === undefined ? 'legacy' : pageErrorsSource,
+  };
+  for (const name of M2_REMOTE_PAGEERROR_CHANNELS) outcome.unmeasuredReasons[name] = status;
+  return outcome;
+}
+
+/**
+ * Outcome for a collector that never produced a snapshot (module missing /
+ * attach failed / arm crashed). Every channel is explicitly unmeasured with
+ * the given status reason; traceChannels stays empty (no fabricated zeros).
+ */
+export function buildUnavailableCollectorOutcome(status, error = null, pageErrorsSource = 'legacy') {
+  return unavailableCollectorOutcome(
+    typeof status === 'string' && status ? status : 'not-attached',
+    error,
+    pageErrorsSource,
+  );
+}
+
+function isNonEmptyEventString(value) {
+  return typeof value === 'string' && value.trim().length > 0;
+}
+
+function isNonEmptyEventRecord(value) {
+  if (!isPlainRecord(value)) return false;
+  try {
+    return Object.keys(value).length > 0;
+  } catch {
+    return false;
+  }
+}
+
+function sanitizeCollectorChannel(name, value) {
+  if (!isSafeArray(value)) {
+    return { ok: false, message: `${name} 通道必须为数组` };
+  }
+  let len;
+  try {
+    len = value.length;
+  } catch {
+    return { ok: false, message: `${name} 通道 length 无法读取` };
+  }
+  if (!Number.isSafeInteger(len) || len < 0 || len > MAX_COLLECTOR_EVENT_COUNT) {
+    return { ok: false, message: `${name} 通道长度非法` };
+  }
+  const events = [];
+  for (let i = 0; i < len; i += 1) {
+    let item;
+    try {
+      item = value[i];
+    } catch {
+      return { ok: false, message: `${name}[${i}] 无法读取` };
+    }
+    if (name === 'http404s') {
+      if (!isNonEmptyEventString(item)) {
+        return { ok: false, message: `${name}[${i}] 必须为非空 URL 字符串` };
+      }
+      events.push(clipCollectorText(item, MAX_COLLECTOR_URL_LENGTH));
+    } else if (isNonEmptyEventString(item)) {
+      events.push(item);
+    } else if (isNonEmptyEventRecord(item)) {
+      events.push(copyCollectorValue(item));
+    } else {
+      return { ok: false, message: `${name}[${i}] 必须为非空字符串或非空事件对象` };
+    }
+  }
+  return { ok: true, events };
+}
+
+/**
+ * Extract the five M349 raw-trace channels from a collector snapshot
+ * (pure, fail-closed). Only channels that the snapshot marks measured and
+ * that pass M349 shape validation are emitted; everything else is reported
+ * in unmeasuredChannels/unmeasuredReasons. Never mutates the snapshot.
+ */
+export function extractArmPageErrorChannels(snapshot) {
+  const outcome = {
+    status: 'collected',
+    schemaVersion: null,
+    traceChannels: {},
+    measuredChannels: [],
+    unmeasuredChannels: [],
+    unmeasuredReasons: {},
+    errors: [],
+    pageErrorsSource: 'legacy',
+  };
+  const markAllUnmeasured = (reason, error) => {
+    if (error) outcome.errors.push(error);
+    for (const name of M2_REMOTE_PAGEERROR_CHANNELS) {
+      outcome.unmeasuredChannels.push(name);
+      outcome.unmeasuredReasons[name] = reason;
+    }
+    return outcome;
+  };
+  if (!isPlainRecord(snapshot)) {
+    outcome.status = 'snapshot-invalid';
+    return markAllUnmeasured('invalid-snapshot', {
+      stage: 'snapshot',
+      code: 'invalid-snapshot',
+      message: 'collector snapshot 必须为纯对象',
+    });
+  }
+  const schemaField = readOwnSafe(snapshot, 'schemaVersion');
+  if (schemaField.ok && typeof schemaField.value === 'string' && schemaField.value) {
+    outcome.schemaVersion = clipCollectorText(schemaField.value, 120);
+  }
+  const traceField = readOwnSafe(snapshot, 'traceChannels');
+  if (!traceField.ok || !traceField.present || !isPlainRecord(traceField.value)) {
+    outcome.status = 'snapshot-invalid';
+    return markAllUnmeasured('invalid-snapshot', {
+      stage: 'snapshot',
+      code: 'invalid-snapshot',
+      message: 'snapshot.traceChannels 必须为纯对象',
+    });
+  }
+  const traceChannels = traceField.value;
+  const measuredField = readOwnSafe(snapshot, 'measured');
+  if (!measuredField.ok || !measuredField.present || !isPlainRecord(measuredField.value)) {
+    outcome.status = 'snapshot-invalid';
+    return markAllUnmeasured('invalid-snapshot', {
+      stage: 'snapshot',
+      code: 'invalid-snapshot',
+      message: 'snapshot.measured 必须为纯对象',
+    });
+  }
+  const measuredMap = measuredField.value;
+  const reasonsField = readOwnSafe(snapshot, 'unmeasuredReasons');
+  const reasonsMap = reasonsField.ok && reasonsField.present && isPlainRecord(reasonsField.value)
+    ? reasonsField.value
+    : null;
+  for (const name of M2_REMOTE_PAGEERROR_CHANNELS) {
+    const rawField = readOwnSafe(traceChannels, name);
+    const hasRaw = rawField.ok && rawField.present;
+    const measuredEntry = readOwnSafe(measuredMap, name);
+    const declaredMeasured = measuredEntry.ok && measuredEntry.present && measuredEntry.value === true;
+    if (!hasRaw || !declaredMeasured) {
+      let reason = null;
+      if (reasonsMap) {
+        const reasonEntry = readOwnSafe(reasonsMap, name);
+        if (reasonEntry.ok && typeof reasonEntry.value === 'string' && reasonEntry.value) reason = reasonEntry.value;
+      }
+      outcome.unmeasuredChannels.push(name);
+      outcome.unmeasuredReasons[name] = reason ? clipCollectorText(reason, 120) : 'unmeasured';
+      if (hasRaw && !declaredMeasured) {
+        outcome.errors.push({
+          stage: 'snapshot',
+          code: 'channel-marked-unmeasured',
+          message: `${name} 出现在 traceChannels 但 measured 未声明为 true，按未测处理`,
+        });
+      }
+      continue;
+    }
+    const sanitized = sanitizeCollectorChannel(name, rawField.value);
+    if (!sanitized.ok) {
+      outcome.unmeasuredChannels.push(name);
+      outcome.unmeasuredReasons[name] = 'invalid-channel';
+      outcome.errors.push({ stage: 'snapshot', code: 'invalid-channel', message: sanitized.message });
+      continue;
+    }
+    outcome.traceChannels[name] = sanitized.events;
+    outcome.measuredChannels.push(name);
+  }
+  outcome.pageErrorsSource = outcome.measuredChannels.includes('pageErrors') ? 'collector' : 'legacy';
+  return outcome;
+}
+
+/**
+ * Attach the M356 collector to a freshly opened arm page. Never throws: an
+ * unstaged module, missing attach export or throwing attach returns
+ * `{ collector: null, error }` so the arm trace keeps only legacy fields and
+ * marks the collector channels unmeasured.
+ */
+export async function attachArmPageErrorCollector(page, context, deps = undefined) {
+  const options = deps && typeof deps === 'object' ? deps : {};
+  let attachFn = typeof options.attach === 'function' ? options.attach : null;
+  if (!attachFn) {
+    const load = typeof options.loadCollector === 'function' ? options.loadCollector : loadPageErrorCollectorModule;
+    let mod;
+    try {
+      mod = await load();
+    } catch (err) {
+      return {
+        collector: null,
+        error: { stage: 'load', code: 'collector-unavailable', message: collectorErrMessage(err) },
+      };
+    }
+    attachFn = mod && typeof mod.attachPageErrorCollector === 'function' ? mod.attachPageErrorCollector : null;
+    if (!attachFn) {
+      return {
+        collector: null,
+        error: { stage: 'load', code: 'collector-unavailable', message: 'pageerror-collect.mjs 未导出 attachPageErrorCollector' },
+      };
+    }
+  }
+  let collector = null;
+  try {
+    collector = await attachFn(page, { context });
+  } catch (err) {
+    return {
+      collector: null,
+      error: { stage: 'attach', code: collectorErrCode(err, 'attach-failed'), message: collectorErrMessage(err) },
+    };
+  }
+  if (
+    !collector
+    || typeof collector.collect !== 'function'
+    || typeof collector.detach !== 'function'
+    || typeof collector.snapshot !== 'function'
+  ) {
+    try {
+      if (collector && typeof collector.detach === 'function') collector.detach();
+    } catch { /* best-effort cleanup of a malformed collector */ }
+    return {
+      collector: null,
+      error: { stage: 'attach', code: 'attach-failed', message: 'collector API 缺少 collect/detach/snapshot' },
+    };
+  }
+  return { collector, error: null };
+}
+
+/**
+ * Collect + detach one arm's collector (always in that order, and always
+ * before the caller closes the context). collect() refreshes unhandled
+ * rejections and runs the white-screen probe. On any failure the affected
+ * channels are omitted (fail-closed), detach still runs, and the reason is
+ * recorded in errors.
+ */
+export async function finalizeArmPageErrorCollector(collector) {
+  if (
+    !collector
+    || typeof collector.collect !== 'function'
+    || typeof collector.detach !== 'function'
+    || typeof collector.snapshot !== 'function'
+  ) {
+    try {
+      if (collector && typeof collector.detach === 'function') collector.detach();
+    } catch { /* best effort */ }
+    return unavailableCollectorOutcome('not-attached', null, 'legacy');
+  }
+  const stageErrors = [];
+  let snapshot = null;
+  let status = 'collected';
+  try {
+    snapshot = await collector.collect();
+  } catch (err) {
+    status = 'collect-failed';
+    stageErrors.push({ stage: 'collect', code: collectorErrCode(err, 'collect-failed'), message: collectorErrMessage(err) });
+  }
+  try {
+    const detachResult = collector.detach();
+    if (
+      detachResult
+      && typeof detachResult === 'object'
+      && isSafeArray(detachResult.cleanupErrors)
+      && detachResult.cleanupErrors.length > 0
+    ) {
+      stageErrors.push({
+        stage: 'detach',
+        code: 'cleanup-errors',
+        message: `${detachResult.cleanupErrors.length} 个 listener 卸载失败`,
+      });
+    }
+  } catch (err) {
+    stageErrors.push({ stage: 'detach', code: collectorErrCode(err, 'detach-failed'), message: collectorErrMessage(err) });
+  }
+  if (status === 'collected' && snapshot === null) {
+    status = 'collect-failed';
+    stageErrors.push({ stage: 'collect', code: 'collect-failed', message: 'collector.collect() 未返回 snapshot' });
+  }
+  let outcome;
+  if (status !== 'collected') {
+    outcome = unavailableCollectorOutcome(status, null, 'legacy');
+  } else {
+    outcome = extractArmPageErrorChannels(snapshot);
+    if (outcome.status === 'collected' && outcome.errors.length > 0) outcome.status = 'snapshot-invalid';
+  }
+  const errors = [...stageErrors, ...outcome.errors].slice(0, MAX_COLLECTOR_ERRORS);
+  return {
+    status: outcome.status,
+    schemaVersion: outcome.schemaVersion,
+    traceChannels: outcome.traceChannels,
+    measuredChannels: outcome.measuredChannels,
+    unmeasuredChannels: outcome.unmeasuredChannels,
+    unmeasuredReasons: outcome.unmeasuredReasons,
+    errors,
+    pageErrorsSource: outcome.pageErrorsSource,
+  };
+}
+
+function buildPageErrorCollectorMetadata(outcome) {
+  return {
+    status: outcome.status,
+    schemaVersion: outcome.schemaVersion || null,
+    measuredChannels: outcome.measuredChannels.slice(),
+    unmeasuredChannels: outcome.unmeasuredChannels.slice(),
+    unmeasuredReasons: { ...outcome.unmeasuredReasons },
+    errors: outcome.errors.map((item) => ({
+      stage: String(item.stage),
+      code: String(item.code),
+      message: clipCollectorText(item.message, MAX_COLLECTOR_ERROR_LENGTH),
+    })),
+    pageErrorsSource: outcome.pageErrorsSource === undefined || outcome.pageErrorsSource === null
+      ? null
+      : outcome.pageErrorsSource,
+  };
+}
+
+/**
+ * Assemble one arm trace: legacy fields keep their exact semantics
+ * (pageErrors/consoleErrors/flowError/completedArm/expectedSteps +
+ * bridge verdict fields, key order unchanged), then ONLY the measured
+ * collector channels are spread in. When the collector measured pageErrors
+ * it overrides the legacy pageerror list with the collector's bounded
+ * {message,name} events; otherwise the legacy list stays. Unmeasured
+ * channels are left absent so M349 reads them as unknown/measured=false.
+ */
+export function buildArmTrace(input) {
+  const {
+    gameId,
+    arm,
+    steps,
+    pageErrors,
+    consoleErrors,
+    flowError,
+    bridgeStats,
+    installStatus,
+    installError,
+    bridgeArmOk,
+    expectedSteps,
+  } = input;
+  const outcome = input.collectorOutcome || unavailableCollectorOutcome('not-attached', null, 'legacy');
+  const stepList = isSafeArray(steps) ? steps.slice() : [];
+  const trace = {
+    gameId,
+    arm,
+    steps: stepList,
+    pageErrors: isSafeArray(pageErrors) ? pageErrors.slice() : [],
+    consoleErrors: isSafeArray(consoleErrors) ? consoleErrors.slice() : [],
+    flowError,
+    bridgeStats,
+    installStatus,
+    installError,
+    bridgeArmOk,
+    completedArm: flowError == null && stepList.length === expectedSteps,
+    expectedSteps,
+  };
+  for (const name of M2_REMOTE_PAGEERROR_CHANNELS) {
+    const field = readOwnSafe(outcome.traceChannels, name);
+    if (field.ok && field.present) trace[name] = copyCollectorValue(field.value);
+  }
+  trace.pageErrorCollector = buildPageErrorCollectorMetadata(outcome);
+  return trace;
+}
+
+/**
+ * Fault-isolation placeholder for an arm that crashed before producing a
+ * trace (M281): pageErrors: [] is UNKNOWN via completedArm:false, and the
+ * four collector channels are explicitly ABSENT (no fabricated 0) — the
+ * pageErrorCollector metadata lists all five channels as unmeasured
+ * ('arm-crashed').
+ */
+export function buildArmCrashPlaceholder(game, arm, err) {
+  const flowError = String(err && err.message ? err.message : err).slice(0, 800);
+  const outcome = unavailableCollectorOutcome(
+    'arm-crashed',
+    { stage: 'arm', code: 'arm-crashed', message: clipCollectorText(flowError, MAX_COLLECTOR_ERROR_LENGTH) },
+    null,
+  );
+  return {
+    gameId: game.id,
+    arm,
+    steps: [],
+    pageErrors: [],
+    consoleErrors: [],
+    flowError,
+    bridgeStats: null,
+    installStatus: 'missing-stats',
+    installError: null,
+    bridgeArmOk: arm !== 'bridge-guard',
+    completedArm: false,
+    expectedSteps: game.steps.length,
+    pageErrorCollector: buildPageErrorCollectorMetadata(outcome),
+  };
+}
+
 async function runArm(browser, game, arm, payload) {
   logLine(`arm start game=${game.id} arm=${arm} steps=${game.steps.length}`);
   const context = await browser.newContext({
     viewport: { width: payload.viewport.width, height: payload.viewport.height },
     deviceScaleFactor: payload.viewport.deviceScaleFactor || 1,
   });
-  const page = await context.newPage();
   const pageErrors = [];
   const consoleErrors = [];
-  page.on('pageerror', (err) => {
-    if (pageErrors.length < 50) pageErrors.push({ message: String(err && err.message ? err.message : err).slice(0, 400) });
-  });
-  page.on('console', (msg) => {
-    if (msg.type() === 'error' && consoleErrors.length < 50) {
-      consoleErrors.push({ message: String(msg.text()).slice(0, 400) });
-    }
-  });
   const steps = [];
   const timeoutMs = payload.stepTimeoutMs || 20000;
   let flowError = null;
+  let page = null;
+  let collector = null;
+  let collectorOutcome = null;
   try {
+    page = await context.newPage();
+    page.on('pageerror', (err) => {
+      if (pageErrors.length < 50) pageErrors.push({ message: String(err && err.message ? err.message : err).slice(0, 400) });
+    });
+    page.on('console', (msg) => {
+      if (msg.type() === 'error' && consoleErrors.length < 50) {
+        consoleErrors.push({ message: String(msg.text()).slice(0, 400) });
+      }
+    });
+    // M361: attach the five-channel collector right after newPage, before any
+    // init script or navigation, so its unhandledrejection init script and
+    // page/context listeners cover the whole arm. Attach failures are
+    // fail-closed (collector stays null, channels unmeasured).
+    const attachedCollector = await attachArmPageErrorCollector(page, context);
+    collector = attachedCollector.collector;
+    if (attachedCollector.error) {
+      collectorOutcome = buildUnavailableCollectorOutcome('attach-failed', attachedCollector.error, 'legacy');
+      logLine(`collector attach FAIL game=${game.id} arm=${arm} stage=${attachedCollector.error.stage} code=${attachedCollector.error.code} msg=${String(attachedCollector.error.message).slice(0, 160)}`);
+    }
     if (arm === 'bridge-guard') {
       await page.addInitScript(payload.bundleScript);
     }
@@ -253,21 +841,45 @@ async function runArm(browser, game, arm, payload) {
     flowError = String(err && err.stack ? err.stack : err).slice(0, 800);
   } finally {
     let readback = null;
-    try {
-      readback = await page.evaluate(() => {
-        const s = globalThis.__m2BridgeStats;
-        return {
-          installError: globalThis.__m2InstallError || null,
-          bridgeStats: s ? JSON.parse(JSON.stringify(s)) : null,
-        };
-      });
-    } catch { readback = null; }
+    if (page) {
+      try {
+        readback = await page.evaluate(() => {
+          const s = globalThis.__m2BridgeStats;
+          return {
+            installError: globalThis.__m2InstallError || null,
+            bridgeStats: s ? JSON.parse(JSON.stringify(s)) : null,
+          };
+        });
+      } catch { readback = null; }
+    }
     const verdict = bridgeArmVerdict(arm, readback);
     if (arm === 'bridge-guard' && !verdict.ok) {
       logLine(`bridge arm INVALID game=${game.id} status=${verdict.installStatus} installError=${String(verdict.installError).slice(0, 200)}`);
     }
+    // M361: collect (refresh rejections + white probe) and detach BEFORE the
+    // normal context.close(); a close while attached is recorded by the
+    // collector as a crash event. Failures stay fail-closed: unmeasured
+    // channels are omitted from the trace, never fabricated as zeros.
+    if (collector) {
+      try {
+        collectorOutcome = await finalizeArmPageErrorCollector(collector);
+      } catch (err) {
+        try { collector.detach(); } catch { /* best effort */ }
+        collectorOutcome = buildUnavailableCollectorOutcome('collect-failed', {
+          stage: 'collect',
+          code: 'collect-failed',
+          message: collectorErrMessage(err),
+        }, 'legacy');
+      }
+    }
+    if (!collectorOutcome) {
+      collectorOutcome = buildUnavailableCollectorOutcome('not-attached', null, 'legacy');
+    }
+    if (collectorOutcome.unmeasuredChannels.length > 0) {
+      logLine(`collector channels game=${game.id} arm=${arm} status=${collectorOutcome.status} measured=${collectorOutcome.measuredChannels.join(',') || 'none'} unmeasured=${collectorOutcome.unmeasuredChannels.join(',')}`);
+    }
     await context.close().catch(() => {});
-    return {
+    return buildArmTrace({
       gameId: game.id,
       arm,
       steps,
@@ -278,13 +890,9 @@ async function runArm(browser, game, arm, payload) {
       installStatus: verdict.installStatus,
       installError: verdict.installError,
       bridgeArmOk: verdict.ok,
-      // A completed arm always ran its declared trajectory; an arm
-      // that died before/at navigation has steps.length < expected
-      // and/or a flowError. compare.mjs treats such arms as missing
-      // (unknown pageErrors), never as a measured zero (P2-1).
-      completedArm: flowError == null && steps.length === game.steps.length,
       expectedSteps: game.steps.length,
-    };
+      collectorOutcome,
+    });
   }
 }
 
@@ -297,6 +905,7 @@ async function main() {
   logLine(`static server ${url} sites=${Object.keys(payload.sites).join(',')}`);
   const executablePath = payload.chromePath || '/opt/audit-runner-tools/ms-playwright/chromium-1187/chrome-linux/chrome';
   logLine(`launching chromium ${executablePath}`);
+  const chromium = loadChromium();
   const browser = await chromium.launch({ executablePath, headless: true, args: ['--no-sandbox'] });
   logLine('chromium launched');
   const startedAt = new Date().toISOString();
@@ -354,13 +963,10 @@ async function main() {
           // usable partial artifact. The placeholder is marked
           // completedArm:false — pageErrors: [] here is UNKNOWN,
           // never a measured zero (compare.mjs missing caliber).
+          // M361: the four collector channels stay explicitly absent
+          // (no fabricated 0); pageErrorCollector records arm-crashed.
           logLine(`ARM CRASH game=${game.id} arm=${arm}: ${String(err && err.message ? err.message : err).slice(0, 300)}`);
-          trace = {
-            gameId: game.id, arm, steps: [], pageErrors: [], consoleErrors: [],
-            flowError: String(err && err.message ? err.message : err).slice(0, 800),
-            bridgeStats: null, installStatus: 'missing-stats', installError: null, bridgeArmOk: arm !== 'bridge-guard',
-            completedArm: false, expectedSteps: game.steps.length,
-          };
+          trace = buildArmCrashPlaceholder(game, arm, err);
         }
         traces.push(trace);
         if (trace.completedArm === true) completedArmCount += 1;
@@ -384,7 +990,12 @@ async function main() {
   }
 }
 
-main().catch((err) => {
-  console.error(err && err.stack ? err.stack : String(err));
-  process.exit(1);
-});
+// M361: only run main() when executed directly, so pure-Node tests can
+// import the exported wiring helpers without spelling up playwright or a
+// browser sweep.
+if (process.argv[1] && path.resolve(process.argv[1]) === path.resolve(fileURLToPath(import.meta.url))) {
+  main().catch((err) => {
+    console.error(err && err.stack ? err.stack : String(err));
+    process.exit(1);
+  });
+}

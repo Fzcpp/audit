@@ -29,6 +29,36 @@ import { buildDualRunReport, renderMarkdownReport } from './compare.mjs';
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 export const AUDIT_ROOT = path.resolve(HERE, '..', '..');
 
+// M361: the M356 page-error collector (imported dynamically by
+// remote-worker.mjs) pulls this transitive dependency closure. The remote
+// worker stays flat at the temp-dir root (./bridge-verdict.mjs and
+// ./settle-wait.mjs remain flat imports) while the collector tree is staged
+// under tools/ and src/ so its relative imports (`./pageerror-formal.mjs`,
+// `../m1/formal-gate-schema.mjs`, `../../src/perf-gate/evaluator.mjs`) resolve
+// unchanged. remote-worker tries ./pageerror-collect.mjs first (repo layout)
+// then ./tools/m2/pageerror-collect.mjs (remote staging layout).
+export const M2_PAGEERROR_COLLECTOR_STAGING_FILES = Object.freeze([
+  'tools/m2/pageerror-collect.mjs',
+  'tools/m2/pageerror-formal.mjs',
+  'tools/m2/formal-gate-schema.mjs',
+  'tools/m2/trajectories.mjs',
+  'tools/m1/formal-gate-schema.mjs',
+  'src/perf-gate/evaluator.mjs',
+  'src/perf-gate/window-validator.mjs',
+]);
+
+export function copyPageErrorCollectorStagingFiles(destRoot, sourceRoot = AUDIT_ROOT) {
+  const copied = [];
+  for (const rel of M2_PAGEERROR_COLLECTOR_STAGING_FILES) {
+    const src = path.join(sourceRoot, rel);
+    const dst = path.join(destRoot, rel);
+    fs.mkdirSync(path.dirname(dst), { recursive: true });
+    fs.copyFileSync(src, dst);
+    copied.push(rel);
+  }
+  return copied;
+}
+
 const READY_SELECTOR = Object.freeze({
   'clash-royale': '#screen-title',
   boxhead: '#scr-title',
@@ -235,8 +265,15 @@ export function runRemoteDualRun({ outDir, gamesRoot, games, ignoreRects, stepTi
     // infinite-pause helpers), so it must be staged next to the worker
     // exactly like bridge-verdict.mjs (the run2 ESM-not-found lesson).
     fs.copyFileSync(path.join(HERE, 'settle-wait.mjs'), path.join(tmpRoot, 'settle-wait.mjs'));
+    // M361: stage the pageerror collector dependency tree (preserving the
+    // tools/ and src/ relative layout) as a tarball so the worker can
+    // dynamically import ./tools/m2/pageerror-collect.mjs on the remote host.
+    copyPageErrorCollectorStagingFiles(tmpRoot);
+    const collectorStageTgz = path.join(tmpRoot, 'collector-stage.tgz');
+    const collectorTarCmd = `tar -czf ${shellQuote(toMsysPath(collectorStageTgz))} -C ${shellQuote(toMsysPath(tmpRoot))} ${M2_PAGEERROR_COLLECTOR_STAGING_FILES.map((rel) => shellQuote(rel)).join(' ')}`;
+    execFileSync('bash', ['-c', collectorTarCmd], { timeout: 60000 });
 
-    const scpArgs = ['-q', '-o', 'BatchMode=yes', path.join(tmpRoot, 'input.json'), path.join(tmpRoot, 'remote-worker.mjs'), path.join(tmpRoot, 'bridge-verdict.mjs'), path.join(tmpRoot, 'settle-wait.mjs')];
+    const scpArgs = ['-q', '-o', 'BatchMode=yes', path.join(tmpRoot, 'input.json'), path.join(tmpRoot, 'remote-worker.mjs'), path.join(tmpRoot, 'bridge-verdict.mjs'), path.join(tmpRoot, 'settle-wait.mjs'), collectorStageTgz];
     for (const id of games) {
       const localSite = path.join(tmpRoot, 'sites', id);
       // stage via tar-over-ssh to keep file modes and avoid per-file scp churn
@@ -250,7 +287,10 @@ export function runRemoteDualRun({ outDir, gamesRoot, games, ignoreRects, stepTi
     execFileSync('scp', scpArgs, { stdio: ['ignore', 'inherit', 'inherit'], timeout: 180000 });
 
     // untar on the remote side (small, local to the temp dir)
-    const untarCmd = games.map((id) => `tar -xzf '${remoteTmpDir}/${id}.tgz' -C '${remoteTmpDir}/sites/${id}'`).join(' && ');
+    const untarCmd = [
+      ...games.map((id) => `tar -xzf '${remoteTmpDir}/${id}.tgz' -C '${remoteTmpDir}/sites/${id}'`),
+      `tar -xzf '${remoteTmpDir}/collector-stage.tgz' -C '${remoteTmpDir}'`,
+    ].join(' && ');
     execFileSync('ssh', ['-o', 'BatchMode=yes', 'audit-tencent', untarCmd], { stdio: ['ignore', 'inherit', 'inherit'], timeout: 60000 });
 
     const remoteCmd = [
