@@ -255,3 +255,57 @@ MS1 方案 A 的收口项（M71/M72/M73/M74/M75）与公开开源决策落地（
 | **微信端平台与证据红线** | `06` §8 M3 行；`07`；`00` H5 | wx 模拟器出现 `RET_NOT_EXISTS`/行高跳动/WebGL1 实例化丢失/GL 污染丢图标 → 该款 wx 不进发布矩阵；显存超预算优先砍 backdrop 快照频次/分辨率或改局部纹理槽 | 把 M85 纯 Node 包体检查或 Web `site/` 试算当 wx 模拟器/真机通过；`wx-smoke` mock 顶替模拟器/真机；宣称未验「微信真机流畅」；未授权 push 根仓 `main` |
 | **并行 agent 503 / 流式中断恢复与持续自治推进** | **ADR-020、ADR-023** | 接续期保留 worktree 与分支现场，盘点 `git status`/`git diff`/`git log` 后由新 worker 接续；**ADR-023 持续自治期由主管统筹持续高并行推进，不执行 MS1 后停机等待** | `git reset --hard` / `git clean -fd` 清半成品；手改 `.tower/comms/`；以「停机等待」为由搁置用户授权的持续任务，或以「持续自治」为由绕过 scope/独立评审/Chief 统一发布 |
 | **已证伪路线防回潮** | `00` §6；`08` Part B | 新提案过「离线正确性 → 真页 engagement → `windowValid=true` 配对 A/B」三关，不复活 prewarm / LSW / TemplateCache warm / PREBAKE 长键 / CCC / CSM-1 / B5a / B4 setter 克隆 / canonical 全树长键 / `#279` 默认开 | 换名换壳重提；只拿离线微基准倍数切默认 |
+
+---
+
+## 7. PR Flow 拍板与合入批次同步（2026-12-25 12:10 +0800 实查，核对基点 `66530ce`）
+
+> 本节为追加同步节：上文 §1–§6 的 `381131e`/`d12be51` 快照数字与历史行原样保留不改写；与本节冲突的「尚未推送 / 在途 / 进行中」表述以本节实时核对为准（同 `11` 的惯例：旧快照留档、新节更新）。所有数字均来自本节落笔时的真实命令输出（`git rev-parse`、`git log --first-parent`、`git ls-tree`/`ls` 计数、GitHub REST API 只读查询、定向测试 TAP 汇总），未在公开仓实测的自动化能力一律标【未证实待验】。本节不改变任何里程碑结论：**M0b-②干净窗、`M1`/`M2`/`M3` 硬门状态与 §1.4/§6 原样继续有效**，本轮证据只是流程与纯 Node 定向测试证据，严禁读成里程碑硬门全过。
+
+### 7.1 PR Flow 已拍板方案（GitLab Flow · release-branch 模型，GitHub 托管）
+
+单一事实源为 [`12-WORKFLOW-PR-FLOW.md`](12-WORKFLOW-PR-FLOW.md)；操作细则见 [`10-ENGINEERING-HANDBOOK.md`](10-ENGINEERING-HANDBOOK.md) §9.1。方案要点（2026-12-25 拍板，提交 `6c9e417` 正式化）：
+
+1. **`main` 是唯一长期开发/集成主干**（`Fzcpp/audit` 受保护：仅经 PR 合入、必需检查 `scope-guard` + `directed-tests`、禁强推禁删除、合并后自动删分支）。**不设 `dev`/`develop` 等长期集成分支**——曾短暂创建的远端 `dev` 已删除（API 404）。任务简报中出现的「`main` 生产 / `dev` 集成」旧口径已被本拍板纠正（`dev` 仅保留为 Tower 本地过渡缓冲名 `tower-base-20261224` 的历史称谓，不是远端集成分支）；引用流程时一律以 `main` 唯一主干为准。
+2. **短命分支从 `main` 切出**：`feat/<mission>-<slug>`、`fix/<mission>-<slug>`、`docs/<slug>`、`test/<slug>`、`chore/<slug>`、`ci/<slug>`（紧急修复用 `hotfix/<slug>` 且须 upstream first）；合并后自动删除。提交遵循 Conventional Commits（`type(scope): subject`，带 mission 编号）；`main` 以 merge commit 合入，仅 docs/chore 单提交可用 squash；PR 软上限 ≤400 行变更（不含测试/文档/lockfile/夹具）。
+3. **发布**：里程碑时从 `main` 切受保护 `release/vX.Y`，只接受 `git cherry-pick -x <sha>` 自 `main` 的 backport PR，并打 annotated tag `vX.Y.Z`；**禁止**把 release 分支反向 merge 回 `main`。
+4. **必需检查与标签门（第一阶段）**：`scope-guard`（PR diff 清单对 PR 正文 `## Scope` 段，污染类文件任何 scope 不放行；实现 `tools/pr-gate/scope-check.mjs`）与 `directed-tests`（按改动路径映射 `test/<module>/`、单进程 `--test-concurrency=1`、透传真实退出码、无映射时跑 `test/smoke.test.mjs` 并上报 `unmapped`；实现 `tools/pr-gate/directed-tests.mjs`）为合并硬门，由 `.github/workflows/pr-gate.yml` 双 job 执行。同一 GitHub 账号无法原生 Approve 自批，第一阶段以「独立评审结论同步为 PR 评论 + `review-clean` 标签」为准入分量；独立 bot 双人评审为后续升级项【未证实待验：bot 账号与分支保护 `required_approving_review_count>=1` 尚未落地】。
+5. **串行合并队列**：同一时刻只合一个 PR；入队（`ready-to-merge`）须同时满足双检查全绿、PR 模板必填齐全、无 `blocked`/未决 `changes-requested`、与 `main` 同步（up-to-date）。GitHub 合并队列 REST 端点在本仓计划下不支持（404），过渡期由 Tower 串行合并充当队列。
+6. **Tower 状态映射**：规划=`tower.plan` 建 mission；编码=worktree 提交；交付=worker `tower.complete`（PR Ready，挂 `review-needed`）；评审=独立 reviewer 结论同步 PR 评论并打 `review-clean`/`changes-requested`；返工=同 PR 追加 commit 回送审；合并=`tower.merge` 串行合入。PR 标签全集：`coding`、`review-needed`、`changes-requested`、`review-clean`、`ready-to-merge`、`ci-failing`、`blocked`。
+7. **过渡期双轨**：worker 只在 Tower worktree 按明确 pathspec 提交、不直接 push、不直接开 PR；合格后由 Chief（或已评审桥脚本）推送短命分支、创建/更新 PR 并同步内层公开仓。**内层整仓 bump 自动化未落地【未证实待验】**：`tower-base-20261224` 合入后镜像到 `Fzcpp/audit` 仍走 `10` §1.2 的 Chief 手工 SOP（逐清单同步 + 定向验证 + API 核对 SHA），`pr-bridge.mjs` 只做分支推送与 PR/评论/标签同步，不执行整仓 bump（细则见 `10` §9.1.5）。
+
+### 7.2 `d12be51` 之后合入批次与时间线（实查）
+
+落笔时点 `git rev-parse tower-base-20261224` = **`66530ceb25bbb2bbd5e59f9555cc0a7b61dd705f`**（短 `66530ce`，Tower 集成分支当前头）。自上文终查基点 `d12be51`（§14.35，2026-12-25 09:24:02 +0800）至 `66530ce`，`--first-parent` 共推进 **89 个提交**（**87 个 merge commit** + **2 个非 merge 直接文档提交**：`9bf2569`、`6c9e417`），其间 PR Flow 三步落地与 Tower 侧复核批次交错合入，关键节点如下（时间为 +0800，`git log` 实读）：
+
+| 节点 | 时间 | 事实 |
+|---|---|---|
+| `c361fa2` 第一阶段 CI 门合入 | 11:20:21 | Merge `feat/m191-pr-flow-rollout-stage1-ci-gate-temp`：`.github/pull_request_template.md`、`CODEOWNERS`、`pr-gate.yml`（双 job）、`tools/pr-gate/{scope-check,directed-tests}.mjs` 及单测入仓（8 文件） |
+| `9bf2569` 文档同步（非 merge） | 11:38:40 | `docs(audit): record GitHub Flow PR workflow, sync AGENTS/README/docs and smoke whitelist`（6 文件） |
+| `6c9e417` GitLab Flow 正式化（非 merge） | 11:51:55 | `docs(audit): formalize GitLab Flow release-branch workflow and sync AGENTS`：`12-WORKFLOW-PR-FLOW.md` 全面改写为 release-branch 模型并同步根/内层 `AGENTS.md`、`README.md`、`10` §9 与 `pr-gate.yml` 触发分支（7 文件） |
+| `91ac818` 第二阶段桥合入 Tower 主干 | 12:01:06 | Merge `feat/pr-flow-stage2-tower-github-pr-automatio`（M198）：`tools/pr-gate/pr-bridge.mjs`（850 行）+ 单测（609 行）+ `README.md` 更新（3 文件，+1,537/−2）；含 R1 收口 `174ba09`（`--apply` 仅认命令行开关、`--check-auth` 与 `--dry-run` 同传拒绝） |
+| `0469d86` / `66530ce` Tower 侧复核合并 | 12:01–12:02 | M192 layout-scheduler 复核（R1–R3）与 M196 text-l1 复核（R1–R2）依次合入 `tower-base-20261224`，其内容对应远端 PR #2/#3（见 §7.3） |
+
+其余 80 余个 merge 为同期各模块对抗复核批次（`git log --merges d12be51..66530ce` 可完整枚举），均只证明各自模块的纯 Node/定向证据，不改变里程碑结论。
+
+### 7.3 公开仓真实 PR 与远端状态（带 token API 只读实查）
+
+本节于 2026-12-25 12:09 +0800 用环境变量 token 调 GitHub REST API 只读核对（只输出编号/SHA/状态，不输出任何凭据明文）：
+
+- **`Fzcpp/audit` 已存在真实 PR #1–#3 且均为 `merged=true`、base=`main`**：
+  - **PR #1** `feat(pr-gate): M198 Tower→GitHub PR automation bridge`，head `feat/m198-pr-bridge`（`6a77f34f…`），merge commit `372ef35b…`；
+  - **PR #2** `fix(layout-scheduler): M192 recheck audit fixes`，head `feat/m192-layout-scheduler-recheck`（`f679653a…`），merge commit `9e76db66…`；
+  - **PR #3** `fix(text-l1): M196 recheck audit fixes`，head `fix/m196-text-l1-recheck`（`f085568c…`），merge commit `8503a96e…`。
+- **远端 `main` HEAD** = **`8503a96e1820511842423fe0418b1bd8f053e546`**（即 PR #3 的 merge commit），其 tree 为 `973014fbc7d269303f346376835ccefa971e3bf2`。这订正上文 §1.1「远端仍为 `2f0ac2e`、尚未推送 `381131e`」的快照状态（该行保留为历史时点记录）。
+- **本地 Tower 头与远端不是同一 tree【代码实证】**：`66530ce:audit` tree = `3d8228baa9fb44b7e5df0be36e0bf11f882e40f1`，与远端 `8503a96` tree 不等；Tower 侧 `91ac818:audit` tree（`64c6de9f…`）、`ab0dde9:audit` tree（`284b66ef…`）亦各异。原因在于 Tower 集成线（`tower-base-20261224` 普通文件跟踪 + 双轨文档提交 `9bf2569`/`6c9e417`）与内层公开仓（短命分支 PR 合入 `main`）是两条并行同步路径、提交图不同。**两轨内容是否逐文件等价须另以 `git archive` 逐文件比对后才能下结论，标【未证实待验】**；不得仅因 PR 编号对应就宣称两轨字节一致。后续以实时 API + `git ls-tree` 核对为准，Chief 镜像推送仍为手工 SOP（`10` §1.2）。
+
+### 7.4 本轮资产计数与定向测试证据（实测，严禁冒充硬门）
+
+在 `66530ce` 工作树实测（`ls`/`find`/`grep`）：`src/` **31 个目录**（新增 `src/layout-l2-own/` 自 M99 合入）、共 **111 个 `.mjs`**、`node:` 导入 **0** 处；`tools/` **32 个目录**（含 `pr-gate`、`gpu-uploader-verify` 等）；`reports/` **23 个目录**；`test/` **70 个测试子目录** + `smoke.test.mjs`（目录项合计 71）。上文 §2 的 `381131e` 计数（30 目录/107 个 `.mjs`、tools 27、reports 19、test 64）保留为该时点快照，差异来自后续批次合入，不回改旧行。
+
+本轮只跑文档存在性与 PR 门定向测试（单进程、重定向日志查真实退出码，未跑全量 `npm test`）：
+
+- `node --test test/smoke.test.mjs --test-concurrency=1` → **exit 0，tests 6 / pass 6 / fail 0 / skipped 0**（文档白名单与跨文档锚点门）。
+- `node --test "test/pr-gate/*.test.mjs" --test-concurrency=1` → **exit 0，tests 55 / pass 55 / fail 0 / skipped 0**（`scope-check`/`directed-tests`/`pr-bridge` 单测）。
+
+上述两项是纯 Node 本地定向证据：**不等于**内层仓 CI 双 job 已在本机复现全绿（CI 结果以对应 PR 的 checks 为准，本地未查）、**不等于**任何里程碑硬门通过，更不改变 §6 的止损准则。桥接脚本真实 `--apply` 行为以 PR #1 的真实合入为据【代码实证：PR #1 merged】，但默认 `base=dev` 与现行 `main` 规范的差距仍须操作时显式 `--base main`（`10` §9.1.3 第 4 条），该差距未标已修复。M0b-② `windowValid=true` 基线、M1/M2/M3 整体硬门状态与 §1.4 原样：仍未整体通过（见 `11` §14.36 对照）。

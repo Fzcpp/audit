@@ -989,4 +989,43 @@ try {
 
 ## 9. 协作工作流：GitLab Flow（release-branch 模型，GitHub 托管，2026-12-25 起）
 
-`main` 唯一长期开发/集成主干（受保护，仅 PR 合入）+ 短命 `feat/fix/docs/test/chore/ci` 分支（合并后自动删）+ PR 必需检查 `scope-guard`/`directed-tests` + `review-clean` 标签门 + 串行合并队列；**不设 `dev` 分支**（曾建远端 `dev` 已删除）。需要版本发布时从 `main` 切受保护 `release/vX.Y`，只接受自 `main` cherry-pick 的 backport PR 并打 annotated tag `vX.Y.Z`，遵循 **upstream first**（禁止 release 反向合回 main）。提交用 Conventional Commits，`main` 以 merge commit 合入。标签语义与 Tower 状态映射：`coding` / `review-needed` / `changes-requested` / `review-clean` / `ready-to-merge` / `ci-failing` / `blocked`。PR 模板、CODEOWNERS、网关脚本在 `.github/` 与 `tools/pr-gate/`（M188 已合入）；Tower→GitHub 自动化桥接 `pr-bridge.mjs` 属第二阶段（M198 进行中，默认 dry-run，`--apply` 才真实调用）。过渡期 worker 仍不 push、不开 PR，由 Chief 按 `docs/12-WORKFLOW-PR-FLOW.md` 与 §6 双轨规则同步公开仓。
+`main` 唯一长期开发/集成主干（受保护，仅 PR 合入）+ 短命 `feat/fix/docs/test/chore/ci` 分支（合并后自动删）+ PR 必需检查 `scope-guard`/`directed-tests` + `review-clean` 标签门 + 串行合并队列；**不设 `dev` 分支**（曾建远端 `dev` 已删除）。需要版本发布时从 `main` 切受保护 `release/vX.Y`，只接受自 `main` cherry-pick 的 backport PR 并打 annotated tag `vX.Y.Z`，遵循 **upstream first**（禁止 release 反向合回 main）。提交用 Conventional Commits，`main` 以 merge commit 合入。标签语义与 Tower 状态映射：`coding` / `review-needed` / `changes-requested` / `review-clean` / `ready-to-merge` / `ci-failing` / `blocked`。PR 模板、CODEOWNERS、网关脚本在 `.github/` 与 `tools/pr-gate/`（M188 已合入）；Tower→GitHub 自动化桥接 `pr-bridge.mjs` 属第二阶段（M198 已合入并经真实 PR 验证，默认 dry-run，`--apply` 才真实调用；细则见 §9.1 与 `docs/12-WORKFLOW-PR-FLOW.md` §7 更新注记）。过渡期 worker 仍不 push、不开 PR，由 Chief 按 `docs/12-WORKFLOW-PR-FLOW.md` 与 §6 双轨规则同步公开仓。
+
+### 9.1 PR 操作规程（开 PR、必需检查、合并与收尾；细则以 `docs/12-WORKFLOW-PR-FLOW.md` 与 `tools/pr-gate/README.md` 为准）
+
+> 本节是可执行清单，不另立门值。所有阈值以 `00`/`06` 为准；本节出现的变化仅为流程动作（开 PR / 查 CI / 合并 / 删分支 / 同步台账），**不得**借流程调整放宽任何硬门阈值（含 `windowValid`、像素容差、退出码门），不得把局部或纯 Node 证据写成里程碑硬门全过。
+
+#### 9.1.1 开 PR 前（作者自查）
+
+1. 分支自最新 `main`（内层公开仓）切出，命名 `feat/<mission>-<slug>`、`fix/<mission>-<slug>`、`docs/<slug>`、`test/<slug>`、`chore/<slug>`、`ci/<slug>` 之一；Tower worktree 分支沿用 Tower 既有命名，推送到内层仓时须映射为上述短命分支名，不得把 `tower-base-20261224` 或长期集成名推为 PR head。
+2. 提交遵循 Conventional Commits（`type(scope): subject`，可选带 mission 编号）；`main` 以 merge commit 合入，仅 docs/chore 单提交可用 squash。
+3. 改动全在自身 mission `Scope` 与 PR 正文 `## Scope` 声明内；本地先跑本模块定向测试（单进程 `--test-concurrency=1`，重定向日志后查真实退出码，**禁止用管道 `tail` 覆盖退出码**），并把真实命令、退出码与 `tests/pass/fail/skipped` 计数写入 PR 正文「定向测试」段；未跑项如实标注，禁止写「应该能过」。
+4. PR 正文必填：mission 编号与标题、Scope 路径、基线 commit（短 SHA/完整 SHA + 基线名）、定向测试真实结果、硬门未改声明（逐项：未改容差/预算/`windowValid`、未手改已落盘报告 JSON、未伪造像素/计时通过）、证据分层标签【代码实证】【估算/推断】【未证实待验】；软上限 ≤400 行变更（不含测试/文档/lockfile/夹具），超出须在正文说明或拆 PR。
+5. 卫生：PR 不混入 `out/`、`verify-output/`、`.cache/`、`node_modules/`、`target/`、`.tower/`、`*.log` 与快照临时目录；token 只从环境变量 `GITHUB_TOKEN`/`GH_TOKEN` 读取，禁止拼进命令行/URL/文件，验证只输出登录名或布尔值。
+
+#### 9.1.2 必需检查 `scope-guard` 与 `directed-tests`（合并准入硬门）
+
+| 检查 | 本地复现（在 `audit/` 下，单进程，重定向日志查退出码） | 失败处置 |
+|---|---|---|
+| `scope-guard`（`tools/pr-gate/scope-check.mjs`） | `node tools/pr-gate/scope-check.mjs --files-file <清单文件> --scope '<Scope 声明>'`；清单一行一个路径（仓库根相对或 `audit/` 前缀写法均可，脚本归一）；污染类路径（`**/out/**`、`**/verify-output/**`、`**/.cache/**`、`**/node_modules/**`、`**/target/**`、`**/.tower/**`、`*.log`）任何 scope 均不放行；空清单/声明缺失判失败 | 超 scope 须拆分或补声明并重审；混入污染文件须移出 PR 后重推；挂 `ci-failing` 直至复跑全绿 |
+| `directed-tests`（`tools/pr-gate/directed-tests.mjs`） | `node tools/pr-gate/directed-tests.mjs --files-file <清单文件>`（按改动路径映射 `test/<module>/` 单进程跑，透传子进程真实退出码）；无映射且文件清单非空时改跑 `test/smoke.test.mjs` 并打出 `fallback=true` 与 `unmapped` 清单；无映射又无 smoke 直接失败；无任何映射的灰区路径须显式上报、不得静默跳过 | 定向测试非零退出即不得入队；按真实失败修代码或补测试后重跑；无映射路径须在正文标【未证实待验】并说明兜底口径 |
+
+两检查在 CI 侧由 `.github/workflows/pr-gate.yml` 的双 job 执行（触发 `main` 与 `release/**`，路径过滤 `src/**`、`tools/**`、`test/**`、`.github/**`、`crates/**`、`kernel/**`）。本地复跑只是预演，以 CI 双 job 真实退出码为准入依据；本节不保存任何历史退出码数字（实时结果查对应 PR 的 checks）。
+
+#### 9.1.3 评审、标签与串行合并队列
+
+1. PR 流程状态以标签表达：`coding`（编码中，可 Draft）→ `review-needed`（待评审）→ 评审结论落 PR 评论并打 `review-clean` 或 `changes-requested` → 双检查全绿且无 `blocked` 时打 `ready-to-merge` → 串行合并入队。`ci-failing` 优先级高于评审，任一检查红即先修门再送审。Tower 侧对应关系：worker 完工=PR Ready（`review-needed`）、独立 reviewer 结论同步为 PR 评论+标签（`review-clean`/`changes-requested`）、`tower.merge`=串行合并队列（一次一个 PR）。
+2. 第一阶段标签门：同一 GitHub 账号不能原生 Approve 自己的 PR，故以「独立评审结论成为 PR 评论 + `review-clean` 标签」为准入分量，不伪造 Approve、不自批；`ready-to-merge` 必须与 `review-clean` 成对出现（`pr-bridge.mjs` 在代码层强制：`--state ready-to-merge` 而 `--review` 非 `clean` 直接拒绝）。独立 bot 双人评审为后续升级项【未证实待验：bot 账号建立与分支保护 `required_approving_review_count>=1` 尚未落地】。
+3. 合入前 PR 须基于最新 `main`（up-to-date）；入队后基线推进导致冲突或检查变红，自动摘除 `ready-to-merge` 回 `ci-failing`/`changes-requested`，修复后重新检查全绿再入队。GitHub 合并队列 REST 端点在本仓计划下不支持（过渡期由 Tower 串行充当队列）。
+4. 桥接脚本调用纪律：`node tools/pr-gate/pr-bridge.mjs` 默认 dry-run 只打印计划（零网络、无需 token）；真实同步须显式 `--apply`（`PR_BRIDGE_APPLY` 环境变量不启用真实调用，fail-closed）；重复执行同状态零写调用（幂等，不重建 PR、不重发评论）。**注意默认 base**：脚本默认 `base=dev`（历史默认，见 `tools/pr-gate/README.md` 与脚本 `DEFAULT_BASE`），而现行规范为 `main` 唯一主干、无 `dev` 分支——真实开 PR 必须显式传 `--base main`（或 `PR_BRIDGE_BASE=main`），禁止带着默认 `dev` 直接 `--apply` 后再靠 422/404 兜底。
+
+#### 9.1.4 合并后收尾（删分支与台账同步）
+
+1. 以 merge commit 合入 `main`（docs/chore 单提交可用 squash）；合并后 GitHub 侧自动删除 head 短命分支（仓库设置已开启自动删分支），Tower 侧 worktree 由 `tower.teardown` 统一清理，禁止长期保留已合分支继续叠加改动。
+2. Chief 或桥脚本在合并后同步更新 `docs/09-CURRENT-STATUS-AND-ROADMAP.md`（现状/路线图）与 `docs/11-EVIDENCE-LEDGER.md`（证据账本末尾新节）对应条目：合入 SHA/merge 时间、定向测试命令与真实退出码/`tests` 计数、证据分层标签与适用边界一并落盘；未验证项标【未证实待验】，禁止改写历史快照行数字、禁止手改已落盘报告 JSON。
+3. 里程碑发布时按 `docs/12-WORKFLOW-PR-FLOW.md` §5 从 `main` 切受保护 `release/vX.Y`，只接受 `git cherry-pick -x <sha>` backport PR 并打 annotated tag `vX.Y.Z`，遵循 upstream first（禁止 release 反向 merge 回 `main`）。
+
+#### 9.1.5 内层 bump 自动化待办（未证实待验，不得写成已自动化）
+
+- 【未证实待验】「内层 bump 自动化」——即 Tower 本地集成分支（`tower-base-20261224`）合入后自动镜像到内层公开仓 `Fzcpp/audit` 并推进整仓 `main` 的自动流程——**尚未落地**：现状仍是 §1.2 的 Chief 手工 SOP（内层仓核对远端 SHA → 逐文件/`git archive` 同步清单 → 内层仓全量定向验证 → 精确 pathspec 提交 → 临时 extraheader 推送 → API 核对远端 SHA）。`pr-bridge.mjs` 只负责分支推送与 PR 开/更、评论镜像、标签同步，**不执行**内层整仓 bump（子树镜像/远端 SHA 推进仍由 Chief 按 §1.2 人工执行并在 `11` 记账）。待办验收标准：自动 bump 须做到「按清单增量同步、推送前全量定向验证 0 fail、推送后 API 核对 SHA 与本地一致、失败不强推不洗绿」四项齐全后才可在 `09`/`11` 改标已自动化；在此之前一律标【未证实待验】。
+- 同理，外层根仓 `games/audit-lab` gitlink bump 属 ADR-022 单独授权的根仓发布步骤，只由 Chief 在根仓 `main` 发布分支操作，普通 worker 不 bump 任何 gitlink；其自动化同样未落地【未证实待验】。
