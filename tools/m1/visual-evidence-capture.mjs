@@ -292,6 +292,12 @@ function px(v, label) {
 // box reference). Element outer boxes equal preset node boxes (border-box), placed at
 // instance x/y. Progress fill width = w * effective progress (exact float px).
 //
+// M312: progress fill carries the progress node's preset radii as its own
+// border-radius inside the overflow:hidden rounded track — draw-plan writes the
+// fill instance with node.radii on all four corners, so a square-ended child
+// rect did not mirror the preset (it changed the trailing edge into a straight
+// cut and, at fractional widths, Chrome's CSS-pixel rounding moved it too).
+//
 // M297: DOM-mirror text now follows preset slot geometry. Each text node is
 // emitted as one absolutely-positioned span per character slot, positioned with
 // computeTextSlotGeometry (quadW/quadH/stepX/baseX/startY from the shared atlas
@@ -344,9 +350,10 @@ export function buildDomMirrorHtml({ bundle, instances, slotValuesByKey, viewpor
           ? finite(values[progSlot.name], `${node.id} progress value`)
           : finite(node.progress !== undefined ? node.progress : 1, `${node.id}.progress`);
         const fillW = computeProgressFillRect([left, top, width, height], p)[2] - left;
+        const fillRadiusCss = radii > 0 ? `border-radius:${px(radii, `${node.id}.radii`)};` : '';
         els.push(
           `<div data-box-id="${inst.key}:${node.id}:track" data-box-kind="track" style="${base}background:${cssColor(node.trackColor, `${node.id}.trackColor`)};overflow:hidden;">`
-          + `<div data-box-id="${inst.key}:${node.id}:fill" data-box-kind="fill" style="position:absolute;left:0px;top:0px;width:${px(fillW, `${node.id}.fillWidth`)};height:100%;background:${cssColor(node.fillColor, `${node.id}.fillColor`)};"></div></div>`,
+          + `<div data-box-id="${inst.key}:${node.id}:fill" data-box-kind="fill" style="position:absolute;left:0px;top:0px;width:${px(fillW, `${node.id}.fillWidth`)};height:100%;${fillRadiusCss}background:${cssColor(node.fillColor, `${node.id}.fillColor`)};"></div></div>`,
         );
       } else if (node.kind === 'text') {
         const textSlot = slots.find((s) => s.type === 'text');
@@ -1448,7 +1455,7 @@ async function runCapture(args) {
       boxPairing: 'stable id `${componentKey}:${nodeId}[:track|:fill]`, glyph quads excluded (no DOM counterpart) disclosed via glyphExcluded; DOM text container boxes excluded from vector pairing disclosed via textReferenceExcluded; text content compared for real by compareTextContents (DOM textBoxes[].text vs mountIR getLogicalSlotValues text slots, node->slot mapping) and emitted as textMismatches',
       goldenKind: GOLDEN_KIND_DOM_MIRROR,
       goldenSource: GOLDEN_SOURCE_DOM_MIRROR,
-      domMirror: 'in-memory HTML rendered by official Chrome DOM engine; progress fill width = w*fround(p) via computeProgressFillRect; text = preset slot values as per-character absolute spans positioned by computeTextSlotGeometry (quadW/quadH/stepX/baseX/startY, Consolas bold atlas font) with in-page baseline calibration to the atlas quad (M297; see buildDomMirrorHtml header). Text boxes fully clipped by overflow:hidden ancestors (#stage / cardTile scissor) paint no glyphs in either image and are skipped from ink/inkMass/paint masking, disclosed via per-DPR clippedTextBoxes (R1 P2-1); ink on the remaining painted text is the true residual (M297 R1 re-measure: <=0.68 DPR1 / <=1.41 DPR2 on visible text; the old 4.0/3.0 came from clipped empty rects).',
+      domMirror: 'in-memory HTML rendered by official Chrome DOM engine; progress fill width = w*fround(p) via computeProgressFillRect and fill border-radius = node.radii inside the overflow:hidden rounded track (M312, mirrors draw-plan fill radii); text = preset slot values as per-character absolute spans positioned by computeTextSlotGeometry (quadW/quadH/stepX/baseX/startY, Consolas bold atlas font) with in-page baseline calibration to the atlas quad (M297; see buildDomMirrorHtml header). Text boxes fully clipped by overflow:hidden ancestors (#stage / cardTile scissor) paint no glyphs in either image and are skipped from ink/inkMass/paint masking, disclosed via per-DPR clippedTextBoxes (R1 P2-1); ink on the remaining painted text is the true residual (M297 R1 re-measure: <=0.68 DPR1 / <=1.41 DPR2 on visible text; the old 4.0/3.0 came from clipped empty rects).',
     },
     slot: null,
     perDpr: {},
