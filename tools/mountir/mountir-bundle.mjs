@@ -1,0 +1,527 @@
+// M243: build an audit-m1-measurement-bundle/1 JSON from run-mountir.mjs browser results.
+// Pure JS (no node:* imports, no IO) so both Node tools and tests can use it.
+//
+// Honesty contract:
+//   - Only measured fields are populated from real runner output (coldMount / hudL1 /
+//     environment / evidenceLayers / disclosure.tierCounts / disclosure.dprReadback).
+//   - Sections the prototype does not measure (box Chrome DOM oracle, vsChrome, irVsOld,
+//     glDraw, scroll backdrop/gpuMs) are emitted as explicit null, never synthesized.
+//   - windowValid / exclusiveWindow / chromeLockHeld / formalWindow are strictly false and the
+//     windowDeclaration names the run as a non-exclusive reference window (非正式窗). The M237
+//     producer (tools/m1/formal-gate-producer.mjs) therefore rejects this bundle for formal M1
+//     purposes by design; that rejection is the honest outcome for this reference window.
+
+export const MOUNTIR_MEASUREMENT_BUNDLE_SCHEMA_VERSION = 'audit-m1-measurement-bundle/1';
+export const MOUNTIR_MEASUREMENT_BUNDLE_KIND = 'audit-m1-measurement-bundle';
+export const MOUNTIR_REFERENCE_WINDOW_DECLARATION = '非独占参考窗（未持本机 .team/chrome.lock，非 M1 正式干净窗）；非正式达标窗，windowValid=false，不构成 M1 正式门报告。';
+
+const DPR_KEYS = Object.freeze(['1', '2']);
+const TIER_KEYS = Object.freeze(['l1', 'l2', 'l3', 'patchSlots', 'kernelSteps', 'measureTextCalls', 'pinnedComponents', 'circuitOpened', 'fullTreeScans']);
+
+function isPlainObject(value) {
+  return value !== null && typeof value === 'object' && !Array.isArray(value);
+}
+
+function requireObject(value, label) {
+  if (!isPlainObject(value)) throw new Error(`buildMountirMeasurementBundle: ${label} must be an object`);
+  return value;
+}
+
+function requireFiniteNumber(value, label) {
+  if (typeof value !== 'number' || !Number.isFinite(value)) {
+    throw new Error(`buildMountirMeasurementBundle: ${label} must be a finite number (got ${String(value)})`);
+  }
+  return value;
+}
+
+function requireNonNegativeNumber(value, label) {
+  requireFiniteNumber(value, label);
+  if (value < 0) throw new Error(`buildMountirMeasurementBundle: ${label} must be >= 0 (got ${value})`);
+  return value;
+}
+
+function requireNonNegativeInteger(value, label) {
+  if (typeof value !== 'number' || !Number.isInteger(value) || value < 0) {
+    throw new Error(`buildMountirMeasurementBundle: ${label} must be a non-negative integer (got ${String(value)})`);
+  }
+  return value;
+}
+
+function requireNonEmptyString(value, label) {
+  if (typeof value !== 'string' || value.trim().length === 0) {
+    throw new Error(`buildMountirMeasurementBundle: ${label} must be a non-empty string (got ${String(value)})`);
+  }
+  return value;
+}
+
+function round6(value) {
+  return Math.round(value * 1e6) / 1e6;
+}
+
+export function medianOf(values) {
+  const arr = values.slice().sort((a, b) => a - b);
+  if (arr.length === 0) return null;
+  const mid = Math.floor(arr.length / 2);
+  return arr.length % 2 === 1 ? arr[mid] : (arr[mid - 1] + arr[mid]) / 2;
+}
+
+function requireNumberArray(value, label) {
+  if (!Array.isArray(value) || value.length === 0) {
+    throw new Error(`buildMountirMeasurementBundle: ${label} must be a non-empty number array (got ${JSON.stringify(value)})`);
+  }
+  return value.map((item, idx) => requireNonNegativeNumber(item, `${label}[${idx}]`));
+}
+
+function readDprEvidence(results) {
+  const dprEvidence = requireObject(results.dprEvidence, 'results.dprEvidence');
+  const hudBurst = requireObject(results.hudBurst, 'results.hudBurst');
+  const kernelMode = typeof results.kernelMode === 'string' && results.kernelMode.length > 0 ? results.kernelMode : 'prototype';
+  const perDpr = {};
+  for (const dpr of DPR_KEYS) {
+    const ev = requireObject(dprEvidence[dpr], `results.dprEvidence[${dpr}]`);
+    const cold = requireObject(ev.coldMount, `results.dprEvidence[${dpr}].coldMount`);
+    const vp = requireObject(ev.viewportActual, `results.dprEvidence[${dpr}].viewportActual`);
+    const gpu = requireObject(ev.gpuInfo, `results.dprEvidence[${dpr}].gpuInfo`);
+    const samples = requireNumberArray(cold.frameMsSamplesWithFirstFrame, `results.dprEvidence[${dpr}].coldMount.frameMsSamplesWithFirstFrame`);
+    const peakFrameMsWindow = requireNonNegativeNumber(cold.peakFrameMsWindow, `results.dprEvidence[${dpr}].coldMount.peakFrameMsWindow`);
+    const rowT = requireNonNegativeNumber(cold.rowT, `results.dprEvidence[${dpr}].coldMount.rowT`);
+    const wallToSettled = requireNonNegativeNumber(cold.wallToSettled, `results.dprEvidence[${dpr}].coldMount.wallToSettled`);
+    const syncMs = requireNonNegativeNumber(cold.coldSyncMs, `results.dprEvidence[${dpr}].coldMount.coldSyncMs`);
+    const devicePixelRatio = requireFiniteNumber(vp.devicePixelRatio, `results.dprEvidence[${dpr}].viewportActual.devicePixelRatio`);
+    if (Math.abs(devicePixelRatio - Number(dpr)) > 1e-6) {
+      throw new Error(`buildMountirMeasurementBundle: DPR${dpr} readback mismatch: devicePixelRatio=${devicePixelRatio}`);
+    }
+    const canvasCssWidth = requireNonNegativeNumber(vp.canvasCssWidth, `results.dprEvidence[${dpr}].viewportActual.canvasCssWidth`);
+    const canvasCssHeight = requireNonNegativeNumber(vp.canvasCssHeight, `results.dprEvidence[${dpr}].viewportActual.canvasCssHeight`);
+    const canvasBackingWidth = requireNonNegativeNumber(vp.canvasBackingWidth, `results.dprEvidence[${dpr}].viewportActual.canvasBackingWidth`);
+    const canvasBackingHeight = requireNonNegativeNumber(vp.canvasBackingHeight, `results.dprEvidence[${dpr}].viewportActual.canvasBackingHeight`);
+    if (canvasCssWidth <= 0 || canvasBackingWidth <= 0) {
+      throw new Error(`buildMountirMeasurementBundle: DPR${dpr} canvas backing store dimensions missing`);
+    }
+    const innerWidth = requireNonNegativeNumber(vp.innerWidth !== undefined ? vp.innerWidth : canvasCssWidth, `results.dprEvidence[${dpr}].viewportActual.innerWidth`);
+    const innerHeight = requireNonNegativeNumber(vp.innerHeight !== undefined ? vp.innerHeight : canvasCssHeight, `results.dprEvidence[${dpr}].viewportActual.innerHeight`);
+    const renderScale = round6(canvasBackingWidth / canvasCssWidth);
+    const unmaskedRenderer = typeof gpu.unmaskedRenderer === 'string' && gpu.unmaskedRenderer.length > 0
+      ? gpu.unmaskedRenderer
+      : (typeof gpu.renderer === 'string' && gpu.renderer.length > 0 ? gpu.renderer : null);
+    if (!unmaskedRenderer) {
+      throw new Error(`buildMountirMeasurementBundle: results.dprEvidence[${dpr}].gpuInfo lacks unmaskedRenderer/renderer`);
+    }
+
+    const hub = requireObject(hudBurst[dpr], `results.hudBurst[${dpr}]`);
+    const kernelPath = requireObject(hub.kernelPathEvidence, `results.hudBurst[${dpr}].kernelPathEvidence`);
+    const measureText = requireNonNegativeInteger(kernelPath.canvasMeasureTextCallsTotalDuringScenario, `results.hudBurst[${dpr}].kernelPathEvidence.canvasMeasureTextCallsTotalDuringScenario`);
+    const batch = requireObject(hub.batchAmortizedK100, `results.hudBurst[${dpr}].batchAmortizedK100`);
+    if (!Array.isArray(batch.runs) || batch.runs.length === 0) {
+      throw new Error(`buildMountirMeasurementBundle: results.hudBurst[${dpr}].batchAmortizedK100.runs must be a non-empty array`);
+    }
+    const slotSamples = batch.runs.map((run, idx) => requireNonNegativeNumber(
+      run && run.amortizedPerSlotMs,
+      `results.hudBurst[${dpr}].batchAmortizedK100.runs[${idx}].amortizedPerSlotMs`,
+    ));
+    const tierDeltaRaw = requireObject(hub.burst600TierCountsDelta, `results.hudBurst[${dpr}].burst600TierCountsDelta`);
+    const tierDelta = {};
+    for (const key of TIER_KEYS) {
+      tierDelta[key] = requireNonNegativeInteger(tierDeltaRaw[key], `results.hudBurst[${dpr}].burst600TierCountsDelta.${key}`);
+    }
+
+    let kernelStep;
+    let kernelEvidence;
+    if (kernelMode === 'own-rust') {
+      const boot = hub.pageBoot;
+      if (!isPlainObject(boot) || boot.kernelModeLive !== 'own-rust') {
+        throw new Error(`buildMountirMeasurementBundle: results.hudBurst[${dpr}].pageBoot.kernelModeLive must be 'own-rust' for kernelMode own-rust`);
+      }
+      const own = requireObject(hub.ownKernelEvidence, `results.hudBurst[${dpr}].ownKernelEvidence`);
+      if (own.kernelLoaded !== true) {
+        throw new Error(`buildMountirMeasurementBundle: results.hudBurst[${dpr}].ownKernelEvidence.kernelLoaded must be true for kernelMode own-rust`);
+      }
+      kernelStep = requireNonNegativeInteger(own.totalCallsDuring600Burst, `results.hudBurst[${dpr}].ownKernelEvidence.totalCallsDuring600Burst`);
+      kernelEvidence = {
+        source: 'own-kernel-controller counters during 600-update HUD L1 burst (updateDelta + audit_step + mountTree)',
+        kernelLoaded: true,
+        totalCallsDuring600Burst: kernelStep,
+        maxPerFrameCallsDelta: requireNonNegativeInteger(own.maxPerFrameCallsDelta, `results.hudBurst[${dpr}].ownKernelEvidence.maxPerFrameCallsDelta`),
+        deltaDuring600Burst: own.deltaDuring600Burst || null,
+        deltaDuringBatchK100: own.deltaDuringBatchK100 || null,
+        deltaDuringCalibrationK1000: own.deltaDuringCalibrationK1000 || null,
+        textProviderKind: (boot.ownRustBoot && boot.ownRustBoot.textProviderKind) || null,
+      };
+    } else {
+      kernelStep = requireNonNegativeInteger(kernelPath.kernelStepWrappedCallsTotal, `results.hudBurst[${dpr}].kernelPathEvidence.kernelStepWrappedCallsTotal`);
+      const instantiations = (kernelPath.wasmInstantiateCallsTotal || 0) + (kernelPath.wasmInstantiateStreamingCallsTotal || 0);
+      kernelEvidence = {
+        source: 'kernel_step wrapper probe (prototype page instantiates no layout kernel wasm)',
+        kernelLoaded: instantiations > 0,
+        wasmInstantiateCallsTotal: kernelPath.wasmInstantiateCallsTotal || 0,
+        wasmInstantiateStreamingCallsTotal: kernelPath.wasmInstantiateStreamingCallsTotal || 0,
+      };
+    }
+
+    perDpr[dpr] = {
+      cold: { samples, peakFrameMsWindow, rowT, wallToSettled, syncMs, mountTiming: cold.mountTiming || null },
+      viewportActual: {
+        devicePixelRatio,
+        renderScale,
+        canvasCssWidth,
+        canvasCssHeight,
+        canvasBackingWidth,
+        canvasBackingHeight,
+        innerWidth,
+        innerHeight,
+      },
+      gpu: {
+        vendor: typeof gpu.vendor === 'string' ? gpu.vendor : null,
+        unmaskedVendor: typeof gpu.unmaskedVendor === 'string' ? gpu.unmaskedVendor : null,
+        renderer: typeof gpu.renderer === 'string' ? gpu.renderer : null,
+        unmaskedRenderer,
+        version: typeof gpu.version === 'string' ? gpu.version : null,
+      },
+      kernelStep,
+      measureText,
+      slotSamples,
+      tierDelta,
+      kernelEvidence,
+      pageBoot: hub.pageBoot,
+      pageErrorsCount: Array.isArray(ev.pageErrors) ? ev.pageErrors.length : null,
+    };
+  }
+  return { kernelMode, perDpr };
+}
+
+/**
+ * Build the audit-m1-measurement-bundle/1 JSON from a completed run-mountir results object.
+ * Fail-closed: missing/malformed measured inputs throw instead of emitting placeholder numbers.
+ * @param {object} results run-mountir results JSON (own-rust or prototype page run)
+ * @param {object} [options]
+ * @returns {object} measurement bundle (non-formal reference window, unmeasured sections null)
+ */
+export function buildMountirMeasurementBundle(results, options = {}) {
+  requireObject(results, 'results');
+  const browserVersion = requireNonEmptyString(results.browserVersion, 'results.browserVersion');
+  const { kernelMode, perDpr } = readDprEvidence(results);
+
+  const allFrameSamples = [...perDpr['1'].cold.samples, ...perDpr['2'].cold.samples];
+  const rawPeakMax = Math.max(...allFrameSamples);
+  const reportedPeakMax = Math.max(perDpr['1'].cold.peakFrameMsWindow, perDpr['2'].cold.peakFrameMsWindow);
+  // Conservative mapping: rAF frameMs samples cover first-frame submit/render only, not the synchronous
+  // mountIR solve (coldSyncMs). frameMs.max includes syncMs so the M1 cold-mount gate can never pass on a
+  // low render-only peak while the cold synchronous mount is far above 20ms.
+  const rawRenderOnlyMax = round6(Math.max(rawPeakMax, reportedPeakMax));
+  const syncMsMax = round6(Math.max(perDpr['1'].cold.syncMs, perDpr['2'].cold.syncMs));
+  const frameMsMax = round6(Math.max(rawRenderOnlyMax, syncMsMax));
+  const syncMsSamples = [perDpr['1'].cold.syncMs, perDpr['2'].cold.syncMs].map(round6);
+
+  const coldPerDpr = {};
+  for (const dpr of DPR_KEYS) {
+    const c = perDpr[dpr].cold;
+    const renderOnlyMax = Math.max(c.peakFrameMsWindow, ...c.samples);
+    coldPerDpr[dpr] = {
+      frameMs: {
+        peak: round6(c.peakFrameMsWindow),
+        maxSample: round6(Math.max(...c.samples)),
+        samples: c.samples.map(round6),
+        conservativeMax: round6(Math.max(renderOnlyMax, c.syncMs)),
+      },
+      rowT: round6(c.rowT),
+      wallToSettled: round6(c.wallToSettled),
+      syncMs: round6(c.syncMs),
+      mountTiming: c.mountTiming,
+    };
+  }
+  // The M1 gate reads coldMount.frameMs.max and cross-checks it against samples, so the conservative
+  // cold-mount peak sample set = raw rAF render samples + cold syncMs samples (raw rAF samples stay in
+  // rawRenderOnlySamples). A low render-only rAF peak can therefore never pass the <=20ms cold-mount gate.
+  const coldMount = {
+    frameMs: {
+      max: frameMsMax,
+      rawRenderOnlyMax,
+      samples: [...allFrameSamples.map(round6), ...syncMsSamples],
+      rawRenderOnlySamples: allFrameSamples.map(round6),
+    },
+    rowT: round6(Math.max(perDpr['1'].cold.rowT, perDpr['2'].cold.rowT)),
+    wallToSettled: round6(Math.max(perDpr['1'].cold.wallToSettled, perDpr['2'].cold.wallToSettled)),
+    syncMs: syncMsMax,
+    perDpr: coldPerDpr,
+    definitions: {
+      frameMs: 'conservative cold-mount peak for the M1 cold-mount gate: max(raw mountIR rAF frameMs samples, reported per-DPR peak, cold syncMs max over DPR1/DPR2); samples = raw rAF frameMs samples + cold syncMs samples; rAF-only frameMs excludes the synchronous mountIR solve, so it is never used alone; non-exclusive reference window',
+      rawRenderOnlyMax: 'raw render-only peak across first-frame submit + rAF window (max of raw samples and reported per-DPR peak), kept for transparency; NOT the cold-mount gate value',
+      rawRenderOnlySamples: 'raw mountIR rAF frameMs samples only (first-frame submit + rAF window), excluding cold syncMs; kept for transparency',
+      samples: 'conservative cold-mount frameMs sample set = raw rAF frameMs samples + cold syncMs samples (DPR1, DPR2)',
+      rowT: 'tTrigger before mountIR -> performance.now() at end of rAF callback carrying peak frameMs (includes rAF alignment), max over DPR1/DPR2',
+      wallToSettled: 'performance.now() - tTrigger at checkpoint after >=4 stable rAF frames with 0 bufferSubData uploads, confirmed by gl.finish() once, max over DPR1/DPR2',
+      syncMs: 'coldSyncMs (mountIR synchronous wall time including first-frame submit), max over DPR1/DPR2; authoritative cold-mount <=20ms comparison',
+    },
+  };
+
+  const allSlotSamples = [...perDpr['1'].slotSamples, ...perDpr['2'].slotSamples];
+  const hudPerDpr = {};
+  for (const dpr of DPR_KEYS) {
+    const p = perDpr[dpr];
+    hudPerDpr[dpr] = {
+      kernelStep: p.kernelStep,
+      measureText: p.measureText,
+      slotJsMs: {
+        median: round6(medianOf(p.slotSamples)),
+        max: round6(Math.max(...p.slotSamples)),
+        samples: p.slotSamples.map(round6),
+      },
+      kernelEvidence: p.kernelEvidence,
+      pageBoot: p.pageBoot || null,
+    };
+  }
+  const kernelStepMax = Math.max(perDpr['1'].kernelStep, perDpr['2'].kernelStep);
+  const measureTextMax = Math.max(perDpr['1'].measureText, perDpr['2'].measureText);
+  const kernelLoaded = kernelMode === 'own-rust'
+    || perDpr['1'].kernelEvidence.kernelLoaded === true
+    || perDpr['2'].kernelEvidence.kernelLoaded === true;
+  const textProviderKind = (results.ownRust && results.ownRust.textProviderKind)
+    || (perDpr['1'].pageBoot && perDpr['1'].pageBoot.ownRustBoot && perDpr['1'].pageBoot.ownRustBoot.textProviderKind)
+    || null;
+  const hudL1 = {
+    kernelStep: kernelStepMax,
+    measureText: measureTextMax,
+    slotJsMs: {
+      median: round6(medianOf(allSlotSamples)),
+      max: round6(Math.max(...allSlotSamples)),
+      samples: allSlotSamples.map(round6),
+    },
+    kernelMode,
+    kernelLoaded,
+    kernelEvidenceSource: kernelMode === 'own-rust'
+      ? 'own-kernel-controller counters (max over DPR1/DPR2 600-update burst)'
+      : 'kernel_step wrapper probe (prototype page: no layout kernel loaded)',
+    slotJsMsDefinition: 'K=100 synchronous batch amortized per-slot JS wall time (batch total / 100), 7 repetitions per DPR; all DPR1+DPR2 samples listed',
+    perDpr: hudPerDpr,
+  };
+
+  const sumTier = {};
+  for (const key of TIER_KEYS) {
+    sumTier[key] = perDpr['1'].tierDelta[key] + perDpr['2'].tierDelta[key];
+  }
+  const tierCounts = {
+    slotPatch: sumTier.l1,
+    componentLocal: sumTier.l2,
+    domFallback: sumTier.l3,
+    pinnedL3: sumTier.pinnedComponents,
+  };
+
+  const dprReadback = {};
+  for (const dpr of DPR_KEYS) {
+    const vp = perDpr[dpr].viewportActual;
+    dprReadback[dpr] = {
+      devicePixelRatio: vp.devicePixelRatio,
+      renderScale: vp.renderScale,
+      canvasCssWidth: vp.canvasCssWidth,
+      canvasCssHeight: vp.canvasCssHeight,
+      canvasBackingWidth: vp.canvasBackingWidth,
+      canvasBackingHeight: vp.canvasBackingHeight,
+      innerWidth: vp.innerWidth,
+      innerHeight: vp.innerHeight,
+      renderScaleDerivation: 'canvasBackingWidth / canvasCssWidth',
+    };
+  }
+
+  const ownRust = results.ownRust && typeof results.ownRust === 'object' ? results.ownRust : null;
+  const envInfo = results.environment && typeof results.environment === 'object' ? results.environment : {};
+  const gpu = perDpr['1'].gpu;
+  const environment = {
+    chrome: {
+      version: browserVersion,
+      headless: true,
+      executable: results.chromeExecutable || null,
+    },
+    gpu: {
+      vendor: gpu.vendor,
+      unmaskedVendor: gpu.unmaskedVendor,
+      renderer: gpu.renderer,
+      unmaskedRenderer: gpu.unmaskedRenderer,
+      version: gpu.version,
+    },
+    viewport: {
+      width: perDpr['1'].viewportActual.innerWidth,
+      height: perDpr['1'].viewportActual.innerHeight,
+    },
+    dprs: [1, 2],
+    platform: envInfo.platform || null,
+    release: envInfo.release || null,
+    node: envInfo.node || null,
+    host: envInfo.host || null,
+    kernelMode,
+    kernelWasm: ownRust ? (ownRust.kernelWasm || null) : null,
+    fontShaperWasm: ownRust ? (ownRust.fontShaperWasm || null) : null,
+    font: ownRust ? (ownRust.font || null) : null,
+    textProviderKind,
+    referenceWindow: {
+      mode: envInfo.remoteLinux ? 'remote-linux-non-exclusive-reference' : 'local-non-exclusive-reference',
+      chromeLockHeld: false,
+      exclusiveWindow: false,
+      windowValid: false,
+      formalWindow: false,
+      slotLockScope: results.slot && results.slot.lockScope ? results.slot.lockScope : null,
+      browserLockWrapper: envInfo.browserLockWrapper || null,
+      hostLabel: envInfo.executionHost || null,
+    },
+  };
+
+  const dprText = DPR_KEYS.map((dpr) => {
+    const c = perDpr[dpr].cold;
+    const vp = perDpr[dpr].viewportActual;
+    return `DPR${dpr}: syncMs=${round6(c.syncMs)}ms, rowT=${round6(c.rowT)}ms, wallToSettled=${round6(c.wallToSettled)}ms, peakFrameMs=${round6(c.peakFrameMsWindow)}ms, devicePixelRatio=${vp.devicePixelRatio}, renderScale=${vp.renderScale}`;
+  }).join('; ');
+  const hudText = DPR_KEYS.map((dpr) => `DPR${dpr}: kernelStep=${perDpr[dpr].kernelStep}, measureText=${perDpr[dpr].measureText}, slotJsMs(K=100) median=${round6(medianOf(perDpr[dpr].slotSamples))}ms max=${round6(Math.max(...perDpr[dpr].slotSamples))}ms`).join('; ');
+  const tierText = DPR_KEYS.map((dpr) => `DPR${dpr}: l1=${perDpr[dpr].tierDelta.l1}, l2=${perDpr[dpr].tierDelta.l2}, l3=${perDpr[dpr].tierDelta.l3}, pinnedComponents=${perDpr[dpr].tierDelta.pinnedComponents}, patchSlots=${perDpr[dpr].tierDelta.patchSlots}`).join('; ');
+
+  const measured = [
+    `[报告实测·非独占参考窗] coldMount (mountIR 1 deckShell + 22 cardTile + 1 battleHud + 5 handCard, 2 warmup rAF): ${dprText}`,
+    `[报告实测·非独占参考窗] HUD L1 burst 600 updates/DPR (timer + elixirValue per rAF): ${hudText}`,
+    `[报告实测·非独占参考窗] 600-burst tierCounts delta: ${tierText}`,
+    `[报告实测·非独占参考窗] Chromium ${browserVersion} headless; GPU unmaskedRenderer=${gpu.unmaskedRenderer}`,
+  ];
+  if (kernelMode === 'own-rust') {
+    measured.push(
+      `[报告实测] 浏览器页面 kernelMode 实测为 own-rust（pageBoot.kernelModeLive='own-rust'，共 ${DPR_KEYS.length} 个 DPR 页面），自有内核 wasm 已实际加载并参与 HUD burst 计数`,
+    );
+    if (ownRust && ownRust.kernelWasm) {
+      measured.push(`[代码实证] own kernel wasm path=${ownRust.kernelWasm.path} bytes=${ownRust.kernelWasm.bytes} sha256=${ownRust.kernelWasm.sha256}`);
+    }
+    if (ownRust && ownRust.fontShaperWasm) {
+      measured.push(`[代码实证] FontShaper wasm path=${ownRust.fontShaperWasm.path} bytes=${ownRust.fontShaperWasm.bytes} sha256=${ownRust.fontShaperWasm.sha256}`);
+    }
+    if (ownRust && ownRust.font) {
+      measured.push(`[报告实测] 字体来源=${ownRust.font.path} bytes=${ownRust.font.bytes} sha256=${ownRust.font.sha256}（OS 系统字体，只读引用，未入库）`);
+    }
+    measured.push(`[报告实测] textProviderKind=${textProviderKind || 'unknown'}`);
+  } else {
+    measured.push('[代码实证] prototype 页面未加载布局内核 wasm（kernel_step wrapper 0 次调用不代表 own kernel 路径）');
+  }
+  const estimatedOrInference = [
+    '[估算/推断] slotJsMs 为 K=100 同步连续更新批摊销单槽 JS 墙钟（批总耗时 ÷ 100，7 次重复/DPR）；非隔离页面 performance.now() 量化约 0.1ms，读数含量化噪声',
+    '[估算/推断] tierCounts 映射：slotPatch←runtime Metrics.tierCounts.l1、componentLocal←l2、domFallback←l3（mountIR 原型无 DOM 适配器，l3 为 circuit fallback）、pinnedL3←pinnedComponents；数值为 DPR1+DPR2 600-burst delta 之和，逐 DPR 原始值见 disclosure.tierCountsSemantics.rawPerDpr',
+  ];
+  const unverified = [
+    '[未证实待验] M1 正式窗（windowValid=true / exclusiveWindow=true）未取得：本轮为非独占参考窗，未持 .team/chrome.lock，未走 M1 干净窗协议；本 bundle 不构成正式门报告',
+    `[未证实待验] coldMount.frameMs.max 采用保守口径 max(raw rAF frameMs 样本, syncMs)：本轮 raw render-only 峰 ${rawRenderOnlyMax}ms，syncMs ${syncMsMax}ms；rAF frameMs 只覆盖首帧提交/渲染、不含同步 mountIR 求解，M1 冷挂载 ≤20ms 门须以 syncMs 口径为准`,
+    '[未证实待验] box / vsChrome / irVsOld / glDraw / scroll 未测量，字段诚实为 null：无 Chrome DOM getBoundingClientRect 盒对拍、无官方 Chrome golden、无旧管线臂、无 M1 GL 包装器四档 draw 场景、无 backdrop + gpuMs 场景',
+    '[未证实待验] M1 靶子组件公开交互用例与 M2 真游戏接入未覆盖',
+  ];
+  if (kernelMode === 'own-rust' && textProviderKind && !/font-shaper/.test(String(textProviderKind))) {
+    unverified.push('[未证实待验] FontShaper 未运行：页面 textProviderKind 非 font-shaper-rs（缺少系统字体或 shaper 字节时回退 synthetic advances）');
+  }
+  if (kernelMode !== 'own-rust') {
+    unverified.push('[未证实待验] 非 own-rust 模式：kernelStep=0 不能作为 own kernel L1 路径证据');
+  }
+  const pageErrorCounts = DPR_KEYS.map((dpr) => perDpr[dpr].pageErrorsCount).filter((v) => typeof v === 'number');
+  if (pageErrorCounts.some((n) => n > 0)) {
+    unverified.push('[未证实待验] 页面运行期间记录到 pageErrors > 0，见 results.dprEvidence[*].pageErrors');
+  }
+
+  const disclosure = {
+    tierCounts,
+    tierCountsSemantics: {
+      slotPatch: 'runtime tierCounts.l1 delta during 600-update HUD L1 burst (DPR1+DPR2 sum)',
+      componentLocal: 'runtime tierCounts.l2 delta during 600-update HUD L1 burst (DPR1+DPR2 sum)',
+      domFallback: 'runtime tierCounts.l3 delta (mountIR prototype L3 circuit fallback; no DOM adapter)',
+      pinnedL3: 'runtime tierCounts.pinnedComponents delta during 600-update burst (DPR1+DPR2 sum)',
+      rawPerDpr: {
+        1: perDpr['1'].tierDelta,
+        2: perDpr['2'].tierDelta,
+      },
+    },
+    dprReadback,
+    golden: null,
+    glCounting: null,
+    kernelMode,
+    kernelLoaded,
+    textProviderKind,
+    kernelEvidence: {
+      1: perDpr['1'].kernelEvidence,
+      2: perDpr['2'].kernelEvidence,
+    },
+    window: {
+      windowValid: false,
+      exclusiveWindow: false,
+      chromeLockHeld: false,
+      formalWindow: false,
+      formalM1MilestoneGate: false,
+      declaration: options.windowDeclaration || results.windowDeclaration || MOUNTIR_REFERENCE_WINDOW_DECLARATION,
+    },
+  };
+
+  const windowDeclaration = options.windowDeclaration
+    || results.windowDeclaration
+    || MOUNTIR_REFERENCE_WINDOW_DECLARATION;
+
+  return {
+    schemaVersion: MOUNTIR_MEASUREMENT_BUNDLE_SCHEMA_VERSION,
+    kind: MOUNTIR_MEASUREMENT_BUNDLE_KIND,
+    generatedAt: typeof results.generatedAt === 'string' && results.generatedAt.length > 0 ? results.generatedAt : new Date().toISOString(),
+    producedBy: 'tools/mountir/run-mountir.mjs (M243, browser reference-window measurement bundle)',
+    kernelMode,
+    windowDeclaration,
+    windowValid: false,
+    exclusiveWindow: false,
+    chromeLockHeld: false,
+    formalWindow: false,
+    formalM1MilestoneGate: false,
+    environment,
+    evidenceLayers: {
+      measured,
+      estimatedOrInference,
+      unverified,
+    },
+    disclosure,
+    coldMount,
+    hudL1,
+    box: null,
+    vsChrome: null,
+    irVsOld: null,
+    glDraw: null,
+    scroll: null,
+    unmeasuredSections: {
+      box: 'Chrome DOM getBoundingClientRect oracle not implemented in mountIR prototype (independent formula self-consistency checks stay in results.dprEvidence)',
+      vsChrome: 'no official-Chrome golden collected; paint/blob/ink/inkMass not measured',
+      irVsOld: 'old-pipeline arm not wired into the browser runner',
+      glDraw: 'M101 GL counter wrapper and four-tier backdrop scenarios not wired into mountIR prototype',
+      scroll: 'backdrop live/prebaked scroll drawMs + gpuMs + frameIntervalP95 not measured in this bundle',
+    },
+  };
+}
+
+export function renderMeasurementBundleMarkdown(bundle) {
+  const L = [];
+  L.push('# M243 · mountIR own-rust 浏览器测量 bundle（非正式参考窗）');
+  L.push('');
+  L.push(`- generatedAt: \`${bundle.generatedAt}\``);
+  L.push(`- schemaVersion: \`${bundle.schemaVersion}\`（可被 M237 producer 读取；非正式窗声明使其被 fail-closed 拒绝）`);
+  L.push(`- kernelMode: \`${bundle.kernelMode}\``);
+  L.push(`- 窗口声明：${bundle.windowDeclaration}`);
+  L.push(`- windowValid=\`${bundle.windowValid}\`、exclusiveWindow=\`${bundle.exclusiveWindow}\`、chromeLockHeld=\`${bundle.chromeLockHeld}\`、formalWindow=\`${bundle.formalWindow}\``);
+  L.push('');
+  L.push('## 已测量段（非独占参考窗，非正式达标窗）');
+  L.push('');
+  L.push('| 段 | 值 |');
+  L.push('| --- | --- |');
+  L.push(`| coldMount.frameMs.max / samples | ${bundle.coldMount.frameMs.max} ms（保守口径=max(raw render-only ${bundle.coldMount.frameMs.rawRenderOnlyMax}ms, syncMs ${bundle.coldMount.syncMs}ms)；samples=raw rAF + syncMs）/ [${bundle.coldMount.frameMs.samples.map((v) => v.toFixed(4)).join(', ')}] |`);
+  L.push(`| coldMount.rowT / wallToSettled / syncMs | ${bundle.coldMount.rowT} / ${bundle.coldMount.wallToSettled} / ${bundle.coldMount.syncMs} ms |`);
+  L.push(`| hudL1.kernelStep / measureText | ${bundle.hudL1.kernelStep} / ${bundle.hudL1.measureText}（kernelMode=${bundle.hudL1.kernelMode}, kernelLoaded=${bundle.hudL1.kernelLoaded}） |`);
+  L.push(`| hudL1.slotJsMs median / max / samples | ${bundle.hudL1.slotJsMs.median} / ${bundle.hudL1.slotJsMs.max} / n=${bundle.hudL1.slotJsMs.samples.length} |`);
+  L.push(`| disclosure.tierCounts | slotPatch=${bundle.disclosure.tierCounts.slotPatch}, componentLocal=${bundle.disclosure.tierCounts.componentLocal}, domFallback=${bundle.disclosure.tierCounts.domFallback}, pinnedL3=${bundle.disclosure.tierCounts.pinnedL3} |`);
+  const d1 = bundle.disclosure.dprReadback['1'];
+  const d2 = bundle.disclosure.dprReadback['2'];
+  L.push(`| disclosure.dprReadback | DPR1 dpr=${d1.devicePixelRatio} scale=${d1.renderScale} backing=${d1.canvasBackingWidth}x${d1.canvasBackingHeight}; DPR2 dpr=${d2.devicePixelRatio} scale=${d2.renderScale} backing=${d2.canvasBackingWidth}x${d2.canvasBackingHeight} |`);
+  L.push('');
+  L.push('## 未测量段（诚实 null，不造数）');
+  L.push('');
+  for (const [name, reason] of Object.entries(bundle.unmeasuredSections)) {
+    L.push(`- \`${name}\` = null：${reason}`);
+  }
+  L.push('');
+  L.push('## 证据分层');
+  L.push('');
+  for (const item of bundle.evidenceLayers.measured) L.push(`- 【measured】${item}`);
+  for (const item of bundle.evidenceLayers.estimatedOrInference) L.push(`- 【estimatedOrInference】${item}`);
+  for (const item of bundle.evidenceLayers.unverified) L.push(`- 【unverified】${item}`);
+  L.push('');
+  return L.join('\n');
+}

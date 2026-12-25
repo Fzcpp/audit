@@ -616,6 +616,8 @@ export function createMountIRPageApi(options = {}) {
       firstFrameSubmitMsMeasured: mountRes.info.mountTiming.firstFrameSubmitMs,
       peakFrameMsWindow: Math.max(mountRes.info.firstFrame.frameMs, peakFrameMs),
       peakFrameMsRafOnly: peakFrameMs,
+      frameMsSamplesWithFirstFrame: coldFrameSamples.map((v) => round6(v)),
+      frameMsSamplesRafOnly: frameSamples.map((s) => round6(s.frameMs)),
       frameMsStatsRafWindow: summarizeStats(frameSamples.map((s) => s.frameMs)),
       drawMsStatsRafWindow: summarizeStats(frameSamples.map((s) => s.drawMs)),
       frameIntervalStatsMs: summarizeStats(rafIntervals),
@@ -674,6 +676,12 @@ export function createMountIRPageApi(options = {}) {
     const kernelBefore = activeKernelProbe.kernelStepCalls;
     const measureBefore = probe ? probe.count : 0;
     const perFrameBurst = [];
+    // Own-rust kernel evidence (M243): when kernelMode is 'own-rust' the page actually loads the own
+    // audit_layout_kernel.wasm, which exports audit_step (not kernel_step), so the wrapper probe above
+    // cannot see its calls. Capture real own-kernel controller counters around the 600 L1 burst instead.
+    const ownCtrl = apiState.ownKernelController || null;
+    const ownKernelCallSum = (c) => (c ? (c.updateDeltaCalls || 0) + (c.auditStepCalls || 0) + (c.mountTreeCalls || 0) : null);
+    const ownKernelBefore = ownCtrl ? ownCtrl.getKernelCounters() : null;
 
     // Continuous 600 updates: one update per rAF (mission primary trajectory: 每次 rAF 一次).
     // Use a 5-character string pool ('10:00' style fixed length or '0:59' -> fixed maxChars=4 for timer).
@@ -688,6 +696,7 @@ export function createMountIRPageApi(options = {}) {
         requestAnimationFrame((ts) => {
           const mBefore = probe ? probe.count : 0;
           const kBefore = activeKernelProbe.kernelStepCalls;
+          const kOwnBefore = ownCtrl ? ownKernelCallSum(ownCtrl.getKernelCounters()) : null;
           const fBefore = runtime.snapshotMetrics().tierCounts;
           const text = formatTimer(120 - (i % 120));
           const elixir = (i % 11);
@@ -695,6 +704,7 @@ export function createMountIRPageApi(options = {}) {
           const r1 = drawPlan.updateSlot(hudHandle, 'timer', text);
           const r2 = drawPlan.updateSlot(hudHandle, 'elixirValue', String(elixir));
           const u1 = performance.now();
+          const kOwnAfter = ownCtrl ? ownKernelCallSum(ownCtrl.getKernelCounters()) : null;
           const fAfter = runtime.snapshotMetrics().tierCounts;
           const f = apiState.renderer.renderFrame('hud-l1-burst-raf', { syncGpu: false, rafTimestamp: ts });
           resolve({
@@ -702,6 +712,7 @@ export function createMountIRPageApi(options = {}) {
             tier1Timer: r1.tier === 1,
             tier1Elixir: r2.tier === 1,
             tier: r1.tier,
+            ownKernelCallsDelta: ownCtrl ? kOwnAfter - kOwnBefore : null,
             kernelDelta: activeKernelProbe.kernelStepCalls - kBefore,
             measureTextDelta: (probe ? probe.count : 0) - mBefore,
             cascadeVisitedNodesDelta: (fAfter.cascadeVisitedNodes || 0) - (fBefore.cascadeVisitedNodes || 0),
@@ -719,7 +730,15 @@ export function createMountIRPageApi(options = {}) {
       perFrameBurst.push(frame);
     }
 
+    const metricsAfterBurstLoop = runtime.snapshotMetrics();
+    const ownKernelAfter600 = ownCtrl ? ownCtrl.getKernelCounters() : null;
+    const burst600TierCountsDelta = {};
+    for (const key of ['l1', 'l2', 'l3', 'patchSlots', 'kernelSteps', 'measureTextCalls', 'pinnedComponents', 'circuitOpened', 'fullTreeScans']) {
+      burst600TierCountsDelta[key] = (metricsAfterBurstLoop.tierCounts[key] || 0) - (metricsBeforeBurst.tierCounts[key] || 0);
+    }
+
     // Batch amortized timing: K=100 synchronous consecutive updates inside one synchronous task.
+    const ownKernelBeforeBatchK100 = ownCtrl ? ownCtrl.getKernelCounters() : null;
     const batchRuns = [];
     const timerTexts = ['2:00', '1:59', '1:58', '1:57', '1:56', '1:55', '1:54', '1:53'];
     for (let r = 0; r < repetitions; r += 1) {
@@ -743,6 +762,8 @@ export function createMountIRPageApi(options = {}) {
       });
     }
 
+    const ownKernelAfterBatchK100 = ownCtrl ? ownCtrl.getKernelCounters() : null;
+
     // Extended calibration batch K=1000: amortizes 0.1ms timer quantum to <0.0001ms per slot.
     const batchK1000Runs = [];
     const K_LONG = 1000;
@@ -756,6 +777,8 @@ export function createMountIRPageApi(options = {}) {
       const totalMs = end - start;
       batchK1000Runs.push({ repetition: r, K: K_LONG, totalMs: round6(totalMs), amortizedPerSlotMs: totalMs / K_LONG });
     }
+
+    const ownKernelAfterCalibrationK1000 = ownCtrl ? ownCtrl.getKernelCounters() : null;
 
     // A/B comparison: generic src/runtime slot wrappers path (options.genericRuntimePath=true).
     const genericBatchRuns = [];
@@ -787,12 +810,26 @@ export function createMountIRPageApi(options = {}) {
       if (f.tier === 1) tierDist.l1 += 1;
       else tierDist.other += 1;
     }
+    const ownKernelEvidence = ownCtrl ? {
+      kernelLoaded: true,
+      source: 'own-kernel-controller counters (MountIRKernelBridge.snapshotCounters)',
+      countersBefore600Burst: { ...ownKernelBefore },
+      countersAfter600Burst: { ...ownKernelAfter600 },
+      deltaDuring600Burst: ownCtrl.kernelCounterDelta(ownKernelBefore),
+      totalCallsDuring600Burst: ownKernelCallSum(ownKernelAfter600) - ownKernelCallSum(ownKernelBefore),
+      maxPerFrameCallsDelta: Math.max(0, ...perFrameBurst.map((f) => f.ownKernelCallsDelta || 0)),
+      deltaDuringBatchK100: ownKernelAfterBatchK100 ? ownCtrl.kernelCounterDelta(ownKernelBeforeBatchK100) : null,
+      deltaDuringCalibrationK1000: ownKernelAfterCalibrationK1000 ? ownCtrl.kernelCounterDelta(ownKernelAfterBatchK100) : null,
+    } : null;
 
     return {
       scenario: 'm1-hud-l1-slot-burst',
       iterations: N,
       batchSizeK: K,
       batchRepetitions: repetitions,
+      burst600TierCountsDelta,
+      ownKernelEvidence,
+      kernelModeAtPage: apiState.kernelMode,
       timerPrecision: {
         crossOriginIsolated: crossOriginIsolatedFlag,
         measuredMinPositiveDeltaMs: minPositiveDelta,
@@ -919,6 +956,8 @@ export function createMountIRPageApi(options = {}) {
     const metricsBefore = runtime.snapshotMetrics();
     const measureBefore = probe ? probe.count : 0;
     const kernelBefore = activeKernelProbe.kernelStepCalls;
+    const ownScrollCtrl = apiState.ownKernelController || null;
+    const ownScrollKernelBefore = ownScrollCtrl ? ownScrollCtrl.getKernelCounters() : null;
     const fboBefore = apiState.renderer.state.segmentFboRebuilds;
     const texRebuildBefore = apiState.renderer.state.segmentTextureRebuilds;
 
@@ -1092,6 +1131,8 @@ export function createMountIRPageApi(options = {}) {
       kernelAndMeasureEvidence: {
         kernelStepDelta: activeKernelProbe.kernelStepCalls - kernelBefore,
         measureTextDelta: (probe ? probe.count : 0) - measureBefore,
+        ownKernelLoaded: Boolean(ownScrollCtrl),
+        ownKernelDelta: ownScrollCtrl ? ownScrollCtrl.kernelCounterDelta(ownScrollKernelBefore) : null,
         runtimeTierCountsDelta: {
           l1: metricsAfter.tierCounts.l1 - metricsBefore.tierCounts.l1,
           l2: metricsAfter.tierCounts.l2 - metricsBefore.tierCounts.l2,
@@ -1188,7 +1229,9 @@ export function createMountIRPageApi(options = {}) {
       kernelStepWrappedCallDelta: afterCallDelta,
       returnedValue: ret,
       wasmByteLength: wasmBytes.byteLength,
-      note: 'Synthetic standalone wasm module exporting kernel_step loaded via WebAssembly.instantiate AFTER prototype measurement; prototype L1/cold/scroll windows themselves loaded 0 wasm modules.',
+      note: isOwnRust
+        ? 'Synthetic standalone wasm module exporting kernel_step loaded via WebAssembly.instantiate AFTER measurement windows; this page runs kernelMode=own-rust (own layout kernel wasm is loaded at boot and exports audit_step, not kernel_step), so the kernel_step wrapper counts 0 own-kernel calls; own-kernel activity is evidenced by hudBurst[*].ownKernelEvidence controller counters.'
+        : 'Synthetic standalone wasm module exporting kernel_step loaded via WebAssembly.instantiate AFTER prototype measurement; prototype L1/cold/scroll windows themselves loaded 0 wasm modules.',
     };
   }
 

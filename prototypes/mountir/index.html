@@ -31,34 +31,99 @@
 
     const params = new URLSearchParams(window.location.search);
     if (params.get('kernelMode') === 'own-rust') {
-      // Opt-in own-kernel mode (M78). Default page load without query params stays on legacy prototype path.
-      // wasm fetched relative to prototypes/mountir/index.html -> audit/crates/audit-layout-kernel/dist/...
-      const wasmUrl = new URL('../../crates/audit-layout-kernel/dist/audit_layout_kernel.wasm', import.meta.url);
-      const wasmResp = await fetch(wasmUrl);
-      if (!wasmResp.ok) throw new Error(`own kernel wasm fetch failed: HTTP ${wasmResp.status} (${wasmUrl})`);
-      const kernelWasmBytes = new Uint8Array(await wasmResp.arrayBuffer());
-
-      // Text provider: caller may pre-inject window.__mountIRFontBytes (Uint8Array of TTF) before module runs;
-      // otherwise use deterministic fixed-advance table (zero network font dependency, zero font bundling).
-      let textProvider = window.__mountIRTextProvider || null;
-      if (!textProvider) {
-        if (window.__mountIRFontBytes && window.__mountIRFontShaperWasmBytes) {
-          textProvider = await createTextMeasurementProvider({
-            fontBytes: window.__mountIRFontBytes,
-            fontShaperWasmBytes: window.__mountIRFontShaperWasmBytes,
-            fontSizePx: 24,
-          });
-        } else {
-          textProvider = createTextMeasurementProvider({ mode: 'synthetic', fontSizePx: 24, digitAdvance: 14, colonAdvance: 7, defaultAdvance: 12 });
+      // Opt-in own-kernel mode (M78, browser wiring M243). Default page load without query params stays on legacy prototype path.
+      // Same-origin wasm/font paths may be overridden via query params (kernelWasm / fontShaperWasm / font).
+      try {
+        const resolveSameOriginUrl = (name, fallbackRel) => {
+          const raw = params.get(name);
+          const url = raw ? new URL(raw, window.location.href) : new URL(fallbackRel, import.meta.url);
+          if (url.origin !== window.location.origin) {
+            throw new Error(`${name} must be same-origin, got ${url.href}`);
+          }
+          return url;
+        };
+        const kernelWasmUrl = resolveSameOriginUrl('kernelWasm', '../../crates/audit-layout-kernel/dist/audit_layout_kernel.wasm');
+        const fontShaperWasmUrl = resolveSameOriginUrl('fontShaperWasm', '../../crates/audit-font-shaper/dist/audit_font_shaper.wasm');
+        const fontUrlParam = params.get('font');
+        let fontUrl = null;
+        if (fontUrlParam) {
+          fontUrl = new URL(fontUrlParam, window.location.href);
+          if (fontUrl.origin !== window.location.origin) {
+            throw new Error(`font must be same-origin, got ${fontUrl.href}`);
+          }
         }
+
+        const wasmResp = await fetch(kernelWasmUrl);
+        if (!wasmResp.ok) throw new Error(`own kernel wasm fetch failed: HTTP ${wasmResp.status} (${kernelWasmUrl})`);
+        const kernelWasmBytes = new Uint8Array(await wasmResp.arrayBuffer());
+
+        // Text provider priority:
+        //   1) caller-pre-injected window.__mountIRTextProvider
+        //   2) FontShaper provider from window.__mountIRFontBytes / window.__mountIRFontShaperWasmBytes
+        //      or fetched from query param font / fontShaperWasm (default committed crates wasm path)
+        //   3) deterministic synthetic fixed-advance table (zero network font dependency, zero font bundling)
+        let textProvider = window.__mountIRTextProvider || null;
+        let textProviderKind = textProvider ? (textProvider.kind || 'injected-text-provider') : null;
+        let textProviderSource = textProvider ? (textProvider.source || 'injected') : null;
+        let fontSource = null;
+        let fontByteLength = 0;
+        let fontShaperSource = null;
+        let fontShaperWasmByteLength = 0;
+        if (!textProvider) {
+          let fontBytes = window.__mountIRFontBytes || null;
+          if (fontBytes) { fontSource = 'window.__mountIRFontBytes'; }
+          else if (fontUrl) {
+            const fontResp = await fetch(fontUrl);
+            if (!fontResp.ok) throw new Error(`font fetch failed: HTTP ${fontResp.status} (${fontUrl})`);
+            fontBytes = new Uint8Array(await fontResp.arrayBuffer());
+            fontSource = fontUrl.pathname;
+          }
+          let shaperBytes = window.__mountIRFontShaperWasmBytes || null;
+          if (shaperBytes) { fontShaperSource = 'window.__mountIRFontShaperWasmBytes'; }
+          if (fontBytes && !shaperBytes) {
+            const shaperResp = await fetch(fontShaperWasmUrl);
+            if (!shaperResp.ok) throw new Error(`font shaper wasm fetch failed: HTTP ${shaperResp.status} (${fontShaperWasmUrl})`);
+            shaperBytes = new Uint8Array(await shaperResp.arrayBuffer());
+            fontShaperSource = fontShaperWasmUrl.pathname;
+          }
+          if (fontBytes && shaperBytes) {
+            fontByteLength = fontBytes.byteLength;
+            fontShaperWasmByteLength = shaperBytes.byteLength;
+            textProvider = await createTextMeasurementProvider({ fontBytes, fontShaperWasmBytes: shaperBytes, fontSizePx: 24 });
+            textProviderKind = textProvider.kind || 'font-shaper-rs';
+            textProviderSource = textProvider.source || fontShaperSource;
+          } else {
+            textProvider = createTextMeasurementProvider({ mode: 'synthetic', fontSizePx: 24, digitAdvance: 14, colonAdvance: 7, defaultAdvance: 12 });
+            textProviderKind = textProvider.kind || 'synthetic-advance-table';
+            textProviderSource = textProvider.source || 'synthetic-fixed-advance';
+          }
+        }
+        const harness = createMountIRPageApi({ kernelMode: 'own-rust', kernelWasmBytes, textProvider });
+        window.__mountIRHarness = harness;
+        await harness.ready;
+        window.__mountIRKernelMode = 'own-rust';
+        window.__mountIROwnRustBoot = {
+          kernelMode: 'own-rust',
+          kernelWasmUrl: kernelWasmUrl.pathname,
+          kernelWasmByteLength: kernelWasmBytes.byteLength,
+          fontShaperWasmUrl: fontShaperWasmUrl.pathname,
+          fontShaperSource,
+          fontShaperWasmByteLength,
+          fontSource,
+          fontByteLength,
+          textProviderKind,
+          textProviderSource,
+          search: window.location.search,
+          viewport: { width: window.innerWidth, height: window.innerHeight, devicePixelRatio: window.devicePixelRatio },
+        };
+        window.__mountIRReady = true;
+      } catch (err) {
+        window.__mountIRBootError = String(err && err.stack ? err.stack : err);
+        throw err;
       }
-      const harness = createMountIRPageApi({ kernelMode: 'own-rust', kernelWasmBytes, textProvider });
-      window.__mountIRHarness = harness;
-      await harness.ready;
-      window.__mountIRKernelMode = 'own-rust';
-      window.__mountIRReady = true;
     } else {
       createMountIRPageApi();
+      window.__mountIRKernelMode = 'prototype';
       window.__mountIRReady = true;
     }
   </script>

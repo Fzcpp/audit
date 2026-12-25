@@ -16,20 +16,45 @@
 
 import fs from 'node:fs';
 import http from 'node:http';
+import os from 'node:os';
 import path from 'node:path';
+import zlib from 'node:zlib';
+import { createHash } from 'node:crypto';
 import { createRequire } from 'node:module';
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { buildMarkdownReport } from './render-report.mjs';
+import {
+  buildMountirMeasurementBundle,
+  renderMeasurementBundleMarkdown,
+  MOUNTIR_MEASUREMENT_BUNDLE_SCHEMA_VERSION,
+} from './mountir-bundle.mjs';
 
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const AUDIT_DIR = path.resolve(__dirname, '..', '..');
 const PROTO_URL_PATH = '/prototypes/mountir/index.html';
 const REPORT_DIR = path.join(AUDIT_DIR, 'reports', 'mountir');
+// Default output lives under gitignored audit/out/ (M243): never overwrite committed reports/mountir/ by default.
+const OUT_DIR = path.join(AUDIT_DIR, 'out', 'mountir');
 const SHOT_DIR = path.join(REPORT_DIR, 'screenshots');
 const RESULT_JSON_PATH = path.join(REPORT_DIR, 'mountir-results.json');
 const REPORT_MD_PATH = path.join(REPORT_DIR, 'MOUNTIR-PROTOTYPE-REPORT.md');
+
+export const MOUNTIR_KERNEL_MODES = Object.freeze(['prototype', 'own-rust']);
+// Remote run budget: browser-lock wait (audit-with-browser-lock) + timed run + kill grace + ssh overhead.
+// The local ssh exec timeout must cover the full wrapper budget so it never kills the ssh channel while the
+// remote wrapper/temp dir is still alive (cleanup would race the local timeout).
+export const REMOTE_BROWSER_LOCK_TIMEOUT_SEC = 900;
+export const REMOTE_RUN_TIMEOUT_SEC = 600;
+export const REMOTE_SSH_EXEC_TIMEOUT_MS = (REMOTE_BROWSER_LOCK_TIMEOUT_SEC + REMOTE_RUN_TIMEOUT_SEC + 120) * 1000;
+export const OWN_KERNEL_WASM_REL = 'crates/audit-layout-kernel/dist/audit_layout_kernel.wasm';
+export const FONT_SHAPER_WASM_REL = 'crates/audit-font-shaper/dist/audit_font_shaper.wasm';
+export const MOUNTIR_FONT_ROUTE = '/__mountir-font';
+const BUNDLE_JSON_NAME = 'mountir-measurement-bundle.json';
+const BUNDLE_MD_NAME = 'MOUNTIR-MEASUREMENT-BUNDLE.md';
+const REMOTE_RUN_JSON_NAME = 'mountir-remote-run.json';
+const REMOTE_DIR_PATTERN = /^\/tmp\/m243-mountir-[A-Za-z0-9]+$/;
 
 const MIME = Object.freeze({
   '.html': 'text/html; charset=utf-8',
@@ -70,9 +95,18 @@ export function parseArgs(argv) {
     lockPollMs: 10000,
     lockMaxWaitMs: 15 * 60 * 1000,
     chromePath: process.env.CHROME || '',
-    remoteLinux: process.argv.includes('--remote-linux') || process.env.M35_REMOTE_LINUX === '1',
-    outDir: REPORT_DIR,
+    remoteLinux: argv.includes('--remote-linux') || process.env.M35_REMOTE_LINUX === '1',
+    outDir: OUT_DIR,
     toolsNodeModules: process.env.M35_TOOLS_NODE_MODULES || '',
+    kernelMode: 'prototype',
+    allowReportsWrite: false,
+    remote: false,
+    remoteHost: process.env.AUDIT_REMOTE_HOST || 'audit-tencent',
+    keepRemote: false,
+    fontPath: process.env.AUDIT_TEST_FONT || '',
+    remoteFontPath: '',
+    kernelWasmPath: '',
+    fontShaperWasmPath: '',
   };
   for (let i = 0; i < argv.length; i += 1) {
     const t = argv[i];
@@ -82,10 +116,156 @@ export function parseArgs(argv) {
     else if (t === '--remote-linux') args.remoteLinux = true;
     else if (t === '--out-dir') { args.outDir = path.resolve(requireValue(argv, i, '--out-dir')); i += 1; }
     else if (t === '--tools-node-modules') { args.toolsNodeModules = requireValue(argv, i, '--tools-node-modules'); i += 1; }
+    else if (t === '--kernel-mode') {
+      const value = requireValue(argv, i, '--kernel-mode');
+      if (!MOUNTIR_KERNEL_MODES.includes(value)) {
+        throw new Error(`--kernel-mode must be one of ${MOUNTIR_KERNEL_MODES.join('|')}, got: ${value}`);
+      }
+      args.kernelMode = value;
+      i += 1;
+    }
+    else if (t === '--allow-reports-write') args.allowReportsWrite = true;
+    else if (t === '--remote') args.remote = true;
+    else if (t === '--host') {
+      const value = requireValue(argv, i, '--host');
+      if (!/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/.test(value)) throw new Error(`invalid --host alias: ${value}`);
+      args.remoteHost = value;
+      i += 1;
+    }
+    else if (t === '--keep-remote') args.keepRemote = true;
+    else if (t === '--font') { args.fontPath = requireValue(argv, i, '--font'); i += 1; }
+    else if (t === '--remote-font') {
+      const value = requireValue(argv, i, '--remote-font');
+      if (!/^[A-Za-z0-9._/-]+$/.test(value)) throw new Error(`unsafe --remote-font path: ${value}`);
+      args.remoteFontPath = value;
+      i += 1;
+    }
+    else if (t === '--kernel-wasm') { args.kernelWasmPath = path.resolve(requireValue(argv, i, '--kernel-wasm')); i += 1; }
+    else if (t === '--font-shaper-wasm') { args.fontShaperWasmPath = path.resolve(requireValue(argv, i, '--font-shaper-wasm')); i += 1; }
     else if (t === '--help' || t === '-h') args.help = true;
     else throw new Error(`unknown argument ${t}`);
   }
   return args;
+}
+
+function realpathForGuard(p) {
+  try {
+    return fs.realpathSync(p);
+  } catch {
+    let current = p;
+    const tail = [];
+    for (;;) {
+      try {
+        return path.join(fs.realpathSync(current), ...tail);
+      } catch {
+        const parent = path.dirname(current);
+        if (parent === current) return path.resolve(p);
+        tail.unshift(path.basename(current));
+        current = parent;
+      }
+    }
+  }
+}
+
+// Refuse writing into committed reports/ by default (same fail-closed policy as M173/M237 tools).
+export function resolveOutMountirDir(outDir, { allowReportsWrite = false } = {}) {
+  const resolved = path.resolve(outDir);
+  const reportsDir = path.resolve(AUDIT_DIR, 'reports');
+  const realReports = realpathForGuard(reportsDir);
+  const realOut = realpathForGuard(resolved);
+  const fold = (p) => (process.platform === 'win32' ? p.toLowerCase() : p);
+  const rel = path.relative(fold(realReports), fold(realOut));
+  const inside = rel === '' || (!rel.startsWith('..') && !path.isAbsolute(rel));
+  if (inside && !allowReportsWrite) {
+    throw new Error(`refusing --out-dir inside committed reports/ directory by default: ${outDir} (pass --allow-reports-write to overwrite committed evidence)`);
+  }
+  return resolved;
+}
+
+export function buildPrototypePath(options = {}) {
+  if (options.kernelMode !== 'own-rust') return PROTO_URL_PATH;
+  const q = new URLSearchParams();
+  q.set('kernelMode', 'own-rust');
+  q.set('kernelWasm', options.kernelWasmUrl || `/${OWN_KERNEL_WASM_REL}`);
+  q.set('fontShaperWasm', options.fontShaperWasmUrl || `/${FONT_SHAPER_WASM_REL}`);
+  if (options.fontUrl) q.set('font', options.fontUrl);
+  return `${PROTO_URL_PATH}?${q.toString()}`;
+}
+
+export function resolveMountirFont(fontPathOption) {
+  if (fontPathOption) {
+    if (fs.existsSync(fontPathOption) && fs.statSync(fontPathOption).isFile()) return fontPathOption;
+    throw new Error(`explicit font path not found (refusing silent fallback): ${fontPathOption}`);
+  }
+  const candidates = [
+    process.env.AUDIT_TEST_FONT || '',
+    'C:/Windows/Fonts/arial.ttf',
+    '/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf',
+    '/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf',
+    'C:/Windows/Fonts/msyh.ttc',
+  ].filter(Boolean);
+  for (const candidate of candidates) {
+    if (fs.existsSync(candidate) && fs.statSync(candidate).isFile()) return candidate;
+  }
+  return null;
+}
+
+function sha256Hex(buffer) {
+  return createHash('sha256').update(buffer).digest('hex');
+}
+
+function toPosixRel(root, absPath) {
+  return path.relative(root, absPath).split(path.sep).join('/');
+}
+
+// Resolve own-rust wasm/font assets served by the static server and record byte/sha256 evidence.
+export function resolveOwnRustAssets(args, auditRoot = AUDIT_DIR) {
+  if (args.kernelMode !== 'own-rust') {
+    return { protoPath: PROTO_URL_PATH, fontAbsPath: null, ownRust: null };
+  }
+  const kernelWasmAbs = args.kernelWasmPath || path.join(auditRoot, OWN_KERNEL_WASM_REL);
+  const fontShaperWasmAbs = args.fontShaperWasmPath || path.join(auditRoot, FONT_SHAPER_WASM_REL);
+  for (const [label, abs] of [['kernel wasm', kernelWasmAbs], ['font-shaper wasm', fontShaperWasmAbs]]) {
+    if (!fs.existsSync(abs) || !fs.statSync(abs).isFile()) throw new Error(`${label} not found: ${abs}`);
+    const rel = toPosixRel(auditRoot, abs);
+    if (rel.startsWith('..') || path.isAbsolute(rel)) {
+      throw new Error(`${label} must live under audit/ so the static server can serve it: ${abs}`);
+    }
+  }
+  const kernelBytes = fs.readFileSync(kernelWasmAbs);
+  const shaperBytes = fs.readFileSync(fontShaperWasmAbs);
+  const kernelRel = toPosixRel(auditRoot, kernelWasmAbs);
+  const shaperRel = toPosixRel(auditRoot, fontShaperWasmAbs);
+  const fontAbsPath = resolveMountirFont(args.fontPath);
+  let font = null;
+  let fontUrl = null;
+  if (fontAbsPath) {
+    const fontBytes = fs.readFileSync(fontAbsPath);
+    font = {
+      path: fontAbsPath,
+      bytes: fontBytes.byteLength,
+      sha256: sha256Hex(fontBytes),
+      source: 'os-system-font (read-only, not committed)',
+    };
+    fontUrl = MOUNTIR_FONT_ROUTE;
+  }
+  const protoPath = buildPrototypePath({
+    kernelMode: 'own-rust',
+    kernelWasmUrl: `/${kernelRel}`,
+    fontShaperWasmUrl: `/${shaperRel}`,
+    fontUrl,
+  });
+  return {
+    protoPath,
+    fontAbsPath,
+    ownRust: {
+      kernelMode: 'own-rust',
+      kernelWasm: { path: kernelRel, bytes: kernelBytes.byteLength, sha256: sha256Hex(kernelBytes) },
+      fontShaperWasm: { path: shaperRel, bytes: shaperBytes.byteLength, sha256: sha256Hex(shaperBytes) },
+      font,
+      textProviderPlan: font ? 'font-shaper-rs (font bytes served from OS system font via same-origin route)' : 'synthetic-advance-table (no system font found; FontShaper not exercised)',
+    },
+  };
 }
 
 export function parsePostProcessArgs(argv) {
@@ -99,7 +279,11 @@ export function parsePostProcessArgs(argv) {
   if (outIdx < 0) {
     throw new Error('--post-process-only requires --out-dir <dir>');
   }
-  return { rawPath: path.resolve(raw), outDir: path.resolve(requireValue(argv, outIdx, '--out-dir')) };
+  return {
+    rawPath: path.resolve(raw),
+    outDir: path.resolve(requireValue(argv, outIdx, '--out-dir')),
+    allowReportsWrite: argv.includes('--allow-reports-write'),
+  };
 }
 
 function gitCommonDir() {
@@ -132,7 +316,25 @@ function listActiveSlots(slotsDir) {
 }
 
 async function acquireRemoteProcessMutex({ pollMs, maxWaitMs, log }) {
-  const os = (await import('node:os')).default;
+  if (process.env.AUDIT_MOUNTIR_INSIDE_BROWSER_LOCK === '1') {
+    // Executed inside remote audit-with-browser-lock (flock /tmp/audit-remote-browser.lock).
+    // Do not invent a second mutex or any local .team lock; the wrapper already serializes Chromium.
+    return {
+      remoteBrowserLockWrapper: 'audit-with-browser-lock',
+      lockScope: 'remote audit-with-browser-lock (flock /tmp/audit-remote-browser.lock); local Windows .team/slots and chrome.lock untouched',
+      lockName: 'audit-with-browser-lock (flock /tmp/audit-remote-browser.lock)',
+      mutexDir: null,
+      ownerFile: null,
+      lockPath: null,
+      chromeLockPath: null,
+      pid: process.pid,
+      body: '',
+      acquiredAt: new Date().toISOString(),
+      waitedMs: 0,
+      activeSlotsBefore: [],
+      activeSlotsAfter: [],
+    };
+  }
   const mutexDir = path.join(os.tmpdir(), 'm35-mountir-chrome-mutex');
   const ownerFile = path.join(mutexDir, 'owner.json');
   const pid = process.pid;
@@ -239,6 +441,14 @@ async function acquireSlotLock({ mainRoot, pollMs, maxWaitMs, log, remoteLinux =
 }
 
 function releaseSlotLock(info) {
+  if (info && info.remoteBrowserLockWrapper) {
+    return {
+      released: true,
+      mode: 'remote-browser-lock',
+      renamedTo: '(released by audit-with-browser-lock wrapper on process exit)',
+      lockExistsAfterRelease: false,
+    };
+  }
   if (info && info.remoteMutex) {
     try {
       if (fs.existsSync(info.ownerFile)) {
@@ -317,14 +527,31 @@ function loadModules(mainRoot, toolsNodeModules = '') {
   };
 }
 
-function startStaticServer(rootDir) {
+function startStaticServer(rootDir, options = {}) {
   const resolvedRoot = path.resolve(rootDir);
+  const fontPath = options.fontPath ? path.resolve(options.fontPath) : null;
   const server = http.createServer((req, res) => {
     try {
       const url = new URL(req.url, 'http://127.0.0.1');
       if (url.pathname === '/favicon.ico') {
         res.writeHead(204);
         res.end();
+        return;
+      }
+      if (url.pathname === MOUNTIR_FONT_ROUTE) {
+        // Exact same-origin route for the OS system font (never committed to the repo) used by own-rust FontShaper mode.
+        if (!fontPath || !fs.existsSync(fontPath) || !fs.statSync(fontPath).isFile()) {
+          res.writeHead(404);
+          res.end('font not configured');
+          return;
+        }
+        const fontData = fs.readFileSync(fontPath);
+        res.writeHead(200, {
+          'Content-Type': path.extname(fontPath).toLowerCase() === '.ttc' ? 'font/collection' : 'font/ttf',
+          'Cache-Control': 'no-store',
+          'Content-Length': fontData.byteLength,
+        });
+        res.end(fontData);
         return;
       }
       const rel = decodeURIComponent(url.pathname === '/' ? '/prototypes/mountir/index.html' : url.pathname);
@@ -407,7 +634,7 @@ function diffPngStats(PNG, fileA, fileB) {
   return { totalPixels: n, changedPixels: changed, changedShare: Number((changed / n).toFixed(6)) };
 }
 
-async function runDprEvidence(browser, origin, dpr, PNG, shotDirTarget) {
+async function runDprEvidence(browser, origin, dpr, PNG, shotDirTarget, pageSetup) {
   const context = await browser.newContext({
     viewport: { width: 390, height: 844 },
     deviceScaleFactor: dpr,
@@ -426,8 +653,10 @@ async function runDprEvidence(browser, origin, dpr, PNG, shotDirTarget) {
   });
 
   try {
-    await page.goto(`${origin}${PROTO_URL_PATH}`, { waitUntil: 'load' });
-    await page.waitForFunction(() => window.__mountIRReady === true, null, { timeout: 30000 });
+    await page.goto(`${origin}${pageSetup.protoPath}`, { waitUntil: 'load' });
+    await page.waitForFunction(() => window.__mountIRReady === true || Boolean(window.__mountIRBootError), null, { timeout: 30000 });
+    const bootError = await page.evaluate(() => window.__mountIRBootError || null);
+    if (bootError) throw new Error(`prototype page boot failed: ${bootError}`);
 
     const meta = await page.evaluate(async () => {
       const result = await window.__mountIR.runColdMountScenario({ rafWindowFrames: 24 });
@@ -440,6 +669,13 @@ async function runDprEvidence(browser, origin, dpr, PNG, shotDirTarget) {
       const m1 = window.__mountIR.measureTextProbe.count;
 
       const gl = window.__mountIR.renderer.gl;
+      const debugExt = gl.getExtension('WEBGL_debug_renderer_info');
+      const baseGpuInfo = window.__mountIR.renderer.gpuInfo || {};
+      const gpuInfo = {
+        ...baseGpuInfo,
+        unmaskedVendor: debugExt ? gl.getParameter(debugExt.UNMASKED_VENDOR_WEBGL) : null,
+        unmaskedRenderer: baseGpuInfo.unmaskedRenderer || (debugExt ? gl.getParameter(debugExt.UNMASKED_RENDERER_WEBGL) : null),
+      };
       const dprNow = window.devicePixelRatio || 1;
       const readPx = (x, y) => {
         const buf = new Uint8Array(4);
@@ -453,6 +689,9 @@ async function runDprEvidence(browser, origin, dpr, PNG, shotDirTarget) {
         coldMount: result,
         independentInputs: indep,
         initialBoxes,
+        gpuInfo,
+        kernelModeLive: window.__mountIRKernelMode || 'prototype',
+        ownRustBoot: window.__mountIROwnRustBoot || null,
         hudVisibilityProbe: {
           leftCrownPillPixel: pPill,
           handCardPixel: pHand,
@@ -516,6 +755,9 @@ async function runDprEvidence(browser, origin, dpr, PNG, shotDirTarget) {
       dpr,
       coldMount: meta.coldMount,
       initialBoxes: meta.initialBoxes,
+      gpuInfo: meta.gpuInfo,
+      kernelModeLive: meta.kernelModeLive,
+      ownRustBoot: meta.ownRustBoot,
       hudVisibilityProbe: meta.hudVisibilityProbe,
       boxesAfterUpdate: updatedEval.boxesAfterUpdate,
       postUpdateFrames: updatedEval.postUpdateFrames,
@@ -570,7 +812,7 @@ function probeScrollViewportPixels(PNG, filePath, dpr) {
   };
 }
 
-async function runHudBurst(browser, origin, dpr) {
+async function runHudBurst(browser, origin, dpr, pageSetup) {
   const context = await browser.newContext({ viewport: { width: 390, height: 844 }, deviceScaleFactor: dpr });
   const page = await context.newPage();
   const pageErrors = [];
@@ -581,16 +823,27 @@ async function runHudBurst(browser, origin, dpr) {
     return route.abort();
   });
   try {
-    await page.goto(`${origin}${PROTO_URL_PATH}`, { waitUntil: 'load' });
-    await page.waitForFunction(() => window.__mountIRReady === true, null, { timeout: 30000 });
-    const burst = await page.evaluate(async () => window.__mountIR.runHudL1BurstScenario({ iterations: 600, batchSize: 100, repetitions: 7 }));
-    return { dpr, ...burst, pageErrors };
+    await page.goto(`${origin}${pageSetup.protoPath}`, { waitUntil: 'load' });
+    await page.waitForFunction(() => window.__mountIRReady === true || Boolean(window.__mountIRBootError), null, { timeout: 30000 });
+    const bootError = await page.evaluate(() => window.__mountIRBootError || null);
+    if (bootError) throw new Error(`prototype page boot failed: ${bootError}`);
+    const out = await page.evaluate(async () => {
+      const burst = await window.__mountIR.runHudL1BurstScenario({ iterations: 600, batchSize: 100, repetitions: 7 });
+      return {
+        burst,
+        pageBoot: {
+          kernelModeLive: window.__mountIRKernelMode || 'prototype',
+          ownRustBoot: window.__mountIROwnRustBoot || null,
+        },
+      };
+    });
+    return { dpr, ...out.burst, pageBoot: out.pageBoot, pageErrors };
   } finally {
     await context.close();
   }
 }
 
-async function runScroll(browser, origin, dpr, shotDirTarget, PNG) {
+async function runScroll(browser, origin, dpr, shotDirTarget, PNG, pageSetup) {
   const context = await browser.newContext({ viewport: { width: 390, height: 844 }, deviceScaleFactor: dpr });
   const page = await context.newPage();
   const pageErrors = [];
@@ -601,19 +854,22 @@ async function runScroll(browser, origin, dpr, shotDirTarget, PNG) {
     return route.abort();
   });
   try {
-    await page.goto(`${origin}${PROTO_URL_PATH}`, { waitUntil: 'load' });
-    await page.waitForFunction(() => window.__mountIRReady === true, null, { timeout: 30000 });
+    await page.goto(`${origin}${pageSetup.protoPath}`, { waitUntil: 'load' });
+    await page.waitForFunction(() => window.__mountIRReady === true || Boolean(window.__mountIRBootError), null, { timeout: 30000 });
+    const bootError = await page.evaluate(() => window.__mountIRBootError || null);
+    if (bootError) throw new Error(`prototype page boot failed: ${bootError}`);
     const res = await page.evaluate(async () => window.__mountIR.runScrollScenario({ frames: 30, travelPx: 120 }));
     const shot = path.join(shotDirTarget, `dpr${dpr}-scroll-end.png`);
     await page.screenshot({ path: shot });
-    return { dpr, ...res, pageErrors, viewportPixelProbe: probeScrollViewportPixels(PNG, shot, dpr) };
+    const kernelModeLive = await page.evaluate(() => window.__mountIRKernelMode || 'prototype');
+    return { dpr, ...res, kernelModeLive, pageErrors, viewportPixelProbe: probeScrollViewportPixels(PNG, shot, dpr) };
   } finally {
     await context.close();
   }
 }
 
 // Real offline-compiler AIR1 packages loaded via M27 src/ir-loader through window.mountIR.
-async function runRealAir1Scenario(browser, origin, dpr, realCrAir1B64, m0aFirstB64, m0aFirstName) {
+async function runRealAir1Scenario(browser, origin, dpr, realCrAir1B64, m0aFirstB64, m0aFirstName, pageSetup) {
   const context = await browser.newContext({ viewport: { width: 390, height: 844 }, deviceScaleFactor: dpr });
   const page = await context.newPage();
   const pageErrors = [];
@@ -624,8 +880,10 @@ async function runRealAir1Scenario(browser, origin, dpr, realCrAir1B64, m0aFirst
     return route.abort();
   });
   try {
-    await page.goto(`${origin}${PROTO_URL_PATH}`, { waitUntil: 'load' });
-    await page.waitForFunction(() => window.__mountIRReady === true, null, { timeout: 30000 });
+    await page.goto(`${origin}${pageSetup.protoPath}`, { waitUntil: 'load' });
+    await page.waitForFunction(() => window.__mountIRReady === true || Boolean(window.__mountIRBootError), null, { timeout: 30000 });
+    const bootError = await page.evaluate(() => window.__mountIRBootError || null);
+    if (bootError) throw new Error(`prototype page boot failed: ${bootError}`);
     const browserLogs = [];
     page.on('console', (m) => { browserLogs.push(m.type() + ': ' + m.text()); if (browserLogs.length > 40) browserLogs.shift(); });
     page.on('pageerror', (e) => { browserLogs.push('pageerror: ' + e.message + ' | ' + (e.stack || '')); });
@@ -752,12 +1010,12 @@ async function runRealAir1Scenario(browser, origin, dpr, realCrAir1B64, m0aFirst
 }
 
 // kernel_step wrapper teeth check on a dedicated page AFTER measurement windows.
-async function runKernelTeethScenario(browser, origin, dpr) {
+async function runKernelTeethScenario(browser, origin, dpr, pageSetup) {
   const context = await browser.newContext({ viewport: { width: 390, height: 844 }, deviceScaleFactor: dpr });
   const page = await context.newPage();
   try {
-    await page.goto(`${origin}${PROTO_URL_PATH}`, { waitUntil: 'load' });
-    await page.waitForFunction(() => window.__mountIRReady === true, null, { timeout: 30000 });
+    await page.goto(`${origin}${pageSetup.protoPath}`, { waitUntil: 'load' });
+    await page.waitForFunction(() => window.__mountIRReady === true || Boolean(window.__mountIRBootError), null, { timeout: 30000 });
     return await page.evaluate(async () => window.__mountIR.runKernelStepWrapperTeethCheck());
   } finally {
     await context.close();
@@ -792,26 +1050,320 @@ function computePostChecks(results) {
   return buildMarkdownReport(results);
 }
 
+// ---------------- M243: bundle emission + staging/remote orchestration (audit-tencent inside audit-with-browser-lock) ----------------
+
+function writeMeasurementBundleArtifacts(results, outDir) {
+  const bundle = buildMountirMeasurementBundle(results);
+  const bundleJsonPath = path.join(outDir, BUNDLE_JSON_NAME);
+  const bundleMdPath = path.join(outDir, BUNDLE_MD_NAME);
+  fs.mkdirSync(outDir, { recursive: true });
+  fs.writeFileSync(bundleJsonPath, `${JSON.stringify(bundle, null, 2)}\n`, 'utf8');
+  fs.writeFileSync(bundleMdPath, renderMeasurementBundleMarkdown(bundle), 'utf8');
+  return { bundle, bundleJsonPath, bundleMdPath };
+}
+
+const REMOTE_AUDIT_SUBSET_SEEDS = Object.freeze([
+  'prototypes/mountir',
+  'tools/mountir',
+  'tools/compiler',
+  'kernel/session.mjs',
+  'src/runtime',
+  'src/text-l1',
+  'src/font-shaper-rs',
+  'src/ir',
+  'src/ir-loader',
+  'src/lk2',
+  'src/contracts',
+  'src/render-plan',
+  'src/fragment-pipeline',
+  'tools/css-state-compiler',
+  'crates/audit-layout-kernel/dist/audit_layout_kernel.wasm',
+  'crates/audit-font-shaper/dist/audit_font_shaper.wasm',
+  'reports/compiled-ir/bin/clash-royale.air1',
+  'reports/m0a/m0a-results.json',
+  'package.json',
+]);
+
+export function computeAuditSubsetFileList(auditRoot = AUDIT_DIR) {
+  const root = path.resolve(auditRoot);
+  const included = new Set();
+  const toPosixRel = (p) => path.relative(root, p).split(path.sep).join('/');
+  const STATIC_IMPORT_RE = /(?:^|\n)\s*(?:import|export)\s+(?:[^'"]*?\s+from\s+)?['"]([^'"]+)['"]/g;
+  const DYNAMIC_IMPORT_RE = /\bimport\s*\(\s*['"]([^'"]+)['"]\s*\)/g;
+  const enqueueFile = (absFile) => {
+    if (!fs.existsSync(absFile) || !fs.statSync(absFile).isFile()) {
+      throw new Error(`computeAuditSubsetFileList: required file missing: ${absFile}`);
+    }
+    const rel = toPosixRel(absFile);
+    const already = included.has(rel);
+    included.add(rel);
+    if (already) return;
+    if (!rel.endsWith('.mjs') && !rel.endsWith('.js')) return;
+    const src = fs.readFileSync(absFile, 'utf8');
+    const specs = [];
+    let m;
+    STATIC_IMPORT_RE.lastIndex = 0;
+    while ((m = STATIC_IMPORT_RE.exec(src)) !== null) specs.push(m[1]);
+    DYNAMIC_IMPORT_RE.lastIndex = 0;
+    while ((m = DYNAMIC_IMPORT_RE.exec(src)) !== null) specs.push(m[1]);
+    for (const spec of specs) {
+      if (!spec.startsWith('./') && !spec.startsWith('../')) continue;
+      const target = path.resolve(path.dirname(absFile), spec);
+      if (fs.existsSync(target) && fs.statSync(target).isFile()) enqueueFile(target);
+      else throw new Error(`computeAuditSubsetFileList: static import target missing: ${rel} -> ${spec}`);
+    }
+  };
+  const enqueueDir = (absDir) => {
+    for (const ent of fs.readdirSync(absDir, { withFileTypes: true })) {
+      const child = path.join(absDir, ent.name);
+      if (ent.isDirectory()) enqueueDir(child);
+      else if (ent.isFile()) enqueueFile(child);
+    }
+  };
+  for (const seed of REMOTE_AUDIT_SUBSET_SEEDS) {
+    const abs = path.join(root, seed);
+    if (!fs.existsSync(abs)) throw new Error(`computeAuditSubsetFileList: seed missing: ${seed}`);
+    if (fs.statSync(abs).isDirectory()) enqueueDir(abs);
+    else enqueueFile(abs);
+  }
+  return Array.from(included).sort();
+}
+
+export function buildRemoteRunScript(remoteDir, options = {}) {
+  if (!REMOTE_DIR_PATTERN.test(remoteDir)) throw new Error(`Unsafe remoteDir rejected: ${remoteDir}`);
+  const kernelMode = options.kernelMode || 'own-rust';
+  if (!MOUNTIR_KERNEL_MODES.includes(kernelMode)) throw new Error(`unsupported kernelMode for remote run: ${kernelMode}`);
+  const extraArgs = [];
+  if (options.remoteFontPath) {
+    if (!/^[A-Za-z0-9._/-]+$/.test(options.remoteFontPath)) throw new Error(`unsafe remoteFontPath: ${options.remoteFontPath}`);
+    extraArgs.push(`--font '${options.remoteFontPath}'`);
+  }
+  return [
+    'set -euo pipefail',
+    `REMOTE_DIR='${remoteDir}'`,
+    `export AUDIT_BROWSER_LOCK_TIMEOUT_SEC=${REMOTE_BROWSER_LOCK_TIMEOUT_SEC}`,
+    'export PLAYWRIGHT_BROWSERS_PATH=/opt/audit-runner-tools/ms-playwright',
+    'export NODE_PATH=/opt/audit-runner-tools/node_modules',
+    'export AUDIT_MOUNTIR_INSIDE_BROWSER_LOCK=1',
+    'export AUDIT_MOUNTIR_EXECUTION_HOST=audit-tencent',
+    'mkdir -p "$REMOTE_DIR/out"',
+    'cd "$REMOTE_DIR"',
+    `audit-with-browser-lock timeout --kill-after=15s ${REMOTE_RUN_TIMEOUT_SEC}s /usr/local/bin/node tools/mountir/run-mountir.mjs --remote-linux --kernel-mode ${kernelMode} --out-dir "$REMOTE_DIR/out" --tools-node-modules /opt/audit-runner-tools/node_modules${extraArgs.length ? ` ${extraArgs.join(' ')}` : ''}`,
+  ].join('\n');
+}
+
+function runCmd(cmd, args, options = {}) {
+  const res = spawnSync(cmd, args, {
+    encoding: options.encoding === undefined ? 'utf8' : options.encoding,
+    input: options.input,
+    stdio: options.stdio || ['pipe', 'pipe', 'pipe'],
+    maxBuffer: options.maxBuffer || 64 * 1024 * 1024,
+    timeout: options.timeoutMs || 600000,
+  });
+  const toText = (v) => (Buffer.isBuffer(v) ? v.toString('utf8') : (v || ''));
+  return {
+    exitCode: res.status,
+    signal: res.signal || null,
+    error: res.error ? String(res.error.message || res.error) : null,
+    stdout: options.encoding === 'buffer' ? (res.stdout || Buffer.alloc(0)) : toText(res.stdout),
+    stderr: toText(res.stderr),
+  };
+}
+
+export function extractTarBufferToDir(tarBuffer, targetDir) {
+  if (!Buffer.isBuffer(tarBuffer) || tarBuffer.length === 0) throw new Error('extractTarBufferToDir: empty/non-Buffer tar input');
+  const resolved = path.resolve(targetDir);
+  // Windows GNU tar rejects absolute Windows paths containing a drive colon in -C; run with cwd=parent and a relative basename.
+  const parentDir = path.dirname(resolved);
+  const baseName = path.basename(resolved);
+  fs.mkdirSync(resolved, { recursive: true });
+  execFileSync('tar', ['-xf', '-', '-C', baseName], {
+    cwd: parentDir,
+    input: tarBuffer,
+    maxBuffer: 256 * 1024 * 1024,
+    stdio: ['pipe', 'pipe', 'pipe'],
+  });
+  return fs.readdirSync(resolved).sort();
+}
+
+export function createTarBufferFromDir(sourceDir) {
+  const resolved = path.resolve(sourceDir);
+  const parentDir = path.dirname(resolved);
+  const baseName = path.basename(resolved);
+  const bytes = execFileSync('tar', ['-cf', '-', '-C', baseName, '.'], {
+    cwd: parentDir,
+    maxBuffer: 256 * 1024 * 1024,
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+  if (!Buffer.isBuffer(bytes) || bytes.length === 0) throw new Error('createTarBufferFromDir: tar produced no bytes');
+  return bytes;
+}
+
+export function runRemoteMountir(args) {
+  const host = args.remoteHost || 'audit-tencent';
+  const outDir = resolveOutMountirDir(args.outDir, { allowReportsWrite: args.allowReportsWrite });
+  fs.mkdirSync(outDir, { recursive: true });
+  const info = {
+    schema: 'audit-m243-mountir-remote-run/1',
+    generatedAt: new Date().toISOString(),
+    sshHost: host,
+    kernelMode: args.kernelMode || 'own-rust',
+    windowDeclaration: '腾讯云 Linux (audit-tencent) 非独占参考窗（audit-with-browser-lock 串行浏览器锁内执行；不占用本机 Windows chrome.lock / slots）；非正式达标窗。',
+    windowValid: false,
+    exclusiveWindow: false,
+    chromeLockHeld: false,
+    formalWindow: false,
+    localChromeLockTouched: false,
+    localSlotTouched: false,
+    browserLock: {
+      wrapper: 'audit-with-browser-lock',
+      lockFile: '/tmp/audit-remote-browser.lock',
+      envTimeoutSec: REMOTE_BROWSER_LOCK_TIMEOUT_SEC,
+      acquired: false,
+      released: false,
+      stderrTail: [],
+      stdoutTail: [],
+    },
+    remoteExitCode: null,
+    remoteWorkDir: null,
+    stagedFileCount: 0,
+    stagedTarBytes: 0,
+    fetchedFiles: [],
+    fetchedTarBytes: 0,
+    fetchedGzipBytes: 0,
+    remoteOutListing: [],
+    remoteCleanup: null,
+    error: null,
+  };
+  let stagingDir = null;
+  let remoteDir = null;
+  let exitCode = 1;
+  try {
+    const mk = runCmd('ssh', ['-o', 'BatchMode=yes', '-o', 'ConnectTimeout=15', host, 'mktemp -d /tmp/m243-mountir-XXXXXX'], { timeoutMs: 30000 });
+    if (mk.exitCode !== 0) throw new Error(`ssh mktemp -d failed (exit=${mk.exitCode}): ${(mk.stderr || '').trim()}`);
+    remoteDir = (mk.stdout || '').trim().split(/\r?\n/).pop().trim();
+    if (!REMOTE_DIR_PATTERN.test(remoteDir)) throw new Error(`Unexpected mktemp -d path returned: ${remoteDir}`);
+    info.remoteWorkDir = remoteDir;
+
+    stagingDir = fs.mkdtempSync(path.join(os.tmpdir(), 'm243-mountir-stage-'));
+    const files = computeAuditSubsetFileList(AUDIT_DIR);
+    for (const rel of files) {
+      const src = path.join(AUDIT_DIR, rel);
+      const dst = path.join(stagingDir, rel);
+      fs.mkdirSync(path.dirname(dst), { recursive: true });
+      fs.copyFileSync(src, dst);
+    }
+    const tarBytes = createTarBufferFromDir(stagingDir);
+    info.stagedFileCount = files.length;
+    info.stagedTarBytes = tarBytes.byteLength;
+    console.log(`[remote] staged ${files.length} files (${tarBytes.byteLength} B tar) -> ${host}:${remoteDir}`);
+
+    const upload = runCmd('ssh', ['-o', 'BatchMode=yes', host, `tar -xf - -C '${remoteDir}'`], { input: tarBytes, encoding: 'utf8', timeoutMs: 120000 });
+    if (upload.exitCode !== 0) throw new Error(`remote tar extract failed (exit=${upload.exitCode}): ${(upload.stderr || '').slice(-2000)}`);
+
+    const script = buildRemoteRunScript(remoteDir, { kernelMode: args.kernelMode || 'own-rust', remoteFontPath: args.remoteFontPath || '' });
+    const execRes = runCmd('ssh', ['-o', 'BatchMode=yes', host, 'bash', '-s'], { input: script, encoding: 'utf8', timeoutMs: REMOTE_SSH_EXEC_TIMEOUT_MS });
+    info.remoteExitCode = execRes.exitCode;
+    const stderrText = execRes.stderr || '';
+    const stdoutText = execRes.stdout || '';
+    info.browserLock.acquired = stderrText.includes('[browser-lock] acquired');
+    info.browserLock.released = stderrText.includes('[browser-lock] released');
+    info.browserLock.stderrTail = stderrText.trim().split(/\r?\n/).filter(Boolean).slice(-10);
+    info.browserLock.stdoutTail = stdoutText.trim().split(/\r?\n/).filter(Boolean).slice(-15);
+    exitCode = execRes.exitCode === 0 ? 0 : 1;
+
+    const listRes = runCmd('ssh', ['-o', 'BatchMode=yes', host, `if [ -d '${remoteDir}/out' ]; then cd '${remoteDir}/out' && find . -type f -printf '%s %p\\n' | sort; fi`], { timeoutMs: 30000 });
+    info.remoteOutListing = String(listRes.stdout || '').trim().split(/\r?\n/).filter(Boolean);
+
+    const fetchTar = runCmd('ssh', ['-o', 'BatchMode=yes', host, `if [ -d '${remoteDir}/out' ]; then tar -czf - -C '${remoteDir}/out' .; fi`], { encoding: 'buffer', timeoutMs: 120000 });
+    if (fetchTar.exitCode === 0 && fetchTar.stdout && fetchTar.stdout.length > 0) {
+      info.fetchedGzipBytes = fetchTar.stdout.length;
+      const tarBuf = zlib.gunzipSync(fetchTar.stdout);
+      info.fetchedTarBytes = tarBuf.length;
+      info.fetchedFiles = extractTarBufferToDir(tarBuf, outDir);
+    } else if (fetchTar.exitCode !== 0) {
+      info.error = `fetch out tar.gz failed (exit=${fetchTar.exitCode}): ${String(fetchTar.stderr || '').slice(-1000)}`;
+    }
+    if (execRes.exitCode !== 0 && !info.error) info.error = `remote run exited ${execRes.exitCode}`;
+  } catch (err) {
+    info.error = String(err && err.message ? err.message : err);
+    exitCode = 1;
+    console.error('[remote] failed:', info.error);
+  } finally {
+    if (stagingDir) { try { fs.rmSync(stagingDir, { recursive: true, force: true }); } catch {} }
+    if (remoteDir && REMOTE_DIR_PATTERN.test(remoteDir)) {
+      if (args.keepRemote) {
+        info.remoteCleanup = { attempted: false, skipped: true, keepRemote: true, remoteDir };
+      } else {
+        const rm = runCmd('ssh', ['-o', 'BatchMode=yes', host, `rm -rf -- '${remoteDir}' && if [ ! -e '${remoteDir}' ]; then echo REMOVED_OK; else echo STILL_EXISTS; fi`], { timeoutMs: 30000 });
+        const verify = runCmd('ssh', ['-o', 'BatchMode=yes', host, `test ! -e '${remoteDir}' && echo ABSENT || echo PRESENT`], { timeoutMs: 30000 });
+        const ps = runCmd('ssh', ['-o', 'BatchMode=yes', host, `ps -eo args | grep '${remoteDir}' | grep -v grep || true`], { timeoutMs: 30000 });
+        info.remoteCleanup = {
+          attempted: true,
+          removed: rm.exitCode === 0 && (rm.stdout || '').includes('REMOVED_OK'),
+          verifiedAbsent: verify.exitCode === 0 && (verify.stdout || '').trim() === 'ABSENT',
+          leftoverProcessesForTempDir: (ps.stdout || '').trim() ? (ps.stdout || '').trim().split(/\r?\n/).length : 0,
+        };
+      }
+    }
+    try {
+      fs.mkdirSync(outDir, { recursive: true });
+      fs.writeFileSync(path.join(outDir, REMOTE_RUN_JSON_NAME), `${JSON.stringify(info, null, 2)}\n`, 'utf8');
+    } catch {}
+  }
+  console.log(`[remote] sshHost=${host} exit=${info.remoteExitCode} browserLockAcquired=${info.browserLock.acquired} fetched=${info.fetchedFiles.length} files -> ${outDir}`);
+  return exitCode;
+}
+
 async function main() {
   const postProcess = parsePostProcessArgs(process.argv);
   if (postProcess) {
-    const { rawPath, outDir } = postProcess;
+    const { rawPath, outDir: rawOutDir, allowReportsWrite } = postProcess;
+    const outDir = resolveOutMountirDir(rawOutDir, { allowReportsWrite });
     const results = JSON.parse(fs.readFileSync(rawPath, 'utf8'));
     const md = computePostChecks(results);
     fs.mkdirSync(outDir, { recursive: true });
     fs.writeFileSync(path.join(outDir, 'mountir-results.json'), JSON.stringify(results, null, 2), 'utf8');
     fs.writeFileSync(path.join(outDir, 'MOUNTIR-PROTOTYPE-REPORT.md'), md, 'utf8');
     console.log(`[post-process] wrote ${path.join(outDir, 'mountir-results.json')} (functionalAllPass=${results.prototypeFunctionalAllPass})`);
+    try {
+      const { bundleJsonPath, bundleMdPath } = writeMeasurementBundleArtifacts(results, outDir);
+      console.log(`[post-process] wrote ${bundleJsonPath} and ${bundleMdPath} (non-formal reference-window bundle)`);
+    } catch (bundleErr) {
+      console.log(`[post-process] measurement bundle skipped: ${bundleErr && bundleErr.message ? bundleErr.message : String(bundleErr)}`);
+    }
     return;
   }
 
   const args = parseArgs(process.argv.slice(2));
   if (args.help) {
-    console.log('Usage: node tools/mountir/run-mountir.mjs [--remote-linux] [--out-dir <dir>] [--tools-node-modules <dir>]');
+    console.log([
+      'Usage: node tools/mountir/run-mountir.mjs [options]',
+      '  --kernel-mode prototype|own-rust   Page kernel mode (default prototype; own-rust passes ?kernelMode=own-rust + wasm/font paths)',
+      '  --out-dir <dir>                    Output dir (default audit/out/mountir; refuses reports/ unless --allow-reports-write)',
+      '  --allow-reports-write              Explicitly allow writing under reports/ (committed evidence)',
+      '  --remote                           Stage audit subset to --host and run inside audit-with-browser-lock (never touches local chrome.lock/slots)',
+      '  --host <ssh-alias>                 Passwordless SSH alias for --remote (default audit-tencent)',
+      '  --remote-font <remote-path>        Explicit OS font path on the remote host for --remote own-rust (default auto-resolve)',
+      '  --font <path>                      Explicit local OS font path for own-rust FontShaper mode (default auto-resolve)',
+      '  --kernel-wasm <path> --font-shaper-wasm <path>  Override committed own wasm paths (must live under audit/)',
+      '  --keep-remote                      Keep remote temp dir (debug only; default removed and verified absent)',
+      '  --remote-linux                     Internal flag: running on the remote Linux host itself',
+      '  --tools-node-modules <dir>         Remote Playwright/pngjs node_modules dir (/opt/audit-runner-tools/node_modules)',
+      '  --lock-poll-ms <n> --lock-max-wait-ms <n> --chrome <path>',
+      '  --post-process-only <raw.json> --out-dir <dir>  Re-render an existing results JSON + bundle (refuses reports/ unless --allow-reports-write)',
+    ].join('\n'));
     return;
   }
 
-  const reportDir = args.outDir;
+  if (args.remote && !args.remoteLinux) {
+    process.exitCode = runRemoteMountir(args);
+    return;
+  }
+
+  const reportDir = resolveOutMountirDir(args.outDir, { allowReportsWrite: args.allowReportsWrite });
+  const assets = resolveOwnRustAssets(args);
+  const pageSetup = { protoPath: assets.protoPath };
   const shotDir = path.join(reportDir, 'screenshots');
   const resultJsonPath = path.join(reportDir, 'mountir-results.json');
   const reportMdPath = path.join(reportDir, 'MOUNTIR-PROTOTYPE-REPORT.md');
@@ -857,6 +1409,11 @@ async function main() {
   const results = {
     schema: 'audit-m35-mountir-results/v2',
     generatedAt: new Date().toISOString(),
+    kernelMode: args.kernelMode,
+    ownRust: assets.ownRust,
+    kernelModeBoot: null,
+    measurementBundle: null,
+    measurementBundleError: null,
     windowDeclaration: args.remoteLinux
       ? '腾讯云 Linux (audit-tencent) 非独占参考窗实测（远端一次只开 1 个 Chromium，不占用本机 Windows chrome.lock / slots）；非正式达标窗。'
       : '非 chrome.lock 独占窗的 M1 原型实测参考，非正式达标窗。',
@@ -873,8 +1430,12 @@ async function main() {
       baseHead,
       auditDir: AUDIT_DIR,
       platform: process.platform,
-      release: (await import('node:os')).default.release(),
+      release: os.release(),
       node: process.version,
+      host: os.hostname(),
+      remoteLinux: args.remoteLinux,
+      browserLockWrapper: process.env.AUDIT_MOUNTIR_INSIDE_BROWSER_LOCK === '1' ? 'audit-with-browser-lock' : null,
+      executionHost: process.env.AUDIT_MOUNTIR_EXECUTION_HOST || null,
     },
     versions: modules.versions,
     resolvedModulesFrom: modules.resolvedFrom,
@@ -906,11 +1467,12 @@ async function main() {
       activeSlotsAfter: lockInfo.activeSlotsAfter,
       chromeLockHeld: false,
       lockScope: lockInfo.lockScope || (args.remoteLinux ? 'remote-linux-process-mutex (Ubuntu audit-tencent; local Windows .team/slots untouched)' : 'local-windows-.team/slots'),
+      remoteBrowserLockWrapper: lockInfo.remoteBrowserLockWrapper || null,
     };
     if (lockInfo.lockScope) results.slot.lockScope = lockInfo.lockScope;
 
-    serverHandle = await startStaticServer(AUDIT_DIR);
-    console.log(`[http] serving ${AUDIT_DIR} at ${serverHandle.origin}`);
+    serverHandle = await startStaticServer(AUDIT_DIR, { fontPath: assets.fontAbsPath });
+    console.log(`[http] serving ${AUDIT_DIR} at ${serverHandle.origin} (proto=${pageSetup.protoPath})`);
 
     const launchOptions = {
       headless: true,
@@ -931,8 +1493,8 @@ async function main() {
     console.log(`[browser] Chromium ${results.browserVersion} launched (1 instance total)`);
 
     for (const dpr of [1, 2]) {
-      console.log(`[scenario] DPR=${dpr} cold mount + independent boxes + screenshots`);
-      results.dprEvidence[String(dpr)] = await runDprEvidence(browser, serverHandle.origin, dpr, modules.PNG, shotDir);
+      console.log(`[scenario] DPR=${dpr} cold mount + independent boxes + screenshots (kernelMode=${args.kernelMode})`);
+      results.dprEvidence[String(dpr)] = await runDprEvidence(browser, serverHandle.origin, dpr, modules.PNG, shotDir, pageSetup);
       console.log(`  -> instances=${results.dprEvidence[String(dpr)].coldMount.inventory.vecInstanceCount}, draws=${results.dprEvidence[String(dpr)].coldMount.drawCallsPerSteadyFrame}, peakFrameMs=${results.dprEvidence[String(dpr)].coldMount.peakFrameMsRafOnly}, negCtrlRejected=${results.dprEvidence[String(dpr)].negativeControl.rejectedProperly}`);
 
       // Repeat cold mount scenario 3 more times per DPR to report variance honestly (fresh contexts).
@@ -942,8 +1504,10 @@ async function main() {
         const ctxRep = await browser.newContext({ viewport: { width: 390, height: 844 }, deviceScaleFactor: dpr });
         const pageRep = await ctxRep.newPage();
         try {
-          await pageRep.goto(`${serverHandle.origin}${PROTO_URL_PATH}`, { waitUntil: 'load' });
-          await pageRep.waitForFunction(() => window.__mountIRReady === true, null, { timeout: 30000 });
+          await pageRep.goto(`${serverHandle.origin}${pageSetup.protoPath}`, { waitUntil: 'load' });
+          await pageRep.waitForFunction(() => window.__mountIRReady === true || Boolean(window.__mountIRBootError), null, { timeout: 30000 });
+          const repBootError = await pageRep.evaluate(() => window.__mountIRBootError || null);
+          if (repBootError) throw new Error(`prototype page boot failed (cold repeat): ${repBootError}`);
           const r = await pageRep.evaluate(async () => window.__mountIR.runColdMountScenario({ rafWindowFrames: 24 }));
           syncSamples.push(r.mountTiming.syncTotalMs);
           coldRepeatsDetail.push({ run: rep, syncMs: r.mountTiming.syncTotalMs, peakFrameMsRafOnly: r.peakFrameMsRafOnly, wallToSettled: r.wallToSettled });
@@ -963,20 +1527,35 @@ async function main() {
       console.log(`  -> cold syncMs samples (4 runs): [${syncSamples.join(', ')}] ms`);
 
       console.log(`[scenario] DPR=${dpr} HUD L1 burst N=600`);
-      results.hudBurst[String(dpr)] = await runHudBurst(browser, serverHandle.origin, dpr);
-      console.log(`  -> measureTextDelta=${results.hudBurst[String(dpr)].kernelPathEvidence.canvasMeasureTextCallsTotalDuringScenario}, kernelSteps=${results.hudBurst[String(dpr)].kernelPathEvidence.kernelStepWrappedCallsTotal}, L1 amortized mean=${results.hudBurst[String(dpr)].batchAmortizedK100.amortizedMsStats.mean}ms`);
+      results.hudBurst[String(dpr)] = await runHudBurst(browser, serverHandle.origin, dpr, pageSetup);
+      console.log(`  -> measureTextDelta=${results.hudBurst[String(dpr)].kernelPathEvidence.canvasMeasureTextCallsTotalDuringScenario}, kernelStepsWrapper=${results.hudBurst[String(dpr)].kernelPathEvidence.kernelStepWrappedCallsTotal}, ownKernelCalls=${results.hudBurst[String(dpr)].ownKernelEvidence ? results.hudBurst[String(dpr)].ownKernelEvidence.totalCallsDuring600Burst : 'n/a'}, L1 amortized mean=${results.hudBurst[String(dpr)].batchAmortizedK100.amortizedMsStats.mean}ms`);
 
       console.log(`[scenario] DPR=${dpr} 30-frame scroll offset`);
-      results.scroll[String(dpr)] = await runScroll(browser, serverHandle.origin, dpr, shotDir, modules.PNG);
+      results.scroll[String(dpr)] = await runScroll(browser, serverHandle.origin, dpr, shotDir, modules.PNG, pageSetup);
       console.log(`  -> drawMs mean=${results.scroll[String(dpr)].drawMsStats.mean}ms, draws mean=${results.scroll[String(dpr)].drawCallsPerFrameStats.mean}, visibleEnd=${results.scroll[String(dpr)].independentPositionChecks.visibleCardsEndActual}, viewportNotBlank=${results.scroll[String(dpr)].viewportPixelProbe.viewportNotBlank}`);
 
       console.log(`[scenario] DPR=${dpr} real offline-compiler AIR1 via src/ir-loader`);
-      results.realAir1[String(dpr)] = await runRealAir1Scenario(browser, serverHandle.origin, dpr, crAir1B64, m0aFirstB64, m0aFirstName);
+      results.realAir1[String(dpr)] = await runRealAir1Scenario(browser, serverHandle.origin, dpr, crAir1B64, m0aFirstB64, m0aFirstName, pageSetup);
       console.log(`  -> real AIR1 bytes=${results.realAir1[String(dpr)].clashRoyaleAir1.inputByteLength}, sections=${results.realAir1[String(dpr)].clashRoyaleAir1.sectionCount}, templates=${results.realAir1[String(dpr)].clashRoyaleAir1.packageTemplateCount}, boxesOk=${results.realAir1[String(dpr)].clashRoyaleAir1.boxesOk}, m0aBytes=${results.realAir1[String(dpr)].m0aCompiledAir1.inputByteLength}`);
     }
 
+    {
+      const boot1 = results.dprEvidence['1'] ? results.dprEvidence['1'].ownRustBoot || null : null;
+      const boot2 = results.dprEvidence['2'] ? results.dprEvidence['2'].ownRustBoot || null : null;
+      results.kernelModeBoot = {
+        dpr1: boot1,
+        dpr2: boot2,
+        kernelModeLiveDpr1: results.dprEvidence['1'] ? results.dprEvidence['1'].kernelModeLive : null,
+        kernelModeLiveDpr2: results.dprEvidence['2'] ? results.dprEvidence['2'].kernelModeLive : null,
+      };
+      if (results.ownRust) {
+        results.ownRust.textProviderKind = boot1 ? boot1.textProviderKind : null;
+        results.ownRust.kernelModeLive = results.dprEvidence['1'] ? results.dprEvidence['1'].kernelModeLive : null;
+      }
+    }
+
     console.log('[scenario] kernel_step wrapper teeth self-test on synthetic wasm module');
-    results.kernelStepTeeth = await runKernelTeethScenario(browser, serverHandle.origin, 1);
+    results.kernelStepTeeth = await runKernelTeethScenario(browser, serverHandle.origin, 1, pageSetup);
     console.log(`  -> kernelStep teeth: ok=${results.kernelStepTeeth.ok}, delta=${results.kernelStepTeeth.kernelStepWrappedCallDelta}`);
   } catch (err) {
     results.fatalError = err && err.stack ? err.stack : String(err);
@@ -1004,6 +1583,25 @@ async function main() {
 
   if (!results.fatalError) {
     const md = computePostChecks(results);
+    try {
+      const { bundle, bundleJsonPath, bundleMdPath } = writeMeasurementBundleArtifacts(results, reportDir);
+      results.measurementBundle = {
+        schemaVersion: bundle.schemaVersion,
+        file: BUNDLE_JSON_NAME,
+        reportFile: BUNDLE_MD_NAME,
+        kernelMode: bundle.kernelMode,
+        kernelLoaded: bundle.hudL1.kernelLoaded,
+        windowValid: false,
+        exclusiveWindow: false,
+        formalWindow: false,
+        unmeasuredSections: Object.keys(bundle.unmeasuredSections),
+      };
+      console.log(`[bundle] wrote ${bundleJsonPath} and ${bundleMdPath} (schema=${bundle.schemaVersion}, windowValid=false, unmeasured=${Object.keys(bundle.unmeasuredSections).join(',')})`);
+    } catch (bundleErr) {
+      results.measurementBundleError = String(bundleErr && bundleErr.stack ? bundleErr.stack : bundleErr);
+      console.error('[bundle] failed:', results.measurementBundleError);
+      process.exitCode = 1;
+    }
     fs.writeFileSync(resultJsonPath, JSON.stringify(results, null, 2), 'utf8');
     fs.writeFileSync(reportMdPath, md, 'utf8');
     console.log(`[out] wrote ${resultJsonPath} and ${reportMdPath} (functionalAllPass=${results.prototypeFunctionalAllPass})`);
