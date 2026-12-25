@@ -53,11 +53,22 @@
 //  - This is a behavior/event P0 dual-run section. It measures NO timing
 //    (frameMs / wallToSettled / windowValid are absent); it cannot be read as
 //    an M2 performance gate or a formal M2 gate verdict.
-//  - `p0Projection` is a PARTIAL, non-formal projection: snapshot
-//    onlyReference/onlyAdapted are not measured by whole-step snapshot
-//    comparison (null + measured=false), `snapshot.truncated` is measured
-//    from raw snapshot truncation markers (bounded, disclosure-only), and
-//    pageErrors only covers pageerror counts for the games in this run.
+//  - `p0Projection` is a formal-schema-shaped projection whose
+//    `formalSchemaCompliant` flag is derived from an itemized gap list
+//    (`formalSchemaGaps`) and stays false while any gap remains. Snapshot
+//    onlyReference/onlyAdapted ARE measured as the node-set difference
+//    between the reference arm (native) and the adapted arms (opt-in /
+//    opt-in-again) over each step's normalized snapshot tree: a node key is
+//    the structural path plus the normalized node's own fields (everything
+//    except `children`, `rect` excluded when ignoreRects=true). A key only in
+//    the reference set counts toward onlyReference, a key only in the adapted
+//    set toward onlyAdapted. Missing/incomplete/step-failed/malformed traces
+//    fail closed to null + measured=false — never a fabricated 0.
+//    `snapshot.truncated` is measured from raw snapshot truncation markers
+//    (bounded, disclosure-only). pageErrors still only covers pageerror
+//    counts for the games in this run (nonFavicon404 / unhandledRejections /
+//    whiteScreens / crashes and the 9-game sweep remain unmeasured), which is
+//    listed item by item in `formalSchemaGaps`.
 //  - The opt-in arm only counts as an audit opt-in measurement when the
 //    bundle installed and the readback returned valid tierCounts AND
 //    fallbackEventsByReason. A missing install never degrades to
@@ -68,7 +79,8 @@
 //    tap observes explicit JS dispatchEvent calls. Both are recorded in one
 //    ordered log; `kind` distinguishes them.
 
-import { normalizeTrace, compareTraces } from './trace-normalize.mjs';
+import { normalizeTrace, compareTraces, normalizeNode } from './trace-normalize.mjs';
+import { M2_FORMAL_GAMES, M2_FORMAL_PREFERRED_GAMES } from './formal-gate-schema.mjs';
 import { firstStepDiff, pageErrorCount, consoleErrorCount, failedStepNames } from './compare.mjs';
 import {
   M2_VIEWPORT,
@@ -1651,6 +1663,381 @@ function armIncompleteReason(trace) {
   return null;
 }
 
+// ---------------------------------------------------------------------------
+// onlyReference / onlyAdapted: measured snapshot node-set difference.
+//
+// Reference arm = `native` (the Oracle); adapted arms = `opt-in` and
+// `opt-in-again`. Two agreement pairs are measured on every step:
+// (native, opt-in) and (native, opt-in-again) — the same pairs as the
+// `agreement` / `agreementAgain` snapshot comparison. Every snapshot root tree
+// is normalized with the SAME caliber as compareTraces (structuralChildren
+// whitespace filtering, run-id normalization, declared ignored DOM regions) and
+// each normalized node becomes a key:
+//     `${structuralPath}@${canonicalSignature}`
+// where the signature is every own field of the normalized node except
+// `children` (`rect` is excluded when ignoreRects=true so the account matches
+// the relaxed compare caliber). onlyReference = |referenceKeys \ adaptedKeys|,
+// onlyAdapted = |adaptedKeys \ referenceKeys| summed over all steps and games;
+// each step takes the worst (max) of the two agreement pairs
+// (native↔opt-in, native↔opt-in-again) so neither adapted pass masks the
+// other and one divergent node is counted once. A node / text node /
+// attribute that exists on only one side yields a positive count instead of a
+// silent 0.
+//
+// Fail-closed: if ANY of the four arm traces is missing, incomplete
+// (armIncompleteReason), has a different step count, or contains a malformed
+// snapshot tree (non-object root, unknown node kind, non-array children,
+// cycle, over-deep), the game is unmeasured and the section-level values stay
+// null with onlyReferenceMeasured/onlyAdaptedMeasured=false. A fabricated or
+// truncated trace can never masquerade as a measured 0.
+// ---------------------------------------------------------------------------
+
+const SNAPSHOT_NODE_KINDS = new Set(['element', 'text', 'comment', 'other']);
+const SNAPSHOT_NODE_DIFF_MAX_DEPTH = 512;
+const SNAPSHOT_NODE_DIFF_ARMS = Object.freeze(['native', 'nativeAgain', 'optIn', 'optInAgain']);
+
+function canonicalSignatureValue(value) {
+  if (value === null || typeof value !== 'object') return value;
+  if (Array.isArray(value)) return value.map(canonicalSignatureValue);
+  const out = {};
+  for (const key of Object.keys(value).sort()) out[key] = canonicalSignatureValue(value[key]);
+  return out;
+}
+
+function snapshotNodeSignature(node, includeRect) {
+  const parts = [];
+  for (const key of Object.keys(node).sort()) {
+    if (key === 'children') continue;
+    if (key === 'rect' && !includeRect) continue;
+    parts.push(`${key}=${JSON.stringify(canonicalSignatureValue(node[key]))}`);
+  }
+  return parts.join('|');
+}
+
+// Validate the raw snapshot tree shape before normalization (normalizeNode
+// silently tolerates non-array children): null when valid, else a short reason.
+function rawSnapshotTreeProblem(root) {
+  if (!root || typeof root !== 'object' || Array.isArray(root)) return 'root-not-object';
+  const seen = new Set();
+  const stack = [{ node: root, depth: 0 }];
+  while (stack.length) {
+    const { node, depth } = stack.pop();
+    if (!node || typeof node !== 'object' || Array.isArray(node)) return 'node-not-object';
+    if (seen.has(node)) return 'cycle';
+    seen.add(node);
+    if (depth > SNAPSHOT_NODE_DIFF_MAX_DEPTH) return 'too-deep';
+    const kind = ownProp(node, 'node');
+    if (kind === READ_FAILED || typeof kind !== 'string' || !SNAPSHOT_NODE_KINDS.has(kind)) {
+      return 'invalid-node-kind';
+    }
+    const children = ownProp(node, 'children');
+    if (children === READ_FAILED) return 'children-unreadable';
+    if (children !== undefined) {
+      if (!Array.isArray(children)) return 'children-not-array';
+      let length;
+      try { length = children.length; } catch { return 'children-length-unreadable'; }
+      if (!Number.isInteger(length) || length < 0) return 'children-bad-length';
+      for (let i = length - 1; i >= 0; i -= 1) {
+        const child = safeGet(children, i);
+        if (child === READ_FAILED || !child || typeof child !== 'object' || Array.isArray(child)) return 'child-not-object';
+        stack.push({ node: child, depth: depth + 1 });
+      }
+    }
+  }
+  return null;
+}
+
+// Reject cyclic / over-deep raw snapshot trees before compareOptInGame runs
+// recursive normalization: those inputs must fail closed, never throw
+// RangeError. Returns `${arm}:malformed-tree:${problem}@step${i}` or null.
+function fatalSnapshotTreeReason(armTraces) {
+  for (const arm of SNAPSHOT_NODE_DIFF_ARMS) {
+    const trace = ownProp(armTraces, arm);
+    if (!trace || typeof trace !== 'object' || Array.isArray(trace)) continue;
+    const steps = traceStepsOf(trace);
+    for (let i = 0; i < steps.length; i += 1) {
+      const step = safeGet(steps, i);
+      const snapshot = ownProp(step, 'snapshot');
+      if (snapshot === READ_FAILED || !snapshot || typeof snapshot !== 'object' || Array.isArray(snapshot)) continue;
+      const root = ownProp(snapshot, 'root');
+      if (root === READ_FAILED || !root || typeof root !== 'object' || Array.isArray(root)) continue;
+      const problem = rawSnapshotTreeProblem(root);
+      if (problem === 'cycle' || problem === 'too-deep') {
+        return `${arm}:malformed-tree:${problem}@step${i}`;
+      }
+    }
+  }
+  return null;
+}
+
+function snapshotNodeKeySet(snapshot, opts) {
+  if (!snapshot || typeof snapshot !== 'object' || Array.isArray(snapshot)) return { ok: false, reason: 'snapshot-not-object' };
+  const root = ownProp(snapshot, 'root');
+  if (root === READ_FAILED || !root || typeof root !== 'object' || Array.isArray(root)) {
+    return { ok: false, reason: 'snapshot-root-missing' };
+  }
+  const problem = rawSnapshotTreeProblem(root);
+  if (problem) return { ok: false, reason: `malformed-tree:${problem}` };
+  const normalizedRoot = normalizeNode(root, { ignoredDomRegions: opts.ignoredDomRegions });
+  if (!normalizedRoot || typeof normalizedRoot !== 'object' || Array.isArray(normalizedRoot)) {
+    return { ok: false, reason: 'normalization-failed' };
+  }
+  const keys = new Set();
+  const stack = [{ node: normalizedRoot, path: 'r', depth: 0 }];
+  while (stack.length) {
+    const { node, path, depth } = stack.pop();
+    if (!node || typeof node !== 'object' || Array.isArray(node)) return { ok: false, reason: 'normalization-failed' };
+    if (depth > SNAPSHOT_NODE_DIFF_MAX_DEPTH) return { ok: false, reason: 'too-deep' };
+    keys.add(`${path}@${snapshotNodeSignature(node, opts.includeRect)}`);
+    const children = node.children;
+    if (Array.isArray(children)) {
+      for (let i = children.length - 1; i >= 0; i -= 1) {
+        stack.push({ node: children[i], path: `${path}.${i}`, depth: depth + 1 });
+      }
+    }
+  }
+  return { ok: true, keys };
+}
+
+function nodeKeySetDiff(referenceKeys, adaptedKeys) {
+  let onlyReference = 0;
+  let onlyAdapted = 0;
+  for (const key of referenceKeys) if (!adaptedKeys.has(key)) onlyReference += 1;
+  for (const key of adaptedKeys) if (!referenceKeys.has(key)) onlyAdapted += 1;
+  return { onlyReference, onlyAdapted };
+}
+
+// Measure one game's onlyReference/onlyAdapted from its four ABBA traces.
+// Never throws: any malformed shape fails closed (measured=false, null counts).
+function measureSnapshotNodeDiff(armTraces, opts = {}) {
+  const out = { measured: false, onlyReference: null, onlyAdapted: null, reason: null, divergedSteps: [] };
+  try {
+    const traces = {};
+    for (const arm of SNAPSHOT_NODE_DIFF_ARMS) {
+      const trace = ownProp(armTraces, arm);
+      if (!trace || typeof trace !== 'object' || Array.isArray(trace)) {
+        out.reason = `${arm}:missing-trace`;
+        return out;
+      }
+      const incomplete = armIncompleteReason(trace);
+      if (incomplete !== null) {
+        out.reason = `${arm}:${incomplete}`;
+        return out;
+      }
+      traces[arm] = trace;
+    }
+    const stepsByArm = {};
+    for (const arm of SNAPSHOT_NODE_DIFF_ARMS) stepsByArm[arm] = traceStepsOf(traces[arm]);
+    const stepCount = stepsByArm.native.length;
+    for (const arm of SNAPSHOT_NODE_DIFF_ARMS) {
+      if (stepsByArm[arm].length !== stepCount) {
+        out.reason = `${arm}:step-count-mismatch(${stepsByArm[arm].length}!=${stepCount})`;
+        return out;
+      }
+    }
+    const normalizeOpts = {
+      ignoredDomRegions: Array.isArray(opts.ignoredDomRegions) ? opts.ignoredDomRegions : [],
+      includeRect: opts.includeRect !== false,
+    };
+    let onlyReference = 0;
+    let onlyAdapted = 0;
+    const divergedSteps = [];
+    for (let i = 0; i < stepCount; i += 1) {
+      const sets = {};
+      for (const arm of SNAPSHOT_NODE_DIFF_ARMS) {
+        const step = safeGet(stepsByArm[arm], i);
+        const snapshot = ownProp(step, 'snapshot');
+        if (snapshot === READ_FAILED || !snapshot || typeof snapshot !== 'object' || Array.isArray(snapshot)) {
+          out.reason = `${arm}:snapshot-missing@step${i}`;
+          return out;
+        }
+        const keySet = snapshotNodeKeySet(snapshot, normalizeOpts);
+        if (!keySet.ok) {
+          out.reason = `${arm}:${keySet.reason}@step${i}`;
+          return out;
+        }
+        sets[arm] = keySet.keys;
+      }
+      const pair1 = nodeKeySetDiff(sets.native, sets.optIn);
+      const pair2 = nodeKeySetDiff(sets.native, sets.optInAgain);
+      // Worst of the two agreement pairs (native↔opt-in, native↔opt-in-again):
+      // neither pass can mask a divergence seen by the other, and one missing /
+      // extra node is still counted once (not doubled) when both adapted passes
+      // diverge identically.
+      const stepOnlyReference = Math.max(pair1.onlyReference, pair2.onlyReference);
+      const stepOnlyAdapted = Math.max(pair1.onlyAdapted, pair2.onlyAdapted);
+      onlyReference += stepOnlyReference;
+      onlyAdapted += stepOnlyAdapted;
+      if (stepOnlyReference > 0 || stepOnlyAdapted > 0) {
+        const step = safeGet(stepsByArm.native, i);
+        const nameRaw = ownProp(step, 'name');
+        divergedSteps.push({
+          index: i,
+          name: typeof nameRaw === 'string' && nameRaw ? nameRaw : `#${i}`,
+          onlyReference: stepOnlyReference,
+          onlyAdapted: stepOnlyAdapted,
+        });
+      }
+    }
+    out.measured = true;
+    out.onlyReference = onlyReference;
+    out.onlyAdapted = onlyAdapted;
+    out.divergedSteps = divergedSteps.slice(0, 16);
+    return out;
+  } catch (err) {
+    return { measured: false, onlyReference: null, onlyAdapted: null, reason: `exception:${clipMessage(err, 160)}`, divergedSteps: [] };
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Formal schema compliance for the M343 p0Projection.
+//
+// `formalSchemaCompliant` is never hardcoded: it is true only when this
+// itemized gap list is empty. The checks mirror the M339 M2 formal schema
+// (tools/m2/formal-gate-schema.mjs validateP0 / validatePageErrors) and the
+// M354 consumer contract: p0.games must be M2 games including the preferred
+// pair; p0.snapshot must be ignoreRects=false with measured onlyReference /
+// onlyAdapted / compared / passed / truncated; p0.events compared / passed /
+// truncated; pageErrors must cover all nine M2 games with measured=true, all
+// five channels (pageErrors / nonFavicon404 / unhandledRejections /
+// whiteScreens / crashes), all five totals and an empty missingGames list.
+// ---------------------------------------------------------------------------
+
+const OPTIN_P0_PAGE_ERROR_CHANNELS = Object.freeze([
+  'pageErrors', 'nonFavicon404', 'unhandledRejections', 'whiteScreens', 'crashes',
+]);
+
+const OPTIN_P0_PAGE_ERROR_TOTAL_KEYS = Object.freeze([
+  'pageErrorsTotal', 'nonFavicon404Total', 'unhandledRejectionsTotal', 'whiteScreenCount', 'crashCount',
+]);
+
+const M2_FORMAL_GAME_SET = new Set(M2_FORMAL_GAMES);
+
+function isNonNegativeInt(value) {
+  return typeof value === 'number' && Number.isFinite(value) && Number.isInteger(value) && value >= 0;
+}
+
+export function optinP0FormalSchemaGaps(projection) {
+  const gaps = [];
+  if (!projection || typeof projection !== 'object' || Array.isArray(projection)) {
+    return ['p0Projection: missing or not an object'];
+  }
+  const gamesRaw = ownProp(projection, 'games');
+  const games = [];
+  let gamesValid = Array.isArray(gamesRaw);
+  if (!gamesValid) {
+    gaps.push('p0.games: missing or not an array');
+  } else {
+    const len = gamesRaw.length;
+    for (let i = 0; i < len; i += 1) {
+      const g = safeGet(gamesRaw, i);
+      if (typeof g !== 'string' || !g) {
+        gaps.push(`p0.games[${i}]: not a non-empty game id string`);
+        gamesValid = false;
+        continue;
+      }
+      games.push(g);
+    }
+    if (games.length === 0) {
+      gaps.push('p0.games: empty array');
+      gamesValid = false;
+    }
+  }
+  if (gamesValid) {
+    const seen = new Set();
+    for (const gameId of games) {
+      if (seen.has(gameId)) gaps.push(`p0.games: duplicate game ${JSON.stringify(gameId)}`);
+      seen.add(gameId);
+      if (!M2_FORMAL_GAME_SET.has(gameId)) gaps.push(`p0.games: unknown game ${JSON.stringify(gameId)} (not one of the 9 M2 formal games)`);
+    }
+    for (const required of M2_FORMAL_PREFERRED_GAMES) {
+      if (!seen.has(required)) gaps.push(`p0.games: missing M2 preferred game ${JSON.stringify(required)}`);
+    }
+  }
+  const snapshot = ownProp(projection, 'snapshot');
+  if (!snapshot || typeof snapshot !== 'object' || Array.isArray(snapshot)) {
+    gaps.push('p0.snapshot: missing or not an object');
+  } else {
+    if (ownProp(snapshot, 'ignoreRects') !== false) gaps.push('p0.snapshot.ignoreRects: must be false (formal M2 P0 zero-tolerance geometry)');
+    const compared = ownProp(snapshot, 'compared');
+    const passed = ownProp(snapshot, 'passed');
+    const truncated = ownProp(snapshot, 'truncated');
+    if (!isNonNegativeInt(compared) || compared === 0) gaps.push('p0.snapshot.compared: must be a positive integer');
+    if (!isNonNegativeInt(passed)) gaps.push('p0.snapshot.passed: must be a non-negative integer');
+    else if (isNonNegativeInt(compared) && passed > compared) gaps.push(`p0.snapshot.passed: ${passed} exceeds compared=${compared}`);
+    if (!isNonNegativeInt(truncated)) gaps.push('p0.snapshot.truncated: must be a non-negative integer');
+    for (const [key, measuredKey] of [['onlyReference', 'onlyReferenceMeasured'], ['onlyAdapted', 'onlyAdaptedMeasured']]) {
+      const value = ownProp(snapshot, key);
+      if (ownProp(snapshot, measuredKey) === false || !isNonNegativeInt(value)) {
+        gaps.push(`p0.snapshot.${key}: unmeasured (must be a measured non-negative integer; null/false is not formal evidence)`);
+      }
+    }
+  }
+  const events = ownProp(projection, 'events');
+  if (!events || typeof events !== 'object' || Array.isArray(events)) {
+    gaps.push('p0.events: missing or not an object');
+  } else {
+    const compared = ownProp(events, 'compared');
+    const passed = ownProp(events, 'passed');
+    const truncated = ownProp(events, 'truncated');
+    if (!isNonNegativeInt(compared) || compared === 0) gaps.push('p0.events.compared: must be a positive integer');
+    if (!isNonNegativeInt(passed)) gaps.push('p0.events.passed: must be a non-negative integer');
+    else if (isNonNegativeInt(compared) && passed > compared) gaps.push(`p0.events.passed: ${passed} exceeds compared=${compared}`);
+    if (!isNonNegativeInt(truncated)) gaps.push('p0.events.truncated: must be a non-negative integer');
+  }
+  const pageErrors = ownProp(projection, 'pageErrors');
+  if (!pageErrors || typeof pageErrors !== 'object' || Array.isArray(pageErrors)) {
+    gaps.push('pageErrors: missing or not an object');
+  } else {
+    const perGame = ownProp(pageErrors, 'perGame');
+    const covered = new Set();
+    if (!Array.isArray(perGame)) {
+      gaps.push('pageErrors.perGame: missing or not an array');
+    } else {
+      for (let i = 0; i < perGame.length; i += 1) {
+        const entry = safeGet(perGame, i);
+        if (!entry || typeof entry !== 'object' || Array.isArray(entry)) {
+          gaps.push(`pageErrors.perGame[${i}]: not an object`);
+          continue;
+        }
+        const gameId = ownProp(entry, 'gameId');
+        if (typeof gameId !== 'string' || !gameId) {
+          gaps.push(`pageErrors.perGame[${i}].gameId: missing or invalid`);
+          continue;
+        }
+        if (covered.has(gameId)) gaps.push(`pageErrors.perGame.${gameId}: duplicate entry`);
+        covered.add(gameId);
+        if (!M2_FORMAL_GAME_SET.has(gameId)) gaps.push(`pageErrors.perGame.${gameId}: unknown game (not one of the 9 M2 formal games)`);
+        if (ownProp(entry, 'measured') !== true) gaps.push(`pageErrors.perGame.${gameId}.measured: must be true (unknown is not green)`);
+        for (const channel of OPTIN_P0_PAGE_ERROR_CHANNELS) {
+          if (!isNonNegativeInt(ownProp(entry, channel))) {
+            gaps.push(`pageErrors.perGame.${gameId}.${channel}: unmeasured (must be a measured non-negative integer)`);
+          }
+        }
+      }
+    }
+    for (const gameId of M2_FORMAL_GAMES) {
+      if (!covered.has(gameId)) gaps.push(`pageErrors.perGame.${gameId}: missing (formal pageErrors requires the 9-game sweep)`);
+    }
+    for (const totalKey of OPTIN_P0_PAGE_ERROR_TOTAL_KEYS) {
+      if (!isNonNegativeInt(ownProp(pageErrors, totalKey))) {
+        gaps.push(`pageErrors.${totalKey}: missing (must be a non-negative integer)`);
+      }
+    }
+    const missingGames = ownProp(pageErrors, 'missingGames');
+    if (!Array.isArray(missingGames)) gaps.push('pageErrors.missingGames: missing or not an array');
+    else if (missingGames.length > 0) gaps.push(`pageErrors.missingGames: non-empty (${missingGames.map(String).join(', ')})`);
+  }
+  return gaps;
+}
+
+function projectionNoteText(formalSchemaCompliant, formalSchemaGaps) {
+  const gapsText = formalSchemaCompliant
+    ? '缺项为空'
+    : `缺项 ${formalSchemaGaps.length} 项逐项列在 formalSchemaGaps（${formalSchemaGaps.slice(0, 6).join('；')}${formalSchemaGaps.length > 6 ? `；…其余 ${formalSchemaGaps.length - 6} 项见 formalSchemaGaps` : ''}）`;
+  return `M343 P0 投影（formalSchemaCompliant=${formalSchemaCompliant}；${gapsText}）：p0.snapshot.onlyReference/onlyAdapted 按参考臂(native)与适配臂(opt-in/opt-in-again)每一步规范化快照节点集合差实测（节点 key=规范结构路径+规范化节点签名，签名不含 children 子树；ignoreRects=true 时签名不含 rect），每一步取两对比较 (native↔opt-in, native↔opt-in-again) 中较大的一对、再对全部步骤与全部游戏求和；任一条臂 trace 缺失/不完整/步骤失败/步数不一致/快照畸形时 fail-closed 为未测量（null + onlyReferenceMeasured/onlyAdaptedMeasured=false，不冒充 0）。p0.snapshot.truncated 从原始 trace 实测（childCountTruncated>maxChildren=24 / 深度截断 childCount>0 且无 children / 文本达到 400 上限），是有界快照的披露值，不单独作为本参考节 p0Pass 的否决项（正式 evaluator 的 truncated===0 条件须由正式 producer 重新实测）。p0.pageErrors 只测本次 games 的 pageerror 计数，nonFavicon404/unhandledRejections/whiteScreens/crashes 未测量（null），不是九款全量巡检；formalSchemaCompliant 仅在 formalSchemaGaps 为空时为 true。bundleInjection 非显式 injected 或存在重复 trace 键时 evidenceGateOk=false，snapshot.passed/events.passed 记 0。`;
+}
+
 function eventComparisonSummary(native, optIn) {
   const comparison = compareEventTaps(ownProp(native, 'eventTap'), ownProp(optIn, 'eventTap'));
   return {
@@ -1750,6 +2137,50 @@ function missingGameResult({ gameId, regions, native, nativeAgain, optIn, optInA
     },
     eventDeterminism: { pass: false, nativeDeterministic: false, optInDeterministic: false, agreementAgain: false },
   };
+}
+
+// Fail-closed result for a cyclic / over-deep snapshot tree: summarizes only
+// sanitized copies (root removed) so no recursive normalizer can overflow,
+// and forces every pass flag false.
+function sanitizeTraceForFailClosedSummary(trace) {
+  if (!trace || typeof trace !== 'object' || Array.isArray(trace)) return trace;
+  const steps = Array.isArray(trace.steps) ? trace.steps : null;
+  if (!steps) return trace;
+  return {
+    ...trace,
+    steps: steps.map((step) => {
+      if (!step || typeof step !== 'object' || Array.isArray(step)) return step;
+      const snapshot = step.snapshot;
+      if (!snapshot || typeof snapshot !== 'object' || Array.isArray(snapshot)) return step;
+      const { root: _root, ...snapshotRest } = snapshot;
+      return { ...step, snapshot: snapshotRest };
+    }),
+  };
+}
+
+function malformedTreeGameResult({ gameId, regions, native, nativeAgain, optIn, optInAgain, liveProbeFields, reason }) {
+  const base = missingGameResult({
+    gameId,
+    regions,
+    native: sanitizeTraceForFailClosedSummary(native),
+    nativeAgain: sanitizeTraceForFailClosedSummary(nativeAgain),
+    optIn: sanitizeTraceForFailClosedSummary(optIn),
+    optInAgain: sanitizeTraceForFailClosedSummary(optInAgain),
+    liveProbeFields,
+  });
+  const missingReasons = {
+    native: armIncompleteReason(native),
+    nativeAgain: armIncompleteReason(nativeAgain),
+    optIn: armIncompleteReason(optIn),
+    optInAgain: armIncompleteReason(optInAgain),
+  };
+  return deepFreeze(snapshotData({
+    ...base,
+    error: `malformed snapshot tree: ${reason}`,
+    malformedSnapshotTree: reason,
+    missingArms: Object.keys(missingReasons).filter((key) => missingReasons[key] !== null),
+    missingReasons,
+  }));
 }
 
 // Compare one game's four ABBA arm traces. All flags fail closed on missing
@@ -2008,21 +2439,46 @@ export function buildOptInP0Section(input = {}) {
     ? 'bundleInjection missing (must be { status: "injected" })'
     : `bundleInjection status=${String(bundleInjection.status)} (must be "injected")`);
   const gameResults = [];
+  const nodeDiffResults = [];
   for (const gameId of games) {
     const native = byKey.get(`${gameId}::${ARM_NATIVE}`);
     const nativeAgain = byKey.get(`${gameId}::${ARM_NATIVE_AGAIN}`);
     const optIn = byKey.get(`${gameId}::${ARM_OPTIN}`);
     const optInAgain = byKey.get(`${gameId}::${ARM_OPTIN_AGAIN}`);
     const regions = Object.prototype.hasOwnProperty.call(ignoredRegions, gameId) ? ignoredRegions[gameId] : [];
-    const result = compareOptInGame({
+    const fatalTreeReason = fatalSnapshotTreeReason({ native, nativeAgain, optIn, optInAgain });
+    const result = fatalTreeReason !== null
+      ? malformedTreeGameResult({
+        gameId,
+        regions,
+        native,
+        nativeAgain,
+        optIn,
+        optInAgain,
+        liveProbeFields: effectiveLiveFields,
+        reason: fatalTreeReason,
+      })
+      : compareOptInGame({
+        gameId,
+        native,
+        nativeAgain,
+        optIn,
+        optInAgain,
+        ignoreRects,
+        liveProbeFields: effectiveLiveFields,
+        ignoredDomRegions: regions,
+      });
+    const nodeDiff = measureSnapshotNodeDiff(
+      { native, nativeAgain, optIn, optInAgain },
+      { ignoredDomRegions: regions, includeRect: ignoreRects !== true },
+    );
+    nodeDiffResults.push({
       gameId,
-      native,
-      nativeAgain,
-      optIn,
-      optInAgain,
-      ignoreRects,
-      liveProbeFields: effectiveLiveFields,
-      ignoredDomRegions: regions,
+      measured: nodeDiff.measured === true,
+      onlyReference: nodeDiff.onlyReference,
+      onlyAdapted: nodeDiff.onlyAdapted,
+      reason: nodeDiff.reason,
+      divergedSteps: nodeDiff.divergedSteps.slice(),
     });
     const patch = {};
     const duplicatedForGame = duplicateTraceKeys.filter((key) => key.startsWith(`${gameId}::`));
@@ -2103,19 +2559,28 @@ export function buildOptInP0Section(input = {}) {
   });
   const snapshotTruncatedGames = snapshotTruncationDetail.filter((d) => d.anyTruncated).map((d) => d.gameId);
   const snapshotTruncationUnmeasuredGames = snapshotTruncationDetail.filter((d) => d.unmeasured).map((d) => d.gameId);
-  const p0Projection = {
-    formalSchemaCompliant: false,
-    partialProjection: true,
+  const nodeDiffMeasured = nodeDiffResults.length > 0 && nodeDiffResults.every((d) => d.measured === true);
+  const onlyReference = nodeDiffMeasured ? nodeDiffResults.reduce((acc, d) => acc + d.onlyReference, 0) : null;
+  const onlyAdapted = nodeDiffMeasured ? nodeDiffResults.reduce((acc, d) => acc + d.onlyAdapted, 0) : null;
+  const projectionDraft = {
     evidenceGateOk: projectionEvidenceOk,
-    note: 'M343 局部投影（非正式 M2 schema 全量；formalSchemaCompliant=false）：p0.snapshot.onlyReference/onlyAdapted 在整步快照对拍口径下未测量（null + onlyReferenceMeasured/onlyAdaptedMeasured=false，不冒充 0）；p0.snapshot.truncated 从原始 trace 实测（childCountTruncated>maxChildren=24 / 深度截断 childCount>0 且无 children / 文本达到 400 上限），是有界快照的披露值，不单独作为本参考节 p0Pass 的否决项（正式 evaluator 的 truncated===0 条件须由正式 producer 重新实测）；p0.pageErrors 只测本次 games 的 pageerror 计数，nonFavicon404/unhandledRejections/whiteScreens/crashes 未测量（null），不是九款全量巡检；bundleInjection 非显式 injected 或存在重复 trace 键时 evidenceGateOk=false，snapshot.passed/events.passed 记 0。',
     games: games.slice(),
     snapshot: {
       compared: snapshotCompared,
       passed: snapshotPassed,
-      onlyReference: null,
-      onlyAdapted: null,
-      onlyReferenceMeasured: false,
-      onlyAdaptedMeasured: false,
+      onlyReference,
+      onlyAdapted,
+      onlyReferenceMeasured: nodeDiffMeasured,
+      onlyAdaptedMeasured: nodeDiffMeasured,
+      nodeDiffMeasured,
+      nodeDiffDetail: nodeDiffResults.map((d) => ({
+        gameId: d.gameId,
+        measured: d.measured === true,
+        onlyReference: d.onlyReference,
+        onlyAdapted: d.onlyAdapted,
+        reason: d.reason,
+        divergedSteps: d.divergedSteps.slice(),
+      })),
       truncated: snapshotTruncatedGames.length,
       truncatedGames: snapshotTruncatedGames.slice(),
       unmeasuredGames: snapshotTruncationUnmeasuredGames.slice(),
@@ -2144,13 +2609,26 @@ export function buildOptInP0Section(input = {}) {
       unmeasuredFields: ['nonFavicon404', 'unhandledRejections', 'whiteScreens', 'crashes'],
     },
   };
+  const formalSchemaGaps = optinP0FormalSchemaGaps(projectionDraft);
+  const formalSchemaCompliant = formalSchemaGaps.length === 0;
+  const p0Projection = {
+    formalSchemaCompliant,
+    partialProjection: !formalSchemaCompliant,
+    formalSchemaGaps: formalSchemaGaps.slice(),
+    evidenceGateOk: projectionEvidenceOk,
+    note: projectionNoteText(formalSchemaCompliant, formalSchemaGaps),
+    games: projectionDraft.games,
+    snapshot: projectionDraft.snapshot,
+    events: projectionDraft.events,
+    pageErrors: projectionDraft.pageErrors,
+  };
   const generatedAtRaw = ownProp(spec, 'generatedAt');
   const environmentRaw = ownProp(spec, 'environment');
   const report = {
     schemaVersion: OPTIN_P0_SCHEMA_VERSION,
     mission: 'M343',
     generatedAt: typeof generatedAtRaw === 'string' && generatedAtRaw ? generatedAtRaw : new Date().toISOString(),
-    graphNote: '同源码、同一 M310 声明式交互轨迹在原生 Chromium DOM（Oracle）与 audit opt-in 实验臂（原版页面 + 审计 bundle addInitScript 注入，不改游戏源码）双跑；ABBA 顺序（native→opt-in→opt-in-again→native-again），每臂独立 fresh context；对拍项为每步状态快照（strict 几何零容差，ignoreRects=false 默认）、事件派发序列（type/target/currentTarget/defaultPrevented/顺序，dispatchEvent+监听器 tap 双臂对称安装，已安装但 0 条事件按 no-events fail-closed）、native 与 opt-in 双确定性自证、opt-in 安装与 tierCounts/fallbackEventsByReason 回读、pageErrors 逐臂归因。任一步骤 ok=false、快照缺失/snapshot.error、settleError 或 seekError（即使四臂同错同败）、事件 tap 缺失/截断/0 事件、bundleInjection 非显式 status="injected"、任一臂 pageErrors>0 均使 p0Pass/ok=false。非计时窗：不测 frameMs/wallToSettled，不构成 M2 性能硬门或正式门结论；formal gate 评估由 schema/evaluator 另行负责；p0Projection 为局部、非正式投影（onlyReference/onlyAdapted 未测量为 null，pageErrors 仅 pageerror 计数且只覆盖本次 games）。',
+    graphNote: '同源码、同一 M310 声明式交互轨迹在原生 Chromium DOM（Oracle）与 audit opt-in 实验臂（原版页面 + 审计 bundle addInitScript 注入，不改游戏源码）双跑；ABBA 顺序（native→opt-in→opt-in-again→native-again），每臂独立 fresh context；对拍项为每步状态快照（strict 几何零容差，ignoreRects=false 默认）、事件派发序列（type/target/currentTarget/defaultPrevented/顺序，dispatchEvent+监听器 tap 双臂对称安装，已安装但 0 条事件按 no-events fail-closed）、native 与 opt-in 双确定性自证、opt-in 安装与 tierCounts/fallbackEventsByReason 回读、pageErrors 逐臂归因。任一步骤 ok=false、快照缺失/snapshot.error、settleError 或 seekError（即使四臂同错同败）、事件 tap 缺失/截断/0 事件、bundleInjection 非显式 status="injected"、任一臂 pageErrors>0 均使 p0Pass/ok=false。非计时窗：不测 frameMs/wallToSettled，不构成 M2 性能硬门或正式门结论；formal gate 评估由 schema/evaluator 另行负责；p0Projection 为正式 schema 口径的投影：snapshot.onlyReference/onlyAdapted 按参考臂(native)与适配臂(opt-in/opt-in-again)每一步规范化快照节点集合差实测（缺失/不完整/步骤失败/畸形 trace 时 fail-closed 为未测量 null），truncated 从原始快照实测披露，pageErrors 仅 pageerror 计数且只覆盖本次 games；formalSchemaCompliant 由逐项缺项列表 formalSchemaGaps 判定（当前 pageErrors 只测 pageerror 计数，缺项非空，保持 false）。',
     ignoreRects,
     ignoreLiveFields: !!(effectiveLiveFields && Object.keys(effectiveLiveFields).length),
     liveFieldNames: liveFieldNames(effectiveLiveFields),
@@ -2228,7 +2706,10 @@ export function renderOptInMarkdownReport(report) {
   lines.push(`- 步骤/快照失败：任一臂出现 ok=false / 快照缺失 / snapshot.error / settleError / seekError 即判 P0 未通过（即使四臂同错同败）；本次含步骤失败的游戏数：${stats.stepFailureGames ?? 0}/${stats.games}；含快照截断披露的游戏数：${stats.snapshotTruncatedGames ?? 0}/${stats.games}`);
   const proj = r.p0Projection;
   if (proj && proj.snapshot) {
-    lines.push(`- P0 局部投影（非正式 schema 全量）：snapshot compared=${proj.snapshot.compared} passed=${proj.snapshot.passed} truncated=${proj.snapshot.truncated}（onlyReference/onlyAdapted 未测量=null）；events compared=${proj.events?.compared ?? '-'} passed=${proj.events?.passed ?? '-'} truncated=${proj.events?.truncated ?? '-'}；pageErrors 仅 pageerror 计数、仅覆盖本次 games（${(proj.pageErrors?.gamesCovered || []).join(', ')}）`);
+    lines.push(`- P0 投影：formalSchemaCompliant=${proj.formalSchemaCompliant === true}（formalSchemaGaps ${Array.isArray(proj.formalSchemaGaps) ? proj.formalSchemaGaps.length : 0} 项）；snapshot compared=${proj.snapshot.compared} passed=${proj.snapshot.passed} truncated=${proj.snapshot.truncated}（onlyReference=${proj.snapshot.onlyReference === null || proj.snapshot.onlyReference === undefined ? '未测量' : proj.snapshot.onlyReference} onlyAdapted=${proj.snapshot.onlyAdapted === null || proj.snapshot.onlyAdapted === undefined ? '未测量' : proj.snapshot.onlyAdapted}）；events compared=${proj.events?.compared ?? '-'} passed=${proj.events?.passed ?? '-'} truncated=${proj.events?.truncated ?? '-'}；pageErrors 仅 pageerror 计数、仅覆盖本次 games（${(proj.pageErrors?.gamesCovered || []).join(', ')}）`);
+    if (proj.formalSchemaCompliant !== true && Array.isArray(proj.formalSchemaGaps) && proj.formalSchemaGaps.length) {
+      lines.push(`- 正式 schema 缺项（${proj.formalSchemaGaps.length} 项）：${mdCell(proj.formalSchemaGaps.slice(0, 12).join('；'))}${proj.formalSchemaGaps.length > 12 ? `…（其余 ${proj.formalSchemaGaps.length - 12} 项见 JSON formalSchemaGaps）` : ''}`);
+    }
   }
   lines.push('');
   for (const g of r.gameResults || []) {
@@ -2288,7 +2769,7 @@ export function renderOptInMarkdownReport(report) {
     renderFirstDiff(lines, '首个 opt-in 分歧步骤', g.firstDivergentStep);
     lines.push('');
   }
-  lines.push('> 证据分层：本报告为本地 Chrome 可注入驱动的 opt-in 实验臂双跑 P0 参考节（非正式计时窗，不测 frameMs/wallToSettled，不作 M2 性能硬门/正式门结论）。比较项为每步可观察状态（屏幕可见性、计数、文本、dataset/属性、checked/disabled、几何；ignoreRects=true 时几何不纳入；ignoreLiveFields=true 时按游戏声明的墙钟计时文本字段移入 trace 的 live 区，不纳入比对）、事件派发序列（type/target/currentTarget/defaultPrevented/顺序；dispatchEvent 显式派发 + addEventListener 监听器调用，双臂对称安装）、native 与 opt-in 双确定性自证、opt-in 安装回读（tierCounts 与 fallbackEventsByReason 均须为真实有效非负整数计数，缺失即 fail-closed）与 pageErrors 逐臂归因；任何 trace 缺失、臂未完成、任一步骤 ok=false、快照缺失或 snapshot.error、settleError/seekError、事件 tap 缺失/截断/0 事件（no-events）、bundleInjection 非显式 status="injected" 或 pageErrors>0 均判未通过。p0Projection 为局部非正式投影：snapshot.onlyReference/onlyAdapted 未测量（null）；snapshot.truncated 从原始快照实测披露；pageErrors 仅 pageerror 计数且只覆盖本次 games（nonFavicon404/unhandledRejections/whiteScreens/crashes 未测量）。');
+  lines.push('> 证据分层：本报告为本地 Chrome 可注入驱动的 opt-in 实验臂双跑 P0 参考节（非正式计时窗，不测 frameMs/wallToSettled，不作 M2 性能硬门/正式门结论）。比较项为每步可观察状态（屏幕可见性、计数、文本、dataset/属性、checked/disabled、几何；ignoreRects=true 时几何不纳入；ignoreLiveFields=true 时按游戏声明的墙钟计时文本字段移入 trace 的 live 区，不纳入比对）、事件派发序列（type/target/currentTarget/defaultPrevented/顺序；dispatchEvent 显式派发 + addEventListener 监听器调用，双臂对称安装）、native 与 opt-in 双确定性自证、opt-in 安装回读（tierCounts 与 fallbackEventsByReason 均须为真实有效非负整数计数，缺失即 fail-closed）与 pageErrors 逐臂归因；任何 trace 缺失、臂未完成、任一步骤 ok=false、快照缺失或 snapshot.error、settleError/seekError、事件 tap 缺失/截断/0 事件（no-events）、bundleInjection 非显式 status="injected" 或 pageErrors>0 均判未通过。p0Projection 的 snapshot.onlyReference/onlyAdapted 按参考臂(native)与适配臂(opt-in/opt-in-again)每一步规范化快照节点集合差实测（缺失/不完整/步骤失败/畸形 trace 时 fail-closed 为未测量 null）；snapshot.truncated 从原始快照实测披露；pageErrors 仅 pageerror 计数且只覆盖本次 games（nonFavicon404/unhandledRejections/whiteScreens/crashes 未测量）；formalSchemaCompliant 仅在逐项缺项列表 formalSchemaGaps 为空时为 true。');
   lines.push('');
   return lines.join('\n');
 }

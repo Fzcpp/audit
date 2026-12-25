@@ -843,18 +843,18 @@ test('m354: 扁平 circuitDrill 红项（pin 后 IR 重试非 0）照实装配�
 // 5. M343 P0 report: partial projection rejected; formal-compliant reported accepted; tamper rejected
 // ---------------------------------------------------------------------------
 
-test('m354: M343 buildOptInP0Section 局部投影（formalSchemaCompliant=false，onlyReference/onlyAdapted=null）拒绝，绝不填默认 0', () => {
+test('m354: M343 buildOptInP0Section 局部投影（formalSchemaCompliant=false，onlyReference/onlyAdapted=0 已实测）拒绝，绝不填默认 0', () => {
   const report = makeM343Report();
   assert.equal(report.ok, true);
   assert.equal(report.p0Projection.formalSchemaCompliant, false);
-  assert.equal(report.p0Projection.snapshot.onlyReference, null);
-  assert.equal(report.p0Projection.snapshot.onlyAdapted, null);
+  assert.equal(report.p0Projection.snapshot.onlyReference, 0);
+  assert.equal(report.p0Projection.snapshot.onlyAdapted, 0);
+  assert.equal(report.p0Projection.snapshot.onlyReferenceMeasured, true);
+  assert.equal(report.p0Projection.snapshot.onlyAdaptedMeasured, true);
   const res = rejectWithMutation('M343 局部投影', (inp) => { inp.p0 = cloneJson(report); }, {
     code: 'p0-projection-not-formal',
     path: 'p0.p0Projection.formalSchemaCompliant',
   });
-  assert.ok(hasError(res, 'p0-only-reference-unmeasured', 'p0.p0Projection.snapshot.onlyReference'), rejectionSummary(res));
-  assert.ok(hasError(res, 'p0-only-reference-unmeasured', 'p0.p0Projection.snapshot.onlyAdapted'), rejectionSummary(res));
   assert.equal(res.bundle, null);
 
   // M343 env platform (linux-x64) conflicts with formal win32 environment: rejected as conflict.
