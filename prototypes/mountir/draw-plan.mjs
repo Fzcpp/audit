@@ -324,35 +324,209 @@ export function computeProgressBox(node, value, boxOverride) {
   return [x0, y0, x1, y1];
 }
 
+// M291 cold-path scalar writers for writeKernelInstanceF32. The preset scenes
+// use scalar radii/insets and 4-number colors; the object-form writers above
+// allocate a params object plus normalizeRadii/normalizeColor pair arrays (and
+// snap/frame rect arrays) per item. These writers validate the same finite
+// inputs up front and write the same 52 floats as the object-form writers:
+// the caller passes box right/bottom edges recomputed as x0+(x1-x0) /
+// y0+(y1-y0) (the object writers rebuild them from the rect the same way, and
+// the recomputation matters at extreme coordinate magnitudes), while glyphs
+// keep writing r[2]/r[3] directly like writeGlyphInstanceAt. On any shape
+// mismatch they return false before touching `out`, and the caller falls back
+// to the original writers so validation/error semantics stay byte-identical.
+// Finite corners whose width/height overflow float64 to +/-Infinity also miss
+// the fast path (the caller checks Number.isFinite(x1-x0) / (y1-y0)), so the
+// original writers' RangeError from snap/frame rect normalization is kept
+// instead of silently writing +/-Infinity into the pool.
+function kernelColor4(color) {
+  if (!Array.isArray(color) || color.length !== 4) return null;
+  const c0 = color[0];
+  const c1 = color[1];
+  const c2 = color[2];
+  const c3 = color[3];
+  if (typeof c0 !== 'number' || !Number.isFinite(c0)
+    || typeof c1 !== 'number' || !Number.isFinite(c1)
+    || typeof c2 !== 'number' || !Number.isFinite(c2)
+    || typeof c3 !== 'number' || !Number.isFinite(c3)) return null;
+  return color;
+}
+
+function writeKernelFillScalar(out, base, x0, y0, x1, y1, radii, color, opacity) {
+  if (typeof radii !== 'number' || !Number.isFinite(radii)) return false;
+  const rgba = kernelColor4(color);
+  if (!rgba) return false;
+  const rr = radii > 0 ? radii : 0;
+  out.fill(0, base, base + V_FLOATS);
+  out[base] = x0;
+  out[base + 1] = y0;
+  out[base + 2] = x1;
+  out[base + 3] = y1;
+  out[base + 4] = 1;
+  out[base + 7] = 1;
+  out[base + OPACITY_FLOAT] = opacity;
+  out[base + PRIM_FLOAT] = PRIM_MODE.FILL;
+  const at = base + R01_FLOAT;
+  for (let i = 0; i < 8; i += 1) out[at + i] = rr;
+  out[base + COLOR_FLOAT] = rgba[0];
+  out[base + COLOR_FLOAT + 1] = rgba[1];
+  out[base + COLOR_FLOAT + 2] = rgba[2];
+  out[base + COLOR_FLOAT + 3] = rgba[3];
+  out[base + HOLE_FLOAT + 2] = 1;
+  return true;
+}
+
+function writeKernelRingScalar(out, base, x0, y0, x1, y1, radii, insets, color, opacity) {
+  if (typeof radii !== 'number' || !Number.isFinite(radii)) return false;
+  if (typeof insets !== 'number' || !Number.isFinite(insets)) return false;
+  const rgba = kernelColor4(color);
+  if (!rgba) return false;
+  const rr = radii > 0 ? radii : 0;
+  const hr = Math.max(0, rr - insets);
+  out.fill(0, base, base + V_FLOATS);
+  out[base] = x0;
+  out[base + 1] = y0;
+  out[base + 2] = x1;
+  out[base + 3] = y1;
+  out[base + 4] = 1;
+  out[base + 7] = 1;
+  out[base + OPACITY_FLOAT] = opacity;
+  out[base + PRIM_FLOAT] = PRIM_MODE.RING;
+  out[base + COLOR_FLOAT] = rgba[0];
+  out[base + COLOR_FLOAT + 1] = rgba[1];
+  out[base + COLOR_FLOAT + 2] = rgba[2];
+  out[base + COLOR_FLOAT + 3] = rgba[3];
+  const at = base + R01_FLOAT;
+  for (let i = 0; i < 8; i += 1) out[at + i] = rr;
+  const ins = base + INSETS_FLOAT;
+  out[ins] = insets;
+  out[ins + 1] = insets;
+  out[ins + 2] = insets;
+  out[ins + 3] = insets;
+  const hat = base + HR01_FLOAT;
+  for (let i = 0; i < 8; i += 1) out[hat + i] = hr;
+  out[base + HOLE_FLOAT + 2] = 1;
+  return true;
+}
+
+function writeKernelGradientScalar(out, base, x0, y0, x1, y1, radii, paramRow, color, opacity) {
+  if (typeof radii !== 'number' || !Number.isFinite(radii)) return false;
+  if (!Number.isInteger(paramRow) || paramRow < 0) return false;
+  const rgba = kernelColor4(color);
+  if (!rgba) return false;
+  const rr = radii > 0 ? radii : 0;
+  out.fill(0, base, base + V_FLOATS);
+  out[base] = x0;
+  out[base + 1] = y0;
+  out[base + 2] = x1;
+  out[base + 3] = y1;
+  out[base + 4] = 1;
+  out[base + 7] = 1;
+  out[base + OPACITY_FLOAT] = opacity;
+  out[base + PRIM_FLOAT] = PRIM_MODE.GRADIENT;
+  out[base + COLOR_FLOAT] = rgba[0];
+  out[base + COLOR_FLOAT + 1] = rgba[1];
+  out[base + COLOR_FLOAT + 2] = rgba[2];
+  out[base + COLOR_FLOAT + 3] = rgba[3];
+  const at = base + R01_FLOAT;
+  for (let i = 0; i < 8; i += 1) out[at + i] = rr;
+  out[base + HOLE_FLOAT + 2] = 1;
+  out[base + HOLE_FLOAT + 3] = paramRow;
+  return true;
+}
+
+function writeKernelGlyphScalar(out, base, r, color, opacity, glyphIndex) {
+  if (!Array.isArray(r) || r.length !== 4) return false;
+  const x0 = r[0];
+  const y0 = r[1];
+  const x1 = r[2];
+  const y1 = r[3];
+  if (typeof x0 !== 'number' || !Number.isFinite(x0)
+    || typeof y0 !== 'number' || !Number.isFinite(y0)
+    || typeof x1 !== 'number' || !Number.isFinite(x1)
+    || typeof y1 !== 'number' || !Number.isFinite(y1)) return false;
+  const rgba = kernelColor4(color);
+  if (!rgba) return false;
+  out.fill(0, base, base + V_FLOATS);
+  out[base] = x0;
+  out[base + 1] = y0;
+  out[base + 2] = x1;
+  out[base + 3] = y1;
+  out[base + 4] = 1;
+  out[base + 7] = 1;
+  out[base + OPACITY_FLOAT] = opacity;
+  out[base + PRIM_FLOAT] = PRIM_MODE_GLYPH;
+  out[base + COLOR_FLOAT] = rgba[0];
+  out[base + COLOR_FLOAT + 1] = rgba[1];
+  out[base + COLOR_FLOAT + 2] = rgba[2];
+  out[base + COLOR_FLOAT + 3] = rgba[3];
+  out[base + HOLE_FLOAT + 2] = 1;
+  out[base + AUX0_FLOAT] = glyphIndex;
+  return true;
+}
+
 function writeKernelInstanceF32(out, base, item) {
   const node = item.node;
   const r = item.localRect;
-  if (item.kindLabel === 'glyph') {
-    writeGlyphInstanceAt(out, base, r, node.textColor, item.opacity, item.glyphIndex);
+  const kindLabel = item.kindLabel;
+  const opacity = item.opacity;
+  if (kindLabel === 'glyph') {
+    if (!writeKernelGlyphScalar(out, base, r, node.textColor, opacity, item.glyphIndex)) {
+      writeGlyphInstanceAt(out, base, r, node.textColor, opacity, item.glyphIndex);
+    }
     return;
   }
-  const rect = [r[0], r[1], r[2] - r[0], r[3] - r[1]];
-  if (item.kindLabel === 'prototypeTextBlock') {
-    writeFillInstanceAt(out, base, { rect, radii: node.radii, color: node.textColor, opacity: item.opacity, axisAligned: false });
+  const x0 = r[0];
+  const y0 = r[1];
+  const x1 = r[2];
+  const y1 = r[3];
+  const finiteRect = typeof x0 === 'number' && Number.isFinite(x0)
+    && typeof y0 === 'number' && Number.isFinite(y0)
+    && typeof x1 === 'number' && Number.isFinite(x1)
+    && typeof y1 === 'number' && Number.isFinite(y1)
+    && Number.isFinite(x1 - x0) && Number.isFinite(y1 - y0);
+  if (finiteRect) {
+    // The object writers rebuild the box from rect=[x0,y0,x1-x0,y1-y0] as
+    // [x, y, x+w, y+h]; pass those recomputed edges so the scalar writers stay
+    // byte-identical even where x0+(x1-x0) differs from x1 in float32.
+    const bx1 = x0 + (x1 - x0);
+    const by1 = y0 + (y1 - y0);
+    if (kindLabel === 'fill') {
+      if (writeKernelFillScalar(out, base, x0, y0, bx1, by1, node.radii, node.fillColor, opacity)) return;
+    } else if (kindLabel === 'track') {
+      if (writeKernelFillScalar(out, base, x0, y0, bx1, by1, node.radii, node.trackColor, opacity)) return;
+    } else if (kindLabel === 'prototypeTextBlock') {
+      if (writeKernelFillScalar(out, base, x0, y0, bx1, by1, node.radii, node.textColor, opacity)) return;
+    } else if (kindLabel === 'ring') {
+      if (writeKernelRingScalar(out, base, x0, y0, bx1, by1, node.radii, node.insets, node.color, opacity)) return;
+    } else if (kindLabel === 'gradient') {
+      if (writeKernelGradientScalar(out, base, x0, y0, bx1, by1, node.radii, node.gradientRow, node.color, opacity)) return;
+    } else if (writeKernelFillScalar(out, base, x0, y0, bx1, by1, node.radii, node.color, opacity)) {
+      return;
+    }
+  }
+  const rect = [x0, y0, x1 - x0, y1 - y0];
+  if (kindLabel === 'prototypeTextBlock') {
+    writeFillInstanceAt(out, base, { rect, radii: node.radii, color: node.textColor, opacity, axisAligned: false });
     return;
   }
-  if (item.kindLabel === 'ring') {
-    writeRingInstanceAt(out, base, { rect, radii: node.radii, color: node.color, insets: node.insets, opacity: item.opacity });
+  if (kindLabel === 'ring') {
+    writeRingInstanceAt(out, base, { rect, radii: node.radii, color: node.color, insets: node.insets, opacity });
     return;
   }
-  if (item.kindLabel === 'gradient') {
-    writeGradientInstanceAt(out, base, { rect, radii: node.radii, paramRow: node.gradientRow, opacity: item.opacity, color: node.color });
+  if (kindLabel === 'gradient') {
+    writeGradientInstanceAt(out, base, { rect, radii: node.radii, paramRow: node.gradientRow, opacity, color: node.color });
     return;
   }
-  if (item.kindLabel === 'track') {
-    writeFillInstanceAt(out, base, { rect, radii: node.radii, color: node.trackColor, opacity: item.opacity, axisAligned: false });
+  if (kindLabel === 'track') {
+    writeFillInstanceAt(out, base, { rect, radii: node.radii, color: node.trackColor, opacity, axisAligned: false });
     return;
   }
-  if (item.kindLabel === 'fill') {
-    writeFillInstanceAt(out, base, { rect, radii: node.radii, color: node.fillColor, opacity: item.opacity, axisAligned: false });
+  if (kindLabel === 'fill') {
+    writeFillInstanceAt(out, base, { rect, radii: node.radii, color: node.fillColor, opacity, axisAligned: false });
     return;
   }
-  writeFillInstanceAt(out, base, { rect, radii: node.radii, color: node.color, opacity: item.opacity, axisAligned: false });
+  writeFillInstanceAt(out, base, { rect, radii: node.radii, color: node.color, opacity, axisAligned: false });
 }
 
 export function computeTextQuadsLocal(text, geometry) {
@@ -1403,17 +1577,39 @@ export class MountDrawPlan {
     const prevSlotF32 = this.pool.slotF32;
     const oldSlotCount = this.pool.slotCount;
 
-    const perComp = new Map();
-    for (const item of drawItems) {
-      let list = perComp.get(item.compKey);
-      if (!list) { list = []; perComp.set(item.compKey, list); }
-      list.push(item);
-    }
-
+    // M291: one flat pass builds per-component cursor ranges into a scratch
+    // Int32Array instead of a Map of per-component arrays. The grouping does
+    // not assume drawItems arrive component-grouped: items are scattered
+    // into a flatOrder Int32Array in component-major order (each component's
+    // relative order preserved), which the pack loop below consumes.
+    // Components with no items keep empty slots exactly as before.
+    const compIndexByKey = new Map();
+    for (let ci = 0; ci < this.components.length; ci += 1) compIndexByKey.set(this.components[ci].key, ci);
+    const counts = new Int32Array(this.components.length);
     let newSlotCount = 0;
-    for (const comp of this.components) {
-      const items = perComp.get(comp.key);
-      if (items) newSlotCount += items.length;
+    for (let i = 0; i < drawItems.length; i += 1) {
+      const ci = compIndexByKey.get(drawItems[i].compKey);
+      if (ci !== undefined) {
+        counts[ci] += 1;
+        newSlotCount += 1;
+      }
+    }
+    // Flat item order per component: positions into drawItems, component-major.
+    // fillAt starts as the per-component prefix sum and advances as a fill
+    // cursor; the same running offsets are reused as run starts below.
+    const flatOrder = new Int32Array(newSlotCount);
+    const runStarts = new Int32Array(this.components.length);
+    {
+      let acc = 0;
+      for (let ci = 0; ci < this.components.length; ci += 1) {
+        runStarts[ci] = acc;
+        acc += counts[ci];
+      }
+      const fillAt = runStarts.slice();
+      for (let i = 0; i < drawItems.length; i += 1) {
+        const ci = compIndexByKey.get(drawItems[i].compKey);
+        if (ci !== undefined) flatOrder[fillAt[ci]++] = i;
+      }
     }
     const neededFloats = Math.max(newSlotCount, 16) * V_FLOATS;
     let nextSlotF32 = this._kernelSpareSlotF32;
@@ -1421,23 +1617,26 @@ export class MountDrawPlan {
     if (!nextSlotF32 || nextSlotF32.length !== neededFloats) nextSlotF32 = new Float32Array(neededFloats);
 
     let cursor = 0;
-    for (const comp of this.components) {
-      const items = perComp.get(comp.key) || [];
-      const slots = [];
+    for (let ci = 0; ci < this.components.length; ci += 1) {
+      const comp = this.components[ci];
+      const itemCount = counts[ci];
+      const slots = new Array(itemCount);
       const partsByNode = new Map();
-      const localRects = [];
-      const baseOps = [];
-      for (let k = 0; k < items.length; k += 1) {
-        const item = items[k];
+      const localRects = new Array(itemCount);
+      const baseOps = new Array(itemCount);
+      const runStart = runStarts[ci];
+      for (let k = 0; k < itemCount; k += 1) {
+        const item = drawItems[flatOrder[runStart + k]];
         const poolSlot = cursor;
         cursor += 1;
         writeKernelInstanceF32(nextSlotF32, poolSlot * V_FLOATS, item);
-        slots.push(poolSlot);
+        slots[k] = poolSlot;
         const localRect = item.localRect.slice();
-        localRects.push(localRect);
-        baseOps.push(item.baseOpacity !== undefined ? item.baseOpacity : item.opacity);
-        if (!partsByNode.has(item.nodeId)) partsByNode.set(item.nodeId, []);
-        partsByNode.get(item.nodeId).push({ kindLabel: item.kindLabel, poolSlot, node: item.node, localRect, quadIndex: item.quadIndex });
+        localRects[k] = localRect;
+        baseOps[k] = item.baseOpacity !== undefined ? item.baseOpacity : item.opacity;
+        let parts = partsByNode.get(item.nodeId);
+        if (!parts) { parts = []; partsByNode.set(item.nodeId, parts); }
+        parts.push({ kindLabel: item.kindLabel, poolSlot, node: item.node, localRect, quadIndex: item.quadIndex });
       }
       comp.poolSlots = slots;
       comp.localRects = localRects;
@@ -1472,8 +1671,13 @@ export class MountDrawPlan {
             }
           } else if (slotDef.type === 'progress') {
             const parts = comp.nodeParts.get(slotDef.nodeId) || [];
-            const fillPart = parts.find((p) => p.kindLabel === 'fill');
-            const trackPart = parts.find((p) => p.kindLabel === 'track');
+            let fillPart = null;
+            let trackPart = null;
+            for (let pi = 0; pi < parts.length; pi += 1) {
+              if (!fillPart && parts[pi].kindLabel === 'fill') fillPart = parts[pi];
+              else if (!trackPart && parts[pi].kindLabel === 'track') trackPart = parts[pi];
+              if (fillPart && trackPart) break;
+            }
             binding.fillPoolSlot = fillPart ? fillPart.poolSlot : -1;
             const kernelBox = trackPart
               ? [trackPart.localRect[0], trackPart.localRect[1], trackPart.localRect[2] - trackPart.localRect[0], trackPart.localRect[3] - trackPart.localRect[1]]
@@ -1493,18 +1697,31 @@ export class MountDrawPlan {
             }
           } else if (slotDef.type === 'visibility') {
             const parts = comp.nodeParts.get(slotDef.nodeId) || [];
-            binding.poolSlots = parts.map((p) => p.poolSlot);
-            binding.visibleOpacities = parts.map((p) => p.node.visibleOpacity !== undefined ? p.node.visibleOpacity : p.node.opacity);
+            const visSlots = new Array(parts.length);
+            const visOps = new Array(parts.length);
+            for (let pi = 0; pi < parts.length; pi += 1) {
+              visSlots[pi] = parts[pi].poolSlot;
+              visOps[pi] = parts[pi].node.visibleOpacity !== undefined ? parts[pi].node.visibleOpacity : parts[pi].node.opacity;
+            }
+            binding.poolSlots = visSlots;
+            binding.visibleOpacities = visOps;
             const curVis = this.runtime.store._requireRecord(comp.handle).views.u16[rtTemplate.visibleFlagField.index] === 1;
-            for (let si = 0; si < binding.poolSlots.length; si += 1) {
-              nextSlotF32[binding.poolSlots[si] * V_FLOATS + OPACITY_FLOAT] = curVis ? binding.visibleOpacities[si] : 0;
+            for (let si = 0; si < visSlots.length; si += 1) {
+              nextSlotF32[visSlots[si] * V_FLOATS + OPACITY_FLOAT] = curVis ? visOps[si] : 0;
             }
           } else if (slotDef.type === 'state') {
-            binding.targets = (binding.def.targets || []).map((t) => ({
-              kind: t.kind,
-              poolSlots: (comp.nodeParts.get(t.nodeId) || []).map((p) => p.poolSlot),
-              viewIndices: t.fields.map((fn) => rtTemplate.fieldMap.get(fn).index),
-            }));
+            const defTargets = binding.def.targets || [];
+            const targets = new Array(defTargets.length);
+            for (let ti = 0; ti < defTargets.length; ti += 1) {
+              const t = defTargets[ti];
+              const tParts = comp.nodeParts.get(t.nodeId) || [];
+              const tSlots = new Array(tParts.length);
+              for (let pi = 0; pi < tParts.length; pi += 1) tSlots[pi] = tParts[pi].poolSlot;
+              const tIndices = new Array(t.fields.length);
+              for (let fi = 0; fi < t.fields.length; fi += 1) tIndices[fi] = rtTemplate.fieldMap.get(t.fields[fi]).index;
+              targets[ti] = { kind: t.kind, poolSlots: tSlots, viewIndices: tIndices };
+            }
+            binding.targets = targets;
             this._projectStateBinding(comp, binding);
           }
         }
@@ -1519,32 +1736,69 @@ export class MountDrawPlan {
     this.pool.fullRepack = false;
     this.dirtyCount = 0;
     this.dirtyOverflow = false;
-    this._order = Array.from({ length: newSlotCount }, (_, i) => i);
+    const identityOrder = new Array(newSlotCount);
+    for (let oi = 0; oi < newSlotCount; oi += 1) identityOrder[oi] = oi;
+    this._order = identityOrder;
     this.orderDirty = true;
 
     if (options.fullUpload || this._needsInitialFullUpload) {
       this._needsInitialFullUpload = false;
       this.pool.fullRepack = true;
     } else {
+      // M291: same differing-run scan, but intervals go straight into the
+      // preallocated dirty queues. The scan emits ascending byte order, so
+      // the mergeDirtyRanges sort pass is unnecessary; adjacent/overlapping
+      // vec4 blocks are still coalesced inline against the last queued
+      // entry, keeping dirtyCount / lastPoolDirtyByteRanges byte-identical
+      // to the old mergeDirtyRanges output. Runs are expanded to 16-byte
+      // vec4 blocks exactly as before: floor(start/4)*16 .. ceil(end/4)*16,
+      // with the trailing tail (new beyond old, or shrunk slots) forced dirty.
       const oldFloats = oldSlotCount * V_FLOATS;
       const newFloats = newSlotCount * V_FLOATS;
       const scanLimit = Math.max(oldSlotCount, newSlotCount) * V_FLOATS;
-      const intervals = [];
-      let runStart = -1;
       for (let i = 0; i < scanLimit; i += 1) {
-        const prevVal = i < oldFloats ? prevSlotF32[i] : 0;
-        const differs = i >= newFloats || !Object.is(prevVal, nextSlotF32[i]);
-        if (differs && runStart < 0) runStart = i;
-        if (!differs && runStart >= 0) {
-          intervals.push([Math.floor(runStart / 4) * 16, Math.ceil(i / 4) * 16]);
-          runStart = -1;
+        let differs;
+        if (i >= newFloats) {
+          differs = true;
+        } else if (i < oldFloats) {
+          differs = !Object.is(prevSlotF32[i], nextSlotF32[i]);
+        } else {
+          differs = !Object.is(0, nextSlotF32[i]);
         }
-      }
-      const merged = mergeDirtyRanges(intervals);
-      for (const m of merged) {
-        const start = Array.isArray(m) ? m[0] : m.start;
-        const end = Array.isArray(m) ? m[1] : m.end;
-        if (end > start) this._markDirtyByteRange(start, end - start);
+        if (!differs) continue;
+        const runStart = i;
+        i += 1;
+        while (i < scanLimit) {
+          // Past the new float count every float differs (shrunk tail), exactly
+          // like the old fused `i >= newFloats ||` scan, so a shrinking repack
+          // queues one merged tail interval instead of per-vec4 fragments.
+          if (i < newFloats) {
+            const d = i < oldFloats ? !Object.is(prevSlotF32[i], nextSlotF32[i]) : !Object.is(0, nextSlotF32[i]);
+            if (!d) break;
+          }
+          i += 1;
+        }
+        i -= 1;
+        const byteStart = Math.floor(runStart / 4) * 16;
+        const byteEnd = Math.ceil((i + 1) / 4) * 16;
+        if (byteEnd > byteStart) {
+          if (this.dirtyCount < this.dirtyOffsets.length) {
+            // Inline coalesce against the last queued entry, matching
+            // mergeDirtyRanges (interval[0] <= lastEnd merges): runs arrive
+            // in ascending byte order, so only the tail entry can touch.
+            const last = this.dirtyCount - 1;
+            if (last >= 0 && byteStart <= this.dirtyOffsets[last] + this.dirtyLengths[last]) {
+              const mergedEnd = Math.max(this.dirtyOffsets[last] + this.dirtyLengths[last], byteEnd);
+              this.dirtyLengths[last] = mergedEnd - this.dirtyOffsets[last];
+            } else {
+              this.dirtyOffsets[this.dirtyCount] = byteStart;
+              this.dirtyLengths[this.dirtyCount] = byteEnd - byteStart;
+              this.dirtyCount += 1;
+            }
+          } else {
+            this.dirtyOverflow = true;
+          }
+        }
       }
     }
     this.stats.geometryUpdates += 1;
