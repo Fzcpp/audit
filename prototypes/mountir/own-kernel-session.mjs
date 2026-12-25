@@ -255,7 +255,7 @@ export class OwnRustKernelMountController {
     this.l1AdmissionMode = options.l1AdmissionMode || 'slot-isolation';
     this.textProvider = bridge.textProvider || options.textProvider || null;
     this.treeKey = options.treeKey || `mountir-page-${GLOBAL_CONTROLLER_SEQ++}`;
-    this.tree = { viewport: { ...this.viewport }, rootKey: options.rootKey || '__mountir_root__', nodes: [], compMeta: new Map(), nodeMeta: new Map() };
+    this.tree = { viewport: { ...this.viewport }, rootKey: options.rootKey || '__mountir_root__', nodes: [], roots: [], nodesByKey: new Map(), compMeta: new Map(), nodeMeta: new Map() };
     this.compInstanceByKey = new Map();
     this.lastKernelResult = null;
     this.lastPoolDirtyByteRanges = [];
@@ -372,17 +372,19 @@ export class OwnRustKernelMountController {
   }
 
   _bridgeModel() {
-    const m = this.bridge.getTreeModel(this.treeKey);
+    const m = typeof this.bridge.getTreeModelRef === 'function'
+      ? this.bridge.getTreeModelRef(this.treeKey)
+      : this.bridge.getTreeModel(this.treeKey);
     return m;
   }
 
   _syncLocalMirrorFromBridge() {
-    const model = typeof this.bridge.getTreeModelRef === 'function'
-      ? this.bridge.getTreeModelRef(this.treeKey)
-      : this._bridgeModel();
+    const model = this._bridgeModel();
     if (!model) return;
-    this.tree.viewport = { ...model.viewport };
-    this.tree.nodes = model.nodes.map((n) => ({ ...n, style: { ...n.style } }));
+    this.tree.viewport = model.viewport;
+    this.tree.nodesByKey = model.byKey;
+    this.tree.nodes = model.nodes;
+    this.tree.roots = model.roots;
     for (const [key, meta] of this.tree.nodeMeta) {
       const mn = model.byKey.get(key);
       if (mn && meta.isText) {
@@ -410,19 +412,16 @@ export class OwnRustKernelMountController {
       return { viewport: expanded.viewport, nodes: expanded.nodes };
     }
     const nodes = model.nodes.map((n) => {
-      const c = { ...n, style: { ...n.style } };
       const meta = this.tree.nodeMeta.get(n.key);
-      if (meta && meta.isText && meta.slotName) {
-        const comp = this.drawPlan.handlesByKey.get(meta.compKey);
-        const curText = comp && comp.textValues.get(meta.slotName);
-        if (typeof curText === 'string') {
-          c.text = curText;
-          if (c.textBundle && c.textBundle.text !== curText) c.textBundle = undefined;
-        }
-      }
+      if (!meta || !meta.isText || !meta.slotName) return n;
+      const comp = this.drawPlan.handlesByKey.get(meta.compKey);
+      const curText = comp && comp.textValues.get(meta.slotName);
+      if (typeof curText !== 'string' || n.text === curText) return n;
+      const c = { ...n, style: { ...n.style }, text: curText };
+      if (c.textBundle && c.textBundle.text !== curText) c.textBundle = undefined;
       return c;
     });
-    return { viewport: { ...model.viewport }, nodes };
+    return { viewport: model.viewport, nodes };
   }
 
   attachTo({ bundle, runtime, drawPlan, glyphMetrics, viewport }) {
@@ -1127,11 +1126,12 @@ export class OwnRustKernelMountController {
    */
   computeKernelBoxReport() {
     const actual = this.drawPlan.getLogicalBoxes();
-    const model = this._bridgeModel();
-    if (!model) {
+    const refModel = this._bridgeModel();
+    if (!refModel) {
       return { ok: false, kernelVsCleanFull: { ok: false, maxAbsDiffPx: Infinity }, drawPlanVsKernel: { ok: false, maxAbsDiffPx: Infinity } };
     }
-    // Model copy from getTreeModel is a fresh clone; safe to overlay current L1 text values for text parity.
+    const model = typeof this.bridge.getTreeModel === 'function' ? this.bridge.getTreeModel(this.treeKey) : refModel;
+    // getTreeModel returns an isolated clone; safe to overlay current L1 text values for text parity.
     for (const [nodeKey, meta] of this.tree.nodeMeta) {
       if (!meta.isText || !meta.slotName) continue;
       const mn = model.byKey.get(nodeKey);
