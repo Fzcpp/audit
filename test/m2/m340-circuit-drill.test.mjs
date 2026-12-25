@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { spawnSync } from 'node:child_process';
@@ -291,9 +292,25 @@ test('M340 teeth: browser arm is fail-closed not-run by default and driven only 
   // Default node drill embeds a not-run browser arm, never a pass.
   const r = runNodeCircuitDrill();
   assert.equal(r.browser.status, 'not-run');
-  // CLI --browser (no driver available on the CLI path) is exit 2.
-  const cli = spawnSync(process.execPath, [DRILL_PATH, '--browser', '--json'], { encoding: 'utf8' });
-  assert.equal(cli.status, 2, `--browser CLI must exit 2 without a driver: ${cli.stderr}`);
+  // M352 update (reason: --browser is now wired to the real browser driver
+  // module, circuit-drill-browser.mjs; the old interface-only exit 2 no longer
+  // applies). With an explicitly unresolvable browser driver (AUDIT_TYPORA_ROOT
+  // points at a non-existent dir, which is authoritative) the CLI must fail
+  // closed: honest non-zero exit 1 with browser status not-run / ok=false,
+  // never a fake pass and never a silent Chrome launch.
+  const cli = spawnSync(process.execPath, [DRILL_PATH, '--browser', '--json'], {
+    encoding: 'utf8',
+    env: { ...process.env, AUDIT_TYPORA_ROOT: path.join(os.tmpdir(), `m340-no-such-typora-root-${process.pid}`) },
+  });
+  assert.equal(cli.status, 1, `--browser without a resolvable browser must exit 1 (fail-closed): ${cli.stderr}`);
+  const cliReport = JSON.parse(cli.stdout);
+  assert.equal(cliReport.circuitDrill.browser.status, 'not-run');
+  assert.equal(cliReport.circuitDrill.browser.ok, false);
+  assert.equal(cliReport.circuitDrill.browser.requested, true);
+  assert.equal(cliReport.circuitDrill.summary.browserRequested, true);
+  assert.equal(cliReport.circuitDrill.summary.browserOk, false);
+  assert.equal(cliReport.circuitDrill.summary.overallOk, false);
+  assert.equal(cliReport.circuitDrill.summary.ok, true, 'node fake-clock evidence stays green');
 });
 
 test('M340 teeth: formal section assembly fails closed on missing data and carries stable field notes', () => {
@@ -369,10 +386,19 @@ test('M340 teeth: CLI parses args, rejects unknown flags/values, and emits parse
   assert.equal(badStep.status, 2, `non-numeric step-ms must exit 2: ${badStep.stderr}`);
   const zeroReason = spawnSync(process.execPath, [DRILL_PATH, '--reason-code', '0'], { encoding: 'utf8' });
   assert.equal(zeroReason.status, 2, `reason-code 0 (OK) must exit 2: ${zeroReason.stderr}`);
-  // --browser without an injected page driver is a usage error too.
-  const browserRun = spawnSync(process.execPath, [DRILL_PATH, '--browser'], { encoding: 'utf8' });
-  assert.equal(browserRun.status, 2, `--browser without a driver must exit 2: ${browserRun.stderr}`);
-  assert.match(browserRun.stderr, /no page driver/);
+  // M352 update (reason: --browser now runs the real browser driver and is a
+  // valid CLI request; "no resolvable browser driver" is a fail-closed runtime
+  // outcome — exit 1 + not-run — rather than a usage error exit 2). Teeth kept:
+  // CLI must not exit 0 and must not report a pass when no browser is available.
+  const browserRun = spawnSync(process.execPath, [DRILL_PATH, '--browser'], {
+    encoding: 'utf8',
+    env: { ...process.env, AUDIT_TYPORA_ROOT: path.join(os.tmpdir(), `m340-no-such-typora-root-${process.pid}`) },
+  });
+  assert.equal(browserRun.status, 1, `--browser without a resolvable browser must exit 1: ${browserRun.stderr}`);
+  const browserReport = JSON.parse(browserRun.stdout);
+  assert.equal(browserReport.circuitDrill.browser.status, 'not-run');
+  assert.equal(browserReport.circuitDrill.browser.ok, false);
+  assert.equal(browserReport.circuitDrill.summary.overallOk, false);
 });
 
 test('M340 teeth: source hygiene — pure LF, no node: imports beyond tooling, never writes reports/, no Chrome launch', () => {
