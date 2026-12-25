@@ -215,3 +215,18 @@ test('M131 对抗回归：shapeKeysFromSignature 标签大小写不敏感，与 
   assert.equal(nested.tagShapeKey, 'root(div(span(),b()))');
   assert.equal(shapeKeysFromSignature('root(div.b.a())').componentShapeKey, shapeKeysFromSignature('root(div.a.b())').componentShapeKey, '签名类序不影响 componentShapeKey');
 });
+
+test('M200 补强：类序/重复类不影响 shape key；空与非字符串输入给出空根签名且不抛错', () => {
+  const ab = computeShapeKeys('<div class="a b">x</div>');
+  const baDup = computeShapeKeys('<div class="b a b a">x</div>');
+  assert.equal(baDup.componentShapeKey, ab.componentShapeKey, 'HTML 类序与重复类不得改变 componentShapeKey');
+  const viaDesc = computeShapeKeys({ tagName: 'div', classes: ['b', 'a', 'b'] });
+  assert.equal(viaDesc.componentShapeKey, ab.componentShapeKey, '描述符 classes 乱序+重复应与 HTML 同键');
+
+  for (const input of ['', '   ', null, undefined, 42]) {
+    const keys = computeShapeKeys(input);
+    assert.equal(keys.elementCount, 0, `空输入 elementCount 应为 0: ${String(input)}`);
+    assert.equal(keys.tagShapeSignature, 'root()');
+    assert.equal(keys.componentShapeSignature, 'root()');
+  }
+});

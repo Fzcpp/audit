@@ -574,3 +574,527 @@ test('M131 对抗回归：签名派生 base key 对类序不敏感且与 HTML �
   const sigB = shapeKeysFromSignature('root(div.is-active.box())', { normalized: true }).componentShapeKey;
   assert.equal(sigA, sigB, '签名类序变化不得改变 normalized base key');
 });
+
+test('M200 对抗回归：主键三元组完全相同（仅无关载荷不同）时平局裁决与注册顺序无关', () => {
+  const shape = computeShapeKeys('<span class="num">1</span>');
+  const mkSame = (marker) => ({
+    templateId: 'same-id', templateSourceId: 'src/s.ts:1:1',
+    componentShapeKey: shape.componentShapeKey, tagShapeKey: shape.tagShapeKey,
+    variantKeys: ['default'], marker,
+  });
+  const el = { tagName: 'span', html: '<span class="num">1</span>' };
+  const fwd = createTemplateSelector({ registryEntries: [mkSame('first'), mkSame('second')] }).matchElement(el);
+  const rev = createTemplateSelector({ registryEntries: [mkSame('second'), mkSame('first')] }).matchElement(el);
+  assert.equal(fwd.matched, true);
+  assert.equal(rev.template.marker, fwd.template.marker, '三元组全同仅 marker 不同时，胜出者不得随注册顺序翻转');
+});
+
+test('M200 对抗回归：仅 variantKeys 不同的同分候选裁决与注册顺序无关', () => {
+  const shape = computeShapeKeys('<span class="num">1</span>');
+  const mkEmpty = (variantKeys) => ({
+    templateId: '', componentShapeKey: shape.componentShapeKey, tagShapeKey: shape.tagShapeKey, variantKeys,
+  });
+  const el = { tagName: 'span', html: '<span class="num">1</span>' };
+  const ab = createTemplateSelector({ registryEntries: [mkEmpty(['onlyA']), mkEmpty(['onlyB'])] }).matchElement(el);
+  const ba = createTemplateSelector({ registryEntries: [mkEmpty(['onlyB']), mkEmpty(['onlyA'])] }).matchElement(el);
+  assert.equal(ab.matched, true);
+  assert.equal(ba.variantKey, ab.variantKey, 'variantKeys 不同的同分候选胜出 variantKey 不得随注册顺序变化');
+  assert.ok(['onlyA', 'onlyB'].includes(ab.variantKey));
+});
+
+test('M200 对抗回归：返回的 template 与暴露 entries 均为隔离副本，外部突变不得污染后续裁决', () => {
+  const shape = computeShapeKeys('<span class="num">1</span>');
+  const entry = {
+    templateId: 'alias-target', templateSourceId: 'src/a.ts:1:1',
+    componentShapeKey: shape.componentShapeKey, tagShapeKey: shape.tagShapeKey, variantKeys: ['default'],
+  };
+  const sel = createTemplateSelector({ registryEntries: [entry] });
+  const el = { tagName: 'span', html: '<span class="num">1</span>' };
+  const r1 = sel.matchElement(el);
+  assert.equal(r1.templateId, 'alias-target');
+  r1.template.templateId = 'HACKED';
+  r1.template.componentShapeKey = 'cs_hacked00000000';
+  const r2 = sel.matchElement(el);
+  assert.equal(r2.matched, true, '突变返回的 template 不得破坏已建索引裁决');
+  assert.equal(r2.templateId, 'alias-target');
+  assert.equal(sel.entries[0].templateId, 'alias-target', '暴露的 entries 不得被返回副本突变污染');
+  try { sel.entries[0].variantKeys.push('sneak'); } catch { /* 冻结时抛错同样接受 */ }
+  const r3 = sel.matchElement(el, { context: { variantKey: 'sneak' } });
+  assert.equal(r3.matched, false, '经 entries 注入的变体不得被当作已注册变体命中');
+  assert.equal(sel.matchElement(el).templateId, 'alias-target');
+});
+
+test('M200 补强：空 componentShapeKey 的条目永不命中；同一对象重复注册不改变裁决', () => {
+  const shape = computeShapeKeys('<span class="num">1</span>');
+  const el = { tagName: 'span', html: '<span class="num">1</span>' };
+  const emptySel = createTemplateSelector({ registryEntries: [{
+    templateId: 'empty-key', templateSourceId: 'src/e.ts:1:1',
+    componentShapeKey: '', tagShapeKey: 'root(span())', variantKeys: ['default'],
+  }] });
+  assert.equal(emptySel.matchElement(el).matched, false, 'componentShapeKey 为空串的条目不得误命中真实元素');
+
+  const sameObj = {
+    templateId: 'dup', templateSourceId: 'src/d.ts:1:1',
+    componentShapeKey: shape.componentShapeKey, tagShapeKey: shape.tagShapeKey, variantKeys: ['default'],
+  };
+  const dupSel = createTemplateSelector({ registryEntries: [sameObj, sameObj] });
+  assert.equal(dupSel.size, 2);
+  assert.equal(dupSel.matchElement(el).templateId, 'dup');
+});
+
+test('M200 r2 对抗回归：class 实例 / 原型对象 entry 归一化为全新 plain 快照，不冻结也不共享调用方对象', () => {
+  const shape = computeShapeKeys('<span class="num">1</span>');
+  const el = { tagName: 'span', html: '<span class="num">1</span>' };
+  class Entry {
+    constructor() {
+      Object.assign(this, {
+        templateId: 'class-entry',
+        templateSourceId: 'src/c.ts:1:1',
+        componentShapeKey: shape.componentShapeKey,
+        tagShapeKey: shape.tagShapeKey,
+        variantKeys: ['default'],
+      });
+    }
+  }
+  const classEntry = new Entry();
+  const protoEntry = Object.assign(Object.create({ inheritedVariantKey: 'from-proto' }), {
+    templateId: 'proto-entry',
+    templateSourceId: 'src/p.ts:1:1',
+    componentShapeKey: shape.componentShapeKey,
+    tagShapeKey: shape.tagShapeKey,
+    variantKeys: ['default'],
+  });
+  const sel = createTemplateSelector({ registryEntries: [classEntry, protoEntry] });
+  assert.equal(Object.isFrozen(classEntry), false, '不得冻结调用方 class 实例');
+  assert.equal(Object.isFrozen(protoEntry), false, '不得冻结调用方原型对象');
+  assert.equal(sel.size, 2);
+  for (const entry of sel.entries) {
+    assert.equal(Object.getPrototypeOf(entry), Object.prototype, '注册后的 entry 必须是 plain object');
+    assert.equal(Object.isFrozen(entry), true, '暴露的 entry 快照应冻结');
+  }
+  assert.notEqual(sel.entries[0], classEntry);
+  assert.notEqual(sel.entries[1], protoEntry);
+  assert.equal(sel.entries[0].templateId, 'class-entry');
+  assert.equal(sel.entries[1].templateId, 'proto-entry');
+
+  const res = sel.matchElement(el, { context: { templateSourceId: 'src/c.ts:1:1' } });
+  assert.equal(res.matched, true);
+  assert.equal(res.matchTier, 'exactComponent');
+  assert.equal(res.templateId, 'class-entry');
+  assert.notEqual(res.template, classEntry, '返回的 template 不得是调用方对象');
+  assert.notEqual(res.template, sel.entries[0], '返回的 template 不得与暴露 entries 共享');
+
+  res.template.templateId = 'HACKED';
+  classEntry.templateId = 'CALLER-MUTATED';
+  classEntry.componentShapeKey = 'cs_ffffffffffffffff';
+  const res2 = sel.matchElement(el, { context: { templateSourceId: 'src/c.ts:1:1' } });
+  assert.equal(res2.matched, true);
+  assert.equal(res2.templateId, 'class-entry', '调用方与返回副本突变不得改变裁决');
+  assert.equal(res2.template.templateId, 'class-entry');
+});
+
+test('M200 r2 对抗回归：TypedArray / 嵌套 class 实例 / Date / Map / Set 载荷克隆隔离且不冻结调用方', () => {
+  const shape = computeShapeKeys('<span class="num">1</span>');
+  const el = { tagName: 'span', html: '<span class="num">1</span>' };
+  class Box {
+    constructor(v) {
+      this.v = v;
+    }
+  }
+  const box = new Box(7);
+  const payloadDate = new Date(1234567890);
+  const payloadMap = new Map([['x', true]]);
+  const payloadSet = new Set(['y']);
+  const payloadBytes = new Uint8Array([1, 2, 3]);
+  const entry = {
+    templateId: 'payload-entry',
+    templateSourceId: 'src/pl.ts:1:1',
+    componentShapeKey: shape.componentShapeKey,
+    tagShapeKey: shape.tagShapeKey,
+    variantKeys: ['default'],
+    nested: box,
+    extraDate: payloadDate,
+    extraMap: payloadMap,
+    extraSet: payloadSet,
+    payloadBytes,
+  };
+  const sel = createTemplateSelector({ registryEntries: [entry] });
+  assert.equal(sel.size, 1, '含 TypedArray 载荷的 entry 不得抛 TypeError');
+  for (const value of [box, payloadDate, payloadMap, payloadSet]) {
+    assert.equal(Object.isFrozen(value), false, '不得冻结调用方嵌套对象');
+  }
+  assert.equal(Object.isFrozen(entry), false);
+
+  const exposed = sel.entries[0];
+  assert.notEqual(exposed, entry);
+  assert.equal(Object.getPrototypeOf(exposed), Object.prototype);
+  assert.notEqual(exposed.nested, box);
+  assert.deepEqual(exposed.nested, { v: 7 });
+  assert.notEqual(exposed.extraDate, payloadDate);
+  assert.equal(exposed.extraDate.getTime(), 1234567890);
+  assert.notEqual(exposed.extraMap, payloadMap);
+  assert.deepEqual([...exposed.extraMap.entries()], [['x', true]]);
+  assert.notEqual(exposed.extraSet, payloadSet);
+  assert.deepEqual([...exposed.extraSet], ['y']);
+  assert.notEqual(exposed.payloadBytes, payloadBytes);
+  assert.deepEqual([...exposed.payloadBytes], [1, 2, 3]);
+
+  const res = sel.matchElement(el);
+  assert.equal(res.matched, true);
+  assert.notEqual(res.template, entry);
+  assert.notEqual(res.template, exposed);
+  assert.notEqual(res.template.nested, box);
+  assert.deepEqual(res.template.nested, { v: 7 });
+  assert.notEqual(res.template.extraDate, payloadDate);
+  assert.notEqual(res.template.extraMap, payloadMap);
+  assert.notEqual(res.template.extraSet, payloadSet);
+  assert.notEqual(res.template.payloadBytes, payloadBytes);
+
+  payloadBytes[0] = 99;
+  payloadMap.set('from-caller', true);
+  payloadDate.setTime(0);
+  box.v = 99;
+  res.template.payloadBytes[0] = 42;
+  res.template.extraMap.set('from-result', true);
+  res.template.extraDate.setTime(0);
+  exposed.payloadBytes[0] = 77;
+  exposed.extraMap.set('from-entries', true);
+  exposed.extraSet.add('from-entries');
+
+  const again = sel.matchElement(el);
+  assert.equal(again.matched, true);
+  assert.deepEqual(again.template.nested, { v: 7 });
+  assert.deepEqual([...again.template.payloadBytes], [1, 2, 3]);
+  assert.equal(again.template.extraMap.has('from-caller'), false);
+  assert.equal(again.template.extraMap.has('from-result'), false);
+  assert.equal(again.template.extraMap.has('from-entries'), false);
+  assert.equal(again.template.extraDate.getTime(), 1234567890);
+  assert.deepEqual([...again.template.extraSet], ['y']);
+});
+
+test('M200 r2 对抗回归：排序键带类型标记且转义，分隔符/类型/Map/Set/Date/symbol 碰撞下平局裁决与注册顺序无关', () => {
+  const shape = computeShapeKeys('<span class="num">1</span>');
+  const el = { tagName: 'span', html: '<span class="num">1</span>' };
+  const mk = (extra) => ({
+    templateId: '',
+    componentShapeKey: shape.componentShapeKey,
+    tagShapeKey: shape.tagShapeKey,
+    ...extra,
+  });
+  const matchBothOrders = (a, b) => ({
+    fwd: createTemplateSelector({ registryEntries: [a, b] }).matchElement(el),
+    rev: createTemplateSelector({ registryEntries: [b, a] }).matchElement(el),
+  });
+
+  const delim = matchBothOrders(mk({ variantKeys: ['a,b'] }), mk({ variantKeys: ['a', 'b'] }));
+  assert.equal(delim.fwd.matched, true);
+  assert.equal(delim.rev.matched, true);
+  assert.equal(delim.fwd.variantKey, delim.rev.variantKey, 'variantKeys ["a,b"] 与 ["a","b"] 不得因排序键未转义而随顺序翻转');
+
+  const typed = matchBothOrders(mk({ variantKeys: [1] }), mk({ variantKeys: ['1'] }));
+  assert.equal(typed.fwd.matched, true);
+  assert.equal(typed.rev.matched, true);
+  assert.equal(typed.fwd.variantKey, typed.rev.variantKey, 'variantKeys [1] 与 ["1"] 的类型差异不得被排序键折叠');
+  assert.equal(typeof typed.fwd.variantKey, typeof typed.rev.variantKey);
+
+  const mapPair = matchBothOrders(
+    mk({ variantKeys: ['default'], allowedVariants: new Map([['x', true]]) }),
+    mk({ variantKeys: ['default'], allowedVariants: new Map([['y', true]]) }),
+  );
+  assert.equal(mapPair.fwd.matched, true);
+  assert.equal(mapPair.rev.matched, true);
+  assert.deepEqual(
+    [...mapPair.fwd.template.allowedVariants.keys()],
+    [...mapPair.rev.template.allowedVariants.keys()],
+    'Map 载荷差异不得随注册顺序翻转',
+  );
+
+  const setPair = matchBothOrders(
+    mk({ variantKeys: ['default'], extra: new Set([1]) }),
+    mk({ variantKeys: ['default'], extra: new Set([2]) }),
+  );
+  assert.deepEqual([...setPair.fwd.template.extra], [...setPair.rev.template.extra], 'Set 载荷差异不得随注册顺序翻转');
+
+  const datePair = matchBothOrders(
+    mk({ variantKeys: ['default'], extra: new Date(1) }),
+    mk({ variantKeys: ['default'], extra: new Date(2) }),
+  );
+  assert.equal(
+    datePair.fwd.template.extra.getTime(),
+    datePair.rev.template.extra.getTime(),
+    'Date 载荷不得被序列化为 {} 导致平局随注册顺序翻转',
+  );
+
+  const symA = Symbol('payload-a');
+  const symB = Symbol('payload-b');
+  const entryA = mk({ variantKeys: ['default'] });
+  entryA[symA] = 'A';
+  const entryB = mk({ variantKeys: ['default'] });
+  entryB[symB] = 'B';
+  const symPair = matchBothOrders(entryA, entryB);
+  assert.equal(symPair.fwd.matched, true);
+  assert.equal(symPair.rev.matched, true);
+  assert.deepEqual(
+    Reflect.ownKeys(symPair.fwd.template),
+    Reflect.ownKeys(symPair.rev.template),
+    '仅 symbol 键载荷不同的候选不得随注册顺序翻转',
+  );
+  assert.equal(symPair.fwd.template[symA], symPair.rev.template[symA]);
+  assert.equal(symPair.fwd.template[symB], symPair.rev.template[symB]);
+
+  const sharedSymbol = Symbol('same-description');
+  const entryC = mk({ variantKeys: ['default'] });
+  entryC[sharedSymbol] = 'aaa';
+  const entryD = mk({ variantKeys: ['default'] });
+  entryD[sharedSymbol] = 'zzz';
+  const sameSymPair = matchBothOrders(entryC, entryD);
+  assert.equal(
+    sameSymPair.fwd.template[sharedSymbol],
+    sameSymPair.rev.template[sharedSymbol],
+    '同描述 symbol 键的不同载荷也应按值确定性裁决',
+  );
+});
+
+test('M200 r2 对抗回归：own "__proto__" 键按数据属性克隆，不污染原型也不泄漏继承字段', () => {
+  const shape = computeShapeKeys('<span class="num">1</span>');
+  const el = { tagName: 'span', html: '<span class="num">1</span>' };
+  const mkProto = (marker) => JSON.parse(
+    `{"templateId":"proto-entry","templateSourceId":"src/proto.ts:1:1","componentShapeKey":${JSON.stringify(shape.componentShapeKey)},"tagShapeKey":${JSON.stringify(shape.tagShapeKey)},"__proto__":${JSON.stringify({ variantKey: 'INHERITED', marker })}}`,
+  );
+
+  const single = mkProto('one');
+  const sel = createTemplateSelector({ registryEntries: [single] });
+  const entry = sel.entries[0];
+  assert.equal(Object.getPrototypeOf(entry), Object.prototype, 'own "__proto__" 不得成为克隆原型');
+  assert.equal(Object.prototype.hasOwnProperty.call(entry, '__proto__'), true, 'own "__proto__" 应以数据属性快照保留');
+  const res = sel.matchElement(el);
+  assert.equal(res.matched, true);
+  assert.equal(res.variantKey, null, '原型载荷中的 inherited variantKey 不得泄漏为条目字段');
+  assert.notEqual(res.template, entry, '返回 template 不得与 exposed entries 共享');
+
+  const a = mkProto('first');
+  const b = mkProto('second');
+  const fwd = createTemplateSelector({ registryEntries: [a, b] }).matchElement(el);
+  const rev = createTemplateSelector({ registryEntries: [b, a] }).matchElement(el);
+  assert.equal(fwd.matched, true);
+  assert.equal(rev.matched, true);
+  assert.equal(
+    fwd.template['__proto__'].marker,
+    rev.template['__proto__'].marker,
+    '仅 own "__proto__" 载荷不同的候选不得随注册顺序翻转',
+  );
+  assert.equal(Object.prototype.hasOwnProperty.call(fwd.template, '__proto__'), true);
+  assert.equal(Object.getPrototypeOf(fwd.template), Object.prototype);
+});
+
+test('M200 r3 对抗回归：结果字段不引用内部 entry，返回字段突变不得污染后续匹配与模板', () => {
+  const shape = computeShapeKeys('<span class="num">1</span>');
+  const el = { tagName: 'span', html: '<span class="num">1</span>' };
+  const mkEntry = () => ({
+    templateId: new Uint8Array([1, 2]),
+    templateSourceId: new Date(1000),
+    componentShapeKey: shape.componentShapeKey,
+    tagShapeKey: shape.tagShapeKey,
+    variantKey: new Map([['a', 1]]),
+  });
+  const sel = createTemplateSelector({ registryEntries: [mkEntry()] });
+  const r1 = sel.matchElement(el);
+  assert.equal(r1.matched, true);
+  assert.equal(r1.matchTier, 'exactComponent');
+  assert.deepEqual([...r1.templateId], [1, 2]);
+  assert.equal(r1.templateSourceId.getTime(), 1000);
+  assert.deepEqual([...r1.variantKey.entries()], [['a', 1]]);
+
+  r1.templateId[0] = 99;
+  r1.templateSourceId.setTime(0);
+  r1.variantKey.set('LEAKED', 1);
+  const r2 = sel.matchElement(el);
+  assert.deepEqual([...r2.templateId], [1, 2], '突变返回的 templateId 不得污染内部 entry 与后续结果');
+  assert.equal(r2.templateSourceId.getTime(), 1000, '突变返回的 templateSourceId 不得污染内部 entry 与后续结果');
+  assert.equal(r2.variantKey.has('LEAKED'), false, '突变返回的 variantKey 不得污染内部 entry 与后续结果');
+  assert.equal(r2.template.variantKey.has('LEAKED'), false, '突变返回的 variantKey 不得污染后续 template');
+  assert.deepEqual([...r2.template.templateId], [1, 2]);
+  assert.equal(r2.template.templateSourceId.getTime(), 1000);
+
+  const stateShape = computeShapeKeys('<div class="box is-active"><b>1</b></div>');
+  const variantEntry = {
+    templateId: 'variant-map',
+    templateSourceId: 'src/vm.ts:1:1',
+    componentShapeKey: 'cs_00000000000000bb',
+    tagShapeKey: stateShape.tagShapeKey,
+    variants: [{ variantKey: new Map([['nested', 1]]), componentShapeKey: stateShape.componentShapeKey }],
+  };
+  const variantSel = createTemplateSelector({ registryEntries: [variantEntry] });
+  const vr1 = variantSel.matchElement({ html: '<div class="box is-active"><b>1</b></div>' });
+  assert.equal(vr1.matched, true);
+  assert.equal(vr1.matchTier, 'componentVariant');
+  assert.deepEqual([...vr1.variantKey.entries()], [['nested', 1]]);
+  vr1.variantKey.set('LEAKED', 1);
+  vr1.variantKey.set('LEAKED2', 1);
+  const vr2 = variantSel.matchElement({ html: '<div class="box is-active"><b>1</b></div>' });
+  assert.equal(vr2.variantKey.has('LEAKED'), false, '突变嵌套变体 variantKey 不得污染内部 entry');
+  assert.equal(vr2.variantKey.has('LEAKED2'), false);
+  assert.equal(vr2.template.variants[0].variantKey.has('LEAKED'), false, '突变嵌套变体 variantKey 不得污染后续 template');
+
+  const downgradeEntry = {
+    templateId: new Uint8Array([7]),
+    templateSourceId: new Date(2000),
+    componentShapeKey: shape.componentShapeKey,
+    tagShapeKey: shape.tagShapeKey,
+    variantKey: new Map([['downgrade', 1]]),
+    intrinsicWidthIsolation: false,
+    supportedSlotTypes: ['text'],
+    textSlotCount: 1,
+  };
+  const downgradeSel = createTemplateSelector({ registryEntries: [downgradeEntry] });
+  const downgradeEl = { tagName: 'span', html: '<span class="num">1</span>', textSlots: ['only'] };
+  const d1 = downgradeSel.matchElement(downgradeEl, { context: { target: 'text' } });
+  assert.equal(d1.matched, true);
+  assert.equal(d1.tier, 2);
+  assert.equal(d1.downgradeReason, 'l1-not-admitted');
+  assert.deepEqual([...d1.templateId], [7]);
+  assert.equal(d1.templateSourceId.getTime(), 2000);
+  assert.deepEqual([...d1.variantKey.entries()], [['downgrade', 1]]);
+  d1.templateId[0] = 99;
+  d1.templateSourceId.setTime(0);
+  d1.variantKey.set('LEAKED', 1);
+  const d2 = downgradeSel.matchElement(downgradeEl, { context: { target: 'text' } });
+  assert.deepEqual([...d2.templateId], [7], '降级分支返回的 templateId 不得污染内部 entry');
+  assert.equal(d2.templateSourceId.getTime(), 2000, '降级分支返回的 templateSourceId 不得污染内部 entry');
+  assert.equal(d2.variantKey.has('LEAKED'), false, '降级分支返回的 variantKey 不得污染内部 entry');
+  assert.equal(d2.template.variantKey.has('LEAKED'), false);
+});
+
+test('M200 r3 对抗回归：仅对象/顶层/symbol 键序不同的候选，反转注册序后返回 template 一致', () => {
+  const shape = computeShapeKeys('<span class="num">1</span>');
+  const el = { tagName: 'span', html: '<span class="num">1</span>' };
+  const mkBase = () => ({
+    templateId: 'key-order-entry',
+    templateSourceId: 'src/ko.ts:1:1',
+    componentShapeKey: shape.componentShapeKey,
+    tagShapeKey: shape.tagShapeKey,
+    variantKeys: ['default'],
+    extra: { a: 1, b: 2 },
+  });
+  const matchBothOrders = (a, b) => ({
+    fwd: createTemplateSelector({ registryEntries: [a, b] }).matchElement(el),
+    rev: createTemplateSelector({ registryEntries: [b, a] }).matchElement(el),
+  });
+
+  const nestedPair = matchBothOrders(
+    mkBase(),
+    { ...mkBase(), extra: { b: 2, a: 1 } },
+  );
+  assert.equal(nestedPair.fwd.matched, true);
+  assert.equal(nestedPair.rev.matched, true);
+  assert.deepEqual(Object.keys(nestedPair.fwd.template.extra), ['a', 'b']);
+  assert.equal(
+    JSON.stringify(nestedPair.fwd.template),
+    JSON.stringify(nestedPair.rev.template),
+    '仅 extra 对象键序不同不得随注册顺序翻转返回的 template',
+  );
+
+  const reorderTop = (source, order) => {
+    const out = {};
+    for (const key of order) out[key] = source[key];
+    return out;
+  };
+  const topPair = matchBothOrders(
+    mkBase(),
+    reorderTop(mkBase(), ['variantKeys', 'extra', 'tagShapeKey', 'componentShapeKey', 'templateSourceId', 'templateId']),
+  );
+  assert.equal(
+    JSON.stringify(topPair.fwd.template),
+    JSON.stringify(topPair.rev.template),
+    '仅顶层 entry 键序不同不得随注册顺序翻转返回的 template',
+  );
+
+  const symFirst = Symbol('order-first');
+  const symSecond = Symbol('order-second');
+  const withSymbols = (reverse) => {
+    const entry = mkBase();
+    if (reverse) {
+      entry[symSecond] = 'S2';
+      entry[symFirst] = 'S1';
+    } else {
+      entry[symFirst] = 'S1';
+      entry[symSecond] = 'S2';
+    }
+    return entry;
+  };
+  const symPair = matchBothOrders(withSymbols(false), withSymbols(true));
+  assert.equal(symPair.fwd.matched, true);
+  assert.equal(symPair.rev.matched, true);
+  assert.deepEqual(
+    Reflect.ownKeys(symPair.rev.template),
+    Reflect.ownKeys(symPair.fwd.template),
+    '仅 symbol 键序不同不得随注册顺序翻转返回 template 的 symbol 键序',
+  );
+});
+
+test('M200 r3 对抗回归：Map/Set 插入序、RegExp.lastIndex 与共享子树结构不得随注册顺序翻转', () => {
+  const shape = computeShapeKeys('<span class="num">1</span>');
+  const el = { tagName: 'span', html: '<span class="num">1</span>' };
+  const mk = (extra) => ({
+    templateId: '',
+    componentShapeKey: shape.componentShapeKey,
+    tagShapeKey: shape.tagShapeKey,
+    variantKeys: ['default'],
+    ...extra,
+  });
+  const matchBothOrders = (a, b) => ({
+    fwd: createTemplateSelector({ registryEntries: [a, b] }).matchElement(el),
+    rev: createTemplateSelector({ registryEntries: [b, a] }).matchElement(el),
+  });
+
+  const mapPair = matchBothOrders(
+    mk({ extra: new Map([['a', 1], ['b', 2]]) }),
+    mk({ extra: new Map([['b', 2], ['a', 1]]) }),
+  );
+  assert.equal(mapPair.fwd.matched, true);
+  assert.equal(mapPair.rev.matched, true);
+  assert.deepEqual(
+    [...mapPair.rev.template.extra.entries()],
+    [...mapPair.fwd.template.extra.entries()],
+    '仅 Map 插入序不同不得随注册顺序翻转返回表示',
+  );
+
+  const setPair = matchBothOrders(
+    mk({ extra: new Set(['a', 'b']) }),
+    mk({ extra: new Set(['b', 'a']) }),
+  );
+  assert.equal(setPair.fwd.matched, true);
+  assert.equal(setPair.rev.matched, true);
+  assert.deepEqual(
+    [...setPair.rev.template.extra],
+    [...setPair.fwd.template.extra],
+    '仅 Set 插入序不同不得随注册顺序翻转返回表示',
+  );
+
+  const mkRe = (lastIndex) => {
+    const re = /a/g;
+    re.lastIndex = lastIndex;
+    return mk({ extra: re });
+  };
+  const rePair = matchBothOrders(mkRe(1), mkRe(2));
+  assert.equal(rePair.fwd.matched, true);
+  assert.equal(rePair.rev.matched, true);
+  assert.equal(
+    rePair.rev.template.extra.lastIndex,
+    rePair.fwd.template.extra.lastIndex,
+    '仅 RegExp.lastIndex 不同不得随注册顺序翻转返回表示',
+  );
+
+  const shared = { v: 1 };
+  const dagPair = matchBothOrders(
+    mk({ extra: { x: shared, y: shared } }),
+    mk({ extra: { x: { v: 1 }, y: { v: 1 } } }),
+  );
+  assert.equal(dagPair.fwd.matched, true);
+  assert.equal(dagPair.rev.matched, true);
+  assert.equal(
+    dagPair.rev.template.extra.x === dagPair.rev.template.extra.y,
+    dagPair.fwd.template.extra.x === dagPair.fwd.template.extra.y,
+    '共享子树 vs 独立子树的别名结构不得随注册顺序翻转',
+  );
+});

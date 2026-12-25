@@ -191,3 +191,26 @@ test('M131 对抗回归：嵌套非有限数/-0/Date/RegExp/符号键不碰撞',
   assert.equal(viaNormalize.get({ x: Infinity }), undefined, 'normalizeKey 路径同样区分 NaN/Infinity');
   assert.equal(viaNormalize.get({ x: NaN }), 'nan-val');
 });
+
+test('M200 补强：has() 不刷新 LRU 使用顺序（仅 get/set 刷新）', () => {
+  const cache = createMatchCache({ maxEntries: 3 });
+  cache.set('a', 'A');
+  cache.set('b', 'B');
+  cache.set('c', 'C');
+  assert.equal(cache.has('a'), true);
+  cache.set('d', 'D');
+  assert.equal(cache.has('a'), false, 'has() 未刷新顺序时 a 仍是最久未访问项，应被驱逐');
+  assert.equal(cache.has('b'), true);
+  assert.deepEqual(cache.stats(), { hits: 0, misses: 0, evictions: 1, size: 3 });
+});
+
+test('M200 补强：normalizeKey 返回对象时按规范化结构同键；循环键经 normalizeKey 诚实抛 TypeError', () => {
+  const byId = createMatchCache({ normalizeKey: (k) => ({ id: k.id }) });
+  byId.set({ id: 7, tag: 'x' }, 'V2');
+  assert.equal(byId.get({ tag: 'y', id: 7 }), 'V2', 'normalizeKey 归一后的对象应按结构同键命中');
+
+  const identity = createMatchCache({ normalizeKey: (k) => k });
+  const circular = {};
+  circular.self = circular;
+  assert.throws(() => identity.set(circular, 1), TypeError);
+});
