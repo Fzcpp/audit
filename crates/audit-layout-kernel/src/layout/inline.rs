@@ -457,13 +457,7 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
             template.descent = (if line_box_height > 0.0 { line_box_height } else { strut }) - line_ascent;
         }
         if let Some(first) = first_line {
-            let first_item = self.first_text_item(first, first_strut);
-            template.first = Some(FirstLineMetrics {
-                width: first_item.width,
-                ascent: first_item.ascent,
-                descent: first_item.descent,
-                line_metrics: first_item.line_metrics,
-            });
+            self.apply_first_line_to_template(&mut template, first, first_strut);
         }
         if crate::layout::INLINE_BOX_FLEX_FAST {
             if crate::layout::WASM_BODY4_FAST && text.is_ascii() {
@@ -546,82 +540,7 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
                 }
                 return;
             }
-            let has_first = template.first.is_some();
-            let first_advances = if has_first { first_line.and_then(|first| first.advances.as_deref()) } else { None };
-            let mut start_original = 0usize;
-            let mut unit_space = false;
-            let mut width = 0.0f32;
-            let mut first_width = 0.0f32;
-            let mut open = false;
-            let mut prev: Option<char> = None;
-            let mut total = 0usize;
-            let mut prev_emitted_space = false;
-            for (index, raw_ch) in text.chars().enumerate() {
-                total = index + 1;
-                if raw_ch == '\r' { continue; }
-                let raw_space = if crate::layout::WASM_BODY3_FAST { char_is_whitespace_fast(raw_ch) } else { raw_ch.is_whitespace() };
-                let mut ch = raw_ch;
-                if raw_space && !preserve {
-                    if prev_emitted_space { continue; }
-                    prev_emitted_space = true;
-                    ch = ' ';
-                } else {
-                    prev_emitted_space = false;
-                }
-                let advance = advances.get(index).copied().unwrap_or(0.0);
-                let first_advance = if has_first {
-                    match first_advances {
-                        Some(list) => list.get(index).copied().unwrap_or(advance),
-                        None => advance,
-                    }
-                } else {
-                    0.0
-                };
-                if ch == '\n' && preserve {
-                    if open && index > start_original {
-                        push_unit(items, &template, run, offset, start_original, index, width, first_width, unit_space, strut);
-                    }
-                    let mut forced = template.clone();
-                    forced.run = Some(run);
-                    forced.start = offset + index;
-                    forced.end = offset + index;
-                    forced.width = 0.0;
-                    if let Some(first) = forced.first.as_mut() { first.width = 0.0; }
-                    forced.force_break = true;
-                    items.push(forced);
-                    open = false;
-                    width = 0.0;
-                    first_width = 0.0;
-                    prev = None;
-                    start_original = index + 1;
-                    unit_space = false;
-                    continue;
-                }
-                let space = raw_space;
-                let breakable = match prev {
-                    Some(previous) => if crate::layout::WASM_BODY3_FAST { can_break_between_fast(previous, ch) } else { can_break_between(previous, ch) },
-                    None => false,
-                };
-                if open && breakable {
-                    push_unit(items, &template, run, offset, start_original, index, width, first_width, unit_space, strut);
-                    start_original = index;
-                    unit_space = space;
-                    width = 0.0;
-                    first_width = 0.0;
-                } else if !open {
-                    start_original = index;
-                    unit_space = space;
-                    width = 0.0;
-                    first_width = 0.0;
-                }
-                open = true;
-                width += advance;
-                if has_first { first_width += first_advance; }
-                prev = Some(ch);
-            }
-            if open {
-                push_unit(items, &template, run, offset, start_original, total, width, first_width, unit_space, strut);
-            }
+            self.push_text_units_non_ascii(items, &template, run, text, advances, first_line, offset, preserve, strut);
             return;
         }
         let first_advances = first_line.and_then(|first| first.advances.as_deref());
@@ -697,6 +616,111 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
         }
     }
 
+    /// M351：::first-line 模板冷路径助手（241-node 冷场景无首行样式）。
+    #[inline(never)]
+    fn apply_first_line_to_template(&self, template: &mut InlineItem, first: &FirstLineText, first_strut: f32) {
+        let first_item = self.first_text_item(first, first_strut);
+        template.first = Some(FirstLineMetrics {
+            width: first_item.width,
+            ascent: first_item.ascent,
+            descent: first_item.descent,
+            line_metrics: first_item.line_metrics,
+        });
+    }
+
+    /// M351：非 ASCII 文本切单元冷路径助手（241-node 冷场景全为 ASCII）。
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn push_text_units_non_ascii(
+        &self,
+        items: &mut Vec<InlineItem>,
+        template: &InlineItem,
+        run: usize,
+        text: &str,
+        advances: &[f32],
+        first_line: Option<&FirstLineText>,
+        offset: usize,
+        preserve: bool,
+        strut: f32,
+    ) {
+        let has_first = template.first.is_some();
+        let first_advances = if has_first { first_line.and_then(|first| first.advances.as_deref()) } else { None };
+        let mut start_original = 0usize;
+        let mut unit_space = false;
+        let mut width = 0.0f32;
+        let mut first_width = 0.0f32;
+        let mut open = false;
+        let mut prev: Option<char> = None;
+        let mut total = 0usize;
+        let mut prev_emitted_space = false;
+        for (index, raw_ch) in text.chars().enumerate() {
+            total = index + 1;
+            if raw_ch == '\r' { continue; }
+            let raw_space = if crate::layout::WASM_BODY3_FAST { char_is_whitespace_fast(raw_ch) } else { raw_ch.is_whitespace() };
+            let mut ch = raw_ch;
+            if raw_space && !preserve {
+                if prev_emitted_space { continue; }
+                prev_emitted_space = true;
+                ch = ' ';
+            } else {
+                prev_emitted_space = false;
+            }
+            let advance = advances.get(index).copied().unwrap_or(0.0);
+            let first_advance = if has_first {
+                match first_advances {
+                    Some(list) => list.get(index).copied().unwrap_or(advance),
+                    None => advance,
+                }
+            } else {
+                0.0
+            };
+            if ch == '\n' && preserve {
+                if open && index > start_original {
+                    push_unit(items, template, run, offset, start_original, index, width, first_width, unit_space, strut);
+                }
+                let mut forced = template.clone();
+                forced.run = Some(run);
+                forced.start = offset + index;
+                forced.end = offset + index;
+                forced.width = 0.0;
+                if let Some(first) = forced.first.as_mut() { first.width = 0.0; }
+                forced.force_break = true;
+                items.push(forced);
+                open = false;
+                width = 0.0;
+                first_width = 0.0;
+                prev = None;
+                start_original = index + 1;
+                unit_space = false;
+                continue;
+            }
+            let space = raw_space;
+            let breakable = match prev {
+                Some(previous) => if crate::layout::WASM_BODY3_FAST { can_break_between_fast(previous, ch) } else { can_break_between(previous, ch) },
+                None => false,
+            };
+            if open && breakable {
+                push_unit(items, template, run, offset, start_original, index, width, first_width, unit_space, strut);
+                start_original = index;
+                unit_space = space;
+                width = 0.0;
+                first_width = 0.0;
+            } else if !open {
+                start_original = index;
+                unit_space = space;
+                width = 0.0;
+                first_width = 0.0;
+            }
+            open = true;
+            width += advance;
+            if has_first { first_width += first_advance; }
+            prev = Some(ch);
+        }
+        if open {
+            push_unit(items, template, run, offset, start_original, total, width, first_width, unit_space, strut);
+        }
+    }
+
 
     /// 行内格式化上下文（IFC）。
     ///
@@ -756,6 +780,263 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
         floats: &[FloatBox],
     ) -> f32 {
         self.inline_fill_entries(index, cx, cy, cw, ch, font, base, true, floats, None, false, false)
+    }
+
+    /// M351：前进占位文本段冷路径助手（241-node 冷场景 advance_only 全为 false）。
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn push_advance_only_text_entry(
+        &self,
+        items: &mut Vec<InlineItem>,
+        width: f32,
+        ascent: f32,
+        descent: f32,
+        strut: f32,
+        natural: Option<f32>,
+        strut_ascent: f32,
+        line_ascent: f32,
+        line_box_height: f32,
+    ) {
+        let mut item = self.inline_text_item(width, ascent, descent, strut, natural, strut_ascent);
+        if line_ascent > 0.0 {
+            item.ascent = line_ascent;
+            item.descent = (if line_box_height > 0.0 { line_box_height } else { strut }) - line_ascent;
+        }
+        item.run = None;
+        items.push(item);
+    }
+
+    /// M351：缺逐字符步进的原子文本段冷路径助手（241-node 冷场景文本段都有 advances）。
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn push_atomic_text_entry(
+        &mut self,
+        index: usize,
+        font_size: f32,
+        items: &mut Vec<InlineItem>,
+        run: usize,
+        width: f32,
+        ascent: f32,
+        descent: f32,
+        trim_width: Option<f32>,
+        strut: f32,
+        strut_ascent: f32,
+        natural: Option<f32>,
+        text: Option<&str>,
+        line_ascent: f32,
+        line_box_height: f32,
+        first_line_opt: Option<&FirstLineText>,
+        first_strut_line: f32,
+        first_ascent: f32,
+        first_descent: f32,
+        offset: usize,
+    ) {
+        // 纯空白文本段（span 之间的换行缩进）：它没有墨迹，只推进游标。
+        let blank_text = text.map(|value| value.trim().is_empty()).unwrap_or(false);
+        let mut item = self.inline_text_item(width, ascent, descent, strut, natural, strut_ascent);
+        if line_ascent > 0.0 {
+            item.ascent = line_ascent;
+            item.descent = (if line_box_height > 0.0 { line_box_height } else { strut }) - line_ascent;
+        }
+        // 纯空白段（span 之间的换行缩进）：平台给的 ascent/descent 是 0/0，
+        // 走半行距公式会得到 (strut/2, strut/2)，再和 strut 自身的上沿 68
+        // 取 max，行盒就涨成 68+40.32=108.32（该是 80.64）。
+        // 空白段对行盒的贡献就是容器 strut 本身。
+        item.is_space = (trim_width == Some(0.0) || blank_text) && width > 0.0;
+        item.space = item.is_space;
+        if item.is_space {
+            // 用**容器**的 strut 上沿：空白段自己的 strutAscent 常缺（没有墨迹），
+            // 拿 0.8*strut 兜底会和容器上沿 68 取 max，行盒仍多出 3.5px。
+            let (sa, _) = self.strut_of(index, font_size);
+            item.ascent = if sa > 0.0 { sa } else { strut * 0.8 };
+            item.descent = strut - item.ascent;
+            item.line_metrics = Some((item.ascent, item.descent));
+        }
+        if let Some(first) = first_line_opt {
+            let first_item = self.first_text_item(first, first_strut_line);
+            let space = item.is_space;
+            item.first = Some(FirstLineMetrics {
+                width: first.width,
+                ascent: if space { first_ascent } else { first_item.ascent },
+                descent: if space { first_descent } else { first_item.descent },
+                line_metrics: if space {
+                    Some((first_ascent, first_descent))
+                } else {
+                    first_item.line_metrics
+                },
+            });
+        }
+        item.run = Some(run);
+        item.start = offset;
+        item.end = offset;
+        items.push(item);
+    }
+
+    /// M351：inline 序列里的元素条目冷路径助手（241-node 冷场景只有文本条目）。
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn push_inline_element_entry(
+        &mut self,
+        path: &str,
+        text_only: bool,
+        cw: f32,
+        ch: f32,
+        font_size: f32,
+        base: Option<[f32; 4]>,
+        items: &mut Vec<InlineItem>,
+    ) {
+        if text_only {
+            return;
+        }
+        let Some(kid) = self.nodes.lookup_path(path) else { return; };
+        if crate::layout::WASM_BODY6_FAST {
+            let kid_style = self.style_of(kid);
+            if kid_style.is_display_none() || kid_style.is_out_of_flow() { return; }
+            if !kid_style.is_inline_display() { return; }
+        } else {
+            if self.is_display_none(kid) || self.is_out_of_flow(kid) {
+                return;
+            }
+            if !self.is_inline_display(kid) {
+                return;
+            }
+        }
+        // <br> 是**强制换行**：它把当前行封掉，后面的内容另起一行。
+        // 不认它时两句话接成一长串（羊了个羊的提示行差 8142px）。
+        let mut item = self.inline_element_item(kid, cw, ch, font_size, base);
+        if self.nodes.tag(kid) == "br" {
+            item.force_break = true;
+        }
+        items.push(item);
+    }
+
+    /// M351：无 inline 序列时的退路冷路径助手（自身文本 + inline 子盒）。
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn inline_fill_fallback_items(
+        &mut self,
+        index: usize,
+        text_only: bool,
+        strut: f32,
+        font_size: f32,
+        cw: f32,
+        ch: f32,
+        base: Option<[f32; 4]>,
+        items: &mut Vec<InlineItem>,
+    ) {
+        if let Some(metrics) = self.nodes.text_metrics(index).cloned() {
+            let mut item = self.inline_text_item(metrics.width, metrics.ascent, metrics.descent, strut, metrics.normal_line_height, metrics.strut_ascent);
+            item.run = Some(0);
+            items.push(item);
+        }
+        for kid in self.kids_of(index).iter().copied() {
+            if text_only {
+                break;
+            }
+            if crate::layout::WASM_BODY2_FAST {
+                let kid_style = self.style_of(kid);
+                if kid_style.is_display_none() || kid_style.is_out_of_flow() {
+                    continue;
+                }
+                if !kid_style.is_inline_display() {
+                    continue;
+                }
+            } else {
+                if self.is_display_none(kid) || self.is_out_of_flow(kid) {
+                    continue;
+                }
+                if !self.is_inline_display(kid) {
+                    continue;
+                }
+            }
+            let mut item = self.inline_element_item(kid, cw, ch, font_size, base);
+            if self.nodes.tag(kid) == "br" {
+                item.force_break = true;
+            }
+            items.push(item);
+        }
+    }
+
+    /// M351：行内元素子盒落位冷路径助手（241-node 冷场景行内项全是文本单元，index=None）。
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn place_inline_element(
+        &mut self,
+        kid: usize,
+        item: &InlineItem,
+        cursor: f32,
+        cw: f32,
+        ch: f32,
+        font_size: f32,
+        base: Option<[f32; 4]>,
+        line_top: f32,
+        ascent: f32,
+        line_height: f32,
+        x_height: f32,
+    ) {
+        let height = item.ascent + item.descent;
+        let offset = match item_valign_kind(item) {
+            VALIGN_MIDDLE => ascent - (height / 2.0 + x_height / 2.0),
+            VALIGN_TOP => 0.0,
+            VALIGN_BOTTOM => line_height - height,
+            _ => ascent - item.ascent,
+        };
+        // offset 对齐的是外边距盒顶；layout_box 的位置是边框盒顶，要加回 margin-top。
+        let y = line_top + offset + item.margin_top;
+        let content_w = (item.width - self.intrinsic_chrome(kid, cw, font_size)).max(0.0);
+        self.layout_box(kid, cursor, y, cw, ch, font_size, base, Some((content_w, None)), &[]);
+        // 行内盒对外报的是**字体盒**（ascent + descent）再套上内边距与边框，不是内容盒：
+        // Chrome 的 client rect 对 inline 元素就是各片段字体盒的并集；line-height 只决定
+        // 行盒，不决定这个盒自己的高度（gradient-text 的 .tag 因此差 4px）。
+        let is_inline_box = if crate::layout::WASM_BODY3_FAST {
+            self.style_of(kid).is_display_inline_exact()
+        } else {
+            self.display_of(kid) == "inline"
+        };
+        if is_inline_box {
+            if let Some(metrics) = self.nodes.text_metrics(kid).cloned() {
+                let kid_style = self.style_of(kid);
+                let kid_font = if crate::layout::WASM_BODY3_FAST { self.font_size_for(kid_style, font_size) } else { self.font_size_of(kid, font_size) };
+                let padding = self.padding_edges(kid, &kid_style, cw, kid_font);
+                let border = self.border_edges(kid, &kid_style, cw, kid_font);
+                let content_top = y + item.ascent - metrics.ascent;
+                let content_h = metrics.ascent + metrics.descent;
+                let content_x = cursor + border.left + padding.left;
+                if let Some(entry) = self.out[kid].as_mut() {
+                    entry.rect = [
+                        cursor,
+                        content_top - border.top - padding.top,
+                        content_w + padding.horizontal() + border.horizontal(),
+                        content_h + padding.vertical() + border.vertical(),
+                    ];
+                    entry.content = [content_x, content_top, content_w, content_h];
+                }
+            }
+        }
+        // <br>：Chrome 报的是行尾处「宽 0、高为字体盒」的盒子，垂直居中在本行的行盒里，
+        // 不是它自己排出来的内容盒（12px + line-height 1.6 时是 16 高、下沉 1.575）。
+        if self.nodes.tag(kid) == "br" {
+            let kid_font = self.font_size_of(kid, font_size);
+            let (font_ascent, font_descent) = match self.nodes.font_metrics(kid) {
+                Some(metrics) => (metrics.ascent, metrics.descent),
+                None => (kid_font * 0.8, kid_font * 0.2),
+            };
+            let font_box = if font_ascent + font_descent > 0.0 {
+                font_ascent + font_descent
+            } else {
+                kid_font
+            };
+            // Chrome aligns the zero-width <br> box on the line baseline, not
+            // centered in the line box: normal line-height rows offset it by
+            // (line ascent - font ascent), while the old centering formula was
+            // 1px off when the primary strut differed from fallback metrics.
+            let _ = (line_height, font_box);
+            let br_y = line_top + ascent - font_ascent;
+            if let Some(entry) = self.out[kid].as_mut() {
+                entry.rect = [cursor, br_y, 0.0, font_box];
+                entry.content = [cursor, br_y, 0.0, font_box];
+            }
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -881,138 +1162,41 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
                 match entry {
                     InlineEntry::Text { width, ascent, descent, normal_line_height, trim_width, strut_ascent, text, text_offset, advances, natural_line_height, line_ascent, line_box_height, advance_only, first_line: first_line_opt } => {
                         let offset = (*text_offset).unwrap_or(0);
+                        // 字身自然高：按这段真实文本量出来的那个（缺口就退回 normal 行高）。
+                        let natural = natural_line_height.or(*normal_line_height);
                         if *advance_only {
                             // 生成内容占位：只推进游标，不发行盒（伪元素盒由判定口径侧直接量）。
-                            let mut item = self.inline_text_item(*width, *ascent, *descent, strut, natural_line_height.or(*normal_line_height), *strut_ascent);
-                            if *line_ascent > 0.0 {
-                                item.ascent = *line_ascent;
-                                item.descent = (if *line_box_height > 0.0 { *line_box_height } else { strut }) - *line_ascent;
-                            }
-                            item.run = None;
-                            items.push(item);
+                            self.push_advance_only_text_entry(
+                                &mut items, *width, *ascent, *descent, strut, natural, *strut_ascent,
+                                *line_ascent, *line_box_height,
+                            );
                             continue;
                         }
                         let units = advances.as_ref().filter(|list| !list.is_empty());
-                        // 纯空白文本段（span 之间的换行缩进）：它没有墨迹，只推进游标。
-                        let blank_text = if crate::layout::WASM_BODY5_FAST {
-                            false
-                        } else {
-                            text.as_deref().map(|value| value.trim().is_empty()).unwrap_or(false)
-                        };
-                        // 字身自然高：按这段真实文本量出来的那个（缺口就退回 normal 行高）。
-                        let natural = natural_line_height.or(*normal_line_height);
                         match (text.as_deref(), units) {
                             (Some(value), Some(list)) if !value.is_empty() => {
                                 self.push_text_units(&mut items, run, value, list, first_line_opt.as_ref(), first_strut_line, offset, *ascent, *descent, natural, strut, *strut_ascent, preserve, *line_ascent, *line_box_height);
                             }
                             _ => {
                                 // 没有逐字符步进：整段当原子项（断点由外面保证）。
-                                let blank_text = if crate::layout::WASM_BODY5_FAST {
-                                    text.as_deref().map(|value| value.trim().is_empty()).unwrap_or(false)
-                                } else {
-                                    blank_text
-                                };
-                                let mut item = self.inline_text_item(*width, *ascent, *descent, strut, natural, *strut_ascent);
-                                if *line_ascent > 0.0 {
-                                    item.ascent = *line_ascent;
-                                    item.descent = (if *line_box_height > 0.0 { *line_box_height } else { strut }) - *line_ascent;
-                                }
-                                // 纯空白段（span 之间的换行缩进）：平台给的 ascent/descent 是 0/0，
-                                // 走半行距公式会得到 (strut/2, strut/2)，再和 strut 自身的上沿 68
-                                // 取 max，行盒就涨成 68+40.32=108.32（该是 80.64）。
-                                // 空白段对行盒的贡献就是容器 strut 本身。
-                                item.is_space = (*trim_width == Some(0.0) || blank_text) && *width > 0.0;
-                                item.space = item.is_space;
-                                if item.is_space {
-                                    // 用**容器**的 strut 上沿：空白段自己的 strutAscent 常缺（没有墨迹），
-                                    // 拿 0.8*strut 兜底会和容器上沿 68 取 max，行盒仍多出 3.5px。
-                                    let (sa, _) = self.strut_of(index, font_size);
-                                    item.ascent = if sa > 0.0 { sa } else { strut * 0.8 };
-                                    item.descent = strut - item.ascent;
-                                    item.line_metrics = Some((item.ascent, item.descent));
-                                }
-                                if let Some(first) = first_line_opt.as_ref() {
-                                    let first_item = self.first_text_item(first, first_strut_line);
-                                    let space = item.is_space;
-                                    item.first = Some(FirstLineMetrics {
-                                        width: first.width,
-                                        ascent: if space { first_ascent } else { first_item.ascent },
-                                        descent: if space { first_descent } else { first_item.descent },
-                                        line_metrics: if space {
-                                            Some((first_ascent, first_descent))
-                                        } else {
-                                            first_item.line_metrics
-                                        },
-                                    });
-                                }
-                                item.run = Some(run);
-                                item.start = offset;
-                                item.end = offset;
-                                items.push(item);
+                                self.push_atomic_text_entry(
+                                    index, font_size, &mut items, run, *width, *ascent, *descent,
+                                    *trim_width, strut, *strut_ascent, natural, text.as_deref(),
+                                    *line_ascent, *line_box_height, first_line_opt.as_ref(), first_strut_line,
+                                    first_ascent, first_descent, offset,
+                                );
                             }
                         }
                         run += 1;
                     }
                     InlineEntry::Element { path } => {
-                        if text_only {
-                            continue;
-                        }
-                        let Some(kid) = self.nodes.lookup_path(path.as_str()) else { continue; };
-                        if crate::layout::WASM_BODY6_FAST {
-                            let kid_style = self.style_of(kid);
-                            if kid_style.is_display_none() || kid_style.is_out_of_flow() { continue; }
-                            if !kid_style.is_inline_display() { continue; }
-                        } else {
-                            if self.is_display_none(kid) || self.is_out_of_flow(kid) {
-                                continue;
-                            }
-                            if !self.is_inline_display(kid) {
-                                continue;
-                            }
-                        }
-                        // <br> 是**强制换行**：它把当前行封掉，后面的内容另起一行。
-                        // 不认它时两句话接成一长串（羊了个羊的提示行差 8142px）。
-                        let mut item = self.inline_element_item(kid, cw, ch, font_size, base);
-                        if self.nodes.tag(kid) == "br" {
-                            item.force_break = true;
-                        }
-                        items.push(item);
+                        self.push_inline_element_entry(path.as_str(), text_only, cw, ch, font_size, base, &mut items);
                     }
                 }
             }
         } else {
             // 退路：没有 inline 序列时用「自身文本 + inline 子盒」。
-            if let Some(metrics) = self.nodes.text_metrics(index).cloned() {
-                let mut item = self.inline_text_item(metrics.width, metrics.ascent, metrics.descent, strut, metrics.normal_line_height, metrics.strut_ascent);
-                item.run = Some(0);
-                items.push(item);
-            }
-            for kid in self.kids_of(index).iter().copied() {
-                if text_only {
-                    break;
-                }
-                if crate::layout::WASM_BODY2_FAST {
-                    let kid_style = self.style_of(kid);
-                    if kid_style.is_display_none() || kid_style.is_out_of_flow() {
-                        continue;
-                    }
-                    if !kid_style.is_inline_display() {
-                        continue;
-                    }
-                } else {
-                    if self.is_display_none(kid) || self.is_out_of_flow(kid) {
-                        continue;
-                    }
-                    if !self.is_inline_display(kid) {
-                        continue;
-                    }
-                }
-                let mut item = self.inline_element_item(kid, cw, ch, font_size, base);
-                if self.nodes.tag(kid) == "br" {
-                    item.force_break = true;
-                }
-                items.push(item);
-            }
+            self.inline_fill_fallback_items(index, text_only, strut, font_size, cw, ch, base, &mut items);
         }
 
         // 装行：单元级贪心。空白单元不参与「这一行是否超宽」，行首行尾的空白要裁掉。
@@ -1229,69 +1413,9 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
                 let item = &items[*slot];
                 cursor += item.margin_left;
                 if let Some(kid) = item.index {
-                    let height = item.ascent + item.descent;
-                    let offset = match item_valign_kind(item) {
-                        VALIGN_MIDDLE => ascent - (height / 2.0 + x_height / 2.0),
-                        VALIGN_TOP => 0.0,
-                        VALIGN_BOTTOM => line_height - height,
-                        _ => ascent - item.ascent,
-                    };
-                    // offset 对齐的是外边距盒顶；layout_box 的位置是边框盒顶，要加回 margin-top。
-                    let y = line_top + offset + item.margin_top;
-                    let content_w = (item.width - self.intrinsic_chrome(kid, cw, font_size)).max(0.0);
-                    self.layout_box(kid, cursor, y, cw, ch, font_size, base, Some((content_w, None)), &[]);
-                    // 行内盒对外报的是**字体盒**（ascent + descent）再套上内边距与边框，不是内容盒：
-                    // Chrome 的 client rect 对 inline 元素就是各片段字体盒的并集；line-height 只决定
-                    // 行盒，不决定这个盒自己的高度（gradient-text 的 .tag 因此差 4px）。
-                    let is_inline_box = if crate::layout::WASM_BODY3_FAST {
-                        self.style_of(kid).is_display_inline_exact()
-                    } else {
-                        self.display_of(kid) == "inline"
-                    };
-                    if is_inline_box {
-                        if let Some(metrics) = self.nodes.text_metrics(kid).cloned() {
-                            let kid_style = self.style_of(kid);
-                            let kid_font = if crate::layout::WASM_BODY3_FAST { self.font_size_for(kid_style, font_size) } else { self.font_size_of(kid, font_size) };
-                            let padding = self.padding_edges(kid, &kid_style, cw, kid_font);
-                            let border = self.border_edges(kid, &kid_style, cw, kid_font);
-                            let content_top = y + item.ascent - metrics.ascent;
-                            let content_h = metrics.ascent + metrics.descent;
-                            let content_x = cursor + border.left + padding.left;
-                            if let Some(entry) = self.out[kid].as_mut() {
-                                entry.rect = [
-                                    cursor,
-                                    content_top - border.top - padding.top,
-                                    content_w + padding.horizontal() + border.horizontal(),
-                                    content_h + padding.vertical() + border.vertical(),
-                                ];
-                                entry.content = [content_x, content_top, content_w, content_h];
-                            }
-                        }
-                    }
-                    // <br>：Chrome 报的是行尾处「宽 0、高为字体盒」的盒子，垂直居中在本行的行盒里，
-                    // 不是它自己排出来的内容盒（12px + line-height 1.6 时是 16 高、下沉 1.575）。
-                    if self.nodes.tag(kid) == "br" {
-                        let kid_font = self.font_size_of(kid, font_size);
-                        let (font_ascent, font_descent) = match self.nodes.font_metrics(kid) {
-                            Some(metrics) => (metrics.ascent, metrics.descent),
-                            None => (kid_font * 0.8, kid_font * 0.2),
-                        };
-                        let font_box = if font_ascent + font_descent > 0.0 {
-                            font_ascent + font_descent
-                        } else {
-                            kid_font
-                        };
-                        // Chrome aligns the zero-width <br> box on the line baseline, not
-                        // centered in the line box: normal line-height rows offset it by
-                        // (line ascent - font ascent), while the old centering formula was
-                        // 1px off when the primary strut differed from fallback metrics.
-                        let _ = (line_height, font_box);
-                        let br_y = line_top + ascent - font_ascent;
-                        if let Some(entry) = self.out[kid].as_mut() {
-                            entry.rect = [cursor, br_y, 0.0, font_box];
-                            entry.content = [cursor, br_y, 0.0, font_box];
-                        }
-                    }
+                    self.place_inline_element(
+                        kid, item, cursor, cw, ch, font_size, base, line_top, ascent, line_height, x_height,
+                    );
                     cursor += item.width + item.margin_right;
                     continue;
                 }
