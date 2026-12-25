@@ -136,7 +136,7 @@ test('⑥ scope guard self-check: isGitPathDirty detects dirty protected files a
   assert.equal(typeof isGitPathDirty(repoRoot, relProbe, 'HEAD'), 'boolean');
 });
 
-test('⑥ own kernel wasm provenance (M267 + M285/r2 + M306-r2 + M314-r2: 565,236 B) and 0 external imports', () => {
+test('⑥ own kernel wasm provenance (M267 + M285/r2 + M306-r2 + M314-r2 + M337: 536,976 B) and 0 external imports', () => {
   const bytes = readOwnWasm();
   // M267 pinned artifact: HashMap pre-sizing (audit_abi.rs register_styles /
   // build_full_session) + [profile.release] codegen-units=1, strip=true.
@@ -243,10 +243,36 @@ test('⑥ own kernel wasm provenance (M267 + M285/r2 + M306-r2 + M314-r2: 565,23
   // FEATURE_PARITY_CASES ('"tnum" 1', '"liga" 0, "kern" on', bare tnum,
   // 007, single-quoted, duplicates, combo extras) — all status=2 / 0 boxes
   // on the broken R1 artifact, status=0 / 2 boxes now.
-  assert.equal(bytes.byteLength, 565236, `audit_layout_kernel.wasm size expected 565236, got ${bytes.byteLength}`);
+  // M337 (cold-path round 4, semantics-preserving only): replaces the two
+  // std stable sorts in audit_abi (sort_children_of / sort_roots, plus the
+  // build_full_session roots order sort) with local stable insertion (<=32)
+  // + out-of-line bottom-up merge helpers, keeping the exact (order,node_id)
+  // and input-order-only stable semantics so the std driftsort family leaves
+  // the touched set; and outlines/splits audit_step + layout_and_write:
+  // apply_delta_isolated/apply_delta_body and store_failed_full marked
+  // #[inline(never)]/#[cold]; step_on_input, build_full_session and
+  // run_layout_source split out; write_output_rows / recycle_frame_buffers
+  // helpers; run_engine width-epoch wrap reset and V1 fixed-slot scan helpers
+  // cold; warm convert_fresh_slots_by_list branch out-of-line. Artifact
+  // 565,236 -> 536,976 B (-28,260 B, -5.0%, still under the 584,723 B budget
+  // and <= 565,236 B); two fresh offline rebuilds byte-identical sha256
+  // f41c2ac7...8e14; exports 23 / imports 0 unchanged. Same harness
+  // (241-node FULL cold mount, --trace-wasm-compilation-times, 1 fresh
+  // process): touched Liftoff functions 129 -> 133; bodysizes 182,231 ->
+  // 176,133 B; V8 codesizes 483,264 -> 463,816 B (-19,448 B, -4.0%;
+  // driftsort_main 624 + drift::sort 6,684 removed, sort_children_of
+  // 1,724 -> 596 + stable_sort_slots_small 904; audit_step cluster 23,308 ->
+  // 21,756 (audit_step 2,012 + step_on_input 3,064 + build_full_session
+  // 16,680); layout_and_write cluster 47,688 -> 37,324 (layout_and_write
+  // 15,408 + run_layout_source 19,676 + write_output_rows 864 +
+  // recycle_frame_buffers 1,376)). 241-box computeKernelBoxReport hash
+  // unchanged 8f3ea1b6...fb83 (29 handles, 194 JSON bytes); cargo test
+  // --offline --locked 63 passed / 0 failed; new Rust sort/step tests +
+  // test/layout-l2-own/m337-cold-path-sort.test.mjs.
+  assert.equal(bytes.byteLength, 536976, `audit_layout_kernel.wasm size expected 536976, got ${bytes.byteLength}`);
   assert.ok(bytes.byteLength <= 584723, `wasm size budget 584723 exceeded: ${bytes.byteLength}`);
   const sha = createHash('sha256').update(bytes).digest('hex');
-  assert.equal(sha, '223ba4bbdbf985c9f355524d6517e4b0938f52554a3d8ce5c7182d96b2aa7866', 'wasm sha256 matches M314-r2 artifact');
+  assert.equal(sha, 'f41c2ac77ad9db08c67e3b149fad6d7d14c07e1bf230bb3df6f1d1de33788e14', 'wasm sha256 matches M337 artifact');
   assert.ok(statSync(OWN_WASM_PATH).isFile());
 });
 

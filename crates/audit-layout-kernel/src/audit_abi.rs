@@ -100,7 +100,7 @@ pub(crate) type FxHashMap<K, V> = HashMap<K, V, FxBuildHasher>;
 pub(crate) type FxHashSet<T> = HashSet<T, FxBuildHasher>;
 
 use crate::layout::{
-    run_layout_source, style_field_index, style_field_key, CacheScratch, CachedSubtree, CompiledStyle,
+    run_layout_source, style_field_index, style_field_key, BoxRecord, CacheScratch, CachedSubtree, CompiledStyle,
     LayoutCache, LayoutSource, StyleRaw, TemplateMode, WASM_BODY10_FAST, WASM_BODY11_FAST,
     STYLE_FIELD_COUNT, WASM_BODY9_FAST,
 };
@@ -401,32 +401,21 @@ impl SessionTree {
     }
 
     fn sort_children_of(&mut self, owner: usize) {
-        let Some(node) = self.slots.get_mut(owner).and_then(|slot| slot.as_mut()) else {
-            return;
+        let count = match self.slots.get(owner).and_then(|slot| slot.as_ref()) {
+            Some(node) => node.children.len(),
+            None => return,
         };
-        let mut kids = std::mem::take(&mut node.children);
-        let count = kids.len();
-        if count > 16 {
-            let slots = &self.slots;
-            kids.sort_by(|a, b| {
-                let sa = slots[*a].as_ref().expect("child slot");
-                let sb = slots[*b].as_ref().expect("child slot");
-                sa.order.cmp(&sb.order).then_with(|| sa.node_id.cmp(&sb.node_id))
-            });
-        } else if count > 1 {
-            for i in 1..count {
-                let mut j = i;
-                while j > 0 {
-                    let (left, right) = (kids[j - 1], kids[j]);
-                    let sa = self.slots[left].as_ref().expect("child slot");
-                    let sb = self.slots[right].as_ref().expect("child slot");
-                    if sa.order < sb.order || (sa.order == sb.order && sa.node_id <= sb.node_id) {
-                        break;
-                    }
-                    kids.swap(j - 1, j);
-                    j -= 1;
-                }
-            }
+        if count < 2 {
+            return;
+        }
+        let mut kids = match self.slots.get_mut(owner).and_then(|slot| slot.as_mut()) {
+            Some(node) => std::mem::take(&mut node.children),
+            None => return,
+        };
+        if count <= LOCAL_SORT_INSERTION_MAX {
+            stable_sort_slots_small(&self.slots, &mut kids);
+        } else {
+            stable_sort_slots_large(&self.slots, &mut kids);
         }
         if let Some(node) = self.slots.get_mut(owner).and_then(|slot| slot.as_mut()) {
             node.children = kids;
@@ -434,12 +423,16 @@ impl SessionTree {
     }
 
     fn sort_roots(&mut self) {
-        let slots = &self.slots;
-        self.roots.sort_by(|a, b| {
-            let sa = slots[*a].as_ref().expect("root slot");
-            let sb = slots[*b].as_ref().expect("root slot");
-            sa.order.cmp(&sb.order).then_with(|| sa.node_id.cmp(&sb.node_id))
-        });
+        let count = self.roots.len();
+        if count < 2 {
+            return;
+        }
+        if count <= LOCAL_SORT_INSERTION_MAX {
+            stable_sort_slots_small(&self.slots, &mut self.roots);
+        } else {
+            let Self { slots, roots, .. } = self;
+            stable_sort_slots_large(slots, roots);
+        }
     }
 
     fn rebuild_derived(&mut self) {
@@ -564,40 +557,55 @@ impl SessionTree {
         let ordered = sorted_live;
         output.clear();
         output.reserve(ordered.len() * AUDIT_OUTPUT_STRIDE as usize);
-        for slot_index in ordered {
-            let node_id = self.slots[slot_index].as_ref().map(|n| n.node_id).unwrap_or(0);
-            let (rect, content, baseline, lines_len, flags) =
-                match out_boxes.get(slot_index).and_then(|entry| entry.as_ref()) {
-                    Some(record) => (
-                        record.rect,
-                        record.content,
-                        record.lines.first().map(|line| line.baseline).unwrap_or(0.0),
-                        record.lines.len(),
-                        AUDIT_OUT_FLAG_RECT | AUDIT_OUT_FLAG_CONTENT,
-                    ),
-                    None => ([0.0; 4], [0.0; 4], 0.0, 0, 0u32),
-                };
-            push_box_row(output, node_id, rect, content, baseline, flags, lines_len);
-        }
+        write_output_rows(&self.slots, &ordered, &out_boxes, output);
 
         dirty_slots.clear();
         self.dirty = dirty_slots;
         self.force_output.clear();
 
-        if WASM_BODY10_FAST {
-            for slot in out_boxes.iter_mut() {
-                if let Some(record) = slot.as_mut() {
-                    let lines = std::mem::take(&mut record.lines);
-                    self.cache_scratch.recycle_output_lines(lines);
-                }
-            }
-        }
-        if WASM_BODY11_FAST {
-            self.cache_scratch.put_engine_out(out_boxes);
-        }
+        recycle_frame_buffers(&mut self.cache_scratch, &mut out_boxes);
 
         self.last_viewport = Some(vp_key);
         Ok(())
+    }
+}
+
+#[inline(never)]
+fn write_output_rows(
+    slots: &[Option<NodeSlot>],
+    ordered: &[usize],
+    out_boxes: &[Option<BoxRecord>],
+    output: &mut Vec<f32>,
+) {
+    for &slot_index in ordered {
+        let node_id = slots[slot_index].as_ref().map(|n| n.node_id).unwrap_or(0);
+        let (rect, content, baseline, lines_len, flags) =
+            match out_boxes.get(slot_index).and_then(|entry| entry.as_ref()) {
+                Some(record) => (
+                    record.rect,
+                    record.content,
+                    record.lines.first().map(|line| line.baseline).unwrap_or(0.0),
+                    record.lines.len(),
+                    AUDIT_OUT_FLAG_RECT | AUDIT_OUT_FLAG_CONTENT,
+                ),
+                None => ([0.0; 4], [0.0; 4], 0.0, 0, 0u32),
+            };
+        push_box_row(output, node_id, rect, content, baseline, flags, lines_len);
+    }
+}
+
+#[inline(never)]
+fn recycle_frame_buffers(cache_scratch: &mut CacheScratch, out_boxes: &mut Vec<Option<BoxRecord>>) {
+    if WASM_BODY10_FAST {
+        for slot in out_boxes.iter_mut() {
+            if let Some(record) = slot.as_mut() {
+                let lines = std::mem::take(&mut record.lines);
+                cache_scratch.recycle_output_lines(lines);
+            }
+        }
+    }
+    if WASM_BODY11_FAST {
+        cache_scratch.put_engine_out(std::mem::take(out_boxes));
     }
 }
 
@@ -1478,6 +1486,7 @@ fn store_session(session_id: u32, session: SessionTree) {
     });
 }
 
+#[inline(never)]
 fn step_on_input(
     session_id: u32,
     kind: u32,
@@ -1502,9 +1511,7 @@ fn step_on_input(
             build_full_session(&mut session, node_count, input_bytes, aux_bytes).map_err(|_| AUDIT_STATUS_PROTOCOL_ERROR)
         })();
         if let Err(code) = build_result {
-            session.awaiting_full = true;
-            store_session(session_id, session);
-            return code;
+            return store_failed_full(session_id, session, code);
         }
         match session.layout_and_write(viewport, true, output) {
             Ok(()) => {
@@ -1512,11 +1519,7 @@ fn step_on_input(
                 store_session(session_id, session);
                 AUDIT_STATUS_OK
             }
-            Err(()) => {
-                session.awaiting_full = true;
-                store_session(session_id, session);
-                AUDIT_STATUS_PROTOCOL_ERROR
-            }
+            Err(()) => store_failed_full(session_id, session, AUDIT_STATUS_PROTOCOL_ERROR),
         }
     } else if kind == AUDIT_STEP_DELTA {
         apply_delta_isolated(session_id, node_count, viewport, input_bytes, style_bytes, aux_bytes, output)
@@ -1525,6 +1528,18 @@ fn step_on_input(
     }
 }
 
+/// M337: FULL failure cleanup kept out of the audit_step inline body; the
+/// 241-node cold first call never takes this branch, so keeping it in a
+/// separate cold function keeps its Liftoff compile out of the touched set.
+#[cold]
+#[inline(never)]
+fn store_failed_full(session_id: u32, mut session: SessionTree, code: u32) -> u32 {
+    session.awaiting_full = true;
+    store_session(session_id, session);
+    code
+}
+
+#[inline(never)]
 fn apply_delta_isolated(
     session_id: u32,
     node_count: u32,
@@ -1562,6 +1577,7 @@ fn apply_delta_isolated(
     }
 }
 
+#[inline(never)]
 fn apply_delta_body(
     session: &mut SessionTree,
     node_count: u32,
@@ -1801,6 +1817,7 @@ fn apply_delta_body(
     Ok(())
 }
 
+#[inline(never)]
 fn build_full_session(
     session: &mut SessionTree,
     node_count: u32,
@@ -1903,17 +1920,10 @@ fn build_full_session(
 
     let mut roots_sorted = roots_local.clone();
     let root_count = roots_sorted.len();
-    if root_count > 16 {
-        roots_sorted.sort_by_key(|&idx| input_order(input_bytes, idx));
+    if root_count > LOCAL_SORT_INSERTION_MAX {
+        stable_sort_roots_large(input_bytes, &mut roots_sorted);
     } else if root_count > 1 {
-        for i in 1..root_count {
-            let mut j = i;
-            let key = input_order(input_bytes, roots_sorted[i]);
-            while j > 0 && input_order(input_bytes, roots_sorted[j - 1]) > key {
-                roots_sorted.swap(j - 1, j);
-                j -= 1;
-            }
-        }
+        stable_sort_roots_small(input_bytes, &mut roots_sorted);
     }
     for (position, &slot) in roots_sorted.iter().enumerate() {
         if let Some(node) = session.slots[slot].as_mut() {
@@ -1975,6 +1985,150 @@ fn build_full_session(
     session.awaiting_full = false;
 
     Ok(())
+}
+
+/// M337: std stable sort (`driftsort_main` + `drift::sort`) pulled ~7.3 KB of
+/// cold touched codesize into the 241-node FULL first call for 1–2 sorts of at
+/// most tens of items. Lists up to this bound use the local stable insertion
+/// sort; larger lists call the out-of-line bottom-up merge helpers below.
+/// Both preserve the previous `(order, node_id)` ascending / equal-key input-
+/// order semantics of `slice::sort_by`.
+const LOCAL_SORT_INSERTION_MAX: usize = 32;
+
+#[inline]
+fn slot_sort_key(slots: &[Option<NodeSlot>], index: usize) -> (u32, u32) {
+    let node = slots[index].as_ref().expect("child slot");
+    (node.order, node.node_id)
+}
+
+fn stable_sort_slots_small(slots: &[Option<NodeSlot>], items: &mut [usize]) {
+    for i in 1..items.len() {
+        let cur = items[i];
+        let key = slot_sort_key(slots, cur);
+        let mut j = i;
+        while j > 0 {
+            let prev = items[j - 1];
+            if slot_sort_key(slots, prev) <= key {
+                break;
+            }
+            items[j] = prev;
+            j -= 1;
+        }
+        items[j] = cur;
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn stable_sort_slots_large(slots: &[Option<NodeSlot>], items: &mut [usize]) {
+    let n = items.len();
+    if n < 2 {
+        return;
+    }
+    if n <= LOCAL_SORT_INSERTION_MAX {
+        stable_sort_slots_small(slots, items);
+        return;
+    }
+    let mut scratch: Vec<usize> = vec![0usize; n];
+    let mut width = 1usize;
+    while width < n {
+        let mut start = 0usize;
+        while start < n {
+            let mid = (start + width).min(n);
+            let end = (start + width * 2).min(n);
+            let (mut left, mut right, mut out) = (start, mid, start);
+            while left < mid && right < end {
+                let a = items[left];
+                let b = items[right];
+                if slot_sort_key(slots, a) <= slot_sort_key(slots, b) {
+                    scratch[out] = a;
+                    left += 1;
+                } else {
+                    scratch[out] = b;
+                    right += 1;
+                }
+                out += 1;
+            }
+            while left < mid {
+                scratch[out] = items[left];
+                left += 1;
+                out += 1;
+            }
+            while right < end {
+                scratch[out] = items[right];
+                right += 1;
+                out += 1;
+            }
+            start = end;
+        }
+        items.copy_from_slice(&scratch[..n]);
+        width *= 2;
+    }
+}
+
+fn stable_sort_roots_small(input_bytes: &[u8], items: &mut [usize]) {
+    for i in 1..items.len() {
+        let cur = items[i];
+        let key = input_order(input_bytes, cur);
+        let mut j = i;
+        while j > 0 {
+            let prev = items[j - 1];
+            if input_order(input_bytes, prev) <= key {
+                break;
+            }
+            items[j] = prev;
+            j -= 1;
+        }
+        items[j] = cur;
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn stable_sort_roots_large(input_bytes: &[u8], items: &mut [usize]) {
+    let n = items.len();
+    if n < 2 {
+        return;
+    }
+    if n <= LOCAL_SORT_INSERTION_MAX {
+        stable_sort_roots_small(input_bytes, items);
+        return;
+    }
+    let mut scratch: Vec<usize> = vec![0usize; n];
+    let mut width = 1usize;
+    while width < n {
+        let mut start = 0usize;
+        while start < n {
+            let mid = (start + width).min(n);
+            let end = (start + width * 2).min(n);
+            let (mut left, mut right, mut out) = (start, mid, start);
+            while left < mid && right < end {
+                let a = items[left];
+                let b = items[right];
+                if input_order(input_bytes, a) <= input_order(input_bytes, b) {
+                    scratch[out] = a;
+                    left += 1;
+                } else {
+                    scratch[out] = b;
+                    right += 1;
+                }
+                out += 1;
+            }
+            while left < mid {
+                scratch[out] = items[left];
+                left += 1;
+                out += 1;
+            }
+            while right < end {
+                scratch[out] = items[right];
+                right += 1;
+                out += 1;
+            }
+            start = end;
+        }
+        items.copy_from_slice(&scratch[..n]);
+        width *= 2;
+    }
 }
 
 fn input_order(input_bytes: &[u8], index: usize) -> u32 {
@@ -3429,5 +3583,177 @@ mod tests {
         assert!(session.styles.is_empty() && session.style_ids.is_empty());
 
         audit_session_free(sid);
+    }
+
+    fn m337_sort_slot(order: u32, node_id: u32) -> Option<NodeSlot> {
+        Some(NodeSlot {
+            node_id,
+            parent: None,
+            children: Vec::new(),
+            order,
+            style_idx: 0,
+            text_ref: 0,
+            tag: String::new(),
+            col_span: 1,
+            row_span: 1,
+            transform_containing_block: false,
+            intrinsic: None,
+            first_line: None,
+        })
+    }
+
+    #[test]
+    fn m337_sort_roots_method_matches_stable_order() {
+        for n in [5usize, 40] {
+            let mut tree = SessionTree::new();
+            for i in 0..n {
+                let order = ((i * 13 + 1) % 5) as u32;
+                let node_id = 200 + ((i * 11 + 3) % n) as u32;
+                tree.slots.push(m337_sort_slot(order, node_id));
+                tree.roots.push(i);
+            }
+            let mut expected: Vec<usize> = (0..n).collect();
+            expected.sort_by_key(|&idx| {
+                let slot = tree.slots[idx].as_ref().unwrap();
+                (slot.order, slot.node_id)
+            });
+            tree.sort_roots();
+            assert_eq!(tree.roots, expected, "sort_roots (order,node_id) mismatch at n={}", n);
+        }
+    }
+
+    #[test]
+    fn m337_local_stable_sort_helpers_preserve_equal_key_order() {
+        for n in [2usize, 5, 16, 32, 33, 47, 64, 65] {
+            let mut slots: Vec<Option<NodeSlot>> = Vec::with_capacity(n);
+            for i in 0..n {
+                let order = ((i * 7) % 5) as u32;
+                let node_id = ((i * 3) % 4) as u32;
+                slots.push(m337_sort_slot(order, node_id));
+            }
+            let mut items: Vec<usize> = (0..n).collect();
+            items.rotate_left(n / 2);
+            items.reverse();
+            let key = |idx: usize| {
+                let s = slots[idx].as_ref().unwrap();
+                (s.order, s.node_id)
+            };
+            let mut expected = items.clone();
+            expected.sort_by_key(|&idx| key(idx));
+            let mut small = items.clone();
+            stable_sort_slots_small(&slots, &mut small);
+            assert_eq!(small, expected, "small (order,node_id) sort mismatch at n={}", n);
+            let mut large = items.clone();
+            stable_sort_slots_large(&slots, &mut large);
+            assert_eq!(large, expected, "large (order,node_id) sort mismatch at n={}", n);
+
+            // Roots sort: stable by input_order only; duplicate orders keep input relative order.
+            let mut input_bytes = vec![0u8; n * AUDIT_NODE_STRIDE as usize];
+            for i in 0..n {
+                put_u32(&mut input_bytes, i * AUDIT_NODE_STRIDE as usize + AUDIT_NODE_OFF_ORDER as usize, ((i * 11) % 6) as u32);
+            }
+            let mut expected_roots = items.clone();
+            expected_roots.sort_by_key(|&idx| input_order(&input_bytes, idx));
+            let mut roots_small = items.clone();
+            stable_sort_roots_small(&input_bytes, &mut roots_small);
+            assert_eq!(roots_small, expected_roots, "small root order sort mismatch at n={}", n);
+            let mut roots_large = items.clone();
+            stable_sort_roots_large(&input_bytes, &mut roots_large);
+            assert_eq!(roots_large, expected_roots, "large root order sort mismatch at n={}", n);
+        }
+    }
+
+    #[test]
+    fn m337_step_full_sorts_large_children_and_roots_with_stable_keys() {
+        let styles = typed_style_blob(&[
+            (1, &[("display", "block"), ("width", "100px")]),
+            (2, &[("display", "block"), ("width", "100px"), ("height", "10px")]),
+        ]);
+
+        // >32 children: exercises the out-of-line merge path; duplicate orders tie by node_id.
+        let child_count = 40u32;
+        let mut specs: Vec<NodeSpec> = Vec::new();
+        specs.push(NodeSpec { id: 1, parent_local: -1, style_id: 1, flags: 0, order: 0, text: None, advances: None, font_metrics: None, width: None });
+        let mut pairs: Vec<(u32, u32)> = Vec::new();
+        for i in 0..child_count {
+            // node_id order intentionally differs from record order so the
+            // (order, node_id) tie-break is distinguishable from input stability.
+            let id = 100 + ((i * 13 + 7) % child_count);
+            let order = (i * 17 + 3) % 7;
+            pairs.push((id, order));
+            specs.push(NodeSpec { id, parent_local: 0, style_id: 2, flags: 0, order, text: None, advances: None, font_metrics: None, width: None });
+        }
+        let (input, aux) = encode_nodes(&specs);
+        let sid = 88701u32;
+        assert_eq!(
+            local_step_for_tests(sid, AUDIT_STEP_FULL, specs.len() as u32, 100.0, 1000.0, &input, &styles, &aux),
+            AUDIT_STATUS_OK
+        );
+        let map = row_map();
+        let mut expected = pairs.clone();
+        expected.sort_by_key(|&(id, order)| (order, id));
+        for (rank, (id, _)) in expected.iter().enumerate() {
+            let row = &map[id];
+            assert_eq!(row[AUDIT_OUT_Y], (rank as f32) * 10.0, "node {} expected y at sorted rank {}", id, rank);
+            assert_eq!(row[AUDIT_OUT_H], 10.0);
+        }
+        audit_session_free(sid);
+
+        // <=32 children: small insertion path, duplicate orders tie by node_id.
+        let small_orders = [3u32, 1, 2, 1, 0, 2, 1];
+        let mut small_specs: Vec<NodeSpec> = Vec::new();
+        small_specs.push(NodeSpec { id: 2, parent_local: -1, style_id: 1, flags: 0, order: 0, text: None, advances: None, font_metrics: None, width: None });
+        let mut small_pairs: Vec<(u32, u32)> = Vec::new();
+        for (i, order) in small_orders.iter().enumerate() {
+            let id = 500 + ((i * 5 + 3) % 7) as u32;
+            small_pairs.push((id, *order));
+            small_specs.push(NodeSpec { id, parent_local: 0, style_id: 2, flags: 0, order: *order, text: None, advances: None, font_metrics: None, width: None });
+        }
+        let (small_input, small_aux) = encode_nodes(&small_specs);
+        let sid2 = 88702u32;
+        assert_eq!(
+            local_step_for_tests(sid2, AUDIT_STEP_FULL, small_specs.len() as u32, 100.0, 1000.0, &small_input, &styles, &small_aux),
+            AUDIT_STATUS_OK
+        );
+        let map2 = row_map();
+        let mut expected_small = small_pairs.clone();
+        expected_small.sort_by_key(|&(id, order)| (order, id));
+        for (rank, (id, _)) in expected_small.iter().enumerate() {
+            assert_eq!(map2[id][AUDIT_OUT_Y], (rank as f32) * 10.0, "small node {} rank {}", id, rank);
+        }
+        audit_session_free(sid2);
+
+        // >32 roots: sorted stably by recorded input order only (ties keep record order).
+        for (root_count, sid3) in [(40usize, 88703u32), (7usize, 88704u32)] {
+            let mut root_specs: Vec<NodeSpec> = Vec::new();
+            let mut root_pairs: Vec<(u32, u32)> = Vec::new();
+            for i in 0..root_count {
+                // Scrambled node_id order: roots must sort stably by recorded
+                // input order only (ties keep record order, not node_id order).
+                let id = 200 + ((i * 11 + 3) % root_count) as u32;
+                let order = ((i * 13 + 1) % 5) as u32;
+                root_pairs.push((id, order));
+                root_specs.push(NodeSpec { id, parent_local: -1, style_id: 2, flags: 0, order, text: None, advances: None, font_metrics: None, width: None });
+            }
+            let (root_input, root_aux) = encode_nodes(&root_specs);
+            assert_eq!(
+                local_step_for_tests(sid3, AUDIT_STEP_FULL, root_specs.len() as u32, 100.0, 1000.0, &root_input, &styles, &root_aux),
+                AUDIT_STATUS_OK
+            );
+            let mut expected_roots = root_pairs.clone();
+            expected_roots.sort_by_key(|&(_id, order)| order);
+            let expected_ids: Vec<u32> = expected_roots.iter().map(|&(id, _)| id).collect();
+            let (got_ids, got_orders) = SESSIONS.with(|s| {
+                let borrowed = s.borrow();
+                let tree = borrowed.get(&sid3).unwrap();
+                let ids: Vec<u32> = tree.roots.iter().map(|&slot| tree.slots[slot].as_ref().unwrap().node_id).collect();
+                let orders: Vec<u32> = tree.roots.iter().map(|&slot| tree.slots[slot].as_ref().unwrap().order).collect();
+                (ids, orders)
+            });
+            assert_eq!(got_ids, expected_ids, "root order mismatch at root_count={}", root_count);
+            let expected_positions: Vec<u32> = (0..root_count as u32).collect();
+            assert_eq!(got_orders, expected_positions, "root node.order must be sorted position at root_count={}", root_count);
+            audit_session_free(sid3);
+        }
     }
 }

@@ -580,6 +580,7 @@ pub(crate) fn run_nodes_cached(viewport: &Viewport, nodes: &[Node], cache: Layou
 }
 
 /// v2 会话入口：NodeSlot 源直接提供稳定下标/有序 children/编译样式，不重建全树表。
+#[inline(never)]
 pub(crate) fn run_layout_source<'a, S: LayoutSource<'a>>(
     viewport: &Viewport,
     source: S,
@@ -670,6 +671,32 @@ fn run_v1<'a>(viewport: &Viewport, nodes: &'a [Node], cache: Option<LayoutCache>
     run_engine(viewport, source, &styles, cache)
 }
 
+/// M337: cold branches of run_engine kept out-of-line so the 241-node FULL
+/// first call does not compile them.
+#[cold]
+#[inline(never)]
+fn reset_width_cache_epoch(scratch: &mut EngineScratch) {
+    // 极端回绕：清空备忘与 epoch 表，避免旧条目 epoch 巧合命中。
+    scratch.min_content_width_cache.reset_fast();
+    scratch.intrinsic_width_cache.reset_fast();
+    scratch.width_dirty_epochs.fill(0);
+    scratch.width_epoch_counter = 1;
+}
+
+#[cold]
+#[inline(never)]
+fn scan_fixed_nodes<'a, S: LayoutSource<'a>>(
+    engine: &Engine<'a, S>,
+    live_slots: &[usize],
+    out: &mut Vec<(usize, usize)>,
+) {
+    for &index in live_slots {
+        if engine.is_fixed(index) {
+            out.push((engine.depth_of(index), index));
+        }
+    }
+}
+
 fn run_engine<'a, S: LayoutSource<'a>>(
     viewport: &Viewport,
     source: S,
@@ -688,11 +715,7 @@ fn run_engine<'a, S: LayoutSource<'a>>(
             if !cache.dirty.is_empty() {
                 scratch.width_epoch_counter = scratch.width_epoch_counter.wrapping_add(1);
                 if scratch.width_epoch_counter == 0 {
-                    // 极端回绕：清空备忘与 epoch 表，避免旧条目 epoch 巧合命中。
-                    scratch.min_content_width_cache.reset_fast();
-                    scratch.intrinsic_width_cache.reset_fast();
-                    scratch.width_dirty_epochs.fill(0);
-                    scratch.width_epoch_counter = 1;
+                    reset_width_cache_epoch(&mut scratch);
                 }
                 let epoch = scratch.width_epoch_counter;
                 for &index in &cache.dirty {
@@ -784,9 +807,7 @@ fn run_engine<'a, S: LayoutSource<'a>>(
                     for &index in fixed_slots { fixed_nodes.push((engine.depth_of(index), index)); }
                 }
                 None => {
-                    for &index in live_slots {
-                        if engine.is_fixed(index) { fixed_nodes.push((engine.depth_of(index), index)); }
-                    }
+                    scan_fixed_nodes(&engine, live_slots, &mut fixed_nodes);
                 }
             }
         } else {
