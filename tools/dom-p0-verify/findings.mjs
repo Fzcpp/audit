@@ -97,13 +97,13 @@ const RULES = [
   },
   {
     id: 'D-ATTR-01',
-    title: '同值短路跳过 W3C MutationObserver 属性记录（与 Chrome MO 批次计数不一致）',
-    severity: 'P2（设计取舍，需 M2 门口径裁决）',
-    location: 'audit/src/dom-bridge/value-guards.mjs:855-883（setAttributeGuarded 同值早退）、:1347-1359（createGuardedClassList 集合相等早退）、applyAttributeDiff 复用同值早退',
+    title: '同值写入 / classList update steps 未到达宿主存储或未投递 MutationObserver 属性记录（M348 修复后回归）',
+    severity: 'P2',
+    location: 'audit/src/dom-bridge/value-guards.mjs（setAttributeGuarded / removeAttributeGuarded / createGuardedClassList / applyAttributeDiff 的宿主存储写回）与 audit/tools/dom-p0-verify/pure-mo.mjs（同值写入与 class 记录投递）',
     match: (m) => ['ds-014', 'cl-005', 'cl-006', 'cl-007', 'cl-008', 'cl-012', 'cl-013', 'attr-002', 'attr-013', 'attr-015', 'attr-016', 'geo-008'].includes(m.caseId),
     explain: (armModes) => ({
-      rootCause: 'Chrome DOM 规范规定：即便 `setAttribute("title","same")` 与当前值相同、`classList.add` 添加已存在的类、`applyAttributeDiff` 写同值属性，Chrome **仍会**投递 `MutationObserver` 记录（但可不重算布局/样式）。桥 `value-guards` 做同值短路（`unchangedResult("same-value")`）跳过一切变更通知（`docs/05 §6.3.2` 已声明的性能取舍：9 款游戏 `new MutationObserver` 源码实测为 0）。因此 MO 维度（批次计数 / 批内属性记录条数与 `oldValue`）与 Chrome 不一致，而 DOM 最终属性值一致。注：在 ' + armModes.join('、') + ' 臂上均观测到该差异。',
-      suggestedFix: '保持引擎内部 layout/paint 短路不动；若 M2 门要求 W3C MutationObserver 严格一致，则在独立轻量 W3C `MutationObserver` 缓冲中补记同值 `attributes` 记录（与 layout 脏解耦），或明确 M2 P0 口径不含 MO 批次计数。',
+      rootCause: 'Chrome DOM 规范规定：即便 `setAttribute("title","same")` 与当前值相同、`classList.add` 添加已存在的类、`applyAttributeDiff` 写同值属性，Chrome **仍会**投递 `MutationObserver` attributes 记录（oldValue 为操作前的原始属性串）；DOMTokenList update steps 则当 class 属性存在或 token 集合非空时投递一条 attributes 记录，两者都不存在时 update steps 早退不投递任何记录。M348 已让桥对齐该语义：`value-guards` 在同值 `setAttribute` / classList update steps 时仍写宿主存储（`attrs`/`_id`/`_classAttr`），同时保持 `changed:false` / `dirty:\'none\'` / 不调 `markDirty`/`recordMutation`、不重载图片的短路契约；`pure-mo` 由宿主存储写入产生记录，并把一次受守卫 class 调用内的中间写入合并为单条记录。若该规则再次命中，说明同值宿主存储写回或 pure-mo 投递发生了回归（DOM 终值仍一致、仅 MO 批次/oldValue 不一致）。注：在 ' + armModes.join('、') + ' 臂上均观测到该差异。',
+      suggestedFix: '检查 `value-guards` 同值分支是否仍调用宿主存储写入（`applyAttributeValue` / `_classAttr` 写回）并保持 `unchangedResult(\'same-value\')` 短路（不新增 dirty/mutation 钩子）；检查 `attr-013` 的 `_id` wrapId、`applyAttributeDiff` 同值键写回与 `pure-mo` 的 class 记录合并作用域（`__runClassRecordScope`）是否被破坏。不要回退到「同值完全不写宿主存储」的旧纯短路语义。',
     }),
   },
   {
@@ -119,13 +119,13 @@ const RULES = [
   },
   {
     id: 'D-CL-01',
-    title: 'setAttribute("class", ...) 与 className setter 把 class 压平为去重 token 序列，丢失原始字符串空白/重复项/顺序语义',
-    severity: 'P2（宿主类模型设计差异）',
-    location: 'audit/src/dom-bridge/value-guards.mjs:861-872（setAttributeGuarded class 分支）与 :962（`delete node.attrs.class`）',
+    title: 'class 属性原文与 classList token 模型不对齐（M348 修复后回归：getAttribute/outerHTML 丢原文或 classList 误去重/误保留重复）',
+    severity: 'P2',
+    location: 'audit/src/dom-bridge/value-guards.mjs（setAttributeGuarded / removeAttributeGuarded / createGuardedClassList 的 `_classAttr` 原文写回）与 audit/tools/dom-p0-verify/{host-adapter,serializer,pure-mo,bridge-backends}.mjs（`_classAttr` 原文存储/读回/序列化/MO 记录）',
     match: (m) => ['cl-004', 'cl-014', 'cl-017'].includes(m.caseId),
     explain: () => ({
-      rootCause: 'Chrome 中 `class` 是普通字符串内容属性：`setAttribute("class", " b  a b ")` 后 `getAttribute("class")` 保留字面 `" b  a b "`（`classList` token 集合另算为 `["b","a"]`）；`"alpha beta"` 改为 `"beta alpha"` 会更新字符串顺序。桥 `setAttributeGuarded` 用 `parseClassTokens` 去重后只存 `_classes` Set 并 `delete node.attrs.class`，序列化时输出规范化 token 串（`"b a"`、`"alpha beta"`）。这是 `UINode` 以 Set 存类名的架构取舍。',
-      suggestedFix: '若需严格对齐 `getAttribute("class")`/`outerHTML` 字符串，可在 `attrs.class` 额外缓存原始赋值字符串（`classList` 写操作时更新为 token 序列串）；若 M2 门只关心 token 集合语义，可声明为已知宿主模型差异。',
+      rootCause: 'Chrome 中 `class` 是普通字符串内容属性：`setAttribute("class", " b  a b ")` 后 `getAttribute("class")`/`className` 保留字面 `" b  a b "`（`classList` token 集合另算为去重有序的 `["b","a"]`）；`classList` 的 DOMTokenList update steps 会把 `class` 重写为 token 序列串（`"b a"`）；`outerHTML`/属性快照只折叠 HTML 空白、不去重（`"b a b"`）。M348 宿主模型：声明 own `_classAttr` 字段的宿主（`MemoryUINode`，`undefined` = 属性不存在）保存原始赋值串，`_classes` 仍是去重有序 token Set 且 `attrs.class` 仍缺席；序列化读原文折叠空白不去重，无原文时回退 `_classes`。若该规则再次命中，说明 `_classAttr` 原文写回/读回或序列化被改回旧的 Set-only 压平模型。',
+      suggestedFix: '确认守卫写入路径（setAttributeGuarded / removeAttributeGuarded / createGuardedClassList）每次受守卫调用只写一次 `_classAttr`（`setAttribute` 写原串、`removeAttribute` 清为 undefined、classList update steps 写 token 序列串）；确认 `host-adapter` 的 getAttribute/className/hasAttribute/getAttributeNames 与 `bridge-backends.readClassName/attributesOf`、`serializer` 原文读回与空白折叠不去重语义未被破坏。',
     }),
   },
   {
@@ -163,13 +163,13 @@ const RULES = [
   },
   {
     id: 'D-HTML-03',
-    title: 'textContent 同值赋值后 Text 节点身份保留（UINode 同值短路设计）与 Chrome DOM 替换文本节点行为不同',
-    severity: 'P2（宿主 UINode 已知性能优化，与 Chrome DOM 不同）',
-    location: '宿主 UINode `textContent` setter 同值早退契约（typora tree.js:4339-4342 及 docs/05 §8.3 明确保留的同值短路）与 innerhtml-bridge textOnly 同值 noop',
+    title: 'textContent 同值赋值未按 Chrome 替换 Text 节点（宿主 textContent setter 回归；textOnly noop 另有文档化取舍）',
+    severity: 'P2',
+    location: 'audit/tools/dom-p0-verify/host-adapter.mjs MemoryUINode `textContent` setter（M348 起每次都替换子节点/Text 节点）与 audit/src/dom-bridge/innerhtml-bridge.mjs textOnly 同值 noop',
     match: (m) => m.caseId === 'html-010' || m.caseId === 'html-015',
     explain: () => ({
-      rootCause: 'Chromium 140 实测：`el.textContent = el.textContent`（同值再赋）会替换旧 Text 节点（`firstChild` 引用变为新节点，`textContentIdentityCheck` 返回 `false`）。宿主 UINode / 桥 `textOnly` 同值短路保留原 Text 节点（返回 `true`）。这是 docs/05 §8.3 为消除 HUD 大量同值无效刷新而刻意设计的性能优化。',
-      suggestedFix: '保持内部同值短路（不改变文本值与视觉结果）；若 M2 门不检查 Text 节点对象引用恒等性，建议在 P0 口径中显式豁免该引用同一性检查并记录为已知设计取舍。',
+      rootCause: 'Chromium 140 实测：`el.textContent = el.textContent`（同值再赋）会移除旧子节点并创建新 Text 节点（`textContentIdentityCheck` 返回 `false`）；空元素赋空串保持无子节点（`null` → `null`，返回 `true`）。M348 起宿主 `MemoryUINode.textContent` setter 按 HTML 规范每次赋值都替换子节点（非空文本创建全新 Text 节点），不再保留旧 Text 节点引用。`innerhtml-bridge` 的 textOnly 同值 noop 仍保留原 Text 节点，这是桥层单独记录的行为（html 类用例 `compareMo=false`，且其不依赖宿主 setter 身份）。若该规则再次命中，说明宿主 textContent setter 被改回「同值复用旧 Text 节点」的捷径。',
+      suggestedFix: '保持宿主 `MemoryUINode.textContent` setter 每次赋值移除现有非伪子节点并按需创建新 Text 节点；不要重新引入同值复用旧 Text 节点的快捷路径。innerhtml-bridge textOnly 同值 noop 维持既有单独取舍，不与宿主 setter 混同。',
     }),
   },
   {

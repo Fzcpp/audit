@@ -142,6 +142,22 @@ function isRealDomElement(node) {
   return !!(node && typeof node.getAttributeNames === 'function' && typeof node.attributes === 'object' && node.attributes !== null && typeof node.attributes.length === 'number');
 }
 
+function classRawOfNode(node) {
+  if (!node || typeof node !== 'object') return undefined;
+  if (Object.prototype.hasOwnProperty.call(node, '_classAttr')) {
+    if (node._classAttr !== undefined && node._classAttr !== null) return String(node._classAttr);
+  }
+  if (node.attrs && typeof node.attrs === 'object' && Object.prototype.hasOwnProperty.call(node.attrs, 'class')) {
+    const v = node.attrs.class;
+    if (v !== undefined && v !== null) return String(v);
+  }
+  return undefined;
+}
+
+function classTokensCollapsed(raw) {
+  return String(raw).split(/[\t\n\f\r ]+/).filter(Boolean);
+}
+
 function attrPairsOf(node) {
   const pairs = new Map();
   if (isRealDomElement(node) || node.__domNode) {
@@ -170,10 +186,17 @@ function attrPairsOf(node) {
     const idVal = node._id !== undefined && node._id !== null && node._id !== ''
       ? String(node._id) : (node.id ? String(node.id) : '');
     if (idVal) pairs.set('id', idVal);
-    const clsTokens = node._classes instanceof Set
-      ? Array.from(node._classes).map(String)
-      : (typeof node.className === 'string' ? node.className.split(/[\t\n\f\r ]+/).filter(Boolean) : []);
-    if (clsTokens.length) pairs.set('class', clsTokens.join(' '));
+    const clsRaw = classRawOfNode(node);
+    if (clsRaw !== undefined) {
+      // Chrome class snapshots collapse ASCII whitespace runs without deduplicating tokens.
+      const toks = classTokensCollapsed(clsRaw);
+      if (toks.length) pairs.set('class', toks.join(' '));
+    } else {
+      const clsTokens = node._classes instanceof Set
+        ? Array.from(node._classes).map(String)
+        : (typeof node.className === 'string' ? classTokensCollapsed(node.className) : []);
+      if (clsTokens.length) pairs.set('class', clsTokens.join(' '));
+    }
     const s = styleBagString(node);
     if (s) pairs.set('style', s);
   }
@@ -244,11 +267,17 @@ export function attributesSnapshot(node) {
     const realEl = node.__domNode || node;
     const c = realEl.getAttribute('class');
     if (c !== null && c !== undefined) {
-      const toks = String(c).split(/[\t\n\f\r ]+/).filter(Boolean);
+      const toks = classTokensCollapsed(c);
       if (toks.length) out.class = toks.join(' ');
     }
-  } else if (out.class === undefined && node._classes && node._classes.size > 0) {
-    out.class = Array.from(node._classes).join(' ');
+  } else if (out.class === undefined) {
+    const clsRaw = classRawOfNode(node);
+    if (clsRaw !== undefined) {
+      const toks = classTokensCollapsed(clsRaw);
+      if (toks.length) out.class = toks.join(' ');
+    } else if (node._classes && node._classes.size > 0) {
+      out.class = Array.from(node._classes).join(' ');
+    }
   }
   return out;
 }

@@ -1,12 +1,13 @@
 // Host adapters used by the bridge arms (zero browser globals in pure-js mode).
 //
 // mode='memory'       : pure-JS host nodes (`UINode`-shaped fields `_children`, `attrs`,
-//                       `_classes`, `_id`, `_text`, `style._values`, `parentElement`,
-//                       `parentNode`, `namespaceURI`). Structure, text and innerHTML
-//                       serialization come from this pure-JS tree model — NEVER from
-//                       a browser DOM. InnerHTML string parsing uses a self-contained
-//                       pure-JS HTML fragment parser for generic innerHTML fallback
-//                       (with decodeHtmlEntities from src/reconcile/skeleton.mjs).
+//                       `_classes`, `_classAttr` (raw class attribute string, undefined =
+//                       attribute absent), `_id`, `_text`, `style._values`,
+//                       `parentElement`, `parentNode`, `namespaceURI`). Structure, text
+//                       and innerHTML serialization come from this pure-JS tree model —
+//                       NEVER from a browser DOM. InnerHTML string parsing uses a
+//                       self-contained pure-JS HTML fragment parser for generic innerHTML
+//                       fallback (with decodeHtmlEntities from src/reconcile/skeleton.mjs).
 //                       Event listeners are NOT dispatched by the host — all dispatch
 //                       goes through src/dom-bridge/events.mjs `dispatchEventW3C`.
 //                       (Only synchronous default activation — checkbox toggle & label
@@ -241,6 +242,7 @@ export function createMemoryHostClass(options = {}) {
       this.attrs = {};
       this.data = {};
       this._classes = new Set();
+      this._classAttr = undefined;
       this._children = [];
       this.parentElement = null;
       this.parentNode = null;
@@ -269,6 +271,7 @@ export function createMemoryHostClass(options = {}) {
     set id(v) { setAttributeGuarded(this, 'id', String(v), this._guardCtx); }
 
     get className() {
+      if (this._classAttr !== undefined) return String(this._classAttr);
       return Array.from(this._classes).join(' ');
     }
     set className(v) {
@@ -357,12 +360,9 @@ export function createMemoryHostClass(options = {}) {
     set textContent(value) {
       const text = value == null ? '' : String(value);
       const prevNonPseudo = this._children.filter((c) => !c._pseudo);
-      // Chrome DOM `textContent` setter: replaces all children with a single Text node;
-      // when the single existing child is already a Text node with identical data, the
-      // string is unchanged so Chrome reuses the single Text node in practice.
-      if (prevNonPseudo.length === 1 && prevNonPseudo[0].nodeType === 3 && prevNonPseudo[0]._text === text) {
-        return;
-      }
+      // Chrome DOM `textContent` setter per HTML spec always replaces all children with a
+      // new Text node (or clears them when value is ''), even when the text/data equals the
+      // existing single Text node — the previous Text node identity is never preserved.
       if (this.nodeType === 3) { this._text = text; return; }
       for (const c of prevNonPseudo.slice()) {
         unlinkChildDirect(c);
@@ -399,6 +399,7 @@ export function createMemoryHostClass(options = {}) {
       const s = String(name);
       if (s === 'id') return this._id !== '' ? String(this._id) : null;
       if (s === 'class') {
+        if (this._classAttr !== undefined) return String(this._classAttr);
         if (this._classes.size === 0 && !Object.prototype.hasOwnProperty.call(this.attrs, 'class')) return null;
         return Array.from(this._classes).join(' ');
       }
@@ -410,12 +411,13 @@ export function createMemoryHostClass(options = {}) {
     hasAttribute(name) {
       const s = String(name).toLowerCase();
       if (s === 'id') return this._id !== '';
-      if (s === 'class') return this._classes.size > 0 || Object.prototype.hasOwnProperty.call(this.attrs, 'class');
+      if (s === 'class') return this._classAttr !== undefined || this._classes.size > 0 || Object.prototype.hasOwnProperty.call(this.attrs, 'class');
       return Object.prototype.hasOwnProperty.call(this.attrs, s);
     }
     getAttributeNames() {
       const out = [];
       if (this._id !== '') out.push('id');
+      if (this._classAttr !== undefined) out.push('class');
       for (const k of Object.keys(this.attrs)) {
         if (k !== 'id' && k !== 'class' && this.attrs[k] !== undefined) out.push(k);
       }
