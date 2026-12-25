@@ -27,6 +27,7 @@ export function statesEqual(a, b) {
 }
 
 export function rgbaFromHex(hex, alpha = 1) {
+  if (typeof alpha !== 'number' || !Number.isFinite(alpha)) throw new RangeError(`rgbaFromHex: alpha must be finite, got ${alpha}`);
   const value = String(hex).replace('#', '');
   if (!/^[0-9a-fA-F]{6}$/.test(value)) throw new Error(`rgbaFromHex: expected #rrggbb, got ${hex}`);
   const r = Number.parseInt(value.slice(0, 2), 16) / 255;
@@ -92,6 +93,9 @@ export const CLIP_CHAINS = Object.freeze({
 });
 
 export function progressWidthFor(progress) {
+  if (typeof progress !== 'number' || !Number.isFinite(progress) || progress < 0 || progress > 1) {
+    throw new RangeError(`progressWidthFor: progress must be finite in [0, 1], got ${progress}`);
+  }
   return Math.round(PROGRESS_GEOMETRY.maxWidth * progress);
 }
 
@@ -228,9 +232,13 @@ export function buildSlotInstance(slot, state) {
 // Stable clip-grouped order index array (none -> outer -> inner), preserving registration order
 // inside each group. Clip groups are contiguous so equal-clipSetId runs merge into one draw.
 export function computeOrderSlots(slots) {
+  if (!Array.isArray(slots)) throw new TypeError('computeOrderSlots: slots must be an array');
   const rank = { none: 0, outer: 1, inner: 2 };
   return slots
-    .map((slot, index) => ({ index, clip: slot.clip }))
+    .map((slot, index) => {
+      if (!slot || !Object.hasOwn(rank, slot.clip)) throw new RangeError(`computeOrderSlots: unknown clip ${slot && slot.clip} at index ${index}`);
+      return { index, clip: slot.clip };
+    })
     .sort((a, b) => (rank[a.clip] - rank[b.clip]) || (a.index - b.index))
     .map((entry) => entry.index);
 }

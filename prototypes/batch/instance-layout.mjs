@@ -72,23 +72,25 @@ export function normalizeRadii(radii) {
     return [[r, r], [r, r], [r, r], [r, r]];
   }
   if (Array.isArray(radii) && radii.length === 8 && radii.every((v) => typeof v === 'number')) {
+    const flat = radii.map((v, i) => Math.max(0, assertFiniteNumber(v, `radii[${i}]`)));
     return [
-      [radii[0], radii[1]],
-      [radii[2], radii[3]],
-      [radii[4], radii[5]],
-      [radii[6], radii[7]],
+      [flat[0], flat[1]],
+      [flat[2], flat[3]],
+      [flat[4], flat[5]],
+      [flat[6], flat[7]],
     ];
   }
   if (Array.isArray(radii) && radii.length === 4) {
     return radii.map((entry) => {
       if (typeof entry === 'number') {
         assertFiniteNumber(entry, 'radii');
-        return [entry, entry];
+        const r = Math.max(0, entry);
+        return [r, r];
       }
       if (Array.isArray(entry) && entry.length === 2) {
         assertFiniteNumber(entry[0], 'radii[0]');
         assertFiniteNumber(entry[1], 'radii[1]');
-        return [entry[0], entry[1]];
+        return [Math.max(0, entry[0]), Math.max(0, entry[1])];
       }
       throw new TypeError('normalizeRadii: each corner must be a number or [rx, ry]');
     });
@@ -128,16 +130,18 @@ export function normalizeInsets(insets) {
     assertFiniteNumber(insets, 'insets');
     return [insets, insets, insets, insets];
   }
-  if (insets && typeof insets === 'object' && !Array.isArray(insets)) {
-    return [
-      assertFiniteNumber(insets.left || 0, 'insets.left'),
-      assertFiniteNumber(insets.top || 0, 'insets.top'),
-      assertFiniteNumber(insets.right || 0, 'insets.right'),
-      assertFiniteNumber(insets.bottom || 0, 'insets.bottom'),
-    ];
+  if (insets && typeof insets === 'object' && typeof insets.length === 'number') {
+    if (insets.length !== 4) throw new TypeError('normalizeInsets: expected [left,top,right,bottom] with length 4');
+    return [0, 1, 2, 3].map((i) => assertFiniteNumber(insets[i], `insets[${i}]`));
   }
-  if (Array.isArray(insets) && insets.length === 4) {
-    return insets.map((v, i) => assertFiniteNumber(v, `insets[${i}]`));
+  if (insets && typeof insets === 'object') {
+    const pick = (value, label) => (value === undefined ? 0 : assertFiniteNumber(value, label));
+    return [
+      pick(insets.left, 'insets.left'),
+      pick(insets.top, 'insets.top'),
+      pick(insets.right, 'insets.right'),
+      pick(insets.bottom, 'insets.bottom'),
+    ];
   }
   throw new TypeError('normalizeInsets: expected number, {left,top,right,bottom} or [left,top,right,bottom]');
 }
@@ -168,6 +172,7 @@ export function snapFillRect(rect, radii, axisAligned = true) {
 // Baseline insetFill() hole geometry (renderer.js:3894-3928): per-side insets,
 // hole radii subtract the matching horizontal/vertical inset, hole offset is the centre shift.
 export function computeRingGeometry(rect, radii, insets) {
+  normalizeRect(rect);
   const pairs = normalizeRadii(radii);
   const [left, top, right, bottom] = normalizeInsets(insets);
   const holeRadii = [
@@ -212,6 +217,8 @@ function writeRadii(target, byteOffset, pairs) {
 }
 
 export function packFillInstance({ rect, radii = 0, color, opacity = 1, covPow = 1, axisAligned = true }) {
+  assertFiniteNumber(opacity, 'packFillInstance opacity');
+  assertFiniteNumber(covPow, 'packFillInstance covPow');
   const instance = createInstance();
   const snapped = snapFillRect(rect, radii, axisAligned);
   const pairs = normalizeRadii(radii);
@@ -227,6 +234,7 @@ export function packFillInstance({ rect, radii = 0, color, opacity = 1, covPow =
 }
 
 export function packRingInstance({ rect, radii = 0, color, insets = 0, opacity = 1 }) {
+  assertFiniteNumber(opacity, 'packRingInstance opacity');
   const instance = createInstance();
   const pairs = normalizeRadii(radii);
   const rgba = normalizeColor(color);
@@ -247,7 +255,8 @@ export function packRingInstance({ rect, radii = 0, color, insets = 0, opacity =
 // Gradient geometry and stops both live in the RGBA32F parameter row; the instance only
 // carries paramRow at V_HOLE_COV_PARAM.w (02 §5.1 @156, 03 §3.2/§3.4).
 export function packGradientInstance({ rect, radii = 0, paramRow, opacity = 1, color = WHITE }) {
-  if (!Number.isInteger(paramRow) || paramRow < 0) throw new RangeError(`paramRow must be a non-negative integer, got ${paramRow}`);
+  if (!Number.isInteger(paramRow) || paramRow < 0 || paramRow > 0xffffff) throw new RangeError(`paramRow must be a non-negative integer <= 16777215, got ${paramRow}`);
+  assertFiniteNumber(opacity, 'packGradientInstance opacity');
   const instance = createInstance();
   const pairs = normalizeRadii(radii);
   const rgba = normalizeColor(color, 'gradient color');
@@ -263,6 +272,7 @@ export function packGradientInstance({ rect, radii = 0, paramRow, opacity = 1, c
 
 // batchKey — integer triple (03 §2.3), zero strings, compared word by word.
 export function makeBatchKey(options = {}) {
+  if (options === null || typeof options !== 'object') throw new TypeError('makeBatchKey: options must be an object');
   const {
     programKind = 0,
     samplerMode = 0,
@@ -325,9 +335,26 @@ export function buildRuns(order, keyOfSlot) {
       continue;
     }
     const rawKey = keyOfSlot(entry);
-    const key = Array.isArray(rawKey)
-      ? { w0: rawKey[0] >>> 0, w1: rawKey[1] >>> 0, w2: rawKey[2] >>> 0 }
-      : { w0: rawKey.w0 >>> 0, w1: rawKey.w1 >>> 0, w2: rawKey.w2 >>> 0 };
+    let key;
+    if (Array.isArray(rawKey)) {
+      if (rawKey.length !== 3) throw new TypeError('buildRuns: keyOfSlot array key must have exactly 3 words');
+      for (let wi = 0; wi < 3; wi += 1) {
+        if (!Number.isInteger(rawKey[wi]) || rawKey[wi] < 0 || rawKey[wi] > 0xffffffff) {
+          throw new RangeError(`buildRuns: keyOfSlot word ${wi} must be a u32 integer, got ${rawKey[wi]}`);
+        }
+      }
+      key = { w0: rawKey[0] >>> 0, w1: rawKey[1] >>> 0, w2: rawKey[2] >>> 0 };
+    } else if (rawKey !== null && typeof rawKey === 'object') {
+      for (const word of ['w0', 'w1', 'w2']) {
+        const value = rawKey[word];
+        if (!Number.isInteger(value) || value < 0 || value > 0xffffffff) {
+          throw new RangeError(`buildRuns: keyOfSlot ${word} must be a u32 integer, got ${value}`);
+        }
+      }
+      key = { w0: rawKey.w0 >>> 0, w1: rawKey.w1 >>> 0, w2: rawKey.w2 >>> 0 };
+    } else {
+      throw new TypeError('buildRuns: keyOfSlot must return a batchKey object or [w0, w1, w2] array');
+    }
     if (current && current.key.w0 === key.w0 && current.key.w1 === key.w1 && current.key.w2 === key.w2) {
       current.count += 1;
       current.slots.push(entry);

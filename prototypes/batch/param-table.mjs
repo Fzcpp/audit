@@ -45,14 +45,20 @@ function finite(value, label) {
 }
 
 export function gradientLineLength(boxW, boxH, dir) {
+  finite(boxW, 'gradientLineLength boxW');
+  finite(boxH, 'gradientLineLength boxH');
+  if (!dir || typeof dir.length !== 'number' || dir.length !== 2) throw new TypeError('gradientLineLength: dir must be [dx, dy]');
+  finite(dir[0], 'gradientLineLength dir[0]');
+  finite(dir[1], 'gradientLineLength dir[1]');
   return Math.abs(boxW * dir[0]) + Math.abs(boxH * dir[1]);
 }
 
 // CSS-style linear-gradient geometry matching baseline parseLinear (angleOf/parseLinear):
 // 180deg => dir (0,1), len = boxH; 90deg => dir (1,0), len = boxW.
 export function buildGradientSpec({ angleDeg = 180, box, stops }) {
-  if (!Array.isArray(box) || box.length !== 2) throw new TypeError('gradient box: expected [w, h]');
-  const [boxW, boxH] = box.map((v, i) => finite(v, `gradient box[${i}]`));
+  if (!box || typeof box.length !== 'number' || box.length !== 2) throw new TypeError('gradient box: expected [w, h]');
+  const [boxW, boxH] = Array.from(box).map((v, i) => finite(v, `gradient box[${i}]`));
+  if (boxW < 0 || boxH < 0) throw new RangeError(`gradient box: dimensions must be >= 0, got [${boxW}, ${boxH}]`);
   const angle = (finite(angleDeg, 'gradient angleDeg') * Math.PI) / 180;
   const rawDir = [Math.sin(angle), -Math.cos(angle)];
   const dir = [Math.abs(rawDir[0]) < 1e-12 ? 0 : rawDir[0], Math.abs(rawDir[1]) < 1e-12 ? 0 : rawDir[1]];
@@ -67,7 +73,7 @@ export function buildGradientSpec({ angleDeg = 180, box, stops }) {
     }
     const color = stop.color.map((c, ci) => finite(c, `gradient stop[${index}].color[${ci}]`));
     const posNorm = finite(stop.pos, `gradient stop[${index}].pos`);
-    if (posNorm < 0) throw new RangeError(`gradient stop[${index}].pos must be >= 0`);
+    if (posNorm < 0 || posNorm > 1) throw new RangeError(`gradient stop[${index}].pos must be in [0, 1], got ${posNorm}`);
     return { color, pos: posNorm * len };
   });
   return {
@@ -82,11 +88,12 @@ export function buildGradientSpec({ angleDeg = 180, box, stops }) {
 
 export function encodeGradientRow(spec) {
   if (!spec || typeof spec !== 'object') throw new TypeError('encodeGradientRow: expected spec object');
-  const box = spec.box && spec.box.length === 2 ? spec.box.map((v, i) => finite(v, `spec.box[${i}]`)) : null;
-  const dir = spec.dir && spec.dir.length === 2 ? spec.dir.map((v, i) => finite(v, `spec.dir[${i}]`)) : null;
+  const box = spec.box && spec.box.length === 2 ? Array.from(spec.box).map((v, i) => finite(v, `spec.box[${i}]`)) : null;
+  const dir = spec.dir && spec.dir.length === 2 ? Array.from(spec.dir).map((v, i) => finite(v, `spec.dir[${i}]`)) : null;
   if (!box || !dir) throw new TypeError('encodeGradientRow: box and dir are required');
   const len = finite(spec.len, 'spec.len');
-  const originOffset = spec.originOffset ? spec.originOffset.map((v, i) => finite(v, `spec.originOffset[${i}]`)) : [0, 0];
+  if (len < 0) throw new RangeError(`spec.len must be >= 0, got ${len}`);
+  const originOffset = spec.originOffset ? Array.from(spec.originOffset).map((v, i) => finite(v, `spec.originOffset[${i}]`)) : [0, 0];
   if (originOffset.length !== 2) throw new TypeError('encodeGradientRow: originOffset must have 2 entries');
   const repeat = spec.repeat === undefined ? 0 : finite(spec.repeat, 'spec.repeat');
   if (!Array.isArray(spec.stops) || spec.stops.length < 2 || spec.stops.length > MAX_GRADIENT_STOPS) {
@@ -114,7 +121,9 @@ export function encodeGradientRow(spec) {
     }
     const base = GRADIENT_SLOTS.stopBase + i * GRADIENT_SLOTS.stopStride;
     for (let c = 0; c < 4; c += 1) row[base + c] = finite(stop.color[c], `stop[${i}].color[${c}]`);
-    row[base + 4] = finite(stop.pos, `stop[${i}].pos`);
+    const stopPos = finite(stop.pos, `stop[${i}].pos`);
+    if (stopPos < 0) throw new RangeError(`stop[${i}].pos must be >= 0, got ${stopPos}`);
+    row[base + 4] = stopPos;
   }
   return row;
 }
@@ -127,7 +136,11 @@ export function decodeGradientRow(row) {
   if (rowKind !== PARAM_ROW_KIND.GRADIENT_LINEAR) {
     throw new Error(`decodeGradientRow: unsupported rowKind ${rowKind}`);
   }
-  const stopCount = Math.round(row[GRADIENT_SLOTS.stopCount]);
+  const rawStopCount = row[GRADIENT_SLOTS.stopCount];
+  if (!Number.isFinite(rawStopCount) || !Number.isInteger(rawStopCount)) {
+    throw new Error(`decodeGradientRow: invalid stopCount ${rawStopCount}`);
+  }
+  const stopCount = rawStopCount;
   if (stopCount < 1 || stopCount > MAX_GRADIENT_STOPS) {
     throw new Error(`decodeGradientRow: invalid stopCount ${stopCount}`);
   }
@@ -172,8 +185,13 @@ export class ParamTableBuilder {
   }
 
   addRow(row) {
-    if (!row || row.length !== PARAM_ROW_FLOATS) {
+    if (!row || typeof row.length !== 'number' || row.length !== PARAM_ROW_FLOATS) {
       throw new RangeError(`ParamTableBuilder.addRow: expected ${PARAM_ROW_FLOATS} floats`);
+    }
+    for (let i = 0; i < PARAM_ROW_FLOATS; i += 1) {
+      if (typeof row[i] !== 'number' || !Number.isFinite(row[i])) {
+        throw new RangeError(`ParamTableBuilder.addRow: row[${i}] expected finite number, got ${row[i]}`);
+      }
     }
     this._rows.push(Float32Array.from(row));
     return this._rows.length - 1;
