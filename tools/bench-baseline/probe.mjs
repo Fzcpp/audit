@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import {
   PROBE_METHOD_SEGMENTED_V2,
@@ -731,6 +731,179 @@ export function runCpuLoopProbe(options = {}) {
   return method === PROBE_METHOD_LEGACY
     ? runCpuLoopProbeLegacy(options)
     : runCpuLoopProbeV2(options);
+}
+
+const CPU_PROBE_CHILD_MODES = Object.freeze({
+  [PROBE_METHOD_SEGMENTED_V2]: 'node-cpu-workload-fixed-segmented-median-v2',
+  [PROBE_METHOD_LEGACY]: 'node-cpu-fixed-loop',
+});
+
+export function parseCpuLoopProbeChildOutput(stdout, { expectedMethod = null, expectedLabel = null } = {}) {
+  const text = typeof stdout === 'string' ? stdout.trim() : '';
+  if (!text) throw new Error('cpu-probe-child stdout is empty');
+  let parsed;
+  try {
+    parsed = JSON.parse(text);
+  } catch (e) {
+    throw new Error(`cpu-probe-child output is not valid JSON: ${e.message}`);
+  }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    throw new Error('cpu-probe-child JSON root must be an object');
+  }
+  if (typeof parsed.mode !== 'string' || !parsed.mode) throw new Error('cpu-probe-child missing mode');
+  if (typeof parsed.method !== 'string' || !parsed.method) throw new Error('cpu-probe-child missing method');
+  if (expectedMethod && parsed.method !== expectedMethod) {
+    throw new Error(`cpu-probe-child method mismatch: expected ${expectedMethod}, got ${parsed.method}`);
+  }
+  const expectedMode = CPU_PROBE_CHILD_MODES[parsed.method];
+  if (!expectedMode) throw new Error(`cpu-probe-child unknown method ${parsed.method}`);
+  if (parsed.mode !== expectedMode) {
+    throw new Error(`cpu-probe-child mode mismatch: method=${parsed.method} expects ${expectedMode}, got ${parsed.mode}`);
+  }
+  if (typeof parsed.label !== 'string' || !parsed.label) throw new Error('cpu-probe-child missing label');
+  if (expectedLabel && parsed.label !== expectedLabel) {
+    throw new Error(`cpu-probe-child label mismatch: expected ${expectedLabel}, got ${parsed.label}`);
+  }
+  if (typeof parsed.primaryMs !== 'number' || !Number.isFinite(parsed.primaryMs) || parsed.primaryMs <= 0) {
+    throw new Error('cpu-probe-child invalid primaryMs: must be a finite positive number');
+  }
+  if (typeof parsed.primaryUs !== 'number' || !Number.isFinite(parsed.primaryUs) || parsed.primaryUs <= 0) {
+    throw new Error('cpu-probe-child invalid primaryUs: must be a finite positive number');
+  }
+  if (typeof parsed.maxDeviationPct !== 'number' || !Number.isFinite(parsed.maxDeviationPct) || parsed.maxDeviationPct < 0) {
+    throw new Error('cpu-probe-child invalid maxDeviationPct: must be a finite non-negative number');
+  }
+  if (typeof parsed.pass !== 'boolean') {
+    throw new Error('cpu-probe-child invalid pass: must be a boolean');
+  }
+  const hasHostLoad = Object.prototype.hasOwnProperty.call(parsed, 'hostLoadPctDuringProbe') && parsed.hostLoadPctDuringProbe !== undefined;
+  if (!hasHostLoad) {
+    // legacy 探针输出本身不含 hostLoadPctDuringProbe（保持冻结 JSON 结构不变）；v2 必须显式给出
+    if (parsed.method === PROBE_METHOD_SEGMENTED_V2) {
+      throw new Error('cpu-probe-child missing hostLoadPctDuringProbe: must be a finite number or null');
+    }
+  } else if (parsed.hostLoadPctDuringProbe !== null
+    && (typeof parsed.hostLoadPctDuringProbe !== 'number' || !Number.isFinite(parsed.hostLoadPctDuringProbe))) {
+    throw new Error('cpu-probe-child invalid hostLoadPctDuringProbe: must be a finite number or null');
+  }
+  if (!Array.isArray(parsed.timesMs) || parsed.timesMs.length === 0) {
+    throw new Error('cpu-probe-child invalid timesMs: must be a non-empty array');
+  }
+  if (!parsed.timesMs.every((v) => typeof v === 'number' && Number.isFinite(v))) {
+    throw new Error('cpu-probe-child invalid timesMs: every element must be a finite number');
+  }
+  if (parsed.thresholdPct !== CPU_PROBE_V2_METHOD.thresholdPct) {
+    throw new Error(`cpu-probe-child thresholdPct must stay frozen at ${CPU_PROBE_V2_METHOD.thresholdPct}, got ${parsed.thresholdPct}`);
+  }
+  if (parsed.method === PROBE_METHOD_SEGMENTED_V2) {
+    const frozen = [
+      ['aluIterationsPerPass', CPU_PROBE_V2_METHOD.aluIterationsPerPass],
+      ['scanPassesPerPass', CPU_PROBE_V2_METHOD.scanPassesPerPass],
+      ['workArrayLength', CPU_PROBE_V2_METHOD.workArrayLength],
+      ['segmentCount', CPU_PROBE_V2_METHOD.segmentCount],
+      ['passesPerSegment', CPU_PROBE_V2_METHOD.passesPerSegment],
+    ];
+    for (const [key, expected] of frozen) {
+      if (parsed[key] !== expected) {
+        throw new Error(`cpu-probe-child frozen parameter ${key} mismatch: expected ${expected}, got ${parsed[key]}`);
+      }
+    }
+  }
+  return parsed;
+}
+
+export function runCpuLoopProbeInFreshProcess(options = {}) {
+  const label = String(options.label || 'cpu-loop-probe-v2');
+  const method = normalizeProbeMethod(options.method);
+  const timeoutMs = Number.isFinite(Number(options.timeoutMs)) && Number(options.timeoutMs) > 0
+    ? Math.trunc(Number(options.timeoutMs))
+    : 120000;
+  const childScriptPath = options.childScriptPath
+    ? path.resolve(String(options.childScriptPath))
+    : fileURLToPath(new URL('./cpu-probe-child.mjs', import.meta.url));
+  const nodeExecutable = options.nodeExecutable ? String(options.nodeExecutable) : process.execPath;
+  let result;
+  try {
+    result = spawnSync(nodeExecutable, [childScriptPath, label, method], {
+      cwd: options.cwd || process.cwd(),
+      env: options.env || process.env,
+      encoding: 'utf8',
+      timeout: timeoutMs,
+      maxBuffer: 8 * 1024 * 1024,
+      windowsHide: true,
+    });
+  } catch (e) {
+    return {
+      ok: false,
+      probe: null,
+      error: `cpu-probe-child spawn failed: ${String(e && e.message || e)}`,
+      exitCode: null,
+      signal: null,
+      timedOut: false,
+      childPid: null,
+      stderrSnippet: '',
+    };
+  }
+  const stdout = typeof result.stdout === 'string' ? result.stdout : '';
+  const stderr = typeof result.stderr === 'string' ? result.stderr : '';
+  const stderrSnippet = stderr.trim().slice(-400);
+  const childPid = Number.isInteger(result.pid) && result.pid > 0 ? result.pid : null;
+  const stderrSuffix = stderrSnippet ? ` (stderr: ${stderrSnippet})` : '';
+  if (result.error) {
+    const timedOut = result.error.code === 'ETIMEDOUT';
+    const error = timedOut
+      ? `cpu-probe-child timeout after ${timeoutMs}ms${stderrSuffix}`
+      : `cpu-probe-child spawn error: ${result.error.message}${stderrSuffix}`;
+    return {
+      ok: false,
+      probe: null,
+      error,
+      exitCode: typeof result.status === 'number' ? result.status : null,
+      signal: result.signal || null,
+      timedOut,
+      childPid,
+      stderrSnippet,
+    };
+  }
+  if (result.signal) {
+    return {
+      ok: false,
+      probe: null,
+      error: `cpu-probe-child killed by signal ${result.signal}${stderrSuffix}`,
+      exitCode: null,
+      signal: result.signal,
+      timedOut: false,
+      childPid,
+      stderrSnippet,
+    };
+  }
+  if (result.status !== 0) {
+    return {
+      ok: false,
+      probe: null,
+      error: `cpu-probe-child exited with code ${result.status}${stderrSuffix}`,
+      exitCode: result.status,
+      signal: null,
+      timedOut: false,
+      childPid,
+      stderrSnippet,
+    };
+  }
+  try {
+    const probe = parseCpuLoopProbeChildOutput(stdout, { expectedMethod: method, expectedLabel: label });
+    return { ok: true, probe, error: null, exitCode: 0, signal: null, timedOut: false, childPid, stderrSnippet };
+  } catch (e) {
+    return {
+      ok: false,
+      probe: null,
+      error: `cpu-probe-child output rejected: ${String(e && e.message || e)}`,
+      exitCode: result.status,
+      signal: null,
+      timedOut: false,
+      childPid,
+      stderrSnippet,
+    };
+  }
 }
 
 export function sampleLoadAverageSync({ seconds = 0 } = {}) {
