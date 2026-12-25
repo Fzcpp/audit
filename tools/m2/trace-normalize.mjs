@@ -118,7 +118,7 @@ export function normalizeNode(node) {
   return out;
 }
 
-export function normalizeSnapshot(snap) {
+export function normalizeSnapshot(snap, opts = {}) {
   if (!snap || typeof snap !== 'object') return null;
   const out = {};
   if (snap.error !== undefined && snap.error !== null && snap.error !== '') {
@@ -141,10 +141,51 @@ export function normalizeSnapshot(snap) {
     for (const k of Object.keys(snap.probes).sort()) {
       probes[k] = normalizeProbeValue(snap.probes[k]);
     }
-    out.probes = probes;
+    // Live (wall-clock) probe fields: moved to `live` so they are
+    // reported in the trace but never participate in matching.
+    const liveFields = opts.liveProbeFields || null;
+    if (liveFields) {
+      const split = extractLiveProbeFields(probes, liveFields);
+      out.probes = split.probes;
+      if (Object.keys(split.live).length) out.live = split.live;
+    } else {
+      out.probes = probes;
+    }
   }
   if (snap.url) out.url = normalizeRunIds(String(snap.url));
   return out;
+}
+
+// Wall-clock probe fields (M281): declared by the trajectory module
+// as live values (elapsed timer text, alive-zombie count over time,
+// battle timer). They are sampled values of a running simulation,
+// so two identical runs legitimately differ by one tick; matching
+// them would compare wall clocks, not DOM behaviour. The raw values
+// stay in the trace and in the normalized snapshot under `live`
+// (reported, never matched); the compared probe drops exactly the
+// declared keys. Imported lazily-shaped as a plain map argument so
+// this module stays dependency-free of the trajectory data file's
+// game list (the caller passes LIVE_PROBE_FIELDS via meta).
+export function extractLiveProbeFields(probes, liveFields) {
+  if (!probes || typeof probes !== 'object' || !liveFields) return { probes, live: {} };
+  const out = {};
+  const live = {};
+  for (const [probeName, value] of Object.entries(probes)) {
+    const drop = liveFields[probeName];
+    if (!drop || !value || typeof value !== 'object' || Array.isArray(value)) {
+      out[probeName] = value;
+      continue;
+    }
+    const kept = {};
+    const dropped = {};
+    for (const [k, v] of Object.entries(value)) {
+      if (drop.includes(k)) dropped[k] = v;
+      else kept[k] = v;
+    }
+    out[probeName] = kept;
+    if (Object.keys(dropped).length) live[probeName] = dropped;
+  }
+  return { probes: out, live };
 }
 
 function normalizeProbeValue(v) {
@@ -160,7 +201,7 @@ function normalizeProbeValue(v) {
   return String(v);
 }
 
-export function normalizeTrace(trace) {
+export function normalizeTrace(trace, opts = {}) {
   const t = trace && typeof trace === 'object' ? trace : {};
   const steps = Array.isArray(t.steps) ? t.steps : [];
   return {
@@ -176,7 +217,7 @@ export function normalizeTrace(trace) {
         ok: step.ok !== false,
       };
       if (step.detail !== undefined) out.detail = normalizeProbeValue(stripVolatile(step.detail));
-      if (step.snapshot) out.snapshot = normalizeSnapshot(step.snapshot);
+      if (step.snapshot) out.snapshot = normalizeSnapshot(step.snapshot, opts);
       if (step.error) out.error = stripVolatile(step.error);
       return out;
     }),
@@ -253,8 +294,8 @@ function isMissingTrace(trace) {
 // behaviour contract is state/text/attributes, geometry is reported but
 // can be excluded explicitly rather than silently).
 export function compareTraces(expectedTrace, actualTrace, meta = {}) {
-  const exp = normalizeTrace(expectedTrace);
-  const act = normalizeTrace(actualTrace);
+  const exp = normalizeTrace(expectedTrace, meta);
+  const act = normalizeTrace(actualTrace, meta);
   const caseId = meta.caseId || exp.gameId || act.gameId || '';
   if (isMissingTrace(expectedTrace) || isMissingTrace(actualTrace)) {
     return {
@@ -269,6 +310,7 @@ export function compareTraces(expectedTrace, actualTrace, meta = {}) {
     };
   }
   const ignoreRects = meta.ignoreRects === true;
+  const ignoreLive = !!(meta.liveProbeFields && Object.keys(meta.liveProbeFields).length);
   const stripRects = (t) => {
     if (!ignoreRects) return t;
     const clone = JSON.parse(JSON.stringify(t));
@@ -283,13 +325,16 @@ export function compareTraces(expectedTrace, actualTrace, meta = {}) {
   };
   const e = stripRects(exp);
   const a = stripRects(act);
+  if (ignoreLive) {
+    for (const t of [e, a]) for (const st of t.steps || []) { if (st.snapshot) delete st.snapshot.live; }
+  }
   const diffs = diffValues(e.steps, a.steps, '$.steps', [], meta.maxDiffs || 16);
   return { caseId, matched: diffs.length === 0, diffs };
 }
 
 export function compareStepSnapshots(expectedSnap, actualSnap, meta = {}) {
-  const e = normalizeSnapshot(expectedSnap);
-  const a = normalizeSnapshot(actualSnap);
+  const e = normalizeSnapshot(expectedSnap, meta);
+  const a = normalizeSnapshot(actualSnap, meta);
   if (meta.ignoreRects === true) {
     const strip = (n) => {
       if (!n || typeof n !== 'object') return n;
@@ -301,6 +346,8 @@ export function compareStepSnapshots(expectedSnap, actualSnap, meta = {}) {
     if (e?.root) e.root = strip(e.root);
     if (a?.root) a.root = strip(a.root);
   }
+  if (meta.liveProbeFields && e) delete e.live;
+  if (meta.liveProbeFields && a) delete a.live;
   const diffs = diffValues(e, a, '$', [], meta.maxDiffs || 16);
   return { matched: diffs.length === 0, diffs };
 }

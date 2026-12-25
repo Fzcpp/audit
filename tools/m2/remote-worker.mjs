@@ -155,11 +155,13 @@ async function runArm(browser, game, arm, payload) {
         if (s.action === 'waitMs') {
           await page.waitForTimeout(Math.min(5000, Number(s.ms) || 0));
         } else if (s.action === 'click') {
-          await page.locator(s.selector).first().click({ timeout: timeoutMs });
+          await page.locator(s.selector).first().click({ timeout: timeoutMs, force: s.force === true });
         } else if (s.action === 'hover') {
           await page.locator(s.selector).first().hover({ timeout: timeoutMs });
         } else if (s.action === 'pressKey') {
-          await page.keyboard.press(s.key, { timeout: timeoutMs });
+          // keyboard.press takes no timeout option; bound it with the
+          // same race the goto/snapshot paths use (P2-4).
+          await withStepTimeout(page.keyboard.press(s.key), timeoutMs, `pressKey(${s.name})`);
         } else if (s.action === 'mouseMove') {
           await page.mouse.move(Number(s.x) || 0, Number(s.y) || 0);
         } else if (s.action === 'waitFor') {
@@ -178,6 +180,7 @@ async function runArm(browser, game, arm, payload) {
           rootSelector: 'body',
           screenSelectors: game.screenSelectors || [],
           probeNames: game.probes || [],
+          genericSelectors: game.genericSelectors || [],
         }), 30000, `snapshot(${s.name})`);
       } catch (err) {
         rec.snapshot = { error: String(err && err.message ? err.message : err).slice(0, 300) };
@@ -215,6 +218,12 @@ async function runArm(browser, game, arm, payload) {
       installStatus: verdict.installStatus,
       installError: verdict.installError,
       bridgeArmOk: verdict.ok,
+      // A completed arm always ran its declared trajectory; an arm
+      // that died before/at navigation has steps.length < expected
+      // and/or a flowError. compare.mjs treats such arms as missing
+      // (unknown pageErrors), never as a measured zero (P2-1).
+      completedArm: flowError == null && steps.length === game.steps.length,
+      expectedSteps: game.steps.length,
     };
   }
 }
@@ -233,9 +242,69 @@ async function main() {
   const startedAt = new Date().toISOString();
   try {
     const traces = [];
+    const totalArms = payload.games.length * 3;
+    let completedArmCount = 0;
+    const baseEnvironment = (envInfo) => ({
+      host: 'tencent-cloud audit-tencent (Linux x86_64)',
+      browserLock: 'audit-with-browser-lock',
+      executablePath,
+      // partial unless EVERY arm completed its declared trajectory:
+      // a fault-isolation placeholder (or a mid-trajectory flowError
+      // arm) is present in `traces` but not completed (P2-1).
+      partial: completedArmCount < totalArms,
+      completedArms: completedArmCount,
+      totalArms,
+      ...(envInfo || {}),
+    });
+    // Incremental persistence (P2-4): each arm lands in its OWN
+    // file (arms/<game>__<arm>.json, O(1) write per arm) instead of
+    // rewriting the full growing raw.json after every arm (~79MB
+    // final file, O(n^2) I/O on the shared host). raw.json itself is
+    // written once at the end; a hard kill mid-sweep leaves the
+    // per-arm files plus no raw.json, which the orchestrator fetches
+    // and merges into { traces } (mergeArmFiles), marking the run
+    // partial from completedArmCount < totalArms (M281-R3 P2-2).
+    const armsDir = `${outPath}.arms`;
+    const writeArmFile = (trace) => {
+      fs.mkdirSync(armsDir, { recursive: true });
+      const safe = `${trace.gameId}__${trace.arm}`.replace(/[^A-Za-z0-9._-]/g, '_');
+      const tmp = path.join(armsDir, `${safe}.json.tmp`);
+      fs.writeFileSync(tmp, JSON.stringify(trace), 'utf8');
+      fs.renameSync(tmp, path.join(armsDir, `${safe}.json`));
+    };
+    const writeRaw = (envInfo) => {
+      fs.writeFileSync(outPath, JSON.stringify({
+        startedAt,
+        finishedAt: new Date().toISOString(),
+        environment: baseEnvironment(envInfo),
+        traces,
+      }), 'utf8');
+    };
     for (const game of payload.games) {
       for (const arm of ['native', 'native-again', 'bridge-guard']) {
-        traces.push(await runArm(browser, game, arm, payload));
+        let trace;
+        try {
+          trace = await runArm(browser, game, arm, payload);
+        } catch (err) {
+          // Per-arm fault isolation (M281 run1: a browser/context
+          // crash mid-sweep lost every earlier arm's traces because
+          // raw.json was only written at the very end). Record the
+          // arm as flowError and keep sweeping; the per-arm file
+          // persists progress so a later hard kill still leaves a
+          // usable partial artifact. The placeholder is marked
+          // completedArm:false — pageErrors: [] here is UNKNOWN,
+          // never a measured zero (compare.mjs missing caliber).
+          logLine(`ARM CRASH game=${game.id} arm=${arm}: ${String(err && err.message ? err.message : err).slice(0, 300)}`);
+          trace = {
+            gameId: game.id, arm, steps: [], pageErrors: [], consoleErrors: [],
+            flowError: String(err && err.message ? err.message : err).slice(0, 800),
+            bridgeStats: null, installStatus: 'missing-stats', installError: null, bridgeArmOk: arm !== 'bridge-guard',
+            completedArm: false, expectedSteps: game.steps.length,
+          };
+        }
+        traces.push(trace);
+        if (trace.completedArm === true) completedArmCount += 1;
+        writeArmFile(trace);
       }
     }
     const envInfo = await browser.newContext().then(async (c) => {
@@ -248,17 +317,7 @@ async function main() {
       await c.close();
       return info;
     }).catch(() => ({}));
-    fs.writeFileSync(outPath, JSON.stringify({
-      startedAt,
-      finishedAt: new Date().toISOString(),
-      environment: {
-        host: 'tencent-cloud audit-tencent (Linux x86_64)',
-        browserLock: 'audit-with-browser-lock',
-        executablePath,
-        ...envInfo,
-      },
-      traces,
-    }), 'utf8');
+    writeRaw(envInfo);
   } finally {
     await browser.close().catch(() => {});
     server.close();

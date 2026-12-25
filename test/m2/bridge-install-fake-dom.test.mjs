@@ -91,12 +91,7 @@ class FakeElement {
     this._attrs = new Map();
     this._innerHTML = '';
     this.childNodes = [];
-    this.style = {
-      _values: {},
-      setProperty(k, v) { this._values[k] = String(v); },
-      getPropertyValue(k) { return this._values[k] || ''; },
-      removeProperty() {},
-    };
+    this.style = makeFakeCssStyle(this);
     this._proto = null; // set by factory below
   }
   getAttribute(name) {
@@ -136,19 +131,105 @@ class FakeElement {
     else this._attrs.set('class', String(v));
   }
   appendChild(child) {
+    if (child.parentNode) child.parentNode.removeChild(child);
     this.childNodes.push(child);
+    child.parentNode = this;
+    child.parentElement = this.nodeType === 1 ? this : child.parentElement;
     return child;
+  }
+  insertBefore(child, ref) {
+    if (child.parentNode) child.parentNode.removeChild(child);
+    const i = ref ? this.childNodes.indexOf(ref) : -1;
+    if (i < 0) this.childNodes.push(child);
+    else this.childNodes.splice(i, 0, child);
+    child.parentNode = this;
+    child.parentElement = this.nodeType === 1 ? this : child.parentElement;
+    return child;
+  }
+  removeChild(child) {
+    const i = this.childNodes.indexOf(child);
+    if (i >= 0) this.childNodes.splice(i, 1);
+    if (child.parentNode === this) { child.parentNode = null; child.parentElement = null; }
+    return child;
+  }
+  get firstChild() { return this.childNodes[0] || null; }
+  get lastChild() { return this.childNodes[this.childNodes.length - 1] || null; }
+  get nextSibling() {
+    const p = this.parentNode;
+    if (!p) return null;
+    const i = p.childNodes.indexOf(this);
+    return i >= 0 ? (p.childNodes[i + 1] || null) : null;
+  }
+  get previousSibling() {
+    const p = this.parentNode;
+    if (!p) return null;
+    const i = p.childNodes.indexOf(this);
+    return i > 0 ? p.childNodes[i - 1] : null;
   }
   get innerHTML() {
     return this._innerHTML;
   }
   set innerHTML(v) {
     this._innerHTML = v == null ? '' : String(v);
+    // Tiny HTML subset parser (tags, attrs, text) so the native arm
+    // and the bridge arm build the same child tree. Not a general
+    // parser: test fixtures use well-nested simple markup only.
+    for (const c of this.childNodes) { c.parentNode = null; c.parentElement = null; }
+    this.childNodes = [];
+    if (!this._innerHTML) return;
+    const VOID = new Set(['img', 'br', 'hr', 'input', 'meta', 'link']);
+    const stack = [this];
+    const re = /<[^>]+>|[^<]+/g;
+    let m;
+    while ((m = re.exec(this._innerHTML)) !== null) {
+      const tok = m[0];
+      const top = stack[stack.length - 1];
+      if (tok.startsWith('</')) {
+        if (stack.length > 1) stack.pop();
+        continue;
+      }
+      if (tok.startsWith('<')) {
+        const inner = tok.slice(1, -1).trim();
+        const selfClose = inner.endsWith('/');
+        const tagMatch = inner.match(/^([a-zA-Z][a-zA-Z0-9-]*)/);
+        if (!tagMatch) continue;
+        const tag = tagMatch[1];
+        const el = new FakeElement(tag, 1);
+        el.parentNode = top;
+        el.parentElement = top;
+        for (const am of inner.matchAll(/([a-zA-Z-]+)(?:="([^"]*)")?/g)) {
+          if (am[1].toLowerCase() === tag.toLowerCase()) continue;
+          el._attrs.set(am[1], am[2] === undefined ? '' : am[2]);
+        }
+        top.childNodes.push(el);
+        if (!selfClose && !VOID.has(tag.toLowerCase())) stack.push(el);
+        continue;
+      }
+      const node = new FakeElement('#text', 3);
+      node.nodeValue = tok;
+      node.parentNode = top;
+      node.parentElement = top;
+      top.childNodes.push(node);
+    }
   }
   get textContent() {
-    return '';
+    if (this.nodeType === 3 || this.nodeType === 8) return String(this.nodeValue || '');
+    return (this.childNodes || []).map((c) => c.textContent || '').join('');
   }
-  set textContent(_v) {}
+  set textContent(v) {
+    if (this.nodeType === 3 || this.nodeType === 8) { this.nodeValue = String(v == null ? '' : v); return; }
+    for (const c of this.childNodes) { c.parentNode = null; c.parentElement = null; }
+    this.childNodes = [];
+    this._innerHTML = '';
+    const t = v == null ? '' : String(v);
+    if (t) {
+      const node = new FakeElement('#text', 3);
+      node.nodeValue = t;
+      node.parentNode = this;
+      node.parentElement = this;
+      this.childNodes.push(node);
+    }
+  }
   querySelector() {
     return null;
   }
@@ -158,6 +239,71 @@ class FakeElement {
   matches() {
     return false;
   }
+}
+
+// CSSOM-faithful fake style: the style ATTRIBUTE is the source of
+// truth (like a real element). setProperty/removeProperty mutate the
+// attribute through host reserialization: rgb() colors expand to
+// rgb(r, g, b), declarations are re-emitted sorted with trailing
+// ';' — exactly the browser behavior that made the bridge arm's
+// attribute text diverge from the native arm in M265 run5. Values
+// set through the attribute itself stay byte-verbatim. The adapter
+// reads style._values on the WRAPPER (a plain bag), never this
+// object, so modeling _values here as a parse of the attribute is
+// only used by installer internals that touch the real element.
+function makeFakeCssStyle(el) {
+  const parse = (text) => {
+    const out = {};
+    for (const part of String(text || '').split(';')) {
+      const i = part.indexOf(':');
+      if (i < 0) continue;
+      const k = part.slice(0, i).trim();
+      const v = part.slice(i + 1).trim();
+      if (k && v) out[k] = v;
+    }
+    return out;
+  };
+  const reserialize = (decls) => Object.keys(decls).sort()
+    .map((k) => {
+      let v = String(decls[k]);
+      const m = v.match(/^#([0-9a-f]{6})$/i);
+      if (m) {
+        const n = parseInt(m[1], 16);
+        v = `rgb(${(n >> 16) & 255}, ${(n >> 8) & 255}, ${n & 255})`;
+      }
+      return `${k}: ${v};`;
+    })
+    .join(' ');
+  const style = {
+    get _values() { return parse(el._attrs.get('style') || ''); },
+    set _values(v) {
+      const text = reserialize(v || {});
+      if (text) el._attrs.set('style', text);
+      else el._attrs.delete('style');
+    },
+    setProperty(k, v) {
+      const decls = parse(el._attrs.get('style') || '');
+      decls[String(k)] = String(v);
+      el._attrs.set('style', reserialize(decls));
+    },
+    getPropertyValue(k) {
+      return parse(el._attrs.get('style') || '')[String(k)] || '';
+    },
+    removeProperty(k) {
+      const decls = parse(el._attrs.get('style') || '');
+      delete decls[String(k)];
+      const text = reserialize(decls);
+      if (text) el._attrs.set('style', text);
+      else el._attrs.delete('style');
+      return '';
+    },
+    get cssText() { return el._attrs.get('style') || ''; },
+    set cssText(v) {
+      if (v == null || v === '') el._attrs.delete('style');
+      else el._attrs.set('style', reserialize(parse(String(v))));
+    },
+  };
+  return style;
 }
 
 function makeFakeWindow() {
@@ -368,4 +514,77 @@ test('P1-1 teeth: repeated mixed writes keep stats consistent (no fallback storm
   const s = win.__m2BridgeStats;
   assert.equal(s.setAttribute.calls, 50);
   assert.equal(s.setAttribute.changed + s.setAttribute.sameValue, s.setAttribute.calls);
+});
+
+// ---------------------------------------------------------------------------
+// M281 teeth: style writeback (M265 run5 defects).
+// The fake CSSOM above reserializes rgb() and reorders declarations
+// exactly like Chromium, so any bridge path that still goes through
+// el.style.setProperty — or that only mutates the wrapper bag —
+// shows up here as attribute text diverging from the game's bytes.
+// ---------------------------------------------------------------------------
+
+test('M281 teeth: fresh innerHTML keeps --detail-rarity verbatim (no CSSOM reserialization)', () => {
+  const win = makeFakeWindow();
+  runInitScriptInFakeWindow(win);
+  const host = win.document.createElement('div');
+
+  host.innerHTML = '<div class="detail-hero" style="--detail-rarity:#8cb4d4"><span>骑士</span></div>';
+  const hero = host.childNodes[0];
+  assert.ok(hero, 'fresh hero element must exist');
+  assert.equal(
+    hero.getAttribute('style'),
+    '--detail-rarity:#8cb4d4',
+    'custom property must land byte-identically, not rgb()-expanded by CSSOM',
+  );
+});
+
+test('M281 teeth: reconcile value change rewrites reused element style attribute', () => {
+  const win = makeFakeWindow();
+  runInitScriptInFakeWindow(win);
+  const host = win.document.createElement('div');
+
+  host.innerHTML = '<div class="detail-hero" style="--detail-rarity:#8cb4d4"><span>骑士</span></div>';
+  const first = host.childNodes[0];
+  assert.equal(first.getAttribute('style'), '--detail-rarity:#8cb4d4');
+
+  const handledBefore = win.__m2BridgeStats.innerHTML.handled;
+  host.innerHTML = '<div class="detail-hero" style="--detail-rarity:#e3344f"><span>法师</span></div>';
+  assert.ok(win.__m2BridgeStats.innerHTML.handled > handledBefore, 'second write must go through the reconcile path');
+  const second = host.childNodes[0];
+  assert.equal(second, first, 'reconcile must REUSE the existing element, not rebuild it');
+  assert.equal(second.getAttribute('style'), '--detail-rarity:#e3344f', 'reused element must receive the new custom-property value byte-identically');
+  assert.equal(second.textContent.includes('法师'), true);
+});
+
+test('M281 teeth: multi-declaration style keeps game order and values', () => {
+  const win = makeFakeWindow();
+  runInitScriptInFakeWindow(win);
+  const host = win.document.createElement('div');
+
+  host.innerHTML = '<div style="opacity:0.5; --detail-rarity:#8cb4d4; color:#fff">x</div>';
+  host.innerHTML = '<div style="opacity:0.5; --detail-rarity:#8cb4d4; color:#fff">y</div>';
+  const el = host.childNodes[0];
+  assert.ok(el, 'element must exist');
+  assert.equal(
+    el.getAttribute('style'),
+    'opacity:0.5; --detail-rarity:#8cb4d4; color:#fff',
+    'declaration order and values must match the native parser bytes',
+  );
+});
+
+test('M281 teeth: setAttribute(style) stays byte-identical; game el.style.setProperty stays native', () => {
+  const win = makeFakeWindow();
+  runInitScriptInFakeWindow(win);
+
+  const el = win.document.createElement('div');
+  el.setAttribute('style', '--blade:#ffd15c');
+  assert.equal(el.getAttribute('style'), '--blade:#ffd15c');
+
+  // Game code styling through the real CSSOM is host-owned in both
+  // arms: the installer must not patch el.style, so the fake CSSOM
+  // reserializes (#ffd15c -> rgb(...)) exactly like Chromium would
+  // on the native arm.
+  el.style.setProperty('--blade', '#ffd15c');
+  assert.equal(el.getAttribute('style'), '--blade: rgb(255, 209, 92);');
 });

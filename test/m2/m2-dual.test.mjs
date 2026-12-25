@@ -17,7 +17,7 @@ import {
 } from '../../tools/m2/trace-normalize.mjs';
 import { getGameSteps, getGameProbes, assertValidSteps, M2_GAMES } from '../../tools/m2/trajectories.mjs';
 import { buildDualRunReport, renderMarkdownReport, compareGameTraces } from '../../tools/m2/compare.mjs';
-import { parseArgs, buildRemotePayload, resolveGamesRoot } from '../../tools/m2/run-m2-dual.mjs';
+import { parseArgs, buildRemotePayload, resolveGamesRoot, mergeArmFiles } from '../../tools/m2/run-m2-dual.mjs';
 import { buildM2InitScript, buildM2RunnerSource, assertBundleSelfContained } from '../../tools/m2/bundle.mjs';
 import { snapshotInPage } from '../../tools/m2/snapshot.mjs';
 
@@ -93,6 +93,7 @@ test('compareStepSnapshots ignoreRects drops geometry only', () => {
 test('trajectories valid for both games with probes', () => {
   for (const id of M2_GAMES) {
     assert.equal(assertValidSteps(id, getGameSteps(id)), true);
+    assert.ok(getGameSteps(id).length >= 5, `${id} must keep the >=5 step guard`);
     assert.ok(getGameProbes(id).length >= 2);
   }
   assert.throws(() => assertValidSteps('clash-royale', [{ name: 'x', action: 'click' }]));
@@ -142,7 +143,7 @@ test('buildDualRunReport + markdown render honest stats', () => {
 
 test('parseArgs defaults and validation', () => {
   const d = parseArgs([]);
-  assert.deepEqual(d.games, ['clash-royale', 'boxhead']);
+  assert.deepEqual(d.games, ['clash-royale', 'boxhead', 'metro-dash', 'fruit-ninja', 'brick-breaker', 'crossy-road', 'flippy-knife', 'sheep-sheep', 'random-dice']);
   assert.ok(d.outDir.endsWith('m265-m2-dom-p0'));
   const c = parseArgs(['--games=boxhead', '--ignore-rects']);
   assert.deepEqual(c.games, ['boxhead']);
@@ -184,17 +185,55 @@ test('snapshotInPage is a plain function with bounded output keys', () => {
 test('orchestrator source enforces remote-only + lock + cleanup + no reports writes', () => {
   const src = fs.readFileSync(path.join(AUDIT_ROOT, 'tools', 'm2', 'run-m2-dual.mjs'), 'utf8');
   assert.ok(src.includes('audit-with-browser-lock'));
-  assert.ok(src.includes('AUDIT_BROWSER_LOCK_TIMEOUT_SEC=900'));
+  assert.ok(src.includes('AUDIT_BROWSER_LOCK_TIMEOUT_SEC=1800'));
   assert.ok(src.includes('mktemp -d /tmp/m2-dual-'));
   assert.ok(src.includes("rm -rf"));
   // Every module the remote worker imports must be staged to the
   // remote temp dir (bridge-verdict.mjs was missed in run2 -> ESM
   // not-found inside the lock window).
   assert.ok(src.includes("'bridge-verdict.mjs'"), 'orchestrator must stage bridge-verdict.mjs alongside remote-worker.mjs');
+  // remote-worker imports ./bridge-verdict.mjs only; nothing else to stage.
   assert.ok(!src.includes("reports', 'dom-p0'"), 'must not write shared reports');
   assert.ok(src.includes('m265-m2-dom-p0'));
   // token env var names must never be referenced
   assert.ok(!new RegExp('GITHUB' + '_TOKEN|GH' + '_TOKEN').test(src));
+});
+
+test('M281-R3 teeth: mergeArmFiles merges per-arm files in sweep order, skips unreadable (P2-2)', () => {
+  const t = (gameId, arm, completedArm = true) => ({ gameId, arm, steps: [{ index: 0, name: 's0', ok: true }], completedArm });
+  const entries = [
+    { filename: 'boxhead__bridge-guard.json', trace: t('boxhead', 'bridge-guard') },
+    { filename: 'clash-royale__native.json', trace: t('clash-royale', 'native') },
+    { filename: 'boxhead__native-again.json', trace: t('boxhead', 'native-again') },
+    { filename: 'boxhead__native.json.tmp', trace: null },
+    { filename: 'clash-royale__bridge-guard.json', trace: t('clash-royale', 'bridge-guard', false) },
+    { filename: 'garbage.json', trace: { nope: true } },
+    { filename: 'other__native.json', trace: t('not-a-game', 'native') },
+  ];
+  const merged = mergeArmFiles(entries, { games: ['clash-royale', 'boxhead'] });
+  assert.deepEqual(merged.traces.map((x) => `${x.gameId}::${x.arm}`), [
+    'clash-royale::native',
+    'clash-royale::bridge-guard',
+    'boxhead::native-again',
+    'boxhead::bridge-guard',
+  ]);
+  // partial derivation the report relies on: completed < total (3 x 2).
+  const completed = merged.traces.filter((x) => x.completedArm === true).length;
+  assert.ok(completed < 2 * 3, 'hard-kill partial must stay partial');
+  assert.deepEqual(mergeArmFiles([], { games: ['boxhead'] }), { traces: [] });
+  assert.deepEqual(mergeArmFiles(null), { traces: [] });
+});
+
+test('M281-R3 teeth: orchestrator falls back to .arms fetch when raw.json is missing (P2-2)', () => {
+  const src = fs.readFileSync(path.join(AUDIT_ROOT, 'tools', 'm2', 'run-m2-dual.mjs'), 'utf8');
+  // A hard kill leaves per-arm files but no raw.json; both fetch
+  // failures must surface as one honest error, never a silent loss.
+  assert.ok(src.includes("${remoteTmpDir}/raw.json.arms"), 'must fetch the per-arm dir on raw.json miss');
+  assert.ok(src.includes('mergeArmFiles(armEntries'), 'must merge fetched arm files into { traces }');
+  assert.ok(src.includes('no raw.json and no per-arm files fetched'), 'double fetch failure must throw one clear error');
+  // The R2 stale comment ("worker already wrote a partial raw.json
+  // (incremental writes)") must stay gone — raw.json is end-only now.
+  assert.ok(!src.includes('already wrote\na partial raw.json'), 'stale partial-raw.json claim must not return');
 });
 
 test('resolveGamesRoot resolves an explicit games root with markers (self-contained)', () => {
@@ -220,6 +259,7 @@ test('resolveGamesRoot finds a real games root with markers or throws listing at
   }
   assert.ok(fs.existsSync(path.join(root, 'clash-royale', 'lowpoly.json')));
   assert.ok(fs.existsSync(path.join(root, 'boxhead', 'lowpoly.json')));
+  assert.ok(fs.existsSync(path.join(root, 'random-dice', 'lowpoly.json')));
 });
 
 test('normalizeTrace keeps step order (never sorts)', () => {
