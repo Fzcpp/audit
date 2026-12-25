@@ -13,11 +13,13 @@ import {
   buildHudInstances,
 } from '../../prototypes/mountir/presets.mjs';
 import { createBattleHudTemplate, createHandCardTemplateWithSlots } from '../../prototypes/mountir/presets.mjs';
+import { runMountIRE2EAssembly } from '../../prototypes/mountir/e2e-assembly.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 export const AUDIT_ROOT = path.resolve(__dirname, '..', '..');
 export const OWN_KERNEL_WASM = path.join(AUDIT_ROOT, 'crates', 'audit-layout-kernel', 'dist', 'audit_layout_kernel.wasm');
 export const FONT_SHAPER_WASM = path.join(AUDIT_ROOT, 'crates', 'audit-font-shaper', 'dist', 'audit_font_shaper.wasm');
+export const AIR1_FIXTURE_PATH = path.join(AUDIT_ROOT, 'reports', 'compiled-ir', 'bin', 'clash-royale.air1');
 
 export function resolveSystemFont(fontPathOption) {
   if (fontPathOption) {
@@ -98,6 +100,7 @@ export async function runOwnKernelSummary(options = {}) {
   const summary = {
     schema: 'audit-mountir-own-kernel-check/1',
     mode: 'pure-node-webassembly',
+    kernelMode: 'own-rust',
     browserLaunched: false,
     environment: {
       nodeVersion: process.version,
@@ -115,6 +118,8 @@ export async function runOwnKernelSummary(options = {}) {
     baselineLk2Comparison: null,
     random100StepSequence: {},
     disposeCleanup: {},
+    e2eAssembly: null,
+    gateClaims: null,
     pass: false,
   };
 
@@ -357,6 +362,27 @@ export async function runOwnKernelSummary(options = {}) {
     };
   }
 
+  // 5) End-to-end assembly (own kernel + FontShaper/provider + M95 SoA render bridge + M98 fragment pipeline).
+  // Pure Node WebAssembly only: never a browser windowValid / formal M1 milestone gate.
+  {
+    const air1Path = options.air1Path || AIR1_FIXTURE_PATH;
+    const air1Bytes = options.air1Bytes || fs.readFileSync(air1Path);
+    summary.e2eAssembly = await runMountIRE2EAssembly({
+      ownKernelWasmBytes: kernelWasmBytes,
+      textProvider,
+      baselineWasmBytes,
+      air1Bytes,
+      viewportWidth: 800,
+      viewportHeight: 900,
+    });
+    summary.gateClaims = {
+      evidenceLevel: summary.e2eAssembly.evidence,
+      browserWindowValid: false,
+      formalM1MilestoneGate: false,
+      remainingBrowserGates: summary.e2eAssembly.remainingBrowserGates,
+    };
+  }
+
   summary.pass = Boolean(
     summary.l1FixedWidth.l1AcceptedCount === 600
     && summary.l1FixedWidth.jsUpdateDeltaDelta === 0
@@ -386,7 +412,8 @@ export async function runOwnKernelSummary(options = {}) {
     && summary.disposeCleanup.sessionDisposed
     && summary.disposeCleanup.auditSessionFreeCallsDelta >= 1
     && (!summary.baselineLk2Comparison.baselinePresent
-      || (summary.baselineLk2Comparison.bridgeScenariosMaxErrPx <= 0.05 && summary.baselineLk2Comparison.random100FinalMaxErrPx <= 0.05)),
+      || (summary.baselineLk2Comparison.bridgeScenariosMaxErrPx <= 0.05 && summary.baselineLk2Comparison.random100FinalMaxErrPx <= 0.05))
+    && summary.e2eAssembly.pass === true,
   );
 
   return summary;

@@ -536,6 +536,10 @@ export class OwnRustKernelMountController {
 
         if (n.kind === 'progress') {
           const slotDef = n.slots.find((s) => s.type === 'progress');
+          if (slotDef) {
+            const progressBinding = comp.bindings.get(slotDef.name);
+            if (progressBinding) progressBinding.kernelBox = localBox.slice();
+          }
           const prog = comp.progressValues && slotDef && comp.progressValues.has(slotDef.name) ? comp.progressValues.get(slotDef.name) : n.initialProgress;
           const trackR = rectFromXywh(localBox[0], localBox[1], localBox[2], localBox[3]);
           const fillLocal = computeProgressBox({ ...n, box: localBox }, prog);
@@ -1058,7 +1062,14 @@ export class OwnRustKernelMountController {
   }
 
   translateComponent(handleOrKey, absoluteOffsetX, absoluteOffsetY, guard) {
-    return this.drawPlan.translateComponent(handleOrKey, absoluteOffsetX, absoluteOffsetY, guard);
+    const res = this.drawPlan.translateComponent(handleOrKey, absoluteOffsetX, absoluteOffsetY, guard);
+    if (res && res.tier === 1) {
+      const comp = this._resolveComp(handleOrKey);
+      const g0 = this.runtime.store.getG0State(comp.handle);
+      comp.placement.offsetX = g0.offsetX;
+      comp.placement.offsetY = g0.offsetY;
+    }
+    return res;
   }
 
   setComponentOrigin(handleOrKey, originX, originY) {
