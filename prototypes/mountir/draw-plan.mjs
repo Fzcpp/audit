@@ -344,6 +344,14 @@ function writeKernelInstanceF32(out, base, item) {
     writeGradientInstanceAt(out, base, { rect, radii: node.radii, paramRow: node.gradientRow, opacity: item.opacity, color: node.color });
     return;
   }
+  if (item.kindLabel === 'track') {
+    writeFillInstanceAt(out, base, { rect, radii: node.radii, color: node.trackColor, opacity: item.opacity, axisAligned: false });
+    return;
+  }
+  if (item.kindLabel === 'fill') {
+    writeFillInstanceAt(out, base, { rect, radii: node.radii, color: node.fillColor, opacity: item.opacity, axisAligned: false });
+    return;
+  }
   writeFillInstanceAt(out, base, { rect, radii: node.radii, color: node.color, opacity: item.opacity, axisAligned: false });
 }
 
