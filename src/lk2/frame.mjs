@@ -653,6 +653,271 @@ function writeFirstLineText(w, firstLine) {
   }
 }
 
+// M320 cold path: exact sniff + rebuild for a bundle that is already the
+// output of normalizeTextBundle() (buildTextBundleFromShaped shape). Returns
+// a fresh canonical bundle (exactly the five normalized keys, nested objects
+// rebuilt) or null, so bytes, content keys, output shape and error behaviour
+// are unchanged and extra or inherited keys and shared references never leak
+// through. True only when every field normalizeTextBundle would read is an OWN
+// DATA property in canonical form: f32-stable numbers, no -0, canonical
+// metrics objects with every field own (or null where allowed), inline entries
+// with the full canonical field set, advances as dense arrays of f32-stable
+// numbers. Anything else returns null and the caller takes the canonical
+// normalizeTextBundle path.
+//
+// M327: fields are probed with getOwnPropertyDescriptor and the descriptor
+// values feed the rebuild directly, so an accessor-backed field bails out with
+// ZERO property reads in a single pass. A getter-backed input must take the
+// legacy path untouched, otherwise the sniff's reads change getter read
+// order/count relative to legacy normalizeTextBundle (which
+// textBundleContentKey's read sequence is pinned against).
+//
+// M327 R3 (review P2-1/P2-2): the descriptor pass costs more than a plain
+// read per advances element, and any pre-pass (size gate included) risks
+// touching accessor fields — including an accessor `Symbol.toStringTag` via
+// isPlainObject — before legacy runs. Measuring showed no bundle shape where
+// gate+sniff reliably beats legacy, so normalizeTextBundle no longer calls
+// the sniff at all: it always takes the canonical path below, which is
+// getter-order-correct by construction (pinned by
+// textBundleContentKey's read sequence) and at legacy baseline cost for
+// every shape. isAlreadyNormalizedBundleForMount keeps its size-independent,
+// zero-getter-read semantics for the M320 tests and explicit callers.
+const SNIFF_ACCESSOR = Symbol('sniffAccessor');
+const SNIFF_INVALID = Symbol('sniffInvalid');
+
+function sniffOwnDataField(obj, key) {
+  const desc = Object.getOwnPropertyDescriptor(obj, key);
+  if (desc === undefined) return undefined;
+  return 'value' in desc ? desc.value : SNIFF_ACCESSOR;
+}
+
+function isF32StableNumber(v) {
+  return typeof v === 'number' && Number.isFinite(v) && Math.fround(v) === v;
+}
+
+function isCanonicalF32(v) {
+  return isF32StableNumber(v) && !Object.is(v, -0);
+}
+
+function isSniffOptionalF32(v) {
+  return v !== undefined && (v === null || isCanonicalF32(v));
+}
+
+function sniffCanonicalAdvancesArray(adv) {
+  if (adv === null) return null;
+  if (!Array.isArray(adv)) return SNIFF_INVALID;
+  const len = adv.length;
+  const out = new Array(len);
+  for (let i = 0; i < len; i += 1) {
+    const v = sniffOwnDataField(adv, i);
+    if (!isCanonicalF32(v)) return SNIFF_INVALID;
+    out[i] = v;
+  }
+  return out;
+}
+
+function sniffCanonicalFontMetrics(fm) {
+  if (fm === null) return null;
+  if (!isPlainObject(fm)) return SNIFF_INVALID;
+  const ascent = sniffOwnDataField(fm, 'ascent');
+  if (!isCanonicalF32(ascent)) return SNIFF_INVALID;
+  const descent = sniffOwnDataField(fm, 'descent');
+  if (!isCanonicalF32(descent)) return SNIFF_INVALID;
+  const strutAscent = sniffOwnDataField(fm, 'strutAscent');
+  if (!isCanonicalF32(strutAscent)) return SNIFF_INVALID;
+  const normalLineHeight = sniffOwnDataField(fm, 'normalLineHeight');
+  if (!isSniffOptionalF32(normalLineHeight)) return SNIFF_INVALID;
+  const lineAscent = sniffOwnDataField(fm, 'lineAscent');
+  if (!isCanonicalF32(lineAscent)) return SNIFF_INVALID;
+  const lineBoxHeight = sniffOwnDataField(fm, 'lineBoxHeight');
+  if (!isCanonicalF32(lineBoxHeight)) return SNIFF_INVALID;
+  const primaryNormalLineHeight = sniffOwnDataField(fm, 'primaryNormalLineHeight');
+  if (!isSniffOptionalF32(primaryNormalLineHeight)) return SNIFF_INVALID;
+  const primaryLineAscent = sniffOwnDataField(fm, 'primaryLineAscent');
+  if (!isSniffOptionalF32(primaryLineAscent)) return SNIFF_INVALID;
+  return {
+    ascent,
+    descent,
+    strutAscent,
+    normalLineHeight,
+    lineAscent,
+    lineBoxHeight,
+    primaryNormalLineHeight,
+    primaryLineAscent,
+  };
+}
+
+function sniffCanonicalTextMetrics(tm) {
+  if (tm === null) return null;
+  if (!isPlainObject(tm)) return SNIFF_INVALID;
+  const width = sniffOwnDataField(tm, 'width');
+  if (!isCanonicalF32(width)) return SNIFF_INVALID;
+  const ascent = sniffOwnDataField(tm, 'ascent');
+  if (!isCanonicalF32(ascent)) return SNIFF_INVALID;
+  const descent = sniffOwnDataField(tm, 'descent');
+  if (!isCanonicalF32(descent)) return SNIFF_INVALID;
+  const normalLineHeight = sniffOwnDataField(tm, 'normalLineHeight');
+  if (!isSniffOptionalF32(normalLineHeight)) return SNIFF_INVALID;
+  const xHeight = sniffOwnDataField(tm, 'xHeight');
+  if (!isCanonicalF32(xHeight)) return SNIFF_INVALID;
+  const strutAscent = sniffOwnDataField(tm, 'strutAscent');
+  if (!isCanonicalF32(strutAscent)) return SNIFF_INVALID;
+  const lineAscent = sniffOwnDataField(tm, 'lineAscent');
+  if (!isCanonicalF32(lineAscent)) return SNIFF_INVALID;
+  const lineBoxHeight = sniffOwnDataField(tm, 'lineBoxHeight');
+  if (!isCanonicalF32(lineBoxHeight)) return SNIFF_INVALID;
+  return { width, ascent, descent, normalLineHeight, xHeight, strutAscent, lineAscent, lineBoxHeight };
+}
+
+function sniffCanonicalFirstLine(fl) {
+  if (fl === null) return null;
+  if (!isPlainObject(fl)) return SNIFF_INVALID;
+  const width = sniffOwnDataField(fl, 'width');
+  if (!isCanonicalF32(width)) return SNIFF_INVALID;
+  const ascent = sniffOwnDataField(fl, 'ascent');
+  if (!isCanonicalF32(ascent)) return SNIFF_INVALID;
+  const descent = sniffOwnDataField(fl, 'descent');
+  if (!isCanonicalF32(descent)) return SNIFF_INVALID;
+  const normalLineHeight = sniffOwnDataField(fl, 'normalLineHeight');
+  if (!isSniffOptionalF32(normalLineHeight)) return SNIFF_INVALID;
+  const trimWidth = sniffOwnDataField(fl, 'trimWidth');
+  if (!isSniffOptionalF32(trimWidth)) return SNIFF_INVALID;
+  const strutAscent = sniffOwnDataField(fl, 'strutAscent');
+  if (!isCanonicalF32(strutAscent)) return SNIFF_INVALID;
+  const naturalLineHeight = sniffOwnDataField(fl, 'naturalLineHeight');
+  if (!isSniffOptionalF32(naturalLineHeight)) return SNIFF_INVALID;
+  const lineAscent = sniffOwnDataField(fl, 'lineAscent');
+  if (!isCanonicalF32(lineAscent)) return SNIFF_INVALID;
+  const lineBoxHeight = sniffOwnDataField(fl, 'lineBoxHeight');
+  if (!isCanonicalF32(lineBoxHeight)) return SNIFF_INVALID;
+  const advancesField = sniffOwnDataField(fl, 'advances');
+  if (advancesField === undefined) return SNIFF_INVALID;
+  const advances = sniffCanonicalAdvancesArray(advancesField);
+  if (advances === SNIFF_INVALID) return SNIFF_INVALID;
+  return {
+    width,
+    ascent,
+    descent,
+    normalLineHeight,
+    trimWidth,
+    strutAscent,
+    naturalLineHeight,
+    lineAscent,
+    lineBoxHeight,
+    advances,
+  };
+}
+
+function sniffCanonicalInlineEntry(entry) {
+  if (!isPlainObject(entry)) return SNIFF_INVALID;
+  const kind = sniffOwnDataField(entry, 'kind');
+  if (kind === 'element') {
+    const nodeId = sniffOwnDataField(entry, 'nodeId');
+    if (!(Number.isInteger(nodeId) && nodeId >= 1 && nodeId <= MAX_NODE_ID)) return SNIFF_INVALID;
+    return { kind: 'element', nodeId };
+  }
+  if (kind !== 'text') return SNIFF_INVALID;
+  const width = sniffOwnDataField(entry, 'width');
+  if (!isCanonicalF32(width)) return SNIFF_INVALID;
+  const ascent = sniffOwnDataField(entry, 'ascent');
+  if (!isCanonicalF32(ascent)) return SNIFF_INVALID;
+  const descent = sniffOwnDataField(entry, 'descent');
+  if (!isCanonicalF32(descent)) return SNIFF_INVALID;
+  const normalLineHeight = sniffOwnDataField(entry, 'normalLineHeight');
+  if (!isSniffOptionalF32(normalLineHeight)) return SNIFF_INVALID;
+  const trimWidth = sniffOwnDataField(entry, 'trimWidth');
+  if (!isSniffOptionalF32(trimWidth)) return SNIFF_INVALID;
+  const strutAscent = sniffOwnDataField(entry, 'strutAscent');
+  if (!isCanonicalF32(strutAscent)) return SNIFF_INVALID;
+  const text = sniffOwnDataField(entry, 'text');
+  if (text === undefined || (text !== null && typeof text !== 'string')) return SNIFF_INVALID;
+  const textOffset = sniffOwnDataField(entry, 'textOffset');
+  if (textOffset === undefined) return SNIFF_INVALID;
+  if (textOffset !== null && !(Number.isInteger(textOffset) && textOffset >= 0 && textOffset <= 0xffffffff && !Object.is(textOffset, -0))) return SNIFF_INVALID;
+  const advancesField = sniffOwnDataField(entry, 'advances');
+  if (advancesField === undefined) return SNIFF_INVALID;
+  const advances = sniffCanonicalAdvancesArray(advancesField);
+  if (advances === SNIFF_INVALID) return SNIFF_INVALID;
+  const lineAscent = sniffOwnDataField(entry, 'lineAscent');
+  if (!isCanonicalF32(lineAscent)) return SNIFF_INVALID;
+  const lineBoxHeight = sniffOwnDataField(entry, 'lineBoxHeight');
+  if (!isCanonicalF32(lineBoxHeight)) return SNIFF_INVALID;
+  const advanceOnly = sniffOwnDataField(entry, 'advanceOnly');
+  if (advanceOnly !== true && advanceOnly !== false) return SNIFF_INVALID;
+  const naturalLineHeight = sniffOwnDataField(entry, 'naturalLineHeight');
+  if (!isSniffOptionalF32(naturalLineHeight)) return SNIFF_INVALID;
+  // buildTextBundleFromShaped omits firstLine; normalize adds null. But
+  // normalizeInlineEntry reads the snake_case first_line alias via pick, so
+  // any defined own alias must take the canonical path instead.
+  let firstLine = null;
+  if (contentKeyHasOwn.call(entry, 'firstLine')) {
+    const firstLineField = sniffOwnDataField(entry, 'firstLine');
+    if (firstLineField === undefined) {
+      if (contentKeyHasOwn.call(entry, 'first_line') && sniffOwnDataField(entry, 'first_line') !== undefined) return SNIFF_INVALID;
+    } else {
+      firstLine = sniffCanonicalFirstLine(firstLineField);
+      if (firstLine === SNIFF_INVALID) return SNIFF_INVALID;
+    }
+  } else if (contentKeyHasOwn.call(entry, 'first_line') && sniffOwnDataField(entry, 'first_line') !== undefined) {
+    return SNIFF_INVALID;
+  }
+  return {
+    kind: 'text',
+    width,
+    ascent,
+    descent,
+    normalLineHeight,
+    trimWidth,
+    strutAscent,
+    text,
+    textOffset,
+    advances,
+    lineAscent,
+    lineBoxHeight,
+    advanceOnly,
+    naturalLineHeight,
+    firstLine,
+  };
+}
+
+function sniffCanonicalBundle(input) {
+  if (!isPlainObject(input)) return null;
+  const text = sniffOwnDataField(input, 'text');
+  if (typeof text !== 'string') return null;
+  const textMetricsField = sniffOwnDataField(input, 'textMetrics');
+  if (textMetricsField === undefined) return null;
+  const textMetrics = sniffCanonicalTextMetrics(textMetricsField);
+  if (textMetrics === SNIFF_INVALID) return null;
+  const fontMetricsField = sniffOwnDataField(input, 'fontMetrics');
+  if (fontMetricsField === undefined) return null;
+  const fontMetrics = sniffCanonicalFontMetrics(fontMetricsField);
+  if (fontMetrics === SNIFF_INVALID) return null;
+  const metricsRev = sniffOwnDataField(input, 'metricsRev');
+  if (!(Number.isInteger(metricsRev) && metricsRev >= 0 && metricsRev <= 0xffffffff && !Object.is(metricsRev, -0))) return null;
+  const inlineField = sniffOwnDataField(input, 'inline');
+  let inline = null;
+  if (inlineField !== null) {
+    if (!Array.isArray(inlineField)) return null;
+    const len = inlineField.length;
+    inline = new Array(len);
+    for (let i = 0; i < len; i += 1) {
+      const entry = sniffCanonicalInlineEntry(sniffOwnDataField(inlineField, i));
+      if (entry === SNIFF_INVALID) return null;
+      inline[i] = entry;
+    }
+  }
+  return { text, inline, textMetrics, fontMetrics, metricsRev };
+}
+
+export function isAlreadyNormalizedBundleForMount(input) {
+  return sniffCanonicalBundle(input) !== null;
+}
+
+function normalizeInlineAdvanceOnly(raw, label) {
+  if (raw === undefined) return false;
+  return assertBoolean(raw, label);
+}
+
 function normalizeInlineEntry(input, index) {
   const label = `inline[${index}]`;
   if (!isPlainObject(input)) fail('INVALID_TYPE', `${label}: expected object`);
@@ -679,7 +944,7 @@ function normalizeInlineEntry(input, index) {
     advances: normalizeOptF32Array(pick(input, ['advances']), `${label}.advances`),
     lineAscent: assertF32OrZero(pick(input, ['lineAscent', 'line_ascent']), `${label}.lineAscent`),
     lineBoxHeight: assertF32OrZero(pick(input, ['lineBoxHeight', 'line_box_height']), `${label}.lineBoxHeight`),
-    advanceOnly: pick(input, ['advanceOnly', 'advance_only']) === undefined ? false : assertBoolean(pick(input, ['advanceOnly', 'advance_only']), `${label}.advanceOnly`),
+    advanceOnly: normalizeInlineAdvanceOnly(pick(input, ['advanceOnly', 'advance_only']), `${label}.advanceOnly`),
     naturalLineHeight: optF32(pick(input, ['naturalLineHeight', 'natural_line_height']), `${label}.naturalLineHeight`),
     firstLine: normalizeFirstLineText(pick(input, ['firstLine', 'first_line']), `${label}.firstLine`),
   };
@@ -735,6 +1000,9 @@ function writeInlineEntry(w, entry) {
 export function normalizeTextBundle(input = {}) {
   if (input == null) input = {};
   if (!isPlainObject(input)) fail('INVALID_TYPE', 'textBundle: expected plain object');
+  // M327 R3: no descriptor sniff pre-pass on this path (see the sniff block
+  // above). The canonical path below reads fields in legacy order, so getter
+  // read order/counts and cost stay at the pre-M320 baseline for every shape.
   const textRaw = pick(input, ['text']);
   const text = textRaw === undefined ? '' : assertString(textRaw, 'textBundle.text');
   const inlineRaw = pick(input, ['inline']);
