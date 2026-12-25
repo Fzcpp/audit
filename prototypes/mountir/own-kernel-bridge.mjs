@@ -219,7 +219,7 @@ export function makeTextBundleForNode(node, style, textProvider, options = {}) {
  */
 export function buildLayoutModel(input, options = {}) {
   if (input === undefined || input === null) throw new TypeError('buildLayoutModel: tree/components input is required');
-  if (input.byKey instanceof Map && Array.isArray(input.nodes)) return cloneModel(input);
+  if (input.byKey instanceof Map && Array.isArray(input.nodes)) return input;
   const viewport = options.viewport || (isPlainObject(input) && input.viewport) || DEFAULT_VIEWPORT;
   const rawNodes = Array.isArray(input)
     ? input
@@ -435,8 +435,26 @@ function cloneModel(model) {
   return { viewport: { ...model.viewport }, nodes, roots, byKey };
 }
 
-function applyPatchToLocalModel(model, patch) {
-  const next = cloneModel(model);
+function cloneModelNodeForWrite(n) {
+  return {
+    ...n,
+    style: { ...n.style },
+    textBundle: n.textBundle ? {
+      ...n.textBundle,
+      inline: n.textBundle.inline ? n.textBundle.inline.map((e) => ({ ...e, advances: e.advances ? e.advances.slice() : e.advances })) : null,
+    } : undefined,
+  };
+}
+
+function applyPatchToLocalModel(model, patch, textProvider) {
+  const activeTextProvider = textProvider || model.textProvider;
+  const next = {
+    viewport: { ...model.viewport },
+    nodes: Array.isArray(model.nodes) ? model.nodes.slice() : [],
+    roots: Array.isArray(model.roots) ? model.roots.slice() : [],
+    byKey: new Map(model.byKey),
+    textProvider: activeTextProvider,
+  };
   if (patch.viewport) {
     next.viewport = { ...next.viewport, ...patch.viewport };
   } else if (patch.width !== undefined || patch.height !== undefined) {
@@ -447,8 +465,42 @@ function applyPatchToLocalModel(model, patch) {
     };
   }
 
+  const ownedNodes = new Set();
+  const ownedChildren = new Set();
+
+  const cowNode = (key) => {
+    const cur = next.byKey.get(key);
+    if (!cur || ownedNodes.has(cur)) return cur;
+    const clone = cloneModelNodeForWrite(cur);
+    ownedNodes.add(clone);
+    next.byKey.set(key, clone);
+    const ni = next.nodes.indexOf(cur);
+    if (ni >= 0) next.nodes[ni] = clone;
+    const pk = clone.parentKey;
+    if (pk === null || pk === undefined || !next.byKey.has(pk)) {
+      const ri = next.roots.indexOf(cur);
+      if (ri >= 0) next.roots[ri] = clone;
+    } else {
+      const siblings = mutableChildren(pk);
+      const si = siblings.indexOf(cur);
+      if (si >= 0) siblings[si] = clone;
+    }
+    return clone;
+  };
+
+  const mutableChildren = (parentKey) => {
+    const parent = cowNode(parentKey);
+    if (!parent) throw new TypeError(`layoutDelta: parent node '${String(parentKey)}' not found`);
+    if (!ownedChildren.has(parent)) {
+      parent.children = parent.children.slice();
+      ownedChildren.add(parent);
+    }
+    return parent.children;
+  };
+
   const detach = (node) => {
-    const siblings = node.parentKey !== null ? (next.byKey.get(node.parentKey) ? next.byKey.get(node.parentKey).children : next.roots) : next.roots;
+    const pk = node.parentKey;
+    const siblings = pk !== null && pk !== undefined && next.byKey.has(pk) ? mutableChildren(pk) : next.roots;
     const idx = siblings.indexOf(node);
     if (idx >= 0) siblings.splice(idx, 1);
   };
@@ -460,10 +512,19 @@ function applyPatchToLocalModel(model, patch) {
     const stack = [n];
     while (stack.length) {
       const cur = stack.pop();
-      next.byKey.delete(cur.key);
-      const ni = next.nodes.indexOf(cur);
+      const current = next.byKey.get(cur.key) || cur;
+      next.byKey.delete(current.key);
+      const ni = next.nodes.indexOf(current);
       if (ni >= 0) next.nodes.splice(ni, 1);
-      for (const k of cur.children) stack.push(k);
+      for (const k of current.children) stack.push(k);
+    }
+  };
+
+  const renumber = (listSnapshot) => {
+    for (let i = 0; i < listSnapshot.length; i += 1) {
+      const cur = next.byKey.get(listSnapshot[i].key);
+      if (!cur || cur.order === i) continue;
+      cowNode(cur.key).order = i;
     }
   };
 
@@ -473,16 +534,22 @@ function applyPatchToLocalModel(model, patch) {
     if (key === undefined || key === null) throw new TypeError('layoutDelta node patch requires key');
     let node = next.byKey.get(key);
     const isNew = !node;
-    if (isNew) {
-      node = { key, parentKey: null, order: defaultOrder !== undefined ? defaultOrder : 0, tag: 'div', style: {}, text: undefined, children: [] };
-      next.byKey.set(key, node);
-      next.nodes.push(node);
-    }
-    const prevParent = node.parentKey;
-    let nextParent = prevParent;
     const hasParentField = Object.prototype.hasOwnProperty.call(raw, 'parentKey')
       || Object.prototype.hasOwnProperty.call(raw, 'parentId')
       || Object.prototype.hasOwnProperty.call(raw, 'parent');
+    if (isNew) {
+      node = { key, parentKey: null, order: defaultOrder !== undefined ? defaultOrder : 0, tag: 'div', style: {}, text: undefined, children: [] };
+      ownedNodes.add(node);
+      next.byKey.set(key, node);
+      next.nodes.push(node);
+    } else if (hasParentField || raw.order !== undefined
+      || raw.style !== undefined || raw.computedStyle !== undefined
+      || raw.tag !== undefined || raw.textBundle || raw.bundle
+      || raw.text !== undefined || raw.advances || raw.intrinsic !== undefined) {
+      node = cowNode(key);
+    }
+    const prevParent = node.parentKey;
+    let nextParent = prevParent;
     if (hasParentField) {
       const p = raw.parentKey !== undefined ? raw.parentKey : (raw.parentId !== undefined ? raw.parentId : raw.parent);
       nextParent = p === undefined || p === -1 ? null : p;
@@ -501,7 +568,7 @@ function applyPatchToLocalModel(model, patch) {
       node.text = String(raw.text);
       delete node.advances;
       if (patch.clearTextBundle !== true) {
-        node.textBundle = undefined; // rebuilt below via textProvider
+        node.textBundle = undefined;
       }
     } else if (raw.advances) {
       node.advances = raw.advances;
@@ -510,23 +577,28 @@ function applyPatchToLocalModel(model, patch) {
     if (raw.intrinsic !== undefined) node.intrinsic = raw.intrinsic;
 
     if (hasParentField || raw.order !== undefined || isNew) {
-      const prevSiblings = prevParent !== null && next.byKey.has(prevParent) ? next.byKey.get(prevParent).children : next.roots;
+      const prevSiblings = prevParent !== null && prevParent !== undefined && next.byKey.has(prevParent) ? mutableChildren(prevParent) : next.roots;
       const prevIdx = prevSiblings.indexOf(node);
       if (prevIdx >= 0) prevSiblings.splice(prevIdx, 1);
       node.parentKey = nextParent;
-      const siblings = nextParent !== null ? next.byKey.get(nextParent).children : next.roots;
+      const siblings = nextParent !== null && nextParent !== undefined ? mutableChildren(nextParent) : next.roots;
       const targetIdx = raw.order !== undefined
         ? Math.max(0, Math.min(siblings.length, Number(raw.order) >>> 0))
         : (defaultOrder !== undefined ? Math.max(0, Math.min(siblings.length, Number(defaultOrder) >>> 0)) : siblings.length);
       siblings.splice(targetIdx, 0, node);
     }
-    for (let i = 0; i < node.children.length; i += 1) node.children[i].order = i;
-    const sibs = node.parentKey !== null && next.byKey.has(node.parentKey) ? next.byKey.get(node.parentKey).children : next.roots;
-    for (let i = 0; i < sibs.length; i += 1) sibs[i].order = i;
+    node = next.byKey.get(key) || node;
+    renumber(Array.from(node.children || []));
+    node = next.byKey.get(key) || node;
+    const sibParent = node.parentKey;
+    const sibs = sibParent !== null && sibParent !== undefined && next.byKey.has(sibParent)
+      ? next.byKey.get(sibParent).children
+      : next.roots;
+    renumber(Array.from(sibs));
 
     if (Array.isArray(raw.children)) {
       const childKeys = raw.children.map((c) => (isPlainObject(c) ? (c.key !== undefined ? c.key : c.id) : c));
-      for (const c of Array.from(node.children)) {
+      for (const c of Array.from(next.byKey.get(key).children)) {
         if (!childKeys.includes(c.key)) removeKey(c.key);
       }
       raw.children.forEach((c, ci) => {
@@ -559,17 +631,33 @@ function applyPatchToLocalModel(model, patch) {
       upsert({ key, parentKey: op.parentKey !== undefined ? op.parentKey : null, order: op.order });
     } else if (name === 'setchildrenorder') {
       const pk = op.parentKey !== undefined ? op.parentKey : null;
-      const parent = pk !== null ? next.byKey.get(pk) : null;
-      const list = parent ? parent.children : next.roots;
       const keys = op.childKeys || op.children || op.childIds || [];
       const ordered = [];
+      const orderedKeySet = new Set();
       for (let i = 0; i < keys.length; i += 1) {
         const child = next.byKey.get(keys[i]);
-        if (child) { child.order = i; ordered.push(child); }
+        if (child) {
+          if (child.order !== i) cowNode(keys[i]).order = i;
+          ordered.push(next.byKey.get(keys[i]));
+          orderedKeySet.add(keys[i]);
+        }
       }
-      for (const c of list) if (!ordered.includes(c)) { c.order = ordered.length; ordered.push(c); }
-      if (parent) parent.children = ordered;
-      else next.roots = ordered;
+      const currentList = pk !== null && pk !== undefined && next.byKey.has(pk) ? next.byKey.get(pk).children : next.roots;
+      for (const c of Array.from(currentList)) {
+        if (orderedKeySet.has(c.key)) continue;
+        const cur = next.byKey.get(c.key);
+        if (!cur) continue;
+        const idx = ordered.length;
+        if (cur.order !== idx) cowNode(cur.key).order = idx;
+        ordered.push(next.byKey.get(cur.key));
+      }
+      if (pk !== null && pk !== undefined && next.byKey.has(pk)) {
+        const parent = cowNode(pk);
+        parent.children = ordered;
+        ownedChildren.add(parent);
+      } else {
+        next.roots = ordered;
+      }
     } else if (name === 'replacechildren') {
       const pk = op.parentKey !== undefined ? op.parentKey : null;
       upsert({ key: pk, children: (op.childKeys || op.children || []).map((k) => (isPlainObject(k) ? k : next.byKey.get(k) || { key: k })) });
@@ -582,17 +670,20 @@ function applyPatchToLocalModel(model, patch) {
   }
 
   next.nodes = [];
+  next.byKey = new Map();
   const rebuildFlat = (list) => {
     for (const n of list) {
       next.nodes.push(n);
+      next.byKey.set(n.key, n);
       rebuildFlat(n.children);
     }
   };
   rebuildFlat(next.roots);
-  for (const n of next.nodes) {
+  for (let i = 0; i < next.nodes.length; i += 1) {
+    const n = next.nodes[i];
     if (n.text !== undefined && (!n.textBundle || n.textBundle.text !== String(n.text))) {
-      const tb = makeTextBundleForNode({ text: n.text }, n.style || {}, next.textProvider || model.textProvider);
-      n.textBundle = tb || n.textBundle;
+      const tb = makeTextBundleForNode({ text: n.text }, n.style || {}, activeTextProvider);
+      if (tb) cowNode(n.key).textBundle = tb;
     }
   }
   return next;
@@ -618,7 +709,6 @@ export function diffModelsForKernel(prevModel, nextModel, textProvider) {
     const pk = n.parentKey === null || n.parentKey === undefined ? null : n.parentKey;
     const nextIdx = siblingIndexInModel(nextModel, n.key);
     const tb = n.textBundle || (n.text !== undefined && String(n.text).length > 0 ? makeTextBundleForNode(n, n.style || {}, textProvider) : null);
-    if (tb) n.textBundle = tb;
 
     if (!prev) {
       const entry = { key: n.key, parentKey: pk, order: nextIdx, tag: n.tag || 'div', style: n.style || {} };
@@ -938,7 +1028,7 @@ export class MountIRKernelBridge {
   }
 
   _toLayoutModel(componentsOrDescriptor, vp) {
-    if (componentsOrDescriptor && componentsOrDescriptor.byKey instanceof Map) return cloneModel(componentsOrDescriptor);
+    if (componentsOrDescriptor && componentsOrDescriptor.byKey instanceof Map) return componentsOrDescriptor;
     const expander = this.componentExpander;
     const isComponentList = Array.isArray(componentsOrDescriptor) && componentsOrDescriptor.length > 0
       && componentsOrDescriptor.every((n) => n && typeof n === 'object' && (n.template || n.templateName || n.name) && !n.style && !n.tag && !n.layoutNode);
@@ -965,7 +1055,7 @@ export class MountIRKernelBridge {
     const res = this.session.mountTree(treeKey, descriptor);
     if (res.status !== AUDIT_STATUS_OK) this.counters.nonOkResultCount += 1;
     if (res.status === AUDIT_STATUS_OK) {
-      this._trees.set(treeKey, { model: cloneModel(model), descriptor, kind: 'mount' });
+      this._trees.set(treeKey, { model, kind: 'mount' });
       this._ownedTreeKeys.add(treeKey);
     }
     const out = this._wrapResult(res, model, 'full', { descriptor });
@@ -983,13 +1073,15 @@ export class MountIRKernelBridge {
     let kernelPatch;
     let inputKind = 'delta';
     if (Array.isArray(patch) || (patch && Array.isArray(patch.nodes) && patch.__fullSnapshot === true)) {
-      nextModel = patch && patch.byKey ? cloneModel(patch) : this._toLayoutModel(patch, rec.model.viewport);
+      nextModel = patch && patch.byKey ? patch : this._toLayoutModel(patch, rec.model.viewport);
+      nextModel.textProvider = this.textProvider;
       kernelPatch = { __full: modelToMountDescriptor(nextModel, this.textProvider) };
     } else if (patch && Array.isArray(patch.ops) && patch.ops.some((o) => String(o.op || '').toLowerCase() === 'full')) {
       nextModel = this._toLayoutModel(patch.full || patch.descriptor, rec.model.viewport);
+      nextModel.textProvider = this.textProvider;
       kernelPatch = { __full: modelToMountDescriptor(nextModel, this.textProvider) };
     } else {
-      nextModel = applyPatchToLocalModel(rec.model, patch || {});
+      nextModel = applyPatchToLocalModel(rec.model, patch || {}, this.textProvider);
       nextModel.textProvider = this.textProvider;
       kernelPatch = diffModelsForKernel(rec.model, nextModel, this.textProvider);
       if (patch && patch.forceFull) kernelPatch = { __full: modelToMountDescriptor(nextModel, this.textProvider) };
@@ -1000,7 +1092,7 @@ export class MountIRKernelBridge {
       const descriptor = kernelPatch.__full;
       const res = this.session.mountTree(treeKey, descriptor);
       if (res.status !== AUDIT_STATUS_OK) this.counters.nonOkResultCount += 1;
-      this._trees.set(treeKey, { model: cloneModel(nextModel), descriptor, kind: 'mount' });
+      this._trees.set(treeKey, { model: nextModel, kind: 'mount' });
       this._ownedTreeKeys.add(treeKey);
       inputKind = 'full';
       const out = this._wrapResult(res, nextModel, 'full', { patch, appliedKernelPatch: kernelPatch, descriptor });
@@ -1015,7 +1107,7 @@ export class MountIRKernelBridge {
     if (res.resyncRecovered) this.counters.resyncRecoveredCount += 1;
 
     if (res.status === AUDIT_STATUS_OK || res.resyncRecovered) {
-      this._trees.set(treeKey, { model: cloneModel(nextModel), descriptor: modelToMountDescriptor(nextModel, this.textProvider), kind: 'delta' });
+      this._trees.set(treeKey, { model: nextModel, kind: 'delta' });
       this._ownedTreeKeys.add(treeKey);
     }
     const out = this._wrapResult(res, nextModel, 'delta', { patch, appliedKernelPatch: kernelPatch, prevModel: rec.model });
