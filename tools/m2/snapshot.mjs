@@ -14,6 +14,7 @@ export function snapshotInPage(spec) {
   const maxTextLen = Number.isFinite(cfg.maxTextLen) ? Math.max(16, Math.min(4000, cfg.maxTextLen)) : 400;
   const screenSelectors = Array.isArray(cfg.screenSelectors) ? cfg.screenSelectors : [];
   const probeNames = Array.isArray(cfg.probeNames) ? cfg.probeNames : [];
+  const genericSelectors = Array.isArray(cfg.genericSelectors) ? cfg.genericSelectors : [];
 
   function clipText(s) {
     const t = String(s == null ? '' : s);
@@ -178,6 +179,23 @@ export function snapshotInPage(spec) {
           clashPauseVisible: !!(q('#pause-modal') && !q('#pause-modal').hidden),
           menuOpen: document.documentElement.classList.contains('menu-open'),
         };
+        case 'genericState': {
+          const visibility = {};
+          for (const sel of genericSelectors) {
+            const el = q(sel);
+            visibility[sel] = el
+              ? { present: true, hidden: !!el.hidden, childCount: el.childNodes ? el.childNodes.length : 0 }
+              : { present: false, hidden: true, childCount: 0 };
+          }
+          return {
+            // Visibility/count surface only: timer/score/coin texts are
+            // wall-clock values and deliberately excluded here (the
+            // normalizer's live-field caliber covers named probes).
+            visibility,
+            uiChildren: count('#ui > *'),
+            bodyClass: String(document.body ? document.body.className || '' : ''),
+          };
+        }
         case 'titleState': return {
           clashTitle: !!(q('#screen-title') && !q('#screen-title').hidden),
           boxTitleActive: !!(q('#scr-title') && q('#scr-title').classList.contains('active')),

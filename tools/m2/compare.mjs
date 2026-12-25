@@ -19,6 +19,7 @@
 
 import { normalizeTrace, compareTraces, compareStepSnapshots } from './trace-normalize.mjs';
 import { bridgeArmVerdict } from './bridge-verdict.mjs';
+import { LIVE_PROBE_FIELDS, unionLiveProbeFields } from './trajectories.mjs';
 
 export function pageErrorCount(trace) {
   return trace && Array.isArray(trace.pageErrors) ? trace.pageErrors.length : 0;
@@ -26,6 +27,58 @@ export function pageErrorCount(trace) {
 
 export function consoleErrorCount(trace) {
   return trace && Array.isArray(trace.consoleErrors) ? trace.consoleErrors.length : 0;
+}
+
+export function liveFieldNames(liveProbeFields = LIVE_PROBE_FIELDS) {
+  const names = [];
+  for (const [probe, fields] of Object.entries(liveProbeFields || {})) {
+    for (const f of fields || []) names.push(`${probe}.${f}`);
+  }
+  return names;
+}
+
+// An arm counts as measured only when it actually produced steps: the
+// remote worker's fault-isolation placeholder (steps: [], flowError)
+// or any flowError means the arm crashed / never ran its trajectory,
+// so its pageErrors: [] is "unknown", never a measured zero (P2-1).
+function armIsMissing(result, armKey, armCount) {
+  return !!result?.flowErrors?.[armKey] || (typeof armCount === 'number' && armCount === 0);
+}
+
+// Page-error sweep summary across arms/games (M281): pure rollup of
+// the per-arm counts already carried by each game result. Honest by
+// construction: a game is `missing` unknown state when its trace is
+// absent (g.error) OR any arm crashed / produced no steps — so a
+// fault-isolation placeholder can never report a false-green sweep.
+// Missing games are flagged on perGame[].missing (no separate
+// missingGames key is returned).
+export function summarizePageErrors(gameResults) {
+  const perGame = (gameResults || []).map((g) => {
+    const missingNative = armIsMissing(g, 'native', g.summaries?.native?.steps);
+    const missingNativeAgain = armIsMissing(g, 'nativeAgain', g.summaries?.nativeAgain?.steps);
+    const missingBridge = armIsMissing(g, 'bridge', g.summaries?.bridge?.steps);
+    return {
+      gameId: g.gameId,
+      native: g.pageErrors?.native ?? null,
+      nativeAgain: g.pageErrors?.nativeAgain ?? null,
+      bridge: g.pageErrors?.bridge ?? null,
+      total: (g.pageErrors?.native || 0) + (g.pageErrors?.nativeAgain || 0) + (g.pageErrors?.bridge || 0),
+      missing: !!g.error || missingNative || missingNativeAgain || missingBridge,
+      missingArms: [
+        ...(missingNative ? ['native'] : []),
+        ...(missingNativeAgain ? ['native-again'] : []),
+        ...(missingBridge ? ['bridge-guard'] : []),
+      ],
+    };
+  });
+  const withErrors = perGame.filter((g) => g.total > 0).map((g) => g.gameId);
+  return {
+    games: perGame.length,
+    gamesWithPageErrors: withErrors,
+    totalPageErrors: perGame.reduce((acc, g) => acc + g.total, 0),
+    perGame,
+    allZero: perGame.length > 0 && perGame.every((g) => g.total === 0 && !g.missing),
+  };
 }
 
 export function stepFailureCount(trace) {
@@ -66,7 +119,7 @@ export function bridgeInstallState(trace) {
 }
 
 function summarizeTrace(trace) {
-  const t = normalizeTrace(trace);
+  const t = normalizeTrace(trace, { liveProbeFields: LIVE_PROBE_FIELDS });
   return {
     gameId: t.gameId,
     arm: t.arm,
@@ -80,8 +133,9 @@ function summarizeTrace(trace) {
 
 export function firstStepDiff(nativeTrace, bridgeTrace, opts = {}) {
   const ignoreRects = opts.ignoreRects === true;
-  const n = normalizeTrace(nativeTrace);
-  const b = normalizeTrace(bridgeTrace);
+  const liveProbeFields = opts.liveProbeFields || LIVE_PROBE_FIELDS;
+  const n = normalizeTrace(nativeTrace, { liveProbeFields });
+  const b = normalizeTrace(bridgeTrace, { liveProbeFields });
   if ((n.flowError || null) !== (b.flowError || null)) {
     return {
       stepIndex: -1,
@@ -93,7 +147,7 @@ export function firstStepDiff(nativeTrace, bridgeTrace, opts = {}) {
   }
   const len = Math.max(n.steps.length, b.steps.length);
   for (let i = 0; i < len; i += 1) {
-    const cmp = compareStepSnapshots(n.steps[i]?.snapshot, b.steps[i]?.snapshot, { maxDiffs: 8, ignoreRects });
+    const cmp = compareStepSnapshots(n.steps[i]?.snapshot, b.steps[i]?.snapshot, { maxDiffs: 8, ignoreRects, liveProbeFields });
     const okDiffers = (n.steps[i]?.ok !== b.steps[i]?.ok);
     if (!cmp.matched || okDiffers) {
       return {
@@ -108,9 +162,9 @@ export function firstStepDiff(nativeTrace, bridgeTrace, opts = {}) {
   return null;
 }
 
-export function compareGameTraces({ gameId, native, nativeAgain, bridge, ignoreRects = false }) {
-  const determinism = compareTraces(native, nativeAgain, { caseId: gameId, maxDiffs: 16, ignoreRects });
-  const agreement = compareTraces(native, bridge, { caseId: gameId, maxDiffs: 16, ignoreRects });
+export function compareGameTraces({ gameId, native, nativeAgain, bridge, ignoreRects = false, liveProbeFields = LIVE_PROBE_FIELDS }) {
+  const determinism = compareTraces(native, nativeAgain, { caseId: gameId, maxDiffs: 16, ignoreRects, liveProbeFields });
+  const agreement = compareTraces(native, bridge, { caseId: gameId, maxDiffs: 16, ignoreRects, liveProbeFields });
   const nFlow = native?.flowError ? String(native.flowError) : null;
   const naFlow = nativeAgain?.flowError ? String(nativeAgain.flowError) : null;
   const bFlow = bridge?.flowError ? String(bridge.flowError) : null;
@@ -119,8 +173,8 @@ export function compareGameTraces({ gameId, native, nativeAgain, bridge, ignoreR
   const install = bridgeInstallState(bridge);
   const nativeDeterministic = determinism.matched && flowDeterministic;
   const bridgeMatchesNative = agreement.matched && flowAgreeing && install.ok === true;
-  const firstDiff = bridgeMatchesNative ? null : firstStepDiff(native, bridge, { ignoreRects });
-  const firstNativeDiff = nativeDeterministic ? null : firstStepDiff(native, nativeAgain, { ignoreRects });
+  const firstDiff = bridgeMatchesNative ? null : firstStepDiff(native, bridge, { ignoreRects, liveProbeFields });
+  const firstNativeDiff = nativeDeterministic ? null : firstStepDiff(native, nativeAgain, { ignoreRects, liveProbeFields });
   return {
     gameId,
     nativeDeterministic,
@@ -161,7 +215,11 @@ export function compareGameTraces({ gameId, native, nativeAgain, bridge, ignoreR
   };
 }
 
-export function buildDualRunReport({ rawTraces, environment, games, ignoreRects = false, generatedAt }) {
+export function buildDualRunReport({ rawTraces, environment, games, ignoreRects = false, generatedAt, liveProbeFields }) {
+  // Default caliber: union of the swept games' own declarations
+  // (per-game, timer-text only). An explicit map — including {} to
+  // disable the caliber — is honored verbatim.
+  const effectiveLiveFields = liveProbeFields !== undefined ? liveProbeFields : unionLiveProbeFields(games);
   const byKey = new Map();
   for (const t of rawTraces || []) byKey.set(`${t.gameId}::${t.arm}`, t);
   const gameResults = [];
@@ -178,8 +236,16 @@ export function buildDualRunReport({ rawTraces, environment, games, ignoreRects 
         pageErrors: {},
         consoleErrors: {},
         failedSteps: {},
-        summaries: {},
-        flowErrors: { native: native?.flowError || null, bridge: bridge?.flowError || null },
+        summaries: {
+          native: native ? summarizeTrace(native) : { steps: 0 },
+          nativeAgain: nativeAgain ? summarizeTrace(nativeAgain) : { steps: 0 },
+          bridge: bridge ? summarizeTrace(bridge) : { steps: 0 },
+        },
+        flowErrors: {
+          native: native?.flowError || null,
+          nativeAgain: nativeAgain?.flowError || null,
+          bridge: bridge?.flowError || null,
+        },
         bridgeInstall: bridgeInstallState(bridge),
         bridgeStats: bridge?.bridgeStats || null,
         firstDivergentStep: null,
@@ -187,12 +253,13 @@ export function buildDualRunReport({ rawTraces, environment, games, ignoreRects 
       });
       continue;
     }
-    gameResults.push(compareGameTraces({ gameId, native, nativeAgain, bridge, ignoreRects }));
+    gameResults.push(compareGameTraces({ gameId, native, nativeAgain, bridge, ignoreRects, liveProbeFields: effectiveLiveFields }));
   }
   const totalSteps = gameResults.reduce((acc, g) => acc + (g.summaries?.native?.steps || 0), 0);
   const matchedGames = gameResults.filter((g) => g.bridgeMatchesNative).length;
   const deterministicGames = gameResults.filter((g) => g.nativeDeterministic).length;
   const bridgePageErrors = gameResults.reduce((acc, g) => acc + (g.pageErrors?.bridge || 0), 0);
+  const pageErrorSummary = summarizePageErrors(gameResults);
   const installedGames = gameResults.filter((g) => g.bridgeInstall?.ok === true).length;
   return {
     schemaVersion: 'm2-dom-p0/1',
@@ -200,6 +267,9 @@ export function buildDualRunReport({ rawTraces, environment, games, ignoreRects 
     generatedAt: generatedAt || new Date().toISOString(),
     graphNote: '同源码、同一声明式交互轨迹在原生 Chromium DOM（Oracle）与 audit 桥守卫拦截臂（value-guards/dataset/classList/innerHTML 拦截 + 原生 DOM 终写回）双跑；native 第二遍为确定性自证。事件派发仍走宿主原生（组件级事件语义由 tools/dom-p0-verify 146 例覆盖）。非正式计时窗，不测量 frameMs。',
     ignoreRects,
+    ignoreLiveFields: !!(effectiveLiveFields && Object.keys(effectiveLiveFields).length),
+    liveFieldNames: liveFieldNames(effectiveLiveFields),
+    pageErrorSummary,
     environment: environment || {},
     stats: {
       games: gameResults.length,
@@ -208,6 +278,8 @@ export function buildDualRunReport({ rawTraces, environment, games, ignoreRects 
       bridgeMatchedGames: matchedGames,
       bridgeInstalledGames: installedGames,
       bridgePageErrorsTotal: bridgePageErrors,
+      totalPageErrors: pageErrorSummary.totalPageErrors,
+      allPageErrorsZero: pageErrorSummary.allZero,
       allBridgeMatched: gameResults.every((g) => g.bridgeMatchesNative === true),
       allNativeDeterministic: gameResults.every((g) => g.nativeDeterministic === true),
       allBridgeInstalled: gameResults.every((g) => g.bridgeInstall?.ok === true),
@@ -233,7 +305,7 @@ export function renderMarkdownReport(report) {
   lines.push('# M2 真游戏 Chrome 双跑 P0 参考采集报告（M265）');
   lines.push('');
   lines.push(`- 生成时间：${report.generatedAt}`);
-  lines.push(`- 口径：\`${report.schemaVersion}\`；ignoreRects=${report.ignoreRects === true ? 'true（几何不纳入比对）' : 'false（严格含几何）'}`);
+  lines.push(`- 口径：\`${report.schemaVersion}\`；ignoreRects=${report.ignoreRects === true ? 'true（几何不纳入比对）' : 'false（严格含几何）'}；ignoreLiveFields=${report.ignoreLiveFields === true ? `true（墙钟字段不纳入比对：${(report.liveFieldNames || []).join(', ')}；原始值保留在 trace 的 live 区）` : 'false'}`);
   lines.push(`- 说明：${report.graphNote}`);
   lines.push(`- 环境：${mdCell(JSON.stringify(report.environment))}`);
   lines.push('');
@@ -250,6 +322,7 @@ export function renderMarkdownReport(report) {
   lines.push(`- native 双遍确定：**${report.stats.allNativeDeterministic ? '是' : '否'}**（${report.stats.nativeDeterministicGames}/${report.stats.games} 款）`);
   lines.push(`- 桥守卫已安装：**${report.stats.allBridgeInstalled ? '是' : '否'}**（${report.stats.bridgeInstalledGames}/${report.stats.games} 款；未安装的桥臂不计一致）`);
   lines.push(`- 桥臂 pageErrors 合计：${report.stats.bridgePageErrorsTotal}`);
+  lines.push(`- 全部臂 pageErrors 合计：${report.stats.totalPageErrors ?? '-'}（pageerror=0 巡检：${report.stats.allPageErrorsZero ? '是（全部游戏全臂 0）' : '否（见各游戏行）'}）`);
   lines.push('');
   for (const g of report.gameResults) {
     lines.push(`## ${g.gameId}`);
@@ -261,8 +334,14 @@ export function renderMarkdownReport(report) {
       failed.nativeAgain?.length ? `native-again: ${failed.nativeAgain.join(', ')}` : '',
       failed.bridge?.length ? `bridge-guard: ${failed.bridge.join(', ')}` : '',
     ].filter(Boolean);
+    const flowFailed = Object.entries(g.flowErrors || {}).filter(([, v]) => v).map(([k]) => k);
+    const missingArms = report.pageErrorSummary?.perGame?.find((p) => p.gameId === g.gameId)?.missingArms;
     if (failedParts.length) {
       lines.push(`- 失败步骤（ok=false）：${mdCell(failedParts.join('；'))}`);
+    } else if (g.error) {
+      lines.push(`- 失败步骤：无记录（游戏错误：${mdCell(g.error)}）。`);
+    } else if (flowFailed.length || (missingArms && missingArms.length)) {
+      lines.push(`- 崩溃占位：${[flowFailed.length ? `flowError: ${flowFailed.join(', ')}` : '', missingArms?.length ? `missingArms: ${missingArms.join(', ')}` : ''].filter(Boolean).join('；')}（无已执行步骤记录，不计 ok=true）。`);
     } else if (g.summaries?.native) {
       lines.push('- 失败步骤：无（全臂 ok=true）。');
     }
@@ -273,6 +352,7 @@ export function renderMarkdownReport(report) {
     if (inst) {
       lines.push(`- 桥安装状态：status=${mdCell(inst.status)} ok=${inst.ok === true}${inst.installError ? ` installError=${mdCell(inst.installError)}` : ''}`);
     }
+    lines.push(`- pageErrors：native=${g.pageErrors?.native ?? '-'}，native-again=${g.pageErrors?.nativeAgain ?? '-'}，bridge-guard=${g.pageErrors?.bridge ?? '-'}`);
     if (g.bridgeStats) {
       lines.push(`- 桥统计：${mdCell(JSON.stringify(g.bridgeStats))}`);
     } else if (inst && inst.ok !== true) {
@@ -286,7 +366,7 @@ export function renderMarkdownReport(report) {
     }
     lines.push('');
   }
-  lines.push('> 证据分层：远端同窗双跑实测（同源码同轨迹）。比较项为可观察状态（屏幕可见性、计数、文本、dataset/属性、checked/disabled、几何；ignoreRects=true 时几何不纳入）；pageErrors/consoleErrors 为 Playwright 通道计数。桥臂一致仅在桥守卫确已安装（installStatus=installed 且 bridgeStats 非空）时成立。非正式计时窗，不作 frameMs/性能门证据。');
+  lines.push('> 证据分层：远端同窗双跑实测（同源码同轨迹）。比较项为可观察状态（屏幕可见性、计数、文本、dataset/属性、checked/disabled、几何；ignoreRects=true 时几何不纳入；ignoreLiveFields=true 时按游戏声明的墙钟计时文本字段（boxhead hudState.timeText、clash battleState.timerText；zombiesText 仍参与比对）移入 trace 的 live 区报告、不纳入比对，原始值不删除）；pageErrors/consoleErrors 为 Playwright 通道计数，崩溃/无步骤臂记为 missing 未知、不计 0；桥臂一致仅在桥守卫确已安装（installStatus=installed 且 bridgeStats 非空）时成立。非正式计时窗，不作 frameMs/性能门证据。');
   lines.push('');
   return lines.join('\n');
 }
