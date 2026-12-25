@@ -157,7 +157,7 @@
 | [`docs/09-CURRENT-STATUS-AND-ROADMAP.md`](docs/09-CURRENT-STATUS-AND-ROADMAP.md) | 当前持续自治推进阶段（ADR-023）与 MS1 方案 A 演进、六道闸快照、**30 个 `src/` 模块与 27 个 `tools/` 目录**（核对基点 `381131e`）/crate 资产清单、持续推进方向与止损准则 |
 | [`docs/10-ENGINEERING-HANDBOOK.md`](docs/10-ENGINEERING-HANDBOOK.md) | 工程操作手册：公开仓双 `.git` 轨同步与 `audit-lab` 总站子模块发布、新工具目录 CLI 入口、LF/`.gitattributes`、GitHub API/推送认证纪律、腾讯云执行机操作与排障 |
 | [`docs/11-EVIDENCE-LEDGER.md`](docs/11-EVIDENCE-LEDGER.md) | 证据台账：M0a/M0b/M21、M33/M47/M57/M34/M35/M71/M72/M50、MS1 六道闸与 §14 `142a554` 后持续自治批次（§14.1–§14.19 为 `142a554`/`294d0bc` 历史核对快照；**§14.20–§14.34 为 `294d0bc` 后至核对基点 `381131e` 最新合入批次与公开仓证据**） |
-| [`docs/12-WORKFLOW-PR-FLOW.md`](docs/12-WORKFLOW-PR-FLOW.md) | PR 协作工作流（2026-12-25 起）：`main` 唯一长期主干（不设 `dev`）、短命分支与 PR 模板、必需检查 `scope-guard`/`directed-tests`、标签门与 Tower 状态映射、串行合并队列、合并后删分支、PR 桥接第二阶段与过渡期双轨 |
+| [`docs/12-WORKFLOW-PR-FLOW.md`](docs/12-WORKFLOW-PR-FLOW.md) | 协作工作流：GitLab Flow（release-branch 模型，GitHub 托管，2026-12-25 起）：`main` 唯一长期主干（不设 `dev`）、短命分支与 Conventional Commits、`release/vX.Y` 与 `vX.Y.Z` 标签、upstream-first/backport、必需检查 `scope-guard`/`directed-tests`、标签门与 Tower 状态映射、串行合并队列 |
 | [`docs/DECISIONS.md`](docs/DECISIONS.md) | ADR-001～ADR-023 拍板决策、证据与理由、被否替代方案与可推翻条件（含 ADR-021 Rust 自有化、ADR-022 公开开源发布与 ADR-023 持续自治推进授权） |
 
 推荐阅读顺序：`AGENTS.md` → 本 `README.md` → `00` → `01` → `DECISIONS.md` → `09`（当前状态）→ 按任务选读 `02`～`08`、`10`（工程操作）、`11`（证据台账）。若并行期本 worktree 尚未合入 `09`/`10`/`11`，可先读 `10` 对应的 `AGENTS.md` §2A/§5A/§7 规则。

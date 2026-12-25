@@ -25,7 +25,10 @@ export function resolveMainRootFromGit(cwd = REPO_ROOT) {
 
 export function resolveTyporaRoot(explicit = '', auditRoot = REPO_ROOT) {
   const candidates = [];
-  if (explicit) candidates.push(explicit);
+  if (explicit && fs.existsSync(path.join(explicit, 'package.json')) && fs.existsSync(path.join(explicit, 'layout-kernel', 'dist', 'layout_kernel.wasm'))) {
+    return path.resolve(explicit);
+  }
+  if (explicit) throw new Error('Cannot locate typora-wt-audit with wasm; tried: ' + path.resolve(explicit));
   if (process.env.AUDIT_TYPORA_ROOT) candidates.push(process.env.AUDIT_TYPORA_ROOT);
   candidates.push(path.resolve(auditRoot, '..', 'typora-wt-audit'));
   const mainRoot = resolveMainRootFromGit(auditRoot);
@@ -56,12 +59,19 @@ export function discoverCaseDirs(casesDir, only = null) {
   const byGroup = new Map();
   for (const name of entries) {
     const g = matchGroupCode('', name);
-    if (g && !byGroup.has(g)) byGroup.set(g, name);
+    if (!g) continue;
+    if (byGroup.has(g)) {
+      throw new Error(`duplicate case dir for group ${g}: '${byGroup.get(g)}' and '${name}' both match; refusing to silently drop a fixture`);
+    }
+    byGroup.set(g, name);
   }
   let ordered = GROUP_DEFS.map((def) => byGroup.get(def.code)).filter(Boolean);
   if (ordered.length === 0) ordered = entries.sort((a, b) => a.localeCompare(b));
   if (only && only.length) {
     ordered = ordered.filter((name) => only.some((o) => name.includes(o) || name.slice(0, 2) === String(o).padStart(2, '0')));
+    if (ordered.length === 0) {
+      throw new Error('--only matched no cases: ' + only.join(', ') + ' (available: ' + entries.join(', ') + ')');
+    }
   }
   return ordered;
 }
@@ -1586,7 +1596,7 @@ export function aggregateIndependentProbes(out) {
     const t = tMap.get(id);
     const chromePass = !!(c && c.pass === true);
     const typoPass = !!(t && t.pass === true);
-    const divergenceConfirmed = chromePass && !typoPass;
+    const divergenceConfirmed = chromePass && !typoPass && !!t;
     const fixtureInvalidOrBothDiff = !chromePass;
     const status = !c || !t ? 'partial-missing-probe'
       : divergenceConfirmed ? 'confirmed-divergence'
@@ -1597,11 +1607,12 @@ export function aggregateIndependentProbes(out) {
       chromeNative: c ? { pass: chromePass, actual: c.actual === undefined ? null : c.actual, expected: c.expected === undefined ? null : c.expected } : { pass: false, missing: true },
       typora: t ? { pass: typoPass, actual: t.actual === undefined ? null : t.actual, expected: t.expected === undefined ? null : t.expected } : { pass: false, missing: true },
       divergenceConfirmed, confirmedDivergence: divergenceConfirmed, fixtureInvalidOrBothDiff,
-      bothDiff: !chromePass && !typoPass && JSON.stringify(c?.actual) !== JSON.stringify(t?.actual),
+      bothDiff: !chromePass && !typoPass && !!c && !!t && JSON.stringify(c?.actual) !== JSON.stringify(t?.actual),
       status,
       notes: divergenceConfirmed
         ? ['外部独立场景实测：Chrome 通过、typora 失败（铁证）']
-        : (fixtureInvalidOrBothDiff ? ['Chrome 原生也未通过：夹具预期可能有误或 Chrome 行为差异，不能算 typora bug'] : []),
+        : (!c || !t ? ['探针只在单侧产出（另一侧缺失），只是未测，不能算确认分歧或 typora 缺陷']
+          : (fixtureInvalidOrBothDiff ? ['Chrome 原生也未通过：夹具预期可能有误或 Chrome 行为差异，不能算 typora bug'] : [])),
     };
   });
   const summary = {
@@ -1632,13 +1643,7 @@ export function buildDiagnosticsOnlyBlock(groupCode, diagC, diagT, external = {}
     chrome: cdpSource?.chrome?.layoutCountDelta ?? null,
     typo: cdpSource?.typo?.layoutCountDelta ?? null,
   };
-  const typAppStats = diagT?.appStatsLayouts || (isA3
-    ? {
-        start: external.attributeExternalComparison?.typo?.layoutsBeforeSameAttr ?? null,
-        warm: 5, sync: 5, after: 6, delta: 1,
-        note: '按已采集页内诊断采样 4→5（增量 1）及独立场景 5→6 记录',
-      }
-    : { start: 4, warm: 4, sync: 5, after: 5, delta: 1 });
+  const typAppStats = diagT?.appStatsLayouts ?? null;
   const item = {
     id, claim: scenario + ' 的内部布局计数观察（非同一测量口径）', scenario,
     diagnosticOnly: true, comparable: false,
@@ -1676,7 +1681,7 @@ export function recomputeIndependentForExistingRow(row) {
     const ty = tMap.get(id);
     const chromePass = !!(c && c.pass === true);
     const typoPass = !!(ty && ty.pass === true);
-    const divergenceConfirmed = chromePass && !typoPass;
+    const divergenceConfirmed = chromePass && !typoPass && !!ty;
     const fixtureInvalidOrBothDiff = !chromePass;
     const status = !c || !ty ? 'partial-missing-probe'
       : divergenceConfirmed ? 'confirmed-divergence'
@@ -1687,11 +1692,12 @@ export function recomputeIndependentForExistingRow(row) {
       chromeNative: c ? { pass: chromePass, actual: c.actual === undefined ? null : c.actual, expected: c.expected === undefined ? null : c.expected } : { pass: false, missing: true },
       typora: ty ? { pass: typoPass, actual: ty.actual === undefined ? null : ty.actual, expected: ty.expected === undefined ? null : ty.expected } : { pass: false, missing: true },
       divergenceConfirmed, confirmedDivergence: divergenceConfirmed, fixtureInvalidOrBothDiff,
-      bothDiff: !chromePass && !typoPass && JSON.stringify(c?.actual) !== JSON.stringify(ty?.actual),
+      bothDiff: !chromePass && !typoPass && !!c && !!ty && JSON.stringify(c?.actual) !== JSON.stringify(ty?.actual),
       status,
       notes: divergenceConfirmed
         ? ['外部独立场景实测：Chrome 通过、typora 失败（铁证）']
-        : (fixtureInvalidOrBothDiff ? ['Chrome 原生也未通过：夹具预期可能有误或 Chrome 行为差异，不能算 typora bug'] : []),
+        : (!c || !ty ? ['探针只在单侧产出（另一侧缺失），只是未测，不能算确认分歧或 typora 缺陷']
+          : (fixtureInvalidOrBothDiff ? ['Chrome 原生也未通过：夹具预期可能有误或 Chrome 行为差异，不能算 typora bug'] : [])),
     };
   });
 

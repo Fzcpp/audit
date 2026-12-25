@@ -338,6 +338,9 @@ export function fillAdvances(textOrCodePoints, table, outFloat32Array, options =
   if (onMissing !== 'abort' && onMissing !== 'nan' && onMissing !== 'fallback') {
     throw new RangeError(`fillAdvances unknown onMissing "${onMissing}" (expected 'abort' | 'nan' | 'fallback')`);
   }
+  if (onMissing === 'fallback' && (opts.fallbackAdvance === undefined || opts.fallbackAdvance === null)) {
+    throw new RangeError("fillAdvances onMissing 'fallback' requires an explicit finite fallbackAdvance (it never silently falls back to glyph0/0)");
+  }
   let fallbackAdvance = opts.fallbackAdvance !== undefined && opts.fallbackAdvance !== null ? Number(opts.fallbackAdvance) : undefined;
   if (fallbackAdvance !== undefined && !Number.isFinite(fallbackAdvance)) {
     throw new RangeError(`fillAdvances fallbackAdvance must be finite, got ${opts.fallbackAdvance}`);
@@ -349,7 +352,7 @@ export function fillAdvances(textOrCodePoints, table, outFloat32Array, options =
 
   const hasKern = table.hasKerning !== false && table.kernCount > 0;
   const keys = table.codePointU32;
-  const advs = table.advanceF32;
+  const advs = table.advanceF32 || table.advanceData || table.advances;
   const n = keys.length;
   const lefts = table.kernLeftU32;
   const rights = table.kernRightU32;
@@ -444,7 +447,7 @@ export function fillAdvances(textOrCodePoints, table, outFloat32Array, options =
     }
   } else if (textOrCodePoints != null && typeof textOrCodePoints.length === 'number' && typeof textOrCodePoints !== 'function') {
     const len = textOrCodePoints.length;
-    if (outFloat32Array.length < len && onMissing !== 'abort') {
+    if (outFloat32Array.length < len) {
       throw new RangeError(`fillAdvances: out length ${outFloat32Array.length} is smaller than input length ${len}`);
     }
     for (let i = 0; i < len; i += 1) {

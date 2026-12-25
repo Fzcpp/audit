@@ -63,7 +63,16 @@ export function createRecordingGL() {
       const buf = currentBuffer(target);
       if (buf) buf.gpuBytes = new Uint8Array(bytesOf(dataOrSize));
     }),
-    bufferSubData: makeFn('bufferSubData', (target, dstByteOffset, data, srcOffset, length) => {
+    bufferSubData: makeFn('bufferSubData', (target, dstByteOffset, data, srcOffset = 0, length) => {
+      if (!Number.isInteger(dstByteOffset) || dstByteOffset < 0) {
+        throw new Error(`mock bufferSubData invalid dstByteOffset: ${dstByteOffset}`);
+      }
+      if (!Number.isInteger(srcOffset) || srcOffset < 0) {
+        throw new Error(`mock bufferSubData invalid srcOffset: ${srcOffset}`);
+      }
+      if (length !== undefined && (!Number.isInteger(length) || length < 0)) {
+        throw new Error(`mock bufferSubData invalid length: ${length}`);
+      }
       const buf = currentBuffer(target);
       const src = bytesOf(data, srcOffset, length);
       if (buf) {

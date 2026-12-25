@@ -13,6 +13,7 @@ import {
   buildMarkdownReport,
   parseArgs,
   verdictForCoverage,
+  localDateStamp,
   analyzeGameInternal,
 } from '../../tools/m0/analyze.mjs';
 
@@ -92,6 +93,40 @@ test('统一门阈值边界：>=60% 支持组件 IR，<50% 建议收缩，50–6
   assert.equal(verdictForCoverage(0.5).verdict, '灰区需权衡');
   assert.equal(verdictForCoverage(0.499999).verdict, '建议收缩为 reconcile+实例合批轻量路线');
   assert.equal(verdictForCoverage(0.2).code, 'shrink-to-reconcile-batching');
+});
+
+test('对抗：非法覆盖率与非法日期诚实拒绝（不静默给出灰区/支持结论）', () => {
+  for (const bad of [NaN, Infinity, -Infinity, -1, 1.0001, '0.6', null, undefined]) {
+    assert.throws(() => verdictForCoverage(bad), RangeError, `coverage=${String(bad)} 应抛 RangeError`);
+  }
+  assert.throws(() => verdictForCoverage(Number.NaN), /coverage must be a finite number/);
+  assert.throws(() => localDateStamp(new Date('bogus')), TypeError);
+  assert.throws(() => localDateStamp('2026-01-01'), TypeError);
+  assert.equal(localDateStamp(new Date(2026, 0, 5)), '2026-01-05');
+});
+
+test('对抗：parseArgs 空值/坏格式/重复 id 诚实拒绝，重复 --games 去重', () => {
+  assert.throws(() => parseArgs(['--out=']), /--out must be a non-empty/);
+  assert.throws(() => parseArgs(['--games-root=']), /--games-root must be a non-empty/);
+  assert.throws(() => parseArgs(['--generated-at', '2026/01/01']), /Invalid --generated-at/);
+  assert.throws(() => parseArgs(['--top', '10,bogus']), /Invalid --top/);
+  assert.throws(() => parseArgs(['--top', '99999999999999999999']), /Invalid --top/);
+  assert.throws(() => parseArgs(['--games', '../escape']), /Invalid game id/);
+  assert.deepEqual(parseArgs(['--games', 'alpha,alpha,beta']).games, ['alpha', 'beta']);
+});
+
+test('对抗：runAnalysis 重复游戏 id 只计一次（合并池不重复加权）', () => {
+  const tmp = makeTempDir('m0a-dup-');
+  try {
+    const gamesRoot = path.join(tmp, 'games');
+    makeFakeGame(gamesRoot, 'alpha', { entry: 'game.html', htmlName: 'game.html' });
+    const r = runAnalysis({ games: ['alpha', 'alpha'], gamesRoot, generatedAt: '2026-12-24' });
+    assert.deepEqual(r.gamesRequested, ['alpha']);
+    assert.equal(r.games.length, 1);
+    assert.throws(() => runAnalysis({ games: ['../escape'], gamesRoot, generatedAt: '2026-12-24' }), /Invalid game id/);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
 });
 
 test('假游戏目录端到端：候选过滤、innerHTML 账目恒等、两次分析与 CLI 字节一致、报告内容完整', () => {

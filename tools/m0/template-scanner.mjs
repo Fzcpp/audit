@@ -1870,7 +1870,14 @@ function classifySkeletonPosition(prefixBeforePlaceholder) {
 
 export function scanProject(fileEntries, options = {}) {
   const fileMap = new Map();
-  for (const e of fileEntries) fileMap.set(e.file, null);
+  const seenFiles = new Set();
+  for (const e of fileEntries) {
+    if (!e || typeof e.file !== 'string' || !e.file) throw new TypeError('scanProject entries require a non-empty string file');
+    if (typeof e.source !== 'string') throw new TypeError(`scanProject entry ${JSON.stringify(e.file)} requires string source`);
+    if (seenFiles.has(e.file)) throw new Error(`Duplicate file entry in scanProject: ${e.file}`);
+    seenFiles.add(e.file);
+    fileMap.set(e.file, null);
+  }
 
   const fileInfos = fileEntries.map((e) => createFileInfo(e));
   for (const fi of fileInfos) fileMap.set(fi.file, fi);

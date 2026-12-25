@@ -14,13 +14,19 @@ function toLf(text) {
   return String(text).replace(/\r\n?/g, '\n');
 }
 
+function isMeasuredIrEntry(entry) {
+  return Boolean(entry) && typeof entry.deltaGt4 === 'number' && Number.isFinite(entry.deltaGt4)
+    && typeof entry.maxDelta === 'number' && Number.isFinite(entry.maxDelta)
+    && typeof entry.pass === 'boolean';
+}
+
 function readJsonSafe(absPath) {
   if (!fs.existsSync(absPath)) return { present: false, pathLabel: null, data: null };
   try {
     const raw = toLf(fs.readFileSync(absPath, 'utf8'));
     return { present: true, data: JSON.parse(raw) };
   } catch (err) {
-    return { present: false, parseError: err && err.message ? err.message : String(err), data: null };
+    return { present: false, parseError: err && err.message ? err.message : String(err), data: null, unreadable: true };
   }
 }
 
@@ -54,12 +60,19 @@ function gitExec(args, cwd) {
 
 export function parseMs1AuditCliArgs(argv = process.argv.slice(2)) {
   const out = { outDir: path.join(DEFAULT_AUDIT_DIR, 'reports', 'ms1'), skipGateTests: false };
+  const takeValue = (flag, index) => {
+    const value = argv[index];
+    if (value === undefined || value === null || value === '' || String(value).startsWith('--')) {
+      throw new Error(`${flag} requires a non-empty value`);
+    }
+    return value;
+  };
   for (let i = 0; i < argv.length; i += 1) {
     const token = argv[i];
     if (token === '--out') {
-      out.outDir = path.resolve(argv[++i]);
+      out.outDir = path.resolve(takeValue('--out', ++i));
     } else if (token === '--audit-dir') {
-      out.auditDir = path.resolve(argv[++i]);
+      out.auditDir = path.resolve(takeValue('--audit-dir', ++i));
     } else if (token === '--skip-gate-tests') {
       out.skipGateTests = true;
     } else if (token === '--help' || token === '-h') {
@@ -76,7 +89,8 @@ function collectGate1(auditDir) {
   const srcFiles = walkFiles(srcDir, (f) => f.endsWith('.mjs') || f.endsWith('.js')).sort();
   const nodeImportMatches = [];
   const nodeImportSpecifiers = new Set();
-  const importRe = /(?:\bfrom\s*|\bimport\s*\(\s*|\bimport\s+)(['"])(node:[^'"]+)\1/g;
+  const importRe = /(?:\bfrom\s*|\bimport\s*\(\s*|\bimport\s+)(['"`])((?:node:)[^'"`]*)\1/g;
+  const requireRe = /\brequire\s*\(\s*(['"`])((?:node:)[^'"`]*)\1\s*\)/g;
 
   for (const file of srcFiles) {
     const raw = fs.readFileSync(file, 'utf8');
@@ -84,10 +98,15 @@ function collectGate1(auditDir) {
     text.forEach((line, idx) => {
       const trimmed = line.trim();
       if (trimmed.startsWith('//') || trimmed.startsWith('*')) return;
+      const rel = path.relative(auditDir, file).replace(/\\/g, '/');
       let m;
       importRe.lastIndex = 0;
       while ((m = importRe.exec(line)) !== null) {
-        const rel = path.relative(auditDir, file).replace(/\\/g, '/');
+        nodeImportMatches.push({ file: rel, line: idx + 1, specifier: m[2], snippet: trimmed.slice(0, 160) });
+        nodeImportSpecifiers.add(m[2]);
+      }
+      requireRe.lastIndex = 0;
+      while ((m = requireRe.exec(line)) !== null) {
         nodeImportMatches.push({ file: rel, line: idx + 1, specifier: m[2], snippet: trimmed.slice(0, 160) });
         nodeImportSpecifiers.add(m[2]);
       }
@@ -102,7 +121,7 @@ function collectGate1(auditDir) {
   const trackedTargetFiles = trackedFiles.filter((f) => /(^|\/)target\//.test(f));
   const trackedFontBinaryFiles = trackedFiles.filter((f) => /\.(ttf|otf|woff|woff2|ttc|eot)$/i.test(f));
 
-  const gate1Pass = nodeImportMatches.length === 0 && trackedTargetFiles.length === 0 && trackedFontBinaryFiles.length === 0;
+  const gate1Pass = srcFiles.length > 0 && nodeImportMatches.length === 0 && trackedTargetFiles.length === 0 && trackedFontBinaryFiles.length === 0;
   return {
     id: 1,
     name: '独立自包含与运行时零 node: 导入',
@@ -297,10 +316,14 @@ async function collectGate3(auditDir) {
     && scenarios.D.allTargetsByteIdenticalViaM14 === true
     && scenarios.D.negativeControlChainDiffDetectedResidual === true;
 
+  const airOk = pipeline.air1Packages.compiledIr.ok === true
+    && pipeline.air1Packages.compiledIr.validationOk === true
+    && pipeline.compiledCardAir1.validationOk === true;
+
   return {
     id: 3,
     name: '端到端组装真实数据流（场景 A–D，纯 Node）',
-    status: aOk && bOk && cOk && dOk ? 'pass' : 'fail',
+    status: airOk && aOk && bOk && cOk && dOk ? 'pass' : 'fail',
     l2Mode: pipeline.l2Mode,
     l2BridgePresent: Boolean(pipeline.l2Bridge),
     air1Loading: {
@@ -328,7 +351,7 @@ async function collectGate3(auditDir) {
       sceneInitialInstancedDrawCalls: pipeline.sceneBuilder._lastResult.stats.instancedDrawCalls,
       sceneInitialInstanceCount: pipeline.sceneBuilder._lastResult.stats.instanceCount,
     },
-    checks: { scenarioA: aOk, scenarioB: bOk, scenarioC: cOk, scenarioD: dOk },
+    checks: { air1Packages: airOk, scenarioA: aOk, scenarioB: bOk, scenarioC: cOk, scenarioD: dOk },
     scenarios,
     evidenceFiles: ['tools/ms1/pipeline.mjs', 'tools/ms1/run-scenarios.mjs', 'test/ms1/integration-assembly.test.mjs'],
   };
@@ -346,7 +369,8 @@ function collectGate4(auditDir) {
   const gsRel = 'reports/golden-selftest/remote-results.json';
 
   const pg = readJsonSafe(pgPath);
-  let pixelGates = { status: 'missing', file: pgRel };
+  let pixelGates = { status: pg.unreadable ? 'unreadable' : 'missing', file: pgRel };
+  if (pg.unreadable) pixelGates.parseError = pg.parseError;
   if (pg.present && pg.data) {
     const j = pg.data;
     const rows = [];
@@ -380,10 +404,10 @@ function collectGate4(auditDir) {
               diffPixels: irVsOld.diffPixels ?? sumIo?.diffPixels ?? null,
               pass: irVsOld.pass ?? sumIo?.pass ?? null,
             } : (sumIo ? {
-              deltaGt4: sumIo.deltaGt4,
-              maxDelta: sumIo.maxDelta,
-              diffPixels: sumIo.diffPixels,
-              pass: sumIo.pass,
+              deltaGt4: sumIo.deltaGt4 ?? null,
+              maxDelta: sumIo.maxDelta ?? null,
+              diffPixels: sumIo.diffPixels ?? null,
+              pass: sumIo.pass ?? null,
             } : null),
             drawCalls: dprData.arms && dprData.arms[arm] && dprData.arms[arm].glCounts
               ? dprData.arms[arm].glCounts.drawCallsTotal
@@ -393,12 +417,12 @@ function collectGate4(auditDir) {
       }
     }
     const irRows = rows.filter((r) => r.irVsOld);
-    const allIrDeltaGt4Zero = irRows.length > 0 && irRows.every((r) => r.irVsOld.deltaGt4 === 0);
-    const allIrMaxDeltaLe2 = irRows.length > 0 && irRows.every((r) => r.irVsOld.maxDelta <= 2);
+    const allIrDeltaGt4Zero = irRows.length > 0 && irRows.every((r) => isMeasuredIrEntry(r.irVsOld) && r.irVsOld.deltaGt4 === 0);
+    const allIrMaxDeltaLe2 = irRows.length > 0 && irRows.every((r) => isMeasuredIrEntry(r.irVsOld) && r.irVsOld.maxDelta <= 2);
     const chromeRows = rows.filter((r) => r.vsChrome && r.arm !== 'oldPipeline');
     const allChromePaintBlobPass = chromeRows.length > 0 && chromeRows.every((r) => r.vsChrome.pass === true && r.vsChrome.paint <= 0.005 && r.vsChrome.blob <= 16);
     pixelGates = {
-      status: 'collected',
+      status: rows.length > 0 ? 'collected' : 'empty',
       file: pgRel,
       mission: j.mission,
       browserVersion: j.environment?.browserVersion || null,
@@ -410,7 +434,8 @@ function collectGate4(auditDir) {
   }
 
   const div = readJsonSafe(divPath);
-  let divergences = { status: 'missing', file: divRel };
+  let divergences = { status: div.unreadable ? 'unreadable' : 'missing', file: divRel };
+  if (div.unreadable) divergences.parseError = div.parseError;
   if (div.present && div.data) {
     const j = div.data;
     let chromePass = 0, chromeTotal = 0, typoPass = 0, typoTotal = 0;
@@ -420,8 +445,9 @@ function collectGate4(auditDir) {
       typoPass += c.typoSummary?.passCount || 0;
       typoTotal += c.typoSummary?.total || 0;
     }
+    const divCaseCount = (j.cases || []).length;
     divergences = {
-      status: 'collected',
+      status: divCaseCount > 0 ? 'collected' : 'empty',
       file: divRel,
       mission: j.mission,
       totalCases: j.summary?.totalCases ?? (j.cases || []).length,
@@ -443,7 +469,8 @@ function collectGate4(auditDir) {
   }
 
   const gs = readJsonSafe(gsPath);
-  let goldenSelftest = { status: 'missing', file: gsRel };
+  let goldenSelftest = { status: gs.unreadable ? 'unreadable' : 'missing', file: gsRel };
+  if (gs.unreadable) goldenSelftest.parseError = gs.parseError;
   if (gs.present && gs.data) {
     const j = gs.data;
     let positivePass = 0, positiveTotal = 0, negativeTotal = 0, negativeExpectedFailOk = 0, cliPositivePass = 0, cliNegativeRejected = 0, cliTotal = 0;
@@ -461,7 +488,7 @@ function collectGate4(auditDir) {
       if (cli.tag !== 'positive' && cli.exitCode !== 0) cliNegativeRejected += 1;
     }
     goldenSelftest = {
-      status: 'collected',
+      status: (positiveTotal > 0 || cliTotal > 0) ? 'collected' : 'empty',
       file: gsRel,
       overallPass: j.overallPass === true,
       positivePass,
@@ -509,7 +536,7 @@ function collectGate5(auditDir, gate2, gate3) {
 
   const knownUnmet = [
     {
-      item: 'M34 c8b2f04 干净窗四块切屏基线 windowValid=false',
+      item: `M34 c8b2f04 干净窗四块切屏基线 windowValid=${windowValidActual}`,
       evidenceFile: baselineRel,
       actual: {
         windowValid: windowValidActual,
@@ -573,15 +600,27 @@ function collectGate5(auditDir, gate2, gate3) {
 
   const pgForGate5 = readJsonSafe(path.join(auditDir, 'reports', 'pixel-gates', 'pixel-gates-results.json'));
   if (pgForGate5.present && pgForGate5.data && pgForGate5.data.summary) {
+    // Impact tail derives from the irAlignedTemplate entries actually present in the
+    // evidence (per DPR bucket); a bucket without that arm is reported as unmeasured,
+    // never upgraded to the hardcoded delta>4=0 / maxDelta=0 claim.
+    const alignedImpactParts = Object.keys(pgForGate5.data.summary).map((key) => {
+      const bucket = pgForGate5.data.summary[key];
+      const aligned = bucket ? bucket['irAlignedTemplate.irVsOld'] : null;
+      if (!aligned) return key + ' 未测（证据无 irAlignedTemplate.irVsOld）';
+      if (!isMeasuredIrEntry(aligned)) return key + ' 未测（irAlignedTemplate.irVsOld 字段缺失）';
+      return key + ' delta>4=' + aligned.deltaGt4 + ' / maxDelta=' + aligned.maxDelta + ' / pass=' + aligned.pass;
+    });
+    const alignedImpact = alignedImpactParts.length > 0 ? alignedImpactParts.join('；') : '无数据';
     for (const dprKey of Object.keys(pgForGate5.data.summary)) {
+      const dprSummary = pgForGate5.data.summary[dprKey] || {};
       for (const arm of ['irOriginal', 'irAlignedTemplate']) {
-        const entry = pgForGate5.data.summary[dprKey][arm + '.irVsOld'];
+        const entry = dprSummary[arm + '.irVsOld'];
         if (entry && entry.pass === false) {
           knownUnmet.push({
             item: 'pixel-gates ' + dprKey + ' ' + arm + '.irVsOld 未通过内部停稳门（delta>4 / maxDelta 超标）',
             evidenceFile: 'reports/pixel-gates/pixel-gates-results.json',
-            actual: { dpr: dprKey, arm, deltaGt4: entry.deltaGt4, maxDelta: entry.maxDelta, diffPixels: entry.diffPixels, pass: entry.pass },
-            impact: '原版未对齐模板臂在 DPR2 存在像素级偏移；对齐模板臂 irAlignedTemplate 在 DPR1/DPR2 达到内部 delta>4=0 / maxDelta=0',
+            actual: { dpr: dprKey, arm, deltaGt4: entry.deltaGt4 ?? null, maxDelta: entry.maxDelta ?? null, diffPixels: entry.diffPixels ?? null, pass: entry.pass },
+            impact: '存在未过内部停稳门的对比臂；对齐模板臂 irAlignedTemplate 实测：' + alignedImpact,
           });
         }
       }
@@ -725,7 +764,7 @@ function renderMarkdownReport(results) {
   push(`| 闸 1 | ${g1.name} | ${g1.status} | 运行时 src/ 扫描 ${g1.runtimeSrcScannedFileCount} 个文件，真实 node: 导入 **${g1.runtimeSrcNodeImportCount}** 处；git ls-files 中 target/ **${g1.trackedTargetPathCount}** 个、字体二进制 **${g1.trackedFontBinaryCount}** 个 |`);
   push(`| 闸 2 | ${g2.name} | ${g2.status} | M71 自有布局内核 wasm=${g2.layoutKernel.wasmPresent ? '存在' : '缺失'}、session.mjs=${g2.layoutKernel.jsSessionPresent ? '存在' : '缺失'}；M72 字体 shaper wasm=${g2.fontShaper.wasmPresent ? '存在' : '缺失'} |`);
   push(`| 闸 3 | ${g3.name} | ${g3.status} | L2 模式 **${g3.l2Mode}**；场景 A/B/C/D 通过：${[g3.checks.scenarioA, g3.checks.scenarioB, g3.checks.scenarioC, g3.checks.scenarioD].map((v) => (v ? '✓' : '✗')).join(' / ')} |`);
-  push(`| 闸 4 | ${g4.name} | ${g4.status} | pixel-gates=${g4.pixelGates.status}、divergences=${g4.divergences.status}、golden-selftest=${g4.goldenSelftest.status}；注意 DPR2 irOriginal.irVsOld 未过内部增强门（详见 4.1 与闸 5） |`);
+  push(`| 闸 4 | ${g4.name} | ${g4.status} | pixel-gates=${g4.pixelGates.status}、divergences=${g4.divergences.status}、golden-selftest=${g4.goldenSelftest.status}；像素残差未过内部增强门见 4.1 与闸 5 |`);
   push(`| 闸 5 | ${g5.name} | ${g5.status} | M34 windowValid 实际值 = **${g5.m34WindowValidActual}**；已知未达标项 ${g5.knownUnmet.length} 项；待正式浏览器窗清单 ${g5.pendingBrowserWindowChecklist.length} 项 |`);
   push(`| 闸 6 | ${g6.name} | ${g6.status} | git status（-uall）变更/未跟踪文件共 ${g6.totalChangedOrUntrackedEntries} 个，M73 范围内 ${g6.ms1ScopeFileCount} 个，范围外意外文件 **${g6.unexpectedCount}** 个 |`);
   push('');
@@ -849,6 +888,10 @@ function renderMarkdownReport(results) {
   const pg = g4.pixelGates;
   if (pg.status === 'missing') {
     push(`- pixel-gates：**missing**（未找到 \`${pg.file}\`）。`);
+  } else if (pg.status === 'unreadable') {
+    push(`- pixel-gates：**unreadable**（\`${pg.file}\` 解析失败：${pg.parseError || 'unknown'}）。`);
+  } else if (pg.status === 'empty') {
+    push(`- pixel-gates：**empty**（\`${pg.file}\` 可解析但无可用对比行，不能计作已收集证据）。`);
   } else {
     push(`### 4.1 M47 pixel-gates（\`${pg.file}\`）`);
     push('');
@@ -857,23 +900,37 @@ function renderMarkdownReport(results) {
     push('| DPR | 对比臂 | vsChrome paint | vsChrome blob | vsChrome maxBoxDelta | vsChrome 是否过门 | irVsOld delta>4 | irVsOld maxDelta | irVsOld diffPixels | draw calls |');
     push('| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |');
     for (const r of pg.rows) {
-      push(`| ${r.dpr} | ${r.arm} | ${r.vsChrome ? r.vsChrome.paint : '—'} | ${r.vsChrome ? r.vsChrome.blob : '—'} | ${r.vsChrome && r.vsChrome.maxBoxDelta !== null ? r.vsChrome.maxBoxDelta : '—'} | ${r.vsChrome ? r.vsChrome.pass : '—'} | **${r.irVsOld ? r.irVsOld.deltaGt4 : '—'}** | ${r.irVsOld ? r.irVsOld.maxDelta : '—'} | ${r.irVsOld ? r.irVsOld.diffPixels : '—'} | ${r.drawCalls !== null ? r.drawCalls : '—'} |`);
+      push(`| ${r.dpr} | ${r.arm} | ${r.vsChrome ? (r.vsChrome.paint ?? '—') : '—'} | ${r.vsChrome ? (r.vsChrome.blob ?? '—') : '—'} | ${r.vsChrome && r.vsChrome.maxBoxDelta != null ? r.vsChrome.maxBoxDelta : '—'} | ${r.vsChrome ? (r.vsChrome.pass ?? '—') : '—'} | **${r.irVsOld ? (r.irVsOld.deltaGt4 ?? '—') : '—'}** | ${r.irVsOld ? (r.irVsOld.maxDelta ?? '—') : '—'} | ${r.irVsOld ? (r.irVsOld.diffPixels ?? '—') : '—'} | ${r.drawCalls != null ? r.drawCalls : '—'} |`);
     }
     push('');
     const irRows = pg.rows.filter((r) => r.irVsOld);
-    const irFailingRows = irRows.filter((r) => r.irVsOld.deltaGt4 !== 0 || r.irVsOld.maxDelta > 2 || r.irVsOld.pass === false);
+    const irFailingRows = irRows.filter((r) => r.irVsOld.pass === false || (isMeasuredIrEntry(r.irVsOld) && (r.irVsOld.deltaGt4 !== 0 || r.irVsOld.maxDelta > 2)));
     push('核对结论【代码实证】：');
-    push(`- **vsChrome paint/blob**：全部门通过 = **${pg.checks.vsChromePaintAndBlobPass}**（DPR1/DPR2 各臂 paint=0、blob=0、maxBoxDelta=0；ink/inkMass 因纯矢量夹具无文本节点为 notApplicable）。`);
+    const chromeRows = pg.rows.filter((r) => r.vsChrome && r.arm !== 'oldPipeline');
+    const chromeDesc = chromeRows.map((r) => `DPR${r.dpr} ${r.arm}: paint=${r.vsChrome.paint ?? '—'}, blob=${r.vsChrome.blob ?? '—'}, maxBoxDelta=${r.vsChrome.maxBoxDelta ?? '—'}`).join('；');
+    const chromeAllZero = chromeRows.length > 0 && chromeRows.every((r) => r.vsChrome.paint === 0 && r.vsChrome.blob === 0 && r.vsChrome.maxBoxDelta === 0);
+    push(`- **vsChrome paint/blob**：全部门通过 = **${pg.checks.vsChromePaintAndBlobPass}**（${chromeDesc || '无 vsChrome 行'}；ink/inkMass 因纯矢量夹具无文本节点为 notApplicable；paint/blob/maxBoxDelta 全 0 = ${chromeAllZero}）。`);
     push(`- **irVsOld（内部增强门 delta>4=0 / maxDelta≤2）**：全部通过 = **${pg.checks.irVsOldDeltaGt4AllZero && pg.checks.irVsOldMaxDeltaAllLe2}**。分组实测：`);
     for (const arm of ['irOriginal', 'irAlignedTemplate']) {
       const armRows = irRows.filter((r) => r.arm === arm);
-      const desc = armRows.map((r) => `DPR${r.dpr}: delta>4=${r.irVsOld.deltaGt4}, maxDelta=${r.irVsOld.maxDelta}, pass=${r.irVsOld.pass}`).join('；');
-      const armAllPass = armRows.length > 0 && armRows.every((r) => r.irVsOld.deltaGt4 === 0 && r.irVsOld.maxDelta <= 2);
+      const desc = armRows.map((r) => isMeasuredIrEntry(r.irVsOld)
+        ? `DPR${r.dpr}: delta>4=${r.irVsOld.deltaGt4}, maxDelta=${r.irVsOld.maxDelta}, pass=${r.irVsOld.pass}`
+        : `DPR${r.dpr}: 未测（irVsOld 字段缺失）`).join('；');
+      const armAllPass = armRows.length > 0 && armRows.every((r) => isMeasuredIrEntry(r.irVsOld) && r.irVsOld.deltaGt4 === 0 && r.irVsOld.maxDelta <= 2);
       push(`  - **${arm}**：${desc}（全过=${armAllPass}）。`);
     }
     if (irFailingRows.length > 0) {
-      const failSummary = irFailingRows.map((r) => `DPR${r.dpr} 的 ${r.arm} 未过内部 irVsOld 门（delta>4=${r.irVsOld.deltaGt4}，maxDelta=${r.irVsOld.maxDelta}）`).join('；');
-      push(`- **未达标警示**：${failSummary}。对齐模板臂 \`irAlignedTemplate\` 在 DPR1/DPR2 均 \`delta>4=0\`、\`maxDelta=0\`，但未对齐的原版模板臂 \`irOriginal\` 在 DPR=2 下 \`irVsOld\` **未达标**（delta>4=${irFailingRows[0].irVsOld.deltaGt4}）。本报告绝不把该残差写成全部通过。`);
+      const failSummary = irFailingRows.map((r) => isMeasuredIrEntry(r.irVsOld)
+        ? `DPR${r.dpr} 的 ${r.arm} 未过内部 irVsOld 门（delta>4=${r.irVsOld.deltaGt4}，maxDelta=${r.irVsOld.maxDelta}）`
+        : `DPR${r.dpr} 的 ${r.arm} irVsOld 字段缺失（未测）`).join('；');
+      const alignedRows = irRows.filter((r) => r.arm === 'irAlignedTemplate');
+      const alignedPassDesc = alignedRows.length > 0
+        ? alignedRows.map((r) => isMeasuredIrEntry(r.irVsOld)
+          ? `DPR${r.dpr}: delta>4=${r.irVsOld.deltaGt4}, maxDelta=${r.irVsOld.maxDelta}, pass=${r.irVsOld.pass}`
+          : `DPR${r.dpr}: 未测（irVsOld 字段缺失）`).join('；')
+        : '无数据';
+      const alignedAllPass = alignedRows.length > 0 && alignedRows.every((r) => isMeasuredIrEntry(r.irVsOld) && r.irVsOld.deltaGt4 === 0 && r.irVsOld.maxDelta <= 2);
+      push(`- **未达标警示**：${failSummary}。对齐模板臂 \`irAlignedTemplate\` 实测为 ${alignedPassDesc}（全过=${alignedAllPass}）。本报告绝不把该残差写成全部通过。`);
     }
     push('- 口径区分：JSON 中的 `rawDiffGt4Pixels` 是未白化参考梯度的原始像素差，与官方白化参考梯度后的 `paint` 和内部 `delta>4` 口径不同，上表严格取官方 `paint`/`blob` 与 irVsOld `delta>4`。');
   }
@@ -884,6 +941,10 @@ function renderMarkdownReport(results) {
   push('');
   if (dv.status === 'missing') {
     push(`- **missing**（未找到 \`${dv.file}\`）。`);
+  } else if (dv.status === 'unreadable') {
+    push(`- **unreadable**（\`${dv.file}\` 解析失败：${dv.parseError || 'unknown'}）。`);
+  } else if (dv.status === 'empty') {
+    push(`- **empty**（\`${dv.file}\` 可解析但无可用用例，不能计作已收集证据）。`);
   } else {
     push(`| 指标 | 实测值（来自 \`${dv.file}\`） |`);
     push('| --- | --- |');
@@ -901,6 +962,10 @@ function renderMarkdownReport(results) {
   push('');
   if (gs.status === 'missing') {
     push(`- **missing**（未找到 \`${gs.file}\`）。`);
+  } else if (gs.status === 'unreadable') {
+    push(`- **unreadable**（\`${gs.file}\` 解析失败：${gs.parseError || 'unknown'}）。`);
+  } else if (gs.status === 'empty') {
+    push(`- **empty**（\`${gs.file}\` 可解析但无可用正例/CLI 检查，不能计作已收集证据）。`);
   } else {
     push(`- overallPass=**${gs.overallPass}**；正例通过 **${gs.positivePass}/${gs.positiveTotal}**；负例被正确拒绝 **${gs.negativeRejectedCount}/${gs.negativeTotal}**（negativeAllRejected=${gs.negativeAllRejected}）；CLI 检查共 ${gs.cliChecksTotal} 项（正例 exit=0 有 ${gs.cliPositiveExit0Count} 项，负例 exit≠0 拒绝有 ${gs.cliNegativeExitNonZeroCount} 项）。（来源 \`${gs.file}\`）`);
   }

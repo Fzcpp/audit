@@ -81,6 +81,9 @@ export function createDigitAtlasProvider() {
 }
 
 export function findTyporaWasmPath(options = {}) {
+  if (options.auditDir === null || (typeof options.auditDir === 'string' && options.auditDir.trim() === '')) {
+    throw new TypeError('findTyporaWasmPath: auditDir must be a non-empty path when provided');
+  }
   const auditDir = path.resolve(options.auditDir || DEFAULT_AUDIT_DIR);
   const candidates = [];
   const pushRoot = (root) => {
@@ -194,6 +197,9 @@ export function buildIdempotentCardStates(customStateDefs) {
 }
 
 export function applyM50PatchViaM14(block, patchOrEntries) {
+  if (!patchOrEntries || (!Array.isArray(patchOrEntries) && !Array.isArray(patchOrEntries.entries))) {
+    throw new TypeError('applyM50PatchViaM14: patchOrEntries must be an entries array or a patch object with entries');
+  }
   const norm = normalizeInstanceBlock(block);
   const entries = Array.isArray(patchOrEntries) ? patchOrEntries : patchOrEntries.entries;
   const mapped = entries.map((e) => [
@@ -276,7 +282,10 @@ function defaultCardItems() {
 }
 
 export async function createMs1Pipeline(options = {}) {
-  const auditDir = options.auditDir || DEFAULT_AUDIT_DIR;
+  if (options.auditDir === null || (typeof options.auditDir === 'string' && options.auditDir.trim() === '')) {
+    throw new TypeError('createMs1Pipeline: auditDir must be a non-empty path when provided');
+  }
+  const auditDir = path.resolve(options.auditDir || DEFAULT_AUDIT_DIR);
   const gl = options.gl || createRecordingGL();
   const instrumentedGl = options.instrumentGl === false ? gl : instrumentGL(gl);
 
@@ -585,7 +594,7 @@ export async function createMs1Pipeline(options = {}) {
   const initUpload = uploader.flushUploads();
   uploader.clearDirty();
 
-  const timerTextPoolF32 = new Float32Array(TEXT_PACKER_SLOT_BYTES * 2 / 4);
+  const timerTextPoolF32 = new Float32Array(Math.max(1, TEXT_PACKER_SLOT_BYTES * 2 / 4));
   const timerTextPacker = createTextSlotPacker({
     slotByteOffsetInPool: 0,
     fixedWidthPx: 80,
@@ -601,7 +610,7 @@ export async function createMs1Pipeline(options = {}) {
     y: 0,
     color: [1, 1, 1, 1],
   });
-  const elixirTextPoolF32 = new Float32Array(TEXT_PACKER_SLOT_BYTES * 2 / 4);
+  const elixirTextPoolF32 = new Float32Array(Math.max(1, TEXT_PACKER_SLOT_BYTES * 2 / 4));
   const elixirTextPacker = createTextSlotPacker({
     slotByteOffsetInPool: 0,
     fixedWidthPx: 30,
@@ -955,8 +964,11 @@ export async function createMs1Pipeline(options = {}) {
     if (Array.isArray(options2.cards)) {
       for (let i = 0; i < options2.cards.length && i < base.length; i += 1) Object.assign(base[i], options2.cards[i]);
     }
-    if (options2.selectedIndex !== undefined && options2.selectedIndex !== null && options2.selectedIndex >= 0) {
+    if (options2.selectedIndex !== undefined && options2.selectedIndex !== null) {
       const idx = options2.selectedIndex;
+      if (!Number.isInteger(idx) || idx < 0 || idx >= base.length) {
+        throw new RangeError(`buildHandHtml: selectedIndex ${idx} out of range (0..${base.length - 1})`);
+      }
       base[idx].selected = true;
       base[idx].cls = `${base[idx].cls} is-selected`;
       if (options2.selectedLabelSuffix) base[idx].name = `${base[idx].name}${options2.selectedLabelSuffix}`;
@@ -980,7 +992,10 @@ export async function createMs1Pipeline(options = {}) {
   }
 
   function applyCardStateFieldsOnly(componentId, stateKey, rarityOverride) {
-    const patchIdx = Math.max(0, bakedStates.patches.findIndex((p) => p.stateKey === stateKey));
+    const patchIdx = bakedStates.patches.findIndex((p) => p.stateKey === stateKey);
+    if (patchIdx < 0) {
+      throw new Error(`applyCardStateFieldsOnly: unknown stateKey ${String(stateKey)} (known: ${bakedStates.patches.map((p) => p.stateKey).join(', ')})`);
+    }
     const patch = bakedStates.patches[patchIdx];
     const nextBlock = applyM50PatchViaM14(bakedStates.defaultInstanceBlock, patch);
     cardBlockById.set(componentId, nextBlock);
@@ -1060,6 +1075,10 @@ export async function createMs1Pipeline(options = {}) {
   }
 
   function setHudText(target, text, options2 = {}) {
+    const knownTargets = new Set(['timer', 'timerText', 'elixir', 'elixirText']);
+    if (!knownTargets.has(target)) {
+      throw new Error(`set-hud-text: unknown target ${String(target)} (known: ${[...knownTargets].join(', ')})`);
+    }
     const isElixir = target === 'elixir' || target === 'elixirText';
     const slotName = isElixir ? 'elixirText' : 'timerText';
     const handle = isElixir ? elixirHandle : timerHandle;
@@ -1241,18 +1260,28 @@ export async function createMs1Pipeline(options = {}) {
       if (!op || typeof op !== 'object') throw new TypeError('applyWrite(op): op must be an object');
       const type = op.type;
       if (type === 'set-hud-text') {
-        const target = op.target || op.slot || 'timer';
+        const target = op.target !== undefined && op.target !== null ? op.target : (op.slot !== undefined && op.slot !== null ? op.slot : 'timer');
         const text = op.text !== undefined ? op.text : op.value;
         return { op: type, result: setHudText(target, text, op) };
       }
       if (type === 'set-card-state') {
-        const cardId = op.cardId || op.componentId || cardIds[op.index ?? 0] || cardIds[0];
+        let cardId = op.cardId || op.componentId || null;
+        if (!cardId) {
+          const idx = op.index !== undefined && op.index !== null ? op.index : 0;
+          if (!Number.isInteger(idx) || idx < 0 || idx >= cardIds.length) {
+            throw new RangeError(`set-card-state: index ${idx} out of range (0..${cardIds.length - 1})`);
+          }
+          cardId = cardIds[idx];
+        }
+        if (!cardIds.includes(cardId)) {
+          throw new Error(`set-card-state: unknown cardId ${String(cardId)} (known: ${cardIds.join(', ')})`);
+        }
         const stateKey = op.stateKey || op.state
           || (op.isDisabled && op.isSelected ? 'selected-disabled'
             : op.isDisabled ? 'disabled'
               : op.isSelected ? 'selected' : 'normal');
         const info = applyCardStateFieldsOnly(cardId, stateKey, op.rarity);
-        const idx = Math.max(0, cardIds.indexOf(cardId));
+        const idx = cardIds.indexOf(cardId);
         const instId = cardInstanceIds[idx];
         let l2Delta = null;
         if (l2Bridge && instId) {
@@ -1312,7 +1341,10 @@ export async function createMs1Pipeline(options = {}) {
         return { op: type, ...entry };
       }
       if (type === 'geometry-read') {
-        const cardIdx = op.index !== undefined ? op.index : 0;
+        const cardIdx = op.index !== undefined && op.index !== null ? op.index : 0;
+        if (!Number.isInteger(cardIdx) || cardIdx < 0 || cardIdx >= scrollInstanceIds.length) {
+          throw new RangeError(`geometry-read: index ${cardIdx} out of range (0..${scrollInstanceIds.length - 1})`);
+        }
         const instanceId = op.instanceId || scrollInstanceIds[cardIdx];
         const prop = op.prop || op.api || 'getBoundingClientRect';
         const targetKey = op.target || `scroll-${cardIds[cardIdx]}`;
@@ -1466,6 +1498,7 @@ export async function createMs1Pipeline(options = {}) {
     },
 
     commitUnmergedSequence(htmlWrites, hostId = 'hand-list') {
+      if (!Array.isArray(htmlWrites)) throw new TypeError('commitUnmergedSequence: htmlWrites must be an array');
       const perWrite = [];
       const domCommitsBefore = stats.domCommitCalls;
       let totalDomOps = 0;

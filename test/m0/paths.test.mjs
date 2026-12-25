@@ -183,3 +183,68 @@ test('真实 4 款游戏 manifest 入口与 commit 符合生产构建事实', (t
   assert.ok(sh.cssFiles.includes('styles.css'));
   assert.match(sh.gitCommit, /^[0-9a-f]{40}$/);
 });
+
+test('对抗：多行 HTML 注释内的 script/style 不计入生产资源，行号不漂移', () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'm0a-comment-'));
+  try {
+    const gameDir = makeGameDir(tmp, 'comment-game', {
+      html: [
+        '<!--',
+        '<script src="demo/evil.js"></script>',
+        '<style>.evil { color: red; }</style>',
+        '-->',
+        '<link rel="stylesheet" href="styles.css">',
+        '<script type="module" src="game.js"></script>',
+      ].join('\n'),
+    });
+    writeFileEnsured(path.join(gameDir, 'demo', 'evil.js'), 'evil');
+    const m = readGameSourceManifest(gameDir);
+    assert.deepEqual(m.htmlScripts.map((s) => s.src), ['game.js'], '注释内 script 不计入');
+    assert.equal(m.htmlScripts[0].line, 6, '等长剥离后真实 script 行号不变');
+    assert.equal(m.inlineStyles.length, 0, '注释内 style 不计入内联样式');
+    assert.equal(m.scriptMappings.some((x) => x.htmlSrc.includes('evil')), false);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('对抗：注释等长剥离口径统一——注释内标签不计数，注释拼接不吞真实元素', () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'm0a-commentcount-'));
+  try {
+    const gameDir = makeGameDir(tmp, 'count-game', {
+      html: '<!-- <div>hidden</div> --><p>shown</p>',
+    });
+    assert.equal(readGameSourceManifest(gameDir).staticHtmlElementCounts['game.html'], 1, '注释内 div 不计数');
+    writeFileEnsured(path.join(gameDir, 'game.html'), '<scr<!--x-->ipt>var a = 1;</scr<!--y-->ipt><div>real</div>');
+    const m2 = readGameSourceManifest(gameDir);
+    assert.equal(m2.inlineScripts.length, 0, '注释拼接不构成 script 资源');
+    assert.equal(m2.staticHtmlElementCounts['game.html'], 2, '真实 div 保留计数（另 bogus scr 开标签计 1），不被拼接出的虚假 script 擦除吞掉');
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('对抗：../ 路径逃逸被拦截（lowpoly entry 与 CSS href 均不可逃逸游戏目录）', () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'm0a-escape-'));
+  try {
+    const gamesRoot = path.join(tmp, 'games');
+    const gameDir = path.join(gamesRoot, 'escape-game');
+    writeFileEnsured(path.join(tmp, 'outside.html'), '<script src="evil.js"></script>');
+    writeFileEnsured(path.join(tmp, 'secret.css'), '.s{color:red}');
+    writeFileEnsured(path.join(gameDir, 'lowpoly.json'), JSON.stringify({ id: 'escape-game', entry: '../outside.html' }));
+    writeFileEnsured(path.join(gameDir, 'package.json'), JSON.stringify({ scripts: { build: 'esbuild src/main.ts --outfile=demo/game.js' } }));
+    writeFileEnsured(path.join(gameDir, 'game.html'), '<link rel="stylesheet" href="../secret.css"><script src="game.js"></script>');
+    writeFileEnsured(path.join(gameDir, 'src', 'main.ts'), 'console.log("ok");');
+    const m = readGameSourceManifest(gameDir);
+    assert.deepEqual(m.htmlFilesRead, ['game.html'], 'lowpoly entry ../outside.html 不被读取');
+    assert.deepEqual(m.htmlScripts.map((s) => s.src), ['game.js']);
+    assert.equal(m.cssFiles.includes('../secret.css'), false, 'CSS ../secret.css 不计入');
+    assert.throws(
+      () => resolveGamesRoot(gamesRoot, { requiredGames: ['../outside'], env: {}, auditDir: path.join(tmp, 'audit') }),
+      (err) => err.message.includes('missing=../outside'),
+      'games id 含 ../ 时按缺失拒绝，不逃逸 gamesRoot',
+    );
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});

@@ -23,6 +23,7 @@ import {
   buildCdpTouchSequence,
   extractInlineStyles,
 } from '../../tools/repro/run-divergence-cases.mjs';
+import { classifyCheck } from '../../tools/repro/run-live/core.mjs';
 import { decodePng, samplePngRegion, makePngRgba } from '../../tools/repro/png-probe.mjs';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
@@ -93,7 +94,7 @@ test('validateOutDir 拒绝仓库外路径、cases 目录、typora 目录及源�
   assert.doesNotThrow(() => validateOutDir(path.join(auditRoot, 'out'), opts), 'out 本身作为夹具目录的父级目录是合法隔离目录');
 });
 
-test('computeDivergences 严格按 chromePass && !typoPass 判定 confirmed divergence，区分 both-fail / chrome-fail-only', () => {
+test('computeDivergences 按 chromePass && typo 实测失败判定 confirmed divergence（单侧缺失不计），区分 both-fail / chrome-fail-only', () => {
   const chromeReport = {
     cases: [
       {
@@ -144,14 +145,42 @@ test('computeDivergences 严格按 chromePass && !typoPass 判定 confirmed dive
   assert.equal(byId.get('case-a:c4').status, 'divergence');
   assert.equal(byId.get('case-a:ext1').divergence, true, 'externalChecks 也按同一公式评估');
   assert.equal(byId.get('case-a:c5').status, 'missing-in-typo');
-  assert.equal(byId.get('case-a:c5').divergence, true);
+  assert.equal(byId.get('case-a:c5').divergence, false, 'typo 侧缺失只是未测，不得计为已确认分歧（与 run-live classifyCheck 口径一致）');
+  assert.equal(byId.get('case-a:c6').status, 'missing-in-chrome');
+  assert.equal(byId.get('case-a:c6').divergence, false, 'chrome 侧缺失同样不得计为已确认分歧');
 
-  assert.equal(cmp.summary.divergenceCount, 5);
+  assert.equal(cmp.summary.divergenceCount, 4, '仅两侧都实测存在且 Chrome 过、typo 败才计数；c5/c6 缺失不计');
+  assert.equal(cmp.summary.missingCount, 2);
+  assert.equal(cmp.summary.missingInTypoCount, 1);
+  assert.equal(cmp.summary.missingInChromeCount, 1);
   assert.equal(cmp.summary.invalidChromeFailCount, 1, '仅统计 chrome 存在且 fail 的 check（typo-only 的 c6 与缺失项不重复计入）');
   assert.deepEqual(cmp.summary.chromeExpectedPassViolations, ['case-a:c3']);
 
   const arrayInput = computeDivergences([{ caseId: 'x', checks: [{ id: 'k', pass: true }] }], [{ caseId: 'x', checks: [{ id: 'k', pass: false }] }]);
   assert.equal(arrayInput.summary.divergenceCount, 1);
+});
+
+test('computeDivergences 与 run-live classifyCheck 缺失口径一致：缺失只算未测、永不算确认分歧', () => {
+  const mk = (pass) => ({ id: 'k', claim: 'k', expected: 1, actual: pass ? 1 : 0, pass });
+  const scenarios = [
+    ['chrome-pass/typo-fail', mk(true), mk(false)],
+    ['chrome-pass/typo-pass', mk(true), mk(true)],
+    ['chrome-fail/typo-fail', mk(false), mk(false)],
+    ['chrome-fail/typo-pass', mk(false), mk(true)],
+    ['chrome-pass/typo-missing', mk(true), null],
+    ['chrome-missing/typo-pass', null, mk(true)],
+    ['chrome-missing/typo-fail', null, mk(false)],
+  ];
+  for (const [name, c, t] of scenarios) {
+    const offline = computeDivergences(
+      { cases: [{ caseId: 's', checks: c ? [c] : [] }] },
+      { cases: [{ caseId: 's', checks: t ? [t] : [] }] },
+    );
+    const row = offline.comparisons.find((r) => r.id === 'k');
+    const live = classifyCheck(c, t);
+    assert.equal(row.divergence, live.divergenceConfirmed, `${name}：离线 divergence 必须与 run-live divergenceConfirmed 一致`);
+    if (!c || !t) assert.equal(row.divergence, false, `${name}：单侧缺失不得确认分歧`);
+  }
 });
 
 test('renderMarkdownReport 输出每案对比表与 divergence 列', () => {

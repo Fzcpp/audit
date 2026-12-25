@@ -40,6 +40,9 @@ function codeUnitCompare(a, b) {
 }
 
 export function localDateStamp(d = new Date()) {
+  if (!(d instanceof Date) || !Number.isFinite(d.getTime())) {
+    throw new TypeError('localDateStamp requires a valid Date');
+  }
   const y = d.getFullYear();
   const m = String(d.getMonth() + 1).padStart(2, '0');
   const day = String(d.getDate()).padStart(2, '0');
@@ -47,10 +50,27 @@ export function localDateStamp(d = new Date()) {
 }
 
 function parsePositiveInts(text) {
-  return String(text)
-    .split(',')
-    .map((s) => Number(s.trim()))
-    .filter((n) => Number.isInteger(n) && n > 0);
+  const parts = String(text).split(',').map((s) => s.trim()).filter(Boolean);
+  const out = [];
+  for (const part of parts) {
+    const n = Number(part);
+    if (!Number.isSafeInteger(n) || n <= 0) throw new Error(`Invalid --top value: ${text}`);
+    out.push(n);
+  }
+  return out;
+}
+
+function assertValidGameId(id) {
+  if (typeof id !== 'string' || !id.trim() || id !== id.trim()
+    || id.includes('/') || id.includes('\\') || id === '.' || id === '..'
+    || path.isAbsolute(id)) {
+    throw new Error(`Invalid game id: ${JSON.stringify(id)}`);
+  }
+  return id;
+}
+
+function dedupePreserveOrder(list) {
+  return Array.from(new Set(list));
 }
 
 export function parseArgs(argv = []) {
@@ -86,14 +106,16 @@ export function parseArgs(argv = []) {
       const r = readValue(i, inlineVal);
       const list = r.value.split(',').map((s) => s.trim()).filter(Boolean);
       if (!list.length) throw new Error('--games must contain at least one game id');
-      opts.games = list;
+      opts.games = dedupePreserveOrder(list.map(assertValidGameId));
       i = r.nextIdx;
     } else if (flag === '--games-root') {
       const r = readValue(i, inlineVal);
+      if (!String(r.value).trim()) throw new Error('--games-root must be a non-empty directory');
       opts.gamesRoot = r.value;
       i = r.nextIdx;
     } else if (flag === '--out') {
       const r = readValue(i, inlineVal);
+      if (!String(r.value).trim()) throw new Error('--out must be a non-empty directory');
       opts.out = path.resolve(r.value);
       i = r.nextIdx;
     } else if (flag === '--top') {
@@ -105,11 +127,12 @@ export function parseArgs(argv = []) {
     } else if (flag === '--top-list') {
       const r = readValue(i, inlineVal);
       const n = Number(r.value);
-      if (!Number.isInteger(n) || n <= 0) throw new Error(`Invalid --top-list value: ${r.value}`);
+      if (!Number.isSafeInteger(n) || n <= 0) throw new Error(`Invalid --top-list value: ${r.value}`);
       opts.topListSize = n;
       i = r.nextIdx;
     } else if (flag === '--generated-at') {
       const r = readValue(i, inlineVal);
+      if (!/^\d{4}-\d{2}-\d{2}$/.test(String(r.value).trim())) throw new Error(`Invalid --generated-at value: ${r.value} (expected YYYY-MM-DD)`);
       opts.generatedAt = r.value;
       i = r.nextIdx;
     } else {
@@ -121,6 +144,9 @@ export function parseArgs(argv = []) {
 }
 
 export function verdictForCoverage(coverage) {
+  if (typeof coverage !== 'number' || !Number.isFinite(coverage) || coverage < 0 || coverage > 1) {
+    throw new RangeError(`coverage must be a finite number in [0, 1], got ${JSON.stringify(coverage)}`);
+  }
   const thresholds = {
     continueComponentIr: '>= 0.60',
     grayZone: '0.50 <= coverage < 0.60',
@@ -556,12 +582,15 @@ export function analyzeGameInternal({ gameId, gameDir, topCutoffs = DEFAULT_TOP_
 }
 
 export function runAnalysis(options = {}) {
-  const games = Array.isArray(options.games) && options.games.length ? options.games.slice() : DEFAULT_GAMES.slice();
+  const rawGames = Array.isArray(options.games) && options.games.length ? options.games.slice() : DEFAULT_GAMES.slice();
+  const games = dedupePreserveOrder(rawGames.map(assertValidGameId));
+  if (!games.length) throw new Error('runAnalysis requires at least one game id');
   const auditDir = options.auditDir ? path.resolve(options.auditDir) : AUDIT_DIR;
   const gamesRoot = resolveGamesRoot(options.gamesRoot, { requiredGames: games, auditDir });
   const generatedAt = options.generatedAt || localDateStamp();
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(String(generatedAt))) throw new Error(`Invalid generatedAt: ${JSON.stringify(generatedAt)} (expected YYYY-MM-DD)`);
   const topCutoffs = Array.from(new Set([...DEFAULT_TOP_CUTOFFS, ...(options.topCutoffs || DEFAULT_TOP_CUTOFFS)])).sort((a, b) => a - b);
-  const topListSize = Number.isInteger(options.topListSize) && options.topListSize > 0 ? options.topListSize : DEFAULT_TOP_LIST_SIZE;
+  const topListSize = Number.isSafeInteger(options.topListSize) && options.topListSize > 0 ? options.topListSize : DEFAULT_TOP_LIST_SIZE;
 
   const gameResults = [];
   const pooledItems = [];

@@ -839,3 +839,137 @@ test('full offline 146-case replay against committed Chrome oracle matches commi
   const residualFindings = findings.filter((f) => f.id.startsWith('D-RESIDUAL'));
   assert.deepEqual(residualFindings, [], `unexpected unclassified harness residuals: ${JSON.stringify(residualFindings.map((f) => f.affectedCaseIds))}`);
 });
+
+test('compareTraces honesty: non-JSON trace values never silently match different values (M177 adversarial)', () => {
+  const mk = (v) => ({ caseId: 'adv', events: [], steps: [{ index: 0, op: 'x', v }], moBatches: [], finalDom: { outerHTML: '<div></div>' } });
+  // Different Date instants must mismatch (previously both collapsed to {} -> false PASS).
+  assert.equal(compareTraces(mk(new Date(0)), mk(new Date(1000))).matched, false, 'different Date values must mismatch');
+  assert.equal(compareTraces(mk(new Date(0)), mk(new Date(0))).matched, true, 'same Date values must match');
+  assert.equal(compareTraces(mk(new Date(0)), mk({})).matched, false, 'Date vs empty object must mismatch');
+  // A symbol/function value must never equal its String() rendering string.
+  assert.equal(compareTraces(mk(Symbol('A')), mk('Symbol(A)')).matched, false, 'symbol vs its string form must mismatch');
+  assert.equal(compareTraces(mk(Symbol('A')), mk(Symbol('A'))).matched, true, 'two symbols normalize to the same valueless non-JSON marker (no string semantics leak)');
+  assert.equal(compareTraces(mk(() => 1), mk('() => 1')).matched, false, 'function vs its source string must mismatch');
+  // A bigint must never equal the same-digit string/number it would coerce to.
+  assert.equal(compareTraces(mk(1n), mk('1')).matched, false, 'bigint 1n vs "1" must mismatch');
+  assert.equal(compareTraces(mk(1n), mk(2n)).matched, false, 'different bigints must mismatch');
+  // An object with a custom toJSON must not hide its real fields: {a:1,toJSON:()=>"x"} vs {a:2,toJSON:()=>"x"}.
+  assert.equal(compareTraces(mk({ a: 1, toJSON: () => 'x' }), mk({ a: 2, toJSON: () => 'x' })).matched, false, 'objects differing only in own fields (same toJSON) must mismatch');
+});
+
+test('compareTraces honesty: Map/Set/class-instance values are extracted structurally, never folded by String() (M177 P2-1 regression)', () => {
+  const mk = (v) => ({ caseId: 'adv', events: [], steps: [{ index: 0, op: 'x', v }], moBatches: [], finalDom: { outerHTML: '<div></div>' } });
+  // Map/Set String() is constant ('[object Map]'/'[object Set]'): entry differences must mismatch.
+  assert.equal(compareTraces(mk(new Map([['a', 1]])), mk(new Map([['a', 2]]))).matched, false, 'Map values differing must mismatch');
+  assert.equal(compareTraces(mk(new Map([['a', 1]])), mk(new Map([['a', 1]]))).matched, true, 'identical Maps must match');
+  assert.equal(compareTraces(mk(new Map([['a', 1], ['b', 2]])), mk(new Map([['b', 2], ['a', 1]]))).matched, true, 'Map entry insertion order must not matter (set semantics)');
+  assert.equal(compareTraces(mk(new Set([1])), mk(new Set([2]))).matched, false, 'Set members differing must mismatch');
+  assert.equal(compareTraces(mk(new Set([1, 2])), mk(new Set([2, 1]))).matched, true, 'Set insertion order must not matter');
+  assert.equal(compareTraces(mk({ m: new Map([['k', 1]]) }), mk({ m: new Map([['k', 2]]) })).matched, false, 'nested Map difference must mismatch');
+  // Cross-realm collections (different intrinsics) must still be recognized structurally.
+  const foreign = vm.createContext({});
+  const foreignMap = vm.runInContext('new Map([["a", 2]])', foreign);
+  assert.equal(compareTraces(mk(new Map([['a', 1]])), mk(foreignMap)).matched, false, 'cross-realm Map with different entries must mismatch');
+  const foreignSame = vm.runInContext('new Map([["a", 1]])', foreign);
+  assert.equal(compareTraces(mk(new Map([['a', 1]])), mk(foreignSame)).matched, true, 'cross-realm Map with identical entries must match');
+  // A hand-forged plain object mimicking the exotic marker shape must never equal a real Map.
+  assert.equal(compareTraces(mk(new Map([['a', 1]])), mk({ $nonJson: 'object', ctor: 'Map', entries: [['a', 1]] })).matched, false, 'forged $nonJson marker must not equal a real Map');
+  assert.equal(compareTraces(mk({ $nonJson: 'x' }), mk({ $nonJson: 'x' })).matched, true, 'identical forged-shape plain objects still match each other');
+  // Class instances: own fields are compared even when toString() is identical/leaky.
+  class Box { constructor(x) { this.x = x; } toString() { return 'Box'; } }
+  assert.equal(compareTraces(mk(new Box(1)), mk(new Box(2))).matched, false, 'class instances with same toString but different fields must mismatch');
+  assert.equal(compareTraces(mk(new Box(1)), mk(new Box(1))).matched, true, 'class instances with identical fields must match');
+  // Private-field-only instances cannot be enumerated from JS: distinct instances must
+  // never match (identity fallback), the same reference must match.
+  class Priv { #x; constructor(x) { this.#x = x; } toString() { return 'Priv'; } get x() { return this.#x; } }
+  const p1 = new Priv(1);
+  assert.equal(compareTraces(mk(new Priv(1)), mk(new Priv(2))).matched, false, 'distinct private-field instances must never match');
+  assert.equal(compareTraces(mk(p1), mk(p1)).matched, true, 'same private-field instance reference must match');
+  // Unenumerable containers (Promise/WeakMap) keep identity semantics.
+  const prom = Promise.resolve(1);
+  assert.equal(compareTraces(mk(prom), mk(prom)).matched, true, 'same Promise reference must match');
+  assert.equal(compareTraces(mk(Promise.resolve(1)), mk(Promise.resolve(1))).matched, false, 'distinct Promises must never match on structure');
+  const wm = new WeakMap();
+  assert.equal(compareTraces(mk(wm), mk(wm)).matched, true, 'same WeakMap reference must match');
+  assert.equal(compareTraces(mk(new WeakMap()), mk(new WeakMap())).matched, false, 'distinct WeakMaps must never match');
+  // Adjacent same-class folds: symbol-keyed fields, RegExp lastIndex, function identity.
+  const sym = Symbol('k');
+  assert.equal(compareTraces(mk({ [sym]: 1 }), mk({ [sym]: 2 })).matched, false, 'symbol-keyed field difference must mismatch');
+  assert.equal(compareTraces(mk({ [sym]: 1 }), mk({ [sym]: 1 })).matched, true, 'identical symbol-keyed fields must match');
+  const r1 = /a/g; r1.lastIndex = 1;
+  const r2 = /a/g; r2.lastIndex = 2;
+  assert.equal(compareTraces(mk(r1), mk(r2)).matched, false, 'RegExp lastIndex difference must mismatch');
+  const fn = () => 1;
+  assert.equal(compareTraces(mk(fn), mk(fn)).matched, true, 'same function reference must match');
+  assert.equal(compareTraces(mk(() => 1), mk(() => 1)).matched, false, 'distinct same-source functions must never match on source text');
+});
+
+test('compareTraces honesty: extra own properties on exotic/array values never fold away (M177 P2-1\' residual)', () => {
+  const mk = (v) => ({ caseId: 'adv', events: [], steps: [{ index: 0, op: 'x', v }], moBatches: [], finalDom: { outerHTML: '<div></div>' } });
+  // Extra own properties (beyond the structural payload) must participate in comparison:
+  // Map/Set entries, Date ms, RegExp source/lastIndex, bytes were compared, but attached
+  // own fields were silently dropped, so values differing only there falsely matched.
+  const mapA = new Map([['a', 1]]); mapA.extra = 1;
+  const mapB = new Map([['a', 1]]); mapB.extra = 2;
+  assert.equal(compareTraces(mk(mapA), mk(mapB)).matched, false, 'Maps differing only in an attached own property must mismatch');
+  const mapC = new Map([['a', 1]]); mapC.extra = 1;
+  assert.equal(compareTraces(mk(mapA), mk(mapC)).matched, true, 'Maps with identical entries and attached properties must match');
+  const setA = new Set([1]); setA.extra = 1;
+  const setB = new Set([1]); setB.extra = 2;
+  assert.equal(compareTraces(mk(setA), mk(setB)).matched, false, 'Sets differing only in an attached own property must mismatch');
+  const dateA = new Date(0); dateA.extra = 1;
+  const dateB = new Date(0); dateB.extra = 2;
+  assert.equal(compareTraces(mk(dateA), mk(dateB)).matched, false, 'Dates differing only in an attached own property must mismatch');
+  const reA = /a/g; reA.extra = 1;
+  const reB = /a/g; reB.extra = 2;
+  assert.equal(compareTraces(mk(reA), mk(reB)).matched, false, 'RegExps differing only in an attached own property must mismatch');
+  const taA = new Uint8Array([1, 2]); taA.extra = 1;
+  const taB = new Uint8Array([1, 2]); taB.extra = 2;
+  assert.equal(compareTraces(mk(taA), mk(taB)).matched, false, 'TypedArrays differing only in an attached own property must mismatch');
+  const abA = new ArrayBuffer(2); new Uint8Array(abA).set([1, 2]); abA.extra = 1;
+  const abB = new ArrayBuffer(2); new Uint8Array(abB).set([1, 2]); abB.extra = 2;
+  assert.equal(compareTraces(mk(abA), mk(abB)).matched, false, 'ArrayBuffers differing only in an attached own property must mismatch');
+  const arrA = [1, 2]; arrA.extra = 1;
+  const arrB = [1, 2]; arrB.extra = 2;
+  assert.equal(compareTraces(mk(arrA), mk(arrB)).matched, false, 'arrays differing only in an attached own property must mismatch');
+  const arrC = [1, 2]; arrC.extra = 1;
+  assert.equal(compareTraces(mk(arrA), mk(arrC)).matched, true, 'arrays with identical elements and attached properties must match');
+  assert.equal(compareTraces(mk([1, 2]), mk([1, 2])).matched, true, 'plain arrays without attached properties still match structurally');
+});
+
+test('compareTraces honesty: non-enumerable own fields participate, throwing-getter fallback keeps identity (M177 P2-1\' residual)', () => {
+  const mk = (v) => ({ caseId: 'adv', events: [], steps: [{ index: 0, op: 'x', v }], moBatches: [], finalDom: { outerHTML: '<div></div>' } });
+  // Object.keys() only sees enumerable fields: a class instance whose enumerable fields are
+  // identical but whose non-enumerable own field differs must not silently match.
+  class NE {
+    constructor(x) {
+      this.tag = 'same';
+      Object.defineProperty(this, 'x', { value: x, enumerable: false });
+    }
+  }
+  assert.equal(compareTraces(mk(new NE(1)), mk(new NE(2))).matched, false, 'non-enumerable own field difference must mismatch');
+  assert.equal(compareTraces(mk(new NE(1)), mk(new NE(1))).matched, true, 'identical non-enumerable own fields must match');
+  // The exotic-marker catch fallback carries an identity token: two distinct instances whose
+  // own getter throws (and whose toString is constant) must never match; the same reference must.
+  class OwnThrow {
+    constructor(x) {
+      this._x = x;
+      Object.defineProperty(this, 'boom', { enumerable: true, get() { throw new Error('nope'); } });
+    }
+    toString() { return 'OwnThrow'; }
+  }
+  const t1 = new OwnThrow(1);
+  assert.equal(compareTraces(mk(t1), mk(new OwnThrow(2))).matched, false, 'distinct throwing-getter instances must never match via the catch fallback');
+  assert.equal(compareTraces(mk(t1), mk(t1)).matched, true, 'same throwing-getter instance reference must match');
+});
+
+test('compareTraces honesty: missing/empty trace on either arm never matches (both-empty is honest mismatch, M177 adversarial)', () => {
+  const real = { caseId: 'real', events: [{ label: 'a', type: 'click', targetPath: '$root', currentTargetPath: '$root', eventPhase: 2, defaultPrevented: false, cancelable: true }], steps: [], moBatches: [], finalDom: { outerHTML: '<div></div>' } };
+  assert.equal(compareTraces(real, real).matched, true, 'same real trace must match');
+  assert.equal(compareTraces(real, null).matched, false, 'null bridge trace must never match a real Chrome trace');
+  assert.equal(compareTraces(null, real).matched, false, 'null Chrome trace must never match a real bridge trace');
+  assert.equal(compareTraces(null, null).matched, false, 'both arms missing is an honest mismatch, never a pass');
+  assert.equal(compareTraces(undefined, undefined).matched, false, 'both arms undefined is an honest mismatch, never a pass');
+  assert.equal(compareTraces({}, {}).matched, false, 'both arms empty objects carry no trace evidence and must not match');
+  assert.equal(compareTraces({}, real).matched, false, 'empty-object trace must never match a real trace');
+});

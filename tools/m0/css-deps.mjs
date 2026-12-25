@@ -932,11 +932,19 @@ export function computeCssDepsForSkeleton(skeletonAnalysis, rules) {
   };
 }
 
+function resolveInsideGameDir(gameDir, rel) {
+  const absDir = path.resolve(String(gameDir));
+  const abs = path.resolve(absDir, String(rel));
+  const r = path.relative(absDir, abs);
+  const inside = r === '' || (!r.startsWith('..' + path.sep) && r !== '..' && !path.isAbsolute(r));
+  return inside ? abs : null;
+}
+
 export function loadProductionCss(gameDir, manifest) {
   const sources = [];
   for (const rel of manifest.cssFiles || []) {
-    const abs = path.join(gameDir, rel);
-    if (fs.existsSync(abs)) {
+    const abs = resolveInsideGameDir(gameDir, rel);
+    if (abs && fs.existsSync(abs)) {
       sources.push({ file: rel, css: fs.readFileSync(abs, 'utf8'), lineOffset: 0 });
     }
   }
@@ -1048,12 +1056,39 @@ export function computeGameCssDependencies({ gameDir, manifest, fragments, skele
   const depsByShape = new Map();
   const byTemplateSourceId = {};
 
+  const cacheKeyFor = (sk) => {
+    const hosts = Array.isArray(sk.hostContexts) ? sk.hostContexts : [];
+    const hostKey = hosts.map((h) => JSON.stringify([
+      h.tag || null,
+      Array.isArray(h.staticClasses) ? h.staticClasses : [],
+      Array.isArray(h.possibleClasses) ? h.possibleClasses : [],
+      Array.isArray(h.dynamicClassCandidates) ? h.dynamicClassCandidates : [],
+      h.staticId || null,
+    ])).join('|');
+    const recordsKey = (Array.isArray(sk.elementRecords) ? sk.elementRecords : []).map((r) => JSON.stringify([
+      r.tag || null,
+      Array.isArray(r.staticClasses) ? r.staticClasses : [],
+      Array.isArray(r.dynamicClassCandidates) ? r.dynamicClassCandidates : [],
+      Boolean(r.dynamicClassPossible),
+      r.staticId || null,
+      Boolean(r.idDynamic),
+      Array.isArray(r.styleVarsConsumed) ? r.styleVarsConsumed : [],
+      Array.isArray(r.styleVarsDefined) ? r.styleVarsDefined : [],
+      typeof r.parentIndex === 'number' ? r.parentIndex : -1,
+      Array.isArray(r.prevSiblingIndices) ? r.prevSiblingIndices : [],
+    ])).join('|');
+    return `${sk.componentShapeKey}::${hostKey}::${recordsKey}`;
+  };
+
+  const componentShapeKeys = new Set();
   for (const frag of fragments) {
     const sk = skeletonForFragment(frag);
-    if (!depsByShape.has(sk.componentShapeKey)) {
-      depsByShape.set(sk.componentShapeKey, computeCssDepsForSkeleton(sk, loaded.rules));
+    componentShapeKeys.add(sk.componentShapeKey);
+    const cacheKey = cacheKeyFor(sk);
+    if (!depsByShape.has(cacheKey)) {
+      depsByShape.set(cacheKey, computeCssDepsForSkeleton(sk, loaded.rules));
     }
-    byTemplateSourceId[frag.templateSourceId] = depsByShape.get(sk.componentShapeKey);
+    byTemplateSourceId[frag.templateSourceId] = depsByShape.get(cacheKey);
   }
 
   const depsList = fragments.map((f) => byTemplateSourceId[f.templateSourceId]);
@@ -1078,7 +1113,7 @@ export function computeGameCssDependencies({ gameDir, manifest, fragments, skele
       ratioBasis: '主口径为非基线规则（排除仅含 * 或 *::before/*::after 的全局重置选择器），并将已知宿主 createElement/className 或 BH.el tag/cls 作为骨架父节点参与匹配；rawConservative 给出不排除 * 重置的原始保守结果',
       avgExternalDepsPerTemplate: round4(sumNb((d) => d.externalDepCount) / n),
       avgMatchedRulesPerTemplate: round4(sumNb((d) => d.matchedRuleCount) / n),
-      uniqueComponentShapeCount: depsByShape.size,
+      uniqueComponentShapeCount: componentShapeKeys.size,
       withPseudoElementCount,
       withPseudoElementRatio: round4(withPseudoElementCount / n),
       withNthChildCount,

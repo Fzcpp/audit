@@ -43,6 +43,7 @@ export function decodePng(input) {
   }
   let offset = 8;
   let ihdr = null;
+  let sawIend = false;
   const idatParts = [];
   while (offset + 12 <= buf.length) {
     const length = buf.readUInt32BE(offset);
@@ -50,6 +51,10 @@ export function decodePng(input) {
     const dataStart = offset + 8;
     const dataEnd = dataStart + length;
     if (dataEnd + 4 > buf.length) throw new Error('Truncated PNG chunk');
+    const storedCrc = buf.readUInt32BE(dataEnd);
+    if (crc32(buf.subarray(offset + 4, dataEnd)) !== storedCrc) {
+      throw new Error(`PNG CRC mismatch in chunk ${type}`);
+    }
     if (type === 'IHDR') {
       ihdr = {
         width: buf.readUInt32BE(dataStart),
@@ -63,10 +68,12 @@ export function decodePng(input) {
     } else if (type === 'IDAT') {
       idatParts.push(buf.subarray(dataStart, dataEnd));
     } else if (type === 'IEND') {
+      sawIend = true;
       break;
     }
     offset = dataEnd + 4;
   }
+  if (!sawIend) throw new Error('Missing PNG IEND chunk');
   if (!ihdr || ihdr.width <= 0 || ihdr.height <= 0) throw new Error('Missing or invalid IHDR');
   if (ihdr.bitDepth !== 8) throw new Error(`Unsupported PNG bit depth ${ihdr.bitDepth} (expected 8)`);
   if (ihdr.interlace !== 0) throw new Error('Interlaced PNG is not supported');

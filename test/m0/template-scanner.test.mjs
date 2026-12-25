@@ -229,3 +229,16 @@ test('本地函数返回模板与 BH.el 辅助函数间接 innerHTML 都能被�
   assert.ok(helperFrag.helperCalls.length >= 1);
   assert.equal(helperFrag.isChildTemplate, true);
 });
+
+test('对抗：scanProject 重复文件条目与非字符串源码诚实拒绝', () => {
+  assert.throws(
+    () => scanProject([
+      { file: 'a.ts', source: 'el.innerHTML = `<b>${x}</b>`;' },
+      { file: 'a.ts', source: 'el.innerHTML = `<i>${y}</i>`;' },
+    ]),
+    /Duplicate file entry/,
+  );
+  assert.throws(() => scanProject([{ file: 'a.ts', source: 123 }]), TypeError);
+  assert.throws(() => scanProject([{ file: '', source: '' }]), TypeError);
+  assert.throws(() => scanProject([{ source: '' }]), TypeError);
+});

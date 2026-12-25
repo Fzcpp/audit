@@ -27,7 +27,7 @@ RFA1 用与运行期同一个 Rust FontShaper（`crates/audit-font-shaper`，`au
     - 全部命中已收录码点：返回写入的 code point 个数 `count`（与 `AdvanceCache.fillAdvances` 成功返回值一致）。
     - 默认 `onMissing: 'abort'`：遇到第一个**未收录**码点时，在 `out[count]` 写入 `NaN`（显式缺失标记，绝不伪装成 `0`）并立即返回 `-1`（与 `AdvanceCache.fillAdvances` 缺失返回 `-1` 一致）。
     - `onMissing: 'nan'`：对所有未收录位置写 `NaN`，继续填充后续已收录字符，结束后返回 `-1`（若全部命中仍返回 `count`）。
-    - 显式传 `fallbackAdvance`（有限数值，例如 `table.glyph0AdvancePx`）：对未收录码点使用该值作为 base advance 继续累加（这些码点的 kern 对若未收录则 kern 为 0），全部填完后返回 `count`。
+    - 显式传 `fallbackAdvance`（有限数值，例如 `table.glyph0AdvancePx`）：对未收录码点使用该值作为 base advance 继续累加（这些码点的 kern 对若未收录则 kern 为 0），全部填完后返回 `count`。`onMissing: 'fallback'` 必须同时显式传有限 `fallbackAdvance`，否则在写入任何槽位前抛 `RangeError`（绝不静默退化为默认 abort 或 glyph0）。
   - 注意：Rust 内核 `inline.rs` 的 `text.chars().enumerate()` 索引同样按原始 code point 序列计下标（'\r' 与折叠空白由内核侧跳过/折叠）；本查询器不做换行/空白折叠，忠实返回每个输入 code point 的原始步进。
 
 ## 二进制布局（全小端 little-endian，总长与所有区段 4 字节对齐）

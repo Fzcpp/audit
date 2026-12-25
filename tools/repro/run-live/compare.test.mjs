@@ -161,16 +161,68 @@ test('assertSafeOutDir and discoverCaseDirs enforce scope safety and determinist
     const okDir = assertSafeOutDir(path.join(tmp, 'out'));
     assert.equal(okDir, path.resolve(tmp, 'out'));
     const cases = path.join(tmp, 'cases');
-    for (const d of ['03-b', '01-a', '02-c', '01-a-copy', '09-not-our-group']) {
+    for (const d of ['03-b', '01-a', '02-c', '09-not-our-group']) {
       fs.mkdirSync(path.join(cases, d), { recursive: true });
       fs.writeFileSync(path.join(cases, d, 'index.html'), '<html></html>');
     }
-    assert.deepEqual(discoverCaseDirs(cases), ['01-a', '02-c', '03-b']);
+    assert.deepEqual(discoverCaseDirs(cases), ['01-a', '02-c', '03-b'], '未映射目录(09-*)不属于任何 GROUP_DEFS 组，允许忽略');
     assert.deepEqual(discoverCaseDirs(cases, ['03']), ['03-b']);
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }
   assert.ok(path.isAbsolute(resolveMainRootFromGit()));
+});
+
+function makeCaseDir(casesDir, name) {
+  fs.mkdirSync(path.join(casesDir, name), { recursive: true });
+  fs.writeFileSync(path.join(casesDir, name, 'index.html'), '<html></html>');
+}
+
+test('discoverCaseDirs 拒绝同组别名目录碰撞（不得静默丢弃任一夹具）', () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'm176-discover-alias-'));
+  try {
+    const cases = path.join(tmp, 'cases');
+    for (const d of ['01-a-copy', '01-a']) makeCaseDir(cases, d);
+    assert.throws(() => discoverCaseDirs(cases), /duplicate case dir for group A1/, '数字前缀别名必须诚实拒绝而非静默丢弃');
+    const cases2 = path.join(tmp, 'cases2');
+    makeCaseDir(cases2, 'zz-filter-fixture');
+    makeCaseDir(cases2, '02-filter-drop-shadow');
+    assert.throws(() => discoverCaseDirs(cases2), /duplicate case dir for group A2/, '关键词命中的别名同样不得静默丢弃');
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('discoverCaseDirs --only 无匹配必须报错（零用例不得以空报告冒充运行成功）', () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'm176-discover-only-'));
+  try {
+    const cases = path.join(tmp, 'cases');
+    makeCaseDir(cases, '01-a');
+    makeCaseDir(cases, '02-c');
+    assert.throws(() => discoverCaseDirs(cases, ['99']), /--only matched no cases/, '数值 --only 无匹配必须诚实拒绝');
+    assert.throws(() => discoverCaseDirs(cases, ['no-such-case']), /--only matched no cases/, '名称 --only 无匹配必须诚实拒绝');
+    assert.deepEqual(discoverCaseDirs(cases, ['01']), ['01-a'], '正常 --only 过滤不受影响');
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('discoverCaseDirs 兼容真实八案目录布局（CASE_IDS 顺序与订单一致）', () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'm176-discover-real-'));
+  try {
+    const cases = path.join(tmp, 'cases');
+    const realIds = [
+      '01-dataset-delete-property', '02-filter-drop-shadow', '03-attribute-value-dedup',
+      '04-events-w3c-semantics', '05-innerhtml-parser', '06-font-cache-generation',
+      '07-shadow-margin-metrics', '08-template-cache-wiring',
+    ];
+    for (const d of [...realIds].reverse()) makeCaseDir(cases, d);
+    assert.deepEqual(discoverCaseDirs(cases), realIds, '真实布局按 GROUP_DEFS 数字序返回，不受创建时间影响');
+    assert.deepEqual(discoverCaseDirs(cases, ['03']), ['03-attribute-value-dedup']);
+    assert.deepEqual(discoverCaseDirs(cases, ['07', '01']), ['01-dataset-delete-property', '07-shadow-margin-metrics']);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
 });
 
 function crc32(buf) {

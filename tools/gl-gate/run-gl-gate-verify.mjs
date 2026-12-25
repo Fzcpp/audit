@@ -74,11 +74,20 @@ export function parseArgs(argv = process.argv.slice(2)) {
     else if (a === '--keep-remote') out.keepRemote = true;
     else if (a === '--help' || a === '-h') out.help = true;
     else if (a === '--in-process') out.inProcess = true;
-    else if (a === '--host') out.host = args[++i];
-    else if (a.startsWith('--host=')) out.host = a.slice('--host='.length);
-    else if (a === '--out-dir') out.outDir = path.resolve(args[++i]);
-    else if (a.startsWith('--out-dir=')) out.outDir = path.resolve(a.slice('--out-dir='.length));
-    else throw new Error(`Unknown argument: ${a}`);
+    else if (a === '--host') {
+      const v = args[++i];
+      if (v === undefined || (typeof v === 'string' && v.startsWith('--'))) throw new Error('Missing value for --host');
+      out.host = v;
+    } else if (a.startsWith('--host=')) out.host = a.slice('--host='.length);
+    else if (a === '--out-dir') {
+      const v = args[++i];
+      if (v === undefined || typeof v !== 'string' || !v || v.startsWith('-')) throw new Error('Missing value for --out-dir');
+      out.outDir = path.resolve(v);
+    } else if (a.startsWith('--out-dir=')) {
+      const v = a.slice('--out-dir='.length);
+      if (!v) throw new Error('Missing value for --out-dir');
+      out.outDir = path.resolve(v);
+    } else throw new Error(`Unknown argument: ${a}`);
   }
   if (!out.help && !out.inProcess) {
     if (typeof out.host !== 'string' || !/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/.test(out.host)) {
@@ -909,6 +918,11 @@ export function runLocalMockSelfCheck(options = {}) {
   return {
     mode: 'local-mock',
     windowValid: false,
+    // Explicit formal-gate honesty labels: a pure-Node fake-GL self-check can
+    // NEVER be read as the real-game M1 GL four-tier hard gate (≤40/≤120/≤45/≤100)
+    // passing in a formal window. Remote in-process reports carry the same labels.
+    formalWindow: false,
+    formalM1GlGateRunOnRealGames: false,
     browserStarted: false,
     pass: allPass,
     sections,

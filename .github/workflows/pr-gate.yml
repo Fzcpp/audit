@@ -1,8 +1,9 @@
 # PR Gate — 第一阶段仓库侧门禁（外层仓 audit/.github/workflows/，同步到内层仓 Fzcpp/audit 后即仓库根 .github/workflows/pr-gate.yml）
 #
-# 触发：pull_request 目标分支 main/dev。GitHub Flow 约定分支角色：
-#   main = 生产（仅合入经评审 PR）；dev = 集成入口（短命 feat/fix/audit 分支先在此汇合再晋升 main）。
-#   本 workflow 两路触发，合并准入见 tools/pr-gate/README.md（第一阶段为 review-clean 标签门 + 本门双 job 全绿）。
+# 触发：pull_request 目标分支 main 与 release/**（GitLab Flow release-branch 模型，GitHub 托管）：
+#   main = 唯一长期开发/集成主干（仅经评审 PR 合入）；release/vX.Y = 里程碑冻结分支（仅接受 backport PR）；
+#   不设 dev/develop 等长期集成分支（见 docs/12-WORKFLOW-PR-FLOW.md）。
+#   合并准入见 tools/pr-gate/README.md（第一阶段为 review-clean 标签门 + 本门双 job 全绿）。
 #
 # 两个 job：
 #   scope-guard     读取 PR diff 文件清单与 PR 正文 Scope 段，超出声明 scope 或混入污染类文件直接失败。
@@ -16,7 +17,7 @@ name: PR Gate
 
 on:
   pull_request:
-    branches: [main, dev]
+    branches: [main, 'release/**']
     types: [opened, synchronize, reopened]
     paths:
       - 'src/**'

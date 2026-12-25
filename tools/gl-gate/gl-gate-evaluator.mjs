@@ -8,7 +8,18 @@ export const GL_GATE_THRESHOLDS = Object.freeze({
   deckScrollLive: 100,
 });
 
-export const GL_GATE_SCENARIO_ALIASES = Object.freeze({
+// Deep-frozen: freezing only the outer object would leave each alias array
+// mutable, letting in-process code invent a new scenario alias at runtime
+// (e.g. pushing 'evil-alias' and having the evaluator accept it as valid).
+function freezeAliasTable(table) {
+  const frozen = {};
+  for (const [canonical, aliases] of Object.entries(table)) {
+    frozen[canonical] = Object.freeze(aliases.slice());
+  }
+  return Object.freeze(frozen);
+}
+
+export const GL_GATE_SCENARIO_ALIASES = freezeAliasTable({
   battleNoBackdrop: ['battleNoBackdrop', 'battle-no-backdrop', 'glDrawBattleNoBackdrop', 'battle', 'noBackdropBattle'],
   battleTwoLiveBackdrop: [
     'battleTwoLiveBackdrop',
@@ -465,6 +476,19 @@ function extractScenarioMap(obj) {
   return { scenarios, scenarioErrors, scenarioEnvelopeSources, presentKeys, foundAnyScenarioKey, unknownNonMetaKeys };
 }
 
+function snapshotFrameObject(obj) {
+  // Materialize every own enumerable value exactly once, so every later
+  // consumer (field validation, identities, statistics) sees the SAME values.
+  // Without this materialization, a hostile accessor property (getter) on a
+  // flat frame could return consistent over-limit counters during validation
+  // and under-limit values during statistics, crossing the gate with forged data.
+  const out = {};
+  for (const k of Object.keys(obj)) {
+    out[k] = obj[k];
+  }
+  return out;
+}
+
 // Normalize a single frame (supporting flat record or { gl: { ...counters }, ...top } without default overrides).
 function normalizeFrameRecord(raw) {
   const reasons = [];
@@ -474,23 +498,28 @@ function normalizeFrameRecord(raw) {
     return { ok: false, record: null, reasons: dedupe(reasons) };
   }
 
-  let rec = parsed;
-  if (hasOwn(parsed, 'gl')) {
-    if (!isPlainObject(parsed.gl)) {
+  let rec = snapshotFrameObject(parsed);
+  if (hasOwn(rec, 'gl')) {
+    if (!isPlainObject(rec.gl)) {
       reasons.push('frame-gl-field-not-object');
       return { ok: false, record: null, reasons: dedupe(reasons) };
     }
-    rec = { ...parsed.gl };
-    for (const k of Object.keys(parsed)) {
+    const outer = rec;
+    const inner = snapshotFrameObject(outer.gl);
+    rec = { ...inner };
+    for (const k of Object.keys(outer)) {
       if (k === 'gl') continue;
       // Only explicit non-undefined outer fields override inner gl fields (never default 0 for uiPassDepth).
-      if (parsed[k] !== undefined) rec[k] = parsed[k];
+      if (outer[k] !== undefined) rec[k] = outer[k];
     }
   }
   return { ok: true, record: rec, reasons: reasons.length ? dedupe(reasons) : [] };
 }
 
-function validateAndCheckFrame(rec) {
+function validateAndCheckFrame(rawRec) {
+  // Single materialization point: validation, identities and the returned
+  // record all observe identical values even for hostile accessor frames.
+  const rec = snapshotFrameObject(rawRec);
   const reasons = [];
   let structuralInvalid = false;
   let windowFlagInvalid = false;
@@ -650,7 +679,8 @@ function validateAndCheckFrame(rec) {
 
 function isHardInvalidReason(r) {
   return (
-    r === 'window-valid-not-true'
+    r.startsWith('accessor-threw')
+    || r === 'window-valid-not-true'
     || r === 'chrome-lock-not-held'
     || r === 'window-ui-pass-depth-unbalanced'
     || r === 'wrapper-lossless-not-pass'
@@ -895,8 +925,40 @@ function evaluateOneScenario(scenarioKey, scenarioEntry, winFlags, thresholds, g
  * - Every record must explicitly include integer `uiPassDepth === 0`, `instanceDrawCalls`, `nonInstancedDrawCallsUi`.
  */
 export function evaluateGlGates(records, options = {}) {
+  try {
+    return evaluateGlGatesUnchecked(records, options);
+  } catch (err) {
+    // Fail-closed honesty: a hostile accessor (throwing getter) anywhere in
+    // the input must surface as an explicit invalid result, never as a bare
+    // exception that callers may mishandle or that could be mistaken for a
+    // counting failure mode outside the gate contract.
+    let label = 'unreadable-error';
+    try {
+      const raw = err && err.message ? err.message : err;
+      const text = typeof raw === 'string' ? raw : String(raw);
+      if (text) label = text;
+    } catch {
+      label = 'unreadable-error';
+    }
+    const reason = 'accessor-threw:' + label;
+    const flags = {
+      windowValid: false,
+      chromeLockHeld: false,
+      uiPassDepthBalanced: false,
+      wrapperLosslessPass: false,
+    };
+    return buildTopLevelResult('invalid', [reason], {}, [], flags, { ...GL_GATE_THRESHOLDS }, [reason], true, []);
+  }
+}
+
+function evaluateGlGatesUnchecked(records, options = {}) {
   const opts = isPlainObject(options) ? options : {};
   const earlyReasons = [];
+  // A non-string `scenario` option means the caller intended single-scenario
+  // mode but supplied garbage: fail closed instead of silently widening to
+  // full four-scenario evaluation (which could mint a certificate).
+  const scenarioOptionPresent = hasOwn(opts, 'scenario') && opts.scenario !== undefined;
+  const scenarioOption = scenarioOptionPresent ? opts.scenario : undefined;
 
   // Single unified metadata context: every envelope, inner records object, scenario map, scenario envelope,
   // and raw frame record feeds into collectMetadataFromContainer (never merged field-by-field into one object).
@@ -1014,12 +1076,18 @@ export function evaluateGlGates(records, options = {}) {
   const scenarios = {};
   const list = [];
 
-  if (typeof opts.scenario === 'string') {
-    const canonicalScenario = resolveScenarioKey(opts.scenario);
+  if (scenarioOptionPresent && typeof scenarioOption !== 'string') {
+    const badReason = 'unknown-scenario:' + String(scenarioOption);
+    const fullReasons = dedupe([...allReasonsSet, badReason]);
+    return buildTopLevelResult('invalid', fullReasons, scenarios, list, winFlags, thresholds, [badReason], true);
+  }
+
+  if (typeof scenarioOption === 'string') {
+    const canonicalScenario = resolveScenarioKey(scenarioOption);
     if (!canonicalScenario) {
-      const badReason = 'unknown-scenario:' + opts.scenario;
+      const badReason = 'unknown-scenario:' + scenarioOption;
       const fullReasons = dedupe([...allReasonsSet, badReason]);
-      return buildTopLevelResult('invalid', fullReasons, scenarios, list, winFlags, thresholds, ['unknown-scenario:' + opts.scenario], true);
+      return buildTopLevelResult('invalid', fullReasons, scenarios, list, winFlags, thresholds, ['unknown-scenario:' + scenarioOption], true);
     }
 
     let entry = null;

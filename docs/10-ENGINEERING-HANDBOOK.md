@@ -987,6 +987,6 @@ try {
 
 禁止自造 `IR-SPEC.md`、`overview.md`、带日期后缀的报告 md 放进 `docs/`（实验报告统一放 `reports/<阶段>/`）。并行期其它 worker 负责的文档可能尚未合入当前 worktree，新增测试对文档的断言应遵守 `AGENTS.md` §2.4：本任务自建文件强制断言存在，对其他并行文件只校验链接拼写属于白名单（由 M40 在 `test/smoke.test.mjs` 统一更新，本文作者不改测试文件）。
 
-## 9. PR 协作工作流（2026-12-25 起）
+## 9. 协作工作流：GitLab Flow（release-branch 模型，GitHub 托管，2026-12-25 起）
 
-GitHub Flow 精简版：`main` 唯一长期主干 + 短命分支 + PR + 必需检查 `scope-guard`/`directed-tests` + `review-clean` 标签门 + 串行合并队列 + 合并后自动删分支；**不设 `dev` 分支**（曾建远端 `dev` 已删除，理由见 `docs/12-WORKFLOW-PR-FLOW.md` §1）。标签语义与 Tower 状态映射：`coding` / `review-needed` / `changes-requested` / `review-clean` / `ready-to-merge` / `ci-failing` / `blocked`。PR 模板、CODEOWNERS、网关脚本在 `.github/` 与 `tools/pr-gate/`（M188 已合入）；Tower→GitHub 自动化桥接 `pr-bridge.mjs` 属第二阶段（M198 进行中，默认 dry-run，`--apply` 才真实调用）。过渡期 worker 仍不 push、不开 PR，由 Chief 按 `docs/12-WORKFLOW-PR-FLOW.md` 与 §6 双轨规则同步公开仓。
+`main` 唯一长期开发/集成主干（受保护，仅 PR 合入）+ 短命 `feat/fix/docs/test/chore/ci` 分支（合并后自动删）+ PR 必需检查 `scope-guard`/`directed-tests` + `review-clean` 标签门 + 串行合并队列；**不设 `dev` 分支**（曾建远端 `dev` 已删除）。需要版本发布时从 `main` 切受保护 `release/vX.Y`，只接受自 `main` cherry-pick 的 backport PR 并打 annotated tag `vX.Y.Z`，遵循 **upstream first**（禁止 release 反向合回 main）。提交用 Conventional Commits，`main` 以 merge commit 合入。标签语义与 Tower 状态映射：`coding` / `review-needed` / `changes-requested` / `review-clean` / `ready-to-merge` / `ci-failing` / `blocked`。PR 模板、CODEOWNERS、网关脚本在 `.github/` 与 `tools/pr-gate/`（M188 已合入）；Tower→GitHub 自动化桥接 `pr-bridge.mjs` 属第二阶段（M198 进行中，默认 dry-run，`--apply` 才真实调用）。过渡期 worker 仍不 push、不开 PR，由 Chief 按 `docs/12-WORKFLOW-PR-FLOW.md` 与 §6 双轨规则同步公开仓。

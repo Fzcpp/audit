@@ -96,7 +96,7 @@ export const GL_COUNTER_FIELDS = Object.freeze([
 
 export function normalizeUiPassKind(kind) {
   if (typeof kind !== 'string') return null;
-  if (kind === 'build-run' || kind === 'buildrun' || kind === 'BuildRun') return 'buildRun';
+  if (kind === 'build-run' || kind === 'buildrun') return 'buildRun';
   if (kind === 'otherIr' || kind === 'other-ir') return 'otherIr';
   return UI_PASS_KINDS.includes(kind) ? kind : null;
 }

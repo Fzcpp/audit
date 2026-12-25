@@ -5,7 +5,7 @@ import { performance } from 'node:perf_hooks';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
 import { loadFontShaper } from '../../src/font-shaper-rs/index.mjs';
-import { encodeRfa1, readHheaVerticalUnits, RFA1_HEADER_BYTES } from './rfa1-encoder.mjs';
+import { encodeRfa1, readHheaVerticalUnits, fnv1a32Bytes, RFA1_HEADER_BYTES } from './rfa1-encoder.mjs';
 
 const MODULE_DIR = path.dirname(fileURLToPath(import.meta.url));
 export const DEFAULT_AUDIT_ROOT = path.resolve(MODULE_DIR, '..', '..');
@@ -26,6 +26,9 @@ function assertCodePoint(value, label) {
   if (!Number.isInteger(value) || value < 0 || value > MAX_CODE_POINT) {
     throw new RangeError(`${label} must be an integer code point in [0, 0x10FFFF], got ${value}`);
   }
+  if (value >= 0xd800 && value <= 0xdfff) {
+    throw new RangeError(`${label}: surrogate code point U+${value.toString(16).toUpperCase()} (0x${value.toString(16)}) is not a valid character`);
+  }
   return value;
 }
 
@@ -43,6 +46,9 @@ function expandRange(startRaw, endRaw, label) {
   if (start === null || end === null) throw new RangeError(`${label}: invalid range bounds ${startRaw}..${endRaw}`);
   assertCodePoint(start, `${label} start`);
   assertCodePoint(end, `${label} end`);
+  if (start <= 0xdfff && end >= 0xd800) {
+    throw new RangeError(`${label}: range ${start}..${end} overlaps surrogate code points U+D800..U+DFFF (not valid characters)`);
+  }
   if (end < start) throw new RangeError(`${label}: range end ${end} < start ${start}`);
   if (end - start + 1 > MAX_CODE_POINT + 1) throw new RangeError(`${label}: range too large`);
   const out = [];
@@ -56,23 +62,79 @@ export function parseCodePointsSpec(spec) {
   const text = spec.trim();
   if (!text) return [];
   const out = [];
-  const parts = text.split(/[\s,;]+/).filter(Boolean);
-  for (const part of parts) {
-    if (/^(0x[0-9a-f]+|u\+[0-9a-f]+|\d+)\s*(\.\.|-|~)\s*(0x[0-9a-f]+|u\+[0-9a-f]+|\d+)$/i.test(part)) {
-      const m = part.split(/\s*(?:\.\.|-|~)\s*/);
-      out.push(...expandRange(m[0], m[1], 'codePoints spec'));
+  // Numeric range operand: decimal / 0x hex / U+ hex.
+  const operandRe = /^(?:0x[0-9a-f]+|u\+[0-9a-f]+|\d+)$/i;
+  const isOperator = (tok) => tok === '..' || tok === '-' || tok === '~';
+  // Tokenize: keep numbers intact; operators and '.' are single tokens so a
+  // malformed range ('65..67..69', '65..', '..65') can never be silently
+  // re-interpreted as literal characters.
+  const tokens = [];
+  let i = 0;
+  while (i < text.length) {
+    const ch = text[i];
+    if (/[\s,;]/.test(ch)) { i += 1; continue; }
+    if (text.startsWith('..', i)) { tokens.push('..'); i += 2; continue; }
+    if (ch === '-' || ch === '~') { tokens.push(ch); i += 1; continue; }
+    if (ch === '.') { tokens.push('.'); i += 1; continue; }
+    const rest = text.slice(i);
+    const numM = rest.match(/^(?:0x[0-9a-f]+|u\+[0-9a-f]+|\d+)/i);
+    if (numM) { tokens.push(numM[0]); i += numM[0].length; continue; }
+    // One token per code point, not per UTF-16 code unit: a bare astral
+    // literal must keep its full surrogate pair (lone halves are not
+    // characters and the range state machine below rejects them).
+    const cp = text.codePointAt(i);
+    const chunk = cp > 0xffff ? text.slice(i, i + 2) : ch;
+    tokens.push(chunk);
+    i += chunk.length;
+  }
+  let pending = null;
+  for (let t = 0; t < tokens.length; t += 1) {
+    const tok = tokens[t];
+    if (tok === '.') {
+      throw new RangeError(`codePoints spec: malformed token "${tok}" (did you mean ".." for a range?)`);
+    }
+    if (isOperator(tok)) {
+      if (pending === null || pending.operator !== null) {
+        throw new RangeError(`codePoints spec: dangling range operator "${tok}" without a start bound`);
+      }
+      pending.operator = tok;
       continue;
     }
-    const num = parseIntToken(part);
-    if (num !== null) {
-      assertCodePoint(num, 'codePoints spec');
-      out.push(num);
+    if (!operandRe.test(tok)) {
+      if (pending !== null && pending.operator !== null) {
+        throw new RangeError('codePoints spec: range is missing its end bound');
+      }
+      if (pending !== null) { out.push(pending.value); pending = null; }
+      // A single literal character operand (e.g. 'A', '中', or one astral
+      // character tokenized as a full code point). A two-code-unit token
+      // that is not a valid surrogate pair is a lone surrogate and is
+      // refused rather than baked as an unmapped slot.
+      const cp = tok.codePointAt(0);
+      if (cp >= 0xd800 && cp <= 0xdfff) {
+        throw new RangeError(`codePoints spec: lone surrogate U+${cp.toString(16).toUpperCase()} is not a valid character`);
+      }
+      out.push(cp);
       continue;
     }
-    const chars = Array.from(part);
-    if (chars.length > 0) {
-      for (const ch of chars) out.push(ch.codePointAt(0));
+    const value = parseIntToken(tok);
+    assertCodePoint(value, 'codePoints spec');
+    if (pending === null) {
+      pending = { value, operator: null };
+      continue;
     }
+    if (pending.operator !== null) {
+      out.push(...expandRange(pending.value, value, 'codePoints spec'));
+      pending = null;
+      continue;
+    }
+    out.push(pending.value);
+    pending = { value, operator: null };
+  }
+  if (pending !== null) {
+    if (pending.operator !== null) {
+      throw new RangeError('codePoints spec: range is missing its end bound');
+    }
+    out.push(pending.value);
   }
   return Array.from(new Set(out)).sort((a, b) => a - b);
 }
@@ -95,7 +157,7 @@ export function collectCodePointsInput(input, label = 'codePoints') {
       const chars = Array.from(item);
       if (chars.length === 0) return;
       if (chars.length !== 1) throw new RangeError(`${label}: string item "${item}" must be a single character or code point number`);
-      out.push(chars[0].codePointAt(0));
+      out.push(assertCodePoint(chars[0].codePointAt(0), label));
       return;
     }
     if (item && typeof item === 'object') {
@@ -118,7 +180,7 @@ export function collectCodePointsInput(input, label = 'codePoints') {
   };
 
   if (typeof input === 'string') {
-    for (const ch of input) out.push(ch.codePointAt(0));
+    for (const ch of input) out.push(assertCodePoint(ch.codePointAt(0), label));
   } else if (Array.isArray(input)) {
     const allNumbers = input.every((x) => typeof x === 'number');
     if (allNumbers) {
@@ -188,9 +250,15 @@ export function normalizeCodePointSet(options = {}) {
 
   if (options.codePoints != null) {
     addAll(collectCodePointsInput(options.codePoints, 'codePoints'));
+    if (options.appendToDefaultAscii === true) {
+      addAll(expandRange(ASCII_PRINTABLE_START, ASCII_PRINTABLE_END, 'default ASCII'));
+    }
   } else if (options.codepoints != null) {
     if (typeof options.codepoints === 'string') addAll(parseCodePointsSpec(options.codepoints));
     else addAll(collectCodePointsInput(options.codepoints, 'codepoints'));
+    if (options.appendToDefaultAscii === true) {
+      addAll(expandRange(ASCII_PRINTABLE_START, ASCII_PRINTABLE_END, 'default ASCII'));
+    }
   } else if (set.size === 0) {
     addAll(expandRange(ASCII_PRINTABLE_START, ASCII_PRINTABLE_END, 'default ASCII'));
   } else if (options.appendToDefaultAscii === true) {
@@ -327,14 +395,51 @@ export async function bakeRustFontAdvanceTable(options = {}) {
   const codePoints = normalizeCodePointSet(options);
   const kernPool = includeKerning ? selectKernPool(codePoints, kernScope, kernTopN) : [];
 
+  // Binding honesty: the requested faceIndex must be the face the shaper
+  // actually opened. The real FontShaper.openFont return value carries no
+  // faceIndex (the live FontShaper#face state does), so accept either
+  // source but require one of them; a shaper that cannot report the face
+  // it opened cannot prove the binding and is refused. The fake-shaper
+  // test seam (options.shaper) may instead declare trust via
+  // options.trustShaperFaceIndex === true.
+  const reportedFaceIndex = (value) => {
+    if (value === undefined || value === null) return undefined;
+    const n = Number(value);
+    return Number.isInteger(n) && n >= 0 && n <= 0xffffffff ? n : undefined;
+  };
+  const checkReportedFaceIndex = (faceMeta, shaper) => {
+    let reported = reportedFaceIndex(faceMeta && faceMeta.faceIndex);
+    if (reported === undefined && shaper && shaper.face) {
+      reported = reportedFaceIndex(shaper.face.faceIndex);
+    }
+    if (reported === undefined) {
+      if (options.trustShaperFaceIndex === true) return faceIndex;
+      throw new RangeError(`faceIndex mismatch: FontShaper did not report the opened faceIndex (requested ${faceIndex}); refusing to bake an unverifiable face binding`);
+    }
+    if (reported !== faceIndex) {
+      throw new RangeError(`faceIndex mismatch: requested ${faceIndex} but FontShaper opened face ${reported}`);
+    }
+    return reported;
+  };
+
   const tStart = performance.now();
   const shaper = options.shaper || (await getFontShaperForWasm(options.wasmBytes));
   const faceMeta = shaper.openFont(fontBytes, { faceIndex, fontSizePx });
+  const computedFontHash = fnv1a32Bytes(fontBytes) >>> 0;
+  if ((faceMeta.fontHash >>> 0) !== computedFontHash) {
+    throw new RangeError(`fontHash mismatch: FontShaper reported 0x${(faceMeta.fontHash >>> 0).toString(16)} but fontBytes FNV-1a32 is 0x${computedFontHash.toString(16)} (refusing to bake a forged binding)`);
+  }
+  // Confirm the opened face before any advance/kern work or encoding:
+  // a shaper bound to the wrong face must never produce a table.
+  const confirmedFaceIndex = checkReportedFaceIndex(faceMeta, shaper);
 
   const tFaceDone = performance.now();
   const advs = shaper.getAdvances(codePoints);
+  if (advs.length !== codePoints.length) {
+    throw new RangeError(`getAdvances returned ${advs.length} advances for ${codePoints.length} code points (refusing to zero-fill missing slots)`);
+  }
   const advanceF32 = new Float32Array(codePoints.length);
-  advanceF32.set(advs.subarray(0, codePoints.length));
+  advanceF32.set(advs);
   const tAdvanceDone = performance.now();
 
   let kernLeftU32 = new Uint32Array(0);
@@ -384,13 +489,13 @@ export async function bakeRustFontAdvanceTable(options = {}) {
   const glyph0AdvancePx = shaper.exports.fs_advance_of(0xd800);
   const tBeforeEncode = performance.now();
 
-  const fontSha256 = options.fontSha256 !== undefined ? String(options.fontSha256).toLowerCase() : computeSha256Hex(fontBytes);
-  if (!/^[0-9a-f]{64}$/.test(fontSha256)) {
-    throw new RangeError('fontSha256 must be a 64-character hex SHA-256 digest');
+  const fontSha256 = computeSha256Hex(fontBytes);
+  if (options.fontSha256 !== undefined && options.fontSha256 !== null && String(options.fontSha256).toLowerCase() !== fontSha256) {
+    throw new RangeError('fontSha256 mismatch: supplied digest does not match the fontBytes SHA-256 (refusing to bake a forged binding)');
   }
 
   const bytes = encodeRfa1({
-    faceIndex,
+    faceIndex: confirmedFaceIndex,
     fontSizePx,
     unitsPerEm,
     ascentPx: faceMeta.ascenderPx,
@@ -491,22 +596,69 @@ function countMappedFlags(bytes) {
 }
 
 export function writeRfa1Artifacts(outDir, bakeResult, options = {}) {
+  if (bakeResult == null || bakeResult.meta == null || bakeResult.bytes == null || bakeResult.metaJson == null) {
+    throw new TypeError('writeRfa1Artifacts requires a bake result with meta, bytes and metaJson');
+  }
   const resolvedOut = path.resolve(outDir);
+  // Symlink hardening: an --out pointing through a symlink is fine, but a
+  // symlink *file* at the target path must not redirect the write outside.
+  const outStat = fs.existsSync(resolvedOut) ? fs.lstatSync(resolvedOut) : null;
+  if (outStat && outStat.isFile()) {
+    throw new RangeError(`output directory is not a directory: ${resolvedOut}`);
+  }
   fs.mkdirSync(resolvedOut, { recursive: true });
+  const realOut = fs.realpathSync(resolvedOut);
   let basename = options.basename;
   if (!basename) {
     basename = `${sanitizeFilePart(bakeResult.meta.family || 'font')}-${sanitizeFilePart(bakeResult.meta.faceIndex)}face-${sanitizeFilePart(bakeResult.meta.fontSizePx)}px`;
   }
+  if (typeof basename !== 'string' || basename === '') {
+    throw new TypeError('rfa1 basename must be a non-empty string');
+  }
+  // Validate the bare name before suffixing: '..' / '.' would otherwise
+  // become '...rfa1' / '..rfa1' and slip past the directory-reference ban.
+  assertBareFileName(basename, 'rfa1 basename');
   if (!basename.toLowerCase().endsWith('.rfa1')) basename += '.rfa1';
-  const rfa1Path = path.join(resolvedOut, basename);
-  const metaPath = path.join(resolvedOut, options.metaFileName || 'meta.json');
+  const rfa1Path = resolveInsideOutDir(realOut, basename, 'rfa1 basename');
+  const metaPath = resolveInsideOutDir(realOut, options.metaFileName || 'meta.json', 'meta file name');
+  for (const candidate of [rfa1Path, metaPath]) {
+    const st = fs.existsSync(candidate) ? fs.lstatSync(candidate) : null;
+    if (st && st.isSymbolicLink()) {
+      throw new RangeError(`refusing to write through a symlink output file: ${candidate}`);
+    }
+  }
   fs.writeFileSync(rfa1Path, bakeResult.bytes);
   fs.writeFileSync(metaPath, bakeResult.metaJson, 'utf8');
   return { rfa1Path, metaPath, outDir: resolvedOut };
 }
 
 function sanitizeFilePart(value) {
-  return String(value).replace(/[^A-Za-z0-9._-]+/g, '-').replace(/^-+|-+$/g, '') || 'x';
+  return String(value).replace(/[^A-Za-z0-9._-]+/g, '-').replace(/\.{2,}/g, '.').replace(/^-+|-+$/g, '') || 'x';
+}
+
+function assertBareFileName(fileName, label) {
+  if (typeof fileName !== 'string' || fileName === '') {
+    throw new TypeError(`${label} must be a non-empty bare file name`);
+  }
+  // Bare file names only: a subdirectory component would pass containment
+  // but fail at write time (no mkdir), and escapes via symlink need no
+  // further help. '..foo.rfa1' stays legal (only a whole '..' segment is a
+  // parent reference). Reject '/' explicitly: on Windows path.sep is '\\'
+  // and path.altsep is undefined, yet '/' still separates. A bare '..' or
+  // '.' is a directory reference, never a file name.
+  if (fileName === '..' || fileName === '.' || fileName.includes('/') || fileName.includes(path.sep) || (path.altsep && fileName.includes(path.altsep))) {
+    throw new RangeError(`${label} must be a bare file name inside the output directory, got "${fileName}"`);
+  }
+}
+
+function resolveInsideOutDir(resolvedOut, fileName, label) {
+  assertBareFileName(fileName, label);
+  const candidate = path.resolve(resolvedOut, fileName);
+  const rel = path.relative(resolvedOut, candidate);
+  if (rel === '' || rel === '..' || rel.startsWith('..' + path.sep) || path.isAbsolute(rel)) {
+    throw new RangeError(`${label} must stay inside the output directory, got "${fileName}"`);
+  }
+  return candidate;
 }
 
 export function parseRfa1CliArgs(argv = process.argv.slice(2)) {
@@ -646,9 +798,10 @@ export async function runRfa1Cli(argv = process.argv.slice(2)) {
 
   const fontStem = path.basename(cli.fontPath, path.extname(cli.fontPath));
   const basename = cli.basename || `${fontStem}-face${result.meta.faceIndex}-${result.meta.fontSizePx}px.rfa1`;
-  const written = writeRfa1Artifacts(cli.outDir, result, { basename });
   result.meta.fontFile = path.basename(cli.fontPath);
-  result.meta.outputFile = path.basename(written.rfa1Path);
+  result.meta.outputFile = path.basename(basename);
+  result.metaJson = `${JSON.stringify(result.meta, null, 2)}\n`;
+  const written = writeRfa1Artifacts(cli.outDir, result, { basename });
 
   return { ...result, ...written, help: false };
 }

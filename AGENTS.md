@@ -25,16 +25,17 @@
 - **判定集与 npm 数字**：基线 `c8b2f04` 的 `conformance/cases.json` 实测 **208 例 / `next=221`**【代码实证】；线上 `switch-lab`/Pages 停在 199 例（历史发布版 `03776d2`）。禁止把根 `AGENTS.md` 的 136、子仓旧 `docs/` 文首的 136/192/198 或过渡期的 199/202/206 当成当前 `c8b2f04` 判定集计数；引用历史测试通过数时必须写明当时 commit。
 - **证据分层标签**：所有关键论断必须标【代码实证】、【估算/推断】或【未证实待验】之一。静态代码能证明的事实标【代码实证】，未跑浏览器验证的动态行为附注「未做浏览器动态复现」；推算收益标【估算/推断】；未在干净窗/模拟器/真机跑出的性能与像素结果标【未证实待验】并指明里程碑。禁止空话套话、禁止承诺未验证的微信真机流畅（`00` H5）。
 
-### 1A. PR 协作工作流（2026-12-25 起生效，GitHub Flow 精简版）
+### 1A. 协作工作流：GitLab Flow（release-branch 模型，GitHub 托管，2026-12-25 起生效）
 
 完整流程以 [`docs/12-WORKFLOW-PR-FLOW.md`](docs/12-WORKFLOW-PR-FLOW.md) 为单一事实源；要点：
 
-1. **唯一长期分支 `main`**（`Fzcpp/audit`，已开启分支保护：仅 PR、必需检查 `scope-guard` + `directed-tests`、禁强推禁删除、合并后自动删分支）。**不设 `dev` 分支**——单仓单包无独立生产流水线，本地 Tower 集成分支已承担缓冲；曾建远端 `dev` 已删除。
-2. **短命分支**：`feat/<mission>-<slug>`、`fix/<slug>`、`docs/<slug>`、`chore/<slug>`，从 `main` 切出，合并后自动删除；里程碑才按需切 `release/<milestone>`，紧急修复切 `hotfix/<slug>`。
-3. **PR 生命周期**：Draft PR → Ready → 独立评审（结论同步为 PR 评论）→ 必需检查全绿 + `review-clean` 标签 → 串行合并 → 自动删分支。PR 模板（`.github/pull_request_template.md`）必填 mission、scope、基线 commit、定向测试命令与真实退出码、硬门未改声明与证据分层标签。
-4. **标签语义**：`coding`（在途）/ `review-needed`（待评审）/ `changes-requested`（返工）/ `review-clean`（评审 clean）/ `ready-to-merge`（可进队列）/ `ci-failing`（CI 红）/ `blocked`（阻断）。同一 GitHub 账号不能 approve 自己的 PR，第一阶段以 `review-clean` 标签门 + 独立评审记录为准入；独立 bot 账号原生 Approve 双人评审为后续升级项。
-5. **合并队列**：Tower 串行合并（一次一个 merge）在过渡期充当合并队列；GitHub REST API 的 merge-queue 端点当前计划不支持（实测 404）。合并后由 Chief 或评审通过的 `tools/pr-gate/pr-bridge.mjs --apply` 执行同步。
-6. **过渡期 worker 纪律**：worker 仍只在 Tower worktree 明确 pathspec 提交并 `tower.complete`，**不得直接 push、不得直接开 PR**；由 Tower 评审合并到本地集成分支，再由 Chief 按 §7 同步并推送。待 `pr-bridge`（M198 阶段二）交卷并通过评审后，再切到 PR 驱动的推送/评论/标签自动化；切换时同步更新本文件与 `docs/12-WORKFLOW-PR-FLOW.md`。
+1. **`main` 是唯一长期开发/集成主干**（`Fzcpp/audit`，受保护：仅 PR、必需检查 `scope-guard` + `directed-tests`、禁强推禁删除、合并后自动删分支）。**不设 `dev`/`develop` 等长期集成分支**（曾建远端 `dev` 已删除）；本地 Tower `tower-base-20261224` 仅作过渡期并行集成缓冲。
+2. **短命分支**从 `main` 切出：`feat/<mission>-<slug>`、`fix/<mission>-<slug>`、`docs/<slug>`、`test/<slug>`、`chore/<slug>`、`ci/<slug>`，合并后自动删除。提交遵循 Conventional Commits（`type(scope): subject`，带 mission 编号），`main` 用 merge commit 合入（docs/chore 单提交可 squash）。
+3. **版本发布（release-branch 模型）**：里程碑门禁达成后从 `main` 切受保护的 `release/vX.Y`，只接受 `git cherry-pick -x <sha>` 自 `main` 的 backport PR，并打 annotated tag `vX.Y.Z`。
+4. **Upstream first**：任何 bugfix/hotfix 先在 `main` 修复并通过 PR 合入，再 cherry-pick 到受影响的 `release/vX.Y`；**禁止把 release 分支反向 merge 回 `main`**。
+5. **PR 生命周期**：Draft PR → Ready（`review-needed`）→ 独立评审结论同步 PR 评论 → 必需检查全绿 + `review-clean` → 串行合并（`ready-to-merge`）→ 自动删分支。PR 模板（`.github/pull_request_template.md`）必填 mission、scope、基线 commit、定向测试命令与真实退出码、硬门未改声明与证据分层标签；软上限 ≤400 行变更。标签：`coding` / `review-needed` / `changes-requested` / `review-clean` / `ready-to-merge` / `ci-failing` / `blocked`。同一 GitHub 账号不能 approve 自己的 PR，第一阶段以 `review-clean` 标签门 + 独立评审记录为准入；独立 bot 账号原生 Approve 双人评审为后续升级项。
+6. **合并队列**：Tower 串行合并（一次一个 merge）在过渡期充当合并队列；GitHub REST API 的 merge-queue 端点本仓库计划不支持（实测 404）。PR 合并前须与 `main` 同步（up-to-date）。
+7. **过渡期 worker 纪律**：worker 仍只在 Tower worktree 明确 pathspec 提交并 `tower.complete`，**不得直接 push、不得直接开 PR**；由 Tower 评审合并到本地集成分支，再由 Chief 按 §7 同步并推送。待 `pr-bridge`（M198 阶段二）交卷并通过评审后，再切到 PR 驱动的推送/评论/标签自动化；切换时同步更新本文件与 `docs/12-WORKFLOW-PR-FLOW.md`。
 
 ## 2. 文件 scope 与工作树纪律
 

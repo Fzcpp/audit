@@ -16,6 +16,21 @@ export function toPosix(p) {
   return String(p).replace(/\\/g, '/');
 }
 
+function isPathInsideDir(dir, candidate) {
+  const rel = path.relative(dir, candidate);
+  return rel === '' || (!rel.startsWith('..' + path.sep) && rel !== '..' && !path.isAbsolute(rel));
+}
+
+function joinInsideDir(dir, rel) {
+  const absDir = path.resolve(dir);
+  const abs = path.resolve(absDir, String(rel));
+  return isPathInsideDir(absDir, abs) ? abs : null;
+}
+
+function stripHtmlComments(text) {
+  return String(text).replace(/<!--[\s\S]*?-->/g, (m) => m.replace(/[^\n]/g, ' '));
+}
+
 export function isNonEmptyDir(dir) {
   try {
     return fs.statSync(dir).isDirectory() && fs.readdirSync(dir).length > 0;
@@ -71,7 +86,7 @@ function parseTagAttrs(tagOpenText) {
 }
 
 function parseHtmlResources(htmlText) {
-  const withoutComments = htmlText.replace(/<!--[\s\S]*?-->/g, '');
+  const withoutComments = stripHtmlComments(htmlText);
   const scripts = [];
   const stylesheets = [];
   const inlineScripts = [];
@@ -79,7 +94,7 @@ function parseHtmlResources(htmlText) {
 
   const scriptRe = /<script\b[^>]*>([\s\S]*?)<\/script\s*>/gi;
   let sm;
-  while ((sm = scriptRe.exec(htmlText)) !== null) {
+  while ((sm = scriptRe.exec(withoutComments)) !== null) {
     const openMatch = sm[0].match(/^<script\b[^>]*>/i);
     const openText = openMatch ? openMatch[0] : '<script>';
     const attrs = parseTagAttrs(openText);
@@ -115,7 +130,7 @@ function parseHtmlResources(htmlText) {
 
   const styleRe = /<style\b[^>]*>([\s\S]*?)<\/style\s*>/gi;
   let tm;
-  while ((tm = styleRe.exec(htmlText)) !== null) {
+  while ((tm = styleRe.exec(withoutComments)) !== null) {
     const openMatch = tm[0].match(/^<style\b[^>]*>/i);
     const openText = openMatch ? openMatch[0] : '<style>';
     const contentStart = tm.index + openText.length;
@@ -126,8 +141,7 @@ function parseHtmlResources(htmlText) {
     });
   }
 
-  const stripped = htmlText
-    .replace(/<!--[\s\S]*?-->/g, '')
+  const stripped = withoutComments
     .replace(/<script\b[^>]*>[\s\S]*?<\/script\s*>/gi, '')
     .replace(/<style\b[^>]*>[\s\S]*?<\/style\s*>/gi, '');
   const tagRe = /<([a-zA-Z][\w:-]*)(?:\s[^<>]*?)?\/?>/g;
@@ -159,7 +173,8 @@ function inspectGamesRoot(candidate, requiredGames) {
     return { ok: false, gamesRoot: abs, missing, reason: 'games root does not exist or is empty' };
   }
   for (const id of requiredGames) {
-    if (!isNonEmptyDir(path.join(abs, id))) missing.push(id);
+    const joined = joinInsideDir(abs, id);
+    if (!joined || !isNonEmptyDir(joined)) missing.push(id);
   }
   return {
     ok: missing.length === 0,
@@ -337,8 +352,11 @@ export function readGameSourceManifest(gameDir) {
   const pkg = fs.existsSync(packagePath) ? readJsonSafe(packagePath) : null;
 
   const htmlFilesToRead = [];
-  if (lowpoly && typeof lowpoly.entry === 'string' && lowpoly.entry.endsWith('.html') && fs.existsSync(path.join(absGameDir, lowpoly.entry))) {
-    htmlFilesToRead.push(toPosix(lowpoly.entry));
+  if (lowpoly && typeof lowpoly.entry === 'string' && lowpoly.entry.endsWith('.html')) {
+    const entryAbs = joinInsideDir(absGameDir, lowpoly.entry);
+    if (entryAbs && fs.existsSync(entryAbs) && fs.statSync(entryAbs).isFile()) {
+      htmlFilesToRead.push(toPosix(lowpoly.entry));
+    }
   }
   if (fs.existsSync(path.join(absGameDir, 'game.html')) && !htmlFilesToRead.includes('game.html')) {
     htmlFilesToRead.push('game.html');
@@ -356,13 +374,15 @@ export function readGameSourceManifest(gameDir) {
 
   const htmlResourcesByFile = {};
   for (const rel of htmlFilesToRead) {
-    const text = fs.readFileSync(path.join(absGameDir, rel), 'utf8');
+    const abs = joinInsideDir(absGameDir, rel);
+    if (!abs) continue;
+    const text = fs.readFileSync(abs, 'utf8');
     htmlResourcesByFile[rel] = parseHtmlResources(text);
   }
 
   const buildEntries = parseEsbuildBuildScripts(pkg).map((b) => ({
     ...b,
-    entryExists: fs.existsSync(path.join(absGameDir, b.entry)),
+    entryExists: (() => { const abs = joinInsideDir(absGameDir, b.entry); return abs !== null && fs.existsSync(abs); })(),
   }));
 
   const scriptMappings = [];
@@ -374,7 +394,8 @@ export function readGameSourceManifest(gameDir) {
       }
       const cleanRel = toPosix(path.posix.normalize(s.cleanSrc)).replace(/^\.\//, '');
       const topDir = cleanRel.split('/')[0];
-      const existsAtRoot = fs.existsSync(path.join(absGameDir, cleanRel));
+      const scriptAbs = joinInsideDir(absGameDir, cleanRel);
+      const existsAtRoot = scriptAbs !== null && fs.existsSync(scriptAbs);
       const inOutputDir = TOP_EXCLUDED_DIRS.has(topDir);
       if (existsAtRoot && SOURCE_FILE_RE.test(cleanRel) && !inOutputDir) {
         scriptMappings.push({
@@ -487,7 +508,8 @@ export function readGameSourceManifest(gameDir) {
     for (const link of htmlResourcesByFile[htmlRel].stylesheets) {
       if (!link.cleanHref) continue;
       const rel = toPosix(path.posix.normalize(link.cleanHref)).replace(/^\.\//, '');
-      if (CSS_FILE_RE.test(rel) && fs.existsSync(path.join(absGameDir, rel)) && fs.statSync(path.join(absGameDir, rel)).isFile()) {
+      const cssAbs = joinInsideDir(absGameDir, rel);
+      if (cssAbs && CSS_FILE_RE.test(rel) && fs.existsSync(cssAbs) && fs.statSync(cssAbs).isFile()) {
         cssSet.add(rel);
       }
     }

@@ -11,7 +11,17 @@ export const DEFAULT_AUDIT_DIR = path.resolve(MS1_ADAPTER_DIR, '..', '..');
 export const OWN_KERNEL_WASM_REL = 'crates/audit-layout-kernel/dist/audit_layout_kernel.wasm';
 export const OWN_KERNEL_SESSION_REL = 'kernel/session.mjs';
 
+function requireNonEmptyPathPart(value, label) {
+  if (value !== undefined && (value === null || (typeof value === 'string' && value.trim() === ''))) {
+    throw new TypeError(`detectOwnRustKernel: ${label} must be a non-empty path when provided`);
+  }
+  return value;
+}
+
 export function detectOwnRustKernel(options = {}) {
+  requireNonEmptyPathPart(options.auditDir, 'auditDir');
+  requireNonEmptyPathPart(options.wasmPath, 'wasmPath');
+  requireNonEmptyPathPart(options.sessionPath, 'sessionPath');
   const auditDir = path.resolve(options.auditDir || DEFAULT_AUDIT_DIR);
   const wasmPath = path.resolve(options.wasmPath || path.join(auditDir, OWN_KERNEL_WASM_REL));
   const sessionPath = path.resolve(options.sessionPath || path.join(auditDir, OWN_KERNEL_SESSION_REL));
@@ -54,8 +64,18 @@ export function toLk2FullPayload(treeKey, scenario, textBundleFallback) {
   const nodes = [];
   const emptyText = textBundleFallback || { text: '', inline: null, textMetrics: null, fontMetrics: null, metricsRev: 0 };
   let nextTextId = 2;
-  for (const n of scenario.nodes) {
-    const id = n.id;
+  const rawNodes = (scenario && scenario.nodes) || [];
+  rawNodes.forEach((n, index) => {
+    if (!n || typeof n !== 'object') {
+      throw new TypeError(`toLk2FullPayload: nodes[${index}] must be an object`);
+    }
+    const id = n.id !== undefined && n.id !== null ? n.id : index + 1;
+    let parentId = null;
+    if (n.parentId !== undefined && n.parentId !== null) parentId = n.parentId;
+    else if (n.parentKey !== undefined && n.parentKey !== null) {
+      const pk = String(n.parentKey);
+      parentId = pk.startsWith('k') && /^\d+$/.test(pk.slice(1)) ? Number(pk.slice(1)) : pk;
+    }
     styles.set(id, n.style || {});
     let textId = 1;
     if (n.textBundle) {
@@ -65,13 +85,13 @@ export function toLk2FullPayload(treeKey, scenario, textBundleFallback) {
     if (!texts.has(1)) texts.set(1, emptyText);
     nodes.push({
       id,
-      parentId: n.parentId === undefined ? (n.parentKey || null) : n.parentId,
-      order: n.order || 0,
+      parentId,
+      order: n.order !== undefined && n.order !== null ? n.order : index,
       styleId: id,
       textRef: textId,
       tag: n.tag || 'div',
     });
-  }
+  });
   return {
     treeKey,
     viewport: scenario.viewport,
@@ -87,16 +107,22 @@ export function extractOwnBoxesMap(result) {
   if (!result || !result.boxesSoA) return map;
   const soa = result.boxesSoA;
   if (soa.nodeKeys && soa.x && soa.y && soa.w && soa.h) {
-    const count = result.boxCount ?? soa.boxCount ?? soa.nodeKeys.length;
+    const available = Math.min(soa.nodeKeys.length, soa.x.length, soa.y.length, soa.w.length, soa.h.length);
+    const claimed = result.boxCount ?? soa.boxCount ?? soa.nodeKeys.length;
+    const count = Number.isFinite(claimed) ? Math.max(0, Math.min(Math.trunc(claimed), available)) : available;
     for (let i = 0; i < count; i += 1) {
-      const rawKey = String(soa.nodeKeys[i]);
+      const keyValue = soa.nodeKeys[i];
+      if (keyValue === null || keyValue === undefined) continue;
+      const rawKey = String(keyValue);
       const id = rawKey.startsWith('k') && /^\d+$/.test(rawKey.slice(1)) ? Number(rawKey.slice(1)) : rawKey;
       map.set(id, [Number(soa.x[i]), Number(soa.y[i]), Number(soa.w[i]), Number(soa.h[i])]);
     }
     return map;
   }
   if (ArrayBuffer.isView(soa) && soa.BYTES_PER_ELEMENT === 4) {
-    const count = result.boxCount ?? Math.floor(soa.length / 4);
+    const fullQuads = Math.floor(soa.length / 4);
+    const claimed = result.boxCount ?? fullQuads;
+    const count = Number.isFinite(claimed) ? Math.max(0, Math.min(Math.trunc(claimed), fullQuads)) : fullQuads;
     for (let i = 0; i < count; i += 1) {
       map.set(i + 1, [Number(soa[i * 4]), Number(soa[i * 4 + 1]), Number(soa[i * 4 + 2]), Number(soa[i * 4 + 3])]);
     }
@@ -125,18 +151,39 @@ export function extractBaselineBoxesMap(lk2Session, fullSummary) {
 }
 
 export function maxRectDiff(mapA, mapB) {
+  if (!(mapA instanceof Map)) {
+    throw new TypeError('maxRectDiff: mapA must be a Map');
+  }
+  if (!(mapB instanceof Map)) {
+    throw new TypeError('maxRectDiff: mapB must be a Map');
+  }
   let maxErr = 0;
   let missingId = null;
-  for (const [id, rectA] of mapA) {
+  const entriesA = mapA.entries();
+  const bSize = mapB.size;
+  let iterated = 0;
+  for (const [id, rectA] of entriesA) {
+    iterated += 1;
     const rectB = mapB.get(id);
     if (!rectB) {
       missingId = id;
       return { maxErr: Infinity, missingId };
     }
     for (let j = 0; j < 4; j += 1) {
-      const err = Math.abs(Number(rectA[j]) - Number(rectB[j]));
+      const a = Number(rectA && rectA[j]);
+      const b = Number(rectB[j]);
+      const err = Math.abs(a - b);
+      if (!Number.isFinite(err)) {
+        return { maxErr: Infinity, missingId: null, invalidId: id, invalidComponent: j };
+      }
       if (err > maxErr) maxErr = err;
     }
+  }
+  if (bSize > iterated) {
+    return { maxErr: Infinity, missingId: null, extraIds: bSize - iterated };
+  }
+  if (iterated === 0 && bSize > 0) {
+    return { maxErr: Infinity, missingId: null, extraIds: bSize };
   }
   return { maxErr, missingId };
 }

@@ -125,7 +125,11 @@ export async function runScenarioB(createPipeline, timingOptions = {}) {
 
   const counterStart = pipeline.snapshotCounters();
   const glSubDataStart = pipeline.gl.callsTo('bufferSubData').length;
-  const updatesPerKind = timingOptions.updatesPerKind || 300;
+  const rawUpdates = timingOptions.updatesPerKind;
+  if (rawUpdates !== undefined && (!Number.isInteger(rawUpdates) || rawUpdates < 0)) {
+    throw new RangeError(`runScenarioB: timingOptions.updatesPerKind must be a non-negative integer, got ${rawUpdates}`);
+  }
+  const updatesPerKind = rawUpdates === undefined ? 300 : rawUpdates;
 
   for (let i = 0; i < updatesPerKind; i += 1) {
     const sec = 120 - (i % 120);

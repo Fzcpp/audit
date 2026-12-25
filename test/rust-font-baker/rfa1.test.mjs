@@ -10,12 +10,15 @@ import { fileURLToPath } from 'node:url';
 import { loadFontShaper } from '../../src/font-shaper-rs/index.mjs';
 import { penRun, measureSlotText } from '../../src/text-l1/pen-run.mjs';
 import { buildMinimalTtf } from '../font-shaper-rs/fixture.mjs';
+import { buildCustomTtf, buildTtc } from '../font-shaper-rs/ttf-builder.mjs';
 import {
   RFA1_MAGIC,
   RFA1_VERSION,
   RFA1_HEADER_BYTES,
   RFA1_FLAG_KERN,
   encodeRfa1,
+  fnv1a32Bytes,
+  createCmapGlyphMapper,
 } from '../../tools/rust-font-baker/rfa1-encoder.mjs';
 import {
   decodeRfa1,
@@ -30,9 +33,13 @@ import {
 } from '../../tools/rust-font-baker/rfa1-reader.mjs';
 import {
   bakeRustFontAdvanceTable,
+  collectCodePointsInput,
+  extractCodePointsFromJson,
   parseRfa1CliArgs,
   parseCodePointsSpec,
   selectKernPool,
+  normalizeCodePointSet,
+  writeRfa1Artifacts,
   runRfa1Cli,
   DEFAULT_WASM_PATH,
 } from '../../tools/rust-font-baker/bake-rfa1.mjs';
@@ -906,4 +913,306 @@ test('P2-2 regression: non-integer fontSizePx lineGapPx matches exact Rust f32 s
     assertF32Exact(table.descentPx, smeta.descenderPx, `descentPx at ${fontSizePx}px`);
     assertF32Exact(table.normalLineHeightPx, smeta.lineHeightPx, `normalLineHeightPx at ${fontSizePx}px`);
   }
+});
+
+test('M179 adversarial: binding provenance cannot be forged; numeric aliases and corrupt cmap fail honestly', async () => {
+  const ttf = buildMinimalTtf({ includeKern: true, includeGpos: true });
+  // Numeric inputs must be real finite numbers: null/''/true/'12.5' never silently become 0/1 advances.
+  for (const bad of [null, '', true, '12.5', undefined]) {
+    assert.throws(() => encodeRfa1({ codePoints: [65], advances: [bad] }), TypeError, `advance ${String(bad)}`);
+  }
+  assert.throws(() => encodeRfa1({ codePoints: [65], advances: [1], fontSha256: 'aa'.repeat(32), fontSha256Lo: 0x1234 }), RangeError);
+  assert.equal(decodeRfa1(encodeRfa1({ codePoints: [65], advances: [1], fontSha256: 'aabbccdd' + '00'.repeat(28), fontSha256Lo: 0xaabbccdd })).fontSha256Lo, 0xaabbccdd);
+
+  // Truncated TTC redirect must not throw a bare DataView RangeError; corrupting segCountX2 must not invent a mapping.
+  const truncatedTtc = new Uint8Array(12);
+  truncatedTtc.set([0x74, 0x74, 0x63, 0x66]);
+  new DataView(truncatedTtc.buffer).setUint32(8, 2, false);
+  assert.equal(createCmapGlyphMapper(truncatedTtc, 0)(65), false);
+  const corrupt = new Uint8Array(ttf);
+  const cdv = new DataView(corrupt.buffer);
+  const numTables = cdv.getUint16(4, false);
+  let cmapOff = -1;
+  for (let i = 0; i < numTables; i += 1) {
+    const rec = 12 + i * 16;
+    if (String.fromCharCode(corrupt[rec], corrupt[rec + 1], corrupt[rec + 2], corrupt[rec + 3]) === 'cmap') cmapOff = cdv.getUint32(rec + 8, false);
+  }
+  const sub = cmapOff + cdv.getUint32(cmapOff + 4 + 4, false);
+  cdv.setUint16(sub + 6, 0xfffe, false);
+  assert.equal(createCmapGlyphMapper(corrupt, 0)(65), false);
+
+  // Forged provenance is rejected: the header is only as honest as the bake inputs.
+  const realHash = fnv1a32Bytes(ttf);
+  const fakeForge = {
+    openFont: () => ({ fontHash: 0xdeadbeef, unitsPerEm: 1000, ascenderPx: 12.8, descenderPx: -3.2, lineHeightPx: 16 }),
+    getAdvances: (cps) => new Float32Array(cps.length).fill(9),
+    getKerning: () => 0,
+    exports: { fs_advance_of: () => 8 },
+  };
+  await assert.rejects(bakeRustFontAdvanceTable({ fontBytes: ttf, codePoints: [65], shaper: fakeForge }), /fontHash mismatch/);
+  await assert.rejects(
+    bakeRustFontAdvanceTable({ wasmBytes: WASM_BYTES, fontBytes: ttf, codePoints: [65], fontSha256: '00'.repeat(32) }),
+    /fontSha256 mismatch/,
+  );
+  const fakeShort = {
+    openFont: () => ({ fontHash: realHash, unitsPerEm: 1000, ascenderPx: 12.8, descenderPx: -3.2, lineHeightPx: 16, faceIndex: 0 }),
+    getAdvances: (cps) => new Float32Array(Math.max(0, cps.length - 1)).fill(9),
+    getKerning: () => 0,
+    exports: { fs_advance_of: () => 8 },
+  };
+  await assert.rejects(bakeRustFontAdvanceTable({ fontBytes: ttf, codePoints: [65, 86], shaper: fakeShort }), /getAdvances returned/);
+
+  // fillAdvances: fallback without a value throws before any write; undersized array out never partially fills.
+  const baked = await bakeRustFontAdvanceTable({ wasmBytes: WASM_BYTES, fontBytes: ttf, codePoints: [65, 86], kernScope: 'all' });
+  const table = decodeRfa1(baked.bytes);
+  const sentinel = new Float32Array(3).fill(-777);
+  assert.throws(() => fillAdvances('A\u4e2dV', table, sentinel, { onMissing: 'fallback' }), RangeError);
+  assert.deepEqual(Array.from(sentinel), [-777, -777, -777]);
+  const undersized = new Float32Array(1).fill(-777);
+  assert.throws(() => fillAdvances([65, 86], table, undersized), RangeError);
+  assert.equal(undersized[0], -777);
+  const aliasTable = {
+    codePointU32: table.codePointU32,
+    advanceData: table.advanceData,
+    kernLeftU32: table.kernLeftU32,
+    kernRightU32: table.kernRightU32,
+    kernF32: table.kernF32,
+    letterSpacingPx: 0,
+    hasKerning: table.hasKerning,
+    kernCount: table.kernCount,
+    glyph0AdvancePx: table.glyph0AdvancePx,
+  };
+  const aliasOut = new Float32Array(1);
+  assert.equal(fillAdvances('A', aliasTable, aliasOut), 1);
+  assertF32Exact(aliasOut[0], lookupAdvance(table, 65), 'advanceData-alias table fills');
+});
+
+test('M179 adversarial: output paths cannot escape --out and on-disk meta matches the returned meta', async () => {
+  const ttf = buildMinimalTtf({ includeKern: true, includeGpos: true });
+  await withTempDir(async (tmpDir) => {
+    const outDir = path.join(tmpDir, 'out');
+    const baked = await bakeRustFontAdvanceTable({ wasmBytes: WASM_BYTES, fontBytes: ttf, codePoints: [65] });
+    assert.throws(() => writeRfa1Artifacts(outDir, baked, { basename: '../evil.rfa1' }), RangeError);
+    assert.throws(() => writeRfa1Artifacts(outDir, baked, { metaFileName: '../evil-meta.json' }), RangeError);
+    assert.equal(fs.existsSync(path.join(tmpDir, 'evil.rfa1')), false);
+    assert.equal(fs.existsSync(path.join(tmpDir, 'evil-meta.json')), false);
+
+    const fontPath = path.join(tmpDir, 'fixture.ttf');
+    fs.writeFileSync(fontPath, ttf);
+    const res = await runRfa1Cli(['--font', fontPath, '--out', outDir, '--codepoints', 'A,B']);
+    const onDisk = JSON.parse(fs.readFileSync(res.metaPath, 'utf8'));
+    assert.equal(onDisk.fontFile, 'fixture.ttf');
+    assert.equal(onDisk.outputFile, res.meta.outputFile);
+    assert.equal(onDisk.fontFile, res.meta.fontFile);
+  });
+});
+
+test('M179 adversarial: spaced code-point ranges parse and appendToDefaultAscii is reachable', () => {
+  assert.deepEqual(parseCodePointsSpec('0x20 .. 0x22'), [0x20, 0x21, 0x22]);
+  assert.deepEqual(parseCodePointsSpec('0x20 ..0x22, 65'), [0x20, 0x21, 0x22, 65]);
+  assert.deepEqual(parseCodePointsSpec('0x20..0x22, 65'), [0x20, 0x21, 0x22, 65]);
+  assert.throws(() => parseCodePointsSpec('..'), RangeError);
+  assert.throws(() => parseCodePointsSpec('0x20 ..'), RangeError);
+  const appended = normalizeCodePointSet({ codePoints: [0x4e2d], appendToDefaultAscii: true });
+  assert.ok(appended.includes(65) && appended.includes(0x4e2d) && appended.length > 1);
+});
+
+test('M179 R1 P2-2: malformed range specs are rejected in every spelling (no silent literal expansion)', () => {
+  // Reviewer probe: '65..67..69' silently became [46,53,54,55,57] and
+  // '65..' became [46,53,54] — the miswritten code-point set was baked.
+  for (const bad of [
+    '65..67..69', '65..', '65..67..', '65-67-69', '65~67~69',
+    '0x41..0x43..0x45', '65.. ..67', '..65', '65...67', '65 .. 67 .. 69',
+    '0x20 ..', '..', '65 ..', '65..67 68..', '.. 65',
+  ]) {
+    assert.throws(() => parseCodePointsSpec(bad), RangeError, `spec ${JSON.stringify(bad)}`);
+  }
+  // Legal spellings keep working, including spaced operators and bare chars.
+  assert.deepEqual(parseCodePointsSpec('65..67'), [65, 66, 67]);
+  assert.deepEqual(parseCodePointsSpec('65 .. 67'), [65, 66, 67]);
+  assert.deepEqual(parseCodePointsSpec('65-67'), [65, 66, 67]);
+  assert.deepEqual(parseCodePointsSpec('65~67'), [65, 66, 67]);
+  assert.deepEqual(parseCodePointsSpec('65..67,70'), [65, 66, 67, 70]);
+  assert.deepEqual(parseCodePointsSpec('65..67 68..69'), [65, 66, 67, 68, 69]);
+  assert.deepEqual(parseCodePointsSpec('A,B'), [65, 66]);
+  // '..' after a bare character is a dangling operator, not a range over
+  // characters: the spec language has no char-range form (legacy 'A..C'
+  // silently expanded to [46,65,67]; honest refusal replaces it).
+  assert.throws(() => parseCodePointsSpec('A..C'), RangeError);
+  assert.throws(() => parseCodePointsSpec('A-'), RangeError);
+  assert.deepEqual(parseCodePointsSpec('\u4E2D\u6587'), [0x4e2d, 0x6587]);
+  assert.deepEqual(parseCodePointsSpec('0x20..0x23, 0x4e00-0x4e01, U+4E2D, A'), [0x20, 0x21, 0x22, 0x23, 0x41, 0x4e00, 0x4e01, 0x4e2d]);
+});
+
+test('M179 R2 P2-1: bare astral literal characters parse as their scalar code point, never as surrogate halves', () => {
+  // Reviewer probe: the R1 tokenizer pushed one UTF-16 code unit per literal
+  // token, so a bare astral char baked as two unmapped surrogate slots
+  // ([55357, 56832]) instead of its scalar value ([128512]).
+  assert.deepEqual(parseCodePointsSpec('\u{1F600}'), [0x1f600]);
+  assert.deepEqual(parseCodePointsSpec('\u{1F600}\u{1F601}'), [0x1f600, 0x1f601]);
+  assert.deepEqual(parseCodePointsSpec('A\u{1F600},65..66'), [65, 66, 0x1f600]);
+  assert.deepEqual(parseCodePointsSpec('0x1F600'), [0x1f600]);
+  // BMP bare literals are unchanged by the code-point-wise tokenization.
+  assert.deepEqual(parseCodePointsSpec('\u4E2D\u6587'), [0x4e2d, 0x6587]);
+  // A lone surrogate is not a character: refused, never silently baked.
+  assert.throws(() => parseCodePointsSpec('\uD83D'), RangeError);
+  assert.throws(() => parseCodePointsSpec('\uDE00'), RangeError);
+  assert.throws(() => parseCodePointsSpec('A\uD83DB'), RangeError);
+});
+
+test('M179 R3 P2-1: surrogate-valued code points are refused via every numeric/collect/encode entry point', () => {
+  const SURROGATE_RANGE = 0xd800;
+  const SURROGATE_END = 0xdfff;
+  const isSurrogateRange = (err) => err instanceof RangeError
+    && /code point|codePoints|lone surrogate/.test(err.message)
+    && /D83D|55296|55357|56576|57343|surrogate|D800/i.test(err.message);
+  // Numeric forms in the string spec and array spec take the same refusal
+  // as the lone-surrogate literal branch fixed in R2.
+  for (const bad of ['0xD83D', '55357', '0xD800..0xD801', '0xD7FF..0xE000', 'U+D83D', '0xdfff']) {
+    assert.throws(() => parseCodePointsSpec(bad), isSurrogateRange, `spec ${JSON.stringify(bad)}`);
+  }
+  assert.throws(() => parseCodePointsSpec([0xD83D]), isSurrogateRange);
+  // A bare number is not a supported spec shape at all (long-standing
+  // TypeError); the refusal still happens before any bake.
+  assert.throws(() => parseCodePointsSpec(0xD83D), TypeError);
+  assert.throws(() => parseCodePointsSpec({ codePoint: 0xD83D }), isSurrogateRange);
+
+  // collectCodePointsInput: string input, string item, number, object and
+  // range forms all reject surrogate values instead of baking unmapped slots.
+  assert.throws(() => collectCodePointsInput(['\uD83D']), isSurrogateRange);
+  assert.throws(() => collectCodePointsInput('\uD83D'), isSurrogateRange);
+  assert.throws(() => collectCodePointsInput([0xD83D]), isSurrogateRange);
+  assert.throws(() => collectCodePointsInput([{ codePoint: 0xD83D }]), isSurrogateRange);
+  assert.throws(() => collectCodePointsInput([[0xD800, 0xD801]]), isSurrogateRange);
+  assert.throws(() => collectCodePointsInput([[0xD7FF, 0xE000]]), isSurrogateRange);
+  assert.throws(() => collectCodePointsInput(new Uint32Array([0xD83D])), isSurrogateRange);
+  // JSON paths inherit the collect refusal (text path), including through
+  // a JSON round-trip (a parser may carry a lone surrogate as \uD83D).
+  assert.throws(() => extractCodePointsFromJson({ text: '\uD83D' }), isSurrogateRange);
+  assert.throws(() => extractCodePointsFromJson(JSON.parse('{"text":"\\uD83D"}')), isSurrogateRange);
+  assert.throws(() => extractCodePointsFromJson({ codePoints: [0xD83D] }), isSurrogateRange);
+  assert.throws(() => normalizeCodePointSet({ codePoints: [0xD83D] }), isSurrogateRange);
+
+  // Range endpoints touching the surrogate band from either side, and the
+  // full band itself, are refused rather than expanded into unmapped slots.
+  assert.throws(() => parseCodePointsSpec('0xD7FF..0xD800'), isSurrogateRange);
+  assert.throws(() => parseCodePointsSpec('0xDFFF..0xE000'), isSurrogateRange);
+  assert.throws(() => parseCodePointsSpec('0xD800..0xDFFF'), isSurrogateRange);
+  // A leading '-' is a dangling range operator, refused before the operand
+  // is even read (the R1 strict-range refusal keeps priority).
+  assert.throws(() => parseCodePointsSpec('-0xD800'), RangeError);
+
+  // The encoder is the last line: a direct encodeRfa1 (and kern pairs)
+  // must never write a surrogate value into a .rfa1 header.
+  assert.throws(() => encodeRfa1({ codePoints: [0xD83D], advances: [8] }), isSurrogateRange);
+  assert.throws(() => encodeRfa1({ codePoints: [0xD800, 0xDFFF], advances: [8, 8] }), isSurrogateRange);
+  assert.throws(() => encodeRfa1({ codePoints: [65, 86], advances: [8, 8], kernPairs: [[65, 0xD83D, 1]] }), isSurrogateRange);
+  assert.throws(() => encodeRfa1({ codePoints: [65, 86], advances: [8, 8], kernPairs: [[0xD800, 65, 1]] }), isSurrogateRange);
+
+  // Scalar values adjacent to the band and a valid pair still encode.
+  const adjacent = encodeRfa1({ codePoints: [0xD7FF, 0xE000], advances: [1, 2] });
+  assert.equal(decodeRfa1(adjacent).codePointU32[0], 0xD7FF);
+  assert.doesNotThrow(() => parseCodePointsSpec('0xD7FF,0xE000'));
+  assert.doesNotThrow(() => collectCodePointsInput(['\uD83D\uDE00']));
+  assert.equal(collectCodePointsInput(['\uD83D\uDE00'])[0], 0x1F600);
+  void SURROGATE_RANGE;
+  void SURROGATE_END;
+});
+
+test('M179 R1 P2-1: bake refuses when the shaper cannot prove which face it opened', async () => {
+  const ttf = buildMinimalTtf({ includeKern: true, includeGpos: true });
+  const realHash = fnv1a32Bytes(ttf);
+  const baseFake = {
+    openFont: () => ({ fontHash: realHash, unitsPerEm: 1000, ascenderPx: 12.8, descenderPx: -3.2, lineHeightPx: 16 }),
+    getAdvances: (cps) => new Float32Array(cps.length).fill(9),
+    getKerning: () => 0,
+    exports: { fs_advance_of: () => 8 },
+  };
+  // A shaper that reports no faceIndex anywhere cannot prove the binding:
+  // refuse even when the request happens to match (face 0), and when it
+  // asks for a different face. Explicit trust is the test seam escape.
+  await assert.rejects(bakeRustFontAdvanceTable({ fontBytes: ttf, codePoints: [65], shaper: baseFake }), /faceIndex mismatch/);
+  await assert.rejects(bakeRustFontAdvanceTable({ fontBytes: ttf, codePoints: [65], faceIndex: 3, shaper: baseFake }), /faceIndex mismatch/);
+  const trusted = await bakeRustFontAdvanceTable({ fontBytes: ttf, codePoints: [65], shaper: baseFake, trustShaperFaceIndex: true, includeKerning: false });
+  assert.equal(trusted.meta.faceIndex, 0);
+
+  // A shaper that reports a different face than requested is refused.
+  const fakeMismatch = {
+    ...baseFake,
+    openFont: () => ({ fontHash: realHash, unitsPerEm: 1000, ascenderPx: 12.8, descenderPx: -3.2, lineHeightPx: 16, faceIndex: 0 }),
+  };
+  await assert.rejects(
+    bakeRustFontAdvanceTable({ fontBytes: ttf, codePoints: [65], faceIndex: 3, shaper: fakeMismatch }),
+    /faceIndex mismatch: requested 3 but FontShaper opened face 0/,
+  );
+
+  // The real FontShaper reports faceIndex only via its live face state
+  // (openFont return has none) — that path must confirm, on a pure-byte
+  // TTC fixture (system fonts only read, never required here).
+  const faceA = buildCustomTtf({
+    unitsPerEm: 1000, ascender: 800, descender: -200, lineGap: 100, glyph0Advance: 500,
+    charAdvances: { A: 700 }, kernUnits: {},
+  });
+  const faceB = buildCustomTtf({
+    unitsPerEm: 2048, ascender: 1638, descender: -410, lineGap: 134, glyph0Advance: 1024,
+    charAdvances: { A: 1434 }, kernUnits: {},
+  });
+  const ttc = buildTtc([faceA, faceB]);
+  const baked1 = await bakeRustFontAdvanceTable({ wasmBytes: WASM_BYTES, fontBytes: ttc, codePoints: [65], faceIndex: 1, includeKerning: false });
+  assert.equal(baked1.meta.faceIndex, 1);
+  assert.equal(decodeRfa1(baked1.bytes).faceIndex, 1);
+  const baked0 = await bakeRustFontAdvanceTable({ wasmBytes: WASM_BYTES, fontBytes: ttc, codePoints: [65], faceIndex: 0, includeKerning: false });
+  assert.equal(baked0.meta.faceIndex, 0);
+  assert.equal(decodeRfa1(baked0.bytes).faceIndex, 0);
+});
+
+test('M179 R1 P2-3/P2-4: output names must be bare file names; "..foo.rfa1" is legal, subdirectories are refused', async () => {
+  const ttf = buildMinimalTtf({ includeKern: true, includeGpos: true });
+  await withTempDir(async (tmpDir) => {
+    const baked = await bakeRustFontAdvanceTable({ wasmBytes: WASM_BYTES, fontBytes: ttf, codePoints: [65] });
+    // Subdirectory form previously passed containment then died with ENOENT.
+    assert.throws(() => writeRfa1Artifacts(tmpDir, baked, { basename: 'sub/x.rfa1' }), RangeError);
+    assert.throws(() => writeRfa1Artifacts(tmpDir, baked, { basename: 'sub\\x.rfa1' }), RangeError);
+    assert.throws(() => writeRfa1Artifacts(tmpDir, baked, { basename: '../evil.rfa1' }), RangeError);
+    assert.throws(() => writeRfa1Artifacts(tmpDir, baked, { basename: '..' }), RangeError);
+    assert.throws(() => writeRfa1Artifacts(tmpDir, baked, { basename: '.' }), RangeError);
+    assert.equal(fs.existsSync(path.join(tmpDir, 'sub')), false, 'no partial subdirectory write');
+
+    // '..foo.rfa1' is a legal bare name (only a whole '..' segment escapes).
+    const written = writeRfa1Artifacts(tmpDir, baked, { basename: '..foo.rfa1' });
+    assert.equal(path.basename(written.rfa1Path), '..foo.rfa1');
+    assert.ok(fs.existsSync(written.rfa1Path));
+    assert.equal(fs.readFileSync(written.rfa1Path).length, baked.bytes.byteLength);
+    const nested = writeRfa1Artifacts(tmpDir, baked, { basename: '..foo' });
+    assert.equal(path.basename(nested.rfa1Path), '..foo.rfa1');
+
+    // A symlink at the target file must not redirect the write outside --out.
+    const outsideFile = path.join(tmpDir, 'outside-target.bin');
+    fs.writeFileSync(outsideFile, 'ORIGINAL', 'utf8');
+    const linkPath = path.join(tmpDir, 'linked.rfa1');
+    try {
+      fs.symlinkSync(outsideFile, linkPath, 'file');
+    } catch {
+      return; // symlink creation unavailable (privilege) — basename cases above still covered
+    }
+    assert.throws(() => writeRfa1Artifacts(tmpDir, baked, { basename: 'linked.rfa1' }), RangeError);
+    assert.equal(fs.readFileSync(outsideFile, 'utf8'), 'ORIGINAL', 'symlink target untouched');
+  });
+});
+
+test('M179 R1 P2-5: boxed/BigInt advances are rejected with the offending typeof in the message', () => {
+  const check = (value, expectedTypeof) => {
+    assert.throws(
+      () => encodeRfa1({ codePoints: [65], advances: [value] }),
+      (err) => err instanceof TypeError && err.message.includes(`got ${expectedTypeof} `),
+      `expected TypeError mentioning typeof ${expectedTypeof} for ${String(value)}`,
+    );
+  };
+  check(new Number(5), 'object');
+  check(5n, 'bigint');
+  check(true, 'boolean');
+  check(null, 'object');
+  check('12.5', 'string');
+  // A plain finite number still encodes.
+  assert.equal(decodeRfa1(encodeRfa1({ codePoints: [65], advances: [5] })).advanceData[0], 5);
 });

@@ -38,8 +38,14 @@ export function parseArgs(argv = []) {
     const arg = argv[i];
     const next = () => {
       const v = argv[++i];
-      if (v == null) throw new Error('Missing value for ' + arg);
+      if (v == null || v === '' || String(v).startsWith('--')) throw new Error('Missing value for ' + arg);
       return v;
+    };
+    const nextPositiveNumber = () => {
+      const raw = next();
+      const n = Number(raw);
+      if (!Number.isFinite(n) || n <= 0) throw new Error('Invalid ' + arg + ': ' + raw + ' (expected a positive number)');
+      return n;
     };
     if (arg === '--cases-dir') out.casesDir = next();
     else if (arg === '--typora-root') out.typoraRoot = next();
@@ -56,9 +62,16 @@ export function parseArgs(argv = []) {
     } else if (arg === '--viewport') {
       const m = /^(\d+)x(\d+)$/.exec(next());
       if (!m) throw new Error('Invalid --viewport, expected WxH');
-      out.viewport = { width: Number(m[1]), height: Number(m[2]) };
-    } else if (arg === '--timeout-ms') out.timeoutMs = Number(next());
-    else if (arg === '--only') out.only = next().split(',').map((s) => s.trim()).filter(Boolean);
+      const vw = Number(m[1]);
+      const vh = Number(m[2]);
+      if (!(vw > 0 && vh > 0)) throw new Error('Invalid --viewport, expected WxH with positive dimensions');
+      out.viewport = { width: vw, height: vh };
+    } else if (arg === '--timeout-ms') out.timeoutMs = nextPositiveNumber();
+    else if (arg === '--only') {
+      const v = next();
+      out.only = v.split(',').map((s) => s.trim()).filter(Boolean);
+      if (!out.only.length) throw new Error('Missing value for ' + arg + ' (empty case list)');
+    }
     else if (arg === '--allow-partial') out.allowPartial = true;
     else if (arg === '--skip-independent') out.runIndependent = false;
     else if (arg === '--crosscheck-results') out.crosscheckResults = next();
@@ -69,6 +82,7 @@ export function parseArgs(argv = []) {
     else if (arg === '--patch-note') out.patchNote = next();
     else if (arg === '--source-branch') out.sourceBranch = next();
     else if (arg === '--source-commit') out.sourceCommit = next();
+    else throw new Error('Unknown argument: ' + arg);
   }
   return out;
 }
@@ -89,7 +103,7 @@ export function matchGroupCode(caseId = '', dirName = '') {
 export function extractInlineScripts(html) {
   const scripts = [];
   const without = String(html || '').replace(/<script\b([^>]*)>([\s\S]*?)<\/script\s*>/gi, (full, attrs, body) => {
-    const srcMatch = /\bsrc\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))/i.exec(attrs || '');
+    const srcMatch = /(?:^|\s)src\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))/i.exec(attrs || '');
     if (srcMatch) return `<script src="${srcMatch[1] || srcMatch[2] || srcMatch[3]}"></script>`;
     if (body && body.trim()) scripts.push(body);
     return '';
@@ -301,6 +315,22 @@ export function compareCaseResults({ caseDir, groupCode = null, chromeRaw = null
 
 const PNG_SIGNATURE = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
 
+const PNG_CRC_TABLE = (() => {
+  const table = new Uint32Array(256);
+  for (let n = 0; n < 256; n += 1) {
+    let c = n;
+    for (let k = 0; k < 8; k += 1) c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
+    table[n] = c >>> 0;
+  }
+  return table;
+})();
+
+function pngCrc32(buf) {
+  let c = 0xffffffff;
+  for (let i = 0; i < buf.length; i += 1) c = PNG_CRC_TABLE[(c ^ buf[i]) & 0xff] ^ (c >>> 8);
+  return (c ^ 0xffffffff) >>> 0;
+}
+
 function paeth(a, b, c) {
   const p = a + b - c;
   const pa = Math.abs(p - a);
@@ -321,9 +351,16 @@ export function decodePng(input) {
   let colorType = 0;
   let interlace = 0;
   const idat = [];
+  let sawIend = false;
   while (offset + 12 <= buf.length) {
     const len = buf.readUInt32BE(offset);
     const type = buf.toString('ascii', offset + 4, offset + 8);
+    const dataEnd = offset + 8 + len;
+    if (dataEnd + 4 > buf.length) throw new Error('Truncated PNG chunk');
+    const storedCrc = buf.readUInt32BE(dataEnd);
+    if (pngCrc32(buf.subarray(offset + 4, dataEnd)) !== storedCrc) {
+      throw new Error('PNG CRC mismatch in chunk ' + type);
+    }
     if (type === 'IHDR') {
       width = buf.readUInt32BE(offset + 8);
       height = buf.readUInt32BE(offset + 12);
@@ -333,16 +370,20 @@ export function decodePng(input) {
     } else if (type === 'IDAT') {
       idat.push(buf.subarray(offset + 8, offset + 8 + len));
     } else if (type === 'IEND') {
+      sawIend = true;
       break;
     }
     offset += 12 + len;
   }
+  if (!sawIend) throw new Error('Missing PNG IEND chunk');
   if (!(width > 0 && height > 0)) throw new Error('Missing PNG IHDR');
   if (bitDepth !== 8 || interlace !== 0) throw new Error(`Unsupported PNG format bitDepth=${bitDepth} interlace=${interlace}`);
   const channels = colorType === 0 ? 1 : colorType === 2 ? 3 : colorType === 4 ? 2 : colorType === 6 ? 4 : 0;
   if (!channels) throw new Error('Unsupported PNG colorType ' + colorType);
   const stride = width * channels;
   const raw = zlib.inflateSync(Buffer.concat(idat));
+  const expectedRaw = (stride + 1) * height;
+  if (raw.length < expectedRaw) throw new Error(`PNG raw data too short: ${raw.length} < ${expectedRaw}`);
   const rgba = new Uint8Array(width * height * 4);
   const line = new Uint8Array(stride);
   const prev = new Uint8Array(stride);
