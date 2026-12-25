@@ -3,6 +3,13 @@
 // External code that mutates raw gl state behind this cache must call invalidateAll().
 
 const UNKNOWN = Symbol('gpu-uploader.state-cache.unknown');
+const STATE_CACHE_BIND_EPOCHS = new WeakMap();
+
+export function stateCacheBindEpoch(cache) {
+  return cache && (typeof cache === 'object' || typeof cache === 'function')
+    ? (STATE_CACHE_BIND_EPOCHS.get(cache) || 0)
+    : 0;
+}
 
 function isObjectLike(value) {
   return value !== null && (typeof value === 'object' || typeof value === 'function');
@@ -109,6 +116,8 @@ export function createGLStateCache(gl) {
     }
     return bucket;
   }
+
+  let recordBindingChange = () => {};
 
   const api = {
     get gl() {
@@ -251,15 +260,18 @@ export function createGLStateCache(gl) {
       if (isElementArrayBufferTarget(target)) {
         if (currentVao === UNKNOWN) {
           callGL('bindBuffer', [target, buffer]);
+          recordBindingChange();
           return undefined;
         }
         if (elementBufferByVao.has(currentVao) && Object.is(elementBufferByVao.get(currentVao), buffer)) return skip();
         callGL('bindBuffer', [target, buffer]);
+        recordBindingChange();
         elementBufferByVao.set(currentVao, buffer);
         return undefined;
       }
       if (bufferBindings.has(target) && Object.is(bufferBindings.get(target), buffer)) return skip();
       callGL('bindBuffer', [target, buffer]);
+      recordBindingChange();
       bufferBindings.set(target, buffer);
       return undefined;
     },
@@ -268,6 +280,7 @@ export function createGLStateCache(gl) {
       if (currentVao !== UNKNOWN && Object.is(currentVao, vao)) return skip();
       callGL('bindVertexArray', [vao]);
       currentVao = vao;
+      recordBindingChange();
     },
 
     vertexAttribPointer(index, size, type, normalized, stride, offset) {
@@ -370,6 +383,7 @@ export function createGLStateCache(gl) {
       vaoAttribEnabled.clear();
       textureBindingsByUnit.clear();
       invalidations += 1;
+      recordBindingChange();
     },
 
     resetStats() {
@@ -426,6 +440,10 @@ export function createGLStateCache(gl) {
     },
   };
 
+  STATE_CACHE_BIND_EPOCHS.set(api, 0);
+  recordBindingChange = () => {
+    STATE_CACHE_BIND_EPOCHS.set(api, (STATE_CACHE_BIND_EPOCHS.get(api) || 0) + 1);
+  };
   return api;
 }
 
