@@ -217,19 +217,27 @@ function splitCssTokens(value) {
   return out;
 }
 
+function formatBoxShorthandToken(value, longhandKey) {
+  if (typeof value === 'number') return formatKernelStyleValue(longhandKey, value);
+  const s = String(value);
+  return /^-?\d+(\.\d+)?$/.test(s) ? `${s}px` : s;
+}
+
 function expandBoxShorthand(prefix, suffix, rawValue, out) {
   const parts = splitCssTokens(rawValue);
   if (parts.length === 0) return;
-  const [top, right = top, bottom = top, left = right] = parts;
-  const fmt = (v) => {
-    if (typeof v === 'number') return formatKernelStyleValue(`${prefix}Top${suffix}`, v);
-    const s = String(v);
-    return /^-?\d+(\.\d+)?$/.test(s) ? `${s}px` : s;
-  };
-  out[`${prefix}Top${suffix}`] = fmt(top);
-  out[`${prefix}Right${suffix}`] = fmt(right);
-  out[`${prefix}Bottom${suffix}`] = fmt(bottom);
-  out[`${prefix}Left${suffix}`] = fmt(left);
+  const top = parts[0];
+  const right = parts.length >= 2 ? parts[1] : top;
+  const bottom = parts.length >= 3 ? parts[2] : top;
+  const left = parts.length >= 4 ? parts[3] : right;
+  const topKey = `${prefix}Top${suffix}`;
+  const rightKey = `${prefix}Right${suffix}`;
+  const bottomKey = `${prefix}Bottom${suffix}`;
+  const leftKey = `${prefix}Left${suffix}`;
+  out[topKey] = formatBoxShorthandToken(top, topKey);
+  out[rightKey] = formatBoxShorthandToken(right, rightKey);
+  out[bottomKey] = formatBoxShorthandToken(bottom, bottomKey);
+  out[leftKey] = formatBoxShorthandToken(left, leftKey);
 }
 
 function formatKernelStyleValue(key, value) {
@@ -402,18 +410,21 @@ export function buildLayoutModel(input, options = {}) {
 
   const nodes = [];
   const byKey = new Map();
-  const visitedKeys = new Set();
+  // M305 cold-path: hoist the per-node text provider / rootPx reads out of the
+  // recursive visit closure (identical values, one fewer closure capture and
+  // property lookup per node). visit() itself is unchanged.
+  const textProvider = options.textProvider;
+  const rootPx = options.rootPx || 16;
   const visit = (raw, parentKey, orderHint) => {
     if (!isPlainObject(raw)) throw new TypeError('layout node must be a plain object');
     const key = raw.key !== undefined ? raw.key : (raw.nodeKey !== undefined ? raw.nodeKey : raw.id);
     if (key === undefined || key === null) throw new TypeError('layout node requires key or id');
-    if (visitedKeys.has(key)) return byKey.get(key);
-    visitedKeys.add(key);
+    if (byKey.has(key)) return byKey.get(key);
     const parentRaw = raw.parentKey !== undefined ? raw.parentKey
       : (raw.parentId !== undefined ? raw.parentId : (raw.parent !== undefined ? raw.parent : parentKey));
     const pk = parentRaw === undefined || parentRaw === -1 ? null : parentRaw;
     const styleRaw = raw.style || raw.computedStyle || raw.layoutStyle || {};
-    const style = normalizeKernelStyle(styleRaw, options.rootPx || 16);
+    const style = normalizeKernelStyle(styleRaw, rootPx);
     const tag = String(raw.tag || (raw.kind === 'text' ? 'span' : 'div'));
     const entry = {
       key,
@@ -431,7 +442,7 @@ export function buildLayoutModel(input, options = {}) {
       children: [],
     };
     if (raw.text !== undefined && !entry.textBundle) {
-      const tb = makeTextBundleForNode(entry, style, options.textProvider);
+      const tb = makeTextBundleForNode(entry, style, textProvider);
       if (tb) entry.textBundle = tb;
     }
     byKey.set(key, entry);
@@ -498,9 +509,18 @@ export function modelToMountDescriptor(model, textProvider) {
       tag: n.tag || 'div',
       style: n.style || {},
     };
-    const tb = n.textBundle || (n.text !== undefined && String(n.text).length > 0 ? makeTextBundleForNodeInner(n, n.style || {}, textProvider, emptyTextBundleOptions()) : undefined);
+    // M305 R3: lazy String() conversion. Reading/converting n.text must only
+    // happen when there is no usable bundle, matching the pre-M305
+    // short-circuit (a bundled node never touches a poisoned text accessor).
+    // Null text still routes as String(null) === 'null' when reached here.
+    let textStr;
+    let tb = n.textBundle;
+    if (!tb && n.text !== undefined) {
+      textStr = String(n.text);
+      if (textStr.length > 0) tb = makeTextBundleForNodeInner(n, n.style || {}, textProvider, emptyTextBundleOptions());
+    }
     if (tb) out.textBundle = tb;
-    else if (n.text !== undefined) out.text = String(n.text);
+    else if (textStr !== undefined) out.text = textStr;
     if (n.advances && !out.textBundle) out.advances = n.advances;
     if (n.intrinsic) out.intrinsic = n.intrinsic;
     nodes[idx] = out;
