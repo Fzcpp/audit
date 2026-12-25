@@ -48,6 +48,32 @@ const RESULT_JSON_PATH = path.join(REPORT_DIR, 'mountir-results.json');
 const REPORT_MD_PATH = path.join(REPORT_DIR, 'MOUNTIR-PROTOTYPE-REPORT.md');
 
 export const MOUNTIR_KERNEL_MODES = Object.freeze(['prototype', 'own-rust']);
+
+/**
+ * M262-R2 (P1-1): honest measureText accounting for the real-AIR1 scenario.
+ * The scenario's updates may introduce glyphs the first-mount subset never baked (e.g. '7'/'12'
+ * after a subset of {'0'}); each is lazily baked by exactly one measureText, recorded in
+ * glyphAtlasLazyBakeMeasureTextCallsTotal. The gate residual must subtract BOTH the first-mount
+ * bake and the lazy-bake increment, and must disclose each term — subtracting only the mount
+ * bake leaves the lazy cells in the residual (the pre-M262 full 95-char bake had nothing lazy).
+ * Exported for pure-Node regression tests.
+ */
+export function computeAir1MeasureTextAccounting({ measureTextRawDelta, glyphAtlasBakeMeasureTextCallsDuringMount, glyphAtlasLazyBakeMeasureTextCallsDelta }) {
+  const raw = Number(measureTextRawDelta) || 0;
+  const mountBake = Number(glyphAtlasBakeMeasureTextCallsDuringMount) || 0;
+  const lazyDelta = Number(glyphAtlasLazyBakeMeasureTextCallsDelta) || 0;
+  const residual = raw - mountBake - lazyDelta;
+  return {
+    measureTextRawDelta: raw,
+    glyphAtlasBakeMeasureTextCallsDuringMount: mountBake,
+    glyphAtlasLazyBakeMeasureTextCallsDelta: lazyDelta,
+    glyphAtlasLazyBakeMeasureTextCallsTotal: lazyDelta,
+    measureTextDeltaDuringMountAndUpdates: residual,
+    // Fail closed: a negative residual means the probe moved LESS than the disclosed bakes claim
+    // (under-counted bake or mutated probe) — that must never pass the === 0 gate.
+    accountingConsistent: residual >= 0,
+  };
+}
 // Remote run budget: browser-lock wait (audit-with-browser-lock) + timed run + kill grace + ssh overhead.
 // The local ssh exec timeout must cover the full wrapper budget so it never kills the ssh channel while the
 // remote wrapper/temp dir is still alive (cleanup would race the local timeout).
@@ -913,6 +939,7 @@ async function runRealAir1Scenario(browser, origin, dpr, realCrAir1B64, m0aFirst
       // A. Real committed offline-compiler artifact clash-royale.air1 (6288 bytes, 11 templates, 28 slots)
       const crBytes = toBytes(crB64);
       const mText0 = window.__mountIR.measureTextProbe.count;
+      const mLazy0 = window.__mountIR.glyphAtlasState ? window.__mountIR.glyphAtlasState.lazyBakeMeasureTextCalls : 0;
       const mMount = window.mountIR(crBytes, [{ template: 'air1T0', key: 'crA', x: 20, y: 100 }], {
         dpr: window.devicePixelRatio,
         air1Options: { templateIndices: [0], names: ['air1T0'] },
@@ -972,12 +999,19 @@ async function runRealAir1Scenario(browser, origin, dpr, realCrAir1B64, m0aFirst
       const boxCheck = window.__mountIR.verifyLogicalBoxes(indep);
       await window.__mountIR.runNextRafFrame('real-air1-cr-after-update');
       const lastFrame = window.__mountIR.renderer.state.lastFrame;
-      // M252: the generic ASCII glyph atlas is rasterized on the first (cold) mountIR, which calls
-      // Canvas2D measureText for the atlas advance bake. Exclude that one-time engine/atlas bake
-      // from the runtime text-measurement delta and disclose it separately.
+      // M252/M262-R2: glyph atlas rasterization calls Canvas2D measureText — the one-time
+      // first-mount subset bake inside mountIR, plus one measureText per glyph lazily baked when
+      // a slot update introduces a character outside that subset (e.g. '7'/'12' after {'0'}).
+      // Both are honest one-time rasterization costs, disclosed separately and excluded from the
+      // runtime text-measurement residual; the gate requires raw - mountBake - lazyDelta === 0.
       const glyphAtlasBake = (mMount && mMount.info && mMount.info.kernelPathEvidence
         && mMount.info.kernelPathEvidence.glyphAtlasBakeMeasureTextCallsDuringMountIR) || 0;
       const measureTextRawDelta = window.__mountIR.measureTextProbe.count - mText0;
+      const glyphAtlasLazyBakeTotal = window.__mountIR.glyphAtlasState
+        ? window.__mountIR.glyphAtlasState.lazyBakeMeasureTextCalls
+        : 0;
+      const glyphAtlasLazyBakeDelta = glyphAtlasLazyBakeTotal - mLazy0;
+      const accountingResidual = measureTextRawDelta - glyphAtlasBake - glyphAtlasLazyBakeDelta;
       results.clashRoyaleAir1 = {
         inputByteLength: crBytes.byteLength,
         magic: Array.from(crBytes.subarray(0, 4)).map((b) => String.fromCharCode(b)).join(''),
@@ -991,9 +1025,12 @@ async function runRealAir1Scenario(browser, origin, dpr, realCrAir1B64, m0aFirst
         mountedSlotCount: comp.compiled.air1Source.slotCount,
         measuredSlotOffsets: slots.map((s) => ({ name: s.name, type: s.type, targetByteOffset: s.targetByteOffset })),
         drawCallsAfterUpdateFrame: lastFrame ? lastFrame.drawCallsTotal : null,
-        measureTextDeltaDuringMountAndUpdates: measureTextRawDelta - glyphAtlasBake,
+        measureTextDeltaDuringMountAndUpdates: accountingResidual,
         measureTextDeltaDuringMountAndUpdatesRaw: measureTextRawDelta,
         glyphAtlasBakeMeasureTextCallsDuringMount: glyphAtlasBake,
+        glyphAtlasLazyBakeMeasureTextCallsDelta: glyphAtlasLazyBakeDelta,
+        glyphAtlasLazyBakeMeasureTextCallsTotal: glyphAtlasLazyBakeTotal,
+        glyphAtlasAccountingConsistent: accountingResidual >= 0,
         updates,
         boxesOk: boxCheck.ok,
         maxAbsDiffPx: boxCheck.maxAbsDiffPx,
@@ -1135,7 +1172,7 @@ function computePostChecks(results) {
     checks.push({ name: `dpr${d}.hudAndHandVisiblePixels`, pass: e.hudVisibilityProbe.hudVisible && e.hudVisibilityProbe.handVisible, value: true });
     const air1 = results.realAir1[d].clashRoyaleAir1;
     checks.push({ name: `dpr${d}.realM27Air1LoadedAndSlotsWrittenAtM27Offsets`, pass: air1.magic === 'AIR1' && air1.packageTemplateCount === 11 && air1.updates.length >= 4 && air1.updates.every((u) => u.tier === 1 && (u.exactM27OffsetWrite || u.nonZeroContentId || u.fieldAtM27Offset !== undefined)), value: { byteLength: air1.inputByteLength, templateCount: air1.packageTemplateCount, slotsUpdated: air1.updates.length } });
-    checks.push({ name: `dpr${d}.realM27Air1BoxesIndependentOk`, pass: air1.boxesOk === true && air1.maxAbsDiffPx <= 0.01 && air1.measureTextDeltaDuringMountAndUpdates === 0, value: air1.maxAbsDiffPx });
+    checks.push({ name: `dpr${d}.realM27Air1BoxesIndependentOk`, pass: air1.boxesOk === true && air1.maxAbsDiffPx <= 0.01 && air1.measureTextDeltaDuringMountAndUpdates === 0 && air1.glyphAtlasAccountingConsistent !== false, value: air1.maxAbsDiffPx });
   }
   const kt = results.kernelStepTeeth;
   checks.push({ name: 'kernelStepWrapperTeethSyntheticWasmDelta1', pass: Boolean(kt && kt.ok && kt.kernelStepWrappedCallDelta === 1), value: kt });

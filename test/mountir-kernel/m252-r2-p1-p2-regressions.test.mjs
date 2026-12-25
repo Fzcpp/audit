@@ -676,7 +676,11 @@ test('M252-R2 P2-2: deferred glyph atlas updates probe counts; report shows meas
     assert.equal(page.glyphAtlasState.builtAt, 'first-mountIR');
     assert.ok(page.glyphAtlasState.bakeMeasureTextCalls > 0);
     assert.equal(page.state.prototypeBuildMeasureTextCalls, page.glyphAtlasState.bakeMeasureTextCalls, 'atlasBuildMeasureTextCallsOnceAtInit is populated after lazy atlas build');
-    assert.ok(page.state.prototypeBuildMeasureTextCalls >= 90, `ASCII atlas bake should measure ~95 glyphs, got ${page.state.prototypeBuildMeasureTextCalls}`);
+    // M262: the first mount bakes only the glyph subset it actually uses. The HUD preset uses
+    // exactly '0','1','2','3','5',':' (6 glyphs) — assert that exact subset count, not ~95.
+    assert.equal(page.glyphAtlasState.initialSubsetGlyphCount, 6, `HUD subset bake should cover exactly 6 glyphs, got ${page.glyphAtlasState.initialSubsetGlyphCount}`);
+    assert.equal(page.state.prototypeBuildMeasureTextCalls, 6, `HUD subset bake should measure exactly 6 glyphs, got ${page.state.prototypeBuildMeasureTextCalls}`);
+    assert.equal(page.glyphAtlasState.bakedGlyphCount, 6);
     assert.equal(kp.measureTextCallsDuringMountIR, page.glyphAtlasState.bakeMeasureTextCalls);
     assert.equal(kp.measureTextCallsDuringMountIRExcludingGlyphAtlasBake, 0, 'HUD mount itself measures 0 text beyond the one-time atlas bake');
     assert.equal(kp.glyphAtlasBakeMeasureTextCallsDuringMountIR, page.glyphAtlasState.bakeMeasureTextCalls);

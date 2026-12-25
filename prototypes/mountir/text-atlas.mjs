@@ -1,7 +1,12 @@
 // ASCII bitmap glyph atlas layout + precomputed advance table.
-// measureText is used ONLY once per charset char inside buildGlyphAtlas() (init time) to bake
-// advances; layoutTextQuads() and every updateSlot('...', text) path use pure table lookups and
-// integer arithmetic with zero measureText / layout-kernel calls.
+// measureText is used ONLY when a glyph is baked into the atlas (once per baked glyph);
+// layoutTextQuads() and every updateSlot('...', text) path use pure table lookups and
+// integer arithmetic with zero measureText / layout-kernel calls for already-baked glyphs.
+// M262: the first mount bakes only the glyph subset actually used by that mount
+// (collectUsedGlyphCodePoints); glyphs that appear later are baked lazily, one measureText
+// each, via bakeGlyphsIntoAtlas(). Slot index, grid layout and UVs are a pure function of
+// the code point, so a subset/lazily baked glyph lands in exactly the same cell with
+// exactly the same pixels as a full-charset bake.
 
 export const ATLAS_FIRST_CODE = 0x20;
 export const ATLAS_LAST_CODE = 0x7e;
@@ -27,6 +32,65 @@ export function glyphSlotIndex(codePoint) {
   return codePoint - ATLAS_FIRST_CODE;
 }
 
+export function glyphCellOrigin(slotIndex) {
+  const col = slotIndex % ATLAS_COLS;
+  const row = Math.floor(slotIndex / ATLAS_COLS);
+  return { col, row, x: col * ATLAS_CELL_W, y: row * ATLAS_CELL_H };
+}
+
+function collectTextCodePoints(text, into) {
+  const str = String(text);
+  for (let i = 0; i < str.length; i += 1) {
+    const code = str.charCodeAt(i);
+    if (glyphSlotIndex(code) >= 0) into.add(code);
+  }
+}
+
+export function collectUsedGlyphCodePoints(bundle, instancesData) {
+  const used = new Set();
+  if (bundle && typeof bundle === 'object' && bundle.templates && typeof bundle.templates === 'object') {
+    for (const name of Object.keys(bundle.templates)) {
+      const compiled = bundle.templates[name];
+      if (!compiled || !Array.isArray(compiled.nodes)) continue;
+      for (const node of compiled.nodes) {
+        if (!node || node.kind !== 'text' || node.prototypeTextBlock) continue;
+        if (typeof node.text === 'string' && node.text) collectTextCodePoints(node.text, used);
+        const slots = Array.isArray(node.slots) ? node.slots : [];
+        for (const slot of slots) {
+          if (slot && slot.type === 'text' && typeof slot.initialValue === 'string' && slot.initialValue) {
+            collectTextCodePoints(slot.initialValue, used);
+          }
+        }
+      }
+    }
+  }
+  if (Array.isArray(instancesData)) {
+    for (const item of instancesData) {
+      if (!item || typeof item !== 'object') continue;
+      const slots = item.slots && typeof item.slots === 'object' ? item.slots : null;
+      if (!slots) continue;
+      const templateName = item.template || item.templateName || item.name;
+      const compiled = templateName && bundle && bundle.templates ? bundle.templates[templateName] : null;
+      const textSlots = new Map();
+      if (compiled && Array.isArray(compiled.slots)) {
+        for (const sd of compiled.slots) if (sd && sd.type === 'text') textSlots.set(sd.name, sd);
+      }
+      for (const name of Object.keys(slots)) {
+        if (textSlots.size > 0 && !textSlots.has(name)) continue;
+        const value = slots[name];
+        if (typeof value === 'string' && value) collectTextCodePoints(value, used);
+      }
+    }
+  }
+  return used;
+}
+
+export function collectTextGlyphCodePoints(text) {
+  const used = new Set();
+  if (typeof text === 'string' && text) collectTextCodePoints(text, used);
+  return used;
+}
+
 export function glyphUvRect(slotIndex) {
   if (!Number.isInteger(slotIndex) || slotIndex < 0 || slotIndex >= ATLAS_GLYPH_COUNT) {
     throw new RangeError(`glyphUvRect: slotIndex out of range: ${slotIndex}`);
@@ -46,6 +110,7 @@ export function createFallbackGlyphMetrics() {
   for (let i = 0; i < advances.length; i += 1) advances[i] = ATLAS_FONT_SIZE * FALLBACK_ADVANCE_EM;
   return {
     advances,
+    bakedSlots: new Uint8Array(ATLAS_GLYPH_COUNT),
     fontSize: ATLAS_FONT_SIZE,
     cellW: ATLAS_CELL_W,
     cellH: ATLAS_CELL_H,
@@ -80,7 +145,7 @@ export function layoutTextQuads(text, layout, glyphMetrics) {
   if (align === 'left') startX = box[0];
   else if (align === 'right') startX = box[0] + box[2] - (maxChars > 0 ? stepX * (maxChars - 1) + quadW : 0);
   else startX = box[0] + (box[2] - (maxChars > 0 ? stepX * (maxChars - 1) + quadW : 0)) / 2;
-  const startY = box[1] + (box[3] - quadH) / 2;
+  let startY = box[1] + (box[3] - quadH) / 2;
   startX = Math.round(startX);
   startY = Math.round(startY);
 
@@ -107,7 +172,38 @@ export function layoutTextQuads(text, layout, glyphMetrics) {
   return { quads, drawnCount: count, advance: count > 0 ? (count - 1) * stepX : 0 };
 }
 
-export function buildGlyphAtlas() {
+function configureAtlasContext(ctx) {
+  ctx.font = ATLAS_FONT;
+  ctx.fillStyle = '#ffffff';
+  ctx.textBaseline = 'alphabetic';
+  ctx.textAlign = 'center';
+}
+
+export function bakeGlyphsIntoAtlas(ctx, metrics, codePoints) {
+  if (!ctx) throw new Error('bakeGlyphsIntoAtlas: 2D context is required');
+  if (!metrics || !metrics.advances) throw new Error('bakeGlyphsIntoAtlas: glyph metrics table is required');
+  configureAtlasContext(ctx);
+  const baked = [];
+  let measureTextCalls = 0;
+  for (const codePoint of codePoints) {
+    const slotIndex = glyphSlotIndex(codePoint);
+    if (slotIndex < 0 || (metrics.bakedSlots && metrics.bakedSlots[slotIndex])) continue;
+    const ch = String.fromCharCode(codePoint);
+    measureTextCalls += 1;
+    const measured = ctx.measureText(ch);
+    metrics.advances[slotIndex] = measured.width;
+    const origin = glyphCellOrigin(slotIndex);
+    const cx = origin.x + ATLAS_CELL_W / 2;
+    const baselineY = origin.y + ATLAS_CELL_H / 2 + ATLAS_FONT_SIZE * 0.35;
+    ctx.fillText(ch, cx, baselineY);
+    if (metrics.bakedSlots) metrics.bakedSlots[slotIndex] = 1;
+    baked.push(slotIndex);
+  }
+  metrics.measureTextCallsAtBuild = (metrics.measureTextCallsAtBuild || 0) + measureTextCalls;
+  return { bakedSlots: baked, measureTextCalls };
+}
+
+export function buildGlyphAtlas(codePoints) {
   if (typeof document === 'undefined') throw new Error('buildGlyphAtlas requires a browser document');
   const canvas = document.createElement('canvas');
   canvas.width = ATLAS_WIDTH;
@@ -115,33 +211,16 @@ export function buildGlyphAtlas() {
   const ctx = canvas.getContext('2d', { willReadFrequently: false });
   if (!ctx) throw new Error('2D context unavailable for glyph atlas');
   ctx.clearRect(0, 0, ATLAS_WIDTH, ATLAS_HEIGHT);
-  ctx.font = ATLAS_FONT;
-  ctx.fillStyle = '#ffffff';
-  ctx.textBaseline = 'alphabetic';
-  ctx.textAlign = 'center';
-
-  const advances = new Float64Array(ATLAS_GLYPH_COUNT);
-  let measureTextCalls = 0;
-  for (let i = 0; i < ATLAS_CHARSET.length; i += 1) {
-    const ch = ATLAS_CHARSET[i];
-    measureTextCalls += 1;
-    const metrics = ctx.measureText(ch);
-    advances[i] = metrics.width;
-    const col = i % ATLAS_COLS;
-    const row = Math.floor(i / ATLAS_COLS);
-    const cx = col * ATLAS_CELL_W + ATLAS_CELL_W / 2;
-    const baselineY = row * ATLAS_CELL_H + ATLAS_CELL_H / 2 + ATLAS_FONT_SIZE * 0.35;
-    ctx.fillText(ch, cx, baselineY);
-  }
-  return {
-    canvas,
-    metrics: {
-      advances,
-      fontSize: ATLAS_FONT_SIZE,
-      cellW: ATLAS_CELL_W,
-      cellH: ATLAS_CELL_H,
-      measureTextCallsAtBuild: measureTextCalls,
-      source: `canvas-2d-rasterized-ascii (${ATLAS_FONT})`,
-    },
+  const metrics = {
+    advances: new Float64Array(ATLAS_GLYPH_COUNT),
+    bakedSlots: new Uint8Array(ATLAS_GLYPH_COUNT),
+    fontSize: ATLAS_FONT_SIZE,
+    cellW: ATLAS_CELL_W,
+    cellH: ATLAS_CELL_H,
+    measureTextCallsAtBuild: 0,
+    source: `canvas-2d-rasterized-ascii (${ATLAS_FONT})`,
   };
+  const subset = codePoints ? [...codePoints].sort((a, b) => a - b) : ATLAS_CHARSET.map((_, i) => ATLAS_FIRST_CODE + i);
+  const { measureTextCalls } = bakeGlyphsIntoAtlas(ctx, metrics, subset);
+  return { canvas, metrics, ctx, measureTextCalls };
 }
