@@ -167,7 +167,25 @@ function readString(text, start) {
   throw new SelectorSyntaxError('Unterminated string literal', start);
 }
 
+function assertValidIdentStart(text, start) {
+  if (text[start] === '\\') return;
+  let p = start;
+  if (text[p] === '-') {
+    if (text[p + 1] === '-') return;
+    p += 1;
+    if (text[p] === '\\') return;
+  }
+  const ch = text[p];
+  if (ch >= '0' && ch <= '9') {
+    throw new SelectorSyntaxError('Identifier cannot start with a digit; escape it (e.g. \\3x)', start);
+  }
+  if (!ch || !(isIdentStartChar(ch) || ch === '-')) {
+    throw new SelectorSyntaxError('Expected identifier', start);
+  }
+}
+
 function readIdent(text, start) {
+  assertValidIdentStart(text, start);
   let raw = '';
   let i = start;
   while (i < text.length) {
@@ -611,7 +629,7 @@ function parseSelectorInternal(selectorText, depth) {
 }
 
 export function parseSelector(selectorText, options = {}) {
-  const depth = Number.isInteger(options.depth) ? options.depth : 0;
+  const depth = Number.isInteger(options && options.depth) ? options.depth : 0;
   if (depth > MAX_SELECTOR_DEPTH) {
     throw new SelectorUnsupportedError(`Selector nesting exceeds maximum depth ${MAX_SELECTOR_DEPTH}`, 'nesting-depth');
   }
