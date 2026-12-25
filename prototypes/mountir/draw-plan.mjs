@@ -22,6 +22,13 @@ import {
   packRingInstance,
   packGradientInstance,
   makeBatchKey,
+  snapFillRect,
+  normalizeRadii,
+  normalizeColor,
+  computeRingGeometry,
+  frameRect,
+  primParam,
+  IDENTITY_LINEAR,
 } from './batch/instance-layout.mjs';
 import { InstancePool } from './batch/instance-pool.mjs';
 import { mergeDirtyRanges } from '../../src/ir/slots.mjs';
@@ -74,29 +81,206 @@ function assertPoolByteRange(byteOffset, byteLength) {
   }
 }
 
+const R01_FLOAT = V_OFFSETS.R01 / 4;
+const R23_FLOAT = V_OFFSETS.R23 / 4;
+const INSETS_FLOAT = V_OFFSETS.INSETS / 4;
+const HR01_FLOAT = V_OFFSETS.HR01 / 4;
+const HR23_FLOAT = V_OFFSETS.HR23 / 4;
+const HOLE_FLOAT = V_OFFSETS.HOLE_COV_PARAM / 4;
+
+function writeGlyphInstanceAt(out, base, quadRect, color, opacity, glyphIndex) {
+  out.fill(0, base, base + V_FLOATS);
+  out[base] = quadRect[0];
+  out[base + 1] = quadRect[1];
+  out[base + 2] = quadRect[2];
+  out[base + 3] = quadRect[3];
+  out[base + 4] = 1;
+  out[base + 7] = 1;
+  out[base + OPACITY_FLOAT] = opacity;
+  out[base + PRIM_FLOAT] = PRIM_MODE_GLYPH;
+  out[base + COLOR_FLOAT] = color[0];
+  out[base + COLOR_FLOAT + 1] = color[1];
+  out[base + COLOR_FLOAT + 2] = color[2];
+  out[base + COLOR_FLOAT + 3] = color[3];
+  out[base + HOLE_FLOAT] = 0;
+  out[base + HOLE_FLOAT + 1] = 0;
+  out[base + HOLE_FLOAT + 2] = 1;
+  out[base + HOLE_FLOAT + 3] = 0;
+  out[base + AUX0_FLOAT] = glyphIndex;
+}
+
 function buildGlyphInstance({ quadRect, color, opacity, glyphIndex }) {
   const inst = new Float32Array(V_FLOATS);
-  inst[0] = quadRect[0];
-  inst[1] = quadRect[1];
-  inst[2] = quadRect[2];
-  inst[3] = quadRect[3];
-  inst[4] = 1;
-  inst[7] = 1;
-  inst[10] = opacity;
-  inst[11] = PRIM_MODE_GLYPH;
-  inst[COLOR_FLOAT] = color[0];
-  inst[COLOR_FLOAT + 1] = color[1];
-  inst[COLOR_FLOAT + 2] = color[2];
-  inst[COLOR_FLOAT + 3] = color[3];
-  inst[36] = 0;
-  inst[37] = 0;
-  inst[38] = 1;
-  inst[39] = 0;
-  inst[AUX0_FLOAT] = glyphIndex;
+  writeGlyphInstanceAt(inst, 0, quadRect, color, opacity, glyphIndex);
   return inst;
 }
 
-export function computeTextSlotGeometry(node, glyphMetrics) {
+function writeInstanceHeaderAt(out, base, box, opacity, primMode) {
+  out[base] = box[0];
+  out[base + 1] = box[1];
+  out[base + 2] = box[2];
+  out[base + 3] = box[3];
+  out[base + 4] = IDENTITY_LINEAR[0];
+  out[base + 5] = IDENTITY_LINEAR[1];
+  out[base + 6] = IDENTITY_LINEAR[2];
+  out[base + 7] = IDENTITY_LINEAR[3];
+  out[base + OPACITY_FLOAT] = opacity;
+  out[base + PRIM_FLOAT] = primParam(primMode, 0);
+}
+
+function writeRadiiAt(out, base, floatOffset, first, second) {
+  const at = base + floatOffset;
+  out[at] = first[0];
+  out[at + 1] = first[1];
+  out[at + 2] = second[0];
+  out[at + 3] = second[1];
+}
+
+function writeColorAt(out, base, rgba) {
+  out[base + COLOR_FLOAT] = rgba[0];
+  out[base + COLOR_FLOAT + 1] = rgba[1];
+  out[base + COLOR_FLOAT + 2] = rgba[2];
+  out[base + COLOR_FLOAT + 3] = rgba[3];
+}
+
+function resolveRgba(color, label) {
+  if (Array.isArray(color) && color.length === 4) {
+    const c0 = color[0];
+    const c1 = color[1];
+    const c2 = color[2];
+    const c3 = color[3];
+    if (typeof c0 === 'number' && Number.isFinite(c0)
+      && typeof c1 === 'number' && Number.isFinite(c1)
+      && typeof c2 === 'number' && Number.isFinite(c2)
+      && typeof c3 === 'number' && Number.isFinite(c3)) {
+      return color;
+    }
+  }
+  return normalizeColor(color, label);
+}
+
+function writeResolvedRadiiAt(out, base, radii) {
+  if (typeof radii === 'number') {
+    if (Number.isFinite(radii)) {
+      const r = radii > 0 ? radii : 0;
+      const at = base + R01_FLOAT;
+      out[at] = r;
+      out[at + 1] = r;
+      out[at + 2] = r;
+      out[at + 3] = r;
+      out[at + 4] = r;
+      out[at + 5] = r;
+      out[at + 6] = r;
+      out[at + 7] = r;
+      return;
+    }
+    normalizeRadii(radii);
+    return;
+  }
+  if (Array.isArray(radii) && radii.length === 8) {
+    let numeric = true;
+    for (let i = 0; i < 8; i += 1) {
+      if (typeof radii[i] !== 'number') { numeric = false; break; }
+    }
+    if (numeric) {
+      const at = base + R01_FLOAT;
+      for (let i = 0; i < 8; i += 1) out[at + i] = radii[i];
+      return;
+    }
+  }
+  if (Array.isArray(radii) && radii.length === 4) {
+    let flat = null;
+    let ok = true;
+    for (let i = 0; i < 4; i += 1) {
+      const entry = radii[i];
+      if (typeof entry === 'number') {
+        if (!Number.isFinite(entry)) { ok = false; break; }
+        if (!flat) flat = new Array(8);
+        flat[i * 2] = entry;
+        flat[i * 2 + 1] = entry;
+      } else if (Array.isArray(entry) && entry.length === 2) {
+        if (typeof entry[0] !== 'number' || !Number.isFinite(entry[0]) || typeof entry[1] !== 'number' || !Number.isFinite(entry[1])) { ok = false; break; }
+        if (!flat) flat = new Array(8);
+        flat[i * 2] = entry[0];
+        flat[i * 2 + 1] = entry[1];
+      } else {
+        ok = false;
+        break;
+      }
+    }
+    if (ok && flat) {
+      const at = base + R01_FLOAT;
+      for (let i = 0; i < 8; i += 1) out[at + i] = flat[i];
+      return;
+    }
+  }
+  const pairs = normalizeRadii(radii);
+  writeRadiiAt(out, base, R01_FLOAT, pairs[0], pairs[1]);
+  writeRadiiAt(out, base, R23_FLOAT, pairs[2], pairs[3]);
+}
+
+function writeFillInstanceAt(out, base, { rect, radii = 0, color, opacity = 1, covPow = 1, axisAligned = true }) {
+  let box = null;
+  if (axisAligned === false && rect && rect.length === 4) {
+    const x = rect[0];
+    const y = rect[1];
+    const w = rect[2];
+    const h = rect[3];
+    if (typeof x === 'number' && Number.isFinite(x)
+      && typeof y === 'number' && Number.isFinite(y)
+      && typeof w === 'number' && Number.isFinite(w)
+      && typeof h === 'number' && Number.isFinite(h)) {
+      box = [x, y, x + w, y + h];
+    }
+  }
+  if (!box) box = snapFillRect(rect, radii, axisAligned).box;
+  out.fill(0, base, base + V_FLOATS);
+  writeInstanceHeaderAt(out, base, box, opacity, PRIM_MODE.FILL);
+  writeResolvedRadiiAt(out, base, radii);
+  writeColorAt(out, base, resolveRgba(color));
+  out[base + HOLE_FLOAT] = 0;
+  out[base + HOLE_FLOAT + 1] = 0;
+  out[base + HOLE_FLOAT + 2] = covPow;
+  out[base + HOLE_FLOAT + 3] = 0;
+}
+
+function writeRingInstanceAt(out, base, { rect, radii = 0, color, insets = 0, opacity = 1 }) {
+  const pairs = normalizeRadii(radii);
+  const rgba = normalizeColor(color);
+  const ring = computeRingGeometry(rect, pairs, insets);
+  const box = frameRect(rect);
+  out.fill(0, base, base + V_FLOATS);
+  writeInstanceHeaderAt(out, base, box, opacity, PRIM_MODE.RING);
+  writeColorAt(out, base, rgba);
+  writeRadiiAt(out, base, R01_FLOAT, pairs[0], pairs[1]);
+  writeRadiiAt(out, base, R23_FLOAT, pairs[2], pairs[3]);
+  for (let i = 0; i < 4; i += 1) out[base + INSETS_FLOAT + i] = ring.insets[i];
+  writeRadiiAt(out, base, HR01_FLOAT, ring.holeRadii[0], ring.holeRadii[1]);
+  writeRadiiAt(out, base, HR23_FLOAT, ring.holeRadii[2], ring.holeRadii[3]);
+  out[base + HOLE_FLOAT] = ring.holeOffset[0];
+  out[base + HOLE_FLOAT + 1] = ring.holeOffset[1];
+  out[base + HOLE_FLOAT + 2] = 1;
+  out[base + HOLE_FLOAT + 3] = 0;
+}
+
+function writeGradientInstanceAt(out, base, { rect, radii = 0, paramRow, opacity = 1, color }) {
+  if (!Number.isInteger(paramRow) || paramRow < 0) throw new RangeError(`paramRow must be a non-negative integer, got ${paramRow}`);
+  const pairs = normalizeRadii(radii);
+  const rgba = normalizeColor(color, 'gradient color');
+  const box = frameRect(rect);
+  out.fill(0, base, base + V_FLOATS);
+  writeInstanceHeaderAt(out, base, box, opacity, PRIM_MODE.GRADIENT);
+  writeColorAt(out, base, rgba);
+  writeRadiiAt(out, base, R01_FLOAT, pairs[0], pairs[1]);
+  writeRadiiAt(out, base, R23_FLOAT, pairs[2], pairs[3]);
+  out[base + HOLE_FLOAT] = 0;
+  out[base + HOLE_FLOAT + 1] = 0;
+  out[base + HOLE_FLOAT + 2] = 1;
+  out[base + HOLE_FLOAT + 3] = paramRow;
+}
+
+export function computeTextSlotGeometry(node, glyphMetrics, boxOverride) {
+  const box = boxOverride || node.box;
   const maxChars = node.maxChars || 1;
   const scale = node.fontSize / glyphMetrics.fontSize;
   const quadW = Math.round(glyphMetrics.cellW * scale);
@@ -108,10 +292,10 @@ export function computeTextSlotGeometry(node, glyphMetrics) {
   const stepX = Math.max(requestedStepX, quadW);
   const fixedQuadW = maxChars > 0 ? stepX * (maxChars - 1) + quadW : 0;
   let startX;
-  if (node.align === 'right') startX = node.box[0] + node.box[2] - fixedQuadW;
-  else if (node.align === 'center') startX = node.box[0] + (node.box[2] - fixedQuadW) / 2;
-  else startX = node.box[0];
-  const startY = node.box[1] + (node.box[3] - quadH) / 2;
+  if (node.align === 'right') startX = box[0] + box[2] - fixedQuadW;
+  else if (node.align === 'center') startX = box[0] + (box[2] - fixedQuadW) / 2;
+  else startX = box[0];
+  const startY = box[1] + (box[3] - quadH) / 2;
   const xs = new Int32Array(maxChars);
   const fixedPositions = node.align === 'left';
   for (let i = 0; i < maxChars; i += 1) {
@@ -129,32 +313,38 @@ export function computeTextSlotGeometry(node, glyphMetrics) {
   };
 }
 
-export function computeProgressBox(node, value) {
+export function computeProgressBox(node, value, boxOverride) {
+  const box = boxOverride || node.box;
   const rounded = Math.fround(value);
-  const fw = node.box[2] * rounded;
-  const x0 = node.box[0];
-  const y0 = node.box[1];
+  const fw = box[2] * rounded;
+  const x0 = box[0];
+  const y0 = box[1];
   const x1 = x0 + fw;
-  const y1 = y0 + node.box[3];
+  const y1 = y0 + box[3];
   return [x0, y0, x1, y1];
 }
 
-function buildKernelInstanceF32(item) {
+function writeKernelInstanceF32(out, base, item) {
   const node = item.node;
   const r = item.localRect;
   if (item.kindLabel === 'glyph') {
-    return buildGlyphInstance({ quadRect: r, color: node.textColor, opacity: item.opacity, glyphIndex: item.glyphIndex });
+    writeGlyphInstanceAt(out, base, r, node.textColor, item.opacity, item.glyphIndex);
+    return;
   }
+  const rect = [r[0], r[1], r[2] - r[0], r[3] - r[1]];
   if (item.kindLabel === 'prototypeTextBlock') {
-    return packFillInstance({ rect: [r[0], r[1], r[2] - r[0], r[3] - r[1]], radii: node.radii, color: node.textColor, opacity: item.opacity, axisAligned: false });
+    writeFillInstanceAt(out, base, { rect, radii: node.radii, color: node.textColor, opacity: item.opacity, axisAligned: false });
+    return;
   }
   if (item.kindLabel === 'ring') {
-    return packRingInstance({ rect: [r[0], r[1], r[2] - r[0], r[3] - r[1]], radii: node.radii, color: node.color, insets: node.insets, opacity: item.opacity });
+    writeRingInstanceAt(out, base, { rect, radii: node.radii, color: node.color, insets: node.insets, opacity: item.opacity });
+    return;
   }
   if (item.kindLabel === 'gradient') {
-    return packGradientInstance({ rect: [r[0], r[1], r[2] - r[0], r[3] - r[1]], radii: node.radii, paramRow: node.gradientRow, opacity: item.opacity, color: node.color });
+    writeGradientInstanceAt(out, base, { rect, radii: node.radii, paramRow: node.gradientRow, opacity: item.opacity, color: node.color });
+    return;
   }
-  return packFillInstance({ rect: [r[0], r[1], r[2] - r[0], r[3] - r[1]], radii: node.radii, color: node.color, opacity: item.opacity, axisAligned: false });
+  writeFillInstanceAt(out, base, { rect, radii: node.radii, color: node.color, opacity: item.opacity, axisAligned: false });
 }
 
 export function computeTextQuadsLocal(text, geometry) {
@@ -274,6 +464,7 @@ export class MountDrawPlan {
       compiled.runtimeTemplate = runtime.registry.get(compiled.templateId);
     }
     this.pool = new InstancePool(capacity);
+    this._kernelSpareSlotF32 = null;
     const dirtyCap = Math.max(8192, capacity * 32);
     this.dirtyOffsets = new Int32Array(dirtyCap);
     this.dirtyLengths = new Int32Array(dirtyCap);
@@ -306,6 +497,12 @@ export class MountDrawPlan {
   }
 
   _addPoolSlot(initialF32) {
+    const neededFloats = (this.pool.slotCount + 1) * V_FLOATS;
+    if (neededFloats > this.pool.slotF32.length) {
+      const grown = new Float32Array(Math.max(neededFloats, this.pool.slotF32.length * 2));
+      grown.set(this.pool.slotF32);
+      this.pool.slotF32 = grown;
+    }
     const slot = this.pool.addSlot(initialF32);
     if (this.pool.slotCount > this.pool.capacity) throw new Error('pool capacity exceeded');
     return slot;
@@ -344,6 +541,7 @@ export class MountDrawPlan {
 
   mount(instancesData, options = {}) {
     if (!Array.isArray(instancesData)) throw new TypeError('MountDrawPlan.mount: instancesData must be an array');
+    const deferPoolPacking = options && options.deferPoolPacking === true;
     const mounted = [];
     for (let i = 0; i < instancesData.length; i += 1) {
       const item = instancesData[i];
@@ -389,91 +587,105 @@ export class MountDrawPlan {
         translateDirty: false,
       };
 
-      for (const node of compiled.nodes) {
-        const parts = [];
-        if (node.kind === 'progress') {
-          const trackInst = packFillInstance({ rect: node.box, radii: node.radii, color: node.trackColor, opacity: node.opacity, axisAligned: false });
-          const fillRect = computeProgressBox(node, node.initialProgress);
-          const fillInst = packFillInstance({ rect: [fillRect[0], fillRect[1], fillRect[2] - fillRect[0], fillRect[3] - fillRect[1]], radii: node.radii, color: node.fillColor, opacity: node.opacity, axisAligned: false });
-          const trackSlot = this._addPoolSlot(trackInst);
-          const fillSlot = this._addPoolSlot(fillInst);
-          for (const [kindLabel, sIdx, rect] of [['track', trackSlot, [node.box[0], node.box[1], node.box[0] + node.box[2], node.box[1] + node.box[3]]], ['fill', fillSlot, fillRect]]) {
-            component.poolSlots.push(sIdx);
-            component.localRects.push(rect);
-            component.baseOpacities.push(node.opacity);
-            parts.push({ kindLabel, poolSlot: sIdx, node, localRect: rect });
-          }
-        } else if (node.kind === 'text') {
-          if (node.prototypeTextBlock) {
-            const inst = packFillInstance({ rect: node.box, radii: node.radii, color: node.textColor, opacity: node.opacity * 0.55 });
-            const sIdx = this._addPoolSlot(inst);
-            component.poolSlots.push(sIdx);
-            component.localRects.push(node.box.slice());
-            component.baseOpacities.push(node.opacity * 0.55);
-            parts.push({ kindLabel: 'prototypeTextBlock', poolSlot: sIdx, node, localRect: node.box.slice() });
-          } else {
-            const geometry = computeTextSlotGeometry(node, this.glyphMetrics);
-            const { quads } = computeTextQuadsLocal(node.text, geometry);
-            for (let q = 0; q < quads.length; q += 1) {
-              const inst = buildGlyphInstance({
-                quadRect: quads[q].rect,
-                color: node.textColor,
-                opacity: node.opacity,
-                glyphIndex: quads[q].glyphIndex,
-              });
+      if (!deferPoolPacking) {
+        for (const node of compiled.nodes) {
+          const parts = [];
+          if (node.kind === 'progress') {
+            const trackInst = packFillInstance({ rect: node.box, radii: node.radii, color: node.trackColor, opacity: node.opacity, axisAligned: false });
+            const fillRect = computeProgressBox(node, node.initialProgress);
+            const fillInst = packFillInstance({ rect: [fillRect[0], fillRect[1], fillRect[2] - fillRect[0], fillRect[3] - fillRect[1]], radii: node.radii, color: node.fillColor, opacity: node.opacity, axisAligned: false });
+            const trackSlot = this._addPoolSlot(trackInst);
+            const fillSlot = this._addPoolSlot(fillInst);
+            for (const [kindLabel, sIdx, rect] of [['track', trackSlot, [node.box[0], node.box[1], node.box[0] + node.box[2], node.box[1] + node.box[3]]], ['fill', fillSlot, fillRect]]) {
+              component.poolSlots.push(sIdx);
+              component.localRects.push(rect);
+              component.baseOpacities.push(node.opacity);
+              parts.push({ kindLabel, poolSlot: sIdx, node, localRect: rect });
+            }
+          } else if (node.kind === 'text') {
+            if (node.prototypeTextBlock) {
+              const inst = packFillInstance({ rect: node.box, radii: node.radii, color: node.textColor, opacity: node.opacity * 0.55 });
               const sIdx = this._addPoolSlot(inst);
               component.poolSlots.push(sIdx);
-              component.localRects.push(quads[q].rect.slice());
-              component.baseOpacities.push(node.opacity);
-              parts.push({ kindLabel: 'glyph', poolSlot: sIdx, node, localRect: quads[q].rect.slice(), quadIndex: q });
+              component.localRects.push(node.box.slice());
+              component.baseOpacities.push(node.opacity * 0.55);
+              parts.push({ kindLabel: 'prototypeTextBlock', poolSlot: sIdx, node, localRect: node.box.slice() });
+            } else {
+              const geometry = computeTextSlotGeometry(node, this.glyphMetrics);
+              const { quads } = computeTextQuadsLocal(node.text, geometry);
+              for (let q = 0; q < quads.length; q += 1) {
+                const inst = buildGlyphInstance({
+                  quadRect: quads[q].rect,
+                  color: node.textColor,
+                  opacity: node.opacity,
+                  glyphIndex: quads[q].glyphIndex,
+                });
+                const sIdx = this._addPoolSlot(inst);
+                component.poolSlots.push(sIdx);
+                component.localRects.push(quads[q].rect.slice());
+                component.baseOpacities.push(node.opacity);
+                parts.push({ kindLabel: 'glyph', poolSlot: sIdx, node, localRect: quads[q].rect.slice(), quadIndex: q });
+              }
             }
-          }
-        } else {
-          let inst;
-          if (node.kind === 'ring') {
-            inst = packRingInstance({ rect: node.box, radii: node.radii, color: node.color, insets: node.insets, opacity: node.opacity });
-          } else if (node.kind === 'gradient') {
-            inst = packGradientInstance({ rect: node.box, radii: node.radii, paramRow: node.gradientRow, opacity: node.opacity, color: node.color });
           } else {
-            inst = packFillInstance({ rect: node.box, radii: node.radii, color: node.color, opacity: node.opacity });
+            let inst;
+            if (node.kind === 'ring') {
+              inst = packRingInstance({ rect: node.box, radii: node.radii, color: node.color, insets: node.insets, opacity: node.opacity });
+            } else if (node.kind === 'gradient') {
+              inst = packGradientInstance({ rect: node.box, radii: node.radii, paramRow: node.gradientRow, opacity: node.opacity, color: node.color });
+            } else {
+              inst = packFillInstance({ rect: node.box, radii: node.radii, color: node.color, opacity: node.opacity });
+            }
+            const sIdx = this._addPoolSlot(inst);
+            component.poolSlots.push(sIdx);
+            component.localRects.push([node.box[0], node.box[1], node.box[0] + node.box[2], node.box[1] + node.box[3]]);
+            component.baseOpacities.push(node.opacity);
+            parts.push({ kindLabel: node.kind, poolSlot: sIdx, node, localRect: [node.box[0], node.box[1], node.box[0] + node.box[2], node.box[1] + node.box[3]] });
           }
-          const sIdx = this._addPoolSlot(inst);
-          component.poolSlots.push(sIdx);
-          component.localRects.push([node.box[0], node.box[1], node.box[0] + node.box[2], node.box[1] + node.box[3]]);
-          component.baseOpacities.push(node.opacity);
-          parts.push({ kindLabel: node.kind, poolSlot: sIdx, node, localRect: [node.box[0], node.box[1], node.box[0] + node.box[2], node.box[1] + node.box[3]] });
+          component.nodeParts.set(node.id, parts);
         }
-        component.nodeParts.set(node.id, parts);
-      }
 
-      const poolSlotToPart = new Map();
-      for (const id of component.nodeParts.keys()) {
-        const parts = component.nodeParts.get(id);
-        for (const p of parts) poolSlotToPart.set(p.poolSlot, p);
+        const poolSlotToPart = new Map();
+        for (const id of component.nodeParts.keys()) {
+          const parts = component.nodeParts.get(id);
+          for (const p of parts) poolSlotToPart.set(p.poolSlot, p);
+        }
       }
 
       for (const slotDef of compiled.slots) {
         const binding = { def: slotDef, name: slotDef.name, type: slotDef.type };
         if (slotDef.type === 'text') {
-          const parts = component.nodeParts.get(slotDef.nodeId) || [];
           const node = compiled.nodes[slotDef.nodeIndex];
           binding.node = node;
           binding.prototypeTextBlock = node.prototypeTextBlock;
-          binding.quadPoolSlots = parts.map((p) => p.poolSlot);
-          binding.geometry = computeTextSlotGeometry(node, this.glyphMetrics);
-          binding.glyphFloatOffsets = new Int32Array(binding.quadPoolSlots.map((slotNum) => slotNum * V_FLOATS + AUX0_FLOAT));
-          binding.scratchGlyphs = new Float32Array(node.maxChars || 1);
-          binding.blockSlot = parts.length > 0 ? parts[0].poolSlot : -1;
+          if (deferPoolPacking) {
+            binding.quadPoolSlots = [];
+            binding.glyphFloatOffsets = new Int32Array(0);
+            binding.scratchGlyphs = new Float32Array(node.maxChars || 1);
+            binding.blockSlot = -1;
+            if (node.prototypeTextBlock) binding.geometry = computeTextSlotGeometry(node, this.glyphMetrics);
+          } else {
+            const parts = component.nodeParts.get(slotDef.nodeId) || [];
+            binding.quadPoolSlots = parts.map((p) => p.poolSlot);
+            binding.geometry = computeTextSlotGeometry(node, this.glyphMetrics);
+            binding.glyphFloatOffsets = new Int32Array(binding.quadPoolSlots.map((slotNum) => slotNum * V_FLOATS + AUX0_FLOAT));
+            binding.scratchGlyphs = new Float32Array(node.maxChars || 1);
+            binding.blockSlot = parts.length > 0 ? parts[0].poolSlot : -1;
+          }
         } else if (slotDef.type === 'progress') {
-          const parts = component.nodeParts.get(slotDef.nodeId) || [];
-          const fillPart = parts.find((p) => p.kindLabel === 'fill');
           binding.node = compiled.nodes[slotDef.nodeIndex];
-          binding.fillPoolSlot = fillPart ? fillPart.poolSlot : -1;
+          if (deferPoolPacking) {
+            binding.fillPoolSlot = -1;
+          } else {
+            const parts = component.nodeParts.get(slotDef.nodeId) || [];
+            const fillPart = parts.find((p) => p.kindLabel === 'fill');
+            binding.fillPoolSlot = fillPart ? fillPart.poolSlot : -1;
+          }
         } else if (slotDef.type === 'state') {
           const rtTemplate = compiled.runtimeTemplate;
           const rtSlot = rtTemplate.slotMap.get(slotDef.name);
           binding.stateFieldIndex = rtSlot ? rtSlot.fieldIndex : null;
-          binding.targets = (slotDef.targets || []).map((t, ti) => {
+          binding.targets = deferPoolPacking ? [] : (slotDef.targets || []).map((t, ti) => {
             const targetParts = component.nodeParts.get(t.nodeId) || [];
             const rtFieldNames = t.fields.map((fn) => rtTemplate.fieldMap.get(fn).index);
             void ti;
@@ -484,26 +696,31 @@ export class MountDrawPlan {
             };
           });
         } else if (slotDef.type === 'visibility') {
-          const parts = component.nodeParts.get(slotDef.nodeId) || [];
-          const chosen = slotDef.nodeId ? parts : [];
-          const poolSlots = chosen.length ? chosen.map((p) => p.poolSlot) : component.poolSlots.slice();
-          binding.poolSlots = poolSlots;
-          binding.visibleOpacities = poolSlots.map((s) => {
-            const idx = component.poolSlots.indexOf(s);
-            const partNodes = [];
-            for (const [nid, parts] of component.nodeParts.entries()) {
-              void nid;
-              for (const pt of parts) if (pt.poolSlot === s) partNodes.push(pt.node);
-            }
-            const baseOp = component.baseOpacities[idx];
-            void partNodes;
-            return baseOp > 0 ? baseOp : (partNodes[0] ? partNodes[0].visibleOpacity : 1);
-          });
+          if (deferPoolPacking) {
+            binding.poolSlots = [];
+            binding.visibleOpacities = [];
+          } else {
+            const parts = component.nodeParts.get(slotDef.nodeId) || [];
+            const chosen = slotDef.nodeId ? parts : [];
+            const poolSlots = chosen.length ? chosen.map((p) => p.poolSlot) : component.poolSlots.slice();
+            binding.poolSlots = poolSlots;
+            binding.visibleOpacities = poolSlots.map((s) => {
+              const idx = component.poolSlots.indexOf(s);
+              const partNodes = [];
+              for (const [nid, parts] of component.nodeParts.entries()) {
+                void nid;
+                for (const pt of parts) if (pt.poolSlot === s) partNodes.push(pt.node);
+              }
+              const baseOp = component.baseOpacities[idx];
+              void partNodes;
+              return baseOp > 0 ? baseOp : (partNodes[0] ? partNodes[0].visibleOpacity : 1);
+            });
+          }
         }
         component.bindings.set(slotDef.name, binding);
       }
 
-      this._applyComponentTranslation(component, placement.offsetX, placement.offsetY, false);
+      if (!deferPoolPacking) this._applyComponentTranslation(component, placement.offsetX, placement.offsetY, false);
 
       const initialOverrides = item.slots && typeof item.slots === 'object' ? item.slots : null;
       for (const slotDef of compiled.slots) {
@@ -516,17 +733,17 @@ export class MountDrawPlan {
             const sRes = updateTextSlot(this.runtime, handle, slotDef.name, initVal);
             if (sRes.tier !== 1) throw new Error(`initial text slot '${slotDef.name}' rejected at tier ${sRes.tier} (${sRes.reason})`);
             component.textValues.set(slotDef.name, initVal);
-            this._writeTextBinding(handle, component, binding, initVal, false);
+            if (!deferPoolPacking) this._writeTextBinding(handle, component, binding, initVal, false);
           } else if (slotDef.type === 'progress') {
             updateProgressSlot(this.runtime, handle, slotDef.name, initVal);
             component.progressValues.set(slotDef.name, initVal);
-            this._writeProgressBinding(component, binding, initVal, false);
+            if (!deferPoolPacking) this._writeProgressBinding(component, binding, initVal, false);
           } else if (slotDef.type === 'visibility') {
             updateVisibilitySlot(this.runtime, handle, slotDef.name, initVal);
-            this._writeVisibilityBinding(component, binding, initVal, false);
+            if (!deferPoolPacking) this._writeVisibilityBinding(component, binding, initVal, false);
           } else if (slotDef.type === 'state') {
             updateStateSlot(this.runtime, handle, slotDef.name, initVal);
-            this._projectStateBinding(component, binding);
+            if (!deferPoolPacking) this._projectStateBinding(component, binding);
           }
         }
       }
@@ -534,12 +751,12 @@ export class MountDrawPlan {
       this.components.push(component);
       this.handlesByKey.set(placement.key, component);
       this.handlesBySlotId.set(handle.slotId, component);
-      this._order = this.components.map((c) => c.poolSlots).flat();
-      this.orderDirty = true;
       this._needsInitialFullUpload = true;
       this.stats.mounts += 1;
       mounted.push({ handle, component });
     }
+    this._order = this.components.map((c) => c.poolSlots).flat();
+    this.orderDirty = true;
     this._syncOrderAndSegments();
     return mounted;
   }
@@ -705,8 +922,7 @@ export class MountDrawPlan {
 
   _writeProgressBinding(comp, binding, value, recordDirty = true) {
     const rounded = Math.fround(value);
-    const boxNode = binding.kernelBox ? { ...binding.node, box: binding.kernelBox } : binding.node;
-    const box = computeProgressBox(boxNode, rounded);
+    const box = computeProgressBox(binding.node, rounded, binding.kernelBox || undefined);
     const s = binding.fillPoolSlot;
     if (!Number.isInteger(s) || s < 0) throw new Error(`progress slot ${binding.def && binding.def.name} has invalid fillPoolSlot ${s}`);
     const baseF = s * V_FLOATS;
@@ -1115,8 +1331,6 @@ export class MountDrawPlan {
     if (!Array.isArray(drawItems)) throw new TypeError('applyKernelDrawList: drawItems must be an array');
     const prevSlotF32 = this.pool.slotF32;
     const oldSlotCount = this.pool.slotCount;
-    const neededCap = Math.max(drawItems.length, this.pool.capacity, 16);
-    const nextSlotF32 = new Float32Array(neededCap * V_FLOATS);
 
     const perComp = new Map();
     for (const item of drawItems) {
@@ -1124,6 +1338,16 @@ export class MountDrawPlan {
       if (!list) { list = []; perComp.set(item.compKey, list); }
       list.push(item);
     }
+
+    let newSlotCount = 0;
+    for (const comp of this.components) {
+      const items = perComp.get(comp.key);
+      if (items) newSlotCount += items.length;
+    }
+    const neededFloats = Math.max(newSlotCount, 16) * V_FLOATS;
+    let nextSlotF32 = this._kernelSpareSlotF32;
+    this._kernelSpareSlotF32 = null;
+    if (!nextSlotF32 || nextSlotF32.length !== neededFloats) nextSlotF32 = new Float32Array(neededFloats);
 
     let cursor = 0;
     for (const comp of this.components) {
@@ -1136,20 +1360,19 @@ export class MountDrawPlan {
         const item = items[k];
         const poolSlot = cursor;
         cursor += 1;
-        const inst = buildKernelInstanceF32(item);
-        nextSlotF32.set(inst, poolSlot * V_FLOATS);
+        writeKernelInstanceF32(nextSlotF32, poolSlot * V_FLOATS, item);
         slots.push(poolSlot);
-        localRects.push(item.localRect.slice());
+        const localRect = item.localRect.slice();
+        localRects.push(localRect);
         baseOps.push(item.baseOpacity !== undefined ? item.baseOpacity : item.opacity);
         if (!partsByNode.has(item.nodeId)) partsByNode.set(item.nodeId, []);
-        partsByNode.get(item.nodeId).push({ kindLabel: item.kindLabel, poolSlot, node: item.node, localRect: item.localRect.slice(), quadIndex: item.quadIndex });
+        partsByNode.get(item.nodeId).push({ kindLabel: item.kindLabel, poolSlot, node: item.node, localRect, quadIndex: item.quadIndex });
       }
       comp.poolSlots = slots;
       comp.localRects = localRects;
       comp.baseOpacities = baseOps;
       comp.nodeParts = partsByNode;
     }
-    const newSlotCount = cursor;
 
     this.pool.slotF32 = nextSlotF32;
     try {
@@ -1160,12 +1383,19 @@ export class MountDrawPlan {
           if (!binding) continue;
           if (slotDef.type === 'text') {
             const parts = comp.nodeParts.get(slotDef.nodeId) || [];
-            binding.quadPoolSlots = parts.map((p) => p.poolSlot);
-            binding.glyphFloatOffsets = new Int32Array(binding.quadPoolSlots.map((s) => s * V_FLOATS + AUX0_FLOAT));
-            binding.blockSlot = binding.quadPoolSlots.length > 0 ? binding.quadPoolSlots[0] : -1;
+            const quadSlots = new Array(parts.length);
+            const floatOffsets = new Int32Array(parts.length);
+            for (let pi = 0; pi < parts.length; pi += 1) {
+              const s = parts[pi].poolSlot;
+              quadSlots[pi] = s;
+              floatOffsets[pi] = s * V_FLOATS + AUX0_FLOAT;
+            }
+            binding.quadPoolSlots = quadSlots;
+            binding.glyphFloatOffsets = floatOffsets;
+            binding.blockSlot = quadSlots.length > 0 ? quadSlots[0] : -1;
             if (!binding.prototypeTextBlock) {
               const box = binding.kernelBox || binding.node.box;
-              binding.geometry = computeTextSlotGeometry({ ...binding.node, box }, this.glyphMetrics);
+              binding.geometry = computeTextSlotGeometry(binding.node, this.glyphMetrics, box);
               const curText = comp.textValues.get(slotDef.name);
               if (typeof curText === 'string') this._writeTextBinding(comp.handle, comp, binding, curText, false);
             }
@@ -1182,7 +1412,7 @@ export class MountDrawPlan {
               ? comp.progressValues.get(slotDef.name)
               : binding.node.initialProgress;
             if (binding.fillPoolSlot >= 0) {
-              const box = computeProgressBox({ ...binding.node, box: kernelBox }, curP);
+              const box = computeProgressBox(binding.node, curP, kernelBox);
               const s = binding.fillPoolSlot;
               const baseF = s * V_FLOATS;
               nextSlotF32[baseF] = box[0];
@@ -1225,11 +1455,14 @@ export class MountDrawPlan {
       this._needsInitialFullUpload = false;
       this.pool.fullRepack = true;
     } else {
+      const oldFloats = oldSlotCount * V_FLOATS;
+      const newFloats = newSlotCount * V_FLOATS;
       const scanLimit = Math.max(oldSlotCount, newSlotCount) * V_FLOATS;
       const intervals = [];
       let runStart = -1;
       for (let i = 0; i < scanLimit; i += 1) {
-        const differs = i >= newSlotCount * V_FLOATS || !Object.is(prevSlotF32[i], nextSlotF32[i]);
+        const prevVal = i < oldFloats ? prevSlotF32[i] : 0;
+        const differs = i >= newFloats || !Object.is(prevVal, nextSlotF32[i]);
         if (differs && runStart < 0) runStart = i;
         if (!differs && runStart >= 0) {
           intervals.push([Math.floor(runStart / 4) * 16, Math.ceil(i / 4) * 16]);
@@ -1245,6 +1478,7 @@ export class MountDrawPlan {
     }
     this.stats.geometryUpdates += 1;
     this._syncOrderAndSegments();
+    this._kernelSpareSlotF32 = prevSlotF32 !== nextSlotF32 && prevSlotF32.length === neededFloats ? prevSlotF32 : null;
     return { slotCount: newSlotCount, previousSlotCount: oldSlotCount, dirtyRangeCount: this.dirtyCount };
   }
 
