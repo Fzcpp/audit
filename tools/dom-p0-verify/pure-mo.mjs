@@ -1,12 +1,21 @@
 // Pure-JS MutationObserver model for the pure-js-bridge-core host.
 // Watches primitive mutations on pure-JS host nodes (`_children` array edits, `attrs`
-// property writes, `_classes` Set add/delete, `_text` data changes) on nodes that are
-// currently inside the observation root subtree. Queues records into a microtask queue
-// and flushes them as ONE batch per microtask checkpoint — matching Chrome's behavior
-// for:
+// property writes, `_classes` Set add/delete, `_id` stores, `_text` data changes) on
+// nodes that are currently inside the observation root subtree. Queues records into a
+// microtask queue and flushes them as ONE batch per microtask checkpoint — matching
+// Chrome's behavior for:
 //   - same-value setAttribute -> queues an attributes record
 //   - removeAttribute on absent attribute -> queues NO record
 //   - multiple mutations in one synchronous turn -> ONE callback batch
+// Host `id` is stored in the `_id` field (docs/05 §5.2.2), never in `attrs`; the
+// accessor installed by wrapId emits the equivalent `id` attributes record:
+//   - first write _id '' -> 'x'         : oldValue null (attribute absent)
+//   - write _id 'x' -> 'y'              : oldValue 'x'
+//   - remove _id 'x' -> '' (guarded clear): oldValue 'x'
+// Same-value writes never reach this observer: value-guards short-circuits
+// them (changed === false, no `_id`/`attrs` write), so pure-mo queues no
+// record — the documented D-ATTR-01 tradeoff (docs/05 §6.3.2). This file
+// must not synthesize records for writes the bridge did not make.
 
 export function createPureMutationObserver(ctx) {
   const state = {
@@ -53,15 +62,18 @@ export function createPureMutationObserver(ctx) {
 
   function notifyAttr(node, key, oldValue) {
     const k = String(key);
-    pushRecord({
+    const rec = {
       type: 'attributes',
       target: node,
       attributeName: k,
-      oldValue: oldValue === undefined ? null : String(oldValue),
       targetPath: pathOf(node),
       addedCount: 0,
       removedCount: 0,
-    });
+    };
+    // Absent-before records carry no oldValue key (Chrome trace omits it);
+    // a JS null sentinel must never be stringified into 'null'.
+    if (oldValue !== undefined && oldValue !== null) rec.oldValue = String(oldValue);
+    pushRecord(rec);
   }
 
   function wrapAttrs(node) {
@@ -185,6 +197,29 @@ export function createPureMutationObserver(ctx) {
     };
   }
 
+  // Host `id` storage: value-guards keeps the id value in `node._id` only
+  // (docs/05 §5.2.2), so the identity attribute is invisible to the attrs Proxy.
+  // Install an accessor over `_id` that mirrors Chrome's id attributes records:
+  // absent is represented by '' (host getAttribute('id') returns null then).
+  function wrapId(node) {
+    if (!node || typeof node !== 'object' || node.__moIdWrapped) return;
+    if (node.nodeType !== 1) return;
+    node.__moIdWrapped = true;
+    let val = node._id === undefined || node._id === null ? '' : String(node._id);
+    Object.defineProperty(node, '_id', {
+      configurable: true,
+      enumerable: true,
+      get() { return val; },
+      set(v) {
+        const next = v === undefined || v === null ? '' : String(v);
+        const prev = val;
+        val = next;
+        if (prev === '' && next === '') return;
+        notifyAttr(node, 'id', prev === '' ? null : prev);
+      },
+    });
+  }
+
   function wrapText(node) {
     if (node.__moTextWrapped || node.nodeType !== 3) return;
     node.__moTextWrapped = true;
@@ -217,6 +252,7 @@ export function createPureMutationObserver(ctx) {
     wrapAttrs(node);
     wrapClasses(node);
     wrapChildren(node);
+    wrapId(node);
     wrapText(node);
     const kids = Array.isArray(node._children) ? node._children : [];
     for (const c of kids) ensureNodeObserved(c);
