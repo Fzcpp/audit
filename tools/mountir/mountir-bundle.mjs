@@ -11,6 +11,13 @@
 //     producer (tools/m1/formal-gate-producer.mjs) therefore rejects this bundle for formal M1
 //     purposes by design; that rejection is the honest outcome for this reference window.
 
+import {
+  buildBootPrewarmDisclosure,
+  readBootPrewarmRecordFromResults,
+  assertBootPrewarmBoundary,
+  assertBootPrewarmResultsCoverage,
+} from './boot-prewarm-manifest.mjs';
+
 export const MOUNTIR_MEASUREMENT_BUNDLE_SCHEMA_VERSION = 'audit-m1-measurement-bundle/1';
 export const MOUNTIR_MEASUREMENT_BUNDLE_KIND = 'audit-m1-measurement-bundle';
 export const MOUNTIR_REFERENCE_WINDOW_DECLARATION = '非独占参考窗（未持本机 .team/chrome.lock，非 M1 正式干净窗）；非正式达标窗，windowValid=false，不构成 M1 正式门报告。';
@@ -87,6 +94,13 @@ function readDprEvidence(results) {
     const rowT = requireNonNegativeNumber(cold.rowT, `results.dprEvidence[${dpr}].coldMount.rowT`);
     const wallToSettled = requireNonNegativeNumber(cold.wallToSettled, `results.dprEvidence[${dpr}].coldMount.wallToSettled`);
     const syncMs = requireNonNegativeNumber(cold.coldSyncMs, `results.dprEvidence[${dpr}].coldMount.coldSyncMs`);
+    // M252 engine-level boot prewarm (optional for legacy M35/M243 results; fail-closed if present
+    // but malformed or if its evidence shows any target/component-level prewarm at boot).
+    const bootPrewarmRecord = readBootPrewarmRecordFromResults(results, dpr);
+    if (bootPrewarmRecord) {
+      assertBootPrewarmBoundary(bootPrewarmRecord, `results.dprEvidence[${dpr}].bootPrewarm`);
+      requireNonNegativeNumber(bootPrewarmRecord.bootPrewarmMs, `results.dprEvidence[${dpr}].bootPrewarm.bootPrewarmMs`);
+    }
     const devicePixelRatio = requireFiniteNumber(vp.devicePixelRatio, `results.dprEvidence[${dpr}].viewportActual.devicePixelRatio`);
     if (Math.abs(devicePixelRatio - Number(dpr)) > 1e-6) {
       throw new Error(`buildMountirMeasurementBundle: DPR${dpr} readback mismatch: devicePixelRatio=${devicePixelRatio}`);
@@ -159,7 +173,15 @@ function readDprEvidence(results) {
     }
 
     perDpr[dpr] = {
-      cold: { samples, peakFrameMsWindow, rowT, wallToSettled, syncMs, mountTiming: cold.mountTiming || null },
+      cold: {
+        samples,
+        peakFrameMsWindow,
+        rowT,
+        wallToSettled,
+        syncMs,
+        mountTiming: cold.mountTiming || null,
+        kernelPathEvidence: isPlainObject(cold.kernelPathEvidence) ? cold.kernelPathEvidence : null,
+      },
       viewportActual: {
         devicePixelRatio,
         renderScale,
@@ -183,6 +205,7 @@ function readDprEvidence(results) {
       tierDelta,
       kernelEvidence,
       pageBoot: hub.pageBoot,
+      bootPrewarm: bootPrewarmRecord,
       pageErrorsCount: Array.isArray(ev.pageErrors) ? ev.pageErrors.length : null,
     };
   }
@@ -199,6 +222,9 @@ function readDprEvidence(results) {
 export function buildMountirMeasurementBundle(results, options = {}) {
   requireObject(results, 'results');
   const browserVersion = requireNonEmptyString(results.browserVersion, 'results.browserVersion');
+  // Fail-closed (M252-R2 P2-1): new-runner results (timingStart=mountIR-invocation) must carry a
+  // boot prewarm record per DPR; legacy results (no timingStart) still build with measured=false.
+  assertBootPrewarmResultsCoverage(results);
   const { kernelMode, perDpr } = readDprEvidence(results);
 
   const allFrameSamples = [...perDpr['1'].cold.samples, ...perDpr['2'].cold.samples];
@@ -211,11 +237,23 @@ export function buildMountirMeasurementBundle(results, options = {}) {
   const syncMsMax = round6(Math.max(perDpr['1'].cold.syncMs, perDpr['2'].cold.syncMs));
   const frameMsMax = round6(Math.max(rawRenderOnlyMax, syncMsMax));
   const syncMsSamples = [perDpr['1'].cold.syncMs, perDpr['2'].cold.syncMs].map(round6);
+  // M252 disclosure: engine-level boot prewarm is reported separately and never added to the
+  // cold-mount gate value; coldMount.frameMs.max stays conservative max(raw rAF samples, peak, syncMs).
+  const bootPrewarmDisclosure = buildBootPrewarmDisclosure({
+    perDpr: { 1: perDpr['1'].bootPrewarm, 2: perDpr['2'].bootPrewarm },
+  });
 
   const coldPerDpr = {};
   for (const dpr of DPR_KEYS) {
     const c = perDpr[dpr].cold;
     const renderOnlyMax = Math.max(c.peakFrameMsWindow, ...c.samples);
+    const kp = c.kernelPathEvidence;
+    const measureTextDuringMountIR = kp ? {
+      raw: typeof kp.measureTextCallsDuringMountIR === 'number' ? kp.measureTextCallsDuringMountIR : null,
+      excludingGlyphAtlasBake: typeof kp.measureTextCallsDuringMountIRExcludingGlyphAtlasBake === 'number' ? kp.measureTextCallsDuringMountIRExcludingGlyphAtlasBake : null,
+      glyphAtlasBake: typeof kp.glyphAtlasBakeMeasureTextCallsDuringMountIR === 'number' ? kp.glyphAtlasBakeMeasureTextCallsDuringMountIR : null,
+      glyphAtlasBuiltThisMount: kp.glyphAtlasBakedThisMount === true,
+    } : null;
     coldPerDpr[dpr] = {
       frameMs: {
         peak: round6(c.peakFrameMsWindow),
@@ -226,7 +264,9 @@ export function buildMountirMeasurementBundle(results, options = {}) {
       rowT: round6(c.rowT),
       wallToSettled: round6(c.wallToSettled),
       syncMs: round6(c.syncMs),
+      bootPrewarmMs: perDpr[dpr].bootPrewarm ? round6(perDpr[dpr].bootPrewarm.bootPrewarmMs) : null,
       mountTiming: c.mountTiming,
+      measureTextDuringMountIR,
     };
   }
   // The M1 gate reads coldMount.frameMs.max and cross-checks it against samples, so the conservative
@@ -251,6 +291,7 @@ export function buildMountirMeasurementBundle(results, options = {}) {
       rowT: 'tTrigger before mountIR -> performance.now() at end of rAF callback carrying peak frameMs (includes rAF alignment), max over DPR1/DPR2',
       wallToSettled: 'performance.now() - tTrigger at checkpoint after >=4 stable rAF frames with 0 bufferSubData uploads, confirmed by gl.finish() once, max over DPR1/DPR2',
       syncMs: 'coldSyncMs (mountIR synchronous wall time including first-frame submit), max over DPR1/DPR2; authoritative cold-mount <=20ms comparison',
+      bootPrewarm: 'engine-level boot prewarm (ES module graph load + engine byte fetch, wasm compile/instantiate, FontShaper/font open, WebGL2 context + shader compile/link, VAO shell + static quad VBO + 1x1 blank placeholder textures, engine init) completes before any mountIR call and is disclosed separately as disclosure.bootPrewarm.bootPrewarmMs; it is NOT counted toward the 20ms cold-mount gate; coldSyncMs starts at the real mountIR invocation and frameMs.max remains conservative max(raw frameMs samples, reported peak, syncMs max); the GPU instance buffer (ensureInstanceBuffer), 32-row param table texture (ensureParamTexture) and glyph-atlas rasterization are forbidden at boot and built inside the timed first mountIR (included in syncMs)',
     },
   };
 
@@ -395,9 +436,42 @@ export function buildMountirMeasurementBundle(results, options = {}) {
   } else {
     measured.push('[代码实证] prototype 页面未加载布局内核 wasm（kernel_step wrapper 0 次调用不代表 own kernel 路径）');
   }
+  if (bootPrewarmDisclosure.measured) {
+    const bootEvs = DPR_KEYS
+      .map((dpr) => bootPrewarmDisclosure.perDpr[dpr] && bootPrewarmDisclosure.perDpr[dpr].evidence)
+      .filter(Boolean);
+    const targetCallsAtBoot = bootEvs.reduce((sum, e) => sum
+      + (e.targetMountTreeCallsAtBoot || 0)
+      + (e.targetUpdateDeltaCallsAtBoot || 0)
+      + (e.targetAuditStepCallsAtBoot || 0)
+      + (e.targetStyleTextEncodeCallsAtBoot || 0)
+      + (e.glTargetDataUploadsAtBoot || 0), 0);
+    const forbiddenFlagsAtBoot = bootEvs.some((e) => e.targetTemplatesCompiledAtBoot === true
+      || e.targetDrawPlanConstructedAtBoot === true
+      || e.targetInstancePoolAllocatedAtBoot === true
+      || e.glyphAtlasBuiltAtBoot === true
+      || e.glInstanceBufferAllocatedAtBoot === true
+      || e.glParamTextureAllocatedAtBoot === true);
+    const bootGl = bootEvs.reduce((acc, e) => ({
+      bufferDataCalls: Math.max(acc.bufferDataCalls, e.glBufferDataCallsAtBoot || 0),
+      bufferDataBytes: Math.max(acc.bufferDataBytes, e.glBufferDataBytesAtBoot || 0),
+      instanceBufferBytes: Math.max(acc.instanceBufferBytes, e.glInstanceBufferBytesAtBoot || 0),
+      largeTexCalls: Math.max(acc.largeTexCalls, e.glTexImage2DLargeCallsAtBoot || 0),
+    }), { bufferDataCalls: 0, bufferDataBytes: 0, instanceBufferBytes: 0, largeTexCalls: 0 });
+    measured.push(
+      `[报告实测·非独占参考窗] engine-level boot prewarm（单列披露，不计入 20ms 冷挂载门；计时从 mountIR 调用开始）: DPR1=${bootPrewarmDisclosure.bootPrewarmMsPerDpr[1]}ms, DPR2=${bootPrewarmDisclosure.bootPrewarmMsPerDpr[2]}ms, performed=[${bootPrewarmDisclosure.performed.join(', ')}]; forbiddenPerformed=${bootPrewarmDisclosure.forbiddenPerformed.length}, targetCallsAtBoot=${targetCallsAtBoot}, forbiddenFlagsAtBoot=${forbiddenFlagsAtBoot}, glBufferDataCallsAtBoot=${bootGl.bufferDataCalls}, glBufferDataBytesAtBoot=${bootGl.bufferDataBytes}, glInstanceBufferBytesAtBoot=${bootGl.instanceBufferBytes}, glTexImage2DLargeCallsAtBoot=${bootGl.largeTexCalls}`,
+    );
+  }
+  const coldMt1 = coldPerDpr['1'].measureTextDuringMountIR;
+  if (coldMt1 && coldMt1.excludingGlyphAtlasBake !== null) {
+    measured.push(
+      `[报告实测] cold mount measureText excluding one-time glyph atlas bake: DPR1=${coldMt1.excludingGlyphAtlasBake} (raw=${coldMt1.raw}, glyph atlas bake=${coldMt1.glyphAtlasBake}, glyphAtlasBuiltThisMount=${coldMt1.glyphAtlasBuiltThisMount}); DPR2 excluding=${coldPerDpr['2'].measureTextDuringMountIR ? coldPerDpr['2'].measureTextDuringMountIR.excludingGlyphAtlasBake : 'n/a'} — the ASCII glyph atlas is built lazily inside the timed first mountIR and its bake measureText calls are excluded from the runtime text-measurement count`,
+    );
+  }
   const estimatedOrInference = [
     '[估算/推断] slotJsMs 为 K=100 同步连续更新批摊销单槽 JS 墙钟（批总耗时 ÷ 100，7 次重复/DPR）；非隔离页面 performance.now() 量化约 0.1ms，读数含量化噪声',
     '[估算/推断] tierCounts 映射：slotPatch←runtime Metrics.tierCounts.l1、componentLocal←l2、domFallback←l3（mountIR 原型无 DOM 适配器，l3 为 circuit fallback）、pinnedL3←pinnedComponents；数值为 DPR1+DPR2 600-burst delta 之和，逐 DPR 原始值见 disclosure.tierCountsSemantics.rawPerDpr',
+    '[估算/推断] engine-level boot prewarm（wasm compile/instantiate、FontShaper/font open、WebGL2 context+shader compile/link、module load、engine init）单列为 bootPrewarmMs，不计入 20ms 冷挂载门；冷挂载门仍以 syncMs 与保守 coldMount.frameMs.max=max(raw rAF 样本, peak, syncMs) 为准',
   ];
   const unverified = [
     '[未证实待验] M1 正式窗（windowValid=true / exclusiveWindow=true）未取得：本轮为非独占参考窗，未持 .team/chrome.lock，未走 M1 干净窗协议；本 bundle 不构成正式门报告',
@@ -410,6 +484,9 @@ export function buildMountirMeasurementBundle(results, options = {}) {
   }
   if (kernelMode !== 'own-rust') {
     unverified.push('[未证实待验] 非 own-rust 模式：kernelStep=0 不能作为 own kernel L1 路径证据');
+  }
+  if (!bootPrewarmDisclosure.measured) {
+    unverified.push('[未证实待验] 本 bundle 未记录 engine-level boot prewarm（旧结果兼容，disclosure.bootPrewarm.measured=false）；bootPrewarmMs 未测，仍不计入 20ms 冷挂载门');
   }
   const pageErrorCounts = DPR_KEYS.map((dpr) => perDpr[dpr].pageErrorsCount).filter((v) => typeof v === 'number');
   if (pageErrorCounts.some((n) => n > 0)) {
@@ -438,6 +515,7 @@ export function buildMountirMeasurementBundle(results, options = {}) {
       1: perDpr['1'].kernelEvidence,
       2: perDpr['2'].kernelEvidence,
     },
+    bootPrewarm: bootPrewarmDisclosure,
     window: {
       windowValid: false,
       exclusiveWindow: false,
@@ -510,7 +588,29 @@ export function renderMeasurementBundleMarkdown(bundle) {
   const d1 = bundle.disclosure.dprReadback['1'];
   const d2 = bundle.disclosure.dprReadback['2'];
   L.push(`| disclosure.dprReadback | DPR1 dpr=${d1.devicePixelRatio} scale=${d1.renderScale} backing=${d1.canvasBackingWidth}x${d1.canvasBackingHeight}; DPR2 dpr=${d2.devicePixelRatio} scale=${d2.renderScale} backing=${d2.canvasBackingWidth}x${d2.canvasBackingHeight} |`);
+  const bp = bundle.disclosure && bundle.disclosure.bootPrewarm;
+  const fmtBootMs = (v) => (v === null || v === undefined ? 'n/a（旧结果未记录）' : `${v} ms`);
+  if (bp) {
+    L.push(`| disclosure.bootPrewarm | includedIn20msGate=${bp.includedIn20msGate}（不计入 20ms 冷挂载门）, excludedFrom20msGate=${bp.excludedFrom20msGate}, measured=${bp.measured}, bootPrewarmMs=${fmtBootMs(bp.bootPrewarmMs)}（DPR1=${fmtBootMs(bp.bootPrewarmMsPerDpr['1'])} / DPR2=${fmtBootMs(bp.bootPrewarmMsPerDpr['2'])}） |`);
+  }
   L.push('');
+  if (bp) {
+    L.push('## 引擎级 boot prewarm 披露（单列，不计入 20ms 冷挂载门）');
+    L.push('');
+    L.push(`- 口径：${bp.boundary}`);
+    L.push(`- \`includedIn20msGate=${bp.includedIn20msGate}\`、\`excludedFrom20msGate=${bp.excludedFrom20msGate}\`、冷挂载计时起点 \`${bp.coldMountGateTimingStart}\`；\`coldMount.frameMs\` 仍为保守 max：${bp.coldMountFrameMsRule}`);
+    L.push(`- allowed（引擎级 boot 预热允许项）：${bp.allowed.join(', ')}`);
+    L.push(`- forbidden（boot 严禁的被测模板/组件级预热）：${bp.forbidden.join(', ')}`);
+    if (bp.measured) {
+      L.push(`- performed：${bp.performed.join(', ')}；measured bootPrewarmMs=${bp.bootPrewarmMs} ms（DPR1=${bp.bootPrewarmMsPerDpr['1']} / DPR2=${bp.bootPrewarmMsPerDpr['2']}）`);
+      const ev1 = (bp.perDpr['1'] && bp.perDpr['1'].evidence) || {};
+      L.push(`- boot GL 证据（DPR1）：glBufferDataCallsAtBoot=${ev1.glBufferDataCallsAtBoot}、glBufferDataBytesAtBoot=${ev1.glBufferDataBytesAtBoot}B（仅静态 quad VBO）、glInstanceBufferAllocatedAtBoot=${ev1.glInstanceBufferAllocatedAtBoot}、glInstanceBufferBytesAtBoot=${ev1.glInstanceBufferBytesAtBoot}B、glParamTextureAllocatedAtBoot=${ev1.glParamTextureAllocatedAtBoot}、glTexImage2DLargeCallsAtBoot=${ev1.glTexImage2DLargeCallsAtBoot}；GPU 实例缓冲与 32 行 param table 纹理在计时内首个 mountIR 分配`);
+      L.push(`- style/text encode 探针（DPR1）：${ev1.styleTextEncodeProbe}，boot 期调用=${ev1.targetStyleTextEncodeCallsAtBoot}；moduleLoadStageMeasured=${ev1.moduleLoadStageMeasured}（start=${ev1.moduleLoadStartSource}）；evidenceComplete=${bp.perDpr['1'] ? bp.perDpr['1'].evidenceComplete : 'n/a'}`);
+    } else {
+      L.push('- measured=false：本 bundle 来自未记录 boot prewarm 的旧结果，未编造 bootPrewarmMs');
+    }
+    L.push('');
+  }
   L.push('## 未测量段（诚实 null，不造数）');
   L.push('');
   for (const [name, reason] of Object.entries(bundle.unmeasuredSections)) {

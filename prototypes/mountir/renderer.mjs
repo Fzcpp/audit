@@ -1,8 +1,11 @@
 // WebGL2 renderer for M35 mountIR prototype.
-// Single GPU pipeline per canvas (one program, one VAO, one instance VBO, param + glyph textures),
-// reusable across mountIR calls so cold-mount measurement excludes shader recompilation and context
-// creation. Every frame replays draw segments via drawArraysInstanced and uploads only dirty byte
-// ranges via bufferSubData. Viewport clipping uses hardware scissor rectangles (no FBO passes).
+// Single GPU pipeline per canvas (one program, one VAO shell, one static quad VBO, param + glyph
+// textures), reusable across mountIR calls so cold-mount measurement excludes shader recompilation
+// and context creation. M252: the target-capacity instance VBO + per-instance VAO attributes and
+// the 32-row param table texture are NOT allocated at boot; ensureInstanceBuffer(capacity) and
+// ensureParamTexture() are called inside the timed first mountIR. Every frame replays draw
+// segments via drawArraysInstanced and uploads only dirty byte ranges via bufferSubData. Viewport
+// clipping uses hardware scissor rectangles (no FBO passes).
 
 import { V_STRIDE, V_FLOATS, V_ATTRS } from './batch/instance-layout.mjs';
 import { PARAM_TEXELS_PER_ROW } from './batch/param-table.mjs';
@@ -19,9 +22,11 @@ const UNIFORM_NAMES = Object.freeze([
   'uniformMatrix2fv', 'uniformMatrix3fv', 'uniformMatrix4fv',
 ]);
 
-function byteLengthOf(srcData, srcOffset = 0, length) {
+export function byteLengthOf(srcData, srcOffset = 0, length) {
   if (typeof srcData === 'number') return srcData;
+  if (srcData === null || srcData === undefined) return 0;
   if (srcData instanceof ArrayBuffer) return (length === undefined ? srcData.byteLength : srcOffset + length) - srcOffset;
+  if (srcData && typeof srcData.byteLength === 'number' && srcData.length === undefined) return srcData.byteLength;
   const elemBytes = srcData.BYTES_PER_ELEMENT || 1;
   if (length !== undefined) return length * elemBytes;
   const total = srcData.length !== undefined ? srcData.length : Math.floor(srcData.byteLength / elemBytes);
@@ -185,8 +190,9 @@ function compileShader(gl, type, source, label) {
 
 const round4 = (v) => (typeof v === 'number' && Number.isFinite(v) ? Math.round(v * 10000) / 10000 : v);
 
-export function createMountRenderer({ canvas, cssWidth, cssHeight, drawPlanHost, paramRowsData, glyphCanvas, dpr = 1 }) {
-  const drawPlan = drawPlanHost.drawPlan;
+export function createMountRenderer({ canvas, cssWidth, cssHeight, drawPlanHost, glyphCanvas, dpr = 1 }) {
+  const initialPlan = drawPlanHost.drawPlan;
+  const PARAM_TEXTURE_ROWS = 32;
   const scaleDpr = dpr || 1;
   canvas.style.width = `${cssWidth}px`;
   canvas.style.height = `${cssHeight}px`;
@@ -215,13 +221,12 @@ export function createMountRenderer({ canvas, cssWidth, cssHeight, drawPlanHost,
     throw new Error(`program link failed: ${gl.getProgramInfoLog(program)}`);
   }
 
+  // Boot keeps only engine-static GL resources: VAO shell + static quad VBO. The target-capacity
+  // GPU instance buffer and its VAO instance attributes are forbidden at boot (M252 §2.4.1) and
+  // are allocated inside the timed first mountIR via ensureInstanceBuffer(capacity).
   const quadBuffer = gl.createBuffer();
   gl.bindBuffer(gl.ARRAY_BUFFER, quadBuffer);
   gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([0, 0, 1, 0, 0, 1, 1, 1]), gl.STATIC_DRAW);
-
-  const instanceBuffer = gl.createBuffer();
-  gl.bindBuffer(gl.ARRAY_BUFFER, instanceBuffer);
-  gl.bufferData(gl.ARRAY_BUFFER, drawPlan.pool.capacity * V_STRIDE, gl.DYNAMIC_DRAW);
 
   const vao = gl.createVertexArray();
   gl.bindVertexArray(vao);
@@ -229,13 +234,10 @@ export function createMountRenderer({ canvas, cssWidth, cssHeight, drawPlanHost,
   gl.enableVertexAttribArray(0);
   gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 0, 0);
   gl.vertexAttribDivisor(0, 0);
-  gl.bindBuffer(gl.ARRAY_BUFFER, instanceBuffer);
-  for (const attr of V_ATTRS) {
-    gl.enableVertexAttribArray(attr.location);
-    gl.vertexAttribDivisor(attr.location, 1);
-  }
   gl.bindVertexArray(null);
 
+  let instanceBuffer = null;
+  let instanceBufferCapacity = 0;
   const attribOffsets = new Int32Array(V_ATTRS.length).fill(-1);
   function setInstanceOffset(instanceIndex) {
     gl.bindBuffer(gl.ARRAY_BUFFER, instanceBuffer);
@@ -248,10 +250,9 @@ export function createMountRenderer({ canvas, cssWidth, cssHeight, drawPlanHost,
       }
     }
   }
-  gl.bindVertexArray(vao);
-  setInstanceOffset(0);
-  gl.bindVertexArray(null);
 
+  // Boot texture: 1x1 blank placeholder only. The 32-row param table texture is engine-sized
+  // target-capacity storage and is allocated inside the timed first mountIR via ensureParamTexture().
   const paramTexture = gl.createTexture();
   gl.activeTexture(gl.TEXTURE0);
   gl.bindTexture(gl.TEXTURE_2D, paramTexture);
@@ -260,13 +261,7 @@ export function createMountRenderer({ canvas, cssWidth, cssHeight, drawPlanHost,
   gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
   gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
   gl.pixelStorei(gl.UNPACK_ALIGNMENT, 4);
-  const PARAM_TEXTURE_ROWS = 32;
-  const paramHeight = PARAM_TEXTURE_ROWS;
-  const paramData = new Float32Array(PARAM_TEXELS_PER_ROW * 4 * PARAM_TEXTURE_ROWS);
-  if (paramRowsData && paramRowsData.length) {
-    paramData.set(paramRowsData.subarray(0, Math.min(paramData.length, paramRowsData.length)));
-  }
-  gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA32F, PARAM_TEXELS_PER_ROW, paramHeight, 0, gl.RGBA, gl.FLOAT, paramData);
+  gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA32F, 1, 1, 0, gl.RGBA, gl.FLOAT, new Float32Array(4));
 
   const glyphTexture = gl.createTexture();
   gl.activeTexture(gl.TEXTURE1);
@@ -336,7 +331,61 @@ export function createMountRenderer({ canvas, cssWidth, cssHeight, drawPlanHost,
     segmentFboRebuilds: 0,
     segmentTextureRebuilds: 0,
     lastRafTimestamp: undefined,
+    instanceBufferAllocated: false,
+    instanceBufferCapacity: 0,
+    instanceBufferBytes: 0,
+    paramTextureAllocated: false,
+    paramTextureRows: 0,
+    paramTextureBytes: 0,
+    paramTextureBootBlank: true,
   };
+
+  // M252 §2.4.1: the target-capacity GPU instance buffer (createBuffer + bufferData(capacity) +
+  // per-instance VAO attributes) is allocated inside the timed first mountIR, never at boot.
+  function ensureInstanceBuffer(capacity) {
+    const requested = Math.floor(Number(capacity));
+    if (!Number.isFinite(requested) || requested <= 0) {
+      throw new RangeError(`ensureInstanceBuffer: capacity must be a positive integer, got ${capacity}`);
+    }
+    if (!instanceBuffer) instanceBuffer = gl.createBuffer();
+    if (requested > instanceBufferCapacity) {
+      gl.bindBuffer(gl.ARRAY_BUFFER, instanceBuffer);
+      gl.bufferData(gl.ARRAY_BUFFER, requested * V_STRIDE, gl.DYNAMIC_DRAW);
+      instanceBufferCapacity = requested;
+      attribOffsets.fill(-1);
+      gl.bindVertexArray(vao);
+      gl.bindBuffer(gl.ARRAY_BUFFER, instanceBuffer);
+      for (const attr of V_ATTRS) {
+        gl.enableVertexAttribArray(attr.location);
+        gl.vertexAttribDivisor(attr.location, 1);
+      }
+      gl.bindVertexArray(null);
+    }
+    gl.bindVertexArray(vao);
+    setInstanceOffset(0);
+    gl.bindVertexArray(null);
+    state.instanceBufferAllocated = true;
+    state.instanceBufferCapacity = instanceBufferCapacity;
+    state.instanceBufferBytes = instanceBufferCapacity * V_STRIDE;
+    return { capacity: instanceBufferCapacity, bytes: state.instanceBufferBytes };
+  }
+
+  // 32-row param table texture (engine-sized) is allocated inside the timed first mountIR.
+  function ensureParamTexture() {
+    if (state.paramTextureAllocated) {
+      return { rows: PARAM_TEXTURE_ROWS, bytes: state.paramTextureBytes };
+    }
+    gl.activeTexture(gl.TEXTURE0);
+    gl.bindTexture(gl.TEXTURE_2D, paramTexture);
+    gl.pixelStorei(gl.UNPACK_ALIGNMENT, 4);
+    const paramData = new Float32Array(PARAM_TEXELS_PER_ROW * 4 * PARAM_TEXTURE_ROWS);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA32F, PARAM_TEXELS_PER_ROW, PARAM_TEXTURE_ROWS, 0, gl.RGBA, gl.FLOAT, paramData);
+    state.paramTextureAllocated = true;
+    state.paramTextureRows = PARAM_TEXTURE_ROWS;
+    state.paramTextureBytes = paramData.byteLength;
+    state.paramTextureBootBlank = false;
+    return { rows: PARAM_TEXTURE_ROWS, bytes: state.paramTextureBytes };
+  }
 
   function summarizeFrame(rec) {
     return {
@@ -372,7 +421,7 @@ export function createMountRenderer({ canvas, cssWidth, cssHeight, drawPlanHost,
     const rec = freshFrameRecord(reason);
     counters.setActive(rec);
 
-    const currentPlan = drawPlanHost.drawPlan || drawPlan;
+    const currentPlan = drawPlanHost.drawPlan || initialPlan;
     const uploadRanges = currentPlan.flushUploads();
     const uploadEnd = performance.now();
     rec.uploadMs = uploadEnd - frameStart;
@@ -401,6 +450,7 @@ export function createMountRenderer({ canvas, cssWidth, cssHeight, drawPlanHost,
     gl.activeTexture(gl.TEXTURE1);
     gl.bindTexture(gl.TEXTURE_2D, glyphTexture);
     if (uploadRanges.length > 0) {
+      if (!instanceBuffer) throw new Error('renderFrame: GPU instance buffer not allocated; call ensureInstanceBuffer(capacity) during mountIR');
       gl.bindBuffer(gl.ARRAY_BUFFER, instanceBuffer);
       const bytes = new Uint8Array(currentPlan.pool.slotF32.buffer);
       for (let i = 0; i < uploadRanges.length; i += 1) {
@@ -412,6 +462,7 @@ export function createMountRenderer({ canvas, cssWidth, cssHeight, drawPlanHost,
     gl.bindVertexArray(vao);
     const segments = currentPlan.getDrawSegments();
     rec.drawSegments = segments.length;
+    if (segments.length > 0 && !instanceBuffer) throw new Error('renderFrame: GPU instance buffer not allocated; call ensureInstanceBuffer(capacity) during mountIR');
     for (let i = 0; i < segments.length; i += 1) {
       const seg = segments[i];
       if (seg.scissorRect) {
@@ -457,6 +508,7 @@ export function createMountRenderer({ canvas, cssWidth, cssHeight, drawPlanHost,
   }
 
   function updateParamRows(paramRowsData) {
+    if (!state.paramTextureAllocated) ensureParamTexture();
     gl.activeTexture(gl.TEXTURE0);
     gl.bindTexture(gl.TEXTURE_2D, paramTexture);
     if (!paramRowsData || !paramRowsData.length) return;
@@ -489,7 +541,7 @@ export function createMountRenderer({ canvas, cssWidth, cssHeight, drawPlanHost,
   }
 
   void V_FLOATS;
-  void drawPlan;
+  void initialPlan;
   return {
     gl,
     canvas,
@@ -505,5 +557,14 @@ export function createMountRenderer({ canvas, cssWidth, cssHeight, drawPlanHost,
     resetFrameStats,
     setViewportAndUniforms,
     updateParamRows,
+    ensureInstanceBuffer,
+    ensureParamTexture,
+    getInstanceBufferState() {
+      return {
+        allocated: state.instanceBufferAllocated,
+        capacity: state.instanceBufferCapacity,
+        bytes: state.instanceBufferBytes,
+      };
+    },
   };
 }
