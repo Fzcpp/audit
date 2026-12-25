@@ -1673,8 +1673,43 @@ DPR=2（目录 `reports/m1/batch-prototype/dpr2/`）：
 
 ---
 
+### 14.36 PR Flow 拍板落地、真实 PR #1–#3 与合入批次（`d12be51` → `66530ce`，2026-12-25 12:09 +0800 实测）
+
+> 本节沿 §14.35 的惯例单列：`381131e`/`d12be51` 两套快照计数保留在 §14.20–§14.35 原处不改写，本节给出后继基点 `66530ce` 的真实证据。所有数字来自落笔命令输出（`git rev-parse` / `git log --first-parent` / `ls`/`find`/`grep` 计数 / GitHub REST API 只读查询 / 定向测试 TAP 汇总），未验证项标【未证实待验】。本节只证明流程与纯 Node 定向证据，**不改变 §14.34 C 表与 §5 的结论：M0b-②仍未达成、M1/M2/M3 仍未整体通过**。
+
+- **PR Flow 拍板方案【代码实证 + API 实证】**（单一事实源 [`12-WORKFLOW-PR-FLOW.md`](12-WORKFLOW-PR-FLOW.md)，2026-12-25 经提交 `6c9e417` 正式化为 GitLab Flow · release-branch 模型）：
+  1. `main` 唯一长期开发/集成主干（受保护：仅 PR、必需检查 `scope-guard` + `directed-tests`、禁强推禁删除、合并后自动删分支）；**不设 `dev`/`develop` 长期集成分支**（远端 `dev` 已删，API 404）。任务简报曾出现的「`main` 生产 / `dev` 集成」口径已被本拍板纠正，引用时以 `main` 唯一主干为准（`tower-base-20261224` 仅为 Tower 本地过渡缓冲）。
+  2. 短命分支 `feat/<mission>-<slug>`、`fix/<mission>-<slug>`、`docs/<slug>`、`test/<slug>`、`chore/<slug>`、`ci/<slug>` 自 `main` 切出、合并后自动删；Conventional Commits（`type(scope): subject` + mission 编号）；`main` 以 merge commit 合入（docs/chore 单提交可 squash）；PR 软上限 ≤400 行。
+  3. 里程碑发布从 `main` 切受保护 `release/vX.Y`，只接受 `git cherry-pick -x <sha>` backport PR 并打 annotated tag `vX.Y.Z`；upstream first，禁止 release 反向 merge 回 `main`。
+  4. 必需检查：`scope-guard`（`tools/pr-gate/scope-check.mjs`，diff 清单对 PR 正文 `## Scope` 段，污染类路径任何 scope 不放行，空清单/缺声明判失败）与 `directed-tests`（`tools/pr-gate/directed-tests.mjs`，按路径映射 `test/<module>/` 单进程 `--test-concurrency=1` 透传真实退出码，无映射跑 `test/smoke.test.mjs` 并上报 `unmapped`，两者皆无判失败），由 `.github/workflows/pr-gate.yml` 双 job（触发 `main` 与 `release/**`）执行。
+  5. 标签门第一阶段：同账号无法原生 Approve，准入以「独立评审结论同步为 PR 评论 + `review-clean` 标签」为准；`ready-to-merge` 须与 `review-clean` 成对（`pr-bridge.mjs` 代码层强制）。标签全集 `coding`/`review-needed`/`changes-requested`/`review-clean`/`ready-to-merge`/`ci-failing`/`blocked`。独立 bot 双人评审【未证实待验：尚未落地】。
+  6. 串行合并队列：同一时刻只合一个 PR（GitHub merge-queue REST 端点本仓 404，过渡期由 Tower 串行充当）；合并前须与 `main` 同步。
+  7. Tower 状态映射：`tower.plan` 建 mission → worker worktree 提交 → `tower.complete` 交付（PR Ready/`review-needed`）→ reviewer 独立评审同步评论+标签 → `tower.merge` 串行合入。过渡期 worker 不 push、不开 PR，由 Chief（或已评审桥脚本）推送与同步；**内层整仓 bump 自动化【未证实待验：未落地】**，现行仍是 `10` §1.2 Chief 手工 SOP（见 `10` §9.1.5 待办口径）。
+
+- **合入批次（`git log --first-parent` 实读）**：自 `d12be51`（2026-12-25 09:24:02 +0800）至 `66530ce`（完整 `66530ceb25bbb2bbd5e59f9555cc0a7b61dd705f`，12:02:06 +0800）共推进 **89 个 first-parent 提交**（**87 个 merge commit** + **2 个非 merge 文档提交** `9bf2569` 11:38:40、`6c9e417` 11:51:55）。PR Flow 时间线：第一阶段 CI 门 `c361fa2`（11:20:21，Merge `feat/m191-pr-flow-rollout-stage1-ci-gate-temp`，模板/CODEOWNERS/workflow/双脚本+单测 8 文件合入）→ 文档同步 `9bf2569` → GitLab Flow 正式化 `6c9e417`（改写 `12` 并同步根/内层 `AGENTS.md`、`README.md`、`10` §9、`pr-gate.yml`，7 文件）→ 第二阶段桥 Tower 侧合入 `91ac818`（12:01:06，Merge `feat/pr-flow-stage2-tower-github-pr-automatio`，`tools/pr-gate/pr-bridge.mjs` + `test/pr-gate/pr-bridge.test.mjs` + README 共 3 文件 +1,537/−2，含 R1 收口 `174ba09`）→ 复核批次 `0469d86`（M192）、`66530ce`（M196）收尾。其余 merge 为同期模块复核批次，逐项枚举见 `git log --merges d12be51..66530ce`。
+
+- **真实 PR #1–#3 与远端 `main`【API 实证，2026-12-25 12:09 +0800 只读查询，未输出任何凭据明文】**：
+  - PR #1 `feat(pr-gate): M198 Tower→GitHub PR automation bridge`：head `feat/m198-pr-bridge` `6a77f34fa74b8afa5fc076c3c978ea765b302973` → base `main`，`merged=true`，merge commit `372ef35beec945ba0d9544e351e5c0c26546ae20`。
+  - PR #2 `fix(layout-scheduler): M192 recheck audit fixes`：head `feat/m192-layout-scheduler-recheck` `f679653a657d3579b8192f3ba501fefd86a10728` → base `main`，`merged=true`，merge commit `9e76db667d1de15b3fdbda1643e1442df5ecab8a`。
+  - PR #3 `fix(text-l1): M196 recheck audit fixes`：head `fix/m196-text-l1-recheck` `f085568c2b76a79f0060b52bc290a9d4e24a1569` → base `main`，`merged=true`，merge commit `8503a96e1820511842423fe0418b1bd8f053e546`。
+  - 远端 `Fzcpp/audit` `main` HEAD = `8503a96e1820511842423fe0418b1bd8f053e546`（即 PR #3 merge commit），tree `973014fbc7d269303f346376835ccefa971e3bf2`。此订正 §14.34 A 节「远端为 `2f0ac2e`、多出三个 Tower merge 未推送」的快照状态（原文保留作历史时点）。
+  - **双轨非同一 tree【代码实证】**：`git rev-parse 66530ce:audit` = `3d8228baa9fb44b7e5df0be36e0bf11f882e40f1` ≠ 远端 tree `973014fb…`；`91ac818:audit` = `64c6de9f…`、`ab0dde9:audit` = `284b66ef…` 亦互不等。Tower 集成线（普通文件跟踪 + 双轨文档提交）与内层公开仓（短命分支 PR 合入）提交图不同。**逐文件内容是否等价未经 `git archive` 全量比对，标【未证实待验】**，不得仅凭编号对应宣称字节一致；后续镜像仍以实时 API + `ls-tree` 核对和 `10` §1.2 SOP 为准。
+
+- **`66530ce` 资产计数【代码实证，`ls`/`find`/`grep` 实测】**：`src/` 31 目录 / 111 个 `.mjs`（较 `381131e` 新增 `src/layout-l2-own/` 等，M99 起合入），`node:` 导入 0 处；`tools/` 32 目录；`reports/` 23 目录；`test/` 70 子目录 + `smoke.test.mjs`。与 `381131e`（30/107、27、19、64）及 `d12be51` 终查（30/107、28、20、64）的差异来自后续批次，旧节数字不回改。
+
+- **本轮定向测试【实测】**（只跑文档存在性与 PR 门定向测试，单进程 `--test-concurrency=1`、重定向日志查真实退出码，未跑全量 `npm test`、未启浏览器、未写任何 `reports/`）：
+  - `node --test test/smoke.test.mjs --test-concurrency=1`（在 `audit/` 下）→ **exit 0，tests 6 / pass 6 / fail 0 / skipped 0**；
+  - `node --test "test/pr-gate/*.test.mjs" --test-concurrency=1`（在 `audit/` 下）→ **exit 0，tests 55 / pass 55 / fail 0 / skipped 0**。
+  - 边界：`pr-bridge.mjs` 默认 `base=dev`（脚本 `DEFAULT_BASE` 与 `tools/pr-gate/README.md` 均明示）与现行 `main` 规范不一致，真实调用须显式 `--base main`，该差距本轮只记录不修复（`tools/pr-gate/` 不在本任务三文件白名单内）；本地 55/55 不等于内层 CI 双 job 结果（以对应 PR checks 为准，本任务未查 CI 运行态，标【未证实待验】）。PR #1 的 `merged=true` 证明桥接真实调用路径曾成功合入，但不证明每次 `--apply` 必成功、也不证明整仓 bump 已自动化。
+
+- **硬门对照（本节结论，覆盖 §14.34 C 表的流程维度，其余维度原样）**：PR Flow 与双轨同步完成的是「协作流程与纯 Node 门禁」证据；M0b-② `windowValid=true` 基线仍未达成（M34 两次 `windowValid=false` 账本未被本轮触及）、M1 正式窗冷挂载/像素/GL 四档、M2 真游戏 Chrome 双跑 P0 100% 与 IR 臂 9 款巡检、M3 微信四层证据均**仍未整体通过**（详见 §5 与 §14.34 C 表）。`reports/ms1/` 六道闸快照、`reports/gl-gate/`、`reports/dom-p0/` 等落盘 JSON 本轮均未修改、未手改数字。
+
+---
+
 ## 15. 账本维护规则（后续更新本文时遵守）
 
 1. **新数据只追加/替换对应来源行，并同时改来源路径、commit 与生成日期**；历史 `eb90fb9` / `1df773d` 表保留作历史参照，除非 `DECISIONS.md` 明确归档废弃，不直接删旧行掩盖基线演进。
 2. 任何 M0b/M1/M2 正式成绩必须附：`commit`、`typora` 基线 sha、fresh compat/runtime bundle sha256、Chrome 版本、GPU unmasked renderer、DPR 与实际 backing store、`windowValid` 全字段（计时门）、PNG/JSON 相对路径。
 3. `docs/` 文件名引用只允许使用 §0 白名单 **13 篇（00～11 与 DECISIONS.md）** 及 `../README.md`、`../AGENTS.md`；报告/JSON 引用写仓内相对路径（如 `reports/m0a/m0a-results.json`），不要把机器绝对路径写进 Markdown 链接目标。
+
+---
