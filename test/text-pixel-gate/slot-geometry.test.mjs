@@ -211,7 +211,9 @@ test('official compare-metrics ink/inkMass/paint/blob on synthetic bitmaps are N
 });
 
 test('scene definitions meet the four required text scenarios and fixed L1 formatting', () => {
-  assert.equal(SCENE_DEFINITIONS.length, 4);
+  assert.ok(SCENE_DEFINITIONS.length >= 4, 'default matrix covers at least the four baseline pure-L1 scenes');
+  const baselineFour = SCENE_DEFINITIONS.slice(0, 4);
+  assert.deepEqual(baselineFour.map((s) => s.id), ['hud-large-digits', 'mixed-cn-en-label', 'continuous-multichar', 'timer-l1-step']);
   assert.ok(SCENE_DEFINITIONS[0].initial.some((t) => t.includes('3:00') || t.includes('圣水 8/10')));
   assert.ok(SCENE_DEFINITIONS[0].initial.includes('3:00'));
   assert.ok(SCENE_DEFINITIONS[0].initial.includes('圣水 8/10'));
