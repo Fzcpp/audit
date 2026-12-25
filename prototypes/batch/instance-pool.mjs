@@ -35,10 +35,19 @@ export class InstancePool {
 
   addSlot(initialF32) {
     if (this.slotCount >= this.capacity) throw new RangeError('InstancePool: capacity exceeded');
+    if (initialF32 && initialF32.length !== V_FLOATS) {
+      throw new RangeError(`InstancePool.addSlot: expected ${V_FLOATS} floats`);
+    }
+    if (initialF32) {
+      for (let i = 0; i < V_FLOATS; i += 1) {
+        if (typeof initialF32[i] !== 'number' || !Number.isFinite(initialF32[i])) {
+          throw new RangeError(`InstancePool.addSlot: initial[${i}] expected finite number, got ${initialF32[i]}`);
+        }
+      }
+    }
     const index = this.slotCount;
     this.slotCount += 1;
     if (initialF32) {
-      if (initialF32.length !== V_FLOATS) throw new RangeError(`InstancePool.addSlot: expected ${V_FLOATS} floats`);
       this.slotF32.set(initialF32, index * V_FLOATS);
     }
     this.slotToPack[index] = -1;
@@ -61,14 +70,24 @@ export class InstancePool {
       }
     }
     if (!changed) return false;
-    this.slotToPack.fill(-1, 0, this.slotCount);
-    this.packToSlot.fill(-1, 0, order.length);
     for (let pack = 0; pack < order.length; pack += 1) {
       const slot = order[pack];
       if (!Number.isInteger(slot) || slot < 0 || slot >= this.slotCount) {
         throw new RangeError(`InstancePool.setOrder: invalid slot ${slot}`);
       }
-      if (this.slotToPack[slot] !== -1) throw new RangeError(`InstancePool.setOrder: duplicate slot ${slot}`);
+    }
+    {
+      const seen = new Set();
+      for (let pack = 0; pack < order.length; pack += 1) {
+        const slot = order[pack];
+        if (seen.has(slot)) throw new RangeError(`InstancePool.setOrder: duplicate slot ${slot}`);
+        seen.add(slot);
+      }
+    }
+    this.slotToPack.fill(-1, 0, this.slotCount);
+    this.packToSlot.fill(-1);
+    for (let pack = 0; pack < order.length; pack += 1) {
+      const slot = order[pack];
       this.slotToPack[slot] = pack;
       this.packToSlot[pack] = slot;
       this.packedF32.set(this.slotF32.subarray(slot * V_FLOATS, (slot + 1) * V_FLOATS), pack * V_FLOATS);
@@ -86,8 +105,13 @@ export class InstancePool {
     if (!Number.isInteger(slot) || slot < 0 || slot >= this.slotCount) {
       throw new RangeError(`InstancePool.writeInstance: invalid slot ${slot}`);
     }
-    if (!sourceF32 || sourceF32.length !== V_FLOATS) {
+    if (!sourceF32 || typeof sourceF32.length !== 'number' || sourceF32.length !== V_FLOATS) {
       throw new RangeError(`InstancePool.writeInstance: expected ${V_FLOATS} floats`);
+    }
+    for (let i = 0; i < V_FLOATS; i += 1) {
+      if (typeof sourceF32[i] !== 'number' || !Number.isFinite(sourceF32[i])) {
+        throw new RangeError(`InstancePool.writeInstance: source[${i}] expected finite number, got ${sourceF32[i]}`);
+      }
     }
     this.stats.writeCalls += 1;
     const slotBase = slot * V_FLOATS;

@@ -86,7 +86,7 @@ export function normalizeClipShape(input) {
 
 export class ClipInterner {
   constructor() {
-    this._sets = [{ id: 0, parentId: -1, shape: null, chain: Object.freeze([]), shapeCount: 0 }];
+    this._sets = [Object.freeze({ id: 0, parentId: -1, shape: null, chain: Object.freeze([]), shapeCount: 0 })];
     this._memo = new Map();
     this._shapes = [];
     this._shapeIndex = new Map();
@@ -113,8 +113,8 @@ export class ClipInterner {
   }
 
   internShape(input) {
-    this.stats.shapeLookups += 1;
     const shape = normalizeClipShape(input);
+    this.stats.shapeLookups += 1;
     const existing = this._shapeIndex.get(shape.key);
     if (existing !== undefined) {
       this.stats.shapeHits += 1;
@@ -132,8 +132,8 @@ export class ClipInterner {
     if (!Number.isInteger(parentId) || parentId < 0 || parentId >= this._sets.length) {
       throw new RangeError(`clip intern: unknown parentClipSetId ${parentId}`);
     }
-    this.stats.clipSetLookups += 1;
     const shapeIndex = this.internShape(shapeInput);
+    this.stats.clipSetLookups += 1;
     const shape = this._shapes[shapeIndex];
     const memoKey = `${parentId}|${shape.key}`;
     const existing = this._memo.get(memoKey);
@@ -168,7 +168,7 @@ export class ClipInterner {
   }
 
   getTemplateShapes() {
-    return this._shapes;
+    return this._shapes.slice();
   }
 
   snapshot() {
