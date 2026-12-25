@@ -456,6 +456,14 @@ function normalizeCapacity(value, fallback) {
   return n;
 }
 
+function readSourceField(source, key) {
+  try {
+    return source[key];
+  } catch {
+    return undefined;
+  }
+}
+
 function lruTouch(orderMap, entry) {
   orderMap.delete(entry);
   orderMap.set(entry, true);
@@ -493,7 +501,11 @@ export class AdvanceCache {
     const rawKernTable = options.kerningTable ?? options.kerning ?? options.kerningPairs ?? options.compactKerning ?? options.kerningMap ?? options.kernTable ?? null;
     const usableKernTable = rawKernTable != null && typeof rawKernTable !== 'boolean' && typeof rawKernTable !== 'number' ? rawKernTable : null;
     this._hasKernTableInput = usableKernTable != null;
-    this._kernIndex = buildKerningIndex(usableKernTable);
+    try {
+      this._kernIndex = buildKerningIndex(usableKernTable);
+    } catch {
+      this._kernIndex = new Map();
+    }
 
     this._generationSource = options.generation !== undefined
       ? options.generation
@@ -531,6 +543,9 @@ export class AdvanceCache {
     this._lastRevision = undefined;
     this._lastProfileHash = undefined;
     this._lastRawGeneration = undefined;
+    this._cachedGenTag = null;
+    this._cachedGenTagEpoch = undefined;
+    this._cachedGenTagMetricsRev = undefined;
     this._syncGeneration(true);
   }
 
@@ -645,10 +660,13 @@ export class AdvanceCache {
       return;
     }
 
-    const epoch = src.epoch !== undefined ? src.epoch : (src.generation !== undefined ? src.generation : (src.version !== undefined ? src.version : undefined));
-    const metricsRev = src.metricsRev;
-    const revision = src.revision !== undefined ? src.revision : (src.textMetricsEpoch !== undefined ? src.textMetricsEpoch : undefined);
-    const profileHash = src.fontProfileHash !== undefined ? src.fontProfileHash : src.profileHash;
+    const epochRaw = readSourceField(src, 'epoch');
+    const epoch = epochRaw !== undefined ? epochRaw : (() => { const g = readSourceField(src, 'generation'); return g !== undefined ? g : readSourceField(src, 'version'); })();
+    const metricsRev = readSourceField(src, 'metricsRev');
+    const revisionRaw = readSourceField(src, 'revision');
+    const revision = revisionRaw !== undefined ? revisionRaw : readSourceField(src, 'textMetricsEpoch');
+    const profileHashRaw = readSourceField(src, 'fontProfileHash');
+    const profileHash = profileHashRaw !== undefined ? profileHashRaw : readSourceField(src, 'profileHash');
 
     const changed = !initial && (
       epoch !== this._lastEpoch
@@ -827,6 +845,13 @@ export class AdvanceCache {
 
   resolveBaseAdvance(fontKeyId, codePoint) {
     this._syncGeneration();
+    // Scalar snapshot (zero allocation on the per-glyph hot path); the
+    // unchanged check below inlines the comparison after resolution.
+    const snapEpoch = this._lastEpoch;
+    const snapMetricsRev = this._lastMetricsRev;
+    const snapRevision = this._lastRevision;
+    const snapProfileHash = this._lastProfileHash;
+    const snapRawGeneration = this._lastRawGeneration;
     const cp = (typeof codePoint === 'number' && Number.isInteger(codePoint) && codePoint >= 0 && codePoint <= MAX_CODE_POINT)
       ? codePoint
       : normalizeCodePoint(codePoint);
@@ -850,10 +875,37 @@ export class AdvanceCache {
       base = callAdvanceResolver(this._advanceResolver, fontKeyId, cp, -1, this._advanceResolverArg);
     }
     if (base !== undefined) {
-      this.setCharAdvance(fontKeyId, cp, base);
+      this._syncGeneration();
+      // A resolver/table that bumps the generation mid-resolution must not
+      // store a stale-generation value under the new generation. The
+      // in-flight value is still returned to its caller, just not cached.
+      if (snapEpoch === this._lastEpoch
+        && snapMetricsRev === this._lastMetricsRev
+        && snapRevision === this._lastRevision
+        && snapProfileHash === this._lastProfileHash
+        && snapRawGeneration === this._lastRawGeneration) {
+        this.setCharAdvance(fontKeyId, cp, base);
+      }
       return base;
     }
     return undefined;
+  }
+
+  generationTag() {
+    this._syncGeneration();
+    const epoch = this._lastEpoch !== undefined ? this._lastEpoch : this._lastRawGeneration;
+    const metricsRev = this._lastMetricsRev !== undefined ? this._lastMetricsRev : (typeof this._lastRawGeneration === 'number' ? this._lastRawGeneration : undefined);
+    const cached = this._cachedGenTag;
+    if (cached !== null && cached.epoch === epoch && cached.metricsRev === metricsRev) {
+      if (cached.epoch === this._cachedGenTagEpoch && cached.metricsRev === this._cachedGenTagMetricsRev) {
+        return cached;
+      }
+    }
+    const tag = { epoch, metricsRev };
+    this._cachedGenTag = tag;
+    this._cachedGenTagEpoch = epoch;
+    this._cachedGenTagMetricsRev = metricsRev;
+    return tag;
   }
 
   _callKerningResolver(fontKeyId, left, right) {
