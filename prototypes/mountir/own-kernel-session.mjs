@@ -325,6 +325,8 @@ export class OwnRustKernelMountController {
     this.treeKey = options.treeKey || `mountir-page-${GLOBAL_CONTROLLER_SEQ++}`;
     this.tree = { viewport: { ...this.viewport }, rootKey: options.rootKey || '__mountir_root__', nodes: [], roots: [], nodesByKey: new Map(), compMeta: new Map(), nodeMeta: new Map() };
     this.compInstanceByKey = new Map();
+    this._poolSyncPlanByComp = new WeakMap();
+    this._poolSyncGlyphScratch = new Int32Array(64);
     this.lastKernelResult = null;
     this.lastPoolDirtyByteRanges = [];
     this.lastPoolFullRepack = false;
@@ -504,6 +506,7 @@ export class OwnRustKernelMountController {
       drawPlan.kernelController = this;
     }
     this.compInstanceByKey.clear();
+    this._poolSyncPlanByComp = new WeakMap();
     this.lastKernelResult = null;
     return this;
   }
@@ -609,14 +612,96 @@ export class OwnRustKernelMountController {
     this.lastPoolFullRepack = Boolean(this.drawPlan.pool.fullRepack);
   }
 
+  // M287: per-component sync plan cache. A plan captures only mount-invariant facts
+  // (node order/slot-def identity, binding objects, meta slot names, template rect
+  // field indexes); every rect/text/progress value is read live on each sync, so a
+  // structural patch that mounts new components simply builds fresh plans.
+  _poolSyncPlanFor(comp) {
+    const cached = this._poolSyncPlanByComp.get(comp);
+    const compiledNodes = comp.compiled.nodes;
+    if (cached && cached.compiledNodes === compiledNodes && cached.bindings === comp.bindings && cached.drawPlan === this.drawPlan) return cached;
+    const compKey = comp.key;
+    const steps = new Array(compiledNodes.length);
+    for (let ni = 0; ni < compiledNodes.length; ni += 1) {
+      const n = compiledNodes[ni];
+      let slotDef = null;
+      if (n.slots) {
+        const wanted = n.kind === 'progress' ? 'progress' : 'text';
+        for (let si = 0; si < n.slots.length; si += 1) {
+          if (n.slots[si].type === wanted) { slotDef = n.slots[si]; break; }
+        }
+      }
+      const nodeKey = `${compKey}::${n.id}`;
+      const meta = this.tree.nodeMeta.get(nodeKey);
+      steps[ni] = {
+        node: n,
+        nodeId: n.id,
+        nodeKey,
+        kind: n.kind,
+        slotDef,
+        slotName: slotDef ? slotDef.name : null,
+        binding: slotDef ? comp.bindings.get(slotDef.name) : undefined,
+        metaSlotName: meta && meta.slotName ? meta.slotName : null,
+      };
+    }
+    let rectIdx = null;
+    try {
+      const record = this.runtime.store._requireRecord(comp.handle);
+      const fieldMap = record.template.fieldMap;
+      const fx0 = fieldMap.get('rect.x0');
+      const fy0 = fieldMap.get('rect.y0');
+      const fx1 = fieldMap.get('rect.x1');
+      const fy1 = fieldMap.get('rect.y1');
+      if (record.template === (this.runtime.registry.get(comp.templateId))
+        && fx0 && fy0 && fx1 && fy1
+        && fx0.type === 'f32' && fy0.type === 'f32' && fx1.type === 'f32' && fy1.type === 'f32'
+        && Number.isInteger(fx0.index) && Number.isInteger(fy0.index)
+        && Number.isInteger(fx1.index) && Number.isInteger(fy1.index)) {
+        rectIdx = [fx0.index, fy0.index, fx1.index, fy1.index];
+      }
+    } catch { rectIdx = null; }
+    const plan = { compiledNodes, bindings: comp.bindings, drawPlan: this.drawPlan, steps, rectIdx };
+    this._poolSyncPlanByComp.set(comp, plan);
+    return plan;
+  }
+
+  // M287 fast path: write the four conventional rect fields directly, byte-equivalent
+  // to writeField (Math.fround normalize + one addFieldRange per CHANGED field,
+  // same blockOffset ranges). Falls back to writeField on any shape mismatch or
+  // non-finite value so error semantics stay identical to the old path.
+  _writeCompRectFast(plan, comp, x0, y0, x1, y1) {
+    const idx = plan.rectIdx;
+    if (!idx) return false;
+    if (!Number.isFinite(x0) || !Number.isFinite(y0) || !Number.isFinite(x1) || !Number.isFinite(y1)) return false;
+    const v0 = Math.fround(x0);
+    const v1 = Math.fround(y0);
+    const v2 = Math.fround(x1);
+    const v3 = Math.fround(y1);
+    if (!Number.isFinite(v0) || !Number.isFinite(v1) || !Number.isFinite(v2) || !Number.isFinite(v3)) return false;
+    const record = this.runtime.store._requireRecord(comp.handle);
+    const view = record.views.f32;
+    const base = record.template.regions.f32.base;
+    const dirty = record.dirty;
+    if (!Object.is(view[idx[0]], v0)) { view[idx[0]] = v0; dirty.addFieldRange(base + idx[0] * 4, base + idx[0] * 4 + 4); }
+    if (!Object.is(view[idx[1]], v1)) { view[idx[1]] = v1; dirty.addFieldRange(base + idx[1] * 4, base + idx[1] * 4 + 4); }
+    if (!Object.is(view[idx[2]], v2)) { view[idx[2]] = v2; dirty.addFieldRange(base + idx[2] * 4, base + idx[2] * 4 + 4); }
+    if (!Object.is(view[idx[3]], v3)) { view[idx[3]] = v3; dirty.addFieldRange(base + idx[3] * 4, base + idx[3] * 4 + 4); }
+    return true;
+  }
+
   _syncPoolFromKernel(kernelResult, options = {}) {
     if (!this.drawPlan) return null;
     const rects = kernelResult.rects;
-    const drawItems = [];
-    const store = this.runtime.store;
+    const drawItems = new Array(512);
+    let drawItemCount = 0;
     const glyphMetrics = this.glyphMetrics;
+    let fontSize = 0;
+    let cellW = 0;
+    let cellH = 0;
+    let metricsRead = false;
     const modelByKey = kernelResult.model && kernelResult.model.byKey ? kernelResult.model.byKey : null;
     const components = this.drawPlan.components;
+    let scratch = this._poolSyncGlyphScratch;
 
     for (let ci = 0; ci < components.length; ci += 1) {
       const comp = components[ci];
@@ -629,119 +714,146 @@ export class OwnRustKernelMountController {
       const compScreenY = rootBoxEntry.y;
       comp.placement.x = compScreenX;
       comp.placement.y = compScreenY;
-      store.writeField(comp.handle, 'rect.x0', compScreenX);
-      store.writeField(comp.handle, 'rect.y0', compScreenY);
-      store.writeField(comp.handle, 'rect.x1', compScreenX + rootBoxEntry.w);
-      store.writeField(comp.handle, 'rect.y1', compScreenY + rootBoxEntry.h);
+      const plan = this._poolSyncPlanFor(comp);
+      if (!this._writeCompRectFast(plan, comp, compScreenX, compScreenY, compScreenX + rootBoxEntry.w, compScreenY + rootBoxEntry.h)) {
+        const store = this.runtime.store;
+        store.writeField(comp.handle, 'rect.x0', compScreenX);
+        store.writeField(comp.handle, 'rect.y0', compScreenY);
+        store.writeField(comp.handle, 'rect.x1', compScreenX + rootBoxEntry.w);
+        store.writeField(comp.handle, 'rect.y1', compScreenY + rootBoxEntry.h);
+      }
 
-      const compiledNodes = comp.compiled.nodes;
       const bindings = comp.bindings;
       const textValues = comp.textValues;
-      for (let ni = 0; ni < compiledNodes.length; ni += 1) {
-        const n = compiledNodes[ni];
-        const nodeKey = `${compKey}::${n.id}`;
-        const b = rects.get(nodeKey);
+      const progressValues = comp.progressValues;
+      const steps = plan.steps;
+      for (let ni = 0; ni < steps.length; ni += 1) {
+        const step = steps[ni];
+        const b = rects.get(step.nodeKey);
         if (!b) continue;
+        const n = step.node;
         const localX = b.x - compScreenX;
         const localY = b.y - compScreenY;
         const bw = b.w;
         const bh = b.h;
         const localBox = [localX, localY, bw, bh];
+        const kind = step.kind;
 
-        if (n.kind === 'progress') {
-          let slotDef = null;
-          if (n.slots) {
-            for (let si = 0; si < n.slots.length; si += 1) {
-              if (n.slots[si].type === 'progress') { slotDef = n.slots[si]; break; }
-            }
-          }
+        if (kind === 'progress') {
+          const slotDef = step.slotDef;
           if (slotDef) {
-            const progressBinding = bindings.get(slotDef.name);
+            const progressBinding = step.binding || bindings.get(slotDef.name);
             if (progressBinding) progressBinding.kernelBox = localBox;
           }
-          const prog = comp.progressValues && slotDef && comp.progressValues.has(slotDef.name) ? comp.progressValues.get(slotDef.name) : n.initialProgress;
+          const prog = progressValues && slotDef && progressValues.has(slotDef.name) ? progressValues.get(slotDef.name) : n.initialProgress;
           const trackR = [localX, localY, localX + bw, localY + bh];
           const fillLocal = computeProgressBox(n, prog, localBox);
           const opacity = n.opacity;
-          drawItems.push({ compKey, nodeId: n.id, node: n, kindLabel: 'track', kind: 'track', localRect: trackR, rect: trackR, opacity, baseOpacity: opacity, kernelBox: localBox });
-          drawItems.push({ compKey, nodeId: n.id, node: n, kindLabel: 'fill', kind: 'fill', localRect: fillLocal, rect: fillLocal, opacity, baseOpacity: opacity, kernelBox: localBox });
-        } else if (n.kind === 'text') {
-          let textSlotDef = null;
-          if (n.slots) {
-            for (let si = 0; si < n.slots.length; si += 1) {
-              if (n.slots[si].type === 'text') { textSlotDef = n.slots[si]; break; }
-            }
-          }
-          const binding = textSlotDef ? bindings.get(textSlotDef.name) : null;
+          if (drawItemCount + 2 > drawItems.length) drawItems.length = drawItems.length * 2 + 2;
+          // M287: uniform field set/order (quadIndex/glyphIndex/active present but
+          // undefined for non-glyph items) so every drawItem shares one hidden class;
+          // applyKernelDrawList only reads kindLabel/localRect/node/opacity fields.
+          drawItems[drawItemCount++] = { compKey, nodeId: step.nodeId, node: n, kindLabel: 'track', kind: 'track', quadIndex: undefined, glyphIndex: undefined, active: undefined, localRect: trackR, rect: trackR, opacity, baseOpacity: opacity, kernelBox: localBox };
+          drawItems[drawItemCount++] = { compKey, nodeId: step.nodeId, node: n, kindLabel: 'fill', kind: 'fill', quadIndex: undefined, glyphIndex: undefined, active: undefined, localRect: fillLocal, rect: fillLocal, opacity, baseOpacity: opacity, kernelBox: localBox };
+        } else if (kind === 'text') {
+          const slotDef = step.slotDef;
+          let binding = step.binding;
+          if (binding === undefined && slotDef) binding = bindings.get(slotDef.name);
           if (binding) binding.kernelBox = localBox;
           if (n.prototypeTextBlock) {
             const r = [localX, localY, localX + bw, localY + bh];
             const dimmed = n.opacity * 0.55;
-            drawItems.push({ compKey, nodeId: n.id, node: n, kindLabel: 'prototypeTextBlock', localRect: r, opacity: dimmed, baseOpacity: dimmed, kernelBox: localBox });
+            if (drawItemCount + 1 > drawItems.length) drawItems.length = drawItems.length * 2 + 2;
+            drawItems[drawItemCount++] = { compKey, nodeId: step.nodeId, node: n, kindLabel: 'prototypeTextBlock', kind: undefined, quadIndex: undefined, glyphIndex: undefined, active: undefined, localRect: r, rect: r, opacity: dimmed, baseOpacity: dimmed, kernelBox: localBox };
           } else {
-            const geo = computeTextSlotGeometry(n, glyphMetrics, localBox);
+            // M287: computeTextSlotGeometry scalars inlined (arithmetic copied verbatim
+            // from draw-plan.mjs; the Int32Array xs table is unused by this consumer).
+            // Metrics are read lazily on the first glyph node so a scene without
+            // prototype-excluded text keeps the old evaluation order (no read at all).
+            if (!metricsRead) {
+              metricsRead = true;
+              fontSize = glyphMetrics.fontSize;
+              cellW = glyphMetrics.cellW;
+              cellH = glyphMetrics.cellH;
+            }
+            const maxChars = n.maxChars || 1;
+            const scale = n.fontSize / fontSize;
+            const quadW = Math.round(cellW * scale);
+            const quadH = Math.round(cellH * scale);
+            const requestedStepX = Math.round(n.charAdvance !== undefined ? n.charAdvance : (n.advanceEm || 0.6) * n.fontSize);
+            const stepX = Math.max(requestedStepX, quadW);
+            let baseX;
+            if (n.align === 'right') baseX = localX + bw - (stepX * (maxChars - 1) + quadW);
+            else if (n.align === 'center') baseX = localX + (bw - (stepX * (maxChars - 1) + quadW)) / 2;
+            else baseX = localX;
+            baseX = Math.round(baseX);
+            const startY = Math.round(localY + (bh - quadH) / 2);
             let curText;
-            if (binding && textValues.has(textSlotDef.name)) {
-              curText = textValues.get(textSlotDef.name);
-            } else if (textSlotDef) {
-              const meta = this.tree.nodeMeta.get(nodeKey);
-              if (meta && meta.slotName && textValues.has(meta.slotName)) curText = textValues.get(meta.slotName);
+            if (binding && slotDef && textValues.has(slotDef.name)) {
+              curText = textValues.get(slotDef.name);
+            } else if (slotDef) {
+              const metaSlotName = step.metaSlotName;
+              if (!metaSlotName) {
+                const meta = this.tree.nodeMeta.get(step.nodeKey);
+                if (meta && meta.slotName && textValues.has(meta.slotName)) curText = textValues.get(meta.slotName);
+              } else if (textValues.has(metaSlotName)) {
+                curText = textValues.get(metaSlotName);
+              }
             }
             if (curText === undefined && modelByKey) {
-              const modelNode = modelByKey.get(nodeKey);
+              const modelNode = modelByKey.get(step.nodeKey);
               if (modelNode && modelNode.text !== undefined) curText = modelNode.text;
             }
             if (curText === undefined) curText = n.text;
             const str = String(curText || '');
-            const maxChars = geo.maxChars;
-            const codes = new Array(maxChars);
+            if (maxChars > scratch.length) {
+              scratch = new Int32Array(Math.max(64, maxChars));
+              this._poolSyncGlyphScratch = scratch;
+            }
             let codesLen = 0;
             for (let i = 0; i < str.length && codesLen < maxChars; i += 1) {
               const gi = glyphSlotIndex(str.charCodeAt(i));
-              if (gi >= 0) codes[codesLen++] = gi;
+              if (gi >= 0) scratch[codesLen++] = gi;
             }
-            codes.length = codesLen;
-            const quadW = geo.quadW;
-            const quadH = geo.quadH;
-            const startY = geo.startY;
-            const baseX = geo.baseX;
-            const stepX = geo.stepX;
             const opacity = n.opacity;
+            if (drawItemCount + maxChars > drawItems.length) drawItems.length = Math.max(drawItems.length * 2 + 2, drawItemCount + maxChars);
             for (let q = 0; q < maxChars; q += 1) {
               const gx = baseX + q * stepX;
               const active = q < codesLen;
               const quadRect = [gx, startY, gx + quadW, startY + quadH];
-              drawItems.push({
+              drawItems[drawItemCount++] = {
                 compKey,
-                nodeId: n.id,
+                nodeId: step.nodeId,
                 node: n,
                 kindLabel: 'glyph',
                 kind: 'glyph',
                 quadIndex: q,
-                glyphIndex: active ? codes[q] : -1,
+                glyphIndex: active ? scratch[q] : -1,
                 active,
                 localRect: quadRect,
                 rect: quadRect,
                 opacity,
                 baseOpacity: opacity,
                 kernelBox: localBox,
-              });
+              };
             }
           }
         } else {
           const r = [localX, localY, localX + bw, localY + bh];
-          const label = n.kind === 'ring' ? 'ring' : (n.kind === 'gradient' ? 'gradient' : 'rect');
-          drawItems.push({ compKey, nodeId: n.id, node: n, kindLabel: label, kind: n.kind, localRect: r, opacity: n.opacity, baseOpacity: n.opacity, kernelBox: localBox });
+          const label = kind === 'ring' ? 'ring' : (kind === 'gradient' ? 'gradient' : 'rect');
+          if (drawItemCount + 1 > drawItems.length) drawItems.length = drawItems.length * 2 + 2;
+          drawItems[drawItemCount++] = { compKey, nodeId: step.nodeId, node: n, kindLabel: label, kind, quadIndex: undefined, glyphIndex: undefined, active: undefined, localRect: r, rect: r, opacity: n.opacity, baseOpacity: n.opacity, kernelBox: localBox };
         }
       }
     }
 
+    drawItems.length = drawItemCount;
     const tApply0 = perfNow();
     const stats = this.drawPlan.applyKernelDrawList(drawItems, options);
     const applyMs = round6Ms(perfNow() - tApply0);
     this.lastApplyKernelDrawListMs = applyMs;
     this._capturePoolDirtySnapshot();
-    return { stats, drawItemCount: drawItems.length, applyKernelDrawListMs: applyMs };
+    return { stats, drawItemCount, applyKernelDrawListMs: applyMs };
   }
 
   _resolveComp(handleOrKey) {
