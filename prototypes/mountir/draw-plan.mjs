@@ -705,7 +705,8 @@ export class MountDrawPlan {
 
   _writeProgressBinding(comp, binding, value, recordDirty = true) {
     const rounded = Math.fround(value);
-    const box = computeProgressBox(binding.node, rounded);
+    const boxNode = binding.kernelBox ? { ...binding.node, box: binding.kernelBox } : binding.node;
+    const box = computeProgressBox(boxNode, rounded);
     const s = binding.fillPoolSlot;
     if (!Number.isInteger(s) || s < 0) throw new Error(`progress slot ${binding.def && binding.def.name} has invalid fillPoolSlot ${s}`);
     const baseF = s * V_FLOATS;
@@ -1171,12 +1172,17 @@ export class MountDrawPlan {
           } else if (slotDef.type === 'progress') {
             const parts = comp.nodeParts.get(slotDef.nodeId) || [];
             const fillPart = parts.find((p) => p.kindLabel === 'fill');
+            const trackPart = parts.find((p) => p.kindLabel === 'track');
             binding.fillPoolSlot = fillPart ? fillPart.poolSlot : -1;
+            const kernelBox = trackPart
+              ? [trackPart.localRect[0], trackPart.localRect[1], trackPart.localRect[2] - trackPart.localRect[0], trackPart.localRect[3] - trackPart.localRect[1]]
+              : (binding.kernelBox || binding.node.box);
+            binding.kernelBox = kernelBox;
             const curP = comp.progressValues && comp.progressValues.has(slotDef.name)
               ? comp.progressValues.get(slotDef.name)
               : binding.node.initialProgress;
             if (binding.fillPoolSlot >= 0) {
-              const box = computeProgressBox({ ...binding.node, box: binding.node.box }, curP);
+              const box = computeProgressBox({ ...binding.node, box: kernelBox }, curP);
               const s = binding.fillPoolSlot;
               const baseF = s * V_FLOATS;
               nextSlotF32[baseF] = box[0];

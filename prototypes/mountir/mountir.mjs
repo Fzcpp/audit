@@ -200,6 +200,7 @@ export function createMountIRPageApi(options = {}) {
       : 'mountIR prototype only — no typora boot, no kernel wasm instantiated by mountIR',
     kernelMode,
     ownKernelController: null,
+    ownKernelDisposed: false,
   };
 
   function syncCssViewport(width, height, dpr) {
@@ -311,7 +312,13 @@ export function createMountIRPageApi(options = {}) {
     if (isOwnRust) {
       ownController = mountOptions.ownKernelController || apiState.ownKernelController || null;
       if (!ownController) {
+        if (apiState.ownKernelDisposed) {
+          throw new Error("kernelMode 'own-rust': own kernel controller is disposed; create a new mountIR page API instance");
+        }
         throw new Error("kernelMode 'own-rust': own kernel session is not ready yet; pass kernelSession/kernelExports (sync) or await harness.ready / call await harness.mountIRAsync(...)");
+      }
+      if (ownController._disposed || (ownController.bridge && ownController.bridge._disposed)) {
+        throw new Error("kernelMode 'own-rust': own kernel controller is disposed; create a new mountIR page API instance");
       }
       ownController.attachTo({ bundle, runtime, drawPlan, glyphMetrics, viewport: { width: mountOptions.width || cssWidth, height: mountOptions.height || cssHeight, dpr: mountOptions.dpr || 1 } });
     }
@@ -464,6 +471,14 @@ export function createMountIRPageApi(options = {}) {
   }
   function updateSlot(handleOrKey, slotName, value) {
     if (!apiState.drawPlan) throw new Error('updateSlot called before mountIR');
+    if (isOwnRust) {
+      if (apiState.ownKernelDisposed || !apiState.ownKernelController) {
+        throw new Error('updateSlot: own-rust kernel controller is disposed; refusing silent prototype draw-plan fallback');
+      }
+      if (apiState.ownKernelController._disposed) {
+        throw new Error('updateSlot: own-rust kernel controller is disposed; refusing silent prototype draw-plan fallback');
+      }
+    }
     apiState.updateCallCount += 1;
     const key = typeof handleOrKey === 'string' ? handleOrKey : `slotId:${handleOrKey && handleOrKey.slotId}`;
     let resolved = handleOrKey;
@@ -1232,7 +1247,10 @@ export function createMountIRPageApi(options = {}) {
   }
 
   function applyLayoutPatch(patch, patchOptions) {
-    if (!apiState.ownKernelController) throw new Error('applyLayoutPatch requires kernelMode "own-rust" and mounted scene');
+    if (!apiState.ownKernelController) {
+      if (apiState.ownKernelDisposed) throw new Error('applyLayoutPatch: own kernel controller is disposed');
+      throw new Error('applyLayoutPatch requires kernelMode "own-rust" and mounted scene');
+    }
     return apiState.ownKernelController.applyLayoutPatch(patch, patchOptions);
   }
 
@@ -1255,6 +1273,7 @@ export function createMountIRPageApi(options = {}) {
       if (apiState.ownKernelController) {
         apiState.ownKernelController.dispose();
         apiState.ownKernelController = null;
+        apiState.ownKernelDisposed = true;
       }
     },
     updateSlot: (handleOrKey, slotName, value) => updateSlot(resolveHandle(handleOrKey), slotName, value),

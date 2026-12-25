@@ -1,10 +1,15 @@
 #!/usr/bin/env node
-// NODE-ONLY pure Node CLI for M78 mountIR own Rust kernel + FontShaper integration check.
-// Never launches a browser or Playwright. Uses WebAssembly.instantiate on:
+// NODE-ONLY pure Node CLI for M78 mountIR own Rust kernel + FontShaper integration check,
+// extended by M211 with the end-to-end assembly verification (AIR1 template load -> instance SoA ->
+// slot patch -> own-kernel boxes vs Clean Full / baseline LK2, M95 SoA render bridge + M98 fragment
+// pipeline, dispose session-count fallback and honest invalid-input rejection). Pure Node WebAssembly
+// only: never launches a browser and never claims browser windowValid or formal M1 milestone gates.
+// Uses WebAssembly.instantiate on:
 //   - audit/crates/audit-layout-kernel/dist/audit_layout_kernel.wasm (own layout kernel, committed)
 //   - audit/crates/audit-font-shaper/dist/audit_font_shaper.wasm     (own font shaper, committed)
 //   - system font (C:/Windows/Fonts/arial.ttf etc., read from OS only — never copied/committed)
 //   - optional read-only baseline layout_kernel.wasm via --baseline-root or AUDIT_TYPORA_ROOT
+//   - committed compiled-IR fixture reports/compiled-ir/bin/clash-royale.air1 (AIR1 template source)
 //
 // Usage:
 //   node tools/mountir/run-own-kernel-check.mjs                      # prints summary JSON to stdout
