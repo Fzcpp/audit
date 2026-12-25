@@ -598,9 +598,19 @@ pub(super) fn add_area_names(lines: &mut Vec<Vec<String>>, areas: &crate::audit_
         while lines.len() <= start + span {
             lines.push(Vec::new());
         }
-        lines[start].push(format!("{}-start", name));
+        lines[start].push({
+            let mut start_name = String::with_capacity(name.len() + 6);
+            start_name.push_str(name);
+            start_name.push_str("-start");
+            start_name
+        });
         lines[start].push(name.clone());
-        lines[start + span].push(format!("{}-end", name));
+        lines[start + span].push({
+            let mut end_name = String::with_capacity(name.len() + 4);
+            end_name.push_str(name);
+            end_name.push_str("-end");
+            end_name
+        });
     }
 }
 

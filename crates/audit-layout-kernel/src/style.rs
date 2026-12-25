@@ -34,7 +34,7 @@ pub fn ch_width(style: &Value) -> f32 {
 }
 
 /// 子串查找（手写字节窗口，避免 `str::contains(&str)` 的 `StrSearcher` 单态化）。
-#[inline]
+#[inline(never)]
 pub fn contains_sub(text: &str, needle: &str) -> bool {
     let hay = text.as_bytes();
     let pat = needle.as_bytes();
@@ -80,6 +80,23 @@ fn split_args(text: &str) -> Vec<&str> {
     let tail = text[start..].trim();
     if !tail.is_empty() { out.push(tail); }
     out
+}
+
+/// 十进制无符号整数追加（与 `Display for u32` 输出一致，避免把 core::fmt 拉进冷路径）。
+#[inline(never)]
+pub(crate) fn push_u32_dec(out: &mut String, mut value: u32) {
+    let mut buf = [0u8; 10];
+    let mut len = 0usize;
+    loop {
+        buf[len] = b'0' + (value % 10) as u8;
+        len += 1;
+        value /= 10;
+        if value == 0 { break; }
+    }
+    while len > 0 {
+        len -= 1;
+        out.push(buf[len] as char);
+    }
 }
 
 /// 普通长度直接返回。数学函数只比较前缀，不为每次属性读取分配小写副本。
@@ -266,7 +283,9 @@ pub fn resolved(token: &str, basis: f32, font: f32, ch: f32) -> Option<f32> {
     if let Some(value) = fast_px(text) {
         return Some(value);
     }
-    if math_function(text).is_some() { return Some(eval_math(text, basis, font, ch)); }
+    if matches!(text.as_bytes().first(), Some(b'c' | b'C' | b'm' | b'M')) && math_function(text).is_some() {
+        return Some(eval_math(text, basis, font, ch));
+    }
     resolved_single(text, basis, font, ch)
 }
 
