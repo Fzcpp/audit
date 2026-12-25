@@ -523,6 +523,13 @@ function stableComponentIdForKey(nodeKey) {
   return `soa-comp:${typeof nodeKey}:${String(nodeKey)}`;
 }
 
+// Length-escaped, type-tagged identity for a (nodeKey, occurrence) pair. Injective over the
+// pair and never equal to a raw nodeKey, so duplicate-row keys cannot alias a real nodeKey.
+function encodeSoaStateKey(nodeKey, occurrence) {
+  const text = String(nodeKey);
+  return `soa-state:${typeof nodeKey}:${text.length}:${text}#${occurrence}`;
+}
+
 function createSceneState() {
   return {
     nodeSlots: new Map(),
@@ -552,29 +559,17 @@ function registerGenericTemplate(builder, templateCache, programFamily, stride) 
   return entry;
 }
 
-function writePatchesToScenePool(builder, slotIdxInSpan, slotSpan, stride, patches, mergeGapBytes) {
+function writePatchesToScenePool(builder, slotIdxInSpan, slotSpan, stride, patches) {
   const poolBytes = builder.poolBytes;
   const slotByteBase = slotIdxInSpan * slotSpan;
-  const dirtyIntervals = [];
   for (const patch of patches) {
     if (patch.byteOffset < 0 || patch.byteOffset + patch.values.length * 4 > stride) continue;
     const tmp = new Float32Array(patch.values.length);
     for (let j = 0; j < patch.values.length; j += 1) tmp[j] = patch.values[j];
     const tmpBytes = new Uint8Array(tmp.buffer);
     const start = slotByteBase + patch.byteOffset;
-    for (let b = 0; b < tmpBytes.length; b += 4) {
-      if (poolBytes[start + b] !== tmpBytes[b]
-        || poolBytes[start + b + 1] !== tmpBytes[b + 1]
-        || poolBytes[start + b + 2] !== tmpBytes[b + 2]
-        || poolBytes[start + b + 3] !== tmpBytes[b + 3]) {
-        dirtyIntervals.push([patch.byteOffset + b, patch.byteOffset + b + 4]);
-      }
-    }
+    if (start + tmpBytes.length > poolBytes.byteLength) continue;
     poolBytes.set(tmpBytes, start);
-  }
-  const merged = mergeByteRanges(dirtyIntervals, mergeGapBytes || 0);
-  for (const [s, e] of merged) {
-    builder.uploadTracker.markInstanceFieldDirty(slotIdxInSpan, s, e - s);
   }
 }
 
@@ -682,15 +677,52 @@ export function commitSceneBuilderFromSoa(boxesSoA, mapping, builderOrOptions = 
   const aliveCandidates = capacitySlots !== null ? allCandidates.slice(0, capacitySlots) : allCandidates;
   const overflowCount = allCandidates.length - aliveCandidates.length;
   const overflowKeys = allCandidates.slice(aliveCandidates.length).map((c) => c.nodeKey);
-  const aliveKeySet = new Set(aliveCandidates.map((c) => c.nodeKey));
+
+  // Duplicate nodeKey rows must never alias onto one SceneBuilder component/slot: every row gets
+  // a stable per-occurrence state identity that cannot collide with any raw nodeKey.
+  const nodeKeyOccurrences = new Map();
+  for (const candidate of aliveCandidates) {
+    const key = candidate.nodeKey;
+    const occurrence = nodeKeyOccurrences.get(key) || 0;
+    nodeKeyOccurrences.set(key, occurrence + 1);
+    candidate.stateKey = encodeSoaStateKey(key, occurrence);
+  }
+  const aliveKeySet = new Set(aliveCandidates.map((c) => c.stateKey));
+
+  // Spec strides wider than the upload tracker's byte width cannot be reported dirty (the delta
+  // scan itself is bounded by the tracker stride), so reject them loudly instead of truncating.
+  const trackableStrideBytes = builder.uploadTracker.strideBytes;
+  for (const candidate of aliveCandidates) {
+    const specStride = candidate.spec.stride !== undefined
+      ? candidate.spec.stride
+      : resolveInstanceStride(resolveSpecProgramFamilyInput(candidate.spec, familyOpts));
+    if (specStride > trackableStrideBytes) {
+      throw new RangeError(
+        `commitSceneBuilderFromSoa: instance stride ${specStride} for nodeKey ${String(candidate.nodeKey)} exceeds SceneBuilder upload strideBytes ${trackableStrideBytes}`,
+      );
+    }
+  }
+
+  // Pending dirty ranges of slots about to be removed/recycled: SceneBuilder's removeComponent
+  // clears slot dirty, but bytes the previous occupant changed and the GPU has not received yet
+  // must stay dirty across the hand-off (pool-mode dirty accumulates until consume).
+  const pendingDirtyBySlot = new Map();
+  const capturePendingSlotDirty = (slotIdx) => {
+    const ranges = builder.uploadTracker.getDirtyRanges(slotIdx);
+    if (ranges.length === 0) return;
+    const existing = pendingDirtyBySlot.get(slotIdx);
+    if (existing) existing.push(...ranges);
+    else pendingDirtyBySlot.set(slotIdx, ranges);
+  };
 
   // Recycle slots of nodes no longer alive (removed from mapping/SoA or exceeding capacity).
-  for (const [nodeKey, sceneSlot] of Array.from(state.nodeSlots.entries())) {
-    if (!aliveKeySet.has(nodeKey)) {
-      const compId = state.compIdByNodeKey.get(nodeKey) || stableComponentIdForKey(nodeKey);
+  for (const [stateKey, sceneSlot] of Array.from(state.nodeSlots.entries())) {
+    if (!aliveKeySet.has(stateKey)) {
+      const compId = state.compIdByNodeKey.get(stateKey) || stableComponentIdForKey(stateKey);
+      capturePendingSlotDirty(sceneSlot);
       if (builder.components.has(compId)) builder.removeComponent(compId);
-      state.nodeSlots.delete(nodeKey);
-      state.compIdByNodeKey.delete(nodeKey);
+      state.nodeSlots.delete(stateKey);
+      state.compIdByNodeKey.delete(stateKey);
       state.freeSlots.push(sceneSlot);
     }
   }
@@ -698,6 +730,7 @@ export function commitSceneBuilderFromSoa(boxesSoA, mapping, builderOrOptions = 
   for (const comp of Array.from(builder.components.values())) {
     if (comp._soaNodeKey !== undefined && !aliveKeySet.has(comp._soaNodeKey)) {
       const slotIdx = comp.items.length > 0 ? comp.items[0].slotId - builder.firstSlotId : 0;
+      capturePendingSlotDirty(slotIdx);
       builder.removeComponent(comp.componentId);
       if (!state.freeSlots.includes(slotIdx) && !Array.from(state.nodeSlots.values()).includes(slotIdx)) {
         state.freeSlots.push(slotIdx);
@@ -709,15 +742,32 @@ export function commitSceneBuilderFromSoa(boxesSoA, mapping, builderOrOptions = 
   const slotSpan = builder._poolSpan();
   const freedSlotsThisFrame = new Set(state.freeSlots);
 
+  // Snapshot each alive slot's previous bytes before any template/patch write this frame so the
+  // dirty tracker reports the exact byte delta against what the pool/GPU held before the frame.
+  const scanStrideBytes = Math.min(slotSpan, trackableStrideBytes);
+  const baselineScanLength = scanStrideBytes - (scanStrideBytes % 4);
+  const slotBaselines = new Map();
+  const captureBaseline = (slotIdx) => {
+    if (slotBaselines.has(slotIdx)) return;
+    const base = slotIdx * slotSpan;
+    const bytes = builder.poolBytes;
+    if (baselineScanLength > 0 && base + baselineScanLength <= bytes.byteLength) {
+      slotBaselines.set(slotIdx, bytes.slice(base, base + baselineScanLength));
+    } else {
+      slotBaselines.set(slotIdx, new Uint8Array(Math.max(0, baselineScanLength)));
+    }
+  };
+
   // Assign scene slots to alive nodes, reusing existing slots for live nodes and free-list slots for new ones.
   const entries = [];
   for (const candidate of aliveCandidates) {
-    const { nodeKey, spec, soaIndex } = candidate;
-    let sceneSlot = state.nodeSlots.get(nodeKey);
-    const existingCompId = state.compIdByNodeKey.get(nodeKey);
+    const { nodeKey, spec, soaIndex, stateKey } = candidate;
+    let sceneSlot = state.nodeSlots.get(stateKey);
+    const existingCompId = state.compIdByNodeKey.get(stateKey);
 
     if (sceneSlot !== undefined && existingCompId && builder.components.has(existingCompId)) {
       // Live node keeps its slot identity; update metadata in place (never touches slot numbers).
+      captureBaseline(sceneSlot);
       builder.updateComponent(existingCompId, { visible: spec.visible !== false });
     } else {
       if (sceneSlot === undefined) {
@@ -728,20 +778,21 @@ export function commitSceneBuilderFromSoa(boxesSoA, mapping, builderOrOptions = 
         }
       }
       freedSlotsThisFrame.delete(sceneSlot);
-      const componentId = stableComponentIdForKey(nodeKey);
+      captureBaseline(sceneSlot);
+      const componentId = stableComponentIdForKey(stateKey);
       const programFamily = resolveSpecProgramFamilyInput(spec, familyOpts);
       const stride = spec.stride !== undefined ? spec.stride : resolveInstanceStride(programFamily);
       const tpl = registerGenericTemplate(builder, templateCache, programFamily, stride);
-      addComponentAtSceneSlot(builder, componentId, tpl.templateId, sceneSlot, nodeKey, spec);
-      state.nodeSlots.set(nodeKey, sceneSlot);
-      state.compIdByNodeKey.set(nodeKey, componentId);
+      addComponentAtSceneSlot(builder, componentId, tpl.templateId, sceneSlot, stateKey, spec);
+      state.nodeSlots.set(stateKey, sceneSlot);
+      state.compIdByNodeKey.set(stateKey, componentId);
       if (sceneSlot + 1 > state.highWater) state.highWater = sceneSlot + 1;
       // Ensure _poolSlotCount covers the allocated slot span.
       builder._poolSlotCount = Math.max(builder._poolSlotCount, sceneSlot + 1);
       builder._ensurePoolCapacity();
     }
 
-    const compId = state.compIdByNodeKey.get(nodeKey);
+    const compId = state.compIdByNodeKey.get(stateKey);
     const comp = builder.components.get(compId);
     const slotId = comp.items[0].slotId;
     // Use sceneSlot (pool index in span) as the pool addressing index; slotId is builder's slotId.
@@ -757,7 +808,7 @@ export function commitSceneBuilderFromSoa(boxesSoA, mapping, builderOrOptions = 
 
   // Zero freed pool slots that are not re-occupied this frame, then write active nodes' instance bytes.
   for (const slotIdx of freedSlotsThisFrame) {
-    zeroSceneSlotIfNonZero(builder, slotIdx, slotSpan, builder.slotStride);
+    zeroSceneSlotIfNonZero(builder, slotIdx, slotSpan, scanStrideBytes);
   }
 
   const slotIdToSceneSlot = new Map();
@@ -783,7 +834,8 @@ export function commitSceneBuilderFromSoa(boxesSoA, mapping, builderOrOptions = 
   assembled.poolByteLength = builder._poolSlotCount * slotSpan;
 
   // Run SceneBuilder's own commitFrame on the maintained components (for callers inspecting SceneBuilder),
-  // then write authoritative per-slot instance bytes into SceneBuilder's pool & dirty tracker.
+  // then write authoritative per-slot instance bytes into SceneBuilder's pool; dirty ranges are derived
+  // below from the exact byte delta against the pre-frame slot baselines.
   builder.commitFrame(null, { cull: false });
 
   const mergeGap = options.maxMergeGapBytes !== undefined ? options.maxMergeGapBytes : 0;
@@ -799,7 +851,41 @@ export function commitSceneBuilderFromSoa(boxesSoA, mapping, builderOrOptions = 
         programFamily: familyOpts.programFamily,
         defaultProgramFamily,
       });
-      writePatchesToScenePool(builder, entry.slotIndexInPool, slotSpan, specStride, patches, mergeGap);
+      writePatchesToScenePool(builder, entry.slotIndexInPool, slotSpan, specStride, patches);
+    }
+  }
+
+  // Mark dirty byte ranges from the exact per-slot delta against the pre-frame baseline:
+  // this covers template default writes inside addComponent, recycled-slot leftovers and
+  // builder.commitFrame's silent origin sync, and never marks unchanged bytes.
+  for (const entry of entries) {
+    const baseline = slotBaselines.get(entry.slotIndexInPool);
+    const scanLength = baseline ? baseline.length : baselineScanLength;
+    if (scanLength <= 0) continue;
+    const slotByteBase = entry.slotIndexInPool * slotSpan;
+    const poolBytes = builder.poolBytes;
+    if (slotByteBase + scanLength > poolBytes.byteLength) continue;
+    const baselineBytes = baseline || new Uint8Array(scanLength);
+    const intervals = [];
+    for (let off = 0; off < scanLength; off += 4) {
+      if (poolBytes[slotByteBase + off] !== baselineBytes[off]
+        || poolBytes[slotByteBase + off + 1] !== baselineBytes[off + 1]
+        || poolBytes[slotByteBase + off + 2] !== baselineBytes[off + 2]
+        || poolBytes[slotByteBase + off + 3] !== baselineBytes[off + 3]) {
+        intervals.push([off, off + 4]);
+      }
+    }
+    const merged = mergeByteRanges(intervals, mergeGap);
+    for (const [s, e] of merged) {
+      builder.uploadTracker.markInstanceFieldDirty(entry.slotIndexInPool, s, e - s);
+    }
+  }
+
+  // Re-apply pending dirty ranges captured from removed/recycled slots after the delta pass so
+  // un-uploaded bytes of a prior occupant stay dirty until the consumer uploads them.
+  for (const [slotIdx, ranges] of pendingDirtyBySlot) {
+    for (const [s, e] of ranges) {
+      builder.uploadTracker.markInstanceFieldDirty(slotIdx, s, e - s);
     }
   }
 
