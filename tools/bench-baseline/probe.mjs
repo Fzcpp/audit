@@ -77,18 +77,19 @@ function tryResolveTyporaRootForAssets({ cliTyporaRoot, env, auditDir, siblingRo
 }
 
 export function resolveKernelProbeAssetPaths(options = {}) {
+  const cwd = options.cwd || process.cwd();
+  const explicitPaths = options.paths || {};
+  const requestedWasmVersion = explicitPaths.wasmVersion || options.wasmVersion || KERNEL_PROBE_ASSET_RELATIVE_PATHS.wasmVersion;
   if (options.framesPath && options.wasmDir && options.baselineJson) {
     return {
-      framesPath: path.resolve(options.framesPath),
-      wasmDir: path.resolve(options.wasmDir),
-      baselineJson: path.resolve(options.baselineJson),
-      wasmVersion: options.wasmVersion || KERNEL_PROBE_ASSET_RELATIVE_PATHS.wasmVersion,
+      framesPath: path.resolve(cwd, options.framesPath),
+      wasmDir: path.resolve(cwd, options.wasmDir),
+      baselineJson: path.resolve(cwd, options.baselineJson),
+      wasmVersion: requestedWasmVersion,
     };
   }
   const env = options.env || process.env;
-  const cwd = options.cwd || process.cwd();
   const auditDir = path.resolve(options.auditDir || PROBE_AUDIT_ROOT);
-  const explicitPaths = options.paths || {};
   const resolveFromCwd = (p) => (p ? path.resolve(cwd, String(p)) : undefined);
 
   const direct = {
@@ -97,7 +98,7 @@ export function resolveKernelProbeAssetPaths(options = {}) {
     baselineJson: resolveFromCwd(options.baselineJson || explicitPaths.baselineJson || env[KERNEL_PROBE_ENV_VARS.baselineJson]),
   };
   if (direct.framesPath && direct.wasmDir && direct.baselineJson) {
-    return { ...direct, wasmVersion: explicitPaths.wasmVersion || KERNEL_PROBE_ASSET_RELATIVE_PATHS.wasmVersion };
+    return { ...direct, wasmVersion: requestedWasmVersion };
   }
 
   const roots = candidateSiblingRoots(auditDir, env);
@@ -126,7 +127,8 @@ export function resolveKernelProbeAssetPaths(options = {}) {
     if (options.layoutRoot || env.AUDIT_LAYOUT_ROOT) candidates.push(path.join(path.resolve(options.layoutRoot || env.AUDIT_LAYOUT_ROOT), relDir));
     for (const r of roots) candidates.push(path.join(r, 'typora-wt-layout', relDir));
     candidates.push(path.resolve(auditDir, relDir));
-    direct.wasmDir = candidates.find((d) => d && isNonEmptyFile(path.join(d, 'wasm-41fca03.wasm'))) || candidates[0] || path.resolve(auditDir, relDir);
+    const wasmFileName = `wasm-${requestedWasmVersion}.wasm`;
+    direct.wasmDir = candidates.find((d) => d && isNonEmptyFile(path.join(d, wasmFileName))) || candidates[0] || path.resolve(auditDir, relDir);
   }
 
   if (!direct.baselineJson) {
@@ -142,7 +144,7 @@ export function resolveKernelProbeAssetPaths(options = {}) {
     direct.baselineJson = candidates.find(isNonEmptyFile) || candidates[0] || path.resolve(auditDir, rel);
   }
 
-  return { ...direct, wasmVersion: explicitPaths.wasmVersion || KERNEL_PROBE_ASSET_RELATIVE_PATHS.wasmVersion };
+  return { ...direct, wasmVersion: requestedWasmVersion };
 }
 
 export const KERNEL_PROBE_ASSET_PATHS = Object.freeze(resolveKernelProbeAssetPaths());
@@ -189,7 +191,7 @@ export function kernelProbeAssetsAvailable(paths = null) {
   return required.every(isNonEmptyFile);
 }
 
-export function kernelProbeV2AssetsAvailable(paths = null, wasmVersion = KERNEL_PROBE_V2_METHOD.wasmVersion) {
+export function kernelProbeV2MissingAssets(paths = null, wasmVersion = KERNEL_PROBE_V2_METHOD.wasmVersion) {
   const resolved = paths && paths.framesPath && paths.baselineJson && paths.wasmDir
     ? paths
     : resolveKernelProbeAssetPaths({ paths: paths || {} });
@@ -198,7 +200,56 @@ export function kernelProbeV2AssetsAvailable(paths = null, wasmVersion = KERNEL_
     resolved.baselineJson,
     path.join(resolved.wasmDir, `wasm-${wasmVersion}.wasm`),
   ];
-  return required.every(isNonEmptyFile);
+  return required.filter((p) => !isNonEmptyFile(p));
+}
+
+export function kernelProbeV2AssetsAvailable(paths = null, wasmVersion = KERNEL_PROBE_V2_METHOD.wasmVersion) {
+  return kernelProbeV2MissingAssets(paths, wasmVersion).length === 0;
+}
+
+export function isKernelProbeResult(probe, method = null) {
+  if (!probe || typeof probe !== 'object') return false;
+  if (probe.fallback === true || probe.fallbackFrom || probe.fallbackReason) return false;
+  if (typeof probe.mode !== 'string' || !probe.mode.startsWith('kernel_step-')) return false;
+  if (method && probe.method !== method) return false;
+  return true;
+}
+
+export function classifyPreLockProbeResult(probe, { method = null, thresholdPct = 25 } = {}) {
+  if (!probe || typeof probe !== 'object') {
+    return { accepted: false, retryable: true, hardRefuse: true, reason: 'probe-missing' };
+  }
+  if (probe.fallback === true || probe.fallbackFrom || probe.fallbackReason || probe.mode === 'cpu-loop-v2-fallback') {
+    return {
+      accepted: false,
+      retryable: false,
+      hardRefuse: true,
+      reason: `probe-fallback:${probe.fallbackReason || probe.fallbackFrom || probe.mode || 'unknown'}`,
+    };
+  }
+  if (!isKernelProbeResult(probe, method)) {
+    return {
+      accepted: false,
+      retryable: false,
+      hardRefuse: true,
+      reason: `not-kernel-probe:${probe.mode || 'unknown'}${method ? `(expected=${method})` : ''}`,
+    };
+  }
+  const ratioValues = Array.isArray(probe.ratioValues) ? probe.ratioValues : Object.values(probe.ratios || {});
+  if (!ratioValues.length) {
+    return { accepted: false, retryable: false, hardRefuse: true, reason: 'ratioValues-missing' };
+  }
+  const maxDev = Number(probe.maxDeviationPct);
+  if (!Number.isFinite(maxDev)) {
+    return { accepted: false, retryable: true, hardRefuse: false, reason: 'maxDeviationPct-invalid' };
+  }
+  if (probe.pass === false) {
+    return { accepted: false, retryable: true, hardRefuse: false, reason: `pass=false(maxDeviationPct=${maxDev})` };
+  }
+  if (!(maxDev < thresholdPct)) {
+    return { accepted: false, retryable: true, hardRefuse: false, reason: `maxDeviationPct=${maxDev}>=${thresholdPct}` };
+  }
+  return { accepted: true, retryable: false, hardRefuse: false, reason: 'ok' };
 }
 
 function loadBaselineFields(rebased) {
@@ -295,7 +346,8 @@ export function runKernelStepProbeV2(options = {}) {
   const thresholdPct = Number(options.thresholdPct ?? KERNEL_PROBE_V2_METHOD.thresholdPct);
   const methodSpec = KERNEL_PROBE_V2_METHOD;
   const paths = resolveKernelProbeAssetPaths(options);
-  if (!kernelProbeV2AssetsAvailable(paths, methodSpec.wasmVersion)) {
+  const missingAssets = kernelProbeV2MissingAssets(paths, methodSpec.wasmVersion);
+  if (missingAssets.length > 0) {
     const fb = runCpuLoopProbeV2({
       label: `${label}-cpu-fallback`,
       iterations: options.iterations ?? options.iterationsPerSegmentPass,
@@ -304,8 +356,19 @@ export function runKernelStepProbeV2(options = {}) {
       segmentCount: options.segmentCount,
       passesPerSegment: options.passesPerSegment,
       baselineMs: options.baselineMs,
+      thresholdPct,
     });
-    return { ...fb, mode: 'cpu-loop-v2-fallback', fallbackFrom: methodSpec.methodId, fallbackReason: 'kernel-probe-assets-unavailable' };
+    return {
+      ...fb,
+      mode: 'cpu-loop-v2-fallback',
+      method: methodSpec.methodId,
+      fallback: true,
+      assetsAvailable: false,
+      missingAssets,
+      ratioValues: [],
+      fallbackFrom: methodSpec.methodId,
+      fallbackReason: 'kernel-probe-assets-unavailable',
+    };
   }
   const { frames, mods, baseline } = getKernelProbeAssets(paths, [methodSpec.wasmVersion]);
   const mod = mods[methodSpec.wasmVersion];
@@ -528,7 +591,14 @@ export function runKernelStepProbeLegacy(options = {}) {
   const paths = resolveKernelProbeAssetPaths(options);
   if (!kernelProbeAssetsAvailable(paths)) {
     const fb = runCpuLoopProbe({ ...options, label: `${label}-cpu-fallback`, method: PROBE_METHOD_LEGACY });
-    return { ...fb, fallbackFrom: PROBE_METHOD_LEGACY, fallbackReason: 'kernel-probe-assets-unavailable' };
+    return {
+      ...fb,
+      fallback: true,
+      assetsAvailable: false,
+      ratioValues: [],
+      fallbackFrom: PROBE_METHOD_LEGACY,
+      fallbackReason: 'kernel-probe-assets-unavailable',
+    };
   }
   const { frames, mods, baseline, wasmVersion } = getKernelProbeAssets(paths, PROBE_ORDERS);
   const rounds = Math.max(10, Math.trunc(options.rounds ?? 35));

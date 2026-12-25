@@ -12,14 +12,14 @@ import {
   listActiveSlots,
   sleepMs,
 } from './os-tools.mjs';
-import { runKernelStepProbe, runCpuLoopProbe } from './probe.mjs';
+import { runKernelStepProbe, runCpuLoopProbe, isKernelProbeResult, classifyPreLockProbeResult } from './probe.mjs';
 import {
   PROBE_METHOD_SEGMENTED_V2,
   KERNEL_PROBE_V2_METHOD,
   CPU_PROBE_V2_METHOD,
   normalizeProbeMethod,
 } from './probe-sampling.mjs';
-import { evaluateWindowValid } from './lock-lib.mjs';
+import { evaluateWindowValid, resolveWindowPolicy } from './lock-lib.mjs';
 import { resolveTyporaRoot, resolveGamesRoot, checkTyporaBaselineIntegrity, loadBaselineManifest, getMainCheckoutRoot } from './paths.mjs';
 import { buildClashRoyaleBaseline } from './build-and-serve.mjs';
 import { writeJsonAtomic } from './runner.mjs';
@@ -167,9 +167,53 @@ export function summarizeOuterMeta(outerMeta) {
     scriptExitCode: outerMeta.scriptExitCode,
     pageErrorsTotal: outerMeta.pageErrorsTotal,
     probesPass: outerMeta.probesPass,
-    postDriftRatio: outerMeta.inLockPostDriftRatio,
+    inLockPostDriftRatio: outerMeta.inLockPostDriftRatio,
     outerPostDriftRatio: outerMeta.outerPostDriftRatio,
+    postDriftRatio: outerMeta.postDriftRatio ?? outerMeta.inLockPostDriftRatio ?? null,
   };
+}
+
+export function runKernelProbeForWindow({ label, thresholdPct, method = PROTOCOL_POLICY.probeMethod, typoraRoot, ...rest }) {
+  return runKernelStepProbe({ label, thresholdPct, method, typoraRoot, ...rest });
+}
+
+export function applyOuterWindowVerdict(outerMeta, { policy = PROTOCOL_POLICY, method = PROTOCOL_POLICY.probeMethod } = {}) {
+  const resolvedPolicy = resolveWindowPolicy(policy);
+  const probes = outerMeta && outerMeta.probes && typeof outerMeta.probes === 'object' ? outerMeta.probes : {};
+  const normalizeProbe = (p) => {
+    if (!p || typeof p !== 'object') return p ?? null;
+    const ratioValues = Array.isArray(p.ratioValues) && p.ratioValues.length > 0
+      ? p.ratioValues
+      : Object.values(p.ratios && typeof p.ratios === 'object' ? p.ratios : {});
+    return { ...p, ratioValues };
+  };
+  const preWindow = normalizeProbe(probes.preWindow);
+  const postWindow = normalizeProbe(probes.postWindow);
+  const preLock = normalizeProbe(probes.preLock);
+  outerMeta.probes = { ...probes, preWindow, postWindow, preLock };
+  outerMeta.preLockProbeRequired = true;
+  const ratioOk = (p) => Array.isArray(p?.ratioValues) && p.ratioValues.length > 0
+    && p.ratioValues.every((r) => typeof r === 'number' && Number.isFinite(r));
+  const preLockDevOk = !!preLock && typeof preLock.maxDeviationPct === 'number'
+    && Number.isFinite(preLock.maxDeviationPct)
+    && preLock.maxDeviationPct < resolvedPolicy.preLockProbeMaxDeviationPct;
+  const probesPass = isKernelProbeResult(preWindow, method) && preWindow.pass === true && ratioOk(preWindow)
+    && isKernelProbeResult(postWindow, method) && postWindow.pass === true && ratioOk(postWindow)
+    && isKernelProbeResult(preLock, method) && preLock.pass !== false && ratioOk(preLock) && preLockDevOk;
+  outerMeta.probesPass = probesPass;
+  const evalMeta = {
+    ...outerMeta,
+    probes: { preWindow, postWindow, preLock },
+    preLockProbeRequired: true,
+    probesPass,
+    contextTrackingValid: outerMeta.contextTrackingValid === true,
+    functionalPass: outerMeta.functionalPass === true,
+  };
+  const verdict = evaluateWindowValid(evalMeta, policy);
+  outerMeta.windowValid = verdict.windowValid;
+  outerMeta.windowValidFailedChecks = verdict.failedChecks;
+  outerMeta.windowValidChecks = verdict.checks;
+  return verdict;
 }
 
 export async function runWrapper(options) {
@@ -295,10 +339,7 @@ export async function runWrapper(options) {
     outerMeta.scriptExitCode = 99;
     outerMeta.finishedAtMs = Date.now();
     outerMeta.finishedAt = new Date(outerMeta.finishedAtMs).toISOString();
-    const verdict = evaluateWindowValid(outerMeta, PROTOCOL_POLICY);
-    outerMeta.windowValid = false;
-    outerMeta.windowValidFailedChecks = verdict.failedChecks;
-    outerMeta.windowValidChecks = verdict.checks;
+    const verdict = applyOuterWindowVerdict(outerMeta, { method: probeMethod });
     writeJsonAtomic(outerMetaOut, outerMeta);
     writeJsonAtomic(resultOut, { outerMeta, verdict, summary: null, reason: outerMeta.fatalError });
     process.stdout.write(JSON.stringify(summarizeOuterMeta(outerMeta), null, 2) + '\n');
@@ -307,27 +348,38 @@ export async function runWrapper(options) {
 
   // 锁外 pre-lock kernel_step 水位预探针（建锁前检查宿主吞吐基线，最多 3 次尝试；不通过则不建锁）
   const preLockMaxAttempts = PROTOCOL_POLICY.preLockProbeMaxAttempts;
+  let preLockRefusalReason = '';
   for (let attempt = 1; attempt <= preLockMaxAttempts; attempt += 1) {
-    const p = runKernelStepProbe({ label: `pre-lock-${cli.runTag}-${attempt}`, thresholdPct: PROTOCOL_POLICY.preLockProbeMaxDeviationPct, method: probeMethod });
+    const p = runKernelProbeForWindow({
+      label: `pre-lock-${cli.runTag}-${attempt}`,
+      thresholdPct: PROTOCOL_POLICY.preLockProbeMaxDeviationPct,
+      method: probeMethod,
+      typoraRoot,
+    });
     outerMeta.probes.preLockAttempts.push(p);
-    process.stdout.write(`[wrapper] pre-lock probe ${attempt}/${preLockMaxAttempts} method=${probeMethod} maxDev=${p.maxDeviationPct}% pass=${p.pass} hostLoadDuring=${p.hostLoadPctDuringProbe ?? '?'}%\n`);
-    if (p.maxDeviationPct < PROTOCOL_POLICY.preLockProbeMaxDeviationPct) {
+    const decision = classifyPreLockProbeResult(p, { method: probeMethod, thresholdPct: PROTOCOL_POLICY.preLockProbeMaxDeviationPct });
+    process.stdout.write(`[wrapper] pre-lock probe ${attempt}/${preLockMaxAttempts} method=${probeMethod} mode=${p?.mode || 'unknown'} maxDev=${p?.maxDeviationPct}% pass=${p?.pass} decision=${decision.accepted ? 'accepted' : `refused:${decision.reason}`} hostLoadDuring=${p?.hostLoadPctDuringProbe ?? '?'}%\n`);
+    if (decision.accepted) {
       outerMeta.probes.preLock = p;
+      break;
+    }
+    if (decision.hardRefuse) {
+      preLockRefusalReason = decision.reason;
+      process.stdout.write(`[wrapper] pre-lock 探针诚实拒绝建锁（不重试）: ${decision.reason}\n`);
       break;
     }
     if (attempt < preLockMaxAttempts) await sleepMs(15000);
   }
   if (!outerMeta.probes.preLock) {
-    outerMeta.fatalError = `pre-lock kernel_step 探针连续 ${preLockMaxAttempts} 次 maxDeviationPct >= ${PROTOCOL_POLICY.preLockProbeMaxDeviationPct}%（宿主水位未回稳），未建锁直接退出`;
+    outerMeta.fatalError = preLockRefusalReason
+      ? `pre-lock kernel_step 探针诚实拒绝（不建锁）: ${preLockRefusalReason}（缺少冻结探针资产或发生 CPU 回退时不得进入正式计时窗）`
+      : `pre-lock kernel_step 探针连续 ${preLockMaxAttempts} 次 maxDeviationPct >= ${PROTOCOL_POLICY.preLockProbeMaxDeviationPct}%（宿主水位未回稳），未建锁直接退出`;
     outerMeta.lockCreatedByWrapper = false;
     outerMeta.lockExistsAfterRelease = fs.existsSync(chromeLockPath);
     outerMeta.scriptExitCode = 95;
     outerMeta.finishedAtMs = Date.now();
     outerMeta.finishedAt = new Date(outerMeta.finishedAtMs).toISOString();
-    const verdict = evaluateWindowValid(outerMeta, PROTOCOL_POLICY);
-    outerMeta.windowValid = false;
-    outerMeta.windowValidFailedChecks = verdict.failedChecks;
-    outerMeta.windowValidChecks = verdict.checks;
+    const verdict = applyOuterWindowVerdict(outerMeta, { method: probeMethod });
     writeJsonAtomic(outerMetaOut, outerMeta);
     writeJsonAtomic(resultOut, { outerMeta, verdict, reason: outerMeta.fatalError });
     process.stdout.write(`[wrapper] pre-lock 探针未过，未建锁退出。outerMeta 已写 ${outerMetaOut}\n`);
@@ -352,10 +404,7 @@ export async function runWrapper(options) {
     outerMeta.scriptExitCode = 98;
     outerMeta.finishedAtMs = Date.now();
     outerMeta.finishedAt = new Date(outerMeta.finishedAtMs).toISOString();
-    const verdict = evaluateWindowValid(outerMeta, PROTOCOL_POLICY);
-    outerMeta.windowValid = false;
-    outerMeta.windowValidFailedChecks = verdict.failedChecks;
-    outerMeta.windowValidChecks = verdict.checks;
+    const verdict = applyOuterWindowVerdict(outerMeta, { method: probeMethod });
     writeJsonAtomic(outerMetaOut, outerMeta);
     writeJsonAtomic(resultOut, { outerMeta, verdict, reason: outerMeta.fatalError });
     return { outerMeta, verdict, exitCode: 98 };
@@ -384,7 +433,7 @@ export async function runWrapper(options) {
     process.stdout.write(`[wrapper] 建锁后立即复核 preSlotsBeforeLock=${outerMeta.preSlotsBeforeLock} preChromeCount=${outerMeta.preChromeCount}\n`);
 
     // 锁内 pre-window kernel_step 探针（单窗固定采样协议，事先冻结，不与 post 不对称重跑）
-    const preWindow = runKernelStepProbe({ label: `pre-window-${cli.runTag}`, thresholdPct: 25, method: probeMethod });
+    const preWindow = runKernelProbeForWindow({ label: `pre-window-${cli.runTag}`, thresholdPct: 25, method: probeMethod, typoraRoot });
     outerMeta.probes.preWindow = preWindow;
     process.stdout.write(`[wrapper] in-lock preWindow method=${probeMethod} maxDev=${preWindow.maxDeviationPct}% aggregate18Us=${preWindow.current?.aggregate18Us} hostLoadDuring=${preWindow.hostLoadPctDuringProbe ?? '?'}%\n`);
 
@@ -476,7 +525,7 @@ export async function runWrapper(options) {
 
     // 锁内 post-window kernel_step 探针（单窗固定采样协议，事先冻结规则，无论结果好坏绝不补跑）
     if (outerMeta.lockCreatedByWrapper) {
-      const postWindow = runKernelStepProbe({ label: `post-window-${cli.runTag}`, thresholdPct: 25, method: probeMethod });
+      const postWindow = runKernelProbeForWindow({ label: `post-window-${cli.runTag}`, thresholdPct: 25, method: probeMethod, typoraRoot });
       outerMeta.probes.postWindow = postWindow;
       const preW = outerMeta.probes.preWindow;
       outerMeta.inLockPostDriftRatio = preW && preW.primaryUs && postWindow.primaryUs
@@ -517,25 +566,7 @@ export async function runWrapper(options) {
     outerMeta.lockHeldThroughoutOuterRun = outerMeta.lockHeldThroughout;
 
     // 合并锁内外 windowValid 硬条件：docs/06 §4.3 + runner 内 bare 聚合检查
-    const combinedProbes = {
-      preWindow: outerMeta.probes.preWindow ? { ...outerMeta.probes.preWindow, ratioValues: Object.values(outerMeta.probes.preWindow.ratios || {}) } : null,
-      postWindow: outerMeta.probes.postWindow ? { ...outerMeta.probes.postWindow, ratioValues: Object.values(outerMeta.probes.postWindow.ratios || {}) } : null,
-      preLock: outerMeta.probes.preLock ? { ...outerMeta.probes.preLock, ratioValues: Object.values(outerMeta.probes.preLock.ratios || {}) } : null,
-    };
-    const evalMeta = {
-      ...outerMeta,
-      probes: combinedProbes,
-      preLockProbeRequired: true,
-      probesPass: !!outerMeta.probes.preWindow && outerMeta.probes.preWindow.pass === true
-        && !!outerMeta.probes.postWindow && outerMeta.probes.postWindow.pass === true
-        && !!outerMeta.probes.preLock && outerMeta.probes.preLock.maxDeviationPct < PROTOCOL_POLICY.preLockProbeMaxDeviationPct,
-      contextTrackingValid: outerMeta.contextTrackingValid === true,
-      functionalPass: outerMeta.functionalPass === true,
-    };
-    const verdict = evaluateWindowValid(evalMeta, PROTOCOL_POLICY);
-    outerMeta.windowValid = verdict.windowValid;
-    outerMeta.windowValidFailedChecks = verdict.failedChecks;
-    outerMeta.windowValidChecks = verdict.checks;
+    const verdict = applyOuterWindowVerdict(outerMeta, { method: probeMethod });
     outerMeta.finishedAtMs = Date.now();
     outerMeta.finishedAt = new Date(outerMeta.finishedAtMs).toISOString();
 

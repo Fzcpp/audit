@@ -94,7 +94,10 @@ export function renderMarkdownReport(reportJson, options = {}) {
         ? `方法=${m}（K=${p.segmentCount || 9} 段 × 每段 ${p.passesPerSegment || 5} pass 段内中位→段间中位，预热 CV<3% 轮数区间 ${p.warmupMinRounds || 6}..${p.warmupMaxRounds || 20}，事先冻结不重跑）`
         : `方法=${m}（CPU 循环回退/纯 CPU 探针，K=${p.segmentCount || 9} 段 × 每段 ${p.passesPerSegment || 5} pass 中位数）`)
       : `方法=${m}（35 轮 5 版本交错、41fca03 取 30 次上中位数）`;
-    return `相对冻结基线 \`maxDeviationPct=${p.maxDeviationPct}%\` (${detail})（aggregate18Us=\`${p.primaryUs ?? '—'}\`）`;
+    const fallback = (p.fallback === true || p.fallbackFrom || p.fallbackReason || (typeof p.mode === 'string' && p.mode.includes('fallback')))
+      ? `；回退=${p.mode || 'cpu-loop-v2-fallback'}（原因=${p.fallbackReason || p.fallbackFrom || 'unknown'}，非 kernel-probe，不可作为 windowValid 证据）`
+      : '';
+    return `相对冻结基线 \`maxDeviationPct=${p.maxDeviationPct}%\` (${detail})（aggregate18Us=\`${p.primaryUs ?? '—'}\`）${fallback}`;
   };
   lines.push(`- 探针水位明细：锁外 pre-lock \`maxDeviationPct=${probes.preLock?.maxDeviationPct ?? '—'}%\`；锁内 preWindow ${probeDesc(probes.preWindow)}；锁内 postWindow ${probeDesc(probes.postWindow)}。`);
   if (meta.fatalError) lines.push(`- fatalError：\`${String(meta.fatalError).replace(/`/g, "'")}\``);
@@ -183,11 +186,14 @@ export function renderMarkdownReport(reportJson, options = {}) {
     lines.push(`| ${label} | ${cells.join(' | ')} |`);
   }
   lines.push('');
-
-  lines.push('### 4.2 双口径时延：syncMs、row.t、wallToSettled（median / p50 / p95 / min / max / mean / n，ms）');
+  lines.push('- **layoutMs vs Lp 口径**：裸跑未开 `__typoraLayoutTrace` 时 `lastFrame` 无 `kernelMs`，`blocks[b].layoutMs`（与 `blocks[b].exclusive.layoutMs` / `LpUpperBoundEqualsLayoutMs` 同值）是**未扣 K 的布局总耗时（含 K）**，不能冒称 `Lp`；精确 `Lp = layoutMs - kernelMs` 仅在 §6 插桩诊断轮给出，不与裸跑混算。');
   lines.push('');
-  for (const metric of ['syncMs', 'rowT', 'wallToSettled']) {
-    lines.push(`#### \`${metric}\``);
+
+  lines.push('### 4.2 双口径时延：syncMs、pointerUpSyncMs、row.t、wallToSettled（median / p50 / p95 / min / max / mean / n，ms）');
+  lines.push('');
+  const METRIC_TITLES = { syncMs: 'syncMs', pointerUpSyncMs: 'pointerUpSyncMs', rowT: 'row.t（rowT）', wallToSettled: 'wallToSettled' };
+  for (const metric of ['syncMs', 'pointerUpSyncMs', 'rowT', 'wallToSettled']) {
+    lines.push(`#### \`${METRIC_TITLES[metric] || metric}\``);
     lines.push('');
     lines.push('| 场景 | median | p50 | p95 | min | max | mean | n |');
     lines.push('|---|---:|---:|---:|---:|---:|---:|---:|');
