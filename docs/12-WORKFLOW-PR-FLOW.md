@@ -95,6 +95,8 @@ main（唯一长期开发主干；受保护；仅经 PR 合入；始终保持全
 | `scope-guard` | PR diff 文件清单与 PR 正文 Scope 段比对；越界或污染文件即失败 | `tools/pr-gate/scope-check.mjs`（M188） |
 | `directed-tests` | 按改动路径映射 module → `test/<module>/`，单进程 `--test-concurrency=1` 定向测试，透传真实退出码；无映射兜底 `test/smoke.test.mjs` | `tools/pr-gate/directed-tests.mjs`（M188） |
 
+**路径触发过滤**（`on.pull_request.paths`，见 `.github/workflows/pr-gate.yml`）：`src/**`、`tools/**`、`test/**`、`.github/**`、`crates/**`、`kernel/**`、`docs/**`、`reports/**`，以及根级 `README.md`、`AGENTS.md`。纯根文档-only PR（只改根级 `README.md`/`AGENTS.md`，PR #76/M299 即此形态）也须触发 `scope-guard` + `directed-tests`（无映射走 smoke 兜底），两项必需检查须出现且全绿才能合入；此仅扩大触发面，不放宽任何门禁判定（M302 回归测试 `test/pr-gate/workflow-paths.test.mjs`）。
+
 **合并准入（第一阶段标签门）**：
 
 1. PR Ready，模板必填项齐全；基线 commit 可定位；
