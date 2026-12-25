@@ -317,6 +317,58 @@ function sortContentKeys(keys, count) {
   }
 }
 
+export function styleContentKeyNormalized(style) {
+  if (!isPlainObject(style)) return styleContentKey(style);
+  const keys = Object.keys(style);
+  const keyCount = keys.length;
+  if (keyCount === 0) return '';
+  let prevKey = '';
+  for (let i = 0; i < keyCount; i += 1) {
+    const key = keys[i];
+    if (key.length === 0 || key === '__proto__') return styleContentKey(style);
+    if (i > 0 && !(prevKey < key)) return styleContentKey(style);
+    prevKey = key;
+    const value = style[key];
+    if (value === null || typeof value === 'string' || typeof value === 'boolean') continue;
+    if (typeof value === 'number' && Number.isFinite(value) && !Object.is(value, -0)) continue;
+    return styleContentKey(style);
+  }
+  const chunkCount = ((keyCount + 24) / 25) | 0;
+  const parts = new Array(chunkCount + keyCount * 2);
+  let p = chunkCount;
+  let c = 0;
+  let bits = 1;
+  for (let i = 0; i < keyCount; i += 1) {
+    const key = keys[i];
+    const value = style[key];
+    let tag;
+    let token;
+    if (value === null) {
+      tag = 0;
+      token = '';
+    } else if (typeof value === 'string') {
+      tag = 1;
+      token = escapeContentToken(value);
+    } else if (typeof value === 'number') {
+      tag = 2;
+      token = value === 0 ? 0 : value;
+    } else {
+      tag = 3;
+      token = value ? '1' : '0';
+    }
+    bits = bits * 4 + tag;
+    parts[p] = escapeContentToken(key);
+    parts[p + 1] = token;
+    p += 2;
+    if ((i + 1) % 25 === 0 || i + 1 === keyCount) {
+      parts[c] = bits;
+      c += 1;
+      bits = 1;
+    }
+  }
+  return parts.join('|');
+}
+
 export function styleContentKey(styleInput = {}) {
   if (styleInput == null) return '';
   if (!isPlainObject(styleInput)) fail('INVALID_TYPE', 'style: expected plain object');
@@ -397,22 +449,44 @@ function writeTaggedValue(w, value, key) {
   }
 }
 
-export function encodeStyleRecord(styleInput = {}, options = {}) {
-  const style = normalizeStyle(styleInput);
-  const computed = computeFontMetricsId(style);
-  let fontMetricsId;
-  if (options && options.fontMetricsId !== undefined) {
-    fontMetricsId = assertU32(options.fontMetricsId, 'style.fontMetricsId');
-    const allowedEmptyZero = fontMetricsId === 0 && Object.keys(style).length === 0;
-    if (fontMetricsId !== computed && !allowedEmptyZero) {
-      fail(
-        'FONT_METRICS_ID_MISMATCH',
-        `style.fontMetricsId ${fontMetricsId} does not match computed canonical FontSignature FNV-1a32 ${computed}`,
-      );
-    }
-  } else {
-    fontMetricsId = computed;
+const FONT_SIGNATURE_STYLE_KEYS = Object.freeze([
+  'fontFamily',
+  'fontSize',
+  'fontWeight',
+  'fontStyle',
+  'fontStretch',
+  'letterSpacing',
+  'wordSpacing',
+  'textTransform',
+  'fontVariantNumeric',
+  'fontFeatureSettings',
+  'fontKerning',
+  'direction',
+  'writingMode',
+  'textOrientation',
+  'unicodeBidi',
+  'lang',
+  'opticalSizing',
+  'variationSettings',
+  'synthesis',
+]);
+
+// Exact cache key for computeFontMetricsId(): computeFontMetricsKey() only consumes own enumerable
+// string values of FONT_SIGNATURE_STYLE_KEYS (filterFontSignatureInputs drops non-strings). Equal keys
+// therefore imply equal font metrics ids; differing keys may still hash-collide or normalize alike.
+export function styleFontMetricsCacheKey(style = {}) {
+  if (style === null || typeof style !== 'object') return '[]';
+  const present = [];
+  for (let i = 0; i < FONT_SIGNATURE_STYLE_KEYS.length; i += 1) {
+    const key = FONT_SIGNATURE_STYLE_KEYS[i];
+    if (!contentKeyHasOwn.call(style, key) || !Object.prototype.propertyIsEnumerable.call(style, key)) continue;
+    const value = style[key];
+    if (typeof value === 'string') present.push(key, value);
   }
+  return JSON.stringify(present);
+}
+
+function encodeStyleRecordBytes(style, fontMetricsId) {
   const known = [];
   const extras = [];
   for (const key of Object.keys(style)) {
@@ -438,6 +512,35 @@ export function encodeStyleRecord(styleInput = {}, options = {}) {
     writeTaggedValue(w, value, key);
   }
   return w.finish().slice();
+}
+
+export function encodeStyleRecord(styleInput = {}, options = {}) {
+  const style = normalizeStyle(styleInput);
+  const computed = computeFontMetricsId(style);
+  let fontMetricsId;
+  if (options && options.fontMetricsId !== undefined) {
+    fontMetricsId = assertU32(options.fontMetricsId, 'style.fontMetricsId');
+    const allowedEmptyZero = fontMetricsId === 0 && Object.keys(style).length === 0;
+    if (fontMetricsId !== computed && !allowedEmptyZero) {
+      fail(
+        'FONT_METRICS_ID_MISMATCH',
+        `style.fontMetricsId ${fontMetricsId} does not match computed canonical FontSignature FNV-1a32 ${computed}`,
+      );
+    }
+  } else {
+    fontMetricsId = computed;
+  }
+  return encodeStyleRecordBytes(style, fontMetricsId);
+}
+
+// Fast path for callers that already hold normalizeStyle() output: skips re-normalization and trusts
+// a precomputed fontMetricsId (e.g. cached by styleFontMetricsCacheKey) when provided.
+export function encodeNormalizedStyleRecord(style, fontMetricsId) {
+  if (!isPlainObject(style)) fail('INVALID_TYPE', 'style: expected plain object');
+  const resolved = fontMetricsId === undefined
+    ? computeFontMetricsId(style)
+    : assertU32(fontMetricsId, 'style.fontMetricsId');
+  return encodeStyleRecordBytes(style, resolved);
 }
 
 export function normalizeFontMetrics(input, label = 'fontMetrics') {
@@ -865,8 +968,7 @@ export function textBundleContentKey(input = {}) {
   return parts.join('|');
 }
 
-export function encodeTextBundle(bundleInput = {}) {
-  const bundle = normalizeTextBundle(bundleInput);
+function encodeTextBundleBytes(bundle) {
   const w = new ByteWriter(128);
   w.utf8(bundle.text);
   if (bundle.inline == null) {
@@ -885,6 +987,16 @@ export function encodeTextBundle(bundleInput = {}) {
   writeFontMetrics(w, bundle.fontMetrics);
   w.u32(bundle.metricsRev);
   return w.finish().slice();
+}
+
+export function encodeTextBundle(bundleInput = {}) {
+  return encodeTextBundleBytes(normalizeTextBundle(bundleInput));
+}
+
+// Fast path for callers that already hold normalizeTextBundle() output (skips re-normalization).
+export function encodeNormalizedTextBundle(bundle) {
+  if (!isPlainObject(bundle)) fail('INVALID_TYPE', 'textBundle: expected plain object');
+  return encodeTextBundleBytes(bundle);
 }
 
 export function normalizeNodeRecord(input, path = 'node') {
