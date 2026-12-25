@@ -329,14 +329,25 @@ export function createBridgeBackend(armMode, deps = {}) {
           if (k === 'id' || k === 'class' || k === 'style' || k === 'data-uid') continue;
           out[k] = d.getAttribute(k);
         }
+        const c = d.getAttribute('class');
+        if (c !== null) {
+          const toks = c.split(/[\t\n\f\r ]+/).filter(Boolean);
+          if (toks.length) out.class = toks.join(' ');
+        }
       } else {
         for (const k of Object.keys(el.attrs || {}).sort()) {
           if (k === 'id' || k === 'class' || k === 'style' || k === 'data-uid') continue;
           if (el.attrs[k] !== undefined) out[k] = String(el.attrs[k]);
         }
+        const clsRaw = classAttrRawOf(el);
+        if (clsRaw !== undefined) {
+          const toks = clsRaw.split(/[\t\n\f\r ]+/).filter(Boolean);
+          if (toks.length) out.class = toks.join(' ');
+        } else {
+          const cls = backend.classTokensOf(ctx, el);
+          if (cls.length) out.class = cls.join(' ');
+        }
       }
-      const cls = backend.classTokensOf(ctx, el);
-      if (cls.length) out.class = cls.join(' ');
       const sorted = {};
       for (const k of Object.keys(out).sort()) sorted[k] = out[k];
       return sorted;
@@ -385,7 +396,17 @@ export function createBridgeBackend(armMode, deps = {}) {
       // Whatever the bridge throws (or does not throw / partially applies) is measured as-is.
       const guard = createGuardedClassList(el, getVgCtx(ctx, el));
       ctxCurrent = ctx;
-      const result = runClassBatchOn(el, () => guard[method](...args));
+      const listArgs = Array.isArray(args) ? args : [];
+      const hint = useDom ? null : classListUpdateHint(el, method, listArgs);
+      const invoke = () => {
+        try {
+          return guard[method](...listArgs);
+        } catch (err) {
+          if (hint) hint.failed = true;
+          throw err;
+        }
+      };
+      const result = runClassBatchOn(el, invoke, hint);
       if (result && typeof result === 'object' && 'changed' in result) return undefined;
       return result;
     },
@@ -397,6 +418,9 @@ export function createBridgeBackend(armMode, deps = {}) {
       return parseClassTokens(el.className || '');
     },
     readClassName(ctx, el) {
+      if (useDom) return String(unwrap(el).className);
+      const raw = classAttrRawOf(el);
+      if (raw !== undefined) return raw;
       return backend.classTokensOf(ctx, el).join(' ');
     },
     setClassName(ctx, el, value) {
@@ -649,9 +673,19 @@ export function createBridgeBackend(armMode, deps = {}) {
       : (spec.class ? parseClassTokens(spec.class) : []);
     if (clsArr.length) {
       if (useDom) unwrap(el).classList.add(...clsArr);
-      else el._classes = new Set(clsArr);
+      else {
+        el._classes = new Set(clsArr);
+        // Mirror Chrome's parsed class attribute: fresh reconcile nodes keep the raw class
+        // string too, so later guarded class ops report the right oldValue/records.
+        if (Object.prototype.hasOwnProperty.call(el, '_classAttr')) {
+          const raw = spec.attrs && spec.attrs.class !== undefined && spec.attrs.class !== null && spec.attrs.class !== ''
+            ? String(spec.attrs.class)
+            : clsArr.join(' ');
+          el._classAttr = raw;
+        }
+      }
     }
-    if (spec.style && typeof spec.style === 'object') {
+    if (spec.style && typeof spec.style === 'object' && Object.keys(spec.style).length > 0) {
       if (useDom) {
         for (const k of Object.keys(spec.style)) unwrap(el).style.setProperty(toKebabLocal(k), String(spec.style[k]));
       } else {
@@ -872,6 +906,46 @@ function normalizeListenerOpts(options) {
   const out = { capture: !!o.capture, once: !!o.once, passive: !!o.passive };
   if (o.signal) out.signal = o.signal;
   return out;
+}
+
+function classAttrRawOf(el) {
+  if (!el || typeof el !== 'object') return undefined;
+  if (Object.prototype.hasOwnProperty.call(el, '_classAttr')) {
+    if (el._classAttr !== undefined && el._classAttr !== null) return String(el._classAttr);
+  }
+  if (el.attrs && typeof el.attrs === 'object' && Object.prototype.hasOwnProperty.call(el.attrs, 'class')) {
+    if (el.attrs.class !== undefined && el.attrs.class !== null) return String(el.attrs.class);
+  }
+  return undefined;
+}
+
+function currentClassHas(el, token) {
+  const tok = String(token);
+  if (el && el._classes && typeof el._classes.has === 'function') return el._classes.has(tok);
+  const raw = classAttrRawOf(el);
+  if (raw !== undefined) return raw.split(/[\t\n\f\r ]+/).filter(Boolean).includes(tok);
+  return false;
+}
+
+// Chrome DOMTokenList methods run the "update steps" (re-set the class attribute + queue an
+// attributes mutation record, even when tokens are unchanged) for add/remove, replace when
+// oldName exists, and toggle when the effective state flips. contains/item/read-only and
+// no-op toggle(force === current) / replace(missing) leave the attribute untouched.
+function classListUpdateHint(el, method, args) {
+  if (method === 'add' || method === 'remove') {
+    return { type: 'classList', method, updateSteps: true };
+  }
+  if (method === 'toggle') {
+    if (args.length >= 2) {
+      const has = currentClassHas(el, args[0]);
+      return { type: 'classList', method, updateSteps: (!!args[1]) !== has };
+    }
+    return { type: 'classList', method, updateSteps: true };
+  }
+  if (method === 'replace') {
+    return { type: 'classList', method, updateSteps: args.length >= 1 && currentClassHas(el, args[0]) };
+  }
+  return { type: 'classList', method, updateSteps: false };
 }
 
 function toKebabLocal(s) {

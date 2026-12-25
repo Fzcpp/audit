@@ -23,6 +23,7 @@ import { buildBrowserRunnerSource } from '../../tools/dom-p0-verify/bundle.mjs';
 import { buildComparisonReport } from '../../tools/dom-p0-verify/run-dom-p0.mjs';
 import { renderMarkdownReport } from '../../tools/dom-p0-verify/report-md.mjs';
 import { applyFaultInjection } from '../../tools/dom-p0-verify/browser-entry.mjs';
+import { setAttributeGuarded } from '../../src/dom-bridge/value-guards.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const AUDIT_ROOT = path.resolve(HERE, '..', '..');
@@ -637,11 +638,18 @@ test('pure-mo oldValue fidelity: absent class -> add (null), class="" -> remove/
 
 test('pure-mo classAttrState cache fidelity: read-only/no-op batches and direct attrs.class writes never drift oldValue (P2)', async () => {
   // P2-1 (backend path): backend.classList wraps EVERY method (incl. read-only contains
-  // and no-op remove) in runClassBatchOn without a hint. A tokensChanged===false batch
-  // must not overwrite the cached class string with the normalized join: after
-  // setAttribute('class', ' b  a ') (hint 'set' caches the RAW string), a contains()
-  // read-only batch, then add('c') must report oldValue ' b  a ' (the raw string),
-  // not the normalized 'b a'.
+  // and no-op remove) in runClassBatchOn with its DOMTokenList update-steps hint. Only
+  // read-only batches (contains/item/length) emit no record and must not overwrite the
+  // cached RAW class string with the normalized join: after setAttribute('class', ' b  a ')
+  // (hint 'set' caches the RAW string), a contains() read-only batch emits no record and
+  // leaves the cached raw string untouched. Update-steps batches (hint updateSteps=true,
+  // incl. add-existing / remove-missing / toggle flip) re-serialize the class attribute
+  // from the ordered token set, so later ops observe the serialized string, not the raw.
+  // M348 update (old assertion expected only [null, ' b  a ']): Chrome DOMTokenList
+  // remove('missing') still runs the update steps — it re-serializes the class attribute
+  // from the ordered token set (' b  a ' -> 'b a') and queues an attributes record whose
+  // oldValue is the raw ' b  a '; the following add('c') therefore observes oldValue 'b a'.
+  // contains() stays a read-only no-op batch with no record.
   const t1 = await executePlanOnBackend({
     id: 'p2-readonly-batch-keeps-raw-class',
     steps: makeClassSteps([
@@ -653,10 +661,7 @@ test('pure-mo classAttrState cache fidelity: read-only/no-op batches and direct 
       { op: 'microtaskCheckpoint' },
     ]),
   }, createBridgeBackend('pure-js-bridge-core'));
-  // remove('missing') is a guard no-op (changed === false, no `_classes`
-  // write), so pure-mo queues no record for it — the D-ATTR-01 same-value
-  // tradeoff; the harness must not synthesize one (M254 R2 revert).
-  assert.deepEqual(classMoOldValues(t1), [null, ' b  a ']);
+  assert.deepEqual(classMoOldValues(t1), [null, ' b  a ', 'b a']);
 
   function directClassOldValues(setup) {
     const host = makeHostFacade({});
@@ -768,41 +773,38 @@ test('serializer class format matches Chrome oracle: canonicalize collapses HTML
   }
 });
 
-test('cl-004 and cl-014 are classified strictly as known bridge D-CL-01 convention differences (not harness/serializer or MO noise)', async () => {
+test('cl-004 and cl-014 match Chromium 140: raw class attribute preserved in _classAttr while _classes stays the dedup token Set (was D-CL-01 mismatch)', async () => {
   const report = readCommittedReport();
-  const mismatches = [];
   for (const id of ['cl-004', 'cl-014']) {
     const cr = report.caseResults.find((c) => c.caseId === id);
     const trace = await executePlanOnBackend({ id: cr.caseId, steps: cr.plan }, createBridgeBackend('pure-js-bridge-core'));
     const cmp = compareTraces(cr.traces.chrome, trace, { compareMo: cr.compareMo !== false, maxDiffs: 50 });
-    assert.equal(cmp.matched, false, `${id} is expected to remain mismatched under D-CL-01`);
-
+    // M348 update (old assertion expected matched=false under D-CL-01): the pure-JS host now
+    // keeps the authored class attribute string in `_classAttr` (Chrome getAttribute/className
+    // raw string) and serializes the collapsed-but-not-deduped class attribute, so the replay
+    // matches the stored Chromium 140 trace outright with zero diffs.
+    assert.equal(cmp.matched, true, `${id} must match the Chromium 140 oracle, diffs: ${JSON.stringify(cmp.diffs)}`);
+    assert.deepEqual(cmp.diffs, []);
     assert.deepEqual(trace.moBatches, cr.traces.chrome.moBatches, `${id} MO batches must match Chrome`);
     assert.equal(trace.moRecordCount, cr.traces.chrome.moRecordCount);
-
-    const allowedPaths = [
-      '$.finalDom.innerHTML', '$.finalDom.outerHTML',
-      '$.steps[5].value', '$.steps[6].snapshot.attributes.class', '$.steps[6].snapshot.outerHTML',
-      '$.steps[7].snapshot.attributes.class', '$.steps[7].snapshot.outerHTML',
-    ];
-    for (const d of cmp.diffs) {
-      assert.ok(allowedPaths.includes(d.path), `${id} unexpected non-D-CL-01 diff path: ${d.path}`);
-    }
-
-    mismatches.push({
-      caseId: id, category: cr.category, title: cr.title, armMode: 'pure-js-bridge-core',
-      compareMo: cr.compareMo !== false, diffs: cmp.diffs, reproPlan: cr.plan,
-      chromeTraceExcerpt: { events: cr.traces.chrome.events, finalDom: cr.traces.chrome.finalDom, moBatches: cr.traces.chrome.moBatches },
-      bridgeTraceExcerpt: { events: trace.events, finalDom: trace.finalDom, moBatches: trace.moBatches },
-    });
   }
-  const findings = buildRootCauseFindings(mismatches, { caseResults: [] });
-  assert.equal(findings.length, 1);
-  assert.equal(findings[0].id, 'D-CL-01');
-  assert.deepEqual(findings[0].affectedCaseIds, ['cl-004', 'cl-014']);
+
+  // D-CL-01 convention (M106 R2 test: `_classes` storage convention unchanged):
+  // class tokens live in a dedup ordered Set; attrs.class stays absent; the raw authored
+  // class attribute string lives in the host `_classAttr` field (Chrome getAttribute('class')).
+  const host = makeHostFacade({});
+  const node = host.createElement('div');
+  const r = setAttributeGuarded(node, 'class', ' b  a b ');
+  assert.equal(r.changed, true);
+  assert.deepEqual(Array.from(node._classes), ['b', 'a']);
+  assert.equal('class' in node.attrs, false);
+  assert.equal(node._classAttr, ' b  a b ', 'raw authored class string preserved verbatim');
+  assert.equal(setAttributeGuarded(node, 'class', 'b a').changed, false, 'same token order is the documented same-value write');
+  assert.equal(node._classAttr, 'b a', 'same-value write still updates the raw host class attribute string');
+  assert.deepEqual(Array.from(node._classes), ['b', 'a'], 'token Set unchanged by raw-only rewrite');
 });
 
-test('full offline 146-case replay against committed Chrome oracle: 135/146 honest (134 committed + attr-013 _id fix), 0 regressions, 11 documented residuals, no unclassified residuals', async () => {
+test('full offline 146-case replay against committed Chrome oracle: 146/146 match (M348 closes all 12 committed mismatches incl. attr-013 _id fix), 0 regressions, no residuals', async () => {
   const report = readCommittedReport();
   assert.equal(report.caseResults.length, 146);
 
@@ -839,29 +841,24 @@ test('full offline 146-case replay against committed Chrome oracle: 135/146 hone
     }
   }
 
-  // M254 honest count: the committed JSON is frozen evidence (134 pure-js
-  // PASS, not regenerated here). pure-mo now observes host `_id` writes
-  // (wrapId) — the genuine tools-model fix for attr-013 — lifting the
-  // replay honestly to 135/146 with zero regressions. The remaining 11
-  // failures are documented design tradeoffs, NOT fixed by synthesizing
-  // records the bridge never wrote (M254 R1 P1 revert):
-  //   7x D-ATTR-01 same-value short-circuit omits MO records
-  //     (attr-002, attr-015, attr-016, cl-005, cl-013, ds-014, geo-008)
-  //   2x D-CL-01  class-string model (cl-004, cl-014)
-  //   2x D-HTML-03 Text identity (html-010, html-015)
-  // Closing D-ATTR-01 would need a real bridge-level MO buffer affecting
-  // both arms, not a pure-js-only harness shim.
+  // M348 update (old assertion expected 135/146 with 11 documented residuals): the bridge
+  // value-guards now write same-value attribute updates to host storage (Chrome queues
+  // MutationObserver attribute records even for identical values), classList runs the DOM
+  // update steps (including same-token add/replace), the pure-JS host preserves the raw
+  // class attribute string, and MemoryUINode.textContent replaces the Text node like Chrome.
+  // The committed JSON stays frozen evidence (134 pure-js PASS, not regenerated here); the
+  // offline replay now matches the stored Chromium 140 oracle on all 146 cases with 0
+  // regressions against the committed PASS set.
   for (const id of committedPassIds) {
     assert.ok(passIds.has(id), `committed PASS case ${id} regressed to FAIL in offline replay`);
   }
-  assert.equal(passIds.size, 135, `M254 honest replay count is 135/146 (134 committed + attr-013 _id fix); replay fails: ${failIds.join(', ')}`);
-  assert.deepEqual([...failIds].sort(), ['attr-002', 'attr-015', 'attr-016', 'cl-004', 'cl-005', 'cl-013', 'cl-014', 'ds-014', 'geo-008', 'html-010', 'html-015'], 'only the 11 documented design-tradeoff residuals may fail');
+  assert.equal(passIds.size, 146, `M348 offline replay must match 146/146; replay fails: ${failIds.join(', ')}`);
+  assert.deepEqual(failIds, [], 'no pure-js-bridge-core replay mismatch may remain');
   assert.equal(passIds.has('attr-013'), true, 'attr-013 must match after the pure-mo _id observation fix');
   assert.equal(passIds.has('cl-007'), true, 'cl-007 must match the Chromium 140 oracle after the pure-mo oldValue fix');
 
   const findings = buildRootCauseFindings(mismatchList, { caseResults: report.caseResults });
-  const residualFindings = findings.filter((f) => f.id.startsWith('D-RESIDUAL'));
-  assert.deepEqual(residualFindings, [], `unexpected unclassified harness residuals: ${JSON.stringify(residualFindings.map((f) => f.affectedCaseIds))}`);
+  assert.deepEqual(findings, [], 'no findings may be emitted when every case matches the Chrome oracle');
 });
 
 test('compareTraces honesty: non-JSON trace values never silently match different values (M177 adversarial)', () => {

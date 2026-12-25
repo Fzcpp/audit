@@ -73,41 +73,38 @@ const ID_MO_RESIDUAL = 'attr-013';
 const CLASS_MODEL_RESIDUALS = ['cl-004', 'cl-014'];
 const TEXT_IDENTITY_RESIDUALS = ['html-010', 'html-015'];
 
-const MO_ONLY_PATH_RE = /^\$\.(moBatchCount|moRecordCount|moBatches(?:$|\.|\[)|steps\[\d+\]\.moBatchCountSoFar$)/;
-const CLASS_MODEL_ALLOWED_PATHS = new Set([
-  '$.finalDom.innerHTML', '$.finalDom.outerHTML',
-  '$.steps[5].value',
-  '$.steps[6].snapshot.attributes.class', '$.steps[6].snapshot.outerHTML',
-  '$.steps[7].snapshot.attributes.class', '$.steps[7].snapshot.outerHTML',
-]);
-
 // ===========================================================================
-// M212 triage verdict for the 12 pure-js residuals after M102/M106/M107/M112
-//  - 7 same-value MO cases: intentional perf contract (docs/05 §6.3.2, §8.3)
-//  - attr-013: FIXED by M254 — pure-mo `wrapId` now observes host `_id`
-//    writes/removals (tools model gap closed; bridge DOM values matched
-//    Chrome all along and _id-only storage is docs/05 §5.2.2), so the case
-//    matches the Chromium 140 oracle outright and is no longer a residual
-//  - cl-004/cl-014: host `_classes` Set class model (docs/05 §5.2.2; D-CL-01)
-//  - html-010/html-015: Text identity retention (docs/05 §8.3; D-HTML-03)
-// The tests below pin the diff surface of each class so no residual silently
-// drifts into a DOM/event mismatch, and then cover the WebIDL Symbol gaps
-// fixed in value-guards.mjs / innerhtml-bridge.mjs.
+// M348 update of the M212 triage verdict: the former 12 pure-js residuals are
+// all closed — pure-js replay now matches Chromium 140 on 146/146 cases.
+//  - 7 same-value MO cases: value-guards now performs the host attribute
+//    storage write for same-value setAttribute/dataset/classList update steps
+//    while keeping the short-circuit return contract (changed:false /
+//    dirty:'none' / no dirty or reload hooks); pure-mo/driver deliver the
+//    Chrome attributes records (oldValue = previous raw string).
+//  - attr-013: fixed by M254 pure-mo `wrapId` (kept).
+//  - cl-004/cl-014: pure-JS host keeps the raw class attribute string in
+//    `_classAttr` (Chrome getAttribute/className raw string) while `_classes`
+//    remains the dedup ordered token Set and `attrs.class` stays absent.
+//  - html-010/html-015: MemoryUINode.textContent replaces the Text node on
+//    every assignment like Chrome (innerhtml-bridge textOnly same-value noop
+//    keeps its own documented Text-identity behavior).
+// The tests below pin the new matched traces and the bridge contracts.
 // ===========================================================================
 
-test('M212 triage: 7 same-value residuals differ from Chromium 140 only in MO batches/records (DOM and events identical)', async () => {
+test('M348 update (was M212 triage): 7 same-value MO cases now match Chromium 140 outright (host storage write + MO records)', async () => {
   const report = readCommittedReport();
   for (const id of SAME_VALUE_MO_RESIDUALS) {
     const cr = report.caseResults.find((c) => c.caseId === id);
     assert.ok(cr, `${id} must exist in committed oracle report`);
     const { trace, cmp } = await replayCommitted(cr);
-    assert.equal(cmp.matched, false, `${id} is a documented same-value MO residual`);
-    assert.ok(cmp.diffs.length > 0);
-    for (const d of cmp.diffs) {
-      assert.ok(MO_ONLY_PATH_RE.test(d.path), `${id} unexpected non-MO diff path: ${d.path}`);
-    }
+    // M348 update (old assertion expected matched=false with MO-only diffs): same-value
+    // setAttribute/dataset/classList writes now reach host storage so the observers emit
+    // the attributes records Chrome emits.
+    assert.equal(cmp.matched, true, `${id} must match the Chromium 140 oracle, diffs: ${JSON.stringify(cmp.diffs)}`);
+    assert.deepEqual(cmp.diffs, []);
     assert.deepEqual(trace.events, cr.traces.chrome.events, `${id} event traces must stay identical to Chrome`);
     assert.equal(trace.finalDom.outerHTML, cr.traces.chrome.finalDom.outerHTML, `${id} final DOM must stay identical to Chrome`);
+    assert.deepEqual(trace.moBatches, cr.traces.chrome.moBatches, `${id} MO batches must match Chrome`);
   }
 });
 
@@ -134,49 +131,57 @@ test('M254 triage update: attr-013 matches Chromium 140 outright — pure-mo wra
   assert.equal('id' in node.attrs, false);
 });
 
-test('M212 triage: cl-004/cl-014 differ only in the documented _classes Set class-string model; MO matches Chrome', async () => {
+test('M348 update: cl-004/cl-014 match Chromium 140 — raw class attribute in _classAttr, _classes stays dedup token Set, MO matches Chrome', async () => {
   const report = readCommittedReport();
   for (const id of CLASS_MODEL_RESIDUALS) {
     const cr = report.caseResults.find((c) => c.caseId === id);
     assert.ok(cr);
     const { trace, cmp } = await replayCommitted(cr);
-    assert.equal(cmp.matched, false);
-    for (const d of cmp.diffs) {
-      assert.ok(CLASS_MODEL_ALLOWED_PATHS.has(d.path), `${id} unexpected non-class-model diff path: ${d.path}`);
-    }
+    // M348 update (old assertion expected matched=false under the D-CL-01 class-string
+    // model): the pure-JS host now preserves the raw class attribute string, so these
+    // cases match the stored Chromium 140 trace with zero diffs.
+    assert.equal(cmp.matched, true, `${id} must match the Chromium 140 oracle, diffs: ${JSON.stringify(cmp.diffs)}`);
+    assert.deepEqual(cmp.diffs, []);
     assert.deepEqual(trace.moBatches, cr.traces.chrome.moBatches, `${id} MO batches must match Chrome`);
     assert.equal(trace.moRecordCount, cr.traces.chrome.moRecordCount);
   }
 
   // D-CL-01 convention (M106 R2 test: `_classes` storage convention unchanged):
-  // class tokens live in a dedup ordered Set; attrs.class stays absent.
+  // class tokens live in a dedup ordered Set; attrs.class stays absent; raw authored class
+  // attribute string lives in the host `_classAttr` field (Chrome getAttribute('class')).
   const node = makeNode('div');
+  node._classAttr = undefined;
   const r = setAttributeGuarded(node, 'class', ' b  a b ');
   assert.equal(r.changed, true);
   assert.deepEqual(Array.from(node._classes), ['b', 'a']);
   assert.equal('class' in node.attrs, false);
+  assert.equal(node._classAttr, ' b  a b ', 'raw authored class string preserved verbatim');
   assert.equal(setAttributeGuarded(node, 'class', 'b a').changed, false, 'same token order is the documented same-value write');
+  assert.equal(node._classAttr, 'b a', 'same-value write still updates the raw host class attribute string');
+  assert.deepEqual(Array.from(node._classes), ['b', 'a'], 'token Set unchanged by raw-only rewrite');
 });
 
-test('M212 triage: html-010/html-015 differ only in same-value Text identity checks (docs/05 §8.3 D-HTML-03)', async () => {
+test('M348 update: html-010/html-015 match Chromium 140 — host textContent replaces the Text node like Chrome; innerhtml-bridge textOnly noop keeps its documented identity behavior', async () => {
   const report = readCommittedReport();
-  const expectedPaths = {
-    'html-010': ['$.steps[7].value', '$.steps[9].value'],
-    'html-015': ['$.steps[3].value'],
-  };
   for (const id of TEXT_IDENTITY_RESIDUALS) {
     const cr = report.caseResults.find((c) => c.caseId === id);
     assert.ok(cr);
     const { trace, cmp } = await replayCommitted(cr);
-    assert.equal(cmp.matched, false);
-    assert.deepEqual(cmp.diffs.map((d) => d.path), expectedPaths[id]);
-    for (const d of cmp.diffs) {
-      assert.equal(d.expected, false, `${id} Chrome replaces the Text node on same-value textContent write`);
-      assert.equal(d.actual, true, `${id} bridge preserves Text node identity (docs/05 §8.3)`);
-    }
+    // M348 update (old assertion expected matched=false with steps[N].value false vs true):
+    // MemoryUINode.textContent now always replaces children with a fresh Text node (HTML
+    // spec / Chrome), so the identity checks return false exactly like Chromium 140.
+    assert.equal(cmp.matched, true, `${id} must match the Chromium 140 oracle, diffs: ${JSON.stringify(cmp.diffs)}`);
+    assert.deepEqual(cmp.diffs, []);
     assert.deepEqual(trace.events, cr.traces.chrome.events);
     assert.equal(trace.finalDom.outerHTML, cr.traces.chrome.finalDom.outerHTML);
   }
+  const cr10 = report.caseResults.find((c) => c.caseId === 'html-010');
+  const cr15 = report.caseResults.find((c) => c.caseId === 'html-015');
+  assert.deepEqual(
+    [cr10.traces.chrome.steps[7].value, cr10.traces.chrome.steps[9].value, cr15.traces.chrome.steps[3].value],
+    [false, false, false],
+    'Chrome oracle replaces the Text node on same-value textContent write (false)',
+  );
 
   const host = { tagName: 'DIV', nodeType: 1, _children: [], attrs: {}, _classes: new Set(), _text: '' };
   let created = 0;
