@@ -20,8 +20,23 @@ import {
   resolveThresholds,
 } from '../golden-compare/compare-metrics.mjs';
 import { computeIrVsOld } from '../pixel-gates/metrics.mjs';
-import { evaluateTextPixelGateResult, summarizeGateMetrics, summarizeSlotAdmission } from './slot-geometry.mjs';
-import { SCENE_DEFINITIONS, STAGE_SIZE } from './slot-geometry.mjs';
+import {
+  evaluateTextPixelGateResult,
+  summarizeGateMetrics,
+  summarizeSlotAdmission,
+  admissionMatchesSceneExpectation,
+  SCENE_DEFINITIONS,
+  NON_PURE_L1_SCENE_FIXTURES,
+  STAGE_SIZE,
+  resolveSceneDefinitions,
+  resolveDprList,
+  summarizeSceneCoverage,
+  isTextPixelGateResultPassing,
+  gateExitCode,
+} from './slot-geometry.mjs';
+import { parseArgs } from './run-text-pixel-gate.mjs';
+
+export { gateExitCode, isTextPixelGateResultPassing };
 
 export function resolveRunnerDependencies(auditRoot) {
   const candidates = [];
@@ -123,6 +138,21 @@ export async function runLocalBrowser(options = {}) {
   const screenshotDir = path.join(reportDir, 'screenshots');
   fs.mkdirSync(screenshotDir, { recursive: true });
 
+  const dprs = resolveDprList(options.dprs !== undefined ? options.dprs : [1, 2]);
+  let extraScenes = options.extraScenes;
+  if (!extraScenes && options.sceneFile) {
+    const parsed = JSON.parse(fs.readFileSync(path.resolve(options.sceneFile), 'utf8'));
+    extraScenes = Array.isArray(parsed) ? parsed : parsed.scenes;
+  }
+  const pureScenes = resolveSceneDefinitions({
+    sceneIds: options.sceneIds !== undefined ? options.sceneIds : options.scenes,
+    extraScenes: extraScenes || undefined,
+    appendScenes: options.appendScenes !== false,
+  });
+  const includeBoundaryFixtures = options.includeBoundaryFixtures === true;
+  const boundaryScenesToRun = includeBoundaryFixtures ? NON_PURE_L1_SCENE_FIXTURES : [];
+  const scenes = [...pureScenes, ...boundaryScenesToRun];
+
   const deps = resolveRunnerDependencies(auditRoot);
   const { chromium, PNG, pixelmatch, versions } = deps;
 
@@ -148,7 +178,10 @@ export async function runLocalBrowser(options = {}) {
   const virtualFiles = new Map();
   const fontMeta = [];
   const fontCoverageChecks = [];
-  const allSceneCps = collectSceneCodePoints(SCENE_DEFINITIONS);
+  const allSceneCps = collectSceneCodePoints(
+    [...scenes, SCENE_DEFINITIONS.find((s) => s.id === 'timer-l1-step')].filter(Boolean),
+    ['2:58', '8:58', '2:5'],
+  );
 
   for (const f of fontsDirSpec) {
     const ttcBytes = new Uint8Array(fs.readFileSync(f.ttcPath));
@@ -190,6 +223,7 @@ export async function runLocalBrowser(options = {}) {
   };
   virtualFiles.set('/', { body: fs.readFileSync(path.join(toolDir, 'index.html')), contentType: 'text/html; charset=utf-8' });
   virtualFiles.set('/index.html', { body: fs.readFileSync(path.join(toolDir, 'index.html')), contentType: 'text/html; charset=utf-8' });
+  virtualFiles.set('/favicon.ico', { body: Buffer.alloc(0), contentType: 'image/x-icon' });
 
   const server = await startStaticServer(mounts, { virtualFiles });
   let browser = null;
@@ -226,6 +260,8 @@ export async function runLocalBrowser(options = {}) {
       pixelOptions: { blobDelta: 32, edgeGradientDelta: 8, pixelmatchThreshold: 0.12 },
       typoraReference: 'typora c8b2f04 tools/conformance-typora.mjs:40-44, tools/render-golden.mjs:245-439',
     },
+    sceneCoverage: summarizeSceneCoverage({ scenes, dprs, boundaryScenes: includeBoundaryFixtures ? NON_PURE_L1_SCENE_FIXTURES : [] }),
+    configuredScenes: scenes.map((s) => ({ id: s.id, title: s.title, slotCount: s.slots.length, pureL1Expected: s.pureL1Expected !== false, initial: s.initial.slice(), target: s.target.slice() })),
     method: {
       armA: 'Chrome native DOM text rendered with FontFace loading the exact extracted Noto Sans CJK SC OTF bytes; textRects/lines/baseline collected using official golden.mjs algorithms; converted to device-pixel coords (x*dpr) for official computeInkShift/computeInkMass/computePaintBlob/evaluateGolden.',
       armB: 'Prebaked offscreen Canvas white glyph masks at exact device pixel grid (fillText of the same FontFace font at fontPx*dpr device-px size on identity transform, integer-pixel crop UVs, NEAREST 1:1 sampling), advances & kerning from M72 FontShaper wasm on the exact same extracted OTF bytes, packing via src/text-pack/l1-text-slot.mjs (L1TextSlotPacker -> 128B TexInstance), drawn by inline instanced-batch helper renderL1Webgl() that reuses M58 TextBatchRenderer shader/attribute layout and instrumentWebGl counters (gl.drawArraysInstanced). L1 updates only call packer.update + bufferSubData of dirty byte ranges.',
@@ -234,9 +270,10 @@ export async function runLocalBrowser(options = {}) {
         'l1Updated_vs_chromeUpdated (L1 text update vs Chrome DOM updated to target)',
         'coldL1Target_vs_chromeUpdated (cold-mounted L1 directly at target vs Chrome DOM updated to target)',
       ],
-      internalSelfConsistency: 'irVsOld (computeIrVsOld from tools/pixel-gates/metrics.mjs): L1-updated-to-target canvas vs cold-mounted-L1-at-target canvas, plus Chrome-updated DOM vs L1-updated where applicable',
+      internalSelfConsistency: 'irVsOld (computeIrVsOld from tools/pixel-gates/metrics.mjs): L1-updated-to-target canvas vs cold-mounted-L1-at-target canvas',
+      candidateTextProvenance: 'Candidate boxes lines[].text come from decoding actual packed TexInstance UVs in the pool buffer uploaded to WebGL (decodeL1SlotDrawnText), NOT from the requested intent strings. Also checks packer._lastText vs pool-decoded text.',
       textRectsPolicy: 'mode="golden" with real non-empty textRects in every scenario; evaluateTextPixelGateResult also hard-fails on empty textRects (avoids M57 ink-always-0 trap)',
-      dpr2Conversion: 'All CSS coordinates (textRects, line.x, line.width, line.baseline, style.fontSize) multiplied by dpr before passing to computeInkShift/computeInkMass/computePaintBlob, because official golden files are captured at deviceScaleFactor=1 where CSS px == device px.',
+      dpr2Conversion: 'All CSS coordinates (textRects, line.x, line.width, line.baseline, style.fontSize) multiplied by dpr before passing to computeInkShift/computeInkMass/computePaintBlob, because official golden files are captured at deviceScaleFactor=1 where CSS px == device px. Same conversion applied for every configured DPR in configuredDprs.',
     },
     perDpr: {},
     negativeControls: {},
@@ -276,7 +313,7 @@ export async function runLocalBrowser(options = {}) {
     let currentDpr = 1;
     const negativeControlsForDpr = {};
 
-    for (const dpr of [1, 2]) {
+    for (const dpr of dprs) {
       currentDpr = dpr;
       const dprLabel = `dpr${dpr}`;
       console.error(`[m90] === running DPR=${dpr} ===`);
@@ -306,7 +343,7 @@ export async function runLocalBrowser(options = {}) {
           }
         });
         page.on('response', (resp) => {
-          if (resp.status() >= 400) {
+          if (resp.status() >= 400 && !resp.url().endsWith('/favicon.ico')) {
             localConsoleErrors.push(`HTTP ${resp.status()} ${resp.url()}`);
           }
         });
@@ -317,20 +354,19 @@ export async function runLocalBrowser(options = {}) {
         } catch (waitErr) {
           throw new Error(`page init timeout: ${waitErr.message}\npageErrors=${JSON.stringify(localPageErrors)}\nconsoleErrors=${JSON.stringify(localConsoleErrors)}`);
         }
-        const setupInfo = await page.evaluate((d) => window.__textPixelGate.setupForDpr(d), dpr);
+        const setupInfo = await page.evaluate(([d, sc]) => window.__textPixelGate.setupForDpr(d, { scenes: sc }), [dpr, scenes]);
         console.error(`[m90] dpr=${dpr} setup complete, dpr=${setupInfo.windowDevicePixelRatio}, backing=${setupInfo.canvasBacking.width}x${setupInfo.canvasBacking.height}`);
 
-        const shaperDomChecks = await page.evaluate(() => [
-          window.__textPixelGate.computeDomVsFontShaperWidths('EPIC 传奇卡牌 12'),
-          window.__textPixelGate.computeDomVsFontShaperWidths('3:00'),
-          window.__textPixelGate.computeDomVsFontShaperWidths('圣水 8/10'),
-        ]);
+        const widthCheckSamples = [];
+        for (const sc of scenes) {
+          for (const t of [...sc.initial, ...sc.target]) if (!widthCheckSamples.includes(t)) widthCheckSamples.push(t);
+        }
+        const shaperDomChecks = await page.evaluate((samples) => samples.slice(0, 8).map((t) => window.__textPixelGate.computeDomVsFontShaperWidths(t)), widthCheckSamples);
 
         const scenarios = {};
         const scenariosPngRefs = {};
-        const l1MeasureSnapshots = [];
 
-        for (const sc of SCENE_DEFINITIONS) {
+        for (const sc of scenes) {
           // 1. Chrome initial DOM
           const domInitMeta = await page.evaluate(([id, ph]) => window.__textPixelGate.renderChromeScene(id, ph), [sc.id, 'initial']);
           await page.evaluate(() => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r))));
@@ -341,32 +377,34 @@ export async function runLocalBrowser(options = {}) {
           await page.evaluate(() => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r))));
           const chromeTargetPng = await readPngBuffer(page);
 
-          // 3. Cold L1 at initial
-          await page.evaluate(([id, ph]) => window.__textPixelGate.mountL1Cold(id, ph), [sc.id, 'initial']);
+          // 3. Cold L1 at initial — candidate boxes read back from pool instances AFTER mounting
+          const coldInitMountInfo = await page.evaluate(([id, ph]) => window.__textPixelGate.mountL1Cold(id, ph), [sc.id, 'initial']);
           await page.evaluate(() => new Promise((r) => requestAnimationFrame(r)));
           const coldInitialL1Png = await readPngBuffer(page);
+          const coldInitialDrawnInfo = await page.evaluate((id) => window.__textPixelGate.buildDrawnCandidateBoxesFromPool(id), sc.id);
 
-          // 4. L1 update initial -> target
+          // 4. L1 update initial -> target — read back pool instances after update
           const updateInfo = await page.evaluate((texts) => window.__textPixelGate.updateL1SlotsTo(texts), sc.target);
           const l1UpdatedTargetPng = await readPngBuffer(page);
-          const l1UpdatedBoxes = await page.evaluate(([id, ph]) => window.__textPixelGate.buildCandidateBoxesForScene(id, ph), [sc.id, 'target']);
+          const l1UpdatedDrawnInfo = await page.evaluate((id) => window.__textPixelGate.buildDrawnCandidateBoxesFromPool(id), sc.id);
 
-          // 5. Fresh cold L1 directly at target
+          // 5. Fresh cold L1 directly at target — read back pool instances after cold mount
           const coldTargetInfo = await page.evaluate(([id, ph]) => window.__textPixelGate.mountL1Cold(id, ph), [sc.id, 'target']);
           const coldTargetL1Png = await readPngBuffer(page);
+          const coldTargetDrawnInfo = await page.evaluate((id) => window.__textPixelGate.buildDrawnCandidateBoxesFromPool(id), sc.id);
 
-          const boxesInitial = await page.evaluate(([id, ph]) => window.__textPixelGate.buildCandidateBoxesForScene(id, ph), [sc.id, 'initial']);
-          const runCmp = (ref, act, golden, boxes, label) => {
+          const runCmp = (ref, act, golden, drawnInfo, label) => {
+            const boxes = drawnInfo && drawnInfo.boxes ? drawnInfo.boxes : null;
             const evaled = evaluateGolden({
               golden,
               referencePng: ref,
               actualPng: act,
-              candidateBoxes: boxes || null,
+              candidateBoxes: boxes,
               pixelmatch,
               text: true,
               mode: 'golden',
-              requireBoxes: Boolean(boxes),
-              errors: [],
+              requireBoxes: true,
+              errors: localPageErrors,
             });
             const thresholds = resolveThresholds({});
             const textRectsCount = golden.nodes.reduce((acc, n) => acc + (n.textRects ? n.textRects.length : 0), 0);
@@ -374,11 +412,11 @@ export async function runLocalBrowser(options = {}) {
             return {
               summary: summarizeGateMetrics(evaled, gateCheck, {
                 label,
-                thresholds,
+                textRectsSource: evaled.textRectsSource,
                 maxBoxDeltaPx: evaled.metrics.maxBoxDeltaPx,
-                boxPass: evaled.boxes ? evaled.boxes.pass : null,
                 rectsMismatch: evaled.metrics.rects,
                 textMismatch: evaled.metrics.text,
+                drawnLinesText: drawnInfo && drawnInfo.drawnTexts ? drawnInfo.drawnTexts.slice() : null,
               }),
               raw: {
                 pass: evaled.pass,
@@ -392,16 +430,18 @@ export async function runLocalBrowser(options = {}) {
                   maxDeltaExact: evaled.boxes.maxDeltaExact,
                   mismatches: evaled.boxes.mismatches,
                   textMismatches: evaled.boxes.textMismatches,
+                  textMismatchDetails: evaled.boxes.textMismatchDetails,
                   pass: evaled.boxes.pass,
                 } : null,
+                drawnTextReadback: drawnInfo ? drawnInfo.drawnDetails : null,
               },
             };
           };
 
           const comparisons = {
-            initialL1VsChromeInitial: runCmp(chromeInitialPng, coldInitialL1Png, domInitMeta.goldenDevice, boxesInitial, 'initialL1.vsChromeInitial'),
-            l1UpdatedVsChromeUpdated: runCmp(chromeTargetPng, l1UpdatedTargetPng, domTargetMeta.goldenDevice, l1UpdatedBoxes, 'l1Updated.vsChromeUpdated'),
-            coldTargetVsChromeUpdated: runCmp(chromeTargetPng, coldTargetL1Png, domTargetMeta.goldenDevice, l1UpdatedBoxes, 'coldL1Target.vsChromeUpdated'),
+            initialL1VsChromeInitial: runCmp(chromeInitialPng, coldInitialL1Png, domInitMeta.goldenDevice, coldInitialDrawnInfo, 'initialL1.vsChromeInitial'),
+            l1UpdatedVsChromeUpdated: runCmp(chromeTargetPng, l1UpdatedTargetPng, domTargetMeta.goldenDevice, l1UpdatedDrawnInfo, 'l1Updated.vsChromeUpdated'),
+            coldTargetVsChromeUpdated: runCmp(chromeTargetPng, coldTargetL1Png, domTargetMeta.goldenDevice, coldTargetDrawnInfo, 'coldL1Target.vsChromeUpdated'),
             emptyTextRectsTrapDemo: (() => {
               const withoutRects = { ...domTargetMeta.goldenDevice, nodes: domTargetMeta.goldenDevice.nodes.map((n) => ({ ...n, textRects: [] })) };
               const inkDefaultMode = computeInkShift(withoutRects.nodes, l1UpdatedTargetPng, { referencePng: chromeTargetPng, text: true });
@@ -420,21 +460,28 @@ export async function runLocalBrowser(options = {}) {
             coordinateSpace: g.coordinateSpace,
             nodes: g.nodes.map((n) => ({
               path: n.path,
+              layout: n.layout,
               textRects: (n.textRects || []).map((r) => r.slice()),
               lines: (n.lines || []).map((l) => ({ text: l.text, x: l.x, width: l.width, baseline: l.baseline })),
               style: { fontSize: n.style.fontSize, opacity: n.style.opacity },
             })),
           });
           const admission = summarizeSlotAdmission(updateInfo);
-          const scenarioPureL1Pass = admission.allPureL1Admitted
-            && Boolean(updateInfo.pureL1SlotsPass)
-            && comparisons.initialL1VsChromeInitial.summary.pass
-            && comparisons.l1UpdatedVsChromeUpdated.summary.pass
-            && comparisons.coldTargetVsChromeUpdated.summary.pass;
+          const pureL1Expected = sc.pureL1Expected !== false;
+          const admissionMatchesExpectation = admissionMatchesSceneExpectation(sc, updateInfo);
+          const scenarioPureL1Pass = pureL1Expected
+            ? (admission.allPureL1Admitted
+              && Boolean(updateInfo.pureL1SlotsPass)
+              && comparisons.initialL1VsChromeInitial.summary.pass
+              && comparisons.l1UpdatedVsChromeUpdated.summary.pass
+              && comparisons.coldTargetVsChromeUpdated.summary.pass)
+            : null;
 
           scenarios[sc.id] = {
             id: sc.id,
             title: sc.title,
+            pureL1Expected,
+            slotCount: sc.slots.length,
             initialTexts: sc.initial,
             targetTexts: sc.target,
             pureL1Pass: scenarioPureL1Pass,
@@ -442,6 +489,14 @@ export async function runLocalBrowser(options = {}) {
               ...admission,
               allSlotsTier1AndNoNeedsLayout: admission.allPureL1Admitted,
               pureL1SlotsPass: updateInfo.pureL1SlotsPass,
+              expectedPureL1: pureL1Expected,
+              admissionMatchesExpectation,
+            },
+            drawnTextsReadback: {
+              afterColdInitial: coldInitialDrawnInfo.drawnTexts,
+              afterL1UpdateToTarget: l1UpdatedDrawnInfo.drawnTexts,
+              afterColdTarget: coldTargetDrawnInfo.drawnTexts,
+              matchesIntentOnUpdate: l1UpdatedDrawnInfo.drawnTexts.every((t, idx) => t === sc.target[idx]),
             },
             goldenDeviceTables: {
               initial: compactGoldenDeviceNodes(domInitMeta.goldenDevice),
@@ -464,11 +519,15 @@ export async function runLocalBrowser(options = {}) {
               needsLayoutCount: updateInfo.needsLayoutCount,
               allPureL1Admitted: updateInfo.allPureL1Admitted,
               pureL1SlotsPass: updateInfo.pureL1SlotsPass,
+              drawnTextReadback: updateInfo.drawnTextReadback,
               slots: updateInfo.results,
             },
             coldTargetMountInfo: {
               drawCalls: coldTargetInfo.drawCalls,
               slots: coldTargetInfo.slots,
+            },
+            coldInitialMountInfo: {
+              drawCalls: coldInitMountInfo.drawCalls,
             },
             comparisons,
             internalSelfConsistency: {
@@ -498,31 +557,27 @@ export async function runLocalBrowser(options = {}) {
           scenariosPngRefs[sc.id] = imgFiles;
         }
 
-        // Negative controls (per DPR):
-        // (a) Shift L1 target text by +2 CSS px -> computeInkShift must exceed 0.5 and gate must FAIL (proving ink is NOT always 0).
-        // (b) Change text to wrong glyph (e.g. target '2:58' -> wrong '8:85' or swap char) -> ink/inkMass/blob must detect.
-        await page.evaluate(() => window.__textPixelGate.mountL1Cold('timer-l1-step', 'initial'));
-        const scTimer = SCENE_DEFINITIONS.find((s) => s.id === 'timer-l1-step');
+        // Negative controls on a dedicated fixed timer scene (kept in state.scenes even when main selection filters it out).
+        const timerScene = SCENE_DEFINITIONS.find((s) => s.id === 'timer-l1-step');
+        const currentSceneList = await page.evaluate(() => window.__textPixelGate.state.scenes);
+        await page.evaluate(([d, sc]) => window.__textPixelGate.setupForDpr(d, { scenes: sc }), [dpr, stateScenesWithTimer(currentSceneList, timerScene)]);
+
+        const scTimer = timerScene;
         const timerTargetMeta = await page.evaluate(() => window.__textPixelGate.renderChromeScene('timer-l1-step', 'target'));
         await page.evaluate(() => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r))));
         const chromeTimerTargetPng = await readPngBuffer(page);
 
         await page.evaluate(() => window.__textPixelGate.mountL1Cold('timer-l1-step', 'target'));
         await page.evaluate(() => window.__textPixelGate.showL1Only());
-        const cleanTargetPng = await readPngBuffer(page);
+        await readPngBuffer(page);
 
         // (a) Shift +2 CSS px in L1
         await page.evaluate((t) => window.__textPixelGate.updateL1SlotsTo(t, { perturbX: 2 }), scTimer.target);
         const shifted2pxPng = await readPngBuffer(page);
-        const buildTimerCandidateBoxesFor = (texts) => ({
-          nodes: timerTargetMeta.goldenDevice.nodes.map((n, idx) => ({
-            path: n.path,
-            layout: n.layout.slice(),
-            lines: [{ text: texts[idx] !== undefined ? texts[idx] : n.text }],
-          })),
-        });
-        const negEval = (act, label, candidateTexts = scTimer.target) => {
-          const timerBoxes = buildTimerCandidateBoxesFor(candidateTexts);
+        const negEvalFromDrawn = async (act, label) => {
+          const drawnInfo = await page.evaluate(() => window.__textPixelGate.buildDrawnCandidateBoxesFromPool('timer-l1-step'));
+          const candidateTexts = drawnInfo.drawnTexts;
+          const timerBoxes = drawnInfo.boxes;
           const evaled = evaluateGolden({
             golden: timerTargetMeta.goldenDevice,
             referencePng: chromeTimerTargetPng,
@@ -540,31 +595,37 @@ export async function runLocalBrowser(options = {}) {
             summary: summarizeGateMetrics(evaled, gateCheck, {
               label,
               candidateLinesText: candidateTexts.slice(),
-              textMismatches: evaled.metrics.text,
             }),
             raw: evaled,
           };
         };
-        const shift2pxResult = negEval(shifted2pxPng, 'negative.shift2px');
+        const shift2pxResult = await negEvalFromDrawn(shifted2pxPng, 'negative.shift2px');
         savePng(`screenshots/${dprLabel}-negative-shift2px.png`, shifted2pxPng.width, shifted2pxPng.height, shifted2pxPng.data);
         savePng(`screenshots/${dprLabel}-negative-shift2px-diff.png`, shifted2pxPng.width, shifted2pxPng.height, buildDiffHighlightPng(shifted2pxPng.width, shifted2pxPng.height, shifted2pxPng.data, chromeTimerTargetPng.data));
 
-        // (b) Wrong text missing trailing glyph ('2:5' instead of '2:58', realistic L1 truncation/drop bug)
+        // (b) Wrong text missing trailing glyph ('2:5' instead of '2:58') — candidate boxes from pool readback must ALSO report drawn '2:5'.
         await page.evaluate(() => window.__textPixelGate.mountL1Cold('timer-l1-step', 'target'));
         const wrongText = ['2:5', scTimer.target[1]];
         await page.evaluate((t) => window.__textPixelGate.updateL1SlotsTo(t), wrongText);
         const wrongCharPng = await readPngBuffer(page);
-        const wrongCharResult = negEval(wrongCharPng, 'negative.dropLastChar', wrongText);
+        const wrongCharResult = await negEvalFromDrawn(wrongCharPng, 'negative.dropLastChar');
         savePng(`screenshots/${dprLabel}-negative-wrong-char.png`, wrongCharPng.width, wrongCharPng.height, wrongCharPng.data);
 
-        // (c) Diagnostic disclosure: same-density single digit swap ('8:58') inside textRects.
-        // Official computePaintBlob unconditionally whitens textRects (+1px pad), so same-mass same-centroid
-        // character swaps CAN pass official gates (paint=0, ink<0.5, inkMass<0.15). Report honestly.
+        // (c) Same-density single digit swap ('8:58') inside textRects — pixel four pass, textMismatches must reject.
         await page.evaluate(() => window.__textPixelGate.mountL1Cold('timer-l1-step', 'target'));
         await page.evaluate((t) => window.__textPixelGate.updateL1SlotsTo(t), ['8:58', scTimer.target[1]]);
         const swapPng = await readPngBuffer(page);
-        const swapResult = negEval(swapPng, 'diagnostic.sameDensityDigitSwap', ['8:58', scTimer.target[1]]);
+        const swapResult = await negEvalFromDrawn(swapPng, 'negative.sameDensityDigitSwap');
         savePng(`screenshots/${dprLabel}-negative-same-density-swap.png`, swapPng.width, swapPng.height, swapPng.data);
+
+        // (d) Same-density CJK/Latin character swap ('圣水 8/10' -> '圣水 8/10' first-char swap '圣'->'水' positional or '8'->'3') to prove
+        // pool readback feeds candidate boxes for non-digit scripts as well.
+        const swapCnTarget = scTimer.target[1];
+        const swappedCnText = swapCnTarget.length >= 1 ? `${swapCnTarget[0] === '圣' ? '水' : '圣'}${swapCnTarget.slice(1)}` : '水';
+        await page.evaluate(() => window.__textPixelGate.mountL1Cold('timer-l1-step', 'target'));
+        await page.evaluate((t) => window.__textPixelGate.updateL1SlotsTo(t), [scTimer.target[0], swappedCnText]);
+        const swapCnPng = await readPngBuffer(page);
+        const swapCnResult = await negEvalFromDrawn(swapCnPng, 'negative.sameCjkLabelCharSwap');
 
         const emptyTable = { ...timerTargetMeta.goldenDevice, nodes: timerTargetMeta.goldenDevice.nodes.map((n) => ({ ...n, textRects: [] })) };
         const inkFromEmpty = computeInkShift(emptyTable.nodes, shifted2pxPng, { referencePng: chromeTimerTargetPng, text: true });
@@ -576,7 +637,6 @@ export async function runLocalBrowser(options = {}) {
           samplesWithRealTable: inkFromReal.samples.length,
         };
 
-        // Pure CPU metric verification on the exact same pixel buffers via imported compare-metrics functions in Node:
         const nodeDirectCrossCheck = {
           inkShiftOnShifted2px: computeInkShift(timerTargetMeta.goldenDevice, shifted2pxPng, { referencePng: chromeTimerTargetPng, text: true }),
           inkMassOnWrongChar: computeInkMass(timerTargetMeta.goldenDevice, wrongCharPng, chromeTimerTargetPng, { text: true }),
@@ -591,17 +651,31 @@ export async function runLocalBrowser(options = {}) {
             inkExceeds05: shift2pxResult.summary.ink > 0.5,
           },
           wrongChar: {
-            textUsed: '2:5 (missing last character of 2:58)',
+            textUsed: `drawn=${JSON.stringify(wrongCharResult.summary.candidateLinesText)} (intended ${JSON.stringify(wrongText)})`,
             summary: wrongCharResult.summary,
             passGateAfterInjection: wrongCharResult.summary.pass,
             rejected: !wrongCharResult.summary.pass,
             textMismatches: wrongCharResult.raw.boxes ? wrongCharResult.raw.boxes.textMismatches : null,
+            poolReadbackDetectedDrawnText: wrongCharResult.summary.candidateLinesText[0] === '2:5',
           },
           sameDensityDigitSwapDisclosure: {
-            textUsed: '8:58 (same-footprint digit swap of 2:58 inside textRects)',
+            textUsed: `drawn=${JSON.stringify(swapResult.summary.candidateLinesText)} (target was '2:58')`,
             summary: swapResult.summary,
             passGateAfterInjection: swapResult.summary.pass,
-            officialMaskingExplanation: 'Official computePaintBlob unconditionally whitens node.textRects (+1px pad) before pixelmatch/blob. Therefore substitutions inside textRects are evaluated by ink and inkMass, not paint. If replacement glyphs have nearly identical stroke mass and centroid, official gates legitimately pass it; this is disclosed, not counted as a rejection failure.',
+            pixelFourPass: swapResult.summary.pixelPassFour,
+            rejected: !swapResult.summary.pass,
+            rejectedByTextMismatches: swapResult.summary.pixelPassFour && swapResult.summary.textMismatches > 0 && !swapResult.summary.pass,
+            textMismatches: swapResult.summary.textMismatches,
+            poolReadbackDetectedDrawnText: swapResult.summary.candidateLinesText[0] === '8:58',
+            officialMaskingExplanation: 'Official computePaintBlob unconditionally whitens node.textRects (+1px pad) before pixelmatch/blob, so substitutions inside textRects do not raise paint/blob and only ink/inkMass plus compareBoxTree.textMismatches constrain them. Pool-instance UV readback supplies actual drawn lines[].text to compareBoxTree.',
+          },
+          sameDensityCjkCharSwapDisclosure: {
+            textUsed: `drawn=${JSON.stringify(swapCnResult.summary.candidateLinesText)}`,
+            summary: swapCnResult.summary,
+            passGateAfterInjection: swapCnResult.summary.pass,
+            pixelFourPass: swapCnResult.summary.pixelPassFour,
+            textMismatches: swapCnResult.summary.textMismatches,
+            poolReadbackDetectedDrawnText: swapCnResult.summary.candidateLinesText[1] === swappedCnText,
           },
           m57EmptyTextRectsBlindnessProof: m57TrapOnShifted,
           nodeDirectCrossCheck: {
@@ -617,6 +691,10 @@ export async function runLocalBrowser(options = {}) {
             !shift2pxResult.summary.pass
             && shift2pxResult.summary.ink > 0.5
             && !wrongCharResult.summary.pass
+            && wrongCharResult.summary.candidateLinesText[0] === '2:5'
+            && !swapResult.summary.pass
+            && swapResult.summary.textMismatches > 0
+            && swapResult.summary.candidateLinesText[0] === '8:58'
             && nodeDirectCrossCheck.inkShiftOnShifted2px.ink > 0.5
             && m57TrapOnShifted.samplesWithEmptyTable === 0
             && m57TrapOnShifted.samplesWithRealTable > 0
@@ -642,35 +720,42 @@ export async function runLocalBrowser(options = {}) {
     }
 
     result.negativeControls = negativeControlsForDpr;
-    result.thresholds = result.perDpr.dpr1
-      ? result.perDpr.dpr1.scenarios['timer-l1-step'].comparisons.l1UpdatedVsChromeUpdated.raw.thresholds
-      : null;
-    if (!result.thresholds) {
-      result.thresholds = { paintMax: 0.005, blobMax: 16, inkMax: 0.5, inkMassMax: 0.15, boxTolerancePx: 0.5 };
-    }
+    const firstDprKey = `dpr${dprs[0]}`;
+    const firstScenarioId = scenes[0].id;
+    result.thresholds = result.perDpr[firstDprKey] && result.perDpr[firstDprKey].scenarios[firstScenarioId]
+      ? result.perDpr[firstDprKey].scenarios[firstScenarioId].comparisons.l1UpdatedVsChromeUpdated.raw.thresholds
+      : { paintMax: 0.005, blobMax: 16, inkMax: 0.5, inkMassMax: 0.15, boxTolerancePx: 0.5 };
 
-    // Build aggregate summary table.
+    const dualDpr12Covered = dprs.includes(1) && dprs.includes(2);
     const summaryRows = [];
-    for (const sc of SCENE_DEFINITIONS) {
-      const row = { id: sc.id, title: sc.title, byDpr: {} };
-      for (const dpr of [1, 2]) {
-        const s = result.perDpr[`dpr${dpr}`].scenarios[sc.id];
+    for (const sc of scenes) {
+      const row = { id: sc.id, title: sc.title, pureL1Expected: sc.pureL1Expected !== false, slotCount: sc.slots.length, byDpr: {} };
+      for (const dpr of dprs) {
+        const dk = `dpr${dpr}`;
+        const s = result.perDpr[dk].scenarios[sc.id];
         const fmt = (x) => ({
           pass: x.summary.pass,
           ink: x.summary.ink,
+          inkMax: x.summary.inkMax,
           inkPass: x.summary.inkPass,
           inkMass: x.summary.inkMass,
+          inkMassMax: x.summary.inkMassMax,
           inkMassPass: x.summary.inkMassPass,
           paint: x.summary.paint,
           paintPass: x.summary.paintPass,
           blob: x.summary.blob,
           blobPass: x.summary.blobPass,
+          textMismatches: x.summary.textMismatches,
+          textMismatchesPass: x.summary.textMismatchesPass,
+          rectsMismatch: x.summary.rectsMismatch,
+          boxPass: x.summary.boxPass,
+          pixelPassFour: x.summary.pixelPassFour,
           maxBoxDeltaPx: x.summary.maxBoxDeltaPx,
           textRectsCount: x.summary.textRectsCount,
           evaluatedInkMassBands: x.summary.evaluatedInkMassBands,
           reasons: x.summary.reasons,
         });
-        row.byDpr[`dpr${dpr}`] = {
+        row.byDpr[dk] = {
           pureL1Pass: s.pureL1Pass,
           allSlotsTier1AndNoNeedsLayout: s.updateInfo.allPureL1Admitted,
           tierCounts: s.updateInfo.tierCounts,
@@ -681,27 +766,53 @@ export async function runLocalBrowser(options = {}) {
           irVsOldUpdateVsColdTarget: s.internalSelfConsistency.irVsOldL1UpdateVsColdTarget,
         };
       }
-      row.pureL1PassBothDpr = Boolean(row.byDpr.dpr1.pureL1Pass && row.byDpr.dpr2.pureL1Pass);
-      row.allScenariosGatePass = [1, 2].every((d) => {
+      if (dualDpr12Covered) {
+        row.pureL1PassBothDpr = sc.pureL1Expected === false ? null : Boolean(row.byDpr.dpr1.pureL1Pass && row.byDpr.dpr2.pureL1Pass);
+      }
+      row.allScenariosGatePassConfiguredDprs = dprs.every((d) => {
         const r = row.byDpr[`dpr${d}`];
-        return r.pureL1Pass
-          && r.allSlotsTier1AndNoNeedsLayout
-          && r.initialL1VsChromeInitial.pass
+        return r.initialL1VsChromeInitial.pass
           && r.l1UpdatedVsChromeUpdated.pass
           && r.coldTargetVsChromeUpdated.pass;
       });
       summaryRows.push(row);
     }
+
+    const expectedPureRows = summaryRows.filter((r) => r.pureL1Expected !== false);
+    const ncKeys = dprs.map((d) => negativeControlsForDpr[`dpr${d}`]);
+    const measureZeroDprs = dprs.map((d) => result.perDpr[`dpr${d}`].l1MeasureTextBurst.l1MeasureTextZeroPass);
     result.summary = {
       scenarioCount: summaryRows.length,
-      allPureL1ScenariosAdmittedBothDpr: summaryRows.every((r) => r.pureL1PassBothDpr),
-      allVsChromeTextGatesPassBothDpr: summaryRows.every((r) => r.allScenariosGatePass),
-      negativeControlsAllTeethVerified: negativeControlsForDpr.dpr1.teethVerified && negativeControlsForDpr.dpr2.teethVerified,
-      measureTextZeroInL1BothDpr: result.perDpr.dpr1.l1MeasureTextBurst.l1MeasureTextZeroPass && result.perDpr.dpr2.l1MeasureTextBurst.l1MeasureTextZeroPass,
+      configuredDprs: dprs.slice(),
+      configuredSceneIds: scenes.map((s) => s.id),
+      dualDpr12Covered,
+      allPureL1ScenariosAdmittedBothDpr: dualDpr12Covered
+        ? expectedPureRows.every((r) => r.pureL1PassBothDpr === true)
+        : null,
+      allPureL1ScenariosAdmittedConfiguredDprs: expectedPureRows.every((r) => dprs.every((d) => r.byDpr[`dpr${d}`].pureL1Pass === true)),
+      allVsChromeTextGatesPassBothDpr: dualDpr12Covered
+        ? expectedPureRows.every((r) => {
+          const d1 = r.byDpr.dpr1;
+          const d2 = r.byDpr.dpr2;
+          return d1.initialL1VsChromeInitial.pass && d1.l1UpdatedVsChromeUpdated.pass && d1.coldTargetVsChromeUpdated.pass
+            && d2.initialL1VsChromeInitial.pass && d2.l1UpdatedVsChromeUpdated.pass && d2.coldTargetVsChromeUpdated.pass
+            && d1.pureL1Pass === true && d2.pureL1Pass === true;
+        }) && result.pageErrors.length === 0
+        : false,
+      allVsChromeTextGatesPassConfiguredDprs: summaryRows.every((r) => r.allScenariosGatePassConfiguredDprs) && result.pageErrors.length === 0,
+      negativeControlsAllTeethVerified: ncKeys.every((nc) => Boolean(nc && nc.teethVerified)),
+      measureTextZeroInL1BothDpr: dualDpr12Covered ? Boolean(measureZeroDprs[0] && measureZeroDprs[1]) : null,
+      measureTextZeroInL1ConfiguredDprs: measureZeroDprs.every(Boolean),
+      allIrVsOldPassConfiguredDprs: summaryRows.every((r) => dprs.every((d) => r.byDpr[`dpr${d}`].irVsOldUpdateVsColdTarget.pass === true)),
       rows: summaryRows,
       nonExclusiveReferenceNote: result.environmentLabel,
     };
     result.finishedAt = new Date().toISOString();
+    result.gateVerdict = {
+      pass: isTextPixelGateResultPassing(result),
+      requireBothDprsGate: dualDpr12Covered,
+      note: 'gateVerdict.pass checks configured DPRs (or DPR1+2 when required by caller), textMismatches=0, ink/inkMass/paint/blob/box thresholds, pure-L1 admission, negative-control teeth, irVsOld and pageErrors=0.',
+    };
 
     const jsonPath = path.join(reportDir, 'text-pixel-gate-results.json');
     writeJsonLf(jsonPath, result);
@@ -715,14 +826,35 @@ export async function runLocalBrowser(options = {}) {
   }
 }
 
+function stateScenesWithTimer(currentScenes, timerScene) {
+  const list = Array.isArray(currentScenes) ? currentScenes.filter((s) => s.id !== timerScene.id) : [];
+  return [...list, timerScene];
+}
+
 const isMain = process.argv[1] && path.resolve(process.argv[1]) === path.resolve(fileURLToPath(import.meta.url));
 if (isMain) {
-  const outIdx = process.argv.indexOf('--report-dir');
-  const reportDir = outIdx >= 0 ? process.argv[outIdx + 1] : undefined;
-  runLocalBrowser({ reportDir }).then((res) => {
-    console.log(JSON.stringify({ ok: true, summary: res.summary }, null, 2));
-  }).catch((err) => {
-    console.error(err && err.stack ? err.stack : err);
-    process.exitCode = 1;
-  });
+  let parsedArgs;
+  try {
+    parsedArgs = parseArgs(process.argv.slice(2));
+  } catch (err) {
+    console.error(err && err.message ? err.message : err);
+    process.exitCode = 2;
+  }
+  if (parsedArgs) {
+    runLocalBrowser({
+      reportDir: parsedArgs.reportDir,
+      dprs: parsedArgs.dprs,
+      sceneIds: parsedArgs.scenes || undefined,
+      sceneFile: parsedArgs.sceneFile || undefined,
+      appendScenes: parsedArgs.appendScenes,
+      includeBoundaryFixtures: parsedArgs.includeBoundaryFixtures,
+    }).then((res) => {
+      const ok = isTextPixelGateResultPassing(res);
+      console.log(JSON.stringify({ ok, exitCode: ok ? 0 : 1, gateVerdict: res.gateVerdict, summary: res.summary }, null, 2));
+      process.exitCode = gateExitCode(res);
+    }).catch((err) => {
+      console.error(err && err.stack ? err.stack : err);
+      process.exitCode = 1;
+    });
+  }
 }

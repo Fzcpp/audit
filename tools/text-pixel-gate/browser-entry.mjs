@@ -9,6 +9,8 @@ import {
   computeBaselineFromSlot,
   computeGlyphQuadFromCrop,
   codePointsOfText,
+  decodeL1SlotDrawnText,
+  buildCandidateBoxesFromDrawn,
 } from './slot-geometry.mjs';
 
 const CELL_SIZE = 128;
@@ -23,6 +25,7 @@ const T_STRIDE = 128;
 const state = {
   initialized: false,
   dpr: 1,
+  scenes: SCENE_DEFINITIONS.map((s) => ({ ...s, initial: s.initial.slice(), target: s.target.slice(), slots: s.slots.map((sl) => ({ ...sl })) })),
   fonts: new Map(),
   shapers: new Map(),
   wasmBytes: null,
@@ -181,7 +184,7 @@ function applyDomSlotStyle(div, spec) {
   div.style.overflow = 'visible';
 }
 
-function ensureDomStructure() {
+function ensureDomStructure(minSlots = 1) {
   state.domLayer = document.getElementById('dom-layer');
   state.anchorLayer = document.getElementById('l1-anchor-layer');
   state.domLayer.style.width = `${STAGE_SIZE.width}px`;
@@ -190,18 +193,19 @@ function ensureDomStructure() {
   state.anchorLayer.style.width = `${STAGE_SIZE.width}px`;
   state.anchorLayer.style.height = `${STAGE_SIZE.height}px`;
 
-  if (!state.domSlots.length) {
-    for (let i = 0; i < 2; i += 1) {
-      const div = document.createElement('div');
-      div.dataset.domSlot = String(i);
-      state.domLayer.appendChild(div);
-      state.domSlots.push(div);
+  const targetCount = Math.max(minSlots, 1);
+  while (state.domSlots.length < targetCount) {
+    const i = state.domSlots.length;
+    const div = document.createElement('div');
+    div.dataset.domSlot = String(i);
+    div.style.display = 'none';
+    state.domLayer.appendChild(div);
+    state.domSlots.push(div);
 
-      const anchor = document.createElement('div');
-      anchor.dataset.anchorSlot = String(i);
-      anchor.style.cssText = 'position:absolute;visibility:hidden;margin:0;padding:0;border:0;';
-      state.anchorLayer.appendChild(anchor);
-    }
+    const anchor = document.createElement('div');
+    anchor.dataset.anchorSlot = String(i);
+    anchor.style.cssText = 'position:absolute;visibility:hidden;margin:0;padding:0;border:0;';
+    state.anchorLayer.appendChild(anchor);
   }
 }
 
@@ -218,15 +222,19 @@ function getOrCreateAtlasPage(pageIndex) {
 }
 
 function allocateAtlasCellForGroup(group) {
-  const page = getOrCreateAtlasPage(group.atlasPage);
-  const cellIndex = group.nextCellInGroup || 0;
+  const cellsPerPage = COLS_PER_PAGE * COLS_PER_PAGE;
+  const globalCell = group.nextCellInGroup || 0;
+  const pageOffset = Math.floor(globalCell / cellsPerPage);
+  const cellIndex = globalCell % cellsPerPage;
+  const pageIndex = group.baseAtlasPage + pageOffset;
+  if (pageIndex >= group.baseAtlasPage + group.maxPagesForGroup) {
+    throw new Error(`glyph group ${group.groupId} exceeds ${group.maxPagesForGroup} atlas pages`);
+  }
+  const page = getOrCreateAtlasPage(pageIndex);
   const col = cellIndex % COLS_PER_PAGE;
   const row = Math.floor(cellIndex / COLS_PER_PAGE);
-  if ((row + 1) * CELL_SIZE > ATLAS_PAGE_SIZE) {
-    throw new Error(`glyph group ${group.groupId} exceeds 16x16 cell grid on page ${page.index}`);
-  }
-  group.nextCellInGroup = cellIndex + 1;
-  return { page, cellX: col * CELL_SIZE, cellY: row * CELL_SIZE };
+  group.nextCellInGroup = globalCell + 1;
+  return { page, atlasPage: pageIndex, cellX: col * CELL_SIZE, cellY: row * CELL_SIZE };
 }
 
 function rasterizeGlyphToGroup(ch, fontPxCss, fontWeight, group) {
@@ -280,7 +288,7 @@ function rasterizeGlyphToGroup(ch, fontPxCss, fontWeight, group) {
   }
 
   const hasInk = maxX >= minX && maxY >= minY && ch.trim().length > 0;
-  const { page, cellX, cellY } = allocateAtlasCellForGroup(group);
+  const { page, atlasPage, cellX, cellY } = allocateAtlasCellForGroup(group);
 
   let entry;
   if (hasInk) {
@@ -310,7 +318,7 @@ function rasterizeGlyphToGroup(ch, fontPxCss, fontWeight, group) {
       heightPx: quad.heightPx,
       bearingX: (cropX0 - penLocalX) / dpr,
       bearingY: (cropY0 - penLocalY) / dpr,
-      atlasPage: group.atlasPage,
+      atlasPage,
       texWidth: ATLAS_PAGE_SIZE,
       texHeight: ATLAS_PAGE_SIZE,
       texMode: 1,
@@ -330,7 +338,7 @@ function rasterizeGlyphToGroup(ch, fontPxCss, fontWeight, group) {
       heightPx: 0,
       bearingX: 0,
       bearingY: 0,
-      atlasPage: group.atlasPage,
+      atlasPage,
       texWidth: ATLAS_PAGE_SIZE,
       texHeight: ATLAS_PAGE_SIZE,
       texMode: 1,
@@ -338,7 +346,10 @@ function rasterizeGlyphToGroup(ch, fontPxCss, fontWeight, group) {
       hasInk: false,
     };
   }
-  group.table.register(entry);
+  const regRes = group.table.register({ ...entry, externalFixedUv: true, allowPageSwitch: false });
+  if (regRes && regRes.ok === false) {
+    throw new Error(`glyph table register failed for cp=${ch.codePointAt(0)} in group ${group.groupId}: status=${regRes.status}`);
+  }
   group.bakedChars.add(ch);
   group.rasterCount += 1;
   return entry;
@@ -368,6 +379,8 @@ function ensureGroupPrebaked(fontKey, fontPx, fontWeight, textsToCover) {
       bakedChars: new Set(),
       rasterCount: 0,
       atlasPage: state.atlasPages.length,
+      baseAtlasPage: state.atlasPages.length,
+      maxPagesForGroup: 64,
       nextCellInGroup: 0,
       shaper: state.shapers.get(fontKey),
     };
@@ -462,9 +475,20 @@ function createL1SlotPackerForSpec(spec, slotIndex, text, baselineCss, sceneId, 
 }
 
 function syncPoolAtlasPages(entry) {
-  for (let i = 0; i < entry.alloc.capacity; i += 1) {
-    state.l1PoolAtlasPages[entry.alloc.start + i] = entry.group.atlasPage;
+  const n = entry.packer._lastCount || 0;
+  for (let i = 0; i < n && entry.alloc.start + i < L1_POOL_CAPACITY; i += 1) {
+    state.l1PoolAtlasPages[entry.alloc.start + i] = Math.round(state.l1PoolF32[(entry.alloc.start + i) * T_FLOATS + 24]) || 0;
   }
+}
+
+function readSlotDrawnTextFromPool(entry) {
+  const group = entry.group;
+  const base = entry.alloc.start;
+  const count = Math.min(entry.alloc.capacity, Math.max(0, state.l1PoolF32.length / T_FLOATS - base));
+  const decoded = decodeL1SlotDrawnText(state.l1PoolF32, base, count, group.table, group.fontKeyId, 0, {
+    requestedText: entry.packer._lastText,
+  });
+  return decoded;
 }
 
 function uploadByteRangesToL1Vbo(rangesList) {
@@ -529,9 +553,9 @@ function renderL1Webgl() {
   const runs = [];
   let cur = null;
   for (let idx = 0; idx < state.l1PoolBump; idx += 1) {
-    const page = state.l1PoolAtlasPages[idx] || 0;
     const base = idx * T_FLOATS;
-    const active = state.l1PoolF32[base + 22] > 0 && state.l1PoolF32[base + 2] > state.l1PoolF32[base];
+    const page = Math.round(state.l1PoolF32[base + 24]) || 0;
+    const active = state.l1PoolF32[base + 22] > 0 && state.l1PoolF32[base + 15] > 0 && state.l1PoolF32[base + 2] > state.l1PoolF32[base];
     if (!active) {
       if (cur) cur.end = idx;
       continue;
@@ -576,8 +600,16 @@ function measureDomBaselineY(div) {
   return Number((pr.top - stageRect.top).toFixed(4));
 }
 
-async function setupForDpr(dpr) {
+function setScenes(scenes) {
+  if (!Array.isArray(scenes) || scenes.length === 0) throw new TypeError('setScenes: scenes must be a non-empty array');
+  state.scenes = scenes.map((s) => ({ ...s, initial: s.initial.slice(), target: s.target.slice(), slots: s.slots.map((sl) => ({ ...sl })) }));
+}
+
+async function setupForDpr(dpr, options = {}) {
   installPrototypeCounters();
+  if (options && Array.isArray(options.scenes) && options.scenes.length) {
+    setScenes(options.scenes);
+  }
   state.dpr = dpr;
   state.groups.clear();
   state.atlasPages = [];
@@ -675,26 +707,32 @@ async function setupForDpr(dpr) {
     await document.fonts.ready;
   }
 
-  // Prebake every glyph group for this DPR (all scene initial/target + fixed L1 alphabet).
+  // Prebake each (fontKey, fontPx, fontWeight) glyph group with only the texts used by slots in that group
+  // plus fixed-digit alphabets, so adding scenes never multiplies unrelated glyphs into every group.
   const prebakeExtra = [FIXED_DIGIT_ALPHABET, '圣水 0123456789./'];
-  const groupOrder = [];
-  for (const sc of SCENE_DEFINITIONS) {
-    for (const spec of sc.slots) {
+  const activeScenes = state.scenes;
+  const groupMap = new Map();
+  for (const sc of activeScenes) {
+    for (let si = 0; si < sc.slots.length; si += 1) {
+      const spec = sc.slots[si];
       const fontKey = fontKeyOfSpec(spec.font);
-      const gKey = `${fontKey}|${spec.fontPx}|${spec.fontWeight}`;
-      if (!groupOrder.some((g) => g.gKey === gKey)) groupOrder.push({ gKey, spec, fontKey });
+      const fontWeight = spec.fontWeight || (fontKey === 'noto-bold' ? 700 : 400);
+      const gKey = `${fontKey}|${spec.fontPx}|${fontWeight}`;
+      if (!groupMap.has(gKey)) groupMap.set(gKey, { gKey, spec: { ...spec, fontKey, fontWeight }, fontKey, texts: new Set() });
+      const g = groupMap.get(gKey);
+      if (sc.initial[si] !== undefined) g.texts.add(sc.initial[si]);
+      if (sc.target[si] !== undefined) g.texts.add(sc.target[si]);
     }
   }
-  groupOrder.push({
+  groupMap.set('noto-bold|36|700', {
     gKey: 'noto-bold|36|700',
     spec: { font: 'noto-bold', fontPx: 36, fontWeight: 700 },
     fontKey: 'noto-bold',
+    texts: new Set(['3:00', '10:10', '00:00', '2:58']),
   });
-  groupOrder.forEach(({ spec, fontKey }, idx) => {
-    const g = ensureGroupPrebaked(fontKey, spec.fontPx, spec.fontWeight, [...SCENE_DEFINITIONS.flatMap((s) => [...s.initial, ...s.target]), ...prebakeExtra]);
-    void idx;
-    void g;
-  });
+  for (const { spec, fontKey, texts } of groupMap.values()) {
+    ensureGroupPrebaked(fontKey, spec.fontPx, spec.fontWeight, [...texts, ...prebakeExtra]);
+  }
 
   // Upload all atlas pages once into GPU textures (NEAREST 1:1 sampling for exact pixel-grid bitmaps).
   for (const entry of state.glPageTextures.values()) gl.deleteTexture(entry.texture);
@@ -744,14 +782,19 @@ async function setupForDpr(dpr) {
   };
 }
 
-function renderChromeScene(sceneId, phase) {
-  ensureDomStructure();
-  const scene = SCENE_DEFINITIONS.find((s) => s.id === sceneId);
+function findScene(sceneId) {
+  const scene = state.scenes.find((s) => s.id === sceneId);
   if (!scene) throw new Error(`unknown scene ${sceneId}`);
-  const texts = scene[phase];
-  if (!texts) throw new Error(`unknown phase ${phase} for scene ${sceneId}`);
+  return scene;
+}
 
-  for (let i = 0; i < 2; i += 1) {
+function renderChromeScene(sceneId, phase, overrideTexts = null) {
+  const scene = findScene(sceneId);
+  ensureDomStructure(scene.slots.length);
+  const texts = overrideTexts || scene[phase];
+  if (!Array.isArray(texts)) throw new Error(`unknown phase ${phase} for scene ${sceneId}`);
+
+  for (let i = 0; i < state.domSlots.length; i += 1) {
     const div = state.domSlots[i];
     if (i < scene.slots.length) {
       const spec = scene.slots[i];
@@ -819,6 +862,7 @@ function renderChromeScene(sceneId, phase) {
 }
 
 function buildCandidateBoxesForL1(scene, texts) {
+  ensureDomStructure(scene.slots.length);
   const stageRect = document.getElementById('stage').getBoundingClientRect();
   const nodes = [];
   for (let i = 0; i < scene.slots.length; i += 1) {
@@ -847,6 +891,20 @@ function buildCandidateBoxesForL1(scene, texts) {
   return { nodes };
 }
 
+function buildDrawnCandidateBoxesFromPool(scene) {
+  const drawnTexts = [];
+  const drawnDetails = [];
+  for (let i = 0; i < scene.slots.length; i += 1) {
+    const entry = state.l1Slots[i];
+    if (!entry) throw new Error(`L1 slot ${i} not mounted for scene ${scene.id}`);
+    const dec = readSlotDrawnTextFromPool(entry);
+    drawnTexts.push(dec.text);
+    drawnDetails.push({ slotId: scene.slots[i].id, ...dec });
+  }
+  const boxes = buildCandidateBoxesForL1(scene, drawnTexts);
+  return { boxes, drawnTexts, drawnDetails };
+}
+
 function showL1Only() {
   state.domLayer.style.visibility = 'hidden';
   state.anchorLayer.style.visibility = 'hidden';
@@ -865,9 +923,9 @@ function resetL1Pool() {
   gl.bindBuffer(gl.ARRAY_BUFFER, null);
 }
 
-function mountL1Cold(sceneId, phase) {
-  const scene = SCENE_DEFINITIONS.find((s) => s.id === sceneId);
-  const texts = scene[phase];
+function mountL1Cold(sceneId, phase, overrideTexts = null) {
+  const scene = findScene(sceneId);
+  const texts = overrideTexts || scene[phase];
   resetL1Pool();
   const dirtyAll = [];
   for (let i = 0; i < scene.slots.length; i += 1) {
@@ -936,8 +994,13 @@ function updateL1SlotsTo(texts, options = {}) {
   const upload = uploadByteRangesToL1Vbo(dirtyRangesList);
   const frame = renderL1Webgl();
   const allPureL1Admitted = results.every((r) => r.tier === 1 && r.needsLayout === false);
+  const drawnTextReadback = state.l1Slots.map((entry) => {
+    const dec = readSlotDrawnTextFromPool(entry);
+    return { slotId: entry.spec.id, requestedText: dec.requestedText, drawnText: dec.text, matchesRequestedText: dec.matchesRequestedText, unknownGlyphCount: dec.unknownGlyphCount };
+  });
   return {
     results,
+    drawnTextReadback,
     tierCounts,
     needsLayoutCount,
     allPureL1Admitted,
@@ -1039,7 +1102,8 @@ async function runL1MeasureTextBurst(stepCount = 600) {
   }
   const afterVarPath = state.protoMeasureCount;
 
-  mountL1Cold('timer-l1-step', 'target');
+  const restoreScene = state.scenes.some((s) => s.id === 'timer-l1-step') ? 'timer-l1-step' : state.scenes[0].id;
+  mountL1Cold(restoreScene, 'target');
 
   const quantile = (arr, q) => {
     const s = arr.slice().sort((a, b) => a - b);
@@ -1082,8 +1146,9 @@ window.__toDeviceGolden = (cssGolden, dpr) => buildDeviceGoldenTable(cssGolden, 
 
 window.__textPixelGate = {
   state,
-  SCENE_DEFINITIONS,
+  get SCENE_DEFINITIONS() { return state.scenes; },
   STAGE_SIZE,
+  setScenes,
   setupForDpr,
   renderChromeScene,
   mountL1Cold,
@@ -1093,8 +1158,14 @@ window.__textPixelGate = {
     renderL1Webgl();
   },
   buildCandidateBoxesForScene(sceneId, phase) {
-    const scene = SCENE_DEFINITIONS.find((s) => s.id === sceneId);
+    const scene = findScene(sceneId);
     return buildCandidateBoxesForL1(scene, scene[phase]);
+  },
+  buildDrawnCandidateBoxesFromPool(sceneId) {
+    return buildDrawnCandidateBoxesFromPool(findScene(sceneId));
+  },
+  readDrawnTextsFromPool() {
+    return state.l1Slots.map((e) => readSlotDrawnTextFromPool(e).text);
   },
   runL1MeasureTextBurst,
   computeDomVsFontShaperWidths(text) {
