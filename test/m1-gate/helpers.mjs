@@ -151,6 +151,78 @@ export function cloneBundle(mutator) {
   return bundle;
 }
 
+export function makeFormalEnvManifest(mutator) {
+  const manifest = {
+    os: { platform: 'win32', arch: 'x64' },
+    chrome: { version: '159.0.8154.113', headless: true },
+    gpu: {
+      vendor: 'Google Inc. (AMD)',
+      unmaskedVendor: 'Google Inc. (AMD)',
+      renderer: 'WebKit WebGL',
+      unmaskedRenderer: 'ANGLE (AMD, AMD Radeon(TM) Graphics (0x00001638) Direct3D11 vs_5_0 ps_5_0, D3D11)',
+    },
+    viewport: { width: 390, height: 844 },
+    dprs: [1, 2],
+    fonts: [
+      { fontKey: 'noto-regular', family: 'Noto Sans SC', weight: 400 },
+      { fontKey: 'noto-bold', family: 'Noto Sans SC', weight: 700 },
+    ],
+  };
+  if (typeof mutator === 'function') mutator(manifest);
+  return manifest;
+}
+
+export function makeLinuxReferenceEnvManifest(mutator) {
+  const manifest = {
+    os: { platform: 'linux', arch: 'x64' },
+    chrome: { version: '140.0.7339.16', headless: true },
+    gpu: {
+      vendor: 'Google Inc. (Google)',
+      unmaskedVendor: 'Google Inc. (Google)',
+      renderer: 'WebKit WebGL',
+      unmaskedRenderer: 'ANGLE (Google, Vulkan 1.3.0 (SwiftShader Device (Subzero) (0x0000C0DE)), SwiftShader driver)',
+    },
+    viewport: { width: 390, height: 844 },
+    dprs: [1, 2],
+    fonts: [{ fontKey: 'noto-regular', family: 'Noto Sans CJK SC', weight: 400 }],
+  };
+  if (typeof mutator === 'function') mutator(manifest);
+  return manifest;
+}
+
+export function makeVisualEvidenceInput(mutator) {
+  const input = {
+    manifest: makeFormalEnvManifest(),
+    box: {
+      source: 'chrome-dom-boxes',
+      environment: makeFormalEnvManifest(),
+      perDpr: {
+        1: { maxBoxDelta: 0.12, rectDiffCount: 0, onlyReference: 0, onlyAdapted: 0, compared: 211, textMismatches: 0 },
+        2: { maxBoxDelta: 0.31, rectDiffCount: 0, onlyReference: 0, onlyAdapted: 0, compared: 211, textMismatches: 0 },
+      },
+    },
+    vsChrome: {
+      goldenProvenance: 'official-chrome',
+      goldenEnvironment: makeFormalEnvManifest(),
+      perDpr: {
+        1: { paint: 0.001, blob: 2, ink: 0.32, inkMass: 0.024, textRectsCount: 5, evaluatedInkMassBands: 3, textMismatches: 0 },
+        2: { paint: 0.002, blob: 5, ink: 0.41, inkMass: 0.06, textRectsCount: 5, evaluatedInkMassBands: 3, textMismatches: 0 },
+      },
+    },
+    irVsOld: {
+      arm: 'old-pipeline',
+      settled: true,
+      environment: makeFormalEnvManifest(),
+      perDpr: {
+        1: { deltaGt4: 0, maxDelta: 1 },
+        2: { deltaGt4: 0, maxDelta: 2 },
+      },
+    },
+  };
+  if (typeof mutator === 'function') mutator(input);
+  return input;
+}
+
 export function getPath(obj, dottedPath) {
   let cur = obj;
   for (const part of dottedPath.split('.')) {
