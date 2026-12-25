@@ -1784,6 +1784,122 @@ DPR=2（目录 `reports/m1/batch-prototype/dpr2/`）：
 
 ---
 
+### 14.38 M228–M234 证据链：attempt-3/4 失败归因、M230 V8 MemoryReducer 根因、M231 修复、M232 attempt-5 首次 `windowValid=true`、M233 归档与 M234 CI（`1321dc1` → `a1956fb`，2026-12-25 15:5x +0800 实测）
+
+> 本节沿 §14.35–§14.37 惯例单列追加：`381131e`/`d12be51`/`66530ce`/`1321dc1` 四套快照数字保留在 §14.20–§14.37 原处不改写，本节给出后继基点 `a1956fb` 的真实证据。所有数字来自本任务落笔时真实命令输出（`git rev-parse` / `git log --first-parent` / GitHub REST API 只读查询仅输出编号与 SHA / `node --test` TAP 汇总）与已归档报告文件（`reports/baseline/M0B-CLEAN-WINDOW-ATTEMPT-5-REPORT.md`、`m0b-clean-window-attempt-5-formal.json`、`outerMeta-attempt-5.json`），**未启动浏览器、未手改任何 `reports/` JSON、未改任何硬门阈值**。**证据分层**：git 图、API 统计、归档报告/JSON 字段、代码 diff 与本节独立复跑的测试结果标【代码实证】；V8 内部精确机制、未入库的 attempt-3/4 原始产物、未拉取的 PR checks/标签/评审评论标【未证实待验】或【估算/推断】。本节**更新** §14.34 C 表与 §14.37 的 M0b-② 状态：**M0b-② 已由 M232 attempt-5 首次达成 `windowValid=true` 正式干净窗（2026-12-25）；M1/M2/M3 仍未整体通过**。
+
+#### A. Tower 合入批次与远端真实 PR #30–#33【代码实证 + API 实证】
+
+- **Tower 头**：`git rev-parse tower-base-20261224` = **`a1956fb25b434d6d10048b0f2d433f8bcc95b1e5`**（短 `a1956fb`，`Merge branch 'feat/m233-archive-m0b-2-attempt-5-valid-clean'`，2026-12-25 15:54 +0800）。M231/M233/M234 批次（`692d5ce..a1956fb`）的 `--first-parent` 实测 **3 个 merge commit + 5 个非 merge 提交**：`90eb499`（15:35，M231 merge，分支提交 `c92a642` 15:12、`0a33dc1` 15:20、`b241dac` 15:29）、`a341643`（15:52，M234 merge，分支提交 `9429b42` 15:50）、`a1956fb`（15:54，M233 merge，分支提交 `2fb3af1` 15:45）。整个 `1321dc1..a1956fb` 为 **4 个 merge commit + 6 个非 merge 提交**（另含 M227 文档同步 merge `692d5ce` 14:05 与其分支提交 `114cce3`），`692d5ce` 位于 `1321dc1` 之后、`90eb499` 之前。
+- **真实 PR #30–#33【API 实证，`GET /repos/Fzcpp/audit/pulls/{n}` 与 `commits?sha=main`，2026-12-25 15:5x +0800 只读查询，仅输出编号/SHA/状态，不输出任何凭据】**：
+  - PR #30（M227 docs sync，merge `8bfbef2`）；
+  - **PR #31**（M231）`fix(bench-baseline): M231 run outer CPU probes in fresh Node processes`：head `fix/m231-bench-baseline-cpu-probe-isolation` `0244866` → base `main`，`merged=true`，merge commit **`c6f3dccdd9041f5a3e4a412571620b1c3bc52227`**，merged_at `2026-12-25T07:36:35Z`（15:36:35 +0800），2 commits / 4 files；
+  - **PR #33**（M234）`ci(pr-gate): trigger gate on reports/** paths`：head `ci/m234-pr-gate-reports-trigger` `8f3752b` → base `main`，`merged=true`，merge commit **`db4f945601543c86b197a52ffe83b240fd9768ff`**，merged_at `2026-12-25T07:54:08Z`（15:54:08 +0800），1 commit / 2 files；
+  - **PR #32**（M233）`chore(reports): M233 archive M0b-2 attempt-5 clean-window valid report`：head `chore/m233-archive-m0b-attempt5` `1091bba` → base `main`（`base.sha=db4f945`），`merged=true`，merge commit **`de129544e14c46b5b0f7960c496674bed38456e9`**，merged_at `2026-12-25T07:55:59Z`（15:55:59 +0800），1 commit / 3 files。
+  - **PR #1–#33 共 33 个全部 `state=closed`、`merged=true`、`base=main`**；远端 `Fzcpp/audit` `main` HEAD = **`de129544e14c46b5b0f7960c496674bed38456e9`**（PR #32 merge commit，已含 M231/M234/M233）。各 PR 的 CI checks、标签与评审评论本轮未逐项拉取，标【未证实待验】。
+
+#### B. M228 attempt-3 / M229 attempt-4：两次 `windowValid=false` 失败账本（原样保留，不追溯改判）【报告实测】
+
+| 项目 | attempt-3（M228，06:08–06:14Z） | attempt-4（M229） |
+|---|---|---|
+| `windowValid` / `failedChecks` | `false` / `["postDriftWithinThreshold"]`（仅 1/24 失败） | `false` / `["probesPass","postWindowProbeWithin25Pct","postDriftWithinThreshold"]` |
+| `probesPass` | `true` | `false` |
+| preLock / preWindow maxDev | 2.8% / 2.8%（15377.1µs） | 2.8% / 1.7%（15808.8µs） |
+| postWindow maxDev | 7.8%（16892.2µs） | **36.2%**（21037.7µs） |
+| `inLockPostDriftRatio` | 1.0985 | 1.3308 |
+| `outerPreCpu → outerPostCpu` | 1.854ms → 5.446ms | 1.965ms → 5.717ms |
+| `outerPostDriftRatio` / `postDriftRatio` | **2.9374** / 2.9374 | **2.9094** / 2.9094 |
+| `maxLoadPctObserved` / `allLoadsOk` | 9.11% / true | 24.32% / true |
+| `foreignChromeMax` / 样本 | 0 / 16/16/32/32（kept 96，excluded 0） | 0 / 16/16/32/32 |
+| `functionalPass` / `pageErrorsTotal` / `scriptExitCode` | true / 0 / 0 | true / 0 / 0 |
+| wrapper 退出码 | 1 | 1 |
+| 锁 | `lockCreatedByWrapper=true`、`lockHeldThroughout=true`、`lockReleased=true`、`lockExistsAfterRelease=false` | 同左 |
+
+- 两次均未写入 `reports/`（原始产物在各自 worktree `audit/out/baseline-runs/attempt-{3,4}-formal/`，gitignored，未入库）；按协议连续两次 `windowValid=false` 停止浏览器重跑、不放宽阈值、不追溯改判，转只读根因调查（M230）。数字来自 M228/M229 交卷记录与 M230 复测报告；原始 `outerMeta.json` 未入库，标【未证实待验：原始文件未入库，数字经 M230 复测交叉核对】。
+
+#### C. M230 根因调查：长驻 Node V8 MemoryReducer idle Mark-Compact GC 使纯 JS outer 探针掉档 2.8–2.9x【实测 + 推断】
+
+- **结论【实测】**：2.9x 不是宿主 CPU 变慢，而是探针方法/执行上下文伪漂移——wrapper 同一长驻 Node 进程内，`runCpuLoopProbeV2` 纯 JS 负载（`aluIterationsPerPass=1,000,000`、`scanPassesPerPass=4`、`workArrayLength=8192`、单 pass ~2ms）在空闲 ≥~8s 触发 V8 MemoryReducer Mark-Compact（reduce）GC 后掉档到 ~5.3ms（2.75–2.94x），探针自带 warmup（4–12 轮 CV 门控）+ 45 passes 无法恢复。
+- **对照数据【实测】**：
+  - fresh Node 子进程（每分钟新起，同一探针）：**1.966, 1.979, 1.971, 1.968, 1.975, 1.983, 2.025 ms**（7/7 次，6 分钟窗口，max/min 1.030）；
+  - 同进程 WASM `kernel_step` 探针正常：hot 15576.6→15352.0µs（post/pre 0.986）、cold 15305.4→15090.0µs（0.986）；
+  - 长驻进程 hot 复测：t=0 1.998ms → t=60 5.729ms（2.87x）→ t=120..300 5.635–6.017ms；cold 长驻（仅 t=0 与 t≈363 两次）post 5.457/5.509/5.466/5.305ms（2.70–2.80x）；
+  - 宿主采样（每 30s，n=15）：全机近似 busy 0.99–2.13%（mean 1.54%，median 1.47%）、无 chrome 进程、Defender 空闲（QuickScan 2026-12-19）、无电源事件、System/Application 日志无 Warning/Error。
+- **机制实验【实测】**：idle 5s 快（1.930ms）/ idle 10s 慢（5.543ms）/ idle 12–65s 均慢（5.27–5.57ms）；`--no-memory-reducer` 下 12s/65s 均快（1.862/1.834ms）；`perf_hooks` GC observer 在 8.22s/8.84s 观测到 major GC（kind 8/4，flags=32）；`--trace-gc` 显示 Mark-Compact（reduce）在 8305ms/8917ms，POST 仅重编译 MAGLEV OSR + TURBOFAN OSR、未回到非 OSR TURBOFAN；`--no-flush-bytecode` 与 `--no-efficiency-mode` 仍慢，排除字节码刷新与效率模式。
+- **与 attempt-3/4 的对应【实测 + 推断】**：attempt-3 仅由该伪漂移触发（23/24 true，仅 `postDriftWithinThreshold` 失败；kernel 侧 preWindow 2.8%/postWindow 7.8%/inLock 1.0985 全部正常）；attempt-4 ≈ 伪漂移（~2.2x）× 真实尾部变慢（~1.33x，kernel postWindow 36.2%、hostLoad 33.45% 正确拦截）。**V8 内部精确机制（reduce GC 后优化代码回收/反馈重置使短 warmup 仅剩 MAGLEV/OSR 层）为【估算/推断】，未对照 V8 源码验证**。
+- **建议（M230 finding，已由 M231 采纳）**：外层 pre/post CPU 探针改在全新短生命周期 Node 子进程执行，保留冻结 v2 参数与 ±25% 硬门；不追溯改判 attempt-3/4；修复后跑一次正式干净窗。
+
+#### D. M231 修复：outer CPU 探针 fresh 子进程隔离、诚实失败 `null` 比值与 Node 20 兼容【代码实证】
+
+- **PR #31（merge `c6f3dcc`，Tower merge `90eb499`）三提交**：
+  1. `c92a642`（`fix(bench-baseline): run outer CPU probes in fresh Node child processes (M231)`，4 文件 +621/−5）：新增 `tools/bench-baseline/cpu-probe-child.mjs`（18 行，位置参数 `<label> <method>`，stdout 仅输出单行 JSON，异常写 stderr 并 exit 1）；`probe.mjs` 新增 `parseCpuLoopProbeChildOutput` 与 `runCpuLoopProbeInFreshProcess`（`spawnSync(process.execPath, [childScriptPath, label, method], {encoding:'utf8', timeout:120000, maxBuffer:8MB, windowsHide:true})`，严格校验 JSON 根、`mode`/`method`/`label`、`primaryMs`/`primaryUs` 有限正数、`maxDeviationPct` 有限非负、`timesMs` 非空、`thresholdPct===25` 及冻结参数 `aluIterationsPerPass=1000000`/`scanPassesPerPass=4`/`workArrayLength=8192`/`segmentCount=9`/`passesPerSegment=5`，任何不匹配拒绝为 `{ok:false, probe:null}`）；`wrapper.mjs` 新增 `OUTER_CPU_PROBE_FAILURE_EXIT_CODE=94`、`OUTER_CPU_PROBE_ISOLATION='fresh-node-child-process'`、`createFailedOuterCpuProbe`/`runOuterCpuProbe`/`recordOuterCpuProbeFailure`，`outerPreCpu`/`outerPostCpu` 均改走 fresh 子进程，`outerMeta` 新增 `outerCpuProbeTransport`/`outerCpuProbeFailure`。
+  2. `0a33dc1`（`fix(bench-baseline): keep outer post drift ratio null on probe failure and harden child output parsing (M231)`，3 文件 +106/−12）：新增 `computeOuterPostDriftRatio`/`composePostDriftRatio`，任一探针失败时 `outerPostDriftRatio` 保持 `null` 不造数；加固子进程输出解析。
+  3. `b241dac`（`test(bench-baseline): make M231 idle-GC regression cross-Node robust (M231)`，1 文件 +62/−10）：Node 20 Linux CI / V8 11.3 实测旧同进程 idle 后 pre 2.498ms → post 2.513ms ratio 1.006，不触发 MemoryReducer 降档，原硬断言 `legacyRatio > 1.5` 失败；改为 `classifyLegacyIdleDrop` 仅诊断（`observed` 不参与硬门），fresh 子进程 pre/post 比值仍硬断言 ∈ `[0.75,1.25]`。
+- **硬门零放宽【代码实证】**：`PROTOCOL_POLICY`、`CPU_PROBE_V2_METHOD`、`KERNEL_PROBE_V2_METHOD`、`lock-lib.mjs`、`applyOuterWindowVerdict` 零改动；`thresholdPct=25`、`probeRatioMin/Max=0.75/1.25`、`driftRatioMin/Max=0.75/1.25`、`maxLoadPct=60` 保持原值。子进程失败诚实失败：probe 记 `mode='node-cpu-probe-child-failed'`、`primaryMs/primaryUs=null`、`pass=false`；pre 失败未建锁退出 94；post 失败保留 `runnerScriptExitCode` 并置 `scriptExitCode=94`，由既有 `scriptExitCodeZero` 检查判 `windowValid=false`。
+- **测试【代码实证（M235 独立复跑）】**：`cd audit && node --test test/bench-baseline/*.test.mjs --test-concurrency=1` → **tests 40 / pass 40 / fail 0 / skipped 0 / exit 0**（duration_ms 13271.54；M231 新增 `test/bench-baseline/m231-outer-cpu-probe-isolation.test.mjs` 454 行 4 项测试）。M231 全量 `node --test --test-concurrency=1`（无外部 env）实测 **tests 3447 / pass 3441 / fail 0 / skipped 6 / exit 0**（M231 交卷记录；M235 未重跑全量）。
+
+#### E. M232 attempt-5：首次 `windowValid=true` 正式干净窗【报告实测 + 代码实证】
+
+- **运行**：M232 于 2026-12-25 15:36:15–15:42:35 +0800（`07:36:15.898Z`–`07:42:35.358Z`，wall 381s）在 `wt-232` 用 M231 修复版 `wrapper.mjs` 跑正式 attempt-5（`--run-tag attempt-5`，含锁外新鲜构建，未跳过构建；`sha256VerificationPass=true`、`markerPass=true`、`freshMtimePass=true`）。**EXIT=0、`windowValid=true`、`windowValidFailedChecks=[]`（24/24 checks 全 true）、`probesPass=true`**。
+- **关键字段（`outerMeta-attempt-5.json` / `m0b-clean-window-attempt-5-formal.json`）**：
+
+| 字段 | 实测值 |
+|---|---|
+| `inLockPostDriftRatio` | **1.1346**（preWindow 14945.8µs maxDev 5.6% → postWindow 16957.6µs maxDev 8.4%） |
+| `outerPostDriftRatio` | **0.9891**（outerPreCpu 2.016ms → outerPostCpu 1.994ms） |
+| `postDriftRatio` | **1.1346**（取偏离 1 更大者） |
+| `outerCpuProbeTransport` | `isolation='fresh-node-child-process'`；pre `{childPid:33272, exitCode:0, ok:true}`；post `{childPid:30112, exitCode:0, ok:true}`；`outerCpuProbeFailure=null` |
+| preLock probe | attempt 1/3 accepted：primaryUs 15054.9、maxDev 4.9% |
+| `maxLoadPctObserved` / `allLoadsOk` | **8.47%** / true |
+| `foreignChromeMax` | **0**（`foreignCheckCount=48`、`foreignProcessListFailureCount=0`、`foreignAccountingConsistent=true`） |
+| `sampleCounts` | cold-deck 16 / cold-battle 16 / steady-deck 32 / steady-battle 32（kept 96 / excluded 0） |
+| `scriptExitCode` / `functionalPass` / `pageErrorsTotal` | **0** / true / **0** |
+| 锁与上下文 | `lockCreatedByWrapper=true`、`lockHeldThroughout=true`、`lockMissingDuringRunCount=0`、`outerLockMissingCount=0`（182 次外层检查）、`lockReleased=true`、`lockExistsAfterRelease=false`（rename 至 `chrome.lock.released-1798184555118`）、`contextsOpenAtEnd=0`、`openContextsAfterClose=0`、`contextLeakMax=0` |
+| 环境 | Chrome `159.0.8154.113`、Node `v24.15.0`、AMD Ryzen 7 5800H（16 逻辑核）、20.92GB、ANGLE D3D11、390×844 DPR1；typora `c8b2f0486828f30492b4a9345bcd1f486a4a868e`、clash-royale `e75e363eb4ff01a8574707dbf6c0f57016a02f76` |
+
+- **四块裸跑主判定（median / p95 / max，ms；n=16/16/32/32）【报告实测】**：
+
+| 指标 | 冷首切卡组 | 冷首切对战 | 稳态回切卡组 | 稳态切对战 |
+|---|---:|---:|---:|---:|
+| 峰值 `frameMs` | 55.75 / 70.35 / 70.50 | 41.25 / 43.33 / 44.90 | 20.50 / 24.00 / 26.00 | 22.85 / 24.14 / 26.70 |
+| `layoutMs`（未扣 K，含 K） | 1.30 / 1.52 / 1.60 | 15.95 / 17.25 / 18.00 | 0.90 / 1.10 / 1.20 | 13.60 / 14.09 / 14.60 |
+| `C = collectMs` | 32.20 / 39.92 / 43.60 | 12.75 / 13.68 / 14.50 | 11.50 / 14.14 / 15.40 | 4.20 / 4.50 / 4.60 |
+| `D = paintMs - collectMs` | 21.80 / 27.20 / 30.20 | 12.00 / 13.53 / 14.20 | 7.40 / 10.19 / 10.70 | 4.95 / 6.00 / 7.40 |
+| `drawMs`（D 内子项，不加） | 21.80 / 27.15 / 30.00 | 12.00 / 13.50 / 14.10 | 7.40 / 10.14 / 10.70 | 4.90 / 5.89 / 7.20 |
+| `syncMs` | 9.95 / 11.53 / 11.60 | 8.65 / 9.95 / 10.10 | 6.40 / 7.20 / 7.50 | 5.20 / 5.95 / 6.20 |
+| `pointerUpSyncMs` | 126.50 / 131.53 / 132.50 | 73.05 / 76.70 / 77.60 | 67.65 / 71.03 / 75.60 | 42.35 / 45.47 / 49.10 |
+| `row.t` | 186.55 / 197.57 / 202.30 | 126.65 / 130.82 / 134.50 | 94.15 / 100.14 / 108.60 | 74.10 / 78.29 / 84.50 |
+| `wallToSettled` | 287.40 / 302.20 / 304.60 | 200.75 / 215.00 / 218.00 | 171.60 / 185.03 / 190.00 | 154.90 / 156.99 / 158.50 |
+
+- 与历史 `eb90fb9` 四块几何平均比值 **0.5512**（跨窗、跨触发方式非配对，仅趋势对照，不作单变量归因）；裸跑 `layoutMs` 含 K 不冒称 `Lp`，精确 `Lp=layoutMs-kernelMs` 仅在另附插桩诊断轮（n=2/块）给出，不与裸跑混算。
+
+#### F. M233 归档【代码实证】
+
+- **PR #32（merge `de12954`，Tower merge `a1956fb`，分支提交 `2fb3af1`）仅新增 3 文件（+21,845 行）**：`reports/baseline/M0B-CLEAN-WINDOW-ATTEMPT-5-REPORT.md`（232 行，官方 `make-report.mjs --in <attempt-5 result> --run-tag attempt-5` 生成）、`reports/baseline/m0b-clean-window-attempt-5-formal.json`（20,196 行，与源 JSON 深度相等）、`reports/baseline/outerMeta-attempt-5.json`（1,417 行，与源 `outerMeta.json` 字节一致，sha256 `62b4defb11ba5ae3888c76387b263a8a7af2b78550ed9c1e02f14e0fad0af566`）。
+- **历史文件未改动**：M34 attempt-1/2 的 `outerMeta-attempt-1.json`、`outerMeta-attempt-2.json`、`c8b2f04-four-blocks.json`、`C8B2F04-BASELINE-REPORT.md`、`BASELINE-CLEAN-WINDOW-REPORT.md` 原样保留。
+- **现场复核**：`evaluateCleanWindow({ outerMeta: 归档 outerMeta })` → `windowValid=true`、`failedChecks=[]`、`exclusiveWindow=true`、24/24 checks 全 true；`node --test test/bench-baseline/*.test.mjs --test-concurrency=1` → 40/40/0/0 exit 0。
+- **已知小瑕疵（M233 已登记 finding，未改工具/未手改报告）**：`tools/bench-baseline/make-report.mjs:277` §7 模板硬编码旧路径 `audit/reports/baseline/c8b2f04-four-blocks.json`，新报告 §7「完整原始 JSON」指向历史 M34 文件而非本次归档的 `m0b-clean-window-attempt-5-formal.json`；引用新报告 §7 时以本节与 `m0b-clean-window-attempt-5-formal.json` 为准。
+
+#### G. M234 CI 触发路径【代码实证】
+
+- **PR #33（merge `db4f945`，Tower merge `a341643`，分支提交 `9429b42`）**：`audit/.github/workflows/pr-gate.yml` 的 `on.pull_request.paths` 在 `docs/**` 后新增 `'reports/**'` 并同步头部注释（纯 docs-only 与纯 reports-only PR 均触发 `scope-guard` + `directed-tests`，无映射走 `unmapped→smoke`；仅扩大触发面、不放宽判定），`tools/pr-gate/README.md` 同步触发范围说明（2 文件 +3/−2）。
+- **测试**：M234 定向测试 `node --test test/smoke.test.mjs test/pr-gate/*.test.mjs --test-concurrency=1` → **tests 62 / pass 62 / fail 0 / skipped 0 / exit 0**（M234 交卷记录；M235 独立复跑 `test/smoke.test.mjs --test-concurrency=1` 见 §H）。
+
+#### H. M235 文档同步自检【代码实证】
+
+- `cd audit && node --test test/smoke.test.mjs --test-concurrency=1` → **exit 0，tests 6 / pass 6 / fail 0 / skipped 0**（文档白名单与跨文档锚点门）。
+- `cd audit && node --test test/bench-baseline/*.test.mjs --test-concurrency=1` → **exit 0，tests 40 / pass 40 / fail 0 / skipped 0**（含 M231 4 项）。
+- `git diff --check` 干净；`git diff --name-only` 仅 `audit/docs/09-CURRENT-STATUS-AND-ROADMAP.md`、`audit/docs/10-ENGINEERING-HANDBOOK.md`、`audit/docs/11-EVIDENCE-LEDGER.md` 三文件；未启动浏览器、未改任何 `reports/` JSON、未改任何硬门阈值。M235 未重跑全量 `node --test`（全量 3443/3441/0/2 为 `1321dc1` 时点快照，M231 全量 3447/3441/0/6 为 M231 时点记录）。
+
+#### I. 证据分层与硬门边界
+
+- 【代码实证】Tower `--first-parent` 3 merge + 5 非 merge 与 `a1956fb` 头；API 返回 PR #30–#33 全部 merged/base=main、PR #1–#33 共 33 个全合并、远端 `main` HEAD `de12954`；M231 三提交 diff 与冻结参数/硬门零改动；M232 attempt-5 归档报告/JSON 字段（`windowValid=true`、`failedChecks=[]`、24/24 checks、比值/样本/锁/负载/错误数）；M233 三文件新增与历史文件未改、`evaluateCleanWindow` 24/24；M234 `reports/**` 触发与 62/62；M235 smoke 6/6 与 bench-baseline 40/40。
+- 【估算/推断】V8 MemoryReducer reduce GC 后优化代码回收/反馈重置导致短 warmup 仅剩 MAGLEV/OSR 层的内部精确机制（M230 由 trace 与 flag 实验推断，未对照 V8 源码验证）；attempt-4 ≈ 伪漂移 × 真实尾部变慢的分解。
+- 【未证实待验】M228/M229 attempt-3/4 原始 `outerMeta.json` 未入库（数字来自 M228/M229/M230 报告与 M230 复测）；PR #30–#33 的 CI checks、标签与评审评论未逐项拉取；M231 全量 3447/3441/0/6 为 M231 交卷记录（M235 未重跑全量）；`make-report.mjs:277` §7 旧路径瑕疵待工具 owner 修复。
+- **里程碑边界**：attempt-5 是 `c8b2f04` 首个 `windowValid=true` 四块基线账本，只证明 **M0b-② 干净窗基线达成**；M34 两次 `windowValid=false` 与 M228/M229 两次 `windowValid=false` 历史账本原样保留；**M1 正式窗冷挂载/像素/GL 四档、M2 真游戏 Chrome 双跑 P0 100% 与 IR 臂 9 款巡检、M3 微信四层证据均仍未整体通过**（§5 与 §14.34 C 表其余维度原样有效）。
+
+---
+
 ## 15. 账本维护规则（后续更新本文时遵守）
 
 1. **新数据只追加/替换对应来源行，并同时改来源路径、commit 与生成日期**；历史 `eb90fb9` / `1df773d` 表保留作历史参照，除非 `DECISIONS.md` 明确归档废弃，不直接删旧行掩盖基线演进。
