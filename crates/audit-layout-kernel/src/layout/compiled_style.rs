@@ -543,6 +543,19 @@ fn fs_parse_enum(raw: &str, default: &str, allowed: &[&str]) -> FsField<String> 
 }
 
 #[inline(never)]
+fn fs_sort_strings(items: &mut [String]) {
+    let mut i = 1usize;
+    while i < items.len() {
+        let mut j = i;
+        while j > 0 && items[j - 1] > items[j] {
+            items.swap(j - 1, j);
+            j -= 1;
+        }
+        i += 1;
+    }
+}
+
+#[inline(never)]
 fn fs_parse_variant_numeric(raw: &str) -> (Vec<String>, bool, String) {
     let normalized = fs_trim_collapse_cow(raw);
     if normalized.is_empty() || normalized.eq_ignore_ascii_case("normal") {
@@ -578,7 +591,7 @@ fn fs_parse_variant_numeric(raw: &str) -> (Vec<String>, bool, String) {
         }
         tokens.push(lower);
     }
-    tokens.sort();
+    if tokens.len() > 1 { fs_sort_strings(&mut tokens); }
     tokens.dedup();
     let raw = if unresolved { normalized.into_owned() } else { String::new() };
     (tokens, unresolved, raw)
@@ -1019,7 +1032,7 @@ fn compile_font_signature(style: &CompiledStyle) -> FontSignature {
             extra.push(key_value_string("unicodeBidi", unicode_bidi.as_ref()));
         }
     }
-    extra.sort();
+    if extra.len() > 1 { fs_sort_strings(&mut extra); }
     let raw_lang = style.raw("lang");
     if !raw_lang.is_empty() {
         let lang = fs_trim_collapse_cow(raw_lang);
@@ -1052,8 +1065,8 @@ fn compile_font_signature(style: &CompiledStyle) -> FontSignature {
             unsupported.push("synthesis".to_string());
         }
     }
-    optional.sort();
-    unsupported.sort();
+    if optional.len() > 1 { fs_sort_strings(&mut optional); }
+    if unsupported.len() > 1 { fs_sort_strings(&mut unsupported); }
 
     let mut unresolved: Vec<String> = Vec::new();
     if matches!(size_field, FsField::Raw(_)) { unresolved.push("size".to_string()); }
@@ -1067,7 +1080,7 @@ fn compile_font_signature(style: &CompiledStyle) -> FontSignature {
     if matches!(feature_field, FsField::Raw(_)) { unresolved.push("featureSettings".to_string()); }
     if matches!(kerning, FsField::Raw(_)) { unresolved.push("kerning".to_string()); }
     if matches!(direction, FsField::Raw(_)) { unresolved.push("direction".to_string()); }
-    unresolved.sort();
+    if unresolved.len() > 1 { fs_sort_strings(&mut unresolved); }
 
     let mut key = String::with_capacity(160 + style.get(Field::FontFamily).len());
     key.push_str("[\"L2FS1\",");

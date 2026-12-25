@@ -201,9 +201,9 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
         content_w = clamp_to(content_w, min_w, max_w);
         // 表格 auto 宽是 shrink-to-fit（列自然宽 + 间距），不是填满包含块。
         if is_table_container && width_css.is_none() && forced.is_none() {
-            let natural = self.table_natural_width(index, containing_width, font_size);
-            let avail = (containing_width - margin.horizontal() - chrome).max(0.0);
-            content_w = clamp_to(natural.min(avail).max(0.0), min_w, max_w);
+            content_w = self.table_natural_content_width(
+                index, containing_width, font_size, margin.horizontal(), chrome, min_w, max_w,
+            );
         }
         // 容器尺寸 containment（container-type: size/inline-size）：auto 宽按 0 内容尺寸算
         // （spec §尺寸 containment 不看内容）。显式 width / forced 不受影响。
@@ -317,82 +317,41 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
             if form_control && width_css.is_none() && !matches!(forced, Some(_))
                 && (inline_level || !self.is_stretched_item(index))
             {
-                let fit = self.intrinsic_width(index, containing_width, font_size);
-                if fit > 0.0 && fit < content_w {
-                    content_w = fit;
-                }
+                content_w = self.shrink_form_control_width(index, containing_width, font_size, content_w);
             }
         } else {
             let shrinkable_control = inline_level || !self.is_stretched_item(index);
             if form_control && shrinkable_control && width_css.is_none() && !matches!(forced, Some(_)) {
-                let fit = self.intrinsic_width(index, containing_width, font_size);
-                if fit > 0.0 && fit < content_w {
-                    content_w = fit;
-                }
+                content_w = self.shrink_form_control_width(index, containing_width, font_size, content_w);
             }
         }
 
         // replaced 元素：固有尺寸当默认内容尺寸，只给一个轴时按固有宽高比缩放另一个轴
         // （CSS 2.1 §10.3.2 / §10.6.2）。canvas 的 width/height 属性就是它的固有尺寸。
         let mut replaced_h: Option<f32> = None;
-        if let Some([intrinsic_w, intrinsic_h]) = self.nodes.intrinsic(index) {
-            let ratio = if intrinsic_w > 0.0 && intrinsic_h > 0.0 { intrinsic_h / intrinsic_w } else { 0.0 };
-            match (width_css, height_css) {
-                (Some(_), None) => {
-                    if forced_h.is_none() {
-                        replaced_h = Some(if ratio > 0.0 { content_w * ratio } else { intrinsic_h });
-                    }
-                }
-                (None, Some(value)) => {
-                    let inner_h = if border_box { (value - chrome_v).max(0.0) } else { value };
-                    let width = if ratio > 0.0 { inner_h / ratio } else { intrinsic_w };
-                    content_w = clamp_to(
-                        width,
-                        style_value.length_key("minWidth", containing_width, font_size),
-                        style_value.length_key("maxWidth", containing_width, font_size),
-                    );
-                }
-                (None, None) => {
-                    content_w = clamp_to(
-                        intrinsic_w,
-                        style_value.length_key("minWidth", containing_width, font_size),
-                        style_value.length_key("maxWidth", containing_width, font_size),
-                    );
-                    replaced_h = Some(intrinsic_h);
-                }
-                _ => {}
-            }
+        if let Some(intrinsic) = self.nodes.intrinsic(index) {
+            let (next_w, next_h) = self.replaced_intrinsic_size(
+                intrinsic, width_css, height_css, forced_h, content_w, border_box, chrome_v,
+                style_value, containing_width, font_size,
+            );
+            content_w = next_w;
+            replaced_h = next_h;
         }
         // aspect-ratio：高定算宽、宽定算高、两轴都 auto 时按宽度算高度。
         // 比例作用在**内容盒**上（border-box 的宽高已经在上面折算过了）。
         if replaced_h.is_none() {
             let ratio_text = if crate::layout::WASM_BODY2_FAST {
-            if style_value.has_aspect_ratio() { style_value.raw("aspectRatio") } else { "" }
-        } else {
-            self.raw(index, "aspectRatio")
-        };
+                if style_value.has_aspect_ratio() { style_value.raw("aspectRatio") } else { "" }
+            } else {
+                self.raw(index, "aspectRatio")
+            };
             if !ratio_text.is_empty() && ratio_text != "auto" {
-                let mut parts = ratio_text.split('/');
-                let rw = parts.next().unwrap_or("").trim().parse::<f32>().unwrap_or(0.0);
-                let rh = match parts.next() {
-                    Some(value) => value.trim().parse::<f32>().unwrap_or(0.0),
-                    None => 1.0,
-                };
-                if rw > 0.0 && rh > 0.0 {
-                    let per_width = rh / rw;
-                    let width_auto = width_css.is_none() && !matches!(forced, Some(_));
-                    // 高度是否是「确定的」：CSS 写了 height，或外面强制给了高度。
-                    let height_definite = height_css.is_some() || forced_h.is_some();
-                    if !height_definite {
-                        replaced_h = Some(content_w * per_width);
-                    } else if width_auto {
-                        content_w = clamp_to(
-                            content_h / per_width,
-                            style_value.length_key("minWidth", containing_width, font_size),
-                            style_value.length_key("maxWidth", containing_width, font_size),
-                        );
-                    }
-                }
+                let (next_w, next_h) = self.apply_aspect_ratio(
+                    ratio_text, width_css, height_css, matches!(forced, Some(_)), forced_h,
+                    content_w, content_h, style_value, containing_width, font_size,
+                );
+                content_w = next_w;
+                replaced_h = next_h;
             }
         }
 
@@ -476,12 +435,12 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
             && (forced_h.is_some() || height_css.is_some())
             && content_h > used_h + 0.01
         {
-            let shifted = content_y + (content_h - used_h) / 2.0;
-            if inline_content {
-                used_h = self.inline_fill(index, content_x, shifted, content_w, content_h, font_size, child_base, false, floats);
-            } else {
-                let (height, escaped) = self.block_fill(index, content_x, shifted, content_w, content_h, font_size, child_base, floats);
-                used_h = height;
+            let (height, escaped) = self.center_button_content(
+                index, inline_content, content_x, content_y, content_w, content_h,
+                used_h, font_size, child_base, floats,
+            );
+            used_h = height;
+            if let Some(escaped) = escaped {
                 escaped_bottom = escaped;
             }
         }
@@ -509,16 +468,7 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
             // -webkit-line-clamp：盒高被夹到 N 行（Chrome 只在 overflow 裁切时才钳）。
             let line_clamp_raw = if crate::layout::WASM_BODY2_FAST { style_value.raw("webkitLineClamp") } else { self.raw(index, "webkitLineClamp") };
             if !crate::layout::WASM_BODY6_FAST || !line_clamp_raw.is_empty() {
-                if let Ok(limit) = line_clamp_raw.parse::<f32>() {
-                    if limit > 0.0 {
-                        let line_height = if crate::layout::WASM_BODY6_FAST {
-                            self.line_height_of_for_style(index, style_value, font_size)
-                        } else {
-                            self.line_height_of(index, font_size)
-                        };
-                        content_h = content_h.min(limit * line_height);
-                    }
-                }
+                content_h = self.clamp_content_h_by_line_clamp(index, style_value, font_size, line_clamp_raw, content_h);
             }
             content_h = clamp_to(content_h, min_h_css, max_h_css);
         }
@@ -557,5 +507,176 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
         let laid = Laid { rect, content: [content_x, content_y, content_w, content_h], bottom_margin };
         if let Some(ticket) = cache_ticket { self.cache_store(ticket, laid); }
         laid
+    }
+
+    /// M342：表格 auto 宽 shrink-to-fit 的冷分支助手；241-node 场景无 table 容器，
+    /// 该函数不会被调用，因此不进入冷挂载的 Liftoff touched 集。
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn table_natural_content_width(
+        &self,
+        index: usize,
+        containing_width: f32,
+        font_size: f32,
+        margin_h: f32,
+        chrome: f32,
+        min_w: Option<f32>,
+        max_w: Option<f32>,
+    ) -> f32 {
+        let natural = self.table_natural_width(index, containing_width, font_size);
+        let avail = (containing_width - margin_h - chrome).max(0.0);
+        clamp_to(natural.min(avail).max(0.0), min_w, max_w)
+    }
+
+    /// M342：表单控件（button/input/select/textarea）width:auto shrink-to-fit 冷分支助手。
+    #[inline(never)]
+    fn shrink_form_control_width(
+        &self,
+        index: usize,
+        containing_width: f32,
+        font_size: f32,
+        content_w: f32,
+    ) -> f32 {
+        let fit = self.intrinsic_width(index, containing_width, font_size);
+        if fit > 0.0 && fit < content_w { fit } else { content_w }
+    }
+
+    /// M342：replaced 元素（canvas 等带固有尺寸节点）冷分支助手。
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn replaced_intrinsic_size(
+        &self,
+        intrinsic: [f32; 2],
+        width_css: Option<f32>,
+        height_css: Option<f32>,
+        forced_h: Option<f32>,
+        content_w: f32,
+        border_box: bool,
+        chrome_v: f32,
+        style_value: &CompiledStyle,
+        containing_width: f32,
+        font_size: f32,
+    ) -> (f32, Option<f32>) {
+        let [intrinsic_w, intrinsic_h] = intrinsic;
+        let mut content_w = content_w;
+        let mut replaced_h: Option<f32> = None;
+        let ratio = if intrinsic_w > 0.0 && intrinsic_h > 0.0 { intrinsic_h / intrinsic_w } else { 0.0 };
+        match (width_css, height_css) {
+            (Some(_), None) => {
+                if forced_h.is_none() {
+                    replaced_h = Some(if ratio > 0.0 { content_w * ratio } else { intrinsic_h });
+                }
+            }
+            (None, Some(value)) => {
+                let inner_h = if border_box { (value - chrome_v).max(0.0) } else { value };
+                let width = if ratio > 0.0 { inner_h / ratio } else { intrinsic_w };
+                content_w = clamp_to(
+                    width,
+                    style_value.length_key("minWidth", containing_width, font_size),
+                    style_value.length_key("maxWidth", containing_width, font_size),
+                );
+            }
+            (None, None) => {
+                content_w = clamp_to(
+                    intrinsic_w,
+                    style_value.length_key("minWidth", containing_width, font_size),
+                    style_value.length_key("maxWidth", containing_width, font_size),
+                );
+                replaced_h = Some(intrinsic_h);
+            }
+            _ => {}
+        }
+        (content_w, replaced_h)
+    }
+
+    /// M342：aspect-ratio 解析与折算冷分支助手（比例字符串解析 + min/max-width clamp）。
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn apply_aspect_ratio(
+        &self,
+        ratio_text: &str,
+        width_css: Option<f32>,
+        height_css: Option<f32>,
+        forced_any: bool,
+        forced_h: Option<f32>,
+        content_w: f32,
+        content_h: f32,
+        style_value: &CompiledStyle,
+        containing_width: f32,
+        font_size: f32,
+    ) -> (f32, Option<f32>) {
+        let mut parts = ratio_text.split('/');
+        let rw = parts.next().unwrap_or("").trim().parse::<f32>().unwrap_or(0.0);
+        let rh = match parts.next() {
+            Some(value) => value.trim().parse::<f32>().unwrap_or(0.0),
+            None => 1.0,
+        };
+        let mut content_w = content_w;
+        let mut replaced_h: Option<f32> = None;
+        if rw > 0.0 && rh > 0.0 {
+            let per_width = rh / rw;
+            let width_auto = width_css.is_none() && !forced_any;
+            // 高度是否是「确定的」：CSS 写了 height，或外面强制给了高度。
+            let height_definite = height_css.is_some() || forced_h.is_some();
+            if !height_definite {
+                replaced_h = Some(content_w * per_width);
+            } else if width_auto {
+                content_w = clamp_to(
+                    content_h / per_width,
+                    style_value.length_key("minWidth", containing_width, font_size),
+                    style_value.length_key("maxWidth", containing_width, font_size),
+                );
+            }
+        }
+        (content_w, replaced_h)
+    }
+
+    /// M342：button 内容垂直居中冷分支助手；返回 (used_h, escaped_bottom-or-None)。
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn center_button_content(
+        &mut self,
+        index: usize,
+        inline_content: bool,
+        content_x: f32,
+        content_y: f32,
+        content_w: f32,
+        content_h: f32,
+        used_h: f32,
+        font_size: f32,
+        child_base: Option<[f32; 4]>,
+        floats: &[FloatBox],
+    ) -> (f32, Option<f32>) {
+        let shifted = content_y + (content_h - used_h) / 2.0;
+        if inline_content {
+            (self.inline_fill(index, content_x, shifted, content_w, content_h, font_size, child_base, false, floats), None)
+        } else {
+            let (height, escaped) = self.block_fill(index, content_x, shifted, content_w, content_h, font_size, child_base, floats);
+            (height, Some(escaped))
+        }
+    }
+
+    /// M342：-webkit-line-clamp 高度钳制冷分支助手（解析数字 + 行高计算）。
+    #[inline(never)]
+    fn clamp_content_h_by_line_clamp(
+        &self,
+        index: usize,
+        style_value: &CompiledStyle,
+        font_size: f32,
+        line_clamp_raw: &str,
+        content_h: f32,
+    ) -> f32 {
+        let mut content_h = content_h;
+        if let Ok(limit) = line_clamp_raw.parse::<f32>() {
+            if limit > 0.0 {
+                let line_height = if crate::layout::WASM_BODY6_FAST {
+                    self.line_height_of_for_style(index, style_value, font_size)
+                } else {
+                    self.line_height_of(index, font_size)
+                };
+                content_h = content_h.min(limit * line_height);
+            }
+        }
+        content_h
     }
 }

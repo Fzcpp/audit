@@ -665,45 +665,11 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
             let mut fast_hit: Option<(Laid, Option<CachedSubtree>)> = None;
             let mut add_hit = false;
             if let Some(list) = entries.get_mut(&index) {
-                if let Some(pos) = list.iter().rposition(|entry| entry.key == key) {
-                    let mut entry = list.remove(pos);
-                    if entry.fresh_laid.is_some() {
-                        if entry.origin_abs_x.to_bits() == origin_x.to_bits()
-                            && entry.origin_abs_y.to_bits() == origin_y.to_bits()
-                        {
-                            // 本帧新条目暂存绝对坐标：同原点复用直接逐 bit 还原（仍会重队 out 盒，防止被其他变体覆盖）。
-                            let laid = self.restore_cached_with(&entry, 0.0, 0.0, false, false);
-                            if entry.incomplete_out_of_flow && self.measure_depth == 0 {
-                                fast_hit = Some((laid, Some(entry)));
-                            } else {
-                                list.push(entry);
-                                add_hit = true;
-                                fast_hit = Some((laid, None));
-                            }
-                        } else {
-                            // 本帧新条目但布局原点不同：相对恢复可能 1 ulp 偏离重排，按 miss 重新布局保证 bit-exact。
-                            list.push(entry);
-                        }
-                    } else {
-                        let (target_x, target_y) = if entry.absolute {
-                            (entry.origin_abs_x, entry.origin_abs_y)
-                        } else {
-                            (border_x + entry.origin_rel_x, border_y + entry.origin_rel_y)
-                        };
-                        let same_target = entry.last_target_x.to_bits() == target_x.to_bits()
-                            && entry.last_target_y.to_bits() == target_y.to_bits();
-                        let laid = self.restore_cached_with(&entry, target_x, target_y, true, !same_target);
-                        entry.last_target_x = target_x;
-                        entry.last_target_y = target_y;
-                        if entry.incomplete_out_of_flow && self.measure_depth == 0 {
-                            fast_hit = Some((laid, Some(entry)));
-                        } else {
-                            list.push(entry);
-                            add_hit = true;
-                            fast_hit = Some((laid, None));
-                        }
-                    }
-                }
+                let (hit, added) = self.cache_lookup_apply_fast_hit(
+                    list, &key, border_x, border_y, origin_x, origin_y,
+                );
+                fast_hit = hit;
+                add_hit = added;
             }
             if add_hit {
                 if let Some(cache) = self.cache.as_mut() {
@@ -769,76 +735,18 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
         let mut pending_template: Option<PendingTemplate> = None;
         // 子树含 absolute/fixed 时模板规范必失败（canonicalize_subtree 拒绝），直接跳过探测。
         if relative && is_live && !disabled && v2_template::has_entries() {
-            match self.live_template_structure(index) {
-                LiveProbePrep::FastReject => {
-                    // W2：快指纹不在模板缓存中，确定性 miss，跳过完整 canonicalize/constraint/probe；
-                    // 仅在旧路径能构建 constraint 时记一次 miss，保持 template_misses 口径一致。
-                    if constraint_inputs_usable(containing_width, containing_height, forced, font, floats, origin_x, origin_y) {
-                        v2_template::note_miss_only();
-                    }
-                }
-                LiveProbePrep::Unusable => {}
-                LiveProbePrep::Ready(canon) => {
-                    let floats_parts: Vec<(u8, f32, f32, f32, f32)> = floats.iter().map(|item| item.template_parts()).collect();
-                    if let Ok(constraint) = build_constraint_key(
-                        containing_width, containing_height, forced, font, 16.0,
-                        &floats_parts, origin_x, origin_y,
-                        v2_template::current_viewport_gen(), canon.max_metrics_rev,
-                    ) {
-                        let digest = v2_template::digest_with_structure(canon.structure_digest, &constraint);
-                        if let Some(entry) = v2_template::probe_live_parts(&canon.bytes, &constraint, digest) {
-                            let target_x = border_x + entry.meta.origin_rel_x;
-                            let target_y = border_y + entry.meta.origin_rel_y;
-                            if crate::layout::WASM_BODY8_FAST {
-                                // WasmBody8：模板命中恢复几何的同时直接构造普通缓存快照，
-                                // 省掉 restore_template 后再由 cache_store 重扫子树/回读字段。
-                                let mut indices = std::mem::take(&mut self.template_preorder_scratch);
-                                self.fill_preorder(index, &mut indices);
-                                if indices.len() == entry.nodes.len() {
-                                    // 长度对齐才进入命中恢复；此处移动 key，避免命中路径克隆 CallKey.floats。
-                                    let laid = self.restore_template_and_store(
-                                        index, key, absolute, origin_rel_x, origin_rel_y,
-                                        &indices, entry.as_ref(), target_x, target_y,
-                                    );
-                                    self.template_preorder_scratch = indices;
-                                    return CacheLookup::Hit(laid);
-                                }
-                                self.template_preorder_scratch = indices;
-                            } else {
-                                let indices = collect_preorder(&self.nodes, index);
-                                if let Some(laid) = self.restore_template(&indices, entry.as_ref(), target_x, target_y) {
-                                    // 模板命中后写入普通 LayoutCache，后续帧直接普通相对缓存命中。
-                                    let ticket = CacheTicket { index, key, absolute, origin_rel_x, origin_rel_y, template: None };
-                                    self.cache_store(ticket, laid);
-                                    return CacheLookup::Hit(laid);
-                                }
-                            }
-                        }
-                    }
-                }
+            if let Some(laid) = self.cache_lookup_probe_live(
+                index, &key, absolute, origin_rel_x, origin_rel_y, border_x, border_y,
+                containing_width, containing_height, forced, font, floats, origin_x, origin_y,
+            ) {
+                return CacheLookup::Hit(laid);
             }
         } else if relative && is_warm && !disabled {
             if let Some(template_id) = warm_mark {
-                if let Some(canon) = self.canonical_structure(index) {
-                    let floats_parts: Vec<(u8, f32, f32, f32, f32)> = floats.iter().map(|item| item.template_parts()).collect();
-                    if let Ok(constraint) = build_constraint_key(
-                        containing_width, containing_height, forced, font, 16.0,
-                        &floats_parts, origin_x, origin_y,
-                        v2_template::current_viewport_gen(), canon.max_metrics_rev,
-                    ) {
-                        let digest = v2_template::digest_with_structure(canon.structure_digest, &constraint);
-                        pending_template = Some(PendingTemplate {
-                            template_id,
-                            structure: canon.bytes.clone(),
-                            constraint,
-                            digest,
-                            max_metrics_rev: canon.max_metrics_rev,
-                            origin_rel_x,
-                            origin_rel_y,
-                            quick_key: canon.quick_key,
-                        });
-                    }
-                }
+                pending_template = self.cache_lookup_probe_warm(
+                    index, template_id, containing_width, containing_height, forced, font,
+                    floats, origin_x, origin_y, origin_rel_x, origin_rel_y,
+                );
             }
         }
 
@@ -846,6 +754,164 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
             cache.reflow_nodes = cache.reflow_nodes.saturating_add(1);
         }
         CacheLookup::Store(CacheTicket { index, key, absolute, origin_rel_x, origin_rel_y, template: pending_template })
+    }
+
+    /// M342: cache_lookup 命中恢复分支拆出（#[inline(never)]）。
+    /// 首次冷挂载时槽位尚无缓存变体，`entries.get_mut(&index)` 为 None，不会调用本函数，
+    /// 因此 241-node 冷挂载不再 Liftoff 编译整段命中恢复代码；暖帧命中时每次命中一次调用。
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn cache_lookup_apply_fast_hit(
+        &mut self,
+        list: &mut Vec<CachedSubtree>,
+        key: &CallKey,
+        border_x: f32, border_y: f32,
+        origin_x: f32, origin_y: f32,
+    ) -> (Option<(Laid, Option<CachedSubtree>)>, bool) {
+        let mut fast_hit: Option<(Laid, Option<CachedSubtree>)> = None;
+        let mut add_hit = false;
+        if let Some(pos) = list.iter().rposition(|entry| &entry.key == key) {
+            let mut entry = list.remove(pos);
+            if entry.fresh_laid.is_some() {
+                if entry.origin_abs_x.to_bits() == origin_x.to_bits()
+                    && entry.origin_abs_y.to_bits() == origin_y.to_bits()
+                {
+                    // 本帧新条目暂存绝对坐标：同原点复用直接逐 bit 还原（仍会重队 out 盒，防止被其他变体覆盖）。
+                    let laid = self.restore_cached_with(&entry, 0.0, 0.0, false, false);
+                    if entry.incomplete_out_of_flow && self.measure_depth == 0 {
+                        fast_hit = Some((laid, Some(entry)));
+                    } else {
+                        list.push(entry);
+                        add_hit = true;
+                        fast_hit = Some((laid, None));
+                    }
+                } else {
+                    // 本帧新条目但布局原点不同：相对恢复可能 1 ulp 偏离重排，按 miss 重新布局保证 bit-exact。
+                    list.push(entry);
+                }
+            } else {
+                let (target_x, target_y) = if entry.absolute {
+                    (entry.origin_abs_x, entry.origin_abs_y)
+                } else {
+                    (border_x + entry.origin_rel_x, border_y + entry.origin_rel_y)
+                };
+                let same_target = entry.last_target_x.to_bits() == target_x.to_bits()
+                    && entry.last_target_y.to_bits() == target_y.to_bits();
+                let laid = self.restore_cached_with(&entry, target_x, target_y, true, !same_target);
+                entry.last_target_x = target_x;
+                entry.last_target_y = target_y;
+                if entry.incomplete_out_of_flow && self.measure_depth == 0 {
+                    fast_hit = Some((laid, Some(entry)));
+                } else {
+                    list.push(entry);
+                    add_hit = true;
+                    fast_hit = Some((laid, None));
+                }
+            }
+        }
+        (fast_hit, add_hit)
+    }
+
+    /// M342: live 模板探测/命中恢复分支拆出（#[inline(never)]）。
+    /// 仅 `relative && is_live && !disabled && has_entries()` 时调用；241-node 冷场景全部
+    /// out-of-flow 节点 `relative=false`、root 在 BFC 检查处早退，故不触发编译。
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn cache_lookup_probe_live(
+        &mut self,
+        index: usize,
+        key: &CallKey,
+        absolute: bool,
+        origin_rel_x: f32, origin_rel_y: f32,
+        border_x: f32, border_y: f32,
+        containing_width: f32, containing_height: f32,
+        forced: Forced, font: f32,
+        floats: &[block::FloatBox],
+        origin_x: f32, origin_y: f32,
+    ) -> Option<Laid> {
+        match self.live_template_structure(index) {
+            LiveProbePrep::FastReject => {
+                // W2：快指纹不在模板缓存中，确定性 miss，跳过完整 canonicalize/constraint/probe；
+                // 仅在旧路径能构建 constraint 时记一次 miss，保持 template_misses 口径一致。
+                if constraint_inputs_usable(containing_width, containing_height, forced, font, floats, origin_x, origin_y) {
+                    v2_template::note_miss_only();
+                }
+            }
+            LiveProbePrep::Unusable => {}
+            LiveProbePrep::Ready(canon) => {
+                let floats_parts: Vec<(u8, f32, f32, f32, f32)> = floats.iter().map(|item| item.template_parts()).collect();
+                if let Ok(constraint) = build_constraint_key(
+                    containing_width, containing_height, forced, font, 16.0,
+                    &floats_parts, origin_x, origin_y,
+                    v2_template::current_viewport_gen(), canon.max_metrics_rev,
+                ) {
+                    let digest = v2_template::digest_with_structure(canon.structure_digest, &constraint);
+                    if let Some(entry) = v2_template::probe_live_parts(&canon.bytes, &constraint, digest) {
+                        let target_x = border_x + entry.meta.origin_rel_x;
+                        let target_y = border_y + entry.meta.origin_rel_y;
+                        if crate::layout::WASM_BODY8_FAST {
+                            // WasmBody8：模板命中恢复几何的同时直接构造普通缓存快照，
+                            // 省掉 restore_template 后再由 cache_store 重扫子树/回读字段。
+                            let mut indices = std::mem::take(&mut self.template_preorder_scratch);
+                            self.fill_preorder(index, &mut indices);
+                            if indices.len() == entry.nodes.len() {
+                                // CallKey 只在命中恢复时克隆（key 值逐字段等价），未命中不分配。
+                                let laid = self.restore_template_and_store(
+                                    index, key.clone(), absolute, origin_rel_x, origin_rel_y,
+                                    &indices, entry.as_ref(), target_x, target_y,
+                                );
+                                self.template_preorder_scratch = indices;
+                                return Some(laid);
+                            }
+                            self.template_preorder_scratch = indices;
+                        } else {
+                            let indices = collect_preorder(&self.nodes, index);
+                            if let Some(laid) = self.restore_template(&indices, entry.as_ref(), target_x, target_y) {
+                                // 模板命中后写入普通 LayoutCache，后续帧直接普通相对缓存命中。
+                                let ticket = CacheTicket { index, key: key.clone(), absolute, origin_rel_x, origin_rel_y, template: None };
+                                self.cache_store(ticket, laid);
+                                return Some(laid);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    /// M342: warm 模板约束构建分支拆出（#[inline(never)]）。
+    /// 仅 `relative && is_warm && !disabled` 且该槽位有 warm mark 时调用；241-node 冷场景不触发。
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn cache_lookup_probe_warm(
+        &mut self,
+        index: usize,
+        template_id: u32,
+        containing_width: f32, containing_height: f32,
+        forced: Forced, font: f32,
+        floats: &[block::FloatBox],
+        origin_x: f32, origin_y: f32,
+        origin_rel_x: f32, origin_rel_y: f32,
+    ) -> Option<PendingTemplate> {
+        let canon = self.canonical_structure(index)?;
+        let floats_parts: Vec<(u8, f32, f32, f32, f32)> = floats.iter().map(|item| item.template_parts()).collect();
+        let constraint = build_constraint_key(
+            containing_width, containing_height, forced, font, 16.0,
+            &floats_parts, origin_x, origin_y,
+            v2_template::current_viewport_gen(), canon.max_metrics_rev,
+        ).ok()?;
+        let digest = v2_template::digest_with_structure(canon.structure_digest, &constraint);
+        Some(PendingTemplate {
+            template_id,
+            structure: canon.bytes.clone(),
+            constraint,
+            digest,
+            max_metrics_rev: canon.max_metrics_rev,
+            origin_rel_x,
+            origin_rel_y,
+            quick_key: canon.quick_key,
+        })
     }
 
     /// 帧内模板规范结构备忘：同一帧内树/样式/文本不变，同槽位的规范字节、摘要与 max_metrics_rev 一致。
