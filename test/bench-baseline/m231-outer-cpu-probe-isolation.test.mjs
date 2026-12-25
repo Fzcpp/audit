@@ -18,6 +18,7 @@ import {
 import {
   PROTOCOL_POLICY,
   OUTER_CPU_PROBE_FAILURE_EXIT_CODE,
+  OUTER_CPU_PROBE_ISOLATION,
   runOuterCpuProbe,
   computeOuterPostDriftRatio,
   composePostDriftRatio,
@@ -30,6 +31,29 @@ const TOOLS_DIR = path.resolve(TEST_DIR, '..', '..', 'tools', 'bench-baseline');
 const WRAPPER_PATH = path.join(TOOLS_DIR, 'wrapper.mjs');
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+function isPidAlive(pid) {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (e) {
+    return e && e.code === 'EPERM';
+  }
+}
+
+// 旧同进程路径的 idle 掉档只作诊断：Node 20 / V8 11.3 不触发 MemoryReducer 降档（CI 实测 ratio≈1.006），不得据此判失败
+function classifyLegacyIdleDrop(legacyRatio) {
+  const ratio = typeof legacyRatio === 'number' && Number.isFinite(legacyRatio) ? legacyRatio : null;
+  const observed = ratio !== null && ratio > 1.5;
+  return {
+    observed,
+    ratio,
+    note: observed
+      ? '旧同进程路径在 idle 后观测到 V8 MemoryReducer 掉档（仅诊断，不参与硬门）'
+      : '未观测到旧同进程 idle 掉档（Node 20 / V8 11.3 不触发 MemoryReducer 降档）；仅作诊断，不构成失败',
+  };
+}
 
 function makeTempDir(t, prefix) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
@@ -169,31 +193,59 @@ test('M231 fresh 子进程 outer CPU 探针：冻结参数与 JSON 字段结构�
   assert.equal(second.probe.label, 'm231-child-second');
 });
 
-test('M231 idle-GC 伪漂移回归：旧同进程路径 idle 后 ~2.8x 掉档，新 fresh 子进程 pre/post 比值在 [0.75,1.25]', async () => {
+test('M231 idle-GC 伪漂移回归（跨 Node 版本稳健）：fresh 子进程 outer 探针 pre/post 比值在 [0.75,1.25] 且 PID/短生命周期证据可区分；旧同进程掉档仅作诊断', async (t) => {
+  // 旧同进程路径仅用于诊断 V8 MemoryReducer 空闲降档是否发生，不作为跨 Node 版本硬断言
   const legacyPre = runCpuLoopProbe({ label: 'm231-legacy-inproc-pre', method: PROBE_METHOD_SEGMENTED_V2 });
   const childPre = runOuterCpuProbe({ label: 'm231-child-pre', method: PROBE_METHOD_SEGMENTED_V2 });
   assert.equal(childPre.ok, true, `pre child probe failed: ${childPre.error}`);
+  assert.equal(childPre.isolation, OUTER_CPU_PROBE_ISOLATION);
+  assert.equal(OUTER_CPU_PROBE_ISOLATION, 'fresh-node-child-process');
+  assert.ok(Number.isInteger(childPre.childPid) && childPre.childPid > 0, 'pre outer 探针必须记录 fresh 子进程 pid');
+  assert.notEqual(childPre.childPid, process.pid, 'pre outer 探针 pid 不得等于长驻测试/wrapper 进程 pid');
+  assert.equal(isPidAlive(childPre.childPid), false, 'pre outer 探针子进程必须是短生命周期：spawnSync 返回时已退出');
 
-  // V8 MemoryReducer 空闲 reduce GC 起始延迟 8000ms；>=10s 才能稳定复现旧同进程路径掉档
+  // V8 MemoryReducer 空闲 reduce GC 起始延迟 8000ms；>=10s 仅用于诊断旧同进程路径是否掉档
   await sleep(10500);
 
   const legacyPost = runCpuLoopProbe({ label: 'm231-legacy-inproc-post', method: PROBE_METHOD_SEGMENTED_V2 });
   const childPost = runOuterCpuProbe({ label: 'm231-child-post', method: PROBE_METHOD_SEGMENTED_V2 });
   assert.equal(childPost.ok, true, `post child probe failed: ${childPost.error}`);
+  assert.equal(childPost.isolation, OUTER_CPU_PROBE_ISOLATION);
+  assert.ok(Number.isInteger(childPost.childPid) && childPost.childPid > 0, 'post outer 探针必须记录 fresh 子进程 pid');
+  assert.notEqual(childPost.childPid, process.pid, 'post outer 探针 pid 不得等于长驻测试/wrapper 进程 pid');
+  assert.equal(isPidAlive(childPost.childPid), false, 'post outer 探针子进程必须是短生命周期：spawnSync 返回时已退出');
+  assert.notEqual(childPre.childPid, childPost.childPid, 'pre/post 必须是两个不同的 fresh 子进程（不复用）');
 
   const legacyRatio = +(legacyPost.primaryMs / legacyPre.primaryMs).toFixed(4);
   const childRatio = +(childPost.probe.primaryMs / childPre.probe.primaryMs).toFixed(4);
-  assert.ok(
-    legacyRatio > 1.5,
-    `旧同进程路径应在 idle >=10s 后复现 V8 MemoryReducer 掉档（实测 pre=${legacyPre.primaryMs}ms → post=${legacyPost.primaryMs}ms，ratio=${legacyRatio}）`,
-  );
+
+  // 旧同进程 idle 掉档仅作诊断：Node 20 / V8 11.3 不触发 MemoryReducer 降档（CI 实测 ratio≈1.006），观测不到不失败
+  const legacyDiagnostic = classifyLegacyIdleDrop(legacyRatio);
+  t.diagnostic(`M231 idle-GC diagnostic: ${JSON.stringify({
+    legacyPreMs: legacyPre.primaryMs,
+    legacyPostMs: legacyPost.primaryMs,
+    legacyRatio,
+    legacyDropObserved: legacyDiagnostic.observed,
+    note: legacyDiagnostic.note,
+  })}`);
+  assert.equal(legacyDiagnostic.observed, legacyRatio > 1.5, '诊断字段必须如实反映是否观测到旧同进程掉档');
+  assert.ok(Number.isFinite(legacyRatio) && legacyRatio > 0, `旧同进程 pre/post 比值必须为有限正数（实测 ${legacyRatio}）`);
+  // 静态/模拟证明：Node 20 CI 实测 1.006 与 Node 22 M230 实测 2.9374 都只影响诊断字段，不触发失败
+  assert.equal(classifyLegacyIdleDrop(1.006).observed, false, '模拟 Node 20 CI ratio=1.006 不得被判为掉档失败');
+  assert.equal(classifyLegacyIdleDrop(2.9374).observed, true, '模拟 Node 22 M230 ratio=2.9374 应记录为已观测掉档');
+  assert.match(classifyLegacyIdleDrop(1.006).note, /Node 20|V8 11\.3/);
+
+  // 核心硬断言：fresh 子进程 pre/post 比值必须在协议 ±25% 内（与旧同进程是否掉档无关）
   assert.ok(
     childRatio >= PROTOCOL_POLICY.driftRatioMin && childRatio <= PROTOCOL_POLICY.driftRatioMax,
-    `新 fresh 子进程路径 pre/post 比值必须在 [${PROTOCOL_POLICY.driftRatioMin},${PROTOCOL_POLICY.driftRatioMax}] 内（实测 pre=${childPre.probe.primaryMs}ms → post=${childPost.probe.primaryMs}ms，ratio=${childRatio}）`,
+    `fresh 子进程 pre/post 比值必须在 [${PROTOCOL_POLICY.driftRatioMin},${PROTOCOL_POLICY.driftRatioMax}] 内（实测 pre=${childPre.probe.primaryMs}ms → post=${childPost.probe.primaryMs}ms，ratio=${childRatio}）`,
   );
-  assert.notEqual(childPre.childPid, childPost.childPid);
-  assert.notEqual(childPre.childPid, process.pid);
-  assert.notEqual(childPost.childPid, process.pid);
+
+  // 旧实现（同进程探测）先红证据：wrapper 外层 pre/post 必须都走 fresh 子进程探针，且不得在长驻进程内直接调用 runCpuLoopProbe
+  const wrapperSrc = fs.readFileSync(WRAPPER_PATH, 'utf8');
+  assert.ok((wrapperSrc.match(/runOuterCpuProbe\(\{/g) || []).length >= 2, 'wrapper 的 outerPreCpu 与 outerPostCpu 必须都走 fresh 子进程探针（旧同进程实现缺失即失败）');
+  assert.ok(!wrapperSrc.includes('runCpuLoopProbe({'), 'wrapper 不得再在长驻进程内直接调用 runCpuLoopProbe（旧同进程实现会命中）');
+  assert.ok(wrapperSrc.includes('outerCpuProbeTransport'), 'wrapper 必须记录 outer 探针子进程传输证据');
 });
 
 test('M231 子进程失败/异常输出诚实失败：不静默通过、不造数（exit!=0 / 非 JSON / 夹杂噪声 / 篡改冻结参数 / 超时）', (t) => {
