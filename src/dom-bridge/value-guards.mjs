@@ -206,7 +206,7 @@ export function setOwnAttr(attrs, key, value) {
 
 export function toGuardedString(value, what = 'attribute value') {
   if (typeof value === 'symbol') {
-    throw new TypeError(`setAttributeGuarded: ${what} must not be a Symbol`);
+    throw new TypeError(`DOMString conversion: ${what} must not be a Symbol`);
   }
   return String(value);
 }
@@ -1418,8 +1418,9 @@ export function createDataset(node, ctx = {}) {
     },
     set(_t, prop, value) {
       if (typeof prop === 'symbol') return false;
+      const strValue = toGuardedString(value, 'dataset value');
       if (!isValidDatasetName(prop)) throwDomException('SyntaxError', `Failed to set a named property on 'DOMStringMap': '${String(prop)}' is not a valid property name because it contains a hyphen ('-').`);
-      setAttributeGuarded(node, toAttrKey(prop), String(value), ctx);
+      setAttributeGuarded(node, toAttrKey(prop), strValue, ctx);
       return true;
     },
     deleteProperty(_t, prop) {
@@ -1457,9 +1458,11 @@ export function createDataset(node, ctx = {}) {
     },
     defineProperty(_t, prop, descriptor) {
       if (typeof prop === 'symbol') return Reflect.defineProperty(target, prop, descriptor);
+      const hasValue = !!(descriptor && 'value' in descriptor);
+      const strValue = hasValue ? toGuardedString(descriptor.value, 'dataset value') : undefined;
       if (!isValidDatasetName(prop)) throwDomException('SyntaxError', `Failed to set a named property on 'DOMStringMap': '${String(prop)}' is not a valid property name because it contains a hyphen ('-').`);
-      if (descriptor && 'value' in descriptor) {
-        setAttributeGuarded(node, toAttrKey(prop), String(descriptor.value), ctx);
+      if (hasValue) {
+        setAttributeGuarded(node, toAttrKey(prop), strValue, ctx);
       }
       return true;
     },
@@ -1526,23 +1529,30 @@ export function createGuardedClassList(node, ctx = {}) {
     return applyClassChange(node, Array.from(nextSet), nextSet, { added, removed }, ctx);
   };
 
+  const convertTokens = (args) => {
+    const tokens = [];
+    for (let i = 0; i < args.length; i += 1) tokens.push(toGuardedString(args[i], 'token'));
+    for (let i = 0; i < tokens.length; i += 1) validateTokenArg(tokens[i]);
+    return tokens;
+  };
+
   return {
     add() {
-      for (let i = 0; i < arguments.length; i += 1) validateTokenArg(String(arguments[i]));
+      const tokens = convertTokens(arguments);
       return guard((set) => {
-        for (let i = 0; i < arguments.length; i += 1) set.add(String(arguments[i]));
+        for (let i = 0; i < tokens.length; i += 1) set.add(tokens[i]);
         return set;
       });
     },
     remove() {
-      for (let i = 0; i < arguments.length; i += 1) validateTokenArg(String(arguments[i]));
+      const tokens = convertTokens(arguments);
       return guard((set) => {
-        for (let i = 0; i < arguments.length; i += 1) set.delete(String(arguments[i]));
+        for (let i = 0; i < tokens.length; i += 1) set.delete(tokens[i]);
         return set;
       });
     },
     toggle(name, force) {
-      const cls = String(name);
+      const cls = toGuardedString(name, 'token');
       validateTokenArg(cls);
       const cur = currentClassSet(node);
       const has = cur.has(cls);
@@ -1552,8 +1562,8 @@ export function createGuardedClassList(node, ctx = {}) {
       return on;
     },
     replace(oldName, newName) {
-      const a = String(oldName);
-      const b = String(newName);
+      const a = toGuardedString(oldName, 'token');
+      const b = toGuardedString(newName, 'token');
       validateTokenArg(a);
       validateTokenArg(b);
       const cur = currentClassSet(node);
@@ -1570,12 +1580,16 @@ export function createGuardedClassList(node, ctx = {}) {
       });
       return true;
     },
-    contains(name) { return currentClassSet(node).has(String(name)); },
-    item(index) { return Array.from(currentClassSet(node))[index] ?? null; },
+    contains(name) { return currentClassSet(node).has(toGuardedString(name, 'token')); },
+    item(index) {
+      const ui = Number(index) >>> 0;
+      return Array.from(currentClassSet(node))[ui] ?? null;
+    },
     get length() { return currentClassSet(node).size; },
     get value() { return Array.from(currentClassSet(node)).join(' '); },
     set value(v) {
-      setAttributeGuarded(node, 'class', String(v == null ? '' : v), ctx);
+      const str = v == null ? '' : toGuardedString(v, 'classList.value');
+      setAttributeGuarded(node, 'class', str, ctx);
     },
     toString() { return this.value; },
     [Symbol.iterator]() { return currentClassSet(node)[Symbol.iterator](); },
