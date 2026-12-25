@@ -100,17 +100,28 @@
 //       resets slots and el.slots.innerHTML); pause/resume via Game events;
 //       quit opens BH.confirm (#m-confirm).
 //     - src/demo/gameDemo.ts: GAME_ASPECT = 4/3; layout() letterboxes the
-//       stage: w=390, h=292.5, x=0, y=275.75 at 390x844 -> canvas backing
-//       390x292 + style 390px x 292.5px; `in-game` class added only after
-//       `await Game.create()` (html.in-game:not(.loading) post-click wait).
+//       stage: w=390, h=292.5, x=0, y=275.75 at 390x844 -> style 390px x
+//       292.5px; QUALITY scales [1, 0.85, 0.72, 0.6] (autoQuality adaptive
+//       resolution) -> backing floor(w*scale) x floor(h*scale): 390x292 /
+//       331x248 / 280x210 / 234x175 (M358 local Chrome 159 observed tier1/
+//       tier2/tier3 across runs; stage-lock accepts any declared tier width
+//       and the in-game canvas assertion validates the QUALITY scale policy +
+//       strict rect);
+//       `in-game` class added only after `await Game.create()` (html.in-game:
+//       not(.loading) post-click wait).
 //     - src/game/Game.ts: KEY_WEAPONS has 10 entries -> #h-slots has 10
 //       .slot children; keydown Escape toggles pause while in game.
 //     - site/ui/game.css: `[hidden]{display:none!important}`; `.hud {
 //       display:none }`, `html.in-game .hud { display:block }`; `html.in-game
 //       #menu { display:none }`; `.modal` flex overlay + `.sheet`.
 //
-// Browser verification status: this module is pure Node structure and was
-// NOT exercised in a real browser (see M2_FORMAL_BROWSER_VERIFICATION).
+// Browser verification status: M350 delivered pure-Node structure only (see
+// M2_FORMAL_BROWSER_VERIFICATION, left as the M350-stage record). M358 adds
+// the local Chrome smoke driver tools/m2/formal-trajectories-smoke.mjs, which
+// exercises selectors/seed/DOM readback/probe assertions/JS scroll travel on
+// the original pages and writes diagnostics under gitignored out/; the paired
+// native/audit touch travel assert remains unmeasured (needs two arms) and is
+// kept fail-closed.
 
 import {
   M2_VIEWPORT,
@@ -622,6 +633,34 @@ function collectFormalDomReadbackInPage(spec) {
     styleWidth: styleProp(canvasEl, 'width'),
     styleHeight: styleProp(canvasEl, 'height'),
   };
+  // Adaptive-resolution policy matching (M358): the game's renderer may
+  // pick a quality tier below 1 (boxhead QUALITY scales), so the backing
+  // store must equal floor(cssRect * min(dpr,2) * scale) for one of the
+  // declared scales. No scales declared -> backingScaleMatches = null.
+  const dprRaw = typeof globalThis !== 'undefined' && typeof globalThis.devicePixelRatio === 'number'
+    && Number.isFinite(globalThis.devicePixelRatio) && globalThis.devicePixelRatio > 0
+    ? globalThis.devicePixelRatio
+    : 1;
+  const canvasDpr = Math.min(dprRaw, 2);
+  const canvasScales = Array.isArray(cfg.canvasBackingScales)
+    ? cfg.canvasBackingScales.filter((s) => typeof s === 'number' && Number.isFinite(s) && s > 0)
+    : [];
+  let matchedBackingScale = null;
+  if (canvasScales.length && canvas.rect && canvas.backingWidth !== null && canvas.backingHeight !== null) {
+    for (const scale of canvasScales) {
+      const ratio = canvasDpr * scale;
+      const expectedW = Math.floor(canvas.rect.width * ratio);
+      const expectedH = Math.floor(canvas.rect.height * ratio);
+      if (canvas.backingWidth === expectedW && canvas.backingHeight === expectedH) {
+        matchedBackingScale = scale;
+        break;
+      }
+    }
+  }
+  canvas.dpr = canvasDpr;
+  canvas.backingScales = canvasScales.slice();
+  canvas.matchedBackingScale = matchedBackingScale;
+  canvas.backingScaleMatches = canvasScales.length > 0 ? matchedBackingScale !== null : null;
 
   let hud = null;
   const hudCfg = cfg.hud && typeof cfg.hud === 'object' ? cfg.hud : null;
@@ -696,6 +735,18 @@ export const M2_FORMAL_ONLY_DOM_HELPERS = deepFreeze({
   collectFormalDomReadbackInPage: String(collectFormalDomReadbackInPage),
 });
 
+// Adaptive-resolution tiers from games/boxhead/src/demo/gameDemo.ts
+// (`const QUALITY = [{scale:1},{scale:0.85},{scale:0.72},{scale:0.6}]`).
+// boxhead's autoQuality boot can settle at any tier depending on host frame
+// work (M358 实测 local Chrome 159 headless: tier1 331x717 -> tier2 280x210
+// -> tier3 234x175), so the stage-lock wait accepts any declared tier width
+// and the in-game canvas assertion validates the backing store against these
+// scales rather than pinning tier0's 390x292.
+export const BOXHEAD_CANVAS_QUALITY_SCALES = Object.freeze([1, 0.85, 0.72, 0.6]);
+export const BOXHEAD_STAGE_LOCK_SELECTOR = Object.freeze(
+  BOXHEAD_CANVAS_QUALITY_SCALES.map((scale) => `#stage[width="${Math.floor(M2_VIEWPORT.width * scale)}"]`),
+).join(', ');
+
 export const FORMAL_DOM_READBACK_SPECS = deepFreeze({
   'clash-royale': {
     gameId: 'clash-royale',
@@ -758,6 +809,7 @@ export const FORMAL_DOM_READBACK_SPECS = deepFreeze({
     },
     modal: { rootSelector: '.modal', sheetSelector: '.sheet' },
     canvas: '#stage',
+    canvasBackingScales: BOXHEAD_CANVAS_QUALITY_SCALES,
     hud: {
       selector: '#hud',
       children: [
@@ -783,6 +835,28 @@ const CLASH_SCROLL_POSITIONS = buildClashScrollPositions();
 const CLASH_SCROLL_TRAVEL_PX = CLASH_SCROLL_POSITIONS.slice(1)
   .reduce((acc, p, i) => acc + Math.abs(p - CLASH_SCROLL_POSITIONS[i]), 0);
 
+// docs/06 §2.4/§7.2 native integer-rounding budget (M358 实测): Chrome DPR1
+// scrollTop write/readback snaps to integer CSS pixels (83.335 -> 83,
+// 136.538 -> 137, 300.6 -> 301), so the native expected table is pre-derived
+// with the same Math.round rounding and its own cumulative travel. The 0.2px
+// tolerance is unchanged; mixing the exact and rounded tables is rejected.
+const CLASH_ROUNDED_SCROLL_POSITIONS = CLASH_SCROLL_POSITIONS.map((p) => Math.round(p));
+const CLASH_ROUNDED_SCROLL_TRAVEL_PX = CLASH_ROUNDED_SCROLL_POSITIONS.slice(1)
+  .reduce((acc, p, i) => acc + Math.abs(p - CLASH_ROUNDED_SCROLL_POSITIONS[i]), 0);
+
+export const CLASH_JS_SCROLL_PLAN_NATIVE_ROUNDED = deepFreeze({
+  id: 'cr-deck-scroll-js-64-native-rounded',
+  kind: 'js-scrollTop-native-rounded',
+  rounding: 'Math.round',
+  count: 64,
+  startScrollTop: 30,
+  endScrollTop: 30,
+  positions: CLASH_ROUNDED_SCROLL_POSITIONS,
+  expectedTravelPx: CLASH_ROUNDED_SCROLL_TRAVEL_PX,
+  tolerancePx: M2_FORMAL_JS_SCROLL_TOLERANCE_PX,
+  notes: 'docs/06 §2.4/§7.2 native 端整数舍入期望表：Chrome DPR1 scrollTop 回读按整数像素取整（M358 实测 83.335→83、136.538→137、300.6→301）；容差仍为 ≤0.2px（零放宽），精确表与 native 取整表不可混用。',
+});
+
 export const CLASH_JS_SCROLL_PLAN = deepFreeze({
   id: 'cr-deck-scroll-js-64',
   kind: 'js-scrollTop',
@@ -794,7 +868,9 @@ export const CLASH_JS_SCROLL_PLAN = deepFreeze({
   expectedTravelPx: CLASH_SCROLL_TRAVEL_PX,
   tolerancePx: M2_FORMAL_JS_SCROLL_TOLERANCE_PX,
   settle: { minStableRaf: 3, reassertFrames: 4 },
-  notes: '参照 #279/§7.2：scroller 为 #screen-deck（.screen-panel overflow-y:auto）；停稳按 §2.1 连续 3 个 rAF 稳定 + 重申目标 scrollTop 4 帧。',
+  nativeRoundedPlanId: CLASH_JS_SCROLL_PLAN_NATIVE_ROUNDED.id,
+  nativeRoundedExpectedTravelPx: CLASH_ROUNDED_SCROLL_TRAVEL_PX,
+  notes: '参照 #279/§7.2：scroller 为 #screen-deck（.screen-panel overflow-y:auto）；停稳按 §2.1 连续 3 个 rAF 稳定 + 重申目标 scrollTop 4 帧。native Chrome DPR1 scrollTop 整数取整期望表见 CLASH_JS_SCROLL_PLAN_NATIVE_ROUNDED（docs/06 §2.4/§7.2 native 精度预算，容差 ≤0.2px 不放宽）。',
 });
 
 // Touch segment A: 3s CDP touch 60Hz sine + settle; min travel 200px per arm,
@@ -832,7 +908,8 @@ export const CLASH_JS_TRAVEL_ASSERTION = deepFreeze({
   settle: CLASH_JS_SCROLL_PLAN.settle,
   evidence: [
     'docs/06 §7.2 cr-60s-full-flow：JS 精确 64 点半正弦往返 scrollTop=30+1070*sin(πs/63)，起止精确 30，累计行程精确等于位置表计算值（容差 ≤0.2px）',
-    'docs/08 §基线偏差（#279 滚动轨迹）：同公式累计行程 2139.34px；本模块按位置表精确求和 = 2139.3348494817474px',
+    'docs/06 §2.4/§7.2：native 若因宿主原生取整导致固定整数舍入差，须用事先公开的 native 精度预算（native 端相同整数舍入生成期望表，容差 ≤0.2px 不放宽）',
+    'docs/08 §基线偏差（#279 滚动轨迹）：同公式累计行程 2139.34px；本模块按位置表精确求和 = 2139.3348494817474px（native Chrome DPR1 整数取整表累计行程见 CLASH_JS_SCROLL_PLAN_NATIVE_ROUNDED）',
     'games/clash-royale/site/ui/game.css: .screen { position:fixed; inset:0 } + .screen-panel { overflow-y:auto }',
   ],
 });
@@ -1283,8 +1360,12 @@ const BOXHEAD_HOVER_POINTS = Object.freeze([
 ]);
 
 const BOXHEAD_STEPS_RAW = [
-  // boot-title
-  step('boot-title', 'stage-lock', 'waitFor', { expect: '#stage[width="390"]' }),
+  // boot-title: wait for the adaptive-quality stage canvas to exist at one of
+  // the game's declared resolution tiers (tier0 390 / tier1 331 / tier2 280 /
+  // tier3 234, floored from 390 * QUALITY[i].scale). M358 real Chrome 159
+  // settled at tier1/tier2/tier3 across runs under 60Hz headless, so the M310
+  // tier0-only `#stage[width="390"]` wait is generalized to the tier set.
+  step('boot-title', 'stage-lock', 'waitFor', { expect: BOXHEAD_STAGE_LOCK_SELECTOR }),
   step('boot-title', 'title-stable', 'waitMs', { ms: 600 }),
   // help-modal: open help, 6-point mouse hover track (~5.4s waits + settle),
   // close.
@@ -1654,8 +1735,10 @@ const BOXHEAD_ASSERTIONS = [
       { path: 'hud.display', op: 'eq', value: 'block' },
       { path: 'hud.missingChildren', op: 'lengthEq', value: 0 },
       { path: 'canvas.present', op: 'eq', value: true },
-      { path: 'canvas.backingWidth', op: 'eq', value: 390 },
-      { path: 'canvas.backingHeight', op: 'eq', value: 292 },
+      { path: 'canvas.backingScaleMatches', op: 'eq', value: true },
+      { path: 'canvas.matchedBackingScale', op: 'between', value: [0.6, 1] },
+      { path: 'canvas.backingWidth', op: 'between', value: [234, 390] },
+      { path: 'canvas.backingHeight', op: 'between', value: [175, 292] },
       { path: 'canvas.rect.width', op: 'between', value: [389.5, 390.5] },
       { path: 'canvas.rect.height', op: 'between', value: [292, 293] },
       { path: 'canvas.rect.x', op: 'between', value: [-0.5, 0.5] },
@@ -1667,10 +1750,11 @@ const BOXHEAD_ASSERTIONS = [
     requiresReadback: true,
     evidence: [
       'docs/06 §7.2 boxhead-menu-and-hud：进入对局断言 3D HUD 关键节点可见且 canvas 尺寸正确',
-      'games/boxhead/src/demo/gameDemo.ts:52 GAME_ASPECT=4/3；:172-186 layout(): w=390,h=292.5,x=0,y=275.75；renderer.setSize(w,h) -> canvas backing 390x292',
+      'games/boxhead/src/demo/gameDemo.ts:52 GAME_ASPECT=4/3；:172-186 layout(): w=390,h=292.5,x=0,y=275.75；renderer.setSize(w,h) -> backing floor(w*ratio) x floor(h*ratio)',
+      'games/boxhead/src/demo/gameDemo.ts:157-162 QUALITY scales [1, 0.85, 0.72, 0.6]（autoQuality 自适应分辨率档位）；M358 本地 Chrome 159 headless 实测降到 tier2/tier3：canvas backing 280x210（=floor(390*0.72) x floor(292.5*0.72)）/ 234x175（=floor(390*0.6) x floor(292.5*0.6)）、CSS rect 仍为 390x292.5',
       'games/boxhead/site/game.html #hud 及 #h-score/#h-time/#h-wave/#h-zombies/#h-p1-weapon/#h-p1-ammo/#h-p1-hp/#h-slots',
       'games/boxhead/src/game/Game.ts KEY_WEAPONS 10 项 -> #h-slots 10 个 .slot；game.css:636-644 html.in-game .hud{display:block}',
-      'M310 raw trace native boxhead in-game-ready: inGame=true, hudVisible=true, slots=10, stage attrs width=390 height=292, rect {x:0,y:275.75,width:390,height:292.5}, hud rect same',
+      'M310 raw trace native boxhead in-game-ready: inGame=true, hudVisible=true, slots=10, stage attrs width=390 height=292（tier0 主机；M358 起 backing 按 QUALITY 档位校验，不放松 rect/4:3 几何）',
     ],
   },
   {
@@ -1916,11 +2000,44 @@ function readPath(obj, path) {
   return { found: true, value: cur };
 }
 
-function evaluateJsScrollPositions(positions, plan, tolerancePx) {
+function evaluateScrollTableAgainstExpected(positions, expectedPositions, expectedTravelPx, tolerancePx, startScrollTop, endScrollTop, label) {
   const problems = [];
+  const start = positions[0];
+  const end = positions[positions.length - 1];
+  if (Math.abs(start - startScrollTop) > tolerancePx) {
+    problems.push(`${label}start scrollTop ${start} differs from ${startScrollTop} by more than ${tolerancePx}px`);
+  }
+  if (Math.abs(end - endScrollTop) > tolerancePx) {
+    problems.push(`${label}end scrollTop ${end} differs from ${endScrollTop} by more than ${tolerancePx}px`);
+  }
+  let worstIndex = -1;
+  let worstDeviation = 0;
+  for (let i = 0; i < positions.length; i += 1) {
+    const expected = expectedPositions[i];
+    const deviation = Math.abs(positions[i] - expected);
+    if (deviation > worstDeviation) {
+      worstDeviation = deviation;
+      worstIndex = i;
+    }
+  }
+  if (worstIndex >= 0 && worstDeviation > tolerancePx) {
+    problems.push(`${label}position[${worstIndex}]=${positions[worstIndex]} differs from expected ${expectedPositions[worstIndex]} by ${worstDeviation}px (> ${tolerancePx}px)`);
+  }
+  let travelPx = 0;
+  for (let i = 1; i < positions.length; i += 1) travelPx += Math.abs(positions[i] - positions[i - 1]);
+  if (!isFiniteNumber(travelPx)) {
+    problems.push(`${label}cumulative travel is not finite`);
+  } else if (Math.abs(travelPx - expectedTravelPx) > tolerancePx) {
+    problems.push(`${label}cumulative travel ${travelPx} differs from expected ${expectedTravelPx} by more than ${tolerancePx}px`);
+  }
+  return { ok: problems.length === 0, problems, travelPx, start, end };
+}
+
+function evaluateJsScrollPositions(positions, plan, tolerancePx) {
   if (!Array.isArray(positions)) {
     return { ok: false, problems: ['positions must be an array of 64 numbers'], travelPx: null };
   }
+  const problems = [];
   if (positions.length !== plan.count) {
     problems.push(`positions length ${positions.length} != ${plan.count}`);
   }
@@ -1934,22 +2051,64 @@ function evaluateJsScrollPositions(positions, plan, tolerancePx) {
   }
   if (!allFinite) return { ok: false, problems, travelPx: null };
   if (positions.length === 0) return { ok: false, problems: [...problems, 'positions is empty'], travelPx: null };
-  const start = positions[0];
-  const end = positions[positions.length - 1];
-  if (Math.abs(start - plan.startScrollTop) > tolerancePx) {
-    problems.push(`start scrollTop ${start} differs from ${plan.startScrollTop} by more than ${tolerancePx}px`);
+
+  // Two pre-registered expected tables, both held to the same <= tolerancePx
+  // (never widened): the exact half-sine math table and the native rounded
+  // table (docs/06 §2.4/§7.2). Measurements must match ONE table within
+  // tolerance; mixing tables fails both.
+  const candidates = [
+    {
+      label: '',
+      table: 'exact',
+      expectedPositions: plan.positions,
+      expectedTravelPx: plan.expectedTravelPx,
+    },
+    {
+      label: 'native-rounded ',
+      table: 'native-rounded',
+      expectedPositions: CLASH_ROUNDED_SCROLL_POSITIONS,
+      expectedTravelPx: CLASH_ROUNDED_SCROLL_TRAVEL_PX,
+    },
+  ];
+  const candidateResults = candidates.map((c) => ({
+    ...c,
+    result: evaluateScrollTableAgainstExpected(
+      positions,
+      c.expectedPositions,
+      c.expectedTravelPx,
+      tolerancePx,
+      plan.startScrollTop,
+      plan.endScrollTop,
+      c.label,
+    ),
+  }));
+  const matched = candidateResults.find((c) => c.result.ok);
+  if (matched) {
+    return {
+      ok: true,
+      problems: [],
+      travelPx: matched.result.travelPx,
+      startPosition: matched.result.start,
+      endPosition: matched.result.end,
+      matchedTable: matched.table,
+      expectedTravelPx: matched.expectedTravelPx,
+    };
   }
-  if (Math.abs(end - plan.endScrollTop) > tolerancePx) {
-    problems.push(`end scrollTop ${end} differs from ${plan.endScrollTop} by more than ${tolerancePx}px`);
+  const combinedProblems = [...candidateResults[0].result.problems];
+  for (const c of candidateResults.slice(1)) {
+    for (const p of c.result.problems) {
+      if (!combinedProblems.includes(p)) combinedProblems.push(p);
+    }
   }
-  let travelPx = 0;
-  for (let i = 1; i < positions.length; i += 1) travelPx += Math.abs(positions[i] - positions[i - 1]);
-  if (!isFiniteNumber(travelPx)) {
-    problems.push('cumulative travel is not finite');
-  } else if (Math.abs(travelPx - plan.expectedTravelPx) > tolerancePx) {
-    problems.push(`cumulative travel ${travelPx} differs from expected ${plan.expectedTravelPx} by more than ${tolerancePx}px`);
-  }
-  return { ok: problems.length === 0, problems, travelPx, startPosition: start, endPosition: end };
+  return {
+    ok: false,
+    problems: combinedProblems,
+    travelPx: candidateResults[0].result.travelPx,
+    startPosition: positions[0],
+    endPosition: positions[positions.length - 1],
+    matchedTable: null,
+    expectedTravelPx: plan.expectedTravelPx,
+  };
 }
 
 /**
@@ -2051,10 +2210,12 @@ export function evaluateTravelAssertion(assertion, measured) {
       if (arms.native) {
         problems.push(...arms.native.problems.map((p) => `native: ${p}`));
         detail.nativeTravelPx = arms.native.travelPx;
+        detail.nativeMatchedTable = arms.native.matchedTable;
       }
       if (arms.audit) {
         problems.push(...arms.audit.problems.map((p) => `audit: ${p}`));
         detail.auditTravelPx = arms.audit.travelPx;
+        detail.auditMatchedTable = arms.audit.matchedTable;
       }
     } else if (single !== undefined) {
       const res = evaluateJsScrollPositions(single, plan, tol);
@@ -2062,6 +2223,8 @@ export function evaluateTravelAssertion(assertion, measured) {
       detail.travelPx = res.travelPx;
       detail.startPosition = res.startPosition;
       detail.endPosition = res.endPosition;
+      detail.matchedTable = res.matchedTable;
+      detail.matchedExpectedTravelPx = res.expectedTravelPx;
     }
     detail.ok = problems.length === 0;
     detail.expectedTravelPx = plan.expectedTravelPx;
