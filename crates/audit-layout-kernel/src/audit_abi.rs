@@ -16,11 +16,12 @@ use crate::input::{FirstLineText, FontMetrics, InlineEntry, TextMetrics, Viewpor
 ///   inserted/removed/cleared, never read);
 /// - lookup-only: `id_to_slot`, `style_ids`, `texts`, `text_refs`,
 ///   `text_ref_counts`, `subtree_cache` (`SESSIONS`), `digest_index`,
-///   `quick_index`, `children_map` (parent -> ordered child list),
+///   `quick_index`, `children_map` (parent -> child list for reachability),
 ///   `LinesOf.map`, `subgrid_origins`, `out_of_flow_cache`, `runs_before`,
 ///   and `V1Source.paths`;
-/// - per-list re-sort by an explicit order key: `build_full_session`
-///   sorts each `children_map` child list by its recorded node order;
+/// - per-list re-sort by an explicit order key: `build_full_session` /
+///   `sort_children_of` sort each node's `children` list by recorded
+///   (order, node_id); `children_map` iteration order is irrelevant;
 /// - independent per-entry mutation: `LayoutCache::into_parts*` only
 ///   converts each entry in place (`entries.values_mut()`), and the
 ///   `touched` Vec it returns is discarded/insertion-ordered by its
@@ -270,6 +271,33 @@ impl SessionTree {
         }
     }
 
+    fn with_capacity(hint: usize) -> Self {
+        let map_cap = hint.max(1);
+        let root_cap = hint.clamp(1, 16);
+        Self {
+            slots: Vec::with_capacity(hint),
+            free_slots: Vec::new(),
+            id_to_slot: FxHashMap::with_capacity_and_hasher(map_cap, Default::default()),
+            live_slots: Vec::with_capacity(hint),
+            live_order_dirty: false,
+            roots: Vec::with_capacity(root_cap),
+            fixed_slots: Vec::new(),
+            styles: Vec::new(),
+            style_ids: FxHashMap::with_capacity_and_hasher(map_cap, Default::default()),
+            texts: FxHashMap::with_capacity_and_hasher(map_cap, Default::default()),
+            text_refs: FxHashMap::with_capacity_and_hasher(map_cap, Default::default()),
+            text_ref_counts: FxHashMap::with_capacity_and_hasher(map_cap, Default::default()),
+            free_text_refs: Vec::new(),
+            next_text_ref: 0,
+            dirty: FxHashSet::with_capacity_and_hasher(map_cap, Default::default()),
+            force_output: FxHashSet::default(),
+            subtree_cache: FxHashMap::with_capacity_and_hasher(map_cap, Default::default()),
+            cache_scratch: CacheScratch::default(),
+            last_viewport: None,
+            awaiting_full: true,
+        }
+    }
+
     fn alloc_text_ref(&mut self, bundle: TextBundle) -> u32 {
         let id = match self.free_text_refs.pop() {
             Some(recycled) => recycled,
@@ -377,12 +405,29 @@ impl SessionTree {
             return;
         };
         let mut kids = std::mem::take(&mut node.children);
-        let slots = &self.slots;
-        kids.sort_by(|a, b| {
-            let sa = slots[*a].as_ref().expect("child slot");
-            let sb = slots[*b].as_ref().expect("child slot");
-            sa.order.cmp(&sb.order).then_with(|| sa.node_id.cmp(&sb.node_id))
-        });
+        let count = kids.len();
+        if count > 16 {
+            let slots = &self.slots;
+            kids.sort_by(|a, b| {
+                let sa = slots[*a].as_ref().expect("child slot");
+                let sb = slots[*b].as_ref().expect("child slot");
+                sa.order.cmp(&sb.order).then_with(|| sa.node_id.cmp(&sb.node_id))
+            });
+        } else if count > 1 {
+            for i in 1..count {
+                let mut j = i;
+                while j > 0 {
+                    let (left, right) = (kids[j - 1], kids[j]);
+                    let sa = self.slots[left].as_ref().expect("child slot");
+                    let sb = self.slots[right].as_ref().expect("child slot");
+                    if sa.order < sb.order || (sa.order == sb.order && sa.node_id <= sb.node_id) {
+                        break;
+                    }
+                    kids.swap(j - 1, j);
+                    j -= 1;
+                }
+            }
+        }
         if let Some(node) = self.slots.get_mut(owner).and_then(|slot| slot.as_mut()) {
             node.children = kids;
         }
@@ -451,7 +496,6 @@ impl SessionTree {
             }
         }
         self.sort_roots();
-        self.live_slots.sort_unstable();
         self.live_order_dirty = false;
     }
 
@@ -952,7 +996,10 @@ fn decode_inline_entry(r: &mut ByteReader) -> Result<InlineEntry, ()> {
             if node_id == 0 || node_id == ROOT_SENTINEL {
                 return Err(());
             }
-            Ok(InlineEntry::Element { path: format!("n{node_id}") })
+            let mut path = String::with_capacity(12);
+            path.push('n');
+            crate::style::push_u32_dec(&mut path, node_id);
+            Ok(InlineEntry::Element { path })
         }
         _ => Err(()),
     }
@@ -1100,9 +1147,7 @@ pub extern "C" fn audit_session_new(session_id: u32, width: f32, height: f32, dp
         STATUS.with(|s| *s.borrow_mut() = AUDIT_STATUS_PROTOCOL_ERROR);
         return 2;
     }
-    SESSIONS.with(|s| {
-        s.borrow_mut().insert(session_id, SessionTree::new());
-    });
+    store_session(session_id, SessionTree::new());
     STATUS.with(|s| *s.borrow_mut() = AUDIT_STATUS_OK);
     BOX_COUNT.with(|s| *s.borrow_mut() = 0);
     0
@@ -1423,6 +1468,16 @@ fn resolve_slot_of_id(session: &SessionTree, input_bytes: &[u8], local_index: u3
         .ok_or(AUDIT_STATUS_RESYNC)
 }
 
+fn store_session(session_id: u32, session: SessionTree) {
+    SESSIONS.with(|cell| {
+        let mut map = cell.borrow_mut();
+        if map.capacity() == 0 {
+            *map = FxHashMap::with_capacity_and_hasher(4, Default::default());
+        }
+        map.insert(session_id, session);
+    });
+}
+
 fn step_on_input(
     session_id: u32,
     kind: u32,
@@ -1441,32 +1496,25 @@ fn step_on_input(
     }
 
     if kind == AUDIT_STEP_FULL {
-        let mut session = SessionTree::new();
+        let mut session = SessionTree::with_capacity(node_count as usize);
         let build_result = (|| {
             register_styles(&mut session, style_bytes)?;
             build_full_session(&mut session, node_count, input_bytes, aux_bytes).map_err(|_| AUDIT_STATUS_PROTOCOL_ERROR)
         })();
         if let Err(code) = build_result {
             session.awaiting_full = true;
-            SESSIONS.with(|s| {
-                let mut map = s.borrow_mut();
-                map.insert(session_id, session);
-            });
+            store_session(session_id, session);
             return code;
         }
         match session.layout_and_write(viewport, true, output) {
             Ok(()) => {
                 session.awaiting_full = false;
-                SESSIONS.with(|s| {
-                    s.borrow_mut().insert(session_id, session);
-                });
+                store_session(session_id, session);
                 AUDIT_STATUS_OK
             }
             Err(()) => {
                 session.awaiting_full = true;
-                SESSIONS.with(|s| {
-                    s.borrow_mut().insert(session_id, session);
-                });
+                store_session(session_id, session);
                 AUDIT_STATUS_PROTOCOL_ERROR
             }
         }
@@ -1819,7 +1867,7 @@ fn build_full_session(
         session.id_to_slot.insert(node_id, slot);
     }
 
-    let mut children_map: FxHashMap<usize, Vec<(usize, u32)>> = FxHashMap::with_capacity_and_hasher(count, Default::default());
+    let mut children_map: FxHashMap<usize, Vec<usize>> = FxHashMap::with_capacity_and_hasher(count, Default::default());
     let mut roots_local: Vec<usize> = Vec::new();
     for i in 0..count {
         let base = i * AUDIT_NODE_STRIDE as usize;
@@ -1832,12 +1880,8 @@ fn build_full_session(
             if parent_local < 0 || parent_local as usize >= count || parent_local as usize == i {
                 return Err(());
             }
-            children_map.entry(parent_local as usize).or_default().push((slot, rec.u32_field(AUDIT_NODE_OFF_ORDER)));
+            children_map.entry(parent_local as usize).or_default().push(slot);
         }
-    }
-
-    for children in children_map.values_mut() {
-        children.sort_by_key(|(_, order)| *order);
     }
 
     let mut visited = vec![false; count];
@@ -1848,7 +1892,7 @@ fn build_full_session(
         }
         visited[current] = true;
         if let Some(kids) = children_map.get(&current) {
-            for &(kid, _) in kids.iter().rev() {
+            for &kid in kids.iter().rev() {
                 stack.push(kid);
             }
         }
@@ -1858,7 +1902,19 @@ fn build_full_session(
     }
 
     let mut roots_sorted = roots_local.clone();
-    roots_sorted.sort_by_key(|&idx| input_order(input_bytes, idx));
+    let root_count = roots_sorted.len();
+    if root_count > 16 {
+        roots_sorted.sort_by_key(|&idx| input_order(input_bytes, idx));
+    } else if root_count > 1 {
+        for i in 1..root_count {
+            let mut j = i;
+            let key = input_order(input_bytes, roots_sorted[i]);
+            while j > 0 && input_order(input_bytes, roots_sorted[j - 1]) > key {
+                roots_sorted.swap(j - 1, j);
+                j -= 1;
+            }
+        }
+    }
     for (position, &slot) in roots_sorted.iter().enumerate() {
         if let Some(node) = session.slots[slot].as_mut() {
             node.order = position as u32;
@@ -1916,7 +1972,6 @@ fn build_full_session(
             session.live_slots.push(i);
         }
     }
-    session.live_slots.sort_unstable();
     session.awaiting_full = false;
 
     Ok(())

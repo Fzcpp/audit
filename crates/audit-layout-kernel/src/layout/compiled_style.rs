@@ -2,7 +2,6 @@
 use std::borrow::Cow;
 use std::cell::RefCell;
 use std::collections::BTreeMap;
-use std::fmt::Write as FmtWrite;
 use std::rc::Rc;
 
 use serde_json::Value;
@@ -38,7 +37,18 @@ macro_rules! style_fields {
         const FIELD_COUNT: usize = [$(Field::$name,)*].len();
         const FIELD_SPECS: &[(Field, &str)] = &[$( (Field::$name, $key), )*];
         fn field_index(key: &str) -> Option<usize> {
-            match key { $($key => Some(Field::$name as usize),)* _ => None }
+            let mut lo = 0usize;
+            let mut hi = FIELD_SORT_ORDER.len();
+            while lo < hi {
+                let mid = lo + (hi - lo) / 2;
+                let candidate = FIELD_SORT_ORDER[mid] as usize;
+                match FIELD_SPECS[candidate].1.as_bytes().cmp(key.as_bytes()) {
+                    std::cmp::Ordering::Less => lo = mid + 1,
+                    std::cmp::Ordering::Greater => hi = mid,
+                    std::cmp::Ordering::Equal => return Some(candidate),
+                }
+            }
+            None
         }
         /// Field 下标 → 该 key 在 FIELD_SPECS 全部 key 字典序中的 rank（测试校验用）。
         #[cfg(test)]
@@ -239,6 +249,7 @@ pub(crate) struct FontSignature {
 }
 
 /// 与 split_whitespace + join(" ") 语义一致；输入已规范时借用零分配。
+#[inline(never)]
 fn fs_trim_collapse_cow(value: &str) -> Cow<'_, str> {
     let mut words = value.split_whitespace();
     let Some(first) = words.next() else { return Cow::Borrowed(""); };
@@ -267,6 +278,7 @@ fn fs_trim_collapse_cow(value: &str) -> Cow<'_, str> {
     Cow::Owned(out)
 }
 
+#[inline(never)]
 fn fs_ascii_lowercase_cow(value: Cow<'_, str>) -> Cow<'_, str> {
     if value.bytes().any(|byte| byte.is_ascii_uppercase()) {
         Cow::Owned(value.to_ascii_lowercase())
@@ -365,6 +377,7 @@ thread_local! {
     static FAMILY_PARSE_CACHE: RefCell<Vec<(String, Rc<Vec<String>>)>> = const { RefCell::new(Vec::new()) };
 }
 
+#[inline(never)]
 fn cached_parse_family(raw: &str) -> Rc<Vec<String>> {
     let hit = FAMILY_PARSE_CACHE.with(|cell| {
         let cache = cell.borrow();
@@ -383,6 +396,7 @@ fn cached_parse_family(raw: &str) -> Rc<Vec<String>> {
     parsed
 }
 
+#[inline(never)]
 fn fs_parse_family(raw: &str) -> Vec<String> {
     let mut tokens: Vec<String> = Vec::with_capacity(6);
     let mut current = String::with_capacity(32);
@@ -421,6 +435,7 @@ fn fs_parse_family(raw: &str) -> Vec<String> {
     tokens
 }
 
+#[inline(never)]
 fn fs_parse_weight(raw: &str) -> FsField<u16> {
     let normalized = fs_trim_collapse_cow(raw);
     if normalized.is_empty() { return FsField::Value(400); }
@@ -433,6 +448,7 @@ fn fs_parse_weight(raw: &str) -> FsField<u16> {
     FsField::Raw(normalized.into_owned())
 }
 
+#[inline(never)]
 fn fs_parse_angle_bits(raw: &str) -> Option<u32> {
     let normalized = fs_trim_collapse_cow(raw);
     let suffixes = [("deg", 1u8), ("grad", 2), ("rad", 3), ("turn", 4)];
@@ -452,6 +468,7 @@ fn fs_parse_angle_bits(raw: &str) -> Option<u32> {
     None
 }
 
+#[inline(never)]
 fn fs_parse_style(raw: &str) -> FsStyleField {
     let normalized = fs_trim_collapse_cow(raw);
     if normalized.is_empty() { return FsStyleField::normal(); }
@@ -475,6 +492,7 @@ fn fs_parse_style(raw: &str) -> FsStyleField {
     FsStyleField { kind: 3, angle_bits: None, raw: normalized.into_owned() }
 }
 
+#[inline(never)]
 fn fs_parse_stretch(raw: &str) -> FsField<u32> {
     let normalized = fs_trim_collapse_cow(raw);
     if normalized.is_empty() { return FsField::Value(fs_f32_bits(100.0)); }
@@ -500,6 +518,7 @@ fn fs_parse_stretch(raw: &str) -> FsField<u32> {
     FsField::Raw(normalized.into_owned())
 }
 
+#[inline(never)]
 fn fs_parse_spacing(raw: &str) -> FsField<u32> {
     let normalized = fs_trim_collapse_cow(raw);
     if normalized.is_empty() || normalized.eq_ignore_ascii_case("normal") {
@@ -511,6 +530,7 @@ fn fs_parse_spacing(raw: &str) -> FsField<u32> {
     }
 }
 
+#[inline(never)]
 fn fs_parse_enum(raw: &str, default: &str, allowed: &[&str]) -> FsField<String> {
     let normalized = fs_trim_collapse_cow(raw);
     if normalized.is_empty() {
@@ -522,6 +542,7 @@ fn fs_parse_enum(raw: &str, default: &str, allowed: &[&str]) -> FsField<String> 
     FsField::Raw(normalized.into_owned())
 }
 
+#[inline(never)]
 fn fs_parse_variant_numeric(raw: &str) -> (Vec<String>, bool, String) {
     let normalized = fs_trim_collapse_cow(raw);
     if normalized.is_empty() || normalized.eq_ignore_ascii_case("normal") {
@@ -563,14 +584,34 @@ fn fs_parse_variant_numeric(raw: &str) -> (Vec<String>, bool, String) {
     (tokens, unresolved, raw)
 }
 
+#[inline(never)]
 fn fs_normalize_feature_value(raw: &str) -> Option<String> {
     let lower = raw.trim().to_ascii_lowercase();
     if lower.is_empty() || lower == "on" || lower == "1" { return Some("1".to_string()); }
     if lower == "off" || lower == "0" { return Some("0".to_string()); }
-    if lower.parse::<i64>().is_ok() {
-        return Some(lower.parse::<i64>().unwrap().to_string());
+    if let Ok(value) = lower.parse::<i64>() {
+        return Some(fs_i64_to_string(value));
     }
     None
+}
+
+fn fs_i64_to_string(value: i64) -> String {
+    let mut out = String::with_capacity(20);
+    if value < 0 { out.push('-'); }
+    let mut magnitude = value.unsigned_abs();
+    let mut buf = [0u8; 20];
+    let mut len = 0usize;
+    loop {
+        buf[len] = b'0' + (magnitude % 10) as u8;
+        len += 1;
+        magnitude /= 10;
+        if magnitude == 0 { break; }
+    }
+    while len > 0 {
+        len -= 1;
+        out.push(buf[len] as char);
+    }
+    out
 }
 
 fn fs_is_signed_integer(raw: &str) -> bool {
@@ -581,6 +622,7 @@ fn fs_is_signed_integer(raw: &str) -> bool {
     bytes[start..].iter().all(|byte| byte.is_ascii_digit())
 }
 
+#[inline(never)]
 fn fs_parse_features(raw: &str) -> FsField<Vec<(String, String)>> {
     if raw.is_empty() || raw.eq_ignore_ascii_case("normal") {
         return FsField::Value(Vec::new());
@@ -638,6 +680,14 @@ fn fs_parse_features(raw: &str) -> FsField<Vec<(String, String)>> {
     FsField::Value(map.into_iter().collect())
 }
 
+fn key_value_string(key: &str, value: &str) -> String {
+    let mut out = String::with_capacity(key.len() + 1 + value.len());
+    out.push_str(key);
+    out.push('=');
+    out.push_str(value);
+    out
+}
+
 fn fs_push_quote(out: &mut String, text: &str) {
     const HEX: &[u8; 16] = b"0123456789abcdef";
     out.push('"');
@@ -674,7 +724,7 @@ fn fs_push_tagged_bits(out: &mut String, tag: &str, field: &FsField<u32>) {
             out.push_str("[\"");
             out.push_str(tag);
             out.push_str("\",");
-            let _ = write!(out, "{}", bits);
+            crate::style::push_u32_dec(out, *bits);
             out.push(']');
         }
         FsField::Raw(raw) => {
@@ -689,7 +739,7 @@ fn fs_push_weight_rep(out: &mut String, field: &FsField<u16>) {
     match field {
         FsField::Value(weight) => {
             out.push_str("[\"w\",");
-            let _ = write!(out, "{}", weight);
+            crate::style::push_u32_dec(out, *weight as u32);
             out.push(']');
         }
         FsField::Raw(raw) => {
@@ -707,7 +757,7 @@ fn fs_push_style_rep(out: &mut String, field: &FsStyleField) {
         2 => {
             if let Some(bits) = field.angle_bits {
                 out.push_str("[\"o\",");
-                let _ = write!(out, "{}", bits);
+                crate::style::push_u32_dec(out, bits);
                 out.push(']');
             } else {
                 out.push_str("[\"o\"]");
@@ -738,7 +788,14 @@ fn fs_push_feature_rep(out: &mut String, field: &FsField<Vec<(String, String)>>)
             out.push_str("[\"entries\"");
             for (tag, value) in entries {
                 out.push(',');
-                fs_push_quote(out, &format!("{} {}", tag, value));
+                // Feature entries use a single space separator
+                // (`format!("{} {}", tag, value)`), matching the JS oracle
+                // (`tag + ' ' + value`); the '=' form is only for extras.
+                let mut entry = String::with_capacity(tag.len() + 1 + value.len());
+                entry.push_str(tag);
+                entry.push(' ');
+                entry.push_str(value);
+                fs_push_quote(out, &entry);
             }
             out.push(']');
         }
@@ -864,31 +921,79 @@ fn cached_font_signature(style: &CompiledStyle) -> (Rc<FontSignature>, u32) {
 }
 
 fn compile_font_signature(style: &CompiledStyle) -> FontSignature {
-    let family = cached_parse_family(style.get(Field::FontFamily));
-    let size_raw_input = fs_trim_collapse_cow(style.get(Field::FontSize));
-    let size_field = if size_raw_input.is_empty() {
+    let raw_family = style.get(Field::FontFamily);
+    let family = if raw_family.is_empty() {
+        Rc::new(vec![String::from("sans-serif")])
+    } else {
+        cached_parse_family(raw_family)
+    };
+    let raw_size = style.get(Field::FontSize);
+    let size_field = if raw_size.is_empty() {
         FsField::Value(fs_f32_bits(16.0))
     } else {
-        match fs_parse_px(size_raw_input.as_ref()) {
-            FsPx::Resolved(bits) => FsField::Value(bits),
-            FsPx::Raw(raw) => FsField::Raw(raw),
+        let size_raw_input = fs_trim_collapse_cow(raw_size);
+        if size_raw_input.is_empty() {
+            FsField::Value(fs_f32_bits(16.0))
+        } else {
+            match fs_parse_px(size_raw_input.as_ref()) {
+                FsPx::Resolved(bits) => FsField::Value(bits),
+                FsPx::Raw(raw) => FsField::Raw(raw),
+            }
         }
     };
-    let weight_field = fs_parse_weight(style.get(Field::FontWeight));
-    let style_field = fs_parse_style(style.get(Field::FontStyle));
-    let stretch_field = fs_parse_stretch(style.get(Field::FontStretch));
-    let letter_spacing_field = fs_parse_spacing(style.get(Field::LetterSpacing));
-    let word_spacing_field = fs_parse_spacing(style.get(Field::WordSpacing));
-    let text_transform = fs_parse_enum(
-        style.get(Field::TextTransform),
-        "none",
-        &["none", "uppercase", "lowercase", "capitalize"],
-    );
+    let raw_weight = style.get(Field::FontWeight);
+    let weight_field = if raw_weight.is_empty() { FsField::Value(400) } else { fs_parse_weight(raw_weight) };
+    let raw_style = style.get(Field::FontStyle);
+    let style_field = if raw_style.is_empty() || raw_style.eq_ignore_ascii_case("normal") {
+        FsStyleField::normal()
+    } else {
+        fs_parse_style(raw_style)
+    };
+    let raw_stretch = style.get(Field::FontStretch);
+    let stretch_field = if raw_stretch.is_empty() { FsField::Value(fs_f32_bits(100.0)) } else { fs_parse_stretch(raw_stretch) };
+    let raw_letter_spacing = style.get(Field::LetterSpacing);
+    let letter_spacing_field = if raw_letter_spacing.is_empty() || raw_letter_spacing.eq_ignore_ascii_case("normal") {
+        FsField::Value(0)
+    } else {
+        fs_parse_spacing(raw_letter_spacing)
+    };
+    let raw_word_spacing = style.get(Field::WordSpacing);
+    let word_spacing_field = if raw_word_spacing.is_empty() || raw_word_spacing.eq_ignore_ascii_case("normal") {
+        FsField::Value(0)
+    } else {
+        fs_parse_spacing(raw_word_spacing)
+    };
+    let raw_text_transform = style.get(Field::TextTransform);
+    let text_transform = if raw_text_transform.is_empty() {
+        FsField::Value("none".to_string())
+    } else {
+        fs_parse_enum(raw_text_transform, "none", &["none", "uppercase", "lowercase", "capitalize"])
+    };
+    let raw_variant_numeric = style.get(Field::FontVariantNumeric);
     let (variant_numeric, variant_numeric_unresolved, variant_numeric_raw) =
-        fs_parse_variant_numeric(style.get(Field::FontVariantNumeric));
-    let feature_field = fs_parse_features(style.get(Field::FontFeatureSettings));
-    let kerning = fs_parse_enum(style.get(Field::FontKerning), "auto", &["auto", "normal", "none"]);
-    let direction = fs_parse_enum(style.get(Field::Direction), "ltr", &["ltr", "rtl"]);
+        if raw_variant_numeric.is_empty() || raw_variant_numeric.eq_ignore_ascii_case("normal") {
+            (Vec::new(), false, String::new())
+        } else {
+            fs_parse_variant_numeric(raw_variant_numeric)
+        };
+    let raw_feature_settings = style.get(Field::FontFeatureSettings);
+    let feature_field = if raw_feature_settings.is_empty() || raw_feature_settings.eq_ignore_ascii_case("normal") {
+        FsField::Value(Vec::new())
+    } else {
+        fs_parse_features(raw_feature_settings)
+    };
+    let raw_kerning = style.get(Field::FontKerning);
+    let kerning = if raw_kerning.is_empty() {
+        FsField::Value("auto".to_string())
+    } else {
+        fs_parse_enum(raw_kerning, "auto", &["auto", "normal", "none"])
+    };
+    let raw_direction = style.get(Field::Direction);
+    let direction = if raw_direction.is_empty() {
+        FsField::Value("ltr".to_string())
+    } else {
+        fs_parse_enum(raw_direction, "ltr", &["ltr", "rtl"])
+    };
 
     let mut extra: Vec<String> = Vec::new();
     let mut optional: Vec<String> = Vec::new();
@@ -897,21 +1002,21 @@ fn compile_font_signature(style: &CompiledStyle) -> FontSignature {
     if !raw_writing_mode.is_empty() {
         let writing_mode = fs_ascii_lowercase_cow(fs_trim_collapse_cow(raw_writing_mode));
         if !writing_mode.is_empty() && writing_mode != "horizontal-tb" {
-            extra.push(format!("writingMode={}", writing_mode.as_ref()));
+            extra.push(key_value_string("writingMode", writing_mode.as_ref()));
         }
     }
     let raw_text_orientation = style.raw("textOrientation");
     if !raw_text_orientation.is_empty() {
         let text_orientation = fs_ascii_lowercase_cow(fs_trim_collapse_cow(raw_text_orientation));
         if !text_orientation.is_empty() && text_orientation != "mixed" {
-            extra.push(format!("textOrientation={}", text_orientation.as_ref()));
+            extra.push(key_value_string("textOrientation", text_orientation.as_ref()));
         }
     }
     let raw_unicode_bidi = style.raw("unicodeBidi");
     if !raw_unicode_bidi.is_empty() {
         let unicode_bidi = fs_ascii_lowercase_cow(fs_trim_collapse_cow(raw_unicode_bidi));
         if !unicode_bidi.is_empty() && unicode_bidi != "normal" {
-            extra.push(format!("unicodeBidi={}", unicode_bidi.as_ref()));
+            extra.push(key_value_string("unicodeBidi", unicode_bidi.as_ref()));
         }
     }
     extra.sort();
@@ -919,7 +1024,7 @@ fn compile_font_signature(style: &CompiledStyle) -> FontSignature {
     if !raw_lang.is_empty() {
         let lang = fs_trim_collapse_cow(raw_lang);
         if !lang.is_empty() {
-            optional.push(format!("lang={}", fs_ascii_lowercase_cow(lang).as_ref()));
+            optional.push(key_value_string("lang", fs_ascii_lowercase_cow(lang).as_ref()));
             unsupported.push("lang".to_string());
         }
     }
@@ -927,7 +1032,7 @@ fn compile_font_signature(style: &CompiledStyle) -> FontSignature {
     if !raw_optical_sizing.is_empty() {
         let optical_sizing = fs_ascii_lowercase_cow(fs_trim_collapse_cow(raw_optical_sizing));
         if !optical_sizing.is_empty() && optical_sizing != "auto" {
-            optional.push(format!("opticalSizing={}", optical_sizing.as_ref()));
+            optional.push(key_value_string("opticalSizing", optical_sizing.as_ref()));
             unsupported.push("opticalSizing".to_string());
         }
     }
@@ -935,7 +1040,7 @@ fn compile_font_signature(style: &CompiledStyle) -> FontSignature {
     if !raw_variation_settings.is_empty() {
         let variation_settings = fs_ascii_lowercase_cow(fs_trim_collapse_cow(raw_variation_settings));
         if !variation_settings.is_empty() {
-            optional.push(format!("variationSettings={}", variation_settings.as_ref()));
+            optional.push(key_value_string("variationSettings", variation_settings.as_ref()));
             unsupported.push("variationSettings".to_string());
         }
     }
@@ -943,7 +1048,7 @@ fn compile_font_signature(style: &CompiledStyle) -> FontSignature {
     if !raw_synthesis.is_empty() {
         let synthesis = fs_ascii_lowercase_cow(fs_trim_collapse_cow(raw_synthesis));
         if !synthesis.is_empty() && synthesis != "weight style" {
-            optional.push(format!("synthesis={}", synthesis.as_ref()));
+            optional.push(key_value_string("synthesis", synthesis.as_ref()));
             unsupported.push("synthesis".to_string());
         }
     }
@@ -1221,6 +1326,24 @@ impl PartialEq for CompiledStyle {
     }
 }
 
+#[inline(never)]
+fn typed_entries_with_extras(
+    arena: &str,
+    fields: Vec<(u16, StyleRaw)>,
+    mut extras: Vec<(StyleKey, StyleRaw)>,
+    field_spans: &mut [Option<StyleSpan>; FIELD_COUNT],
+) -> Vec<(StyleKey, StyleRaw)> {
+    let mut raw_pairs: Vec<(StyleKey, StyleRaw)> = Vec::with_capacity(fields.len() + extras.len());
+    for (index, value) in fields {
+        let idx = index as usize;
+        field_spans[idx] = field_span_from_value(arena, &value);
+        raw_pairs.push((Cow::Borrowed(FIELD_SPECS[idx].1), value));
+    }
+    raw_pairs.append(&mut extras);
+    raw_pairs.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+    raw_pairs
+}
+
 impl CompiledStyle {
     #[inline]
     fn arena_slice(&self, span: StyleSpan) -> &str {
@@ -1339,15 +1462,7 @@ impl CompiledStyle {
             }
             raw_pairs
         } else {
-            let mut raw_pairs: Vec<(StyleKey, StyleRaw)> = Vec::with_capacity(fields.len() + extras.len());
-            for (index, value) in fields {
-                let idx = index as usize;
-                field_spans[idx] = field_span_from_value(&arena, &value);
-                raw_pairs.push((Cow::Borrowed(FIELD_SPECS[idx].1), value));
-            }
-            raw_pairs.append(&mut extras);
-            raw_pairs.sort_unstable_by(|a, b| a.0.cmp(&b.0));
-            raw_pairs
+            typed_entries_with_extras(&arena, fields, extras, &mut field_spans)
         };
         Self::from_fields_and_raw(arena, field_spans, raw_pairs, has_extra_keys)
     }
