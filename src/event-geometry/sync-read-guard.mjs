@@ -312,7 +312,37 @@ export function createSyncReadGuard(options = {}) {
     const schedMetrics = scheduler.metrics || null;
     const schedSyncBefore = schedMetrics && typeof schedMetrics.syncFlushCount === 'number' ? schedMetrics.syncFlushCount : 0;
     const start = Number(clock()) || 0;
-    const summary = scheduler.flush(SYNC_FLUSH_REASON);
+    let summary;
+    try {
+      summary = scheduler.flush(SYNC_FLUSH_REASON);
+    } catch (err) {
+      // A failed flush must surface as an explicit sync-read error. The
+      // caller never receives the stale committed rect as if it were fresh.
+      const wrapped = new Error(
+        `SyncReadGuard.${String(apiName)}: synchronous flush failed (${SYNC_FLUSH_REASON}): ${err && err.message ? err.message : String(err)}`,
+      );
+      wrapped.name = 'SyncReadFlushError';
+      wrapped.cause = err;
+      wrapped.reason = SYNC_FLUSH_REASON;
+      wrapped.trigger = trigger;
+      wrapped.api = apiName;
+      wrapped.instanceId = instanceId ?? null;
+      throw wrapped;
+    }
+    if (summary && typeof summary === 'object' && Array.isArray(summary.failedInstanceIds)
+      && summary.failedInstanceIds.length > 0
+      && (instanceId === null || instanceId === undefined || summary.failedInstanceIds.includes(instanceId))) {
+      const wrapped = new Error(
+        `SyncReadGuard.${String(apiName)}: synchronous flush reported failure for instance ${String(instanceId)} (${SYNC_FLUSH_REASON})`,
+      );
+      wrapped.name = 'SyncReadFlushError';
+      wrapped.reason = SYNC_FLUSH_REASON;
+      wrapped.trigger = trigger;
+      wrapped.api = apiName;
+      wrapped.instanceId = instanceId ?? null;
+      wrapped.failedInstanceIds = summary.failedInstanceIds.slice();
+      throw wrapped;
+    }
     const end = Number(clock()) || 0;
     const durationMs = Math.max(0, end - start);
 

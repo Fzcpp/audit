@@ -273,6 +273,257 @@ test('TransitionManager color transitions over 4 f32 lanes: premul prevents dark
   approx(f32[6], 0.5, 1e-6);
 });
 
+test('M123 adversarial: NaN/Infinity endpoints are rejected without polluting the running transition, view, or track pools', () => {
+  // ColorTransitionTrack.configure validates all 8 channels before mutating anything.
+  {
+    const v = new Float32Array(4);
+    const tr = new ColorTransitionTrack();
+    tr.configure(v, 0, [1, 0, 0, 1], [0, 0, 1, 1], { duration: 100, delay: 0, easingFn: (t) => t }, 0);
+    tr.advance(50);
+    const fromBefore = [...tr.from];
+    const toBefore = [...tr.to];
+    const viewBefore = [...v];
+    for (const bad of [[0.2, 0.2, NaN, 1], [0.2, 0.2, 0.2, Infinity], 'red', [1, 0], null]) {
+      assert.throws(
+        () => tr.configure(v, 0, [0.4, 0.4, 0.4, 1], bad, { duration: 100, delay: 0, easingFn: (t) => t }, 50),
+        TypeError,
+        `to4=${String(bad)}`,
+      );
+      assert.deepEqual([...tr.from], fromBefore, 'from untouched after rejected configure');
+      assert.deepEqual([...tr.to], toBefore, 'to untouched after rejected configure');
+      assert.deepEqual([...v], viewBefore, 'view untouched after rejected configure');
+      assert.equal(tr.startTime, 0);
+    }
+    assert.throws(
+      () => tr.configure(v, 0, [1, 0, 0, 1], [Infinity, 0, 0, 1], { duration: 100, delay: 0, easingFn: (t) => t }, 0),
+      TypeError,
+    );
+    // The surviving transition still completes on its original target.
+    tr.advance(100);
+    assert.deepEqual([...v], [0, 0, 1, 1]);
+  }
+
+  // Scalar TransitionTrack rejects non-finite endpoints/timing/time before any write.
+  {
+    const v = new Float32Array(1).fill(7);
+    const tr = new TransitionTrack();
+    for (const [fromVal, toVal] of [[NaN, 1], [0, NaN], [0, Infinity], [-Infinity, 1]]) {
+      assert.throws(
+        () => tr.configure(v, 0, fromVal, toVal, { duration: 100, delay: 0, easingFn: (t) => t }, 0),
+        TypeError,
+      );
+      assert.equal(v[0], 7, 'view untouched after rejected configure');
+    }
+    assert.throws(
+      () => tr.configure(v, 0, 0, 1, { duration: 100, delay: 0, easingFn: (t) => t }, NaN),
+      RangeError,
+    );
+    assert.equal(v[0], 7);
+  }
+
+  // TransitionManager: a rejected mid-flight retarget keeps the old track alive.
+  {
+    const v = new Float32Array(8);
+    const mgr = new TransitionManager();
+    const scalarTrack = mgr.startProperty(v, 0, 0, 10, { duration: 200, easing: 'linear' }, 0);
+    mgr.tick(100);
+    // Interrupt-path fromVal is ignored by design (resume from interpolation), so
+    // the useFromVal attempt uses a *fresh* lane with no running track instead.
+    for (const attempt of [
+      () => mgr.startProperty(v, 0, undefined, NaN, { duration: 100, easing: 'linear' }, 100),
+      () => mgr.startProperty(v, 0, undefined, Infinity, { duration: 100, easing: 'linear' }, 100),
+      () => mgr.startProperty(v, 0, undefined, 5, { duration: 100, easing: 'bogus-ease' }, 100),
+    ]) {
+      assert.throws(attempt);
+      assert.equal(mgr.getTrack(v, 0), scalarTrack, 'running scalar track survives rejected retarget');
+      assert.equal(mgr.activeCount, 1);
+    }
+    assert.throws(
+      () => mgr.startProperty(v, 4, NaN, 5, { duration: 100, easing: 'linear' }, 100, { useFromVal: true }),
+      TypeError,
+    );
+    mgr.tick(300);
+    assert.equal(v[0], 10, 'original scalar target still reached');
+
+    const colorTrack = mgr.startProperty(v, 16, [1, 0, 0, 1], [0, 0, 1, 1], { duration: 200, easing: 'linear' }, 400);
+    mgr.tick(500);
+    for (const attempt of [
+      () => mgr.startProperty(v, 16, undefined, [0, NaN, 0, 1], { duration: 100, easing: 'linear' }, 500),
+      () => mgr.startProperty(v, 16, undefined, [Infinity, 0, 0, 1], { duration: 100, easing: 'linear' }, 500),
+    ]) {
+      assert.throws(attempt, TypeError);
+      assert.equal(mgr.getTrack(v, 16), colorTrack, 'running color track survives rejected retarget');
+    }
+    // Invalid explicit fromVal on a fresh color lane is likewise rejected cleanly.
+    const freshV = new Float32Array(4);
+    assert.throws(
+      () => mgr.startProperty(freshV, 0, [0, 0, NaN, 1], [0, 1, 0, 1], { duration: 100, easing: 'linear' }, 500, { fromCurrent: false }),
+      TypeError,
+    );
+    mgr.tick(700);
+    assert.deepEqual([...v.slice(4, 8)], [0, 0, 1, 1], 'original color target still reached');
+  }
+
+  // TransitionManager scalar: a rejected forceUseFromVal retarget mid-flight must
+  // keep the running track alive (mirror of the color-path check above). Without
+  // pre-validation the effective start (the forced non-finite fromVal) slipped
+  // past the retire step and the old track was killed before configure threw.
+  {
+    const v = new Float32Array(1);
+    const mgr = new TransitionManager();
+    const tr = mgr.startProperty(v, 0, 0, 10, { duration: 200, easing: 'linear' }, 0);
+    mgr.tick(50);
+    assert.ok(Math.abs(v[0] - 2.5) < 1e-6, 'mid-flight at 2.5');
+    for (const bad of [NaN, 'bad']) {
+      assert.throws(
+        () => mgr.startProperty(v, 0, bad, 20, { duration: 100, easing: 'linear' }, 50, { useFromVal: true }),
+        TypeError,
+        `forced fromVal rejected: ${String(bad)}`,
+      );
+      assert.equal(mgr.getTrack(v, 0), tr, 'running scalar track survives rejected forceUseFromVal retarget');
+      assert.equal(mgr.activeCount, 1);
+    }
+    mgr.tick(300);
+    assert.equal(v[0], 10, 'original scalar target still reached (not frozen at midpoint)');
+
+    // Positive control: a finite forced fromVal retarget mid-flight still starts
+    // from the forced value.
+    const tr2 = mgr.startProperty(v, 0, 0, 10, { duration: 200, easing: 'linear' }, 400);
+    mgr.tick(500);
+    assert.ok(Math.abs(v[0] - 5) < 1e-6, 'second track mid-flight at 5');
+    mgr.startProperty(v, 0, 8, 20, { duration: 100, easing: 'linear' }, 500, { useFromVal: true });
+    assert.equal(Math.abs(v[0] - 8) < 1e-6, true, 'finite forced fromVal starts from 8');
+    // Supersede retires the old track to the pool and re-acquires (possibly the
+    // same pooled object); the live track now targets the forced destination.
+    assert.equal(mgr.getTrack(v, 0).toVal, 20, 'finite forced retarget supersedes the old track');
+    mgr.tick(700);
+    assert.equal(v[0], 20, 'forced retarget settles on its target');
+  }
+
+  // TransitionManager fresh-start rejection must not leak pooled tracks.
+  {
+    const v = new Float32Array(1);
+    const mgr = new TransitionManager();
+    mgr.startProperty(v, 0, 0, 1, { duration: 100, easing: 'linear' }, 0);
+    mgr.tick(200); // finishes -> one scalar track back in the pool
+    const pooled = mgr._freeScalar.length;
+    assert.equal(pooled, 1);
+    assert.throws(() => mgr.startProperty(v, 0, NaN, 5, { duration: 100, easing: 'linear' }, 300, { useFromVal: true }), TypeError);
+    assert.throws(() => mgr.startProperty(v, 0, NaN, 5, { duration: 100, easing: 'linear' }, 300), TypeError);
+    assert.throws(() => mgr.startProperty(v, 0, 0, Infinity, { duration: 0, easing: 'linear' }, 300), TypeError);
+    assert.equal(mgr._freeScalar.length, pooled, 'rejected fresh starts return their track to the pool');
+    assert.equal(mgr.activeCount, 0);
+    assert.equal(v[0], 1);
+  }
+});
+
+test('M123 adversarial: time boundaries — NaN clock/valueAt/sampleAt throw, t<0 holds start, duration=0 with delay flips at delay end', () => {
+  // Injected clocks returning non-finite values are rejected by both managers.
+  {
+    let t = 0;
+    const v = new Float32Array(4);
+    const mgr = new TransitionManager({ clock: () => t });
+    mgr.startProperty(v, 0, 0, 1, { duration: 200, easing: 'linear' }, 0);
+    for (const bad of [NaN, Infinity, -Infinity]) {
+      t = bad;
+      assert.throws(() => mgr.tick(), RangeError, `clock=${String(bad)}`);
+      assert.throws(() => mgr.currentValue(v, 0), RangeError);
+    }
+    assert.equal(v[0], 0, 'rejected ticks never wrote into the view');
+    t = 100;
+    mgr.tick();
+    assert.ok(Math.abs(v[0] - 0.5) < 1e-6, 'manager recovers once the clock is finite again');
+    assert.throws(() => mgr.currentValue(v, 0, NaN), RangeError);
+    // sampleColor only resolves time when a color track is active on the lane
+    // (otherwise it reads the view directly), so probe it on a color lane.
+    const colorProbe = new Float32Array(4);
+    mgr.startProperty(colorProbe, 0, [0, 0, 0, 1], [1, 1, 1, 1], { duration: 200, easing: 'linear' }, 0);
+    assert.throws(() => mgr.sampleColor(colorProbe, 0, NaN, [0, 0, 0, 0]), RangeError);
+  }
+  {
+    const tr = new TransitionTrack();
+    tr.configure(new Float32Array(1), 0, 10, 20, { duration: 100, delay: 0, easingFn: (x) => x, kind: 'linear' }, 0);
+    assert.throws(() => tr.valueAt(NaN), RangeError);
+    assert.throws(() => tr.valueAt(-Infinity), RangeError);
+    assert.throws(() => tr.valueAt(Infinity), RangeError);
+    assert.equal(tr.valueAt(-50), 10, 'finite time before start holds exact fromVal');
+    assert.equal(tr.valueAt(100000), 20, 'finite time after end holds exact toVal');
+    const ctr = new ColorTransitionTrack();
+    ctr.configure(new Float32Array(4), 0, [0, 0, 0, 1], [1, 1, 1, 1], { duration: 100, delay: 0, easingFn: (x) => x }, 0);
+    assert.throws(() => ctr.sampleAt(NaN, [0, 0, 0, 0]), RangeError);
+    assert.throws(() => ctr.sampleAt(Infinity, [0, 0, 0, 0]), RangeError);
+    const o = [0, 0, 0, 0];
+    ctr.sampleAt(100000, o);
+    assert.deepEqual(o, [1, 1, 1, 1]);
+  }
+  // duration=0 + positive delay: fromVal until delay elapses, then exact toVal (scalar and color).
+  {
+    const v = new Float32Array(8);
+    const mgr = new TransitionManager();
+    mgr.startProperty(v, 0, 1, 9, { duration: 0, delay: 50, easing: 'linear' }, 0);
+    mgr.startProperty(v, 16, [1, 0, 0, 1], [0, 0, 1, 1], { duration: 0, delay: 50, easing: 'linear' }, 0);
+    mgr.tick(0);
+    assert.equal(v[0], 1);
+    assert.deepEqual([...v.slice(4, 8)], [1, 0, 0, 1]);
+    mgr.tick(49);
+    assert.equal(v[0], 1);
+    mgr.tick(50);
+    assert.equal(v[0], 9);
+    assert.deepEqual([...v.slice(4, 8)], [0, 0, 1, 1]);
+  }
+  // Overflowing time strings are RangeErrors, not Infinity durations.
+  assert.throws(() => parseTimeMs('1e999ms'), RangeError);
+  assert.throws(() => parseTimeMs('1e999s'), RangeError);
+  assert.equal(parseTimeMs('1e2s'), 100000);
+});
+
+test('M123 color: sRGB<->linear round-trip sweeps, out-of-gamut extension, alpha interpolation and premul boundary values', () => {
+  // Round-trip is exact to float64 epsilon across [0,1] including both endpoints.
+  let maxErr = 0;
+  for (let i = 0; i <= 2000; i += 1) {
+    const c = i / 2000;
+    const err = Math.abs(linearLightToSrgb(srgbToLinearLight(c)) - c);
+    if (err > maxErr) maxErr = err;
+  }
+  assert.ok(maxErr < 1e-12, `sRGB round-trip max error ${maxErr}`);
+  assert.equal(srgbToLinearLight(0), 0);
+  assert.equal(srgbToLinearLight(1), 1);
+  assert.ok(Math.abs(linearLightToSrgb(1) - 1) < 1e-15);
+  // Out-of-gamut inputs extend linearly (no NaN from fractional powers of negatives).
+  for (const c of [-2, -0.5, -0.01, 1.5, 4, 10]) {
+    const roundTripped = linearLightToSrgb(srgbToLinearLight(c));
+    assert.ok(Math.abs(roundTripped - c) < 1e-9, `out-of-gamut round-trip ${c} -> ${roundTripped}`);
+  }
+  // Linear-light midpoint of greys differs from the naive sRGB midpoint (space conversion sanity).
+  const linearMid = linearLightToSrgb((srgbToLinearLight(0.25) + srgbToLinearLight(0.75)) / 2);
+  assert.ok(Math.abs(linearMid - 0.5718735140718357) < 1e-12, `linear-light grey midpoint ${linearMid}`);
+  assert.ok(linearMid > 0.5, 'linear-light mixing brightens mid greys vs naive sRGB midpoint 0.5');
+
+  // Alpha channel interpolates independently in both premul and straight modes.
+  const out = [0, 0, 0, 0];
+  mixRgba([1, 0, 0, 0.2], [0, 0, 1, 0.8], 0.5, out, false);
+  assert.ok(Math.abs(out[3] - 0.5) < 1e-12);
+  mixRgba([1, 0, 0, 0.2], [0, 0, 1, 0.8], 0.25, out, true);
+  assert.ok(Math.abs(out[3] - 0.35) < 1e-12, `premul alpha at t=0.25: ${out[3]}`);
+  // Boundary channels 0/1 and out-of-range channels mix without clamping (callers own gamut).
+  mixRgba([-0.5, 2, 0.25, 1], [0.5, 0, 0.75, 1], 0.5, out, false);
+  assert.deepEqual(out, [0, 1, 0.5, 1]);
+  // Premultiplied mix with non-positive interpolated alpha yields RGB 0 (no NaN/Infinity).
+  mixRgba([1, 0.5, 0.25, 0], [0.25, 0.5, 1, 0], 0.5, out, true);
+  assert.deepEqual(out, [0, 0, 0, 0]);
+  mixRgba([1, 0, 0, -1], [0, 0, 1, 1], 0.25, out, true);
+  assert.deepEqual(out.slice(0, 3), [0, 0, 0]);
+  assert.ok(Math.abs(out[3] - -0.5) < 1e-12);
+  // Exact endpoints return exact endpoint components even for out-of-range channels.
+  mixRgba([-0.5, 2, 0.25, -1], [0.5, 0, 0.75, 1], 0, out, true);
+  assert.deepEqual(out, [-0.5, 2, 0.25, -1]);
+  mixRgba([-0.5, 2, 0.25, -1], [0.5, 0, 0.75, 1], 1, out, true);
+  assert.deepEqual(out, [0.5, 0, 0.75, 1]);
+  // Overshooting eased progress (back curves) extrapolates linearly by design.
+  mixRgba([0, 0, 0, 1], [1, 0.5, 0, 1], 1.5, out, false);
+  assert.deepEqual(out.slice(0, 2), [1.5, 0.75]);
+});
+
 test('HOT PATH 0-ALLOCATION VERIFICATION: 10000 consecutive tick() / step() calls reuse identical buffers and tuples', () => {
   const f32 = new Float32Array(16);
   const mgr = new TransitionManager({ capacity: 8 });

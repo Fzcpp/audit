@@ -23,6 +23,196 @@ import {
   SET_VISIBLE,
   APPLY_STATE_PATCH,
 } from '../../src/ir/slots.mjs';
+import {
+  INTRINSIC_WIDTH_PROOF_VERSION,
+  INTRINSIC_WIDTH_REASON_CODES,
+  proveIntrinsicWidthIsolation,
+  proveTemplatesIntrinsicWidth,
+} from './intrinsic-width-proof.mjs';
+
+export {
+  INTRINSIC_WIDTH_PROOF_VERSION,
+  INTRINSIC_WIDTH_REASON_CODES,
+  proveIntrinsicWidthIsolation,
+  proveTemplatesIntrinsicWidth,
+};
+
+export const INTRINSIC_WIDTH_PROOF_POLICIES = Object.freeze({
+  PRESERVE_EXPLICIT: 'preserve-explicit',
+  STRICT: 'strict',
+});
+
+const INTRINSIC_WIDTH_PROOF_POLICY_SET = new Set(['preserve-explicit', 'strict']);
+
+function resolveIntrinsicWidthProofConfig(input) {
+  const nested = isPlainObject(input.options) ? input.options : {};
+  const flag = input.intrinsicWidthProof !== undefined ? input.intrinsicWidthProof : nested.intrinsicWidthProof;
+  let policyRaw = input.intrinsicWidthProofPolicy !== undefined ? input.intrinsicWidthProofPolicy
+    : (nested.intrinsicWidthProofPolicy !== undefined ? nested.intrinsicWidthProofPolicy
+      : (flag === 'strict' ? 'strict' : 'preserve-explicit'));
+  if (typeof policyRaw !== 'string' || !INTRINSIC_WIDTH_PROOF_POLICY_SET.has(policyRaw)) {
+    throw new RangeError(`compileAir1Package: intrinsicWidthProofPolicy must be 'preserve-explicit' or 'strict' (got ${String(policyRaw)})`);
+  }
+  const hasStyleRules = input.styleRules !== undefined || nested.styleRules !== undefined || input.styleContext !== undefined || nested.styleContext !== undefined;
+  const enabled = flag === true || flag === 'strict' || (flag !== false && hasStyleRules);
+  return {
+    enabled,
+    policy: policyRaw,
+    options: {
+      intrinsicWidthProof: flag,
+      intrinsicWidthProofPolicy: policyRaw,
+      ...(isPlainObject(input.intrinsicWidthProofOptions) ? input.intrinsicWidthProofOptions : (isPlainObject(nested.intrinsicWidthProofOptions) ? nested.intrinsicWidthProofOptions : {})),
+    },
+    styleRules: input.styleRules !== undefined ? input.styleRules : nested.styleRules,
+    styleContext: input.styleContext !== undefined ? input.styleContext : nested.styleContext,
+  };
+}
+
+function buildProofStyleContextForTemplate(rawTemplate, normalizedNodes, proofConfig) {
+  const base = isPlainObject(proofConfig.styleContext) ? { ...proofConfig.styleContext } : {};
+  if (Array.isArray(proofConfig.styleContext) || typeof proofConfig.styleContext === 'string') {
+    if (!base.cssText && typeof proofConfig.styleContext === 'string') base.cssText = proofConfig.styleContext;
+    if (!base.rules && Array.isArray(proofConfig.styleContext)) base.rules = proofConfig.styleContext;
+  }
+  if (Array.isArray(proofConfig.styleRules)) {
+    base.rules = Array.isArray(base.rules) ? [...base.rules, ...proofConfig.styleRules] : proofConfig.styleRules.slice();
+  }
+  if (isPlainObject(rawTemplate.styleContext)) {
+    Object.assign(base, rawTemplate.styleContext);
+  } else if (Array.isArray(rawTemplate.styleContext)) {
+    base.rules = Array.isArray(base.rules) ? [...base.rules, ...rawTemplate.styleContext] : rawTemplate.styleContext.slice();
+  }
+  if (Array.isArray(rawTemplate.styleRules)) {
+    base.rules = Array.isArray(base.rules) ? [...base.rules, ...rawTemplate.styleRules] : rawTemplate.styleRules.slice();
+  }
+  if (Array.isArray(rawTemplate.rules) && base.rules === undefined) {
+    base.rules = rawTemplate.rules;
+  }
+  if (Array.isArray(normalizedNodes)) {
+    base.nodes = normalizedNodes;
+  }
+  return base;
+}
+
+function applyIntrinsicWidthProofs({ input, proofConfig, templates, templateRanges, slotRows, nodeRows, strings }) {
+  const intrinsicProofs = [];
+  let provenCount = 0;
+
+  // Reconstruct full node objects from the exact normalized SEC_NODES rows + string pool so 8-tuples,
+  // tagStrIdx / staticClassListStrIdx and parentLocalIndex match emitted binary data 1:1.
+  const materializeNodeForProof = (nodeRow, rawNode, label, templateNodeCount) => {
+    const parentRaw = nodeRow[0];
+    const parentLocalIndex = parentRaw === U32_NONE ? null : parentRaw;
+    const tagStrIdx = nodeRow[1];
+    const clsStrIdx = nodeRow[2];
+    const tag = tagStrIdx < strings.length ? String(strings[tagStrIdx]) : '';
+    const staticClasses = clsStrIdx < strings.length ? String(strings[clsStrIdx]) : '';
+    const extra = isPlainObject(rawNode) ? rawNode : {};
+    const { tagStrIdx: _ignoredTagIdx, staticClassListStrIdx: _ignoredClsIdx, ...restExtra } = extra;
+    void _ignoredTagIdx; void _ignoredClsIdx;
+    void label;
+    return {
+      ...restExtra,
+      parentLocalIndex,
+      tag,
+      staticClasses,
+      nodeFlags: nodeRow[7],
+      childStartIndex: nodeRow[3],
+      childCount: nodeRow[4],
+      templateNodeCount,
+    };
+  };
+
+  for (let ti = 0; ti < templates.length; ti += 1) {
+    const t = templates[ti];
+    const tr = templateRanges[ti];
+    let normalizedNodes;
+    if (t.nodesInput) {
+      normalizedNodes = [];
+      for (let ni = 0; ni < t.nodesInput.length; ni += 1) {
+        const row = nodeRows[tr.firstNodeIndex + ni];
+        const rawNode = t.nodesInput[ni];
+        normalizedNodes.push(materializeNodeForProof(row, rawNode, `templates[${ti}].nodes[${ni}]`, t.nodesInput.length));
+      }
+    } else if (tr.nodeCount > 0) {
+      // Global input.nodes rows or placeholder node rows.
+      const globalNodes = Array.isArray(input.nodes) ? input.nodes : null;
+      normalizedNodes = [];
+      for (let ni = 0; ni < tr.nodeCount; ni += 1) {
+        const row = nodeRows[tr.firstNodeIndex + ni] || [U32_NONE, 0, 0, 0, 0, 0, 0, NODE_FLAG_PLACEHOLDER];
+        const rawNode = globalNodes && globalNodes[tr.firstNodeIndex + ni];
+        normalizedNodes.push(materializeNodeForProof(row, rawNode, `templates[${ti}].nodes[${ni}]`, tr.nodeCount));
+      }
+    } else {
+      normalizedNodes = null;
+    }
+
+    const tplProofStyleContext = buildProofStyleContextForTemplate(t.raw, normalizedNodes, proofConfig);
+
+    for (let si = 0; si < t.slots.length; si += 1) {
+      const sr = t.slots[si];
+      if (sr.slotKind !== 1) continue;
+      const globalSlotIdx = tr.firstSlotIndex + si;
+      const slotRow = slotRows[globalSlotIdx];
+      const rawSlot = isPlainObject(t.raw.slots[si]) ? t.raw.slots[si] : {};
+
+      // Binary truth: slotRow[1] is ownerNodeLocalIndex actually written into SEC_SLOTS.
+      const binaryOwnerNodeLocalIndex = slotRow[1];
+      const flagsBefore = slotRow[4];
+
+      // Strip runtime-only fields from slot overlay; slot.style stays a valid explicit CSS source, ownerNodeLocalIndex drives node lookup.
+      const proofSlotInput = { ...rawSlot, ownerNodeLocalIndex: binaryOwnerNodeLocalIndex };
+      const proofResult = proveIntrinsicWidthIsolation(proofSlotInput, tplProofStyleContext, proofConfig.options);
+      const proven = proofResult.proven === true;
+
+      if (proven) {
+        slotRow[4] |= SLOT_FLAG_INTRINSIC_WIDTH_ISOLATION;
+      } else if (proofConfig.policy === INTRINSIC_WIDTH_PROOF_POLICIES.STRICT) {
+        slotRow[4] &= ~SLOT_FLAG_INTRINSIC_WIDTH_ISOLATION;
+      }
+
+      const record = {
+        templateIndex: ti,
+        templateSourceId: t.templateSourceId,
+        slotIndex: si,
+        globalSlotIndex: globalSlotIdx,
+        name: sr.name,
+        slotKind: 'text',
+        ownerNodeLocalIndex: binaryOwnerNodeLocalIndex,
+        proven,
+        reasonCode: proofResult.reasonCode,
+        evidence: Array.isArray(proofResult.evidence) ? proofResult.evidence.slice() : [],
+        policy: proofConfig.policy,
+        slotFlagsBeforeProof: flagsBefore,
+        explicitIntrinsicWidthIsolation: rawSlot.intrinsicWidthIsolation === true,
+        flagsBitBeforeProof: (flagsBefore & SLOT_FLAG_INTRINSIC_WIDTH_ISOLATION) !== 0,
+        appliedIntrinsicWidthIsolation: (slotRow[4] & SLOT_FLAG_INTRINSIC_WIDTH_ISOLATION) !== 0,
+        flagChangedByProof: (flagsBefore & SLOT_FLAG_INTRINSIC_WIDTH_ISOLATION) !== (slotRow[4] & SLOT_FLAG_INTRINSIC_WIDTH_ISOLATION),
+      };
+      if (rawSlot.nodeIndex !== undefined && Number(rawSlot.nodeIndex) !== binaryOwnerNodeLocalIndex) {
+        record.nodeIndexMismatchWarning = `slot.nodeIndex=${rawSlot.nodeIndex} differs from binary ownerNodeLocalIndex=${binaryOwnerNodeLocalIndex}; proved on binary ownerNodeLocalIndex`;
+        record.evidence.push(record.nodeIndexMismatchWarning);
+      }
+      if (proofResult.provenWidthPx !== undefined) record.provenWidthPx = proofResult.provenWidthPx;
+      if (proofResult.widthPercentOfContainingBlock !== undefined) record.widthPercentOfContainingBlock = proofResult.widthPercentOfContainingBlock;
+      intrinsicProofs.push(record);
+      if (proven) provenCount += 1;
+    }
+  }
+
+  return {
+    intrinsicProofs,
+    intrinsicProofSummary: {
+      version: INTRINSIC_WIDTH_PROOF_VERSION,
+      enabled: true,
+      policy: proofConfig.policy,
+      textSlotCount: intrinsicProofs.length,
+      provenCount,
+      unprovenTextCount: intrinsicProofs.length - provenCount,
+      appliedFlagCount: intrinsicProofs.filter((p) => p.appliedIntrinsicWidthIsolation).length,
+    },
+  };
+}
 
 // Section numbering follows audit/docs/02-IR-SPEC-AND-SLOTS.md §8.4 verbatim, plus
 // the M27 loader extension sections (0x0014/0x0015/0x0020..0x0022) so the M27 loader
@@ -532,7 +722,7 @@ function extractOpsEntries(ops, label) {
 }
 
 // Build normalized internal template representations and validate cross-field rules.
-function normalizeTemplatesInput(input, strings, intern) {
+function normalizeTemplatesInput(input, strings, intern, proofConfig = null) {
   const rawTemplates = input.templates === undefined || input.templates === null ? [] : input.templates;
   if (!Array.isArray(rawTemplates)) throw new TypeError('compileAir1Package: templates must be an array');
   if (rawTemplates.length === 0 && input.allowEmpty !== true) {
@@ -1042,7 +1232,8 @@ export function compileAir1Package(input = {}) {
     intern(extra);
   }
 
-  const { templates, globalStatePatches } = normalizeTemplatesInput(input, strings, intern);
+  const proofConfig = resolveIntrinsicWidthProofConfig(input);
+  const { templates, globalStatePatches } = normalizeTemplatesInput(input, strings, intern, proofConfig);
   const templateCount = templates.length;
 
   // Resolve template ranges for slots, states, nodes, defaults.
@@ -1375,6 +1566,22 @@ export function compileAir1Package(input = {}) {
     }
   }
 
+  let intrinsicProofs = null;
+  let intrinsicProofSummary = null;
+  if (proofConfig.enabled) {
+    const proofRun = applyIntrinsicWidthProofs({
+      input,
+      proofConfig,
+      templates,
+      templateRanges,
+      slotRows,
+      nodeRows,
+      strings,
+    });
+    intrinsicProofs = proofRun.intrinsicProofs;
+    intrinsicProofSummary = proofRun.intrinsicProofSummary;
+  }
+
   const tplU32 = new Uint32Array(templateCount * 8);
   const tplExtU32 = new Uint32Array(templateCount * 12);
   for (let i = 0; i < templateCount; i += 1) {
@@ -1433,7 +1640,42 @@ export function compileAir1Package(input = {}) {
     expected: { schemaHash, engineHash, fontProfileHash },
   });
 
+  if (proofConfig.enabled) {
+    // Attach audit metadata as non-enumerable properties on the returned ArrayBuffer (AIR1 bytes unchanged).
+    Object.defineProperty(arrayBuffer, 'intrinsicProofs', {
+      value: intrinsicProofs,
+      enumerable: false,
+      writable: false,
+      configurable: true,
+    });
+    Object.defineProperty(arrayBuffer, 'intrinsicProofSummary', {
+      value: intrinsicProofSummary,
+      enumerable: false,
+      writable: false,
+      configurable: true,
+    });
+  }
+
   return arrayBuffer;
+}
+
+/**
+ * Same compilation as compileAir1Package(input), with intrinsic-width proof enabled by default,
+ * returning plain JS { arrayBuffer, intrinsicProofs, intrinsicProofSummary } for callers that prefer
+ * destructuring over reading non-enumerable metadata on the ArrayBuffer.
+ */
+export function compileAir1PackageWithIntrinsicProof(input = {}) {
+  if (!isPlainObject(input)) throw new TypeError('compileAir1PackageWithIntrinsicProof: expected an options object');
+  const merged = { ...input };
+  if (merged.intrinsicWidthProof === undefined && (!isPlainObject(merged.options) || merged.options.intrinsicWidthProof === undefined)) {
+    merged.intrinsicWidthProof = true;
+  }
+  const arrayBuffer = compileAir1Package(merged);
+  return {
+    arrayBuffer,
+    intrinsicProofs: arrayBuffer.intrinsicProofs || [],
+    intrinsicProofSummary: arrayBuffer.intrinsicProofSummary || null,
+  };
 }
 
 function writeSlotDefaultIntoArray(arr, byteOffset, targetType, value, label, expectedView) {

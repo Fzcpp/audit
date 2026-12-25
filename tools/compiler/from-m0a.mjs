@@ -12,6 +12,7 @@ import {
   MAGIC,
   FORMAT_VERSION,
   U32_NONE,
+  INTRINSIC_WIDTH_PROOF_VERSION,
   compileAir1Package,
   verifyCompiledPackage,
 } from './compile-templates.mjs';
@@ -450,7 +451,25 @@ export function compileM0aReportToAir1(m0aReport, options = {}) {
       // the static M0a report contains slot counts and tag skeletons, not prebaked draw primitives.
       drawPlan: [],
     };
+    if (options.intrinsicWidthProof !== undefined) pkgInput.intrinsicWidthProof = options.intrinsicWidthProof;
+    if (options.intrinsicWidthProofPolicy !== undefined) pkgInput.intrinsicWidthProofPolicy = options.intrinsicWidthProofPolicy;
+    if (options.styleRules !== undefined) pkgInput.styleRules = options.styleRules;
+    if (options.styleContext !== undefined) pkgInput.styleContext = options.styleContext;
+    if (options.intrinsicWidthProofOptions !== undefined) pkgInput.intrinsicWidthProofOptions = options.intrinsicWidthProofOptions;
+
     const arrayBuffer = compileAir1Package(pkgInput);
+    const intrinsicProofs = arrayBuffer.intrinsicProofs || null;
+    const intrinsicProofSummary = arrayBuffer.intrinsicProofSummary || null;
+    if (intrinsicProofs && Array.isArray(intrinsicProofs)) {
+      for (const p of intrinsicProofs) {
+        if (perTemplateAudit[p.templateIndex]) {
+          if (!Array.isArray(perTemplateAudit[p.templateIndex].intrinsicWidthProofs)) {
+            perTemplateAudit[p.templateIndex].intrinsicWidthProofs = [];
+          }
+          perTemplateAudit[p.templateIndex].intrinsicWidthProofs.push(p);
+        }
+      }
+    }
     const bytes = new Uint8Array(arrayBuffer);
     const verified = verifyCompiledPackage(bytes, { expected: hashes });
     const container = openContainer(bytes);
@@ -475,7 +494,7 @@ export function compileM0aReportToAir1(m0aReport, options = {}) {
 
     binaryFiles.set(relFile, bytes);
 
-    compiledGames.push({
+    const compiledGame = {
       gameId,
       file: relFile,
       fileName,
@@ -525,7 +544,11 @@ export function compileM0aReportToAir1(m0aReport, options = {}) {
         return acc;
       }, {}),
       templates: perTemplateAudit,
-    });
+    };
+    if (intrinsicProofSummary !== null) {
+      compiledGame.intrinsicProofSummary = intrinsicProofSummary;
+    }
+    compiledGames.push(compiledGame);
   }
 
   const manifest = {
@@ -606,6 +629,18 @@ export function compileM0aReportToAir1(m0aReport, options = {}) {
     games: compiledGames,
   };
 
+  const hasIntrinsicProofSummary = compiledGames.some((gm) => gm.intrinsicProofSummary != null);
+  if (hasIntrinsicProofSummary) {
+    manifest.intrinsicProofSummary = {
+      version: INTRINSIC_WIDTH_PROOF_VERSION,
+      enabled: true,
+      games: compiledGames.map((gm) => ({
+        gameId: gm.gameId,
+        intrinsicProofSummary: gm.intrinsicProofSummary || null,
+      })),
+    };
+  }
+
   return { manifest, binaryFiles };
 }
 
@@ -627,6 +662,11 @@ export function writeCompiledIrArtifacts(options = {}) {
     schemaHash: options.schemaHash,
     engineHash: options.engineHash,
     fontProfileHash: options.fontProfileHash,
+    intrinsicWidthProof: options.intrinsicWidthProof,
+    intrinsicWidthProofPolicy: options.intrinsicWidthProofPolicy,
+    styleRules: options.styleRules,
+    styleContext: options.styleContext,
+    intrinsicWidthProofOptions: options.intrinsicWidthProofOptions,
   });
 
   const binDir = path.join(outDir, 'bin');

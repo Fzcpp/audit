@@ -2532,4 +2532,638 @@ mod tests {
         assert_eq!(row_map().len(), 4);
         audit_session_free(7501);
     }
+
+    #[test]
+    fn session_registry_exports_track_exists_and_count() {
+        let base = audit_session_count();
+        assert_eq!(audit_session_exists(88001), 0);
+        audit_session_free(88001);
+        assert_eq!(audit_session_count(), base, "freeing an absent session must be a no-op");
+
+        assert_eq!(audit_session_new(88001, 300.0, 100.0, 1.0), 0);
+        assert_eq!(audit_status(), AUDIT_STATUS_OK);
+        assert_eq!(audit_session_exists(88001), 1);
+        assert_eq!(audit_session_count(), base + 1);
+        assert_eq!(audit_debug_slot_len(88001), 0, "fresh session has no slots before Full");
+        assert_eq!(audit_debug_text_count(88001), 0, "fresh session has no texts before Full");
+        assert_eq!(audit_debug_slot_len(88009), 0, "unknown session reports zero slots");
+        assert_eq!(audit_debug_text_count(88009), 0, "unknown session reports zero texts");
+
+        let (input, styles, aux) = flex_fixture();
+        assert_eq!(
+            local_step_for_tests(88001, AUDIT_STEP_FULL, 3, 300.0, 100.0, &input, &styles, &aux),
+            AUDIT_STATUS_OK
+        );
+        assert_eq!(audit_session_exists(88001), 1);
+        assert_eq!(audit_session_count(), base + 1);
+        assert_eq!(audit_debug_slot_len(88001), 3);
+        assert!(audit_debug_text_count(88001) >= 1, "Full must allocate text bundles");
+
+        audit_session_free(88001);
+        assert_eq!(audit_session_exists(88001), 0);
+        assert_eq!(audit_session_count(), base, "session count must fall back after free");
+        assert_eq!(audit_debug_slot_len(88001), 0);
+        assert_eq!(audit_debug_text_count(88001), 0);
+    }
+
+    #[test]
+    fn session_new_rejects_non_positive_or_nonfinite_viewport() {
+        let base = audit_session_count();
+        for (w, h, dpr) in [
+            (0.0, 100.0, 1.0),
+            (-1.0, 100.0, 1.0),
+            (300.0, 0.0, 1.0),
+            (300.0, -5.0, 1.0),
+            (300.0, 100.0, 0.0),
+            (300.0, 100.0, -1.0),
+            (f32::NAN, 100.0, 1.0),
+            (300.0, f32::INFINITY, 1.0),
+            (300.0, 100.0, f32::NAN),
+        ] {
+            assert_eq!(audit_session_new(88002, w, h, dpr), 2, "viewport {w} {h} {dpr} must be rejected");
+            assert_eq!(audit_status(), AUDIT_STATUS_PROTOCOL_ERROR);
+            assert_eq!(audit_box_count(), 0);
+            assert_eq!(audit_session_exists(88002), 0, "rejected session_new must not register a session");
+            assert_eq!(audit_session_count(), base);
+        }
+        assert_eq!(audit_session_new(88002, 300.0, 100.0, 1.0), 0);
+        assert_eq!(audit_status(), AUDIT_STATUS_OK);
+        assert_eq!(audit_session_exists(88002), 1);
+        audit_session_free(88002);
+        assert_eq!(audit_session_count(), base);
+    }
+
+    fn load_shared_buffers(input: &[u8], styles: &[u8], aux: &[u8]) {
+        let ip = audit_input_ensure_capacity(input.len() as u32);
+        unsafe { std::slice::from_raw_parts_mut(ip, input.len()).copy_from_slice(input); }
+        let sp = audit_style_ensure_capacity(styles.len() as u32);
+        unsafe { std::slice::from_raw_parts_mut(sp, styles.len()).copy_from_slice(styles); }
+        let ap = audit_aux_ensure_capacity(aux.len() as u32);
+        unsafe { std::slice::from_raw_parts_mut(ap, aux.len()).copy_from_slice(aux); }
+    }
+
+    #[test]
+    fn step_rejects_unknown_kind_and_nonpositive_viewport() {
+        // Go through the real FFI audit_step: unknown-kind rejection lives in
+        // step_on_input, viewport validation lives in the audit_step wrapper.
+        let (input, styles, aux) = flex_fixture();
+        load_shared_buffers(&input, &styles, &aux);
+        assert_eq!(audit_step(88003, AUDIT_STEP_FULL, 3, 300.0, 100.0), 0);
+        assert_eq!(audit_box_count(), 3);
+
+        for kind in [2u32, 99, u32::MAX] {
+            assert_eq!(
+                audit_step(88003, kind, 3, 300.0, 100.0),
+                2,
+                "unknown step kind {} must be rejected",
+                kind
+            );
+            assert_eq!(audit_status(), AUDIT_STATUS_PROTOCOL_ERROR);
+            assert_eq!(audit_box_count(), 0);
+        }
+        for (w, h) in [(0.0, 100.0), (300.0, 0.0), (-1.0, 100.0), (300.0, -1.0), (f32::NAN, 100.0), (300.0, f32::INFINITY)] {
+            assert_eq!(
+                audit_step(88003, AUDIT_STEP_FULL, 3, w, h),
+                2,
+                "step viewport {}x{} must be rejected",
+                w,
+                h
+            );
+            assert_eq!(audit_box_count(), 0);
+        }
+
+        load_shared_buffers(&input, &styles, &aux);
+        assert_eq!(
+            audit_step(88003, AUDIT_STEP_FULL, 3, 300.0, 100.0),
+            0,
+            "a valid Full must still succeed after rejected frames"
+        );
+        assert_eq!(row_map().len(), 3);
+        audit_session_free(88003);
+    }
+
+    #[test]
+    fn step_rejects_node_count_beyond_declared_cap_and_truncated_input() {
+        let (input, styles, aux) = flex_fixture();
+        for count in [1_000_001u32, u32::MAX] {
+            assert_eq!(
+                local_step_for_tests(88004, AUDIT_STEP_FULL, count, 300.0, 100.0, &input, &styles, &aux),
+                AUDIT_STATUS_PROTOCOL_ERROR,
+                "node_count {} above the 1_000_000 cap must be rejected without allocation",
+                count
+            );
+            assert_eq!(audit_box_count(), 0);
+        }
+        // Truncated input: 3 nodes required but only 128 bytes (2 records) supplied.
+        assert_eq!(
+            local_step_for_tests(88004, AUDIT_STEP_FULL, 3, 300.0, 100.0, &input[..128], &styles, &aux),
+            AUDIT_STATUS_PROTOCOL_ERROR,
+            "input shorter than node_count * stride must be rejected"
+        );
+        assert_eq!(audit_box_count(), 0);
+
+        assert_eq!(
+            local_step_for_tests(88004, AUDIT_STEP_FULL, 3, 300.0, 100.0, &input, &styles, &aux),
+            AUDIT_STATUS_OK,
+            "session must stay usable after rejected oversize frames"
+        );
+        audit_session_free(88004);
+    }
+
+    #[test]
+    fn full_rejects_duplicate_and_zero_and_sentinel_node_ids() {
+        let (mut input, styles, aux) = flex_fixture();
+        let base = audit_session_count();
+
+        let mut dup = input.clone();
+        put_u32(&mut dup, AUDIT_NODE_STRIDE as usize, 10);
+        assert_eq!(
+            local_step_for_tests(88005, AUDIT_STEP_FULL, 3, 300.0, 100.0, &dup, &styles, &aux),
+            AUDIT_STATUS_PROTOCOL_ERROR,
+            "duplicate node_id in Full must be rejected"
+        );
+        assert_eq!(audit_box_count(), 0);
+
+        let mut zero = input.clone();
+        put_u32(&mut zero, 0, 0);
+        assert_eq!(
+            local_step_for_tests(88005, AUDIT_STEP_FULL, 3, 300.0, 100.0, &zero, &styles, &aux),
+            AUDIT_STATUS_PROTOCOL_ERROR,
+            "node_id 0 in Full must be rejected"
+        );
+        assert_eq!(audit_box_count(), 0);
+
+        let mut sentinel = input.clone();
+        put_u32(&mut sentinel, 0, ROOT_SENTINEL);
+        assert_eq!(
+            local_step_for_tests(88005, AUDIT_STEP_FULL, 3, 300.0, 100.0, &sentinel, &styles, &aux),
+            AUDIT_STATUS_PROTOCOL_ERROR,
+            "node_id 0xFFFFFFFF in Full must be rejected"
+        );
+        assert_eq!(audit_box_count(), 0);
+
+        assert_eq!(
+            local_step_for_tests(88005, AUDIT_STEP_FULL, 3, 300.0, 100.0, &input, &styles, &aux),
+            AUDIT_STATUS_OK,
+            "the unmodified fixture must still build after rejected duplicates"
+        );
+        assert_eq!(audit_session_count(), base + 1);
+        audit_session_free(88005);
+        assert_eq!(audit_session_count(), base);
+        let _ = &mut input;
+    }
+
+    #[test]
+    fn full_with_zero_nodes_is_ok_and_empty() {
+        let empty_styles = 0u32.to_le_bytes();
+        assert_eq!(
+            local_step_for_tests(88006, AUDIT_STEP_FULL, 0, 300.0, 100.0, &[], &empty_styles, &[]),
+            AUDIT_STATUS_OK,
+            "zero-node Full is a valid empty tree"
+        );
+        assert_eq!(audit_status(), AUDIT_STATUS_OK);
+        assert_eq!(audit_box_count(), 0);
+        assert_eq!(audit_session_exists(88006), 1);
+        assert_eq!(audit_debug_slot_len(88006), 0);
+        let mut probe = vec![0u8; 64];
+        put_u32(&mut probe, 0, 77001);
+        put_u32(&mut probe, 12, AUDIT_NODE_FLAG_SET_STYLE | AUDIT_NODE_FLAG_KEEP_PARENT);
+        assert_eq!(
+            local_step_for_tests(88006, AUDIT_STEP_DELTA, 1, 300.0, 100.0, &probe, &empty_styles, &[]),
+            AUDIT_STATUS_PROTOCOL_ERROR,
+            "Delta on unknown node in an empty tree must be PROTOCOL_ERROR(2)"
+        );
+        assert_eq!(
+            local_step_for_tests(88006, AUDIT_STEP_DELTA, 1, 300.0, 100.0, &probe, &empty_styles, &[]),
+            AUDIT_STATUS_RESYNC,
+            "next Delta after the error must be RESYNC(1) (awaiting_full)"
+        );
+        audit_session_free(88006);
+    }
+
+    #[test]
+    fn register_styles_rejects_conflicting_reregistration_and_truncated_records() {
+        let (input, styles, aux) = flex_fixture();
+        assert_eq!(
+            local_step_for_tests(88007, AUDIT_STEP_FULL, 3, 300.0, 100.0, &input, &styles, &aux),
+            AUDIT_STATUS_OK
+        );
+
+        // Re-register style_id 2 with a different width (999px): must conflict.
+        let conflicting = typed_style_blob(&[(2, &[("width", "999px"), ("height", "40px")])]);
+        assert_eq!(
+            register_styles(&mut SessionTree::new(), &conflicting),
+            Ok(()),
+            "control: the conflicting blob is well-formed on a fresh session"
+        );
+        SESSIONS.with(|s| {
+            let mut map = s.borrow_mut();
+            let session = map.get_mut(&88007).unwrap();
+            assert_eq!(register_styles(session, &conflicting), Err(AUDIT_STATUS_PROTOCOL_ERROR));
+            // Identical re-registration is a no-op success.
+            let identical = typed_style_blob(&[(2, &[("width", "50px"), ("height", "40px")])]);
+            assert_eq!(register_styles(session, &identical), Ok(()));
+            // Truncated header / truncated record body are protocol errors.
+            assert_eq!(register_styles(session, &[1, 2]), Err(AUDIT_STATUS_PROTOCOL_ERROR));
+            assert_eq!(register_styles(session, &conflicting[..6]), Err(AUDIT_STATUS_PROTOCOL_ERROR));
+            assert_eq!(register_styles(session, &[0, 0, 0, 0]), Ok(()), "zero-count header is valid");
+            assert_eq!(register_styles(session, &[]), Ok(()), "empty style buffer is valid");
+        });
+        audit_session_free(88007);
+    }
+
+    #[test]
+    fn interleaved_sessions_do_not_cross_contaminate() {
+        let (input_a, styles_a, aux_a) = flex_fixture();
+        let (input_b, styles_b, aux_b) = flex_fixture();
+        assert_eq!(audit_session_new(88011, 300.0, 100.0, 1.0), 0);
+        assert_eq!(audit_session_new(88012, 300.0, 100.0, 1.0), 0);
+
+        assert_eq!(
+            local_step_for_tests(88011, AUDIT_STEP_FULL, 3, 300.0, 100.0, &input_a, &styles_a, &aux_a),
+            AUDIT_STATUS_OK
+        );
+        assert_eq!(row_map()[&11][AUDIT_OUT_W], 50.0);
+
+        assert_eq!(
+            local_step_for_tests(88012, AUDIT_STEP_FULL, 3, 300.0, 100.0, &input_b, &styles_b, &aux_b),
+            AUDIT_STATUS_OK
+        );
+        assert_eq!(row_map()[&11][AUDIT_OUT_W], 50.0);
+
+        // Delta on A changes A's child 11 width to 80; B must keep width 50.
+        let mut upd_a = input_a[64..128].to_vec();
+        put_u32(&mut upd_a, AUDIT_NODE_OFF_STYLE_ID as usize, 3);
+        put_u32(&mut upd_a, AUDIT_NODE_OFF_FLAGS as usize, AUDIT_NODE_FLAG_SET_STYLE | AUDIT_NODE_FLAG_KEEP_PARENT);
+        assert_eq!(
+            local_step_for_tests(88011, AUDIT_STEP_DELTA, 1, 300.0, 100.0, &upd_a, &[], &aux_a),
+            AUDIT_STATUS_OK
+        );
+        assert_eq!(row_map()[&11][AUDIT_OUT_W], 80.0, "A observes its own delta");
+
+        let mut upd_b = input_b[64..128].to_vec();
+        put_u32(&mut upd_b, AUDIT_NODE_OFF_STYLE_ID as usize, 2);
+        put_u32(&mut upd_b, AUDIT_NODE_OFF_FLAGS as usize, AUDIT_NODE_FLAG_SET_STYLE | AUDIT_NODE_FLAG_KEEP_PARENT);
+        assert_eq!(
+            local_step_for_tests(88012, AUDIT_STEP_DELTA, 1, 300.0, 100.0, &upd_b, &[], &aux_b),
+            AUDIT_STATUS_OK
+        );
+        assert_eq!(row_map()[&11][AUDIT_OUT_W], 50.0, "B is unaffected by A's delta");
+        assert_eq!(audit_debug_slot_len(88011), 3);
+        assert_eq!(audit_debug_slot_len(88012), 3);
+
+        // Poison A with a protocol error; B must stay live and keep accepting deltas.
+        let mut bad = input_a[64..128].to_vec();
+        put_u32(&mut bad, 0, 99991);
+        put_u32(&mut bad, AUDIT_NODE_OFF_FLAGS as usize, AUDIT_NODE_FLAG_SET_STYLE | AUDIT_NODE_FLAG_KEEP_PARENT);
+        assert_eq!(
+            local_step_for_tests(88011, AUDIT_STEP_DELTA, 1, 300.0, 100.0, &bad, &[], &aux_a),
+            AUDIT_STATUS_PROTOCOL_ERROR
+        );
+        assert_eq!(
+            local_step_for_tests(88012, AUDIT_STEP_DELTA, 1, 300.0, 100.0, &upd_b, &[], &aux_b),
+            AUDIT_STATUS_OK,
+            "B must not enter awaiting_full because A failed"
+        );
+        assert_eq!(row_map()[&11][AUDIT_OUT_W], 50.0);
+        assert_eq!(
+            local_step_for_tests(88011, AUDIT_STEP_DELTA, 1, 300.0, 100.0, &upd_a, &[], &aux_a),
+            AUDIT_STATUS_RESYNC,
+            "only the poisoned session A awaits Full"
+        );
+
+        // Freeing A removes only A; B survives, then A can be recreated cleanly.
+        audit_session_free(88011);
+        assert_eq!(audit_session_exists(88011), 0);
+        assert_eq!(audit_session_exists(88012), 1);
+        assert_eq!(
+            local_step_for_tests(88012, AUDIT_STEP_DELTA, 1, 300.0, 100.0, &upd_b, &[], &aux_b),
+            AUDIT_STATUS_OK,
+            "B stays usable after A is freed"
+        );
+        assert_eq!(audit_session_new(88011, 300.0, 100.0, 1.0), 0);
+        assert_eq!(
+            local_step_for_tests(88011, AUDIT_STEP_FULL, 3, 300.0, 100.0, &input_a, &styles_a, &aux_a),
+            AUDIT_STATUS_OK
+        );
+        assert_eq!(row_map()[&11][AUDIT_OUT_W], 50.0, "recreated A starts clean without ghost delta state");
+        audit_session_free(88011);
+        audit_session_free(88012);
+    }
+
+    #[test]
+    fn dispose_recreate_with_same_tree_ids_has_no_residue() {
+        let base = audit_session_count();
+        let (input, styles, aux) = flex_fixture();
+        assert_eq!(
+            local_step_for_tests(88021, AUDIT_STEP_FULL, 3, 300.0, 100.0, &input, &styles, &aux),
+            AUDIT_STATUS_OK
+        );
+        assert_eq!(audit_debug_slot_len(88021), 3);
+        audit_session_free(88021);
+        assert_eq!(audit_session_count(), base);
+        assert_eq!(audit_session_exists(88021), 0);
+
+        // Re-mount the same node ids under a fresh session: no stale slots may leak.
+        assert_eq!(
+            local_step_for_tests(88021, AUDIT_STEP_FULL, 3, 300.0, 100.0, &input, &styles, &aux),
+            AUDIT_STATUS_OK
+        );
+        assert_eq!(audit_debug_slot_len(88021), 3);
+        let ids: HashSet<u32> = row_map().keys().copied().collect();
+        assert_eq!(ids, [10u32, 11, 12].into_iter().collect::<HashSet<u32>>());
+        audit_session_free(88021);
+        assert_eq!(audit_session_count(), base);
+    }
+
+    #[test]
+    fn parent_reference_errors_split_resync_and_protocol() {
+        let (input, styles, aux) = flex_fixture();
+        assert_eq!(
+            local_step_for_tests(88031, AUDIT_STEP_FULL, 3, 300.0, 100.0, &input, &styles, &aux),
+            AUDIT_STATUS_OK
+        );
+
+        // PARENT_BY_ID pointing at an unknown kernel node id -> RESYNC(1).
+        let mut by_id = input[64..128].to_vec();
+        put_u32(&mut by_id, 0, 77031);
+        put_i32(&mut by_id, AUDIT_NODE_OFF_PARENT_LOCAL as usize, AUDIT_PARENT_UNCHANGED);
+        put_u32(&mut by_id, AUDIT_NODE_OFF_FLAGS as usize, AUDIT_NODE_FLAG_IS_NEW | AUDIT_NODE_FLAG_PARENT_BY_ID);
+        put_u32(&mut by_id, AUDIT_NODE_OFF_PARENT_NODE_ID as usize, 99993);
+        assert_eq!(
+            local_step_for_tests(88031, AUDIT_STEP_DELTA, 1, 300.0, 100.0, &by_id, &[], &aux),
+            AUDIT_STATUS_RESYNC,
+            "unknown PARENT_BY_ID parent must return RESYNC(1)"
+        );
+        assert_eq!(audit_box_count(), 0);
+        assert_eq!(
+            local_step_for_tests(88031, AUDIT_STEP_FULL, 3, 300.0, 100.0, &input, &styles, &aux),
+            AUDIT_STATUS_OK,
+            "Full recovers after RESYNC"
+        );
+
+        // parent_local out of range (beyond node_count) -> RESYNC(1).
+        let mut oob = input[64..128].to_vec();
+        put_u32(&mut oob, 0, 11);
+        put_i32(&mut oob, AUDIT_NODE_OFF_PARENT_LOCAL as usize, 7);
+        put_u32(&mut oob, AUDIT_NODE_OFF_FLAGS as usize, AUDIT_NODE_FLAG_MOVE);
+        assert_eq!(
+            local_step_for_tests(88031, AUDIT_STEP_DELTA, 1, 300.0, 100.0, &oob, &[], &aux),
+            AUDIT_STATUS_RESYNC,
+            "out-of-range parent_local must return RESYNC(1)"
+        );
+
+        assert_eq!(
+            local_step_for_tests(88031, AUDIT_STEP_FULL, 3, 300.0, 100.0, &input, &styles, &aux),
+            AUDIT_STATUS_OK,
+            "Full recovers after second RESYNC"
+        );
+        // parent_local pointing at itself -> PROTOCOL_ERROR(2) via resolve_slot_of_id.
+        let mut self_parent = input[64..128].to_vec();
+        put_u32(&mut self_parent, 0, 11);
+        put_i32(&mut self_parent, AUDIT_NODE_OFF_PARENT_LOCAL as usize, 0);
+        put_u32(&mut self_parent, AUDIT_NODE_OFF_FLAGS as usize, AUDIT_NODE_FLAG_MOVE);
+        assert_eq!(
+            local_step_for_tests(88031, AUDIT_STEP_DELTA, 1, 300.0, 100.0, &self_parent, &[], &aux),
+            AUDIT_STATUS_PROTOCOL_ERROR,
+            "self-parent local index must return PROTOCOL_ERROR(2)"
+        );
+        audit_session_free(88031);
+    }
+
+    #[test]
+    fn delta_unknown_first_line_style_is_protocol_error() {
+        let (input, styles, aux) = flex_fixture();
+        assert_eq!(
+            local_step_for_tests(88041, AUDIT_STEP_FULL, 3, 300.0, 100.0, &input, &styles, &aux),
+            AUDIT_STATUS_OK
+        );
+        let mut rec = input[64..128].to_vec();
+        put_u32(&mut rec, AUDIT_NODE_OFF_FLAGS as usize, AUDIT_NODE_FLAG_FIRST_LINE | AUDIT_NODE_FLAG_KEEP_PARENT);
+        put_u32(&mut rec, AUDIT_NODE_OFF_FIRST_STYLE_ID as usize, 99995);
+        assert_eq!(
+            local_step_for_tests(88041, AUDIT_STEP_DELTA, 1, 300.0, 100.0, &rec, &[], &aux),
+            AUDIT_STATUS_PROTOCOL_ERROR,
+            "unknown first-line style id must return PROTOCOL_ERROR(2)"
+        );
+        assert_eq!(audit_box_count(), 0);
+        assert_eq!(
+            local_step_for_tests(88041, AUDIT_STEP_DELTA, 1, 300.0, 100.0, &rec, &[], &aux),
+            AUDIT_STATUS_RESYNC,
+            "subsequent Delta must be RESYNC(1) until Full"
+        );
+        assert_eq!(
+            local_step_for_tests(88041, AUDIT_STEP_FULL, 3, 300.0, 100.0, &input, &styles, &aux),
+            AUDIT_STATUS_OK
+        );
+        audit_session_free(88041);
+    }
+
+    #[test]
+    fn text_pool_allocates_per_node_and_reclaims_on_remove_and_set_text() {
+        let text_styles = typed_style_blob(&[
+            (10, &[("display", "block"), ("fontSize", "14px"), ("lineHeight", "20px")]),
+        ]);
+        // Root plus three text leaves. Rust alloc_text_ref is per-record: identical
+        // bundle bytes still allocate distinct refs here (the JS interning layer in
+        // session.mjs is what dedups identical bundles before encoding). Reuse in
+        // Rust is free-list recycling on release.
+        let (input, aux) = encode_nodes(&[
+            NodeSpec { id: 90, parent_local: -1, style_id: 10, flags: 0, order: 0, text: None, advances: None, font_metrics: None, width: None },
+            NodeSpec { id: 91, parent_local: 0, style_id: 10, flags: 0, order: 0, text: Some("abc"), advances: Some(&[10.0, 10.0, 10.0]), font_metrics: Some((14.0, 4.0, 0.0)), width: None },
+            NodeSpec { id: 92, parent_local: 0, style_id: 10, flags: 0, order: 1, text: Some("abc"), advances: Some(&[10.0, 10.0, 10.0]), font_metrics: Some((14.0, 4.0, 0.0)), width: None },
+            NodeSpec { id: 93, parent_local: 0, style_id: 10, flags: 0, order: 2, text: Some("xyz"), advances: Some(&[10.0, 10.0, 10.0]), font_metrics: Some((14.0, 4.0, 0.0)), width: None },
+        ]);
+        assert_eq!(
+            local_step_for_tests(88051, AUDIT_STEP_FULL, 4, 300.0, 100.0, &input, &text_styles, &aux),
+            AUDIT_STATUS_OK
+        );
+        assert_eq!(audit_box_count(), 4);
+        let (r91, r92, text_count) = SESSIONS.with(|s| {
+            let borrowed = s.borrow();
+            let tree = borrowed.get(&88051).unwrap();
+            let r91 = tree.slots[tree.id_to_slot[&91]].as_ref().unwrap().text_ref;
+            let r92 = tree.slots[tree.id_to_slot[&92]].as_ref().unwrap().text_ref;
+            (r91, r92, tree.texts.len())
+        });
+        assert_ne!(r91, r92, "Rust text alloc is per-record, not content-deduped");
+        assert_eq!(text_count, 4, "one text ref per node after Full");
+
+        // Removing leaf 91 reclaims its bundle onto the free list.
+        let mut rem91 = vec![0u8; AUDIT_NODE_STRIDE as usize];
+        put_u32(&mut rem91, 0, 91);
+        put_u32(&mut rem91, AUDIT_NODE_OFF_FLAGS as usize, AUDIT_NODE_FLAG_REMOVE);
+        assert_eq!(
+            local_step_for_tests(88051, AUDIT_STEP_DELTA, 1, 300.0, 100.0, &rem91, &[], &aux),
+            AUDIT_STATUS_OK
+        );
+        assert_eq!(audit_debug_text_count(88051), 3);
+        let recycled = SESSIONS.with(|s| {
+            let borrowed = s.borrow();
+            borrowed.get(&88051).unwrap().free_text_refs.contains(&r91)
+        });
+        assert!(recycled, "released text ref must return to the free list");
+
+        // SetText on 93 ("xyz" -> "abc") recycles the freed ref and releases the old bundle.
+        let (set_input, set_aux) = encode_nodes(&[NodeSpec {
+            id: 93, parent_local: -2, style_id: 10, flags: AUDIT_NODE_FLAG_SET_TEXT | AUDIT_NODE_FLAG_KEEP_PARENT, order: 2,
+            text: Some("abc"), advances: Some(&[10.0, 10.0, 10.0]), font_metrics: Some((14.0, 4.0, 0.0)), width: None,
+        }]);
+        assert_eq!(
+            local_step_for_tests(88051, AUDIT_STEP_DELTA, 1, 300.0, 100.0, &set_input, &[], &set_aux),
+            AUDIT_STATUS_OK
+        );
+        assert_eq!(audit_debug_text_count(88051), 3, "SetText must keep the pool size stable");
+        let r93 = SESSIONS.with(|s| {
+            let borrowed = s.borrow();
+            let tree = borrowed.get(&88051).unwrap();
+            tree.slots[tree.id_to_slot[&93]].as_ref().unwrap().text_ref
+        });
+        assert_eq!(r93, r91, "alloc_text_ref must recycle the freed ref");
+
+        // Removing both remaining text leaves leaves only the root default bundle.
+        for node_id in [92u32, 93] {
+            let mut rem = vec![0u8; AUDIT_NODE_STRIDE as usize];
+            put_u32(&mut rem, 0, node_id);
+            put_u32(&mut rem, AUDIT_NODE_OFF_FLAGS as usize, AUDIT_NODE_FLAG_REMOVE);
+            assert_eq!(
+                local_step_for_tests(88051, AUDIT_STEP_DELTA, 1, 300.0, 100.0, &rem, &[], &aux),
+                AUDIT_STATUS_OK
+            );
+        }
+        assert_eq!(audit_debug_text_count(88051), 1, "only the root default bundle remains");
+        audit_session_free(88051);
+    }
+
+    #[test]
+    fn oversize_claimed_strings_are_rejected_without_panic() {
+        let (input, styles, aux) = flex_fixture();
+        assert_eq!(
+            local_step_for_tests(88061, AUDIT_STEP_FULL, 3, 300.0, 100.0, &input, &styles, &aux),
+            AUDIT_STATUS_OK
+        );
+
+        // Tag claiming a huge length far beyond the aux buffer -> PROTOCOL_ERROR(2), no panic/OOB.
+        let mut bad_tag = input[64..128].to_vec();
+        put_u32(&mut bad_tag, 0, 11);
+        put_u32(&mut bad_tag, AUDIT_NODE_OFF_FLAGS as usize, AUDIT_NODE_FLAG_SET_TAG | AUDIT_NODE_FLAG_KEEP_PARENT);
+        put_u32(&mut bad_tag, AUDIT_NODE_OFF_TAG_OFF as usize, 0);
+        put_u32(&mut bad_tag, AUDIT_NODE_OFF_TAG_LEN as usize, 0x7FFF_FFFF);
+        assert_eq!(
+            local_step_for_tests(88061, AUDIT_STEP_DELTA, 1, 300.0, 100.0, &bad_tag, &[], &aux),
+            AUDIT_STATUS_PROTOCOL_ERROR,
+            "oversize tag length must be rejected as PROTOCOL_ERROR(2)"
+        );
+        assert_eq!(audit_box_count(), 0);
+        assert_eq!(
+            local_step_for_tests(88061, AUDIT_STEP_FULL, 3, 300.0, 100.0, &input, &styles, &aux),
+            AUDIT_STATUS_OK,
+            "Full recovers after oversize tag rejection"
+        );
+
+        // Text bundle whose leading varint claims ~2GiB of text beyond the aux buffer -> 2.
+        let mut bad_aux = Vec::new();
+        write_varint(&mut bad_aux, 0x7FFF_FFFFu32);
+        bad_aux.extend_from_slice(b"short");
+        let mut bad_text = input[64..128].to_vec();
+        put_u32(&mut bad_text, 0, 11);
+        put_u32(&mut bad_text, AUDIT_NODE_OFF_FLAGS as usize, AUDIT_NODE_FLAG_SET_TEXT | AUDIT_NODE_FLAG_KEEP_PARENT);
+        put_u32(&mut bad_text, AUDIT_NODE_OFF_TEXT_INDEX as usize, 0);
+        assert_eq!(
+            local_step_for_tests(88061, AUDIT_STEP_DELTA, 1, 300.0, 100.0, &bad_text, &[], &bad_aux),
+            AUDIT_STATUS_PROTOCOL_ERROR,
+            "oversize claimed text length must be rejected as PROTOCOL_ERROR(2)"
+        );
+        assert_eq!(audit_box_count(), 0);
+        audit_session_free(88061);
+    }
+
+    #[test]
+    fn delta_set_text_with_unregistered_text_payload_is_protocol_error_without_pool_pollution() {
+        // Review P2-1: a SET_TEXT record whose inline text payload was never
+        // registered (here: a dangling aux offset into bytes that are not a
+        // decodable bundle) must be PROTOCOL_ERROR(2), set awaiting_full,
+        // leave boxCount 0, and not half-register the bad bundle into the
+        // text pool. The next Delta answers RESYNC(1) and a valid Full heals.
+        let text_styles = typed_style_blob(&[
+            (20, &[("display", "block"), ("fontSize", "14px"), ("lineHeight", "20px")]),
+        ]);
+        let (input, aux) = encode_nodes(&[
+            NodeSpec { id: 210, parent_local: -1, style_id: 20, flags: 0, order: 0, text: None, advances: None, font_metrics: None, width: None },
+            NodeSpec { id: 211, parent_local: 0, style_id: 20, flags: 0, order: 0, text: Some("hello"), advances: Some(&[10.0, 10.0, 10.0, 10.0, 10.0]), font_metrics: Some((14.0, 4.0, 0.0)), width: None },
+        ]);
+        assert_eq!(
+            local_step_for_tests(88071, AUDIT_STEP_FULL, 2, 300.0, 100.0, &input, &text_styles, &aux),
+            AUDIT_STATUS_OK
+        );
+        assert_eq!(audit_box_count(), 2);
+        let (text_count_before, style_count_before, leaf_ref_before, leaf_text_before) = SESSIONS.with(|s| {
+            let borrowed = s.borrow();
+            let tree = borrowed.get(&88071).unwrap();
+            let leaf_ref = tree.slots[tree.id_to_slot[&211]].as_ref().unwrap().text_ref;
+            let leaf_text = tree.texts.get(&leaf_ref).map(|b| b.text.clone()).unwrap_or_default();
+            (tree.texts.len(), tree.styles.len(), leaf_ref, leaf_text)
+        });
+        assert_eq!(leaf_text_before, "hello");
+        assert_eq!(text_count_before, 2, "root default bundle + hello leaf bundle");
+
+        // SET_TEXT on 211 pointing at aux bytes that are not a bundle: the
+        // leading varint claims ~2GiB of text, so decode fails before any
+        // alloc_text_ref can register the payload.
+        let mut bad_aux = Vec::new();
+        write_varint(&mut bad_aux, 0x7FFF_FFFFu32);
+        bad_aux.extend_from_slice(b"short");
+        let mut bad = vec![0u8; AUDIT_NODE_STRIDE as usize];
+        put_u32(&mut bad, 0, 211);
+        put_i32(&mut bad, AUDIT_NODE_OFF_PARENT_LOCAL as usize, AUDIT_PARENT_UNCHANGED);
+        put_u32(&mut bad, AUDIT_NODE_OFF_STYLE_ID as usize, 20);
+        put_u32(&mut bad, AUDIT_NODE_OFF_FLAGS as usize, AUDIT_NODE_FLAG_SET_TEXT | AUDIT_NODE_FLAG_KEEP_PARENT);
+        put_u32(&mut bad, AUDIT_NODE_OFF_TEXT_INDEX as usize, 0);
+        assert_eq!(
+            local_step_for_tests(88071, AUDIT_STEP_DELTA, 1, 300.0, 100.0, &bad, &[], &bad_aux),
+            AUDIT_STATUS_PROTOCOL_ERROR,
+            "SET_TEXT with unregistered/undecodable text payload must return PROTOCOL_ERROR(2)"
+        );
+        assert_eq!(audit_box_count(), 0);
+        assert_eq!(audit_status(), AUDIT_STATUS_PROTOCOL_ERROR);
+        assert_eq!(
+            audit_debug_text_count(88071), text_count_before as u32,
+            "failed Delta must not half-register the bad bundle (text pool unchanged)"
+        );
+        let (text_count_after, style_count_after, leaf_ref_after, leaf_text_after, awaiting) = SESSIONS.with(|s| {
+            let borrowed = s.borrow();
+            let tree = borrowed.get(&88071).unwrap();
+            let leaf_ref = tree.slots[tree.id_to_slot[&211]].as_ref().unwrap().text_ref;
+            let leaf_text = tree.texts.get(&leaf_ref).map(|b| b.text.clone()).unwrap_or_default();
+            (tree.texts.len(), tree.styles.len(), leaf_ref, leaf_text, tree.awaiting_full)
+        });
+        assert_eq!(text_count_after, text_count_before, "text pool size must be unchanged after refusal");
+        assert_eq!(style_count_after, style_count_before, "style pool must be unchanged after refusal");
+        assert_eq!(leaf_ref_after, leaf_ref_before, "leaf text_ref must be unchanged after refusal");
+        assert_eq!(leaf_text_after, "hello", "leaf bundle must be unchanged after refusal");
+        assert!(awaiting, "protocol error must set awaiting_full");
+
+        // Next Delta is RESYNC(1) (awaiting_full), then a valid Full recovers
+        // with the same pools and the restored leaf text.
+        let mut good = vec![0u8; AUDIT_NODE_STRIDE as usize];
+        put_u32(&mut good, 0, 211);
+        put_i32(&mut good, AUDIT_NODE_OFF_PARENT_LOCAL as usize, AUDIT_PARENT_UNCHANGED);
+        put_u32(&mut good, AUDIT_NODE_OFF_STYLE_ID as usize, 20);
+        put_u32(&mut good, AUDIT_NODE_OFF_FLAGS as usize, AUDIT_NODE_FLAG_SET_STYLE | AUDIT_NODE_FLAG_KEEP_PARENT);
+        assert_eq!(
+            local_step_for_tests(88071, AUDIT_STEP_DELTA, 1, 300.0, 100.0, &good, &[], &aux),
+            AUDIT_STATUS_RESYNC,
+            "Delta after protocol error must answer RESYNC(1) while awaiting_full"
+        );
+        assert_eq!(audit_box_count(), 0);
+        assert_eq!(
+            local_step_for_tests(88071, AUDIT_STEP_FULL, 2, 300.0, 100.0, &input, &text_styles, &aux),
+            AUDIT_STATUS_OK,
+            "valid Full must recover after unregistered-text rejection"
+        );
+        assert_eq!(audit_box_count(), 2);
+        assert_eq!(audit_debug_text_count(88071), text_count_before as u32);
+        audit_session_free(88071);
+        assert_eq!(audit_debug_text_count(88071), 0);
+    }
 }

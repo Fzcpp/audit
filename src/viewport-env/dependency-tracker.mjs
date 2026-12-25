@@ -17,6 +17,28 @@ import {
 
 const VP_GEOM_MASK = ENV_W | ENV_H | ENV_DPR | ENV_ORIENTATION | ENV_ASPECT;
 
+const ENV_BIT_LIST = [
+  ENV_W,
+  ENV_H,
+  ENV_DPR,
+  ENV_ROOT_PX,
+  ENV_HOVER,
+  ENV_POINTER,
+  ENV_REDUCED_MOTION,
+  ENV_ORIENTATION,
+  ENV_ASPECT,
+  ENV_COLOR_GAMUT,
+  ENV_COLOR_SCHEME,
+];
+
+function maskBits(mask) {
+  const bits = [];
+  for (const bit of ENV_BIT_LIST) {
+    if (mask & bit) bits.push(bit);
+  }
+  return bits;
+}
+
 function hasOwn(obj, key) {
   return obj != null && Object.prototype.hasOwnProperty.call(obj, key);
 }
@@ -152,6 +174,42 @@ export class EnvDependencyRegistry {
     this.schedulerBinding = null;
     this.onEnvChange = typeof opts.onEnvChange === 'function' ? opts.onEnvChange : null;
     this.lastResult = null;
+    this._bitIndex = new Map();
+    for (const bit of ENV_BIT_LIST) this._bitIndex.set(bit, new Set());
+    this._stats = { evaluateCalls: 0, flipChecks: 0, affectedCount: 0, lastChangedBits: 0 };
+  }
+
+  _indexEntry(entry) {
+    for (const bit of maskBits(entry.envMask)) this._bitIndex.get(bit)?.add(entry.templateId);
+  }
+
+  _unindexEntry(entry) {
+    for (const bit of maskBits(entry.envMask)) this._bitIndex.get(bit)?.delete(entry.templateId);
+  }
+
+  _removeInstanceFromTemplateIndex(info) {
+    const set = this._templateInstances.get(info.templateId);
+    if (!set) return;
+    set.delete(info.instanceId);
+    if (set.size === 0) this._templateInstances.delete(info.templateId);
+  }
+
+  _candidatesForBits(changedBits) {
+    const out = new Set();
+    for (const bit of maskBits(changedBits)) {
+      const set = this._bitIndex.get(bit);
+      if (!set) continue;
+      for (const templateId of set) out.add(templateId);
+    }
+    return out;
+  }
+
+  getStats() {
+    return { ...this._stats };
+  }
+
+  resetStats() {
+    this._stats = { evaluateCalls: 0, flipChecks: 0, affectedCount: 0, lastChangedBits: 0 };
   }
 
   get env() {
@@ -174,41 +232,49 @@ export class EnvDependencyRegistry {
     const usesRootPx = Boolean(opts.usesRootPx ?? opts.dependsOnRootPx ?? false);
     const usesDpr = Boolean(opts.usesDpr ?? opts.dependsOnDpr ?? false);
 
+    const extraMask = (() => {
+      let mask = 0;
+      if (opts.envMask !== undefined && Number.isFinite(Number(opts.envMask))) mask |= Number(opts.envMask);
+      if (opts.usesWidth === true || opts.dependsOnWidth === true) mask |= ENV_W;
+      if (opts.usesHeight === true || opts.dependsOnHeight === true) mask |= ENV_H;
+      if (opts.usesViewport === true || opts.dependsOnViewport === true) mask |= (ENV_W | ENV_H);
+      return mask;
+    })();
+
     const existing = this.templates.get(templateId);
-    if (existing && existing.usesRootPx === usesRootPx && existing.usesDpr === usesDpr) {
-      const sameQueries = existing.mediaQueries.length === mediaQueries.length
-        && existing.mediaQueries.every((q, i) => q === mediaQueries[i]);
-      if (sameQueries) return existing.record;
+    if (existing
+      && existing.usesRootPx === usesRootPx
+      && existing.usesDpr === usesDpr
+      && existing._extraMask === extraMask
+      && existing.mediaQueries.length === mediaQueries.length
+      && existing.mediaQueries.every((q, i) => q === mediaQueries[i])) {
+      return existing.record;
     }
 
     const compiledQueries = mediaQueries.map((q) => compileMediaQuery(q));
     const entry = buildCompiledEntry(templateId, mediaQueries, usesRootPx, usesDpr, compiledQueries);
-    if (opts.envMask !== undefined && Number.isFinite(Number(opts.envMask))) {
-      const explicit = Number(opts.envMask);
-      entry.envMask |= explicit;
-      entry.layoutEnvMask |= explicit;
+    entry._extraMask = extraMask;
+    if (extraMask) {
+      entry.envMask |= extraMask;
+      entry.layoutEnvMask |= extraMask;
     }
-    if (opts.usesWidth === true || opts.dependsOnWidth === true) {
-      entry.envMask |= ENV_W;
-      entry.layoutEnvMask |= ENV_W;
-    }
-    if (opts.usesHeight === true || opts.dependsOnHeight === true) {
-      entry.envMask |= ENV_H;
-      entry.layoutEnvMask |= ENV_H;
-    }
-    if (opts.usesViewport === true || opts.dependsOnViewport === true) {
-      entry.envMask |= (ENV_W | ENV_H);
-      entry.layoutEnvMask |= (ENV_W | ENV_H);
-    }
+    if (extraMask & ENV_W) entry.dependencies = [...new Set([...entry.dependencies, 'width'])];
+    if (extraMask & ENV_H) entry.dependencies = [...new Set([...entry.dependencies, 'height'])];
+    if (extraMask & ENV_DPR) entry.dependencies = [...new Set([...entry.dependencies, 'dpr'])];
+    if (extraMask & ENV_ROOT_PX) entry.dependencies = [...new Set([...entry.dependencies, 'rootPx'])];
 
     const record = makePublicRecord(entry, this.envState);
     entry.record = record;
+    if (existing) this._unindexEntry(existing);
     this.templates.set(templateId, entry);
+    this._indexEntry(entry);
     this._syncInstancesWithTemplate(templateId);
     return record;
   }
 
   unregisterTemplate(templateId) {
+    const entry = this.templates.get(templateId);
+    if (entry) this._unindexEntry(entry);
     const had = this.templates.delete(templateId);
     const set = this._templateInstances.get(templateId);
     if (set) {
@@ -244,6 +310,10 @@ export class EnvDependencyRegistry {
       throw new Error(`registerInstance: unknown templateId ${String(templateId)}`);
     }
     const deps = describeInstanceDeps(spec);
+    const previous = this.instances.get(instanceId);
+    if (previous && previous.templateId !== templateId) {
+      this._removeInstanceFromTemplateIndex(previous);
+    }
     const info = {
       instanceId,
       templateId,
@@ -267,11 +337,7 @@ export class EnvDependencyRegistry {
     const info = this.instances.get(instanceId);
     if (!info) return false;
     this.instances.delete(instanceId);
-    const set = this._templateInstances.get(info.templateId);
-    if (set) {
-      set.delete(instanceId);
-      if (set.size === 0) this._templateInstances.delete(info.templateId);
-    }
+    this._removeInstanceFromTemplateIndex(info);
     return true;
   }
 
@@ -366,31 +432,50 @@ export class EnvDependencyRegistry {
   applyEnvChange(nextEnvPartial = {}, options = {}) {
     const opts = options && typeof options === 'object' ? options : {};
     const prevSnapshot = this.envState.snapshot();
+    const envCapture = typeof this.envState._captureState === 'function'
+      ? this.envState._captureState()
+      : null;
 
-    const prepared = [];
-    for (const entry of this.templates.values()) {
-      prepared.push({
-        entry,
-        prevMatches: entry.currentMatches ? entry.currentMatches.slice() : entry.compiledQueries.map((c) => Boolean(c.evaluate(prevSnapshot))),
-      });
-    }
-
+    try {
     this._applyPartialToEnv(nextEnvPartial);
+    } catch (error) {
+      if (envCapture && typeof this.envState._restoreState === 'function') {
+        this.envState._restoreState(envCapture);
+      }
+      throw error;
+    }
     const nextSnapshot = this.envState.snapshot();
     const changedEnvBits = this._computeChangedBits(prevSnapshot, nextSnapshot);
+    this._stats.lastChangedBits = changedEnvBits;
 
+    const candidateIds = this._candidatesForBits(changedEnvBits);
     const affectedTemplateIds = [];
     const mediaFlips = [];
     let unaffectedCount = 0;
-    const flipsByTemplate = new Map();
     const affectedSet = new Set();
+    const prepared = [];
+    const itemByTemplate = new Map();
 
-    for (const item of prepared) {
-      const { entry } = item;
-      const nextMatches = entry.compiledQueries.map((c) => Boolean(c.evaluate(this.envState)));
+    for (const entry of this.templates.values()) {
+      const isCandidate = candidateIds.has(entry.templateId);
+      const item = { entry, affected: false, templateFlips: [], maskHit: false, layoutHit: false };
+      prepared.push(item);
+      itemByTemplate.set(entry.templateId, item);
+      if (!isCandidate) {
+        unaffectedCount += 1;
+        continue;
+      }
+      const prevMatches = entry.currentMatches
+        ? entry.currentMatches.slice()
+        : entry.compiledQueries.map((c) => Boolean(c.evaluate(prevSnapshot)));
+      const nextMatches = entry.compiledQueries.map((c) => {
+        this._stats.evaluateCalls += 1;
+        return Boolean(c.evaluate(this.envState));
+      });
+      this._stats.flipChecks += nextMatches.length;
       const templateFlips = [];
       for (let i = 0; i < entry.compiledQueries.length; i += 1) {
-        const from = item.prevMatches[i];
+        const from = prevMatches[i];
         const to = nextMatches[i];
         if (from !== to) {
           const flip = { templateId: entry.templateId, query: entry.mediaQueries[i], from, to };
@@ -405,11 +490,9 @@ export class EnvDependencyRegistry {
           entry.record.matchMedia[i].matches = nextMatches[i];
         }
       }
-
       const maskHit = (changedEnvBits & entry.envMask) !== 0;
       const layoutHit = (changedEnvBits & entry.layoutEnvMask) !== 0;
       const affected = templateFlips.length > 0 || layoutHit;
-      flipsByTemplate.set(entry.templateId, templateFlips);
       if (affected) {
         affectedTemplateIds.push(entry.templateId);
         affectedSet.add(entry.templateId);
@@ -421,13 +504,13 @@ export class EnvDependencyRegistry {
       item.layoutHit = layoutHit;
       item.templateFlips = templateFlips;
     }
+    this._stats.affectedCount = affectedTemplateIds.length;
 
     const templateActions = [];
     for (const item of prepared) {
       templateActions.push(this._makeTemplateAction(item.entry, item.affected, item.templateFlips, changedEnvBits, nextSnapshot, prevSnapshot));
     }
 
-    const itemByTemplate = new Map(prepared.map((p) => [p.entry.templateId, p]));
     const instanceActions = [];
     for (const info of this.instances.values()) {
       const tplItem = itemByTemplate.get(info.templateId);

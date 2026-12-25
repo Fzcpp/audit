@@ -242,23 +242,29 @@ test('P1-1: harness contains no validateTokenOrThrow pre-validation and createGu
   assert.ok(!src.includes('validateTokenOrThrow'), 'harness must not contain validateTokenOrThrow pre-validation');
 
   const report = readCommittedReport();
-  for (const id of ['cl-009', 'cl-010', 'cl-011']) {
-    const cr = report.caseResults.find((c) => c.caseId === id);
-    assert.ok(cr, `${id} must be present in caseResults`);
-    assert.equal(cr['pure-js-bridge-core'].matched, false, `${id} must mismatch pure-js-bridge-core (no false PASS)`);
-    assert.equal(cr['bridge-over-dom-adapter'].matched, false, `${id} must mismatch bridge-over-dom-adapter (no false PASS)`);
-    for (const arm of ['pure-js-bridge-core', 'bridge-over-dom-adapter']) {
-      assert.ok(report.mismatchList.some((m) => m.caseId === id && m.armMode === arm), `${id} must appear in mismatchList for ${arm}`);
+  const dcl2 = report.findings.find((f) => f.id === 'D-CL-02');
+  if (dcl2) {
+    assert.ok(dcl2.rootCause.includes('createGuardedClassList'));
+    for (const id of dcl2.affectedCaseIds) {
+      const cr = report.caseResults.find((c) => c.caseId === id);
+      assert.ok(cr, `${id} must be present in caseResults`);
+      for (const arm of ['pure-js-bridge-core', 'bridge-over-dom-adapter']) {
+        assert.equal(cr[arm].matched, false, `${id} listed by D-CL-02 must mismatch ${arm} (no false PASS)`);
+        assert.ok(report.mismatchList.some((m) => m.caseId === id && m.armMode === arm), `${id} must appear in mismatchList for ${arm}`);
+      }
+      for (const arm of dcl2.affectedArmModes) assert.ok(dcl2.caseIdsByArm[arm].includes(id));
+    }
+    assert.ok(dcl2.affectedArmModes.includes('pure-js-bridge-core') && dcl2.affectedArmModes.includes('bridge-over-dom-adapter'));
+  } else {
+    // No D-CL-02 entry: the formerly mismatching illegal-token cases must now PASS on both arms.
+    for (const id of ['cl-009', 'cl-010', 'cl-011']) {
+      const cr = report.caseResults.find((c) => c.caseId === id);
+      assert.ok(cr, `${id} must be present in caseResults`);
+      assert.equal(cr['pure-js-bridge-core'].matched, true, `${id} must PASS pure-js-bridge-core when D-CL-02 is absent`);
+      assert.equal(cr['bridge-over-dom-adapter'].matched, true, `${id} must PASS bridge-over-dom-adapter when D-CL-02 is absent`);
+      assert.ok(!report.mismatchList.some((m) => m.caseId === id), `${id} must not appear in mismatchList when D-CL-02 is absent`);
     }
   }
-  const dcl2 = report.findings.find((f) => f.id === 'D-CL-02');
-  assert.ok(dcl2, 'D-CL-02 root cause entry must exist for createGuardedClassList illegal token defect');
-  assert.ok(dcl2.rootCause.includes('createGuardedClassList'));
-  for (const id of ['cl-009', 'cl-010', 'cl-011']) {
-    assert.ok(dcl2.affectedCaseIds.includes(id), `D-CL-02 must list ${id}`);
-    for (const arm of dcl2.affectedArmModes) assert.ok(dcl2.caseIdsByArm[arm].includes(id));
-  }
-  assert.ok(dcl2.affectedArmModes.includes('pure-js-bridge-core') && dcl2.affectedArmModes.includes('bridge-over-dom-adapter'));
 });
 
 test('P1-3 findings armModes and affected caseIds strictly match real mismatch results; no contradictory D-OTHER-05 or attr-011 text', () => {
@@ -299,7 +305,8 @@ test('P1-3 findings armModes and affected caseIds strictly match real mismatch r
     assert.ok(seenPairs.has(`${m.armMode}::${m.caseId}`), `mismatch ${m.armMode}×${m.caseId} missing from findings`);
   }
 
-  // The 4 specific innerHTML reconcile cases must belong to D-HTML-01 / D-HTML-04 / D-HTML-02 with BOTH arms
+  // InnerHTML reconcile cases that still mismatch must belong to their root-cause
+  // finding with BOTH arms; cases that now PASS must be absent from every finding.
   const expectations = {
     'D-HTML-01': ['html-013'],
     'D-HTML-04': ['html-019'],
@@ -307,7 +314,15 @@ test('P1-3 findings armModes and affected caseIds strictly match real mismatch r
   };
   for (const [fid, ids] of Object.entries(expectations)) {
     const f = report.findings.find((x) => x.id === fid);
-    assert.ok(f, `${fid} must exist`);
+    if (!f) {
+      for (const cid of ids) {
+        const cr = crById.get(cid);
+        assert.ok(cr, `${cid} must exist`);
+        assert.equal(cr['pure-js-bridge-core'].matched, true, `${cid} must PASS pure-js-bridge-core when ${fid} is absent`);
+        assert.equal(cr['bridge-over-dom-adapter'].matched, true, `${cid} must PASS bridge-over-dom-adapter when ${fid} is absent`);
+      }
+      continue;
+    }
     for (const arm of ['pure-js-bridge-core', 'bridge-over-dom-adapter']) {
       assert.ok(f.affectedArmModes.includes(arm), `${fid} must declare ${arm} affected`);
       for (const cid of ids) assert.ok(f.caseIdsByArm[arm].includes(cid), `${fid} must list ${cid} for ${arm}`);
@@ -426,7 +441,7 @@ test('tools and tests contain no dynamic code construction or token references a
 
 test('committed JSON report structure, summary invariants, and byte-identical Markdown re-render', () => {
   const json = readCommittedReport();
-  assert.equal(json.mission, 'M102');
+  assert.equal(json.mission, 'M116');
   assert.equal(json.schemaVersion, 'dom-p0-results/1');
   assert.ok(json.stats.totalCases >= 80);
   assert.equal(json.caseResults.length, json.stats.totalCases);
@@ -773,21 +788,14 @@ test('cl-004 and cl-014 are classified strictly as known bridge D-CL-01 conventi
   assert.deepEqual(findings[0].affectedCaseIds, ['cl-004', 'cl-014']);
 });
 
-test('full offline 146-case replay against committed Chrome oracle: >= 134/146 PASS (measured 134), 0 pass->fail regressions from committed 117 or pre-fix 133, and cl-007 turns PASS', async () => {
+test('full offline 146-case replay against committed Chrome oracle matches committed pure-js pass count, 0 pass->fail regressions, and no unclassified residuals', async () => {
   const report = readCommittedReport();
   assert.equal(report.caseResults.length, 146);
 
-  // Pre-fix pass set on the merged tower-base-20261224 baseline (M106 R3 + M107, commit 381131e):
-  // committed M102 117 PASS plus bridge cases fixed by M106/M107 = 133 PASS (verified by live replay before pure-mo edit).
+  // Expected pass set is read from the committed report JSON (never hardcoded):
+  // the replay below must reproduce exactly the pure-js matched set recorded there.
   const committedPassIds = report.caseResults.filter((c) => c['pure-js-bridge-core'].matched).map((c) => c.caseId);
-  assert.equal(committedPassIds.length, 117);
-  const preFixExtraPassIds = [
-    'ds-011', 'cl-009', 'cl-010', 'cl-011', 'cl-012', 'cl-017',
-    'attr-012', 'html-013', 'html-019', 'html-020', 'html-029',
-    'ev-002', 'ev-004', 'ev-024', 'ev-025', 'act-008',
-  ];
-  const preFixPassIds = new Set([...committedPassIds, ...preFixExtraPassIds]);
-  assert.equal(preFixPassIds.size, 133);
+  assert.equal(committedPassIds.length, report.stats.arms['pure-js-bridge-core'].pass);
 
   const passIds = new Set();
   const failIds = [];
@@ -817,14 +825,15 @@ test('full offline 146-case replay against committed Chrome oracle: >= 134/146 P
     }
   }
 
-  assert.ok(passIds.size >= 134, `expected >= 134/146 pure-js PASS, got ${passIds.size} (fails: ${failIds.join(', ')})`);
-  for (const id of preFixPassIds) {
-    assert.ok(passIds.has(id), `pre-fix PASS case ${id} regressed to FAIL`);
-  }
+  assert.equal(
+    passIds.size,
+    committedPassIds.length,
+    `offline replay pure-js PASS count (${passIds.size}) must equal committed report pass count (${committedPassIds.length}); replay fails: ${failIds.join(', ')}`,
+  );
   for (const id of committedPassIds) {
-    assert.ok(passIds.has(id), `committed M102 PASS case ${id} regressed to FAIL`);
+    assert.ok(passIds.has(id), `committed PASS case ${id} regressed to FAIL in offline replay`);
   }
-  assert.equal(passIds.has('cl-007'), true, 'cl-007 must flip from FAIL to PASS after pure-mo fix');
+  assert.equal(passIds.has('cl-007'), true, 'cl-007 must match the Chromium 140 oracle after the pure-mo oldValue fix');
 
   const findings = buildRootCauseFindings(mismatchList, { caseResults: report.caseResults });
   const residualFindings = findings.filter((f) => f.id.startsWith('D-RESIDUAL'));

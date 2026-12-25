@@ -1,0 +1,2403 @@
+{
+  "schemaVersion": "wx-package-matrix/1",
+  "generatedAt": "2026-12-25T01:27:05.487Z",
+  "generatedBy": "audit/tools/wx-package-gate/run-matrix.mjs (script-computed; numbers must not be hand-edited)",
+  "artifactKind": "Web site directory (games/<id>/site), NOT a real WX developer-tools package. No game.json/app.json manifest exists in any Web artifact, so every file is attributed to the main package. Volumes are trial estimates under WX limits; they do NOT constitute a real-device subpackage gate pass.",
+  "gamesRoot": "D:/Projects2027/lowpoly-game/games",
+  "limits": {
+    "mainBytes": 4194304,
+    "totalBytes": 31457280,
+    "subpackageBytes": 4194304,
+    "independentSubpackageBytes": 4194304
+  },
+  "summary": {
+    "gamesRequested": 9,
+    "gamesMeasured": 9,
+    "gamesPass": 9,
+    "gamesFail": 0,
+    "failingGameIds": [],
+    "extraMeasured": [
+      {
+        "gameId": "switch-lab",
+        "pass": false,
+        "mainBytes": 5385453
+      }
+    ],
+    "pendingMissingArtifact": []
+  },
+  "rows": [
+    {
+      "gameId": "boxhead",
+      "scope": "game",
+      "status": "measured",
+      "siteDir": "D:\\Projects2027\\lowpoly-game\\games\\boxhead\\site",
+      "manifestFound": false,
+      "mainBytes": 1682313,
+      "mainMiB": 1.604,
+      "totalBytes": 1682313,
+      "totalMiB": 1.604,
+      "mainGzipBytes": 467507,
+      "gzipEstimate": {
+        "performed": true,
+        "estimatedFileCount": 63,
+        "method": "gzip level 9, per-file, mtime=0 (deterministic trial estimate)",
+        "totalGzipBytes": 467507,
+        "byExtension": [
+          {
+            "ext": ".js",
+            "gzipBytes": 259770,
+            "fileCount": 6
+          },
+          {
+            "ext": ".mp3",
+            "gzipBytes": 157852,
+            "fileCount": 26
+          },
+          {
+            "ext": ".json",
+            "gzipBytes": 20045,
+            "fileCount": 21
+          },
+          {
+            "ext": ".glb",
+            "gzipBytes": 12326,
+            "fileCount": 6
+          },
+          {
+            "ext": ".css",
+            "gzipBytes": 9598,
+            "fileCount": 1
+          },
+          {
+            "ext": ".html",
+            "gzipBytes": 7896,
+            "fileCount": 2
+          },
+          {
+            "ext": "(no-ext)",
+            "gzipBytes": 20,
+            "fileCount": 1
+          }
+        ],
+        "note": "Informational only. Official WX package limits are judged on uncompressed byte sums; this estimate only exposes compressed-vs-uncompressed divergence."
+      },
+      "pass": true,
+      "exitCode": 0,
+      "verdict": "PASS",
+      "failures": [],
+      "warnings": [],
+      "webArtifactObservations": [
+        {
+          "code": "WEB_ARTIFACT_NO_WX_MANIFEST",
+          "level": "info",
+          "message": "Directory contains a Web entrypoint (game.html/index.html) but no game.json/app.json manifest: every file is attributed to the main package by default. This is a Web site trial estimate, not a real WX packaging result; subpackage attribution requires a manifest declaring subpackages[].root."
+        }
+      ],
+      "fileCount": 63,
+      "topFile": {
+        "path": "demo/game-demo.js",
+        "bytes": 1183376,
+        "kind": "js"
+      },
+      "topFiles": [
+        {
+          "path": "demo/game-demo.js",
+          "bytes": 1183376,
+          "ext": ".js",
+          "kind": "js",
+          "ownerType": "main",
+          "subpackageRoot": null,
+          "subpackageName": null
+        },
+        {
+          "path": "ui/game.css",
+          "bytes": 41308,
+          "ext": ".css",
+          "kind": "web-markup",
+          "ownerType": "main",
+          "subpackageRoot": null,
+          "subpackageName": null
+        },
+        {
+          "path": "ui/core.js",
+          "bytes": 26669,
+          "ext": ".js",
+          "kind": "js",
+          "ownerType": "main",
+          "subpackageRoot": null,
+          "subpackageName": null
+        },
+        {
+          "path": "assets/sounds/543_Creature.Zombie.Ambience.2.wav.mp3",
+          "bytes": 23736,
+          "ext": ".mp3",
+          "kind": "audio",
+          "ownerType": "main",
+          "subpackageRoot": null,
+          "subpackageName": null
+        },
+        {
+          "path": "assets/sounds/563_World.End.wav.mp3",
+          "bytes": 22620,
+          "ext": ".mp3",
+          "kind": "audio",
+          "ownerType": "main",
+          "subpackageRoot": null,
+          "subpackageName": null
+        }
+      ],
+      "byKind": [
+        {
+          "kind": "js",
+          "bytes": 1264295,
+          "fileCount": 6
+        },
+        {
+          "kind": "audio",
+          "bytes": 167186,
+          "fileCount": 26
+        },
+        {
+          "kind": "data",
+          "bytes": 126838,
+          "fileCount": 21
+        },
+        {
+          "kind": "web-markup",
+          "bytes": 70690,
+          "fileCount": 3
+        },
+        {
+          "kind": "model",
+          "bytes": 53304,
+          "fileCount": 6
+        },
+        {
+          "kind": "other",
+          "bytes": 0,
+          "fileCount": 1
+        }
+      ],
+      "byExtensionTop": [
+        {
+          "ext": ".js",
+          "bytes": 1264295,
+          "fileCount": 6,
+          "kinds": {
+            "js": 1264295
+          }
+        },
+        {
+          "ext": ".mp3",
+          "bytes": 167186,
+          "fileCount": 26,
+          "kinds": {
+            "audio": 167186
+          }
+        },
+        {
+          "ext": ".json",
+          "bytes": 126838,
+          "fileCount": 21,
+          "kinds": {
+            "data": 126838
+          }
+        },
+        {
+          "ext": ".glb",
+          "bytes": 53304,
+          "fileCount": 6,
+          "kinds": {
+            "model": 53304
+          }
+        },
+        {
+          "ext": ".css",
+          "bytes": 41308,
+          "fileCount": 1,
+          "kinds": {
+            "web-markup": 41308
+          }
+        },
+        {
+          "ext": ".html",
+          "bytes": 29382,
+          "fileCount": 2,
+          "kinds": {
+            "web-markup": 29382
+          }
+        }
+      ],
+      "gzipByExtensionTop": [
+        {
+          "ext": ".js",
+          "gzipBytes": 259770,
+          "fileCount": 6
+        },
+        {
+          "ext": ".mp3",
+          "gzipBytes": 157852,
+          "fileCount": 26
+        },
+        {
+          "ext": ".json",
+          "gzipBytes": 20045,
+          "fileCount": 21
+        },
+        {
+          "ext": ".glb",
+          "gzipBytes": 12326,
+          "fileCount": 6
+        },
+        {
+          "ext": ".css",
+          "gzipBytes": 9598,
+          "fileCount": 1
+        },
+        {
+          "ext": ".html",
+          "gzipBytes": 7896,
+          "fileCount": 2
+        }
+      ],
+      "js": {
+        "fileCount": 6,
+        "totalBytes": 1264295,
+        "inMainBytes": 1264295
+      },
+      "air1": {
+        "fileCount": 0,
+        "totalBytes": 0
+      },
+      "sourceMaps": {
+        "fileCount": 0,
+        "totalBytes": 0,
+        "files": []
+      },
+      "subpackages": [],
+      "independentReferences": {
+        "performed": true,
+        "checkedJsFiles": 0,
+        "violationCount": 0,
+        "violations": []
+      }
+    },
+    {
+      "gameId": "brick-breaker",
+      "scope": "game",
+      "status": "measured",
+      "siteDir": "D:\\Projects2027\\lowpoly-game\\games\\brick-breaker\\site",
+      "manifestFound": false,
+      "mainBytes": 188656,
+      "mainMiB": 0.18,
+      "totalBytes": 188656,
+      "totalMiB": 0.18,
+      "mainGzipBytes": 43572,
+      "gzipEstimate": {
+        "performed": true,
+        "estimatedFileCount": 4,
+        "method": "gzip level 9, per-file, mtime=0 (deterministic trial estimate)",
+        "totalGzipBytes": 43572,
+        "byExtension": [
+          {
+            "ext": ".js",
+            "gzipBytes": 32992,
+            "fileCount": 1
+          },
+          {
+            "ext": ".css",
+            "gzipBytes": 5955,
+            "fileCount": 1
+          },
+          {
+            "ext": ".html",
+            "gzipBytes": 4605,
+            "fileCount": 1
+          },
+          {
+            "ext": "(no-ext)",
+            "gzipBytes": 20,
+            "fileCount": 1
+          }
+        ],
+        "note": "Informational only. Official WX package limits are judged on uncompressed byte sums; this estimate only exposes compressed-vs-uncompressed divergence."
+      },
+      "pass": true,
+      "exitCode": 0,
+      "verdict": "PASS",
+      "failures": [],
+      "warnings": [],
+      "webArtifactObservations": [
+        {
+          "code": "WEB_ARTIFACT_NO_WX_MANIFEST",
+          "level": "info",
+          "message": "Directory contains a Web entrypoint (game.html/index.html) but no game.json/app.json manifest: every file is attributed to the main package by default. This is a Web site trial estimate, not a real WX packaging result; subpackage attribution requires a manifest declaring subpackages[].root."
+        }
+      ],
+      "fileCount": 4,
+      "topFile": {
+        "path": "game.js",
+        "bytes": 144804,
+        "kind": "js"
+      },
+      "topFiles": [
+        {
+          "path": "game.js",
+          "bytes": 144804,
+          "ext": ".js",
+          "kind": "js",
+          "ownerType": "main",
+          "subpackageRoot": null,
+          "subpackageName": null
+        },
+        {
+          "path": "styles.css",
+          "bytes": 27091,
+          "ext": ".css",
+          "kind": "web-markup",
+          "ownerType": "main",
+          "subpackageRoot": null,
+          "subpackageName": null
+        },
+        {
+          "path": "index.html",
+          "bytes": 16761,
+          "ext": ".html",
+          "kind": "web-markup",
+          "ownerType": "main",
+          "subpackageRoot": null,
+          "subpackageName": null
+        },
+        {
+          "path": ".nojekyll",
+          "bytes": 0,
+          "ext": "(no-ext)",
+          "kind": "other",
+          "ownerType": "main",
+          "subpackageRoot": null,
+          "subpackageName": null
+        }
+      ],
+      "byKind": [
+        {
+          "kind": "js",
+          "bytes": 144804,
+          "fileCount": 1
+        },
+        {
+          "kind": "web-markup",
+          "bytes": 43852,
+          "fileCount": 2
+        },
+        {
+          "kind": "other",
+          "bytes": 0,
+          "fileCount": 1
+        }
+      ],
+      "byExtensionTop": [
+        {
+          "ext": ".js",
+          "bytes": 144804,
+          "fileCount": 1,
+          "kinds": {
+            "js": 144804
+          }
+        },
+        {
+          "ext": ".css",
+          "bytes": 27091,
+          "fileCount": 1,
+          "kinds": {
+            "web-markup": 27091
+          }
+        },
+        {
+          "ext": ".html",
+          "bytes": 16761,
+          "fileCount": 1,
+          "kinds": {
+            "web-markup": 16761
+          }
+        },
+        {
+          "ext": "(no-ext)",
+          "bytes": 0,
+          "fileCount": 1,
+          "kinds": {
+            "other": 0
+          }
+        }
+      ],
+      "gzipByExtensionTop": [
+        {
+          "ext": ".js",
+          "gzipBytes": 32992,
+          "fileCount": 1
+        },
+        {
+          "ext": ".css",
+          "gzipBytes": 5955,
+          "fileCount": 1
+        },
+        {
+          "ext": ".html",
+          "gzipBytes": 4605,
+          "fileCount": 1
+        },
+        {
+          "ext": "(no-ext)",
+          "gzipBytes": 20,
+          "fileCount": 1
+        }
+      ],
+      "js": {
+        "fileCount": 1,
+        "totalBytes": 144804,
+        "inMainBytes": 144804
+      },
+      "air1": {
+        "fileCount": 0,
+        "totalBytes": 0
+      },
+      "sourceMaps": {
+        "fileCount": 0,
+        "totalBytes": 0,
+        "files": []
+      },
+      "subpackages": [],
+      "independentReferences": {
+        "performed": true,
+        "checkedJsFiles": 0,
+        "violationCount": 0,
+        "violations": []
+      }
+    },
+    {
+      "gameId": "clash-royale",
+      "scope": "game",
+      "status": "measured",
+      "siteDir": "D:\\Projects2027\\lowpoly-game\\games\\clash-royale\\site",
+      "manifestFound": false,
+      "mainBytes": 2599932,
+      "mainMiB": 2.479,
+      "totalBytes": 2599932,
+      "totalMiB": 2.479,
+      "mainGzipBytes": 647160,
+      "gzipEstimate": {
+        "performed": true,
+        "estimatedFileCount": 63,
+        "method": "gzip level 9, per-file, mtime=0 (deterministic trial estimate)",
+        "totalGzipBytes": 647160,
+        "byExtension": [
+          {
+            "ext": ".glb",
+            "gzipBytes": 268769,
+            "fileCount": 29
+          },
+          {
+            "ext": ".js",
+            "gzipBytes": 247488,
+            "fileCount": 1
+          },
+          {
+            "ext": ".png",
+            "gzipBytes": 107339,
+            "fileCount": 29
+          },
+          {
+            "ext": ".css",
+            "gzipBytes": 12848,
+            "fileCount": 1
+          },
+          {
+            "ext": ".html",
+            "gzipBytes": 10696,
+            "fileCount": 2
+          },
+          {
+            "ext": "(no-ext)",
+            "gzipBytes": 20,
+            "fileCount": 1
+          }
+        ],
+        "note": "Informational only. Official WX package limits are judged on uncompressed byte sums; this estimate only exposes compressed-vs-uncompressed divergence."
+      },
+      "pass": true,
+      "exitCode": 0,
+      "verdict": "PASS",
+      "failures": [],
+      "warnings": [],
+      "webArtifactObservations": [
+        {
+          "code": "WEB_ARTIFACT_NO_WX_MANIFEST",
+          "level": "info",
+          "message": "Directory contains a Web entrypoint (game.html/index.html) but no game.json/app.json manifest: every file is attributed to the main package by default. This is a Web site trial estimate, not a real WX packaging result; subpackage attribution requires a manifest declaring subpackages[].root."
+        }
+      ],
+      "fileCount": 63,
+      "topFile": {
+        "path": "demo/game.js",
+        "bytes": 1282735,
+        "kind": "js"
+      },
+      "topFiles": [
+        {
+          "path": "demo/game.js",
+          "bytes": 1282735,
+          "ext": ".js",
+          "kind": "js",
+          "ownerType": "main",
+          "subpackageRoot": null,
+          "subpackageName": null
+        },
+        {
+          "path": "assets/models/generated/unit_balloon.glb",
+          "bytes": 109508,
+          "ext": ".glb",
+          "kind": "model",
+          "ownerType": "main",
+          "subpackageRoot": null,
+          "subpackageName": null
+        },
+        {
+          "path": "assets/models/generated/tower_king.glb",
+          "bytes": 88888,
+          "ext": ".glb",
+          "kind": "model",
+          "ownerType": "main",
+          "subpackageRoot": null,
+          "subpackageName": null
+        },
+        {
+          "path": "assets/models/generated/unit_bomber.glb",
+          "bytes": 69652,
+          "ext": ".glb",
+          "kind": "model",
+          "ownerType": "main",
+          "subpackageRoot": null,
+          "subpackageName": null
+        },
+        {
+          "path": "assets/models/generated/tower_princess.glb",
+          "bytes": 63908,
+          "ext": ".glb",
+          "kind": "model",
+          "ownerType": "main",
+          "subpackageRoot": null,
+          "subpackageName": null
+        }
+      ],
+      "byKind": [
+        {
+          "kind": "js",
+          "bytes": 1282735,
+          "fileCount": 1
+        },
+        {
+          "kind": "model",
+          "bytes": 1091024,
+          "fileCount": 29
+        },
+        {
+          "kind": "image",
+          "bytes": 131264,
+          "fileCount": 29
+        },
+        {
+          "kind": "web-markup",
+          "bytes": 94909,
+          "fileCount": 3
+        },
+        {
+          "kind": "other",
+          "bytes": 0,
+          "fileCount": 1
+        }
+      ],
+      "byExtensionTop": [
+        {
+          "ext": ".js",
+          "bytes": 1282735,
+          "fileCount": 1,
+          "kinds": {
+            "js": 1282735
+          }
+        },
+        {
+          "ext": ".glb",
+          "bytes": 1091024,
+          "fileCount": 29,
+          "kinds": {
+            "model": 1091024
+          }
+        },
+        {
+          "ext": ".png",
+          "bytes": 131264,
+          "fileCount": 29,
+          "kinds": {
+            "image": 131264
+          }
+        },
+        {
+          "ext": ".css",
+          "bytes": 62977,
+          "fileCount": 1,
+          "kinds": {
+            "web-markup": 62977
+          }
+        },
+        {
+          "ext": ".html",
+          "bytes": 31932,
+          "fileCount": 2,
+          "kinds": {
+            "web-markup": 31932
+          }
+        },
+        {
+          "ext": "(no-ext)",
+          "bytes": 0,
+          "fileCount": 1,
+          "kinds": {
+            "other": 0
+          }
+        }
+      ],
+      "gzipByExtensionTop": [
+        {
+          "ext": ".glb",
+          "gzipBytes": 268769,
+          "fileCount": 29
+        },
+        {
+          "ext": ".js",
+          "gzipBytes": 247488,
+          "fileCount": 1
+        },
+        {
+          "ext": ".png",
+          "gzipBytes": 107339,
+          "fileCount": 29
+        },
+        {
+          "ext": ".css",
+          "gzipBytes": 12848,
+          "fileCount": 1
+        },
+        {
+          "ext": ".html",
+          "gzipBytes": 10696,
+          "fileCount": 2
+        },
+        {
+          "ext": "(no-ext)",
+          "gzipBytes": 20,
+          "fileCount": 1
+        }
+      ],
+      "js": {
+        "fileCount": 1,
+        "totalBytes": 1282735,
+        "inMainBytes": 1282735
+      },
+      "air1": {
+        "fileCount": 0,
+        "totalBytes": 0
+      },
+      "sourceMaps": {
+        "fileCount": 0,
+        "totalBytes": 0,
+        "files": []
+      },
+      "subpackages": [],
+      "independentReferences": {
+        "performed": true,
+        "checkedJsFiles": 0,
+        "violationCount": 0,
+        "violations": []
+      }
+    },
+    {
+      "gameId": "crossy-road",
+      "scope": "game",
+      "status": "measured",
+      "siteDir": "D:\\Projects2027\\lowpoly-game\\games\\crossy-road\\site",
+      "manifestFound": false,
+      "mainBytes": 1305859,
+      "mainMiB": 1.245,
+      "totalBytes": 1305859,
+      "totalMiB": 1.245,
+      "mainGzipBytes": 257503,
+      "gzipEstimate": {
+        "performed": true,
+        "estimatedFileCount": 19,
+        "method": "gzip level 9, per-file, mtime=0 (deterministic trial estimate)",
+        "totalGzipBytes": 257503,
+        "byExtension": [
+          {
+            "ext": ".js",
+            "gzipBytes": 219426,
+            "fileCount": 2
+          },
+          {
+            "ext": ".glb",
+            "gzipBytes": 24414,
+            "fileCount": 10
+          },
+          {
+            "ext": ".css",
+            "gzipBytes": 8617,
+            "fileCount": 2
+          },
+          {
+            "ext": ".html",
+            "gzipBytes": 4531,
+            "fileCount": 2
+          },
+          {
+            "ext": ".svg",
+            "gzipBytes": 310,
+            "fileCount": 1
+          },
+          {
+            "ext": ".json",
+            "gzipBytes": 185,
+            "fileCount": 1
+          },
+          {
+            "ext": "(no-ext)",
+            "gzipBytes": 20,
+            "fileCount": 1
+          }
+        ],
+        "note": "Informational only. Official WX package limits are judged on uncompressed byte sums; this estimate only exposes compressed-vs-uncompressed divergence."
+      },
+      "pass": true,
+      "exitCode": 0,
+      "verdict": "PASS",
+      "failures": [],
+      "warnings": [],
+      "webArtifactObservations": [
+        {
+          "code": "WEB_ARTIFACT_NO_WX_MANIFEST",
+          "level": "info",
+          "message": "Directory contains a Web entrypoint (game.html/index.html) but no game.json/app.json manifest: every file is attributed to the main package by default. This is a Web site trial estimate, not a real WX packaging result; subpackage attribution requires a manifest declaring subpackages[].root."
+        }
+      ],
+      "fileCount": 19,
+      "topFile": {
+        "path": "game.js",
+        "bytes": 1115622,
+        "kind": "js"
+      },
+      "topFiles": [
+        {
+          "path": "game.js",
+          "bytes": 1115622,
+          "ext": ".js",
+          "kind": "js",
+          "ownerType": "main",
+          "subpackageRoot": null,
+          "subpackageName": null
+        },
+        {
+          "path": "styles.css",
+          "bytes": 29871,
+          "ext": ".css",
+          "kind": "web-markup",
+          "ownerType": "main",
+          "subpackageRoot": null,
+          "subpackageName": null
+        },
+        {
+          "path": "assets/models/generated/char_unicorn.glb",
+          "bytes": 19012,
+          "ext": ".glb",
+          "kind": "model",
+          "ownerType": "main",
+          "subpackageRoot": null,
+          "subpackageName": null
+        },
+        {
+          "path": "sound-test.js",
+          "bytes": 17046,
+          "ext": ".js",
+          "kind": "js",
+          "ownerType": "main",
+          "subpackageRoot": null,
+          "subpackageName": null
+        },
+        {
+          "path": "assets/models/generated/char_chicken.glb",
+          "bytes": 14872,
+          "ext": ".glb",
+          "kind": "model",
+          "ownerType": "main",
+          "subpackageRoot": null,
+          "subpackageName": null
+        }
+      ],
+      "byKind": [
+        {
+          "kind": "js",
+          "bytes": 1132668,
+          "fileCount": 2
+        },
+        {
+          "kind": "model",
+          "bytes": 119896,
+          "fileCount": 10
+        },
+        {
+          "kind": "web-markup",
+          "bytes": 52267,
+          "fileCount": 4
+        },
+        {
+          "kind": "image",
+          "bytes": 696,
+          "fileCount": 1
+        },
+        {
+          "kind": "data",
+          "bytes": 332,
+          "fileCount": 1
+        },
+        {
+          "kind": "other",
+          "bytes": 0,
+          "fileCount": 1
+        }
+      ],
+      "byExtensionTop": [
+        {
+          "ext": ".js",
+          "bytes": 1132668,
+          "fileCount": 2,
+          "kinds": {
+            "js": 1132668
+          }
+        },
+        {
+          "ext": ".glb",
+          "bytes": 119896,
+          "fileCount": 10,
+          "kinds": {
+            "model": 119896
+          }
+        },
+        {
+          "ext": ".css",
+          "bytes": 39188,
+          "fileCount": 2,
+          "kinds": {
+            "web-markup": 39188
+          }
+        },
+        {
+          "ext": ".html",
+          "bytes": 13079,
+          "fileCount": 2,
+          "kinds": {
+            "web-markup": 13079
+          }
+        },
+        {
+          "ext": ".svg",
+          "bytes": 696,
+          "fileCount": 1,
+          "kinds": {
+            "image": 696
+          }
+        },
+        {
+          "ext": ".json",
+          "bytes": 332,
+          "fileCount": 1,
+          "kinds": {
+            "data": 332
+          }
+        }
+      ],
+      "gzipByExtensionTop": [
+        {
+          "ext": ".js",
+          "gzipBytes": 219426,
+          "fileCount": 2
+        },
+        {
+          "ext": ".glb",
+          "gzipBytes": 24414,
+          "fileCount": 10
+        },
+        {
+          "ext": ".css",
+          "gzipBytes": 8617,
+          "fileCount": 2
+        },
+        {
+          "ext": ".html",
+          "gzipBytes": 4531,
+          "fileCount": 2
+        },
+        {
+          "ext": ".svg",
+          "gzipBytes": 310,
+          "fileCount": 1
+        },
+        {
+          "ext": ".json",
+          "gzipBytes": 185,
+          "fileCount": 1
+        }
+      ],
+      "js": {
+        "fileCount": 2,
+        "totalBytes": 1132668,
+        "inMainBytes": 1132668
+      },
+      "air1": {
+        "fileCount": 0,
+        "totalBytes": 0
+      },
+      "sourceMaps": {
+        "fileCount": 0,
+        "totalBytes": 0,
+        "files": []
+      },
+      "subpackages": [],
+      "independentReferences": {
+        "performed": true,
+        "checkedJsFiles": 0,
+        "violationCount": 0,
+        "violations": []
+      }
+    },
+    {
+      "gameId": "flippy-knife",
+      "scope": "game",
+      "status": "measured",
+      "siteDir": "D:\\Projects2027\\lowpoly-game\\games\\flippy-knife\\site",
+      "manifestFound": false,
+      "mainBytes": 1328617,
+      "mainMiB": 1.267,
+      "totalBytes": 1328617,
+      "totalMiB": 1.267,
+      "mainGzipBytes": 307083,
+      "gzipEstimate": {
+        "performed": true,
+        "estimatedFileCount": 13,
+        "method": "gzip level 9, per-file, mtime=0 (deterministic trial estimate)",
+        "totalGzipBytes": 307083,
+        "byExtension": [
+          {
+            "ext": ".js",
+            "gzipBytes": 202778,
+            "fileCount": 1
+          },
+          {
+            "ext": ".glb",
+            "gzipBytes": 96065,
+            "fileCount": 8
+          },
+          {
+            "ext": ".css",
+            "gzipBytes": 5274,
+            "fileCount": 1
+          },
+          {
+            "ext": ".html",
+            "gzipBytes": 2775,
+            "fileCount": 1
+          },
+          {
+            "ext": ".json",
+            "gzipBytes": 171,
+            "fileCount": 1
+          },
+          {
+            "ext": "(no-ext)",
+            "gzipBytes": 20,
+            "fileCount": 1
+          }
+        ],
+        "note": "Informational only. Official WX package limits are judged on uncompressed byte sums; this estimate only exposes compressed-vs-uncompressed divergence."
+      },
+      "pass": true,
+      "exitCode": 0,
+      "verdict": "PASS",
+      "failures": [],
+      "warnings": [],
+      "webArtifactObservations": [
+        {
+          "code": "WEB_ARTIFACT_NO_WX_MANIFEST",
+          "level": "info",
+          "message": "Directory contains a Web entrypoint (game.html/index.html) but no game.json/app.json manifest: every file is attributed to the main package by default. This is a Web site trial estimate, not a real WX packaging result; subpackage attribution requires a manifest declaring subpackages[].root."
+        }
+      ],
+      "fileCount": 13,
+      "topFile": {
+        "path": "game.js",
+        "bytes": 1061501,
+        "kind": "js"
+      },
+      "topFiles": [
+        {
+          "path": "game.js",
+          "bytes": 1061501,
+          "ext": ".js",
+          "kind": "js",
+          "ownerType": "main",
+          "subpackageRoot": null,
+          "subpackageName": null
+        },
+        {
+          "path": "assets/models/generated/knife_ninja.glb",
+          "bytes": 30296,
+          "ext": ".glb",
+          "kind": "model",
+          "ownerType": "main",
+          "subpackageRoot": null,
+          "subpackageName": null
+        },
+        {
+          "path": "assets/models/generated/knife_gold.glb",
+          "bytes": 30276,
+          "ext": ".glb",
+          "kind": "model",
+          "ownerType": "main",
+          "subpackageRoot": null,
+          "subpackageName": null
+        },
+        {
+          "path": "assets/models/generated/knife_survival.glb",
+          "bytes": 30196,
+          "ext": ".glb",
+          "kind": "model",
+          "ownerType": "main",
+          "subpackageRoot": null,
+          "subpackageName": null
+        },
+        {
+          "path": "assets/models/generated/knife_butcher.glb",
+          "bytes": 30120,
+          "ext": ".glb",
+          "kind": "model",
+          "ownerType": "main",
+          "subpackageRoot": null,
+          "subpackageName": null
+        }
+      ],
+      "byKind": [
+        {
+          "kind": "js",
+          "bytes": 1061501,
+          "fileCount": 1
+        },
+        {
+          "kind": "model",
+          "bytes": 238796,
+          "fileCount": 8
+        },
+        {
+          "kind": "web-markup",
+          "bytes": 28028,
+          "fileCount": 2
+        },
+        {
+          "kind": "data",
+          "bytes": 292,
+          "fileCount": 1
+        },
+        {
+          "kind": "other",
+          "bytes": 0,
+          "fileCount": 1
+        }
+      ],
+      "byExtensionTop": [
+        {
+          "ext": ".js",
+          "bytes": 1061501,
+          "fileCount": 1,
+          "kinds": {
+            "js": 1061501
+          }
+        },
+        {
+          "ext": ".glb",
+          "bytes": 238796,
+          "fileCount": 8,
+          "kinds": {
+            "model": 238796
+          }
+        },
+        {
+          "ext": ".css",
+          "bytes": 19507,
+          "fileCount": 1,
+          "kinds": {
+            "web-markup": 19507
+          }
+        },
+        {
+          "ext": ".html",
+          "bytes": 8521,
+          "fileCount": 1,
+          "kinds": {
+            "web-markup": 8521
+          }
+        },
+        {
+          "ext": ".json",
+          "bytes": 292,
+          "fileCount": 1,
+          "kinds": {
+            "data": 292
+          }
+        },
+        {
+          "ext": "(no-ext)",
+          "bytes": 0,
+          "fileCount": 1,
+          "kinds": {
+            "other": 0
+          }
+        }
+      ],
+      "gzipByExtensionTop": [
+        {
+          "ext": ".js",
+          "gzipBytes": 202778,
+          "fileCount": 1
+        },
+        {
+          "ext": ".glb",
+          "gzipBytes": 96065,
+          "fileCount": 8
+        },
+        {
+          "ext": ".css",
+          "gzipBytes": 5274,
+          "fileCount": 1
+        },
+        {
+          "ext": ".html",
+          "gzipBytes": 2775,
+          "fileCount": 1
+        },
+        {
+          "ext": ".json",
+          "gzipBytes": 171,
+          "fileCount": 1
+        },
+        {
+          "ext": "(no-ext)",
+          "gzipBytes": 20,
+          "fileCount": 1
+        }
+      ],
+      "js": {
+        "fileCount": 1,
+        "totalBytes": 1061501,
+        "inMainBytes": 1061501
+      },
+      "air1": {
+        "fileCount": 0,
+        "totalBytes": 0
+      },
+      "sourceMaps": {
+        "fileCount": 0,
+        "totalBytes": 0,
+        "files": []
+      },
+      "subpackages": [],
+      "independentReferences": {
+        "performed": true,
+        "checkedJsFiles": 0,
+        "violationCount": 0,
+        "violations": []
+      }
+    },
+    {
+      "gameId": "fruit-ninja",
+      "scope": "game",
+      "status": "measured",
+      "siteDir": "D:\\Projects2027\\lowpoly-game\\games\\fruit-ninja\\site",
+      "manifestFound": false,
+      "mainBytes": 175079,
+      "mainMiB": 0.167,
+      "totalBytes": 175079,
+      "totalMiB": 0.167,
+      "mainGzipBytes": 42869,
+      "gzipEstimate": {
+        "performed": true,
+        "estimatedFileCount": 4,
+        "method": "gzip level 9, per-file, mtime=0 (deterministic trial estimate)",
+        "totalGzipBytes": 42869,
+        "byExtension": [
+          {
+            "ext": ".js",
+            "gzipBytes": 34145,
+            "fileCount": 1
+          },
+          {
+            "ext": ".css",
+            "gzipBytes": 6041,
+            "fileCount": 1
+          },
+          {
+            "ext": ".html",
+            "gzipBytes": 2663,
+            "fileCount": 1
+          },
+          {
+            "ext": "(no-ext)",
+            "gzipBytes": 20,
+            "fileCount": 1
+          }
+        ],
+        "note": "Informational only. Official WX package limits are judged on uncompressed byte sums; this estimate only exposes compressed-vs-uncompressed divergence."
+      },
+      "pass": true,
+      "exitCode": 0,
+      "verdict": "PASS",
+      "failures": [],
+      "warnings": [],
+      "webArtifactObservations": [
+        {
+          "code": "WEB_ARTIFACT_NO_WX_MANIFEST",
+          "level": "info",
+          "message": "Directory contains a Web entrypoint (game.html/index.html) but no game.json/app.json manifest: every file is attributed to the main package by default. This is a Web site trial estimate, not a real WX packaging result; subpackage attribution requires a manifest declaring subpackages[].root."
+        }
+      ],
+      "fileCount": 4,
+      "topFile": {
+        "path": "game.js",
+        "bytes": 142638,
+        "kind": "js"
+      },
+      "topFiles": [
+        {
+          "path": "game.js",
+          "bytes": 142638,
+          "ext": ".js",
+          "kind": "js",
+          "ownerType": "main",
+          "subpackageRoot": null,
+          "subpackageName": null
+        },
+        {
+          "path": "styles.css",
+          "bytes": 24038,
+          "ext": ".css",
+          "kind": "web-markup",
+          "ownerType": "main",
+          "subpackageRoot": null,
+          "subpackageName": null
+        },
+        {
+          "path": "index.html",
+          "bytes": 8403,
+          "ext": ".html",
+          "kind": "web-markup",
+          "ownerType": "main",
+          "subpackageRoot": null,
+          "subpackageName": null
+        },
+        {
+          "path": ".nojekyll",
+          "bytes": 0,
+          "ext": "(no-ext)",
+          "kind": "other",
+          "ownerType": "main",
+          "subpackageRoot": null,
+          "subpackageName": null
+        }
+      ],
+      "byKind": [
+        {
+          "kind": "js",
+          "bytes": 142638,
+          "fileCount": 1
+        },
+        {
+          "kind": "web-markup",
+          "bytes": 32441,
+          "fileCount": 2
+        },
+        {
+          "kind": "other",
+          "bytes": 0,
+          "fileCount": 1
+        }
+      ],
+      "byExtensionTop": [
+        {
+          "ext": ".js",
+          "bytes": 142638,
+          "fileCount": 1,
+          "kinds": {
+            "js": 142638
+          }
+        },
+        {
+          "ext": ".css",
+          "bytes": 24038,
+          "fileCount": 1,
+          "kinds": {
+            "web-markup": 24038
+          }
+        },
+        {
+          "ext": ".html",
+          "bytes": 8403,
+          "fileCount": 1,
+          "kinds": {
+            "web-markup": 8403
+          }
+        },
+        {
+          "ext": "(no-ext)",
+          "bytes": 0,
+          "fileCount": 1,
+          "kinds": {
+            "other": 0
+          }
+        }
+      ],
+      "gzipByExtensionTop": [
+        {
+          "ext": ".js",
+          "gzipBytes": 34145,
+          "fileCount": 1
+        },
+        {
+          "ext": ".css",
+          "gzipBytes": 6041,
+          "fileCount": 1
+        },
+        {
+          "ext": ".html",
+          "gzipBytes": 2663,
+          "fileCount": 1
+        },
+        {
+          "ext": "(no-ext)",
+          "gzipBytes": 20,
+          "fileCount": 1
+        }
+      ],
+      "js": {
+        "fileCount": 1,
+        "totalBytes": 142638,
+        "inMainBytes": 142638
+      },
+      "air1": {
+        "fileCount": 0,
+        "totalBytes": 0
+      },
+      "sourceMaps": {
+        "fileCount": 0,
+        "totalBytes": 0,
+        "files": []
+      },
+      "subpackages": [],
+      "independentReferences": {
+        "performed": true,
+        "checkedJsFiles": 0,
+        "violationCount": 0,
+        "violations": []
+      }
+    },
+    {
+      "gameId": "metro-dash",
+      "scope": "game",
+      "status": "measured",
+      "siteDir": "D:\\Projects2027\\lowpoly-game\\games\\metro-dash\\site",
+      "manifestFound": false,
+      "mainBytes": 1187739,
+      "mainMiB": 1.133,
+      "totalBytes": 1187739,
+      "totalMiB": 1.133,
+      "mainGzipBytes": 234913,
+      "gzipEstimate": {
+        "performed": true,
+        "estimatedFileCount": 12,
+        "method": "gzip level 9, per-file, mtime=0 (deterministic trial estimate)",
+        "totalGzipBytes": 234913,
+        "byExtension": [
+          {
+            "ext": ".js",
+            "gzipBytes": 207390,
+            "fileCount": 1
+          },
+          {
+            "ext": ".glb",
+            "gzipBytes": 21996,
+            "fileCount": 7
+          },
+          {
+            "ext": ".css",
+            "gzipBytes": 3486,
+            "fileCount": 1
+          },
+          {
+            "ext": ".html",
+            "gzipBytes": 1773,
+            "fileCount": 1
+          },
+          {
+            "ext": ".svg",
+            "gzipBytes": 248,
+            "fileCount": 1
+          },
+          {
+            "ext": "(no-ext)",
+            "gzipBytes": 20,
+            "fileCount": 1
+          }
+        ],
+        "note": "Informational only. Official WX package limits are judged on uncompressed byte sums; this estimate only exposes compressed-vs-uncompressed divergence."
+      },
+      "pass": true,
+      "exitCode": 0,
+      "verdict": "PASS",
+      "failures": [],
+      "warnings": [],
+      "webArtifactObservations": [
+        {
+          "code": "WEB_ARTIFACT_NO_WX_MANIFEST",
+          "level": "info",
+          "message": "Directory contains a Web entrypoint (game.html/index.html) but no game.json/app.json manifest: every file is attributed to the main package by default. This is a Web site trial estimate, not a real WX packaging result; subpackage attribution requires a manifest declaring subpackages[].root."
+        }
+      ],
+      "fileCount": 12,
+      "topFile": {
+        "path": "game.js",
+        "bytes": 1096311,
+        "kind": "js"
+      },
+      "topFiles": [
+        {
+          "path": "game.js",
+          "bytes": 1096311,
+          "ext": ".js",
+          "kind": "js",
+          "ownerType": "main",
+          "subpackageRoot": null,
+          "subpackageName": null
+        },
+        {
+          "path": "assets/models/generated/metro_powerups.glb",
+          "bytes": 23016,
+          "ext": ".glb",
+          "kind": "model",
+          "ownerType": "main",
+          "subpackageRoot": null,
+          "subpackageName": null
+        },
+        {
+          "path": "assets/models/generated/metro_runner.glb",
+          "bytes": 16700,
+          "ext": ".glb",
+          "kind": "model",
+          "ownerType": "main",
+          "subpackageRoot": null,
+          "subpackageName": null
+        },
+        {
+          "path": "styles.css",
+          "bytes": 13304,
+          "ext": ".css",
+          "kind": "web-markup",
+          "ownerType": "main",
+          "subpackageRoot": null,
+          "subpackageName": null
+        },
+        {
+          "path": "assets/models/generated/metro_train.glb",
+          "bytes": 11156,
+          "ext": ".glb",
+          "kind": "model",
+          "ownerType": "main",
+          "subpackageRoot": null,
+          "subpackageName": null
+        }
+      ],
+      "byKind": [
+        {
+          "kind": "js",
+          "bytes": 1096311,
+          "fileCount": 1
+        },
+        {
+          "kind": "model",
+          "bytes": 73044,
+          "fileCount": 7
+        },
+        {
+          "kind": "web-markup",
+          "bytes": 18029,
+          "fileCount": 2
+        },
+        {
+          "kind": "image",
+          "bytes": 355,
+          "fileCount": 1
+        },
+        {
+          "kind": "other",
+          "bytes": 0,
+          "fileCount": 1
+        }
+      ],
+      "byExtensionTop": [
+        {
+          "ext": ".js",
+          "bytes": 1096311,
+          "fileCount": 1,
+          "kinds": {
+            "js": 1096311
+          }
+        },
+        {
+          "ext": ".glb",
+          "bytes": 73044,
+          "fileCount": 7,
+          "kinds": {
+            "model": 73044
+          }
+        },
+        {
+          "ext": ".css",
+          "bytes": 13304,
+          "fileCount": 1,
+          "kinds": {
+            "web-markup": 13304
+          }
+        },
+        {
+          "ext": ".html",
+          "bytes": 4725,
+          "fileCount": 1,
+          "kinds": {
+            "web-markup": 4725
+          }
+        },
+        {
+          "ext": ".svg",
+          "bytes": 355,
+          "fileCount": 1,
+          "kinds": {
+            "image": 355
+          }
+        },
+        {
+          "ext": "(no-ext)",
+          "bytes": 0,
+          "fileCount": 1,
+          "kinds": {
+            "other": 0
+          }
+        }
+      ],
+      "gzipByExtensionTop": [
+        {
+          "ext": ".js",
+          "gzipBytes": 207390,
+          "fileCount": 1
+        },
+        {
+          "ext": ".glb",
+          "gzipBytes": 21996,
+          "fileCount": 7
+        },
+        {
+          "ext": ".css",
+          "gzipBytes": 3486,
+          "fileCount": 1
+        },
+        {
+          "ext": ".html",
+          "gzipBytes": 1773,
+          "fileCount": 1
+        },
+        {
+          "ext": ".svg",
+          "gzipBytes": 248,
+          "fileCount": 1
+        },
+        {
+          "ext": "(no-ext)",
+          "gzipBytes": 20,
+          "fileCount": 1
+        }
+      ],
+      "js": {
+        "fileCount": 1,
+        "totalBytes": 1096311,
+        "inMainBytes": 1096311
+      },
+      "air1": {
+        "fileCount": 0,
+        "totalBytes": 0
+      },
+      "sourceMaps": {
+        "fileCount": 0,
+        "totalBytes": 0,
+        "files": []
+      },
+      "subpackages": [],
+      "independentReferences": {
+        "performed": true,
+        "checkedJsFiles": 0,
+        "violationCount": 0,
+        "violations": []
+      }
+    },
+    {
+      "gameId": "random-dice",
+      "scope": "game",
+      "status": "measured",
+      "siteDir": "D:\\Projects2027\\lowpoly-game\\games\\random-dice\\site",
+      "manifestFound": false,
+      "mainBytes": 1446098,
+      "mainMiB": 1.379,
+      "totalBytes": 1446098,
+      "totalMiB": 1.379,
+      "mainGzipBytes": 394028,
+      "gzipEstimate": {
+        "performed": true,
+        "estimatedFileCount": 25,
+        "method": "gzip level 9, per-file, mtime=0 (deterministic trial estimate)",
+        "totalGzipBytes": 394028,
+        "byExtension": [
+          {
+            "ext": ".js",
+            "gzipBytes": 237253,
+            "fileCount": 1
+          },
+          {
+            "ext": ".glb",
+            "gzipBytes": 147832,
+            "fileCount": 20
+          },
+          {
+            "ext": ".css",
+            "gzipBytes": 7239,
+            "fileCount": 1
+          },
+          {
+            "ext": ".svg",
+            "gzipBytes": 1388,
+            "fileCount": 1
+          },
+          {
+            "ext": ".html",
+            "gzipBytes": 296,
+            "fileCount": 1
+          },
+          {
+            "ext": "(no-ext)",
+            "gzipBytes": 20,
+            "fileCount": 1
+          }
+        ],
+        "note": "Informational only. Official WX package limits are judged on uncompressed byte sums; this estimate only exposes compressed-vs-uncompressed divergence."
+      },
+      "pass": true,
+      "exitCode": 0,
+      "verdict": "PASS",
+      "failures": [],
+      "warnings": [],
+      "webArtifactObservations": [
+        {
+          "code": "WEB_ARTIFACT_NO_WX_MANIFEST",
+          "level": "info",
+          "message": "Directory contains a Web entrypoint (game.html/index.html) but no game.json/app.json manifest: every file is attributed to the main package by default. This is a Web site trial estimate, not a real WX packaging result; subpackage attribution requires a manifest declaring subpackages[].root."
+        }
+      ],
+      "fileCount": 25,
+      "topFile": {
+        "path": "dist/game.js",
+        "bytes": 870428,
+        "kind": "js"
+      },
+      "topFiles": [
+        {
+          "path": "dist/game.js",
+          "bytes": 870428,
+          "ext": ".js",
+          "kind": "js",
+          "ownerType": "main",
+          "subpackageRoot": null,
+          "subpackageName": null
+        },
+        {
+          "path": "assets/models/arena.glb",
+          "bytes": 265632,
+          "ext": ".glb",
+          "kind": "model",
+          "ownerType": "main",
+          "subpackageRoot": null,
+          "subpackageName": null
+        },
+        {
+          "path": "styles/game.css",
+          "bytes": 34478,
+          "ext": ".css",
+          "kind": "web-markup",
+          "ownerType": "main",
+          "subpackageRoot": null,
+          "subpackageName": null
+        },
+        {
+          "path": "assets/models/boss_nimbus.glb",
+          "bytes": 27236,
+          "ext": ".glb",
+          "kind": "model",
+          "ownerType": "main",
+          "subpackageRoot": null,
+          "subpackageName": null
+        },
+        {
+          "path": "assets/models/boss_ix10.glb",
+          "bytes": 23072,
+          "ext": ".glb",
+          "kind": "model",
+          "ownerType": "main",
+          "subpackageRoot": null,
+          "subpackageName": null
+        }
+      ],
+      "byKind": [
+        {
+          "kind": "js",
+          "bytes": 870428,
+          "fileCount": 1
+        },
+        {
+          "kind": "model",
+          "bytes": 535756,
+          "fileCount": 20
+        },
+        {
+          "kind": "web-markup",
+          "bytes": 34895,
+          "fileCount": 2
+        },
+        {
+          "kind": "image",
+          "bytes": 5019,
+          "fileCount": 1
+        },
+        {
+          "kind": "other",
+          "bytes": 0,
+          "fileCount": 1
+        }
+      ],
+      "byExtensionTop": [
+        {
+          "ext": ".js",
+          "bytes": 870428,
+          "fileCount": 1,
+          "kinds": {
+            "js": 870428
+          }
+        },
+        {
+          "ext": ".glb",
+          "bytes": 535756,
+          "fileCount": 20,
+          "kinds": {
+            "model": 535756
+          }
+        },
+        {
+          "ext": ".css",
+          "bytes": 34478,
+          "fileCount": 1,
+          "kinds": {
+            "web-markup": 34478
+          }
+        },
+        {
+          "ext": ".svg",
+          "bytes": 5019,
+          "fileCount": 1,
+          "kinds": {
+            "image": 5019
+          }
+        },
+        {
+          "ext": ".html",
+          "bytes": 417,
+          "fileCount": 1,
+          "kinds": {
+            "web-markup": 417
+          }
+        },
+        {
+          "ext": "(no-ext)",
+          "bytes": 0,
+          "fileCount": 1,
+          "kinds": {
+            "other": 0
+          }
+        }
+      ],
+      "gzipByExtensionTop": [
+        {
+          "ext": ".js",
+          "gzipBytes": 237253,
+          "fileCount": 1
+        },
+        {
+          "ext": ".glb",
+          "gzipBytes": 147832,
+          "fileCount": 20
+        },
+        {
+          "ext": ".css",
+          "gzipBytes": 7239,
+          "fileCount": 1
+        },
+        {
+          "ext": ".svg",
+          "gzipBytes": 1388,
+          "fileCount": 1
+        },
+        {
+          "ext": ".html",
+          "gzipBytes": 296,
+          "fileCount": 1
+        },
+        {
+          "ext": "(no-ext)",
+          "gzipBytes": 20,
+          "fileCount": 1
+        }
+      ],
+      "js": {
+        "fileCount": 1,
+        "totalBytes": 870428,
+        "inMainBytes": 870428
+      },
+      "air1": {
+        "fileCount": 0,
+        "totalBytes": 0
+      },
+      "sourceMaps": {
+        "fileCount": 0,
+        "totalBytes": 0,
+        "files": []
+      },
+      "subpackages": [],
+      "independentReferences": {
+        "performed": true,
+        "checkedJsFiles": 0,
+        "violationCount": 0,
+        "violations": []
+      }
+    },
+    {
+      "gameId": "sheep-sheep",
+      "scope": "game",
+      "status": "measured",
+      "siteDir": "D:\\Projects2027\\lowpoly-game\\games\\sheep-sheep\\site",
+      "manifestFound": false,
+      "mainBytes": 1160750,
+      "mainMiB": 1.107,
+      "totalBytes": 1160750,
+      "totalMiB": 1.107,
+      "mainGzipBytes": 224305,
+      "gzipEstimate": {
+        "performed": true,
+        "estimatedFileCount": 6,
+        "method": "gzip level 9, per-file, mtime=0 (deterministic trial estimate)",
+        "totalGzipBytes": 224305,
+        "byExtension": [
+          {
+            "ext": ".js",
+            "gzipBytes": 213662,
+            "fileCount": 1
+          },
+          {
+            "ext": ".css",
+            "gzipBytes": 4862,
+            "fileCount": 1
+          },
+          {
+            "ext": ".glb",
+            "gzipBytes": 2877,
+            "fileCount": 1
+          },
+          {
+            "ext": ".html",
+            "gzipBytes": 2832,
+            "fileCount": 1
+          },
+          {
+            "ext": ".json",
+            "gzipBytes": 52,
+            "fileCount": 1
+          },
+          {
+            "ext": "(no-ext)",
+            "gzipBytes": 20,
+            "fileCount": 1
+          }
+        ],
+        "note": "Informational only. Official WX package limits are judged on uncompressed byte sums; this estimate only exposes compressed-vs-uncompressed divergence."
+      },
+      "pass": true,
+      "exitCode": 0,
+      "verdict": "PASS",
+      "failures": [],
+      "warnings": [],
+      "webArtifactObservations": [
+        {
+          "code": "WEB_ARTIFACT_NO_WX_MANIFEST",
+          "level": "info",
+          "message": "Directory contains a Web entrypoint (game.html/index.html) but no game.json/app.json manifest: every file is attributed to the main package by default. This is a Web site trial estimate, not a real WX packaging result; subpackage attribution requires a manifest declaring subpackages[].root."
+        }
+      ],
+      "fileCount": 6,
+      "topFile": {
+        "path": "game.js",
+        "bytes": 1117883,
+        "kind": "js"
+      },
+      "topFiles": [
+        {
+          "path": "game.js",
+          "bytes": 1117883,
+          "ext": ".js",
+          "kind": "js",
+          "ownerType": "main",
+          "subpackageRoot": null,
+          "subpackageName": null
+        },
+        {
+          "path": "styles.css",
+          "bytes": 18941,
+          "ext": ".css",
+          "kind": "web-markup",
+          "ownerType": "main",
+          "subpackageRoot": null,
+          "subpackageName": null
+        },
+        {
+          "path": "assets/models/generated/sheep.glb",
+          "bytes": 15980,
+          "ext": ".glb",
+          "kind": "model",
+          "ownerType": "main",
+          "subpackageRoot": null,
+          "subpackageName": null
+        },
+        {
+          "path": "game.html",
+          "bytes": 7914,
+          "ext": ".html",
+          "kind": "web-markup",
+          "ownerType": "main",
+          "subpackageRoot": null,
+          "subpackageName": null
+        },
+        {
+          "path": "assets/models/generated/manifest.json",
+          "bytes": 32,
+          "ext": ".json",
+          "kind": "data",
+          "ownerType": "main",
+          "subpackageRoot": null,
+          "subpackageName": null
+        }
+      ],
+      "byKind": [
+        {
+          "kind": "js",
+          "bytes": 1117883,
+          "fileCount": 1
+        },
+        {
+          "kind": "web-markup",
+          "bytes": 26855,
+          "fileCount": 2
+        },
+        {
+          "kind": "model",
+          "bytes": 15980,
+          "fileCount": 1
+        },
+        {
+          "kind": "data",
+          "bytes": 32,
+          "fileCount": 1
+        },
+        {
+          "kind": "other",
+          "bytes": 0,
+          "fileCount": 1
+        }
+      ],
+      "byExtensionTop": [
+        {
+          "ext": ".js",
+          "bytes": 1117883,
+          "fileCount": 1,
+          "kinds": {
+            "js": 1117883
+          }
+        },
+        {
+          "ext": ".css",
+          "bytes": 18941,
+          "fileCount": 1,
+          "kinds": {
+            "web-markup": 18941
+          }
+        },
+        {
+          "ext": ".glb",
+          "bytes": 15980,
+          "fileCount": 1,
+          "kinds": {
+            "model": 15980
+          }
+        },
+        {
+          "ext": ".html",
+          "bytes": 7914,
+          "fileCount": 1,
+          "kinds": {
+            "web-markup": 7914
+          }
+        },
+        {
+          "ext": ".json",
+          "bytes": 32,
+          "fileCount": 1,
+          "kinds": {
+            "data": 32
+          }
+        },
+        {
+          "ext": "(no-ext)",
+          "bytes": 0,
+          "fileCount": 1,
+          "kinds": {
+            "other": 0
+          }
+        }
+      ],
+      "gzipByExtensionTop": [
+        {
+          "ext": ".js",
+          "gzipBytes": 213662,
+          "fileCount": 1
+        },
+        {
+          "ext": ".css",
+          "gzipBytes": 4862,
+          "fileCount": 1
+        },
+        {
+          "ext": ".glb",
+          "gzipBytes": 2877,
+          "fileCount": 1
+        },
+        {
+          "ext": ".html",
+          "gzipBytes": 2832,
+          "fileCount": 1
+        },
+        {
+          "ext": ".json",
+          "gzipBytes": 52,
+          "fileCount": 1
+        },
+        {
+          "ext": "(no-ext)",
+          "gzipBytes": 20,
+          "fileCount": 1
+        }
+      ],
+      "js": {
+        "fileCount": 1,
+        "totalBytes": 1117883,
+        "inMainBytes": 1117883
+      },
+      "air1": {
+        "fileCount": 0,
+        "totalBytes": 0
+      },
+      "sourceMaps": {
+        "fileCount": 0,
+        "totalBytes": 0,
+        "files": []
+      },
+      "subpackages": [],
+      "independentReferences": {
+        "performed": true,
+        "checkedJsFiles": 0,
+        "violationCount": 0,
+        "violations": []
+      }
+    },
+    {
+      "gameId": "switch-lab",
+      "scope": "extra-tool-page",
+      "status": "measured",
+      "siteDir": "D:\\Projects2027\\lowpoly-game\\games\\switch-lab\\site",
+      "manifestFound": false,
+      "mainBytes": 5385453,
+      "mainMiB": 5.136,
+      "totalBytes": 5385453,
+      "totalMiB": 5.136,
+      "mainGzipBytes": 3321340,
+      "gzipEstimate": {
+        "performed": true,
+        "estimatedFileCount": 603,
+        "method": "gzip level 9, per-file, mtime=0 (deterministic trial estimate)",
+        "totalGzipBytes": 3321340,
+        "byExtension": [
+          {
+            "ext": ".png",
+            "gzipBytes": 3215061,
+            "fileCount": 597
+          },
+          {
+            "ext": ".json",
+            "gzipBytes": 99138,
+            "fileCount": 1
+          },
+          {
+            "ext": ".js",
+            "gzipBytes": 3912,
+            "fileCount": 2
+          },
+          {
+            "ext": ".css",
+            "gzipBytes": 2311,
+            "fileCount": 1
+          },
+          {
+            "ext": ".html",
+            "gzipBytes": 625,
+            "fileCount": 1
+          },
+          {
+            "ext": ".svg",
+            "gzipBytes": 293,
+            "fileCount": 1
+          }
+        ],
+        "note": "Informational only. Official WX package limits are judged on uncompressed byte sums; this estimate only exposes compressed-vs-uncompressed divergence."
+      },
+      "pass": false,
+      "exitCode": 1,
+      "verdict": "FAIL",
+      "failures": [
+        {
+          "code": "MAIN_PACKAGE_OVER_LIMIT",
+          "bytes": 5385453,
+          "limitBytes": 4194304,
+          "overBy": 1191149,
+          "message": "主包超出平台上限：实际 5385453 B，上限 4194304 B，超出 1191149 B"
+        }
+      ],
+      "warnings": [],
+      "webArtifactObservations": [
+        {
+          "code": "WEB_ARTIFACT_NO_WX_MANIFEST",
+          "level": "info",
+          "message": "Directory contains a Web entrypoint (game.html/index.html) but no game.json/app.json manifest: every file is attributed to the main package by default. This is a Web site trial estimate, not a real WX packaging result; subpackage attribution requires a manifest declaring subpackages[].root."
+        }
+      ],
+      "fileCount": 603,
+      "topFile": {
+        "path": "data/report.json",
+        "bytes": 499276,
+        "kind": "data"
+      },
+      "topFiles": [
+        {
+          "path": "data/report.json",
+          "bytes": 499276,
+          "ext": ".json",
+          "kind": "data",
+          "ownerType": "main",
+          "subpackageRoot": null,
+          "subpackageName": null
+        },
+        {
+          "path": "data/alpha-stack-gradient/reference.png",
+          "bytes": 79397,
+          "ext": ".png",
+          "kind": "image",
+          "ownerType": "main",
+          "subpackageRoot": null,
+          "subpackageName": null
+        },
+        {
+          "path": "data/opacity-group-clip-first/reference.png",
+          "bytes": 67731,
+          "ext": ".png",
+          "kind": "image",
+          "ownerType": "main",
+          "subpackageRoot": null,
+          "subpackageName": null
+        },
+        {
+          "path": "data/float-inline-wrap/typora.png",
+          "bytes": 63254,
+          "ext": ".png",
+          "kind": "image",
+          "ownerType": "main",
+          "subpackageRoot": null,
+          "subpackageName": null
+        },
+        {
+          "path": "data/line-clamp-full-ellipsis/typora.png",
+          "bytes": 61168,
+          "ext": ".png",
+          "kind": "image",
+          "ownerType": "main",
+          "subpackageRoot": null,
+          "subpackageName": null
+        }
+      ],
+      "byKind": [
+        {
+          "kind": "image",
+          "bytes": 4867695,
+          "fileCount": 598
+        },
+        {
+          "kind": "data",
+          "bytes": 499276,
+          "fileCount": 1
+        },
+        {
+          "kind": "js",
+          "bytes": 9835,
+          "fileCount": 2
+        },
+        {
+          "kind": "web-markup",
+          "bytes": 8647,
+          "fileCount": 2
+        }
+      ],
+      "byExtensionTop": [
+        {
+          "ext": ".png",
+          "bytes": 4866948,
+          "fileCount": 597,
+          "kinds": {
+            "image": 4866948
+          }
+        },
+        {
+          "ext": ".json",
+          "bytes": 499276,
+          "fileCount": 1,
+          "kinds": {
+            "data": 499276
+          }
+        },
+        {
+          "ext": ".js",
+          "bytes": 9835,
+          "fileCount": 2,
+          "kinds": {
+            "js": 9835
+          }
+        },
+        {
+          "ext": ".css",
+          "bytes": 7505,
+          "fileCount": 1,
+          "kinds": {
+            "web-markup": 7505
+          }
+        },
+        {
+          "ext": ".html",
+          "bytes": 1142,
+          "fileCount": 1,
+          "kinds": {
+            "web-markup": 1142
+          }
+        },
+        {
+          "ext": ".svg",
+          "bytes": 747,
+          "fileCount": 1,
+          "kinds": {
+            "image": 747
+          }
+        }
+      ],
+      "gzipByExtensionTop": [
+        {
+          "ext": ".png",
+          "gzipBytes": 3215061,
+          "fileCount": 597
+        },
+        {
+          "ext": ".json",
+          "gzipBytes": 99138,
+          "fileCount": 1
+        },
+        {
+          "ext": ".js",
+          "gzipBytes": 3912,
+          "fileCount": 2
+        },
+        {
+          "ext": ".css",
+          "gzipBytes": 2311,
+          "fileCount": 1
+        },
+        {
+          "ext": ".html",
+          "gzipBytes": 625,
+          "fileCount": 1
+        },
+        {
+          "ext": ".svg",
+          "gzipBytes": 293,
+          "fileCount": 1
+        }
+      ],
+      "js": {
+        "fileCount": 2,
+        "totalBytes": 9835,
+        "inMainBytes": 9835
+      },
+      "air1": {
+        "fileCount": 0,
+        "totalBytes": 0
+      },
+      "sourceMaps": {
+        "fileCount": 0,
+        "totalBytes": 0,
+        "files": []
+      },
+      "subpackages": [],
+      "independentReferences": {
+        "performed": true,
+        "checkedJsFiles": 0,
+        "violationCount": 0,
+        "violations": []
+      }
+    }
+  ]
+}

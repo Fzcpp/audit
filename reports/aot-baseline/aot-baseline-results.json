@@ -1,0 +1,2149 @@
+{
+  "schemaVersion": "aot-baseline-1",
+  "generatedAt": "deterministic",
+  "gamesRoot": "D:\\Projects2027\\lowpoly-game\\games",
+  "inputs": {
+    "m0aReport": "reports/m0a/m0a-results.json",
+    "compiledIrManifest": "reports/compiled-ir/manifest.json",
+    "air1": "reports/compiled-ir/bin/*.air1 (read-only descriptors)"
+  },
+  "method": {
+    "classificationRules": [
+      "DYNAMIC_ONLY: ClassSlot>0 或 StyleSlot>0 或 FragmentSlot>0（结构动态，纯克隆静态块无法表达）",
+      "NEEDS_DYNAMIC_SLOTS: 仅 TextSlot/AttrSlot 动态（数据槽可表达，但非纯静态克隆）",
+      "CLONE_READY: 五类槽均为 0（纯静态节点 + 外部 CSS 依赖计数，仅静态归纳口径）"
+    ],
+    "intrinsicWidthIsolationSource": "AIR1 descriptor slotFlags&0x01 via src/ir-loader load-template.mjs openTemplateDescriptors；无 AIR1 时记 not-compiled，不自创判定",
+    "l1AdmissionSource": "src/template-matcher/selector.mjs createTemplateSelector checkL1Admission（entry.intrinsicWidthIsolation===true）只读探针结果",
+    "disclaimer": "静态审计口径 != 浏览器运行时等价证明；M1 仍须完整 mountIR 像素/盒门（盒容差 ≤0.5px、像素四件套）后方可宣称可烘焙。"
+  },
+  "totals": {
+    "templateCount": 45,
+    "byClassification": {
+      "CLONE_READY": 17,
+      "NEEDS_DYNAMIC_SLOTS": 21,
+      "DYNAMIC_ONLY": 7
+    },
+    "slotTotals": {
+      "TextSlot": 47,
+      "AttrSlot": 9,
+      "ClassSlot": 2,
+      "StyleSlot": 1,
+      "FragmentSlot": 9
+    },
+    "skeletonNodeTotal": 119,
+    "cloneReadySkeletonNodes": 56,
+    "cloneReadyShare": 0.470588
+  },
+  "games": [
+    {
+      "gameId": "boxhead",
+      "requested": true,
+      "artifactStatus": "present",
+      "gitCommit": "069f3d250b396cad1d596550fae6286f900abd26",
+      "topTemplatesTotalAvailable": 24,
+      "templatesAudited": 24,
+      "summary": {
+        "templateCount": 24,
+        "byClassification": {
+          "CLONE_READY": 12,
+          "NEEDS_DYNAMIC_SLOTS": 9,
+          "DYNAMIC_ONLY": 3
+        },
+        "slotTotals": {
+          "TextSlot": 14,
+          "AttrSlot": 6,
+          "ClassSlot": 0,
+          "StyleSlot": 0,
+          "FragmentSlot": 4
+        },
+        "skeletonNodeTotal": 67,
+        "cloneReadySkeletonNodes": 48,
+        "cloneReadyShare": 0.716418
+      },
+      "templates": [
+        {
+          "templateSourceId": "ui/core.js:122:14",
+          "templateId": null,
+          "componentShapeKey": "cs_933d1ffa55e866db",
+          "componentShapeSignature": "root(path())",
+          "fragmentKind": "concat",
+          "skeletonElementCount": 1,
+          "slotCounts": {
+            "TextSlot": 0,
+            "AttrSlot": 4,
+            "ClassSlot": 0,
+            "StyleSlot": 0,
+            "FragmentSlot": 0
+          },
+          "slotTotal": 4,
+          "hasDynamicText": false,
+          "hasDynamicClass": false,
+          "hasDynamicStyle": false,
+          "hasDynamicFragment": false,
+          "hasDynamicAttr": true,
+          "externalDepsCount": 24,
+          "externalDeps": {
+            "matchedRuleCount": 4,
+            "externalAncestorClassCount": 2,
+            "rootStateClassCount": 0,
+            "nthChildSelectorCount": 0,
+            "cssVarCount": 22
+          },
+          "pseudoElementCount": 0,
+          "intrinsicWidthIsolation": {
+            "state": "no-text-slots",
+            "textSlotCount": 0,
+            "isolatedTextSlotCount": 0,
+            "allTextSlotsIsolated": false,
+            "source": "air1-descriptor"
+          },
+          "l1Admission": "rejected",
+          "l1Tier": 2,
+          "classification": "NEEDS_DYNAMIC_SLOTS",
+          "reasons": [
+            "AttrSlot:call",
+            "AttrSlot:identifier",
+            "AttrSlot:ternary",
+            "dynamic-attr-slot"
+          ]
+        },
+        {
+          "templateSourceId": "ui/core.js:124:12",
+          "templateId": null,
+          "componentShapeKey": "cs_ca4d02f766d6d483",
+          "componentShapeSignature": "root(svg(path()))",
+          "fragmentKind": "concat",
+          "skeletonElementCount": 2,
+          "slotCounts": {
+            "TextSlot": 0,
+            "AttrSlot": 1,
+            "ClassSlot": 0,
+            "StyleSlot": 0,
+            "FragmentSlot": 1
+          },
+          "slotTotal": 2,
+          "hasDynamicText": false,
+          "hasDynamicClass": false,
+          "hasDynamicStyle": false,
+          "hasDynamicFragment": true,
+          "hasDynamicAttr": true,
+          "externalDepsCount": 30,
+          "externalDeps": {
+            "matchedRuleCount": 17,
+            "externalAncestorClassCount": 8,
+            "rootStateClassCount": 0,
+            "nthChildSelectorCount": 0,
+            "cssVarCount": 22
+          },
+          "pseudoElementCount": 0,
+          "intrinsicWidthIsolation": {
+            "state": "no-text-slots",
+            "textSlotCount": 0,
+            "isolatedTextSlotCount": 0,
+            "allTextSlotsIsolated": false,
+            "source": "air1-descriptor"
+          },
+          "l1Admission": "rejected",
+          "l1Tier": 2,
+          "classification": "DYNAMIC_ONLY",
+          "reasons": [
+            "AttrSlot:identifier",
+            "FragmentSlot:identifier",
+            "dynamic-attr-slot",
+            "dynamic-fragment-slot"
+          ]
+        },
+        {
+          "templateSourceId": "ui/core.js:73:11",
+          "templateId": null,
+          "componentShapeKey": "cs_933d1ffa55e866db",
+          "componentShapeSignature": "root(path())",
+          "fragmentKind": "string",
+          "skeletonElementCount": 1,
+          "slotCounts": {
+            "TextSlot": 0,
+            "AttrSlot": 0,
+            "ClassSlot": 0,
+            "StyleSlot": 0,
+            "FragmentSlot": 0
+          },
+          "slotTotal": 0,
+          "hasDynamicText": false,
+          "hasDynamicClass": false,
+          "hasDynamicStyle": false,
+          "hasDynamicFragment": false,
+          "hasDynamicAttr": false,
+          "externalDepsCount": 24,
+          "externalDeps": {
+            "matchedRuleCount": 4,
+            "externalAncestorClassCount": 2,
+            "rootStateClassCount": 0,
+            "nthChildSelectorCount": 0,
+            "cssVarCount": 22
+          },
+          "pseudoElementCount": 0,
+          "intrinsicWidthIsolation": {
+            "state": "no-text-slots",
+            "textSlotCount": 0,
+            "isolatedTextSlotCount": 0,
+            "allTextSlotsIsolated": false,
+            "source": "air1-descriptor"
+          },
+          "l1Admission": "rejected",
+          "l1Tier": 2,
+          "classification": "CLONE_READY",
+          "reasons": [
+            "static-clone-only"
+          ]
+        },
+        {
+          "templateSourceId": "ui/core.js:74:11",
+          "templateId": null,
+          "componentShapeKey": "cs_933d1ffa55e866db",
+          "componentShapeSignature": "root(path())",
+          "fragmentKind": "string",
+          "skeletonElementCount": 1,
+          "slotCounts": {
+            "TextSlot": 0,
+            "AttrSlot": 0,
+            "ClassSlot": 0,
+            "StyleSlot": 0,
+            "FragmentSlot": 0
+          },
+          "slotTotal": 0,
+          "hasDynamicText": false,
+          "hasDynamicClass": false,
+          "hasDynamicStyle": false,
+          "hasDynamicFragment": false,
+          "hasDynamicAttr": false,
+          "externalDepsCount": 24,
+          "externalDeps": {
+            "matchedRuleCount": 4,
+            "externalAncestorClassCount": 2,
+            "rootStateClassCount": 0,
+            "nthChildSelectorCount": 0,
+            "cssVarCount": 22
+          },
+          "pseudoElementCount": 0,
+          "intrinsicWidthIsolation": {
+            "state": "no-text-slots",
+            "textSlotCount": 0,
+            "isolatedTextSlotCount": 0,
+            "allTextSlotsIsolated": false,
+            "source": "air1-descriptor"
+          },
+          "l1Admission": "rejected",
+          "l1Tier": 2,
+          "classification": "CLONE_READY",
+          "reasons": [
+            "static-clone-only"
+          ]
+        },
+        {
+          "templateSourceId": "ui/core.js:75:11",
+          "templateId": null,
+          "componentShapeKey": "cs_e827198a0f2d738a",
+          "componentShapeSignature": "root(circle(),path())",
+          "fragmentKind": "string",
+          "skeletonElementCount": 2,
+          "slotCounts": {
+            "TextSlot": 0,
+            "AttrSlot": 0,
+            "ClassSlot": 0,
+            "StyleSlot": 0,
+            "FragmentSlot": 0
+          },
+          "slotTotal": 0,
+          "hasDynamicText": false,
+          "hasDynamicClass": false,
+          "hasDynamicStyle": false,
+          "hasDynamicFragment": false,
+          "hasDynamicAttr": false,
+          "externalDepsCount": 24,
+          "externalDeps": {
+            "matchedRuleCount": 4,
+            "externalAncestorClassCount": 2,
+            "rootStateClassCount": 0,
+            "nthChildSelectorCount": 0,
+            "cssVarCount": 22
+          },
+          "pseudoElementCount": 0,
+          "intrinsicWidthIsolation": {
+            "state": "no-text-slots",
+            "textSlotCount": 0,
+            "isolatedTextSlotCount": 0,
+            "allTextSlotsIsolated": false,
+            "source": "air1-descriptor"
+          },
+          "l1Admission": "rejected",
+          "l1Tier": 2,
+          "classification": "CLONE_READY",
+          "reasons": [
+            "static-clone-only"
+          ]
+        },
+        {
+          "templateSourceId": "ui/core.js:76:13",
+          "templateId": null,
+          "componentShapeKey": "cs_933d1ffa55e866db",
+          "componentShapeSignature": "root(path())",
+          "fragmentKind": "string",
+          "skeletonElementCount": 1,
+          "slotCounts": {
+            "TextSlot": 0,
+            "AttrSlot": 0,
+            "ClassSlot": 0,
+            "StyleSlot": 0,
+            "FragmentSlot": 0
+          },
+          "slotTotal": 0,
+          "hasDynamicText": false,
+          "hasDynamicClass": false,
+          "hasDynamicStyle": false,
+          "hasDynamicFragment": false,
+          "hasDynamicAttr": false,
+          "externalDepsCount": 24,
+          "externalDeps": {
+            "matchedRuleCount": 4,
+            "externalAncestorClassCount": 2,
+            "rootStateClassCount": 0,
+            "nthChildSelectorCount": 0,
+            "cssVarCount": 22
+          },
+          "pseudoElementCount": 0,
+          "intrinsicWidthIsolation": {
+            "state": "no-text-slots",
+            "textSlotCount": 0,
+            "isolatedTextSlotCount": 0,
+            "allTextSlotsIsolated": false,
+            "source": "air1-descriptor"
+          },
+          "l1Admission": "rejected",
+          "l1Tier": 2,
+          "classification": "CLONE_READY",
+          "reasons": [
+            "static-clone-only"
+          ]
+        },
+        {
+          "templateSourceId": "ui/core.js:77:11",
+          "templateId": null,
+          "componentShapeKey": "cs_bcc8c4408105a451",
+          "componentShapeSignature": "root(rect(),path())",
+          "fragmentKind": "string",
+          "skeletonElementCount": 2,
+          "slotCounts": {
+            "TextSlot": 0,
+            "AttrSlot": 0,
+            "ClassSlot": 0,
+            "StyleSlot": 0,
+            "FragmentSlot": 0
+          },
+          "slotTotal": 0,
+          "hasDynamicText": false,
+          "hasDynamicClass": false,
+          "hasDynamicStyle": false,
+          "hasDynamicFragment": false,
+          "hasDynamicAttr": false,
+          "externalDepsCount": 24,
+          "externalDeps": {
+            "matchedRuleCount": 4,
+            "externalAncestorClassCount": 2,
+            "rootStateClassCount": 0,
+            "nthChildSelectorCount": 0,
+            "cssVarCount": 22
+          },
+          "pseudoElementCount": 0,
+          "intrinsicWidthIsolation": {
+            "state": "no-text-slots",
+            "textSlotCount": 0,
+            "isolatedTextSlotCount": 0,
+            "allTextSlotsIsolated": false,
+            "source": "air1-descriptor"
+          },
+          "l1Admission": "rejected",
+          "l1Tier": 2,
+          "classification": "CLONE_READY",
+          "reasons": [
+            "static-clone-only"
+          ]
+        },
+        {
+          "templateSourceId": "ui/core.js:78:11",
+          "templateId": null,
+          "componentShapeKey": "cs_933d1ffa55e866db",
+          "componentShapeSignature": "root(path())",
+          "fragmentKind": "string",
+          "skeletonElementCount": 1,
+          "slotCounts": {
+            "TextSlot": 0,
+            "AttrSlot": 0,
+            "ClassSlot": 0,
+            "StyleSlot": 0,
+            "FragmentSlot": 0
+          },
+          "slotTotal": 0,
+          "hasDynamicText": false,
+          "hasDynamicClass": false,
+          "hasDynamicStyle": false,
+          "hasDynamicFragment": false,
+          "hasDynamicAttr": false,
+          "externalDepsCount": 24,
+          "externalDeps": {
+            "matchedRuleCount": 4,
+            "externalAncestorClassCount": 2,
+            "rootStateClassCount": 0,
+            "nthChildSelectorCount": 0,
+            "cssVarCount": 22
+          },
+          "pseudoElementCount": 0,
+          "intrinsicWidthIsolation": {
+            "state": "no-text-slots",
+            "textSlotCount": 0,
+            "isolatedTextSlotCount": 0,
+            "allTextSlotsIsolated": false,
+            "source": "air1-descriptor"
+          },
+          "l1Admission": "rejected",
+          "l1Tier": 2,
+          "classification": "CLONE_READY",
+          "reasons": [
+            "static-clone-only"
+          ]
+        },
+        {
+          "templateSourceId": "ui/core.js:79:14",
+          "templateId": null,
+          "componentShapeKey": "cs_933d1ffa55e866db",
+          "componentShapeSignature": "root(path())",
+          "fragmentKind": "string",
+          "skeletonElementCount": 1,
+          "slotCounts": {
+            "TextSlot": 0,
+            "AttrSlot": 0,
+            "ClassSlot": 0,
+            "StyleSlot": 0,
+            "FragmentSlot": 0
+          },
+          "slotTotal": 0,
+          "hasDynamicText": false,
+          "hasDynamicClass": false,
+          "hasDynamicStyle": false,
+          "hasDynamicFragment": false,
+          "hasDynamicAttr": false,
+          "externalDepsCount": 24,
+          "externalDeps": {
+            "matchedRuleCount": 4,
+            "externalAncestorClassCount": 2,
+            "rootStateClassCount": 0,
+            "nthChildSelectorCount": 0,
+            "cssVarCount": 22
+          },
+          "pseudoElementCount": 0,
+          "intrinsicWidthIsolation": {
+            "state": "no-text-slots",
+            "textSlotCount": 0,
+            "isolatedTextSlotCount": 0,
+            "allTextSlotsIsolated": false,
+            "source": "air1-descriptor"
+          },
+          "l1Admission": "rejected",
+          "l1Tier": 2,
+          "classification": "CLONE_READY",
+          "reasons": [
+            "static-clone-only"
+          ]
+        },
+        {
+          "templateSourceId": "ui/core.js:80:11",
+          "templateId": null,
+          "componentShapeKey": "cs_933d1ffa55e866db",
+          "componentShapeSignature": "root(path())",
+          "fragmentKind": "string",
+          "skeletonElementCount": 1,
+          "slotCounts": {
+            "TextSlot": 0,
+            "AttrSlot": 0,
+            "ClassSlot": 0,
+            "StyleSlot": 0,
+            "FragmentSlot": 0
+          },
+          "slotTotal": 0,
+          "hasDynamicText": false,
+          "hasDynamicClass": false,
+          "hasDynamicStyle": false,
+          "hasDynamicFragment": false,
+          "hasDynamicAttr": false,
+          "externalDepsCount": 24,
+          "externalDeps": {
+            "matchedRuleCount": 4,
+            "externalAncestorClassCount": 2,
+            "rootStateClassCount": 0,
+            "nthChildSelectorCount": 0,
+            "cssVarCount": 22
+          },
+          "pseudoElementCount": 0,
+          "intrinsicWidthIsolation": {
+            "state": "no-text-slots",
+            "textSlotCount": 0,
+            "isolatedTextSlotCount": 0,
+            "allTextSlotsIsolated": false,
+            "source": "air1-descriptor"
+          },
+          "l1Admission": "rejected",
+          "l1Tier": 2,
+          "classification": "CLONE_READY",
+          "reasons": [
+            "static-clone-only"
+          ]
+        },
+        {
+          "templateSourceId": "ui/core.js:81:11",
+          "templateId": null,
+          "componentShapeKey": "cs_bcc8c4408105a451",
+          "componentShapeSignature": "root(rect(),path())",
+          "fragmentKind": "string",
+          "skeletonElementCount": 2,
+          "slotCounts": {
+            "TextSlot": 0,
+            "AttrSlot": 0,
+            "ClassSlot": 0,
+            "StyleSlot": 0,
+            "FragmentSlot": 0
+          },
+          "slotTotal": 0,
+          "hasDynamicText": false,
+          "hasDynamicClass": false,
+          "hasDynamicStyle": false,
+          "hasDynamicFragment": false,
+          "hasDynamicAttr": false,
+          "externalDepsCount": 24,
+          "externalDeps": {
+            "matchedRuleCount": 4,
+            "externalAncestorClassCount": 2,
+            "rootStateClassCount": 0,
+            "nthChildSelectorCount": 0,
+            "cssVarCount": 22
+          },
+          "pseudoElementCount": 0,
+          "intrinsicWidthIsolation": {
+            "state": "no-text-slots",
+            "textSlotCount": 0,
+            "isolatedTextSlotCount": 0,
+            "allTextSlotsIsolated": false,
+            "source": "air1-descriptor"
+          },
+          "l1Admission": "rejected",
+          "l1Tier": 2,
+          "classification": "CLONE_READY",
+          "reasons": [
+            "static-clone-only"
+          ]
+        },
+        {
+          "templateSourceId": "ui/core.js:84:12",
+          "templateId": null,
+          "componentShapeKey": "cs_6f23043e8dd2e640",
+          "componentShapeSignature": "root(svg())",
+          "fragmentKind": "concat",
+          "skeletonElementCount": 1,
+          "slotCounts": {
+            "TextSlot": 0,
+            "AttrSlot": 0,
+            "ClassSlot": 0,
+            "StyleSlot": 0,
+            "FragmentSlot": 1
+          },
+          "slotTotal": 1,
+          "hasDynamicText": false,
+          "hasDynamicClass": false,
+          "hasDynamicStyle": false,
+          "hasDynamicFragment": true,
+          "hasDynamicAttr": false,
+          "externalDepsCount": 30,
+          "externalDeps": {
+            "matchedRuleCount": 15,
+            "externalAncestorClassCount": 8,
+            "rootStateClassCount": 0,
+            "nthChildSelectorCount": 0,
+            "cssVarCount": 22
+          },
+          "pseudoElementCount": 0,
+          "intrinsicWidthIsolation": {
+            "state": "no-text-slots",
+            "textSlotCount": 0,
+            "isolatedTextSlotCount": 0,
+            "allTextSlotsIsolated": false,
+            "source": "air1-descriptor"
+          },
+          "l1Admission": "rejected",
+          "l1Tier": 2,
+          "classification": "DYNAMIC_ONLY",
+          "reasons": [
+            "FragmentSlot:index-access",
+            "dynamic-fragment-slot"
+          ]
+        },
+        {
+          "templateSourceId": "ui/hud.js:161:13",
+          "templateId": null,
+          "componentShapeKey": "cs_7e41f1a8639fd5a3",
+          "componentShapeSignature": "root(b())",
+          "fragmentKind": "concat",
+          "skeletonElementCount": 1,
+          "slotCounts": {
+            "TextSlot": 2,
+            "AttrSlot": 0,
+            "ClassSlot": 0,
+            "StyleSlot": 0,
+            "FragmentSlot": 0
+          },
+          "slotTotal": 2,
+          "hasDynamicText": true,
+          "hasDynamicClass": false,
+          "hasDynamicStyle": false,
+          "hasDynamicFragment": false,
+          "hasDynamicAttr": false,
+          "externalDepsCount": 33,
+          "externalDeps": {
+            "matchedRuleCount": 13,
+            "externalAncestorClassCount": 10,
+            "rootStateClassCount": 0,
+            "nthChildSelectorCount": 0,
+            "cssVarCount": 23
+          },
+          "pseudoElementCount": 0,
+          "intrinsicWidthIsolation": {
+            "state": "not-isolated",
+            "textSlotCount": 2,
+            "isolatedTextSlotCount": 0,
+            "allTextSlotsIsolated": false,
+            "source": "air1-descriptor"
+          },
+          "l1Admission": "rejected",
+          "l1Tier": 2,
+          "classification": "NEEDS_DYNAMIC_SLOTS",
+          "reasons": [
+            "TextSlot:member-access",
+            "TextSlot:ternary",
+            "dynamic-text-slot"
+          ]
+        },
+        {
+          "templateSourceId": "ui/hud.js:188:16",
+          "templateId": null,
+          "componentShapeKey": "cs_fea198b292e9cef9",
+          "componentShapeSignature": "root(div.b-lbl())",
+          "fragmentKind": "concat",
+          "skeletonElementCount": 1,
+          "slotCounts": {
+            "TextSlot": 1,
+            "AttrSlot": 0,
+            "ClassSlot": 0,
+            "StyleSlot": 0,
+            "FragmentSlot": 0
+          },
+          "slotTotal": 1,
+          "hasDynamicText": true,
+          "hasDynamicClass": false,
+          "hasDynamicStyle": false,
+          "hasDynamicFragment": false,
+          "hasDynamicAttr": false,
+          "externalDepsCount": 24,
+          "externalDeps": {
+            "matchedRuleCount": 6,
+            "externalAncestorClassCount": 2,
+            "rootStateClassCount": 0,
+            "nthChildSelectorCount": 0,
+            "cssVarCount": 22
+          },
+          "pseudoElementCount": 0,
+          "intrinsicWidthIsolation": {
+            "state": "not-isolated",
+            "textSlotCount": 1,
+            "isolatedTextSlotCount": 0,
+            "allTextSlotsIsolated": false,
+            "source": "air1-descriptor"
+          },
+          "l1Admission": "rejected",
+          "l1Tier": 2,
+          "classification": "NEEDS_DYNAMIC_SLOTS",
+          "reasons": [
+            "TextSlot:identifier",
+            "dynamic-text-slot"
+          ]
+        },
+        {
+          "templateSourceId": "ui/hud.js:188:7",
+          "templateId": null,
+          "componentShapeKey": "cs_18e621982949b463",
+          "componentShapeSignature": "root(div.b-main())",
+          "fragmentKind": "concat",
+          "skeletonElementCount": 1,
+          "slotCounts": {
+            "TextSlot": 1,
+            "AttrSlot": 0,
+            "ClassSlot": 0,
+            "StyleSlot": 0,
+            "FragmentSlot": 2
+          },
+          "slotTotal": 3,
+          "hasDynamicText": true,
+          "hasDynamicClass": false,
+          "hasDynamicStyle": false,
+          "hasDynamicFragment": true,
+          "hasDynamicAttr": false,
+          "externalDepsCount": 25,
+          "externalDeps": {
+            "matchedRuleCount": 7,
+            "externalAncestorClassCount": 3,
+            "rootStateClassCount": 0,
+            "nthChildSelectorCount": 0,
+            "cssVarCount": 22
+          },
+          "pseudoElementCount": 0,
+          "intrinsicWidthIsolation": {
+            "state": "not-isolated",
+            "textSlotCount": 1,
+            "isolatedTextSlotCount": 0,
+            "allTextSlotsIsolated": false,
+            "source": "air1-descriptor"
+          },
+          "l1Admission": "rejected",
+          "l1Tier": 2,
+          "classification": "DYNAMIC_ONLY",
+          "reasons": [
+            "FragmentSlot:ternary",
+            "TextSlot:identifier",
+            "dynamic-fragment-slot",
+            "dynamic-text-slot"
+          ]
+        },
+        {
+          "templateSourceId": "ui/hud.js:189:54",
+          "templateId": null,
+          "componentShapeKey": "cs_92ed1ca94b71050b",
+          "componentShapeSignature": "root(kbd())",
+          "fragmentKind": "concat",
+          "skeletonElementCount": 1,
+          "slotCounts": {
+            "TextSlot": 1,
+            "AttrSlot": 0,
+            "ClassSlot": 0,
+            "StyleSlot": 0,
+            "FragmentSlot": 0
+          },
+          "slotTotal": 1,
+          "hasDynamicText": true,
+          "hasDynamicClass": false,
+          "hasDynamicStyle": false,
+          "hasDynamicFragment": false,
+          "hasDynamicAttr": false,
+          "externalDepsCount": 26,
+          "externalDeps": {
+            "matchedRuleCount": 6,
+            "externalAncestorClassCount": 4,
+            "rootStateClassCount": 0,
+            "nthChildSelectorCount": 0,
+            "cssVarCount": 22
+          },
+          "pseudoElementCount": 0,
+          "intrinsicWidthIsolation": {
+            "state": "not-isolated",
+            "textSlotCount": 1,
+            "isolatedTextSlotCount": 0,
+            "allTextSlotsIsolated": false,
+            "source": "air1-descriptor"
+          },
+          "l1Admission": "rejected",
+          "l1Tier": 2,
+          "classification": "NEEDS_DYNAMIC_SLOTS",
+          "reasons": [
+            "TextSlot:identifier",
+            "dynamic-text-slot"
+          ]
+        },
+        {
+          "templateSourceId": "ui/hud.js:347:14",
+          "templateId": null,
+          "componentShapeKey": "cs_a94a757abeb8c19f",
+          "componentShapeSignature": "root(span(kbd(),kbd(),kbd(),kbd()),span(),span(kbd(),kbd()),span(kbd(),kbd(),kbd()),span(kbd(),kbd()),span(),span(kbd()))",
+          "fragmentKind": "concat",
+          "skeletonElementCount": 19,
+          "slotCounts": {
+            "TextSlot": 0,
+            "AttrSlot": 0,
+            "ClassSlot": 0,
+            "StyleSlot": 0,
+            "FragmentSlot": 0
+          },
+          "slotTotal": 0,
+          "hasDynamicText": false,
+          "hasDynamicClass": false,
+          "hasDynamicStyle": false,
+          "hasDynamicFragment": false,
+          "hasDynamicAttr": false,
+          "externalDepsCount": 33,
+          "externalDeps": {
+            "matchedRuleCount": 13,
+            "externalAncestorClassCount": 11,
+            "rootStateClassCount": 0,
+            "nthChildSelectorCount": 0,
+            "cssVarCount": 22
+          },
+          "pseudoElementCount": 0,
+          "intrinsicWidthIsolation": {
+            "state": "no-text-slots",
+            "textSlotCount": 0,
+            "isolatedTextSlotCount": 0,
+            "allTextSlotsIsolated": false,
+            "source": "air1-descriptor"
+          },
+          "l1Admission": "rejected",
+          "l1Tier": 2,
+          "classification": "CLONE_READY",
+          "reasons": [
+            "static-clone-only"
+          ]
+        },
+        {
+          "templateSourceId": "ui/hud.js:355:12",
+          "templateId": null,
+          "componentShapeKey": "cs_1dfe74b406362711",
+          "componentShapeSignature": "root(span(b.t1(),kbd(),kbd()),span(b.t2(),kbd(),kbd(),kbd(),kbd(),kbd(),kbd(),kbd()),span(),span(kbd()))",
+          "fragmentKind": "concat",
+          "skeletonElementCount": 16,
+          "slotCounts": {
+            "TextSlot": 0,
+            "AttrSlot": 0,
+            "ClassSlot": 0,
+            "StyleSlot": 0,
+            "FragmentSlot": 0
+          },
+          "slotTotal": 0,
+          "hasDynamicText": false,
+          "hasDynamicClass": false,
+          "hasDynamicStyle": false,
+          "hasDynamicFragment": false,
+          "hasDynamicAttr": false,
+          "externalDepsCount": 42,
+          "externalDeps": {
+            "matchedRuleCount": 28,
+            "externalAncestorClassCount": 19,
+            "rootStateClassCount": 0,
+            "nthChildSelectorCount": 0,
+            "cssVarCount": 23
+          },
+          "pseudoElementCount": 0,
+          "intrinsicWidthIsolation": {
+            "state": "no-text-slots",
+            "textSlotCount": 0,
+            "isolatedTextSlotCount": 0,
+            "allTextSlotsIsolated": false,
+            "source": "air1-descriptor"
+          },
+          "l1Admission": "rejected",
+          "l1Tier": 2,
+          "classification": "CLONE_READY",
+          "reasons": [
+            "static-clone-only"
+          ]
+        },
+        {
+          "templateSourceId": "ui/hud.js:98:40",
+          "templateId": null,
+          "componentShapeKey": "cs_103e38cd43cfd6ff",
+          "componentShapeSignature": "root(span.k(),span.n(),span.a())",
+          "fragmentKind": "concat",
+          "skeletonElementCount": 3,
+          "slotCounts": {
+            "TextSlot": 2,
+            "AttrSlot": 0,
+            "ClassSlot": 0,
+            "StyleSlot": 0,
+            "FragmentSlot": 0
+          },
+          "slotTotal": 2,
+          "hasDynamicText": true,
+          "hasDynamicClass": false,
+          "hasDynamicStyle": false,
+          "hasDynamicFragment": false,
+          "hasDynamicAttr": false,
+          "externalDepsCount": 32,
+          "externalDeps": {
+            "matchedRuleCount": 19,
+            "externalAncestorClassCount": 10,
+            "rootStateClassCount": 0,
+            "nthChildSelectorCount": 0,
+            "cssVarCount": 22
+          },
+          "pseudoElementCount": 0,
+          "intrinsicWidthIsolation": {
+            "state": "not-isolated",
+            "textSlotCount": 2,
+            "isolatedTextSlotCount": 0,
+            "allTextSlotsIsolated": false,
+            "source": "air1-descriptor"
+          },
+          "l1Admission": "rejected",
+          "l1Tier": 2,
+          "classification": "NEEDS_DYNAMIC_SLOTS",
+          "reasons": [
+            "TextSlot:member-access",
+            "TextSlot:ternary",
+            "dynamic-text-slot"
+          ]
+        },
+        {
+          "templateSourceId": "ui/menu.js:172:17",
+          "templateId": null,
+          "componentShapeKey": "cs_7e41f1a8639fd5a3",
+          "componentShapeSignature": "root(b())",
+          "fragmentKind": "concat",
+          "skeletonElementCount": 1,
+          "slotCounts": {
+            "TextSlot": 1,
+            "AttrSlot": 0,
+            "ClassSlot": 0,
+            "StyleSlot": 0,
+            "FragmentSlot": 0
+          },
+          "slotTotal": 1,
+          "hasDynamicText": true,
+          "hasDynamicClass": false,
+          "hasDynamicStyle": false,
+          "hasDynamicFragment": false,
+          "hasDynamicAttr": false,
+          "externalDepsCount": 33,
+          "externalDeps": {
+            "matchedRuleCount": 13,
+            "externalAncestorClassCount": 10,
+            "rootStateClassCount": 0,
+            "nthChildSelectorCount": 0,
+            "cssVarCount": 23
+          },
+          "pseudoElementCount": 0,
+          "intrinsicWidthIsolation": {
+            "state": "not-isolated",
+            "textSlotCount": 1,
+            "isolatedTextSlotCount": 0,
+            "allTextSlotsIsolated": false,
+            "source": "air1-descriptor"
+          },
+          "l1Admission": "rejected",
+          "l1Tier": 2,
+          "classification": "NEEDS_DYNAMIC_SLOTS",
+          "reasons": [
+            "TextSlot:call",
+            "dynamic-text-slot"
+          ]
+        },
+        {
+          "templateSourceId": "ui/menu.js:174:33",
+          "templateId": null,
+          "componentShapeKey": "cs_bb55bc87792c5aaa",
+          "componentShapeSignature": "root(b(),b())",
+          "fragmentKind": "concat",
+          "skeletonElementCount": 2,
+          "slotCounts": {
+            "TextSlot": 2,
+            "AttrSlot": 0,
+            "ClassSlot": 0,
+            "StyleSlot": 0,
+            "FragmentSlot": 0
+          },
+          "slotTotal": 2,
+          "hasDynamicText": true,
+          "hasDynamicClass": false,
+          "hasDynamicStyle": false,
+          "hasDynamicFragment": false,
+          "hasDynamicAttr": false,
+          "externalDepsCount": 33,
+          "externalDeps": {
+            "matchedRuleCount": 13,
+            "externalAncestorClassCount": 10,
+            "rootStateClassCount": 0,
+            "nthChildSelectorCount": 0,
+            "cssVarCount": 23
+          },
+          "pseudoElementCount": 0,
+          "intrinsicWidthIsolation": {
+            "state": "not-isolated",
+            "textSlotCount": 2,
+            "isolatedTextSlotCount": 0,
+            "allTextSlotsIsolated": false,
+            "source": "air1-descriptor"
+          },
+          "l1Admission": "rejected",
+          "l1Tier": 2,
+          "classification": "NEEDS_DYNAMIC_SLOTS",
+          "reasons": [
+            "TextSlot:index-access",
+            "dynamic-text-slot"
+          ]
+        },
+        {
+          "templateSourceId": "ui/menu.js:333:38",
+          "templateId": null,
+          "componentShapeKey": "cs_db572e5b6f166c43",
+          "componentShapeSignature": "root(span())",
+          "fragmentKind": "string",
+          "skeletonElementCount": 1,
+          "slotCounts": {
+            "TextSlot": 0,
+            "AttrSlot": 0,
+            "ClassSlot": 0,
+            "StyleSlot": 0,
+            "FragmentSlot": 0
+          },
+          "slotTotal": 0,
+          "hasDynamicText": false,
+          "hasDynamicClass": false,
+          "hasDynamicStyle": false,
+          "hasDynamicFragment": false,
+          "hasDynamicAttr": false,
+          "externalDepsCount": 29,
+          "externalDeps": {
+            "matchedRuleCount": 9,
+            "externalAncestorClassCount": 7,
+            "rootStateClassCount": 0,
+            "nthChildSelectorCount": 0,
+            "cssVarCount": 22
+          },
+          "pseudoElementCount": 0,
+          "intrinsicWidthIsolation": {
+            "state": "no-text-slots",
+            "textSlotCount": 0,
+            "isolatedTextSlotCount": 0,
+            "allTextSlotsIsolated": false,
+            "source": "air1-descriptor"
+          },
+          "l1Admission": "rejected",
+          "l1Tier": 2,
+          "classification": "CLONE_READY",
+          "reasons": [
+            "static-clone-only"
+          ]
+        },
+        {
+          "templateSourceId": "ui/menu.js:73:9",
+          "templateId": null,
+          "componentShapeKey": "cs_efdbdd7fff9683c1",
+          "componentShapeSignature": "root(span.tag(),img(),span.nm())",
+          "fragmentKind": "concat",
+          "skeletonElementCount": 3,
+          "slotCounts": {
+            "TextSlot": 2,
+            "AttrSlot": 1,
+            "ClassSlot": 0,
+            "StyleSlot": 0,
+            "FragmentSlot": 0
+          },
+          "slotTotal": 3,
+          "hasDynamicText": true,
+          "hasDynamicClass": false,
+          "hasDynamicStyle": false,
+          "hasDynamicFragment": false,
+          "hasDynamicAttr": true,
+          "externalDepsCount": 41,
+          "externalDeps": {
+            "matchedRuleCount": 36,
+            "externalAncestorClassCount": 15,
+            "rootStateClassCount": 0,
+            "nthChildSelectorCount": 0,
+            "cssVarCount": 25
+          },
+          "pseudoElementCount": 1,
+          "intrinsicWidthIsolation": {
+            "state": "not-isolated",
+            "textSlotCount": 2,
+            "isolatedTextSlotCount": 0,
+            "allTextSlotsIsolated": false,
+            "source": "air1-descriptor"
+          },
+          "l1Admission": "rejected",
+          "l1Tier": 2,
+          "classification": "NEEDS_DYNAMIC_SLOTS",
+          "reasons": [
+            "AttrSlot:member-access",
+            "TextSlot:member-access",
+            "TextSlot:ternary",
+            "dynamic-attr-slot",
+            "dynamic-text-slot"
+          ]
+        },
+        {
+          "templateSourceId": "ui/menu.js:94:9",
+          "templateId": null,
+          "componentShapeKey": "cs_5626e810e2e90cc1",
+          "componentShapeSignature": "root(span.no(),span.nm())",
+          "fragmentKind": "concat",
+          "skeletonElementCount": 2,
+          "slotCounts": {
+            "TextSlot": 2,
+            "AttrSlot": 0,
+            "ClassSlot": 0,
+            "StyleSlot": 0,
+            "FragmentSlot": 0
+          },
+          "slotTotal": 2,
+          "hasDynamicText": true,
+          "hasDynamicClass": false,
+          "hasDynamicStyle": false,
+          "hasDynamicFragment": false,
+          "hasDynamicAttr": false,
+          "externalDepsCount": 39,
+          "externalDeps": {
+            "matchedRuleCount": 30,
+            "externalAncestorClassCount": 14,
+            "rootStateClassCount": 0,
+            "nthChildSelectorCount": 0,
+            "cssVarCount": 24
+          },
+          "pseudoElementCount": 1,
+          "intrinsicWidthIsolation": {
+            "state": "not-isolated",
+            "textSlotCount": 2,
+            "isolatedTextSlotCount": 0,
+            "allTextSlotsIsolated": false,
+            "source": "air1-descriptor"
+          },
+          "l1Admission": "rejected",
+          "l1Tier": 2,
+          "classification": "NEEDS_DYNAMIC_SLOTS",
+          "reasons": [
+            "TextSlot:call",
+            "TextSlot:index-access",
+            "dynamic-text-slot"
+          ]
+        }
+      ]
+    },
+    {
+      "gameId": "brick-breaker",
+      "requested": true,
+      "artifactStatus": "present",
+      "gitCommit": "9ca408fc87f88ce580fbf07aa7659b68fa7bb3d6",
+      "topTemplatesTotalAvailable": 8,
+      "templatesAudited": 8,
+      "summary": {
+        "templateCount": 8,
+        "byClassification": {
+          "CLONE_READY": 4,
+          "NEEDS_DYNAMIC_SLOTS": 4,
+          "DYNAMIC_ONLY": 0
+        },
+        "slotTotals": {
+          "TextSlot": 11,
+          "AttrSlot": 0,
+          "ClassSlot": 0,
+          "StyleSlot": 0,
+          "FragmentSlot": 0
+        },
+        "skeletonNodeTotal": 14,
+        "cloneReadySkeletonNodes": 5,
+        "cloneReadyShare": 0.357143
+      },
+      "templates": [
+        {
+          "templateSourceId": "src/main.ts:333:26",
+          "templateId": null,
+          "componentShapeKey": "cs_dffe3a46c60b6e9c",
+          "componentShapeSignature": "root(i(),b())",
+          "fragmentKind": "template",
+          "skeletonElementCount": 2,
+          "slotCounts": {
+            "TextSlot": 3,
+            "AttrSlot": 0,
+            "ClassSlot": 0,
+            "StyleSlot": 0,
+            "FragmentSlot": 0
+          },
+          "slotTotal": 3,
+          "hasDynamicText": true,
+          "hasDynamicClass": false,
+          "hasDynamicStyle": false,
+          "hasDynamicFragment": false,
+          "hasDynamicAttr": false,
+          "externalDepsCount": 41,
+          "externalDeps": {
+            "matchedRuleCount": 29,
+            "externalAncestorClassCount": 21,
+            "rootStateClassCount": 0,
+            "nthChildSelectorCount": 0,
+            "cssVarCount": 20
+          },
+          "pseudoElementCount": 0,
+          "intrinsicWidthIsolation": {
+            "state": "not-isolated",
+            "textSlotCount": 3,
+            "isolatedTextSlotCount": 0,
+            "allTextSlotsIsolated": false,
+            "source": "air1-descriptor"
+          },
+          "l1Admission": "rejected",
+          "l1Tier": 2,
+          "classification": "NEEDS_DYNAMIC_SLOTS",
+          "reasons": [
+            "TextSlot:call",
+            "TextSlot:member-access",
+            "dynamic-text-slot"
+          ]
+        },
+        {
+          "templateSourceId": "src/main.ts:340:26",
+          "templateId": null,
+          "componentShapeKey": "cs_dffe3a46c60b6e9c",
+          "componentShapeSignature": "root(i(),b())",
+          "fragmentKind": "template",
+          "skeletonElementCount": 2,
+          "slotCounts": {
+            "TextSlot": 1,
+            "AttrSlot": 0,
+            "ClassSlot": 0,
+            "StyleSlot": 0,
+            "FragmentSlot": 0
+          },
+          "slotTotal": 1,
+          "hasDynamicText": true,
+          "hasDynamicClass": false,
+          "hasDynamicStyle": false,
+          "hasDynamicFragment": false,
+          "hasDynamicAttr": false,
+          "externalDepsCount": 41,
+          "externalDeps": {
+            "matchedRuleCount": 29,
+            "externalAncestorClassCount": 21,
+            "rootStateClassCount": 0,
+            "nthChildSelectorCount": 0,
+            "cssVarCount": 20
+          },
+          "pseudoElementCount": 0,
+          "intrinsicWidthIsolation": {
+            "state": "not-isolated",
+            "textSlotCount": 1,
+            "isolatedTextSlotCount": 0,
+            "allTextSlotsIsolated": false,
+            "source": "air1-descriptor"
+          },
+          "l1Admission": "rejected",
+          "l1Tier": 2,
+          "classification": "NEEDS_DYNAMIC_SLOTS",
+          "reasons": [
+            "TextSlot:member-access",
+            "dynamic-text-slot"
+          ]
+        },
+        {
+          "templateSourceId": "src/main.ts:457:23",
+          "templateId": null,
+          "componentShapeKey": "cs_c07054509c08b166",
+          "componentShapeSignature": "root(span(),b())",
+          "fragmentKind": "string",
+          "skeletonElementCount": 2,
+          "slotCounts": {
+            "TextSlot": 0,
+            "AttrSlot": 0,
+            "ClassSlot": 0,
+            "StyleSlot": 0,
+            "FragmentSlot": 0
+          },
+          "slotTotal": 0,
+          "hasDynamicText": false,
+          "hasDynamicClass": false,
+          "hasDynamicStyle": false,
+          "hasDynamicFragment": false,
+          "hasDynamicAttr": false,
+          "externalDepsCount": 36,
+          "externalDeps": {
+            "matchedRuleCount": 25,
+            "externalAncestorClassCount": 17,
+            "rootStateClassCount": 0,
+            "nthChildSelectorCount": 0,
+            "cssVarCount": 19
+          },
+          "pseudoElementCount": 0,
+          "intrinsicWidthIsolation": {
+            "state": "no-text-slots",
+            "textSlotCount": 0,
+            "isolatedTextSlotCount": 0,
+            "allTextSlotsIsolated": false,
+            "source": "air1-descriptor"
+          },
+          "l1Admission": "rejected",
+          "l1Tier": 2,
+          "classification": "CLONE_READY",
+          "reasons": [
+            "static-clone-only"
+          ]
+        },
+        {
+          "templateSourceId": "src/main.ts:464:21",
+          "templateId": null,
+          "componentShapeKey": "cs_c07054509c08b166",
+          "componentShapeSignature": "root(span(),b())",
+          "fragmentKind": "template",
+          "skeletonElementCount": 2,
+          "slotCounts": {
+            "TextSlot": 3,
+            "AttrSlot": 0,
+            "ClassSlot": 0,
+            "StyleSlot": 0,
+            "FragmentSlot": 0
+          },
+          "slotTotal": 3,
+          "hasDynamicText": true,
+          "hasDynamicClass": false,
+          "hasDynamicStyle": false,
+          "hasDynamicFragment": false,
+          "hasDynamicAttr": false,
+          "externalDepsCount": 36,
+          "externalDeps": {
+            "matchedRuleCount": 25,
+            "externalAncestorClassCount": 17,
+            "rootStateClassCount": 0,
+            "nthChildSelectorCount": 0,
+            "cssVarCount": 19
+          },
+          "pseudoElementCount": 0,
+          "intrinsicWidthIsolation": {
+            "state": "not-isolated",
+            "textSlotCount": 3,
+            "isolatedTextSlotCount": 0,
+            "allTextSlotsIsolated": false,
+            "source": "air1-descriptor"
+          },
+          "l1Admission": "rejected",
+          "l1Tier": 2,
+          "classification": "NEEDS_DYNAMIC_SLOTS",
+          "reasons": [
+            "TextSlot:call",
+            "TextSlot:ternary",
+            "dynamic-text-slot"
+          ]
+        },
+        {
+          "templateSourceId": "src/main.ts:531:24",
+          "templateId": null,
+          "componentShapeKey": "cs_b1bebc68dc5baa7b",
+          "componentShapeSignature": "root(span.level-num(),span.level-name(),span.level-stars())",
+          "fragmentKind": "template",
+          "skeletonElementCount": 3,
+          "slotCounts": {
+            "TextSlot": 4,
+            "AttrSlot": 0,
+            "ClassSlot": 0,
+            "StyleSlot": 0,
+            "FragmentSlot": 0
+          },
+          "slotTotal": 4,
+          "hasDynamicText": true,
+          "hasDynamicClass": false,
+          "hasDynamicStyle": false,
+          "hasDynamicFragment": false,
+          "hasDynamicAttr": false,
+          "externalDepsCount": 28,
+          "externalDeps": {
+            "matchedRuleCount": 24,
+            "externalAncestorClassCount": 8,
+            "rootStateClassCount": 0,
+            "nthChildSelectorCount": 0,
+            "cssVarCount": 19
+          },
+          "pseudoElementCount": 1,
+          "intrinsicWidthIsolation": {
+            "state": "not-isolated",
+            "textSlotCount": 4,
+            "isolatedTextSlotCount": 0,
+            "allTextSlotsIsolated": false,
+            "source": "air1-descriptor"
+          },
+          "l1Admission": "rejected",
+          "l1Tier": 2,
+          "classification": "NEEDS_DYNAMIC_SLOTS",
+          "reasons": [
+            "TextSlot:call",
+            "TextSlot:member-access",
+            "dynamic-text-slot"
+          ]
+        },
+        {
+          "templateSourceId": "src/main.ts:690:9",
+          "templateId": null,
+          "componentShapeKey": "cs_92ed1ca94b71050b",
+          "componentShapeSignature": "root(kbd())",
+          "fragmentKind": "string",
+          "skeletonElementCount": 1,
+          "slotCounts": {
+            "TextSlot": 0,
+            "AttrSlot": 0,
+            "ClassSlot": 0,
+            "StyleSlot": 0,
+            "FragmentSlot": 0
+          },
+          "slotTotal": 0,
+          "hasDynamicText": false,
+          "hasDynamicClass": false,
+          "hasDynamicStyle": false,
+          "hasDynamicFragment": false,
+          "hasDynamicAttr": false,
+          "externalDepsCount": 21,
+          "externalDeps": {
+            "matchedRuleCount": 6,
+            "externalAncestorClassCount": 2,
+            "rootStateClassCount": 0,
+            "nthChildSelectorCount": 0,
+            "cssVarCount": 19
+          },
+          "pseudoElementCount": 0,
+          "intrinsicWidthIsolation": {
+            "state": "no-text-slots",
+            "textSlotCount": 0,
+            "isolatedTextSlotCount": 0,
+            "allTextSlotsIsolated": false,
+            "source": "air1-descriptor"
+          },
+          "l1Admission": "rejected",
+          "l1Tier": 2,
+          "classification": "CLONE_READY",
+          "reasons": [
+            "static-clone-only"
+          ]
+        },
+        {
+          "templateSourceId": "src/main.ts:692:11",
+          "templateId": null,
+          "componentShapeKey": "cs_92ed1ca94b71050b",
+          "componentShapeSignature": "root(kbd())",
+          "fragmentKind": "string",
+          "skeletonElementCount": 1,
+          "slotCounts": {
+            "TextSlot": 0,
+            "AttrSlot": 0,
+            "ClassSlot": 0,
+            "StyleSlot": 0,
+            "FragmentSlot": 0
+          },
+          "slotTotal": 0,
+          "hasDynamicText": false,
+          "hasDynamicClass": false,
+          "hasDynamicStyle": false,
+          "hasDynamicFragment": false,
+          "hasDynamicAttr": false,
+          "externalDepsCount": 21,
+          "externalDeps": {
+            "matchedRuleCount": 6,
+            "externalAncestorClassCount": 2,
+            "rootStateClassCount": 0,
+            "nthChildSelectorCount": 0,
+            "cssVarCount": 19
+          },
+          "pseudoElementCount": 0,
+          "intrinsicWidthIsolation": {
+            "state": "no-text-slots",
+            "textSlotCount": 0,
+            "isolatedTextSlotCount": 0,
+            "allTextSlotsIsolated": false,
+            "source": "air1-descriptor"
+          },
+          "l1Admission": "rejected",
+          "l1Tier": 2,
+          "classification": "CLONE_READY",
+          "reasons": [
+            "static-clone-only"
+          ]
+        },
+        {
+          "templateSourceId": "src/main.ts:693:11",
+          "templateId": null,
+          "componentShapeKey": "cs_92ed1ca94b71050b",
+          "componentShapeSignature": "root(kbd())",
+          "fragmentKind": "string",
+          "skeletonElementCount": 1,
+          "slotCounts": {
+            "TextSlot": 0,
+            "AttrSlot": 0,
+            "ClassSlot": 0,
+            "StyleSlot": 0,
+            "FragmentSlot": 0
+          },
+          "slotTotal": 0,
+          "hasDynamicText": false,
+          "hasDynamicClass": false,
+          "hasDynamicStyle": false,
+          "hasDynamicFragment": false,
+          "hasDynamicAttr": false,
+          "externalDepsCount": 21,
+          "externalDeps": {
+            "matchedRuleCount": 6,
+            "externalAncestorClassCount": 2,
+            "rootStateClassCount": 0,
+            "nthChildSelectorCount": 0,
+            "cssVarCount": 19
+          },
+          "pseudoElementCount": 0,
+          "intrinsicWidthIsolation": {
+            "state": "no-text-slots",
+            "textSlotCount": 0,
+            "isolatedTextSlotCount": 0,
+            "allTextSlotsIsolated": false,
+            "source": "air1-descriptor"
+          },
+          "l1Admission": "rejected",
+          "l1Tier": 2,
+          "classification": "CLONE_READY",
+          "reasons": [
+            "static-clone-only"
+          ]
+        }
+      ]
+    },
+    {
+      "gameId": "clash-royale",
+      "requested": true,
+      "artifactStatus": "present",
+      "gitCommit": "e75e363eb4ff01a8574707dbf6c0f57016a02f76",
+      "topTemplatesTotalAvailable": 11,
+      "templatesAudited": 11,
+      "summary": {
+        "templateCount": 11,
+        "byClassification": {
+          "CLONE_READY": 1,
+          "NEEDS_DYNAMIC_SLOTS": 6,
+          "DYNAMIC_ONLY": 4
+        },
+        "slotTotals": {
+          "TextSlot": 17,
+          "AttrSlot": 3,
+          "ClassSlot": 2,
+          "StyleSlot": 1,
+          "FragmentSlot": 5
+        },
+        "skeletonNodeTotal": 33,
+        "cloneReadySkeletonNodes": 3,
+        "cloneReadyShare": 0.090909
+      },
+      "templates": [
+        {
+          "templateSourceId": "src/main.ts:212:22",
+          "templateId": null,
+          "componentShapeKey": "cs_77d3b0bbad067c57",
+          "componentShapeSignature": "root(img(),i())",
+          "fragmentKind": "template",
+          "skeletonElementCount": 2,
+          "slotCounts": {
+            "TextSlot": 1,
+            "AttrSlot": 1,
+            "ClassSlot": 0,
+            "StyleSlot": 0,
+            "FragmentSlot": 0
+          },
+          "slotTotal": 2,
+          "hasDynamicText": true,
+          "hasDynamicClass": false,
+          "hasDynamicStyle": false,
+          "hasDynamicFragment": false,
+          "hasDynamicAttr": true,
+          "externalDepsCount": 64,
+          "externalDeps": {
+            "matchedRuleCount": 44,
+            "externalAncestorClassCount": 27,
+            "rootStateClassCount": 0,
+            "nthChildSelectorCount": 0,
+            "cssVarCount": 36
+          },
+          "pseudoElementCount": 1,
+          "intrinsicWidthIsolation": {
+            "state": "not-isolated",
+            "textSlotCount": 1,
+            "isolatedTextSlotCount": 0,
+            "allTextSlotsIsolated": false,
+            "source": "air1-descriptor"
+          },
+          "l1Admission": "rejected",
+          "l1Tier": 2,
+          "classification": "NEEDS_DYNAMIC_SLOTS",
+          "reasons": [
+            "AttrSlot:member-access",
+            "TextSlot:member-access",
+            "dynamic-attr-slot",
+            "dynamic-text-slot"
+          ]
+        },
+        {
+          "templateSourceId": "src/main.ts:303:21",
+          "templateId": null,
+          "componentShapeKey": "cs_055327141c890956",
+          "componentShapeSignature": "root(b(),small())",
+          "fragmentKind": "template",
+          "skeletonElementCount": 2,
+          "slotCounts": {
+            "TextSlot": 2,
+            "AttrSlot": 0,
+            "ClassSlot": 0,
+            "StyleSlot": 0,
+            "FragmentSlot": 0
+          },
+          "slotTotal": 2,
+          "hasDynamicText": true,
+          "hasDynamicClass": false,
+          "hasDynamicStyle": false,
+          "hasDynamicFragment": false,
+          "hasDynamicAttr": false,
+          "externalDepsCount": 64,
+          "externalDeps": {
+            "matchedRuleCount": 67,
+            "externalAncestorClassCount": 30,
+            "rootStateClassCount": 0,
+            "nthChildSelectorCount": 0,
+            "cssVarCount": 34
+          },
+          "pseudoElementCount": 0,
+          "intrinsicWidthIsolation": {
+            "state": "not-isolated",
+            "textSlotCount": 2,
+            "isolatedTextSlotCount": 0,
+            "allTextSlotsIsolated": false,
+            "source": "air1-descriptor"
+          },
+          "l1Admission": "rejected",
+          "l1Tier": 2,
+          "classification": "NEEDS_DYNAMIC_SLOTS",
+          "reasons": [
+            "TextSlot:member-access",
+            "dynamic-text-slot"
+          ]
+        },
+        {
+          "templateSourceId": "src/main.ts:363:10",
+          "templateId": null,
+          "componentShapeKey": "cs_5ada43ed49aec590",
+          "componentShapeSignature": "root(div.detail-hero(div.detail-art(img()),div.detail-meta(span.detail-rarity(),div.detail-name(h3(),i()),span.detail-kind())),p.detail-desc(),div.detail-stats())",
+          "fragmentKind": "template",
+          "skeletonElementCount": 11,
+          "slotCounts": {
+            "TextSlot": 6,
+            "AttrSlot": 1,
+            "ClassSlot": 0,
+            "StyleSlot": 1,
+            "FragmentSlot": 1
+          },
+          "slotTotal": 9,
+          "hasDynamicText": true,
+          "hasDynamicClass": false,
+          "hasDynamicStyle": true,
+          "hasDynamicFragment": true,
+          "hasDynamicAttr": true,
+          "externalDepsCount": 66,
+          "externalDeps": {
+            "matchedRuleCount": 60,
+            "externalAncestorClassCount": 29,
+            "rootStateClassCount": 0,
+            "nthChildSelectorCount": 0,
+            "cssVarCount": 36
+          },
+          "pseudoElementCount": 1,
+          "intrinsicWidthIsolation": {
+            "state": "not-isolated",
+            "textSlotCount": 6,
+            "isolatedTextSlotCount": 0,
+            "allTextSlotsIsolated": false,
+            "source": "air1-descriptor"
+          },
+          "l1Admission": "rejected",
+          "l1Tier": 2,
+          "classification": "DYNAMIC_ONLY",
+          "reasons": [
+            "AttrSlot:member-access",
+            "StyleSlot:identifier",
+            "TextSlot:call",
+            "TextSlot:index-access",
+            "TextSlot:member-access",
+            "dynamic-attr-slot",
+            "dynamic-fragment-slot",
+            "dynamic-style-slot",
+            "dynamic-text-slot"
+          ]
+        },
+        {
+          "templateSourceId": "src/main.ts:374:39",
+          "templateId": null,
+          "componentShapeKey": "cs_a2088deef370b9aa",
+          "componentShapeSignature": "root(div.detail-stat(span(),b()))",
+          "fragmentKind": "template",
+          "skeletonElementCount": 3,
+          "slotCounts": {
+            "TextSlot": 2,
+            "AttrSlot": 0,
+            "ClassSlot": 0,
+            "StyleSlot": 0,
+            "FragmentSlot": 0
+          },
+          "slotTotal": 2,
+          "hasDynamicText": true,
+          "hasDynamicClass": false,
+          "hasDynamicStyle": false,
+          "hasDynamicFragment": false,
+          "hasDynamicAttr": false,
+          "externalDepsCount": 65,
+          "externalDeps": {
+            "matchedRuleCount": 65,
+            "externalAncestorClassCount": 31,
+            "rootStateClassCount": 0,
+            "nthChildSelectorCount": 0,
+            "cssVarCount": 34
+          },
+          "pseudoElementCount": 0,
+          "intrinsicWidthIsolation": {
+            "state": "not-isolated",
+            "textSlotCount": 2,
+            "isolatedTextSlotCount": 0,
+            "allTextSlotsIsolated": false,
+            "source": "air1-descriptor"
+          },
+          "l1Admission": "rejected",
+          "l1Tier": 2,
+          "classification": "NEEDS_DYNAMIC_SLOTS",
+          "reasons": [
+            "TextSlot:identifier",
+            "dynamic-text-slot"
+          ]
+        },
+        {
+          "templateSourceId": "src/main.ts:441:19",
+          "templateId": null,
+          "componentShapeKey": "cs_2b5502d232e930c7",
+          "componentShapeSignature": "root(span.cost(),span.art(img()),span.lvl(),span.name())",
+          "fragmentKind": "template",
+          "skeletonElementCount": 5,
+          "slotCounts": {
+            "TextSlot": 2,
+            "AttrSlot": 1,
+            "ClassSlot": 0,
+            "StyleSlot": 0,
+            "FragmentSlot": 2
+          },
+          "slotTotal": 5,
+          "hasDynamicText": true,
+          "hasDynamicClass": false,
+          "hasDynamicStyle": false,
+          "hasDynamicFragment": true,
+          "hasDynamicAttr": true,
+          "externalDepsCount": 69,
+          "externalDeps": {
+            "matchedRuleCount": 93,
+            "externalAncestorClassCount": 27,
+            "rootStateClassCount": 1,
+            "nthChildSelectorCount": 4,
+            "cssVarCount": 35
+          },
+          "pseudoElementCount": 2,
+          "intrinsicWidthIsolation": {
+            "state": "not-isolated",
+            "textSlotCount": 2,
+            "isolatedTextSlotCount": 0,
+            "allTextSlotsIsolated": false,
+            "source": "air1-descriptor"
+          },
+          "l1Admission": "rejected",
+          "l1Tier": 2,
+          "classification": "DYNAMIC_ONLY",
+          "reasons": [
+            "AttrSlot:member-access",
+            "FragmentSlot:ternary",
+            "TextSlot:member-access",
+            "dynamic-attr-slot",
+            "dynamic-fragment-slot",
+            "dynamic-text-slot"
+          ]
+        },
+        {
+          "templateSourceId": "src/main.ts:443:24",
+          "templateId": null,
+          "componentShapeKey": "cs_cb2126176685b0ef",
+          "componentShapeSignature": "root(span.rarity())",
+          "fragmentKind": "template",
+          "skeletonElementCount": 1,
+          "slotCounts": {
+            "TextSlot": 1,
+            "AttrSlot": 0,
+            "ClassSlot": 0,
+            "StyleSlot": 0,
+            "FragmentSlot": 0
+          },
+          "slotTotal": 1,
+          "hasDynamicText": true,
+          "hasDynamicClass": false,
+          "hasDynamicStyle": false,
+          "hasDynamicFragment": false,
+          "hasDynamicAttr": false,
+          "externalDepsCount": 65,
+          "externalDeps": {
+            "matchedRuleCount": 68,
+            "externalAncestorClassCount": 23,
+            "rootStateClassCount": 1,
+            "nthChildSelectorCount": 4,
+            "cssVarCount": 35
+          },
+          "pseudoElementCount": 2,
+          "intrinsicWidthIsolation": {
+            "state": "not-isolated",
+            "textSlotCount": 1,
+            "isolatedTextSlotCount": 0,
+            "allTextSlotsIsolated": false,
+            "source": "air1-descriptor"
+          },
+          "l1Admission": "rejected",
+          "l1Tier": 2,
+          "classification": "NEEDS_DYNAMIC_SLOTS",
+          "reasons": [
+            "TextSlot:index-access",
+            "dynamic-text-slot"
+          ]
+        },
+        {
+          "templateSourceId": "src/main.ts:447:19",
+          "templateId": null,
+          "componentShapeKey": "cs_eb072e7d2dcff243",
+          "componentShapeSignature": "root(span.key())",
+          "fragmentKind": "template",
+          "skeletonElementCount": 1,
+          "slotCounts": {
+            "TextSlot": 1,
+            "AttrSlot": 0,
+            "ClassSlot": 0,
+            "StyleSlot": 0,
+            "FragmentSlot": 0
+          },
+          "slotTotal": 1,
+          "hasDynamicText": true,
+          "hasDynamicClass": false,
+          "hasDynamicStyle": false,
+          "hasDynamicFragment": false,
+          "hasDynamicAttr": false,
+          "externalDepsCount": 65,
+          "externalDeps": {
+            "matchedRuleCount": 68,
+            "externalAncestorClassCount": 23,
+            "rootStateClassCount": 1,
+            "nthChildSelectorCount": 4,
+            "cssVarCount": 35
+          },
+          "pseudoElementCount": 2,
+          "intrinsicWidthIsolation": {
+            "state": "not-isolated",
+            "textSlotCount": 1,
+            "isolatedTextSlotCount": 0,
+            "allTextSlotsIsolated": false,
+            "source": "air1-descriptor"
+          },
+          "l1Admission": "rejected",
+          "l1Tier": 2,
+          "classification": "NEEDS_DYNAMIC_SLOTS",
+          "reasons": [
+            "TextSlot:call",
+            "dynamic-text-slot"
+          ]
+        },
+        {
+          "templateSourceId": "src/main.ts:618:19",
+          "templateId": null,
+          "componentShapeKey": "cs_7afcf5eaefc57007",
+          "componentShapeSignature": "root(svg(path(),path()))",
+          "fragmentKind": "string",
+          "skeletonElementCount": 3,
+          "slotCounts": {
+            "TextSlot": 0,
+            "AttrSlot": 0,
+            "ClassSlot": 0,
+            "StyleSlot": 0,
+            "FragmentSlot": 0
+          },
+          "slotTotal": 0,
+          "hasDynamicText": false,
+          "hasDynamicClass": false,
+          "hasDynamicStyle": false,
+          "hasDynamicFragment": false,
+          "hasDynamicAttr": false,
+          "externalDepsCount": 40,
+          "externalDeps": {
+            "matchedRuleCount": 13,
+            "externalAncestorClassCount": 6,
+            "rootStateClassCount": 0,
+            "nthChildSelectorCount": 0,
+            "cssVarCount": 34
+          },
+          "pseudoElementCount": 0,
+          "intrinsicWidthIsolation": {
+            "state": "no-text-slots",
+            "textSlotCount": 0,
+            "isolatedTextSlotCount": 0,
+            "allTextSlotsIsolated": false,
+            "source": "air1-descriptor"
+          },
+          "l1Admission": "rejected",
+          "l1Tier": 2,
+          "classification": "CLONE_READY",
+          "reasons": [
+            "static-clone-only"
+          ]
+        },
+        {
+          "templateSourceId": "src/main.ts:624:39",
+          "templateId": null,
+          "componentShapeKey": "cs_db572e5b6f166c43",
+          "componentShapeSignature": "root(span())",
+          "fragmentKind": "template",
+          "skeletonElementCount": 1,
+          "slotCounts": {
+            "TextSlot": 0,
+            "AttrSlot": 0,
+            "ClassSlot": 1,
+            "StyleSlot": 0,
+            "FragmentSlot": 1
+          },
+          "slotTotal": 2,
+          "hasDynamicText": false,
+          "hasDynamicClass": true,
+          "hasDynamicStyle": false,
+          "hasDynamicFragment": true,
+          "hasDynamicAttr": false,
+          "externalDepsCount": 51,
+          "externalDeps": {
+            "matchedRuleCount": 26,
+            "externalAncestorClassCount": 17,
+            "rootStateClassCount": 0,
+            "nthChildSelectorCount": 0,
+            "cssVarCount": 34
+          },
+          "pseudoElementCount": 0,
+          "intrinsicWidthIsolation": {
+            "state": "no-text-slots",
+            "textSlotCount": 0,
+            "isolatedTextSlotCount": 0,
+            "allTextSlotsIsolated": false,
+            "source": "air1-descriptor"
+          },
+          "l1Admission": "rejected",
+          "l1Tier": 2,
+          "classification": "DYNAMIC_ONLY",
+          "reasons": [
+            "ClassSlot:ternary",
+            "FragmentSlot:identifier",
+            "dynamic-class-slot",
+            "dynamic-fragment-slot"
+          ]
+        },
+        {
+          "templateSourceId": "src/main.ts:641:49",
+          "templateId": null,
+          "componentShapeKey": "cs_db572e5b6f166c43",
+          "componentShapeSignature": "root(span())",
+          "fragmentKind": "template",
+          "skeletonElementCount": 1,
+          "slotCounts": {
+            "TextSlot": 0,
+            "AttrSlot": 0,
+            "ClassSlot": 1,
+            "StyleSlot": 0,
+            "FragmentSlot": 1
+          },
+          "slotTotal": 2,
+          "hasDynamicText": false,
+          "hasDynamicClass": true,
+          "hasDynamicStyle": false,
+          "hasDynamicFragment": true,
+          "hasDynamicAttr": false,
+          "externalDepsCount": 51,
+          "externalDeps": {
+            "matchedRuleCount": 26,
+            "externalAncestorClassCount": 17,
+            "rootStateClassCount": 0,
+            "nthChildSelectorCount": 0,
+            "cssVarCount": 34
+          },
+          "pseudoElementCount": 0,
+          "intrinsicWidthIsolation": {
+            "state": "no-text-slots",
+            "textSlotCount": 0,
+            "isolatedTextSlotCount": 0,
+            "allTextSlotsIsolated": false,
+            "source": "air1-descriptor"
+          },
+          "l1Admission": "rejected",
+          "l1Tier": 2,
+          "classification": "DYNAMIC_ONLY",
+          "reasons": [
+            "ClassSlot:ternary",
+            "FragmentSlot:identifier",
+            "dynamic-class-slot",
+            "dynamic-fragment-slot"
+          ]
+        },
+        {
+          "templateSourceId": "src/main.ts:650:21",
+          "templateId": null,
+          "componentShapeKey": "cs_731a2160174abbbf",
+          "componentShapeSignature": "root(div.result-stat(span(),b()))",
+          "fragmentKind": "template",
+          "skeletonElementCount": 3,
+          "slotCounts": {
+            "TextSlot": 2,
+            "AttrSlot": 0,
+            "ClassSlot": 0,
+            "StyleSlot": 0,
+            "FragmentSlot": 0
+          },
+          "slotTotal": 2,
+          "hasDynamicText": true,
+          "hasDynamicClass": false,
+          "hasDynamicStyle": false,
+          "hasDynamicFragment": false,
+          "hasDynamicAttr": false,
+          "externalDepsCount": 65,
+          "externalDeps": {
+            "matchedRuleCount": 65,
+            "externalAncestorClassCount": 31,
+            "rootStateClassCount": 0,
+            "nthChildSelectorCount": 0,
+            "cssVarCount": 34
+          },
+          "pseudoElementCount": 0,
+          "intrinsicWidthIsolation": {
+            "state": "not-isolated",
+            "textSlotCount": 2,
+            "isolatedTextSlotCount": 0,
+            "allTextSlotsIsolated": false,
+            "source": "air1-descriptor"
+          },
+          "l1Admission": "rejected",
+          "l1Tier": 2,
+          "classification": "NEEDS_DYNAMIC_SLOTS",
+          "reasons": [
+            "TextSlot:identifier",
+            "dynamic-text-slot"
+          ]
+        }
+      ]
+    },
+    {
+      "gameId": "sheep-sheep",
+      "requested": true,
+      "artifactStatus": "present",
+      "gitCommit": "df3e7e0db3ba557926805ba12a40b6fcbdcc28d7",
+      "topTemplatesTotalAvailable": 2,
+      "templatesAudited": 2,
+      "summary": {
+        "templateCount": 2,
+        "byClassification": {
+          "CLONE_READY": 0,
+          "NEEDS_DYNAMIC_SLOTS": 2,
+          "DYNAMIC_ONLY": 0
+        },
+        "slotTotals": {
+          "TextSlot": 5,
+          "AttrSlot": 0,
+          "ClassSlot": 0,
+          "StyleSlot": 0,
+          "FragmentSlot": 0
+        },
+        "skeletonNodeTotal": 5,
+        "cloneReadySkeletonNodes": 0,
+        "cloneReadyShare": 0
+      },
+      "templates": [
+        {
+          "templateSourceId": "src/main.ts:117:22",
+          "templateId": null,
+          "componentShapeKey": "cs_550b9839728fb2f8",
+          "componentShapeSignature": "root(span.badge(),span.glyph(),strong(),small())",
+          "fragmentKind": "concat",
+          "skeletonElementCount": 4,
+          "slotCounts": {
+            "TextSlot": 4,
+            "AttrSlot": 0,
+            "ClassSlot": 0,
+            "StyleSlot": 0,
+            "FragmentSlot": 0
+          },
+          "slotTotal": 4,
+          "hasDynamicText": true,
+          "hasDynamicClass": false,
+          "hasDynamicStyle": false,
+          "hasDynamicFragment": false,
+          "hasDynamicAttr": false,
+          "externalDepsCount": 15,
+          "externalDeps": {
+            "matchedRuleCount": 21,
+            "externalAncestorClassCount": 5,
+            "rootStateClassCount": 0,
+            "nthChildSelectorCount": 0,
+            "cssVarCount": 10
+          },
+          "pseudoElementCount": 0,
+          "intrinsicWidthIsolation": {
+            "state": "not-isolated",
+            "textSlotCount": 4,
+            "isolatedTextSlotCount": 0,
+            "allTextSlotsIsolated": false,
+            "source": "air1-descriptor"
+          },
+          "l1Admission": "rejected",
+          "l1Tier": 2,
+          "classification": "NEEDS_DYNAMIC_SLOTS",
+          "reasons": [
+            "TextSlot:identifier",
+            "TextSlot:index-access",
+            "TextSlot:member-access",
+            "dynamic-text-slot"
+          ]
+        },
+        {
+          "templateSourceId": "src/main.ts:354:35",
+          "templateId": null,
+          "componentShapeKey": "cs_37dae1449fda1c49",
+          "componentShapeSignature": "root(span.dot())",
+          "fragmentKind": "template",
+          "skeletonElementCount": 1,
+          "slotCounts": {
+            "TextSlot": 1,
+            "AttrSlot": 0,
+            "ClassSlot": 0,
+            "StyleSlot": 0,
+            "FragmentSlot": 0
+          },
+          "slotTotal": 1,
+          "hasDynamicText": true,
+          "hasDynamicClass": false,
+          "hasDynamicStyle": false,
+          "hasDynamicFragment": false,
+          "hasDynamicAttr": false,
+          "externalDepsCount": 13,
+          "externalDeps": {
+            "matchedRuleCount": 5,
+            "externalAncestorClassCount": 3,
+            "rootStateClassCount": 0,
+            "nthChildSelectorCount": 0,
+            "cssVarCount": 10
+          },
+          "pseudoElementCount": 0,
+          "intrinsicWidthIsolation": {
+            "state": "not-isolated",
+            "textSlotCount": 1,
+            "isolatedTextSlotCount": 0,
+            "allTextSlotsIsolated": false,
+            "source": "air1-descriptor"
+          },
+          "l1Admission": "rejected",
+          "l1Tier": 2,
+          "classification": "NEEDS_DYNAMIC_SLOTS",
+          "reasons": [
+            "TextSlot:ternary",
+            "dynamic-text-slot"
+          ]
+        }
+      ]
+    }
+  ]
+}

@@ -187,6 +187,14 @@ export function createKerningLookup(options = {}, maybeTable) {
     if (!builtIndex) builtIndex = buildKerningIndex(usableTable);
     return builtIndex;
   };
+  // Per-font bucket cache so a repeated lookup for the same fontKeyId does
+  // not rebuild the Map iterator that lookupCompactKern walks. Identical
+  // results: the bucket map for a font is read-only after buildKerningIndex.
+  let cachedFk = null;
+  let cachedFkValid = false;
+  let cachedHasFk = false;
+  let cachedFkBucket = null;
+  let cachedAnyBucket = null;
 
   return (leftCp, rightCp, fontKeyId) => {
     const left = normalizeCodePoint(leftCp);
@@ -208,8 +216,26 @@ export function createKerningLookup(options = {}, maybeTable) {
       if (value !== undefined) return value;
     }
     if (usableTable) {
-      const v = lookupCompactKern(getIndex(), fk, left * CODE_POINT_RADIX + right);
-      if (v !== undefined) return v;
+      const index = getIndex();
+      const pairKey = left * CODE_POINT_RADIX + right;
+      let bucket;
+      if (cachedFkValid && fk === cachedFk) {
+        bucket = cachedFkBucket;
+      } else {
+        cachedFkValid = true;
+        cachedFk = fk;
+        cachedHasFk = index.has(String(fk));
+        cachedFkBucket = index.get(fk) ?? null;
+        cachedAnyBucket = index.get(ANY_FONT) ?? null;
+        bucket = cachedFkBucket;
+      }
+      if (bucket && bucket.has(pairKey)) return bucket.get(pairKey);
+      if (cachedHasFk) {
+        const byStr = index.get(String(fk));
+        if (byStr && byStr.has(pairKey)) return byStr.get(pairKey);
+      }
+      if (cachedAnyBucket && cachedAnyBucket.has(pairKey)) return cachedAnyBucket.get(pairKey);
+      return 0;
     }
     return 0;
   };
@@ -761,10 +787,23 @@ export class AdvanceCache {
 
   resolveBaseAdvance(fontKeyId, codePoint) {
     this._syncGeneration();
-    const cp = normalizeCodePoint(codePoint);
+    const cp = (typeof codePoint === 'number' && Number.isInteger(codePoint) && codePoint >= 0 && codePoint <= MAX_CODE_POINT)
+      ? codePoint
+      : normalizeCodePoint(codePoint);
     if (cp < 0) return undefined;
-    const cached = this.getCharAdvance(fontKeyId, cp);
-    if (cached !== undefined) return cached;
+    // Inlined getCharAdvance hit path: the generation was already synced
+    // above (getCharAdvance would only re-read the same source fields),
+    // and integer code points skip normalizeCodePoint entirely.
+    const inner = this._charOuter.get(fontKeyId);
+    const entry = inner ? inner.get(cp) : undefined;
+    if (entry) {
+      lruTouch(this._charOrder, entry);
+      this._stats.hits += 1;
+      this._stats.charHits += 1;
+      return entry.value;
+    }
+    this._stats.misses += 1;
+    this._stats.charMisses += 1;
 
     let base = readGlyphAdvanceFromSource(this._advanceTable, fontKeyId, cp, -1, this._advanceResolverArg);
     if (base === undefined && this._advanceResolver) {

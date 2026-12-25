@@ -697,16 +697,70 @@ export function encodeFieldsToEntries(fieldsDict, keysOrAll, context = {}, extra
   });
 }
 
+const ENTRY_INT_RANGES = Object.freeze({
+  2: [0, 0xffffffff],
+  3: [-0x80000000, 0x7fffffff],
+  4: [0, 0xffff],
+  5: [0, 0xff],
+  6: [-0x8000, 0x7fff],
+});
+
+export function validatePatchEntry(entry, index, blockByteLengths) {
+  const label = `entries[${index}]`;
+  if (!entry || typeof entry !== 'object' || Array.isArray(entry)) {
+    throw new TypeError(`writeEntriesIntoBlock: ${label} must be a patch entry object, got ${entry === null ? 'null' : typeof entry}`);
+  }
+  const valueType = entry.valueType;
+  if (!Number.isInteger(valueType) || BPE_FOR_VALUE_TYPE[valueType] === undefined) {
+    throw new RangeError(`writeEntriesIntoBlock: ${label} has unsupported valueType ${valueType}`);
+  }
+  const expectedPool = POOL_FOR_VALUE_TYPE[valueType];
+  const pool = entry.pool !== undefined ? entry.pool : expectedPool;
+  if (pool !== expectedPool) {
+    throw new RangeError(`writeEntriesIntoBlock: ${label} pool '${pool}' does not match valueType ${valueType} pool '${expectedPool}'`);
+  }
+  const bpe = BPE_FOR_VALUE_TYPE[valueType];
+  const byteOffset = entry.byteOffset;
+  if (!Number.isInteger(byteOffset) || byteOffset < 0) {
+    throw new RangeError(`writeEntriesIntoBlock: ${label} byteOffset must be a non-negative integer, got ${byteOffset}`);
+  }
+  if (byteOffset % bpe !== 0) {
+    throw new RangeError(`writeEntriesIntoBlock: ${label} byteOffset ${byteOffset} is not ${bpe}-byte aligned for valueType ${valueType}`);
+  }
+  if (blockByteLengths !== undefined) {
+    const span = blockByteLengths[pool];
+    if (span === undefined || byteOffset + bpe > span) {
+      throw new RangeError(`writeEntriesIntoBlock: ${label} entry ${pool}@${byteOffset} (type ${valueType}) out of bounds of ${span} bytes`);
+    }
+  }
+  if (valueType === 1) {
+    if (typeof entry.value !== 'number' || !Number.isFinite(entry.value)) {
+      throw new RangeError(`writeEntriesIntoBlock: ${label} f32 value must be a finite number, got ${entry.value}`);
+    }
+  } else {
+    const range = ENTRY_INT_RANGES[valueType];
+    if (!Number.isInteger(entry.value) || entry.value < range[0] || entry.value > range[1]) {
+      throw new RangeError(`writeEntriesIntoBlock: ${label} value ${entry.value} out of range for valueType ${valueType}`);
+    }
+  }
+  return { pool, byteOffset, bpe, valueType, value: entry.value };
+}
+
+export function validatePatchEntries(entries, block) {
+  if (!Array.isArray(entries)) {
+    throw new TypeError(`writeEntriesIntoBlock: entries must be an array, got ${entries === null ? 'null' : typeof entries}`);
+  }
+  const spans = block
+    ? { f32: block.f32.byteLength, u32: block.u32.byteLength, u16: block.u16.byteLength, u8: block.u8.byteLength }
+    : undefined;
+  return entries.map((e, i) => validatePatchEntry(e, i, spans));
+}
+
 export function writeEntriesIntoBlock(block, entries) {
   const norm = normalizeBlockViews(block);
-  for (const e of entries) {
-    const pool = e.pool || POOL_FOR_VALUE_TYPE[e.valueType];
-    const arr = norm[pool];
-    const bpe = BPE_FOR_VALUE_TYPE[e.valueType];
-    if (e.byteOffset % bpe !== 0 || e.byteOffset + bpe > arr.byteLength) {
-      throw new RangeError(`writeEntriesIntoBlock: entry ${e.pool}@${e.byteOffset} (type ${e.valueType}) out of bounds of ${arr.byteLength} bytes`);
-    }
-    arr[e.byteOffset / bpe] = e.value;
+  const checked = validatePatchEntries(entries, norm);
+  for (const c of checked) {
+    norm[c.pool][c.byteOffset / c.bpe] = c.value;
   }
   return norm;
 }

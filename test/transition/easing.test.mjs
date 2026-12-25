@@ -299,6 +299,88 @@ test('steps() invalid arguments throw RangeError/SyntaxError; canonical serializ
   assert.equal(parseEasing('steps(4, start)').css, 'steps(4, start)');
 });
 
+test('M123 easing boundaries: endpoints for every exported easing, monotonicity on samples, non-finite/non-numeric progress policy', () => {
+  // cubic-bezier endpoints are exact for every curve (including overshooting y).
+  const bezierCurves = [
+    [0.25, 0.1, 0.25, 1], [0.42, 0, 1, 1], [0, 0, 0.58, 1], [0.42, 0, 0.58, 1],
+    [0.68, -0.55, 0.26, 1.55], [1, 0, 0, 1], [0, 0, 0, 1], [1, 1, 1, 0], [0.5, 1.5, 0.5, -0.5],
+  ];
+  for (const params of bezierCurves) {
+    const fn = cubicBezier(...params);
+    assert.equal(fn(0), 0, `cubic-bezier(${params})(0)`);
+    assert.equal(fn(1), 1, `cubic-bezier(${params})(1)`);
+  }
+  assert.equal(parseEasing('linear')(0), 0);
+  assert.equal(parseEasing('linear')(1), 1);
+  for (const kw of ['ease', 'ease-in', 'ease-out', 'ease-in-out']) {
+    assert.equal(parseEasing(kw)(0), 0, `${kw}(0)`);
+    assert.equal(parseEasing(kw)(1), 1, `${kw}(1)`);
+  }
+  // steps(): f(1) === 1 for every position; f(0) is position-dependent by spec
+  // (jump-start/jump-both/step-start start above 0) and documented here, not a bug.
+  const stepExpectedAt0 = {
+    'jump-start': (n) => 1 / n,
+    start: (n) => 1 / n,
+    'jump-end': () => 0,
+    end: () => 0,
+    'jump-none': () => 0,
+    'jump-both': (n) => 1 / (n + 1),
+  };
+  for (const n of [1, 2, 4, 7]) {
+    for (const pos of Object.keys(stepExpectedAt0)) {
+      if (pos === 'jump-none' && n < 2) continue;
+      const fn = steps(n, pos);
+      assert.equal(fn(1), 1, `steps(${n}, ${pos})(1)`);
+      assert.equal(fn(0), stepExpectedAt0[pos](n), `steps(${n}, ${pos})(0)`);
+    }
+  }
+  assert.equal(parseEasing('step-start')(0), 1);
+  assert.equal(parseEasing('step-end')(0), 0);
+  assert.equal(parseEasing('step-start')(1), 1);
+  assert.equal(parseEasing('step-end')(1), 1);
+
+  // Monotonicity on sampled points for the standard curves. Overshooting back
+  // curves are intentionally non-monotonic (documented exception) and excluded.
+  for (const kw of ['linear', 'ease', 'ease-in', 'ease-out', 'ease-in-out', 'step-start', 'step-end']) {
+    const fn = parseEasing(kw);
+    let prev = -Infinity;
+    for (let i = 0; i <= 200; i += 1) {
+      const y = fn(i / 200);
+      assert.ok(y >= prev, `${kw} non-monotonic at x=${i / 200}: ${y} < ${prev}`);
+      prev = y;
+    }
+  }
+  for (const n of [1, 3, 5]) {
+    for (const pos of ['jump-start', 'jump-end', 'jump-none', 'jump-both']) {
+      if (pos === 'jump-none' && n < 2) continue;
+      const fn = steps(n, pos);
+      let prev = -Infinity;
+      for (let i = 0; i <= 200; i += 1) {
+        const y = fn(i / 200);
+        assert.ok(y >= prev, `steps(${n}, ${pos}) non-monotonic`);
+        prev = y;
+      }
+    }
+  }
+  // Known non-monotonic exception: easeInOutBack undershoots below 0 and overshoots above 1.
+  const back = cubicBezier(0.68, -0.55, 0.26, 1.55);
+  assert.ok(back(0.1) < 0, `back undershoot at 0.1: ${back(0.1)}`);
+  assert.ok(back(0.9) > 1, `back overshoot at 0.9: ${back(0.9)}`);
+
+  // Non-finite / non-numeric progress: NaN and non-numbers throw TypeError on every
+  // exported easing shape; +/-Infinity follows each curve's documented extension.
+  const guards = [parseEasing('linear'), parseEasing('ease'), cubicBezier(0.5, 0.5, 0.5, 0.5), steps(4, 'jump-end')];
+  for (const fn of guards) {
+    assert.throws(() => fn(NaN), TypeError);
+    assert.throws(() => fn('0.5'), TypeError);
+    assert.throws(() => fn(undefined), TypeError);
+  }
+  assert.equal(steps(4, 'jump-end')(Infinity), 1);
+  assert.equal(steps(4, 'jump-end')(-Infinity), 0);
+  assert.equal(parseEasing('linear')(Infinity), Infinity);
+  assert.equal(cubicBezier(0.5, 0.5, 0.5, 0.5)(-Infinity), -Infinity);
+});
+
 test('parseTimingFunctionList splits on top-level commas only, preserving cubic-bezier/steps commas', () => {
   const css = 'ease, cubic-bezier(0.17, 0.67, 0.83, 0.67), steps(4, start), step-end , linear';
   const list = parseTimingFunctionList(css);

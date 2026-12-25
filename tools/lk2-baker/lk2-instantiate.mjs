@@ -169,6 +169,9 @@ export function parseSelfContainedDeltaTemplateLayout(frameBytesInput) {
       const byteOffset = r.offset;
       const localStyleId = readVarint5(frameBytes, byteOffset);
       r.offset = byteOffset + 5;
+      if (stylesByLocalId.has(localStyleId)) {
+        throw new Error(`parseSelfContainedDeltaTemplateLayout: duplicate UpsertStyle definition slot for style_id ${localStyleId} at byte offset ${byteOffset}`);
+      }
       const style = readStyleRecord(r);
       stylesByLocalId.set(localStyleId, style);
       styleDefinitions.push({
@@ -182,6 +185,9 @@ export function parseSelfContainedDeltaTemplateLayout(frameBytesInput) {
       const byteOffset = r.offset;
       const localTextId = readVarint5(frameBytes, byteOffset);
       r.offset = byteOffset + 5;
+      if (textsByLocalId.has(localTextId)) {
+        throw new Error(`parseSelfContainedDeltaTemplateLayout: duplicate UpsertText definition slot for text_id ${localTextId} at byte offset ${byteOffset}`);
+      }
       const bundle = readTextBundle(r);
       textsByLocalId.set(localTextId, bundle);
       textDefinitions.push({
@@ -240,17 +246,34 @@ export function parseSelfContainedDeltaTemplateLayout(frameBytesInput) {
     throw new Error(`parseSelfContainedDeltaTemplateLayout: trailing ${r.remaining()} byte(s) after Delta ops`);
   }
 
-  const indexByPlaceholderId = new Map(records.map((rec, idx) => [rec.nodeIdPlaceholder, idx]));
+  const indexByPlaceholderId = new Map();
+  for (let i = 0; i < records.length; i += 1) {
+    const placeholderId = records[i].nodeIdPlaceholder;
+    if (indexByPlaceholderId.has(placeholderId)) {
+      throw new Error(`parseSelfContainedDeltaTemplateLayout: duplicate InsertNode id ${placeholderId} at node ${i} (first defined at node ${indexByPlaceholderId.get(placeholderId)})`);
+    }
+    indexByPlaceholderId.set(placeholderId, i);
+  }
   for (let i = 0; i < nodeSlots.length; i += 1) {
     const s = nodeSlots[i];
     if (!s.placeholderIsRoot) {
-      const pIdx = indexByPlaceholderId.get(s._parentIdPlaceholder);
-      if (pIdx !== undefined && pIdx < i) {
-        s.localParentIndex = pIdx;
-      } else {
-        // External target parent written into what was originally a root placeholder slot, or non-local ID.
-        s.externalParentId = s._parentIdPlaceholder;
+      const placeholder = s._parentIdPlaceholder;
+      const pIdx = indexByPlaceholderId.get(placeholder);
+      if (pIdx === undefined) {
+        // An instantiated frame's root parent slot holds the external host id
+        // instead of ROOT_SENTINEL, so that placeholder never resolves locally.
+        // Record it explicitly: the slot is a rootParentSlotOffset and the slot
+        // is marked isRoot so re-instantiation rewrites it deterministically.
+        records[i].externalParentId = placeholder;
+        s.externalParentId = placeholder;
         s.localParentIndex = null;
+        s.isRoot = true;
+        s.placeholderIsRoot = true;
+        rootParentSlotOffsets.push(s.parentIdOffset);
+      } else if (pIdx >= i) {
+        throw new Error(`parseSelfContainedDeltaTemplateLayout: node ${i} parent placeholder ${placeholder} resolves to node ${pIdx} which does not precede it (localParentIndex must be < ${i})`);
+      } else {
+        s.localParentIndex = pIdx;
       }
     }
     delete s._parentIdPlaceholder;
@@ -314,15 +337,45 @@ export function parseSelfContainedDeltaTemplateLayout(frameBytesInput) {
   };
 }
 
+function assertTreeKeyMetaMatchesLayout(meta, authoritative, label) {
+  if (!meta || !Number.isInteger(meta.byteOffset) || !Number.isInteger(meta.byteLength)) {
+    throw new TypeError(`${label}: treeKeyMeta with integer byteOffset/byteLength is required`);
+  }
+  if (meta.byteLength <= 0) {
+    throw new RangeError(`${label}: treeKeyMeta.byteLength must be > 0, got ${meta.byteLength}`);
+  }
+  if (authoritative && (meta.byteOffset !== authoritative.byteOffset || meta.byteLength !== authoritative.byteLength
+    || (meta.lengthPrefixOffset !== undefined && authoritative.lengthPrefixOffset !== undefined && meta.lengthPrefixOffset !== authoritative.lengthPrefixOffset))) {
+    throw new Error(`${label}: treeKeyMeta { byteOffset: ${meta.byteOffset}, byteLength: ${meta.byteLength}, lengthPrefixOffset: ${meta.lengthPrefixOffset} } does not match parsed LK2 header tree_key at { byteOffset: ${authoritative.byteOffset}, byteLength: ${authoritative.byteLength}, lengthPrefixOffset: ${authoritative.lengthPrefixOffset} }`);
+  }
+}
+
 export function resolveTreeKeySlotMeta(layout, options = {}) {
-  if (options.treeKeyMeta && Number.isInteger(options.treeKeyMeta.byteOffset) && Number.isInteger(options.treeKeyMeta.byteLength)) {
+  if (options.treeKeyMeta !== undefined && options.treeKeyMeta !== null) {
+    assertTreeKeyMetaMatchesLayout(options.treeKeyMeta, layout.treeKeyMeta, 'resolveTreeKeySlotMeta');
     return {
-      lengthPrefixOffset: options.treeKeyMeta.lengthPrefixOffset !== undefined ? options.treeKeyMeta.lengthPrefixOffset : 24,
+      lengthPrefixOffset: options.treeKeyMeta.lengthPrefixOffset !== undefined ? options.treeKeyMeta.lengthPrefixOffset : layout.treeKeyMeta.lengthPrefixOffset,
       byteOffset: options.treeKeyMeta.byteOffset,
       byteLength: options.treeKeyMeta.byteLength,
+      value: layout.treeKeyMeta.value,
     };
   }
   return layout.treeKeyMeta;
+}
+
+function assertU32Range(value, count, label) {
+  if (!Number.isInteger(count) || count < 0) throw new RangeError(`${label}: count must be a non-negative integer`);
+  if (count === 0) return;
+  const last = value + count - 1;
+  if (!Number.isSafeInteger(last) || last < 1 || last >= ROOT_SENTINEL) {
+    throw new RangeError(`${label}: rebased id range [${value}, ${last}] hits ROOT_SENTINEL 0xFFFFFFFF or overflow`);
+  }
+}
+
+function assertRebaseRanges(layout, { styleIdBase, textIdBase, nodeIdBase }) {
+  assertU32Range(styleIdBase, layout.styleDefinitions.length, 'styleIdBase');
+  assertU32Range(textIdBase, layout.textDefinitions.length, 'textIdBase');
+  assertU32Range(nodeIdBase, layout.slots.length, 'nodeIdBase');
 }
 
 export function patchTemplateTreeKeyInPlace(bytesInput, poolTreeKey, treeKeyMeta) {
@@ -331,8 +384,23 @@ export function patchTemplateTreeKeyInPlace(bytesInput, poolTreeKey, treeKeyMeta
     throw new TypeError('poolTreeKey must be a non-empty string');
   }
   const keyBytes = encodeUtf8(poolTreeKey);
-  if (!treeKeyMeta || !Number.isInteger(treeKeyMeta.byteOffset) || !Number.isInteger(treeKeyMeta.byteLength)) {
-    throw new TypeError('treeKeyMeta with byteOffset/byteLength is required');
+  if (decodeUtf8(keyBytes) !== poolTreeKey) {
+    throw new RangeError('poolTreeKey is not well-formed UTF-8 text (lone surrogate or unpaired code unit); refusing in-place tree_key overwrite');
+  }
+  assertTreeKeyMetaMatchesLayout(treeKeyMeta, null, 'patchTemplateTreeKeyInPlace');
+  if (treeKeyMeta.byteOffset < 0 || treeKeyMeta.byteOffset + treeKeyMeta.byteLength > bytes.byteLength) {
+    throw new RangeError(`patchTemplateTreeKeyInPlace: tree_key slot [${treeKeyMeta.byteOffset}, ${treeKeyMeta.byteOffset + treeKeyMeta.byteLength}) out of bounds for frame byteLength ${bytes.byteLength}`);
+  }
+  if (treeKeyMeta.lengthPrefixOffset !== undefined) {
+    if (!Number.isInteger(treeKeyMeta.lengthPrefixOffset) || treeKeyMeta.lengthPrefixOffset < 0 || treeKeyMeta.lengthPrefixOffset >= treeKeyMeta.byteOffset) {
+      throw new RangeError(`patchTemplateTreeKeyInPlace: lengthPrefixOffset ${treeKeyMeta.lengthPrefixOffset} must be an integer in [0, byteOffset ${treeKeyMeta.byteOffset})`);
+    }
+    const prefix = new ByteReader(bytes);
+    prefix.seek(treeKeyMeta.lengthPrefixOffset);
+    const declaredLength = prefix.varint();
+    if (declaredLength !== treeKeyMeta.byteLength || prefix.offset !== treeKeyMeta.byteOffset) {
+      throw new RangeError(`patchTemplateTreeKeyInPlace: length prefix at offset ${treeKeyMeta.lengthPrefixOffset} declares ${declaredLength} byte(s) ending at ${prefix.offset}, but treeKeyMeta is { byteOffset: ${treeKeyMeta.byteOffset}, byteLength: ${treeKeyMeta.byteLength} }`);
+    }
   }
   if (keyBytes.byteLength !== treeKeyMeta.byteLength) {
     throw new RangeError(`poolTreeKey UTF-8 byte length ${keyBytes.byteLength} != fixed template tree_key slot byte length ${treeKeyMeta.byteLength} (use an equal-length pool key such as ir:l2:0 or pad pool naming consistently)`);
@@ -354,6 +422,7 @@ export function instantiateLk2TemplateForSession(source, templateIndex, options 
 
   if (!Number.isInteger(styleIdBase) || styleIdBase < 1) throw new RangeError('styleIdBase must be integer >= 1');
   if (!Number.isInteger(textIdBase) || textIdBase < 1) throw new RangeError('textIdBase must be integer >= 1');
+  assertRebaseRanges(layout, { styleIdBase, textIdBase, nodeIdBase });
 
   const bytes = new Uint8Array(resolved.bytes.byteLength);
   bytes.set(resolved.bytes);
@@ -451,21 +520,42 @@ function resolveTemplateEntry(source, templateIndex) {
   }
 
   const layout = parseSelfContainedDeltaTemplateLayout(frameBytes);
-  if (presetLayout && Array.isArray(presetLayout.treeKeyMeta)) {
-    layout.treeKeyMeta = presetLayout.treeKeyMeta;
+  if (presetLayout && presetLayout.treeKeyMeta !== undefined && presetLayout.treeKeyMeta !== null) {
+    assertTreeKeyMetaMatchesLayout(presetLayout.treeKeyMeta, layout.treeKeyMeta, 'resolveTemplateEntry presetLayout');
+  }
+  if (slotsFromDir && slotsFromDir.length !== layout.slots.length) {
+    throw new Error(`SEC_LK2_VARINT5_SLOTS slot count ${slotsFromDir.length} does not match parsed InsertNode count ${layout.slots.length} (slotCount must equal node count)`);
   }
   if (slotsFromDir && slotsFromDir.length === layout.slots.length) {
     // Cross-check and prefer authoritative SEC_LK2_VARINT5_SLOTS (0x0013) descriptors.
     const byLocalIndex = slotsFromDir.slice().sort((a, b) => a.localIndex - b.localIndex);
     for (let i = 0; i < layout.slots.length; i += 1) {
       const fromDir = byLocalIndex[i];
-      if (fromDir.nodeIdOffset !== layout.slots[i].nodeIdOffset) {
-        throw new Error(`SEC_LK2_VARINT5_SLOTS nodeIdOffset ${fromDir.nodeIdOffset} disagrees with parsed frame offset ${layout.slots[i].nodeIdOffset}`);
+      const parsed = layout.slots[i];
+      const dirRowLabel = fromDir.globalSlotIndex !== undefined ? `SEC_LK2_VARINT5_SLOTS row ${fromDir.globalSlotIndex}` : `SEC_LK2_VARINT5_SLOTS localIndex ${i}`;
+      if (fromDir.localIndex !== parsed.localIndex) {
+        throw new Error(`${dirRowLabel} localIndex ${fromDir.localIndex} disagrees with parsed frame localIndex ${parsed.localIndex} (nodeIdOffset ${parsed.nodeIdOffset})`);
+      }
+      if (fromDir.nodeIdOffset !== parsed.nodeIdOffset) {
+        throw new Error(`SEC_LK2_VARINT5_SLOTS nodeIdOffset ${fromDir.nodeIdOffset} disagrees with parsed frame offset ${parsed.nodeIdOffset}`);
+      }
+      const dirParentIndex = fromDir.localParentIndex === -1 || fromDir.localParentIndex === null || fromDir.localParentIndex === undefined ? null : fromDir.localParentIndex;
+      const parsedParentIndex = parsed.localParentIndex === undefined ? null : parsed.localParentIndex;
+      if (dirParentIndex !== parsedParentIndex) {
+        throw new Error(`${dirRowLabel} localParentIndex ${fromDir.localParentIndex} disagrees with parsed frame parent index ${parsedParentIndex} at nodeIdOffset ${parsed.nodeIdOffset} (SEC_LK2_VARINT5_SLOTS vs frame bytes)`);
+      }
+      if (dirParentIndex === null) {
+        const dirParentOffset = fromDir.parentIdOffset === undefined ? null : fromDir.parentIdOffset;
+        if (dirParentOffset !== null && dirParentOffset !== -1 && dirParentOffset !== parsed.parentIdOffset) {
+          throw new Error(`${dirRowLabel} root parentIdOffset ${dirParentOffset} disagrees with parsed frame offset ${parsed.parentIdOffset} (nodeIdOffset ${parsed.nodeIdOffset})`);
+        }
+      } else if (fromDir.parentIdOffset !== parsed.parentIdOffset) {
+        throw new Error(`${dirRowLabel} parentIdOffset ${fromDir.parentIdOffset} disagrees with parsed frame offset ${parsed.parentIdOffset} (nodeIdOffset ${parsed.nodeIdOffset})`);
       }
       layout.slots[i].nodeIdOffset = fromDir.nodeIdOffset;
-      layout.slots[i].localParentIndex = fromDir.localParentIndex === -1 || fromDir.localParentIndex === null ? null : fromDir.localParentIndex;
+      layout.slots[i].localParentIndex = dirParentIndex;
       layout.slots[i].parentIdOffset = fromDir.parentIdOffset;
-      layout.slots[i].isRoot = layout.slots[i].localParentIndex === null;
+      layout.slots[i].isRoot = dirParentIndex === null;
     }
     for (let i = 0; i < layout.slots.length; i += 1) {
       layout.nodes[i].parentLocalIndex = layout.slots[i].localParentIndex;

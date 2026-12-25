@@ -11,6 +11,11 @@ import { ScrollModel, createScrollContainer } from './scroll-model.mjs';
 // - 'scroll' events are dispatched at most once per frame epoch with the latest scrollLeft/scrollTop
 //   and bubbles:false, scheduled through scheduleFrame(fn) (default manual queue -> flushFrame()).
 // - Pure G0 translation path: never calls session.sendDelta; kernelDeltaCalls is always 0.
+// - M120: commits and geometry reads delegate the O(1) clamp/write path to the model and only
+//   materialize origin items for children whose origin actually changed (unchanged children are
+//   skipped via the model's origin table); getMetricsSnapshot() also exposes nodeVisitCount /
+//   stickyEvalCount / originSyncCount so tests can prove the incremental bound without wall-clock.
+//   Nested containers compose independently: each coordinator owns one model's scroll interval.
 
 function isFiniteNumber(value) {
   return typeof value === 'number' && Number.isFinite(value);
@@ -446,7 +451,8 @@ export class ScrollCoordinator {
   }
 
   getMetricsSnapshot() {
-    return {
+    const inc = this.model.getIncMetrics ? this.model.getIncMetrics() : null;
+    const snapshot = {
       syncFlushCount: this.syncFlushCount,
       commitCount: this.commitCount,
       originShiftCount: this.originShiftCount,
@@ -454,7 +460,24 @@ export class ScrollCoordinator {
       kernelSteps: 0,
       visibleCount: this._visibleKeys.size,
       pendingScrollEvent: this._scrollEventPending,
+      nodeVisitCount: inc ? inc.nodeVisitCount : 0,
+      stickyEvalCount: inc ? inc.stickyEvalCount : 0,
+      originSyncCount: inc ? inc.originSyncCount : 0,
     };
+    defineHidden(snapshot, {
+      dirtyIntervalX: { value: inc ? inc.dirtyIntervalX : null, enumerable: false },
+      dirtyIntervalY: { value: inc ? inc.dirtyIntervalY : null, enumerable: false },
+      originTableDirty: { value: inc ? inc.originTableDirty : false, enumerable: false },
+    });
+    return snapshot;
+  }
+
+  resetIncMetrics() {
+    if (this.model.resetIncMetrics) this.model.resetIncMetrics();
+  }
+
+  getIncMetrics() {
+    return this.model.getIncMetrics ? this.model.getIncMetrics() : null;
   }
 
   destroy() {

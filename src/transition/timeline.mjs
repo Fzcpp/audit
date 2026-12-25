@@ -405,6 +405,7 @@ export class TransitionController {
     }
     if (this.clock) {
       const t = this.clock();
+      if (!Number.isFinite(t)) throw new RangeError(`clock() must return a finite number, got ${t}`);
       this.lastNowMs = t;
       return t;
     }
@@ -559,8 +560,16 @@ export class TransitionController {
     if (!Number.isInteger(byteOffset) || byteOffset < 0 || (byteOffset % 4) !== 0 || byteOffset + 4 > target.byteLength) {
       throw new RangeError(`TransitionController.start: byteOffset must be 4-aligned within target view, got ${byteOffset}`);
     }
-    if (typeof toVal !== 'number' || Number.isNaN(toVal)) {
-      throw new TypeError(`TransitionController.start: toVal must be a non-NaN number, got ${toVal}`);
+    if (typeof toVal !== 'number' || !Number.isFinite(toVal)) {
+      throw new TypeError(`TransitionController.start: toVal must be a finite number, got ${toVal}`);
+    }
+    // Reject a non-finite explicit fromVal up front (interrupt path ignores it and
+    // resumes from the current interpolation, so it is not validated there).
+    const _existingForFromCheck = this.getTrack(target, byteOffset);
+    const _interruptPath = _existingForFromCheck !== null && _existingForFromCheck.active;
+    if (!_interruptPath && fromVal !== undefined && fromVal !== null
+      && (typeof fromVal !== 'number' || !Number.isFinite(fromVal))) {
+      throw new TypeError(`TransitionController.start: fromVal must be a finite number, got ${fromVal}`);
     }
 
     const now = this._now(nowMs);
@@ -618,7 +627,15 @@ export class TransitionController {
     const startVal = useExplicitFrom && fromVal !== undefined && fromVal !== null
       ? fromVal
       : (fromVal !== undefined && fromVal !== null ? fromVal : target[byteOffset >>> 2]);
-    track.configure(target, byteOffset, startVal, toVal, timing, now);
+    try {
+      track.configure(target, byteOffset, startVal, toVal, timing, now);
+    } catch (err) {
+      // Rejected fresh start (e.g. non-finite explicit fromVal): return the slot to
+      // the pool instead of orphaning it outside both the active set and _free.
+      track._inPool = true;
+      this._free.push(track);
+      throw err;
+    }
     if (track.finished) {
       // Reached end immediately (e.g. negative delay pre-advance past end): emit dirty span on next step.
       this._pendingSpans.add(target, byteOffset, byteOffset + 4);

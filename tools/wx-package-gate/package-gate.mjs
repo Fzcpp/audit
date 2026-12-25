@@ -1,5 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import { gzipSync } from 'node:zlib';
 import { TextDecoder } from 'node:util';
 import { fileURLToPath } from 'node:url';
 
@@ -60,6 +61,13 @@ export function classifyFileExtension(relPath) {
 
 export function classifyFileKind(relPath) {
   const ext = classifyFileExtension(relPath);
+  const lowerPath = toPosixPath(relPath).toLowerCase();
+  // Source maps are debug artifacts, never executable JS: classify separately so
+  // they never enter JS risk totals yet remain visible in byte accounting.
+  if (lowerPath.endsWith('.js.map') || lowerPath.endsWith('.mjs.map') || lowerPath.endsWith('.cjs.map')
+    || lowerPath.endsWith('.css.map') || lowerPath.endsWith('.wasm.map') || ext === '.map') {
+    return 'source-map';
+  }
   if (ext === '.air1' || ext === '.bin' || ext === '.fbm1' || ext === '.lk2') {
     return ext === '.air1' ? 'air1' : 'ir-binary';
   }
@@ -380,10 +388,36 @@ function normalizeFilesInput(files) {
     seen.add(norm.path);
     const entry = { path: norm.path, bytes };
     if (typeof item.readText === 'function') entry.readText = item.readText;
+    if (typeof item.readBytes === 'function') entry.readBytes = item.readBytes;
     out.push(entry);
   }
   out.sort((a, b) => (a.path < b.path ? -1 : (a.path > b.path ? 1 : 0)));
   return out;
+}
+
+function collectWebArtifactObservations(files, inspectionManifest) {
+  const observations = [];
+  if (!inspectionManifest) {
+    const hasWebEntrypoint = files.some((f) => /(?:^|\/)(?:game|index)\.html$/i.test(f.path));
+    if (hasWebEntrypoint) {
+      observations.push({
+        code: 'WEB_ARTIFACT_NO_WX_MANIFEST',
+        level: 'info',
+        message: 'Directory contains a Web entrypoint (game.html/index.html) but no game.json/app.json manifest: every file is attributed to the main package by default. This is a Web site trial estimate, not a real WX packaging result; subpackage attribution requires a manifest declaring subpackages[].root.',
+      });
+    }
+  }
+  const sourceMaps = files.filter((f) => f.kind === 'source-map');
+  if (sourceMaps.length > 0) {
+    observations.push({
+      code: 'SOURCE_MAPS_COUNTED_IN_PACKAGE_BYTES',
+      level: 'warn',
+      message: `Package contains ${sourceMaps.length} source map file(s) totalling ${sourceMaps.reduce((s, f) => s + f.bytes, 0)} B. They are counted in package bytes (conservative) but classified as 'source-map', excluded from JS risk totals; consider removing them from the upload artifact.`,
+      fileCount: sourceMaps.length,
+      bytes: sourceMaps.reduce((s, f) => s + f.bytes, 0),
+    });
+  }
+  return observations;
 }
 
 function normalizeManifestInput(manifest) {
@@ -415,6 +449,9 @@ export function inspectWxPackageFiles(files, options = {}) {
         : (Object.prototype.hasOwnProperty.call(manifest, 'subPackages') ? 'subPackages' : null),
       subpackageCount: subpackages.length,
     } : null,
+    // M117 real-artifact blind spots: Web artifacts carry no WX manifest and may
+    // carry source maps. Surface both as observations; never silently attribute.
+    webArtifactObservations: collectWebArtifactObservations(attribution.packageFiles, manifest),
     ignoredPaths,
     stats: attribution,
     symlinkEntries: Array.isArray(options.symlinkEntries) ? options.symlinkEntries : [],
@@ -613,15 +650,18 @@ export function inspectWxPackageZip(zipPath, options = {}) {
   }
 
   const dataCache = new Map();
+  const bytesCache = new Map();
+  const readRawBytes = (relPath) => {
+    if (!bytesCache.has(relPath)) {
+      const entry = findInZip(wrapperPrefix ? `${wrapperPrefix}${relPath}` : relPath);
+      if (!entry) throw new PackageGateError(`ZIP entry 消失：${relPath}`, 'INVALID_ZIP');
+      bytesCache.set(relPath, readZipEntryData(archive, entry));
+    }
+    return bytesCache.get(relPath);
+  };
   for (const f of rawFiles) {
-    f.readText = () => {
-      if (!dataCache.has(f.path)) {
-        const entry = findInZip(wrapperPrefix ? `${wrapperPrefix}${f.path}` : f.path);
-        if (!entry) throw new PackageGateError(`ZIP entry 消失：${f.path}`, 'INVALID_ZIP');
-        dataCache.set(f.path, readZipEntryData(archive, entry).toString('utf8'));
-      }
-      return dataCache.get(f.path);
-    };
+    f.readText = () => readRawBytes(f.path).toString('utf8');
+    f.readBytes = () => readRawBytes(f.path);
   }
 
   const inspection = inspectWxPackageFiles(rawFiles, {
@@ -840,7 +880,44 @@ function attachTextReadersForDir(files, rootDir) {
   for (const f of files) {
     const full = path.join(rootDir, f.path);
     f.readText = () => fs.readFileSync(full, 'utf8');
+    f.readBytes = () => fs.readFileSync(full);
   }
+}
+
+// M117: gzip trial estimate (informational only — official WX limits judge
+// uncompressed bytes; gzip is reported so reviewers can see compressed vs
+// uncompressed divergence on real artifacts). Never used for pass/fail.
+export function estimateGzipBytesForFiles(files, options = {}) {
+  const level = options.level !== undefined ? options.level : 9;
+  const byExtension = new Map();
+  let total = 0;
+  let estimated = 0;
+  for (const f of files) {
+    let buf;
+    if (typeof f.readBytes === 'function') buf = f.readBytes();
+    else if (options.dirRoot) buf = fs.readFileSync(path.join(options.dirRoot, f.path));
+    else if (typeof f.bytes === 'number' && f.bytes === 0) buf = Buffer.alloc(0);
+    else continue;
+    const gz = gzipSync(buf, { level, mtime: 0 }).length;
+    total += gz;
+    estimated += 1;
+    const ext = f.ext || classifyFileExtension(f.path);
+    const entry = byExtension.get(ext) || { ext, gzipBytes: 0, fileCount: 0 };
+    entry.gzipBytes += gz;
+    entry.fileCount += 1;
+    byExtension.set(ext, entry);
+  }
+  const performed = estimated === files.length && files.length > 0;
+  return {
+    performed,
+    estimatedFileCount: estimated,
+    method: `gzip level ${level}, per-file, mtime=0 (deterministic trial estimate)`,
+    totalGzipBytes: performed ? total : null,
+    byExtension: performed ? [...byExtension.values()].sort((a, b) => (b.gzipBytes - a.gzipBytes) || (a.ext < b.ext ? -1 : 1)) : [],
+    note: performed
+      ? 'Informational only. Official WX package limits are judged on uncompressed byte sums; this estimate only exposes compressed-vs-uncompressed divergence.'
+      : 'Not performed: caller supplied a pure {path,bytes} list without readable bytes (directory/ZIP modes perform the estimate).',
+  };
 }
 
 export function evaluateWxPackageSizes(input, options = {}) {
@@ -1060,6 +1137,15 @@ export function evaluateWxPackageSizes(input, options = {}) {
         note: '基础库 <2.1.0 客户端下载整包兼容代码包，近似等于全部文件未压缩总和（docs/07:49）',
         estimatedBytes: stats.totalBytes,
       },
+      // M117: gzip trial estimate + Web-artifact observations (informational,
+      // never affect pass/fail; official limits judge uncompressed bytes).
+      gzipEstimate: estimateGzipBytesForFiles(stats.packageFiles || []),
+      sourceMaps: {
+        fileCount: (stats.packageFiles || []).filter((f) => f.kind === 'source-map').length,
+        totalBytes: (stats.packageFiles || []).filter((f) => f.kind === 'source-map').reduce((s, f) => s + f.bytes, 0),
+        files: (stats.packageFiles || []).filter((f) => f.kind === 'source-map').map((f) => f.path),
+      },
+      webArtifactObservations: inspection.webArtifactObservations || [],
     },
   };
 }
@@ -1134,6 +1220,18 @@ export function formatPackageGateReport(result) {
     }
   }
   lines.push(`  JS files: count=${result.breakdown.js.fileCount}, bytes=${result.breakdown.js.totalBytes}, inMain=${result.breakdown.js.inMainCount} files / ${result.breakdown.js.inMainBytes} B`);
+  if (result.breakdown.sourceMaps) {
+    lines.push(`  source maps: count=${result.breakdown.sourceMaps.fileCount}, bytes=${result.breakdown.sourceMaps.totalBytes} (counted in package bytes, excluded from JS totals)`);
+  }
+  if (result.breakdown.gzipEstimate) {
+    const gz = result.breakdown.gzipEstimate;
+    lines.push(gz.performed
+      ? `  gzip trial estimate: ${gz.totalGzipBytes} B (informational only; official limits use uncompressed bytes)`
+      : '  gzip trial estimate: not performed (no readable bytes; directory/ZIP modes perform it)');
+  }
+  for (const obs of (result.breakdown.webArtifactObservations || [])) {
+    lines.push(`  [${obs.level}] ${obs.code}: ${obs.message}`);
+  }
   lines.push('  note: sizes are uncompressed on-disk file byte sums (docs/07 §2.2). DevTools "预览时主包/分包上限调为 8M" does NOT raise official limits; keep it unchecked (docs/07:67).');
   return lines.join('\n');
 }

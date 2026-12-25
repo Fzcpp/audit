@@ -42,8 +42,17 @@ export const DEFAULT_TEMPLATE_TREE_KEY_BYTE_LENGTH = 7;
 export function buildSelfContainedDeltaTemplate(options = {}) {
   const viewport = normalizeViewport(options.viewport);
   const rawTreeKey = options.treeKey !== undefined ? options.treeKey : DEFAULT_TEMPLATE_TREE_KEY_PLACEHOLDER;
+  if (rawTreeKey !== undefined && rawTreeKey !== null && typeof rawTreeKey !== 'string') {
+    throw new TypeError(`treeKey must be a string, got ${typeof rawTreeKey}`);
+  }
+  if (rawTreeKey === '') {
+    throw new RangeError('treeKey must be a non-empty string');
+  }
   const treeKey = typeof rawTreeKey === 'string' && rawTreeKey.length > 0 ? rawTreeKey : DEFAULT_TEMPLATE_TREE_KEY_PLACEHOLDER;
   const treeKeyBytes = encodeUtf8(treeKey);
+  if (decodeUtf8(treeKeyBytes) !== treeKey) {
+    throw new RangeError('treeKey is not well-formed UTF-8 text (lone surrogate or unpaired code unit); refusing to bake it into the fixed-length header slot');
+  }
   const expectedTreeKeyByteLength = options.treeKeyByteLength !== undefined ? options.treeKeyByteLength : treeKeyBytes.byteLength;
   if (treeKeyBytes.byteLength !== expectedTreeKeyByteLength) {
     throw new RangeError(`treeKey UTF-8 byte length ${treeKeyBytes.byteLength} != expected fixed slot length ${expectedTreeKeyByteLength}`);

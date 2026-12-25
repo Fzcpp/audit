@@ -105,7 +105,7 @@ export function renderMarkdownReport(report) {
   const pure = report.stats.arms['pure-js-bridge-core'];
   const dom = report.stats.arms['bridge-over-dom-adapter'];
 
-  lines.push('# DOM Bridge P0 差分验证报告（M102）');
+  lines.push(`# DOM Bridge P0 差分验证报告（${report.mission || 'M116'}）`);
   lines.push('');
   lines.push('> **结论口径速读**：本报告测量 `audit` 自有 `src/dom-bridge/` 桥接逻辑与 **腾讯云原版 Chromium 140 真实 DOM** 的同输入差分行为。**不以 typora shim 当 Oracle**（规避 `docs/08` A1/A3/A4/A5 已证实的 shim 缺陷）。**本报告为非正式计时窗的正确性测量**，不作为 M1/M2 性能硬门或 `windowValid=true` 基线证据。');
   lines.push('');

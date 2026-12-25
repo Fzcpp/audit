@@ -33,6 +33,8 @@ import {
   writeEntriesIntoBlock,
   decodeEntriesToFieldValues,
   decodeBlockToFieldValues,
+  validatePatchEntry,
+  validatePatchEntries,
   valuesClose,
   roundF32,
   parseCssColor,
@@ -72,6 +74,7 @@ export {
   encodeFieldsToEntries,
   decodeEntriesToFieldValues,
   decodeBlockToFieldValues,
+  validatePatchEntries,
   writeEntriesIntoBlock,
   valuesClose,
   roundF32,
@@ -568,8 +571,7 @@ export function applyStatePatch16BByPool(target, entryU32, entryF32, dirU32, pat
     let n = 0;
     for (let i = 0, w = start >> 2; i < count; i += 1, w += 4) {
       const vt = entryU32[w + 1];
-      const vtPool = vt === 1 ? 1 : vt === 4 || vt === 6 ? 4 : vt === 5 ? 5 : 2;
-      if (vtPool !== poolCode) continue;
+      if (vt !== poolCode) continue;
       sU32[n] = entryU32[w];
       sU32[n + 1] = vt;
       sU32[n + 2] = entryU32[w + 2];
@@ -584,9 +586,21 @@ export function applyStatePatch16BByPool(target, entryU32, entryF32, dirU32, pat
   };
 
   try {
+    const normTarget = {
+      f32: target.f32,
+      u32: target.u32 || target.i32,
+      i32: target.i32 || target.u32,
+      u16: target.u16 || target.i16,
+      i16: target.i16 || target.u16,
+      u8: target.u8,
+      poolByteOffset: target.poolByteOffset,
+    };
+    validateStatePatch16B(normTarget, entryU32, dirU32, patchIndex);
     runPool(1, target.f32 ? { f32: target.f32, poolByteOffset: target.poolByteOffset || 0 } : null);
-    runPool(2, target.u32 ? { u32: target.u32, i32: target.i32, poolByteOffset: target.poolByteOffset || 0 } : null);
-    runPool(4, target.u16 ? { u16: target.u16, poolByteOffset: target.poolByteOffset || 0 } : null);
+    runPool(2, (target.u32 || target.i32) ? { u32: target.u32 || target.i32, i32: target.i32 || target.u32, poolByteOffset: target.poolByteOffset || 0 } : null);
+    runPool(3, (target.i32 || target.u32) ? { i32: target.i32 || target.u32, u32: target.u32 || target.i32, poolByteOffset: target.poolByteOffset || 0 } : null);
+    runPool(4, (target.u16 || target.i16) ? { u16: target.u16 || target.i16, poolByteOffset: target.poolByteOffset || 0 } : null);
+    runPool(6, (target.i16 || target.u16) ? { i16: target.i16 || target.u16, poolByteOffset: target.poolByteOffset || 0 } : null);
     runPool(5, target.u8 ? { u8: target.u8, poolByteOffset: target.poolByteOffset || 0 } : null);
     return dirtyRanges;
   } finally {
@@ -643,6 +657,57 @@ export function applyStatePatch16B(target, entryU32, entryF32, dirU32, patchInde
   return applyStatePatch16BInner(target, entryU32, entryF32, dirU32, patchIndex, dirtyRanges, workspace, poolFilter);
 }
 
+const HOT_POOL_SIZES = Object.freeze([0, 4, 4, 4, 2, 1, 2]);
+const HOT_POOL_VIEW = Object.freeze([null, 'f32', 'u32', 'u32', 'u16', 'u8', 'u16']);
+
+export function validateStatePatch16B(target, entryU32, dirU32, patchIndex, poolFilter) {
+  if (!target || typeof target !== 'object') throw new TypeError('applyStatePatch16B: target must be an object of typed array views');
+  if (!(entryU32 instanceof Uint32Array) || !(dirU32 instanceof Uint32Array)) {
+    throw new TypeError('applyStatePatch16B: entryU32 and dirU32 must be Uint32Array');
+  }
+  if (!Number.isInteger(patchIndex)) throw new RangeError(`applyStatePatch16B: patchIndex must be an integer, got ${patchIndex}`);
+  const db = patchIndex * 4;
+  if (db < 0 || db + 4 > dirU32.length) throw new RangeError(`applyStatePatch16B: patchIndex ${patchIndex} out of range`);
+  const startByte = dirU32[db];
+  const count = dirU32[db + 1];
+  if (startByte % 16 !== 0) {
+    throw new RangeError(`applyStatePatch16B: patch ${patchIndex} entryOffsetInOpsPool ${startByte} is not 16-byte aligned`);
+  }
+  const endWord = (startByte >> 2) + count * 4;
+  if (endWord > entryU32.length) {
+    throw new RangeError(`applyStatePatch16B: patch ${patchIndex} entries [${startByte}, ${startByte + count * 16}) exceed ops pool of ${entryU32.byteLength} bytes`);
+  }
+  const filterIdx = typeof poolFilter === 'string' ? POOL_NAMES_BY_IDX.indexOf(poolFilter) : (Number.isInteger(poolFilter) ? poolFilter : 0);
+  const views = {
+    f32: target.f32,
+    u32: target.u32 || target.i32,
+    u16: target.u16 || target.i16,
+    u8: target.u8,
+  };
+  for (let i = 0; i < count; i += 1) {
+    const w = (startByte >> 2) + i * 4;
+    const off = entryU32[w];
+    const vt = entryU32[w + 1];
+    if (vt < 1 || vt > 6) {
+      throw new RangeError(`applyStatePatch16B: patch ${patchIndex} entry ${i} has unsupported valueType ${vt}`);
+    }
+    if (filterIdx > 0 && POOL_IDX_BY_VT[vt] !== filterIdx) continue;
+    const size = HOT_POOL_SIZES[vt];
+    if (off % size !== 0) {
+      throw new RangeError(`applyStatePatch16B: patch ${patchIndex} entry ${i} byteOffset ${off} is not ${size}-byte aligned for valueType ${vt}`);
+    }
+    const viewName = HOT_POOL_VIEW[vt];
+    const view = views[viewName];
+    if (!view) {
+      throw new TypeError(`applyStatePatch16B: patch ${patchIndex} entry ${i} requires target.${viewName} view`);
+    }
+    if (off + size > view.byteLength) {
+      throw new RangeError(`applyStatePatch16B: patch ${patchIndex} entry ${i} ${viewName}@${off} (type ${vt}) out of bounds of ${view.byteLength} bytes`);
+    }
+  }
+  return { startByte, count };
+}
+
 function applyStatePatch16BInner(target, entryU32, entryF32, dirU32, patchIndex, dirtyRanges, workspace, poolFilter) {
   if (!target || typeof target !== 'object') throw new TypeError('applyStatePatch16B: target must be an object of typed array views');
   if (!(entryU32 instanceof Uint32Array) || !(dirU32 instanceof Uint32Array)) {
@@ -652,8 +717,7 @@ function applyStatePatch16BInner(target, entryU32, entryF32, dirU32, patchIndex,
   const f32Src = entryF32 || new Float32Array(entryU32.buffer, entryU32.byteOffset, entryU32.length);
   const db = patchIndex * 4;
   if (db < 0 || db + 4 > dirU32.length) throw new RangeError(`applyStatePatch16B: patchIndex ${patchIndex} out of range`);
-  const startByte = dirU32[db];
-  const count = dirU32[db + 1];
+  const { startByte, count } = validateStatePatch16B(target, entryU32, dirU32, patchIndex, poolFilter);
   const f32 = target.f32;
   const u32 = target.u32;
   const i32 = target.i32;
@@ -738,6 +802,7 @@ export function applyStatePatch16BToBlock(block, entryU32, entryF32, dirU32, pat
   if (dirty) dirty.length = 0;
   if (workspace) workspace.inBatch = true;
   try {
+    validateStatePatch16B({ f32: norm.f32, u32: norm.u32, u16: norm.u16, u8: norm.u8 }, entryU32, dirU32, patchIndex);
     applyStatePatch16BInner({ f32: norm.f32, u32: norm.u32, i32, u16: norm.u16, u8: norm.u8 }, entryU32, entryF32, dirU32, patchIndex, dirty, workspace);
   } finally {
     if (workspace) workspace.inBatch = false;
@@ -793,6 +858,31 @@ export function createM14StatePatchRunner(applySlotOpsRef, opsBytes, dirU32) {
       const poolName = applyOptions.pool || null;
       const baseOps = applyOptions.ops || (poolName ? getPoolOps(patchIndex, poolName) : getRecord(patchIndex).ops);
       const opList = poolBase === 0 ? baseOps : baseOps.map((op) => ({ ...op, instanceByteOffset: poolBase, baseByteOffset: poolBase }));
+      // Pre-validate every entry against the real target views (applySlotOps writes
+      // incrementally); a rejected patch must leave the target byte-identical.
+      const probe = {
+        f32: target.f32 || new Float32Array(0),
+        u32: target.u32 || new Uint32Array(0),
+        u16: target.u16 || new Uint16Array(0),
+        u8: target.u8 || new Uint8Array(0),
+      };
+      const spans = { f32: probe.f32.byteLength, u32: probe.u32.byteLength, u16: probe.u16.byteLength, u8: probe.u8.byteLength };
+      for (let oi = 0; oi < opList.length; oi += 1) {
+        const op = opList[oi];
+        if (op && op.patches) {
+          for (let ei = 0; ei < op.patches.length; ei += 1) {
+            const [off, vt] = op.patches[ei];
+            const pool = POOL_FOR_VALUE_TYPE[vt];
+            const bpe = BPE_FOR_VALUE_TYPE[vt];
+            if (pool === undefined || bpe === undefined) {
+              throw new RangeError(`createM14StatePatchRunner.apply: patch ${patchIndex} entry ${ei} has unsupported valueType ${vt}`);
+            }
+            if (off + bpe > spans[pool]) {
+              throw new RangeError(`createM14StatePatchRunner.apply: patch ${patchIndex} entry ${ei} ${pool}@${off} (type ${vt}) out of bounds of ${spans[pool]} bytes`);
+            }
+          }
+        }
+      }
       const u32View = target.u32 || new Uint32Array(1024);
       applySlotOpsRef({
         f32: target.f32 || new Float32Array(1024),
@@ -816,6 +906,12 @@ export function createM14StatePatchRunner(applySlotOpsRef, opsBytes, dirU32) {
 }
 
 export function applyBakedPatchToBlock(block, patch) {
+  if (!patch || typeof patch !== 'object' || Array.isArray(patch)) {
+    throw new TypeError('applyBakedPatchToBlock: patch must be a baked patch object with an entries array');
+  }
+  if (!Array.isArray(patch.entries)) {
+    throw new TypeError(`applyBakedPatchToBlock: patch.entries must be an array, got ${patch.entries === null ? 'null' : typeof patch.entries}`);
+  }
   return writeEntriesIntoBlock(block, patch.entries);
 }
 
@@ -839,10 +935,12 @@ export function mergeSortedTuples(tuples) {
 }
 
 export function blocksByteIdentical(a, b) {
+  if (!a || !b || typeof a !== 'object' || typeof b !== 'object') return false;
   for (const k of ['f32', 'u32', 'u16', 'u8']) {
     const va = a[k];
     const vb = b[k];
-    if (!va || !vb || va.byteLength !== vb.byteLength) return false;
+    if (!va || !vb) return false;
+    if (va.byteLength !== vb.byteLength) return false;
     const ba = new Uint8Array(va.buffer, va.byteOffset, va.byteLength);
     const bb = new Uint8Array(vb.buffer, vb.byteOffset, vb.byteLength);
     for (let i = 0; i < ba.length; i += 1) if (ba[i] !== bb[i]) return false;

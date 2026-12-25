@@ -220,6 +220,11 @@ function readEnvFeature(env, feature) {
     const coarse = pickFirst(env, ['pointerCoarse']);
     return coarse === true ? 'coarse' : 'fine';
   }
+  if (feature === 'pointerCoarse') {
+    const coarse = pickFirst(env, ['pointerCoarse']);
+    if (coarse !== undefined) return coarse === true;
+    return readEnvFeature(env, 'pointer') === 'coarse';
+  }
   if (feature === 'any-pointer') {
     const raw = pickFirst(env, ['anyPointer', 'any-pointer']);
     return raw === undefined ? readEnvFeature(env, 'pointer') : String(raw).toLowerCase();
@@ -323,12 +328,19 @@ class EnvState {
     const nextDpr = nextDprRaw !== undefined ? nextDprRaw : prevDpr;
 
     const prevRootPx = this.rootPx;
-    if (patch.rootPx !== undefined) this.rootPx = positive(patch.rootPx, 'rootPx');
-    if (patch.orientation !== undefined) this._orientationOverride = normalizeOrientation(patch.orientation);
+    const nextRootPx = patch.rootPx !== undefined ? positive(patch.rootPx, 'rootPx') : prevRootPx;
+    const nextOrientationOverride = patch.orientation !== undefined
+      ? normalizeOrientation(patch.orientation)
+      : this._orientationOverride;
+    const nextWidth = nonNegative(nextW, 'width');
+    const nextHeight = nonNegative(nextH, 'height');
+    const nextDprValidated = positive(nextDpr, 'dpr');
 
-    this.width = nonNegative(nextW, 'width');
-    this.height = nonNegative(nextH, 'height');
-    this.dpr = positive(nextDpr, 'dpr');
+    this.rootPx = nextRootPx;
+    this._orientationOverride = nextOrientationOverride;
+    this.width = nextWidth;
+    this.height = nextHeight;
+    this.dpr = nextDprValidated;
     this._syncDerived();
 
     let mask = 0;
@@ -427,6 +439,44 @@ class EnvState {
 
   clearOrientationOverride() {
     return this.setFeature('orientation', null);
+  }
+
+  _captureState() {
+    return {
+      width: this.width,
+      height: this.height,
+      dpr: this.dpr,
+      rootPx: this.rootPx,
+      hover: this.hover,
+      pointer: this.pointer,
+      prefersReducedMotion: this.prefersReducedMotion,
+      colorGamut: this.colorGamut,
+      colorScheme: this.colorScheme,
+      orientation: this.orientation,
+      anyHover: this.anyHover,
+      anyPointer: this.anyPointer,
+      _orientationOverride: this._orientationOverride,
+      _anyHoverOverride: this._anyHoverOverride,
+      _anyPointerOverride: this._anyPointerOverride,
+    };
+  }
+
+  _restoreState(state) {
+    this.width = state.width;
+    this.height = state.height;
+    this.dpr = state.dpr;
+    this.rootPx = state.rootPx;
+    this.hover = state.hover;
+    this.pointer = state.pointer;
+    this.prefersReducedMotion = state.prefersReducedMotion;
+    this.colorGamut = state.colorGamut;
+    this.colorScheme = state.colorScheme;
+    this.orientation = state.orientation;
+    this.anyHover = state.anyHover;
+    this.anyPointer = state.anyPointer;
+    this._orientationOverride = state._orientationOverride;
+    this._anyHoverOverride = state._anyHoverOverride;
+    this._anyPointerOverride = state._anyPointerOverride;
   }
 
   snapshot() {
@@ -551,7 +601,8 @@ function resolveLengthPx(parsed, env) {
 function lengthMask(parsed) {
   if (!parsed) return 0;
   if (parsed.unit === 'em' || parsed.unit === 'rem') return ENV_ROOT_PX;
-  if (parsed.unit === 'vw' || parsed.unit === 'vmin' || parsed.unit === 'vmax') return ENV_W;
+  if (parsed.unit === 'vw') return ENV_W;
+  if (parsed.unit === 'vmin' || parsed.unit === 'vmax') return ENV_W | ENV_H;
   if (parsed.unit === 'vh') return ENV_H;
   return 0;
 }

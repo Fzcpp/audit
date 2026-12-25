@@ -40,6 +40,9 @@ const NUMBER_RE = /^[+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?$/;
 const IDENT_RE = /^[a-zA-Z_][a-zA-Z0-9_-]*$/;
 
 function linearEasing(t) {
+  if (typeof t !== 'number' || Number.isNaN(t)) {
+    throw new TypeError(`linear progress must be a finite number, got ${String(t)}`);
+  }
   return t;
 }
 
@@ -95,6 +98,9 @@ export function cubicBezier(x1, y1, x2, y2) {
   const identity = p1x === p1y && p2x === p2y;
 
   function evaluate(progress) {
+    if (typeof progress !== 'number' || Number.isNaN(progress)) {
+      throw new TypeError(`cubic-bezier progress must be a finite number, got ${String(progress)}`);
+    }
     if (progress === 0) return 0;
     if (progress === 1) return 1;
     if (identity) return progress;
@@ -159,8 +165,10 @@ export function steps(n, position = 'end') {
   const incrementsOnStart = kind === STEP_JUMP_START || kind === STEP_JUMP_BOTH;
 
   const evaluateSteps = function evaluateSteps(inputProgress, before = false) {
+    if (typeof inputProgress !== 'number' || Number.isNaN(inputProgress)) {
+      throw new TypeError(`steps progress must be a finite number, got ${String(inputProgress)}`);
+    }
     if (!Number.isFinite(inputProgress)) {
-      if (Number.isNaN(inputProgress)) return NaN;
       return inputProgress > 0 ? 1 : 0;
     }
     let currentStep = Math.floor(inputProgress * count);

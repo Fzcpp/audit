@@ -136,127 +136,164 @@ function isBreakBetween(prevCp, nextCp) {
   return false;
 }
 
-function makeKernLookup(spec) {
-  const hasExplicitKern = spec.kerningTable != null || spec.kerning != null || spec.compactKerning != null || spec.kernTable != null || typeof spec.kerningResolver === 'function';
+// Positional kern lookup factory. Avoids allocating the intermediate
+// { kerningResolver, kerningTable, fontKeyId } options object that
+// createKerningLookup would otherwise need on every penRun call.
+function makeKernLookupPositional(kerningResolver, kerningTableRaw, specAdvancesRef, fontKeyId) {
+  const hasExplicitKern = kerningTableRaw != null || typeof kerningResolver === 'function';
   if (hasExplicitKern) {
     return createKerningLookup({
-      kerningResolver: spec.kerningResolver,
-      kerningTable: spec.kerningTable ?? spec.kerning ?? spec.compactKerning ?? spec.kernTable,
-      fontKeyId: spec.fontKeyId,
+      kerningResolver,
+      kerningTable: kerningTableRaw,
+      fontKeyId,
     });
   }
-  const ref = spec.advancesRef;
-  if (ref != null && typeof ref === 'object' && ref.hasKerning && typeof ref.getKerning === 'function') {
-    return (left, right, fk) => ref.getKerning(fk !== undefined ? fk : spec.fontKeyId, left, right);
+  // Fallback only when the ref was supplied as spec.advancesRef itself
+  // (legacy makeKernLookup semantics): the cache/advanceTable/glyphAdvances
+  // aliases resolve advances but never enabled the getKerning fallback.
+  if (specAdvancesRef != null && typeof specAdvancesRef === 'object' && specAdvancesRef.hasKerning && typeof specAdvancesRef.getKerning === 'function') {
+    return (left, right, fk) => specAdvancesRef.getKerning(fk !== undefined ? fk : fontKeyId, left, right);
   }
   return null;
 }
 
-function baseAdvanceOf(spec, fontKeyId, cp) {
-  const ref = spec.advancesRef ?? spec.advanceProvider ?? spec.cache ?? spec.advanceTable ?? spec.glyphAdvances ?? null;
-  if (ref == null) return undefined;
-  if (typeof ref !== 'function' && typeof ref.resolveBaseAdvance === 'function') {
-    return ref.resolveBaseAdvance(fontKeyId, cp);
+function resolvePenOutPositional(out, count) {
+  if (out && out.codePoints && out.x && out.widths && out.codePoints.length >= count && out.x.length >= count && out.widths.length >= count) {
+    return [
+      out.codePoints.subarray(0, count),
+      out.x.subarray(0, count),
+      out.widths.subarray(0, count),
+      true,
+    ];
   }
-  const argKind = spec.advanceResolverArg ?? spec.advanceProviderArg ?? spec.resolverArg;
-  return readGlyphAdvanceFromSource(ref, fontKeyId, cp, -1, argKind);
+  return [
+    new Uint32Array(count),
+    new Float32Array(count),
+    new Float32Array(count),
+    false,
+  ];
 }
 
-function resolvePenOut(spec, count) {
-  const out = spec.out || spec.penOut || spec.buffer || null;
-  if (!out) {
-    return {
-      codePoints: new Uint32Array(count),
-      x: new Float32Array(count),
-      widths: new Float32Array(count),
-      reuse: false,
-    };
+// Zero-allocation hot path. Every intermediate lives either in the
+// caller-visible output buffers (codePoints / widths / x / stepOrigins)
+// or in plain locals; nothing is shared across calls, so a resolver or
+// getter that reenters penRun cannot corrupt an in-flight run.
+// Callback order is identical to the legacy three-loop version:
+//   1. base advance per glyph (left to right)
+//   2. kernPrev per adjacent pair (left to right)
+//   3. kernNext per adjacent pair (left to right)
+// Storage mapping during the run (all values are Math.fround-quantized
+// exactly as before):
+//   widths[]       glyphAdv until the per-line fill overwrites it
+//   stepOrigins[]  kernPrev scratch until the per-line fill overwrites it
+//   xs[]           kernNext scratch until the per-line fill overwrites it
+// Each per-line fill reads a scratch slot immediately before writing the
+// same index with its final value, so no extra buffer is ever needed.
+function penRunCore(
+  text,
+  fontKeyId,
+  advancesRef,
+  advanceResolverArg,
+  kerningResolver,
+  kerningTableRaw,
+  kernFallbackRef,
+  letterSpacingToAdd,
+  letterSpacingRaw,
+  whiteSpace,
+  textAlign,
+  lineHeight,
+  baselineY,
+  ascent,
+  boxX,
+  fixedWidthNum,
+  hasExplicitFixedWidth,
+  availWidth,
+  intrinsicWidthIsolation,
+  direction,
+  dirRtl,
+  fixedLineCount,
+  hasFirstLine,
+  hasFirstLineRule,
+  hasEmptySelector,
+  hasHasSelector,
+  fontGenerationMismatch,
+  metricsRevMismatch,
+  fontProfileMismatch,
+  prebakedFontUnverified,
+  prebakedVerified,
+  metricsRev,
+  epoch,
+  out,
+) {
+  // Decode code points directly into the output buffer (no temporary copy).
+  let n = 0;
+  for (let i = 0; i < text.length; ) {
+    n += 1;
+    i += text.codePointAt(i) > 0xffff ? 2 : 1;
   }
-  if (out.codePoints && out.x && out.widths && out.codePoints.length >= count && out.x.length >= count && out.widths.length >= count) {
-    return {
-      codePoints: out.codePoints.subarray(0, count),
-      x: out.x.subarray(0, count),
-      widths: out.widths.subarray(0, count),
-      reuse: true,
-    };
+  const outArr = resolvePenOutPositional(out, n);
+  const codePoints = outArr[0];
+  const xs = outArr[1];
+  const widths = outArr[2];
+  {
+    let idx = 0;
+    for (let i = 0; i < text.length; ) {
+      const cp = text.codePointAt(i);
+      codePoints[idx] = cp;
+      idx += 1;
+      i += cp > 0xffff ? 2 : 1;
+    }
   }
-  return {
-    codePoints: new Uint32Array(count),
-    x: new Float32Array(count),
-    widths: new Float32Array(count),
-    reuse: false,
-  };
-}
 
-export function penRun(spec = {}) {
-  if (spec == null || typeof spec !== 'object') spec = {};
-  const text = spec.text == null ? '' : String(spec.text);
-  const fontKeyId = spec.fontKeyId !== undefined ? spec.fontKeyId : 0;
-  const letterSpacing = toFiniteNumber(spec.letterSpacing, 0);
-  const includeLetterSpacingInRef = spec.advancesIncludeLetterSpacing === true || spec.letterSpacingIncluded === true;
-  const letterSpacingToAdd = includeLetterSpacingInRef ? 0 : letterSpacing;
-  const whiteSpace = String(spec.whiteSpace == null ? DEFAULT_WHITE_SPACE : spec.whiteSpace).toLowerCase();
-  const textAlign = normalizeTextAlign(spec.textAlign);
-  const lineHeight = toFiniteNumber(spec.lineHeight, 0);
-  const intrinsicWidthIsolation = spec.intrinsicWidthIsolation;
-  const fixedWidth = spec.fixedWidth;
+  const stepOrigins = new Float32Array(n);
 
-  const fixedWidthNum = typeof fixedWidth === 'number' && Number.isFinite(fixedWidth)
-    ? Math.fround(fixedWidth)
-    : undefined;
-  const hasExplicitFixedWidth = fixedWidth === true || fixedWidthNum !== undefined;
-  const availWidthRaw = spec.availWidth !== undefined && spec.availWidth !== null
-    ? toFiniteNumber(spec.availWidth, NaN)
-    : undefined;
-  const availWidth = Number.isFinite(availWidthRaw) ? Math.fround(availWidthRaw) : undefined;
+  const kernLookup = makeKernLookupPositional(kerningResolver, kerningTableRaw, kernFallbackRef, fontKeyId);
 
-  const cps = codePointsOf(text);
-  const n = cps.length;
-  const outBuf = resolvePenOut(spec, n);
-  const codePoints = outBuf.codePoints;
-  const xs = outBuf.x;
-  const widths = outBuf.widths;
-  codePoints.set(cps, 0);
-
-  const adv0 = new Float32Array(n);
-  const kernPrev = new Float32Array(n);
-  const kernNext = new Float32Array(n);
-  const kernLookup = makeKernLookup(spec);
-
+  const ls = Math.fround(letterSpacingToAdd);
   let missingAdvance = false;
   for (let i = 0; i < n; i += 1) {
-    const base = baseAdvanceOf(spec, fontKeyId, codePoints[i]);
-    if (typeof base === 'number' && Number.isFinite(base)) {
-      adv0[i] = Math.fround(base);
+    const cp = codePoints[i];
+    let base;
+    if (advancesRef != null && typeof advancesRef !== 'function' && typeof advancesRef.resolveBaseAdvance === 'function') {
+      base = advancesRef.resolveBaseAdvance(fontKeyId, cp);
+    } else if (advancesRef != null) {
+      base = readGlyphAdvanceFromSource(advancesRef, fontKeyId, cp, -1, advanceResolverArg);
     } else {
-      adv0[i] = 0;
+      base = undefined;
+    }
+    if (typeof base === 'number' && Number.isFinite(base)) {
+      widths[i] = Math.fround(Math.fround(base) + ls);
+    } else {
+      widths[i] = Math.fround(0 + ls);
       missingAdvance = true;
     }
   }
   if (kernLookup) {
+    // Two passes, exactly as legacy: kernPrev pass then kernNext pass.
+    // A stateful resolver therefore sees the identical call sequence
+    // (and AdvanceCache records the identical hit/miss pattern).
     for (let i = 1; i < n; i += 1) {
       const k = kernLookup(codePoints[i - 1], codePoints[i], fontKeyId);
-      kernPrev[i] = Number.isFinite(k) ? Math.fround(k) : 0;
+      stepOrigins[i] = Number.isFinite(k) ? Math.fround(k) : 0;
     }
     for (let i = 0; i + 1 < n; i += 1) {
       const k = kernLookup(codePoints[i], codePoints[i + 1], fontKeyId);
-      kernNext[i] = Number.isFinite(k) ? Math.fround(k) : 0;
+      xs[i] = Number.isFinite(k) ? Math.fround(k) : 0;
     }
+    if (n > 0) xs[n - 1] = 0;
+  } else {
+    stepOrigins.fill(0);
+    xs.fill(0);
   }
 
-  const ls = Math.fround(letterSpacingToAdd);
-  const glyphAdv = new Float32Array(n);
-  for (let i = 0; i < n; i += 1) {
-    glyphAdv[i] = Math.fround(adv0[i] + ls);
-  }
   let naturalPen = 0;
   for (let i = 0; i < n; i += 1) {
-    naturalPen = Math.fround(naturalPen + glyphAdv[i] + (i > 0 ? kernPrev[i] : 0));
+    naturalPen = Math.fround(naturalPen + widths[i] + (i > 0 ? stepOrigins[i] : 0));
   }
   const naturalWidth = Math.max(0, naturalPen);
 
   let fastPathFailReason = null;
-  if (String(spec.direction || '').toLowerCase() === 'rtl') {
+  if (dirRtl) {
     fastPathFailReason = 'direction-rtl';
   } else {
     const wsAllowed = whiteSpace === 'normal' || whiteSpace === 'nowrap' || whiteSpace === 'pre';
@@ -293,118 +330,93 @@ export function penRun(spec = {}) {
     : (fixedWidthNum !== undefined ? fixedWidthNum : undefined);
   const shouldWrap = canWrapWs && n > 0 && wrapLimit !== undefined && Number.isFinite(wrapLimit) && naturalWidth > wrapLimit;
 
-  const lineEnds = [];
-  const lineWidths = [];
-  const lineRanges = [];
-
-  if (n === 0) {
-  } else if (!shouldWrap) {
-    lineRanges.push([0, n]);
-    lineEnds.push(n);
-  } else {
-    let lineStart = 0;
-    while (lineStart < n) {
-      let curW = 0;
-      let prev = -1;
-      let lastBreak = -1;
-      let nextStart = n;
-      for (let j = lineStart; j < n; j += 1) {
-        const cp = codePoints[j];
-        if (j > lineStart && isBreakBetween(codePoints[j - 1], cp)) {
-          lastBreak = j;
-        }
-        const advJ = j === lineStart ? glyphAdv[j] : Math.fround(glyphAdv[j] + kernPrev[j]);
-        const candidateW = Math.fround(curW + advJ);
-        if (candidateW > wrapLimit && j > lineStart) {
-          nextStart = lastBreak > lineStart ? lastBreak : j;
-          break;
-        }
-        curW = candidateW;
-        prev = cp;
-      }
-      lineRanges.push([lineStart, nextStart]);
-      lineEnds.push(nextStart);
-      lineStart = nextStart;
-    }
-  }
-
-  const lineCount = lineRanges.length;
+  // Line breaking in two passes over pure arithmetic (no per-line
+  // [start, end] arrays): pass 1 computes lineCount/totalWidth/maxWidth,
+  // pass 2 repeats the identical walk to lay out glyphs. The break walk
+  // is a pure function of codePoints/widths/stepOrigins, which the
+  // resolver callbacks can no longer mutate at this point.
+  const lineCount = shouldWrap ? countWrapLines(codePoints, widths, stepOrigins, n, wrapLimit) : (n === 0 ? 0 : 1);
   const lineBaselines = new Float32Array(lineCount);
-  const baselineYInput = toFiniteNumber(spec.baselineY, NaN);
-  const ascentInput = toFiniteNumber(spec.ascent, NaN);
-  let firstBaseline = 0;
+  const baselineYInput = toFiniteNumber(baselineY, NaN);
+  const ascentInput = toFiniteNumber(ascent, NaN);
+  let firstBaseline;
   if (Number.isFinite(baselineYInput)) firstBaseline = Math.fround(baselineYInput);
   else if (Number.isFinite(ascentInput)) firstBaseline = Math.fround(ascentInput);
   else firstBaseline = Math.fround(lineHeight * 0.8);
 
-  const boxLeft = toFiniteNumber(spec.x !== undefined ? spec.x : (spec.boxX !== undefined ? spec.boxX : spec.left), 0);
-  const boxLeftF32 = Math.fround(boxLeft);
+  const boxLeftF32 = Math.fround(toFiniteNumber(boxX, 0));
   const alignBoxWidth = fixedWidthNum !== undefined
     ? fixedWidthNum
     : (availWidth !== undefined ? availWidth : naturalWidth);
 
-  const stepOrigins = new Float32Array(n);
-  let by = firstBaseline;
-  let firstLineOriginX = boxLeftF32;
-  for (let li = 0; li < lineCount; li += 1) {
-    lineBaselines[li] = by;
-    by = Math.fround(by + lineHeight);
-
-    const s = lineRanges[li][0];
-    const e = lineRanges[li][1];
-    let contentEnd = e;
-    if (whiteSpace === 'normal' && lineCount > 1) {
-      while (contentEnd > s && codePoints[contentEnd - 1] === 0x20) contentEnd -= 1;
-    }
-
-    for (let i = s; i < e; i += 1) {
-      const kFromPrev = i > s ? kernPrev[i] : 0;
-      const kToNext = i + 1 < e ? kernNext[i] : 0;
-      widths[i] = Math.fround(glyphAdv[i] + kFromPrev);
-      stepOrigins[i] = Math.fround(glyphAdv[i] + kToNext);
-    }
-    let prefixAdvWidth = 0;
-    for (let i = s; i < e; i += 1) {
-      prefixAdvWidth = Math.fround(prefixAdvWidth + widths[i]);
-    }
-    const lineW = Math.max(0, prefixAdvWidth);
-    lineWidths.push(lineW);
-    const offset = alignOffsetFor(textAlign, alignBoxWidth, lineW);
-    const originX = Math.fround(boxLeftF32 + offset);
-    let penPos = 0;
-    for (let i = s; i < e; i += 1) {
-      xs[i] = Math.fround(originX + penPos);
-      penPos = Math.fround(penPos + stepOrigins[i]);
-    }
-    if (li === 0) firstLineOriginX = originX;
-  }
-
-  const firstLineWidth = lineCount > 0 ? lineWidths[0] : 0;
   let maxLineWidth = 0;
-  for (let li = 0; li < lineCount; li += 1) {
-    if (lineWidths[li] > maxLineWidth) maxLineWidth = lineWidths[li];
+  let firstLineWidth = 0;
+  let firstLineOriginX = boxLeftF32;
+  const lineWidths = new Float32Array(lineCount);
+  if (n > 0) {
+    let by = firstBaseline;
+    let lineStart = 0;
+    let li = 0;
+    const totalLines = lineCount;
+    while (li < totalLines) {
+      lineBaselines[li] = by;
+      by = Math.fround(by + lineHeight);
+
+      let lineEnd;
+      if (shouldWrap) {
+        lineEnd = wrapLineEnd(codePoints, widths, stepOrigins, n, wrapLimit, lineStart);
+      } else {
+        lineEnd = n;
+      }
+      const s = lineStart;
+      const e = lineEnd;
+
+      let prefixAdvWidth = 0;
+      for (let i = s; i < e; i += 1) {
+        const kFromPrev = i > s ? stepOrigins[i] : 0;
+        const kToNext = i + 1 < e ? xs[i] : 0;
+        const glyphAdv = widths[i];
+        stepOrigins[i] = Math.fround(glyphAdv + kToNext);
+        widths[i] = Math.fround(glyphAdv + kFromPrev);
+        prefixAdvWidth = Math.fround(prefixAdvWidth + widths[i]);
+      }
+      const lineW = Math.max(0, prefixAdvWidth);
+      lineWidths[li] = lineW;
+      if (li === 0) firstLineWidth = lineW;
+      if (lineW > maxLineWidth) maxLineWidth = lineW;
+
+      const offset = alignOffsetFor(textAlign, alignBoxWidth, lineW);
+      const originX = Math.fround(boxLeftF32 + offset);
+      if (li === 0) firstLineOriginX = originX;
+      let penPos = 0;
+      for (let i = s; i < e; i += 1) {
+        xs[i] = Math.fround(originX + penPos);
+        penPos = Math.fround(penPos + stepOrigins[i]);
+      }
+      lineStart = e;
+      li += 1;
+    }
   }
   const totalHeight = Math.fround(lineCount * lineHeight);
 
   let needsLayout = false;
   let layoutReason = null;
-  const fixedLineCount = toFiniteNumber(spec.fixedLineCount !== undefined ? spec.fixedLineCount : spec.lineClamp, NaN);
   if (intrinsicWidthIsolation === false) {
     needsLayout = true;
     layoutReason = 'intrinsic-width-not-isolated';
-  } else if (spec.hasFirstLine || spec.hasFirstLineRule || spec.hasEmptySelector || spec.hasHasSelector) {
+  } else if (hasFirstLine || hasFirstLineRule || hasEmptySelector || hasHasSelector) {
     needsLayout = true;
     layoutReason = 'pseudo-state-dependency';
-  } else if (spec.fontGenerationMismatch || spec.metricsRevMismatch || spec.fontProfileMismatch || spec.prebakedFontUnverified || spec.prebakedVerified === false) {
+  } else if (fontGenerationMismatch || metricsRevMismatch || fontProfileMismatch || prebakedFontUnverified || prebakedVerified === false) {
     needsLayout = true;
-    layoutReason = spec.fontGenerationMismatch
+    layoutReason = fontGenerationMismatch
       ? 'font-generation-mismatch'
-      : (spec.metricsRevMismatch
+      : (metricsRevMismatch
         ? 'metrics-rev-mismatch'
-        : (spec.fontProfileMismatch
+        : (fontProfileMismatch
           ? 'font-profile-mismatch'
-          : (spec.prebakedFontUnverified ? 'font-profile-unverified' : 'font-not-verified')));
-  } else if (String(spec.direction || '').toLowerCase() === 'rtl') {
+          : (prebakedFontUnverified ? 'font-profile-unverified' : 'font-not-verified')));
+  } else if (dirRtl) {
     needsLayout = true;
     layoutReason = 'direction-rtl';
   } else if (lineCount > 1 && !(Number.isFinite(fixedLineCount) && fixedLineCount === lineCount)) {
@@ -440,22 +452,120 @@ export function penRun(spec = {}) {
     maxLineWidth: Math.fround(maxLineWidth),
     width: lineCount === 0 ? 0 : (lineCount === 1 ? firstLineWidth : Math.fround(maxLineWidth)),
     lineCount,
-    lineWidths: Float32Array.from(lineWidths),
+    lineWidths,
     firstLineWidth: Math.fround(firstLineWidth),
     totalHeight: Math.fround(totalHeight),
     lineHeight: Math.fround(lineHeight),
     baseline: Math.fround(firstBaseline),
     lineBaselines,
     originX: firstLineOriginX,
-    letterSpacing: Math.fround(letterSpacing),
+    letterSpacing: Math.fround(letterSpacingRaw),
     textAlign,
     whiteSpace,
     text,
     fontKeyId,
-    metricsRev: spec.metricsRev,
-    epoch: spec.epoch !== undefined ? spec.epoch : spec.fontGeneration,
-    fontGeneration: spec.epoch !== undefined ? spec.epoch : spec.fontGeneration,
+    metricsRev,
+    epoch,
+    fontGeneration: epoch,
   };
+}
+
+function wrapLineEnd(codePoints, widths, kernPrevArr, n, wrapLimit, lineStart) {
+  let curW = 0;
+  let lastBreak = -1;
+  for (let j = lineStart; j < n; j += 1) {
+    if (j > lineStart && isBreakBetween(codePoints[j - 1], codePoints[j])) {
+      lastBreak = j;
+    }
+    const advJ = j === lineStart ? widths[j] : Math.fround(widths[j] + kernPrevArr[j]);
+    const candidateW = Math.fround(curW + advJ);
+    if (candidateW > wrapLimit && j > lineStart) {
+      return lastBreak > lineStart ? lastBreak : j;
+    }
+    curW = candidateW;
+  }
+  return n;
+}
+
+function countWrapLines(codePoints, widths, kernPrevArr, n, wrapLimit) {
+  let lines = 0;
+  let lineStart = 0;
+  while (lineStart < n) {
+    lines += 1;
+    lineStart = wrapLineEnd(codePoints, widths, kernPrevArr, n, wrapLimit, lineStart);
+  }
+  return lines;
+}
+
+export function penRun(spec = {}) {
+  if (spec == null || typeof spec !== 'object') spec = {};
+  const text = spec.text == null ? '' : String(spec.text);
+  const fontKeyId = spec.fontKeyId !== undefined ? spec.fontKeyId : 0;
+  const letterSpacing = toFiniteNumber(spec.letterSpacing, 0);
+  const includeLetterSpacingInRef = spec.advancesIncludeLetterSpacing === true || spec.letterSpacingIncluded === true;
+  const letterSpacingToAdd = includeLetterSpacingInRef ? 0 : letterSpacing;
+  const whiteSpace = String(spec.whiteSpace == null ? DEFAULT_WHITE_SPACE : spec.whiteSpace).toLowerCase();
+  const textAlign = normalizeTextAlign(spec.textAlign);
+  const lineHeight = toFiniteNumber(spec.lineHeight, 0);
+  const intrinsicWidthIsolation = spec.intrinsicWidthIsolation;
+  const fixedWidth = spec.fixedWidth;
+
+  const fixedWidthNum = typeof fixedWidth === 'number' && Number.isFinite(fixedWidth)
+    ? Math.fround(fixedWidth)
+    : undefined;
+  const hasExplicitFixedWidth = fixedWidth === true || fixedWidthNum !== undefined;
+  const availWidthRaw = spec.availWidth !== undefined && spec.availWidth !== null
+    ? toFiniteNumber(spec.availWidth, NaN)
+    : undefined;
+  const availWidth = Number.isFinite(availWidthRaw) ? Math.fround(availWidthRaw) : undefined;
+
+  const advancesRef = spec.advancesRef ?? spec.advanceProvider ?? spec.cache ?? spec.advanceTable ?? spec.glyphAdvances ?? null;
+  const advanceResolverArg = spec.advanceResolverArg ?? spec.advanceProviderArg ?? spec.resolverArg;
+
+  const kerningResolver = spec.kerningResolver;
+  const kerningTableRaw = spec.kerningTable ?? spec.kerning ?? spec.compactKerning ?? spec.kernTable ?? null;
+
+  const dirRtl = String(spec.direction || '').toLowerCase() === 'rtl';
+  const boxX = spec.x !== undefined ? spec.x : (spec.boxX !== undefined ? spec.boxX : spec.left);
+
+  const out = spec.out || spec.penOut || spec.buffer || null;
+
+  return penRunCore(
+    text,
+    fontKeyId,
+    advancesRef,
+    advanceResolverArg,
+    kerningResolver,
+    kerningTableRaw,
+    spec.advancesRef ?? null,
+    letterSpacingToAdd,
+    letterSpacing,
+    whiteSpace,
+    textAlign,
+    lineHeight,
+    spec.baselineY,
+    spec.ascent,
+    boxX,
+    fixedWidthNum,
+    hasExplicitFixedWidth,
+    availWidth,
+    intrinsicWidthIsolation,
+    spec.direction,
+    dirRtl,
+    toFiniteNumber(spec.fixedLineCount !== undefined ? spec.fixedLineCount : spec.lineClamp, NaN),
+    spec.hasFirstLine,
+    spec.hasFirstLineRule,
+    spec.hasEmptySelector,
+    spec.hasHasSelector,
+    spec.fontGenerationMismatch,
+    spec.metricsRevMismatch,
+    spec.fontProfileMismatch,
+    spec.prebakedFontUnverified,
+    spec.prebakedVerified,
+    spec.metricsRev,
+    spec.epoch !== undefined ? spec.epoch : spec.fontGeneration,
+    out,
+  );
 }
 
 export const computePenRun = penRun;
@@ -704,46 +814,67 @@ export function measureSlotText(slotSpec, text, deps = {}) {
   );
 
   const fixedWidth = slot.fixedWidth !== undefined ? slot.fixedWidth : d.fixedWidth;
-  const availWidth = slot.availWidth !== undefined
+  const availWidthRaw = slot.availWidth !== undefined
     ? slot.availWidth
     : (d.availWidth !== undefined ? d.availWidth : (typeof fixedWidth === 'number' ? fixedWidth : (typeof slot.width === 'number' ? slot.width : undefined)));
+  const availWidth = availWidthRaw !== undefined && availWidthRaw !== null
+    ? toFiniteNumber(availWidthRaw, NaN)
+    : undefined;
+  const availWidthF = Number.isFinite(availWidth) ? Math.fround(availWidth) : undefined;
+  const fixedWidthNum = typeof fixedWidth === 'number' && Number.isFinite(fixedWidth)
+    ? Math.fround(fixedWidth)
+    : undefined;
+  const hasExplicitFixedWidth = fixedWidth === true || fixedWidthNum !== undefined;
 
-  const penSpec = {
-    text: text == null ? '' : String(text),
-    fontKeyId: slot.fontKeyId !== undefined ? slot.fontKeyId : (d.fontKeyId !== undefined ? d.fontKeyId : 0),
-    advancesRef: wholeTextProviderOnly ? null : advancesRef,
-    advanceResolverArg: slot.advanceResolverArg ?? slot.advanceProviderArg ?? d.advanceResolverArg ?? d.advanceProviderArg,
-    letterSpacing: slot.letterSpacing !== undefined ? slot.letterSpacing : (d.letterSpacing !== undefined ? d.letterSpacing : 0),
-    advancesIncludeLetterSpacing: slot.advancesIncludeLetterSpacing === true || d.advancesIncludeLetterSpacing === true,
-    availWidth,
-    whiteSpace: slot.whiteSpace !== undefined ? slot.whiteSpace : (slot['white-space'] !== undefined ? slot['white-space'] : (d.whiteSpace !== undefined ? d.whiteSpace : DEFAULT_WHITE_SPACE)),
-    fixedWidth,
-    intrinsicWidthIsolation: slot.intrinsicWidthIsolation !== undefined ? slot.intrinsicWidthIsolation : d.intrinsicWidthIsolation,
-    textAlign: slot.textAlign !== undefined ? slot.textAlign : (d.textAlign !== undefined ? d.textAlign : 'left'),
-    lineHeight: slot.lineHeight !== undefined ? slot.lineHeight : d.lineHeight,
-    baselineY: slot.baselineY !== undefined ? slot.baselineY : d.baselineY,
-    ascent: slot.ascent !== undefined ? slot.ascent : (d.ascent !== undefined ? d.ascent : (slot.fontMetrics && slot.fontMetrics.ascent)),
-    x: slot.x !== undefined ? slot.x : (slot.boxX !== undefined ? slot.boxX : d.x),
-    direction: slot.direction !== undefined ? slot.direction : d.direction,
-    kerningResolver: slot.kerningResolver ?? d.kerningResolver,
-    kerningTable: slot.kerningTable ?? slot.kerning ?? d.kerningTable ?? d.kerning,
-    out: slot.out ?? d.out,
-    fixedLineCount: slot.fixedLineCount ?? slot.lineClamp ?? d.fixedLineCount,
-    hasFirstLine: Boolean(slot.hasFirstLine ?? slot.hasFirstLineRule ?? d.hasFirstLine ?? false),
-    hasFirstLineRule: Boolean(slot.hasFirstLineRule ?? false),
-    hasEmptySelector: Boolean(slot.hasEmptySelector ?? d.hasEmptySelector ?? false),
-    hasHasSelector: Boolean(slot.hasHasSelector ?? d.hasHasSelector ?? false),
-    metricsRev: metricsRevNow !== undefined ? metricsRevNow : slotMetricsRev,
-    epoch: epochNow !== undefined ? epochNow : slotEpoch,
-    fontGeneration: epochNow !== undefined ? epochNow : slotEpoch,
-    fontProfileHash: profileHashNow,
+  const letterSpacingRaw = slot.letterSpacing !== undefined ? slot.letterSpacing : (d.letterSpacing !== undefined ? d.letterSpacing : 0);
+  const letterSpacingNum = toFiniteNumber(letterSpacingRaw, 0);
+  const letterSpacingToAdd = (slot.advancesIncludeLetterSpacing === true || d.advancesIncludeLetterSpacing === true)
+    ? 0
+    : letterSpacingNum;
+  const whiteSpace = String(slot.whiteSpace !== undefined ? slot.whiteSpace : (slot['white-space'] !== undefined ? slot['white-space'] : (d.whiteSpace !== undefined ? d.whiteSpace : DEFAULT_WHITE_SPACE))).toLowerCase();
+  const textAlign = normalizeTextAlign(slot.textAlign !== undefined ? slot.textAlign : (d.textAlign !== undefined ? d.textAlign : 'left'));
+  const lineHeight = toFiniteNumber(slot.lineHeight !== undefined ? slot.lineHeight : d.lineHeight, 0);
+  const textStr = text == null ? '' : String(text);
+  const fontKeyId = slot.fontKeyId !== undefined ? slot.fontKeyId : (d.fontKeyId !== undefined ? d.fontKeyId : 0);
+  const dirRtl = String(slot.direction !== undefined ? slot.direction : d.direction || '').toLowerCase() === 'rtl';
+  const epochVal = epochNow !== undefined ? epochNow : slotEpoch;
+
+  const pen = penRunCore(
+    textStr,
+    fontKeyId,
+    wholeTextProviderOnly ? null : advancesRef,
+    slot.advanceResolverArg ?? slot.advanceProviderArg ?? d.advanceResolverArg ?? d.advanceProviderArg,
+    slot.kerningResolver ?? d.kerningResolver,
+    slot.kerningTable ?? slot.kerning ?? d.kerningTable ?? d.kerning,
+    wholeTextProviderOnly ? null : advancesRef,
+    letterSpacingToAdd,
+    letterSpacingNum,
+    whiteSpace,
+    textAlign,
+    lineHeight,
+    slot.baselineY !== undefined ? slot.baselineY : d.baselineY,
+    slot.ascent !== undefined ? slot.ascent : (d.ascent !== undefined ? d.ascent : (slot.fontMetrics && slot.fontMetrics.ascent)),
+    slot.x !== undefined ? slot.x : (slot.boxX !== undefined ? slot.boxX : d.x),
+    fixedWidthNum,
+    hasExplicitFixedWidth,
+    availWidthF,
+    slot.intrinsicWidthIsolation !== undefined ? slot.intrinsicWidthIsolation : d.intrinsicWidthIsolation,
+    slot.direction !== undefined ? slot.direction : d.direction,
+    dirRtl,
+    toFiniteNumber(slot.fixedLineCount ?? slot.lineClamp ?? d.fixedLineCount, NaN),
+    Boolean(slot.hasFirstLine ?? slot.hasFirstLineRule ?? d.hasFirstLine ?? false),
+    Boolean(slot.hasFirstLineRule ?? false),
+    Boolean(slot.hasEmptySelector ?? d.hasEmptySelector ?? false),
+    Boolean(slot.hasHasSelector ?? d.hasHasSelector ?? false),
     fontGenerationMismatch,
     metricsRevMismatch,
     fontProfileMismatch,
     prebakedFontUnverified,
-  };
-
-  const pen = penRun(penSpec);
+    undefined,
+    metricsRevNow !== undefined ? metricsRevNow : slotMetricsRev,
+    epochVal,
+    slot.out ?? d.out,
+  );
   const previousPen = slot.previousPen ?? slot.prevPen ?? d.previousPen ?? d.prevPen;
   const previousPenMismatch = Boolean(previousPen && epochNow !== undefined && (
     (generationTag(previousPen) !== undefined && generationTag(previousPen) !== epochNow)

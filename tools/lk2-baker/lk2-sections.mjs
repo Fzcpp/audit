@@ -105,11 +105,28 @@ export function decodeKernelVarint(source, byteOffset = 0) {
   throw new Error('decodeKernelVarint: unterminated u32 varint after 5 bytes');
 }
 
-function normalizeFrameSlots(frame, frameIndex, frameByteLength) {
+function frameHeaderByteLength(frameBytes, headerByteLengthLabel) {
+  if (frameBytes.byteLength === 0) return 0;
+  const header = validateLk2Header(frameBytes);
+  return header.bodyOffset;
+}
+
+function assertSlotIntervalClear(intervals, start, label) {
+  const end = start + VARINT_SLOT_BYTES;
+  for (const [otherStart, otherEnd] of intervals) {
+    if (start < otherEnd && end > otherStart) {
+      throw new Error(`${label}: overlapping 5-byte slots [${otherStart}, ${otherEnd}) and [${start}, ${end})`);
+    }
+  }
+  intervals.push([start, end]);
+}
+
+function normalizeFrameSlots(frame, frameIndex, frameByteLength, frameHeaderBytes = 0) {
   const rawSlots = frame.slots || frame.varint5Slots || frame.descriptors;
   if (!Array.isArray(rawSlots)) {
     throw new TypeError(`frames[${frameIndex}].slots must be an array`);
   }
+  const intervals = [];
   const ordered = rawSlots.map((s, k) => {
     if (s === null || typeof s !== 'object') throw new TypeError(`frames[${frameIndex}].slots[${k}] must be an object`);
     const nodeIdOffset = s.nodeIdOffset !== undefined ? s.nodeIdOffset : s.nodeIdByteOffset;
@@ -130,19 +147,39 @@ function normalizeFrameSlots(frame, frameIndex, frameByteLength) {
     }
 
     let encodedParentOffset = LK2_NO_PARENT_SLOT_I32;
+    if (!isRoot && (parentIdOffset === undefined || parentIdOffset === null || parentIdOffset === -1)) {
+      throw new RangeError(`frames[${frameIndex}].slots[${k}]: non-root slot (localIndex ${localIndex}, localParentIndex ${localParentIndex}) requires an explicit parentIdOffset >= 0, got ${String(parentIdOffset)}`);
+    }
     if (!isRoot && parentIdOffset !== undefined && parentIdOffset !== null && parentIdOffset !== -1) {
       assertNonNegInt(parentIdOffset, `frames[${frameIndex}].slots[${k}].parentIdOffset`);
       encodedParentOffset = parentIdOffset;
     } else if (isRoot && s.encodeRootParentSlot === true && parentIdOffset !== undefined && parentIdOffset !== null && parentIdOffset !== -1) {
       assertNonNegInt(parentIdOffset, `frames[${frameIndex}].slots[${k}].parentIdOffset`);
       encodedParentOffset = parentIdOffset;
+    } else if (isRoot) {
+      const rootParentIdOffset = s.parentIdOffset !== undefined ? s.parentIdOffset : (s.sourceParentIdOffset !== undefined ? s.sourceParentIdOffset : null);
+      if (rootParentIdOffset !== undefined && rootParentIdOffset !== null && rootParentIdOffset !== -1) {
+        throw new RangeError(`frames[${frameIndex}].slots[${k}]: root slot parentIdOffset ${rootParentIdOffset} must be -1 in SEC_LK2_VARINT5_SLOTS (encodeRootParentSlot is not a supported flag)`);
+      }
     }
 
-    if (nodeIdOffset + VARINT_SLOT_BYTES > frameByteLength) {
-      throw new RangeError(`frames[${frameIndex}].slots[${k}]: nodeIdOffset ${nodeIdOffset} + 5 exceeds frame byteLength ${frameByteLength}`);
+    if (nodeIdOffset < frameHeaderBytes) {
+      throw new RangeError(`frames[${frameIndex}].slots[${k}]: nodeIdOffset ${nodeIdOffset} overlaps LK2 header [0, ${frameHeaderBytes})`);
     }
-    if (encodedParentOffset !== LK2_NO_PARENT_SLOT_I32 && encodedParentOffset + VARINT_SLOT_BYTES > frameByteLength) {
-      throw new RangeError(`frames[${frameIndex}].slots[${k}]: parentIdOffset ${encodedParentOffset} + 5 exceeds frame byteLength ${frameByteLength}`);
+    if (nodeIdOffset + VARINT_SLOT_BYTES > frameByteLength) {
+      throw new RangeError(`frames[${frameIndex}].slots[${k}].nodeIdOffset: offset ${nodeIdOffset} out of bounds for frame length ${frameByteLength}`);
+    }
+    if (encodedParentOffset !== LK2_NO_PARENT_SLOT_I32) {
+      if (encodedParentOffset < frameHeaderBytes) {
+        throw new RangeError(`frames[${frameIndex}].slots[${k}]: parentIdOffset ${encodedParentOffset} overlaps LK2 header [0, ${frameHeaderBytes})`);
+      }
+      if (encodedParentOffset + VARINT_SLOT_BYTES > frameByteLength) {
+        throw new RangeError(`frames[${frameIndex}].slots[${k}]: parentIdOffset ${encodedParentOffset} + 5 exceeds frame byteLength ${frameByteLength}`);
+      }
+    }
+    assertSlotIntervalClear(intervals, nodeIdOffset, `frames[${frameIndex}] slots[${k}]`);
+    if (encodedParentOffset !== LK2_NO_PARENT_SLOT_I32) {
+      assertSlotIntervalClear(intervals, encodedParentOffset, `frames[${frameIndex}] slots[${k}]`);
     }
     return {
       nodeIdOffset,
@@ -164,6 +201,7 @@ function normalizeFrameSlots(frame, frameIndex, frameByteLength) {
 
 export function encodeLk2Sections(framesInput) {
   if (!Array.isArray(framesInput)) throw new TypeError('encodeLk2Sections: expected an array of { bytes, slots } frames');
+  if (framesInput.length === 0) throw new RangeError('encodeLk2Sections: frames must be a non-empty array (got 0 frames)');
 
   const blobChunks = [];
   const frameDirRows = [];
@@ -175,8 +213,8 @@ export function encodeLk2Sections(framesInput) {
     const frame = framesInput[fi];
     if (!frame || typeof frame !== 'object') throw new TypeError(`frames[${fi}] must be an object`);
     const rawBytes = asUint8Array(frame.bytes !== undefined ? frame.bytes : frame.frameBytes);
-    if (rawBytes.byteLength > 0) validateLk2Header(rawBytes);
-    const normalizedSlots = normalizeFrameSlots(frame, fi, rawBytes.byteLength);
+    const headerBytes = rawBytes.byteLength > 0 ? frameHeaderByteLength(rawBytes) : 0;
+    const normalizedSlots = normalizeFrameSlots(frame, fi, rawBytes.byteLength, headerBytes);
     const frameBytes = new Uint8Array(rawBytes.byteLength);
     frameBytes.set(rawBytes);
 
@@ -231,6 +269,15 @@ export function decodeLk2Sections(source, options = {}) {
     : openContainer(source, options.openOptions || {});
 
   const tplSec = container.sectionByType(SEC_LK2_TEMPLATES);
+  if (tplSec && container.sections.filter((s) => s.sectionType === SEC_LK2_TEMPLATES).length !== 1) {
+    throw new Error('decodeLk2Sections: duplicate SEC_LK2_TEMPLATES section (expected exactly one)');
+  }
+  if (container.sectionByType(SEC_LK2_FRAME_DIR) && container.sections.filter((s) => s.sectionType === SEC_LK2_FRAME_DIR).length !== 1) {
+    throw new Error('decodeLk2Sections: duplicate SEC_LK2_FRAME_DIR section (expected exactly one)');
+  }
+  if (container.sectionByType(SEC_LK2_VARINT5_SLOTS) && container.sections.filter((s) => s.sectionType === SEC_LK2_VARINT5_SLOTS).length !== 1) {
+    throw new Error('decodeLk2Sections: duplicate SEC_LK2_VARINT5_SLOTS section (expected exactly one)');
+  }
   const dirSec = container.sectionByType(SEC_LK2_FRAME_DIR);
   const slotSec = container.sectionByType(SEC_LK2_VARINT5_SLOTS);
 
@@ -283,12 +330,29 @@ export function decodeLk2Sections(source, options = {}) {
       throw new RangeError(`decodeLk2Sections: frame[${fi}] byte range [${lk2ByteOffsetInSection}, ${lk2ByteOffsetInSection + lk2ByteLength}) exceeds SEC_LK2_TEMPLATES length ${templatesBytes.byteLength}`);
     }
     if (firstSlotIndex > globalSlotCount || slotCount > globalSlotCount - firstSlotIndex) {
-      throw new RangeError(`decodeLk2Sections: frame[${fi}] slot range [${firstSlotIndex}, ${firstSlotIndex + slotCount}) exceeds SEC_LK2_VARINT5_SLOTS count ${globalSlotCount}`);
+      throw new RangeError(`decodeLk2Sections: frame[${fi}] SEC_LK2_FRAME_DIR slot range [${firstSlotIndex}, ${firstSlotIndex + slotCount}) exceeds SEC_LK2_VARINT5_SLOTS count ${globalSlotCount}`);
+    }
+    if (lk2ByteLength === 0) {
+      throw new RangeError(`decodeLk2Sections: frame[${fi}] SEC_LK2_FRAME_DIR lk2ByteLength 0 is invalid (truncated/empty LK2 frame at SEC_LK2_TEMPLATES offset ${lk2ByteOffsetInSection})`);
     }
     frameIntervals.push([lk2ByteOffsetInSection, lk2ByteOffsetInSection + lk2ByteLength, fi]);
 
     const frameBytes = templatesBytes.subarray(lk2ByteOffsetInSection, lk2ByteOffsetInSection + lk2ByteLength);
-    if (options.validateHeaders !== false && lk2ByteLength > 0) validateLk2Header(frameBytes);
+    let headerBytes = 0;
+    let frameHeader = null;
+    if (options.validateHeaders !== false) {
+      frameHeader = validateLk2Header(frameBytes);
+      headerBytes = frameHeader.bodyOffset;
+    } else {
+      // Header validation explicitly skipped by caller: recover the header extent
+      // leniently so slot offsets can still be checked against it. A header that
+      // cannot even be located is itself a truncation error.
+      try {
+        headerBytes = validateLk2Header(frameBytes).bodyOffset;
+      } catch (err) {
+        throw new RangeError(`decodeLk2Sections: frame[${fi}] SEC_LK2_TEMPLATES byte range [${lk2ByteOffsetInSection}, ${lk2ByteOffsetInSection + lk2ByteLength}) truncated LK2 header: ${err.message}`);
+      }
+    }
 
     const slotIntervals = [];
     const slots = new Array(slotCount);
@@ -302,16 +366,28 @@ export function decodeLk2Sections(source, options = {}) {
       const parentIdOffset = slotsI32[sb + 3];
 
       if (nodeIdOffset < 0 || nodeIdOffset + VARINT_SLOT_BYTES > lk2ByteLength) {
-        throw new RangeError(`decodeLk2Sections: frame[${fi}].slot[${si}] nodeIdOffset ${nodeIdOffset} out of bounds for frame length ${lk2ByteLength}`);
+        throw new RangeError(`decodeLk2Sections: frame[${fi}].slot[${si}] (SEC_LK2_VARINT5_SLOTS row ${gi}) nodeIdOffset ${nodeIdOffset} out of bounds for frame length ${lk2ByteLength}`);
+      }
+      if (nodeIdOffset < headerBytes) {
+        throw new RangeError(`decodeLk2Sections: frame[${fi}].slot[${si}] (SEC_LK2_VARINT5_SLOTS row ${gi}) nodeIdOffset ${nodeIdOffset} overlaps LK2 header [0, ${headerBytes}) at SEC_LK2_TEMPLATES offset ${lk2ByteOffsetInSection}`);
       }
       if (localIndex < 0) {
-        throw new RangeError(`decodeLk2Sections: frame[${fi}].slot[${si}] localIndex ${localIndex} must be >= 0`);
+        throw new RangeError(`decodeLk2Sections: frame[${fi}].slot[${si}] (SEC_LK2_VARINT5_SLOTS row ${gi}) localIndex ${localIndex} must be >= 0`);
       }
-      if (localParentIndex !== LK2_ROOT_LOCAL_PARENT_I32 && (localParentIndex < 0 || localParentIndex >= localIndex)) {
-        throw new RangeError(`decodeLk2Sections: frame[${fi}].slot[${si}] localParentIndex ${localParentIndex} invalid (expected -1 or < localIndex ${localIndex})`);
+      if (localParentIndex === LK2_ROOT_LOCAL_PARENT_I32) {
+        if (parentIdOffset !== LK2_NO_PARENT_SLOT_I32) {
+          throw new RangeError(`decodeLk2Sections: frame[${fi}].slot[${si}] (SEC_LK2_VARINT5_SLOTS row ${gi}) root localParentIndex -1 requires parentIdOffset -1, got ${parentIdOffset}`);
+        }
+      } else if (localParentIndex < 0 || localParentIndex >= localIndex) {
+        throw new RangeError(`decodeLk2Sections: frame[${fi}].slot[${si}] (SEC_LK2_VARINT5_SLOTS row ${gi}) localParentIndex ${localParentIndex} invalid (expected -1 or < localIndex ${localIndex})`);
+      } else if (parentIdOffset === LK2_NO_PARENT_SLOT_I32) {
+        throw new RangeError(`decodeLk2Sections: frame[${fi}].slot[${si}] (SEC_LK2_VARINT5_SLOTS row ${gi}) non-root localParentIndex ${localParentIndex} requires parentIdOffset >= 0, got -1 (parentIdOffset -1 invalid for non-root)`);
       }
       if (parentIdOffset !== LK2_NO_PARENT_SLOT_I32 && (parentIdOffset < 0 || parentIdOffset + VARINT_SLOT_BYTES > lk2ByteLength)) {
-        throw new RangeError(`decodeLk2Sections: frame[${fi}].slot[${si}] parentIdOffset ${parentIdOffset} out of bounds`);
+        throw new RangeError(`decodeLk2Sections: frame[${fi}].slot[${si}] (SEC_LK2_VARINT5_SLOTS row ${gi}) parentIdOffset ${parentIdOffset} out of bounds`);
+      }
+      if (parentIdOffset !== LK2_NO_PARENT_SLOT_I32 && parentIdOffset < headerBytes) {
+        throw new RangeError(`decodeLk2Sections: frame[${fi}].slot[${si}] (SEC_LK2_VARINT5_SLOTS row ${gi}) parentIdOffset ${parentIdOffset} overlaps LK2 header [0, ${headerBytes}) at SEC_LK2_TEMPLATES offset ${lk2ByteOffsetInSection}`);
       }
       slotIntervals.push([nodeIdOffset, nodeIdOffset + VARINT_SLOT_BYTES]);
       if (parentIdOffset !== LK2_NO_PARENT_SLOT_I32) slotIntervals.push([parentIdOffset, parentIdOffset + VARINT_SLOT_BYTES]);
@@ -327,16 +403,20 @@ export function decodeLk2Sections(source, options = {}) {
     }
 
     slots.sort((a, b) => a.localIndex - b.localIndex);
-    for (let k = 1; k < slots.length; k += 1) {
-      if (slots[k].localIndex === slots[k - 1].localIndex) {
-        throw new RangeError(`decodeLk2Sections: frame[${fi}] duplicate localIndex ${slots[k].localIndex}`);
+    for (let k = 0; k < slots.length; k += 1) {
+      if (slots[k].localIndex !== k) {
+        throw new RangeError(`decodeLk2Sections: frame[${fi}] SEC_LK2_VARINT5_SLOTS localIndex values must be dense 0..${slots.length - 1} (got ${slots[k].localIndex} at sorted position ${k}; slotCount ${slotCount} must equal node count)`);
+      }
+      const parent = slots[k].localParentIndex;
+      if (parent !== LK2_ROOT_LOCAL_PARENT_I32 && parent >= slots.length) {
+        throw new RangeError(`decodeLk2Sections: frame[${fi}] slot localIndex ${slots[k].localIndex} localParentIndex ${parent} points to nonexistent node (frame has ${slots.length} nodes)`);
       }
     }
 
     slotIntervals.sort((a, b) => a[0] - b[0]);
     for (let k = 1; k < slotIntervals.length; k += 1) {
       if (intervalsOverlap(slotIntervals[k - 1][0], slotIntervals[k - 1][1], slotIntervals[k][0], slotIntervals[k][1])) {
-        throw new Error(`decodeLk2Sections: frame[${fi}] overlapping 5-byte slots [${slotIntervals[k - 1][0]}, ${slotIntervals[k - 1][1]}) and [${slotIntervals[k][0]}, ${slotIntervals[k][1]})`);
+        throw new Error(`decodeLk2Sections: frame[${fi}] SEC_LK2_TEMPLATES overlapping 5-byte slots [${slotIntervals[k - 1][0]}, ${slotIntervals[k - 1][1]}) and [${slotIntervals[k][0]}, ${slotIntervals[k][1]})`);
       }
     }
 
@@ -352,15 +432,31 @@ export function decodeLk2Sections(source, options = {}) {
     };
   }
 
-  frameIntervals.sort((a, b) => a[0] - b[0]);
-  for (let i = 1; i < frameIntervals.length; i += 1) {
-    if (frameIntervals[i][0] < frameIntervals[i - 1][1]) {
-      throw new Error(`decodeLk2Sections: overlapping frame byte ranges in SEC_LK2_TEMPLATES (frame ${frameIntervals[i - 1][2]} and ${frameIntervals[i][2]})`);
+  if (dirSec.elementCount === 0) {
+    throw new Error(`decodeLk2Sections: SEC_LK2_FRAME_DIR elementCount 0 with SEC_LK2_TEMPLATES byteLength ${templatesBytes.byteLength} (empty frame directory)`);
+  }
+
+  frameIntervals.sort((a, b) => a[0] - b[0] || a[2] - b[2]);
+  for (let i = 0; i < frameIntervals.length; i += 1) {
+    const [start, end, fi] = frameIntervals[i];
+    const expectedStart = i === 0 ? 0 : frameIntervals[i - 1][1];
+    if (start !== expectedStart) {
+      throw new Error(`decodeLk2Sections: SEC_LK2_FRAME_DIR frames must densely cover SEC_LK2_TEMPLATES (frame ${fi} starts at ${start}, expected ${expectedStart})`);
+    }
+    if (i > 0 && start < frameIntervals[i - 1][1]) {
+      throw new Error(`decodeLk2Sections: overlapping frame byte ranges in SEC_LK2_TEMPLATES (frame ${frameIntervals[i - 1][2]} and ${fi})`);
+    }
+    void end;
+  }
+  if (frameIntervals.length > 0) {
+    const lastEnd = frameIntervals[frameIntervals.length - 1][1];
+    if (lastEnd !== templatesBytes.byteLength) {
+      throw new Error(`decodeLk2Sections: SEC_LK2_FRAME_DIR frames end at ${lastEnd} but SEC_LK2_TEMPLATES byteLength is ${templatesBytes.byteLength} (uncovered trailing bytes)`);
     }
   }
   for (let gi = 0; gi < globalSlotCount; gi += 1) {
     if (referencedSlots[gi] !== 1) {
-      throw new Error(`decodeLk2Sections: slot row ${gi} is unreferenced or referenced multiple times`);
+      throw new Error(`decodeLk2Sections: SEC_LK2_VARINT5_SLOTS row ${gi} is unreferenced or referenced multiple times`);
     }
   }
 

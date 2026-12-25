@@ -71,6 +71,8 @@ export function mixRgba(a, b, t, out4, premul = false) {
 
 /** sRGB [0,1] -> gamma-linear light [0,1] (for callers doing linear-light color mixing). */
 export function srgbToLinearLight(c) {
+  if (!Number.isFinite(c)) return c;
+  if (c < 0) return c / 12.92;
   return c <= 0.04045 ? c / 12.92 : Math.pow((c + 0.055) / 1.055, 2.4);
 }
 
@@ -325,7 +327,9 @@ export function parseTimeMs(value, label = 'time') {
     if (m) {
       const n = Number(m[1]);
       const unit = (m[2] || 'ms').toLowerCase();
-      return unit === 's' ? n * 1000 : n;
+      const ms = unit === 's' ? n * 1000 : n;
+      if (!Number.isFinite(ms)) throw new RangeError(`${label} must be a finite number, got ${value}`);
+      return ms;
     }
   }
   throw new TypeError(`Invalid CSS ${label}: ${String(value)}`);
@@ -392,6 +396,7 @@ export class TransitionTrack {
   }
 
   valueAt(nowMs) {
+    if (!Number.isFinite(nowMs)) throw new RangeError(`nowMs must be finite, got ${nowMs}`);
     const local = nowMs - (this.startTime + this.delay);
     if (this.duration <= 0) return local < 0 ? this.fromVal : this.toVal;
     if (local <= 0) return this.fromVal;
@@ -429,11 +434,15 @@ export class TransitionTrack {
    * `step(nowMs)` / `tick(nowMs)` still detects the delta from the GPU mirror.
    */
   configure(view, byteOffset, fromVal, toVal, timing, nowMs) {
-    if (typeof fromVal !== 'number' || Number.isNaN(fromVal)) {
-      throw new TypeError(`transition fromVal must be a non-NaN number, got ${fromVal}`);
+    if (typeof fromVal !== 'number' || !Number.isFinite(fromVal)) {
+      throw new TypeError(`transition fromVal must be a finite number, got ${fromVal}`);
     }
-    if (typeof toVal !== 'number' || Number.isNaN(toVal)) {
-      throw new TypeError(`transition toVal must be a non-NaN number, got ${toVal}`);
+    if (typeof toVal !== 'number' || !Number.isFinite(toVal)) {
+      throw new TypeError(`transition toVal must be a finite number, got ${toVal}`);
+    }
+    if (!Number.isFinite(nowMs)) throw new RangeError(`nowMs must be finite, got ${nowMs}`);
+    if (!Number.isFinite(timing.duration) || !Number.isFinite(timing.delay)) {
+      throw new RangeError(`transition duration/delay must be finite, got duration=${timing.duration} delay=${timing.delay}`);
     }
     this.view = view;
     this.byteOffset = byteOffset;
@@ -493,6 +502,7 @@ export class ColorTransitionTrack {
   }
 
   sampleAt(nowMs, out4) {
+    if (!Number.isFinite(nowMs)) throw new RangeError(`nowMs must be finite, got ${nowMs}`);
     const local = nowMs - (this.startTime + this.delay);
     if (this.duration <= 0) {
       return mixRgba(this.from, this.to, local < 0 ? 0 : 1, out4, this.premul);
@@ -548,14 +558,22 @@ export class ColorTransitionTrack {
   }
 
   configure(view, byteOffset, from4, to4, timing, nowMs) {
+    if (!Number.isFinite(nowMs)) throw new RangeError(`nowMs must be finite, got ${nowMs}`);
+    if (!Number.isFinite(timing.duration) || !Number.isFinite(timing.delay)) {
+      throw new RangeError(`transition duration/delay must be finite, got duration=${timing.duration} delay=${timing.delay}`);
+    }
+    // Validate all eight channels before mutating any track state, so a rejected
+    // retarget leaves the previous transition (and the target view) untouched.
     for (let i = 0; i < 4; i += 1) {
-      const a = from4[i];
-      const b = to4[i];
-      if (typeof a !== 'number' || Number.isNaN(a) || typeof b !== 'number' || Number.isNaN(b)) {
-        throw new TypeError('Color endpoints must be non-NaN numbers');
+      const a = from4 ? from4[i] : undefined;
+      const b = to4 ? to4[i] : undefined;
+      if (typeof a !== 'number' || !Number.isFinite(a) || typeof b !== 'number' || !Number.isFinite(b)) {
+        throw new TypeError('Color endpoints must be finite numbers');
       }
-      this.from[i] = a;
-      this.to[i] = b;
+    }
+    for (let i = 0; i < 4; i += 1) {
+      this.from[i] = from4[i];
+      this.to[i] = to4[i];
     }
     this.view = view;
     this.byteOffset = byteOffset;
@@ -890,6 +908,7 @@ export class TransitionManager {
     }
     if (this.clock) {
       const t = this.clock();
+      if (!Number.isFinite(t)) throw new RangeError(`clock() must return a finite number, got ${t}`);
       this.lastNowMs = t;
       return t;
     }
@@ -1000,8 +1019,8 @@ export class TransitionManager {
   }
 
   _startScalar(view, byteOffset, fromVal, toVal, timingSpec, nowMs, options) {
-    if (typeof toVal !== 'number' || Number.isNaN(toVal)) {
-      throw new TypeError(`transition toVal must be a non-NaN number, got ${toVal}`);
+    if (typeof toVal !== 'number' || !Number.isFinite(toVal)) {
+      throw new TypeError(`transition toVal must be a finite number, got ${toVal}`);
     }
     const time = this._resolveNow(nowMs);
     const timing = normalizeTimingSpec(timingSpec, this._defaultsFrom(options));
@@ -1016,7 +1035,17 @@ export class TransitionManager {
       return existing;
     }
 
-    const hadActive = existing !== null && existing.active;
+    const hadActive = existing !== null && existing.active && !existing.isColor;
+    // Validate the effective fromVal before retiring the running transition, so a
+    // rejected (re)start cannot kill it or leak a pooled track. On the interrupt
+    // path the fromVal argument is ignored by design (resume from current
+    // interpolation), so it is only validated on fresh starts — and when forced
+    // via useFromVal, where it becomes the effective start even mid-flight.
+    if ((forceUseFromVal || !hadActive) && fromVal !== undefined && fromVal !== null
+      && (typeof fromVal !== 'number' || !Number.isFinite(fromVal))) {
+      throw new TypeError(`transition fromVal must be a finite number, got ${fromVal}`);
+    }
+
     this._materializeCurrentRange(view, byteOffset, 4, time);
     const currentAtTime = view[byteOffset >>> 2];
     this._retireRange(view, byteOffset, 4);
@@ -1033,7 +1062,12 @@ export class TransitionManager {
 
     const track = this._acquireScalarTrack();
     track.reportedValue = view[byteOffset >>> 2];
-    track.configure(view, byteOffset, startFrom, toVal, timing, time);
+    try {
+      track.configure(view, byteOffset, startFrom, toVal, timing, time);
+    } catch (err) {
+      this._releaseToPool(track);
+      throw err;
+    }
     return this._commitNewTrack(track);
   }
 
@@ -1057,6 +1091,22 @@ export class TransitionManager {
       }
       if (same) return existing;
     }
+    // Validate endpoints before materializing/retiring the running transition, so a
+    // rejected retarget (NaN/Infinity channel, invalid explicit fromVal) cannot kill it.
+    for (let i = 0; i < 4; i += 1) {
+      const b = toVal[i];
+      if (typeof b !== 'number' || !Number.isFinite(b)) {
+        throw new TypeError('Color endpoints must be finite numbers');
+      }
+    }
+    if ((forceUseFromVal || (!existing || !existing.active)) && isRgbaValue(fromVal)) {
+      for (let i = 0; i < 4; i += 1) {
+        const a = fromVal[i];
+        if (typeof a !== 'number' || !Number.isFinite(a)) {
+          throw new TypeError('Color endpoints must be finite numbers');
+        }
+      }
+    }
 
     this._materializeCurrentRange(view, byteOffset, 16, time);
     if ((forceUseFromVal || (!existing || !existing.active)) && isRgbaValue(fromVal)) {
@@ -1068,7 +1118,12 @@ export class TransitionManager {
 
     const track = this._acquireColorTrack();
     for (let i = 0; i < 4; i += 1) track.reported[i] = view[(byteOffset >>> 2) + i];
-    track.configure(view, byteOffset, this._scratchColor, toVal, timing, time);
+    try {
+      track.configure(view, byteOffset, this._scratchColor, toVal, timing, time);
+    } catch (err) {
+      this._releaseToPool(track);
+      throw err;
+    }
     return this._commitNewTrack(track);
   }
 

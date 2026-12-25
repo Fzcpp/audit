@@ -263,7 +263,7 @@ export function buildComparisonReport({ cases, chromeTraces, chromeTraces2, domA
 
   return {
     schemaVersion: 'dom-p0-results/1',
-    mission: 'M102',
+    mission: 'M116',
     generatedAt: new Date().toISOString(),
     oracle: 'Tencent Cloud native Chromium 140 real DOM (armMode="chrome-native"); never typora shim',
     coverageBoundary: {
