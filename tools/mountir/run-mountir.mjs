@@ -50,6 +50,20 @@ const REPORT_MD_PATH = path.join(REPORT_DIR, 'MOUNTIR-PROTOTYPE-REPORT.md');
 export const MOUNTIR_KERNEL_MODES = Object.freeze(['prototype', 'own-rust']);
 
 /**
+ * M300: normalize a GL texSubImage2D raw-delta pair into the disclosed result key.
+ * A missing/unreadable probe (renderer not installed, non-integer or negative
+ * reading) records `null` — never a fabricated zero. A measured delta (including
+ * a true zero) is kept as a non-negative integer. Exported for pure-Node tests;
+ * the browser-side probe itself lives in TEX_SUB_IMAGE_2D_PROBE_INIT_SCRIPT,
+ * installed via page.addInitScript before any page script runs.
+ */
+export function texSubImage2DCallsFromDelta(before, after) {
+  if (!Number.isInteger(before) || !Number.isInteger(after)) return null;
+  const delta = after - before;
+  return delta >= 0 ? delta : null;
+}
+
+/**
  * M262-R2 (P1-1): honest measureText accounting for the real-AIR1 scenario.
  * The scenario's updates may introduce glyphs the first-mount subset never baked (e.g. '7'/'12'
  * after a subset of {'0'}); each is lazily baked by exactly one measureText, recorded in
@@ -87,6 +101,27 @@ const BUNDLE_JSON_NAME = 'mountir-measurement-bundle.json';
 const BUNDLE_MD_NAME = 'MOUNTIR-MEASUREMENT-BUNDLE.md';
 const REMOTE_RUN_JSON_NAME = 'mountir-remote-run.json';
 const REMOTE_DIR_PATTERN = /^\/tmp\/m243-mountir-[A-Za-z0-9]+$/;
+// M300: page-init script (addInitScript, runs before any page script) installing the
+// texSubImage2D counter probe on the WebGL2 prototype. It must be installed before the
+// mountIR renderer wraps GL methods (renderer own-property wrappers capture the prototype
+// method at creation), so scenario evaluates only read window.__mountIRTexSubImage2DProbe.count.
+// Same pattern as the renderer's own totals.texSubImage2DCalls (closure-private, unreadable
+// from the page API) and the measureText probe.
+export const TEX_SUB_IMAGE_2D_PROBE_INIT_SCRIPT = `(() => {
+  try {
+    const proto = (typeof WebGL2RenderingContext !== 'undefined') ? WebGL2RenderingContext.prototype : null;
+    if (!proto || typeof proto.texSubImage2D !== 'function') return;
+    if (window.__mountIRTexSubImage2DProbe) return;
+    const orig = proto.texSubImage2D;
+    const probe = { count: 0 };
+    Object.defineProperty(proto, 'texSubImage2D', {
+      configurable: true,
+      writable: true,
+      value: function (...args) { probe.count += 1; return orig.apply(this, args); },
+    });
+    window.__mountIRTexSubImage2DProbe = probe;
+  } catch {}
+})();`;
 
 const MIME = Object.freeze({
   '.html': 'text/html; charset=utf-8',
@@ -672,6 +707,7 @@ async function runDprEvidence(browser, origin, dpr, PNG, shotDirTarget, pageSetu
     deviceScaleFactor: dpr,
   });
   const page = await context.newPage();
+  await page.addInitScript(TEX_SUB_IMAGE_2D_PROBE_INIT_SCRIPT);
   const pageErrors = [];
   const consoleErrors = [];
   const networkRequests = [];
@@ -691,7 +727,27 @@ async function runDprEvidence(browser, origin, dpr, PNG, shotDirTarget, pageSetu
     if (bootError) throw new Error(`prototype page boot failed: ${bootError}`);
 
     const meta = await page.evaluate(async () => {
+      // M300: GL texSubImage2D sub-upload probe on the WebGL2 prototype (same pattern as the
+      // measureText probe — the renderer's own totals counter is closure-private). Unsigned
+      // window delta: before runColdMountScenario (covers boot glyph-atlas texImage2D etc. outside
+      // the window) to after; missing proto/counter records null, never a fabricated zero.
+      const texSubProto = (typeof WebGL2RenderingContext !== 'undefined') ? WebGL2RenderingContext.prototype : null;
+      const texSubCountNow = () => {
+        try { return window.__mountIRTexSubImage2DProbe ? window.__mountIRTexSubImage2DProbe.count : null; } catch { return null; }
+      };
+      const texSubBefore = texSubProto ? texSubCountNow() : null;
       const result = await window.__mountIR.runColdMountScenario({ rafWindowFrames: 24 });
+      const texSubAfter = texSubProto ? texSubCountNow() : null;
+      // M300-R2: page API exposes glyphAtlasState.lazyBakedGlyphCount (cumulative lazily baked
+      // glyph count, mountir.mjs:291/537/2091). Read total after the cold window; a missing API
+      // or non-integer reading stays null downstream (bundle maps it fail-closed), never fabricated.
+      const lazyBakedGlyphCountNow = () => {
+        try {
+          const state = window.__mountIR.glyphAtlasState;
+          return state && Number.isInteger(state.lazyBakedGlyphCount) ? state.lazyBakedGlyphCount : null;
+        } catch { return null; }
+      };
+      const lazyBakedGlyphCount = lazyBakedGlyphCountNow();
       // Independent initial box check from caller-owned input trajectory snapshot.
       const indep = window.__mountIR.getIndependentTrajectorySnapshot();
       const initialBoxes = window.__mountIR.verifyLogicalBoxes(indep);
@@ -719,6 +775,9 @@ async function runDprEvidence(browser, origin, dpr, PNG, shotDirTarget, pageSetu
       const pHand = readPx(40, 682);
       return {
         coldMount: result,
+        texSubImage2DProbeBefore: texSubBefore,
+        texSubImage2DProbeAfter: texSubAfter,
+        glyphAtlasLazyBakedGlyphCount: lazyBakedGlyphCount,
         independentInputs: indep,
         initialBoxes,
         gpuInfo,
@@ -790,6 +849,14 @@ async function runDprEvidence(browser, origin, dpr, PNG, shotDirTarget, pageSetu
     return {
       dpr,
       coldMount: meta.coldMount,
+      // M300: texSubImage2D sub-uploads during the cold-mount scenario window (page-probe delta;
+      // the renderer's own totals counter is closure-private, so the runner wraps the WebGL2
+      // prototype like the measureText probe). Missing/unreadable probe records null (never a
+      // fabricated zero); a measured window delta (incl. true zero) is a non-negative integer.
+      texSubImage2DCalls: texSubImage2DCallsFromDelta(meta.texSubImage2DProbeBefore, meta.texSubImage2DProbeAfter),
+      // M300-R2: cumulative lazily baked glyph count read from window.__mountIR.glyphAtlasState
+      // after the cold window (total, not delta; page starts at 0 and boot prewarm bakes nothing).
+      glyphAtlasLazyBakedGlyphCount: meta.glyphAtlasLazyBakedGlyphCount ?? null,
       initialBoxes: meta.initialBoxes,
       gpuInfo: meta.gpuInfo,
       kernelModeLive: meta.kernelModeLive,
@@ -852,6 +919,7 @@ function probeScrollViewportPixels(PNG, filePath, dpr) {
 async function runHudBurst(browser, origin, dpr, pageSetup) {
   const context = await browser.newContext({ viewport: { width: 390, height: 844 }, deviceScaleFactor: dpr });
   const page = await context.newPage();
+  await page.addInitScript(TEX_SUB_IMAGE_2D_PROBE_INIT_SCRIPT);
   const pageErrors = [];
   page.on('pageerror', (err) => pageErrors.push(String(err && err.message ? err.message : err)));
   await page.route('**/*', (route) => {
@@ -865,16 +933,24 @@ async function runHudBurst(browser, origin, dpr, pageSetup) {
     const bootError = await page.evaluate(() => window.__mountIRBootError || null);
     if (bootError) throw new Error(`prototype page boot failed: ${bootError}`);
     const out = await page.evaluate(async () => {
+      // M300: texSubImage2D probe delta around the whole burst scenario (pre-bake included —
+      // the scenario's own kernelPathEvidence reports the burst-window measureText separately).
+      const texSubCountNow = () => {
+        try { return window.__mountIRTexSubImage2DProbe ? window.__mountIRTexSubImage2DProbe.count : null; } catch { return null; }
+      };
+      const texSubBefore = texSubCountNow();
       const burst = await window.__mountIR.runHudL1BurstScenario({ iterations: 600, batchSize: 100, repetitions: 7 });
       return {
         burst,
+        texSubImage2DProbeBefore: texSubBefore,
+        texSubImage2DProbeAfter: texSubCountNow(),
         pageBoot: {
           kernelModeLive: window.__mountIRKernelMode || 'prototype',
           ownRustBoot: window.__mountIROwnRustBoot || null,
         },
       };
     });
-    return { dpr, ...out.burst, pageBoot: out.pageBoot, pageErrors };
+    return { dpr, ...out.burst, texSubImage2DCalls: texSubImage2DCallsFromDelta(out.texSubImage2DProbeBefore, out.texSubImage2DProbeAfter), pageBoot: out.pageBoot, pageErrors };
   } finally {
     await context.close();
   }
@@ -883,6 +959,7 @@ async function runHudBurst(browser, origin, dpr, pageSetup) {
 async function runScroll(browser, origin, dpr, shotDirTarget, PNG, pageSetup) {
   const context = await browser.newContext({ viewport: { width: 390, height: 844 }, deviceScaleFactor: dpr });
   const page = await context.newPage();
+  await page.addInitScript(TEX_SUB_IMAGE_2D_PROBE_INIT_SCRIPT);
   const pageErrors = [];
   page.on('pageerror', (err) => pageErrors.push(String(err && err.message ? err.message : err)));
   await page.route('**/*', (route) => {
@@ -895,11 +972,19 @@ async function runScroll(browser, origin, dpr, shotDirTarget, PNG, pageSetup) {
     await page.waitForFunction(() => window.__mountIRReady === true || Boolean(window.__mountIRBootError), null, { timeout: 30000 });
     const bootError = await page.evaluate(() => window.__mountIRBootError || null);
     if (bootError) throw new Error(`prototype page boot failed: ${bootError}`);
-    const res = await page.evaluate(async () => window.__mountIR.runScrollScenario({ frames: 30, travelPx: 120 }));
+    const res = await page.evaluate(async () => {
+      // M300: texSubImage2D probe delta around the scroll scenario window.
+      const texSubCountNow = () => {
+        try { return window.__mountIRTexSubImage2DProbe ? window.__mountIRTexSubImage2DProbe.count : null; } catch { return null; }
+      };
+      const texSubBefore = texSubCountNow();
+      const scenario = await window.__mountIR.runScrollScenario({ frames: 30, travelPx: 120 });
+      return { scenario, texSubImage2DProbeBefore: texSubBefore, texSubImage2DProbeAfter: texSubCountNow() };
+    });
     const shot = path.join(shotDirTarget, `dpr${dpr}-scroll-end.png`);
     await page.screenshot({ path: shot });
     const kernelModeLive = await page.evaluate(() => window.__mountIRKernelMode || 'prototype');
-    return { dpr, ...res, kernelModeLive, pageErrors, viewportPixelProbe: probeScrollViewportPixels(PNG, shot, dpr) };
+    return { dpr, ...res.scenario, texSubImage2DCalls: texSubImage2DCallsFromDelta(res.texSubImage2DProbeBefore, res.texSubImage2DProbeAfter), kernelModeLive, pageErrors, viewportPixelProbe: probeScrollViewportPixels(PNG, shot, dpr) };
   } finally {
     await context.close();
   }
@@ -909,6 +994,7 @@ async function runScroll(browser, origin, dpr, shotDirTarget, PNG, pageSetup) {
 async function runRealAir1Scenario(browser, origin, dpr, realCrAir1B64, m0aFirstB64, m0aFirstName, pageSetup) {
   const context = await browser.newContext({ viewport: { width: 390, height: 844 }, deviceScaleFactor: dpr });
   const page = await context.newPage();
+  await page.addInitScript(TEX_SUB_IMAGE_2D_PROBE_INIT_SCRIPT);
   const pageErrors = [];
   page.on('pageerror', (err) => pageErrors.push(String(err && err.message ? err.message : err)));
   await page.route('**/*', (route) => {
@@ -928,6 +1014,15 @@ async function runRealAir1Scenario(browser, origin, dpr, realCrAir1B64, m0aFirst
     let out;
     try {
       out = await page.evaluate(async ({ crB64, m0aB64, m0aName }) => {
+      // M300: texSubImage2D probe on the WebGL2 prototype (installed by runRealAir1Scenario's Node
+      // wrapper before goto via addInitScript; same pattern as the renderer's own totals counter,
+      // which is closure-private). Count before the clash A mount so the delta covers only the
+      // AIR1 mount + updates window; missing proto/service records null (never fabricated).
+      const texSubProto = (typeof WebGL2RenderingContext !== 'undefined') ? WebGL2RenderingContext.prototype : null;
+      const texSubCountNow = () => {
+        try { return window.__mountIRTexSubImage2DProbe ? window.__mountIRTexSubImage2DProbe.count : null; } catch { return null; }
+      };
+      const texSubBefore = texSubProto ? texSubCountNow() : null;
       const toBytes = (b64) => {
         const bin = atob(b64);
         const u8 = new Uint8Array(bin.length);
@@ -940,6 +1035,10 @@ async function runRealAir1Scenario(browser, origin, dpr, realCrAir1B64, m0aFirst
       const crBytes = toBytes(crB64);
       const mText0 = window.__mountIR.measureTextProbe.count;
       const mLazy0 = window.__mountIR.glyphAtlasState ? window.__mountIR.glyphAtlasState.lazyBakeMeasureTextCalls : 0;
+      // M300-R2: baseline for the lazily baked glyph count delta (same page API object).
+      const mLazyBaked0 = window.__mountIR.glyphAtlasState && Number.isInteger(window.__mountIR.glyphAtlasState.lazyBakedGlyphCount)
+        ? window.__mountIR.glyphAtlasState.lazyBakedGlyphCount
+        : null;
       const mMount = window.mountIR(crBytes, [{ template: 'air1T0', key: 'crA', x: 20, y: 100 }], {
         dpr: window.devicePixelRatio,
         air1Options: { templateIndices: [0], names: ['air1T0'] },
@@ -1011,7 +1110,24 @@ async function runRealAir1Scenario(browser, origin, dpr, realCrAir1B64, m0aFirst
         ? window.__mountIR.glyphAtlasState.lazyBakeMeasureTextCalls
         : 0;
       const glyphAtlasLazyBakeDelta = glyphAtlasLazyBakeTotal - mLazy0;
+      // M300-R2: page API total/delta of lazily baked glyphs (mountir.mjs:291/537/2091). Missing
+      // or non-integer readings stay null downstream (bundle fail-closed), never fabricated.
+      const lazyBakedGlyphCountNow = () => {
+        try {
+          const state = window.__mountIR.glyphAtlasState;
+          return state && Number.isInteger(state.lazyBakedGlyphCount) ? state.lazyBakedGlyphCount : null;
+        } catch { return null; }
+      };
+      const glyphAtlasLazyBakedGlyphCountTotal = lazyBakedGlyphCountNow();
+      const glyphAtlasLazyBakedGlyphCountDelta = (glyphAtlasLazyBakedGlyphCountTotal !== null && mLazyBaked0 !== null && glyphAtlasLazyBakedGlyphCountTotal - mLazyBaked0 >= 0)
+        ? glyphAtlasLazyBakedGlyphCountTotal - mLazyBaked0
+        : null;
       const accountingResidual = measureTextRawDelta - glyphAtlasBake - glyphAtlasLazyBakeDelta;
+      const texSubAfter = texSubProto ? texSubCountNow() : null;
+      // Same null-never-fabricated rule as the Node-side texSubImage2DCallsFromDelta helper.
+      const texSubDelta = (Number.isInteger(texSubBefore) && Number.isInteger(texSubAfter) && texSubAfter - texSubBefore >= 0)
+        ? texSubAfter - texSubBefore
+        : null;
       results.clashRoyaleAir1 = {
         inputByteLength: crBytes.byteLength,
         magic: Array.from(crBytes.subarray(0, 4)).map((b) => String.fromCharCode(b)).join(''),
@@ -1030,7 +1146,13 @@ async function runRealAir1Scenario(browser, origin, dpr, realCrAir1B64, m0aFirst
         glyphAtlasBakeMeasureTextCallsDuringMount: glyphAtlasBake,
         glyphAtlasLazyBakeMeasureTextCallsDelta: glyphAtlasLazyBakeDelta,
         glyphAtlasLazyBakeMeasureTextCallsTotal: glyphAtlasLazyBakeTotal,
+        glyphAtlasLazyBakedGlyphCount: glyphAtlasLazyBakedGlyphCountDelta,
+        glyphAtlasLazyBakedGlyphCountTotal: glyphAtlasLazyBakedGlyphCountTotal,
         glyphAtlasAccountingConsistent: accountingResidual >= 0,
+        // M300: GL texSubImage2D (includes param-texture sub-uploads + glyph-cell sub-uploads;
+        // the renderer counts all texSubImage2D calls on the shared context). Null when the
+        // probe is unavailable; a true zero (e.g. headless flush skipped) stays a measured 0.
+        texSubImage2DCalls: texSubDelta,
         updates,
         boxesOk: boxCheck.ok,
         maxAbsDiffPx: boxCheck.maxAbsDiffPx,
@@ -1069,10 +1191,28 @@ async function runRealAir1Scenario(browser, origin, dpr, realCrAir1B64, m0aFirst
 async function runKernelTeethScenario(browser, origin, dpr, pageSetup) {
   const context = await browser.newContext({ viewport: { width: 390, height: 844 }, deviceScaleFactor: dpr });
   const page = await context.newPage();
+  await page.addInitScript(TEX_SUB_IMAGE_2D_PROBE_INIT_SCRIPT);
   try {
     await page.goto(`${origin}${pageSetup.protoPath}`, { waitUntil: 'load' });
     await page.waitForFunction(() => window.__mountIRReady === true || Boolean(window.__mountIRBootError), null, { timeout: 30000 });
-    return await page.evaluate(async () => window.__mountIR.runKernelStepWrapperTeethCheck());
+    const teeth = await page.evaluate(async () => window.__mountIR.runKernelStepWrapperTeethCheck());
+    // M300 teeth: one deliberate texSubImage2D call must move the probe by exactly 1. The probe
+    // increments count BEFORE delegating to the original method (already +1 even if the original
+    // throws) and this evaluate catches any throw, so the delta is 1 either way (null when no
+    // probe/root). This is the 7-arg overload (target, level, xoffset, yoffset, internalformat,
+    // format, type): in WebGL2 the 7-arg form expects a TexImageSource as the 7th argument, so a
+    // real browser may throw TypeError rather than only setting a GL error — irrelevant here
+    // because the count has already incremented and the throw is caught. A weaker 9-arg form
+    // (width, height, data) would be spec-cleaner, but is left unchanged to keep the teeth diff minimal.
+    const texSubTeethDelta = await page.evaluate(() => {
+      const probe = window.__mountIRTexSubImage2DProbe;
+      const gl = window.__mountIR && window.__mountIR.renderer && window.__mountIR.renderer.gl;
+      if (!probe || !gl) return null;
+      const before = probe.count;
+      try { gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, gl.RGBA, gl.UNSIGNED_BYTE, new Uint8Array(4)); } catch { /* count increments before orig */ }
+      return probe.count - before;
+    });
+    return { ...teeth, texSubImage2DProbeTeethDelta: texSubTeethDelta };
   } finally {
     await context.close();
   }
@@ -1176,6 +1316,9 @@ function computePostChecks(results) {
   }
   const kt = results.kernelStepTeeth;
   checks.push({ name: 'kernelStepWrapperTeethSyntheticWasmDelta1', pass: Boolean(kt && kt.ok && kt.kernelStepWrappedCallDelta === 1), value: kt });
+  // M300: texSubImage2D probe teeth. Legacy results without the field skip (undefined);
+  // a present-but-null delta (probe installed but unreadable) fails closed because null !== 1.
+  checks.push({ name: 'texSubImage2DProbeTeethDelta1', pass: kt && kt.texSubImage2DProbeTeethDelta === undefined ? true : Boolean(kt && kt.texSubImage2DProbeTeethDelta === 1), value: kt ? (kt.texSubImage2DProbeTeethDelta === undefined ? 'n/a (legacy results)' : kt.texSubImage2DProbeTeethDelta) : null });
   checks.push(...evaluateBootPrewarmPostChecks(results));
   results.prototypeFunctionalChecks = checks;
   results.prototypeFunctionalAllPass = checks.every((c) => c.pass);
@@ -1699,7 +1842,7 @@ async function main() {
 
     console.log('[scenario] kernel_step wrapper teeth self-test on synthetic wasm module');
     results.kernelStepTeeth = await runKernelTeethScenario(browser, serverHandle.origin, 1, pageSetup);
-    console.log(`  -> kernelStep teeth: ok=${results.kernelStepTeeth.ok}, delta=${results.kernelStepTeeth.kernelStepWrappedCallDelta}`);
+    console.log(`  -> kernelStep teeth: ok=${results.kernelStepTeeth.ok}, delta=${results.kernelStepTeeth.kernelStepWrappedCallDelta}, texSubImage2D teeth delta=${results.kernelStepTeeth.texSubImage2DProbeTeethDelta}`);
   } catch (err) {
     results.fatalError = err && err.stack ? err.stack : String(err);
     console.error('[fatal]', results.fatalError);
