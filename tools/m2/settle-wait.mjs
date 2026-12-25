@@ -3,7 +3,9 @@
 // Finite animations (iterations !== Infinity) are awaited to
 // `finished` (+ double rAF), bounded by one shared deadline; infinite
 // ones are seeked to a fixed phase anchor and paused only for the
-// snapshot read, then resumed (see seekInfiniteInPage). The settle
+// snapshot read, then resumed (see seekInfiniteInPage, which M310
+// extended to wait for the pause commit + rendering frames before the
+// read returns). The settle
 // result reports `timedOut`/`timedOutCount` (M301-R1 P2-3) so the
 // worker can LOG an internal deadline fallback — the outer
 // withStepTimeout FAIL line alone cannot distinguish "settled" from
@@ -90,22 +92,59 @@ export function resumeInfiniteInPage() {
   }
   return paused.length;
 }
-export function seekInfiniteInPage() {
+// M310: how many rAF frames seekInfiniteInPage keeps re-checking the
+// paused state before reporting `pending` honestly. The seek+pause is
+// only visible to a later layout/style read once the pending pause task
+// commits (animation.ready) and a rendering opportunity has passed;
+// M301's synchronous currentTime=0 + pause() left some arms reading the
+// pre-commit transform (clash-royale #0/#13 .brand-crown rect.y 0.08px).
+export const SEEK_MAX_FRAMES = 4;
+// Upper bound on waiting for animation.ready inside the page.
+export const SEEK_READY_MS = 2000;
+export function seekInfiniteInPage(maxFrames, readyMs) {
   // Seek every running infinite animation to a fixed phase anchor
-  // (currentTime = 0 modulo its iteration duration), then pause.
-  // Every arm then reads rects from the SAME phase, so a float
+  // (currentTime = 0 modulo its iteration duration), pause it, and WAIT
+  // until the pause has actually committed (ready resolves) and the
+  // rendering opportunity ran (>= 2 rAF frames) before the snapshot read.
+  // Every arm then reads rects from the SAME committed phase, so a float
   // keyframe reads identically across native/native-again/bridge.
-  // The stashed list lets resumeInfiniteInPage restore play; the
-  // phase offset is intentionally NOT restored (next steps re-seek
-  // to the same anchor, so the offset can never drift the read).
-  // RESIDUAL (measured, run2): seeking currentTime=0 does not apply
-  // synchronously — the compositor still paints the pre-seek frame,
-  // so rects differ by one frame-tick (Δ0.08px vs Δ0.05px baseline).
-  // A double-rAF after the seek would flush it, but the seek+pause
-  // already costs a frame per snapshot and the remaining wobble is
-  // sub-0.1px phase noise, not behaviour; closing it fully needs a
-  // rendering-flush decision (B-item territory) rather than more
-  // waiting. Kept honest in the report, never widened away here.
+  // M310 residual: M301 only set currentTime=0 + pause() and returned
+  // synchronously; the pause task is asynchronous, so the next evaluate
+  // could still read the pre-commit (ticking) transform — 0.08px on
+  // clash .brand-crown. Re-anchoring to 0 after ready + frame checks
+  // until every animation reports paused@0 closes that without any
+  // geometry tolerance. Anything still uncommitted at the frame cap is
+  // reported as `pending` (the worker logs it) instead of being hidden.
+  const frameCap = Number.isFinite(Number(maxFrames)) ? Math.max(1, Math.min(8, Math.floor(Number(maxFrames)))) : 4;
+  const readyBudget = Number.isFinite(Number(readyMs)) ? Math.max(0, Math.min(10000, Number(readyMs))) : 2000;
+  const rafOrTimeout = () => new Promise((resolve) => {
+    let settled = false;
+    let timer = null;
+    const finish = () => {
+      if (settled) return;
+      settled = true;
+      if (timer) clearTimeout(timer);
+      resolve();
+    };
+    if (typeof requestAnimationFrame === 'function') requestAnimationFrame(finish);
+    timer = setTimeout(finish, 250);
+    if (timer && typeof timer.unref === 'function') timer.unref();
+  });
+  const waitReady = (a) => new Promise((resolve) => {
+    let settled = false;
+    const timer = setTimeout(() => { if (!settled) { settled = true; resolve(false); } }, readyBudget);
+    if (timer && typeof timer.unref === 'function') timer.unref();
+    const finish = (ok) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolve(ok);
+    };
+    try {
+      if (a && a.ready && typeof a.ready.then === 'function') a.ready.then(() => finish(true), () => finish(true));
+      else finish(true);
+    } catch { finish(false); }
+  });
   const seeked = [];
   try {
     const anims = document.getAnimations ? document.getAnimations({ subtree: true }) : [];
@@ -122,5 +161,26 @@ export function seekInfiniteInPage() {
     }
   } catch { /* ignore */ }
   globalThis.__m2PausedInfinite = seeked;
-  return seeked.length;
+  if (!seeked.length) return Promise.resolve({ seeked: 0, committed: 0, frames: 0, pending: 0, ready: 0 });
+  const ready = { count: 0 };
+  const readiness = seeked.map((a) => waitReady(a).then((ok) => { if (ok) ready.count += 1; }));
+  const settleFrames = (n) => rafOrTimeout().then(() => {
+    let pending = 0;
+    for (const a of seeked) {
+      try {
+        if (a.playState !== 'paused') { pending += 1; continue; }
+        if (Number(a.currentTime) !== 0) {
+          // Re-anchor once the pause committed at a stale time; the
+          // next frame verifies whether it took.
+          a.currentTime = 0;
+          a.pause();
+          pending += 1;
+        }
+      } catch { pending += 1; }
+    }
+    if (pending === 0 && n >= 2) return { seeked: seeked.length, committed: seeked.length, frames: n, pending: 0, ready: ready.count };
+    if (n >= frameCap) return { seeked: seeked.length, committed: seeked.length - pending, frames: n, pending, ready: ready.count };
+    return settleFrames(n + 1);
+  });
+  return Promise.all(readiness).then(() => settleFrames(1));
 }
