@@ -288,18 +288,28 @@ export function createOptInManager(options = {}) {
 
     if (rawConfig === undefined || rawConfig === null) {
       // No per-call config: resolved from managerConfig (which may have enabled=true via options.config / setConfig).
-      return resolveComponentOptIn(managerConfig, gameId, componentKey);
+      return resolveComponentOptIn(managerConfig, gameId, componentKey, { allowedGames });
     }
     if (looksLikeRootConfig(rawConfig)) {
       // Caller explicitly supplied a full root opt-in config for this registration -> use its own enabled/enabledGames,
       // UNLESS overrideMasterSwitch is explicitly requested to override an explicit enabled:false on that root config.
       const validated = validateOptInConfig(rawConfig, { allowedGames });
-      const resolved = resolveComponentOptIn(validated, gameId, componentKey);
-      if (rawConfig.enabled === false && !explicitOverride) {
-        return { ...resolved, enabled: false, engaged: false, mode: 'off', status: 'bypassed-native' };
-      }
-      if (explicitOverride && rawConfig.enabled === false) {
-        return { ...resolved, enabled: true, engaged: true, mode: resolved.component.mode === 'off' ? 'off' : resolved.component.mode, reason: 'explicit-override' };
+      const resolved = resolveComponentOptIn(validated, gameId, componentKey, { allowedGames });
+      const rootEnabled = rawConfig.enabled !== undefined ? rawConfig.enabled : rawConfig.optInEnabled;
+      if (resolved.enabled) return resolved;
+      if (explicitOverride && rootEnabled === false) {
+        const component = Object.prototype.hasOwnProperty.call(validated.components, componentKey)
+          ? validated.components[componentKey]
+          : null;
+        if (!component || component.mode === 'off') return resolved;
+        if (!validated.enabledGames.includes(gameId)) return resolved;
+        if (validated.gameId !== undefined && validated.gameId !== gameId) return resolved;
+        return {
+          enabled: true, engaged: true, mode: component.mode, status: 'engaged', reason: 'explicit-override',
+          componentKey, gameId, templateId: component.templateId, slots: component.slots,
+          l1Allowed: component.l1Allowed !== false, fallbackEnabled: component.fallbackEnabled !== false,
+          component, config: validated,
+        };
       }
       return resolved;
     }
@@ -307,6 +317,14 @@ export function createOptInManager(options = {}) {
       // Inline COMPONENT-LEVEL config ({ mode, slots, ... } without root fields):
       // MUST AND with managerConfig.enabled — a disabled master switch cannot be bypassed by inline component config
       // unless caller explicitly passes overrideMasterSwitch: true.
+      // Unknown inline keys are rejected (never silently dropped): a typo'd key such as
+      // `enabledGamez` or an alien `gameId` must not quietly engage the component.
+      const inlineAllowed = new Set(['templateId', 'mode', 'slots', 'l1Allowed', 'fallbackEnabled', 'knownTemplates', 'fragmentSlotName', 'enabled', 'enabledGames']);
+      for (const key of Object.keys(rawConfig)) {
+        if (!inlineAllowed.has(key)) {
+          throw new Error(`registerComponent: inline config has unknown key '${key}'`);
+        }
+      }
       const compEnabled = rawConfig.enabled !== undefined ? rawConfig.enabled : true;
       const compGameAllowed = Array.isArray(rawConfig.enabledGames) ? rawConfig.enabledGames.includes(gameId) : true;
       const componentExplicitlyOff = !compEnabled || !compGameAllowed;
@@ -336,7 +354,7 @@ export function createOptInManager(options = {}) {
         },
       };
       const validated = validateOptInConfig(synthesized, { allowedGames });
-      const resolved = resolveComponentOptIn(validated, gameId, compKey);
+      const resolved = resolveComponentOptIn(validated, gameId, compKey, { allowedGames });
       if (!combinedEnabled) {
         return {
           ...resolved,
@@ -2207,7 +2225,7 @@ export function createOptInManager(options = {}) {
   }
 
   function applyConfigToEntry(entry, nextManagerConfig) {
-    const resolved = resolveComponentOptIn(nextManagerConfig, entry.gameId, entry.componentKey);
+    const resolved = resolveComponentOptIn(nextManagerConfig, entry.gameId, entry.componentKey, { allowedGames });
     const nextSig = componentKeyConfigSignature(entry, resolved, nextManagerConfig);
 
     // P1-3: identical / irrelevant component config change (including budget-only or another component's change):
