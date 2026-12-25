@@ -1,8 +1,10 @@
-# WX package gate — real artifact matrix (M117)
+# WX package gate — real artifact matrix (M117，M276 分层标注)
 
-- Generated: 2026-12-25T01:27:05.487Z by `tools/wx-package-gate/run-matrix.mjs` (all numbers script-computed; do not hand-edit).
-- Games root scanned (read-only): `D:/Projects2027/lowpoly-game/games`
+- Generated: 2026-12-25T14:29:26.964Z by `tools/wx-package-gate/run-matrix.mjs` (all numbers script-computed; do not hand-edit).
+- Games root scanned (read-only): `D:\Projects2027\lowpoly-game\games`
 - Limits: main ≤ 4194304 B (4 MiB), total ≤ 31457280 B (30 MiB), independent sub ≤ 4194304 B, normal-sub audit budget ≤ 4194304 B.
+- 证据层级: `L1-static-web-site-trial`（L1 静态字节试算；L3 模拟器 = 未执行，L4 真机 = 未执行，realDeviceVerified=false, simulatorVerified=false）。
+- 本矩阵的逐行结论都是 **9 款游戏 Web site 试算**（`kind=web-site-trial`，层级 `L1-static-web-site-trial`）；**真微信合集（minigame-1）静态包门**分开记录在 `reports/wx-evidence-prep/wx-evidence-checklist.json` 的 `realCollectionStaticGate` 字段（层级 `L1-static-bytes`），由 `check-wx-evidence.mjs --real-collection-dir` 实测生成。两者不得互相冒充，也不得冒充 L3/L4 分包通过。
 
 > **口径警告（必读）**：被扫描对象是 9 款游戏的 **Web `site/` 目录**，不是微信开发者工具打出的真 WX 包。任何 Web 产物里都没有 `game.json`/`app.json`，因此检查器把全部文件归入主包——这是**试算口径**（体积估算），**不能冒充真机分包门通过**。真 WX 包必须在微信开发者工具里按 `subpackages[].root` 分包后，用 `--zip`/`--dir` 对真包复测。是否超限（如 `switch-lab`）只是 Web 产物视角的结论。
 
@@ -31,6 +33,7 @@ Gzip column is a per-file gzip level-9 trial estimate (informational only). Offi
 ## Per-game detail
 
 ### boxhead — PASS
+- 证据层级: `L1-static-web-site-trial`（非 L3 模拟器 / L4 真机结论）。
 - Site (read-only): `D:\Projects2027\lowpoly-game\games\boxhead\site`; files: 63; manifest found: no (Web artifact — all files attributed to main).
 - Main: 1682313 B (1.604 MiB) vs limit 4194304 B; total: 1682313 B vs 31457280 B; gzip estimate: 467507 B.
 - By kind: js=1264295B/6, audio=167186B/26, data=126838B/21, web-markup=70690B/3, model=53304B/6, other=0B/1.
@@ -41,6 +44,7 @@ Gzip column is a per-file gzip level-9 trial estimate (informational only). Offi
 - Top extensions (raw): .js=1264295B, .mp3=167186B, .json=126838B, .glb=53304B, .css=41308B, .html=29382B; gzip: .js=259770B, .mp3=157852B, .json=20045B, .glb=12326B, .css=9598B, .html=7896B.
 
 ### brick-breaker — PASS
+- 证据层级: `L1-static-web-site-trial`（非 L3 模拟器 / L4 真机结论）。
 - Site (read-only): `D:\Projects2027\lowpoly-game\games\brick-breaker\site`; files: 4; manifest found: no (Web artifact — all files attributed to main).
 - Main: 188656 B (0.18 MiB) vs limit 4194304 B; total: 188656 B vs 31457280 B; gzip estimate: 43572 B.
 - By kind: js=144804B/1, web-markup=43852B/2, other=0B/1.
@@ -51,6 +55,7 @@ Gzip column is a per-file gzip level-9 trial estimate (informational only). Offi
 - Top extensions (raw): .js=144804B, .css=27091B, .html=16761B, (no-ext)=0B; gzip: .js=32992B, .css=5955B, .html=4605B, (no-ext)=20B.
 
 ### clash-royale — PASS
+- 证据层级: `L1-static-web-site-trial`（非 L3 模拟器 / L4 真机结论）。
 - Site (read-only): `D:\Projects2027\lowpoly-game\games\clash-royale\site`; files: 63; manifest found: no (Web artifact — all files attributed to main).
 - Main: 2599932 B (2.479 MiB) vs limit 4194304 B; total: 2599932 B vs 31457280 B; gzip estimate: 647160 B.
 - By kind: js=1282735B/1, model=1091024B/29, image=131264B/29, web-markup=94909B/3, other=0B/1.
@@ -61,6 +66,7 @@ Gzip column is a per-file gzip level-9 trial estimate (informational only). Offi
 - Top extensions (raw): .js=1282735B, .glb=1091024B, .png=131264B, .css=62977B, .html=31932B, (no-ext)=0B; gzip: .glb=268769B, .js=247488B, .png=107339B, .css=12848B, .html=10696B, (no-ext)=20B.
 
 ### crossy-road — PASS
+- 证据层级: `L1-static-web-site-trial`（非 L3 模拟器 / L4 真机结论）。
 - Site (read-only): `D:\Projects2027\lowpoly-game\games\crossy-road\site`; files: 19; manifest found: no (Web artifact — all files attributed to main).
 - Main: 1305859 B (1.245 MiB) vs limit 4194304 B; total: 1305859 B vs 31457280 B; gzip estimate: 257503 B.
 - By kind: js=1132668B/2, model=119896B/10, web-markup=52267B/4, image=696B/1, data=332B/1, other=0B/1.
@@ -71,6 +77,7 @@ Gzip column is a per-file gzip level-9 trial estimate (informational only). Offi
 - Top extensions (raw): .js=1132668B, .glb=119896B, .css=39188B, .html=13079B, .svg=696B, .json=332B; gzip: .js=219426B, .glb=24414B, .css=8617B, .html=4531B, .svg=310B, .json=185B.
 
 ### flippy-knife — PASS
+- 证据层级: `L1-static-web-site-trial`（非 L3 模拟器 / L4 真机结论）。
 - Site (read-only): `D:\Projects2027\lowpoly-game\games\flippy-knife\site`; files: 13; manifest found: no (Web artifact — all files attributed to main).
 - Main: 1328617 B (1.267 MiB) vs limit 4194304 B; total: 1328617 B vs 31457280 B; gzip estimate: 307083 B.
 - By kind: js=1061501B/1, model=238796B/8, web-markup=28028B/2, data=292B/1, other=0B/1.
@@ -81,6 +88,7 @@ Gzip column is a per-file gzip level-9 trial estimate (informational only). Offi
 - Top extensions (raw): .js=1061501B, .glb=238796B, .css=19507B, .html=8521B, .json=292B, (no-ext)=0B; gzip: .js=202778B, .glb=96065B, .css=5274B, .html=2775B, .json=171B, (no-ext)=20B.
 
 ### fruit-ninja — PASS
+- 证据层级: `L1-static-web-site-trial`（非 L3 模拟器 / L4 真机结论）。
 - Site (read-only): `D:\Projects2027\lowpoly-game\games\fruit-ninja\site`; files: 4; manifest found: no (Web artifact — all files attributed to main).
 - Main: 175079 B (0.167 MiB) vs limit 4194304 B; total: 175079 B vs 31457280 B; gzip estimate: 42869 B.
 - By kind: js=142638B/1, web-markup=32441B/2, other=0B/1.
@@ -91,6 +99,7 @@ Gzip column is a per-file gzip level-9 trial estimate (informational only). Offi
 - Top extensions (raw): .js=142638B, .css=24038B, .html=8403B, (no-ext)=0B; gzip: .js=34145B, .css=6041B, .html=2663B, (no-ext)=20B.
 
 ### metro-dash — PASS
+- 证据层级: `L1-static-web-site-trial`（非 L3 模拟器 / L4 真机结论）。
 - Site (read-only): `D:\Projects2027\lowpoly-game\games\metro-dash\site`; files: 12; manifest found: no (Web artifact — all files attributed to main).
 - Main: 1187739 B (1.133 MiB) vs limit 4194304 B; total: 1187739 B vs 31457280 B; gzip estimate: 234913 B.
 - By kind: js=1096311B/1, model=73044B/7, web-markup=18029B/2, image=355B/1, other=0B/1.
@@ -101,6 +110,7 @@ Gzip column is a per-file gzip level-9 trial estimate (informational only). Offi
 - Top extensions (raw): .js=1096311B, .glb=73044B, .css=13304B, .html=4725B, .svg=355B, (no-ext)=0B; gzip: .js=207390B, .glb=21996B, .css=3486B, .html=1773B, .svg=248B, (no-ext)=20B.
 
 ### random-dice — PASS
+- 证据层级: `L1-static-web-site-trial`（非 L3 模拟器 / L4 真机结论）。
 - Site (read-only): `D:\Projects2027\lowpoly-game\games\random-dice\site`; files: 25; manifest found: no (Web artifact — all files attributed to main).
 - Main: 1446098 B (1.379 MiB) vs limit 4194304 B; total: 1446098 B vs 31457280 B; gzip estimate: 394028 B.
 - By kind: js=870428B/1, model=535756B/20, web-markup=34895B/2, image=5019B/1, other=0B/1.
@@ -111,6 +121,7 @@ Gzip column is a per-file gzip level-9 trial estimate (informational only). Offi
 - Top extensions (raw): .js=870428B, .glb=535756B, .css=34478B, .svg=5019B, .html=417B, (no-ext)=0B; gzip: .js=237253B, .glb=147832B, .css=7239B, .svg=1388B, .html=296B, (no-ext)=20B.
 
 ### sheep-sheep — PASS
+- 证据层级: `L1-static-web-site-trial`（非 L3 模拟器 / L4 真机结论）。
 - Site (read-only): `D:\Projects2027\lowpoly-game\games\sheep-sheep\site`; files: 6; manifest found: no (Web artifact — all files attributed to main).
 - Main: 1160750 B (1.107 MiB) vs limit 4194304 B; total: 1160750 B vs 31457280 B; gzip estimate: 224305 B.
 - By kind: js=1117883B/1, web-markup=26855B/2, model=15980B/1, data=32B/1, other=0B/1.
@@ -121,6 +132,7 @@ Gzip column is a per-file gzip level-9 trial estimate (informational only). Offi
 - Top extensions (raw): .js=1117883B, .css=18941B, .glb=15980B, .html=7914B, .json=32B, (no-ext)=0B; gzip: .js=213662B, .css=4862B, .glb=2877B, .html=2832B, .json=52B, (no-ext)=20B.
 
 ### switch-lab — FAIL
+- 证据层级: `L1-static-web-site-trial`（非 L3 模拟器 / L4 真机结论）。
 - Site (read-only): `D:\Projects2027\lowpoly-game\games\switch-lab\site`; files: 603; manifest found: no (Web artifact — all files attributed to main).
 - Main: 5385453 B (5.136 MiB) vs limit 4194304 B; total: 5385453 B vs 31457280 B; gzip estimate: 3321340 B.
 - By kind: image=4867695B/598, data=499276B/1, js=9835B/2, web-markup=8647B/2.
@@ -131,6 +143,24 @@ Gzip column is a per-file gzip level-9 trial estimate (informational only). Offi
 - Observation `WEB_ARTIFACT_NO_WX_MANIFEST` (info): Directory contains a Web entrypoint (game.html/index.html) but no game.json/app.json manifest: every file is attributed to the main package by default. This is a Web site trial estimate, not a real WX packaging result; subpackage attribution requires a manifest declaring subpackages[].root.
 - Top files: data/report.json (499276 B); data/alpha-stack-gradient/reference.png (79397 B); data/opacity-group-clip-first/reference.png (67731 B); data/float-inline-wrap/typora.png (63254 B); data/line-clamp-full-ellipsis/typora.png (61168 B).
 - Top extensions (raw): .png=4866948B, .json=499276B, .js=9835B, .css=7505B, .html=1142B, .svg=747B; gzip: .png=3215061B, .json=99138B, .js=3912B, .css=2311B, .html=625B, .svg=293B.
+
+## M3 逐款 Go/No-Go 空矩阵模板（M276，全部 pending/unverified）
+
+> 本节由 `buildM3GoNoGoTemplate()` 生成，只是逐款 × 检查项的待验结构（docs/07 §8.3 必验清单）：每项恒为 `unverified`/`pending`，**不预填任何结论、不升级结论**。须在 L1-static-bytes / L3-simulator / L4-real-device 对应层级实测后由后续任务逐项回填并附证据；任一 check 未验则该款不得标 Go。
+
+| 游戏 | 逐款结论 | 检查项（全部待验） |
+| --- | --- | --- |
+| boxhead | `pending` | pkg-static-bytes: pending、pkg-simulator-load: pending、jsvm-globals: pending、wasm-instantiate: pending、webgl-matrix: pending、gl-state-sync: pending、image-chain: pending、font-text: pending、capsule-avoidance: pending、system-info: pending |
+| brick-breaker | `pending` | pkg-static-bytes: pending、pkg-simulator-load: pending、jsvm-globals: pending、wasm-instantiate: pending、webgl-matrix: pending、gl-state-sync: pending、image-chain: pending、font-text: pending、capsule-avoidance: pending、system-info: pending |
+| clash-royale | `pending` | pkg-static-bytes: pending、pkg-simulator-load: pending、jsvm-globals: pending、wasm-instantiate: pending、webgl-matrix: pending、gl-state-sync: pending、image-chain: pending、font-text: pending、capsule-avoidance: pending、system-info: pending |
+| crossy-road | `pending` | pkg-static-bytes: pending、pkg-simulator-load: pending、jsvm-globals: pending、wasm-instantiate: pending、webgl-matrix: pending、gl-state-sync: pending、image-chain: pending、font-text: pending、capsule-avoidance: pending、system-info: pending |
+| flippy-knife | `pending` | pkg-static-bytes: pending、pkg-simulator-load: pending、jsvm-globals: pending、wasm-instantiate: pending、webgl-matrix: pending、gl-state-sync: pending、image-chain: pending、font-text: pending、capsule-avoidance: pending、system-info: pending |
+| fruit-ninja | `pending` | pkg-static-bytes: pending、pkg-simulator-load: pending、jsvm-globals: pending、wasm-instantiate: pending、webgl-matrix: pending、gl-state-sync: pending、image-chain: pending、font-text: pending、capsule-avoidance: pending、system-info: pending |
+| metro-dash | `pending` | pkg-static-bytes: pending、pkg-simulator-load: pending、jsvm-globals: pending、wasm-instantiate: pending、webgl-matrix: pending、gl-state-sync: pending、image-chain: pending、font-text: pending、capsule-avoidance: pending、system-info: pending |
+| random-dice | `pending` | pkg-static-bytes: pending、pkg-simulator-load: pending、jsvm-globals: pending、wasm-instantiate: pending、webgl-matrix: pending、gl-state-sync: pending、image-chain: pending、font-text: pending、capsule-avoidance: pending、system-info: pending |
+| sheep-sheep | `pending` | pkg-static-bytes: pending、pkg-simulator-load: pending、jsvm-globals: pending、wasm-instantiate: pending、webgl-matrix: pending、gl-state-sync: pending、image-chain: pending、font-text: pending、capsule-avoidance: pending、system-info: pending |
+
+- 模板汇总: gamesRequested=9, go=0, noGo=0, pending=9（整体结论 `pending`）。
 
 ## Checker blind spots found & fixed (M117)
 

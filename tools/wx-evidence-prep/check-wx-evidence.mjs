@@ -3,9 +3,12 @@
 // 输出 audit/reports/wx-evidence-prep/wx-evidence-checklist.json + .md。
 //
 // 用法（在 audit/ 下）：
-//   node tools/wx-evidence-prep/check-wx-evidence.mjs [--out <目录>] [--games-root <目录>]
+//   node tools/wx-evidence-prep/check-wx-evidence.mjs [--out <目录>] [--games-root <目录>] [--real-collection-dir <目录>]
 // 默认 --out = reports/wx-evidence-prep（相对 audit 根），--games-root 取
 // AUDIT_GAMES_ROOT 环境变量，其次同级 ../games，再次主检出 games（见 resolveGamesRoot）。
+// --real-collection-dir 指向真微信合集工程（如 minigame-1）时，额外对该目录跑一次
+// wx-package-gate 静态字节门并把读数记入报告 realCollectionStaticGate 字段
+// （恒标 L1-static-bytes，不冒充 L3/L4）；未指定时记 status='not-provided'，不伪造字节。
 // 退出码：0 = 报告生成成功（离线准备完成，真机待验项如实保留在报告内）；
 //         2 = 参数/路径不可恢复错误。
 // 本工具不启动微信开发者工具、不开真机、不修改 games/**、不手改报告数字。
@@ -43,11 +46,11 @@ export const GAME_IDS = Object.freeze([
 ]);
 export const EXTRA_TOOL_PAGE_IDS = Object.freeze(['switch-lab']);
 
-const VALUE_FLAGS = new Set(['--out', '--games-root']);
+const VALUE_FLAGS = new Set(['--out', '--games-root', '--real-collection-dir']);
 
 export function parseCheckWxEvidenceArgs(argv) {
   if (!Array.isArray(argv)) throw new TypeError('argv 必须是字符串数组');
-  const options = { out: null, gamesRoot: null, help: false };
+  const options = { out: null, gamesRoot: null, realCollectionDir: null, help: false };
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i];
     if (typeof arg !== 'string') throw new TypeError(`CLI 参数必须是字符串：${String(arg)}`);
@@ -69,12 +72,13 @@ export function parseCheckWxEvidenceArgs(argv) {
     if (typeof value !== 'string' || value.length === 0 || (value.startsWith('--') && value !== '--')) {
       throw new Error(`参数 ${flag} 缺少有效取值`);
     }
-    const targetKey = flag === '--out' ? 'out' : 'gamesRoot';
+    const targetKey = flag === '--out' ? 'out' : flag === '--games-root' ? 'gamesRoot' : 'realCollectionDir';
     if (options[targetKey] !== null) {
       throw new Error(`参数 ${flag} 重复指定，拒绝后者覆盖前者`);
     }
     if (flag === '--out') options.out = value;
     else if (flag === '--games-root') options.gamesRoot = value;
+    else if (flag === '--real-collection-dir') options.realCollectionDir = value;
   }
   return options;
 }
@@ -82,11 +86,12 @@ export function parseCheckWxEvidenceArgs(argv) {
 export function usageText() {
   return [
     'Usage:',
-    '  node tools/wx-evidence-prep/check-wx-evidence.mjs [--out <目录>] [--games-root <目录>]',
+    '  node tools/wx-evidence-prep/check-wx-evidence.mjs [--out <目录>] [--games-root <目录>] [--real-collection-dir <目录>]',
     '',
     'Defaults:',
     '  --out         reports/wx-evidence-prep （相对 audit 根）',
     '  --games-root  AUDIT_GAMES_ROOT 环境变量，其次同级 ../games；当 Tower worktree 下 ../games 无产物时回退 git-common-dir 主检出 games（只读）',
+    '  --real-collection-dir  真微信合集工程目录（如 minigame-1，只读）；指定时额外跑静态字节门并记入 realCollectionStaticGate（恒标 L1-static-bytes），未指定记 not-provided 不伪造字节',
     '',
     'Outputs:',
     '  wx-evidence-checklist.json + wx-evidence-checklist.md（由工具生成，禁止手改）',
@@ -220,6 +225,48 @@ export function runPackageTrialForGamesRoot(gamesRoot) {
   };
 }
 
+/** 对真微信合集目录跑一次 wx-package-gate 静态字节门（只读），返回可记入报告的
+ *  realCollectionStaticGate 输入。恒标 L1-static-bytes，不冒充 L3/L4。
+ *  未提供目录时由 evidence-report.normalizeRealCollectionStaticGate 记 not-provided；
+ *  目录不存在、结构非法或缺 game.json/app.json manifest 时抛错（fail-closed，
+ *  与包体门 exit 2 口径一致）：无 manifest 的目录只能是 Web 试算或 manifestless
+ *  目录，不得误记为真合集 measured 读数。 */
+export function runRealCollectionStaticGate(realCollectionDir) {
+  if (!realCollectionDir) return null;
+  const dir = path.resolve(String(realCollectionDir));
+  let isDir = false;
+  try { isDir = fs.statSync(dir).isDirectory(); } catch { isDir = false; }
+  if (!isDir) {
+    throw new Error(`--real-collection-dir 不是存在的目录：${dir}（真合集静态门拒绝伪造读数）`);
+  }
+  const inspection = inspectWxPackageDir(dir);
+  const result = evaluateWxPackageSizes(inspection);
+  const artifactKind = result.artifactKind || null;
+  if (!inspection.manifest || artifactKind !== 'wx-manifest-attributed') {
+    throw new Error(`--real-collection-dir 不是带 game.json/app.json 的真微信合集目录：${dir}（inspection.manifest=${inspection.manifest ? 'present' : 'missing'}，artifactKind=${artifactKind || 'unknown'}；真合集静态门拒绝记录非 manifest 读数）`);
+  }
+  const label = path.basename(dir);
+  const attributionSuffix = artifactKind === 'wx-manifest-attributed'
+    ? '按 game.json subpackages 归属'
+    : '按 artifactKind 归属';
+  return {
+    status: 'measured',
+    source: `${label}（${artifactKind}，${attributionSuffix}）`,
+    measuredAt: new Date().toISOString(),
+    mainBytes: result.actual.mainBytes,
+    totalBytes: result.actual.totalBytes,
+    pass: result.pass,
+    subpackages: result.actual.allSubpackages.map((s) => ({
+      root: s.root,
+      name: s.name,
+      independent: Boolean(s.independent),
+      bytes: s.bytes,
+      pass: s.pass,
+      overBy: s.overBy,
+    })),
+  };
+}
+
 function currentSourceRevision() {
   try {
     return execFileSync('git', ['rev-parse', 'HEAD'], { cwd: AUDIT_ROOT, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }).trim() || null;
@@ -228,7 +275,7 @@ function currentSourceRevision() {
   }
 }
 
-export function buildReport({ gamesRoot, gamesRootSource = null, generatedAt } = {}) {
+export function buildReport({ gamesRoot, gamesRootSource = null, generatedAt, realCollectionDir = null } = {}) {
   const roots = [
     { label: 'audit/src', dir: path.join(AUDIT_ROOT, 'src') },
     { label: 'audit/crates', dir: path.join(AUDIT_ROOT, 'crates') },
@@ -241,6 +288,7 @@ export function buildReport({ gamesRoot, gamesRootSource = null, generatedAt } =
     return auditGameCapsuleOverlap(gameId, siteDir);
   });
   const packageGateTrial = runPackageTrialForGamesRoot(gamesRoot);
+  const realCollectionStaticGate = runRealCollectionStaticGate(realCollectionDir);
 
   return buildEvidenceChecklist({
     enumeration,
@@ -249,6 +297,7 @@ export function buildReport({ gamesRoot, gamesRootSource = null, generatedAt } =
     gamesRootLabel: describeGamesRootLabel(gamesRoot, AUDIT_ROOT),
     gamesRootSource: gamesRootSource || null,
     packageGateTrial,
+    realCollectionStaticGate,
     sourceRevision: currentSourceRevision(),
     generatedAt: generatedAt || new Date().toISOString(),
   });
@@ -294,7 +343,7 @@ export function runCli(argv = process.argv.slice(2), streams = {}) {
   try {
     const { dir: gamesRoot, source: gamesRootSource } = resolveGamesRoot(opts.gamesRoot);
     const outDirAbs = opts.out ? path.resolve(opts.out) : path.join(AUDIT_ROOT, 'reports', 'wx-evidence-prep');
-    const report = buildReport({ gamesRoot, gamesRootSource });
+    const report = buildReport({ gamesRoot, gamesRootSource, realCollectionDir: opts.realCollectionDir });
     const { jsonPath, mdPath } = writeReportFiles(outDirAbs, report);
 
     stdout.write(`[wx-evidence-prep] evidence gaps=${report.counts.evidenceGapItems} (L4 pending=${report.counts.realDevicePendingItems}, L3 pending=${report.counts.simulatorPendingItems})\n`);
@@ -303,6 +352,10 @@ export function runCli(argv = process.argv.slice(2), streams = {}) {
     stdout.write(`[wx-evidence-prep] wrote JSON: ${jsonPath}\n`);
     stdout.write(`[wx-evidence-prep] wrote MD  : ${mdPath}\n`);
     stdout.write(`[wx-evidence-prep] packageGateTrial: L1-static-web-site-trial 9-game pass=${report.packageGateTrial.summary.pass} fail=${report.packageGateTrial.summary.fail} pending=${report.packageGateTrial.summary.pendingGameIds.length} extraToolFails=${(report.packageGateTrial.summary.extraToolPageFailIds || []).join(',') || 'none'}（非 L3/L4 结论）\n`);
+    const rg = report.realCollectionStaticGate;
+    stdout.write(rg && rg.status === 'measured'
+      ? `[wx-evidence-prep] realCollectionStaticGate: L1-static-bytes main=${rg.mainBytes} total=${rg.totalBytes} subPass=${rg.subpackagePassCount} subFail=${rg.subpackageFailCount} pass=${rg.pass}（真合集静态门，非 L3/L4 结论）\n`
+      : '[wx-evidence-prep] realCollectionStaticGate: not-provided（未指定 --real-collection-dir，不伪造真合集读数）\n');
     stdout.write('[wx-evidence-prep] L1 离线静态准备完成：L1-mock/L3/L4 运行层均未执行，待验项见报告，不含任何真机数字、不冒称通过。\n');
     return EXIT_OK;
   } catch (err) {
