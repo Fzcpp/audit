@@ -181,8 +181,23 @@ export function timeKernelFullSubSegments(session, fn) {
   return { result, segments };
 }
 
+const KEBAB_TO_CAMEL_CACHE = new Map();
+
 function kebabToCamel(name) {
-  return String(name).replace(/-([a-z])/g, (_, ch) => ch.toUpperCase());
+  const key = typeof name === 'string' ? name : String(name);
+  const cached = KEBAB_TO_CAMEL_CACHE.get(key);
+  if (cached !== undefined) return cached;
+  const converted = key.replace(/-([a-z])/g, (_, ch) => ch.toUpperCase());
+  if (KEBAB_TO_CAMEL_CACHE.size < 4096) KEBAB_TO_CAMEL_CACHE.set(key, converted);
+  return converted;
+}
+
+function isRemSuffixed(value) {
+  const len = value.length;
+  return len >= 3
+    && (value.charCodeAt(len - 3) | 32) === 114
+    && (value.charCodeAt(len - 2) | 32) === 101
+    && (value.charCodeAt(len - 1) | 32) === 109;
 }
 
 function splitCssTokens(value) {
@@ -280,11 +295,7 @@ export function normalizeKernelStyle(input, rootPx = 16) {
       continue;
     }
     if (typeof rawVal === 'string') {
-      const len = rawVal.length;
-      if (len >= 3
-        && (rawVal.charCodeAt(len - 3) | 32) === 114
-        && (rawVal.charCodeAt(len - 2) | 32) === 101
-        && (rawVal.charCodeAt(len - 1) | 32) === 109) {
+      if (isRemSuffixed(rawVal)) {
         const lower = rawVal.toLowerCase();
         const n = Number.parseFloat(lower.slice(0, -3));
         out[key] = Number.isFinite(n) ? `${n * rootPx}px` : rawVal;
@@ -294,18 +305,12 @@ export function normalizeKernelStyle(input, rootPx = 16) {
       continue;
     }
     const formatted = formatKernelStyleValue(key, rawVal);
-    if (typeof formatted === 'string') {
-      const len = formatted.length;
-      if (len >= 3
-        && (formatted.charCodeAt(len - 3) | 32) === 114
-        && (formatted.charCodeAt(len - 2) | 32) === 101
-        && (formatted.charCodeAt(len - 1) | 32) === 109) {
-        const lower = formatted.toLowerCase();
-        const n = Number.parseFloat(lower.slice(0, -3));
-        if (Number.isFinite(n)) {
-          out[key] = `${n * rootPx}px`;
-          continue;
-        }
+    if (typeof formatted === 'string' && isRemSuffixed(formatted)) {
+      const lower = formatted.toLowerCase();
+      const n = Number.parseFloat(lower.slice(0, -3));
+      if (Number.isFinite(n)) {
+        out[key] = `${n * rootPx}px`;
+        continue;
       }
     }
     if (formatted !== undefined) out[key] = formatted;
@@ -329,17 +334,28 @@ function buildSyntheticFontMetricsForStyle(style) {
   };
 }
 
-export function makeTextBundleForNode(node, style, textProvider, options = {}) {
+function makeTextBundleForNodeInner(node, style, textProvider, options) {
   if (node.textBundle) return node.textBundle;
   const text = node.text !== undefined && node.text !== null ? String(node.text) : '';
-  void options;
   const fontSize = parsePx(style.fontSize, node.fontSize || 16);
   const lineHeight = style.lineHeight !== undefined ? style.lineHeight : node.lineHeight;
   const letterSpacing = style.letterSpacing !== undefined ? style.letterSpacing : 0;
-  if (node.advances && text.length > 0) {
-    const advances = Array.from(node.advances, (v) => Number(v));
+  if (!text) return undefined;
+  if (node.advances) {
+    const rawAdvances = node.advances;
+    let advances;
     let width = 0;
-    for (const a of advances) width += a;
+    if (typeof rawAdvances.length === 'number') {
+      advances = new Array(rawAdvances.length);
+      for (let i = 0; i < rawAdvances.length; i += 1) {
+        const v = Number(rawAdvances[i]);
+        advances[i] = v;
+        width += v;
+      }
+    } else {
+      advances = Array.from(rawAdvances, (v) => Number(v));
+      for (let i = 0; i < advances.length; i += 1) width += advances[i];
+    }
     width = Math.fround(width);
     const lh = resolveLineHeightPx(lineHeight, fontSize, fontSize * 1.2);
     const fm = buildSyntheticFontMetricsForStyle({ fontSize, lineHeight: lh });
@@ -349,11 +365,14 @@ export function makeTextBundleForNode(node, style, textProvider, options = {}) {
     };
     return buildTextBundleFromShaped({ text, advances, fontMetrics: fm, textMetrics: tm }, options.metricsRev || 1);
   }
-  if (!text) return undefined;
   if (textProvider && typeof textProvider.textBundle === 'function') {
     return textProvider.textBundle(text, { fontSize, lineHeight, letterSpacing });
   }
   return undefined;
+}
+
+export function makeTextBundleForNode(node, style, textProvider, options = {}) {
+  return makeTextBundleForNodeInner(node, style, textProvider, options);
 }
 
 /**
@@ -429,7 +448,8 @@ export function buildLayoutModel(input, options = {}) {
   }
 
   const roots = [];
-  for (const n of nodes) {
+  for (let i = 0; i < nodes.length; i += 1) {
+    const n = nodes[i];
     if (n.parentKey === null || n.parentKey === undefined || !byKey.has(n.parentKey) || n.parentKey === n.key) {
       n.parentKey = null;
       roots.push(n);
@@ -442,6 +462,8 @@ export function buildLayoutModel(input, options = {}) {
 
 export function modelToMountDescriptor(model, textProvider) {
   const siblingIndexByParent = new Map();
+  const modelNodes = model.nodes;
+  const modelByKey = model.byKey;
   const indexSiblings = (parentKey, list) => {
     if (!Array.isArray(list) || list.length === 0) return;
     let byKey = siblingIndexByParent.get(parentKey);
@@ -453,21 +475,22 @@ export function modelToMountDescriptor(model, textProvider) {
     }
   };
   indexSiblings(null, model.roots);
-  if (Array.isArray(model.nodes)) {
-    for (const n of model.nodes) {
+  if (Array.isArray(modelNodes)) {
+    for (let i = 0; i < modelNodes.length; i += 1) {
+      const n = modelNodes[i];
       if (n && Array.isArray(n.children) && n.children.length > 0) indexSiblings(n.key, n.children);
     }
   }
-  const siblingIndexFor = (n) => {
-    if (!model.byKey || !model.byKey.has(n.key)) return -1;
-    const parentKey = n.parentKey === null || n.parentKey === undefined ? null : n.parentKey;
-    const effectiveParent = parentKey !== null && !model.byKey.has(parentKey) ? null : parentKey;
-    const byKey = siblingIndexByParent.get(effectiveParent);
-    if (!byKey) return -1;
-    return byKey.has(n.key) ? byKey.get(n.key) : -1;
-  };
-  const nodes = model.nodes.map((n, idx) => {
-    const siblingIndex = siblingIndexFor(n);
+  const nodes = new Array(modelNodes.length);
+  for (let idx = 0; idx < modelNodes.length; idx += 1) {
+    const n = modelNodes[idx];
+    let siblingIndex = -1;
+    if (modelByKey && modelByKey.has(n.key)) {
+      const parentKey = n.parentKey === null || n.parentKey === undefined ? null : n.parentKey;
+      const effectiveParent = parentKey !== null && !modelByKey.has(parentKey) ? null : parentKey;
+      const byKey = siblingIndexByParent.get(effectiveParent);
+      if (byKey) siblingIndex = byKey.has(n.key) ? byKey.get(n.key) : -1;
+    }
     const out = {
       key: n.key,
       parentKey: n.parentKey === undefined ? null : n.parentKey,
@@ -475,14 +498,22 @@ export function modelToMountDescriptor(model, textProvider) {
       tag: n.tag || 'div',
       style: n.style || {},
     };
-    const tb = n.textBundle || (n.text !== undefined && String(n.text).length > 0 ? makeTextBundleForNode(n, n.style || {}, textProvider) : undefined);
+    const tb = n.textBundle || (n.text !== undefined && String(n.text).length > 0 ? makeTextBundleForNodeInner(n, n.style || {}, textProvider, emptyTextBundleOptions()) : undefined);
     if (tb) out.textBundle = tb;
     else if (n.text !== undefined) out.text = String(n.text);
     if (n.advances && !out.textBundle) out.advances = n.advances;
     if (n.intrinsic) out.intrinsic = n.intrinsic;
-    return out;
-  });
+    nodes[idx] = out;
+  }
   return { viewport: { ...model.viewport }, nodes };
+}
+
+let _emptyTextBundleOptions = null;
+function emptyTextBundleOptions() {
+  if (_emptyTextBundleOptions === null) {
+    _emptyTextBundleOptions = Object.freeze({});
+  }
+  return _emptyTextBundleOptions;
 }
 
 function findKeyInSoa(soa, key) {
@@ -496,27 +527,41 @@ export function soaToRectMap(soa, boxCount) {
   const map = new Map();
   if (!soa) return map;
   const count = boxCount !== undefined ? boxCount : soa.boxCount;
+  const nodeKeys = soa.nodeKeys;
+  const xs = soa.x;
+  const ys = soa.y;
+  const ws = soa.w;
+  const hs = soa.h;
+  const contentXs = soa.contentX;
+  const contentYs = soa.contentY;
+  const contentWs = soa.contentW;
+  const contentHs = soa.contentH;
+  const lineCounts = soa.lineCount;
+  const flagsArr = soa.flags;
   for (let i = 0; i < count; i += 1) {
-    const key = soa.nodeKeys[i];
+    const key = nodeKeys[i];
+    const x = Number(xs[i]);
+    const y = Number(ys[i]);
+    const w = Number(ws[i]);
+    const h = Number(hs[i]);
+    const contentX = Number(contentXs ? contentXs[i] : x);
+    const contentY = Number(contentYs ? contentYs[i] : y);
+    const contentW = Number(contentWs ? contentWs[i] : w);
+    const contentH = Number(contentHs ? contentHs[i] : h);
     map.set(key, {
       key,
-      x: Number(soa.x[i]),
-      y: Number(soa.y[i]),
-      w: Number(soa.w[i]),
-      h: Number(soa.h[i]),
-      contentX: Number(soa.contentX ? soa.contentX[i] : soa.x[i]),
-      contentY: Number(soa.contentY ? soa.contentY[i] : soa.y[i]),
-      contentW: Number(soa.contentW ? soa.contentW[i] : soa.w[i]),
-      contentH: Number(soa.contentH ? soa.contentH[i] : soa.h[i]),
-      lineCount: soa.lineCount ? Number(soa.lineCount[i]) : 0,
-      flags: soa.flags ? Number(soa.flags[i]) : 0,
-      rect: [Number(soa.x[i]), Number(soa.y[i]), Number(soa.w[i]), Number(soa.h[i])],
-      contentRect: [
-        Number(soa.contentX ? soa.contentX[i] : soa.x[i]),
-        Number(soa.contentY ? soa.contentY[i] : soa.y[i]),
-        Number(soa.contentW ? soa.contentW[i] : soa.w[i]),
-        Number(soa.contentH ? soa.contentH[i] : soa.h[i]),
-      ],
+      x,
+      y,
+      w,
+      h,
+      contentX,
+      contentY,
+      contentW,
+      contentH,
+      lineCount: lineCounts ? Number(lineCounts[i]) : 0,
+      flags: flagsArr ? Number(flagsArr[i]) : 0,
+      rect: [x, y, w, h],
+      contentRect: [contentX, contentY, contentW, contentH],
     });
   }
   return map;
@@ -555,6 +600,14 @@ export function compareRectMaps(mapA, mapB, tolerancePx = DEFAULT_TOLERANCE_PX, 
   };
 }
 
+function cloneTextBundle(bundle) {
+  if (!bundle) return undefined;
+  return {
+    ...bundle,
+    inline: bundle.inline ? bundle.inline.map((e) => ({ ...e, advances: e.advances ? e.advances.slice() : e.advances })) : null,
+  };
+}
+
 function cloneModel(model) {
   const byKey = new Map();
   const nodes = [];
@@ -563,10 +616,7 @@ function cloneModel(model) {
       ...n,
       style: { ...n.style },
       children: [],
-      textBundle: n.textBundle ? {
-        ...n.textBundle,
-        inline: n.textBundle.inline ? n.textBundle.inline.map((e) => ({ ...e, advances: e.advances ? e.advances.slice() : e.advances })) : null,
-      } : undefined,
+      textBundle: cloneTextBundle(n.textBundle),
     };
     byKey.set(c.key, c);
     nodes.push(c);
@@ -574,10 +624,13 @@ function cloneModel(model) {
   };
   const visit = (n) => {
     const c = cloneNode(n);
-    for (const k of n.children || []) c.children.push(visit(k));
+    const kids = n.children || [];
+    for (let i = 0; i < kids.length; i += 1) c.children.push(visit(kids[i]));
     return c;
   };
-  const roots = (model.roots || []).map(visit);
+  const modelRoots = model.roots || [];
+  const roots = new Array(modelRoots.length);
+  for (let i = 0; i < modelRoots.length; i += 1) roots[i] = visit(modelRoots[i]);
   return { viewport: { ...model.viewport }, nodes, roots, byKey };
 }
 
@@ -585,10 +638,7 @@ function cloneModelNodeForWrite(n) {
   return {
     ...n,
     style: { ...n.style },
-    textBundle: n.textBundle ? {
-      ...n.textBundle,
-      inline: n.textBundle.inline ? n.textBundle.inline.map((e) => ({ ...e, advances: e.advances ? e.advances.slice() : e.advances })) : null,
-    } : undefined,
+    textBundle: cloneTextBundle(n.textBundle),
   };
 }
 
