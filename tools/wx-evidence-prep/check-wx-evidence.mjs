@@ -13,7 +13,9 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { execFileSync } from 'node:child_process';
 
+import { DEFAULT_LIMITS, evaluateWxPackageSizes, inspectWxPackageDir } from '../wx-package-gate/package-gate.mjs';
 import { enumerateWxApiSurface, auditWxStubCompleteness } from './wx-env-audit.mjs';
 import { auditGameCapsuleOverlap } from './capsule-audit.mjs';
 import {
@@ -39,6 +41,7 @@ export const GAME_IDS = Object.freeze([
   'random-dice',
   'sheep-sheep',
 ]);
+export const EXTRA_TOOL_PAGE_IDS = Object.freeze(['switch-lab']);
 
 const VALUE_FLAGS = new Set(['--out', '--games-root']);
 
@@ -66,6 +69,10 @@ export function parseCheckWxEvidenceArgs(argv) {
     if (typeof value !== 'string' || value.length === 0 || (value.startsWith('--') && value !== '--')) {
       throw new Error(`参数 ${flag} 缺少有效取值`);
     }
+    const targetKey = flag === '--out' ? 'out' : 'gamesRoot';
+    if (options[targetKey] !== null) {
+      throw new Error(`参数 ${flag} 重复指定，拒绝后者覆盖前者`);
+    }
     if (flag === '--out') options.out = value;
     else if (flag === '--games-root') options.gamesRoot = value;
   }
@@ -79,7 +86,7 @@ export function usageText() {
     '',
     'Defaults:',
     '  --out         reports/wx-evidence-prep （相对 audit 根）',
-    '  --games-root  AUDIT_GAMES_ROOT 环境变量，其次同级 ../games（主检出），其次默认同级 ../games',
+    '  --games-root  AUDIT_GAMES_ROOT 环境变量，其次同级 ../games；当 Tower worktree 下 ../games 无产物时回退 git-common-dir 主检出 games（只读）',
     '',
     'Outputs:',
     '  wx-evidence-checklist.json + wx-evidence-checklist.md（由工具生成，禁止手改）',
@@ -90,20 +97,138 @@ export function usageText() {
   ].join('\n');
 }
 
-/** 解析游戏根：CLI --games-root > AUDIT_GAMES_ROOT > 同级 ../games。
- *  返回 { dir, source }；dir 为绝对路径（不存在时由调用方标 pending）。 */
-export function resolveGamesRoot(explicit, env = process.env) {
+function hasAnyGameSiteArtifact(gamesDir) {
+  if (!gamesDir || !fs.existsSync(gamesDir)) return false;
+  const probe = [...GAME_IDS, ...EXTRA_TOOL_PAGE_IDS];
+  return probe.some((id) => fs.existsSync(path.join(gamesDir, id, 'site')));
+}
+
+function resolveMainCheckoutGamesDir() {
+  try {
+    const commonDir = execFileSync('git', ['rev-parse', '--path-format=absolute', '--git-common-dir'], {
+      cwd: AUDIT_ROOT, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'],
+    }).trim();
+    if (commonDir) return path.resolve(path.dirname(commonDir), 'games');
+  } catch { /* non-git environment */ }
+  return null;
+}
+
+/** 纯函数：按显式优先级与产物存在性选择游戏根（便于无文件系统副作用单测）。
+ *  CLI --games-root > AUDIT_GAMES_ROOT > sibling ../games（有产物时优先）>
+ *  git-common-dir 主检出 games（sibling 无产物而主检出有产物时回退，标 fallback source）。 */
+export function pickGamesRoot({
+  explicit, envDir, siblingDir, mainCheckoutDir,
+  siblingHasArtifacts = false, mainCheckoutHasArtifacts = false,
+}) {
   if (explicit && String(explicit).trim()) {
     return { dir: path.resolve(String(explicit)), source: 'cli' };
   }
-  if (env && env.AUDIT_GAMES_ROOT && String(env.AUDIT_GAMES_ROOT).trim()) {
-    return { dir: path.resolve(String(env.AUDIT_GAMES_ROOT)), source: 'env AUDIT_GAMES_ROOT' };
+  if (envDir && String(envDir).trim()) {
+    return { dir: path.resolve(String(envDir)), source: 'env AUDIT_GAMES_ROOT' };
   }
-  const sibling = path.resolve(AUDIT_ROOT, '../games');
-  return { dir: sibling, source: 'sibling ../games' };
+  if (siblingDir && (siblingHasArtifacts || !mainCheckoutHasArtifacts)) {
+    return { dir: path.resolve(String(siblingDir)), source: 'sibling ../games' };
+  }
+  if (mainCheckoutDir && mainCheckoutHasArtifacts) {
+    return { dir: path.resolve(String(mainCheckoutDir)), source: 'git-common-dir main-checkout games (fallback: worktree sibling ../games has no site artifacts)' };
+  }
+  return { dir: siblingDir ? path.resolve(String(siblingDir)) : null, source: 'sibling ../games' };
 }
 
-export function buildReport({ gamesRoot, gamesRootSource, generatedAt } = {}) {
+/** 解析游戏根：CLI --games-root > AUDIT_GAMES_ROOT > 同级 ../games（无产物时回退主检出 games）。
+ *  返回 { dir, source }；dir 为绝对路径（不存在时由调用方标 pending）。 */
+export function resolveGamesRoot(explicit, env = process.env) {
+  const siblingDir = path.resolve(AUDIT_ROOT, '../games');
+  const mainCheckoutDir = resolveMainCheckoutGamesDir();
+  return pickGamesRoot({
+    explicit,
+    envDir: env && env.AUDIT_GAMES_ROOT,
+    siblingDir,
+    mainCheckoutDir,
+    siblingHasArtifacts: hasAnyGameSiteArtifact(siblingDir),
+    mainCheckoutHasArtifacts: hasAnyGameSiteArtifact(mainCheckoutDir),
+  });
+}
+
+/** 对游戏根下 9 款游戏 site + switch-lab 工具页 site 做只读包体试算（直接调用
+ *  wx-package-gate 的 inspectWxPackageDir + evaluateWxPackageSizes，阈值恒用 DEFAULT_LIMITS）。
+ *  结果恒标 L1 静态试算层，不冒称 L3 模拟器或 L4 真机分包通过。 */
+export function runPackageTrialForGamesRoot(gamesRoot) {
+  const measureOne = (gameId, scope) => {
+    const siteDir = path.join(gamesRoot, gameId, 'site');
+    let exists = false;
+    try { exists = fs.statSync(siteDir).isDirectory(); } catch { exists = false; }
+    if (!exists) {
+      return {
+        gameId, scope, siteDir, status: 'pending-missing-artifact',
+        evidenceLayer: 'L1-static-web-site-trial', realDeviceVerified: false, simulatorVerified: false,
+        note: 'site 目录不存在，不伪造字节数',
+      };
+    }
+    try {
+      const inspection = inspectWxPackageDir(siteDir);
+      const result = evaluateWxPackageSizes(inspection);
+      return {
+        gameId,
+        scope,
+        siteDir,
+        status: 'measured',
+        manifestFound: Boolean(inspection.manifest),
+        artifactKind: result.artifactKind,
+        evidenceLayer: result.evidenceLayer || 'L1-static-web-site-trial',
+        realDeviceVerified: false,
+        simulatorVerified: false,
+        mainBytes: result.actual.mainBytes,
+        totalBytes: result.actual.totalBytes,
+        pass: result.pass,
+        exitCode: result.exitCode,
+        verdict: result.pass ? 'PASS' : 'FAIL',
+        failures: result.failures.map((f) => ({ code: f.code, bytes: f.bytes ?? null, limitBytes: f.limitBytes ?? null, overBy: f.overBy ?? null, message: f.message })),
+      };
+    } catch (err) {
+      return {
+        gameId, scope, siteDir, status: 'error', pass: false, exitCode: 2,
+        evidenceLayer: 'L1-static-web-site-trial', realDeviceVerified: false, simulatorVerified: false,
+        error: err && err.message ? err.message : String(err),
+        note: '包体目录结构非法或读取失败，判 fail-closed',
+      };
+    }
+  };
+
+  const games = GAME_IDS.map((id) => measureOne(id, 'game'));
+  const extraToolPages = EXTRA_TOOL_PAGE_IDS.map((id) => measureOne(id, 'extra-tool-page'));
+  const measuredGames = games.filter((g) => g.status === 'measured');
+  const failingGameIds = games.filter((g) => g.status !== 'measured' ? false : !g.pass).map((g) => g.gameId);
+  const erroredGameIds = games.filter((g) => g.status === 'error').map((g) => g.gameId);
+  return {
+    evidenceLayer: 'L1-static-web-site-trial',
+    artifactKind: 'Web site directory static trial (games/<id>/site) — not a WX DevTools package',
+    realDeviceVerified: false,
+    simulatorVerified: false,
+    limits: { ...DEFAULT_LIMITS },
+    summary: {
+      requested: GAME_IDS.length,
+      measured: measuredGames.length,
+      pass: measuredGames.filter((g) => g.pass).length,
+      fail: failingGameIds.length + erroredGameIds.length,
+      failingGameIds: [...failingGameIds, ...erroredGameIds],
+      pendingGameIds: games.filter((g) => g.status === 'pending-missing-artifact').map((g) => g.gameId),
+      extraToolPageFailIds: extraToolPages.filter((g) => g.status === 'measured' && !g.pass).map((g) => g.gameId),
+    },
+    games,
+    extraToolPages,
+  };
+}
+
+function currentSourceRevision() {
+  try {
+    return execFileSync('git', ['rev-parse', 'HEAD'], { cwd: AUDIT_ROOT, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }).trim() || null;
+  } catch {
+    return null;
+  }
+}
+
+export function buildReport({ gamesRoot, gamesRootSource = null, generatedAt } = {}) {
   const roots = [
     { label: 'audit/src', dir: path.join(AUDIT_ROOT, 'src') },
     { label: 'audit/crates', dir: path.join(AUDIT_ROOT, 'crates') },
@@ -115,12 +240,16 @@ export function buildReport({ gamesRoot, gamesRootSource, generatedAt } = {}) {
     const siteDir = path.join(gamesRoot, gameId, 'site');
     return auditGameCapsuleOverlap(gameId, siteDir);
   });
+  const packageGateTrial = runPackageTrialForGamesRoot(gamesRoot);
 
   return buildEvidenceChecklist({
     enumeration,
     completeness,
     capsuleAudits,
     gamesRootLabel: describeGamesRootLabel(gamesRoot, AUDIT_ROOT),
+    gamesRootSource: gamesRootSource || null,
+    packageGateTrial,
+    sourceRevision: currentSourceRevision(),
     generatedAt: generatedAt || new Date().toISOString(),
   });
 }
@@ -173,7 +302,8 @@ export function runCli(argv = process.argv.slice(2), streams = {}) {
     stdout.write(`[wx-evidence-prep] capsule candidates=${report.counts.capsuleCandidateCount} pendingGames=${report.counts.capsulePendingGames} gamesRoot=${gamesRoot} (${gamesRootSource})\n`);
     stdout.write(`[wx-evidence-prep] wrote JSON: ${jsonPath}\n`);
     stdout.write(`[wx-evidence-prep] wrote MD  : ${mdPath}\n`);
-    stdout.write('[wx-evidence-prep] L1 离线准备完成：L3/L4 待验项见报告，不含任何真机数字、不冒称通过。\n');
+    stdout.write(`[wx-evidence-prep] packageGateTrial: L1-static-web-site-trial 9-game pass=${report.packageGateTrial.summary.pass} fail=${report.packageGateTrial.summary.fail} pending=${report.packageGateTrial.summary.pendingGameIds.length} extraToolFails=${(report.packageGateTrial.summary.extraToolPageFailIds || []).join(',') || 'none'}（非 L3/L4 结论）\n`);
+    stdout.write('[wx-evidence-prep] L1 离线静态准备完成：L1-mock/L3/L4 运行层均未执行，待验项见报告，不含任何真机数字、不冒称通过。\n');
     return EXIT_OK;
   } catch (err) {
     stderr.write(`[wx-evidence-prep] ERROR: ${err && err.message ? err.message : String(err)}\n`);

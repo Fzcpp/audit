@@ -4,7 +4,7 @@ import { gzipSync } from 'node:zlib';
 import { TextDecoder } from 'node:util';
 import { fileURLToPath } from 'node:url';
 
-import { ZipPackageError, normalizeZipEntryName, parseZipArchive, readZipEntryData } from './zip-reader.mjs';
+import { DEFAULT_MAX_ZIP_UNCOMPRESSED_READ_BYTES, ZipPackageError, normalizeZipEntryName, parseZipArchive, readZipEntryData } from './zip-reader.mjs';
 
 const MiB = 1024 * 1024;
 
@@ -90,7 +90,7 @@ export function normalizeSubpackageRoot(rawRoot, label = 'subpackages[].root') {
   if (rawRoot.includes('\0')) {
     throw new PackageGateError(`${label} 含 NUL 字符`, 'INVALID_ROOT');
   }
-  const slashed = toPosixPath(rawRoot.trim());
+  const slashed = toPosixPath(rawRoot).trim();
   if (!slashed) {
     throw new PackageGateError(`${label} 不能为空字符串（主包无 root，分包 root 必须为非空目录）`, 'INVALID_ROOT');
   }
@@ -116,6 +116,12 @@ export function normalizeSubpackageRoot(rawRoot, label = 'subpackages[].root') {
     }
     if (/[\x00-\x1f\x7f]/.test(seg) || /[<>:"|?*]/.test(seg)) {
       throw new PackageGateError(`${label} 目录名含非法字符：${rawRoot}`, 'INVALID_ROOT');
+    }
+    if (seg.endsWith(' ') || seg.endsWith('.')) {
+      throw new PackageGateError(`${label} 非法目录段（中间段尾随空格或目录段尾随点导致路径歧义）：${rawRoot}`, 'INVALID_ROOT');
+    }
+    if (/^(con|prn|aux|nul|com[1-9]|lpt[1-9])$/i.test(seg)) {
+      throw new PackageGateError(`${label} 目录段为 Windows 保留设备名：${rawRoot}`, 'INVALID_ROOT');
     }
     cleanSegments.push(seg);
   }
@@ -156,8 +162,8 @@ export function parseSubpackages(manifest, { sourceLabel = 'manifest' } = {}) {
     if (item.independent !== undefined && typeof item.independent !== 'boolean') {
       throw new PackageGateError(`${itemLabel}.independent 必须是布尔值（true/false），收到 ${JSON.stringify(item.independent)}`, 'INVALID_MANIFEST');
     }
-    if (item.name !== undefined && typeof item.name !== 'string') {
-      throw new PackageGateError(`${itemLabel}.name 必须是字符串`, 'INVALID_MANIFEST');
+    if (item.name !== undefined && (typeof item.name !== 'string' || item.name.trim().length === 0)) {
+      throw new PackageGateError(`${itemLabel}.name 必须是字符串且非空白`, 'INVALID_MANIFEST');
     }
     for (const prev of roots) {
       if (prev === root) {
@@ -469,18 +475,10 @@ function walkDirectory(absDir, rootDir, outFiles, symlinkEntries) {
   for (const entry of entries) {
     const full = path.join(absDir, entry.name);
     if (entry.isSymbolicLink()) {
-      let targetStat;
-      try {
-        targetStat = fs.statSync(full);
-      } catch {
-        throw new PackageGateError(`目录中包含悬空符号链接（拒绝跳过以免漏算包体）：${full}`, 'UNSAFE_SYMLINK');
-      }
-      if (!targetStat.isFile()) {
-        throw new PackageGateError(`目录中包含指向目录/特殊文件的符号链接，拒绝跟随以防逃逸或死循环：${full}`, 'UNSAFE_SYMLINK');
-      }
-      symlinkEntries.push(toPosixPath(path.relative(rootDir, full)));
-      outFiles.push({ path: toPosixPath(path.relative(rootDir, full)), bytes: targetStat.size });
-      continue;
+      throw new PackageGateError(
+        `目录中包含符号链接/junction 条目（与 ZIP 拒绝符号链接口径一致，拒绝跟随或静默跳过）：${full}`,
+        'UNSAFE_SYMLINK',
+      );
     }
     if (entry.isDirectory()) {
       if (entry.name === '.git') continue;
@@ -576,6 +574,12 @@ export function inspectWxPackageZip(zipPath, options = {}) {
   if (typeof zipPath !== 'string' || !zipPath.trim()) {
     throw new PackageGateError('inspectWxPackageZip 需要非空 zip 文件路径', 'INVALID_ZIP');
   }
+  const maxUncompressedRead = options.maxUncompressedReadBytes !== undefined
+    ? options.maxUncompressedReadBytes
+    : DEFAULT_MAX_ZIP_UNCOMPRESSED_READ_BYTES;
+  if (!Number.isSafeInteger(maxUncompressedRead) || maxUncompressedRead <= 0) {
+    throw new PackageGateError('maxUncompressedReadBytes 必须是正安全整数', 'INVALID_ARGUMENTS');
+  }
   const absZip = path.resolve(zipPath);
   let archive;
   try {
@@ -583,6 +587,15 @@ export function inspectWxPackageZip(zipPath, options = {}) {
   } catch (err) {
     if (err instanceof PackageGateError || err instanceof ZipPackageError) throw err;
     throw new PackageGateError(`读取 ZIP 失败：${err.message}`, err.code || 'INVALID_ZIP');
+  }
+  // 先根据中央目录声明的未压缩字节总和做预算拒绝（不分配对应内存）：
+  // 声明总和 > maxUncompressedRead 时不进入解压循环，直接报结构/输入错误（exit 2），
+  // 防止 600 MiB 级解压炸弹先被全部解压并 base64/gzip 吃满内存后才报 size FAIL。
+  if (archive.uncompressedBytes > maxUncompressedRead) {
+    throw new PackageGateError(
+      `ZIP 声明解压总字节 ${archive.uncompressedBytes} B 超过静态门解压预算上限 ${maxUncompressedRead} B（ZIP_TOTAL_UNCOMPRESSED_LIMIT），拒绝解压防炸弹`,
+      'ZIP_TOTAL_UNCOMPRESSED_LIMIT',
+    );
   }
 
   const findInZip = (relName) => archive.files.find((f) => f.path === relName) || null;
@@ -636,14 +649,21 @@ export function inspectWxPackageZip(zipPath, options = {}) {
   }
 
   let wrapperPrefix = '';
-  if (manifestEntry && !manifestPathFromOption) {
+  if (manifestEntry) {
     const slashIdx = manifestEntry.path.lastIndexOf('/');
-    if (slashIdx > 0) wrapperPrefix = manifestEntry.path.slice(0, slashIdx + 1);
+    const baseName = slashIdx >= 0 ? manifestEntry.path.slice(slashIdx + 1) : manifestEntry.path;
+    const isStandardManifestName = baseName === 'game.json' || baseName === 'app.json';
+    if (!manifestPathFromOption || isStandardManifestName) {
+      if (slashIdx > 0) wrapperPrefix = manifestEntry.path.slice(0, slashIdx + 1);
+    }
   }
 
+  const toPackageRelative = (fullPath) => (
+    wrapperPrefix && fullPath.startsWith(wrapperPrefix) ? fullPath.slice(wrapperPrefix.length) : fullPath
+  );
   let rawFiles = readZipFiles(archive);
   if (wrapperPrefix) {
-    rawFiles = rawFiles.map((f) => ({ path: f.path.slice(wrapperPrefix.length), bytes: f.bytes }));
+    rawFiles = rawFiles.map((f) => ({ path: toPackageRelative(f.path), bytes: f.bytes }));
   }
 
   let manifest = manifestObject;
@@ -667,7 +687,7 @@ export function inspectWxPackageZip(zipPath, options = {}) {
   const bytesCache = new Map();
   const readRawBytes = (relPath) => {
     if (!bytesCache.has(relPath)) {
-      const entry = findInZip(wrapperPrefix ? `${wrapperPrefix}${relPath}` : relPath);
+      const entry = findInZip(wrapperPrefix ? `${wrapperPrefix}${relPath}` : relPath) || findInZip(relPath);
       if (!entry) throw new PackageGateError(`ZIP entry 消失：${relPath}`, 'INVALID_ZIP');
       bytesCache.set(relPath, readZipEntryData(archive, entry));
     }
@@ -724,43 +744,275 @@ export function normalizeLimits(overrides) {
     if (typeof overrides !== 'object' || Array.isArray(overrides)) {
       throw new PackageGateError('limits 覆盖参数必须是对象', 'INVALID_LIMITS');
     }
-    for (const key of Object.keys(DEFAULT_LIMITS)) {
-      if (overrides[key] !== undefined) {
-        const val = overrides[key];
-        if (typeof val !== 'number' || !Number.isSafeInteger(val) || val < 0) {
-          throw new PackageGateError(`limits.${key} 必须是非负安全整数，收到 ${val}`, 'INVALID_LIMITS');
-        }
-        limits[key] = val;
+    for (const key of Object.keys(overrides)) {
+      if (!Object.prototype.hasOwnProperty.call(DEFAULT_LIMITS, key)) {
+        throw new PackageGateError(`limits.${key} 是未知阈值键（仅允许 ${Object.keys(DEFAULT_LIMITS).join('/')}）`, 'INVALID_LIMITS');
       }
+      const val = overrides[key];
+      if (val === undefined) continue;
+      if (typeof val !== 'number' || !Number.isSafeInteger(val) || val < 0) {
+        throw new PackageGateError(`limits.${key} 必须是非负安全整数，收到 ${val}`, 'INVALID_LIMITS');
+      }
+      if (val > DEFAULT_LIMITS[key]) {
+        throw new PackageGateError(
+          `limits.${key}=${val} 试图放宽包体硬门/工程预算上界 ${DEFAULT_LIMITS[key]} B；包体阈值只允许收紧、不允许放宽（docs/07:48-51,542）`,
+          'LIMITS_RELAXATION_FORBIDDEN',
+        );
+      }
+      limits[key] = val;
     }
   }
   return limits;
 }
 
-// 从 JS 源码中提取静态模块引用说明符（require('...') / import ... from '...' / import('...') / export ... from '...'）。
-// 采用纯静态正则扫描匹配模块说明符，绝不执行或求值任何包内代码。
+const REGEX_PRECEDING_KEYWORDS = new Set([
+  'return', 'typeof', 'case', 'in', 'of', 'void', 'delete', 'throw', 'yield',
+  'await', 'else', 'do', 'instanceof', 'new',
+]);
+
+function canStartRegexAfter(prevToken) {
+  if (!prevToken) return true;
+  if (prevToken.type === 'ident') return REGEX_PRECEDING_KEYWORDS.has(prevToken.value);
+  if (prevToken.type === 'num' || prevToken.type === 'str') return false;
+  if (prevToken.type === 'punct') {
+    return prevToken.value !== ')' && prevToken.value !== ']' && prevToken.value !== '}' && prevToken.value !== '++' && prevToken.value !== '--';
+  }
+  return true;
+}
+
+function readQuotedString(source, start) {
+  const quote = source[start];
+  let i = start + 1;
+  let value = '';
+  while (i < source.length) {
+    const ch = source[i];
+    if (ch === '\\') {
+      const next = source[i + 1];
+      if (next === undefined) { i += 1; break; }
+      if (next === 'n') value += '\n';
+      else if (next === 'r') value += '\r';
+      else if (next === 't') value += '\t';
+      else if (next === 'b') value += '\b';
+      else if (next === 'f') value += '\f';
+      else if (next === 'v') value += '\v';
+      else if (next === '\n') { /* 行续接不产生字符 */ }
+      else value += next;
+      i += 2;
+      continue;
+    }
+    if (ch === quote) return { value, end: i + 1, closed: true };
+    if (ch === '\n' || ch === '\r') return { value, end: i, closed: false };
+    value += ch;
+    i += 1;
+  }
+  return { value, end: i, closed: false };
+}
+
+function tokenizeJavaScript(source) {
+  const text = String(source);
+  const tokens = [];
+  const n = text.length;
+  let i = 0;
+
+  const isIdentStart = (ch) => /[A-Za-z_$]/.test(ch);
+  const isIdentPart = (ch) => /[A-Za-z0-9_$]/.test(ch);
+
+  while (i < n) {
+    const ch = text[i];
+    const next = text[i + 1] || '';
+    if (/\s/.test(ch)) { i += 1; continue; }
+    if (ch === '/' && next === '/') {
+      i += 2;
+      while (i < n && text[i] !== '\n') i += 1;
+      continue;
+    }
+    if (ch === '/' && next === '*') {
+      i += 2;
+      while (i < n && !(text[i] === '*' && text[i + 1] === '/')) i += 1;
+      i = Math.min(n, i + 2);
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      const r = readQuotedString(text, i);
+      tokens.push({ type: 'str', value: r.value });
+      i = r.end;
+      continue;
+    }
+    if (ch === '`') {
+      i += 1;
+      let rawText = '';
+      let hasInterp = false;
+      const templateTokens = [];
+      let closed = false;
+      while (i < n) {
+        const c = text[i];
+        if (c === '\\') {
+          rawText += text[i + 1] || '';
+          i += 2;
+          continue;
+        }
+        if (c === '`') { i += 1; closed = true; break; }
+        if (c === '$' && text[i + 1] === '{') {
+          hasInterp = true;
+          if (rawText) { templateTokens.push({ type: 'punct', value: '`' }); rawText = ''; }
+          let depth = 1;
+          const exprStart = i + 2;
+          let j = exprStart;
+          while (j < n && depth > 0) {
+            const cj = text[j];
+            const cjNext = text[j + 1] || '';
+            if (cj === '"' || cj === "'") { j = readQuotedString(text, j).end; continue; }
+            if (cj === '`') {
+              let k = j + 1;
+              while (k < n) {
+                if (text[k] === '\\') { k += 2; continue; }
+                if (text[k] === '`') { k += 1; break; }
+                if (text[k] === '$' && text[k + 1] === '{') {
+                  let d2 = 1;
+                  k += 2;
+                  while (k < n && d2 > 0) {
+                    if (text[k] === '{') d2 += 1;
+                    else if (text[k] === '}') d2 -= 1;
+                    k += 1;
+                  }
+                  continue;
+                }
+                k += 1;
+              }
+              j = k;
+              continue;
+            }
+            if (cj === '/' && cjNext === '/') { while (j < n && text[j] !== '\n') j += 1; continue; }
+            if (cj === '/' && cjNext === '*') {
+              j += 2;
+              while (j < n && !(text[j] === '*' && text[j + 1] === '/')) j += 1;
+              j = Math.min(n, j + 2);
+              continue;
+            }
+            if (cj === '{') depth += 1;
+            else if (cj === '}') depth -= 1;
+            j += 1;
+          }
+          const innerEnd = depth === 0 ? j - 1 : j;
+          templateTokens.push(...tokenizeJavaScript(text.slice(exprStart, innerEnd)));
+          templateTokens.push({ type: 'punct', value: '`' });
+          i = j;
+          continue;
+        }
+        rawText += c;
+        i += 1;
+      }
+      if (!hasInterp && closed) {
+        tokens.push({ type: 'str', value: rawText });
+      } else {
+        tokens.push({ type: 'punct', value: '`' }, ...templateTokens, { type: 'punct', value: '`' });
+      }
+      continue;
+    }
+    if (ch === '/' && canStartRegexAfter(tokens[tokens.length - 1])) {
+      let j = i + 1;
+      let inClass = false;
+      let closedRegex = false;
+      while (j < n) {
+        const cj = text[j];
+        if (cj === '\n' || cj === '\r') break;
+        if (cj === '\\') { j += 2; continue; }
+        if (cj === '[') inClass = true;
+        else if (cj === ']') inClass = false;
+        else if (cj === '/' && !inClass) { closedRegex = true; j += 1; break; }
+        j += 1;
+      }
+      if (closedRegex) {
+        while (j < n && /[A-Za-z]/.test(text[j])) j += 1;
+        tokens.push({ type: 'punct', value: '/regex/' });
+        i = j;
+        continue;
+      }
+    }
+    if (isIdentStart(ch)) {
+      let j = i + 1;
+      while (j < n && isIdentPart(text[j])) j += 1;
+      tokens.push({ type: 'ident', value: text.slice(i, j) });
+      i = j;
+      continue;
+    }
+    if (/[0-9]/.test(ch)) {
+      let j = i + 1;
+      while (j < n && /[0-9A-Fa-fxXoObBn._]/.test(text[j])) j += 1;
+      tokens.push({ type: 'num', value: text.slice(i, j) });
+      i = j;
+      continue;
+    }
+    tokens.push({ type: 'punct', value: ch });
+    i += 1;
+  }
+  return tokens;
+}
+
+function pushUnique(list, value) {
+  if (typeof value === 'string' && value.length > 0 && !list.includes(value)) list.push(value);
+}
+
 export function extractStaticModuleSpecifiers(sourceText) {
-  const text = String(sourceText);
+  const tokens = tokenizeJavaScript(sourceText);
   const specifiers = [];
-  const patterns = [
-    /\brequire\s*\(\s*(['"])([^'"\r\n]+)\1\s*\)/g,
-    /\bimport\s*\(\s*(['"])([^'"\r\n]+)\1\s*\)/g,
-    /\b(?:import|export)\s+(?:[\s\S]*?\s+from\s+)?(['"])([^'"\r\n]+)\1/g,
-    // Template-literal (backtick) forms: import(`../x.js`) / require(`../x.js`) are
-    // valid static specifiers when they contain no ${} interpolation. Interpolated
-    // templates are unresolvable statically and must not be guessed here.
-    /\b(?:require|import)\s*\(\s*`([^`$\r\n]+)`\s*\)/g,
-  ];
-  // Quoted patterns capture the specifier in group 2; the backtick pattern has
-  // a single capture group, so take the last defined group instead of m[2].
-  for (const re of patterns) {
-    let m;
-    while ((m = re.exec(text)) !== null) {
-      const specifier = m[2] !== undefined ? m[2] : m[1];
-      if (typeof specifier === 'string' && specifier.length > 0) specifiers.push(specifier);
+  for (let i = 0; i < tokens.length; i += 1) {
+    const t = tokens[i];
+    if (t.type !== 'ident') continue;
+    const prev = i > 0 ? tokens[i - 1] : null;
+    if (prev && prev.type === 'punct' && (prev.value === '.' || prev.value === '?')) continue;
+
+    if (t.value === 'require') {
+      if (tokens[i + 1]?.value === '(' && tokens[i + 2]?.type === 'str' && tokens[i + 3]?.value === ')') {
+        pushUnique(specifiers, tokens[i + 2].value);
+      }
+      continue;
+    }
+    if (t.value === 'import') {
+      if (tokens[i + 1]?.value === '(' && tokens[i + 2]?.type === 'str') {
+        pushUnique(specifiers, tokens[i + 2].value);
+        continue;
+      }
+      if (tokens[i + 1]?.type === 'str') {
+        pushUnique(specifiers, tokens[i + 1].value);
+        continue;
+      }
+    }
+    if (t.value === 'import' || t.value === 'export') {
+      const limit = Math.min(tokens.length, i + 80);
+      for (let j = i + 1; j < limit; j += 1) {
+        const u = tokens[j];
+        if (u.type === 'punct' && (u.value === ';' || u.value === '=' || u.value === '(' || u.value === ')')) break;
+        if (u.type === 'str' || u.type === 'num') break;
+        if (u.type === 'ident') {
+          if (u.value === 'from' && tokens[j + 1]?.type === 'str') {
+            pushUnique(specifiers, tokens[j + 1].value);
+            break;
+          }
+          if (u.value === 'const' || u.value === 'let' || u.value === 'var' || u.value === 'function'
+            || u.value === 'class' || u.value === 'async' || u.value === 'default') break;
+        }
+      }
     }
   }
-  return [...new Set(specifiers)];
+  return specifiers;
+}
+
+function extractWxResourceSpecifiers(sourceText) {
+  const tokens = tokenizeJavaScript(sourceText);
+  const resources = [];
+  for (let i = 0; i < tokens.length; i += 1) {
+    const t = tokens[i];
+    if (t.type !== 'ident' || (t.value !== 'createImage' && t.value !== 'loadFont')) continue;
+    if (tokens[i + 1]?.value !== '(' || tokens[i + 2]?.type !== 'str') continue;
+    const prev = i > 0 ? tokens[i - 1] : null;
+    if (prev && prev.type === 'punct' && prev.value === '.') {
+      const holder = i >= 2 ? tokens[i - 2] : null;
+      if (!holder || holder.type !== 'ident' || holder.value !== 'wx') continue;
+    }
+    pushUnique(resources, tokens[i + 2].value);
+  }
+  return resources;
 }
 
 function resolveRelativeRef(fromRelFile, specifier) {
@@ -808,6 +1060,18 @@ export function evaluateIndependentReferences(packageFiles, subpackages, options
   for (const sub of independentSubs) {
     const subJs = packageFiles.filter((f) => f.path.startsWith(sub.rootPrefix) && classifyFileKind(f.path) === 'js');
     for (const file of subJs) {
+      if (typeof file.readText !== 'function') {
+        violations.push({
+          code: 'INDEPENDENT_SUBPACKAGE_JS_READ_FAILED',
+          subpackageRoot: sub.root,
+          file: file.path,
+          specifier: null,
+          resolvedTarget: null,
+          targetOwner: null,
+          message: `独立分包 '${sub.root}' 内 JS 文件 ${file.path} 未提供文本读取器，无法核验外部引用，拒绝盲放过`,
+        });
+        continue;
+      }
       if (file.bytes > maxBytesToScan) {
         skippedLargeJsFiles += 1;
         violations.push({
@@ -838,19 +1102,26 @@ export function evaluateIndependentReferences(packageFiles, subpackages, options
       }
       checkedJsFiles += 1;
       const specifiers = extractStaticModuleSpecifiers(text);
-      for (const spec of specifiers) {
-        if (/^(?:node:|wx:|https?:\/\/)/.test(spec)) {
-          if (/^https?:\/\//.test(spec)) {
-            violations.push({
-              code: 'INDEPENDENT_SUBPACKAGE_REMOTE_SCRIPT_REF',
-              subpackageRoot: sub.root,
-              file: file.path,
-              specifier: spec,
-              resolvedTarget: spec,
-              targetOwner: 'remote',
-              message: `独立分包 '${sub.root}' 的 ${file.path} 引用了远程脚本 ${spec}（小游戏 JSVM 禁止远程代码执行）`,
-            });
-          }
+      const resourceSpecifiers = extractWxResourceSpecifiers(text);
+      const seenSpecs = new Set();
+      for (const spec of [...specifiers, ...resourceSpecifiers]) {
+        if (seenSpecs.has(spec)) continue;
+        seenSpecs.add(spec);
+        if (/^(?:node:|wx:)/.test(spec)) continue;
+        if (/^https?:\/\//.test(spec)) {
+          violations.push({
+            code: resourceSpecifiers.includes(spec) && !specifiers.includes(spec)
+              ? 'INDEPENDENT_SUBPACKAGE_REMOTE_RESOURCE_REF'
+              : 'INDEPENDENT_SUBPACKAGE_REMOTE_SCRIPT_REF',
+            subpackageRoot: sub.root,
+            file: file.path,
+            specifier: spec,
+            resolvedTarget: spec,
+            targetOwner: 'remote',
+            message: resourceSpecifiers.includes(spec) && !specifiers.includes(spec)
+              ? `独立分包 '${sub.root}' 的 ${file.path} 引用远程资源 ${spec}（远程图片/字体须经合法域名下载到本地路径并 L3/L4 验证，不能视为包内自包含）`
+              : `独立分包 '${sub.root}' 的 ${file.path} 引用了远程脚本 ${spec}（小游戏 JSVM 禁止远程代码执行）`,
+          });
           continue;
         }
         if (spec.startsWith('/') || spec.startsWith('\\')) {
@@ -865,9 +1136,7 @@ export function evaluateIndependentReferences(packageFiles, subpackages, options
           });
           continue;
         }
-        if (!spec.startsWith('.')) {
-          continue;
-        }
+        if (!spec.startsWith('.')) continue;
         const resolvedBase = resolveRelativeRef(file.path, spec);
         const resolved = fileExistsInPackage(allPaths, resolvedBase) || resolvedBase;
         if (!resolved.startsWith(sub.rootPrefix)) {
@@ -893,7 +1162,7 @@ export function evaluateIndependentReferences(packageFiles, subpackages, options
     checkedJsFiles,
     skippedLargeJsFiles,
     violations,
-    note: '静态扫描 independent 分包内 JS 的 require/import 相对路径引用是否越出本分包 root（docs/07:27,51）',
+    note: '静态扫描 independent 分包内 JS 的 require/import 及 wx.createImage/wx.loadFont 相对路径引用是否越出本分包 root（docs/07:27,51）',
   };
 }
 
@@ -910,9 +1179,24 @@ function attachTextReadersForDir(files, rootDir) {
 // uncompressed divergence on real artifacts). Never used for pass/fail.
 export function estimateGzipBytesForFiles(files, options = {}) {
   const level = options.level !== undefined ? options.level : 9;
+  const maxInputBytes = options.maxTotalInputBytes !== undefined ? options.maxTotalInputBytes : DEFAULT_MAX_ZIP_UNCOMPRESSED_READ_BYTES;
   const byExtension = new Map();
   let total = 0;
   let estimated = 0;
+  let declaredTotal = 0;
+  for (const f of files) {
+    declaredTotal += typeof f.bytes === 'number' ? f.bytes : 0;
+    if (declaredTotal > maxInputBytes) {
+      return {
+        performed: false,
+        estimatedFileCount: 0,
+        method: `gzip level ${level}, per-file, mtime=0 (skipped: exceeds input budget)`,
+        totalGzipBytes: null,
+        byExtension: [],
+        note: `Not performed: package uncompressed bytes (${declaredTotal} B) exceed gzip trial estimate input limit (${maxInputBytes} B). Official uncompressed size gates still apply.`,
+      };
+    }
+  }
   for (const f of files) {
     let buf;
     if (typeof f.readBytes === 'function') buf = f.readBytes();
@@ -949,7 +1233,7 @@ export function evaluateWxPackageSizes(input, options = {}) {
   let stats;
   if (inspection && inspection.stats && Array.isArray(inspection.stats.subpackages)) {
     stats = inspection.stats;
-  } else if (inspection && typeof inspection === 'object' && typeof inspection.mainBytes === 'number') {
+  } else if (inspection && typeof inspection === 'object' && typeof inspection.mainBytes === 'number' && Array.isArray(inspection.subpackages)) {
     stats = inspection;
   } else {
     throw new PackageGateError('evaluateWxPackageSizes 需要 inspectWxPackage* 的返回结果（含 stats）', 'INVALID_INPUT');
@@ -1053,9 +1337,21 @@ export function evaluateWxPackageSizes(input, options = {}) {
     }
   }
 
+  const hasIndependentSubs = (stats.subpackages || []).some((s) => s.independent);
   const independentRefs = (Array.isArray(stats.packageFiles) && Array.isArray(stats.subpackageConfigs))
     ? evaluateIndependentReferences(stats.packageFiles, stats.subpackageConfigs)
     : { performed: false, checkedSubpackages: 0, checkedJsFiles: 0, skippedLargeJsFiles: 0, violations: [], note: '无文件清单，未扫描' };
+  if (hasIndependentSubs && !independentRefs.performed) {
+    failures.push({
+      kind: 'independent-subpackage-reference',
+      code: 'INDEPENDENT_SUBPACKAGE_SCAN_NOT_PERFORMED',
+      root: null,
+      name: 'independent-subpackages',
+      message: '声明了独立分包（independent: true）但自包含引用扫描未能执行（缺少可读文件文本，如纯 {path,bytes} 清单输入）；独立分包不得依赖主包/其他分包的 JS 与资源（docs/07:27,51），拒绝盲判 PASS',
+      severity: 'fail',
+      ruleSource: 'official-independent-subpackage-self-containment (docs/07:27, docs/07:51)',
+    });
+  }
   for (const v of independentRefs.violations) {
     failures.push({
       kind: 'independent-subpackage-reference',
@@ -1071,10 +1367,24 @@ export function evaluateWxPackageSizes(input, options = {}) {
     });
   }
 
+  const symlinkEntries = Array.isArray(inspection.symlinkEntries) ? inspection.symlinkEntries : [];
+  if (symlinkEntries.length > 0) {
+    failures.push({
+      kind: 'package-structure',
+      code: 'PACKAGE_CONTAINS_SYMLINKS',
+      root: null,
+      name: 'package',
+      message: `包内包含 ${symlinkEntries.length} 个符号链接条目（${symlinkEntries.slice(0, 5).join(', ')}），与 ZIP 口径一致拒绝符号链接`,
+      severity: 'fail',
+      ruleSource: 'wx-package-gate structure policy (align with zip-reader symlink rejection)',
+    });
+  }
+
   const subpackageResults = allSubResults.filter((s) => !s.independent);
   const independentResults = allSubResults.filter((s) => {
     if (!s.independent) return false;
-    if (independentRefs.violations.some((v) => v.subpackageRoot === s.root)) {
+    if (independentRefs.violations.some((v) => v.subpackageRoot === s.root)
+      || (independentRefs.performed === false)) {
       s.pass = false;
     }
     return true;
@@ -1101,11 +1411,32 @@ export function evaluateWxPackageSizes(input, options = {}) {
     overBy: Math.max(0, stats.totalBytes - limits.totalBytes),
   };
 
+  const manifestInfo = inspection.manifest || null;
+  const hasWebEntrypoint = Array.isArray(stats.packageFiles)
+    && stats.packageFiles.some((f) => /(?:^|\/)(?:game|index)\.html$/i.test(f.path));
+  const isWebSiteTrial = !manifestInfo && (hasWebEntrypoint || sourceTypeIsWebDir(inspection.source));
+  const artifactKind = manifestInfo
+    ? 'wx-manifest-attributed'
+    : (isWebSiteTrial ? 'web-site-trial-estimate' : 'manifestless-directory-or-files');
+  const evidenceLayer = isWebSiteTrial
+    ? 'L1-static-web-site-trial'
+    : 'L1-static-file-bytes-only';
+  const attributionNote = isWebSiteTrial
+    ? '被检查对象为无 game.json/app.json 的 Web site 产物，全部文件默认计入主包：PASS 仅为 Web site 静态字节试算（L1-static），不构成 L3 模拟器或 L4 真机分包门通过。'
+    : (manifestInfo
+      ? '按 game.json/app.json 声明的 subpackages root 做静态未压缩字节归属（L1-static）；未在微信开发者工具模拟器（L3）或真机（L4）验证分包加载。'
+      : '无 manifest 的文件清单静态字节汇总（L1-static）；不构成 L3 模拟器或 L4 真机结论。');
+
   return {
     schemaVersion: PACKAGE_GATE_SCHEMA_VERSION,
     pass: failures.length === 0,
     exitCode: failures.length === 0 ? 0 : 1,
     source: inspection.source || null,
+    artifactKind,
+    evidenceLayer,
+    realDeviceVerified: false,
+    simulatorVerified: false,
+    attributionNote,
     limits: { ...limits },
     warningThresholds: { ...warningThresholds },
     actual: {
@@ -1121,9 +1452,9 @@ export function evaluateWxPackageSizes(input, options = {}) {
     failures,
     warnings,
     independentReferences: independentRefs,
-    symlinkEntries: inspection.symlinkEntries || [],
+    symlinkEntries,
     zipMeta: inspection.zipMeta || null,
-    manifestInfo: inspection.manifest || null,
+    manifestInfo,
     breakdown: {
       fileCount: stats.totalFileCount,
       main: stats.main,
@@ -1171,6 +1502,10 @@ export function evaluateWxPackageSizes(input, options = {}) {
   };
 }
 
+function sourceTypeIsWebDir(source) {
+  return Boolean(source && source.type === 'dir');
+}
+
 export function runPackageGate({ dir, zip, manifest, limits, topFilesLimit } = {}) {
   if (dir && zip) {
     throw new PackageGateError('--dir 与 --zip 互斥，请只指定一种输入来源', 'INVALID_ARGUMENTS');
@@ -1178,10 +1513,11 @@ export function runPackageGate({ dir, zip, manifest, limits, topFilesLimit } = {
   if (!dir && !zip) {
     throw new PackageGateError('必须指定 --dir <目录> 或 --zip <zip路径>', 'INVALID_ARGUMENTS');
   }
+  const normalizedLimits = normalizeLimits(limits);
   const inspection = dir
     ? inspectWxPackageDir(dir, { manifest })
     : inspectWxPackageZip(zip, { manifest });
-  return evaluateWxPackageSizes(inspection, { limits, topFilesLimit });
+  return evaluateWxPackageSizes(inspection, { limits: normalizedLimits, topFilesLimit });
 }
 
 function formatBytes(bytes) {
@@ -1194,6 +1530,10 @@ export function formatPackageGateReport(result) {
   lines.push(`[wx-package-gate] schema=${result.schemaVersion} verdict=${result.pass ? 'PASS' : 'FAIL'} exitCode=${result.exitCode}`);
   if (result.source) {
     lines.push(`  source: ${result.source.type} ${result.source.path || ''}`.trimEnd());
+  }
+  if (result.evidenceLayer) {
+    lines.push(`  evidence layer: ${result.evidenceLayer} (artifactKind=${result.artifactKind || 'unknown'}; realDeviceVerified=${result.realDeviceVerified === true}; simulatorVerified=${result.simulatorVerified === true})`);
+    if (result.attributionNote) lines.push(`  attribution: ${result.attributionNote}`);
   }
   lines.push('  rules (docs/07:48-51,542; docs/06:349):');
   lines.push(`    main limit        : ${formatBytes(result.limits.mainBytes)} (official, 4 MiB)`);
@@ -1257,7 +1597,9 @@ export function formatPackageGateReport(result) {
   return lines.join('\n');
 }
 
-export function resolveCliExitCode() {
+export function resolveCliExitCode(result) {
+  if (!result || result.pass === false || (typeof result.exitCode === 'number' && result.exitCode !== 0)) return 1;
+  if (result.pass === true && result.exitCode === 0) return 0;
   return 2;
 }
 

@@ -24,10 +24,12 @@ import fs from 'node:fs';
 import path from 'node:path';
 
 /** typora wx-smoke mock 的 window.wx 字面量中定义的 API（只读抄录自
- *  typora-wt-audit/tools/wx-smoke.mjs:58-98，基线 c8b2f04）。未在 mock 中
- *  定义的官方 API（如 wx.loadFont、wx.getTextLineHeight、wx.loadSubpackage、
- *  wx.downloadFile、wx.getMenuButtonBoundingClientRect、wx.onWindowResize 等）
- *  在 mock 下为 undefined，归类时标 missingFromMock。 */
+ *  typora-wt-audit/tools/wx-smoke.mjs:58-99，基线 c8b2f04）。该字面量顶层
+ *  实际共 17 个方法，没有 wx 键（window.wx = { ... } 的键名本身是 wx，对象内
+ *  并不存在 wx.wx 方法）。未在 mock 中定义的官方 API（如 wx.loadFont、
+ *  wx.getTextLineHeight、wx.loadSubpackage、wx.downloadFile、
+ *  wx.getMenuButtonBoundingClientRect、wx.onWindowResize 等）在 mock 下为
+ *  undefined，归类时标 missingFromMock。 */
 export const WX_SMOKE_MOCK_APIS = Object.freeze([
   'canvasToTempFilePath',
   'createCanvas',
@@ -46,7 +48,6 @@ export const WX_SMOKE_MOCK_APIS = Object.freeze([
   'removeStorageSync',
   'request',
   'setStorageSync',
-  'wx',
 ]);
 
 /** mock 里存在但行为与真机有本质差异、不可据此宣称真机可用的 API（docs/07 §8.2 L1）。 */
@@ -54,7 +55,7 @@ export const MOCK_DIVERGENT_APIS = Object.freeze({
   createCanvas: 'mock 返回真实浏览器 canvas 并 append 到 DOM，恒支持 WebGL2；真机首调才上屏、此后均为离屏（docs/07:34）',
   createImage: 'mock 返回浏览器 new Image()，支持任意相对路径/SVG/WebP；真机分包相对路径报 RET_NOT_EXISTS、URL 编码 SVG 被当文件路径、WebP 不认（docs/07:255-264）',
   getFileSystemManager: 'mock 用同步 XHR 读 HTTP 服务，能读 .js 且无 permission denied；真机包内 .js FS 读取被拒绝（docs/07:92）',
-  getSystemInfoSync: 'mock 写死 pixelRatio:1, platform:\'devtools\', benchmarkLevel:30，无 safeArea/statusBarHeight/screen 系列字段（docs/07:449）',
+  getSystemInfoSync: 'mock 写死 pixelRatio:1, platform:\'devtools\', benchmarkLevel:30，有 windowWidth/windowHeight/screenWidth/screenHeight 但无 safeArea/statusBarHeight 字段（docs/07:449, wx-smoke.mjs:61）',
   request: 'mock 走浏览器 fetch，无真实网络、无 downloadFile 合法域名校验（docs/07:36）',
 });
 
@@ -76,21 +77,8 @@ const WX_BRACKET_RE = /\bwx(?:\?\.)?\s*\[\s*(['"])([A-Za-z_$][A-Za-z0-9_$]*)\1\s
  *  避免新调用静默消失（M128 R1 P2-1）。注：本正则仅作形态文献，扫描实现用
  *  wx[...] 掩码定位 + globalThis['wx'] 原始定位两步（见 scanWxApiUsages）。 */
 /** `const w = globalThis.wx`（或 window.wx/self.wx/global.wx）本地别名引入。 */
-const WX_ALIAS_DECL_RE = /\b(?:const|let|var)\s+([A-Za-z_$][A-Za-z0-9_$]*)\s*=\s*(?:globalThis|window|self|global)\.wx\b/g;
+const WX_ALIAS_DECL_RE = /\b(?:const|let|var)\s+([A-Za-z_$][A-Za-z0-9_$]*)\s*=\s*(?:(?:globalThis|window|self|global)(?:\.wx\b|\s*\[\s*(['"])wx\2\s*\]))/g;
 const WX_GLOBAL_RE = /\bWXWebAssembly\b/g;
-const GUARD_PATTERNS = [
-  /typeof\s+wx\s*!==\s*['"]undefined['"]/,
-  /typeof\s+WXWebAssembly\s*!==\s*['"]undefined['"]/,
-  /typeof\s+wx\.[A-Za-z_$][A-Za-z0-9_$]*\s*[!=]==?\s*['"]function['"]/,
-  /typeof\s+WXWebAssembly\s*[!=]==?\s*['"]function['"]/,
-  /\bwx\s*\?\./,
-  /\bwx\s*\?\.?/,
-  /\bWXWebAssembly\s*\?\./,
-  /\bWXWebAssembly\s*\?\.?/,
-  /globalThis\.wx\b.*\|\|/,
-  /g\.wx\b.*\|\|/,
-  /g\.WXWebAssembly\b.*\|\|/,
-];
 
 const DEFAULT_SCAN_EXTENSIONS = ['.js', '.mjs', '.cjs', '.rs'];
 const DEFAULT_SKIP_DIRS = new Set(['node_modules', '.git', 'target', 'dist', 'out', 'verify-output']);
@@ -100,102 +88,178 @@ const DEFAULT_SKIP_DIRS = new Set(['node_modules', '.git', 'target', 'dist', 'ou
  *  模板字面量取例外：`` `...${expr}...` `` 插值表达式是真实可执行代码，同样枚举 wx
  *  调用（如 `` `${wx.loadFont('a')}` ``）；模板文本部分仍掩码，插值内嵌套模板/
  *  字符串/注释递归掩码（M128 R1 P2-1）。 */
+const REGEX_PREV_KEYWORDS = new Set([
+  'return', 'typeof', 'case', 'in', 'of', 'void', 'delete', 'throw', 'yield',
+  'await', 'else', 'do', 'instanceof', 'new',
+]);
+
+function regexAllowedAfterToken(prev) {
+  if (!prev) return true;
+  if (prev.kind === 'ident') return REGEX_PREV_KEYWORDS.has(prev.value);
+  if (prev.kind === 'num' || prev.kind === 'str') return false;
+  if (prev.kind === 'punct') {
+    return prev.value !== ')' && prev.value !== ']' && prev.value !== '}' && prev.value !== '++' && prev.value !== '--';
+  }
+  return true;
+}
+
 export function maskStringsAndComments(source) {
-  const chars = String(source).split('');
+  const src = String(source);
+  const chars = src.split('');
   const n = chars.length;
   const blank = (from, to) => {
     for (let i = from; i < to && i < n; i += 1) {
       if (chars[i] !== '\n' && chars[i] !== '\r') chars[i] = ' ';
     }
   };
-  // 掩码一段普通字符串（' / " / ` 非插值段），返回结束下标（越过闭合引号）；
-  // 模板字面量在遇到 ${ 时停在 $ 处交由外层递归处理插值表达式。
-  function scanQuoted(start, quote) {
+
+  // 扫描一段普通引号字符串（' 或 "），涂白整段，返回越过闭合引号的下标。
+  function scanSimpleQuote(start) {
+    const quote = src[start];
     let j = start + 1;
     while (j < n) {
-      if (chars[j] === '\\') { j += 2; continue; }
-      if (quote === '`' && chars[j] === '$' && chars[j + 1] === '{') return j;
-      if (chars[j] === quote) { j += 1; break; }
-      if (quote !== '`' && chars[j] === '\n') break;
+      if (src[j] === '\\') { j += 2; continue; }
+      if (src[j] === quote) { j += 1; break; }
+      if (src[j] === '\n' || src[j] === '\r') break;
+      j += 1;
+    }
+    blank(start, j);
+    return j;
+  }
+
+  // 扫描模板字面量（从 ` 开始）：涂白反引号与所有模板文本；遇到 ${ 时保留插值内部代码
+  // （递归走 code loop），只涂白 ${ 与匹配的 } 外壳。返回越过闭合反引号的下标。
+  function scanTemplate(start) {
+    let j = start;
+    blank(j, j + 1);
+    j += 1;
+    while (j < n) {
+      const ch = src[j];
+      if (ch === '\\') {
+        blank(j, Math.min(n, j + 2));
+        j += 2;
+        continue;
+      }
+      if (ch === '`') {
+        blank(j, j + 1);
+        return j + 1;
+      }
+      if (ch === '$' && src[j + 1] === '{') {
+        blank(j, j + 2);
+        j = scanCodeSegment(j + 2, true);
+        continue;
+      }
+      if (ch !== '\n' && ch !== '\r') chars[j] = ' ';
       j += 1;
     }
     return j;
   }
-  // 扫描 ${ ... } 插值内代码（花括号深度匹配，字符串/注释/嵌套模板照常掩码），
-  // 返回 ${ 的匹配 } 之后下标；插值外壳 ${ 与 } 本身掩码，内部代码保留。
-  function scanInterpolation(start) {
-    let depth = 1;
-    let j = start + 2;
-    while (j < n && depth > 0) {
-      const ch = chars[j];
-      const next = chars[j + 1] || '';
-      if (ch === '/' && next === '/') {
-        let k = j + 2;
-        while (k < n && chars[k] !== '\n') k += 1;
-        blank(j, k);
-        j = k;
-      } else if (ch === '/' && next === '*') {
-        let k = j + 2;
-        while (k < n && !(chars[k] === '*' && chars[k + 1] === '/')) k += 1;
-        k = Math.min(n, k + 2);
-        blank(j, k);
-        j = k;
-      } else if (ch === "'" || ch === '"' || ch === '`') {
-        const segEnd = scanQuoted(j, ch);
-        blank(j, segEnd);
-        j = segEnd;
-        if (segEnd < n && chars[j] === '$' && chars[j + 1] === '{') j = scanInterpolation(j);
-      } else if (ch === '{') {
-        depth += 1;
+
+  function scanRegexLiteral(start) {
+    let j = start + 1;
+    let inClass = false;
+    while (j < n) {
+      const ch = src[j];
+      if (ch === '\n' || ch === '\r') return null;
+      if (ch === '\\') { j += 2; continue; }
+      if (ch === '[') inClass = true;
+      else if (ch === ']') inClass = false;
+      else if (ch === '/' && !inClass) {
         j += 1;
-      } else if (ch === '}') {
-        depth -= 1;
-        j += 1;
-      } else {
-        j += 1;
+        while (j < n && /[A-Za-z]/.test(src[j])) j += 1;
+        blank(start, j);
+        return j;
       }
+      j += 1;
     }
-    blank(start, start + 2);
-    if (j > start && chars[j - 1] === '}') blank(j - 1, j);
-    return j;
+    return null;
   }
-  let i = 0;
-  while (i < n) {
-    const ch = chars[i];
-    const next = chars[i + 1] || '';
-    if (ch === '/' && next === '/') {
-      let j = i + 2;
-      while (j < n && chars[j] !== '\n') j += 1;
-      blank(i, j);
-      i = j;
-    } else if (ch === '/' && next === '*') {
-      let j = i + 2;
-      while (j < n && !(chars[j] === '*' && chars[j + 1] === '/')) j += 1;
-      j = Math.min(n, j + 2);
-      blank(i, j);
-      i = j;
-    } else if (ch === "'" || ch === '"') {
-      const segEnd = scanQuoted(i, ch);
-      blank(i, segEnd);
-      i = segEnd;
-    } else if (ch === '`') {
-      // 模板字面量：文本段掩码，${} 插值内部代码保留（真实可执行代码）。
-      let j = i;
-      while (j < n) {
-        const segEnd = scanQuoted(j, '`');
-        blank(j, segEnd);
-        j = segEnd;
-        if (j < n && chars[j] === '$' && chars[j + 1] === '{') {
-          j = scanInterpolation(j);
-        } else {
-          break;
+
+  // 代码段扫描：遇到 ' / " / ` / 注释 / 正则 就地掩码；当 stopAtBrace 为 true 时，
+  // 在匹配的外层 } 处涂白该 } 并返回（用于模板 ${ ... } 插值内部）。
+  function scanCodeSegment(from, stopAtBrace) {
+    let braceDepth = 0;
+    let prev = null;
+    let i = from;
+    while (i < n) {
+      const ch = src[i];
+      const next = src[i + 1] || '';
+      if (/\s/.test(ch)) { i += 1; continue; }
+      if (ch === '/' && next === '/') {
+        let k = i + 2;
+        while (k < n && src[k] !== '\n') k += 1;
+        blank(i, k);
+        i = k;
+        continue;
+      }
+      if (ch === '/' && next === '*') {
+        let k = i + 2;
+        while (k < n && !(src[k] === '*' && src[k + 1] === '/')) k += 1;
+        k = Math.min(n, k + 2);
+        blank(i, k);
+        i = k;
+        continue;
+      }
+      if (ch === "'" || ch === '"') {
+        i = scanSimpleQuote(i);
+        prev = { kind: 'str' };
+        continue;
+      }
+      if (ch === '`') {
+        i = scanTemplate(i);
+        prev = { kind: 'str' };
+        continue;
+      }
+      if (ch === '/' && regexAllowedAfterToken(prev)) {
+        const afterRe = scanRegexLiteral(i);
+        if (afterRe !== null) {
+          i = afterRe;
+          prev = { kind: 'str' };
+          continue;
         }
       }
-      i = j;
-    } else {
+      if (/[A-Za-z_$]/.test(ch)) {
+        let k = i + 1;
+        while (k < n && /[A-Za-z0-9_$]/.test(src[k])) k += 1;
+        prev = { kind: 'ident', value: src.slice(i, k) };
+        i = k;
+        continue;
+      }
+      if (/[0-9]/.test(ch)) {
+        let k = i + 1;
+        while (k < n && /[0-9A-Za-z._]/.test(src[k])) k += 1;
+        prev = { kind: 'num' };
+        i = k;
+        continue;
+      }
+      if (ch === '{') {
+        braceDepth += 1;
+        prev = { kind: 'punct', value: '{' };
+        i += 1;
+        continue;
+      }
+      if (ch === '}') {
+        if (stopAtBrace && braceDepth === 0) {
+          blank(i, i + 1);
+          return i + 1;
+        }
+        if (braceDepth > 0) braceDepth -= 1;
+        prev = { kind: 'punct', value: '}' };
+        i += 1;
+        continue;
+      }
+      if ((ch === '+' || ch === '-') && next === ch) {
+        prev = { kind: 'punct', value: ch + ch };
+        i += 2;
+        continue;
+      }
+      prev = { kind: 'punct', value: ch };
       i += 1;
     }
+    return i;
   }
+
+  scanCodeSegment(0, false);
   return chars.join('');
 }
 
@@ -232,50 +296,98 @@ function lineSnippet(source, lineStarts, line) {
   return text.length > 240 ? `${text.slice(0, 240)}...` : text;
 }
 
-/** 判断某个 wx.<api> 匹配附近是否存在守卫（typeof / ?. / || 回退）。
- *  判定窗口：调用点前 3 行行首 → 调用后 80 字符（不越本行尾），窗口内守卫
- *  命中必须同时满足：
- *  - 守卫在调用点之前（``if (typeof wx...) wx.loadFont()`` 形态；守卫在调用
- *    之后不产生运行时保护，本函数不认）。例外：内嵌守卫形态（`wx?.api()` /
- *    `typeof wx.api === 'function'` / `globalThis.wx || ...`）的命中跨越或
- *    紧贴调用点本身，不要求严格在前，仍算守卫；
- *  - 守卫命中与调用点之间无语句终止符 `;`（同行与跨行统一：前序语句的守卫
- *    不泄漏到后序裸调用，如 `if (typeof wx !== 'undefined') {} ; wx.createCanvas();`
- *    同行两语句中裸调用不再误标 guarded，M128 R1 P2-2）。
- *  守卫模式含字符串字面量（'undefined'/'function'），掩码文本里已被空格化，
- *  故同时在掩码窗口与原始窗口匹配（原始窗口仅用于守卫判定，调用点本身
- *  只在掩码文本上枚举，不会引入字符串误报）。 */
-function findGuardContext(maskedSource, rawSource, lineStarts, matchIndex, matchLength) {
-  const { line } = locateOffset(lineStarts, matchIndex);
-  let lineEnd = matchIndex;
-  while (lineEnd < rawSource.length && rawSource[lineEnd] !== '\n' && rawSource[lineEnd] !== '\r') lineEnd += 1;
-  const windowTo = Math.min(lineEnd, matchIndex + matchLength + 80);
-  const fromLine = Math.max(1, line - 3);
-  const from = lineStarts[fromLine - 1] || 0;
-  const matchInWindow = matchIndex - from;
-  const matchSpan = Math.max(1, matchLength);
-  const windows = [
-    maskedSource.slice(from, windowTo),
-    rawSource.slice(from, windowTo),
-  ];
-  for (const pattern of GUARD_PATTERNS) {
-    const globalRe = new RegExp(pattern.source, 'g');
-    for (const text of windows) {
-      globalRe.lastIndex = 0;
-      let gm;
-      while ((gm = globalRe.exec(text)) !== null) {
-        const hitStart = gm.index;
-        const hitEnd = gm.index + gm[0].length;
-        if (hitStart >= matchInWindow + matchSpan) {
-          // 守卫命中完全在调用点之后：不认（调用先执行，守卫不产生保护）。
-          continue;
-        }
-        const betweenStart = Math.min(hitEnd, matchInWindow);
-        const between = text.slice(betweenStart, matchInWindow);
-        if (!between.includes(';')) return pattern.source;
-        if (gm[0].length === 0) break;
-      }
+// 守卫判定只在掩码源码上进行（注释/字符串内的 typeof 文本已涂白，不会伪造守卫）；
+// 内嵌守卫（wx?.api()、WXWebAssembly?.x）直接检查匹配点自身；
+// 前置 typeof 守卫要求：(a) 位于包含调用点的同一个未闭合花括号块（或函数/if 条件）内；
+// (b) typeof 检查的目标与调用的全局/属性一致（检查 wx.a 不能保护 wx.b）；
+// (c) 守卫与调用点之间没有语句终止分号或闭合花括号 `}`；
+// (d) 比较方向必须是防护方向：`!==`/`!=` 比较 `undefined`（缺失才跳过），
+//     或 `===`/`==` 比较 `function`（存在才进入）；反向比较（`=== undefined`、
+//     `!== function`）不产生运行时保护，不得计为 guarded。
+const TYPEOF_GUARD_RE = /\btypeof\s+(wx|WXWebAssembly)(?:\s*\.\s*([A-Za-z_$][A-Za-z0-9_$]*))?\s*(!==|!=|===|==)\s*(undefined|function)\b/g;
+
+function isProtectiveTypeofComparison(operator, compared) {
+  if (operator === '!==' || operator === '!=') return compared === 'undefined';
+  if (operator === '===' || operator === '==') return compared === 'function';
+  return false;
+}
+
+// 在掩码文本基础上仅回填值恰为 'undefined' 或 'function' 的字符串字面量内容（引号仍留空格），
+// 使 typeof 守卫正则可识别字面量比较，而普通字符串/注释里的 `typeof wx...` 文本仍被掩码。
+function buildGuardComparableText(source, masked) {
+  const chars = masked.split('');
+  const re = /(['"])(undefined|function)\1/g;
+  let m;
+  while ((m = re.exec(source)) !== null) {
+    const contentStart = m.index + 1;
+    const contentEnd = contentStart + m[2].length;
+    // 确认该段在 masked 里确实是被掩码的字符串内容（首字符是空格而非代码）
+    if (masked[contentStart] === ' ') {
+      for (let i = contentStart; i < contentEnd; i += 1) chars[i] = source[i];
     }
+  }
+  return chars.join('');
+}
+
+function findEnclosingBraces(masked, matchIndex) {
+  const stack = [];
+  for (let i = 0; i < matchIndex; i += 1) {
+    const ch = masked[i];
+    if (ch === '{') stack.push(i);
+    else if (ch === '}') stack.pop();
+  }
+  return stack;
+}
+
+function findGuardContext(guardText, api, matchIndex, matchLength) {
+  const matchEnd = matchIndex + Math.max(1, matchLength);
+  const head = guardText.slice(matchIndex, matchEnd);
+
+  // 1) 调用点自身的 ?. 可选链守卫（wx?.api、WXWebAssembly?.x）恒受保护。
+  if (/^(?:wx|WXWebAssembly)\?\./.test(head)) return 'optional-chaining';
+
+  const openBraces = findEnclosingBraces(guardText, matchIndex);
+
+  // 2) 当前语句中 `g.WXWebAssembly || ...` / `globalThis.wx || ...` 形式的回退守卫。
+  let stmtStart = matchIndex;
+  while (stmtStart > 0) {
+    const c = guardText[stmtStart - 1];
+    if (c === ';' || c === '{' || c === '}') break;
+    stmtStart -= 1;
+  }
+  let stmtEnd = matchEnd;
+  while (stmtEnd < guardText.length && guardText[stmtEnd] !== ';' && guardText[stmtEnd] !== '\n') stmtEnd += 1;
+  const currentStmt = guardText.slice(stmtStart, stmtEnd);
+  if (/\b(?:globalThis\.)?wx\s*\|\|/.test(currentStmt)
+    || /\b(?:g\.)?WXWebAssembly\s*\|\|/.test(currentStmt)) {
+    return 'fallback-or';
+  }
+
+  // 3) typeof 前置守卫：要求与本次调用目标（WXWebAssembly 全局或 wx.<api>）匹配，
+  //    且守卫与调用之间未跨越语句结束 `;` 或已闭合块 `}`。
+  TYPEOF_GUARD_RE.lastIndex = 0;
+  let m;
+  while ((m = TYPEOF_GUARD_RE.exec(guardText)) !== null) {
+    const gEnd = m.index + m[0].length;
+    if (m.index >= matchIndex) break;
+    const holder = m[1];
+    const prop = m[2] || null;
+    if (!isProtectiveTypeofComparison(m[3], m[4])) continue;
+
+    if (holder === 'WXWebAssembly' && api !== 'WXWebAssembly') continue;
+    if (holder === 'wx' && api === 'WXWebAssembly') continue;
+    if (holder === 'wx' && prop && prop !== api) continue;
+
+    const between = guardText.slice(gEnd, matchIndex);
+    if (/[;}]/.test(between)) continue;
+
+    if (between.includes('{')) {
+      if (!(openBraces.length > 0 && openBraces[openBraces.length - 1] > gEnd)) continue;
+      const lastOpenInBetween = between.lastIndexOf('{');
+      const innerBetween = between.slice(lastOpenInBetween + 1);
+      if (/[;{}]/.test(innerBetween)) continue;
+    }
+    return 'typeof-guard';
   }
   return null;
 }
@@ -311,6 +423,7 @@ function isBareWxGlobal(masked, offset) {
 export function scanWxApiUsages(sourceText, fileLabel = '<input>', options = {}) {
   const source = String(sourceText);
   const masked = maskStringsAndComments(source);
+  const guardText = buildGuardComparableText(source, masked);
   const lineStarts = computeLineStarts(source);
   const hits = [];
   const seen = new Set();
@@ -323,7 +436,7 @@ export function scanWxApiUsages(sourceText, fileLabel = '<input>', options = {})
     const span = kind === 'wx-dynamic' ? 1 : (matchLength || (api.length + 3));
     const guard = (options.ignoreGuards || kind === 'wx-dynamic')
       ? null
-      : findGuardContext(masked, source, lineStarts, index, span);
+      : findGuardContext(guardText, api, index, span);
     hits.push({
       kind,
       api,
@@ -339,7 +452,8 @@ export function scanWxApiUsages(sourceText, fileLabel = '<input>', options = {})
   let m;
   const aliasNames = new Set();
   WX_ALIAS_DECL_RE.lastIndex = 0;
-  while ((m = WX_ALIAS_DECL_RE.exec(masked)) !== null) {
+  while ((m = WX_ALIAS_DECL_RE.exec(source)) !== null) {
+    if (masked[m.index] !== source[m.index]) continue;
     if (m[1] !== 'wx') aliasNames.add(m[1]);
   }
   const escapeAlias = (name) => name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
@@ -426,7 +540,7 @@ export function scanWxApiUsages(sourceText, fileLabel = '<input>', options = {})
       while (j >= 0 && /[A-Za-z0-9_$]/.test(masked[j])) { ident = masked[j] + ident; j -= 1; }
       if (!WX_GLOBAL_HOLDERS.has(ident) && ident !== 'g') continue;
     }
-    pushHit('wxwebassembly-global', 'WXWebAssembly', m.index, 15);
+    pushHit('wxwebassembly-global', 'WXWebAssembly', m.index, m[0].length);
   }
 
   hits.sort((a, b) => a.line - b.line || a.column - b.column || (a.api < b.api ? -1 : a.api > b.api ? 1 : 0));
@@ -435,8 +549,11 @@ export function scanWxApiUsages(sourceText, fileLabel = '<input>', options = {})
 
 /** audit 自有代码里 wx global 的 stub 定义点枚举：在掩码源码里找
  *  `globalThis.wx =` / `window.wx =` / `self.wx =` / `global.wx =` 赋值，
- *  以及对象字面量里的 `name(...)` / `name:` 方法定义（粗粒度静态判据，
- *  结果标 stubKind=assignment|object-literal，供完整性审计复核）。 */
+ *  并在该赋值右侧的 `{ ... }` 对象字面量内（按花括号深度只取该字面量的直接成员，
+ *  不含嵌套对象成员，也不含 `wx.foo()` 调用点）提取 `name(...) {}` / `name: ...`。
+ *  返回 kind 为 'assignment'（整体赋值）或 'object-method'（字面量直接方法/属性）。
+ *  允许 `wx.foo = function...` 形式吗？仅记录整体赋值，成员级 `wx.foo = ...`
+ *  也识别为 `object-assignment` 供 stubbedApis 汇总。 */
 export function scanWxStubDefinitions(sourceText, fileLabel = '<input>') {
   const source = String(sourceText);
   const masked = maskStringsAndComments(source);
@@ -449,10 +566,47 @@ export function scanWxStubDefinitions(sourceText, fileLabel = '<input>') {
   while ((m = assignmentRe.exec(masked)) !== null) {
     const { line, column } = locateOffset(lineStarts, m.index);
     const key = `assignment:${line}:${column}`;
+    if (!seen.has(key)) {
+      seen.add(key);
+      defs.push({
+        kind: 'assignment',
+        file: fileLabel,
+        line,
+        column,
+        snippet: lineSnippet(source, lineStarts, line),
+      });
+    }
+
+    // 找赋值号后紧邻的 `{`（跳过空白）；只在该花括号对象字面量顶层收集成员名。
+    let braceStart = m.index + m[0].length;
+    while (braceStart < masked.length && /\s/.test(masked[braceStart])) braceStart += 1;
+    if (masked[braceStart] !== '{') continue;
+    scanObjectLiteralMembers(masked, braceStart, (name, memberOffset) => {
+      const pos = locateOffset(lineStarts, memberOffset);
+      const memberKey = `method:${name}:${pos.line}:${pos.column}`;
+      if (seen.has(memberKey)) return;
+      seen.add(memberKey);
+      defs.push({
+        kind: 'object-method',
+        api: name,
+        file: fileLabel,
+        line: pos.line,
+        column: pos.column,
+        snippet: lineSnippet(source, lineStarts, pos.line),
+      });
+    });
+  }
+
+  // 成员赋值形式：`wx.loadFont = function...` 或 `globalThis.wx.loadFont = ...`
+  const memberAssignRe = /\b(?:wx|(?:globalThis|window|self|global)\.wx)\.([A-Za-z_$][A-Za-z0-9_$]*)\s*=(?!=)/g;
+  while ((m = memberAssignRe.exec(masked)) !== null) {
+    const { line, column } = locateOffset(lineStarts, m.index);
+    const key = `member-assign:${m[1]}:${line}:${column}`;
     if (seen.has(key)) continue;
     seen.add(key);
     defs.push({
-      kind: 'assignment',
+      kind: 'object-method',
+      api: m[1],
       file: fileLabel,
       line,
       column,
@@ -460,33 +614,68 @@ export function scanWxStubDefinitions(sourceText, fileLabel = '<input>') {
     });
   }
 
-  // 对象字面量方法定义：`name(` 或 `name:` 且 name 是已知 wx API 名。
-  // 仅在文件含 assignment 或 `wx =` 字面量时才把方法名计作 stub 方法，
-  // 避免把普通对象方法误判为 wx stub。
-  const looksLikeWxObject = /(?:globalThis|window|self|global)\.wx\s*=/.test(masked) || /\bwx\s*=\s*\{/.test(masked) || /\bconst\s+wx\s*=\s*\{/.test(masked);
-  if (looksLikeWxObject) {
-    const apiSet = new Set(WX_SMOKE_MOCK_APIS);
-    const methodRe = /\b([A-Za-z_$][A-Za-z0-9_$]*)\s*(?:\(|:)/g;
-    while ((m = methodRe.exec(masked)) !== null) {
-      const name = m[1];
-      if (!apiSet.has(name)) continue;
-      const { line, column } = locateOffset(lineStarts, m.index);
-      const key = `method:${name}:${line}:${column}`;
-      if (seen.has(key)) continue;
-      seen.add(key);
-      defs.push({
-        kind: 'object-method',
-        api: name,
-        file: fileLabel,
-        line,
-        column,
-        snippet: lineSnippet(source, lineStarts, line),
-      });
-    }
-  }
-
   defs.sort((a, b) => a.line - b.line || a.column - b.column || ((a.api || '') < (b.api || '') ? -1 : 1));
   return defs;
+}
+
+function skipBalancedBrackets(text, openIndex, openCh, closeCh) {
+  let depth = 0;
+  let i = openIndex;
+  while (i < text.length) {
+    const ch = text[i];
+    if (ch === openCh) depth += 1;
+    else if (ch === closeCh) {
+      depth -= 1;
+      if (depth === 0) return i + 1;
+    }
+    i += 1;
+  }
+  return i;
+}
+
+function scanObjectLiteralMembers(masked, braceStart, onMember) {
+  let i = braceStart + 1;
+  const n = masked.length;
+  const memberStartRe = /^\s*([A-Za-z_$][A-Za-z0-9_$]*)\s*(\(|:)/;
+  while (i < n) {
+    while (i < n && (/\s/.test(masked[i]) || masked[i] === ',' || masked[i] === ';')) i += 1;
+    if (i >= n || masked[i] === '}') return;
+    // 跳过展开运算符或计算属性键（静态名不可得，保守略过该成员值）
+    const slice = masked.slice(i, Math.min(n, i + 200));
+    const m = memberStartRe.exec(slice);
+    if (m) {
+      onMember(m[1], i);
+      const afterName = i + m[1].length;
+      // 跳过 `: value` 或 `method(args)` 到下一个顶层逗号/右花括号
+      let j = afterName;
+      while (j < n && /\s/.test(masked[j])) j += 1;
+      if (masked[j] === '(') {
+        j = skipBalancedBrackets(masked, j, '(', ')');
+        while (j < n && /\s/.test(masked[j])) j += 1;
+      }
+      if (masked[j] === '{') {
+        j = skipBalancedBrackets(masked, j, '{', '}');
+      } else if (masked[j] === ':') {
+        j += 1;
+        while (j < n && masked[j] !== ',' && masked[j] !== '}') {
+          if (masked[j] === '{') j = skipBalancedBrackets(masked, j, '{', '}');
+          else if (masked[j] === '(') j = skipBalancedBrackets(masked, j, '(', ')');
+          else if (masked[j] === '[') j = skipBalancedBrackets(masked, j, '[', ']');
+          else j += 1;
+        }
+      }
+      i = j;
+      continue;
+    }
+    // 非识别成员（如 ...spread、getter、async 前缀）：跳到下一个顶层逗号或闭合 }
+    let j = i;
+    while (j < n && masked[j] !== ',' && masked[j] !== '}') {
+      if (masked[j] === '{') j = skipBalancedBrackets(masked, j, '{', '}');
+      else if (masked[j] === '(') j = skipBalancedBrackets(masked, j, '(', ')');
+      else j += 1;
+    }
+    i = j;
+  }
 }
 
 function isFileIncluded(filePath, extensions) {
@@ -534,7 +723,9 @@ export function enumerateWxApiSurface(roots, options = {}) {
   const missingRoots = [];
 
   for (const root of roots) {
-    const files = walkScanFiles(root.dir, extensions, skipDirs);
+    let isDir = false;
+    try { isDir = fs.statSync(root.dir).isDirectory(); } catch { isDir = false; }
+    const files = isDir ? walkScanFiles(root.dir, extensions, skipDirs) : [];
     if (files.length === 0) {
       missingRoots.push(root.label);
       continue;
@@ -591,22 +782,20 @@ export function enumerateWxApiSurface(roots, options = {}) {
       const hasStub = stubbedApis.has(entry.api);
       const allGuarded = entry.callSites.length > 0 && entry.callSites.every((s) => s.guarded);
       let classification;
-      if (isWxWebAssembly) {
-        classification = 'mock-only';
-      } else if (entry.api === '(dynamic)') {
+      if (entry.api === '(dynamic)') {
         // 动态访问留痕：静态不可精确枚举，单独成类、完整性审计记缺口，绝不静默消失。
         classification = 'dynamic';
       } else if (hasStub) {
         classification = 'stubbed';
-      } else if (allGuarded) {
-        // 全部调用点都有 typeof/?. 守卫：环境探测桩的「守卫引用」形态。
-        // audit 内确无真 stub 定义时，守卫只能保证 mock 下不抛错，
-        // 真机形态仍待验；在完整性审计中单独成类 'guarded-ref'。
-        classification = 'guarded-ref';
-      } else if (inMock) {
-        classification = 'mock-only';
+      } else if (isWxWebAssembly || !inMock) {
+        if (allGuarded) {
+          classification = 'guarded-ref';
+        } else {
+          classification = 'unstubbed';
+        }
       } else {
-        classification = 'unstubbed';
+        // inMock 且非 guarded-ref：mock 里有定义但 audit 无真 stub（L1 仅能证明调用形态）。
+        classification = 'mock-only';
       }
       return {
         api: entry.api,
@@ -656,13 +845,18 @@ export function auditWxStubCompleteness(enumeration) {
   const dynamicSites = (enumeration.dynamicAccessSites || []).map((s) => ({ file: s.file, line: s.line, column: s.column, snippet: s.snippet }));
   const missing = [];
   for (const api of byClassification.unstubbed) {
-    missing.push({ api, reason: 'audit 代码调用 wx.' + api + '，但 audit 内无 stub 定义、无守卫引用、typora wx-smoke mock 亦无此 API', evidenceLayer: 'L3-simulator-pending+L4-real-device-pending' });
+    const label = api === 'WXWebAssembly' ? 'WXWebAssembly' : 'wx.' + api;
+    const detail = api === 'WXWebAssembly'
+      ? 'audit 代码引用全局 WXWebAssembly，但 audit 内无 shim/回退封装、无全量守卫，typora wx-smoke mock 亦无此全局'
+      : 'audit 代码调用 ' + label + '，但 audit 内无 stub 定义、无守卫引用、typora wx-smoke mock 亦无此 API';
+    missing.push({ api, reason: detail, evidenceLayer: 'L3-simulator-pending+L4-real-device-pending' });
   }
   for (const api of byClassification['mock-only']) {
     missing.push({ api, reason: 'wx.' + api + ' 仅在 typora wx-smoke 浏览器 mock 中有定义，audit 内无真 stub；mock 行为与真机 JSVM 不一致（docs/07 §8.2 L1），不可据此宣称真机可用', evidenceLayer: 'L1-mock-covers-call-shape-only' });
   }
   for (const api of byClassification['guarded-ref']) {
-    missing.push({ api, reason: 'wx.' + api + ' 在 audit 内仅以 typeof/?. 守卫可选引用形态出现（环境探测桩），无真实 stub 实现；真机返回形态待验', evidenceLayer: 'L3-simulator-pending+L4-real-device-pending' });
+    const label = api === 'WXWebAssembly' ? 'WXWebAssembly' : 'wx.' + api;
+    missing.push({ api, reason: label + ' 在 audit 内仅以 typeof/?. 守卫可选引用形态出现（环境探测桩），无真实 stub 实现；真机返回形态待验', evidenceLayer: 'L3-simulator-pending+L4-real-device-pending' });
   }
   const dynamicApiSeen = byClassification.dynamic.includes('(dynamic)');
   if (dynamicApiSeen) {
@@ -680,7 +874,7 @@ export function auditWxStubCompleteness(enumeration) {
     dynamicAccessSiteCount: dynamicSites.length,
     missing,
     missingCount: missing.length,
-    complete: byClassification.unstubbed.length === 0 && !dynamicApiSeen,
+    complete: missing.length === 0,
     hasAnyStubAssignment: enumeration.stubAssignmentCount > 0,
     note: enumeration.stubAssignmentCount === 0
       ? 'audit 内未发现 globalThis.wx/window.wx 赋值式 stub 定义（桩完整性缺口本身记入报告）；harness 域探针的 WXWebAssembly 守卫引用 ≠ 可运行 stub'
