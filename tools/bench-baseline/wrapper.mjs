@@ -23,6 +23,10 @@ import { evaluateWindowValid, resolveWindowPolicy } from './lock-lib.mjs';
 import { resolveTyporaRoot, resolveGamesRoot, checkTyporaBaselineIntegrity, loadBaselineManifest, getMainCheckoutRoot } from './paths.mjs';
 import { buildClashRoyaleBaseline } from './build-and-serve.mjs';
 import { writeJsonAtomic } from './runner.mjs';
+import {
+  extractCustomRunnerWindowFields,
+  validateOuterMetaAgainstM1Schema,
+} from './m1-runner-hook.mjs';
 
 export const PROTOCOL_POLICY = Object.freeze({
   drainTimeoutMs: 20 * 60 * 1000,
@@ -70,6 +74,9 @@ export function parseWrapperArgs(argv) {
     skipTraceDiagnostic: false,
     skipBuild: false,
     probeMethod: PROBE_METHOD_SEGMENTED_V2,
+    runnerScript: '',
+    runnerArgs: [],
+    sampleCountsJson: '',
   };
   let i = 2;
   const needValue = (flag) => {
@@ -103,7 +110,28 @@ export function parseWrapperArgs(argv) {
     else if (a === '--skip-trace-diagnostic') out.skipTraceDiagnostic = true;
     else if (a === '--skip-build') out.skipBuild = true;
     else if (a === '--probe-method') out.probeMethod = normalizeProbeMethod(needValue(a));
+    else if (a === '--runner-script') out.runnerScript = needValue(a);
+    else if (a === '--runner-args') {
+      if (i + 1 >= argv.length) throw new Error(`参数 --runner-args 需要一个值`);
+      i += 1;
+      out.runnerArgs.push(String(argv[i]));
+    } else if (a === '--runner-args-json') {
+      const raw = needValue(a);
+      let parsed;
+      try {
+        parsed = JSON.parse(raw);
+      } catch (e) {
+        throw new Error(`参数 --runner-args-json 必须是 JSON 字符串数组: ${String(e && e.message || e)}`);
+      }
+      if (!Array.isArray(parsed) || !parsed.every((x) => typeof x === 'string')) {
+        throw new Error('参数 --runner-args-json 必须是 JSON 字符串数组');
+      }
+      out.runnerArgs.push(...parsed);
+    } else if (a === '--sample-counts-json') out.sampleCountsJson = needValue(a);
     else throw new Error(`未知 wrapper 参数: ${a}`);
+  }
+  if (!out.runnerScript && (out.runnerArgs.length > 0 || out.sampleCountsJson)) {
+    throw new Error('--runner-args / --runner-args-json / --sample-counts-json 只能与 --runner-script 一起使用（默认 clash-royale 四块基线语义保持不变）');
   }
   return out;
 }
@@ -308,9 +336,53 @@ export function applyOuterWindowVerdict(outerMeta, { policy = PROTOCOL_POLICY, m
   return verdict;
 }
 
-export async function runWrapper(options) {
+export const DEFAULT_WRAPPER_DEPS = Object.freeze({
+  getMainCheckoutRoot: () => getMainCheckoutRoot(),
+  resolveTyporaRoot: (args) => resolveTyporaRoot(args),
+  resolveGamesRoot: (args) => resolveGamesRoot(args),
+  loadBaselineManifest: () => loadBaselineManifest(),
+  checkTyporaBaselineIntegrity: (root, manifest) => checkTyporaBaselineIntegrity(root, manifest),
+  runKernelProbeForWindow: (args) => runKernelProbeForWindow(args),
+  runOuterCpuProbe: (args) => runOuterCpuProbe(args),
+  getChromeProcessCount: () => getChromeProcessCount(),
+  listActiveSlots: (dir) => listActiveSlots(dir),
+  drainForExclusiveLock: (args) => drainForExclusiveLock(args),
+  runNodeChild: (args, opts) => runNodeChild(args, opts),
+  runPostChromeDrain: (teamDir, maxWaitMs) => runPostChromeDrain(teamDir, maxWaitMs),
+});
+
+export async function runWrapper(options, deps = {}) {
   const cli = options;
-  const mainRoot = getMainCheckoutRoot();
+  const D = { ...DEFAULT_WRAPPER_DEPS, ...(deps || {}) };
+  const customRunnerScript = cli.runnerScript ? path.resolve(cli.runnerScript) : '';
+  const runnerArgsList = Array.isArray(cli.runnerArgs) ? cli.runnerArgs.map((x) => String(x)) : [];
+  if (!customRunnerScript && (runnerArgsList.length > 0 || cli.sampleCountsJson)) {
+    throw new Error('--runner-args / --runner-args-json / --sample-counts-json 只能与 --runner-script 一起使用（默认 clash-royale 四块基线语义保持不变）');
+  }
+  if (customRunnerScript && (!fs.existsSync(customRunnerScript) || !fs.statSync(customRunnerScript).isFile())) {
+    throw new Error(`--runner-script 不存在或不是文件: ${customRunnerScript}`);
+  }
+  const runnerKind = customRunnerScript ? 'custom-m1' : 'clash-royale-baseline';
+  let sampleCountsSidecar = null;
+  if (cli.sampleCountsJson) {
+    const sidecarPath = path.resolve(cli.sampleCountsJson);
+    let parsed;
+    try {
+      parsed = JSON.parse(fs.readFileSync(sidecarPath, 'utf8'));
+    } catch (e) {
+      throw new Error(`--sample-counts-json 无法读取或不是合法 JSON: ${sidecarPath}: ${String(e && e.message || e)}`);
+    }
+    const container = parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : null;
+    const counts = container && container.sampleCounts && typeof container.sampleCounts === 'object' && !Array.isArray(container.sampleCounts)
+      ? container.sampleCounts
+      : container;
+    if (!counts || typeof counts !== 'object' || Array.isArray(counts)) {
+      throw new Error(`--sample-counts-json 必须为 JSON 对象（四块键或 M1 场景键）: ${sidecarPath}`);
+    }
+    sampleCountsSidecar = counts;
+  }
+
+  const mainRoot = D.getMainCheckoutRoot();
   const teamDir = path.join(mainRoot, '.team');
   const chromeLockPath = path.join(teamDir, 'chrome.lock');
   const workDir = path.resolve(cli.workDir);
@@ -318,19 +390,20 @@ export async function runWrapper(options) {
   const runnerLogFile = path.join(workDir, 'runner-console.log');
   const runnerJsonOut = path.join(workDir, 'runner-result.json');
   const outerMetaOut = path.resolve(cli.outerMetaOut || path.join(workDir, 'outerMeta.json'));
-  const resultOut = path.resolve(cli.resultOut || path.join(workDir, 'c8b2f04-four-blocks.json'));
+  const resultOut = path.resolve(cli.resultOut || path.join(workDir, customRunnerScript ? 'm1-clean-window-result.json' : 'c8b2f04-four-blocks.json'));
 
-  const typoraRoot = cli.typoraRoot || resolveTyporaRoot({ cliArg: '' });
-  const gamesRoot = cli.gamesRoot || resolveGamesRoot({ cliArg: '' });
-  const manifest = loadBaselineManifest();
-  const baselineBeforeBuild = checkTyporaBaselineIntegrity(typoraRoot, manifest);
+  const typoraRoot = cli.typoraRoot || D.resolveTyporaRoot({ cliArg: '' });
+  const gamesRoot = cli.gamesRoot || D.resolveGamesRoot({ cliArg: '' });
+  const manifest = D.loadBaselineManifest();
+  const baselineBeforeBuild = D.checkTyporaBaselineIntegrity(typoraRoot, manifest);
   if (!baselineBeforeBuild.ok) throw new Error(`锁定基线未通过完整性检查: ${JSON.stringify(baselineBeforeBuild)}`);
 
   // 1. 锁外准备（所有构建、打包、sha256 核验全部在锁外完成，锁内零构建）
+  // 自定义 M1 runner 模式不构建 clash-royale 基线包，由 runner 自己准备被测产物。
   const buildOut = path.join(workDir, 'build', 'clash-royale');
   let buildInfo = null;
   const buildManifestPath = path.join(workDir, 'lock-outside-build-manifest.json');
-  if (!cli.skipBuild) {
+  if (!customRunnerScript && !cli.skipBuild) {
     process.stdout.write(`[wrapper] 锁外构建 clash-royale → ${buildOut}\n`);
     buildInfo = buildClashRoyaleBaseline({ typoraRoot, gamesRoot, outDir: buildOut, viewport: '390x844' });
     if (!buildInfo.sha256VerificationPass) {
@@ -345,7 +418,10 @@ export async function runWrapper(options) {
   const startedAtMs = Date.now();
   const outerMeta = {
     schemaVersion: 1,
-    mission: 'M34',
+    mission: runnerKind === 'custom-m1' ? 'M1' : 'M34',
+    runnerKind,
+    runnerScript: customRunnerScript || null,
+    runnerArgs: runnerArgsList.slice(),
     runTag: cli.runTag,
     startedAt: new Date(startedAtMs).toISOString(),
     startedAtMs,
@@ -401,6 +477,7 @@ export async function runWrapper(options) {
     maxLoadPctObserved: null,
     functionalPass: false,
     sampleCounts: {},
+    m1Hook: null,
     fatalError: null,
     windowValid: false,
     windowValidFailedChecks: [],
@@ -409,7 +486,7 @@ export async function runWrapper(options) {
 
   // 锁前 CPU 探针（纯 Node 确定性工作负载，采样次数与取值规则跑窗前冻结）
   // M231：每次在全新短生命周期 Node 子进程跑同一冻结 segmented-median-v2 探针，避免长驻进程跨 V8 MemoryReducer idle reduce GC 后掉档造成伪漂移
-  const outerPreProbe = runOuterCpuProbe({ label: `outer-pre-cpu-${cli.runTag}`, method: probeMethod });
+  const outerPreProbe = D.runOuterCpuProbe({ label: `outer-pre-cpu-${cli.runTag}`, method: probeMethod });
   const outerPreCpu = outerPreProbe.probe;
   outerMeta.probes.outerPreCpu = outerPreCpu;
   outerMeta.outerCpuProbeTransport = {
@@ -431,7 +508,7 @@ export async function runWrapper(options) {
   process.stdout.write(`[wrapper] outer-pre CPU 探针 fresh 子进程 pid=${outerPreProbe.childPid} primaryMs=${outerPreCpu.primaryMs} maxDev=${outerPreCpu.maxDeviationPct}% hostLoad=${outerPreCpu.hostLoadPctDuringProbe ?? '?'}%\n`);
 
   // 2. 严格排空循环（最长 20min；连续 2 轮间隔 5s 满足才放行）
-  const drain = await drainForExclusiveLock({
+  const drain = await D.drainForExclusiveLock({
     teamDir,
     timeoutMs: Number(cli.drainTimeoutSec || 1200) * 1000,
     intervalMs: PROTOCOL_POLICY.drainIntervalMs,
@@ -463,7 +540,7 @@ export async function runWrapper(options) {
   const preLockMaxAttempts = PROTOCOL_POLICY.preLockProbeMaxAttempts;
   let preLockRefusalReason = '';
   for (let attempt = 1; attempt <= preLockMaxAttempts; attempt += 1) {
-    const p = runKernelProbeForWindow({
+    const p = D.runKernelProbeForWindow({
       label: `pre-lock-${cli.runTag}-${attempt}`,
       thresholdPct: PROTOCOL_POLICY.preLockProbeMaxDeviationPct,
       method: probeMethod,
@@ -500,14 +577,14 @@ export async function runWrapper(options) {
   }
 
   // 原子建锁前最后一刻读取槽位数
-  outerMeta.slotsBeforeLock = listActiveSlots(path.join(teamDir, 'slots')).count;
+  outerMeta.slotsBeforeLock = D.listActiveSlots(path.join(teamDir, 'slots')).count;
   const lockObj = createLockObject(teamDir, {
-    owner: 'audit-m34-baseline',
-    task: 'M34',
+    owner: runnerKind === 'custom-m1' ? 'audit-m1-custom-runner' : 'audit-m34-baseline',
+    task: runnerKind === 'custom-m1' ? 'M1' : 'M34',
     pid: wrapperPid,
     token,
     slotsBeforeLock: outerMeta.slotsBeforeLock,
-    chromeBeforeLock: getChromeProcessCount(),
+    chromeBeforeLock: D.getChromeProcessCount(),
   });
 
   if (!lockObj.ok) {
@@ -541,12 +618,12 @@ export async function runWrapper(options) {
     }, 2000);
 
     // 建锁后立即复核槽位与 Chrome 进程（此时尚未启动任何 Chrome）
-    outerMeta.preSlotsBeforeLock = listActiveSlots(path.join(teamDir, 'slots')).count;
-    outerMeta.preChromeCount = getChromeProcessCount();
+    outerMeta.preSlotsBeforeLock = D.listActiveSlots(path.join(teamDir, 'slots')).count;
+    outerMeta.preChromeCount = D.getChromeProcessCount();
     process.stdout.write(`[wrapper] 建锁后立即复核 preSlotsBeforeLock=${outerMeta.preSlotsBeforeLock} preChromeCount=${outerMeta.preChromeCount}\n`);
 
     // 锁内 pre-window kernel_step 探针（单窗固定采样协议，事先冻结，不与 post 不对称重跑）
-    const preWindow = runKernelProbeForWindow({ label: `pre-window-${cli.runTag}`, thresholdPct: 25, method: probeMethod, typoraRoot });
+    const preWindow = D.runKernelProbeForWindow({ label: `pre-window-${cli.runTag}`, thresholdPct: 25, method: probeMethod, typoraRoot });
     outerMeta.probes.preWindow = preWindow;
     process.stdout.write(`[wrapper] in-lock preWindow method=${probeMethod} maxDev=${preWindow.maxDeviationPct}% aggregate18Us=${preWindow.current?.aggregate18Us} hostLoadDuring=${preWindow.hostLoadPctDuringProbe ?? '?'}%\n`);
 
@@ -555,32 +632,53 @@ export async function runWrapper(options) {
       outerMeta.scriptExitCode = 97;
     } else {
       // 启动内层 runner（唯一 Chrome 实例，跑完关闭 browser 后退出）
-      const runnerArgs = [
-        fileURLToPath(new URL('./runner.mjs', import.meta.url)),
-        '--formal',
-        '--build-out', buildOut,
-        '--json-out', runnerJsonOut,
-        '--typora-root', typoraRoot,
-        '--games-root', gamesRoot,
-        '--token', token,
-        '--lock-pid', String(wrapperPid),
-        '--chrome-lock-path', chromeLockPath,
-        '--cold-pairs', String(cli.coldPairs),
-        '--steady-pairs', String(cli.steadyPairs),
-        '--steady-cycles', String(cli.steadyCycles),
-        '--trace-pairs', String(cli.tracePairs),
-        '--seed', String(cli.seed),
-      ];
-      if (cli.chromePath) runnerArgs.push('--chrome', cli.chromePath);
-      if (cli.skipTraceDiagnostic) runnerArgs.push('--skip-trace-diagnostic');
-      if (buildInfo && fs.existsSync(buildManifestPath)) {
-        runnerArgs.push('--reuse-build', '--expected-build-json', buildManifestPath);
+      // 默认沿用 clash-royale 四块基线 runner.mjs；--runner-script 时改为自定义 M1 runner（参数经 --runner-args 透传，契约走 M1_WRAPPER_* 环境变量）。
+      let runnerArgs;
+      if (customRunnerScript) {
+        runnerArgs = [customRunnerScript, ...runnerArgsList];
+      } else {
+        runnerArgs = [
+          fileURLToPath(new URL('./runner.mjs', import.meta.url)),
+          '--formal',
+          '--build-out', buildOut,
+          '--json-out', runnerJsonOut,
+          '--typora-root', typoraRoot,
+          '--games-root', gamesRoot,
+          '--token', token,
+          '--lock-pid', String(wrapperPid),
+          '--chrome-lock-path', chromeLockPath,
+          '--cold-pairs', String(cli.coldPairs),
+          '--steady-pairs', String(cli.steadyPairs),
+          '--steady-cycles', String(cli.steadyCycles),
+          '--trace-pairs', String(cli.tracePairs),
+          '--seed', String(cli.seed),
+        ];
+        if (cli.chromePath) runnerArgs.push('--chrome', cli.chromePath);
+        if (cli.skipTraceDiagnostic) runnerArgs.push('--skip-trace-diagnostic');
+        if (buildInfo && fs.existsSync(buildManifestPath)) {
+          runnerArgs.push('--reuse-build', '--expected-build-json', buildManifestPath);
+        }
       }
-      process.stdout.write(`[wrapper] 启动持锁 runner（pid/token 受外层监控）\n`);
+      process.stdout.write(`[wrapper] 启动持锁${customRunnerScript ? '自定义 M1 runner' : ' runner'}（pid/token 受外层监控）\n`);
       const childEnv = { ...process.env };
       if (cli.chromePath) childEnv.CHROME = cli.chromePath;
       else delete childEnv.CHROME;
-      const childRes = await runNodeChild(runnerArgs, {
+      if (customRunnerScript) {
+        childEnv.M1_WRAPPER_RUNNER_JSON_OUT = runnerJsonOut;
+        childEnv.M1_WRAPPER_WORK_DIR = workDir;
+        childEnv.M1_WRAPPER_RUN_TAG = cli.runTag;
+        childEnv.M1_WRAPPER_TOKEN = token;
+        childEnv.M1_WRAPPER_LOCK_PID = String(wrapperPid);
+        childEnv.M1_WRAPPER_CHROME_LOCK_PATH = chromeLockPath;
+        childEnv.M1_WRAPPER_TYPORA_ROOT = typoraRoot;
+        childEnv.M1_WRAPPER_GAMES_ROOT = gamesRoot;
+        childEnv.M1_WRAPPER_RUNNER_SCRIPT = customRunnerScript;
+        delete childEnv.M1_WRAPPER_CHROME_PATH;
+        if (cli.chromePath) childEnv.M1_WRAPPER_CHROME_PATH = cli.chromePath;
+        delete childEnv.M1_WRAPPER_SAMPLE_COUNTS_JSON;
+        if (cli.sampleCountsJson) childEnv.M1_WRAPPER_SAMPLE_COUNTS_JSON = path.resolve(cli.sampleCountsJson);
+      }
+      const childRes = await D.runNodeChild(runnerArgs, {
         env: childEnv,
         logFile: runnerLogFile,
       });
@@ -606,12 +704,57 @@ export async function runWrapper(options) {
     if (outerTimer) { clearInterval(outerTimer); outerTimer = null; }
 
     // 尾态核验（全部在仍持锁状态下完成）
-    const chromeDrain = await runPostChromeDrain(teamDir, PROTOCOL_POLICY.postChromeDrainMaxMs);
+    const chromeDrain = await D.runPostChromeDrain(teamDir, PROTOCOL_POLICY.postChromeDrainMaxMs);
     outerMeta.postChromeCount = chromeDrain.postChromeCount;
     outerMeta.postChromeDrainWaitMs = chromeDrain.postChromeDrainWaitMs;
-    outerMeta.postSlotsBeforeRelease = listActiveSlots(path.join(teamDir, 'slots')).count;
+    outerMeta.postSlotsBeforeRelease = D.listActiveSlots(path.join(teamDir, 'slots')).count;
 
-    if (runnerResult) {
+    if (runnerResult && customRunnerScript) {
+      const ex = extractCustomRunnerWindowFields(runnerResult, { sampleCountsSidecar });
+      outerMeta.pageErrorsTotal = ex.pageErrorsTotal;
+      outerMeta.lockMissingDuringRunCount = ex.lockMissingDuringRunCount;
+      outerMeta.contextsOpenAtEnd = ex.contextsOpenAtEnd;
+      outerMeta.openContextsAfterClose = ex.openContextsAfterClose;
+      outerMeta.contextLeakMax = ex.contextLeakMax;
+      outerMeta.contextTrackingValid = ex.contextTrackingValid;
+      outerMeta.functionalPass = ex.functionalPass;
+      outerMeta.sampleCounts = ex.sampleCounts;
+      outerMeta.allLoadsOk = ex.allLoadsOk;
+      outerMeta.maxLoadPctObserved = ex.maxLoadPctObserved;
+      outerMeta.foreignChromeMax = ex.foreignChromeMax;
+      outerMeta.foreignAccountingConsistent = ex.foreignAccountingConsistent;
+      if (ex.foreignCheckCount !== null) outerMeta.foreignCheckCount = ex.foreignCheckCount;
+      if (ex.foreignProcessListFailureCount !== null) outerMeta.foreignProcessListFailureCount = ex.foreignProcessListFailureCount;
+      if (ex.environment) outerMeta.runnerEnvironment = ex.environment;
+      if (ex.gameCommit) outerMeta.gameCommit = ex.gameCommit;
+      outerMeta.baselineIntegrityAfter = ex.baselineIntegrityAfter || null;
+      outerMeta.m1Hook = {
+        runnerKind: 'custom-m1',
+        runnerScript: customRunnerScript,
+        runnerArgs: runnerArgsList.slice(),
+        sampleCountsProvenance: ex.sampleCountsProvenance,
+        sampleCountsMissingBlocks: ex.sampleCountsMissingBlocks,
+        sampleCountsInvalidEntries: ex.sampleCountsInvalidEntries,
+        problems: ex.problems,
+      };
+      if (ex.problems.length > 0) {
+        const msg = `custom M1 runner 结果缺失/无效字段: ${ex.problems.join('; ')}`;
+        outerMeta.fatalError = outerMeta.fatalError ? `${outerMeta.fatalError}; ${msg}` : msg;
+      }
+    } else if (customRunnerScript) {
+      outerMeta.allLoadsOk = false;
+      outerMeta.foreignAccountingConsistent = false;
+      outerMeta.m1Hook = {
+        runnerKind: 'custom-m1',
+        runnerScript: customRunnerScript,
+        runnerArgs: runnerArgsList.slice(),
+        sampleCountsProvenance: null,
+        sampleCountsMissingBlocks: null,
+        sampleCountsInvalidEntries: null,
+        resultPresent: false,
+        problems: [`runner 未产出可解析的结果 JSON（${runnerJsonOut}）`],
+      };
+    } else if (runnerResult) {
       const b = runnerResult.bare || {};
       outerMeta.pageErrorsTotal = typeof b.pageErrorsTotal === 'number' ? b.pageErrorsTotal : 0;
       outerMeta.lockMissingDuringRunCount = b.lockMissingDuringRunCount ?? 0;
@@ -638,7 +781,7 @@ export async function runWrapper(options) {
 
     // 锁内 post-window kernel_step 探针（单窗固定采样协议，事先冻结规则，无论结果好坏绝不补跑）
     if (outerMeta.lockCreatedByWrapper) {
-      const postWindow = runKernelProbeForWindow({ label: `post-window-${cli.runTag}`, thresholdPct: 25, method: probeMethod, typoraRoot });
+      const postWindow = D.runKernelProbeForWindow({ label: `post-window-${cli.runTag}`, thresholdPct: 25, method: probeMethod, typoraRoot });
       outerMeta.probes.postWindow = postWindow;
       const preW = outerMeta.probes.preWindow;
       outerMeta.inLockPostDriftRatio = preW && preW.primaryUs && postWindow.primaryUs
@@ -661,7 +804,7 @@ export async function runWrapper(options) {
     outerMeta.lockReleaseInfo = rel;
 
     // 锁已释放后跑锁外 CPU post 探针（M231：同样在全新短生命周期 Node 子进程执行，避免长驻进程 idle GC 伪漂移）
-    const outerPostProbe = runOuterCpuProbe({ label: `outer-post-cpu-${cli.runTag}`, method: probeMethod });
+    const outerPostProbe = D.runOuterCpuProbe({ label: `outer-post-cpu-${cli.runTag}`, method: probeMethod });
     const outerPostCpu = outerPostProbe.probe;
     outerMeta.probes.outerPostCpu = outerPostCpu;
     if (outerMeta.outerCpuProbeTransport) {
@@ -687,12 +830,20 @@ export async function runWrapper(options) {
     outerMeta.finishedAtMs = Date.now();
     outerMeta.finishedAt = new Date(outerMeta.finishedAtMs).toISOString();
 
+    // 自定义 M1 runner 模式：额外按 M219 schema 自检 outerMeta（只诊断不改动冻结的 windowValid 判定）
+    if (customRunnerScript) {
+      outerMeta.m1SchemaValidation = validateOuterMetaAgainstM1Schema(outerMeta);
+    }
+
     writeJsonAtomic(outerMetaOut, outerMeta);
 
     const fullReport = {
       schemaVersion: 1,
-      mission: 'M34',
-      title: `typora c8b2f04 clash-royale 四块切屏干净窗基线重测（${cli.runTag}）`,
+      mission: runnerKind === 'custom-m1' ? 'M1' : 'M34',
+      runnerKind,
+      title: customRunnerScript
+        ? `M1 自定义 runner 干净窗（${cli.runTag}）`
+        : `typora c8b2f04 clash-royale 四块切屏干净窗基线重测（${cli.runTag}）`,
       generatedAt: outerMeta.finishedAt,
       windowValid: outerMeta.windowValid,
       windowValidLabel: outerMeta.windowValid ? '干净窗（windowValid=true）' : '无效窗仅参考（windowValid=false）',
@@ -709,6 +860,13 @@ export async function runWrapper(options) {
         beforeBuild: baselineBeforeBuild,
         afterRun: outerMeta.baselineIntegrityAfter || null,
       },
+      ...(customRunnerScript ? {
+        m1Runner: {
+          script: customRunnerScript,
+          args: runnerArgsList.slice(),
+          result: runnerResult,
+        },
+      } : {}),
     };
     writeJsonAtomic(resultOut, fullReport);
     process.stdout.write(`[wrapper] outerMeta 已写入 ${outerMetaOut}\n`);
