@@ -13,6 +13,9 @@ export const NODE_KINDS = Object.freeze(['rect', 'ring', 'gradient', 'progress',
 
 const DEFAULT_RADII = 0;
 const WHITE = Object.freeze([1, 1, 1, 1]);
+const DEFAULT_NODE_COLOR = Object.freeze([0.2, 0.3, 0.5, 1]);
+const DEFAULT_TRACK_COLOR = Object.freeze([0.1, 0.14, 0.22, 1]);
+const DEFAULT_FILL_COLOR = Object.freeze([0.2, 0.85, 0.5, 1]);
 
 function finite(value, label) {
   if (typeof value !== 'number' || !Number.isFinite(value)) {
@@ -21,17 +24,30 @@ function finite(value, label) {
   return value;
 }
 
+// NOTE: when every value is already a finite number these return the caller's
+// own array (no copy), so normalized nodes alias raw input box/color arrays.
+// No in-place mutation of node box/color exists in mountir today; keep this
+// zero-copy shortcut in mind before adding any in-place writes downstream.
 function assertBox(box, label) {
   if (!Array.isArray(box) || box.length !== 4) throw new TypeError(`${label}: expected [x, y, w, h]`);
-  const out = box.map((v, i) => finite(v, `${label}[${i}]`));
-  if (out[2] < 0 || out[3] < 0) throw new RangeError(`${label}: width/height must be >= 0`);
-  return out;
+  const x = finite(box[0], `${label}[0]`);
+  const y = finite(box[1], `${label}[1]`);
+  const w = finite(box[2], `${label}[2]`);
+  const h = finite(box[3], `${label}[3]`);
+  if (w < 0 || h < 0) throw new RangeError(`${label}: width/height must be >= 0`);
+  if (x === box[0] && y === box[1] && w === box[2] && h === box[3]) return box;
+  return [x, y, w, h];
 }
 
 function assertColor(color, label) {
   if (color === undefined || color === null) return null;
   if (!Array.isArray(color) || color.length !== 4) throw new TypeError(`${label}: expected [r,g,b,a]`);
-  return color.map((v, i) => finite(v, `${label}[${i}]`));
+  const r = finite(color[0], `${label}[0]`);
+  const g = finite(color[1], `${label}[1]`);
+  const b = finite(color[2], `${label}[2]`);
+  const a = finite(color[3], `${label}[3]`);
+  if (r === color[0] && g === color[1] && b === color[2] && a === color[3]) return color;
+  return [r, g, b, a];
 }
 
 function assertNonNegInt(value, label) {
@@ -154,9 +170,9 @@ function normalizeNode(raw, index, templateName, paramRows) {
     box,
     radii: raw.radii !== undefined ? raw.radii : DEFAULT_RADII,
     insets: raw.insets !== undefined ? raw.insets : 2,
-    color: assertColor(raw.color, `node '${id}' color`) || [0.2, 0.3, 0.5, 1],
-    trackColor: assertColor(raw.trackColor, `node '${id}' trackColor`) || [0.1, 0.14, 0.22, 1],
-    fillColor: assertColor(raw.fillColor, `node '${id}' fillColor`) || [0.2, 0.85, 0.5, 1],
+    color: assertColor(raw.color, `node '${id}' color`) || DEFAULT_NODE_COLOR,
+    trackColor: assertColor(raw.trackColor, `node '${id}' trackColor`) || DEFAULT_TRACK_COLOR,
+    fillColor: assertColor(raw.fillColor, `node '${id}' fillColor`) || DEFAULT_FILL_COLOR,
     opacity: finite(raw.opacity !== undefined ? raw.opacity : 1, `node '${id}' opacity`),
     visibleOpacity: finite(raw.visibleOpacity !== undefined ? raw.visibleOpacity : 1, `node '${id}' visibleOpacity`),
     visible: raw.visible !== undefined ? Boolean(raw.visible) : true,
@@ -166,7 +182,7 @@ function normalizeNode(raw, index, templateName, paramRows) {
     charAdvance: raw.charAdvance !== undefined ? finite(raw.charAdvance, `node '${id}' charAdvance`) : undefined,
     align: raw.align || 'center',
     maxChars: raw.maxChars !== undefined ? assertNonNegInt(raw.maxChars, 'maxChars') : Math.max(1, (raw.text ? String(raw.text) : '').length),
-    textColor: assertColor(raw.textColor, `node '${id}' textColor`) || [1, 1, 1, 1],
+    textColor: assertColor(raw.textColor, `node '${id}' textColor`) || WHITE,
     prototypeTextBlock: Boolean(raw.prototypeTextBlock),
     gradientRow: -1,
     slots: [],
@@ -214,7 +230,8 @@ class ParamRowCollector {
 
   internGradient(spec) {
     const key = JSON.stringify(spec);
-    if (this.keys.has(key)) return this.keys.get(key);
+    const existing = this.keys.get(key);
+    if (existing !== undefined) return existing;
     const rowIndex = this.rows.length;
     this.rows.push(encodeGradientRow(spec));
     this.keys.set(key, rowIndex);
@@ -267,17 +284,18 @@ export function normalizeBundle(input) {
     }
 
     const slots = [];
-    for (const n of nodes) {
-      for (const s of n.slots) {
+    const slotNameSet = new Set();
+    for (let ni = 0; ni < nodes.length; ni += 1) {
+      const n = nodes[ni];
+      const nSlots = n.slots;
+      for (let si = 0; si < nSlots.length; si += 1) {
+        const s = nSlots[si];
         s.nodeId = n.id;
         s.nodeIndex = n.index;
+        if (slotNameSet.has(s.name)) throw new Error(`template '${name}' duplicate slot name '${s.name}'`);
+        slotNameSet.add(s.name);
         slots.push(s);
       }
-    }
-    const slotNameSet = new Set();
-    for (const s of slots) {
-      if (slotNameSet.has(s.name)) throw new Error(`template '${name}' duplicate slot name '${s.name}'`);
-      slotNameSet.add(s.name);
     }
 
     const fields = [];

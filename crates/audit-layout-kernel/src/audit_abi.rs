@@ -1263,6 +1263,21 @@ fn register_styles(session: &mut SessionTree, style_bytes: &[u8]) -> Result<(), 
         return Err(AUDIT_STATUS_PROTOCOL_ERROR);
     }
     let count = read_u32le_at(style_bytes, 0) as usize;
+    // Each record carries an 8-byte header (style_id + record_len) after the
+    // 4-byte count, so a well-formed frame can hold at most
+    // (len - 4) / 8 records. Validate before reserving: a forged count must
+    // return PROTOCOL_ERROR instead of panicking (abort traps the instance)
+    // or forcing a multi-hundred-MiB reserve from a tiny buffer.
+    if count > style_bytes.len().saturating_sub(4) / 8 {
+        return Err(AUDIT_STATUS_PROTOCOL_ERROR);
+    }
+    // Pre-size so a fresh FULL session does not grow the style maps while
+    // inserting (M267 cold-first-call: HashMap growth on first touch).
+    let incoming = count.saturating_sub(session.style_ids.len());
+    if incoming > 0 {
+        session.style_ids.reserve(incoming);
+        session.styles.reserve(incoming);
+    }
     let mut pos = 4usize;
     for _ in 0..count {
         if pos.checked_add(8).map_or(true, |end| end > style_bytes.len()) {
@@ -1666,6 +1681,15 @@ fn build_full_session(
     session.subtree_cache.clear();
     session.last_viewport = None;
     let count = node_count as usize;
+    // Pre-size per-FULL containers (M267): a fresh session would otherwise
+    // grow id/text maps and slot vectors repeatedly during build. Every
+    // node allocates exactly one text ref in FULL, so text maps size to count.
+    session.slots.reserve(count);
+    session.id_to_slot.reserve(count);
+    session.texts.reserve(count);
+    session.text_refs.reserve(count);
+    session.text_ref_counts.reserve(count);
+    session.live_slots.reserve(count);
 
     for i in 0..count {
         let rec = RecordView { buf: input_bytes, base: i * AUDIT_NODE_STRIDE as usize, aux: aux_bytes };
@@ -1700,7 +1724,7 @@ fn build_full_session(
         session.id_to_slot.insert(node_id, slot);
     }
 
-    let mut children_map: HashMap<usize, Vec<(usize, u32)>> = HashMap::new();
+    let mut children_map: HashMap<usize, Vec<(usize, u32)>> = HashMap::with_capacity(count);
     let mut roots_local: Vec<usize> = Vec::new();
     for i in 0..count {
         let base = i * AUDIT_NODE_STRIDE as usize;
@@ -3165,5 +3189,95 @@ mod tests {
         assert_eq!(audit_debug_text_count(88071), text_count_before as u32);
         audit_session_free(88071);
         assert_eq!(audit_debug_text_count(88071), 0);
+    }
+
+    #[test]
+    fn register_styles_rejects_forged_counts_without_panic_or_huge_reserve() {
+        // M267-R2: the pre-size reserve ran on the unvalidated wire count.
+        // count=0xFFFFFFFF over a 64-byte frame panicked (abort traps the
+        // instance, RefCells stay borrowed); count=1_000_000 grew memory to
+        // ~1.3 GiB before returning. Records are >= 8 bytes, so both frames
+        // exceed (len - 4) / 8 and must fail soft with PROTOCOL_ERROR.
+        let sid = 88501u32;
+        let (input, styles, aux) = flex_fixture();
+        assert_eq!(
+            local_step_for_tests(sid, AUDIT_STEP_FULL, 3, 300.0, 100.0, &input, &styles, &aux),
+            AUDIT_STATUS_OK
+        );
+        assert_eq!(audit_box_count(), 3);
+
+        let forged = |count: u32| -> Vec<u8> {
+            let mut buf = vec![0u8; 64];
+            buf[0..4].copy_from_slice(&count.to_le_bytes());
+            buf
+        };
+        for count in [u32::MAX, 1_000_000u32] {
+            let frame = forged(count);
+            assert_eq!(
+                local_step_for_tests(sid, AUDIT_STEP_FULL, 3, 300.0, 100.0, &input, &frame, &aux),
+                AUDIT_STATUS_PROTOCOL_ERROR,
+                "forged count {} over a 64-byte frame must return PROTOCOL_ERROR(2), not trap",
+                count
+            );
+            assert_eq!(audit_status(), AUDIT_STATUS_PROTOCOL_ERROR);
+            // Style pool untouched: register_styles failed before any insert
+            // or reserve; FULL stores the failed fresh session (empty pool,
+            // awaiting_full) per step_on_input semantics.
+            let (style_len, style_cap) = SESSIONS.with(|s| {
+                let borrowed = s.borrow();
+                let tree = borrowed.get(&sid).unwrap();
+                (tree.styles.len(), tree.styles.capacity())
+            });
+            assert_eq!(style_len, 0, "forged frame must not insert styles (count={})", count);
+            assert!(
+                style_cap < 1024,
+                "forged count {} must not force a huge reserve, capacity={}",
+                count, style_cap
+            );
+
+            // Instance still usable: a valid Full rebuilds and a Delta applies.
+            assert_eq!(
+                local_step_for_tests(sid, AUDIT_STEP_FULL, 3, 300.0, 100.0, &input, &styles, &aux),
+                AUDIT_STATUS_OK,
+                "valid FULL must succeed after forged count {} rejection (instance not trapped)",
+                count
+            );
+            assert_eq!(audit_box_count(), 3);
+            assert_eq!(audit_status(), AUDIT_STATUS_OK);
+            let mut delta_rec = input[64..128].to_vec();
+            put_u32(&mut delta_rec, AUDIT_NODE_OFF_STYLE_ID as usize, 3);
+            put_u32(
+                &mut delta_rec,
+                AUDIT_NODE_OFF_FLAGS as usize,
+                AUDIT_NODE_FLAG_SET_STYLE | AUDIT_NODE_FLAG_KEEP_PARENT,
+            );
+            assert_eq!(
+                local_step_for_tests(sid, AUDIT_STEP_DELTA, 1, 300.0, 100.0, &delta_rec, &[], &aux),
+                AUDIT_STATUS_OK,
+                "valid DELTA must succeed after forged count {} rejection",
+                count
+            );
+            assert_eq!(audit_box_count(), 3);
+        }
+
+        // Direct guard: the boundary itself — a 12-byte frame may declare at
+        // most one record: count=2 must fail pre-reserve, count=1 proceeds
+        // to per-record validation (and fails there on the zeroed record).
+        let mut session = SessionTree::new();
+        let two_head = {
+            let mut buf = vec![0u8; 12];
+            buf[0..4].copy_from_slice(&2u32.to_le_bytes());
+            buf
+        };
+        assert_eq!(register_styles(&mut session, &two_head), Err(AUDIT_STATUS_PROTOCOL_ERROR));
+        let one_head = {
+            let mut buf = vec![0u8; 12];
+            buf[0..4].copy_from_slice(&1u32.to_le_bytes());
+            buf
+        };
+        assert_eq!(register_styles(&mut session, &one_head), Err(AUDIT_STATUS_PROTOCOL_ERROR));
+        assert!(session.styles.is_empty() && session.style_ids.is_empty());
+
+        audit_session_free(sid);
     }
 }

@@ -18,3 +18,10 @@ serde_json = "1"
 [profile.release]
 opt-level = 3
 lto = true
+# M267 cold-first-call (Liftoff) sizing: codegen-units=1 lets LLVM cross-unit
+# inline/dedupe shrink the shipped module; strip drops the name section.
+# Measured vs opt-level=s/z on the 241-node FULL bench (fresh process x5):
+# s/z reduced touched codesize but regressed warm audit_step (~+25% / ~2x);
+# o3+cu1+strip keeps warm parity and cuts the artifact. See hygiene test.
+codegen-units = 1
+strip = true
