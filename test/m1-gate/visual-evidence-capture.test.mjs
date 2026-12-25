@@ -9,6 +9,7 @@ import {
   effectiveSlotValues,
   computeProgressFillRect,
   buildDomMirrorHtml,
+  domMirrorGlyphMetricsForDpr,
   pairBoxesById,
   annotateMountirBoxes,
   compareTextContents,
@@ -237,6 +238,63 @@ test('capture M297: slot geometry skips out-of-atlas code points like mountIR', 
   const spans = [...html.matchAll(/<span data-glyph-slot="(\d+)"[^>]*>([^<]*)<\/span>/g)];
   // '中' (U+4E2D) is outside 0x20..0x7e: skipped, B lands in slot 1.
   assert.deepEqual(spans.map((m) => [Number(m[1]), m[2]]), [[0, 'A'], [1, 'B']]);
+});
+
+test('capture M318: DPR2 DOM mirror resolves native 1:1 slot geometry and keeps design centers/baselines', () => {
+  const s = buildFrozenScenario();
+  const vals = effectiveSlotValues(s.bundle, s.instances, s.updates);
+  const html1 = buildDomMirrorHtml({ bundle: s.bundle, instances: s.instances, slotValuesByKey: vals, dpr: 1 });
+  const html2 = buildDomMirrorHtml({ bundle: s.bundle, instances: s.instances, slotValuesByKey: vals, dpr: 2 });
+  const gmLegacy = createFallbackGlyphMetrics();
+  const gmDpr1 = domMirrorGlyphMetricsForDpr(s.bundle, 1);
+  const gmDpr2 = domMirrorGlyphMetricsForDpr(s.bundle, 2);
+  assert.equal(gmDpr1.nativePlan, undefined, 'odd DPR keeps legacy geometry');
+  assert.equal(gmDpr2.nativePlan.ok, true);
+  assert.equal(gmDpr2.nativePlan.pageByPx.get(48).slotBase, 0, '24px reuses the 48px base page');
+  for (const [px, slotBase] of [[32, 96], [36, 192], [40, 288], [44, 384]]) {
+    assert.equal(gmDpr2.nativePlan.pageByPx.get(px).slotBase, slotBase);
+  }
+  const timerNode = s.bundle.templates.find((t) => t.name === 'battleHud').nodes.find((n) => n.id === 'timerText');
+  const legacy = computeTextSlotGeometry(timerNode, gmLegacy);
+  // DPR1 HTML stays on the M315 geometry (quadW 16, fractional quadH 36.514...).
+  const c1 = html1.match(/data-box-id="hud:timerText:text"[^>]*data-slot-base-x="([\d.-]+)" data-slot-start-y="([\d.-]+)" data-slot-design-baseline="([\d.-]+)" data-slot-baseline-y="([\d.-]+)" data-slot-quad-w="([\d.-]+)" data-slot-quad-h="([\d.-]+)"/);
+  assert.ok(c1);
+  assert.equal(Number(c1[5]), legacy.quadW);
+  assert.equal(Number(c1[6]), legacy.quadH);
+  // DPR2 HTML switches to the native 1:1 cell quad: (cellW-1)/2 x (cellH-1)/2.
+  const c2 = html2.match(/data-box-id="hud:timerText:text"[^>]*data-slot-base-x="([\d.-]+)" data-slot-start-y="([\d.-]+)" data-slot-design-baseline="([\d.-]+)" data-slot-baseline-y="([\d.-]+)" data-slot-quad-w="([\d.-]+)" data-slot-quad-h="([\d.-]+)"/);
+  assert.ok(c2);
+  assert.equal(Number(c2[5]), 15.5);
+  assert.equal(Number(c2[6]), 35.5);
+  assert.equal(Number(c2[2]), legacy.baselineY - 52.5 / 2, 'native quad top moves up so the cell baseline lands on baselineY');
+  assert.equal(Number(c2[3]), legacy.designBaseline, 'design calibration baseline unchanged');
+  assert.equal(Number(c2[4]), legacy.baselineY, 'snapped integer baseline unchanged');
+  // Each span keeps the exact M315 design center (left + width/2) for every text node.
+  const spans = (html) => [...html.matchAll(/<span data-glyph-slot="\d+" style="[^"]*left:([\d.-]+)px;top:([\d.-]+)px;width:([\d.-]+)px;height:([\d.-]+)px;[^"]*">([^<]*)<\/span>/g)];
+  for (const tpl of s.bundle.templates) {
+    for (const node of tpl.nodes.filter((n) => n.kind === 'text')) {
+      const legacyGeo = computeTextSlotGeometry(node, gmLegacy);
+      const nativeGeo = computeTextSlotGeometry(node, gmDpr2);
+      assert.equal(nativeGeo.native, true, `${tpl.name}:${node.id}`);
+      for (let i = 0; i < legacyGeo.maxChars; i += 1) {
+        const legacyCenter = legacyGeo.xs[i] + legacyGeo.quadW / 2;
+        const nativeCenter = nativeGeo.xs[i] + nativeGeo.quadW / 2;
+        assert.ok(Math.abs(nativeCenter - legacyCenter) < 1e-9, `${tpl.name}:${node.id} slot ${i} center preserved`);
+        assert.equal((nativeGeo.xs[i] * 2) - Math.floor(nativeGeo.xs[i] * 2), 0.5, `${tpl.name}:${node.id} slot ${i} half-integer device origin`);
+      }
+    }
+  }
+  // The DPR2 timer spans carry the same centers as DPR1 spans.
+  const sp1 = spans(html1.match(/data-box-id="hud:timerText:text"[^>]*>(.*?)<\/div>/s)[1]);
+  const sp2 = spans(html2.match(/data-box-id="hud:timerText:text"[^>]*>(.*?)<\/div>/s)[1]);
+  assert.equal(sp2.length, sp1.length);
+  sp2.forEach((m, i) => {
+    const center1 = Number(sp1[i][1]) + Number(sp1[i][3]) / 2;
+    const center2 = Number(m[1]) + Number(m[3]) / 2;
+    assert.ok(Math.abs(center2 - center1) < 1e-9, `timer slot ${i} span center unchanged`);
+    assert.equal(Number(m[3]), 15.5);
+    assert.equal(Number(m[4]), 35.5);
+  });
 });
 
 // --------------------------------------------------------------- box pairing

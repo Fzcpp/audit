@@ -20,12 +20,15 @@ import {
   ATLAS_GLYPH_COUNT,
   bakeGlyphsIntoAtlas,
   buildGlyphAtlas,
+  collectTextFontSizes,
   collectTextGlyphCodePoints,
   collectUsedGlyphCodePoints,
   createFallbackGlyphMetrics,
   emptyGlyphAtlasBuildSegments,
   glyphCellOrigin,
   glyphSlotIndex,
+  resolveNativeGlyphPlan,
+  WEBGL2_MIN_MAX_TEXTURE_SIZE,
 } from './text-atlas.mjs';
 import { computeExpectedVecBoxes, compareLogicalBoxes } from './expected-boxes.mjs';
 import { OwnRustKernelMountController, emptyControllerMountSegments, estimateControllerPerfNowOverheadMs } from './own-kernel-session.mjs';
@@ -120,6 +123,11 @@ function uploadGlyphAtlasToRenderer(renderer, glyphTexture, glyphCanvas) {
     gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, false);
     gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, false);
     gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, glyphCanvas);
+    // M318-R1: the atlas height is dynamic (base 512x432 .. 512x2160), so the
+    // shader's u_atlasRect must be derived from the uploaded canvas, not a constant.
+    if (typeof renderer.setGlyphAtlasRect === 'function') {
+      renderer.setGlyphAtlasRect(glyphCanvas.width, glyphCanvas.height);
+    }
     gl.activeTexture(prevActive);
     return true;
   } catch {
@@ -293,6 +301,8 @@ export function createMountIRPageApi(options = {}) {
     pendingUploadSlots: [],
     uploadedToRenderer: false,
     uploadMs: 0,
+    nativePlan: null,
+    maxTextureSize: null,
   };
   // M262-R2: a caller-supplied glyphMetrics table may omit bakedSlots (the pre-M262 shape).
   // Normalize it on adoption so lazy-bake bookkeeping (which keys off bakedSlots) works instead
@@ -511,7 +521,7 @@ export function createMountIRPageApi(options = {}) {
 
   function bakeMissingGlyphsNow(codePoints, rendererForUpload) {
     if (!hasDom || !glyphAtlasState.built || !glyphAtlasState.ctx || !glyphMetrics) {
-      return { bakedNow: false, bakedSlots: [], bakeMeasureTextCalls: 0, buildMs: 0 };
+      return { bakedNow: false, bakedSlots: [], pageCells: [], bakeMeasureTextCalls: 0, buildMs: 0 };
     }
     const missing = [];
     for (const cp of codePoints) {
@@ -522,32 +532,39 @@ export function createMountIRPageApi(options = {}) {
       // M262-R2: nothing new to bake, but retry any pending GL sub-upload (a previous flush may
       // have failed transiently); otherwise the pending cells would wait for the next new glyph.
       flushPendingGlyphUploads(rendererForUpload || apiState.renderer);
-      return { bakedNow: false, bakedSlots: [], bakeMeasureTextCalls: 0, buildMs: 0 };
+      return { bakedNow: false, bakedSlots: [], pageCells: [], bakeMeasureTextCalls: 0, buildMs: 0 };
     }
     const measureBefore = measureTextProbe ? measureTextProbe.count : 0;
     const t0 = performance.now();
     const lazySeg = emptyGlyphAtlasBuildSegments();
-    const { bakedSlots, measureTextCalls } = bakeGlyphsIntoAtlas(glyphAtlasState.ctx, glyphMetrics, missing, lazySeg);
+    const { bakedSlots, pageCells = [], measureTextCalls } = bakeGlyphsIntoAtlas(glyphAtlasState.ctx, glyphMetrics, missing, lazySeg);
     const buildMs = round6(performance.now() - t0);
     lazySeg.totalMs = buildMs;
     glyphAtlasState.lastLazyBakeSegments = lazySeg;
     const probeDelta = measureTextProbe ? measureTextProbe.count - measureBefore : measureTextCalls;
     glyphAtlasState.bakeMeasureTextCalls += probeDelta;
     glyphAtlasState.lazyBakeMeasureTextCalls += probeDelta;
+    // M318-R1: bakedSlots is the logical base-slot list (one entry per glyph);
+    // native page cells are tracked separately for the GL sub-upload queue so the
+    // disclosed lazyBakedGlyphCount stays a glyph count at every DPR.
     glyphAtlasState.lazyBakedGlyphCount += bakedSlots.length;
     glyphAtlasState.lastLazyBake = {
       at: 'incremental-glyph-bake',
       codePoints: missing.slice(),
       bakedSlots: bakedSlots.slice(),
+      pageCells: pageCells.slice(),
       measureTextCalls: probeDelta,
       buildMs,
     };
     for (const slotIndex of bakedSlots) {
       if (!glyphAtlasState.pendingUploadSlots.includes(slotIndex)) glyphAtlasState.pendingUploadSlots.push(slotIndex);
     }
+    for (const cellIndex of pageCells) {
+      if (!glyphAtlasState.pendingUploadSlots.includes(cellIndex)) glyphAtlasState.pendingUploadSlots.push(cellIndex);
+    }
     syncGlyphAtlasStateCounters();
-    if (rendererForUpload && bakedSlots.length > 0) flushPendingGlyphUploads(rendererForUpload);
-    return { bakedNow: bakedSlots.length > 0, bakedSlots, bakeMeasureTextCalls: probeDelta, buildMs };
+    if (rendererForUpload && (bakedSlots.length > 0 || pageCells.length > 0)) flushPendingGlyphUploads(rendererForUpload);
+    return { bakedNow: bakedSlots.length > 0, bakedSlots, pageCells, bakeMeasureTextCalls: probeDelta, buildMs };
   }
 
   function flushPendingGlyphUploads(renderer) {
@@ -568,7 +585,25 @@ export function createMountIRPageApi(options = {}) {
     if (!glyphAtlasState.built) {
       const measureBeforeBake = measureTextProbe ? measureTextProbe.count : 0;
       const tAtlas0 = performance.now();
-      const built = buildGlyphAtlas(usedCodePoints);
+      // M318-R1: resolve the native page plan (with the live WebGL2 MAX_TEXTURE_SIZE
+      // clamp) before allocating the atlas so its height follows the actual plan:
+      // base-only 512x432 when no native page applies (DPR1/odd DPR/fallback), or
+      // base + pageCount rows on even DPRs. No 6x canvas/clear/upload on DPR1.
+      // A live renderer whose limit is unreadable falls back to the WebGL2
+      // guaranteed minimum (2048 => at most 3 native pages, 1728px); headless /
+      // no-GL pages upload nothing and keep the unclamped plan for tests.
+      const dprForPlan = (typeof window !== 'undefined' && window && typeof window.devicePixelRatio === 'number' && Number.isFinite(window.devicePixelRatio))
+        ? window.devicePixelRatio
+        : 1;
+      const hasLiveRenderer = Boolean(sharedGpuRenderer && !sharedGpuRenderer.headless);
+      const rendererLimit = hasLiveRenderer && typeof sharedGpuRenderer.maxTextureSize === 'number' && sharedGpuRenderer.maxTextureSize > 0
+        ? sharedGpuRenderer.maxTextureSize
+        : null;
+      const maxTextureSize = rendererLimit !== null ? rendererLimit : (hasLiveRenderer ? WEBGL2_MIN_MAX_TEXTURE_SIZE : null);
+      const nativePlan = resolveNativeGlyphPlan({ fontSizes: [...collectTextFontSizes(bundle)], dpr: dprForPlan, maxTextureSize });
+      const built = buildGlyphAtlas(usedCodePoints, { nativePlan });
+      glyphAtlasState.nativePlan = nativePlan;
+      glyphAtlasState.maxTextureSize = maxTextureSize;
       glyphAtlasState.canvas = built.canvas;
       glyphAtlasState.ctx = built.ctx || null;
       glyphAtlasState.built = true;
@@ -585,6 +620,9 @@ export function createMountIRPageApi(options = {}) {
             glyphMetrics.bakedSlots[slot] = 1;
             if (glyphMetrics.advances && built.metrics.advances) glyphMetrics.advances[slot] = built.metrics.advances[slot];
           }
+        }
+        if (built.metrics.precomputedNativePlan && !glyphMetrics.precomputedNativePlan) {
+          glyphMetrics.precomputedNativePlan = built.metrics.precomputedNativePlan;
         }
       }
       glyphAtlasState.metrics = glyphMetrics;
@@ -1113,7 +1151,14 @@ export function createMountIRPageApi(options = {}) {
         glyphAtlasSubsetGlyphCountThisMount: glyphAtlasThisMount.subsetGlyphCount !== undefined ? glyphAtlasThisMount.subsetGlyphCount : null,
         glyphAtlasSupplementalBakeMeasureTextCallsThisMount: glyphAtlasThisMount.supplementalBakeMeasureTextCalls || 0,
         glyphAtlasLazyBakeMeasureTextCallsTotal: glyphAtlasState.lazyBakeMeasureTextCalls,
+        glyphAtlasLazyBakedGlyphCountTotal: glyphAtlasState.lazyBakedGlyphCount,
         glyphAtlasBakedGlyphCountTotal: glyphAtlasState.bakedGlyphCount || 0,
+        glyphAtlasWidth: glyphAtlasState.canvas ? glyphAtlasState.canvas.width : null,
+        glyphAtlasHeight: glyphAtlasState.canvas ? glyphAtlasState.canvas.height : null,
+        glyphAtlasNativePageCount: glyphAtlasState.nativePlan && glyphAtlasState.nativePlan.ok ? Math.max(0, glyphAtlasState.nativePlan.maxPageIndex || 0) : 0,
+        glyphAtlasMaxTextureSize: glyphAtlasState.maxTextureSize,
+        glyphAtlasNativePlanClampedByMaxTextureSize: Boolean(glyphAtlasState.nativePlan && glyphAtlasState.nativePlan.clampedByMaxTextureSize),
+        glyphAtlasNativePlanDisabledReason: glyphAtlasState.nativePlan && glyphAtlasState.nativePlan.disabledReason ? glyphAtlasState.nativePlan.disabledReason : null,
         glyphAtlasTotalGlyphCount: ATLAS_GLYPH_COUNT,
         runtimeMetricsAfterMount: runtime.snapshotMetrics(),
         kernelMode,
@@ -1142,7 +1187,7 @@ export function createMountIRPageApi(options = {}) {
     };
   }
   function bakeGlyphsForTextValue(value) {
-    if (typeof value !== 'string' || !value) return { bakedNow: false, bakedSlots: [], bakeMeasureTextCalls: 0 };
+    if (typeof value !== 'string' || !value) return { bakedNow: false, bakedSlots: [], pageCells: [], bakeMeasureTextCalls: 0 };
     return bakeMissingGlyphsNow(collectTextGlyphCodePoints(value), apiState.renderer);
   }
 
@@ -1216,7 +1261,7 @@ export function createMountIRPageApi(options = {}) {
     // M262: a text value containing a glyph not yet baked lazily bakes exactly those cells
     // (one measureText each, honestly counted) and sub-uploads them before the slot write, so
     // already-baked L1 updates keep measureText=0 and no blank cell is ever sampled.
-    const lazyBake = typeof value === 'string' ? bakeGlyphsForTextValue(value) : { bakedNow: false, bakedSlots: [], bakeMeasureTextCalls: 0 };
+    const lazyBake = typeof value === 'string' ? bakeGlyphsForTextValue(value) : { bakedNow: false, bakedSlots: [], pageCells: [], bakeMeasureTextCalls: 0 };
     apiState.updateCallCount += 1;
     const key = typeof handleOrKey === 'string' ? handleOrKey : `slotId:${handleOrKey && handleOrKey.slotId}`;
     let resolved = handleOrKey;
@@ -1227,6 +1272,9 @@ export function createMountIRPageApi(options = {}) {
     if (result && typeof result === 'object' && lazyBake.bakedNow) {
       result.glyphAtlasLazyBakeMeasureTextCalls = lazyBake.bakeMeasureTextCalls;
       result.glyphAtlasLazyBakedSlots = lazyBake.bakedSlots.slice();
+      if (lazyBake.pageCells && lazyBake.pageCells.length > 0) {
+        result.glyphAtlasLazyBakedPageCells = lazyBake.pageCells.slice();
+      }
     }
     return result;
   }
