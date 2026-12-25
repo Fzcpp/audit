@@ -808,7 +808,7 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
             }
         } else {
             let white_space = self.keyword(index, "whiteSpace", "normal");
-            (white_space.contains("pre"), white_space.contains("nowrap") || white_space == "pre")
+            (style::contains_sub(white_space, "pre"), style::contains_sub(white_space, "nowrap") || white_space == "pre")
         };
         // text-align 的 start/end 取决于书写方向：rtl 下 start 就是右对齐。
         let align_kind: u8 = if crate::layout::INLINE_BOX_FLEX_FAST {

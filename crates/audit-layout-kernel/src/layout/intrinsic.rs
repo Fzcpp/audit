@@ -200,7 +200,7 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
             style_value.white_space_flags()
         } else {
             let white_space = self.keyword(index, "whiteSpace", "normal");
-            (white_space.contains("pre"), white_space.contains("nowrap") || white_space == "pre")
+            (style::contains_sub(white_space, "pre"), style::contains_sub(white_space, "nowrap") || white_space == "pre")
         };
         if if crate::layout::WASM_BODY6_FAST { style_value.is_flex_container() } else { self.is_flex_container(index) } {
             let row_flex = if crate::layout::WASM_BODY6_FAST { style_value.keyword("flexDirection", "row") } else { self.keyword(index, "flexDirection", "row") }.starts_with("row");
@@ -544,10 +544,10 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
         let style_value = self.style_of(index);
         let raw = if crate::layout::WASM_BODY6_FAST { style_value.raw("textIndent") } else { self.raw(index, "textIndent") };
         let trimmed = raw.trim();
-        if trimmed.is_empty() || trimmed == "none" || trimmed == "0" || trimmed == "0px" || trimmed.contains("hanging") {
+        if trimmed.is_empty() || trimmed == "none" || trimmed == "0" || trimmed == "0px" || style::contains_sub(trimmed, "hanging") {
             return 0.0;
         }
-        if trimmed.contains("each-line") {
+        if style::contains_sub(trimmed, "each-line") {
             let cleaned = trimmed.split_whitespace().filter(|part| *part != "each-line").collect::<Vec<_>>().join(" ");
             return style::resolved(cleaned.as_str(), 0.0, font_size, 0.0).unwrap_or(0.0);
         }

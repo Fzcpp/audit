@@ -400,7 +400,7 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
             container_style.white_space_flags()
         } else {
             let white_space = self.keyword(index, "whiteSpace", "normal");
-            (white_space.contains("pre"), white_space.contains("nowrap") || white_space == "pre")
+            (style::contains_sub(white_space, "pre"), style::contains_sub(white_space, "nowrap") || white_space == "pre")
         };
         let rtl = if crate::layout::WASM_BODY2_FAST { container_style.is_rtl() } else { self.keyword(index, "direction", "ltr") == "rtl" };
         let main_axis_reverse = direction_reverse ^ (row_axis && rtl);

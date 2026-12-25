@@ -76,7 +76,9 @@ pub(super) fn split_top(text: &str) -> Vec<String> {
 pub(super) fn track_min(token: &str, available: f32) -> f32 {
     let text = token.trim();
     if let Some(inner) = text.strip_prefix("minmax(") {
-        let first = inner.trim_end_matches(')').splitn(2, ',').next().unwrap_or("0px");
+        let mut inner = inner;
+        while let Some(stripped) = inner.strip_suffix(')') { inner = stripped; }
+        let first = inner.splitn(2, ',').next().unwrap_or("0px");
         return track_min(first, available);
     }
     if text == "auto" || text == "none" {
@@ -809,9 +811,9 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
             placed.push(slot);
         }
         // 自动填充：行优先，从左到右找第一个放得下的位置（只定列的项把游标移到那一列）。
-        let flow = self.raw(index, "gridAutoFlow").to_lowercase();
-        let column_flow = flow.split_whitespace().any(|part| part == "column");
-        let dense = flow.split_whitespace().any(|part| part == "dense");
+        let flow = self.raw(index, "gridAutoFlow");
+        let column_flow = flow.split_whitespace().any(|part| part.eq_ignore_ascii_case("column"));
+        let dense = flow.split_whitespace().any(|part| part.eq_ignore_ascii_case("dense"));
         if column_flow {
             // 列优先：沿一列向下填，行数由显式行模板决定（没有模板时按 1 行），
             // 一行满了再开下一列。Chrome 在无显式行时会把 5 项排成 5 列 1 行。
@@ -938,7 +940,7 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
 
         // auto-fit：没有用到的尾部轨道会塌缩，剩余空间分给有内容的轨道。
         // auto-fill 保留空轨道（本函数上面已按可用宽算好数量）。
-        if cols_raw.contains("auto-fit") {
+        if style::contains_sub(cols_raw, "auto-fit") {
             let used_columns = cells.iter().map(|cell| cell.col + cell.col_span).max().unwrap_or(0);
             if used_columns > 0 && used_columns < columns.len() {
                 columns.truncate(used_columns);

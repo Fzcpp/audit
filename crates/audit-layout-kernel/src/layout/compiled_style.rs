@@ -170,7 +170,7 @@ fn cached_edge_value(raw: &str, ch_width: f32) -> Option<f32> {
     if raw.is_empty() {
         return Some(0.0);
     }
-    if raw.contains('%') || raw.contains("em") || style::contains_ch_unit(raw) {
+    if raw.contains('%') || style::contains_sub(raw, "em") || style::contains_ch_unit(raw) {
         return None;
     }
     Some(style::resolved(raw, 0.0, 0.0, ch_width).unwrap_or(0.0))
@@ -1465,7 +1465,7 @@ impl CompiledStyle {
         self.padding_px = padding_px;
         self.border_px = border_px;
         let raw_font = self.get(Field::FontSize);
-        self.font_size_pre = if raw_font.is_empty() || raw_font.contains("em") || style::contains_ch_unit(raw_font) {
+        self.font_size_pre = if raw_font.is_empty() || style::contains_sub(raw_font, "em") || style::contains_ch_unit(raw_font) {
             None
         } else {
             style::resolved(raw_font, 16.0, 16.0, ch_width).filter(|size| *size > 0.0)
@@ -1494,17 +1494,17 @@ impl CompiledStyle {
         let float_value = self.keyword("float", "none");
         let mut flags = 0u32;
         if display == "none" { flags |= LF_DISPLAY_NONE; }
-        if display.contains("flex") { flags |= LF_FLEX_CONTAINER; }
-        if display.contains("grid") { flags |= LF_GRID_CONTAINER; }
-        if display.contains("inline") { flags |= LF_INLINE_DISPLAY; }
+        if style::contains_sub(display, "flex") { flags |= LF_FLEX_CONTAINER; }
+        if style::contains_sub(display, "grid") { flags |= LF_GRID_CONTAINER; }
+        if style::contains_sub(display, "inline") { flags |= LF_INLINE_DISPLAY; }
         if display.starts_with("inline") { flags |= LF_INLINE_START; }
         if matches!(display, "table" | "inline-table") { flags |= LF_TABLE_CONTAINER; }
         if matches!(position, "absolute" | "fixed") { flags |= LF_OUT_OF_FLOW; }
         if position == "fixed" { flags |= LF_FIXED; }
         if position != "static" { flags |= LF_POSITIONED; }
         if overflow != "visible" || float_value != "none" || matches!(position, "absolute" | "fixed")
-            || display.contains("inline-block") || display.contains("inline-flex")
-            || display.contains("inline-grid") || display.contains("inline-table")
+            || style::contains_sub(display, "inline-block") || style::contains_sub(display, "inline-flex")
+            || style::contains_sub(display, "inline-grid") || style::contains_sub(display, "inline-table")
             || display == "flow-root" || display == "table-cell" || display == "flex" || display == "grid" {
             flags |= LF_BFC_STYLE;
         }
@@ -1519,8 +1519,8 @@ impl CompiledStyle {
         if overflow_axis_visible_raw(self.raw("overflowY"), overflow) { flags |= LF_OVERFLOW_Y_VISIBLE; }
         if display == "inline" { flags |= LF_DISPLAY_INLINE_EXACT; }
         let white_space = self.keyword("whiteSpace", "normal");
-        if white_space.contains("pre") { flags |= LF_WHITE_SPACE_PRE; }
-        if white_space.contains("nowrap") || white_space == "pre" { flags |= LF_WHITE_SPACE_NOWRAP; }
+        if style::contains_sub(white_space, "pre") { flags |= LF_WHITE_SPACE_PRE; }
+        if style::contains_sub(white_space, "nowrap") || white_space == "pre" { flags |= LF_WHITE_SPACE_NOWRAP; }
         if self.keyword("direction", "ltr") == "rtl" { flags |= LF_RTL; }
         let container_type = self.keyword("containerType", "normal");
         if container_type == "size" || container_type == "inline-size" { flags |= LF_CONTAINER_SIZE_INLINE; }
@@ -1608,13 +1608,13 @@ impl CompiledStyle {
         if crate::layout::LAYOUT_TRIM_FAST { (self.layout_flags & LF_POSITIONED) != 0 } else { self.position() != "static" }
     }
     pub(super) fn is_flex_container(&self) -> bool {
-        if crate::layout::LAYOUT_TRIM_FAST { (self.layout_flags & LF_FLEX_CONTAINER) != 0 } else { self.display().contains("flex") }
+        if crate::layout::LAYOUT_TRIM_FAST { (self.layout_flags & LF_FLEX_CONTAINER) != 0 } else { style::contains_sub(self.display(), "flex") }
     }
     pub(crate) fn is_grid_container(&self) -> bool {
-        if crate::layout::LAYOUT_TRIM_FAST { (self.layout_flags & LF_GRID_CONTAINER) != 0 } else { self.display().contains("grid") }
+        if crate::layout::LAYOUT_TRIM_FAST { (self.layout_flags & LF_GRID_CONTAINER) != 0 } else { style::contains_sub(self.display(), "grid") }
     }
     pub(super) fn is_inline_display(&self) -> bool {
-        if crate::layout::LAYOUT_TRIM_FAST { (self.layout_flags & LF_INLINE_DISPLAY) != 0 } else { self.display().contains("inline") }
+        if crate::layout::LAYOUT_TRIM_FAST { (self.layout_flags & LF_INLINE_DISPLAY) != 0 } else { style::contains_sub(self.display(), "inline") }
     }
     pub(super) fn is_inline_start(&self) -> bool {
         if crate::layout::LAYOUT_TRIM_FAST { (self.layout_flags & LF_INLINE_START) != 0 } else { self.display().starts_with("inline") }
@@ -1631,8 +1631,8 @@ impl CompiledStyle {
             let float_value = self.keyword("float", "none");
             let position = self.position();
             !matches!(overflow, "visible") || float_value != "none" || matches!(position, "absolute" | "fixed")
-                || display.contains("inline-block") || display.contains("inline-flex")
-                || display.contains("inline-grid") || display.contains("inline-table")
+                || style::contains_sub(display, "inline-block") || style::contains_sub(display, "inline-flex")
+                || style::contains_sub(display, "inline-grid") || style::contains_sub(display, "inline-table")
                 || display == "flow-root" || display == "table-cell" || display == "flex" || display == "grid"
         }
     }
@@ -1678,7 +1678,7 @@ impl CompiledStyle {
             ((self.layout_flags & LF_WHITE_SPACE_PRE) != 0, (self.layout_flags & LF_WHITE_SPACE_NOWRAP) != 0)
         } else {
             let white_space = self.keyword("whiteSpace", "normal");
-            (white_space.contains("pre"), white_space.contains("nowrap") || white_space == "pre")
+            (style::contains_sub(white_space, "pre"), style::contains_sub(white_space, "nowrap") || white_space == "pre")
         }
     }
     pub(super) fn is_rtl(&self) -> bool {

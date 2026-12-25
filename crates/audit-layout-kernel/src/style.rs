@@ -33,6 +33,16 @@ pub fn ch_width(style: &Value) -> f32 {
     if raw.is_empty() { 0.0 } else { length(raw).unwrap_or(0.0).max(0.0) }
 }
 
+/// 子串查找（手写字节窗口，避免 `str::contains(&str)` 的 `StrSearcher` 单态化）。
+#[inline]
+pub fn contains_sub(text: &str, needle: &str) -> bool {
+    let hay = text.as_bytes();
+    let pat = needle.as_bytes();
+    if pat.is_empty() { return true; }
+    if pat.len() > hay.len() { return false; }
+    hay.windows(pat.len()).any(|w| w == pat)
+}
+
 /// 判断长度文本里是否有 ch 单位（按 token 边界，避免把 calc 的字母误判）。
 pub fn contains_ch_unit(text: &str) -> bool {
     let bytes = text.as_bytes();
