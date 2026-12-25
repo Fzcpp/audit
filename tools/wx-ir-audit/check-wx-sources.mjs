@@ -1491,9 +1491,13 @@ function canonicalizeOutputPath(absPath, depth = 0) {
   return path.join(canonicalizeOutputPath(parent, depth + 1), path.basename(resolved));
 }
 
-function isSameFileIdentity(statA, statB) {
+// Identity stats must be read with { bigint: true }: on Windows 64-bit NTFS file
+// IDs exceed Number.MAX_SAFE_INTEGER, so number stats round distinct files to the
+// same ino and the hardlink guard falsely flags unrelated files.
+export function isSameFileIdentity(statA, statB) {
   if (!statA || !statB) return false;
-  if (statA.ino === 0 || statB.ino === 0) return false;
+  if (typeof statA.ino !== 'bigint' || typeof statB.ino !== 'bigint') return false;
+  if (statA.ino === 0n || statB.ino === 0n) return false;
   return statA.dev === statB.dev && statA.ino === statB.ino;
 }
 
@@ -1517,7 +1521,7 @@ function resolveOutputTarget(outArg, inputs, cwd, force) {
   const outAbs = path.resolve(cwd, outArg);
   let outStat = null;
   try {
-    outStat = fs.statSync(outAbs);
+    outStat = fs.statSync(outAbs, { bigint: true });
   } catch (err) {
     if (err.code !== 'ENOENT') return { error: `cannot inspect --out path ${outArg} (${err.code || err.message})` };
   }
@@ -1538,7 +1542,7 @@ function resolveOutputTarget(outArg, inputs, cwd, force) {
     const inAbs = path.resolve(cwd, input);
     let inStat;
     try {
-      inStat = fs.statSync(inAbs);
+      inStat = fs.statSync(inAbs, { bigint: true });
     } catch {
       continue;
     }
@@ -1565,7 +1569,7 @@ function resolveOutputTarget(outArg, inputs, cwd, force) {
     for (const fileAbs of collectInputFileTargets(inputs, cwd)) {
       let fileStat;
       try {
-        fileStat = fs.statSync(fileAbs);
+        fileStat = fs.statSync(fileAbs, { bigint: true });
       } catch {
         continue;
       }
