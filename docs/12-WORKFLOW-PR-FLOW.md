@@ -150,7 +150,7 @@ Tower 内部：`tower.plan` 建 mission；`tower.spawn` 派 worker/reviewer；`t
 - 【代码实证】`.github/pull_request_template.md`、`.github/CODEOWNERS`、`.github/workflows/pr-gate.yml`、`tools/pr-gate/scope-check.mjs`、`tools/pr-gate/directed-tests.mjs`、`tools/pr-gate/README.md` 已由 M188 合入（merge `c361fa2`）；`test/pr-gate/` 单测通过。
 - 【代码实证】GitHub 侧：`Fzcpp/audit` `main` 受保护（仅 PR；必需检查 `scope-guard`、`directed-tests`；禁强推禁删除）；已开启合并后自动删除分支；标签已建：`coding`、`review-needed`、`changes-requested`、`review-clean`、`ready-to-merge`、`ci-failing`、`blocked`；`dev` 已删除（API 404）。
 - 【代码实证】`pr-gate.yml` 触发分支将随本次规范更新为 `main` 与 `release/**`（不再包含 `dev`）。
-- 【未证实待验】Tower → GitHub PR 自动化桥接 `tools/pr-gate/pr-bridge.mjs`（M198 第二阶段，评审返工中）：默认 dry-run、`--apply` 才调用；推送短命分支、创建/幂等更新 PR、评审评论镜像、标签切换。未通过评审并实测前不声称可用。
+- 【未证实待验】Tower → GitHub PR 自动化桥接 `tools/pr-gate/pr-bridge.mjs`（M198 第二阶段，评审返工中）：默认 dry-run、`--apply` 才调用；推送短命分支、创建/幂等更新 PR、评审评论镜像、标签切换。未通过评审并实测前不声称可用。默认目标分支为 `main`（`DEFAULT_BASE`，M208/M274 已钉住回归测试），无需显式 `--base main`；显式 `--base release/vX.Y`/`dev` 只按普通目标分支透传。
 - 【未证实待验】独立 bot 账号原生 Approve 双人评审：尚未建立；建立后升级分支保护为 `required_approving_review_count>=1` 并启用 CODEOWNERS 评审。
 - 【未证实待验】首个 `release/vX.Y` 分支与 `vX.Y.Z` tag 尚未创建（等首个里程碑验收后按 §5 执行）。
 
