@@ -2010,20 +2010,28 @@ fn build_full_session(
     input_bytes: &[u8],
     aux_bytes: &[u8],
 ) -> Result<(), ()> {
-    session.slots.clear();
-    session.free_slots.clear();
-    session.id_to_slot.clear();
-    session.live_slots.clear();
+    // M458: a FULL build normally runs on a freshly allocated SessionTree
+    // (`step_on_input` creates it), so the slot/text drop glue and hash-map
+    // clears below never execute on the cold-mount first call. Skip the reset
+    // cluster while every container is empty; populated sessions still clear
+    // through the same out-of-line helper.
+    if !session.slots.is_empty()
+        || !session.free_slots.is_empty()
+        || !session.id_to_slot.is_empty()
+        || !session.live_slots.is_empty()
+        || !session.roots.is_empty()
+        || !session.fixed_slots.is_empty()
+        || !session.texts.is_empty()
+        || !session.text_ref_counts.is_empty()
+        || !session.free_text_refs.is_empty()
+        || !session.dirty.is_empty()
+        || !session.force_output.is_empty()
+        || !session.subtree_cache.is_empty()
+    {
+        reset_full_session_cold(session);
+    }
     session.live_order_dirty = false;
-    session.roots.clear();
-    session.fixed_slots.clear();
-    session.texts.clear();
-    session.text_ref_counts.clear();
-    session.free_text_refs.clear();
     session.next_text_ref = 0;
-    session.dirty.clear();
-    session.force_output.clear();
-    session.subtree_cache.clear();
     session.last_viewport = None;
     let count = node_count as usize;
     // Pre-size per-FULL containers (M267): a fresh session would otherwise
@@ -2146,6 +2154,26 @@ fn build_full_session(
     session.awaiting_full = false;
 
     Ok(())
+}
+
+/// M458: out-of-line reset for a populated session rebuilt by FULL. Keeping the
+/// container clears (and their NodeSlot/TextBundle/subtree-cache drop glue)
+/// here means the cold-mount first call only pays the emptiness checks.
+#[cold]
+#[inline(never)]
+fn reset_full_session_cold(session: &mut SessionTree) {
+    session.slots.clear();
+    session.free_slots.clear();
+    session.id_to_slot.clear();
+    session.live_slots.clear();
+    session.roots.clear();
+    session.fixed_slots.clear();
+    session.texts.clear();
+    session.text_ref_counts.clear();
+    session.free_text_refs.clear();
+    session.dirty.clear();
+    session.force_output.clear();
+    session.subtree_cache.clear();
 }
 
 /// M363: parent-chain validation replacing the transient children_map DFS
@@ -4303,5 +4331,78 @@ mod tests {
             assert_eq!(src.tag_flags(0), flag);
             assert_eq!(src.tag(0), name);
         }
+    }
+
+    #[test]
+    fn m458_reset_full_session_cold_clears_all_containers() {
+        let mut tree = SessionTree::new();
+        tree.slots.push(None);
+        tree.free_slots.push(4);
+        tree.id_to_slot.insert(1, 0);
+        tree.live_slots.push(0);
+        tree.roots.push(0);
+        tree.fixed_slots.push(0);
+        tree.texts.insert(1, TextBundle::default());
+        tree.text_ref_counts.insert(1, 1);
+        tree.free_text_refs.push(9);
+        tree.dirty.insert(0);
+        tree.force_output.insert(0);
+        tree.subtree_cache.insert(0, Vec::new());
+        reset_full_session_cold(&mut tree);
+        assert!(tree.slots.is_empty());
+        assert!(tree.free_slots.is_empty());
+        assert!(tree.id_to_slot.is_empty());
+        assert!(tree.live_slots.is_empty());
+        assert!(tree.roots.is_empty());
+        assert!(tree.fixed_slots.is_empty());
+        assert!(tree.texts.is_empty());
+        assert!(tree.text_ref_counts.is_empty());
+        assert!(tree.free_text_refs.is_empty());
+        assert!(tree.dirty.is_empty());
+        assert!(tree.force_output.is_empty());
+        assert!(tree.subtree_cache.is_empty());
+    }
+
+    #[test]
+    fn m458_build_full_session_reset_matches_fresh_session() {
+        let styles = typed_style_blob(&[
+            (1, &[("display", "block"), ("width", "100px"), ("height", "20px")]),
+            (2, &[("display", "block"), ("width", "60px"), ("height", "10px")]),
+        ]);
+        let (input_a, aux_a) = encode_nodes(&[
+            NodeSpec { id: 1, parent_local: -1, style_id: 1, flags: 0, order: 0, text: Some("AA"), advances: Some(&[8.0, 8.0]), font_metrics: Some((14.0, 4.0, 20.0)), width: None },
+            NodeSpec { id: 2, parent_local: 0, style_id: 2, flags: 0, order: 0, text: None, advances: None, font_metrics: None, width: None },
+        ]);
+        let (input_b, aux_b) = encode_nodes(&[
+            NodeSpec { id: 7, parent_local: -1, style_id: 2, flags: 0, order: 0, text: Some("B"), advances: Some(&[9.0]), font_metrics: Some((14.0, 4.0, 20.0)), width: None },
+        ]);
+        let viewport = Viewport { width: 200.0, height: 100.0 };
+
+        let mut fresh = SessionTree::new();
+        register_styles(&mut fresh, &styles).unwrap();
+        build_full_session(&mut fresh, 1, &input_b, &aux_b).unwrap();
+        let mut fresh_out = Vec::new();
+        fresh.layout_and_write(viewport.clone(), true, &mut fresh_out).unwrap();
+        assert_eq!(fresh_out.len(), AUDIT_OUTPUT_STRIDE as usize);
+
+        let mut reused = SessionTree::new();
+        register_styles(&mut reused, &styles).unwrap();
+        build_full_session(&mut reused, 2, &input_a, &aux_a).unwrap();
+        let mut out_a = Vec::new();
+        reused.layout_and_write(viewport.clone(), true, &mut out_a).unwrap();
+        assert_eq!(out_a.len(), 2 * AUDIT_OUTPUT_STRIDE as usize);
+        assert_eq!(reused.texts.len(), 2);
+
+        build_full_session(&mut reused, 1, &input_b, &aux_b).unwrap();
+        let mut out_b = Vec::new();
+        reused.layout_and_write(viewport, true, &mut out_b).unwrap();
+        assert_eq!(out_b, fresh_out, "FULL rebuild over a populated session must match a fresh session bit-for-bit");
+        assert_eq!(reused.slots.len(), 1);
+        assert_eq!(reused.live_slots, vec![0]);
+        assert_eq!(reused.roots, vec![0]);
+        assert_eq!(reused.id_to_slot.len(), 1);
+        assert_eq!(reused.texts.len(), 1);
+        assert_eq!(reused.text_ref_counts.len(), 1);
+        assert_eq!(reused.next_text_ref, 1, "text refs restart after reset");
     }
 }

@@ -718,6 +718,42 @@ test('⑥ own kernel wasm budget + structural invariants (M267..M426 provenance;
   // measured touched 116 -> 116 functions / codesize 307,000 -> 300,688 B,
   // dec2flt FromStr trio replaced by scan_number/parse_f32/parse_f64; touched
   // codesize is not converted to browser latency).
+  // M458 (small cold-branch splits per M449 rollout on the M440 base):
+  // - audit_abi.rs build_full_session: container clears + drop glue moved to
+  //   #[cold] #[inline(never)] reset_full_session_cold, guarded by container
+  //   emptiness checks (fresh FULL sessions from step_on_input are empty, so
+  //   the reset is skipped; populated sessions still clear identically).
+  // - layout/mod.rs run_engine: fixed-node sort + layout loop moved to
+  //   #[cold] #[inline(never)] layout_fixed_nodes_cold, called only when
+  //   fixed_nodes is non-empty.
+  // - layout/compiled_style.rs compile_font_signature: split evaluated and
+  //   skipped per the mission skip clause (M415 already keeps general/rare
+  //   sub-parsers out-of-line; default-shaped styles in the 241-node scene all
+  //   carry a non-empty fontSize, so outlining the default size parse and
+  //   fs_parse_px was executed and measured +496 B touched codesize). Only a
+  //   default/general parity Rust test and the skip note remain.
+  // - layout_and_write: skipped (its viewport reset executes on the first
+  //   mount and its cold leaves were already outlined by M383/M434; no
+  //   unexecuted branch worth splitting).
+  // Artifact 527,621 -> 527,790 B (+169 B, within the unchanged 584,723 B
+  // budget; cold helpers add prologues, touched codesize is the tracked
+  // metric); two fresh offline --locked rebuilds in separate empty
+  // CARGO_TARGET_DIRs byte-identical sha256 bfecf8a8...292b (full:
+  // bfecf8a88e21144aa0e558079d6cda48bff3a4b3c7fccd7ccba306ae28c5292b);
+  // exports 23 / imports 0 unchanged. 241-node FULL trace probe (same M449
+  // harness, fresh Node v24.15.0 process, --trace-wasm-compilation-times):
+  // touched Liftoff functions 106 -> 106, codesize 255,568 -> 250,944 B
+  // (-4,624 B, -1.81%), body 99,350 -> 97,840 B; build_full_session 10,744 ->
+  // 8,220 codesize / 4,144 -> 3,318 body, run_layout_source 20,884 -> 18,784 /
+  // 8,238 -> 7,554; reset_full_session_cold and layout_fixed_nodes_cold are
+  // not touched. 241-box computeKernelBoxReport hash 8f3ea1b6...fb83 and
+  // 241-row hash 96691f21...cbbd unchanged; new M458 fixed-node (4 frames +
+  // remount) and default/general fontSize (2em geometry, 3 frames + remount)
+  // fixtures bit-identical to hashes captured on the M440 base; FontSignature
+  // default/general key parity over 17 size forms; cargo test --offline
+  // --locked 79 passed / 0 failed (76 + 3 new M458 tests);
+  // test/layout-l2-own/m458-small-cold-splits.test.mjs (6 tests). Touched
+  // codesize is not converted to browser latency.
   // M429 budget-only policy: no exact size/sha pin. Provenance of the committed
   // dist artifact at the M429 baseline (for reviewers rebuilding in a clean
   // CARGO_TARGET_DIR and comparing against dist directly): 525,926 B,
