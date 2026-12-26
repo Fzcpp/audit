@@ -75,13 +75,32 @@ export function listAvailableFonts(fontDirs = DEFAULT_FONT_DIRS) {
 }
 
 export function isPathInside(baseDir, candidatePath, platform = process.platform) {
-  const base = path.resolve(baseDir);
-  const cand = path.resolve(candidatePath);
-  const fold = (s) => (platform === 'win32' ? s.toLowerCase() : s);
-  const b = fold(base);
-  const c = fold(cand);
+  // Resolve with the requested platform's semantics, never the host's, so
+  // win32 paths behave the same on POSIX hosts and posix paths on Windows.
+  // Absolute drive/UNC (win32) and absolute posix paths are 100% host-free.
+  // Relative inputs anchor at cwd via plat.resolve, matching legacy callers
+  // (mounts[].dir, fontDirs may be relative and pair with path.resolve
+  // absolute candidates). Win32 root-relative inputs (\foo) have no drive
+  // at all, so plat.resolve would borrow the current drive from cwd; anchor
+  // them deterministically at C:\ instead.
+  const plat = platform === 'win32' ? path.win32 : path.posix;
+  const fold = platform === 'win32' ? (s) => s.toLowerCase() : (s) => s;
+  const resolveForPlatform = (value) => {
+    const s = String(value ?? '');
+    if (platform === 'win32') {
+      const { root } = plat.parse(s);
+      const isUnc = root.startsWith('\\\\');
+      const isDrive = /^[A-Za-z]:/.test(root);
+      if (isDrive || isUnc) return plat.resolve(s);
+      if (plat.isAbsolute(s)) return plat.resolve('C:\\', s);
+      return plat.resolve(s);
+    }
+    return plat.resolve(s);
+  };
+  const b = fold(resolveForPlatform(baseDir));
+  const c = fold(resolveForPlatform(candidatePath));
   if (b === c) return true;
-  const prefix = b.endsWith(path.sep) ? b : b + path.sep;
+  const prefix = b.endsWith(plat.sep) ? b : b + plat.sep;
   return c.startsWith(prefix);
 }
 
