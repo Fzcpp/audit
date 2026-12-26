@@ -339,6 +339,125 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
         (cursor, pending, first)
     }
 
+    /// M426：block_fill 单子在流子盒处理冷路径助手（按 M405 计划；241-node FULL 场景中的容器
+    /// 子盒全为脱流绝对定位，从不进入这里）。
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn block_fill_flow_child(
+        &mut self,
+        index: usize,
+        kid: usize,
+        kid_style: &CompiledStyle,
+        cx: f32,
+        cy: f32,
+        cw: f32,
+        ch: f32,
+        font_size: f32,
+        base: Option<[std::primitive::f32; 4]>,
+        mut cursor: f32,
+        mut pending: f32,
+        mut first: bool,
+        absorbs_top: bool,
+        mut anon_lines_started: bool,
+        floats: &mut Vec<FloatBox>,
+        runs_before: &FxHashMap<usize, Vec<(usize, usize)>>,
+    ) -> (f32, f32, bool, bool) {
+        if let Some(runs) = runs_before.get(&kid) {
+            self.lay_anonymous_runs(
+                index, runs, cx, cw, ch, font_size, base, floats,
+                &mut cursor, &mut pending, &mut first, absorbs_top, &mut anon_lines_started,
+            );
+        }
+        let kid_font = self.font_size_of(kid, font_size);
+        let kid_margin = self.margin_edges(kid, kid_style, cw, kid_font);
+        let float_value = self.field_keyword(kid, Field::Float, "none");
+
+        if float_value == "left" || float_value == "right" {
+            self.block_fill_float_child(
+                kid, kid_margin, cx, cy, cw, ch, kid_font, base, cursor, floats, float_value,
+            );
+            return (cursor, pending, first, anon_lines_started);
+        }
+
+        // clear：换到相关浮动之下。
+        let clear = kid_style.field_keyword(Field::Clear, "none");
+        if clear != "none" {
+            let (new_cursor, new_pending) = block_fill_clear_child(floats, clear, cursor, pending);
+            cursor = new_cursor;
+            pending = new_pending;
+        }
+
+        // 块容器里的**行内级**子盒（inline-flex / inline-grid / inline-block）：要包成匿名块
+        // 并建行内格式化上下文（CSS 2.1 §9.2.1.1）：宽度收缩到内容宽，按合成基线（第一个
+        // 在流子盒的底边；flex 容器的基线取自第一个弹性项）对齐到容器 strut。少了这条
+        // .brand 会矮 6.5px——打砖块/水果忍者首页因此整页下移 3.28px。
+        let kid_display = self.display_of(kid);
+        if kid_display.starts_with("inline") && kid_display != "inline" {
+            let (new_cursor, new_pending, new_first) = self.block_fill_inline_level_child(
+                kid, index, kid_margin, kid_font, cx, cw, ch, font_size, base, cursor, pending, first, absorbs_top,
+            );
+            return (new_cursor, new_pending, new_first, anon_lines_started);
+        }
+
+        // 块容器里的裸行内元素：对外报**文字盒**，但内容仍要真排一遍——
+        // 只 record 一个字体盒的话，它既没有行盒（绘制端画不出来），也没有 text-align。
+        if self.display_of(kid) == "inline" && self.intrinsic_chrome(kid, cw, font_size) <= 0.01 {
+            let (new_cursor, new_pending, new_first) = self.block_fill_bare_inline_child(
+                kid, index, kid_margin, kid_font, cx, cw, ch, font_size, base, cursor, pending, first, absorbs_top,
+            );
+            return (new_cursor, new_pending, new_first, anon_lines_started);
+        }
+        let escape = self.escaping_top(kid, cw, font_size);
+        let gap = if first && absorbs_top { 0.0 } else { collapse(pending, escape) };
+        // 普通块子盒不建立新 BFC 时，同一 BFC 的 float 会侵入它的行盒；把当前浮动列表传下去。
+        let child_floats: &[FloatBox] = if self.is_bfc_root(kid) { &[] } else { &floats[..] };
+        let laid = self.layout_box(kid, cx + kid_margin.left, cursor + gap, cw, ch, font_size, base, None, child_floats);
+        cursor = laid.rect[1] + laid.rect[3];
+        pending = laid.bottom_margin;
+        first = false;
+        (cursor, pending, first, anon_lines_started)
+    }
+
+    /// M426：block_fill 末尾匿名行 + 逃逸下边距冷路径助手（按 M405 计划；241-node FULL 场景
+    /// first 恒真且无 trailing_runs）。
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn block_fill_tail(
+        &mut self,
+        index: usize,
+        trailing_runs: &[(usize, usize)],
+        cx: f32,
+        cw: f32,
+        ch: f32,
+        font_size: f32,
+        base: Option<[std::primitive::f32; 4]>,
+        floats: &[FloatBox],
+        absorbs_top: bool,
+        mut anon_lines_started: bool,
+        self_bfc_root: bool,
+        border_bottom: f32,
+        padding_bottom: f32,
+        cy: f32,
+        mut cursor: f32,
+        mut pending: f32,
+        mut first: bool,
+    ) -> (std::primitive::f32, std::primitive::f32) {
+        if !trailing_runs.is_empty() {
+            self.lay_anonymous_runs(
+                index, trailing_runs, cx, cw, ch, font_size, base, floats,
+                &mut cursor, &mut pending, &mut first, absorbs_top, &mut anon_lines_started,
+            );
+        }
+        if first {
+            return (0.0, 0.0);
+        }
+        let escapes_bottom = border_bottom == 0.0 && padding_bottom == 0.0 && !self_bfc_root;
+        let bottom = if escapes_bottom { cursor } else { cursor + pending };
+        // 末尾子盒的下边距也要能穿出去，和自身的下边距一起参与父级的邻居折叠。
+        let escaped = if escapes_bottom { pending } else { 0.0 };
+        ((bottom - cy).max(0.0), escaped)
+    }
+
     /// 普通流堆叠。返回用掉的内容高度。
     pub(super) fn block_fill(
         &mut self,
@@ -352,25 +471,27 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
         inherited_floats: &[FloatBox],
     ) -> (std::primitive::f32, std::primitive::f32) {
         let entries = self.inline_of(index);
+        let self_text_empty = self.nodes.text(index).trim().is_empty();
         // M351：无子盒、无自身文本、无 inline 条目的叶子盒直接返回 (0, 0)，与下方
         // 第一轮 `first` 仍为 true 时的返回逐位一致（241-node 冷场景 173 个向量叶）。
-        if self.kids_of(index).is_empty() && self.nodes.text(index).trim().is_empty() && entries.is_empty() {
+        if self.kids_of(index).is_empty() && self_text_empty && entries.is_empty() {
             return (0.0, 0.0);
         }
         let style_value = self.style_of(index);
         let font_size = self.font_size_of(index, font);
         let padding = self.padding_edges(index, &style_value, cw, font_size);
         let border = self.border_edges(index, &style_value, cw, font_size);
-        let absorbs_top = border.top == 0.0 && padding.top == 0.0 && self.nodes.text(index).trim().is_empty() && !self.is_bfc_root(index);
+        let self_bfc_root = self.is_bfc_root(index);
+        let absorbs_top = border.top == 0.0 && padding.top == 0.0 && self_text_empty && !self_bfc_root;
 
         // 浮动：贴在当前流位置，按左/右并排；浮动不推进 cursor、也不撑高父盒。
         // 继承同一 BFC 祖先块已登记的浮动盒；后续普通块子盒的行盒也要按它们避让。
-        let mut floats: Vec<FloatBox> = inherited_floats.to_vec();
+        let mut floats: Vec<FloatBox> = if inherited_floats.is_empty() { Vec::new() } else { clone_float_boxes(inherited_floats) };
 
         // 块容器自身文本/行内子盒与块级子盒混排（CSS 2.1 §9.2.1.1）：连续的行内级内容
         // 要包成匿名块盒，再与块级子盒按 DOM 顺序依次堆叠。按 inline 序列把文本段归属到
         // 其后的第一个在流子盒，没有后继的归到末尾；脱流元素不打断匿名块。
-        let own_text = !self.nodes.text(index).trim().is_empty();
+        let own_text = !self_text_empty;
         let mut runs_before: FxHashMap<usize, Vec<(usize, usize)>> = FxHashMap::default();
         let mut trailing_runs: Vec<(usize, usize)> = Vec::new();
         let mut saw_text_entry = false;
@@ -392,84 +513,27 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
             first = false;
         }
         for kid in self.kids_of(index).iter().copied() {
-            if self.is_display_none(kid) || self.is_out_of_flow(kid) {
-                continue;
-            }
-            if let Some(runs) = runs_before.get(&kid) {
-                self.lay_anonymous_runs(
-                    index, runs, cx, cw, ch, font_size, base, &floats,
-                    &mut cursor, &mut pending, &mut first, absorbs_top, &mut anon_lines_started,
-                );
-            }
             let kid_style = self.style_of(kid);
-            let kid_font = self.font_size_of(kid, font_size);
-            let kid_margin = self.margin_edges(kid, &kid_style, cw, kid_font);
-            let float_value = self.field_keyword(kid, Field::Float, "none");
-
-            if float_value == "left" || float_value == "right" {
-                self.block_fill_float_child(
-                    kid, kid_margin, cx, cy, cw, ch, kid_font, base, cursor, &mut floats, float_value,
-                );
+            if kid_style.is_display_none() || kid_style.is_out_of_flow() {
                 continue;
             }
-
-            // clear：换到相关浮动之下。
-            let clear = kid_style.field_keyword(Field::Clear, "none");
-            if clear != "none" {
-                let (new_cursor, new_pending) = block_fill_clear_child(&floats, clear, cursor, pending);
-                cursor = new_cursor;
-                pending = new_pending;
-            }
-
-            // 块容器里的**行内级**子盒（inline-flex / inline-grid / inline-block）：要包成匿名块
-            // 并建行内格式化上下文（CSS 2.1 §9.2.1.1）：宽度收缩到内容宽，按合成基线（第一个
-            // 在流子盒的底边；flex 容器的基线取自第一个弹性项）对齐到容器 strut。少了这条
-            // .brand 会矮 6.5px——打砖块/水果忍者首页因此整页下移 3.28px。
-            let kid_display = self.display_of(kid);
-            if kid_display.starts_with("inline") && kid_display != "inline" {
-                let (new_cursor, new_pending, new_first) = self.block_fill_inline_level_child(
-                    kid, index, kid_margin, kid_font, cx, cw, ch, font_size, base, cursor, pending, first, absorbs_top,
-                );
-                cursor = new_cursor;
-                pending = new_pending;
-                first = new_first;
-                continue;
-            }
-
-            // 块容器里的裸行内元素：对外报**文字盒**，但内容仍要真排一遍——
-            // 只 record 一个字体盒的话，它既没有行盒（绘制端画不出来），也没有 text-align。
-            if self.display_of(kid) == "inline" && self.intrinsic_chrome(kid, cw, font_size) <= 0.01 {
-                let (new_cursor, new_pending, new_first) = self.block_fill_bare_inline_child(
-                    kid, index, kid_margin, kid_font, cx, cw, ch, font_size, base, cursor, pending, first, absorbs_top,
-                );
-                cursor = new_cursor;
-                pending = new_pending;
-                first = new_first;
-                continue;
-            }
-            let escape = self.escaping_top(kid, cw, font_size);
-            let gap = if first && absorbs_top { 0.0 } else { collapse(pending, escape) };
-            // 普通块子盒不建立新 BFC 时，同一 BFC 的 float 会侵入它的行盒；把当前浮动列表传下去。
-            let child_floats: &[FloatBox] = if self.is_bfc_root(kid) { &[] } else { &floats };
-            let laid = self.layout_box(kid, cx + kid_margin.left, cursor + gap, cw, ch, font_size, base, None, child_floats);
-            cursor = laid.rect[1] + laid.rect[3];
-            pending = laid.bottom_margin;
-            first = false;
-        }
-        if !trailing_runs.is_empty() {
-            self.lay_anonymous_runs(
-                index, &trailing_runs, cx, cw, ch, font_size, base, &floats,
-                &mut cursor, &mut pending, &mut first, absorbs_top, &mut anon_lines_started,
+            let (new_cursor, new_pending, new_first, new_anon) = self.block_fill_flow_child(
+                index, kid, kid_style, cx, cy, cw, ch, font_size, base, cursor, pending, first, absorbs_top,
+                anon_lines_started, &mut floats, &runs_before,
             );
+            cursor = new_cursor;
+            pending = new_pending;
+            first = new_first;
+            anon_lines_started = new_anon;
         }
-        let escapes_bottom = border.bottom == 0.0 && padding.bottom == 0.0 && !self.is_bfc_root(index);
-        if first {
+        if first && trailing_runs.is_empty() {
             return (0.0, 0.0);
         }
-        let bottom = if escapes_bottom { cursor } else { cursor + pending };
-        // 末尾子盒的下边距也要能穿出去，和自身的下边距一起参与父级的邻居折叠。
-        let escaped = if escapes_bottom { pending } else { 0.0 };
-        ((bottom - cy).max(0.0), escaped)
+        self.block_fill_tail(
+            index, &trailing_runs, cx, cw, ch, font_size, base, &floats,
+            absorbs_top, anon_lines_started, self_bfc_root, border.bottom, padding.bottom,
+            cy, cursor, pending, first,
+        )
     }
 
     #[inline(never)]
@@ -519,6 +583,13 @@ fn block_fill_clear_child(floats: &[FloatBox], clear: &str, cursor: f32, pending
     } else {
         (cursor, pending)
     }
+}
+
+/// M426：block_fill 继承浮动列表拷贝冷路径助手（按 M405 计划；241-node FULL 场景
+/// inherited_floats 恒空）。
+#[inline(never)]
+fn clone_float_boxes(src: &[FloatBox]) -> Vec<FloatBox> {
+    src.to_vec()
 }
 
 
