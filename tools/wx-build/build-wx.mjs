@@ -20,6 +20,12 @@
 //   /shared/**）冲突的保留目标（R3 P2-1 + M425）；校验在 plan 阶段
 //   （clean/写文件之前）。缺失宿主文件在写任何文件之前即拒绝。启动器探针仅在
 //   对应资产入包后才触达 WXWebAssembly.instantiate / wx.loadFont（R2 P2-2/P2-3）。
+//   M478：可选 `--probe-font minimal` 在构建期由纯 JS 确定性生成 400 B 最小合法
+//   探针 TTF（tools/wx-build/minimal-font.mjs），默认写入包内 fonts/minimal.ttf
+//   （--font-out 可覆盖），走与 --font 相同的目标路径守卫、launcher FONT_PATH /
+//   probe loadFont 行与 copiedAssets {kind:'font', source:'(generated:minimal)',
+//   dest, bytes} 记录；默认关闭，与 --font 互斥（冲突即报错），不依赖宿主字体、
+//   不提交二进制。wx.loadFont（L3/L4）是否接受该最小 TTF 属未证实待验。
 // - 可选引擎 bundle：`--engine-entry <host.mjs>`（或 `--engine-bundle [<host.mjs>]`，
 //   默认入口 tools/wx-build/engine-entry.mjs）在 plan 阶段静态打包到主包
 //   shared/audit-engine.js；引擎入口/相对导入缺失、非相对导入、动态 import、
@@ -71,6 +77,7 @@
 
 import fs from 'node:fs';
 import path from 'node:path';
+import crypto from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 
 import { buildContainer, buildStringsSection, openContainer } from '../../src/ir/container.mjs';
@@ -82,6 +89,7 @@ import {
   EngineBundleError,
   bundleEngine,
 } from './engine-bundle.mjs';
+import { PROBE_FONT_VARIANTS, buildProbeFont } from './minimal-font.mjs';
 
 export const WX_BUILD_SCHEMA_VERSION = 'audit-wx-build/1';
 export const WX_BUILD_EVIDENCE_LAYER = 'L1-static-file-bytes-only';
@@ -381,6 +389,19 @@ export function validateFontPath(fontPath) {
     throw new WxBuildError(`options.fontPath must be a string package path, got "${String(fontPath)}"`, 'WX_BUILD_INVALID_FONT_PATH');
   }
   return assertSafePackageRelPath(fontPath, 'options.fontPath', 'WX_BUILD_INVALID_FONT_PATH');
+}
+
+// M478：生成式探针字体开关。undefined/null（及 CLI 未传 --probe-font）即默认
+// 关闭（返回 null，既有 --font 路径不变）；否则必须是 PROBE_FONT_VARIANTS 之一。
+export function validateProbeFontOption(probeFont) {
+  if (probeFont === undefined || probeFont === null) return null;
+  if (typeof probeFont !== 'string' || !PROBE_FONT_VARIANTS.includes(probeFont)) {
+    throw new WxBuildError(
+      `options.probeFont (--probe-font) must be one of: ${PROBE_FONT_VARIANTS.join(', ')}; got "${String(probeFont)}"`,
+      'WX_BUILD_INVALID_PROBE_FONT',
+    );
+  }
+  return probeFont;
 }
 
 function loadHostAssetBytes(hostPath, cwdAbs, label) {
@@ -1627,6 +1648,13 @@ export function planWxBuild(options = {}) {
   // 引擎打包）全部在 assertSafeOutDir / cleanWxBuildOutDir 之前，非法值时旧
   // 产物原样保留、outDir 不留半成品；launcherGameJs 中的同码抛错仅作防御纵深。
   const workers = validateWorkersOption(options.workers);
+  const probeFont = validateProbeFontOption(options.probeFont);
+  if (probeFont && options.fontSource) {
+    throw new WxBuildError(
+      'options.probeFont (--probe-font) cannot be combined with options.fontSource (--font); use either the build-time generated probe font or a host font file',
+      'WX_BUILD_INVALID_PROBE_FONT_CONFLICT',
+    );
+  }
   const wasmAssets = collectWasmAssets(options, cwdAbs);
   const wasmUrls = wasmAssets.map((a) => a.dest);
   const wasmAsset = wasmAssets.find((a) => a.sourcePath) || null;
@@ -1637,7 +1665,12 @@ export function planWxBuild(options = {}) {
         const dest = resolvePackageDest(options.fontPath, `fonts/${path.basename(abs)}`, 'options.fontPath (--font-out)', 'WX_BUILD_INVALID_FONT_PATH');
         return { sourcePath: abs, dest: validateFontPath(dest), bytes };
       })()
-    : null;
+    : probeFont
+      ? (() => {
+          const dest = resolvePackageDest(options.fontPath, `fonts/${probeFont}.ttf`, 'options.fontPath (--font-out)', 'WX_BUILD_INVALID_FONT_PATH');
+          return { sourcePath: null, generated: probeFont, dest: validateFontPath(dest), bytes: buildProbeFont(probeFont) };
+        })()
+      : null;
   const fontPath = fontAsset ? fontAsset.dest : (options.fontPath ? validateFontPath(options.fontPath) : null);
   const engineBundle = resolveEngineBundlePlan(options, cwdAbs);
   assertUniqueAssetDestinations([
@@ -1666,6 +1699,7 @@ export function planWxBuild(options = {}) {
     wasmUrls,
     fontPath,
     fontAsset,
+    probeFont,
     engineBundle,
     templates,
     runGate: options.runGate !== false,
@@ -1746,7 +1780,16 @@ export function buildWxPackage(options = {}) {
   if (plan.fontAsset) {
     writeBytesFile(path.join(outDir, plan.fontAsset.dest), plan.fontAsset.bytes);
     written.push(plan.fontAsset.dest);
-    copiedAssets.push({ kind: 'font', source: toPosix(path.relative(path.resolve(options.cwd || process.cwd()), plan.fontAsset.sourcePath)), dest: plan.fontAsset.dest, bytes: plan.fontAsset.bytes.byteLength });
+    copiedAssets.push({
+      kind: 'font',
+      // M478：生成式探针字体没有宿主源文件，source 记 '(generated:<variant>)'
+      // （与合成 AIR1 的 '(synthetic)' 同口径）；--font 宿主拷入仍记相对路径。
+      source: plan.fontAsset.generated
+        ? `(generated:${plan.fontAsset.generated})`
+        : toPosix(path.relative(path.resolve(options.cwd || process.cwd()), plan.fontAsset.sourcePath)),
+      dest: plan.fontAsset.dest,
+      bytes: plan.fontAsset.bytes.byteLength,
+    });
   }
   if (plan.engineBundle) {
     writeTextFile(path.join(outDir, plan.engineBundle.dest), plan.engineBundle.code);
@@ -1802,6 +1845,14 @@ export function buildWxPackage(options = {}) {
       modules: plan.engineBundle.modules,
     };
   }
+  if (plan.probeFont) {
+    buildInfo.probeFont = {
+      variant: plan.probeFont,
+      dest: plan.fontPath,
+      bytes: plan.fontAsset.bytes.byteLength,
+      sha256: crypto.createHash('sha256').update(plan.fontAsset.bytes).digest('hex'),
+    };
+  }
 
   let gate = null;
   if (plan.runGate) {
@@ -1831,6 +1882,7 @@ export function parseBuildWxArgs(argv) {
     wasmUrls: [],
     fontSource: null,
     fontPath: null,
+    probeFont: null,
     engineEntry: null,
     engineBundle: false,
   };
@@ -1869,7 +1921,7 @@ export function parseBuildWxArgs(argv) {
       options.engineEntry = value;
       continue;
     }
-    if (flag === '--ir' || flag === '--templates' || flag === '--out' || flag === '--game' || flag === '--appid' || flag === '--wasm' || flag === '--wasm-out' || flag === '--font' || flag === '--font-out') {
+    if (flag === '--ir' || flag === '--templates' || flag === '--out' || flag === '--game' || flag === '--appid' || flag === '--wasm' || flag === '--wasm-out' || flag === '--font' || flag === '--font-out' || flag === '--probe-font') {
       let value;
       if (eq > 0 && arg.startsWith('--')) value = arg.slice(eq + 1);
       else { value = needValue(flag, i); i += 1; }
@@ -1901,10 +1953,16 @@ export function parseBuildWxArgs(argv) {
       } else if (flag === '--font-out') {
         if (options.fontPath) throw new Error('option --font-out may be specified only once');
         options.fontPath = value;
+      } else if (flag === '--probe-font') {
+        if (options.probeFont) throw new Error('option --probe-font may be specified only once');
+        options.probeFont = value;
       }
       continue;
     }
     throw new Error(`unknown option: ${arg}`);
+  }
+  if (options.probeFont && options.fontSource) {
+    throw new Error('option --probe-font cannot be combined with --font; use either the build-time generated probe font or a host font file');
   }
   if (options.engineEntry && options.engineBundle !== false) {
     throw new Error('specify only one of --engine-entry and --engine-bundle');
@@ -1922,7 +1980,7 @@ export function parseBuildWxArgs(argv) {
 export function usageText() {
   return [
     'Usage:',
-    '  node tools/wx-build/build-wx.mjs --ir <path.air1> [--game <id>] [--out <dir>] [--appid <id>] [--wasm <host.wasm[.br]> [--wasm-out <pkg.wasm[.br]>]]... [--font <host.ttf> [--font-out <pkg.ttf>]] [--engine-entry <host.mjs> | --engine-bundle [<host.mjs>]] [--force]',
+    '  node tools/wx-build/build-wx.mjs --ir <path.air1> [--game <id>] [--out <dir>] [--appid <id>] [--wasm <host.wasm[.br]> [--wasm-out <pkg.wasm[.br]>]]... [--font <host.ttf> | --probe-font minimal] [--font-out <pkg.ttf>] [--engine-entry <host.mjs> | --engine-bundle [<host.mjs>]] [--force]',
     '  node tools/wx-build/build-wx.mjs --templates <dir> [--out <dir>] [--force]',
     '  node tools/wx-build/build-wx.mjs --synthetic [--game <id>] [--out <dir>] [--force]',
     '',
@@ -1946,6 +2004,18 @@ export function usageText() {
     '(omitting --wasm-out uses each host basename).',
     '--font <host-file> likewise copies a host font file (default package',
     'path fonts/<basename>; override with --font-out <package-path>).',
+    '--probe-font minimal (M478) is an opt-in build-time generated probe font:',
+    'instead of copying a host font it deterministically generates a 400-byte',
+    'minimal TrueType file in pure JS (zero third-party deps, empty glyf,',
+    'cmap format 4, kern) and writes it to fonts/minimal.ttf (override the',
+    'package path with --font-out <package-path>). It shares the --font',
+    'package path guard, launcher FONT_PATH / wx.loadFont probe line and the',
+    'buildInfo.assets kind "font" bytes record; no host font file is needed',
+    'and no font binary is committed to the repo. Default is off (existing',
+    '--font behavior unchanged); --probe-font and --font are mutually',
+    'exclusive. Whether wx.loadFont (L3 simulator / L4 device) accepts the',
+    'generated minimal TTF is not proven by this switch (unverified; needs',
+    'L3/L4).',
     'Package destinations reject ".." segments, leading "/" or drive/scheme',
     'prefixes, trailing-space/dot segments, Windows reserved device names,',
     'and reserved targets colliding with generated entries (game.json,',
@@ -2068,6 +2138,7 @@ export function runCli(argv, io = {}) {
       wasmUrls: opts.wasmUrls.length ? opts.wasmUrls : undefined,
       fontSource: opts.fontSource,
       fontPath: opts.fontPath,
+      probeFont: opts.probeFont || undefined,
       engineEntry: opts.engineEntry || undefined,
       engineBundle: opts.engineBundle === false ? undefined : opts.engineBundle,
       outDir: opts.outDir || DEFAULT_OUT_DIR,

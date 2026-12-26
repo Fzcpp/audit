@@ -245,6 +245,11 @@ test('build defaults: game.json omits empty workers, --appid injects verbatim, p
   withTempDir('audit-wx-probe-defaults-', (tmp) => {
     const def = buildWxPackage({ cwd: tmp, synthetic: true, gameId: 'audit-smoke', outDir: 'out/def' });
     assert.equal(def.gate.pass, true);
+    // M478：默认关闭生成式探针字体——无 font 资产、无 probeFont 记录、FONT_PATH=null。
+    assert.deepEqual(def.buildInfo.assets, []);
+    assert.equal(def.buildInfo.probeFont, undefined);
+    assert.equal(fs.existsSync(path.join(tmp, 'out', 'def', 'fonts')), false);
+    assert.ok(fs.readFileSync(path.join(tmp, 'out', 'def', 'game.js'), 'utf8').includes('var FONT_PATH = null;'));
     const manifest = JSON.parse(fs.readFileSync(path.join(tmp, 'out', 'def', 'game.json'), 'utf8'));
     assert.equal('workers' in manifest, false, 'default game.json must not carry workers key');
     const project = JSON.parse(fs.readFileSync(path.join(tmp, 'out', 'def', 'project.config.json'), 'utf8'));
@@ -421,6 +426,9 @@ test('R2 P2-3: launcher with packaged font calls wx.loadFont(FONT_PATH); validat
   assert.equal(opts.wasmUrl, 'k.wasm.br');
   assert.equal(opts.fontSource, 'f.ttf');
   assert.equal(opts.fontPath, 'fonts/f.ttf');
+  // M478：--probe-font 默认关闭（null），显式 minimal 才启用。
+  assert.equal(opts.probeFont, null, '--probe-font defaults off');
+  assert.equal(parseBuildWxArgs(['--synthetic', '--probe-font', 'minimal']).probeFont, 'minimal');
   assert.equal(PROBE_LOG_PREFIX, '[audit-wx-build]');
 });
 
