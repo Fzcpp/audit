@@ -37,6 +37,15 @@
 //   frameMs（frameMsStatus=measured/renderer=wired）；renderer 缺省时 frameMs
 //   仍为 null/not-measured/not-wired；renderer 抛错/非法与伪造 frameMs 一律
 //   fail-closed；无 engine bundle 输出仍与 M288/M425 逐字节一致。
+//   M459：带 engine bundle 时子包 factory / createGame 额外导出 mountEntries(entries,
+//   options)，延迟 require 共享 bundle 的 M454 mountPipeline.createWxMountPipeline，
+//   以 M431 withMountTiming 包装 pipeline.renderer 门面（renderFrame 由同一注入
+//   clock 计时得到 frameMs），默认经 wx.createCanvas() 取 canvas、缺省从
+//   games/<id>/package.bin 读取 AIR1 字节作 bundle（可注入 canvas/host/bundle/
+//   kernelSession/kernelExports/clock/log）；成功 outcome.result 为所建 pipeline
+//   （dispose()/getStats()）；缺 canvas/WebGL2/引擎 pipeline API/
+//   bundle/kernel 时 fail-closed 结构化错误；M425/M437/M444 既有导出形状与惰性
+//   require 字面量保持不变；无 engine bundle 输出逐字节不变。
 // - 构建完成后以 fail 级语义调用既有 wx-package-gate
 //   （runPackageGate）核验产物目录：任一硬门失败即以非零退出码结束
 //   （docs/07 §2.1/§2.2/§9.4 第 2 条，绝不 warn 放行）。
@@ -727,14 +736,25 @@ function subpackageGameJs(gameId, hasEngineBundle) {
 // forged or inconsistent frameMs records fail closed with ok:false and a "mount failed"
 // line, never a misleading ok line. Throwing accessors on the caller's options or on
 // the timing outcome also fail closed: the guard never throws a raw exception out of mount.
+// M459: mountEntries(entries, options) / createGame(...).mountEntries(entries, options)
+// creates the M454 pipeline through the shared bundle mountPipeline.createWxMountPipeline,
+// passes wx.createCanvas() (or injected canvas/host) and games/<id>/package.bin AIR1
+// bytes (or injected bundle), and wraps pipeline.renderer with M431 withMountTiming so
+// the timed renderFrame yields a measured frameMs from the injected clock. The success
+// outcome's result is the created pipeline (dispose()/getStats()). Missing
+// canvas/WebGL2/engine pipeline API/bundle/kernel/entries fail closed with a structured
+// error and a "mount failed" line; resources are disposed on mount failure.
 module.exports = function startAuditWxSubpackage(factoryOptions) {
   var engine = require('../../shared/audit-engine.js');
   var GAME_ID = ${JSON.stringify(gameId)};
+  var PACKAGE_BIN_PATH = 'games/' + GAME_ID + '/package.bin';
   var ENGINE_LOG_PREFIX = '[audit-wx-engine]';
   var MOUNT_LOG_SUCCESS_PREFIX = ENGINE_LOG_PREFIX + ' mount game=';
   var MOUNT_TIMING_SCHEMA_VERSION = 'audit-wx-engine-mount-timing/1';
   var MOUNT_TIMING_EVIDENCE_LAYER = 'L1-static-host-shim';
   var ALLOWED_OPTION_KEYS = ['gen', 'clock', 'log', 'compileTrace', 'renderer'];
+  var MOUNT_ENTRIES_ALLOWED_OPTION_KEYS = ['gen', 'clock', 'log', 'compileTrace', 'canvas', 'host', 'gl', 'bundle', 'kernelSession', 'kernelExports', 'viewport', 'capacity', 'clearColor', 'preserveDrawingBuffer', 'antialias', 'glyphCanvas', 'glyphAtlas', 'textProvider', 'layoutOptions', 'treeKey', 'ownsSession'];
+  var PIPELINE_FORWARD_KEYS = ['gl', 'viewport', 'capacity', 'clearColor', 'preserveDrawingBuffer', 'antialias', 'glyphCanvas', 'glyphAtlas', 'textProvider', 'layoutOptions', 'treeKey', 'ownsSession'];
   var GAME_ID_TOKEN_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
   function isPlainOptions(value) {
     return value !== null && typeof value === 'object' && !Array.isArray(value);
@@ -974,6 +994,288 @@ module.exports = function startAuditWxSubpackage(factoryOptions) {
       return failureOutcome('WX_WX_SUBPACKAGE_MOUNT_TIMING_INVALID_RESULT', 'reading timing options or outcome threw: ' + errorMessage(error), 'mount', fallbackLog);
     }
   }
+  function hasOwn(target, key) {
+    return Object.prototype.hasOwnProperty.call(target, key);
+  }
+  function safeDisposePipeline(pipeline) {
+    if (pipeline && typeof pipeline.dispose === 'function') {
+      try {
+        pipeline.dispose();
+      } catch (error) {
+        /* dispose failures must not mask the structured failure outcome */
+      }
+    }
+  }
+  function mergeMountEntriesOptions(baseOptions, overrides) {
+    var merged = {};
+    var sources = [baseOptions, overrides];
+    var labels = ['options', 'overrides'];
+    for (var i = 0; i < sources.length; i += 1) {
+      var source = sources[i];
+      if (source === undefined) continue;
+      if (!isPlainOptions(source)) {
+        return {
+          errorCode: 'WX_WX_SUBPACKAGE_MOUNT_INVALID_OPTIONS',
+          errorMessage: 'mountEntries ' + labels[i] + ' must be a plain object, got ' + describeValue(source),
+          field: labels[i]
+        };
+      }
+      var keys;
+      try {
+        keys = Object.keys(source);
+      } catch (error) {
+        return {
+          errorCode: 'WX_WX_SUBPACKAGE_MOUNT_INVALID_OPTIONS',
+          errorMessage: 'failed to read mountEntries ' + labels[i] + ' keys: ' + errorMessage(error),
+          field: labels[i]
+        };
+      }
+      for (var k = 0; k < keys.length; k += 1) {
+        var key = keys[k];
+        if (MOUNT_ENTRIES_ALLOWED_OPTION_KEYS.indexOf(key) < 0) {
+          return {
+            errorCode: 'WX_WX_SUBPACKAGE_MOUNT_INVALID_OPTIONS',
+            errorMessage: 'unknown or non-overridable mountEntries option "' + key + '" (allowed: ' + MOUNT_ENTRIES_ALLOWED_OPTION_KEYS.join(', ') + '); gameId is fixed by the subpackage entry',
+            field: key
+          };
+        }
+        try {
+          merged[key] = source[key];
+        } catch (error) {
+          return {
+            errorCode: 'WX_WX_SUBPACKAGE_MOUNT_INVALID_OPTIONS',
+            errorMessage: 'failed to read mountEntries option "' + key + '": ' + errorMessage(error),
+            field: key
+          };
+        }
+      }
+    }
+    return { errorCode: null, errorMessage: null, field: null, options: merged };
+  }
+  function resolvePipelineApi(engineValue) {
+    if (engineValue === null || engineValue === undefined) return { create: null, timing: null, error: null };
+    if (typeof engineValue !== 'object' && typeof engineValue !== 'function') return { create: null, timing: null, error: null };
+    try {
+      var timing = engineValue.withMountTiming;
+      var create = null;
+      var namespace = engineValue.mountPipeline;
+      if (namespace && (typeof namespace === 'object' || typeof namespace === 'function') && typeof namespace.createWxMountPipeline === 'function') {
+        create = namespace.createWxMountPipeline;
+      } else if (typeof engineValue.createWxMountPipeline === 'function') {
+        create = engineValue.createWxMountPipeline;
+      }
+      return {
+        create: typeof create === 'function' ? create : null,
+        timing: typeof timing === 'function' ? timing : null,
+        error: null
+      };
+    } catch (error) {
+      return { create: null, timing: null, error: errorMessage(error) };
+    }
+  }
+  function getWxHost() {
+    if (typeof wx !== 'undefined' && wx) return wx;
+    return null;
+  }
+  function createCanvasFromWx() {
+    var host = getWxHost();
+    if (!host || typeof host.createCanvas !== 'function') {
+      return { ok: false, message: 'wx.createCanvas is unavailable in this host' };
+    }
+    try {
+      return { ok: true, canvas: host.createCanvas() };
+    } catch (error) {
+      return { ok: false, message: 'wx.createCanvas() threw: ' + errorMessage(error) };
+    }
+  }
+  function readPackageBinForMount() {
+    var host = getWxHost();
+    if (!host || typeof host.getFileSystemManager !== 'function') {
+      return { ok: false, message: 'wx.getFileSystemManager is unavailable to read ' + PACKAGE_BIN_PATH };
+    }
+    var fsm;
+    try {
+      fsm = host.getFileSystemManager();
+    } catch (error) {
+      return { ok: false, message: 'wx.getFileSystemManager() threw: ' + errorMessage(error) };
+    }
+    if (!fsm || typeof fsm.readFileSync !== 'function') {
+      return { ok: false, message: 'file system manager does not expose readFileSync for ' + PACKAGE_BIN_PATH };
+    }
+    try {
+      var raw = fsm.readFileSync(PACKAGE_BIN_PATH);
+      if (raw === null || raw === undefined) {
+        return { ok: false, message: 'readFileSync(' + PACKAGE_BIN_PATH + ') returned ' + String(raw) };
+      }
+      if (ArrayBuffer.isView(raw)) return { ok: true, value: raw };
+      if (Object.prototype.toString.call(raw) === '[object ArrayBuffer]') return { ok: true, value: new Uint8Array(raw) };
+      return { ok: false, message: 'readFileSync(' + PACKAGE_BIN_PATH + ') returned an unsupported byte source (' + describeValue(raw) + ')' };
+    } catch (error) {
+      return { ok: false, message: 'reading ' + PACKAGE_BIN_PATH + ' failed: ' + errorMessage(error) };
+    }
+  }
+  function runMountEntries(baseOptions, entries, overrides) {
+    var fallbackLog;
+    try {
+      fallbackLog = pickFailureLogger(baseOptions, overrides);
+    } catch (error) {
+      fallbackLog = undefined;
+    }
+    var pipelineRef = null;
+    try {
+      var mergedResult = mergeMountEntriesOptions(baseOptions, overrides);
+      if (mergedResult.errorCode !== null) {
+        return failureOutcome(mergedResult.errorCode, mergedResult.errorMessage, mergedResult.field, fallbackLog);
+      }
+      var merged = mergedResult.options;
+      var logOption = merged.log;
+      if (hasOwn(merged, 'log') && typeof logOption !== 'function') {
+        return failureOutcome('WX_MOUNT_TIMING_INVALID_LOG', 'withMountTiming: options.log must be a function, got ' + describeValue(logOption), 'log', fallbackLog);
+      }
+      var customLog = typeof logOption === 'function' ? logOption : null;
+      var entryLogArg = customLog === null ? undefined : customLog;
+      if (!Array.isArray(entries)) {
+        return failureOutcome('WX_WX_SUBPACKAGE_MOUNT_ENTRIES_INVALID_ENTRIES', 'mountEntries: entries must be an array, got ' + describeValue(entries), 'entries', entryLogArg);
+      }
+      var api = resolvePipelineApi(engine);
+      if (api.error !== null) {
+        return failureOutcome('WX_WX_SUBPACKAGE_MOUNT_PIPELINE_UNAVAILABLE', 'reading engine mount pipeline API threw: ' + api.error, 'engine', entryLogArg);
+      }
+      if (api.create === null || api.timing === null) {
+        return failureOutcome('WX_WX_SUBPACKAGE_MOUNT_PIPELINE_UNAVAILABLE', 'engine bundle must export mountPipeline.createWxMountPipeline and withMountTiming (M454/M431); mountEntries fails closed', 'engine', entryLogArg);
+      }
+      var pipelineOptions = { gameId: GAME_ID };
+      if (hasOwn(merged, 'canvas')) {
+        pipelineOptions.canvas = merged.canvas;
+      } else if (hasOwn(merged, 'host')) {
+        pipelineOptions.host = merged.host;
+      } else {
+        var canvasResult = createCanvasFromWx();
+        if (!canvasResult.ok) {
+          return failureOutcome('WX_WX_SUBPACKAGE_MOUNT_ENTRIES_CANVAS_UNAVAILABLE', 'mountEntries: ' + canvasResult.message + ' (inject options.canvas or options.host for tests)', 'canvas', entryLogArg);
+        }
+        pipelineOptions.canvas = canvasResult.canvas;
+      }
+      if (hasOwn(merged, 'bundle')) {
+        pipelineOptions.bundle = merged.bundle;
+      } else {
+        var bundleRead = readPackageBinForMount();
+        if (!bundleRead.ok) {
+          return failureOutcome('WX_WX_SUBPACKAGE_MOUNT_ENTRIES_BUNDLE_UNAVAILABLE', 'mountEntries: ' + bundleRead.message + '; pass options.bundle to supply template data', 'bundle', entryLogArg);
+        }
+        pipelineOptions.bundle = bundleRead.value;
+      }
+      if (hasOwn(merged, 'kernelSession')) pipelineOptions.kernelSession = merged.kernelSession;
+      if (hasOwn(merged, 'kernelExports')) pipelineOptions.kernelExports = merged.kernelExports;
+      if (!hasOwn(pipelineOptions, 'kernelSession') && !hasOwn(pipelineOptions, 'kernelExports')) {
+        return failureOutcome('WX_WX_SUBPACKAGE_MOUNT_ENTRIES_KERNEL_UNAVAILABLE', 'mountEntries: options.kernelSession or options.kernelExports is required; the subpackage factory never fabricates a kernel session', 'kernelSession', entryLogArg);
+      }
+      for (var fi = 0; fi < PIPELINE_FORWARD_KEYS.length; fi += 1) {
+        var fk = PIPELINE_FORWARD_KEYS[fi];
+        if (hasOwn(merged, fk)) pipelineOptions[fk] = merged[fk];
+      }
+      if (hasOwn(merged, 'clock')) pipelineOptions.clock = merged.clock;
+      if (customLog !== null) pipelineOptions.log = customLog;
+      var pipeline;
+      try {
+        pipeline = api.create.call(engine, pipelineOptions);
+      } catch (error) {
+        return failureOutcome(
+          error && typeof error.code === 'string' ? error.code : 'WX_WX_SUBPACKAGE_MOUNT_PIPELINE_CREATE_FAILED',
+          errorMessage(error),
+          error && error.field !== undefined ? error.field : 'pipeline',
+          entryLogArg
+        );
+      }
+      if (pipeline === null || typeof pipeline !== 'object' || typeof pipeline.mount !== 'function' || !pipeline.renderer || typeof pipeline.renderer.renderFrame !== 'function') {
+        return failureOutcome('WX_WX_SUBPACKAGE_MOUNT_PIPELINE_INVALID', 'createWxMountPipeline returned an invalid pipeline (mount()/renderer.renderFrame missing)', 'pipeline', entryLogArg);
+      }
+      pipelineRef = pipeline;
+      var capturedError = null;
+      var timingOptions = {
+        gameId: GAME_ID,
+        renderer: pipeline.renderer,
+        log: function () {},
+        mount: function (timer) {
+          try {
+            var mounted = pipeline.mount(entries);
+            if (mounted && mounted.stats && typeof mounted.stats.boxes === 'number' && isFinite(mounted.stats.boxes) && mounted.stats.boxes >= 0 && Math.floor(mounted.stats.boxes) === mounted.stats.boxes) {
+              timer.setMetric('boxes', mounted.stats.boxes);
+            }
+            return pipeline;
+          } catch (error) {
+            capturedError = error;
+            throw error;
+          }
+        }
+      };
+      if (hasOwn(merged, 'gen')) timingOptions.gen = merged.gen;
+      if (hasOwn(merged, 'clock')) timingOptions.clock = merged.clock;
+      if (hasOwn(merged, 'compileTrace')) timingOptions.compileTrace = merged.compileTrace;
+      var outcome;
+      try {
+        outcome = api.timing.call(engine, timingOptions);
+      } catch (error) {
+        safeDisposePipeline(pipelineRef);
+        return failureOutcome('WX_WX_SUBPACKAGE_MOUNT_TIMING_FAILED', 'withMountTiming threw: ' + errorMessage(error), 'mount', entryLogArg);
+      }
+      if (outcome !== null && (typeof outcome === 'object' || typeof outcome === 'function')) {
+        var thenValue = outcome.then;
+        if (typeof thenValue === 'function') {
+          try {
+            thenValue.call(outcome, function () {}, function () {});
+          } catch (error) {
+            /* ignore */
+          }
+          safeDisposePipeline(pipelineRef);
+          return failureOutcome('WX_WX_SUBPACKAGE_MOUNT_TIMING_INVALID_RESULT', 'withMountTiming returned a thenable; mountEntries is synchronous', 'mount', entryLogArg);
+        }
+      }
+      if (outcome !== null && typeof outcome === 'object' && outcome.ok === true) {
+        var record = outcome.record;
+        var outcomeLogLine = outcome.logLine;
+        if (record === null || typeof record !== 'object' || Array.isArray(record) || typeof outcomeLogLine !== 'string'
+          || outcome.status !== 'ok' || record.ok !== true || record.status !== 'ok' || record.gameId !== GAME_ID
+          || !frameRecordConsistent(record, outcomeLogLine)
+          || typeof record.syncMs !== 'number' || !isFinite(record.syncMs) || record.syncMs < 0
+          || record.frameMsStatus !== 'measured' || record.frameMsMeasured !== true || record.renderer !== 'wired'
+          || typeof record.frameMs !== 'number' || !isFinite(record.frameMs) || record.frameMs < 0
+          || outcomeLogLine.indexOf(MOUNT_LOG_SUCCESS_PREFIX + GAME_ID + ' ') !== 0) {
+          safeDisposePipeline(pipelineRef);
+          return failureOutcome('WX_WX_SUBPACKAGE_MOUNT_TIMING_INVALID_RESULT', 'withMountTiming returned an inconsistent mountEntries success outcome', 'mount', entryLogArg);
+        }
+        var emitOk = true;
+        var emitError = null;
+        try {
+          if (customLog !== null) customLog(outcomeLogLine);
+          else defaultMountLog(outcomeLogLine);
+        } catch (error) {
+          emitOk = false;
+          emitError = error;
+        }
+        if (!emitOk) {
+          safeDisposePipeline(pipelineRef);
+          return failureOutcome('WX_MOUNT_TIMING_LOG_FAILED', 'logger threw while emitting mount log line: ' + errorMessage(emitError), 'log', entryLogArg);
+        }
+        return outcome;
+      }
+      if (outcome && outcome.ok === false && outcome.status === 'failed' && outcome.error && typeof outcome.error === 'object' && typeof outcome.error.code === 'string' && typeof outcome.logLine === 'string' && outcome.logLine.indexOf(MOUNT_LOG_SUCCESS_PREFIX) !== 0) {
+        safeDisposePipeline(pipelineRef);
+        if (capturedError !== null && typeof capturedError === 'object' && typeof capturedError.code === 'string') {
+          return failureOutcome(capturedError.code, 'mountEntries pipeline mount failed: ' + errorMessage(capturedError), capturedError.field === undefined ? null : capturedError.field, entryLogArg);
+        }
+        return failureOutcome(outcome.error.code, typeof outcome.error.message === 'string' ? outcome.error.message : 'withMountTiming failed', outcome.error.field === undefined ? null : outcome.error.field, entryLogArg);
+      }
+      safeDisposePipeline(pipelineRef);
+      if (capturedError !== null && typeof capturedError === 'object' && typeof capturedError.code === 'string') {
+        return failureOutcome(capturedError.code, 'mountEntries pipeline mount failed: ' + errorMessage(capturedError), capturedError.field === undefined ? null : capturedError.field, entryLogArg);
+      }
+      return failureOutcome('WX_WX_SUBPACKAGE_MOUNT_TIMING_INVALID_RESULT', 'withMountTiming returned an unrecognized mountEntries outcome', 'mount', entryLogArg);
+    } catch (error) {
+      safeDisposePipeline(pipelineRef);
+      return failureOutcome('WX_WX_SUBPACKAGE_MOUNT_ENTRIES_FAILED', 'reading mountEntries options or outcome threw: ' + errorMessage(error), 'mountEntries', fallbackLog);
+    }
+  }
   return {
     gameId: GAME_ID,
     engine: engine,
@@ -986,8 +1288,14 @@ module.exports = function startAuditWxSubpackage(factoryOptions) {
         engine: engine,
         mount: function (mountFn, overrides) {
           return runTimedMount(gameOptions, mountFn, overrides);
+        },
+        mountEntries: function (entries, overrides) {
+          return runMountEntries(gameOptions, entries, overrides);
         }
       };
+    },
+    mountEntries: function (entries, overrides) {
+      return runMountEntries(factoryOptions, entries, overrides);
     }
   };
 };
@@ -1480,7 +1788,16 @@ export function usageText() {
     'the same log line prints frameMs=<n> frameMsStatus=measured, while an absent',
     'renderer keeps frameMs=null frameMsStatus=not-measured; invalid renderers,',
     'throwing renderFrame, forged frameMs keys and inconsistent frameMs records fail',
-    'closed with ok:false and a mount failed line (never a misleading ok line).',
+    'closed with ok:false and a mount failed line (never a misleading ok line). M459:',
+    'with an engine bundle the subpackage factory also exposes mountEntries(entries,',
+    'options) (factory and createGame) which creates the M454 mount pipeline',
+    '(mountPipeline.createWxMountPipeline) and wraps its renderer facade with',
+    'withMountTiming so renderFrame yields a measured frameMs from the same injected',
+    'clock. It defaults to wx.createCanvas() and reads games/<id>/package.bin as the',
+    'bundle when options.bundle is omitted; canvas/host/bundle/kernelSession/',
+    'kernelExports/clock/log are injectable for tests. Missing canvas, WebGL2, engine',
+    'pipeline API, bundle or kernel fails closed with a structured error and never a',
+    'misleading ok line; existing M425/M437/M444 factory exports stay unchanged.',
     '',
     'Output layout (default out/wx-build/, gitignored):',
     '  game.json / project.config.json / game.js (main package launcher)',
