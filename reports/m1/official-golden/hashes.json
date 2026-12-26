@@ -1,0 +1,47 @@
+{
+  "algorithm": "sha256",
+  "listing": "sorted \"<sha256>  <relativePath>\\n\" lines over content files",
+  "files": {
+    "battle/dpr1/golden.png": {
+      "sha256": "cf2d696a937f57f340c9cb2b9305f271419da4c43e9acbbb764ad4020efa1632",
+      "bytes": 304537
+    },
+    "battle/dpr1/metadata.json": {
+      "sha256": "97cb003aaeecc9aae07189308831ab75f2b80487aa7c718ccdb75f150a1dc21f",
+      "bytes": 69014
+    },
+    "battle/dpr2/golden.png": {
+      "sha256": "69b662c8bd95ea7a3f1f15e08548bb11b75e2e09177719715d523d858a7fa3fe",
+      "bytes": 982422
+    },
+    "battle/dpr2/metadata.json": {
+      "sha256": "fdd662b0c7aff2e96174ddd2705587687b6d0d730412715113607bfa69bc2433",
+      "bytes": 69022
+    },
+    "corpus.json": {
+      "sha256": "90a4e8f635fcadaeb42d0224e037f747945392cd66533fb794460bd04f8dde0d",
+      "bytes": 13815
+    },
+    "deck/dpr1/golden.png": {
+      "sha256": "08cc904dabdbe44721baa5c5d015032c536fa38696f8abd3d5e76ca77a4fa436",
+      "bytes": 235652
+    },
+    "deck/dpr1/metadata.json": {
+      "sha256": "c003902127e72d2b27e30a791d78712f3989aa6a9259e6d17caf99fac176564e",
+      "bytes": 251277
+    },
+    "deck/dpr2/golden.png": {
+      "sha256": "e6f99281ae4149b93bee54210846a75437c166aff96ea0f862c3f06837697f09",
+      "bytes": 686044
+    },
+    "deck/dpr2/metadata.json": {
+      "sha256": "fb0a548a116fdeb6c730e20ce7568317e08a155d273f563f704684e4e9561210",
+      "bytes": 251285
+    },
+    "environment.json": {
+      "sha256": "d8719ae05012afcbfb17f6bc78a7517ae2771968005e9fba91916d56caad236f",
+      "bytes": 2909
+    }
+  },
+  "corpusHash": "891540adecfccd85da2d681dbb1b73505ec3400cfbed5bd144e53165a3f14947"
+}

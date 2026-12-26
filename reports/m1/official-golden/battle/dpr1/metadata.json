@@ -1,0 +1,2631 @@
+{
+  "schemaVersion": "audit-m1-official-golden-capture/1",
+  "scene": "battle",
+  "dpr": 1,
+  "viewport": {
+    "width": 390,
+    "height": 844
+  },
+  "window": {
+    "innerWidth": 390,
+    "innerHeight": 844,
+    "devicePixelRatio": 1,
+    "scrollX": 0,
+    "scrollY": 0
+  },
+  "canvas": {
+    "id": "stage",
+    "rect": [
+      0,
+      0,
+      390,
+      844
+    ],
+    "width": 390,
+    "height": 844,
+    "cssWidth": 390,
+    "cssHeight": 844,
+    "devicePixelRatio": 1,
+    "pixelRatio": 1,
+    "rendererPixelRatio": 1
+  },
+  "freezeCssApplied": true,
+  "counts": {
+    "boxes": 92,
+    "textBoxes": 22,
+    "textRects": 23,
+    "clippedTextBoxes": 0
+  },
+  "boxes": [
+    {
+      "key": "#screen-battle",
+      "path": "#screen-battle",
+      "tag": "section",
+      "id": "screen-battle",
+      "classes": [
+        "screen",
+        "battle-ui"
+      ],
+      "rect": [
+        0,
+        0,
+        390,
+        844
+      ],
+      "inViewport": true
+    },
+    {
+      "key": "section#screen-battle > header",
+      "path": "section#screen-battle > header",
+      "tag": "header",
+      "id": "",
+      "classes": [
+        "battle-top"
+      ],
+      "rect": [
+        0,
+        16.875,
+        390,
+        44
+      ],
+      "inViewport": true
+    },
+    {
+      "key": "section#screen-battle > header > div:nth-of-type(1)",
+      "path": "section#screen-battle > header > div:nth-of-type(1)",
+      "tag": "div",
+      "id": "",
+      "classes": [
+        "battle-side",
+        "enemy"
+      ],
+      "rect": [
+        8,
+        24.875,
+        104,
+        36
+      ],
+      "inViewport": true
+    },
+    {
+      "key": "section#screen-battle > header > div:nth-of-type(1) > span",
+      "path": "section#screen-battle > header > div:nth-of-type(1) > span",
+      "tag": "span",
+      "id": "",
+      "classes": [
+        "side-badge"
+      ],
+      "rect": [
+        18,
+        30.875,
+        24,
+        24
+      ],
+      "inViewport": true
+    },
+    {
+      "key": "section#screen-battle > header > div:nth-of-type(1) > div",
+      "path": "section#screen-battle > header > div:nth-of-type(1) > div",
+      "tag": "div",
+      "id": "",
+      "classes": [
+        "side-copy"
+      ],
+      "rect": [
+        47,
+        34.375,
+        57,
+        17
+      ],
+      "inViewport": true
+    },
+    {
+      "key": "#enemy-crowns",
+      "path": "section#screen-battle > header > div:nth-of-type(1) > div > div#enemy-crowns",
+      "tag": "div",
+      "id": "enemy-crowns",
+      "classes": [
+        "crown-row"
+      ],
+      "rect": [
+        47,
+        34.375,
+        57,
+        17
+      ],
+      "inViewport": true
+    },
+    {
+      "key": "section#screen-battle > header > div:nth-of-type(1) > div > div#enemy-crowns > span:nth-of-type(1)",
+      "path": "section#screen-battle > header > div:nth-of-type(1) > div > div#enemy-crowns > span:nth-of-type(1)",
+      "tag": "span",
+      "id": "",
+      "classes": [
+        "crown",
+        "filled"
+      ],
+      "rect": [
+        46.66,
+        34.035,
+        17.68,
+        17.68
+      ],
+      "inViewport": true
+    },
+    {
+      "key": "section#screen-battle > header > div:nth-of-type(1) > div > div#enemy-crowns > span:nth-of-type(1) > svg",
+      "path": "section#screen-battle > header > div:nth-of-type(1) > div > div#enemy-crowns > span:nth-of-type(1) > svg",
+      "tag": "svg",
+      "id": "",
+      "classes": [],
+      "rect": [
+        47.7,
+        35.075,
+        15.6,
+        15.6
+      ],
+      "inViewport": true
+    },
+    {
+      "key": "section#screen-battle > header > div:nth-of-type(1) > div > div#enemy-crowns > span:nth-of-type(1) > svg > path:nth-of-type(1)",
+      "path": "section#screen-battle > header > div:nth-of-type(1) > div > div#enemy-crowns > span:nth-of-type(1) > svg > path:nth-of-type(1)",
+      "tag": "path",
+      "id": "",
+      "classes": [],
+      "rect": [
+        49.65,
+        37.87,
+        11.7,
+        9.295
+      ],
+      "inViewport": true
+    },
+    {
+      "key": "section#screen-battle > header > div:nth-of-type(1) > div > div#enemy-crowns > span:nth-of-type(1) > svg > path:nth-of-type(2)",
+      "path": "section#screen-battle > header > div:nth-of-type(1) > div > div#enemy-crowns > span:nth-of-type(1) > svg > path:nth-of-type(2)",
+      "tag": "path",
+      "id": "",
+      "classes": [],
+      "rect": [
+        51.08,
+        48.205,
+        8.84,
+        0.975
+      ],
+      "inViewport": true
+    },
+    {
+      "key": "section#screen-battle > header > div:nth-of-type(1) > div > div#enemy-crowns > span:nth-of-type(2)",
+      "path": "section#screen-battle > header > div:nth-of-type(1) > div > div#enemy-crowns > span:nth-of-type(2)",
+      "tag": "span",
+      "id": "",
+      "classes": [
+        "crown"
+      ],
+      "rect": [
+        67,
+        34.375,
+        17,
+        17
+      ],
+      "inViewport": true
+    },
+    {
+      "key": "section#screen-battle > header > div:nth-of-type(1) > div > div#enemy-crowns > span:nth-of-type(2) > svg",
+      "path": "section#screen-battle > header > div:nth-of-type(1) > div > div#enemy-crowns > span:nth-of-type(2) > svg",
+      "tag": "svg",
+      "id": "",
+      "classes": [],
+      "rect": [
+        68,
+        35.375,
+        15,
+        15
+      ],
+      "inViewport": true
+    },
+    {
+      "key": "section#screen-battle > header > div:nth-of-type(1) > div > div#enemy-crowns > span:nth-of-type(2) > svg > path:nth-of-type(1)",
+      "path": "section#screen-battle > header > div:nth-of-type(1) > div > div#enemy-crowns > span:nth-of-type(2) > svg > path:nth-of-type(1)",
+      "tag": "path",
+      "id": "",
+      "classes": [],
+      "rect": [
+        69.875,
+        38.0625,
+        11.25,
+        8.9375
+      ],
+      "inViewport": true
+    },
+    {
+      "key": "section#screen-battle > header > div:nth-of-type(1) > div > div#enemy-crowns > span:nth-of-type(2) > svg > path:nth-of-type(2)",
+      "path": "section#screen-battle > header > div:nth-of-type(1) > div > div#enemy-crowns > span:nth-of-type(2) > svg > path:nth-of-type(2)",
+      "tag": "path",
+      "id": "",
+      "classes": [],
+      "rect": [
+        71.25,
+        48,
+        8.5,
+        0.9375
+      ],
+      "inViewport": true
+    },
+    {
+      "key": "section#screen-battle > header > div:nth-of-type(1) > div > div#enemy-crowns > span:nth-of-type(3)",
+      "path": "section#screen-battle > header > div:nth-of-type(1) > div > div#enemy-crowns > span:nth-of-type(3)",
+      "tag": "span",
+      "id": "",
+      "classes": [
+        "crown"
+      ],
+      "rect": [
+        87,
+        34.375,
+        17,
+        17
+      ],
+      "inViewport": true
+    },
+    {
+      "key": "section#screen-battle > header > div:nth-of-type(1) > div > div#enemy-crowns > span:nth-of-type(3) > svg",
+      "path": "section#screen-battle > header > div:nth-of-type(1) > div > div#enemy-crowns > span:nth-of-type(3) > svg",
+      "tag": "svg",
+      "id": "",
+      "classes": [],
+      "rect": [
+        88,
+        35.375,
+        15,
+        15
+      ],
+      "inViewport": true
+    },
+    {
+      "key": "section#screen-battle > header > div:nth-of-type(1) > div > div#enemy-crowns > span:nth-of-type(3) > svg > path:nth-of-type(1)",
+      "path": "section#screen-battle > header > div:nth-of-type(1) > div > div#enemy-crowns > span:nth-of-type(3) > svg > path:nth-of-type(1)",
+      "tag": "path",
+      "id": "",
+      "classes": [],
+      "rect": [
+        89.875,
+        38.0625,
+        11.25,
+        8.9375
+      ],
+      "inViewport": true
+    },
+    {
+      "key": "section#screen-battle > header > div:nth-of-type(1) > div > div#enemy-crowns > span:nth-of-type(3) > svg > path:nth-of-type(2)",
+      "path": "section#screen-battle > header > div:nth-of-type(1) > div > div#enemy-crowns > span:nth-of-type(3) > svg > path:nth-of-type(2)",
+      "tag": "path",
+      "id": "",
+      "classes": [],
+      "rect": [
+        91.25,
+        48,
+        8.5,
+        0.9375
+      ],
+      "inViewport": true
+    },
+    {
+      "key": "#battle-clock",
+      "path": "section#screen-battle > header > div#battle-clock",
+      "tag": "div",
+      "id": "battle-clock",
+      "classes": [
+        "battle-clock"
+      ],
+      "rect": [
+        129,
+        24.875,
+        132,
+        33.9219
+      ],
+      "inViewport": true
+    },
+    {
+      "key": "#phase-label",
+      "path": "section#screen-battle > header > div#battle-clock > span#phase-label",
+      "tag": "span",
+      "id": "phase-label",
+      "classes": [
+        "phase-label"
+      ],
+      "rect": [
+        138,
+        37.875,
+        38.0313,
+        12.9531
+      ],
+      "inViewport": true
+    },
+    {
+      "key": "section#screen-battle > header > div#battle-clock > div",
+      "path": "section#screen-battle > header > div#battle-clock > div",
+      "tag": "div",
+      "id": "",
+      "classes": [
+        "clock-row"
+      ],
+      "rect": [
+        181.0313,
+        29.875,
+        61.8906,
+        22.9219
+      ],
+      "inViewport": true
+    },
+    {
+      "key": "#timer",
+      "path": "section#screen-battle > header > div#battle-clock > div > b#timer",
+      "tag": "b",
+      "id": "timer",
+      "classes": [],
+      "rect": [
+        181.0313,
+        29.875,
+        38.125,
+        21.8281
+      ],
+      "inViewport": true
+    },
+    {
+      "key": "#elixir-rate",
+      "path": "section#screen-battle > header > div#battle-clock > div > span#elixir-rate",
+      "tag": "span",
+      "id": "elixir-rate",
+      "classes": [
+        "elixir-rate"
+      ],
+      "rect": [
+        227.1563,
+        36.875,
+        15.7656,
+        15.9219
+      ],
+      "inViewport": true
+    },
+    {
+      "key": "section#screen-battle > header > div:nth-of-type(3)",
+      "path": "section#screen-battle > header > div:nth-of-type(3)",
+      "tag": "div",
+      "id": "",
+      "classes": [
+        "battle-side",
+        "player"
+      ],
+      "rect": [
+        278,
+        24.875,
+        104,
+        36
+      ],
+      "inViewport": true
+    },
+    {
+      "key": "section#screen-battle > header > div:nth-of-type(3) > span",
+      "path": "section#screen-battle > header > div:nth-of-type(3) > span",
+      "tag": "span",
+      "id": "",
+      "classes": [
+        "side-badge"
+      ],
+      "rect": [
+        348,
+        30.875,
+        24,
+        24
+      ],
+      "inViewport": true
+    },
+    {
+      "key": "section#screen-battle > header > div:nth-of-type(3) > div",
+      "path": "section#screen-battle > header > div:nth-of-type(3) > div",
+      "tag": "div",
+      "id": "",
+      "classes": [
+        "side-copy"
+      ],
+      "rect": [
+        286,
+        34.375,
+        57,
+        17
+      ],
+      "inViewport": true
+    },
+    {
+      "key": "#player-crowns",
+      "path": "section#screen-battle > header > div:nth-of-type(3) > div > div#player-crowns",
+      "tag": "div",
+      "id": "player-crowns",
+      "classes": [
+        "crown-row"
+      ],
+      "rect": [
+        286,
+        34.375,
+        57,
+        17
+      ],
+      "inViewport": true
+    },
+    {
+      "key": "section#screen-battle > header > div:nth-of-type(3) > div > div#player-crowns > span:nth-of-type(1)",
+      "path": "section#screen-battle > header > div:nth-of-type(3) > div > div#player-crowns > span:nth-of-type(1)",
+      "tag": "span",
+      "id": "",
+      "classes": [
+        "crown",
+        "filled"
+      ],
+      "rect": [
+        285.66,
+        34.035,
+        17.68,
+        17.68
+      ],
+      "inViewport": true
+    },
+    {
+      "key": "section#screen-battle > header > div:nth-of-type(3) > div > div#player-crowns > span:nth-of-type(1) > svg",
+      "path": "section#screen-battle > header > div:nth-of-type(3) > div > div#player-crowns > span:nth-of-type(1) > svg",
+      "tag": "svg",
+      "id": "",
+      "classes": [],
+      "rect": [
+        286.7,
+        35.075,
+        15.6,
+        15.6
+      ],
+      "inViewport": true
+    },
+    {
+      "key": "section#screen-battle > header > div:nth-of-type(3) > div > div#player-crowns > span:nth-of-type(1) > svg > path:nth-of-type(1)",
+      "path": "section#screen-battle > header > div:nth-of-type(3) > div > div#player-crowns > span:nth-of-type(1) > svg > path:nth-of-type(1)",
+      "tag": "path",
+      "id": "",
+      "classes": [],
+      "rect": [
+        288.65,
+        37.87,
+        11.7,
+        9.295
+      ],
+      "inViewport": true
+    },
+    {
+      "key": "section#screen-battle > header > div:nth-of-type(3) > div > div#player-crowns > span:nth-of-type(1) > svg > path:nth-of-type(2)",
+      "path": "section#screen-battle > header > div:nth-of-type(3) > div > div#player-crowns > span:nth-of-type(1) > svg > path:nth-of-type(2)",
+      "tag": "path",
+      "id": "",
+      "classes": [],
+      "rect": [
+        290.08,
+        48.205,
+        8.84,
+        0.975
+      ],
+      "inViewport": true
+    },
+    {
+      "key": "section#screen-battle > header > div:nth-of-type(3) > div > div#player-crowns > span:nth-of-type(2)",
+      "path": "section#screen-battle > header > div:nth-of-type(3) > div > div#player-crowns > span:nth-of-type(2)",
+      "tag": "span",
+      "id": "",
+      "classes": [
+        "crown",
+        "filled"
+      ],
+      "rect": [
+        305.66,
+        34.035,
+        17.68,
+        17.68
+      ],
+      "inViewport": true
+    },
+    {
+      "key": "section#screen-battle > header > div:nth-of-type(3) > div > div#player-crowns > span:nth-of-type(2) > svg",
+      "path": "section#screen-battle > header > div:nth-of-type(3) > div > div#player-crowns > span:nth-of-type(2) > svg",
+      "tag": "svg",
+      "id": "",
+      "classes": [],
+      "rect": [
+        306.7,
+        35.075,
+        15.6,
+        15.6
+      ],
+      "inViewport": true
+    },
+    {
+      "key": "section#screen-battle > header > div:nth-of-type(3) > div > div#player-crowns > span:nth-of-type(2) > svg > path:nth-of-type(1)",
+      "path": "section#screen-battle > header > div:nth-of-type(3) > div > div#player-crowns > span:nth-of-type(2) > svg > path:nth-of-type(1)",
+      "tag": "path",
+      "id": "",
+      "classes": [],
+      "rect": [
+        308.65,
+        37.87,
+        11.7,
+        9.295
+      ],
+      "inViewport": true
+    },
+    {
+      "key": "section#screen-battle > header > div:nth-of-type(3) > div > div#player-crowns > span:nth-of-type(2) > svg > path:nth-of-type(2)",
+      "path": "section#screen-battle > header > div:nth-of-type(3) > div > div#player-crowns > span:nth-of-type(2) > svg > path:nth-of-type(2)",
+      "tag": "path",
+      "id": "",
+      "classes": [],
+      "rect": [
+        310.08,
+        48.205,
+        8.84,
+        0.975
+      ],
+      "inViewport": true
+    },
+    {
+      "key": "section#screen-battle > header > div:nth-of-type(3) > div > div#player-crowns > span:nth-of-type(3)",
+      "path": "section#screen-battle > header > div:nth-of-type(3) > div > div#player-crowns > span:nth-of-type(3)",
+      "tag": "span",
+      "id": "",
+      "classes": [
+        "crown"
+      ],
+      "rect": [
+        326,
+        34.375,
+        17,
+        17
+      ],
+      "inViewport": true
+    },
+    {
+      "key": "section#screen-battle > header > div:nth-of-type(3) > div > div#player-crowns > span:nth-of-type(3) > svg",
+      "path": "section#screen-battle > header > div:nth-of-type(3) > div > div#player-crowns > span:nth-of-type(3) > svg",
+      "tag": "svg",
+      "id": "",
+      "classes": [],
+      "rect": [
+        327,
+        35.375,
+        15,
+        15
+      ],
+      "inViewport": true
+    },
+    {
+      "key": "section#screen-battle > header > div:nth-of-type(3) > div > div#player-crowns > span:nth-of-type(3) > svg > path:nth-of-type(1)",
+      "path": "section#screen-battle > header > div:nth-of-type(3) > div > div#player-crowns > span:nth-of-type(3) > svg > path:nth-of-type(1)",
+      "tag": "path",
+      "id": "",
+      "classes": [],
+      "rect": [
+        328.875,
+        38.0625,
+        11.25,
+        8.9375
+      ],
+      "inViewport": true
+    },
+    {
+      "key": "section#screen-battle > header > div:nth-of-type(3) > div > div#player-crowns > span:nth-of-type(3) > svg > path:nth-of-type(2)",
+      "path": "section#screen-battle > header > div:nth-of-type(3) > div > div#player-crowns > span:nth-of-type(3) > svg > path:nth-of-type(2)",
+      "tag": "path",
+      "id": "",
+      "classes": [],
+      "rect": [
+        330.25,
+        48,
+        8.5,
+        0.9375
+      ],
+      "inViewport": true
+    },
+    {
+      "key": "#pause-btn",
+      "path": "section#screen-battle > button#pause-btn",
+      "tag": "button",
+      "id": "pause-btn",
+      "classes": [
+        "pause-float"
+      ],
+      "rect": [
+        352,
+        62,
+        30,
+        30
+      ],
+      "inViewport": true
+    },
+    {
+      "key": "section#screen-battle > button#pause-btn > svg",
+      "path": "section#screen-battle > button#pause-btn > svg",
+      "tag": "svg",
+      "id": "",
+      "classes": [],
+      "rect": [
+        360.5,
+        70.5,
+        13,
+        13
+      ],
+      "inViewport": true
+    },
+    {
+      "key": "section#screen-battle > button#pause-btn > svg > path",
+      "path": "section#screen-battle > button#pause-btn > svg > path",
+      "tag": "path",
+      "id": "",
+      "classes": [],
+      "rect": [
+        364.8333,
+        73.2083,
+        4.3333,
+        7.5833
+      ],
+      "inViewport": true
+    },
+    {
+      "key": "section#screen-battle > div:nth-of-type(3)",
+      "path": "section#screen-battle > div:nth-of-type(3)",
+      "tag": "div",
+      "id": "",
+      "classes": [
+        "battle-bottom"
+      ],
+      "rect": [
+        0,
+        690.6875,
+        390,
+        143.3125
+      ],
+      "inViewport": true
+    },
+    {
+      "key": "section#screen-battle > div:nth-of-type(3) > div:nth-of-type(1)",
+      "path": "section#screen-battle > div:nth-of-type(3) > div:nth-of-type(1)",
+      "tag": "div",
+      "id": "",
+      "classes": [
+        "elixir-row"
+      ],
+      "rect": [
+        3.9063,
+        690.6875,
+        382.1875,
+        50
+      ],
+      "inViewport": true
+    },
+    {
+      "key": "section#screen-battle > div:nth-of-type(3) > div:nth-of-type(1) > div:nth-of-type(1)",
+      "path": "section#screen-battle > div:nth-of-type(3) > div:nth-of-type(1) > div:nth-of-type(1)",
+      "tag": "div",
+      "id": "",
+      "classes": [
+        "elixir-orb"
+      ],
+      "rect": [
+        3.9063,
+        695.6875,
+        50,
+        50
+      ],
+      "inViewport": true
+    },
+    {
+      "key": "section#screen-battle > div:nth-of-type(3) > div:nth-of-type(1) > div:nth-of-type(1) > span",
+      "path": "section#screen-battle > div:nth-of-type(3) > div:nth-of-type(1) > div:nth-of-type(1) > span",
+      "tag": "span",
+      "id": "",
+      "classes": [],
+      "rect": [
+        21.6094,
+        706.4375,
+        14.5938,
+        9.6094
+      ],
+      "inViewport": true
+    },
+    {
+      "key": "#elixir-count",
+      "path": "section#screen-battle > div:nth-of-type(3) > div:nth-of-type(1) > div:nth-of-type(1) > b#elixir-count",
+      "tag": "b",
+      "id": "elixir-count",
+      "classes": [],
+      "rect": [
+        23.5938,
+        716.0469,
+        10.625,
+        18.875
+      ],
+      "inViewport": true
+    },
+    {
+      "key": "#elixir-bar",
+      "path": "section#screen-battle > div:nth-of-type(3) > div:nth-of-type(1) > div#elixir-bar",
+      "tag": "div",
+      "id": "elixir-bar",
+      "classes": [
+        "elixir-bar"
+      ],
+      "rect": [
+        58.9063,
+        706.1875,
+        327.1875,
+        19
+      ],
+      "inViewport": true
+    },
+    {
+      "key": "section#screen-battle > div:nth-of-type(3) > div:nth-of-type(1) > div#elixir-bar > i:nth-of-type(1)",
+      "path": "section#screen-battle > div:nth-of-type(3) > div:nth-of-type(1) > div#elixir-bar > i:nth-of-type(1)",
+      "tag": "i",
+      "id": "",
+      "classes": [],
+      "rect": [
+        61.9063,
+        709.1875,
+        30.3125,
+        13
+      ],
+      "inViewport": true
+    },
+    {
+      "key": "section#screen-battle > div:nth-of-type(3) > div:nth-of-type(1) > div#elixir-bar > i:nth-of-type(2)",
+      "path": "section#screen-battle > div:nth-of-type(3) > div:nth-of-type(1) > div#elixir-bar > i:nth-of-type(2)",
+      "tag": "i",
+      "id": "",
+      "classes": [],
+      "rect": [
+        94.2188,
+        709.1875,
+        30.3281,
+        13
+      ],
+      "inViewport": true
+    },
+    {
+      "key": "section#screen-battle > div:nth-of-type(3) > div:nth-of-type(1) > div#elixir-bar > i:nth-of-type(3)",
+      "path": "section#screen-battle > div:nth-of-type(3) > div:nth-of-type(1) > div#elixir-bar > i:nth-of-type(3)",
+      "tag": "i",
+      "id": "",
+      "classes": [],
+      "rect": [
+        126.5469,
+        709.1875,
+        30.3125,
+        13
+      ],
+      "inViewport": true
+    },
+    {
+      "key": "section#screen-battle > div:nth-of-type(3) > div:nth-of-type(1) > div#elixir-bar > i:nth-of-type(4)",
+      "path": "section#screen-battle > div:nth-of-type(3) > div:nth-of-type(1) > div#elixir-bar > i:nth-of-type(4)",
+      "tag": "i",
+      "id": "",
+      "classes": [],
+      "rect": [
+        158.8594,
+        709.1875,
+        30.3281,
+        13
+      ],
+      "inViewport": true
+    },
+    {
+      "key": "section#screen-battle > div:nth-of-type(3) > div:nth-of-type(1) > div#elixir-bar > i:nth-of-type(5)",
+      "path": "section#screen-battle > div:nth-of-type(3) > div:nth-of-type(1) > div#elixir-bar > i:nth-of-type(5)",
+      "tag": "i",
+      "id": "",
+      "classes": [],
+      "rect": [
+        191.1875,
+        709.1875,
+        30.3125,
+        13
+      ],
+      "inViewport": true
+    },
+    {
+      "key": "section#screen-battle > div:nth-of-type(3) > div:nth-of-type(1) > div#elixir-bar > i:nth-of-type(6)",
+      "path": "section#screen-battle > div:nth-of-type(3) > div:nth-of-type(1) > div#elixir-bar > i:nth-of-type(6)",
+      "tag": "i",
+      "id": "",
+      "classes": [],
+      "rect": [
+        223.5,
+        709.1875,
+        30.3281,
+        13
+      ],
+      "inViewport": true
+    },
+    {
+      "key": "section#screen-battle > div:nth-of-type(3) > div:nth-of-type(1) > div#elixir-bar > i:nth-of-type(7)",
+      "path": "section#screen-battle > div:nth-of-type(3) > div:nth-of-type(1) > div#elixir-bar > i:nth-of-type(7)",
+      "tag": "i",
+      "id": "",
+      "classes": [],
+      "rect": [
+        255.8281,
+        709.1875,
+        30.3125,
+        13
+      ],
+      "inViewport": true
+    },
+    {
+      "key": "section#screen-battle > div:nth-of-type(3) > div:nth-of-type(1) > div#elixir-bar > i:nth-of-type(8)",
+      "path": "section#screen-battle > div:nth-of-type(3) > div:nth-of-type(1) > div#elixir-bar > i:nth-of-type(8)",
+      "tag": "i",
+      "id": "",
+      "classes": [],
+      "rect": [
+        288.1406,
+        709.1875,
+        30.3281,
+        13
+      ],
+      "inViewport": true
+    },
+    {
+      "key": "section#screen-battle > div:nth-of-type(3) > div:nth-of-type(1) > div#elixir-bar > i:nth-of-type(9)",
+      "path": "section#screen-battle > div:nth-of-type(3) > div:nth-of-type(1) > div#elixir-bar > i:nth-of-type(9)",
+      "tag": "i",
+      "id": "",
+      "classes": [],
+      "rect": [
+        320.4688,
+        709.1875,
+        30.3125,
+        13
+      ],
+      "inViewport": true
+    },
+    {
+      "key": "section#screen-battle > div:nth-of-type(3) > div:nth-of-type(1) > div#elixir-bar > i:nth-of-type(10)",
+      "path": "section#screen-battle > div:nth-of-type(3) > div:nth-of-type(1) > div#elixir-bar > i:nth-of-type(10)",
+      "tag": "i",
+      "id": "",
+      "classes": [],
+      "rect": [
+        352.7813,
+        709.1875,
+        30.3125,
+        13
+      ],
+      "inViewport": true
+    },
+    {
+      "key": "section#screen-battle > div:nth-of-type(3) > div:nth-of-type(2)",
+      "path": "section#screen-battle > div:nth-of-type(3) > div:nth-of-type(2)",
+      "tag": "div",
+      "id": "",
+      "classes": [
+        "hand-row"
+      ],
+      "rect": [
+        6,
+        745.6875,
+        378,
+        86.3125
+      ],
+      "inViewport": true
+    },
+    {
+      "key": "section#screen-battle > div:nth-of-type(3) > div:nth-of-type(2) > div:nth-of-type(1)",
+      "path": "section#screen-battle > div:nth-of-type(3) > div:nth-of-type(2) > div:nth-of-type(1)",
+      "tag": "div",
+      "id": "",
+      "classes": [
+        "next-wrap"
+      ],
+      "rect": [
+        42,
+        757.3438,
+        38,
+        73.6563
+      ],
+      "inViewport": true
+    },
+    {
+      "key": "section#screen-battle > div:nth-of-type(3) > div:nth-of-type(2) > div:nth-of-type(1) > span",
+      "path": "section#screen-battle > div:nth-of-type(3) > div:nth-of-type(2) > div:nth-of-type(1) > span",
+      "tag": "span",
+      "id": "",
+      "classes": [],
+      "rect": [
+        48.2656,
+        757.3438,
+        25.4531,
+        12
+      ],
+      "inViewport": true
+    },
+    {
+      "key": "#next-card",
+      "path": "section#screen-battle > div:nth-of-type(3) > div:nth-of-type(2) > div:nth-of-type(1) > div#next-card",
+      "tag": "div",
+      "id": "next-card",
+      "classes": [
+        "next-card"
+      ],
+      "rect": [
+        42,
+        773.3438,
+        38,
+        50.6563
+      ],
+      "inViewport": true
+    },
+    {
+      "key": "section#screen-battle > div:nth-of-type(3) > div:nth-of-type(2) > div:nth-of-type(1) > div#next-card > button",
+      "path": "section#screen-battle > div:nth-of-type(3) > div:nth-of-type(2) > div:nth-of-type(1) > div#next-card > button",
+      "tag": "button",
+      "id": "",
+      "classes": [
+        "card",
+        "rarity-common"
+      ],
+      "rect": [
+        42,
+        773.3438,
+        38,
+        50.6563
+      ],
+      "inViewport": true
+    },
+    {
+      "key": "section#screen-battle > div:nth-of-type(3) > div:nth-of-type(2) > div:nth-of-type(1) > div#next-card > button > span:nth-of-type(1)",
+      "path": "section#screen-battle > div:nth-of-type(3) > div:nth-of-type(2) > div:nth-of-type(1) > div#next-card > button > span:nth-of-type(1)",
+      "tag": "span",
+      "id": "",
+      "classes": [
+        "cost"
+      ],
+      "rect": [
+        48,
+        779.3438,
+        18,
+        18
+      ],
+      "inViewport": true
+    },
+    {
+      "key": "section#screen-battle > div:nth-of-type(3) > div:nth-of-type(2) > div:nth-of-type(1) > div#next-card > button > span:nth-of-type(2)",
+      "path": "section#screen-battle > div:nth-of-type(3) > div:nth-of-type(2) > div:nth-of-type(1) > div#next-card > button > span:nth-of-type(2)",
+      "tag": "span",
+      "id": "",
+      "classes": [
+        "rarity"
+      ],
+      "rect": [
+        43,
+        781.3438,
+        30,
+        29.8438
+      ],
+      "inViewport": true
+    },
+    {
+      "key": "section#screen-battle > div:nth-of-type(3) > div:nth-of-type(2) > div:nth-of-type(1) > div#next-card > button > span:nth-of-type(3)",
+      "path": "section#screen-battle > div:nth-of-type(3) > div:nth-of-type(2) > div:nth-of-type(1) > div#next-card > button > span:nth-of-type(3)",
+      "tag": "span",
+      "id": "",
+      "classes": [
+        "art"
+      ],
+      "rect": [
+        44.0781,
+        778.2344,
+        33.8438,
+        33.0938
+      ],
+      "inViewport": true
+    },
+    {
+      "key": "section#screen-battle > div:nth-of-type(3) > div:nth-of-type(2) > div:nth-of-type(1) > div#next-card > button > span:nth-of-type(3) > img",
+      "path": "section#screen-battle > div:nth-of-type(3) > div:nth-of-type(2) > div:nth-of-type(1) > div#next-card > button > span:nth-of-type(3) > img",
+      "tag": "img",
+      "id": "",
+      "classes": [],
+      "rect": [
+        44.0781,
+        778.2344,
+        33.8438,
+        33.0938
+      ],
+      "inViewport": true
+    },
+    {
+      "key": "#hand",
+      "path": "section#screen-battle > div:nth-of-type(3) > div:nth-of-type(2) > div#hand",
+      "tag": "div",
+      "id": "hand",
+      "classes": [
+        "hand"
+      ],
+      "rect": [
+        85,
+        745.6875,
+        263,
+        85.3125
+      ],
+      "inViewport": true
+    },
+    {
+      "key": "section#screen-battle > div:nth-of-type(3) > div:nth-of-type(2) > div#hand > button:nth-of-type(1)",
+      "path": "section#screen-battle > div:nth-of-type(3) > div:nth-of-type(2) > div#hand > button:nth-of-type(1)",
+      "tag": "button",
+      "id": "",
+      "classes": [
+        "card",
+        "rarity-common",
+        "hand-card"
+      ],
+      "rect": [
+        85.7241,
+        747.3843,
+        71.6188,
+        87.9827
+      ],
+      "inViewport": true
+    },
+    {
+      "key": "section#screen-battle > div:nth-of-type(3) > div:nth-of-type(2) > div#hand > button:nth-of-type(1) > span:nth-of-type(1)",
+      "path": "section#screen-battle > div:nth-of-type(3) > div:nth-of-type(2) > div#hand > button:nth-of-type(1) > span:nth-of-type(1)",
+      "tag": "span",
+      "id": "",
+      "classes": [
+        "cost"
+      ],
+      "rect": [
+        92.9994,
+        756.0341,
+        20.7865,
+        20.7865
+      ],
+      "inViewport": true
+    },
+    {
+      "key": "section#screen-battle > div:nth-of-type(3) > div:nth-of-type(2) > div#hand > button:nth-of-type(1) > span:nth-of-type(2)",
+      "path": "section#screen-battle > div:nth-of-type(3) > div:nth-of-type(2) > div#hand > button:nth-of-type(1) > span:nth-of-type(2)",
+      "tag": "span",
+      "id": "",
+      "classes": [
+        "art"
+      ],
+      "rect": [
+        90.7545,
+        759.308,
+        61.1009,
+        52.754
+      ],
+      "inViewport": true
+    },
+    {
+      "key": "section#screen-battle > div:nth-of-type(3) > div:nth-of-type(2) > div#hand > button:nth-of-type(1) > span:nth-of-type(2) > img",
+      "path": "section#screen-battle > div:nth-of-type(3) > div:nth-of-type(2) > div#hand > button:nth-of-type(1) > span:nth-of-type(2) > img",
+      "tag": "img",
+      "id": "",
+      "classes": [],
+      "rect": [
+        90.7545,
+        759.308,
+        61.1009,
+        52.754
+      ],
+      "inViewport": true
+    },
+    {
+      "key": "section#screen-battle > div:nth-of-type(3) > div:nth-of-type(2) > div#hand > button:nth-of-type(1) > span:nth-of-type(4)",
+      "path": "section#screen-battle > div:nth-of-type(3) > div:nth-of-type(2) > div#hand > button:nth-of-type(1) > span:nth-of-type(4)",
+      "tag": "span",
+      "id": "",
+      "classes": [
+        "name"
+      ],
+      "rect": [
+        89.7047,
+        796.8154,
+        65.5596,
+        36.473
+      ],
+      "inViewport": true
+    },
+    {
+      "key": "section#screen-battle > div:nth-of-type(3) > div:nth-of-type(2) > div#hand > button:nth-of-type(1) > span:nth-of-type(5)",
+      "path": "section#screen-battle > div:nth-of-type(3) > div:nth-of-type(2) > div#hand > button:nth-of-type(1) > span:nth-of-type(5)",
+      "tag": "span",
+      "id": "",
+      "classes": [
+        "key"
+      ],
+      "rect": [
+        145.2296,
+        753.6202,
+        3.4644,
+        13.2948
+      ],
+      "inViewport": true
+    },
+    {
+      "key": "section#screen-battle > div:nth-of-type(3) > div:nth-of-type(2) > div#hand > button:nth-of-type(2)",
+      "path": "section#screen-battle > div:nth-of-type(3) > div:nth-of-type(2) > div#hand > button:nth-of-type(2)",
+      "tag": "button",
+      "id": "",
+      "classes": [
+        "card",
+        "rarity-rare",
+        "hand-card"
+      ],
+      "rect": [
+        150.2225,
+        746.2769,
+        69.2872,
+        86.14
+      ],
+      "inViewport": true
+    },
+    {
+      "key": "section#screen-battle > div:nth-of-type(3) > div:nth-of-type(2) > div#hand > button:nth-of-type(2) > span:nth-of-type(1)",
+      "path": "section#screen-battle > div:nth-of-type(3) > div:nth-of-type(2) > div#hand > button:nth-of-type(2) > span:nth-of-type(1)",
+      "tag": "span",
+      "id": "",
+      "classes": [
+        "cost"
+      ],
+      "rect": [
+        157.3075,
+        753.7803,
+        20.2429,
+        20.2429
+      ],
+      "inViewport": true
+    },
+    {
+      "key": "section#screen-battle > div:nth-of-type(3) > div:nth-of-type(2) > div#hand > button:nth-of-type(2) > span:nth-of-type(2)",
+      "path": "section#screen-battle > div:nth-of-type(3) > div:nth-of-type(2) > div#hand > button:nth-of-type(2) > span:nth-of-type(2)",
+      "tag": "span",
+      "id": "",
+      "classes": [
+        "art"
+      ],
+      "rect": [
+        154.9282,
+        758.0817,
+        59.7366,
+        51.1404
+      ],
+      "inViewport": true
+    },
+    {
+      "key": "section#screen-battle > div:nth-of-type(3) > div:nth-of-type(2) > div#hand > button:nth-of-type(2) > span:nth-of-type(2) > img",
+      "path": "section#screen-battle > div:nth-of-type(3) > div:nth-of-type(2) > div#hand > button:nth-of-type(2) > span:nth-of-type(2) > img",
+      "tag": "img",
+      "id": "",
+      "classes": [],
+      "rect": [
+        154.9282,
+        758.0817,
+        59.7366,
+        51.1404
+      ],
+      "inViewport": true
+    },
+    {
+      "key": "section#screen-battle > div:nth-of-type(3) > div:nth-of-type(2) > div#hand > button:nth-of-type(2) > span:nth-of-type(4)",
+      "path": "section#screen-battle > div:nth-of-type(3) > div:nth-of-type(2) > div#hand > button:nth-of-type(2) > span:nth-of-type(4)",
+      "tag": "span",
+      "id": "",
+      "classes": [
+        "name"
+      ],
+      "rect": [
+        152.8258,
+        795.6882,
+        64.6596,
+        34.7043
+      ],
+      "inViewport": true
+    },
+    {
+      "key": "section#screen-battle > div:nth-of-type(3) > div:nth-of-type(2) > div#hand > button:nth-of-type(2) > span:nth-of-type(5)",
+      "path": "section#screen-battle > div:nth-of-type(3) > div:nth-of-type(2) > div#hand > button:nth-of-type(2) > span:nth-of-type(5)",
+      "tag": "span",
+      "id": "",
+      "classes": [
+        "key"
+      ],
+      "rect": [
+        207.9946,
+        752.3497,
+        4.7076,
+        13.2421
+      ],
+      "inViewport": true
+    },
+    {
+      "key": "section#screen-battle > div:nth-of-type(3) > div:nth-of-type(2) > div#hand > button:nth-of-type(3)",
+      "path": "section#screen-battle > div:nth-of-type(3) > div:nth-of-type(2) > div#hand > button:nth-of-type(3)",
+      "tag": "button",
+      "id": "",
+      "classes": [
+        "card",
+        "rarity-common",
+        "hand-card"
+      ],
+      "rect": [
+        213.4903,
+        746.2769,
+        69.2872,
+        86.14
+      ],
+      "inViewport": true
+    },
+    {
+      "key": "section#screen-battle > div:nth-of-type(3) > div:nth-of-type(2) > div#hand > button:nth-of-type(3) > span:nth-of-type(1)",
+      "path": "section#screen-battle > div:nth-of-type(3) > div:nth-of-type(2) > div#hand > button:nth-of-type(3) > span:nth-of-type(1)",
+      "tag": "span",
+      "id": "",
+      "classes": [
+        "cost"
+      ],
+      "rect": [
+        221.2022,
+        753.3619,
+        20.2428,
+        20.2429
+      ],
+      "inViewport": true
+    },
+    {
+      "key": "section#screen-battle > div:nth-of-type(3) > div:nth-of-type(2) > div#hand > button:nth-of-type(3) > span:nth-of-type(2)",
+      "path": "section#screen-battle > div:nth-of-type(3) > div:nth-of-type(2) > div#hand > button:nth-of-type(3) > span:nth-of-type(2)",
+      "tag": "span",
+      "id": "",
+      "classes": [
+        "art"
+      ],
+      "rect": [
+        218.3352,
+        758.0817,
+        59.7366,
+        51.1404
+      ],
+      "inViewport": true
+    },
+    {
+      "key": "section#screen-battle > div:nth-of-type(3) > div:nth-of-type(2) > div#hand > button:nth-of-type(3) > span:nth-of-type(2) > img",
+      "path": "section#screen-battle > div:nth-of-type(3) > div:nth-of-type(2) > div#hand > button:nth-of-type(3) > span:nth-of-type(2) > img",
+      "tag": "img",
+      "id": "",
+      "classes": [],
+      "rect": [
+        218.3352,
+        758.0817,
+        59.7366,
+        51.1404
+      ],
+      "inViewport": true
+    },
+    {
+      "key": "section#screen-battle > div:nth-of-type(3) > div:nth-of-type(2) > div#hand > button:nth-of-type(3) > span:nth-of-type(4)",
+      "path": "section#screen-battle > div:nth-of-type(3) > div:nth-of-type(2) > div#hand > button:nth-of-type(3) > span:nth-of-type(4)",
+      "tag": "span",
+      "id": "",
+      "classes": [
+        "name"
+      ],
+      "rect": [
+        215.5146,
+        795.6882,
+        64.6596,
+        34.7043
+      ],
+      "inViewport": true
+    },
+    {
+      "key": "section#screen-battle > div:nth-of-type(3) > div:nth-of-type(2) > div#hand > button:nth-of-type(3) > span:nth-of-type(5)",
+      "path": "section#screen-battle > div:nth-of-type(3) > div:nth-of-type(2) > div#hand > button:nth-of-type(3) > span:nth-of-type(5)",
+      "tag": "span",
+      "id": "",
+      "classes": [
+        "key"
+      ],
+      "rect": [
+        271.8876,
+        752.98,
+        4.817,
+        13.2434
+      ],
+      "inViewport": true
+    },
+    {
+      "key": "section#screen-battle > div:nth-of-type(3) > div:nth-of-type(2) > div#hand > button:nth-of-type(4)",
+      "path": "section#screen-battle > div:nth-of-type(3) > div:nth-of-type(2) > div#hand > button:nth-of-type(4)",
+      "tag": "button",
+      "id": "",
+      "classes": [
+        "card",
+        "rarity-common",
+        "hand-card"
+      ],
+      "rect": [
+        275.6571,
+        747.3843,
+        71.6187,
+        87.9827
+      ],
+      "inViewport": true
+    },
+    {
+      "key": "section#screen-battle > div:nth-of-type(3) > div:nth-of-type(2) > div#hand > button:nth-of-type(4) > span:nth-of-type(1)",
+      "path": "section#screen-battle > div:nth-of-type(3) > div:nth-of-type(2) > div#hand > button:nth-of-type(4) > span:nth-of-type(1)",
+      "tag": "span",
+      "id": "",
+      "classes": [
+        "cost"
+      ],
+      "rect": [
+        284.9916,
+        754.6596,
+        20.7865,
+        20.7865
+      ],
+      "inViewport": true
+    },
+    {
+      "key": "section#screen-battle > div:nth-of-type(3) > div:nth-of-type(2) > div#hand > button:nth-of-type(4) > span:nth-of-type(2)",
+      "path": "section#screen-battle > div:nth-of-type(3) > div:nth-of-type(2) > div#hand > button:nth-of-type(4) > span:nth-of-type(2)",
+      "tag": "span",
+      "id": "",
+      "classes": [
+        "art"
+      ],
+      "rect": [
+        281.1446,
+        759.308,
+        61.1009,
+        52.754
+      ],
+      "inViewport": true
+    },
+    {
+      "key": "section#screen-battle > div:nth-of-type(3) > div:nth-of-type(2) > div#hand > button:nth-of-type(4) > span:nth-of-type(2) > img",
+      "path": "section#screen-battle > div:nth-of-type(3) > div:nth-of-type(2) > div#hand > button:nth-of-type(4) > span:nth-of-type(2) > img",
+      "tag": "img",
+      "id": "",
+      "classes": [],
+      "rect": [
+        281.1446,
+        759.308,
+        61.1009,
+        52.754
+      ],
+      "inViewport": true
+    },
+    {
+      "key": "section#screen-battle > div:nth-of-type(3) > div:nth-of-type(2) > div#hand > button:nth-of-type(4) > span:nth-of-type(4)",
+      "path": "section#screen-battle > div:nth-of-type(3) > div:nth-of-type(2) > div#hand > button:nth-of-type(4) > span:nth-of-type(4)",
+      "tag": "span",
+      "id": "",
+      "classes": [
+        "name"
+      ],
+      "rect": [
+        277.7357,
+        796.8154,
+        65.5596,
+        36.473
+      ],
+      "inViewport": true
+    },
+    {
+      "key": "section#screen-battle > div:nth-of-type(3) > div:nth-of-type(2) > div#hand > button:nth-of-type(4) > span:nth-of-type(5)",
+      "path": "section#screen-battle > div:nth-of-type(3) > div:nth-of-type(2) > div#hand > button:nth-of-type(4) > span:nth-of-type(5)",
+      "tag": "span",
+      "id": "",
+      "classes": [
+        "key"
+      ],
+      "rect": [
+        335.4991,
+        755.6764,
+        5.5408,
+        13.3782
+      ],
+      "inViewport": true
+    }
+  ],
+  "textBoxes": [
+    {
+      "id": "section#screen-battle > header > div:nth-of-type(1) > span::text[0]",
+      "path": "section#screen-battle > header > div:nth-of-type(1) > span",
+      "tag": "span",
+      "text": "♛",
+      "x": 18,
+      "y": 30.875,
+      "width": 24,
+      "height": 24,
+      "textRect": [
+        24.5469,
+        35.7188,
+        10.8906,
+        14
+      ],
+      "lineRects": [
+        [
+          24.5469,
+          35.7188,
+          10.8906,
+          14
+        ]
+      ],
+      "visibleTextRect": [
+        24.5469,
+        35.7188,
+        10.8906,
+        14
+      ],
+      "fontSizeCss": 10.88,
+      "fontFamily": "\"Microsoft YaHei UI\", \"Microsoft YaHei\", \"PingFang SC\", \"HarmonyOS Sans SC\", \"Noto Sans SC\", \"Segoe UI\", sans-serif",
+      "fontWeight": "400",
+      "fontStyle": "normal",
+      "color": "rgb(255, 156, 156)",
+      "letterSpacingCss": 0,
+      "baselineCss": 46.7188,
+      "textWidthCss": 10.8906,
+      "clipRects": []
+    },
+    {
+      "id": "section#screen-battle > header > div#battle-clock > span#phase-label::text[0]",
+      "path": "section#screen-battle > header > div#battle-clock > span#phase-label",
+      "tag": "span",
+      "text": "常规时间",
+      "x": 138,
+      "y": 37.875,
+      "width": 38.0313,
+      "height": 12.9531,
+      "textRect": [
+        138,
+        37.875,
+        38.0313,
+        11
+      ],
+      "lineRects": [
+        [
+          138,
+          37.875,
+          38.0313,
+          11
+        ]
+      ],
+      "visibleTextRect": [
+        138,
+        37.875,
+        38.0313,
+        11
+      ],
+      "fontSizeCss": 8.64,
+      "fontFamily": "\"Microsoft YaHei UI\", \"Microsoft YaHei\", \"PingFang SC\", \"HarmonyOS Sans SC\", \"Noto Sans SC\", \"Segoe UI\", sans-serif",
+      "fontWeight": "400",
+      "fontStyle": "normal",
+      "color": "rgb(244, 196, 77)",
+      "letterSpacingCss": 0.864,
+      "baselineCss": 46.875,
+      "textWidthCss": 38.0313,
+      "clipRects": []
+    },
+    {
+      "id": "section#screen-battle > header > div#battle-clock > div > b#timer::text[0]",
+      "path": "section#screen-battle > header > div#battle-clock > div > b#timer",
+      "tag": "b",
+      "text": "1:45",
+      "x": 181.0313,
+      "y": 29.875,
+      "width": 38.125,
+      "height": 21.8281,
+      "textRect": [
+        181.0313,
+        29.875,
+        38.125,
+        21
+      ],
+      "lineRects": [
+        [
+          181.0313,
+          29.875,
+          38.125,
+          21
+        ]
+      ],
+      "visibleTextRect": [
+        181.0313,
+        29.875,
+        38.125,
+        21
+      ],
+      "fontSizeCss": 20.8,
+      "fontFamily": "Bahnschrift, \"DIN Alternate\", \"Roboto Condensed\", \"Arial Narrow\", \"Microsoft YaHei\", sans-serif",
+      "fontWeight": "800",
+      "fontStyle": "normal",
+      "color": "rgb(255, 233, 163)",
+      "letterSpacingCss": 0.832,
+      "baselineCss": 46.875,
+      "textWidthCss": 38.125,
+      "clipRects": []
+    },
+    {
+      "id": "section#screen-battle > header > div#battle-clock > div > span#elixir-rate::text[0]",
+      "path": "section#screen-battle > header > div#battle-clock > div > span#elixir-rate",
+      "tag": "span",
+      "text": "×1",
+      "x": 227.1563,
+      "y": 36.875,
+      "width": 15.7656,
+      "height": 15.9219,
+      "textRect": [
+        231.1563,
+        39.875,
+        7.7656,
+        9
+      ],
+      "lineRects": [
+        [
+          231.1563,
+          39.875,
+          7.7656,
+          9
+        ]
+      ],
+      "visibleTextRect": [
+        231.1563,
+        39.875,
+        7.7656,
+        9
+      ],
+      "fontSizeCss": 9.28,
+      "fontFamily": "Bahnschrift, \"DIN Alternate\", \"Roboto Condensed\", \"Arial Narrow\", \"Microsoft YaHei\", sans-serif",
+      "fontWeight": "400",
+      "fontStyle": "normal",
+      "color": "rgb(240, 166, 255)",
+      "letterSpacingCss": 0,
+      "baselineCss": 46.875,
+      "textWidthCss": 7.7656,
+      "clipRects": []
+    },
+    {
+      "id": "section#screen-battle > header > div:nth-of-type(3) > span::text[0]",
+      "path": "section#screen-battle > header > div:nth-of-type(3) > span",
+      "tag": "span",
+      "text": "♛",
+      "x": 348,
+      "y": 30.875,
+      "width": 24,
+      "height": 24,
+      "textRect": [
+        354.5469,
+        35.7188,
+        10.8906,
+        14
+      ],
+      "lineRects": [
+        [
+          354.5469,
+          35.7188,
+          10.8906,
+          14
+        ]
+      ],
+      "visibleTextRect": [
+        354.5469,
+        35.7188,
+        10.8906,
+        14
+      ],
+      "fontSizeCss": 10.88,
+      "fontFamily": "\"Microsoft YaHei UI\", \"Microsoft YaHei\", \"PingFang SC\", \"HarmonyOS Sans SC\", \"Noto Sans SC\", \"Segoe UI\", sans-serif",
+      "fontWeight": "400",
+      "fontStyle": "normal",
+      "color": "rgb(140, 201, 255)",
+      "letterSpacingCss": 0,
+      "baselineCss": 46.7188,
+      "textWidthCss": 10.8906,
+      "clipRects": []
+    },
+    {
+      "id": "section#screen-battle > div:nth-of-type(3) > div:nth-of-type(1) > div:nth-of-type(1) > span::text[0]",
+      "path": "section#screen-battle > div:nth-of-type(3) > div:nth-of-type(1) > div:nth-of-type(1) > span",
+      "tag": "span",
+      "text": "圣水",
+      "x": 21.6094,
+      "y": 706.4375,
+      "width": 14.5938,
+      "height": 9.6094,
+      "textRect": [
+        21.6094,
+        706.4375,
+        14.5938,
+        9
+      ],
+      "lineRects": [
+        [
+          21.6094,
+          706.4375,
+          14.5938,
+          9
+        ]
+      ],
+      "visibleTextRect": [
+        21.6094,
+        706.4375,
+        14.5938,
+        9
+      ],
+      "fontSizeCss": 6.4,
+      "fontFamily": "\"Microsoft YaHei UI\", \"Microsoft YaHei\", \"PingFang SC\", \"HarmonyOS Sans SC\", \"Noto Sans SC\", \"Segoe UI\", sans-serif",
+      "fontWeight": "400",
+      "fontStyle": "normal",
+      "color": "rgb(255, 255, 255)",
+      "letterSpacingCss": 0.896,
+      "baselineCss": 713.4375,
+      "textWidthCss": 14.5938,
+      "clipRects": []
+    },
+    {
+      "id": "section#screen-battle > div:nth-of-type(3) > div:nth-of-type(1) > div:nth-of-type(1) > b#elixir-count::text[0]",
+      "path": "section#screen-battle > div:nth-of-type(3) > div:nth-of-type(1) > div:nth-of-type(1) > b#elixir-count",
+      "tag": "b",
+      "text": "8",
+      "x": 23.5938,
+      "y": 716.0469,
+      "width": 10.625,
+      "height": 18.875,
+      "textRect": [
+        23.5938,
+        715.0469,
+        10.625,
+        19
+      ],
+      "lineRects": [
+        [
+          23.5938,
+          715.0469,
+          10.625,
+          19
+        ]
+      ],
+      "visibleTextRect": [
+        23.5938,
+        715.0469,
+        10.625,
+        19
+      ],
+      "fontSizeCss": 18.88,
+      "fontFamily": "Bahnschrift, \"DIN Alternate\", \"Roboto Condensed\", \"Arial Narrow\", \"Microsoft YaHei\", sans-serif",
+      "fontWeight": "800",
+      "fontStyle": "normal",
+      "color": "rgb(255, 255, 255)",
+      "letterSpacingCss": 0,
+      "baselineCss": 730.0469,
+      "textWidthCss": 10.625,
+      "clipRects": []
+    },
+    {
+      "id": "section#screen-battle > div:nth-of-type(3) > div:nth-of-type(2) > div:nth-of-type(1) > span::text[0]",
+      "path": "section#screen-battle > div:nth-of-type(3) > div:nth-of-type(2) > div:nth-of-type(1) > span",
+      "tag": "span",
+      "text": "下一张",
+      "x": 48.2656,
+      "y": 757.3438,
+      "width": 25.4531,
+      "height": 12,
+      "textRect": [
+        48.2656,
+        758.3438,
+        25.4531,
+        10
+      ],
+      "lineRects": [
+        [
+          48.2656,
+          758.3438,
+          25.4531,
+          10
+        ]
+      ],
+      "visibleTextRect": [
+        48.2656,
+        758.3438,
+        25.4531,
+        10
+      ],
+      "fontSizeCss": 8,
+      "fontFamily": "\"Microsoft YaHei UI\", \"Microsoft YaHei\", \"PingFang SC\", \"HarmonyOS Sans SC\", \"Noto Sans SC\", \"Segoe UI\", sans-serif",
+      "fontWeight": "400",
+      "fontStyle": "normal",
+      "color": "rgb(147, 166, 184)",
+      "letterSpacingCss": 0.48,
+      "baselineCss": 766.3438,
+      "textWidthCss": 25.4531,
+      "clipRects": []
+    },
+    {
+      "id": "section#screen-battle > div:nth-of-type(3) > div:nth-of-type(2) > div:nth-of-type(1) > div#next-card > button > span:nth-of-type(1)::text[0]",
+      "path": "section#screen-battle > div:nth-of-type(3) > div:nth-of-type(2) > div:nth-of-type(1) > div#next-card > button > span:nth-of-type(1)",
+      "tag": "span",
+      "text": "3",
+      "x": 48,
+      "y": 779.3438,
+      "width": 18,
+      "height": 18,
+      "textRect": [
+        54.2813,
+        782.6719,
+        5.4219,
+        10
+      ],
+      "lineRects": [
+        [
+          54.2813,
+          782.6719,
+          5.4219,
+          10
+        ]
+      ],
+      "visibleTextRect": [
+        54.2813,
+        782.6719,
+        5.4219,
+        10
+      ],
+      "fontSizeCss": 10.24,
+      "fontFamily": "Bahnschrift, \"DIN Alternate\", \"Roboto Condensed\", \"Arial Narrow\", \"Microsoft YaHei\", sans-serif",
+      "fontWeight": "800",
+      "fontStyle": "normal",
+      "color": "rgb(255, 255, 255)",
+      "letterSpacingCss": 0,
+      "baselineCss": 790.6719,
+      "textWidthCss": 5.4219,
+      "clipRects": [
+        [
+          42,
+          773.3438,
+          38,
+          50.6563
+        ]
+      ]
+    },
+    {
+      "id": "section#screen-battle > div:nth-of-type(3) > div:nth-of-type(2) > div:nth-of-type(1) > div#next-card > button > span:nth-of-type(2)::text[0]",
+      "path": "section#screen-battle > div:nth-of-type(3) > div:nth-of-type(2) > div:nth-of-type(1) > div#next-card > button > span:nth-of-type(2)",
+      "tag": "span",
+      "text": "普通",
+      "x": 43,
+      "y": 781.3438,
+      "width": 30,
+      "height": 29.8438,
+      "textRect": [
+        48,
+        783.3438,
+        10.2188,
+        24.9219
+      ],
+      "lineRects": [
+        [
+          48,
+          783.3438,
+          10.2188,
+          11
+        ],
+        [
+          48,
+          797.2656,
+          10.2188,
+          11
+        ]
+      ],
+      "visibleTextRect": [
+        48,
+        783.3438,
+        10.2188,
+        24.9219
+      ],
+      "fontSizeCss": 9.28,
+      "fontFamily": "\"Microsoft YaHei UI\", \"Microsoft YaHei\", \"PingFang SC\", \"HarmonyOS Sans SC\", \"Noto Sans SC\", \"Segoe UI\", sans-serif",
+      "fontWeight": "700",
+      "fontStyle": "normal",
+      "color": "rgb(140, 180, 212)",
+      "letterSpacingCss": 0.928,
+      "baselineCss": 792.3438,
+      "textWidthCss": 10.2188,
+      "clipRects": [
+        [
+          42,
+          773.3438,
+          38,
+          50.6563
+        ]
+      ]
+    },
+    {
+      "id": "section#screen-battle > div:nth-of-type(3) > div:nth-of-type(2) > div#hand > button:nth-of-type(1) > span:nth-of-type(1)::text[0]",
+      "path": "section#screen-battle > div:nth-of-type(3) > div:nth-of-type(2) > div#hand > button:nth-of-type(1) > span:nth-of-type(1)",
+      "tag": "span",
+      "text": "1",
+      "x": 92.9994,
+      "y": 756.0341,
+      "width": 20.7865,
+      "height": 20.7865,
+      "textRect": [
+        101.246,
+        760.7142,
+        4.2821,
+        11.1454
+      ],
+      "lineRects": [
+        [
+          101.246,
+          760.7142,
+          4.2821,
+          11.1454
+        ]
+      ],
+      "visibleTextRect": [
+        101.246,
+        760.7142,
+        4.2821,
+        11.1454
+      ],
+      "fontSizeCss": 11.52,
+      "fontFamily": "Bahnschrift, \"DIN Alternate\", \"Roboto Condensed\", \"Arial Narrow\", \"Microsoft YaHei\", sans-serif",
+      "fontWeight": "800",
+      "fontStyle": "normal",
+      "color": "rgb(255, 255, 255)",
+      "letterSpacingCss": 0,
+      "baselineCss": 769.7142,
+      "textWidthCss": 4.2821,
+      "clipRects": [
+        [
+          85.7241,
+          747.3843,
+          71.6188,
+          87.9827
+        ]
+      ]
+    },
+    {
+      "id": "section#screen-battle > div:nth-of-type(3) > div:nth-of-type(2) > div#hand > button:nth-of-type(1) > span:nth-of-type(4)::text[0]",
+      "path": "section#screen-battle > div:nth-of-type(3) > div:nth-of-type(2) > div#hand > button:nth-of-type(1) > span:nth-of-type(4)",
+      "tag": "span",
+      "text": "骷髅兵",
+      "x": 89.7047,
+      "y": 796.8154,
+      "width": 65.5596,
+      "height": 36.473,
+      "textRect": [
+        107.9732,
+        813.5105,
+        29.3869,
+        12.1537
+      ],
+      "lineRects": [
+        [
+          107.9732,
+          813.5105,
+          29.3869,
+          12.1537
+        ]
+      ],
+      "visibleTextRect": [
+        107.9732,
+        813.5105,
+        29.3869,
+        12.1537
+      ],
+      "fontSizeCss": 9.28,
+      "fontFamily": "\"Microsoft YaHei UI\", \"Microsoft YaHei\", \"PingFang SC\", \"HarmonyOS Sans SC\", \"Noto Sans SC\", \"Segoe UI\", sans-serif",
+      "fontWeight": "800",
+      "fontStyle": "normal",
+      "color": "rgb(243, 248, 252)",
+      "letterSpacingCss": 0.3712,
+      "baselineCss": 822.5105,
+      "textWidthCss": 29.3869,
+      "clipRects": [
+        [
+          89.7047,
+          796.8154,
+          65.5596,
+          36.473
+        ],
+        [
+          85.7241,
+          747.3843,
+          71.6188,
+          87.9827
+        ]
+      ]
+    },
+    {
+      "id": "section#screen-battle > div:nth-of-type(3) > div:nth-of-type(2) > div#hand > button:nth-of-type(1) > span:nth-of-type(5)::text[0]",
+      "path": "section#screen-battle > div:nth-of-type(3) > div:nth-of-type(2) > div#hand > button:nth-of-type(1) > span:nth-of-type(5)",
+      "tag": "span",
+      "text": "1",
+      "x": 145.2296,
+      "y": 753.6202,
+      "width": 3.4644,
+      "height": 13.2948,
+      "textRect": [
+        145.3099,
+        755.6187,
+        3.2963,
+        9.1107
+      ],
+      "lineRects": [
+        [
+          145.3099,
+          755.6187,
+          3.2963,
+          9.1107
+        ]
+      ],
+      "visibleTextRect": [
+        145.3099,
+        755.6187,
+        3.2963,
+        9.1107
+      ],
+      "fontSizeCss": 8.8,
+      "fontFamily": "Bahnschrift, \"DIN Alternate\", \"Roboto Condensed\", \"Arial Narrow\", \"Microsoft YaHei\", sans-serif",
+      "fontWeight": "400",
+      "fontStyle": "normal",
+      "color": "rgba(255, 255, 255, 0.45)",
+      "letterSpacingCss": 0,
+      "baselineCss": 762.6187,
+      "textWidthCss": 3.2963,
+      "clipRects": [
+        [
+          85.7241,
+          747.3843,
+          71.6188,
+          87.9827
+        ]
+      ]
+    },
+    {
+      "id": "section#screen-battle > div:nth-of-type(3) > div:nth-of-type(2) > div#hand > button:nth-of-type(2) > span:nth-of-type(1)::text[0]",
+      "path": "section#screen-battle > div:nth-of-type(3) > div:nth-of-type(2) > div#hand > button:nth-of-type(2) > span:nth-of-type(1)",
+      "tag": "span",
+      "text": "4",
+      "x": 157.3075,
+      "y": 753.7803,
+      "width": 20.2429,
+      "height": 20.2429,
+      "textRect": [
+        164.079,
+        758.2214,
+        6.6964,
+        11.0793
+      ],
+      "lineRects": [
+        [
+          164.079,
+          758.2214,
+          6.6964,
+          11.0793
+        ]
+      ],
+      "visibleTextRect": [
+        164.079,
+        758.2214,
+        6.6964,
+        11.0793
+      ],
+      "fontSizeCss": 11.52,
+      "fontFamily": "Bahnschrift, \"DIN Alternate\", \"Roboto Condensed\", \"Arial Narrow\", \"Microsoft YaHei\", sans-serif",
+      "fontWeight": "800",
+      "fontStyle": "normal",
+      "color": "rgb(255, 255, 255)",
+      "letterSpacingCss": 0,
+      "baselineCss": 767.2214,
+      "textWidthCss": 6.6964,
+      "clipRects": [
+        [
+          150.2225,
+          746.2769,
+          69.2872,
+          86.14
+        ]
+      ]
+    },
+    {
+      "id": "section#screen-battle > div:nth-of-type(3) > div:nth-of-type(2) > div#hand > button:nth-of-type(2) > span:nth-of-type(4)::text[0]",
+      "path": "section#screen-battle > div:nth-of-type(3) > div:nth-of-type(2) > div#hand > button:nth-of-type(2) > span:nth-of-type(4)",
+      "tag": "span",
+      "text": "火球",
+      "x": 152.8258,
+      "y": 795.6882,
+      "width": 64.6596,
+      "height": 34.7043,
+      "textRect": [
+        175.4883,
+        811.9615,
+        19.4454,
+        11.2351
+      ],
+      "lineRects": [
+        [
+          175.4883,
+          811.9615,
+          19.4454,
+          11.2351
+        ]
+      ],
+      "visibleTextRect": [
+        175.4883,
+        811.9615,
+        19.4454,
+        11.2351
+      ],
+      "fontSizeCss": 9.28,
+      "fontFamily": "\"Microsoft YaHei UI\", \"Microsoft YaHei\", \"PingFang SC\", \"HarmonyOS Sans SC\", \"Noto Sans SC\", \"Segoe UI\", sans-serif",
+      "fontWeight": "800",
+      "fontStyle": "normal",
+      "color": "rgb(243, 248, 252)",
+      "letterSpacingCss": 0.3712,
+      "baselineCss": 820.9615,
+      "textWidthCss": 19.4454,
+      "clipRects": [
+        [
+          152.8258,
+          795.6882,
+          64.6596,
+          34.7043
+        ],
+        [
+          150.2225,
+          746.2769,
+          69.2872,
+          86.14
+        ]
+      ]
+    },
+    {
+      "id": "section#screen-battle > div:nth-of-type(3) > div:nth-of-type(2) > div#hand > button:nth-of-type(2) > span:nth-of-type(5)::text[0]",
+      "path": "section#screen-battle > div:nth-of-type(3) > div:nth-of-type(2) > div#hand > button:nth-of-type(2) > span:nth-of-type(5)",
+      "tag": "span",
+      "text": "2",
+      "x": 207.9946,
+      "y": 752.3497,
+      "width": 4.7076,
+      "height": 13.2421,
+      "textRect": [
+        208.0191,
+        754.3496,
+        4.6565,
+        9.0549
+      ],
+      "lineRects": [
+        [
+          208.0191,
+          754.3496,
+          4.6565,
+          9.0549
+        ]
+      ],
+      "visibleTextRect": [
+        208.0191,
+        754.3496,
+        4.6565,
+        9.0549
+      ],
+      "fontSizeCss": 8.8,
+      "fontFamily": "Bahnschrift, \"DIN Alternate\", \"Roboto Condensed\", \"Arial Narrow\", \"Microsoft YaHei\", sans-serif",
+      "fontWeight": "400",
+      "fontStyle": "normal",
+      "color": "rgba(255, 255, 255, 0.45)",
+      "letterSpacingCss": 0,
+      "baselineCss": 761.3496,
+      "textWidthCss": 4.6565,
+      "clipRects": [
+        [
+          150.2225,
+          746.2769,
+          69.2872,
+          86.14
+        ]
+      ]
+    },
+    {
+      "id": "section#screen-battle > div:nth-of-type(3) > div:nth-of-type(2) > div#hand > button:nth-of-type(3) > span:nth-of-type(1)::text[0]",
+      "path": "section#screen-battle > div:nth-of-type(3) > div:nth-of-type(2) > div#hand > button:nth-of-type(3) > span:nth-of-type(1)",
+      "tag": "span",
+      "text": "3",
+      "x": 221.2022,
+      "y": 753.3619,
+      "width": 20.2428,
+      "height": 20.2429,
+      "textRect": [
+        228.2115,
+        757.8059,
+        6.2277,
+        11.0736
+      ],
+      "lineRects": [
+        [
+          228.2115,
+          757.8059,
+          6.2277,
+          11.0736
+        ]
+      ],
+      "visibleTextRect": [
+        228.2115,
+        757.8059,
+        6.2277,
+        11.0736
+      ],
+      "fontSizeCss": 11.52,
+      "fontFamily": "Bahnschrift, \"DIN Alternate\", \"Roboto Condensed\", \"Arial Narrow\", \"Microsoft YaHei\", sans-serif",
+      "fontWeight": "800",
+      "fontStyle": "normal",
+      "color": "rgb(255, 255, 255)",
+      "letterSpacingCss": 0,
+      "baselineCss": 766.8059,
+      "textWidthCss": 6.2277,
+      "clipRects": [
+        [
+          213.4903,
+          746.2769,
+          69.2872,
+          86.14
+        ]
+      ]
+    },
+    {
+      "id": "section#screen-battle > div:nth-of-type(3) > div:nth-of-type(2) > div#hand > button:nth-of-type(3) > span:nth-of-type(4)::text[0]",
+      "path": "section#screen-battle > div:nth-of-type(3) > div:nth-of-type(2) > div#hand > button:nth-of-type(3) > span:nth-of-type(4)",
+      "tag": "span",
+      "text": "骑士",
+      "x": 215.5146,
+      "y": 795.6882,
+      "width": 64.6596,
+      "height": 34.7043,
+      "textRect": [
+        238.0663,
+        811.9615,
+        19.4455,
+        11.2351
+      ],
+      "lineRects": [
+        [
+          238.0663,
+          811.9615,
+          19.4455,
+          11.2351
+        ]
+      ],
+      "visibleTextRect": [
+        238.0663,
+        811.9615,
+        19.4455,
+        11.2351
+      ],
+      "fontSizeCss": 9.28,
+      "fontFamily": "\"Microsoft YaHei UI\", \"Microsoft YaHei\", \"PingFang SC\", \"HarmonyOS Sans SC\", \"Noto Sans SC\", \"Segoe UI\", sans-serif",
+      "fontWeight": "800",
+      "fontStyle": "normal",
+      "color": "rgb(243, 248, 252)",
+      "letterSpacingCss": 0.3712,
+      "baselineCss": 820.9615,
+      "textWidthCss": 19.4455,
+      "clipRects": [
+        [
+          215.5146,
+          795.6882,
+          64.6596,
+          34.7043
+        ],
+        [
+          213.4903,
+          746.2769,
+          69.2872,
+          86.14
+        ]
+      ]
+    },
+    {
+      "id": "section#screen-battle > div:nth-of-type(3) > div:nth-of-type(2) > div#hand > button:nth-of-type(3) > span:nth-of-type(5)::text[0]",
+      "path": "section#screen-battle > div:nth-of-type(3) > div:nth-of-type(2) > div#hand > button:nth-of-type(3) > span:nth-of-type(5)",
+      "tag": "span",
+      "text": "3",
+      "x": 271.8876,
+      "y": 752.98,
+      "width": 4.817,
+      "height": 13.2434,
+      "textRect": [
+        271.9144,
+        754.9799,
+        4.7658,
+        9.0562
+      ],
+      "lineRects": [
+        [
+          271.9144,
+          754.9799,
+          4.7658,
+          9.0562
+        ]
+      ],
+      "visibleTextRect": [
+        271.9144,
+        754.9799,
+        4.7658,
+        9.0562
+      ],
+      "fontSizeCss": 8.8,
+      "fontFamily": "Bahnschrift, \"DIN Alternate\", \"Roboto Condensed\", \"Arial Narrow\", \"Microsoft YaHei\", sans-serif",
+      "fontWeight": "400",
+      "fontStyle": "normal",
+      "color": "rgba(255, 255, 255, 0.45)",
+      "letterSpacingCss": 0,
+      "baselineCss": 761.9799,
+      "textWidthCss": 4.7658,
+      "clipRects": [
+        [
+          213.4903,
+          746.2769,
+          69.2872,
+          86.14
+        ]
+      ]
+    },
+    {
+      "id": "section#screen-battle > div:nth-of-type(3) > div:nth-of-type(2) > div#hand > button:nth-of-type(4) > span:nth-of-type(1)::text[0]",
+      "path": "section#screen-battle > div:nth-of-type(3) > div:nth-of-type(2) > div#hand > button:nth-of-type(4) > span:nth-of-type(1)",
+      "tag": "span",
+      "text": "3",
+      "x": 284.9916,
+      "y": 754.6596,
+      "width": 20.7865,
+      "height": 20.7865,
+      "textRect": [
+        292.1254,
+        759.2945,
+        6.5303,
+        11.2357
+      ],
+      "lineRects": [
+        [
+          292.1254,
+          759.2945,
+          6.5303,
+          11.2357
+        ]
+      ],
+      "visibleTextRect": [
+        292.1254,
+        759.2945,
+        6.5303,
+        11.2357
+      ],
+      "fontSizeCss": 11.52,
+      "fontFamily": "Bahnschrift, \"DIN Alternate\", \"Roboto Condensed\", \"Arial Narrow\", \"Microsoft YaHei\", sans-serif",
+      "fontWeight": "800",
+      "fontStyle": "normal",
+      "color": "rgb(255, 255, 255)",
+      "letterSpacingCss": 0,
+      "baselineCss": 768.2945,
+      "textWidthCss": 6.5303,
+      "clipRects": [
+        [
+          275.6571,
+          747.3843,
+          71.6187,
+          87.9827
+        ]
+      ]
+    },
+    {
+      "id": "section#screen-battle > div:nth-of-type(3) > div:nth-of-type(2) > div#hand > button:nth-of-type(4) > span:nth-of-type(4)::text[0]",
+      "path": "section#screen-battle > div:nth-of-type(3) > div:nth-of-type(2) > div#hand > button:nth-of-type(4) > span:nth-of-type(4)",
+      "tag": "span",
+      "text": "弓箭手",
+      "x": 277.7357,
+      "y": 796.8154,
+      "width": 65.5596,
+      "height": 36.473,
+      "textRect": [
+        295.64,
+        813.5105,
+        29.3868,
+        12.1537
+      ],
+      "lineRects": [
+        [
+          295.64,
+          813.5105,
+          29.3868,
+          12.1537
+        ]
+      ],
+      "visibleTextRect": [
+        295.64,
+        813.5105,
+        29.3868,
+        12.1537
+      ],
+      "fontSizeCss": 9.28,
+      "fontFamily": "\"Microsoft YaHei UI\", \"Microsoft YaHei\", \"PingFang SC\", \"HarmonyOS Sans SC\", \"Noto Sans SC\", \"Segoe UI\", sans-serif",
+      "fontWeight": "800",
+      "fontStyle": "normal",
+      "color": "rgb(243, 248, 252)",
+      "letterSpacingCss": 0.3712,
+      "baselineCss": 822.5105,
+      "textWidthCss": 29.3868,
+      "clipRects": [
+        [
+          277.7357,
+          796.8154,
+          65.5596,
+          36.473
+        ],
+        [
+          275.6571,
+          747.3843,
+          71.6187,
+          87.9827
+        ]
+      ]
+    },
+    {
+      "id": "section#screen-battle > div:nth-of-type(3) > div:nth-of-type(2) > div#hand > button:nth-of-type(4) > span:nth-of-type(5)::text[0]",
+      "path": "section#screen-battle > div:nth-of-type(3) > div:nth-of-type(2) > div#hand > button:nth-of-type(4) > span:nth-of-type(5)",
+      "tag": "span",
+      "text": "4",
+      "x": 335.4991,
+      "y": 755.6764,
+      "width": 5.5408,
+      "height": 13.3782,
+      "textRect": [
+        335.5869,
+        757.6748,
+        5.3728,
+        9.194
+      ],
+      "lineRects": [
+        [
+          335.5869,
+          757.6748,
+          5.3728,
+          9.194
+        ]
+      ],
+      "visibleTextRect": [
+        335.5869,
+        757.6748,
+        5.3728,
+        9.194
+      ],
+      "fontSizeCss": 8.8,
+      "fontFamily": "Bahnschrift, \"DIN Alternate\", \"Roboto Condensed\", \"Arial Narrow\", \"Microsoft YaHei\", sans-serif",
+      "fontWeight": "400",
+      "fontStyle": "normal",
+      "color": "rgba(255, 255, 255, 0.45)",
+      "letterSpacingCss": 0,
+      "baselineCss": 764.6748,
+      "textWidthCss": 5.3728,
+      "clipRects": [
+        [
+          275.6571,
+          747.3843,
+          71.6187,
+          87.9827
+        ]
+      ]
+    }
+  ],
+  "clippedTextBoxes": [],
+  "frozenState": {
+    "scene": "battle",
+    "seed": 1592594996,
+    "runtimeNow": 83.3333,
+    "runtimeStopped": true,
+    "framesAdvanced": 5,
+    "game": {
+      "phase": "normal",
+      "paused": true,
+      "time": 0,
+      "menuTime": 0,
+      "countdown": 0,
+      "timeLeft": 105,
+      "elixir": [
+        8,
+        5
+      ],
+      "crowns": [
+        2,
+        1
+      ],
+      "selected": -1,
+      "difficulty": "normal"
+    },
+    "hud": {
+      "phase": "normal",
+      "timeLeft": 105,
+      "countdown": 0,
+      "crowns": [
+        2,
+        1
+      ],
+      "elixir": [
+        8,
+        5
+      ],
+      "elixirRate": 1,
+      "hand": [
+        "skeletons",
+        "fireball",
+        "knight",
+        "archers"
+      ],
+      "next": "arrows",
+      "selected": -1,
+      "difficulty": "normal",
+      "towerHp": {
+        "player": [
+          1400,
+          1400,
+          2400
+        ],
+        "enemy": [
+          1400,
+          1400,
+          2400
+        ]
+      }
+    },
+    "arena": {
+      "riverTime": 0,
+      "cameraPosition": [
+        0,
+        58.397,
+        29.0745
+      ],
+      "cameraTarget": [
+        0,
+        0.55,
+        -0.4
+      ]
+    },
+    "domReadback": {
+      "activeScreens": [
+        "screen-battle"
+      ],
+      "timerText": "1:45",
+      "phaseLabel": "常规时间",
+      "elixirRateText": "×1",
+      "elixirCountText": "8",
+      "elixirSegments": [
+        1,
+        1,
+        1,
+        1,
+        1,
+        1,
+        1,
+        1,
+        0,
+        0
+      ],
+      "enemyCrownsFilled": 1,
+      "playerCrownsFilled": 2,
+      "handCardCount": 4,
+      "handCardIds": [
+        "skeletons",
+        "fireball",
+        "knight",
+        "archers"
+      ],
+      "nextCardId": "arrows",
+      "deployHintHidden": true,
+      "countdownHidden": true,
+      "noticeHidden": true,
+      "loadingHidden": true,
+      "pauseModalHidden": true,
+      "deckCountText": "8/8",
+      "avgCostText": "3.4",
+      "collectionCountText": "22",
+      "deckSlotCount": 0,
+      "collectionCardCount": 0,
+      "presetButtonCount": 0,
+      "deckScreenScrollTop": 0,
+      "images": {
+        "total": 13,
+        "broken": 0
+      }
+    }
+  },
+  "screenshot": {
+    "file": "golden.png",
+    "width": 390,
+    "height": 844,
+    "devicePixelRatio": 1
+  },
+  "captureReadback": {
+    "advances": [
+      {
+        "ran": 1,
+        "pending": 1,
+        "frames": 1
+      },
+      {
+        "ran": 1,
+        "pending": 1,
+        "frames": 2
+      },
+      {
+        "ran": 1,
+        "pending": 1,
+        "frames": 3
+      },
+      {
+        "ran": 1,
+        "pending": 1,
+        "frames": 4
+      },
+      {
+        "ran": 1,
+        "pending": 1,
+        "frames": 5
+      }
+    ],
+    "freezeSummary": {
+      "scene": "battle",
+      "applied": {
+        "phase": "normal",
+        "paused": true,
+        "time": 0,
+        "countdown": 0,
+        "timeLeft": 105,
+        "elixir": [
+          8,
+          5
+        ],
+        "crowns": [
+          2,
+          1
+        ],
+        "lastRate": 1,
+        "selected": -1
+      },
+      "hidden": [
+        "loading",
+        "notice",
+        "toast",
+        "countdown",
+        "pause-modal"
+      ],
+      "freezeCssApplied": true,
+      "cancelledAnimations": 0
+    },
+    "clockCheck": {
+      "runtimeNow": 0,
+      "performanceNow": 0,
+      "pending": 1,
+      "frames": 0
+    },
+    "runtimeFrames": 5,
+    "runtimeNow": 83.3333
+  }
+}

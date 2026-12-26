@@ -1,0 +1,290 @@
+{
+  "schemaVersion": "audit-m1-official-golden-corpus/1",
+  "kind": "audit-m1-official-golden-corpus",
+  "goldenKind": "official-golden",
+  "goldenProvenance": "official-chrome",
+  "goldenSource": "official Chrome rendering the ORIGINAL built clash-royale game page (site: game.html + demo/game.js + ui/game.css + assets) at viewport 390x844 DPR1+DPR2 with seeded Math.random (1592594996), deterministic virtual rAF clock, explicit window.__game frozen state injection, init-time CSS animation/transition freeze and deterministic compositor flags (run-all-compositor-stages-before-draw, disable-new-content-rendering-timeout, disable-threaded-animation, disable-threaded-scrolling, disable-checker-imaging); output pixels come only from the original game DOM/Canvas (Three.js WebGL2 arena + DOM HUD/deck), not from the audit engine, not from typora, and NOT the mountIR synthetic preset scene (see corpus.json scenes[].mapping/differences)",
+  "seed": 1592594996,
+  "viewport": {
+    "width": 390,
+    "height": 844
+  },
+  "dprs": [
+    1,
+    2
+  ],
+  "source": {
+    "game": "clash-royale",
+    "entry": "game.html",
+    "repoHead": "e75e363eb4ff01a8574707dbf6c0f57016a02f76",
+    "gameHtmlSha256": "a35a765b806be536f84bbbf2650f53ead3fc8192f6d67a28b57e757c55511097",
+    "gameJsSha256": "1463a088157277cbf330c2ae536671d8b77370fd2e83cae493d8c5bfcb2173f2",
+    "gameCssSha256": "bce952bdf74c3ca2698dc4a5dacbeb19788823b0e0e08ac2be2a6d4f823b9c68",
+    "glbCount": 29,
+    "iconCount": 29,
+    "servedFrom": "site"
+  },
+  "scenes": [
+    {
+      "id": "battle",
+      "urlPath": "/game.html?battle=1&nopause=1",
+      "rootSelector": "#screen-battle",
+      "primeFrames": 2,
+      "postFreezeFrames": 3,
+      "frozenState": {
+        "source": "original game battle screen (#screen-battle) over Three.js WebGL2 arena (#stage, battle camera)",
+        "stateWrites": {
+          "phase": "normal",
+          "paused": true,
+          "time": 0,
+          "countdown": 0,
+          "timeLeft": 105,
+          "elixir": [
+            8,
+            5
+          ],
+          "crowns": [
+            2,
+            1
+          ],
+          "lastRate": 1,
+          "selected": -1
+        },
+        "arenaWrites": {
+          "setBattleCamera": true,
+          "riverTime": 0,
+          "updateArgs": [
+            0,
+            0,
+            false
+          ],
+          "render": true
+        },
+        "domWrites": {
+          "hiddenIds": [
+            "loading",
+            "notice",
+            "toast",
+            "countdown",
+            "pause-modal"
+          ],
+          "freezeCss": true
+        }
+      },
+      "mapping": {
+        "presetEquivalent": "no single original screen equals the mountIR synthetic hybrid preset (22 deck card tiles + battleHud shell with 5 hand cards); closest original screen for the HUD half is the ORIGINAL BATTLE screen HUD over the real 3D arena, closest for the 22-card list is the ORIGINAL DECK screen (scene \"deck\")",
+        "presetTimer": "hud.timer = \"1:45\" ↔ original #timer \"1:45\" (timeLeft 105s, phase normal, rate ×1)",
+        "presetElixir": "hud.elixirValue = \"8\" ↔ original #elixir-count \"8\"; preset hud.elixirProgress 0.75 (continuous) vs original #elixir-bar 10 discrete segments with --p = clamp(elixir - i) → 8 full / 2 empty (≈0.80)",
+        "presetCrowns": "preset leftCrowns \"2\" / rightCrowns \"1\" ↔ original crowns[0]=player=2 (right, blue) / crowns[1]=enemy=1 (left, red): counts match, left/right sides are mirrored (original enemy left / player right)",
+        "presetHand": "preset 5 handCard slots (synthetic static cost/level) ↔ original 4 hand cards + 1 next card (5 cards total) drawn from a seeded shuffle of the 8-card DEFAULT_DECK (deterministic ids recorded in metadata.frozenState.hud)",
+        "injected": [
+          "window.__game.phase=\"normal\", paused=true, time=0, countdown=0, timeLeft=105, elixir=[8,5], crowns=[2,1], lastRate=1, selected=-1",
+          "arena.setBattleCamera(true); arena.riverTime=0; arena.update(0,0,false); arena.render()",
+          "hide #loading/#notice/#toast/#countdown/#pause-modal; freeze CSS (animation/transition none) injected at init BEFORE first paint and ensured at freeze; cancel running Web Animations",
+          "fixed virtual rAF frames: 2 countdown frames before freeze + 3 frozen frames after freeze (1000/60 ms each), then stop the rAF queue",
+          "deterministic compositor Chrome flags: --run-all-compositor-stages-before-draw --disable-new-content-rendering-timeout --disable-threaded-animation --disable-threaded-scrolling --disable-checker-imaging"
+        ],
+        "differences": [
+          "NOT the mountIR preset scene: original battle screen paints a Three.js WebGL2 3D arena (#stage, antialias + bloom post-processing + shadow map) + DOM HUD; mountIR paints vector instances + glyph atlas canvas",
+          "no 22-card deck list on the original battle screen; the 22-card collection lives on the separate original deck screen (captured as scene \"deck\")",
+          "text is original DOM text using CSS font stacks (--font-ui Microsoft YaHei UI..., --font-display/--font-num Bahnschrift...), not Consolas bold atlas glyph quads; textRects/boxes are original DOM geometry, not mountIR expected-boxes ids (card-N:..., hud:...)",
+          "preset elixirProgress is a single continuous 0..1 fill (0.75); original elixir is 10 discrete DOM segments (at 8: eight full, two empty)",
+          "crown pills mirrored: original left=enemy(red, 1 filled)/right=player(blue, 2 filled); preset left blue-ish pill=2/right red-ish pill=1",
+          "original frozen state has no selected hand card (selected=-1, no deploy overlay/ghost); preset marks hand-0 selected",
+          "original high-quality renderer caps canvas pixelRatio at min(dpr, 1.75) (DPR2 backing 682x1477: 390*1.75=682.5 floored by the canvas width setter, 844*1.75=1477), not 2.0; preset/mountIR uses renderScale=2"
+        ]
+      },
+      "expectedReadback": {
+        "frozenState.game.phase": "normal",
+        "frozenState.game.paused": true,
+        "frozenState.game.time": 0,
+        "frozenState.game.countdown": 0,
+        "frozenState.game.timeLeft": 105,
+        "frozenState.game.elixir": [
+          8,
+          5
+        ],
+        "frozenState.game.crowns": [
+          2,
+          1
+        ],
+        "frozenState.game.selected": -1,
+        "frozenState.hud.phase": "normal",
+        "frozenState.hud.timeLeft": 105,
+        "frozenState.hud.elixir": [
+          8,
+          5
+        ],
+        "frozenState.hud.crowns": [
+          2,
+          1
+        ],
+        "frozenState.hud.elixirRate": 1,
+        "frozenState.hud.hand.length": 4,
+        "frozenState.domReadback.activeScreens": [
+          "screen-battle"
+        ],
+        "frozenState.domReadback.timerText": "1:45",
+        "frozenState.domReadback.phaseLabel": "常规时间",
+        "frozenState.domReadback.elixirRateText": "×1",
+        "frozenState.domReadback.elixirCountText": "8",
+        "frozenState.domReadback.elixirSegments": [
+          1,
+          1,
+          1,
+          1,
+          1,
+          1,
+          1,
+          1,
+          0,
+          0
+        ],
+        "frozenState.domReadback.enemyCrownsFilled": 1,
+        "frozenState.domReadback.playerCrownsFilled": 2,
+        "frozenState.domReadback.handCardCount": 4,
+        "frozenState.domReadback.deployHintHidden": true,
+        "frozenState.domReadback.countdownHidden": true,
+        "frozenState.domReadback.noticeHidden": true,
+        "frozenState.domReadback.loadingHidden": true,
+        "frozenState.domReadback.pauseModalHidden": true,
+        "frozenState.runtimeStopped": true,
+        "frozenState.framesAdvanced": 5,
+        "freezeCssApplied": true
+      },
+      "perDpr": {
+        "1": {
+          "metadataFile": "battle/dpr1/metadata.json",
+          "screenshotFile": "battle/dpr1/golden.png",
+          "screenshot": {
+            "width": 390,
+            "height": 844,
+            "devicePixelRatio": 1
+          },
+          "counts": {
+            "boxes": 92,
+            "textBoxes": 22,
+            "textRects": 23,
+            "clippedTextBoxes": 0
+          }
+        },
+        "2": {
+          "metadataFile": "battle/dpr2/metadata.json",
+          "screenshotFile": "battle/dpr2/golden.png",
+          "screenshot": {
+            "width": 780,
+            "height": 1688,
+            "devicePixelRatio": 2
+          },
+          "counts": {
+            "boxes": 92,
+            "textBoxes": 22,
+            "textRects": 23,
+            "clippedTextBoxes": 0
+          }
+        }
+      }
+    },
+    {
+      "id": "deck",
+      "urlPath": "/game.html?deck&nopause=1",
+      "rootSelector": "#screen-deck",
+      "primeFrames": 6,
+      "postFreezeFrames": 0,
+      "frozenState": {
+        "source": "original game deck editor screen (#screen-deck) over Three.js WebGL2 menu arena backdrop (#stage) frozen at deterministic virtual frame",
+        "stateWrites": {
+          "screen": "deck",
+          "deck": "DEFAULT_DECK (均衡推进 preset: knight, archers, skeletons, fireball, giant, musketeer, goblins, arrows)",
+          "collectionCount": 22,
+          "presetButtons": 5,
+          "menuTimeFrames": 6
+        },
+        "arenaWrites": {
+          "menuCameraDrift": true,
+          "primeFrames": 6
+        },
+        "domWrites": {
+          "hiddenIds": [
+            "loading",
+            "notice",
+            "toast",
+            "countdown",
+            "pause-modal"
+          ],
+          "freezeCss": true,
+          "scrollTop": 0
+        }
+      },
+      "mapping": {
+        "presetEquivalent": "closest original screen for the 22-card deck list half of the mountIR preset (22 card tiles with progress/level/selected semantic slots) is the ORIGINAL DECK screen (#screen-deck: 8 deck slots + 22-card collection as DOM buttons) over the frozen 3D menu arena",
+        "presetDeck": "preset 22 card tiles in 3-column scissor grid [12,92,366,520] ↔ original 8 deck slots + 22 collection cards (30 DOM cards; icons/rarity/name/cost, static level \"1\", no progress bar, no selected ring, no scissor scroll)",
+        "presetValues": "preset level/progress/selected slots (e.g. card-2 level \"14\", progress 0.92) have no DOM counterpart on the original deck screen; the original screen is left at its real default state (default 均衡推进 deck, avg cost 3.1, collection count 22)",
+        "injected": [
+          "seeded Math.random (1592594996) + virtual rAF clock (performance.now starts at 0); 6 fixed 1000/60 ms menu frames then stop the rAF queue → deterministic 3D menu backdrop",
+          "hide #loading/#notice/#toast/#countdown/#pause-modal; freeze CSS (animation/transition none) injected at init BEFORE first paint and ensured at freeze; cancel running Web Animations; #screen-deck scrollTop=0",
+          "deterministic compositor Chrome flags: --run-all-compositor-stages-before-draw --disable-new-content-rendering-timeout --disable-threaded-animation --disable-threaded-scrolling --disable-checker-imaging"
+        ],
+        "differences": [
+          "original deck screen is a DOM layout (responsive grid + detail panel + presets + difficulty + battle bar) inside an internally scrollable #screen-deck panel; 390x844 clips content below the fold (recorded in clippedTextBoxes, not visible textRects)",
+          "original deck cards are DOM buttons with PNG icons; mountIR preset cards are canvas vector rects/gradients/rings in a scissor-scrolled 3-column list",
+          "original has no per-card progress/level/selected slots on the deck screen (level text is static \"1\", rarity text present, no progress bar, no selected ring)",
+          "3D backdrop is the real Three.js menu camera scene (seeded idle demo units, river/foam/torch/motes animation) frozen at deterministic virtual frame 6, not a flat vector backdrop",
+          "text is original DOM text (--font-ui/--font-display/--font-num CSS stacks), not Consolas bold atlas glyph quads"
+        ]
+      },
+      "expectedReadback": {
+        "frozenState.game.phase": "menu",
+        "frozenState.game.menuTime": 0.1,
+        "frozenState.domReadback.activeScreens": [
+          "screen-deck"
+        ],
+        "frozenState.domReadback.deckSlotCount": 8,
+        "frozenState.domReadback.collectionCardCount": 22,
+        "frozenState.domReadback.presetButtonCount": 5,
+        "frozenState.domReadback.deckCountText": "8/8",
+        "frozenState.domReadback.collectionCountText": "22",
+        "frozenState.domReadback.avgCostText": "3.1",
+        "frozenState.domReadback.deckScreenScrollTop": 0,
+        "frozenState.domReadback.loadingHidden": true,
+        "frozenState.domReadback.countdownHidden": true,
+        "frozenState.domReadback.pauseModalHidden": true,
+        "frozenState.runtimeStopped": true,
+        "frozenState.framesAdvanced": 6,
+        "freezeCssApplied": true
+      },
+      "perDpr": {
+        "1": {
+          "metadataFile": "deck/dpr1/metadata.json",
+          "screenshotFile": "deck/dpr1/golden.png",
+          "screenshot": {
+            "width": 390,
+            "height": 844,
+            "devicePixelRatio": 1
+          },
+          "counts": {
+            "boxes": 262,
+            "textBoxes": 61,
+            "textRects": 61,
+            "clippedTextBoxes": 87
+          }
+        },
+        "2": {
+          "metadataFile": "deck/dpr2/metadata.json",
+          "screenshotFile": "deck/dpr2/golden.png",
+          "screenshot": {
+            "width": 780,
+            "height": 1688,
+            "devicePixelRatio": 2
+          },
+          "counts": {
+            "boxes": 262,
+            "textBoxes": 61,
+            "textRects": 61,
+            "clippedTextBoxes": 87
+          }
+        }
+      }
+    }
+  ]
+}
