@@ -3,7 +3,6 @@ import assert from 'node:assert/strict';
 import { readdirSync, readFileSync, statSync } from 'node:fs';
 import { execFileSync } from 'node:child_process';
 import path from 'node:path';
-import { createHash } from 'node:crypto';
 
 import { createAuditKernelSession } from '../../kernel/session.mjs';
 import {
@@ -26,6 +25,8 @@ function listMjsFiles(dir) {
   }
   return out;
 }
+
+const OWN_WASM_BUDGET = 584723;
 
 test('⑥ source hygiene: audit/src/layout-l2-own/**/*.mjs is pure LF, has 0 node: imports, no eval/new Function, no TextEncoder/TextDecoder, no performance/window/document globals', () => {
   const files = listMjsFiles(OWN_SRC_DIR).sort();
@@ -136,7 +137,7 @@ test('⑥ scope guard self-check: isGitPathDirty detects dirty protected files a
   assert.equal(typeof isGitPathDirty(repoRoot, relProbe, 'HEAD'), 'boolean');
 });
 
-test('⑥ own kernel wasm provenance (M267 + M285/r2 + M306-r2 + M314-r2 + M337 + M342 + M351 + M355 + M363 + M375 + M383 + M396 + M408 + M415 + M426: 525,926 B) and 0 external imports', () => {
+test('⑥ own kernel wasm budget + structural invariants (M267..M426 provenance; M429 budget-only policy: <= 584,723 B, valid wasm header, non-empty, 0 imports, 23 exports)', () => {
   const bytes = readOwnWasm();
   // M267 pinned artifact: HashMap pre-sizing (audit_abi.rs register_styles /
   // build_full_session) + [profile.release] codegen-units=1, strip=true.
@@ -660,11 +661,20 @@ test('⑥ own kernel wasm provenance (M267 + M285/r2 + M306-r2 + M314-r2 + M337 
   // was not re-measured in this task (M405 prototype on the M383 base measured
   // block_fill 10,052 -> 4,716 B codesize, touched 321,020 -> 315,684 B; touched
   // codesize is not converted to browser latency).
-  assert.equal(bytes.byteLength, 525926, `audit_layout_kernel.wasm size expected 525926, got ${bytes.byteLength}`);
-  assert.ok(bytes.byteLength <= 584723, `wasm size budget 584723 exceeded: ${bytes.byteLength}`);
-  const sha = createHash('sha256').update(bytes).digest('hex');
-  assert.equal(sha, '6ffcd596a2aa0b062ecc0e339961828bb5218864eb3cad312085d00e9285ac0a', 'wasm sha256 matches M426 artifact');
-  assert.ok(statSync(OWN_WASM_PATH).isFile());
+  // M429 budget-only policy: no exact size/sha pin. Provenance of the committed
+  // dist artifact at the M429 baseline (for reviewers rebuilding in a clean
+  // CARGO_TARGET_DIR and comparing against dist directly): 525,926 B,
+  // sha256 6ffcd596a2aa0b062ecc0e339961828bb5218864eb3cad312085d00e9285ac0a.
+  // Growth inside the 584,723 B budget is allowed; cold-mount work tracks cold
+  // touched codesize and measured time, not total artifact bytes.
+  assert.ok(statSync(OWN_WASM_PATH).isFile(), 'dist/audit_layout_kernel.wasm exists');
+  assert.ok(bytes.byteLength > 8, `audit_layout_kernel.wasm must be non-empty, got ${bytes.byteLength}`);
+  assert.equal(bytes.subarray(0, 4).toString('hex'), '0061736d', 'wasm magic must be 0x0061736d');
+  assert.equal(bytes.subarray(4, 8).toString('hex'), '01000000', 'wasm version must be 1');
+  assert.ok(bytes.byteLength <= OWN_WASM_BUDGET, `wasm size budget ${OWN_WASM_BUDGET} exceeded: ${bytes.byteLength}`);
+  const mod = new WebAssembly.Module(bytes);
+  assert.equal(WebAssembly.Module.imports(mod).length, 0, 'wasm has 0 external imports');
+  assert.equal(WebAssembly.Module.exports(mod).length, 23, 'wasm keeps the 23 frozen ABI exports');
 });
 
 test('⑥ options.now clock injection works and default clock stays pure (no Date.now / performance)', async () => {
