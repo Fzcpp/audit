@@ -23,7 +23,12 @@
 // - 可选引擎 bundle：`--engine-entry <host.mjs>`（或 `--engine-bundle [<host.mjs>]`，
 //   默认入口 tools/wx-build/engine-entry.mjs）在 plan 阶段静态打包到主包
 //   shared/audit-engine.js；引擎入口/相对导入缺失、非相对导入、动态 import、
-//   残留非 ES2018 语法一律 fail-closed（不清理旧产物、不写半成品）。
+//   残留非 ES2018 语法一律 fail-closed（不清理旧产物、不写半成品）。M437：
+//   带引擎 bundle 时主包 game.js 在 loadSubpackage 前 require 它并调用导出的
+//   boot 预热入口（双 wasm 包路径 instantiate → 零模板 mountTree 预热 →
+//   dispose/disposeAll），按 docs/06 §2.4.3 输出 [audit-wx-engine] boot prewarm
+//   ok/failed 结构化日志；预热失败 fail-closed（不伪造 ok、不加载分包）。无
+//   --engine-bundle 时仍走 M288 纯探针启动器（行为不变）。
 // - 构建完成后以 fail 级语义调用既有 wx-package-gate
 //   （runPackageGate）核验产物目录：任一硬门失败即以非零退出码结束
 //   （docs/07 §2.1/§2.2/§9.4 第 2 条，绝不 warn 放行）。
@@ -402,16 +407,141 @@ export function launcherGameJs(plan) {
   for (const t of (plan && plan.templates ? plan.templates : [])) {
     roots[t.gameId] = `games/${t.gameId}`;
   }
+  // M437：带引擎 bundle 时主包 launcher 先 require 共享引擎并完成 boot 预热，
+  // 成功后才触发 loadSubpackage；无 bundle 时保持 M288 探针-only 启动器不变。
+  // 真实 wx 宿主 game.js 是 CommonJS（require 可用），boot/require/export 失败
+  // 一律 fail-closed；仅在无 require 的非 CommonJS 宿主（M425 launcher vm 沙箱
+  // 形态）退化为旧探针路径并只记 skipped 行，绝不输出 ok。
+  const hasEngineBundle = Boolean(plan && plan.engineBundle);
+  const engineDest = plan && plan.engineBundle && typeof plan.engineBundle.dest === 'string'
+    ? plan.engineBundle.dest
+    : WX_BUILD_ENGINE_BUNDLE_PATH;
+  const engineRequirePath = engineDest.startsWith('./') ? engineDest : `./${engineDest}`;
+  const subpackageLoadLines = (pad) => [
+    `${pad}if (wxApi && typeof wxApi.loadSubpackage === 'function') {`,
+    `${pad}  SUBPACKAGES.forEach(function (name) {`,
+    `${pad}    wxApi.loadSubpackage({`,
+    `${pad}      name: name,`,
+    `${pad}      success: function () {`,
+    `${pad}        console.log('[audit-wx-build] subpackage loaded: ' + name);`,
+    `${pad}        runProbe(name);`,
+    `${pad}      },`,
+    `${pad}      fail: function (error) {`,
+    `${pad}        console.error('[audit-wx-build] subpackage load failed: ' + name, error);`,
+    `${pad}      }`,
+    `${pad}    });`,
+    `${pad}  });`,
+    `${pad}} else {`,
+    `${pad}  console.log('[audit-wx-build] launcher: wx.loadSubpackage unavailable in this host');`,
+    `${pad}}`,
+  ];
+  const engineRuntimeLines = hasEngineBundle ? [
+    '  function startSubpackages() {',
+    ...subpackageLoadLines('    '),
+    '  }',
+    '  function engineNow() {',
+    "    if (typeof performance !== 'undefined' && performance && typeof performance.now === 'function') {",
+    '      return performance.now();',
+    '    }',
+    '    return Date.now();',
+    '  }',
+    '  function engineErrorMessage(err) {',
+    "    return err && err.message ? err.message : String(err);",
+    '  }',
+    '  function engineLog(line) {',
+    '    var text = String(line);',
+    "    if (text.indexOf(ENGINE_LOG_PREFIX + ' boot prewarm ok') === 0) {",
+    '      console.log(text);',
+    '    } else {',
+    "      if (text.indexOf(ENGINE_LOG_PREFIX + ' boot prewarm failed') === 0) {",
+    '        ENGINE_FAILURE_LOGGED = true;',
+    '      }',
+    "      if (typeof console !== 'undefined' && console && typeof console.error === 'function') {",
+    '        console.error(text);',
+    '      } else {',
+    '        console.log(text);',
+    '      }',
+    '    }',
+    '  }',
+    '  function engineFailLog(code, message) {',
+    "    var text = String(message === undefined || message === null ? 'unknown error' : message).replace(/\\s+/g, ' ');",
+    "    var line = ENGINE_LOG_PREFIX + ' boot prewarm failed code=' + String(code || 'WX_ENGINE_BOOT_FAILED') + ' message=' + text;",
+    "    if (typeof console !== 'undefined' && console && typeof console.error === 'function') {",
+    '      console.error(line);',
+    '    } else {',
+    '      console.log(line);',
+    '    }',
+    '  }',
+    '  function startEngineBoot() {',
+    '    var moduleLoadStartMs = engineNow();',
+    "    if (typeof require !== 'function') {",
+    "      console.log(ENGINE_LOG_PREFIX + ' boot prewarm skipped: require unavailable in this host');",
+    '      startSubpackages();',
+    '      return;',
+    '    }',
+    '    var engine;',
+    '    try {',
+    `      engine = require(${JSON.stringify(engineRequirePath)});`,
+    '    } catch (loadError) {',
+    "      engineFailLog('WX_ENGINE_BUNDLE_LOAD_FAILED', engineErrorMessage(loadError));",
+    '      return;',
+    '    }',
+    "    if (!engine || (typeof engine !== 'object' && typeof engine !== 'function')) {",
+    "      engineFailLog('WX_ENGINE_BUNDLE_INVALID', ENGINE_BUNDLE_PATH + ' module exports is not an object');",
+    '      return;',
+    '    }',
+    "    var bootFn = typeof engine.bootWxAuditEngine === 'function' ? engine.bootWxAuditEngine : (typeof engine.bootAuditEngine === 'function' ? engine.bootAuditEngine : null);",
+    '    if (!bootFn) {',
+    "      engineFailLog('WX_ENGINE_BOOT_EXPORT_MISSING', ENGINE_BUNDLE_PATH + ' does not export bootWxAuditEngine or bootAuditEngine');",
+    '      return;',
+    '    }',
+    '    var onBootOk = function (result) {',
+    '      if (result && result.ok === true) {',
+    '        startSubpackages();',
+    '        return;',
+    '      }',
+    "      engineFailLog('WX_ENGINE_BOOT_INVALID_RESULT', 'boot prewarm resolved without ok=true');",
+    '    };',
+    '    var onBootFail = function (bootError) {',
+    '      if (ENGINE_FAILURE_LOGGED) {',
+    '        return;',
+    '      }',
+    "      engineFailLog(bootError && (bootError.code || bootError.errCode) ? (bootError.code || bootError.errCode) : 'WX_ENGINE_BOOT_FAILED', engineErrorMessage(bootError));",
+    '    };',
+    '    var result;',
+    '    try {',
+    '      result = bootFn({ log: engineLog, moduleLoadStartMs: moduleLoadStartMs });',
+    '    } catch (bootError) {',
+    '      onBootFail(bootError);',
+    '      return;',
+    '    }',
+    "    if (result && typeof result.then === 'function') {",
+    '      result.then(onBootOk, onBootFail);',
+    '      return;',
+    '    }',
+    '    onBootOk(result);',
+    '  }',
+    '  startEngineBoot();',
+  ] : [];
   return [
     '(function () {',
     "  'use strict';",
     '  // audit wx-build launcher (generated). Evidence: L1-static-file-bytes-only;',
     '  // the in-launcher probe below prints [audit-wx-build] lines for L3',
     '  // simulator review only; none of its lines claim L3/L4 pass by themselves.',
+    ...(hasEngineBundle ? [
+      '  // M437: engine bundle present -> require shared/audit-engine.js and run the',
+      '  // engine-level zero-template boot prewarm before loading any subpackage.',
+    ] : []),
     `  var SUBPACKAGES = ${JSON.stringify(names)};`,
     `  var ROOTS = ${JSON.stringify(roots)};`,
     `  var WASM_URLS = ${JSON.stringify(wasmUrls)};`,
     `  var FONT_PATH = ${JSON.stringify(fontPath)};`,
+    ...(hasEngineBundle ? [
+      `  var ENGINE_BUNDLE_PATH = ${JSON.stringify(engineRequirePath)};`,
+      "  var ENGINE_LOG_PREFIX = '[audit-wx-engine]';",
+      '  var ENGINE_FAILURE_LOGGED = false;',
+    ] : []),
     "  var wxApi = (typeof wx !== 'undefined' && wx) ? wx : null;",
     '  function probeLog(msg) {',
     "    console.log('[audit-wx-build] ' + msg);",
@@ -540,22 +670,8 @@ export function launcherGameJs(plan) {
     '    probeLoadFont();',
     '    probeCanvas2d();',
     '  }',
-    "  if (wxApi && typeof wxApi.loadSubpackage === 'function') {",
-    '    SUBPACKAGES.forEach(function (name) {',
-    '      wxApi.loadSubpackage({',
-    '        name: name,',
-    '        success: function () {',
-    "          console.log('[audit-wx-build] subpackage loaded: ' + name);",
-    '          runProbe(name);',
-    '        },',
-    '        fail: function (error) {',
-    "          console.error('[audit-wx-build] subpackage load failed: ' + name, error);",
-    '        }',
-    '      });',
-    '    });',
-    '  } else {',
-    "    console.log('[audit-wx-build] launcher: wx.loadSubpackage unavailable in this host');",
-    '  }',
+    ...engineRuntimeLines,
+    ...(hasEngineBundle ? [] : subpackageLoadLines('  ')),
     '})();',
     '',
   ].join('\n');
@@ -1048,7 +1164,19 @@ export function usageText() {
     'relative imports, dynamic import()/import.meta and unsupported',
     'post-ES2018 syntax fail closed in planWxBuild before any output is',
     'cleaned or written. Subpackage games/<id>/game.js lazily requires the',
-    'shared bundle inside its factory when the bundle is present.',
+    'shared bundle inside its factory when the bundle is present. M437: with',
+    'an engine bundle the main-package launcher requires',
+    'shared/audit-engine.js before loadSubpackage and calls the exported boot',
+    'entry (bootWxAuditEngine: dual wasm package-path instantiate ->',
+    'zero-template mountTree prewarm -> dispose/disposeAll), emitting the',
+    'structured "[audit-wx-engine] boot prewarm ok bootPrewarmMs=...',
+    'wasmLayoutMs=... wasmFontMs=... kernelEmptyStepMs=..." log line',
+    '(docs/06 section 2.4.3; prewarm is disclosed separately and not counted',
+    'in per-game mount sync timing). Boot/require-load/export failures fail',
+    'closed with an error log and never print an "ok" line or load subpackages;',
+    'a non-CommonJS host without require degrades to the legacy probe path with',
+    'a skipped line (never an ok line). Without an engine bundle the launcher',
+    'keeps the M288 probe-only path.',
     '',
     'Output layout (default out/wx-build/, gitignored):',
     '  game.json / project.config.json / game.js (main package launcher)',
@@ -1113,6 +1241,7 @@ export function runCli(argv, io = {}) {
       const e = buildInfo.engineBundle;
       const dg = e.downgrades;
       stdout.write(`  engine bundle: ${e.dest} ${e.bytes} B sha256=${e.sha256} modules=${e.moduleCount} downgraded=??:${dg.nullishCoalescing}/?.:${dg.optionalChaining}/catch:${dg.optionalCatchBinding}/bigint:${dg.bigintLiteral}\n`);
+      stdout.write(`  engine boot: launcher requires ./${e.dest} and runs zero-template boot prewarm before loadSubpackage (M437; bootPrewarmMs disclosed separately)\n`);
     }
     if (gate) {
       stdout.write(`[wx-build] package gate: ${gate.pass ? 'PASS' : 'FAIL'} (exitCode=${gate.exitCode}); main=${gate.actual.mainBytes} B total=${gate.actual.totalBytes} B\n`);
