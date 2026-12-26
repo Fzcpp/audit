@@ -1075,6 +1075,10 @@ test('M343 teeth: CLI without a bundle exits 2 with a pending-integration out/ r
 });
 
 test('M343 teeth: buildGameSpec reuses M310 steps/probes and supports validated extra steps', () => {
+  // M392: buildGameSpec keeps the shared M310 GAME_STEPS contract verbatim;
+  // this pin is NOT relaxed. The local-dual-run default specs moved to
+  // buildSweepGameSpec (getSweepSteps) and are pinned by
+  // test/m2/m392-local-dual-run-sweep-specs.test.mjs.
   for (const gameId of ['clash-royale', 'boxhead']) {
     const spec = buildGameSpec(gameId);
     const baseSteps = getGameSteps(gameId);
