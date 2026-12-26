@@ -790,6 +790,58 @@ export function hasBlurredTextShadow(textShadowStr) {
   return false;
 }
 
+export function hasVisibleTextShadow(textShadowStr) {
+  if (typeof textShadowStr !== 'string') return false;
+  const s = textShadowStr.trim();
+  if (!s || s.toLowerCase() === 'none') return false;
+  for (const raw of splitTopLevel(s, ',')) {
+    const layer = raw.trim();
+    if (!layer || layer.toLowerCase() === 'none') continue;
+    const colorMatch = layer.match(/rgba?\([^)]*\)|hsla?\([^)]*\)|color\([^)]*\)|#[0-9a-f]{3,8}\b/i);
+    const color = colorMatch ? parseColor(colorMatch[0]) : parseColor(layer.split(/\s+/)[0]);
+    if (color ? color[3] > 0.02 : !/^(transparent)$/i.test(layer.split(/\s+/)[0])) return true;
+  }
+  return false;
+}
+
+export function shouldKeepTextNativeUnderScrim(input) {
+  const d = input || {};
+  if (!d.underScrim) return false;
+  if (Number.isFinite(d.fontPx) && d.fontPx >= 40) return true;
+  return Boolean(d.hasShadow);
+}
+
+function isTextUnderScrimRect(el, textNode, modals, view) {
+  if (!Array.isArray(modals) || !modals.length || !el) return false;
+  for (const m of modals) {
+    if (m === el || (m.contains && m.contains(el))) return false;
+  }
+  let r = null;
+  try {
+    const range = view.document.createRange();
+    range.selectNodeContents(textNode || el);
+    r = range.getBoundingClientRect();
+  } catch { r = null; }
+  if (!r || !(r.width > 0) || !(r.height > 0)) {
+    if (!el.getBoundingClientRect) return false;
+    r = el.getBoundingClientRect();
+  }
+  if (!r || !(r.width > 0) || !(r.height > 0)) return false;
+  const cx = r.left + r.width / 2;
+  const cy = r.top + r.height / 2;
+  for (const m of modals) {
+    if (!m.getBoundingClientRect) continue;
+    let cs = null;
+    try { cs = view.getComputedStyle(m); } catch { cs = null; }
+    const bf = cs ? (cs.backdropFilter || cs.webkitBackdropFilter || 'none') : 'none';
+    const bg = cs ? parseColor(cs.backgroundColor || '') : null;
+    if ((!bf || bf === 'none') && !(bg && bg[3] >= 0.3)) continue;
+    const mr = m.getBoundingClientRect();
+    if (cx >= mr.left && cx <= mr.right && cy >= mr.top && cy <= mr.bottom) return true;
+  }
+  return false;
+}
+
 export function isPureTranslationMatrix(tf) {
   if (typeof tf !== 'string' || !tf || tf === 'none') return false;
   if (/^matrix\(\s*1\s*,\s*0\s*,\s*0\s*,\s*1\s*,\s*-?[\d.e]+(?:e[+-]?\d+)?\s*,\s*-?[\d.e]+(?:e[+-]?\d+)?\s*\)$/i.test(tf)) return true;
@@ -1096,6 +1148,12 @@ export function computeTextAlpha(colorAlpha, styles) {
 
 export function shouldKeepBoxForNativeText(el, nativeBoxKeepSet) {
   return Boolean(el && nativeBoxKeepSet && nativeBoxKeepSet.has(el));
+}
+
+export function collectNativeTextHosts(nativeTextParents, domSegments) {
+  const hosts = new Set(nativeTextParents || []);
+  for (const s of domSegments || []) if (s && s.parent) hosts.add(s.parent);
+  return hosts;
 }
 
 export function buildNativeBoxKeepSet(hosts) {
@@ -1638,8 +1696,19 @@ function collectFrameData(doc, overrides) {
     });
     // CSS 祖先 opacity<1 构成组透明度合成（背景与文字先一起画再整体乘 alpha）；
     // 拆成独立 WebGL 文字再叠 DOM 背景会造成对比度二次衰减，因此组透明元素统一保留原生 DOM 文字。
-    let nativeT = hasNativeText(styles) || forceDom || pseudoText || shouldUseNativeTextLayout(layoutInfo) || shouldKeepNativeGroupOpacity(op);
-    if (scrimModalActive && !isInNativeModal(parent) && !hasNativeText(styles) && !pseudoText && !shouldKeepNativeGroupOpacity(op)) nativeT = false;
+    let scrimNativeText = false;
+    if (scrimModalActive) {
+      const underScrim = isTextUnderScrimRect(parent, cur, modals, view);
+      if (underScrim) {
+        scrimNativeText = shouldKeepTextNativeUnderScrim({
+          underScrim: true,
+          hasShadow: hasVisibleTextShadow(styles.textShadow),
+          fontPx: parsePx(styles.fontSize, 16),
+        });
+      }
+    }
+    let nativeT = hasNativeText(styles) || forceDom || pseudoText || shouldUseNativeTextLayout(layoutInfo) || shouldKeepNativeGroupOpacity(op) || scrimNativeText;
+    if (scrimModalActive && !isInNativeModal(parent) && !hasNativeText(styles) && !pseudoText && !shouldKeepNativeGroupOpacity(op) && !scrimNativeText) nativeT = false;
     if (nativeT) nativeTextParents.add(parent);
   }
 
@@ -1771,8 +1840,7 @@ function collectFrameData(doc, overrides) {
   // 避免 WebGL 覆盖层进入 modal backdrop-filter 采样背景根改变毛玻璃底色。
   // 凡自身或祖先链上承载原生 DOM 文字的容器（含 data-au-top 无法穿透低 z-index 层叠上下文的情形），
   // 背景盒一律保留原生 DOM，绝不画进顶层 WebGL canvas 盖在下方 DOM 文字之上。
-  const nativeTextHostSet = new Set(nativeTextParents);
-  for (const s of domSegments) if (s.parent) nativeTextHostSet.add(s.parent);
+  const nativeTextHostSet = collectNativeTextHosts(nativeTextParents, domSegments);
   const nativeBoxKeepSet = buildNativeBoxKeepSet(nativeTextHostSet);
 
   const bigBgVwArea = Math.max(1, view.innerWidth * view.innerHeight);
