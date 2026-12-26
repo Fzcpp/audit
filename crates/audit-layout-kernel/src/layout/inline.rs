@@ -360,7 +360,7 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
             }
         };
         let mut line_metrics = line_metrics;
-        let __valign_raw = kid_style.keyword("verticalAlign", "baseline");
+        let __valign_raw = kid_style.field_keyword(Field::VerticalAlign, "baseline");
         let mut valign_kind = valign_kind_of(__valign_raw);
         let mut valign = if crate::layout::INLINE_BOX_FLEX_FAST { String::new() } else { canonical_valign(__valign_raw, crate::layout::LAYOUT_TRIM_FAST) };
         // 嵌套行内扁平化（单子情形）：display:inline 包装本身不建行盒（CSS 行内盒扁平化），
@@ -1088,7 +1088,7 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
                 None => self.style_of(index).white_space_flags(),
             }
         } else {
-            let white_space = self.keyword(index, "whiteSpace", "normal");
+            let white_space = self.field_keyword(index, Field::WhiteSpace, "normal");
             (style::contains_sub(white_space, "pre"), style::contains_sub(white_space, "nowrap") || white_space == "pre")
         };
         // text-align 的 start/end 取决于书写方向：rtl 下 start 就是右对齐。
@@ -1098,10 +1098,10 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
                 None => self.style_of(index).text_align_kind(),
             }
         } else {
-            let rtl = self.keyword(index, "direction", "ltr") == "rtl";
+            let rtl = self.field_keyword(index, Field::Direction, "ltr") == "rtl";
             let align_owned: String;
             let align: &str = if crate::layout::LAYOUT_TRIM_FAST {
-                match self.keyword(index, "textAlign", "start") {
+                match self.field_keyword(index, Field::TextAlign, "start") {
                     "start" => if rtl { "right" } else { "left" },
                     "end" => if rtl { "left" } else { "right" },
                     // Blink 给 <caption> 的 UA 值是内部关键字 -webkit-center，计算样式原样带出。
@@ -1109,7 +1109,7 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
                     other => other,
                 }
             } else {
-                align_owned = match self.keyword(index, "textAlign", "start") {
+                align_owned = match self.field_keyword(index, Field::TextAlign, "start") {
                     "start" => if rtl { "right".to_string() } else { "left".to_string() },
                     "end" => if rtl { "left".to_string() } else { "right".to_string() },
                     "-webkit-center" => "center".to_string(),
@@ -1120,12 +1120,8 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
             match align { "center" => 2, "right" | "end" => 1, _ => 0 }
         };
         let indent = match container_style {
-            Some(style) => if crate::layout::WASM_BODY6_FAST {
-                style.text_indent_len(cw, font_size).unwrap_or(0.0)
-            } else {
-                style.length_key("textIndent", cw, font_size).unwrap_or(0.0)
-            },
-            None => self.length_key(index, "textIndent", cw, font_size).unwrap_or(0.0),
+            Some(style) => style.text_indent_len(cw, font_size).unwrap_or(0.0),
+            None => self.style_of(index).text_indent_len(cw, font_size).unwrap_or(0.0),
         };
         let x_height = match self.nodes.text_metrics(index) {
             Some(metrics) if metrics.x_height > 0.0 => metrics.x_height,

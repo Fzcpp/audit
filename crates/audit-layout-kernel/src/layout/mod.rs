@@ -88,6 +88,7 @@ pub(crate) use cache::{CacheScratch, WASM_BODY10_FAST};
 pub(crate) use cache::TemplateMode;
 pub(crate) const WASM_BODY9_FAST: bool = true;
 pub(crate) use compiled_style::CompiledStyle;
+pub(crate) use compiled_style::Field;
 pub(crate) use compiled_style::StyleRaw;
 pub(crate) use compiled_style::{style_field_index, style_field_key, STYLE_FIELD_COUNT};
 

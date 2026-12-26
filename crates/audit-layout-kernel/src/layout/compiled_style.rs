@@ -33,7 +33,7 @@ macro_rules! style_fields {
     ($($name:ident => $key:literal,)*) => {
         #[derive(Clone, Copy)]
         #[repr(usize)]
-        enum Field { $($name,)* }
+        pub(crate) enum Field { $($name,)* }
         const FIELD_COUNT: usize = [$(Field::$name,)*].len();
         const FIELD_SPECS: &[(Field, &str)] = &[$( (Field::$name, $key), )*];
         fn field_index(key: &str) -> Option<usize> {
@@ -854,7 +854,7 @@ fn font_signature_inputs(style: &CompiledStyle) -> [&str; 19] {
 fn font_signature_extra_inputs<'a>(style: &'a CompiledStyle) -> [&'a str; 7] {
     let mut extra: [&str; 7] = [""; 7];
     for (slot, key) in extra.iter_mut().zip(FONT_SIGNATURE_EXTRA_KEYS) {
-        *slot = style.raw(key);
+        *slot = style.extra_raw(key);
     }
     extra
 }
@@ -962,21 +962,21 @@ fn fs_font_extra_fields(style: &CompiledStyle) -> (Vec<String>, Vec<String>, Vec
     let mut extra: Vec<String> = Vec::new();
     let mut optional: Vec<String> = Vec::new();
     let mut unsupported: Vec<String> = Vec::new();
-    let raw_writing_mode = style.raw("writingMode");
+    let raw_writing_mode = style.extra_raw("writingMode");
     if !raw_writing_mode.is_empty() {
         let writing_mode = fs_ascii_lowercase_cow(fs_trim_collapse_cow(raw_writing_mode));
         if !writing_mode.is_empty() && writing_mode != "horizontal-tb" {
             extra.push(key_value_string("writingMode", writing_mode.as_ref()));
         }
     }
-    let raw_text_orientation = style.raw("textOrientation");
+    let raw_text_orientation = style.extra_raw("textOrientation");
     if !raw_text_orientation.is_empty() {
         let text_orientation = fs_ascii_lowercase_cow(fs_trim_collapse_cow(raw_text_orientation));
         if !text_orientation.is_empty() && text_orientation != "mixed" {
             extra.push(key_value_string("textOrientation", text_orientation.as_ref()));
         }
     }
-    let raw_unicode_bidi = style.raw("unicodeBidi");
+    let raw_unicode_bidi = style.extra_raw("unicodeBidi");
     if !raw_unicode_bidi.is_empty() {
         let unicode_bidi = fs_ascii_lowercase_cow(fs_trim_collapse_cow(raw_unicode_bidi));
         if !unicode_bidi.is_empty() && unicode_bidi != "normal" {
@@ -984,7 +984,7 @@ fn fs_font_extra_fields(style: &CompiledStyle) -> (Vec<String>, Vec<String>, Vec
         }
     }
     if extra.len() > 1 { fs_sort_strings(&mut extra); }
-    let raw_lang = style.raw("lang");
+    let raw_lang = style.extra_raw("lang");
     if !raw_lang.is_empty() {
         let lang = fs_trim_collapse_cow(raw_lang);
         if !lang.is_empty() {
@@ -992,7 +992,7 @@ fn fs_font_extra_fields(style: &CompiledStyle) -> (Vec<String>, Vec<String>, Vec
             unsupported.push("lang".to_string());
         }
     }
-    let raw_optical_sizing = style.raw("opticalSizing");
+    let raw_optical_sizing = style.extra_raw("opticalSizing");
     if !raw_optical_sizing.is_empty() {
         let optical_sizing = fs_ascii_lowercase_cow(fs_trim_collapse_cow(raw_optical_sizing));
         if !optical_sizing.is_empty() && optical_sizing != "auto" {
@@ -1000,7 +1000,7 @@ fn fs_font_extra_fields(style: &CompiledStyle) -> (Vec<String>, Vec<String>, Vec
             unsupported.push("opticalSizing".to_string());
         }
     }
-    let raw_variation_settings = style.raw("variationSettings");
+    let raw_variation_settings = style.extra_raw("variationSettings");
     if !raw_variation_settings.is_empty() {
         let variation_settings = fs_ascii_lowercase_cow(fs_trim_collapse_cow(raw_variation_settings));
         if !variation_settings.is_empty() {
@@ -1008,7 +1008,7 @@ fn fs_font_extra_fields(style: &CompiledStyle) -> (Vec<String>, Vec<String>, Vec
             unsupported.push("variationSettings".to_string());
         }
     }
-    let raw_synthesis = style.raw("synthesis");
+    let raw_synthesis = style.extra_raw("synthesis");
     if !raw_synthesis.is_empty() {
         let synthesis = fs_ascii_lowercase_cow(fs_trim_collapse_cow(raw_synthesis));
         if !synthesis.is_empty() && synthesis != "weight style" {
@@ -1451,7 +1451,7 @@ impl CompiledStyle {
     }
 
     #[inline]
-    fn get(&self, field: Field) -> &str {
+    pub(crate) fn get(&self, field: Field) -> &str {
         match self.fields[field as usize] {
             Some(span) => self.arena_slice(span),
             None => "",
@@ -1619,6 +1619,12 @@ impl CompiledStyle {
                 None => "",
             };
         }
+        self.extra_raw(key)
+    }
+
+    /// M375：仅用于已确认不属于 Field 的额外键（如 overflowY / writingMode / 内部回退键），
+    /// 直接查 raw_pairs，跳过 field_index 的 90 字段字符串二分；trim/缺失语义与 raw() 相同。
+    pub(super) fn extra_raw(&self, key: &str) -> &str {
         if !self.has_extra_keys { return ""; }
         if crate::layout::WASM_BODY9_FAST {
             if let Ok(index) = self.raw_pairs.binary_search_by(|(candidate, _)| candidate.as_ref().cmp(key)) {
@@ -1632,6 +1638,12 @@ impl CompiledStyle {
             }
         }
         ""
+    }
+
+    #[inline]
+    pub(super) fn field_keyword<'b>(&'b self, field: Field, fallback: &'b str) -> &'b str {
+        let value = self.get(field);
+        if value.is_empty() { fallback } else { value }
     }
 
     pub(super) fn keyword<'b>(&'b self, key: &str, fallback: &'b str) -> &'b str {
@@ -1693,15 +1705,15 @@ impl CompiledStyle {
     }
 
     fn compute_text_align_kind(&self) -> u8 {
-        let rtl = self.fields[Field::Direction as usize].is_some() && self.raw("direction") == "rtl";
-        normalized_text_align_kind(self.keyword("textAlign", "start"), rtl)
+        let rtl = self.get(Field::Direction) == "rtl";
+        normalized_text_align_kind(self.field_keyword(Field::TextAlign, "start"), rtl)
     }
 
     fn compute_layout_flags(&self) -> u32 {
         let display = self.display();
         let position = self.position();
-        let overflow = self.keyword("overflow", "visible");
-        let float_value = self.keyword("float", "none");
+        let overflow = self.field_keyword(Field::Overflow, "visible");
+        let float_value = self.field_keyword(Field::Float, "none");
         let mut flags = if display == "block" { 0 } else { display_layout_flags(display) };
         if matches!(position, "absolute" | "fixed") { flags |= LF_OUT_OF_FLOW; }
         if position == "fixed" { flags |= LF_FIXED; }
@@ -1709,7 +1721,7 @@ impl CompiledStyle {
         if overflow != "visible" || float_value != "none" || matches!(position, "absolute" | "fixed") {
             flags |= LF_BFC_STYLE;
         }
-        if self.keyword("boxSizing", "content-box") == "border-box" { flags |= LF_BOX_SIZING_BORDER_BOX; }
+        if self.field_keyword(Field::BoxSizing, "content-box") == "border-box" { flags |= LF_BOX_SIZING_BORDER_BOX; }
         if self.fields[Field::MarginTop as usize].is_some()
             || self.fields[Field::MarginRight as usize].is_some()
             || self.fields[Field::MarginBottom as usize].is_some()
@@ -1717,7 +1729,7 @@ impl CompiledStyle {
         {
             flags |= self.margin_auto_flags();
         }
-        let overflow = self.raw("overflow");
+        let overflow = self.get(Field::Overflow);
         if !self.has_extra_keys && self.fields[Field::OverflowX as usize].is_none() {
             if overflow_axis_visible_raw("", overflow) {
                 flags |= LF_OVERFLOW_X_VISIBLE | LF_OVERFLOW_Y_VISIBLE;
@@ -1725,15 +1737,15 @@ impl CompiledStyle {
         } else {
             flags |= self.overflow_axis_flags();
         }
-        let white_space = self.keyword("whiteSpace", "normal");
+        let white_space = self.field_keyword(Field::WhiteSpace, "normal");
         if style::contains_sub(white_space, "pre") { flags |= LF_WHITE_SPACE_PRE; }
         if style::contains_sub(white_space, "nowrap") || white_space == "pre" { flags |= LF_WHITE_SPACE_NOWRAP; }
-        if self.fields[Field::Direction as usize].is_some() && self.raw("direction") == "rtl" { flags |= LF_RTL; }
+        if self.get(Field::Direction) == "rtl" { flags |= LF_RTL; }
         if self.fields[Field::ContainerType as usize].is_some() {
-            flags |= container_layout_flags(self.raw("containerType"));
+            flags |= container_layout_flags(self.get(Field::ContainerType));
         }
         if self.fields[Field::AspectRatio as usize].is_some() {
-            let aspect_ratio = self.raw("aspectRatio");
+            let aspect_ratio = self.get(Field::AspectRatio);
             if !aspect_ratio.is_empty() && aspect_ratio != "auto" { flags |= LF_HAS_ASPECT_RATIO; }
         }
         if crate::layout::WASM_BODY6_FAST
@@ -1749,19 +1761,19 @@ impl CompiledStyle {
     #[inline(never)]
     fn margin_auto_flags(&self) -> u32 {
         let mut flags = 0u32;
-        if self.raw("marginTop") == "auto" { flags |= LF_MARGIN_TOP_AUTO; }
-        if self.raw("marginRight") == "auto" { flags |= LF_MARGIN_RIGHT_AUTO; }
-        if self.raw("marginBottom") == "auto" { flags |= LF_MARGIN_BOTTOM_AUTO; }
-        if self.raw("marginLeft") == "auto" { flags |= LF_MARGIN_LEFT_AUTO; }
+        if self.get(Field::MarginTop) == "auto" { flags |= LF_MARGIN_TOP_AUTO; }
+        if self.get(Field::MarginRight) == "auto" { flags |= LF_MARGIN_RIGHT_AUTO; }
+        if self.get(Field::MarginBottom) == "auto" { flags |= LF_MARGIN_BOTTOM_AUTO; }
+        if self.get(Field::MarginLeft) == "auto" { flags |= LF_MARGIN_LEFT_AUTO; }
         flags
     }
 
     #[inline(never)]
     fn overflow_axis_flags(&self) -> u32 {
-        let overflow = self.raw("overflow");
+        let overflow = self.get(Field::Overflow);
         let mut flags = 0u32;
-        if overflow_axis_visible_raw(self.raw("overflowX"), overflow) { flags |= LF_OVERFLOW_X_VISIBLE; }
-        if overflow_axis_visible_raw(self.raw("overflowY"), overflow) { flags |= LF_OVERFLOW_Y_VISIBLE; }
+        if overflow_axis_visible_raw(self.get(Field::OverflowX), overflow) { flags |= LF_OVERFLOW_X_VISIBLE; }
+        if overflow_axis_visible_raw(self.extra_raw("overflowY"), overflow) { flags |= LF_OVERFLOW_Y_VISIBLE; }
         flags
     }
 
@@ -1855,8 +1867,8 @@ impl CompiledStyle {
             (self.layout_flags & LF_BFC_STYLE) != 0
         } else {
             let display = self.display();
-            let overflow = self.keyword("overflow", "visible");
-            let float_value = self.keyword("float", "none");
+            let overflow = self.field_keyword(Field::Overflow, "visible");
+            let float_value = self.field_keyword(Field::Float, "none");
             let position = self.position();
             !matches!(overflow, "visible") || float_value != "none" || matches!(position, "absolute" | "fixed")
                 || style::contains_sub(display, "inline-block") || style::contains_sub(display, "inline-flex")
@@ -1868,34 +1880,34 @@ impl CompiledStyle {
         if crate::layout::INLINE_BOX_FLEX_FAST {
             self.text_align_kind
         } else {
-            normalized_text_align_kind(self.keyword("textAlign", "start"), self.keyword("direction", "ltr") == "rtl")
+            normalized_text_align_kind(self.field_keyword(Field::TextAlign, "start"), self.field_keyword(Field::Direction, "ltr") == "rtl")
         }
     }
     pub(super) fn is_border_box(&self) -> bool {
-        if crate::layout::INLINE_BOX_FLEX_FAST { (self.layout_flags & LF_BOX_SIZING_BORDER_BOX) != 0 } else { self.keyword("boxSizing", "content-box") == "border-box" }
+        if crate::layout::INLINE_BOX_FLEX_FAST { (self.layout_flags & LF_BOX_SIZING_BORDER_BOX) != 0 } else { self.field_keyword(Field::BoxSizing, "content-box") == "border-box" }
     }
     pub(super) fn is_table_cell(&self) -> bool {
         if crate::layout::INLINE_BOX_FLEX_FAST { (self.layout_flags & LF_TABLE_CELL) != 0 } else { self.display() == "table-cell" }
     }
     pub(super) fn margin_top_auto(&self) -> bool {
-        if crate::layout::INLINE_BOX_FLEX_FAST { (self.layout_flags & LF_MARGIN_TOP_AUTO) != 0 } else { self.raw("marginTop") == "auto" }
+        if crate::layout::INLINE_BOX_FLEX_FAST { (self.layout_flags & LF_MARGIN_TOP_AUTO) != 0 } else { self.get(Field::MarginTop) == "auto" }
     }
     pub(super) fn margin_right_auto(&self) -> bool {
-        if crate::layout::INLINE_BOX_FLEX_FAST { (self.layout_flags & LF_MARGIN_RIGHT_AUTO) != 0 } else { self.raw("marginRight") == "auto" }
+        if crate::layout::INLINE_BOX_FLEX_FAST { (self.layout_flags & LF_MARGIN_RIGHT_AUTO) != 0 } else { self.get(Field::MarginRight) == "auto" }
     }
     pub(super) fn margin_bottom_auto(&self) -> bool {
-        if crate::layout::INLINE_BOX_FLEX_FAST { (self.layout_flags & LF_MARGIN_BOTTOM_AUTO) != 0 } else { self.raw("marginBottom") == "auto" }
+        if crate::layout::INLINE_BOX_FLEX_FAST { (self.layout_flags & LF_MARGIN_BOTTOM_AUTO) != 0 } else { self.get(Field::MarginBottom) == "auto" }
     }
     pub(super) fn margin_left_auto(&self) -> bool {
-        if crate::layout::INLINE_BOX_FLEX_FAST { (self.layout_flags & LF_MARGIN_LEFT_AUTO) != 0 } else { self.raw("marginLeft") == "auto" }
+        if crate::layout::INLINE_BOX_FLEX_FAST { (self.layout_flags & LF_MARGIN_LEFT_AUTO) != 0 } else { self.get(Field::MarginLeft) == "auto" }
     }
     pub(super) fn overflow_visible_axis(&self, row_axis: bool) -> bool {
         if crate::layout::INLINE_BOX_FLEX_FAST {
             if row_axis { (self.layout_flags & LF_OVERFLOW_X_VISIBLE) != 0 } else { (self.layout_flags & LF_OVERFLOW_Y_VISIBLE) != 0 }
         } else if row_axis {
-            overflow_axis_visible_raw(self.raw("overflowX"), self.raw("overflow"))
+            overflow_axis_visible_raw(self.get(Field::OverflowX), self.get(Field::Overflow))
         } else {
-            overflow_axis_visible_raw(self.raw("overflowY"), self.raw("overflow"))
+            overflow_axis_visible_raw(self.extra_raw("overflowY"), self.get(Field::Overflow))
         }
     }
     pub(super) fn is_display_inline_exact(&self) -> bool {
@@ -1905,18 +1917,18 @@ impl CompiledStyle {
         if crate::layout::WASM_BODY2_FAST {
             ((self.layout_flags & LF_WHITE_SPACE_PRE) != 0, (self.layout_flags & LF_WHITE_SPACE_NOWRAP) != 0)
         } else {
-            let white_space = self.keyword("whiteSpace", "normal");
+            let white_space = self.field_keyword(Field::WhiteSpace, "normal");
             (style::contains_sub(white_space, "pre"), style::contains_sub(white_space, "nowrap") || white_space == "pre")
         }
     }
     pub(super) fn is_rtl(&self) -> bool {
-        if crate::layout::WASM_BODY2_FAST { (self.layout_flags & LF_RTL) != 0 } else { self.keyword("direction", "ltr") == "rtl" }
+        if crate::layout::WASM_BODY2_FAST { (self.layout_flags & LF_RTL) != 0 } else { self.field_keyword(Field::Direction, "ltr") == "rtl" }
     }
     pub(super) fn is_size_container(&self) -> bool {
         if crate::layout::WASM_BODY2_FAST {
             (self.layout_flags & LF_CONTAINER_SIZE_INLINE) != 0
         } else {
-            let container_type = self.keyword("containerType", "normal");
+            let container_type = self.field_keyword(Field::ContainerType, "normal");
             container_type == "size" || container_type == "inline-size"
         }
     }
@@ -1924,22 +1936,22 @@ impl CompiledStyle {
         if crate::layout::WASM_BODY2_FAST {
             (self.layout_flags & LF_CONTAINER_STRICT_SIZE) != 0
         } else {
-            self.keyword("containerType", "normal") == "size"
+            self.field_keyword(Field::ContainerType, "normal") == "size"
         }
     }
     pub(super) fn has_aspect_ratio(&self) -> bool {
         if crate::layout::WASM_BODY2_FAST {
             (self.layout_flags & LF_HAS_ASPECT_RATIO) != 0
         } else {
-            let raw = self.raw("aspectRatio");
+            let raw = self.get(Field::AspectRatio);
             !raw.is_empty() && raw != "auto"
         }
     }
     #[cfg(test)]
     pub(crate) fn layout_flags_for_test(&self) -> u32 { self.layout_flags }
 
-    pub(super) fn resolved_px(&self, key: &str, basis: f32, font: f32) -> f32 {
-        style::resolved(self.raw(key), basis, font, self.ch_width).unwrap_or(0.0)
+    pub(super) fn resolved_px(&self, field: Field, basis: f32, font: f32) -> f32 {
+        style::resolved(self.get(field), basis, font, self.ch_width).unwrap_or(0.0)
     }
 
     #[inline]
@@ -1954,36 +1966,42 @@ impl CompiledStyle {
     }
 
     #[inline]
-    fn resolve_length_slot(&self, slot: CachedLength, key: &str, basis: f32, font: f32) -> Option<f32> {
+    fn resolve_length_slot(&self, slot: CachedLength, field: Field, basis: f32, font: f32) -> Option<f32> {
         match slot {
             CachedLength::Known(value) => value,
             CachedLength::Percent(value) => Some(basis * value / 100.0),
             CachedLength::Em(value) => Some(value * font),
             CachedLength::Rem(value) => Some(value * 16.0),
             CachedLength::Ch(value) => if self.ch_width > 0.0 { Some(value * self.ch_width) } else { None },
-            _ => style::resolved(self.raw(key), basis, font, self.ch_width),
+            _ => self.resolve_length_dynamic(field, basis, font),
         }
     }
 
-    #[inline] pub(super) fn line_height_len(&self, basis: f32, font: f32) -> Option<f32> { self.resolve_length_slot(self.lengths.line_height, "lineHeight", basis, font) }
-    #[inline] pub(super) fn width_len(&self, basis: f32, font: f32) -> Option<f32> { self.resolve_length_slot(self.lengths.width, "width", basis, font) }
-    #[inline] pub(super) fn height_len(&self, basis: f32, font: f32) -> Option<f32> { self.resolve_length_slot(self.lengths.height, "height", basis, font) }
-    #[inline] pub(super) fn min_width_len(&self, basis: f32, font: f32) -> Option<f32> { self.resolve_length_slot(self.lengths.min_width, "minWidth", basis, font) }
-    #[inline] pub(super) fn min_height_len(&self, basis: f32, font: f32) -> Option<f32> { self.resolve_length_slot(self.lengths.min_height, "minHeight", basis, font) }
-    #[inline] pub(super) fn max_width_len(&self, basis: f32, font: f32) -> Option<f32> { self.resolve_length_slot(self.lengths.max_width, "maxWidth", basis, font) }
-    #[inline] pub(super) fn max_height_len(&self, basis: f32, font: f32) -> Option<f32> { self.resolve_length_slot(self.lengths.max_height, "maxHeight", basis, font) }
-    #[inline] pub(super) fn top_len(&self, basis: f32, font: f32) -> Option<f32> { self.resolve_length_slot(self.lengths.top, "top", basis, font) }
-    #[inline] pub(super) fn right_len(&self, basis: f32, font: f32) -> Option<f32> { self.resolve_length_slot(self.lengths.right, "right", basis, font) }
-    #[inline] pub(super) fn bottom_len(&self, basis: f32, font: f32) -> Option<f32> { self.resolve_length_slot(self.lengths.bottom, "bottom", basis, font) }
-    #[inline] pub(super) fn left_len(&self, basis: f32, font: f32) -> Option<f32> { self.resolve_length_slot(self.lengths.left, "left", basis, font) }
-    #[inline] pub(super) fn column_width_len(&self, basis: f32, font: f32) -> Option<f32> { self.resolve_length_slot(self.lengths.column_width, "columnWidth", basis, font) }
-    #[inline] pub(super) fn column_gap_len(&self, basis: f32, font: f32) -> Option<f32> { self.resolve_length_slot(self.lengths.column_gap, "columnGap", basis, font) }
-    #[inline] pub(super) fn row_gap_len(&self, basis: f32, font: f32) -> Option<f32> { self.resolve_length_slot(self.lengths.row_gap, "rowGap", basis, font) }
-    #[inline] pub(super) fn flex_basis_len(&self, basis: f32, font: f32) -> Option<f32> { self.resolve_length_slot(self.lengths.flex_basis, "flexBasis", basis, font) }
-    #[inline] pub(super) fn flex_grow_len(&self, basis: f32, font: f32) -> Option<f32> { self.resolve_length_slot(self.lengths.flex_grow, "flexGrow", basis, font) }
-    #[inline] pub(super) fn flex_shrink_len(&self, basis: f32, font: f32) -> Option<f32> { self.resolve_length_slot(self.lengths.flex_shrink, "flexShrink", basis, font) }
-    #[inline] pub(super) fn order_len(&self, basis: f32, font: f32) -> Option<f32> { self.resolve_length_slot(self.lengths.order, "order", basis, font) }
-    #[inline] pub(super) fn text_indent_len(&self, basis: f32, font: f32) -> Option<f32> { self.resolve_length_slot(self.lengths.text_indent, "textIndent", basis, font) }
+    #[cold]
+    #[inline(never)]
+    fn resolve_length_dynamic(&self, field: Field, basis: f32, font: f32) -> Option<f32> {
+        style::resolved(self.get(field), basis, font, self.ch_width)
+    }
+
+    #[inline] pub(super) fn line_height_len(&self, basis: f32, font: f32) -> Option<f32> { self.resolve_length_slot(self.lengths.line_height, Field::LineHeight, basis, font) }
+    #[inline] pub(super) fn width_len(&self, basis: f32, font: f32) -> Option<f32> { self.resolve_length_slot(self.lengths.width, Field::Width, basis, font) }
+    #[inline] pub(super) fn height_len(&self, basis: f32, font: f32) -> Option<f32> { self.resolve_length_slot(self.lengths.height, Field::Height, basis, font) }
+    #[inline] pub(super) fn min_width_len(&self, basis: f32, font: f32) -> Option<f32> { self.resolve_length_slot(self.lengths.min_width, Field::MinWidth, basis, font) }
+    #[inline] pub(super) fn min_height_len(&self, basis: f32, font: f32) -> Option<f32> { self.resolve_length_slot(self.lengths.min_height, Field::MinHeight, basis, font) }
+    #[inline] pub(super) fn max_width_len(&self, basis: f32, font: f32) -> Option<f32> { self.resolve_length_slot(self.lengths.max_width, Field::MaxWidth, basis, font) }
+    #[inline] pub(super) fn max_height_len(&self, basis: f32, font: f32) -> Option<f32> { self.resolve_length_slot(self.lengths.max_height, Field::MaxHeight, basis, font) }
+    #[inline] pub(super) fn top_len(&self, basis: f32, font: f32) -> Option<f32> { self.resolve_length_slot(self.lengths.top, Field::Top, basis, font) }
+    #[inline] pub(super) fn right_len(&self, basis: f32, font: f32) -> Option<f32> { self.resolve_length_slot(self.lengths.right, Field::Right, basis, font) }
+    #[inline] pub(super) fn bottom_len(&self, basis: f32, font: f32) -> Option<f32> { self.resolve_length_slot(self.lengths.bottom, Field::Bottom, basis, font) }
+    #[inline] pub(super) fn left_len(&self, basis: f32, font: f32) -> Option<f32> { self.resolve_length_slot(self.lengths.left, Field::Left, basis, font) }
+    #[inline] pub(super) fn column_width_len(&self, basis: f32, font: f32) -> Option<f32> { self.resolve_length_slot(self.lengths.column_width, Field::ColumnWidth, basis, font) }
+    #[inline] pub(super) fn column_gap_len(&self, basis: f32, font: f32) -> Option<f32> { self.resolve_length_slot(self.lengths.column_gap, Field::ColumnGap, basis, font) }
+    #[inline] pub(super) fn row_gap_len(&self, basis: f32, font: f32) -> Option<f32> { self.resolve_length_slot(self.lengths.row_gap, Field::RowGap, basis, font) }
+    #[inline] pub(super) fn flex_basis_len(&self, basis: f32, font: f32) -> Option<f32> { self.resolve_length_slot(self.lengths.flex_basis, Field::FlexBasis, basis, font) }
+    #[inline] pub(super) fn flex_grow_len(&self, basis: f32, font: f32) -> Option<f32> { self.resolve_length_slot(self.lengths.flex_grow, Field::FlexGrow, basis, font) }
+    #[inline] pub(super) fn flex_shrink_len(&self, basis: f32, font: f32) -> Option<f32> { self.resolve_length_slot(self.lengths.flex_shrink, Field::FlexShrink, basis, font) }
+    #[inline] pub(super) fn order_len(&self, basis: f32, font: f32) -> Option<f32> { self.resolve_length_slot(self.lengths.order, Field::Order, basis, font) }
+    #[inline] pub(super) fn text_indent_len(&self, basis: f32, font: f32) -> Option<f32> { self.resolve_length_slot(self.lengths.text_indent, Field::TextIndent, basis, font) }
 
     pub(super) fn length_key(&self, key: &str, basis: f32, font: f32) -> Option<f32> {
         let lengths = &self.lengths;
@@ -2457,5 +2475,210 @@ mod tests {
         assert_eq!(typed.font_signature(), generic.font_signature());
         assert_eq!(typed.raw("display"), "block");
         assert_eq!(typed.raw("fontSize"), "14px");
+    }
+
+    #[test]
+    fn m375_field_get_and_field_keyword_match_string_raw_for_all_fields() {
+        let mut map = serde_json::Map::new();
+        for (_, key) in FIELD_SPECS.iter() {
+            map.insert((*key).to_string(), serde_json::Value::String(format!("  {key}-value  ")));
+        }
+        map.insert("zzzExtra".to_string(), serde_json::Value::String("  e  ".to_string()));
+        map.insert("overflowY".to_string(), serde_json::Value::String("  hidden  ".to_string()));
+        map.insert("AAAUnknown".to_string(), serde_json::Value::String(" q ".to_string()));
+        let all_style = CompiledStyle::from_value(&serde_json::Value::Object(map));
+        for (field, key) in FIELD_SPECS.iter() {
+            let expected = format!("{key}-value");
+            assert_eq!(all_style.get(*field), expected, "get({key})");
+            assert_eq!(all_style.get(*field), all_style.raw(key), "get vs raw({key})");
+            assert_eq!(all_style.field_keyword(*field, "FALLBACK"), expected, "field_keyword({key})");
+        }
+        // 空白值裁剪后等价于缺省：raw / get 同为 ""，field_keyword 回退。
+        let blank = style(serde_json::json!({ "height": "   ", "width": "\t " }));
+        assert_eq!(blank.get(Field::Height), "");
+        assert_eq!(blank.get(Field::Height), blank.raw("height"));
+        assert_eq!(blank.field_keyword(Field::Height, "FALLBACK"), "FALLBACK");
+        assert_eq!(blank.get(Field::Width), "");
+        assert_eq!(blank.field_keyword(Field::Width, "FALLBACK"), "FALLBACK");
+
+        // 空样式：get/get_keyword 回退与 raw 一致。
+        let empty = style(serde_json::json!({}));
+        for (field, key) in FIELD_SPECS.iter() {
+            assert_eq!(empty.get(*field), "");
+            assert_eq!(empty.get(*field), empty.raw(key));
+            assert_eq!(empty.field_keyword(*field, "FALLBACK"), "FALLBACK");
+        }
+    }
+
+    #[test]
+    fn m375_extra_raw_matches_raw_for_non_field_keys_and_matches_case_sensitivity() {
+        let s = style(serde_json::json!({
+            "height": " 40px ",
+            "Height": " 99px ",
+            "zzzUnknown": "  z  ",
+            "overflowY": "  hidden  ",
+            "writingMode": " vertical-rl ",
+            "minheight": " 12px ",
+            "emptyExtra": "  ",
+            "nullExtra": null,
+            "numExtra": 7,
+            "boolExtra": true
+        }));
+        // 已知字段：大小写敏感（Height 只是额外键，不覆盖 height）。
+        assert_eq!(s.get(Field::Height), "40px");
+        assert_eq!(s.raw("height"), "40px");
+        assert_eq!(s.raw("Height"), "99px");
+        assert_eq!(s.raw("HEIGHT"), "");
+        assert_eq!(s.field_keyword(Field::Height, "FALLBACK"), "40px");
+
+        let non_field_keys = [
+            "Height", "zzzUnknown", "overflowY", "writingMode", "minheight",
+            "emptyExtra", "nullExtra", "numExtra", "boolExtra", "missing", "", "HEIGHT",
+        ];
+        for key in non_field_keys {
+            assert_eq!(s.extra_raw(key), s.raw(key), "extra_raw({key:?})");
+        }
+        assert_eq!(s.extra_raw("zzzUnknown"), "z");
+        assert_eq!(s.extra_raw("overflowY"), "hidden");
+        assert_eq!(s.extra_raw("writingMode"), "vertical-rl");
+        assert_eq!(s.extra_raw("Height"), "99px");
+        assert_eq!(s.extra_raw("minheight"), "12px");
+        assert_eq!(s.extra_raw("emptyExtra"), "");
+        assert_eq!(s.extra_raw("nullExtra"), "");
+        assert_eq!(s.extra_raw("numExtra"), "");
+        assert_eq!(s.extra_raw("boolExtra"), "");
+        assert_eq!(s.extra_raw("missing"), "");
+        assert_eq!(s.extra_raw(""), "");
+        assert_eq!(s.extra_raw("HEIGHT"), "");
+
+        // 无 extras 时 extra_raw 恒空，与 raw 的缺省语义一致。
+        let plain = style(serde_json::json!({ "display": "block" }));
+        for key in ["overflowY", "zzzUnknown", "missing", ""] {
+            assert_eq!(plain.extra_raw(key), "");
+            assert_eq!(plain.extra_raw(key), plain.raw(key));
+        }
+
+        // typed 路径（无 extras / 有 extras）下 extra_raw 与 raw 等价。
+        let mut arena = String::new();
+        let mut fields = Vec::new();
+        for (index, value) in [(Field::Display as u16, " block "), (Field::Height as u16, " 30px ")] {
+            let start = arena.len() as u32;
+            arena.push_str(value);
+            fields.push((index, StyleRaw::Span(start, value.len() as u32)));
+        }
+        let typed = CompiledStyle::from_typed_entries(arena, fields, Vec::new());
+        assert_eq!(typed.get(Field::Height), "30px");
+        assert_eq!(typed.extra_raw("overflowY"), "");
+        assert_eq!(typed.extra_raw("overflowY"), typed.raw("overflowY"));
+
+        let mut arena = String::new();
+        let mut fields = Vec::new();
+        let value = " 44px ";
+        let start = arena.len() as u32;
+        arena.push_str(value);
+        fields.push((Field::Height as u16, StyleRaw::Span(start, value.len() as u32)));
+        let mut extras: Vec<(StyleKey, StyleRaw)> = Vec::new();
+        let extra_start = arena.len() as u32;
+        arena.push_str("  scroll ");
+        extras.push((Cow::Borrowed("overflowY"), StyleRaw::Span(extra_start, "  scroll ".len() as u32)));
+        let typed_extra = CompiledStyle::from_typed_entries(arena, fields, extras);
+        assert_eq!(typed_extra.get(Field::Height), "44px");
+        assert_eq!(typed_extra.extra_raw("overflowY"), "scroll");
+        assert_eq!(typed_extra.extra_raw("overflowY"), typed_extra.raw("overflowY"));
+    }
+
+    #[test]
+    fn m375_length_field_accessors_match_string_length_key() {
+        let s = style(serde_json::json!({
+            "width": "11px", "height": "12px", "minWidth": "13px", "minHeight": "14px",
+            "maxWidth": "15px", "maxHeight": "16px", "lineHeight": "17px",
+            "top": "18px", "right": "19px", "bottom": "20px", "left": "21px",
+            "columnWidth": "22px", "columnGap": "23px", "rowGap": "24px",
+            "flexBasis": "25px", "flexGrow": "26px", "flexShrink": "27px",
+            "order": "28px", "textIndent": "29px"
+        }));
+        let checks: [(&str, Option<f32>, Option<f32>, Field); 19] = [
+            ("lineHeight", s.line_height_len(100.0, 16.0), Some(17.0), Field::LineHeight),
+            ("width", s.width_len(100.0, 16.0), Some(11.0), Field::Width),
+            ("height", s.height_len(100.0, 16.0), Some(12.0), Field::Height),
+            ("minWidth", s.min_width_len(100.0, 16.0), Some(13.0), Field::MinWidth),
+            ("minHeight", s.min_height_len(100.0, 16.0), Some(14.0), Field::MinHeight),
+            ("maxWidth", s.max_width_len(100.0, 16.0), Some(15.0), Field::MaxWidth),
+            ("maxHeight", s.max_height_len(100.0, 16.0), Some(16.0), Field::MaxHeight),
+            ("top", s.top_len(100.0, 16.0), Some(18.0), Field::Top),
+            ("right", s.right_len(100.0, 16.0), Some(19.0), Field::Right),
+            ("bottom", s.bottom_len(100.0, 16.0), Some(20.0), Field::Bottom),
+            ("left", s.left_len(100.0, 16.0), Some(21.0), Field::Left),
+            ("columnWidth", s.column_width_len(100.0, 16.0), Some(22.0), Field::ColumnWidth),
+            ("columnGap", s.column_gap_len(100.0, 16.0), Some(23.0), Field::ColumnGap),
+            ("rowGap", s.row_gap_len(100.0, 16.0), Some(24.0), Field::RowGap),
+            ("flexBasis", s.flex_basis_len(100.0, 16.0), Some(25.0), Field::FlexBasis),
+            ("flexGrow", s.flex_grow_len(100.0, 16.0), Some(26.0), Field::FlexGrow),
+            ("flexShrink", s.flex_shrink_len(100.0, 16.0), Some(27.0), Field::FlexShrink),
+            ("order", s.order_len(100.0, 16.0), Some(28.0), Field::Order),
+            ("textIndent", s.text_indent_len(100.0, 16.0), Some(29.0), Field::TextIndent),
+        ];
+        for (key, actual, expected, field) in checks.into_iter() {
+            assert_eq!(actual, expected, "{key} field accessor value");
+            assert_eq!(actual, s.length_key(key, 100.0, 16.0), "{key} vs length_key");
+            assert_eq!(s.get(field), s.raw(key), "{key} get vs raw");
+        }
+
+        let units = style(serde_json::json!({
+            "width": "50%", "height": "2em", "minWidth": "2rem", "maxWidth": "3ch",
+            "chWidth": "8px", "lineHeight": "120%", "flexBasis": "1.5rem",
+            "columnGap": "1ch", "rowGap": "10%", "order": "3", "textIndent": "1em",
+            "minHeight": "25%", "maxHeight": "1.25rem", "flexGrow": "2",
+            "flexShrink": "0.5", "top": "5%", "right": "1em", "bottom": "1rem",
+            "left": "2ch", "columnWidth": "40%"
+        }));
+        assert_eq!(units.width_len(200.0, 10.0), Some(100.0));
+        assert_eq!(units.height_len(200.0, 10.0), Some(20.0));
+        assert_eq!(units.min_width_len(200.0, 10.0), Some(32.0));
+        assert_eq!(units.max_width_len(200.0, 10.0), Some(24.0));
+        assert_eq!(units.line_height_len(200.0, 10.0), Some(240.0));
+        assert_eq!(units.flex_basis_len(200.0, 10.0), Some(24.0));
+        assert_eq!(units.column_gap_len(200.0, 10.0), Some(8.0));
+        assert_eq!(units.row_gap_len(200.0, 10.0), Some(20.0));
+        assert_eq!(units.order_len(200.0, 10.0), Some(3.0));
+        assert_eq!(units.text_indent_len(200.0, 10.0), Some(10.0));
+        assert_eq!(units.min_height_len(200.0, 10.0), Some(50.0));
+        assert_eq!(units.max_height_len(200.0, 10.0), Some(20.0));
+        assert_eq!(units.flex_grow_len(200.0, 10.0), Some(2.0));
+        assert_eq!(units.flex_shrink_len(200.0, 10.0), Some(0.5));
+        assert_eq!(units.top_len(200.0, 10.0), Some(10.0));
+        assert_eq!(units.right_len(200.0, 10.0), Some(10.0));
+        assert_eq!(units.bottom_len(200.0, 10.0), Some(16.0));
+        assert_eq!(units.left_len(200.0, 10.0), Some(16.0));
+        assert_eq!(units.column_width_len(200.0, 10.0), Some(80.0));
+        for (key, method_bits) in [
+            ("width", units.width_len(200.0, 10.0)),
+            ("height", units.height_len(200.0, 10.0)),
+            ("minWidth", units.min_width_len(200.0, 10.0)),
+            ("maxWidth", units.max_width_len(200.0, 10.0)),
+            ("lineHeight", units.line_height_len(200.0, 10.0)),
+            ("flexBasis", units.flex_basis_len(200.0, 10.0)),
+            ("columnGap", units.column_gap_len(200.0, 10.0)),
+            ("rowGap", units.row_gap_len(200.0, 10.0)),
+            ("order", units.order_len(200.0, 10.0)),
+            ("textIndent", units.text_indent_len(200.0, 10.0)),
+        ] {
+            assert_eq!(method_bits, units.length_key(key, 200.0, 10.0), "{key} unit form");
+        }
+
+        // 动态表达式：fallback 走 style::resolved(get(field))，与按 key 取 raw 的基线等价。
+        let dynamic = style(serde_json::json!({
+            "width": "min(25rem, 100%)", "height": "calc(10px + 2em)", "fontSize": "1.5em",
+            "lineHeight": "120%", "marginTop": "10px", "marginLeft": "1em"
+        }));
+        for (field, key) in [
+            (Field::Width, "width"), (Field::Height, "height"), (Field::FontSize, "fontSize"),
+            (Field::LineHeight, "lineHeight"), (Field::MarginTop, "marginTop"), (Field::MarginLeft, "marginLeft"),
+        ] {
+            let expected = style::resolved(dynamic.raw(key), 200.0, 16.0, dynamic.ch_width).unwrap_or(0.0);
+            assert_eq!(dynamic.resolved_px(field, 200.0, 16.0), expected, "resolved_px({key})");
+        }
+        assert_eq!(dynamic.width_len(200.0, 16.0), style::resolved(dynamic.raw("width"), 200.0, 16.0, dynamic.ch_width));
+        assert_eq!(dynamic.height_len(200.0, 16.0), style::resolved(dynamic.raw("height"), 200.0, 16.0, dynamic.ch_width));
     }
 }

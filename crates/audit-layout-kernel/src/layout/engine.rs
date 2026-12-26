@@ -2,18 +2,18 @@
 use super::*;
 use std::borrow::Cow;
 
-fn resolve_edges(cached: &[Option<f32>; 4], style_value: &CompiledStyle, keys: [&str; 4], basis: f32, font: f32) -> Edges {
+fn resolve_edges(cached: &[Option<f32>; 4], style_value: &CompiledStyle, fields: [Field; 4], basis: f32, font: f32) -> Edges {
     if crate::layout::WASM_BODY2_FAST {
         let [top, right, bottom, left] = *cached;
         Edges {
-            top: top.unwrap_or_else(|| style_value.resolved_px(keys[0], basis, font)),
-            right: right.unwrap_or_else(|| style_value.resolved_px(keys[1], basis, font)),
-            bottom: bottom.unwrap_or_else(|| style_value.resolved_px(keys[2], basis, font)),
-            left: left.unwrap_or_else(|| style_value.resolved_px(keys[3], basis, font)),
+            top: top.unwrap_or_else(|| style_value.resolved_px(fields[0], basis, font)),
+            right: right.unwrap_or_else(|| style_value.resolved_px(fields[1], basis, font)),
+            bottom: bottom.unwrap_or_else(|| style_value.resolved_px(fields[2], basis, font)),
+            left: left.unwrap_or_else(|| style_value.resolved_px(fields[3], basis, font)),
         }
     } else {
         let side = |index: usize| {
-            cached[index].unwrap_or_else(|| style_value.resolved_px(keys[index], basis, font))
+            cached[index].unwrap_or_else(|| style_value.resolved_px(fields[index], basis, font))
         };
         Edges { top: side(0), right: side(1), bottom: side(2), left: side(3) }
     }
@@ -142,7 +142,7 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
         if let Some(size) = style_value.font_size_pre() {
             return size;
         }
-        let size = style_value.resolved_px("fontSize", 16.0, fallback);
+        let size = style_value.resolved_px(Field::FontSize, 16.0, fallback);
         if size > 0.0 { size } else { fallback }
     }
 
@@ -160,6 +160,16 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
     pub(super) fn keyword(&self, index: usize, key: &str, fallback: &'a str) -> &'a str {
         let value = self.raw(index, key);
         if value.is_empty() { fallback } else { value }
+    }
+
+    #[inline]
+    pub(super) fn field(&self, index: usize, field: Field) -> &'a str {
+        self.style_of(index).get(field)
+    }
+
+    #[inline]
+    pub(super) fn field_keyword(&self, index: usize, field: Field, fallback: &'a str) -> &'a str {
+        self.style_of(index).field_keyword(field, fallback)
     }
 
     #[inline]
@@ -239,7 +249,7 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
         resolve_edges(
             cached,
             style_value,
-            ["marginTop", "marginRight", "marginBottom", "marginLeft"],
+            [Field::MarginTop, Field::MarginRight, Field::MarginBottom, Field::MarginLeft],
             basis,
             font,
         )
@@ -250,7 +260,7 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
         resolve_edges(
             cached,
             style_value,
-            ["paddingTop", "paddingRight", "paddingBottom", "paddingLeft"],
+            [Field::PaddingTop, Field::PaddingRight, Field::PaddingBottom, Field::PaddingLeft],
             basis,
             font,
         )
@@ -261,7 +271,7 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
         resolve_edges(
             cached,
             style_value,
-            ["borderTopWidth", "borderRightWidth", "borderBottomWidth", "borderLeftWidth"],
+            [Field::BorderTopWidth, Field::BorderRightWidth, Field::BorderBottomWidth, Field::BorderLeftWidth],
             basis,
             font,
         )
