@@ -137,7 +137,7 @@ test('⑥ scope guard self-check: isGitPathDirty detects dirty protected files a
   assert.equal(typeof isGitPathDirty(repoRoot, relProbe, 'HEAD'), 'boolean');
 });
 
-test('⑥ own kernel wasm budget + structural invariants (M267..M426 provenance; M429 budget-only policy: <= 584,723 B, valid wasm header, non-empty, 0 imports, 23 exports)', () => {
+test('⑥ own kernel wasm budget + structural invariants (M267..M469 provenance; M429 budget-only policy: <= 584,723 B, valid wasm header, non-empty, 0 imports, 23 exports)', () => {
   const bytes = readOwnWasm();
   // M267 pinned artifact: HashMap pre-sizing (audit_abi.rs register_styles /
   // build_full_session) + [profile.release] codegen-units=1, strip=true.
@@ -754,6 +754,34 @@ test('⑥ own kernel wasm budget + structural invariants (M267..M426 provenance;
   // --locked 79 passed / 0 failed (76 + 3 new M458 tests);
   // test/layout-l2-own/m458-small-cold-splits.test.mjs (6 tests). Touched
   // codesize is not converted to browser latency.
+  // M469 (finish_compile table-driven restructure, M466 prototype applied on the
+  // M458 base; semantics-preserving only): layout/compiled_style.rs replaces the
+  // 19 named StyleLengths fields with a LengthSlot enum + LENGTH_FIELDS[19] loop
+  // (finish_compile fills self.lengths[slot] = cached_length(self.get(*field))),
+  // merges margin_px/padding_px/border_px into edge_px[[Option<f32>; 4]; 3] filled
+  // by an EDGE_FIELDS[12] loop (edge_px[index >> 2][index & 3]), stores
+  // line_height_kind on CompiledStyle, and fills font_signature_inputs slots 0..12
+  // from FONT_INPUT_FIELDS[12]. StyleLengths is removed; margin_px()/padding_px()/
+  // border_px() keep their signatures returning &self.edge_px[0/1/2]. A compile-time
+  // const table contract plus 3 new Rust m469_* tests and
+  // test/layout-l2-own/m469-finish-compile-table.test.mjs (6 tests: source table
+  // contract, mutation teeth, 241-node/rows hashes, kitchen-sink fixture hashes,
+  // FontSignature parity) pin the behaviour. Artifact 527,790 -> 519,915 B
+  // (-7,875 B, under the unchanged 584,723 B budget); two fresh offline --locked
+  // rebuilds in separate empty CARGO_TARGET_DIRs byte-identical sha256
+  // d593ff20...bc7c (full:
+  // d593ff20a06d0a70b39517e85c9919e86ca9d60b9c985a11f9d5853eaae0bc7c); exports 23 /
+  // imports 0 unchanged. 241-node FULL trace probe (same M449 harness, fresh Node
+  // v24.15.0 process, --trace-wasm-compilation-times): touched Liftoff functions
+  // 106 -> 106, codesize 250,944 -> 230,908 B (-20,036 B, -7.98%), body 97,840 ->
+  // 89,797 B; internal 226,300 -> 206,264 B (body 86,638 -> 78,595 B);
+  // finish_compile folds into from_fields_and_raw (14,992 B), from_typed_entries
+  // 7,360 -> 5,976 B, compile_font_signature 6,608 B unchanged. 241-box
+  // computeKernelBoxReport hash 8f3ea1b6...fb83 (29 handles, 194 bytes) and
+  // 241-row SoA hash 96691f21...cbbd unchanged; M469 kitchen-sink fixture hashes
+  // captured on the M458 baseline (527,790 B / bfecf8a8...c5292b) pass on both;
+  // cargo test --offline --locked 82 passed / 0 failed (79 + 3 new m469_*).
+  // Touched codesize is not converted to browser latency.
   // M429 budget-only policy: no exact size/sha pin. Provenance of the committed
   // dist artifact at the M429 baseline (for reviewers rebuilding in a clean
   // CARGO_TARGET_DIR and comparing against dist directly): 525,926 B,
