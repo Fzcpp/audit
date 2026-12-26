@@ -14,7 +14,7 @@ use crate::input::{FirstLineText, FontMetrics, InlineEntry, TextMetrics, Viewpor
 /// - membership-only: `seen_extra` (duplicate key rejection in
 ///   `decode_style_extras`), `removed_set`, and `force_output` (write-only:
 ///   inserted/removed/cleared, never read);
-/// - lookup-only: `id_to_slot`, `style_ids`, `texts`, `text_ref_counts`,
+/// - lookup-only: `id_to_slot`, `style_ids`, `texts`,
 ///   `subtree_cache` (`SESSIONS`), `digest_index`, `quick_index`,
 ///   `LinesOf.map`, `subgrid_origins`, `out_of_flow_cache`, `runs_before`,
 ///   and `V1Source.paths`;
@@ -233,7 +233,6 @@ struct SessionTree {
     styles: Vec<CompiledStyle>,
     style_ids: FxHashMap<u32, usize>,
     texts: FxHashMap<u32, TextBundle>,
-    text_ref_counts: FxHashMap<u32, usize>,
     free_text_refs: Vec<u32>,
     next_text_ref: u32,
     dirty: FxHashSet<usize>,
@@ -257,7 +256,6 @@ impl SessionTree {
             styles: Vec::new(),
             style_ids: FxHashMap::default(),
             texts: FxHashMap::default(),
-            text_ref_counts: FxHashMap::default(),
             free_text_refs: Vec::new(),
             next_text_ref: 0,
             dirty: FxHashSet::default(),
@@ -283,7 +281,6 @@ impl SessionTree {
             styles: Vec::new(),
             style_ids: FxHashMap::with_capacity_and_hasher(map_cap, Default::default()),
             texts: FxHashMap::with_capacity_and_hasher(map_cap, Default::default()),
-            text_ref_counts: FxHashMap::with_capacity_and_hasher(map_cap, Default::default()),
             free_text_refs: Vec::new(),
             next_text_ref: 0,
             dirty: FxHashSet::with_capacity_and_hasher(map_cap, Default::default()),
@@ -309,7 +306,7 @@ impl SessionTree {
                 } else {
                     loop {
                         self.next_text_ref = self.next_text_ref.wrapping_add(1);
-                        if self.next_text_ref != 0 && !self.text_ref_counts.contains_key(&self.next_text_ref) {
+                        if self.next_text_ref != 0 && !self.texts.contains_key(&self.next_text_ref) {
                             break;
                         }
                     }
@@ -318,7 +315,6 @@ impl SessionTree {
             }
         };
         self.texts.insert(id, bundle);
-        self.text_ref_counts.insert(id, 1);
         id
     }
 
@@ -326,13 +322,10 @@ impl SessionTree {
         if id == 0 {
             return;
         }
-        if let Some(count) = self.text_ref_counts.get_mut(&id) {
-            *count = count.saturating_sub(1);
-            if *count == 0 {
-                self.text_ref_counts.remove(&id);
-                self.texts.remove(&id);
-                self.free_text_refs.push(id);
-            }
+        // M476: alloc_text_ref always mints a fresh id per slot, so ref count is always 1 and
+        // the old ref-count map only duplicated texts.keys() presence.
+        if self.texts.remove(&id).is_some() {
+            self.free_text_refs.push(id);
         }
     }
 
@@ -552,9 +545,16 @@ impl SessionTree {
         );
         cache.configure_template(TemplateMode::Off, true);
 
-        let source = AuditSource { tree: self };
-        let (mut out_boxes, cache_out) =
-            run_layout_source(&viewport, source, &self.styles, Some(cache));
+        let (mut out_boxes, cache_out) = {
+            let tree: &SessionTree = &*self;
+            let bundles: Vec<Option<&TextBundle>> = tree
+                .slots
+                .iter()
+                .map(|slot| slot.as_ref().and_then(|node| tree.texts.get(&node.text_ref)))
+                .collect();
+            let source = AuditSource { tree, bundles: &bundles };
+            run_layout_source(&viewport, source, &tree.styles, Some(cache))
+        };
 
         let (
             entries,
@@ -726,16 +726,17 @@ fn push_box_row(
 #[derive(Clone, Copy)]
 struct AuditSource<'a> {
     tree: &'a SessionTree,
+    bundles: &'a [Option<&'a TextBundle>],
 }
 
 impl<'a> AuditSource<'a> {
     /// M363: single out-of-line TextBundle lookup shared by the five
     /// LayoutSource accessors instead of five inlined hash lookups.
+    /// M457 prototype: slot -> bundle pointer table built once per layout pass, so the
+    /// ~3 accessor probes per node are direct indexing instead of HashMap lookups.
     #[inline(never)]
     fn bundle_of(&self, index: usize) -> Option<&'a TextBundle> {
-        let tree = self.tree;
-        let text_ref = tree.slots[index].as_ref().map(|n| n.text_ref).unwrap_or(0);
-        tree.texts.get(&text_ref)
+        self.bundles.get(index).copied().flatten()
     }
 }
 
@@ -1013,7 +1014,12 @@ fn decode_style_typed(r: &mut ByteReader) -> Result<CompiledStyle, ()> {
         return Ok(style);
     }
     let mut arena = String::with_capacity(field_count.saturating_mul(10).max(16));
-    let mut fields: Vec<(u16, StyleRaw)> = Vec::with_capacity(field_count);
+    // M476: decode typed field values straight into stack slots + present mask (no per-style
+    // fields Vec allocation/copy). decode_style_value_arena only yields Span/Null/Num/Bool, so an
+    // early error return cannot leak any initialized slot (no Drop payloads).
+    let mut slots: [std::mem::MaybeUninit<StyleRaw>; STYLE_FIELD_COUNT] =
+        [const { std::mem::MaybeUninit::uninit() }; STYLE_FIELD_COUNT];
+    let mut present = [false; STYLE_FIELD_COUNT];
     let mut last_index: Option<usize> = None;
     for _ in 0..field_count {
         let index = r.varint()? as usize;
@@ -1022,7 +1028,8 @@ fn decode_style_typed(r: &mut ByteReader) -> Result<CompiledStyle, ()> {
         }
         last_index = Some(index);
         let value = decode_style_value_arena(r, &mut arena)?;
-        fields.push((index as u16, value));
+        slots[index].write(value);
+        present[index] = true;
     }
     let extra_count = r.count()?;
     let extras: Vec<(Cow<'static, str>, StyleRaw)> = if extra_count == 0 {
@@ -1030,7 +1037,7 @@ fn decode_style_typed(r: &mut ByteReader) -> Result<CompiledStyle, ()> {
     } else {
         decode_style_extras(r, extra_count, &mut arena)?
     };
-    let style = CompiledStyle::from_typed_entries(arena, fields, extras);
+    let style = CompiledStyle::from_typed_slots(arena, &mut slots, &present, field_count, extras);
     if wire_font_metrics_id != style.font_metrics_id() && !(wire_font_metrics_id == 0 && style.is_empty()) {
         return Err(());
     }
@@ -2022,7 +2029,6 @@ fn build_full_session(
         || !session.roots.is_empty()
         || !session.fixed_slots.is_empty()
         || !session.texts.is_empty()
-        || !session.text_ref_counts.is_empty()
         || !session.free_text_refs.is_empty()
         || !session.dirty.is_empty()
         || !session.force_output.is_empty()
@@ -2040,16 +2046,22 @@ fn build_full_session(
     session.slots.reserve(count);
     session.id_to_slot.reserve(count);
     session.texts.reserve(count);
-    session.text_ref_counts.reserve(count);
     session.live_slots.reserve(count);
 
     let mut parent_of: Vec<u32> = vec![u32::MAX; count];
     for i in 0..count {
         let rec = RecordView { buf: input_bytes, base: i * AUDIT_NODE_STRIDE as usize, aux: aux_bytes };
         let node_id = rec.u32_field(AUDIT_NODE_OFF_NODE_ID);
-        if node_id == 0 || node_id == ROOT_SENTINEL || session.id_to_slot.contains_key(&node_id) {
+        if node_id == 0 || node_id == ROOT_SENTINEL {
             return Err(());
         }
+        // M476: one hash probe per node via entry() instead of contains_key + insert. The vacant
+        // entry is held until after the slot push so duplicate-id rejection keeps the baseline
+        // failure state (first slot kept, duplicate record rejected before push: slot_len == 1).
+        let vacant_slot = match session.id_to_slot.entry(node_id) {
+            std::collections::hash_map::Entry::Occupied(_) => return Err(()),
+            std::collections::hash_map::Entry::Vacant(entry) => entry,
+        };
         let parent_local = rec.i32_field(AUDIT_NODE_OFF_PARENT_LOCAL);
         if parent_local < -1 {
             return Err(());
@@ -2078,7 +2090,7 @@ fn build_full_session(
             first_line: None,
         }));
         let slot = session.slots.len() - 1;
-        session.id_to_slot.insert(node_id, slot);
+        vacant_slot.insert(slot);
     }
 
     // Validate every parent chain terminates at a root (and reject cycles).
@@ -2169,7 +2181,6 @@ fn reset_full_session_cold(session: &mut SessionTree) {
     session.roots.clear();
     session.fixed_slots.clear();
     session.texts.clear();
-    session.text_ref_counts.clear();
     session.free_text_refs.clear();
     session.dirty.clear();
     session.force_output.clear();
@@ -4283,10 +4294,35 @@ mod tests {
         assert_eq!(tree.alloc_text_ref(bundle()), 3);
         let mut wrap = SessionTree::new();
         wrap.next_text_ref = u32::MAX;
-        wrap.text_ref_counts.insert(1, 1);
         wrap.texts.insert(1, TextBundle::default());
         assert_eq!(wrap.alloc_text_ref(bundle()), 2, "wrap skips 0 and the occupied id 1");
         assert_eq!(wrap.alloc_text_ref(bundle()), 3);
+    }
+
+    #[test]
+    fn m476_text_ref_release_idempotent_and_wrap_skips_occupied() {
+        let mut tree = SessionTree::new();
+        let bundle = || TextBundle::default();
+        let id = tree.alloc_text_ref(bundle());
+        assert_eq!(id, 1);
+        assert_eq!(tree.texts.len(), 1);
+        tree.release_text_ref(id);
+        assert!(tree.texts.is_empty());
+        assert_eq!(tree.free_text_refs, vec![1]);
+        tree.release_text_ref(id);
+        assert_eq!(tree.free_text_refs, vec![1], "double release must not push the id twice");
+        tree.release_text_ref(0);
+        assert_eq!(tree.free_text_refs, vec![1], "id 0 is ignored");
+        assert_eq!(tree.alloc_text_ref(bundle()), 1, "released id is reused first");
+
+        let mut wrap = SessionTree::new();
+        wrap.next_text_ref = u32::MAX;
+        wrap.texts.insert(1, TextBundle::default());
+        wrap.texts.insert(2, TextBundle::default());
+        assert_eq!(wrap.alloc_text_ref(bundle()), 3, "wrap skips 0 and occupied ids 1 and 2");
+        assert_eq!(wrap.texts.len(), 3);
+        assert!(wrap.texts.contains_key(&3));
+        assert!(wrap.free_text_refs.is_empty());
     }
 
     #[test]
@@ -4308,13 +4344,13 @@ mod tests {
             first_line: None,
         }));
         {
-            let src = AuditSource { tree: &tree };
+            let src = AuditSource { tree: &tree, bundles: &[] };
             assert_eq!(src.tag_flags(0), TAG_BUTTON | TAG_INPUT | TAG_SELECT | TAG_TEXTAREA | TAG_BR);
             assert_eq!(src.tag(0), "");
         }
         tree.slots.push(None);
         {
-            let src = AuditSource { tree: &tree };
+            let src = AuditSource { tree: &tree, bundles: &[] };
             assert_eq!(src.tag_flags(1), 0, "empty slot has neutral flags");
             assert_eq!(src.tag(1), "");
         }
@@ -4327,7 +4363,7 @@ mod tests {
             (0u8, ""),
         ] {
             tree.slots[0].as_mut().unwrap().tag_flags = flag;
-            let src = AuditSource { tree: &tree };
+            let src = AuditSource { tree: &tree, bundles: &[] };
             assert_eq!(src.tag_flags(0), flag);
             assert_eq!(src.tag(0), name);
         }
@@ -4343,7 +4379,6 @@ mod tests {
         tree.roots.push(0);
         tree.fixed_slots.push(0);
         tree.texts.insert(1, TextBundle::default());
-        tree.text_ref_counts.insert(1, 1);
         tree.free_text_refs.push(9);
         tree.dirty.insert(0);
         tree.force_output.insert(0);
@@ -4356,7 +4391,6 @@ mod tests {
         assert!(tree.roots.is_empty());
         assert!(tree.fixed_slots.is_empty());
         assert!(tree.texts.is_empty());
-        assert!(tree.text_ref_counts.is_empty());
         assert!(tree.free_text_refs.is_empty());
         assert!(tree.dirty.is_empty());
         assert!(tree.force_output.is_empty());
@@ -4402,7 +4436,6 @@ mod tests {
         assert_eq!(reused.roots, vec![0]);
         assert_eq!(reused.id_to_slot.len(), 1);
         assert_eq!(reused.texts.len(), 1);
-        assert_eq!(reused.text_ref_counts.len(), 1);
         assert_eq!(reused.next_text_ref, 1, "text refs restart after reset");
     }
 }

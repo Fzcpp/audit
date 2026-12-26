@@ -499,7 +499,7 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
                     self.block_fill(cell.node, content_x, content_y, inner_w, inner_h, cell_font, base, &[]).0
                 };
                 let align = style_value.keyword("verticalAlign", "baseline");
-                let has_text = !self.nodes.text(cell.node).trim().is_empty();
+                let has_text = !style::trim_ws(self.nodes.text(cell.node)).is_empty();
                 let offset = match align {
                     "middle" => (inner_h - used) / 2.0,
                     "bottom" => inner_h - used,

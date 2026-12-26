@@ -53,7 +53,7 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
         let margin = self.margin_edges(index, &style_value, containing_width, font_size);
         let padding = self.padding_edges(index, &style_value, containing_width, font_size);
         let border = self.border_edges(index, &style_value, containing_width, font_size);
-        if border.top > 0.0 || padding.top > 0.0 || !self.nodes.text(index).trim().is_empty()
+        if border.top > 0.0 || padding.top > 0.0 || !style::trim_ws(self.nodes.text(index)).is_empty()
             || if crate::layout::WASM_BODY4_FAST { self.is_bfc_root_with_style(index, style_value) } else { self.is_bfc_root(index) }
         {
             return margin.top;
@@ -358,7 +358,7 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
             if is_flex_container || is_table_container || is_grid_container {
                 None
             } else {
-                Some(!self.nodes.text(index).trim().is_empty())
+                Some(!style::trim_ws(self.nodes.text(index)).is_empty())
             }
         } else {
             None
@@ -420,10 +420,10 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
             let has_text = if crate::layout::WASM_BODY5_FAST {
                 match self_text_early {
                     Some(value) => value,
-                    None => !self.nodes.text(index).trim().is_empty(),
+                    None => !style::trim_ws(self.nodes.text(index)).is_empty(),
                 }
             } else {
-                !self.nodes.text(index).trim().is_empty()
+                !style::trim_ws(self.nodes.text(index)).is_empty()
             };
             let text_h = if has_text {
                 if crate::layout::WASM_BODY6_FAST { self.line_height_of_for_style(index, style_value, font_size) } else { self.line_height_of(index, font_size) }
@@ -719,9 +719,9 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
             return (content_w, None);
         }
         let mut parts = ratio_text.split('/');
-        let rw = crate::layout::numparse::parse_f32(parts.next().unwrap_or("").trim()).unwrap_or(0.0);
+        let rw = crate::layout::numparse::parse_f32(style::trim_ws(parts.next().unwrap_or(""))).unwrap_or(0.0);
         let rh = match parts.next() {
-            Some(value) => crate::layout::numparse::parse_f32(value.trim()).unwrap_or(0.0),
+            Some(value) => crate::layout::numparse::parse_f32(style::trim_ws(value)).unwrap_or(0.0),
             None => 1.0,
         };
         let mut content_w = content_w;

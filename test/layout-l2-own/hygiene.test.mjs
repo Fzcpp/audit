@@ -782,6 +782,42 @@ test('⑥ own kernel wasm budget + structural invariants (M267..M469 provenance;
   // captured on the M458 baseline (527,790 B / bfecf8a8...c5292b) pass on both;
   // cargo test --offline --locked 82 passed / 0 failed (79 + 3 new m469_*).
   // Touched codesize is not converted to browser latency.
+  // M476 (exec/alloc hot-path optimizations P1+P2c+P3+P4 from the M457 survey,
+  // re-applied on the M469 base): style.rs trim_ws gains an O(1) both-end ASCII
+  // early-out, length/resolved_single share *_trimmed helpers, resolved adds
+  // empty + fast_int fast paths, layout/*.rs + style.rs .trim() -> trim_ws (62
+  // sites), font_size_for skips resolved_px for styles with no fontSize field;
+  // decode_style_typed writes field values into MaybeUninit<StyleRaw> stack
+  // slots + [bool; FIELD_COUNT] present mask consumed by
+  // CompiledStyle::from_typed_slots (assume_init_read invariant documented +
+  // debug_assert present count); AuditSource::bundle_of reads a per-layout-pass
+  // slot -> TextBundle pointer table built in layout_and_write; the redundant
+  // text_ref_counts map is removed (each text ref is slot-exclusive) and
+  // build_full_session uses a single VacantEntry id_to_slot probe that preserves
+  // the duplicate-id failure state (slot_len == 1). Artifact 519,915 -> 518,217
+  // B (-1,698 B, under the unchanged 584,723 B budget; P1+P2c+P4 without P3 was
+  // 517,576 B / 60a58f56...8555b, P3 adds +641 B); two fresh offline --locked
+  // rebuilds in separate empty CARGO_TARGET_DIRs byte-identical sha256
+  // 39ef058859c19d9b259db12038fd135207ff7dc5d2a4f606b18885825a5cc6f0; exports 23 /
+  // imports 0 unchanged. 241-box computeKernelBoxReport hash 8f3ea1b6...fb83 (29
+  // handles, 194 bytes) and 241-row SoA hash 96691f21...cbbd unchanged across
+  // cold mount, warm FULL loop, and fresh wasm instances; trim/resolved/fontSize
+  // fixture (3 frames + remount) hashes captured on the M469 baseline pass;
+  // cargo test --offline --locked 84 passed / 0 failed (82 + 2 new m476_* tests
+  // in style.rs / audit_abi.rs); new
+  // test/layout-l2-own/m476-exec-alloc-hot-path.test.mjs (5 tests: budget +
+  // structure, source contract, mutation teeth, 241-node three paths, trim
+  // fixture). Directed Node suite (layout-l2-own/kernel/mountir-kernel/smoke,
+  // --test-concurrency=1) 581 tests / 578 pass / 0 fail / 3 skipped exit 0.
+  // Same-process paired Node exec-only benchmark (Node v24.15.0,
+  // eager no-tier, 6 rounds x 60 cold / 160 warm FULL iters, 241-node fixture):
+  // final vs M469 baseline cold paired median 0.8937 [0.8826, 0.9015], warm
+  // 0.8648 [0.8616, 0.8747]; P1+P2c+P4 alone cold 0.8992 [0.8959, 0.9132] / warm
+  // 0.8876 [0.8752, 0.9016]; P3 incremental vs P1+P2c+P4 cold 0.9802 [0.9733,
+  // 1.0001] / warm 0.9892 [0.9883, 1.0135] (second 3-arm matrix: cold 0.9740
+  // [0.9554, 0.9842], warm 0.9866 [0.9831, 0.9988]). Absolute ms are not
+  // comparable across sessions; touched codesize is not converted to browser
+  // latency and browser/device gains are unverified.
   // M429 budget-only policy: no exact size/sha pin. Provenance of the committed
   // dist artifact at the M429 baseline (for reviewers rebuilding in a clean
   // CARGO_TARGET_DIR and comparing against dist directly): 525,926 B,

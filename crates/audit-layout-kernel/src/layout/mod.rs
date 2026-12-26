@@ -189,26 +189,26 @@ fn cached_length(raw: &str) -> CachedLength {
 #[inline(never)]
 fn cached_length_suffix(raw: &str) -> CachedLength {
     if let Some(number) = raw.strip_suffix('%') {
-        return match crate::layout::numparse::parse_f32(number.trim()) {
+        return match crate::layout::numparse::parse_f32(style::trim_ws(number)) {
             Ok(value) => CachedLength::Percent(value),
             Err(_) => CachedLength::Dynamic,
         };
     }
     // 与 style::resolved_single 的判定顺序一致：rem 必须先于 em。
     if let Some(number) = raw.strip_suffix("rem") {
-        return match crate::layout::numparse::parse_f32(number.trim()) {
+        return match crate::layout::numparse::parse_f32(style::trim_ws(number)) {
             Ok(value) => CachedLength::Rem(value),
             Err(_) => CachedLength::Dynamic,
         };
     }
     if let Some(number) = raw.strip_suffix("ch") {
-        return match crate::layout::numparse::parse_f32(number.trim()) {
+        return match crate::layout::numparse::parse_f32(style::trim_ws(number)) {
             Ok(value) => CachedLength::Ch(value),
             Err(_) => CachedLength::Dynamic,
         };
     }
     if let Some(number) = raw.strip_suffix("em") {
-        return match crate::layout::numparse::parse_f32(number.trim()) {
+        return match crate::layout::numparse::parse_f32(style::trim_ws(number)) {
             Ok(value) => CachedLength::Em(value),
             Err(_) => CachedLength::Dynamic,
         };

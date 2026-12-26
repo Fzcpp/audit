@@ -251,7 +251,7 @@ fn wrap_anon_lines(anon: &AnonText, max_width: f32, nowrap: bool, preserve: bool
 pub(super) fn flex_content_min_width<'a, S: LayoutSource<'a>>(engine: &Engine<'a, S>, index: usize, containing_width: f32, font: f32) -> f32 {
     let font_size = engine.font_size_of(index, font);
     let mut widest = 0.0f32;
-    if !engine.nodes.text(index).trim().is_empty() {
+    if !style::trim_ws(engine.nodes.text(index)).is_empty() {
         if let Some(metrics) = engine.nodes.text_metrics(index) {
             widest = widest.max(metrics.width);
         }
@@ -715,7 +715,7 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
                 if row_axis { kid_style.height_len(cross_basis, kid_font) } else { kid_style.width_len(cross_basis, kid_font) }
             } else if crate::layout::WASM_BODY5_FAST {
                 kid_style.length_key(cross_key, cross_basis, kid_font)
-            } else if cross_raw.trim() == "auto" {
+            } else if style::trim_ws(cross_raw) == "auto" {
                 None
             } else {
                 style::resolved(&cross_raw, cross_basis, kid_font, kid_ch)
