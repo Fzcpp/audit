@@ -52,12 +52,18 @@ pub(super) fn push_unit(
         // A space inside a text run is still part of that run's inline box. Using
         // the container strut here made whitespace carry the parent's half-leading
         // instead of the run's (normal line-height mixed-size rows grew 3px).
-        unit.line_metrics = Some((unit.ascent, unit.descent));
-        if let Some(first) = unit.first.as_mut() {
-            first.line_metrics = Some((first.ascent, first.descent));
-        }
+        mark_space_unit(&mut unit);
     }
     items.push(unit);
+}
+
+/// M408：空白单元的 line_metrics 回填冷路径助手（241-node 场景文本无空白）。
+#[inline(never)]
+fn mark_space_unit(unit: &mut InlineItem) {
+    unit.line_metrics = Some((unit.ascent, unit.descent));
+    if let Some(first) = unit.first.as_mut() {
+        first.line_metrics = Some((first.ascent, first.descent));
+    }
 }
 
 impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
@@ -136,16 +142,20 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
         }
     }
 
+    /// M408：line-height:normal 的 primary font strut（绝对 lineHeight 冷路径）。
+    #[inline(never)]
+    fn strut_of_normal(&self, index: usize) -> Option<(f32, f32)> {
+        let metrics = self.nodes.font_metrics(index)?;
+        let natural = metrics.primary_normal_line_height.filter(|value| *value > 0.0)?;
+        let ascent = metrics.primary_line_ascent.unwrap_or(metrics.ascent);
+        if ascent > 0.0 { Some((ascent, natural - ascent)) } else { None }
+    }
+
     pub(super) fn strut_of_for_style(&self, index: usize, style_value: &CompiledStyle, line_height: f32, kind: LineHeightKind) -> (f32, f32) {
         let raw = if crate::layout::WASM_BODY6_FAST { "" } else { style_value.get(Field::LineHeight) };
         if matches!(kind, LineHeightKind::Normal) {
-            if let Some(metrics) = self.nodes.font_metrics(index) {
-                if let Some(natural) = metrics.primary_normal_line_height.filter(|value| *value > 0.0) {
-                    let ascent = metrics.primary_line_ascent.unwrap_or(metrics.ascent);
-                    if ascent > 0.0 {
-                        return (ascent, natural - ascent);
-                    }
-                }
+            if let Some(pair) = self.strut_of_normal(index) {
+                return pair;
             }
         }
         let (ascent, descent) = match self.nodes.font_metrics(index) {
