@@ -5,12 +5,16 @@
 // What this runner does
 // ---------------------
 // For each requested game (default M2 preferred: clash-royale + boxhead) it
-// runs the SAME M310 declared trajectory (tools/m2/trajectories.mjs, optionally
-// extended per game) on TWO arms in STRICT ABBA order:
+// runs the SAME declared trajectory on TWO arms in STRICT ABBA order:
 //     native -> opt-in -> opt-in-again -> native-again
 //   - native / native-again : plain Chromium DOM (Oracle; determinism pass)
 //   - opt-in / opt-in-again : original page + audit bundle injected with
 //     page.addInitScript BEFORE game scripts (never edits game source)
+// M392: default specs use the M372 sweep-safe trajectories (getSweepSteps via
+// buildSweepGameSpec): boxhead waits for any declared adaptive-quality tier
+// width, crossy-road ends on the paused #pause overlay without clicking
+// #pause-exit. buildGameSpec keeps the shared M310 GAME_STEPS contract intact
+// for M310 callers; injected gameSpecs and the formal path are untouched.
 // Every arm gets a FRESH browser context (browser.newContext -> newPage ->
 // close), the symmetric event tap + snapshot init scripts and the M301/M310
 // settle-wait / seek-infinite waits from tools/m2/settle-wait.mjs. The only
@@ -94,6 +98,7 @@ import {
   GAME_ENTRY,
   GAME_GENERIC_SELECTORS,
   getGameSteps,
+  getSweepSteps,
   getGameProbes,
   assertValidSteps,
 } from './trajectories.mjs';
@@ -698,14 +703,21 @@ export function normalizeGameIds(raw, fallback = DEFAULT_GAMES) {
   return out;
 }
 
-// Reuse M310 trajectories verbatim; optional extra steps are appended and the
-// combined list is validated with the shared assertValidSteps guard.
-export function buildGameSpec(gameId, options = {}) {
-  const opts = isObjectRecord(options) ? options : {};
+// M392: buildGameSpec keeps the shared M310 GAME_STEPS contract verbatim
+// (getGameSteps; used by M310 callers and formal-window-drivers.mjs for
+// entry/readySelector). The runner's own default specs go through
+// buildSweepGameSpec below, which uses the M372 sweep-safe trajectories
+// (getSweepSteps): boxhead waits for any declared adaptive-quality tier width
+// instead of tier0-only #stage[width="390"], and crossy-road ends on the
+// paused #pause overlay without clicking standalone #pause-exit.
+function assertLocalDualGame(gameId) {
   if (!M2_GAMES.includes(gameId)) {
     throw new Error(`Unsupported local dual-run game ${gameId} (supported: ${M2_GAMES.join(', ')})`);
   }
-  const baseSteps = getGameSteps(gameId);
+}
+
+function buildLocalDualGameSpec(gameId, options, baseSteps) {
+  const opts = isObjectRecord(options) ? options : {};
   const extraAll = ownProp(opts, 'extraSteps');
   const extra = isObjectRecord(extraAll) ? ownProp(extraAll, gameId) : undefined;
   const steps = Array.isArray(extra) ? [...baseSteps, ...extra] : baseSteps.slice();
@@ -725,6 +737,22 @@ export function buildGameSpec(gameId, options = {}) {
     baseStepCount: baseSteps.length,
     extendedStepCount: steps.length,
   });
+}
+
+// Reuse M310 trajectories verbatim; optional extra steps are appended and the
+// combined list is validated with the shared assertValidSteps guard.
+export function buildGameSpec(gameId, options = {}) {
+  assertLocalDualGame(gameId);
+  return buildLocalDualGameSpec(gameId, options, getGameSteps(gameId));
+}
+
+// M392: sweep-safe default spec for runLocalDualRun/resolveGameSpecs. Same
+// shape and validation as buildGameSpec, but base steps come from the M372
+// getSweepSteps table so local/headless Chrome does not hit boxhead's tier0
+// stage-lock timeout or crossy-road's standalone #pause-exit navigation.
+export function buildSweepGameSpec(gameId, options = {}) {
+  assertLocalDualGame(gameId);
+  return buildLocalDualGameSpec(gameId, options, getSweepSteps(gameId));
 }
 
 function validateInjectedSpec(spec, index) {
@@ -776,7 +804,10 @@ function resolveGameSpecs(opts, games) {
     const extraSteps = ownProp(opts, 'extraSteps');
     const readySelectors = ownProp(opts, 'readySelectors');
     const screenSelectors = ownProp(opts, 'screenSelectors');
-    specs = games.map((id) => buildGameSpec(id, { extraSteps, readySelectors, screenSelectors }));
+    // M392: default local-dual-run specs use the M372 sweep-safe trajectories
+    // (getSweepSteps), matching the M364/M385 formal sweep driver. buildGameSpec
+    // keeps the shared M310 GAME_STEPS contract for M310 callers.
+    specs = games.map((id) => buildSweepGameSpec(id, { extraSteps, readySelectors, screenSelectors }));
   }
   const byId = new Map();
   for (const spec of specs) {
