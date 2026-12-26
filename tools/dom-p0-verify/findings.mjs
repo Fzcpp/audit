@@ -5,6 +5,10 @@
 //  - Route descriptions (reconcile vs bridge fallback) are derived from each case's
 //    actual recorded `innerHTMLRoutes` / bridge diagnostics in the run — never hardcoded
 //    claims like "bridge-over-dom-adapter uses native innerHTML and therefore passes".
+//  - Arm semantics for the M348-related rules (D-ATTR-01 / D-CL-01): a hit on
+//    `pure-js-bridge-core` is an M348/post-M348 regression probe; a hit only on
+//    `bridge-over-dom-adapter` is a pre-existing native-DOM storage-adapter
+//    residual (M365 finding) and must not be titled as a pure-js regression.
 //  - Any remaining mismatch not matched by a specific catalog rule goes into a neutral
 //    residual bucket (omitted entirely when empty), whose text describes only observed facts.
 
@@ -97,14 +101,27 @@ const RULES = [
   },
   {
     id: 'D-ATTR-01',
-    title: '同值写入 / classList update steps 未到达宿主存储或未投递 MutationObserver 属性记录（M348 修复后回归）',
+    title: '同值写入 / classList update steps 未到达宿主存储或未投递 MutationObserver 属性记录（pure-js 臂命中=M348/M348 后回归；仅 dom-adapter 臂命中=原生 DOM 存储适配层既有残余）',
     severity: 'P2',
-    location: 'audit/src/dom-bridge/value-guards.mjs（setAttributeGuarded / removeAttributeGuarded / createGuardedClassList / applyAttributeDiff 的宿主存储写回）与 audit/tools/dom-p0-verify/pure-mo.mjs（同值写入与 class 记录投递）',
+    location: 'audit/src/dom-bridge/value-guards.mjs（setAttributeGuarded / removeAttributeGuarded / createGuardedClassList / applyAttributeDiff 的宿主存储写回）与 audit/tools/dom-p0-verify/pure-mo.mjs（同值写入与 class 记录投递，pure-js 臂）；audit/tools/dom-p0-verify/dom-storage-adapter.mjs 与 bridge-backends.mjs（原生 DOM 存储/原生 MutationObserver 路径，bridge-over-dom-adapter 臂）',
     match: (m) => ['ds-014', 'cl-005', 'cl-006', 'cl-007', 'cl-008', 'cl-012', 'cl-013', 'attr-002', 'attr-013', 'attr-015', 'attr-016', 'geo-008'].includes(m.caseId),
-    explain: (armModes) => ({
-      rootCause: 'Chrome DOM 规范规定：即便 `setAttribute("title","same")` 与当前值相同、`classList.add` 添加已存在的类、`applyAttributeDiff` 写同值属性，Chrome **仍会**投递 `MutationObserver` attributes 记录（oldValue 为操作前的原始属性串）；DOMTokenList update steps 则当 class 属性存在或 token 集合非空时投递一条 attributes 记录，两者都不存在时 update steps 早退不投递任何记录。M348 已让桥对齐该语义：`value-guards` 在同值 `setAttribute` / classList update steps 时仍写宿主存储（`attrs`/`_id`/`_classAttr`），同时保持 `changed:false` / `dirty:\'none\'` / 不调 `markDirty`/`recordMutation`、不重载图片的短路契约；`pure-mo` 由宿主存储写入产生记录，并把一次受守卫 class 调用内的中间写入合并为单条记录。若该规则再次命中，说明同值宿主存储写回或 pure-mo 投递发生了回归（DOM 终值仍一致、仅 MO 批次/oldValue 不一致）。注：在 ' + armModes.join('、') + ' 臂上均观测到该差异。',
-      suggestedFix: '检查 `value-guards` 同值分支是否仍调用宿主存储写入（`applyAttributeValue` / `_classAttr` 写回）并保持 `unchangedResult(\'same-value\')` 短路（不新增 dirty/mutation 钩子）；检查 `attr-013` 的 `_id` wrapId、`applyAttributeDiff` 同值键写回与 `pure-mo` 的 class 记录合并作用域（`__runClassRecordScope`）是否被破坏。不要回退到「同值完全不写宿主存储」的旧纯短路语义。',
-    }),
+    explain: (armModes) => {
+      const hasPure = armModes.includes('pure-js-bridge-core');
+      const hasDom = armModes.includes('bridge-over-dom-adapter');
+      const armSemantics = hasPure && hasDom
+        ? '纯 JS 臂命中 = M348/M348 后回归探测（同值宿主存储写回或 pure-mo 投递被破坏）；DOM 存储适配臂同时命中同样先按共享桥语义排查，再看原生 DOM 存储适配层的记录批次。'
+        : hasPure
+          ? '本轮仅纯 JS 臂（`pure-js-bridge-core`）命中：这是 M348/M348 后回归探测——说明同值宿主存储写回或 pure-mo 投递被破坏（DOM 终值仍一致、仅 MO 批次/oldValue 不一致），按下方纯 JS 路径排查。'
+          : '本轮仅原生 DOM 存储适配臂（`bridge-over-dom-adapter`）命中、纯 JS 臂通过：这是原生 DOM 存储适配层既有残余（class 单条记录/重复 MO 批次与宿主存储代理到真实 DOM 属性/MutationObserver 的交互），延续 M365 远程 Chromium 140 重跑后纯 JS 146/146、DOM 适配臂残余的口径——不宣称 pure-js 回归；具体是 class 原文/单条记录、重复 MO 批次还是原生 DOM 存储代理细节，以逐条真实 diff 为准，单独排查 `dom-storage-adapter` / `bridge-backends` 原生 DOM 路径。';
+      const suggestedFix = hasPure
+        ? '【pure-js 臂】检查 `value-guards` 同值分支是否仍调用宿主存储写入（`applyAttributeValue` / `_classAttr` 写回）并保持 `unchangedResult(\'same-value\')` 短路（不新增 dirty/mutation 钩子）；检查 `attr-013` 的 `_id` wrapId、`applyAttributeDiff` 同值键写回与 `pure-mo` 的 class 记录合并作用域（`__runClassRecordScope`）是否被破坏。不要回退到「同值完全不写宿主存储」的旧纯短路语义。'
+          + (hasDom ? '【dom-adapter 臂】同时按原生 DOM 存储适配层既有残余排查：核对 `dom-storage-adapter` 的 `attrs`/`_classes` 代理与 class 批量影子集合、`bridge-backends` 原生 DOM 写回与原生 MutationObserver 记录批次，不要把 DOM 适配臂残余误判为 pure-js 的 M348 回归。' : '')
+        : '【dom-adapter 臂既有残余，纯 JS 臂已通过】不要按 pure-js 回归处理；单独排查 `tools/dom-p0-verify/dom-storage-adapter.mjs`（`attrs`/`_classes` 代理到真实 DOM、class 批量影子集合与 flushClassBatch）与 `bridge-backends.mjs` 的原生 DOM 写入/原生 MutationObserver 记录路径：核对同值写入与 classList update steps 在原生存储上是否仍产生与 Chrome 一致的单条记录/oldValue，重点看重复 MO 批次与 class 记录合并（单条 class 记录）细节。共享桥语义以 pure-js 臂通过为准，不回退「同值完全不写宿主存储」的旧纯短路语义。';
+      return {
+        rootCause: 'Chrome DOM 规范规定：即便 `setAttribute("title","same")` 与当前值相同、`classList.add` 添加已存在的类、`applyAttributeDiff` 写同值属性，Chrome **仍会**投递 `MutationObserver` attributes 记录（oldValue 为操作前的原始属性串）；DOMTokenList update steps 则当 class 属性存在或 token 集合非空时投递一条 attributes 记录，两者都不存在时 update steps 早退不投递任何记录。M348 已让桥对齐该语义：`value-guards` 在同值 `setAttribute` / classList update steps 时仍写宿主存储（`attrs`/`_id`/`_classAttr`），同时保持 `changed:false` / `dirty:\'none\'` / 不调 `markDirty`/`recordMutation`、不重载图片的短路契约；`pure-mo` 由宿主存储写入产生记录，并把一次受守卫 class 调用内的中间写入合并为单条记录。—— ' + armSemantics + ' 本轮实际受影响臂：' + armModes.join('、') + '。',
+        suggestedFix,
+      };
+    },
   },
   {
     id: 'D-ATTR-02',
@@ -119,14 +136,27 @@ const RULES = [
   },
   {
     id: 'D-CL-01',
-    title: 'class 属性原文与 classList token 模型不对齐（M348 修复后回归：getAttribute/outerHTML 丢原文或 classList 误去重/误保留重复）',
+    title: 'class 属性原文与 classList token 模型不对齐（pure-js 臂命中=M348/M348 后回归：getAttribute/outerHTML 丢原文或误去重/误保留重复；仅 dom-adapter 臂命中=原生 DOM 存储适配层 class 原文既有残余）',
     severity: 'P2',
-    location: 'audit/src/dom-bridge/value-guards.mjs（setAttributeGuarded / removeAttributeGuarded / createGuardedClassList 的 `_classAttr` 原文写回）与 audit/tools/dom-p0-verify/{host-adapter,serializer,pure-mo,bridge-backends}.mjs（`_classAttr` 原文存储/读回/序列化/MO 记录）',
+    location: 'audit/src/dom-bridge/value-guards.mjs（setAttributeGuarded / removeAttributeGuarded / createGuardedClassList 的 `_classAttr` 原文写回）与 audit/tools/dom-p0-verify/{host-adapter,serializer,pure-mo}.mjs（`_classAttr` 原文存储/读回/序列化/MO 记录，pure-js 臂）；audit/tools/dom-p0-verify/{dom-storage-adapter,bridge-backends}.mjs（原生 DOM `classList`/`className` 存储与 `readClassName`/`attributesOf` 读回，bridge-over-dom-adapter 臂）',
     match: (m) => ['cl-004', 'cl-014', 'cl-017'].includes(m.caseId),
-    explain: () => ({
-      rootCause: 'Chrome 中 `class` 是普通字符串内容属性：`setAttribute("class", " b  a b ")` 后 `getAttribute("class")`/`className` 保留字面 `" b  a b "`（`classList` token 集合另算为去重有序的 `["b","a"]`）；`classList` 的 DOMTokenList update steps 会把 `class` 重写为 token 序列串（`"b a"`）；`outerHTML`/属性快照只折叠 HTML 空白、不去重（`"b a b"`）。M348 宿主模型：声明 own `_classAttr` 字段的宿主（`MemoryUINode`，`undefined` = 属性不存在）保存原始赋值串，`_classes` 仍是去重有序 token Set 且 `attrs.class` 仍缺席；序列化读原文折叠空白不去重，无原文时回退 `_classes`。若该规则再次命中，说明 `_classAttr` 原文写回/读回或序列化被改回旧的 Set-only 压平模型。',
-      suggestedFix: '确认守卫写入路径（setAttributeGuarded / removeAttributeGuarded / createGuardedClassList）每次受守卫调用只写一次 `_classAttr`（`setAttribute` 写原串、`removeAttribute` 清为 undefined、classList update steps 写 token 序列串）；确认 `host-adapter` 的 getAttribute/className/hasAttribute/getAttributeNames 与 `bridge-backends.readClassName/attributesOf`、`serializer` 原文读回与空白折叠不去重语义未被破坏。',
-    }),
+    explain: (armModes) => {
+      const hasPure = armModes.includes('pure-js-bridge-core');
+      const hasDom = armModes.includes('bridge-over-dom-adapter');
+      const armSemantics = hasPure && hasDom
+        ? '纯 JS 臂命中 = M348/M348 后回归探测（`_classAttr` 原文写回/读回或序列化被改回 Set-only 压平）；DOM 存储适配臂同时命中同样先按共享桥语义排查，再看原生 DOM 存储适配层的 class 原文存储与读回。'
+        : hasPure
+          ? '本轮仅纯 JS 臂（`pure-js-bridge-core`）命中：这是 M348/M348 后回归探测——说明 `_classAttr` 原文写回/读回或序列化被改回旧的 Set-only 压平模型，按下方纯 JS 路径排查。'
+          : '本轮仅原生 DOM 存储适配臂（`bridge-over-dom-adapter`）命中、纯 JS 臂通过：这是原生 DOM 存储适配层既有残余（真实 DOM 的 `classList`/`className` 存储与 `dom-storage-adapter`/`bridge-backends` 读回路径的交互），延续 M365 远程 Chromium 140 重跑后纯 JS 146/146、DOM 适配臂残余的口径——不宣称 pure-js 回归；具体是 class 原文被真实 DOMTokenList 重写、重复 token 被真实存储去重还是读回归一差异，以逐条真实 diff 为准，单独排查 `dom-storage-adapter` / `bridge-backends` 原生 DOM 路径。';
+      const suggestedFix = hasPure
+        ? '【pure-js 臂】确认守卫写入路径（setAttributeGuarded / removeAttributeGuarded / createGuardedClassList）每次受守卫调用只写一次 `_classAttr`（`setAttribute` 写原串、`removeAttribute` 清为 undefined、classList update steps 写 token 序列串）；确认 `host-adapter` 的 getAttribute/className/hasAttribute/getAttributeNames 与 `bridge-backends.readClassName/attributesOf`、`serializer` 原文读回与空白折叠不去重语义未被破坏。'
+          + (hasDom ? '【dom-adapter 臂】同时按原生 DOM 存储适配层既有残余排查：核对真实 DOM `className`/`classList` 与 `dom-storage-adapter` 的 `_classes` 代理/class 批量影子集合、`bridge-backends.readClassName/attributesOf` 的原生读回路径，不要把 DOM 适配臂残余误判为 pure-js 的 M348 回归。' : '')
+        : '【dom-adapter 臂既有残余，纯 JS 臂已通过】不要按 pure-js 回归处理；单独排查 `tools/dom-p0-verify/dom-storage-adapter.mjs`（`_classes` 代理到真实 `element.classList`、class 批量影子集合/flush 与 `attrs.class` 代理）与 `bridge-backends.mjs` 的 `readClassName`/`attributesOf` 原生 DOM 读回路径：核对 class 原文在真实存储层是否被 DOMTokenList update steps 重写或归一。共享桥的 `_classAttr` 原文模型以 pure-js 臂通过为准。';
+      return {
+        rootCause: 'Chrome 中 `class` 是普通字符串内容属性：`setAttribute("class", " b  a b ")` 后 `getAttribute("class")`/`className` 保留字面 `" b  a b "`（`classList` token 集合另算为去重有序的 `["b","a"]`）；`classList` 的 DOMTokenList update steps 会把 `class` 重写为 token 序列串（`"b a"`）；`outerHTML`/属性快照只折叠 HTML 空白、不去重（`"b a b"`）。M348 宿主模型：声明 own `_classAttr` 字段的宿主（`MemoryUINode`，`undefined` = 属性不存在）保存原始赋值串，`_classes` 仍是去重有序 token Set 且 `attrs.class` 仍缺席；序列化读原文折叠空白不去重，无原文时回退 `_classes`。—— ' + armSemantics + ' 本轮实际受影响臂：' + armModes.join('、') + '。',
+        suggestedFix,
+      };
+    },
   },
   {
     id: 'D-HTML-01',
@@ -174,14 +204,24 @@ const RULES = [
   },
   {
     id: 'D-HTML-05',
-    title: 'innerHTML 拦截器直接写 style._values 再经 CSSOM 重序列化时给 url() 值额外加上引号（bridge-over-dom-adapter 存储适配层交互）',
+    title: 'innerHTML 拦截器直接写 style._values 再经 CSSOM 重序列化时给 url() 值额外加上引号（bridge-over-dom-adapter 存储适配层既有残余；pure-js 臂命中须单独定性）',
     severity: 'P2（DOM 存储适配层交互差异）',
-    location: 'innerhtml-bridge.mjs applyVirtualPlanOps/updateAttr → setAttributeGuarded（attrs.style 保存原字符串）+ 桥材料化对 target.style._values 写入与宿主 DOM CSSOM setProperty 同步的组合路径',
+    location: 'innerhtml-bridge.mjs applyVirtualPlanOps/updateAttr → setAttributeGuarded（attrs.style 保存原字符串）+ 桥材料化对 target.style._values 写入与宿主 DOM CSSOM setProperty 同步的组合路径；audit/tools/dom-p0-verify/dom-storage-adapter.mjs（原生 DOM CSSOM 存储）与 bridge-backends.mjs（原生 DOM 路径）',
     match: (m) => m.caseId === 'html-026',
-    explain: () => ({
-      rootCause: '本用例在 `bridge-over-dom-adapter` 臂失败、`pure-js-bridge-core` 臂通过（见上方受影响臂与对列表）。步骤写入 `<div id="bg" style="background-image:url(data:image/png;base64,AAAA);width:20px">`：Chrome 原生 `setAttribute("style", ...)` 保留 `style` 属性原文（`background-image:url(data:image/png;base64,AAAA);width:20px`）；而在 bridge-over-dom-adapter 中，桥材料化先把 `attrs.style` 写原串，随后 interceptor 的 style 同步路径又把值经 `style.setProperty` 写回 DOM CSSOM，CSSOM 序列化自动把 `url(...)` 规范成 `url("...")`（并在 outerHTML 中再转义引号为 `&quot;`），导致 `getAttribute("style")` 与 `innerHTML`/`outerHTML` 中的 `style="..."` 字符串与输入原文出现引号差异（URL 实际语义未变、纯 JS 序列化无此差异）。',
-      suggestedFix: '这是 bridge-over-dom-adapter 材料化对 DOM CSSOM 双写（先 setAttribute style 再逐 prop setProperty）引起的适配层序列化差异；桥接宿主若直接写 `style` 字符串一次即可保留原文，或对含 `url(...)` 内联样式保持单次原子写入避免 CSSOM 重格式化。',
-    }),
+    explain: (armModes) => {
+      const hasPure = armModes.includes('pure-js-bridge-core');
+      const hasDom = armModes.includes('bridge-over-dom-adapter');
+      const armSemantics = hasPure
+        ? '本轮包含纯 JS 臂（`pure-js-bridge-core`）命中：纯 JS 臂没有原生 CSSOM 存储，url() 引号差异不能直接归因于 CSSOM 重序列化，须以本条逐条真实 diff 单独定性（先排除纯 JS 序列化/属性快照写回问题），不得沿用「DOM 存储适配层交互」结论覆盖纯 JS 命中。'
+        : '本轮仅原生 DOM 存储适配臂（`bridge-over-dom-adapter`）命中、纯 JS 臂通过：这是原生 DOM 存储适配层既有残余（CSSOM 序列化交互），延续 M365 远程 Chromium 140 重跑后纯 JS 146/146、DOM 适配臂残余的口径——不宣称 pure-js 回归。';
+      const suggestedFix = hasPure
+        ? '先按本轮真实受影响臂拆开处理：`pure-js-bridge-core` 命中须以逐条 diff 定位纯 JS 序列化/属性写回问题（不要归因于原生 CSSOM）；`bridge-over-dom-adapter` 命中再按适配层残余排查桥材料化对 DOM CSSOM 双写（先 setAttribute style 再逐 prop setProperty），桥接宿主若直接写 `style` 字符串一次即可保留原文，或对含 `url(...)` 内联样式保持单次原子写入避免 CSSOM 重格式化。'
+        : '这是 bridge-over-dom-adapter 既有残余：桥材料化对 DOM CSSOM 双写（先 setAttribute style 再逐 prop setProperty）经原生 CSSOM 重序列化给 `url(...)` 加引号；单独排查 `dom-storage-adapter` 的 `style._values`/CSSOM 代理与 `bridge-backends` 原生 DOM 路径，桥接宿主若直接写 `style` 字符串一次即可保留原文，或对含 `url(...)` 内联样式保持单次原子写入避免 CSSOM 重格式化。纯 JS 臂已通过，不要按 pure-js 回归处理。';
+      return {
+        rootCause: armSemantics + ' 步骤写入 `<div id="bg" style="background-image:url(data:image/png;base64,AAAA);width:20px">`：Chrome 原生 `setAttribute("style", ...)` 保留 `style` 属性原文（`background-image:url(data:image/png;base64,AAAA);width:20px`）；在 bridge-over-dom-adapter 中，桥材料化先把 `attrs.style` 写原串，随后 interceptor 的 style 同步路径又把值经 `style.setProperty` 写回 DOM CSSOM，CSSOM 序列化自动把 `url(...)` 规范成 `url("...")`（并在 outerHTML 中再转义引号为 `&quot;`），导致 `getAttribute("style")` 与 `innerHTML`/`outerHTML` 中的 `style="..."` 字符串与输入原文出现引号差异（URL 实际语义未变、纯 JS 序列化无此差异）。本轮实际受影响臂：' + armModes.join('、') + '。',
+        suggestedFix,
+      };
+    },
   },
 ];
 
