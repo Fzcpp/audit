@@ -61,6 +61,22 @@
 //     gameDemo.ts start() is async (loading -> await Game.create ->
 //     in-game); the snapshot must not sample that in-flight state.
 //
+// M372 follow-up (M368 local sweep real Chrome residuals):
+//   - boxhead: the adaptive-quality boot can settle at any declared QUALITY
+//     tier width on local headless Chrome (390/331/280/234 = floor(390 * scale)
+//     at the M2 390px viewport, DPR1, default renderScale 1), so the shared
+//     GAME_STEPS tier0 `#stage[width="390"]` wait timed out (M368). GAME_STEPS
+//     keeps the M310 tier0 contract untouched; the sweep-safe trajectory
+//     (SWEEP_GAME_STEPS.boxhead) waits for any declared tier width, matching
+//     the M350 formal BOXHEAD_STAGE_LOCK_SELECTOR policy.
+//   - crossy-road: in a fresh standalone context (no iframe parent) the
+//     `#pause-exit` click runs exitToHub() -> history.back() to about:blank
+//     (src/main.ts), so the post-arm fail-closed white-screen probe honestly
+//     read a blank document (M368 whiteScreens=1). GAME_STEPS keeps the M310
+//     `#pause-exit` step untouched; SWEEP_GAME_STEPS['crossy-road'] ends on
+//     the visible #pause overlay instead and never navigates away. Genuine
+//     white screens are still probed unchanged (fail-closed).
+//
 // M281 follow-up (M265 run5 defects):
 //   - clash pause: the #pause-btn click timed out in run5 because the
 //     button sits under the battle canvas / notice layers at the
@@ -252,6 +268,19 @@ export const CLASH_STEPS = Object.freeze([
   step('title-again', 'waitFor', { expect: '#screen-title' }),
 ].map((s) => Object.freeze(s)));
 
+// M372: boxhead adaptive-quality backing-store widths, grounded in
+// games/boxhead/src/demo/gameDemo.ts (`QUALITY` scales [1, 0.85, 0.72, 0.6],
+// `applySettings()`/`layout()` -> `renderer.setSize(v.w, v.h)` with menu
+// viewport `innerWidth` 390 at M2_VIEWPORT, DPR1, default renderScale 1) and
+// games/boxhead/site/demo/game-demo.js:16673 (`canvas.width =
+// Math.floor(width * _pixelRatio)`). autoQualityTick() can downgrade the boot
+// tier before capLocked, so any declared tier width is a legitimate settled
+// canvas state; only tier0's 390 is the M310 formal-arm pin.
+export const BOXHEAD_SWEEP_QUALITY_SCALES = Object.freeze([1, 0.85, 0.72, 0.6]);
+export const BOXHEAD_SWEEP_STAGE_LOCK_SELECTOR = BOXHEAD_SWEEP_QUALITY_SCALES
+  .map((scale) => `#stage[width="${Math.floor(M2_VIEWPORT.width * scale)}"]`)
+  .join(', ');
+
 export const BOXHEAD_STEPS = Object.freeze([
   // M310: boxhead's adaptive-quality boot transiently downgrades its
   // WebGL canvas backing store (site/demo/game-demo.js autoQualityTick:
@@ -291,6 +320,13 @@ export const BOXHEAD_STEPS = Object.freeze([
   step('confirm-quit', 'click', { selector: '#confirm-ok', force: true }),
   step('title-again', 'waitFor', { expect: '#scr-title' }),
 ].map((s) => Object.freeze(s)));
+
+// M372: sweep-safe boxhead trajectory — tier0-only stage-lock replaced by the
+// declared adaptive-quality tier set; every other step stays byte-identical.
+export const BOXHEAD_SWEEP_STEPS = Object.freeze([
+  Object.freeze({ ...BOXHEAD_STEPS[0], expect: BOXHEAD_SWEEP_STAGE_LOCK_SELECTOR }),
+  ...BOXHEAD_STEPS.slice(1),
+]);
 
 // Minimal deterministic trajectories for the seven M265-unswept games.
 // Each stays on the menu/modal surface (plus battle entry where the
@@ -374,6 +410,19 @@ export const CROSSY_ROAD_STEPS = Object.freeze([
   step('exit-to-menu', 'click', { selector: '#pause-exit', force: true }),
 ].map((s) => Object.freeze(s)));
 
+// M372: crossy-road's #pause-exit calls exitToHub() (src/main.ts:722-736);
+// outside an iframe it runs history.back() (fresh Playwright page history
+// includes about:blank -> goto), navigating away from the app. The sweep
+// replacement keeps the deterministic in-app surface and ends on the paused
+// overlay (#pause unhidden by setState('paused'), src/main.ts:533-536)
+// instead of triggering an intentional standalone exit navigation. Do not
+// add any hub-exit/navigation control here; the white-screen probe stays
+// fail-closed on genuine blank documents.
+export const CROSSY_ROAD_SWEEP_STEPS = Object.freeze([
+  ...CROSSY_ROAD_STEPS.filter((s) => s.name !== 'exit-to-menu' && s.selector !== '#pause-exit'),
+  Object.freeze(step('paused-visible', 'waitFor', { expect: '#pause' })),
+]);
+
 export const FLIPPY_KNIFE_STEPS = Object.freeze([
   step('title-stable', 'waitMs', { ms: 600 }),
   step('select-target', 'click', { selector: '#mode-grid [data-mode="target"]' }),
@@ -438,6 +487,23 @@ export const GAME_STEPS = Object.freeze({
   'random-dice': RANDOM_DICE_STEPS,
 });
 
+// M372: default trajectories for the local pageerror safety sweep
+// (tools/m2/local-sweep.mjs). Seven games reuse the exact GAME_STEPS arrays;
+// boxhead and crossy-road use the sweep-safe variants declared above so the
+// sweep does not pin boxhead's transient canvas tier or navigate crossy-road
+// out of the app. GAME_STEPS remains the shared M310/formal-arm trajectory.
+export const SWEEP_GAME_STEPS = Object.freeze({
+  'clash-royale': CLASH_STEPS,
+  boxhead: BOXHEAD_SWEEP_STEPS,
+  'metro-dash': METRO_DASH_STEPS,
+  'fruit-ninja': FRUIT_NINJA_STEPS,
+  'brick-breaker': BRICK_BREAKER_STEPS,
+  'crossy-road': CROSSY_ROAD_SWEEP_STEPS,
+  'flippy-knife': FLIPPY_KNIFE_STEPS,
+  'sheep-sheep': SHEEP_SHEEP_STEPS,
+  'random-dice': RANDOM_DICE_STEPS,
+});
+
 // Which probes are recorded after every step for each game. The worker
 // snapshots the listed probes plus the generic screen/visibility map.
 // New games use the generic probe (screen visibility + counts/text of
@@ -477,6 +543,12 @@ export function getGameLiveFields(gameId) {
 
 export function getGameSteps(gameId) {
   const steps = GAME_STEPS[gameId];
+  if (!steps) throw new Error(`Unsupported M2 game: ${gameId} (supported: ${M2_GAMES.join(', ')})`);
+  return steps;
+}
+
+export function getSweepSteps(gameId) {
+  const steps = SWEEP_GAME_STEPS[gameId];
   if (!steps) throw new Error(`Unsupported M2 game: ${gameId} (supported: ${M2_GAMES.join(', ')})`);
   return steps;
 }

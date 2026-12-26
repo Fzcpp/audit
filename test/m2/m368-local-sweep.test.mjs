@@ -3,6 +3,11 @@
 // Playwright-shaped fake browser/page/context drives the real M356 collector
 // and the real M349 section builder end-to-end. Slot tests use temp
 // `.team/slots` directories only; outputs go to temp dirs only.
+// M372: the runner's default trajectory now comes from getSweepSteps()
+// (boxhead waits for any declared adaptive-quality tier width; crossy-road
+// ends on the paused overlay instead of clicking the standalone #pause-exit
+// navigation). Step counts are unchanged, so expectedSteps/steps.length
+// assertions below stay equally strict while naming the actual accessor.
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
@@ -41,7 +46,7 @@ import {
 import {
   GAME_ENTRY,
   M2_GAMES,
-  getGameSteps,
+  getSweepSteps,
 } from '../../tools/m2/trajectories.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
@@ -390,7 +395,7 @@ test('M368 exports & defaults: module imports without Chrome, default run is not
     assert.deepEqual(trace.steps, []);
     assert.match(trace.flowError, /^not-run:/);
     assert.equal(trace.completedArm, false);
-    assert.equal(trace.expectedSteps, getGameSteps(gameId).length);
+    assert.equal(trace.expectedSteps, getSweepSteps(gameId).length);
     assertNoChannelFields(trace, `${gameId} not-run`);
     assert.equal(trace.pageErrorCollector.status, 'not-run');
     assert.deepEqual(trace.pageErrorCollector.measuredChannels, []);
@@ -479,7 +484,7 @@ test('M368 clean nine-game sweep: fresh context per game, real collector five ch
     const gameId = NINE[i];
     const trace = traceFor(report, gameId);
     const ctx = world.contexts[i];
-    const expectedSteps = getGameSteps(gameId).length;
+    const expectedSteps = getSweepSteps(gameId).length;
     assert.equal(trace.arm, 'native');
     assert.equal(trace.expectedSteps, expectedSteps);
     assert.equal(trace.steps.length, expectedSteps);
@@ -703,7 +708,7 @@ test('M368 missing game site: placeholder trace measured=false (no fabricated ze
   assert.deepEqual(missing.steps, []);
   assert.match(missing.flowError, /^site-missing:/);
   assert.equal(missing.completedArm, false);
-  assert.equal(missing.expectedSteps, getGameSteps('random-dice').length);
+  assert.equal(missing.expectedSteps, getSweepSteps('random-dice').length);
   assertNoChannelFields(missing, 'random-dice');
   assert.equal(missing.pageErrorCollector.status, 'site-missing');
   assert.deepEqual(missing.pageErrorCollector.measuredChannels, []);
@@ -842,7 +847,7 @@ test('M368 collector attach failure: steps complete but all five channels ABSENT
     assert.equal(perGameEntry(report, gameId).measured, true, `${gameId} still measured`);
   }
   const trace = traceFor(report, 'boxhead');
-  assert.equal(trace.steps.length, getGameSteps('boxhead').length);
+  assert.equal(trace.steps.length, getSweepSteps('boxhead').length);
   assert.ok(trace.steps.every((step) => step.ok === true));
   assert.equal(trace.flowError, null);
   assert.equal(trace.completedArm, true, 'arm itself completed; channel measurement failed');
@@ -914,7 +919,7 @@ test('M368 failed step: step ok=false fails closed even when all arms complete; 
   assert.equal(report.pageErrors.allZero, false);
   assert.deepEqual(report.pageErrors.missingGames, ['boxhead']);
   const trace = traceFor(report, 'boxhead');
-  assert.equal(trace.steps.length, getGameSteps('boxhead').length);
+  assert.equal(trace.steps.length, getSweepSteps('boxhead').length);
   const failed = trace.steps.filter((step) => step.ok === false);
   assert.equal(failed.length, 1);
   assert.equal(failed[0].name, 'open-help');

@@ -11,7 +11,10 @@
 // `games/<id>/site` through a read-only local static server, attaches the
 // M356 five-channel page-error collector (via the M361 remote-worker wiring
 // helpers), executes the declared minimal interaction/load trajectory
-// (tools/m2/trajectories.mjs by default; injectable per game), then
+// (tools/m2/trajectories.mjs default: M372 sweep-safe steps via
+// getSweepSteps — boxhead waits for any declared adaptive-quality tier width,
+// crossy-road ends on the paused overlay without the standalone #pause-exit
+// navigation that leaves the app; injectable per game), then
 // collect()s and detach()s the collector BEFORE context.close(), and finally
 // assembles the raw M349 trace array:
 //
@@ -87,7 +90,7 @@ import {
   M2_GAMES,
   M2_VIEWPORT,
   assertValidSteps,
-  getGameSteps,
+  getSweepSteps,
 } from './trajectories.mjs';
 import { executeStepAction } from './optin-arm.mjs';
 import {
@@ -940,7 +943,7 @@ export async function runLocalSweep(options = undefined) {
     const injectedSteps = opts.stepsByGame.get(gameId);
     const steps = injectedSteps
       ? injectedSteps.map((step) => ({ ...step }))
-      : getGameSteps(gameId).map((step) => ({ ...step }));
+      : getSweepSteps(gameId).map((step) => ({ ...step }));
     specs.set(gameId, {
       id: gameId,
       entry: GAME_ENTRY[gameId] || 'index.html',
