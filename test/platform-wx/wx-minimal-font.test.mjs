@@ -309,7 +309,7 @@ test('M478 --probe-font conflicts with --font, rejects unknown variants and path
   });
 });
 
-test('M478 CLI --probe-font minimal: synthetic dual-wasm engine-bundle package gate PASS, main ~2.334 MB, ~1.046 MB below host arial.ttf', () => {
+test('M478 CLI --probe-font minimal: synthetic dual-wasm engine-bundle package gate PASS, main ~1.760 MB, ~1.046 MB below host arial.ttf', () => {
   withTempDir('audit-wx-probe-minimal-font-budget-', (tmp) => {
     const outAbs = path.join(tmp, 'out', 'cli-probe');
     const chunks = [];
@@ -337,9 +337,11 @@ test('M478 CLI --probe-font minimal: synthetic dual-wasm engine-bundle package g
     const totalBytes = Number(m[2]);
     assert.ok(mainBytes > 0 && totalBytes > mainBytes);
     assert.ok(mainBytes < MAIN_PACKAGE_WARNING_BYTES, `probe-font package main ${mainBytes} B must stay under the 3.8 MiB warning line`);
-    // 实测口径：双 wasm + 默认 engine bundle + 400 B 生成字体，main 在 2.33 MB 量级
-    // （相对含 1,045,956 B host arial.ttf 的 ~3.38 MB 低约 1.046 MB）。
-    assert.ok(mainBytes > 2_300_000 && mainBytes < 2_400_000, `main ${mainBytes} B should sit around 2.334 MB`);
+    // 实测口径（M475 默认开启 engine bundle 空白压缩后）：双 wasm + 默认 minified engine bundle
+    // + 400 B 生成字体，main 1,760,165 B（约 1.76 MB）；同口径 host arial.ttf 臂同样被压缩，
+    // main 2,805,719 B（约 2.81 MB），差值仍约 1.046 MB。窗口围绕 1.76 MB 收紧，未压缩
+    // 回归（约 2.33 MB）或 bundle 意外膨胀/缩水都会变红。
+    assert.ok(mainBytes > 1_750_000 && mainBytes < 1_775_000, `main ${mainBytes} B should sit around 1.760 MB`);
     assert.equal(fs.readFileSync(path.join(outAbs, 'fonts', 'minimal.ttf')).byteLength, 400);
     assert.ok(fs.existsSync(path.join(outAbs, 'shared', 'audit-engine.js')));
     assert.ok(fs.existsSync(path.join(outAbs, 'audit_layout_kernel.wasm')));
@@ -347,7 +349,7 @@ test('M478 CLI --probe-font minimal: synthetic dual-wasm engine-bundle package g
     assert.ok(fs.readFileSync(path.join(outAbs, 'game.js'), 'utf8').includes('var FONT_PATH = "fonts/minimal.ttf";'));
 
     // 同口径 A/B：仅字体换成 1,045,956 B 的宿主 arial.ttf（与 M460/M472 探针 pack 同尺寸），
-    // 其余输入相同，差值应约等于字体字节差（±2 B 来自 FONT_PATH 字符串长度）。
+    // 其余输入相同（host 臂同样走 M475 默认 minify），差值应约等于字体字节差（±2 B 来自 FONT_PATH 字符串长度）。
     const arialHost = path.join(tmp, 'arial.ttf');
     fs.writeFileSync(arialHost, Buffer.alloc(ARIAL_FONT_BYTES));
     const hostBuilt = buildWxPackage({

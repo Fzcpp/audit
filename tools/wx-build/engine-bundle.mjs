@@ -13,13 +13,24 @@
 //   ES2018 不兼容语法（动态 import、import.meta、class fields、逻辑赋值等）或
 //   非相对导入/缺失模块都 fail-closed 抛错，绝不静默产出不可编译包。
 // - 输出确定性：无时间戳/绝对路径；模块顺序按源序 DFS，sha256 写入元数据。
+// - M475：确定性纯 JS 空白/注释压缩（vendored acorn tokenizer 逐 token 原文切片，
+//   只删 token 间空白与注释，不改写任何标识符/字面量/正则/模板原文；失败闭合
+//   token 重放 + ES2018 复解析）。bundleEngine 默认开启，minifyWhitespace: false
+//   可显式关闭（关闭时 code/bytes/sha256 与 M464 前逐字节一致）；返回增量字段
+//   minified / minify / unminifiedBytes / unminifiedSha256。sourceURL/
+//   sourceMappingURL 指令与 license/@preserve/`/*!` 注释 fail-closed 拒绝。
 // 证据层级：L1-static-file-bytes-only（构建期静态字节/语法门，不证明 L3/L4）。
 
 import fs from 'node:fs';
 import path from 'node:path';
 import { createHash } from 'node:crypto';
 
-import { parse } from '../wx-ir-audit/vendor/acorn/acorn.mjs';
+import {
+  isIdentifierChar,
+  parse,
+  tokenizer,
+  tokTypes,
+} from '../wx-ir-audit/vendor/acorn/acorn.mjs';
 
 export const ENGINE_BUNDLE_SCHEMA_VERSION = 'audit-wx-engine-bundle/1';
 export const ENGINE_BUNDLE_PACKAGE_PATH = 'shared/audit-engine.js';
@@ -41,6 +52,240 @@ function toPosix(p) {
 
 function sha256Hex(text) {
   return createHash('sha256').update(text, 'utf8').digest('hex');
+}
+
+// ---- M475：确定性纯 JS 空白/注释压缩器（零第三方依赖，纯构建期，不进运行包）----
+// 逐 token 原文切片复制，只改写 token 间空白/注释；保守 profile 仅在前一 token
+// 不可能触发 ASI/受限产生式时折叠换行，其余保留一个 LF；'all' 保留所有 token
+// 间原换行（首尾 gap 与注释按设计丢弃）。
+export const WHITESPACE_MINIFY_SCHEMA_VERSION = 'audit-wx-engine-whitespace-minify/1';
+
+export class WhitespaceMinifyError extends Error {
+  constructor(message, code, details = {}) {
+    super(message);
+    this.name = 'WhitespaceMinifyError';
+    this.code = code || 'WHITESPACE_MINIFY_FAILED';
+    Object.assign(this, details);
+  }
+}
+
+const LINE_BREAK_RE = /[\n\r\u2028\u2029]/;
+
+// 两个字符直接拼接会合并成新 token 的组合（保守列全）。
+const MERGED2 = new Set([
+  '++', '--', '+=', '-=', '*=', '/=', '%=', '**', '&&', '||', '==', '!=', '<=', '>=', '<<', '>>', '=>',
+  '?.', '??', '/*', '//', '*/', '..', '&=', '|=', '^=', '!-',
+]);
+
+// 这些标点 token 之后的换行不可能是 ASI 边界，可安全折叠。
+const SAFE_BREAK_AFTER_PUNCT = new Set([
+  '(', '[', '{', ',', ';', ':', '?', '.', '...', '=>',
+  '+', '-', '*', '/', '%', '**',
+  '==', '!=', '===', '!==', '<', '>', '<=', '>=', '<<', '>>', '>>>',
+  '&', '|', '^', '&&', '||',
+  '=', '+=', '-=', '*=', '/=', '%=', '**=', '<<=', '>>=', '>>>=', '&=', '|=', '^=',
+  '!', '~',
+]);
+
+// 这些关键字之后的换行不可能是 ASI 边界；显式排除 return/throw/break/continue/
+// yield/let/await/debugger 以及所有值关键字（this/true/false/null/super）。
+const SAFE_BREAK_AFTER_KEYWORD = new Set([
+  'typeof', 'void', 'delete', 'new', 'in', 'instanceof',
+  'else', 'do', 'try', 'catch', 'finally', 'if', 'while', 'for', 'switch', 'case', 'default',
+  'function', 'class', 'var', 'const', 'with',
+]);
+
+// 语义保留注释守卫：这类注释被删除会改变调试映射或版权归属，fail-closed 拒绝。
+// 注释只会出现在 token 间隙（acorn tokenizer 不产出注释 token），按 gap 扫描不会
+// 误伤字符串/模板/正则里的同形文本。
+const SOURCE_URL_COMMENT_RE = /(?:\/\/|\/\*)\s*[#@]\s*source(?:Mapping)?URL\b/;
+const LICENSE_COMMENT_RE = /(?:\/\*!|@license\b|@preserve\b)/;
+
+function assertRetainableGap(gap, index) {
+  if (SOURCE_URL_COMMENT_RE.test(gap)) {
+    throw new WhitespaceMinifyError(
+      `comment before token #${index} carries a sourceURL/sourceMappingURL directive; refusing to strip it`,
+      'WHITESPACE_MINIFY_SOURCE_URL_COMMENT',
+      { tokenIndex: index },
+    );
+  }
+  if (LICENSE_COMMENT_RE.test(gap)) {
+    throw new WhitespaceMinifyError(
+      `comment before token #${index} carries a license/@preserve marker; refusing to strip it`,
+      'WHITESPACE_MINIFY_LICENSE_COMMENT',
+      { tokenIndex: index },
+    );
+  }
+}
+
+function tokenizeEs2018Script(source) {
+  const tokens = [];
+  try {
+    const tok = tokenizer(source, { ecmaVersion: ENGINE_BUNDLE_TARGET_ECMA_VERSION, sourceType: 'script' });
+    for (;;) {
+      const token = tok.getToken();
+      if (!token || token.type === tokTypes.eof) break;
+      tokens.push({
+        type: token.type,
+        keyword: typeof token.type.keyword === 'string' ? token.type.keyword : null,
+        start: token.start,
+        end: token.end,
+        text: source.slice(token.start, token.end),
+      });
+    }
+  } catch (e) {
+    throw new WhitespaceMinifyError(
+      `tokenize failed: ${e && e.message ? e.message : String(e)}`,
+      'WHITESPACE_MINIFY_TOKENIZE_FAILED',
+    );
+  }
+  return tokens;
+}
+
+function isTemplateQuasiToken(token) {
+  return token.type === tokTypes.template;
+}
+
+function needsSeparator(prev, next) {
+  const prevText = prev.text;
+  const nextText = next.text;
+  if (!prevText || !nextText) return false;
+  const lastCode = prevText.charCodeAt(prevText.length - 1);
+  const firstCode = nextText.charCodeAt(0);
+  const lastId = isIdentifierChar(lastCode) || lastCode === 92; // backslash (unicode escape tail)
+  const firstId = isIdentifierChar(firstCode) || firstCode === 92;
+  if (lastId && firstId) return true;
+  // `1 .toString()` / `1 .5`: a digit followed by `.` must keep a separator.
+  if (lastCode >= 48 && lastCode <= 57 && firstCode === 46) return true;
+  if (lastCode === 46 && firstCode >= 48 && firstCode <= 57) return true;
+  // `1. in {}`: a numeric literal ending in `.` followed directly by an identifier
+  // start would lex as `1.in` ("Identifier directly after number").
+  if (prev.type === tokTypes.num && lastCode === 46 && firstId) return true;
+  const pair = prevText[prevText.length - 1] + nextText[0];
+  if (MERGED2.has(pair)) return true;
+  if (prevText.endsWith('<') && nextText.startsWith('!--')) return true;
+  if (prevText.endsWith('--') && nextText.startsWith('>')) return true;
+  return false;
+}
+
+function canDropLineBreakAfter(prev) {
+  if (prev.keyword !== null) {
+    if (prev.keyword === 'let') return false;
+    return SAFE_BREAK_AFTER_KEYWORD.has(prev.keyword);
+  }
+  return SAFE_BREAK_AFTER_PUNCT.has(prev.text);
+}
+
+export function minifyWhitespace(source, options = {}) {
+  if (typeof source !== 'string') {
+    throw new TypeError('minifyWhitespace: source must be a string');
+  }
+  if (!options || typeof options !== 'object') {
+    throw new TypeError('minifyWhitespace: options must be an object');
+  }
+  let profile = 'conservative';
+  if (options.keepLineBreaks !== undefined) {
+    if (options.keepLineBreaks !== 'conservative' && options.keepLineBreaks !== 'all') {
+      throw new WhitespaceMinifyError(
+        `unknown keepLineBreaks profile ${JSON.stringify(options.keepLineBreaks)} (expected "conservative" or "all")`,
+        'WHITESPACE_MINIFY_INVALID_PROFILE',
+      );
+    }
+    profile = options.keepLineBreaks;
+  }
+  if (source.startsWith('#!')) {
+    throw new WhitespaceMinifyError(
+      'hashbang is not supported by the whitespace minifier',
+      'WHITESPACE_MINIFY_UNSUPPORTED_HASHBANG',
+    );
+  }
+  const originalTokens = tokenizeEs2018Script(source);
+  const parts = [];
+  let prev = null;
+  let lineBreaksKept = 0;
+  let lineBreaksDropped = 0;
+  let spacesInserted = 0;
+
+  for (let i = 0; i < originalTokens.length; i += 1) {
+    const token = originalTokens[i];
+    const gap = source.slice(prev ? prev.end : 0, token.start);
+    assertRetainableGap(gap, i);
+    let sep = '';
+    if (token.text.length > 0) {
+      if (prev === null) {
+        sep = '';
+      } else if (isTemplateQuasiToken(prev)) {
+        // Template quasi raw text is copied verbatim; the gap to the following `${`
+        // or closing backtick is syntactic and always empty. Closing backticks are
+        // ordinary backQuote tokens and must follow the normal gap rules below.
+        sep = '';
+      } else if (LINE_BREAK_RE.test(gap)) {
+        if (profile !== 'all' && canDropLineBreakAfter(prev)) {
+          lineBreaksDropped += 1;
+          if (needsSeparator(prev, token)) {
+            sep = ' ';
+            spacesInserted += 1;
+          }
+        } else {
+          lineBreaksKept += 1;
+          sep = '\n';
+        }
+      } else if (needsSeparator(prev, token)) {
+        sep = ' ';
+        spacesInserted += 1;
+      }
+    }
+    if (sep) parts.push(sep);
+    if (token.text.length > 0) parts.push(token.text);
+    prev = token;
+  }
+  // Trailing gap (whitespace/comments after the last token) is dropped intentionally,
+  // but the retention guards still apply to it.
+  assertRetainableGap(source.slice(prev ? prev.end : 0), originalTokens.length);
+  const code = parts.join('');
+
+  // Fail-closed verification 1: identical token stream (type identity + verbatim text).
+  const outputTokens = tokenizeEs2018Script(code);
+  if (outputTokens.length !== originalTokens.length) {
+    throw new WhitespaceMinifyError(
+      `token count changed: ${originalTokens.length} -> ${outputTokens.length}`,
+      'WHITESPACE_MINIFY_TOKEN_MISMATCH',
+    );
+  }
+  for (let i = 0; i < originalTokens.length; i += 1) {
+    const a = originalTokens[i];
+    const b = outputTokens[i];
+    if (a.type !== b.type || a.text !== b.text) {
+      throw new WhitespaceMinifyError(
+        `token #${i} mismatch: expected ${a.type.label} ${JSON.stringify(a.text)} got ${b.type.label} ${JSON.stringify(b.text)}`,
+        'WHITESPACE_MINIFY_TOKEN_MISMATCH',
+        { tokenIndex: i },
+      );
+    }
+  }
+  // Fail-closed verification 2: ES2018 script parse.
+  try {
+    parse(code, { ecmaVersion: ENGINE_BUNDLE_TARGET_ECMA_VERSION, sourceType: 'script' });
+  } catch (e) {
+    throw new WhitespaceMinifyError(
+      `minified output is not ES2018-compatible: ${e && e.message ? e.message : String(e)}`,
+      'WHITESPACE_MINIFY_PARSE_FAILED',
+    );
+  }
+
+  return {
+    code,
+    stats: {
+      schemaVersion: WHITESPACE_MINIFY_SCHEMA_VERSION,
+      profile,
+      originalChars: source.length,
+      minifiedChars: code.length,
+      tokenCount: originalTokens.length,
+      lineBreaksKept,
+      lineBreaksDropped,
+      spacesInserted,
+    },
+  };
 }
 
 // 小型源码编辑集：支持零宽插入与区间替换；replaceAbsorbing 会吸收区间内的
@@ -712,10 +957,21 @@ function collectModuleSpecifiers(ast) {
   return specs;
 }
 
-// 主入口：bundleEngine({ cwd, entry }) -> 确定性的 ES2018/CommonJS bundle 元数据与源码。
+// 主入口：bundleEngine({ cwd, entry, rootDir, minifyWhitespace?, minifyProfile? })
+// -> 确定性的 ES2018/CommonJS bundle 元数据与源码。M475 起默认对生成源码做
+// 空白/注释压缩（minifyWhitespace: false 显式关闭；minifyProfile 默认
+// 'conservative'，可选 'all'）。
 export function bundleEngine(options = {}) {
   if (!options || typeof options !== 'object') {
     throw new TypeError('bundleEngine: options must be an object');
+  }
+  if (options.minifyWhitespace !== undefined && typeof options.minifyWhitespace !== 'boolean') {
+    throw new TypeError('bundleEngine: minifyWhitespace must be a boolean');
+  }
+  const minifyEnabled = options.minifyWhitespace !== false;
+  const minifyProfile = options.minifyProfile === undefined ? 'conservative' : options.minifyProfile;
+  if (minifyProfile !== 'conservative' && minifyProfile !== 'all') {
+    throw new TypeError('bundleEngine: minifyProfile must be "conservative" or "all"');
   }
   const cwdAbs = path.resolve(options.cwd || process.cwd());
   const rootAbs = path.resolve(options.rootDir || cwdAbs);
@@ -879,6 +1135,40 @@ export function bundleEngine(options = {}) {
 
   validateEs2018Script(code, `${relOf(entryAbs)} bundle`, 'bundle');
 
+  // M475：默认压缩空白/注释；失败闭合（任何 tokenizer/守卫/复解析失败都抛
+  // EngineBundleError，绝不回落写出未经验证的输出）。
+  const unminifiedBytes = Buffer.byteLength(code, 'utf8');
+  const unminifiedSha256 = sha256Hex(code);
+  let finalCode = code;
+  let minifyMeta = null;
+  if (minifyEnabled) {
+    let minifyResult;
+    try {
+      minifyResult = minifyWhitespace(code, { keepLineBreaks: minifyProfile });
+    } catch (e) {
+      throw new EngineBundleError(
+        `engine bundle whitespace minify failed (${e && e.code ? e.code : 'WHITESPACE_MINIFY_FAILED'}): ${e && e.message ? e.message : String(e)}`,
+        'WX_BUILD_ENGINE_MINIFY_FAILED',
+        { file: `${relOf(entryAbs)} bundle`, causeCode: e && e.code ? e.code : null },
+      );
+    }
+    finalCode = minifyResult.code;
+    validateEs2018Script(finalCode, `${relOf(entryAbs)} bundle (minified)`, 'bundle');
+    const bytesAfter = Buffer.byteLength(finalCode, 'utf8');
+    minifyMeta = {
+      profile: 'whitespace',
+      lineBreakProfile: minifyResult.stats.profile,
+      bytesBefore: unminifiedBytes,
+      bytesAfter,
+      charsBefore: minifyResult.stats.originalChars,
+      charsAfter: minifyResult.stats.minifiedChars,
+      tokenCount: minifyResult.stats.tokenCount,
+      lineBreaksKept: minifyResult.stats.lineBreaksKept,
+      lineBreaksDropped: minifyResult.stats.lineBreaksDropped,
+      spacesInserted: minifyResult.stats.spacesInserted,
+    };
+  }
+
   const moduleMeta = transformedModules.map((item) => ({
     id: item.record.id,
     path: item.record.relPath,
@@ -896,11 +1186,15 @@ export function bundleEngine(options = {}) {
     targetEcmaVersion: ENGINE_BUNDLE_TARGET_ECMA_VERSION,
     entryPath: entryAbs,
     entryRel: relOf(entryAbs),
-    code,
-    bytes: Buffer.byteLength(code, 'utf8'),
-    sha256: sha256Hex(code),
+    code: finalCode,
+    bytes: Buffer.byteLength(finalCode, 'utf8'),
+    sha256: sha256Hex(finalCode),
     moduleCount: transformedModules.length,
     modules: moduleMeta,
     downgrades,
+    minified: minifyEnabled,
+    minify: minifyMeta,
+    unminifiedBytes,
+    unminifiedSha256,
   };
 }

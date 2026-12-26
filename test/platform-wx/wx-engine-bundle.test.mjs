@@ -11,6 +11,12 @@
 // M460 §5.2），主包总字节预算（3.8 MiB 警戒/4 MiB 硬限，package-gate.mjs:20-29）
 // 改以真实 build-wx 探针包的 gateActual.mainBytes 校验，两口径分开；不改
 // package-gate 阈值、不放宽任何硬门。
+// M475：engine-bundle.mjs 集成确定性空白/注释压缩并默认开启（opt-out：
+// minifyWhitespace: false，关闭时输出与 M464 前逐字节一致）。本文件依赖字节/
+// 行数/降级计数的断言已逐项复核：45 模块、降级下限、1.7 MiB 顾问线、主包
+// 3.8 MiB/4 MiB 探针门与 vm 导出断言均未放宽（压缩后实测更小）；补充默认
+// 开启与增量字段断言；压缩器自身 token/AST/48 用例/vm 导出对拍与 fail-closed
+// 见 wx-engine-minify.test.mjs。
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
@@ -232,6 +238,12 @@ test('M425 bundle: synthetic module graph downgrades ??/?./catch/bigint, is dete
     assert.equal(first.sha256, sha256(first.code));
     assert.equal(first.bytes, Buffer.byteLength(first.code, 'utf8'));
     assert.equal(first.bytes, first.code.length);
+    // M475：默认开启空白/注释压缩（opt-out 时为 legacy 未压缩输出）。
+    assert.equal(first.minified, true, 'bundleEngine must minify whitespace by default (M475)');
+    assert.equal(first.minify.profile, 'whitespace');
+    assert.equal(first.minify.bytesBefore, first.unminifiedBytes);
+    assert.equal(first.minify.bytesAfter, first.bytes);
+    assert.ok(first.bytes < first.unminifiedBytes, 'default bundle must be smaller than its unminified form');
     assert.ok(first.moduleCount >= 6, `expected module graph incl. cycles/re-exports, got ${first.moduleCount}`);
     assert.equal(new Set(first.modules.map((m) => m.id)).size, first.moduleCount);
     assert.ok(first.modules.some((m) => m.path === 'engine/cycle-a.mjs'));
@@ -328,6 +340,19 @@ test('M425 real engine bundle covers G3 down-level modules, parses as ES2018, pa
   assert.equal(bundle.moduleCount, 45, `real engine closure must be 45 modules after M464 trim, got ${bundle.moduleCount}`);
   assert.equal(bundle.sha256, sha256(bundle.code));
   assert.equal(bundle.bytes, Buffer.byteLength(bundle.code, 'utf8'));
+  // M475：默认输出已压缩空白/注释（minifyWhitespace: false 为未压缩 legacy 输出）；
+  // 原有模块数/降级下限/1.7 MiB 顾问线/vm 导出断言均按压缩后输出复核，未放宽。
+  assert.equal(bundle.minified, true, 'bundleEngine must minify whitespace by default (M475)');
+  assert.equal(bundle.minify.profile, 'whitespace');
+  assert.equal(bundle.minify.bytesBefore, bundle.unminifiedBytes);
+  assert.equal(bundle.minify.bytesAfter, bundle.bytes);
+  assert.match(bundle.unminifiedSha256, /^[0-9a-f]{64}$/);
+  assert.notEqual(bundle.unminifiedSha256, bundle.sha256, 'minified sha must differ from the unminified sha');
+  assert.ok(
+    bundle.bytes < bundle.unminifiedBytes,
+    `minified bundle ${bundle.bytes} B must stay below its unminified ${bundle.unminifiedBytes} B form`,
+  );
+  assert.ok(bundle.minify.lineBreaksDropped > 0);
   // M472：engine bundle 自身口径——只对 M460 §5.2 的 1.7 MiB 顾问线断言（fail-closed，
   // 不放宽）；主包总字节预算在下方真实 build-wx 探针包上以 gateActual.mainBytes 校验，
   // 不再把 bundle 体积直接对 4/3.8 MiB 主包限断言（旧口径见 M460 §5.3）。
@@ -473,6 +498,7 @@ test('M425 build: dual wasm + engine bundle land in the main package, pass the f
     assert.equal(built.buildInfo.engineBundle.dest, 'shared/audit-engine.js');
     const engineCode = fs.readFileSync(engineAbs, 'utf8');
     const recomputed = bundleEngine({ cwd: tmp, entry: path.join(tmp, 'engine', 'main.mjs') });
+    assert.equal(recomputed.minified, true, 'M475: build-wx engine bundle path uses the default-on minifier');
     assert.equal(engineCode, recomputed.code, 'written bundle must equal the deterministic bundler output');
     assert.equal(built.buildInfo.engineBundle.sha256, recomputed.sha256);
     assert.equal(built.buildInfo.engineBundle.bytes, Buffer.byteLength(engineCode, 'utf8'));
@@ -796,6 +822,7 @@ test('M472 budget scope: real build-wx probe package mainBytes stays under 3.8 M
 
     // engine bundle 文件口径：与直算 bundleEngine 逐字节一致，且只对 1.7 MiB 顾问线断言。
     const engineFileBytes = fs.statSync(path.join(outDir, 'shared', 'audit-engine.js')).size;
+    assert.equal(getRealEngineBundle().minified, true, 'M475: default engine bundle used by build-wx is whitespace-minified');
     assert.equal(engineFileBytes, built.buildInfo.engineBundle.bytes, 'written engine bundle must match buildInfo.engineBundle.bytes');
     assert.equal(engineFileBytes, getRealEngineBundle().bytes, 'probe engine bundle must equal the directly bundled engine');
     assert.ok(
