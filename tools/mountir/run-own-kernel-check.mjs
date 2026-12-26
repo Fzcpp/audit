@@ -14,7 +14,7 @@
 // Usage:
 //   node tools/mountir/run-own-kernel-check.mjs                      # prints summary JSON to stdout
 //   node tools/mountir/run-own-kernel-check.mjs --out <dir-or-file>   # also writes JSON to --out (never writes reports/)
-//   node tools/mountir/run-own-kernel-check.mjs --baseline-root D:/Projects2027/lowpoly-game/typora-wt-audit
+//   node tools/mountir/run-own-kernel-check.mjs --baseline-root <typora-wt-audit-path>
 
 import fs from 'node:fs';
 import path from 'node:path';

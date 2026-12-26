@@ -27,6 +27,7 @@ import fs from 'node:fs';
 import http from 'node:http';
 import path from 'node:path';
 import { createRequire } from 'node:module';
+import { execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 
 import { evaluateGolden, assertMode, GOLDEN_THRESHOLDS } from './compare-metrics.mjs';
@@ -129,13 +130,28 @@ export function writeJsonLf(filePath, value) {
   fs.writeFileSync(filePath, JSON.stringify(value, null, 2) + '\n', { encoding: 'utf8' });
 }
 
-/** 解析 typora 依赖根目录：显式参数 > AUDIT_TYPORA_ROOT > 已知只读路径 > 兄弟目录。绝不写 typora 目录。 */
+function getMainCheckoutRoot(auditDir) {
+  try {
+    const commonDir = execFileSync('git', ['rev-parse', '--path-format=absolute', '--git-common-dir'], {
+      cwd: path.dirname(auditDir),
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'pipe'],
+      timeout: 5000,
+    }).trim();
+    return commonDir ? path.dirname(path.resolve(commonDir)) : null;
+  } catch {
+    return null;
+  }
+}
+
+/** 解析 typora 依赖根目录：显式参数 > AUDIT_TYPORA_ROOT > 兄弟目录 > git-common-dir 主检出。绝不写 typora 目录。 */
 export function resolveTyporaRootForTools(explicit, { optional = false } = {}) {
+  const mainCheckoutRoot = getMainCheckoutRoot(AUDIT_DIR);
   const candidates = [
     explicit,
     process.env.AUDIT_TYPORA_ROOT,
-    'D:/Projects2027/lowpoly-game/typora-wt-audit',
     path.resolve(AUDIT_DIR, '..', 'typora-wt-audit'),
+    mainCheckoutRoot && path.join(mainCheckoutRoot, 'typora-wt-audit'),
   ].filter(Boolean);
   for (const dir of candidates) {
     const pkg = path.join(path.resolve(dir), 'package.json');
@@ -558,6 +574,8 @@ export async function captureFromPage(config, deps, overrides = {}) {
 }
 
 export async function runCompare(options) {
+  // 先校验 mode（非法 mode/空串必须在加载 pixelmatch 等外部依赖前拒绝，缺依赖环境也要回到 /mode/ 错误）
+  const mode = assertMode(options.mode);
   const deps = options.deps || loadNodeDeps({ typoraRoot: options.typoraRoot });
   const golden = options.golden && typeof options.golden === 'object'
     ? options.golden
@@ -596,7 +614,6 @@ export async function runCompare(options) {
 
   if (!referencePng) throw new Error('必须提供 --reference <png>');
 
-  const mode = assertMode(options.mode);
   const result = evaluateGolden({
     golden,
     referencePng,

@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
-import { spawnSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 
 import { compileAir1Package, verifyCompiledPackage } from '../compiler/compile-templates.mjs';
@@ -46,7 +46,7 @@ import { collectFixtureComputedInPage } from './browser-collector.mjs';
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 export const AUDIT_DIR = path.resolve(__dirname, '..', '..');
 export const DEFAULT_REPORT_DIR = path.join(AUDIT_DIR, 'reports', 'state-patches');
-export const DEFAULT_GAMES_ROOT = 'D:/Projects2027/lowpoly-game/games';
+export const DEFAULT_GAMES_ROOT = path.resolve(AUDIT_DIR, '..', 'games');
 
 const SUPPORTED_DIRTY_DESCRIPTORS = new Map(FIELD_DESCRIPTORS.map((d) => [d.key, d]));
 
@@ -475,9 +475,17 @@ export function resolveGamesRoot(explicit) {
   const candidates = [
     explicit,
     process.env.AUDIT_GAMES_ROOT,
-    DEFAULT_GAMES_ROOT,
-    path.resolve(AUDIT_DIR, '..', 'games'),
   ].filter(Boolean);
+  try {
+    const commonDir = execFileSync('git', ['rev-parse', '--path-format=absolute', '--git-common-dir'], {
+      cwd: path.dirname(AUDIT_DIR),
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'pipe'],
+      timeout: 5000,
+    }).trim();
+    if (commonDir) candidates.push(path.join(path.dirname(path.resolve(commonDir)), 'games'));
+  } catch { /* git unavailable: keep env + relative candidates */ }
+  candidates.push(DEFAULT_GAMES_ROOT);
   for (const c of candidates) {
     const abs = path.resolve(c);
     if (fs.existsSync(path.join(abs, 'clash-royale')) && fs.existsSync(path.join(abs, 'boxhead'))) return abs;
@@ -695,6 +703,9 @@ export function renderMarkdownReport(resultsJson) {
   push('cd audit && npm test');
   push('');
   push('# 远端 Chrome 采集 + 打包 + 自检 + 写报告（远端通过 audit-with-browser-lock 串行开 1 个 Chromium）');
+  // Committed reports/state-patches/STATE-PATCHES-REPORT.md was generated with this
+  // historical command line; test/state-baker/review-r1-regressions.test.mjs requires
+  // renderMarkdownReport(json) to reproduce the committed markdown byte-for-byte.
   push('cd audit && AUDIT_GAMES_ROOT=D:/Projects2027/lowpoly-game/games \\');
   push('  node tools/state-baker/run-bake.mjs --mode remote --out reports/state-patches');
   push('```');

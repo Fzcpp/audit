@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import { createRequire } from 'node:module';
+import { execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 
 import {
@@ -88,11 +89,27 @@ test('official thresholds match GOLDEN_THRESHOLDS and refuse looser overrides', 
   assert.throws(() => resolveThresholds({ blobMax: 17 }), RangeError);
 });
 
+function getMainCheckoutRoot(auditDir) {
+  try {
+    const commonDir = execFileSync('git', ['rev-parse', '--path-format=absolute', '--git-common-dir'], {
+      cwd: path.dirname(auditDir),
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'pipe'],
+      timeout: 5000,
+    }).trim();
+    return commonDir ? path.dirname(path.resolve(commonDir)) : null;
+  } catch {
+    return null;
+  }
+}
+
 function loadRealPixelmatchOrNull() {
+  const auditDir = path.resolve(__dirname, '..', '..');
+  const mainCheckoutRoot = getMainCheckoutRoot(auditDir);
   const bases = [
     process.env.AUDIT_TYPORA_ROOT,
-    'D:/Projects2027/lowpoly-game/typora-wt-audit',
     path.resolve(__dirname, '..', '..', '..', '..', 'typora-wt-audit'),
+    mainCheckoutRoot && path.join(mainCheckoutRoot, 'typora-wt-audit'),
   ].filter(Boolean);
   for (const base of bases) {
     const pkg = path.join(base, 'package.json');

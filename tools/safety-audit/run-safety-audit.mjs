@@ -1606,23 +1606,72 @@ function mdSafeInline(value) {
   return String(value == null ? '' : value).replace(/\r?\n/g, ' ');
 }
 
+function defaultChiefRoot() {
+  const candidates = [];
+  const push = (dir) => {
+    if (!dir) return;
+    const abs = path.resolve(dir);
+    if (!candidates.includes(abs)) candidates.push(abs);
+  };
+  if (process.env.AUDIT_GAMES_ROOT) push(path.dirname(path.resolve(process.env.AUDIT_GAMES_ROOT)));
+  push(process.env.AUDIT_LOWPOLY_ROOT);
+  push(DEFAULT_REPO_ROOT);
+  push(path.resolve(AUDIT_ROOT, '..', '..'));
+  const commonDir = findGitCommonDir(AUDIT_ROOT) || findGitCommonDir(process.cwd());
+  if (commonDir) {
+    push(path.dirname(commonDir));
+    push(path.dirname(path.dirname(commonDir)));
+  }
+  return candidates.find((dir) => hasGamesMarker(dir, 'boxhead')) || DEFAULT_REPO_ROOT;
+}
+
+function defaultChiefTyporaRoot(root) {
+  const commonDir = findGitCommonDir(AUDIT_ROOT) || findGitCommonDir(process.cwd());
+  const mainRoot = commonDir ? path.dirname(commonDir) : null;
+  const candidates = [
+    path.join(root, 'typora-wt-audit'),
+    process.env.AUDIT_TYPORA_ROOT,
+    mainRoot && path.join(mainRoot, 'typora-wt-audit'),
+    path.join(DEFAULT_REPO_ROOT, 'typora-wt-audit'),
+  ].filter(Boolean);
+  for (const dir of candidates) {
+    const abs = path.resolve(dir);
+    if (fs.existsSync(path.join(abs, 'package.json'))) return abs;
+  }
+  return path.join(root, 'typora-wt-audit');
+}
+
+function toGitBashPath(p) {
+  const norm = String(p).replace(/\\/g, '/');
+  const m = norm.match(/^([A-Za-z]):\/(.*)$/);
+  return m ? `/${m[1].toLowerCase()}/${m[2]}` : norm;
+}
+
+function toForwardSlash(p) {
+  return String(p).replace(/\\/g, '/');
+}
+
+function toWindowsPath(p) {
+  return String(p).replace(/\//g, '\\');
+}
+
 export function buildChiefCliExamples(options = {}) {
-  const root = options.root || 'D:/Projects2027/lowpoly-game';
-  const outDir = options.outDir || 'D:/Projects2027/lowpoly-game/audit/out/safety-audit';
-  const typoraRoot = options.typoraRoot || 'D:/Projects2027/lowpoly-game/typora-wt-audit';
+  const root = options.root || defaultChiefRoot();
+  const outDir = options.outDir || toForwardSlash(path.join(root, 'audit', 'out', 'safety-audit'));
+  const typoraRoot = options.typoraRoot || defaultChiefTyporaRoot(root);
   const chrome = options.chrome || 'C:/Program Files/Google/Chrome/Application/chrome.exe';
   return {
     playwrightRootNote: 'playwright 解析顺序：--playwright-root / 环境变量 AUDIT_PLAYWRIGHT_ROOT（可指向含 playwright 的根或 node_modules 目录）→ AUDIT_TYPORA_ROOT（默认 <主仓>/typora-wt-audit）→ <主仓>/typora-wt-audit、<主仓>/typora → audit/package.json → games/<id>/node_modules，全程 createRequire 只读解析，绝不执行 npm install。',
     gitBash: [
-      'cd /d/Projects2027/lowpoly-game',
-      `export AUDIT_TYPORA_ROOT="${typoraRoot}"`,
-      `export AUDIT_PLAYWRIGHT_ROOT="${typoraRoot}"`,
+      `cd ${toGitBashPath(root)}`,
+      `export AUDIT_TYPORA_ROOT="${toForwardSlash(typoraRoot)}"`,
+      `export AUDIT_PLAYWRIGHT_ROOT="${toForwardSlash(typoraRoot)}"`,
       `export CHROME="${chrome}"`,
-      `node audit/tools/safety-audit/run-safety-audit.mjs --root "${root}" --out "${outDir}" --timeout 45000`,
+      `node audit/tools/safety-audit/run-safety-audit.mjs --root "${toForwardSlash(root)}" --out "${toForwardSlash(outDir)}" --timeout 45000`,
       'echo "exit=$?"',
     ].join('\n'),
     powershell: [
-      "Set-Location 'D:\\Projects2027\\lowpoly-game'",
+      `Set-Location '${toWindowsPath(root)}'`,
       `$env:AUDIT_TYPORA_ROOT = '${typoraRoot.replace(/\//g, '\\')}'`,
       `$env:AUDIT_PLAYWRIGHT_ROOT = '${typoraRoot.replace(/\//g, '\\')}'`,
       `$env:CHROME = '${chrome.replace(/\//g, '\\')}'`,
@@ -1631,7 +1680,7 @@ export function buildChiefCliExamples(options = {}) {
     ].join('\n'),
     externalServerVariant: [
       '# 若已用站点服务伺服总站产物（如 python -m http.server 8765 --directory site --bind 127.0.0.1）：',
-      `node audit/tools/safety-audit/run-safety-audit.mjs --root "${root}" --url-base http://127.0.0.1:8765 --out "${outDir}" --timeout 45000`,
+      `node audit/tools/safety-audit/run-safety-audit.mjs --root "${toForwardSlash(root)}" --url-base http://127.0.0.1:8765 --out "${toForwardSlash(outDir)}" --timeout 45000`,
     ].join('\n'),
     outDirSuggestion: outDir,
     auditSlotNote: '本机存在主根 .team/ 时自动遵守 audit/AGENTS.md §5：确认 .team/chrome.lock 不存在、活跃 slot < 2 后占 1 个非计时 slot，结束后用 renameSync 改名为 released-* 释放（不删除文件）；若 Chief 已在外层 wrapper 持有计时 chrome.lock，请先释放或在外层 wrapper 规划好串行窗口，并传 AUDIT_SAFETY_SKIP_SLOT_CHECK=1 由 Chief 外层统一管理槽位（本工具绝不在持 chrome.lock 的计时窗内并跑）。',

@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { createRequire } from 'node:module';
+import { execFileSync } from 'node:child_process';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
 import { parseArgs, runCompare, main, readJsonLf, writeJsonLf } from '../../tools/golden-compare/run-golden-compare.mjs';
@@ -12,12 +13,32 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const AUDIT_DIR = path.resolve(__dirname, '..', '..');
 const CLI_PATH = path.join(AUDIT_DIR, 'tools', 'golden-compare', 'run-golden-compare.mjs');
 
-function resolvePixelmatch() {
-  const candidates = [
-    process.env.AUDIT_TYPORA_ROOT && path.join(process.env.AUDIT_TYPORA_ROOT, 'package.json'),
-    'D:/Projects2027/lowpoly-game/typora-wt-audit/package.json',
-    path.resolve(AUDIT_DIR, '..', 'typora-wt-audit', 'package.json'),
+function getMainCheckoutRoot(auditDir) {
+  try {
+    const commonDir = execFileSync('git', ['rev-parse', '--path-format=absolute', '--git-common-dir'], {
+      cwd: path.dirname(auditDir),
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'pipe'],
+      timeout: 5000,
+    }).trim();
+    return commonDir ? path.dirname(path.resolve(commonDir)) : null;
+  } catch {
+    return null;
+  }
+}
+
+const MAIN_CHECKOUT_ROOT = getMainCheckoutRoot(AUDIT_DIR);
+
+function typoraRootCandidates() {
+  return [
+    process.env.AUDIT_TYPORA_ROOT,
+    path.resolve(AUDIT_DIR, '..', 'typora-wt-audit'),
+    MAIN_CHECKOUT_ROOT && path.join(MAIN_CHECKOUT_ROOT, 'typora-wt-audit'),
   ].filter(Boolean);
+}
+
+function resolvePixelmatch() {
+  const candidates = typoraRootCandidates().map((root) => path.join(root, 'package.json'));
   for (const pkg of candidates) {
     if (!fs.existsSync(pkg)) continue;
     try {
@@ -37,12 +58,7 @@ function makePng(width, height, fill = [50, 60, 70, 255]) {
 }
 
 function writeFakePngViaPngjs(dir, name, png) {
-  const candidates = [
-    process.env.AUDIT_TYPORA_ROOT,
-    'D:/Projects2027/lowpoly-game/typora-wt-audit',
-    path.resolve(AUDIT_DIR, '..', 'typora-wt-audit'),
-  ].filter(Boolean);
-  for (const root of candidates) {
+  for (const root of typoraRootCandidates()) {
     const pkg = path.join(root, 'package.json');
     if (!fs.existsSync(pkg)) continue;
     try {

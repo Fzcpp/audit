@@ -3,6 +3,7 @@
 
 import fs from 'node:fs';
 import path from 'node:path';
+import { execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 
 import { createMountIRPageApi } from '../../prototypes/mountir/mountir.mjs';
@@ -42,8 +43,8 @@ export function resolveSystemFont(fontPathOption) {
 
 export function resolveBaselineWasm(baselineRoot) {
   // An explicitly requested root must contain the baseline wasm; falling through to
-  // the env var or the hardcoded typora-wt-audit path would silently compare against
-  // a different oracle than the one requested.
+  // the env var or another candidate root would silently compare against a different
+  // oracle than the one requested.
   if (baselineRoot) {
     const explicit = path.join(baselineRoot, 'layout-kernel', 'dist', 'layout_kernel.wasm');
     if (fs.existsSync(explicit) && fs.statSync(explicit).isFile()) return explicit;
@@ -51,7 +52,16 @@ export function resolveBaselineWasm(baselineRoot) {
   }
   const roots = [];
   if (process.env.AUDIT_TYPORA_ROOT) roots.push(process.env.AUDIT_TYPORA_ROOT);
-  roots.push('D:/Projects2027/lowpoly-game/typora-wt-audit');
+  roots.push(path.resolve(AUDIT_ROOT, '..', 'typora-wt-audit'));
+  try {
+    const commonDir = execFileSync('git', ['rev-parse', '--path-format=absolute', '--git-common-dir'], {
+      cwd: path.dirname(AUDIT_ROOT),
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'pipe'],
+      timeout: 5000,
+    }).trim();
+    if (commonDir) roots.push(path.join(path.dirname(path.resolve(commonDir)), 'typora-wt-audit'));
+  } catch { /* git unavailable: keep env + sibling candidates only */ }
   for (const r of roots) {
     const p = path.join(r, 'layout-kernel', 'dist', 'layout_kernel.wasm');
     if (fs.existsSync(p) && fs.statSync(p).isFile()) return p;

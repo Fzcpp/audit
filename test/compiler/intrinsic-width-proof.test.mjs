@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
+import { execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 
 import {
@@ -44,6 +45,35 @@ import {
 
 const TEST_DIR = path.dirname(fileURLToPath(import.meta.url));
 const AUDIT_DIR = path.resolve(TEST_DIR, '..', '..');
+
+function getMainCheckoutRoot(auditDir) {
+  try {
+    const commonDir = execFileSync('git', ['rev-parse', '--path-format=absolute', '--git-common-dir'], {
+      cwd: path.dirname(auditDir),
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'pipe'],
+      timeout: 5000,
+    }).trim();
+    return commonDir ? path.dirname(path.resolve(commonDir)) : null;
+  } catch {
+    return null;
+  }
+}
+
+const MAIN_CHECKOUT_ROOT = getMainCheckoutRoot(AUDIT_DIR);
+
+function findBaselineWasmForLk2() {
+  const envRoot = process.env.AUDIT_TYPORA_ROOT || path.resolve(AUDIT_DIR, '..', 'typora-wt-audit');
+  const candidates = [
+    path.join(envRoot, 'layout-kernel', 'dist', 'layout_kernel.wasm'),
+    path.join(AUDIT_DIR, '..', 'typora-wt-audit', 'layout-kernel', 'dist', 'layout_kernel.wasm'),
+    MAIN_CHECKOUT_ROOT && path.join(MAIN_CHECKOUT_ROOT, 'typora-wt-audit', 'layout-kernel', 'dist', 'layout_kernel.wasm'),
+  ].filter(Boolean);
+  for (const c of candidates) {
+    try { if (fs.existsSync(c)) return c; } catch {}
+  }
+  return null;
+}
 
 function baseTemplateWithNodes(extraSlots = [], extraNodes = []) {
   const nodes = [
@@ -2994,17 +3024,8 @@ test('R7 hard invariants: single-source and semantically-consistent positive cas
   assert.equal(proveIntrinsicWidthIsolation({ kind: 'text', node: { tag: 'div', staticClasses: 'score', attrs: { class: 'other' }, style: 'width:150px' } }, null).proven, false);
 });
 
-test('R7 mixed fuzz (>= 10,000 cases, DOM-consistent + multi-source conflicts) with 0 oracle false positives and LK2 wasm check of >=500 proven:true samples', async () => {
-  let baselineWasmPath = null;
-  const envRoot = process.env.AUDIT_TYPORA_ROOT || path.resolve(AUDIT_DIR, '..', 'typora-wt-audit');
-  const candidates = [
-    path.join(envRoot, 'layout-kernel', 'dist', 'layout_kernel.wasm'),
-    path.join(AUDIT_DIR, '..', 'typora-wt-audit', 'layout-kernel', 'dist', 'layout_kernel.wasm'),
-    'D:/Projects2027/lowpoly-game/typora-wt-audit/layout-kernel/dist/layout_kernel.wasm',
-  ];
-  for (const c of candidates) {
-    try { if (fs.existsSync(c)) { baselineWasmPath = c; break; } } catch {}
-  }
+test('R7 mixed fuzz (>= 10,000 cases, DOM-consistent + multi-source conflicts) with 0 oracle false positives and LK2 wasm check of >=500 proven:true samples', async (t) => {
+  const baselineWasmPath = findBaselineWasmForLk2();
   let wasmModule = null;
   if (baselineWasmPath) {
     wasmModule = await WebAssembly.compile(fs.readFileSync(baselineWasmPath));
@@ -3347,8 +3368,12 @@ test('R7 mixed fuzz (>= 10,000 cases, DOM-consistent + multi-source conflicts) w
   }
 
   assert.equal(oracleFalsePositives, 0);
-  assert.ok(lk2Checked >= 500, 'at least 500 proven:true DOM-consistent samples must be checked via baseline LK2 wasm (got ' + lk2Checked + ')');
   console.log('    [R7 mixed fuzz] total=' + N + ', DOM-consistent=' + domConsistentCount + ' (provenTrue=' + trueInConsistent + '), multi-source conflict=' + conflictGroupCount + ' (provenTrue cross-checked=' + trueInConflictGroupsChecked + '), oracle false positives=' + oracleFalsePositives + ', LK2 wasm checked proven:true samples=' + lk2Checked + ' (width changes>0.5px=' + lk2ChangedCount + ')');
+  if (!wasmModule) {
+    t.skip('baseline layout_kernel.wasm not found (set AUDIT_TYPORA_ROOT): oracle fuzz ran with 0 false positives, LK2 wasm check of >=500 proven:true samples skipped (M105 optional external baseline)');
+    return;
+  }
+  assert.ok(lk2Checked >= 500, 'at least 500 proven:true DOM-consistent samples must be checked via baseline LK2 wasm (got ' + lk2Checked + ')');
 });
 
 function cssStringToLk2Style(styleStr) {
@@ -3506,17 +3531,10 @@ test('R7 round-2 review P1-1..P1-4 exact reproductions (proven:false, strict AIR
   assertTrueBoth("P1-4 positive: whitespace-only class difference 'a b' vs '  a\tb '", clPair('a b', '  a\tb '), []);
 });
 
-test('R7 round-2 targeted neighborhood fuzz (>= 5000 cases on partial ancestors, lossless style, order, class tokens) vs independent oracle and LK2 wasm', async () => {
+test('R7 round-2 targeted neighborhood fuzz (>= 5000 cases on partial ancestors, lossless style, order, class tokens) vs independent oracle and LK2 wasm', async (t) => {
   const rng = createRng(2026122507);
-  const envRoot = process.env.AUDIT_TYPORA_ROOT || path.resolve(AUDIT_DIR, '..', 'typora-wt-audit');
-  const wasmCandidates = [
-    path.join(envRoot, 'layout-kernel', 'dist', 'layout_kernel.wasm'),
-    'D:/Projects2027/lowpoly-game/typora-wt-audit/layout-kernel/dist/layout_kernel.wasm',
-  ];
-  let wasmPath = null;
-  for (const c of wasmCandidates) { try { if (fs.existsSync(c)) { wasmPath = c; break; } } catch {} }
-  assert.ok(wasmPath, 'baseline layout_kernel.wasm must be locatable for LK2 verification');
-  const wasmModule = await WebAssembly.compile(fs.readFileSync(wasmPath));
+  const wasmPath = findBaselineWasmForLk2();
+  const wasmModule = wasmPath ? await WebAssembly.compile(fs.readFileSync(wasmPath)) : null;
 
   function specOf(selText) {
     const ast = parseSelector(selText);
@@ -3876,7 +3894,7 @@ test('R7 round-2 targeted neighborhood fuzz (>= 5000 cases on partial ancestors,
     if (res.proven) {
       oracleCheckedProvenTrue += 1;
       // LK2 wasm check on proven:true samples using their oracle computed display & width (exact computed style -> LK2):
-      if (lk2Checked < 500) {
+      if (wasmModule && lk2Checked < 500) {
         const domInfo = makeRealDom(realHostForOracle, nodes, interpCombos[0], templateRootIsDocRoot);
         const cc = computeDomComputed(domInfo, 1, rules);
         // Only run LK2 on non-percentage px or auto widths with static positioning to keep LK2 style input exact:
@@ -3935,8 +3953,12 @@ test('R7 round-2 targeted neighborhood fuzz (>= 5000 cases on partial ancestors,
   }
   assert.equal(falsePositives, 0);
   assert.equal(lk2Changed, 0);
-  assert.ok(lk2Checked >= 200, `expected at least 200 proven:true samples verified by LK2 wasm, got ${lk2Checked}`);
   console.log('    [R7 round-2 neighborhood fuzz] total=' + N + ', provenTrue=' + provenTrueTotal + ' (byCat=' + JSON.stringify(provenTrueByCategory) + '), oracleCheckedProvenTrue=' + oracleCheckedProvenTrue + ', oracle false positives=' + falsePositives + ', LK2 wasm checked=' + lk2Checked + ' (width delta>0.5px=' + lk2Changed + ')');
+  if (!wasmModule) {
+    t.skip('baseline layout_kernel.wasm not found (set AUDIT_TYPORA_ROOT): oracle fuzz ran with 0 false positives, LK2 wasm verification of >=200 proven:true samples skipped (M105 optional external baseline)');
+    return;
+  }
+  assert.ok(lk2Checked >= 200, `expected at least 200 proven:true samples verified by LK2 wasm, got ${lk2Checked}`);
 });
 
 test('R8 review P1-1 reproductions: subject pseudo-class :is/:where/nested :not with combinators never short-circuit via truncated stateContext', () => {
