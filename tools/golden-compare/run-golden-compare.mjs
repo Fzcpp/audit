@@ -574,6 +574,8 @@ export async function captureFromPage(config, deps, overrides = {}) {
 }
 
 export async function runCompare(options) {
+  // 先校验 mode（非法 mode/空串必须在加载 pixelmatch 等外部依赖前拒绝，缺依赖环境也要回到 /mode/ 错误）
+  const mode = assertMode(options.mode);
   const deps = options.deps || loadNodeDeps({ typoraRoot: options.typoraRoot });
   const golden = options.golden && typeof options.golden === 'object'
     ? options.golden
@@ -612,7 +614,6 @@ export async function runCompare(options) {
 
   if (!referencePng) throw new Error('必须提供 --reference <png>');
 
-  const mode = assertMode(options.mode);
   const result = evaluateGolden({
     golden,
     referencePng,
