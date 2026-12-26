@@ -905,7 +905,9 @@ fn run_engine<'a, S: LayoutSource<'a>>(
             engine.layout_absolute(index, base, parent_font);
         }
     }
-    let cache_out = engine.cache.take();
+    // M434: move the cache field out instead of take() so Engine's drop glue
+    // no longer emits drop_in_place<Option<LayoutCache>> on every frame.
+    let cache_out = engine.cache;
     let out = engine.out;
     if crate::layout::WASM_BODY11_FAST {
         // WasmBody11 C5：只清本帧写过的槽位（touched 清单），不扫全 slot 表。

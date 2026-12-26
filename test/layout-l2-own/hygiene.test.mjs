@@ -661,6 +661,34 @@ test('⑥ own kernel wasm budget + structural invariants (M267..M426 provenance;
   // was not re-measured in this task (M405 prototype on the M383 base measured
   // block_fill 10,052 -> 4,716 B codesize, touched 321,020 -> 315,684 B; touched
   // codesize is not converted to browser latency).
+  // M434 (LayoutCache cold-path trim per the M414 plan, applied on the M426 base):
+  // semantics-preserving cold helpers / branch gates in layout/cache.rs,
+  // layout/mod.rs and audit_abi.rs:
+  // - cache.rs: CallKey::new_absolute float bits -> cold float_key_bits;
+  //   put_variant occupied arm -> cold put_variant_occupied; cache_lookup fast-hit
+  //   finalize (hit counter + complete_incomplete_entry + CachedSubtree drop) ->
+  //   cold cache_lookup_fast_hit_finish; cache_store lines_of lookup -> cold
+  //   append_lines_of_cold, subgrid origin lookup -> cold subgrid_origin_cold,
+  //   both early-return ticket drops -> cold drop_cache_ticket_cold /
+  //   drop_cache_ticket_parts_cold; build-loop DIRTY_STORE_NODE_LIMIT check gated
+  //   by !WASM_BODY11_FAST (v11 counting pre-pass already breaks on >256 dirty
+  //   subtrees); effective_fonts/out/padding_boxes indexed via .get() instead of
+  //   panicking indexing;
+  // - layout/mod.rs: run_engine moves engine.cache out instead of take() so
+  //   drop_in_place<Option<LayoutCache>> leaves the touched set;
+  // - audit_abi.rs: recycle the frame touched buffer via cache_scratch.put_touched.
+  // Artifact 525,926 -> 525,702 B (-224 B, under the unchanged 584,723 B budget);
+  // two fresh offline --locked rebuilds (separate empty CARGO_TARGET_DIRs)
+  // byte-identical sha256 1128cfad...f47a; exports 23 / imports 0 unchanged.
+  // 241-box computeKernelBoxReport hash 8f3ea1b6...fb83 (29 handles, 194 bytes)
+  // and 241-row SoA hash 96691f21...cbbd unchanged; M414 326-box cold fixture
+  // (relative BFC + floats / absolute / grid+subgrid / table lines_of / 301-node
+  // oversized dirty subtree / small dirty + 3 deltas + remount) bit-identical to
+  // the M426 base; cargo test --offline --locked 75 passed / 0 failed; new
+  // test/layout-l2-own/m434-cache-cold-trim.test.mjs. Touched Liftoff codesize was
+  // not re-measured in this task (M414 prototype on the M396 base measured touched
+  // 116 -> 115 functions / codesize 307,000 -> 302,504 B, cache_store 10,596 ->
+  // 8,168 B; touched codesize is not converted to browser latency).
   // M429 budget-only policy: no exact size/sha pin. Provenance of the committed
   // dist artifact at the M429 baseline (for reviewers rebuilding in a clean
   // CARGO_TARGET_DIR and comparing against dist directly): 525,926 B,
