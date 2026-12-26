@@ -155,7 +155,7 @@ test('parseArgs validates mode/method and parses flags', () => {
 
 test('assertSafeOutDir and discoverCaseDirs enforce scope safety and deterministic group order', () => {
   assert.throws(() => assertSafeOutDir(''), /--out-dir/);
-  assert.throws(() => assertSafeOutDir('D:/Projects2027/lowpoly-game/typora-wt-audit/out/x'), /Refusing/);
+  assert.throws(() => assertSafeOutDir('D:/synthetic/typora-wt-audit/out/x'), /Refusing/);
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'm33-core-test-'));
   try {
     const okDir = assertSafeOutDir(path.join(tmp, 'out'));

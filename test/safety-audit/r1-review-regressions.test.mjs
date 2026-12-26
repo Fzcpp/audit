@@ -3,6 +3,8 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { execFileSync } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
 
 import {
   executeTrajectoryStep,
@@ -12,13 +14,35 @@ import {
 } from '../../tools/safety-audit/run-safety-audit.mjs';
 import { GAME_IDS, SAFETY_TRAJECTORIES } from '../../tools/safety-audit/trajectories.mjs';
 
+const AUDIT_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
+
+function getMainCheckoutRoot(auditDir) {
+  try {
+    const commonDir = execFileSync('git', ['rev-parse', '--path-format=absolute', '--git-common-dir'], {
+      cwd: path.dirname(auditDir),
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'pipe'],
+      timeout: 5000,
+    }).trim();
+    return commonDir ? path.dirname(path.resolve(commonDir)) : null;
+  } catch {
+    return null;
+  }
+}
+
 function findGamesRootForSourceRef() {
   const candidates = [
     process.env.AUDIT_GAMES_ROOT,
     path.resolve(process.cwd(), '..', 'games'),
-    'D:/Projects2027/lowpoly-game/games',
   ].filter(Boolean);
+  const mainCheckoutRoot = getMainCheckoutRoot(AUDIT_ROOT);
+  if (mainCheckoutRoot) candidates.push(path.join(mainCheckoutRoot, 'games'));
   return candidates.find((dir) => fs.existsSync(path.join(dir, 'fruit-ninja', 'src', 'game.ts'))) || null;
+}
+
+function resolveLowpolyRootForSim() {
+  const gamesRoot = findGamesRootForSourceRef();
+  return gamesRoot ? path.dirname(gamesRoot) : AUDIT_ROOT;
 }
 
 test('P1-1 源码锚点复核（只读）：fruit-ninja 1.8s ready 倒计时、pauseBtn.disabled 与 Escape/KeyP 仅在 playing 生效', (t) => {
@@ -286,7 +310,7 @@ test('P1-1 模拟验证：用真实 runSingleGameAudit 驱动 fruit-ninja 真实
   const startWall = process.hrtime.bigint();
   const { sim, browser } = createFruitNinjaSim();
   const result = await runSingleGameAudit(browser, traj, {
-    lowpolyRoot: 'D:/Projects2027/lowpoly-game',
+    lowpolyRoot: resolveLowpolyRootForSim(),
     serverOrigin: 'http://127.0.0.1:12345',
     timeoutMs: 45000,
     log: false,
@@ -313,7 +337,7 @@ test('P1-1 负对照（证明状态机模拟器有牙）：去掉两个 #pause-b
 
   const { sim, browser } = createFruitNinjaSim();
   const result = await runSingleGameAudit(browser, unfixed, {
-    lowpolyRoot: 'D:/Projects2027/lowpoly-game',
+    lowpolyRoot: resolveLowpolyRootForSim(),
     serverOrigin: 'http://127.0.0.1:12345',
     timeoutMs: 45000,
     log: false,

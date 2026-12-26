@@ -16,6 +16,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import { createRequire } from 'node:module';
+import { execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 
 import { computePaintBlob, computeInkMass, computeInkShift, compareBoxTree } from './compare-metrics.mjs';
@@ -23,6 +24,20 @@ import { computePaintBlob, computeInkMass, computeInkShift, compareBoxTree } fro
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const AUDIT_DIR = path.resolve(__dirname, '..', '..');
 const MAIN_ROOT = path.resolve(AUDIT_DIR, '..');
+
+function getMainCheckoutRoot(auditDir) {
+  try {
+    const commonDir = execFileSync('git', ['rev-parse', '--path-format=absolute', '--git-common-dir'], {
+      cwd: path.dirname(auditDir),
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'pipe'],
+      timeout: 5000,
+    }).trim();
+    return commonDir ? path.dirname(path.resolve(commonDir)) : null;
+  } catch {
+    return null;
+  }
+}
 
 function findDir(candidates, markerRel) {
   for (const c of candidates.filter(Boolean)) {
@@ -40,16 +55,17 @@ function sha256File(p) {
 }
 
 export function verifyOfficialCache(options = {}) {
+  const mainCheckoutRoot = getMainCheckoutRoot(AUDIT_DIR);
   const typoraRuntimeRoot = options.typoraRuntimeRoot || findDir([
     process.env.AUDIT_TYPORA_OUTPUT_ROOT,
     path.join(MAIN_ROOT, 'typora'),
-    'D:/Projects2027/lowpoly-game/typora',
+    mainCheckoutRoot && path.join(mainCheckoutRoot, 'typora'),
   ], 'verify-output/conformance-typora');
 
   const typoraPkgRoot = options.typoraPkgRoot || findDir([
     process.env.AUDIT_TYPORA_ROOT,
     path.join(MAIN_ROOT, 'typora-wt-audit'),
-    'D:/Projects2027/lowpoly-game/typora-wt-audit',
+    mainCheckoutRoot && path.join(mainCheckoutRoot, 'typora-wt-audit'),
   ], 'package.json');
 
   if (!typoraRuntimeRoot || !typoraPkgRoot) {

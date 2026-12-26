@@ -7,7 +7,7 @@
  * 并核查无残留 Chromium 进程。
  *
  * 用法（在 audit/ 下）：
- *   AUDIT_TYPORA_ROOT=D:/Projects2027/lowpoly-game/typora-wt-audit node tools/golden-compare/run-remote-selftest.mjs
+ *   AUDIT_TYPORA_ROOT=<path-to-typora-wt-audit> node tools/golden-compare/run-remote-selftest.mjs
  */
 import fs from 'node:fs';
 import os from 'node:os';
@@ -21,11 +21,26 @@ const MAIN_ROOT = path.resolve(AUDIT_DIR, '..');
 const REMOTE_DIR = 'audit-work/m57-golden-cmp';
 const CASE_IDS = ['flex-button-zfill', 'hud-topbar-row', 'ui-controls'];
 
+function getMainCheckoutRoot(auditDir) {
+  try {
+    const commonDir = execFileSync('git', ['rev-parse', '--path-format=absolute', '--git-common-dir'], {
+      cwd: path.dirname(auditDir),
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'pipe'],
+      timeout: 5000,
+    }).trim();
+    return commonDir ? path.dirname(path.resolve(commonDir)) : null;
+  } catch {
+    return null;
+  }
+}
+
 function resolveTyporaRoot() {
+  const mainCheckoutRoot = getMainCheckoutRoot(AUDIT_DIR);
   const candidates = [
     process.env.AUDIT_TYPORA_ROOT,
     path.join(MAIN_ROOT, 'typora-wt-audit'),
-    'D:/Projects2027/lowpoly-game/typora-wt-audit',
+    mainCheckoutRoot && path.join(mainCheckoutRoot, 'typora-wt-audit'),
   ].filter(Boolean);
   for (const c of candidates) if (fs.existsSync(path.join(c, 'package.json'))) return c;
   throw new Error('找不到 typora-wt-audit 根目录');

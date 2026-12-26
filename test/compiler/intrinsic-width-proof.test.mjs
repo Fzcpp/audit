@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
+import { execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 
 import {
@@ -44,6 +45,22 @@ import {
 
 const TEST_DIR = path.dirname(fileURLToPath(import.meta.url));
 const AUDIT_DIR = path.resolve(TEST_DIR, '..', '..');
+
+function getMainCheckoutRoot(auditDir) {
+  try {
+    const commonDir = execFileSync('git', ['rev-parse', '--path-format=absolute', '--git-common-dir'], {
+      cwd: path.dirname(auditDir),
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'pipe'],
+      timeout: 5000,
+    }).trim();
+    return commonDir ? path.dirname(path.resolve(commonDir)) : null;
+  } catch {
+    return null;
+  }
+}
+
+const MAIN_CHECKOUT_ROOT = getMainCheckoutRoot(AUDIT_DIR);
 
 function baseTemplateWithNodes(extraSlots = [], extraNodes = []) {
   const nodes = [
@@ -3000,8 +3017,8 @@ test('R7 mixed fuzz (>= 10,000 cases, DOM-consistent + multi-source conflicts) w
   const candidates = [
     path.join(envRoot, 'layout-kernel', 'dist', 'layout_kernel.wasm'),
     path.join(AUDIT_DIR, '..', 'typora-wt-audit', 'layout-kernel', 'dist', 'layout_kernel.wasm'),
-    'D:/Projects2027/lowpoly-game/typora-wt-audit/layout-kernel/dist/layout_kernel.wasm',
-  ];
+    MAIN_CHECKOUT_ROOT && path.join(MAIN_CHECKOUT_ROOT, 'typora-wt-audit', 'layout-kernel', 'dist', 'layout_kernel.wasm'),
+  ].filter(Boolean);
   for (const c of candidates) {
     try { if (fs.existsSync(c)) { baselineWasmPath = c; break; } } catch {}
   }
@@ -3511,8 +3528,8 @@ test('R7 round-2 targeted neighborhood fuzz (>= 5000 cases on partial ancestors,
   const envRoot = process.env.AUDIT_TYPORA_ROOT || path.resolve(AUDIT_DIR, '..', 'typora-wt-audit');
   const wasmCandidates = [
     path.join(envRoot, 'layout-kernel', 'dist', 'layout_kernel.wasm'),
-    'D:/Projects2027/lowpoly-game/typora-wt-audit/layout-kernel/dist/layout_kernel.wasm',
-  ];
+    MAIN_CHECKOUT_ROOT && path.join(MAIN_CHECKOUT_ROOT, 'typora-wt-audit', 'layout-kernel', 'dist', 'layout_kernel.wasm'),
+  ].filter(Boolean);
   let wasmPath = null;
   for (const c of wasmCandidates) { try { if (fs.existsSync(c)) { wasmPath = c; break; } } catch {} }
   assert.ok(wasmPath, 'baseline layout_kernel.wasm must be locatable for LK2 verification');

@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import { createRequire } from 'node:module';
+import { execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 
 import {
@@ -23,13 +24,32 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const AUDIT_DIR = path.resolve(__dirname, '..', '..');
 const MAIN_ROOT = path.resolve(AUDIT_DIR, '..');
 
-function tryLoadTyporaModule(name) {
-  const bases = [
+function getMainCheckoutRoot(auditDir) {
+  try {
+    const commonDir = execFileSync('git', ['rev-parse', '--path-format=absolute', '--git-common-dir'], {
+      cwd: path.dirname(auditDir),
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'pipe'],
+      timeout: 5000,
+    }).trim();
+    return commonDir ? path.dirname(path.resolve(commonDir)) : null;
+  } catch {
+    return null;
+  }
+}
+
+const MAIN_CHECKOUT_ROOT = getMainCheckoutRoot(AUDIT_DIR);
+
+function typoraRootCandidates() {
+  return [
     process.env.AUDIT_TYPORA_ROOT,
     path.join(MAIN_ROOT, 'typora-wt-audit'),
-    'D:/Projects2027/lowpoly-game/typora-wt-audit',
+    MAIN_CHECKOUT_ROOT && path.join(MAIN_CHECKOUT_ROOT, 'typora-wt-audit'),
   ].filter(Boolean);
-  for (const base of bases) {
+}
+
+function tryLoadTyporaModule(name) {
+  for (const base of typoraRootCandidates()) {
     const pkg = path.join(base, 'package.json');
     if (!fs.existsSync(pkg)) continue;
     try {
@@ -47,11 +67,7 @@ const PNG = pngjsMod?.PNG || null;
 // 动态 import 官方纯函数 ink-mass.mjs 作为交叉对拍参考（无 node 内置之外副作用；缺基线时降级为测试内独立参考实现）。
 let officialInkMassOf = null;
 let officialInkBackgroundOf = null;
-for (const base of [
-  process.env.AUDIT_TYPORA_ROOT,
-  path.join(MAIN_ROOT, 'typora-wt-audit'),
-  'D:/Projects2027/lowpoly-game/typora-wt-audit',
-].filter(Boolean)) {
+for (const base of typoraRootCandidates()) {
   const p = path.join(base, 'tools', 'ink-mass.mjs');
   if (fs.existsSync(p)) {
     try {
@@ -724,11 +740,11 @@ test('集成回放：本地留存的官方 render-golden 真实产物（有则�
   if (!realPixelmatch || !PNG) return t.skip('未找到真实 pixelmatch/pngjs');
   const refTypora = fs.existsSync(path.join(MAIN_ROOT, 'typora', 'verify-output', 'conformance-typora'))
     ? path.join(MAIN_ROOT, 'typora')
-    : 'D:/Projects2027/lowpoly-game/typora';
+    : (MAIN_CHECKOUT_ROOT ? path.join(MAIN_CHECKOUT_ROOT, 'typora') : path.join(MAIN_ROOT, 'typora'));
   const cacheDir = path.join(refTypora, 'verify-output', 'conformance-typora');
   const goldenDir = fs.existsSync(path.join(MAIN_ROOT, 'typora-wt-audit', 'golden'))
     ? path.join(MAIN_ROOT, 'typora-wt-audit', 'golden')
-    : 'D:/Projects2027/lowpoly-game/typora-wt-audit/golden';
+    : (MAIN_CHECKOUT_ROOT ? path.join(MAIN_CHECKOUT_ROOT, 'typora-wt-audit', 'golden') : path.join(MAIN_ROOT, 'typora-wt-audit', 'golden'));
   const refDir = path.join(refTypora, 'verify-output', 'conformance');
   if (!fs.existsSync(cacheDir) || !fs.existsSync(goldenDir)) {
     return t.skip('本机无 typora/verify-output/conformance-typora 历史缓存目录（非干净源码必带产物），跳过缓存回放');
