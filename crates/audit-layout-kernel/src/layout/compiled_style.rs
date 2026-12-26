@@ -1965,8 +1965,20 @@ impl CompiledStyle {
         }
     }
 
+    /// M396: inline fast path only resolves pre-parsed px lengths; percent/em/
+    /// rem/ch/dynamic unit math moves to a cold helper so the 241-node FULL
+    /// cold mount (all px lengths) does not Liftoff-compile it at every call site.
     #[inline]
     fn resolve_length_slot(&self, slot: CachedLength, field: Field, basis: f32, font: f32) -> Option<f32> {
+        match slot {
+            CachedLength::Known(value) => value,
+            other => self.resolve_length_slot_slow(other, field, basis, font),
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn resolve_length_slot_slow(&self, slot: CachedLength, field: Field, basis: f32, font: f32) -> Option<f32> {
         match slot {
             CachedLength::Known(value) => value,
             CachedLength::Percent(value) => Some(basis * value / 100.0),
@@ -1975,6 +1987,104 @@ impl CompiledStyle {
             CachedLength::Ch(value) => if self.ch_width > 0.0 { Some(value * self.ch_width) } else { None },
             _ => self.resolve_length_dynamic(field, basis, font),
         }
+    }
+
+    /// M396: min/max-width resolution + border-box shrink cold branch. The
+    /// 241-node FULL scene has neither min-width nor max-width, so both slots
+    /// are Known(None) and this returns without compiling the slow helper.
+    #[inline]
+    pub(super) fn min_max_width_len(
+        &self,
+        basis: f32,
+        font: f32,
+        border_box: bool,
+        chrome: f32,
+    ) -> (Option<f32>, Option<f32>) {
+        if matches!(self.lengths.min_width, CachedLength::Known(None))
+            && matches!(self.lengths.max_width, CachedLength::Known(None))
+        {
+            return (None, None);
+        }
+        self.min_max_width_len_slow(basis, font, border_box, chrome)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn min_max_width_len_slow(
+        &self,
+        basis: f32,
+        font: f32,
+        border_box: bool,
+        chrome: f32,
+    ) -> (Option<f32>, Option<f32>) {
+        let shrink = |value: Option<f32>| value.map(|px| if border_box { (px - chrome).max(0.0) } else { px });
+        let min_w = shrink(if crate::layout::WASM_BODY6_FAST { self.min_width_len(basis, font) } else { self.length_key("minWidth", basis, font) });
+        let max_w = shrink(if crate::layout::WASM_BODY6_FAST { self.max_width_len(basis, font) } else { self.length_key("maxWidth", basis, font) });
+        (min_w, max_w)
+    }
+
+    /// M396: min/max-height resolution + percentage guard + border-box shrink
+    /// cold branch (both slots Known(None) in the 241-node FULL scene).
+    #[inline]
+    pub(super) fn min_max_height_len(
+        &self,
+        basis: f32,
+        font: f32,
+        border_box: bool,
+        chrome_v: f32,
+    ) -> (Option<f32>, Option<f32>) {
+        if matches!(self.lengths.min_height, CachedLength::Known(None))
+            && matches!(self.lengths.max_height, CachedLength::Known(None))
+        {
+            return (None, None);
+        }
+        self.min_max_height_len_slow(basis, font, border_box, chrome_v)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn min_max_height_len_slow(
+        &self,
+        basis: f32,
+        font: f32,
+        border_box: bool,
+        chrome_v: f32,
+    ) -> (Option<f32>, Option<f32>) {
+        let shrink_v = |value: Option<f32>| value.map(|px| if border_box { (px - chrome_v).max(0.0) } else { px });
+        let min_h_raw = if crate::layout::WASM_BODY6_FAST { self.min_height_len(basis, font) } else { self.length_key("minHeight", basis, font) };
+        let min_h = match min_h_raw {
+            Some(_) if basis <= 0.0 && self.get(Field::MinHeight).contains('%') => None,
+            other => shrink_v(other),
+        };
+        let max_h_raw = if crate::layout::WASM_BODY6_FAST { self.max_height_len(basis, font) } else { self.length_key("maxHeight", basis, font) };
+        let max_h = match max_h_raw {
+            Some(_) if basis <= 0.0 && self.get(Field::MaxHeight).contains('%') => None,
+            other => shrink_v(other),
+        };
+        (min_h, max_h)
+    }
+
+    /// M396: height resolution with the indefinite-containing-block percent
+    /// guard split to a cold helper; the 241-node FULL scene always lays out
+    /// against a positive containing height and px lengths.
+    #[inline]
+    pub(super) fn height_len_guarded(&self, basis: f32, font: f32) -> Option<f32> {
+        let raw = if crate::layout::WASM_BODY6_FAST { self.height_len(basis, font) } else { self.length_key("height", basis, font) };
+        match raw {
+            Some(value) if basis <= 0.0 => self.height_len_indefinite(value, font),
+            other => other,
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn height_len_indefinite(&self, value: f32, _font: f32) -> Option<f32> {
+        if self.get(Field::Height).contains('%') { None } else { Some(value) }
+    }
+
+    #[inline]
+    pub(super) fn has_line_clamp_field(&self) -> bool {
+        self.fields[Field::WebkitLineClamp as usize].is_some()
     }
 
     #[cold]

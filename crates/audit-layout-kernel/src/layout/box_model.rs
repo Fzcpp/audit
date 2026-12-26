@@ -187,22 +187,23 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
         if content_w < 0.0 { content_w = 0.0; }
         // min/max-width 也受 box-sizing 影响：border-box 时它包含 padding+border，
         // 直接当内容宽 clamp 会让 `min-width:131px; padding:0 24px` 的按钮宽出 50px。
-        let shrink = |value: Option<f32>| value.map(|px| if border_box { (px - chrome).max(0.0) } else { px });
-        let min_w = if crate::layout::WASM_BODY6_FAST {
-            shrink(style_value.min_width_len(containing_width, font_size))
+        // M396：min/max 解析与 border-box 折算冷分支 extracted to CompiledStyle。
+        let (min_w, max_w) = if crate::layout::WASM_BODY6_FAST {
+            style_value.min_max_width_len(containing_width, font_size, border_box, chrome)
         } else {
-            shrink(style_value.length_key("minWidth", containing_width, font_size))
-        };
-        let max_w = if crate::layout::WASM_BODY6_FAST {
-            shrink(style_value.max_width_len(containing_width, font_size))
-        } else {
-            shrink(style_value.length_key("maxWidth", containing_width, font_size))
+            let shrink = |value: Option<f32>| value.map(|px| if border_box { (px - chrome).max(0.0) } else { px });
+            (
+                shrink(style_value.length_key("minWidth", containing_width, font_size)),
+                shrink(style_value.length_key("maxWidth", containing_width, font_size)),
+            )
         };
         content_w = clamp_to(content_w, min_w, max_w);
         // 表格 auto 宽是 shrink-to-fit（列自然宽 + 间距），不是填满包含块。
-        if is_table_container && width_css.is_none() && forced.is_none() {
-            content_w = self.table_natural_content_width(
-                index, containing_width, font_size, margin.horizontal(), chrome, min_w, max_w,
+        // M396：表格 auto 宽判断与计算移入冷 helper（241-node 场景无 table 容器）。
+        if is_table_container {
+            content_w = self.table_auto_width(
+                index, content_w, width_css, forced, containing_width, font_size,
+                margin.horizontal(), chrome, min_w, max_w,
             );
         }
         // 容器尺寸 containment（container-type: size/inline-size）：auto 宽按 0 内容尺寸算
@@ -213,27 +214,17 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
             let container_type = self.field_keyword(index, Field::ContainerType, "normal");
             (container_type == "size" || container_type == "inline-size", container_type == "size")
         };
-        if container_size && width_css.is_none() && forced.is_none() {
-            content_w = clamp_to(0.0, min_w, max_w);
+        if container_size {
+            content_w = Self::container_size_width(content_w, width_css, forced, min_w, max_w);
         }
         // min/max-height 同样是边框盒语义（CSS 2.1 §10.7）：border-box 时先减掉 padding+border。
         // 直接当内容盒夹会让 `min-height:84px; padding:16px 18px; border:1px` 的卡片高 118
         // 而不是 84（打砖块/水果忍者的模式卡整体高 34px，并把整页往下推）。
-        let shrink_v = |value: Option<f32>| value.map(|px| if border_box { (px - chrome_v).max(0.0) } else { px });
+        // M396：min/max 解析与百分比保护 extracted to CompiledStyle cold helper。
         let (min_h_css, max_h_css) = if crate::layout::WASM_BODY2_FAST {
-            let min_h_raw = if crate::layout::WASM_BODY6_FAST { style_value.min_height_len(containing_height, font_size) } else { style_value.length_key("minHeight", containing_height, font_size) };
-            let min_h = match min_h_raw {
-                // 百分比 min-height 按包含块内容高度解；包含块高度不确定时按 auto（不夹）。
-                Some(_) if containing_height <= 0.0 && style_value.get(Field::MinHeight).contains('%') => None,
-                other => shrink_v(other),
-            };
-            let max_h_raw = if crate::layout::WASM_BODY6_FAST { style_value.max_height_len(containing_height, font_size) } else { style_value.length_key("maxHeight", containing_height, font_size) };
-            let max_h = match max_h_raw {
-                Some(_) if containing_height <= 0.0 && style_value.get(Field::MaxHeight).contains('%') => None,
-                other => shrink_v(other),
-            };
-            (min_h, max_h)
+            style_value.min_max_height_len(containing_height, font_size, border_box, chrome_v)
         } else {
+            let shrink_v = |value: Option<f32>| value.map(|px| if border_box { (px - chrome_v).max(0.0) } else { px });
             let min_h_raw = self.field(index, Field::MinHeight);
             let min_h_css = match self.length_key(index, "minHeight", containing_height, font_size) {
                 Some(_) if min_h_raw.contains('%') && containing_height <= 0.0 => None,
@@ -254,9 +245,10 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
         let mut border_x = border_x;
         // 只在**普通块流**里做：flex/grid 项的主轴 auto 外边距由父级的 flex 算法吸收
         // （§9.5），这里再按整行宽居中会叠加两次。
-        if (auto_left || auto_right) && !self.is_stretched_item(index) {
-            let free = (containing_width - margin.horizontal() - chrome - content_w).max(0.0);
-            border_x += if auto_left && auto_right { free / 2.0 } else if auto_left { free } else { 0.0 };
+        if auto_left || auto_right {
+            border_x = self.auto_margin_border_x(
+                index, border_x, containing_width, margin.horizontal(), chrome, content_w, auto_left, auto_right,
+            );
         }
         let content_x = border_x + border.left + padding.left;
         let content_y = border_y + border.top + padding.top;
@@ -281,10 +273,7 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
         let height_css = if ignore_height {
             None
         } else if crate::layout::WASM_BODY2_FAST {
-            match if crate::layout::WASM_BODY6_FAST { style_value.height_len(containing_height, font_size) } else { style_value.length_key("height", containing_height, font_size) } {
-                Some(_) if containing_height <= 0.0 && style_value.get(Field::Height).contains('%') => None,
-                other => other,
-            }
+            style_value.height_len_guarded(containing_height, font_size)
         } else {
             let height_raw = self.field(index, Field::Height);
             match self.length_key(index, "height", containing_height, font_size) {
@@ -304,26 +293,19 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
 
         // 表单控件（button/input/select/textarea）的 width:auto 是 shrink-to-fit，不是填满容器：
         // Chrome 把控件当「按内容定宽」的盒子，一个按钮在块流里不会横跨父级。
-        let form_control = self.nodes.tag_flags(index) & crate::layout::TAG_FORM_CONTROL != 0;
         // 表单控件「收缩到内容宽」只适用于**行内级**盒子（inline-block 的 button/input）。
         // 块级或网格/弹性项上的 width:auto 是填满/拉伸：Chrome 里 display:grid 的
         // <button> 作为网格项会被 stretch 到列宽。不加这个判断，模式卡会先被量成
         // 99.15 宽（46 + 12 + 9.15）并把行高算成 113.5，外层再按它定行高——
         // 打砖块与水果忍者的模式卡都因此高 45px。
-        let inline_level = if crate::layout::WASM_BODY2_FAST { style_value.is_inline_start() } else { self.is_inline_start(index) };
-        // 收缩到内容宽适用于「行内级」以及「不在 flex/grid 容器里的块级」控件；
-        // 被父级 stretch 的项（网格/弹性项）由对齐算宽，不能在这里先量一遍内容宽。
-        if crate::layout::WASM_BODY3_FAST {
-            if form_control && width_css.is_none() && !matches!(forced, Some(_))
-                && (inline_level || !self.is_stretched_item(index))
-            {
-                content_w = self.shrink_form_control_width(index, containing_width, font_size, content_w);
-            }
-        } else {
-            let shrinkable_control = inline_level || !self.is_stretched_item(index);
-            if form_control && shrinkable_control && width_css.is_none() && !matches!(forced, Some(_)) {
-                content_w = self.shrink_form_control_width(index, containing_width, font_size, content_w);
-            }
+        // M396：整段控件收缩判断提取为冷 helper（241-node 场景 tag 均为 div/section/span）。
+        let tag_flags = self.nodes.tag_flags(index);
+        let form_control = tag_flags & crate::layout::TAG_FORM_CONTROL != 0;
+        if form_control {
+            let inline_level = if crate::layout::WASM_BODY2_FAST { style_value.is_inline_start() } else { self.is_inline_start(index) };
+            content_w = self.shrink_form_control_if_needed(
+                index, width_css, forced, inline_level, content_w, containing_width, font_size,
+            );
         }
 
         // replaced 元素：固有尺寸当默认内容尺寸，只给一个轴时按固有宽高比缩放另一个轴
@@ -339,20 +321,15 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
         }
         // aspect-ratio：高定算宽、宽定算高、两轴都 auto 时按宽度算高度。
         // 比例作用在**内容盒**上（border-box 的宽高已经在上面折算过了）。
-        if replaced_h.is_none() {
-            let ratio_text = if crate::layout::WASM_BODY2_FAST {
-                if style_value.has_aspect_ratio() { style_value.get(Field::AspectRatio) } else { "" }
-            } else {
-                self.field(index, Field::AspectRatio)
-            };
-            if !ratio_text.is_empty() && ratio_text != "auto" {
-                let (next_w, next_h) = self.apply_aspect_ratio(
-                    ratio_text, width_css, height_css, matches!(forced, Some(_)), forced_h,
-                    content_w, content_h, style_value, containing_width, font_size,
-                );
-                content_w = next_w;
-                replaced_h = next_h;
-            }
+        // M396：比例字符串读取/解析/折算整段在 apply_aspect_ratio 冷 helper 内
+        // （241-node 场景无 aspect-ratio；热路径只查样式 flag）。
+        if replaced_h.is_none() && if crate::layout::WASM_BODY2_FAST { style_value.has_aspect_ratio() } else { true } {
+            let (next_w, next_h) = self.apply_aspect_ratio(
+                index, width_css, height_css, matches!(forced, Some(_)), forced_h,
+                content_w, content_h, style_value, containing_width, font_size,
+            );
+            content_w = next_w;
+            replaced_h = next_h;
         }
 
         if let Some(value) = replaced_h {
@@ -397,23 +374,23 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
         } else {
             self.has_inline_content(index)
         };
-        let (mut used_h, mut escaped_bottom) = if is_flex_container {
-            // 只有显式 height / forced 才算“确定高度”；height:auto 时 content_h 可能被
-            // min-height 预置成下限，但那不是确定交叉尺寸（row flex 的 line 仍可长大）。
-            let height_definite = height_css.is_some() || forced_h.is_some();
-            (self.flex_layout(index, content_x, content_y, content_w, content_h, font_size, child_base, height_definite), 0.0)
-        } else if is_table_container {
-            (self.table_layout(index, content_x, content_y, content_w, content_h, font_size, child_base), 0.0)
-        } else if is_grid_container {
-            // #220：height:auto 时 content_h 可能是 min-height 预置下限而非确定高，不能把预置值当定高传给 grid。
-            // 回退开关经 extras 样式键 __typoraDisableFlexWrapCrossIntrinsicFix="1" 传入时恢复修前按 ch>0 判定的口径。
-            let grid_ch_definite = if style_value.extra_raw("__typoraDisableFlexWrapCrossIntrinsicFix") == "1" { true } else { height_css.is_some() || forced_h.is_some() };
-            (self.grid_layout(index, content_x, content_y, content_w, content_h, font_size, child_base, grid_ch_definite), 0.0)
-        } else if if crate::layout::WASM_BODY6_FAST {
-            style_value.has_multicol_style() && self.multicol_params(index, content_w, font_size).is_some()
+        // M396：flex/table/grid/multicol 容器分派整体移入 special_container_layout 冷
+        // helper；241-node 场景无这些容器，入口只做样式 flag 判断，helper 不被调用/
+        // 不进入 Liftoff touched 集。BODY6_FAST=false 的回退分支保留原 multicol_params 判定。
+        let special_container = if is_flex_container || is_table_container || is_grid_container
+            || (crate::layout::WASM_BODY6_FAST && style_value.has_multicol_style())
+        {
+            self.special_container_layout(
+                index, is_flex_container, is_table_container, is_grid_container,
+                content_x, content_y, content_w, content_h, font_size, child_base,
+                style_value, height_css, forced_h,
+            )
         } else {
-            self.multicol_params(index, content_w, font_size).is_some()
-        } {
+            None
+        };
+        let (mut used_h, mut escaped_bottom) = if let Some(layout) = special_container {
+            layout
+        } else if !crate::layout::WASM_BODY6_FAST && self.multicol_params(index, content_w, font_size).is_some() {
             self.multicol_layout(index, content_x, content_y, content_w, content_h, font_size, child_base)
         } else if inline_content {
             (self.inline_fill(index, content_x, content_y, content_w, content_h, font_size, child_base, false, floats), 0.0)
@@ -423,21 +400,14 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
         // 控件（button）的内容在内容盒里垂直居中：Chrome 的 UA 样式给按钮内部块
         // align-items: center。高度被外面定住（flex stretch 或固定高）时，内容上下各留一半。
         // ui-controls 的 .btn：内容盒 18、行盒 16，基线因此比内容盒顶低 1+12。
-        if self.nodes.tag_flags(index) & crate::layout::TAG_BUTTON != 0
-            // Flex/grid/table buttons already center their contents through their
-            // own layout algorithm and the CSS align-items/justify-content. Running
-            // the inline fallback here would overwrite that layout with an inline
-            // flow (e.g. .btn { display:inline-flex; align-items:center } loses both
-            // axes and its label lands at the content-box's left/top edge).
-            && !is_flex_container
-            && !is_grid_container
-            && !is_table_container
-            && (forced_h.is_some() || height_css.is_some())
-            && content_h > used_h + 0.01
-        {
+        // M396：flex/grid/table 排除、定高与 content_h 余量判断一并移进 center_button_content
+        // 冷 helper（241-node 场景无 button 节点，热路径只查 tag flag）。
+        if tag_flags & crate::layout::TAG_BUTTON != 0 {
             let (height, escaped) = self.center_button_content(
                 index, inline_content, content_x, content_y, content_w, content_h,
                 used_h, font_size, child_base, floats,
+                is_flex_container, is_grid_container, is_table_container,
+                forced_h.is_some() || height_css.is_some(),
             );
             used_h = height;
             if let Some(escaped) = escaped {
@@ -466,9 +436,9 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
                 None => used_h.max(text_h).max(0.0),
             };
             // -webkit-line-clamp：盒高被夹到 N 行（Chrome 只在 overflow 裁切时才钳）。
-            let line_clamp_raw = if crate::layout::WASM_BODY2_FAST { style_value.get(Field::WebkitLineClamp) } else { self.field(index, Field::WebkitLineClamp) };
-            if !crate::layout::WASM_BODY6_FAST || !line_clamp_raw.is_empty() {
-                content_h = self.clamp_content_h_by_line_clamp(index, style_value, font_size, line_clamp_raw, content_h);
+            // M396：原串读取移进冷 helper，热路径只查字段是否存在（241-node 无此字段）。
+            if !crate::layout::WASM_BODY6_FAST || style_value.has_line_clamp_field() {
+                content_h = self.clamp_content_h_by_line_clamp(index, style_value, font_size, content_h);
             }
             content_h = clamp_to(content_h, min_h_css, max_h_css);
         }
@@ -507,6 +477,138 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
         let laid = Laid { rect, content: [content_x, content_y, content_w, content_h], bottom_margin };
         if let Some(ticket) = cache_ticket { self.cache_store(ticket, laid); }
         laid
+    }
+
+    /// M396: flex/table/grid/multicol 容器分派冷分支助手。返回 None 表示该节点
+    /// 不是多列容器（例如带 multicol 样式但参数不可用），调用方继续 inline/block 流。
+    /// 241-node 场景无这些容器，本函数不被调用，不进入 Liftoff touched 集。
+    #[cold]
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn special_container_layout(
+        &mut self,
+        index: usize,
+        is_flex_container: bool,
+        is_table_container: bool,
+        is_grid_container: bool,
+        content_x: f32,
+        content_y: f32,
+        content_w: f32,
+        content_h: f32,
+        font_size: f32,
+        child_base: Option<[f32; 4]>,
+        style_value: &CompiledStyle,
+        height_css: Option<f32>,
+        forced_h: Option<f32>,
+    ) -> Option<(f32, f32)> {
+        if is_flex_container {
+            // 只有显式 height / forced 才算“确定高度”；height:auto 时 content_h 可能被
+            // min-height 预置成下限，但那不是确定交叉尺寸（row flex 的 line 仍可长大）。
+            let height_definite = height_css.is_some() || forced_h.is_some();
+            return Some((self.flex_layout(index, content_x, content_y, content_w, content_h, font_size, child_base, height_definite), 0.0));
+        }
+        if is_table_container {
+            return Some((self.table_layout(index, content_x, content_y, content_w, content_h, font_size, child_base), 0.0));
+        }
+        if is_grid_container {
+            // #220：height:auto 时 content_h 可能是 min-height 预置下限而非确定高，不能把预置值当定高传给 grid。
+            // 回退开关经 extras 样式键 __typoraDisableFlexWrapCrossIntrinsicFix="1" 传入时恢复修前按 ch>0 判定的口径。
+            let grid_ch_definite = if style_value.extra_raw("__typoraDisableFlexWrapCrossIntrinsicFix") == "1" { true } else { height_css.is_some() || forced_h.is_some() };
+            return Some((self.grid_layout(index, content_x, content_y, content_w, content_h, font_size, child_base, grid_ch_definite), 0.0));
+        }
+        let multicol = if crate::layout::WASM_BODY6_FAST {
+            style_value.has_multicol_style() && self.multicol_params(index, content_w, font_size).is_some()
+        } else {
+            self.multicol_params(index, content_w, font_size).is_some()
+        };
+        if multicol {
+            return Some(self.multicol_layout(index, content_x, content_y, content_w, content_h, font_size, child_base));
+        }
+        None
+    }
+
+    /// M396: `margin-left/right:auto` 水平居中冷分支助手；241-node 场景外边距
+    /// 均非 auto，因此不会被调用/进入 Liftoff touched 集。语义与原内联块逐项一致。
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn auto_margin_border_x(
+        &self,
+        index: usize,
+        border_x: f32,
+        containing_width: f32,
+        margin_h: f32,
+        chrome: f32,
+        content_w: f32,
+        auto_left: bool,
+        auto_right: bool,
+    ) -> f32 {
+        // 只在**普通块流**里做：flex/grid 项的主轴 auto 外边距由父级的 flex 算法吸收
+        // （§9.5），这里再按整行宽居中会叠加两次。
+        if self.is_stretched_item(index) { return border_x; }
+        let free = (containing_width - margin_h - chrome - content_w).max(0.0);
+        border_x + if auto_left && auto_right { free / 2.0 } else if auto_left { free } else { 0.0 }
+    }
+
+    /// M396: 表单控件（button/input/select/textarea）width:auto shrink-to-fit 冷分支
+    /// 助手（241-node 场景 tag 均为 div/section/span，不会调用本函数）。
+    #[cold]
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn shrink_form_control_if_needed(
+        &self,
+        index: usize,
+        width_css: Option<f32>,
+        forced: Forced,
+        inline_level: bool,
+        content_w: f32,
+        containing_width: f32,
+        font_size: f32,
+    ) -> f32 {
+        if crate::layout::WASM_BODY3_FAST {
+            if width_css.is_none() && !matches!(forced, Some(_))
+                && (inline_level || !self.is_stretched_item(index))
+            {
+                return self.shrink_form_control_width(index, containing_width, font_size, content_w);
+            }
+        } else {
+            let shrinkable_control = inline_level || !self.is_stretched_item(index);
+            if shrinkable_control && width_css.is_none() && !matches!(forced, Some(_)) {
+                return self.shrink_form_control_width(index, containing_width, font_size, content_w);
+            }
+        }
+        content_w
+    }
+
+    /// M396: 表格 auto 宽 shrink-to-fit 冷分支入口（241-node 场景无 table 容器）。
+    #[cold]
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn table_auto_width(
+        &self,
+        index: usize,
+        content_w: f32,
+        width_css: Option<f32>,
+        forced: Forced,
+        containing_width: f32,
+        font_size: f32,
+        margin_h: f32,
+        chrome: f32,
+        min_w: Option<f32>,
+        max_w: Option<f32>,
+    ) -> f32 {
+        if width_css.is_none() && forced.is_none() {
+            self.table_natural_content_width(index, containing_width, font_size, margin_h, chrome, min_w, max_w)
+        } else {
+            content_w
+        }
+    }
+
+    /// M396: 容器尺寸 containment `container-type: size/inline-size` auto 宽清零冷分支
+    /// （241-node 场景无 container-type，热路径只查样式 flag，不调用本 helper）。
+    #[cold]
+    #[inline(never)]
+    fn container_size_width(content_w: f32, width_css: Option<f32>, forced: Forced, min_w: Option<f32>, max_w: Option<f32>) -> f32 {
+        if width_css.is_none() && forced.is_none() { clamp_to(0.0, min_w, max_w) } else { content_w }
     }
 
     /// M342：表格 auto 宽 shrink-to-fit 的冷分支助手；241-node 场景无 table 容器，
@@ -590,11 +692,14 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
     }
 
     /// M342：aspect-ratio 解析与折算冷分支助手（比例字符串解析 + min/max-width clamp）。
+    /// M396：比例字符串读取与 `auto`/空值判断也移入本 helper；241-node 场景无
+    /// aspect-ratio，调用点只做样式 flag 判断，不会 Liftoff 编译本函数。
+    #[cold]
     #[inline(never)]
     #[allow(clippy::too_many_arguments)]
     fn apply_aspect_ratio(
         &self,
-        ratio_text: &str,
+        index: usize,
         width_css: Option<f32>,
         height_css: Option<f32>,
         forced_any: bool,
@@ -605,6 +710,14 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
         containing_width: f32,
         font_size: f32,
     ) -> (f32, Option<f32>) {
+        let ratio_text = if crate::layout::WASM_BODY2_FAST {
+            if style_value.has_aspect_ratio() { style_value.get(Field::AspectRatio) } else { "" }
+        } else {
+            self.field(index, Field::AspectRatio)
+        };
+        if ratio_text.is_empty() || ratio_text == "auto" {
+            return (content_w, None);
+        }
         let mut parts = ratio_text.split('/');
         let rw = parts.next().unwrap_or("").trim().parse::<f32>().unwrap_or(0.0);
         let rh = match parts.next() {
@@ -632,6 +745,9 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
     }
 
     /// M342：button 内容垂直居中冷分支助手；返回 (used_h, escaped_bottom-or-None)。
+    /// M396：flex/grid/table 按钮排除、定高与余量判断移入本 helper（241-node 场景
+    /// 无 button 节点，热路径只做 tag flag 检查，不 Liftoff 编译本函数）。
+    #[cold]
     #[inline(never)]
     #[allow(clippy::too_many_arguments)]
     fn center_button_content(
@@ -646,7 +762,24 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
         font_size: f32,
         child_base: Option<[f32; 4]>,
         floats: &[FloatBox],
+        is_flex_container: bool,
+        is_grid_container: bool,
+        is_table_container: bool,
+        height_definite: bool,
     ) -> (f32, Option<f32>) {
+        // Flex/grid/table buttons already center their contents through their
+        // own layout algorithm and the CSS align-items/justify-content. Running
+        // the inline fallback here would overwrite that layout with an inline
+        // flow (e.g. .btn { display:inline-flex; align-items:center } loses both
+        // axes and its label lands at the content-box's left/top edge).
+        if is_flex_container
+            || is_grid_container
+            || is_table_container
+            || !height_definite
+            || !(content_h > used_h + 0.01)
+        {
+            return (used_h, None);
+        }
         let shifted = content_y + (content_h - used_h) / 2.0;
         if inline_content {
             (self.inline_fill(index, content_x, shifted, content_w, content_h, font_size, child_base, false, floats), None)
@@ -657,15 +790,17 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
     }
 
     /// M342：-webkit-line-clamp 高度钳制冷分支助手（解析数字 + 行高计算）。
+    /// M396：line-clamp 原串读取移入本 helper（241-node 无该字段，热路径不调用）。
+    #[cold]
     #[inline(never)]
     fn clamp_content_h_by_line_clamp(
         &self,
         index: usize,
         style_value: &CompiledStyle,
         font_size: f32,
-        line_clamp_raw: &str,
         content_h: f32,
     ) -> f32 {
+        let line_clamp_raw = if crate::layout::WASM_BODY2_FAST { style_value.get(Field::WebkitLineClamp) } else { self.field(index, Field::WebkitLineClamp) };
         let mut content_h = content_h;
         if let Ok(limit) = line_clamp_raw.parse::<f32>() {
             if limit > 0.0 {
