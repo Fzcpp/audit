@@ -20,7 +20,15 @@
 //     runVsChromeArm  -> raw official-golden vsChrome arm; when deps.vsChrome
 //                        .officialGolden is supplied it delegates to M335
 //                        buildOfficialGoldenVsChromeArm (goldenKind='official-golden',
-//                        goldenProvenance='official-chrome', env-bound)
+//                        goldenProvenance='official-chrome', env-bound); when
+//                        deps.vsChrome.officialGoldenCorpus supplies official
+//                        golden evidence + golden/candidate images it computes
+//                        per-DPR metrics through M374
+//                        computeOfficialGoldenVsChromeMetrics (injected pixelmatch,
+//                        optional decodePng) and assembles the arm through M374
+//                        buildOfficialGoldenVsChromeArmFromResults (M335
+//                        buildOfficialGoldenVsChromeArm), then applies the same
+//                        official-golden / corpusHash / source / environment checks
 //     runIrVsOldArm   -> raw old-pipeline settled irVsOld arm (env-bound)
 //     runGlDrawArm    -> formal glDraw section (4 measured tiers + counting,
 //                        threeExcluded=true); the mountIR default derives through
@@ -81,7 +89,14 @@
 //     vsChrome?: {
 //       arm?: <raw vsChrome arm>,
 //       runner?: async (ctx) => raw vsChrome arm,
-//       officialGolden?: { manifest, environment, perDprMetrics }  // M335 builder input
+//       officialGolden?: { manifest, environment, perDprMetrics },  // M335 builder input
+//       officialGoldenCorpus?: {                                    // M374 bridge input
+//         manifest: <official golden corpus manifest (goldenKind/goldenProvenance/goldenSource/corpusHash)>,
+//         environment: <formal env manifest>,
+//         entries: [{ evidence, goldenImage, candidateImage, candidateTextContents? }],
+//         pixelmatch: <injected pixelmatch function>,
+//         decodePng?: <injected PNG bytes decoder (optional)>
+//       }
 //     },
 //     irVsOld?: { arm?: <raw irVsOld arm>, runner?: async (ctx) => raw irVsOld arm },
 //     glDraw?: { section?: <formal glDraw section>, runner?: async (ctx) => section },
@@ -95,9 +110,19 @@
 //   is assembled from the explicit parts or derived from static data:
 //   tierCounts/dprReadback from a static deps.mountir.results bundle (the
 //   pre-lock prepareWindow never invokes an in-window mountir runner), golden
-//   from a static deps.vsChrome.officialGolden.manifest or deps.vsChrome.arm,
+//   from a static deps.vsChrome.officialGolden.manifest,
+//   deps.vsChrome.officialGoldenCorpus.manifest or deps.vsChrome.arm,
 //   glCounting from a static deps.glDraw.section.counting or the mountIR
 //   bundle. Missing parts reject with prepare-disclosure-incomplete.
+//   deps.vsChrome.officialGoldenCorpus entries are passed verbatim to the M374
+//   bridge (evidence is buildGoldenEvidenceForAdapter output; images are RGBA
+//   { width, height, data } or raw PNG bytes decoded by the injected decodePng;
+//   pixelmatch is required because the bridge stays zero-dependency). Bridge
+//   rejections (missing candidate image, dimension mismatch, decode failure,
+//   malformed evidence, missing scene/DPR, unmeasured ink band) fail closed as
+//   official-golden-metrics-invalid; M335 builder rejections fail closed as
+//   official-golden-arm-invalid; the resulting arm still passes the shared
+//   official-golden / goldenCorpusHash / goldenSource / goldenEnvironment checks.
 //   Derived evidenceLayers strings are carried verbatim from the M243 mountIR
 //   reference-window builder; a formal window must supply its own explicit
 //   evidenceLayers/disclosure wording (this layer never rewrites disclosure
@@ -132,6 +157,10 @@ import {
   M1_IRVSOLD_ARM,
 } from './visual-evidence-adapter.mjs';
 import { buildOfficialGoldenVsChromeArm } from './official-golden-capture.mjs';
+import {
+  computeOfficialGoldenVsChromeMetrics,
+  buildOfficialGoldenVsChromeArmFromResults,
+} from './official-golden-metrics.mjs';
 
 export const M1_FORMAL_WINDOW_DRIVERS_SCHEMA_VERSION = 'audit-m1-formal-window-drivers/1';
 export const M1_FORMAL_WINDOW_DRIVERS_KIND = 'audit-m1-formal-window-drivers';
@@ -167,8 +196,10 @@ const SECTION_ARM_KEYS = Object.freeze({
   glDraw: Object.freeze(['section', 'runner']),
   scroll: Object.freeze(['section', 'runner']),
 });
-const VS_CHROME_KEYS = Object.freeze(['arm', 'runner', 'officialGolden']);
+const VS_CHROME_KEYS = Object.freeze(['arm', 'runner', 'officialGolden', 'officialGoldenCorpus']);
 const OFFICIAL_GOLDEN_KEYS = Object.freeze(['manifest', 'environment', 'perDprMetrics']);
+const OFFICIAL_GOLDEN_CORPUS_KEYS = Object.freeze(['manifest', 'environment', 'entries', 'pixelmatch', 'decodePng']);
+const OFFICIAL_GOLDEN_CORPUS_REQUIRED_KEYS = Object.freeze(['manifest', 'environment', 'entries', 'pixelmatch']);
 const PREPARE_PART_PROVIDER_CODES = Object.freeze({
   tierCounts: 'prepare-tier-counts-provider-threw',
   dprReadback: 'prepare-dpr-readback-provider-threw',
@@ -1695,9 +1726,17 @@ async function prepareWindowDriver(state, ctx) {
             golden = cloneSnapshotOrFail(deriveGoldenFromManifest(goldenManifest.value), driver, 'derived disclosure.golden');
           }
         } else {
-          const arm = ownFieldSafe(vsSection, 'arm');
-          if (arm.present && isPlainObject(arm.value)) {
-            golden = cloneSnapshotOrFail(deriveGoldenFromArm(arm.value), driver, 'derived disclosure.golden');
+          const corpus = ownFieldSafe(vsSection, 'officialGoldenCorpus');
+          if (corpus.present && isPlainObject(corpus.value)) {
+            const goldenManifest = ownFieldSafe(corpus.value, 'manifest');
+            if (goldenManifest.present && isPlainObject(goldenManifest.value)) {
+              golden = cloneSnapshotOrFail(deriveGoldenFromManifest(goldenManifest.value), driver, 'derived disclosure.golden');
+            }
+          } else {
+            const arm = ownFieldSafe(vsSection, 'arm');
+            if (arm.present && isPlainObject(arm.value)) {
+              golden = cloneSnapshotOrFail(deriveGoldenFromArm(arm.value), driver, 'derived disclosure.golden');
+            }
           }
         }
       }
@@ -1908,12 +1947,76 @@ async function buildOfficialGoldenCandidate(state, ctx, driver, officialGolden) 
   return snapshotValueOrFail(arm, driver, 'invalid-output', 'M335 buildOfficialGoldenVsChromeArm 输出');
 }
 
+async function buildOfficialGoldenCorpusCandidate(driver, officialGoldenCorpus) {
+  const cfg = readConfigObject(
+    officialGoldenCorpus,
+    driver,
+    'deps.vsChrome.officialGoldenCorpus',
+    OFFICIAL_GOLDEN_CORPUS_KEYS,
+    FORBIDDEN_THRESHOLD_KEYS,
+  );
+  for (const key of OFFICIAL_GOLDEN_CORPUS_REQUIRED_KEYS) {
+    if (!hasOwn(cfg, key)) {
+      driverFail(
+        driver,
+        'missing-dependency',
+        `deps.vsChrome.officialGoldenCorpus 需要 ${key}（M374 official golden 指标桥输入：manifest/environment/entries + 注入 pixelmatch；decodePng 可选）`,
+      );
+    }
+  }
+  if (typeof cfg.pixelmatch !== 'function') {
+    driverFail(driver, 'invalid-option', `deps.vsChrome.officialGoldenCorpus.pixelmatch 必须为注入的 pixelmatch 函数（收到 ${describeValue(cfg.pixelmatch)}）`);
+  }
+  if (hasOwn(cfg, 'decodePng') && typeof cfg.decodePng !== 'function') {
+    driverFail(driver, 'invalid-option', `deps.vsChrome.officialGoldenCorpus.decodePng 若提供必须为函数（收到 ${describeValue(cfg.decodePng)}）`);
+  }
+  let entriesOk = false;
+  try {
+    entriesOk = Array.isArray(cfg.entries) && cfg.entries.length > 0;
+  } catch {
+    entriesOk = false;
+  }
+  if (!entriesOk) {
+    driverFail(
+      driver,
+      'invalid-option',
+      'deps.vsChrome.officialGoldenCorpus.entries 必须为非空数组（每项为 M374 entry：{ evidence, goldenImage, candidateImage, candidateTextContents? }，每个 scene+DPR 一条）',
+    );
+  }
+  const manifest = snapshotValueOrFail(cfg.manifest, driver, 'official-golden-arm-invalid', 'deps.vsChrome.officialGoldenCorpus.manifest');
+  const environment = snapshotValueOrFail(cfg.environment, driver, 'official-golden-arm-invalid', 'deps.vsChrome.officialGoldenCorpus.environment');
+  const metricsOptions = {
+    entries: cfg.entries,
+    pixelmatch: cfg.pixelmatch,
+  };
+  if (hasOwn(cfg, 'decodePng')) metricsOptions.decodePng = cfg.decodePng;
+  let computed;
+  try {
+    computed = computeOfficialGoldenVsChromeMetrics(metricsOptions);
+  } catch (error) {
+    driverFail(
+      driver,
+      'official-golden-metrics-invalid',
+      `M374 official golden 指标桥拒绝 officialGoldenCorpus 输入：${safeErrorMessage(error)}`,
+    );
+  }
+  let arm;
+  try {
+    arm = buildOfficialGoldenVsChromeArmFromResults({ manifest, environment, results: computed.results });
+  } catch (error) {
+    driverFail(driver, 'official-golden-arm-invalid', `M335 buildOfficialGoldenVsChromeArm 拒绝输入：${safeErrorMessage(error)}`);
+  }
+  return snapshotValueOrFail(arm, driver, 'invalid-output', 'M374/M335 official-golden 指标桥臂输出');
+}
+
 async function vsChromeArmDriver(state, ctx) {
   const driver = 'runVsChromeArm';
   const { source, raw: rawInput } = await resolveVisualArmSource(state, ctx, driver, 'vsChrome', VS_CHROME_KEYS, 'vs-chrome-runner-threw');
   let raw;
   if (source === 'officialGolden') {
     raw = await buildOfficialGoldenCandidate(state, ctx, driver, rawInput);
+  } else if (source === 'officialGoldenCorpus') {
+    raw = await buildOfficialGoldenCorpusCandidate(driver, rawInput);
   } else {
     raw = snapshotValueOrFail(rawInput, driver, 'invalid-output', `deps.vsChrome.${source}`);
   }
