@@ -157,6 +157,264 @@ pub(super) struct InlineItem {
     pub(super) force_break: bool,
 }
 
+#[inline(never)]
+fn note_vertical_cold(item: &InlineItem, item_ascent: f32, item_descent: f32, x_height: f32, ascent: &mut f32, descent: &mut f32) {
+    let height = item_ascent + item_descent;
+    match item_valign_kind(item) {
+        VALIGN_MIDDLE => {
+            let above = height / 2.0 + x_height / 2.0;
+            *ascent = ascent.max(above);
+            *descent = descent.max(height - above);
+        }
+        VALIGN_TOP | VALIGN_BOTTOM => {}
+        _ => {
+            *ascent = ascent.max(item_ascent);
+            *descent = descent.max(item_descent);
+        }
+    }
+}
+
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn pack_force_break(
+    item_has_index: bool,
+    slot: usize,
+    current: &mut Vec<usize>,
+    lines: &mut Vec<Vec<usize>>,
+    group_line_top: &mut f32,
+    group_ascent: &mut f32,
+    group_descent: &mut f32,
+    strut_ascent: f32,
+    strut_descent: f32,
+    used: &mut f32,
+    pending_gap: &mut f32,
+    first_line: &mut bool,
+) {
+    if item_has_index && !current.is_empty() {
+        current.push(slot);
+    }
+    if !current.is_empty() {
+        lines.push(std::mem::take(current));
+        *group_line_top += *group_ascent + *group_descent;
+    }
+    *group_ascent = strut_ascent;
+    *group_descent = strut_descent;
+    *used = 0.0;
+    *pending_gap = 0.0;
+    *first_line = false;
+}
+
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn pack_space_item(
+    item: &InlineItem,
+    on_first: bool,
+    preserve: bool,
+    extra: f32,
+    slot: usize,
+    x_height: f32,
+    current: &mut Vec<usize>,
+    used: &mut f32,
+    pending_gap: &mut f32,
+    group_ascent: &mut f32,
+    group_descent: &mut f32,
+) {
+    let (item_ascent, item_descent) = if on_first {
+        match item.first.as_ref() {
+            Some(first) => first.line_metrics.unwrap_or((first.ascent, first.descent)),
+            None => item.line_metrics.unwrap_or((item.ascent, item.descent)),
+        }
+    } else {
+        item.line_metrics.unwrap_or((item.ascent, item.descent))
+    };
+    if preserve {
+        *used += extra;
+    } else {
+        *pending_gap += extra;
+    }
+    current.push(slot);
+    note_vertical_cold(item, item_ascent, item_descent, x_height, group_ascent, group_descent);
+}
+
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn pack_wrap_line(
+    current: &mut Vec<usize>,
+    items: &[InlineItem],
+    lines: &mut Vec<Vec<usize>>,
+    group_line_top: &mut f32,
+    group_ascent: &mut f32,
+    group_descent: &mut f32,
+    strut_ascent: f32,
+    strut_descent: f32,
+    used: &mut f32,
+    pending_gap: &mut f32,
+    first_line: &mut bool,
+    base_extra: f32,
+) {
+    while let Some(last) = current.last() {
+        if items[*last].space { current.pop(); } else { break; }
+    }
+    if !current.is_empty() {
+        lines.push(std::mem::take(current));
+    }
+    *group_line_top += *group_ascent + *group_descent;
+    *group_ascent = strut_ascent;
+    *group_descent = strut_descent;
+    *used = base_extra;
+    *pending_gap = 0.0;
+    *first_line = false;
+}
+
+#[inline(never)]
+fn apply_edge_valign(line: &[usize], items: &[InlineItem], on_first: bool, ascent: &mut f32, descent: &mut f32) {
+    for slot in line {
+        let item = &items[*slot];
+        let (item_ascent, item_descent) = if on_first {
+            match item.first.as_ref() {
+                Some(first) => (first.ascent, first.descent),
+                None => (item.ascent, item.descent),
+            }
+        } else {
+            (item.ascent, item.descent)
+        };
+        let height = item_ascent + item_descent;
+        let line_height = *ascent + *descent;
+        if height <= line_height + 0.01 {
+            continue;
+        }
+        match item_valign_kind(item) {
+            VALIGN_TOP => *descent = descent.max(height - *ascent),
+            VALIGN_BOTTOM => *ascent = ascent.max(height - *descent),
+            _ => {}
+        }
+    }
+}
+
+#[inline(never)]
+fn emit_space_item(
+    item: &InlineItem,
+    run_index: usize,
+    selected_width: f32,
+    open: &Option<(usize, usize, usize, f32, f32)>,
+    spanned: &mut Option<(usize, f32)>,
+    cursor: f32,
+) -> f32 {
+    if let Some((run_now, _, end, _, width)) = *open {
+        if run_now == run_index {
+            let (base_end, base_width) = spanned.unwrap_or((end, width));
+            *spanned = Some((base_end + (item.end - item.start), base_width + selected_width));
+        }
+    }
+    cursor + selected_width + item.margin_right
+}
+
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn push_forced_break_unit(
+    items: &mut Vec<InlineItem>,
+    template: &InlineItem,
+    run: usize,
+    offset: usize,
+    index: usize,
+    open: &mut bool,
+    width: &mut f32,
+    first_width: &mut f32,
+    start_original: &mut usize,
+    unit_space: &mut bool,
+    prev: &mut Option<u8>,
+    strut: f32,
+) {
+    if *open && index > *start_original {
+        push_unit(items, template, run, offset, *start_original, index, *width, *first_width, *unit_space, strut);
+    }
+    let mut forced = template.clone();
+    forced.run = Some(run);
+    forced.start = offset + index;
+    forced.end = offset + index;
+    forced.width = 0.0;
+    if let Some(first) = forced.first.as_mut() { first.width = 0.0; }
+    forced.force_break = true;
+    items.push(forced);
+    *open = false;
+    *width = 0.0;
+    *first_width = 0.0;
+    *start_original = index + 1;
+    *unit_space = false;
+    *prev = None;
+}
+
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn push_text_units_ascii_first_line(
+    items: &mut Vec<InlineItem>,
+    template: &InlineItem,
+    run: usize,
+    text: &str,
+    advances: &[f32],
+    first_line: Option<&FirstLineText>,
+    offset: usize,
+    preserve: bool,
+    strut: f32,
+) {
+    let bytes = text.as_bytes();
+    let first_advances = first_line.and_then(|first| first.advances.as_deref());
+    let mut start_original = 0usize;
+    let mut unit_space = false;
+    let mut width = 0.0f32;
+    let mut first_width = 0.0f32;
+    let mut open = false;
+    let mut prev: Option<u8> = None;
+    let mut total = 0usize;
+    let mut prev_emitted_space = false;
+    for (index, &byte) in bytes.iter().enumerate() {
+        total = index + 1;
+        if byte == b'\r' { continue; }
+        let raw_space = matches!(byte, b' ' | b'\t' | b'\n' | 0x0b | 0x0c);
+        let mut ch = byte;
+        if raw_space && !preserve {
+            if prev_emitted_space { continue; }
+            prev_emitted_space = true;
+            ch = b' ';
+        } else {
+            prev_emitted_space = false;
+        }
+        let advance = advances.get(index).copied().unwrap_or(0.0);
+        let first_advance = match first_advances {
+            Some(list) => list.get(index).copied().unwrap_or(advance),
+            None => advance,
+        };
+        if ch == b'\n' && preserve {
+            push_forced_break_unit(items, template, run, offset, index, &mut open, &mut width, &mut first_width, &mut start_original, &mut unit_space, &mut prev, strut);
+            continue;
+        }
+        let space = raw_space;
+        let breakable = match prev {
+            Some(previous) => ascii_can_break_between_fast(previous, ch),
+            None => false,
+        };
+        if open && breakable {
+            push_unit(items, template, run, offset, start_original, index, width, first_width, unit_space, strut);
+            start_original = index;
+            unit_space = space;
+            width = 0.0;
+            first_width = 0.0;
+        } else if !open {
+            start_original = index;
+            unit_space = space;
+            width = 0.0;
+            first_width = 0.0;
+        }
+        open = true;
+        width += advance;
+        first_width += first_advance;
+        prev = Some(ch);
+    }
+    if open {
+        push_unit(items, template, run, offset, start_original, total, width, first_width, unit_space, strut);
+    }
+}
+
 impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
     /// 自己带文本，或**所有**在流子盒都是 inline 级 → 走行内格式化。
     ///
@@ -461,85 +719,60 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
         }
         if crate::layout::INLINE_BOX_FLEX_FAST {
             if crate::layout::WASM_BODY4_FAST && text.is_ascii() {
-                let bytes = text.as_bytes();
-                let has_first = template.first.is_some();
-                let first_advances = if has_first { first_line.and_then(|first| first.advances.as_deref()) } else { None };
-                let mut start_original = 0usize;
-                let mut unit_space = false;
-                let mut width = 0.0f32;
-                let mut first_width = 0.0f32;
-                let mut open = false;
-                let mut prev: Option<u8> = None;
-                let mut total = 0usize;
-                let mut prev_emitted_space = false;
-                for (index, &byte) in bytes.iter().enumerate() {
-                    total = index + 1;
-                    if byte == b'\r' { continue; }
-                    let raw_space = matches!(byte, b' ' | b'\t' | b'\n' | 0x0b | 0x0c);
-                    let mut ch = byte;
-                    if raw_space && !preserve {
-                        if prev_emitted_space { continue; }
-                        prev_emitted_space = true;
-                        ch = b' ';
-                    } else {
-                        prev_emitted_space = false;
-                    }
-                    let advance = advances.get(index).copied().unwrap_or(0.0);
-                    let first_advance = if has_first {
-                        match first_advances {
-                            Some(list) => list.get(index).copied().unwrap_or(advance),
-                            None => advance,
-                        }
-                    } else {
-                        0.0
-                    };
-                    if ch == b'\n' && preserve {
-                        if open && index > start_original {
-                            push_unit(items, &template, run, offset, start_original, index, width, first_width, unit_space, strut);
-                        }
-                        let mut forced = template.clone();
-                        forced.run = Some(run);
-                        forced.start = offset + index;
-                        forced.end = offset + index;
-                        forced.width = 0.0;
-                        if let Some(first) = forced.first.as_mut() { first.width = 0.0; }
-                        forced.force_break = true;
-                        items.push(forced);
-                        open = false;
-                        width = 0.0;
-                        first_width = 0.0;
-                        prev = None;
-                        start_original = index + 1;
-                        unit_space = false;
-                        continue;
-                    }
-                    let space = raw_space;
-                    let breakable = match prev {
-                        Some(previous) => ascii_can_break_between_fast(previous, ch),
-                        None => false,
-                    };
-                    if open && breakable {
-                        push_unit(items, &template, run, offset, start_original, index, width, first_width, unit_space, strut);
-                        start_original = index;
-                        unit_space = space;
-                        width = 0.0;
-                        first_width = 0.0;
-                    } else if !open {
-                        start_original = index;
-                        unit_space = space;
-                        width = 0.0;
-                        first_width = 0.0;
-                    }
-                    open = true;
-                    width += advance;
-                    if has_first { first_width += first_advance; }
-                    prev = Some(ch);
-                }
-                if open {
-                    push_unit(items, &template, run, offset, start_original, total, width, first_width, unit_space, strut);
-                }
+                if template.first.is_some() {
+                push_text_units_ascii_first_line(items, &template, run, text, advances, first_line, offset, preserve, strut);
                 return;
             }
+            let bytes = text.as_bytes();
+            let mut start_original = 0usize;
+            let mut unit_space = false;
+            let mut width = 0.0f32;
+            let mut first_width = 0.0f32;
+            let mut open = false;
+            let mut prev: Option<u8> = None;
+            let mut total = 0usize;
+            let mut prev_emitted_space = false;
+            for (index, &byte) in bytes.iter().enumerate() {
+                total = index + 1;
+                if byte == b'\r' { continue; }
+                let raw_space = matches!(byte, b' ' | b'\t' | b'\n' | 0x0b | 0x0c);
+                let mut ch = byte;
+                if raw_space && !preserve {
+                    if prev_emitted_space { continue; }
+                    prev_emitted_space = true;
+                    ch = b' ';
+                } else {
+                    prev_emitted_space = false;
+                }
+                let advance = advances.get(index).copied().unwrap_or(0.0);
+                if ch == b'\n' && preserve {
+                    push_forced_break_unit(items, &template, run, offset, index, &mut open, &mut width, &mut first_width, &mut start_original, &mut unit_space, &mut prev, strut);
+                    continue;
+                }
+                let space = raw_space;
+                let breakable = match prev {
+                    Some(previous) => ascii_can_break_between_fast(previous, ch),
+                    None => false,
+                };
+                if open && breakable {
+                    push_unit(items, &template, run, offset, start_original, index, width, 0.0, unit_space, strut);
+                    start_original = index;
+                    unit_space = space;
+                    width = 0.0;
+                } else if !open {
+                    start_original = index;
+                    unit_space = space;
+                    width = 0.0;
+                }
+                open = true;
+                width += advance;
+                prev = Some(ch);
+            }
+            if open {
+                push_unit(items, &template, run, offset, start_original, total, width, 0.0, unit_space, strut);
+            }
+            return;
+        }
             self.push_text_units_non_ascii(items, &template, run, text, advances, first_line, offset, preserve, strut);
             return;
         }
@@ -1214,14 +1447,6 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
             }
             item.line_metrics.unwrap_or((item.ascent, item.descent))
         };
-        let ascent_descent_for = |item: &InlineItem, on_first: bool| -> (f32, f32) {
-            if on_first {
-                if let Some(first) = &item.first {
-                    return (first.ascent, first.descent);
-                }
-            }
-            (item.ascent, item.descent)
-        };
         let mut lines: Vec<Vec<usize>> = if crate::layout::WASM_BODY2_FAST { Vec::with_capacity(2) } else { Vec::new() };
         let mut current: Vec<usize> = if crate::layout::WASM_BODY2_FAST && !items.is_empty() { Vec::with_capacity(items.len()) } else { Vec::new() };
         let mut used = 0.0f32;
@@ -1262,31 +1487,20 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
             if item.force_break {
                 // <br> 自己的盒子落在**本行行尾**（宽 0、高为字体盒）：先把它挂进本行再封行，
                 // 否则它的 rect 停在 (0,0,0,0)，盒对拍恒差一个。
-                if item.index.is_some() && !current.is_empty() { current.push(slot); }
-                if !current.is_empty() {
-                    lines.push(std::mem::take(&mut current));
-                    group_line_top += group_ascent + group_descent;
-                }
-                group_ascent = strut_ascent;
-                group_descent = strut_descent;
-                used = 0.0;
-                pending_gap = 0.0;
-                first_line = false;
+                pack_force_break(
+                    item.index.is_some(), slot, &mut current, &mut lines, &mut group_line_top,
+                    &mut group_ascent, &mut group_descent, strut_ascent, strut_descent, &mut used,
+                    &mut pending_gap, &mut first_line,
+                );
                 continue;
             }
             if item.space {
                 // 行首空白：折叠模式下裁掉；pre 模式下它是真实宽度，要保留（影响 x）。
                 if current.is_empty() && !preserve { continue; }
-                let (item_ascent, item_descent) = line_metrics_for(item, first_line);
-                if preserve {
-                    used += extra;
-                    current.push(slot);
-                    note_vertical(item, item_ascent, item_descent, &mut group_ascent, &mut group_descent);
-                    continue;
-                }
-                pending_gap += extra;
-                current.push(slot);
-                note_vertical(item, item_ascent, item_descent, &mut group_ascent, &mut group_descent);
+                pack_space_item(
+                    item, first_line, preserve, extra, slot, x_height, &mut current, &mut used,
+                    &mut pending_gap, &mut group_ascent, &mut group_descent,
+                );
                 continue;
             }
             let (inset_left, inset_right) = if crate::layout::WASM_BODY5_FAST && floats.is_empty() {
@@ -1303,16 +1517,11 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
             // 不放这点余量，一个 fit-content 的 inline 元素自己会「多换一行」。
             if !nowrap && !current.is_empty() && need > limit + 0.25 {
                 // 行尾的空白不带进下一行，也不计入这一行的宽度。
-                while let Some(last) = current.last() {
-                    if items[*last].space { current.pop(); } else { break; }
-                }
-                if !current.is_empty() { lines.push(std::mem::take(&mut current)); }
-                group_line_top += group_ascent + group_descent;
-                group_ascent = strut_ascent;
-                group_descent = strut_descent;
-                used = base_extra;
-                pending_gap = 0.0;
-                first_line = false;
+                pack_wrap_line(
+                    &mut current, &items, &mut lines, &mut group_line_top, &mut group_ascent,
+                    &mut group_descent, strut_ascent, strut_descent, &mut used, &mut pending_gap,
+                    &mut first_line, base_extra,
+                );
             } else {
                 used = need;
                 pending_gap = 0.0;
@@ -1354,20 +1563,7 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
             }
             // top/bottom 只贴行盒边缘：行盒本来就够高就不动它，只有装不下才往上/往下长。
             if !crate::layout::WASM_BODY6_FAST || has_edge_valign {
-                for slot in line {
-                    let item = &items[*slot];
-                    let (item_ascent, item_descent) = ascent_descent_for(item, is_first_line);
-                    let height = item_ascent + item_descent;
-                    let line_height = ascent + descent;
-                    if height <= line_height + 0.01 {
-                        continue;
-                    }
-                    match item_valign_kind(item) {
-                        VALIGN_TOP => descent = descent.max(height - ascent),
-                        VALIGN_BOTTOM => ascent = ascent.max(height - descent),
-                        _ => {}
-                    }
-                }
+                apply_edge_valign(line, &items, is_first_line, &mut ascent, &mut descent);
             }
             let line_height = ascent + descent;
             let (inset_left, inset_right) = if crate::layout::WASM_BODY6_FAST && floats.is_empty() {
@@ -1422,15 +1618,7 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
                 };
                 if item.space {
                     // 行内空白：先记成「待提交」，同一段后面还有字才算进这一行。
-                    if let Some((run_now, _, end, _, width)) = open {
-                        if run_now == run_index {
-                            // 连续多个空白要**累加**：从 open 的 end 重算会把前面几个空白覆盖掉，
-                            // pre-wrap 里连续三个空格只有第一个算进行宽（行也少切两个字）。
-                            let (base_end, base_width) = spanned.unwrap_or((end, width));
-                            spanned = Some((base_end + (item.end - item.start), base_width + selected_width));
-                        }
-                    }
-                    cursor += selected_width + item.margin_right;
+                    cursor = emit_space_item(item, run_index, selected_width, &open, &mut spanned, cursor);
                     continue;
                 }
                 match open {

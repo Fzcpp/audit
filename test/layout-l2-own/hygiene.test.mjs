@@ -136,7 +136,7 @@ test('⑥ scope guard self-check: isGitPathDirty detects dirty protected files a
   assert.equal(typeof isGitPathDirty(repoRoot, relProbe, 'HEAD'), 'boolean');
 });
 
-test('⑥ own kernel wasm provenance (M267 + M285/r2 + M306-r2 + M314-r2 + M337 + M342 + M351 + M355 + M363 + M375 + M383 + M396: 519,216 B) and 0 external imports', () => {
+test('⑥ own kernel wasm provenance (M267 + M285/r2 + M306-r2 + M314-r2 + M337 + M342 + M351 + M355 + M363 + M375 + M383 + M396 + M408: 520,139 B) and 0 external imports', () => {
   const bytes = readOwnWasm();
   // M267 pinned artifact: HashMap pre-sizing (audit_abi.rs register_styles /
   // build_full_session) + [profile.release] codegen-units=1, strip=true.
@@ -570,10 +570,44 @@ test('⑥ own kernel wasm provenance (M267 + M285/r2 + M306-r2 + M314-r2 + M337 
   // percentage-guard fixture hashes bit-identical to M383 baseline; cargo test
   // --offline --locked 75 passed / 0 failed; new test/layout-l2-own/
   // m396-box-model-cold-split.test.mjs (5 tests) passes on both base and M396 wasm.
-  assert.equal(bytes.byteLength, 519216, `audit_layout_kernel.wasm size expected 519216, got ${bytes.byteLength}`);
+  // M408 (inline_fill_entries cold-branch split, semantics-preserving only; implements
+  // the M399 plan on the M396 base): outlines the branches the 241-node FULL scene
+  // never executes in inline_fill_entries/push_text_units/pack/emit and two cold helpers
+  // in text.rs:
+  // - inline.rs: push_text_units ASCII fast path `if template.first.is_some()` ->
+  //   #[inline(never)] push_text_units_ascii_first_line (hot loop drops first_width/
+  //   first_advance and passes 0.0); forced-break `\n` block -> push_forced_break_unit
+  //   (shared by both ASCII paths; MUST receive the caller's accumulated first_width —
+  //   passing 0.0 drops the first-line LineBox on white-space:pre + ::first-line + "\n");
+  //   pack loop force_break -> pack_force_break; space item -> pack_space_item +
+  //   note_vertical_cold (copies line_metrics_for/note_vertical middle x_height logic);
+  //   wrap-line block -> pack_wrap_line; top/bottom edge valign loop -> apply_edge_valign
+  //   (replaces the ascent_descent_for closure); emit space accumulation ->
+  //   emit_space_item. The prototype's rejected normal line-height strut helper is NOT
+  //   included (it grew inline_fill_entries by +16 B).
+  // - text.rs: push_unit space branch line_metrics -> mark_space_unit;
+  //   strut_of_for_style LineHeightKind::Normal branch -> strut_of_normal.
+  // All conditions/output bytes/cache keys unchanged. Artifact 519,216 -> 520,139 B
+  // (+923 B, still under the unchanged 584,723 B budget); two fresh offline --locked
+  // rebuilds (separate empty CARGO_TARGET_DIRs) byte-identical sha256 3d78f8f8...6427;
+  // exports 23 / imports 0 unchanged. Same harness (241-node FULL cold mount,
+  // --trace-wasm-compilation-times, fresh process): touched Liftoff functions 116 -> 116
+  // (identical symbol multiset outside the three changed functions; no cold helper enters
+  // the touched set), codesizes 307,000 -> 298,676 B (-8,324 B; compare-traces normal minus
+  // 24,392 B pre-set: 282,608 -> 274,284 B): inline_fill_entries 28,672 -> 20,640 (body
+  // 8,857 -> 6,848), push_unit 1,228 -> 1,104, strut_of_for_style 1,752 -> 1,584; other
+  // touched functions byte-identical. 241-box computeKernelBoxReport hash 8f3ea1b6...fb83
+  // (29 handles, 194 bytes) and 241-row SoA hash 96691f21...cbbd unchanged; 17-fixture
+  // inline kitchen sink (pre/pre-wrap/pre+firstLine/nowrap/first-line ASCII+Chinese/
+  // vertical-align middle/top/bottom/floats/atomic/mixed inline runs/normal+factor
+  // line-height/alignment/indent) mount + 2 warm deltas + remount bit-identical to the
+  // M396 baseline; cargo test --offline --locked 75 passed / 0 failed; new
+  // test/layout-l2-own/m408-inline-cold-split.test.mjs (5 tests) passes on M408 wasm and
+  // fails the preFirstLine guard when push_forced_break_unit's first_width is mutated 0.0.
+  assert.equal(bytes.byteLength, 520139, `audit_layout_kernel.wasm size expected 520139, got ${bytes.byteLength}`);
   assert.ok(bytes.byteLength <= 584723, `wasm size budget 584723 exceeded: ${bytes.byteLength}`);
   const sha = createHash('sha256').update(bytes).digest('hex');
-  assert.equal(sha, '5cd5d9329b102a43caadc1c68acdba3a433ddbd6d8883c19f4f32ced5817b774', 'wasm sha256 matches M396 artifact');
+  assert.equal(sha, '3d78f8f857046ab132ea5ced208a98df832663e1ae545409a1507b9a67406427', 'wasm sha256 matches M408 artifact');
   assert.ok(statSync(OWN_WASM_PATH).isFile());
 });
 
