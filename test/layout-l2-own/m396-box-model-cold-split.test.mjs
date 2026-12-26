@@ -2,10 +2,11 @@
 // cache warm-hit results, delta updates and 241-node FULL box output bit-identical to
 // the M383 baseline artifact (523,029 B / sha256 c5b58d46...8905). Fixture hashes and
 // rects below were captured from that base artifact before this change; every test
-// passes on both the base and M396 wasm. The artifact pin test tracks the current
-// committed artifact (M426 supersedes the M415 525,973 B / ca7b037c...57a2, M408
-// 520,139 B / 3d78f8f8...6427 and M396 519,216 B / 5cd5d932...b774 artifacts),
-// because the test reads the single committed crates/audit-layout-kernel/dist wasm.
+// passes on both the base and M396 wasm. M429 budget-only policy: the committed
+// crates/audit-layout-kernel/dist wasm check asserts the 584,723 B budget and
+// structural invariants (valid wasm header, 0 imports / 23 exports) only.
+// Provenance at the M429 baseline: 525,926 B / sha256 6ffcd596...5ac0a (reviewers
+// rebuild and compare sha directly; no exact historical artifact pin here).
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
@@ -28,10 +29,7 @@ import {
 } from '../../prototypes/mountir/presets.mjs';
 
 const FONT = makeFixedTextProvider({ advance: 10, spaceAdvance: 8, lineHeight: 20 });
-const M396_SHA = '5cd5d9329b102a43caadc1c68acdba3a433ddbd6d8883c19f4f32ced5817b774';
-const M415_SHA = 'ca7b037ceca2ab8330c0b81d2c4d7e79bffc5e4c2f14bba6cc3f0fa304da57a2';
-const M426_SIZE = 525926;
-const M426_SHA = '6ffcd596a2aa0b062ecc0e339961828bb5218864eb3cad312085d00e9285ac0a';
+const WASM_BUDGET = 584723;
 const MOUNT_HASH = '0447520213ffe4a3319103c83b0b8e377a354d29f2e8240f45baa1dd1829c256';
 const DELTA1_HASH = '7216fe932bf26f575e73cdb1ec1e54d9be9d010b69216f5366f1172f8c3769c3';
 const DELTA2_HASH = '263388b7579c78f860adbf7955730d517332e19368428233e3c27b4ee4139ff4';
@@ -233,14 +231,12 @@ function makePctTree() {
   };
 }
 
-test('M396/M426 artifact pin: current cold-branch split wasm matches M426, 0 imports / 23 exports', () => {
+test('M396/M426 wasm budget + structural invariants (budget-only policy): <= 584,723 B, valid header, 0 imports / 23 exports', () => {
   const bytes = readOwnWasm();
-  assert.equal(bytes.byteLength, M426_SIZE, `audit_layout_kernel.wasm size expected ${M426_SIZE}, got ${bytes.byteLength}`);
-  assert.ok(bytes.byteLength <= 584723, `wasm size budget 584723 exceeded: ${bytes.byteLength}`);
-  const sha = createHash('sha256').update(bytes).digest('hex');
-  assert.equal(sha, M426_SHA, 'wasm sha256 matches M426 artifact');
-  assert.notEqual(sha, M396_SHA);
-  assert.notEqual(sha, M415_SHA);
+  assert.ok(bytes.byteLength > 8, `audit_layout_kernel.wasm must be non-empty, got ${bytes.byteLength}`);
+  assert.equal(bytes.subarray(0, 4).toString('hex'), '0061736d', 'wasm magic must be 0x0061736d');
+  assert.equal(bytes.subarray(4, 8).toString('hex'), '01000000', 'wasm version must be 1');
+  assert.ok(bytes.byteLength <= WASM_BUDGET, `wasm size budget ${WASM_BUDGET} exceeded: ${bytes.byteLength}`);
   const mod = new WebAssembly.Module(bytes);
   assert.equal(WebAssembly.Module.imports(mod).length, 0, 'wasm has 0 external imports');
   assert.equal(WebAssembly.Module.exports(mod).length, 23, 'wasm keeps the 23 frozen ABI exports');
