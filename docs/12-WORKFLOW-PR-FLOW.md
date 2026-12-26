@@ -174,7 +174,11 @@ Tower 内部：`tower.plan` 建 mission；`tower.spawn` 派 worker/reviewer；`t
 - [ ] sweep 默认轨迹用 sweep-safe 版（boxhead 四档任一、crossy-road 不点 `#pause-exit`），共享 `GAME_STEPS` 不动（§9.7.3）
 - [ ] 缺陷目录按臂分文案：M348 相关规则 pure-js 命中标回归探测、D-HTML-05 等 pure-js 命中单独定性；仅 dom-adapter 命中标既有残余（§9.7.4）
 - [ ] runner 默认 dry-run + 预检；执行须显式锁目标（`teamDir` 或 `lockPath`+`slotsDir`），绝不默认真实 `.team/`；输出默认拒写 `reports/`（§9.7.5）
-- [ ] 跨工具改动配一致性测试：两条 CLI 消费同一 bundle 须逐字段同判（§9.7.6）
+- [ ] 跨工具改动配一致性测试：两条 CLI 消费同一 bundle 须逐字段同判（§9.7.6）；runner/orchestrator 接线补真实规格 dry-run 集成（§9.8.4）
+- [ ] 每 wake 三步已走：处理 inbox → 合并 CI 绿灯 PR（串行、一合一核 tree）→ 在途线程 <6 立即从真实缺口补位到 6–8（§9.8.1）
+- [ ] 开 PR 先核树哈希再合且串行开单；snapshot 提交先 `rebase --onto`、三点 diff 恰为 scope、分支 ref 已推进（§9.3/§9.8.2）
+- [ ] 改 `test/**` 已模拟 CI 缺外部依赖：缺 codec/基线 wasm/外部根时按既有约定 fail-closed 或 skip 并说明，不得本地绿 CI 红（§9.8.5）
+- [ ] 合并方式已定：代码 merge commit、docs/chore 单提交 squash；不得降格为「能合就合」而跳过双检查/`review-clean`（§4/§9.8.3）
 
 **评审时（reviewer）**：
 - [ ] 以 `git rev-parse <branch>` 完整 SHA 为 `reviewed_tip`；只读审查，不改仓库
@@ -264,3 +268,35 @@ Tower 内部：`tower.plan` 建 mission；`tower.spawn` 派 worker/reviewer；`t
 #### 9.7.6 跨工具一致性测试（同一 bundle 双路同判）
 
 - **两条工具链消费同一输入须逐字段同判**（M389，`test/m1-gate/m389-m1-assembly-producer-cross-tool.test.mjs`）：真实 spawn M380 装配 CLI（`tools/m1/assemble-m1-bundle.mjs`）产出 bundle 后，独立 M1 producer/evaluator CLI（`tools/m1/produce-formal-gate-report.mjs` 等）消费同一 bundle 文件，PASS（exit 0）与诚实 REJECT（exit 1）两例的 report/verdict 全字段 `deepEqual`、exit 一致；单字段篡改（冷挂载/GL 超门）须双路同翻 false。只测单路纯函数、或两路各用各的夹具副本，都测不出装配侧与生产侧口径漂移；夹具全置 `os.tmpdir()`、跑后逐字节不变、两 CLI 拒写 `reports/` 均须断言。M376 的三方校验一致性、M370 的 verdict 交叉核对同属此类，新增跨工具接线时按此补双路对拍测试。
+
+### 9.8 并行自动维持与巡检补位规则（M393–M404 批次）
+
+> 本节续 §9.7，只记并行维持、串行开单、真实规格 dry-run 与 CI 触发面四类新教训；与 §9.1–§9.7 重复的细节只给指针、不重抄。本节不新增、不放宽任何阈值或门禁。
+
+#### 9.8.1 每 wake 三步：清 inbox → 合绿灯 PR → 不足 6 立即补位到 6–8
+
+- **固定顺序，不得跳步**：① `tower.inbox.list()` 处理未读消息并 `ack`（`tower.complete` 在有未读时拒绝，见 `AGENTS.md` §8）；② 合并 CI 绿灯 PR：`scope-guard` + `directed-tests` 双 `success`、`review-clean`、模板完整且分支与 `main` 同步（§4 合并准入），串行一次一合；③ 统计在途线程（`active` + 待评审未合入）：**<6 立即从真实缺口补位，目标维持 6–8**，不等下个批次。
+- **补位须有真实缺口出处**，禁止为凑数开重复或空转 mission：缺口取自台账/在途证据（如 M398 全量盘点后的干净环境复验 M406、PR #164 CI 红派生的修复 M403、登录恢复后的 L3 复跑 M404），派单时在 mission Context 写明缺口来源与验证口径（`survey` 零 diff 只写 `audit/out/**`，不得冒充 `build` 交付）。
+- **补位后仍守冲突面**：重复文件域的缺口先串行化（依赖或待前单合入），不在同一 wake 并行开多张抢同一文件的单（见 §9.8.2）。
+
+#### 9.8.2 PR 串行开单与树哈希核对（snapshot 提交先去快照）
+
+- **一次只开一单、合一单再开下一单**：开单前核三点 diff 恰为 Scope、`git rev-parse <branch>` 全 SHA 可定位；合后逐 PR 核「内层 merge tree == 分支尖 `:audit` 子树 tree」等价（§9.3.4 方法）才算同步完成，树不等价不得推送或宣称已合。
+- **snapshot 提交必须先去快照再开单**：分支父提交含 snapshot payload 时，先 `git rebase --onto <当前干净基线> <snapshot-parent> <tip>`（或只 cherry-pick 业务提交）摘到干净基线，确认分支 ref 已推进（detached HEAD 上 rebase 不动分支名，§9.3.2），rebase 后旧测试数字作废、在新 tip 重跑再填（§9.3.3）；不得以两点 diff 宣称越界或干净。
+
+#### 9.8.3 docs 与 code PR 的 merge 方式（方式不同，门禁相同）
+
+- **code PR 用 merge commit** 合入 `main`，保留 PR 与分支历史（§1 第 5 条、§4 第 6 条）；**docs/chore 单提交 PR 可 squash**。单提交指该 PR 只有一个业务提交，不额外豁免任何项。
+- **两种方式门禁完全相同**：双必需检查全绿 + `review-clean` + 模板硬门声明完整 + 串行合并，缺一不得合；CI 红的代码 PR 不得以「squash 直合」绕过（PR #164 directed 红须先由 M403 类修复转绿再合），docs PR 亦不得因「只是文档」跳过 `directed-tests` 兜底（§4 路径触发过滤）。
+
+#### 9.8.4 跨工具一致性与真实规格 dry-run 测试模式（续 §9.7.6）
+
+- **三层递进，缺一层不算覆盖**：① 单路纯函数（既有单测）；② 跨工具契约——两条 CLI 消费同一 bundle 逐字段同判 + exit 一致（M389 M1、M394 M2 assembly/producer）；③ runner 接线契约——默认 dry-run 计划与 orchestrator 计划字段、显式锁目标校验、拒写 `reports/`、预检 fail-closed 与独立预检 CLI（如 M391 `check-outermeta.mjs`）判定一致（M397）。
+- **真实规格 dry-run（M402 模式）**：以仓内真实规格（M1 preset `390x844`、official-golden spec、formal trajectories、arm 绑定与锁定阈值）走 runner 默认 dry-run 入口（不启浏览器、不拿锁、不写 `reports/`，只许临时目录落盘），验计划结构/窗口清单/arm 绑定与真实规格一致；锁目标缺失报错、计划无 `outerMeta` 时预检 CLI fail-closed、空白/缺文件输入有牙。合成夹具只能证桥接线，不得冒充真实规格——规格改名/缺失须转红。
+- 全程纯 Node、无浏览器、无锁、临时目录、输入只读；不得在测试内内联硬门阈值，委托被测工具既有常量。
+
+#### 9.8.5 CI directed-tests 触发面：改 test 拉入整目录，须模拟 CI 缺外部依赖
+
+- **映射是整目录，不是单文件**（`tools/pr-gate/directed-tests.mjs`）：改动 `src/<name>/**`、`tools/<name>/**` 或 `test/<name>/**` 映射到 `test/<name>/*.test.mjs` 全目录，单进程 `--test-concurrency=1` 执行；无映射才走 `test/smoke.test.mjs` 兜底。提交前自检口径须与 CI 同目录同并发，只跑自己新增的那一个文件绿 ≠ CI 绿。
+- **真实翻车形态（PR #164，M403 派单依据）**：M395 改 `test/compiler` / `test/golden-compare` 后 CI directed 3/358 红——`intrinsic-width-proof` 在 CI 无 typora 基线资产时「baseline LK2 wasm got 0 / must be locatable」，`golden-compare/adversarial` 先报 `pixelmatch` 缺失而非 `/mode/` 拒绝（参数校验排在重依赖加载之后）。本地有外部资产/已装 codec 时全绿恰好掩盖这两类缺失。
+- **牙口**：① 改 `test/**` 或其被映射的 `src/tools` 后，按映射整目录复跑并读真实退出码；② 模拟 CI 缺外部依赖场景（无 `pixelmatch` 等 codec、无 LK2 基线 wasm、无同级 `games/`/`typora`），缺失按既有约定 fail-closed 或显式 `skip` 并在交卷说明（`AGENTS.md` §6.2），**不得新增 skip 洗绿、不得放宽断言/阈值**；③ 参数校验须前置于重依赖加载（先判 `mode` 再加载 codec），缺依赖不得遮蔽参数错误。
