@@ -37,6 +37,7 @@ window.__auditAdapter.renderedText = [
 | `text` | 该段文字的原文（不含浏览器拼出的空白） | 与原版 DOM 文本节点口径一致即可；视觉门内部会折叠空白再比较 |
 | `rect` | `[x, y, w, h]` | 视口 CSS 像素坐标（与 `getBoundingClientRect` 同一坐标系），DPR=1 口径（门以 deviceScaleFactor=1 采集，运行时按实际布局坐标上报即可，门不会再缩放） |
 | `source` | 谁画的 | `'webgl'` = 适配层自己在 WebGL 画布上画的文字；`'dom'` = 留给浏览器原生 DOM 画的文字。两者都必须上报——门要区分「WebGL 自画文本是否编造」与「DOM 留画文本是否完整」 |
+| `occluded` | 中心是否被无关不透明元素遮挡（可选） | `true` 表示该文字外接矩形虽与上方模态卡文字几何相交，但中心被覆盖层压住、屏幕像素并不重叠。门在 `countTextOverlaps` 中豁免 `occluded:true` 项参与的重叠对（任一项为 `true` 即跳过该对），**但 recall 仍照常要求其出现**（不许靠删掉文字躲重叠），recallMin=0.98 等阈值不放宽 |
 
 上报时机：每次快照完成（布局+绘制落定）后覆盖写整个数组，不增量追加。粒度：一段连续文本一个条目即可（按视觉行/逻辑块均可）；同一文字被两个通道各画一遍时允许重复条目，门的重叠检查对「同文且 rect 几乎全等」去重。
 
@@ -59,10 +60,16 @@ M492 接入第 2 节契约之前，门会自动回退，口径在报告 `limitat
 
 - `sourceTexts`：原版应覆盖文本（已按长度/中文口径筛出 required 子集供 recall 用，全量也留档）；
 - `renderedTexts`：Audit 侧实际采集到的最终呈现文本（ whatever 级别拿到的都原样留档，`snapshotLevel` 字段注明来源级别）；
-- `metrics`：`recall`、`missingTexts`、`fabricatedTexts`、`textOverlapCount`/`textOverlaps`、`paintDiffPixels`/`paintRatio`/`blobMax`/`comparableAreaRatio`、`degradedSnapshot`、`bootError`、`clickChanged` 与点击前后指纹；
-- `checks`：五项硬检查逐项 pass/fail 与 `unverified` 列表。
+- `metrics`：`recall`、`missingTexts`、`fabricatedTexts`、`textOverlapCount`/`textOverlaps`、`totalPixels`/`maskedPixels`/`comparablePixels`/`comparableRatio`（并列兼容字段 `comparableAreaRatio`）、`paintDiffPixels`/`paintRatio`/`blobMax`、`pixelSource`、`degradedSnapshot`、`bootError`、`flow` 与 `pageErrorsAfterClick`；
+- 像素比对口径（M500 非空像素门）：每 case 保留带 3D 背景的完整截图 `original.png`/`audit.png`（供人审与 compare-sheet，compare-sheet 左半画 `pair.left` 原版、右半画 `pair.right` Audit，每行最多 3 组），另在两边 `performance.now() >= 3600` 对齐页面时间轴后，同法将原游戏 `<canvas>`（跳过 `zIndex >= 2147483000` 或 `id="audit-ui-canvas"` 的覆盖层 canvas）与 `#floaters, .floater` 临时设为 `visibility:hidden !important`（保留布局占位，不动 body/html 背景），截图存为 `original-ui.png`/`audit-ui.png` 后立即恢复原 `visibility`（原为空则 `removeProperty`）。像素差在 `original-ui.png` vs `audit-ui.png` 上计算，`maskRects` 仅含 Audit 页 `#audit-ui-badge` 的实际 `getBoundingClientRect`（不存在则为 `[]`）；`canvasMaskRects` 仅留档参考不再作为像素掩码。
+- 可比面积硬门：导出常量 `MIN_COMPARABLE_AREA_RATIO = 0.5`，`evaluateCaseGate` 要求 `comparableRatio`（或兼容字段 `comparableAreaRatio`）有限且 `>= 0.5`（`DEFAULT_GATE_THRESHOLDS.comparableAreaMinRatio` 同步收紧为 0.5，只准调高不准调低；即使调用方传更低 `thresholds` 也压不破 0.5 硬地板），低于 0.5 直接 fail 并写 reason「可比像素面积占比 < 0.5（疑似全屏掩码空门）」，杜绝全屏 canvas 掩码 0 像素空过。
+- `checks`：五项硬检查逐项 pass/fail 与 `unverified` 列表；
+- `flow`：1280x800 case 上的逐款点击流程结果 `{ flowPass, stepsRun, reason, failed }`（390x844 为 `null`）；`summary` 增加 `flowsTotal`/`flowsPassed` 并要求 `flowsPassed === flowsTotal` 才满足 `summary.pass`（`--games` 子集时 `flowsTotal` 为子集长度）；每步点击前检查目标未 `disabled` 且不在 `[inert]` 内，候选点（几何中心 + 内缩 12% 的 3×3 网格点）经 `document.elementFromPoint` 只接受命中目标或其子孙的点（自动避开 Audit 徽标等局部覆盖层），全部被外部元素遮挡时该步 fail-closed 不点击并在 `reason` 写明 `blockedBy`；可见性断言沿 `parentElement` 祖先链检查 `hidden`/`display:none`/`visibility:hidden`（`ancestorHidden`）；
+- `summary.randomSeed` 口径：测试固定 `Math.random` 种子（20261226）以消除开局随机数差异——原版、Audit 与 flow 页面 context 均在 `goto` 前通过 `addInitScript` 注入同一个 mulberry32 PRNG（种子常量见 `main-screen-gate.mjs` 的 `RANDOM_SEED`）。
+- 瞬时飘字采样排除：与 3D canvas 背景一致，采样排除 `#floaters` 容器或 `.floater` 元素内的文本节点（`#floaters, .floater`，原因是 random-dice 主菜单背景实时 AI 对战飘字由 rAF 帧时间推进、约 780ms 存活期，两次独立采样时刻飘字内容不同属正常动画噪声而非渲染缺失）。此排除同样作用于原版 `sourceTexts` 与降级 DOM 文本采集；`recallMin=0.98`、像素、重叠等所有阈值保持不变。
+- `--flow-only-original`：只对每款原版入口跑 `flow-cases.mjs` 的 `FLOW_CASES` 点击流程断言（跳过像素比对/截图），报告顶层写 `flowOnlyOriginal` 数组与 `summary.flowsTotal`/`flowsPassed`/`pass`，`flowsPassed === flowsTotal` 时退出码 0 否则 1（用于先在原版证明 flow 断言本身 9/9 成立）。
 
-阈值集中在 `main-screen-gate.mjs` 顶部的 `DEFAULT_GATE_THRESHOLDS`（初版：recall ≥ 0.98、paintRatio ≤ 0.08、blobMax ≤ 2500、重叠 = 0、编造文本 = 0），只准收紧，`--strict` 不放宽，收紧方向由单测钉住。
+阈值集中在 `checks.mjs` 的 `DEFAULT_GATE_THRESHOLDS`（由 `main-screen-gate.mjs` 重导出；recall ≥ 0.98、paintRatio ≤ 0.08、blobMax ≤ 2500、comparableRatio ≥ 0.5、重叠 = 0、编造文本 = 0），只准收紧，`--strict` 不放宽，收紧方向由单测钉住。
 
 ## 5. 与 M492 的对齐清单（给实现者）
 

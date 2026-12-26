@@ -247,7 +247,7 @@ test('M494 C6 阈值只准收紧：放宽请求被夹回默认并记 notes；收
   assert.equal(tightened.notes.length, 0);
 
   // 收紧后的阈值真的让中段指标判 fail（方向正确：更严）
-  const mid = { recall: 0.99, fabricatedTexts: [], textOverlapCount: 0, paintRatio: 0.05, blobMax: 1000 };
+  const mid = { recall: 0.99, fabricatedTexts: [], textOverlapCount: 0, paintRatio: 0.05, blobMax: 1000, comparableAreaRatio: 1 };
   assert.equal(evaluateCaseGate(mid).pass, true);
   assert.equal(evaluateCaseGate(mid, { thresholds: tightened.thresholds }).pass, false);
 });
@@ -267,6 +267,7 @@ test('M494 C7 degradedSnapshot 默认判 fail 并标 unverified；显式允许�
     textOverlapCount: 0,
     paintRatio: 0.01,
     blobMax: 10,
+    comparableAreaRatio: 1,
     degradedSnapshot: true,
   };
   const strict = evaluateCaseGate(metrics);
