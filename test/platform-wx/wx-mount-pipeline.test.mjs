@@ -7,6 +7,9 @@
 // 注入 clock 的首帧 frameMs 与 withMountTiming 集成（record.frameMs 由 M450 同源 clock 实测，
 // 非渲染器自报/伪造）；第二帧经 pipeline.renderFrame 与 facade 清脏；缺 canvas/WebGL2/kernel/
 // 条目/clock 非法或日志抛错全部 fail-closed 且清理资源；dispose 幂等；零 node:/零 DOM 依赖。
+// M472：bundle 体积断言按 M460 §5 分口径——engine bundle 只对 1.7 MiB 顾问线
+// （源 M460 §5.2）断言；4/3.8 MiB 主包预算改以临时目录真实 build-wx 探针包的
+// gateActual.mainBytes 校验（package-gate.mjs:20-29），不改包门阈值、不放宽硬门。
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
@@ -1003,7 +1006,7 @@ test('M454 double mount fails closed; clock failures keep frameMs null/not-measu
   }
 });
 
-test('M454 engine-entry re-exports the pipeline API; real engine bundle stays ES2018/scan-clean and within the 4 MiB main-package limit', () => {
+test('M454 engine-entry re-exports the pipeline API; real engine bundle stays ES2018/scan-clean and under its 1.7 MiB advisory line', () => {
   for (const name of PIPELINE_EXPORT_NAMES) {
     assert.ok(Object.prototype.hasOwnProperty.call(engineEntry, name), `engine-entry must re-export ${name}`);
     assert.equal(engineEntry[name], mountPipelineModule[name], `engine-entry ${name} must be the pipeline binding`);
@@ -1031,8 +1034,15 @@ test('M454 engine-entry re-exports the pipeline API; real engine bundle stays ES
   ]) {
     assert.ok(modulePaths.includes(rel), `real engine bundle closure must include ${rel}`);
   }
-  assert.ok(bundle.bytes < 4 * 1024 * 1024, `engine bundle ${bundle.bytes} B must stay under the 4 MiB main-package hard limit`);
-  assert.ok(bundle.bytes < 3.8 * 1024 * 1024, `engine bundle ${bundle.bytes} B should stay under the 3.8 MiB headroom warning line`);
+  // M472：按 M460 §5.3 分口径——此处只校验 engine bundle 自身（源 M460 §5.2 的
+  // 1.7 MiB 顾问线，1,782,579 B，fail-closed），不再把 bundle 体积直接对 4/3.8 MiB
+  // 主包限断言。主包总字节（3.8 MiB 警戒/4 MiB 硬限，package-gate.mjs:20-29）
+  // 在 wx-engine-bundle.test.mjs 的 M472 探针测试中以真实 build-wx 包的
+  // gateActual.mainBytes 校验；本任务不改 package-gate 阈值、不放宽任何硬门。
+  assert.ok(
+    bundle.bytes < Math.floor(1.7 * 1024 * 1024),
+    `engine bundle ${bundle.bytes} B must stay under the M460 1.7 MiB (${Math.floor(1.7 * 1024 * 1024)} B) engine advisory line`,
+  );
   parseScriptKinds(bundle.code, 'real engine bundle');
   assert.deepEqual(scanSourceText(bundle.code, 'shared/audit-engine.js'), [], 'real engine bundle must satisfy wx-ir-audit source rules');
 
