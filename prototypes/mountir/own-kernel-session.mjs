@@ -684,7 +684,14 @@ export class OwnRustKernelMountController {
       const n = compiledNodes[ni];
       const slotDef = skeleton.slotDefs[ni];
       const nodeKey = `${compKey}::${n.id}`;
-      const meta = nodeMeta.get(nodeKey);
+      // M445: nodes without a slotDef do not consult nodeMeta. Their
+      // meta.slotName is null for every real compiled node, and metaSlotName
+      // is only consumed by text steps, which always carry a slotDef.
+      let metaSlotName = null;
+      if (slotDef !== null) {
+        const meta = nodeMeta.get(nodeKey);
+        if (meta && meta.slotName) metaSlotName = meta.slotName;
+      }
       steps[ni] = {
         node: n,
         nodeId: n.id,
@@ -693,7 +700,7 @@ export class OwnRustKernelMountController {
         slotDef,
         slotName: skeleton.slotNames[ni],
         binding: slotDef ? bindings.get(slotDef.name) : undefined,
-        metaSlotName: meta && meta.slotName ? meta.slotName : null,
+        metaSlotName,
       };
     }
     // A null skeleton rectIdx (shape mismatch or a stale first handle) keeps
@@ -795,8 +802,11 @@ export class OwnRustKernelMountController {
         const localY = b.y - compScreenY;
         const bw = b.w;
         const bh = b.h;
-        const localBox = [localX, localY, bw, bh];
         const kind = step.kind;
+        // M445: only slot-bearing drawItems (progress/text) carry a kernelBox;
+        // vector items keep the uniform key with null instead of allocating a
+        // per-node box that no consumer reads (211 -> 61 boxes on the preset scene).
+        const localBox = kind === 'progress' || kind === 'text' ? [localX, localY, bw, bh] : null;
 
         if (kind === 'progress') {
           const slotDef = step.slotDef;
@@ -847,15 +857,22 @@ export class OwnRustKernelMountController {
             else baseX = localX;
             baseX = Math.round(baseX);
             const startY = Math.round(localY + (bh - quadH) / 2);
+            // M445: single textValues.get instead of has+get. `resolved` keeps
+            // the old has+get branch semantics when a key is stored as
+            // undefined (present key skips the metadata fallback; missing key
+            // falls through to it), so lookups stay byte-equivalent.
             let curText;
-            if (binding && slotDef && textValues.has(slotDef.name)) {
+            let resolved = false;
+            if (binding && slotDef) {
               curText = textValues.get(slotDef.name);
-            } else if (slotDef) {
+              resolved = curText !== undefined || textValues.has(slotDef.name);
+            }
+            if (!resolved && slotDef) {
               const metaSlotName = step.metaSlotName;
               if (!metaSlotName) {
                 const meta = this.tree.nodeMeta.get(step.nodeKey);
-                if (meta && meta.slotName && textValues.has(meta.slotName)) curText = textValues.get(meta.slotName);
-              } else if (textValues.has(metaSlotName)) {
+                if (meta && meta.slotName) curText = textValues.get(meta.slotName);
+              } else {
                 curText = textValues.get(metaSlotName);
               }
             }
@@ -864,7 +881,7 @@ export class OwnRustKernelMountController {
               if (modelNode && modelNode.text !== undefined) curText = modelNode.text;
             }
             if (curText === undefined) curText = n.text;
-            const str = String(curText || '');
+            const str = typeof curText === 'string' ? curText : String(curText || '');
             if (maxChars > scratch.length) {
               scratch = new Int32Array(Math.max(64, maxChars));
               this._poolSyncGlyphScratch = scratch;
@@ -901,7 +918,7 @@ export class OwnRustKernelMountController {
           const r = [localX, localY, localX + bw, localY + bh];
           const label = kind === 'ring' ? 'ring' : (kind === 'gradient' ? 'gradient' : 'rect');
           if (drawItemCount + 1 > drawItems.length) drawItems.length = drawItems.length * 2 + 2;
-          drawItems[drawItemCount++] = { compKey, nodeId: step.nodeId, node: n, kindLabel: label, kind, quadIndex: undefined, glyphIndex: undefined, active: undefined, localRect: r, rect: r, opacity: n.opacity, baseOpacity: n.opacity, kernelBox: localBox };
+          drawItems[drawItemCount++] = { compKey, nodeId: step.nodeId, node: n, kindLabel: label, kind, quadIndex: undefined, glyphIndex: undefined, active: undefined, localRect: r, rect: r, opacity: n.opacity, baseOpacity: n.opacity, kernelBox: null };
         }
       }
       compItemCounts[ci] = drawItemCount - itemStart;
