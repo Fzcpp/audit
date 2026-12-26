@@ -344,7 +344,7 @@ fn fs_parse_number(text: &str) -> Option<f64> {
         for &b in bytes { value = value * 10 + u64::from(b - b'0'); }
         return Some(value as f64);
     }
-    text.parse::<f64>().ok().filter(|value| value.is_finite())
+    crate::layout::numparse::parse_f64(text).ok().filter(|value| value.is_finite())
 }
 
 fn fs_f32_bits(value: f32) -> u32 {
@@ -353,7 +353,7 @@ fn fs_f32_bits(value: f32) -> u32 {
 
 /// 入参必须已 fs_trim_collapse。
 /// M415: lowercase integer `NNpx` fast path; the arbitrary-number/suffix branch is
-/// outlined cold so its f64/f32 FromStr/dec2flt code is not compiled for the common case.
+/// outlined cold so its numparse f64 fast path / cold std fallback is not compiled for the common case.
 fn fs_parse_px(normalized: &str) -> FsPx {
     let bytes = normalized.as_bytes();
     if bytes.len() >= 3 && bytes.len() <= 17 && bytes[bytes.len() - 2] == b'p' && bytes[bytes.len() - 1] == b'x' {

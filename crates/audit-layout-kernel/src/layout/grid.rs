@@ -85,10 +85,10 @@ pub(super) fn track_min(token: &str, available: f32) -> f32 {
         return 0.0;
     }
     if let Some(value) = text.strip_suffix('%') {
-        return available * value.trim().parse::<f32>().unwrap_or(0.0) / 100.0;
+        return available * crate::layout::numparse::parse_f32(value.trim()).unwrap_or(0.0) / 100.0;
     }
     if let Some(value) = text.strip_suffix("px") {
-        return value.trim().parse::<f32>().unwrap_or(0.0);
+        return crate::layout::numparse::parse_f32(value.trim()).unwrap_or(0.0);
     }
     if let Some(value) = text.strip_suffix("fr") {
         let _ = value;
@@ -320,11 +320,11 @@ fn parse_bare_track_token(token: &str, available: f32) -> TrackSpec {
         "auto" | "none" => TrackSpec::Auto,
         _ => {
             if let Some(value) = token.strip_suffix("fr") {
-                TrackSpec::Fr(value.trim().parse::<f32>().unwrap_or(0.0))
+                TrackSpec::Fr(crate::layout::numparse::parse_f32(value.trim()).unwrap_or(0.0))
             } else if let Some(value) = token.strip_suffix('%') {
-                TrackSpec::Fixed(available * value.trim().parse::<f32>().unwrap_or(0.0) / 100.0)
+                TrackSpec::Fixed(available * crate::layout::numparse::parse_f32(value.trim()).unwrap_or(0.0) / 100.0)
             } else if let Some(value) = token.strip_suffix("px") {
-                TrackSpec::Fixed(value.trim().parse::<f32>().unwrap_or(0.0))
+                TrackSpec::Fixed(crate::layout::numparse::parse_f32(value.trim()).unwrap_or(0.0))
             } else {
                 TrackSpec::Fixed(style::length(token).unwrap_or(0.0))
             }
@@ -337,7 +337,7 @@ pub(super) fn parse_track_token_with_font(token: &str, available: f32, font: f32
     if let Some(inner) = token.strip_prefix("minmax(").and_then(|rest| rest.strip_suffix(')')) {
         let (min_part, max_part) = split_minmax_args(inner);
         if let Some(value) = max_part.strip_suffix("fr") {
-            if let Ok(fr) = value.trim().parse::<f32>() {
+            if let Ok(fr) = crate::layout::numparse::parse_f32(value.trim()) {
                 return TrackSpec::MinMaxFr(track_min_px(min_part, available, font), fr);
             }
         }

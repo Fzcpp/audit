@@ -76,6 +76,7 @@ mod compiled_style;
 mod engine;
 mod flex;
 mod grid;
+pub(crate) mod numparse;
 mod inline;
 mod intrinsic;
 mod multicol;
@@ -188,26 +189,26 @@ fn cached_length(raw: &str) -> CachedLength {
 #[inline(never)]
 fn cached_length_suffix(raw: &str) -> CachedLength {
     if let Some(number) = raw.strip_suffix('%') {
-        return match number.trim().parse::<f32>() {
+        return match crate::layout::numparse::parse_f32(number.trim()) {
             Ok(value) => CachedLength::Percent(value),
             Err(_) => CachedLength::Dynamic,
         };
     }
     // 与 style::resolved_single 的判定顺序一致：rem 必须先于 em。
     if let Some(number) = raw.strip_suffix("rem") {
-        return match number.trim().parse::<f32>() {
+        return match crate::layout::numparse::parse_f32(number.trim()) {
             Ok(value) => CachedLength::Rem(value),
             Err(_) => CachedLength::Dynamic,
         };
     }
     if let Some(number) = raw.strip_suffix("ch") {
-        return match number.trim().parse::<f32>() {
+        return match crate::layout::numparse::parse_f32(number.trim()) {
             Ok(value) => CachedLength::Ch(value),
             Err(_) => CachedLength::Dynamic,
         };
     }
     if let Some(number) = raw.strip_suffix("em") {
-        return match number.trim().parse::<f32>() {
+        return match crate::layout::numparse::parse_f32(number.trim()) {
             Ok(value) => CachedLength::Em(value),
             Err(_) => CachedLength::Dynamic,
         };
@@ -232,10 +233,10 @@ fn line_height_kind(raw: &str, cached: CachedLength) -> LineHeightKind {
         return LineHeightKind::Normal;
     }
     // A bare numeric line-height only contains ASCII digits/sign/dot/exponent; gating the
-    // f32::from_str attempt avoids compiling/linking the float parser for unit lengths (20px).
+    // parse_f32 attempt avoids scanning unit lengths (20px); numparse keeps std bit parity.
     let bytes = raw.as_bytes();
     if bytes.iter().all(|b| b.is_ascii_digit() || matches!(b, b'.' | b'+' | b'-' | b'e' | b'E')) {
-        if let Ok(factor) = raw.parse::<f32>() {
+        if let Ok(factor) = crate::layout::numparse::parse_f32(raw) {
             if factor > 0.0 && factor < 4.0 {
                 return LineHeightKind::Factor(factor);
             }

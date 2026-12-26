@@ -719,9 +719,9 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
             return (content_w, None);
         }
         let mut parts = ratio_text.split('/');
-        let rw = parts.next().unwrap_or("").trim().parse::<f32>().unwrap_or(0.0);
+        let rw = crate::layout::numparse::parse_f32(parts.next().unwrap_or("").trim()).unwrap_or(0.0);
         let rh = match parts.next() {
-            Some(value) => value.trim().parse::<f32>().unwrap_or(0.0),
+            Some(value) => crate::layout::numparse::parse_f32(value.trim()).unwrap_or(0.0),
             None => 1.0,
         };
         let mut content_w = content_w;
@@ -802,7 +802,7 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
     ) -> f32 {
         let line_clamp_raw = if crate::layout::WASM_BODY2_FAST { style_value.get(Field::WebkitLineClamp) } else { self.field(index, Field::WebkitLineClamp) };
         let mut content_h = content_h;
-        if let Ok(limit) = line_clamp_raw.parse::<f32>() {
+        if let Ok(limit) = crate::layout::numparse::parse_f32(line_clamp_raw) {
             if limit > 0.0 {
                 let line_height = if crate::layout::WASM_BODY6_FAST {
                     self.line_height_of_for_style(index, style_value, font_size)

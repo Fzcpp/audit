@@ -6,7 +6,7 @@ use super::*;
 /// 否则 `width: min(620px, 100%)` 的网格项会退化成 max-content 把父容器撑出视口（PAT-12 390）。
 fn pure_percentage(text: &str) -> bool {
     match text.trim().strip_suffix('%') {
-        Some(number) => number.trim().parse::<f32>().is_ok(),
+        Some(number) => crate::layout::numparse::parse_f32(number.trim()).is_ok(),
         None => false,
     }
 }
