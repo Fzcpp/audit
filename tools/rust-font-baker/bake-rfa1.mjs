@@ -643,10 +643,11 @@ function assertBareFileName(fileName, label) {
   // Bare file names only: a subdirectory component would pass containment
   // but fail at write time (no mkdir), and escapes via symlink need no
   // further help. '..foo.rfa1' stays legal (only a whole '..' segment is a
-  // parent reference). Reject '/' explicitly: on Windows path.sep is '\\'
-  // and path.altsep is undefined, yet '/' still separates. A bare '..' or
-  // '.' is a directory reference, never a file name.
-  if (fileName === '..' || fileName === '.' || fileName.includes('/') || fileName.includes(path.sep) || (path.altsep && fileName.includes(path.altsep))) {
+  // parent reference). Reject both '/' and '\\' on every platform: on
+  // Windows path.sep is '\\' and '/' still separates, while on POSIX '\\'
+  // is a legal file-name character yet unsafe to carry across platforms.
+  // A bare '..' or '.' is a directory reference, never a file name.
+  if (fileName === '..' || fileName === '.' || fileName.includes('/') || fileName.includes('\\')) {
     throw new RangeError(`${label} must be a bare file name inside the output directory, got "${fileName}"`);
   }
 }
