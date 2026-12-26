@@ -6,6 +6,11 @@
 // （font-shaper-rs/l1-bridge + sfnt-info、package-validator/validate-bundle、
 // runtime/air1-runtime-bridge），真实闭包 49→45 模块；闭包/降级/导出断言同步为
 // 裁剪后实测值，并锁定这些 export-only 模块与符号不得回流默认引擎 bundle。
+// M472：M460 §5 指出旧断言把 engine bundle 体积直接对 4/3.8 MiB 主包预算
+// 断言、口径错位。本文件只断言 engine bundle 自身的顾问阈值（<1.7 MiB，源
+// M460 §5.2），主包总字节预算（3.8 MiB 警戒/4 MiB 硬限，package-gate.mjs:20-29）
+// 改以真实 build-wx 探针包的 gateActual.mainBytes 校验，两口径分开；不改
+// package-gate 阈值、不放宽任何硬门。
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
@@ -39,6 +44,17 @@ import { buildMinimalAir1BytesForTest } from './helpers.mjs';
 const AUDIT_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
 const WASM_MAGIC = Uint8Array.from([0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00]);
 const ENGINE_ENTRY_REL = 'tools/wx-build/engine-entry.mjs';
+// M472 预算口径（源 M460 §5；阈值真值见 tools/wx-package-gate/package-gate.mjs:9,20-29）：
+// - engine bundle 顾问线 1.7 MiB：M460 §5.2 建议（1.5 MiB 提示/1.7 MiB 警告），
+//   仅在本测试作 fail-closed 断言，不写入 package-gate（其阈值/D DEFAULT_* 未动）。
+// - 主包预算 3.8 MiB 警戒 / 4 MiB 硬限：package-gate 的 mainHeadroomWarningBytes
+//   与 limits.mainBytes；下文以真实 build-wx 探针包 gateActual.mainBytes 校验。
+// - 3.5 MiB 主包早告警线（M460 §5.2）：探针 main 约 3.38 MB < 3,670,016 B，
+//   已过 3.5 MiB 不应误报；当前仅作注释顾问线（非断言），package-gate 未新增该线。
+const MiB = 1024 * 1024;
+const ENGINE_BUNDLE_ADVISORY_BYTES = Math.floor(1.7 * MiB); // 1,782,579 B
+const MAIN_PACKAGE_WARNING_BYTES = Math.floor(3.8 * MiB); // 3,984,588 B，与 package-gate 一致
+const MAIN_PACKAGE_HARD_LIMIT_BYTES = 4 * MiB; // 4,194,304 B，与 package-gate 一致
 
 function withTempDir(prefix, fn) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
@@ -312,7 +328,13 @@ test('M425 real engine bundle covers G3 down-level modules, parses as ES2018, pa
   assert.equal(bundle.moduleCount, 45, `real engine closure must be 45 modules after M464 trim, got ${bundle.moduleCount}`);
   assert.equal(bundle.sha256, sha256(bundle.code));
   assert.equal(bundle.bytes, Buffer.byteLength(bundle.code, 'utf8'));
-  assert.ok(bundle.bytes < 4 * 1024 * 1024, 'real engine bundle should fit main-package remaining budget');
+  // M472：engine bundle 自身口径——只对 M460 §5.2 的 1.7 MiB 顾问线断言（fail-closed，
+  // 不放宽）；主包总字节预算在下方真实 build-wx 探针包上以 gateActual.mainBytes 校验，
+  // 不再把 bundle 体积直接对 4/3.8 MiB 主包限断言（旧口径见 M460 §5.3）。
+  assert.ok(
+    bundle.bytes < ENGINE_BUNDLE_ADVISORY_BYTES,
+    `real engine bundle ${bundle.bytes} B must stay under the M460 1.7 MiB (${ENGINE_BUNDLE_ADVISORY_BYTES} B) engine advisory line`,
+  );
 
   // M423 G3：必须覆盖至少 8 个含 ?? 模块与 1 个含 ?. 模块。
   // M464：裁剪掉 l1-bridge、validate-bundle、air1-runtime-bridge 后，降级计数从
@@ -729,5 +751,58 @@ test('M425 package gate: an engine bundle pushing the main package over 4 MiB fa
     assert.match(output, /package gate: FAIL/);
     assert.match(output, /FAIL \[MAIN_PACKAGE_OVER_LIMIT\]/);
     assert.ok(fs.existsSync(path.join(tmp, 'out', 'big-engine', 'shared', 'audit-engine.js')), 'gate runs after writing the bundle');
+  });
+});
+
+test('M472 budget scope: real build-wx probe package mainBytes stays under 3.8 MiB warning / 4 MiB hard limit while engine bundle carries its own 1.7 MiB advisory', () => {
+  // M460 §5.3：预算对象是主包总字节（engine + 双 wasm + 字体 + launcher），
+  // 不是 engine bundle 单文件。这里在临时目录以与 M460 CLI 探针同口径
+  // （--synthetic + 双 wasm 正式产物 + 1,045,956 B arial.ttf 探针字体 +
+  // --engine-bundle 默认入口）真实构建探针包，只读不写 out/、不依赖模拟器。
+  withTempDir('audit-wx-budget-probe-', (tmp) => {
+    const layoutWasm = path.join(AUDIT_ROOT, 'crates', 'audit-layout-kernel', 'dist', 'audit_layout_kernel.wasm');
+    const fontWasm = path.join(AUDIT_ROOT, 'crates', 'audit-font-shaper', 'dist', 'audit_font_shaper.wasm');
+    const probeFont = path.join(tmp, 'arial.ttf');
+    // 探针字体只决定合成主包的固定余量口径（与 M460 一致）；字节内容无关，只占尺寸。
+    fs.writeFileSync(probeFont, Buffer.alloc(1045956));
+    const outDir = path.join(tmp, 'out', 'budget-probe');
+    const built = buildWxPackage({
+      cwd: AUDIT_ROOT,
+      synthetic: true,
+      gameId: 'audit-smoke',
+      outDir,
+      wasmSources: [layoutWasm, fontWasm],
+      fontSource: probeFont,
+      engineEntry: ENGINE_ENTRY_REL,
+    });
+    assert.equal(built.gate.pass, true, `probe package gate must pass: ${JSON.stringify(built.gate.failures)}`);
+    assert.equal(built.gate.exitCode, 0);
+
+    // 主包总字节口径：3.8 MiB 警戒（package-gate warningThresholds）与 4 MiB 硬限
+    // （limits.mainBytes）分开断言；同时与 gate 报告的阈值真值交叉核对相等。
+    assert.equal(built.gate.limits.mainBytes, MAIN_PACKAGE_HARD_LIMIT_BYTES, 'package-gate 4 MiB hard limit must stay unchanged');
+    assert.equal(built.gate.warningThresholds.mainHeadroomWarningBytes, MAIN_PACKAGE_WARNING_BYTES, 'package-gate 3.8 MiB warning line must stay unchanged');
+    const mainBytes = built.gate.actual.mainBytes;
+    assert.equal(built.buildInfo.gateActual.mainBytes, mainBytes, 'buildInfo.gateActual must carry the same mainBytes as the gate result');
+    assert.ok(
+      mainBytes < MAIN_PACKAGE_WARNING_BYTES,
+      `probe main package ${mainBytes} B must stay under the 3.8 MiB (${MAIN_PACKAGE_WARNING_BYTES} B) warning line`,
+    );
+    assert.ok(
+      mainBytes < MAIN_PACKAGE_HARD_LIMIT_BYTES,
+      `probe main package ${mainBytes} B must stay under the 4 MiB (${MAIN_PACKAGE_HARD_LIMIT_BYTES} B) hard limit`,
+    );
+    assert.deepEqual(built.gate.warnings, [], 'probe main package must not trip the 3.8 MiB headroom warning');
+
+    // engine bundle 文件口径：与直算 bundleEngine 逐字节一致，且只对 1.7 MiB 顾问线断言。
+    const engineFileBytes = fs.statSync(path.join(outDir, 'shared', 'audit-engine.js')).size;
+    assert.equal(engineFileBytes, built.buildInfo.engineBundle.bytes, 'written engine bundle must match buildInfo.engineBundle.bytes');
+    assert.equal(engineFileBytes, getRealEngineBundle().bytes, 'probe engine bundle must equal the directly bundled engine');
+    assert.ok(
+      engineFileBytes < ENGINE_BUNDLE_ADVISORY_BYTES,
+      `engine bundle ${engineFileBytes} B must stay under the M460 1.7 MiB (${ENGINE_BUNDLE_ADVISORY_BYTES} B) advisory line`,
+    );
+    // 3.5 MiB 早告警顾问线（M460 §5.2，3,670,016 B）：当前 probe main 约 3.38 MB，
+    // 低于该线，故仅作注释顾问线、不设为断言（package-gate 未新增该线，本任务不改其代码）。
   });
 });
