@@ -7,6 +7,7 @@ import {
   buildNativeBoxKeepSet,
   computeCumOpacity,
   computeTextAlpha,
+  pushAllNativeSegments,
   shouldKeepBoxForNativeText,
   shouldKeepNativeGroupOpacity,
 } from '../../tools/browser-adapter/runtime/overlay.mjs';
@@ -83,4 +84,52 @@ test('M492 r5：badge z-index 2147483003 高于 modal 2147483002，保证浮标�
   assert.ok(badgeZMatch[1].includes('z-index:2147483003'), 'badge 行内 z-index 须为 2147483003');
   assert.ok(2147483003 > 2147483002 && 2147483002 > 2147483001 && 2147483001 > 2147483000);
   assert.equal(RUNTIME_SRC.includes('[${MARK_MODAL}="1"]{z-index:2147483002!important}'), true);
+});
+
+test('M492 r5 P2-1：同一 Text 节点的多行分段全部进入 domSegments，且按 cur 跨调用去重', () => {
+  const textNode = { nodeType: 3, nodeValue: '霓虹地铁线没有终点。变道、起跳、滑铲' };
+  const otherNode = { nodeType: 3, nodeValue: '其它 WebGL 文字' };
+  const parts = ['霓虹地铁线没有终', '点。变道、起跳、', '滑铲'];
+  const segs = parts.map((t, i) => ({
+    textNode,
+    text: t,
+    start: i * 8,
+    end: i * 8 + t.length,
+    lineIndex: i,
+  }));
+  const domSegments = [];
+  const webglSegments = [{ textNode: otherNode, text: otherNode.nodeValue }];
+  const seenTextNodes = new Set([otherNode]);
+
+  const added = pushAllNativeSegments(domSegments, segs, seenTextNodes, textNode);
+  assert.equal(added, 3);
+  assert.equal(domSegments.length, 3);
+  assert.deepEqual(domSegments.map((s) => s.text), parts);
+  assert.deepEqual(domSegments.map((s) => s.lineIndex), [0, 1, 2]);
+  assert.ok(domSegments.every((s) => s.nativeKept === true && s.textNode === textNode));
+  assert.equal(seenTextNodes.has(textNode), true);
+
+  const addedAgain = pushAllNativeSegments(domSegments, segs, seenTextNodes, textNode);
+  assert.equal(addedAgain, 0);
+  assert.equal(domSegments.length, 3, '同一 cur 再次调用不得重复添加');
+
+  const domNodes = new Set(domSegments.map((s) => s.textNode));
+  const webglNodes = new Set(webglSegments.map((s) => s.textNode));
+  assert.equal([...domNodes].filter((n) => webglNodes.has(n)).length, 0);
+
+  const emptyDom = [];
+  const emptySeen = new Set();
+  assert.equal(pushAllNativeSegments(emptyDom, [], emptySeen, textNode), 0);
+  assert.equal(emptyDom.length, 0);
+  assert.equal(emptySeen.has(textNode), true);
+});
+
+test('M492 r5 P2-1：pushNativeText 通过 pushAllNativeSegments 推入全部分段，无内层按 s.textNode 跳过丢行', () => {
+  const fnStart = RUNTIME_SRC.indexOf('const pushNativeText = (');
+  assert.ok(fnStart > 0, '应找到 pushNativeText 定义');
+  const fnEnd = RUNTIME_SRC.indexOf('\n  };', fnStart);
+  const fnSrc = RUNTIME_SRC.slice(fnStart, fnEnd);
+  assert.equal(fnSrc.includes('pushAllNativeSegments(domSegments, segs, seenTextNodes, cur);'), true);
+  assert.equal(fnSrc.includes('seenTextNodes.has(s.textNode)'), false, '内层不得按 s.textNode 跳过同节点后续行分段');
+  assert.equal(fnSrc.includes('if (seenTextNodes.has(cur)) return;'), true, '入口保留按 cur 的跨调用去重');
 });

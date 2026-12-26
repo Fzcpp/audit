@@ -1114,6 +1114,18 @@ export function shouldKeepNativeGroupOpacity(cumOpacity) {
   return Number.isFinite(cumOpacity) && cumOpacity > 0.03 && cumOpacity < 0.999;
 }
 
+export function pushAllNativeSegments(domSegments, segs, seenTextNodes, cur) {
+  if (seenTextNodes.has(cur)) return 0;
+  let added = 0;
+  for (const s of segs) {
+    s.nativeKept = true;
+    domSegments.push(s);
+    added += 1;
+  }
+  seenTextNodes.add(cur);
+  return added;
+}
+
 function ancestorOpacitiesOf(el, view) {
   const list = [];
   let q = el ? el.parentElement : null;
@@ -1548,15 +1560,7 @@ function collectFrameData(doc, overrides) {
     nativeTextParents.add(textParent);
     keepElements.set(textParent, textParent === nativeHost ? (view.getComputedStyle(textParent).color || '') : (view.getComputedStyle(textParent).color || ''));
     const segs = collectTextSegments(doc, textParent, cur, view, null, cumOpacity, preInfo);
-    let added = false;
-    for (const s of segs) {
-      if (seenTextNodes.has(s.textNode)) continue;
-      seenTextNodes.add(s.textNode);
-      s.nativeKept = true;
-      domSegments.push(s);
-      added = true;
-    }
-    void added;
+    pushAllNativeSegments(domSegments, segs, seenTextNodes, cur);
   };
   const tfCache = new Map();
   const rangeRectInfo = (node) => {
