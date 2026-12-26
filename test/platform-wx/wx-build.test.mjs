@@ -283,6 +283,10 @@ test('parseBuildWxArgs handles = forms and repeated singleton rejection', () => 
   assert.equal(opts.outDir, 'out/x');
   assert.throws(() => parseBuildWxArgs(['--out', 'a', '--out', 'b']), /only once/);
   assert.throws(() => parseBuildWxArgs(['--bogus']), /unknown option/);
+  // M425: --wasm 改为可重复（双 wasm 入主包）；单 --wasm 的 M288 字符串字段保持不变。
+  const dualWasm = parseBuildWxArgs(['--wasm', 'a.wasm', '--wasm', 'b.wasm']);
+  assert.deepEqual(dualWasm.wasmSources, ['a.wasm', 'b.wasm']);
+  assert.equal(dualWasm.wasmSource, null);
 });
 
 test('package budget: oversized subpackage payload fails the gate (fail-level proof)', () => {
