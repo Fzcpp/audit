@@ -29,8 +29,46 @@
  *   引擎按节点位置平移后写入该文本节点 `LayoutBox.lines`（绝对坐标）。JS 引擎只在行内项之间断行，
  *   不拆分单个文本 run。未注入回调时使用确定性回退估算（width = text.length * fontSize * 0.5，
  *   height = lineHeight 或 fontSize * 1.2，单行）。
- * - display：支持 block / inline / inline-block / none / flex / inline-flex；GRID / INLINE_GRID
- *   按块流 / 行内块降级处理；display:none 整棵子树不产生 LayoutBox（不在 nodes Map 中）。
+ * - display：支持 block / inline / inline-block / none / flex / inline-flex；display:grid / inline-grid
+ *   在 `options.getGridStyle(node)` 返回声明对象时走下方 CSS Grid 近似实现；未提供回调或回调返回
+ *   null/非对象时，GRID 按块流、INLINE_GRID 按行内块降级（与旧行为一致）。
+ *   display:none 整棵子树不产生 LayoutBox（不在 nodes Map 中）。
+ * - grid（`options.getGridStyle(node)` 返回原始 CSS 声明对象，camelCase 与 kebab-case 键均可；
+ *   注意与 air-style `StyleResolver#getGridStyle` 的结构化侧表 schema 不同，接线需适配器）：
+ *   容器键：gridTemplateColumns / gridTemplateRows / gridTemplate 简写（`rows / columns`）/
+ *   gridAutoColumns / gridAutoRows / gridAutoFlow（row、row dense、column、column dense，别名 autoFlow）/
+ *   gap / rowGap / columnGap / alignItems / justifyItems / alignContent / justifyContent；
+ *   子项键：gridColumn / gridRow（`2`、`1 / 3`、`span 2`、`2 / span 3`、`span 2 / 4`、`auto / 3`、
+ *   负行号按显式轨道数换算；start/end 冲突按 CSS Grid §8.3.1 交换或去掉 end）、gridColumnStart/End /
+ *   gridRowStart/End、alignSelf / justifySelf。
+ *   轨道：px / % / fr / auto / min-content / max-content / minmax(min, max) / repeat(n, track-list) /
+ *   em / rem / vw / vh；repeat(auto-fill|auto-fit, ...) 近似为 1 次重复；fit-content(x) 近似为
+ *   minmax(auto, x)；命名线、具名区域、grid-template-areas、subgrid 忽略其名字部分（按 auto 处理）。
+ *   轨道定尺：列相对容器 content 宽定尺；行在容器高度确定时相对 content 高定尺，否则按内容自动。
+ *   定宽/百分比轨道为固定值；auto 轨道取网格项 max-content 近似（文本实测宽或 preferredBorderW 递归值，
+ *   项的百分比 width 在 intrinsic contribution 中按 auto 处理，避免把容器宽当确定百分比基准），
+ *   多轨道跨度的贡献先扣除跨内已有尺寸与 gap 再均分给可增长的轨道；minmax(a, b) 以 a 为 base、b 为
+ *   growth limit。fr 轨道以 min-content 贡献为底限，按剩余空间与 fr 权重迭代分配，低于底限的轨道冻结后
+ *   再分配；容器高度不确定时 fr 行轨道按内容尺寸。justify-content / align-content 为 normal 或 stretch
+ *   （缺省）时，剩余空间均分给 max 为 auto 的轨道（不做整组偏移或 space-* 分布）。
+ *   自动放置：按 CSS Grid §8.5 步骤 1–4：先放双轴确定项，再放「锁定流轴、叉轴 auto」项（沿叉轴
+ *   顺序扫描；sparse 记住同一流轴行/列上本步已放项的叉轴游标，dense 每次从最前开始），再按
+ *   grid-auto-flow（row / row dense / column / column dense）放剩余项；sparse 游标停留在已放项
+ *   (flow-start, cross-start)，定叉轴项把游标叉轴设为该项起点、若小于原游标则流轴 +1；全自动项从
+ *   游标向右推进到隐式网格叉轴末端，溢出则流轴 +1 并回到最前。负线越过显式网格起点时在显式网格前
+ *   生成前导隐式轨道（尺寸按 grid-auto-columns/rows 从显式网格向前倒数循环取值，尾随隐式轨道正向
+ *   循环取值）；单轴总轨道数（显式 + 隐式）硬上限 1000，超限线号/跨度钳制到最后可用轨道，避免
+ *   异常 CSS 触发巨额分配或 OOM。空容器只保留显式模板轨道。
+ *   对齐：justify-items/justify-self、align-items/align-self 支持 start / center / end / stretch
+ *   （normal→stretch、auto 继承容器、baseline→start、left/right/flex-* 归一）；stretch 且对应尺寸为
+ *   auto 时网格项撑满区域（扣除 margin），否则服从显式尺寸或 fit-content（min(preferred, 区域可用)）；
+ *   height 百分比按网格区域高度解析。匿名文本项按容器对齐摆放实测文本框。绝对/固定定位子项按原有
+ *   出流规则相对网格容器 padding box 或更近包含块布局，不参与网格放置。嵌套网格递归求值，本轮
+ *   布局内按 (node, cbW) 缓存 preferred/min-content 内宽、按 (node, usedW, areaW) 缓存 naturalH，
+ *   避免嵌套网格重复评估呈指数爆炸。
+ *   已知近似：不支持命名线/具名区域/grid-template-areas/subgrid；repeat(auto-fill|auto-fit) 只算 1 次；
+ *   fit-content(x) 按 minmax(auto, x)；justify-content/align-content 仅控制 auto 轨道是否拉伸；
+ *   文本换行 min-content 等于实测宽；百分比轨道在 intrinsic sizing 中按 auto。
  * - position：static / relative（left/top/right/bottom 偏移，不影响兄弟流）/ absolute（相对最近非 static
  *   祖先的 padding box，无则相对视口）/ fixed（相对视口）。absolute/fixed 的 width/height 支持
  *   left+right / top+bottom 拉伸。
@@ -76,9 +114,10 @@ export const LAYOUT_SPEC = Object.freeze({
   boxSizingHonored: true,
   marginCollapse: false,
   units: Object.freeze(['PX', 'PCT', 'EM', 'REM', 'VW', 'VH', 'AUTO', 'NONE']),
-  displays: Object.freeze(['NONE', 'BLOCK', 'INLINE', 'INLINE_BLOCK', 'FLEX', 'INLINE_FLEX', 'GRID-as-block', 'INLINE_GRID-as-inline-block']),
+  displays: Object.freeze(['NONE', 'BLOCK', 'INLINE', 'INLINE_BLOCK', 'FLEX', 'INLINE_FLEX', 'GRID-via-options.getGridStyle', 'INLINE_GRID-via-options.getGridStyle', 'GRID-as-block-flow-fallback', 'INLINE_GRID-as-inline-block-fallback']),
   positions: Object.freeze(['STATIC', 'RELATIVE', 'ABSOLUTE', 'FIXED', 'STICKY-as-static']),
   flexBasisVia: 'options.getFlexBasis',
+  gridStyleVia: 'options.getGridStyle',
   remBaseVia: 'options.getRootFontSize|options.rootFontSize|root FONT_SIZE',
 });
 
@@ -428,6 +467,19 @@ function collectInFlowChildren(env, node) {
 }
 
 function preferredBorderW(env, node, cbW, ignoreWidth = false) {
+  let byNode = env.prefWCache.get(node);
+  if (!byNode) {
+    byNode = new Map();
+    env.prefWCache.set(node, byNode);
+  }
+  const key = (ignoreWidth ? 'i' : '') + (cbW == null ? 'n' : String(cbW));
+  if (byNode.has(key)) return byNode.get(key);
+  const out = preferredBorderWCore(env, node, cbW, ignoreWidth);
+  byNode.set(key, out);
+  return out;
+}
+
+function preferredBorderWCore(env, node, cbW, ignoreWidth) {
   if (isTextNode(node)) return measureText(env, node).width;
   const record = env.getStyle(node);
   const S = getSnapshot(env, record == null ? null : record);
@@ -443,7 +495,10 @@ function preferredBorderW(env, node, cbW, ignoreWidth = false) {
     return Math.max(0, clampWidthConstraint(S, E, raw, isBorderBox, cbW, vp, remBase));
   }
   let inner = 0;
-  if (isFlexDisplay(S.display)) {
+  const gridStyle = isGridDisplay(S.display) ? getGridStyleFor(env, node) : null;
+  if (gridStyle) {
+    inner = gridIntrinsicContentW(env, node, S, gridStyle, cbW, 'max');
+  } else if (isFlexDisplay(S.display)) {
     const isRow = S.flexDir === FLEX_DIRECTION.ROW || S.flexDir === FLEX_DIRECTION.ROW_REVERSE;
     const gap = Math.max(0, finiteOr(isRow ? S.gapX : S.gapY, 0));
     const items = collectInFlowChildren(env, node);
@@ -1052,6 +1107,1254 @@ function layoutFlex(env, node, S, box, frame, contentX, contentY, contentW, defi
 }
 
 // ---------------------------------------------------------------------------
+// CSS Grid（options.getGridStyle 注入）
+// ---------------------------------------------------------------------------
+
+const AUTO_TRACK = Object.freeze({
+  min: Object.freeze({ type: 'auto' }),
+  max: Object.freeze({ type: 'auto' }),
+});
+// 单轴（列或行）显式 + 隐式轨道总数硬上限：限制异常线号/跨度触发巨额数组分配或 OOM。
+const GRID_MAX_TRACKS = 1000;
+// 轨道解析嵌套深度上限：超深嵌套 repeat() 或嵌套数组直接截断，避免栈溢出与逐层子串扫描的 O(depth²) 放大。
+const GRID_MAX_TRACK_PARSE_DEPTH = 32;
+// 单次顶层轨道解析的子项访问预算（所有嵌套层共享）：按访问次数而非产出轨道数扣减，保证任意分支/循环数组的总访问量有常数上界。
+const GRID_MAX_TRACK_PARSE_VISITS = 10000;
+
+function isGridDisplay(d) {
+  return d === DISPLAY.GRID || d === DISPLAY.INLINE_GRID;
+}
+
+function getGridStyleFor(env, node) {
+  if (typeof env.getGridStyle !== 'function' || !node) return null;
+  const gs = env.getGridStyle(node);
+  if (gs == null || typeof gs !== 'object' || Array.isArray(gs)) return null;
+  return gs;
+}
+
+function pickGs(gs, names) {
+  if (!gs || typeof gs !== 'object') return undefined;
+  for (let i = 0; i < names.length; i++) {
+    const v = gs[names[i]];
+    if (v !== undefined && v !== null) return v;
+  }
+  return undefined;
+}
+
+function splitTopLevelTokens(text) {
+  const out = [];
+  let depth = 0;
+  let cur = '';
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i];
+    if (ch === '(' || ch === '[') { depth += 1; cur += ch; continue; }
+    if (ch === ')' || ch === ']') { depth = Math.max(0, depth - 1); cur += ch; continue; }
+    if (depth === 0 && (ch === ' ' || ch === '\t' || ch === '\n' || ch === '\r' || ch === ',')) {
+      if (cur) { out.push(cur); cur = ''; }
+      continue;
+    }
+    cur += ch;
+  }
+  if (cur) out.push(cur);
+  return out;
+}
+
+function splitTopLevelComma(text) {
+  const out = [];
+  let depth = 0;
+  let cur = '';
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i];
+    if (ch === '(' || ch === '[') depth += 1;
+    else if (ch === ')' || ch === ']') depth = Math.max(0, depth - 1);
+    if (depth === 0 && ch === ',') { out.push(cur); cur = ''; continue; }
+    cur += ch;
+  }
+  out.push(cur);
+  return out;
+}
+
+const TRACK_LEN_RE = /^(-?(?:\d+\.?\d*|\.\d+))(px|%|rem|em|vw|vh)?$/;
+
+function parseSingleTrackSpec(raw, isMin) {
+  const text = String(raw == null ? '' : raw).trim().toLowerCase();
+  if (!text) return { type: 'auto' };
+  if (text === 'auto') return { type: 'auto' };
+  if (text === 'min-content') return { type: 'min-content' };
+  if (text === 'max-content') return { type: 'max-content' };
+  if (text === 'none' || text === 'initial') return { type: 'auto' };
+  const fr = /^(\d*\.?\d+)fr$/.exec(text);
+  if (fr) {
+    const v = Number(fr[1]);
+    if (!Number.isFinite(v) || v < 0) return { type: 'auto' };
+    if (isMin) return { type: 'auto' };
+    return { type: 'fr', v };
+  }
+  const m = TRACK_LEN_RE.exec(text);
+  if (m) {
+    const v = Number(m[1]);
+    if (!Number.isFinite(v)) return { type: 'auto' };
+    const unit = m[2] || 'px';
+    if (unit === 'px') return { type: 'px', v: v < 0 ? 0 : v };
+    if (unit === '%') return { type: 'pct', v };
+    return { type: unit, v };
+  }
+  return { type: 'auto' };
+}
+
+function parseTrackToken(token, depth = 0, budget = null) {
+  if (depth > GRID_MAX_TRACK_PARSE_DEPTH) return [AUTO_TRACK];
+  const text = String(token == null ? '' : token).trim();
+  const lower = text.toLowerCase();
+  if (!text) return [];
+  if (lower.startsWith('[')) return [];
+  if (lower === 'none' || lower === 'subgrid' || lower === 'initial') return [];
+  const repMatch = /^repeat\(([\s\S]+)\)$/.exec(lower);
+  if (repMatch) {
+    const parts = splitTopLevelComma(repMatch[1]);
+    if (parts.length < 2) return [];
+    const countText = parts[0].trim();
+    let count;
+    if (countText === 'auto-fill' || countText === 'auto-fit') {
+      count = 1;
+    } else {
+      count = Math.trunc(Number(countText));
+      if (!Number.isFinite(count) || count <= 0) return [];
+      count = Math.min(count, GRID_MAX_TRACKS);
+    }
+    const inner = parseTrackList(parts.slice(1).join(',').trim(), depth + 1, budget);
+    if (!inner.length) return [];
+    const reps = Math.min(count, Math.max(1, Math.floor(GRID_MAX_TRACKS / inner.length)));
+    const out = [];
+    for (let r = 0; r < reps; r++) {
+      for (let i = 0; i < inner.length; i++) out.push(inner[i]);
+      if (out.length >= GRID_MAX_TRACKS) break;
+    }
+    return out;
+  }
+  const minmaxMatch = /^minmax\(([\s\S]+)\)$/.exec(lower);
+  if (minmaxMatch) {
+    const parts = splitTopLevelComma(minmaxMatch[1]);
+    if (parts.length < 2) return [AUTO_TRACK];
+    const minSpec = parseSingleTrackSpec(parts[0], true);
+    const maxSpec = parseSingleTrackSpec(parts[1], false);
+    return [{ min: minSpec, max: maxSpec }];
+  }
+  const fitMatch = /^fit-content\(([\s\S]+)\)$/.exec(lower);
+  if (fitMatch) {
+    const maxSpec = parseSingleTrackSpec(fitMatch[1], false);
+    return [{ min: { type: 'auto' }, max: maxSpec }];
+  }
+  if (lower.includes('(')) return [AUTO_TRACK];
+  const fr = /^(\d*\.?\d+)fr$/.exec(lower);
+  if (fr) {
+    const v = Number(fr[1]);
+    if (!Number.isFinite(v) || v < 0) return [AUTO_TRACK];
+    return [{ min: { type: 'auto' }, max: { type: 'fr', v } }];
+  }
+  const spec = parseSingleTrackSpec(lower, false);
+  return [{ min: spec, max: spec }];
+}
+
+function parseTrackList(value, depth = 0, budget = null) {
+  if (depth > GRID_MAX_TRACK_PARSE_DEPTH) return [];
+  if (!budget) budget = { left: GRID_MAX_TRACK_PARSE_VISITS };
+  const out = [];
+  if (value == null) return out;
+  if (Array.isArray(value)) {
+    const len = Math.min(value.length, GRID_MAX_TRACKS);
+    for (let i = 0; i < len && out.length < GRID_MAX_TRACKS; i++) {
+      if (budget.left <= 0) break;
+      budget.left -= 1;
+      const part = parseTrackList(value[i], depth + 1, budget);
+      for (let j = 0; j < part.length && out.length < GRID_MAX_TRACKS; j++) out.push(part[j]);
+    }
+    return out;
+  }
+  if (typeof value === 'object') {
+    if (value.min && value.max) out.push(value);
+    return out;
+  }
+  const text = String(value).trim();
+  if (!text || text.toLowerCase() === 'none') return out;
+  const tokens = splitTopLevelTokens(text);
+  for (let i = 0; i < tokens.length && out.length < GRID_MAX_TRACKS; i++) {
+    if (budget.left <= 0) break;
+    budget.left -= 1;
+    const parsed = parseTrackToken(tokens[i], depth, budget);
+    for (let j = 0; j < parsed.length && out.length < GRID_MAX_TRACKS; j++) out.push(parsed[j]);
+  }
+  return out;
+}
+
+function trackSpecIsFixed(spec) {
+  if (!spec) return false;
+  return spec.type === 'px' || spec.type === 'pct' || spec.type === 'em' || spec.type === 'rem' || spec.type === 'vw' || spec.type === 'vh';
+}
+
+function resolveTrackSpec(spec, available, env, S) {
+  if (!spec) return null;
+  switch (spec.type) {
+    case 'px': return spec.v;
+    case 'pct': return available == null ? null : (available * spec.v) / 100;
+    case 'em': return spec.v * (S && Number.isFinite(S.fontSize) && S.fontSize > 0 ? S.fontSize : 16);
+    case 'rem': return spec.v * (Number.isFinite(env.rootFontSize) && env.rootFontSize > 0 ? env.rootFontSize : 16);
+    case 'vw': return env.viewport ? (env.viewport.width * spec.v) / 100 : null;
+    case 'vh': return env.viewport ? (env.viewport.height * spec.v) / 100 : null;
+    default: return null;
+  }
+}
+
+function resolveCssLength(value, percentBase, env, S) {
+  if (value == null) return null;
+  if (typeof value === 'number') return Number.isFinite(value) ? value : null;
+  if (typeof value === 'object') {
+    const raw = value.value !== undefined ? value.value : value.v;
+    const unit = value.unit !== undefined ? value.unit : (value.u !== undefined ? value.u : 'px');
+    return resolveCssLength(`${raw}${unit}`, percentBase, env, S);
+  }
+  const t = String(value).trim().toLowerCase();
+  if (!t || t === 'auto' || t === 'normal') return null;
+  const m = TRACK_LEN_RE.exec(t);
+  if (!m) return null;
+  const n = Number(m[1]);
+  if (!Number.isFinite(n)) return null;
+  const unit = m[2] || 'px';
+  if (unit === 'px') return n;
+  if (unit === '%') return percentBase == null ? null : (percentBase * n) / 100;
+  if (unit === 'em') return n * (S && Number.isFinite(S.fontSize) && S.fontSize > 0 ? S.fontSize : 16);
+  if (unit === 'rem') return n * (Number.isFinite(env.rootFontSize) && env.rootFontSize > 0 ? env.rootFontSize : 16);
+  if (unit === 'vw') return env.viewport ? (env.viewport.width * n) / 100 : null;
+  if (unit === 'vh') return env.viewport ? (env.viewport.height * n) / 100 : null;
+  return null;
+}
+
+function readGridTemplates(gs) {
+  let colsRaw = pickGs(gs, ['gridTemplateColumns', 'grid-template-columns']);
+  let rowsRaw = pickGs(gs, ['gridTemplateRows', 'grid-template-rows']);
+  const shorthand = pickGs(gs, ['gridTemplate', 'grid-template']);
+  if (typeof shorthand === 'string' && shorthand.includes('/')) {
+    const parts = shorthand.split('/');
+    if (colsRaw === undefined) colsRaw = parts.slice(1).join('/');
+    if (rowsRaw === undefined) rowsRaw = parts[0];
+  }
+  return { colsRaw, rowsRaw };
+}
+
+function readGaps(env, S, gs, contentW, definiteContentH) {
+  const gapRaw = pickGs(gs, ['gap', 'gridGap', 'grid-gap']);
+  let gapRowRaw = pickGs(gs, ['rowGap', 'row-gap', 'gridRowGap', 'grid-row-gap']);
+  let gapColRaw = pickGs(gs, ['columnGap', 'column-gap', 'gridColumnGap', 'grid-column-gap']);
+  if (typeof gapRaw === 'number') {
+    if (gapRowRaw === undefined) gapRowRaw = gapRaw;
+    if (gapColRaw === undefined) gapColRaw = gapRaw;
+  } else if (typeof gapRaw === 'string') {
+    const parts = gapRaw.trim().split(/\s+/);
+    if (parts.length >= 2) {
+      if (gapRowRaw === undefined) gapRowRaw = parts[0];
+      if (gapColRaw === undefined) gapColRaw = parts[1];
+    } else if (parts.length === 1) {
+      if (gapRowRaw === undefined) gapRowRaw = parts[0];
+      if (gapColRaw === undefined) gapColRaw = parts[0];
+    }
+  }
+  let col = gapColRaw !== undefined ? resolveCssLength(gapColRaw, contentW, env, S) : null;
+  let row = gapRowRaw !== undefined ? resolveCssLength(gapRowRaw, definiteContentH, env, S) : null;
+  if (col == null) col = finiteOr(S.gapX, 0);
+  if (row == null) row = finiteOr(S.gapY, 0);
+  col = Number.isFinite(col) && col > 0 ? col : 0;
+  row = Number.isFinite(row) && row > 0 ? row : 0;
+  return { columnGap: col, rowGap: row };
+}
+
+function normalizeAlign(value, fallback) {
+  if (value == null || value === '') return fallback;
+  if (typeof value === 'number') {
+    if (value === ALIGN.STRETCH || value === ALIGN.NORMAL) return 'stretch';
+    if (value === ALIGN.CENTER) return 'center';
+    if (value === ALIGN.FLEX_END || value === ALIGN.END) return 'end';
+    if (value === ALIGN.FLEX_START || value === ALIGN.START || value === ALIGN.BASELINE) return 'start';
+    return fallback;
+  }
+  const t = String(value).trim().toLowerCase();
+  if (!t || t === 'auto') return fallback;
+  if (t === 'stretch' || t === 'normal') return 'stretch';
+  if (t === 'center') return 'center';
+  if (t === 'end' || t === 'right' || t === 'flex-end' || t === 'self-end') return 'end';
+  if (t === 'start' || t === 'left' || t === 'flex-start' || t === 'self-start' || t === 'baseline') return 'start';
+  return fallback;
+}
+
+function alignContentStretches(value) {
+  if (value == null) return true;
+  if (typeof value === 'number') return value === ALIGN.STRETCH || value === ALIGN.NORMAL;
+  const t = String(value).trim().toLowerCase();
+  return !t || t === 'normal' || t === 'stretch';
+}
+
+function parseAutoFlow(value) {
+  if (value == null) return { mode: 'row', dense: false };
+  const tokens = Array.isArray(value)
+    ? value.map((t) => String(t).trim().toLowerCase())
+    : String(value).trim().toLowerCase().split(/\s+/);
+  let mode = 'row';
+  let dense = false;
+  for (let i = 0; i < tokens.length; i++) {
+    const t = tokens[i];
+    if (t === 'column') mode = 'column';
+    else if (t === 'row') mode = 'row';
+    else if (t === 'dense') dense = true;
+  }
+  return { mode, dense };
+}
+
+function parseGridLinePart(p) {
+  if (p == null) return { kind: 'auto' };
+  if (typeof p === 'number') {
+    const v = Math.trunc(p);
+    if (!Number.isFinite(v) || v === 0) return { kind: 'auto' };
+    return { kind: 'line', raw: v };
+  }
+  if (typeof p === 'object') {
+    if (p.span != null) {
+      const s = Math.trunc(Number(p.span));
+      return { kind: 'span', n: Number.isFinite(s) && s > 0 ? Math.min(s, GRID_MAX_TRACKS) : 1 };
+    }
+    const raw = p.line != null ? p.line : (p.start != null ? p.start : p.value);
+    const v = Math.trunc(Number(raw));
+    if (!Number.isFinite(v) || v === 0) return { kind: 'auto' };
+    return { kind: 'line', raw: v };
+  }
+  const t = String(p).trim().toLowerCase();
+  if (!t || t === 'auto' || t === 'initial') return { kind: 'auto' };
+  const sm = /^span(?:\s+(\d+))?$/.exec(t);
+  if (sm) {
+    const n = sm[1] === undefined ? 1 : parseInt(sm[1], 10);
+    return { kind: 'span', n: Number.isFinite(n) && n > 0 ? Math.min(n, GRID_MAX_TRACKS) : 1 };
+  }
+  if (/^-?\d+$/.test(t)) {
+    const v = Math.trunc(Number(t));
+    if (!Number.isFinite(v) || v === 0) return { kind: 'auto' };
+    return { kind: 'line', raw: v };
+  }
+  return { kind: 'auto' };
+}
+
+function parseGridAxisPlacement(raw, explicitCount) {
+  const toLine = (part) => (part.raw < 0 ? explicitCount + 2 + part.raw : part.raw);
+  let parts;
+  if (Array.isArray(raw)) parts = raw.slice(0, 2);
+  else if (typeof raw === 'string') parts = raw.split('/').slice(0, 2);
+  else parts = [raw];
+  if (!parts.length) return { start: null, span: 1 };
+  const a = parseGridLinePart(parts[0]);
+  if (parts.length === 1) {
+    if (a.kind === 'line') return { start: toLine(a), span: 1 };
+    if (a.kind === 'span') return { start: null, span: a.n };
+    return { start: null, span: 1 };
+  }
+  const b = parseGridLinePart(parts[1]);
+  // CSS Grid §8.3.1 grid placement conflict handling.
+  if (a.kind === 'line' && b.kind === 'line') {
+    let l1 = toLine(a);
+    let l2 = toLine(b);
+    if (l1 > l2) {
+      const t = l1;
+      l1 = l2;
+      l2 = t;
+    }
+    if (l1 === l2) return { start: l1, span: 1 };
+    return { start: l1, span: Math.min(l2 - l1, GRID_MAX_TRACKS) };
+  }
+  if (a.kind === 'line' && b.kind === 'span') return { start: toLine(a), span: b.n };
+  if (a.kind === 'line') return { start: toLine(a), span: 1 };
+  if (a.kind === 'span' && b.kind === 'line') {
+    return { start: toLine(b) - a.n, span: a.n };
+  }
+  if (a.kind === 'span') return { start: null, span: a.n };
+  if (b.kind === 'line') return { start: toLine(b) - 1, span: 1 };
+  if (b.kind === 'span') return { start: null, span: b.n };
+  return { start: null, span: 1 };
+}
+
+function readAxisPlacement(igs, axis, explicitCount) {
+  if (!igs || typeof igs !== 'object') return { start: null, span: 1 };
+  let raw;
+  if (axis === 'column') raw = pickGs(igs, ['gridColumn', 'grid-column']);
+  else raw = pickGs(igs, ['gridRow', 'grid-row']);
+  if (raw === undefined) {
+    const startNames = axis === 'column' ? ['gridColumnStart', 'grid-column-start'] : ['gridRowStart', 'grid-row-start'];
+    const endNames = axis === 'column' ? ['gridColumnEnd', 'grid-column-end'] : ['gridRowEnd', 'grid-row-end'];
+    const st = pickGs(igs, startNames);
+    const en = pickGs(igs, endNames);
+    if (st !== undefined || en !== undefined) {
+      raw = [st === undefined ? 'auto' : st, en === undefined ? 'auto' : en];
+    }
+  }
+  return parseGridAxisPlacement(raw, explicitCount);
+}
+
+function computeGridPlacement(inputs, explicitCols, explicitRows, flowMode, dense) {
+  const n = inputs.length;
+  const isRowFlow = flowMode !== 'column';
+
+  // CSS Grid §8.5 step 3 (bounds part): explicit tracks + leading/trailing implicit tracks from
+  // definite lines, capped so explicit + implicit never exceeds GRID_MAX_TRACKS per axis.
+  const axisBounds = (getStart, getSpan, explicitCount) => {
+    let minLine = 1;
+    let maxLine = explicitCount + 1;
+    for (let i = 0; i < n; i++) {
+      const s = getStart(inputs[i]);
+      if (s == null) continue;
+      const sp = Math.max(1, Math.min(getSpan(inputs[i]), GRID_MAX_TRACKS));
+      if (s < minLine) minLine = s;
+      if (s + sp > maxLine) maxLine = s + sp;
+    }
+    const budget = Math.max(0, GRID_MAX_TRACKS - explicitCount);
+    const desiredLead = Math.max(0, 1 - minLine);
+    const desiredTrail = Math.max(0, maxLine - (explicitCount + 1));
+    const lead = Math.min(desiredLead, budget);
+    const trail = Math.min(desiredTrail, budget - lead);
+    const base = 1 - lead;
+    const defMax = explicitCount + 1 + trail;
+    return { base, defMax, limit: base + GRID_MAX_TRACKS, lead };
+  };
+  const colBounds = axisBounds((it) => it.colStart, (it) => it.colSpan, explicitCols);
+  const rowBounds = axisBounds((it) => it.rowStart, (it) => it.rowSpan, explicitRows);
+
+  const clampAxis = (start, span, bounds) => {
+    const spIn = Math.max(1, Math.min(Math.trunc(span), GRID_MAX_TRACKS));
+    if (start == null) return { start: null, span: spIn };
+    let s = start;
+    if (s < bounds.base) s = bounds.base;
+    if (s > bounds.defMax - 1) s = bounds.defMax - 1;
+    if (s < bounds.base) s = bounds.base;
+    let sp = spIn;
+    const maxSpan = bounds.limit - s;
+    if (sp > maxSpan) sp = Math.max(1, maxSpan);
+    return { start: s, span: sp };
+  };
+
+  // Map to generic flow axes: F = flow axis (row for row flow, column for column flow),
+  // X = cross axis. Everything below follows §8.5 with rows/columns swapped for column flow.
+  const items = new Array(n);
+  for (let i = 0; i < n; i++) {
+    const it = inputs[i];
+    const col = clampAxis(it.colStart, it.colSpan, colBounds);
+    const row = clampAxis(it.rowStart, it.rowSpan, rowBounds);
+    items[i] = isRowFlow
+      ? { fStart: row.start, fSpan: row.span, xStart: col.start, xSpan: col.span }
+      : { fStart: col.start, fSpan: col.span, xStart: row.start, xSpan: row.span };
+  }
+
+  const fBounds = isRowFlow ? rowBounds : colBounds;
+  const xBounds = isRowFlow ? colBounds : rowBounds;
+  const fMin = fBounds.base;
+  const xMin = xBounds.base;
+  let fMax = fBounds.defMax;
+  let xMax = xBounds.defMax;
+  const fLimit = fMin + GRID_MAX_TRACKS;
+  const xLimit = xMin + GRID_MAX_TRACKS;
+
+  // Bounded occupancy bitmap indexed by (flow track, cross track) offsets from grid base lines.
+  const occupied = new Map();
+  const freeArea = (fLine, xLine, fSpan, xSpan) => {
+    const fi0 = fLine - fMin;
+    const xi0 = xLine - xMin;
+    if (fi0 < 0 || xi0 < 0 || fi0 + fSpan > GRID_MAX_TRACKS || xi0 + xSpan > GRID_MAX_TRACKS) return false;
+    for (let fi = fi0; fi < fi0 + fSpan; fi++) {
+      const arr = occupied.get(fi);
+      if (!arr) continue;
+      for (let xi = xi0; xi < xi0 + xSpan; xi++) if (arr[xi]) return false;
+    }
+    return true;
+  };
+  const occupy = (fLine, xLine, fSpan, xSpan) => {
+    const fi0 = fLine - fMin;
+    const xi0 = xLine - xMin;
+    for (let fi = fi0; fi < fi0 + fSpan; fi++) {
+      if (fi < 0 || fi >= GRID_MAX_TRACKS) continue;
+      let arr = occupied.get(fi);
+      if (!arr) {
+        arr = new Uint8Array(GRID_MAX_TRACKS);
+        occupied.set(fi, arr);
+      }
+      for (let xi = xi0; xi < xi0 + xSpan; xi++) if (xi >= 0 && xi < GRID_MAX_TRACKS) arr[xi] = 1;
+    }
+  };
+
+  const placedF = new Array(n).fill(fMin);
+  const placedX = new Array(n).fill(xMin);
+  const place = (i, fLine, xLine) => {
+    const it = items[i];
+    placedF[i] = fLine;
+    placedX[i] = xLine;
+    occupy(fLine, xLine, it.fSpan, it.xSpan);
+    if (fLine + it.fSpan > fMax) fMax = fLine + it.fSpan;
+    if (xLine + it.xSpan > xMax) xMax = xLine + it.xSpan;
+  };
+
+  // Step 1: items with definite positions in both axes.
+  for (let i = 0; i < n; i++) {
+    const it = items[i];
+    if (it.fStart != null && it.xStart != null) place(i, it.fStart, it.xStart);
+  }
+
+  // Step 2: items locked to a flow-axis line (definite F, auto X), scanning along X.
+  const crossCursor = new Map();
+  for (let i = 0; i < n; i++) {
+    const it = items[i];
+    if (it.fStart == null || it.xStart != null) continue;
+    const f = it.fStart;
+    let startX = xMin;
+    if (!dense) {
+      const prev = crossCursor.get(f);
+      if (prev != null && prev > startX) startX = prev;
+    }
+    let foundX = null;
+    const maxStartX = xLimit - it.xSpan;
+    if (maxStartX >= startX) {
+      for (let x = startX; x <= maxStartX; x++) {
+        if (freeArea(f, x, it.fSpan, it.xSpan)) { foundX = x; break; }
+      }
+    }
+    if (foundX == null) foundX = Math.max(xMin, maxStartX);
+    place(i, f, foundX);
+    if (!dense) crossCursor.set(f, foundX + it.xSpan);
+  }
+
+  // Step 3: expand the cross axis for the largest auto-positioned span.
+  let maxAutoXSpan = 0;
+  for (let i = 0; i < n; i++) {
+    if (items[i].xStart == null && items[i].xSpan > maxAutoXSpan) maxAutoXSpan = items[i].xSpan;
+  }
+  if (maxAutoXSpan > 0 && xMin + maxAutoXSpan > xMax) {
+    xMax = Math.min(xLimit, xMin + maxAutoXSpan);
+  }
+
+  // Step 4: remaining items in source order with the auto-placement cursor.
+  let cursorF = fMin;
+  let cursorX = xMin;
+  for (let i = 0; i < n; i++) {
+    const it = items[i];
+    if (it.fStart != null) continue;
+    if (it.xStart != null) {
+      const x = it.xStart;
+      if (!dense) {
+        const prevX = cursorX;
+        cursorX = x;
+        if (cursorX < prevX) cursorF += 1;
+      }
+      const startF = dense ? fMin : Math.max(fMin, cursorF);
+      let foundF = null;
+      const maxStartF = fLimit - it.fSpan;
+      if (maxStartF >= startF) {
+        for (let f = startF; f <= maxStartF; f++) {
+          if (freeArea(f, x, it.fSpan, it.xSpan)) { foundF = f; break; }
+        }
+      }
+      if (foundF == null) foundF = Math.max(fMin, maxStartF);
+      place(i, foundF, x);
+      if (!dense) cursorF = foundF;
+    } else {
+      const maxStartF = fLimit - it.fSpan;
+      const maxStartX = xMax - it.xSpan;
+      const startF = dense ? fMin : Math.max(fMin, cursorF);
+      const startX = dense ? xMin : Math.max(xMin, cursorX);
+      let found = null;
+      if (startF <= maxStartF && maxStartX >= xMin) {
+        for (let f = startF; f <= maxStartF && !found; f++) {
+          const fromX = f === startF ? Math.max(xMin, startX) : xMin;
+          for (let x = fromX; x <= maxStartX; x++) {
+            if (freeArea(f, x, it.fSpan, it.xSpan)) { found = { f, x }; break; }
+          }
+        }
+      }
+      if (!found) {
+        found = { f: Math.max(fMin, maxStartF), x: Math.max(xMin, maxStartX) };
+      }
+      place(i, found.f, found.x);
+      if (!dense) {
+        cursorF = found.f;
+        cursorX = found.x;
+      }
+    }
+  }
+
+  const colBase = colBounds.base;
+  const rowBase = rowBounds.base;
+  const cells = new Array(n);
+  for (let i = 0; i < n; i++) {
+    const it = items[i];
+    const f = placedF[i];
+    const x = placedX[i];
+    if (isRowFlow) {
+      cells[i] = { row: f - rowBase + 1, col: x - colBase + 1, rowSpan: it.fSpan, colSpan: it.xSpan };
+    } else {
+      cells[i] = { row: x - rowBase + 1, col: f - colBase + 1, rowSpan: it.xSpan, colSpan: it.fSpan };
+    }
+  }
+  const colMaxLine = isRowFlow ? xMax : fMax;
+  const rowMaxLine = isRowFlow ? fMax : xMax;
+  const colCount = Math.max(0, colMaxLine - colBase);
+  const rowCount = Math.max(0, rowMaxLine - rowBase);
+  if (n === 0) {
+    return { colCount: explicitCols, rowCount: explicitRows, leadCols: colBounds.lead, leadRows: rowBounds.lead, cells };
+  }
+  return { colCount, rowCount, leadCols: colBounds.lead, leadRows: rowBounds.lead, cells };
+}
+
+function buildGridPlan(env, node, S, gs, frame) {
+  const items = [];
+  const kids = getChildren(node);
+  for (let i = 0; i < kids.length; i++) {
+    const kid = kids[i];
+    if (isTextNode(kid)) {
+      if (getNodeText(kid) === '') continue;
+      items.push({ kind: 'text', node: kid, igs: null });
+      continue;
+    }
+    const kS = getSnapshot(env, env.getStyle(kid));
+    if (kS.display === DISPLAY.NONE) continue;
+    if (kS.position === POSITION.ABSOLUTE || kS.position === POSITION.FIXED) {
+      if (frame) registerOutOfFlow(env, frame, kid, kS);
+      continue;
+    }
+    items.push({ kind: 'element', node: kid, S: kS, igs: getGridStyleFor(env, kid) });
+  }
+  const tpl = readGridTemplates(gs);
+  const colTemplate = parseTrackList(tpl.colsRaw);
+  const rowTemplate = parseTrackList(tpl.rowsRaw);
+  const explicitCols = colTemplate.length;
+  const explicitRows = rowTemplate.length;
+  const autoColList = parseTrackList(pickGs(gs, ['gridAutoColumns', 'grid-auto-columns']));
+  const autoRowList = parseTrackList(pickGs(gs, ['gridAutoRows', 'grid-auto-rows']));
+  const placementInputs = new Array(items.length);
+  for (let i = 0; i < items.length; i++) {
+    const igs = items[i].igs;
+    if (!igs) {
+      placementInputs[i] = { colStart: null, colSpan: 1, rowStart: null, rowSpan: 1 };
+    } else {
+      const cp = readAxisPlacement(igs, 'column', explicitCols);
+      const rp = readAxisPlacement(igs, 'row', explicitRows);
+      placementInputs[i] = { colStart: cp.start, colSpan: cp.span, rowStart: rp.start, rowSpan: rp.span };
+    }
+  }
+  const flow = parseAutoFlow(pickGs(gs, ['gridAutoFlow', 'grid-auto-flow', 'autoFlow']));
+  const placement = computeGridPlacement(placementInputs, explicitCols, explicitRows, flow.mode, flow.dense);
+  const colTracks = buildGridTracks(placement.colCount, explicitCols, placement.leadCols, colTemplate, autoColList);
+  const rowTracks = buildGridTracks(placement.rowCount, explicitRows, placement.leadRows, rowTemplate, autoRowList);
+  return {
+    items,
+    cells: placement.cells,
+    colCount: placement.colCount,
+    rowCount: placement.rowCount,
+    colTracks,
+    rowTracks,
+  };
+}
+
+// 隐式轨道循环取值：尾随轨道从显式网格向后正向循环；前导轨道从显式网格向前倒数循环
+// （最近显式网格的前导轨道取列表最后一项）。
+function buildGridTracks(count, explicitCount, leadCount, template, autoList) {
+  const tracks = new Array(count);
+  const n = autoList.length;
+  for (let i = 0; i < count; i++) {
+    if (i < leadCount) {
+      const dist = leadCount - i;
+      tracks[i] = n ? autoList[(n - (dist % n)) % n] : AUTO_TRACK;
+    } else if (i < leadCount + explicitCount) {
+      tracks[i] = template[i - leadCount];
+    } else {
+      const t = i - leadCount - explicitCount;
+      tracks[i] = n ? autoList[t % n] : AUTO_TRACK;
+    }
+  }
+  return tracks;
+}
+
+function sizeTracks(tracks, available, contribs, gap, allowStretch, env, S) {
+  const n = tracks.length;
+  const sizes = new Array(n).fill(0);
+  const limits = new Array(n).fill(Infinity);
+  const flexVals = new Array(n).fill(0);
+  const minKind = new Array(n);
+  const maxKind = new Array(n);
+  const indefinite = available == null;
+  const totalGap = gap * Math.max(0, n - 1);
+  for (let i = 0; i < n; i++) {
+    const tr = tracks[i];
+    let minSpec = tr.min;
+    let maxSpec = tr.max;
+    if (indefinite) {
+      if (minSpec.type === 'pct') minSpec = { type: 'auto' };
+      if (maxSpec.type === 'pct') maxSpec = { type: 'auto' };
+    }
+    if (trackSpecIsFixed(minSpec)) {
+      const v = resolveTrackSpec(minSpec, available, env, S);
+      sizes[i] = v != null && v > 0 ? v : 0;
+      minKind[i] = 'fixed';
+    } else if (minSpec.type === 'max-content') {
+      minKind[i] = 'max';
+    } else if (minSpec.type === 'min-content') {
+      minKind[i] = 'min';
+    } else {
+      minKind[i] = 'auto';
+    }
+    if (maxSpec.type === 'fr') {
+      maxKind[i] = 'flex';
+      flexVals[i] = Math.max(0, maxSpec.v);
+    } else if (trackSpecIsFixed(maxSpec)) {
+      const v = resolveTrackSpec(maxSpec, available, env, S);
+      limits[i] = v == null ? Infinity : Math.max(0, v);
+      maxKind[i] = 'fixed';
+    } else if (maxSpec.type === 'max-content') {
+      maxKind[i] = 'max';
+    } else if (maxSpec.type === 'min-content') {
+      maxKind[i] = 'min';
+    } else {
+      maxKind[i] = 'auto';
+    }
+  }
+
+  const single = [];
+  const multi = [];
+  for (let i = 0; i < contribs.length; i++) {
+    const c = contribs[i];
+    if (c.span <= 1) single.push(c);
+    else multi.push(c);
+  }
+  multi.sort((a, b) => a.span - b.span);
+
+  for (let k = 0; k < single.length; k++) {
+    const c = single[k];
+    const i = c.start;
+    if (i == null || i < 0 || i >= n) continue;
+    if (minKind[i] === 'auto' || minKind[i] === 'min') {
+      if (c.minC > sizes[i]) sizes[i] = c.minC;
+    } else if (minKind[i] === 'max') {
+      if (c.maxC > sizes[i]) sizes[i] = c.maxC;
+    }
+  }
+  const spanIndices = (c) => {
+    const idx = [];
+    for (let j = c.start; j < c.start + c.span && j < n; j++) idx.push(j);
+    return idx;
+  };
+  const addSpan = (idx, eligible, target, arr) => {
+    if (!idx.length) return;
+    let used = gap * Math.max(0, idx.length - 1);
+    for (let k = 0; k < idx.length; k++) used += arr[idx[k]];
+    if (target <= used + LAYOUT_EPS) return;
+    const elig = idx.filter(eligible);
+    if (!elig.length) return;
+    const share = (target - used) / elig.length;
+    for (let k = 0; k < elig.length; k++) arr[elig[k]] += share;
+  };
+  for (let k = 0; k < multi.length; k++) {
+    const c = multi[k];
+    const idx = spanIndices(c);
+    if (!idx.length) continue;
+    addSpan(idx, (i) => minKind[i] === 'auto' || minKind[i] === 'min', c.minC, sizes);
+    addSpan(idx, (i) => minKind[i] === 'max', c.maxC, sizes);
+  }
+  for (let i = 0; i < n; i++) {
+    if (maxKind[i] === 'fixed' && limits[i] < sizes[i]) limits[i] = sizes[i];
+  }
+
+  for (let i = 0; i < n; i++) {
+    if (maxKind[i] !== 'fixed') limits[i] = sizes[i];
+  }
+  for (let k = 0; k < single.length; k++) {
+    const c = single[k];
+    const i = c.start;
+    if (i == null || i < 0 || i >= n) continue;
+    if (maxKind[i] === 'auto' || maxKind[i] === 'max' || maxKind[i] === 'flex') {
+      if (c.maxC > limits[i]) limits[i] = c.maxC;
+    } else if (maxKind[i] === 'min') {
+      if (c.minC > limits[i]) limits[i] = c.minC;
+    }
+  }
+  for (let k = 0; k < multi.length; k++) {
+    const c = multi[k];
+    const idx = spanIndices(c);
+    if (!idx.length) continue;
+    addSpan(idx, (i) => maxKind[i] === 'auto' || maxKind[i] === 'max' || maxKind[i] === 'flex', c.maxC, limits);
+    addSpan(idx, (i) => maxKind[i] === 'min', c.minC, limits);
+  }
+  for (let i = 0; i < n; i++) {
+    if (limits[i] < sizes[i]) limits[i] = sizes[i];
+  }
+
+  if (available != null) {
+    let baseSum = totalGap;
+    for (let i = 0; i < n; i++) baseSum += sizes[i];
+    const free = available - baseSum;
+    if (free > LAYOUT_EPS) {
+      let active = [];
+      for (let i = 0; i < n; i++) {
+        if (maxKind[i] !== 'flex' && limits[i] > sizes[i] + LAYOUT_EPS) active.push(i);
+      }
+      let remaining = free;
+      let guard = 0;
+      while (remaining > LAYOUT_EPS && active.length && guard < 10000) {
+        guard += 1;
+        const share = remaining / active.length;
+        let consumed = 0;
+        const next = [];
+        for (let k = 0; k < active.length; k++) {
+          const i = active[k];
+          const room = limits[i] - sizes[i];
+          const add = Math.min(room, share);
+          if (add > 0) {
+            sizes[i] += add;
+            consumed += add;
+          }
+          if (limits[i] - sizes[i] > LAYOUT_EPS) next.push(i);
+        }
+        remaining -= consumed;
+        active = next;
+        if (consumed <= 1e-12) break;
+      }
+    }
+  }
+
+  let hasFlex = false;
+  for (let i = 0; i < n; i++) if (maxKind[i] === 'flex') hasFlex = true;
+  if (hasFlex && available != null) {
+    let nonFlexSum = totalGap;
+    const active = [];
+    for (let i = 0; i < n; i++) {
+      if (maxKind[i] === 'flex') active.push(i);
+      else nonFlexSum += sizes[i];
+    }
+    let budget = available - nonFlexSum;
+    const flexFinal = new Array(n).fill(0);
+    let guard = 0;
+    while (active.length && guard < 10000) {
+      guard += 1;
+      let sumFr = 0;
+      for (let k = 0; k < active.length; k++) sumFr += flexVals[active[k]];
+      if (sumFr <= 0) {
+        for (let k = 0; k < active.length; k++) flexFinal[active[k]] = sizes[active[k]];
+        active.length = 0;
+        break;
+      }
+      let froze = false;
+      const next = [];
+      const frozenNow = [];
+      for (let k = 0; k < active.length; k++) {
+        const i = active[k];
+        const target = (budget * flexVals[i]) / sumFr;
+        if (target < sizes[i] - LAYOUT_EPS) {
+          frozenNow.push(i);
+          froze = true;
+        } else {
+          flexFinal[i] = target;
+          next.push(i);
+        }
+      }
+      if (!froze) {
+        active.length = 0;
+        break;
+      }
+      for (let k = 0; k < frozenNow.length; k++) {
+        const i = frozenNow[k];
+        flexFinal[i] = sizes[i];
+        budget -= sizes[i];
+      }
+      active.length = 0;
+      for (let k = 0; k < next.length; k++) active.push(next[k]);
+    }
+    for (let i = 0; i < n; i++) {
+      if (maxKind[i] !== 'flex') continue;
+      sizes[i] = Math.max(0, flexFinal[i]);
+    }
+  }
+
+  if (available == null) {
+    for (let i = 0; i < n; i++) {
+      if (limits[i] !== Infinity && limits[i] > sizes[i]) sizes[i] = limits[i];
+    }
+  }
+
+  if (available != null && allowStretch) {
+    let used = totalGap;
+    for (let i = 0; i < n; i++) used += sizes[i];
+    const free = available - used;
+    if (free > LAYOUT_EPS) {
+      const elig = [];
+      for (let i = 0; i < n; i++) if (maxKind[i] === 'auto') elig.push(i);
+      if (elig.length) {
+        const share = free / elig.length;
+        for (let k = 0; k < elig.length; k++) sizes[elig[k]] += share;
+      }
+    }
+  }
+  return sizes;
+}
+
+function gridIntrinsicContentW(env, node, S, gs, cbW, mode) {
+  let byNode = env.gridIntrinsicCache.get(node);
+  if (!byNode) {
+    byNode = new Map();
+    env.gridIntrinsicCache.set(node, byNode);
+  }
+  const key = (cbW == null ? 'n' : String(cbW)) + '|' + mode;
+  if (byNode.has(key)) return byNode.get(key);
+  const out = gridIntrinsicContentWCore(env, node, S, gs, cbW, mode);
+  byNode.set(key, out);
+  return out;
+}
+
+function gridIntrinsicContentWCore(env, node, S, gs, cbW, mode) {
+  const plan = buildGridPlan(env, node, S, gs, null);
+  const colCount = plan.colCount;
+  if (colCount <= 0) return 0;
+  const gaps = readGaps(env, S, gs, Number.isFinite(cbW) ? cbW : null, null);
+  const gap = gaps.columnGap;
+  const contribs = [];
+  for (let i = 0; i < plan.items.length; i++) {
+    const it = plan.items[i];
+    const cell = plan.cells[i];
+    let minC = 0;
+    let maxC = 0;
+    if (it.kind === 'text') {
+      const w = measureText(env, it.node).width;
+      minC = w;
+      maxC = w;
+    } else {
+      const kE = edgesOf(it.S);
+      // CSS Grid §12.4.1: item percentage widths behave as auto for intrinsic contributions.
+      const itemCbW = it.S.width && it.S.width.u === UNIT.PCT ? null : cbW;
+      maxC = Math.max(0, preferredBorderW(env, it.node, itemCbW)) + kE.marL + kE.marR;
+      minC = Math.max(0, minContentBorderW(env, it.node, itemCbW)) + kE.marL + kE.marR;
+    }
+    contribs.push({ start: cell.col - 1, span: cell.colSpan, minC, maxC });
+  }
+  const sizes = new Array(colCount).fill(0);
+  const intrinsic = new Array(colCount).fill(false);
+  const useMinC = new Array(colCount).fill(false);
+  for (let c = 0; c < colCount; c++) {
+    const tr = plan.colTracks[c];
+    const minFixed = trackSpecIsFixed(tr.min) && tr.min.type !== 'pct';
+    const maxFixed = trackSpecIsFixed(tr.max) && tr.max.type !== 'pct';
+    const minV = minFixed ? resolveTrackSpec(tr.min, cbW, env, S) : null;
+    const maxV = maxFixed ? resolveTrackSpec(tr.max, cbW, env, S) : null;
+    const base = minV != null && minV > 0 ? minV : 0;
+    if (maxFixed) {
+      const lim = maxV != null && maxV > 0 ? maxV : 0;
+      sizes[c] = mode === 'min' ? base : Math.max(base, lim);
+    } else {
+      sizes[c] = base;
+      intrinsic[c] = true;
+      useMinC[c] = mode === 'min' || tr.max.type === 'min-content';
+    }
+  }
+  const sorted = contribs.slice().sort((a, b) => a.span - b.span);
+  for (let k = 0; k < sorted.length; k++) {
+    const c = sorted[k];
+    if (c.span <= 1) {
+      const i = c.start;
+      if (i == null || i < 0 || i >= colCount || !intrinsic[i]) continue;
+      const val = (mode === 'min' || useMinC[i]) ? c.minC : c.maxC;
+      if (val > sizes[i]) sizes[i] = val;
+      continue;
+    }
+    const idx = [];
+    for (let j = c.start; j < c.start + c.span && j < colCount; j++) idx.push(j);
+    if (!idx.length) continue;
+    const elig = idx.filter((j) => intrinsic[j]);
+    if (!elig.length) continue;
+    let val;
+    if (mode === 'min') val = c.minC;
+    else if (elig.every((j) => useMinC[j])) val = c.minC;
+    else val = c.maxC;
+    let used = gap * Math.max(0, idx.length - 1);
+    for (let j = 0; j < idx.length; j++) used += sizes[idx[j]];
+    if (val <= used + LAYOUT_EPS) continue;
+    const share = (val - used) / elig.length;
+    for (let j = 0; j < elig.length; j++) sizes[elig[j]] += share;
+  }
+  let total = gap * Math.max(0, colCount - 1);
+  for (let c = 0; c < colCount; c++) total += sizes[c];
+  return Math.max(0, total);
+}
+
+function minContentBorderW(env, node, cbW) {
+  let byNode = env.minWCache.get(node);
+  if (!byNode) {
+    byNode = new Map();
+    env.minWCache.set(node, byNode);
+  }
+  const key = cbW == null ? 'n' : String(cbW);
+  if (byNode.has(key)) return byNode.get(key);
+  const out = minContentBorderWCore(env, node, cbW);
+  byNode.set(key, out);
+  return out;
+}
+
+function minContentBorderWCore(env, node, cbW) {
+  if (isTextNode(node)) return measureText(env, node).width;
+  const record = env.getStyle(node);
+  const S = getSnapshot(env, record == null ? null : record);
+  if (S.display === DISPLAY.NONE) return 0;
+  const E = edgesOf(S);
+  const isBorderBox = S.boxSizing === BOX_SIZING.BORDER_BOX;
+  const padH = E.padH + E.borH;
+  const vp = env.viewport;
+  const remBase = env.rootFontSize;
+  const specW = resolveLength(S.width, cbW, S, vp, remBase);
+  if (specW != null) {
+    const raw = isBorderBox ? specW : specW + padH;
+    return Math.max(0, clampWidthConstraint(S, E, raw, isBorderBox, cbW, vp, remBase));
+  }
+  let inner = 0;
+  const gridStyle = isGridDisplay(S.display) ? getGridStyleFor(env, node) : null;
+  if (gridStyle) {
+    inner = gridIntrinsicContentW(env, node, S, gridStyle, cbW, 'min');
+  } else if (isFlexDisplay(S.display)) {
+    const isRow = S.flexDir === FLEX_DIRECTION.ROW || S.flexDir === FLEX_DIRECTION.ROW_REVERSE;
+    const wraps = S.flexWrap === FLEX_WRAP.WRAP || S.flexWrap === FLEX_WRAP.WRAP_REVERSE;
+    const gap = Math.max(0, finiteOr(isRow ? S.gapX : S.gapY, 0));
+    const items = collectInFlowChildren(env, node);
+    if (isRow) {
+      let sum = 0;
+      let count = 0;
+      for (const it of items) {
+        let w;
+        if (it.kind === 'text') w = measureText(env, it.node).width;
+        else {
+          const iE = edgesOf(it.S);
+          w = minContentBorderW(env, it.node, cbW) + iE.marL + iE.marR;
+        }
+        if (wraps) {
+          if (w > inner) inner = w;
+        } else {
+          sum += w;
+          count += 1;
+        }
+      }
+      if (!wraps) inner = count > 0 ? sum + gap * (count - 1) : 0;
+    } else {
+      for (const it of items) {
+        let w;
+        if (it.kind === 'text') w = measureText(env, it.node).width;
+        else {
+          const iE = edgesOf(it.S);
+          w = minContentBorderW(env, it.node, cbW) + iE.marL + iE.marR;
+        }
+        if (w > inner) inner = w;
+      }
+    }
+  } else {
+    let inlineSum = 0;
+    let maxBlock = 0;
+    const kids = getChildren(node);
+    for (let i = 0; i < kids.length; i++) {
+      const kid = kids[i];
+      if (isTextNode(kid)) {
+        if (getNodeText(kid) === '') continue;
+        inlineSum += measureText(env, kid).width;
+        continue;
+      }
+      const kS = getSnapshot(env, env.getStyle(kid));
+      if (kS.display === DISPLAY.NONE) continue;
+      if (kS.position === POSITION.ABSOLUTE || kS.position === POSITION.FIXED) continue;
+      const kE = edgesOf(kS);
+      const w = minContentBorderW(env, kid, cbW) + kE.marL + kE.marR;
+      if (isBlockLevelDisplay(kS.display)) {
+        if (w > maxBlock) maxBlock = w;
+      } else {
+        inlineSum += w;
+      }
+    }
+    inner = Math.max(maxBlock, inlineSum);
+  }
+  return Math.max(0, clampWidthConstraint(S, E, inner + padH, isBorderBox, cbW, vp, remBase));
+}
+
+function measureGridItemNaturalH(env, node, kS, usedW, areaW) {
+  let byNode = env.naturalHCache.get(node);
+  if (!byNode) {
+    byNode = new Map();
+    env.naturalHCache.set(node, byNode);
+  }
+  const key = String(usedW) + '|' + String(areaW);
+  if (byNode.has(key)) return byNode.get(key);
+  const spec = speculativeLayout(env, () => layoutElement(env, node, kS, {
+    mode: 'placed',
+    cbX: 0,
+    cbY: 0,
+    cbW: areaW,
+    cbH: null,
+    forcedBorderW: usedW,
+    clipOwner: null,
+  }));
+  const h = Math.max(0, spec.h);
+  byNode.set(key, h);
+  return h;
+}
+
+function layoutGrid(env, node, S, box, frame, gs, contentX, contentY, contentW, definiteContentH) {
+  const vp = env.viewport;
+  const remBase = env.rootFontSize;
+  const plan = buildGridPlan(env, node, S, gs, frame);
+  const items = plan.items;
+  const cells = plan.cells;
+  const colCount = plan.colCount;
+  const rowCount = plan.rowCount;
+  const gaps = readGaps(env, S, gs, contentW, definiteContentH);
+  const colGap = gaps.columnGap;
+  const rowGap = gaps.rowGap;
+  const containerAlignItems = normalizeAlign(pickGs(gs, ['alignItems', 'align-items']), 'stretch');
+  const containerJustifyItems = normalizeAlign(pickGs(gs, ['justifyItems', 'justify-items']), 'stretch');
+  const colStretch = alignContentStretches(pickGs(gs, ['justifyContent', 'justify-content']));
+  const rowStretch = alignContentStretches(pickGs(gs, ['alignContent', 'align-content']));
+
+  const colContribs = [];
+  const rowContribs = [];
+  for (let i = 0; i < items.length; i++) {
+    const it = items[i];
+    const cell = cells[i];
+    const spanC = cell.colSpan;
+    const colStart = cell.col - 1;
+    const rowStart = cell.row - 1;
+    if (it.kind === 'text') {
+      const m = measureText(env, it.node);
+      it.measured = m;
+      it.usedW = m.width;
+      it.naturalH = m.height;
+      colContribs.push({ start: colStart, span: spanC, minC: m.width, maxC: m.width });
+      continue;
+    }
+    const kS = it.S;
+    const kE = edgesOf(kS);
+    const isBB = kS.boxSizing === BOX_SIZING.BORDER_BOX;
+    it.kE = kE;
+    it.isBB = isBB;
+    it.padV = kE.padV + kE.borV;
+    it.justify = normalizeAlign(pickGs(it.igs, ['justifySelf', 'justify-self']), containerJustifyItems);
+    it.align = normalizeAlign(pickGs(it.igs, ['alignSelf', 'align-self']), containerAlignItems);
+    // CSS Grid §12.4.1: percentage widths on items act as auto for intrinsic contributions.
+    const itemCbW = kS.width && kS.width.u === UNIT.PCT ? null : contentW;
+    const maxC = Math.max(0, preferredBorderW(env, it.node, itemCbW)) + kE.marL + kE.marR;
+    const minC = Math.max(0, minContentBorderW(env, it.node, itemCbW)) + kE.marL + kE.marR;
+    colContribs.push({ start: colStart, span: spanC, minC, maxC });
+  }
+
+  const colSizes = sizeTracks(plan.colTracks, contentW, colContribs, colGap, colStretch, env, S);
+  const colOffsets = new Array(colCount);
+  let colAcc = contentX;
+  for (let c = 0; c < colCount; c++) {
+    colOffsets[c] = colAcc;
+    colAcc += colSizes[c] + colGap;
+  }
+
+  for (let i = 0; i < items.length; i++) {
+    const it = items[i];
+    const cell = cells[i];
+    const colStart = cell.col - 1;
+    let areaW = colGap * Math.max(0, cell.colSpan - 1);
+    for (let c = colStart; c < colStart + cell.colSpan && c < colCount; c++) areaW += colSizes[c];
+    it.areaX = colOffsets[colStart] != null ? colOffsets[colStart] : contentX;
+    it.areaW = areaW;
+    if (it.kind === 'text') {
+      const outerH = it.naturalH;
+      rowContribs.push({ start: cell.row - 1, span: cell.rowSpan, minC: outerH, maxC: outerH });
+      continue;
+    }
+    const kS = it.S;
+    const kE = it.kE;
+    const padH = kE.padH + kE.borH;
+    const specW = resolveLength(kS.width, areaW, kS, vp, remBase);
+    let usedW;
+    if (specW != null) {
+      usedW = Math.max(0, it.isBB ? specW : specW + padH);
+    } else if (it.justify === 'stretch') {
+      usedW = Math.max(0, areaW - kE.marL - kE.marR);
+    } else {
+      const avail = Math.max(0, areaW - kE.marL - kE.marR);
+      usedW = Math.min(Math.max(0, preferredBorderW(env, it.node, areaW)), avail);
+    }
+    usedW = Math.max(0, clampWidthConstraint(kS, kE, usedW, it.isBB, areaW, vp, remBase));
+    it.usedW = usedW;
+    it.naturalH = measureGridItemNaturalH(env, it.node, kS, usedW, areaW);
+    const outerH = it.naturalH + kE.marT + kE.marB;
+    rowContribs.push({ start: cell.row - 1, span: cell.rowSpan, minC: outerH, maxC: outerH });
+  }
+
+  const rowSizes = sizeTracks(plan.rowTracks, definiteContentH, rowContribs, rowGap, definiteContentH != null && rowStretch, env, S);
+  const rowOffsets = new Array(rowCount);
+  let rowAcc = contentY;
+  for (let r = 0; r < rowCount; r++) {
+    rowOffsets[r] = rowAcc;
+    rowAcc += rowSizes[r] + rowGap;
+  }
+
+  const clipOwner = frame.clipOwner;
+  for (let i = 0; i < items.length; i++) {
+    const it = items[i];
+    const cell = cells[i];
+    const areaX = it.areaX;
+    const areaW = it.areaW;
+    const rowStart = cell.row - 1;
+    const areaY = rowOffsets[rowStart] != null ? rowOffsets[rowStart] : contentY;
+    let areaH = rowGap * Math.max(0, cell.rowSpan - 1);
+    for (let r = rowStart; r < rowStart + cell.rowSpan && r < rowCount; r++) areaH += rowSizes[r];
+    if (it.kind === 'text') {
+      const m = it.measured;
+      const j = containerJustifyItems === 'center' || containerJustifyItems === 'end' ? containerJustifyItems : 'start';
+      const a = containerAlignItems === 'center' || containerAlignItems === 'end' ? containerAlignItems : 'start';
+      let tx = areaX;
+      if (j === 'center') tx = areaX + (areaW - m.width) / 2;
+      else if (j === 'end') tx = areaX + areaW - m.width;
+      let ty = areaY;
+      if (a === 'center') ty = areaY + (areaH - m.height) / 2;
+      else if (a === 'end') ty = areaY + areaH - m.height;
+      createTextBox(env, it.node, tx, ty, m, clipOwner);
+      continue;
+    }
+    const kS = it.S;
+    const kE = it.kE;
+    const outerW = it.usedW + kE.marL + kE.marR;
+    let x;
+    if (it.justify === 'center') x = areaX + (areaW - outerW) / 2 + kE.marL;
+    else if (it.justify === 'end') x = areaX + areaW - outerW + kE.marL;
+    else x = areaX + kE.marL;
+    const specH = resolveLength(kS.height, areaH, kS, vp, remBase);
+    let usedH;
+    if (specH != null) {
+      usedH = Math.max(0, it.isBB ? specH : specH + it.padV);
+    } else if (it.align === 'stretch') {
+      usedH = Math.max(0, areaH - kE.marT - kE.marB);
+    } else {
+      usedH = it.naturalH;
+    }
+    usedH = Math.max(0, clampHeightConstraint(kS, kE, usedH, it.isBB, areaH, vp, remBase));
+    const outerH = usedH + kE.marT + kE.marB;
+    let y;
+    if (it.align === 'center') y = areaY + (areaH - outerH) / 2 + kE.marT;
+    else if (it.align === 'end') y = areaY + areaH - outerH + kE.marT;
+    else y = areaY + kE.marT;
+    layoutElement(env, it.node, kS, {
+      mode: 'placed',
+      cbX: x,
+      cbY: y,
+      cbW: areaW,
+      cbH: areaH,
+      forcedBorderW: it.usedW,
+      forcedBorderH: usedH,
+      clipOwner,
+    });
+  }
+
+  let contentH = rowGap * Math.max(0, rowCount - 1);
+  for (let r = 0; r < rowCount; r++) contentH += rowSizes[r];
+  return contentH > 0 ? contentH : 0;
+}
+
+// ---------------------------------------------------------------------------
 // 元素布局主体
 // ---------------------------------------------------------------------------
 
@@ -1067,6 +2370,8 @@ function layoutElement(env, node, S, input) {
   const cbH = input.cbH == null ? null : input.cbH;
   const display = S.display;
   const isFlex = isFlexDisplay(display);
+  const gridStyle = isGridDisplay(display) ? getGridStyleFor(env, node) : null;
+  const isGrid = gridStyle != null;
   const ignoreBoxProps = mode === 'inline' && display === DISPLAY.INLINE;
   const isOutOfFlow = mode === 'abs' || mode === 'fixed';
 
@@ -1204,6 +2509,8 @@ function layoutElement(env, node, S, input) {
   let autoContentH;
   if (isFlex) {
     autoContentH = layoutFlex(env, node, S, box, frame, contentX, contentY, contentW, definiteContentH);
+  } else if (isGrid) {
+    autoContentH = layoutGrid(env, node, S, box, frame, gridStyle, contentX, contentY, contentW, definiteContentH);
   } else {
     autoContentH = layoutBlock(env, node, S, box, frame, contentX, contentY, contentW, definiteContentH);
   }
@@ -1330,6 +2637,8 @@ function performLayout(env, rootNode, options) {
   }
   env.viewport = vp;
   env.getStyle = typeof opts.getStyleRecord === 'function' ? opts.getStyleRecord : defaultGetStyleRecord;
+  if (typeof opts.getGridStyle === 'function') env.getGridStyle = opts.getGridStyle;
+  else env.getGridStyle = typeof env.getGridStyle === 'function' ? env.getGridStyle : null;
   env.rootFontSize = resolveRootFontSize(env, rootNode, opts);
   env.records = [];
   env.stack = [];
@@ -1337,6 +2646,10 @@ function performLayout(env, rootNode, options) {
   env.viewportAbs = [];
   env.snapshots = new Map();
   env.measureCache = new Map();
+  env.prefWCache = new Map();
+  env.minWCache = new Map();
+  env.gridIntrinsicCache = new Map();
+  env.naturalHCache = new Map();
   env.measuredTextNodes = new Set();
   env.speculativeDepth = 0;
   env.defaultSnapshot = null;
@@ -1393,6 +2706,7 @@ export function createJsLayout(options = {}) {
     defaultGetFlexBasis: typeof opts.getFlexBasis === 'function' ? opts.getFlexBasis : null,
     defaultRootFontSize: opts.rootFontSize,
     defaultGetRootFontSize: typeof opts.getRootFontSize === 'function' ? opts.getRootFontSize : null,
+    defaultGetGridStyle: typeof opts.getGridStyle === 'function' ? opts.getGridStyle : null,
   };
 
   function layoutTree(rootNode, callOptions = {}) {
@@ -1400,6 +2714,7 @@ export function createJsLayout(options = {}) {
     const env = Object.assign({}, baseEnv);
     env.measureTextRun = typeof callOpts.measureTextRun === 'function' ? callOpts.measureTextRun : baseEnv.defaultMeasureTextRun;
     env.getFlexBasis = typeof callOpts.getFlexBasis === 'function' ? callOpts.getFlexBasis : baseEnv.defaultGetFlexBasis;
+    env.getGridStyle = typeof callOpts.getGridStyle === 'function' ? callOpts.getGridStyle : baseEnv.defaultGetGridStyle;
     const mergedOpts = Object.assign({}, callOpts);
     if (mergedOpts.rootFontSize === undefined && baseEnv.defaultRootFontSize !== undefined) {
       mergedOpts.rootFontSize = baseEnv.defaultRootFontSize;

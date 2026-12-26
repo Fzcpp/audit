@@ -7,8 +7,10 @@
  *   requestAnimationFrame、FontFace、ResizeObserver、fetch、createImageBitmap、globalThis）
  *   一律经注入的 `env` 访问；零 Node 内置模块导入、零 DOM 全局标识符、无外部依赖。
  * - 仅创建一张屏幕 canvas（id="air-canvas"，挂入 env.document.body），不创建任何其它 DOM UI 节点；
- *   decodeImage / 字形栅格化均不向 DOM 插入节点。
+ *   decodeImage / 字形栅格化均不向 DOM 插入节点。`options.canvas` 注入既有 canvas 时跳过自建与挂载，
+ *   `options.gl` 注入既有 WebGL2 context 时跳过二次 `getContext`。
  * - WebGL2 缺失时 fail-fast：抛 Error("WebGL2 required: no fallback")，绝不回退 webgl / 2d。
+ * - `options.contextAttributes` 与默认属性合并：只接受已知键且类型/枚举合法，非法一律抛 TypeError。
  */
 
 import { AUDIT_GLOBAL_NAME } from '../air-contracts/diagnostics-contract.mjs';
@@ -27,6 +29,81 @@ export const WEBGL2_CONTEXT_ATTRIBUTES = Object.freeze({
   desynchronized: false,
   powerPreference: 'high-performance',
 });
+
+const WEBGL2_BOOLEAN_CONTEXT_KEYS = Object.freeze([
+  'alpha',
+  'depth',
+  'stencil',
+  'antialias',
+  'premultipliedAlpha',
+  'preserveDrawingBuffer',
+  'failIfMajorPerformanceCaveat',
+  'desynchronized',
+]);
+
+const WEBGL2_POWER_PREFERENCES = Object.freeze(['default', 'low-power', 'high-performance']);
+
+const WEBGL2_VALID_CONTEXT_KEYS = new Set([...WEBGL2_BOOLEAN_CONTEXT_KEYS, 'powerPreference']);
+
+const BROWSER_HOST_OPTION_KEYS = Object.freeze(['contextAttributes', 'canvas', 'gl']);
+
+function isPlainObject(value) {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
+  const proto = Object.getPrototypeOf(value);
+  return proto === null || proto === Object.prototype;
+}
+
+function resolveContextAttributes(overrides) {
+  if (overrides === undefined) {
+    return { ...WEBGL2_CONTEXT_ATTRIBUTES };
+  }
+  if (!isPlainObject(overrides)) {
+    throw new TypeError('createBrowserHost: options.contextAttributes must be a plain object');
+  }
+  for (const key of Object.keys(overrides)) {
+    if (!WEBGL2_VALID_CONTEXT_KEYS.has(key)) {
+      throw new TypeError(`createBrowserHost: options.contextAttributes has unknown key "${key}" (allowed: ${[...WEBGL2_VALID_CONTEXT_KEYS].join(', ')})`);
+    }
+    const value = overrides[key];
+    if (key === 'powerPreference') {
+      if (!WEBGL2_POWER_PREFERENCES.includes(value)) {
+        throw new TypeError(`createBrowserHost: options.contextAttributes.powerPreference must be one of ${WEBGL2_POWER_PREFERENCES.join(', ')}`);
+      }
+    } else if (typeof value !== 'boolean') {
+      throw new TypeError(`createBrowserHost: options.contextAttributes.${key} must be a boolean`);
+    }
+  }
+  return { ...WEBGL2_CONTEXT_ATTRIBUTES, ...overrides };
+}
+
+function resolveBrowserHostOptions(options) {
+  if (options === undefined) {
+    return { canvas: undefined, gl: undefined, contextAttributes: undefined };
+  }
+  if (!isPlainObject(options)) {
+    throw new TypeError('createBrowserHost: options must be a plain object');
+  }
+  for (const key of Object.keys(options)) {
+    if (!BROWSER_HOST_OPTION_KEYS.includes(key)) {
+      throw new TypeError(`createBrowserHost: unknown option "${key}" (allowed: ${BROWSER_HOST_OPTION_KEYS.join(', ')})`);
+    }
+  }
+  const canvas = options.canvas;
+  const gl = options.gl;
+  if (canvas !== undefined && (canvas === null || (typeof canvas !== 'object' && typeof canvas !== 'function'))) {
+    throw new TypeError('createBrowserHost: options.canvas must be an object');
+  }
+  if (gl !== undefined && (gl === null || (typeof gl !== 'object' && typeof gl !== 'function'))) {
+    throw new TypeError('createBrowserHost: options.gl must be an object');
+  }
+  if (gl !== undefined && canvas !== undefined) {
+    const glCanvas = gl.canvas;
+    if (glCanvas !== undefined && glCanvas !== canvas) {
+      throw new TypeError('createBrowserHost: options.gl.canvas does not match options.canvas');
+    }
+  }
+  return { canvas, gl, contextAttributes: options.contextAttributes };
+}
 
 /**
  * onInput 在画布上订阅的原生事件集合：Pointer Events 与 wheel。
@@ -61,19 +138,31 @@ function isArrayBuffer(value) {
 
 /**
  * @param {object} env 注入的浏览器环境
+ * @param {object} [options]
+ * @param {object} [options.contextAttributes] 与 WEBGL2_CONTEXT_ATTRIBUTES 合并的 WebGL2 上下文属性覆盖（已知键校验，非法抛 TypeError）
+ * @param {object} [options.canvas] 注入既有屏幕 canvas，跳过自建与挂载；getWebGL2Context 在其上取上下文
+ * @param {object} [options.gl] 注入既有 WebGL2 context，跳过 getContext；与 canvas 同传时校验 gl.canvas 一致
  */
-export function createBrowserHost(env) {
+export function createBrowserHost(env, options) {
   if (!env || typeof env !== 'object') {
     throw new TypeError('createBrowserHost requires an injected env object');
   }
+  const resolvedOptions = resolveBrowserHostOptions(options);
+  const contextAttributes = resolvedOptions.contextAttributes === undefined
+    ? { ...WEBGL2_CONTEXT_ATTRIBUTES }
+    : resolveContextAttributes(resolvedOptions.contextAttributes);
 
-  let screenCanvas = null;
-  let glContext = null;
+  let screenCanvas = resolvedOptions.canvas !== undefined ? resolvedOptions.canvas : null;
+  let glContext = resolvedOptions.gl !== undefined ? resolvedOptions.gl : null;
   let glError = null;
   const glyphRasterizer = createGlyphRasterizer({ env });
 
   function getScreenCanvas() {
     if (screenCanvas) return screenCanvas;
+    if (glContext && glContext.canvas && typeof glContext.canvas === 'object') {
+      screenCanvas = glContext.canvas;
+      return screenCanvas;
+    }
     const doc = env.document;
     if (!doc || typeof doc.createElement !== 'function') {
       throw new Error('BrowserHost.getScreenCanvas requires env.document.createElement');
@@ -93,18 +182,26 @@ export function createBrowserHost(env) {
   function getWebGL2Context() {
     if (glContext) return glContext;
     if (glError) throw glError;
+    if (resolvedOptions.gl !== undefined) {
+      glContext = resolvedOptions.gl;
+      return glContext;
+    }
     const canvas = getScreenCanvas();
     if (typeof canvas.getContext !== 'function') {
       glError = new Error(WEBGL2_REQUIRED_MESSAGE);
       throw glError;
     }
-    const ctx = canvas.getContext('webgl2', { ...WEBGL2_CONTEXT_ATTRIBUTES });
+    const ctx = canvas.getContext('webgl2', { ...contextAttributes });
     if (!ctx) {
       glError = new Error(WEBGL2_REQUIRED_MESSAGE);
       throw glError;
     }
     glContext = ctx;
     return glContext;
+  }
+
+  function getContextAttributes() {
+    return Object.freeze({ ...contextAttributes });
   }
 
   function getViewport() {
@@ -362,6 +459,7 @@ export function createBrowserHost(env) {
   const host = {
     getScreenCanvas,
     getWebGL2Context,
+    getContextAttributes,
     getViewport,
     now,
     requestFrame,

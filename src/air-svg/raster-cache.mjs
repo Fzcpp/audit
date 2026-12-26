@@ -1,0 +1,310 @@
+/**
+ * Raster cache for serialized SVG markup.
+ *
+ * createSvgRasterCache({ decodeImage }) rasterizes <svg> VNodes to image
+ * handles through an injected decoder (browser: an <img> or
+ * createImageBitmap backed decode; Node/tests: a fake). Results are cached
+ * by the serialized markup plus target size, device-pixel ratio and color,
+ * so identical renders decode once. Concurrent requests for the same key
+ * share one in-flight decode; failures reject with a structured
+ * `SvgRasterError` and are never cached. markDirty(node) drops every entry
+ * derived from that node (including in-flight slots, which then resolve
+ * with a stale error instead of populating the cache).
+ *
+ * Pure JS: no host builtin imports, no host globals, no DOM access.
+ */
+
+import { serializeSvgNode, svgToDataUrl } from './serialize.mjs';
+
+const DEFAULT_DPR = 1;
+const MAX_DIM = 8192;
+
+export class SvgRasterError extends Error {
+  constructor(code, message, options = {}) {
+    super(message);
+    this.name = 'SvgRasterError';
+    this.code = code;
+    if (options.key !== undefined) this.key = options.key;
+    if (options.cause !== undefined) this.cause = options.cause;
+  }
+}
+
+function fail(code, message, extra) {
+  throw new SvgRasterError(code, message, extra);
+}
+
+function normalizeRasterDims(width, height) {
+  const ok = (v) => typeof v === 'number' && Number.isFinite(v) && v > 0 && v <= MAX_DIM;
+  if (!ok(width) || !ok(height)) {
+    throw new SvgRasterError(
+      'BAD_DIMENSIONS',
+      `createSvgRasterCache.rasterize: width/height must be positive numbers <= ${MAX_DIM}`,
+    );
+  }
+  return { width: Math.round(width), height: Math.round(height) };
+}
+
+function normalizeDpr(dpr) {
+  if (dpr === null || dpr === undefined) return DEFAULT_DPR;
+  const n = typeof dpr === 'number' ? dpr : Number(dpr);
+  if (!Number.isFinite(n) || n <= 0) {
+    throw new SvgRasterError(
+      'BAD_DIMENSIONS',
+      'createSvgRasterCache.rasterize: dpr must be a positive number',
+    );
+  }
+  return n;
+}
+
+function viewBoxSize(node) {
+  let vb = null;
+  if (node && typeof node.getAttribute === 'function') {
+    try { vb = node.getAttribute('viewBox') ?? node.getAttribute('viewbox'); }
+    catch { vb = null; }
+  }
+  if (typeof vb !== 'string') {
+    const entries = node && node._attrs instanceof Map
+      ? node._attrs.entries()
+      : (node && node.attributes instanceof Map ? node.attributes.entries() : []);
+    for (const [k, v] of entries) {
+      if (String(k).toLowerCase() === 'viewbox') { vb = v; break; }
+    }
+  }
+  if (typeof vb !== 'string') return null;
+  const parts = vb.trim().split(/[\s,]+/).filter(Boolean).map(Number);
+  if (parts.length !== 4 || parts.some((n) => !Number.isFinite(n))) return null;
+  return { width: parts[2], height: parts[3] };
+}
+
+function attrDim(node, name) {
+  if (node && typeof node.getAttribute === 'function') {
+    try {
+      const v = node.getAttribute(name);
+      if (typeof v === 'string' && v.trim()) return v.trim();
+    } catch { /* fall through */ }
+  }
+  return null;
+}
+
+function parseAttrSize(value) {
+  if (typeof value !== 'string') return null;
+  const m = /^(\d+\.?\d*|\.\d+)(?:px)?$/.exec(value.trim());
+  if (!m) return null;
+  const n = Number(m[1]);
+  return Number.isFinite(n) && n > 0 ? n : null;
+}
+
+function deriveRasterSize(node, width, height) {
+  let w = width;
+  let h = height;
+  const vb = viewBoxSize(node);
+  if (w === null || w === undefined) w = parseAttrSize(attrDim(node, 'width'));
+  if (h === null || h === undefined) h = parseAttrSize(attrDim(node, 'height'));
+  if ((w === null || w === undefined) && vb && vb.width > 0) w = vb.width;
+  if ((h === null || h === undefined) && vb && vb.height > 0) h = vb.height;
+  if (w === null || w === undefined || h === null || h === undefined) {
+    throw new SvgRasterError(
+      'BAD_DIMENSIONS',
+      'createSvgRasterCache.rasterize: could not determine raster size (pass {width, height} or set viewBox/width/height on the node)',
+    );
+  }
+  return { width: w, height: h };
+}
+
+/**
+ * @param {{decodeImage: (src: string, request: {width: number, height: number, dpr: number}) => Promise<{image: *, width: number, height: number}>}} options
+ *   decodeImage receives the data URL produced by svgToDataUrl plus the
+ *   requested raster bitmap size in device pixels (logical size * dpr; the
+ *   same size is baked into the serialized SVG root width/height). It must
+ *   resolve with the decoded image and its pixel size (>= requested size).
+ *   rasterize() resolves with `{key, width, height, image}` where width and
+ *   height are the decoded bitmap's pixel dimensions reported by decodeImage
+ *   (physical pixels, i.e. logical size * dpr when the decoder matches the
+ *   request).
+ */
+export function createSvgRasterCache(options = {}) {
+  const decodeImage = options && typeof options === 'object'
+    ? options.decodeImage
+    : undefined;
+  if (typeof decodeImage !== 'function') {
+    throw new TypeError('createSvgRasterCache: options.decodeImage function is required');
+  }
+
+  const entries = new Map();
+  const byNode = new Map();
+
+  function linkNode(node, key, entry) {
+    if (entry && entry.nodes instanceof Set) entry.nodes.add(node);
+    let set = byNode.get(node);
+    if (!set) {
+      set = new Set();
+      byNode.set(node, set);
+    }
+    set.add(key);
+  }
+
+  function unlinkNode(node, key) {
+    const set = byNode.get(node);
+    if (!set) return;
+    set.delete(key);
+    if (set.size === 0) byNode.delete(node);
+  }
+
+  function dropEntry(key, entry) {
+    if (!entry || entries.get(key) !== entry) return false;
+    entries.delete(key);
+    if (entry.nodes instanceof Set) {
+      for (const node of entry.nodes) unlinkNode(node, key);
+      entry.nodes.clear();
+    }
+    return true;
+  }
+
+  function markDirty(node) {
+    if (!node || (typeof node !== 'object' && typeof node !== 'function')) return 0;
+    const set = byNode.get(node);
+    if (!set) return 0;
+    let dropped = 0;
+    for (const key of [...set]) {
+      const entry = entries.get(key);
+      if (!entry) {
+        unlinkNode(node, key);
+        continue;
+      }
+      entry.stale = true;
+      if (dropEntry(key, entry)) dropped += 1;
+    }
+    if (byNode.has(node) && byNode.get(node).size === 0) byNode.delete(node);
+    return dropped;
+  }
+
+  async function rasterize(svgNode, rasterOptions = {}) {
+    const opts = rasterOptions ?? {};
+    if (!svgNode || typeof svgNode !== 'object') {
+      throw new SvgRasterError(
+        'BAD_NODE',
+        'createSvgRasterCache.rasterize: an <svg> node is required',
+      );
+    }
+    const dpr = normalizeDpr(opts.dpr);
+    const base = deriveRasterSize(svgNode, opts.width, opts.height);
+    const { width, height } = normalizeRasterDims(base.width * dpr, base.height * dpr);
+    const color = typeof opts.color === 'string' && opts.color.trim()
+      ? opts.color.trim()
+      : undefined;
+
+    let markup;
+    try {
+      markup = serializeSvgNode(svgNode, {
+        width,
+        height,
+        color,
+        resolveStyle: opts.resolveStyle,
+      });
+    } catch (err) {
+      if (err instanceof SvgRasterError) throw err;
+      throw new SvgRasterError(
+        'SERIALIZE_FAILED',
+        `createSvgRasterCache.rasterize: failed to serialize <svg> node (${err && err.message ? err.message : String(err)})`,
+        { cause: err },
+      );
+    }
+
+    const key = `${base.width}x${base.height}@${dpr}|${color ?? ''}|${markup}`;
+    const existing = entries.get(key);
+    if (existing) {
+      linkNode(svgNode, key, existing);
+      return existing.promise.then((r) => ({ ...r }));
+    }
+
+    const entry = { key, nodes: new Set(), stale: false, promise: null };
+    entries.set(key, entry);
+    linkNode(svgNode, key, entry);
+
+    entry.promise = (async () => {
+      try {
+        let src;
+        try {
+          src = svgToDataUrl(markup);
+        } catch (err) {
+          throw new SvgRasterError(
+            'SERIALIZE_FAILED',
+            `createSvgRasterCache.rasterize: failed to encode SVG data URL (${err && err.message ? err.message : String(err)})`,
+            { key, cause: err },
+          );
+        }
+        let decoded;
+        try {
+          decoded = await decodeImage(src, { width, height, dpr });
+        } catch (err) {
+          throw new SvgRasterError(
+            'DECODE_FAILED',
+            `createSvgRasterCache.rasterize: decodeImage failed (${err && err.message ? err.message : String(err)})`,
+            { key, cause: err },
+          );
+        }
+        if (!decoded || typeof decoded !== 'object'
+          || decoded.image === null || decoded.image === undefined
+          || !Number.isFinite(Number(decoded.width))
+          || !Number.isFinite(Number(decoded.height))
+          || Number(decoded.width) <= 0 || Number(decoded.height) <= 0) {
+          throw new SvgRasterError(
+            'DECODE_FAILED',
+            'createSvgRasterCache.rasterize: decodeImage must resolve with {image, width, height}',
+            { key },
+          );
+        }
+        if (Number(decoded.width) < width || Number(decoded.height) < height) {
+          throw new SvgRasterError(
+            'DECODE_FAILED',
+            `createSvgRasterCache.rasterize: decoded image ${Number(decoded.width)}x${Number(decoded.height)} is smaller than requested ${width}x${height}`,
+            { key },
+          );
+        }
+        if (entry.stale || entries.get(key) !== entry) {
+          throw new SvgRasterError(
+            'STALE',
+            'createSvgRasterCache.rasterize: entry was invalidated while decoding',
+            { key },
+          );
+        }
+        return {
+          key,
+          width: Number(decoded.width),
+          height: Number(decoded.height),
+          image: decoded.image,
+        };
+      } catch (err) {
+        dropEntry(key, entry);
+        throw err;
+      }
+    })();
+    entry.promise.catch(() => {});
+
+    const result = await entry.promise;
+    return { ...result };
+  }
+
+  return {
+    rasterize,
+    markDirty,
+    has(svgNode) {
+      const set = byNode.get(svgNode);
+      return Boolean(set && set.size > 0);
+    },
+    size() {
+      return entries.size;
+    },
+    clear() {
+      for (const entry of entries.values()) {
+        entry.stale = true;
+        if (entry.nodes instanceof Set) entry.nodes.clear();
+      }
+      entries.clear();
+      byNode.clear();
+    },
+    keys() {
+      return [...entries.keys()];
+    },
+  };
+}

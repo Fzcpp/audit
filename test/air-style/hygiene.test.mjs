@@ -40,6 +40,14 @@ const expectedExports = [
   'matchPseudoElementSelector',
   'normalizePseudoElement',
   'matches',
+  'normalizeGridLine',
+  'parseAlignmentKeyword',
+  'parseClipPath',
+  'parseFilterList',
+  'parseFontVariantNumeric',
+  'parseGridAutoFlow',
+  'parseGridTrackList',
+  'parseObjectPosition',
 ];
 
 test('air-style source files exist and are LF normalized', () => {
