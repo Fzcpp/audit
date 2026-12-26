@@ -136,7 +136,7 @@ test('⑥ scope guard self-check: isGitPathDirty detects dirty protected files a
   assert.equal(typeof isGitPathDirty(repoRoot, relProbe, 'HEAD'), 'boolean');
 });
 
-test('⑥ own kernel wasm provenance (M267 + M285/r2 + M306-r2 + M314-r2 + M337 + M342 + M351 + M355 + M363 + M375 + M383: 523,029 B) and 0 external imports', () => {
+test('⑥ own kernel wasm provenance (M267 + M285/r2 + M306-r2 + M314-r2 + M337 + M342 + M351 + M355 + M363 + M375 + M383 + M396: 519,216 B) and 0 external imports', () => {
   const bytes = readOwnWasm();
   // M267 pinned artifact: HashMap pre-sizing (audit_abi.rs register_styles /
   // build_full_session) + [profile.release] codegen-units=1, strip=true.
@@ -524,10 +524,56 @@ test('⑥ own kernel wasm provenance (M267 + M285/r2 + M306-r2 + M314-r2 + M337 
   // m383-record-decode-and-cold-alloc.test.mjs (6 tests) passes on both base and
   // M383 wasm and fails on classify_tag "br"->0 (5 pass / 1 fail) and skip-UTF-8
   // (4 pass / 2 fail) mutations.
-  assert.equal(bytes.byteLength, 523029, `audit_layout_kernel.wasm size expected 523029, got ${bytes.byteLength}`);
+  // M396 (layout_box_inner cold-branch split, semantics-preserving only):
+  // re-measured the 241-node FULL touched set on the M383 artifact (116 functions /
+  // 124,326 B body / 321,020 B codesize) and outlined the remaining branches the
+  // 241-node FULL scene never executes:
+  // - compiled_style: resolve_length_slot inline fast path now only returns
+  //   CachedLength::Known; percent/em/rem/ch/dynamic unit math moved to
+  //   #[cold] #[inline(never)] resolve_length_slot_slow (all 241-node lengths are px,
+  //   so every width_len/height_len/left_len/... call site loses the cold arms).
+  //   min/max-width (shrink + border-box) -> min_max_width_len_slow; min/max-height
+  //   (percent guard + shrink) -> min_max_height_len_slow; height_len_guarded ->
+  //   height_len_indefinite cold helper; has_line_clamp_field gate replaces the
+  //   inline get(WebkitLineClamp) read on the hot path.
+  // - box_model layout_box_inner: table auto width -> table_auto_width; container-type
+  //   size/inline-size width reset -> container_size_width; margin-left/right:auto
+  //   centering -> auto_margin_border_x; form-control shrink ->
+  //   shrink_form_control_if_needed; aspect-ratio raw read/parse -> apply_aspect_ratio;
+  //   line-clamp raw read -> clamp_content_h_by_line_clamp; button flex/grid/table/
+  //   height/room guards folded into center_button_content; flex/table/grid/multicol
+  //   dispatch -> special_container_layout (Option<(f32,f32)>; returns None when
+  //   multicol params are unusable and falls back to inline/block as before). All in
+  //   241-node scene gates are false -> helpers are not called and absent from the
+  //   touched set. tag_flags read once per layout_box_inner call.
+  // - cache.rs (cache_lookup inlined into layout_box_inner): relative BFC child
+  //   out-of-flow scan -> subtree_child_has_out_of_flow; template-mode state read +
+  //   live/warm probe dispatch (only when relative && template_mode != Off) ->
+  //   cache_lookup_template_probe; CallKey::new split into inline absolute hot path
+  //   new_absolute + #[cold] #[inline(never)] new_relative (241-node cache candidates
+  //   are all absolute).
+  // All conditions/output bytes/cache keys unchanged. Artifact 523,029 -> 519,216 B
+  // (-3,813 B, <= 523,029, budget 584,723 unchanged); two fresh offline --locked
+  // rebuilds byte-identical sha256 5cd5d932...b774; exports 23 / imports 0 unchanged.
+  // Same harness (241-node FULL cold mount, --trace-wasm-compilation-times, fresh
+  // process): touched Liftoff functions 116 -> 116 (identical symbol set; no helper
+  // enters the touched set), bodysizes 124,326 -> 120,055 B (-4,271), V8 codesizes
+  // 321,020 -> 307,000 B (-14,020 B, -4.37%): layout_box_inner 32,768 -> 21,928
+  // (-10,840; body 9,917 -> 6,780), layout_absolute 10,752 -> 7,840 (-2,912;
+  // body 3,521 -> 2,490), inline_fill_entries 28,932 -> 28,672 (-260), push_u32_dec
+  // 1,420 -> 1,412 (-8); other touched functions byte-identical. 241-box
+  // computeKernelBoxReport hash 8f3ea1b6...fb83 (29 handles, 194 bytes) and 241-row
+  // SoA hash 96691f21...cbbd unchanged; 74-box cold-branch fixture (percent/em/rem/
+  // ch/calc lengths, min/max width/height, auto margins, containment, table/flex/
+  // grid/multicol, aspect-ratio, line-clamp, button, form controls, canvas intrinsic,
+  // relative BFC + float + inline/<br>) mount + 3 warm deltas + remount and 9-box
+  // percentage-guard fixture hashes bit-identical to M383 baseline; cargo test
+  // --offline --locked 75 passed / 0 failed; new test/layout-l2-own/
+  // m396-box-model-cold-split.test.mjs (5 tests) passes on both base and M396 wasm.
+  assert.equal(bytes.byteLength, 519216, `audit_layout_kernel.wasm size expected 519216, got ${bytes.byteLength}`);
   assert.ok(bytes.byteLength <= 584723, `wasm size budget 584723 exceeded: ${bytes.byteLength}`);
   const sha = createHash('sha256').update(bytes).digest('hex');
-  assert.equal(sha, 'c5b58d46fa3d9797a4fa468f89651c6f75ea3b290580ff46022c5a50a49b8905', 'wasm sha256 matches M383 artifact');
+  assert.equal(sha, '5cd5d9329b102a43caadc1c68acdba3a433ddbd6d8883c19f4f32ced5817b774', 'wasm sha256 matches M396 artifact');
   assert.ok(statSync(OWN_WASM_PATH).isFile());
 });
 

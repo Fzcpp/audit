@@ -59,35 +59,50 @@ pub(super) struct CallKey {
 }
 
 impl CallKey {
+    /// M396: absolute key（border_x/border_y/base/floats cache bits）。241-node 场景
+    /// 全部缓存候选节点 relative=false，热路径只走这一条。
     #[allow(clippy::too_many_arguments)]
-    fn new(
-        relative: bool,
+    fn new_absolute(
         border_x: f32, border_y: f32,
         containing_width: f32, containing_height: f32,
         font: f32, base: Option<[f32; 4]>,
         forced: Forced, floats: &[block::FloatBox],
-        origin_x: f32, origin_y: f32,
     ) -> Self {
         CallKey {
-            absolute: !relative,
-            border_x: if relative { 0 } else { bits(border_x) },
-            border_y: if relative { 0 } else { bits(border_y) },
+            absolute: true,
+            border_x: bits(border_x),
+            border_y: bits(border_y),
             containing_width: bits(containing_width),
             containing_height: bits(containing_height),
             font: bits(font),
-            base: if relative {
-                None
-            } else {
-                base.map(|b| [bits(b[0]), bits(b[1]), bits(b[2]), bits(b[3])])
-            },
+            base: base.map(|b| [bits(b[0]), bits(b[1]), bits(b[2]), bits(b[3])]),
+            forced: forced.map(|(w, h)| (bits(w), h.map(bits))),
+            floats: floats.iter().map(|item| item.cache_bits()).collect(),
+        }
+    }
+
+    /// M396: relative key（border 归零、base=None、floats 存相对 origin 的模板分量），
+    /// 241-node 场景 relative=false，不调用/不 Liftoff 编译本函数。
+    #[cold]
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn new_relative(
+        containing_width: f32, containing_height: f32,
+        font: f32, forced: Forced, floats: &[block::FloatBox],
+        origin_x: f32, origin_y: f32,
+    ) -> Self {
+        CallKey {
+            absolute: false,
+            border_x: 0,
+            border_y: 0,
+            containing_width: bits(containing_width),
+            containing_height: bits(containing_height),
+            font: bits(font),
+            base: None,
             forced: forced.map(|(w, h)| (bits(w), h.map(bits))),
             floats: floats.iter().map(|item| {
-                if relative {
-                    let (side, x, top, bottom, width) = item.template_parts();
-                    [side as u32, bits(top - origin_y), bits(bottom - origin_y), bits(x - origin_x), bits(width)]
-                } else {
-                    item.cache_bits()
-                }
+                let (side, x, top, bottom, width) = item.template_parts();
+                [side as u32, bits(top - origin_y), bits(bottom - origin_y), bits(x - origin_x), bits(width)]
             }).collect(),
         }
     }
@@ -648,6 +663,17 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
         found
     }
 
+    /// M396: relative BFC root 的子盒 out-of-flow 扫描冷分支（241-node 场景
+    /// 缓存未命中的节点均为 out-of-flow 或非 BFC 根，不会调用本 helper）。
+    #[cold]
+    #[inline(never)]
+    fn subtree_child_has_out_of_flow(&mut self, index: usize) -> bool {
+        for &kid in self.nodes.children(index) {
+            if self.subtree_has_out_of_flow(kid) { return true; }
+        }
+        false
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(super) fn cache_lookup(
         &mut self,
@@ -672,11 +698,7 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
                     let found = if style.is_out_of_flow() {
                         true
                     } else {
-                        let mut any = false;
-                        for &kid in self.nodes.children(index) {
-                            if self.subtree_has_out_of_flow(kid) { any = true; break; }
-                        }
-                        any
+                        self.subtree_child_has_out_of_flow(index)
                     };
                     self.set_out_of_flow_cache(index, if found { 2 } else { 1 });
                     !found
@@ -691,19 +713,14 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
         let absolute = !relative;
         let origin_rel_x = origin_x - border_x;
         let origin_rel_y = origin_y - border_y;
-        let key = CallKey::new(relative, border_x, border_y, containing_width, containing_height, font, base, forced, floats, origin_x, origin_y);
-
-        let (is_live, is_warm, disabled, warm_mark) = match self.cache.as_ref() {
-            Some(cache) => {
-                let live = matches!(cache.template_mode, TemplateMode::Live);
-                let warm = matches!(cache.template_mode, TemplateMode::Warm(_));
-                let mark = match &cache.template_mode {
-                    TemplateMode::Warm(marks) => marks.get(&index).copied(),
-                    _ => None,
-                };
-                (live, warm, cache.template_disable, mark)
-            }
-            None => (false, false, false, None),
+        let key = if relative {
+            CallKey::new_relative(
+                containing_width, containing_height, font, forced, floats, origin_x, origin_y,
+            )
+        } else {
+            CallKey::new_absolute(
+                border_x, border_y, containing_width, containing_height, font, base, forced, floats,
+            )
         };
 
         // 普通 LayoutCache 优先于模板查找：同 slot 允许多个 CallKey 变体共存（trial/forced 与终态键
@@ -784,27 +801,74 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
         }
 
         let mut pending_template: Option<Box<PendingTemplate>> = None;
-        // 子树含 absolute/fixed 时模板规范必失败（canonicalize_subtree 拒绝），直接跳过探测。
-        if relative && is_live && !disabled && v2_template::has_entries() {
-            if let Some(laid) = self.cache_lookup_probe_live(
+        // M396：模板探测状态读取与 live/warm 探测分支整体移入 cold helper。
+        // 241-node 冷场景全部节点 relative=false（absolute 子盒）或 root 非 BFC 根，
+        // 不进入模板路径，helper 不被调用、不进入 Liftoff touched 集。
+        if relative
+            && !matches!(self.cache.as_ref().map(|cache| &cache.template_mode), Some(TemplateMode::Off) | None)
+        {
+            let (hit, pending) = self.cache_lookup_template_probe(
                 index, &key, absolute, origin_rel_x, origin_rel_y, border_x, border_y,
                 containing_width, containing_height, forced, font, floats, origin_x, origin_y,
-            ) {
+            );
+            if let Some(laid) = hit {
                 return CacheLookup::Hit(laid);
             }
-        } else if relative && is_warm && !disabled {
-            if let Some(template_id) = warm_mark {
-                pending_template = self.cache_lookup_probe_warm(
-                    index, template_id, containing_width, containing_height, forced, font,
-                    floats, origin_x, origin_y, origin_rel_x, origin_rel_y,
-                );
-            }
+            pending_template = pending;
         }
 
         if let Some(cache) = self.cache.as_mut() {
             cache.reflow_nodes = cache.reflow_nodes.saturating_add(1);
         }
         CacheLookup::Store(CacheTicket { index, key, absolute, origin_rel_x, origin_rel_y, template: pending_template })
+    }
+
+    /// M396: 模板探测冷分支（Live probe / Warm pending template）。仅当
+    /// `relative && template_mode != Off` 时调用；241-node 场景不触发。
+    #[cold]
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn cache_lookup_template_probe(
+        &mut self,
+        index: usize,
+        key: &CallKey,
+        absolute: bool,
+        origin_rel_x: f32, origin_rel_y: f32,
+        border_x: f32, border_y: f32,
+        containing_width: f32, containing_height: f32,
+        forced: Forced, font: f32,
+        floats: &[block::FloatBox],
+        origin_x: f32, origin_y: f32,
+    ) -> (Option<Laid>, Option<Box<PendingTemplate>>) {
+        let (is_live, is_warm, disabled, warm_mark) = match self.cache.as_ref() {
+            Some(cache) => {
+                let live = matches!(cache.template_mode, TemplateMode::Live);
+                let warm = matches!(cache.template_mode, TemplateMode::Warm(_));
+                let mark = match &cache.template_mode {
+                    TemplateMode::Warm(marks) => marks.get(&index).copied(),
+                    _ => None,
+                };
+                (live, warm, cache.template_disable, mark)
+            }
+            None => (false, false, false, None),
+        };
+        // 子树含 absolute/fixed 时模板规范必失败（canonicalize_subtree 拒绝），直接跳过探测。
+        if is_live && !disabled && v2_template::has_entries() {
+            if let Some(laid) = self.cache_lookup_probe_live(
+                index, key, absolute, origin_rel_x, origin_rel_y, border_x, border_y,
+                containing_width, containing_height, forced, font, floats, origin_x, origin_y,
+            ) {
+                return (Some(laid), None);
+            }
+        } else if is_warm && !disabled {
+            if let Some(template_id) = warm_mark {
+                return (None, self.cache_lookup_probe_warm(
+                    index, template_id, containing_width, containing_height, forced, font,
+                    floats, origin_x, origin_y, origin_rel_x, origin_rel_y,
+                ));
+            }
+        }
+        (None, None)
     }
 
     /// M342: cache_lookup 命中恢复分支拆出（#[inline(never)]）。
