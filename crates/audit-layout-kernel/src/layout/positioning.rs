@@ -47,7 +47,7 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
         let margin = self.margin_edges(index, &style_value, base[2], font_size);
         let padding = self.padding_edges(index, &style_value, base[2], font_size);
         let border = self.border_edges(index, &style_value, base[2], font_size);
-        let box_sizing = if crate::layout::WASM_BODY6_FAST { "" } else { self.keyword(index, "boxSizing", "content-box") };
+        let box_sizing = if crate::layout::WASM_BODY6_FAST { "" } else { self.field_keyword(index, Field::BoxSizing, "content-box") };
         let border_box = if crate::layout::WASM_BODY6_FAST { style_value.is_border_box() } else { box_sizing == "border-box" };
         let chrome = padding.horizontal() + border.horizontal();
         let chrome_v = padding.vertical() + border.vertical();

@@ -228,8 +228,8 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
             lead + kid_margin.top
         };
         // 块容器里的行内级子盒同受 text-align/direction 影响（原实现一律贴左）。
-        let rtl = self.keyword(index, "direction", "ltr") == "rtl";
-        let align = match self.keyword(index, "textAlign", "start") {
+        let rtl = self.field_keyword(index, Field::Direction, "ltr") == "rtl";
+        let align = match self.field_keyword(index, Field::TextAlign, "start") {
             "start" => if rtl { "right" } else { "left" },
             "end" => if rtl { "left" } else { "right" },
             "-webkit-center" => "center",
@@ -277,8 +277,8 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
         let fit = self.used_content_width(kid, cw, kid_font);
         // 块容器里混有块级兄弟时，行内元素会被包进匿名块盒；这一行同样受
         // text-align 影响。旧实现一律贴 cx，居中容器里的裸 <span> 会跑到左边。
-        let rtl = self.keyword(index, "direction", "ltr") == "rtl";
-        let align = match self.keyword(index, "textAlign", "start") {
+        let rtl = self.field_keyword(index, Field::Direction, "ltr") == "rtl";
+        let align = match self.field_keyword(index, Field::TextAlign, "start") {
             "start" => if rtl { "right" } else { "left" },
             "end" => if rtl { "left" } else { "right" },
             "-webkit-center" => "center",
@@ -404,7 +404,7 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
             let kid_style = self.style_of(kid);
             let kid_font = self.font_size_of(kid, font_size);
             let kid_margin = self.margin_edges(kid, &kid_style, cw, kid_font);
-            let float_value = self.keyword(kid, "float", "none");
+            let float_value = self.field_keyword(kid, Field::Float, "none");
 
             if float_value == "left" || float_value == "right" {
                 self.block_fill_float_child(
@@ -414,7 +414,7 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
             }
 
             // clear：换到相关浮动之下。
-            let clear = kid_style.keyword("clear", "none");
+            let clear = kid_style.field_keyword(Field::Clear, "none");
             if clear != "none" {
                 let (new_cursor, new_pending) = block_fill_clear_child(&floats, clear, cursor, pending);
                 cursor = new_cursor;

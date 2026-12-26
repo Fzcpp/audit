@@ -73,7 +73,7 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
         }
         let font_size = self.font_size_of(index, font);
         let line_height = self.line_height_of(index, font_size);
-        let raw = self.raw(index, "lineHeight");
+        let raw = self.field(index, Field::LineHeight);
         // CSS line-height:normal resolves its strut from the element's primary
         // font. Content fallback metrics (CJK on a Latin stack) must grow only
         // the lines that use them, not every line of the block.
@@ -122,7 +122,7 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
             LineHeightKind::Factor(factor) => factor * font_size,
             LineHeightKind::Absolute(value) => value,
             LineHeightKind::Dynamic => {
-                let value = style_value.resolved_px("lineHeight", font_size * 1.2, font_size);
+                let value = style_value.resolved_px(Field::LineHeight, font_size * 1.2, font_size);
                 if value > 0.0 { value } else { font_size * 1.2 }
             }
         }
@@ -137,7 +137,7 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
     }
 
     pub(super) fn strut_of_for_style(&self, index: usize, style_value: &CompiledStyle, line_height: f32, kind: LineHeightKind) -> (f32, f32) {
-        let raw = if crate::layout::WASM_BODY6_FAST { "" } else { style_value.raw("lineHeight") };
+        let raw = if crate::layout::WASM_BODY6_FAST { "" } else { style_value.get(Field::LineHeight) };
         if matches!(kind, LineHeightKind::Normal) {
             if let Some(metrics) = self.nodes.font_metrics(index) {
                 if let Some(natural) = metrics.primary_normal_line_height.filter(|value| *value > 0.0) {
@@ -156,7 +156,7 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
                 let base_ascent = if metrics.strut_ascent > 0.0 { metrics.strut_ascent } else { metrics.ascent };
                 let natural = metrics.normal_line_height.unwrap_or(base_ascent + metrics.descent);
                 let line_box = if crate::layout::WASM_BODY6_FAST {
-                    let raw = style_value.raw("lineHeight");
+                    let raw = style_value.get(Field::LineHeight);
                     if raw == "normal" || raw.is_empty() { natural } else { line_height }
                 } else if raw == "normal" || raw.is_empty() { natural } else { line_height };
                 let half = (line_box - natural) / 2.0;
@@ -178,8 +178,8 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
     #[inline(never)]
     fn first_line_strut_slow(&self, first_style_index: usize, index: usize, fallback_font: f32) -> (f32, f32, f32) {
         let first_style = &self.styles[first_style_index];
-        let font_size = first_style.resolved_px("fontSize", 16.0, fallback_font);
-        let raw = first_style.raw("lineHeight");
+        let font_size = first_style.resolved_px(Field::FontSize, 16.0, fallback_font);
+        let raw = first_style.get(Field::LineHeight);
         let kind = line_height_kind(raw);
         let normal = matches!(kind, LineHeightKind::Normal);
         let metrics = self.nodes.first_line_font_metrics(index);
@@ -191,7 +191,7 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
             LineHeightKind::Factor(factor) => factor * font_size,
             LineHeightKind::Absolute(value) => value,
             LineHeightKind::Dynamic => {
-                let value = first_style.resolved_px("lineHeight", font_size * 1.2, font_size);
+                let value = first_style.resolved_px(Field::LineHeight, font_size * 1.2, font_size);
                 if value > 0.0 { value } else { font_size * 1.2 }
             }
         };
@@ -249,7 +249,7 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
             LineHeightKind::Factor(factor) => factor * font_size,
             LineHeightKind::Absolute(value) => value,
             LineHeightKind::Dynamic => {
-                let value = self.resolved_px_key(index, "lineHeight", font_size * 1.2, font_size);
+                let value = self.style_of(index).resolved_px(Field::LineHeight, font_size * 1.2, font_size);
                 if value > 0.0 { value } else { font_size * 1.2 }
             }
         }

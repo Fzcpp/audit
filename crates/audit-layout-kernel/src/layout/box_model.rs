@@ -210,7 +210,7 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
         let (container_size, container_strict_size) = if crate::layout::WASM_BODY2_FAST {
             (style_value.is_size_container(), style_value.is_strict_size_container())
         } else {
-            let container_type = self.keyword(index, "containerType", "normal");
+            let container_type = self.field_keyword(index, Field::ContainerType, "normal");
             (container_type == "size" || container_type == "inline-size", container_type == "size")
         };
         if container_size && width_css.is_none() && forced.is_none() {
@@ -224,22 +224,22 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
             let min_h_raw = if crate::layout::WASM_BODY6_FAST { style_value.min_height_len(containing_height, font_size) } else { style_value.length_key("minHeight", containing_height, font_size) };
             let min_h = match min_h_raw {
                 // 百分比 min-height 按包含块内容高度解；包含块高度不确定时按 auto（不夹）。
-                Some(_) if containing_height <= 0.0 && style_value.raw("minHeight").contains('%') => None,
+                Some(_) if containing_height <= 0.0 && style_value.get(Field::MinHeight).contains('%') => None,
                 other => shrink_v(other),
             };
             let max_h_raw = if crate::layout::WASM_BODY6_FAST { style_value.max_height_len(containing_height, font_size) } else { style_value.length_key("maxHeight", containing_height, font_size) };
             let max_h = match max_h_raw {
-                Some(_) if containing_height <= 0.0 && style_value.raw("maxHeight").contains('%') => None,
+                Some(_) if containing_height <= 0.0 && style_value.get(Field::MaxHeight).contains('%') => None,
                 other => shrink_v(other),
             };
             (min_h, max_h)
         } else {
-            let min_h_raw = self.raw(index, "minHeight");
+            let min_h_raw = self.field(index, Field::MinHeight);
             let min_h_css = match self.length_key(index, "minHeight", containing_height, font_size) {
                 Some(_) if min_h_raw.contains('%') && containing_height <= 0.0 => None,
                 other => shrink_v(other),
             };
-            let max_h_raw = self.raw(index, "maxHeight");
+            let max_h_raw = self.field(index, Field::MaxHeight);
             let max_h_css = match self.length_key(index, "maxHeight", containing_height, font_size) {
                 Some(_) if max_h_raw.contains('%') && containing_height <= 0.0 => None,
                 other => shrink_v(other),
@@ -282,11 +282,11 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
             None
         } else if crate::layout::WASM_BODY2_FAST {
             match if crate::layout::WASM_BODY6_FAST { style_value.height_len(containing_height, font_size) } else { style_value.length_key("height", containing_height, font_size) } {
-                Some(_) if containing_height <= 0.0 && style_value.raw("height").contains('%') => None,
+                Some(_) if containing_height <= 0.0 && style_value.get(Field::Height).contains('%') => None,
                 other => other,
             }
         } else {
-            let height_raw = self.raw(index, "height");
+            let height_raw = self.field(index, Field::Height);
             match self.length_key(index, "height", containing_height, font_size) {
                 Some(_) if height_raw.contains('%') && containing_height <= 0.0 => None,
                 other => other,
@@ -341,9 +341,9 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
         // 比例作用在**内容盒**上（border-box 的宽高已经在上面折算过了）。
         if replaced_h.is_none() {
             let ratio_text = if crate::layout::WASM_BODY2_FAST {
-                if style_value.has_aspect_ratio() { style_value.raw("aspectRatio") } else { "" }
+                if style_value.has_aspect_ratio() { style_value.get(Field::AspectRatio) } else { "" }
             } else {
-                self.raw(index, "aspectRatio")
+                self.field(index, Field::AspectRatio)
             };
             if !ratio_text.is_empty() && ratio_text != "auto" {
                 let (next_w, next_h) = self.apply_aspect_ratio(
@@ -407,7 +407,7 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
         } else if is_grid_container {
             // #220：height:auto 时 content_h 可能是 min-height 预置下限而非确定高，不能把预置值当定高传给 grid。
             // 回退开关经 extras 样式键 __typoraDisableFlexWrapCrossIntrinsicFix="1" 传入时恢复修前按 ch>0 判定的口径。
-            let grid_ch_definite = if style_value.raw("__typoraDisableFlexWrapCrossIntrinsicFix") == "1" { true } else { height_css.is_some() || forced_h.is_some() };
+            let grid_ch_definite = if style_value.extra_raw("__typoraDisableFlexWrapCrossIntrinsicFix") == "1" { true } else { height_css.is_some() || forced_h.is_some() };
             (self.grid_layout(index, content_x, content_y, content_w, content_h, font_size, child_base, grid_ch_definite), 0.0)
         } else if if crate::layout::WASM_BODY6_FAST {
             style_value.has_multicol_style() && self.multicol_params(index, content_w, font_size).is_some()
@@ -466,7 +466,7 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
                 None => used_h.max(text_h).max(0.0),
             };
             // -webkit-line-clamp：盒高被夹到 N 行（Chrome 只在 overflow 裁切时才钳）。
-            let line_clamp_raw = if crate::layout::WASM_BODY2_FAST { style_value.raw("webkitLineClamp") } else { self.raw(index, "webkitLineClamp") };
+            let line_clamp_raw = if crate::layout::WASM_BODY2_FAST { style_value.get(Field::WebkitLineClamp) } else { self.field(index, Field::WebkitLineClamp) };
             if !crate::layout::WASM_BODY6_FAST || !line_clamp_raw.is_empty() {
                 content_h = self.clamp_content_h_by_line_clamp(index, style_value, font_size, line_clamp_raw, content_h);
             }

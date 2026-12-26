@@ -136,7 +136,7 @@ test('⑥ scope guard self-check: isGitPathDirty detects dirty protected files a
   assert.equal(typeof isGitPathDirty(repoRoot, relProbe, 'HEAD'), 'boolean');
 });
 
-test('⑥ own kernel wasm provenance (M267 + M285/r2 + M306-r2 + M314-r2 + M337 + M342 + M351 + M355 + M363: 525,322 B) and 0 external imports', () => {
+test('⑥ own kernel wasm provenance (M267 + M285/r2 + M306-r2 + M314-r2 + M337 + M342 + M351 + M355 + M363 + M375: 524,588 B) and 0 external imports', () => {
   const bytes = readOwnWasm();
   // M267 pinned artifact: HashMap pre-sizing (audit_abi.rs register_styles /
   // build_full_session) + [profile.release] codegen-units=1, strip=true.
@@ -435,10 +435,42 @@ test('⑥ own kernel wasm provenance (M267 + M285/r2 + M306-r2 + M314-r2 + M337 
   // FIRST_LINE/DELTA insert contracts, 241-box hash) passes 6/6 on both the
   // base and M363 wasm and fails 2/6 on a mutation that drops the parent
   // cycle rejection and rejects StyleRaw::Null.
-  assert.equal(bytes.byteLength, 525322, `audit_layout_kernel.wasm size expected 525322, got ${bytes.byteLength}`);
+  // M375 (Field fast path, semantics-preserving only): hot-path style key reads
+  // switched from raw(key)'s 90-key field_index string binary search to direct
+  // CompiledStyle::get(Field) / field_keyword(Field, ..) / resolved_px(Field) /
+  // resolve_length_slot(Field), plus extra_raw() for known non-Field extras
+  // (overflowY, writingMode, internal fallback keys, font extra inputs) that
+  // skips field_index. Converted call sites: finish_compile's
+  // compute_layout_flags/compute_text_align_kind/margin_auto_flags/
+  // overflow_axis_flags (overflow/float/boxSizing/whiteSpace/direction/
+  // textAlign/containerType/aspectRatio), box_model (minHeight/maxHeight/height
+  // percentage guards, aspectRatio, webkitLineClamp, internal grid fallback
+  // extra), text.rs (lineHeight/fontSize), block.rs/inline.rs literal keys,
+  // engine.rs resolve_edges/margin/padding/border Field arrays + font_size_for;
+  // raw()/keyword stay for the cold flex/grid/table/multicol/intrinsic sites and
+  // dynamic length_key fallbacks.
+  // Two fresh offline --locked rebuilds byte-identical sha256 54d657b1...b6b2;
+  // exports 23 / imports 0 unchanged. Artifact 525,322 -> 524,588 B (-734 B,
+  // <= 525,322, budget 584,723 unchanged). 241-node FULL touched Liftoff
+  // functions 118 -> 119, bodysizes 126,673 -> 127,473 B, codesizes 329,108 ->
+  // 329,736 B (+628 B, +0.19%): from_fields_and_raw 23,304 -> 26,800 absorbs
+  // inlined get at compute_layout_flags, layout_box_inner 35,824 -> 33,880,
+  // inline_fill_entries 30,312 -> 28,932, layout_absolute 12,128 -> 10,752,
+  // resolve_edges 1,600 -> 3,064, font_size_of 768 -> 1,124,
+  // line_height_with_style (1,120) and font_size_for (832) enter touched;
+  // CompiledStyle::raw leaves the touched set. Call counts (instrumented
+  // equivalent build, 241-node FULL): total 34,913 -> 29,773 (-5,140);
+  // CompiledStyle::raw 833 -> 0; memcmp 7,303 -> 2,439 (-4,864, -66.6%;
+  // remaining memcmp is trim/other string work, not field_index binary search).
+  // 241-box computeKernelBoxReport hash 8f3ea1b6...fb83 unchanged (29 handles,
+  // 194 bytes); fixture mount/deltas/extras cases bit-identical to base; cargo
+  // test --offline --locked 71 passed / 0 failed (68 + 3 new m375_* Rust tests);
+  // new test/layout-l2-own/m375-field-raw-hot-path.test.mjs (4 tests) passes on
+  // both base and M375 wasm.
+  assert.equal(bytes.byteLength, 524588, `audit_layout_kernel.wasm size expected 524588, got ${bytes.byteLength}`);
   assert.ok(bytes.byteLength <= 584723, `wasm size budget 584723 exceeded: ${bytes.byteLength}`);
   const sha = createHash('sha256').update(bytes).digest('hex');
-  assert.equal(sha, 'ff2d5bc58ca4c49266d99861119f3525e61639c009ce4c5e27c70ade27efc23d', 'wasm sha256 matches M363 artifact');
+  assert.equal(sha, '54d657b1b78b5c80ff234ccc468c788934790228e408f6827977f2b3e242b6b2', 'wasm sha256 matches M375 artifact');
   assert.ok(statSync(OWN_WASM_PATH).isFile());
 });
 
