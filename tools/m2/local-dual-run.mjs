@@ -50,6 +50,22 @@
 // the slot lease (slot.status='skipped-injected-driver') unless `slot` is
 // explicitly configured.
 //
+// M384: opt-in M2 formal P0 trajectory source (`trajectorySource:'formal'`,
+// or auto-detected from injected specs carrying the M350 formal sidecars:
+// seedInitScript / domReadbackSpec / assertions / travelAssertions /
+// scrollPlans). The default M310 path (tools/m2/trajectories.mjs +
+// runTrajectoryArm) is unchanged and produces the exact same report shape.
+// In formal mode each arm runs getFormalSteps(gameId) with the spec's seed
+// init script, per-step direct DOM readback (collectFormalDomReadbackInPage)
+// + seed readback (readSeedReadbackInPage) + the M371 five-channel collector,
+// measures the frozen clash JS scroll plan on the real scroller, and feeds
+// every arm's runResult to evaluateFormalAssertions(gameId, runResult). The
+// per-game / per-arm evaluations are written into report.formal and
+// report.ok becomes p0.ok && formal.ok. Missing sidecars / assertions /
+// readbacks / seed / travel measurements fail closed (never green); the
+// paired CDP touch travel is unmeasured unless an injectable
+// options.measureTouchTravel driver supplies per-arm travelPx.
+//
 // Output discipline: reports default to out/ (out/m343-optin-dual-run) and
 // NEVER go to reports/ (resolveOutDir refuses any path under audit/reports,
 // with realpath + Windows case-fold). An explicit non-reports `--out-dir`
@@ -66,7 +82,12 @@ import { fileURLToPath } from 'node:url';
 
 import { loadPlaywright, resolveChromeExecutable } from '../m0b/lib/playwright-resolver.mjs';
 import { snapshotInPage, SNAPSHOT_VERSION } from './snapshot.mjs';
-import { SETTLE_EVALUATE_MS } from './settle-wait.mjs';
+import {
+  SETTLE_EVALUATE_MS,
+  settleWaitInPage,
+  seekInfiniteInPage,
+  resumeInfiniteInPage,
+} from './settle-wait.mjs';
 import {
   M2_GAMES,
   M2_VIEWPORT,
@@ -82,8 +103,15 @@ import {
   EVENT_TAP_VERSION,
   DEFAULT_MAX_EVENT_RECORDS,
   M2_FORMAL_SEED,
+  M2_OPTIN_PAGEERROR_CHANNELS,
   armProfile,
   runTrajectoryArm,
+  executeStepAction,
+  evaluateSnapshotInPage,
+  readEventTapInPage,
+  readOptinReadbackInPage,
+  attachOptinArmPageErrorCollector,
+  finalizeOptinArmPageErrorCollector,
   buildOptInP0Section,
   renderOptInMarkdownReport,
   optinArmVerdict,
@@ -91,8 +119,26 @@ import {
   buildOptinUnavailableCollectorOutcome,
   buildOptinPageErrorCollectorMetadata,
 } from './optin-arm.mjs';
+import {
+  M2_FORMAL_PREFERRED_GAMES,
+  M2_FORMAL_SEED as FORMAL_TRAJECTORY_SEED,
+  M2_FORMAL_ONLY_DOM_HELPERS,
+  M2_FORMAL_EVALUATION_SCHEMA_VERSION,
+  getFormalTrajectory,
+  getFormalAssertions,
+  getFormalTravelAssertions,
+  toFormalConsumerAdapter,
+  seedInitScriptSource,
+  verifySeedReadback,
+  expectedSeedReadback,
+  evaluateFormalAssertions,
+} from './formal-trajectories.mjs';
 
 export const LOCAL_DUAL_RUN_SCHEMA_VERSION = 'm2-optin-local-dual-run/1';
+export const LOCAL_DUAL_FORMAL_SCHEMA_VERSION = 'm2-optin-local-dual-run-formal/1';
+export const M310_TRAJECTORY_SOURCE = 'm310';
+export const FORMAL_TRAJECTORY_SOURCE = 'formal';
+export const FORMAL_DUAL_HELPERS_GLOBAL = '__auditFormalDualHelpers';
 export const DEFAULT_GAMES = Object.freeze(['clash-royale', 'boxhead']);
 export const DEFAULT_OUT_DIR = path.join(AUDIT_ROOT, 'out', 'm343-optin-dual-run');
 export const DEFAULT_STEP_TIMEOUT_MS = 20000;
@@ -236,6 +282,400 @@ function clipText(value, max = 400) {
   return text.length > max ? text.slice(0, max) : text;
 }
 
+function withStepTimeout(promise, ms, label) {
+  let timer = null;
+  const limit = typeof ms === 'number' && Number.isFinite(ms) && ms > 0 ? Math.floor(ms) : 30000;
+  const timeout = new Promise((_, reject) => {
+    timer = setTimeout(() => reject(new Error(`${label || 'operation'} timeout (>${limit}ms)`)), limit);
+    if (timer && typeof timer.unref === 'function') timer.unref();
+  });
+  return Promise.race([Promise.resolve(promise), timeout]).finally(() => {
+    if (timer) clearTimeout(timer);
+  });
+}
+
+// ---------------------------------------------------------------------------
+// M384: M2 formal P0 trajectory source (M350 consumer adapter + sidecars)
+// ---------------------------------------------------------------------------
+
+export const FORMAL_SPEC_SIDECAR_KEYS = Object.freeze([
+  'seedInitScript',
+  'domReadbackSpec',
+  'assertions',
+  'travelAssertions',
+  'scrollPlans',
+]);
+
+const FORMAL_SPEC_COPY_KEYS = Object.freeze([
+  ...FORMAL_SPEC_SIDECAR_KEYS,
+  'seedReadbackGlobal',
+  'formalTrajectoryId',
+  'trajectoryId',
+  'trajectorySource',
+]);
+
+export function resolveTrajectorySource(opts) {
+  const raw = ownProp(opts, 'trajectorySource');
+  if (raw === undefined || raw === null || raw === '') {
+    return ownProp(opts, 'formal') === true ? FORMAL_TRAJECTORY_SOURCE : M310_TRAJECTORY_SOURCE;
+  }
+  if (raw === M310_TRAJECTORY_SOURCE || raw === FORMAL_TRAJECTORY_SOURCE) return raw;
+  throw new TypeError(`trajectorySource must be '${M310_TRAJECTORY_SOURCE}' or '${FORMAL_TRAJECTORY_SOURCE}' (got ${String(raw)})`);
+}
+
+export function isFormalSpec(spec) {
+  if (!isObjectRecord(spec)) return false;
+  if (ownProp(spec, 'trajectorySource') === FORMAL_TRAJECTORY_SOURCE) return true;
+  for (const key of FORMAL_SPEC_SIDECAR_KEYS) {
+    if (Object.prototype.hasOwnProperty.call(spec, key)) return true;
+  }
+  return false;
+}
+
+function sortedIdKindList(list, kindKey) {
+  const out = [];
+  for (const item of list) {
+    if (!isObjectRecord(item)) return null;
+    out.push(`${String(ownProp(item, 'id'))}:${String(ownProp(item, kindKey))}`);
+  }
+  return out.sort();
+}
+
+// Fail-closed sidecar validation for one formal game spec: the spec must carry
+// the M350 consumer-adapter sidecars (seedInitScript, domReadbackSpec,
+// assertions, travelAssertions, scrollPlans) matching the authoritative M350
+// declarations. Returns { ok, gameId, trajectoryId, errors }.
+export function validateFormalSpecSidecar(gameId, spec) {
+  const errors = [];
+  if (!M2_FORMAL_PREFERRED_GAMES.includes(gameId)) {
+    errors.push(`unsupported-formal-game:${String(gameId)}`);
+    return { ok: false, gameId, trajectoryId: null, errors };
+  }
+  const traj = getFormalTrajectory(gameId);
+  const s = isObjectRecord(spec) ? spec : {};
+  for (const key of ['formalTrajectoryId', 'trajectoryId']) {
+    const declaredTid = ownProp(s, key);
+    if (declaredTid !== undefined && declaredTid !== null && declaredTid !== traj.id) {
+      errors.push(`trajectory-id-mismatch:${String(declaredTid)}!=${traj.id}`);
+    }
+  }
+  const seedScript = ownProp(s, 'seedInitScript');
+  if (!Object.prototype.hasOwnProperty.call(s, 'seedInitScript') || seedScript === undefined || seedScript === null) {
+    errors.push('seed-init-script-missing');
+  } else if (typeof seedScript !== 'string' || seedScript.trim() === '') {
+    errors.push('seed-init-script-invalid');
+  } else if (Buffer.byteLength(seedScript, 'utf8') > 8 * 1024 * 1024) {
+    errors.push('seed-init-script-too-large');
+  } else if (/require\(\s*['"]node:/.test(seedScript) || /^\s*import\b[^\n]*\bfrom\s+['"]node:/m.test(seedScript)) {
+    errors.push('seed-init-script-requires-node-builtin');
+  }
+  const domSpec = ownProp(s, 'domReadbackSpec');
+  if (domSpec === undefined || domSpec === null) errors.push('dom-readback-spec-missing');
+  else if (!isObjectRecord(domSpec)) errors.push('dom-readback-spec-invalid');
+  else if (typeof ownProp(domSpec, 'gameId') === 'string' && ownProp(domSpec, 'gameId') !== gameId) {
+    errors.push('dom-readback-spec-game-mismatch');
+  }
+  const assertions = ownProp(s, 'assertions');
+  const declaredAssertions = getFormalAssertions(gameId);
+  if (assertions === undefined || assertions === null) errors.push('assertions-missing');
+  else if (!Array.isArray(assertions)) errors.push('assertions-invalid');
+  else if (assertions.length === 0) errors.push('assertions-empty');
+  else {
+    const specList = sortedIdKindList(assertions, 'kind');
+    const declList = sortedIdKindList(declaredAssertions, 'kind');
+    if (specList === null || declList === null || JSON.stringify(specList) !== JSON.stringify(declList)) {
+      errors.push('assertions-mismatch');
+    }
+  }
+  const travelAssertions = ownProp(s, 'travelAssertions');
+  const declaredTravel = getFormalTravelAssertions(gameId);
+  if (travelAssertions === undefined || travelAssertions === null) errors.push('travel-assertions-missing');
+  else if (!Array.isArray(travelAssertions)) errors.push('travel-assertions-invalid');
+  else {
+    const specList = sortedIdKindList(travelAssertions, 'mode');
+    const declList = sortedIdKindList(declaredTravel, 'mode');
+    if (specList === null || declList === null || JSON.stringify(specList) !== JSON.stringify(declList)) {
+      errors.push('travel-assertions-mismatch');
+    }
+  }
+  const scrollPlans = ownProp(s, 'scrollPlans');
+  if (scrollPlans === undefined || scrollPlans === null) errors.push('scroll-plans-missing');
+  else if (!isObjectRecord(scrollPlans)) errors.push('scroll-plans-invalid');
+  else {
+    const declaredPlans = traj.scrollPlans || {};
+    for (const planId of Object.keys(declaredPlans)) {
+      const declared = ownProp(declaredPlans, planId);
+      const plan = ownProp(scrollPlans, planId);
+      if (!isObjectRecord(plan)) {
+        errors.push(`scroll-plans-missing:${planId}`);
+        continue;
+      }
+      const declPositions = ownProp(declared, 'positions');
+      const positions = ownProp(plan, 'positions');
+      const positionsOk = Array.isArray(positions) && Array.isArray(declPositions)
+        && positions.length === declPositions.length
+        && positions.every((v, i) => typeof v === 'number' && Number.isFinite(v) && Math.abs(v - declPositions[i]) <= 1e-9);
+      const expectedTravel = ownProp(plan, 'expectedTravelPx');
+      const declaredTravelPx = ownProp(declared, 'expectedTravelPx');
+      const travelOk = typeof expectedTravel === 'number' && Number.isFinite(expectedTravel)
+        && Math.abs(expectedTravel - declaredTravelPx) <= 1e-9;
+      if (ownProp(plan, 'id') !== planId || !positionsOk || !travelOk) {
+        errors.push(`scroll-plans-mismatch:${planId}`);
+      }
+    }
+    for (const key of Object.keys(scrollPlans)) {
+      if (!Object.prototype.hasOwnProperty.call(declaredPlans, key)) {
+        errors.push(`scroll-plans-mismatch:${key}`);
+      }
+    }
+  }
+  return { ok: errors.length === 0, gameId, trajectoryId: traj.id, errors };
+}
+
+// Build a deep-frozen formal game spec from the M350 consumer adapter (same
+// step shape as tools/m2/trajectories.mjs; extra steps appended + validated).
+export function buildFormalGameSpec(gameId, options = {}) {
+  const opts = isObjectRecord(options) ? options : {};
+  if (!M2_FORMAL_PREFERRED_GAMES.includes(gameId)) {
+    throw new Error(`Unsupported M2 formal trajectory game ${gameId} (supported: ${M2_FORMAL_PREFERRED_GAMES.join(', ')})`);
+  }
+  const adapter = toFormalConsumerAdapter(gameId);
+  const baseSteps = adapter.gameSpec.steps;
+  const extraAll = ownProp(opts, 'extraSteps');
+  const extra = isObjectRecord(extraAll) ? ownProp(extraAll, gameId) : undefined;
+  const steps = Array.isArray(extra) ? [...baseSteps, ...extra] : baseSteps.slice();
+  assertValidSteps(gameId, steps);
+  const readyMap = ownProp(opts, 'readySelectors');
+  const screenMap = ownProp(opts, 'screenSelectors');
+  const readyOverride = isObjectRecord(readyMap) ? ownProp(readyMap, gameId) : undefined;
+  const screenOverride = isObjectRecord(screenMap) ? ownProp(screenMap, gameId) : undefined;
+  const built = snapshotData({
+    id: gameId,
+    entry: adapter.gameSpec.entry,
+    readySelector: typeof readyOverride === 'string' ? readyOverride : adapter.gameSpec.readySelector,
+    steps: steps.map((s) => snapshotData(s)),
+    probes: adapter.gameSpec.probes.slice(),
+    screenSelectors: (Array.isArray(screenOverride) ? screenOverride : adapter.gameSpec.screenSelectors).slice(),
+    genericSelectors: adapter.gameSpec.genericSelectors.slice(),
+    baseStepCount: baseSteps.length,
+    extendedStepCount: steps.length,
+    trajectorySource: FORMAL_TRAJECTORY_SOURCE,
+    formalTrajectoryId: adapter.trajectoryId,
+    trajectoryId: adapter.trajectoryId,
+    seedInitScript: adapter.seedInitScript,
+    seedReadbackGlobal: adapter.seedReadbackGlobal,
+    domReadbackSpec: adapter.domReadbackSpec,
+    assertions: adapter.assertions,
+    travelAssertions: adapter.travelAssertions,
+    scrollPlans: adapter.scrollPlans,
+  });
+  return deepFreeze(built);
+}
+
+// Seed init script selection for formal arms: default uses the spec sidecar
+// verbatim; explicit numeric --seed overrides with seedInitScriptSource(n)
+// (readback then reports the overridden seed and the fixed-seed assertion
+// fails closed); seed:null disables seeding (readback missing -> fail closed).
+export function resolveFormalSeedScript(spec, seedOption) {
+  if (seedOption === null) return { script: null, source: 'disabled-by-seed-null' };
+  if (seedOption !== undefined) {
+    return { script: seedInitScriptSource(seedOption), source: `seedInitScriptSource(${String(seedOption)})` };
+  }
+  const sidecar = isObjectRecord(spec) ? ownProp(spec, 'seedInitScript') : undefined;
+  if (typeof sidecar === 'string' && sidecar.trim() !== '') {
+    return { script: sidecar, source: 'spec.seedInitScript' };
+  }
+  return { script: null, source: 'missing-spec-seedInitScript' };
+}
+
+// In-page helper registration (readSeedReadbackInPage +
+// collectFormalDomReadbackInPage from M350) as one serializable init script.
+export function buildFormalHelperScript() {
+  const readSeedSrc = M2_FORMAL_ONLY_DOM_HELPERS.readSeedReadbackInPage;
+  const collectDomSrc = M2_FORMAL_ONLY_DOM_HELPERS.collectFormalDomReadbackInPage;
+  return `;(function(){try{globalThis.${FORMAL_DUAL_HELPERS_GLOBAL}={readSeed:(${readSeedSrc}),collectDom:(${collectDomSrc})};}catch(e){try{globalThis.__auditFormalDualHelpersInstallError=String(e&&e.stack?e.stack:e);}catch(e2){}}})();`;
+}
+
+export function formalDualReadSeedInPage() {
+  try {
+    const helpers = globalThis.__auditFormalDualHelpers;
+    if (!helpers || typeof helpers.readSeed !== 'function') return null;
+    const value = helpers.readSeed();
+    return value && typeof value === 'object' ? value : null;
+  } catch {
+    return null;
+  }
+}
+
+export function formalDualCollectDomReadbackInPage(spec) {
+  try {
+    const helpers = globalThis.__auditFormalDualHelpers;
+    if (!helpers || typeof helpers.collectDom !== 'function') return null;
+    const value = helpers.collectDom(spec);
+    return value && typeof value === 'object' ? value : null;
+  } catch {
+    return null;
+  }
+}
+
+// In-page extended driver for the frozen §7.2 JS scroll plan (same semantics
+// as M358 formal-trajectories-smoke.mjs): set scrollTop to each target,
+// reassert on every rAF until stable (minStableFrames) with at least
+// reassertFrames reassertions, record measured scrollTop, reset to
+// positions[0]. Returns measured positions even when the browser clamps
+// scrollTop (the evaluator then fails closed).
+export async function formalDualMeasureJsScrollInPage(plan) {
+  const cfg = plan && typeof plan === 'object' ? plan : {};
+  const selector = typeof cfg.selector === 'string' && cfg.selector ? cfg.selector : '#screen-deck';
+  const positions = Array.isArray(cfg.positions) ? cfg.positions : [];
+  const reassertFrames = Number.isInteger(cfg.reassertFrames) && cfg.reassertFrames > 0 ? cfg.reassertFrames : 4;
+  const minStableFrames = Number.isInteger(cfg.minStableFrames) && cfg.minStableFrames > 0 ? cfg.minStableFrames : 3;
+  const result = {
+    selector,
+    ok: false,
+    error: null,
+    positions: null,
+    scrollHeight: null,
+    clientHeight: null,
+    scrollable: null,
+    reassertFrames,
+    minStableFrames,
+    framesUsed: 0,
+  };
+  let el = null;
+  try { el = typeof document !== 'undefined' && document ? document.querySelector(selector) : null; } catch { el = null; }
+  if (!el) {
+    result.error = `scroll container missing: ${selector}`;
+    return result;
+  }
+  if (positions.length === 0) {
+    result.error = 'scroll plan has no positions';
+    return result;
+  }
+  const rafFn = typeof requestAnimationFrame === 'function'
+    ? requestAnimationFrame
+    : (cb) => setTimeout(cb, 16);
+  const nextFrame = () => new Promise((resolve) => {
+    try { rafFn(() => resolve()); } catch { resolve(); }
+  });
+  const maxFrames = Math.max(2 * reassertFrames, minStableFrames + 1, 8);
+  const measured = [];
+  try {
+    for (let i = 0; i < positions.length; i += 1) {
+      const rawTarget = positions[i];
+      const target = (typeof rawTarget === 'number' || (typeof rawTarget === 'string' && rawTarget.trim() !== ''))
+        ? Number(rawTarget)
+        : NaN;
+      if (!Number.isFinite(target)) {
+        result.error = `position ${i} is not finite`;
+        return result;
+      }
+      try { el.scrollTop = target; } catch (err) {
+        result.error = `scrollTop assign failed: ${clipText(err, 200)}`;
+        return result;
+      }
+      let last = null;
+      let stable = 0;
+      let frames = 0;
+      while (frames < maxFrames) {
+        await nextFrame();
+        frames += 1;
+        result.framesUsed += 1;
+        try { el.scrollTop = target; } catch { /* ignore; read below */ }
+        let cur;
+        try { cur = Number(el.scrollTop); } catch { cur = NaN; }
+        if (!Number.isFinite(cur)) {
+          result.error = `scrollTop readback non-finite at position ${i}`;
+          return result;
+        }
+        if (cur === last) stable += 1;
+        else { last = cur; stable = 1; }
+        if (frames >= reassertFrames && stable >= minStableFrames) break;
+      }
+      let finalRead;
+      try { finalRead = Number(el.scrollTop); } catch { finalRead = NaN; }
+      if (!Number.isFinite(finalRead)) {
+        result.error = `scrollTop final read non-finite at position ${i}`;
+        return result;
+      }
+      measured.push(finalRead);
+    }
+    try { el.scrollTop = Number(positions[0]); } catch { /* ignore */ }
+    result.positions = measured;
+    result.scrollHeight = Number.isFinite(Number(el.scrollHeight)) ? Number(el.scrollHeight) : null;
+    result.clientHeight = Number.isFinite(Number(el.clientHeight)) ? Number(el.clientHeight) : null;
+    result.scrollable = result.scrollHeight !== null && result.clientHeight !== null
+      ? result.scrollHeight > result.clientHeight
+      : null;
+    result.ok = true;
+  } catch (err) {
+    result.error = clipText(err, 300);
+  }
+  return result;
+}
+
+function findTravelAnchorStep(traj, segmentId) {
+  const segments = Array.isArray(traj.segments) ? traj.segments : [];
+  const idx = segments.findIndex((seg) => isObjectRecord(seg) && ownProp(seg, 'id') === segmentId);
+  if (idx <= 0) return null;
+  for (let i = idx - 1; i >= 0; i -= 1) {
+    const seg = segments[i];
+    if (!isObjectRecord(seg) || ownProp(seg, 'kind') !== 'steps') continue;
+    const names = ownProp(seg, 'stepNames');
+    if (Array.isArray(names) && names.length > 0) return names[names.length - 1];
+  }
+  return null;
+}
+
+// Resolve per-game extended travel drivers from the formal spec sidecars.
+// The JS scroll plan runs at the last step of the steps-segment preceding its
+// extended-driver segment (clash: hover-card); touch relies on an optional
+// injectable per-arm travelPx driver (unmeasured by default -> fail closed).
+export function buildFormalTravelPlan(gameId, spec) {
+  if (!M2_FORMAL_PREFERRED_GAMES.includes(gameId)) return [];
+  const traj = getFormalTrajectory(gameId);
+  const specPlans = isObjectRecord(spec) && isObjectRecord(ownProp(spec, 'scrollPlans')) ? ownProp(spec, 'scrollPlans') : null;
+  const domSpec = isObjectRecord(spec) && isObjectRecord(ownProp(spec, 'domReadbackSpec')) ? ownProp(spec, 'domReadbackSpec') : null;
+  const plan = [];
+  for (const ta of traj.travelAssertions) {
+    const anchorStep = findTravelAnchorStep(traj, ownProp(ta, 'segment'));
+    if (ownProp(ta, 'mode') === 'js-scrollTop') {
+      const planId = ownProp(ta, 'planId');
+      const scrollPlan = specPlans ? ownProp(specPlans, planId) : undefined;
+      const scrollSel = domSpec ? ownProp(domSpec, 'scroll') : undefined;
+      const selector = typeof scrollSel === 'string' && scrollSel ? scrollSel : null;
+      const positions = isObjectRecord(scrollPlan) && Array.isArray(ownProp(scrollPlan, 'positions'))
+        ? ownProp(scrollPlan, 'positions').slice()
+        : null;
+      const settle = isObjectRecord(scrollPlan) ? ownProp(scrollPlan, 'settle') : undefined;
+      let missing = null;
+      if (!anchorStep) missing = 'anchor-step-missing';
+      else if (!positions) missing = 'scroll-plan-missing';
+      else if (!selector) missing = 'scroll-selector-missing';
+      plan.push({
+        kind: 'js-scrollTop',
+        assertionId: ownProp(ta, 'id'),
+        segment: ownProp(ta, 'segment') || null,
+        anchorStep: anchorStep || null,
+        selector,
+        positions,
+        settle: isObjectRecord(settle) ? snapshotData(settle) : null,
+        missing,
+      });
+    } else if (ownProp(ta, 'mode') === 'touch') {
+      plan.push({
+        kind: 'touch',
+        assertionId: ownProp(ta, 'id'),
+        segment: ownProp(ta, 'segment') || null,
+        anchorStep: anchorStep || null,
+        minTravelPxPerArm: ownProp(ta, 'minTravelPxPerArm'),
+        missing: anchorStep ? null : 'anchor-step-missing',
+      });
+    }
+  }
+  return plan;
+}
+
 // ---------------------------------------------------------------------------
 // Games, trajectory reuse/extension
 // ---------------------------------------------------------------------------
@@ -295,7 +735,7 @@ function validateInjectedSpec(spec, index) {
   assertValidSteps(id, steps);
   const copySteps = [];
   for (let i = 0; i < steps.length; i += 1) copySteps.push({ ...steps[i] });
-  return deepFreeze({
+  const out = {
     id,
     entry: typeof ownProp(spec, 'entry') === 'string' && ownProp(spec, 'entry') ? ownProp(spec, 'entry') : (GAME_ENTRY[id] || 'index.html'),
     readySelector: typeof ownProp(spec, 'readySelector') === 'string' ? ownProp(spec, 'readySelector') : (READY_SELECTORS[id] || ''),
@@ -305,14 +745,33 @@ function validateInjectedSpec(spec, index) {
     genericSelectors: Array.isArray(ownProp(spec, 'genericSelectors')) ? ownProp(spec, 'genericSelectors').slice() : [],
     baseStepCount: copySteps.length,
     extendedStepCount: copySteps.length,
-  });
+  };
+  // M384: preserve the M350 consumer-adapter sidecars so an injected
+  // formal-shaped spec drives the formal arm driver + evaluateFormalAssertions.
+  for (const key of FORMAL_SPEC_COPY_KEYS) {
+    if (!Object.prototype.hasOwnProperty.call(spec, key)) continue;
+    const copied = snapshotData(ownProp(spec, key));
+    if (copied !== undefined) out[key] = copied;
+  }
+  return deepFreeze(out);
 }
 
 function resolveGameSpecs(opts, games) {
   const injected = ownProp(opts, 'gameSpecs');
+  const source = resolveTrajectorySource(opts);
   let specs;
   if (Array.isArray(injected)) {
     specs = injected.map((spec, i) => validateInjectedSpec(spec, i));
+  } else if (source === FORMAL_TRAJECTORY_SOURCE) {
+    for (const id of games) {
+      if (!M2_FORMAL_PREFERRED_GAMES.includes(id)) {
+        throw new Error(`Unsupported M2 formal trajectory game ${id} (supported: ${M2_FORMAL_PREFERRED_GAMES.join(', ')})`);
+      }
+    }
+    const extraSteps = ownProp(opts, 'extraSteps');
+    const readySelectors = ownProp(opts, 'readySelectors');
+    const screenSelectors = ownProp(opts, 'screenSelectors');
+    specs = games.map((id) => buildFormalGameSpec(id, { extraSteps, readySelectors, screenSelectors }));
   } else {
     const extraSteps = ownProp(opts, 'extraSteps');
     const readySelectors = ownProp(opts, 'readySelectors');
@@ -329,6 +788,13 @@ function resolveGameSpecs(opts, games) {
     const spec = byId.get(id);
     if (!spec) throw new Error(`no game spec supplied for ${id}`);
     ordered.push(spec);
+  }
+  if (source === FORMAL_TRAJECTORY_SOURCE) {
+    for (const spec of ordered) {
+      if (!M2_FORMAL_PREFERRED_GAMES.includes(spec.id)) {
+        throw new Error(`Unsupported M2 formal trajectory game ${spec.id} (supported: ${M2_FORMAL_PREFERRED_GAMES.join(', ')})`);
+      }
+    }
   }
   return ordered;
 }
@@ -399,7 +865,9 @@ export function writeLocalDualOutputs(outDir, report, raw = null) {
   }
   if (report && report.p0) {
     const mdPath = path.join(safeOut, 'OPTIN-DUAL-RUN-REPORT.md');
-    writeAtomic(mdPath, renderOptInMarkdownReport(report.p0));
+    let md = renderOptInMarkdownReport(report.p0);
+    if (report.formal) md += renderFormalEvaluationMarkdown(report.formal);
+    writeAtomic(mdPath, md);
     files.push(mdPath);
   }
   return files;
@@ -779,6 +1247,817 @@ export function loadLocalPlaywright(options = {}) {
 }
 
 // ---------------------------------------------------------------------------
+// M384: formal trajectory arm driver (same driver semantics as
+// optin-arm.mjs runTrajectoryArm + per-step DOM/seed readback + M371 collector)
+// ---------------------------------------------------------------------------
+
+export async function runFormalTrajectoryArm(options = {}) {
+  const opts = isObjectRecord(options) ? options : {};
+  const profile = armProfile(ownProp(opts, 'arm'));
+  const game = ownProp(opts, 'game');
+  const browser = ownProp(opts, 'browser');
+  const payload = isObjectRecord(ownProp(opts, 'payload')) ? opts.payload : {};
+  const log = typeof ownProp(opts, 'log') === 'function' ? opts.log : () => {};
+  if (!game || typeof game !== 'object' || typeof game.id !== 'string' || !game.id) {
+    throw new TypeError('runFormalTrajectoryArm: game.id is required');
+  }
+  if (!Array.isArray(game.steps)) throw new TypeError('runFormalTrajectoryArm: game.steps must be an array');
+  if (!browser || typeof browser.newContext !== 'function') {
+    throw new TypeError('runFormalTrajectoryArm: browser.newContext is required (inject a Playwright-shaped or fake driver)');
+  }
+  const arm = profile.arm;
+  const travelPlan = Array.isArray(ownProp(opts, 'travelPlan')) ? ownProp(opts, 'travelPlan') : [];
+  const measureTravel = ownProp(opts, 'measureTravel') !== false;
+  const measureTouchTravel = typeof ownProp(opts, 'measureTouchTravel') === 'function' ? ownProp(opts, 'measureTouchTravel') : null;
+  log(`formal arm start game=${game.id} arm=${arm} steps=${game.steps.length}`);
+  const viewportRaw = isObjectRecord(ownProp(payload, 'viewport')) ? ownProp(payload, 'viewport') : M2_VIEWPORT;
+  const viewport = {
+    width: Number(ownProp(viewportRaw, 'width')) || M2_VIEWPORT.width,
+    height: Number(ownProp(viewportRaw, 'height')) || M2_VIEWPORT.height,
+    deviceScaleFactor: Number(ownProp(viewportRaw, 'deviceScaleFactor')) || 1,
+  };
+  const context = await browser.newContext({ viewport: { width: viewport.width, height: viewport.height }, deviceScaleFactor: viewport.deviceScaleFactor });
+  if (!context || typeof context.newPage !== 'function') throw new TypeError('runFormalTrajectoryArm: newContext() returned no newPage()');
+  const pageErrors = [];
+  const consoleErrors = [];
+  let currentStep = null;
+  let page = null;
+  const steps = [];
+  let flowError = null;
+  let eventTapRaw = null;
+  let optInRaw = null;
+  let collector = null;
+  let collectorOutcome = null;
+  let bootSeedReadback = null;
+  let lastStepSeedReadback = null;
+  const domReadbackMissingSteps = [];
+  const seedReadbackFailedSteps = [];
+  const armTravel = {};
+  const armTravelPx = {};
+  const travelDiagnostics = { measured: {}, assertions: {}, touch: {} };
+  const ready = { selector: typeof ownProp(game, 'readySelector') === 'string' && ownProp(game, 'readySelector') ? ownProp(game, 'readySelector') : null, ok: false, error: null };
+  try {
+    page = await context.newPage();
+    if (typeof page.on === 'function') {
+      page.on('pageerror', (err) => {
+        if (pageErrors.length < 50) pageErrors.push({ message: clipText(err, 400), atStep: currentStep });
+      });
+      page.on('console', (msg) => {
+        try {
+          if (msg && typeof msg.type === 'function' && msg.type() === 'error' && consoleErrors.length < 50) {
+            consoleErrors.push({ message: clipText(typeof msg.text === 'function' ? msg.text() : '', 400), atStep: currentStep });
+          }
+        } catch { /* ignore */ }
+      });
+    }
+    // M371 wiring preserved: attach the five-channel collector right after
+    // newPage and BEFORE any addInitScript; unmeasured channels stay absent.
+    const attachedCollector = await attachOptinArmPageErrorCollector(page, context);
+    collector = attachedCollector.collector;
+    if (attachedCollector.error) {
+      collectorOutcome = buildOptinUnavailableCollectorOutcome('attach-failed', attachedCollector.error, 'legacy');
+      log(`collector attach FAIL game=${game.id} arm=${arm} stage=${attachedCollector.error.stage} code=${attachedCollector.error.code} msg=${clipText(attachedCollector.error.message, 160)}`);
+    }
+    // Formal seed init script (M350 seedInitScriptSource readback global),
+    // then the readback helper registration, then opt-in bundle (opt-in arms
+    // only) BEFORE the event tap, then snapshot fn (same relative order as
+    // runTrajectoryArm: seed -> [bundle] -> event-tap -> snapshot).
+    const seedScript = ownProp(payload, 'formalSeedScript');
+    if (typeof seedScript === 'string' && seedScript) await page.addInitScript(seedScript);
+    const helperScript = ownProp(payload, 'formalHelperScript');
+    if (typeof helperScript === 'string' && helperScript) await page.addInitScript(helperScript);
+    if (profile.injectOptInBundle) {
+      const bundleScript = ownProp(payload, 'bundleScript');
+      if (typeof bundleScript !== 'string' || bundleScript.trim() === '') {
+        throw new Error('opt-in arm requires payload.bundleScript (audit bundle injection point)');
+      }
+      await page.addInitScript(bundleScript);
+    }
+    const eventTapOpt = ownProp(payload, 'eventTapScript');
+    const eventTapScript = typeof eventTapOpt === 'string' && eventTapOpt
+      ? eventTapOpt
+      : eventTapInitScriptSource(isObjectRecord(ownProp(payload, 'eventTapOptions')) ? ownProp(payload, 'eventTapOptions') : {});
+    await page.addInitScript(eventTapScript);
+    const snapshotScript = ownProp(payload, 'snapshotScript');
+    if (typeof snapshotScript !== 'string' || !snapshotScript) {
+      throw new Error('runFormalTrajectoryArm: payload.snapshotScript is required');
+    }
+    await page.addInitScript(`globalThis.__m2SnapshotFn = ${snapshotScript};`);
+    const serverUrl = ownProp(payload, 'serverUrl');
+    if (typeof serverUrl !== 'string' || !serverUrl) throw new Error('runFormalTrajectoryArm: payload.serverUrl is required');
+    const entry = typeof ownProp(game, 'entry') === 'string' && ownProp(game, 'entry') ? ownProp(game, 'entry') : 'index.html';
+    const url = `${String(serverUrl).replace(/\/+$/, '')}/${game.id}/${entry}`;
+    const timeoutRaw = Number(ownProp(payload, 'stepTimeoutMs'));
+    const timeoutMs = Number.isFinite(timeoutRaw) ? Math.max(1000, Math.min(120000, Math.floor(timeoutRaw))) : 20000;
+    log(`goto ${url}`);
+    await withStepTimeout(page.goto(url, { waitUntil: 'load', timeout: 90000 }), 95000, `goto(${game.id})`);
+    log(`goto done game=${game.id} arm=${arm}`);
+    await page.waitForTimeout(800);
+    const readySelector = ownProp(game, 'readySelector');
+    if (typeof readySelector === 'string' && readySelector) {
+      try {
+        await page.waitForSelector(readySelector, { state: 'visible', timeout: 30000 });
+        ready.ok = true;
+        log(`ready game=${game.id} arm=${arm} selector=${readySelector}`);
+      } catch (err) {
+        ready.error = clipText(err, 300);
+        log(`ready WAIT FAIL game=${game.id} arm=${arm} selector=${readySelector}: ${ready.error}`);
+      }
+    } else {
+      ready.ok = true;
+    }
+    try {
+      const boot = await withStepTimeout(page.evaluate(formalDualReadSeedInPage), 30000, `bootSeed(${game.id}/${arm})`);
+      bootSeedReadback = isObjectRecord(boot) ? snapshotData(boot) : null;
+    } catch {
+      bootSeedReadback = null;
+    }
+    const domReadbackSpec = isObjectRecord(ownProp(payload, 'formalDomReadbackSpec')) ? ownProp(payload, 'formalDomReadbackSpec') : null;
+    for (let i = 0; i < game.steps.length; i += 1) {
+      const readyStep = ownProp(game.steps, i);
+      const rec = {
+        index: i,
+        name: ownProp(readyStep, 'name'),
+        action: ownProp(readyStep, 'action'),
+        ok: true,
+      };
+      currentStep = rec.name;
+      log(`step ${i}/${game.steps.length} ${rec.name} (${rec.action}) game=${game.id} arm=${arm}`);
+      try {
+        await executeStepAction(page, readyStep, timeoutMs);
+        try {
+          const settleResult = await withStepTimeout(page.evaluate(settleWaitInPage, SETTLE_EVALUATE_MS), SETTLE_EVALUATE_MS + 1500, `settle(${rec.name})`);
+          if (settleResult && settleResult.timedOut) {
+            rec.settleTimedOut = true;
+            rec.settleTimedOutCount = settleResult.timedOutCount || 1;
+            log(`settle TIMEOUT ${rec.name} count=${rec.settleTimedOutCount}`);
+          }
+        } catch (err) {
+          rec.settleError = clipText(err, 200);
+          log(`settle FAIL ${rec.name} (${rec.settleError.slice(0, 160)}); snapshotting anyway`);
+        }
+        await page.waitForTimeout(80);
+      } catch (err) {
+        rec.ok = false;
+        rec.error = { message: clipText(err, 500) };
+        log(`step FAIL ${rec.name}: ${rec.error.message.slice(0, 200)}`);
+      }
+      try {
+        const seekResult = await withStepTimeout(page.evaluate(seekInfiniteInPage), 8000, `seek(${rec.name})`);
+        if (seekResult && seekResult.pending) {
+          rec.seekPending = seekResult.pending;
+          log(`seek PENDING ${rec.name} pending=${seekResult.pending}`);
+        }
+      } catch (err) {
+        rec.seekError = clipText(err, 200);
+        log(`seek FAIL ${rec.name} (${rec.seekError.slice(0, 160)}); snapshotting anyway`);
+      }
+      try {
+        try {
+          const snapshotSpec = {
+            rootSelector: 'body',
+            screenSelectors: Array.isArray(ownProp(game, 'screenSelectors')) ? game.screenSelectors : [],
+            probeNames: Array.isArray(ownProp(game, 'probes')) ? game.probes : [],
+            genericSelectors: Array.isArray(ownProp(game, 'genericSelectors')) ? game.genericSelectors : [],
+          };
+          rec.snapshot = await withStepTimeout(page.evaluate(evaluateSnapshotInPage, snapshotSpec), 30000, `snapshot(${rec.name})`);
+        } catch (err) {
+          rec.ok = false;
+          rec.error = rec.error || { message: clipText(err, 500) };
+          rec.snapshot = { error: clipText(err, 300) };
+          log(`snapshot FAIL ${rec.name}: ${rec.snapshot.error.slice(0, 200)}`);
+        }
+        // Direct DOM readback (src of truth for hasModal sheet geometry / HUD
+        // canvas rect / truncated snapshot facts) while animations are pinned.
+        if (domReadbackSpec) {
+          try {
+            const rb = await withStepTimeout(page.evaluate(formalDualCollectDomReadbackInPage, domReadbackSpec), 30000, `domReadback(${rec.name})`);
+            if (isObjectRecord(rb)) {
+              rec.domReadback = snapshotData(rb);
+            } else {
+              rec.ok = false;
+              rec.domReadbackError = 'domReadback returned no object';
+              domReadbackMissingSteps.push(rec.name);
+              log(`domReadback FAIL ${rec.name}: ${rec.domReadbackError}`);
+            }
+          } catch (err) {
+            rec.ok = false;
+            rec.domReadbackError = clipText(err, 400);
+            domReadbackMissingSteps.push(rec.name);
+            log(`domReadback FAIL ${rec.name}: ${rec.domReadbackError.slice(0, 200)}`);
+          }
+        } else {
+          rec.ok = false;
+          rec.domReadbackError = 'domReadback spec missing from formal spec';
+          domReadbackMissingSteps.push(rec.name);
+          log(`domReadback FAIL ${rec.name}: ${rec.domReadbackError}`);
+        }
+        // Seed readback (M350 readSeedReadbackInPage global; never consumes RNG).
+        let stepSeed = null;
+        try {
+          const sr = await withStepTimeout(page.evaluate(formalDualReadSeedInPage), 30000, `seedReadback(${rec.name})`);
+          if (isObjectRecord(sr)) {
+            const copy = snapshotData(sr);
+            rec.seedReadback = copy;
+            const verified = verifySeedReadback(copy, expectedSeedReadback(FORMAL_TRAJECTORY_SEED));
+            rec.seedReadbackOk = verified.ok === true;
+            if (verified.ok !== true) {
+              rec.seedReadbackProblems = verified.problems.slice(0, 8);
+              seedReadbackFailedSteps.push(rec.name);
+            }
+            stepSeed = copy;
+          } else {
+            rec.seedReadback = null;
+            rec.seedReadbackOk = false;
+            rec.seedReadbackProblems = ['seed readback missing'];
+            seedReadbackFailedSteps.push(rec.name);
+          }
+        } catch (err) {
+          rec.seedReadback = null;
+          rec.seedReadbackOk = false;
+          rec.seedReadbackProblems = [clipText(err, 300)];
+          seedReadbackFailedSteps.push(rec.name);
+        }
+        lastStepSeedReadback = stepSeed;
+      } finally {
+        try { await withStepTimeout(page.evaluate(resumeInfiniteInPage), 5000, `resume(${rec.name})`); } catch { /* ignore */ }
+      }
+      // Extended travel drivers (clash extended-driver segments) run after
+      // the step's readbacks/resume, mirroring M358 smoke ordering.
+      const travelAtStep = travelPlan.filter((tp) => tp && tp.anchorStep === rec.name);
+      for (const tp of travelAtStep) {
+        if (tp.kind === 'touch') {
+          if (!measureTravel) {
+            travelDiagnostics.touch[tp.assertionId] = { measured: false, reason: 'travel measurement disabled by option (measureTravel=false)' };
+            continue;
+          }
+          if (tp.missing) {
+            travelDiagnostics.touch[tp.assertionId] = { measured: false, reason: `travel plan invalid: ${tp.missing}` };
+            continue;
+          }
+          if (!measureTouchTravel) {
+            travelDiagnostics.touch[tp.assertionId] = {
+              measured: false,
+              reason: 'no touch travel driver supplied (CDP touch travel is not implemented in local dual-run; unmeasured fails closed)',
+            };
+            continue;
+          }
+          try {
+            const hookResult = await withStepTimeout(Promise.resolve(measureTouchTravel({
+              gameId: game.id,
+              arm,
+              assertionId: tp.assertionId,
+              segment: tp.segment,
+              stepName: rec.name,
+              page,
+              context,
+            })), 30000, `touchTravel(${tp.assertionId})`);
+            const px = isObjectRecord(hookResult) ? ownProp(hookResult, 'travelPx') : hookResult;
+            if (typeof px === 'number' && Number.isFinite(px) && px > 0) {
+              armTravelPx[tp.assertionId] = px;
+              travelDiagnostics.touch[tp.assertionId] = { measured: true, travelPx: px };
+            } else {
+              travelDiagnostics.touch[tp.assertionId] = { measured: false, reason: `touch travel driver returned invalid travelPx=${String(px)}` };
+            }
+          } catch (err) {
+            travelDiagnostics.touch[tp.assertionId] = { measured: false, reason: `touch travel driver threw: ${clipText(err, 300)}` };
+            log(`touchTravel FAIL ${tp.assertionId}: ${clipText(err, 200)}`);
+          }
+        } else if (tp.kind === 'js-scrollTop') {
+          if (!measureTravel) {
+            travelDiagnostics.assertions[tp.assertionId] = { measured: false, reason: 'travel measurement disabled by option (measureTravel=false)' };
+            continue;
+          }
+          if (tp.missing || !Array.isArray(tp.positions) || !tp.selector) {
+            travelDiagnostics.assertions[tp.assertionId] = { measured: false, reason: `travel plan invalid: ${tp.missing || 'invalid-plan'}` };
+            continue;
+          }
+          try {
+            const settleCfg = isObjectRecord(tp.settle) ? tp.settle : {};
+            const planPayload = {
+              selector: tp.selector,
+              positions: tp.positions.slice(),
+              reassertFrames: Number.isInteger(settleCfg.reassertFrames) && settleCfg.reassertFrames > 0 ? settleCfg.reassertFrames : 4,
+              minStableFrames: Number.isInteger(settleCfg.minStableRaf) && settleCfg.minStableRaf > 0 ? settleCfg.minStableRaf : 3,
+            };
+            const jsPlan = await withStepTimeout(page.evaluate(formalDualMeasureJsScrollInPage, planPayload), 30000, `jsScrollPlan(${tp.assertionId})`);
+            const jsCopy = snapshotData(jsPlan);
+            if (jsCopy && jsCopy.ok === true && Array.isArray(jsCopy.positions)) {
+              armTravel[tp.assertionId] = { positions: jsCopy.positions.slice() };
+              travelDiagnostics.measured[tp.assertionId] = jsCopy;
+              travelDiagnostics.assertions[tp.assertionId] = { measured: true, detail: jsCopy };
+            } else {
+              travelDiagnostics.measured[tp.assertionId] = jsCopy === undefined ? null : jsCopy;
+              travelDiagnostics.assertions[tp.assertionId] = {
+                measured: false,
+                reason: `jsScrollPlan not ok: ${jsCopy && jsCopy.error ? jsCopy.error : 'missing positions'}`,
+              };
+            }
+          } catch (err) {
+            travelDiagnostics.assertions[tp.assertionId] = { measured: false, reason: `jsScrollPlan failed: ${clipText(err, 400)}` };
+            log(`jsScrollPlan FAIL ${tp.assertionId}: ${clipText(err, 200)}`);
+          }
+        }
+      }
+      steps.push(rec);
+      if (rec.ok) log(`step ok ${rec.name} game=${game.id} arm=${arm}`);
+    }
+    currentStep = null;
+    log(`formal arm done game=${game.id} arm=${arm} steps=${steps.length}`);
+  } catch (err) {
+    flowError = clipText(err && err.stack ? err.stack : err, 800);
+  } finally {
+    if (page) {
+      try {
+        eventTapRaw = await withStepTimeout(page.evaluate(readEventTapInPage), 15000, `readEventTap(${game.id}/${arm})`);
+      } catch (err) {
+        eventTapRaw = { installed: false, version: null, order: 0, dropped: 0, events: [], error: clipText(err, 400) };
+      }
+      try {
+        optInRaw = await withStepTimeout(page.evaluate(readOptinReadbackInPage), 15000, `readOptIn(${game.id}/${arm})`);
+      } catch (err) {
+        optInRaw = { installed: false, installError: clipText(err, 400), tierCounts: null, fallbackEventsByReason: null, stats: null };
+      }
+      if (collector) {
+        try {
+          collectorOutcome = await withStepTimeout(
+            finalizeOptinArmPageErrorCollector(collector),
+            20000,
+            `collector(${game.id}/${arm})`,
+          );
+        } catch (err) {
+          try { collector.detach(); } catch { /* best effort */ }
+          collectorOutcome = buildOptinUnavailableCollectorOutcome(
+            'collect-failed',
+            { stage: 'collect', code: 'collect-failed', message: clipText(err, 300) },
+            'legacy',
+          );
+        }
+        if (collectorOutcome.unmeasuredChannels.length > 0) {
+          log(`collector channels game=${game.id} arm=${arm} status=${collectorOutcome.status} measured=${collectorOutcome.measuredChannels.join(',') || 'none'} unmeasured=${collectorOutcome.unmeasuredChannels.join(',')}`);
+        }
+      }
+    } else {
+      eventTapRaw = { installed: false, version: null, order: 0, dropped: 0, events: [], error: 'no page created' };
+      optInRaw = { installed: false, installError: 'no page created', tierCounts: null, fallbackEventsByReason: null, stats: null };
+    }
+    if (!collectorOutcome) collectorOutcome = buildOptinUnavailableCollectorOutcome('not-attached', null, 'legacy');
+    try { await context.close(); } catch { /* ignore */ }
+  }
+  for (const tp of travelPlan) {
+    if (!tp) continue;
+    if (tp.kind === 'touch' && !travelDiagnostics.touch[tp.assertionId]) {
+      travelDiagnostics.touch[tp.assertionId] = {
+        measured: false,
+        reason: tp.missing ? `travel plan invalid: ${tp.missing}` : (!measureTravel ? 'travel measurement disabled by option (measureTravel=false)' : 'touch travel driver not invoked'),
+      };
+    }
+    if (tp.kind === 'js-scrollTop' && !travelDiagnostics.assertions[tp.assertionId]) {
+      travelDiagnostics.assertions[tp.assertionId] = {
+        measured: false,
+        reason: tp.missing ? `travel plan invalid: ${tp.missing}` : (!measureTravel ? 'travel measurement disabled by option (measureTravel=false)' : 'js scroll plan not invoked'),
+      };
+    }
+  }
+  const eventTap = snapshotData(eventTapRaw) || { installed: false, version: null, order: 0, dropped: 0, events: [], error: 'event tap readback missing' };
+  const optInReadback = snapshotData(optInRaw) || { installed: false, installError: 'opt-in readback missing', tierCounts: null, fallbackEventsByReason: null, stats: null };
+  const verdict = optinArmVerdict(arm, optInReadback);
+  const completedArm = flowError == null && steps.length === game.steps.length;
+  const collectorResult = collectorOutcome || buildOptinUnavailableCollectorOutcome('not-attached', null, 'legacy');
+  const trace = {
+    gameId: game.id,
+    arm,
+    role: profile.role,
+    steps,
+    pageErrors: pageErrors.slice(),
+    consoleErrors: consoleErrors.slice(),
+    flowError,
+    completedArm,
+    expectedSteps: game.steps.length,
+    eventTap,
+    optInReadback,
+    optInInstall: verdict,
+    optInStats: verdict.ok && verdict.installStatus === 'installed'
+      ? { tierCounts: verdict.tierCounts, fallbackEventsByReason: verdict.fallbackEventsByReason, stats: verdict.stats }
+      : null,
+    optInArmOk: verdict.ok,
+    installStatus: verdict.installStatus,
+    installError: verdict.installError,
+    trajectorySource: FORMAL_TRAJECTORY_SOURCE,
+    trajectoryId: typeof ownProp(game, 'formalTrajectoryId') === 'string' && ownProp(game, 'formalTrajectoryId')
+      ? ownProp(game, 'formalTrajectoryId')
+      : (typeof ownProp(game, 'trajectoryId') === 'string' && ownProp(game, 'trajectoryId') ? ownProp(game, 'trajectoryId') : null),
+    seedInitScriptSource: typeof ownProp(payload, 'formalSeedScriptSource') === 'string' ? ownProp(payload, 'formalSeedScriptSource') : null,
+    ready: snapshotData(ready),
+    bootSeedReadback,
+    seedReadback: lastStepSeedReadback,
+    domReadbackMissingSteps: domReadbackMissingSteps.slice(),
+    seedReadbackFailedSteps: seedReadbackFailedSteps.slice(),
+    travel: snapshotData(armTravel) || {},
+    travelPx: snapshotData(armTravelPx) || {},
+    travelDiagnostics: snapshotData(travelDiagnostics) || { measured: {}, assertions: {}, touch: {} },
+  };
+  for (const name of M2_OPTIN_PAGEERROR_CHANNELS) {
+    if (Object.prototype.hasOwnProperty.call(collectorResult.traceChannels, name)) {
+      const copied = snapshotData(collectorResult.traceChannels[name]);
+      if (copied !== undefined) trace[name] = copied;
+    }
+  }
+  trace.pageErrorCollector = buildOptinPageErrorCollectorMetadata(collectorResult);
+  return trace;
+}
+
+// ---------------------------------------------------------------------------
+// M384: formal assertion evaluation over the four ABBA arm traces
+// ---------------------------------------------------------------------------
+
+function collectArmTravelPx(trace, assertionId) {
+  const map = isObjectRecord(trace) ? ownProp(trace, 'travelPx') : undefined;
+  const value = isObjectRecord(map) ? ownProp(map, assertionId) : undefined;
+  return typeof value === 'number' && Number.isFinite(value) && value > 0 ? value : null;
+}
+
+// Build the evaluateFormalAssertions(gameId, runResult) input from one arm
+// trace (plus game-level travel pair values for touch). Incomplete arms omit
+// pageErrors so the evaluator treats pageErrors as unknown (never a fake zero).
+export function buildFormalArmRunResult(trace, travelMap = {}) {
+  const source = isObjectRecord(trace) ? trace : {};
+  const stepsRaw = Array.isArray(ownProp(source, 'steps')) ? ownProp(source, 'steps') : [];
+  const steps = [];
+  const domReadbacks = {};
+  for (let i = 0; i < stepsRaw.length; i += 1) {
+    const s = stepsRaw[i];
+    if (!isObjectRecord(s)) {
+      steps.push({ name: '', ok: false });
+      continue;
+    }
+    const name = ownProp(s, 'name');
+    const out = { name, ok: ownProp(s, 'ok') !== false };
+    const snap = ownProp(s, 'snapshot');
+    if (snap !== undefined) out.snapshot = snapshotData(snap);
+    const rb = ownProp(s, 'domReadback');
+    if (isObjectRecord(rb)) {
+      const copied = snapshotData(rb);
+      out.domReadback = copied;
+      if (typeof name === 'string' && name) domReadbacks[name] = copied;
+    }
+    steps.push(out);
+  }
+  const seedRaw = ownProp(source, 'seedReadback');
+  const runResult = {
+    steps,
+    domReadbacks,
+    seedReadback: seedRaw === undefined ? null : snapshotData(seedRaw),
+    travel: isObjectRecord(travelMap) ? (snapshotData(travelMap) || {}) : {},
+  };
+  const flow = ownProp(source, 'flowError');
+  const completed = ownProp(source, 'completedArm') === true && (flow === null || flow === undefined || flow === '');
+  const pe = ownProp(source, 'pageErrors');
+  if (completed && Array.isArray(pe)) runResult.pageErrors = snapshotData(pe);
+  const boot = ownProp(source, 'bootSeedReadback');
+  if (boot !== undefined && boot !== null) runResult.boot = { seedReadback: snapshotData(boot) };
+  return runResult;
+}
+
+function formalArmPreflightErrors(arm, trace, traj) {
+  const errors = [];
+  if (!isObjectRecord(trace)) return [`missing-trace:${arm}`];
+  const flow = ownProp(trace, 'flowError');
+  if (typeof flow === 'string' && flow.trim() !== '') errors.push(`flow-error:${arm}`);
+  if (ownProp(trace, 'completedArm') !== true) errors.push(`incomplete-arm:${arm}`);
+  const steps = Array.isArray(ownProp(trace, 'steps')) ? ownProp(trace, 'steps') : [];
+  if (steps.length !== traj.steps.length) errors.push(`step-count-mismatch:${arm}:${steps.length}/${traj.steps.length}`);
+  const domMissing = [];
+  const seedFailed = [];
+  const stepFailures = [];
+  for (let i = 0; i < steps.length; i += 1) {
+    const s = steps[i];
+    if (!isObjectRecord(s)) {
+      stepFailures.push(`#${i}`);
+      continue;
+    }
+    const rawName = ownProp(s, 'name');
+    const name = typeof rawName === 'string' && rawName ? rawName : `#${i}`;
+    if (!isObjectRecord(ownProp(s, 'domReadback'))) domMissing.push(name);
+    if (ownProp(s, 'seedReadbackOk') !== true) seedFailed.push(name);
+    const settleErr = ownProp(s, 'settleError');
+    const seekErr = ownProp(s, 'seekError');
+    const snap = ownProp(s, 'snapshot');
+    const snapErr = isObjectRecord(snap) ? ownProp(snap, 'error') : null;
+    if ((typeof settleErr === 'string' && settleErr.trim() !== '')
+      || (typeof seekErr === 'string' && seekErr.trim() !== '')
+      || (typeof snapErr === 'string' && snapErr.trim() !== '')
+      || !isObjectRecord(snap)
+      || ownProp(s, 'ok') === false) {
+      stepFailures.push(name);
+    }
+  }
+  const extraDom = Array.isArray(ownProp(trace, 'domReadbackMissingSteps')) ? ownProp(trace, 'domReadbackMissingSteps') : [];
+  const allDom = [...new Set([...domMissing, ...extraDom.filter((n) => typeof n === 'string' && n)])];
+  if (allDom.length) errors.push(`dom-readback-missing:${arm}:${allDom.join(',')}`);
+  const extraSeed = Array.isArray(ownProp(trace, 'seedReadbackFailedSteps')) ? ownProp(trace, 'seedReadbackFailedSteps') : [];
+  const allSeed = [...new Set([...seedFailed, ...extraSeed.filter((n) => typeof n === 'string' && n)])];
+  if (allSeed.length) errors.push(`seed-readback-failed:${arm}:${allSeed.join(',')}`);
+  const allSteps = [...new Set(stepFailures)];
+  if (allSteps.length) errors.push(`step-failed:${arm}:${allSteps.join(',')}`);
+  if (!isObjectRecord(ownProp(trace, 'seedReadback'))) errors.push(`seed-readback-final-missing:${arm}`);
+  return errors;
+}
+
+// Evaluate every declared M350 formal assertion (including travel assertions)
+// for one game across all four ABBA arm traces via evaluateFormalAssertions.
+// Fail-closed: missing trace / incomplete arm / missing sidecar / missing DOM
+// or seed readback / unmeasured JS or touch travel / failed assertion all
+// force ok=false; the returned object is a deep-frozen copy.
+export function evaluateFormalDualGame(input = {}) {
+  const spec = isObjectRecord(input) ? input : {};
+  const gameId = ownProp(spec, 'gameId');
+  const sidecarErrorsRaw = ownProp(spec, 'sidecarErrors');
+  const sidecarErrors = Array.isArray(sidecarErrorsRaw) ? sidecarErrorsRaw.filter((e) => typeof e === 'string' && e) : [];
+  const armsInput = isObjectRecord(ownProp(spec, 'arms')) ? ownProp(spec, 'arms') : {};
+  if (!M2_FORMAL_PREFERRED_GAMES.includes(gameId)) {
+    return deepFreeze(snapshotData({
+      gameId: typeof gameId === 'string' ? gameId : null,
+      trajectoryId: null,
+      ok: false,
+      sidecarErrors: sidecarErrors.slice(),
+      errors: [...new Set([...sidecarErrors, `unsupported-formal-game:${String(gameId)}`])],
+      arms: {},
+      stats: {
+        armsEvaluated: 0, armsPassed: 0, armsFailed: 0,
+        totalArmAssertions: 0, passedArmAssertions: 0, failedArmAssertions: 0,
+        failedAssertionIds: [],
+      },
+      travel: { touchArms: {}, touchPairs: {}, jsScrollTop: {} },
+      readback: { arms: {} },
+      evaluationSchemaVersion: M2_FORMAL_EVALUATION_SCHEMA_VERSION,
+    }));
+  }
+  const traj = getFormalTrajectory(gameId);
+  const declaredTotal = traj.assertions.length + traj.travelAssertions.length;
+  const armTraces = {};
+  for (const arm of OPTIN_DUAL_ARMS) {
+    const t = ownProp(armsInput, arm);
+    armTraces[arm] = isObjectRecord(t) ? t : null;
+  }
+  const gameErrors = [...sidecarErrors];
+  const touchPairs = {};
+  const touchArmValues = {};
+  for (const ta of traj.travelAssertions) {
+    const taId = ownProp(ta, 'id');
+    if (ownProp(ta, 'mode') !== 'touch') continue;
+    const minPx = ownProp(ta, 'minTravelPxPerArm');
+    const perArm = {};
+    for (const arm of OPTIN_DUAL_ARMS) {
+      const px = collectArmTravelPx(armTraces[arm], taId);
+      perArm[arm] = px;
+      if (px === null) gameErrors.push(`touch-travel-unmeasured:${taId}:${arm}`);
+      else if (typeof minPx === 'number' && Number.isFinite(minPx) && px < minPx) {
+        gameErrors.push(`touch-travel-below-min:${taId}:${arm}:${px}<${minPx}`);
+      }
+    }
+    touchArmValues[taId] = perArm;
+    const nativePx = perArm[OPTIN_DUAL_ARMS[0]];
+    const auditPx = perArm[OPTIN_DUAL_ARMS[1]];
+    if (nativePx !== null && auditPx !== null) {
+      touchPairs[taId] = { nativeTravelPx: nativePx, auditTravelPx: auditPx };
+    }
+  }
+  const armTravelForEval = (arm) => {
+    const map = {};
+    const trace = armTraces[arm];
+    for (const ta of traj.travelAssertions) {
+      const taId = ownProp(ta, 'id');
+      const mode = ownProp(ta, 'mode');
+      if (mode === 'js-scrollTop') {
+        const t = isObjectRecord(trace) ? ownProp(trace, 'travel') : undefined;
+        const measured = isObjectRecord(t) ? ownProp(t, taId) : undefined;
+        if (measured !== undefined) map[taId] = snapshotData(measured);
+      } else if (mode === 'touch') {
+        if (touchPairs[taId]) {
+          map[taId] = { nativeTravelPx: touchPairs[taId].nativeTravelPx, auditTravelPx: touchPairs[taId].auditTravelPx };
+        }
+      }
+    }
+    return map;
+  };
+  const arms = {};
+  const armErrorsCollected = [];
+  let armsPassed = 0;
+  let totalArmAssertions = 0;
+  let passedArmAssertions = 0;
+  let failedArmAssertions = 0;
+  const failedIds = new Set();
+  for (const arm of OPTIN_DUAL_ARMS) {
+    const trace = armTraces[arm];
+    const preflight = trace ? formalArmPreflightErrors(arm, trace, traj) : [`missing-trace:${arm}`];
+    if (trace) {
+      for (const ta of traj.travelAssertions) {
+        if (ownProp(ta, 'mode') !== 'touch') continue;
+        const taId = ownProp(ta, 'id');
+        const minPx = ownProp(ta, 'minTravelPxPerArm');
+        const px = collectArmTravelPx(trace, taId);
+        if (px === null) preflight.push(`touch-travel-unmeasured:${taId}:${arm}`);
+        else if (typeof minPx === 'number' && Number.isFinite(minPx) && px < minPx) {
+          preflight.push(`touch-travel-below-min:${taId}:${arm}:${px}<${minPx}`);
+        }
+      }
+    }
+    const travelMap = armTravelForEval(arm);
+    const runResult = buildFormalArmRunResult(trace || {}, travelMap);
+    let evaluation = null;
+    try {
+      evaluation = evaluateFormalAssertions(gameId, runResult);
+    } catch (err) {
+      preflight.push(`evaluate-threw:${arm}:${clipText(err, 300)}`);
+    }
+    if (evaluation) {
+      totalArmAssertions += evaluation.total;
+      passedArmAssertions += evaluation.passed;
+      failedArmAssertions += evaluation.failed;
+      for (const a of evaluation.assertions) if (a.ok !== true) failedIds.add(a.id);
+    } else {
+      totalArmAssertions += declaredTotal;
+      failedArmAssertions += declaredTotal;
+      for (const a of traj.assertions) failedIds.add(a.id);
+      for (const ta of traj.travelAssertions) failedIds.add(ta.id);
+    }
+    const armErrors = [...preflight];
+    if (evaluation && evaluation.ok !== true) {
+      for (const a of evaluation.assertions) {
+        if (a.ok !== true) {
+          armErrors.push(`assertion-failed:${arm}:${a.id}${Array.isArray(a.problems) && a.problems.length ? `:${a.problems[0]}` : ''}`);
+        }
+      }
+      for (const e of Array.isArray(evaluation.errors) ? evaluation.errors : []) armErrors.push(`evaluation-error:${arm}:${e}`);
+    }
+    if (!evaluation) armErrors.push(`evaluation-missing:${arm}`);
+    const armOk = evaluation !== null && evaluation.ok === true && preflight.length === 0;
+    if (armOk) armsPassed += 1;
+    armErrorsCollected.push(...armErrors);
+    arms[arm] = {
+      arm,
+      ok: armOk,
+      preflightErrors: preflight.slice(),
+      errors: armErrors.slice(),
+      evaluation: evaluation ? snapshotData(evaluation) : null,
+    };
+  }
+  const armsFailed = OPTIN_DUAL_ARMS.length - armsPassed;
+  const readbackArms = {};
+  const jsTravel = {};
+  for (const arm of OPTIN_DUAL_ARMS) {
+    const trace = armTraces[arm];
+    const domMissing = trace && Array.isArray(ownProp(trace, 'domReadbackMissingSteps')) ? ownProp(trace, 'domReadbackMissingSteps').slice() : null;
+    const seedFailed = trace && Array.isArray(ownProp(trace, 'seedReadbackFailedSteps')) ? ownProp(trace, 'seedReadbackFailedSteps').slice() : null;
+    readbackArms[arm] = {
+      domReadbackMissingSteps: domMissing,
+      seedReadbackFailedSteps: seedFailed,
+      seedReadbackPresent: trace ? isObjectRecord(ownProp(trace, 'seedReadback')) : false,
+      bootSeedReadbackPresent: trace ? isObjectRecord(ownProp(trace, 'bootSeedReadback')) : false,
+    };
+  }
+  for (const ta of traj.travelAssertions) {
+    if (ownProp(ta, 'mode') !== 'js-scrollTop') continue;
+    const taId = ownProp(ta, 'id');
+    const measuredArms = OPTIN_DUAL_ARMS.filter((arm) => {
+      const t = armTraces[arm] ? ownProp(armTraces[arm], 'travel') : null;
+      return isObjectRecord(t) && ownProp(t, taId) !== undefined;
+    });
+    jsTravel[taId] = { measuredArms };
+  }
+  const ok = sidecarErrors.length === 0 && gameErrors.length === 0 && armsFailed === 0;
+  const errors = [...new Set([...gameErrors, ...armErrorsCollected])];
+  return deepFreeze(snapshotData({
+    gameId,
+    trajectoryId: traj.id,
+    ok,
+    sidecarErrors: sidecarErrors.slice(),
+    errors,
+    arms,
+    stats: {
+      armsEvaluated: OPTIN_DUAL_ARMS.length,
+      armsPassed,
+      armsFailed,
+      totalArmAssertions,
+      passedArmAssertions,
+      failedArmAssertions,
+      failedAssertionIds: [...failedIds].sort(),
+    },
+    travel: {
+      touchArms: touchArmValues,
+      touchPairs,
+      jsScrollTop: jsTravel,
+    },
+    readback: { arms: readbackArms },
+    evaluationSchemaVersion: M2_FORMAL_EVALUATION_SCHEMA_VERSION,
+  }));
+}
+
+export function buildFormalEvaluationSection(gameResults, meta = {}) {
+  const games = Array.isArray(gameResults) ? gameResults.map((g) => snapshotData(g)) : [];
+  const passedIds = games.filter((g) => g && g.ok === true).map((g) => g.gameId);
+  const failedIds = games.filter((g) => !g || g.ok !== true).map((g) => (g ? g.gameId : null));
+  const stats = {
+    games: games.length,
+    passedGames: passedIds.length,
+    failedGames: failedIds.length,
+    passedGameIds: passedIds,
+    failedGameIds: failedIds,
+    armsEvaluated: 0,
+    armsPassed: 0,
+    armsFailed: 0,
+    totalArmAssertions: 0,
+    passedArmAssertions: 0,
+    failedArmAssertions: 0,
+    sidecarErrorGames: 0,
+    allPassed: false,
+  };
+  for (const game of games) {
+    if (!game) continue;
+    if (Array.isArray(game.sidecarErrors) && game.sidecarErrors.length > 0) stats.sidecarErrorGames += 1;
+    const arms = isObjectRecord(game.arms) ? game.arms : {};
+    for (const arm of OPTIN_DUAL_ARMS) {
+      const a = ownProp(arms, arm);
+      if (!a) continue;
+      if (a.evaluation) stats.armsEvaluated += 1;
+      if (a.ok === true) stats.armsPassed += 1;
+      else stats.armsFailed += 1;
+      if (a.evaluation) {
+        stats.totalArmAssertions += a.evaluation.total;
+        stats.passedArmAssertions += a.evaluation.passed;
+        stats.failedArmAssertions += a.evaluation.failed;
+      }
+    }
+  }
+  stats.allPassed = games.length > 0 && games.every((g) => g && g.ok === true)
+    && stats.armsFailed === 0 && stats.sidecarErrorGames === 0;
+  const metaObj = isObjectRecord(meta) ? meta : {};
+  return deepFreeze(snapshotData({
+    schemaVersion: LOCAL_DUAL_FORMAL_SCHEMA_VERSION,
+    mission: 'M384',
+    evaluator: 'tools/m2/formal-trajectories.mjs#evaluateFormalAssertions',
+    trajectorySource: FORMAL_TRAJECTORY_SOURCE,
+    evaluated: true,
+    ok: stats.allPassed === true,
+    stats,
+    games,
+    errors: Array.isArray(metaObj.errors) ? metaObj.errors.slice() : [],
+    generatedAt: typeof metaObj.generatedAt === 'string' ? metaObj.generatedAt : null,
+    note: 'M384：opt-in 双跑路径执行 M350 正式 P0 轨迹（clash-royale cr-60s-full-flow / boxhead boxhead-menu-and-hud），每臂逐步采集 snapshot probes + 直接 DOM readback + seed readback + M371 五通道 collector，并交 evaluateFormalAssertions 评估；缺 sidecar/断言/readback/seed/travel 测量或任一断言失败一律 fail-closed（ok=false），未测 touch 成对行程默认保持未测不判绿。非计时窗，不替代 M2 正式性能门。',
+  }));
+}
+
+export function renderFormalEvaluationMarkdown(formal) {
+  const f = isObjectRecord(formal) ? formal : {};
+  const lines = [];
+  lines.push('');
+  lines.push('## M2 正式 P0 断言评估（M384 / M350 evaluateFormalAssertions）');
+  lines.push('');
+  if (f.evaluated !== true) {
+    lines.push(`- 未评估：${String(f.reason || 'formal evaluation not run')}（fail-closed，不判绿）`);
+    lines.push('');
+    return lines.join('\n');
+  }
+  const stats = isObjectRecord(f.stats) ? f.stats : {};
+  lines.push(`- 评估器：\`${String(f.evaluator || '')}\`；schema：\`${String(f.schemaVersion || '')}\`；轨迹来源：\`${String(f.trajectorySource || '')}\``);
+  lines.push(`- 结果：**${f.ok === true ? '通过' : '未通过'}**（游戏 ${stats.passedGames ?? 0}/${stats.games ?? 0}；臂断言 ${stats.passedArmAssertions ?? 0}/${stats.totalArmAssertions ?? 0} 通过，${stats.failedArmAssertions ?? 0} 失败；sidecar 错误游戏 ${stats.sidecarErrorGames ?? 0}）`);
+  lines.push(`- 说明：${String(f.note || '')}`);
+  lines.push('');
+  for (const g of Array.isArray(f.games) ? f.games : []) {
+    lines.push(`### ${String(g.gameId)}（${String(g.trajectoryId || '-')}）`);
+    lines.push('');
+    lines.push(`- 结论：${g.ok === true ? '通过' : '未通过'}；失败断言：${Array.isArray(g.stats?.failedAssertionIds) && g.stats.failedAssertionIds.length ? g.stats.failedAssertionIds.join(', ') : '无'}`);
+    if (Array.isArray(g.sidecarErrors) && g.sidecarErrors.length) lines.push(`- sidecar 错误：${g.sidecarErrors.join('；')}`);
+    for (const arm of OPTIN_DUAL_ARMS) {
+      const a = g.arms && g.arms[arm];
+      if (!a) continue;
+      const ev = a.evaluation;
+      lines.push(`- ${arm}：${a.ok === true ? '通过' : '未通过'}${ev ? `（断言 ${ev.passed}/${ev.total} 通过，${ev.failed} 失败）` : '（无评估结果）'}`);
+      if (Array.isArray(ev?.assertions)) {
+        for (const item of ev.assertions) {
+          if (!item.ok) lines.push(`  - 失败断言 ${item.id}（${item.kind}）：${Array.isArray(item.problems) ? item.problems.slice(0, 3).join('；') : ''}`);
+        }
+      }
+      if (Array.isArray(a.preflightErrors) && a.preflightErrors.length) lines.push(`  - 前置检查：${a.preflightErrors.slice(0, 4).join('；')}`);
+    }
+    if (isObjectRecord(g.travel) && isObjectRecord(g.travel.jsScrollTop) && Object.keys(g.travel.jsScrollTop).length) {
+      for (const [id, info] of Object.entries(g.travel.jsScrollTop)) {
+        lines.push(`- JS 滚动轨迹 ${id}：已测臂 ${Array.isArray(info.measuredArms) && info.measuredArms.length ? info.measuredArms.join(', ') : '无'}`);
+      }
+    }
+    if (isObjectRecord(g.travel) && isObjectRecord(g.travel.touchArms) && Object.keys(g.travel.touchArms).length) {
+      for (const [id, perArm] of Object.entries(g.travel.touchArms)) {
+        const values = Object.entries(perArm).map(([arm, px]) => `${arm}=${px === null || px === undefined ? '未测' : px}`).join(', ');
+        lines.push(`- touch 行程 ${id}：${values}`);
+      }
+    }
+    lines.push('');
+  }
+  return lines.join('\n');
+}
+
+// ---------------------------------------------------------------------------
 // Report builders for fail-closed non-run states
 // ---------------------------------------------------------------------------
 
@@ -796,7 +2075,23 @@ function bundleInjectionFor(bundle, status) {
   };
 }
 
-function buildPendingReport({ games, generatedAt, environment, bundle }) {
+function formalNotEvaluatedSection(reason) {
+  const text = String(reason || 'formal evaluation not run');
+  return {
+    schemaVersion: LOCAL_DUAL_FORMAL_SCHEMA_VERSION,
+    mission: 'M384',
+    evaluator: 'tools/m2/formal-trajectories.mjs#evaluateFormalAssertions',
+    trajectorySource: FORMAL_TRAJECTORY_SOURCE,
+    evaluated: false,
+    ok: false,
+    reason: text,
+    stats: null,
+    games: [],
+    errors: [text],
+  };
+}
+
+function buildPendingReport({ games, generatedAt, environment, bundle, formalRequested = false }) {
   const reason = bundle && bundle.reason ? bundle.reason : 'no audit bundle supplied';
   return deepFreeze({
     schemaVersion: LOCAL_DUAL_RUN_SCHEMA_VERSION,
@@ -815,24 +2110,27 @@ function buildPendingReport({ games, generatedAt, environment, bundle }) {
     abbaOrder: OPTIN_DUAL_ARMS.slice(),
     freshContextPerArm: true,
     p0: null,
+    ...(formalRequested ? { formal: formalNotEvaluatedSection(`not evaluated: status=pending-integration (${reason})`) } : {}),
     environment: snapshotData(environment),
   });
 }
 
-function buildSlotUnavailableReport({ games, generatedAt, environment, bundle, slotHandle }) {
+function buildSlotUnavailableReport({ games, generatedAt, environment, bundle, slotHandle, formalRequested = false }) {
+  const reason = slotHandle && slotHandle.reason ? slotHandle.reason : 'browser slot unavailable';
   return deepFreeze({
     schemaVersion: LOCAL_DUAL_RUN_SCHEMA_VERSION,
     mission: 'M343',
     generatedAt,
     status: 'slot-unavailable',
     ok: false,
-    reason: slotHandle && slotHandle.reason ? slotHandle.reason : 'browser slot unavailable',
+    reason,
     games: games.slice(),
     bundleInjection: bundleInjectionFor(bundle, 'injected'),
     slot: summarizeSlotHandle(slotHandle),
     abbaOrder: OPTIN_DUAL_ARMS.slice(),
     freshContextPerArm: true,
     p0: null,
+    ...(formalRequested ? { formal: formalNotEvaluatedSection(`not evaluated: status=slot-unavailable (${reason})`) } : {}),
     environment: snapshotData(environment),
   });
 }
@@ -846,6 +2144,10 @@ export async function runLocalDualRun(options = {}) {
   const log = typeof ownProp(opts, 'log') === 'function' ? ownProp(opts, 'log') : () => {};
   const generatedAt = new Date().toISOString();
   const games = normalizeGameIds(ownProp(opts, 'games'), DEFAULT_GAMES);
+  const trajectorySource = resolveTrajectorySource(opts);
+  const injectedSpecsRaw = ownProp(opts, 'gameSpecs');
+  const requestedFormal = trajectorySource === FORMAL_TRAJECTORY_SOURCE
+    || (Array.isArray(injectedSpecsRaw) && injectedSpecsRaw.some(isFormalSpec));
   const outDirRaw = ownProp(opts, 'outDir');
   const outDir = outDirRaw ? resolveOutDir(outDirRaw) : null;
   const seedRaw = ownProp(opts, 'seed');
@@ -861,13 +2163,38 @@ export async function runLocalDualRun(options = {}) {
     timingMeasured: false,
     chromeLockHeld: false,
   };
+  if (requestedFormal) {
+    baseEnv.trajectorySource = FORMAL_TRAJECTORY_SOURCE;
+    baseEnv.formalAssertionsEvaluator = 'tools/m2/formal-trajectories.mjs#evaluateFormalAssertions';
+    baseEnv.measureTravel = ownProp(opts, 'measureTravel') !== false;
+  }
   const bundle = await resolveBundleSpec(opts, games);
   if (!bundle.ok) {
-    const report = buildPendingReport({ games, generatedAt, environment: baseEnv, bundle });
+    const report = buildPendingReport({ games, generatedAt, environment: baseEnv, bundle, formalRequested: requestedFormal });
     if (outDir) writeLocalDualOutputs(outDir, report, null);
     return report;
   }
   const specs = resolveGameSpecs(opts, games);
+  const seedOptionRaw = ownProp(opts, 'seed');
+  const measureTravelOpt = ownProp(opts, 'measureTravel') !== false;
+  const measureTouchTravelOpt = ownProp(opts, 'measureTouchTravel');
+  const formalByGame = new Map();
+  for (const spec of specs) {
+    const formal = trajectorySource === FORMAL_TRAJECTORY_SOURCE || isFormalSpec(spec);
+    if (!formal) continue;
+    if (!M2_FORMAL_PREFERRED_GAMES.includes(spec.id)) {
+      throw new Error(`Unsupported M2 formal trajectory game ${spec.id} (supported: ${M2_FORMAL_PREFERRED_GAMES.join(', ')})`);
+    }
+    const sidecar = validateFormalSpecSidecar(spec.id, spec);
+    formalByGame.set(spec.id, {
+      gameId: spec.id,
+      trajectoryId: sidecar.trajectoryId,
+      sidecarErrors: sidecar.errors.slice(),
+      travelPlan: buildFormalTravelPlan(spec.id, spec),
+      seedInfo: resolveFormalSeedScript(spec, seedOptionRaw),
+    });
+  }
+  const anyFormal = formalByGame.size > 0;
   const injected = ownProp(opts, 'browser') !== undefined ? ownProp(opts, 'browser') : ownProp(opts, 'driver');
   const hasInjectedBrowser = injected !== undefined && injected !== null;
   const isCallable = (value) => {
@@ -885,13 +2212,14 @@ export async function runLocalDualRun(options = {}) {
   let playwrightInfo = null;
   let runtimeEnv = { ...baseEnv };
   const rawTraces = [];
+  const formalGameResults = [];
   const bundleInjection = bundleInjectionFor(bundle, 'injected');
   try {
     if (!hasInjectedBrowser) {
       const teamDir = ownProp(opts, 'teamDir') || resolveMainCheckoutRoot(ownProp(opts, 'cwd') || process.cwd());
       if (!teamDir) {
         const report = buildSlotUnavailableReport({
-          games, generatedAt, environment: baseEnv, bundle,
+          games, generatedAt, environment: baseEnv, bundle, formalRequested: requestedFormal,
           slotHandle: { ok: false, owner: ownProp(opts, 'slotOwner') || SLOT_OWNER_DEFAULT, task: ownProp(opts, 'slotTask') || 'M343-optin-dual-run', reason: 'unable to locate main checkout .team/ (pass --team-dir or run from the repo)' },
         });
         if (outDir) writeLocalDualOutputs(outDir, report, null);
@@ -904,7 +2232,7 @@ export async function runLocalDualRun(options = {}) {
         pid: ownProp(opts, 'slotPid'),
       });
       if (!slotHandle.ok) {
-        const report = buildSlotUnavailableReport({ games, generatedAt, environment: baseEnv, bundle, slotHandle });
+        const report = buildSlotUnavailableReport({ games, generatedAt, environment: baseEnv, bundle, slotHandle, formalRequested: requestedFormal });
         if (outDir) writeLocalDualOutputs(outDir, report, null);
         return report;
       }
@@ -917,7 +2245,7 @@ export async function runLocalDualRun(options = {}) {
         pid: ownProp(slotCfg, 'pid'),
       });
       if (!slotHandle.ok) {
-        const report = buildSlotUnavailableReport({ games, generatedAt, environment: baseEnv, bundle, slotHandle });
+        const report = buildSlotUnavailableReport({ games, generatedAt, environment: baseEnv, bundle, slotHandle, formalRequested: requestedFormal });
         if (outDir) writeLocalDualOutputs(outDir, report, null);
         return report;
       }
@@ -989,12 +2317,33 @@ export async function runLocalDualRun(options = {}) {
     };
 
     for (const spec of specs) {
+      const formalInfo = formalByGame.get(spec.id) || null;
+      const gameTraces = [];
       for (const arm of OPTIN_DUAL_ARMS) {
         const profile = armProfile(arm);
         const payload = { ...payloadBase, bundleScript: profile.injectOptInBundle ? bundle.script : null };
+        if (formalInfo) {
+          payload.formalSeedScript = formalInfo.seedInfo.script;
+          payload.formalSeedScriptSource = formalInfo.seedInfo.source;
+          payload.formalHelperScript = buildFormalHelperScript();
+          payload.formalDomReadbackSpec = isObjectRecord(ownProp(spec, 'domReadbackSpec'))
+            ? snapshotData(ownProp(spec, 'domReadbackSpec'))
+            : null;
+        }
         let trace;
         try {
-          trace = await runTrajectoryArm({ browser, game: spec, arm, payload, log });
+          trace = formalInfo
+            ? await runFormalTrajectoryArm({
+              browser,
+              game: spec,
+              arm,
+              payload,
+              log,
+              travelPlan: formalInfo.travelPlan,
+              measureTravel: measureTravelOpt,
+              measureTouchTravel: measureTouchTravelOpt,
+            })
+            : await runTrajectoryArm({ browser, game: spec, arm, payload, log });
         } catch (err) {
           const message = clipText(err && err.stack ? err.stack : err, 800);
           const verdict = optinArmVerdict(arm, { installed: false, installError: message });
@@ -1025,12 +2374,43 @@ export async function runLocalDualRun(options = {}) {
             installError: verdict.installError,
             pageErrorCollector: buildOptinPageErrorCollectorMetadata(collectorOutcome),
           };
+          if (formalInfo) {
+            const stepNames = spec.steps.map((s) => (s && typeof s.name === 'string' ? s.name : null)).filter(Boolean);
+            trace.trajectorySource = FORMAL_TRAJECTORY_SOURCE;
+            trace.trajectoryId = formalInfo.trajectoryId;
+            trace.seedInitScriptSource = formalInfo.seedInfo.source;
+            trace.ready = { selector: spec.readySelector || null, ok: false, error: 'arm crashed' };
+            trace.bootSeedReadback = null;
+            trace.seedReadback = null;
+            trace.domReadbackMissingSteps = stepNames;
+            trace.seedReadbackFailedSteps = stepNames.slice();
+            trace.travel = {};
+            trace.travelPx = {};
+            trace.travelDiagnostics = { measured: {}, assertions: {}, touch: {} };
+          }
         }
         rawTraces.push(trace);
+        gameTraces.push(trace);
+      }
+      if (formalInfo) {
+        const arms = {};
+        for (const trace of gameTraces) arms[trace.arm] = trace;
+        formalGameResults.push(evaluateFormalDualGame({
+          gameId: spec.id,
+          spec,
+          sidecarErrors: formalInfo.sidecarErrors,
+          trajectoryId: formalInfo.trajectoryId,
+          arms,
+        }));
       }
     }
     runtimeEnv = {
       ...runtimeEnv,
+      ...(anyFormal ? {
+        trajectorySource: FORMAL_TRAJECTORY_SOURCE,
+        formalAssertionsEvaluator: 'tools/m2/formal-trajectories.mjs#evaluateFormalAssertions',
+        measureTravel: measureTravelOpt,
+      } : {}),
       bundleSource: bundle.source,
       eventTapVersion: EVENT_TAP_VERSION,
       snapshotVersion: SNAPSHOT_VERSION,
@@ -1061,6 +2441,9 @@ export async function runLocalDualRun(options = {}) {
     }
   }
 
+  const formalSection = formalGameResults.length > 0
+    ? buildFormalEvaluationSection(formalGameResults, { generatedAt })
+    : null;
   const p0 = buildOptInP0Section({
     rawTraces,
     games,
@@ -1070,22 +2453,24 @@ export async function runLocalDualRun(options = {}) {
     bundleInjection,
     generatedAt,
   });
+  const reportOk = p0.ok === true && (formalSection === null || formalSection.ok === true);
   const report = deepFreeze({
     schemaVersion: LOCAL_DUAL_RUN_SCHEMA_VERSION,
     mission: 'M343',
     generatedAt,
     status: 'completed',
-    ok: p0.ok === true,
+    ok: reportOk,
     games: games.slice(),
     bundleInjection,
     slot: slotStatus,
     abbaOrder: OPTIN_DUAL_ARMS.slice(),
     freshContextPerArm: true,
     p0,
+    ...(formalSection ? { formal: formalSection } : {}),
     environment: snapshotData(runtimeEnv),
   });
   if (outDir) writeLocalDualOutputs(outDir, report, { rawTraces });
-  log(`[local-dual-run] ok=${report.ok} p0Passed=${p0.stats.p0PassedGames}/${p0.stats.games} pageErrorsZero=${p0.stats.allPageErrorsZero} chromeLockHeld=false`);
+  log(`[local-dual-run] ok=${report.ok} p0Passed=${p0.stats.p0PassedGames}/${p0.stats.games} pageErrorsZero=${p0.stats.allPageErrorsZero}${formalSection ? ` formalOk=${formalSection.ok} formalPassedGames=${formalSection.stats.passedGames}/${formalSection.stats.games}` : ''} chromeLockHeld=false`);
   return report;
 }
 
@@ -1093,7 +2478,7 @@ export async function runLocalDualRun(options = {}) {
 // CLI
 // ---------------------------------------------------------------------------
 
-export const LOCAL_DUAL_RUN_USAGE = 'Usage: node tools/m2/local-dual-run.mjs [--games clash-royale,boxhead] [--out-dir out/m343-optin-dual-run] [--games-root <dir>] [--bundle-script <file>] [--ignore-rects] [--step-timeout-ms 20000] [--seed <n>] (default 1592594996) [--chrome <path>] [--team-dir <dir>] [--help]';
+export const LOCAL_DUAL_RUN_USAGE = 'Usage: node tools/m2/local-dual-run.mjs [--games clash-royale,boxhead] [--out-dir out/m343-optin-dual-run] [--games-root <dir>] [--bundle-script <file>] [--formal] [--trajectory-source m310|formal] [--no-travel] [--ignore-rects] [--step-timeout-ms 20000] [--seed <n>] (default 1592594996) [--chrome <path>] [--team-dir <dir>] [--help]';
 
 export function parseArgs(argv = process.argv.slice(2)) {
   const opts = {
@@ -1101,6 +2486,8 @@ export function parseArgs(argv = process.argv.slice(2)) {
     gamesRoot: undefined,
     outDir: DEFAULT_OUT_DIR,
     bundleScriptPath: undefined,
+    trajectorySource: M310_TRAJECTORY_SOURCE,
+    measureTravel: true,
     ignoreRects: false,
     stepTimeoutMs: DEFAULT_STEP_TIMEOUT_MS,
     seed: M2_FORMAL_SEED,
@@ -1123,6 +2510,14 @@ export function parseArgs(argv = process.argv.slice(2)) {
     else if (flag === '--games-root') opts.gamesRoot = path.resolve(take());
     else if (flag === '--out-dir') opts.outDir = path.resolve(take());
     else if (flag === '--bundle-script') opts.bundleScriptPath = path.resolve(take());
+    else if (flag === '--formal') opts.trajectorySource = FORMAL_TRAJECTORY_SOURCE;
+    else if (flag === '--trajectory-source') {
+      const value = take();
+      if (value !== M310_TRAJECTORY_SOURCE && value !== FORMAL_TRAJECTORY_SOURCE) {
+        throw new Error(`--trajectory-source must be '${M310_TRAJECTORY_SOURCE}' or '${FORMAL_TRAJECTORY_SOURCE}', got ${value}`);
+      }
+      opts.trajectorySource = value;
+    } else if (flag === '--no-travel') opts.measureTravel = false;
     else if (flag === '--ignore-rects') opts.ignoreRects = true;
     else if (flag === '--step-timeout-ms') {
       const value = Number(take());
@@ -1168,6 +2563,8 @@ if (process.argv[1] && path.resolve(process.argv[1]) === path.resolve(fileURLToP
         gamesRoot,
         outDir: opts.outDir,
         bundleScript,
+        trajectorySource: opts.trajectorySource,
+        measureTravel: opts.measureTravel,
         ignoreRects: opts.ignoreRects,
         stepTimeoutMs: opts.stepTimeoutMs,
         seed: opts.seed,
@@ -1175,12 +2572,20 @@ if (process.argv[1] && path.resolve(process.argv[1]) === path.resolve(fileURLToP
         teamDir: opts.teamDir,
         log: (line) => console.error(line),
       });
+      const formalSummary = report.formal
+        ? {
+          evaluated: report.formal.evaluated === true,
+          ok: report.formal.ok === true,
+          stats: report.formal.stats || null,
+        }
+        : null;
       console.log(JSON.stringify({
         status: report.status,
         ok: report.ok,
         outDir: opts.outDir,
         games: report.games,
         p0Passed: report.p0 ? report.p0.stats.p0PassedGames : null,
+        ...(formalSummary ? { formal: formalSummary } : {}),
         reason: report.reason || null,
       }, null, 2));
       if (report.status === 'pending-integration') process.exit(2);
