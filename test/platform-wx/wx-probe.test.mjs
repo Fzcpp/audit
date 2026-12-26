@@ -554,3 +554,49 @@ test('R3 parity: leading "/" and trailing-space/dot segments rejected in plan; w
   assert.equal('PROBE_FONT_PATH' in wxEntry, false);
   assert.equal('PROBE_FONT_PATH' in wxIndex, false);
 });
+
+test('M482: main-package --font-out games/** rejection (WX_BUILD_INVALID_FONT_PATH) stays intact beside subpackage font support', () => {
+  withTempDir('audit-wx-probe-m482-main-guard-', (tmp) => {
+    const isCode = (code) => (e) => e instanceof WxBuildError && e.code === code;
+    // 主包字体路径校验仍把整个 games/** 视为保留区；分包字体只能走专用的
+    // --subpackage-font 通道（wx-subpackage-font.test.mjs），既有负例零放宽。
+    for (const bad of [
+      'games/audit-smoke/fonts/ui.ttf',
+      'GAMES/audit-smoke/fonts/ui.ttf',
+      'games/Audit-Smoke/fonts/ui.ttf',
+      './games/audit-smoke/fonts/ui.ttf',
+      'games/audit-smoke/package.bin',
+      'games/audit-smoke/game.js',
+    ]) {
+      assert.throws(() => validateFontPath(bad), isCode('WX_BUILD_INVALID_FONT_PATH'), `validateFontPath(${bad})`);
+    }
+    const defaults = parseBuildWxArgs(['--synthetic']);
+    assert.equal(defaults.subpackageFontPath, null, '--subpackage-font defaults off');
+    assert.equal(defaults.subpackageFontSource, null);
+    assert.equal(defaults.subpackageProbeFont, null);
+
+    const outRel = 'out/keep';
+    const outAbs = path.join(tmp, outRel);
+    const first = buildWxPackage({ cwd: tmp, synthetic: true, gameId: 'audit-smoke', outDir: outRel });
+    assert.equal(first.gate.pass, true);
+    const beforeLauncher = fs.readFileSync(path.join(outAbs, 'game.js'), 'utf8');
+    const beforeBin = fs.readFileSync(path.join(outAbs, 'games', 'audit-smoke', 'package.bin'));
+    const fontHost = path.join(tmp, 'probe.ttf');
+    fs.writeFileSync(fontHost, Uint8Array.from([0x00, 0x01, 0x00, 0x00, 0x42]));
+    for (const extra of [
+      { fontSource: fontHost, fontPath: 'games/audit-smoke/fonts/ui.ttf' },
+      { fontSource: fontHost, fontPath: 'GAMES/audit-smoke/fonts/ui.ttf' },
+      { fontPath: 'games/audit-smoke/fonts/ui.ttf' },
+      { fontPath: 'games/audit-smoke/fonts/custom.ttf' },
+    ]) {
+      assert.throws(
+        () => buildWxPackage({ cwd: tmp, synthetic: true, gameId: 'audit-smoke', outDir: outRel, ...extra }),
+        isCode('WX_BUILD_INVALID_FONT_PATH'),
+        `main --font/--font-out must still reject games/**: ${JSON.stringify(extra)}`,
+      );
+      assert.equal(fs.readFileSync(path.join(outAbs, 'game.js'), 'utf8'), beforeLauncher);
+      assert.deepEqual(fs.readFileSync(path.join(outAbs, 'games', 'audit-smoke', 'package.bin')), beforeBin);
+      assert.equal(fs.existsSync(path.join(outAbs, 'games', 'audit-smoke', 'fonts')), false);
+    }
+  });
+});

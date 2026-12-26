@@ -26,6 +26,24 @@
 //   probe loadFont 行与 copiedAssets {kind:'font', source:'(generated:minimal)',
 //   dest, bytes} 记录；默认关闭，与 --font 互斥（冲突即报错），不依赖宿主字体、
 //   不提交二进制。wx.loadFont（L3/L4）是否接受该最小 TTF 属未证实待验。
+//   M482：`--subpackage-font <games/<id>/fonts/<name>.ttf>` 支持分包字体资产
+//   （docs/07 §7.1：子集 TTF 放各游戏分包根，`wx.loadFont("games/<id>/fonts/<name>.ttf")`
+//   必须在对应 loadSubpackage 成功之后调用）。目标只接受受控形态
+//   games/<id>/fonts/<name>.ttf（<id> 必须是本次构建已声明分包，<name> 为
+//   [A-Za-z0-9][A-Za-z0-9._-]*.ttf），字节来源恰好是 `--subpackage-font-source
+//   <host.ttf>`（拷入）或 `--subpackage-probe-font minimal`（构建期纯 JS 生成
+//   400 B 最小 TTF）之一；不提供 declared-only 预置模式（games/ 是已知生成目录，
+//   每次重建都会 clean，显式来源避免预置文件被静默删除）。launcher 仅在匹配
+//   分包的 loadSubpackage success 回调末调用 wx.loadFont(分包路径) 并输出
+//   `[audit-wx-build] probe subpackage loadFont family=<family> path=<p> name=<id>`
+//   （loadSubpackage fail / 未加载不调用；主包 --font/--probe-font 的 FONT_PATH /
+//   `probe loadFont family=` 行与 --font-out games/** 拒绝语义不变）。路径守卫在
+//   planWxBuild 写盘/clean 之前 fail-closed（WX_BUILD_INVALID_SUBPACKAGE_FONT_PATH /
+//   WX_BUILD_INVALID_SUBPACKAGE_FONT_SOURCE / WX_BUILD_INVALID_SUBPACKAGE_PROBE_FONT /
+//   WX_BUILD_INVALID_SUBPACKAGE_FONT_CONFLICT），copiedAssets 记录 {kind:'font',
+//   source, dest, bytes}，buildInfo.subpackageFont 记录 gameId/dest/source/bytes/
+//   sha256（生成式含 variant）。子包字体路径形态的 wx.loadFont 真实行为（L3/L4）
+//   不在本开关证明范围内（未证实待验）。
 // - 可选引擎 bundle：`--engine-entry <host.mjs>`（或 `--engine-bundle [<host.mjs>]`，
 //   默认入口 tools/wx-build/engine-entry.mjs）在 plan 阶段静态打包到主包
 //   shared/audit-engine.js；引擎入口/相对导入缺失、非相对导入、动态 import、
@@ -331,16 +349,14 @@ export function validateWorkersOption(workers) {
   throw new WxBuildError("options.workers must be a non-empty string or a non-empty array of non-empty strings; undefined/null/'' is omitted from game.json (an explicitly empty array [] is rejected, not silently dropped)", 'WX_BUILD_INVALID_WORKERS');
 }
 
-// R3 P2-1：资产目标路径必须与构建生成的包条目互斥（game.json /
-// project.config.json / game.js / wx-build.marker.json / games/**），否则
-// 拷入资产会静默覆盖启动器/清单/分包 AIR1 仍报 PASS；校验在 plan 阶段
-// （assertSafeOutDir/clean 之前），copy 与 declared-only 两模式共用。
-// 前导 '/' 显式拒绝（不再规范化吞掉，与 normalizeSubpackageRoot 同口径；
-// 运行时 wx-entry readPackageFile 的读侧规范化不受影响）。段级校验与
-// tools/wx-package-gate 的 normalizeSubpackageRoot 对齐：拒 '.'/'..' 段、
-// 空段、尾随空格/点段、Windows 保留设备名段与非法字符。反斜杠先经
-// toPosix 归一为 '/' 再逐段检查（故穿越段同样被拒）。
-function assertSafePackageRelPath(value, label, code) {
+// 段级安全守卫（R3 P2-1，与 assertSafePackageRelPath 共用）：前导 '/' 显式
+// 拒绝（不再规范化吞掉，与 normalizeSubpackageRoot 同口径；运行时 wx-entry
+// readPackageFile 的读侧规范化不受影响）。段级校验与 tools/wx-package-gate 的
+// normalizeSubpackageRoot 对齐：拒空/NUL、盘符/scheme、'.'/'..' 与空段、
+// 控制字符/非法字符、尾随空格/点段、Windows 保留设备名段；反斜杠先经
+// toPosix 归一为 '/' 再逐段检查（故穿越段同样被拒）。只做路径安全，不做
+// 保留目标判断（由调用方按资产类型追加）。
+function assertSafePackageSegments(value, label, code) {
   const raw = String(value);
   const fail = (why) => {
     throw new WxBuildError(`${label}: invalid package-relative path "${raw}" (${why})`, code);
@@ -358,6 +374,17 @@ function assertSafePackageRelPath(value, label, code) {
     if (seg.endsWith(' ') || seg.endsWith('.')) fail('segment has a trailing space or dot');
     if (/^(con|prn|aux|nul|com[1-9]|lpt[1-9])$/i.test(seg.split('.')[0])) fail('segment is a Windows reserved device name');
   }
+  return posix;
+}
+
+// R3 P2-1：资产目标路径必须与构建生成的包条目互斥（game.json /
+// project.config.json / game.js / wx-build.marker.json / games/** /
+// shared/**），否则拷入资产会静默覆盖启动器/清单/分包 AIR1 仍报 PASS；
+// 校验在 plan 阶段（assertSafeOutDir/clean 之前），copy 与 declared-only
+// 两模式共用。
+function assertSafePackageRelPath(value, label, code) {
+  const raw = String(value);
+  const posix = assertSafePackageSegments(value, label, code);
   const lower = posix.toLowerCase();
   if (
     lower === WX_BUILD_MARKER_FILE.toLowerCase()
@@ -366,7 +393,7 @@ function assertSafePackageRelPath(value, label, code) {
     || lower === 'shared'
     || lower.startsWith('shared/')
   ) {
-    fail('destination collides with a generated package entry (game.json / project.config.json / game.js / wx-build.marker.json / games/** / shared/**)');
+    throw new WxBuildError(`${label}: invalid package-relative path "${raw}" (destination collides with a generated package entry (game.json / project.config.json / game.js / wx-build.marker.json / games/** / shared/**))`, code);
   }
   return posix;
 }
@@ -389,6 +416,54 @@ export function validateFontPath(fontPath) {
     throw new WxBuildError(`options.fontPath must be a string package path, got "${String(fontPath)}"`, 'WX_BUILD_INVALID_FONT_PATH');
   }
   return assertSafePackageRelPath(fontPath, 'options.fontPath', 'WX_BUILD_INVALID_FONT_PATH');
+}
+
+// M482：分包字体目标路径（docs/07 §7.1）只接受受控形态：
+// games/<id>/fonts/<name>.ttf，其中 <id> 必须是本次构建已声明的分包
+// gameId（区分大小写的精确匹配），<name> 必须匹配
+// [A-Za-z0-9][A-Za-z0-9._-]*.ttf（小写 .ttf、无空格/额外目录、无前导符号）。
+// 段级安全守卫复用 assertSafePackageSegments（拒 '.'/'..'/空段/控制字符/
+// 非法字符/尾随空格或点/Windows 保留设备名/前导 '/' 或盘符 scheme）；这是
+// 分包资产，因此不套用主包 --font-out 的 games/** 保留拒绝，但形态本身与
+// 唯一 dest 校验仍排除 package.bin / game.js 等生成条目。校验在 planWxBuild
+// 写盘/clean 之前执行，非法值不创建输出目录也不触碰旧产物。
+export function validateSubpackageFontPath(subpackageFontPath, subpackageIds) {
+  if (subpackageFontPath === undefined || subpackageFontPath === null) return null;
+  const label = 'options.subpackageFontPath (--subpackage-font)';
+  if (typeof subpackageFontPath !== 'string') {
+    throw new WxBuildError(`${label} must be a string package path, got "${String(subpackageFontPath)}"`, 'WX_BUILD_INVALID_SUBPACKAGE_FONT_PATH');
+  }
+  const raw = subpackageFontPath;
+  const fail = (why) => {
+    throw new WxBuildError(`${label}: invalid subpackage font path "${raw}" (${why})`, 'WX_BUILD_INVALID_SUBPACKAGE_FONT_PATH');
+  };
+  if (!raw || raw.includes('\0')) fail('must be a non-empty relative path without NUL');
+  const posix = assertSafePackageSegments(raw, label, 'WX_BUILD_INVALID_SUBPACKAGE_FONT_PATH');
+  const segs = posix.split('/');
+  if (segs.length !== 4 || segs[0] !== 'games' || segs[2] !== 'fonts') {
+    fail('only games/<id>/fonts/<name>.ttf is accepted (docs/07 §7.1 subpackage font layout)');
+  }
+  const gameId = segs[1];
+  const ids = Array.isArray(subpackageIds) ? subpackageIds.map((id) => String(id)) : [];
+  if (!ids.includes(gameId)) {
+    fail(`subpackage id "${gameId}" is not a declared subpackage (declared: ${ids.length > 0 ? ids.join(', ') : 'none'})`);
+  }
+  if (!/^[A-Za-z0-9][A-Za-z0-9._-]*\.ttf$/.test(segs[3])) {
+    fail('file name must match [A-Za-z0-9][A-Za-z0-9._-]*.ttf (lowercase .ttf, no spaces, no extra directories)');
+  }
+  return posix;
+}
+
+// M482：分包生成式字体变体校验（当前仅 PROBE_FONT_VARIANTS：minimal）。
+export function validateSubpackageProbeFontOption(probeFont) {
+  if (probeFont === undefined || probeFont === null) return null;
+  if (typeof probeFont !== 'string' || !PROBE_FONT_VARIANTS.includes(probeFont)) {
+    throw new WxBuildError(
+      `options.subpackageProbeFont (--subpackage-probe-font) must be one of: ${PROBE_FONT_VARIANTS.join(', ')}; got "${String(probeFont)}"`,
+      'WX_BUILD_INVALID_SUBPACKAGE_PROBE_FONT',
+    );
+  }
+  return probeFont;
 }
 
 // M478：生成式探针字体开关。undefined/null（及 CLI 未传 --probe-font）即默认
@@ -419,6 +494,57 @@ function loadHostAssetBytes(hostPath, cwdAbs, label) {
 function resolvePackageDest(explicitDest, fallbackBase, label, code) {
   if (explicitDest === undefined || explicitDest === null || explicitDest === '') return fallbackBase;
   return assertSafePackageRelPath(explicitDest, label, code);
+}
+
+// M482：--subpackage-font 解析（plan 阶段）。目标路径必须通过受控形态守卫
+// （games/<id>/fonts/<name>.ttf 且 <id> 已声明）；字节来源恰好是
+// --subpackage-font-source（宿主文件拷入）或 --subpackage-probe-font minimal
+// （构建期纯 JS 生成）之一。两者都没有/同时给出/来源缺路径都在写盘与
+// clean 之前 fail-closed，非法输入不创建输出目录、旧产物原样保留。
+// 与主包 --font/--font-out 不同，这里不提供 declared-only 预置模式：
+// games/ 是 build-wx 的已知生成目录（WX_BUILD_KNOWN_GENERATED），每次重建都会
+// 被 clean；要求显式来源可避免预置文件被静默删除且 copiedAssets 永远有来源。
+function resolveSubpackageFontAsset(options, templates, cwdAbs) {
+  const hasPath = options.subpackageFontPath !== undefined && options.subpackageFontPath !== null;
+  const hasSource = options.subpackageFontSource !== undefined && options.subpackageFontSource !== null;
+  const hasProbe = options.subpackageProbeFont !== undefined && options.subpackageProbeFont !== null;
+  if (!hasPath && !hasSource && !hasProbe) return null;
+  if (!hasPath) {
+    const which = hasSource
+      ? 'options.subpackageFontSource (--subpackage-font-source)'
+      : 'options.subpackageProbeFont (--subpackage-probe-font)';
+    throw new WxBuildError(
+      `${which} requires options.subpackageFontPath (--subpackage-font <games/<id>/fonts/<name>.ttf>)`,
+      'WX_BUILD_INVALID_SUBPACKAGE_FONT_SOURCE',
+    );
+  }
+  const gameIds = templates.map((t) => t.gameId);
+  const dest = validateSubpackageFontPath(options.subpackageFontPath, gameIds);
+  const gameId = dest.split('/')[1];
+  if (hasSource && hasProbe) {
+    throw new WxBuildError(
+      'options.subpackageFontSource (--subpackage-font-source) cannot be combined with options.subpackageProbeFont (--subpackage-probe-font); use exactly one font source',
+      'WX_BUILD_INVALID_SUBPACKAGE_FONT_CONFLICT',
+    );
+  }
+  if (!hasSource && !hasProbe) {
+    throw new WxBuildError(
+      `options.subpackageFontPath (--subpackage-font) "${dest}" requires options.subpackageFontSource (--subpackage-font-source <host.ttf>) or options.subpackageProbeFont (--subpackage-probe-font ${PROBE_FONT_VARIANTS.join('/')})`,
+      'WX_BUILD_INVALID_SUBPACKAGE_FONT_SOURCE',
+    );
+  }
+  if (hasSource) {
+    if (typeof options.subpackageFontSource !== 'string' || !options.subpackageFontSource.trim()) {
+      throw new WxBuildError(
+        'options.subpackageFontSource (--subpackage-font-source) must be a non-empty host path',
+        'WX_BUILD_INVALID_SUBPACKAGE_FONT_SOURCE',
+      );
+    }
+    const { abs, bytes } = loadHostAssetBytes(options.subpackageFontSource, cwdAbs, 'options.subpackageFontSource (--subpackage-font-source)');
+    return { gameId, dest, sourcePath: abs, generated: null, bytes };
+  }
+  const variant = validateSubpackageProbeFontOption(options.subpackageProbeFont);
+  return { gameId, dest, sourcePath: null, generated: variant, bytes: buildProbeFont(variant) };
 }
 
 export function launcherGameJs(plan) {
@@ -460,6 +586,26 @@ export function launcherGameJs(plan) {
   for (const t of (plan && plan.templates ? plan.templates : [])) {
     roots[t.gameId] = `games/${t.gameId}`;
   }
+  // M482: subpackage font assets (docs/07 §7.1). One font per declared
+  // subpackage in the controlled games/<id>/fonts/<name>.ttf shape; the
+  // launcher only calls wx.loadFont(subpackage path) inside the matching
+  // loadSubpackage success callback. Absent -> no extra launcher lines so the
+  // existing M288/M425/M437/M444/M459/M468/M478 launcher output is unchanged.
+  const subpackageFonts = {};
+  if (plan && plan.subpackageFont !== undefined && plan.subpackageFont !== null) {
+    const sf = plan.subpackageFont;
+    const sfDest = sf && typeof sf.dest === 'string' ? sf.dest : null;
+    const sfGameId = sf && typeof sf.gameId === 'string' ? sf.gameId : null;
+    if (!sfDest || !sfGameId) {
+      throw new WxBuildError(`launcher: subpackageFont must carry a package dest and game id, got ${JSON.stringify(sf)}`, 'WX_BUILD_INVALID_SUBPACKAGE_FONT_PATH');
+    }
+    const cleanDest = validateSubpackageFontPath(sfDest, names);
+    if (!cleanDest || cleanDest.split('/')[1] !== sfGameId) {
+      throw new WxBuildError(`launcher: subpackageFont gameId "${sfGameId}" does not match package path "${sfDest}"`, 'WX_BUILD_INVALID_SUBPACKAGE_FONT_PATH');
+    }
+    subpackageFonts[sfGameId] = cleanDest;
+  }
+  const hasSubpackageFonts = Object.keys(subpackageFonts).length > 0;
   // M437：带引擎 bundle 时主包 launcher 先 require 共享引擎并完成 boot 预热，
   // 成功后才触发 loadSubpackage；无 bundle 时保持 M288 探针-only 启动器不变。
   // 真实 wx 宿主 game.js 是 CommonJS（require 可用），boot/require/export 失败
@@ -470,7 +616,7 @@ export function launcherGameJs(plan) {
     ? plan.engineBundle.dest
     : WX_BUILD_ENGINE_BUNDLE_PATH;
   const engineRequirePath = engineDest.startsWith('./') ? engineDest : `./${engineDest}`;
-  const subpackageLoadLines = (pad, withMountProbe) => [
+  const subpackageLoadLines = (pad, withMountProbe, withSubpackageFontProbe) => [
     `${pad}if (wxApi && typeof wxApi.loadSubpackage === 'function') {`,
     `${pad}  SUBPACKAGES.forEach(function (name) {`,
     `${pad}    wxApi.loadSubpackage({`,
@@ -479,6 +625,7 @@ export function launcherGameJs(plan) {
     `${pad}        console.log('[audit-wx-build] subpackage loaded: ' + name);`,
     ...(withMountProbe ? [`${pad}        runMountProbe(name);`] : []),
     `${pad}        runProbe(name);`,
+    ...(withSubpackageFontProbe ? [`${pad}        probeSubpackageFont(name);`] : []),
     `${pad}      },`,
     `${pad}      fail: function (error) {`,
     `${pad}        console.error('[audit-wx-build] subpackage load failed: ' + name, error);`,
@@ -491,7 +638,7 @@ export function launcherGameJs(plan) {
   ];
   const engineRuntimeLines = hasEngineBundle ? [
     '  function startSubpackages() {',
-    ...subpackageLoadLines('    ', true),
+    ...subpackageLoadLines('    ', true, hasSubpackageFonts),
     '  }',
     '  function engineNow() {',
     "    if (typeof performance !== 'undefined' && performance && typeof performance.now === 'function') {",
@@ -763,6 +910,28 @@ export function launcherGameJs(plan) {
     '  }',
     '  startEngineBoot();',
   ] : [];
+  // M482: subpackage font probe function is emitted only when a subpackage
+  // font asset is configured; it reads SUBPACKAGE_FONTS[name] and is invoked
+  // at the end of the matching loadSubpackage success callback (never on
+  // fail, never before the subpackage loaded). Log lines use the distinct
+  // "probe subpackage loadFont ..." shape so the main-package
+  // "probe loadFont family=<family>" line/regex stays untouched.
+  const subpackageFontProbeLines = hasSubpackageFonts ? [
+    '  function probeSubpackageFont(name) {',
+    '    try {',
+    '      var fontPath = SUBPACKAGE_FONTS[name];',
+    '      if (!fontPath) return;',
+    "      if (!wxApi || typeof wxApi.loadFont !== 'function') {",
+    "        probeLog('probe subpackage loadFont unavailable: ' + name + ' path=' + fontPath);",
+    '        return;',
+    '      }',
+    '      var family = wxApi.loadFont(fontPath);',
+    "      probeLog('probe subpackage loadFont family=' + (typeof family === 'string' && family ? family : (family === null ? 'null' : String(family))) + ' path=' + fontPath + ' name=' + name);",
+    '    } catch (e) {',
+    "      probeLog('probe subpackage loadFont error: ' + name + ' ' + (e && e.message ? e.message : String(e)));",
+    '    }',
+    '  }',
+  ] : [];
   return [
     '(function () {',
     "  'use strict';",
@@ -777,6 +946,7 @@ export function launcherGameJs(plan) {
     `  var ROOTS = ${JSON.stringify(roots)};`,
     `  var WASM_URLS = ${JSON.stringify(wasmUrls)};`,
     `  var FONT_PATH = ${JSON.stringify(fontPath)};`,
+    ...(hasSubpackageFonts ? [`  var SUBPACKAGE_FONTS = ${JSON.stringify(subpackageFonts)};`] : []),
     ...(hasEngineBundle ? [
       `  var ENGINE_BUNDLE_PATH = ${JSON.stringify(engineRequirePath)};`,
       "  var ENGINE_LOG_PREFIX = '[audit-wx-engine]';",
@@ -892,6 +1062,7 @@ export function launcherGameJs(plan) {
     "      probeLog('probe loadFont error: ' + (e && e.message ? e.message : String(e)));",
     '    }',
     '  }',
+    ...subpackageFontProbeLines,
     '  function probeCanvas2d() {',
     '    try {',
     "      if (!wxApi || typeof wxApi.createCanvas !== 'function') {",
@@ -913,7 +1084,7 @@ export function launcherGameJs(plan) {
     '    probeCanvas2d();',
     '  }',
     ...engineRuntimeLines,
-    ...(hasEngineBundle ? [] : subpackageLoadLines('  ')),
+    ...(hasEngineBundle ? [] : subpackageLoadLines('  ', false, hasSubpackageFonts)),
     '})();',
     '',
   ].join('\n');
@@ -1672,15 +1843,19 @@ export function planWxBuild(options = {}) {
         })()
       : null;
   const fontPath = fontAsset ? fontAsset.dest : (options.fontPath ? validateFontPath(options.fontPath) : null);
+  const subpackageFont = resolveSubpackageFontAsset(options, templates, cwdAbs);
+  const subpackageFontPath = subpackageFont ? subpackageFont.dest : null;
   const engineBundle = resolveEngineBundlePlan(options, cwdAbs);
   assertUniqueAssetDestinations([
     ...wasmAssets.map((asset, index) => ({ dest: asset.dest, label: `options.wasmUrl[${index}] (--wasm-out)` })),
     ...(fontPath ? [{ dest: fontPath, label: 'options.fontPath (--font-out)' }] : []),
+    ...(subpackageFontPath ? [{ dest: subpackageFontPath, label: 'options.subpackageFontPath (--subpackage-font)' }] : []),
     ...(engineBundle ? [{ dest: engineBundle.dest, label: 'shared engine bundle' }] : []),
   ]);
   const assetSources = [
     ...wasmAssets.filter((a) => a.sourcePath).map((a) => a.sourcePath),
     fontAsset ? fontAsset.sourcePath : null,
+    subpackageFont && subpackageFont.sourcePath ? subpackageFont.sourcePath : null,
     engineBundle ? engineBundle.entryAbs : null,
   ].filter(Boolean);
   assertSafeOutDir({
@@ -1700,6 +1875,8 @@ export function planWxBuild(options = {}) {
     fontPath,
     fontAsset,
     probeFont,
+    subpackageFontPath,
+    subpackageFont,
     engineBundle,
     templates,
     runGate: options.runGate !== false,
@@ -1791,6 +1968,22 @@ export function buildWxPackage(options = {}) {
       bytes: plan.fontAsset.bytes.byteLength,
     });
   }
+  // M482：分包字体写入对应分包目录 games/<id>/fonts/<name>.ttf，copiedAssets
+  // 与主包字体同形（kind:'font' + source/dest/bytes；生成式 source 记
+  // '(generated:<variant>)'，宿主拷入记相对 cwd 路径）；来源由 plan 阶段
+  // 强制给出（不支持 declared-only），故每次重建都会重写、不会被 clean 吞掉。
+  if (plan.subpackageFont) {
+    writeBytesFile(path.join(outDir, plan.subpackageFont.dest), plan.subpackageFont.bytes);
+    written.push(plan.subpackageFont.dest);
+    copiedAssets.push({
+      kind: 'font',
+      source: plan.subpackageFont.generated
+        ? `(generated:${plan.subpackageFont.generated})`
+        : toPosix(path.relative(path.resolve(options.cwd || process.cwd()), plan.subpackageFont.sourcePath)),
+      dest: plan.subpackageFont.dest,
+      bytes: plan.subpackageFont.bytes.byteLength,
+    });
+  }
   if (plan.engineBundle) {
     writeTextFile(path.join(outDir, plan.engineBundle.dest), plan.engineBundle.code);
     written.push(plan.engineBundle.dest);
@@ -1853,6 +2046,19 @@ export function buildWxPackage(options = {}) {
       sha256: crypto.createHash('sha256').update(plan.fontAsset.bytes).digest('hex'),
     };
   }
+  if (plan.subpackageFont) {
+    const sfSource = plan.subpackageFont.generated
+      ? `(generated:${plan.subpackageFont.generated})`
+      : toPosix(path.relative(path.resolve(options.cwd || process.cwd()), plan.subpackageFont.sourcePath));
+    buildInfo.subpackageFont = {
+      gameId: plan.subpackageFont.gameId,
+      dest: plan.subpackageFont.dest,
+      source: sfSource,
+      bytes: plan.subpackageFont.bytes.byteLength,
+      sha256: crypto.createHash('sha256').update(plan.subpackageFont.bytes).digest('hex'),
+    };
+    if (plan.subpackageFont.generated) buildInfo.subpackageFont.variant = plan.subpackageFont.generated;
+  }
 
   let gate = null;
   if (plan.runGate) {
@@ -1883,6 +2089,9 @@ export function parseBuildWxArgs(argv) {
     fontSource: null,
     fontPath: null,
     probeFont: null,
+    subpackageFontPath: null,
+    subpackageFontSource: null,
+    subpackageProbeFont: null,
     engineEntry: null,
     engineBundle: false,
   };
@@ -1921,7 +2130,7 @@ export function parseBuildWxArgs(argv) {
       options.engineEntry = value;
       continue;
     }
-    if (flag === '--ir' || flag === '--templates' || flag === '--out' || flag === '--game' || flag === '--appid' || flag === '--wasm' || flag === '--wasm-out' || flag === '--font' || flag === '--font-out' || flag === '--probe-font') {
+    if (flag === '--ir' || flag === '--templates' || flag === '--out' || flag === '--game' || flag === '--appid' || flag === '--wasm' || flag === '--wasm-out' || flag === '--font' || flag === '--font-out' || flag === '--probe-font' || flag === '--subpackage-font' || flag === '--subpackage-font-source' || flag === '--subpackage-probe-font') {
       let value;
       if (eq > 0 && arg.startsWith('--')) value = arg.slice(eq + 1);
       else { value = needValue(flag, i); i += 1; }
@@ -1956,6 +2165,15 @@ export function parseBuildWxArgs(argv) {
       } else if (flag === '--probe-font') {
         if (options.probeFont) throw new Error('option --probe-font may be specified only once');
         options.probeFont = value;
+      } else if (flag === '--subpackage-font') {
+        if (options.subpackageFontPath) throw new Error('option --subpackage-font may be specified only once');
+        options.subpackageFontPath = value;
+      } else if (flag === '--subpackage-font-source') {
+        if (options.subpackageFontSource) throw new Error('option --subpackage-font-source may be specified only once');
+        options.subpackageFontSource = value;
+      } else if (flag === '--subpackage-probe-font') {
+        if (options.subpackageProbeFont) throw new Error('option --subpackage-probe-font may be specified only once');
+        options.subpackageProbeFont = value;
       }
       continue;
     }
@@ -1963,6 +2181,20 @@ export function parseBuildWxArgs(argv) {
   }
   if (options.probeFont && options.fontSource) {
     throw new Error('option --probe-font cannot be combined with --font; use either the build-time generated probe font or a host font file');
+  }
+  // M482：分包字体选项组合在 CLI 解析期即给出 usage error（exit 2）；
+  // planWxBuild 对直接调用方再做同语义的 WxBuildError 校验（纵深防御）。
+  if (options.subpackageFontSource && options.subpackageProbeFont) {
+    throw new Error('option --subpackage-probe-font cannot be combined with --subpackage-font-source; use either a host font file or the build-time generated minimal font');
+  }
+  if (options.subpackageFontSource && !options.subpackageFontPath) {
+    throw new Error('option --subpackage-font-source requires --subpackage-font <games/<id>/fonts/<name>.ttf>');
+  }
+  if (options.subpackageProbeFont && !options.subpackageFontPath) {
+    throw new Error('option --subpackage-probe-font requires --subpackage-font <games/<id>/fonts/<name>.ttf>');
+  }
+  if (options.subpackageFontPath && !options.subpackageFontSource && !options.subpackageProbeFont) {
+    throw new Error('option --subpackage-font requires --subpackage-font-source <host.ttf> or --subpackage-probe-font minimal');
   }
   if (options.engineEntry && options.engineBundle !== false) {
     throw new Error('specify only one of --engine-entry and --engine-bundle');
@@ -1980,7 +2212,7 @@ export function parseBuildWxArgs(argv) {
 export function usageText() {
   return [
     'Usage:',
-    '  node tools/wx-build/build-wx.mjs --ir <path.air1> [--game <id>] [--out <dir>] [--appid <id>] [--wasm <host.wasm[.br]> [--wasm-out <pkg.wasm[.br]>]]... [--font <host.ttf> | --probe-font minimal] [--font-out <pkg.ttf>] [--engine-entry <host.mjs> | --engine-bundle [<host.mjs>]] [--force]',
+    '  node tools/wx-build/build-wx.mjs --ir <path.air1> [--game <id>] [--out <dir>] [--appid <id>] [--wasm <host.wasm[.br]> [--wasm-out <pkg.wasm[.br]>]]... [--font <host.ttf> | --probe-font minimal] [--font-out <pkg.ttf>] [--subpackage-font <games/<id>/fonts/<name>.ttf> (--subpackage-font-source <host.ttf> | --subpackage-probe-font minimal)] [--engine-entry <host.mjs> | --engine-bundle [<host.mjs>]] [--force]',
     '  node tools/wx-build/build-wx.mjs --templates <dir> [--out <dir>] [--force]',
     '  node tools/wx-build/build-wx.mjs --synthetic [--game <id>] [--out <dir>] [--force]',
     '',
@@ -2016,6 +2248,34 @@ export function usageText() {
     'exclusive. Whether wx.loadFont (L3 simulator / L4 device) accepts the',
     'generated minimal TTF is not proven by this switch (unverified; needs',
     'L3/L4).',
+    'Subpackage font (M482, docs/07 section 7.1): --subpackage-font',
+    '<games/<id>/fonts/<name>.ttf> places one font file inside a declared',
+    'subpackage directory. That is the only accepted package shape: the <id>',
+    'must match a subpackage game id declared by --ir/--templates/--synthetic,',
+    'and <name> must match [A-Za-z0-9][A-Za-z0-9._-]*.ttf (lowercase .ttf, no',
+    'spaces, no extra directories). Supply the bytes with exactly one of',
+    '--subpackage-font-source <host.ttf> (copied into the package) or',
+    '--subpackage-probe-font minimal (deterministically generates the same',
+    '400-byte minimal TTF as --probe-font minimal in pure JS, no host font).',
+    'The launcher calls wx.loadFont("games/<id>/fonts/<name>.ttf") only at the',
+    'end of the matching loadSubpackage success callback (never on failure and',
+    'never before the subpackage loaded) and logs "[audit-wx-build] probe',
+    'subpackage loadFont family=<family> path=<package-path> name=<id>"; the',
+    'main-package --font / --probe-font / FONT_PATH / "probe loadFont family="',
+    'line and the --font-out games/** rejection (WX_BUILD_INVALID_FONT_PATH) are',
+    'unchanged. There is no declared-only mode for --subpackage-font (games/',
+    'is cleaned on every rebuild, so an explicit source is required). Invalid',
+    'paths, unknown/non-declared subpackage ids, non-.ttf names, traversal,',
+    'reserved names and missing sources fail closed in planWxBuild before any',
+    'write (the out directory is not created and a previous build is left',
+    'untouched) with WX_BUILD_INVALID_SUBPACKAGE_FONT_PATH /',
+    'WX_BUILD_INVALID_SUBPACKAGE_FONT_SOURCE /',
+    'WX_BUILD_INVALID_SUBPACKAGE_PROBE_FONT /',
+    'WX_BUILD_INVALID_SUBPACKAGE_FONT_CONFLICT. copiedAssets records',
+    '{ kind: "font", source, dest, bytes } and buildInfo.subpackageFont records',
+    'gameId/dest/source/bytes/sha256 (generated variants also record variant).',
+    'Whether WeChat wx.loadFont (L3 simulator / L4 device) accepts a subpackage',
+    'package path is not proven by this switch (unverified; needs L3/L4).',
     'Package destinations reject ".." segments, leading "/" or drive/scheme',
     'prefixes, trailing-space/dot segments, Windows reserved device names,',
     'and reserved targets colliding with generated entries (game.json,',
@@ -2095,6 +2355,7 @@ export function usageText() {
     '  audit_font_shaper.wasm)',
     '  shared/audit-engine.js (only with --engine-entry/--engine-bundle)',
     '  games/<id>/package.bin (AIR1 bytes, uncompressed) + games/<id>/game.js',
+    '  games/<id>/fonts/<name>.ttf (only with --subpackage-font)',
     '  wx-build.marker.json (marks a directory as a wx-build output)',
     '',
     '--out safety: the target must not equal the working directory, be the',
@@ -2139,6 +2400,9 @@ export function runCli(argv, io = {}) {
       fontSource: opts.fontSource,
       fontPath: opts.fontPath,
       probeFont: opts.probeFont || undefined,
+      subpackageFontPath: opts.subpackageFontPath || undefined,
+      subpackageFontSource: opts.subpackageFontSource || undefined,
+      subpackageProbeFont: opts.subpackageProbeFont || undefined,
       engineEntry: opts.engineEntry || undefined,
       engineBundle: opts.engineBundle === false ? undefined : opts.engineBundle,
       outDir: opts.outDir || DEFAULT_OUT_DIR,
