@@ -1,0 +1,223 @@
+{
+  "schemaVersion": "audit-m1-official-golden-corpus/1",
+  "kind": "audit-m1-official-golden-corpus",
+  "goldenKind": "official-golden",
+  "goldenProvenance": "official-chrome",
+  "goldenSource": "official Chrome rendering the ORIGINAL built clash-royale game page (site: game.html + demo/game.js + ui/game.css + assets) at viewport 390x844 DPR1+DPR2 with seeded Math.random (1592594996), deterministic virtual rAF clock, explicit window.__game frozen state injection, init-time CSS animation/transition freeze and deterministic compositor flags (run-all-compositor-stages-before-draw, disable-new-content-rendering-timeout, disable-threaded-animation, disable-threaded-scrolling, disable-checker-imaging); output pixels come only from the original game DOM/Canvas (Three.js WebGL2 arena + DOM HUD/deck), not from the audit engine, not from typora, and NOT the mountIR synthetic preset scene (see corpus.json scenes[].mapping/differences)",
+  "corpusHash": "891540adecfccd85da2d681dbb1b73505ec3400cfbed5bd144e53165a3f14947",
+  "capturedAt": "2026-12-26T04:52:14.852Z",
+  "seed": 1592594996,
+  "viewport": {
+    "width": 390,
+    "height": 844
+  },
+  "dprs": [
+    1,
+    2
+  ],
+  "scenes": [
+    "battle",
+    "deck"
+  ],
+  "source": {
+    "game": "clash-royale",
+    "entry": "game.html",
+    "repoHead": "e75e363eb4ff01a8574707dbf6c0f57016a02f76",
+    "gameHtmlSha256": "a35a765b806be536f84bbbf2650f53ead3fc8192f6d67a28b57e757c55511097",
+    "gameJsSha256": "1463a088157277cbf330c2ae536671d8b77370fd2e83cae493d8c5bfcb2173f2",
+    "gameCssSha256": "bce952bdf74c3ca2698dc4a5dacbeb19788823b0e0e08ac2be2a6d4f823b9c68",
+    "glbCount": 29,
+    "iconCount": 29,
+    "servedFrom": "site"
+  },
+  "environmentFile": "environment.json",
+  "corpusFile": "corpus.json",
+  "hashesFile": "hashes.json",
+  "files": [
+    {
+      "path": "battle/dpr1/golden.png",
+      "sha256": "cf2d696a937f57f340c9cb2b9305f271419da4c43e9acbbb764ad4020efa1632",
+      "bytes": 304537
+    },
+    {
+      "path": "battle/dpr1/metadata.json",
+      "sha256": "97cb003aaeecc9aae07189308831ab75f2b80487aa7c718ccdb75f150a1dc21f",
+      "bytes": 69014
+    },
+    {
+      "path": "battle/dpr2/golden.png",
+      "sha256": "69b662c8bd95ea7a3f1f15e08548bb11b75e2e09177719715d523d858a7fa3fe",
+      "bytes": 982422
+    },
+    {
+      "path": "battle/dpr2/metadata.json",
+      "sha256": "fdd662b0c7aff2e96174ddd2705587687b6d0d730412715113607bfa69bc2433",
+      "bytes": 69022
+    },
+    {
+      "path": "corpus.json",
+      "sha256": "90a4e8f635fcadaeb42d0224e037f747945392cd66533fb794460bd04f8dde0d",
+      "bytes": 13815
+    },
+    {
+      "path": "deck/dpr1/golden.png",
+      "sha256": "08cc904dabdbe44721baa5c5d015032c536fa38696f8abd3d5e76ca77a4fa436",
+      "bytes": 235652
+    },
+    {
+      "path": "deck/dpr1/metadata.json",
+      "sha256": "c003902127e72d2b27e30a791d78712f3989aa6a9259e6d17caf99fac176564e",
+      "bytes": 251277
+    },
+    {
+      "path": "deck/dpr2/golden.png",
+      "sha256": "e6f99281ae4149b93bee54210846a75437c166aff96ea0f862c3f06837697f09",
+      "bytes": 686044
+    },
+    {
+      "path": "deck/dpr2/metadata.json",
+      "sha256": "fb0a548a116fdeb6c730e20ce7568317e08a155d273f563f704684e4e9561210",
+      "bytes": 251285
+    },
+    {
+      "path": "environment.json",
+      "sha256": "d8719ae05012afcbfb17f6bc78a7517ae2771968005e9fba91916d56caad236f",
+      "bytes": 2909
+    }
+  ],
+  "environmentFormalCheck": {
+    "ok": true,
+    "errors": [],
+    "warnings": [],
+    "derived": {
+      "chromeMajor": 159,
+      "osPlatform": "win32",
+      "gpuText": "ANGLE (AMD, AMD Radeon(TM) Graphics (0x00001638) Direct3D11 vs_5_0 ps_5_0, D3D11) WebKit WebGL Google Inc. (AMD) WebKit"
+    }
+  },
+  "generator": {
+    "tool": "tools/m1/official-golden-capture.mjs",
+    "schemaVersion": "audit-m1-official-golden-corpus/1",
+    "node": "v24.15.0",
+    "playwright": "1.65.2",
+    "chromeVersion": "159.0.8154.113",
+    "browserFlags": [
+      "--run-all-compositor-stages-before-draw",
+      "--disable-new-content-rendering-timeout",
+      "--disable-threaded-animation",
+      "--disable-threaded-scrolling",
+      "--disable-checker-imaging"
+    ],
+    "lockPollMs": 5000,
+    "lockMaxWaitMs": 900000
+  },
+  "run": {
+    "windowDeclaration": "本机 Windows Chrome headless 非独占参考窗实采（占 1 个 .team/slots slot、不持 .team/chrome.lock）；把原版 clash-royale 页面驱动到确定性冻结状态采集 official golden 语料，非正式计时窗（windowValid=false）。",
+    "windowValid": false,
+    "exclusiveWindow": false,
+    "chromeLockHeld": false,
+    "chromeLockTouched": false,
+    "slot": {
+      "lockName": "slot-audit-m335-official-golden-10608.lock",
+      "pid": 10608,
+      "acquiredAt": "2026-12-26T04:52:04.424Z",
+      "waitedMs": 1,
+      "activeSlotsBefore": [],
+      "activeSlotsAfter": [
+        "slot-audit-m335-official-golden-10608.lock"
+      ],
+      "chromeLockHeld": false,
+      "lockScope": "local-windows-.team/slots (non-exclusive deterministic reference capture)"
+    },
+    "cleanup": {
+      "chromeCountBefore": 0,
+      "chromeCountAfterClose": 0,
+      "browserClosed": true,
+      "slotRelease": {
+        "released": true,
+        "renamedTo": "released-slot-audit-m335-official-golden-10608.lock-1798260734850.lock",
+        "lockExistsAfterRelease": false
+      },
+      "chromeLockExistsAfterRun": false
+    },
+    "pageErrors": [],
+    "consoleErrors": [],
+    "badResponses": [],
+    "blockers": [],
+    "environmentCheck": {
+      "ok": true,
+      "errors": [],
+      "derived": {
+        "chromeMajor": 159,
+        "osPlatform": "win32",
+        "gpuText": "ANGLE (AMD, AMD Radeon(TM) Graphics (0x00001638) Direct3D11 vs_5_0 ps_5_0, D3D11) WebKit WebGL Google Inc. (AMD) WebKit"
+      }
+    },
+    "chromeExecutable": "C:/Program Files/Google/Chrome/Application/chrome.exe",
+    "browserVersion": "159.0.8154.113",
+    "browserFlags": [
+      "--run-all-compositor-stages-before-draw",
+      "--disable-new-content-rendering-timeout",
+      "--disable-threaded-animation",
+      "--disable-threaded-scrolling",
+      "--disable-checker-imaging"
+    ],
+    "modules": {
+      "playwright": "1.65.2"
+    },
+    "resolvedModulesFrom": "D:\\Projects2027\\lowpoly-game\\typora-wt-audit\\package.json",
+    "node": "v24.15.0",
+    "paths": {
+      "mainRoot": "D:/Projects2027/lowpoly-game",
+      "gameDir": "D:\\Projects2027\\lowpoly-game\\games\\clash-royale",
+      "siteDir": "D:\\Projects2027\\lowpoly-game\\games\\clash-royale\\site",
+      "outDir": "D:\\Projects2027\\lowpoly-game\\.tower\\worktrees\\wt-474\\audit\\out\\m474-official-golden"
+    },
+    "dprReadbacks": {
+      "1": {
+        "devicePixelRatio": 1,
+        "innerWidth": 390,
+        "innerHeight": 844,
+        "canvasBacking": {
+          "width": 390,
+          "height": 844
+        },
+        "canvasCss": {
+          "width": 390,
+          "height": 844
+        },
+        "rendererPixelRatio": 1,
+        "renderScale": 1
+      },
+      "2": {
+        "devicePixelRatio": 2,
+        "innerWidth": 390,
+        "innerHeight": 844,
+        "canvasBacking": {
+          "width": 682,
+          "height": 1477
+        },
+        "canvasCss": {
+          "width": 390,
+          "height": 844
+        },
+        "rendererPixelRatio": 1.75,
+        "renderScale": 1.7487
+      }
+    },
+    "captureDurationsMsObservationOnly": {
+      "total": 9439,
+      "perScene": {
+        "battle": {
+          "1": 4236,
+          "2": 1809
+        },
+        "deck": {
+          "1": 1627,
+          "2": 1765
+        }
+      },
+      "note": "wall-clock observations only; NOT a timing gate (capture is a deterministic reference run, windowValid=false)"
+    }
+  }
+}

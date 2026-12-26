@@ -1,0 +1,91 @@
+{
+  "os": {
+    "platform": "win32",
+    "arch": "x64"
+  },
+  "chrome": {
+    "version": "159.0.8154.113",
+    "headless": true
+  },
+  "gpu": {
+    "vendor": "WebKit",
+    "renderer": "WebKit WebGL",
+    "unmaskedVendor": "Google Inc. (AMD)",
+    "unmaskedRenderer": "ANGLE (AMD, AMD Radeon(TM) Graphics (0x00001638) Direct3D11 vs_5_0 ps_5_0, D3D11)"
+  },
+  "viewport": {
+    "width": 390,
+    "height": 844
+  },
+  "dprs": [
+    1,
+    2
+  ],
+  "fonts": [
+    {
+      "fontKey": "m335-clash-royale-css-fonts",
+      "families": {
+        "fontUi": "\"Microsoft YaHei UI\", \"Microsoft YaHei\", \"PingFang SC\", \"HarmonyOS Sans SC\", \"Noto Sans SC\", \"Segoe UI\", sans-serif",
+        "fontDisplay": "\"Bahnschrift\", \"DIN Alternate\", \"Arial Black\", \"Microsoft YaHei\", sans-serif",
+        "fontNum": "\"Bahnschrift\", \"DIN Alternate\", \"Roboto Condensed\", \"Arial Narrow\", \"Microsoft YaHei\", sans-serif"
+      },
+      "loadedFamilies": [],
+      "canvasAdvanceFingerprints": [
+        {
+          "key": "ui",
+          "font": "600 24px \"Microsoft YaHei UI\", \"Microsoft YaHei\", \"PingFang SC\", \"HarmonyOS Sans SC\", \"Noto Sans SC\", \"Segoe UI\", sans-serif",
+          "probe": "M335-font-fingerprint-0123456789iIl1 皇室战争",
+          "advance": 568.6406
+        },
+        {
+          "key": "num",
+          "font": "600 24px Bahnschrift, \"DIN Alternate\", \"Roboto Condensed\", \"Arial Narrow\", \"Microsoft YaHei\", sans-serif",
+          "probe": "M335-font-fingerprint-0123456789iIl1 皇室战争",
+          "advance": 499.7813
+        },
+        {
+          "key": "display",
+          "font": "600 24px Bahnschrift, \"DIN Alternate\", \"Arial Black\", \"Microsoft YaHei\", sans-serif",
+          "probe": "M335-font-fingerprint-0123456789iIl1 皇室战争",
+          "advance": 499.7813
+        }
+      ],
+      "source": "original games/clash-royale ui/game.css CSS stacks --font-ui/--font-display/--font-num + document.fonts + canvas measureText advance fingerprints (probe text M335-font-fingerprint-0123456789iIl1 + 皇室战争)"
+    }
+  ],
+  "dprReadbacks": {
+    "1": {
+      "devicePixelRatio": 1,
+      "innerWidth": 390,
+      "innerHeight": 844,
+      "canvasBacking": {
+        "width": 390,
+        "height": 844
+      },
+      "canvasCss": {
+        "width": 390,
+        "height": 844
+      },
+      "rendererPixelRatio": 1,
+      "renderScale": 1
+    },
+    "2": {
+      "devicePixelRatio": 2,
+      "innerWidth": 390,
+      "innerHeight": 844,
+      "canvasBacking": {
+        "width": 682,
+        "height": 1477
+      },
+      "canvasCss": {
+        "width": 390,
+        "height": 844
+      },
+      "rendererPixelRatio": 1.75,
+      "renderScale": 1.7487
+    }
+  },
+  "webgl2": true,
+  "userAgent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) HeadlessChrome/159.0.0.0 Safari/537.36",
+  "platform": "Win32"
+}
