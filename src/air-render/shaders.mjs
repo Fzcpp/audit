@@ -1,0 +1,444 @@
+/**
+ * air-render GLSL ES 3.00 着色器与实例字段语义说明（WebGL2-only，预乘 alpha 输出）。
+ *
+ * 顶点布局（严格来自 air-contracts/instance-layout.mjs）：
+ * - aQuadPos (loc 0, vec2, divisor 0)：单位 quad，取值 0..1。
+ * - aPosSize (loc 1)：实例矩形 [x, y, w, h]，逻辑 CSS px（左上角 + 宽高）。
+ * - aMatLoc1 (loc 2)：2D 仿射线性部分 [a, b, c, d]。
+ * - aMatLoc2 (loc 3)：[tx, ty, originX, originY]；tx/ty 为 CSS px 平移，originX/originY 为
+ *   相对盒左上角的局部变换原点（CSS px）。screen = pos.xy + origin + M*(local - origin) + t。
+ * - aRadius (loc 4)：[rTL, rTR, rBR, rBL] 四角圆角半径（CSS px）。
+ * - aColor (loc 5)：非预乘 RGBA 0..1。BOX 为填充色，纹理/字形/SVG/图层类为 tint 乘色，
+ *   outer/inset shadow 模式下为阴影颜色；渐变颜色与 alpha 完全来自 gradTable stops。
+ * - aParams (loc 6)：契约固定 [kind, texOrAtlasPage, auxHandle, flags]。
+ * - aExtra (loc 7)：按模式复用（见 EXTRA_SLOTS）：
+ *     BOX 普通：[borderWidth, 0, 0, 0]
+ *     OUTER_SHADOW / INSET_SHADOW（由 flags 位触发，kind 通常取 BOX）：
+ *       [blur, spread, offsetX, offsetY]（单位均为 CSS px；阴影色取 aColor）
+ *     LINEAR_GRAD：[angleDeg, stopBase, stopCount, borderWidth]
+ *       angleDeg 为 CSS 角度（0deg 向上、90deg 向右、180deg 向下）；stopBase/stopCount 为
+ *       gradTable 中的 stop 索引与数量；borderWidth 可选描边宽度（CSS px）。
+ *     RADIAL_GRAD：[rx, ry, centerX, centerY]（rx/ry 为椭圆半径 CSS px，centerX/centerY 为
+ *       相对盒中心的偏移 CSS px）；其 stopBase 存 aUVRect.x、stopCount 存 aUVRect.y。
+ *     纹理类：保留未用。
+ * - aBorderColor (loc 8)：非预乘 RGBA 描边色（用于 BOX / LINEAR_GRAD border ring）。
+ * - aClipRect (loc 9)：[x, y, w, h] 屏幕逻辑 CSS px；宽 w（第 3 分量）< 0 表示不裁剪
+ *   （第 4 分量 < 0 同样视为禁用哨兵）；启用时矩形外片元直接 discard。
+ * - aUVRect (loc 10)：纹理 UV 范围 [u0, v0, u1, v1]（RADIAL_GRAD 例外见上）。
+ *
+ * gradTable（注入的 1D 数据纹理，以 height=1 的 TEXTURE_2D RGBA32F 实现，NEAREST）：
+ * - 采样器 uGradTable 绑定在纹理单元 TEXTURE_UNIT_GRAD（1），主纹理 uTexture 在 TEXTURE_UNIT_MAIN（0）。
+ * - 每个 stop 占连续 2 个 texel（8 个 float，非预乘存储）：
+ *     texel (2*s, 0)   = [r, g, b, a]（非预乘 RGBA 0..1）
+ *     texel (2*s + 1,0)= [pos, 0, 0, 0]（归一化位置 0..1）
+ *   stopBase 为 stop 序号 s（不是 texel 序号）；shader 内用 texelFetch 精确读取并在预乘空间插值。
+ * - 单个渐变实例最多读取 MAX_STOPS（64）个 stops。
+ *
+ * Uniforms：uViewport (vec2，逻辑 CSS px 视口宽高)、uDpr (float，设备像素比)、
+ * uTexture (sampler2D)、uGradTable (sampler2D)。全部片元分支统一输出预乘 alpha，配合
+ * blendFunc(ONE, ONE_MINUS_SRC_ALPHA) 使用。
+ *
+ * aParams.w 标志位（INSTANCE_FLAGS，仅使用低 6 位 0..5，高位保留给扩展）：
+ *   bit0 (1)  OUTER_SHADOW   外阴影：aExtra=[blur, spread, offsetX, offsetY]，矩形为未外扩元素盒。
+ *   bit1 (2)  INSET_SHADOW   内阴影：aExtra 同上，矩形为未外扩元素盒。
+ *   bit2 (4)  ALPHA_FROM_R   任意纹理类按 R8 覆盖度采样：texel 取 vec4(1,1,1,texel.r)。
+ *   bit3 (8)  GRADIENT_REPEAT 渐变 t 使用 fract 重复而非 clamp。
+ *   bit4 (16) UV_FLIP_Y      纹理 UV 垂直翻转。
+ *   bit5 (32) GLYPH_RGBA     GLYPH 使用 RGBA 纹理；未设置时 GLYPH 默认按 R8 取 .r 作为覆盖度
+ *                            （M514 air-font R8 图集约定）。TEXTURE_QUAD 仍走普通 RGBA 采样。
+ * 注意：style-contract 的 STYLE_U32.FLAGS 是通用 u32 位掩码，消费者不得把原始 style flags 直接写进
+ * aParams.w（位 0/1 会与阴影标志冲突）；请使用 createInstanceFields({ shadow, flags })、
+ * resolveShadowEncoding 或 sanitizeInstanceFlags 生成标志。
+ */
+
+import {
+  QUAD_ATTRIB,
+  INSTANCE_ATTRIBS,
+  RENDER_KIND,
+} from '../air-contracts/instance-layout.mjs';
+
+export const TEXTURE_UNIT_MAIN = 0;
+export const TEXTURE_UNIT_GRAD = 1;
+
+export const INSTANCE_FLAGS = Object.freeze({
+  NONE: 0,
+  OUTER_SHADOW: 1,
+  INSET_SHADOW: 2,
+  ALPHA_FROM_R: 4,
+  GRADIENT_REPEAT: 8,
+  UV_FLIP_Y: 16,
+  GLYPH_RGBA: 32,
+});
+
+export const INSTANCE_FLAGS_KNOWN_MASK = 0x3f;
+
+export const GRADIENT_TABLE_LAYOUT = Object.freeze({
+  TEXELS_PER_STOP: 2,
+  FLOATS_PER_STOP: 8,
+  MAX_STOPS: 64,
+  INTERNAL_FORMAT: 'RGBA32F',
+});
+
+export const EXTRA_SLOTS = Object.freeze({
+  borderWidth: 0,
+  shadowBlur: 0,
+  shadowSpread: 1,
+  shadowOffsetX: 2,
+  shadowOffsetY: 3,
+  linearAngle: 0,
+  linearStopBase: 1,
+  linearStopCount: 2,
+  linearBorderWidth: 3,
+  radialRx: 0,
+  radialRy: 1,
+  radialCenterX: 2,
+  radialCenterY: 3,
+  radialStopBaseInUV: 0,
+  radialStopCountInUV: 1,
+});
+
+function glslVecType(size) {
+  if (size === 2) return 'vec2';
+  if (size === 3) return 'vec3';
+  return 'vec4';
+}
+
+const ATTRIBUTE_DECLS = [
+  `layout(location = ${QUAD_ATTRIB.location}) in ${glslVecType(QUAD_ATTRIB.size)} ${QUAD_ATTRIB.name};`,
+  ...INSTANCE_ATTRIBS.map((a) => `layout(location = ${a.location}) in ${glslVecType(a.size)} ${a.name};`),
+].join('\n');
+
+export const MAIN_VERTEX_SHADER = [
+  '#version 300 es',
+  'precision highp float;',
+  'precision highp int;',
+  ATTRIBUTE_DECLS,
+  'uniform vec2 uViewport;',
+  'uniform float uDpr;',
+  'out vec2 vLocalPx;',
+  'out vec2 vHalfSizePx;',
+  'out vec2 vScreenPos;',
+  'out vec2 vQuadUv;',
+  'flat out vec4 vSizePx;',
+  'flat out vec4 vRadius;',
+  'flat out vec4 vColor;',
+  'flat out vec4 vParams;',
+  'flat out vec4 vExtra;',
+  'flat out vec4 vBorderColor;',
+  'flat out vec4 vClipRect;',
+  'flat out vec4 vUVRect;',
+  'void main() {',
+  '  int flags = int(aParams.w + 0.5);',
+  '  vec2 size = aPosSize.zw;',
+  '  vec2 halfSize = size * 0.5;',
+  '  vec2 origin = aMatLoc2.zw;',
+  '  float expand = 0.0;',
+  `  if ((flags & ${INSTANCE_FLAGS.OUTER_SHADOW}) != 0) {`,
+  '    expand = max(aExtra.x, 0.0) * 1.5 + abs(aExtra.y) + length(aExtra.zw) + 1.0;',
+  '  }',
+  '  vec2 localPoint = (aQuadPos - 0.5) * (size + vec2(2.0 * expand)) + halfSize;',
+  '  vec2 rel = localPoint - origin;',
+  '  vec2 affine = vec2(',
+  '    aMatLoc1.x * rel.x + aMatLoc1.z * rel.y,',
+  '    aMatLoc1.y * rel.x + aMatLoc1.w * rel.y',
+  '  );',
+  '  vec2 screenPos = aPosSize.xy + origin + affine + aMatLoc2.xy;',
+  '  vec2 vp = max(uViewport, vec2(1.0));',
+  '  gl_Position = vec4(screenPos.x / vp.x * 2.0 - 1.0, 1.0 - screenPos.y / vp.y * 2.0, 0.0, 1.0);',
+  '  vLocalPx = (localPoint - halfSize) * uDpr;',
+  '  vHalfSizePx = halfSize * uDpr;',
+  '  vSizePx = vec4(size * uDpr, 0.0, 0.0);',
+  '  vScreenPos = screenPos;',
+  '  vQuadUv = aQuadPos;',
+  '  vRadius = aRadius;',
+  '  vColor = aColor;',
+  '  vParams = aParams;',
+  '  vExtra = aExtra;',
+  '  vBorderColor = aBorderColor;',
+  '  vClipRect = aClipRect;',
+  '  vUVRect = aUVRect;',
+  '}',
+].join('\n');
+
+export const MAIN_FRAGMENT_SHADER = [
+  '#version 300 es',
+  'precision highp float;',
+  'precision highp int;',
+  'uniform highp sampler2D uTexture;',
+  'uniform highp sampler2D uGradTable;',
+  'uniform float uDpr;',
+  'in vec2 vLocalPx;',
+  'in vec2 vHalfSizePx;',
+  'in vec2 vScreenPos;',
+  'in vec2 vQuadUv;',
+  'flat in vec4 vSizePx;',
+  'flat in vec4 vRadius;',
+  'flat in vec4 vColor;',
+  'flat in vec4 vParams;',
+  'flat in vec4 vExtra;',
+  'flat in vec4 vBorderColor;',
+  'flat in vec4 vClipRect;',
+  'flat in vec4 vUVRect;',
+  'out vec4 outColor;',
+  `const int KIND_SOLID = ${RENDER_KIND.BOX};`,
+  `const int KIND_BOX = ${RENDER_KIND.BOX};`,
+  `const int KIND_LINEAR_GRAD = ${RENDER_KIND.LINEAR_GRAD};`,
+  `const int KIND_RADIAL_GRAD = ${RENDER_KIND.RADIAL_GRAD};`,
+  `const int KIND_TEXTURE_QUAD = ${RENDER_KIND.TEXTURE_QUAD};`,
+  `const int KIND_GLYPH = ${RENDER_KIND.GLYPH};`,
+  `const int KIND_ART_TEXT_QUAD = ${RENDER_KIND.ART_TEXT_QUAD};`,
+  `const int KIND_SVG_QUAD = ${RENDER_KIND.SVG_QUAD};`,
+  `const int KIND_BACKDROP_BLUR = ${RENDER_KIND.BACKDROP_BLUR};`,
+  `const int KIND_LAYER_QUAD = ${RENDER_KIND.LAYER_QUAD};`,
+  `const int FLAG_OUTER_SHADOW = ${INSTANCE_FLAGS.OUTER_SHADOW};`,
+  `const int FLAG_INSET_SHADOW = ${INSTANCE_FLAGS.INSET_SHADOW};`,
+  `const int FLAG_ALPHA_FROM_R = ${INSTANCE_FLAGS.ALPHA_FROM_R};`,
+  `const int FLAG_GRADIENT_REPEAT = ${INSTANCE_FLAGS.GRADIENT_REPEAT};`,
+  `const int FLAG_UV_FLIP_Y = ${INSTANCE_FLAGS.UV_FLIP_Y};`,
+  `const int FLAG_GLYPH_RGBA = ${INSTANCE_FLAGS.GLYPH_RGBA};`,
+  `const int MAX_GRADIENT_STOPS = ${GRADIENT_TABLE_LAYOUT.MAX_STOPS};`,
+  'float cornerRadiusAt(vec2 p, vec4 r) {',
+  '  if (p.x < 0.0) {',
+  '    return p.y < 0.0 ? r.x : r.w;',
+  '  }',
+  '  return p.y < 0.0 ? r.y : r.z;',
+  '}',
+  'float sdRoundedBox(vec2 p, vec2 b, vec4 radii) {',
+  '  vec2 hb = max(b, vec2(0.0));',
+  '  float r = min(max(cornerRadiusAt(p, radii), 0.0), min(hb.x, hb.y));',
+  '  vec2 q = abs(p) - hb + vec2(r);',
+  '  return length(max(q, vec2(0.0))) + min(max(q.x, q.y), 0.0) - r;',
+  '}',
+  'float boxCoverage(vec2 p, vec2 halfSize, vec4 radii) {',
+  '  return clamp(0.5 - sdRoundedBox(p, halfSize, radii), 0.0, 1.0);',
+  '}',
+  '// erfc approximation (Abramowitz & Stegun 7.1.26, |err| < 1.5e-7).',
+  'float erfcApprox(float x) {',
+  '  float ax = abs(x);',
+  '  float t = 1.0 / (1.0 + 0.3275911 * ax);',
+  '  float poly = t * (0.254829592 + t * (-0.284496736 + t * (1.421413741 + t * (-1.453152027 + t * 1.061405429))));',
+  '  float y = poly * exp(-ax * ax);',
+  '  return x >= 0.0 ? y : 2.0 - y;',
+  '}',
+  '// Gaussian tail 1 - CDF(d / sigma); sigma = blur / 2 (supports up to +-3 sigma).',
+  'float gaussianTail(float d, float sigma) {',
+  '  if (sigma <= 0.05) {',
+  '    return clamp(0.5 - d, 0.0, 1.0);',
+  '  }',
+  '  return 0.5 * erfcApprox(d / (sigma * 1.41421356237));',
+  '}',
+  'vec4 toPremul(vec4 c) {',
+  '  return vec4(c.rgb * c.a, c.a);',
+  '}',
+  'vec4 fetchStopColor(int stopIndex) {',
+  '  return texelFetch(uGradTable, ivec2(stopIndex * 2, 0), 0);',
+  '}',
+  'float fetchStopPos(int stopIndex) {',
+  '  return texelFetch(uGradTable, ivec2(stopIndex * 2 + 1, 0), 0).x;',
+  '}',
+  'vec4 sampleGradientPremul(float t, int stopBase, int stopCount) {',
+  '  int count = clamp(stopCount, 1, MAX_GRADIENT_STOPS);',
+  '  if (count <= 1) {',
+  '    return toPremul(fetchStopColor(stopBase));',
+  '  }',
+  '  int lastIndex = stopBase + count - 1;',
+  '  vec4 c0 = fetchStopColor(stopBase);',
+  '  float p0 = fetchStopPos(stopBase);',
+  '  if (t <= p0) {',
+  '    return toPremul(c0);',
+  '  }',
+  '  vec4 fallbackPremul = toPremul(fetchStopColor(lastIndex));',
+  '  for (int i = 1; i < MAX_GRADIENT_STOPS; i++) {',
+  '    if (i >= count) {',
+  '      break;',
+  '    }',
+  '    int idx = stopBase + i;',
+  '    vec4 ci = fetchStopColor(idx);',
+  '    float pi = fetchStopPos(idx);',
+  '    if (t <= pi) {',
+  '      float f = pi > p0 ? clamp((t - p0) / (pi - p0), 0.0, 1.0) : 0.0;',
+  '      return mix(toPremul(c0), toPremul(ci), f);',
+  '    }',
+  '    c0 = ci;',
+  '    p0 = pi;',
+  '  }',
+  '  return fallbackPremul;',
+  '}',
+  'vec4 combineFillAndBorder(vec4 unitPremulFill, float covOuter, float covInner, float borderW, vec4 bCol) {',
+  '  if (borderW <= 0.0 || bCol.a <= 0.0) {',
+  '    return unitPremulFill * covOuter;',
+  '  }',
+  '  float ringCov = clamp(covOuter - covInner, 0.0, 1.0);',
+  '  float ringA = bCol.a * ringCov;',
+  '  vec4 ringPremul = vec4(bCol.rgb * ringA, ringA);',
+  '  vec4 fillPart = (unitPremulFill * covInner) * (1.0 - ringA);',
+  '  return ringPremul + fillPart;',
+  '}',
+  'void main() {',
+  '  if (vClipRect.z >= 0.0 && vClipRect.w >= 0.0) {',
+  '    if (vScreenPos.x < vClipRect.x || vScreenPos.y < vClipRect.y ||',
+  '        vScreenPos.x > vClipRect.x + vClipRect.z || vScreenPos.y > vClipRect.y + vClipRect.w) {',
+  '      discard;',
+  '    }',
+  '  }',
+  '  int kind = int(vParams.x + 0.5);',
+  '  int flags = int(vParams.w + 0.5);',
+  '  vec4 radiiPx = vRadius * uDpr;',
+  '  if ((flags & FLAG_OUTER_SHADOW) != 0) {',
+  '    float blurPx = max(vExtra.x * uDpr, 0.0);',
+  '    float spreadPx = vExtra.y * uDpr;',
+  '    vec2 offsetPx = vExtra.zw * uDpr;',
+  '    vec2 b = max(vHalfSizePx + vec2(spreadPx), vec2(0.0));',
+  '    float d = sdRoundedBox(vLocalPx - offsetPx, b, max(radiiPx + vec4(spreadPx), vec4(0.0)));',
+  '    float sigma = blurPx * 0.5;',
+  '    float shadowMask = gaussianTail(d, sigma);',
+  '    float interior = boxCoverage(vLocalPx, vHalfSizePx, radiiPx);',
+  '    shadowMask *= (1.0 - interior);',
+  '    float a = vColor.a * shadowMask;',
+  '    if (a <= 0.0) {',
+  '      discard;',
+  '    }',
+  '    outColor = vec4(vColor.rgb * a, a);',
+  '    return;',
+  '  }',
+  '  if ((flags & FLAG_INSET_SHADOW) != 0) {',
+  '    float blurPx = max(vExtra.x * uDpr, 0.0);',
+  '    float spreadPx = vExtra.y * uDpr;',
+  '    vec2 offsetPx = vExtra.zw * uDpr;',
+  '    vec2 b = max(vHalfSizePx - vec2(spreadPx), vec2(0.0));',
+  '    float dHollow = sdRoundedBox(vLocalPx - offsetPx, b, max(radiiPx - vec4(spreadPx), vec4(0.0)));',
+  '    float insideCov = boxCoverage(vLocalPx, vHalfSizePx, radiiPx);',
+  '    float sigma = blurPx * 0.5;',
+  '    float shadowMask = (1.0 - gaussianTail(dHollow, sigma)) * insideCov;',
+  '    float a = vColor.a * shadowMask;',
+  '    if (a <= 0.0) {',
+  '      discard;',
+  '    }',
+  '    outColor = vec4(vColor.rgb * a, a);',
+  '    return;',
+  '  }',
+  '  if (kind == KIND_SOLID || kind == KIND_BOX) {',
+  '    float borderW = max(vExtra.x * uDpr, 0.0);',
+  '    float covOuter = clamp(0.5 - sdRoundedBox(vLocalPx, vHalfSizePx, radiiPx), 0.0, 1.0);',
+  '    float covInner = covOuter;',
+  '    if (borderW > 0.0) {',
+  '      vec2 bIn = max(vHalfSizePx - vec2(borderW), vec2(0.0));',
+  '      float dIn = sdRoundedBox(vLocalPx, bIn, max(radiiPx - vec4(borderW), vec4(0.0)));',
+  '      covInner = clamp(0.5 - dIn, 0.0, 1.0);',
+  '    }',
+  '    vec4 outC = combineFillAndBorder(toPremul(vColor), covOuter, covInner, borderW, vBorderColor);',
+  '    if (outC.a <= 0.0) {',
+  '      discard;',
+  '    }',
+  '    outColor = outC;',
+  '    return;',
+  '  }',
+  '  if (kind == KIND_LINEAR_GRAD) {',
+  '    float angleRad = radians(vExtra.x);',
+  '    vec2 dir = vec2(sin(angleRad), -cos(angleRad));',
+  '    vec2 sizePx = vHalfSizePx * 2.0;',
+  '    float len = max(abs(sizePx.x * dir.x) + abs(sizePx.y * dir.y), 0.0001);',
+  '    float t = dot(vLocalPx, dir) / len + 0.5;',
+  '    if ((flags & FLAG_GRADIENT_REPEAT) != 0) {',
+  '      t = fract(t);',
+  '    } else {',
+  '      t = clamp(t, 0.0, 1.0);',
+  '    }',
+  '    vec4 gradPremul = sampleGradientPremul(t, int(vExtra.y + 0.5), int(vExtra.z + 0.5));',
+  '    float borderW = max(vExtra.w * uDpr, 0.0);',
+  '    float covOuter = clamp(0.5 - sdRoundedBox(vLocalPx, vHalfSizePx, radiiPx), 0.0, 1.0);',
+  '    float covInner = covOuter;',
+  '    if (borderW > 0.0) {',
+  '      vec2 bIn = max(vHalfSizePx - vec2(borderW), vec2(0.0));',
+  '      float dIn = sdRoundedBox(vLocalPx, bIn, max(radiiPx - vec4(borderW), vec4(0.0)));',
+  '      covInner = clamp(0.5 - dIn, 0.0, 1.0);',
+  '    }',
+  '    vec4 outC = combineFillAndBorder(gradPremul, covOuter, covInner, borderW, vBorderColor);',
+  '    if (outC.a <= 0.0) {',
+  '      discard;',
+  '    }',
+  '    outColor = outC;',
+  '    return;',
+  '  }',
+  '  if (kind == KIND_RADIAL_GRAD) {',
+  '    vec2 localCss = vLocalPx / max(uDpr, 0.0001);',
+  '    vec2 center = vExtra.zw;',
+  '    vec2 radii = max(vExtra.xy, vec2(0.0001));',
+  '    float t = length((localCss - center) / radii);',
+  '    if ((flags & FLAG_GRADIENT_REPEAT) != 0) {',
+  '      t = fract(t);',
+  '    } else {',
+  '      t = clamp(t, 0.0, 1.0);',
+  '    }',
+  '    vec4 gradPremul = sampleGradientPremul(t, int(vUVRect.x + 0.5), int(vUVRect.y + 0.5));',
+  '    float covOuter = clamp(0.5 - sdRoundedBox(vLocalPx, vHalfSizePx, radiiPx), 0.0, 1.0);',
+  '    vec4 outC = gradPremul * covOuter;',
+  '    if (outC.a <= 0.0) {',
+  '      discard;',
+  '    }',
+  '    outColor = outC;',
+  '    return;',
+  '  }',
+  '  if (kind == KIND_TEXTURE_QUAD || kind == KIND_GLYPH || kind == KIND_ART_TEXT_QUAD ||',
+  '      kind == KIND_SVG_QUAD || kind == KIND_LAYER_QUAD || kind == KIND_BACKDROP_BLUR) {',
+  '    vec2 uvCoord = ((flags & FLAG_UV_FLIP_Y) != 0) ? vec2(vQuadUv.x, 1.0 - vQuadUv.y) : vQuadUv;',
+  '    vec2 uv = mix(vUVRect.xy, vUVRect.zw, uvCoord);',
+  '    vec4 texel = texture(uTexture, uv);',
+  '    bool coverageFromR = (flags & FLAG_ALPHA_FROM_R) != 0 || (kind == KIND_GLYPH && (flags & FLAG_GLYPH_RGBA) == 0);',
+  '    if (coverageFromR) {',
+  '      texel = vec4(1.0, 1.0, 1.0, texel.r);',
+  '    }',
+  '    vec4 combined = texel * vColor;',
+  '    float covOuter = clamp(0.5 - sdRoundedBox(vLocalPx, vHalfSizePx, radiiPx), 0.0, 1.0);',
+  '    vec4 outC = toPremul(combined) * covOuter;',
+  '    if (outC.a <= 0.0) {',
+  '      discard;',
+  '    }',
+  '    outColor = outC;',
+  '    return;',
+  '  }',
+  '  discard;',
+  '}',
+].join('\n');
+
+export const INSTANCE_VERTEX_SHADER = MAIN_VERTEX_SHADER;
+export const INSTANCE_FRAGMENT_SHADER = MAIN_FRAGMENT_SHADER;
+export const VERTEX_SHADER = MAIN_VERTEX_SHADER;
+export const FRAGMENT_SHADER = MAIN_FRAGMENT_SHADER;
+export const MAIN_SHADER_SOURCES = Object.freeze({
+  vertex: MAIN_VERTEX_SHADER,
+  fragment: MAIN_FRAGMENT_SHADER,
+  vertexSource: MAIN_VERTEX_SHADER,
+  fragmentSource: MAIN_FRAGMENT_SHADER,
+});
+export const SHADER_SOURCES = MAIN_SHADER_SOURCES;
+
+export const FULLSCREEN_VERTEX_SHADER = [
+  '#version 300 es',
+  'precision highp float;',
+  'out vec2 vUv;',
+  'void main() {',
+  '  vec2 p = vec2(float((gl_VertexID << 1) & 2), float(gl_VertexID & 2));',
+  '  vUv = p;',
+  '  gl_Position = vec4(p * 2.0 - 1.0, 0.0, 1.0);',
+  '}',
+].join('\n');
+
+export const FULLSCREEN_FRAGMENT_SHADER = [
+  '#version 300 es',
+  'precision highp float;',
+  'uniform highp sampler2D uTexture;',
+  'in vec2 vUv;',
+  'out vec4 outColor;',
+  'void main() {',
+  '  outColor = texture(uTexture, vUv);',
+  '}',
+].join('\n');
+
+export const FULLSCREEN_PASS_VERTEX_SHADER = FULLSCREEN_VERTEX_SHADER;
+export const FULLSCREEN_PASS_FRAGMENT_SHADER = FULLSCREEN_FRAGMENT_SHADER;
+export const FULLSCREEN_SHADER_SOURCES = Object.freeze({
+  vertex: FULLSCREEN_VERTEX_SHADER,
+  fragment: FULLSCREEN_FRAGMENT_SHADER,
+});
+export const FULLSCREEN_PASS_SOURCES = FULLSCREEN_SHADER_SOURCES;

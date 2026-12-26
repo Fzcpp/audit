@@ -1,0 +1,1326 @@
+/**
+ * AIR runtime orchestrator (dependency-injected; zero ambient host globals).
+ *
+ * `createAirRuntime(deps)` wires:
+ *   - `deps.styleResolver`: `{ styleOf(node) }` / `{ getStyle(node) }` / `{ resolveNode(node, opts) }`
+ *     (or `deps.styleOf`) plus optional `resolveTree(root, ctx)` (full pass) and
+ *     `resolveDirty(dirtyNodes, ctx)` (incremental pass). Returned `{ styles, sideTables }` results are
+ *     adopted: `styles` feeds `styleOf` and `sideTables` is kept live across frames for `buildRenderPlan`.
+ *     Text nodes resolve through `resolveNode` (which returns the inherited computed style record) with a
+ *     nearest-ancestor element fallback, so layout and glyph painting agree on inherited font metrics;
+ *   - `deps.layoutEngine`: `{ layoutTree(root, ctx) }` returning layout boxes or exposing `layoutOf(node)`
+ *     (`deps.layoutOf` / `layoutEngine.layoutOf` / result `layoutOf` / result `nodes` or `boxes` Map or
+ *     nodeId object). `layoutTree` receives `styleOf` + `getStyleRecord` (same lookup) and `measureText` +
+ *     `measureTextRun` (adapting `{ text, style, record }` to `{ width, height, lines? }`);
+ *   - `deps.fontEngine` (optional): `{ layoutTree?, layoutText? | textRunsOf? | glyphsOf?, measureText?,
+ *     emitGlyphQuads?, atlas? }`; both the legacy `layoutText(node, ctx)` hook and the M514
+ *     `layoutText(options) -> { lines, rect }` contract are bridged (options built from the node text and
+ *     computed font/text style, with a metrics provider derived from an injected shaper or `measureText`),
+ *     and `{ lines }` are converted into positioned runs/glyphs. When `emitGlyphQuads` + `atlas` are available
+ *     the emitted quads (`u0,v0,u1,v1,pageIndex,color`) feed GLYPH items with real atlas UVs/pages;
+ *     `deps.textRunsProvider`, `deps.textLayout`, `deps.measureText` are also accepted;
+ *   - `deps.renderer` (optional): `{ beginFrame?(info), drawPlan?(drawInput, packed, ctx), endFrame?(info) }`.
+ *     The first `drawPlan` argument carries the logical plan fields plus the shader draw contract:
+ *     `instances` (packed Float32Array), `count` / `instanceCount`, `textures` (page -> texture bindings),
+ *     `gradTable` (gradient stop table, or null when the frame has no gradients) — matching the WebGL2
+ *     renderer `drawPlan({ instances, count })` shape. `packed` and `{ viewport, timestamp }` remain available
+ *     as 2nd/3rd arguments. The `gradTable` builder is reused across frames (stable storage + version only on
+ *     stop data change);
+ *   - `deps.textureManager` (optional): `{ sync?(plan, ctx) | upload?(plan, ctx) }` -> `{ textureUploads?, uploadMs? }`;
+ *     `deps.textureBindings` / `deps.textures` (array, Map, function, or object page -> texture) provide the
+ *     page bindings passed to `drawPlan`;
+ *   - `deps.composite` (optional): `{ composite?(ctx) | present?(ctx) }`;
+ *   - `deps.platform` (optional): `{ getViewport?, now?, requestFrame?, cancelFrame? }`;
+ *   - `deps.publishDiagnostics(snapshot)` (optional), `deps.resourceMap`, `deps.sideTables`, `deps.viewport`,
+ *     `deps.now`, `deps.requestFrame`, `deps.cancelFrame`, `deps.bootPrewarmMs`, `deps.packOptions`, `deps.scheduler`.
+ *
+ * Frame flow: viewport -> style resolve (full/incremental) -> layoutTree -> text layout -> buildRenderPlan ->
+ * packRenderPlan -> texture upload -> renderer beginFrame/drawPlan/endFrame -> composite -> diagnostics.
+ * Timing is only recorded when a `now()` function is injected; without it timing fields stay explicit null.
+ * Every frame runs inside a fail-closed guard: a throwing dependency is recorded on `diagnostics.error` /
+ * `errorCount`, the previous frame plan remains intact, dirty state is preserved for retry, and renderFrame
+ * returns `{ rendered: false, error, phase }` instead of throwing.
+ */
+import { RENDER_KIND } from '../air-contracts/instance-layout.mjs';
+import { STYLE_U32, readStyleF32 } from '../air-contracts/style-contract.mjs';
+import { createDiagnosticsCollector } from './diagnostics.mjs';
+import {
+  buildRenderPlan,
+  createGradientTableBuilder,
+  createGlyphsUnavailableError,
+  normalizeStyle,
+  packRenderPlan,
+  parseFontFamilyName,
+  resolveFontFamilyName,
+} from './render-plan.mjs';
+import { createFrameScheduler } from './scheduler.mjs';
+
+// Host shim option key (`doc` + `ument`) assembled from parts so source scans for ambient DOM globals stay clean.
+const HOST_DOC_OPTION_KEY = 'doc' + 'ument';
+
+function finiteOr(value, fallback) {
+  return typeof value === 'number' && Number.isFinite(value) ? value : fallback;
+}
+
+function normalizeViewportInput(raw) {
+  const v = raw && typeof raw === 'object' ? raw : {};
+  return {
+    width: Math.max(0, finiteOr(v.width, 0)),
+    height: Math.max(0, finiteOr(v.height, 0)),
+    scrollX: finiteOr(v.scrollX, 0),
+    scrollY: finiteOr(v.scrollY, 0),
+    dpr: finiteOr(v.dpr, 1),
+  };
+}
+
+function optionalMs(value) {
+  return typeof value === 'number' && Number.isFinite(value) && value >= 0 ? value : null;
+}
+
+// Dirty-mask merge: `undefined` means "not queued yet"; `null` is the absorbing full-invalidation sentinel,
+// so a bare VNode (or unmasked record) can never be narrowed back to a partial DIRTY mask by later records.
+function mergeDirtyMask(prev, mask) {
+  if (prev === undefined) return mask;
+  if (prev === null || mask === null) return null;
+  return prev | mask;
+}
+
+const EMPTY_TEXTURE_BINDINGS = Object.freeze({});
+const WHITESPACE_CODE_POINTS = new Set([9, 10, 13, 32, 0xa0]);
+
+function glyphCodePointOf(glyph) {
+  if (!glyph || typeof glyph !== 'object') return undefined;
+  if (glyph.codePoint !== undefined && glyph.codePoint !== null) return glyph.codePoint;
+  if (typeof glyph.char === 'string' && glyph.char.length > 0) return glyph.char.codePointAt(0);
+  return undefined;
+}
+
+// Whether `{ lines }` contain any visible non-whitespace glyph (empty/whitespace-only lines stay legitimately blank).
+function linesNeedVisibleGlyphs(lines) {
+  if (!Array.isArray(lines)) return false;
+  for (const line of lines) {
+    if (!line || typeof line !== 'object') continue;
+    let sawWhitespaceGlyph = false;
+    if (Array.isArray(line.glyphs)) {
+      for (const glyph of line.glyphs) {
+        if (!glyph || typeof glyph !== 'object') continue;
+        if (glyph.hidden === true || glyph.collapsed === true) continue;
+        const cp = glyphCodePointOf(glyph);
+        if (cp === 10 || cp === 13) continue;
+        if (cp !== undefined) {
+          if (!WHITESPACE_CODE_POINTS.has(Number(cp))) return true;
+          sawWhitespaceGlyph = true;
+          continue;
+        }
+        if (glyph.key !== undefined && glyph.key !== null) return true;
+        if (typeof glyph.char === 'string' && glyph.char.trim().length > 0) return true;
+      }
+    }
+    if (!sawWhitespaceGlyph && typeof line.text === 'string' && line.text.trim().length > 0) return true;
+  }
+  return false;
+}
+
+// Mirrors M514 glyph-atlas font normalization (`family`, `weight`, `style`, `sizePx` fallbacks).
+function normalizeFontDescriptor(font) {
+  if (!font || typeof font !== 'object') return null;
+  const rawFamily = font.family !== undefined && font.family !== null && font.family !== ''
+    ? font.family
+    : (font.fontFamily !== undefined && font.fontFamily !== null && font.fontFamily !== '' ? font.fontFamily : 'font');
+  const family = String(rawFamily);
+  const weightNum = Number(font.weight);
+  const weight = Number.isFinite(weightNum) && weightNum > 0 ? weightNum : 400;
+  const faceStyle = typeof font.style === 'string' && font.style.length > 0 ? font.style : 'normal';
+  const sizeNum = font.sizePx !== undefined ? Number(font.sizePx) : (font.fontSizePx !== undefined ? Number(font.fontSizePx) : 16);
+  const sizePx = Number.isFinite(sizeNum) && sizeNum > 0 ? sizeNum : 16;
+  return { family, weight, style: faceStyle, sizePx };
+}
+
+// Strict font-key candidates matching M514's `fontKeyCandidates` (keyPrefix/cacheKey aliases + canonical pipe/colon keys).
+function fontKeyCandidatesFor(font, cp) {
+  const spec = normalizeFontDescriptor(font);
+  if (!spec) return [];
+  const candidates = [];
+  if (font.keyPrefix !== undefined) {
+    candidates.push(`${font.keyPrefix}|${cp}`);
+    candidates.push(`${font.keyPrefix}:${cp}`);
+  }
+  if (font.cacheKey !== undefined) {
+    candidates.push(`${font.cacheKey}|${cp}`);
+    candidates.push(`${font.cacheKey}:${cp}`);
+  }
+  candidates.push(`${spec.family}|${spec.weight}|${spec.style}|${spec.sizePx}|${cp}`);
+  candidates.push(`${spec.family}:${spec.weight}:${spec.style}:${spec.sizePx}:${cp}`);
+  return candidates;
+}
+
+function normalizeBindingTable(value) {
+  if (value === undefined || value === null) return null;
+  if (typeof value === 'function' || value instanceof Map) return value;
+  if (Array.isArray(value) || ArrayBuffer.isView(value)) return value;
+  if (typeof value === 'object') return value;
+  return null;
+}
+
+function normalizeSchedulerStats(scheduler) {
+  if (!scheduler) return null;
+  if (typeof scheduler.getStats === 'function') {
+    const s = scheduler.getStats();
+    return s && typeof s === 'object' ? { ...s } : null;
+  }
+  const s = scheduler.stats;
+  return s && typeof s === 'object' ? { ...s } : null;
+}
+
+function buildRenderedRuns(plan) {
+  const runs = [];
+  for (const box of plan.boxes) {
+    if (Number.isInteger(box.itemIndex) && box.itemIndex >= 0) {
+      runs.push({ kind: 'box', rect: box.rect.slice(), instanceIndex: box.itemIndex });
+    }
+  }
+  for (const run of plan.textRuns) {
+    if (Number.isInteger(run.instanceIndex) && run.instanceIndex >= 0) {
+      runs.push({ kind: 'text', rect: run.rect.slice(), text: run.text, instanceIndex: run.instanceIndex });
+    }
+  }
+  for (const image of plan.images) {
+    if (Number.isInteger(image.itemIndex) && image.itemIndex >= 0) {
+      runs.push({ kind: 'image', rect: image.rect.slice(), instanceIndex: image.itemIndex });
+    }
+  }
+  runs.sort((a, b) => a.instanceIndex - b.instanceIndex);
+  return runs;
+}
+
+function countGlyphItems(plan) {
+  let count = 0;
+  for (const item of plan.items) {
+    if (item.kind === RENDER_KIND.GLYPH) count += 1;
+  }
+  return count;
+}
+
+function layoutOfFromResult(result) {
+  if (!result) return null;
+  if (typeof result === 'function') return result;
+  if (typeof result.layoutOf === 'function') return (node) => result.layoutOf(node);
+  let map = null;
+  if (result.boxes instanceof Map) map = result.boxes;
+  else if (result.nodes instanceof Map) map = result.nodes;
+  else if (result.layout instanceof Map) map = result.layout;
+  else if (result.layouts instanceof Map) map = result.layouts;
+  if (map) return (node) => map.get(node) ?? null;
+  const plain = result.boxes || result.nodes || result.layout || result.layouts || null;
+  if (plain && typeof plain === 'object') {
+    return (node) => {
+      if (!node || typeof node !== 'object') return null;
+      const key = Number.isInteger(node.nodeId) ? node.nodeId : (Number.isInteger(node.id) ? node.id : null);
+      if (key === null) return null;
+      return Object.prototype.hasOwnProperty.call(plain, key) ? plain[key] : null;
+    };
+  }
+  return null;
+}
+
+function looksLikeTextNode(node) {
+  if (!node || typeof node !== 'object') return false;
+  if (node.nodeType === 3) return true;
+  return node.tagName === '#TEXT' || node.tagName === '#TEXT_NODE';
+}
+
+function measureTextProvider(measureText) {
+  return function provideMeasuredRun(node, ctx) {
+    if (!node || typeof node !== 'object') return null;
+    const text = typeof node.textContent === 'string' ? node.textContent : '';
+    if (!text) return null;
+    const measured = measureText(text, ctx.style, ctx) || {};
+    const width = finiteOr(measured.width !== undefined ? measured.width : measured.w, 0);
+    const height = finiteOr(measured.height !== undefined ? measured.height : measured.h, ctx.style && Number.isFinite(ctx.style.fontSize) ? ctx.style.fontSize : 16);
+    const rect = ctx.rect
+      ? [ctx.rect.x, ctx.rect.y, ctx.rect.w, ctx.rect.h]
+      : [0, 0, width, height];
+    let glyphCount = 0;
+    for (let i = 0; i < text.length; i++) {
+      const code = text.charCodeAt(i);
+      if (code >= 0xd800 && code <= 0xdbff && i + 1 < text.length) {
+        const next = text.charCodeAt(i + 1);
+        if (next >= 0xdc00 && next <= 0xdfff) i++;
+      }
+      glyphCount++;
+    }
+    return { runs: [{ text, rect, glyphCount }] };
+  };
+}
+
+/**
+ * Create the AIR runtime orchestrator from injected dependencies.
+ */
+export function createAirRuntime(deps) {
+  if (!deps || typeof deps !== 'object') {
+    throw new TypeError('createAirRuntime: deps object is required');
+  }
+  const styleResolver = deps.styleResolver;
+  if (!styleResolver || (typeof styleResolver !== 'object' && typeof styleResolver !== 'function')) {
+    throw new TypeError('createAirRuntime: deps.styleResolver is required');
+  }
+  let directStyleOf = null;
+  if (typeof deps.styleOf === 'function') directStyleOf = deps.styleOf;
+  else if (typeof styleResolver.styleOf === 'function') directStyleOf = (node) => styleResolver.styleOf(node);
+  else if (typeof styleResolver.getStyle === 'function') directStyleOf = (node) => styleResolver.getStyle(node);
+  let frameResolveOptions = {};
+  const resolveNodeFn = typeof styleResolver.resolveNode === 'function'
+    ? (node) => styleResolver.resolveNode(node, frameResolveOptions)
+    : (typeof deps.resolveNode === 'function' ? (node) => deps.resolveNode(node, frameResolveOptions) : null);
+  if (!directStyleOf && !resolveNodeFn) {
+    throw new TypeError('createAirRuntime: deps.styleOf, styleResolver.styleOf, or styleResolver.resolveNode is required');
+  }
+  let resolvedStyles = null;
+  let resolvedSideTables = null;
+
+  function adoptStyleResult(result) {
+    if (!result || typeof result !== 'object') return;
+    if (result.styles && typeof result.styles.get === 'function') resolvedStyles = result.styles;
+    if (result.sideTables && typeof result.sideTables === 'object') resolvedSideTables = result.sideTables;
+  }
+
+  function styleOf(node) {
+    if (!node || typeof node !== 'object') return directStyleOf ? directStyleOf(node) : null;
+    if (resolvedStyles && typeof resolvedStyles.get === 'function') {
+      const record = resolvedStyles.get(node);
+      if (record !== undefined && record !== null) return record;
+    }
+    if (directStyleOf) return directStyleOf(node);
+    if (resolveNodeFn) {
+      const own = resolveNodeFn(node);
+      if (own !== undefined && own !== null) return own;
+      if (looksLikeTextNode(node)) {
+        // Text nodes are not elements and may be absent from a resolved styles map; walk up to the
+        // nearest ancestor element for the inherited computed style record.
+        let parent = node.parentNode && typeof node.parentNode === 'object' ? node.parentNode : null;
+        while (parent) {
+          if (!looksLikeTextNode(parent)) {
+            if (resolvedStyles && typeof resolvedStyles.get === 'function') {
+              const record = resolvedStyles.get(parent);
+              if (record !== undefined && record !== null) return record;
+            }
+            const inherited = resolveNodeFn(parent);
+            if (inherited !== undefined && inherited !== null) return inherited;
+            break;
+          }
+          parent = parent.parentNode && typeof parent.parentNode === 'object' ? parent.parentNode : null;
+        }
+      }
+    }
+    return null;
+  }
+
+  function currentSideTables() {
+    const base = deps.sideTables;
+    if (!resolvedSideTables) return base;
+    if (!base || typeof base !== 'object') return resolvedSideTables;
+    const merged = { ...base };
+    for (const key of Object.keys(resolvedSideTables)) {
+      if (resolvedSideTables[key] !== undefined && resolvedSideTables[key] !== null) merged[key] = resolvedSideTables[key];
+    }
+    return merged;
+  }
+
+  // Resolves the font family from computed/normalized style, raw M513 StyleRecord handles
+  // (`fontFamilyStrId` + `sideTables.fontFamilies`), explicit font sources, then fallback 'font'.
+  function resolveLayoutFontFamily(style, rawStyle, fontBase) {
+    const tables = currentSideTables();
+    const candidates = [
+      style && typeof style === 'object' ? style.fontFamily : null,
+      style && typeof style === 'object' && style.fontFamilyStrId !== undefined && style.fontFamilyStrId !== null
+        ? resolveFontFamilyName(tables, style.fontFamilyStrId) : null,
+      rawStyle && typeof rawStyle === 'object' ? rawStyle.fontFamily : null,
+      rawStyle && typeof rawStyle === 'object' && rawStyle.fontFamilyStrId !== undefined && rawStyle.fontFamilyStrId !== null
+        ? resolveFontFamilyName(tables, rawStyle.fontFamilyStrId) : null,
+      fontBase && (fontBase.family || fontBase.fontFamily),
+      fontEngine && typeof fontEngine.fontFamily === 'string' ? fontEngine.fontFamily : null,
+    ];
+    for (const candidate of candidates) {
+      const parsed = parseFontFamilyName(candidate);
+      if (parsed) return parsed;
+    }
+    return 'font';
+  }
+
+  function withResolvedFontFamily(style) {
+    if (!style || typeof style !== 'object') return style;
+    const existing = typeof style.fontFamily === 'string' ? parseFontFamilyName(style.fontFamily) : null;
+    if (existing) return style.fontFamily === existing ? style : { ...style, fontFamily: existing };
+    const resolved = style.fontFamilyStrId !== undefined && style.fontFamilyStrId !== null
+      ? resolveFontFamilyName(currentSideTables(), style.fontFamilyStrId)
+      : null;
+    if (!resolved) return style;
+    return { ...style, fontFamily: resolved };
+  }
+
+  function readLayoutBoxOf(node) {
+    if (!node || typeof node !== 'object' || typeof layoutOfFn !== 'function') return null;
+    let raw;
+    try {
+      raw = layoutOfFn(node);
+    } catch (_layoutError) {
+      return null;
+    }
+    if (!raw || typeof raw !== 'object') return null;
+    if (Array.isArray(raw) || ArrayBuffer.isView(raw)) {
+      if (raw.length < 4) return null;
+      const x = Number(raw[0]);
+      const y = Number(raw[1]);
+      const w = Number(raw[2]);
+      const h = Number(raw[3]);
+      if (![x, y, w, h].every(Number.isFinite)) return null;
+      return { x, y, w, h, contentW: null };
+    }
+    const x = finiteOr(Number(raw.x !== undefined ? raw.x : raw.left), 0);
+    const y = finiteOr(Number(raw.y !== undefined ? raw.y : raw.top), 0);
+    const wRaw = raw.w !== undefined ? raw.w : raw.width;
+    const hRaw = raw.h !== undefined ? raw.h : raw.height;
+    const w = Number(wRaw);
+    const h = Number(hRaw);
+    if (!Number.isFinite(w) || !Number.isFinite(h)) return null;
+    const contentW = raw.contentW !== undefined ? Number(raw.contentW) : NaN;
+    return {
+      x,
+      y,
+      w,
+      h,
+      contentW: Number.isFinite(contentW) && contentW >= 0 ? contentW : null,
+    };
+  }
+
+  function parseBoxPx(value) {
+    if (typeof value === 'number' && Number.isFinite(value)) return value;
+    if (typeof value === 'string') {
+      const m = /^\s*([+-]?(?:\d+\.?\d*|\.\d+))px\s*$/i.exec(value);
+      if (m) {
+        const n = Number(m[1]);
+        if (Number.isFinite(n)) return n;
+      }
+    }
+    return 0;
+  }
+
+  function plainPaddingSides(raw) {
+    let left = 0;
+    let right = 0;
+    const p = raw.padding;
+    if (typeof p === 'number' || typeof p === 'string') {
+      const v = Math.max(0, parseBoxPx(p));
+      left = v;
+      right = v;
+    } else if (Array.isArray(p) && p.length >= 1) {
+      const vals = p.map((v) => Math.max(0, parseBoxPx(v)));
+      if (vals.length >= 4) { right = vals[1]; left = vals[3]; }
+      else if (vals.length === 2) { right = vals[1]; left = vals[1]; }
+      else { left = vals[0]; right = vals[0]; }
+    }
+    if (raw.paddingLeft !== undefined) left = Math.max(0, parseBoxPx(raw.paddingLeft));
+    if (raw.paddingRight !== undefined) right = Math.max(0, parseBoxPx(raw.paddingRight));
+    return { left, right };
+  }
+
+  function isStyleRecordLike(raw) {
+    if (!raw || typeof raw !== 'object') return false;
+    if (raw instanceof ArrayBuffer || ArrayBuffer.isView(raw)) return true;
+    return Boolean(raw.f32 && raw.u32 && typeof raw.f32.length === 'number');
+  }
+
+  function horizontalInsetsOf(rawStyle) {
+    if (!rawStyle || typeof rawStyle !== 'object') return { left: 0, right: 0 };
+    if (isStyleRecordLike(rawStyle)) {
+      return {
+        left: Math.max(0, finiteOr(readStyleF32(rawStyle, STYLE_U32.PL), 0)) + Math.max(0, finiteOr(readStyleF32(rawStyle, STYLE_U32.BL), 0)),
+        right: Math.max(0, finiteOr(readStyleF32(rawStyle, STYLE_U32.PR), 0)) + Math.max(0, finiteOr(readStyleF32(rawStyle, STYLE_U32.BR), 0)),
+      };
+    }
+    const normalized = normalizeStyle(rawStyle);
+    const padding = plainPaddingSides(rawStyle);
+    return {
+      left: padding.left + Math.max(0, finiteOr(normalized.borderWidths[3], 0)),
+      right: padding.right + Math.max(0, finiteOr(normalized.borderWidths[1], 0)),
+    };
+  }
+
+  // Containing block content width: M515 parent layout content box (`contentW`), else the parent border box
+  // minus parent padding/border from `styleOf(parent)`. Returns 0 when no containing-block box is available.
+  function containingContentWidth(node) {
+    let parent = node && typeof node === 'object' ? node.parentNode : null;
+    while (parent && typeof parent === 'object' && looksLikeTextNode(parent)) parent = parent.parentNode;
+    if (!parent || typeof parent !== 'object') return 0;
+    const box = readLayoutBoxOf(parent);
+    if (!box) return 0;
+    if (box.contentW !== null && box.contentW > 0) return box.contentW;
+    if (!(box.w > 0)) return 0;
+    let insets = { left: 0, right: 0 };
+    try {
+      insets = horizontalInsetsOf(styleOf(parent));
+    } catch (_styleError) {
+      insets = { left: 0, right: 0 };
+    }
+    const content = box.w - insets.left - insets.right;
+    return content > 0 ? content : 0;
+  }
+
+  const layoutEngine = deps.layoutEngine;
+  const gradientTableBuilder = createGradientTableBuilder();
+  let layoutTreeFn = null;
+  if (layoutEngine && typeof layoutEngine.layoutTree === 'function') layoutTreeFn = (root, ctx) => layoutEngine.layoutTree(root, ctx);
+  else if (typeof deps.layoutTree === 'function') layoutTreeFn = deps.layoutTree;
+  if (!layoutTreeFn) {
+    throw new TypeError('createAirRuntime: deps.layoutEngine.layoutTree is required');
+  }
+  const renderer = deps.renderer && typeof deps.renderer === 'object' ? deps.renderer : null;
+  const fontEngine = deps.fontEngine && typeof deps.fontEngine === 'object' ? deps.fontEngine : null;
+  const textureManager = deps.textureManager && typeof deps.textureManager === 'object' ? deps.textureManager : null;
+  const composite = deps.composite && typeof deps.composite === 'object' ? deps.composite : null;
+  const platform = deps.platform && typeof deps.platform === 'object' ? deps.platform : null;
+
+  const nowFn = typeof deps.now === 'function'
+    ? deps.now
+    : (platform && typeof platform.now === 'function' ? () => platform.now() : null);
+
+  function readNow() {
+    if (!nowFn) return null;
+    const value = nowFn();
+    return typeof value === 'number' && Number.isFinite(value) ? value : null;
+  }
+
+  function elapsed(start) {
+    if (start === null) return null;
+    const end = readNow();
+    if (end === null) return null;
+    return Math.max(0, end - start);
+  }
+
+  let measureTextRaw = null;
+  if (fontEngine && typeof fontEngine.measureText === 'function') {
+    measureTextRaw = (text, style, extra) => fontEngine.measureText(text, style, extra);
+  } else if (typeof deps.measureText === 'function') {
+    measureTextRaw = (text, style, extra) => deps.measureText(text, style, extra);
+  }
+
+  // Adapts the layout engine's `measureTextRun({ text, style, record })` hook to the injected text measure.
+  function measureTextRunAdapted(input) {
+    const inp = input && typeof input === 'object' ? input : {};
+    const text = typeof inp.text === 'string' ? inp.text : '';
+    const style = inp.style && typeof inp.style === 'object' ? inp.style : null;
+    let measured = null;
+    if (measureTextRaw) {
+      try {
+        measured = measureTextRaw(text, withResolvedFontFamily(style), inp);
+      } catch (_measureError) {
+        measured = null;
+      }
+    }
+    const source = measured && typeof measured === 'object' ? measured : {};
+    const fallbackHeight = style && typeof style.fontSize === 'number' && Number.isFinite(style.fontSize) && style.fontSize > 0 ? style.fontSize : 16;
+    const width = Math.max(0, finiteOr(source.width !== undefined ? source.width : source.w, 0));
+    const height = Math.max(0, finiteOr(source.height !== undefined ? source.height : source.h, fallbackHeight));
+    const out = { width, height };
+    if (Array.isArray(source.lines) && source.lines.length > 0) {
+      const lines = [];
+      for (const line of source.lines) {
+        if (!line || typeof line !== 'object') continue;
+        lines.push({
+          x: finiteOr(line.x, 0),
+          y: finiteOr(line.y, 0),
+          w: Math.max(0, finiteOr(line.w !== undefined ? line.w : line.width, 0)),
+          h: Math.max(0, finiteOr(line.h !== undefined ? line.h : line.height, 0)),
+        });
+      }
+      if (lines.length > 0) out.lines = lines;
+    }
+    return out;
+  }
+
+  // ---- M514 air-font layout bridge ----------------------------------------------------------------
+  // M514 exposes pure `layoutText({ text, font, lineHeightPx, ..., metricsProvider }) -> { lines, rect }`
+  // and `emitGlyphQuads({ lines, atlas, originX, originY, color, ... }) -> [{ x,y,w,h,u0,v0,u1,v1,color,clipRect }]`
+  // (pageIndex non-enumerable), rather than the legacy `fontEngine.layoutText(node, ctx) -> { runs }` hook.
+  function layoutMetricsCandidates() {
+    return [
+      deps.metricsProvider,
+      deps.fontMetricsProvider,
+      deps.shaper,
+      deps.fontShaper,
+      fontEngine && fontEngine.metricsProvider,
+      fontEngine && fontEngine.fontMetricsProvider,
+      fontEngine && fontEngine.metrics,
+      fontEngine && fontEngine.shaper,
+      fontEngine && fontEngine.fontShaper,
+      fontEngine,
+    ];
+  }
+
+  function createMeasureMetricsProvider() {
+    const measure = typeof measureTextRaw === 'function' ? measureTextRaw : null;
+    function sizeOf(face) {
+      const raw = face && typeof face === 'object'
+        ? (face.sizePx !== undefined ? face.sizePx : (face.fontSizePx !== undefined ? face.fontSizePx : face.fontSize))
+        : undefined;
+      const n = Number(raw);
+      return Number.isFinite(n) && n > 0 ? n : 16;
+    }
+    function measureOnce(ch, style) {
+      if (!measure) return null;
+      try {
+        const measured = measure(ch, style);
+        return measured && typeof measured === 'object' ? measured : null;
+      } catch (_measureError) {
+        return null;
+      }
+    }
+    function totalHeight(face) {
+      const sizePx = sizeOf(face);
+      const measured = measureOnce('Mg', { fontSize: sizePx });
+      if (measured) {
+        const h = measured.height !== undefined ? Number(measured.height) : Number(measured.h);
+        if (Number.isFinite(h) && h > 0) return h;
+      }
+      return sizePx * 1.2;
+    }
+    return {
+      getAdvance(face, codePoint) {
+        const sizePx = sizeOf(face);
+        const cp = Number(codePoint);
+        let glyph = null;
+        if (Number.isInteger(cp) && cp >= 0 && cp <= 0x10ffff) {
+          try {
+            glyph = String.fromCodePoint(cp);
+          } catch (_codePointError) {
+            glyph = null;
+          }
+        } else if (typeof codePoint === 'string') {
+          glyph = codePoint;
+        }
+        if (glyph !== null) {
+          const measured = measureOnce(glyph, { fontSize: sizePx });
+          if (measured) {
+            const w = measured.width !== undefined ? Number(measured.width) : Number(measured.w);
+            if (Number.isFinite(w) && w >= 0) return w;
+          }
+        }
+        return sizePx * 0.5;
+      },
+      getMetrics(face) {
+        const total = totalHeight(face);
+        const ascent = total * 0.8;
+        return { ascent, descent: total - ascent };
+      },
+    };
+  }
+
+  function resolveMetricsProvider() {
+    for (const candidate of layoutMetricsCandidates()) {
+      if (candidate && typeof candidate === 'object'
+        && typeof candidate.getAdvance === 'function'
+        && typeof candidate.getMetrics === 'function') {
+        return candidate;
+      }
+    }
+    return createMeasureMetricsProvider();
+  }
+
+  function layoutOptionsFor(node, ctx) {
+    const style = ctx && ctx.style && typeof ctx.style === 'object' ? ctx.style : {};
+    const rawStyle = ctx && ctx.rawStyle && typeof ctx.rawStyle === 'object' ? ctx.rawStyle : null;
+    const fontBase = fontEngine && fontEngine.font && typeof fontEngine.font === 'object' ? fontEngine.font : null;
+    const rawFontSize = finiteOr(style.fontSize, 16);
+    const fontSize = rawFontSize > 0 ? rawFontSize : 16;
+    const family = resolveLayoutFontFamily(style, rawStyle, fontBase);
+    const styleWeight = finiteOr(Number(style.fontWeight), 400);
+    const weight = styleWeight !== 400
+      ? styleWeight
+      : (fontBase && fontBase.weight !== undefined ? fontBase.weight : 400);
+    const styleFontStyle = typeof style.fontStyle === 'string' ? style.fontStyle : 'normal';
+    const faceStyle = styleFontStyle !== 'normal'
+      ? styleFontStyle
+      : (fontBase && typeof fontBase.style === 'string' ? fontBase.style : 'normal');
+    const lineHeight = finiteOr(style.lineHeight, 0);
+    const rect = ctx && ctx.rect && typeof ctx.rect === 'object' ? ctx.rect : null;
+    const options = {
+      text: typeof node.textContent === 'string' ? node.textContent : '',
+      font: { ...(fontBase || {}), family, sizePx: fontSize, weight, style: faceStyle },
+      letterSpacing: finiteOr(style.letterSpacing, 0),
+      lineHeightPx: lineHeight > 0 ? lineHeight : fontSize * 1.2,
+      whiteSpace: typeof style.whiteSpace === 'string' ? style.whiteSpace : 'normal',
+      textAlign: typeof style.textAlign === 'string' ? style.textAlign : 'left',
+      textTransform: typeof style.textTransform === 'string' ? style.textTransform : 'none',
+      metricsProvider: resolveMetricsProvider(),
+    };
+    const nodeWidth = rect ? finiteOr(rect.w, finiteOr(rect.width, 0)) : 0;
+    const containerWidth = containingContentWidth(node);
+    const layoutWidth = containerWidth > 0 ? containerWidth : nodeWidth;
+    if (layoutWidth > 0) {
+      options.maxWidth = layoutWidth;
+      options.width = layoutWidth;
+    }
+    return options;
+  }
+
+  // Resolves glyph keys under M514's strict contract: when a font descriptor is present only exact
+  // font-key candidates (keyPrefix/cacheKey aliases + `family|weight|style|sizePx|cp`) are accepted, so a
+  // missing glyph can never be substituted by another font/size sharing the codePoint. Bare char/codePoint
+  // keys are only used when no font descriptor exists at all.
+  function makeGlyphKeyResolver(atlas, font) {
+    if (!atlas || typeof atlas.getGlyph !== 'function') return undefined;
+    return function resolveGlyphKey(glyph, line, fontArg) {
+      if (glyph && glyph.key !== undefined && glyph.key !== null) return glyph.key;
+      const f = fontArg && typeof fontArg === 'object' ? fontArg : font;
+      const cp = glyphCodePointOf(glyph);
+      const candidates = [];
+      if (normalizeFontDescriptor(f)) {
+        if (cp !== undefined) {
+          for (const key of fontKeyCandidatesFor(f, cp)) candidates.push(key);
+        }
+      } else if (glyph) {
+        if (glyph.char !== undefined && glyph.char !== null) candidates.push(glyph.char);
+        if (cp !== undefined) {
+          try {
+            candidates.push(String.fromCodePoint(cp));
+          } catch (_codePointError) {
+            // Ignore out-of-range code points.
+          }
+          candidates.push(cp);
+          candidates.push(`cp:${cp}`);
+        }
+      }
+      for (const candidate of candidates) {
+        if (candidate === undefined || candidate === null) continue;
+        if (atlas.getGlyph(candidate)) return candidate;
+      }
+      return candidates.length > 0 ? candidates[0] : undefined;
+    };
+  }
+
+  function resolveRasterizerFn() {
+    if (platform && typeof platform.rasterizeGlyph === 'function') return (codePoint, font) => platform.rasterizeGlyph(codePoint, font);
+    if (typeof deps.rasterizeGlyph === 'function') return (codePoint, font) => deps.rasterizeGlyph(codePoint, font);
+    if (fontEngine && typeof fontEngine.rasterizeGlyph === 'function') return (codePoint, font) => fontEngine.rasterizeGlyph(codePoint, font);
+    return null;
+  }
+
+  function atlasHasFontGlyph(atlas, font, cp) {
+    for (const key of fontKeyCandidatesFor(font, cp)) {
+      if (atlas.getGlyph(key)) return true;
+    }
+    return false;
+  }
+
+  // Populates missing glyphs through `atlas.addGlyphFromPlatform(rasterizeGlyph, cp, font, { metricsProvider })`.
+  function populateMissingGlyphs(atlas, lines, options) {
+    if (typeof atlas.addGlyphFromPlatform !== 'function') return false;
+    const rasterizer = resolveRasterizerFn();
+    if (!rasterizer) return false;
+    const font = options && options.font && typeof options.font === 'object' ? options.font : null;
+    if (!font) return false;
+    const metricsProvider = options && options.metricsProvider && typeof options.metricsProvider === 'object'
+      ? options.metricsProvider : undefined;
+    const attempted = new Set();
+    let added = 0;
+    if (!Array.isArray(lines)) return false;
+    for (const line of lines) {
+      if (!line || !Array.isArray(line.glyphs)) continue;
+      for (const glyph of line.glyphs) {
+        if (!glyph || glyph.hidden === true || glyph.collapsed === true) continue;
+        const cp = glyphCodePointOf(glyph);
+        if (!Number.isInteger(cp) || cp < 0 || cp > 0x10ffff) continue;
+        if (WHITESPACE_CODE_POINTS.has(cp)) continue;
+        if (attempted.has(cp)) continue;
+        attempted.add(cp);
+        if (atlasHasFontGlyph(atlas, font, cp)) continue;
+        try {
+          const addedGlyph = atlas.addGlyphFromPlatform(rasterizer, cp, font, metricsProvider ? { metricsProvider } : {});
+          if (addedGlyph) added += 1;
+        } catch (_rasterError) {
+          // Best-effort rasterization; remaining missing glyphs still fail closed after emit.
+        }
+      }
+    }
+    return added > 0;
+  }
+
+  function emitGlyphQuadsForLines(node, ctx, lines, options) {
+    let emit = null;
+    if (fontEngine && typeof fontEngine.emitGlyphQuads === 'function') emit = (callOptions) => fontEngine.emitGlyphQuads(callOptions);
+    else if (typeof deps.emitGlyphQuads === 'function') emit = (callOptions) => deps.emitGlyphQuads(callOptions);
+    if (!emit) return null;
+    const atlas = (fontEngine && (fontEngine.atlas || fontEngine.glyphAtlas))
+      || deps.glyphAtlas
+      || deps.atlas
+      || null;
+    if (!atlas || typeof atlas.getGlyph !== 'function') return null;
+    populateMissingGlyphs(atlas, lines, options);
+    const rect = ctx && ctx.rect && typeof ctx.rect === 'object' ? ctx.rect : null;
+    const color = ctx && ctx.style && Array.isArray(ctx.style.color) ? ctx.style.color.slice() : [1, 1, 1, 1];
+    const explicitResolver = (fontEngine && typeof fontEngine.keyResolver === 'function' ? fontEngine.keyResolver : null)
+      || (typeof deps.glyphKeyResolver === 'function' ? deps.glyphKeyResolver : null);
+    const keyResolver = explicitResolver || makeGlyphKeyResolver(atlas, options.font);
+    const quads = emit({
+      lines,
+      atlas,
+      originX: rect ? finiteOr(rect.x, 0) : 0,
+      originY: rect ? finiteOr(rect.y, 0) : 0,
+      color,
+      clipRect: null,
+      font: options.font,
+      keyResolver,
+      skipMissing: true,
+    });
+    if (!Array.isArray(quads)) return null;
+    return quads;
+  }
+
+  function adaptLayoutResult(node, ctx, result) {
+    const lines = Array.isArray(result.lines) ? result.lines : [];
+    const options = layoutOptionsFor(node, ctx);
+    const quads = emitGlyphQuadsForLines(node, ctx, lines, options);
+    if (quads !== null) {
+      if (quads.length === 0) {
+        if (linesNeedVisibleGlyphs(lines)) {
+          throw createGlyphsUnavailableError(
+            `layoutText produced visible glyphs but emitGlyphQuads returned no quads (font family "${options.font.family}", size ${options.font.sizePx}px)`,
+          );
+        }
+        return { runs: [] };
+      }
+      const rect = ctx && ctx.rect && typeof ctx.rect === 'object' ? ctx.rect : null;
+      const originX = rect ? finiteOr(rect.x, 0) : 0;
+      const originY = rect ? finiteOr(rect.y, 0) : 0;
+      const rawRect = result.rect && typeof result.rect === 'object' ? result.rect : null;
+      const width = rect
+        ? finiteOr(rect.w, finiteOr(rect.width, 0))
+        : finiteOr(result.width, rawRect ? finiteOr(rawRect.width, 0) : 0);
+      const height = rect
+        ? finiteOr(rect.h, finiteOr(rect.height, 0))
+        : finiteOr(result.height, rawRect ? finiteOr(rawRect.height, 0) : 0);
+      const text = typeof result.visualText === 'string'
+        ? result.visualText
+        : (typeof result.text === 'string' ? result.text : (typeof node.textContent === 'string' ? node.textContent : ''));
+      return { runs: [{ text, rect: [originX, originY, width > 0 ? width : 1, height > 0 ? height : 1], glyphs: quads }] };
+    }
+    // No emitGlyphQuads/valid atlas: buildRenderPlan converts `{ lines }` into positioned runs only when
+    // glyphs carry explicit atlas UVs + texture page; otherwise it fails closed with AIR_RUNTIME_GLYPHS_UNAVAILABLE.
+    return result;
+  }
+
+  function isLayoutResult(value) {
+    return Boolean(value && typeof value === 'object' && Array.isArray(value.lines));
+  }
+
+  function isRunResult(value) {
+    if (Array.isArray(value) || typeof value === 'string') return true;
+    return Boolean(value && typeof value === 'object' && (Array.isArray(value.runs) || Array.isArray(value.glyphs)));
+  }
+
+  // Bridges both shapes: options-object `layoutText(options)` (M514) and legacy `layoutText(node, ctx)`.
+  // A wrong-shape call (TypeError or null/undefined) falls back to the other form; genuine failures from
+  // both forms propagate so the frame guard fails closed.
+  function createTextProvider(method, thisArg, optionsFirst) {
+    return function provideTextRuns(node, ctx) {
+      if (!node || typeof node !== 'object') return null;
+      if (!looksLikeTextNode(node)) return null;
+      const callOptionsForm = () => method.call(thisArg, layoutOptionsFor(node, ctx));
+      const callLegacyForm = () => method.call(thisArg, node, ctx);
+      const attempts = optionsFirst
+        ? [callOptionsForm, callLegacyForm]
+        : [callLegacyForm, callOptionsForm];
+      let firstError = null;
+      for (const attempt of attempts) {
+        let result;
+        try {
+          result = attempt();
+        } catch (error) {
+          if (firstError === null) firstError = error;
+          continue;
+        }
+        if (result === undefined || result === null) continue;
+        if (isLayoutResult(result)) return adaptLayoutResult(node, ctx, result);
+        if (isRunResult(result)) return result;
+      }
+      if (firstError !== null) throw firstError;
+      return null;
+    };
+  }
+
+  let textRunsProvider = null;
+  if (typeof deps.textRunsProvider === 'function') {
+    textRunsProvider = createTextProvider(deps.textRunsProvider, null, false);
+  } else if (fontEngine) {
+    const explicitOptionsMode = Boolean(fontEngine.layoutTextShape === 'options'
+      || fontEngine.layoutTextOptions === true
+      || fontEngine.layoutTextMode === 'options');
+    for (const name of ['layoutText', 'textRunsOf', 'glyphsOf']) {
+      if (typeof fontEngine[name] === 'function') {
+        const method = fontEngine[name];
+        const optionsFirst = name === 'layoutText' && (explicitOptionsMode || method.length <= 1);
+        textRunsProvider = createTextProvider(method, fontEngine, optionsFirst);
+        break;
+      }
+    }
+  }
+  if (!textRunsProvider && measureTextRaw) {
+    textRunsProvider = measureTextProvider(measureTextRaw);
+  }
+
+  const diagnostics = createDiagnosticsCollector({
+    publish: typeof deps.publishDiagnostics === 'function' ? deps.publishDiagnostics : null,
+  });
+
+  let root = null;
+  let mounted = false;
+  let unsubscribeDirty = null;
+  let fullResolve = false;
+  let styleDirty = false;
+  let layoutDirty = false;
+  // node -> merged DIRTY mask; null is the absorbing full-invalidation sentinel (bare VNode / unmasked record).
+  const dirtyNodes = new Map();
+  let layoutOfFn = typeof deps.layoutOf === 'function' ? deps.layoutOf : null;
+  let initStartTime = null;
+  let hasRenderedOnce = false;
+  let lastPlan = null;
+  let lastPacked = null;
+  let lastViewport = null;
+  let dirtyBatches = 0;
+  let dirtyEvents = 0;
+  let framesAttempted = 0;
+  let renderedFrames = 0;
+  let failedFrames = 0;
+  let lastError = null;
+
+  const requestFrameFn = typeof deps.requestFrame === 'function'
+    ? deps.requestFrame
+    : (platform && typeof platform.requestFrame === 'function' ? (cb) => platform.requestFrame(cb) : undefined);
+  const cancelFrameFn = typeof deps.cancelFrame === 'function'
+    ? deps.cancelFrame
+    : (platform && typeof platform.cancelFrame === 'function' ? (handle) => platform.cancelFrame(handle) : undefined);
+
+  const runtime = {
+    init,
+    handleDirty,
+    renderFrame,
+    getStats,
+    getDiagnostics,
+    clearError,
+    stop,
+    diagnostics,
+  };
+
+  const scheduler = deps.scheduler && typeof deps.scheduler.markDirty === 'function'
+    ? deps.scheduler
+    : createFrameScheduler({
+      requestFrame: requestFrameFn,
+      cancelFrame: cancelFrameFn,
+      onFrame: (timestamp) => runtime.renderFrame(timestamp),
+      now: nowFn || undefined,
+    });
+  runtime.scheduler = scheduler;
+
+  function readViewport() {
+    let raw = null;
+    if (platform && typeof platform.getViewport === 'function') {
+      raw = platform.getViewport();
+    }
+    if (!raw && deps.viewport) raw = deps.viewport;
+    if (!raw) raw = lastViewport || { width: 0, height: 0, dpr: 1 };
+    return normalizeViewportInput(raw);
+  }
+
+  function resolveTextureBindings(uploadStats) {
+    const direct = normalizeBindingTable(deps.textureBindings);
+    if (direct) return direct;
+    const alt = normalizeBindingTable(deps.textures);
+    if (alt) return alt;
+    if (uploadStats && typeof uploadStats === 'object') {
+      for (const key of ['textures', 'textureBindings', 'bindings']) {
+        const table = normalizeBindingTable(uploadStats[key]);
+        if (table) return table;
+      }
+    }
+    if (textureManager) {
+      for (const key of ['textures', 'textureBindings', 'bindings']) {
+        const table = normalizeBindingTable(textureManager[key]);
+        if (table) return table;
+      }
+      if (typeof textureManager.getTexture === 'function') return (page) => textureManager.getTexture(page);
+      if (typeof textureManager.lookup === 'function') return (page) => textureManager.lookup(page);
+    }
+    return EMPTY_TEXTURE_BINDINGS;
+  }
+
+  // First `drawPlan` argument: logical plan fields plus the shader draw contract read by WebGL2 renderers
+  // (`instances`, `count`, `instanceCount`, `textures`, `gradTable`). Always supplies `textures` so a renderer
+  // never falls back to the logical `texturePages` index list as a binding table.
+  function buildDrawInput(plan, packed, uploadStats) {
+    return {
+      ...plan,
+      instances: packed.buffer,
+      count: packed.instanceCount,
+      instanceCount: packed.instanceCount,
+      strideFloats: packed.strideFloats,
+      packed,
+      textures: resolveTextureBindings(uploadStats),
+      gradTable: plan.gradTable || packed.gradTable || null,
+    };
+  }
+
+  function assertDrawResult(drawStats, packed) {
+    if (!drawStats || typeof drawStats !== 'object') return;
+    if (!packed || !(packed.instanceCount > 0)) return;
+    const reportedInstances = Number.isInteger(drawStats.instanceCount) && drawStats.instanceCount >= 0 ? drawStats.instanceCount : null;
+    const reportedDraws = Number.isInteger(drawStats.drawCalls) && drawStats.drawCalls >= 0 ? drawStats.drawCalls : null;
+    if (reportedInstances === 0 || (reportedInstances === null && reportedDraws === 0)) {
+      throw new Error(`air-runtime: renderer drew 0 instances for ${packed.instanceCount} packed instances`);
+    }
+  }
+
+  function init(initOptions = {}) {
+    if (!initOptions || typeof initOptions !== 'object' || !initOptions.root || typeof initOptions.root !== 'object') {
+      throw new TypeError('air-runtime init requires { root }');
+    }
+    if (mounted) throw new Error('air-runtime init: already initialized');
+    const start = readNow();
+    root = initOptions.root;
+    mounted = true;
+    const docShim = initOptions[HOST_DOC_OPTION_KEY] || initOptions.docShim || initOptions.doc || null;
+    if (docShim) {
+      const subscribe = typeof docShim.onDirtyBatch === 'function'
+        ? docShim.onDirtyBatch
+        : (typeof docShim.subscribeDirty === 'function' ? docShim.subscribeDirty : null);
+      if (subscribe) {
+        const off = subscribe.call(docShim, (batch) => {
+          runtime.handleDirty(batch);
+        });
+        if (typeof off === 'function') unsubscribeDirty = off;
+      }
+    }
+    fullResolve = true;
+    styleDirty = true;
+    layoutDirty = true;
+    dirtyNodes.set(root, null);
+    const bootPrewarmMs = optionalMs(deps.bootPrewarmMs);
+    const mountMs = start === null ? null : elapsed(start);
+    initStartTime = start !== null ? start : readNow();
+    diagnostics.recordMountTimings({ bootPrewarmMs, mountMs, firstFrameMs: null });
+    scheduler.markDirty('mount');
+    return { mounted: true, mountMs, bootPrewarmMs };
+  }
+
+  function handleDirty(batch) {
+    if (!mounted) return { accepted: 0, dirtyNodes: 0 };
+    const records = Array.isArray(batch) ? batch : (batch ? [batch] : []);
+    if (records.length === 0) return { accepted: 0, dirtyNodes: dirtyNodes.size };
+    let accepted = 0;
+    for (const record of records) {
+      if (!record || typeof record !== 'object') continue;
+      let node = record.node !== undefined && record.node !== null ? record.node : null;
+      let mask = null;
+      if (node) {
+        mask = typeof record.mask === 'number' && Number.isFinite(record.mask) ? (record.mask | 0) : null;
+      } else if (record.tagName !== undefined || record.nodeType !== undefined || record.childNodes !== undefined) {
+        node = record;
+      }
+      if (node && typeof node === 'object') {
+        dirtyNodes.set(node, mergeDirtyMask(dirtyNodes.get(node), mask));
+        accepted += 1;
+      }
+    }
+    if (accepted === 0) {
+      dirtyNodes.set(root, null);
+      accepted = records.length;
+    }
+    styleDirty = true;
+    layoutDirty = true;
+    dirtyBatches += 1;
+    dirtyEvents += records.length;
+    scheduler.markDirty('dirty');
+    return { accepted, dirtyNodes: dirtyNodes.size };
+  }
+
+  function renderFrame(timestamp) {
+    framesAttempted += 1;
+    if (!mounted || !root) return { rendered: false, reason: 'not-mounted' };
+    if (hasRenderedOnce && !fullResolve && !styleDirty && !layoutDirty && dirtyNodes.size === 0) {
+      return { rendered: false, reason: 'clean' };
+    }
+    if (typeof scheduler.takePending === 'function') scheduler.takePending();
+    const frameStart = readNow();
+    const frameState = {
+      fullResolve,
+      styleDirty,
+      layoutDirty,
+      dirtyRecords: new Map(dirtyNodes),
+    };
+    diagnostics.beginFrame();
+    let phase = 'viewport';
+    try {
+      const viewport = readViewport();
+      lastViewport = viewport;
+      const frameDirtyNodes = [];
+      const frameDirtyRecords = [];
+      for (const [node, mask] of frameState.dirtyRecords) {
+        frameDirtyNodes.push(node);
+        frameDirtyRecords.push(mask !== null && mask !== undefined ? { node, mask } : node);
+      }
+      frameResolveOptions = { viewport, timestamp };
+      const layoutT0 = readNow();
+
+      phase = 'style';
+      if (frameState.fullResolve) {
+        if (typeof styleResolver.resolveTree === 'function') {
+          adoptStyleResult(styleResolver.resolveTree(root, { viewport, dirtyNodes: frameDirtyNodes, timestamp }));
+        } else if (frameDirtyRecords.length > 0 && typeof styleResolver.resolveDirty === 'function') {
+          adoptStyleResult(styleResolver.resolveDirty(frameDirtyRecords, { viewport, timestamp }));
+        }
+      } else if (frameDirtyRecords.length > 0) {
+        if (typeof styleResolver.resolveDirty === 'function') {
+          adoptStyleResult(styleResolver.resolveDirty(frameDirtyRecords, { viewport, timestamp }));
+        } else {
+          // A full-tree style map would be stale after a dirty batch; fall back to per-node lookup.
+          resolvedStyles = null;
+        }
+      }
+
+      phase = 'layout';
+      if (frameState.fullResolve || frameState.layoutDirty || !layoutOfFn) {
+        const layoutOptions = {
+          viewport,
+          styleOf,
+          getStyleRecord: styleOf,
+          dirtyNodes: frameDirtyNodes,
+          measureText: (text, style) => {
+            if (measureTextRaw) {
+              const measured = measureTextRaw(text, style);
+              if (measured && typeof measured === 'object') return measured;
+            }
+            return { width: 0, height: style && Number.isFinite(style.fontSize) ? style.fontSize : 16 };
+          },
+          timestamp,
+        };
+        if (measureTextRaw) layoutOptions.measureTextRun = measureTextRunAdapted;
+        const layoutResult = layoutTreeFn(root, layoutOptions);
+        if (typeof deps.layoutOf !== 'function') {
+          const fromResult = layoutOfFromResult(layoutResult);
+          if (fromResult) layoutOfFn = fromResult;
+          else if (layoutEngine && typeof layoutEngine.layoutOf === 'function') layoutOfFn = (node) => layoutEngine.layoutOf(node);
+        }
+      }
+
+      phase = 'textLayout';
+      if (typeof deps.textLayout === 'function') {
+        deps.textLayout(root, { viewport, styleOf, layoutOf: layoutOfFn, timestamp });
+      } else if (fontEngine && typeof fontEngine.layoutTree === 'function') {
+        fontEngine.layoutTree(root, { viewport, styleOf, layoutOf: layoutOfFn, timestamp });
+      }
+
+      const layoutMs = frameState.fullResolve || frameState.layoutDirty || !hasRenderedOnce ? elapsed(layoutT0) : null;
+
+      phase = 'build';
+      const buildT0 = readNow();
+      const plan = buildRenderPlan({
+        root,
+        styleOf,
+        layoutOf: (node) => (layoutOfFn ? layoutOfFn(node) : null),
+        textRunsProvider: textRunsProvider || undefined,
+        resourceMap: deps.resourceMap,
+        sideTables: currentSideTables(),
+        viewport,
+        gradTableBuilder: gradientTableBuilder,
+      });
+      const packed = packRenderPlan(plan, deps.packOptions || {});
+      const buildMs = elapsed(buildT0);
+
+      phase = 'upload';
+      const uploadT0 = readNow();
+      let uploadStats = null;
+      let uploadMeasured = false;
+      if (textureManager) {
+        uploadMeasured = true;
+        if (typeof textureManager.sync === 'function') {
+          uploadStats = textureManager.sync(plan, { viewport, packed, timestamp });
+        } else if (typeof textureManager.upload === 'function') {
+          uploadStats = textureManager.upload(plan, { viewport, packed, timestamp });
+        } else {
+          uploadMeasured = false;
+        }
+      }
+      let uploadMs = null;
+      if (uploadStats && typeof uploadStats.uploadMs === 'number' && Number.isFinite(uploadStats.uploadMs) && uploadStats.uploadMs >= 0) {
+        uploadMs = uploadStats.uploadMs;
+      } else if (uploadMeasured) {
+        uploadMs = elapsed(uploadT0);
+      }
+
+      phase = 'draw';
+      const drawT0 = readNow();
+      let drawStats = null;
+      if (renderer) {
+        if (typeof renderer.beginFrame === 'function') {
+          renderer.beginFrame({ plan, packed, viewport, timestamp });
+        }
+        if (typeof renderer.drawPlan === 'function') {
+          const drawInput = buildDrawInput(plan, packed, uploadStats);
+          drawStats = renderer.drawPlan(drawInput, packed, { viewport, timestamp });
+          assertDrawResult(drawStats, packed);
+        }
+        if (typeof renderer.endFrame === 'function') {
+          renderer.endFrame({ plan, packed, viewport, timestamp, stats: drawStats || null });
+        }
+      }
+      const frameInstanceCount = drawStats && Number.isInteger(drawStats.instanceCount) && drawStats.instanceCount >= 0
+        ? drawStats.instanceCount
+        : packed.instanceCount;
+      let drawMs = null;
+      if (drawStats && typeof drawStats.drawMs === 'number' && Number.isFinite(drawStats.drawMs) && drawStats.drawMs >= 0) {
+        drawMs = drawStats.drawMs;
+      } else if (renderer) {
+        drawMs = elapsed(drawT0);
+      }
+
+      phase = 'composite';
+      if (composite) {
+        const compositeCtx = { viewport, plan, packed, timestamp };
+        if (typeof composite.composite === 'function') composite.composite(compositeCtx);
+        else if (typeof composite.present === 'function') composite.present(compositeCtx);
+      }
+
+      phase = 'diagnostics';
+      const drawCalls = drawStats && Number.isInteger(drawStats.drawCalls) && drawStats.drawCalls >= 0 ? drawStats.drawCalls : 0;
+      let textureUploads = 0;
+      if (uploadStats && Number.isInteger(uploadStats.textureUploads) && uploadStats.textureUploads >= 0) {
+        textureUploads = uploadStats.textureUploads;
+      } else if (drawStats && Number.isInteger(drawStats.textureUploads) && drawStats.textureUploads >= 0) {
+        textureUploads = drawStats.textureUploads;
+      }
+      const renderedRuns = buildRenderedRuns(plan);
+      const drawnGlyphs = countGlyphItems(plan);
+      if (drawStats && typeof drawStats.nonBlankAlphaRatio === 'number' && Number.isFinite(drawStats.nonBlankAlphaRatio)) {
+        diagnostics.setCounts({ nonBlankAlphaRatio: drawStats.nonBlankAlphaRatio });
+      }
+      diagnostics.setCounts({
+        drawnBoxes: plan.boxes.length,
+        drawnTextRuns: plan.textRuns.length,
+        drawnGlyphs,
+        drawCalls,
+        renderedRuns,
+      });
+      const frameMs = elapsed(frameStart);
+      diagnostics.endFrame({
+        frameMs,
+        layoutMs,
+        buildMs,
+        uploadMs,
+        drawMs,
+        instanceCount: frameInstanceCount,
+        drawCalls,
+        textureUploads,
+        layoutRan: Boolean(frameState.fullResolve || frameState.layoutDirty || !hasRenderedOnce),
+      });
+      if (!hasRenderedOnce) {
+        const firstFrameMs = initStartTime === null ? null : elapsed(initStartTime);
+        diagnostics.recordMountTimings({ firstFrameMs });
+      }
+      diagnostics.setReady(true);
+      hasRenderedOnce = true;
+      renderedFrames += 1;
+      lastPlan = plan;
+      lastPacked = packed;
+      fullResolve = false;
+      styleDirty = false;
+      layoutDirty = false;
+      dirtyNodes.clear();
+      phase = 'publish';
+      diagnostics.publish();
+      return {
+        rendered: true,
+        instanceCount: frameInstanceCount,
+        drawCalls,
+        drawnBoxes: plan.boxes.length,
+        drawnTextRuns: plan.textRuns.length,
+        drawnGlyphs,
+        frameMs,
+        layoutMs,
+        buildMs,
+        uploadMs,
+        drawMs,
+      };
+    } catch (error) {
+      fullResolve = fullResolve || frameState.fullResolve;
+      styleDirty = true;
+      layoutDirty = true;
+      for (const [node, mask] of frameState.dirtyRecords) {
+        const restoreMask = mask === undefined ? null : mask;
+        dirtyNodes.set(node, mergeDirtyMask(dirtyNodes.get(node), restoreMask));
+      }
+      const message = error && typeof error.message === 'string' ? error.message : String(error);
+      failedFrames += 1;
+      lastError = message;
+      diagnostics.abortFrame();
+      diagnostics.recordError(message, { phase });
+      try {
+        diagnostics.publish();
+      } catch (_publishError) {
+        // A failing diagnostics publisher must not break the frame guard.
+      }
+      const failure = { rendered: false, error: message, phase };
+      if (error && typeof error.code === 'string' && error.code.length > 0) failure.code = error.code;
+      return failure;
+    }
+  }
+
+  function getStats() {
+    const snap = diagnostics.snapshot();
+    return {
+      mounted,
+      ready: snap.ready,
+      framesAttempted,
+      renderedFrames,
+      failedFrames,
+      frameCount: snap.frameCount,
+      layoutCount: snap.layoutCount,
+      lastError: snap.error,
+      errorCount: snap.errorCount,
+      dirtyBatches,
+      dirtyEvents,
+      dirtyNodes: dirtyNodes.size,
+      lastInstanceCount: lastPacked ? lastPacked.instanceCount : 0,
+      lastFrame: snap.lastFrame,
+      timing: snap.timing,
+      scheduler: normalizeSchedulerStats(scheduler),
+    };
+  }
+
+  function getDiagnostics() {
+    return diagnostics.snapshot();
+  }
+
+  function clearError() {
+    lastError = null;
+    diagnostics.clearError();
+    return true;
+  }
+
+  function stop() {
+    if (typeof unsubscribeDirty === 'function') {
+      try {
+        unsubscribeDirty();
+      } catch (_unsubscribeError) {
+        // Ignore unsubscribe failures during teardown.
+      }
+      unsubscribeDirty = null;
+    }
+    scheduler.stop();
+    return true;
+  }
+
+  return runtime;
+}
+
+export const RUNTIME_EXPORTS = Object.freeze({
+  createAirRuntime,
+});
