@@ -50,7 +50,7 @@
 import crypto from 'node:crypto';
 import path from 'node:path';
 
-import { runM1FormalWindowRunner } from './formal-window-run.mjs';
+import { runM1FormalWindowRunner, buildM1BootPrewarmDisclosure } from './formal-window-run.mjs';
 import { createM1FormalLockCallbacks } from './formal-window-lock-callbacks.mjs';
 import { buildM1FormalWindowRunnerInput } from './formal-window-drivers-module.mjs';
 import { aggregateM1FormalWindowOutcome } from './formal-window-outcome.mjs';
@@ -80,6 +80,7 @@ const ALLOWED_LAUNCH_KEYS = Object.freeze([
   'drivers', 'driverDeps', 'runnerInput', 'input',
   'windowOutcome', 'outcomeFacts',
   'lock', 'lockDriver', 'runnerFn', 'runOfficialGoldenMetrics',
+  'bootPrewarm',
 ]);
 
 const FORBIDDEN_LAUNCH_KEYS = Object.freeze([
@@ -90,7 +91,7 @@ const FORBIDDEN_LAUNCH_KEYS = Object.freeze([
 ]);
 
 const CALLBACK_KEYS = Object.freeze([
-  'probeChrome', 'runProbes', 'runHostLoad', 'runOuterProbe', 'probeBaseline',
+  'probeChrome', 'runProbes', 'runHostLoad', 'runOuterProbe', 'probeBaseline', 'bootPrewarm',
 ]);
 
 const LOCK_PASS_THROUGH_KEYS = Object.freeze([
@@ -231,6 +232,8 @@ export async function buildM1FormalWindowLaunchPlan(options = {}) {
     },
     drivers: { source: 'none', provided: false },
     windowOutcome: { source: 'none', provided: false, fields: [], missing: [], complete: null, errors: [] },
+    bootPrewarm: null,
+    bootPrewarmSource: 'none',
   };
 
   const fail = () => ({
@@ -361,6 +364,20 @@ export async function buildM1FormalWindowLaunchPlan(options = {}) {
   }
 
   // ---- lock callbacks (wrapper tooling defaults + injected overrides) ----
+  // M443: top-level bootPrewarm（分项对象或 provider 函数；与 callbacks.bootPrewarm 互斥）
+  let bootPrewarmOptionPresent = false;
+  let bootPrewarmOption;
+  let bootPrewarmOptionPath = 'bootPrewarm';
+  const topBootPrewarmField = readOwn(raw, 'bootPrewarm');
+  if (topBootPrewarmField.present && topBootPrewarmField.value !== undefined) {
+    if (topBootPrewarmField.unreadable
+      || (typeof topBootPrewarmField.value !== 'function' && !isPlainObject(topBootPrewarmField.value))) {
+      pushError('invalid-option', 'bootPrewarm', `bootPrewarm 必须为引擎级 boot 分项对象或 provider 函数（收到 ${describe(topBootPrewarmField.value)}）`);
+    } else {
+      bootPrewarmOptionPresent = true;
+      bootPrewarmOption = topBootPrewarmField.value;
+    }
+  }
   const callbackOptions = {};
   for (const key of ['probeBaseline', 'baselineJsonPath', 'baselineReader', 'readFile', 'resolveAssetPath',
     'typoraRoot', 'probeMethod', 'hostLoadWindowMs', 'rootPid', 'includeOuterProbe']) {
@@ -397,6 +414,20 @@ export async function buildM1FormalWindowLaunchPlan(options = {}) {
           continue;
         }
         if (field.value === undefined) continue;
+        if (key === 'bootPrewarm') {
+          if (typeof field.value !== 'function' && !isPlainObject(field.value)) {
+            pushError('invalid-option', 'callbacks.bootPrewarm', `callbacks.bootPrewarm 必须为引擎级 boot 分项对象或 provider 函数（收到 ${describe(field.value)}）`);
+            continue;
+          }
+          if (bootPrewarmOptionPresent) {
+            pushError('duplicate-option', 'bootPrewarm', 'bootPrewarm 同时在顶层与 callbacks 内提供（只能提供其一）');
+            continue;
+          }
+          bootPrewarmOptionPresent = true;
+          bootPrewarmOption = field.value;
+          bootPrewarmOptionPath = 'callbacks.bootPrewarm';
+          continue;
+        }
         if (['probeChrome', 'runProbes', 'runHostLoad'].includes(key) && typeof field.value !== 'function') {
           pushError('invalid-option', `callbacks.${key}`, `callbacks.${key} 必须为函数`);
           continue;
@@ -417,6 +448,32 @@ export async function buildM1FormalWindowLaunchPlan(options = {}) {
       }
     }
   }
+
+  // M443: bootPrewarm 分项校验/披露（对象：预检阶段 fail-closed；provider 函数：dry-run 不调用，execute 在锁外调用）
+  let bootPrewarmDisclosure;
+  let bootPrewarmSource = 'none';
+  if (bootPrewarmOptionPresent) {
+    if (typeof bootPrewarmOption === 'function') {
+      bootPrewarmSource = 'provider';
+      bootPrewarmDisclosure = buildM1BootPrewarmDisclosure(undefined, { source: 'provider', pending: true });
+    } else {
+      bootPrewarmSource = bootPrewarmOptionPath === 'callbacks.bootPrewarm' ? 'callbacks-option' : 'option';
+      bootPrewarmDisclosure = buildM1BootPrewarmDisclosure(bootPrewarmOption, { source: bootPrewarmSource });
+      if (!bootPrewarmDisclosure.ok) {
+        const first = bootPrewarmDisclosure.errors[0];
+        pushError(
+          'boot-prewarm-invalid',
+          bootPrewarmOptionPath,
+          `bootPrewarm 分项非法/缺项（fail-closed，不得伪造成 0）：${first ? `[${first.code}] ${first.message}` : 'invalid'}`,
+          { errors: bootPrewarmDisclosure.errors },
+        );
+      }
+    }
+  } else {
+    bootPrewarmDisclosure = buildM1BootPrewarmDisclosure(undefined, { source: 'none' });
+  }
+  summary.bootPrewarm = bootPrewarmDisclosure;
+  summary.bootPrewarmSource = bootPrewarmSource;
 
   let callbacks = null;
   let callbackSources = null;
@@ -633,6 +690,7 @@ export async function buildM1FormalWindowLaunchPlan(options = {}) {
   summary.lock.probeBaselineSource = callbackSources ? callbackSources.probeBaseline : null;
 
   runnerOptions.lock = lock;
+  if (bootPrewarmOptionPresent) runnerOptions.bootPrewarm = bootPrewarmOption;
   if (lockDriver !== undefined) runnerOptions.lockDriver = lockDriver;
   if (runnerDriverInput !== null) {
     if (runnerDriverInput.drivers !== undefined) runnerOptions.drivers = runnerDriverInput.drivers;
@@ -664,6 +722,39 @@ export async function buildM1FormalWindowLaunchPlan(options = {}) {
 // Launch runner
 // ---------------------------------------------------------------------------
 
+function bootPrewarmLaunchFields(disclosure) {
+  if (!isPlainObject(disclosure)) {
+    return {
+      bootPrewarmMs: null,
+      templateLevelWarmupPoints: null,
+      wasmInstantiateCallsDuringMountIR: null,
+      bootPrewarmSource: 'none',
+      bootPrewarm: null,
+    };
+  }
+  const measured = disclosure.measured === true && disclosure.ok === true && disclosure.verified === true;
+  const neg = isPlainObject(disclosure.negativeVerification) ? disclosure.negativeVerification : null;
+  return {
+    bootPrewarmMs: measured && typeof disclosure.bootPrewarmMs === 'number' && Number.isFinite(disclosure.bootPrewarmMs) && disclosure.bootPrewarmMs >= 0
+      ? disclosure.bootPrewarmMs
+      : null,
+    templateLevelWarmupPoints: measured && neg && neg.templateLevelWarmupPoints === 0 ? 0 : null,
+    wasmInstantiateCallsDuringMountIR: measured && neg && neg.wasmInstantiateCallsDuringMountIR === 0 ? 0 : null,
+    bootPrewarmSource: typeof disclosure.source === 'string' && disclosure.source.length > 0 ? disclosure.source : 'none',
+    bootPrewarm: disclosure,
+  };
+}
+
+function stableJson(value) {
+  if (value === null || typeof value !== 'object') {
+    const out = JSON.stringify(value);
+    return out === undefined ? 'undefined' : out;
+  }
+  if (Array.isArray(value)) return `[${value.map((item) => stableJson(item)).join(',')}]`;
+  const keys = Object.keys(value).sort();
+  return `{${keys.map((key) => `${JSON.stringify(key)}:${stableJson(value[key])}`).join(',')}}`;
+}
+
 function makeLaunchResult(patch) {
   return deepFreeze({
     schemaVersion: M1_FORMAL_WINDOW_LAUNCH_SCHEMA_VERSION,
@@ -682,6 +773,11 @@ function makeLaunchResult(patch) {
     lock: null,
     drivers: null,
     windowOutcome: null,
+    bootPrewarmMs: null,
+    templateLevelWarmupPoints: null,
+    wasmInstantiateCallsDuringMountIR: null,
+    bootPrewarmSource: 'none',
+    bootPrewarm: null,
     runner: null,
     errors: [],
     warnings: [],
@@ -706,6 +802,7 @@ export async function runM1FormalWindowLaunch(options = {}) {
     lock: plan.summary ? plan.summary.lock : null,
     drivers: plan.summary ? plan.summary.drivers : null,
     windowOutcome: plan.summary ? plan.summary.windowOutcome : null,
+    ...bootPrewarmLaunchFields(plan.summary ? plan.summary.bootPrewarm : null),
     warnings: plan.warnings.slice(),
   };
 
@@ -764,24 +861,64 @@ export async function runM1FormalWindowLaunch(options = {}) {
   const runnerErrors = Array.isArray(runnerResult.errors) ? runnerResult.errors.slice() : [];
   const runnerWarnings = Array.isArray(runnerResult.warnings) ? runnerResult.warnings.slice() : [];
   const dryRun = runnerResult.dryRun === true;
+
+  // M443: bootPrewarmMs 分项与负向核验字段（来自 runner plan.bootPrewarm；报告 disclosure 交叉核对）
+  const runnerBootDisclosure = isPlainObject(runnerResult.plan) && isPlainObject(runnerResult.plan.bootPrewarm)
+    ? runnerResult.plan.bootPrewarm
+    : (plan.summary && isPlainObject(plan.summary.bootPrewarm) ? plan.summary.bootPrewarm : null);
+  const runnerBootFields = bootPrewarmLaunchFields(runnerBootDisclosure);
+  const reportBoot = isPlainObject(runnerResult.report) && isPlainObject(runnerResult.report.disclosure)
+    && isPlainObject(runnerResult.report.disclosure.bootPrewarm)
+    ? runnerResult.report.disclosure.bootPrewarm
+    : null;
+  const measuredBoot = runnerBootFields.bootPrewarm !== null && runnerBootFields.bootPrewarm.measured === true;
+  let bootReportConsistent = true;
+  if (reportBoot !== null && runnerBootFields.bootPrewarm !== null
+    && stableJson(reportBoot) !== stableJson(runnerBootFields.bootPrewarm)) {
+    bootReportConsistent = false;
+    runnerErrors.push({
+      source: M1_FORMAL_WINDOW_LAUNCH_TOOL,
+      stage: 'runner',
+      code: 'boot-prewarm-report-mismatch',
+      path: 'bootPrewarm',
+      message: 'runner 报告的 disclosure.bootPrewarm 与 runner.plan.bootPrewarm 不一致（拒绝矛盾 boot 预热披露）',
+    });
+  } else if (measuredBoot && isPlainObject(runnerResult.report) && reportBoot === null) {
+    bootReportConsistent = false;
+    runnerErrors.push({
+      source: M1_FORMAL_WINDOW_LAUNCH_TOOL,
+      stage: 'runner',
+      code: 'boot-prewarm-report-missing',
+      path: 'bootPrewarm',
+      message: '已实测 bootPrewarmMs 但正式窗报告缺少 disclosure.bootPrewarm（§2.4.3 要求写入报告与 manifest）',
+    });
+  }
+  const ok = runnerResult.ok === true && bootReportConsistent;
+  const formalPass = runnerResult.formalPass === true && bootReportConsistent;
+  const overallPass = runnerResult.overallPass === true && bootReportConsistent;
+  const exitCode = bootReportConsistent
+    ? runnerResult.exitCode
+    : M1_FORMAL_WINDOW_LAUNCH_EXIT_CODES.FAIL;
   return makeLaunchResult({
     dryRun,
     executed: runnerResult.executed === true,
     stage: typeof runnerResult.stage === 'string' ? runnerResult.stage : 'runner',
-    ok: runnerResult.ok === true,
-    windowValid: runnerResult.windowValid === true,
-    formalPass: runnerResult.formalPass === true,
-    overallPass: runnerResult.overallPass === true,
-    exitCode: runnerResult.exitCode,
+    ok,
+    windowValid: runnerResult.windowValid === true && bootReportConsistent,
+    formalPass,
+    overallPass,
+    exitCode,
     lock: plan.summary.lock,
     drivers: plan.summary.drivers,
     windowOutcome: plan.summary.windowOutcome,
+    ...runnerBootFields,
     runner: runnerResult,
     errors: runnerErrors,
     warnings: basePatch.warnings.concat(runnerWarnings),
     notes: [
       'in-process launcher 已调用 M388 runM1FormalWindowRunner；锁协议/驱动/outerMeta 裁决全部在 runner 内完成',
       '本 envelope 的 ok/windowValid/formalPass/exitCode 镜像 runner 结果；完整产物见 runner 字段',
+      'bootPrewarmMs 分项单列披露（不计入 ≤20ms 冷挂载门）；负向核验 templateLevelWarmupPoints=0 / wasmInstantiateCallsDuringMountIR=0 仅在实测通过时为 0，未测为 null',
     ],
   });
 }
