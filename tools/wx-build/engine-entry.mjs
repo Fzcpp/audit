@@ -8,8 +8,10 @@
 // game.js 工厂通过共享引擎 bundle 调用带计时的 mount 入口。M450：同时透传
 // M442 wx-mount-renderer（mountRenderer 命名空间 + createWxMountRenderer 等
 // 导出）与 RENDERER_STATUS / FRAME_MS_STATUS（含 measured），供子包把真实
-// renderer 传给 withMountTiming 测得 frameMs。所有导出来自纯 JS 模块
-// （零 node: 导入），可被 M425 bundler 降级为 ES2018/CommonJS。
+// renderer 传给 withMountTiming 测得 frameMs。M454：re-export M454 wx-mount-pipeline
+// （mountPipeline 命名空间 + createWxMountPipeline / WX_MOUNT_PIPELINE_* 常量与错误类），
+// 把「内核布局 → drawPlan → 渲染器上传/首帧 → withMountTiming 计时」串进共享引擎 bundle。
+// 所有导出来自纯 JS 模块（零 node: 导入），可被 M425 bundler 降级为 ES2018/CommonJS。
 
 import { createWxEngineBoot } from '../../src/platform/wx/wx-engine-boot.mjs';
 
@@ -19,6 +21,7 @@ export * as wxWasmLoader from '../../src/platform/wx/wx-wasm-loader.mjs';
 export * as wxEngineBoot from '../../src/platform/wx/wx-engine-boot.mjs';
 export * as mountTiming from '../../src/platform/wx/wx-engine-mount-timing.mjs';
 export * as mountRenderer from '../../src/platform/wx/wx-mount-renderer.mjs';
+export * as mountPipeline from '../../src/platform/wx/wx-mount-pipeline.mjs';
 export * as kernel from '../../kernel/session.mjs';
 export * as fontShaper from '../../src/font-shaper-rs/index.mjs';
 export * as fontShaperBridge from '../../src/font-shaper-rs/l1-bridge.mjs';
@@ -157,6 +160,17 @@ export {
   inspectWxDrawPlan,
   freshWxFrameRecord,
 } from '../../src/platform/wx/wx-mount-renderer.mjs';
+
+export {
+  WX_MOUNT_PIPELINE_SCHEMA_VERSION,
+  WX_MOUNT_PIPELINE_EVIDENCE_LAYER,
+  WX_MOUNT_PIPELINE_LOG_PREFIX,
+  WX_MOUNT_PIPELINE_DEFAULT_CAPACITY,
+  WX_MOUNT_PIPELINE_DEFAULT_VIEWPORT,
+  WX_MOUNT_PIPELINE_ERROR_CODES,
+  WxMountPipelineError,
+  createWxMountPipeline,
+} from '../../src/platform/wx/wx-mount-pipeline.mjs';
 
 function isPlainOptions(value) {
   return value !== null && typeof value === 'object' && !Array.isArray(value);
