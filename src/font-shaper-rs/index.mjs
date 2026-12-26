@@ -31,6 +31,21 @@ export function isUnsupportedShapingCode(code) {
   return code === SHAPING_UNSUPPORTED_LIGATURE || code === SHAPING_UNSUPPORTED_CONTEXTUAL;
 }
 
+// Status codes returned by the Rust `fs_glyph_bbox` export (M525). Scoped to that
+// export and independent of the fs_parse_face error codes.
+export const GLYPH_BBOX_OK = 0;
+export const GLYPH_BBOX_NO_FACE = 1;
+export const GLYPH_BBOX_NO_GLYPH = 2;
+export const GLYPH_BBOX_NO_OUTLINE = 3;
+
+export function glyphBBoxReasonForCode(code) {
+  if (code === GLYPH_BBOX_NO_FACE) return 'no-face';
+  if (code === GLYPH_BBOX_NO_GLYPH) return 'no-glyph';
+  if (code === GLYPH_BBOX_NO_OUTLINE) return 'no-outline';
+  if (code === GLYPH_BBOX_OK) return 'ok';
+  return 'unknown';
+}
+
 const MAX_U32 = 0xffffffff;
 const MAX_CODE_POINT = 0x10ffff;
 
@@ -85,6 +100,15 @@ export class UnsupportedShapingError extends FontShaperError {
     this.name = 'UnsupportedShapingError';
     this.shapingCode = code;
     this.reason = shapingReasonForCode(code);
+  }
+}
+
+export class GlyphBBoxError extends FontShaperError {
+  constructor(message, status) {
+    super(message, status);
+    this.name = 'GlyphBBoxError';
+    this.statusCode = status;
+    this.reason = glyphBBoxReasonForCode(status);
   }
 }
 
@@ -290,6 +314,54 @@ export class FontShaper {
       throw new RangeError(`invalid kerning code points: ${leftCp}, ${rightCp}`);
     }
     return this.exports.fs_kern_of(l >>> 0, r >>> 0);
+  }
+
+  // True when the loaded wasm exposes `fs_glyph_bbox` (M525). Older wasm builds
+  // without the export keep working: glyphBoundingBox() returns null instead of
+  // throwing so callers can fall back to their previous measurement path.
+  get supportsGlyphBoundingBox() {
+    return typeof this.exports.fs_glyph_bbox === 'function';
+  }
+
+  // Glyph ink bounding box in font units (y positive up) for a code point:
+  // `{ xMin, yMin, xMax, yMax }`. Reads the transient 4 x f32 wasm output buffer
+  // immediately after fs_glyph_bbox; status codes are scoped to that export:
+  // 0 ok, 1 no face parsed, 2 no glyph mapped for the code point, 3 mapped glyph
+  // has no outline. Non-zero statuses throw GlyphBBoxError with code/errorCode/
+  // statusCode set to the status and reason 'no-face' | 'no-glyph' | 'no-outline'.
+  // Returns null when the wasm lacks fs_glyph_bbox (legacy export set).
+  glyphBoundingBox(codePoint) {
+    this._requireFace();
+    const cp = normalizeCodePoint(codePoint);
+    if (cp < 0) {
+      throw new RangeError(`invalid codePoint ${codePoint}`);
+    }
+    const fn = this.exports.fs_glyph_bbox;
+    if (typeof fn !== 'function') return null;
+    const status = fn.call(this.exports, cp >>> 0) | 0;
+    if (status !== GLYPH_BBOX_OK) {
+      const hex = cp.toString(16).toUpperCase().padStart(4, '0');
+      throw new GlyphBBoxError(
+        `fs_glyph_bbox failed with status ${status} (${glyphBBoxReasonForCode(status)}) for U+${hex}`,
+        status,
+      );
+    }
+    const outPtr = this.exports.fs_output_ptr() >>> 0;
+    const view = new Float32Array(this.memory.buffer, outPtr, 4);
+    return {
+      xMin: view[0],
+      yMin: view[1],
+      xMax: view[2],
+      yMax: view[3],
+    };
+  }
+
+  getGlyphBBox(codePoint) {
+    return this.glyphBoundingBox(codePoint);
+  }
+
+  glyphBBox(codePoint) {
+    return this.glyphBoundingBox(codePoint);
   }
 
   checkShaping(codePointsIterable) {

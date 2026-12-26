@@ -40,7 +40,7 @@
  *   或内容尺寸）。align-items 支持 stretch / flex-start / flex-end / center（START/END/NORMAL 归一，
  *   baseline 按 flex-start 处理）；justify-content 支持 flex-start / center / flex-end /
  *   space-between / space-around / space-evenly（NORMAL 按 flex-start）。不实现 align-self / align-content。
- * - 文本节点识别：`nodeType === 3`，或 `type === 'text' | '#text'`，或带字符串 `text` 且没有子节点。
+ * - 文本节点识别：带数值 `nodeType` 时仅 `nodeType === 3` 是文本节点（元素/文档/片段永不是，即便其 `text` getter 返回字符串）；无数值 `nodeType` 时回退到 `type === 'text' | '#text'` 或「带字符串 `text` 且没有子节点」。
  * - 子节点读取：优先 `childNodes`，其次 `children`。
  */
 
@@ -133,7 +133,10 @@ function hasChildNodes(node) {
 
 function isTextNode(node) {
   if (!node || typeof node !== 'object') return false;
-  if (node.nodeType === 3) return true;
+  // 数值 nodeType 是权威信号：仅 3（文本）为文本节点；元素（1）/文档（9）/片段（11）/
+  // 注释（8）等永不是——即便其 text getter 返回字符串（如 air-vnode VElement 的
+  // get text() { return this.textContent; }），也必须走元素布局产生盒子。
+  if (typeof node.nodeType === 'number') return node.nodeType === 3;
   if (node.type === 'text' || node.type === '#text') return true;
   if (typeof node.text === 'string' && !hasChildNodes(node)) return true;
   return false;
@@ -143,6 +146,8 @@ function getNodeText(node) {
   if (!node || typeof node !== 'object') return '';
   if (typeof node.text === 'string') return node.text;
   if (typeof node.textContent === 'string') return node.textContent;
+  if (typeof node.data === 'string') return node.data;
+  if (typeof node.nodeValue === 'string') return node.nodeValue;
   return '';
 }
 

@@ -85,6 +85,28 @@ export const AUDIT_OUT_COLUMNS = Object.freeze({
   lineCount: 11,
 });
 
+// M522: per-line LineBox output surface (audit_line_output_ptr/count/stride).
+// Each row is 8 f32: [node_id, line_index, start_char, end_char, x, width,
+// baseline_y, flags]. Rows are emitted in box slot order, then line_index
+// ascending; x/width/baseline_y are global CSS px matching the box rect and
+// start_char/end_char are character offsets relative to node text. flags:
+// bit0 = first line of the node, bit1 = last line of the node.
+export const AUDIT_LINE_STRIDE = 8;
+export const AUDIT_LINE_COLUMNS = Object.freeze({
+  nodeId: 0,
+  lineIndex: 1,
+  startChar: 2,
+  endChar: 3,
+  x: 4,
+  width: 5,
+  baselineY: 6,
+  flags: 7,
+});
+export const AUDIT_LINE_FLAGS = Object.freeze({
+  FIRST: 1,
+  LAST: 2,
+});
+
 const ROOT_SENTINEL = 0xffffffff;
 const MAX_EXACT_F32_ID = 0x00ffffff;
 // style field index lookup for the fast cursor encoder (STYLE_FIELD_KEYS order is the wire order)
@@ -140,6 +162,9 @@ export const AUDIT_ABI = Object.freeze({
   parentUnchanged: AUDIT_PARENT_UNCHANGED,
   outputStride: AUDIT_OUTPUT_STRIDE,
   outColumns: AUDIT_OUT_COLUMNS,
+  lineStride: AUDIT_LINE_STRIDE,
+  lineColumns: AUDIT_LINE_COLUMNS,
+  lineFlags: AUDIT_LINE_FLAGS,
 });
 
 /**
@@ -929,6 +954,98 @@ function copySharedOutputToSoa(soa, sharedFloats, boxCount, stride, keyByNodeId)
   soa.nodeKeys = nodeKeys;
   soa.boxCount = boxCount;
   return nodeKeys;
+}
+
+function hasLineOutputExports(api) {
+  return Boolean(api)
+    && typeof api.audit_line_output_ptr === 'function'
+    && typeof api.audit_line_output_count === 'function'
+    && typeof api.audit_line_output_stride === 'function';
+}
+
+function emptyLineSoa(available) {
+  return {
+    available,
+    lineCount: 0,
+    stride: AUDIT_LINE_STRIDE,
+    nodeIds: new Uint32Array(0),
+    nodeKeys: [],
+    lineIndex: new Uint32Array(0),
+    startChar: new Uint32Array(0),
+    endChar: new Uint32Array(0),
+    x: new Float32Array(0),
+    width: new Float32Array(0),
+    baselineY: new Float32Array(0),
+    flags: new Uint32Array(0),
+    raw: new Float32Array(0),
+  };
+}
+
+// M522: read the kernel's per-line LineBox side buffer into a detached result
+// snapshot. Legacy/mock export sets without the three audit_line_output_*
+// exports degrade to an empty, available:false object instead of failing.
+function readLineOutputSoa(api, status, keyByNodeId) {
+  if (!hasLineOutputExports(api)) return emptyLineSoa(false);
+  if (status !== AUDIT_STATUS_OK) return emptyLineSoa(true);
+  const stride = api.audit_line_output_stride() >>> 0;
+  const lineCount = api.audit_line_output_count() >>> 0;
+  if (lineCount === 0) return emptyLineSoa(true);
+  if (stride !== AUDIT_LINE_STRIDE) {
+    throw new AuditKernelSessionError(`audit_line_output_stride() must be ${AUDIT_LINE_STRIDE}, got ${stride}`, { code: 'WASM_ABI', status });
+  }
+  const ptr = api.audit_line_output_ptr() >>> 0;
+  const byteLength = lineCount * stride * 4;
+  const buffer = api.memory && api.memory.buffer;
+  if (!buffer || ptr % 4 !== 0 || ptr + byteLength > buffer.byteLength) {
+    throw new AuditKernelSessionError(
+      `audit_line_output_ptr()/${lineCount} rows out of bounds (ptr=${ptr}, bytes=${byteLength}, memory=${buffer ? buffer.byteLength : 0})`,
+      { code: 'WASM_ABI', status },
+    );
+  }
+  // Copy out immediately: the shared wasm line buffer is overwritten by the next audit_step.
+  const raw = new Float32Array(new Float32Array(buffer, ptr, lineCount * stride));
+  const nodeIds = new Uint32Array(lineCount);
+  const lineIndex = new Uint32Array(lineCount);
+  const startChar = new Uint32Array(lineCount);
+  const endChar = new Uint32Array(lineCount);
+  const xs = new Float32Array(lineCount);
+  const widths = new Float32Array(lineCount);
+  const baselines = new Float32Array(lineCount);
+  const flags = new Uint32Array(lineCount);
+  const mapKeys = keyByNodeId instanceof Map;
+  const nodeKeys = new Array(lineCount);
+  for (let i = 0, base = 0; i < lineCount; i += 1, base += stride) {
+    const id = raw[base + AUDIT_LINE_COLUMNS.nodeId] >>> 0;
+    nodeIds[i] = id;
+    lineIndex[i] = raw[base + AUDIT_LINE_COLUMNS.lineIndex] >>> 0;
+    startChar[i] = raw[base + AUDIT_LINE_COLUMNS.startChar] >>> 0;
+    endChar[i] = raw[base + AUDIT_LINE_COLUMNS.endChar] >>> 0;
+    xs[i] = raw[base + AUDIT_LINE_COLUMNS.x];
+    widths[i] = raw[base + AUDIT_LINE_COLUMNS.width];
+    baselines[i] = raw[base + AUDIT_LINE_COLUMNS.baselineY];
+    flags[i] = raw[base + AUDIT_LINE_COLUMNS.flags] >>> 0;
+    if (mapKeys) {
+      const key = keyByNodeId.get(id);
+      nodeKeys[i] = key !== undefined ? key : id;
+    } else {
+      nodeKeys[i] = id;
+    }
+  }
+  return {
+    available: true,
+    lineCount,
+    stride,
+    nodeIds,
+    nodeKeys,
+    lineIndex,
+    startChar,
+    endChar,
+    x: xs,
+    width: widths,
+    baselineY: baselines,
+    flags,
+    raw,
+  };
 }
 
 export function validateAuditWasmExports(candidate) {
@@ -2997,6 +3114,7 @@ export class AuditKernelSession {
     return {
       status,
       boxesSoA: this._buildPublicSoa(boxCount, meta.keyByNodeId || null, nodeKeysPreset),
+      linesSoA: readLineOutputSoa(api, status, meta.keyByNodeId || null),
       boxCount,
       needsFull: meta.needsFull !== undefined ? Boolean(meta.needsFull) : status === AUDIT_STATUS_RESYNC,
       resyncRecovered: Boolean(meta.resyncRecovered),
@@ -3014,6 +3132,18 @@ export class AuditKernelSession {
     const count = api.audit_box_count() >>> 0;
     const stride = api.audit_output_stride() >>> 0;
     return new Float32Array(api.memory.buffer, api.audit_output_ptr() >>> 0, count * stride);
+  }
+
+  // Zero-copy live view over the kernel line buffer (valid until the next audit_step).
+  // Returns an empty view when the loaded wasm predates the M522 line-output exports.
+  rawLineOutputView() {
+    this._assertAlive();
+    const api = this.exports;
+    if (!hasLineOutputExports(api)) return new Float32Array(0);
+    const count = api.audit_line_output_count() >>> 0;
+    const stride = api.audit_line_output_stride() >>> 0;
+    if (count === 0) return new Float32Array(0);
+    return new Float32Array(api.memory.buffer, api.audit_line_output_ptr() >>> 0, count * stride);
   }
 
   sessionInfo(treeKey) {

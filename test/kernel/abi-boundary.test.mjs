@@ -92,6 +92,9 @@ test('M118 every wasm export exists and yields a positive-call result', async ()
     'audit_box_count',
     'audit_output_ptr',
     'audit_output_stride',
+    'audit_line_output_ptr',
+    'audit_line_output_count',
+    'audit_line_output_stride',
   ];
   for (const name of names) {
     assert.equal(typeof api[name], 'function', `export '${name}' must be a function`);
@@ -101,6 +104,10 @@ test('M118 every wasm export exists and yields a positive-call result', async ()
   const countBefore = api.audit_session_count();
   assert.equal(api.audit_status(), 0);
   assert.equal(api.audit_output_stride(), 12);
+  // M522: per-line LineBox read-only side buffer (stride 8 f32, starts empty).
+  assert.equal(api.audit_line_output_stride(), 8);
+  assert.equal(api.audit_line_output_count(), 0);
+  assert.ok(api.audit_line_output_ptr() > 0);
   assert.ok(api.audit_input_ptr() > 0);
   assert.ok(api.audit_style_ptr() > 0);
   assert.ok(api.audit_aux_ptr() > 0);
@@ -539,6 +546,9 @@ test('M118 dist wasm is present and crate hygiene holds for new boundary coverag
   assert.ok(abiSource.includes('fn audit_session_count'), 'audit_session_count export source present');
   assert.ok(abiSource.includes('fn audit_debug_slot_len'), 'audit_debug_slot_len export source present');
   assert.ok(abiSource.includes('fn audit_debug_text_count'), 'audit_debug_text_count export source present');
+  assert.ok(abiSource.includes('fn audit_line_output_ptr'), 'audit_line_output_ptr export source present');
+  assert.ok(abiSource.includes('fn audit_line_output_count'), 'audit_line_output_count export source present');
+  assert.ok(abiSource.includes('fn audit_line_output_stride'), 'audit_line_output_stride export source present');
 });
 
 test('M118 sync construction via createAuditKernelSessionSync still validates exports', async () => {

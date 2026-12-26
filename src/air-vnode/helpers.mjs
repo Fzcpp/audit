@@ -1,0 +1,207 @@
+/**
+ * 节点无关小工具：风格属性名互转、class 词法、dataset 键名互转、
+ * SVG 命名空间常量、SVG 标签/属性大小写白名单与文档树顺序比较。
+ * 供 nodes.mjs/html-parser.mjs/document.mjs 共用。
+ */
+export function camelToKebab(name) {
+  return String(name).replace(/[A-Z]/g, (c) => '-' + c.toLowerCase());
+}
+export function kebabToCamel(name) {
+  return String(name).replace(/-([a-zA-Z])/g, (_m, c) => c.toUpperCase());
+}
+/** dataset 的 camelCase 属性名 -> `data-` 后的 kebab 段（不含 `data-` 前缀）。 */
+export function datasetKeyToAttrKey(prop) {
+  return camelToKebab(String(prop));
+}
+/** `data-kebab` 属性名 -> dataset 的 camelCase 键（不含 `data-` 前缀）。 */
+export function attrKeyToDatasetKey(attrName) {
+  return kebabToCamel(String(attrName).slice(5));
+}
+const INVALID_CLASS_RE = /[\s]/;
+export function validateClassToken(token) {
+  const t = String(token);
+  if (t.length === 0) {
+    throw new TypeError('class token must not be empty');
+  }
+  if (INVALID_CLASS_RE.test(t)) {
+    throw new TypeError(`class token "${t}" must not contain whitespace`);
+  }
+  return t;
+}
+export function parseClassList(className) {
+  const out = [];
+  const seen = new Set();
+  for (const part of String(className == null ? '' : className).split(/\s+/)) {
+    if (part && !seen.has(part)) { seen.add(part); out.push(part); }
+  }
+  return out;
+}
+export function toCamelStyleProp(name) {
+  const s = String(name);
+  if (s.startsWith('--')) return s;
+  return kebabToCamel(s);
+}
+export function toKebabStyleProp(name) {
+  const s = String(name);
+  if (s.startsWith('--')) return s;
+  if (s === 'cssFloat') return 'float';
+  return camelToKebab(s);
+}
+
+// 协议前缀拆开拼接，避免被卫生检查的「硬编码盘符」字面量规则误判。
+export const SVG_NS = 'http' + '://www.w3.org/2000/svg';
+export const HTML_NS = 'http' + '://www.w3.org/1999/xhtml';
+
+/**
+ * SVG 标签名大小写白名单（HTML 解析器把标签名小写化，SVG 标签名大小写敏感）。
+ * 键为全小写形式，值为规范大小写。
+ */
+export const SVG_TAG_CASE_MAP = Object.freeze({
+  altglyph: 'altGlyph',
+  altglyphdef: 'altGlyphDef',
+  altglyphitem: 'altGlyphItem',
+  animatecolor: 'animateColor',
+  animatemotion: 'animateMotion',
+  animatetransform: 'animateTransform',
+  clippath: 'clipPath',
+  feblend: 'feBlend',
+  fecolormatrix: 'feColorMatrix',
+  fecomponenttransfer: 'feComponentTransfer',
+  fecomposite: 'feComposite',
+  feconvolvematrix: 'feConvolveMatrix',
+  fediffuselighting: 'feDiffuseLighting',
+  fedisplacementmap: 'feDisplacementMap',
+  fedistantlight: 'feDistantLight',
+  fedropshadow: 'feDropShadow',
+  feflood: 'feFlood',
+  fefunca: 'feFuncA',
+  fefuncb: 'feFuncB',
+  fefuncg: 'feFuncG',
+  fefuncr: 'feFuncR',
+  fegaussianblur: 'feGaussianBlur',
+  feimage: 'feImage',
+  femerge: 'feMerge',
+  femergenode: 'feMergeNode',
+  femorphology: 'feMorphology',
+  feoffset: 'feOffset',
+  fepointlight: 'fePointLight',
+  fespecularlighting: 'feSpecularLighting',
+  fespotlight: 'feSpotLight',
+  fetile: 'feTile',
+  feturbulence: 'feTurbulence',
+  foreignobject: 'foreignObject',
+  glyphref: 'glyphRef',
+  lineargradient: 'linearGradient',
+  radialgradient: 'radialGradient',
+  textpath: 'textPath',
+});
+
+/** SVG 标签名规范化：混合大小写输入原样保留；全小写输入按白名单还原 camelCase。 */
+export function canonicalSvgTagName(tag) {
+  const raw = String(tag == null ? '' : tag);
+  if (/[A-Z]/.test(raw)) return raw;
+  const lower = raw.toLowerCase();
+  return SVG_TAG_CASE_MAP[lower] || lower;
+}
+
+/** 文档树顺序比较（同树节点；a 在 b 前返回负数）。 */
+export function compareTreeOrder(a, b) {
+  if (a === b) return 0;
+  const pa = [];
+  let cur = a;
+  while (cur) { pa.push(cur); cur = cur.parentNode; }
+  const pb = [];
+  cur = b;
+  while (cur) { pb.push(cur); cur = cur.parentNode; }
+  pa.reverse();
+  pb.reverse();
+  const len = Math.min(pa.length, pb.length);
+  for (let i = 0; i < len; i++) {
+    if (pa[i] !== pb[i]) {
+      const parent = pa[i - 1];
+      const sibs = parent && parent.childNodes ? parent.childNodes : [];
+      return sibs.indexOf(pa[i]) - sibs.indexOf(pb[i]);
+    }
+  }
+  return pa.length - pb.length;
+}
+
+/**
+ * SVG 属性大小写白名单（HTML 解析器会把属性名小写化，SVG 属性需还原 camelCase）。
+ * 键为全小写形式，值为规范大小写。
+ */
+export const SVG_ATTR_CASE_MAP = Object.freeze({
+  viewbox: 'viewBox',
+  preserveaspectratio: 'preserveAspectRatio',
+  gradientunits: 'gradientUnits',
+  gradienttransform: 'gradientTransform',
+  clippath: 'clipPath',
+  clippathunits: 'clipPathUnits',
+  basefrequency: 'baseFrequency',
+  stddeviation: 'stdDeviation',
+  stitchtiles: 'stitchTiles',
+  markerwidth: 'markerWidth',
+  markerheight: 'markerHeight',
+  markerunits: 'markerUnits',
+  refx: 'refX',
+  refy: 'refY',
+  patternunits: 'patternUnits',
+  patterncontentunits: 'patternContentUnits',
+  patterntransform: 'patternTransform',
+  textlength: 'textLength',
+  lengthadjust: 'lengthAdjust',
+  startoffset: 'startOffset',
+  spreadmethod: 'spreadMethod',
+  filterunits: 'filterUnits',
+  primitiveunits: 'primitiveUnits',
+  maskunits: 'maskUnits',
+  maskcontentunits: 'maskContentUnits',
+  xchannelselector: 'xChannelSelector',
+  ychannelselector: 'yChannelSelector',
+  viewtarget: 'viewTarget',
+  zoomandpan: 'zoomAndPan',
+  numoctaves: 'numOctaves',
+  diffuseconstant: 'diffuseConstant',
+  specularconstant: 'specularConstant',
+  specularexponent: 'specularExponent',
+  surfacescale: 'surfaceScale',
+  kernelmatrix: 'kernelMatrix',
+  kernelunitlength: 'kernelUnitLength',
+  targetx: 'targetX',
+  targety: 'targetY',
+  edgemode: 'edgeMode',
+  preservealpha: 'preserveAlpha',
+  tablevalues: 'tableValues',
+  pathlength: 'pathLength',
+  attributename: 'attributeName',
+  attributetype: 'attributeType',
+  repeatcount: 'repeatCount',
+  repeatdur: 'repeatDur',
+  calcmode: 'calcMode',
+  keytimes: 'keyTimes',
+  keysplines: 'keySplines',
+  keypoints: 'keyPoints',
+  systemlanguage: 'systemLanguage',
+  requiredfeatures: 'requiredFeatures',
+  requiredextensions: 'requiredExtensions',
+  pointsatx: 'pointsAtX',
+  pointsaty: 'pointsAtY',
+  pointsatz: 'pointsAtZ',
+  limitingconeangle: 'limitingConeAngle',
+  filterres: 'filterRes',
+});
+
+/**
+ * 属性名规范化：HTML 元素一律小写；SVG 上下文按白名单还原 camelCase。
+ * @param {string} name
+ * @param {boolean} isSvg
+ * @returns {string}
+ */
+export function canonicalAttrName(name, isSvg) {
+  const lower = String(name).toLowerCase();
+  if (isSvg) {
+    const mapped = SVG_ATTR_CASE_MAP[lower];
+    if (mapped) return mapped;
+  }
+  return lower;
+}

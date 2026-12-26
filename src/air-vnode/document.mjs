@@ -1,0 +1,403 @@
+/**
+ * VirtualDocument：纯 JS 文档根 + 脏队列 + id 索引 + 查询入口。
+ * 浏览器/wx 能力（布局、defaultView、帧调度）全部经注入字段 `_layoutProvider` /
+ * `defaultView` / `_frameScheduler` / `_platform` 读取，本文件不访问任何宿主全局标识符。
+ *
+ * 脏批次契约（对应 air-contracts/vnode-contract.mjs 的 onDirtyBatch）：
+ * - `_enqueueDirty` 用 Map<node, record> + 保序数组 O(1) 合并（首次出现顺序）；
+ * - `onDirtyBatch(cb)` 订阅合并脏批次，返回取消订阅函数；
+ * - `flushDirtyBatch()` 默认「取走批次并投递订阅者」（可传 `{notify:false}` 只同步拉取），
+ *   `deliverDirtyBatch()` / `notifyDirtySubscribers()` 是同一语义的契约投递入口；
+ * - 重入安全：订阅者回调执行期间再次产生的脏记录只入队，绝不在同一调用栈重入回调；
+ *   回调内再次调用投递入口直接返回 []，变更留给下一批次；
+ * - 帧调度：若注入了帧调度器（`setFrameScheduler` / `_platform.requestFrame` /
+ *   `defaultView.requestAnimationFrame` 兼容对象），有订阅者且产生脏记录时自动按帧投递，
+ *   回调内产生的变更在下一帧合并交付。
+ *
+ * selector 支持范围见 query.mjs（状态伪类、属性运算符、an+b；语法错误抛
+ * SelectorSyntaxError，合法但未实现的伪类不抛错并按不匹配处理）。
+ */
+import { DIRTY, mergeDirtyMask } from '../air-contracts/index.mjs';
+import { VNode, VElement, VText, VComment, VFragment, adoptInto } from './nodes.mjs';
+import { VEvent, EVENT_PHASE } from './events.mjs';
+import { queryAll, queryOne, collectElements, makeNodeList } from './query.mjs';
+import { parseHtmlFragment } from './html-parser.mjs';
+import { serializeNode } from './serialize.mjs';
+import { SVG_NS, compareTreeOrder } from './helpers.mjs';
+
+export class VirtualDocument extends VNode {
+  constructor(defaultView = null, options = null) {
+    super(9, '#document');
+    this.nodeName = '#document';
+    this._idIndex = new Map();
+    this._dirtyRecords = []; // [{node, mask}] 首次出现顺序
+    this._dirtyIndex = new Map(); // node -> record（O(1) 合并）
+    this._dirtySubscribers = new Set();
+    this._delivering = false;
+    this._deliveryScheduled = false;
+    this._inScheduleCall = false;
+    this._frameScheduler = null;
+    this._platform = null;
+    this._eventErrorHandler = null;
+    this._layoutProvider = null;
+    this.defaultView = defaultView;
+    this.activeElement = null;
+    this.documentElement = null;
+    this.head = null;
+    this.body = null;
+    this.readyState = 'complete';
+    if (options && typeof options === 'object') {
+      if (options.frameScheduler) this._frameScheduler = options.frameScheduler;
+      if (options.platform) this._platform = options.platform;
+    }
+    // 骨架：html > head + body（建完后清空脏队列，初始骨架不计入脏批次）。
+    const html = this.createElement('html');
+    const head = this.createElement('head');
+    const body = this.createElement('body');
+    html.appendChild(head);
+    html.appendChild(body);
+    this.appendChild(html);
+    this.documentElement = html;
+    this.head = head;
+    this.body = body;
+    this.activeElement = body;
+    this._clearDirty();
+  }
+  get nodeTypeName() { return 'DOCUMENT_NODE'; }
+  // ---- 工厂 ----
+  createElement(tag) {
+    const el = new VElement(tag);
+    el.ownerDocument = this;
+    return el;
+  }
+  createElementNS(ns, tag) {
+    const namespace = ns == null ? '' : String(ns).trim();
+    const isSvg = namespace === SVG_NS;
+    const el = isSvg
+      ? new VElement(tag, { svgNamespace: true, fixed: true })
+      : new VElement(tag, { svgNamespace: false, fixed: true });
+    el.ownerDocument = this;
+    return el;
+  }
+  createTextNode(data) {
+    const t = new VText(data == null ? '' : String(data));
+    t.ownerDocument = this;
+    return t;
+  }
+  createComment(data) {
+    const c = new VComment(data == null ? '' : String(data));
+    c.ownerDocument = this;
+    return c;
+  }
+  createDocumentFragment() {
+    const f = new VFragment();
+    f.ownerDocument = this;
+    return f;
+  }
+  createEvent(interfaceName) {
+    // 宽松实现：Event/UIEvent/MouseEvent/KeyboardEvent 等一律返回 VEvent，
+    // initEvent/initMouseEvent/initKeyboardEvent 补丁常用字段。
+    const ev = new VEvent('event');
+    ev.initEvent = (type, bubbles, cancelable) => {
+      ev.type = String(type);
+      ev.bubbles = Boolean(bubbles);
+      ev.cancelable = Boolean(cancelable);
+    };
+    ev.initMouseEvent = (type, bubbles, cancelable, _view, _detail, sx, sy, cx, cy) => {
+      ev.initEvent(type, bubbles, cancelable);
+      if (typeof cx === 'number') ev.clientX = cx;
+      if (typeof cy === 'number') ev.clientY = cy;
+      if (typeof sx === 'number') ev.screenX = sx;
+      if (typeof sy === 'number') ev.screenY = sy;
+    };
+    ev.initKeyboardEvent = (type, bubbles, cancelable, _view, key) => {
+      ev.initEvent(type, bubbles, cancelable);
+      if (key !== undefined) ev.key = String(key);
+    };
+    void interfaceName;
+    return ev;
+  }
+  createRange() {
+    const doc = this;
+    return {
+      startContainer: doc.body,
+      startOffset: 0,
+      endContainer: doc.body,
+      endOffset: 0,
+      collapsed: true,
+      commonAncestorContainer: doc.body,
+      setStart(node, offset) { this.startContainer = node; this.startOffset = offset; this.collapsed = this.startContainer === this.endContainer && this.startOffset === this.endOffset; },
+      setEnd(node, offset) { this.endContainer = node; this.endOffset = offset; this.collapsed = this.startContainer === this.endContainer && this.startOffset === this.endOffset; },
+      selectNode(node) { this.startContainer = node.parentNode || node; this.endContainer = node.parentNode || node; },
+      selectNodeContents(node) { this.startContainer = node; this.endContainer = node; this.startOffset = 0; this.endOffset = node.childNodes.length; },
+      collapse(toStart) { if (toStart) { this.endContainer = this.startContainer; this.endOffset = this.startOffset; } else { this.startContainer = this.endContainer; this.startOffset = this.endOffset; } this.collapsed = true; },
+      cloneRange() { const r = doc.createRange(); Object.assign(r, this); return r; },
+      toString() {
+        const sc = this.startContainer;
+        if (!sc) return '';
+        if (sc.nodeType === 3) {
+          const ec = this.endContainer;
+          if (ec === sc) return (sc.data || '').slice(this.startOffset, this.endOffset);
+          return (sc.data || '').slice(this.startOffset);
+        }
+        return sc.textContent || '';
+      },
+    };
+  }
+  // ---- id 索引（Map<id, Set<node>>，保留重复 id 的全部节点）----
+  _trackIdNode(id, node) {
+    let set = this._idIndex.get(id);
+    if (!set) { set = new Set(); this._idIndex.set(id, set); }
+    set.add(node);
+  }
+  _untrackIdNode(id, node) {
+    const set = this._idIndex.get(id);
+    if (!set) return;
+    set.delete(node);
+    if (set.size === 0) this._idIndex.delete(id);
+  }
+  _registerSubtree(node) {
+    if (!node) return;
+    if (node.nodeType === 1) {
+      const id = node._attrs.get('id');
+      if (id) this._trackIdNode(id, node);
+    }
+    for (const c of node.childNodes || []) this._registerSubtree(c);
+  }
+  _unregisterSubtree(node) {
+    if (!node) return;
+    if (node.nodeType === 1) {
+      const id = node._attrs.get('id');
+      if (id) this._untrackIdNode(id, node);
+    }
+    for (const c of node.childNodes || []) this._unregisterSubtree(c);
+  }
+  _updateIdIndex(node, oldId, newId) {
+    if (oldId && oldId !== newId) this._untrackIdNode(oldId, node);
+    if (newId) {
+      // 仅当节点已接入文档树时登记；未接入的节点等挂载时再登记。
+      if (this.contains(node)) this._trackIdNode(newId, node);
+    }
+  }
+  _rebuildIdIndex() {
+    this._idIndex.clear();
+    this._registerSubtree(this.documentElement);
+  }
+  getElementById(id) {
+    const key = String(id == null ? '' : id);
+    if (!key) return null;
+    const set = this._idIndex.get(key);
+    if (set && set.size) {
+      let best = null;
+      for (const n of [...set]) {
+        if (n._attrs.get('id') !== key || !this.contains(n)) { set.delete(n); continue; }
+        if (best === null || compareTreeOrder(n, best) < 0) best = n;
+      }
+      if (set.size === 0) this._idIndex.delete(key);
+      if (best) return best;
+    }
+    // 兜底全树扫描（索引未覆盖的路径）：返回文档顺序第一个命中。
+    for (const el of collectElements(this, true)) {
+      if (el._attrs.get('id') === key) { this._trackIdNode(key, el); return el; }
+    }
+    return null;
+  }
+  // ---- 查询 ----
+  querySelector(selector) { return queryOne(this.documentElement || this, selector, true); }
+  querySelectorAll(selector) { return queryAll(this.documentElement || this, selector, true); }
+  getElementsByTagName(tag) {
+    const t = String(tag).toUpperCase();
+    return makeNodeList(collectElements(this.documentElement || this, true)
+      .filter((e) => t === '*' || String(e.tagName).toUpperCase() === t));
+  }
+  getElementsByClassName(cls) {
+    const tokens = String(cls).trim().split(/\s+/).filter(Boolean);
+    if (!tokens.length) return makeNodeList([]);
+    return makeNodeList(collectElements(this.documentElement || this, true)
+      .filter((e) => tokens.every((t) => e.classList.contains(t))));
+  }
+  getElementsByName(name) {
+    const v = String(name);
+    return makeNodeList(collectElements(this.documentElement || this, true)
+      .filter((e) => e.getAttribute('name') === v));
+  }
+  // ---- 脏队列 ----
+  /** 双签名：节点调用 `doc._enqueueDirty(node, mask)`；document 自身调用 `doc._enqueueDirty(mask)`。 */
+  _enqueueDirty(nodeOrMask, mask) {
+    if (mask === undefined && typeof nodeOrMask === 'number') {
+      this._recordDirty(this, nodeOrMask);
+      return;
+    }
+    this._recordDirty(nodeOrMask, mask);
+  }
+  _recordDirty(node, mask) {
+    if (!node) return;
+    const m = mergeDirtyMask(0, mask | 0);
+    if (!m) return;
+    const existing = this._dirtyIndex.get(node);
+    if (existing) {
+      existing.mask = mergeDirtyMask(existing.mask, m);
+    } else {
+      const rec = { node, mask: m };
+      this._dirtyIndex.set(node, rec);
+      this._dirtyRecords.push(rec);
+    }
+    this._maybeScheduleDelivery();
+  }
+  markDirty(node, mask) { this._recordDirty(node, mask); }
+  _clearDirty() {
+    this._dirtyRecords = [];
+    this._dirtyIndex.clear();
+  }
+  /** 跨文档迁出子树时，清理旧文档脏队列里属于该子树的记录。 */
+  _pruneDirtySubtree(node) {
+    if (!node) return;
+    let removed = false;
+    const walk = (n) => {
+      if (this._dirtyIndex.delete(n)) removed = true;
+      for (const c of n.childNodes || []) walk(c);
+    };
+    walk(node);
+    if (removed) this._dirtyRecords = this._dirtyRecords.filter((r) => this._dirtyIndex.has(r.node));
+  }
+  /** 兼容旧内部字段名（只读视图；不要在外部改 length）。 */
+  get _dirtyQueue() { return this._dirtyRecords; }
+  get dirtyPendingCount() { return this._dirtyRecords.length; }
+  hasPendingDirty() { return this._dirtyRecords.length > 0; }
+  _resolveFrameScheduler() {
+    const candidates = [this._frameScheduler, this._platform, this.defaultView];
+    for (const c of candidates) {
+      if (!c) continue;
+      if (typeof c === 'function') return c;
+      if (typeof c === 'object') {
+        if (typeof c.requestFrame === 'function') return (cb) => c.requestFrame(cb);
+        if (typeof c.requestAnimationFrame === 'function') return (cb) => c.requestAnimationFrame(cb);
+      }
+    }
+    return null;
+  }
+  _maybeScheduleDelivery() {
+    if (!this._dirtySubscribers.size || this._delivering || this._deliveryScheduled || this._inScheduleCall) return;
+    if (!this._dirtyRecords.length) return;
+    if (!this._resolveFrameScheduler()) return;
+    this._scheduleDelivery();
+  }
+  _scheduleDelivery() {
+    if (this._deliveryScheduled || this._delivering || this._inScheduleCall) return;
+    let requestFrame = this._resolveFrameScheduler();
+    if (!requestFrame) return;
+    let guard = 0;
+    while (requestFrame) {
+      this._deliveryScheduled = true;
+      this._inScheduleCall = true;
+      let ranSync = false;
+      try {
+        requestFrame(() => {
+          this._deliveryScheduled = false;
+          if (this._delivering) return;
+          ranSync = true;
+          try { this.deliverDirtyBatch(); } catch { /* 订阅者异常不打断宿主帧循环 */ }
+        });
+      } catch (err) {
+        this._deliveryScheduled = false;
+        this._inScheduleCall = false;
+        throw err;
+      }
+      this._inScheduleCall = false;
+      // 异步调度：等真实帧回调触发后再投递。
+      if (!ranSync) break;
+      // 同步调度：回调内新增的脏记录在本次调用内按下一帧再排一次（有界循环）。
+      if (this._delivering) break;
+      if (!(this._dirtyRecords.length && this._dirtySubscribers.size)) break;
+      if (++guard >= 1000) break;
+      requestFrame = this._resolveFrameScheduler();
+      if (!requestFrame) break;
+    }
+  }
+  /**
+   * 取走合并后的脏批次；默认同时投递给 onDirtyBatch 订阅者（受重入守卫保护）。
+   * 传 { notify: false } 只做同步拉取不触发订阅者。
+   */
+  flushDirtyBatch(options) {
+    const notify = !options || options.notify !== false;
+    if (this._delivering) return [];
+    const batch = this._dirtyRecords.map((r) => ({ node: r.node, mask: r.mask }));
+    this._dirtyRecords = [];
+    this._dirtyIndex.clear();
+    if (notify && batch.length && this._dirtySubscribers.size) {
+      this._delivering = true;
+      let firstError = null;
+      try {
+        for (const cb of [...this._dirtySubscribers]) {
+          if (!this._dirtySubscribers.has(cb)) continue;
+          try { cb(batch); } catch (err) { if (!firstError) firstError = err; }
+        }
+      } finally {
+        this._delivering = false;
+      }
+      if (this._dirtyRecords.length && this._dirtySubscribers.size && !this._inScheduleCall) {
+        try { this._scheduleDelivery(); } catch { /* 调度失败不阻塞本次投递结果 */ }
+      }
+      if (firstError) throw firstError;
+    }
+    return batch;
+  }
+  deliverDirtyBatch() { return this.flushDirtyBatch(); }
+  notifyDirtySubscribers() { return this.flushDirtyBatch(); }
+  onDirtyBatch(cb) {
+    if (typeof cb !== 'function') throw new TypeError('onDirtyBatch requires a function');
+    this._dirtySubscribers.add(cb);
+    this._maybeScheduleDelivery();
+    return () => { this._dirtySubscribers.delete(cb); };
+  }
+  setFrameScheduler(scheduler) {
+    this._frameScheduler = scheduler || null;
+    this._maybeScheduleDelivery();
+  }
+  setPlatform(platform) {
+    this._platform = platform || null;
+    this._maybeScheduleDelivery();
+  }
+  setEventListenerErrorHandler(fn) {
+    this._eventErrorHandler = typeof fn === 'function' ? fn : null;
+  }
+  setPseudoState(nodeOrId, name, active) {
+    const node = typeof nodeOrId === 'string' ? this.getElementById(nodeOrId) : nodeOrId;
+    if (!node) return false;
+    if (typeof node.setPseudoState === 'function') node.setPseudoState(name, active);
+    else this._recordDirty(node, DIRTY.PSEUDO_CLASS);
+    return true;
+  }
+  // ---- 文本聚合 ----
+  get textContent() {
+    let out = '';
+    for (const c of this.childNodes) {
+      if (c.nodeType === 3) out += c.data ?? '';
+      else if (c.nodeType === 1 || c.nodeType === 11 || c.nodeType === 9) out += c.textContent;
+    }
+    return out;
+  }
+  set textContent(v) {
+    const s = v == null ? '' : String(v);
+    if (this.childNodes.length === 1 && this.childNodes[0].nodeType === 3 && (this.childNodes[0].data ?? '') === s) return;
+    if (this.childNodes.length === 0 && s === '') return;
+    const old = [...this.childNodes];
+    for (const c of old) this._detachChild(c);
+    if (s) this.appendChild(this.createTextNode(s));
+    this._enqueueDirty(DIRTY.TEXT | DIRTY.CHILD_LIST);
+  }
+  toHTML() {
+    return '<!DOCTYPE html>' + (this.documentElement ? serializeNode(this.documentElement) : '');
+  }
+  // ---- 序列化到字符串（body 视角的便捷别名）----
+  serialize() { return this.toHTML(); }
+}
+
+export function createVirtualDocument(defaultView = null, options = null) {
+  return new VirtualDocument(defaultView, options);
+}
+/** 工厂别名：与任务书中的 VirtualDocument 命名并存，两者等价。 */
+export function createDocument(defaultView = null, options = null) {
+  return new VirtualDocument(defaultView, options);
+}
+export { VEvent, EVENT_PHASE, adoptInto };

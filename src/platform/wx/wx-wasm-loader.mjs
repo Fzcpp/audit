@@ -14,7 +14,7 @@
 //   globalThis.WXWebAssembly → WebAssembly 适配；标准 WebAssembly 或不支持路径
 //   字符串（或路径 instantiate 失败）时走 arrayBuffer + instantiate 兜底
 //   （不使用流式编译，也不隐式发起远程下载）。
-// - 导出名列表校验（23 exports 布局内核 / 17 exports 字体整形 profile，或调用方
+// - 导出名列表校验（26 exports 布局内核 / 18 exports 字体整形 profile，或调用方
 //   显式 expectedExports 非空列表）；缺导出、类型不符或结果形状畸形一律抛
 //   WxWasmLoaderError，绝不伪造成功。
 
@@ -50,7 +50,8 @@ export class WxWasmLoaderError extends Error {
 }
 
 // 布局内核（crates/audit-layout-kernel/dist/audit_layout_kernel.wasm）当前 dist 的
-// 完整导出名（23 项：20 个函数 + memory + 2 个内部 global）。完整列表用于观测与
+// 完整导出名（26 项：23 个函数 + memory + 2 个内部 global；M522 增加
+// audit_line_output_count/ptr/stride 三个只读行盒导出）。完整列表用于观测与
 // 对拍；加载器默认要求 REQUIRED_EXPORTS（kernel/session.mjs 必需 16 函数 + memory），
 // 不强制 __data_end/__heap_base（docs/07 §4.4 要求 ABI 不导出 Global，iOS 重建去掉
 // 后不应阻断加载）。
@@ -65,6 +66,9 @@ export const AUDIT_LAYOUT_KERNEL_EXPORTS = Object.freeze([
   'audit_input_capacity',
   'audit_input_ensure_capacity',
   'audit_input_ptr',
+  'audit_line_output_count',
+  'audit_line_output_ptr',
+  'audit_line_output_stride',
   'audit_output_ptr',
   'audit_output_stride',
   'audit_session_count',
@@ -101,8 +105,9 @@ export const AUDIT_LAYOUT_KERNEL_REQUIRED_EXPORTS = Object.freeze([
 ]);
 
 // 字体整形（crates/audit-font-shaper/dist/audit_font_shaper.wasm）当前 dist 的
-// 完整导出名（17 项：14 个函数 + memory + 2 个内部 global）；必需列表不含
-// __data_end/__heap_base，原因同布局内核。
+// 完整导出名（18 项：15 个函数 + memory + 2 个内部 global；M525 增加
+// fs_glyph_bbox 字形墨迹包围盒导出）；必需列表不含 __data_end/__heap_base，
+// 原因同布局内核。
 export const AUDIT_FONT_SHAPER_EXPORTS = Object.freeze([
   'memory',
   'fs_advance_of',
@@ -111,6 +116,7 @@ export const AUDIT_FONT_SHAPER_EXPORTS = Object.freeze([
   'fs_descender_px',
   'fs_fill_advances',
   'fs_font_hash',
+  'fs_glyph_bbox',
   'fs_input_capacity',
   'fs_input_ensure_capacity',
   'fs_input_ptr',

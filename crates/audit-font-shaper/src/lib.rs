@@ -24,13 +24,22 @@
 //! Fonts whose Unicode cmap offers no format 4 / 12 base mapping subtable are rejected at parse
 //! time (9); format 14 Unicode Variation Sequence subtables are ignored because
 //! `Face::glyph_index` never reads them for base code point mapping.
+//!
+//! Glyph ink bounding box: `fs_glyph_bbox(code_point)` resolves the glyph through the face's
+//! Unicode cmap and writes the tight outline box (font units, y positive up) as four `f32`
+//! values `[x_min, y_min, x_max, y_max]` into the shared output buffer readable via
+//! `fs_output_ptr()`. Status codes are scoped to this export: `0` ok, `1` no face parsed,
+//! `2` no glyph mapped for the code point, `3` outline/bbox unavailable. The output buffer is
+//! transient shared state: read it immediately; any later `fs_fill_advances` or `fs_glyph_bbox`
+//! call overwrites it. Failed queries leave the buffer untouched.
 
 mod shaper;
 
 pub mod fixture;
 
 pub use shaper::{
-    fnv1a_32, is_combining_mark_or_variation_selector, kern_table_kern_units, ShaperError, ShapingCode,
+    fnv1a_32, is_combining_mark_or_variation_selector, kern_table_kern_units, GlyphBBoxCode,
+    ShaperError, ShapingCode,
 };
 
 use shaper::FaceMetrics;
@@ -115,6 +124,29 @@ impl Engine {
             return ShapingCode::Ok.code();
         };
         metrics.check_supported_shaping(&cps).code()
+    }
+
+    /// Write the glyph ink bounding box for `code_point` into the shared output buffer as four
+    /// `f32` font-unit values `[x_min, y_min, x_max, y_max]` (y positive up) and return `0`.
+    ///
+    /// Non-zero status codes (scoped to this export, distinct from `fs_parse_face` codes):
+    /// `1` no face parsed, `2` no glyph mapped for the code point, `3` mapped glyph has no
+    /// outline. On failure the output buffer is left untouched. The output buffer is transient:
+    /// read the four floats immediately via `fs_output_ptr()`; any later `fs_fill_advances` or
+    /// `fs_glyph_bbox` call overwrites it. Calling this does not affect `fs_advance_of`,
+    /// `fs_kern_of`, `fs_fill_advances` or other face metrics.
+    pub fn glyph_bbox(&mut self, code_point: u32) -> i32 {
+        let Some(metrics) = self.metrics.as_ref() else {
+            return GlyphBBoxCode::NoFace.code();
+        };
+        match metrics.glyph_bbox(code_point) {
+            Ok(bbox) => {
+                self.advance_output.clear();
+                self.advance_output.extend_from_slice(&bbox);
+                GlyphBBoxCode::Ok.code()
+            }
+            Err(code) => code.code(),
+        }
     }
 
     pub fn metrics(&self) -> Option<&FaceMetrics> {
@@ -202,6 +234,11 @@ pub extern "C" fn fs_kern_of(left_cp: u32, right_cp: u32) -> f32 {
 }
 
 #[no_mangle]
+pub extern "C" fn fs_glyph_bbox(code_point: u32) -> i32 {
+    ENGINE.with(|e| e.borrow_mut().glyph_bbox(code_point))
+}
+
+#[no_mangle]
 pub extern "C" fn fs_output_ptr() -> *mut f32 {
     ENGINE.with(|e| e.borrow().output_ptr())
 }
@@ -233,7 +270,10 @@ mod tests {
         assert_eq!(face.glyph_index('A'), Some(ttf_parser::GlyphId(1)));
         assert_eq!(face.glyph_index('V'), Some(ttf_parser::GlyphId(2)));
         assert_eq!(face.glyph_index('\u{4E00}'), Some(ttf_parser::GlyphId(3)));
-        assert_eq!(face.glyph_index('\u{4E01}'), None);
+        // U+4E01's format-4 segment delta wraps to GlyphId(0); ttf-parser 0.25 returns
+        // Some(0) here (the M525 quirk), which glyph_bbox filters to NoGlyph.
+        assert_eq!(face.glyph_index('\u{4E01}'), Some(ttf_parser::GlyphId(0)));
+        assert_eq!(face.glyph_index('\u{4E02}'), None);
         assert_eq!(
             face.glyph_hor_advance(ttf_parser::GlyphId(1)),
             Some(600)
@@ -439,7 +479,9 @@ mod tests {
         assert_eq!(face.glyph_index('A'), Some(GlyphId(1)));
         assert_eq!(face.glyph_index('V'), Some(GlyphId(2)));
         assert_eq!(face.glyph_index('\u{4E00}'), Some(GlyphId(3)));
-        assert_eq!(face.glyph_index('\u{4E01}'), None);
+        // Same wrap-to-GlyphId(0) quirk as the base fixture (see above).
+        assert_eq!(face.glyph_index('\u{4E01}'), Some(GlyphId(0)));
+        assert_eq!(face.glyph_index('\u{4E02}'), None);
     }
 
     #[test]
@@ -488,6 +530,148 @@ mod tests {
             std::ptr::copy_nonoverlapping(cps.as_ptr() as *const u8, ptr, cps.len() * 4);
         }
         assert_eq!(engine.check_shaping(2), ShapingCode::UnsupportedLigature.code());
+    }
+
+    #[test]
+    fn glyph_bbox_returns_font_unit_rect_for_outlined_fixture() {
+        let ttf = fixture::build_minimal_ttf_with_outlines();
+        let mut engine = Engine::new();
+        let ptr = engine.ensure_input_capacity(ttf.len() as u32);
+        unsafe {
+            std::ptr::copy_nonoverlapping(ttf.as_ptr(), ptr, ttf.len());
+        }
+        // No face parsed yet: status 1 (no-face), output untouched.
+        assert_eq!(engine.glyph_bbox(65), GlyphBBoxCode::NoFace.code());
+        assert_eq!(GlyphBBoxCode::NoFace.code(), 1);
+        assert!(engine.advance_output.is_empty());
+
+        assert_eq!(engine.parse_face(0, 16.0), 0);
+        assert_eq!(engine.glyph_bbox(65), 0);
+        assert_eq!(engine.advance_output.len(), 4);
+        assert_eq!(engine.advance_output.as_slice(), &[-20.0f32, -10.0, 580.0, 720.0]);
+
+        assert_eq!(engine.glyph_bbox(86), 0);
+        assert_eq!(engine.advance_output.as_slice(), &[10.0f32, 0.0, 600.0, 700.0]);
+
+        assert_eq!(engine.glyph_bbox(0x4E2D), 0);
+        assert_eq!(engine.advance_output.as_slice(), &[0.0f32, -120.0, 1000.0, 880.0]);
+
+        // Raw output pointer yields the same four f32 values wasm callers read.
+        let base = engine.output_ptr();
+        let out = unsafe { [*base, *base.add(1), *base.add(2), *base.add(3)] };
+        assert_eq!(out, [0.0f32, -120.0, 1000.0, 880.0]);
+    }
+
+    #[test]
+    fn glyph_bbox_reports_no_glyph_and_no_outline_statuses() {
+        // Only glyph 1 ('A') has an outline; glyphs 2 ('V') and 3 (CJK) are mapped but empty.
+        let ttf = fixture::build_minimal_ttf_with_glyph_boxes(&[(1, [-20, -10, 580, 720])]);
+        let mut engine = Engine::new();
+        let ptr = engine.ensure_input_capacity(ttf.len() as u32);
+        unsafe {
+            std::ptr::copy_nonoverlapping(ttf.as_ptr(), ptr, ttf.len());
+        }
+        assert_eq!(engine.parse_face(0, 16.0), 0);
+        assert_eq!(engine.glyph_bbox(65), 0);
+        assert_eq!(engine.glyph_bbox(86), GlyphBBoxCode::NoOutline.code());
+        assert_eq!(GlyphBBoxCode::NoOutline.code(), 3);
+        assert_eq!(engine.glyph_bbox(0x4E00), GlyphBBoxCode::NoOutline.code());
+
+        // Unmapped / non-scalar code points never fall back to .notdef.
+        for cp in [0x4E01u32, 0x0301, 0xD800, 0x11_0000] {
+            assert_eq!(engine.glyph_bbox(cp), GlyphBBoxCode::NoGlyph.code(), "U+{cp:04X}");
+        }
+        assert_eq!(GlyphBBoxCode::NoGlyph.code(), 2);
+
+        // Failed queries leave the last successful bbox untouched in the output buffer.
+        assert_eq!(engine.advance_output.as_slice(), &[-20.0f32, -10.0, 580.0, 720.0]);
+
+        // A failed parse drops the face and reports no-face again without touching the buffer.
+        engine.ensure_input_capacity(4);
+        engine.input[0..4].copy_from_slice(b"BAD!");
+        assert_eq!(engine.parse_face(0, 16.0), ShaperError::UnknownMagic.code());
+        assert_eq!(engine.glyph_bbox(65), GlyphBBoxCode::NoFace.code());
+        assert_eq!(engine.advance_output.as_slice(), &[-20.0f32, -10.0, 580.0, 720.0]);
+    }
+
+    #[test]
+    fn glyph_bbox_glyph0_cmap_results_report_no_glyph() {
+        // Glyph 0 (.notdef) HAS an outline in this fixture, so pre-fix the two
+        // GlyphId(0) cmap results below returned status 0 with that box.
+        let ttf = fixture::build_minimal_ttf_with_outlines();
+        let mut engine = Engine::new();
+        let ptr = engine.ensure_input_capacity(ttf.len() as u32);
+        unsafe {
+            std::ptr::copy_nonoverlapping(ttf.as_ptr(), ptr, ttf.len());
+        }
+        assert_eq!(engine.parse_face(0, 16.0), 0);
+        assert_eq!(engine.glyph_bbox(65), 0);
+        assert_eq!(engine.advance_output.as_slice(), &[-20.0f32, -10.0, 580.0, 720.0]);
+
+        // U+FFFF hits the mandatory final segment (start=end=0xFFFF, idDelta=1,
+        // idRangeOffset=0), which ttf-parser maps to Some(GlyphId(0)).
+        assert_eq!(engine.glyph_bbox(0xFFFF), GlyphBBoxCode::NoGlyph.code());
+        // U+4E01 is a synthetic format-4 segment whose idDelta (-19969) wraps its
+        // code point to GlyphId(0) with idRangeOffset == 0 (non-sentinel path).
+        assert_eq!(engine.glyph_bbox(0x4E01), GlyphBBoxCode::NoGlyph.code());
+        assert_eq!(GlyphBBoxCode::NoGlyph.code(), 2);
+
+        // Failed queries leave the last successful bbox untouched (never .notdef's box).
+        assert_eq!(engine.advance_output.as_slice(), &[-20.0f32, -10.0, 580.0, 720.0]);
+        // Genuinely mapped glyphs still resolve after the rejections.
+        assert_eq!(engine.glyph_bbox(0x4E00), 0);
+        assert_eq!(engine.advance_output.as_slice(), &[0.0f32, -120.0, 1000.0, 880.0]);
+    }
+
+    #[test]
+    fn glyph_bbox_does_not_corrupt_advances_kerning_or_output_buffer() {
+        let ttf = fixture::build_minimal_ttf_with_outlines();
+        let mut engine = Engine::new();
+        let ptr = engine.ensure_input_capacity(ttf.len() as u32);
+        unsafe {
+            std::ptr::copy_nonoverlapping(ttf.as_ptr(), ptr, ttf.len());
+        }
+        assert_eq!(engine.parse_face(0, 16.0), 0);
+
+        let cps = [65u32, 86, 0x4E00];
+        let ptr = engine.ensure_input_capacity(12);
+        unsafe {
+            std::ptr::copy_nonoverlapping(cps.as_ptr() as *const u8, ptr, 12);
+        }
+        assert_eq!(engine.fill_advances(3), 3);
+        let advances_before = engine.advance_output.clone();
+        let kern_before = engine.metrics().unwrap().kern_of(65, 86).to_bits();
+        let advance_before = engine.metrics().unwrap().advance_of(65).to_bits();
+
+        assert_eq!(engine.glyph_bbox(65), 0);
+        assert_eq!(engine.advance_output.len(), 4);
+
+        // Point metrics are parsed fresh per call and are unaffected by the bbox query.
+        assert_eq!(engine.metrics().unwrap().kern_of(65, 86).to_bits(), kern_before);
+        assert_eq!(engine.metrics().unwrap().advance_of(65).to_bits(), advance_before);
+
+        // Re-filling advances overwrites the transient bbox buffer with the requested advances.
+        let ptr = engine.ensure_input_capacity(12);
+        unsafe {
+            std::ptr::copy_nonoverlapping(cps.as_ptr() as *const u8, ptr, 12);
+        }
+        assert_eq!(engine.fill_advances(3), 3);
+        assert_eq!(engine.advance_output, advances_before);
+
+        // A large batch forces output-buffer growth; a later bbox query writes exactly four
+        // floats again and the fresh output_ptr reads them back.
+        let big: Vec<u32> = vec![65; 4096];
+        let ptr = engine.ensure_input_capacity((big.len() * 4) as u32);
+        unsafe {
+            std::ptr::copy_nonoverlapping(big.as_ptr() as *const u8, ptr, big.len() * 4);
+        }
+        assert_eq!(engine.fill_advances(big.len() as u32), big.len() as u32);
+        assert_eq!(engine.advance_output.len(), 4096);
+        assert_eq!(engine.glyph_bbox(0x4E2D), 0);
+        assert_eq!(engine.advance_output.len(), 4);
+        let base = engine.output_ptr();
+        let out = unsafe { [*base, *base.add(1), *base.add(2), *base.add(3)] };
+        assert_eq!(out, [0.0f32, -120.0, 1000.0, 880.0]);
     }
 
     #[test]

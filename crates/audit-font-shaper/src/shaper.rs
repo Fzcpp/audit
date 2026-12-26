@@ -61,6 +61,33 @@ impl From<ShapingCode> for ShaperError {
     }
 }
 
+/// Result code returned by [`FaceMetrics::glyph_bbox`] and the `fs_glyph_bbox` wasm export.
+///
+/// These codes are scoped to glyph bounding-box queries and are independent of the
+/// [`ShaperError`] codes returned by face parsing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GlyphBBoxCode {
+    /// The mapped glyph has an outline; four `f32` font-unit values were produced.
+    Ok,
+    /// No face has been parsed successfully (or the stored bytes no longer parse).
+    NoFace,
+    /// The code point has no Unicode cmap mapping in the face (or is not a scalar value).
+    NoGlyph,
+    /// The mapped glyph has no outline / bounding box (empty, raster, or bitmap glyph).
+    NoOutline,
+}
+
+impl GlyphBBoxCode {
+    pub fn code(self) -> i32 {
+        match self {
+            Self::Ok => 0,
+            Self::NoFace => 1,
+            Self::NoGlyph => 2,
+            Self::NoOutline => 3,
+        }
+    }
+}
+
 /// Combining marks and variation selectors whose advance is defined to be zero: they attach
 /// to the preceding base glyph instead of advancing the pen. Mirrors the ranges classified by
 /// `pen-run.mjs` (`isCombiningMark` / `isVariationSelector`) plus the enclosing combining marks
@@ -981,6 +1008,37 @@ impl FaceMetrics {
             Ok(face) => advance_in_face(&face, self.units_per_em, self.font_size_px, code_point),
             Err(_) => 0.0,
         }
+    }
+
+    /// Glyph ink bounding box for `code_point` in font units (y positive up):
+    /// `[x_min, y_min, x_max, y_max]`.
+    ///
+    /// The code point is resolved through the face's Unicode cmap (`Face::glyph_index`) and the
+    /// box is the tight outline box computed by ttf-parser (`Face::glyph_bounding_box`, which
+    /// covers `glyf` and CFF outlines). Unmapped code points do not fall back to `.notdef`; they
+    /// report [`GlyphBBoxCode::NoGlyph`]. Combining marks are not special-cased here: the box is
+    /// whatever ink the mapped glyph outline has. A cmap result of glyph 0 is reported as
+    /// [`GlyphBBoxCode::NoGlyph`] (ttf-parser's format-4 `idRangeOffset == 0` path can yield
+    /// `Some(GlyphId(0))` for the mandatory `U+FFFF` sentinel and for wrap-to-0 deltas).
+    pub fn glyph_bbox(&self, code_point: u32) -> Result<[f32; 4], GlyphBBoxCode> {
+        let Ok(face) = Face::parse(&self.font_bytes, self.face_index) else {
+            return Err(GlyphBBoxCode::NoFace);
+        };
+        let Some(ch) = char::from_u32(code_point) else {
+            return Err(GlyphBBoxCode::NoGlyph);
+        };
+        let Some(glyph) = face.glyph_index(ch).filter(|g| g.0 != 0) else {
+            return Err(GlyphBBoxCode::NoGlyph);
+        };
+        let Some(rect) = face.glyph_bounding_box(glyph) else {
+            return Err(GlyphBBoxCode::NoOutline);
+        };
+        Ok([
+            f32::from(rect.x_min),
+            f32::from(rect.y_min),
+            f32::from(rect.x_max),
+            f32::from(rect.y_max),
+        ])
     }
 
     pub fn kern_of(&self, left_cp: u32, right_cp: u32) -> f32 {
