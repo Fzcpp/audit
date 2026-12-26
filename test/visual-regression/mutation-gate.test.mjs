@@ -38,6 +38,9 @@ function goodEval(overrides = {}) {
       paintPass: true,
       blobPass: true,
       degraded: false,
+      textInkPass: true,
+      duplicateTextPass: true,
+      badgePass: true,
       ...overrides,
     },
   };
@@ -64,14 +67,16 @@ function httpGet(url) {
 
 test('M501-01 schema 常量与 MUTATION_SPECS 数量、冻结、唯一 id', () => {
   assert.equal(MUTATION_GATE_SCHEMA, 'audit-main-screen-mutation-gate/1');
-  assert.equal(MUTATION_SPECS.length, 8);
+  assert.equal(MUTATION_SPECS.length, 11);
   assert.equal(Object.isFrozen(MUTATION_SPECS), true);
   const expectedIds = [
     'missing-texts', 'fabricated-label', 'overlap-pair', 'large-color-blob',
-    'localized-blob', 'area-mask-gaming', 'degraded-snapshot', 'flow-click-blocked',
+    'localized-blob', 'area-mask-gaming', 'degraded-snapshot',
+    'flat-box-over-text', 'duplicate-rendered-item', 'badge-occluded-by-layer',
+    'flow-click-blocked',
   ];
   assert.deepEqual(MUTATION_SPECS.map((s) => s.id), expectedIds);
-  assert.equal(new Set(MUTATION_SPECS.map((s) => s.id)).size, 8);
+  assert.equal(new Set(MUTATION_SPECS.map((s) => s.id)).size, 11);
   for (const s of MUTATION_SPECS) {
     assert.equal(Object.isFrozen(s), true);
     assert.equal(typeof s.title, 'string');
@@ -81,7 +86,7 @@ test('M501-01 schema 常量与 MUTATION_SPECS 数量、冻结、唯一 id', () =
 
 test('M501-02 每个 case 变异 targetCheck 都是真实判官 checks 键名或 degraded 特判，flow 仅 1 个', () => {
   const judgeKeys = Object.keys(goodEval().checks);
-  const caseAllowed = new Set(['recallPass', 'fabricatedPass', 'overlapPass', 'areaPass', 'paintPass', 'blobPass', 'degraded']);
+  const caseAllowed = new Set(['recallPass', 'fabricatedPass', 'overlapPass', 'areaPass', 'paintPass', 'blobPass', 'degraded', 'textInkPass', 'duplicateTextPass', 'badgePass']);
   const caseTargets = [];
   const flowSpecs = [];
   for (const s of MUTATION_SPECS) {
@@ -95,10 +100,10 @@ test('M501-02 每个 case 变异 targetCheck 都是真实判官 checks 键名或
       assert.equal(s.targetCheck, 'flowPass');
     }
   }
-  assert.equal(caseTargets.length, 7);
+  assert.equal(caseTargets.length, 10);
   assert.equal(flowSpecs.length, 1);
   assert.equal(flowSpecs[0].id, 'flow-click-blocked');
-  assert.equal(new Set(caseTargets).size, 7);
+  assert.equal(new Set(caseTargets).size, 10);
 });
 
 test('M501-03 parseArgs 默认参数：默认 games、--chrome 兜底、--playwright-from 默认', () => {
@@ -374,7 +379,7 @@ test('M501-21 动态 import 无副作用：干净无 node_modules 临时目录�
       timeout: 15000,
     });
     assert.equal(r.status, 0, `子进程应自行退出 exit 0，实得 status=${r.status} stderr=${r.stderr}`);
-    assert.ok(String(r.stdout).includes('LOADED 8'), String(r.stdout));
+    assert.ok(String(r.stdout).includes('LOADED 11'), String(r.stdout));
     assert.deepEqual(fs.readdirSync(tmp), []);
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
@@ -428,4 +433,82 @@ test('M501-22 HTTP 包装服务：仅在 __mut query 命中时注入对应脚本
 test('M501-23 resolveOriginalEntryRel 未被本工具改动（从 main-screen-gate 只读引用可用）', () => {
   assert.equal(typeof resolveOriginalEntryRel, 'function');
   assert.ok(HERE.endsWith(path.join('test', 'visual-regression')));
+});
+
+function runEvalWithNewMetrics(metricsOverride) {
+  const base = {
+    recall: 1, fabricatedTexts: [], textOverlapCount: 0,
+    paintRatio: 0.001, blobMax: 10, comparableRatio: 0.95,
+    degradedSnapshot: false, flatTextCount: 0, duplicateRenderedCount: 0, badgeClickable: true,
+    ...metricsOverride,
+  };
+  return { metrics: base, evaluation: evaluateCaseGate(base), mutationApplied: true };
+}
+
+test('M492 CP3-01 新增 3 个 case 变异 spec 合法且 targetCheck 各不相同', () => {
+  const ids = ['flat-box-over-text', 'duplicate-rendered-item', 'badge-occluded-by-layer'];
+  const checks = ['textInkPass', 'duplicateTextPass', 'badgePass'];
+  for (let i = 0; i < ids.length; i += 1) {
+    const s = MUTATION_SPECS.find((x) => x.id === ids[i]);
+    assert.ok(s, `缺少 ${ids[i]}`);
+    assert.equal(s.scope, 'case');
+    assert.equal(s.targetCheck, checks[i]);
+    assert.equal(Object.isFrozen(s), true);
+    assert.ok(s.title.length > 0);
+    const inj = injectMutationIntoHtml('<html><body></body></html>', ids[i]);
+    assert.ok(inj.includes(ids[i]) && inj.includes('<script>'));
+  }
+  const defaultGamesRunCount = ['boxhead', 'random-dice']
+    .reduce((acc, g) => acc + MUTATION_SPECS.filter((s) => s.scope === 'case').length, 0)
+    + MUTATION_SPECS.filter((s) => s.scope === 'flow').length * 2;
+  assert.equal(defaultGamesRunCount, 22);
+});
+
+test('M492 CP3-02 textInkPass 变异非空洞：flatTextCount 0→1 使 textInkPass true→false 且 pass true→false，assessCaseMutation 判 caught', () => {
+  const spec = MUTATION_SPECS.find((s) => s.targetCheck === 'textInkPass');
+  const base = runEvalWithNewMetrics({ flatTextCount: 0 });
+  const mut = runEvalWithNewMetrics({ flatTextCount: 1, flatTextSamples: [{ text: '开始游戏' }] });
+  assert.equal(base.evaluation.checks.textInkPass, true);
+  assert.equal(base.evaluation.pass, true);
+  assert.equal(mut.evaluation.checks.textInkPass, false);
+  assert.equal(mut.evaluation.pass, false);
+  const verdict = assessCaseMutation(spec, base, mut);
+  assert.equal(verdict.caught, true);
+  assert.equal(verdict.vacuousBaseline, false);
+  assert.equal(verdict.baselineTargetPass, true);
+  assert.equal(verdict.mutatedTargetPass, true, 'assessCaseMutation 的 mutatedTargetPass 字段表示目标检查已变红（===false）');
+
+  const badBase = runEvalWithNewMetrics({ flatTextCount: 2 });
+  const vac = assessCaseMutation(spec, badBase, mut);
+  assert.equal(vac.vacuousBaseline, true);
+  assert.equal(vac.caught, false);
+  assert.equal(buildMutationSummary([{ ...verdict, game: 'boxhead' }]).pass, true);
+});
+
+test('M492 CP3-03 duplicateTextPass 变异非空洞：duplicateRenderedCount 0→1 使 duplicateTextPass true→false', () => {
+  const spec = MUTATION_SPECS.find((s) => s.targetCheck === 'duplicateTextPass');
+  const base = runEvalWithNewMetrics({ duplicateRenderedCount: 0 });
+  const mut = runEvalWithNewMetrics({ duplicateRenderedCount: 1, duplicateRenderedSamples: ['随机骰子'] });
+  assert.equal(base.evaluation.checks.duplicateTextPass, true);
+  assert.equal(mut.evaluation.checks.duplicateTextPass, false);
+  assert.equal(mut.evaluation.pass, false);
+  const verdict = assessCaseMutation(spec, base, mut);
+  assert.equal(verdict.caught, true);
+  assert.equal(verdict.vacuousBaseline, false);
+  assert.equal(assessCaseMutation(spec, runEvalWithNewMetrics({ duplicateRenderedCount: 1 }), mut).caught, false);
+});
+
+test('M492 CP3-04 badgePass 变异非空洞：badgeClickable true→false 使 badgePass true→false', () => {
+  const spec = MUTATION_SPECS.find((s) => s.targetCheck === 'badgePass');
+  const base = runEvalWithNewMetrics({ badgeClickable: true });
+  const mut = runEvalWithNewMetrics({ badgeClickable: false, badgeClickHitTag: 'DIV' });
+  assert.equal(base.evaluation.checks.badgePass, true);
+  assert.equal(mut.evaluation.checks.badgePass, false);
+  assert.equal(mut.evaluation.pass, false);
+  const verdict = assessCaseMutation(spec, base, mut);
+  assert.equal(verdict.caught, true);
+  assert.equal(verdict.vacuousBaseline, false);
+  assert.equal(buildMutationSummary([
+    verdict && { game: 'boxhead', id: verdict.id, targetCheck: verdict.targetCheck, caught: verdict.caught, ok: verdict.ok, vacuousBaseline: verdict.vacuousBaseline },
+  ]).pass, true);
 });

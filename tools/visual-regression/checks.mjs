@@ -423,6 +423,105 @@ export function computeMaskedPaintDiff(original, audit, maskRects, options = {})
  * 低于 MIN_COMPARABLE_AREA_RATIO(0.5) 一律 fail（防全屏掩码空门），调用方传更低阈值也不能放宽到 0.5 以下。
  * 返回 { pass, reasons:[], unverified:[], checks:{recallPass, fabricatedPass, overlapPass, areaPass, paintPass, blobPass, degraded} }。
  */
+function regionLumStats(img, rect) {
+  const W = img.width;
+  const H = img.height;
+  const data = img.data;
+  if (!data || !(W > 0) || !(H > 0)) return null;
+  const x0 = Math.max(0, Math.floor(rect[0]));
+  const y0 = Math.max(0, Math.floor(rect[1]));
+  const x1 = Math.min(W, Math.ceil(rect[0] + rect[2]));
+  const y1 = Math.min(H, Math.ceil(rect[1] + rect[3]));
+  if (x1 <= x0 || y1 <= y0) return null;
+  const lums = [];
+  let sum = 0;
+  for (let y = y0; y < y1; y += 1) {
+    for (let x = x0; x < x1; x += 1) {
+      const i = (y * W + x) * 4;
+      const lum = 0.299 * (data[i] || 0) + 0.587 * (data[i + 1] || 0) + 0.114 * (data[i + 2] || 0);
+      lums.push(lum);
+      sum += lum;
+    }
+  }
+  const n = lums.length;
+  if (n === 0) return null;
+  lums.sort((a, b) => a - b);
+  const mean = sum / n;
+  let sq = 0;
+  for (const l of lums) sq += (l - mean) * (l - mean);
+  const stdDev = Math.sqrt(sq / n);
+  const quantile = (q) => lums[Math.min(n - 1, Math.max(0, Math.floor(q * (n - 1))))];
+  const p10 = quantile(0.1);
+  const p90 = quantile(0.9);
+  const median = quantile(0.5);
+  let devCount = 0;
+  for (const l of lums) if (Math.abs(l - median) > 40) devCount += 1;
+  return { spread: p90 - p10, stdDev, median, devCount, mean };
+}
+
+export function findFlatTextRegions(sourceTexts, origImg, auditImg, options = {}) {
+  const list = Array.isArray(sourceTexts) ? sourceTexts : [];
+  const minOrigSpread = typeof options.minOrigSpread === 'number' ? options.minOrigSpread : 60;
+  const minOrigStrokePixels = typeof options.minOrigStrokePixels === 'number' ? options.minOrigStrokePixels : 12;
+  const maxAuditSpread = typeof options.maxAuditSpread === 'number' ? options.maxAuditSpread : 18;
+  const maxAuditStdDev = typeof options.maxAuditStdDev === 'number' ? options.maxAuditStdDev : 4.0;
+  const out = [];
+  if (!origImg || !auditImg) return out;
+  for (const item of list) {
+    const r = item && Array.isArray(item.rect) ? item.rect : null;
+    if (!r || r.length < 4) continue;
+    if (!(r[2] >= 8 && r[3] >= 8) || r[2] * r[3] > 40000) continue;
+    if (!r.slice(0, 4).every((v) => typeof v === 'number' && Number.isFinite(v))) continue;
+    const orig = regionLumStats(origImg, r);
+    if (!orig) continue;
+    if (!(orig.spread >= minOrigSpread && orig.devCount >= minOrigStrokePixels)) continue;
+    const audit = regionLumStats(auditImg, r);
+    if (!audit) continue;
+    if (audit.spread < Math.min(maxAuditSpread, orig.spread * 0.2) && audit.stdDev < maxAuditStdDev) {
+      out.push({
+        text: item.text,
+        rect: item.rect,
+        origSpread: Math.round(orig.spread * 100) / 100,
+        auditSpread: Math.round(audit.spread * 100) / 100,
+        auditStdDev: Math.round(audit.stdDev * 100) / 100,
+      });
+    }
+  }
+  return out;
+}
+
+export function countDuplicateRenderedTexts(renderedTexts, options = {}) {
+  const ratioMin = typeof options.ratioMin === 'number' ? options.ratioMin : 0.8;
+  const maxSamples = typeof options.maxSamples === 'number' && options.maxSamples > 0 ? options.maxSamples : 5;
+  const items = [];
+  for (const item of Array.isArray(renderedTexts) ? renderedTexts : []) {
+    if (!item || item.occluded === true) continue;
+    const text = normalizeText(item.text);
+    if (!text || text.length < 2) continue;
+    const r = rectOf(item);
+    if (!r || !(r.w > 0 && r.h > 0)) continue;
+    items.push({ item, text, rect: r });
+  }
+  let duplicateCount = 0;
+  const samples = [];
+  for (let i = 0; i < items.length; i += 1) {
+    const a = items[i];
+    for (let j = i + 1; j < items.length; j += 1) {
+      const b = items[j];
+      if (a.text !== b.text) continue;
+      const inter = rectIntersection(a.rect, b.rect);
+      if (inter <= 0) continue;
+      const minArea = Math.min(a.rect.w * a.rect.h, b.rect.w * b.rect.h);
+      if (minArea <= 0) continue;
+      if (inter / minArea >= ratioMin) {
+        duplicateCount += 1;
+        if (samples.length < maxSamples) samples.push(a.text);
+      }
+    }
+  }
+  return { duplicateCount, samples };
+}
+
 export function evaluateCaseGate(metrics, options = {}) {
   const thresholds = options.thresholds && typeof options.thresholds === 'object'
     ? { ...DEFAULT_GATE_THRESHOLDS, ...options.thresholds }
@@ -438,6 +537,9 @@ export function evaluateCaseGate(metrics, options = {}) {
     paintPass: false,
     blobPass: false,
     degraded: false,
+    textInkPass: true,
+    duplicateTextPass: true,
+    badgePass: true,
   };
   if (!metrics || typeof metrics !== 'object') {
     return { pass: false, reasons: ['metrics 缺失，fail-closed'], unverified, checks };
@@ -514,6 +616,24 @@ export function evaluateCaseGate(metrics, options = {}) {
   } else {
     checks.blobPass = true;
   }
+  checks.textInkPass = (typeof metrics.flatTextCount !== 'number' || metrics.flatTextCount === 0);
+  if (!checks.textInkPass) {
+    const samples = Array.isArray(metrics.flatTextSamples)
+      ? metrics.flatTextSamples.slice(0, 3).map((s) => JSON.stringify(s && s.text)).join(', ')
+      : '';
+    reasons.push(`可见文字墨迹丢失（区域被纯色覆盖，疑似被背景盒盖死）${metrics.flatTextCount} 处: ${samples}`);
+  }
+  checks.duplicateTextPass = (typeof metrics.duplicateRenderedCount !== 'number' || metrics.duplicateRenderedCount === 0);
+  if (!checks.duplicateTextPass) {
+    const samples = Array.isArray(metrics.duplicateRenderedSamples)
+      ? metrics.duplicateRenderedSamples.slice(0, 3).map((s) => JSON.stringify(s)).join(', ')
+      : '';
+    reasons.push(`同一文字被重复渲染/上报 ${metrics.duplicateRenderedCount} 对（同字矩形高度重叠）: ${samples}`);
+  }
+  checks.badgePass = (metrics.badgeClickable !== false);
+  if (!checks.badgePass) {
+    reasons.push(`Audit 浮标「切回原版」链接被遮挡不可点击（badgeClickable=false, hit=${String(metrics.badgeClickHitTag || 'null')}）`);
+  }
   // 交互：点击后新增 pageerror 判 fail（clickChanged 本身只是记录项）
   if (typeof metrics.pageErrorsAfterClick === 'number' && metrics.pageErrorsAfterClick > 0) {
     reasons.push(`点击后新增 pageerror ${metrics.pageErrorsAfterClick} 个`);
@@ -521,6 +641,7 @@ export function evaluateCaseGate(metrics, options = {}) {
   const pass = reasons.length === 0
     && checks.recallPass && checks.fabricatedPass && checks.overlapPass
     && checks.areaPass && checks.paintPass && checks.blobPass
+    && checks.textInkPass && checks.duplicateTextPass && checks.badgePass
     && !(degraded && !allowDegraded);
   return { pass, reasons, unverified, checks };
 }

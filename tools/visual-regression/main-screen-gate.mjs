@@ -69,6 +69,8 @@ import {
   findFabricatedTexts,
   countTextOverlaps,
   computeMaskedPaintDiff,
+  findFlatTextRegions,
+  countDuplicateRenderedTexts,
   evaluateCaseGate,
   buildGateSummary,
 } from './checks.mjs';
@@ -1003,6 +1005,18 @@ export async function collectAuditBadgeRectInPage() {
   return { x: r.left, y: r.top, w: r.width, h: r.height };
 }
 
+export async function collectAuditBadgeClickableInPage() {
+  const badge = document.getElementById('audit-ui-badge');
+  if (!badge) return { badgeClickable: false, reason: 'badge 不存在', hitTag: null };
+  const link = badge.querySelector('a') || badge;
+  const r = link.getBoundingClientRect();
+  if (!(r.width > 0 && r.height > 0)) return { badgeClickable: false, reason: '链接尺寸为 0', hitTag: null };
+  const hit = document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2);
+  const pe = window.getComputedStyle(link).pointerEvents;
+  const ok = Boolean(hit && (link === hit || link.contains(hit)) && pe !== 'none');
+  return { badgeClickable: ok, hitTag: hit ? hit.tagName : null };
+}
+
 async function waitForScreenshotTimeline(page) {
   await page.waitForFunction((ms) => performance.now() >= ms, SCREENSHOT_TIMELINE_MS, { timeout: 15000 }).catch(() => {});
 }
@@ -1085,6 +1099,7 @@ async function collectAudit(browser, cfg, viewport, caseDir) {
     const shot = await page.screenshot({ type: 'png' });
     const uiShot = await captureUiScreenshot(page);
     const badgeRect = await page.evaluate(collectAuditBadgeRectInPage).catch(() => null);
+    const badgeClickInfo = await page.evaluate(collectAuditBadgeClickableInPage).catch(() => ({ badgeClickable: false, hitTag: null }));
     fs.mkdirSync(caseDir, { recursive: true });
     fs.writeFileSync(path.join(caseDir, 'audit.png'), shot);
     fs.writeFileSync(path.join(caseDir, 'audit-ui.png'), uiShot);
@@ -1094,6 +1109,8 @@ async function collectAudit(browser, cfg, viewport, caseDir) {
       screenshot: shot,
       uiScreenshot: uiShot,
       badgeRect,
+      badgeClickable: badgeClickInfo ? badgeClickInfo.badgeClickable !== false : false,
+      badgeClickHitTag: badgeClickInfo ? (badgeClickInfo.hitTag || null) : null,
       bootError,
       pageErrors: collected.errors.slice(),
     };
@@ -1617,9 +1634,15 @@ export async function runGate(options) {
 
           let paint = null;
           let paintError = null;
+          let flatTextRegions = null;
           try {
             const origUiPng = PNG.sync.read(fs.readFileSync(path.join(caseDir, 'original-ui.png')));
             const auditUiPng = PNG.sync.read(fs.readFileSync(path.join(caseDir, 'audit-ui.png')));
+            flatTextRegions = findFlatTextRegions(
+              sourceTexts,
+              { width: origUiPng.width, height: origUiPng.height, data: origUiPng.data },
+              { width: auditUiPng.width, height: auditUiPng.height, data: auditUiPng.data },
+            );
             paint = computeMaskedPaintDiff(
               { width: origUiPng.width, height: origUiPng.height, data: origUiPng.data },
               { width: auditUiPng.width, height: auditUiPng.height, data: auditUiPng.data },
@@ -1639,6 +1662,7 @@ export async function runGate(options) {
           const recallResult = computeRecall(sourceTexts, merged.renderedTexts);
           const fabricated = findFabricatedTexts(merged.webglTexts, sourceTexts, pageInnerText);
           const overlaps = countTextOverlaps(merged.renderedTexts, { overlapRatioMin: thresholds.overlapRatioMin });
+          const dupRendered = countDuplicateRenderedTexts(merged.renderedTexts);
 
           const flowClickErrors = viewport.label === FLOW_VIEWPORT.label ? flow.pageErrorsAfterClick : 0;
 
@@ -1671,6 +1695,12 @@ export async function runGate(options) {
             flow: viewport.label === FLOW_VIEWPORT.label ? baseCase.flow : undefined,
             pageErrorsAfterClick: flowClickErrors,
             paintError: paintError || undefined,
+            flatTextCount: flatTextRegions ? flatTextRegions.length : null,
+            flatTextSamples: flatTextRegions ? flatTextRegions.slice(0, 5) : [],
+            duplicateRenderedCount: dupRendered.duplicateCount,
+            duplicateRenderedSamples: dupRendered.samples,
+            badgeClickable: audit.badgeClickable !== false,
+            badgeClickHitTag: audit.badgeClickHitTag || null,
           };
           if (paint && paint.comparableRatio < 0.9) {
             metrics.warnings = [`掩码后剩余可比对面积为 ${(paint.comparableRatio * 100).toFixed(1)}%（硬门下限 ${(MIN_COMPARABLE_AREA_RATIO * 100).toFixed(0)}%）`];

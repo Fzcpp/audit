@@ -1079,6 +1079,55 @@ function baselineForLine(doc, view, styles, fontPx, lineTop, lineHeightPx) {
   return lineTop + (lh - (ascent + descent)) / 2 + ascent;
 }
 
+export function computeCumOpacity(selfOpacity, ancestorOpacities) {
+  let op = Number.isFinite(selfOpacity) ? selfOpacity : 1;
+  for (const a of ancestorOpacities || []) op *= Number.isFinite(a) ? a : 1;
+  return op;
+}
+
+export function computeTextAlpha(colorAlpha, styles) {
+  const s = styles || {};
+  const op = Number.isFinite(s.cumOpacity)
+    ? Math.min(1, Math.max(0, s.cumOpacity))
+    : (Number.isFinite(s.opacity) ? Math.min(1, Math.max(0, s.opacity)) : 1);
+  const ca = Number.isFinite(colorAlpha) ? colorAlpha : 1;
+  return ca * op;
+}
+
+export function shouldKeepBoxForNativeText(el, nativeBoxKeepSet) {
+  return Boolean(el && nativeBoxKeepSet && nativeBoxKeepSet.has(el));
+}
+
+export function buildNativeBoxKeepSet(hosts) {
+  const keep = new Set();
+  for (const host of hosts || []) {
+    let cur = host;
+    while (cur && cur.nodeType === 1) {
+      keep.add(cur);
+      cur = cur.parentElement;
+    }
+  }
+  return keep;
+}
+
+export function shouldKeepNativeGroupOpacity(cumOpacity) {
+  return Number.isFinite(cumOpacity) && cumOpacity > 0.03 && cumOpacity < 0.999;
+}
+
+function ancestorOpacitiesOf(el, view) {
+  const list = [];
+  let q = el ? el.parentElement : null;
+  while (q && q.nodeType === 1) {
+    try {
+      const qcs = view.getComputedStyle(q);
+      list.push(parsePx(qcs.opacity, 1));
+      if (qcs.display === 'none') break;
+    } catch { break; }
+    q = q.parentElement;
+  }
+  return list;
+}
+
 function collectTextSegments(doc, parent, textNode, view, clipRect, cumOpacity, preInfo) {
   const raw = textNode.nodeValue || '';
   let s = 0;
@@ -1491,12 +1540,23 @@ function collectFrameData(doc, overrides) {
   }
   const drawnParents = new Set();
   const nativeTextParents = new Set();
+  const seenTextNodes = new Set();
 
-  const pushNativeText = (parent, styles, cur, cumOpacity, preInfo) => {
-    nativeTextParents.add(parent);
-    keepElements.set(parent, styles.color || 'inherit');
-    const segs = collectTextSegments(doc, parent, cur, view, null, cumOpacity, preInfo);
-    for (const s of segs) { s.nativeKept = true; domSegments.push(s); }
+  const pushNativeText = (nativeHost, textParent, cur, cumOpacity, preInfo) => {
+    if (seenTextNodes.has(cur)) return;
+    nativeTextParents.add(nativeHost);
+    nativeTextParents.add(textParent);
+    keepElements.set(textParent, textParent === nativeHost ? (view.getComputedStyle(textParent).color || '') : (view.getComputedStyle(textParent).color || ''));
+    const segs = collectTextSegments(doc, textParent, cur, view, null, cumOpacity, preInfo);
+    let added = false;
+    for (const s of segs) {
+      if (seenTextNodes.has(s.textNode)) continue;
+      seenTextNodes.add(s.textNode);
+      s.nativeKept = true;
+      domSegments.push(s);
+      added = true;
+    }
+    void added;
   };
   const tfCache = new Map();
   const rangeRectInfo = (node) => {
@@ -1533,20 +1593,14 @@ function collectFrameData(doc, overrides) {
     if (isInNativeModal(parent)) {
       let st = null;
       try { st = snapshotStyle(view.getComputedStyle(parent)); } catch { continue; }
-      pushNativeText(parent, st, cur, undefined, { forceLinePartition: rangeRectInfo(cur) });
+      pushNativeText(parent, parent, cur, undefined, { forceLinePartition: rangeRectInfo(cur) });
       continue;
     }
 
     let styles;
     try { styles = snapshotStyle(view.getComputedStyle(parent)); } catch { continue; }
     if (styles.display === 'none' || styles.visibility === 'hidden' || styles.opacity <= 0.03) continue;
-    let op = styles.opacity;
-    let q = parent.parentElement;
-    while (q && q.nodeType === 1) {
-      const qcs = view.getComputedStyle(q);
-      op *= parseFloat(qcs.opacity || '1');
-      q = q.parentElement;
-    }
+    const op = computeCumOpacity(styles.opacity, ancestorOpacitiesOf(parent, view));
     if (op <= 0.03) continue;
     styles.cumOpacity = op;
 
@@ -1578,8 +1632,10 @@ function collectFrameData(doc, overrides) {
         return bf && bf !== 'none';
       } catch { return false; }
     });
-    let nativeT = hasNativeText(styles) || forceDom || pseudoText || shouldUseNativeTextLayout(layoutInfo);
-    if (scrimModalActive && !isInNativeModal(parent) && !hasNativeText(styles) && !pseudoText) nativeT = false;
+    // CSS 祖先 opacity<1 构成组透明度合成（背景与文字先一起画再整体乘 alpha）；
+    // 拆成独立 WebGL 文字再叠 DOM 背景会造成对比度二次衰减，因此组透明元素统一保留原生 DOM 文字。
+    let nativeT = hasNativeText(styles) || forceDom || pseudoText || shouldUseNativeTextLayout(layoutInfo) || shouldKeepNativeGroupOpacity(op);
+    if (scrimModalActive && !isInNativeModal(parent) && !hasNativeText(styles) && !pseudoText && !shouldKeepNativeGroupOpacity(op)) nativeT = false;
     if (nativeT) nativeTextParents.add(parent);
   }
 
@@ -1608,45 +1664,40 @@ function collectFrameData(doc, overrides) {
       p = p.parentElement;
     }
     if (inRetained || inIgnored(parent)) continue;
+    if (seenTextNodes.has(cur)) continue;
+    if (isInNativeModal(parent)) {
+      let st = null;
+      try { st = snapshotStyle(view.getComputedStyle(parent)); } catch { continue; }
+      pushNativeText(parent, parent, cur, undefined, { forceLinePartition: rangeRectInfo(cur) });
+      continue;
+    }
 
     const nativeHost = hasNativeTextAncestor(parent);
     if (nativeHost) {
       let hostSt = nativeHostStyle.get(nativeHost);
       if (!hostSt) {
         try { hostSt = snapshotStyle(view.getComputedStyle(nativeHost)); } catch { continue; }
-        let hostOp = hostSt.opacity;
-        let hq = nativeHost.parentElement;
-        while (hq && hq.nodeType === 1) {
-          try { hostOp *= parseFloat(view.getComputedStyle(hq).opacity || '1'); } catch { break; }
-          hq = hq.parentElement;
-        }
-        hostSt.cumOpacity = hostOp;
+        hostSt.cumOpacity = computeCumOpacity(hostSt.opacity, ancestorOpacitiesOf(nativeHost, view));
         nativeHostStyle.set(nativeHost, hostSt);
       }
       let st = null;
       try { st = snapshotStyle(view.getComputedStyle(parent)); } catch { continue; }
       if (st.display === 'none' || st.visibility === 'hidden' || hostSt.cumOpacity <= 0.03 || hostSt.display === 'none' || hostSt.visibility === 'hidden') continue;
-      st.cumOpacity = hostSt.cumOpacity;
-      pushNativeText(nativeHost, st, cur, hostSt.cumOpacity, { forceLinePartition: nativeHost === parent ? rangeRectInfo(cur) : true });
+      const selfOp = computeCumOpacity(st.opacity, ancestorOpacitiesOf(parent, view));
+      st.cumOpacity = selfOp;
+      pushNativeText(nativeHost, parent, cur, selfOp, { forceLinePartition: nativeHost === parent ? rangeRectInfo(cur) : true });
       continue;
     }
 
     let styles;
     try { styles = snapshotStyle(view.getComputedStyle(parent)); } catch { continue; }
     if (styles.display === 'none' || styles.visibility === 'hidden' || styles.opacity <= 0.03) continue;
-    let op = styles.opacity;
-    let q = parent.parentElement;
-    while (q && q.nodeType === 1) {
-      let qcs = null;
-      try { qcs = view.getComputedStyle(q); } catch { break; }
-      op *= parseFloat(qcs.opacity || '1');
-      if (qcs.display === 'none' || op <= 0.03) break;
-      q = q.parentElement;
-    }
+    const op = computeCumOpacity(styles.opacity, ancestorOpacitiesOf(parent, view));
     if (op <= 0.03) continue;
     styles.cumOpacity = op;
     const segs = collectTextSegments(doc, parent, cur, view, null, op, { forceLinePartition: false });
     if (!segs.length) continue;
+    for (const s of segs) seenTextNodes.add(s.textNode);
     drawnParents.add(parent);
     for (const s of segs) webglSegments.push(s);
   }
@@ -1714,10 +1765,17 @@ function collectFrameData(doc, overrides) {
 
   // 大面积整屏背景层（>=20% 视口，如 vignette 或 screen 底色）保留 DOM 原生绘制，
   // 避免 WebGL 覆盖层进入 modal backdrop-filter 采样背景根改变毛玻璃底色。
+  // 凡自身或祖先链上承载原生 DOM 文字的容器（含 data-au-top 无法穿透低 z-index 层叠上下文的情形），
+  // 背景盒一律保留原生 DOM，绝不画进顶层 WebGL canvas 盖在下方 DOM 文字之上。
+  const nativeTextHostSet = new Set(nativeTextParents);
+  for (const s of domSegments) if (s.parent) nativeTextHostSet.add(s.parent);
+  const nativeBoxKeepSet = buildNativeBoxKeepSet(nativeTextHostSet);
+
   const bigBgVwArea = Math.max(1, view.innerWidth * view.innerHeight);
   for (const c of candidateElements) {
     const { el, rect, styles, verdict } = c;
     if (verdict.kind !== 'box' || inSkipBox(el)) continue;
+    if (shouldKeepBoxForNativeText(el, nativeBoxKeepSet)) continue;
     if (!verdict.paintable || !(styles.cumOpacity > 0.01)) continue;
     if (rect.width * rect.height >= bigBgVwArea * 0.2) continue;
     const bRect = [rect.left, rect.top, rect.width, rect.height];
@@ -1737,6 +1795,11 @@ function collectFrameData(doc, overrides) {
   for (const parent of drawnParents) {
     if (hasNativeTextAncestor(parent)) continue;
     markT.push(parent);
+  }
+  for (const np of nativeTextParents) {
+    if (!keepElements.has(np)) {
+      try { keepElements.set(np, view.getComputedStyle(np).color || 'inherit'); } catch { /* noop */ }
+    }
   }
 
   // 生成 keep 规则：所有原生 DOM 文字元素（nativeTextParents + 模态内文本元素）
@@ -1955,8 +2018,7 @@ function buildTextRun(seg, atlas, overrides) {
   const scale = overrides && Number.isFinite(overrides.textScale) && overrides.textScale > 0 ? overrides.textScale : 1;
   const fontPx = seg.fontPx * scale;
   const color = parseColor(styles.color) || [1, 1, 1, 1];
-  const op = Number.isFinite(styles.cumOpacity) ? Math.min(1, Math.max(0, styles.cumOpacity)) : (Number.isFinite(styles.opacity) ? styles.opacity : 1);
-  const alpha = color[3] * op;
+  const alpha = computeTextAlpha(color[3], styles);
   if (alpha <= 0.01) return { batches: new Map(), glyphs: 0 };
   const fillCol = [color[0], color[1], color[2], alpha];
   const fontCss = fontCssFor(styles);
@@ -2095,7 +2157,7 @@ export class AuditOverlay {
       `[${MARK_B}],[${MARK_T}]{transition:none!important}\n` +
       `[${MARK_TOP}="1"]{z-index:2147483001!important}\n` +
       `[${MARK_MODAL}="1"]{z-index:2147483002!important}\n`;
-    // badge z-index 保持 2147483003 在模态之上、避免与 modal 混叠
+    // badge z-index 2147483003 高于模态 2147483002 保证始终可点
     (doc.head || doc.documentElement).appendChild(style);
     this.styleEl = style;
 
@@ -2120,7 +2182,7 @@ export class AuditOverlay {
     this.snapshotStyle = snapStyle;
 
     const canvas = doc.createElement('canvas');
-    // id=audit-ui-canvas 使官方像素门豁免隐藏本 canvas；无模态时 z=2147483001 位于 data-au-top 之后，有毛玻璃模态时切为 2147482999 进入模态 backdrop-filter 采样根。
+    // id=audit-ui-canvas 使官方像素门豁免隐藏本 canvas；无模态时 z=2147483000 位于 data-au-top(2147483001) 之下，有毛玻璃模态时切为 2147482999 进入模态 backdrop-filter 采样根。
     canvas.id = CANVAS_ID;
     canvas.setAttribute('aria-hidden', 'true');
     canvas.style.cssText = 'position:fixed;left:0;top:0;width:100vw;height:100vh;z-index:2147483000;pointer-events:none;background:transparent;';
@@ -2177,7 +2239,7 @@ export class AuditOverlay {
     badge.id = BADGE_ID;
     badge.setAttribute('aria-hidden', 'false');
     badge.style.cssText =
-      'position:fixed;right:8px;bottom:4px;z-index:2147483001;pointer-events:none;' +
+      'position:fixed;right:8px;bottom:4px;z-index:2147483003;pointer-events:none;' +
       'display:flex;align-items:center;gap:5px;padding:1px 6px;border-radius:999px;' +
       'background:rgba(8,14,28,.68);color:#cfe6ff;font:11px/13px system-ui,"Microsoft YaHei",sans-serif;' +
       'box-shadow:0 2px 10px rgba(0,0,0,.35);user-select:none;white-space:nowrap;';

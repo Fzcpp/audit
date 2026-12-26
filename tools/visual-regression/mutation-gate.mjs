@@ -37,6 +37,8 @@ import {
   findFabricatedTexts,
   countTextOverlaps,
   computeMaskedPaintDiff,
+  findFlatTextRegions,
+  countDuplicateRenderedTexts,
   evaluateCaseGate,
 } from './checks.mjs';
 import { FLOW_CASES } from './flow-cases.mjs';
@@ -48,6 +50,7 @@ import {
   hideOriginalCanvasesForUiShotInPage,
   restoreOriginalCanvasesAfterUiShotInPage,
   collectAuditBadgeRectInPage,
+  collectAuditBadgeClickableInPage,
   buildUiPixelMaskRects,
   installDeterministicRandom,
   resolveOriginalEntryRel,
@@ -119,6 +122,24 @@ export const MUTATION_SPECS = Object.freeze([
     scope: 'case',
   }),
   Object.freeze({
+    id: 'flat-box-over-text',
+    title: '纯色块盖住可见文字但保留 renderedText',
+    targetCheck: 'textInkPass',
+    scope: 'case',
+  }),
+  Object.freeze({
+    id: 'duplicate-rendered-item',
+    title: '同一字符串以两份重叠矩形上报/双画',
+    targetCheck: 'duplicateTextPass',
+    scope: 'case',
+  }),
+  Object.freeze({
+    id: 'badge-occluded-by-layer',
+    title: '高层遮罩拦截浮标切回原版点击',
+    targetCheck: 'badgePass',
+    scope: 'case',
+  }),
+  Object.freeze({
     id: 'flow-click-blocked',
     title: '全屏透明遮挡层拦截所有真实鼠标点击',
     targetCheck: 'flowPass',
@@ -129,7 +150,9 @@ export const MUTATION_SPECS = Object.freeze([
 const SPEC_BY_ID = new Map(MUTATION_SPECS.map((s) => [s.id, s]));
 const CASE_TARGET_CHECKS = new Set([
   'recallPass', 'fabricatedPass', 'overlapPass', 'areaPass', 'paintPass', 'blobPass',
+  'textInkPass', 'duplicateTextPass', 'badgePass',
 ]);
+void CASE_TARGET_CHECKS;
 
 // ---------------------------------------------------------------------------
 // 纯函数：参数解析与路径守卫
@@ -543,6 +566,119 @@ function pageMutationMain(mutId) {
     return;
   }
 
+  if (mutId === 'flat-box-over-text') {
+    var coverRect = null;
+    var coverBg = 'rgb(30,36,30)';
+    var ensureFlatCover = function () {
+      if (!coverRect) {
+        var ad = window.__auditAdapter;
+        var list = ad && Array.isArray(ad.renderedText) ? ad.renderedText : [];
+        var want = [];
+        for (var i = 0; i < list.length; i += 1) {
+          var it = list[i];
+          if (!it || it.occluded === true) continue;
+          var r = it.rect;
+          if (!Array.isArray(r) || !(r[2] >= 40 && r[3] >= 16)) continue;
+          var t = String(it.text || '').replace(/\s+/g, '');
+          if (t.length < 2) continue;
+          want.push({ text: t, top: r[1], w: r[2] });
+        }
+        want.sort(function (a, b) { return (a.top - b.top) || (b.w - a.w); });
+        if (!want.length || !document.body) return;
+        var walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT, null);
+        var best = null;
+        var node;
+        while ((node = walker.nextNode())) {
+          var norm = String(node.nodeValue || '').replace(/\s+/g, '');
+          if (!norm) continue;
+          for (var j = 0; j < want.length; j += 1) {
+            if (norm === want[j].text) {
+              var cand = { node: node, rank: j };
+              if (!best || cand.rank < best.rank) best = cand;
+              break;
+            }
+          }
+        }
+        if (!best) return;
+        var p = best.node.parentElement;
+        var rg = document.createRange();
+        rg.selectNodeContents(best.node);
+        var rr = rg.getBoundingClientRect();
+        if (!(rr.width >= 8 && rr.height >= 8 && rr.width * rr.height <= 40000)) return;
+        coverRect = [rr.left, rr.top, rr.width, rr.height];
+        window.__mutFlatCoverRect = coverRect.slice();
+        window.__mutFlatCoverBg = coverBg;
+      }
+      if (!document.body) return;
+      var div = document.getElementById('__mut_flat_cover');
+      if (!div) {
+        div = document.createElement('div');
+        div.id = '__mut_flat_cover';
+        div.style.cssText = 'position:fixed;left:' + coverRect[0] + 'px;top:' + coverRect[1] + 'px;width:' + coverRect[2] + 'px;height:' + coverRect[3]
+          + 'px;background:' + coverBg + ';z-index:2147483640;pointer-events:none;';
+        document.body.appendChild(div);
+      }
+      window.__mutationApplied = true;
+    };
+    ensureFlatCover();
+    setInterval(ensureFlatCover, 100);
+    return;
+  }
+
+  if (mutId === 'duplicate-rendered-item') {
+    wrapAdapterPublication(function (adapter) {
+      if (!adapter || typeof adapter !== 'object' || !Array.isArray(adapter.renderedText)) return adapter;
+      var rt = adapter.renderedText;
+      stripTagged(rt, 'duplicate-rendered-item');
+      var picked = null;
+      for (var i = 0; i < rt.length; i += 1) {
+        var it = rt[i];
+        if (!it || it.__mutTag || it.occluded === true) continue;
+        var t = String(it.text || '').replace(/\s+/g, ' ').trim();
+        if (t.length < 2) continue;
+        var r = it.rect;
+        if (!Array.isArray(r) || r.length < 4 || !(r[2] > 0 && r[3] > 0)) continue;
+        picked = it;
+        break;
+      }
+      if (picked) {
+        rt.push({
+          text: picked.text,
+          rect: [picked.rect[0], picked.rect[1], picked.rect[2], picked.rect[3]],
+          source: picked.source === 'webgl' ? 'dom' : 'webgl',
+          occluded: false,
+          __mutTag: 'duplicate-rendered-item',
+        });
+      }
+      return adapter;
+    }, function () {
+      var ad = window.__auditAdapter;
+      if (!ad || !Array.isArray(ad.renderedText)) return false;
+      for (var k = 0; k < ad.renderedText.length; k += 1) {
+        if (ad.renderedText[k] && ad.renderedText[k].__mutTag === 'duplicate-rendered-item') return true;
+      }
+      return false;
+    });
+    return;
+  }
+
+  if (mutId === 'badge-occluded-by-layer') {
+    var ensureBadgeCover = function () {
+      if (!document.body) return;
+      var div = document.getElementById('__mut_badge_cover');
+      if (!div) {
+        div = document.createElement('div');
+        div.id = '__mut_badge_cover';
+        div.style.cssText = 'position:fixed;left:0;top:0;width:100vw;height:100vh;z-index:2147483646;background:rgba(0,0,0,0.01);pointer-events:auto;';
+        document.body.appendChild(div);
+      }
+      window.__mutationApplied = true;
+    };
+    ensureBadgeCover();
+    setInterval(ensureBadgeCover, 50);
+    return;
+  }
+
   if (mutId === 'degraded-snapshot') {
     var degradedObj = {
       ready: true,
@@ -805,6 +941,7 @@ async function collectAuditCase(browser, {
     const png = PNG.sync.read(uiShotBuf);
     const auditUiImg = { width: png.width, height: png.height, data: png.data };
     const badgeRect = await page.evaluate(collectAuditBadgeRectInPage).catch(() => null);
+    const badgeClickInfo = await page.evaluate(collectAuditBadgeClickableInPage).catch(() => ({ badgeClickable: false, hitTag: null }));
     const pageFlag = await page.evaluate(() => ({
       mutationApplied: window.__mutationApplied === true,
       mutAreaMethod: typeof window.__mutAreaMethod === 'string' ? window.__mutAreaMethod : null,
@@ -843,8 +980,16 @@ async function collectAuditCase(browser, {
     const recallResult = computeRecall(sourceTexts, merged.renderedTexts);
     const fabricated = findFabricatedTexts(merged.webglTexts, sourceTexts, pageInnerText || '');
     const overlaps = countTextOverlaps(merged.renderedTexts, { overlapRatioMin: thresholds.overlapRatioMin });
+    const flatRegions = findFlatTextRegions(sourceTexts, origUiImg, auditUiImg);
+    const dupRendered = countDuplicateRenderedTexts(merged.renderedTexts);
 
     const metrics = {
+      flatTextCount: flatRegions.length,
+      flatTextSamples: flatRegions.slice(0, 5),
+      duplicateRenderedCount: dupRendered.duplicateCount,
+      duplicateRenderedSamples: dupRendered.samples,
+      badgeClickable: badgeClickInfo ? badgeClickInfo.badgeClickable !== false : false,
+      badgeClickHitTag: badgeClickInfo ? (badgeClickInfo.hitTag || null) : null,
       recall: recallResult.recall,
       recallTotal: recallResult.total,
       recallMatched: recallResult.matched,
