@@ -1,0 +1,196 @@
+/**
+ * air-layout 引擎入口：wasm 能力探测 + 适配器接口 + JS 主实现桥接。
+ *
+ * 结论（M515 调研）：现有 `audit-layout-kernel` 的 LK2/AUDIT ABI 消费的是 64B 节点记录 +
+ * style_id 样式池（池内为 CSS 名/值的 JSON 或 typed wire StyleRecord，由 Rust 侧 `style.rs`
+ * 解析 `serde_json::Value`），与 air-contracts 的 80-word 扁平 `StyleRecord` 树差距过大；
+ * 文本布局在 Rust 侧走 TextBundle/字体度量表，不接注入式 `measureTextRun` 回调。
+ * 因此本阶段主实现为确定性纯 JS（`source: 'js'`），wasm 侧保留：
+ *   - `probeWasmLayoutSupport(wasmBytes, { WebAssemblyModule })` 能力探测；
+ *   - `WASM_MIGRATION_GAPS`：后续 Rust 内核专项需要补齐的精确 API 缺口清单；
+ *   - `createWasmLayoutAdapter` / `createLayoutEngine` 适配器接口；
+ * 未覆盖特性一律由 JS 精算并标注 `source: 'js'`。
+ */
+
+import { createJsLayout, LAYOUT_ENGINE_SOURCE } from './js-layout.mjs';
+
+export const LAYOUT_ENGINE_NAME = 'air-layout';
+
+/** 现有 LK2/AUDIT wasm 的关键导出（用于判定 ABI 是否在场）。 */
+export const LK2_ABI_EXPORTS = Object.freeze([
+  'audit_input_ptr',
+  'audit_style_ptr',
+  'audit_aux_ptr',
+  'audit_output_ptr',
+  'audit_output_stride',
+  'audit_status',
+  'audit_box_count',
+  'audit_session_new',
+  'audit_session_free',
+  'audit_step',
+]);
+
+/** 未来 air-layout 专用 wasm ABI 期望导出（仅探测，本阶段不桥接）。 */
+export const FUTURE_AIR_LAYOUT_ABI_EXPORTS = Object.freeze([
+  'air_layout_abi_version',
+  'air_layout_tree',
+  'air_layout_box_ptr',
+  'air_layout_box_count',
+  'air_layout_box_stride',
+  'air_layout_style_record_ptr',
+  'air_layout_style_record_stride',
+]);
+
+/** 要迁入 Rust 内核需补的精确 API 缺口清单。 */
+export const WASM_MIGRATION_GAPS = Object.freeze([
+  'style-record-abi: Rust 内核需要直接接收 air-contracts 的 80-word(320B) 扁平 StyleRecord（STYLE_U32 槽位 + UNIT/枚举常量），而非 style_id 指向的 CSS 名/值 JSON 或 90 键 typed wire StyleRecord（crates/audit-layout-kernel/src/style.rs 基于 serde_json::Value 解析）。',
+  'flat-node-tree-abi: 需要无状态整树入口，直接接收「节点索引 + 父索引 + 子链 + 每个节点 1 条 StyleRecord + 可选文本 run 句柄」，不再依赖 audit_step 的增量节点记录(64B)、high_water/IS_NEW 约束与 style_id 池。',
+  'text-measure-callback: 文本 run 宽度/行框需支持宿主注入的 measureTextRun 结果（每 run 的 width/height/lines[{x,y,w,h}] 输入数组），Rust 侧只做行内流排布与断行，不内置字体度量/TextBundle 编码。',
+  'output-rich-boxes: 输出需要逐节点 border-box(x,y,w,h) + content-box(contentX/Y/W/H) + 行框列表 + scrollWidth + 祖先 overflow clipRect 交集 + 每盒 source 标记，现有 stride=12 SoA 列不含 lines/clipRect/scrollWidth。',
+  'flex-basis-and-align-self: StyleRecord 无 flex-basis / align-self / align-content 槽位；内核若继续吃 80-word 记录，需要契约先加槽位或由宿主经侧表传入（当前 JS 通过 options.getFlexBasis 注入）。',
+  'overlap-paint-order: 需要输出确定性绘制/命中序（含 position:fixed 逃逸 overflow 裁剪、absolute 按包含块 padding-box 定位且 clipRect 只沿包含块链交集），现有输出无裁剪/层叠语义字段。',
+]);
+
+function isExportObject(exportsObj) {
+  return !!exportsObj && typeof exportsObj === 'object';
+}
+
+function hasAllExports(exportsObj, names) {
+  if (!isExportObject(exportsObj)) return false;
+  for (let i = 0; i < names.length; i++) {
+    if (exportsObj[names[i]] === undefined) return false;
+  }
+  return true;
+}
+
+/**
+ * 探测 wasm 侧布局能力。永不抛错（除入参本身非法），失败落在返回对象的 available/reason 字段。
+ * @param {ArrayBuffer|Uint8Array|object|null|undefined} wasmBytes
+ * @param {{ WebAssemblyModule?: object }} [options]
+ */
+export function probeWasmLayoutSupport(wasmBytes, options = {}) {
+  const opts = options && typeof options === 'object' ? options : {};
+  const WA = opts.WebAssemblyModule || (typeof WebAssembly !== 'undefined' ? WebAssembly : null);
+  const result = {
+    provided: wasmBytes != null,
+    available: false,
+    validWasm: false,
+    instantiated: false,
+    lk2Abi: false,
+    airLayoutAbi: false,
+    usableForAirStyleTree: false,
+    exports: [],
+    missingLk2Exports: LK2_ABI_EXPORTS.slice(),
+    missingAirLayoutExports: FUTURE_AIR_LAYOUT_ABI_EXPORTS.slice(),
+    reason: '',
+    gaps: WASM_MIGRATION_GAPS,
+  };
+  if (wasmBytes == null) {
+    result.reason = 'NO_WASM_BYTES';
+    return result;
+  }
+  if (!WA || typeof WA.Module !== 'function' || typeof WA.Instance !== 'function') {
+    result.reason = 'NO_WEBASSEMBLY_MODULE';
+    return result;
+  }
+  let exportsObj = null;
+  try {
+    let mod;
+    if (typeof WA.Module === 'function' && wasmBytes instanceof WA.Module) {
+      mod = wasmBytes;
+    } else {
+      mod = new WA.Module(wasmBytes);
+    }
+    result.validWasm = true;
+    const instance = new WA.Instance(mod, {});
+    exportsObj = instance && instance.exports ? instance.exports : null;
+    result.instantiated = !!exportsObj;
+  } catch (err) {
+    result.reason = result.validWasm ? 'INSTANTIATION_FAILED' : 'INVALID_WASM';
+    result.error = String((err && err.message) || err || 'wasm error');
+    return result;
+  }
+  if (!isExportObject(exportsObj)) {
+    result.reason = 'NO_EXPORTS';
+    return result;
+  }
+  const names = Object.keys(exportsObj);
+  result.exports = names;
+  result.missingLk2Exports = LK2_ABI_EXPORTS.filter((n) => exportsObj[n] === undefined);
+  result.missingAirLayoutExports = FUTURE_AIR_LAYOUT_ABI_EXPORTS.filter((n) => exportsObj[n] === undefined);
+  result.lk2Abi = result.missingLk2Exports.length === 0;
+  result.airLayoutAbi = result.missingAirLayoutExports.length === 0;
+  if (result.airLayoutAbi) {
+    result.reason = 'AIR_LAYOUT_ABI_DETECTED_NOT_BRIDGED';
+  } else if (result.lk2Abi) {
+    result.reason = 'LK2_ABI_INCOMPATIBLE_WITH_AIR_STYLE_RECORD';
+  } else {
+    result.reason = 'UNKNOWN_WASM_ABI';
+  }
+  // 本阶段不桥接任何 wasm 实现：即使探测到未来 ABI 也先走 JS（source: 'js'）。
+  result.usableForAirStyleTree = false;
+  return result;
+}
+
+/**
+ * wasm 适配器接口（保留）。始终返回可用的 JS 引擎；wasm 探测结果写入 capabilities。
+ * @param {{ wasmBytes?: any, WebAssemblyModule?: object, measureTextRun?: Function, getFlexBasis?: Function }} [options]
+ */
+export function createWasmLayoutAdapter(options = {}) {
+  return createLayoutEngine(options);
+}
+
+/**
+ * 创建布局引擎。返回对象：
+ *   - `layoutTree(rootNode, { getStyleRecord, viewport, measureTextRun?, getFlexBasis? })`
+ *     → `{ nodes: Map<node, LayoutBox>, source: 'js'|'wasm', stats }`
+ *   - `getStats()` → `{ nodeCount, measuredTextNodes, layoutPasses }`
+ *   - `resetStats()`
+ *   - `getCapabilities()` → `{ engine, source, wasm: probeResult, gaps }`
+ *   - `source`（'js'）
+ */
+export function createLayoutEngine(options = {}) {
+  const opts = options && typeof options === 'object' ? options : {};
+  const js = createJsLayout({
+    measureTextRun: opts.measureTextRun,
+    getFlexBasis: opts.getFlexBasis,
+  });
+  const wasmProbe = probeWasmLayoutSupport(opts.wasmBytes, {
+    WebAssemblyModule: opts.WebAssemblyModule,
+  });
+  const capabilities = {
+    engine: LAYOUT_ENGINE_NAME,
+    source: LAYOUT_ENGINE_SOURCE,
+    wasm: wasmProbe,
+    gaps: WASM_MIGRATION_GAPS,
+  };
+
+  function layoutTree(rootNode, callOptions = {}) {
+    const res = js.layoutTree(rootNode, callOptions);
+    return {
+      nodes: res.nodes,
+      source: LAYOUT_ENGINE_SOURCE,
+      stats: res.stats,
+    };
+  }
+
+  return {
+    name: LAYOUT_ENGINE_NAME,
+    source: LAYOUT_ENGINE_SOURCE,
+    layoutTree,
+    getStats() {
+      return js.getStats();
+    },
+    resetStats() {
+      js.resetStats();
+    },
+    getCapabilities() {
+      return {
+        engine: capabilities.engine,
+        source: capabilities.source,
+        wasm: Object.assign({}, capabilities.wasm),
+        gaps: capabilities.gaps,
+      };
+    },
+  };
+}

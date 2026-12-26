@@ -1,0 +1,189 @@
+import { layoutTree as defaultLayoutTree } from '../../src/air-layout/js-layout.mjs';
+import {
+  ALIGN,
+  BOX_SIZING,
+  DISPLAY,
+  FLEX_DIRECTION,
+  FLEX_WRAP,
+  JUSTIFY,
+  OVERFLOW,
+  POSITION,
+  STYLE_U32,
+  UNIT,
+  createStyleRecord,
+  writeStyleF32,
+  writeStyleU32,
+} from '../../src/air-contracts/style-contract.mjs';
+
+const DISPLAY_NAMES = {
+  none: DISPLAY.NONE,
+  block: DISPLAY.BLOCK,
+  inline: DISPLAY.INLINE,
+  'inline-block': DISPLAY.INLINE_BLOCK,
+  flex: DISPLAY.FLEX,
+  'inline-flex': DISPLAY.INLINE_FLEX,
+  grid: DISPLAY.GRID,
+  'inline-grid': DISPLAY.INLINE_GRID,
+  contents: DISPLAY.CONTENTS,
+};
+const POSITION_NAMES = {
+  static: POSITION.STATIC,
+  relative: POSITION.RELATIVE,
+  absolute: POSITION.ABSOLUTE,
+  fixed: POSITION.FIXED,
+  sticky: POSITION.STICKY,
+};
+const BOX_SIZING_NAMES = { 'content-box': BOX_SIZING.CONTENT_BOX, 'border-box': BOX_SIZING.BORDER_BOX };
+const OVERFLOW_NAMES = {
+  visible: OVERFLOW.VISIBLE,
+  hidden: OVERFLOW.HIDDEN,
+  scroll: OVERFLOW.SCROLL,
+  auto: OVERFLOW.AUTO,
+  clip: OVERFLOW.CLIP,
+};
+const FLEX_DIR_NAMES = {
+  row: FLEX_DIRECTION.ROW,
+  'row-reverse': FLEX_DIRECTION.ROW_REVERSE,
+  column: FLEX_DIRECTION.COLUMN,
+  'column-reverse': FLEX_DIRECTION.COLUMN_REVERSE,
+};
+const FLEX_WRAP_NAMES = { nowrap: FLEX_WRAP.NOWRAP, wrap: FLEX_WRAP.WRAP, 'wrap-reverse': FLEX_WRAP.WRAP_REVERSE };
+const ALIGN_NAMES = {
+  stretch: ALIGN.STRETCH,
+  'flex-start': ALIGN.FLEX_START,
+  'flex-end': ALIGN.FLEX_END,
+  center: ALIGN.CENTER,
+  baseline: ALIGN.BASELINE,
+  start: ALIGN.START,
+  end: ALIGN.END,
+  normal: ALIGN.NORMAL,
+};
+const JUSTIFY_NAMES = {
+  'flex-start': JUSTIFY.FLEX_START,
+  center: JUSTIFY.CENTER,
+  'flex-end': JUSTIFY.FLEX_END,
+  'space-between': JUSTIFY.SPACE_BETWEEN,
+  'space-around': JUSTIFY.SPACE_AROUND,
+  'space-evenly': JUSTIFY.SPACE_EVENLY,
+  normal: JUSTIFY.NORMAL,
+};
+const UNIT_NAMES = {
+  px: UNIT.PX, '%': UNIT.PCT, pct: UNIT.PCT, auto: UNIT.AUTO, em: UNIT.EM,
+  rem: UNIT.REM, vw: UNIT.VW, vh: UNIT.VH, none: UNIT.NONE,
+};
+
+export function parseLen(spec) {
+  if (typeof spec === 'number') return { u: UNIT.PX, v: spec };
+  if (typeof spec === 'string') {
+    const s = spec.trim().toLowerCase();
+    if (s === 'auto') return { u: UNIT.AUTO, v: 0 };
+    if (s === 'none') return { u: UNIT.NONE, v: 0 };
+    if (s.endsWith('%')) return { u: UNIT.PCT, v: Number(s.slice(0, -1)) };
+    if (s.endsWith('px')) return { u: UNIT.PX, v: Number(s.slice(0, -2)) };
+    return { u: UNIT.PX, v: Number(s) };
+  }
+  if (spec && typeof spec === 'object') {
+    let u = spec.unit !== undefined ? spec.unit : spec.u;
+    if (typeof u === 'string') u = UNIT_NAMES[u.trim().toLowerCase()];
+    const v = spec.value !== undefined ? spec.value : spec.v;
+    return { u: u === undefined ? UNIT.PX : u, v: Number(v) };
+  }
+  throw new TypeError('unsupported length spec');
+}
+
+function setLen(rec, key, spec) {
+  const { u, v } = parseLen(spec);
+  writeStyleU32(rec, STYLE_U32[`${key}_U`], u);
+  writeStyleF32(rec, STYLE_U32[`${key}_U`] + 1, v);
+}
+
+const LEN_PROPS = {
+  left: 'LEFT', top: 'TOP', right: 'RIGHT', bottom: 'BOTTOM',
+  width: 'WIDTH', height: 'HEIGHT',
+  minWidth: 'MIN_W', maxWidth: 'MAX_W', minHeight: 'MIN_H', maxHeight: 'MAX_H',
+};
+const F32_PROPS = {
+  marginTop: 'MT', marginLeft: 'ML', marginRight: 'MR', marginBottom: 'MB',
+  paddingTop: 'PT', paddingLeft: 'PL', paddingRight: 'PR', paddingBottom: 'PB',
+  borderTop: 'BT', borderLeft: 'BL', borderRight: 'BR', borderBottom: 'BB',
+  flexGrow: 'FLEX_GROW', flexShrink: 'FLEX_SHRINK',
+  gapX: 'GAP_X', gapY: 'GAP_Y',
+  fontSize: 'FONT_SIZE', lineHeight: 'LINE_HEIGHT',
+  letterSpacing: 'LETTER_SPACING', fontWeight: 'FONT_WEIGHT', opacity: 'OPACITY',
+};
+const ENUM_PROPS = {
+  display: ['DISPLAY', DISPLAY_NAMES],
+  position: ['POSITION', POSITION_NAMES],
+  boxSizing: ['BOX_SIZING', BOX_SIZING_NAMES],
+  overflowX: ['OVERFLOW_X', OVERFLOW_NAMES],
+  overflowY: ['OVERFLOW_Y', OVERFLOW_NAMES],
+  flexDirection: ['FLEX_DIR', FLEX_DIR_NAMES],
+  flexWrap: ['FLEX_WRAP', FLEX_WRAP_NAMES],
+  alignItems: ['ALIGN_ITEMS', ALIGN_NAMES],
+  justifyContent: ['JUSTIFY', JUSTIFY_NAMES],
+};
+
+export function makeStyle(spec = {}) {
+  const rec = createStyleRecord();
+  for (const [prop, key] of Object.entries(LEN_PROPS)) {
+    if (spec[prop] !== undefined) setLen(rec, key, spec[prop]);
+  }
+  for (const [prop, key] of Object.entries(F32_PROPS)) {
+    if (spec[prop] !== undefined) writeStyleF32(rec, STYLE_U32[key], spec[prop]);
+  }
+  for (const [prop, [key, table]] of Object.entries(ENUM_PROPS)) {
+    if (spec[prop] === undefined) continue;
+    const value = typeof spec[prop] === 'string' ? table[spec[prop]] : spec[prop];
+    if (value === undefined) throw new TypeError(`unknown enum value for ${prop}: ${spec[prop]}`);
+    writeStyleU32(rec, STYLE_U32[key], value);
+  }
+  if (spec.padding !== undefined) {
+    for (const k of ['PT', 'PL', 'PR', 'PB']) writeStyleF32(rec, STYLE_U32[k], spec.padding);
+  }
+  if (spec.margin !== undefined) {
+    for (const k of ['MT', 'ML', 'MR', 'MB']) writeStyleF32(rec, STYLE_U32[k], spec.margin);
+  }
+  if (spec.border !== undefined) {
+    for (const k of ['BT', 'BL', 'BR', 'BB']) writeStyleF32(rec, STYLE_U32[k], spec.border);
+  }
+  if (spec.overflow !== undefined) {
+    const value = typeof spec.overflow === 'string' ? OVERFLOW_NAMES[spec.overflow] : spec.overflow;
+    writeStyleU32(rec, STYLE_U32.OVERFLOW_X, value);
+    writeStyleU32(rec, STYLE_U32.OVERFLOW_Y, value);
+  }
+  return rec;
+}
+
+export function el(styleSpec, children = [], extra = {}) {
+  const record = styleSpec && styleSpec.__record ? styleSpec.__record : makeStyle(styleSpec || {});
+  return Object.assign({ tag: 'DIV', children, record }, extra);
+}
+
+export function text(value, styleSpec = {}) {
+  return { type: 'text', text: value, record: makeStyle(styleSpec) };
+}
+
+export function getStyleRecord(node) {
+  return node && node.record ? node.record : null;
+}
+
+export function layout(root, options = {}) {
+  const { viewport = { width: 800, height: 600 }, ...rest } = options;
+  return defaultLayoutTree(root, { getStyleRecord, viewport, ...rest });
+}
+
+export function charMeasurer(charWidth = 10, lineHeight = 20) {
+  const calls = [];
+  const fn = (input) => {
+    calls.push(input);
+    return { width: input.text.length * charWidth, height: lineHeight };
+  };
+  fn.calls = calls;
+  return fn;
+}
+
+export function assertClose(actual, expected, eps = 1e-9, message = '') {
+  if (Math.abs(actual - expected) > eps) {
+    throw new Error(`${message || 'assertClose'}: expected ${expected}, got ${actual}`);
+  }
+}

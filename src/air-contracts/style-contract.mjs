@@ -1,0 +1,390 @@
+/**
+ * 紧凑扁平 StyleRecord 布局契约。
+ *
+ * 每行 = STYLE_STRIDE_U32(80) 个 uint32 word = 320B，共享同一 ArrayBuffer：
+ *   - 整数枚举 / UNIT 单位 / 句柄 ref / flags：用 `rec.u32[index]` 读写；
+ *   - float 数值（`_V` 槽位、margin/padding/borderWidth 23..34、颜色、透明度、字号等）：用 `rec.f32[index]` 读写，
+ *     或对 u32 数组调 `readStyleF32`（按 IEEE754 位解释，不是把 u32 整数值转成浮点！）；
+ *   - Z_INDEX(49)：有符号 int32，用 `readStyleI32` / `writeStyleI32`（或 `rec.i32[49]`）读写。
+ *
+ * `_U` 槽位存 UNIT 枚举整数、`_V` 槽位存对应 float 数值。
+ * 附加变长数据（多重阴影、transform 矩阵、渐变 stops）存侧表，由 AUX_SHADOW_REF / TRANSFORM_REF / GRAD_REF
+ * 存句柄索引，无引用时为 AUX_NONE (0xFFFFFFFF)。
+ * transform 2D 矩阵约定为 6 元组 `[a, b, c, d, tx, ty]`，对应 CSS `matrix(a, b, c, d, e, f)`（tx=e, ty=f）。
+ */
+
+export const STYLE_STRIDE_U32 = 80;
+export const STYLE_RECORD_BYTES = STYLE_STRIDE_U32 * 4;
+export const AUX_NONE = 0xffffffff;
+export const TRANSFORM_MATRIX_LEN = 6;
+
+export const DISPLAY = Object.freeze({
+  NONE: 0, BLOCK: 1, INLINE: 2, INLINE_BLOCK: 3, FLEX: 4, INLINE_FLEX: 5,
+  GRID: 6, INLINE_GRID: 7, CONTENTS: 8,
+});
+export const POSITION = Object.freeze({
+  STATIC: 0, RELATIVE: 1, ABSOLUTE: 2, FIXED: 3, STICKY: 4,
+});
+export const UNIT = Object.freeze({
+  PX: 0, PCT: 1, AUTO: 2, EM: 3, REM: 4, VW: 5, VH: 6, NONE: 7,
+});
+export const OVERFLOW = Object.freeze({
+  VISIBLE: 0, HIDDEN: 1, SCROLL: 2, AUTO: 3, CLIP: 4,
+});
+export const FLEX_DIRECTION = Object.freeze({
+  ROW: 0, ROW_REVERSE: 1, COLUMN: 2, COLUMN_REVERSE: 3,
+});
+export const FLEX_WRAP = Object.freeze({
+  NOWRAP: 0, WRAP: 1, WRAP_REVERSE: 2,
+});
+export const ALIGN = Object.freeze({
+  STRETCH: 0, FLEX_START: 1, FLEX_END: 2, CENTER: 3, BASELINE: 4, START: 5, END: 6, NORMAL: 7,
+});
+export const JUSTIFY = Object.freeze({
+  FLEX_START: 0, CENTER: 1, FLEX_END: 2, SPACE_BETWEEN: 3, SPACE_AROUND: 4, SPACE_EVENLY: 5, NORMAL: 6,
+});
+export const TEXT_ALIGN = Object.freeze({
+  LEFT: 0, CENTER: 1, RIGHT: 2, JUSTIFY: 3, START: 4, END: 5,
+});
+export const WHITE_SPACE = Object.freeze({
+  NORMAL: 0, NOWRAP: 1, PRE: 2, PRE_WRAP: 3, PRE_LINE: 4,
+});
+export const TEXT_TRANSFORM = Object.freeze({
+  NONE: 0, UPPERCASE: 1, LOWERCASE: 2, CAPITALIZE: 3,
+});
+export const VISIBILITY = Object.freeze({
+  VISIBLE: 0, HIDDEN: 1, COLLAPSE: 2,
+});
+export const POINTER_EVENTS = Object.freeze({
+  AUTO: 0, NONE: 1,
+});
+export const BOX_SIZING = Object.freeze({
+  CONTENT_BOX: 0, BORDER_BOX: 1,
+});
+export const BORDER_STYLE = Object.freeze({
+  NONE: 0, SOLID: 1, DASHED: 2, DOTTED: 3,
+});
+
+export const STYLE_U32 = Object.freeze({
+  DISPLAY: 0,
+  POSITION: 1,
+  LEFT_U: 2,
+  LEFT_V: 3,
+  TOP_U: 4,
+  TOP_V: 5,
+  RIGHT_U: 6,
+  RIGHT_V: 7,
+  BOTTOM_U: 8,
+  BOTTOM_V: 9,
+  WIDTH_U: 10,
+  WIDTH_V: 11,
+  HEIGHT_U: 12,
+  HEIGHT_V: 13,
+  MIN_W_U: 14,
+  MIN_W_V: 15,
+  MAX_W_U: 16,
+  MAX_W_V: 17,
+  MIN_H_U: 18,
+  MIN_H_V: 19,
+  MAX_H_U: 20,
+  MAX_H_V: 21,
+  BOX_SIZING: 22,
+  MT: 23,
+  ML: 24,
+  MR: 25,
+  MB: 26,
+  PT: 27,
+  PL: 28,
+  PR: 29,
+  PB: 30,
+  BT: 31,
+  BL: 32,
+  BR: 33,
+  BB: 34,
+  BORDER_STYLE: 35,
+  BG_COLOR_R: 36,
+  BG_COLOR_G: 37,
+  BG_COLOR_B: 38,
+  BG_COLOR_A: 39,
+  COLOR_R: 40,
+  COLOR_G: 41,
+  COLOR_B: 42,
+  COLOR_A: 43,
+  RADIUS_TL: 44,
+  RADIUS_TR: 45,
+  RADIUS_BR: 46,
+  RADIUS_BL: 47,
+  OPACITY: 48,
+  Z_INDEX: 49,
+  OVERFLOW_X: 50,
+  OVERFLOW_Y: 51,
+  FLEX_DIR: 52,
+  FLEX_WRAP: 53,
+  ALIGN_ITEMS: 54,
+  JUSTIFY: 55,
+  FLEX_GROW: 56,
+  FLEX_SHRINK: 57,
+  GAP_X: 58,
+  GAP_Y: 59,
+  FONT_SIZE: 60,
+  LINE_HEIGHT: 61,
+  LETTER_SPACING: 62,
+  FONT_WEIGHT: 63,
+  TEXT_ALIGN: 64,
+  WHITE_SPACE: 65,
+  TEXT_TRANSFORM: 66,
+  VISIBILITY: 67,
+  POINTER_EVENTS: 68,
+  GRAD_REF: 69,
+  BG_IMAGE_RES_ID: 70,
+  BORDER_COLOR_R: 71,
+  BORDER_COLOR_G: 72,
+  BORDER_COLOR_B: 73,
+  BORDER_COLOR_A: 74,
+  AUX_SHADOW_REF: 75,
+  TRANSFORM_REF: 76,
+  BACKDROP_BLUR: 77,
+  FONT_FAMILY_STR_ID: 78,
+  FLAGS: 79,
+});
+
+/**
+ * 每个 STYLE_U32 字段的存储类型：
+ *   'enum'  -> u32 枚举值（对应 STYLE_FIELD_ENUM[name]）
+ *   'unit'  -> u32 UNIT 枚举值
+ *   'float' -> f32 浮点位（margin/padding/borderWidth 23..34 存 float px；`_V` 存 float 值）
+ *   'int32' -> i32 有符号整数（Z_INDEX）
+ *   'ref'   -> u32 侧表句柄 / 资源或字符串 id（AUX_NONE / AIR_NIL_INDEX 表示无）
+ *   'u32'   -> 通用 u32（FLAGS 位掩码，非侧表句柄，默认值 0，不适用 AUX_NONE）
+ */
+export const STYLE_U32_KIND = Object.freeze({
+  DISPLAY: 'enum',
+  POSITION: 'enum',
+  LEFT_U: 'unit',
+  LEFT_V: 'float',
+  TOP_U: 'unit',
+  TOP_V: 'float',
+  RIGHT_U: 'unit',
+  RIGHT_V: 'float',
+  BOTTOM_U: 'unit',
+  BOTTOM_V: 'float',
+  WIDTH_U: 'unit',
+  WIDTH_V: 'float',
+  HEIGHT_U: 'unit',
+  HEIGHT_V: 'float',
+  MIN_W_U: 'unit',
+  MIN_W_V: 'float',
+  MAX_W_U: 'unit',
+  MAX_W_V: 'float',
+  MIN_H_U: 'unit',
+  MIN_H_V: 'float',
+  MAX_H_U: 'unit',
+  MAX_H_V: 'float',
+  BOX_SIZING: 'enum',
+  MT: 'float',
+  ML: 'float',
+  MR: 'float',
+  MB: 'float',
+  PT: 'float',
+  PL: 'float',
+  PR: 'float',
+  PB: 'float',
+  BT: 'float',
+  BL: 'float',
+  BR: 'float',
+  BB: 'float',
+  BORDER_STYLE: 'enum',
+  BG_COLOR_R: 'float',
+  BG_COLOR_G: 'float',
+  BG_COLOR_B: 'float',
+  BG_COLOR_A: 'float',
+  COLOR_R: 'float',
+  COLOR_G: 'float',
+  COLOR_B: 'float',
+  COLOR_A: 'float',
+  RADIUS_TL: 'float',
+  RADIUS_TR: 'float',
+  RADIUS_BR: 'float',
+  RADIUS_BL: 'float',
+  OPACITY: 'float',
+  Z_INDEX: 'int32',
+  OVERFLOW_X: 'enum',
+  OVERFLOW_Y: 'enum',
+  FLEX_DIR: 'enum',
+  FLEX_WRAP: 'enum',
+  ALIGN_ITEMS: 'enum',
+  JUSTIFY: 'enum',
+  FLEX_GROW: 'float',
+  FLEX_SHRINK: 'float',
+  GAP_X: 'float',
+  GAP_Y: 'float',
+  FONT_SIZE: 'float',
+  LINE_HEIGHT: 'float',
+  LETTER_SPACING: 'float',
+  FONT_WEIGHT: 'float',
+  TEXT_ALIGN: 'enum',
+  WHITE_SPACE: 'enum',
+  TEXT_TRANSFORM: 'enum',
+  VISIBILITY: 'enum',
+  POINTER_EVENTS: 'enum',
+  GRAD_REF: 'ref',
+  BG_IMAGE_RES_ID: 'ref',
+  BORDER_COLOR_R: 'float',
+  BORDER_COLOR_G: 'float',
+  BORDER_COLOR_B: 'float',
+  BORDER_COLOR_A: 'float',
+  AUX_SHADOW_REF: 'ref',
+  TRANSFORM_REF: 'ref',
+  BACKDROP_BLUR: 'float',
+  FONT_FAMILY_STR_ID: 'ref',
+  FLAGS: 'u32',
+});
+
+export const STYLE_FIELD_ENUM = Object.freeze({
+  DISPLAY,
+  POSITION,
+  BOX_SIZING,
+  BORDER_STYLE,
+  OVERFLOW_X: OVERFLOW,
+  OVERFLOW_Y: OVERFLOW,
+  FLEX_DIR: FLEX_DIRECTION,
+  FLEX_WRAP: FLEX_WRAP,
+  ALIGN_ITEMS: ALIGN,
+  JUSTIFY,
+  TEXT_ALIGN,
+  WHITE_SPACE,
+  TEXT_TRANSFORM,
+  VISIBILITY,
+  POINTER_EVENTS,
+  LEFT_U: UNIT,
+  TOP_U: UNIT,
+  RIGHT_U: UNIT,
+  BOTTOM_U: UNIT,
+  WIDTH_U: UNIT,
+  HEIGHT_U: UNIT,
+  MIN_W_U: UNIT,
+  MAX_W_U: UNIT,
+  MIN_H_U: UNIT,
+  MAX_H_U: UNIT,
+});
+
+function resolveViews(record) {
+  if (record instanceof ArrayBuffer) {
+    return {
+      f32: new Float32Array(record),
+      u32: new Uint32Array(record),
+      i32: new Int32Array(record),
+    };
+  }
+  if (ArrayBuffer.isView(record)) {
+    const len = record.length;
+    const buf = record.buffer;
+    const byteOffset = record.byteOffset;
+    return {
+      f32: record instanceof Float32Array ? record : new Float32Array(buf, byteOffset, len),
+      u32: record instanceof Uint32Array ? record : new Uint32Array(buf, byteOffset, len),
+      i32: record instanceof Int32Array ? record : new Int32Array(buf, byteOffset, len),
+    };
+  }
+  if (record && typeof record === 'object') {
+    if (record.buffer instanceof ArrayBuffer && (!record.u32 || !record.f32)) {
+      return resolveViews(record.buffer);
+    }
+    if (record.f32 && record.u32) {
+      return {
+        f32: record.f32,
+        u32: record.u32,
+        i32: record.i32 || new Int32Array(record.u32.buffer, record.u32.byteOffset, record.u32.length),
+      };
+    }
+  }
+  throw new TypeError('StyleRecord must be {buffer,f32,u32}, a TypedArray, or an ArrayBuffer');
+}
+
+export function readStyleF32(record, index) {
+  return resolveViews(record).f32[index];
+}
+
+export function writeStyleF32(record, index, value) {
+  resolveViews(record).f32[index] = value;
+}
+
+export function readStyleU32(record, index) {
+  return resolveViews(record).u32[index];
+}
+
+export function writeStyleU32(record, index, value) {
+  resolveViews(record).u32[index] = value >>> 0;
+}
+
+export function readStyleI32(record, index) {
+  return resolveViews(record).i32[index];
+}
+
+export function writeStyleI32(record, index, value) {
+  resolveViews(record).i32[index] = value | 0;
+}
+
+export function createStyleRecord() {
+  const buffer = new ArrayBuffer(STYLE_RECORD_BYTES);
+  const rec = {
+    buffer,
+    f32: new Float32Array(buffer),
+    u32: new Uint32Array(buffer),
+    i32: new Int32Array(buffer),
+  };
+  writeStyleDefaults(rec);
+  return rec;
+}
+
+export function writeStyleDefaults(record) {
+  const { f32, u32, i32 } = resolveViews(record);
+  u32.fill(0, 0, STYLE_STRIDE_U32);
+
+  u32[STYLE_U32.DISPLAY] = DISPLAY.BLOCK;
+  u32[STYLE_U32.POSITION] = POSITION.STATIC;
+  u32[STYLE_U32.BOX_SIZING] = BOX_SIZING.CONTENT_BOX;
+  u32[STYLE_U32.BORDER_STYLE] = BORDER_STYLE.NONE;
+
+  const unitKeys = [
+    'LEFT_U', 'TOP_U', 'RIGHT_U', 'BOTTOM_U',
+    'WIDTH_U', 'HEIGHT_U', 'MIN_W_U', 'MAX_W_U', 'MIN_H_U', 'MAX_H_U',
+  ];
+  for (const key of unitKeys) {
+    u32[STYLE_U32[key]] = key === 'MAX_W_U' || key === 'MAX_H_U' ? UNIT.NONE : UNIT.AUTO;
+    f32[STYLE_U32[key] + 1] = 0;
+  }
+
+  f32[STYLE_U32.BG_COLOR_A] = 0;
+  f32[STYLE_U32.COLOR_A] = 1;
+  f32[STYLE_U32.BORDER_COLOR_A] = 1;
+  f32[STYLE_U32.OPACITY] = 1;
+  i32[STYLE_U32.Z_INDEX] = 0;
+
+  u32[STYLE_U32.OVERFLOW_X] = OVERFLOW.VISIBLE;
+  u32[STYLE_U32.OVERFLOW_Y] = OVERFLOW.VISIBLE;
+  u32[STYLE_U32.FLEX_DIR] = FLEX_DIRECTION.ROW;
+  u32[STYLE_U32.FLEX_WRAP] = FLEX_WRAP.NOWRAP;
+  u32[STYLE_U32.ALIGN_ITEMS] = ALIGN.STRETCH;
+  u32[STYLE_U32.JUSTIFY] = JUSTIFY.FLEX_START;
+  f32[STYLE_U32.FLEX_GROW] = 0;
+  f32[STYLE_U32.FLEX_SHRINK] = 1;
+
+  f32[STYLE_U32.FONT_SIZE] = 16;
+  f32[STYLE_U32.LINE_HEIGHT] = 19.2;
+  f32[STYLE_U32.FONT_WEIGHT] = 400;
+
+  u32[STYLE_U32.TEXT_ALIGN] = TEXT_ALIGN.LEFT;
+  u32[STYLE_U32.WHITE_SPACE] = WHITE_SPACE.NORMAL;
+  u32[STYLE_U32.TEXT_TRANSFORM] = TEXT_TRANSFORM.NONE;
+  u32[STYLE_U32.VISIBILITY] = VISIBILITY.VISIBLE;
+  u32[STYLE_U32.POINTER_EVENTS] = POINTER_EVENTS.AUTO;
+
+  u32[STYLE_U32.GRAD_REF] = AUX_NONE;
+  u32[STYLE_U32.BG_IMAGE_RES_ID] = AUX_NONE;
+  u32[STYLE_U32.AUX_SHADOW_REF] = AUX_NONE;
+  u32[STYLE_U32.TRANSFORM_REF] = AUX_NONE;
+  u32[STYLE_U32.FONT_FAMILY_STR_ID] = AUX_NONE;
+
+  return record;
+}
