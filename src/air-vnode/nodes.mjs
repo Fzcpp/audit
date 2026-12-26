@@ -16,15 +16,22 @@
  * - 通用 VElement 不暴露非标准 `.text` getter（文本语义只用 textContent/innerText；
  *   VText/VComment 用 data/nodeValue），避免被下游布局模块误判为文本节点；
  * - 跨文档移动节点时整棵子树 adopt 到新 ownerDocument 并从旧文档注销 id 索引；
- * - 几何经 document._layoutProvider（函数或 {getRect}/{query} 对象）读取，
- *   支持 left/top/right/bottom 推导 width/height。
+ * - 几何经 document._layoutProvider（函数或 {getRect}/{query}/{getClientRects} 对象）
+ *   读取，支持 left/top/right/bottom 推导 width/height；getClientRects 返回带
+ *   item()/length 的数组式矩形列表（未挂 provider 时回退一个零矩形）；
+ * - img 反射 src/width/height/naturalWidth/naturalHeight/complete/alt；canvas 反射
+ *   width/height（默认 300/150）并经 document._canvasBackend 委托 getContext/toDataURL；
+ * - onclick/onload/onerror 等 on* 事件处理器 IDL 属性经 events.mjs 监听器表分发
+ *   （与 addEventListener 同表按注册顺序交错，this=注册元素，置 null 移除）。
  */
 import { DIRTY } from '../air-contracts/index.mjs';
 import {
   validateClassToken, parseClassList, datasetKeyToAttrKey, attrKeyToDatasetKey, canonicalAttrName, canonicalSvgTagName,
 } from './helpers.mjs';
 import { createStyleDeclaration, parseStyleTextToEntries } from './style.mjs';
-import { addListener, removeListener, dispatchTo, VEvent } from './events.mjs';
+import {
+  addListener, removeListener, dispatchTo, VEvent, installEventHandlerProperties,
+} from './events.mjs';
 import { parseHtmlFragment } from './html-parser.mjs';
 import { serializeNode } from './serialize.mjs';
 import { queryAll, queryOne, matchesElement, collectElements, makeNodeList } from './query.mjs';
@@ -147,8 +154,8 @@ function normalizeLayoutRect(r) {
   const rawBottom = toFinite(r.bottom);
   const rawX = toFinite(r.x);
   const rawY = toFinite(r.y);
-  const rawW = toFinite(r.width);
-  const rawH = toFinite(r.height);
+  const rawW = toFinite(r.width) ?? toFinite(r.w);
+  const rawH = toFinite(r.height) ?? toFinite(r.h);
   const width = rawW !== null ? rawW : (rawLeft !== null && rawRight !== null ? rawRight - rawLeft : 0);
   const height = rawH !== null ? rawH : (rawTop !== null && rawBottom !== null ? rawBottom - rawTop : 0);
   const left = rawLeft !== null ? rawLeft : (rawX !== null ? rawX : (rawRight !== null ? rawRight - width : 0));
@@ -161,6 +168,177 @@ function normalizeLayoutRect(r) {
     right: rawRight !== null ? rawRight : left + width,
     bottom: rawBottom !== null ? rawBottom : top + height,
   };
+}
+
+// ---- 几何/属性反射/事件处理器辅助 ----
+const PROVIDER_RECT_LIST_METHODS = ['getClientRects', 'clientRects', 'getRects', 'rects'];
+const MAX_UNSIGNED_LONG = 4294967295;
+
+function readProviderRectList(provider, element) {
+  if (!provider || (typeof provider !== 'object' && typeof provider !== 'function')) return null;
+  for (const name of PROVIDER_RECT_LIST_METHODS) {
+    if (typeof provider[name] !== 'function') continue;
+    const hit = provider[name](element);
+    if (hit === null || hit === undefined) return [];
+    if (typeof hit !== 'object' && typeof hit !== 'function') return [];
+    if (typeof hit.length === 'number') {
+      const out = [];
+      for (let i = 0; i < hit.length; i++) {
+        let rect = hit[i];
+        if ((rect === undefined || rect === null) && typeof hit.item === 'function') rect = hit.item(i);
+        if (rect && typeof rect === 'object') out.push(rect);
+      }
+      return out;
+    }
+    if (typeof hit[Symbol.iterator] === 'function') {
+      const out = [];
+      for (const rect of hit) if (rect && typeof rect === 'object') out.push(rect);
+      return out;
+    }
+    return [hit];
+  }
+  return null;
+}
+
+function toUnsignedInt(value, fallback) {
+  const n = Number(value);
+  if (!Number.isFinite(n)) return fallback;
+  if (n < 0) return 0;
+  return Math.min(Math.trunc(n), MAX_UNSIGNED_LONG);
+}
+function readUnsignedAttr(el, name, fallback) {
+  const raw = el._attrs.get(name);
+  if (raw === undefined || raw === null) return fallback;
+  const m = /^\s*(\d+)/.exec(String(raw));
+  if (!m) return fallback;
+  const n = Number(m[1]);
+  if (!Number.isFinite(n)) return fallback;
+  return Math.min(n, MAX_UNSIGNED_LONG);
+}
+function writeUnsignedAttr(el, name, value) {
+  el.setAttribute(name, String(toUnsignedInt(value, 0)));
+}
+function readHostDimension(el, key) {
+  const n = Number(el[key]);
+  return Number.isFinite(n) && n >= 0 ? Math.trunc(n) : 0;
+}
+function writeHostDimension(el, key, value) {
+  const n = Number(value);
+  el[key] = Number.isFinite(n) && n >= 0 ? Math.trunc(n) : 0;
+}
+
+/**
+ * img 反射：src（原样属性串）、width/height（无符号整数属性，默认 0）、
+ * naturalWidth/naturalHeight（宿主可写内部值，默认 0）、complete（无 src 或 src 为空串时
+ * 自动 true，否则取 _imgComplete 覆盖值，默认 false；src 变更时重置覆盖值）、alt。
+ */
+function installImageSurface(el) {
+  Object.defineProperties(el, {
+    src: {
+      configurable: true,
+      enumerable: false,
+      get() { const v = this._attrs.get('src'); return v === undefined ? '' : v; },
+      set(v) { this.setAttribute('src', v == null ? '' : String(v)); },
+    },
+    width: {
+      configurable: true,
+      enumerable: false,
+      get() { return readUnsignedAttr(this, 'width', 0); },
+      set(v) { writeUnsignedAttr(this, 'width', v); },
+    },
+    height: {
+      configurable: true,
+      enumerable: false,
+      get() { return readUnsignedAttr(this, 'height', 0); },
+      set(v) { writeUnsignedAttr(this, 'height', v); },
+    },
+    naturalWidth: {
+      configurable: true,
+      enumerable: false,
+      get() { return readHostDimension(this, '_naturalWidth'); },
+      set(v) { writeHostDimension(this, '_naturalWidth', v); },
+    },
+    naturalHeight: {
+      configurable: true,
+      enumerable: false,
+      get() { return readHostDimension(this, '_naturalHeight'); },
+      set(v) { writeHostDimension(this, '_naturalHeight', v); },
+    },
+    complete: {
+      configurable: true,
+      enumerable: false,
+      get() {
+        if (this._imgComplete !== undefined) return Boolean(this._imgComplete);
+        const src = this._attrs.get('src');
+        return src === undefined || src === '';
+      },
+      set(v) { this._imgComplete = Boolean(v); },
+    },
+    alt: {
+      configurable: true,
+      enumerable: false,
+      get() { const v = this._attrs.get('alt'); return v === undefined ? '' : v; },
+      set(v) { this.setAttribute('alt', v == null ? '' : String(v)); },
+    },
+  });
+}
+
+/**
+ * Canvas 后端钩子契约（供 air-canvas-host 等宿主注入）：
+ *   backend = {
+ *     getContext(canvasEl, kind, attrs) => context | null,
+ *     toDataURL(canvasEl, type, quality) => string,
+ *   }
+ * - canvasEl 是 canvas VElement：width/height 反射无符号整数属性（默认 300/150），
+ *   getAttribute('width'/'height') 返回原始属性字符串，ownerDocument 为所属 VirtualDocument；
+ * - backend 经 VirtualDocument.setCanvasBackend(backend) 或构造 options.canvasBackend 注入，
+ *   存放在 _canvasBackend（默认 null）；
+ * - 未注入或 backend 未实现对应方法时回退：getContext 返回 null，toDataURL 返回 'data:,'
+ *   （空画布数据 URL）；backend 返回 undefined 时按同样默认兜底，其余返回值原样透传。
+ */
+function installCanvasSurface(el) {
+  Object.defineProperties(el, {
+    width: {
+      configurable: true,
+      enumerable: false,
+      get() { return readUnsignedAttr(this, 'width', 300); },
+      set(v) { writeUnsignedAttr(this, 'width', v); },
+    },
+    height: {
+      configurable: true,
+      enumerable: false,
+      get() { return readUnsignedAttr(this, 'height', 150); },
+      set(v) { writeUnsignedAttr(this, 'height', v); },
+    },
+    getContext: {
+      configurable: true,
+      enumerable: false,
+      writable: true,
+      value: function getContext(kind, attrs) {
+        const doc = this.ownerDocument;
+        const backend = doc ? doc._canvasBackend : null;
+        if (backend && typeof backend.getContext === 'function') {
+          const ctx = backend.getContext(this, kind, attrs);
+          return ctx === undefined ? null : ctx;
+        }
+        return null;
+      },
+    },
+    toDataURL: {
+      configurable: true,
+      enumerable: false,
+      writable: true,
+      value: function toDataURL(type, quality) {
+        const doc = this.ownerDocument;
+        const backend = doc ? doc._canvasBackend : null;
+        if (backend && typeof backend.toDataURL === 'function') {
+          const out = backend.toDataURL(this, type, quality);
+          return out === undefined || out === null ? 'data:,' : String(out);
+        }
+        return 'data:,';
+      },
+    },
+  });
 }
 
 export class VNode {
@@ -685,6 +863,8 @@ export class VElement extends VNode {
       [Symbol.iterator]() { return self._cls[Symbol.iterator](); },
       toString() { return self._cls.join(' '); },
     };
+    if (lower === 'img') installImageSurface(this);
+    else if (lower === 'canvas') installCanvasSurface(this);
   }
   /**
    * 命名空间在元素创建/解析时固定；挂载时由 adoptSubtreeNamespace 为尚未固定者定型。
@@ -727,6 +907,7 @@ export class VElement extends VNode {
     const val = value == null ? '' : String(value);
     const oldId = key === 'id' ? (this._attrs.get('id') ?? null) : null;
     this._attrs.set(key, val);
+    if (key === 'src' && this._tagLower === 'img') this._imgComplete = undefined;
     if (key === 'class') {
       this._cls = parseClassList(val);
       this._attrs.set('class', this._cls.join(' '));
@@ -752,6 +933,7 @@ export class VElement extends VNode {
     const key = this._attrKey(name);
     const oldId = key === 'id' ? (this._attrs.get('id') ?? null) : null;
     const had = this._attrs.delete(key);
+    if (key === 'src' && this._tagLower === 'img') this._imgComplete = undefined;
     if (key === 'class') this._cls = [];
     if (key === 'style') {
       this._styleAttrSyncing = true;
@@ -900,13 +1082,15 @@ export class VElement extends VNode {
     else this._pseudo.delete(key);
     this._enqueueDirty(DIRTY.PSEUDO_CLASS);
   }
-  // 几何（经由 document._layoutProvider，未挂时零矩形不抛错）
+  // 几何（经由 document._layoutProvider；无 provider 时 getClientRects 回退单个零矩形，
+  // provider 已挂但该节点无盒/返回空时 getClientRects 为空列表，getBoundingClientRect 仍为零矩形）
   _layoutRect() {
     const doc = this.ownerDocument;
     const provider = doc ? doc._layoutProvider : null;
     if (!provider) return null;
     if (typeof provider === 'function') {
       const hit = provider(this);
+      if (Array.isArray(hit)) return hit.length && hit[0] && typeof hit[0] === 'object' ? hit[0] : null;
       return hit && typeof hit === 'object' ? hit : null;
     }
     if (typeof provider === 'object') {
@@ -918,13 +1102,42 @@ export class VElement extends VNode {
         const hit = fn.call(provider, this);
         return hit && typeof hit === 'object' ? hit : null;
       }
+      const rects = readProviderRectList(provider, this);
+      if (rects && rects.length) return rects[0];
     }
     return null;
+  }
+  /** 多矩形来源：provider getClientRects/clientRects/getRects/rects；否则回退单矩形。 */
+  _layoutRects() {
+    const doc = this.ownerDocument;
+    const provider = doc ? doc._layoutProvider : null;
+    if (!provider) return null;
+    const raw = readProviderRectList(provider, this);
+    if (raw !== null) return raw.map((r) => normalizeLayoutRect(r));
+    if (typeof provider === 'function') {
+      const hit = provider(this);
+      if (hit && typeof hit === 'object' && typeof hit.length === 'number') {
+        const out = [];
+        for (let i = 0; i < hit.length; i++) {
+          const item = hit[i];
+          if (item && typeof item === 'object') out.push(normalizeLayoutRect(item));
+        }
+        return out;
+      }
+      return hit && typeof hit === 'object' ? [normalizeLayoutRect(hit)] : [];
+    }
+    const rect = this._layoutRect();
+    return rect ? [normalizeLayoutRect(rect)] : [];
   }
   getBoundingClientRect() {
     const r = this._layoutRect();
     if (!r) return zeroRect();
     return normalizeLayoutRect(r);
+  }
+  getClientRects() {
+    const rects = this._layoutRects();
+    if (!rects) return makeNodeList([this.getBoundingClientRect()]);
+    return makeNodeList(rects);
   }
   get offsetWidth() { return this.getBoundingClientRect().width; }
   get offsetHeight() { return this.getBoundingClientRect().height; }
@@ -997,3 +1210,5 @@ export class VElement extends VNode {
     return copy;
   }
 }
+
+installEventHandlerProperties(VElement.prototype);

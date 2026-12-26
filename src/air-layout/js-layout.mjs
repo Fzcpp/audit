@@ -15,7 +15,12 @@
  * - `margin` / `padding` / `borderWidth` 槽位均为 px float（margin 可为负；padding/border 负值按 0）。
  *   契约没有 auto margin 表达，margin 一律按给定 px。
  * - 长度单位：PX、PCT（百分比相对包含块内容宽/高；高度百分比在包含块高度不确定时为 auto）、
- *   EM（相对自身 fontSize）/ REM（16px）/ VW / VH；AUTO / NONE（max-* 默认 UNIT.NONE）视为无约束。
+ *   EM（相对自身 fontSize）/ REM（相对根元素计算 font-size，经 `options.getRootFontSize(node)`
+ *   或 `options.rootFontSize` 注入，缺省取布局根节点样式记录的 FONT_SIZE，再缺省 16px）/
+ *   VW / VH；AUTO / NONE（max-* 默认 UNIT.NONE）视为无约束。
+ * - 根字号：`layoutTree(root, { ..., getRootFontSize?, rootFontSize? })`；与 air-style
+ *   StyleResolver 集成时可传 `getRootFontSize: (n) => resolver.getRootFontSize(n, { viewport })`，
+ *   或在布局根节点即根元素时由根节点计算后的 FONT_SIZE 自动取得（覆盖根 font-size 的 calc/rem 链）。
  * - **第一版不做 margin collapse**：块流中相邻兄弟的 margin-bottom + margin-top 直接相加，
  *   父子 margin 也不合并。
  * - 块流 width:auto 填满包含块内容宽；shrink-to-fit 只用 max-content 首选宽（不计算 min-content）。
@@ -74,6 +79,7 @@ export const LAYOUT_SPEC = Object.freeze({
   displays: Object.freeze(['NONE', 'BLOCK', 'INLINE', 'INLINE_BLOCK', 'FLEX', 'INLINE_FLEX', 'GRID-as-block', 'INLINE_GRID-as-inline-block']),
   positions: Object.freeze(['STATIC', 'RELATIVE', 'ABSOLUTE', 'FIXED', 'STICKY-as-static']),
   flexBasisVia: 'options.getFlexBasis',
+  remBaseVia: 'options.getRootFontSize|options.rootFontSize|root FONT_SIZE',
 });
 
 const EMPTY_ARRAY = Object.freeze([]);
@@ -245,10 +251,11 @@ function edgesOf(S) {
   };
 }
 
-function resolveLength(len, base, S, vp) {
+function resolveLength(len, base, S, vp, rootFontSize) {
   if (!len) return null;
   const v = len.v;
   if (!Number.isFinite(v)) return null;
+  const remBase = Number.isFinite(rootFontSize) && rootFontSize > 0 ? rootFontSize : 16;
   switch (len.u) {
     case UNIT.PX: return v;
     case UNIT.PCT: return base == null ? null : (base * v) / 100;
@@ -256,17 +263,17 @@ function resolveLength(len, base, S, vp) {
       const fs = Number.isFinite(S.fontSize) && S.fontSize > 0 ? S.fontSize : 16;
       return v * fs;
     }
-    case UNIT.REM: return v * 16;
+    case UNIT.REM: return v * remBase;
     case UNIT.VW: return vp ? (vp.width * v) / 100 : null;
     case UNIT.VH: return vp ? (vp.height * v) / 100 : null;
     default: return null;
   }
 }
 
-function clampWidthConstraint(S, E, borderW, isBorderBox, cbW, vp) {
+function clampWidthConstraint(S, E, borderW, isBorderBox, cbW, vp, rootFontSize) {
   const pad = E.padH + E.borH;
-  const minV = resolveLength(S.minW, cbW, S, vp);
-  const maxV = resolveLength(S.maxW, cbW, S, vp);
+  const minV = resolveLength(S.minW, cbW, S, vp, rootFontSize);
+  const maxV = resolveLength(S.maxW, cbW, S, vp, rootFontSize);
   let out = borderW;
   if (maxV != null) {
     const hi = isBorderBox ? maxV : maxV + pad;
@@ -279,10 +286,10 @@ function clampWidthConstraint(S, E, borderW, isBorderBox, cbW, vp) {
   return out < 0 ? 0 : out;
 }
 
-function clampHeightConstraint(S, E, borderH, isBorderBox, cbH, vp) {
+function clampHeightConstraint(S, E, borderH, isBorderBox, cbH, vp, rootFontSize) {
   const pad = E.padV + E.borV;
-  const minV = resolveLength(S.minH, cbH, S, vp);
-  const maxV = resolveLength(S.maxH, cbH, S, vp);
+  const minV = resolveLength(S.minH, cbH, S, vp, rootFontSize);
+  const maxV = resolveLength(S.maxH, cbH, S, vp, rootFontSize);
   let out = borderH;
   if (maxV != null) {
     const hi = isBorderBox ? maxV : maxV + pad;
@@ -429,10 +436,11 @@ function preferredBorderW(env, node, cbW, ignoreWidth = false) {
   const isBorderBox = S.boxSizing === BOX_SIZING.BORDER_BOX;
   const padH = E.padH + E.borH;
   const vp = env.viewport;
-  const specW = ignoreWidth ? null : resolveLength(S.width, cbW, S, vp);
+  const remBase = env.rootFontSize;
+  const specW = ignoreWidth ? null : resolveLength(S.width, cbW, S, vp, remBase);
   if (specW != null) {
     const raw = isBorderBox ? specW : specW + padH;
-    return Math.max(0, clampWidthConstraint(S, E, raw, isBorderBox, cbW, vp));
+    return Math.max(0, clampWidthConstraint(S, E, raw, isBorderBox, cbW, vp, remBase));
   }
   let inner = 0;
   if (isFlexDisplay(S.display)) {
@@ -488,7 +496,7 @@ function preferredBorderW(env, node, cbW, ignoreWidth = false) {
     }
     inner = Math.max(maxBlock, inlineSum);
   }
-  return Math.max(0, clampWidthConstraint(S, E, inner + padH, isBorderBox, cbW, vp));
+  return Math.max(0, clampWidthConstraint(S, E, inner + padH, isBorderBox, cbW, vp, remBase));
 }
 
 // ---------------------------------------------------------------------------
@@ -564,7 +572,7 @@ function computeInlineItemBorderW(env, item, cbW) {
   const padH = E.padH + E.borH;
   let borderW = null;
   if (S.display !== DISPLAY.INLINE) {
-    const specW = resolveLength(S.width, cbW, S, env.viewport);
+    const specW = resolveLength(S.width, cbW, S, env.viewport, env.rootFontSize);
     if (specW != null) borderW = isBorderBox ? specW : specW + padH;
   }
   if (borderW == null) {
@@ -572,7 +580,7 @@ function computeInlineItemBorderW(env, item, cbW) {
     const avail = Math.max(0, cbW - E.marL - E.marR);
     borderW = Math.min(pref, avail);
   }
-  return Math.max(0, clampWidthConstraint(S, E, borderW, isBorderBox, cbW, env.viewport));
+  return Math.max(0, clampWidthConstraint(S, E, borderW, isBorderBox, cbW, env.viewport, env.rootFontSize));
 }
 
 function layoutInlineRun(env, items, ctx) {
@@ -751,6 +759,7 @@ function justifyOffsets(justify, free, n) {
 
 function layoutFlex(env, node, S, box, frame, contentX, contentY, contentW, definiteContentH) {
   const vp = env.viewport;
+  const remBase = env.rootFontSize;
   const dir = S.flexDir;
   const isRow = dir === FLEX_DIRECTION.ROW || dir === FLEX_DIRECTION.ROW_REVERSE;
   const isReverse = dir === FLEX_DIRECTION.ROW_REVERSE || dir === FLEX_DIRECTION.COLUMN_REVERSE;
@@ -807,18 +816,18 @@ function layoutFlex(env, node, S, box, frame, contentX, contentY, contentW, defi
     const grow = Number.isFinite(kS.flexGrow) && kS.flexGrow > 0 ? kS.flexGrow : 0;
     const shrink = Number.isFinite(kS.flexShrink) && kS.flexShrink >= 0 ? kS.flexShrink : 0;
     const mainCb = isRow ? contentW : definiteContentH;
-    const minVal = resolveLength(isRow ? kS.minW : kS.minH, mainCb, kS, vp);
-    const maxVal = resolveLength(isRow ? kS.maxW : kS.maxH, mainCb, kS, vp);
+    const minVal = resolveLength(isRow ? kS.minW : kS.minH, mainCb, kS, vp, remBase);
+    const maxVal = resolveLength(isRow ? kS.maxW : kS.maxH, mainCb, kS, vp, remBase);
     const minMain = Math.max(0, minVal == null ? 0 : (isBorderBox ? minVal : minVal + padMain));
     const maxMain = maxVal == null ? Infinity : Math.max(0, isBorderBox ? maxVal : maxVal + padMain);
     let base = null;
     const basisSpec = typeof env.getFlexBasis === 'function' ? normalizeBasisSpec(env.getFlexBasis(kid)) : null;
     if (basisSpec) {
-      const bv = resolveLength(basisSpec, mainCb, kS, vp);
+      const bv = resolveLength(basisSpec, mainCb, kS, vp, remBase);
       if (bv != null) base = isBorderBox ? bv : bv + padMain;
     }
     if (base == null) {
-      const mv = resolveLength(isRow ? kS.width : kS.height, mainCb, kS, vp);
+      const mv = resolveLength(isRow ? kS.width : kS.height, mainCb, kS, vp, remBase);
       if (mv != null) base = isBorderBox ? mv : mv + padMain;
     }
     const mainLead = isRow ? (isReverse ? E.marR : E.marL) : (isReverse ? E.marB : E.marT);
@@ -828,14 +837,14 @@ function layoutFlex(env, node, S, box, frame, contentX, contentY, contentW, defi
     let crossExplicit = null;
     let widthTarget = null;
     if (isRow) {
-      const cv = resolveLength(kS.height, definiteContentH, kS, vp);
+      const cv = resolveLength(kS.height, definiteContentH, kS, vp, remBase);
       if (cv != null) crossExplicit = Math.max(0, isBorderBox ? cv : cv + padV);
     } else {
-      const wv = resolveLength(kS.width, contentW, kS, vp);
+      const wv = resolveLength(kS.width, contentW, kS, vp, remBase);
       if (wv != null) widthTarget = isBorderBox ? wv : wv + padH;
       else if (alignItems === ALIGN.STRETCH || alignItems === ALIGN.NORMAL) widthTarget = Math.max(0, contentW - E.marL - E.marR);
       else widthTarget = Math.min(preferredBorderW(env, kid, contentW), Math.max(0, contentW - E.marL - E.marR));
-      widthTarget = Math.max(0, clampWidthConstraint(kS, E, widthTarget, isBorderBox, contentW, vp));
+      widthTarget = Math.max(0, clampWidthConstraint(kS, E, widthTarget, isBorderBox, contentW, vp, remBase));
       crossExplicit = widthTarget;
     }
     const crossAuto = isRow && crossExplicit == null;
@@ -1048,6 +1057,7 @@ function layoutFlex(env, node, S, box, frame, contentX, contentY, contentW, defi
 
 function layoutElement(env, node, S, input) {
   const vp = env.viewport;
+  const remBase = env.rootFontSize;
   const mode = input.mode;
   const E = edgesOf(S);
   const isBorderBox = S.boxSizing === BOX_SIZING.BORDER_BOX;
@@ -1088,10 +1098,10 @@ function layoutElement(env, node, S, input) {
   let insetT = null;
   let insetB = null;
   if (isOutOfFlow) {
-    insetL = resolveLength(S.left, cbW, S, vp);
-    insetR = resolveLength(S.right, cbW, S, vp);
-    insetT = resolveLength(S.top, cbH, S, vp);
-    insetB = resolveLength(S.bottom, cbH, S, vp);
+    insetL = resolveLength(S.left, cbW, S, vp, remBase);
+    insetR = resolveLength(S.right, cbW, S, vp, remBase);
+    insetT = resolveLength(S.top, cbH, S, vp, remBase);
+    insetB = resolveLength(S.bottom, cbH, S, vp, remBase);
   }
 
   // ---- width ----
@@ -1099,7 +1109,7 @@ function layoutElement(env, node, S, input) {
   if (input.forcedBorderW != null) {
     borderW = input.forcedBorderW;
   } else if (!ignoreBoxProps) {
-    const specW = resolveLength(S.width, cbW, S, vp);
+    const specW = resolveLength(S.width, cbW, S, vp, remBase);
     if (specW != null) borderW = isBorderBox ? specW : specW + padH;
   }
   if (borderW == null) {
@@ -1117,7 +1127,7 @@ function layoutElement(env, node, S, input) {
       borderW = Math.min(preferredBorderW(env, node, cbW), avail);
     }
   }
-  borderW = Math.max(0, clampWidthConstraint(S, E, borderW, isBorderBox, cbW, vp));
+  borderW = Math.max(0, clampWidthConstraint(S, E, borderW, isBorderBox, cbW, vp, remBase));
 
   // ---- x / y ----
   let x;
@@ -1144,17 +1154,17 @@ function layoutElement(env, node, S, input) {
   if (input.forcedBorderH != null) {
     borderH = input.forcedBorderH;
   } else if (!ignoreBoxProps) {
-    const specH = resolveLength(S.height, cbH, S, vp);
+    const specH = resolveLength(S.height, cbH, S, vp, remBase);
     if (specH != null) borderH = isBorderBox ? specH : specH + padV;
     else if (isOutOfFlow && insetT != null && insetB != null) borderH = cbH - insetT - insetB - E.marT - E.marB;
   }
 
   // ---- relative offset ----
   if (S.position === POSITION.RELATIVE) {
-    const rl = resolveLength(S.left, cbW, S, vp);
-    const rr = resolveLength(S.right, cbW, S, vp);
-    const rt = resolveLength(S.top, cbH, S, vp);
-    const rb = resolveLength(S.bottom, cbH, S, vp);
+    const rl = resolveLength(S.left, cbW, S, vp, remBase);
+    const rr = resolveLength(S.right, cbW, S, vp, remBase);
+    const rt = resolveLength(S.top, cbH, S, vp, remBase);
+    const rb = resolveLength(S.bottom, cbH, S, vp, remBase);
     if (rl != null) x += rl;
     else if (rr != null) x -= rr;
     if (rt != null) y += rt;
@@ -1162,7 +1172,7 @@ function layoutElement(env, node, S, input) {
   }
 
   if (borderH != null) {
-    borderH = Math.max(0, clampHeightConstraint(S, E, borderH, isBorderBox, cbH, vp));
+    borderH = Math.max(0, clampHeightConstraint(S, E, borderH, isBorderBox, cbH, vp, remBase));
   }
 
   const contentX = x + E.borL + E.padL;
@@ -1199,7 +1209,7 @@ function layoutElement(env, node, S, input) {
   }
 
   if (borderH == null) {
-    borderH = Math.max(0, clampHeightConstraint(S, E, autoContentH + padV, isBorderBox, cbH, vp));
+    borderH = Math.max(0, clampHeightConstraint(S, E, autoContentH + padV, isBorderBox, cbH, vp, remBase));
   }
   box.h = borderH;
   box.contentH = Math.max(0, borderH - padV);
@@ -1293,6 +1303,25 @@ function enforceViewport(vp) {
   return { width, height };
 }
 
+function resolveRootFontSize(env, rootNode, opts) {
+  if (typeof opts.getRootFontSize === 'function') {
+    const v = Number(opts.getRootFontSize(rootNode));
+    if (Number.isFinite(v) && v > 0) return v;
+  }
+  if (opts.rootFontSize !== undefined && opts.rootFontSize !== null) {
+    const v = Number(opts.rootFontSize);
+    if (Number.isFinite(v) && v > 0) return v;
+  }
+  if (rootNode && !isTextNode(rootNode)) {
+    const rec = env.getStyle(rootNode);
+    if (rec != null) {
+      const fs = readStyleF32(rec, STYLE_U32.FONT_SIZE);
+      if (Number.isFinite(fs) && fs > 0) return fs;
+    }
+  }
+  return 16;
+}
+
 function performLayout(env, rootNode, options) {
   const opts = options && typeof options === 'object' ? options : {};
   const vp = enforceViewport(opts.viewport);
@@ -1301,6 +1330,7 @@ function performLayout(env, rootNode, options) {
   }
   env.viewport = vp;
   env.getStyle = typeof opts.getStyleRecord === 'function' ? opts.getStyleRecord : defaultGetStyleRecord;
+  env.rootFontSize = resolveRootFontSize(env, rootNode, opts);
   env.records = [];
   env.stack = [];
   env.fixedPending = [];
@@ -1361,6 +1391,8 @@ export function createJsLayout(options = {}) {
   const baseEnv = {
     defaultMeasureTextRun: typeof opts.measureTextRun === 'function' ? opts.measureTextRun : null,
     defaultGetFlexBasis: typeof opts.getFlexBasis === 'function' ? opts.getFlexBasis : null,
+    defaultRootFontSize: opts.rootFontSize,
+    defaultGetRootFontSize: typeof opts.getRootFontSize === 'function' ? opts.getRootFontSize : null,
   };
 
   function layoutTree(rootNode, callOptions = {}) {
@@ -1368,7 +1400,14 @@ export function createJsLayout(options = {}) {
     const env = Object.assign({}, baseEnv);
     env.measureTextRun = typeof callOpts.measureTextRun === 'function' ? callOpts.measureTextRun : baseEnv.defaultMeasureTextRun;
     env.getFlexBasis = typeof callOpts.getFlexBasis === 'function' ? callOpts.getFlexBasis : baseEnv.defaultGetFlexBasis;
-    const nodes = performLayout(env, rootNode, callOpts);
+    const mergedOpts = Object.assign({}, callOpts);
+    if (mergedOpts.rootFontSize === undefined && baseEnv.defaultRootFontSize !== undefined) {
+      mergedOpts.rootFontSize = baseEnv.defaultRootFontSize;
+    }
+    if (typeof mergedOpts.getRootFontSize !== 'function' && baseEnv.defaultGetRootFontSize) {
+      mergedOpts.getRootFontSize = baseEnv.defaultGetRootFontSize;
+    }
+    const nodes = performLayout(env, rootNode, mergedOpts);
     engineState.layoutPasses += 1;
     engineState.nodeCount = nodes.size;
     engineState.measuredTextNodes = env.measuredTextNodes.size;

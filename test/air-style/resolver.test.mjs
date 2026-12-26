@@ -6,6 +6,7 @@ import {
   ALIGN,
   AUX_NONE,
   BORDER_STYLE,
+  BOX_SIZING,
   DISPLAY,
   FLEX_DIRECTION,
   FLEX_WRAP,
@@ -720,7 +721,7 @@ test('viewport changes recompute vw units and media rules', () => {
   assert.equal(f(styleOf(narrow, mq), STYLE_U32.WIDTH_V), 100);
 });
 
-test('calc() declarations are ignored while sibling declarations still apply', () => {
+test('calc() declarations evaluate to px and sibling declarations still apply', () => {
   const r = new StyleResolver();
   r.setRules([{
     selector: '.c',
@@ -728,10 +729,41 @@ test('calc() declarations are ignored while sibling declarations still apply', (
   }]);
   const node = el('div', { className: 'c' });
   const rec = styleOf(r.resolveTree(node, { viewport: VP }), node);
+  assert.equal(u(rec, STYLE_U32.WIDTH_U), UNIT.PX);
+  assert.equal(f(rec, STYLE_U32.WIDTH_V), 990);
+  assert.equal(u(rec, STYLE_U32.HEIGHT_U), UNIT.PX);
+  assert.equal(f(rec, STYLE_U32.HEIGHT_V), 3);
+  assert.equal(f(rec, STYLE_U32.COLOR_R), 1);
+  assert.equal(f(rec, STYLE_U32.MT), 1);
+  assert.equal(f(rec, STYLE_U32.MR), 5);
+  assert.equal(f(rec, STYLE_U32.ML), 5);
+});
+
+test('invalid calc/units fall back safely while valid calc values apply', () => {
+  const r = new StyleResolver();
+  r.setRules([{
+    selector: '.c',
+    declarations: {
+      width: 'calc(1px +)',
+      height: 'calc(2px * 3px)',
+      maxHeight: 'calc(1px / 0)',
+      minWidth: 'calc(10px + 5px)',
+      paddingLeft: 'calc(1rem + 1px)',
+      color: 'red',
+      margin: 'calc(1px) 5px',
+    },
+  }]);
+  const node = el('div', { className: 'c' });
+  const rec = styleOf(r.resolveTree(node, { viewport: VP }), node);
   assert.equal(u(rec, STYLE_U32.WIDTH_U), UNIT.AUTO);
   assert.equal(u(rec, STYLE_U32.HEIGHT_U), UNIT.AUTO);
+  assert.equal(u(rec, STYLE_U32.MAX_H_U), UNIT.NONE);
+  assert.equal(u(rec, STYLE_U32.MIN_W_U), UNIT.PX);
+  assert.equal(f(rec, STYLE_U32.MIN_W_V), 15);
+  assert.equal(f(rec, STYLE_U32.PL), 17);
   assert.equal(f(rec, STYLE_U32.COLOR_R), 1);
-  assert.equal(f(rec, STYLE_U32.MR), 0);
+  assert.equal(f(rec, STYLE_U32.MT), 1);
+  assert.equal(f(rec, STYLE_U32.MR), 5);
 });
 
 test('virtual document containers are skipped and multiple roots resolved', () => {
@@ -832,4 +864,127 @@ test('pseudo class change recomputes matching nodes and only affected subtree', 
   assert.equal(d.recomputedCount, 1);
   assert.equal(f(styleOf(d, i1), STYLE_U32.BG_COLOR_A), 1);
   assert.equal(d.styles.get(i2), first.styles.get(i2));
+});
+
+test('boxhead-like *,*::before,*::after box-sizing rule applies to elements (not dropped)', () => {
+  const r = new StyleResolver();
+  r.setRules([
+    { selector: '*, *::before, *::after', declarations: { boxSizing: 'border-box' } },
+    { selector: 'p, p::before', declarations: { color: 'red' } },
+    { selector: 'p::before', declarations: { content: '"x"', backgroundColor: 'blue' } },
+  ]);
+  const p = el('p');
+  const div = el('div');
+  const res = r.resolveTree(doc([p, div]), { viewport: VP });
+  assert.equal(u(styleOf(res, p), STYLE_U32.BOX_SIZING), BOX_SIZING.BORDER_BOX);
+  assert.equal(u(styleOf(res, div), STYLE_U32.BOX_SIZING), BOX_SIZING.BORDER_BOX);
+  assert.equal(f(styleOf(res, p), STYLE_U32.COLOR_R), 1);
+
+  const baseline = new StyleResolver();
+  const plain = el('div');
+  assert.equal(u(styleOf(baseline.resolveTree(plain, { viewport: VP }), plain), STYLE_U32.BOX_SIZING), BOX_SIZING.CONTENT_BOX);
+
+  const beforeRules = r.getPseudoRules('::before');
+  assert.equal(beforeRules.length, 3);
+  assert.ok(beforeRules.some((x) => x.selector === '*, *::before, *::after' && x.pseudoElement === '::before'));
+  assert.equal(r.getPseudoRules('::after').length, 1);
+  assert.deepEqual(r.getPseudoRules(':after')[0].specificity, [0, 0, 1]);
+
+  const pre = r.resolvePseudo(p, '::before', { viewport: VP });
+  assert.ok(pre);
+  assert.equal(f(pre, STYLE_U32.COLOR_R), 1);
+  assert.equal(f(pre, STYLE_U32.BG_COLOR_B), 1);
+  assert.equal(u(pre, STYLE_U32.BOX_SIZING), BOX_SIZING.BORDER_BOX);
+  const divPre = r.resolvePseudo(div, ':before', { viewport: VP });
+  assert.ok(divPre);
+  assert.equal(u(divPre, STYLE_U32.BOX_SIZING), BOX_SIZING.BORDER_BOX);
+  assert.equal(f(divPre, STYLE_U32.COLOR_R), 0);
+  assert.equal(r.resolvePseudo(p, '::placeholder', { viewport: VP }), null);
+  assert.equal(r.resolvePseudo(p, '::', { viewport: VP }), null);
+  assert.equal(r.resolvePseudo('not-a-node', '::before', { viewport: VP }), null);
+  assert.equal(r.resolvePseudo(p, ':before', { viewport: VP }), pre);
+});
+
+test('pseudo-only rules (legacy :before/::placeholder/::after) never style elements and resolve with cache', () => {
+  const r = new StyleResolver();
+  r.setRules([
+    { selector: 'span:before', declarations: { color: 'red' } },
+    { selector: 'span::placeholder', declarations: { color: 'blue' } },
+    { selector: '.box::after', declarations: { width: '10px' } },
+  ]);
+  const span = el('span');
+  const box = el('div', { className: 'box' });
+  const res = r.resolveTree(doc([span, box]), { viewport: VP });
+  assert.equal(f(styleOf(res, span), STYLE_U32.COLOR_R), 0);
+  assert.equal(f(styleOf(res, span), STYLE_U32.COLOR_B), 0);
+  assert.equal(u(styleOf(res, box), STYLE_U32.WIDTH_U), UNIT.AUTO);
+
+  assert.equal(r.getPseudoRules('::before').length, 1);
+  assert.equal(r.getPseudoRules('::placeholder').length, 1);
+  assert.equal(r.getPseudoRules('::after').length, 1);
+  assert.equal(r.getPseudoRules('::bogus').length, 0);
+  const all = r.getPseudoRules();
+  assert.equal(all.length, 3);
+  assert.equal(all[0].declarations[0].prop, 'color');
+
+  const pre = r.resolvePseudo(span, '::before', { viewport: VP });
+  assert.equal(f(pre, STYLE_U32.COLOR_R), 1);
+  assert.equal(r.resolvePseudo(span, 'before', { viewport: VP }), pre);
+  const ph = r.resolvePseudo(span, '::placeholder', { viewport: VP });
+  assert.equal(f(ph, STYLE_U32.COLOR_B), 1);
+  assert.equal(r.resolvePseudo(box, '::placeholder', { viewport: VP }), null);
+  const after = r.resolvePseudo(box, '::after', { viewport: VP });
+  assert.equal(u(after, STYLE_U32.WIDTH_U), UNIT.PX);
+  assert.equal(f(after, STYLE_U32.WIDTH_V), 10);
+});
+
+test('calc() root font-size via :root var and rem/em/percent chains resolve at viewport', () => {
+  const r = new StyleResolver();
+  const wide = { width: 800, height: 600 };
+  const tall = { width: 800, height: 2000 };
+  r.setRules([
+    { selector: ':root', declarations: { '--ui-scale': '1.5', fontSize: 'calc(clamp(12px,1.6vh,36px)*var(--ui-scale))' } },
+    { selector: '.child', declarations: { width: '2rem', minWidth: 'calc(1rem + 2px)', height: 'calc(50% - 10px)', fontSize: '1.5em' } },
+    { selector: '.card', declarations: { width: 'calc(2em + 10px)', paddingLeft: 'calc(1rem + 3px)' } },
+  ]);
+  const html = el('html');
+  const child = el('div', { className: 'child' });
+  const card = el('section', { className: 'card' });
+  append(child, card);
+  append(html, child);
+  const root = doc([html]);
+
+  const res = r.resolveTree(root, { viewport: wide });
+  const hr = styleOf(res, html);
+  assert.equal(f(hr, STYLE_U32.FONT_SIZE), 18);
+  assert.equal(r.getRootFontSize(html, { viewport: wide }), 18);
+  assert.equal(r.getRootFontSize(card, { viewport: wide }), 18);
+  const cr = styleOf(res, child);
+  assert.equal(f(cr, STYLE_U32.FONT_SIZE), 27);
+  assert.equal(u(cr, STYLE_U32.WIDTH_U), UNIT.PX);
+  assert.equal(f(cr, STYLE_U32.WIDTH_V), 36);
+  assert.equal(u(cr, STYLE_U32.MIN_W_U), UNIT.PX);
+  assert.equal(f(cr, STYLE_U32.MIN_W_V), 20);
+  assert.equal(u(cr, STYLE_U32.HEIGHT_U), UNIT.PX);
+  assert.equal(f(cr, STYLE_U32.HEIGHT_V), 290);
+  const cardR = styleOf(res, card);
+  assert.equal(f(cardR, STYLE_U32.WIDTH_V), 64);
+  assert.equal(f(cardR, STYLE_U32.PL), 21);
+
+  const resTall = r.resolveTree(root, { viewport: tall });
+  assert.equal(f(styleOf(resTall, html), STYLE_U32.FONT_SIZE), 48);
+  assert.equal(f(styleOf(resTall, child), STYLE_U32.WIDTH_V), 96);
+  assert.equal(r.getRootFontSize(html, { viewport: tall }), 48);
+
+  const r2 = new StyleResolver();
+  r2.setRules([{ selector: 'html', declarations: { fontSize: '20px' } }, { selector: 'div', declarations: { width: 'calc(2rem + 10px)', minHeight: 'min(5vh, 2rem)', maxHeight: 'max(1rem, 4px)' } }]);
+  const html2 = el('html');
+  const div2 = el('div');
+  append(html2, div2);
+  const res2 = r2.resolveTree(doc([html2]), { viewport: wide });
+  const d2 = styleOf(res2, div2);
+  assert.equal(f(d2, STYLE_U32.WIDTH_V), 50);
+  assert.equal(u(d2, STYLE_U32.MIN_H_U), UNIT.PX);
+  assert.equal(f(d2, STYLE_U32.MIN_H_V), 30); // 5vh = 30 < 2rem = 40
+  assert.equal(f(d2, STYLE_U32.MAX_H_V), 20); // max(1rem=20, 4px)
 });

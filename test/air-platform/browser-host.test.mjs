@@ -249,6 +249,7 @@ test('onInput attaches canvas pointer/wheel listeners and window key listeners, 
   const canvas = host.getScreenCanvas();
 
   assert.equal(CANVAS_INPUT_EVENTS.length, 5);
+  assert.deepEqual([...CANVAS_INPUT_EVENTS], ['pointerdown', 'pointermove', 'pointerup', 'pointercancel', 'wheel']);
   assert.equal(WINDOW_KEY_EVENTS.length, 2);
   assert.deepEqual(canvas.listenerTypes(), ['pointercancel', 'pointerdown', 'pointermove', 'pointerup', 'wheel']);
   assert.deepEqual(env.window.listenerTypes(), ['keydown', 'keyup']);
@@ -262,9 +263,11 @@ test('onInput attaches canvas pointer/wheel listeners and window key listeners, 
     button: 0,
     buttons: 1,
     pointerId: 2,
+    pointerType: 'touch',
+    metaKey: true,
     timeStamp: 11,
   });
-  canvas.dispatch('wheel', { type: 'wheel', clientX: 30, clientY: 40, deltaY: -120, timeStamp: 12 });
+  canvas.dispatch('wheel', { type: 'wheel', clientX: 30, clientY: 40, deltaX: 4, deltaY: -120, deltaMode: 0, timeStamp: 12 });
   env.window.dispatch('keydown', { type: 'keydown', key: 'a', code: 'KeyA', timeStamp: 13 });
   env.window.dispatch('keyup', { type: 'keyup', key: 'a', code: 'KeyA', timeStamp: 14 });
 
@@ -278,17 +281,260 @@ test('onInput attaches canvas pointer/wheel listeners and window key listeners, 
     ctrlKey: false,
     shiftKey: false,
     altKey: false,
+    metaKey: true,
+    pointerType: 'touch',
     pointerId: 2,
     timeStamp: 11,
   });
   assert.equal(events[1].type, 'wheel');
   assert.equal(events[1].deltaY, -120);
+  assert.equal(events[1].deltaX, 4);
+  assert.equal(events[1].deltaMode, 0);
   assert.equal(events[1].x, 20);
   assert.equal(events[1].y, 20);
   assert.equal(events[2].type, 'keydown');
   assert.equal(events[2].key, 'a');
   assert.equal(events[2].x, 0);
   assert.equal(events[3].type, 'keyup');
+  off();
+});
+
+test('BrowserHost dual-stream touch tap forwards only the canonical pointer stream (one gesture, no compat mouse, clean hover)', () => {
+  const env = createFakeEnv();
+  const host = createBrowserHost(env);
+  const events = [];
+  const off = host.onInput((ev) => events.push(ev));
+  const canvas = host.getScreenCanvas();
+
+  // Real browsers fire BOTH Pointer Events (pointerType:'touch') and Touch Events
+  // for one physical touch; the sequence below mirrors real Chrome order for a
+  // single tap. BrowserHost must subscribe only to the pointer stream so the
+  // twin touch* stream cannot produce a second gesture/click.
+  assert.equal(CANVAS_INPUT_EVENTS.some((type) => type.startsWith('touch')), false);
+  for (const type of ['touchstart', 'touchmove', 'touchend', 'touchcancel']) {
+    assert.equal(canvas.listenerCount(type), 0, `${type} must not be subscribed`);
+  }
+
+  canvas.dispatch('pointerdown', {
+    type: 'pointerdown',
+    clientX: 40,
+    clientY: 60,
+    button: 0,
+    buttons: 1,
+    pointerId: 2,
+    pointerType: 'touch',
+    isPrimary: true,
+    timeStamp: 21,
+  });
+  canvas.dispatch('touchstart', {
+    type: 'touchstart',
+    touches: [{ clientX: 40, clientY: 60, identifier: 0 }],
+    changedTouches: [{ clientX: 40, clientY: 60, identifier: 0 }],
+    timeStamp: 21.5,
+  });
+  canvas.dispatch('pointermove', {
+    type: 'pointermove',
+    clientX: 44,
+    clientY: 64,
+    button: -1,
+    buttons: 1,
+    pointerId: 2,
+    pointerType: 'touch',
+    isPrimary: true,
+    timeStamp: 22,
+  });
+  canvas.dispatch('touchmove', {
+    type: 'touchmove',
+    touches: [{ clientX: 44, clientY: 64, identifier: 0 }],
+    changedTouches: [{ clientX: 44, clientY: 64, identifier: 0 }],
+    timeStamp: 22.5,
+  });
+  canvas.dispatch('pointerup', {
+    type: 'pointerup',
+    clientX: 44,
+    clientY: 64,
+    button: 0,
+    buttons: 0,
+    pointerId: 2,
+    pointerType: 'touch',
+    isPrimary: true,
+    timeStamp: 23,
+  });
+  canvas.dispatch('touchend', {
+    type: 'touchend',
+    touches: [],
+    changedTouches: [{ clientX: 44, clientY: 64, identifier: 0 }],
+    timeStamp: 23.5,
+  });
+
+  assert.deepEqual(events.map((ev) => ev.type), ['pointerdown', 'pointermove', 'pointerup']);
+  for (const ev of events) {
+    assert.equal(ev.pointerType, 'touch');
+    assert.equal(ev.pointerId, 2);
+    assert.equal('touches' in ev, false);
+    assert.equal('changedTouches' in ev, false);
+  }
+  assert.equal(events[0].x, 30);
+  assert.equal(events[0].y, 40);
+  assert.equal(events[0].buttons, 1);
+  assert.equal(events[1].x, 34);
+  assert.equal(events[1].y, 44);
+  assert.equal(events[2].buttons, 0);
+
+  // Self-contained air-input consumer contract (M533 shape): pointerType drives
+  // tap policy; a pointerdown with pointerType:'touch' must never synthesize a
+  // compat mouse event; press/hover bookkeeping keyed by p:<pointerId> sees one
+  // press and one release, ending with nothing pressed or hovered.
+  const pressed = new Map();
+  const hover = new Set();
+  const compatMouse = [];
+  let clicks = 0;
+  for (const ev of events) {
+    const key = `p:${ev.pointerId}`;
+    if (ev.type === 'pointerdown') {
+      assert.equal(pressed.has(key), false, `duplicate pointerdown for ${key}`);
+      pressed.set(key, ev.pointerType);
+      hover.add(key);
+      if (ev.pointerType === 'mouse') compatMouse.push(ev);
+    } else if (ev.type === 'pointermove') {
+      assert.equal(pressed.has(key), true, `move without press for ${key}`);
+      assert.ok(hover.has(key));
+    } else if (ev.type === 'pointerup' || ev.type === 'pointercancel') {
+      assert.equal(pressed.has(key), true, `release without press for ${key}`);
+      clicks += 1;
+      pressed.delete(key);
+      hover.delete(key);
+    }
+  }
+  assert.equal(clicks, 1);
+  assert.equal(compatMouse.length, 0);
+  assert.equal(pressed.size, 0);
+  assert.equal(hover.size, 0);
+
+  // Touch-only events without a pointer twin deliver nothing: raw touch* is not
+  // forwarded by BrowserHost.
+  canvas.dispatch('touchstart', {
+    type: 'touchstart',
+    changedTouches: [{ clientX: 1, clientY: 1, identifier: 9 }],
+    timeStamp: 24,
+  });
+  canvas.dispatch('touchend', {
+    type: 'touchend',
+    changedTouches: [{ clientX: 1, clientY: 1, identifier: 9 }],
+    timeStamp: 25,
+  });
+  assert.equal(events.length, 3);
+
+  off();
+  assert.equal(canvas.listenerCount(), 0);
+  assert.equal(env.window.listenerCount(), 0);
+  canvas.dispatch('pointerdown', {
+    type: 'pointerdown',
+    clientX: 1,
+    clientY: 1,
+    pointerId: 2,
+    pointerType: 'touch',
+    timeStamp: 26,
+  });
+  canvas.dispatch('touchstart', {
+    type: 'touchstart',
+    changedTouches: [{ clientX: 1, clientY: 1, identifier: 9 }],
+    timeStamp: 27,
+  });
+  assert.equal(events.length, 3);
+});
+
+test('BrowserHost dual-stream multi-touch emits one pointer event per finger and releases/cancels every finger', () => {
+  const env = createFakeEnv();
+  const host = createBrowserHost(env);
+  const events = [];
+  const off = host.onInput((ev) => events.push(ev));
+  const canvas = host.getScreenCanvas();
+
+  // Two fingers go down (browser fires pointerdown then touchstart per finger),
+  // then lift together; the twin touchend carries both changedTouches. Only the
+  // per-pointer pointerup events may reach the consumer, one per finger.
+  canvas.dispatch('pointerdown', {
+    type: 'pointerdown', clientX: 40, clientY: 60, pointerId: 2, pointerType: 'touch', isPrimary: true, buttons: 1, timeStamp: 31,
+  });
+  canvas.dispatch('touchstart', {
+    type: 'touchstart',
+    touches: [{ clientX: 40, clientY: 60, identifier: 0 }],
+    changedTouches: [{ clientX: 40, clientY: 60, identifier: 0 }],
+    timeStamp: 31.5,
+  });
+  canvas.dispatch('pointerdown', {
+    type: 'pointerdown', clientX: 90, clientY: 60, pointerId: 3, pointerType: 'touch', isPrimary: false, buttons: 1, timeStamp: 32,
+  });
+  canvas.dispatch('touchstart', {
+    type: 'touchstart',
+    touches: [{ clientX: 40, clientY: 60, identifier: 0 }, { clientX: 90, clientY: 60, identifier: 1 }],
+    changedTouches: [{ clientX: 90, clientY: 60, identifier: 1 }],
+    timeStamp: 32.5,
+  });
+  canvas.dispatch('pointerup', {
+    type: 'pointerup', clientX: 40, clientY: 60, pointerId: 2, pointerType: 'touch', isPrimary: true, buttons: 0, timeStamp: 33,
+  });
+  canvas.dispatch('pointerup', {
+    type: 'pointerup', clientX: 90, clientY: 60, pointerId: 3, pointerType: 'touch', isPrimary: false, buttons: 0, timeStamp: 33.5,
+  });
+  canvas.dispatch('touchend', {
+    type: 'touchend',
+    touches: [],
+    changedTouches: [{ clientX: 40, clientY: 60, identifier: 0 }, { clientX: 90, clientY: 60, identifier: 1 }],
+    timeStamp: 34,
+  });
+
+  assert.deepEqual(events.map((ev) => `${ev.type}:p:${ev.pointerId}`), [
+    'pointerdown:p:2',
+    'pointerdown:p:3',
+    'pointerup:p:2',
+    'pointerup:p:3',
+  ]);
+  const pressed = new Map();
+  for (const ev of events) {
+    assert.equal(ev.pointerType, 'touch');
+    if (ev.type === 'pointerdown') pressed.set(ev.pointerId, true);
+    if (ev.type === 'pointerup' || ev.type === 'pointercancel') pressed.delete(ev.pointerId);
+  }
+  assert.equal(pressed.size, 0);
+
+  // System interruption: the browser fires pointercancel per active pointer and a
+  // twin touchcancel listing all changedTouches. Every finger must be released
+  // (no stuck press/:hover/:active) with exactly one pointercancel per finger.
+  events.length = 0;
+  canvas.dispatch('pointerdown', {
+    type: 'pointerdown', clientX: 40, clientY: 60, pointerId: 4, pointerType: 'touch', isPrimary: true, buttons: 1, timeStamp: 35,
+  });
+  canvas.dispatch('pointerdown', {
+    type: 'pointerdown', clientX: 90, clientY: 60, pointerId: 5, pointerType: 'touch', isPrimary: false, buttons: 1, timeStamp: 35.5,
+  });
+  canvas.dispatch('pointercancel', {
+    type: 'pointercancel', clientX: 40, clientY: 60, pointerId: 4, pointerType: 'touch', isPrimary: true, buttons: 0, timeStamp: 36,
+  });
+  canvas.dispatch('pointercancel', {
+    type: 'pointercancel', clientX: 90, clientY: 60, pointerId: 5, pointerType: 'touch', isPrimary: false, buttons: 0, timeStamp: 36.5,
+  });
+  canvas.dispatch('touchcancel', {
+    type: 'touchcancel',
+    touches: [],
+    changedTouches: [{ clientX: 40, clientY: 60, identifier: 0 }, { clientX: 90, clientY: 60, identifier: 1 }],
+    timeStamp: 37,
+  });
+  assert.deepEqual(events.map((ev) => `${ev.type}:p:${ev.pointerId}`), [
+    'pointerdown:p:4',
+    'pointerdown:p:5',
+    'pointercancel:p:4',
+    'pointercancel:p:5',
+  ]);
+  const active = new Set();
+  for (const ev of events) {
+    if (ev.type === 'pointerdown') active.add(ev.pointerId);
+    if (ev.type === 'pointerup' || ev.type === 'pointercancel') active.delete(ev.pointerId);
+  }
+  assert.equal(active.size, 0);
+  off();
+  assert.equal(canvas.listenerCount(), 0);
 });
 
 test('onInput unsubscribe removes every listener, is idempotent and stops delivery', () => {

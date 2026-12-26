@@ -134,7 +134,7 @@ export function probeWasmLayoutSupport(wasmBytes, options = {}) {
 
 /**
  * wasm 适配器接口（保留）。始终返回可用的 JS 引擎；wasm 探测结果写入 capabilities。
- * @param {{ wasmBytes?: any, WebAssemblyModule?: object, measureTextRun?: Function, getFlexBasis?: Function }} [options]
+ * @param {{ wasmBytes?: any, WebAssemblyModule?: object, measureTextRun?: Function, getFlexBasis?: Function, getRootFontSize?: Function, rootFontSize?: number }} [options]
  */
 export function createWasmLayoutAdapter(options = {}) {
   return createLayoutEngine(options);
@@ -142,7 +142,7 @@ export function createWasmLayoutAdapter(options = {}) {
 
 /**
  * 创建布局引擎。返回对象：
- *   - `layoutTree(rootNode, { getStyleRecord, viewport, measureTextRun?, getFlexBasis? })`
+ *   - `layoutTree(rootNode, { getStyleRecord, viewport, measureTextRun?, getFlexBasis?, getRootFontSize?, rootFontSize? })`
  *     → `{ nodes: Map<node, LayoutBox>, source: 'js'|'wasm', stats }`
  *   - `getStats()` → `{ nodeCount, measuredTextNodes, layoutPasses }`
  *   - `resetStats()`
@@ -154,6 +154,8 @@ export function createLayoutEngine(options = {}) {
   const js = createJsLayout({
     measureTextRun: opts.measureTextRun,
     getFlexBasis: opts.getFlexBasis,
+    getRootFontSize: opts.getRootFontSize,
+    rootFontSize: opts.rootFontSize,
   });
   const wasmProbe = probeWasmLayoutSupport(opts.wasmBytes, {
     WebAssemblyModule: opts.WebAssemblyModule,

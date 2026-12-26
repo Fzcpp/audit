@@ -13,7 +13,17 @@
  *
  * Unit ruling: `em` resolves against the parent font size, `rem` against the
  * root element font size (16px when unset); `%` / `vw` / `vh` stay as UNIT
- * enums for layout. `calc()` is unsupported and ignored at declaration level.
+ * enums for layout. `calc()/clamp()/min()/max()` are evaluated against the
+ * viewport and computed font-size context (px result stored in UNIT.PX slots);
+ * percentages inside math use the property's viewport axis as base. Invalid
+ * math expressions are ignored (fail-safe fallback to inherited/default).
+ *
+ * Pseudo-elements: selectors such as `::before`, `::after`, legacy `:before`
+ * and `::placeholder` are accepted by the selector parser. Rules containing
+ * them are split out of the element cascade and stored as pseudo rules;
+ * `resolvePseudo(node, '::before', { viewport })` computes a StyleRecord for
+ * the originating element's pseudo-element (null when no rule matches) and
+ * `getPseudoRules()` lists the captured pseudo rules.
  */
 
 import {
@@ -43,8 +53,17 @@ import {
   writeStyleU32,
 } from '../air-contracts/style-contract.mjs';
 import { DIRTY } from '../air-contracts/vnode-contract.mjs';
-import { isElementNode, matchSelector, parseSelectorList, resolvePseudoStates } from './selector.mjs';
 import {
+  compareSpecificity,
+  isElementNode,
+  matchPseudoElementSelector,
+  matchSelector,
+  normalizePseudoElement,
+  parseSelectorList,
+  resolvePseudoStates,
+} from './selector.mjs';
+import {
+  evaluateCalc,
   expandShorthand,
   isShorthand,
   parseColor,
@@ -88,6 +107,8 @@ const UNIT_SLOTS = Object.freeze({
   'min-height': STYLE_U32.MIN_H_U,
   'max-height': STYLE_U32.MAX_H_U,
 });
+
+const PROP_HEIGHT_BASE = new Set(['top', 'bottom', 'height', 'min-height', 'max-height']);
 
 const FLOAT_PX_SLOTS = Object.freeze({
   'margin-top': STYLE_U32.MT,
@@ -560,15 +581,21 @@ function resolvePxValue(raw, parentFontSize, rootFontSize, viewport, percentBase
   });
 }
 
-function parseNumberOrPercent(raw) {
-  const s = String(raw).trim().toLowerCase();
+function parseNumberOrPercent(raw, ctx) {
+  const s = String(raw).trim();
   if (!s) return null;
-  if (s.endsWith('%')) {
-    const n = parseFloat(s.slice(0, -1));
+  const lower = s.toLowerCase();
+  if (lower.startsWith('calc(') || lower.startsWith('clamp(') || lower.startsWith('min(') || lower.startsWith('max(')) {
+    const res = evaluateCalc(s, ctx || {});
+    if (!res || res.unit !== 'number') return null;
+    return Number.isFinite(res.value) ? res.value : null;
+  }
+  if (lower.endsWith('%')) {
+    const n = parseFloat(lower.slice(0, -1));
     return Number.isFinite(n) ? n / 100 : null;
   }
-  if (!NUMBER_RE.test(s)) return null;
-  const n = Number(s);
+  if (!NUMBER_RE.test(lower)) return null;
+  const n = Number(lower);
   return Number.isFinite(n) ? n : null;
 }
 
@@ -581,21 +608,13 @@ function resolveFontSize(raw, parentFontSize, rootFontSize, viewport) {
   const len = parseLength(s);
   if (!len) return null;
   if (len.unit === 'auto' || len.unit === 'none') return null;
-  let px;
-  if (len.unit === 'em') {
-    px = len.value * parentFontSize;
-  } else if (len.unit === '%') {
-    px = (len.value / 100) * parentFontSize;
-  } else if (len.unit === 'rem') {
-    px = len.value * rootFontSize;
-  } else if (len.unit === 'vw') {
-    px = (len.value / 100) * viewport.width;
-  } else if (len.unit === 'vh') {
-    px = (len.value / 100) * viewport.height;
-  } else {
-    px = len.value;
-  }
-  if (!Number.isFinite(px)) return null;
+  const px = resolveLength(len, {
+    parentFontSize,
+    rootFontSize,
+    viewport,
+    percentBase: parentFontSize,
+  });
+  if (px === null || !Number.isFinite(px)) return null;
   return Math.max(0, px);
 }
 
@@ -628,6 +647,12 @@ function resolveLineHeight(raw, fontSize, parentFontSize, rootFontSize, viewport
   }
   const len = parseLength(s);
   if (!len || len.unit === 'auto' || len.unit === 'none') return null;
+  if (len.unit === 'calc') {
+    const res = evaluateCalc(len.expression, { parentFontSize, rootFontSize, viewport, percentBase: fontSize });
+    if (!res || !Number.isFinite(res.value)) return null;
+    if (res.unit === 'number') return Math.max(0, res.value * fontSize);
+    return Math.max(0, res.value);
+  }
   const px = resolveLength(len, {
     parentFontSize,
     rootFontSize,
@@ -892,14 +917,43 @@ function collectMatchingDeclarations(resolver, node, ctx, out) {
   }
 }
 
-function computeElementEntry(resolver, node, parentEntry, ctx, pseudoKey) {
+function collectPseudoDeclarations(resolver, node, pseudoElement, ctx, out) {
+  const rules = resolver._pseudoRules;
+  const pseudoStates = ctx.pseudoStates;
+  for (let i = 0; i < rules.length; i++) {
+    const rule = rules[i];
+    if (rule.pseudoElement !== pseudoElement) continue;
+    if (rule.media !== null && !matchesMedia(rule.media, ctx.viewport)) continue;
+    const m = matchPseudoElementSelector(rule.ast, node, pseudoElement, pseudoStates);
+    if (!m.matched) continue;
+    const spec = m.specificity;
+    for (let j = 0; j < rule.declarations.length; j++) {
+      const d = rule.declarations[j];
+      out.push({
+        prop: d.prop,
+        value: d.value,
+        important: d.important,
+        inline: false,
+        specificity: spec,
+        order: rule.order,
+        index: j,
+      });
+    }
+  }
+}
+
+function computeElementEntry(resolver, node, parentEntry, ctx, pseudoKey, pseudoElement = null) {
   const viewport = ctx.viewport;
   const table = resolver._tables;
   const rec = createStyleRecord();
 
   const decls = [];
-  collectMatchingDeclarations(resolver, node, ctx, decls);
-  collectInlineDeclarations(node, decls);
+  if (pseudoElement === null) {
+    collectMatchingDeclarations(resolver, node, ctx, decls);
+    collectInlineDeclarations(node, decls);
+  } else {
+    collectPseudoDeclarations(resolver, node, pseudoElement, ctx, decls);
+  }
   const winners = cascadeRaw(decls);
 
   const rawCustom = new Map(parentEntry ? parentEntry.rawCustom : []);
@@ -920,7 +974,6 @@ function computeElementEntry(resolver, node, parentEntry, ctx, pseudoKey) {
     if (value === null) continue;
     value = value.trim();
     if (!value) continue;
-    if (/\bcalc\(/i.test(value)) continue;
     let lower = value.toLowerCase();
     if (lower === 'unset') lower = INHERITED_SET.has(d.prop) ? 'inherit' : 'initial';
     if (lower === 'initial') {
@@ -987,6 +1040,7 @@ function computeElementEntry(resolver, node, parentEntry, ctx, pseudoKey) {
   }
   writeStyleF32(rec, STYLE_U32.FONT_SIZE, fontSize);
   const rootFontSizeForChildren = parentEntry ? parentEntry.rootFontSizeForChildren : fontSize;
+  const remBase = rootFontSizeForChildren;
 
   let color = initialSet.has('color') ? { r: 0, g: 0, b: 0, a: 1 } : { r: parentColor.r, g: parentColor.g, b: parentColor.b, a: parentColor.a };
   const colorRaw = effective.get('color');
@@ -1041,7 +1095,7 @@ function computeElementEntry(resolver, node, parentEntry, ctx, pseudoKey) {
   let lineHeight = fontSize * 1.2;
   const lhRaw = effective.get('line-height');
   if (lhRaw !== undefined) {
-    const lh = resolveLineHeight(lhRaw, fontSize, parentFontSize, rootFontSize, viewport);
+    const lh = resolveLineHeight(lhRaw, fontSize, parentFontSize, remBase, viewport);
     if (lh !== null) lineHeight = lh;
   }
   writeStyleF32(rec, STYLE_U32.LINE_HEIGHT, lineHeight);
@@ -1052,7 +1106,7 @@ function computeElementEntry(resolver, node, parentEntry, ctx, pseudoKey) {
     const s = lsRaw.trim().toLowerCase();
     if (s === 'normal') letterSpacing = 0;
     else {
-      const px = resolvePxValue(lsRaw, parentFontSize, rootFontSize, viewport);
+      const px = resolvePxValue(lsRaw, parentFontSize, remBase, viewport);
       if (px !== null) letterSpacing = px;
     }
   }
@@ -1090,7 +1144,7 @@ function computeElementEntry(resolver, node, parentEntry, ctx, pseudoKey) {
 
   const shadowCtx = {
     currentColor: color,
-    lengthCtx: { parentFontSize, rootFontSize, viewport, percentBase: viewport.width },
+    lengthCtx: { parentFontSize, rootFontSize: remBase, viewport, percentBase: viewport.width },
   };
   let textShadow = initialSet.has('text-shadow') ? EMPTY_SHADOWS : (parentEntry ? parentEntry.textShadow : EMPTY_SHADOWS);
   const tsRaw = effective.get('text-shadow');
@@ -1118,7 +1172,7 @@ function computeElementEntry(resolver, node, parentEntry, ctx, pseudoKey) {
   const transformRaw = effective.get('transform');
   if (transformRaw !== undefined) {
     if (transformRaw.trim().toLowerCase() !== 'none') {
-      const matrix = parseTransform(transformRaw, { parentFontSize, rootFontSize, viewport });
+      const matrix = parseTransform(transformRaw, { parentFontSize, rootFontSize: remBase, viewport });
       if (matrix) {
         const handle = internTransform(table, matrix);
         writeStyleU32(rec, STYLE_U32.TRANSFORM_REF, handle);
@@ -1156,6 +1210,14 @@ function computeElementEntry(resolver, node, parentEntry, ctx, pseudoKey) {
       writeStyleF32(rec, slot + 1, 0);
       continue;
     }
+    if (len.unit === 'calc') {
+      const percentBase = PROP_HEIGHT_BASE.has(prop) ? viewport.height : viewport.width;
+      const px = resolveLength(len, { parentFontSize, rootFontSize: remBase, viewport, percentBase });
+      if (px === null || !Number.isFinite(px)) continue;
+      writeStyleU32(rec, slot, UNIT.PX);
+      writeStyleF32(rec, slot + 1, px);
+      continue;
+    }
     if (len.unit === 'auto') {
       if (prop === 'max-width' || prop === 'max-height') continue;
       writeStyleU32(rec, slot, UNIT.AUTO);
@@ -1167,7 +1229,7 @@ function computeElementEntry(resolver, node, parentEntry, ctx, pseudoKey) {
     switch (len.unit) {
       case 'px': unitEnum = UNIT.PX; v = len.value; break;
       case 'em': unitEnum = UNIT.PX; v = len.value * parentFontSize; break;
-      case 'rem': unitEnum = UNIT.PX; v = len.value * rootFontSize; break;
+      case 'rem': unitEnum = UNIT.PX; v = len.value * remBase; break;
       case '%': unitEnum = UNIT.PCT; v = len.value; break;
       case 'vw': unitEnum = UNIT.VW; v = len.value; break;
       case 'vh': unitEnum = UNIT.VH; v = len.value; break;
@@ -1185,27 +1247,27 @@ function computeElementEntry(resolver, node, parentEntry, ctx, pseudoKey) {
     if (prop.startsWith('border-') && prop.endsWith('-width')) {
       const low = raw.trim().toLowerCase();
       if (BORDER_WIDTH_KEYWORDS[low] !== undefined) px = BORDER_WIDTH_KEYWORDS[low];
-      else px = resolvePxValue(raw, parentFontSize, rootFontSize, viewport);
+      else px = resolvePxValue(raw, parentFontSize, remBase, viewport);
     } else {
-      px = resolvePxValue(raw, parentFontSize, rootFontSize, viewport);
+      px = resolvePxValue(raw, parentFontSize, remBase, viewport);
     }
     if (px !== null) writeStyleF32(rec, FLOAT_PX_SLOTS[prop], px);
   }
 
   const rowGapRaw = effective.get('row-gap');
   if (rowGapRaw !== undefined && rowGapRaw.trim().toLowerCase() !== 'normal') {
-    const px = resolvePxValue(rowGapRaw, parentFontSize, rootFontSize, viewport, viewport.height);
+    const px = resolvePxValue(rowGapRaw, parentFontSize, remBase, viewport, viewport.height);
     if (px !== null) writeStyleF32(rec, STYLE_U32.GAP_Y, px);
   }
   const colGapRaw = effective.get('column-gap');
   if (colGapRaw !== undefined && colGapRaw.trim().toLowerCase() !== 'normal') {
-    const px = resolvePxValue(colGapRaw, parentFontSize, rootFontSize, viewport, viewport.width);
+    const px = resolvePxValue(colGapRaw, parentFontSize, remBase, viewport, viewport.width);
     if (px !== null) writeStyleF32(rec, STYLE_U32.GAP_X, px);
   }
 
   const opacityRaw = effective.get('opacity');
   if (opacityRaw !== undefined) {
-    const v = parseNumberOrPercent(opacityRaw);
+    const v = parseNumberOrPercent(opacityRaw, { parentFontSize, rootFontSize: remBase, viewport });
     if (v !== null) writeStyleF32(rec, STYLE_U32.OPACITY, Math.min(1, Math.max(0, v)));
   }
 
@@ -1220,6 +1282,12 @@ function computeElementEntry(resolver, node, parentEntry, ctx, pseudoKey) {
     const raw = effective.get(prop);
     if (raw === undefined) continue;
     const s = raw.trim();
+    const lower = s.toLowerCase();
+    if (lower.startsWith('calc(') || lower.startsWith('clamp(') || lower.startsWith('min(') || lower.startsWith('max(')) {
+      const res = evaluateCalc(s, { parentFontSize, rootFontSize: remBase, viewport });
+      if (res && res.unit === 'number' && Number.isFinite(res.value) && res.value >= 0) writeStyleF32(rec, slot, res.value);
+      continue;
+    }
     if (!NUMBER_RE.test(s)) continue;
     const n = Number(s);
     if (Number.isFinite(n) && n >= 0) writeStyleF32(rec, slot, n);
@@ -1232,7 +1300,7 @@ function computeElementEntry(resolver, node, parentEntry, ctx, pseudoKey) {
     else {
       const m = /blur\(([^)]+)\)/i.exec(backdropRaw);
       if (m) {
-        const px = resolvePxValue(m[1].trim(), parentFontSize, rootFontSize, viewport);
+        const px = resolvePxValue(m[1].trim(), parentFontSize, remBase, viewport);
         if (px !== null) writeStyleF32(rec, STYLE_U32.BACKDROP_BLUR, Math.max(0, px));
       }
     }
@@ -1257,6 +1325,7 @@ function computeElementEntry(resolver, node, parentEntry, ctx, pseudoKey) {
     record: rec,
     contextKey: ctx.contextKey,
     pseudoKey,
+    pseudoElement: pseudoElement || null,
     parentFingerprint: parentEntry ? parentEntry.inheritedFingerprint : '',
     dirty: false,
     fontSize,
@@ -1273,6 +1342,25 @@ function computeElementEntry(resolver, node, parentEntry, ctx, pseudoKey) {
   };
 }
 
+function astComplexList(ast) {
+  if (!ast || typeof ast !== 'object') return [];
+  if (ast.kind === 'list' && Array.isArray(ast.selectors)) return ast.selectors;
+  if (ast.kind === 'complex') return [ast];
+  if (ast.kind === 'compound') {
+    return [{ kind: 'complex', parts: [ast], combinators: [], specificity: ast.specificity, pseudoElement: ast.pseudoElement || null }];
+  }
+  return [];
+}
+
+function maxSpecificityList(selectors) {
+  let best = [0, 0, 0];
+  for (const complex of selectors) {
+    const spec = complex && Array.isArray(complex.specificity) ? complex.specificity : [0, 0, 0];
+    if (compareSpecificity(spec, best) > 0) best = spec.slice();
+  }
+  return best;
+}
+
 /**
  * StyleResolver: rule cascade + computed StyleRecord cache.
  */
@@ -1280,37 +1368,107 @@ export class StyleResolver {
   constructor(options = {}) {
     this._defaultFontSize = typeof options.defaultFontSize === 'number' && options.defaultFontSize > 0 ? options.defaultFontSize : 16;
     this._rules = [];
+    this._pseudoRules = [];
     this._cache = new Map();
+    this._pseudoCache = new Map();
     this._tables = createSideTables();
     this._styles = null;
     this.stats = { recomputedCount: 0, cacheHitCount: 0 };
   }
 
   /**
-   * Replace the rule set.
+   * Replace the rule set. Selector lists are split into element selectors and
+   * pseudo-element selectors (`::before`, `::after`, legacy `:before`, ...);
+   * pseudo-element rules are captured in a side table and never cause the
+   * sibling element selectors of the same rule to be dropped.
    * @param {Array<{selector:string|object, declarations:object|Array, media?:string|object, order?:number}>} rules
    */
   setRules(rules) {
     if (!Array.isArray(rules)) throw new TypeError('rules must be an array');
     const parsed = [];
+    const pseudoParsed = [];
     for (let i = 0; i < rules.length; i++) {
       const rule = rules[i];
       if (!rule || typeof rule !== 'object') throw new TypeError('each rule must be an object');
       const ast = typeof rule.selector === 'string' ? parseSelectorListCached(rule.selector) : rule.selector;
       const declarations = normalizeDeclarations(rule.declarations);
       const order = typeof rule.order === 'number' ? rule.order : i;
-      parsed.push({ ast, declarations, media: rule.media === undefined ? null : rule.media, order, index: i });
+      const media = rule.media === undefined ? null : rule.media;
+      const selectorText = typeof rule.selector === 'string' ? rule.selector : (ast && typeof ast.text === 'string' ? ast.text : '');
+      const complexes = astComplexList(ast);
+      const elementSelectors = [];
+      const pseudoGroups = new Map();
+      for (const complex of complexes) {
+        if (complex && complex.pseudoElement) {
+          let group = pseudoGroups.get(complex.pseudoElement);
+          if (!group) {
+            group = [];
+            pseudoGroups.set(complex.pseudoElement, group);
+          }
+          group.push(complex);
+        } else if (complex) {
+          elementSelectors.push(complex);
+        }
+      }
+      if (elementSelectors.length > 0) {
+        parsed.push({
+          ast: { kind: 'list', selectors: elementSelectors, specificity: maxSpecificityList(elementSelectors), text: selectorText },
+          declarations,
+          media,
+          order,
+          index: i,
+        });
+      }
+      for (const [pseudoElement, group] of pseudoGroups) {
+        pseudoParsed.push({
+          ast: { kind: 'list', selectors: group, specificity: maxSpecificityList(group), text: selectorText },
+          pseudoElement,
+          selector: selectorText,
+          declarations,
+          media,
+          order,
+          index: i,
+        });
+      }
     }
     parsed.sort((a, b) => (a.order - b.order) || (a.index - b.index));
+    pseudoParsed.sort((a, b) => (a.order - b.order) || (a.index - b.index));
     this._rules = parsed;
+    this._pseudoRules = pseudoParsed;
     this._cache.clear();
+    this._pseudoCache.clear();
     this._tables = createSideTables();
     return this;
+  }
+
+  /**
+   * List captured pseudo-element rules (all, or filtered by pseudo-element).
+   * @param {string} [pseudoElement] e.g. '::before' / ':after'
+   * @returns {Array<{selector:string, pseudoElement:string, specificity:number[], declarations:Array<{prop:string,value:string,important:boolean}>, media:*, order:number}>}
+   */
+  getPseudoRules(pseudoElement) {
+    const filtered = pseudoElement !== undefined && pseudoElement !== null;
+    const wanted = filtered ? normalizePseudoElement(pseudoElement) : null;
+    if (filtered && wanted === null) return [];
+    const out = [];
+    for (const rule of this._pseudoRules) {
+      if (wanted !== null && rule.pseudoElement !== wanted) continue;
+      out.push({
+        selector: rule.selector,
+        pseudoElement: rule.pseudoElement,
+        specificity: rule.ast.specificity.slice(),
+        declarations: rule.declarations.map((d) => ({ prop: d.prop, value: d.value, important: d.important })),
+        media: rule.media,
+        order: rule.order,
+      });
+    }
+    return out;
   }
 
   /** Clear cached entries (side tables stay valid and deduplicated). */
   invalidateAll() {
     this._cache.clear();
+    this._pseudoCache.clear();
     return this;
   }
 
@@ -1392,6 +1550,9 @@ export class StyleResolver {
     for (const node of Array.from(this._cache.keys())) {
       if (!ctx.visited.has(node)) this._cache.delete(node);
     }
+    for (const node of Array.from(this._pseudoCache.keys())) {
+      if (!ctx.visited.has(node)) this._pseudoCache.delete(node);
+    }
     return {
       styles,
       sideTables: sideTablesView(this._tables),
@@ -1399,6 +1560,21 @@ export class StyleResolver {
       cacheHitCount: ctx.counters.cacheHits,
       recomputedNodes: ctx.counters.recomputedNodes,
     };
+  }
+
+  _resolveNodeEntry(node, ctx) {
+    const chain = [];
+    const seen = new Set();
+    let cur = node;
+    while (cur && !seen.has(cur)) {
+      seen.add(cur);
+      if (isElementNode(cur)) chain.push(cur);
+      cur = cur.parentNode;
+    }
+    chain.reverse();
+    let entry = null;
+    for (const n of chain) entry = this._resolveElementInternal(n, entry, ctx);
+    return entry;
   }
 
   /**
@@ -1418,18 +1594,93 @@ export class StyleResolver {
       counters: { recomputed: 0, cacheHits: 0, recomputedNodes: [] },
       visited: new Set(),
     };
-    const chain = [];
-    const seen = new Set();
-    let cur = node;
-    while (cur && !seen.has(cur)) {
-      seen.add(cur);
-      if (isElementNode(cur)) chain.push(cur);
-      cur = cur.parentNode;
-    }
-    chain.reverse();
-    let entry = null;
-    for (const n of chain) entry = this._resolveElementInternal(n, entry, ctx);
+    const entry = this._resolveNodeEntry(node, ctx);
     return entry ? entry.record : null;
+  }
+
+  _hasMatchingPseudoRule(node, pseudoElement, ctx) {
+    for (let i = 0; i < this._pseudoRules.length; i++) {
+      const rule = this._pseudoRules[i];
+      if (rule.pseudoElement !== pseudoElement) continue;
+      if (rule.media !== null && !matchesMedia(rule.media, ctx.viewport)) continue;
+      if (matchPseudoElementSelector(rule.ast, node, pseudoElement, ctx.pseudoStates).matched) return true;
+    }
+    return false;
+  }
+
+  /**
+   * Resolve the computed StyleRecord of a pseudo-element (e.g. `'::before'`)
+   * for an originating element. Pseudo rules are matched against `node`, the
+   * pseudo inherits from the element's computed entry, and the result is
+   * cached separately from element records. Returns null when the node is not
+   * an element, the pseudo-element name is malformed, or no pseudo rule matches.
+   *
+   * @param {object} node originating element
+   * @param {string} pseudoElement e.g. '::before', ':after', '::placeholder'
+   * @param {{viewport?:{width:number,height:number}, pseudoStates?:*} } [options]
+   * @returns {object|null} StyleRecord (`{buffer,f32,u32,i32}`)
+   */
+  resolvePseudo(node, pseudoElement, options = {}) {
+    if (!isElementNode(node)) return null;
+    const wanted = normalizePseudoElement(pseudoElement);
+    if (wanted === null) return null;
+    if (!this._pseudoRules.some((rule) => rule.pseudoElement === wanted)) return null;
+    const prepared = this._prepareContext(options);
+    const styles = this._styles || (this._styles = new Map());
+    const ctx = {
+      ...prepared,
+      styles,
+      counters: { recomputed: 0, cacheHits: 0, recomputedNodes: [] },
+      visited: new Set(),
+    };
+    const elementEntry = this._resolveNodeEntry(node, ctx);
+    if (!elementEntry) return null;
+    if (!this._hasMatchingPseudoRule(node, wanted, ctx)) return null;
+    const pseudoKey = resolvePseudoStates(ctx.pseudoStates, node).join(' ');
+    let byPseudo = this._pseudoCache.get(node);
+    if (!byPseudo) {
+      byPseudo = new Map();
+      this._pseudoCache.set(node, byPseudo);
+    }
+    const cached = byPseudo.get(wanted);
+    if (
+      cached &&
+      !cached.dirty &&
+      cached.contextKey === ctx.contextKey &&
+      cached.pseudoKey === pseudoKey &&
+      cached.parentFingerprint === elementEntry.inheritedFingerprint &&
+      cached.pseudoElement === wanted
+    ) {
+      this.stats.cacheHitCount += 1;
+      return cached.record;
+    }
+    byPseudo.set(wanted, computeElementEntry(this, node, elementEntry, ctx, pseudoKey, wanted));
+    this.stats.recomputedCount += 1;
+    return byPseudo.get(wanted).record;
+  }
+
+  /**
+   * Compute the root element font size used for `rem` on `node` (the root
+   * element's computed font-size, defaulting to `defaultFontSize` otherwise).
+   * Useful for wiring air-layout rem resolution via `getRootFontSize`.
+   *
+   * @param {object} node
+   * @param {{viewport?:{width:number,height:number}, pseudoStates?:*} } [options]
+   * @returns {number}
+   */
+  getRootFontSize(node, options = {}) {
+    if (!isElementNode(node)) return this._defaultFontSize;
+    const prepared = this._prepareContext(options);
+    const styles = this._styles || (this._styles = new Map());
+    const ctx = {
+      ...prepared,
+      styles,
+      counters: { recomputed: 0, cacheHits: 0, recomputedNodes: [] },
+      visited: new Set(),
+    };
+    const entry = this._resolveNodeEntry(node, ctx);
+    if (!entry || !Number.isFinite(entry.rootFontSizeForChildren)) return this._defaultFontSize;
+    return entry.rootFontSizeForChildren;
   }
 
   /**
@@ -1449,6 +1700,15 @@ export class StyleResolver {
       if (entry && !entry.dirty) {
         entry.dirty = true;
         count += 1;
+      }
+      const pseudoMap = this._pseudoCache.get(n);
+      if (pseudoMap) {
+        for (const pseudoEntry of pseudoMap.values()) {
+          if (!pseudoEntry.dirty) {
+            pseudoEntry.dirty = true;
+            count += 1;
+          }
+        }
       }
       const kids = Array.isArray(n.childNodes) ? n.childNodes : [];
       for (const c of kids) if (isElementNode(c)) stack.push(c);
@@ -1525,6 +1785,8 @@ export class StyleResolver {
       if (styleOnly) {
         const e = this._cache.get(node);
         if (e) e.dirty = true;
+        const pseudoMap = this._pseudoCache.get(node);
+        if (pseudoMap) for (const pseudoEntry of pseudoMap.values()) pseudoEntry.dirty = true;
       } else {
         this.invalidate(node);
       }

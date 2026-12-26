@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 
 import {
   VAR_MAX_DEPTH,
+  evaluateCalc,
   expandShorthand,
   isShorthand,
   lengthUnitToEnum,
@@ -10,6 +11,7 @@ import {
   parseGradient,
   parseLength,
   parseShadowList,
+  resolveCalcLength,
   resolveLength,
   resolveVars,
   shorthandLonghands,
@@ -50,7 +52,7 @@ test('parseColor handles named colors, transparent and currentColor', () => {
   assert.equal(parseColor('hsl(0, 100%, 50%)'), null);
 });
 
-test('parseLength returns {value, unit} and rejects calc/unknown units', () => {
+test('parseLength returns {value, unit} and classifies math expressions', () => {
   assert.deepEqual(parseLength('12px'), { value: 12, unit: 'px' });
   assert.deepEqual(parseLength('1.5em'), { value: 1.5, unit: 'em' });
   assert.deepEqual(parseLength('2rem'), { value: 2, unit: 'rem' });
@@ -60,10 +62,68 @@ test('parseLength returns {value, unit} and rejects calc/unknown units', () => {
   assert.deepEqual(parseLength('auto'), { value: 0, unit: 'auto' });
   assert.deepEqual(parseLength('none'), { value: 0, unit: 'none' });
   assert.deepEqual(parseLength('0'), { value: 0, unit: 'px' });
+  assert.deepEqual(parseLength('calc(100% - 10px)'), { value: 0, unit: 'calc', expression: 'calc(100% - 10px)' });
+  assert.deepEqual(parseLength('clamp(12px, 1.6vh, 36px)'), { value: 0, unit: 'calc', expression: 'clamp(12px, 1.6vh, 36px)' });
+  assert.deepEqual(parseLength('MIN(10px, 20px)'), { value: 0, unit: 'calc', expression: 'MIN(10px, 20px)' });
   assert.equal(parseLength('12'), null);
   assert.equal(parseLength('2pt'), null);
-  assert.equal(parseLength('calc(100% - 10px)'), null);
   assert.equal(parseLength(''), null);
+});
+
+test('evaluateCalc handles arithmetic, nested expressions, clamp/min/max and units', () => {
+  const ctx = {
+    parentFontSize: 20,
+    rootFontSize: 10,
+    viewport: { width: 800, height: 600 },
+    percentBase: 400,
+  };
+  assert.deepEqual(evaluateCalc('calc(10px + 2px)', ctx), { value: 12, unit: 'px' });
+  assert.deepEqual(evaluateCalc('calc((2px + 3px) * 2 - 4px)', ctx), { value: 6, unit: 'px' });
+  assert.deepEqual(evaluateCalc('calc(2 * 3)', ctx), { value: 6, unit: 'number' });
+  assert.deepEqual(evaluateCalc('calc(10px / 2)', ctx), { value: 5, unit: 'px' });
+  assert.deepEqual(evaluateCalc('calc(2em + 1rem)', ctx), { value: 50, unit: 'px' });
+  assert.deepEqual(evaluateCalc('calc(1vw + 2vh)', ctx), { value: 20, unit: 'px' });
+  assert.deepEqual(evaluateCalc('calc(50% - 10px)', ctx), { value: 190, unit: 'px' });
+  assert.deepEqual(evaluateCalc('clamp(12px, 1.6vh, 36px)', ctx), { value: 12, unit: 'px' });
+  assert.deepEqual(evaluateCalc('clamp(12px, 200px, 36px)', ctx), { value: 36, unit: 'px' });
+  assert.deepEqual(evaluateCalc('clamp(12px, 30px, 36px)', ctx), { value: 30, unit: 'px' });
+  assert.deepEqual(evaluateCalc('min(10px, 2vw, 3rem)', ctx), { value: 10, unit: 'px' });
+  assert.deepEqual(evaluateCalc('max(1em, 2px)', ctx), { value: 20, unit: 'px' });
+  assert.deepEqual(evaluateCalc('min(1, 2, 3)', ctx), { value: 1, unit: 'number' });
+  assert.deepEqual(evaluateCalc('calc(calc(2px + 3px) * 2)', ctx), { value: 10, unit: 'px' });
+  assert.deepEqual(evaluateCalc('calc(min(10px, 20px) + max(1px, 2px))', ctx), { value: 12, unit: 'px' });
+  assert.deepEqual(evaluateCalc('striped(10px)', ctx), null);
+  assert.deepEqual(evaluateCalc('calc(clamp(12px, 1.6vh, 36px) * 1.5)', {
+    viewport: { width: 800, height: 600 },
+  }), { value: 18, unit: 'px' });
+  assert.deepEqual(evaluateCalc('clamp(12px, 1.6vh, 36px)', {
+    viewport: { width: 800, height: 2000 },
+  }), { value: 32, unit: 'px' });
+});
+
+test('evaluateCalc resolves var() values after resolveVars and fails safely on invalid math', () => {
+  const props = { '--ui-scale': '1.5', '--gap': 'calc(2px + 4px)' };
+  const lookup = (n) => props[n];
+  const vp = { viewport: { width: 800, height: 600 } };
+  const resolved = resolveVars('calc(clamp(12px,1.6vh,36px)*var(--ui-scale))', lookup);
+  assert.equal(resolved, 'calc(clamp(12px,1.6vh,36px)*1.5)');
+  assert.deepEqual(evaluateCalc(resolved, vp), { value: 18, unit: 'px' });
+  const nested = resolveVars('calc(var(--gap) * 2)', lookup);
+  assert.deepEqual(evaluateCalc(nested, vp), { value: 12, unit: 'px' });
+  const fallback = resolveVars('calc(var(--missing, 0.5) * 10px)', lookup);
+  assert.equal(fallback, 'calc(0.5 * 10px)');
+  assert.deepEqual(evaluateCalc(fallback, vp), { value: 5, unit: 'px' });
+  const fallbackFn = resolveVars('calc(var(--missing, clamp(1px, 2px, 3px)) * 2)', lookup);
+  assert.deepEqual(evaluateCalc(fallbackFn, vp), { value: 4, unit: 'px' });
+  for (const bad of [
+    '', 'calc(', 'calc(1px +)', 'calc(1px + 2)', 'calc(2px * 3px)', 'calc(2px / 0)',
+    'unknown(1px)', 'calc(var(--x))', 'calc(1px) trailing', 'clamp(1px, 2px)', 'min(1px, 2)',
+    'calc(1pt)', 'calc(1px ** 2)',
+  ]) {
+    assert.equal(evaluateCalc(bad, vp), null, `expected null for ${JSON.stringify(bad)}`);
+  }
+  assert.equal(resolveCalcLength('calc(2px * 3)', vp), 6);
+  assert.equal(resolveCalcLength('calc(2 * 3)', vp), null);
 });
 
 test('lengthUnitToEnum and resolveLength map em/rem/%/vw/vh', () => {
@@ -171,9 +231,21 @@ test('expandShorthand expands gap, background and overflow', () => {
   assert.deepEqual(shorthandLonghands('border-top'), ['border-top-width', 'border-top-style', 'border-top-color']);
 });
 
-test('expandShorthand returns null for var(), calc() and non-shorthands', () => {
+test('expandShorthand resolves calc tokens, rejects var() and non-shorthands', () => {
   assert.equal(expandShorthand('margin', 'var(--m)'), null);
-  assert.equal(expandShorthand('padding', 'calc(1px + 2px)'), null);
+  assert.equal(expandShorthand('margin', 'calc(1px + var(--m))'), null);
+  assert.deepEqual(expandShorthand('padding', 'calc(1px + 2px)'), {
+    'padding-top': 'calc(1px + 2px)',
+    'padding-right': 'calc(1px + 2px)',
+    'padding-bottom': 'calc(1px + 2px)',
+    'padding-left': 'calc(1px + 2px)',
+  });
+  assert.deepEqual(expandShorthand('margin', 'calc(2px * 2) clamp(1px, 2vw, 5px)'), {
+    'margin-top': 'calc(2px * 2)',
+    'margin-right': 'clamp(1px, 2vw, 5px)',
+    'margin-bottom': 'calc(2px * 2)',
+    'margin-left': 'clamp(1px, 2vw, 5px)',
+  });
   assert.equal(expandShorthand('color', 'red'), null);
   assert.equal(expandShorthand('display', 'flex'), null);
 });

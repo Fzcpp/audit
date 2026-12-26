@@ -2,9 +2,17 @@
  * CSS value parsing helpers for the air-style runtime engine.
  *
  * Pure JS, usable in both browser and Node hosts: no host builtin module imports, no host
- * global access. Unsupported constructs (notably `calc()`) return `null` so the
- * caller (StyleResolver / cascade) can fall back to the inherited or default
- * value; every exported parser states its return shape in JSDoc.
+ * global access. Unsupported constructs return `null` so the caller (StyleResolver /
+ * cascade) can fall back to the inherited or default value; every exported parser states
+ * its return shape in JSDoc.
+ *
+ * Math functions: `calc()`, `clamp(a,b,c)`, `min()` and `max()` support nested
+ * expressions, `+ - * /` arithmetic and px/%/em/rem/vw/vh units (unitless numbers are
+ * allowed as multiply/divide factors). `parseLength` classifies a math expression as
+ * `{ value: 0, unit: 'calc', expression }`; `resolveLength` / `evaluateCalc` evaluate it
+ * against a context `{ parentFontSize, rootFontSize, viewport, percentBase }`. Callers
+ * resolve `var()` first with `resolveVars`. Malformed or unit-incompatible expressions
+ * yield `null` (fail-safe).
  */
 
 import { UNIT } from '../air-contracts/style-contract.mjs';
@@ -195,14 +203,20 @@ export function parseColor(text, currentColor = null) {
 
 const LENGTH_RE = /^([+-]?(?:\d+\.?\d*|\.\d+))([a-zA-Z%]*)$/;
 
+function isMathExpression(text) {
+  const lower = text.toLowerCase();
+  return lower.startsWith('calc(') || lower.startsWith('clamp(') || lower.startsWith('min(') || lower.startsWith('max(');
+}
+
 /**
  * Parse a CSS length token.
- * Returns `{ value, unit }` where unit is one of: `'px' | 'em' | 'rem' | '%' | 'vw' | 'vh' | 'auto' | 'none'`.
- * Unitless zero maps to `{ value: 0, unit: 'px' }`. Anything unsupported
- * (including `calc(...)`) returns null.
+ * Returns `{ value, unit }` where unit is one of: `'px' | 'em' | 'rem' | '%' | 'vw' | 'vh' | 'auto' | 'none'`,
+ * or `{ value: 0, unit: 'calc', expression }` for `calc()/clamp()/min()/max()`
+ * expressions (evaluated later by `resolveLength` / `evaluateCalc` with a context).
+ * Unitless zero maps to `{ value: 0, unit: 'px' }`. Anything unsupported returns null.
  *
  * @param {string} text
- * @returns {{value:number, unit:string}|null}
+ * @returns {{value:number, unit:string, expression?:string}|null}
  */
 export function parseLength(text) {
   if (typeof text !== 'string') return null;
@@ -211,7 +225,7 @@ export function parseLength(text) {
   const lower = trimmed.toLowerCase();
   if (lower === 'auto') return { value: 0, unit: 'auto' };
   if (lower === 'none') return { value: 0, unit: 'none' };
-  if (lower.includes('calc(')) return null;
+  if (isMathExpression(trimmed)) return { value: 0, unit: 'calc', expression: trimmed };
   const m = LENGTH_RE.exec(trimmed);
   if (!m) return null;
   const value = Number(m[1]);
@@ -223,6 +237,243 @@ export function parseLength(text) {
   }
   if (unit !== 'px' && unit !== 'em' && unit !== 'rem' && unit !== '%' && unit !== 'vw' && unit !== 'vh') return null;
   return { value, unit };
+}
+
+function isDigitChar(ch) {
+  return ch >= '0' && ch <= '9';
+}
+
+function isAlphaChar(ch) {
+  return (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z');
+}
+
+/**
+ * Evaluate a CSS math expression (`calc()`, `clamp()`, `min()`, `max()`, nested
+ * parentheses, `+ - * /`, px/%/em/rem/vw/vh lengths and unitless numbers).
+ * `var()` references are not resolved here; run `resolveVars` first.
+ *
+ * Context fields: `parentFontSize` (em base, default 16), `rootFontSize`
+ * (rem base, default 16), `viewport` (`{width,height}`, default 0×0), `percentBase`
+ * (% base, defaults to viewport width).
+ *
+ * @param {string} text
+ * @param {{parentFontSize?:number, rootFontSize?:number, viewport?:{width:number,height:number}, percentBase?:number}} [ctx]
+ * @returns {{value:number, unit:'px'|'number'}|null}
+ */
+export function evaluateCalc(text, ctx = {}) {
+  if (typeof text !== 'string') return null;
+  const source = text.trim();
+  if (!source) return null;
+  const context = ctx && typeof ctx === 'object' ? ctx : {};
+  const vp = context.viewport && typeof context.viewport === 'object' ? context.viewport : {};
+  const vwBase = Number.isFinite(Number(vp.width)) ? Number(vp.width) : 0;
+  const vhBase = Number.isFinite(Number(vp.height)) ? Number(vp.height) : 0;
+  const parentFontSize = Number.isFinite(Number(context.parentFontSize)) ? Number(context.parentFontSize) : 16;
+  const rootFontSize = Number.isFinite(Number(context.rootFontSize)) ? Number(context.rootFontSize) : 16;
+  const percentBase = Number.isFinite(Number(context.percentBase)) ? Number(context.percentBase) : vwBase;
+
+  let pos = 0;
+  const n = source.length;
+
+  const skipWs = () => {
+    while (pos < n && /\s/.test(source[pos])) pos += 1;
+  };
+
+  const parseNumber = () => {
+    const start = pos;
+    let sawDigit = false;
+    while (pos < n && isDigitChar(source[pos])) {
+      pos += 1;
+      sawDigit = true;
+    }
+    if (source[pos] === '.') {
+      pos += 1;
+      while (pos < n && isDigitChar(source[pos])) {
+        pos += 1;
+        sawDigit = true;
+      }
+    }
+    if (!sawDigit) {
+      pos = start;
+      return null;
+    }
+    if (source[pos] === 'e' || source[pos] === 'E') {
+      const expStart = pos;
+      pos += 1;
+      if (source[pos] === '+' || source[pos] === '-') pos += 1;
+      if (pos < n && isDigitChar(source[pos])) {
+        while (pos < n && isDigitChar(source[pos])) pos += 1;
+      } else {
+        pos = expStart;
+      }
+    }
+    const value = Number(source.slice(start, pos));
+    return Number.isFinite(value) ? value : null;
+  };
+
+  const parseNumberWithUnit = (sign) => {
+    if (pos >= n) return null;
+    const num = parseNumber();
+    if (num === null) return null;
+    const signed = sign * num;
+    let unit = '';
+    if (source[pos] === '%') {
+      unit = '%';
+      pos += 1;
+    } else {
+      const uStart = pos;
+      while (pos < n && isAlphaChar(source[pos])) pos += 1;
+      unit = source.slice(uStart, pos).toLowerCase();
+    }
+    switch (unit) {
+      case '': return { kind: 'num', value: signed };
+      case 'px': return { kind: 'len', value: signed };
+      case 'em': return { kind: 'len', value: signed * parentFontSize };
+      case 'rem': return { kind: 'len', value: signed * rootFontSize };
+      case 'vw': return { kind: 'len', value: (signed * vwBase) / 100 };
+      case 'vh': return { kind: 'len', value: (signed * vhBase) / 100 };
+      case '%': return { kind: 'len', value: (signed * percentBase) / 100 };
+      default: return null;
+    }
+  };
+
+  const parseFunction = () => {
+    const nameStart = pos;
+    while (pos < n && (isAlphaChar(source[pos]) || isDigitChar(source[pos]) || source[pos] === '_' || source[pos] === '-')) pos += 1;
+    const name = source.slice(nameStart, pos).toLowerCase();
+    if (!name || source[pos] !== '(') return null;
+    if (name !== 'calc' && name !== 'clamp' && name !== 'min' && name !== 'max') return null;
+    pos += 1;
+    skipWs();
+    if (pos >= n || source[pos] === ')') return null;
+    const args = [];
+    while (true) {
+      const arg = parseSum();
+      if (!arg) return null;
+      args.push(arg);
+      skipWs();
+      if (source[pos] === ',') {
+        pos += 1;
+        skipWs();
+        continue;
+      }
+      if (source[pos] === ')') {
+        pos += 1;
+        break;
+      }
+      return null;
+    }
+    if (name === 'calc') {
+      return args.length === 1 ? args[0] : null;
+    }
+    if (name === 'clamp') {
+      if (args.length !== 3) return null;
+      const kind = args[0].kind;
+      if (args[1].kind !== kind || args[2].kind !== kind) return null;
+      const value = Math.max(args[0].value, Math.min(args[1].value, args[2].value));
+      return Number.isFinite(value) ? { kind, value } : null;
+    }
+    const kind = args[0].kind;
+    for (let i = 1; i < args.length; i += 1) {
+      if (args[i].kind !== kind) return null;
+    }
+    let value = args[0].value;
+    for (let i = 1; i < args.length; i += 1) {
+      value = name === 'min' ? Math.min(value, args[i].value) : Math.max(value, args[i].value);
+    }
+    return Number.isFinite(value) ? { kind, value } : null;
+  };
+
+  const parseValue = () => {
+    skipWs();
+    if (pos >= n) return null;
+    const ch = source[pos];
+    if (ch === '(') {
+      pos += 1;
+      const inner = parseSum();
+      if (!inner) return null;
+      skipWs();
+      if (source[pos] !== ')') return null;
+      pos += 1;
+      return inner;
+    }
+    if (ch === '+' || ch === '-') {
+      pos += 1;
+      return parseNumberWithUnit(ch === '-' ? -1 : 1);
+    }
+    if (isDigitChar(ch) || ch === '.') return parseNumberWithUnit(1);
+    if (isAlphaChar(ch) || ch === '_' || ch === '-') return parseFunction();
+    return null;
+  };
+
+  const applyProduct = (left, right, op) => {
+    let kind;
+    let value;
+    if (op === '*') {
+      if (left.kind === 'len' && right.kind === 'len') return null;
+      kind = left.kind === 'len' || right.kind === 'len' ? 'len' : 'num';
+      value = left.value * right.value;
+    } else {
+      if (right.kind !== 'num' || right.value === 0) return null;
+      kind = left.kind;
+      value = left.value / right.value;
+    }
+    return Number.isFinite(value) ? { kind, value } : null;
+  };
+
+  const parseProduct = () => {
+    let left = parseValue();
+    if (!left) return null;
+    while (true) {
+      skipWs();
+      const ch = source[pos];
+      if (ch !== '*' && ch !== '/') break;
+      pos += 1;
+      const right = parseValue();
+      if (!right) return null;
+      left = applyProduct(left, right, ch);
+      if (!left) return null;
+    }
+    return left;
+  };
+
+  const parseSum = () => {
+    let left = parseProduct();
+    if (!left) return null;
+    while (true) {
+      skipWs();
+      const ch = source[pos];
+      if (ch !== '+' && ch !== '-') break;
+      pos += 1;
+      const right = parseProduct();
+      if (!right) return null;
+      if (left.kind !== right.kind) return null;
+      const value = ch === '+' ? left.value + right.value : left.value - right.value;
+      if (!Number.isFinite(value)) return null;
+      left = { kind: left.kind, value };
+    }
+    return left;
+  };
+
+  const result = parseSum();
+  if (!result) return null;
+  skipWs();
+  if (pos !== n) return null;
+  if (!Number.isFinite(result.value)) return null;
+  return { value: result.value, unit: result.kind === 'len' ? 'px' : 'number' };
+}
+
+/**
+ * Evaluate a math expression and require a length result, returning CSS pixels
+ * or null when the expression is invalid or yields a bare number.
+ * @param {string} text
+ * @param {object} [ctx] see evaluateCalc
+ * @returns {number|null}
+ */
+export function resolveCalcLength(text, ctx = {}) {
+  const res = evaluateCalc(text, ctx);
+  if (!res || res.unit !== 'px') return null;
+  return res.value;
 }
 
 /**
@@ -247,10 +498,11 @@ export function lengthUnitToEnum(unit) {
 /**
  * Resolve a parsed length to CSS pixels using a computed context.
  * `em` uses `parentFontSize` (per module ruling), `rem` uses `rootFontSize`,
- * `%` uses `percentBase` (defaults to viewport width), `vw`/`vh` use viewport.
+ * `%` uses `percentBase` (defaults to viewport width), `vw`/`vh` use viewport,
+ * `calc` evaluates its math expression against the same context.
  * `auto`/`none` resolve to null.
  *
- * @param {{value:number, unit:string}} len
+ * @param {{value:number, unit:string, expression?:string}} len
  * @param {{parentFontSize?:number, rootFontSize?:number, percentBase?:number, viewport?:{width:number,height:number}}} [ctx]
  * @returns {number|null}
  */
@@ -269,6 +521,15 @@ export function resolveLength(len, ctx = {}) {
     }
     case 'vw': return (len.value / 100) * viewport.width;
     case 'vh': return (len.value / 100) * viewport.height;
+    case 'calc': {
+      const res = evaluateCalc(len.expression, {
+        parentFontSize,
+        rootFontSize,
+        viewport,
+        percentBase: ctx.percentBase === undefined ? viewport.width : ctx.percentBase,
+      });
+      return res && res.unit === 'px' ? res.value : null;
+    }
     case 'auto':
     case 'none':
       return null;
@@ -577,8 +838,10 @@ function expandBackground(value) {
 
 /**
  * Expand a supported CSS shorthand into a kebab-case longhand map.
- * Unsupported shorthands, `calc()` and unresolved `var()` return null so the
+ * Unsupported shorthands and unresolved `var()` return null so the
  * cascade can ignore the declaration (or resolve vars first and retry).
+ * `calc()/clamp()/min()/max()` tokens are accepted and resolved later by the
+ * resolver against the computed context.
  *
  * Supported: margin, padding, inset, border-width, border-radius (no `/`),
  * border + border-top/right/bottom/left (width style color), flex (none/auto/
@@ -594,7 +857,7 @@ export function expandShorthand(prop, value) {
   const p = prop.trim().toLowerCase();
   const v = value.trim();
   if (!v) return null;
-  if (/\bcalc\(/i.test(v) || /var\(/i.test(v)) return null;
+  if (/var\(/i.test(v)) return null;
   if (TRBL_SHORTHANDS[p]) return expandTrbl(p, v);
   if (p === 'flex') return expandFlex(v);
   if (p === 'gap') {

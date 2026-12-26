@@ -28,6 +28,18 @@ export const WEBGL2_CONTEXT_ATTRIBUTES = Object.freeze({
   powerPreference: 'high-performance',
 });
 
+/**
+ * onInput 在画布上订阅的原生事件集合：Pointer Events 与 wheel。
+ * 触摸的唯一规范流是 Pointer Events：真实浏览器对一次物理触摸同时触发
+ * pointer*(pointerType='touch') 与 touch*，两者都转发会让下游 air-input 收到双份
+ * 手势（重复 pointerdown/pointerup/click detail=2）。浏览器为触摸指针分配不与鼠标/
+ * 笔冲突的 pointerId，且 normalizePointerLike 原样转发 pointerType，所以订阅
+ * pointer* 已覆盖触摸 tap/drag 并天然逐指对应（多指同时抬起/pointercancel 各指针
+ * 一条）。原始 touch* 不在此订阅、也不经 onInput 转发（normalizePointerLike 仍支持
+ * 直接调用方归一化 touch*）。
+ * 键盘事件单独挂在 window 上（见 WINDOW_KEY_EVENTS）；返回的 unsubscribe 会移除
+ * 以下全部监听器。
+ */
 export const CANVAS_INPUT_EVENTS = Object.freeze([
   'pointerdown',
   'pointermove',
