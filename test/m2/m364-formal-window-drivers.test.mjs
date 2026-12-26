@@ -64,7 +64,7 @@ import {
   readCircuitDrillReadbackInPage,
 } from '../../tools/m2/circuit-drill-browser.mjs';
 import {
-  getGameSteps,
+  getSweepSteps,
 } from '../../tools/m2/trajectories.mjs';
 import * as fallbackModule from '../../src/runtime/fallback.mjs';
 import * as metricsModule from '../../src/runtime/metrics.mjs';
@@ -1294,7 +1294,7 @@ test('m364: runPageErrorSweep runner override is delegated with resolved games/a
   );
 });
 
-test('m364: runPageErrorSweep default trajectory driver runs the real 9-game steps through a fake Playwright page without Chrome', async () => {
+test('m364: runPageErrorSweep default trajectory driver runs the real 9-game sweep-safe steps through a fake Playwright page without Chrome', async () => {
   const { browser, state } = createFakePageErrorWorld();
   const drivers = createM2FormalWindowDrivers({
     pageErrorSweep: { browser, serverUrl: 'http://127.0.0.1:4567', readyWaitMs: 0, stepTimeoutMs: 5000 },
@@ -1305,7 +1305,10 @@ test('m364: runPageErrorSweep default trajectory driver runs the real 9-game ste
   for (let i = 0; i < NINE.length; i += 1) {
     const gameId = NINE[i];
     const trace = result.traces[i];
-    const expectedSteps = getGameSteps(gameId).length;
+    // M385: default sweep driver now follows the M372 sweep-safe trajectories
+    // (getSweepSteps). Expectations are not relaxed: all 9 games must still run
+    // their full trajectory cleanly and pass the M349 allZero pre-check.
+    const expectedSteps = getSweepSteps(gameId).length;
     assert.equal(trace.gameId, gameId);
     assert.equal(trace.arm, 'native');
     assert.equal(trace.flowError, null);
@@ -1313,7 +1316,7 @@ test('m364: runPageErrorSweep default trajectory driver runs the real 9-game ste
     assert.equal(trace.expectedSteps, expectedSteps);
     assert.equal(trace.steps.length, expectedSteps);
     assert.equal(trace.steps.every((s) => s.ok === true), true);
-    assert.deepEqual(trace.steps.map((s) => s.name), getGameSteps(gameId).map((s) => s.name));
+    assert.deepEqual(trace.steps.map((s) => s.name), getSweepSteps(gameId).map((s) => s.name));
     assert.equal(state.pages[i].gotos.length, 1);
     assert.match(state.pages[i].gotos[0].url, new RegExp(`^http://127\\.0\\.0\\.1:4567/${gameId}/[^/]+$`));
   }

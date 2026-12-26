@@ -16,8 +16,12 @@
 //     runPageErrorSweep  -> M356 pageerror-collect.mjs (attachPageErrorCollector)
 //                           per game/arm + M349 pageerror-formal.mjs
 //                           (buildM2PageErrorSection pre-validation) + opt-in-arm
-//                           executeStepAction / local-dual-run buildGameSpec for
-//                           the default trajectory driver
+//                           executeStepAction + local-dual-run buildGameSpec
+//                           (entry/readySelector) + M372 getSweepSteps for the
+//                           default sweep-safe trajectory driver (boxhead waits
+//                           for any declared adaptive-quality tier width;
+//                           crossy-road ends on the paused #pause overlay without
+//                           standalone #pause-exit navigation)
 //     runCircuitDrill    -> M340 circuit-drill.mjs (runNodeCircuitDrill /
 //                           runWindowResetDrill / buildCircuitDrillSection /
 //                           runBrowserCircuitDrill) + M352 circuit-drill-browser.mjs
@@ -127,7 +131,7 @@ import {
   buildGameSpec,
   runLocalDualRun,
 } from './local-dual-run.mjs';
-import { M2_VIEWPORT } from './trajectories.mjs';
+import { M2_VIEWPORT, assertValidSteps, getSweepSteps } from './trajectories.mjs';
 import {
   M2_PAGEERROR_ALLOWED_ARMS,
   M2_PAGEERROR_SWEEP_SCHEMA_VERSION,
@@ -1010,9 +1014,25 @@ function validateAndFreezePageErrorEnvelope(envelope, driver) {
   return deepFreeze(snap.value);
 }
 
+// M385: the default pageerror sweep driver runs the M372 sweep-safe
+// trajectories (getSweepSteps), not the shared GAME_STEPS that buildGameSpec
+// returns: boxhead waits for any declared adaptive-quality tier width
+// (tier0-only #stage[width="390"] can time out on local/headless Chrome) and
+// crossy-road ends on the paused #pause overlay without clicking standalone
+// #pause-exit (exitToHub -> history.back() to about:blank in a fresh context).
+// Entry / readySelector / metadata still come from buildGameSpec so the URL and
+// ready wait stay identical to the M343 spec; steps are fresh validated copies
+// and a missing/invalid sweep trajectory fails closed.
+function buildSweepGameSpec(gameId) {
+  const spec = buildGameSpec(gameId);
+  const steps = getSweepSteps(gameId).map((step) => ({ ...step }));
+  assertValidSteps(gameId, steps);
+  return { ...spec, steps, baseStepCount: steps.length, extendedStepCount: steps.length };
+}
+
 function makeDefaultPageErrorDriver(publicOptions) {
   return async function defaultPageErrorGameDriver({ page, gameId, options }) {
-    const spec = buildGameSpec(gameId);
+    const spec = buildSweepGameSpec(gameId);
     const base = String(options.serverUrl).replace(/\/+$/, '');
     const url = `${base}/${gameId}/${spec.entry}`;
     const steps = [];
