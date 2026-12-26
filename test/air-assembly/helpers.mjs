@@ -9,10 +9,18 @@ export function readFontShaperWasm() {
   return new Uint8Array(fs.readFileSync(WASM_URL));
 }
 
-// Minimal valid TrueType font builder (same deterministic fixture shape used by air-font tests):
-// maps A(65)->glyph1 adv=600, V(86)->glyph2 adv=620, U+4E00->glyph3 adv=1000; hhea ascent=800,
-// descent=-200, lineGap=0; kern (1,2) = -50 units.
-export function buildTestTtf({ unitsPerEm = 1000 } = {}) {
+// Minimal valid TrueType font builder (same deterministic fixture shape used by air-font tests).
+// By default maps A(65)->glyph1 adv=600, V(86)->glyph2 adv=620, U+4E00->glyph3 adv=1000;
+// hhea ascent=800, descent=-200, lineGap=0; kern (1,2) = -50 units.
+// `codePoints` / `advances` (parallel arrays) build subset faces (e.g. Latin-only vs CJK-only);
+// default output is byte-identical to the original fixed three-glyph fixture.
+export function buildTestTtf({
+  unitsPerEm = 1000,
+  codePoints = [65, 86, 0x4e00],
+  advances = [600, 620, 1000],
+  ascent = 800,
+  descent = -200,
+} = {}) {
   const pushU16 = (arr, v) => { arr.push((v >>> 8) & 0xff, v & 0xff); };
   const pushI16 = (arr, v) => pushU16(arr, v < 0 ? v + 0x10000 : v);
   const pushU32 = (arr, v) => {
@@ -20,19 +28,32 @@ export function buildTestTtf({ unitsPerEm = 1000 } = {}) {
   };
   const bytesOf = (fn) => { const out = []; fn(out); return Uint8Array.from(out); };
 
+  const glyphs = codePoints
+    .map((cp, index) => ({ cp, adv: advances[index] !== undefined ? Number(advances[index]) : 600 }))
+    .sort((a, b) => a.cp - b.cp);
+  const glyphCount = glyphs.length;
+  const segCount = glyphCount + 1;
+  let pow = 1;
+  let entrySelector = 0;
+  while (pow * 2 <= segCount) { pow *= 2; entrySelector += 1; }
+  const searchRange = pow * 2;
+  const rangeShift = segCount * 2 - searchRange;
+  const cmapLength = 16 + 8 * segCount;
+
   const cmap = bytesOf((b) => {
     pushU16(b, 0); pushU16(b, 2);
     pushU16(b, 3); pushU16(b, 1); pushU32(b, 20);
     pushU16(b, 0); pushU16(b, 3); pushU32(b, 20);
-    pushU16(b, 4); pushU16(b, 48); pushU16(b, 0);
-    pushU16(b, 8); pushU16(b, 2); pushU16(b, 2); pushU16(b, 0);
-    const starts = [65, 86, 0x4e00];
-    const deltas = [1 - 65, 2 - 86, 3 - 0x4e00];
-    for (const e of [...starts, 0xffff]) pushU16(b, e);
+    pushU16(b, 4); pushU16(b, cmapLength); pushU16(b, 0);
+    pushU16(b, segCount * 2); pushU16(b, searchRange); pushU16(b, entrySelector); pushU16(b, rangeShift);
+    for (const g of glyphs) pushU16(b, g.cp);
+    pushU16(b, 0xffff);
     pushU16(b, 0);
-    for (const s of [...starts, 0xffff]) pushU16(b, s);
-    for (const d of [...deltas, 1]) pushI16(b, d);
-    for (let i = 0; i < 4; i += 1) pushU16(b, 0);
+    for (const g of glyphs) pushU16(b, g.cp);
+    pushU16(b, 0xffff);
+    for (let i = 0; i < glyphCount; i += 1) pushI16(b, (i + 1) - glyphs[i].cp);
+    pushI16(b, 1);
+    for (let i = 0; i < segCount; i += 1) pushU16(b, 0);
   });
 
   const head = bytesOf((b) => {
@@ -45,32 +66,37 @@ export function buildTestTtf({ unitsPerEm = 1000 } = {}) {
 
   const hhea = bytesOf((b) => {
     pushU32(b, 0x00010000);
-    pushI16(b, 800); pushI16(b, -200); pushI16(b, 0);
+    pushI16(b, ascent); pushI16(b, descent); pushI16(b, 0);
     pushU16(b, 1000); pushI16(b, 0); pushI16(b, 0); pushI16(b, 1000);
     pushI16(b, 1); pushI16(b, 0); pushI16(b, 0);
     for (let i = 0; i < 4; i += 1) pushI16(b, 0);
-    pushI16(b, 0); pushU16(b, 4);
+    pushI16(b, 0); pushU16(b, glyphCount + 1);
   });
 
   const maxp = bytesOf((b) => {
-    pushU32(b, 0x00010000); pushU16(b, 4);
+    pushU32(b, 0x00010000); pushU16(b, glyphCount + 1);
     for (let i = 0; i < 13; i += 1) pushU16(b, 0);
   });
 
   const hmtx = bytesOf((b) => {
-    for (const adv of [500, 600, 620, 1000]) { pushU16(b, adv); pushI16(b, 0); }
+    pushU16(b, 500); pushI16(b, 0);
+    for (const g of glyphs) { pushU16(b, g.adv); pushI16(b, 0); }
   });
 
   const loca = bytesOf((b) => {
-    for (let i = 0; i <= 4; i += 1) pushU16(b, 0);
+    for (let i = 0; i <= glyphCount + 1; i += 1) pushU16(b, 0);
   });
 
   const kern = bytesOf((b) => {
-    pushU16(b, 0); pushU16(b, 1);
-    pushU16(b, 0); pushU16(b, 26); pushU16(b, 1);
-    pushU16(b, 2); pushU16(b, 12); pushU16(b, 1); pushU16(b, 0);
-    pushU16(b, 1); pushU16(b, 2); pushI16(b, -50);
-    pushU16(b, 2); pushU16(b, 1); pushI16(b, -30);
+    if (glyphCount >= 2) {
+      pushU16(b, 0); pushU16(b, 1);
+      pushU16(b, 0); pushU16(b, 26); pushU16(b, 1);
+      pushU16(b, 2); pushU16(b, 12); pushU16(b, 1); pushU16(b, 0);
+      pushU16(b, 1); pushU16(b, 2); pushI16(b, -50);
+      pushU16(b, 2); pushU16(b, 1); pushI16(b, -30);
+    } else {
+      pushU16(b, 0); pushU16(b, 0);
+    }
   });
 
   const tables = [
@@ -149,6 +175,7 @@ export function createFakePlatform(options = {}) {
     rasterizeCalls: [],
     loadFontCalls: [],
     fetchCalls: [],
+    decodeImageCalls: [],
     cancelledFrames: [],
     inputSubscribers: [],
     resizeSubscribers: [],
@@ -193,6 +220,8 @@ export function createFakePlatform(options = {}) {
       return makeFakeGlyph(codePoint, font);
     },
     decodeImage(src) {
+      state.decodeImageCalls.push(src);
+      if (typeof options.decodeImage === 'function') return options.decodeImage(src);
       return Promise.resolve({ image: { src }, width: 1, height: 1 });
     },
     fetchBytes(url) {

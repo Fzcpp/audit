@@ -10,6 +10,23 @@
  *   - `layoutText(options)` (air-font text layout), `emitGlyphQuads(options)` (air-font quads),
  *     and `measureText(text, style, extra)` for the layout engine's measure callback.
  *
+ * Multi-face mode (`options.fontFaces` / `options.fontFamilies`, see font-faces.mjs):
+ *   - every face descriptor is opened in the shaper (`openFace(bytes, { family, weight, style,
+ *     faceIndex })`) and listed in `loadTargets` for host `platform.loadFont(family, bytes)`
+ *     registration (the assembly awaits each family before releasing frames);
+ *   - face selection follows `matchFontFace` / `resolveChain` from air-font-stack; the configured
+ *     fallback chain is appended after the requested CSS family list;
+ *   - `metricsProvider.getAdvance/getKern` pick the first chain face covering the code point
+ *     (built-in cmap coverage; unknown coverage falls back to the chain head), and `getMetrics`
+ *     reports the primary chain face; `resolveRasterFont(font, codePoint)` routes glyph
+ *     rasterization to the covering face's family so CJK text can fall back to a separate face;
+ *   - when the assembly supplies `options.resolveFontFamilyList(ref)` (StyleResolver font-family
+ *     intern table), descriptors carrying `fontFamilyStrId` resolve the full CSS family list
+ *     declaration instead of the single name air-runtime forwards, so layoutText/measureText and
+ *     rasterization all see the complete requested chain;
+ *   - limits: no complex shaping (GSUB), no lazy byte loading, and host `platform.loadFont` has
+ *     no weight/style parameters (see font-faces.mjs header).
+ *
  * All host access (font bytes, rasterizer, wasm) is injected; no ambient globals are read.
  */
 
@@ -18,6 +35,7 @@ import { createGlyphAtlas, emitGlyphQuads as emitGlyphQuadsImpl } from '../air-f
 import { layoutText as layoutTextImpl } from '../air-font/text-layout.mjs';
 import { AIR_ASSEMBLY_ERROR, airAssemblyError, errorMessage } from './errors.mjs';
 import { trackAtlasMutations } from './atlas-tracker.mjs';
+import { createMultiFaceResolver, normalizeFontFaceOptions } from './font-faces.mjs';
 
 export function toBytes(value) {
   if (value instanceof Uint8Array) return value;
@@ -75,9 +93,14 @@ export function fontDescriptorFromStyle(style, defaultFamily = 'font', defaultSi
  * @param {Uint8Array|ArrayBuffer} [options.shaperWasmBytes]
  * @param {object} [options.shaper] prebuilt AirFontShaper-compatible instance
  * @param {Uint8Array|ArrayBuffer} [options.fontBytes] optional face bytes opened in the shaper
+ * @param {Array<object>} [options.fontFaces] multi-face descriptors `{ family, bytes, weight?, style?, faceIndex? }`
+ * @param {Array<string|string[]|object>} [options.fontFamilies] fallback chain descriptors
  * @param {string} [options.fontFamily]
  * @param {number} [options.defaultFontSizePx]
  * @param {object} [options.metricsProvider] explicit override { getAdvance, getMetrics, getKern? }
+ * @param {function} [options.resolveFontFamilyList] StyleResolver font-family intern lookup
+ *   `(ref) => raw CSS font-family string | null`; lets style records carrying `fontFamilyStrId`
+ *   resolve their complete family list
  * @param {object} [options.atlas] prebuilt glyph atlas
  * @param {object} [options.atlasOptions]
  * @param {function} [options.fontGate] fail-closed guard evaluated before any text layout/emit work
@@ -87,7 +110,6 @@ export function createAssemblyFontEngine(options = {}) {
   if (!options || typeof options !== 'object' || Array.isArray(options)) {
     throw airAssemblyError(AIR_ASSEMBLY_ERROR.INVALID_OPTIONS, 'createAssemblyFontEngine: options object is required');
   }
-  const defaultFamily = normalizeFontFamily(options.fontFamily, 'font');
   const defaultSizePx = positiveNumber(
     options.defaultFontSizePx !== undefined ? options.defaultFontSizePx : options.fontSizePx,
     16,
@@ -97,9 +119,28 @@ export function createAssemblyFontEngine(options = {}) {
     ? options.defaultFontStyle
     : 'normal';
   const fontGate = typeof options.fontGate === 'function' ? options.fontGate : null;
+  const resolveFontFamilyList = typeof options.resolveFontFamilyList === 'function'
+    ? options.resolveFontFamilyList
+    : null;
   // Families opened through this adapter (authoritative when an injected shaper has no hasFamily()).
   const openedFamilies = new Set();
   const passThroughUnknownFamily = options.passThroughUnknownFamily === true;
+
+  // Multi-face mode is opt-in: no fontFaces/fontFamilies option keeps the legacy single-face path
+  // byte-compatible (same openFace call, same metrics fallback, same resolveRasterFont rules).
+  const multiFace = normalizeFontFaceOptions({
+    fontFaces: options.fontFaces,
+    fontFamilies: options.fontFamilies,
+    fontBytes: options.fontBytes,
+    fontFamily: options.fontFamily,
+    defaultFontSizePx: defaultSizePx,
+    defaultFontWeight: defaultWeight,
+    defaultFontStyle: defaultStyle,
+    faceIndex: options.faceIndex,
+  });
+  const defaultFamily = multiFace ? multiFace.defaultFamily : normalizeFontFamily(options.fontFamily, 'font');
+  const loadTargets = [];
+  let multiResolver = null;
 
   let shaper = options.shaper && typeof options.shaper === 'object'
     && typeof options.shaper.getAdvance === 'function'
@@ -128,7 +169,44 @@ export function createAssemblyFontEngine(options = {}) {
   }
 
   let faceOpened = false;
-  if (options.fontBytes !== undefined && options.fontBytes !== null) {
+  if (multiFace) {
+    if (typeof shaper.openFace !== 'function') {
+      if (ownsShaper && typeof shaper.dispose === 'function') shaper.dispose();
+      throw airAssemblyError(
+        AIR_ASSEMBLY_ERROR.FONT_OPEN_FAILED,
+        'createAssemblyFontEngine: supplied shaper has no openFace(fontBytes, options) method',
+      );
+    }
+    for (let i = 0; i < multiFace.faces.length; i += 1) {
+      const face = multiFace.faces[i];
+      try {
+        shaper.openFace(face.bytes, {
+          family: face.family,
+          fontSizePx: face.sizePx,
+          weight: face.weight,
+          style: face.style,
+          faceIndex: face.faceIndex,
+        });
+      } catch (err) {
+        if (ownsShaper && typeof shaper.dispose === 'function') shaper.dispose();
+        throw airAssemblyError(
+          AIR_ASSEMBLY_ERROR.FONT_OPEN_FAILED,
+          `createAssemblyFontEngine: openFace failed for family "${face.family}" (weight ${face.weight}, style ${face.style}): ${errorMessage(err)}`,
+          { cause: err },
+        );
+      }
+      openedFamilies.add(face.family);
+      faceOpened = true;
+      loadTargets.push({
+        family: face.family,
+        weight: face.weight,
+        style: face.style,
+        faceIndex: face.faceIndex,
+        bytes: face.bytes,
+      });
+    }
+    multiResolver = createMultiFaceResolver(multiFace);
+  } else if (options.fontBytes !== undefined && options.fontBytes !== null) {
     const fontBytes = toBytes(options.fontBytes);
     if (!fontBytes || fontBytes.byteLength === 0) {
       if (ownsShaper && typeof shaper.dispose === 'function') shaper.dispose();
@@ -154,6 +232,13 @@ export function createAssemblyFontEngine(options = {}) {
       });
       openedFamilies.add(defaultFamily);
       faceOpened = true;
+      loadTargets.push({
+        family: defaultFamily,
+        weight: defaultWeight,
+        style: defaultStyle,
+        faceIndex: nonNegInt(options.faceIndex, 0),
+        bytes: fontBytes,
+      });
     } catch (err) {
       if (ownsShaper && typeof shaper.dispose === 'function') shaper.dispose();
       throw airAssemblyError(
@@ -194,13 +279,71 @@ export function createAssemblyFontEngine(options = {}) {
     return openedFamilies.has(family);
   }
 
+  function rawFaceFamily(face) {
+    if (!face || typeof face !== 'object') return undefined;
+    if (face.family !== undefined && face.family !== null) return face.family;
+    if (face.fontFamily !== undefined && face.fontFamily !== null) return face.fontFamily;
+    return undefined;
+  }
+
+  // Style records produced by air-style carry `fontFamilyStrId` referring to the resolver's
+  // interned CSS font-family declaration (which may list several families). Prefer that raw list
+  // over the single family name air-runtime parsed out of it.
+  function familyListInputOf(fontLike) {
+    if (multiResolver && resolveFontFamilyList && fontLike && typeof fontLike === 'object') {
+      const ref = fontLike.fontFamilyStrId;
+      if (ref !== undefined && ref !== null && ref !== 0xffffffff) {
+        try {
+          const raw = resolveFontFamilyList(ref);
+          if (typeof raw === 'string' && raw.trim() !== '') return raw.trim();
+        } catch (_familyListError) {
+          // Fall through to the descriptor's own family field.
+        }
+      }
+    }
+    return rawFaceFamily(fontLike);
+  }
+
+  function normalizeFaceCodePoint(value) {
+    if (typeof value === 'number' && Number.isInteger(value) && value >= 0 && value <= 0x10ffff) return value;
+    if (typeof value === 'string' && value.length > 0) {
+      const cp = value.codePointAt(0);
+      if (Number.isInteger(cp) && cp >= 0 && cp <= 0x10ffff) return cp;
+    }
+    return null;
+  }
+
+  // Resolves the chain of registered faces for a font descriptor (requested family list first,
+  // configured fallback chain appended). Multi-face mode only.
+  function multiChainFor(font) {
+    const spec = fontDescriptorFromStyle(font, defaultFamily, defaultSizePx);
+    const rawFamily = familyListInputOf(font);
+    const chain = multiResolver.chainFor(
+      rawFamily !== undefined ? rawFamily : spec.family,
+      spec.weight,
+      spec.style,
+    );
+    return { spec, chain };
+  }
+
   // Maps a requested descriptor to an open face family when possible; CSS families that were
   // never loaded fall back to the assembly's registered face so metrics stay deterministic.
   function resolveFaceSpec(face) {
     const spec = fontDescriptorFromStyle(face, defaultFamily, defaultSizePx);
-    const requested = firstFontFamilyName(
-      face && typeof face === 'object' ? (face.family !== undefined ? face.family : face.fontFamily) : '',
-    );
+    const rawFamily = familyListInputOf(face);
+    const requested = firstFontFamilyName(rawFamily !== undefined ? rawFamily : '');
+    if (multiResolver) {
+      const chain = multiResolver.chainFor(
+        rawFamily !== undefined ? rawFamily : spec.family,
+        spec.weight,
+        spec.style,
+      );
+      if (chain.length > 0) return multiResolver.descriptorOf(chain[0], spec.sizePx);
+      if (requested && passThroughUnknownFamily) {
+        return { family: requested, weight: spec.weight, style: spec.style, sizePx: spec.sizePx };
+      }
+      return { family: defaultFamily, weight: spec.weight, style: spec.style, sizePx: spec.sizePx };
+    }
     if (requested && hasRegisteredFamily(requested)) {
       return { family: requested, weight: spec.weight, style: spec.style, sizePx: spec.sizePx };
     }
@@ -213,13 +356,39 @@ export function createAssemblyFontEngine(options = {}) {
   // Aligns the descriptor handed to host glyph rasterization with the family metrics resolved to,
   // so an unknown CSS family is rasterized from the same registered face that produced its metrics
   // (rasterizing under an unloaded CSS family name would silently substitute the fallback font).
-  function resolveRasterFont(font) {
+  // In multi-face mode the code point selects the first chain face covering it (CJK fallback).
+  function resolveRasterFont(font, codePoint) {
     const input = font && typeof font === 'object' ? font : {};
     if (!faceOpened) return input;
     const spec = fontDescriptorFromStyle(input, defaultFamily, defaultSizePx);
-    const requested = firstFontFamilyName(
-      input.family !== undefined ? input.family : input.fontFamily,
-    );
+    const rawFamily = familyListInputOf(input);
+    const requested = firstFontFamilyName(rawFamily !== undefined ? rawFamily : '');
+    if (multiResolver) {
+      const chain = multiResolver.chainFor(rawFamily !== undefined ? rawFamily : spec.family, spec.weight, spec.style);
+      if (chain.length === 0) {
+        if (requested && passThroughUnknownFamily) {
+          if (input.family === requested) return input;
+          return { ...input, family: requested, sizePx: input.sizePx !== undefined ? input.sizePx : spec.sizePx };
+        }
+        if (input.family === defaultFamily) return input;
+        return { ...input, family: defaultFamily, sizePx: input.sizePx !== undefined ? input.sizePx : spec.sizePx };
+      }
+      const chosen = codePoint !== undefined && codePoint !== null
+        ? (multiResolver.pickCovering(chain, codePoint) || chain[0])
+        : chain[0];
+      const inputWeight = input.weight !== undefined && input.weight !== null ? Number(input.weight) : 400;
+      const inputStyle = typeof input.style === 'string' && input.style ? input.style.toLowerCase() : 'normal';
+      if (input.family === chosen.family && inputWeight === chosen.weight && inputStyle === chosen.style) {
+        return input;
+      }
+      return {
+        ...input,
+        family: chosen.family,
+        weight: chosen.weight,
+        style: chosen.style,
+        sizePx: input.sizePx !== undefined ? input.sizePx : spec.sizePx,
+      };
+    }
     let family;
     if (requested && hasRegisteredFamily(requested)) family = requested;
     else if (requested && passThroughUnknownFamily) family = requested;
@@ -233,6 +402,41 @@ export function createAssemblyFontEngine(options = {}) {
     && typeof options.metricsProvider.getAdvance === 'function'
     && typeof options.metricsProvider.getMetrics === 'function') {
     metricsProvider = options.metricsProvider;
+  } else if (multiResolver) {
+    metricsProvider = {
+      hasKerning: true,
+      getAdvance(face, codePoint) {
+        const { spec, chain } = multiChainFor(face);
+        const cp = normalizeFaceCodePoint(codePoint);
+        const chosen = (cp !== null ? multiResolver.pickCovering(chain, cp) : null) || chain[0] || null;
+        if (!chosen) return shaper.getAdvance(resolveFaceSpec(face), codePoint);
+        return shaper.getAdvance(multiResolver.descriptorOf(chosen, spec.sizePx), codePoint);
+      },
+      getKern(face, leftCodePoint, rightCodePoint) {
+        if (typeof shaper.getKern !== 'function') return 0;
+        const { spec, chain } = multiChainFor(face);
+        if (chain.length === 0) {
+          const k = shaper.getKern(resolveFaceSpec(face), leftCodePoint, rightCodePoint);
+          return Number.isFinite(k) ? k : 0;
+        }
+        const leftCp = normalizeFaceCodePoint(leftCodePoint);
+        const rightCp = normalizeFaceCodePoint(rightCodePoint);
+        const leftFace = (leftCp !== null ? multiResolver.pickCovering(chain, leftCp) : null) || chain[0];
+        if (rightCp !== null) {
+          const rightFace = multiResolver.pickCovering([leftFace], rightCp);
+          if (rightFace !== leftFace) return 0;
+        }
+        const k = shaper.getKern(multiResolver.descriptorOf(leftFace, spec.sizePx), leftCodePoint, rightCodePoint);
+        return Number.isFinite(k) ? k : 0;
+      },
+      getMetrics(face) {
+        const { spec, chain } = multiChainFor(face);
+        const m = chain.length > 0
+          ? shaper.getMetrics(multiResolver.descriptorOf(chain[0], spec.sizePx))
+          : shaper.getMetrics(resolveFaceSpec(face));
+        return m && typeof m === 'object' ? { ...m } : { unitsPerEm: 1000, ascent: defaultSizePx * 0.8, descent: defaultSizePx * 0.2, lineGap: 0 };
+      },
+    };
   } else if (faceOpened) {
     metricsProvider = {
       hasKerning: true,
@@ -293,6 +497,32 @@ export function createAssemblyFontEngine(options = {}) {
     if (fontGate) fontGate();
   }
 
+  // Preserve a full CSS family list on the descriptor handed to air-font's metric reader so the
+  // multi-face metrics provider can resolve per-code-point fallback from direct list calls too.
+  function layoutFontSpec(fontInput) {
+    const spec = fontDescriptorFromStyle(fontInput, defaultFamily, defaultSizePx);
+    if (multiResolver && fontInput && typeof fontInput === 'object') {
+      const raw = familyListInputOf(fontInput);
+      if (typeof raw === 'string') {
+        const trimmed = raw.trim();
+        if (trimmed !== '' && (trimmed.includes(',') || firstFontFamilyName(trimmed) !== spec.family)) {
+          return { ...spec, family: trimmed };
+        }
+      }
+    }
+    return spec;
+  }
+
+  function publicFaceInfo(face) {
+    return {
+      family: face.family,
+      weight: face.weight,
+      style: face.style,
+      faceIndex: face.faceIndex,
+      byteLength: face.bytes.byteLength,
+    };
+  }
+
   const fontEngine = {
     family: defaultFamily,
     fontFamily: defaultFamily,
@@ -300,8 +530,14 @@ export function createAssemblyFontEngine(options = {}) {
     shaper,
     atlas,
     metricsProvider,
+    loadTargets: loadTargets.map((target) => ({ ...target })),
+    faces: multiFace ? multiFace.faces.map(publicFaceInfo) : [],
+    fallbackFamilies: multiFace ? multiFace.fallbackFamilies.slice() : [],
     get faceOpened() {
       return faceOpened;
+    },
+    get multiFace() {
+      return Boolean(multiResolver);
     },
     hasRegisteredFamily,
     resolveFaceSpec,
@@ -313,7 +549,7 @@ export function createAssemblyFontEngine(options = {}) {
       assertAlive();
       assertFontReady();
       const opts = options && typeof options === 'object' ? options : {};
-      const font = fontDescriptorFromStyle(opts.font, defaultFamily, defaultSizePx);
+      const font = layoutFontSpec(opts.font);
       const metrics = opts.metricsProvider && typeof opts.metricsProvider === 'object'
         ? opts.metricsProvider
         : metricsProvider;
@@ -327,11 +563,12 @@ export function createAssemblyFontEngine(options = {}) {
       assertFontReady();
       const raw = text === null || text === undefined ? '' : String(text);
       const s = style && typeof style === 'object' ? style : {};
-      const font = fontDescriptorFromStyle(s, defaultFamily, defaultSizePx);
+      const font = layoutFontSpec(s);
+      const fontSizePx = fontDescriptorFromStyle(s, defaultFamily, defaultSizePx).sizePx;
       const rawLineHeight = Number(s.lineHeight);
       const lineHeightPx = Number.isFinite(rawLineHeight) && rawLineHeight > 0
         ? rawLineHeight
-        : font.sizePx * 1.2;
+        : fontSizePx * 1.2;
       const letterSpacing = Number(s.letterSpacing);
       const opts = {
         text: raw,
@@ -380,6 +617,11 @@ export function createAssemblyFontEngine(options = {}) {
         glyphCount: atlasStats ? atlasStats.glyphCount : 0,
         atlas: atlasStats,
         atlasGeneration: atlasTracker ? atlasTracker.generation : 0,
+        faces: multiFace ? multiFace.faces.map(publicFaceInfo) : [],
+        fallbackFamilies: multiFace ? multiFace.fallbackFamilies.slice() : [],
+        fontStack: multiResolver
+          ? { faceCount: multiResolver.size, defaultChain: multiResolver.defaultChainNames.slice(), perCodePointFallback: true }
+          : null,
       };
     },
     dispose() {

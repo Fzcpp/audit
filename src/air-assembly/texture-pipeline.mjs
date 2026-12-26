@@ -20,7 +20,12 @@
  *     re-hashes those pages and re-uploads only pages whose pixels actually changed;
  *   - unchanged pages (and unchanged frames) are never re-uploaded;
  *   - `sync` returns `{ textureUploads, textures }` where `textures(page)` resolves a texture handle
- *     for the WebGL2 renderer's page bindings (glyph pages first, then injected external textures);
+ *     for the WebGL2 renderer's page bindings (glyph pages first, then decoded image textures
+ *     registered through `createImageTexture`, then injected external textures);
+ *   - decoded image textures (`createImageTexture({ page, width, height, source|data, filter, wrap })`)
+ *     live in a reserved page-id space (air-assembly image resources start at 65536) and are
+ *     created eagerly by the assembly image loader rather than on `sync`; they are never mixed
+ *     with glyph page entries and are released on `destroyAll()` / `dispose()`;
  *   - `plan` is inspected only for accounting; GL textures for gradients are owned by air-render.
  *
  * Pure JS: GL context and optional external handles are injected; no host globals are touched.
@@ -148,9 +153,11 @@ export function createAssemblyTexturePipeline(options = {}) {
   }
 
   const entries = new Map();
+  const imageEntries = new Map();
   let frameUploads = 0;
   let totalUploads = 0;
   let hashCalls = 0;
+  let imageUploads = 0;
   let disposed = false;
 
   function releaseEntry(entry) {
@@ -336,7 +343,92 @@ export function createAssemblyTexturePipeline(options = {}) {
         return null;
       }
     }
+    const imageEntry = imageEntries.get(page);
+    if (imageEntry) {
+      try {
+        return manager.getTextureHandle(imageEntry.texId);
+      } catch (_imageHandleError) {
+        return null;
+      }
+    }
     return lookupExternal(externalTextures, page);
+  }
+
+  /**
+   * Create (or return) the GL texture for a decoded image resource in the reserved image page-id
+   * space. `source` is an uploadable decoded image handle (ImageBitmap / canvas / image element);
+   * `data` is an optional tightly packed RGBA8 pixel buffer.
+   */
+  function createImageTexture(spec = {}) {
+    if (disposed) {
+      throw airAssemblyError(AIR_ASSEMBLY_ERROR.INVALID_OPTIONS, 'createAssemblyTexturePipeline: pipeline has been disposed');
+    }
+    if (!spec || typeof spec !== 'object') {
+      throw airAssemblyError(AIR_ASSEMBLY_ERROR.INVALID_OPTIONS, 'createAssemblyTexturePipeline: createImageTexture requires a descriptor object');
+    }
+    const page = spec.page;
+    if (!Number.isInteger(page) || page < 0) {
+      throw airAssemblyError(
+        AIR_ASSEMBLY_ERROR.INVALID_OPTIONS,
+        `createAssemblyTexturePipeline: image page must be a non-negative integer, got ${String(page)}`,
+      );
+    }
+    if (entries.has(page)) {
+      throw airAssemblyError(
+        AIR_ASSEMBLY_ERROR.INVALID_OPTIONS,
+        `createAssemblyTexturePipeline: image page ${page} collides with a glyph atlas page`,
+      );
+    }
+    const existing = imageEntries.get(page);
+    if (existing) return existing;
+    const width = Number(spec.width);
+    const height = Number(spec.height);
+    if (!Number.isInteger(width) || width <= 0 || !Number.isInteger(height) || height <= 0) {
+      throw airAssemblyError(
+        AIR_ASSEMBLY_ERROR.INVALID_OPTIONS,
+        `createAssemblyTexturePipeline: image dimensions must be positive integers, got ${String(spec.width)}x${String(spec.height)}`,
+      );
+    }
+    const hasSource = spec.source !== undefined && spec.source !== null;
+    const hasData = spec.data !== undefined && spec.data !== null;
+    if (!hasSource && !hasData) {
+      throw airAssemblyError(
+        AIR_ASSEMBLY_ERROR.INVALID_OPTIONS,
+        'createAssemblyTexturePipeline: createImageTexture requires source (decoded image) or data (RGBA8 pixels)',
+      );
+    }
+    const filter = spec.filter === 'nearest' ? 'nearest' : 'linear';
+    const wrap = spec.wrap === 'repeat' ? 'repeat' : 'clamp';
+    const createOptions = {
+      width,
+      height,
+      format: 'rgba8',
+      filter,
+      wrap,
+      ...(hasData ? { data: spec.data } : { source: spec.source }),
+    };
+    let texId;
+    try {
+      texId = manager.createTexture(createOptions);
+    } catch (err) {
+      throw airAssemblyError(
+        AIR_ASSEMBLY_ERROR.TEXTURE_MANAGER_FAILED,
+        `createAssemblyTexturePipeline: image createTexture failed for page ${page} (${width}x${height} rgba8): ${errorMessage(err)}`,
+        { cause: err },
+      );
+    }
+    const entry = {
+      texId,
+      page,
+      width,
+      height,
+      filter,
+      wrap,
+      src: typeof spec.src === 'string' ? spec.src : null,
+    };
+    imageEntries.set(page, entry);
+    imageUploads += 1;
+    return entry;
   }
 
   function texturesFor(page) {
@@ -357,6 +449,7 @@ export function createAssemblyTexturePipeline(options = {}) {
     textures: texturesFor,
     sync,
     upload: sync,
+    createImageTexture,
     getStats() {
       const managerStats = typeof manager.getStats === 'function' ? manager.getStats() : null;
       return {
@@ -365,6 +458,9 @@ export function createAssemblyTexturePipeline(options = {}) {
         frameGlyphUploads: frameUploads,
         contentHashes: hashCalls,
         atlasGeneration: atlasTracker ? atlasTracker.generation : 0,
+        imageTextures: imageEntries.size,
+        imageUploads,
+        imagePages: Array.from(imageEntries.keys()).sort((a, b) => a - b),
         manager: managerStats,
       };
     },
@@ -383,6 +479,8 @@ export function createAssemblyTexturePipeline(options = {}) {
     destroyAll() {
       for (const entry of entries.values()) releaseEntry(entry);
       entries.clear();
+      for (const entry of imageEntries.values()) releaseEntry(entry);
+      imageEntries.clear();
       if (typeof manager.destroyAll === 'function') {
         try {
           manager.destroyAll();

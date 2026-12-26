@@ -46,3 +46,13 @@ export {
   IDENTITY_COLOR_MATRIX,
   IDENTITY_COLOR_OFFSET,
 } from './filters.mjs';
+
+export {
+  createBackdropBlurPass,
+  createBackdropBlurPassError,
+  BACKDROP_BLUR_ERROR_CODES,
+  BACKDROP_BLUR_PASS_ORDER,
+  collectBackdropBlurItems,
+  computeBackdropBlurRegion,
+  isBackdropBlurItem,
+} from './backdrop-blur-pass.mjs';
