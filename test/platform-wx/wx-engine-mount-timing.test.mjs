@@ -1,6 +1,8 @@
 // M431: wx 引擎每款分包游戏 mount 计时与结构化日志单测（L1-static-host-shim 口径）。
 // 覆盖：注入 fake clock 的段计时与 syncMs 对账、缺失字段保持 null 不伪造 0、
-// frameMs 恒 null + not-measured、wasm 增量编译 trace hook（有/无/非法）、
+// frameMs 在没有 renderer 时恒 null + not-measured（M450 扩展 FRAME_MS_STATUS 增加
+// measured 并新增 RENDERER_STATUS；renderer 接线与实测 frameMs 由
+// wx-renderer-timing-integration.test.mjs 覆盖）、wasm 增量编译 trace hook（有/无/非法）、
 // 异常/非法输入 fail-closed（不抛未控错误、不输出成功形状日志）、日志稳定格式、
 // 非数字/负值/非整数/非法 token 拒绝、wrapMount 绑定与 overrides、默认 clock。
 // 纯 Node 单测，不启动模拟器/浏览器、不占锁、不改其他 wx 文件。
@@ -17,6 +19,7 @@ import {
   MOUNT_TIMING_MS_FIELDS,
   MOUNT_TIMING_OPTIONAL_FIELDS,
   MOUNT_TIMING_STAGES,
+  RENDERER_STATUS,
   WASM_COMPILE_TRACE_STATUS,
   WX_ENGINE_MOUNT_TIMING_EVIDENCE_LAYER,
   WX_ENGINE_MOUNT_TIMING_SCHEMA_VERSION,
@@ -168,9 +171,13 @@ test('module constants, stage/metric maps and zero node: imports (pure JS source
   assert.equal(WX_ENGINE_MOUNT_TIMING_SCHEMA_VERSION, 'audit-wx-engine-mount-timing/1');
   assert.equal(WX_ENGINE_MOUNT_TIMING_EVIDENCE_LAYER, 'L1-static-host-shim');
   assert.equal(MOUNT_TIMING_LOG_PREFIX, '[audit-wx-engine]');
-  assert.deepEqual(FRAME_MS_STATUS, { NOT_MEASURED: 'not-measured' });
+  // M450 minimal update: FRAME_MS_STATUS gains MEASURED so renderer-wired mounts can
+  // report measured frameMs; absent renderer still resolves to NOT_MEASURED/not-wired.
+  assert.deepEqual(FRAME_MS_STATUS, { MEASURED: 'measured', NOT_MEASURED: 'not-measured' });
+  assert.deepEqual(RENDERER_STATUS, { NOT_WIRED: 'not-wired', WIRED: 'wired' });
   assert.deepEqual(WASM_COMPILE_TRACE_STATUS, { NOT_AVAILABLE: 'not-available', MEASURED: 'measured' });
   assert.ok(Object.isFrozen(FRAME_MS_STATUS));
+  assert.ok(Object.isFrozen(RENDERER_STATUS));
   assert.ok(Object.isFrozen(WASM_COMPILE_TRACE_STATUS));
   assert.ok(Object.isFrozen(MOUNT_TIMING_STAGES));
   assert.deepEqual(

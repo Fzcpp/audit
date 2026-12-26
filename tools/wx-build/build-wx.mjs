@@ -32,6 +32,11 @@
 //   分包 games/<id>/game.js 工厂额外导出带计时的 mount 入口（mount / createGame），
 //   经共享 bundle 的 M431 withMountTiming 输出 [audit-wx-engine] mount game=<id>
 //   ... 行，缺失/异常 timing API fail-closed；无 bundle 时分包入口保持不变。
+//   M450：子包 factory / createGame 的 timing 选项额外接受可选 renderer（M442
+//   wx-mount-renderer 或等价 { renderFrame } 对象）并透传 withMountTiming 测得
+//   frameMs（frameMsStatus=measured/renderer=wired）；renderer 缺省时 frameMs
+//   仍为 null/not-measured/not-wired；renderer 抛错/非法与伪造 frameMs 一律
+//   fail-closed；无 engine bundle 输出仍与 M288/M425 逐字节一致。
 // - 构建完成后以 fail 级语义调用既有 wx-package-gate
 //   （runPackageGate）核验产物目录：任一硬门失败即以非零退出码结束
 //   （docs/07 §2.1/§2.2/§9.4 第 2 条，绝不 warn 放行）。
@@ -683,11 +688,14 @@ export function launcherGameJs(plan) {
 // M444：带 engine bundle 的子包 game.js 工厂除保持 M425 的惰性 require 与
 // { gameId, engine } 形状外，还暴露带计时的 mount 入口：api.mount(mountFn, options)
 // 与 api.createGame(gameOptions).mount(mountFn, options) 通过共享引擎 bundle 导出的
-// M431 withMountTiming({ gameId, gen, clock, log, mount, compileTrace }) 包裹游戏同步
-// mount，把 "[audit-wx-engine] mount game=<id> ... syncMs=<n> frameMs=null ..." 分段
-// 日志输出到 console（成功走 console.log、失败走 console.error）；无 renderer 时
-// frameMs 仍为 null/not-measured。gameId 固定为该分包 id；缺失/异常 timing API、
-// 非法 options、withMountTiming 抛错/返回非对象或 thenable 一律 fail-closed 返回
+// M431 withMountTiming({ gameId, gen, clock, log, mount, compileTrace, renderer })
+// 包裹游戏同步 mount，把 "[audit-wx-engine] mount game=<id> ... syncMs=<n> frameMs=... ..."
+// 分段日志输出到 console（成功走 console.log、失败走 console.error）；M450 起
+// 可选 renderer 透传 withMountTiming：成功调用 renderFrame 时 frameMs 为注入 clock
+// 实测值、frameMsStatus=measured、renderer=wired；无 renderer 时 frameMs 仍为
+// null/not-measured/not-wired。gameId 固定为该分包 id；缺失/异常 timing API、
+// 非法 options、withMountTiming 抛错/返回非对象或 thenable、record 的 frameMs
+// 状态自相矛盾（伪造 measured/not-measured）一律 fail-closed 返回
 // { ok:false, status:'failed', ... } 并输出 "mount failed ..." 行，绝不伪造 ok 行、
 // 不调用 mount 回调。工厂顶层仍不 require、不创建 canvas/GL/rAF。无 engine bundle
 // 时 subpackageGameJs 输出与 M288/M425 完全一致。
@@ -713,10 +721,12 @@ function subpackageGameJs(gameId, hasEngineBundle) {
 // the factory exposes mount(...)/createGame(...).mount(...) which wraps the game's
 // synchronous mount callback with the subpackage gameId and emits the
 // [audit-wx-engine] mount game=<id> ... syncMs/stage log line to console.
-// frameMs stays null (no renderer wired); missing/abnormal timing APIs fail closed
-// with ok:false and a "mount failed" line, never a misleading ok line. Throwing
-// accessors on the caller's options or on the timing outcome also fail closed:
-// the guard never throws a raw exception out of mount.
+// M450: optional renderer option is forwarded to withMountTiming; when it provides
+// renderFrame the record carries measured frameMs/frameMsStatus=measured/renderer=wired,
+// otherwise frameMs stays null/not-measured/not-wired. Missing/abnormal timing APIs,
+// forged or inconsistent frameMs records fail closed with ok:false and a "mount failed"
+// line, never a misleading ok line. Throwing accessors on the caller's options or on
+// the timing outcome also fail closed: the guard never throws a raw exception out of mount.
 module.exports = function startAuditWxSubpackage(factoryOptions) {
   var engine = require('../../shared/audit-engine.js');
   var GAME_ID = ${JSON.stringify(gameId)};
@@ -724,7 +734,7 @@ module.exports = function startAuditWxSubpackage(factoryOptions) {
   var MOUNT_LOG_SUCCESS_PREFIX = ENGINE_LOG_PREFIX + ' mount game=';
   var MOUNT_TIMING_SCHEMA_VERSION = 'audit-wx-engine-mount-timing/1';
   var MOUNT_TIMING_EVIDENCE_LAYER = 'L1-static-host-shim';
-  var ALLOWED_OPTION_KEYS = ['gen', 'clock', 'log', 'compileTrace'];
+  var ALLOWED_OPTION_KEYS = ['gen', 'clock', 'log', 'compileTrace', 'renderer'];
   var GAME_ID_TOKEN_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
   function isPlainOptions(value) {
     return value !== null && typeof value === 'object' && !Array.isArray(value);
@@ -864,6 +874,22 @@ module.exports = function startAuditWxSubpackage(factoryOptions) {
     }
     return { errorCode: null, errorMessage: null, field: null, options: merged };
   }
+  function frameRecordConsistent(record, logLine) {
+    var frameMs = record.frameMs;
+    if (frameMs === null) {
+      return record.frameMsStatus === 'not-measured'
+        && record.frameMsMeasured === false
+        && record.renderer === 'not-wired'
+        && logLine.indexOf(' frameMs=null frameMsStatus=not-measured ') >= 0;
+    }
+    if (typeof frameMs !== 'number' || !isFinite(frameMs) || frameMs < 0) return false;
+    return record.frameMsStatus === 'measured'
+      && record.frameMsMeasured === true
+      && record.renderer === 'wired'
+      && logLine.indexOf(' frameMs=') >= 0
+      && logLine.indexOf(' frameMs=null ') < 0
+      && logLine.indexOf(' frameMsStatus=measured ') >= 0;
+  }
   function resolveTimingFunction(engineValue) {
     if (engineValue === null || engineValue === undefined) return { fn: null, error: null };
     if (typeof engineValue !== 'object' && typeof engineValue !== 'function') return { fn: null, error: null };
@@ -899,6 +925,7 @@ module.exports = function startAuditWxSubpackage(factoryOptions) {
       if (Object.prototype.hasOwnProperty.call(merged, 'gen')) timingOptions.gen = merged.gen;
       if (Object.prototype.hasOwnProperty.call(merged, 'clock')) timingOptions.clock = merged.clock;
       if (Object.prototype.hasOwnProperty.call(merged, 'compileTrace')) timingOptions.compileTrace = merged.compileTrace;
+      if (Object.prototype.hasOwnProperty.call(merged, 'renderer')) timingOptions.renderer = merged.renderer;
       timingOptions.log = typeof logOption === 'function' ? logOption : (logOption === undefined ? defaultMountLog : logOption);
       var outcome;
       try {
@@ -926,7 +953,8 @@ module.exports = function startAuditWxSubpackage(factoryOptions) {
         if (record === null || typeof record !== 'object' || Array.isArray(record) || typeof outcomeLogLine !== 'string') {
           return failureOutcome('WX_WX_SUBPACKAGE_MOUNT_TIMING_INVALID_RESULT', 'withMountTiming returned a success outcome without a record/logLine', 'mount', logOption);
         }
-        if (outcomeStatus !== 'ok' || record.ok !== true || record.status !== 'ok' || record.gameId !== GAME_ID || record.frameMs !== null
+        if (outcomeStatus !== 'ok' || record.ok !== true || record.status !== 'ok' || record.gameId !== GAME_ID
+          || !frameRecordConsistent(record, outcomeLogLine)
           || typeof record.syncMs !== 'number' || !isFinite(record.syncMs) || record.syncMs < 0
           || outcomeLogLine.indexOf(MOUNT_LOG_SUCCESS_PREFIX + GAME_ID + ' ') !== 0) {
           return failureOutcome('WX_WX_SUBPACKAGE_MOUNT_TIMING_INVALID_RESULT', 'withMountTiming returned an inconsistent success outcome', 'mount', logOption);
@@ -1445,8 +1473,13 @@ export function usageText() {
     'keeps the M288 probe-only path. M444: with an engine bundle the subpackage',
     'entry games/<id>/game.js exports a timed mount entry (mount / createGame)',
     'that calls the shared bundle withMountTiming (M431) for gameId, logging the',
-    'syncMs/stage [audit-wx-engine] mount game=<id> ... line to console',
-    '(frameMs stays null, no renderer wired); a missing/abnormal timing API fails',
+    'syncMs/stage [audit-wx-engine] mount game=<id> ... line to console. M450: the',
+    'timing options (factory, createGame and per-call overrides) also accept an',
+    'optional renderer ({ renderFrame }) forwarded to withMountTiming; a successful',
+    'renderFrame yields measured frameMs/frameMsStatus=measured/renderer=wired and',
+    'the same log line prints frameMs=<n> frameMsStatus=measured, while an absent',
+    'renderer keeps frameMs=null frameMsStatus=not-measured; invalid renderers,',
+    'throwing renderFrame, forged frameMs keys and inconsistent frameMs records fail',
     'closed with ok:false and a mount failed line (never a misleading ok line).',
     '',
     'Output layout (default out/wx-build/, gitignored):',

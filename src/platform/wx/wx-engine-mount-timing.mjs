@@ -1,11 +1,13 @@
 // audit wx 引擎「每款分包游戏 mount 计时与结构化日志」（纯 JS，零 node: 导入，
 // 不启模拟器/浏览器、不占锁、不触碰其他 wx 模块）。
 //
-// 证据层级声明：L1-static-host-shim——本模块只在注入 clock/log 的纯 Node（L1-mock）
-// 环境验证计时、字段归一化、fail-closed 与日志格式契约；L1 通过不等于微信开发者
-// 工具模拟器（L3）或真机 JSVM（L4）结论（docs/07 §8.2）。M423 integration-plan T4
-// 的消费方（引擎 mountGame）负责把真实 normalize/templateCompile/kernelMount/fontOpen
-// 工作包进 timer.stage 与 timer.setMetric；本模块不读取包/不实例化 wasm/不触碰渲染器。
+// 证据层级声明：L1-static-host-shim——本模块只在注入 clock/log/renderer 的纯 Node
+// （L1-mock）环境验证计时、字段归一化、fail-closed 与日志格式契约；L1 通过不等于
+// 微信开发者工具模拟器（L3）或真机 JSVM（L4）结论（docs/07 §8.2）。M423
+// integration-plan T4 的消费方（引擎 mountGame）负责把真实 normalize/
+// templateCompile/kernelMount/fontOpen 工作包进 timer.stage 与 timer.setMetric；
+// M450 起可选 renderer（M442 wx-mount-renderer 或等价对象）接到第一帧渲染计时，
+// 本模块仍不读取包/不实例化 wasm/不创建 canvas/GL。
 //
 // 契约要点（M423 T4、docs/06 §2.4.3、docs/07 §3/§8）：
 // - clock 可注入（函数或 { now() } 对象；未提供时 performance.now → Date.now 降级）。
@@ -15,29 +17,47 @@
 //   auditStepCount、fontOpenMs、boxes、templateCacheKey 仅在调用方实际通过
 //   timer.stage / timer.setMetric 提供时记录；缺失字段保持 null 并在
 //   fieldStatus / unmeasuredFields 显式标 not-measured，绝不伪造 0。
-// - frameMs：本模块未接 renderer，恒为 null + frameMsStatus='not-measured'
-//   （frameMsMeasured=false，renderer='not-wired'），绝不用 0 冒充；首个真实渲染帧
-//   计时留给后续 renderer 任务（T6）。
+// - frameMs（M450）：options.renderer 缺省（undefined/null）时恒为 null +
+//   frameMsStatus='not-measured'（frameMsMeasured=false，renderer='not-wired'），
+//   绝不用 0 冒充；提供 renderer（对象且暴露可调用 renderFrame）时，在 mount 返回后
+//   用同一注入 clock 包住一次 renderer.renderFrame('mount-first-frame') 调用测得
+//   frameMs（round6），置 frameMsStatus='measured'、frameMsMeasured=true、
+//   renderer='wired'、fieldStatus.frameMs='measured'。frameMs 不计入 syncMs
+//   （syncMs 仍是 t0→mount 返回的契约）。renderer 形态非法 → INVALID_OPTIONS
+//   (field=renderer)；renderFrame 抛错 → MOUNT_FAILED (field=renderer)；返回
+//   thenable → ASYNC_MOUNT_UNSUPPORTED；clock 读数失败/非有限/负值/回退沿用
+//   CLOCK_FAILED / INVALID_CLOCK_VALUE / CLOCK_NON_MONOTONIC；任何失败路径
+//   frameMs 保持 null/not-measured/not-wired。frameMs/frameMsHook 覆盖键仍按
+//   未知选项 INVALID_OPTIONS 拒绝，timer.setMetric 也不接受 frameMs（防伪造）。
 // - 增量编译：仅当宿主提供 compileTrace hook 时记录 wasmCompileTrace
 //   { compiledFunctions, compiledBytes }（缺失子项为 null 而非 0）；
 //   未提供 hook 时 wasmCompileTrace=null、wasmCompileTraceStatus='not-available'。
-// - 每次 mount 仅输出一行（成功形状，字段顺序固定）：
+// - 每次 mount 仅输出一行（成功形状，字段顺序固定；有 renderer 时 frameMs 为实测
+//   数值且 frameMsStatus=measured，无 renderer 时保持 frameMs=null：
+//     [audit-wx-engine] mount game=<id> syncMs=<n> frameMs=3 frameMsStatus=measured ...
 //     [audit-wx-engine] mount game=<id> syncMs=<n> frameMs=null frameMsStatus=not-measured ...
 //   失败路径输出不同形状（不含 syncMs= / frameMs= / "ok"，绝不输出 misleading ok）：
 //     [audit-wx-engine] mount failed game=<id|null> code=<CODE> stage=<stage|null> message="..."
-// - 缺失/非法输入、未知选项、clock/log/mount/compileTrace 异常全部 fail-closed：
+// - 缺失/非法输入、未知选项、clock/log/mount/compileTrace/renderer 异常全部 fail-closed：
 //   withMountTiming / wrapMount 不抛未控错误，返回 { ok:false, status:'failed',
 //   record, error:{ code, message, stage, field }, logLine, logged, result:undefined }。
 // - measured 语义：成功路径 measured=true 仅表示 syncMs 与 measuredFields 中列出的
-//   分项为真实 clock/hook 读数；frameMs 始终未测（frameMsMeasured=false、
-//   frameMsStatus='not-measured'），不得把 measured=true 解读为 frameMs 已测。
+//   分项为真实 clock/hook 读数；frameMs 仅在 renderer 提供且 renderFrame 成功时为
+//   真实注入 clock 读数（frameMsStatus='measured'、frameMsMeasured=true、
+//   renderer='wired'），不得把 measured=true 单独解读为 frameMs 已测。
 
 export const WX_ENGINE_MOUNT_TIMING_SCHEMA_VERSION = 'audit-wx-engine-mount-timing/1';
 export const WX_ENGINE_MOUNT_TIMING_EVIDENCE_LAYER = 'L1-static-host-shim';
 export const MOUNT_TIMING_LOG_PREFIX = '[audit-wx-engine]';
 
 export const FRAME_MS_STATUS = Object.freeze({
+  MEASURED: 'measured',
   NOT_MEASURED: 'not-measured',
+});
+
+export const RENDERER_STATUS = Object.freeze({
+  NOT_WIRED: 'not-wired',
+  WIRED: 'wired',
 });
 
 export const WASM_COMPILE_TRACE_STATUS = Object.freeze({
@@ -95,7 +115,7 @@ const SETTABLE_METRIC_FIELDS = Object.freeze([
   'templateCacheKey',
 ]);
 
-const ALLOWED_OPTION_KEYS = Object.freeze(['gameId', 'gen', 'clock', 'log', 'mount', 'compileTrace']);
+const ALLOWED_OPTION_KEYS = Object.freeze(['gameId', 'gen', 'clock', 'log', 'mount', 'compileTrace', 'renderer']);
 const GAME_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
 const CACHE_KEY_RE = /^[A-Za-z0-9][A-Za-z0-9._:#/-]{0,255}$/;
 // stage 名仅当为日志安全 token 时才进入 error/record 与失败日志行；调用方传入的
@@ -394,11 +414,40 @@ function suppressThenableRejection(value) {
   }
 }
 
-function buildFieldStatus(syncMsMeasured, measuredFields) {
+function resolveRenderer(rendererOption, fail) {
+  if (rendererOption === undefined || rendererOption === null) return null;
+  if (!isPlainObject(rendererOption)) {
+    fail(
+      WX_MOUNT_TIMING_ERROR_CODES.INVALID_OPTIONS,
+      `withMountTiming: options.renderer must be an object exposing renderFrame(), got ${describeValue(rendererOption)}`,
+      { field: 'renderer' },
+    );
+  }
+  let renderFrame;
+  try {
+    renderFrame = rendererOption.renderFrame;
+  } catch (e) {
+    fail(
+      WX_MOUNT_TIMING_ERROR_CODES.INVALID_OPTIONS,
+      `withMountTiming: reading options.renderer.renderFrame threw: ${errorMessage(e)}`,
+      { field: 'renderer' },
+    );
+  }
+  if (typeof renderFrame !== 'function') {
+    fail(
+      WX_MOUNT_TIMING_ERROR_CODES.INVALID_OPTIONS,
+      `withMountTiming: options.renderer must expose a callable renderFrame(), got ${describeValue(renderFrame)}`,
+      { field: 'renderer' },
+    );
+  }
+  return { renderer: rendererOption, renderFrame };
+}
+
+function buildFieldStatus(syncMsMeasured, measuredFields, frameMsMeasured) {
   const measured = new Set(measuredFields);
   const status = {};
   status.syncMs = syncMsMeasured ? 'measured' : 'not-measured';
-  status.frameMs = FRAME_MS_STATUS.NOT_MEASURED;
+  status.frameMs = frameMsMeasured ? FRAME_MS_STATUS.MEASURED : FRAME_MS_STATUS.NOT_MEASURED;
   for (const field of MOUNT_TIMING_OPTIONAL_FIELDS) {
     status[field] = measured.has(field) ? 'measured' : 'not-measured';
   }
@@ -420,7 +469,7 @@ function buildBaseRecord(gameId, gen, clockSource) {
     frameMs: null,
     frameMsStatus: FRAME_MS_STATUS.NOT_MEASURED,
     frameMsMeasured: false,
-    renderer: 'not-wired',
+    renderer: RENDERER_STATUS.NOT_WIRED,
     normalizeMs: null,
     templateCompileMs: null,
     templatesCompiled: null,
@@ -434,7 +483,7 @@ function buildBaseRecord(gameId, gen, clockSource) {
     wasmCompileTraceStatus: WASM_COMPILE_TRACE_STATUS.NOT_AVAILABLE,
     measuredFields: [],
     unmeasuredFields: [...MOUNT_TIMING_OPTIONAL_FIELDS],
-    fieldStatus: buildFieldStatus(false, []),
+    fieldStatus: buildFieldStatus(false, [], false),
     error: null,
     logLine: '',
   };
@@ -449,7 +498,7 @@ function formatSuccessLine(record) {
     'mount',
     `game=${record.gameId}`,
     `syncMs=${formatNumber(record.syncMs)}`,
-    'frameMs=null',
+    `frameMs=${formatNumber(record.frameMs)}`,
     `frameMsStatus=${record.frameMsStatus}`,
     `gen=${record.gen === null ? 'null' : record.gen}`,
     `normalizeMs=${formatNumber(record.normalizeMs)}`,
@@ -541,6 +590,8 @@ function errorInfoFromThrown(e, firstFailure, firstFailureInfo, currentStage) {
 //   log          可选，接收单行字符串的函数；缺省 console.log
 //   mount        必填，同步函数 (timer) => result；返回 thenable 一律 fail-closed
 //   compileTrace 可选，同步 hook (ctx) => null|{ compiledFunctions?, compiledBytes? }
+//   renderer     可选（M450），对象且暴露可调用 renderFrame(reason)；mount 返回后用同一
+//                注入 clock 包住一次 renderFrame('mount-first-frame') 调用测得 frameMs
 // timer 提供：
 //   timer.stage('normalize'|'templateCompile'|'kernelMount'|'fontOpen', fn)
 //   timer.setMetric(name, value)  // name ∈ MS 字段 / COUNT 字段 / templateCacheKey
@@ -650,6 +701,8 @@ export function withMountTiming(options) {
         { field: 'compileTrace' },
       );
     }
+
+    const rendererResolution = resolveRenderer(options.renderer, fail);
 
     const readClock = createClockReader(clock, fail);
     const metrics = new Map();
@@ -781,6 +834,49 @@ export function withMountTiming(options) {
       );
     }
 
+    let frameMs = null;
+    let frameMsStatus = FRAME_MS_STATUS.NOT_MEASURED;
+    let rendererStatus = RENDERER_STATUS.NOT_WIRED;
+    if (rendererResolution !== null) {
+      const frameStart = readClock('frame:start');
+      let frameReturn;
+      let frameThrew = false;
+      let frameError = null;
+      try {
+        frameReturn = rendererResolution.renderFrame.call(rendererResolution.renderer, 'mount-first-frame');
+      } catch (e) {
+        frameThrew = true;
+        frameError = e;
+      }
+      if (frameThrew) {
+        fail(
+          WX_MOUNT_TIMING_ERROR_CODES.MOUNT_FAILED,
+          `renderer.renderFrame threw: ${errorMessage(frameError)}`,
+          { field: 'renderer' },
+        );
+      }
+      if (isThenable(frameReturn)) {
+        suppressThenableRejection(frameReturn);
+        fail(
+          WX_MOUNT_TIMING_ERROR_CODES.ASYNC_MOUNT_UNSUPPORTED,
+          'renderer.renderFrame returned a thenable; wx mount timing measures synchronous render calls only',
+          { field: 'renderer' },
+        );
+      }
+      const frameEnd = readClock('frame:end');
+      const frameRaw = frameEnd - frameStart;
+      if (!Number.isFinite(round6(frameRaw))) {
+        fail(
+          WX_MOUNT_TIMING_ERROR_CODES.INVALID_CLOCK_VALUE,
+          `clock delta across renderer.renderFrame must be a finite non-negative number after rounding, got ${describeValue(frameRaw)}`,
+          { field: 'clock' },
+        );
+      }
+      frameMs = normalizeDurationMs('frameMs', frameRaw, fail);
+      frameMsStatus = FRAME_MS_STATUS.MEASURED;
+      rendererStatus = RENDERER_STATUS.WIRED;
+    }
+
     let trace = null;
     let traceStatus = WASM_COMPILE_TRACE_STATUS.NOT_AVAILABLE;
     if (typeof compileTraceOption === 'function') {
@@ -823,6 +919,10 @@ export function withMountTiming(options) {
     record.measured = true;
     record.syncMs = syncMs;
     record.syncMsMeasured = true;
+    record.frameMs = frameMs;
+    record.frameMsStatus = frameMsStatus;
+    record.frameMsMeasured = frameMsStatus === FRAME_MS_STATUS.MEASURED;
+    record.renderer = rendererStatus;
     for (const field of MOUNT_TIMING_MS_FIELDS) {
       if (metrics.has(field)) record[field] = metrics.get(field);
     }
@@ -834,7 +934,7 @@ export function withMountTiming(options) {
     record.wasmCompileTraceStatus = traceStatus;
     record.measuredFields = measuredFields;
     record.unmeasuredFields = unmeasuredFields;
-    record.fieldStatus = buildFieldStatus(true, measuredFields);
+    record.fieldStatus = buildFieldStatus(true, measuredFields, frameMsStatus === FRAME_MS_STATUS.MEASURED);
     record.error = null;
     const successLine = formatSuccessLine(record);
     record.logLine = successLine;
@@ -882,7 +982,7 @@ export function withMountTiming(options) {
 //   const mount = wrapMount((timer) => { ...; return result; }, { gameId, gen, clock, log });
 //   const outcome = mount();               // 或 mount({ gen: 2, clock: nextClock })
 // 每次调用都调用一次 withMountTiming 并输出一行日志；mountFn 收到 timer。
-// overrides 可覆盖 gameId/gen/clock/log/compileTrace（mount 始终为 mountFn）。
+// overrides 可覆盖 gameId/gen/clock/log/compileTrace/renderer（mount 始终为 mountFn）。
 // 任何非法输入（含 mountFn 非函数、options/overrides 非对象）都不抛错，返回 fail-closed 结果。
 export function wrapMount(mountFn, options = {}) {
   const boundOptions = options === undefined ? {} : options;

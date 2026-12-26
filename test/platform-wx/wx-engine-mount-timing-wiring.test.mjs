@@ -9,6 +9,11 @@
 // malformed withMountTiming results and invalid options fail closed with ok:false
 // and a mount failed line (never a misleading ok line); without an engine bundle
 // the subpackage entry stays byte-identical to M288/M425.
+// M450 additions: engine-entry also passes through M442 wx-mount-renderer exports
+// and RENDERER_STATUS; generated factory mount/createGame/overrides accept an
+// optional renderer forwarded to withMountTiming (measured frameMs/wired accepted
+// with consistent log line), while forged/inconsistent frameMs records and
+// frameMs/frameMsHook override keys stay fail-closed.
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
@@ -23,6 +28,7 @@ import { bundleEngine } from '../../tools/wx-build/engine-bundle.mjs';
 import { buildWxPackage } from '../../tools/wx-build/build-wx.mjs';
 import * as engineEntry from '../../tools/wx-build/engine-entry.mjs';
 import * as mountTiming from '../../src/platform/wx/wx-engine-mount-timing.mjs';
+import * as mountRenderer from '../../src/platform/wx/wx-mount-renderer.mjs';
 
 const AUDIT_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
 const ENGINE_ENTRY_PATH = path.join(AUDIT_ROOT, 'tools', 'wx-build', 'engine-entry.mjs');
@@ -38,6 +44,7 @@ const MOUNT_TIMING_EXPORT_NAMES = [
   'WX_ENGINE_MOUNT_TIMING_EVIDENCE_LAYER',
   'MOUNT_TIMING_LOG_PREFIX',
   'FRAME_MS_STATUS',
+  'RENDERER_STATUS',
   'WASM_COMPILE_TRACE_STATUS',
   'MOUNT_TIMING_STAGES',
   'MOUNT_TIMING_MS_FIELDS',
@@ -45,6 +52,17 @@ const MOUNT_TIMING_EXPORT_NAMES = [
   'MOUNT_TIMING_OPTIONAL_FIELDS',
   'WX_MOUNT_TIMING_ERROR_CODES',
   'WxEngineMountTimingError',
+];
+
+const MOUNT_RENDERER_EXPORT_NAMES = [
+  'WX_MOUNT_RENDERER_SCHEMA_VERSION',
+  'WX_MOUNT_RENDERER_EVIDENCE_LAYER',
+  'WX_MOUNT_RENDERER_BACKEND',
+  'WX_MOUNT_RENDERER_ERROR_CODES',
+  'WxMountRendererError',
+  'createWxMountRenderer',
+  'inspectWxDrawPlan',
+  'freshWxFrameRecord',
 ];
 
 function withTempDir(prefix, fn) {
@@ -201,6 +219,14 @@ test('M444 engine-entry re-exports the M431 mount timing API and stays zero-node
   assert.equal(typeof engineEntry.wrapMount, 'function');
   assert.equal(engineEntry.mountTiming.withMountTiming, mountTiming.withMountTiming);
   assert.equal(engineEntry.mountTiming.wrapMount, mountTiming.wrapMount);
+  assert.equal(engineEntry.RENDERER_STATUS.WIRED, 'wired');
+  assert.equal(engineEntry.FRAME_MS_STATUS.MEASURED, 'measured');
+  for (const name of MOUNT_RENDERER_EXPORT_NAMES) {
+    assert.ok(Object.prototype.hasOwnProperty.call(engineEntry, name), `M450: engine-entry must pass through ${name}`);
+    assert.equal(engineEntry[name], mountRenderer[name], `M450: engine-entry ${name} must be the M442 binding`);
+    assert.equal(engineEntry.mountRenderer[name], mountRenderer[name], `M450: mountRenderer namespace must expose ${name}`);
+  }
+  assert.equal(engineEntry.mountRenderer.createWxMountRenderer, mountRenderer.createWxMountRenderer);
 
   const entrySrc = fs.readFileSync(ENGINE_ENTRY_PATH, 'utf8');
   const timingSrc = fs.readFileSync(MOUNT_TIMING_PATH, 'utf8');
@@ -222,8 +248,16 @@ test('M444 engine-entry re-exports the M431 mount timing API and stays zero-node
   assert.equal(ex.WX_ENGINE_MOUNT_TIMING_SCHEMA_VERSION, mountTiming.WX_ENGINE_MOUNT_TIMING_SCHEMA_VERSION);
   assert.equal(ex.MOUNT_TIMING_LOG_PREFIX, mountTiming.MOUNT_TIMING_LOG_PREFIX);
   assert.equal(ex.FRAME_MS_STATUS.NOT_MEASURED, 'not-measured');
+  assert.equal(ex.FRAME_MS_STATUS.MEASURED, 'measured');
+  assert.equal(ex.RENDERER_STATUS.NOT_WIRED, 'not-wired');
+  assert.equal(ex.RENDERER_STATUS.WIRED, 'wired');
   assert.equal(typeof ex.withMountTiming, 'function');
   assert.equal(typeof ex.wrapMount, 'function');
+  assert.equal(typeof ex.createWxMountRenderer, 'function');
+  assert.equal(ex.mountRenderer.createWxMountRenderer, ex.createWxMountRenderer);
+  for (const name of MOUNT_RENDERER_EXPORT_NAMES) {
+    assert.ok(Object.prototype.hasOwnProperty.call(ex, name), `M450: bundle export missing: ${name}`);
+  }
 });
 
 test('M444 real engine bundle vm executes withMountTiming/wrapMount with fake clock and frameMs null', () => {
@@ -745,4 +779,223 @@ test('M444 launcher stays M437 boot prewarm wired and without engine bundle beha
     assert.deepEqual(Object.keys(started), ['gameId']);
     assert.equal(started.gameId, 'audit-smoke');
   });
+});
+
+test('M450 generated subpackage factory forwards renderer to withMountTiming and accepts measured frameMs', () => {
+  const fixture = getRealSubpackageFixture();
+  const capture = createConsoleCapture();
+  const { factory } = loadSubpackageModule(fixture.subpackageSrc, () => fixture.engineExports, capture.console);
+  const sub = factory();
+
+  function makeRenderer(label) {
+    const calls = [];
+    return {
+      label,
+      calls,
+      renderFrame(...args) {
+        calls.push({ args, receiver: this });
+        return { frameMs: 999, frameMsStatus: 'measured' };
+      },
+    };
+  }
+
+  const rendererA = makeRenderer('A');
+  const sink = makeLogSink();
+  const outcome = sub.mount((timer) => {
+    timer.stage('normalize', () => 'n');
+    return { mounted: true };
+  }, { clock: sequenceClock([10, 11, 13, 16, 17, 21]), log: sink, renderer: rendererA });
+  assert.equal(outcome.ok, true);
+  assert.equal(outcome.status, 'ok');
+  assert.equal(outcome.error, null);
+  const record = outcome.record;
+  assert.equal(record.gameId, 'audit-smoke');
+  assert.equal(record.syncMs, 6);
+  assert.equal(record.normalizeMs, 2);
+  assert.equal(record.frameMs, 4);
+  assert.equal(record.frameMsStatus, 'measured');
+  assert.equal(record.frameMsMeasured, true);
+  assert.equal(record.renderer, 'wired');
+  assert.equal(record.fieldStatus.frameMs, 'measured');
+  assert.equal(rendererA.calls.length, 1);
+  assert.equal(rendererA.calls[0].receiver, rendererA);
+  assert.deepEqual(rendererA.calls[0].args, ['mount-first-frame']);
+  assert.equal(sink.lines.length, 1);
+  assert.equal(outcome.logLine, sink.lines[0]);
+  assert.equal(
+    outcome.logLine,
+    '[audit-wx-engine] mount game=audit-smoke syncMs=6 frameMs=4 frameMsStatus=measured gen=null normalizeMs=2 templateCompileMs=null templatesCompiled=null templatesReused=null kernelMountMs=null auditStepCount=null fontOpenMs=null boxes=null templateCacheKey=null wasmCompileTraceStatus=not-available wasmCompiledFunctions=null wasmCompiledBytes=null clock=injected',
+  );
+  assert.equal(outcome.logLine.includes('frameMs=0'), false);
+  assert.deepEqual(capture.events, [], 'custom log option must not double-log to console');
+
+  // createGame binds renderer as base option; per-call override swaps renderer.
+  const rendererB = makeRenderer('B');
+  const rendererC = makeRenderer('C');
+  const sink2 = makeLogSink();
+  const game = sub.createGame({ renderer: rendererB, clock: sequenceClock([0, 1, 2, 5]), log: sink2 });
+  const g1 = game.mount(() => 'game1');
+  assert.equal(g1.ok, true);
+  assert.equal(g1.record.syncMs, 1);
+  assert.equal(g1.record.frameMs, 3);
+  assert.equal(g1.record.frameMsStatus, 'measured');
+  assert.equal(g1.record.renderer, 'wired');
+  assert.equal(rendererB.calls.length, 1);
+  const sink3 = makeLogSink();
+  const g2 = game.mount(() => 'game2', { clock: sequenceClock([10, 11, 12, 14]), log: sink3, renderer: rendererC });
+  assert.equal(g2.ok, true);
+  assert.equal(g2.record.syncMs, 1);
+  assert.equal(g2.record.frameMs, 2);
+  assert.equal(g2.record.renderer, 'wired');
+  assert.equal(rendererB.calls.length, 1, 'bound renderer must not be called when overridden');
+  assert.equal(rendererC.calls.length, 1);
+
+  // Without a renderer the same factory keeps legacy null/not-measured/not-wired.
+  const sink4 = makeLogSink();
+  const noRenderer = sub.mount(() => 'plain', { clock: sequenceClock([30, 31]), log: sink4 });
+  assert.equal(noRenderer.ok, true);
+  assert.equal(noRenderer.record.frameMs, null);
+  assert.equal(noRenderer.record.frameMsStatus, 'not-measured');
+  assert.equal(noRenderer.record.frameMsMeasured, false);
+  assert.equal(noRenderer.record.renderer, 'not-wired');
+  assert.ok(noRenderer.logLine.startsWith('[audit-wx-engine] mount game=audit-smoke syncMs=1 frameMs=null frameMsStatus=not-measured '));
+
+  // Default console routing with renderer: measured success line goes to console.log only.
+  const capture2 = createConsoleCapture();
+  const { factory: factory2 } = loadSubpackageModule(fixture.subpackageSrc, () => fixture.engineExports, capture2.console);
+  const defaultOutcome = factory2().mount(() => 'default-renderer', { clock: sequenceClock([20, 21, 25, 26.5]), renderer: makeRenderer('D') });
+  assert.equal(defaultOutcome.ok, true);
+  assert.equal(defaultOutcome.record.frameMs, 1.5);
+  assert.equal(defaultOutcome.record.frameMsStatus, 'measured');
+  assert.equal(defaultOutcome.record.renderer, 'wired');
+  const logEvents = capture2.events.filter((e) => e.level === 'log');
+  const errorEvents = capture2.events.filter((e) => e.level === 'error');
+  assert.equal(errorEvents.length, 0);
+  assert.equal(logEvents.length, 1);
+  assert.match(logEvents[0].text, /^\[audit-wx-engine\] mount game=audit-smoke syncMs=1 frameMs=1\.5 frameMsStatus=measured /);
+  assert.equal(logEvents[0].text, defaultOutcome.logLine);
+});
+
+test('M450 subpackage renderer failures, override keys and forged frameMs records fail closed', () => {
+  const fixture = getRealSubpackageFixture();
+  const capture = createConsoleCapture();
+  const { factory } = loadSubpackageModule(fixture.subpackageSrc, () => fixture.engineExports, capture.console);
+  const sub = factory();
+
+  // 1. renderer.renderFrame throws -> M431 MOUNT_FAILED failure is propagated; no success line.
+  const before1 = capture.events.length;
+  let mountCalls = 0;
+  const thrown = sub.mount(() => {
+    mountCalls += 1;
+    return 'never';
+  }, {
+    clock: sequenceClock([0, 1, 2]),
+    renderer: { renderFrame() { throw new Error('render frame boom'); } },
+  });
+  assert.equal(mountCalls, 1);
+  assertNoMisleadingOk(capture.events.slice(before1), thrown, 'M450 renderer throws');
+  assert.equal(thrown.error.code, 'WX_MOUNT_TIMING_MOUNT_FAILED');
+  assert.equal(thrown.error.field, 'renderer');
+  assert.ok(thrown.error.message.includes('render frame boom'));
+  const errs1 = capture.events.slice(before1).filter((e) => e.level === 'error');
+  assert.equal(errs1.length, 1);
+  assert.match(errs1[0].text, /^\[audit-wx-engine\] mount failed game=audit-smoke code=WX_MOUNT_TIMING_MOUNT_FAILED stage=null message="/);
+
+  // 2. invalid renderer shape -> M431 INVALID_OPTIONS propagated, mount callback never runs.
+  const before2 = capture.events.length;
+  let invalidMountCalls = 0;
+  const invalid = sub.mount(() => {
+    invalidMountCalls += 1;
+    return 'never';
+  }, { clock: sequenceClock([]), renderer: {} });
+  assert.equal(invalidMountCalls, 0);
+  assertNoMisleadingOk(capture.events.slice(before2), invalid, 'M450 invalid renderer');
+  assert.equal(invalid.error.code, 'WX_MOUNT_TIMING_INVALID_OPTIONS');
+  assert.equal(invalid.error.field, 'renderer');
+  assert.equal(capture.events.slice(before2).filter((e) => e.level === 'error').length, 1);
+
+  // 3. frameMs / frameMsHook override keys stay rejected by the generated merge guard.
+  for (const key of ['frameMs', 'frameMsHook']) {
+    const before = capture.events.length;
+    let calls = 0;
+    const outcome = sub.mount(() => {
+      calls += 1;
+      return 'never';
+    }, { [key]: 0, renderer: { renderFrame() { return {}; } } });
+    assert.equal(calls, 0, `${key}: mount callback must not run`);
+    assertNoMisleadingOk(capture.events.slice(before), outcome, `M450 ${key} override`);
+    assert.equal(outcome.error.code, 'WX_WX_SUBPACKAGE_MOUNT_INVALID_OPTIONS');
+    assert.equal(outcome.error.field, key);
+    assert.equal(capture.events.slice(before).filter((e) => e.level === 'error').length, 1);
+    assert.equal(capture.events.slice(before).filter((e) => e.level === 'log').length, 0);
+  }
+
+  // 4. forged/inconsistent frameMs success outcomes from a fake timing API fail closed.
+  const forgedCases = [
+    ['measured frameMs with not-wired renderer', {
+      ok: true, status: 'ok', logLine: '[audit-wx-engine] mount game=audit-smoke syncMs=5 frameMs=3 frameMsStatus=measured gen=null clock=injected',
+      record: { ok: true, status: 'ok', gameId: 'audit-smoke', syncMs: 5, frameMs: 3, frameMsStatus: 'measured', frameMsMeasured: true, renderer: 'not-wired' },
+    }],
+    ['measured frameMs missing frameMsMeasured', {
+      ok: true, status: 'ok', logLine: '[audit-wx-engine] mount game=audit-smoke syncMs=5 frameMs=3 frameMsStatus=measured gen=null clock=injected',
+      record: { ok: true, status: 'ok', gameId: 'audit-smoke', syncMs: 5, frameMs: 3, frameMsStatus: 'measured', renderer: 'wired' },
+    }],
+    ['measured frameMs with frameMs=null log line', {
+      ok: true, status: 'ok', logLine: '[audit-wx-engine] mount game=audit-smoke syncMs=5 frameMs=null frameMsStatus=measured gen=null clock=injected',
+      record: { ok: true, status: 'ok', gameId: 'audit-smoke', syncMs: 5, frameMs: 3, frameMsStatus: 'measured', frameMsMeasured: true, renderer: 'wired' },
+    }],
+    ['null frameMs but measured status', {
+      ok: true, status: 'ok', logLine: '[audit-wx-engine] mount game=audit-smoke syncMs=5 frameMs=null frameMsStatus=not-measured gen=null clock=injected',
+      record: { ok: true, status: 'ok', gameId: 'audit-smoke', syncMs: 5, frameMs: null, frameMsStatus: 'measured', frameMsMeasured: true, renderer: 'wired' },
+    }],
+    ['null frameMs without legacy fields', {
+      ok: true, status: 'ok', logLine: '[audit-wx-engine] mount game=audit-smoke syncMs=5 frameMs=null frameMsStatus=not-measured gen=null clock=injected',
+      record: { ok: true, status: 'ok', gameId: 'audit-smoke', syncMs: 5, frameMs: null },
+    }],
+    ['negative frameMs', {
+      ok: true, status: 'ok', logLine: '[audit-wx-engine] mount game=audit-smoke syncMs=5 frameMs=-1 frameMsStatus=measured gen=null clock=injected',
+      record: { ok: true, status: 'ok', gameId: 'audit-smoke', syncMs: 5, frameMs: -1, frameMsStatus: 'measured', frameMsMeasured: true, renderer: 'wired' },
+    }],
+    ['string frameMs', {
+      ok: true, status: 'ok', logLine: '[audit-wx-engine] mount game=audit-smoke syncMs=5 frameMs=3 frameMsStatus=measured gen=null clock=injected',
+      record: { ok: true, status: 'ok', gameId: 'audit-smoke', syncMs: 5, frameMs: '3', frameMsStatus: 'measured', frameMsMeasured: true, renderer: 'wired' },
+    }],
+    ['measured frameMs with missing frameMsStatus token in log', {
+      ok: true, status: 'ok', logLine: '[audit-wx-engine] mount game=audit-smoke syncMs=5 frameMs=3 gen=null clock=injected',
+      record: { ok: true, status: 'ok', gameId: 'audit-smoke', syncMs: 5, frameMs: 3, frameMsStatus: 'measured', frameMsMeasured: true, renderer: 'wired' },
+    }],
+  ];
+  for (const [label, forged] of forgedCases) {
+    const cap = createConsoleCapture();
+    const { factory: forgeFactory } = loadSubpackageModule(
+      fixture.subpackageSrc,
+      () => ({ withMountTiming() { return forged; } }),
+      cap.console,
+    );
+    const out = forgeFactory().mount(() => 'never');
+    assertNoMisleadingOk(cap.events, out, `M450 ${label}`);
+    assert.equal(out.error.code, 'WX_WX_SUBPACKAGE_MOUNT_TIMING_INVALID_RESULT', `${label}: code`);
+    assert.equal(out.error.message, 'withMountTiming returned an inconsistent success outcome', `${label}: message`);
+    assert.equal(cap.events.filter((e) => e.level === 'log').length, 0);
+    assert.equal(cap.events.filter((e) => e.level === 'error').length, 1);
+  }
+
+  // 5. A consistent measured outcome from a fake timing API is accepted (the guard is not
+  //    blanket-rejecting wired records).
+  const capOk = createConsoleCapture();
+  const wiredOutcome = {
+    ok: true,
+    status: 'ok',
+    logLine: '[audit-wx-engine] mount game=audit-smoke syncMs=5 frameMs=3 frameMsStatus=measured gen=null clock=injected',
+    record: { ok: true, status: 'ok', gameId: 'audit-smoke', syncMs: 5, frameMs: 3, frameMsStatus: 'measured', frameMsMeasured: true, renderer: 'wired' },
+  };
+  const { factory: okFactory } = loadSubpackageModule(
+    fixture.subpackageSrc,
+    () => ({ withMountTiming() { return wiredOutcome; } }),
+    capOk.console,
+  );
+  const okOut = okFactory().mount(() => 'never');
+  assert.equal(okOut, wiredOutcome);
+  assert.equal(okOut.ok, true);
+  assert.equal(capOk.events.length, 0);
 });
