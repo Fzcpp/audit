@@ -136,7 +136,7 @@ test('⑥ scope guard self-check: isGitPathDirty detects dirty protected files a
   assert.equal(typeof isGitPathDirty(repoRoot, relProbe, 'HEAD'), 'boolean');
 });
 
-test('⑥ own kernel wasm provenance (M267 + M285/r2 + M306-r2 + M314-r2 + M337 + M342 + M351 + M355 + M363 + M375 + M383 + M396 + M408 + M415: 525,973 B) and 0 external imports', () => {
+test('⑥ own kernel wasm provenance (M267 + M285/r2 + M306-r2 + M314-r2 + M337 + M342 + M351 + M355 + M363 + M375 + M383 + M396 + M408 + M415 + M426: 525,926 B) and 0 external imports', () => {
   const bytes = readOwnWasm();
   // M267 pinned artifact: HashMap pre-sizing (audit_abi.rs register_styles /
   // build_full_session) + [profile.release] codegen-units=1, strip=true.
@@ -636,10 +636,34 @@ test('⑥ own kernel wasm provenance (M267 + M285/r2 + M306-r2 + M314-r2 + M337 
   // Touched Liftoff codesize was not re-measured in this task (M401 prototype on the M383
   // base measured 85 -> 76 touched functions / 296,628 -> 263,328 B; touched codesize is
   // not converted to browser latency).
-  assert.equal(bytes.byteLength, 525973, `audit_layout_kernel.wasm size expected 525973, got ${bytes.byteLength}`);
+  // M426 (block_fill cold-branch split per the M405 plan, applied on the M415 base):
+  // semantics-preserving dedup/outlining in layout/block.rs:
+  // - block_fill: own trim() cached once as self_text_empty; is_bfc_root(index) computed
+  //   once as self_bfc_root and reused by absorbs_top + block_fill_tail; inherited floats
+  //   empty fast path skips to_vec via cold clone_float_boxes;
+  // - new #[inline(never)] block_fill_flow_child handles the single in-flow child body
+  //   (anonymous runs, float/clear, inline-level, bare inline, escaping top, collapse,
+  //   nested BFC float handoff, layout_box); the loop reads style_of(kid) once and shares
+  //   kid_style for the display-none/out-of-flow skip;
+  // - new #[inline(never)] block_fill_tail handles trailing anonymous runs and the
+  //   escaped bottom margin; block_fill returns (0, 0) early when first && no trailing
+  //   runs; plus #[inline(never)] clone_float_boxes.
+  // All conditions/output bytes/cache keys unchanged. Artifact 525,973 -> 525,926 B
+  // (-47 B, under the unchanged 584,723 B budget); two fresh offline --locked rebuilds
+  // (separate empty CARGO_TARGET_DIRs) byte-identical sha256 6ffcd596...5ac0a; exports
+  // 23 / imports 0 unchanged. 241-box computeKernelBoxReport hash 8f3ea1b6...fb83
+  // (29 handles, 194 bytes) and 241-row SoA hash 96691f21...cbbd unchanged; M351 45-box
+  // cold fixture and M405 39-box collapse/escaped-bottom/floats/inline-level/bare-inline/
+  // own-text-fallback/mixed-runs fixtures mount + 3 deltas + remount bit-identical to
+  // the M415 base; cargo test --offline --locked 75 passed / 0 failed; new
+  // test/layout-l2-own/m426-block-fill-cold-split.test.mjs. Touched Liftoff codesize
+  // was not re-measured in this task (M405 prototype on the M383 base measured
+  // block_fill 10,052 -> 4,716 B codesize, touched 321,020 -> 315,684 B; touched
+  // codesize is not converted to browser latency).
+  assert.equal(bytes.byteLength, 525926, `audit_layout_kernel.wasm size expected 525926, got ${bytes.byteLength}`);
   assert.ok(bytes.byteLength <= 584723, `wasm size budget 584723 exceeded: ${bytes.byteLength}`);
   const sha = createHash('sha256').update(bytes).digest('hex');
-  assert.equal(sha, 'ca7b037ceca2ab8330c0b81d2c4d7e79bffc5e4c2f14bba6cc3f0fa304da57a2', 'wasm sha256 matches M415 artifact');
+  assert.equal(sha, '6ffcd596a2aa0b062ecc0e339961828bb5218864eb3cad312085d00e9285ac0a', 'wasm sha256 matches M426 artifact');
   assert.ok(statSync(OWN_WASM_PATH).isFile());
 });
 
