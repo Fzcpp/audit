@@ -66,10 +66,10 @@ pub fn length(token: &str) -> Option<f32> {
     }
     if let Some(number) = text.strip_suffix("px") {
         if let Some(value) = fast_int(trim_ws(number)) { return Some(value); }
-        return trim_ws(number).parse::<f32>().ok();
+        return crate::layout::numparse::parse_f32(trim_ws(number)).ok();
     }
     if let Some(value) = fast_int(text) { return Some(value); }
-    text.parse::<f32>().ok()
+    crate::layout::numparse::parse_f32(text).ok()
 }
 
 pub fn px(style: &Value, key: &str) -> f32 {
@@ -285,27 +285,27 @@ fn resolved_single(token: &str, basis: f32, font: f32, ch: f32) -> Option<f32> {
 #[inline(never)]
 fn resolved_single_suffix(text: &str, basis: f32, font: f32, ch: f32) -> Option<f32> {
     if let Some(number) = text.strip_suffix('%') {
-        return number.trim().parse::<f32>().ok().map(|value| basis * value / 100.0);
+        return crate::layout::numparse::parse_f32(number.trim()).ok().map(|value| basis * value / 100.0);
     }
     // rem 必须先于 em 判： "25rem" 也以 em 结尾，先截 em 会得到 "25r" 解析失败返回 0，
     // 于是 min(25rem, 100%) 在内核里恒为 0（盒子头菜单 NAV 宽 0、按钮 0.22px 点不到）。
     if let Some(number) = text.strip_suffix("rem") {
-        return number.trim().parse::<f32>().ok().map(|value| value * 16.0);
+        return crate::layout::numparse::parse_f32(number.trim()).ok().map(|value| value * 16.0);
     }
     if let Some(number) = text.strip_suffix("ch") {
         // chWidth 未注入（旧管线或回退开关）时保持旧语义：不解析，避免把长度误算成 0。
         if ch > 0.0 {
-            return number.trim().parse::<f32>().ok().map(|value| value * ch);
+            return crate::layout::numparse::parse_f32(number.trim()).ok().map(|value| value * ch);
         }
         return None;
     }
     if let Some(number) = text.strip_suffix("em") {
-        return number.trim().parse::<f32>().ok().map(|value| value * font);
+        return crate::layout::numparse::parse_f32(number.trim()).ok().map(|value| value * font);
     }
     length(text)
 }
-/// 常见整数 `12px` / `-4px` 的快速解析；小数/科学计数法仍走 f32::from_str，
-/// 保证与原来逐字节相同的 f32 舍入结果（不能自己做十进制累加）。
+/// 常见整数 `12px` / `-4px` 的快速解析；小数/科学计数法仍走 numparse::parse_f32，
+/// 由 Clinger 快路径/冷 std 回退保证与原来逐字节相同的 f32 舍入结果。
 #[inline]
 fn fast_px(text: &str) -> Option<f32> {
     let bytes = text.as_bytes();

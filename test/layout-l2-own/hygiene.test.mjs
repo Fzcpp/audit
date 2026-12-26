@@ -689,6 +689,35 @@ test('⑥ own kernel wasm budget + structural invariants (M267..M426 provenance;
   // not re-measured in this task (M414 prototype on the M396 base measured touched
   // 116 -> 115 functions / codesize 307,000 -> 302,504 B, cache_store 10,596 ->
   // 8,168 B; touched codesize is not converted to browser latency).
+  // M440 (dec2flt hot-path removal per the M410 plan, Variant A, applied on the
+  // M434 base): new layout/numparse.rs (scan_number + Clinger exact fast paths
+  // for f64/f32 + #[cold] std FromStr fallback) replaces all 22 float
+  // parse::<f32/f64>() sites in style.rs, layout/mod.rs, compiled_style.rs
+  // (fs_parse_number keeps f64 -> `as f32` double rounding for JS parity),
+  // box_model.rs, grid.rs and intrinsic.rs; integer parse::<usize/i64> and
+  // audit_abi u32 parse stay std. Values outside the Clinger domain (overflow,
+  // underflow, subnormals, >19 significant digits, huge exponents, inf/nan and
+  // other alphabetic forms) route to the cold std fallback, so semantics stay
+  // bit-exact with std and dec2flt remains in the binary as a cold fallback
+  // (M410 Variant A; only the hot path stops monomorphizing it).
+  // Artifact 525,702 -> 527,621 B (+1,919 B, under the unchanged 584,723 B
+  // budget); two fresh offline --locked rebuilds (separate empty
+  // CARGO_TARGET_DIRs) byte-identical sha256 da426b5f...1bf5 (full:
+  // da426b5f5bd40a8d7240b8cfa9861431e6fdb89dbd6f45b0b3888bc4144e1bf5);
+  // exports 23 / imports 0 unchanged. 241-box computeKernelBoxReport hash
+  // 8f3ea1b6...fb83 (29 handles, 194 bytes) and 241-row SoA hash 96691f21...cbbd
+  // unchanged; M434 146-box numeric grammar fixture (widths/margins/units/
+  // lineHeight/aspectRatio/lineClamp/grid/inline-block, hash 74a08b51...bb13)
+  // bit-identical to the M434 base; FontSignature f64->f32 parity boundary
+  // suite (76 styles) all mount status=0; cargo test --offline --locked 76
+  // passed / 0 failed (75 + new numparse_matches_std_bit_exact);
+  // test/layout-l2-own/m440-dec2flt-removal.test.mjs (4 tests). Mutation checks:
+  // direct-f32 fs_parse_number fails font-signature parity; trailing-byte
+  // accept fails fixture hash + negative-grammar assertions. Touched Liftoff
+  // codesize was not re-measured in this task (M410 prototype on the M396 base
+  // measured touched 116 -> 116 functions / codesize 307,000 -> 300,688 B,
+  // dec2flt FromStr trio replaced by scan_number/parse_f32/parse_f64; touched
+  // codesize is not converted to browser latency).
   // M429 budget-only policy: no exact size/sha pin. Provenance of the committed
   // dist artifact at the M429 baseline (for reviewers rebuilding in a clean
   // CARGO_TARGET_DIR and comparing against dist directly): 525,926 B,
