@@ -453,16 +453,28 @@
 
 **汇报格式硬规定**：任何涉及微信的结论必须带 `[证据层级: L1-mock | L2-H5插件 | L3-模拟器 | L4-真机]` 前缀标签，并附：构建 SHA、基础库版本、微信客户端版本（L4）、设备型号与 OS 版本（L4）、截图/日志路径、console error 过滤串及结果、未验证项清单。违反分层把 L1/L3 写成「微信真机可用/流畅」的文档，评审一律打回（merge gate / QA 拒绝）。
 
+> **2026-12-26 用户修订注记（正式验收环境与标签）**：正式验收环境改为**微信小游戏平台**——**L4 真机性能为准**（`[L4-真机]`），**L3 微信开发者工具模拟器**作功能/行为佐证且**模拟器数字不作性能门**（`[L3-模拟器]`）；保留 **L1 静态 / L3 / L4** 分层证据与 `[L3-模拟器]`/`[L4-真机]` 标签。本机 Windows Chrome 159 + AMD D3D11 改为**开发期参考/先行预检环境**，不再作最终正式门环境。本节四层表与汇报格式硬规定继续有效、历史口径不回改；性能门口径详见 §8.3.1 与 [06-QUALITY-GATES-AND-MILESTONES.md](06-QUALITY-GATES-AND-MILESTONES.md) §2.4.3、[DECISIONS.md](DECISIONS.md) ADR-025。
+
 ### 8.3 面向 audit M3 的微信平台必验清单（真机与模拟器操作项）
 
 以下事项均为【未证实待验】，必须在对应层级实测闭环（本阶段不启动任何微信工具或浏览器）：
 
 1. **包体与分包（构建脚本静态层 → L3 模拟器确认加载）**：audit 包体检查器对 9 款分包（排除规则与 `switch-lab` 工具页处理保持一致说明）跑 fail 级检查全过；主包实测字节落盘；分包 `game.js` `require("../../shared/...")` 在模拟器解析正常；开发者工具「预览 8M」不勾。
 2. **JSVM 兼容性（L3 初筛 → L4 真机定论）**：游戏内日志确认 `Function`/`eval` 未被调用；`TextEncoder`/`TextDecoder`/`Path2D` 缺失时 IR 解码器与绘制路径零依赖这些原生全局（IR 用 `Uint16Array` UTF-16 码元表与纯 ArrayBuffer 视图直接读取，且全程不在 JS 主线程 `inflate`，详见 §3.4）；`Proxy` 在 IR 热路径为 0 使用；iOS 15 及以下真机（如有条件）或模拟环境验证 Promise 宏任务化不会打乱 IR 挂载/字体加载/分包切换顺序。
-3. **wasm（L3 + L4）**：`.wasm.br` 在目标基础库经 `WXWebAssembly.instantiate("layout_kernel.wasm.br", ...)` 成功实例化；确认 `boot.js` 传入路径无 `?v=` 查询串、无前导 `./` 或 `/` 问题；不请求 http 远程 wasm、不发 `warm-manifest` 请求（`HANDOVER-2026-12-24/06:109` 的错误过滤串已含 `warm-manifest` 与 `RET_NOT_EXISTS`，audit 沿用并加 `loadFont`/`WXWebAssembly`/`only support file type`）。
+3. **wasm（L3 + L4）**：`.wasm.br` 在目标基础库经 `WXWebAssembly.instantiate("layout_kernel.wasm.br", ...)` 成功实例化；确认 `boot.js` 传入路径无 `?v=` 查询串、无前导 `./` 或 `/` 问题；不请求 http 远程 wasm、不发 `warm-manifest` 请求（`HANDOVER-2026-12-24/06:109` 的错误过滤串已含 `warm-manifest` 与 `RET_NOT_EXISTS`，audit 沿用并加 `loadFont`/`WXWebAssembly`/`only support file type`）。**2026-12-26 修订**：最终目标下主包一份 audit 引擎与内核 wasm（`audit_layout_kernel.wasm` / `audit_font_shaper.wasm`），各分包游戏共享同一 JSVM 与同一内核实例，**不得每分包重复打包/实例化 wasm**；boot 阶段允许引擎级零模板内核编译预热（只触发 kernel 函数 Liftoff 编译、不接触任何模板/IR/被测数据），耗时单列 `bootPrewarmMs` 分项且不计入冷挂载门（见 §8.3.1）。
 4. **WebGL 版本矩阵与实例化（L3 + L4，分 GL2 与强制 GL1 两臂）**：GL2 设备确认 iOS 单批实例数限批（起始 ≤32）无闪烁/消失；GL1（含模拟器强制 `__typoraForceWebGL1=true` + 真机 WebGL1 设备）确认 CPU 展开合批 draw call 数达标、画面与 GL2 版像素/盒对拍合格；GL 构造名补丁在真机 `gl.constructor.name`、`instanceof` 两口径同时正确；shared three 上下文直绘图标与深度顺序与单独 three 一致（重点回归 `ELEMENT_ARRAY_BUFFER` 非 null 恢复与 WebGL1 完整顶点属性快照恢复）。
 5. **纹理上传与图片（L4 必验，模拟器测不出 SKIP 忽略）**：真机字形图集连续条带 `texSubImage2D` 局部更新后左上角标志像素与偏移目标字形像素同时正确（无串字/糊字/整图重传尖峰）；`wx.createImage` 分包路径/SVG base64 无 `RET_NOT_EXISTS`；无 WebP 资源混入包内；图片晚到只更新局部纹理槽（`tierCounts`/`slotPatchTexture` 与全屏重烘计数证明无关段零重烘）。
 6. **字体与文本（L3 + L4 双对 Chrome 基准）**：`wx.loadFont` 真实返回非 null family 且画布渲染确为该字体（用子集字形像素特征验证，不只看返回值）；自定义字体 ready 后 `fontEpoch` 递增、受影响文本槽缓存精确失效；无 `fontBoundingBoxAscent` 时行高/ascent 不随文案内容跳动（同一字号切换「gy」「圣水」「123」测行高盒高，变化 = 0）；`tabular-nums`/定宽数字槽连续跳动时槽宽变化 = 0；行高与离线 Chrome DOM 对拍（盒 ≤0.5px 为 IR 目标；在 CJK 回退字体兜底场景如实记录实测行高差并与 §7.4 的 6px 基线对照说明改善）；DOM 探针调用计数在 wx 全程 = 0（无 55–65ms/次的整树 flush）；记录 `wx.getTextLineHeight` 真机单次耗时实测值与返回值，作为后续是否扩大校准使用的依据。
+
+#### 8.3.1 2026-12-26 用户修订：最终目标（微信小游戏合集）与性能门要求
+
+> 用户于 2026-12-26 明确最终产品面向微信小游戏平台，并确认 Liftoff 惰性编译等内核首次编译属引擎级 boot 成本、不同界面/分包游戏共用这一次耗时，应扣除后看冷挂载是否 <20ms。本条是 [06-QUALITY-GATES-AND-MILESTONES.md](06-QUALITY-GATES-AND-MILESTONES.md) §2.4.3 在微信平台约束文档中的对齐注记（单一事实源在 `06` §2.4.3 与 [DECISIONS.md](DECISIONS.md) ADR-025）；**以下均为口径要求，当前 wx 侧【未证实待验】，数值硬门不放宽**：
+
+1. **最终目标 = 微信小游戏合集**：主包一份 audit 引擎与内核 wasm（`audit_layout_kernel.wasm` / `audit_font_shaper.wasm`），各分包游戏**共享同一 JSVM 与同一内核实例**，**不得每分包重复打包/实例化 wasm**（模块缓存与分包生命周期约束见 §3.2–§3.3）。
+2. **允许 boot 阶段引擎级、零模板数据的内核编译预热**：只触发 kernel 函数的 **Liftoff 编译**，不接触任何模板、IR 或被测数据；耗时单列 **`bootPrewarmMs`** 分项（至少拆分 **wasm compile/instantiate、内核编译预热、FontShaper/字体、WebGL/shader、模块加载**），**不计入**每款游戏的冷挂载 ≤20ms 门，但必须与冷挂载读数并列披露。M259 关于 inert/placeholder 预热禁止仅对「模板/被测数据相关」调用维持，引擎级零模板内核编译预热按新裁决允许。
+3. **模板/组件级预热仍一律禁止**：`mountTree`、真实模板的 `audit_step` 工作、style/text 编码、`drawPlan` 构建、池预分配、glyph atlas、模板布局/绘制/字形/纹理预热**都在门内**。
+4. **冷挂载门计时与统计量**：boot 预热完成后**每款分包游戏首次挂载**的保守 **`max(frameMs, syncMs)` ≤20ms**；**若某游戏首次触发尚未编译的 kernel 函数，其增量编译计入该次挂载并披露**。
+5. **正式验收环境 = 微信小游戏平台**：**L4 真机性能为准**（`[L4-真机]`），**L3 微信开发者工具模拟器**作功能/行为佐证且**模拟器数字不作性能门**（`[L3-模拟器]`）；保留 L1 静态 / L3 / L4 分层证据与 `[L3-模拟器]`/`[L4-真机]` 标签（§8.2 分层铁律继续有效）。本机 Windows Chrome 159 + AMD D3D11 改为**开发期参考 / 先行预检环境**，不再作最终正式门环境；历史报告口径不回改，只追加修订注记。
 
 ---
 
@@ -535,19 +547,20 @@
 
 1. **audit 自有 wx 构建与打包链路**（代码放 `audit/tools/` 或 `audit/src/platform/wx/`，不改 `typora-wt-audit` 与 `games/*` 源码）：
    - 静态内联游戏启动代码（遵守 JSVM 禁 `eval`/`new Function`、包内 `.js` 不可 FS 读取的约束，见 §3.1），用 esbuild 编译到 `es2018`（消除 `?.`/`??` 触发开发者工具 ES5/SWC 校验报错，见 §2.3）。
-   - AIR1 二进制以 `.bin`（或非 `.js` 且真机验证 `wx.getFileSystemManager().readFileSync` 可读）扩展名原样入各游戏**分包**（不 `.gz`、不在热路径 `inflate`/`JSON.parse`，见 §3.4）；主包只放共享 IR runtime 启动器、必要的共享 wasm（若仍依赖 `layout_kernel.wasm.br`，走 `WXWebAssembly.instantiate` 包路径字符串，路径**绝不带 `?v=` 查询串**、无前导 `./`/`/`，见 §4）与分包引导代码。
+   - AIR1 二进制以 `.bin`（或非 `.js` 且真机验证 `wx.getFileSystemManager().readFileSync` 可读）扩展名原样入各游戏**分包**（不 `.gz`、不在热路径 `inflate`/`JSON.parse`，见 §3.4）；主包只放共享 IR runtime 启动器、必要的共享 wasm（若仍依赖 `layout_kernel.wasm.br`，走 `WXWebAssembly.instantiate` 包路径字符串，路径**绝不带 `?v=` 查询串**、无前导 `./`/`/`，见 §4）与分包引导代码。**2026-12-26 修订（`06` §2.4.3 / ADR-025）**：最终目标为主包一份 audit 引擎与内核 wasm（`audit_layout_kernel.wasm` / `audit_font_shaper.wasm`），各分包游戏共享同一 JSVM 与同一内核实例，**不得每分包重复打包/实例化 wasm**；boot 阶段允许引擎级零模板数据的内核编译预热，耗时单列 `bootPrewarmMs` 分项且不计入每款分包游戏首次挂载的保守 `max(frameMs, syncMs)` ≤20ms 门。
    - 复用或重写 wx 平台 shim 时落实 §5.2 构造名补丁、§6.3 所有 `wx.createImage` 入口统一过 `resolveLocalImageSrc`（修 `platform/wx.js:242` 旁路）、禁 WebP、SVG 走 `;base64,`、§7 离线 advance/行高表与 `wx.loadFont` 真加载器、`bootToken` 代次守卫与 GL 资源账本（§3.3）。
 2. **分包体积检查必须是 fail 级、绝不能是 warn**（实现独立于 typora `build-collection.mjs` 的 audit 自有检查器，规则即 §2.1–§2.2 的强制落地）：
    - 直接扫描最终构建产物目录的全部文件（解析产物 `game.json` 的 `subpackages` 与各 `root`/`independent`），按「不在任何分包 `root` 下的全部文件」精确计算主包真实字节（修掉 `:638` 只加 4 个文件 + `lobby/` 的漏算），同时计算每个分包与总和字节并输出 Top-20 最大文件清单。
    - **硬 fail（超限立即 `process.exitCode = 1`、非零退出，先完整打印报告再退出，绝不 `process.exit` 提前丢报告）**：主包 **>4MiB**（自检警戒线 ≤3.8MiB 同步告警/提示余量）、主包+分包总和 **>30MiB**、独立分包 **>4MiB**；普通分包官方虽不限大小，但 **audit 自加严工程预算单普通分包 >4MiB 默认也 fail**（确需豁免必须事先由 Chief/用户在 [DECISIONS.md](DECISIONS.md) 记录 ADR 理由，不允许运行时 CLI 参数随手绕过）。开发者工具「预览时主包/分包上限调为 8M」必须保持不勾（§2.2）。
    - 构建脚本与体积检查器纳入 `audit` 自己的 `package.json` 脚本与 CI/验收命令，退出码非 0 即判任务失败；不允许「构建成功退出码 0 + 日志里一行 warn」交付。
 3. **证据分层验收（对齐 §8.2、§8.3 与 [06-QUALITY-GATES-AND-MILESTONES.md](06-QUALITY-GATES-AND-MILESTONES.md) §8 M3 行）**：
-   - 先做纯 Node 容器 round-trip（编译器 M37 产物 → loader M27 读取）与纯数据环境缺 `TextEncoder`/`TextDecoder` 模拟测试（临时屏蔽全局后跑 `src/ir/` 与 loader），再做 audit 自有 L1 浏览器 mock 冒烟（明确只标 `[证据层级: L1-mock]`），随后进 L3 微信开发者工具模拟器验分包加载、`WXWebAssembly`、`wx.loadFont`、纹理与强制 WebGL1 CPU 展开，最后交 **L4 用户真机亲验**。每一层只写该层已发生的结论，未验层一律标【未证实待验】。
+   - 先做纯 Node 容器 round-trip（编译器 M37 产物 → loader M27 读取）与纯数据环境缺 `TextEncoder`/`TextDecoder` 模拟测试（临时屏蔽全局后跑 `src/ir/` 与 loader），再做 audit 自有 L1 浏览器 mock 冒烟（明确只标 `[证据层级: L1-mock]`），随后进 L3 微信开发者工具模拟器验分包加载、`WXWebAssembly`、`wx.loadFont`、纹理与强制 WebGL1 CPU 展开，最后交 **L4 用户真机亲验**。每一层只写该层已发生的结论，未验层一律标【未证实待验】。**2026-12-26 修订（`06` §2.4.3 / ADR-025）**：正式验收环境以微信小游戏平台为准——**L4 真机性能为准**，L3 模拟器作功能/行为佐证且**模拟器数字不作性能门**；保留 L1 静态/L3/L4 分层证据与 `[L3-模拟器]`/`[L4-真机]` 标签，本机 Windows Chrome 159 + AMD D3D11 仅作开发期参考/先行预检环境。
 
 ---
 
 ## 10. 快速查阅：平台红线一句话清单
 
+- **最终目标与性能门（2026-12-26 修订）**：最终产品为**微信小游戏合集**——主包一份 audit 引擎与内核 wasm（`audit_layout_kernel.wasm` / `audit_font_shaper.wasm`），各分包共享同一 JSVM 与同一内核实例，不得每分包重复打包/实例化 wasm；boot 阶段允许**引擎级、零模板数据的内核编译预热**（仅触发 kernel 函数 Liftoff 编译、不接触模板/IR/被测数据；耗时单列 `bootPrewarmMs` 分项：wasm compile/instantiate、内核编译预热、FontShaper/字体、WebGL/shader、模块加载，不计入冷挂载门）；模板/组件级预热（`mountTree`、真实模板的 `audit_step` 工作、style/text 编码、`drawPlan` 构建、池预分配、glyph atlas、模板布局/绘制/字形/纹理预热）仍一律禁止、都在门内；boot 预热完成后每款分包游戏首次挂载的保守 `max(frameMs, syncMs)` ≤20ms（首次触发未编译 kernel 函数的增量编译计入该次挂载并披露）；正式验收环境为微信小游戏平台（L4 真机性能为准、L3 模拟器仅作功能/行为佐证且模拟器数字不作性能门；保留 L1 静态/L3/L4 分层证据与 `[L3-模拟器]`/`[L4-真机]` 标签），本机 Windows Chrome 159 + AMD D3D11 仅作开发期参考/先行预检环境（详见 06 §2.4.3、DECISIONS ADR-025）。
 - **包体**：主包 ≤4MB、总包 ≤30MB、独立分包 ≤4MB 是官方硬限，必须 fail 退出码；普通分包官方虽不限大小，audit 自设 ≤4MiB 严格预算门；主包字节按「排除分包目录后的全部文件」算，不学 `build-collection.mjs:638` 漏算根文件、不学 `:648-649` 只 `warn`。主包 ~1.17MB（1,169,575 B）是特定历史压缩基线，现测值每次重算。
 - **代码执行**：JSVM 禁 `eval`/`new Function`，包内 `.js` FS 读 `permission denied`——一切代码构建期静态内联，IR 解析不拼 JS 函数。
 - **AIR1 纯数据与 wx 工程边界（MS1 更新）**：`src/ir/` 已实测无 `TextEncoder`/`TextDecoder`/`eval`/`new Function` 依赖（UTF-16 码元池 + TypedArray 零拷贝），`src/` 26 个模块目录 `.mjs` 实测 **0 个 `node:` 导入**；编译器（M37）与 loader（M27）**均已合入主干**、区段契约已统一（冻结区段 + 补充池 `0x0014`/`0x0015` + 扩展 `0x0020`–`0x0022`）并互测通过；**`audit` 独立引擎尚未接入 `build-wx` 链路与分包 fail 级体积门**（typo 的 `build-wx.mjs` 只面向 typora 运行时），后续接 wx 须立独立任务，体积门超限必须 `exitCode=1` fail 而非 `warn`（详见 §9）。

@@ -1,6 +1,6 @@
-# DECISIONS · 架构决策记录（ADR-001 ～ ADR-023）
+# DECISIONS · 架构决策记录（ADR-001 ～ ADR-025）
 
-> 本文逐条记录 audit 已拍板的 23 项架构与工程决策、证据与理由、被否决的替代方案以及**可推翻条件**。其中 ADR-001～012 为立项阶段冻结决策（**保留原文不改写**，后续 ADR 对其局部条款的正式取代以「后续修订」交叉注记与新 ADR 为准；个别立项期标注【未证实待验】的状态——如 `Fzcpp/audit` 远端仓是否已建、M0a 扫描器是否已创建、M0b 运行时采样与批原型是否已实测——现已落地，最新事实以 ADR-013～ADR-023 及 [`09-CURRENT-STATUS-AND-ROADMAP.md`](09-CURRENT-STATUS-AND-ROADMAP.md) 为准），ADR-013～020 记录 M0a/M0b/批原型实测与多仓协作阶段的新增拍板，ADR-021 记录 MS1 阶段用户拍板的 Rust 核心收归 audit 自有 crate 决策，ADR-022 记录 MS1 收口阶段用户拍板的 audit 开源发布（GitHub 公开仓）、许可证对齐主仓与 `audit-lab` 接入总站决策，ADR-023 记录用户在 MS1 停点完成后明确授予的**持续自治高并行推进授权**（取代方案 A 的「MS1 后全部 Agent 停机等待审核」暂停条款）。状态除特别说明外均为「已批准」。决策在 [`00-VISION-AND-BOUNDARIES.md`](00-VISION-AND-BOUNDARIES.md) 的硬边界内生效；关联机制规范在 [`01-ARCHITECTURE-OVERVIEW.md`](01-ARCHITECTURE-OVERVIEW.md) 与 `02`～`08` 专题文档，当前进展、工程手册与证据台账见 `09`～`11`（精确文件名见 [`../README.md`](../README.md) 导航表）。
+> 本文逐条记录 audit 已拍板的 25 项架构与工程决策、证据与理由、被否决的替代方案以及**可推翻条件**。其中 ADR-001～012 为立项阶段冻结决策（**保留原文不改写**，后续 ADR 对其局部条款的正式取代以「后续修订」交叉注记与新 ADR 为准；个别立项期标注【未证实待验】的状态——如 `Fzcpp/audit` 远端仓是否已建、M0a 扫描器是否已创建、M0b 运行时采样与批原型是否已实测——现已落地，最新事实以 ADR-013～ADR-025 及 [`09-CURRENT-STATUS-AND-ROADMAP.md`](09-CURRENT-STATUS-AND-ROADMAP.md) 为准），ADR-013～020 记录 M0a/M0b/批原型实测与多仓协作阶段的新增拍板，ADR-021 记录 MS1 阶段用户拍板的 Rust 核心收归 audit 自有 crate 决策，ADR-022 记录 MS1 收口阶段用户拍板的 audit 开源发布（GitHub 公开仓）、许可证对齐主仓与 `audit-lab` 接入总站决策，ADR-023 记录用户在 MS1 停点完成后明确授予的**持续自治高并行推进授权**（取代方案 A 的「MS1 后全部 Agent 停机等待审核」暂停条款），ADR-024 记录 M2 正式门四个开放问题的主管裁决，**ADR-025** 记录用户 2026-12-26 对最终目标改用微信小游戏合集、boot 阶段引擎级零模板内核编译预热与冷挂载 ≤20ms 门统计量的修订拍板（含对 M259 inert/placeholder 预热禁令与 `06` §2.4.2 正式门环境定位的定向修订）。状态除特别说明外均为「已批准」。决策在 [`00-VISION-AND-BOUNDARIES.md`](00-VISION-AND-BOUNDARIES.md) 的硬边界内生效；关联机制规范在 [`01-ARCHITECTURE-OVERVIEW.md`](01-ARCHITECTURE-OVERVIEW.md) 与 `02`～`08` 专题文档，当前进展、工程手册与证据台账见 `09`～`11`（精确文件名见 [`../README.md`](../README.md) 导航表）。
 
 **通用规则**：
 
@@ -356,6 +356,7 @@
     2. **只暖首帧确需极小集合**：证明所暖集合是首帧/揭幕立即可见且无法由离线 IR 数据直接提供的极小集合（不包含滚动后才进入视野的项、不含非首屏模板），并用 trace 证明进入游戏后真实命中这些预热项；
     3. **干净窗揭幕总墙钟净减少**：在 `windowValid=true`、严格排空持锁、ABBA 交错配对下，证明 loading 揭幕墙钟（`loadingRemovedAt`）**配对中位净减少**（不是持平或变慢），且揭幕后的 burst `dtP95`、`>25ms` 长步数、`dLayouts` 均不劣化。三项缺一不可，缺任一立即按止损关闭分支。
   - **离线 IR 数据格式扩展不在禁止之列**：随着 M1 实证，若离线 IR 里增加新的只读查找表（如更完整的离线 advance 表、状态组合表），属于「离线数据预计算」的自然演进，不受本条「禁运行期 prewarm」限制——前提是运行期读取仍是零 DOM 遍历/零模拟测量的纯数据装载（可用 INV-18 与冷启动 `measureText` 计数验证区分）。
+- **后续修订注记（ADR-025，2026-12-26）**：用户拍板允许 boot 阶段**引擎级、零模板数据的内核编译预热**——只触发 kernel 函数的 Liftoff 编译、不接触任何模板/IR/被测数据，耗时单列 `bootPrewarmMs` 分项且不计入每款分包游戏首次挂载的冷挂载 ≤20ms 门（细则见 `06` §2.4.3）。本条禁止的 manifest prewarm / Live Self-Warm / 模板与组件级预热 / `TemplateCache` warm 路线全部维持不变；ADR-025 仅新增这一引擎初始化例外，不涉及任何模板或被测数据，也不放宽任何数值门。
 - **关联**：[`00-VISION-AND-BOUNDARIES.md`](00-VISION-AND-BOUNDARIES.md) §5.4/§6；[`01-ARCHITECTURE-OVERVIEW.md`](01-ARCHITECTURE-OVERVIEW.md) §3.5/§3.6；[`04-LAYOUT-AND-TEXT-PIPELINE.md`](04-LAYOUT-AND-TEXT-PIPELINE.md)；[`08-BASELINE-DIVERGENCES.md`](08-BASELINE-DIVERGENCES.md)。
 
 ---
@@ -707,7 +708,36 @@
 
 ---
 
-## 附：ADR-001 ～ ADR-024 速查表
+## ADR-025：用户 2026-12-26 修订——最终目标改用微信小游戏合集、boot 引擎级零模板内核编译预热与正式验收平台（定向覆盖 M259 裁决与 `06` §2.4.1/§2.4.2）
+
+- **状态**：已批准（用户本人 2026-12-26 拍板；由 M422 文档修订任务按用户原话与裁决转录，`06` §2.4.3 为执行细则单一事实源）。
+- **背景**：用户 2026-12-26 明确**最终产品面向微信小游戏平台**，并确认 **Liftoff 惰性编译等内核首次编译属引擎级 boot 成本**、不同界面/分包游戏共用这一次耗时，应扣除后看冷挂载是否 <20ms。据此对 2026-12-25 §2.4 拍板与 M259「inert 预热禁止」裁决作口径修订：定向放宽 M259 对内核编译预热的禁令，把最终目标定为微信小游戏合集，并把正式验收环境由本机 Windows Chrome 159 + AMD D3D11 改为微信小游戏平台。
+- **决策（五点）**：
+  1. **最终目标 = 微信小游戏合集**：主包一份 audit 引擎与内核 wasm（`audit_layout_kernel.wasm` / `audit_font_shaper.wasm`），各分包游戏**共享同一 JSVM 与同一内核实例**，**不得每分包重复打包/实例化 wasm**。
+  2. **允许 boot 阶段做引擎级、零模板数据的「内核编译预热」**：只触发 kernel 函数的 **Liftoff 编译**，不接触任何模板、IR 或被测数据；耗时单列 **`bootPrewarmMs`** 分项（至少拆分 wasm compile/instantiate、内核编译预热、FontShaper/字体、WebGL/shader、模块加载），**不计入**每款游戏的冷挂载 ≤20ms 门。**M259 关于 inert/placeholder 预热禁止仅对「模板/被测数据相关」调用维持**；引擎级零模板内核编译预热按本裁决允许。
+  3. **模板/组件级预热仍一律禁止**：`mountTree`、真实模板的 `audit_step` 工作、style/text 编码、`drawPlan` 构建、组件池/实例池/缓冲预分配、glyph atlas、模板布局/绘制/字形/纹理预热**都在门内**，不得前置到 boot 或计时外。
+  4. **冷挂载门计时与统计量**：boot 预热完成后**每款分包游戏首次挂载**的保守 **`max(frameMs, syncMs)` ≤20ms**；**若某游戏首次触发尚未编译的 kernel 函数，其增量编译计入该次挂载并披露**。
+  5. **正式验收环境改为微信小游戏平台**：**L4 真机性能为准**，**L3 微信开发者工具模拟器**作功能/行为佐证且**模拟器数字不作性能门**；保留 **L1 静态 / L3 / L4** 分层证据与 **`[L3-模拟器]`/`[L4-真机]`** 标签。本机 **Windows Chrome 159 + AMD D3D11** 改为**开发期参考/先行预检环境**，不再作最终正式门环境；历史报告口径**不回改，只追加修订注记**。
+- **与既有裁决的覆盖 / 维持关系**：
+  - **定向覆盖 M259 裁决（2026-12-25，记录于 `06` §2.4.1 的 M259 注记与 `09` §7.11/`11` §14.45）**：M259 当时把「boot 用 inert placeholder 模板预调 `audit_step` 预热内核/JS 路径」与「JS inert-path rehearsal」均判为禁止项；本条将 **inert/placeholder 预热禁止仅对「模板/被测数据相关」调用维持**（placeholder 模板预调 `audit_step`、真实模板的 `audit_step` 工作、接触模板/IR/被测数据的预热仍禁止；以空/惰性路径预演计时内 JS 被测路径的 rehearsal 亦非本条允许的引擎级内核编译预热），**明确允许引擎级零模板内核编译预热**（只触发 kernel 函数 Liftoff 编译）。M259 的其余内容（不放宽 ≤20ms、A/B/C 立项优化方向）维持不变。
+  - **修订 `06` §2.4.1「允许的预热范围 / M259 裁决注记」**：允许范围在原有 wasm compile/instantiate、FontShaper/字体、WebGL/shader、模块加载之外增列引擎级零模板内核编译预热；`bootPrewarmMs` 分项清单相应包含「内核编译预热」。**禁止项（`mountTree`、`audit_step`、style/text 编码、`drawPlan` 构建、池预分配、glyph atlas、模板布局/绘制/字形/纹理预热）与「模板级预热点为 0 / 被测模板工作前置判 invalid」原样维持**。
+  - **修订 `06` §2.4.2 正式门环境定位**：原「M1 正式门与 official golden 固定为本机 Windows Chrome 159 + AMD D3D11」的**正式门环境**定位由本条改为微信小游戏平台（L4 真机性能为准，L3 模拟器作功能/行为佐证且模拟器数字不作性能门）；本机 Windows Chrome 159 + AMD D3D11 降为开发期参考/先行预检环境。golden 仍只来自原版官方 Chrome（`06` §2.1 Oracle 总原则不变），历史报告口径不回改、只追加修订注记。
+  - **维持**：`max(frameMs, syncMs)` ≤20ms 门值与 `06` §2.3/§8 其余全部数值硬门（L1 `kernel_step=0`/`measureText=0`/单槽 ≤0.05ms、盒 ≤0.5px、`inkMassMax=0.15`、内部 `delta>4=0`/`maxDelta≤2`、GL 四档 ≤40/≤120/≤45/≤100、`drawMs` ≤2.2/≤1.0ms 等）原样不放宽；ADR-012 对 manifest prewarm / Live Self-Warm / 模板与组件预热 / `TemplateCache` warm 的禁止继续有效（本条只新增引擎级零模板内核编译预热这一例外）；ADR-023「硬门不放宽、诚实证据口径」继续有效；ADR-024 的 M2 四裁决与 M2 数值口径不被本条改动；**M1 整体未通过现状与历史 `windowValid=false` 账本不回改**。
+- **理由与证据**：
+  - 用户原话确认最终产品面向微信小游戏平台，并确认 Liftoff 惰性编译等内核首次编译属引擎级 boot 成本、不同界面/分包游戏共用这一次耗时，应扣除后看冷挂载是否 <20ms【用户裁决】。
+  - 内核 wasm 在微信小游戏合集形态下由主包一份引擎与内核实例服务所有分包游戏（`07` §3.2 主包 `require` 模块缓存语义、§3.3 分包 JS 常驻与 `bootToken` 代次守卫、§9.4 后续接 wx 工程要求）：若每分包重复打包/实例化 wasm 或把首次 Liftoff 编译计入单款游戏冷挂载，同一份引擎级一次性成本会被重复计入每款游戏，口径失真【估算/推断，机制与平台约束见 `07`】。
+  - 本裁决只改口径与平台定位，不改代码、不改任何硬门数值；`06` §2.4.3 落地执行细则，历史节只追加引用不回改。
+- **被否替代方案**：
+  - 每分包重复打包/实例化 wasm：与「主包一份引擎与内核、各分包共享同一 JSVM 与同一内核实例」的最终目标冲突，否决。
+  - 继续把内核首次 Liftoff 编译计入每款游戏冷挂载 ≤20ms 门：内核编译是被多款分包/界面共用的引擎级 boot 成本，应扣除后单独披露，否决。
+  - 借「引擎级预热」之名把模板/组件级预热（`mountTree`、真实模板的 `audit_step` 工作、style/text 编码、`drawPlan` 构建、池预分配、glyph atlas、模板布局/绘制/字形/纹理预热）移出计时：明确仍在门内并判 invalid，否决。
+  - 继续以本机 Windows Chrome 159 + AMD D3D11 作最终正式门环境：最终产品面向微信小游戏平台，正式验收环境应改为微信小游戏平台，否决（保留其开发期参考/先行预检定位）。
+- **可推翻条件**：仅用户本人可改判本条；agent 不得借本条把任何模板/组件级预热移出计时、不得把 `bootPrewarmMs` 混入冷挂载读数或省略分项披露、不得放宽 `max(frameMs, syncMs)` ≤20ms 与其余数值硬门；不得据此把「每分包重复打包/实例化 wasm」重新引入。正式验收环境的未来变更须由用户本人或用户明确授权的发布决策留痕。
+- **关联**：[`06-QUALITY-GATES-AND-MILESTONES.md`](06-QUALITY-GATES-AND-MILESTONES.md) §2.4.3（2026-12-26 修订节，单一事实源）、§2.3/§4.1/§4.3/§8 对齐引用；[`07-WEIXIN-PLATFORM-CONSTRAINTS.md`](07-WEIXIN-PLATFORM-CONSTRAINTS.md) §8.2/§8.3.1/§9.4/§10；[`09-CURRENT-STATUS-AND-ROADMAP.md`](09-CURRENT-STATUS-AND-ROADMAP.md) §7.11（M259 历史记录，不回改）；[`11-EVIDENCE-LEDGER.md`](11-EVIDENCE-LEDGER.md) §14.45（M259 历史记录，不回改）；ADR-012（prewarm 禁止）、ADR-023（持续自治与硬门不放宽）、ADR-024（M2 四裁决）。
+
+---
+
+## 附：ADR-001 ～ ADR-025 速查表
 
 | ADR | 决策一句话 | 核心依据锚点 | 最关键可推翻信号 |
 |---|---|---|---|
@@ -735,3 +765,4 @@
 | ADR-022 | `Fzcpp/audit` 与 `Fzcpp/audit-lab` 转为 GitHub 公开开源仓（public）；许可证保持 PolyForm Noncommercial 1.0.0 且与主仓 `LICENSE` 正文一致（`private: true` 仅防误发 npm、不发公共 npm、不单独开 Pages）；`audit-lab` 以 `games/audit-lab` 子模块接入总站 `main` | API 实测两仓 `private=false`/`public`；`LICENSE` LF 后 sha256 `ffcca388…cc8` 与主仓一致；PR #35（`a2badcc`）与 PR #36（`3812df3`）已合入根仓 `main`，`games/audit-lab` gitlink 在库 | 公开/私有与接入拓扑仅用户可改；密码/私钥/token 永不入库、远端凭据纪律、PolyForm 义务与外部基线只读不可推翻 |
 | ADR-023 | 用户 MS1 审核前（出差前）明确授权主管持续自治高并行推进：取代方案 A「MS1 后全部 Agent 停下等审核、未经拍板不开新方向」暂停条款；六闸自检工具、硬门不放宽、诚实证据口径与 scope 隔离/独立评审/Chief 统一同步纪律全部继续有效 | 用户原话「全权负责推进……不要在里程碑停止什么的，在我回来之前，一直推进，不要停」「你作为这个项目的主管，统筹一切」；`142a554` 后 M76–M96 批次经独立评审持续合入主干 | 持续自治安排仅用户本人可收回或变更；硬门阈值、诚实证据口径、凭据/PolyForm 许可与外部基线只读红线不因此放宽 |
 | ADR-024 | M2 正式门四裁决：① `random-dice #floaters` 子树与 `timerText`/`timeText` 活字段显式披露排除（几何口径不变）；② opt-in 培训臂首选 `clash-royale`+`boxhead`、9 款 `pageerror` 全扫；③ 事件轨迹正式运行内录制；④ 计时+P0+9 款扫单一干净窗完成 | M338 dry-run 16/16（D6/D7 披露口径、D4 快照不含事件、D15 opt-in 未接入臂）；M334 dry-run 三态 fail-closed（自报/历史 outerMeta 均拒收）；M310 远程 sweep 9/9 报告口径 | 主管明确改判留痕方可变更任一项；排除范围不得自行扩大、干净窗不得拆分拼凑；M2 硬门数值不放宽 |
+| ADR-025 | 用户 2026-12-26 修订：最终目标改用微信小游戏合集（主包一份引擎与 `audit_layout_kernel.wasm`/`audit_font_shaper.wasm`，各分包共享同一 JSVM 与同一内核实例，不得每分包重复打包/实例化 wasm）；允许 boot 引擎级零模板数据的**内核编译预热**（仅 Liftoff 编译，`bootPrewarmMs` 分项披露、不计入每款分包游戏首次挂载 `max(frameMs, syncMs)` ≤20ms 门）；模板/组件级预热仍一律禁止；正式验收环境改为微信小游戏平台（L4 真机性能为准、L3 模拟器仅作功能/行为佐证且模拟器数字不作性能门），本机 Windows Chrome 159 + AMD D3D11 降为开发期参考/先行预检环境 | 用户 2026-12-26 原话裁决（最终产品面向微信小游戏平台；Liftoff 内核首次编译属引擎级 boot 成本、不同界面/分包共用，应扣除后看冷挂载 <20ms）；细则见 `06` §2.4.3 与 `07` §8.3.1/§9.4 | 仅用户本人可改判；M259 inert/placeholder 禁令仅对模板/被测数据相关调用维持，模板/组件级预热与 ≤20ms 等数值门不得放宽；不得恢复每分包重复打包/实例化 wasm；历史报告不回改只追加注记 |
