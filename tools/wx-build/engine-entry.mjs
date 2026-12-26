@@ -5,8 +5,11 @@
 // 主包 launcher 在加载分包前经 CommonJS require 调用它完成双 wasm 实例化 +
 // 零模板内核预热。M444：re-export M431 wx-engine-mount-timing 的
 // withMountTiming / wrapMount 与常量/schema 版本，供 build-wx 生成的子包
-// game.js 工厂通过共享引擎 bundle 调用带计时的 mount 入口。所有导出来自纯 JS
-// 模块（零 node: 导入），可被 M425 bundler 降级为 ES2018/CommonJS。
+// game.js 工厂通过共享引擎 bundle 调用带计时的 mount 入口。M450：同时透传
+// M442 wx-mount-renderer（mountRenderer 命名空间 + createWxMountRenderer 等
+// 导出）与 RENDERER_STATUS / FRAME_MS_STATUS（含 measured），供子包把真实
+// renderer 传给 withMountTiming 测得 frameMs。所有导出来自纯 JS 模块
+// （零 node: 导入），可被 M425 bundler 降级为 ES2018/CommonJS。
 
 import { createWxEngineBoot } from '../../src/platform/wx/wx-engine-boot.mjs';
 
@@ -15,6 +18,7 @@ export const WX_ENGINE_ENTRY_SCHEMA_VERSION = 'audit-wx-engine-entry/1';
 export * as wxWasmLoader from '../../src/platform/wx/wx-wasm-loader.mjs';
 export * as wxEngineBoot from '../../src/platform/wx/wx-engine-boot.mjs';
 export * as mountTiming from '../../src/platform/wx/wx-engine-mount-timing.mjs';
+export * as mountRenderer from '../../src/platform/wx/wx-mount-renderer.mjs';
 export * as kernel from '../../kernel/session.mjs';
 export * as fontShaper from '../../src/font-shaper-rs/index.mjs';
 export * as fontShaperBridge from '../../src/font-shaper-rs/l1-bridge.mjs';
@@ -131,6 +135,7 @@ export {
   WX_ENGINE_MOUNT_TIMING_EVIDENCE_LAYER,
   MOUNT_TIMING_LOG_PREFIX,
   FRAME_MS_STATUS,
+  RENDERER_STATUS,
   WASM_COMPILE_TRACE_STATUS,
   MOUNT_TIMING_STAGES,
   MOUNT_TIMING_MS_FIELDS,
@@ -141,6 +146,17 @@ export {
   withMountTiming,
   wrapMount,
 } from '../../src/platform/wx/wx-engine-mount-timing.mjs';
+
+export {
+  WX_MOUNT_RENDERER_SCHEMA_VERSION,
+  WX_MOUNT_RENDERER_EVIDENCE_LAYER,
+  WX_MOUNT_RENDERER_BACKEND,
+  WX_MOUNT_RENDERER_ERROR_CODES,
+  WxMountRendererError,
+  createWxMountRenderer,
+  inspectWxDrawPlan,
+  freshWxFrameRecord,
+} from '../../src/platform/wx/wx-mount-renderer.mjs';
 
 function isPlainOptions(value) {
   return value !== null && typeof value === 'object' && !Array.isArray(value);
