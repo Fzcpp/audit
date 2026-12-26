@@ -1,0 +1,468 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+
+import { createAirGameBoot, AIR_WEB_BOOT_ERROR as CODES } from '../../src/air-web-boot/index.mjs';
+import { defaultBaseHref } from '../../src/air-webhost/index.mjs';
+import {
+  createFakeEnv,
+  createRecordingEvaluator,
+  createFetchTable,
+  createStubAssemblyFactory,
+} from './helpers.mjs';
+
+const BASE = 'https://games.test/box/index.html';
+
+function makeBoot(options = {}) {
+  const envBundle = options.env || createFakeEnv();
+  const env = envBundle.env || envBundle;
+  const stubAssembly = options.assembly === false ? null : createStubAssemblyFactory(options.assemblyOptions || {});
+  const deps = { ...(options.deps || {}) };
+  if (stubAssembly) deps.createAssembly = stubAssembly;
+  else delete deps.createAssembly;
+  return {
+    env,
+    stubAssembly,
+    boot: createAirGameBoot({
+      env,
+      baseUrl: Object.prototype.hasOwnProperty.call(options, 'baseUrl') ? options.baseUrl : BASE,
+      fetchText: options.fetchText,
+      fetchBytes: options.fetchBytes,
+      host: options.host,
+      shaperWasmBytes: options.shaperWasmBytes,
+      viewport: options.viewport,
+      options: {
+        html: options.html,
+        mode: options.mode,
+        allowScriptErrors: options.allowScriptErrors,
+        cssTexts: options.cssTexts,
+        evaluator: options.evaluator,
+        ...(options.options || {}),
+        deps,
+      },
+    }),
+  };
+}
+
+test('init fetches game HTML from baseUrl, builds VirtualDocument and exposes the virtual window', async () => {
+  const { env, boot } = makeBoot({
+    fetchText: createFetchTable({
+      [BASE]: '<!DOCTYPE html><html><head><title>Game</title></head><body><div id="root">hi</div></body></html>',
+    }).fetchText,
+  });
+  try {
+    assert.equal(boot.state, 'created');
+    assert.equal(boot.webhost, null);
+    await boot.init();
+    assert.equal(boot.state, 'ready');
+    assert.equal(boot.doc.nodeType, 9);
+    assert.equal(boot.doc.getElementById('root').textContent, 'hi');
+    assert.equal(boot.baseUrl, BASE);
+    const win = boot.window;
+    assert.ok(win, 'virtual window exposed');
+    assert.equal(boot.webhost.window, win);
+    assert.equal(win.document, boot.doc);
+    assert.equal(win.window, win);
+    assert.equal(win.self, win);
+    assert.equal(win.globalThis, win);
+    assert.equal(boot.doc.defaultView, win);
+    assert.equal(win.innerWidth, 640);
+    assert.equal(win.innerHeight, 480);
+    assert.equal(win.devicePixelRatio, 1);
+    assert.equal(boot.mode, 'dom-ui');
+    assert.equal(boot.detectedMode, 'dom-ui');
+    assert.equal(boot.platform, env ? boot.platform : null);
+    assert.ok(boot.platform && typeof boot.platform.getWebGL2Context === 'function');
+    assert.equal(boot.ownsHost, true);
+    const diag = boot.getDiagnostics();
+    assert.equal(diag.version, 'air-web-boot/1');
+    assert.equal(diag.state, 'ready');
+    assert.equal(diag.html.loaded, true);
+    assert.ok(diag.html.length > 0);
+    assert.equal(diag.mode, 'dom-ui');
+    assert.equal(diag.errors.length, 0);
+  } finally {
+    boot.dispose();
+  }
+});
+
+test('options.html bypasses HTML fetch and falls back to the default base url', async () => {
+  const html = '<html><body><div id="only">inline</div></body></html>';
+  const { boot } = makeBoot({
+    html,
+    baseUrl: undefined,
+    fetchText: () => { throw new Error('html fetch must not be called'); },
+  });
+  try {
+    await boot.init();
+    assert.equal(boot.html, html);
+    assert.equal(boot.baseUrl, defaultBaseHref());
+    assert.equal(boot.doc.getElementById('only').textContent, 'inline');
+    assert.equal(boot.cssTexts.length, 0);
+    assert.equal(boot.mode, 'dom-ui');
+  } finally {
+    boot.dispose();
+  }
+});
+
+test('inline styles and linked stylesheets are collected in document order and fed to the assembly', async () => {
+  const html = [
+    '<html><head>',
+    '<style>.a{color:red}</style>',
+    '<link rel="stylesheet" href="css/theme.css">',
+    '<style media="screen">.b{color:blue}</style>',
+    '<link rel="stylesheet" href="https://cdn.test/normalize.css">',
+    '<link rel="icon" href="favicon.ico">',
+    '</head><body><div class="card">x</div>',
+    '<script src="js/game.js"></script>',
+    '</body></html>',
+  ].join('');
+  const fetchTable = createFetchTable({
+    [BASE]: html,
+    'https://games.test/box/css/theme.css': '.card{width:120px;height:40px;background:#f00}',
+    'https://cdn.test/normalize.css': '*{margin:0}',
+    'https://games.test/box/js/game.js': 'game();',
+  });
+  const { stubAssembly, boot } = makeBoot({
+    fetchText: fetchTable.fetchText,
+    fetchBytes: fetchTable.fetchBytes,
+    evaluator: () => undefined,
+    cssTexts: ['.extra{color:green}'],
+  });
+  try {
+    await boot.init();
+    const expected = [
+      '.a{color:red}',
+      '.card{width:120px;height:40px;background:#f00}',
+      '.b{color:blue}',
+      '*{margin:0}',
+      '.extra{color:green}',
+    ];
+    assert.deepEqual(boot.cssTexts, expected);
+    assert.deepEqual(boot.cssSources.map((s) => s.kind), ['inline', 'external', 'inline', 'external']);
+    assert.equal(boot.cssSources[1].url, 'https://games.test/box/css/theme.css');
+    assert.equal(boot.cssSources[2].media, 'screen');
+    assert.deepEqual(boot.getDiagnostics().css.textCount, 5);
+    const assemblyOptions = stubAssembly.instances[0].record.options;
+    assert.deepEqual(assemblyOptions.cssTexts, expected);
+    assert.equal(assemblyOptions.html.includes('<style'), false, 'style elements are stripped from the assembly HTML snapshot');
+    assert.ok(assemblyOptions.html.includes('class="card"'));
+    assert.ok(assemblyOptions.html.includes('js/game.js'));
+    assert.equal(assemblyOptions.baseUrl, BASE);
+    assert.equal(boot.assemblyHtmlInfo.strippedStyles, 2);
+    assert.equal(boot.assemblyHtmlInfo.fallback, false);
+    assert.deepEqual(fetchTable.requests.map((r) => r.url), [
+      BASE,
+      'https://games.test/box/js/game.js',
+      'https://games.test/box/css/theme.css',
+      'https://cdn.test/normalize.css',
+    ]);
+  } finally {
+    boot.dispose();
+  }
+});
+
+test('classic inline/external scripts run in document order, deferred modules last, then DOMContentLoaded and load', async () => {
+  const html = [
+    '<html><head>',
+    '<script>inline-head</script>',
+    '<link rel="stylesheet" href="css/a.css">',
+    '</head><body>',
+    '<div id="app"></div>',
+    '<script src="js/classic.js"></script>',
+    '<script type="module" src="js/module.js"></script>',
+    '<script type="text/javascript">inline-body</script>',
+    '</body></html>',
+  ].join('');
+  const fetchTable = createFetchTable({
+    [BASE]: html,
+    'https://games.test/box/css/a.css': '.app{}',
+    'https://games.test/box/js/classic.js': 'classic()',
+    'https://games.test/box/js/module.js': 'moduleBody()',
+  });
+  const order = [];
+  const evaluator = createRecordingEvaluator({
+    run(record) {
+      const { code, win, meta } = record;
+      order.push(`eval:${code}`);
+      win.__evalOrder = win.__evalOrder || [];
+      win.__evalOrder.push(code);
+      if (code === 'inline-head') {
+        win.document.addEventListener('DOMContentLoaded', () => order.push('DOMContentLoaded'));
+        win.addEventListener('load', () => order.push('load'));
+      }
+      return undefined;
+    },
+  });
+  const { boot } = makeBoot({
+    fetchText: fetchTable.fetchText,
+    fetchBytes: fetchTable.fetchBytes,
+    evaluator: evaluator.evaluate,
+  });
+  try {
+    await boot.init();
+    assert.deepEqual(order, [
+      'eval:inline-head',
+      'eval:classic()',
+      'eval:inline-body',
+      'eval:moduleBody()',
+      'DOMContentLoaded',
+      'load',
+    ]);
+    assert.deepEqual(evaluator.calls.map((c) => c.code), ['inline-head', 'classic()', 'inline-body', 'moduleBody()']);
+    for (const call of evaluator.calls) {
+      assert.equal(call.thisIsWindow, true, 'evaluator runs with this = virtual window');
+      assert.equal(call.win, boot.window);
+    }
+    assert.deepEqual(evaluator.calls.map((c) => [c.meta.kind, c.meta.type, c.meta.deferred]), [
+      ['classic', 'inline', false],
+      ['classic', 'external', false],
+      ['classic', 'inline', false],
+      ['module', 'external', true],
+    ]);
+    assert.equal(evaluator.calls[1].meta.url, 'https://games.test/box/js/classic.js');
+    assert.equal(evaluator.calls[3].meta.url, 'https://games.test/box/js/module.js');
+    assert.equal(boot.doc.readyState, 'complete');
+    assert.equal(boot.scriptSummary.executed, 4);
+    assert.equal(boot.scriptSummary.failed, 0);
+    assert.equal(boot.scriptSummary.skipped, 0);
+    assert.deepEqual(boot.scriptElements.map((s) => [s.kind, s.src]), [
+      ['inline', null],
+      ['external', 'js/classic.js'],
+      ['external', 'js/module.js'],
+      ['inline', null],
+    ]);
+    assert.equal(boot.getDiagnostics().scripts.executed, 4);
+  } finally {
+    boot.dispose();
+  }
+});
+
+test('external scripts and stylesheets resolve relative to <base href>', async () => {
+  const html = [
+    '<html><head><base href="/assets/"></head><body>',
+    '<link rel="stylesheet" href="css/x.css">',
+    '<script src="js/game.js"></script>',
+    '</body></html>',
+  ].join('');
+  const fetchTable = createFetchTable({
+    [BASE]: html,
+    'https://games.test/assets/css/x.css': '.x{color:#123456}',
+    'https://games.test/assets/js/game.js': 'baseGame()',
+  });
+  const evaluator = createRecordingEvaluator();
+  const { boot } = makeBoot({
+    fetchText: fetchTable.fetchText,
+    fetchBytes: fetchTable.fetchBytes,
+    evaluator: evaluator.evaluate,
+  });
+  try {
+    await boot.init();
+    assert.deepEqual(fetchTable.requests.map((r) => r.url), [
+      BASE,
+      'https://games.test/assets/js/game.js',
+      'https://games.test/assets/css/x.css',
+    ]);
+    assert.deepEqual(evaluator.calls.map((c) => c.meta.url), ['https://games.test/assets/js/game.js']);
+    assert.deepEqual(boot.cssTexts, ['.x{color:#123456}']);
+    assert.equal(boot.cssSources[0].href, 'css/x.css');
+    assert.equal(boot.cssSources[0].url, 'https://games.test/assets/css/x.css');
+  } finally {
+    boot.dispose();
+  }
+});
+
+test('window globals and document mutations from earlier scripts are visible to later scripts and game listeners', async () => {
+  const html = [
+    '<html><body>',
+    '<button id="start">Start</button>',
+    '<script>setup</script>',
+    '<script src="js/read.js"></script>',
+    '<script>verify</script>',
+    '</body></html>',
+  ].join('');
+  const fetchTable = createFetchTable({
+    [BASE]: html,
+    'https://games.test/box/js/read.js': 'read-global()',
+  });
+  const clicks = [];
+  const evaluator = createRecordingEvaluator({
+    run(record) {
+      const win = record.win;
+      if (record.code === 'setup') {
+        win.GAME = { score: 0 };
+        win.document.body.setAttribute('data-booted', '1');
+        win.document.getElementById('start').addEventListener('click', () => clicks.push('clicked'));
+      } else if (record.code === 'read-global()') {
+        win.GAME.score += 5;
+      } else if (record.code === 'verify') {
+        assert.equal(win.GAME.score, 5);
+        assert.equal(win.document.body.getAttribute('data-booted'), '1');
+        win.__verified = true;
+      }
+    },
+  });
+  const { boot } = makeBoot({
+    fetchText: fetchTable.fetchText,
+    fetchBytes: fetchTable.fetchBytes,
+    evaluator: evaluator.evaluate,
+  });
+  try {
+    await boot.init();
+    const win = boot.window;
+    assert.equal(win.__verified, true);
+    assert.deepEqual(win.GAME, { score: 5 });
+    assert.ok(evaluator.calls.every((c) => c.win === win));
+    boot.doc.getElementById('start').click();
+    assert.deepEqual(clicks, ['clicked']);
+  } finally {
+    boot.dispose();
+  }
+});
+
+test('script evaluation errors fail closed by default and are recorded in record mode', async () => {
+  const html = '<html><body><script>ok()</script><script>boom()</script><script>after()</script></body></html>';
+  const failing = createRecordingEvaluator({
+    run(record) {
+      if (record.code === 'boom()') throw new Error('script boom');
+    },
+  });
+  const bootFail = makeBoot({ html, evaluator: failing.evaluate, baseUrl: undefined }).boot;
+  await assert.rejects(bootFail.init(), (err) => {
+    assert.equal(err.name, 'AirWebBootError');
+    assert.equal(err.code, CODES.SCRIPT_ERROR);
+    assert.equal(err.details.failed, 1);
+    assert.match(err.message, /boom/);
+    return true;
+  });
+  assert.equal(bootFail.state, 'failed');
+  assert.equal(bootFail.getDiagnostics().errors.some((e) => e.code === CODES.SCRIPT_ERROR), true);
+  assert.deepEqual(bootFail.dispose().alreadyDisposed, false);
+  assert.equal(bootFail.dispose().alreadyDisposed, true);
+
+  const recorded = createRecordingEvaluator({
+    run(record) {
+      if (record.code === 'boom()') throw new Error('script boom');
+    },
+  });
+  const bootRecord = makeBoot({ html, evaluator: recorded.evaluate, allowScriptErrors: true, baseUrl: undefined }).boot;
+  try {
+    await bootRecord.init();
+    assert.equal(bootRecord.scriptSummary.failed, 1);
+    assert.equal(bootRecord.scriptSummary.executed, 2);
+    assert.deepEqual(recorded.calls.map((c) => c.code), ['ok()', 'boom()', 'after()']);
+    const diag = bootRecord.getDiagnostics();
+    assert.equal(diag.scripts.failed, 1);
+    assert.ok(diag.errors.some((e) => e.phase === 'evaluate' && /script boom/.test(e.message)));
+    assert.equal(diag.state, 'ready');
+  } finally {
+    bootRecord.dispose();
+  }
+});
+
+test('external script fetch failure fails closed with SCRIPT_LOAD_FAILED and disposes partial resources', async () => {
+  const html = '<html><body><script src="js/missing.js"></script><script>later()</script></body></html>';
+  const fetchTable = createFetchTable({ [BASE]: html });
+  const evaluator = createRecordingEvaluator();
+  const { boot } = makeBoot({
+    fetchText: fetchTable.fetchText,
+    fetchBytes: fetchTable.fetchBytes,
+    evaluator: evaluator.evaluate,
+  });
+  await assert.rejects(boot.init(), (err) => {
+    assert.equal(err.code, CODES.SCRIPT_LOAD_FAILED);
+    assert.equal(err.details.failed, 1);
+    assert.equal(err.details.entries[0].src, 'https://games.test/box/js/missing.js');
+    assert.equal(err.details.entries[0].error.phase, 'load');
+    return true;
+  });
+  assert.equal(evaluator.calls.length, 0, 'later inline script does not run when stopOnError stops the queue');
+  assert.equal(boot.webhost.disposed, true, 'partial webhost disposed after failed init');
+  assert.equal(boot.canvasBackend.getStats().disposed, true, 'partial canvas backend disposed after failed init');
+  boot.dispose();
+
+  const recordedEval = createRecordingEvaluator();
+  const bootRecord = makeBoot({
+    fetchText: fetchTable.fetchText,
+    fetchBytes: fetchTable.fetchBytes,
+    evaluator: recordedEval.evaluate,
+    allowScriptErrors: true,
+  }).boot;
+  try {
+    await bootRecord.init();
+    assert.equal(bootRecord.scriptSummary.failed, 1);
+    assert.equal(bootRecord.scriptSummary.executed, 1);
+    assert.deepEqual(recordedEval.calls.map((c) => c.code), ['later()']);
+    assert.ok(bootRecord.getDiagnostics().errors.some((e) => e.phase === 'load'));
+  } finally {
+    bootRecord.dispose();
+  }
+});
+
+test('module scripts with static import/export syntax fail closed as SCRIPT_ERROR without invoking the evaluator', async () => {
+  const html = '<html><body><script type="module">import x from "./dep.js";</script></body></html>';
+  const evaluator = createRecordingEvaluator();
+  const { boot } = makeBoot({ html, evaluator: evaluator.evaluate, baseUrl: undefined });
+  await assert.rejects(boot.init(), (err) => {
+    assert.equal(err.code, CODES.SCRIPT_ERROR);
+    assert.match(err.message, /import/);
+    return true;
+  });
+  assert.equal(evaluator.calls.length, 0);
+  boot.dispose();
+});
+
+test('scripts without an injected evaluator fail with EVALUATOR_REQUIRED while script-less pages still boot', async () => {
+  const withScripts = makeBoot({ html: '<html><body><script>needsEval()</script></body></html>', baseUrl: undefined }).boot;
+  await assert.rejects(withScripts.init(), (err) => {
+    assert.equal(err.code, CODES.EVALUATOR_REQUIRED);
+    assert.equal(withScripts.state, 'failed');
+    return true;
+  });
+  withScripts.dispose();
+
+  const withoutScripts = makeBoot({ html: '<html><body><p>static</p></body></html>', baseUrl: undefined }).boot;
+  try {
+    await withoutScripts.init();
+    assert.equal(withoutScripts.scriptSummary.executed, 0);
+    assert.equal(withoutScripts.scriptSummary.failed, 0);
+    assert.equal(withoutScripts.state, 'ready');
+  } finally {
+    withoutScripts.dispose();
+  }
+});
+
+test('script-created DOM and styles are captured in the assembly HTML snapshot and ordered cssTexts', async () => {
+  const html = '<html><head><style>.base{color:#000}</style></head><body><canvas id="game"></canvas><script>bootstrap()</script></body></html>';
+  const evaluator = createRecordingEvaluator({
+    run(record) {
+      const doc = record.win.document;
+      if (record.code === 'bootstrap()') {
+        const hud = doc.createElement('div');
+        hud.setAttribute('id', 'hud');
+        hud.textContent = 'score';
+        doc.body.appendChild(hud);
+        const style = doc.createElement('style');
+        style.textContent = '.hud{color:#fff}';
+        doc.head.appendChild(style);
+      }
+    },
+  });
+  const { stubAssembly, boot } = makeBoot({
+    html,
+    baseUrl: undefined,
+    evaluator: evaluator.evaluate,
+  });
+  try {
+    await boot.init();
+    assert.deepEqual(boot.cssTexts, ['.base{color:#000}', '.hud{color:#fff}']);
+    const assemblyOptions = stubAssembly.instances[0].record.options;
+    assert.deepEqual(assemblyOptions.cssTexts, boot.cssTexts);
+    assert.ok(assemblyOptions.html.includes('id="hud"'));
+    assert.ok(assemblyOptions.html.includes('id="game"'));
+    assert.equal(assemblyOptions.html.includes('<style'), false);
+    assert.equal(boot.assemblyHtmlInfo.strippedStyles, 2);
+    assert.equal(boot.doc.getElementById('hud').textContent, 'score');
+  } finally {
+    boot.dispose();
+  }
+});

@@ -1,0 +1,825 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+
+import { createAirGameBoot, AIR_WEB_BOOT_ERROR as CODES } from '../../src/air-web-boot/index.mjs';
+import { createDocumentSync } from '../../src/air-web-boot/doc-sync.mjs';
+import { buildAssemblyHtml } from '../../src/air-web-boot/resources.mjs';
+import { readStyleInfo } from '../../src/air-input/hit-test.mjs';
+import { buildDocumentFromHtml } from '../../src/air-vnode/html-builder.mjs';
+import {
+  createFakeEnv,
+  createFakeHost,
+  createMockGL2,
+  readFontShaperWasm,
+  createRecordingEvaluator,
+  createFetchTable,
+  createStubAssemblyFactory,
+  createStubPresenterFactory,
+} from './helpers.mjs';
+
+const WASM = readFontShaperWasm();
+const BASE = 'https://games.test/fix/index.html';
+
+function createRealBoot(options = {}) {
+  const gl = options.gl || createMockGL2({});
+  const envBundle = options.envBundle || createFakeEnv({ gl });
+  const evaluator = options.evaluator || createRecordingEvaluator();
+  const boot = createAirGameBoot({
+    env: envBundle.env,
+    host: options.host,
+    baseUrl: options.baseUrl,
+    fetchText: options.fetchText,
+    fetchBytes: options.fetchBytes,
+    shaperWasmBytes: options.stubAssembly ? undefined : WASM,
+    viewport: options.viewport,
+    options: {
+      html: options.html,
+      mode: options.mode,
+      evaluator: evaluator.evaluate,
+      ...(options.bootOptions || {}),
+    },
+  });
+  return { boot, envBundle, gl, evaluator };
+}
+
+test('P1-1 post-init DOM, text, class, inline style and child mutations mirror into the rendered AIR1 document', async () => {
+  const html = [
+    '<html><head><style>',
+    '.box{width:100px;height:40px;background:#ff0000}',
+    '.box.active{height:90px}',
+    '</style></head><body><div id="b" class="box">hello</div><script>noop</script></body></html>',
+  ].join('');
+  const { boot } = createRealBoot({ html });
+  try {
+    await boot.init();
+    assert.equal(boot.mode, 'dom-ui');
+    const first = boot.render(16);
+    assert.equal(first.rendered, true);
+    const runsText = () => (boot.runtimeHandle.diagnostics().renderedRuns || [])
+      .filter((run) => typeof run.text === 'string')
+      .map((run) => run.text);
+    assert.ok(runsText().some((text) => text.includes('hello')), `expected hello in runs, got ${JSON.stringify(runsText())}`);
+
+    const b = boot.doc.getElementById('b');
+    b.textContent = 'WORLD-CHANGED';
+    b.className = 'box active';
+    b.style.width = '300px';
+    const added = boot.doc.createElement('div');
+    added.id = 'added';
+    added.textContent = 'ADDED';
+    added.style.cssText = 'width:50px;height:20px;background:#00ff00';
+    boot.doc.body.appendChild(added);
+
+    const second = boot.render(32);
+    assert.equal(second.rendered, true, 'live document mutations force a non-clean assembly frame');
+    const asmB = boot.runtimeHandle.doc.getElementById('b');
+    assert.ok(asmB);
+    assert.equal(asmB.textContent, 'WORLD-CHANGED');
+    assert.equal(asmB.className, 'box active');
+    assert.equal(asmB.style.width, '300px');
+    assert.equal(b.clientWidth, 300);
+    assert.equal(b.clientHeight, 90, 'class change mirrored to the assembly layout');
+    const asmAdded = boot.runtimeHandle.doc.getElementById('added');
+    assert.ok(asmAdded, 'post-init element mirrored into the assembly document');
+    assert.equal(asmAdded.textContent, 'ADDED');
+    assert.equal(boot.doc.getElementById('added').clientWidth, 50);
+    assert.ok(runsText().some((text) => text.includes('WORLD-CHANGED')));
+    assert.ok(runsText().some((text) => text.includes('ADDED')));
+
+    boot.window.requestAnimationFrame(() => {
+      b.textContent = 'RAF-MUTATED';
+      boot.doc.body.removeChild(added);
+    });
+    const third = boot.render(48);
+    assert.equal(third.drainedCallbacks, 1);
+    assert.equal(third.rendered, true);
+    assert.equal(boot.runtimeHandle.doc.getElementById('b').textContent, 'RAF-MUTATED');
+    assert.equal(boot.runtimeHandle.doc.getElementById('added'), null);
+    assert.equal(boot.doc.getElementById('added'), null);
+    assert.ok(runsText().some((text) => text.includes('RAF-MUTATED')));
+    assert.equal(runsText().some((text) => text.includes('ADDED')), false);
+
+    const textNode = boot.doc.getElementById('b').firstChild;
+    assert.equal(textNode.nodeType, 3);
+    textNode.data = 'TEXT-DATA';
+    const fourth = boot.render(64);
+    assert.equal(fourth.rendered, true);
+    assert.equal(boot.runtimeHandle.doc.getElementById('b').firstChild.data, 'TEXT-DATA');
+    assert.ok(runsText().some((text) => text.includes('TEXT-DATA')));
+
+    const syncStats = boot.getDiagnostics().documentSync;
+    assert.ok(syncStats.syncedRecords >= 2);
+    assert.ok(syncStats.createdNodes >= 1);
+    assert.ok(syncStats.pairedNodes >= 4);
+    assert.equal(syncStats.resolverWrapped, true);
+    assert.ok(syncStats.styleRecords > 0);
+  } finally {
+    boot.dispose();
+  }
+});
+
+test('P1-1/P1-3 live :hover and :focus pseudo states reach AIR1 style resolution and layout', async () => {
+  const html = [
+    '<html><head><style>',
+    '.btn{width:100px;height:40px;background:#ff0000}',
+    '.btn:hover{width:180px;background:#00ff00}',
+    '.btn:focus{height:70px}',
+    '</style></head><body><button id="btn" class="btn">Go</button></body></html>',
+  ].join('');
+  const { boot, envBundle } = createRealBoot({ html });
+  try {
+    await boot.init();
+    const first = boot.render(16);
+    assert.equal(first.rendered, true);
+    const btn = boot.doc.getElementById('btn');
+    assert.equal(btn.clientWidth, 100);
+    assert.equal(btn.clientHeight, 40);
+
+    envBundle.screenCanvas.dispatch('pointermove', {
+      clientX: 20, clientY: 20, button: 0, buttons: 0, pointerId: 1, pointerType: 'mouse', timeStamp: 10,
+    });
+    assert.equal(btn._pseudo.has('hover'), true, 'real pointermove sets :hover on the live button');
+    assert.equal(btn._pseudo.has('focus'), false);
+
+    const second = boot.render(32);
+    assert.equal(second.rendered, true);
+    assert.equal(boot.runtimeHandle.doc.getElementById('btn')._pseudo.has('hover'), true, 'hover pseudo state mirrored to the assembly');
+    assert.equal(btn.clientWidth, 180, 'stylesheet :hover width rule applied');
+    assert.equal(btn.clientHeight, 40);
+
+    envBundle.screenCanvas.dispatch('pointermove', {
+      clientX: 600, clientY: 460, button: 0, buttons: 0, pointerId: 1, pointerType: 'mouse', timeStamp: 20,
+    });
+    assert.equal(btn._pseudo.has('hover'), false);
+    const third = boot.render(48);
+    assert.equal(third.rendered, true);
+    assert.equal(btn.clientWidth, 100);
+
+    boot.doc.setPseudoState(btn, 'focus', true);
+    const fourth = boot.render(64);
+    assert.equal(fourth.rendered, true);
+    assert.equal(boot.runtimeHandle.doc.getElementById('btn')._pseudo.has('focus'), true);
+    assert.equal(btn.clientHeight, 70, 'stylesheet :focus height rule applied');
+
+    boot.doc.setPseudoState(btn, 'focus', false);
+    const fifth = boot.render(80);
+    assert.equal(fifth.rendered, true);
+    assert.equal(btn.clientHeight, 40);
+  } finally {
+    boot.dispose();
+  }
+});
+
+test('P1-2 webgl2-3d redraws the AIR1 UI overlay on every presented game frame', async () => {
+  const html = '<html><body><canvas id="gl"></canvas><div id="hud" style="width:60px;height:20px;background:#00ff00"></div><script>start</script></body></html>';
+  const evaluator = createRecordingEvaluator({
+    run(record) {
+      const win = record.win;
+      const gl = win.document.getElementById('gl').getContext('webgl2');
+      win.__gl = gl;
+      win.__frames = [];
+      win.__loop = (ts) => {
+        win.__frames.push(ts);
+        gl.clear(gl.COLOR_BUFFER_BIT);
+        win.requestAnimationFrame(win.__loop);
+      };
+      win.requestAnimationFrame(win.__loop);
+    },
+  });
+  const gl = createMockGL2({});
+  const envBundle = createFakeEnv({ gl });
+  const boot = createAirGameBoot({
+    env: envBundle.env,
+    baseUrl: undefined,
+    shaperWasmBytes: WASM,
+    options: { html, evaluator: evaluator.evaluate },
+  });
+  try {
+    await boot.init();
+    assert.equal(boot.mode, 'webgl2-3d');
+    const draws0 = gl.callsOf('drawArraysInstanced').length;
+    const first = boot.render(16);
+    assert.equal(first.rendered, true);
+    const draws1 = gl.callsOf('drawArraysInstanced').length;
+    assert.ok(draws1 > draws0, 'AIR1 UI drew on frame 1');
+    const second = boot.render(32);
+    assert.equal(second.rendered, true, 'frame 2 is not skipped as clean');
+    const draws2 = gl.callsOf('drawArraysInstanced').length;
+    assert.ok(draws2 > draws1, 'AIR1 UI drew on frame 2');
+    const third = boot.render(48);
+    assert.equal(third.rendered, true, 'frame 3 is not skipped as clean');
+    const draws3 = gl.callsOf('drawArraysInstanced').length;
+    assert.ok(draws3 > draws2, 'AIR1 UI drew on frame 3');
+    assert.deepEqual(boot.window.__frames, [16, 32, 48]);
+    assert.equal(gl.state.clearCalls.length, 3, 'only the game clears; AIR1 overlay never clears');
+    assert.equal(boot.noClearMode, true);
+  } finally {
+    boot.dispose();
+  }
+});
+
+test('P1-2 canvas2d re-presents the ready texture on game rAF ticks even when the canvas upload is unchanged', async () => {
+  const html = '<html><body><canvas id="game" width="64" height="32"></canvas><script>start</script></body></html>';
+  const evaluator = createRecordingEvaluator({
+    run(record) {
+      const win = record.win;
+      const canvas = win.document.getElementById('game');
+      const ctx = canvas.getContext('2d');
+      ctx.fillStyle = '#ff0000';
+      ctx.fillRect(0, 0, 64, 32);
+      win.__frames = [];
+      win.__loop = (ts) => {
+        win.__frames.push(ts);
+        win.requestAnimationFrame(win.__loop);
+      };
+      win.requestAnimationFrame(win.__loop);
+    },
+  });
+  const gl = createMockGL2({});
+  const envBundle = createFakeEnv({ gl });
+  const presented = [];
+  const boot = createAirGameBoot({
+    env: envBundle.env,
+    baseUrl: undefined,
+    shaperWasmBytes: WASM,
+    options: {
+      html,
+      evaluator: evaluator.evaluate,
+      drawGameTexture(handle, info, opts) {
+        presented.push({ handle, info: { ...info }, timestamp: opts.timestamp });
+        return { drew: true };
+      },
+    },
+  });
+  try {
+    await boot.init();
+    assert.equal(boot.mode, 'canvas2d');
+    const first = boot.render(16);
+    assert.equal(first.rendered, true);
+    assert.equal(first.uploaded, true);
+    assert.equal(presented.length, 1);
+
+    const second = boot.render(32);
+    assert.equal(second.drainedCallbacks, 1);
+    assert.equal(second.uploaded, false, 'game rAF callback did not paint the canvas');
+    assert.equal(second.upload.skipped, true);
+    assert.equal(second.rendered, true, 'a game rAF tick still presents the ready game texture');
+    assert.equal(presented.length, 2, 'drawGameTexture invoked on the clean-upload tick');
+    assert.equal(presented[1].info.ready, true);
+    assert.equal(presented[1].timestamp, 32);
+    assert.equal(boot.getDiagnostics().frames.presentCalls, 2);
+    assert.equal(boot.getDiagnostics().frames.presentSkipped, 0);
+  } finally {
+    boot.dispose();
+  }
+});
+
+test('P1-3 hit testing honors stylesheet pointer-events, z-index and visibility through resolved style records', async () => {
+  const html = [
+    '<html><head><style>',
+    '#btn{position:absolute;left:0;top:0;width:100px;height:40px;z-index:10;background:#0088ff}',
+    '#fx{position:fixed;left:0;top:0;width:640px;height:480px;pointer-events:none;z-index:50;background:#111}',
+    '#vis{position:absolute;left:0;top:0;width:100px;height:40px;visibility:hidden;z-index:60;background:#222}',
+    '#zlow{position:absolute;left:0;top:0;width:100px;height:40px;z-index:5;background:#333}',
+    '#zhigh{position:absolute;left:200px;top:0;width:100px;height:40px;z-index:30;background:#444}',
+    '#btn2{position:absolute;left:200px;top:0;width:100px;height:40px;z-index:10;background:#555}',
+    '</style></head><body>',
+    '<button id="btn">Start</button><div id="fx"></div><div id="vis"></div>',
+    '<div id="zlow"></div><div id="zhigh"></div><button id="btn2">Two</button>',
+    '<script>bind</script></body></html>',
+  ].join('');
+  const clicks = [];
+  const evaluator = createRecordingEvaluator({
+    run(record) {
+      const doc = record.win.document;
+      doc.getElementById('btn').addEventListener('click', () => clicks.push('btn'));
+      doc.getElementById('btn2').addEventListener('click', () => clicks.push('btn2'));
+    },
+  });
+  const { boot, envBundle } = createRealBoot({ html, evaluator });
+  try {
+    await boot.init();
+    const first = boot.render(16);
+    assert.equal(first.rendered, true);
+    const btn = boot.doc.getElementById('btn');
+    const fx = boot.doc.getElementById('fx');
+    const vis = boot.doc.getElementById('vis');
+    const zhigh = boot.doc.getElementById('zhigh');
+    const btn2 = boot.doc.getElementById('btn2');
+    assert.ok(btn.styleRecord, 'resolved StyleRecord written back to live node');
+    assert.equal(readStyleInfo(btn.styleRecord).zIndex, 10);
+    assert.equal(readStyleInfo(fx.styleRecord).pointerEventsNone, true, 'stylesheet pointer-events:none resolved');
+    assert.equal(readStyleInfo(vis.styleRecord).visibilityHidden, true, 'stylesheet visibility:hidden resolved');
+    assert.equal(readStyleInfo(zhigh.styleRecord).zIndex, 30);
+
+    const rect = btn.getBoundingClientRect();
+    assert.equal(rect.width, 100);
+    assert.equal(rect.height, 40);
+    const cx = rect.x + rect.width / 2;
+    const cy = rect.y + rect.height / 2;
+    envBundle.screenCanvas.dispatch('pointerdown', { clientX: cx, clientY: cy, button: 0, buttons: 1, pointerId: 1, pointerType: 'mouse', timeStamp: 5 });
+    envBundle.screenCanvas.dispatch('pointerup', { clientX: cx, clientY: cy, button: 0, buttons: 0, pointerId: 1, pointerType: 'mouse', timeStamp: 9 });
+    assert.deepEqual(clicks, ['btn'], 'pointer-events:none overlay, hidden high-z node and lower-z sibling do not swallow the click');
+    assert.equal(boot.inputBridge.getState().lastClick.target, btn);
+
+    const rect2 = btn2.getBoundingClientRect();
+    assert.equal(rect2.width, 100);
+    const cx2 = rect2.x + rect2.width / 2;
+    const cy2 = rect2.y + rect2.height / 2;
+    envBundle.screenCanvas.dispatch('pointerdown', { clientX: cx2, clientY: cy2, button: 0, buttons: 1, pointerId: 2, pointerType: 'mouse', timeStamp: 15 });
+    envBundle.screenCanvas.dispatch('pointerup', { clientX: cx2, clientY: cy2, button: 0, buttons: 0, pointerId: 2, pointerType: 'mouse', timeStamp: 19 });
+    assert.equal(boot.inputBridge.getState().lastHit.target, zhigh, 'z-index 30 beats the later DOM z-index 10 button');
+    assert.deepEqual(clicks, ['btn']);
+  } finally {
+    boot.dispose();
+  }
+});
+
+test('P1-3 layout snapshot refresh clears stale geometry when a node is hidden and restores it when shown', async () => {
+  const html = '<html><body><div id="box" style="width:100px;height:40px;background:#ff0000"></div></body></html>';
+  const { boot } = createRealBoot({ html });
+  try {
+    await boot.init();
+    boot.render(16);
+    const box = boot.doc.getElementById('box');
+    const hasBoxRun = () => (boot.runtimeHandle.diagnostics().renderedRuns || [])
+      .some((run) => run.kind === 'box' && run.rect[2] === 100 && run.rect[3] === 40);
+    assert.equal(box.clientWidth, 100);
+    assert.equal(box.clientHeight, 40);
+    assert.equal(boot.layout.getRect(box).width, 100);
+    assert.equal(hasBoxRun(), true);
+
+    box.style.display = 'none';
+    const second = boot.render(32);
+    assert.equal(second.rendered, true);
+    assert.equal(box.clientWidth, 0, 'hidden node must not keep its stale 100px layout box');
+    assert.equal(box.clientHeight, 0);
+    assert.equal(boot.layout.getRect(box), null);
+    assert.equal(hasBoxRun(), false);
+
+    box.style.display = 'block';
+    const third = boot.render(48);
+    assert.equal(third.rendered, true);
+    assert.equal(box.clientWidth, 100);
+    assert.equal(box.clientHeight, 40);
+    assert.ok(boot.layout.getRect(box));
+    assert.equal(hasBoxRun(), true);
+  } finally {
+    boot.dispose();
+  }
+});
+
+test('P1-4 present hook GL mutations do not corrupt the AIR1 UI draw state', async () => {
+  const html = '<html><body><canvas id="game" width="48" height="24"></canvas><div id="ui" style="width:80px;height:30px;background:#00ff00"></div><script>paint</script></body></html>';
+  const evaluator = createRecordingEvaluator({
+    run(record) {
+      const win = record.win;
+      const ctx = win.document.getElementById('game').getContext('2d');
+      ctx.fillStyle = '#ff0000';
+      ctx.fillRect(0, 0, 48, 24);
+    },
+  });
+  const gl = createMockGL2({});
+  const envBundle = createFakeEnv({ gl });
+  const hookVao = gl.createVertexArray();
+  const hookProgram = gl.createProgram();
+  const drawStates = [];
+  const originalDraw = gl.drawArraysInstanced;
+  gl.drawArraysInstanced = (...args) => {
+    drawStates.push({
+      vao: gl.state.boundVao,
+      program: gl.state.currentProgram,
+      blendFunc: gl.state.blendFunc ? gl.state.blendFunc.slice() : null,
+      viewport: gl.state.viewport.slice(),
+    });
+    return originalDraw.apply(gl, args);
+  };
+  let hookCalls = 0;
+  const boot = createAirGameBoot({
+    env: envBundle.env,
+    baseUrl: undefined,
+    shaperWasmBytes: WASM,
+    options: {
+      html,
+      evaluator: evaluator.evaluate,
+      present(ctx) {
+        hookCalls += 1;
+        assert.ok(ctx.gl, 'present hook receives the shared GL context');
+        ctx.gl.bindVertexArray(hookVao);
+        ctx.gl.useProgram(hookProgram);
+        ctx.gl.blendFunc(ctx.gl.SRC_ALPHA, ctx.gl.ONE_MINUS_SRC_ALPHA);
+        ctx.gl.viewport(0, 0, 11, 22);
+        if (ctx.renderer && ctx.renderer._uniforms && ctx.renderer._uniforms.viewport) {
+          ctx.gl.uniform2f(ctx.renderer._uniforms.viewport, 7, 9);
+        }
+      },
+    },
+  });
+  try {
+    await boot.init();
+    assert.equal(boot.mode, 'canvas2d');
+    const result = boot.render(16);
+    assert.equal(result.rendered, true);
+    assert.equal(hookCalls, 1);
+    const renderer = boot.runtimeHandle.renderer;
+    assert.ok(drawStates.length >= 1, 'AIR1 UI draw calls were submitted after the hook');
+    for (const state of drawStates) {
+      assert.equal(state.vao, renderer.vao, 'UI draw binds the renderer VAO, not the hook VAO');
+      assert.equal(state.program, renderer.program, 'UI draw uses the renderer program');
+      assert.deepEqual(state.blendFunc.slice(0, 2), [gl.ONE, gl.ONE_MINUS_SRC_ALPHA], 'UI draw uses premultiplied-alpha blend');
+      assert.deepEqual(state.viewport, [0, 0, 640, 480], 'UI draw restores the renderer viewport');
+    }
+    assert.deepEqual(gl.state.uniform_uViewport, [640, 480], 'uViewport uniform is re-applied after the hook');
+    assert.deepEqual(gl.state.uniform_uDpr, 1);
+    assert.notEqual(gl.state.boundVao, hookVao);
+    assert.notEqual(gl.state.currentProgram, hookProgram);
+  } finally {
+    boot.dispose();
+  }
+});
+
+test('P1-5 host screen canvas backing store and CSS box match viewport x DPR at init and on resize', async () => {
+  const envBundle = createFakeEnv({ width: 1000, height: 900, dpr: 2 });
+  const fetchTable = createFetchTable({ [BASE]: '<html><body><div id="x">x</div></body></html>' });
+  const boot = createAirGameBoot({
+    env: envBundle.env,
+    baseUrl: BASE,
+    fetchText: fetchTable.fetchText,
+    fetchBytes: fetchTable.fetchBytes,
+    shaperWasmBytes: WASM,
+  });
+  try {
+    await boot.init();
+    const canvas = envBundle.screenCanvas;
+    assert.equal(boot.screenCanvas, canvas);
+    assert.equal(canvas.width, 2000, 'backing width = round(1000 * 2)');
+    assert.equal(canvas.height, 1800, 'backing height = round(900 * 2)');
+    assert.equal(canvas.style.width, '1000px');
+    assert.equal(canvas.style.height, '900px');
+    assert.equal(canvas.style.position, 'fixed');
+    assert.equal(canvas.style.left, '0px');
+    assert.equal(canvas.style.top, '0px');
+    const diag = boot.getDiagnostics();
+    assert.deepEqual(diag.screenCanvas, {
+      width: 2000, height: 1800, cssWidth: '1000px', cssHeight: '900px', dpr: 2, cssApplied: true,
+    });
+    assert.doesNotThrow(() => JSON.parse(JSON.stringify(diag)));
+
+    envBundle.setViewport({ width: 800, height: 600 });
+    const listeners = envBundle.windowListeners.get('resize') || [];
+    assert.ok(listeners.length >= 1, 'BrowserHost subscribed a window resize listener');
+    for (const fn of listeners.slice()) fn({ type: 'resize' });
+    assert.deepEqual(boot.viewport, { width: 800, height: 600, dpr: 2 });
+    assert.equal(canvas.width, 1600);
+    assert.equal(canvas.height, 1200);
+    assert.equal(canvas.style.width, '800px');
+    assert.equal(canvas.style.height, '600px');
+    assert.equal(boot.getDiagnostics().screenCanvas.width, 1600);
+    assert.equal(boot.window.innerWidth, 800);
+    assert.equal(boot.window.innerHeight, 600);
+  } finally {
+    boot.dispose();
+  }
+});
+
+test('P1-5 injected hosts also get screen canvas sizing at init and on host resize', async () => {
+  const envBundle = createFakeEnv();
+  const hostBundle = createFakeHost({ gl: envBundle.gl, width: 320, height: 200, dpr: 2 });
+  const stubAssembly = createStubAssemblyFactory();
+  const boot = createAirGameBoot({
+    env: envBundle.env,
+    host: hostBundle.host,
+    baseUrl: undefined,
+    viewport: { width: 320, height: 200, dpr: 2 },
+    options: { html: '<html><body><p>x</p></body></html>', deps: { createAssembly: stubAssembly } },
+  });
+  try {
+    await boot.init();
+    const screen = hostBundle.host.getScreenCanvas();
+    assert.equal(screen.width, 640);
+    assert.equal(screen.height, 400);
+    assert.equal(screen.style.width, '320px');
+    assert.equal(screen.style.height, '200px');
+    hostBundle.emitResize({ width: 500, height: 300, dpr: 1 });
+    assert.equal(screen.width, 500);
+    assert.equal(screen.height, 300);
+    assert.equal(screen.style.width, '500px');
+    assert.equal(screen.style.height, '300px');
+    assert.equal(boot.getDiagnostics().screenCanvas.width, 500);
+    assert.equal(boot.getDiagnostics().screenCanvas.cssHeight, '300px');
+  } finally {
+    boot.dispose();
+  }
+});
+
+test('P1-5 contextAttributes/canvas/gl host options are forwarded to createBrowserHost', async () => {
+  const envBundle = createFakeEnv();
+  const hostBundle = createFakeHost({ gl: envBundle.gl });
+  const calls = [];
+  const fakeCanvas = { id: 'injected-canvas' };
+  const fakeGl = { id: 'injected-gl' };
+  const boot = createAirGameBoot({
+    env: envBundle.env,
+    baseUrl: BASE,
+    fetchText: createFetchTable({ [BASE]: '<html><body><p>hostopts</p></body></html>' }).fetchText,
+    options: {
+      contextAttributes: { antialias: true, depth: true },
+      canvas: fakeCanvas,
+      hostOptions: { gl: fakeGl },
+      deps: {
+        createBrowserHost(env, hostOptions) {
+          calls.push({ env, hostOptions, argc: arguments.length });
+          return hostBundle.host;
+        },
+        createAssembly: createStubAssemblyFactory(),
+      },
+    },
+  });
+  try {
+    await boot.init();
+    assert.equal(calls.length, 1);
+    assert.equal(calls[0].argc, 2);
+    assert.equal(calls[0].env, envBundle.env);
+    assert.deepEqual(calls[0].hostOptions, {
+      gl: fakeGl,
+      contextAttributes: { antialias: true, depth: true },
+      canvas: fakeCanvas,
+    });
+    assert.equal(boot.screenCanvas, hostBundle.host.getScreenCanvas());
+  } finally {
+    boot.dispose();
+  }
+});
+
+test('P1-6 dispose racing an in-flight createAssembly disposes the created assembly once and aborts init as DISPOSED', async () => {
+  const envBundle = createFakeEnv();
+  let releaseAssembly = null;
+  let enteredResolve;
+  const entered = new Promise((resolve) => { enteredResolve = resolve; });
+  let disposeCalls = 0;
+  const boot = createAirGameBoot({
+    env: envBundle.env,
+    baseUrl: undefined,
+    options: {
+      html: '<html><body><div id="x">x</div></body></html>',
+      deps: {
+        createAssembly: async () => {
+          enteredResolve();
+          await new Promise((resolve) => { releaseAssembly = resolve; });
+          return {
+            version: 'stub/1',
+            renderFrame() { return { rendered: true }; },
+            dispose() { disposeCalls += 1; },
+          };
+        },
+      },
+    },
+  });
+  const p = boot.init();
+  await entered;
+  const disposeResult = boot.dispose();
+  assert.equal(disposeResult.disposed, true);
+  assert.equal(disposeResult.alreadyDisposed, false);
+  assert.equal(boot.disposed, true);
+  assert.equal(boot.webhost.disposed, true);
+  assert.equal(boot.canvasBackend.getStats().disposed, true);
+  assert.equal(boot.doc._layoutProvider, null);
+  releaseAssembly();
+  await assert.rejects(p, (err) => {
+    assert.equal(err.name, 'AirWebBootError');
+    assert.equal(err.code, CODES.DISPOSED);
+    return true;
+  });
+  assert.equal(disposeCalls, 1, 'assembly created after dispose is disposed exactly once');
+  assert.equal(boot.state, 'disposed');
+  assert.equal(boot.getDiagnostics().state, 'disposed');
+  const second = boot.dispose();
+  assert.equal(second.alreadyDisposed, true);
+  assert.equal(disposeCalls, 1);
+});
+
+test('P1-6 dispose while awaiting assembly readiness disposes the assembly once and aborts init as DISPOSED', async () => {
+  const envBundle = createFakeEnv();
+  let resolveReady;
+  const ready = new Promise((resolve) => { resolveReady = resolve; });
+  let disposeCalls = 0;
+  let created = false;
+  const boot = createAirGameBoot({
+    env: envBundle.env,
+    baseUrl: undefined,
+    options: {
+      html: '<html><body><div id="y">y</div></body></html>',
+      deps: {
+        createAssembly: () => {
+          created = true;
+          return {
+            version: 'stub/1',
+            ready,
+            renderFrame() { return { rendered: true }; },
+            dispose() { disposeCalls += 1; },
+          };
+        },
+      },
+    },
+  });
+  const p = boot.init();
+  for (let i = 0; i < 50 && !created; i += 1) await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(created, true);
+  await new Promise((resolve) => setImmediate(resolve));
+  const disposed = boot.dispose();
+  assert.equal(disposed.disposed, true);
+  resolveReady({ ok: true, loaded: false, family: 'font', error: null });
+  await assert.rejects(p, (err) => err.code === CODES.DISPOSED);
+  assert.equal(disposeCalls, 1);
+  boot.dispose();
+  assert.equal(disposeCalls, 1);
+});
+
+test('P1-6 dispose during an in-flight external CSS fetch aborts init as DISPOSED without creating the assembly', async () => {
+  const envBundle = createFakeEnv();
+  let resolveCss;
+  let cssRequested = false;
+  let factoryCalls = 0;
+  const boot = createAirGameBoot({
+    env: envBundle.env,
+    baseUrl: BASE,
+    fetchText(url) {
+      cssRequested = true;
+      void url;
+      return new Promise((resolve) => { resolveCss = resolve; });
+    },
+    options: {
+      html: '<html><head><link rel="stylesheet" href="css/a.css"></head><body><p>css</p></body></html>',
+      deps: {
+        createAssembly: () => {
+          factoryCalls += 1;
+          throw new Error('assembly must not be created after dispose');
+        },
+      },
+    },
+  });
+  const p = boot.init();
+  for (let i = 0; i < 50 && !cssRequested; i += 1) await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(cssRequested, true);
+  assert.ok(resolveCss);
+  boot.dispose();
+  resolveCss('.x{color:red}');
+  await assert.rejects(p, (err) => err.code === CODES.DISPOSED);
+  assert.equal(factoryCalls, 0);
+  assert.equal(boot.webhost.disposed, true);
+  assert.equal(boot.canvasBackend.getStats().disposed, true);
+  assert.equal(boot.inputBridge, null, 'input bridge was not created after dispose interrupted CSS loading');
+  assert.equal(boot.doc._layoutProvider, null);
+  assert.equal(boot.state, 'disposed');
+});
+
+test('auto mode re-detects a canvas/context created after init and switches the pipeline live', async () => {
+  const html = '<html><body><div id="app">x</div><script>late</script></body></html>';
+  const evaluator2d = createRecordingEvaluator({
+    run(record) {
+      const win = record.win;
+      win.__made = false;
+      win.__loop = () => {
+        if (win.__made) return;
+        win.__made = true;
+        const canvas = win.document.createElement('canvas');
+        canvas.id = 'late';
+        canvas.width = 40;
+        canvas.height = 20;
+        win.document.body.appendChild(canvas);
+        win.__ctx = canvas.getContext('2d');
+        win.__ctx.fillRect(0, 0, 4, 4);
+      };
+      win.requestAnimationFrame(win.__loop);
+    },
+  });
+  const presenterStub = createStubPresenterFactory();
+  const stubAssembly = createStubAssemblyFactory();
+  const envBundle = createFakeEnv();
+  const boot = createAirGameBoot({
+    env: envBundle.env,
+    baseUrl: undefined,
+    options: {
+      html,
+      evaluator: evaluator2d.evaluate,
+      deps: { createAssembly: stubAssembly, createPresenter: presenterStub },
+    },
+  });
+  try {
+    await boot.init();
+    assert.equal(boot.mode, 'dom-ui');
+    assert.equal(boot.detectedMode, 'dom-ui');
+    assert.equal(presenterStub.instances.length, 0);
+    const result = boot.render(16);
+    assert.equal(result.mode, 'canvas2d');
+    assert.equal(result.rendered, true);
+    assert.equal(result.uploaded, true);
+    assert.equal(boot.mode, 'canvas2d');
+    assert.equal(boot.detectedMode, 'canvas2d');
+    assert.equal(presenterStub.instances.length, 1);
+    assert.equal(boot.presenter, presenterStub.instances[0]);
+    assert.equal(boot.getDiagnostics().modeSwitches, 1);
+  } finally {
+    boot.dispose();
+  }
+
+  const evaluatorGl = createRecordingEvaluator({
+    run(record) {
+      const win = record.win;
+      win.__made = false;
+      win.__loop = () => {
+        if (win.__made) return;
+        win.__made = true;
+        const canvas = win.document.createElement('canvas');
+        canvas.id = 'late-gl';
+        win.document.body.appendChild(canvas);
+        win.__gl = canvas.getContext('webgl2');
+      };
+      win.requestAnimationFrame(win.__loop);
+    },
+  });
+  const stub2 = createStubAssemblyFactory();
+  const envBundle2 = createFakeEnv();
+  const boot2 = createAirGameBoot({
+    env: envBundle2.env,
+    baseUrl: undefined,
+    options: { html, evaluator: evaluatorGl.evaluate, deps: { createAssembly: stub2 } },
+  });
+  try {
+    await boot2.init();
+    assert.equal(boot2.mode, 'dom-ui');
+    const result = boot2.render(16);
+    assert.equal(result.mode, 'webgl2-3d');
+    assert.equal(result.rendered, true);
+    assert.equal(boot2.mode, 'webgl2-3d');
+    assert.equal(boot2.noClearMode, true);
+    assert.equal(boot2.presenter, null);
+    assert.equal(stub2.instances[0].record.beginFrameOptions[0].clear, false, 'mode switch installed the no-clear renderer hook before the frame');
+    assert.equal(boot2.getDiagnostics().modeSwitches, 1);
+    assert.equal(boot2.window.__gl, envBundle2.gl);
+  } finally {
+    boot2.dispose();
+  }
+});
+
+test('doc-sync unit edges: style elements stay unmirrored, moved nodes re-parent, removed nodes detach and resolver hooks restore', () => {
+  const live = buildDocumentFromHtml('<html><head><style>.a{color:red}</style></head><body><div id="a"><span id="s">s</span></div><div id="b"></div></body></html>');
+  const info = buildAssemblyHtml(live, '');
+  const asm = buildDocumentFromHtml(info.html);
+  const sync = createDocumentSync({ liveDoc: live, assemblyDoc: asm });
+  sync.pairAll();
+  sync.syncWholeTree();
+  assert.equal(asm.querySelectorAll('style').length, 0);
+
+  const extraStyle = live.createElement('style');
+  extraStyle.textContent = '.x{color:blue}';
+  live.head.appendChild(extraStyle);
+  const btn = live.createElement('button');
+  btn.setAttribute('id', 'btn');
+  btn.className = 'btn';
+  btn.textContent = 'Go';
+  live.body.appendChild(btn);
+  const span = live.getElementById('s');
+  live.getElementById('b').appendChild(span);
+  const a = live.getElementById('a');
+  a.setAttribute('data-state', 'open');
+  const gone = live.createElement('em');
+  gone.setAttribute('id', 'gone');
+  a.appendChild(gone);
+  a.removeChild(gone);
+  const flushed = sync.flushLiveDirty();
+  assert.ok(flushed.count >= 1);
+  assert.ok(flushed.records.some((record) => record.node === btn || record.node.nodeType === 1));
+  assert.equal(asm.querySelectorAll('style').length, 0, 'post-init style elements are not mirrored');
+  assert.equal(asm.getElementById('btn').textContent, 'Go');
+  assert.equal(asm.getElementById('btn').className, 'btn');
+  assert.equal(asm.getElementById('a').contains(asm.getElementById('btn')), false);
+  assert.equal(asm.getElementById('a').contains(asm.getElementById('s')), false);
+  assert.equal(asm.getElementById('a').contains(asm.getElementById('gone')), false);
+  assert.equal(asm.getElementById('b').contains(asm.getElementById('s')), true);
+  assert.equal(asm.getElementById('b').firstChild.textContent, 's');
+  assert.equal(asm.getElementById('a').getAttribute('data-state'), 'open');
+  assert.equal(sync.resolveLiveNode(asm.getElementById('btn')), btn);
+  assert.equal(sync.resolveAssemblyNode(btn), asm.getElementById('btn'));
+
+  const liveBtn = live.getElementById('btn');
+  liveBtn.setPseudoState('hover', true);
+  const asmBtn = asm.getElementById('btn');
+  const record = { marker: true };
+  let seenPseudo = null;
+  const fakeResolver = {
+    resolveTree(root, opts) {
+      void root;
+      seenPseudo = typeof opts.pseudoStates === 'function' ? opts.pseudoStates(asmBtn) : null;
+      return { styles: new Map([[asmBtn, record]]) };
+    },
+  };
+  const before = fakeResolver.resolveTree;
+  assert.equal(sync.attachResolver(fakeResolver), true);
+  const result = fakeResolver.resolveTree(asm, {});
+  assert.ok(seenPseudo instanceof Set && seenPseudo.has('hover'));
+  assert.equal(liveBtn.styleRecord, record);
+  assert.equal(result.styles.get(asmBtn), record);
+  sync.dispose();
+  assert.equal(fakeResolver.resolveTree, before, 'dispose restores the original resolver method');
+});

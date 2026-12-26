@@ -1,0 +1,1855 @@
+/**
+ * Standalone SVG serialization for air-vnode <svg> subtrees.
+ *
+ * serializeSvgNode turns an <svg> VNode subtree into a standalone SVG string:
+ * xmlns is always present, viewBox is preserved, width/height come from the
+ * options, then the root attributes, then the viewBox size. Presentation
+ * attributes and sanitized inline style declarations are kept, and
+ * `currentColor` paint values are baked to the element's effective color so
+ * the string renders the same outside the host tree. An optional
+ * `resolveStyle` source may supply computed presentation values per element:
+ *
+ *   - function(node) returning null, a plain object
+ *     ({fill, stroke, color, opacity, fillOpacity, strokeOpacity, strokeWidth})
+ *     or a StyleRecord;
+ *   - a Map / WeakMap from node to such a value;
+ *   - a resolver object exposing resolveNode(node) (e.g. air-style
+ *     StyleResolver). StyleRecord values contribute computed `color` and
+ *     `opacity`; for real StyleResolver instances the cascaded `effective`
+ *     presentation declarations (fill/stroke/fill-opacity/stroke-opacity/
+ *     stroke-width) are also read from the resolver cache after resolveNode()
+ *     so stylesheet class rules reach the standalone output.
+ *
+ * When resolveStyle supplies fill/stroke/color/opacity for an element, those
+ * declarations are removed from the emitted inline style and emitted as
+ * presentation attributes instead, so the baked value always wins. For real
+ * StyleResolver instances, winning `initial`/`unset`/`inherit` (or unresolved
+ * var()) declarations that reset SVG presentation properties are baked to the
+ * property's CSS initial value, and explicit `!important` rules override stale
+ * inline/attribute opacity. A bare StyleRecord carries no cascade provenance,
+ * so its default opacity of 1 does not overwrite an authored opacity; pass the
+ * resolver object (or a plain object with an explicit opacity entry) when an
+ * explicit `opacity: 1` must override authored opacity.
+ *
+ * Sanitization is fail-closed: invalid tag/attribute names are dropped;
+ * script, SMIL animation, foreignObject and embedding elements are dropped
+ * with their subtrees; on* event attributes, xml:base and xlink:* attributes
+ * other than validated xlink:href are removed; href/src/xlink:href attributes
+ * only survive as #fragment or data:image/* references; CSS url(...) tokens
+ * (including unclosed or CSS-escaped forms) must be well-formed local
+ * fragments, and image-set()/-webkit-image-set()/image()/src() arguments may
+ * only carry local fragments or safe data:image strings; CSS comments are
+ * recognized only on unescaped `/*` outside strings and unquoted `url(...)`
+ * tokens (whose `/*` text is literal URL content per CSS Syntax 3) before
+ * escapes are decoded and @import/expression/URL checks run; presentation
+ * attributes outside the paint set (e.g. cursor, marker-*) still pass the
+ * URL and resource-function checks; a <style> element whose CSS carries
+ * imports, external references or script schemes is dropped entirely.
+ * Text and attribute serialization strips XML 1.0-invalid control characters
+ * and rejects unpaired UTF-16 surrogates.
+ *
+ * Pure JS: no host builtin imports, no host globals. Duck-typed nodes
+ * ({nodeType, tagName/_tagLower, childNodes, _attrs Map, attributes Map,
+ * getAttributeNames/getAttribute, style}) work as well as real VNodes.
+ */
+
+import { STYLE_U32, readStyleF32 } from '../air-contracts/style-contract.mjs';
+import { matchSelector } from '../air-style/selector.mjs';
+import { matchesMedia } from '../air-style/resolver.mjs';
+import {
+  SVG_NS,
+  canonicalAttrName,
+  canonicalSvgTagName,
+  kebabToCamel,
+} from '../air-vnode/helpers.mjs';
+
+const XLINK_NS = 'http' + '://www.w3.org/1999/xlink';
+const MAX_DEPTH = 512;
+const DEFAULT_COLOR = '#000000';
+
+const DROP_TAGS = new Set([
+  'script', 'foreignobject', 'iframe', 'object', 'embed', 'portal',
+  'link', 'meta', 'base', 'form', 'input', 'textarea', 'select', 'button',
+  'noscript', 'frame', 'frameset', 'applet', 'audio', 'video', 'source',
+  'track', 'animate', 'set', 'animatetransform', 'animatemotion',
+  'animatecolor', 'discard', 'handler', 'listener', 'annotation-xml',
+]);
+
+const SVG_ELEMENT_ALLOWLIST = new Set([
+  'a', 'altglyph', 'altglyphdef', 'altglyphitem', 'circle', 'clippath',
+  'color-profile', 'cursor', 'defs', 'desc', 'ellipse', 'feblend',
+  'fecolormatrix', 'fecomponenttransfer', 'fecomposite', 'feconvolvematrix',
+  'fediffuselighting', 'fedisplacementmap', 'fedistantlight', 'fedropshadow',
+  'feflood', 'fefunca', 'fefuncb', 'fefuncg', 'fefuncr', 'fegaussianblur',
+  'feimage', 'femerge', 'femergenode', 'femorphology', 'feoffset',
+  'fepointlight', 'fespecularlighting', 'fespotlight', 'fetile',
+  'feturbulence', 'filter', 'font', 'font-face', 'font-face-format',
+  'font-face-name', 'font-face-src', 'font-face-uri', 'g', 'glyph',
+  'glyphref', 'hatch', 'hatchpath', 'hkern', 'image', 'line',
+  'lineargradient', 'marker', 'mask', 'mesh', 'meshgradient', 'meshpatch',
+  'meshrow', 'metadata', 'missing-glyph', 'mpath', 'path', 'pattern',
+  'polygon', 'polyline', 'radialgradient', 'rect', 'solidcolor', 'stop',
+  'style', 'svg', 'switch', 'symbol', 'text', 'textpath', 'title', 'tref',
+  'tspan', 'use', 'view', 'vkern',
+]);
+
+const SVG_TAG_CANONICAL_EXTRA = Object.freeze({
+  meshgradient: 'meshGradient',
+  meshgradienttransform: 'meshGradientTransform',
+  meshpatch: 'meshPatch',
+  meshrow: 'meshRow',
+  solidcolor: 'solidColor',
+  hatchpath: 'hatchPath',
+});
+
+const SVG_LOCAL_NAME_RE = /^[A-Za-z][A-Za-z0-9._-]*$/;
+const XML_ATTR_NAME_RE = /^[A-Za-z_][A-Za-z0-9._-]*(?::[A-Za-z_][A-Za-z0-9._-]*)?$/;
+const ALLOWED_XML_ATTRS = new Set(['xml:lang', 'xml:space', 'xml:id']);
+const CSS_PROP_NAME_RE = /^(?:--[A-Za-z0-9_-]+|-?[A-Za-z][A-Za-z0-9-]*)$/;
+
+const URL_ATTRS = new Set([
+  'href', 'xlink:href', 'src', 'action', 'formaction', 'poster',
+  'background', 'cite', 'longdesc', 'ping', 'dynsrc', 'lowsrc', 'usemap',
+]);
+
+const PRESENTATION_PROPS = Object.freeze([
+  'fill', 'stroke', 'color', 'opacity',
+  'fill-opacity', 'stroke-opacity', 'stroke-width',
+]);
+
+const CSS_PRESENTATION_ATTRS = new Set([
+  'fill', 'stroke', 'color', 'opacity', 'stop-color', 'flood-color',
+  'lighting-color', 'fill-opacity', 'stroke-opacity', 'stroke-width',
+  'stroke-dasharray', 'stroke-dashoffset', 'stroke-linecap',
+  'stroke-linejoin', 'stroke-miterlimit', 'fill-rule', 'clip-rule',
+]);
+
+const BAKE_PROPS = new Set([
+  'fill', 'stroke', 'color', 'stop-color', 'flood-color', 'lighting-color',
+]);
+
+const RECORD_NORMALIZED = Symbol('airSvgRecordNormalized');
+const RECORD_OPACITY_CASCADE = Symbol('airSvgRecordOpacityCascade');
+const RESOLVED_RESETS = Symbol('airSvgResolvedResets');
+const DEFAULT_RESOLVER_VIEWPORT = Object.freeze({ width: 0, height: 0 });
+const RESET_CAPABLE_PROPS = Object.freeze([
+  'fill', 'stroke', 'opacity', 'fill-opacity', 'stroke-opacity', 'stroke-width',
+]);
+const CSS_INITIAL_VALUES = Object.freeze({
+  fill: '#000000',
+  stroke: 'none',
+  opacity: '1',
+  'fill-opacity': '1',
+  'stroke-opacity': '1',
+  'stroke-width': '1px',
+});
+
+function hasUnpairedSurrogate(s) {
+  for (let i = 0; i < s.length; i += 1) {
+    const code = s.charCodeAt(i);
+    if (code >= 0xd800 && code <= 0xdbff) {
+      const next = i + 1 < s.length ? s.charCodeAt(i + 1) : 0;
+      if (next >= 0xdc00 && next <= 0xdfff) {
+        i += 1;
+        continue;
+      }
+      return true;
+    }
+    if (code >= 0xdc00 && code <= 0xdfff) return true;
+  }
+  return false;
+}
+
+function isXmlNoncharacter(cp) {
+  return (cp >= 0xfdd0 && cp <= 0xfdef)
+    || (cp <= 0x10ffff && (cp & 0xffff) >= 0xfffe);
+}
+
+function isXmlSafeBmpCode(code) {
+  return code === 0x9 || code === 0xa || code === 0xd
+    || (code >= 0x20 && code <= 0x7e)
+    || (code >= 0x80 && code <= 0xd7ff)
+    || (code >= 0xe000 && code <= 0xfffd
+      && !(code >= 0xfdd0 && code <= 0xfdef));
+}
+
+function hasXmlInvalidChar(value) {
+  const raw = String(value ?? '');
+  for (let i = 0; i < raw.length; i += 1) {
+    const code = raw.charCodeAt(i);
+    if (code >= 0xd800 && code <= 0xdbff) {
+      const next = i + 1 < raw.length ? raw.charCodeAt(i + 1) : 0;
+      if (next >= 0xdc00 && next <= 0xdfff) {
+        const cp = 0x10000 + ((code - 0xd800) << 10) + (next - 0xdc00);
+        if (isXmlNoncharacter(cp)) return true;
+        i += 1;
+        continue;
+      }
+      return true;
+    }
+    if (code >= 0xdc00 && code <= 0xdfff) return true;
+    if (!isXmlSafeBmpCode(code)) return true;
+  }
+  return false;
+}
+
+function xmlSafeText(value) {
+  const raw = String(value ?? '');
+  if (hasUnpairedSurrogate(raw)) {
+    throw new TypeError('serializeSvgNode: text or attribute contains an unpaired UTF-16 surrogate');
+  }
+  let out = '';
+  for (let i = 0; i < raw.length; i += 1) {
+    const code = raw.charCodeAt(i);
+    if (code >= 0xd800 && code <= 0xdbff) {
+      const cp = 0x10000 + ((code - 0xd800) << 10) + (raw.charCodeAt(i + 1) - 0xdc00);
+      if (!isXmlNoncharacter(cp)) out += raw[i] + raw[i + 1];
+      i += 1;
+      continue;
+    }
+    if (isXmlSafeBmpCode(code)) out += raw[i];
+  }
+  return out;
+}
+
+function escapeText(s) {
+  return xmlSafeText(s)
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;');
+}
+
+function escapeAttr(s) {
+  return xmlSafeText(s)
+    .replace(/&/g, '&amp;')
+    .replace(/"/g, '&quot;')
+    .replace(/</g, '&lt;');
+}
+
+function clamp01(n) {
+  return n < 0 ? 0 : n > 1 ? 1 : n;
+}
+
+function fmtNum(n) {
+  return String(Math.round(n * 10000) / 10000);
+}
+
+function fmtDim(n) {
+  return Number.isInteger(n) ? String(n) : fmtNum(n);
+}
+
+function isCurrentColorValue(v) {
+  return typeof v === 'string' && v.trim().toLowerCase() === 'currentcolor';
+}
+
+function isCssIdentChar(ch) {
+  if (!ch) return false;
+  return /[A-Za-z0-9_-]/.test(ch) || ch.charCodeAt(0) >= 0x80;
+}
+
+function findMatchingParen(s, openIndex) {
+  const len = s.length;
+  let depth = 0;
+  for (let i = openIndex; i < len; i += 1) {
+    const ch = s[i];
+    if (ch === '"' || ch === "'") {
+      const q = ch;
+      i += 1;
+      while (i < len) {
+        const c = s[i];
+        if (c === '\\' && i + 1 < len) {
+          i += 2;
+          continue;
+        }
+        i += 1;
+        if (c === q) break;
+      }
+      i -= 1;
+      continue;
+    }
+    if (ch === '(') depth += 1;
+    else if (ch === ')') {
+      depth -= 1;
+      if (depth === 0) return i;
+    }
+  }
+  return -1;
+}
+
+function indexOfTopLevelComma(s) {
+  const len = s.length;
+  let depth = 0;
+  for (let i = 0; i < len; i += 1) {
+    const ch = s[i];
+    if (ch === '"' || ch === "'") {
+      const q = ch;
+      i += 1;
+      while (i < len) {
+        const c = s[i];
+        if (c === '\\' && i + 1 < len) {
+          i += 2;
+          continue;
+        }
+        i += 1;
+        if (c === q) break;
+      }
+      i -= 1;
+      continue;
+    }
+    if (ch === '(') depth += 1;
+    else if (ch === ')') depth = Math.max(0, depth - 1);
+    else if (ch === ',' && depth === 0) return i;
+  }
+  return -1;
+}
+
+/**
+ * Replace standalone CSS `currentColor` tokens without touching url(...)
+ * fragment ids, var(...) custom property names or quoted strings. A
+ * currentColor fallback after the comma in var(--name, fallback) is baked.
+ */
+function bakeCurrentColor(value, color) {
+  const s = String(value ?? '');
+  if (!/currentcolor/i.test(s)) return s;
+  const len = s.length;
+  let out = '';
+  let i = 0;
+  while (i < len) {
+    const ch = s[i];
+    if (ch === '"' || ch === "'") {
+      const q = ch;
+      out += ch;
+      i += 1;
+      while (i < len) {
+        const c = s[i];
+        out += c;
+        if (c === '\\' && i + 1 < len) {
+          out += s[i + 1];
+          i += 2;
+          continue;
+        }
+        i += 1;
+        if (c === q) break;
+      }
+      continue;
+    }
+    const prev = i > 0 ? s[i - 1] : '';
+    if (!isCssIdentChar(prev) && /[A-Za-z_-]/.test(ch)) {
+      let j = i;
+      while (j < len && isCssIdentChar(s[j])) j += 1;
+      const word = s.slice(i, j).toLowerCase();
+      if (word === 'url' || word === 'var') {
+        let k = j;
+        while (k < len && /\s/.test(s[k])) k += 1;
+        if (s[k] === '(') {
+          const close = findMatchingParen(s, k);
+          if (close < 0) {
+            out += s.slice(i);
+            break;
+          }
+          if (word === 'url') {
+            out += s.slice(i, close + 1);
+            i = close + 1;
+            continue;
+          }
+          const inner = s.slice(k + 1, close);
+          const comma = indexOfTopLevelComma(inner);
+          if (comma < 0) {
+            out += s.slice(i, close + 1);
+          } else {
+            const namePart = inner.slice(0, comma);
+            const fallback = inner.slice(comma + 1);
+            out += s.slice(i, k + 1) + namePart + ',' + bakeCurrentColor(fallback, color) + ')';
+          }
+          i = close + 1;
+          continue;
+        }
+      }
+      const token = s.slice(i, j);
+      out += token.toLowerCase() === 'currentcolor' ? color : token;
+      i = j;
+      continue;
+    }
+    out += ch;
+    i += 1;
+  }
+  return out;
+}
+
+function tagLowerOf(node) {
+  if (typeof node._tagLower === 'string' && node._tagLower) {
+    return node._tagLower.toLowerCase();
+  }
+  const t = typeof node.tagName === 'string'
+    ? node.tagName
+    : (typeof node.nodeName === 'string' ? node.nodeName : '');
+  return t.toLowerCase();
+}
+
+function resolveElementTag(node) {
+  const lower = tagLowerOf(node);
+  if (!SVG_LOCAL_NAME_RE.test(lower)) return null;
+  if (!SVG_ELEMENT_ALLOWLIST.has(lower)) return null;
+  let tag = SVG_TAG_CANONICAL_EXTRA[lower] || canonicalSvgTagName(lower);
+  const candidate = node._tagCanonical;
+  if (typeof candidate === 'string' && candidate
+    && candidate.toLowerCase() === lower
+    && /^[A-Za-z][A-Za-z0-9._-]*$/.test(candidate)) {
+    tag = candidate;
+  }
+  if (!/^[A-Za-z][A-Za-z0-9._-]*$/.test(tag)) return null;
+  if (!SVG_ELEMENT_ALLOWLIST.has(tag.toLowerCase())) return null;
+  return { lower, tag };
+}
+
+function childrenOf(node) {
+  return Array.isArray(node.childNodes) ? node.childNodes.slice() : [];
+}
+
+function textDataOf(node) {
+  if (typeof node.data === 'string') return node.data;
+  if (typeof node.textContent === 'string') return node.textContent;
+  if (typeof node.nodeValue === 'string') return node.nodeValue;
+  return '';
+}
+
+function attrEntries(node) {
+  if (node._attrs instanceof Map) return [...node._attrs.entries()];
+  if (node.attributes instanceof Map) return [...node.attributes.entries()];
+  if (typeof node.getAttributeNames === 'function') {
+    const out = [];
+    for (const name of node.getAttributeNames()) {
+      let v = '';
+      try { v = node.getAttribute(name); } catch { v = ''; }
+      out.push([name, v ?? '']);
+    }
+    return out;
+  }
+  if (node.attributes && typeof node.attributes === 'object') {
+    return Object.entries(node.attributes);
+  }
+  return [];
+}
+
+function nodeAttrValue(node, lowerName) {
+  for (const [k, v] of attrEntries(node)) {
+    if (String(k).toLowerCase() === lowerName) {
+      return xmlSafeText(v == null ? '' : v);
+    }
+  }
+  return null;
+}
+
+function cssNewlineLengthAt(s, i) {
+  const ch = s[i];
+  if (ch === '\r') return s[i + 1] === '\n' ? 2 : 1;
+  if (ch === '\n' || ch === '\f') return 1;
+  return 0;
+}
+
+function isCssValidEscapeAt(s, i) {
+  if (s[i] !== '\\' || i + 1 >= s.length) return false;
+  return cssNewlineLengthAt(s, i + 1) === 0;
+}
+
+function consumeCssEscapeEnd(s, i) {
+  const next = s[i + 1];
+  if (next === undefined) return i + 1;
+  if (next === '\r') return s[i + 2] === '\n' ? i + 3 : i + 2;
+  if (next === '\n' || next === '\f') return i + 2;
+  if (/[0-9a-fA-F]/.test(next)) {
+    let j = i + 1;
+    let count = 0;
+    while (j < s.length && count < 6 && /[0-9a-fA-F]/.test(s[j])) {
+      j += 1;
+      count += 1;
+    }
+    if (j < s.length) {
+      if (s[j] === '\r' && s[j + 1] === '\n') j += 2;
+      else if (' \t\n\r\f'.includes(s[j])) j += 1;
+    }
+    return j;
+  }
+  return i + 2;
+}
+
+function isCssIdentStartAt(s, i) {
+  const ch = s[i];
+  if (!ch) return false;
+  const code = ch.charCodeAt(0);
+  if ((code >= 0x41 && code <= 0x5a) || (code >= 0x61 && code <= 0x7a)
+    || ch === '_' || code >= 0x80) {
+    return true;
+  }
+  if (ch === '-') {
+    const next = s[i + 1];
+    if (!next) return false;
+    if (next === '-' || next === '_' || /[A-Za-z]/.test(next)
+      || next.charCodeAt(0) >= 0x80) {
+      return true;
+    }
+    return isCssValidEscapeAt(s, i + 1);
+  }
+  return isCssValidEscapeAt(s, i);
+}
+
+function consumeCssIdentEnd(s, i) {
+  let j = i;
+  while (j < s.length) {
+    if (isCssValidEscapeAt(s, j)) {
+      j = consumeCssEscapeEnd(s, j);
+      continue;
+    }
+    const ch = s[j];
+    if (/[A-Za-z0-9_-]/.test(ch) || ch.charCodeAt(0) >= 0x80) {
+      j += 1;
+      continue;
+    }
+    break;
+  }
+  return j;
+}
+
+function stripCssComments(text) {
+  const s = String(text ?? '');
+  const len = s.length;
+  let out = '';
+  let i = 0;
+  while (i < len) {
+    const ch = s[i];
+    if (ch === '"' || ch === "'") {
+      const q = ch;
+      out += ch;
+      i += 1;
+      while (i < len) {
+        const c = s[i];
+        if (c === '\\') {
+          const end = consumeCssEscapeEnd(s, i);
+          out += s.slice(i, end);
+          i = end;
+          continue;
+        }
+        if (c === q) {
+          out += c;
+          i += 1;
+          break;
+        }
+        if (cssNewlineLengthAt(s, i) > 0) break;
+        out += c;
+        i += 1;
+      }
+      continue;
+    }
+    if (ch === '/' && s[i + 1] === '*') {
+      const end = s.indexOf('*/', i + 2);
+      if (end < 0) break;
+      i = end + 2;
+      continue;
+    }
+    if (isCssIdentStartAt(s, i)) {
+      const identEnd = consumeCssIdentEnd(s, i);
+      if (identEnd < len && s[identEnd] === '('
+        && decodeCssEscapes(s.slice(i, identEnd)).toLowerCase() === 'url') {
+        let look = identEnd + 1;
+        while (look < len) {
+          const nl = cssNewlineLengthAt(s, look);
+          if (nl > 0) look += nl;
+          else if (s[look] === ' ' || s[look] === '\t') look += 1;
+          else break;
+        }
+        const quoted = look < len && (s[look] === '"' || s[look] === "'");
+        if (!quoted) {
+          // Unquoted url( token: CSS Syntax 3 §4.3.6 consumes everything up to
+          // the terminating ')' as literal URL text, so `/*` / `*/` inside it
+          // are never comments. Copy the token verbatim so the URL scanner
+          // inspects the same characters a browser would.
+          let j = identEnd + 1;
+          while (j < len) {
+            const c = s[j];
+            if (c === '\\') {
+              j = consumeCssEscapeEnd(s, j);
+              continue;
+            }
+            if (c === ')') {
+              j += 1;
+              break;
+            }
+            j += 1;
+          }
+          out += s.slice(i, j);
+          i = j;
+          continue;
+        }
+      }
+      out += s.slice(i, identEnd);
+      i = identEnd;
+      continue;
+    }
+    if (ch === '\\') {
+      // A CSS escape keeps the backslash and escaped code point together:
+      // `\/` is an escaped slash, not the start of a comment, so `\/*` must
+      // survive comment stripping and be decoded for the safety checks.
+      const end = consumeCssEscapeEnd(s, i);
+      out += s.slice(i, end);
+      i = end;
+      continue;
+    }
+    out += ch;
+    i += 1;
+  }
+  return out;
+}
+
+function decodeCssEscapes(text) {
+  const s = String(text ?? '');
+  let out = '';
+  for (let i = 0; i < s.length; i += 1) {
+    const ch = s[i];
+    if (ch !== '\\') {
+      out += ch;
+      continue;
+    }
+    if (i + 1 >= s.length) continue;
+    const next = s[i + 1];
+    if (next === '\n' || next === '\f') {
+      i += 1;
+      continue;
+    }
+    if (next === '\r') {
+      i += s[i + 2] === '\n' ? 2 : 1;
+      continue;
+    }
+    if (/[0-9a-fA-F]/.test(next)) {
+      let hex = '';
+      let j = i + 1;
+      while (j < s.length && hex.length < 6 && /[0-9a-fA-F]/.test(s[j])) {
+        hex += s[j];
+        j += 1;
+      }
+      if (j < s.length) {
+        if (s[j] === '\r' && s[j + 1] === '\n') j += 2;
+        else if (' \t\n\r\f'.includes(s[j])) j += 1;
+      }
+      let cp = parseInt(hex, 16);
+      if (!Number.isFinite(cp) || cp === 0 || cp > 0x10ffff || (cp >= 0xd800 && cp <= 0xdfff)) {
+        cp = 0xfffd;
+      }
+      out += String.fromCodePoint(cp);
+      i = j - 1;
+      continue;
+    }
+    out += next;
+    i += 1;
+  }
+  return out;
+}
+
+function decodeCssForScan(text) {
+  return decodeCssEscapes(stripCssComments(text));
+}
+
+function scanCssUrls(decoded) {
+  const s = String(decoded ?? '');
+  const lower = s.toLowerCase();
+  const urls = [];
+  let malformed = false;
+  let i = 0;
+  while (i < s.length) {
+    const idx = lower.indexOf('url', i);
+    if (idx < 0) break;
+    const prev = idx > 0 ? s[idx - 1] : '';
+    if (isCssIdentChar(prev)) {
+      i = idx + 3;
+      continue;
+    }
+    let j = idx + 3;
+    while (j < s.length && /\s/.test(s[j])) j += 1;
+    if (s[j] !== '(') {
+      i = idx + 3;
+      continue;
+    }
+    const start = idx;
+    j += 1;
+    while (j < s.length && /\s/.test(s[j])) j += 1;
+    let target = '';
+    let tokenBad = false;
+    if (j < s.length && (s[j] === '"' || s[j] === "'")) {
+      const q = s[j];
+      j += 1;
+      let closed = false;
+      while (j < s.length) {
+        const c = s[j];
+        if (c === '\\') {
+          target += c;
+          if (j + 1 < s.length) {
+            target += s[j + 1];
+            j += 2;
+          } else {
+            j += 1;
+          }
+          continue;
+        }
+        if (c === q) {
+          closed = true;
+          j += 1;
+          break;
+        }
+        if (c === '\n' || c === '\r' || c === '\f') break;
+        target += c;
+        j += 1;
+      }
+      if (!closed) {
+        tokenBad = true;
+      } else {
+        while (j < s.length && /\s/.test(s[j])) j += 1;
+        if (s[j] === ')') j += 1;
+        else tokenBad = true;
+      }
+    } else {
+      let closed = false;
+      while (j < s.length) {
+        const c = s[j];
+        if (c === ')') {
+          closed = true;
+          j += 1;
+          break;
+        }
+        if (c === '"' || c === "'" || c === '(' || c === '\\'
+          || c === ';' || c === '{' || c === '}' || c === '<' || c === '>'
+          || c === ' ' || c === '\t' || c === '\n' || c === '\r' || c === '\f'
+          || c.charCodeAt(0) < 0x20 || c.charCodeAt(0) === 0x7f) {
+          break;
+        }
+        target += c;
+        j += 1;
+      }
+      if (!closed) tokenBad = true;
+    }
+    const end = j;
+    urls.push({ target, malformed: tokenBad, start, end });
+    if (tokenBad) malformed = true;
+    i = Math.max(j, idx + 3);
+  }
+  return { urls, malformed };
+}
+
+const RESOURCE_FN_NAMES = new Set(['image-set', 'image', 'src']);
+
+function normalizeResourceFunctionName(ident) {
+  let name = String(ident ?? '').toLowerCase();
+  if (/^-(?:webkit|moz|ms|o)-/.test(name)) {
+    name = name.replace(/^-(?:webkit|moz|ms|o)-/, '');
+  }
+  return RESOURCE_FN_NAMES.has(name) ? name : null;
+}
+
+function resourceArgIsUnsafe(value, allowDataImage) {
+  const probe = normalizeUrlProbe(value);
+  if (isSafeFragmentUrl(probe)) return false;
+  if (allowDataImage && isSafeDataImageUrl(probe)) return false;
+  return true;
+}
+
+function isAllowedResourceBareToken(token) {
+  const t = String(token ?? '');
+  if (!t) return false;
+  if (t.startsWith('#')) return isSafeFragmentUrl(t);
+  if (/^\d+(?:\.\d+)?(?:x|dppx|dpi|dpcm)?$/i.test(t)) return true;
+  return /^[A-Za-z][A-Za-z0-9-]*$/.test(t);
+}
+
+function validateResourceFunctionArgs(inner, allowDataImage, depth = 0) {
+  if (depth > 16) return false;
+  const s = String(inner ?? '');
+  const len = s.length;
+  let i = 0;
+  while (i < len) {
+    const ch = s[i];
+    if (/\s/.test(ch) || ch === ',') {
+      i += 1;
+      continue;
+    }
+    if (ch === ')') return false;
+    if (ch === '"' || ch === "'") {
+      const q = ch;
+      let j = i + 1;
+      let val = '';
+      let closed = false;
+      while (j < len) {
+        const c = s[j];
+        if (c === '\\' && j + 1 < len) {
+          val += c + s[j + 1];
+          j += 2;
+          continue;
+        }
+        if (c === q) {
+          closed = true;
+          j += 1;
+          break;
+        }
+        val += c;
+        j += 1;
+      }
+      if (!closed) return false;
+      if (resourceArgIsUnsafe(val, allowDataImage)) return false;
+      i = j;
+      continue;
+    }
+    if (ch === '(') {
+      const close = findMatchingParen(s, i);
+      if (close < 0) return false;
+      if (!validateResourceFunctionArgs(s.slice(i + 1, close), allowDataImage, depth + 1)) {
+        return false;
+      }
+      i = close + 1;
+      continue;
+    }
+    let j = i;
+    while (j < len && !/[\s(),"']/.test(s[j])) j += 1;
+    const token = s.slice(i, j);
+    if (j < len && s[j] === '(') {
+      const close = findMatchingParen(s, j);
+      if (close < 0) return false;
+      const nestedName = token.toLowerCase().replace(/^-(?:webkit|moz|ms|o)-/, '');
+      const nested = s.slice(j + 1, close);
+      if (nestedName === 'type') {
+        // image-set() type() hints carry a MIME type string, never a URL.
+      } else if (nestedName === 'url') {
+        let target = nested.trim();
+        if (target && (target[0] === '"' || target[0] === "'")
+          && target[target.length - 1] === target[0]) {
+          target = target.slice(1, -1);
+        }
+        if (resourceArgIsUnsafe(target, allowDataImage)) return false;
+      } else if (!validateResourceFunctionArgs(nested, allowDataImage, depth + 1)) {
+        return false;
+      }
+      i = close + 1;
+      continue;
+    }
+    if (!isAllowedResourceBareToken(token)) return false;
+    i = j;
+  }
+  return true;
+}
+
+function cssResourceFunctionsAreSafe(decoded) {
+  const s = String(decoded ?? '');
+  const len = s.length;
+  let i = 0;
+  while (i < len) {
+    if (!isCssIdentChar(s[i])) {
+      i += 1;
+      continue;
+    }
+    if (i > 0 && isCssIdentChar(s[i - 1])) {
+      i += 1;
+      continue;
+    }
+    let j = i;
+    while (j < len && isCssIdentChar(s[j])) j += 1;
+    const name = normalizeResourceFunctionName(s.slice(i, j));
+    i = j;
+    if (!name) continue;
+    let k = j;
+    while (k < len && /\s/.test(s[k])) k += 1;
+    if (s[k] !== '(') continue;
+    const close = findMatchingParen(s, k);
+    if (close < 0) return false;
+    if (!validateResourceFunctionArgs(s.slice(k + 1, close), true, 0)) return false;
+  }
+  return true;
+}
+
+function hasOddTrailingBackslash(value) {
+  const s = String(value ?? '');
+  let count = 0;
+  for (let i = s.length - 1; i >= 0 && s[i] === '\\'; i -= 1) count += 1;
+  return (count % 2) === 1;
+}
+
+function isStructuralCssEscapeCode(code) {
+  return code === 0x28 || code === 0x29 || code === 0x22 || code === 0x27
+    || code === 0x3b || code === 0x7b || code === 0x7d || code === 0x5c
+    || code === 0x0a || code === 0x0d || code === 0x0c;
+}
+
+function hasStructuralCssEscape(value) {
+  const s = String(value ?? '');
+  for (let i = 0; i < s.length; i += 1) {
+    if (s[i] !== '\\') continue;
+    if (i + 1 >= s.length) return true;
+    const next = s[i + 1];
+    if (next === '\n' || next === '\f') {
+      i += 1;
+      continue;
+    }
+    if (next === '\r') {
+      i += s[i + 2] === '\n' ? 2 : 1;
+      continue;
+    }
+    if (/[0-9a-fA-F]/.test(next)) {
+      let j = i + 1;
+      let hex = '';
+      while (j < s.length && hex.length < 6 && /[0-9a-fA-F]/.test(s[j])) {
+        hex += s[j];
+        j += 1;
+      }
+      if (j < s.length) {
+        if (s[j] === '\r' && s[j + 1] === '\n') j += 2;
+        else if (' \t\n\r\f'.includes(s[j])) j += 1;
+      }
+      let cp = parseInt(hex, 16);
+      if (!Number.isFinite(cp) || cp === 0 || cp > 0x10ffff || (cp >= 0xd800 && cp <= 0xdfff)) {
+        cp = 0xfffd;
+      }
+      if (isStructuralCssEscapeCode(cp)) return true;
+      i = j - 1;
+      continue;
+    }
+    if (next === '\\') {
+      i += 1;
+      continue;
+    }
+    if (isStructuralCssEscapeCode(next.charCodeAt(0))) return true;
+    i += 1;
+  }
+  return false;
+}
+
+function hasUnclosedCssString(raw) {
+  const s = String(raw ?? '');
+  let quote = null;
+  for (let i = 0; i < s.length; i += 1) {
+    const ch = s[i];
+    if (quote !== null) {
+      if (ch === '\\') {
+        i += 1;
+        continue;
+      }
+      if (ch === quote) quote = null;
+      else if (ch === '\n' || ch === '\r' || ch === '\f') return true;
+      continue;
+    }
+    if (ch === '"' || ch === "'") quote = ch;
+    else if (ch === '\\') i += 1;
+  }
+  return quote !== null;
+}
+
+function quotesOnlyInsideUrls(text, urls) {
+  const s = String(text ?? '');
+  if (!/["']/.test(s)) return true;
+  for (let i = 0; i < s.length; i += 1) {
+    const ch = s[i];
+    if (ch !== '"' && ch !== "'") continue;
+    if (!urls.some((u) => i >= u.start && i < u.end)) return false;
+  }
+  return true;
+}
+
+function normalizeUrlProbe(value) {
+  return String(value ?? '')
+    .replace(/^[\u0000-\u0020]+|[\u0000-\u0020]+$/g, '')
+    .replace(/[\u0000-\u001f\u007f]/g, '');
+}
+
+function isSafeFragmentUrl(value) {
+  const t = String(value ?? '').trim();
+  return /^#[^\s"'()\\<>;{}]*$/.test(t);
+}
+
+function isSafeDataImageUrl(value) {
+  const t = normalizeUrlProbe(value);
+  if (!/^data:image\//i.test(t)) return false;
+  return !/[\s"'()<>\\]/.test(t);
+}
+
+function isSafeUrlAttrValue(value) {
+  const probe = normalizeUrlProbe(value);
+  if (/^(?:javascript|vbscript|livescript)\s*:/i.test(probe)) return false;
+  if (isSafeFragmentUrl(probe)) return true;
+  if (isSafeDataImageUrl(probe)) return true;
+  return false;
+}
+
+function analyzeCssTokens(value, { allowDataImage = false, rejectStrayQuotes = false } = {}) {
+  const raw = String(value ?? '').trim();
+  if (!raw) return { ok: false, value: null };
+  if (/[;{}=]/.test(raw)) return { ok: false, value: null };
+  const decoded = decodeCssForScan(raw);
+  if (/[;{}=]/.test(decoded)) return { ok: false, value: null };
+  if (/expression\s*\(/i.test(decoded)) return { ok: false, value: null };
+  if (/(?:javascript|vbscript|livescript)\s*:/i.test(decoded)) return { ok: false, value: null };
+  if (/@import\b/i.test(decoded)) return { ok: false, value: null };
+  const scan = scanCssUrls(decoded);
+  if (scan.malformed) return { ok: false, value: null };
+  if (rejectStrayQuotes && !quotesOnlyInsideUrls(decoded, scan.urls)) {
+    return { ok: false, value: null };
+  }
+  for (const u of scan.urls) {
+    if (isSafeFragmentUrl(u.target)) continue;
+    if (allowDataImage && isSafeDataImageUrl(u.target)) continue;
+    return { ok: false, value: null };
+  }
+  if (!cssResourceFunctionsAreSafe(decoded)) return { ok: false, value: null };
+  return { ok: true, value: raw };
+}
+
+/**
+ * Strict CSS value check for paint/color/presentation-attribute values.
+ * Returns the trimmed original string when safe, otherwise null.
+ */
+function sanitizeCssPaintValue(raw) {
+  if (raw === null || raw === undefined) return null;
+  let s;
+  if (typeof raw === 'number') {
+    if (!Number.isFinite(raw)) return null;
+    s = String(raw);
+  } else if (typeof raw === 'string') {
+    if (hasXmlInvalidChar(raw)) return null;
+    s = raw.trim();
+  } else {
+    return null;
+  }
+  if (!s) return null;
+  if (/[;{}\\\r\n<>]/.test(s)) return null;
+  if (s.includes('/*') || s.includes('*/')) return null;
+  if (/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/.test(s)) return null;
+  const check = analyzeCssTokens(s, { allowDataImage: false, rejectStrayQuotes: true });
+  return check.ok ? s : null;
+}
+
+function sanitizeCssDeclarationValue(raw) {
+  const s = xmlSafeText(raw).trim();
+  if (!s) return null;
+  if (/[;{}]/.test(s)) return null;
+  if (s.includes('/*') || s.includes('*/')) return null;
+  if (/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/.test(s)) return null;
+  if (hasOddTrailingBackslash(s)) return null;
+  if (hasStructuralCssEscape(s)) return null;
+  if (hasUnclosedCssString(s)) return null;
+  const decoded = decodeCssForScan(s);
+  if (/[;{}]/.test(decoded)) return null;
+  if (/expression\s*\(/i.test(decoded)) return null;
+  if (/(?:javascript|vbscript|livescript)\s*:/i.test(decoded)) return null;
+  if (/@import\b/i.test(decoded)) return null;
+  const scan = scanCssUrls(decoded);
+  if (scan.malformed) return null;
+  for (const u of scan.urls) {
+    if (!isSafeFragmentUrl(u.target)) return null;
+  }
+  if (!cssResourceFunctionsAreSafe(decoded)) return null;
+  return s;
+}
+
+function isSafeAttrValue(nameLower, rawValue) {
+  const value = xmlSafeText(rawValue == null ? '' : rawValue);
+  if (nameLower === 'xml:base') return false;
+  if (URL_ATTRS.has(nameLower)) return isSafeUrlAttrValue(value);
+  if (CSS_PRESENTATION_ATTRS.has(nameLower)) {
+    return sanitizeCssPaintValue(value) !== null;
+  }
+  const probe = normalizeUrlProbe(value);
+  if (/^(?:javascript|vbscript|livescript)\s*:/i.test(probe)) return false;
+  const decoded = decodeCssForScan(value);
+  if (/@import\b/i.test(decoded)) return false;
+  if (/(?:javascript|vbscript|livescript)\s*:/i.test(decoded)) return false;
+  if (/expression\s*\(/i.test(decoded)) return false;
+  const scan = scanCssUrls(decoded);
+  if (scan.malformed) return false;
+  for (const u of scan.urls) {
+    if (!isSafeFragmentUrl(u.target)) return false;
+  }
+  if (!cssResourceFunctionsAreSafe(decoded)) return false;
+  return true;
+}
+
+function buildAttrMap(node, ctx) {
+  const map = new Map();
+  for (const [rawName, rawValue] of attrEntries(node)) {
+    const raw = String(rawName);
+    if (!XML_ATTR_NAME_RE.test(raw)) continue;
+    const name = canonicalAttrName(raw, true);
+    if (!XML_ATTR_NAME_RE.test(name)) continue;
+    const lower = name.toLowerCase();
+    if (lower === 'style') continue;
+    if (lower === 'xmlns' || lower.startsWith('xmlns:')) continue;
+    if (lower === 'xml:base') continue;
+    const local = lower.includes(':') ? lower.slice(lower.lastIndexOf(':') + 1) : lower;
+    if (local.startsWith('on')) continue;
+    if (lower.includes(':')) {
+      const prefix = lower.slice(0, lower.indexOf(':'));
+      if (prefix === 'xlink') {
+        if (lower !== 'xlink:href') continue;
+      } else if (prefix === 'xml') {
+        if (!ALLOWED_XML_ATTRS.has(lower)) continue;
+      } else {
+        continue;
+      }
+    }
+    const value = xmlSafeText(rawValue == null ? '' : rawValue);
+    if (!isSafeAttrValue(lower, value)) continue;
+    if (map.has(lower)) continue;
+    if (lower === 'xlink:href') ctx.usesXlink = true;
+    map.set(lower, { name, value });
+  }
+  return map;
+}
+
+function normalizeStyleProp(prop) {
+  const p = String(prop).trim();
+  if (p.startsWith('--')) return p;
+  return p.replace(/[A-Z]/g, (m) => `-${m.toLowerCase()}`).toLowerCase();
+}
+
+function indexOfTopColon(s) {
+  let depth = 0;
+  let quote = null;
+  for (let i = 0; i < s.length; i += 1) {
+    const ch = s[i];
+    if (quote) {
+      if (ch === '\\') i += 1;
+      else if (ch === quote) quote = null;
+      continue;
+    }
+    if (ch === '"' || ch === "'") { quote = ch; continue; }
+    if (ch === '(') depth += 1;
+    else if (ch === ')') depth = Math.max(0, depth - 1);
+    else if (ch === ':' && depth === 0) return i;
+  }
+  return -1;
+}
+
+function parseStyleDecls(text) {
+  const out = [];
+  if (typeof text !== 'string' || !text) return out;
+  const clean = stripCssComments(xmlSafeText(text));
+  let depth = 0;
+  let quote = null;
+  let cur = '';
+  const flush = () => {
+    const chunk = cur;
+    cur = '';
+    const idx = indexOfTopColon(chunk);
+    if (idx <= 0) return;
+    const prop = chunk.slice(0, idx).trim();
+    let value = chunk.slice(idx + 1).trim();
+    if (!prop || !value) return;
+    let important = false;
+    const m = /\s*!\s*important\s*$/i.exec(value);
+    if (m) {
+      important = true;
+      value = value.slice(0, m.index).trim();
+      if (!value) return;
+    }
+    out.push({ prop: normalizeStyleProp(prop), value, important });
+  };
+  for (let i = 0; i < clean.length; i += 1) {
+    const ch = clean[i];
+    if (quote) {
+      cur += ch;
+      if (ch === '\\' && i + 1 < clean.length) {
+        cur += clean[i + 1];
+        i += 1;
+      } else if (ch === quote) {
+        quote = null;
+      }
+      continue;
+    }
+    if (ch === '"' || ch === "'") { quote = ch; cur += ch; continue; }
+    if (ch === '(') depth += 1;
+    else if (ch === ')') depth = Math.max(0, depth - 1);
+    if (ch === ';' && depth === 0) { flush(); continue; }
+    cur += ch;
+  }
+  flush();
+  return out;
+}
+
+function plainStyleObjectDecls(style) {
+  const out = [];
+  for (const key of Object.keys(style)) {
+    if (key === 'cssText' || key === 'length') continue;
+    const val = style[key];
+    if (val === null || val === undefined || typeof val === 'function') continue;
+    if (typeof val === 'object') {
+      if (typeof val.value === 'string' && val.value) {
+        out.push({ prop: normalizeStyleProp(key), value: val.value, important: val.important === true });
+      }
+      continue;
+    }
+    const value = String(val).trim();
+    if (value) {
+      out.push({ prop: normalizeStyleProp(key), value, important: false });
+    }
+  }
+  return out;
+}
+
+function collectInlineDecls(node) {
+  const style = node.style;
+  if (typeof style === 'string' && style) return parseStyleDecls(style);
+  if (style && typeof style === 'object') {
+    if (typeof style.cssText === 'string' && style.cssText) return parseStyleDecls(style.cssText);
+    return plainStyleObjectDecls(style);
+  }
+  if (typeof node.getAttribute === 'function') {
+    try {
+      const v = node.getAttribute('style');
+      if (typeof v === 'string' && v) return parseStyleDecls(v);
+    } catch { /* fall through to attribute maps */ }
+  }
+  const fromMap = node._attrs instanceof Map
+    ? node._attrs.get('style')
+    : (node.attributes instanceof Map ? node.attributes.get('style') : undefined);
+  if (typeof fromMap === 'string' && fromMap) return parseStyleDecls(fromMap);
+  return [];
+}
+
+function sanitizeStyleDecls(decls) {
+  const out = [];
+  for (const d of decls) {
+    if (!d || typeof d.prop !== 'string') continue;
+    const prop = d.prop.toLowerCase();
+    if (!CSS_PROP_NAME_RE.test(prop)) continue;
+    if (prop === 'behavior' || prop === '-moz-binding' || prop === 'binding') continue;
+    const value = sanitizeCssDeclarationValue(d.value);
+    if (value === null) continue;
+    out.push({ prop: d.prop, value, important: d.important === true });
+  }
+  return out;
+}
+
+function formatDecls(decls) {
+  return decls
+    .map((d) => `${d.prop}: ${d.value}${d.important ? ' !important' : ''}`)
+    .join('; ');
+}
+
+function declValue(decls, propLower) {
+  for (let i = decls.length - 1; i >= 0; i -= 1) {
+    if (decls[i].prop.toLowerCase() === propLower) return decls[i].value;
+  }
+  return null;
+}
+
+function winningInlineDecl(decls, propLower) {
+  let best = null;
+  for (const d of decls) {
+    if (!d || typeof d.prop !== 'string') continue;
+    if (d.prop.toLowerCase() !== propLower) continue;
+    if (!best) {
+      best = d;
+    } else if (d.important && !best.important) {
+      best = d;
+    } else if (d.important === best.important) {
+      best = d;
+    }
+  }
+  return best;
+}
+
+function parseOpacityValue(v) {
+  if (typeof v === 'number') return Number.isFinite(v) ? clamp01(v) : null;
+  const s = String(v ?? '').trim();
+  if (!s) return null;
+  if (s.endsWith('%')) {
+    const n = parseFloat(s.slice(0, -1));
+    return Number.isFinite(n) ? clamp01(n / 100) : null;
+  }
+  const n = Number(s);
+  return Number.isFinite(n) ? clamp01(n) : null;
+}
+
+function isStyleRecord(v) {
+  return Boolean(v) && typeof v === 'object'
+    && v.buffer instanceof ArrayBuffer
+    && Boolean(v.f32) && Boolean(v.u32);
+}
+
+function formatRecordColor(rec) {
+  const chan = (slot) => {
+    const v = readStyleF32(rec, slot);
+    return Number.isFinite(v) ? Math.round(clamp01(v) * 255) : 0;
+  };
+  const r = chan(STYLE_U32.COLOR_R);
+  const g = chan(STYLE_U32.COLOR_G);
+  const b = chan(STYLE_U32.COLOR_B);
+  let a = readStyleF32(rec, STYLE_U32.COLOR_A);
+  a = Number.isFinite(a) ? clamp01(a) : 1;
+  if (a >= 0.9995) return `rgb(${r}, ${g}, ${b})`;
+  return `rgba(${r}, ${g}, ${b}, ${fmtNum(a)})`;
+}
+
+function normalizeResolved(raw) {
+  if (raw === null || raw === undefined) return null;
+  if (isStyleRecord(raw)) {
+    const out = { color: formatRecordColor(raw) };
+    const op = readStyleF32(raw, STYLE_U32.OPACITY);
+    out.opacity = fmtNum(clamp01(Number.isFinite(op) ? op : 1));
+    out[RECORD_NORMALIZED] = true;
+    return out;
+  }
+  const source = raw instanceof Map ? Object.fromEntries(raw) : raw;
+  if (!source || typeof source !== 'object') return null;
+  const out = {};
+  for (const prop of PRESENTATION_PROPS) {
+    let v = source[prop];
+    if (v === null || v === undefined) v = source[kebabToCamel(prop)];
+    if (v === null || v === undefined) continue;
+    if (typeof v === 'number') {
+      if (Number.isFinite(v)) out[prop] = String(v);
+    } else if (typeof v === 'string') {
+      const t = v.trim();
+      if (t) out[prop] = t;
+    }
+  }
+  return Object.keys(out).length > 0 ? out : null;
+}
+
+function readResolverEntry(resolver, node) {
+  if (!resolver || typeof resolver !== 'object') return null;
+  let cache;
+  try { cache = resolver._cache; } catch { return null; }
+  if (!(cache instanceof Map)) return null;
+  let entry;
+  try { entry = cache.get(node); } catch { return null; }
+  return entry && typeof entry === 'object' ? entry : null;
+}
+
+function normalizeCascadePropName(prop) {
+  let p = String(prop ?? '').trim();
+  if (!p) return '';
+  if (p.startsWith('--')) return p;
+  p = p.replace(/[A-Z]/g, (m) => `-${m.toLowerCase()}`).toLowerCase();
+  if (/^-(?:webkit|moz|ms)-/.test(p)) p = p.replace(/^-(webkit|moz|ms)-/, '');
+  return p;
+}
+
+function compareCascadeDecl(a, b) {
+  if (a.important !== b.important) return a.important ? 1 : -1;
+  if (a.inline !== b.inline) return a.inline ? 1 : -1;
+  for (let i = 0; i < 3; i += 1) {
+    const av = a.specificity[i] || 0;
+    const bv = b.specificity[i] || 0;
+    if (av !== bv) return av - bv;
+  }
+  if (a.order !== b.order) return a.order - b.order;
+  return a.index - b.index;
+}
+
+function collectResolverCandidates(resolver, node) {
+  const candidates = [];
+  let rules = null;
+  try { rules = resolver._rules; } catch { rules = null; }
+  if (Array.isArray(rules)) {
+    for (const rule of rules) {
+      if (!rule || typeof rule !== 'object' || !rule.ast) continue;
+      let mediaOk = true;
+      try { mediaOk = matchesMedia(rule.media, DEFAULT_RESOLVER_VIEWPORT); } catch { mediaOk = false; }
+      if (!mediaOk) continue;
+      let match = null;
+      try { match = matchSelector(rule.ast, node, null); } catch { match = null; }
+      if (!match || !match.matched) continue;
+      const specificity = Array.isArray(match.specificity) ? match.specificity : [0, 0, 0];
+      const decls = Array.isArray(rule.declarations) ? rule.declarations : [];
+      for (let j = 0; j < decls.length; j += 1) {
+        const d = decls[j];
+        if (!d || typeof d.prop !== 'string') continue;
+        const prop = normalizeCascadePropName(d.prop);
+        if (!prop) continue;
+        candidates.push({
+          prop,
+          value: d.value,
+          important: d.important === true,
+          inline: false,
+          specificity,
+          order: typeof rule.order === 'number' ? rule.order : 0,
+          index: j,
+        });
+      }
+    }
+  }
+  const inlineDecls = collectInlineDecls(node);
+  for (let i = 0; i < inlineDecls.length; i += 1) {
+    const d = inlineDecls[i];
+    if (!d || typeof d.prop !== 'string') continue;
+    const prop = normalizeCascadePropName(d.prop);
+    if (!prop) continue;
+    candidates.push({
+      prop,
+      value: d.value,
+      important: d.important === true,
+      inline: true,
+      specificity: [0, 0, 0],
+      order: 0,
+      index: i,
+    });
+  }
+  return candidates;
+}
+
+function resolveInheritedResetValue(resolver, node, prop) {
+  const seen = new Set();
+  let cur = node && node.parentNode ? node.parentNode : null;
+  while (cur && !seen.has(cur)) {
+    seen.add(cur);
+    if (cur.nodeType === 1) {
+      const entry = readResolverEntry(resolver, cur);
+      if (entry && entry.effective instanceof Map && entry.effective.has(prop)) {
+        const raw = entry.effective.get(prop);
+        if (raw !== null && raw !== undefined && String(raw).trim()) {
+          const safe = sanitizeCssPaintValue(raw);
+          if (safe !== null) return safe;
+        }
+      }
+      const inlineWinner = winningInlineDecl(sanitizeStyleDecls(collectInlineDecls(cur)), prop);
+      if (inlineWinner) {
+        if (prop === 'opacity' || prop === 'fill-opacity' || prop === 'stroke-opacity') {
+          const n = parseOpacityValue(inlineWinner.value);
+          if (n !== null) return fmtNum(n);
+        } else {
+          const safe = sanitizeCssPaintValue(inlineWinner.value);
+          if (safe !== null) return safe;
+        }
+      }
+      const attrValue = nodeAttrValue(cur, prop);
+      if (attrValue !== null && attrValue.trim()) {
+        if (prop === 'opacity' || prop === 'fill-opacity' || prop === 'stroke-opacity') {
+          const n = parseOpacityValue(attrValue);
+          if (n !== null) return fmtNum(n);
+        } else {
+          const safe = sanitizeCssPaintValue(attrValue);
+          if (safe !== null) return safe;
+        }
+      }
+    }
+    if (prop === 'opacity') break;
+    cur = cur.parentNode;
+  }
+  return CSS_INITIAL_VALUES[prop];
+}
+
+function readResolverResets(resolver, node, entry) {
+  if (!entry || !(entry.effective instanceof Map)) return null;
+  const effective = entry.effective;
+  const pending = RESET_CAPABLE_PROPS.filter((prop) => !effective.has(prop));
+  if (pending.length === 0) return null;
+  const wanted = new Set(pending);
+  let candidates;
+  try {
+    candidates = collectResolverCandidates(resolver, node);
+  } catch {
+    return null;
+  }
+  const winners = new Map();
+  for (const candidate of candidates) {
+    if (!wanted.has(candidate.prop)) continue;
+    const current = winners.get(candidate.prop);
+    if (!current || compareCascadeDecl(candidate, current) >= 0) {
+      winners.set(candidate.prop, candidate);
+    }
+  }
+  const resets = {};
+  for (const [prop, winner] of winners) {
+    const raw = String(winner.value ?? '').trim().toLowerCase();
+    if (raw === 'inherit') {
+      resets[prop] = resolveInheritedResetValue(resolver, node, prop);
+    } else if (raw === 'initial' || raw === 'unset' || raw.startsWith('var(')) {
+      resets[prop] = CSS_INITIAL_VALUES[prop];
+    }
+  }
+  return Object.keys(resets).length > 0 ? resets : null;
+}
+
+function readResolverCascaded(entry) {
+  if (!entry || !(entry.effective instanceof Map)) return null;
+  const out = {};
+  for (const prop of PRESENTATION_PROPS) {
+    if (prop === 'color' || prop === 'opacity') continue;
+    if (!entry.effective.has(prop)) continue;
+    const v = entry.effective.get(prop);
+    if (v === null || v === undefined) continue;
+    if (typeof v === 'number') {
+      if (Number.isFinite(v)) out[prop] = String(v);
+    } else if (typeof v === 'string') {
+      const t = v.trim();
+      if (t) out[prop] = t;
+    }
+  }
+  return Object.keys(out).length > 0 ? out : null;
+}
+
+function resolveStyleFor(node, resolveStyle) {
+  if (resolveStyle === null || resolveStyle === undefined) return null;
+  if (typeof resolveStyle === 'function') {
+    return normalizeResolved(resolveStyle(node));
+  }
+  if (typeof resolveStyle.resolveNode === 'function') {
+    const raw = resolveStyle.resolveNode(node);
+    const base = normalizeResolved(raw);
+    const entry = readResolverEntry(resolveStyle, node);
+    const resets = readResolverResets(resolveStyle, node, entry);
+    if (base && base[RECORD_NORMALIZED]) {
+      base[RECORD_OPACITY_CASCADE] = Boolean(
+        (entry && entry.effective instanceof Map && entry.effective.has('opacity'))
+        || (resets !== null && Object.prototype.hasOwnProperty.call(resets, 'opacity')),
+      );
+    }
+    const cascaded = readResolverCascaded(entry);
+    let merged = null;
+    if (cascaded && base) merged = Object.assign({}, cascaded, base);
+    else if (cascaded) merged = { ...cascaded };
+    else if (base) merged = base;
+    if (resets) {
+      if (!merged) merged = {};
+      merged[RESOLVED_RESETS] = resets;
+    }
+    return merged;
+  }
+  if (typeof resolveStyle.get === 'function') {
+    let v;
+    try { v = resolveStyle.get(node); } catch { return null; }
+    return normalizeResolved(v ?? null);
+  }
+  return null;
+}
+
+function normalizeColorCandidate(v) {
+  if (v === null || v === undefined) return null;
+  const s = String(v).trim();
+  if (!s) return null;
+  const l = s.toLowerCase();
+  if (l === 'inherit' || l === 'unset' || l === 'currentcolor') return l;
+  if (l === 'initial') return 'initial';
+  return sanitizeCssPaintValue(s);
+}
+
+function serializeStyleElement(node, ctx, tag) {
+  let rawText = '';
+  for (const child of childrenOf(node)) {
+    if (child && child.nodeType === 3) rawText += textDataOf(child);
+  }
+  const text = xmlSafeText(rawText);
+  const decoded = decodeCssForScan(text);
+  if (/@import\b/i.test(decoded)
+    || /expression\s*\(/i.test(decoded)
+    || /(?:javascript|vbscript|livescript)\s*:/i.test(decoded)
+    || /(?:^|[;{}\s])(?:behavior|-moz-binding|binding)\s*:/i.test(decoded)) {
+    return '';
+  }
+  const scan = scanCssUrls(decoded);
+  if (scan.malformed) return '';
+  for (const u of scan.urls) {
+    if (!isSafeFragmentUrl(u.target)) return '';
+  }
+  if (!cssResourceFunctionsAreSafe(decoded)) return '';
+  const attrs = buildAttrMap(node, ctx);
+  const decls = sanitizeStyleDecls(collectInlineDecls(node));
+  let attrStr = '';
+  for (const entry of attrs.values()) {
+    attrStr += ` ${entry.name}="${escapeAttr(entry.value)}"`;
+  }
+  if (decls.length > 0) attrStr += ` style="${escapeAttr(formatDecls(decls))}"`;
+  if (!text.trim()) return `<${tag}${attrStr}></${tag}>`;
+  return `<${tag}${attrStr}>${escapeText(text)}</${tag}>`;
+}
+
+function serializeChildNode(node, ctx, inheritedColor, depth, ancestors) {
+  if (!node || typeof node !== 'object') return '';
+  if (node.nodeType === 3) return escapeText(textDataOf(node));
+  if (node.nodeType === 1) {
+    return serializeElement(node, ctx, inheritedColor, depth, ancestors, false);
+  }
+  if (node.nodeType === 11 || node.nodeType === 9) {
+    if (depth > MAX_DEPTH) {
+      throw new RangeError(`serializeSvgNode: subtree exceeds max depth ${MAX_DEPTH}`);
+    }
+    if (ancestors.has(node)) {
+      throw new TypeError('serializeSvgNode: cyclic subtree detected');
+    }
+    ancestors.add(node);
+    let s = '';
+    try {
+      for (const c of childrenOf(node)) {
+        s += serializeChildNode(c, ctx, inheritedColor, depth + 1, ancestors);
+      }
+    } finally {
+      ancestors.delete(node);
+    }
+    return s;
+  }
+  return '';
+}
+
+function applyRootDim(attrs, name, optValue, derivedValue) {
+  const existing = attrs.get(name);
+  if (optValue !== null && optValue !== undefined) {
+    if (existing) existing.value = optValue;
+    else attrs.set(name, { name, value: optValue });
+  } else if (!existing && derivedValue !== null && derivedValue !== undefined) {
+    attrs.set(name, { name, value: derivedValue });
+  }
+}
+
+function authoredOpacityOverrideNeeded(inlineDecls, attrs, computed) {
+  const winner = winningInlineDecl(inlineDecls, 'opacity');
+  if (winner) {
+    const parsed = parseOpacityValue(winner.value);
+    if (parsed === null || Math.abs(parsed - computed) > 0.0005) return true;
+  }
+  const attr = attrs.get('opacity');
+  if (attr) {
+    const parsed = parseOpacityValue(attr.value);
+    if (parsed === null || Math.abs(parsed - computed) > 0.0005) return true;
+  }
+  return false;
+}
+
+function inlineSuppliesPaintValue(inlineDecls, prop, resolvedValue) {
+  const winner = winningInlineDecl(inlineDecls, prop);
+  if (!winner) return false;
+  const a = winner.value.trim();
+  const b = resolvedValue.trim();
+  if (a === b) return true;
+  return a.toLowerCase() === 'currentcolor' && b.toLowerCase() === 'currentcolor';
+}
+
+function serializeElement(node, ctx, inheritedColor, depth, ancestors, isRoot) {
+  const lower = tagLowerOf(node);
+  if (DROP_TAGS.has(lower)) return '';
+  if (depth > MAX_DEPTH) {
+    throw new RangeError(`serializeSvgNode: subtree exceeds max depth ${MAX_DEPTH}`);
+  }
+  if (ancestors.has(node)) {
+    throw new TypeError('serializeSvgNode: cyclic subtree detected');
+  }
+  const tagInfo = resolveElementTag(node);
+  if (!tagInfo) return '';
+  if (lower === 'style') return serializeStyleElement(node, ctx, tagInfo.tag);
+
+  const resolved = resolveStyleFor(node, ctx.resolveStyle);
+  const inlineDecls = sanitizeStyleDecls(collectInlineDecls(node));
+  const attrs = buildAttrMap(node, ctx);
+
+  const inlineColor = declValue(inlineDecls, 'color');
+  const attrColor = attrs.has('color') ? attrs.get('color').value : null;
+  let effectiveColor = inheritedColor;
+  let ownColor = resolved && resolved.color !== undefined
+    ? normalizeColorCandidate(resolved.color)
+    : null;
+  if (ownColor === null) ownColor = normalizeColorCandidate(inlineColor);
+  if (ownColor === null) ownColor = normalizeColorCandidate(attrColor);
+  if (ownColor !== null) {
+    if (ownColor === 'inherit' || ownColor === 'unset' || ownColor === 'currentcolor') {
+      effectiveColor = inheritedColor;
+    } else if (ownColor === 'initial') {
+      effectiveColor = DEFAULT_COLOR;
+    } else {
+      effectiveColor = ownColor;
+    }
+  }
+
+  const resets = resolved && resolved[RESOLVED_RESETS] ? resolved[RESOLVED_RESETS] : null;
+  const overrides = new Map();
+  if (resolved) {
+    for (const prop of PRESENTATION_PROPS) {
+      let v = resolved[prop];
+      if (resets
+        && Object.prototype.hasOwnProperty.call(resets, prop)
+        && (v === null || v === undefined || resolved[RECORD_NORMALIZED])) {
+        v = resets[prop];
+      }
+      if (v === null || v === undefined) continue;
+      if (prop === 'opacity' || prop === 'fill-opacity' || prop === 'stroke-opacity') {
+        const n = parseOpacityValue(v);
+        if (n === null) continue;
+        if (prop === 'opacity'
+          && resolved[RECORD_NORMALIZED]
+          && n >= 0.9995) {
+          if (resolved[RECORD_OPACITY_CASCADE] !== true) continue;
+          if (!authoredOpacityOverrideNeeded(inlineDecls, attrs, n)) continue;
+        }
+        v = fmtNum(n);
+      } else {
+        const safe = sanitizeCssPaintValue(v);
+        if (safe === null) continue;
+        if (prop !== 'color' && inlineSuppliesPaintValue(inlineDecls, prop, safe)) {
+          const attrEntry = attrs.get(prop);
+          if (!attrEntry || attrEntry.value.trim() === safe) continue;
+        }
+        v = bakeCurrentColor(safe, effectiveColor);
+      }
+      if (v === '') continue;
+      overrides.set(prop, v);
+    }
+  }
+  let finalInlineDecls = inlineDecls;
+  if (overrides.size > 0) {
+    finalInlineDecls = finalInlineDecls.filter((d) => !overrides.has(d.prop.toLowerCase()));
+  }
+  finalInlineDecls = finalInlineDecls.map((d) => (
+    BAKE_PROPS.has(d.prop.toLowerCase())
+      ? { prop: d.prop, value: bakeCurrentColor(d.value, effectiveColor), important: d.important }
+      : d
+  ));
+
+  for (const propName of BAKE_PROPS) {
+    const entry = attrs.get(propName);
+    if (entry && !overrides.has(propName)) {
+      entry.value = bakeCurrentColor(entry.value, effectiveColor);
+    }
+  }
+  for (const [prop, v] of overrides) {
+    const existing = attrs.get(prop);
+    if (existing) existing.value = v;
+    else attrs.set(prop, { name: prop, value: v });
+  }
+
+  ancestors.add(node);
+  let inner = '';
+  try {
+    for (const child of childrenOf(node)) {
+      inner += serializeChildNode(child, ctx, effectiveColor, depth + 1, ancestors);
+    }
+  } finally {
+    ancestors.delete(node);
+  }
+
+  if (isRoot) {
+    applyRootDim(attrs, 'width', ctx.width, ctx.derived.width);
+    applyRootDim(attrs, 'height', ctx.height, ctx.derived.height);
+    if (ctx.color !== null
+      && !attrs.has('color')
+      && declValue(finalInlineDecls, 'color') === null
+      && !overrides.has('color')) {
+      attrs.set('color', { name: 'color', value: ctx.color });
+    }
+  }
+
+  let attrStr = '';
+  if (isRoot) {
+    attrStr += ` xmlns="${escapeAttr(SVG_NS)}"`;
+    if (ctx.usesXlink) attrStr += ` xmlns:xlink="${escapeAttr(XLINK_NS)}"`;
+  }
+  for (const entry of attrs.values()) {
+    attrStr += ` ${entry.name}="${escapeAttr(entry.value)}"`;
+  }
+  if (finalInlineDecls.length > 0) {
+    attrStr += ` style="${escapeAttr(formatDecls(finalInlineDecls))}"`;
+  }
+
+  const tag = tagInfo.tag;
+  if (!inner) return `<${tag}${attrStr}/>`;
+  return `<${tag}${attrStr}>${inner}</${tag}>`;
+}
+
+function normalizeDimOption(v, name) {
+  if (v === null || v === undefined) return null;
+  if (typeof v === 'number') {
+    if (!Number.isFinite(v) || v <= 0) {
+      throw new RangeError(`serializeSvgNode: ${name} must be a positive number, got ${String(v)}`);
+    }
+    return fmtDim(v);
+  }
+  if (typeof v === 'string') {
+    const t = v.trim();
+    if (!/^(\d+\.?\d*|\.\d+)(px|%)?$/.test(t)) {
+      throw new TypeError(`serializeSvgNode: invalid ${name} value ${JSON.stringify(v)}`);
+    }
+    return t;
+  }
+  throw new TypeError(`serializeSvgNode: ${name} must be a number or string`);
+}
+
+function deriveDims(node) {
+  const none = { width: null, height: null };
+  const vb = nodeAttrValue(node, 'viewbox');
+  if (typeof vb !== 'string') return none;
+  const parts = vb.trim().split(/[\s,]+/).filter(Boolean).map(Number);
+  if (parts.length !== 4 || parts.some((n) => !Number.isFinite(n))) return none;
+  return {
+    width: parts[2] > 0 ? fmtDim(parts[2]) : null,
+    height: parts[3] > 0 ? fmtDim(parts[3]) : null,
+  };
+}
+
+/**
+ * Serialize an <svg> VNode subtree to a standalone SVG string.
+ *
+ * @param {object} svgNode element node whose tag is `svg`
+ * @param {{width?:number|string, height?:number|string, color?:string,
+ *   resolveStyle?:Function|Map|WeakMap|{resolveNode:Function}}} [options]
+ *   width/height override the root size attributes (or derive from viewBox
+ *   when absent everywhere); `color` seeds the inherited color used to bake
+ *   currentColor and is emitted as a root `color` attribute when the root
+ *   has no cascaded color of its own; `resolveStyle` supplies computed
+ *   fill/stroke/color/opacity values per element.
+ * @returns {string} standalone SVG markup (always carries xmlns)
+ */
+export function serializeSvgNode(svgNode, options = {}) {
+  if (!svgNode || typeof svgNode !== 'object'
+    || svgNode.nodeType !== 1 || tagLowerOf(svgNode) !== 'svg') {
+    throw new TypeError('serializeSvgNode: expected an <svg> element node');
+  }
+  const opts = options ?? {};
+  if (typeof opts !== 'object') {
+    throw new TypeError('serializeSvgNode: options must be an object');
+  }
+  const width = normalizeDimOption(opts.width, 'width');
+  const height = normalizeDimOption(opts.height, 'height');
+
+  let color = null;
+  if (opts.color !== null && opts.color !== undefined) {
+    if (typeof opts.color !== 'string') {
+      throw new TypeError('serializeSvgNode: color must be a string');
+    }
+    const t = opts.color.trim();
+    if (!t) throw new TypeError('serializeSvgNode: color must be a non-empty string');
+    if (isCurrentColorValue(t)) {
+      color = null;
+    } else {
+      const safeColor = sanitizeCssPaintValue(t);
+      if (safeColor === null) {
+        throw new TypeError('serializeSvgNode: color must be a safe CSS color value');
+      }
+      color = safeColor;
+    }
+  }
+
+  const resolveStyle = opts.resolveStyle ?? null;
+  if (resolveStyle !== null
+    && typeof resolveStyle !== 'function'
+    && typeof resolveStyle !== 'object') {
+    throw new TypeError(
+      'serializeSvgNode: resolveStyle must be a function, a Map/WeakMap, or a resolver object with resolveNode()',
+    );
+  }
+
+  const ctx = {
+    resolveStyle,
+    width,
+    height,
+    color,
+    usesXlink: false,
+    derived: deriveDims(svgNode),
+  };
+  return serializeElement(svgNode, ctx, color ?? DEFAULT_COLOR, 0, new Set(), true);
+}
+
+/**
+ * Encode standalone SVG markup as an `image/svg+xml` data URL.
+ * @param {string} markup
+ * @returns {string}
+ */
+export function svgToDataUrl(markup) {
+  if (typeof markup !== 'string') {
+    throw new TypeError('svgToDataUrl: markup must be a string');
+  }
+  if (hasUnpairedSurrogate(markup)) {
+    throw new TypeError('svgToDataUrl: markup contains an unpaired UTF-16 surrogate');
+  }
+  return 'data:image/svg+xml;charset=utf-8,'
+    + encodeURIComponent(markup).replace(/'/g, '%27');
+}
