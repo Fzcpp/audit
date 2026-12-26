@@ -43,6 +43,14 @@ const DIRTY_STORE_NODE_LIMIT: usize = 256;
 
 fn bits(value: f32) -> u32 { value.to_bits() }
 
+/// M434: float cache-bit collection kept out of the inline absolute-key path
+/// (the 241-node cold screen has no floats, so the helper stays out of touched code).
+#[cold]
+#[inline(never)]
+fn float_key_bits(floats: &[block::FloatBox]) -> Vec<[u32; 5]> {
+    floats.iter().map(|item| item.cache_bits()).collect()
+}
+
 /// 子树缓存的精确输入键：layout_box 的上下文参数逐 bit 入键；绝对 border_x/border_y
 /// 不再入键：所有几何按根内容原点存相对值，命中时统一平移恢复（与模板键同源）。
 #[derive(Clone, PartialEq, Eq)]
@@ -77,7 +85,7 @@ impl CallKey {
             font: bits(font),
             base: base.map(|b| [bits(b[0]), bits(b[1]), bits(b[2]), bits(b[3])]),
             forced: forced.map(|(w, h)| (bits(w), h.map(bits))),
-            floats: floats.iter().map(|item| item.cache_bits()).collect(),
+            floats: if floats.is_empty() { Vec::new() } else { float_key_bits(floats) },
         }
     }
 
@@ -268,6 +276,18 @@ fn put_variant_existing(list: &mut Vec<CachedSubtree>, entry: CachedSubtree) {
     }
     while list.len() >= VARIANT_CAP { list.remove(0); }
     list.push(entry);
+}
+
+/// M434: occupied-slot variant append kept cold; the cold FULL frame only
+/// inserts into vacant slots.
+#[cold]
+#[inline(never)]
+fn put_variant_occupied(list: &mut Vec<CachedSubtree>, entry: CachedSubtree) {
+    if list.is_empty() {
+        list.push(entry);
+    } else {
+        put_variant_existing(list, entry);
+    }
 }
 
 /// 每帧交给内核的失效集合 + 跨帧复用的子树缓存（键 = 稳定 slot 下标）。
@@ -549,14 +569,7 @@ impl LayoutCache {
     fn put_variant(&mut self, index: usize, entry: CachedSubtree) {
         self.track_fresh(index, &entry);
         match self.entries.entry(index) {
-            std::collections::hash_map::Entry::Occupied(mut slot) => {
-                let list = slot.get_mut();
-                if list.is_empty() {
-                    list.push(entry);
-                } else {
-                    put_variant_existing(list, entry);
-                }
-            }
+            std::collections::hash_map::Entry::Occupied(mut slot) => put_variant_occupied(slot.get_mut(), entry),
             std::collections::hash_map::Entry::Vacant(slot) => {
                 // M383: a fresh slot only ever holds this one variant on the
                 // cold FULL frame; vec![entry] allocates exactly one element
@@ -621,6 +634,19 @@ pub(super) struct CacheTicket {
     /// cache_store) carries one pointer instead of ~80 bytes of PendingTemplate;
     /// only the out-of-line warm template probe allocates it.
     template: Option<Box<PendingTemplate>>,
+}
+
+#[cold]
+#[inline(never)]
+fn drop_cache_ticket_cold(ticket: CacheTicket) {
+    drop(ticket);
+}
+
+#[cold]
+#[inline(never)]
+fn drop_cache_ticket_parts_cold(key: CallKey, template: Option<Box<PendingTemplate>>) {
+    drop(key);
+    drop(template);
 }
 
 impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
@@ -739,19 +765,11 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
                 fast_hit = hit;
                 add_hit = added;
             }
-            if add_hit {
-                if let Some(cache) = self.cache.as_mut() {
-                    cache.hits = cache.hits.saturating_add(1);
-                }
-            }
             if let Some(cache) = self.cache.as_mut() {
                 cache.entries = entries;
             }
-            if let Some((laid, pending)) = fast_hit {
-                if let Some(entry) = pending {
-                    self.complete_incomplete_entry(index, &entry, laid);
-                }
-                return CacheLookup::Hit(laid);
+            if add_hit || fast_hit.is_some() {
+                return self.cache_lookup_fast_hit_finish(index, fast_hit, add_hit);
             }
         } else if let Some(mut entry) = self.cache.as_mut().and_then(|cache| cache.take_variant(index, &key)) {
             let (target_x, target_y) = if entry.absolute {
@@ -869,6 +887,31 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
             }
         }
         (None, None)
+    }
+
+    /// M434: fast-hit finalize (hit counter + incomplete measurement snapshot
+    /// completion + CachedSubtree drop glue) kept out of the inlined cache_lookup
+    /// body; never taken on a cold FULL frame (empty variant map).
+    #[cold]
+    #[inline(never)]
+    fn cache_lookup_fast_hit_finish(
+        &mut self,
+        index: usize,
+        fast_hit: Option<(Laid, Option<CachedSubtree>)>,
+        add_hit: bool,
+    ) -> CacheLookup {
+        if add_hit {
+            if let Some(cache) = self.cache.as_mut() {
+                cache.hits = cache.hits.saturating_add(1);
+            }
+        }
+        if let Some((laid, pending)) = fast_hit {
+            if let Some(entry) = pending {
+                self.complete_incomplete_entry(index, &entry, laid);
+            }
+            return CacheLookup::Hit(laid);
+        }
+        CacheLookup::None
     }
 
     /// M342: cache_lookup 命中恢复分支拆出（#[inline(never)]）。
@@ -1542,8 +1585,29 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
         }
     }
 
+    /// M434: `lines_of` non-empty lookup (warm hit-restore / table-cell lines) kept
+    /// out of the FULL cache_store build loop where the map is empty.
+    #[cold]
+    #[inline(never)]
+    fn append_lines_of_cold(&self, index: usize, node: &mut CachedNode, lines: &mut Vec<LineBox>) {
+        if let Some(node_lines) = self.lines_of.get(index) {
+            node.has_lines_map = true;
+            if !crate::layout::WASM_BODY5_FAST || !node_lines.is_empty() {
+                lines.extend(node_lines.iter().copied());
+            }
+        }
+    }
+
+    /// M434: subgrid origin lookup kept out of the FULL cache_store build loop
+    /// (the map is empty for non-subgrid trees).
+    #[cold]
+    #[inline(never)]
+    fn subgrid_origin_cold(&self, index: usize) -> Option<Box<(usize, usize, usize, usize)>> {
+        self.subgrid_origins.get(&index).copied().map(Box::new)
+    }
+
     pub(super) fn cache_store(&mut self, ticket: CacheTicket, laid: Laid) {
-        if self.cache.is_none() { return; }
+        if self.cache.is_none() { drop_cache_ticket_cold(ticket); return; }
         let CacheTicket { index, key, absolute, origin_rel_x, origin_rel_y, template } = ticket;
         // 测量/探测态下含 out-of-flow 的子树跳过了 abs 子盒布局：
         // - mode=1（D1 回退）：保持旧行为，直接不写不完整快照；
@@ -1558,7 +1622,10 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
         } else {
             false
         };
-        let Some(root_record) = self.out.get(index).and_then(|entry| entry.as_ref()) else { return; };
+        let Some(root_record) = self.out.get(index).and_then(|entry| entry.as_ref()) else {
+            drop_cache_ticket_parts_cold(key, template);
+            return;
+        };
         let origin_x = root_record.content[0];
         let origin_y = root_record.content[1];
         let dirty_slot = if crate::layout::WASM_BODY3_FAST {
@@ -1628,7 +1695,7 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
         }
         if !too_large_dirty {
         while let Some(current) = stack.pop() {
-            if dirty_slot && nodes.len() >= DIRTY_STORE_NODE_LIMIT {
+            if !crate::layout::WASM_BODY11_FAST && dirty_slot && nodes.len() >= DIRTY_STORE_NODE_LIMIT {
                 too_large_dirty = true;
                 break;
             }
@@ -1645,10 +1712,10 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
                 has_out: false,
                 has_lines_map: false,
                 has_padding: false,
-                effective_font: self.effective_fonts[current],
-                subgrid_origin: if self.subgrid_origins.is_empty() { None } else { self.subgrid_origins.get(&current).copied().map(Box::new) },
+                effective_font: self.effective_fonts.get(current).copied().flatten(),
+                subgrid_origin: if self.subgrid_origins.is_empty() { None } else { self.subgrid_origin_cold(current) },
             };
-            if let Some(record) = self.out[current].as_ref() {
+            if let Some(record) = self.out.get(current).and_then(|entry| entry.as_ref()) {
                 node.has_out = true;
                 node.rect_rel = record.rect;
                 node.content_rel = record.content;
@@ -1660,16 +1727,11 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
             node.out_end = lines.len() as u32;
             let map_start = lines.len();
             if !self.lines_of.is_empty() {
-                if let Some(node_lines) = self.lines_of.get(current) {
-                    node.has_lines_map = true;
-                    if !crate::layout::WASM_BODY5_FAST || !node_lines.is_empty() {
-                        lines.extend(node_lines.iter().copied());
-                    }
-                }
+                self.append_lines_of_cold(current, &mut node, &mut lines);
             }
             node.map_start = map_start as u32;
             node.map_end = lines.len() as u32;
-            if let Some(pad) = self.padding_boxes[current] {
+            if let Some(pad) = self.padding_boxes.get(current).copied().flatten() {
                 node.has_padding = true;
                 node.padding_rel = pad;
             }

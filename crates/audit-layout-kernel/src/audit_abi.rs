@@ -561,12 +561,15 @@ impl SessionTree {
             _hits,
             _misses,
             _reflow_nodes,
-            _touched,
+            touched_out,
             mut dirty_slots,
-            cache_scratch,
+            mut cache_scratch,
         ) = cache_out.expect("cached layout returns cache").into_parts_with_scratch();
 
         self.subtree_cache = entries;
+        // M434: recycle the frame touched buffer into the scratch pool instead of
+        // dropping it (into_parts_with_scratch hands it out and leaves Vec::new()).
+        cache_scratch.put_touched(touched_out);
         self.cache_scratch = cache_scratch;
 
         output.clear();
