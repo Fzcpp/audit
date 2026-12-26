@@ -1,0 +1,94 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { readFileSync, readdirSync } from 'node:fs';
+import { fileURLToPath } from 'node:url';
+import path from 'node:path';
+
+const TEST_DIR = path.dirname(fileURLToPath(import.meta.url));
+const SRC_DIR = path.resolve(TEST_DIR, '../../src/air-runtime');
+
+function readSource(file) {
+  return readFileSync(path.join(SRC_DIR, file), 'utf8');
+}
+
+function stripComments(text) {
+  return text
+    .replace(/\/\*[\s\S]*?\*\//g, '')
+    .replace(/(^|[^:'"`\\])\/\/[^\n]*/g, '$1');
+}
+
+test('air-runtime source has the expected module files and keeps LF line endings', () => {
+  const files = readdirSync(SRC_DIR).filter((f) => f.endsWith('.mjs')).sort();
+  assert.deepEqual(files, ['diagnostics.mjs', 'index.mjs', 'render-plan.mjs', 'runtime.mjs', 'scheduler.mjs']);
+  for (const file of files) {
+    const raw = readSource(file);
+    assert.equal(raw.includes('\r'), false, `${file} must use LF line endings`);
+    assert.ok(raw.length > 0, `${file} must not be empty`);
+  }
+});
+
+test('air-runtime source is portable: zero node: imports, zero eval/new Function, zero DOM globals, zero drive letters', () => {
+  const files = readdirSync(SRC_DIR).filter((f) => f.endsWith('.mjs'));
+  const domTokens = [
+    'document', 'window', 'HTMLElement', 'getComputedStyle', 'elementFromPoint',
+    'MutationObserver', 'customElements', 'navigator', 'performance', 'requestAnimationFrame',
+  ];
+  for (const file of files) {
+    const raw = readSource(file);
+    const executable = stripComments(raw);
+    for (const code of [raw, executable]) {
+      assert.doesNotMatch(code, /\bfrom\s*['"]node:/, `${file} must not import node:*`);
+      assert.doesNotMatch(code, /import\s*\(\s*['"]node:/, `${file} must not dynamic import node:*`);
+      assert.doesNotMatch(code, /\brequire\s*\(/, `${file} must not call require`);
+      assert.doesNotMatch(code, /\beval\s*\(/, `${file} must not use eval`);
+      assert.doesNotMatch(code, /\bnew\s+Function\s*\(/, `${file} must not use new Function`);
+      assert.doesNotMatch(code, /\b[A-Za-z]:[\\/]/, `${file} must not hardcode drive-letter paths`);
+      for (const token of domTokens) {
+        assert.doesNotMatch(code, new RegExp(`\\b${token}\\b`), `${file} must not reference ${token}`);
+      }
+    }
+  }
+});
+
+test('air-runtime source reuses air-contracts constants/helpers instead of redefining layout offsets', () => {
+  const renderPlan = readSource('render-plan.mjs');
+  const runtime = readSource('runtime.mjs');
+  const diagnostics = readSource('diagnostics.mjs');
+  const scheduler = readSource('scheduler.mjs');
+  const index = readSource('index.mjs');
+
+  assert.match(renderPlan, /from '\.\.\/air-contracts\/instance-layout\.mjs'/);
+  assert.match(renderPlan, /from '\.\.\/air-contracts\/style-contract\.mjs'/);
+  assert.match(renderPlan, /from '\.\.\/air-contracts\/abi\.mjs'/);
+  assert.match(renderPlan, /\bwriteInstance\b/);
+  assert.match(renderPlan, /\bINSTANCE_STRIDE_FLOATS\b/);
+  assert.doesNotMatch(renderPlan, /of\s+40\b|\[40\]|:\s*40\s*;/, 'must not hardcode the 40-float stride literal');
+  assert.doesNotMatch(renderPlan, /offsetFloats\s*:\s*\d+/, 'must not redefine instance attribute offsets');
+
+  assert.match(runtime, /from '\.\.\/air-contracts\/instance-layout\.mjs'/);
+  assert.match(runtime, /\bRENDER_KIND\.GLYPH\b/);
+  assert.match(diagnostics, /from '\.\.\/air-contracts\/diagnostics-contract\.mjs'/);
+  assert.match(diagnostics, /\bAUDIT_ENGINE_TAG\b/);
+  assert.match(diagnostics, /\bRENDERED_RUN_KINDS\b/);
+  assert.match(diagnostics, /\bTIMING_REQUIRED_FIELDS\b/);
+  assert.doesNotMatch(stripComments(diagnostics), /air-native/, 'engine tag must come from the contract constant');
+  assert.match(scheduler, /export function createFrameScheduler/);
+  assert.match(index, /export \* from '\.\/render-plan\.mjs'/);
+  assert.match(index, /export \* from '\.\/diagnostics\.mjs'/);
+  assert.match(index, /export \* from '\.\/scheduler\.mjs'/);
+  assert.match(index, /export \* from '\.\/runtime\.mjs'/);
+});
+
+test('air-runtime test files are pure Node with no third-party imports', () => {
+  const files = readdirSync(TEST_DIR).filter((f) => f.endsWith('.test.mjs'));
+  assert.ok(files.length >= 4, `expected 4+ test files, saw ${files.length}`);
+  for (const file of files) {
+    const raw = readFileSync(path.join(TEST_DIR, file), 'utf8');
+    assert.equal(raw.includes('\r'), false, `${file} must use LF line endings`);
+    const imports = [...raw.matchAll(/^import[\s\S]*?from\s+'([^']+)'/gm)].map((m) => m[1]);
+    for (const spec of imports) {
+      const ok = spec.startsWith('node:') || spec.startsWith('../../src/air-contracts/') || spec.startsWith('../../src/air-runtime/');
+      assert.ok(ok, `${file} imports disallowed module ${spec}`);
+    }
+  }
+});
