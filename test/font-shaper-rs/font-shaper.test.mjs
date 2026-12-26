@@ -12,6 +12,7 @@ import { createAdvanceCache } from '../../src/text-l1/advance-cache.mjs';
 import { penRun } from '../../src/text-l1/pen-run.mjs';
 import { encodeTextBundle, normalizeTextBundle } from '../../src/lk2/frame.mjs';
 import { buildMinimalTtf } from './fixture.mjs';
+import { buildCustomTtf, buildTtc } from './ttf-builder.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const WASM_PATH = path.resolve(__dirname, '../../crates/audit-font-shaper/dist/audit_font_shaper.wasm');
@@ -184,30 +185,30 @@ test('AdvanceCache integration via createAdvanceCache, toAdvanceResolver and raw
   closeTo(pen.width, 9.6 + (9.92 - 0.8) + 8.0, 1e-4);
 });
 
-test('real Windows system fonts (read-only): arial.ttf, segoeui.ttf, msyh.ttc non-skip', async (t) => {
+test('real system fonts (read-only): Windows arial/segoeui/msyh or Linux fallback candidates, skip only when absent', async (t) => {
   const windowsFonts = [
     ['C:/Windows/Fonts/arial.ttf', false],
     ['C:/Windows/Fonts/segoeui.ttf', false],
     ['C:/Windows/Fonts/msyh.ttc', true],
   ];
   const available = windowsFonts.filter(([p]) => fs.existsSync(p));
-  if (process.platform !== 'win32' && available.length === 0) {
+  if (process.platform === 'win32') {
+    assert.ok(available.some(([p]) => p.endsWith('arial.ttf')), 'arial.ttf must exist on this Windows host');
+  } else if (available.length === 0) {
     const linuxCandidates = [
-      '/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf',
-      '/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf',
-      '/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc',
+      ['/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf', false],
+      ['/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf', false],
+      ['/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc', true],
     ];
-    for (const p of linuxCandidates) {
-      if (fs.existsSync(p)) available.push([p, p.endsWith('.ttc')]);
+    for (const [p, isCollection] of linuxCandidates) {
+      if (fs.existsSync(p)) available.push([p, isCollection || p.endsWith('.ttc')]);
     }
   }
   if (available.length === 0) {
     t.skip('no system font found at known Windows/Linux paths');
     return;
   }
-  if (process.platform === 'win32') {
-    assert.ok(available.some(([p]) => p.endsWith('arial.ttf')), 'arial.ttf must exist on this Windows host');
-  }
+  t.diagnostic(`system fonts checked: ${available.map(([p]) => p).join(', ')}`);
 
   const shaper = await loadFontShaper(WASM_BYTES);
   const hashes = new Set();
@@ -237,10 +238,10 @@ test('real Windows system fonts (read-only): arial.ttf, segoeui.ttf, msyh.ttc no
       shaper.openFont(bytes, { faceIndex: 0, fontSizePx: 16 });
     }
 
-    // msyh.ttc has CJK coverage for 中; test codePoint roundtrip on CJK-capable faces
-    if (fontPath.includes('msyh')) {
+    // CJK-capable faces (Windows msyh.ttc, Linux Noto Sans CJK TTC) cover 中; check advance and bundle.
+    if (fontPath.includes('msyh') || fontPath.includes('NotoSansCJK')) {
       const cjkAdv = shaper.getAdvance('中');
-      assert.ok(cjkAdv > 10 && cjkAdv <= 16.01, `msyh '中' advance ${cjkAdv} ~ em size`);
+      assert.ok(cjkAdv > 10 && cjkAdv <= 16.01, `${fontPath} '中' advance ${cjkAdv} ~ em size`);
       const bundle = shaper.buildTextBundleAdvances('A中');
       assert.equal(bundle.advances.length, 2);
     }
@@ -251,4 +252,34 @@ test('real Windows system fonts (read-only): arial.ttf, segoeui.ttf, msyh.ttc no
     for (const v of advs) assert.ok(v > 0);
   }
   assert.equal(hashes.size, available.length, 'different font binaries produce distinct font hashes');
+});
+
+test('M411: TTC faces with cmap format 14 UVS subtable open and keep per-face metrics', async () => {
+  const face0 = buildCustomTtf({
+    unitsPerEm: 1000,
+    charAdvances: { A: 600, V: 620, 中: 1000 },
+    kernUnits: { 'A,V': -40 },
+    cmapFormat14: true,
+  });
+  const face1 = buildCustomTtf({
+    unitsPerEm: 2000,
+    charAdvances: { A: 600, V: 620, 中: 1000 },
+    kernUnits: { 'A,V': -40 },
+    cmapFormat14: true,
+  });
+  const ttc = buildTtc([face0, face1]);
+  const shaper = await loadFontShaper(WASM_BYTES);
+  const meta0 = shaper.openFont(ttc, { faceIndex: 0, fontSizePx: 16 });
+  assert.equal(meta0.unitsPerEm, 1000);
+  assert.ok(Math.abs(shaper.getAdvance('A') - 9.6) < 1e-4);
+  assert.ok(Math.abs(shaper.getAdvance('中') - 16) < 1e-4);
+  assert.ok(Math.abs(shaper.getKerning(65, 86) - -0.64) < 1e-4);
+  const meta1 = shaper.openFont(ttc, { faceIndex: 1, fontSizePx: 16 });
+  assert.equal(meta1.unitsPerEm, 2000);
+  assert.ok(Math.abs(shaper.getAdvance('A') - 4.8) < 1e-4);
+  assert.ok(Math.abs(shaper.getAdvance('中') - 8) < 1e-4);
+  assert.ok(Math.abs(shaper.getKerning(65, 86) - -0.32) < 1e-4);
+  const outOfBounds = shaper.tryOpenFont(ttc, { faceIndex: 2, fontSizePx: 16 });
+  assert.equal(outOfBounds.ok, false);
+  assert.equal(outOfBounds.errorCode, 2);
 });

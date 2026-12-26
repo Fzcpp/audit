@@ -85,6 +85,59 @@ test('M124: unsupported cmap formats are rejected (code 9) without crashing', as
   assert.ok(Math.abs(shaper.getAdvance(65) - 9.6) < 1e-4);
 });
 
+test('M411: cmap format 14 UVS subtable next to base format 4 is ignored with identical advances and kerning', async () => {
+  const options = {
+    unitsPerEm: 1000,
+    glyph0Advance: 500,
+    charAdvances: { A: 600, V: 620, '0': 600, 中: 1000, 文: 1000 },
+    kernUnits: { 'A,V': -40, '中,文': -30 },
+  };
+  const baseFont = buildCustomTtf(options);
+  const uvsFont = buildCustomTtf({ ...options, cmapFormat14: true });
+  assert.ok(uvsFont.length > baseFont.length, 'UVS fixture carries an extra format 14 subtable');
+
+  const baseShaper = await loadFontShaper(WASM_BYTES);
+  const uvsShaper = await loadFontShaper(WASM_BYTES);
+  const baseMeta = baseShaper.openFont(baseFont, { fontSizePx: 16 });
+  const uvsMeta = uvsShaper.openFont(uvsFont, { fontSizePx: 16 });
+  assert.equal(uvsMeta.unitsPerEm, baseMeta.unitsPerEm);
+  assert.equal(uvsMeta.ascenderPx, baseMeta.ascenderPx);
+  assert.equal(uvsMeta.descenderPx, baseMeta.descenderPx);
+  assert.equal(uvsMeta.lineHeightPx, baseMeta.lineHeightPx);
+  assert.notEqual(uvsMeta.fontHash, baseMeta.fontHash, 'hash still covers the full font bytes');
+
+  for (const cp of [65, 86, 48, 0x4e2d, 0x6587, 0x1f600, 0x0301]) {
+    assert.equal(uvsShaper.getAdvance(cp), baseShaper.getAdvance(cp), `advance U+${cp.toString(16)}`);
+  }
+  assert.equal(uvsShaper.getKerning(65, 86), baseShaper.getKerning(65, 86));
+  assert.equal(uvsShaper.getKerning(0x4e2d, 0x6587), baseShaper.getKerning(0x4e2d, 0x6587));
+  assert.ok(Math.abs(uvsShaper.getAdvance('A') - 9.6) < 1e-4, 'base format 4 mapping A still resolves');
+  assert.ok(Math.abs(uvsShaper.getAdvance('中') - 16) < 1e-4, 'base format 4 mapping 中 still resolves');
+  assert.ok(Math.abs(uvsShaper.getKerning(65, 86) - -0.64) < 1e-4, 'kern lookup unchanged');
+});
+
+test('M411: format 14 UVS-only cmap and unsupported base format plus UVS still reject code 9', async () => {
+  const shaper = await loadFontShaper(WASM_BYTES);
+  const uvsOnly = buildCustomTtf({ unitsPerEm: 1000, charAdvances: { A: 600 }, cmapFormat14: 'only' });
+  assert.throws(() => shaper.openFont(uvsOnly, { fontSizePx: 16 }), (err) => {
+    assert.ok(err instanceof FontShaperError);
+    assert.equal(err.code, 9);
+    return true;
+  });
+  const uvsOnlyRes = shaper.tryOpenFont(uvsOnly, { fontSizePx: 16 });
+  assert.equal(uvsOnlyRes.ok, false);
+  assert.equal(uvsOnlyRes.errorCode, 9);
+
+  const fmt0Uvs = buildCustomTtf({ unitsPerEm: 1000, charAdvances: { A: 600 }, cmapFormat: 0, cmapFormat14: true });
+  const fmt0UvsRes = shaper.tryOpenFont(fmt0Uvs, { fontSizePx: 16 });
+  assert.equal(fmt0UvsRes.ok, false, 'format 0 base mapping is still rejected even with a UVS subtable present');
+  assert.equal(fmt0UvsRes.errorCode, 9);
+
+  // Base format 4 + format 14 still opens cleanly after the rejections.
+  shaper.openFont(buildCustomTtf({ unitsPerEm: 1000, charAdvances: { A: 600 }, cmapFormat14: true }), { fontSizePx: 16 });
+  assert.ok(Math.abs(shaper.getAdvance(65) - 9.6) < 1e-4);
+});
+
 test('M124: bridge measureRun reports unsupported-shaping and whole-text provider returns NaN', () => {
   const provider = createFontShaperAdvanceProvider({ wasmBytes: WASM_BYTES, fontBytes: ligaFont(), fontKey: 'liga', fontKeyId: 3, fontSizePx: 16 });
   try {

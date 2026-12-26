@@ -4,7 +4,7 @@ const pushU32 = (arr, v) => { arr.push((v >>> 24) & 0xff, (v >>> 16) & 0xff, (v 
 const bytesOf = (fn) => { const out = []; fn(out); return Uint8Array.from(out); };
 const ascii = (s) => Uint8Array.from(s, (c) => c.charCodeAt(0));
 
-function buildCmapFormat4(segments) {
+function buildCmapFormat4Subtable(segments) {
   const segs = segments.slice();
   segs.push({ start: 0xffff, end: 0xffff, delta: 1 });
   segs.sort((a, b) => a.start - b.start);
@@ -16,7 +16,7 @@ function buildCmapFormat4(segments) {
   const rangeShift = segCountX2 - searchRange;
   const length = 16 + segCount * 8;
 
-  const sub = bytesOf((b) => {
+  return bytesOf((b) => {
     pushU16(b, 4);
     pushU16(b, length);
     pushU16(b, 0);
@@ -30,7 +30,10 @@ function buildCmapFormat4(segments) {
     for (const s of segs) pushI16(b, s.delta);
     for (let i = 0; i < segCount; i += 1) pushU16(b, 0);
   });
+}
 
+function buildCmapFormat4(segments) {
+  const sub = buildCmapFormat4Subtable(segments);
   return bytesOf((b) => {
     pushU16(b, 0);
     pushU16(b, 2);
@@ -42,6 +45,50 @@ function buildCmapFormat4(segments) {
     pushU32(b, 20);
     b.push(...sub);
   });
+}
+
+function buildCmapFormat14Subtable() {
+  return bytesOf((b) => {
+    pushU16(b, 14);
+    pushU32(b, 21);
+    pushU32(b, 1);
+    b.push(0x00, 0xfe, 0x0f); // U+FE0F variation selector (uint24)
+    pushU32(b, 0); // defaultUVSOffset (NULL)
+    pushU32(b, 0); // nonDefaultUVSOffset (NULL)
+  });
+}
+
+function buildCmapTable(records) {
+  const headerSize = 4 + records.length * 8;
+  const out = [];
+  pushU16(out, 0);
+  pushU16(out, records.length);
+  let offset = headerSize;
+  for (const record of records) {
+    pushU16(out, record.platformId);
+    pushU16(out, record.encodingId);
+    pushU32(out, offset);
+    offset += record.subtable.length;
+  }
+  for (const record of records) {
+    for (const byte of record.subtable) out.push(byte);
+  }
+  return Uint8Array.from(out);
+}
+
+function buildCmapWithFormat14(baseSubtable) {
+  const uvs = buildCmapFormat14Subtable();
+  return buildCmapTable([
+    { platformId: 0, encodingId: 3, subtable: baseSubtable },
+    { platformId: 0, encodingId: 5, subtable: uvs },
+    { platformId: 3, encodingId: 1, subtable: baseSubtable },
+  ]);
+}
+
+function buildCmapFormat14Only() {
+  return buildCmapTable([
+    { platformId: 0, encodingId: 5, subtable: buildCmapFormat14Subtable() },
+  ]);
 }
 
 function segmentsFromMappings(mappings) {
@@ -141,7 +188,21 @@ export function buildCustomTtf(options = {}) {
   }
   const numGlyphs = glyphAdvances.length;
 
-  const cmap = buildCmapFormat4(segmentsFromMappings(uniqueCps.map((cp) => ({ cp, glyphId: cpToGlyph.get(cp) }))));
+  const segments = segmentsFromMappings(uniqueCps.map((cp) => ({ cp, glyphId: cpToGlyph.get(cp) })));
+  let cmap;
+  if (options.cmapFormat14 === 'only') {
+    cmap = buildCmapFormat14Only();
+  } else if (options.cmapFormat14 === true) {
+    if (options.cmapFormat === 0) cmap = buildCmapWithFormat14(buildCmapFormat0Subtable());
+    else if (options.cmapFormat === 6) cmap = buildCmapWithFormat14(buildCmapFormat6Subtable());
+    else cmap = buildCmapWithFormat14(buildCmapFormat4Subtable(segments));
+  } else if (options.cmapFormat === 0) {
+    cmap = buildCmapFormat0();
+  } else if (options.cmapFormat === 6) {
+    cmap = buildCmapFormat6();
+  } else {
+    cmap = buildCmapFormat4(segments);
+  }
 
   const head = bytesOf((b) => {
     pushU32(b, 0x00010000); pushU32(b, 0x00010000); pushU32(b, 0); pushU32(b, 0x5f0f3cf5);
@@ -197,19 +258,21 @@ export function buildCustomTtf(options = {}) {
 
   if (options.gsubLigature === true) tables.push(['GSUB', buildGsubLigaAndCcmp(cpToGlyph)]);
   if (options.gsubLigatureFFI === true) tables.push(['GSUB', buildGsubLigaFFI(cpToGlyph)]);
-  if (options.cmapFormat === 0 || options.cmapFormat === 6) {
-    tables[0] = ['cmap', options.cmapFormat === 0 ? buildCmapFormat0() : buildCmapFormat6()];
-  }
 
   return assembleSfnt(tables, 0);
 }
 
-function buildCmapFormat0() {
+function buildCmapFormat0Subtable() {
   const sub = new Uint8Array(262);
   const dv = new DataView(sub.buffer);
   dv.setUint16(2, 262);
   sub[6 + 65] = 1;
   sub[6 + 86] = 2;
+  return sub;
+}
+
+function buildCmapFormat0() {
+  const sub = buildCmapFormat0Subtable();
   return bytesOf((b) => {
     pushU16(b, 0); pushU16(b, 2);
     pushU16(b, 0); pushU16(b, 3); pushU32(b, 20);
@@ -218,12 +281,16 @@ function buildCmapFormat0() {
   });
 }
 
-function buildCmapFormat6() {
-  const sub = bytesOf((b) => {
+function buildCmapFormat6Subtable() {
+  return bytesOf((b) => {
     pushU16(b, 6); pushU16(b, 14); pushU16(b, 0);
     pushU16(b, 65); pushU16(b, 2);
     pushU16(b, 1); pushU16(b, 2);
   });
+}
+
+function buildCmapFormat6() {
+  const sub = buildCmapFormat6Subtable();
   return bytesOf((b) => {
     pushU16(b, 0); pushU16(b, 2);
     pushU16(b, 0); pushU16(b, 3); pushU32(b, 20);

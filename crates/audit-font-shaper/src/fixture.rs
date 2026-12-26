@@ -22,7 +22,7 @@ fn checksum(data: &[u8]) -> u32 {
     sum
 }
 
-pub fn build_cmap_format4() -> Vec<u8> {
+fn build_cmap_format4_subtable() -> Vec<u8> {
     let mut sub = Vec::new();
     push_u16(&mut sub, 4); // format
     push_u16(&mut sub, 56); // length (14 header + 5*4 arrays + 2 reservedPad)
@@ -46,7 +46,11 @@ pub fn build_cmap_format4() -> Vec<u8> {
         push_u16(&mut sub, 0); // idRangeOffset
     }
     assert_eq!(sub.len(), 56);
+    sub
+}
 
+pub fn build_cmap_format4() -> Vec<u8> {
+    let sub = build_cmap_format4_subtable();
     let mut cmap = Vec::new();
     push_u16(&mut cmap, 0); // version
     push_u16(&mut cmap, 2); // numTables
@@ -58,6 +62,68 @@ pub fn build_cmap_format4() -> Vec<u8> {
     push_u32(&mut cmap, 20);
     cmap.extend_from_slice(&sub);
     cmap
+}
+
+/// Minimal format 14 (Unicode Variation Sequences) subtable: one variation selector record
+/// (U+FE0F) that carries no default or non-default UVS mappings.
+pub fn build_cmap_format14() -> Vec<u8> {
+    let mut sub = Vec::new();
+    push_u16(&mut sub, 14); // format
+    push_u32(&mut sub, 21); // length: 10-byte header + one 11-byte variation selector record
+    push_u32(&mut sub, 1); // numVarSelectorRecords
+    sub.extend_from_slice(&[0x00, 0xFE, 0x0F]); // varSelector = U+FE0F (uint24)
+    push_u32(&mut sub, 0); // defaultUVSOffset (NULL)
+    push_u32(&mut sub, 0); // nonDefaultUVSOffset (NULL)
+    assert_eq!(sub.len(), 21);
+    sub
+}
+
+fn build_cmap_with_subtables(entries: &[(u16, u16, Vec<u8>)]) -> Vec<u8> {
+    let header_len = 4 + entries.len() * 8;
+    let mut cmap = Vec::new();
+    push_u16(&mut cmap, 0); // version
+    push_u16(&mut cmap, entries.len() as u16);
+    let mut payload = Vec::new();
+    for (platform, encoding, sub) in entries {
+        push_u16(&mut cmap, *platform);
+        push_u16(&mut cmap, *encoding);
+        push_u32(&mut cmap, (header_len + payload.len()) as u32);
+        payload.extend_from_slice(sub);
+    }
+    cmap.extend_from_slice(&payload);
+    cmap
+}
+
+pub fn build_cmap_format4_with_format14() -> Vec<u8> {
+    let sub4 = build_cmap_format4_subtable();
+    build_cmap_with_subtables(&[
+        (0, 3, sub4.clone()),
+        (0, 5, build_cmap_format14()),
+        (3, 1, sub4),
+    ])
+}
+
+pub fn build_cmap_format12() -> Vec<u8> {
+    // Format 12 (segmented coverage) mapping A->1, V->2, U+4E00->3 like the format 4 fixture.
+    let mut sub = Vec::new();
+    push_u16(&mut sub, 12); // format
+    push_u16(&mut sub, 0); // reserved
+    push_u32(&mut sub, 52); // length: 16-byte header + 3 groups * 12 bytes
+    push_u32(&mut sub, 0); // language
+    push_u32(&mut sub, 3); // numGroups
+    for (start, glyph) in [(65u32, 1u32), (86, 2), (0x4E00, 3)] {
+        push_u32(&mut sub, start);
+        push_u32(&mut sub, start);
+        push_u32(&mut sub, glyph);
+    }
+    assert_eq!(sub.len(), 52);
+    // Records sorted by platform/encoding: platform 0 encoding 4 (format 12) then encoding 5
+    // (format 14), matching the Noto Sans CJK face 0 cmap layout shape.
+    build_cmap_with_subtables(&[(0, 4, sub), (0, 5, build_cmap_format14())])
+}
+
+pub fn build_cmap_format14_only() -> Vec<u8> {
+    build_cmap_with_subtables(&[(0, 5, build_cmap_format14())])
 }
 
 fn build_cmap_with_single_format(format: u16, subtable: &[u8]) -> Vec<u8> {
@@ -75,7 +141,7 @@ fn build_cmap_with_single_format(format: u16, subtable: &[u8]) -> Vec<u8> {
     cmap
 }
 
-pub fn build_cmap_format0() -> Vec<u8> {
+fn build_cmap_format0_subtable() -> Vec<u8> {
     let mut sub = Vec::new();
     push_u16(&mut sub, 0);
     push_u16(&mut sub, 262);
@@ -86,7 +152,21 @@ pub fn build_cmap_format0() -> Vec<u8> {
     sub[6 + 65] = 1;
     sub[6 + 86] = 2;
     assert_eq!(sub.len(), 262);
+    sub
+}
+
+pub fn build_cmap_format0() -> Vec<u8> {
+    let sub = build_cmap_format0_subtable();
     build_cmap_with_single_format(0, &sub)
+}
+
+pub fn build_cmap_format0_with_format14() -> Vec<u8> {
+    let sub0 = build_cmap_format0_subtable();
+    build_cmap_with_subtables(&[
+        (0, 3, sub0.clone()),
+        (0, 5, build_cmap_format14()),
+        (3, 1, sub0),
+    ])
 }
 
 pub fn build_cmap_format6() -> Vec<u8> {
@@ -421,6 +501,22 @@ fn build_sfnt_with_tables(tables: Vec<([u8; 4], Vec<u8>)>, absolute_base: u32) -
     out
 }
 
+fn build_minimal_ttf_with_cmap(cmap: Vec<u8>, units_per_em: u16, include_kern: bool) -> Vec<u8> {
+    let mut tables = vec![
+        (*b"cmap", cmap),
+        (*b"glyf", Vec::new()),
+        (*b"head", build_head(units_per_em)),
+        (*b"hhea", build_hhea(800, -200, 0, 4)),
+        (*b"hmtx", build_hmtx()),
+        (*b"loca", build_loca(4)),
+        (*b"maxp", build_maxp(4)),
+    ];
+    if include_kern {
+        tables.push((*b"kern", build_kern_format0()));
+    }
+    build_sfnt_with_tables(tables, 0)
+}
+
 pub fn build_minimal_ttf_with_options(
     units_per_em: u16,
     include_kern: bool,
@@ -446,6 +542,22 @@ pub fn build_minimal_ttf_with_options(
 
 pub fn build_minimal_ttf() -> Vec<u8> {
     build_minimal_ttf_with_options(1000, true, false)
+}
+
+pub fn build_minimal_ttf_with_cmap_format14() -> Vec<u8> {
+    build_minimal_ttf_with_cmap(build_cmap_format4_with_format14(), 1000, true)
+}
+
+pub fn build_minimal_ttf_with_cmap_format12_and_format14() -> Vec<u8> {
+    build_minimal_ttf_with_cmap(build_cmap_format12(), 1000, true)
+}
+
+pub fn build_minimal_ttf_with_cmap_format14_only() -> Vec<u8> {
+    build_minimal_ttf_with_cmap(build_cmap_format14_only(), 1000, true)
+}
+
+pub fn build_minimal_ttf_with_cmap_format0_and_format14() -> Vec<u8> {
+    build_minimal_ttf_with_cmap(build_cmap_format0_with_format14(), 1000, true)
 }
 
 pub fn build_minimal_ttf_with_gsub() -> Vec<u8> {
@@ -487,14 +599,12 @@ pub fn build_minimal_ttf_with_cmap_format(format: u16) -> Vec<u8> {
     build_sfnt_with_tables(tables, 0)
 }
 
-pub fn build_minimal_ttc() -> Vec<u8> {
-    let face0 = build_minimal_ttf_with_options(1000, true, false);
-    let face1 = build_minimal_ttf_with_options(2000, true, false);
+fn build_minimal_ttc_from_faces(face0: &[u8], face1: &[u8]) -> Vec<u8> {
     let header_size = 12 + 4 * 2;
     let face0_base = header_size as u32;
     let face1_base = (header_size + face0.len()) as u32;
-    let face0_abs = build_sfnt_with_tables(extract_tables_for_reloc(&face0), face0_base);
-    let face1_abs = build_sfnt_with_tables(extract_tables_for_reloc(&face1), face1_base);
+    let face0_abs = build_sfnt_with_tables(extract_tables_for_reloc(face0), face0_base);
+    let face1_abs = build_sfnt_with_tables(extract_tables_for_reloc(face1), face1_base);
 
     let mut ttc = Vec::new();
     ttc.extend_from_slice(b"ttcf");
@@ -505,6 +615,18 @@ pub fn build_minimal_ttc() -> Vec<u8> {
     ttc.extend_from_slice(&face0_abs);
     ttc.extend_from_slice(&face1_abs);
     ttc
+}
+
+pub fn build_minimal_ttc() -> Vec<u8> {
+    let face0 = build_minimal_ttf_with_options(1000, true, false);
+    let face1 = build_minimal_ttf_with_options(2000, true, false);
+    build_minimal_ttc_from_faces(&face0, &face1)
+}
+
+pub fn build_minimal_ttc_with_format14() -> Vec<u8> {
+    let face0 = build_minimal_ttf_with_cmap(build_cmap_format4_with_format14(), 1000, true);
+    let face1 = build_minimal_ttf_with_cmap(build_cmap_format4_with_format14(), 2000, true);
+    build_minimal_ttc_from_faces(&face0, &face1)
 }
 
 fn extract_tables_for_reloc(sfnt: &[u8]) -> Vec<([u8; 4], Vec<u8>)> {

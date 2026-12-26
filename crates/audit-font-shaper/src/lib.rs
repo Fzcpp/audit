@@ -21,7 +21,9 @@
 //! reports `41` when a GSUB `liga`/`clig` ligature rule matches a subsequence and `42` when a
 //! GSUB contextual / chained contextual / reverse-chaining rule matches; callers must treat
 //! such sequences as unsupported instead of presenting summed plain advances as shaped width.
-//! Fonts whose Unicode cmap offers no format 4 / 12 subtable are rejected at parse time (9).
+//! Fonts whose Unicode cmap offers no format 4 / 12 base mapping subtable are rejected at parse
+//! time (9); format 14 Unicode Variation Sequence subtables are ignored because
+//! `Face::glyph_index` never reads them for base code point mapping.
 
 mod shaper;
 
@@ -217,7 +219,7 @@ pub extern "C" fn fs_check_shaping(code_point_count: u32) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ttf_parser::Face;
+    use ttf_parser::{Face, GlyphId};
 
     #[test]
     fn fixture_parses_with_ttf_parser_and_has_exact_tables() {
@@ -407,6 +409,68 @@ mod tests {
         }
         // Format 4 remains accepted (existing fixture).
         assert!(FaceMetrics::parse(&fixture::build_minimal_ttf(), 0, 16.0).is_ok());
+    }
+
+    #[test]
+    fn cmap_format14_uvs_is_ignored_and_base_unicode_mapping_is_preserved() {
+        let base = FaceMetrics::parse(&fixture::build_minimal_ttf(), 0, 16.0).unwrap();
+        for font in [
+            fixture::build_minimal_ttf_with_cmap_format14(),
+            fixture::build_minimal_ttf_with_cmap_format12_and_format14(),
+        ] {
+            let m = FaceMetrics::parse(&font, 0, 16.0).unwrap();
+            assert_eq!(m.units_per_em(), base.units_per_em());
+            assert_eq!(m.ascender_px().to_bits(), base.ascender_px().to_bits());
+            assert_eq!(m.descender_px().to_bits(), base.descender_px().to_bits());
+            assert_eq!(m.line_height_px().to_bits(), base.line_height_px().to_bits());
+            for cp in [65u32, 86, 0x4E00, 0x4E01, 0x1F600, 0x0301] {
+                assert_eq!(
+                    m.advance_of(cp).to_bits(),
+                    base.advance_of(cp).to_bits(),
+                    "advance U+{cp:04X}"
+                );
+            }
+            assert_eq!(m.kern_of(65, 86).to_bits(), base.kern_of(65, 86).to_bits());
+            assert_eq!(m.kern_of(86, 65).to_bits(), base.kern_of(86, 65).to_bits());
+            assert_eq!(m.kern_of(65, 65).to_bits(), base.kern_of(65, 65).to_bits());
+        }
+        let uvs_font = fixture::build_minimal_ttf_with_cmap_format14();
+        let face = Face::parse(&uvs_font, 0).unwrap();
+        assert_eq!(face.glyph_index('A'), Some(GlyphId(1)));
+        assert_eq!(face.glyph_index('V'), Some(GlyphId(2)));
+        assert_eq!(face.glyph_index('\u{4E00}'), Some(GlyphId(3)));
+        assert_eq!(face.glyph_index('\u{4E01}'), None);
+    }
+
+    #[test]
+    fn ttc_faces_with_cmap_format14_parse_and_preserve_per_face_metrics() {
+        let ttc = fixture::build_minimal_ttc_with_format14();
+        let face0 = FaceMetrics::parse(&ttc, 0, 16.0).unwrap();
+        let face1 = FaceMetrics::parse(&ttc, 1, 16.0).unwrap();
+        assert_eq!(face0.units_per_em(), 1000);
+        assert_eq!(face1.units_per_em(), 2000);
+        assert!((face0.advance_of(65) - 9.6).abs() < 1e-4);
+        assert!((face1.advance_of(65) - 4.8).abs() < 1e-4);
+        assert!((face0.kern_of(65, 86) - -0.8).abs() < 1e-4);
+        assert!((face1.kern_of(65, 86) - -0.4).abs() < 1e-4);
+        assert_eq!(
+            FaceMetrics::parse(&ttc, 2, 16.0).unwrap_err(),
+            ShaperError::FaceIndexOutOfBounds
+        );
+    }
+
+    #[test]
+    fn cmap_format14_needs_a_supported_base_unicode_mapping() {
+        let uvs_only = fixture::build_minimal_ttf_with_cmap_format14_only();
+        let err = FaceMetrics::parse(&uvs_only, 0, 16.0).unwrap_err();
+        assert_eq!(err, ShaperError::UnsupportedCmapFormat);
+        assert_eq!(err.code(), 9);
+
+        let fmt0_uvs = fixture::build_minimal_ttf_with_cmap_format0_and_format14();
+        assert_eq!(
+            FaceMetrics::parse(&fmt0_uvs, 0, 16.0).unwrap_err(),
+            ShaperError::UnsupportedCmapFormat
+        );
     }
 
     #[test]

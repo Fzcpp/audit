@@ -496,6 +496,9 @@ test('system fonts (when present) parse and provide advances', (t) => {
     ['C:/Windows/Fonts/msyh.ttc', 0],
     ['C:/Windows/Fonts/msyh.ttc', 1],
     ['C:/Windows/Fonts/DejaVuSans.ttf', 0],
+    ['/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf', 0],
+    ['/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf', 0],
+    ['/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc', 0],
   ];
   const present = candidates.filter(([p]) => fs.existsSync(p));
   if (present.length === 0) {
