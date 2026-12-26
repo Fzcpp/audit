@@ -1,21 +1,33 @@
 #!/usr/bin/env node
-// 微信小游戏 L3 模拟器引擎探针取证脚本（M436，M423 计划 T5 的复用执行器）。
+// 微信小游戏 L3 模拟器引擎探针取证脚本（M436 初版，M448 真实环境修复）。
 //
 // 依据 docs/07 §8.2 四层证据铁律：本脚本只产出 [证据层级: L3-模拟器]
 // （[L3-模拟器]）口径的模拟器观察；模拟器数字不作性能门，不构成真机结论。
 //
 // 行为约定：
-// - 纯 Node、零第三方依赖；runner / sleep / fileExists / isDirectory / now 均可注入，
+// - 纯 Node、零第三方依赖；runner / sleep / nowMs / fileExists / isDirectory / now 均可注入，
 //   测试用 fake runner，不启动真实微信开发者工具模拟器。
 // - 给定绝对 project 目录、out 目录与过滤 pattern(s)，按固定顺序调用 wechatide CLI
 //   （长路径形态；--wechatide > WECHATIDE_CLI / WECHATIDE_PATH > 默认长路径），
-//   每步原始 stdout/stderr 原样落盘到 out 目录（<id>.out / <id>.err），再解析写
-//   summary.json。
-// - fail-closed：缺 wechatide CLI、工程目录不存在、登录过期/状态未知/版本失配、命令非零退出、
-//   spawn 错误、JSON 解析失败、结果 success!==true、console error 行非空、截图未落盘/为空/越界、
-//   负向探针信号（probe wasm unavailable/error/instantiate failed、probe loadFont
-//   unavailable/error/family=null、mount failed）出现，均令 ok=false 且以非零退出码结束；
-//   正向 flag 只认正向证据（instantiate ok + 非空 family），绝不把 skipped/失败/不可用输出伪造成成功信号。
+//   每步原始 stdout/stderr 原样落盘到 out 目录（<id>.out / <id>.err，多命令步骤为
+//   <id>-<序号>.out / <id>-<序号>.err，就绪轮询为 <id>-ready-<轮次>-<序号>.out/.err），
+//   再解析写 summary.json。
+// - M448 真实 CLI 语义：wechatide 0.4.2 的 get_simulator_console --command 是字面量
+//   substring 匹配器，只支持独立 -n / -i，不支持 -E / 组合 flag / | 交替 / 多 -e。
+//   因此所有 console 命令只用字面量 substring（可带单个 -n 或 -i），多个过滤词与错误词
+//   拆成多条独立调用并在客户端合并结果（不生成任何 -E/-iE/-in/|/多 -e 命令）。
+//   实测 grep -n 命中返回 `N:["[level]","message"]` 字符串，grep -i 命中返回 JSON 数组
+//   `["[level]","message"]`（无行号、非字符串），无命中返回 ""；parseConsoleResult 将两种
+//   形态统一归一化为 console 行。
+// - M448 就绪重试：open / refresh 成功后轮询 console 过滤命令，直到捕捉到期待的正向
+//   证据行或超时（有界重试 + 指数退避，记录尝试次数、每轮缺失项与耗时），不再一次性固定 sleep。
+// - M448 正向证据门控（fail-closed）：ok 必须同时要求 audit-wx-build / audit-wx-engine
+//   行、probe wasm instantiate ok、probe loadFont family=<非空>、boot prewarm ok 等正向证据齐全；
+//   零正向证据记 no-positive-evidence，部分缺失记 positive-evidence-incomplete，不提供
+//   任何跳过正向证据门的开关。另保留 fail-closed 条件：缺 wechatide CLI、工程目录不存在、
+//   登录过期/状态未知/版本失配、命令非零退出、spawn 错误、JSON 解析失败、结果 success!==true、
+//   console error 行非空、截图未落盘/为空/越界、负向探针信号（probe wasm unavailable/error/
+//   instantiate failed、probe loadFont unavailable/error/family=null、mount failed）出现。
 // - 仅写调用方指定的 out 目录；拒绝 out 落在 audit/reports 下（大小写不敏感）、拒绝 out 等于或
 //   位于 project 目录内；不写 reports JSON、不改任何跟踪文件、不触碰 project 目录。
 //
@@ -32,10 +44,25 @@ export const DEFAULT_WECHATIDE_CLI = 'C:\\Program Files (x86)\\Tencent\\微信we
 export const WECHATIDE_CLIENT = 'dsh';
 export const DEFAULT_SKILL_VERSION = '0.4.2';
 export const DEFAULT_FILTERS = Object.freeze(['audit-wx-build', 'audit-wx-engine']);
-export const DEFAULT_ERROR_PATTERN = 'error|exception|TypeError|ReferenceError|Uncaught|RET_NOT_EXISTS|warm-manifest|only support file type';
+export const DEFAULT_ERROR_TERMS = Object.freeze([
+  'error',
+  'exception',
+  'TypeError',
+  'ReferenceError',
+  'Uncaught',
+  'RET_NOT_EXISTS',
+  'warm-manifest',
+  'only support file type',
+]);
+export const DEFAULT_ERROR_PATTERN = DEFAULT_ERROR_TERMS.join('|');
+export const ERROR_LEVEL_LITERAL = '[error]';
 export const DEFAULT_OPEN_WAIT_MS = 8000;
-export const DEFAULT_REFRESH_WAIT_MS = 12000;
+export const DEFAULT_REFRESH_WAIT_MS = 60000;
 export const DEFAULT_CLOSE_WAIT_MS = 2000;
+export const DEFAULT_POLL_INTERVAL_MS = 1000;
+export const POLL_BACKOFF_FACTOR = 2;
+export const POLL_BACKOFF_MAX_FACTOR = 4;
+export const MAX_READINESS_ATTEMPTS = 200;
 export const DEFAULT_TIMEOUT_MS = 120000;
 export const DEFAULT_SCREENSHOT_NAME = 'simulator.png';
 export const DEFAULT_SUMMARY_NAME = 'summary.json';
@@ -46,6 +73,21 @@ export const SCOPE_NOTE = '仅微信开发者工具模拟器（L3）观察；模
 export const EXIT_OK = 0;
 export const EXIT_FAIL_CLOSED = 1;
 export const EXIT_USAGE_ERROR = 2;
+
+export const REQUIRED_POSITIVE_FLAGS = Object.freeze([
+  'hasAuditWxBuild',
+  'hasAuditWxEngine',
+  'hasProbeWasm',
+  'hasWasmInstantiate',
+  'hasProbeLoadFont',
+  'hasBootPrewarm',
+]);
+export const CORE_POSITIVE_FLAGS = Object.freeze([
+  'hasProbeWasm',
+  'hasWasmInstantiate',
+  'hasProbeLoadFont',
+  'hasBootPrewarm',
+]);
 
 export const TOOL_DIR = path.dirname(fileURLToPath(import.meta.url));
 export const AUDIT_ROOT = path.resolve(TOOL_DIR, '../..');
@@ -59,6 +101,8 @@ const ENVELOPE_SUCCESS_TOOLS = new Set([
   'simulator_screenshot',
   'close_project_window',
 ]);
+// 不需要引号的安全字面量（空格、引号、|、&、; 等一律加引号或拒绝）。
+const SAFE_LITERAL_RE = /^[A-Za-z0-9_.\-\[\]=:+,/]+$/;
 
 // ---------------------------------------------------------------------------
 // 基础工具
@@ -142,6 +186,71 @@ function assertBareFileName(name, label) {
 }
 
 // ---------------------------------------------------------------------------
+// 真实 wechatide grep 语义：字面量 substring + 独立 -n / -i
+// ---------------------------------------------------------------------------
+
+/** 校验字面量 pattern：禁止会导致真实 CLI 失效或歧义的形态（ERE 交替 |、组合 flag、控制字符）。 */
+export function assertLiteralTerm(term, label = 'pattern') {
+  if (typeof term !== 'string' || term.length === 0) throw new Error(`${label} 不能为空`);
+  if (CONTROL_CHARS_RE.test(term)) throw new Error(`${label} 不得包含控制字符`);
+  if (term.includes('|')) {
+    throw new Error(`${label} 不得包含 |（真实 wechatide CLI 只支持字面量 substring，不支持 ERE 交替；请拆成多个独立 pattern）`);
+  }
+  if (term.startsWith('-')) throw new Error(`${label} 不得以 - 开头（会被当作 grep 选项）`);
+  if (term.includes("'") && term.includes('"')) throw new Error(`${label} 不得同时包含单引号与双引号`);
+  return term;
+}
+
+function quoteCommandLiteral(term) {
+  if (SAFE_LITERAL_RE.test(term)) return term;
+  if (!term.includes("'")) return `'${term}'`;
+  if (!term.includes('"')) return `"${term}"`;
+  throw new Error(`pattern 无法安全引用：${term}`);
+}
+
+/** 生成真实 CLI 可执行的 grep 命令：字面量 substring + 独立 -n 或 -i（绝不生成 -E/-iE/-in/|/多 -e）。 */
+export function buildLiteralGrepCommand(term, { lineNumbers = false, ignoreCase = false } = {}) {
+  const value = assertLiteralTerm(term, 'pattern');
+  const flags = [];
+  if (lineNumbers) flags.push('-n');
+  if (ignoreCase) flags.push('-i');
+  const flagText = flags.length > 0 ? ` ${flags.join(' ')}` : '';
+  return `grep${flagText} ${quoteCommandLiteral(value)}`;
+}
+
+/** 把 --error-pattern / 默认词表解析为去重后的字面量词列表（用 | 分隔多个词，词之间拆成独立 grep 调用）。 */
+export function parseErrorTerms(input) {
+  const items = Array.isArray(input) ? input : [input];
+  const terms = [];
+  for (const item of items) {
+    if (typeof item !== 'string') continue;
+    for (const part of item.split('|')) {
+      const term = part.trim();
+      if (term.length > 0) terms.push(term);
+    }
+  }
+  const deduped = [...new Set(terms)];
+  return deduped.length > 0 ? deduped : [...DEFAULT_ERROR_TERMS];
+}
+
+/** 每个 filter 一条独立 `grep -n <literal>`（真实 CLI 不支持 ERE 交替，不能合并成 -nE a|b）。 */
+export function buildConsoleAuditCommands(filters) {
+  const list = Array.isArray(filters) && filters.length > 0 ? filters : DEFAULT_FILTERS;
+  return list.map((filter) => buildLiteralGrepCommand(assertLiteralTerm(filter, 'filter'), { lineNumbers: true }));
+}
+
+/** 每个 error 词一条独立 `grep -i <literal>`（真实 CLI 不支持 -iE / 交替；-i 输出不带行号，由客户端合并）。 */
+export function buildErrorCommands(errorPattern) {
+  const terms = parseErrorTerms(errorPattern);
+  return terms.map((term) => buildLiteralGrepCommand(assertLiteralTerm(term, 'error-pattern'), { ignoreCase: true }));
+}
+
+/** error level 字面量检测：独立 -n + 字面量 [error]。 */
+export function buildErrorLevelCommand() {
+  return buildLiteralGrepCommand(ERROR_LEVEL_LITERAL, { lineNumbers: true });
+}
+
+// ---------------------------------------------------------------------------
 // CLI 参数与 wechatide CLI 路径解析
 // ---------------------------------------------------------------------------
 
@@ -154,13 +263,14 @@ export function formatUsage() {
     '  --out <dir>              原始输出与 summary.json 的输出目录（拒绝落在 audit/reports 下；不得等于或位于 --project 内）',
     '',
     '选项：',
-    '  --filter <pattern>       控制台关键行过滤（按字面量处理，可重复；默认 audit-wx-build、audit-wx-engine）',
-    '  --error-pattern <ere>    console-error 的 grep -iE 模式（默认含 error/exception/TypeError/ReferenceError/Uncaught/RET_NOT_EXISTS/warm-manifest/only support file type）',
+    '  --filter <literal>       控制台关键行过滤（字面量 substring，可重复；每个 filter 独立调用 grep -n <literal>；默认 audit-wx-build、audit-wx-engine）',
+    '  --error-pattern <terms>  console-error 字面量词表（用 | 分隔多个词，脚本拆成多条 grep -i <literal> 调用；真实 CLI 不支持 ERE；默认 error|exception|TypeError|ReferenceError|Uncaught|RET_NOT_EXISTS|warm-manifest|only support file type）',
     '  --wechatide <path>       wechatide CLI 路径（优先级：本参数 > 环境变量 > 默认长路径）',
     '  --skill-version <ver>    check_wechatide_status --skill-version（默认 0.4.2）',
-    '  --open-wait-ms <ms>      open_project_window 后等待毫秒数（默认 8000）',
-    '  --refresh-wait-ms <ms>   simulator_refresh 后等待毫秒数（默认 12000）',
-    '  --close-wait-ms <ms>     close_project_window 后等待毫秒数（默认 2000）',
+    '  --open-wait-ms <ms>      open_project_window 后就绪轮询总预算（默认 8000；0 跳过轮询）',
+    '  --refresh-wait-ms <ms>   simulator_refresh 后就绪轮询总预算（默认 60000；0 跳过轮询）',
+    '  --poll-interval-ms <ms>  就绪轮询基础间隔（默认 1000，有界指数退避，最多 4 倍）',
+    '  --close-wait-ms <ms>     close_project_window 后固定等待毫秒数（默认 2000）',
     '  --screenshot-name <name> 截图文件名（默认 simulator.png，仅写 out 目录）',
     '  --summary-name <name>    summary 文件名（默认 summary.json）',
     '  --timeout-ms <ms>        单条 wechatide 命令超时（默认 120000）',
@@ -169,8 +279,10 @@ export function formatUsage() {
     '环境变量：WECHATIDE_CLI（优先）、WECHATIDE_PATH；均低于 --wechatide，高于默认长路径。',
     `默认 wechatide 长路径：${DEFAULT_WECHATIDE_CLI}`,
     '固定参数：-c dsh（client 名固定；不提供覆盖开关）。',
+    'console 命令只用字面量 substring + 独立 -n / -i（真实 CLI 不支持 -E / -iE / -in / | / 多 -e）。',
+    '正向证据门（fail-closed，无跳过开关）：ok=true 要求 audit-wx-build、audit-wx-engine、probe wasm instantiate ok、probe loadFont family、boot prewarm ok 齐全；缺失记 no-positive-evidence / positive-evidence-incomplete。',
     `证据层级：${EVIDENCE_TAG}（${LAYER_TAG}）；模拟器数字不作性能门，不声称真机结论。`,
-    '退出码：0=采集完成、console error 为空且无负向探针信号；1=命令失败/结果异常/console error/负向探针信号/截图落盘失败（fail-closed）；2=参数或环境错误。',
+    '退出码：0=采集完成、正向证据齐全、console error 为空且无负向探针信号；1=命令失败/结果异常/console error/负向探针信号/截图落盘失败/正向证据缺失（fail-closed）；2=参数或环境错误。',
   ].join('\n');
 }
 
@@ -183,6 +295,7 @@ const VALUE_FLAGS = new Set([
   '--skill-version',
   '--open-wait-ms',
   '--refresh-wait-ms',
+  '--poll-interval-ms',
   '--close-wait-ms',
   '--screenshot-name',
   '--summary-name',
@@ -208,12 +321,13 @@ export function parseProbeArgs(argv) {
     project: null,
     out: null,
     filters: [],
-    errorPattern: DEFAULT_ERROR_PATTERN,
+    errorPatterns: [],
     wechatide: null,
     skillVersion: DEFAULT_SKILL_VERSION,
     openWaitMs: DEFAULT_OPEN_WAIT_MS,
     refreshWaitMs: DEFAULT_REFRESH_WAIT_MS,
     closeWaitMs: DEFAULT_CLOSE_WAIT_MS,
+    pollIntervalMs: DEFAULT_POLL_INTERVAL_MS,
     screenshotName: DEFAULT_SCREENSHOT_NAME,
     summaryName: DEFAULT_SUMMARY_NAME,
     timeoutMs: DEFAULT_TIMEOUT_MS,
@@ -247,7 +361,7 @@ export function parseProbeArgs(argv) {
       raw.filters.push(value);
     } else if (flag === '--error-pattern') {
       if (CONTROL_CHARS_RE.test(value)) throw new Error('--error-pattern 不得包含控制字符');
-      raw.errorPattern = value;
+      raw.errorPatterns.push(value);
     } else if (flag === '--wechatide') {
       if (CONTROL_CHARS_RE.test(value)) throw new Error('--wechatide 不得包含控制字符');
       raw.wechatide = value;
@@ -256,6 +370,7 @@ export function parseProbeArgs(argv) {
       raw.skillVersion = value;
     } else if (flag === '--open-wait-ms') raw.openWaitMs = parseNonNegativeInt(value, flag);
     else if (flag === '--refresh-wait-ms') raw.refreshWaitMs = parseNonNegativeInt(value, flag);
+    else if (flag === '--poll-interval-ms') raw.pollIntervalMs = parseNonNegativeInt(value, flag, { min: 1 });
     else if (flag === '--close-wait-ms') raw.closeWaitMs = parseNonNegativeInt(value, flag);
     else if (flag === '--timeout-ms') raw.timeoutMs = parseNonNegativeInt(value, flag, { min: 1 });
     else if (flag === '--screenshot-name') {
@@ -276,18 +391,24 @@ export function parseProbeArgs(argv) {
   assertOutDirNotReports(outDir);
   assertOutDirNotInsideProject(outDir, projectDir);
   const filters = raw.filters.length > 0 ? raw.filters : [...DEFAULT_FILTERS];
+  for (const filter of filters) assertLiteralTerm(filter, '--filter');
+  const errorTerms = parseErrorTerms(raw.errorPatterns.length > 0 ? raw.errorPatterns : [DEFAULT_ERROR_PATTERN]);
+  for (const term of errorTerms) assertLiteralTerm(term, '--error-pattern');
+  const errorPattern = errorTerms.join('|');
 
   return {
     help: false,
     projectDir,
     outDir,
     filters,
-    errorPattern: raw.errorPattern,
+    errorPattern,
+    errorTerms,
     wechatideCli: raw.wechatide,
     skillVersion: raw.skillVersion,
     openWaitMs: raw.openWaitMs,
     refreshWaitMs: raw.refreshWaitMs,
     closeWaitMs: raw.closeWaitMs,
+    pollIntervalMs: raw.pollIntervalMs,
     screenshotName: raw.screenshotName,
     summaryName: raw.summaryName,
     timeoutMs: raw.timeoutMs,
@@ -340,7 +461,7 @@ export function parseWechatideJson(raw) {
   }
 }
 
-/** 解析 get_simulator_console 的 result 字符串（M404 行格式：`<lineNo>:["[level]","message"]`）。 */
+/** 解析 get_simulator_console 的 result 字符串（M404 行格式：`<lineNo>:["[level]","message"]`；`grep -i` 输出无行号前缀）。 */
 export function parseConsoleLines(raw) {
   const text = stripBom(toText(raw)).replace(/\r\n?/g, '\n');
   if (!text.trim()) return [];
@@ -379,53 +500,146 @@ export function parseConsoleLines(raw) {
   return lines;
 }
 
-function lineKey(line) {
-  return `${line.line === null ? 'x' : line.line}\u0000${line.message}`;
+const CONSOLE_LEVEL_TAG_RE = /^\[[^\[\]]+\]$/;
+
+function consoleLineFromLevelPair(levelText, messageText) {
+  const rawLevel = String(levelText).trim();
+  const level = rawLevel.replace(/^\[|\]$/g, '') || null;
+  const message = String(messageText);
+  return {
+    line: null,
+    level,
+    message,
+    raw: JSON.stringify([rawLevel, message]),
+    jsonParsed: true,
+  };
 }
 
-function mergeLineLists(...lists) {
-  const seen = new Set();
+function parseConsoleArrayResult(items) {
+  const lines = [];
+  let index = 0;
+  while (index < items.length) {
+    const item = items[index];
+    if (CONSOLE_LEVEL_TAG_RE.test(item.trim()) && index + 1 < items.length) {
+      lines.push(consoleLineFromLevelPair(item, items[index + 1]));
+      index += 2;
+      continue;
+    }
+    lines.push(...parseConsoleLines(item));
+    index += 1;
+  }
+  return lines;
+}
+
+/**
+ * 解析 get_simulator_console 的 result：
+ * - 字符串（grep -n 等）：`N:["[level]","message"]` 逐行解析；
+ * - 字符串数组（真实 wechatide 0.4.2 grep -i 命中形态）：`["[level]","message"]` 成对归一化为
+ *   无行号行；多命中扁平数组 `["[level]","msg",...]` 同样逐对解析；不成对字符串按普通 console 行解析。
+ * - 其他形态返回 []（由 validateStepResult fail-closed）。
+ */
+export function parseConsoleResult(result) {
+  if (typeof result === 'string') return parseConsoleLines(result);
+  if (Array.isArray(result) && result.every((item) => typeof item === 'string')) {
+    return parseConsoleArrayResult(result);
+  }
+  return [];
+}
+
+function isConsoleResultShape(result) {
+  return typeof result === 'string'
+    || (Array.isArray(result) && result.every((item) => typeof item === 'string'));
+}
+
+/**
+ * 合并多个 console call / 多条命令行结果：
+ * - 同一 (line, message) 去重；
+ * - 同一 message 同时出现带行号（grep -n）和不带行号（grep -i）版本时保留带行号条目并原位替换，
+ *   避免 grep -i 丢行号造成的重复/行号丢失。
+ */
+export function mergeLineLists(...lists) {
   const out = [];
+  const numberedKeys = new Set();
+  const byMessage = new Map();
   for (const list of lists) {
     for (const line of list || []) {
-      const key = lineKey(line);
-      if (seen.has(key)) continue;
-      seen.add(key);
+      if (!line || typeof line.message !== 'string') continue;
+      const hasNumber = typeof line.line === 'number' && Number.isFinite(line.line);
+      const existing = byMessage.get(line.message);
+      if (!hasNumber) {
+        if (existing) continue;
+        byMessage.set(line.message, { index: out.length, numbered: false });
+        out.push(line);
+        continue;
+      }
+      const key = `${line.line}\u0000${line.message}`;
+      if (numberedKeys.has(key)) continue;
+      numberedKeys.add(key);
+      if (existing && !existing.numbered) {
+        out[existing.index] = line;
+        byMessage.set(line.message, { index: existing.index, numbered: true });
+        continue;
+      }
+      if (!existing) byMessage.set(line.message, { index: out.length, numbered: true });
       out.push(line);
     }
   }
   return out;
 }
 
-function quoteShellSingle(value) {
-  return `'${String(value).replace(/'/g, `'\\''`)}'`;
+function sortByConsoleLine(list) {
+  return [...list].sort((a, b) => {
+    const aLine = typeof a.line === 'number' ? a.line : Number.POSITIVE_INFINITY;
+    const bLine = typeof b.line === 'number' ? b.line : Number.POSITIVE_INFINITY;
+    return aLine - bLine;
+  });
 }
 
-/** 过滤 pattern 按字面量转义为 grep ERE，避免调用方传入的元字符改变匹配语义。 */
-export function escapeEreLiteral(pattern) {
-  return String(pattern).replace(/[\\^$.*+?()[\]{}|]/g, '\\$&');
+function matchesLiteral(haystack, needle, ignoreCase = false) {
+  if (typeof haystack !== 'string') return false;
+  if (ignoreCase) return haystack.toLowerCase().includes(String(needle).toLowerCase());
+  return haystack.includes(String(needle));
 }
 
-export function buildFilterEre(filters) {
-  const list = Array.isArray(filters) && filters.length > 0 ? filters : DEFAULT_FILTERS;
-  return list.map(escapeEreLiteral).join('|');
+function filterConsoleLines(spec, parsedLines) {
+  if (!spec || !spec.kind || spec.kind === 'all' || spec.kind === 'wasm' || spec.kind === 'loadFont') return parsedLines;
+  if (spec.kind === 'audit') {
+    return parsedLines.filter((line) => matchesLiteral(line.message, spec.match) || matchesLiteral(line.raw, spec.match));
+  }
+  if (spec.kind === 'error-term') {
+    return parsedLines.filter((line) => matchesLiteral(line.message, spec.match, true) || matchesLiteral(line.raw, spec.match, true));
+  }
+  if (spec.kind === 'error-level') {
+    return parsedLines.filter((line) => (
+      line.level === 'error'
+      || /\[error\]/i.test(line.raw || '')
+      || matchesLiteral(line.message, spec.match, true)
+    ));
+  }
+  return parsedLines;
 }
 
-export function buildConsoleAuditCommand(filters) {
-  return `grep -nE ${quoteShellSingle(buildFilterEre(filters))}`;
-}
-
-export function buildErrorCommand(errorPattern) {
-  const pattern = typeof errorPattern === 'string' && errorPattern.length > 0 ? errorPattern : DEFAULT_ERROR_PATTERN;
-  return `grep -iE ${quoteShellSingle(pattern)}`;
+/** 正向证据门控：计算必需/核心正向 flag 的满足情况（默认 fail-closed，无跳过开关）。 */
+export function evaluatePositiveEvidence(flags = {}, required = REQUIRED_POSITIVE_FLAGS) {
+  const requiredList = Array.isArray(required) && required.length > 0 ? required : REQUIRED_POSITIVE_FLAGS;
+  const present = REQUIRED_POSITIVE_FLAGS.filter((name) => flags && flags[name] === true);
+  const missing = requiredList.filter((name) => !flags || flags[name] !== true);
+  const hasAny = CORE_POSITIVE_FLAGS.some((name) => flags && flags[name] === true);
+  return {
+    required: [...requiredList],
+    present,
+    missing,
+    hasAny,
+    ok: missing.length === 0,
+  };
 }
 
 /** 由解析后的 console 行推导关键行、覆盖 flag 与探针证据；正向 flag 只认正向证据，skipped/负向行不算成功信号。 */
 export function deriveProbeSignals(lines, errorLines = []) {
   const list = (Array.isArray(lines) ? lines : []).filter((entry) => entry && typeof entry.message === 'string');
   const messages = list.map((entry) => entry.message);
-  const auditWxBuild = list.filter((entry) => /\[audit-wx-build\]/.test(entry.message));
-  const auditWxEngine = list.filter((entry) => /\[audit-wx-engine\]/.test(entry.message));
+  const auditWxBuild = sortByConsoleLine(list.filter((entry) => /\[audit-wx-build\]/.test(entry.message)));
+  const auditWxEngine = sortByConsoleLine(list.filter((entry) => /\[audit-wx-engine\]/.test(entry.message)));
   const wasmInstantiations = [];
   const loadFontFamilies = [];
   const mountLines = [];
@@ -491,30 +705,36 @@ export function deriveProbeSignals(lines, errorLines = []) {
     ['hasMountFailed', hasMountFailed],
   ].filter(([, value]) => value).map(([name]) => name);
 
+  const flags = {
+    hasAuditWxBuild: auditWxBuild.length > 0,
+    hasAuditWxEngine: auditWxEngine.length > 0,
+    hasProbeWasm,
+    hasWasmInstantiate,
+    hasProbeLoadFont,
+    hasLoadFontSkipped,
+    hasWasmSkipped,
+    hasWasmInvalid,
+    hasLoadFontInvalid,
+    hasWasmUnavailable,
+    hasWasmInstantiateFailed,
+    hasWasmError,
+    hasLoadFontUnavailable,
+    hasLoadFontError,
+    hasLoadFontNull,
+    hasBootPrewarm,
+    hasMountLine,
+    hasMountFailed,
+    hasNegativeProbeSignal: negativeSignals.length > 0,
+    hasConsoleError: (Array.isArray(errorLines) ? errorLines : []).length > 0,
+  };
+  const positiveEvidence = evaluatePositiveEvidence(flags);
+  flags.hasPositiveEvidence = positiveEvidence.hasAny;
+  flags.hasRequiredPositiveEvidence = positiveEvidence.ok;
+
   return {
     keyLines: { auditWxBuild, auditWxEngine },
-    flags: {
-      hasAuditWxBuild: auditWxBuild.length > 0,
-      hasAuditWxEngine: auditWxEngine.length > 0,
-      hasProbeWasm,
-      hasWasmInstantiate,
-      hasProbeLoadFont,
-      hasLoadFontSkipped,
-      hasWasmSkipped,
-      hasWasmInvalid,
-      hasLoadFontInvalid,
-      hasWasmUnavailable,
-      hasWasmInstantiateFailed,
-      hasWasmError,
-      hasLoadFontUnavailable,
-      hasLoadFontError,
-      hasLoadFontNull,
-      hasBootPrewarm,
-      hasMountLine,
-      hasMountFailed,
-      hasNegativeProbeSignal: negativeSignals.length > 0,
-      hasConsoleError: (Array.isArray(errorLines) ? errorLines : []).length > 0,
-    },
+    flags,
+    positiveEvidence,
     probeEvidence: {
       wasmInstantiations,
       loadFontFamilies,
@@ -529,7 +749,7 @@ export function deriveProbeSignals(lines, errorLines = []) {
 // 步骤定义、runner、结果校验
 // ---------------------------------------------------------------------------
 
-/** 固定顺序的 wechatide 工具序列（对齐 M404 l3-m404.ps1 与 M423 T5）。 */
+/** 固定顺序的 wechatide 工具序列（对齐 M404 l3-m404.ps1 与 M423 T5；M448 拆分字面量命令并加入就绪轮询）。 */
 export function buildProbeSteps({
   projectDir,
   outDir,
@@ -544,22 +764,78 @@ export function buildProbeSteps({
   const client = ['-c', WECHATIDE_CLIENT];
   const project = ['--project', projectDir];
   const screenshotPath = path.join(outDir, screenshotName);
-  const allCommand = 'grep -n .';
-  const auditCommand = buildConsoleAuditCommand(filters);
-  const errorCommand = buildErrorCommand(errorPattern);
-  const wasmCommand = 'grep -n wasm';
-  const loadFontCommand = 'grep -n loadFont';
+  const auditCommands = buildConsoleAuditCommands(filters);
+  const errorTerms = parseErrorTerms(errorPattern);
+  const errorCommands = buildErrorCommands(errorTerms);
+  const errorLevelCommand = buildErrorLevelCommand();
 
   return [
     { id: '01-status', tool: 'check_wechatide_status', consoleKey: null, args: [...client, 'check_wechatide_status', '--skill-version', skillVersion], waitAfterMs: 0 },
     { id: '02-projects-before', tool: 'project_list', consoleKey: null, args: [...client, 'project_list', '--scope', 'all'], waitAfterMs: 0 },
-    { id: '03-open', tool: 'open_project_window', consoleKey: null, args: [...client, 'open_project_window', ...project, '--window-mode', 'liteMode'], waitAfterMs: openWaitMs },
-    { id: '04-refresh', tool: 'simulator_refresh', consoleKey: null, args: [...client, 'simulator_refresh', ...project], waitAfterMs: refreshWaitMs },
-    { id: '05-console-all', tool: 'get_simulator_console', consoleKey: 'all', consoleCommand: allCommand, args: [...client, 'get_simulator_console', ...project, '--command', allCommand], waitAfterMs: 0 },
-    { id: '06-console-audit', tool: 'get_simulator_console', consoleKey: 'audit', consoleCommand: auditCommand, args: [...client, 'get_simulator_console', ...project, '--command', auditCommand], waitAfterMs: 0 },
-    { id: '07-console-error', tool: 'get_simulator_console', consoleKey: 'error', consoleCommand: errorCommand, args: [...client, 'get_simulator_console', ...project, '--command', errorCommand], waitAfterMs: 0 },
-    { id: '08-console-wasm', tool: 'get_simulator_console', consoleKey: 'wasm', consoleCommand: wasmCommand, args: [...client, 'get_simulator_console', ...project, '--command', wasmCommand], waitAfterMs: 0 },
-    { id: '09-console-loadfont', tool: 'get_simulator_console', consoleKey: 'loadFont', consoleCommand: loadFontCommand, args: [...client, 'get_simulator_console', ...project, '--command', loadFontCommand], waitAfterMs: 0 },
+    {
+      id: '03-open',
+      tool: 'open_project_window',
+      consoleKey: null,
+      args: [...client, 'open_project_window', ...project, '--window-mode', 'liteMode'],
+      readinessPhase: 'open',
+      readinessBudgetMs: openWaitMs,
+      waitAfterMs: 0,
+    },
+    {
+      id: '04-refresh',
+      tool: 'simulator_refresh',
+      consoleKey: null,
+      args: [...client, 'simulator_refresh', ...project],
+      readinessPhase: 'refresh',
+      readinessBudgetMs: refreshWaitMs,
+      waitAfterMs: 0,
+    },
+    {
+      id: '05-console-all',
+      tool: 'get_simulator_console',
+      consoleKey: 'all',
+      consoleSpecs: [{ command: 'grep -n .', kind: 'all', match: null }],
+      waitAfterMs: 0,
+    },
+    {
+      id: '06-console-audit',
+      tool: 'get_simulator_console',
+      consoleKey: 'audit',
+      consoleSpecs: filters.map((filter, index) => ({
+        command: auditCommands[index],
+        kind: 'audit',
+        match: filter,
+      })),
+      waitAfterMs: 0,
+    },
+    {
+      id: '07-console-error',
+      tool: 'get_simulator_console',
+      consoleKey: 'error',
+      consoleSpecs: [
+        ...errorTerms.map((term, index) => ({
+          command: errorCommands[index],
+          kind: 'error-term',
+          match: term,
+        })),
+        { command: errorLevelCommand, kind: 'error-level', match: ERROR_LEVEL_LITERAL },
+      ],
+      waitAfterMs: 0,
+    },
+    {
+      id: '08-console-wasm',
+      tool: 'get_simulator_console',
+      consoleKey: 'wasm',
+      consoleSpecs: [{ command: 'grep -n wasm', kind: 'wasm', match: null }],
+      waitAfterMs: 0,
+    },
+    {
+      id: '09-console-loadfont',
+      tool: 'get_simulator_console',
+      consoleKey: 'loadFont',
+      consoleSpecs: [{ command: 'grep -n loadFont', kind: 'loadFont', match: null }],
+      waitAfterMs: 0,
+    },
     { id: '10-screenshot', tool: 'simulator_screenshot', consoleKey: null, args: [...client, 'simulator_screenshot', ...project, '--path', screenshotPath, '--wait', '2', '--optimize', 'false'], waitAfterMs: 0 },
     { id: '11-close', tool: 'close_project_window', consoleKey: null, args: [...client, 'close_project_window', ...project], waitAfterMs: closeWaitMs },
     { id: '12-projects-after', tool: 'project_list', consoleKey: null, args: [...client, 'project_list', '--scope', 'all'], waitAfterMs: 0 },
@@ -654,7 +930,11 @@ export function validateStepResult(step, runResult, parsed) {
   const result = envelope.result;
 
   if (step.tool === 'get_simulator_console') {
-    return typeof result === 'string' ? null : 'console-result-not-string';
+    if (typeof result === 'string') return null;
+    if (Array.isArray(result)) {
+      return result.every((item) => typeof item === 'string') ? null : 'console-result-array-non-string';
+    }
+    return 'console-result-not-string';
   }
   if (step.tool === 'check_wechatide_status') {
     if (!result || typeof result !== 'object' || Array.isArray(result)) return 'status-result-not-object';
@@ -716,17 +996,24 @@ function writeTextFile(filePath, text) {
   fs.writeFileSync(filePath, text, 'utf8');
 }
 
+function backoffDelayMs(pollIntervalMs, attempt) {
+  const exponent = Math.min(Math.max(attempt - 1, 0), 8);
+  const raw = pollIntervalMs * (POLL_BACKOFF_FACTOR ** exponent);
+  return Math.min(raw, pollIntervalMs * POLL_BACKOFF_MAX_FACTOR);
+}
+
 /**
  * 执行一轮 L3 模拟器引擎探针采集。
  * 接受 parseProbeArgs 的输出字段，另支持注入：
- *   runner({ id, tool, file, args, timeoutMs }) => { exitCode, stdout, stderr, error }
- *   sleep(ms)、fileExists(p)、isDirectory(p)、now()、env、timeoutMs、waits 等。
+ *   runner({ id, tool, file, args, command, commandIndex, timeoutMs }) => { exitCode, stdout, stderr, error }
+ *   sleep(ms)、nowMs()、fileExists(p)、fileSize(p)、isDirectory(p)、now()、env、timeoutMs、waits 等。
  * 返回 { ok, exitCode, status, summary, summaryPath }。
  */
 export async function runWxL3EngineProbe(options = {}) {
   const {
     runner = createDefaultRunner({ timeoutMs: options.timeoutMs ?? DEFAULT_TIMEOUT_MS }),
     sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
+    nowMs = () => Date.now(),
     fileExists = defaultFileExists,
     fileSize = defaultFileSize,
     isDirectory = defaultIsDirectory,
@@ -748,17 +1035,23 @@ export async function runWxL3EngineProbe(options = {}) {
     if (typeof filter !== 'string' || filter.length === 0 || CONTROL_CHARS_RE.test(filter)) {
       throw new Error(`filters 含非法 pattern：${JSON.stringify(filter)}`);
     }
+    assertLiteralTerm(filter, 'filters');
   }
-  const errorPattern = typeof options.errorPattern === 'string' && options.errorPattern.length > 0 ? options.errorPattern : DEFAULT_ERROR_PATTERN;
-  if (CONTROL_CHARS_RE.test(errorPattern)) throw new Error('errorPattern 不得包含控制字符');
+  const errorSource = Array.isArray(options.errorTerms) && options.errorTerms.length > 0
+    ? options.errorTerms
+    : (typeof options.errorPattern === 'string' && options.errorPattern.length > 0 ? options.errorPattern : DEFAULT_ERROR_PATTERN);
+  const errorTerms = parseErrorTerms(errorSource);
+  for (const term of errorTerms) assertLiteralTerm(term, 'errorPattern');
+  const errorPattern = errorTerms.join('|');
   const skillVersion = typeof options.skillVersion === 'string' && options.skillVersion.length > 0 ? options.skillVersion : DEFAULT_SKILL_VERSION;
   const screenshotName = options.screenshotName ?? DEFAULT_SCREENSHOT_NAME;
   const summaryName = options.summaryName ?? DEFAULT_SUMMARY_NAME;
   assertBareFileName(screenshotName, 'screenshotName');
   assertBareFileName(summaryName, 'summaryName');
-  const openWaitMs = Number.isFinite(options.openWaitMs) && options.openWaitMs >= 0 ? options.openWaitMs : DEFAULT_OPEN_WAIT_MS;
-  const refreshWaitMs = Number.isFinite(options.refreshWaitMs) && options.refreshWaitMs >= 0 ? options.refreshWaitMs : DEFAULT_REFRESH_WAIT_MS;
-  const closeWaitMs = Number.isFinite(options.closeWaitMs) && options.closeWaitMs >= 0 ? options.closeWaitMs : DEFAULT_CLOSE_WAIT_MS;
+  const openWaitMs = Number.isFinite(options.openWaitMs) && options.openWaitMs >= 0 ? Math.floor(options.openWaitMs) : DEFAULT_OPEN_WAIT_MS;
+  const refreshWaitMs = Number.isFinite(options.refreshWaitMs) && options.refreshWaitMs >= 0 ? Math.floor(options.refreshWaitMs) : DEFAULT_REFRESH_WAIT_MS;
+  const closeWaitMs = Number.isFinite(options.closeWaitMs) && options.closeWaitMs >= 0 ? Math.floor(options.closeWaitMs) : DEFAULT_CLOSE_WAIT_MS;
+  const pollIntervalMs = Number.isInteger(options.pollIntervalMs) && options.pollIntervalMs > 0 ? options.pollIntervalMs : DEFAULT_POLL_INTERVAL_MS;
   const timeoutMs = Number.isFinite(options.timeoutMs) && options.timeoutMs > 0 ? options.timeoutMs : DEFAULT_TIMEOUT_MS;
   const generatedAt = now();
   const screenshotPath = path.join(outDir, screenshotName);
@@ -776,13 +1069,15 @@ export async function runWxL3EngineProbe(options = {}) {
   const appliedWaits = [];
   const consoleLines = { all: [], audit: [], error: [], wasm: [], loadFont: [] };
   const consoleRawCounts = { all: 0, audit: 0, error: 0, wasm: 0, loadFont: 0 };
+  const consoleCommandRecords = { all: [], audit: [], error: [], wasm: [], loadFont: [] };
   const consoleCommands = {
     all: 'grep -n .',
-    audit: buildConsoleAuditCommand(filters),
-    error: buildErrorCommand(errorPattern),
+    audit: buildConsoleAuditCommands(filters),
+    error: [...buildErrorCommands(errorTerms), buildErrorLevelCommand()],
     wasm: 'grep -n wasm',
     loadFont: 'grep -n loadFont',
   };
+  const readiness = { open: null, refresh: null };
   const lifecycle = {
     loginExpiredBefore: null,
     loginExpiredAfter: null,
@@ -822,6 +1117,7 @@ export async function runWxL3EngineProbe(options = {}) {
     const errorLines = mergeLineLists(consoleLines.error, levelErrorLines);
     const signals = deriveProbeSignals(unionLines, errorLines);
     const negativeSignals = signals.probeEvidence.negativeSignals;
+    const positiveEvidence = signals.positiveEvidence;
     const wechatLibLine = unionLines.find((line) => /^Wechat Lib:/i.test(line.message));
     const wechatLib = wechatLibLine ? wechatLibLine.message.replace(/^Wechat Lib:\s*/i, '').trim() : null;
     const finalFailures = failures.slice();
@@ -830,6 +1126,14 @@ export async function runWxL3EngineProbe(options = {}) {
     }
     if (negativeSignals.length > 0 && !finalFailures.some((item) => item.startsWith('probe-negative-signals:'))) {
       finalFailures.push(`probe-negative-signals: ${negativeSignals.join(', ')}`);
+    }
+    if (!positiveEvidence.ok && preflightOk && aborted.reason === null && steps.length > 0) {
+      if (!positiveEvidence.hasAny) {
+        if (!finalFailures.includes('no-positive-evidence')) finalFailures.push('no-positive-evidence');
+      } else {
+        const reason = `positive-evidence-incomplete: missing ${positiveEvidence.missing.join(', ')}`;
+        if (!finalFailures.some((item) => item.startsWith('positive-evidence-incomplete:'))) finalFailures.push(reason);
+      }
     }
     const executionOk = preflightOk && aborted.reason === null && steps.length > 0 && steps.every((step) => step.ok) && finalFailures.length === 0;
     const ok = executionOk && errorLines.length === 0;
@@ -859,6 +1163,7 @@ export async function runWxL3EngineProbe(options = {}) {
       skillVersion,
       filters,
       errorPattern,
+      errorTerms,
       cli: {
         path: cli.cliPath,
         source: cli.source,
@@ -868,26 +1173,39 @@ export async function runWxL3EngineProbe(options = {}) {
         openMs: openWaitMs,
         refreshMs: refreshWaitMs,
         closeMs: closeWaitMs,
+        pollIntervalMs,
         applied: appliedWaits,
       },
+      readiness: { open: readiness.open, refresh: readiness.refresh },
       aborted: aborted.reason,
       steps,
       console: {
         all: { command: consoleCommands.all, rawLineCount: consoleRawCounts.all, lineCount: consoleLines.all.length, lines: consoleLines.all },
         audit: {
-          command: consoleCommands.audit,
-          filterEre: buildFilterEre(filters),
+          commands: consoleCommands.audit,
+          perCommand: consoleCommandRecords.audit,
           rawLineCount: consoleRawCounts.audit,
           lineCount: consoleLines.audit.length,
           lines: consoleLines.audit,
         },
-        error: { command: consoleCommands.error, rawLineCount: consoleRawCounts.error, lineCount: consoleLines.error.length, lines: consoleLines.error },
+        error: {
+          commands: consoleCommands.error,
+          perCommand: consoleCommandRecords.error,
+          rawLineCount: consoleRawCounts.error,
+          lineCount: consoleLines.error.length,
+          lines: consoleLines.error,
+        },
         wasm: { command: consoleCommands.wasm, rawLineCount: consoleRawCounts.wasm, lineCount: consoleLines.wasm.length, lines: consoleLines.wasm },
         loadFont: { command: consoleCommands.loadFont, rawLineCount: consoleRawCounts.loadFont, lineCount: consoleLines.loadFont.length, lines: consoleLines.loadFont },
       },
       keyLines: signals.keyLines,
       errorLines,
       flags: signals.flags,
+      positiveEvidence: {
+        ...positiveEvidence,
+        policy: 'require-positive-evidence',
+        allowEmptyEvidence: false,
+      },
       probeEvidence: signals.probeEvidence,
       screenshot,
       lifecycle,
@@ -901,6 +1219,138 @@ export async function runWxL3EngineProbe(options = {}) {
   if (!cli.found) failures.push(`wechatide-cli-not-found: ${cli.cliPath} (source=${cli.source})`);
 
   fs.mkdirSync(outDir, { recursive: true });
+
+  const invokeRunner = async ({ id, tool, args, command = null, commandIndex = null }) => {
+    try {
+      const rawResult = await runner({
+        id,
+        tool,
+        file: cli.cliPath,
+        args,
+        command,
+        commandIndex,
+        timeoutMs,
+      });
+      return normalizeRunnerResult(rawResult);
+    } catch (error) {
+      return { exitCode: null, stdout: '', stderr: '', error: `runner-threw: ${errorText(error)}`, signal: null };
+    }
+  };
+
+  const persistRaw = (baseId, runResult) => {
+    const outFile = `${baseId}.out`;
+    const errFile = `${baseId}.err`;
+    writeTextFile(path.join(outDir, outFile), runResult.stdout);
+    writeTextFile(path.join(outDir, errFile), runResult.stderr);
+    return { outFile, errFile };
+  };
+
+  const consoleArgsFor = (command) => ['-c', WECHATIDE_CLIENT, 'get_simulator_console', '--project', projectDir, '--command', command];
+
+  const runReadinessPoll = async (step) => {
+    const phase = step.readinessPhase;
+    const budgetMs = Number.isFinite(step.readinessBudgetMs) && step.readinessBudgetMs >= 0 ? step.readinessBudgetMs : 0;
+    // 就绪轮询始终覆盖默认 audit 前缀（即使自定义 filter 不含它们），确保能观察到期待的正向证据行。
+    const readinessFilters = [...new Set([...filters, ...DEFAULT_FILTERS])];
+    const pollSpecs = readinessFilters.map((filter) => ({
+      filter,
+      command: buildLiteralGrepCommand(filter, { lineNumbers: true }),
+    }));
+    const entry = {
+      phase: step.id,
+      budgetMs,
+      pollIntervalMs,
+      maxAttempts: MAX_READINESS_ATTEMPTS,
+      commands: pollSpecs.map((spec) => spec.command),
+      attempts: 0,
+      elapsedMs: 0,
+      ready: false,
+      timedOut: false,
+      skipped: budgetMs <= 0,
+      capturedLineCount: 0,
+      rounds: [],
+    };
+    if (phase === 'open' || phase === 'refresh') readiness[phase] = entry;
+    if (budgetMs <= 0) return;
+
+    const startedAt = nowMs();
+    let logicalElapsedMs = 0;
+    let polledLines = [];
+    while (entry.attempts < MAX_READINESS_ATTEMPTS) {
+      entry.attempts += 1;
+      const attemptNo = entry.attempts;
+      const round = {
+        attempt: attemptNo,
+        elapsedMs: 0,
+        ready: false,
+        missing: [],
+        lineCount: 0,
+        commands: [],
+      };
+      const roundLines = [];
+      for (let i = 0; i < pollSpecs.length; i += 1) {
+        const spec = pollSpecs[i];
+        const args = consoleArgsFor(spec.command);
+        const baseId = `${step.id}-ready-${attemptNo}-${i + 1}`;
+        const runResult = await invokeRunner({
+          id: `${step.id}-ready`,
+          tool: 'get_simulator_console',
+          args,
+          command: spec.command,
+          commandIndex: i,
+        });
+        const { outFile, errFile } = persistRaw(baseId, runResult);
+        const parsed = parseWechatideJson(runResult.stdout);
+        const failure = validateStepResult({ tool: 'get_simulator_console' }, runResult, parsed);
+        const envelope = parsed.parseOk && parsed.value && typeof parsed.value === 'object' ? parsed.value : null;
+        const result = envelope ? envelope.result : undefined;
+        let matched = [];
+        let rawLineCount = 0;
+        if (isConsoleResultShape(result)) {
+          const parsedLines = parseConsoleResult(result);
+          rawLineCount = parsedLines.length;
+          matched = filterConsoleLines({ kind: 'audit', match: spec.filter }, parsedLines);
+          roundLines.push(...matched);
+        }
+        round.commands.push({
+          command: spec.command,
+          exitCode: runResult.exitCode,
+          ok: failure === null,
+          failure,
+          outFile,
+          errFile,
+          rawLineCount,
+          lineCount: matched.length,
+        });
+      }
+      polledLines = mergeLineLists(polledLines, roundLines);
+      // 轮询捕获的 console 行并入 console.audit，避免轮询与正式采集之间缓冲旋转导致正向证据丢失。
+      if (roundLines.length > 0) consoleLines.audit = mergeLineLists(consoleLines.audit, roundLines);
+      const pollSignals = deriveProbeSignals(polledLines, []);
+      const evidence = pollSignals.positiveEvidence;
+      round.lineCount = polledLines.length;
+      entry.capturedLineCount = polledLines.length;
+      round.ready = evidence.ok;
+      round.missing = evidence.missing.slice();
+      const realElapsedMs = Math.max(0, nowMs() - startedAt);
+      const elapsedMs = Math.max(realElapsedMs, logicalElapsedMs);
+      round.elapsedMs = elapsedMs;
+      entry.elapsedMs = elapsedMs;
+      entry.rounds.push(round);
+      if (round.ready) {
+        entry.ready = true;
+        return;
+      }
+      if (elapsedMs >= budgetMs) {
+        entry.timedOut = true;
+        return;
+      }
+      const delay = Math.max(1, Math.min(backoffDelayMs(pollIntervalMs, attemptNo), budgetMs - elapsedMs));
+      logicalElapsedMs = elapsedMs + delay;
+      await sleep(delay);
+    }
+    entry.timedOut = true;
+  };
 
   if (preflightOk) {
     const plannedSteps = buildProbeSteps({
@@ -916,113 +1366,164 @@ export async function runWxL3EngineProbe(options = {}) {
     });
 
     for (const step of plannedSteps) {
-      let runResult;
-      try {
-        const rawResult = await runner({
+      const isConsoleStep = Array.isArray(step.consoleSpecs) && step.consoleSpecs.length > 0;
+      const specs = isConsoleStep ? step.consoleSpecs : [{ command: null, kind: null, match: null }];
+      const executed = [];
+      for (let i = 0; i < specs.length; i += 1) {
+        const spec = specs[i];
+        const args = isConsoleStep ? consoleArgsFor(spec.command) : step.args;
+        const baseId = specs.length === 1 ? step.id : `${step.id}-${i + 1}`;
+        const runResult = await invokeRunner({
           id: step.id,
           tool: step.tool,
-          file: cli.cliPath,
-          args: step.args,
-          timeoutMs,
+          args,
+          command: isConsoleStep ? spec.command : null,
+          commandIndex: isConsoleStep ? i : null,
         });
-        runResult = normalizeRunnerResult(rawResult);
-      } catch (error) {
-        runResult = { exitCode: null, stdout: '', stderr: '', error: `runner-threw: ${errorText(error)}`, signal: null };
-      }
-      const outFile = `${step.id}.out`;
-      const errFile = `${step.id}.err`;
-      writeTextFile(path.join(outDir, outFile), runResult.stdout);
-      writeTextFile(path.join(outDir, errFile), runResult.stderr);
+        const { outFile, errFile } = persistRaw(baseId, runResult);
+        const parsed = parseWechatideJson(runResult.stdout);
+        const envelope = parsed.parseOk && parsed.value && typeof parsed.value === 'object' ? parsed.value : null;
+        const result = envelope ? envelope.result : undefined;
+        const stepForValidation = isConsoleStep ? { tool: 'get_simulator_console' } : step;
+        let failure = validateStepResult(stepForValidation, runResult, parsed);
+        let rawLineCount = null;
+        let lineCount = null;
 
-      const parsed = parseWechatideJson(runResult.stdout);
-      const envelope = parsed.parseOk && parsed.value && typeof parsed.value === 'object' ? parsed.value : null;
-      const result = envelope ? envelope.result : undefined;
-      let failure = validateStepResult(step, runResult, parsed);
+        if (isConsoleStep && step.consoleKey && isConsoleResultShape(result)) {
+          const parsedLines = parseConsoleResult(result);
+          rawLineCount = parsedLines.length;
+          const matched = filterConsoleLines(spec, parsedLines);
+          lineCount = matched.length;
+          consoleRawCounts[step.consoleKey] += parsedLines.length;
+          const commandRecord = {
+            command: spec.command,
+            kind: spec.kind,
+            match: spec.match,
+            resultKind: Array.isArray(result) ? 'array' : 'string',
+            rawLineCount: parsedLines.length,
+            lineCount: matched.length,
+          };
+          // grep -i 命中返回 JSON 数组；per-command 记录保留原始数组供人工核对。
+          if (Array.isArray(result)) commandRecord.rawArray = result.slice();
+          consoleCommandRecords[step.consoleKey].push(commandRecord);
+          consoleLines[step.consoleKey] = mergeLineLists(consoleLines[step.consoleKey], matched);
+        }
 
-      if (step.consoleKey && typeof result === 'string') {
-        const parsedLines = parseConsoleLines(result);
-        consoleRawCounts[step.consoleKey] = parsedLines.length;
-        if (step.consoleKey === 'audit') {
-          consoleLines.audit = parsedLines.filter((line) => filters.some((filter) => line.message.includes(filter)));
-        } else {
-          consoleLines[step.consoleKey] = parsedLines;
-        }
-      }
-
-      if (step.id === '01-status') {
-        const info = extractStatusEnvelope(result);
-        lifecycle.loginExpiredBefore = info.loginExpired;
-        lifecycle.loginSuccessBefore = info.success;
-        lifecycle.skillVersionReported = info.skillVersion;
-        lifecycle.versionRelation = info.versionRelation;
-      } else if (step.id === '02-projects-before') {
-        lifecycle.projectsBeforeCount = extractProjectCount(result);
-      } else if (step.id === '03-open') {
-        const info = extractSuccessObject(result);
-        if (info) {
-          lifecycle.winId = typeof info.winId === 'string' ? info.winId : null;
-          lifecycle.openType = typeof info.type === 'string' ? info.type : null;
-        }
-      } else if (step.id === '04-refresh') {
-        const info = extractSuccessObject(result);
-        lifecycle.refreshSuccess = info && typeof info.success === 'boolean' ? info.success : null;
-      } else if (step.id === '10-screenshot') {
-        const info = extractSuccessObject(result);
-        if (info) {
-          screenshot.success = typeof info.success === 'boolean' ? info.success : null;
-          screenshot.path = typeof info.path === 'string' ? info.path : null;
-          screenshot.imageWidth = typeof info.imageWidth === 'number' ? info.imageWidth : null;
-          screenshot.imageHeight = typeof info.imageHeight === 'number' ? info.imageHeight : null;
-          screenshot.pathInsideOutDir = screenshot.path ? isPathInsideOrEqual(screenshot.path, outDir) : null;
-        }
-        if (failure === null) {
-          if (screenshot.path && screenshot.pathInsideOutDir === false) {
-            failure = 'screenshot-path-outside-out-dir';
-          } else {
-            const bytes = fileSize(screenshotPath);
-            const exists = Boolean(fileExists(screenshotPath)) && bytes >= 0;
-            screenshot.fileExists = exists;
-            screenshot.fileBytes = bytes >= 0 ? bytes : null;
-            if (!exists) failure = 'screenshot-file-missing';
-            else if (bytes <= 0) failure = 'screenshot-file-empty';
+        if (!isConsoleStep) {
+          if (step.id === '01-status') {
+            const info = extractStatusEnvelope(result);
+            lifecycle.loginExpiredBefore = info.loginExpired;
+            lifecycle.loginSuccessBefore = info.success;
+            lifecycle.skillVersionReported = info.skillVersion;
+            lifecycle.versionRelation = info.versionRelation;
+          } else if (step.id === '02-projects-before') {
+            lifecycle.projectsBeforeCount = extractProjectCount(result);
+          } else if (step.id === '03-open') {
+            const info = extractSuccessObject(result);
+            if (info) {
+              lifecycle.winId = typeof info.winId === 'string' ? info.winId : null;
+              lifecycle.openType = typeof info.type === 'string' ? info.type : null;
+            }
+          } else if (step.id === '04-refresh') {
+            const info = extractSuccessObject(result);
+            lifecycle.refreshSuccess = info && typeof info.success === 'boolean' ? info.success : null;
+          } else if (step.id === '10-screenshot') {
+            const info = extractSuccessObject(result);
+            if (info) {
+              screenshot.success = typeof info.success === 'boolean' ? info.success : null;
+              screenshot.path = typeof info.path === 'string' ? info.path : null;
+              screenshot.imageWidth = typeof info.imageWidth === 'number' ? info.imageWidth : null;
+              screenshot.imageHeight = typeof info.imageHeight === 'number' ? info.imageHeight : null;
+              screenshot.pathInsideOutDir = screenshot.path ? isPathInsideOrEqual(screenshot.path, outDir) : null;
+            }
+            if (failure === null) {
+              if (screenshot.path && screenshot.pathInsideOutDir === false) {
+                failure = 'screenshot-path-outside-out-dir';
+              } else {
+                const bytes = fileSize(screenshotPath);
+                const exists = Boolean(fileExists(screenshotPath)) && bytes >= 0;
+                screenshot.fileExists = exists;
+                screenshot.fileBytes = bytes >= 0 ? bytes : null;
+                if (!exists) failure = 'screenshot-file-missing';
+                else if (bytes <= 0) failure = 'screenshot-file-empty';
+              }
+            }
+          } else if (step.id === '11-close') {
+            const info = extractSuccessObject(result);
+            lifecycle.closeSuccess = info && typeof info.success === 'boolean' ? info.success : null;
+          } else if (step.id === '12-projects-after') {
+            lifecycle.projectsAfterCount = extractProjectCount(result);
+          } else if (step.id === '13-status-after') {
+            const info = extractStatusEnvelope(result);
+            lifecycle.loginExpiredAfter = info.loginExpired;
+            lifecycle.loginSuccessAfter = info.success;
+            lifecycle.skillVersionAfter = info.skillVersion;
+            lifecycle.versionRelationAfter = info.versionRelation;
           }
         }
-      } else if (step.id === '11-close') {
-        const info = extractSuccessObject(result);
-        lifecycle.closeSuccess = info && typeof info.success === 'boolean' ? info.success : null;
-      } else if (step.id === '12-projects-after') {
-        lifecycle.projectsAfterCount = extractProjectCount(result);
-      } else if (step.id === '13-status-after') {
-        const info = extractStatusEnvelope(result);
-        lifecycle.loginExpiredAfter = info.loginExpired;
-        lifecycle.loginSuccessAfter = info.success;
-        lifecycle.skillVersionAfter = info.skillVersion;
-        lifecycle.versionRelationAfter = info.versionRelation;
+
+        executed.push({
+          spec,
+          args,
+          exitCode: runResult.exitCode,
+          stdoutBytes: Buffer.byteLength(runResult.stdout, 'utf8'),
+          stderrBytes: Buffer.byteLength(runResult.stderr, 'utf8'),
+          outFile,
+          errFile,
+          failure,
+          rawLineCount,
+          lineCount,
+        });
       }
 
+      const commands = executed.map((item) => ({
+        command: item.spec.command ?? null,
+        args: item.args,
+        exitCode: item.exitCode,
+        ok: item.failure === null,
+        outFile: item.outFile,
+        errFile: item.errFile,
+        stdoutBytes: item.stdoutBytes,
+        stderrBytes: item.stderrBytes,
+        failure: item.failure,
+        rawLineCount: item.rawLineCount,
+        lineCount: item.lineCount,
+      }));
+      const failedCommand = commands.find((item) => item.failure !== null) || null;
+      const stepFailure = failedCommand ? failedCommand.failure : null;
+      const nonZero = commands.find((item) => item.exitCode !== 0);
+      const aggregateExitCode = commands.length > 0 && commands.every((item) => item.exitCode === 0) ? 0 : (nonZero ? nonZero.exitCode : null);
       const stepSummary = {
         id: step.id,
         tool: step.tool,
-        args: step.args,
-        exitCode: runResult.exitCode,
-        ok: failure === null,
-        outFile,
-        errFile,
-        stdoutBytes: Buffer.byteLength(runResult.stdout, 'utf8'),
-        stderrBytes: Buffer.byteLength(runResult.stderr, 'utf8'),
-        failure,
+        args: executed.length === 1 ? executed[0].args : null,
+        commands,
+        exitCode: aggregateExitCode,
+        ok: stepFailure === null,
+        outFile: commands.length > 0 ? commands[0].outFile : null,
+        errFile: commands.length > 0 ? commands[0].errFile : null,
+        outFiles: commands.map((item) => item.outFile),
+        errFiles: commands.map((item) => item.errFile),
+        stdoutBytes: commands.reduce((sum, item) => sum + item.stdoutBytes, 0),
+        stderrBytes: commands.reduce((sum, item) => sum + item.stderrBytes, 0),
+        failure: stepFailure,
       };
       steps.push(stepSummary);
 
-      if (failure !== null) {
-        failures.push(`step-failed: ${step.id}: ${failure}`);
+      if (stepFailure !== null) {
+        failures.push(`step-failed: ${step.id}: ${stepFailure}`);
         if (step.id === '01-status') {
           aborted.reason = 'status-preflight-failed';
           break;
         }
-      } else if (step.waitAfterMs > 0) {
-        appliedWaits.push({ after: step.id, ms: step.waitAfterMs });
-        await sleep(step.waitAfterMs);
+      } else {
+        if (step.readinessPhase && (step.readinessPhase === 'open' || step.readinessPhase === 'refresh')) {
+          await runReadinessPoll(step);
+        }
+        if (step.waitAfterMs > 0) {
+          appliedWaits.push({ after: step.id, ms: step.waitAfterMs });
+          await sleep(step.waitAfterMs);
+        }
       }
     }
   }
