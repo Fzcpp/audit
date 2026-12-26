@@ -1,22 +1,29 @@
 #!/usr/bin/env node
 // audit 最小 wx 构建链路（纯 Node，无第三方依赖）：
 // - 主包：game.json + project.config.json + game.js（小游戏 IIFE 启动器，
-//   触发 wx.loadSubpackage 加载分包；分包根 game.js 在成功时自动执行）
+//   触发 wx.loadSubpackage 加载分包；分包根 game.js 在成功时自动执行）；
+//   M425：可选共享引擎 bundle 写到主包 shared/audit-engine.js（ES2018/CommonJS
+//   静态打包，由 tools/wx-build/engine-bundle.mjs 生成；分包 game.js 在工厂内
+//   惰性 require 它并共享同一 CommonJS 模块缓存），以及可重复的 --wasm 资产入包。
 // - 分包：games/<id>/ 下放 IR 模板数据 package.bin
 //   （AIR1 .bin 原样入包，不 gzip、不 JSON 化；docs/07 §3.4/§9.4）
 // - 模板数据来源（互斥）：`--ir <path.air1>` 显式单个模板包（构建期校验
 //   openContainer 通过后才写入），或 `--templates <dir>` 目录下 *.air1
 //   按文件名排序的确定性多模板模式（每个包生成 games/<id>/package.bin），
 //   或 `--synthetic` 最小合法夹具。
-// - 可选探针资产：`--wasm <host.wasm[.br]>` / `--font <host.ttf>`
-//   是宿主文件路径，构建时拷入包内（目标路径缺省取 basename /
-//   fonts/<basename>，可分别用 --wasm-out / --font-out 覆盖）；
-//   目标路径拒绝 .. 段、POSIX 绝对前缀、盘符/scheme 前缀、尾随空格/点段、
-//   Windows 保留设备名段，以及与生成条目
-//   （game.json/project.config.json/game.js/wx-build.marker.json/games/**）
-//   冲突的保留目标（R3 P2-1）；校验在 plan 阶段（clean/写文件之前）。
-//   缺失宿主文件在写任何文件之前即拒绝。启动器探针仅在对应资产入包后才
-//   触达 WXWebAssembly.instantiate / wx.loadFont（R2 P2-2/P2-3）。
+// - 可选探针资产：`--wasm <host.wasm[.br]>`（可重复；保留 M288 单 --wasm
+//   语义）/ `--font <host.ttf>` 是宿主文件路径，构建时拷入包内（目标路径缺省取
+//   basename / fonts/<basename>，--wasm-out / --font-out 与 --wasm 按出现顺序
+//   位置配对覆盖，数量必须一致）；目标路径拒绝 .. 段、POSIX 绝对前缀、
+//   盘符/scheme 前缀、尾随空格/点段、Windows 保留设备名段，以及与生成条目
+//   （game.json/project.config.json/game.js/wx-build.marker.json/games/**
+//   /shared/**）冲突的保留目标（R3 P2-1 + M425）；校验在 plan 阶段
+//   （clean/写文件之前）。缺失宿主文件在写任何文件之前即拒绝。启动器探针仅在
+//   对应资产入包后才触达 WXWebAssembly.instantiate / wx.loadFont（R2 P2-2/P2-3）。
+// - 可选引擎 bundle：`--engine-entry <host.mjs>`（或 `--engine-bundle [<host.mjs>]`，
+//   默认入口 tools/wx-build/engine-entry.mjs）在 plan 阶段静态打包到主包
+//   shared/audit-engine.js；引擎入口/相对导入缺失、非相对导入、动态 import、
+//   残留非 ES2018 语法一律 fail-closed（不清理旧产物、不写半成品）。
 // - 构建完成后以 fail 级语义调用既有 wx-package-gate
 //   （runPackageGate）核验产物目录：任一硬门失败即以非零退出码结束
 //   （docs/07 §2.1/§2.2/§9.4 第 2 条，绝不 warn 放行）。
@@ -33,9 +40,16 @@ import { buildContainer, buildStringsSection, openContainer } from '../../src/ir
 import { SEC_ENV_BIND, SEC_STRINGS } from '../../src/ir-loader/format.mjs';
 import { PROBE_LOG_PREFIX, WASM_URL_RE } from '../../src/platform/wx/wx-entry.mjs';
 import { runPackageGate } from '../wx-package-gate/package-gate.mjs';
+import {
+  ENGINE_BUNDLE_PACKAGE_PATH,
+  EngineBundleError,
+  bundleEngine,
+} from './engine-bundle.mjs';
 
 export const WX_BUILD_SCHEMA_VERSION = 'audit-wx-build/1';
 export const WX_BUILD_EVIDENCE_LAYER = 'L1-static-file-bytes-only';
+export const WX_BUILD_ENGINE_BUNDLE_PATH = ENGINE_BUNDLE_PACKAGE_PATH;
+export const WX_BUILD_DEFAULT_ENGINE_ENTRY = 'tools/wx-build/engine-entry.mjs';
 
 // L3 探针在模拟器中必须保持最小面：默认绝不伪造真实 appid（仅占位值
 // audit-wx-build，真实测试号由调用方经 --appid / options.appid 注入），
@@ -57,6 +71,7 @@ export const WX_BUILD_KNOWN_GENERATED = Object.freeze([
   'project.config.json',
   'game.js',
   'games',
+  ENGINE_BUNDLE_PACKAGE_PATH,
 ]);
 
 export const EXIT_OK = 0;
@@ -303,8 +318,10 @@ function assertSafePackageRelPath(value, label, code) {
     lower === WX_BUILD_MARKER_FILE.toLowerCase()
     || WX_BUILD_KNOWN_GENERATED.some((name) => name.toLowerCase() === lower)
     || lower.startsWith('games/')
+    || lower === 'shared'
+    || lower.startsWith('shared/')
   ) {
-    fail('destination collides with a generated package entry (game.json / project.config.json / game.js / wx-build.marker.json / games/**)');
+    fail('destination collides with a generated package entry (game.json / project.config.json / game.js / wx-build.marker.json / games/** / shared/**)');
   }
   return posix;
 }
@@ -354,7 +371,8 @@ export function launcherGameJs(plan) {
   // 项）验 sections/bytes，再按冻结区段表（docs/07 §9.2，SEC_STRINGS=0x0002
   // elementStride=0）校验字符串池（池头 stringCount 与目录 elementCount
   // 一致 ⇔ ir-wx/air1-pool-view 口径），并尽力触达 WXWebAssembly.instantiate
-  // （仅当构建时 options.wasmSource 宿主文件已拷入包内对应 plan.wasmUrl）/
+  // （仅当构建时宿主 wasm 已拷入包内对应 plan.wasmUrls；M425 支持 2 份 wasm，
+  // 逐份按包内路径探针，单 --wasm 语义与 M288 相同）/
   // wx.loadFont（仅当 options.fontSource 字体已拷入包内对应 plan.fontPath，
   // R2 P2-3：无字体资产时只打 skipped 行，绝不凭空路径触发模拟器 ENOENT
   // error 行）/2D canvas 能力，各打一行结构化日志。探针纯同步、零依赖、绝不抛错中断
@@ -363,10 +381,19 @@ export function launcherGameJs(plan) {
   // 零/单文件 vm 沙箱（仅 console/module/exports/wx）可直接执行本脚本；
   // Node 侧等价逻辑在 src/platform/wx/wx-entry.mjs runL3Probe（L1 可测）。
   const names = (plan && plan.templates ? plan.templates : []).map((t) => t.gameId);
-  const wasmUrl = plan && typeof plan.wasmUrl === 'string' && WASM_URL_RE.test(plan.wasmUrl) ? plan.wasmUrl : null;
-  if (plan && plan.wasmUrl && !wasmUrl) {
-    throw new WxBuildError(`launcher: wasmUrl must be a package path ending in .wasm or .wasm.br, got "${String(plan.wasmUrl)}"`, 'WX_BUILD_INVALID_WASM_URL');
+  const rawWasmUrls = [];
+  if (plan && Array.isArray(plan.wasmUrls)) {
+    for (const u of plan.wasmUrls) rawWasmUrls.push(u);
+  } else if (plan && plan.wasmUrl) {
+    rawWasmUrls.push(plan.wasmUrl);
   }
+  if (plan && plan.wasmUrl && rawWasmUrls.length === 0) rawWasmUrls.push(plan.wasmUrl);
+  const wasmUrls = rawWasmUrls.map((u) => {
+    if (typeof u !== 'string' || !WASM_URL_RE.test(u)) {
+      throw new WxBuildError(`launcher: wasmUrl must be a package path ending in .wasm or .wasm.br, got "${String(u)}"`, 'WX_BUILD_INVALID_WASM_URL');
+    }
+    return u;
+  });
   const fontPath = plan && typeof plan.fontPath === 'string' && plan.fontPath ? plan.fontPath : null;
   if (plan && plan.fontPath && !fontPath) {
     throw new WxBuildError(`launcher: fontPath must be a non-empty package path, got "${String(plan.fontPath)}"`, 'WX_BUILD_INVALID_FONT_PATH');
@@ -383,7 +410,7 @@ export function launcherGameJs(plan) {
     '  // simulator review only; none of its lines claim L3/L4 pass by themselves.',
     `  var SUBPACKAGES = ${JSON.stringify(names)};`,
     `  var ROOTS = ${JSON.stringify(roots)};`,
-    `  var WASM_URL = ${JSON.stringify(wasmUrl)};`,
+    `  var WASM_URLS = ${JSON.stringify(wasmUrls)};`,
     `  var FONT_PATH = ${JSON.stringify(fontPath)};`,
     "  var wxApi = (typeof wx !== 'undefined' && wx) ? wx : null;",
     '  function probeLog(msg) {',
@@ -435,18 +462,13 @@ export function launcherGameJs(plan) {
     "      probeLog('probe air1 error: ' + name + ' ' + (e && e.message ? e.message : String(e)));",
     '    }',
     '  }',
-    '  function probeWasm() {',
+    '  function probeWasmUrl(clean) {',
     '    try {',
     '      var host = (typeof WXWebAssembly !== \'undefined\' && WXWebAssembly) ? WXWebAssembly : (typeof WebAssembly !== \'undefined\' ? WebAssembly : null);',
     "      if (!host || typeof host.instantiate !== 'function') {",
     "        probeLog('probe wasm unavailable: no instantiate host');",
     '        return;',
     '      }',
-    "      if (!WASM_URL) {",
-    "        probeLog('probe wasm skipped: no wasm asset in package');",
-    '        return;',
-    '      }',
-    '      var clean = String(WASM_URL).replace(/^\\.\\//, \'\').replace(/^\\/+/, \'\');',
     '      var out = host.instantiate(clean, {});',
     '      var done = function (res) {',
     "        var inst = (res && res.instance) || res;",
@@ -458,6 +480,25 @@ export function launcherGameJs(plan) {
     '        });',
     '      } else {',
     '        done(out);',
+    '      }',
+    '    } catch (e) {',
+    "      probeLog('probe wasm error: ' + (e && e.message ? e.message : String(e)));",
+    '    }',
+    '  }',
+    '  function probeWasm() {',
+    '    try {',
+    '      var host = (typeof WXWebAssembly !== \'undefined\' && WXWebAssembly) ? WXWebAssembly : (typeof WebAssembly !== \'undefined\' ? WebAssembly : null);',
+    "      if (!host || typeof host.instantiate !== 'function') {",
+    "        probeLog('probe wasm unavailable: no instantiate host');",
+    '        return;',
+    '      }',
+    '      if (!WASM_URLS || WASM_URLS.length === 0) {',
+    "        probeLog('probe wasm skipped: no wasm asset in package');",
+    '        return;',
+    '      }',
+    '      for (var i = 0; i < WASM_URLS.length; i += 1) {',
+    '        var clean = String(WASM_URLS[i]).replace(/^\\.\\//, \'\').replace(/^\\/+/, \'\');',
+    '        probeWasmUrl(clean);',
     '      }',
     '    } catch (e) {',
     "      probeLog('probe wasm error: ' + (e && e.message ? e.message : String(e)));",
@@ -520,17 +561,129 @@ export function launcherGameJs(plan) {
   ].join('\n');
 }
 
-function subpackageGameJs(gameId) {
-  return [
+function subpackageGameJs(gameId, hasEngineBundle) {
+  const lines = [
     "'use strict';",
     `// audit wx-build subpackage entry for ${gameId} (generated).`,
     '// Exports a factory; module top level must not create canvas/GL/rAF',
     '// (docs/07 §3.2: subpackage modules are cached and never unloaded).',
-    'module.exports = function startAuditWxSubpackage() {',
-    `  return { gameId: ${JSON.stringify(gameId)} };`,
-    '};',
-    '',
-  ].join('\n');
+  ];
+  if (hasEngineBundle) {
+    lines.push('// M425: the shared engine bundle lives in the main package; requiring it');
+    lines.push('// lazily inside the factory shares one CommonJS engine module across subpackages.');
+    lines.push('module.exports = function startAuditWxSubpackage() {');
+    lines.push("  var engine = require('../../shared/audit-engine.js');");
+    lines.push(`  return { gameId: ${JSON.stringify(gameId)}, engine: engine };`);
+    lines.push('};');
+  } else {
+    lines.push('module.exports = function startAuditWxSubpackage() {');
+    lines.push(`  return { gameId: ${JSON.stringify(gameId)} };`);
+    lines.push('};');
+  }
+  lines.push('');
+  return lines.join('\n');
+}
+
+const AUDIT_ROOT_ABS = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
+const DEFAULT_ENGINE_ENTRY_ABS = path.join(path.dirname(fileURLToPath(import.meta.url)), 'engine-entry.mjs');
+
+// M425：--wasm 可重复（G1）。rawSources 为空时 rawDests 走 M288 的 declared-only
+// 预置语义（包内文件必须已存在，构建后在 clean 前校验）；有源时 --wasm-out
+// 与 --wasm 按出现顺序位置配对，数量不一致直接 usage/plan 拒绝。
+function collectWasmAssets(options, cwdAbs) {
+  const rawSources = Array.isArray(options.wasmSources)
+    ? options.wasmSources.slice()
+    : (Array.isArray(options.wasmSource)
+      ? options.wasmSource.slice()
+      : (options.wasmSource ? [options.wasmSource] : []));
+  const rawDests = Array.isArray(options.wasmUrls)
+    ? options.wasmUrls.slice()
+    : (Array.isArray(options.wasmUrl)
+      ? options.wasmUrl.slice()
+      : (options.wasmUrl ? [options.wasmUrl] : []));
+  for (const src of rawSources) {
+    if (typeof src !== 'string' || !src.trim()) {
+      throw new WxBuildError('each --wasm source must be a non-empty host path', 'WX_BUILD_INVALID_WASM_URL');
+    }
+  }
+  for (const dest of rawDests) {
+    if (typeof dest !== 'string' || !dest.trim()) {
+      throw new WxBuildError('each --wasm-out destination must be a non-empty package path', 'WX_BUILD_INVALID_WASM_URL');
+    }
+  }
+  if (rawSources.length === 0) {
+    // 无宿主资产时只能声明包内预置路径；构建后校验该文件存在，缺失即拒绝
+    // （R2 P2-2 不再默默生成缺资产的包）。
+    return rawDests.map((dest) => ({ sourcePath: null, dest: validateWasmUrl(dest), bytes: null }));
+  }
+  if (rawDests.length > 0 && rawDests.length !== rawSources.length) {
+    throw new WxBuildError(
+      `--wasm-out/--wasm count mismatch (${rawDests.length} destination(s) for ${rawSources.length} source(s)); pair --wasm-out positionally with --wasm`,
+      'WX_BUILD_INVALID_WASM_URL',
+    );
+  }
+  return rawSources.map((src, index) => {
+    const { abs, bytes } = loadHostAssetBytes(src, cwdAbs, 'options.wasmSource (--wasm)');
+    const fallback = path.basename(abs);
+    const dest = rawDests.length > 0
+      ? resolvePackageDest(rawDests[index], fallback, 'options.wasmUrl (--wasm-out)', 'WX_BUILD_INVALID_WASM_URL')
+      : fallback;
+    return { sourcePath: abs, dest: validateWasmUrl(dest), bytes };
+  });
+}
+
+// M425：引擎 bundle plan 阶段完成（读源 + 模块图 + 降级 + ES2018 复解析 + ES2018
+// 校验）；任何缺失/非法输入都在 cleanWxBuildOutDir 之前抛错，旧产物与未标记
+// 目录不留半成品。
+function resolveEngineBundlePlan(options, cwdAbs) {
+  const hasEntry = options.engineEntry !== undefined && options.engineEntry !== null;
+  const hasBundleOpt = options.engineBundle !== undefined && options.engineBundle !== null && options.engineBundle !== false;
+  if (hasEntry && (typeof options.engineEntry !== 'string' || !options.engineEntry.trim())) {
+    throw new WxBuildError('options.engineEntry (--engine-entry) must be a non-empty host path', 'WX_BUILD_INVALID_ENGINE_ENTRY');
+  }
+  if (hasBundleOpt && options.engineBundle !== true && (typeof options.engineBundle !== 'string' || !options.engineBundle.trim())) {
+    throw new WxBuildError('options.engineBundle (--engine-bundle) must be true or a non-empty host entry path', 'WX_BUILD_INVALID_ENGINE_ENTRY');
+  }
+  if (hasEntry && hasBundleOpt) {
+    throw new WxBuildError('specify only one of options.engineEntry (--engine-entry) and options.engineBundle (--engine-bundle)', 'WX_BUILD_INVALID_ENGINE_ENTRY');
+  }
+  if (!hasEntry && !hasBundleOpt) return null;
+  let entryAbs;
+  let rootDir;
+  if (hasEntry) {
+    entryAbs = path.resolve(cwdAbs, options.engineEntry);
+    rootDir = cwdAbs;
+  } else if (typeof options.engineBundle === 'string') {
+    entryAbs = path.resolve(cwdAbs, options.engineBundle);
+    rootDir = cwdAbs;
+  } else {
+    entryAbs = DEFAULT_ENGINE_ENTRY_ABS;
+    rootDir = AUDIT_ROOT_ABS;
+  }
+  let bundle;
+  try {
+    bundle = bundleEngine({ cwd: cwdAbs, entry: entryAbs, rootDir });
+  } catch (e) {
+    if (e instanceof EngineBundleError) throw new WxBuildError(e.message, e.code);
+    throw e;
+  }
+  return {
+    ...bundle,
+    dest: ENGINE_BUNDLE_PACKAGE_PATH,
+    entryAbs,
+  };
+}
+
+function assertUniqueAssetDestinations(entries) {
+  const seen = new Map();
+  for (const { dest, label } of entries) {
+    if (!dest) continue;
+    const key = dest.toLowerCase();
+    if (seen.has(key)) {
+      throw new WxBuildError(`asset destination collision: ${label} "${dest}" collides with ${seen.get(key)}`, 'WX_BUILD_INVALID_ASSET_DEST');
+    }
+    seen.set(key, label);
+  }
 }
 
 export function planWxBuild(options = {}) {
@@ -548,22 +701,14 @@ export function planWxBuild(options = {}) {
   if (options.appId !== undefined && options.appId !== null && (typeof options.appId !== 'string' || !options.appId.trim())) {
     throw new WxBuildError('--appid must be a non-empty string', 'WX_BUILD_INVALID_APPID');
   }
-  // R2 P2-1：workers / wasm / font 校验（含宿主资产字节载入）全部在
-  // assertSafeOutDir / cleanWxBuildOutDir 之前，非法值时旧产物原样保留、
-  // outDir 不留半成品；launcherGameJs 中的同码抛错仅作防御纵深。
+  // R2 P2-1：workers / wasm / font / engine bundle 校验（含宿主资产字节载入与
+  // 引擎打包）全部在 assertSafeOutDir / cleanWxBuildOutDir 之前，非法值时旧
+  // 产物原样保留、outDir 不留半成品；launcherGameJs 中的同码抛错仅作防御纵深。
   const workers = validateWorkersOption(options.workers);
-  const wasmAsset = options.wasmSource
-    ? (() => {
-        const { abs, bytes } = loadHostAssetBytes(options.wasmSource, cwdAbs, 'options.wasmSource (--wasm)');
-        const dest = resolvePackageDest(options.wasmUrl, path.basename(abs), 'options.wasmUrl (--wasm-out)', 'WX_BUILD_INVALID_WASM_URL');
-        return { sourcePath: abs, dest: validateWasmUrl(dest), bytes };
-      })()
-    : null;
-  if (options.wasmUrl && !options.wasmSource) {
-    // 无宿主资产时 wasmUrl 只能声明包内预置路径；构建后会校验该文件存在，
-    // 缺失即拒绝（R2 P2-2 不再默默生成缺资产的包）。
-    validateWasmUrl(options.wasmUrl);
-  }
+  const wasmAssets = collectWasmAssets(options, cwdAbs);
+  const wasmUrls = wasmAssets.map((a) => a.dest);
+  const wasmAsset = wasmAssets.find((a) => a.sourcePath) || null;
+  const wasmUrl = wasmUrls.length > 0 ? wasmUrls[0] : null;
   const fontAsset = options.fontSource
     ? (() => {
         const { abs, bytes } = loadHostAssetBytes(options.fontSource, cwdAbs, 'options.fontSource (--font)');
@@ -571,10 +716,18 @@ export function planWxBuild(options = {}) {
         return { sourcePath: abs, dest: validateFontPath(dest), bytes };
       })()
     : null;
-  if (options.fontPath && !options.fontSource) {
-    validateFontPath(options.fontPath);
-  }
-  const assetSources = [wasmAsset, fontAsset].filter(Boolean).map((a) => a.sourcePath);
+  const fontPath = fontAsset ? fontAsset.dest : (options.fontPath ? validateFontPath(options.fontPath) : null);
+  const engineBundle = resolveEngineBundlePlan(options, cwdAbs);
+  assertUniqueAssetDestinations([
+    ...wasmAssets.map((asset, index) => ({ dest: asset.dest, label: `options.wasmUrl[${index}] (--wasm-out)` })),
+    ...(fontPath ? [{ dest: fontPath, label: 'options.fontPath (--font-out)' }] : []),
+    ...(engineBundle ? [{ dest: engineBundle.dest, label: 'shared engine bundle' }] : []),
+  ]);
+  const assetSources = [
+    ...wasmAssets.filter((a) => a.sourcePath).map((a) => a.sourcePath),
+    fontAsset ? fontAsset.sourcePath : null,
+    engineBundle ? engineBundle.entryAbs : null,
+  ].filter(Boolean);
   assertSafeOutDir({
     cwdAbs,
     outDirAbs: outDir,
@@ -585,10 +738,13 @@ export function planWxBuild(options = {}) {
     outDir,
     appId: options.appId || WX_BUILD_DEFAULT_APPID,
     workers,
-    wasmUrl: wasmAsset ? wasmAsset.dest : (options.wasmUrl ? validateWasmUrl(options.wasmUrl) : null),
+    wasmUrl,
     wasmAsset,
-    fontPath: fontAsset ? fontAsset.dest : (options.fontPath ? validateFontPath(options.fontPath) : null),
+    wasmAssets,
+    wasmUrls,
+    fontPath,
     fontAsset,
+    engineBundle,
     templates,
     runGate: options.runGate !== false,
     force: options.force === true,
@@ -609,11 +765,12 @@ export function buildWxPackage(options = {}) {
 
   // 仅声明包内路径（无宿主源）时，资产必须在清理/写入前就存在于 outDir，
   // 否则整单拒绝且旧产物原样保留（clean 不删未知资产文件，故此校验可达）。
-  for (const [declared, label] of [
-    [plan.wasmUrl && !plan.wasmAsset ? plan.wasmUrl : null, 'options.wasmUrl'],
-    [plan.fontPath && !plan.fontAsset ? plan.fontPath : null, 'options.fontPath'],
-  ]) {
-    if (!declared) continue;
+  const declaredOnlyAssets = [];
+  for (const asset of plan.wasmAssets) {
+    if (!asset.sourcePath) declaredOnlyAssets.push([asset.dest, 'options.wasmUrl']);
+  }
+  if (plan.fontPath && !plan.fontAsset) declaredOnlyAssets.push([plan.fontPath, 'options.fontPath']);
+  for (const [declared, label] of declaredOnlyAssets) {
     const abs = path.join(outDir, declared);
     let stat;
     try {
@@ -658,15 +815,20 @@ export function buildWxPackage(options = {}) {
   // 确认该包内相对路径已存在于 outDir（此前靠手抄进 out/ 才成立，现缺失即
   // 显式拒绝且不触碰旧产物，不生成「缺资产却报成功」的包）。
   const copiedAssets = [];
-  if (plan.wasmAsset) {
-    writeBytesFile(path.join(outDir, plan.wasmAsset.dest), plan.wasmAsset.bytes);
-    written.push(plan.wasmAsset.dest);
-    copiedAssets.push({ kind: 'wasm', source: toPosix(path.relative(path.resolve(options.cwd || process.cwd()), plan.wasmAsset.sourcePath)), dest: plan.wasmAsset.dest, bytes: plan.wasmAsset.bytes.byteLength });
+  for (const wasmAsset of plan.wasmAssets) {
+    if (!wasmAsset.sourcePath) continue;
+    writeBytesFile(path.join(outDir, wasmAsset.dest), wasmAsset.bytes);
+    written.push(wasmAsset.dest);
+    copiedAssets.push({ kind: 'wasm', source: toPosix(path.relative(path.resolve(options.cwd || process.cwd()), wasmAsset.sourcePath)), dest: wasmAsset.dest, bytes: wasmAsset.bytes.byteLength });
   }
   if (plan.fontAsset) {
     writeBytesFile(path.join(outDir, plan.fontAsset.dest), plan.fontAsset.bytes);
     written.push(plan.fontAsset.dest);
     copiedAssets.push({ kind: 'font', source: toPosix(path.relative(path.resolve(options.cwd || process.cwd()), plan.fontAsset.sourcePath)), dest: plan.fontAsset.dest, bytes: plan.fontAsset.bytes.byteLength });
+  }
+  if (plan.engineBundle) {
+    writeTextFile(path.join(outDir, plan.engineBundle.dest), plan.engineBundle.code);
+    written.push(plan.engineBundle.dest);
   }
 
   const air1Manifest = [];
@@ -675,7 +837,7 @@ export function buildWxPackage(options = {}) {
     writeBytesFile(path.join(outDir, binRel), bytes);
     written.push(binRel);
     const entryRel = `games/${item.gameId}/game.js`;
-    writeTextFile(path.join(outDir, entryRel), subpackageGameJs(item.gameId));
+    writeTextFile(path.join(outDir, entryRel), subpackageGameJs(item.gameId, Boolean(plan.engineBundle)));
     written.push(entryRel);
     air1Manifest.push({
       gameId: item.gameId,
@@ -704,6 +866,20 @@ export function buildWxPackage(options = {}) {
     files: written,
     markerFile: WX_BUILD_MARKER_FILE,
   };
+  if (plan.engineBundle) {
+    buildInfo.engineBundle = {
+      schemaVersion: plan.engineBundle.schemaVersion,
+      evidenceLayer: plan.engineBundle.evidenceLayer,
+      targetEcmaVersion: plan.engineBundle.targetEcmaVersion,
+      dest: plan.engineBundle.dest,
+      entry: plan.engineBundle.entryRel,
+      bytes: plan.engineBundle.bytes,
+      sha256: plan.engineBundle.sha256,
+      moduleCount: plan.engineBundle.moduleCount,
+      downgrades: plan.engineBundle.downgrades,
+      modules: plan.engineBundle.modules,
+    };
+  }
 
   let gate = null;
   if (plan.runGate) {
@@ -717,7 +893,25 @@ export function buildWxPackage(options = {}) {
 
 export function parseBuildWxArgs(argv) {
   if (!Array.isArray(argv)) throw new TypeError('argv must be an array');
-  const options = { ir: [], templatesDir: null, outDir: null, gameId: null, appId: null, synthetic: false, noGate: false, force: false, help: false, wasmSource: null, wasmUrl: null, fontSource: null, fontPath: null };
+  const options = {
+    ir: [],
+    templatesDir: null,
+    outDir: null,
+    gameId: null,
+    appId: null,
+    synthetic: false,
+    noGate: false,
+    force: false,
+    help: false,
+    wasmSource: null,
+    wasmUrl: null,
+    wasmSources: [],
+    wasmUrls: [],
+    fontSource: null,
+    fontPath: null,
+    engineEntry: null,
+    engineBundle: false,
+  };
   const needValue = (flag, idx) => {
     const v = argv[idx + 1];
     if (typeof v !== 'string' || !v || (v.startsWith('--') && v !== '--')) throw new Error(`option ${flag} requires a value`);
@@ -732,6 +926,27 @@ export function parseBuildWxArgs(argv) {
     if (arg === '--force') { options.force = true; continue; }
     const eq = arg.indexOf('=');
     const flag = eq > 0 && arg.startsWith('--') ? arg.slice(0, eq) : arg;
+    if (flag === '--engine-bundle') {
+      if (options.engineBundle !== false) throw new Error('option --engine-bundle may be specified only once');
+      let value = null;
+      if (eq > 0 && arg.startsWith('--')) value = arg.slice(eq + 1);
+      else if (i + 1 < argv.length && typeof argv[i + 1] === 'string' && argv[i + 1] && !argv[i + 1].startsWith('--')) {
+        value = argv[i + 1];
+        i += 1;
+      }
+      if (value !== null && !value) throw new Error('option --engine-bundle requires a non-empty value when "=" is used');
+      options.engineBundle = value === null ? true : value;
+      continue;
+    }
+    if (flag === '--engine-entry') {
+      if (options.engineEntry) throw new Error('option --engine-entry may be specified only once');
+      let value;
+      if (eq > 0 && arg.startsWith('--')) value = arg.slice(eq + 1);
+      else { value = needValue(flag, i); i += 1; }
+      if (!value || value.startsWith('--')) throw new Error(`option ${flag} requires a value`);
+      options.engineEntry = value;
+      continue;
+    }
     if (flag === '--ir' || flag === '--templates' || flag === '--out' || flag === '--game' || flag === '--appid' || flag === '--wasm' || flag === '--wasm-out' || flag === '--font' || flag === '--font-out') {
       let value;
       if (eq > 0 && arg.startsWith('--')) value = arg.slice(eq + 1);
@@ -751,11 +966,13 @@ export function parseBuildWxArgs(argv) {
         if (options.appId) throw new Error('option --appid may be specified only once');
         options.appId = value;
       } else if (flag === '--wasm') {
-        if (options.wasmSource) throw new Error('option --wasm may be specified only once');
-        options.wasmSource = value;
+        // M425：--wasm 可重复（主包可同时带 audit_layout_kernel.wasm +
+        // audit_font_shaper.wasm）；单 --wasm 语义与 M288 相同。
+        options.wasmSources.push(value);
       } else if (flag === '--wasm-out') {
-        if (options.wasmUrl) throw new Error('option --wasm-out may be specified only once');
-        options.wasmUrl = value;
+        // 与 --wasm 按出现顺序位置配对；仅声明包内预置路径（无 --wasm）时
+        // 保留 M288 declared-only 语义。
+        options.wasmUrls.push(value);
       } else if (flag === '--font') {
         if (options.fontSource) throw new Error('option --font may be specified only once');
         options.fontSource = value;
@@ -767,13 +984,23 @@ export function parseBuildWxArgs(argv) {
     }
     throw new Error(`unknown option: ${arg}`);
   }
+  if (options.engineEntry && options.engineBundle !== false) {
+    throw new Error('specify only one of --engine-entry and --engine-bundle');
+  }
+  if (options.wasmUrls.length > 0 && options.wasmSources.length > 0 && options.wasmUrls.length !== options.wasmSources.length) {
+    throw new Error(`option --wasm-out must be given once per --wasm (got ${options.wasmUrls.length} destination(s) for ${options.wasmSources.length} source(s))`);
+  }
+  // M288 兼容字段：单 --wasm / --wasm-out 仍暴露字符串 wasmSource / wasmUrl；
+  // 多值时以 wasmSources / wasmUrls 数组为准（wasmSource/wasmUrl 为 null）。
+  if (options.wasmSources.length === 1) options.wasmSource = options.wasmSources[0];
+  if (options.wasmUrls.length === 1) options.wasmUrl = options.wasmUrls[0];
   return options;
 }
 
 export function usageText() {
   return [
     'Usage:',
-    '  node tools/wx-build/build-wx.mjs --ir <path.air1> [--game <id>] [--out <dir>] [--appid <id>] [--wasm <host.wasm[.br]> [--wasm-out <pkg.wasm[.br]>]] [--font <host.ttf> [--font-out <pkg.ttf>]] [--force]',
+    '  node tools/wx-build/build-wx.mjs --ir <path.air1> [--game <id>] [--out <dir>] [--appid <id>] [--wasm <host.wasm[.br]> [--wasm-out <pkg.wasm[.br]>]]... [--font <host.ttf> [--font-out <pkg.ttf>]] [--engine-entry <host.mjs> | --engine-bundle [<host.mjs>]] [--force]',
     '  node tools/wx-build/build-wx.mjs --templates <dir> [--out <dir>] [--force]',
     '  node tools/wx-build/build-wx.mjs --synthetic [--game <id>] [--out <dir>] [--force]',
     '',
@@ -789,24 +1016,45 @@ export function usageText() {
     '',
     'Probe assets (L3 launcher): --wasm <host-file> copies a host .wasm/.wasm.br',
     'file into the package (package path defaults to its basename; override',
-    'with --wasm-out <package-path.wasm[.br]>).',
+    'with --wasm-out <package-path.wasm[.br]>). --wasm may be REPEATED: two',
+    'assets (e.g. audit_layout_kernel.wasm + audit_font_shaper.wasm) are',
+    'both placed at the main-package root and probed by the launcher; a',
+    'single --wasm keeps the M288 semantics unchanged. --wasm-out pairs',
+    'positionally with --wasm and must be given the same number of times',
+    '(omitting --wasm-out uses each host basename).',
     '--font <host-file> likewise copies a host font file (default package',
     'path fonts/<basename>; override with --font-out <package-path>).',
     'Package destinations reject ".." segments, leading "/" or drive/scheme',
     'prefixes, trailing-space/dot segments, Windows reserved device names,',
     'and reserved targets colliding with generated entries (game.json,',
-    'project.config.json, game.js, wx-build.marker.json, games/**); the',
-    'check runs in planWxBuild before any write, in both copy and',
-    'declared-only modes. The',
+    'project.config.json, game.js, wx-build.marker.json, games/**,',
+    'shared/**); the check runs in planWxBuild before any write, in both',
+    'copy and declared-only modes. The',
     'launcher only calls WXWebAssembly.instantiate / wx.loadFont when the',
     'respective asset was placed in the package; without one it logs',
     '"probe wasm skipped"/"probe loadFont skipped" and never triggers a',
     'simulator ENOENT error line. A missing host asset file is rejected',
-    'before anything is written. (Direct options: wasmSource/fontSource are',
-    'host paths, wasmUrl/fontPath are package destinations.)',
+    'before anything is written. (Direct options: wasmSource/wasmSources,',
+    'fontSource are host paths; wasmUrl/wasmUrls, fontPath are package',
+    'destinations.)',
+    '',
+    'Engine bundle (M425): --engine-entry <host.mjs> statically bundles the',
+    'ESM module graph into the main package at shared/audit-engine.js as a',
+    'CommonJS-compatible ES2018 script (zero third-party deps; ??, optional',
+    'chaining, optional catch binding and BigInt literals are lowered, and',
+    'the output is re-parsed as ES2018). --engine-bundle [<host.mjs>] is an',
+    'alias; without a path it uses the default entry',
+    'tools/wx-build/engine-entry.mjs. Missing engine entry/imports, non-',
+    'relative imports, dynamic import()/import.meta and unsupported',
+    'post-ES2018 syntax fail closed in planWxBuild before any output is',
+    'cleaned or written. Subpackage games/<id>/game.js lazily requires the',
+    'shared bundle inside its factory when the bundle is present.',
     '',
     'Output layout (default out/wx-build/, gitignored):',
     '  game.json / project.config.json / game.js (main package launcher)',
+    '  <wasm assets at main-package paths> (e.g. audit_layout_kernel.wasm,',
+    '  audit_font_shaper.wasm)',
+    '  shared/audit-engine.js (only with --engine-entry/--engine-bundle)',
     '  games/<id>/package.bin (AIR1 bytes, uncompressed) + games/<id>/game.js',
     '  wx-build.marker.json (marks a directory as a wx-build output)',
     '',
@@ -847,8 +1095,12 @@ export function runCli(argv, io = {}) {
       appId: opts.appId,
       wasmSource: opts.wasmSource,
       wasmUrl: opts.wasmUrl,
+      wasmSources: opts.wasmSources.length ? opts.wasmSources : undefined,
+      wasmUrls: opts.wasmUrls.length ? opts.wasmUrls : undefined,
       fontSource: opts.fontSource,
       fontPath: opts.fontPath,
+      engineEntry: opts.engineEntry || undefined,
+      engineBundle: opts.engineBundle === false ? undefined : opts.engineBundle,
       outDir: opts.outDir || DEFAULT_OUT_DIR,
       force: opts.force === true,
       runGate: !opts.noGate,
@@ -856,6 +1108,11 @@ export function runCli(argv, io = {}) {
     stdout.write(`[wx-build] wrote ${buildInfo.files.length} file(s) to ${buildInfo.outDir}\n`);
     for (const f of buildInfo.air1) {
       stdout.write(`  air1 ${f.gameId}: ${f.bytes} B -> ${f.relPath} (source: ${f.source})\n`);
+    }
+    if (buildInfo.engineBundle) {
+      const e = buildInfo.engineBundle;
+      const dg = e.downgrades;
+      stdout.write(`  engine bundle: ${e.dest} ${e.bytes} B sha256=${e.sha256} modules=${e.moduleCount} downgraded=??:${dg.nullishCoalescing}/?.:${dg.optionalChaining}/catch:${dg.optionalCatchBinding}/bigint:${dg.bigintLiteral}\n`);
     }
     if (gate) {
       stdout.write(`[wx-build] package gate: ${gate.pass ? 'PASS' : 'FAIL'} (exitCode=${gate.exitCode}); main=${gate.actual.mainBytes} B total=${gate.actual.totalBytes} B\n`);
