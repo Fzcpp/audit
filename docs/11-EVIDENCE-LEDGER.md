@@ -3177,6 +3177,65 @@ DPR=2（目录 `reports/m1/batch-prototype/dpr2/`）：
 - **未变结论**：M0a 与 M0b-① 已完成；M0b-② attempt-5 `windowValid=true` 仍为唯一正式干净窗（§14.38 原样有效）；**M1 整体未通过**——正式窗与 official golden 未跑（`reports/` 无 `audit-m1-formal-gate-report/1`），冷挂载 ≤20ms 未达标（M313/M316 保守 46.1–48.8ms 非正式窗），M415/M426 冷拆分只改 wasm provenance 不换算浏览器时延，M421 为纯 Node in-process launcher 模块，M422/ADR-025 只改口径（允许 boot 引擎级零模板内核编译预热 `bootPrewarmMs`、wx 目标、L4 真机性能为准、L3 模拟器仅功能行为佐证）且全部数值硬门零放宽；**M2 整体未通过**——M427 为纯 Node in-process launcher 模块，单一干净窗正式门仍未跑（无 `audit-m2-measurement-bundle/1` 或 `audit-m2-formal-gate-report/1`），DOM P0 仍为组件级合成差分（`pure-js-bridge-core` 146/146、`bridge-over-dom-adapter` 139/146，非真游戏双跑）；**M3 未整体通过**——L1 静态 + M288 R1 窄面 L3 + M404 L3-模拟器（EV-WASM-01 正向成立、EV-FONT-01 部分、EV-CANVAS2D-01 窄面）+ M296 L4 恒 pending，无 L4 主张；M424/M425/M430 为 L1-static 口径，未改变 L3/L4 结论；M405/M410/M414/M416/M418/M419/M420/M423 为只读 survey（零 diff、证据在 gitignored out），不构成硬门证据。
 - **后续项**：**M436** 评审/合入（completed 未合入 `f6b4a03f`；M434 已合入 `78f89912`、PR #190 已合并、wasm provenance 525,702 B 已入 tower-base）；M429 预算-only 政策下改 Rust 的评审仍需空目录重编核对 sha；M1/M2 正式单一干净窗执行（ADR-024 口径；M422/ADR-025 之后正式验收环境以微信小游戏平台 L4 真机性能为准）与 M3 L4 真机矩阵（均按 owner 推进）。落笔收尾 M437/M434/M438 已合入 tower-base `f6b4a03f`（M438 11:12 时点未见 PR、尚未进远端 main）。
 
+### 14.70 M441 wx L3 引擎 boot 取证（M437 `--engine-bundle` + 双 wasm 探针包，只读 survey，零 diff）：`[证据层级:L3-模拟器]` boot prewarm 首次实测、EV-WASM-01 双 wasm 正向与 EV 边界
+
+> 本节登记 M441（只读 survey，零 diff，merged；2026-12-26 11:15–11:18 +0800）用本机微信开发者工具 L3 模拟器跑通带 `--engine-bundle` + 双 wasm（`audit_layout_kernel.wasm` / `audit_font_shaper.wasm`）+ `fonts/arial.ttf` 的 `build-wx --synthetic` 探针包证据。事实源自 M441 报告（wt-441 gitignored `audit/out/m441-l3-probe/report.md` 与原始 `01-status.out`…`17-wasm-exports-node.txt`）直读与任务单 Context；**证据全部只写 wt-441 gitignored `audit/out/m441-l3/`（10 文件探针包）与 `audit/out/m441-l3-probe/`，未入库、未改任何跟踪文件、未改 `reports/` JSON、正式 `minigame-1` 未被打开/修改**。**证据分层**：运行时结论全部 **`[证据层级:L3-模拟器]`**；包门为 **L1 静态字节层**（`L1-static-file-bytes-only`）；git/代码路径/本任务复算标【代码实证】；hostKind 与游戏 realm 具备 `WXWebAssembly` 为【估算/推断】；未覆盖项标【未证实待验】。**无 L4 主张，不写「L3 全通过」；M1/M2/M3 仍未整体通过。**
+
+#### A. 登录、环境与探针包构建（L1 静态字节层）【代码实证（报告原文直读）+ 本任务复算】
+
+- **环境**：本机微信开发者工具 wechatide CLI 长路径 `C:\Program Files (x86)\Tencent\微信web开发者工具\wechatide.cmd -c dsh`（包装 `run-ide-wrap.cmd`，未用 8.3 短路径）；`skillVersion 0.4.2`、`versionRelation: equal`；模拟器 console 首行实测 `Wechat Lib:3.18.3, 2026.12.23 17:30:42`；构建侧 Node `v24.15.0`。被测代码基线：M424 `4dd19a73`（wx-wasm-loader）、M425 `25947ee9`（engine bundle/双 wasm）、M430 `3fa4cff1`（wx-engine-boot）、M437 `61528ebc`（launcher 接线）均已在 M441 base `f6b4a03f` 历史中（M441 分支尖即 `f6b4a03f`，0 commits）。
+- **登录与 appid**：`check_wechatide_status --skill-version 0.4.2` → `ok:true`、`loginExpired:false`、`loginUser.nickName` = 电子那个风、`skillVersion 0.4.2`、`versionRelation: equal`（`01-status.out`）；运行后 `16-status-after.out` 仍 `loginExpired:false`、`skillVersion 0.4.2`。`get_user_appids --type minigame` → `success:true`，16 个 `isGameType:true` 条目；选用第 6 项小游戏测试号（与 M404/M288 R2 同号）。**appid 明文只落 gitignored `audit/out/m441-l3/project.config.json` 与 `02-appids.out`，不写入任何跟踪文件（本文不记明文）**。`project_list --scope all` 运行前后一致（`03-projects-before.out` = `15-projects-after.out`，仅 `minigame-1`）。
+- **构建命令**（`04-build.log`，exit 0）：
+
+```text
+node audit/tools/wx-build/build-wx.mjs --synthetic --appid <真实测试 appid> \
+  --wasm audit/crates/audit-layout-kernel/dist/audit_layout_kernel.wasm \
+  --wasm audit/crates/audit-font-shaper/dist/audit_font_shaper.wasm \
+  --font C:/Windows/Fonts/arial.ttf --engine-bundle --out audit/out/m441-l3
+```
+
+- **构建输出原文**：`[wx-build] wrote 10 file(s)`；`air1 audit-smoke: 168 B -> games/audit-smoke/package.bin`；`engine bundle: shared/audit-engine.js 1156536 B sha256=e82d7e373c074891979030403b129ef3f9ff64b17ce3b0d43895433a387c1bce modules=26 downgraded=??:104/?.:6/catch:64/bigint:2`；`engine boot: launcher requires ./shared/audit-engine.js and runs zero-template boot prewarm before loadSubpackage (M437; bootPrewarmMs disclosed separately)`；`[wx-build] package gate: PASS (exitCode=0); main=2858987 B total=2859693 B`；`[wx-build] PASS (L1-static-file-bytes-only; L3/L4 not verified)`。
+- **探针包 10 文件**：`game.js` 9,762 B（主包 launcher，含 `require("./shared/audit-engine.js")` 与 `[audit-wx-engine]` 接线，`build-wx.mjs:439-530`）、`game.json` 137 B（仅 `deviceOrientation` + `subpackages`，无 `workers` 键）、`project.config.json` 186 B（真实测试 appid，仅 out）、`shared/audit-engine.js` **1,156,536 B** sha256 `e82d7e373c074891979030403b129ef3f9ff64b17ce3b0d43895433a387c1bce`、`audit_layout_kernel.wasm` **525,702 B** sha256 `1128cfad94e62d01117411eeabfed4a5c338d149f40eaeaaf5e46f2f6a84f47a`、`audit_font_shaper.wasm` **120,583 B** sha256 `0e6260b6035170e13cacf3f7530f3ae10c47fb171c371b3805ea77599ef7f136`、`fonts/arial.ttf` **1,045,956 B**、`games/audit-smoke/package.bin` 168 B（`--synthetic` 最小 AIR1）、`games/audit-smoke/game.js` 538 B（惰性 `require('../../shared/audit-engine.js')`）、`wx-build.marker.json` 125 B。本任务在 wt-447（HEAD `124c7665`）以 `wc -c`/`sha256sum` 复算两 wasm 与 `arial.ttf` 字节数一致（525,702 / 120,583 / 1,045,956），两 wasm sha 与 M404/M434 provenance 值一致。package gate PASS 属 **L1-static-file-bytes-only** 层结论，不证明 L3/L4；`--wasm`×2 + `--font` 全部落位、`shared/audit-engine.js` 与双 wasm 均在包内。
+
+#### B. L3 模拟器 console 原文（`l3-m441.ps1`，M404 序列）【报告实测·L3-模拟器】
+
+- **执行序列**（沿用 M404）：`open_project_window --window-mode liteMode`（`{"success": true, "type": "newopen", "winId": "s0"}`）→ `simulator_refresh`（`{"success": true}`）→ `get_simulator_console` 过滤 → `simulator_screenshot` → `close_project_window`（`{"success": true, "winId": "s0"}`）→ `project_list`/`check_wechatide_status` 复核；原始输出全部留在 wt-441 gitignored `audit/out/m441-l3-probe/`。
+- **console 原文**（`09-console-audit-engine.out` 即 `grep -n audit-wx-engine` 为 line 3 单行唯一；`08-console-audit-build.out` 即 `grep -n audit-wx-build` 为 line 4–9）：
+
+```text
+3: [log] [audit-wx-engine] boot prewarm ok bootPrewarmMs=93.7 wasmLayoutMs=60.1 wasmFontMs=17.9 kernelEmptyStepMs=15.7 moduleLoadMs=21.1 clock=performance
+4: [log] [audit-wx-build] subpackage loaded: audit-smoke
+5: [log] [audit-wx-build] air1 sections=2 bytes=168 pool=ok poolCount=1 name=audit-smoke
+6: [log] [audit-wx-build] probe loadFont family=Arial
+7: [log] [audit-wx-build] probe canvas2d ok measure=11.699981689453125
+8: [log] [audit-wx-build] probe wasm instantiate ok: audit_layout_kernel.wasm exports=memory,audit_aux_capacity,audit_aux_ensure_capacity,audit_aux_ptr,audit_box_count,audit_debug_slot_len,audit_debug_text_count,audit_input_capacity,audit_input_ensure_capacity,audit_input_ptr,audit_output_ptr,audit_output_stride,audit_session_count,audit_session_exists,audit_session_free,audit_session_new,audit_status,audit_step,audit_style_capacity,audit_style_ensure_capacity,audit_style_ptr,__data_end,__heap_base
+9: [log] [audit-wx-build] probe wasm instantiate ok: audit_font_shaper.wasm exports=memory,fs_advance_of,fs_ascender_px,fs_check_shaping,fs_descender_px,fs_fill_advances,fs_font_hash,fs_input_capacity,fs_input_ensure_capacity,fs_input_ptr,fs_kern_of,fs_line_height_px,fs_output_ptr,fs_parse_face,fs_units_per_em,__data_end,__heap_base
+```
+
+- **错误行**：`10-console-error.out`（`grep -i error`）`"result": ""` 为空——无 error 行（无 `boot prewarm failed`、无 `boot prewarm skipped`、无 ENOENT / `RET_NOT_EXISTS` / `APPID_ERROR`）。`07-console-all.out`（`grep -n .`）省略 line 4–6（与 M404 line 3–5 被省略同现象；`08`/`09` 过滤结果完整含 4–9 / 3，未删改任何行）。
+- **行序与代码路径**：engine boot ok（line 3）在 `subpackage loaded`（line 4）与全部 probe 行（4–9）之前，符合 `build-wx.mjs:475-525`（先 `require("./shared/audit-engine.js")` → `bootWxAuditEngine({ log, moduleLoadStartMs })` → 仅 `result.ok === true` 才 `startSubpackages()`）、`tools/wx-build/engine-entry.mjs:129-146`（host 选择 `WXWebAssembly → WebAssembly`）与 `src/platform/wx/wx-engine-boot.mjs:560-600`（布局 wasm 实例化 + 字体 wasm 实例化 + 零模板 kernel 空 step 三阶段全过才 emit `boot prewarm ok`，任一失败只输出 `boot prewarm failed` 并 fail-closed 不加载分包）。
+- **截图**：`simulator-m441.png` 355×769、7,154 B、sha256 `b7e5a36f8833d8d727823d81727900185bc081b2cb1e0ee2fb8d6fb9c0ca9cdb`，与 M404 `simulator-m404.png` **逐字节相同**（同一黑屏冒烟画布 + 胶囊；只作窗口存活留档，无像素级新信息）。
+- **wasm 导出名核对（Node 直读同文件，`17-wasm-exports-node.txt`）**：布局 23 exports（`memory,audit_aux_capacity,…,audit_style_ptr,__data_end,__heap_base`）、字体 17 exports（`memory,fs_advance_of,…,fs_units_per_em,__data_end,__heap_base`），与 console line 8/9 **逐名逐序一致**。
+- **`bootPrewarmMs` 分项（模拟器单轮观测）**：`bootPrewarmMs` 93.7 ms = `wasmLayoutMs` 60.1（`audit_layout_kernel.wasm` 包路径实例化 + 23 导出 profile 校验）+ `wasmFontMs` 17.9（`audit_font_shaper.wasm` 包路径实例化 + 17 导出 profile 校验）+ `kernelEmptyStepMs` 15.7（零模板 `__boot_prewarm__` 空 descriptor `mountTree` → `audit_session_new` + `audit_step(FULL, 0)` + dispose/disposeAll）**精确相加 93.7**；`moduleLoadMs` 21.1 为 launcher `moduleLoadStartMs`（`require` 前）→ boot 起点，**在 `bootPrewarmMs` 之外**；`clock=performance`（`BOOT_PREWARM_LOG_PREFIX` `wx-engine-boot.mjs:37`、`formatSuccessLogLine` `:415-423`、`BOOT_PREWARM_BOUNDARY` `:69-80`：`includedIn20msGate=false` / `countedInColdMountSyncMs=false`）。**这些数字是模拟器单轮观测值，按 `docs/06` §2.4.3 / `docs/07` §8.3.1 模拟器数字不作性能门**，不得据此宣称任何冷挂载 ≤20ms 或真机帧耗时。
+
+#### C. EV 覆盖判定（`[L3-模拟器]` 口径）【报告实测·L3-模拟器】
+
+| EV | 本轮 L3 证据（原文行） | 覆盖判定 | 边界（未覆盖 / 仍待 L4） |
+| --- | --- | --- | --- |
+| **EV-WASM-01**（`WXWebAssembly.instantiate` 包路径形态，现涵盖布局内核 wasm 与字体 wasm） | line 3 `boot prewarm ok`（三阶段全过后才输出，含双 wasm 实例化 + profile 校验 + 零模板 kernel 空 step）；line 8 `probe wasm instantiate ok: audit_layout_kernel.wasm exports=…23 名…`；line 9 `probe wasm instantiate ok: audit_font_shaper.wasm exports=…17 名…`；probe 路径为纯包文件名（无 `./`、`/` 前缀、`?v=`）；导出名与 Node 直读逐名逐序一致 | **L3-模拟器 正向成立（扩展为双 wasm：布局内核 + 字体整形器；两条独立路径 = engine boot 预热 + launcher probe）** | console 未打印 hostKind：boot 走默认 host 选择（`engine-entry.mjs:129-146`：`WXWebAssembly.instantiate` 存在则优先，否则 `WebAssembly`），本机游戏 realm 具备 `WXWebAssembly` 按 `docs/07` 口径为【估算/推断】；仅覆盖**未压缩 `.wasm` 单资产**、纯包文件名、主包根路径、本机开发者工具 + 基础库 3.18.3 单轮单次；**未覆盖** `.wasm.br` 压缩包与真机解压、`WXWebAssembly.Global`/SIMD、iOS/Android 基础库矩阵、`?v=` 负例与路径守卫负例（仅 Node 单测）、字节 fallback 路径；不等于真机可用 |
+| **EV-FONT-01**（字体加载时序） | line 6 `probe loadFont family=Arial`（`wx.loadFont("fonts/arial.ttf")` 真实执行返回非空 family，无 ENOENT；包内 `fonts/arial.ttf` 1,045,956 B）；本轮 engine boot 走 font shaper wasm 实例化（`wasmFontMs`），**不调用 `wx.loadFont`**，字体加载证据只来自 launcher probe 行 6 | **L3-模拟器 部分覆盖（复证 M404）** | 未覆盖：family 对应的实际渲染字形/像素特征、`document.fonts` 假壳行为、`fontEpoch` 递增与受影响文本槽失效、late-load 传播、失败返回 `null` 路径在模拟器内复现、远程字体 `downloadFile`；真机 JSVM 一致性与像素特征仍待 **L4** |
+| **EV-CANVAS2D-01**（canvas 2d 差异） | line 7 `probe canvas2d ok measure=11.699981689453125`（`wx.createCanvas()` + `getContext('2d')` + `measureText('Ag').width`，与 M288 R1/M404 读数逐位相同） | **L3-模拟器 窄面复证** | 仅 API 存在/签名 + 单次 `measureText` 宽度；未覆盖真机 TextMetrics 缺 `fontBoundingBoxAscent/Descent` 回退跳动、`getImageData` 同步回读耗时（6 ms/96×96）、`fontVariantNumeric` 假 style、完整 2D 绘制与像素 → 仍待 **L4** |
+| **EV-PKG-01**（包体 fail 门 + 分包加载） | L1 package gate PASS（`main=2858987 B total=2859693 B`，exitCode=0，含 `shared/audit-engine.js` 与双 wasm）；L3 `subpackage loaded: audit-smoke`（line 4）+ `air1 sections=2 bytes=168 pool=ok poolCount=1 name=audit-smoke`（line 5）+ 带 `shared/audit-engine.js` 的主包 launcher 成功 boot 并进入 `loadSubpackage` | **L3 复证 + 带 engine bundle 主包加载成功** | 仅 `--synthetic` 单分包探针包、单轮；未覆盖 9 款真实游戏 IR 分包、真实合集 `minigame-1`（未触碰）、开发者工具上传/后台编译后包体、真机包体；包体门阈值未改 |
+
+- **本轮新增结论（`[L3-模拟器]`）**：M437 引擎级零模板 boot prewarm（M430 模块 + M437 接线）在微信开发者工具模拟器首次实测留痕——`[audit-wx-engine] boot prewarm ok …` 真实出现且位于 `[audit-wx-build] subpackage loaded` 之前、`grep -i error` 为空，说明「主包 `require shared/audit-engine.js` → 双 wasm 实例化 + 零模板 boot 预热 → 成功后才加载分包」在模拟器游戏 realm 真跑通；**不证明模板/游戏级冷挂载性能**，`bootPrewarmMs` 单列且 `includedIn20msGate=false`，模拟器数字不作性能门。
+
+#### D. 口径红线、未改面与未变结论
+
+- **边界红线**：单次模拟器观察非性能门（`docs/06` §2.4.3 / `docs/07` §8.3.1）；合成单分包探针包（`--synthetic`）；未压缩 `.wasm` 单资产；基础库 3.18.3 单轮单次；`.wasm.br`、`WXWebAssembly.Global`/SIMD、iOS/Android 基础库矩阵、真机矩阵、`?v=` 负例、hostKind 落日志、9 款合集/真实 `minigame-1`/上传后包体均未覆盖。**绝不写成 L4 或「L3 全通过」。**
+- **未改面**：正式 `minigame-1` 未被打开/修改；`reports/` JSON 未改；M441 无 tracked diff（产物全在 wt-441 gitignored `audit/out/m441-l3/` 10 文件与 `audit/out/m441-l3-probe/`，`git status --short` 空、分支尖即 base `f6b4a03f`、0 commits）；本任务（M447）为纯文档任务，未启动开发者工具/浏览器/模拟器。
+- **M3 与里程碑现状**：M3 四层仍未整体通过——L1 静态 + M288 R1 窄面 L3 + M404/M441 L3-模拟器（EV-WASM-01 正向成立，M441 扩展为双 wasm、含 engine boot 预热与 launcher probe 两路径；EV-FONT-01 部分；EV-CANVAS2D-01 窄面；EV-PKG-01 复证）+ M296 L4 恒 pending，**无 L4 主张**；M1/M2 整体未通过现状不变（详见 §14.69 I）。真机矩阵 / `.wasm.br` / 真游戏 9 款合集 / 冷挂载性能仍待 L4 与后续任务。
+- **本任务改动与自检**：只改 `audit/docs/11-EVIDENCE-LEDGER.md`（`## 15` 之前追加 §14.70，历史节未改）；纯 LF、`git diff --check` 通过；`node --test test/smoke.test.mjs --test-concurrency=1` 实测 **tests 6 / suites 0 / pass 6 / fail 0 / cancelled 0 / skipped 0 / todo 0 / exit 0**（Node `v24.15.0`；日志与真实退出码落 gitignored `audit/out/m447/smoke.log`、`audit/out/m447/smoke.exit`，未入库）。`docs/12`、`docs/06`、`docs/07`、`DECISIONS.md` 不在 scope 未改。
+
 ## 15. 账本维护规则（后续更新本文时遵守）
 
 1. **新数据只追加/替换对应来源行，并同时改来源路径、commit 与生成日期**；历史 `eb90fb9` / `1df773d` 表保留作历史参照，除非 `DECISIONS.md` 明确归档废弃，不直接删旧行掩盖基线演进。
