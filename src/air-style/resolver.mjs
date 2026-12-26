@@ -1,0 +1,1597 @@
+/**
+ * Runtime style resolver: rule cascade, inheritance, shorthand expansion,
+ * value computation into the frozen StyleRecord (STYLE_STRIDE_U32 = 80) plus
+ * side tables for shadows / transforms / gradients.
+ *
+ * Pure JS (browser / Node compatible): no host builtin module imports, no host global
+ * access. Viewport, pseudo states and inline style are passed in via arguments.
+ *
+ * Cascade priority (low -> high): order -> specificity -> inline style ->
+ * !important. Inherited properties: color, font-size, font-weight, font-family,
+ * line-height, letter-spacing, text-align, white-space, text-transform,
+ * visibility, pointer-events, text-shadow.
+ *
+ * Unit ruling: `em` resolves against the parent font size, `rem` against the
+ * root element font size (16px when unset); `%` / `vw` / `vh` stay as UNIT
+ * enums for layout. `calc()` is unsupported and ignored at declaration level.
+ */
+
+import {
+  ALIGN,
+  AUX_NONE,
+  BOX_SIZING,
+  BORDER_STYLE,
+  DISPLAY,
+  FLEX_DIRECTION,
+  FLEX_WRAP,
+  JUSTIFY,
+  OVERFLOW,
+  POINTER_EVENTS,
+  POSITION,
+  STYLE_U32,
+  TEXT_ALIGN,
+  TEXT_TRANSFORM,
+  UNIT,
+  VISIBILITY,
+  WHITE_SPACE,
+  createStyleRecord,
+  readStyleF32,
+  readStyleI32,
+  readStyleU32,
+  writeStyleF32,
+  writeStyleI32,
+  writeStyleU32,
+} from '../air-contracts/style-contract.mjs';
+import { DIRTY } from '../air-contracts/vnode-contract.mjs';
+import { isElementNode, matchSelector, parseSelectorList, resolvePseudoStates } from './selector.mjs';
+import {
+  expandShorthand,
+  isShorthand,
+  parseColor,
+  parseGradient,
+  parseLength,
+  parseShadowList,
+  resolveLength,
+  resolveVars,
+  shorthandLonghands,
+} from './values.mjs';
+
+export { readStyleF32, readStyleI32, readStyleU32 };
+
+const EMPTY_SHADOWS = Object.freeze([]);
+
+const INHERITED_PROPS = Object.freeze([
+  'color',
+  'font-size',
+  'font-weight',
+  'font-family',
+  'line-height',
+  'letter-spacing',
+  'text-align',
+  'white-space',
+  'text-transform',
+  'visibility',
+  'pointer-events',
+  'text-shadow',
+]);
+const INHERITED_SET = new Set(INHERITED_PROPS);
+
+const UNIT_SLOTS = Object.freeze({
+  left: STYLE_U32.LEFT_U,
+  top: STYLE_U32.TOP_U,
+  right: STYLE_U32.RIGHT_U,
+  bottom: STYLE_U32.BOTTOM_U,
+  width: STYLE_U32.WIDTH_U,
+  height: STYLE_U32.HEIGHT_U,
+  'min-width': STYLE_U32.MIN_W_U,
+  'max-width': STYLE_U32.MAX_W_U,
+  'min-height': STYLE_U32.MIN_H_U,
+  'max-height': STYLE_U32.MAX_H_U,
+});
+
+const FLOAT_PX_SLOTS = Object.freeze({
+  'margin-top': STYLE_U32.MT,
+  'margin-left': STYLE_U32.ML,
+  'margin-right': STYLE_U32.MR,
+  'margin-bottom': STYLE_U32.MB,
+  'padding-top': STYLE_U32.PT,
+  'padding-left': STYLE_U32.PL,
+  'padding-right': STYLE_U32.PR,
+  'padding-bottom': STYLE_U32.PB,
+  'border-top-width': STYLE_U32.BT,
+  'border-left-width': STYLE_U32.BL,
+  'border-right-width': STYLE_U32.BR,
+  'border-bottom-width': STYLE_U32.BB,
+  'border-top-left-radius': STYLE_U32.RADIUS_TL,
+  'border-top-right-radius': STYLE_U32.RADIUS_TR,
+  'border-bottom-right-radius': STYLE_U32.RADIUS_BR,
+  'border-bottom-left-radius': STYLE_U32.RADIUS_BL,
+});
+
+const OVERFLOW_MAP = Object.freeze({
+  visible: OVERFLOW.VISIBLE,
+  hidden: OVERFLOW.HIDDEN,
+  scroll: OVERFLOW.SCROLL,
+  auto: OVERFLOW.AUTO,
+  clip: OVERFLOW.CLIP,
+});
+
+const ENUM_SLOTS = Object.freeze({
+  display: [STYLE_U32.DISPLAY, {
+    none: DISPLAY.NONE,
+    block: DISPLAY.BLOCK,
+    inline: DISPLAY.INLINE,
+    'inline-block': DISPLAY.INLINE_BLOCK,
+    flex: DISPLAY.FLEX,
+    'inline-flex': DISPLAY.INLINE_FLEX,
+    grid: DISPLAY.GRID,
+    'inline-grid': DISPLAY.INLINE_GRID,
+    contents: DISPLAY.CONTENTS,
+  }],
+  position: [STYLE_U32.POSITION, {
+    static: POSITION.STATIC,
+    relative: POSITION.RELATIVE,
+    absolute: POSITION.ABSOLUTE,
+    fixed: POSITION.FIXED,
+    sticky: POSITION.STICKY,
+  }],
+  'box-sizing': [STYLE_U32.BOX_SIZING, {
+    'content-box': BOX_SIZING.CONTENT_BOX,
+    'border-box': BOX_SIZING.BORDER_BOX,
+  }],
+  'overflow-x': [STYLE_U32.OVERFLOW_X, OVERFLOW_MAP],
+  'overflow-y': [STYLE_U32.OVERFLOW_Y, OVERFLOW_MAP],
+  'flex-direction': [STYLE_U32.FLEX_DIR, {
+    row: FLEX_DIRECTION.ROW,
+    'row-reverse': FLEX_DIRECTION.ROW_REVERSE,
+    column: FLEX_DIRECTION.COLUMN,
+    'column-reverse': FLEX_DIRECTION.COLUMN_REVERSE,
+  }],
+  'flex-wrap': [STYLE_U32.FLEX_WRAP, {
+    nowrap: FLEX_WRAP.NOWRAP,
+    wrap: FLEX_WRAP.WRAP,
+    'wrap-reverse': FLEX_WRAP.WRAP_REVERSE,
+  }],
+  'align-items': [STYLE_U32.ALIGN_ITEMS, {
+    stretch: ALIGN.STRETCH,
+    'flex-start': ALIGN.FLEX_START,
+    'flex-end': ALIGN.FLEX_END,
+    center: ALIGN.CENTER,
+    baseline: ALIGN.BASELINE,
+    start: ALIGN.START,
+    end: ALIGN.END,
+    normal: ALIGN.NORMAL,
+  }],
+  'justify-content': [STYLE_U32.JUSTIFY, {
+    'flex-start': JUSTIFY.FLEX_START,
+    start: JUSTIFY.FLEX_START,
+    center: JUSTIFY.CENTER,
+    'flex-end': JUSTIFY.FLEX_END,
+    end: JUSTIFY.FLEX_END,
+    'space-between': JUSTIFY.SPACE_BETWEEN,
+    'space-around': JUSTIFY.SPACE_AROUND,
+    'space-evenly': JUSTIFY.SPACE_EVENLY,
+    normal: JUSTIFY.NORMAL,
+  }],
+});
+
+const TEXT_ALIGN_MAP = Object.freeze({
+  left: TEXT_ALIGN.LEFT,
+  center: TEXT_ALIGN.CENTER,
+  right: TEXT_ALIGN.RIGHT,
+  justify: TEXT_ALIGN.JUSTIFY,
+  start: TEXT_ALIGN.START,
+  end: TEXT_ALIGN.END,
+});
+
+const WHITE_SPACE_MAP = Object.freeze({
+  normal: WHITE_SPACE.NORMAL,
+  nowrap: WHITE_SPACE.NOWRAP,
+  pre: WHITE_SPACE.PRE,
+  'pre-wrap': WHITE_SPACE.PRE_WRAP,
+  'pre-line': WHITE_SPACE.PRE_LINE,
+});
+
+const TEXT_TRANSFORM_MAP = Object.freeze({
+  none: TEXT_TRANSFORM.NONE,
+  uppercase: TEXT_TRANSFORM.UPPERCASE,
+  lowercase: TEXT_TRANSFORM.LOWERCASE,
+  capitalize: TEXT_TRANSFORM.CAPITALIZE,
+});
+
+const VISIBILITY_MAP = Object.freeze({
+  visible: VISIBILITY.VISIBLE,
+  hidden: VISIBILITY.HIDDEN,
+  collapse: VISIBILITY.COLLAPSE,
+});
+
+const POINTER_EVENTS_MAP = Object.freeze({
+  auto: POINTER_EVENTS.AUTO,
+  none: POINTER_EVENTS.NONE,
+});
+
+const BORDER_STYLE_MAP = Object.freeze({
+  none: BORDER_STYLE.NONE,
+  hidden: BORDER_STYLE.NONE,
+  solid: BORDER_STYLE.SOLID,
+  dashed: BORDER_STYLE.DASHED,
+  dotted: BORDER_STYLE.DOTTED,
+});
+
+const INHERITED_ENUM_SLOTS = Object.freeze([
+  ['text-align', STYLE_U32.TEXT_ALIGN, TEXT_ALIGN_MAP, TEXT_ALIGN.LEFT],
+  ['white-space', STYLE_U32.WHITE_SPACE, WHITE_SPACE_MAP, WHITE_SPACE.NORMAL],
+  ['text-transform', STYLE_U32.TEXT_TRANSFORM, TEXT_TRANSFORM_MAP, TEXT_TRANSFORM.NONE],
+  ['visibility', STYLE_U32.VISIBILITY, VISIBILITY_MAP, VISIBILITY.VISIBLE],
+  ['pointer-events', STYLE_U32.POINTER_EVENTS, POINTER_EVENTS_MAP, POINTER_EVENTS.AUTO],
+]);
+
+const FONT_SIZE_KEYWORDS = Object.freeze({
+  'xx-small': 9,
+  'x-small': 10,
+  small: 13,
+  medium: 16,
+  large: 18,
+  'x-large': 24,
+  'xx-large': 32,
+  'xxx-large': 48,
+});
+
+const BORDER_WIDTH_KEYWORDS = Object.freeze({ thin: 1, medium: 3, thick: 5 });
+
+const NUMBER_RE = /^[+-]?(?:\d+\.?\d*|\.\d+)$/;
+
+function normalizeViewport(viewport) {
+  const v = viewport && typeof viewport === 'object' ? viewport : {};
+  const width = Number.isFinite(Number(v.width)) ? Number(v.width) : 0;
+  const height = Number.isFinite(Number(v.height)) ? Number(v.height) : 0;
+  return { width, height };
+}
+
+/**
+ * Evaluate a media query string (or `{minWidth,maxWidth,minHeight,maxHeight}`)
+ * against a viewport. Comma-separated groups are OR; features inside a group
+ * are AND. Unknown features fail closed (false).
+ *
+ * @param {string|object|Array|null|undefined} media
+ * @param {{width:number,height:number}} viewport
+ * @returns {boolean}
+ */
+export function matchesMedia(media, viewport) {
+  if (media === null || media === undefined || media === '') return true;
+  const vp = normalizeViewport(viewport);
+  if (Array.isArray(media)) return media.some((m) => matchesMedia(m, vp));
+  if (typeof media === 'object') {
+    if (media.minWidth !== undefined && !(vp.width >= Number(media.minWidth))) return false;
+    if (media.maxWidth !== undefined && !(vp.width <= Number(media.maxWidth))) return false;
+    if (media.minHeight !== undefined && !(vp.height >= Number(media.minHeight))) return false;
+    if (media.maxHeight !== undefined && !(vp.height <= Number(media.maxHeight))) return false;
+    if (media.width !== undefined && vp.width !== Number(media.width)) return false;
+    if (media.height !== undefined && vp.height !== Number(media.height)) return false;
+    return true;
+  }
+  if (typeof media !== 'string') return false;
+  for (const group of media.split(',')) {
+    if (matchMediaGroup(group, vp)) return true;
+  }
+  return false;
+}
+
+function matchMediaGroup(group, vp) {
+  const trimmed = group.trim();
+  if (!trimmed) return false;
+  const parts = trimmed.split(/\s+and\s+/i);
+  for (const part of parts) {
+    const p = part.trim().toLowerCase();
+    if (!p) return false;
+    if (p === 'all' || p === 'screen' || p === 'only screen') continue;
+    const m = /^\(\s*(min-width|max-width|min-height|max-height|width|height)\s*:\s*([0-9]*\.?[0-9]+)(px)?\s*\)$/.exec(p);
+    if (!m) return false;
+    const value = parseFloat(m[2]);
+    switch (m[1]) {
+      case 'min-width':
+        if (!(vp.width >= value)) return false;
+        break;
+      case 'max-width':
+        if (!(vp.width <= value)) return false;
+        break;
+      case 'min-height':
+        if (!(vp.height >= value)) return false;
+        break;
+      case 'max-height':
+        if (!(vp.height <= value)) return false;
+        break;
+      case 'width':
+        if (vp.width !== value) return false;
+        break;
+      case 'height':
+        if (vp.height !== value) return false;
+        break;
+      default:
+        return false;
+    }
+  }
+  return true;
+}
+
+/**
+ * Stable key describing a pseudoStates source for cache validity. Sources that
+ * cannot be enumerated (functions, WeakMap) use a per-object unique id; callers
+ * invalidate with DIRTY.PSEUDO_CLASS for those.
+ * @param {*} pseudoStates
+ * @returns {string}
+ */
+function pseudoFingerprint(pseudoStates) {
+  if (pseudoStates === null || pseudoStates === undefined) return 'none';
+  if (typeof pseudoStates === 'function') return `fn#${objectId(pseudoStates)}`;
+  if (typeof pseudoStates === 'string') return `g:${pseudoStates.toLowerCase()}`;
+  if (pseudoStates instanceof Set || Array.isArray(pseudoStates)) {
+    return `g:${resolvePseudoStates(pseudoStates, null).join(' ')}`;
+  }
+  if (pseudoStates instanceof Map) {
+    const parts = [];
+    for (const [k, v] of pseudoStates) {
+      const key = k && typeof k === 'object' ? String(k.nodeId) : String(k);
+      parts.push(`${key}=${resolvePseudoStates(v, null).join('+')}`);
+    }
+    parts.sort();
+    return `m:${parts.join(',')}`;
+  }
+  if (typeof WeakMap !== 'undefined' && pseudoStates instanceof WeakMap) return `wm#${objectId(pseudoStates)}`;
+  if (typeof pseudoStates === 'object') {
+    const keys = Object.keys(pseudoStates);
+    let booleanOnly = true;
+    for (const k of keys) {
+      if (typeof pseudoStates[k] !== 'boolean') {
+        booleanOnly = false;
+        break;
+      }
+    }
+    if (booleanOnly) return `g:${resolvePseudoStates(pseudoStates, null).join(' ')}`;
+    keys.sort();
+    return `o:${keys.map((k) => `${k}=${resolvePseudoStates(pseudoStates[k], null).join('+')}`).join(',')}`;
+  }
+  return 'none';
+}
+
+const objectIds = new WeakMap();
+let nextObjectId = 1;
+function objectId(obj) {
+  let id = objectIds.get(obj);
+  if (id === undefined) {
+    id = nextObjectId;
+    nextObjectId += 1;
+    objectIds.set(obj, id);
+  }
+  return id;
+}
+
+function normalizePropertyName(prop) {
+  let p = String(prop).trim();
+  if (!p) return '';
+  if (p.startsWith('--')) return p;
+  p = p.replace(/[A-Z]/g, (m) => `-${m.toLowerCase()}`).toLowerCase();
+  if (p.startsWith('-webkit-') || p.startsWith('-moz-') || p.startsWith('-ms-')) {
+    p = p.replace(/^-(webkit|moz|ms)-/, '');
+  }
+  return p;
+}
+
+function splitImportant(rawValue, important) {
+  let value = rawValue === null || rawValue === undefined ? '' : String(rawValue).trim();
+  let imp = important === true || important === 'important';
+  const m = /^(.*?)\s*!\s*important\s*$/i.exec(value);
+  if (m) {
+    value = m[1].trim();
+    imp = true;
+  }
+  return { value, important: imp };
+}
+
+function parseStyleText(text, push) {
+  if (typeof text !== 'string') return;
+  let depth = 0;
+  let quote = null;
+  let cur = '';
+  const flush = () => {
+    const entry = cur.trim();
+    cur = '';
+    if (!entry) return;
+    let idx = -1;
+    let d = 0;
+    let q = null;
+    for (let i = 0; i < entry.length; i++) {
+      const ch = entry[i];
+      if (q) {
+        if (ch === q) q = null;
+        continue;
+      }
+      if (ch === '"' || ch === "'") {
+        q = ch;
+        continue;
+      }
+      if (ch === '(') d += 1;
+      else if (ch === ')') d = Math.max(0, d - 1);
+      else if (ch === ':' && d === 0) {
+        idx = i;
+        break;
+      }
+    }
+    if (idx <= 0) return;
+    push(entry.slice(0, idx).trim(), entry.slice(idx + 1).trim());
+  };
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i];
+    if (quote) {
+      cur += ch;
+      if (ch === '\\' && i + 1 < text.length) {
+        cur += text[i + 1];
+        i += 1;
+        continue;
+      }
+      if (ch === quote) quote = null;
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch;
+      cur += ch;
+      continue;
+    }
+    if (ch === '(') {
+      depth += 1;
+      cur += ch;
+      continue;
+    }
+    if (ch === ')') {
+      depth = Math.max(0, depth - 1);
+      cur += ch;
+      continue;
+    }
+    if (ch === ';' && depth === 0) {
+      flush();
+      continue;
+    }
+    cur += ch;
+  }
+  flush();
+}
+
+function normalizeDeclarations(declarations) {
+  const out = [];
+  const push = (prop, rawValue, important) => {
+    if (typeof prop !== 'string') return;
+    const name = normalizePropertyName(prop);
+    if (!name) return;
+    const parsed = splitImportant(rawValue, important);
+    if (!parsed.value) return;
+    out.push({ prop: name, value: parsed.value, important: parsed.important });
+  };
+  if (declarations === null || declarations === undefined) return out;
+  if (Array.isArray(declarations)) {
+    for (const item of declarations) {
+      if (Array.isArray(item)) push(item[0], item[1], item[2]);
+      else if (item && typeof item === 'object') push(item.property ?? item.prop ?? item.name, item.value, item.important);
+      else if (typeof item === 'string') parseStyleText(item, (p, v) => push(p, v, undefined));
+    }
+    return out;
+  }
+  if (typeof declarations === 'string') {
+    parseStyleText(declarations, (p, v) => push(p, v, undefined));
+    return out;
+  }
+  if (typeof declarations === 'object') {
+    for (const key of Object.keys(declarations)) {
+      const val = declarations[key];
+      if (val && typeof val === 'object' && !Array.isArray(val)) push(key, val.value, val.important);
+      else push(key, val, undefined);
+    }
+    return out;
+  }
+  throw new TypeError('declarations must be an object, array, or CSS text string');
+}
+
+function collectInlineDeclarations(node, out) {
+  const style = node ? node.style : null;
+  if (!style) return;
+  const raw = [];
+  const addRaw = (prop, value, important) => {
+    const name = normalizePropertyName(prop);
+    if (!name) return;
+    const parsed = splitImportant(value, important);
+    if (!parsed.value) return;
+    raw.push({ prop: name, value: parsed.value, important: parsed.important });
+  };
+  if (typeof style === 'string') {
+    parseStyleText(style, (p, v) => addRaw(p, v, undefined));
+  } else if (typeof style === 'object' && !Array.isArray(style)) {
+    if (typeof style.cssText === 'string' && style.cssText) {
+      parseStyleText(style.cssText, (p, v) => addRaw(p, v, undefined));
+    }
+    for (const key of Object.keys(style)) {
+      if (key === 'cssText' || key === 'length') continue;
+      const val = style[key];
+      if (val === null || val === undefined || typeof val === 'function') continue;
+      if (typeof val === 'object') {
+        if (val.value !== undefined && val.value !== null) addRaw(key, val.value, val.important === true);
+        continue;
+      }
+      addRaw(key, val, false);
+    }
+  }
+  let index = 0;
+  for (const d of raw) {
+    if (d.prop.startsWith('--')) {
+      out.push({ prop: d.prop, value: d.value, important: d.important, inline: true, specificity: [0, 0, 0], order: 0, index });
+    } else {
+      out.push({ prop: d.prop, value: d.value, important: d.important, inline: true, specificity: [0, 0, 0], order: 0, index });
+    }
+    index += 1;
+  }
+}
+
+function compareDeclPriority(a, b) {
+  if (a.important !== b.important) return a.important ? 1 : -1;
+  if (a.inline !== b.inline) return a.inline ? 1 : -1;
+  for (let i = 0; i < 3; i++) {
+    if (a.specificity[i] !== b.specificity[i]) return a.specificity[i] - b.specificity[i];
+  }
+  if (a.order !== b.order) return a.order - b.order;
+  return a.index - b.index;
+}
+
+function cascadeRaw(decls) {
+  const winners = new Map();
+  const sorted = decls.slice().sort(compareDeclPriority);
+  for (const d of sorted) {
+    winners.set(d.prop, d);
+  }
+  return winners;
+}
+
+function resolvePxValue(raw, parentFontSize, rootFontSize, viewport, percentBase) {
+  const len = parseLength(raw);
+  if (!len) return null;
+  if (len.unit === 'auto' || len.unit === 'none') return null;
+  return resolveLength(len, {
+    parentFontSize,
+    rootFontSize,
+    viewport,
+    percentBase: percentBase === undefined ? viewport.width : percentBase,
+  });
+}
+
+function parseNumberOrPercent(raw) {
+  const s = String(raw).trim().toLowerCase();
+  if (!s) return null;
+  if (s.endsWith('%')) {
+    const n = parseFloat(s.slice(0, -1));
+    return Number.isFinite(n) ? n / 100 : null;
+  }
+  if (!NUMBER_RE.test(s)) return null;
+  const n = Number(s);
+  return Number.isFinite(n) ? n : null;
+}
+
+function resolveFontSize(raw, parentFontSize, rootFontSize, viewport) {
+  const s = String(raw).trim().toLowerCase();
+  if (!s) return null;
+  if (FONT_SIZE_KEYWORDS[s] !== undefined) return FONT_SIZE_KEYWORDS[s];
+  if (s === 'smaller') return parentFontSize * 0.8333333333;
+  if (s === 'larger') return parentFontSize * 1.2;
+  const len = parseLength(s);
+  if (!len) return null;
+  if (len.unit === 'auto' || len.unit === 'none') return null;
+  let px;
+  if (len.unit === 'em') {
+    px = len.value * parentFontSize;
+  } else if (len.unit === '%') {
+    px = (len.value / 100) * parentFontSize;
+  } else if (len.unit === 'rem') {
+    px = len.value * rootFontSize;
+  } else if (len.unit === 'vw') {
+    px = (len.value / 100) * viewport.width;
+  } else if (len.unit === 'vh') {
+    px = (len.value / 100) * viewport.height;
+  } else {
+    px = len.value;
+  }
+  if (!Number.isFinite(px)) return null;
+  return Math.max(0, px);
+}
+
+function resolveFontWeight(raw, parentWeight) {
+  const s = String(raw).trim().toLowerCase();
+  if (s === 'normal') return 400;
+  if (s === 'bold') return 700;
+  if (s === 'bolder') {
+    if (parentWeight < 600) return 700;
+    return 900;
+  }
+  if (s === 'lighter') {
+    if (parentWeight > 500) return 400;
+    return 300;
+  }
+  if (NUMBER_RE.test(s)) {
+    const n = Number(s);
+    if (Number.isFinite(n)) return n;
+  }
+  return null;
+}
+
+function resolveLineHeight(raw, fontSize, parentFontSize, rootFontSize, viewport) {
+  const s = String(raw).trim().toLowerCase();
+  if (!s) return null;
+  if (s === 'normal') return fontSize * 1.2;
+  if (NUMBER_RE.test(s)) {
+    const n = Number(s);
+    return Number.isFinite(n) ? Math.max(0, n * fontSize) : null;
+  }
+  const len = parseLength(s);
+  if (!len || len.unit === 'auto' || len.unit === 'none') return null;
+  const px = resolveLength(len, {
+    parentFontSize,
+    rootFontSize,
+    viewport,
+    percentBase: fontSize,
+  });
+  return px === null ? null : Math.max(0, px);
+}
+
+function firstDefined(effective, props) {
+  for (const p of props) {
+    if (effective.has(p)) return effective.get(p);
+  }
+  return undefined;
+}
+
+function parseAngleDegrees(raw) {
+  const m = /^([+-]?(?:\d+\.?\d*|\.\d+))(deg|rad|grad|turn)$/i.exec(String(raw).trim());
+  if (!m) return null;
+  const value = Number(m[1]);
+  if (!Number.isFinite(value)) return null;
+  switch (m[2].toLowerCase()) {
+    case 'deg': return value;
+    case 'rad': return (value * 180) / Math.PI;
+    case 'grad': return value * 0.9;
+    case 'turn': return value * 360;
+    default: return null;
+  }
+}
+
+function parseTransformLength(raw, parentFontSize, rootFontSize, viewport, percentBase) {
+  const s = String(raw).trim();
+  if (s === '0') return 0;
+  const len = parseLength(s);
+  if (!len || len.unit === 'auto' || len.unit === 'none') return null;
+  return resolveLength(len, { parentFontSize, rootFontSize, viewport, percentBase });
+}
+
+function parseScaleFactor(raw) {
+  const s = String(raw).trim();
+  if (s.endsWith('%')) {
+    const n = parseFloat(s.slice(0, -1));
+    return Number.isFinite(n) ? n / 100 : null;
+  }
+  if (!NUMBER_RE.test(s)) return null;
+  const n = Number(s);
+  return Number.isFinite(n) ? n : null;
+}
+
+function identityMatrix() {
+  return [1, 0, 0, 1, 0, 0];
+}
+
+/**
+ * Multiply two 2D affine matrices `[a, b, c, d, tx, ty]` (m1 applied after m2).
+ * @param {number[]} m1
+ * @param {number[]} m2
+ * @returns {number[]}
+ */
+export function multiplyMatrices(m1, m2) {
+  const a = m1[0] * m2[0] + m1[2] * m2[1];
+  const b = m1[1] * m2[0] + m1[3] * m2[1];
+  const c = m1[0] * m2[2] + m1[2] * m2[3];
+  const d = m1[1] * m2[2] + m1[3] * m2[3];
+  const tx = m1[0] * m2[4] + m1[2] * m2[5] + m1[4];
+  const ty = m1[1] * m2[4] + m1[3] * m2[5] + m1[5];
+  return [a, b, c, d, tx, ty];
+}
+
+function cleanMatrix(m) {
+  return m.map((v) => {
+    if (Math.abs(v) < 1e-12) return 0;
+    return v;
+  });
+}
+
+/**
+ * Parse a CSS transform list into a 2D affine matrix `[a, b, c, d, tx, ty]`.
+ * Supports translate/translateX/translateY, scale/scaleX/scaleY, rotate,
+ * skew/skewX/skewY, matrix. Returns null for `none` or malformed input.
+ *
+ * @param {string} text
+ * @param {{parentFontSize?:number, rootFontSize?:number, viewport?:{width:number,height:number}}} [ctx]
+ * @returns {number[]|null}
+ */
+export function parseTransform(text, ctx = {}) {
+  if (typeof text !== 'string') return null;
+  const s = text.trim();
+  if (!s) return null;
+  if (s.toLowerCase() === 'none') return null;
+  const viewport = ctx.viewport || { width: 0, height: 0 };
+  const parentFontSize = ctx.parentFontSize === undefined ? 16 : ctx.parentFontSize;
+  const rootFontSize = ctx.rootFontSize === undefined ? 16 : ctx.rootFontSize;
+  let combined = identityMatrix();
+  let pos = 0;
+  let consumed = 0;
+  while (pos < s.length) {
+    while (pos < s.length && /[\s,]/.test(s[pos])) pos += 1;
+    if (pos >= s.length) break;
+    const nameMatch = /^([a-zA-Z]+)\(/.exec(s.slice(pos));
+    if (!nameMatch) return null;
+    const fn = nameMatch[1].toLowerCase();
+    const open = pos + nameMatch[0].length;
+    let depth = 1;
+    let i = open;
+    while (i < s.length && depth > 0) {
+      if (s[i] === '(') depth += 1;
+      else if (s[i] === ')') depth -= 1;
+      i += 1;
+    }
+    if (depth !== 0) return null;
+    const argsRaw = s.slice(open, i - 1);
+    pos = i;
+    consumed += 1;
+    const args = argsRaw.split(',').map((a) => a.trim()).filter((a) => a !== '');
+    let m;
+    if (fn === 'translate' || fn === 'translatex' || fn === 'translatey') {
+      if (fn === 'translate') {
+        if (args.length < 1 || args.length > 2) return null;
+      } else if (args.length !== 1) return null;
+      const txRaw = fn === 'translatey' ? '0' : args[0];
+      const tyRaw = fn === 'translatex' ? '0' : (args.length > 1 ? args[1] : '0');
+      const tx = parseTransformLength(txRaw, parentFontSize, rootFontSize, viewport, viewport.width);
+      const ty = parseTransformLength(tyRaw, parentFontSize, rootFontSize, viewport, viewport.height);
+      if (tx === null || ty === null) return null;
+      m = [1, 0, 0, 1, tx, ty];
+    } else if (fn === 'scale' || fn === 'scalex' || fn === 'scaley') {
+      if (fn === 'scale') {
+        if (args.length < 1 || args.length > 2) return null;
+      } else if (args.length !== 1) return null;
+      const sx = parseScaleFactor(fn === 'scaley' ? '1' : args[0]);
+      const sy = parseScaleFactor(fn === 'scalex' ? '1' : (args.length > 1 ? args[1] : args[0]));
+      if (sx === null || sy === null) return null;
+      m = [sx, 0, 0, sy, 0, 0];
+    } else if (fn === 'rotate') {
+      if (args.length !== 1) return null;
+      const deg = parseAngleDegrees(args[0]);
+      if (deg === null) return null;
+      const rad = (deg * Math.PI) / 180;
+      const cos = Math.cos(rad);
+      const sin = Math.sin(rad);
+      m = [cos, sin, -sin, cos, 0, 0];
+    } else if (fn === 'skew' || fn === 'skewx' || fn === 'skewy') {
+      if (fn === 'skew') {
+        if (args.length < 1 || args.length > 2) return null;
+      } else if (args.length !== 1) return null;
+      const ax = fn === 'skewy' ? 0 : parseAngleDegrees(args[0]);
+      const ay = fn === 'skewx' ? 0 : parseAngleDegrees(args.length > 1 ? args[1] : '0deg');
+      if (ax === null || ay === null) return null;
+      m = [1, Math.tan((ay * Math.PI) / 180), Math.tan((ax * Math.PI) / 180), 1, 0, 0];
+    } else if (fn === 'matrix') {
+      if (args.length !== 6) return null;
+      const nums = args.map((a) => Number(a));
+      if (nums.some((n) => !Number.isFinite(n))) return null;
+      m = nums;
+    } else {
+      return null;
+    }
+    combined = multiplyMatrices(combined, m);
+  }
+  if (consumed === 0) return null;
+  return cleanMatrix(combined);
+}
+
+function extractUrl(text) {
+  const m = /^url\(\s*(.*?)\s*\)$/i.exec(text.trim());
+  if (!m) return null;
+  let inner = m[1].trim();
+  if ((inner.startsWith('"') && inner.endsWith('"')) || (inner.startsWith("'") && inner.endsWith("'"))) {
+    inner = inner.slice(1, -1);
+  }
+  return inner;
+}
+
+function createSideTables() {
+  return {
+    shadows: [],
+    transforms: [],
+    gradients: [],
+    images: [],
+    fontFamilies: [],
+    keys: {
+      shadows: new Map(),
+      transforms: new Map(),
+      gradients: new Map(),
+      images: new Map(),
+      fontFamilies: new Map(),
+    },
+  };
+}
+
+function internIn(table, bucket, key, value) {
+  const keyMap = table.keys[bucket];
+  if (keyMap.has(key)) return keyMap.get(key);
+  const handle = table[bucket].length;
+  table[bucket].push(value);
+  keyMap.set(key, handle);
+  return handle;
+}
+
+function internTransform(table, matrix) {
+  const key = matrix.map((v) => v.toFixed(6)).join(',');
+  return internIn(table, 'transforms', key, matrix.slice());
+}
+
+function internShadow(table, group) {
+  const key = JSON.stringify(group);
+  return internIn(table, 'shadows', key, group);
+}
+
+function internGradient(table, gradient) {
+  const key = JSON.stringify(gradient);
+  return internIn(table, 'gradients', key, gradient);
+}
+
+function internImage(table, url) {
+  return internIn(table, 'images', url, url);
+}
+
+function internFontFamily(table, family) {
+  return internIn(table, 'fontFamilies', family, family);
+}
+
+function sideTablesView(table) {
+  return {
+    shadows: table.shadows,
+    transforms: table.transforms,
+    gradients: table.gradients,
+    images: table.images,
+    fontFamilies: table.fontFamilies,
+  };
+}
+
+function writeColor(rec, baseSlot, color) {
+  writeStyleF32(rec, baseSlot, color.r);
+  writeStyleF32(rec, baseSlot + 1, color.g);
+  writeStyleF32(rec, baseSlot + 2, color.b);
+  writeStyleF32(rec, baseSlot + 3, color.a);
+}
+
+function collectMatchingDeclarations(resolver, node, ctx, out) {
+  const rules = resolver._rules;
+  const pseudoStates = ctx.pseudoStates;
+  for (let i = 0; i < rules.length; i++) {
+    const rule = rules[i];
+    if (rule.media !== null && !matchesMedia(rule.media, ctx.viewport)) continue;
+    const m = matchSelector(rule.ast, node, pseudoStates);
+    if (!m.matched) continue;
+    const spec = m.specificity;
+    for (let j = 0; j < rule.declarations.length; j++) {
+      const d = rule.declarations[j];
+      out.push({
+        prop: d.prop,
+        value: d.value,
+        important: d.important,
+        inline: false,
+        specificity: spec,
+        order: rule.order,
+        index: j,
+      });
+    }
+  }
+}
+
+function computeElementEntry(resolver, node, parentEntry, ctx, pseudoKey) {
+  const viewport = ctx.viewport;
+  const table = resolver._tables;
+  const rec = createStyleRecord();
+
+  const decls = [];
+  collectMatchingDeclarations(resolver, node, ctx, decls);
+  collectInlineDeclarations(node, decls);
+  const winners = cascadeRaw(decls);
+
+  const rawCustom = new Map(parentEntry ? parentEntry.rawCustom : []);
+  for (const [prop, d] of winners) {
+    if (prop.startsWith('--')) rawCustom.set(prop, d.value);
+  }
+  const lookup = (name) => (rawCustom.has(name) ? rawCustom.get(name) : undefined);
+
+  const sortedWinners = [];
+  for (const d of winners.values()) {
+    if (!d.prop.startsWith('--')) sortedWinners.push(d);
+  }
+  sortedWinners.sort(compareDeclPriority);
+
+  const longhands = new Map();
+  for (const d of sortedWinners) {
+    let value = resolveVars(d.value, lookup);
+    if (value === null) continue;
+    value = value.trim();
+    if (!value) continue;
+    if (/\bcalc\(/i.test(value)) continue;
+    let lower = value.toLowerCase();
+    if (lower === 'unset') lower = INHERITED_SET.has(d.prop) ? 'inherit' : 'initial';
+    if (lower === 'initial') {
+      for (const lp of shorthandLonghands(d.prop)) {
+        if (INHERITED_SET.has(lp)) longhands.set(lp, { value: 'initial', decl: d });
+        else longhands.delete(lp);
+      }
+      continue;
+    }
+    if (lower === 'inherit') {
+      for (const lp of shorthandLonghands(d.prop)) longhands.set(lp, { value: 'inherit', decl: d });
+      continue;
+    }
+    if (isShorthand(d.prop)) {
+      const expanded = expandShorthand(d.prop, value);
+      if (!expanded) continue;
+      for (const lp of Object.keys(expanded)) longhands.set(lp, { value: expanded[lp], decl: d });
+    } else {
+      longhands.set(d.prop, { value, decl: d });
+    }
+  }
+
+  const effective = new Map();
+  const initialSet = new Set();
+  for (const [p, info] of longhands) {
+    const v = info.value;
+    const lv = v.toLowerCase();
+    if (lv === 'initial') {
+      initialSet.add(p);
+      continue;
+    }
+    if (lv === 'inherit') {
+      if (parentEntry) {
+        const pv = parentEntry.effective.has(p) ? parentEntry.effective.get(p) : parentEntry.inheritedEffective.get(p);
+        if (pv !== undefined) effective.set(p, pv);
+      }
+      continue;
+    }
+    effective.set(p, v);
+  }
+  const parentInherited = parentEntry ? parentEntry.inheritedEffective : null;
+  for (const p of INHERITED_PROPS) {
+    if (effective.has(p) || initialSet.has(p)) continue;
+    if (parentInherited && parentInherited.has(p)) effective.set(p, parentInherited.get(p));
+  }
+  const inheritedEffective = new Map();
+  for (const p of INHERITED_PROPS) {
+    if (effective.has(p)) inheritedEffective.set(p, effective.get(p));
+  }
+
+  const parentFontSize = parentEntry ? parentEntry.fontSize : resolver._defaultFontSize;
+  const rootFontSize = parentEntry ? parentEntry.rootFontSizeForChildren : resolver._defaultFontSize;
+  const parentColor = parentEntry ? parentEntry.color : { r: 0, g: 0, b: 0, a: 1 };
+
+  let fontSize = parentFontSize;
+  const ownFontSize = longhands.get('font-size');
+  if (ownFontSize) {
+    const lv = ownFontSize.value.toLowerCase();
+    if (lv === 'initial') fontSize = resolver._defaultFontSize;
+    else if (lv !== 'inherit') {
+      const v = resolveFontSize(ownFontSize.value, parentFontSize, rootFontSize, viewport);
+      if (v !== null) fontSize = v;
+    }
+  }
+  writeStyleF32(rec, STYLE_U32.FONT_SIZE, fontSize);
+  const rootFontSizeForChildren = parentEntry ? parentEntry.rootFontSizeForChildren : fontSize;
+
+  let color = initialSet.has('color') ? { r: 0, g: 0, b: 0, a: 1 } : { r: parentColor.r, g: parentColor.g, b: parentColor.b, a: parentColor.a };
+  const colorRaw = effective.get('color');
+  if (colorRaw !== undefined) {
+    const c = parseColor(colorRaw, parentColor);
+    if (c) color = c;
+  }
+  writeColor(rec, STYLE_U32.COLOR_R, color);
+
+  const bgRaw = effective.get('background-color');
+  if (bgRaw !== undefined) {
+    const c = parseColor(bgRaw, color);
+    if (c) writeColor(rec, STYLE_U32.BG_COLOR_R, c);
+  }
+
+  const borderColorRaw = firstDefined(effective, [
+    'border-color',
+    'border-top-color',
+    'border-right-color',
+    'border-bottom-color',
+    'border-left-color',
+  ]);
+  if (borderColorRaw !== undefined) {
+    const c = parseColor(borderColorRaw, color);
+    if (c) writeColor(rec, STYLE_U32.BORDER_COLOR_R, c);
+  }
+
+  const borderStyleRaw = firstDefined(effective, [
+    'border-style',
+    'border-top-style',
+    'border-right-style',
+    'border-bottom-style',
+    'border-left-style',
+  ]);
+  if (borderStyleRaw !== undefined) {
+    const e = BORDER_STYLE_MAP[borderStyleRaw.trim().toLowerCase()];
+    if (e !== undefined) writeStyleU32(rec, STYLE_U32.BORDER_STYLE, e);
+  }
+
+  let fontWeight = parentEntry ? parentEntry.fontWeight : 400;
+  const ownFontWeight = longhands.get('font-weight');
+  if (ownFontWeight) {
+    const lv = ownFontWeight.value.toLowerCase();
+    if (lv === 'initial') fontWeight = 400;
+    else if (lv !== 'inherit') {
+      const w = resolveFontWeight(ownFontWeight.value, fontWeight);
+      if (w !== null) fontWeight = w;
+    }
+  }
+  writeStyleF32(rec, STYLE_U32.FONT_WEIGHT, fontWeight);
+
+  let lineHeight = fontSize * 1.2;
+  const lhRaw = effective.get('line-height');
+  if (lhRaw !== undefined) {
+    const lh = resolveLineHeight(lhRaw, fontSize, parentFontSize, rootFontSize, viewport);
+    if (lh !== null) lineHeight = lh;
+  }
+  writeStyleF32(rec, STYLE_U32.LINE_HEIGHT, lineHeight);
+
+  let letterSpacing = initialSet.has('letter-spacing') ? 0 : (parentEntry ? parentEntry.letterSpacing : 0);
+  const lsRaw = effective.get('letter-spacing');
+  if (lsRaw !== undefined) {
+    const s = lsRaw.trim().toLowerCase();
+    if (s === 'normal') letterSpacing = 0;
+    else {
+      const px = resolvePxValue(lsRaw, parentFontSize, rootFontSize, viewport);
+      if (px !== null) letterSpacing = px;
+    }
+  }
+  writeStyleF32(rec, STYLE_U32.LETTER_SPACING, letterSpacing);
+
+  const enumComputed = {};
+  for (const [prop, slot, map, fallback] of INHERITED_ENUM_SLOTS) {
+    let value;
+    const raw = effective.get(prop);
+    if (raw !== undefined) {
+      const mapped = map[raw.trim().toLowerCase()];
+      if (mapped !== undefined) value = mapped;
+    }
+    if (value === undefined) {
+      if (!initialSet.has(prop) && parentEntry && parentEntry.enumComputed[prop] !== undefined) value = parentEntry.enumComputed[prop];
+      else value = fallback;
+    }
+    enumComputed[prop] = value;
+    writeStyleU32(rec, slot, value);
+  }
+
+  for (const prop of Object.keys(ENUM_SLOTS)) {
+    const raw = effective.get(prop);
+    if (raw === undefined) continue;
+    const [slot, map] = ENUM_SLOTS[prop];
+    const mapped = map[raw.trim().toLowerCase()];
+    if (mapped !== undefined) writeStyleU32(rec, slot, mapped);
+  }
+
+  const ffRaw = effective.get('font-family');
+  if (ffRaw !== undefined) {
+    const id = internFontFamily(table, ffRaw.trim());
+    writeStyleU32(rec, STYLE_U32.FONT_FAMILY_STR_ID, id);
+  }
+
+  const shadowCtx = {
+    currentColor: color,
+    lengthCtx: { parentFontSize, rootFontSize, viewport, percentBase: viewport.width },
+  };
+  let textShadow = initialSet.has('text-shadow') ? EMPTY_SHADOWS : (parentEntry ? parentEntry.textShadow : EMPTY_SHADOWS);
+  const tsRaw = effective.get('text-shadow');
+  if (tsRaw !== undefined) {
+    if (tsRaw.trim().toLowerCase() === 'none') textShadow = EMPTY_SHADOWS;
+    else {
+      const parsed = parseShadowList(tsRaw, shadowCtx);
+      if (parsed) textShadow = parsed;
+    }
+  }
+  let boxShadow = EMPTY_SHADOWS;
+  const bsRaw = effective.get('box-shadow');
+  if (bsRaw !== undefined) {
+    if (bsRaw.trim().toLowerCase() === 'none') boxShadow = EMPTY_SHADOWS;
+    else {
+      const parsed = parseShadowList(bsRaw, shadowCtx);
+      if (parsed) boxShadow = parsed;
+    }
+  }
+  if (textShadow.length > 0 || boxShadow.length > 0) {
+    const handle = internShadow(table, { boxShadow, textShadow });
+    writeStyleU32(rec, STYLE_U32.AUX_SHADOW_REF, handle);
+  }
+
+  const transformRaw = effective.get('transform');
+  if (transformRaw !== undefined) {
+    if (transformRaw.trim().toLowerCase() !== 'none') {
+      const matrix = parseTransform(transformRaw, { parentFontSize, rootFontSize, viewport });
+      if (matrix) {
+        const handle = internTransform(table, matrix);
+        writeStyleU32(rec, STYLE_U32.TRANSFORM_REF, handle);
+      }
+    }
+  }
+
+  const bgImageRaw = effective.get('background-image');
+  if (bgImageRaw !== undefined) {
+    const trimmed = bgImageRaw.trim();
+    if (/^(linear|radial)-gradient\(/i.test(trimmed)) {
+      const grad = parseGradient(trimmed, { currentColor: color });
+      if (grad) {
+        const handle = internGradient(table, grad);
+        writeStyleU32(rec, STYLE_U32.GRAD_REF, handle);
+      }
+    } else if (/^url\(/i.test(trimmed)) {
+      const url = extractUrl(trimmed);
+      if (url !== null) {
+        const handle = internImage(table, url);
+        writeStyleU32(rec, STYLE_U32.BG_IMAGE_RES_ID, handle);
+      }
+    }
+  }
+
+  for (const prop of Object.keys(UNIT_SLOTS)) {
+    const raw = effective.get(prop);
+    if (raw === undefined) continue;
+    const len = parseLength(raw);
+    if (!len) continue;
+    const slot = UNIT_SLOTS[prop];
+    if (len.unit === 'none') {
+      if (prop !== 'max-width' && prop !== 'max-height') continue;
+      writeStyleU32(rec, slot, UNIT.NONE);
+      writeStyleF32(rec, slot + 1, 0);
+      continue;
+    }
+    if (len.unit === 'auto') {
+      if (prop === 'max-width' || prop === 'max-height') continue;
+      writeStyleU32(rec, slot, UNIT.AUTO);
+      writeStyleF32(rec, slot + 1, 0);
+      continue;
+    }
+    let unitEnum;
+    let v;
+    switch (len.unit) {
+      case 'px': unitEnum = UNIT.PX; v = len.value; break;
+      case 'em': unitEnum = UNIT.PX; v = len.value * parentFontSize; break;
+      case 'rem': unitEnum = UNIT.PX; v = len.value * rootFontSize; break;
+      case '%': unitEnum = UNIT.PCT; v = len.value; break;
+      case 'vw': unitEnum = UNIT.VW; v = len.value; break;
+      case 'vh': unitEnum = UNIT.VH; v = len.value; break;
+      default: unitEnum = null;
+    }
+    if (unitEnum === null) continue;
+    writeStyleU32(rec, slot, unitEnum);
+    writeStyleF32(rec, slot + 1, v);
+  }
+
+  for (const prop of Object.keys(FLOAT_PX_SLOTS)) {
+    const raw = effective.get(prop);
+    if (raw === undefined) continue;
+    let px;
+    if (prop.startsWith('border-') && prop.endsWith('-width')) {
+      const low = raw.trim().toLowerCase();
+      if (BORDER_WIDTH_KEYWORDS[low] !== undefined) px = BORDER_WIDTH_KEYWORDS[low];
+      else px = resolvePxValue(raw, parentFontSize, rootFontSize, viewport);
+    } else {
+      px = resolvePxValue(raw, parentFontSize, rootFontSize, viewport);
+    }
+    if (px !== null) writeStyleF32(rec, FLOAT_PX_SLOTS[prop], px);
+  }
+
+  const rowGapRaw = effective.get('row-gap');
+  if (rowGapRaw !== undefined && rowGapRaw.trim().toLowerCase() !== 'normal') {
+    const px = resolvePxValue(rowGapRaw, parentFontSize, rootFontSize, viewport, viewport.height);
+    if (px !== null) writeStyleF32(rec, STYLE_U32.GAP_Y, px);
+  }
+  const colGapRaw = effective.get('column-gap');
+  if (colGapRaw !== undefined && colGapRaw.trim().toLowerCase() !== 'normal') {
+    const px = resolvePxValue(colGapRaw, parentFontSize, rootFontSize, viewport, viewport.width);
+    if (px !== null) writeStyleF32(rec, STYLE_U32.GAP_X, px);
+  }
+
+  const opacityRaw = effective.get('opacity');
+  if (opacityRaw !== undefined) {
+    const v = parseNumberOrPercent(opacityRaw);
+    if (v !== null) writeStyleF32(rec, STYLE_U32.OPACITY, Math.min(1, Math.max(0, v)));
+  }
+
+  const zIndexRaw = effective.get('z-index');
+  if (zIndexRaw !== undefined) {
+    const s = zIndexRaw.trim().toLowerCase();
+    if (s === 'auto') writeStyleI32(rec, STYLE_U32.Z_INDEX, 0);
+    else if (/^[+-]?\d+$/.test(s)) writeStyleI32(rec, STYLE_U32.Z_INDEX, parseInt(s, 10));
+  }
+
+  for (const [prop, slot] of [['flex-grow', STYLE_U32.FLEX_GROW], ['flex-shrink', STYLE_U32.FLEX_SHRINK]]) {
+    const raw = effective.get(prop);
+    if (raw === undefined) continue;
+    const s = raw.trim();
+    if (!NUMBER_RE.test(s)) continue;
+    const n = Number(s);
+    if (Number.isFinite(n) && n >= 0) writeStyleF32(rec, slot, n);
+  }
+
+  const backdropRaw = effective.get('backdrop-filter');
+  if (backdropRaw !== undefined) {
+    const s = backdropRaw.trim().toLowerCase();
+    if (s === 'none') writeStyleF32(rec, STYLE_U32.BACKDROP_BLUR, 0);
+    else {
+      const m = /blur\(([^)]+)\)/i.exec(backdropRaw);
+      if (m) {
+        const px = resolvePxValue(m[1].trim(), parentFontSize, rootFontSize, viewport);
+        if (px !== null) writeStyleF32(rec, STYLE_U32.BACKDROP_BLUR, Math.max(0, px));
+      }
+    }
+  }
+
+  const customEntries = [];
+  for (const [k, v] of rawCustom) customEntries.push([k, v]);
+  customEntries.sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0));
+  const inheritedEntries = [];
+  for (const [k, v] of inheritedEffective) inheritedEntries.push([k, v]);
+  inheritedEntries.sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0));
+  const inheritedFingerprint = JSON.stringify({
+    fs: fontSize,
+    rfs: rootFontSizeForChildren,
+    color: [color.r, color.g, color.b, color.a],
+    custom: customEntries,
+    inh: inheritedEntries,
+  });
+
+  return {
+    node,
+    record: rec,
+    contextKey: ctx.contextKey,
+    pseudoKey,
+    parentFingerprint: parentEntry ? parentEntry.inheritedFingerprint : '',
+    dirty: false,
+    fontSize,
+    rootFontSizeForChildren,
+    fontWeight,
+    letterSpacing,
+    color,
+    rawCustom,
+    effective,
+    inheritedEffective,
+    inheritedFingerprint,
+    textShadow,
+    enumComputed,
+  };
+}
+
+/**
+ * StyleResolver: rule cascade + computed StyleRecord cache.
+ */
+export class StyleResolver {
+  constructor(options = {}) {
+    this._defaultFontSize = typeof options.defaultFontSize === 'number' && options.defaultFontSize > 0 ? options.defaultFontSize : 16;
+    this._rules = [];
+    this._cache = new Map();
+    this._tables = createSideTables();
+    this._styles = null;
+    this.stats = { recomputedCount: 0, cacheHitCount: 0 };
+  }
+
+  /**
+   * Replace the rule set.
+   * @param {Array<{selector:string|object, declarations:object|Array, media?:string|object, order?:number}>} rules
+   */
+  setRules(rules) {
+    if (!Array.isArray(rules)) throw new TypeError('rules must be an array');
+    const parsed = [];
+    for (let i = 0; i < rules.length; i++) {
+      const rule = rules[i];
+      if (!rule || typeof rule !== 'object') throw new TypeError('each rule must be an object');
+      const ast = typeof rule.selector === 'string' ? parseSelectorListCached(rule.selector) : rule.selector;
+      const declarations = normalizeDeclarations(rule.declarations);
+      const order = typeof rule.order === 'number' ? rule.order : i;
+      parsed.push({ ast, declarations, media: rule.media === undefined ? null : rule.media, order, index: i });
+    }
+    parsed.sort((a, b) => (a.order - b.order) || (a.index - b.index));
+    this._rules = parsed;
+    this._cache.clear();
+    this._tables = createSideTables();
+    return this;
+  }
+
+  /** Clear cached entries (side tables stay valid and deduplicated). */
+  invalidateAll() {
+    this._cache.clear();
+    return this;
+  }
+
+  /** Reset the cumulative counters. */
+  resetStats() {
+    this.stats.recomputedCount = 0;
+    this.stats.cacheHitCount = 0;
+    return this;
+  }
+
+  _prepareContext(options) {
+    const viewport = normalizeViewport(options && options.viewport);
+    const pseudoStates = options && options.pseudoStates !== undefined ? options.pseudoStates : null;
+    const contextKey = `${viewport.width}x${viewport.height}|${this._defaultFontSize}|${pseudoFingerprint(pseudoStates)}`;
+    return { viewport, pseudoStates, contextKey };
+  }
+
+  _resolveElementInternal(node, parentEntry, ctx) {
+    const pseudoKey = resolvePseudoStates(ctx.pseudoStates, node).join(' ');
+    const expectedParentFingerprint = parentEntry ? parentEntry.inheritedFingerprint : '';
+    const cached = this._cache.get(node);
+    if (
+      cached &&
+      !cached.dirty &&
+      cached.contextKey === ctx.contextKey &&
+      cached.pseudoKey === pseudoKey &&
+      cached.parentFingerprint === expectedParentFingerprint
+    ) {
+      ctx.counters.cacheHits += 1;
+      this.stats.cacheHitCount += 1;
+      ctx.styles.set(node, cached.record);
+      ctx.visited.add(node);
+      return cached;
+    }
+    const entry = computeElementEntry(this, node, parentEntry, ctx, pseudoKey);
+    this._cache.set(node, entry);
+    ctx.styles.set(node, entry.record);
+    ctx.visited.add(node);
+    ctx.counters.recomputed += 1;
+    this.stats.recomputedCount += 1;
+    ctx.counters.recomputedNodes.push(node);
+    return entry;
+  }
+
+  _walk(node, parentEntry, ctx) {
+    if (!node) return;
+    if (!isElementNode(node)) {
+      const kids = Array.isArray(node.childNodes) ? node.childNodes : [];
+      for (const c of kids) this._walk(c, parentEntry, ctx);
+      return;
+    }
+    const entry = this._resolveElementInternal(node, parentEntry, ctx);
+    const kids = Array.isArray(node.childNodes) ? node.childNodes : [];
+    for (const c of kids) {
+      if (isElementNode(c)) this._walk(c, entry, ctx);
+    }
+  }
+
+  /**
+   * Resolve the whole tree into StyleRecords. Entries that are still valid
+   * against the previous resolve (same viewport / pseudo source / parent
+   * inherited state and not invalidated) are reused and counted as cache hits.
+   *
+   * @param {object} root
+   * @param {{viewport?:{width:number,height:number}, pseudoStates?:*} } [options]
+   * @returns {{styles: Map<object, object>, sideTables: object, recomputedCount: number, cacheHitCount: number, recomputedNodes: object[]}}
+   */
+  resolveTree(root, options = {}) {
+    const prepared = this._prepareContext(options);
+    const styles = new Map();
+    this._styles = styles;
+    const ctx = {
+      ...prepared,
+      styles,
+      counters: { recomputed: 0, cacheHits: 0, recomputedNodes: [] },
+      visited: new Set(),
+    };
+    if (root) this._walk(root, null, ctx);
+    for (const node of Array.from(this._cache.keys())) {
+      if (!ctx.visited.has(node)) this._cache.delete(node);
+    }
+    return {
+      styles,
+      sideTables: sideTablesView(this._tables),
+      recomputedCount: ctx.counters.recomputed,
+      cacheHitCount: ctx.counters.cacheHits,
+      recomputedNodes: ctx.counters.recomputedNodes,
+    };
+  }
+
+  /**
+   * Resolve (or fetch from cache) a single node, resolving missing ancestors
+   * on demand so inheritance is always based on computed parent records.
+   *
+   * @param {object} node
+   * @param {{viewport?:{width:number,height:number}, pseudoStates?:*} } [options]
+   * @returns {object|null} the node's StyleRecord (`{buffer,f32,u32,i32}`)
+   */
+  resolveNode(node, options = {}) {
+    const prepared = this._prepareContext(options);
+    const styles = this._styles || (this._styles = new Map());
+    const ctx = {
+      ...prepared,
+      styles,
+      counters: { recomputed: 0, cacheHits: 0, recomputedNodes: [] },
+      visited: new Set(),
+    };
+    const chain = [];
+    const seen = new Set();
+    let cur = node;
+    while (cur && !seen.has(cur)) {
+      seen.add(cur);
+      if (isElementNode(cur)) chain.push(cur);
+      cur = cur.parentNode;
+    }
+    chain.reverse();
+    let entry = null;
+    for (const n of chain) entry = this._resolveElementInternal(n, entry, ctx);
+    return entry ? entry.record : null;
+  }
+
+  /**
+   * Mark a node and its descendants stale so the next resolve recomputes them.
+   * @param {object} node
+   * @returns {number} number of cache entries marked dirty
+   */
+  invalidate(node) {
+    let count = 0;
+    const seen = new Set();
+    const stack = [node];
+    while (stack.length > 0) {
+      const n = stack.pop();
+      if (!n || seen.has(n)) continue;
+      seen.add(n);
+      const entry = this._cache.get(n);
+      if (entry && !entry.dirty) {
+        entry.dirty = true;
+        count += 1;
+      }
+      const kids = Array.isArray(n.childNodes) ? n.childNodes : [];
+      for (const c of kids) if (isElementNode(c)) stack.push(c);
+    }
+    return count;
+  }
+
+  _traverseDirty(node, parentEntry, ctx) {
+    if (!isElementNode(node)) {
+      const kids = Array.isArray(node.childNodes) ? node.childNodes : [];
+      for (const c of kids) if (isElementNode(c)) this._traverseDirty(c, parentEntry, ctx);
+      return null;
+    }
+    const pseudoKey = resolvePseudoStates(ctx.pseudoStates, node).join(' ');
+    const expectedParentFingerprint = parentEntry ? parentEntry.inheritedFingerprint : '';
+    const cached = this._cache.get(node);
+    if (
+      cached &&
+      !cached.dirty &&
+      cached.contextKey === ctx.contextKey &&
+      cached.pseudoKey === pseudoKey &&
+      cached.parentFingerprint === expectedParentFingerprint
+    ) {
+      ctx.counters.cacheHits += 1;
+      this.stats.cacheHitCount += 1;
+      ctx.styles.set(node, cached.record);
+      return cached;
+    }
+    const entry = computeElementEntry(this, node, parentEntry, ctx, pseudoKey);
+    this._cache.set(node, entry);
+    ctx.styles.set(node, entry.record);
+    ctx.counters.recomputed += 1;
+    this.stats.recomputedCount += 1;
+    ctx.counters.recomputedNodes.push(node);
+    const kids = Array.isArray(node.childNodes) ? node.childNodes : [];
+    for (const c of kids) if (isElementNode(c)) this._traverseDirty(c, entry, ctx);
+    return entry;
+  }
+
+  /**
+   * Incremental update for dirty nodes. Each entry may be a VNode or a
+   * `{ node, mask }` record:
+   *   - mask strictly `DIRTY.STYLE` (inline style write only): recompute the
+   *     node, and descendants only when the inherited fingerprint changed;
+   *   - any other mask / plain VNode: invalidate the node and its subtree
+   *     (class/attr/child/pseudo changes can affect selector matching).
+   * Untouched subtrees remain cache hits.
+   *
+   * @param {Array<object>|object} dirtyNodes
+   * @param {{viewport?:{width:number,height:number}, pseudoStates?:*} } [options]
+   * @returns {{styles: Map<object, object>, sideTables: object, recomputedCount: number, cacheHitCount: number, recomputedNodes: object[]}}
+   */
+  resolveDirty(dirtyNodes, options = {}) {
+    const prepared = this._prepareContext(options);
+    const styles = this._styles || (this._styles = new Map());
+    const ctx = {
+      ...prepared,
+      styles,
+      counters: { recomputed: 0, cacheHits: 0, recomputedNodes: [] },
+    };
+    const list = Array.isArray(dirtyNodes) ? dirtyNodes : (dirtyNodes ? [dirtyNodes] : []);
+    const starts = new Set();
+    for (const item of list) {
+      let node;
+      let mask = null;
+      if (item && typeof item === 'object' && item.node && typeof item.mask === 'number') {
+        node = item.node;
+        mask = item.mask;
+      } else {
+        node = item;
+      }
+      if (!node) continue;
+      const styleOnly = mask !== null && mask !== 0 && (mask & ~DIRTY.STYLE) === 0;
+      if (styleOnly) {
+        const e = this._cache.get(node);
+        if (e) e.dirty = true;
+      } else {
+        this.invalidate(node);
+      }
+      let start = node;
+      let p = node.parentNode;
+      while (p) {
+        if (isElementNode(p)) {
+          const pe = this._cache.get(p);
+          const usable = pe && !pe.dirty && pe.contextKey === ctx.contextKey && pe.pseudoKey === resolvePseudoStates(ctx.pseudoStates, p).join(' ');
+          if (!usable) {
+            start = p;
+            p = p.parentNode;
+            continue;
+          }
+        }
+        break;
+      }
+      starts.add(start);
+    }
+    const startList = Array.from(starts);
+    const ordered = [];
+    for (const s of startList) {
+      let covered = false;
+      for (const o of startList) {
+        if (o === s) continue;
+        if (isAncestorOf(o, s)) {
+          covered = true;
+          break;
+        }
+      }
+      if (!covered) ordered.push(s);
+    }
+    for (const s of ordered) {
+      let parentEntry = null;
+      const pp = s.parentNode;
+      if (isElementNode(pp)) {
+        const pe = this._cache.get(pp);
+        if (pe && !pe.dirty) parentEntry = pe;
+      }
+      this._traverseDirty(s, parentEntry, ctx);
+    }
+    return {
+      styles,
+      sideTables: sideTablesView(this._tables),
+      recomputedCount: ctx.counters.recomputed,
+      cacheHitCount: ctx.counters.cacheHits,
+      recomputedNodes: ctx.counters.recomputedNodes,
+    };
+  }
+}
+
+const selectorAstCache = new Map();
+function parseSelectorListCached(text) {
+  if (selectorAstCache.has(text)) return selectorAstCache.get(text);
+  const ast = parseSelectorList(text);
+  if (selectorAstCache.size >= 500) selectorAstCache.clear();
+  selectorAstCache.set(text, ast);
+  return ast;
+}
+
+function isAncestorOf(maybeAncestor, node) {
+  let cur = node ? node.parentNode : null;
+  while (cur) {
+    if (cur === maybeAncestor) return true;
+    cur = cur.parentNode;
+  }
+  return false;
+}
+
+export default StyleResolver;
