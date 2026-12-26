@@ -1176,6 +1176,12 @@ test('M179 R1 P2-3/P2-4: output names must be bare file names; "..foo.rfa1" is l
     assert.throws(() => writeRfa1Artifacts(tmpDir, baked, { basename: '../evil.rfa1' }), RangeError);
     assert.throws(() => writeRfa1Artifacts(tmpDir, baked, { basename: '..' }), RangeError);
     assert.throws(() => writeRfa1Artifacts(tmpDir, baked, { basename: '.' }), RangeError);
+    // M412: both separators are refused on every platform — on POSIX '\\' is
+    // a legal file-name character, so relying on path.sep alone let it through.
+    assert.throws(() => writeRfa1Artifacts(tmpDir, baked, { basename: '..\\evil.rfa1' }), RangeError);
+    assert.throws(() => writeRfa1Artifacts(tmpDir, baked, { basename: '\\evil.rfa1' }), RangeError);
+    assert.throws(() => writeRfa1Artifacts(tmpDir, baked, { metaFileName: 'sub\\meta.json' }), RangeError);
+    assert.throws(() => writeRfa1Artifacts(tmpDir, baked, { metaFileName: 'sub/meta.json' }), RangeError);
     assert.equal(fs.existsSync(path.join(tmpDir, 'sub')), false, 'no partial subdirectory write');
 
     // '..foo.rfa1' is a legal bare name (only a whole '..' segment escapes).
