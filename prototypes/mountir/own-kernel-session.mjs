@@ -1012,7 +1012,9 @@ export class OwnRustKernelMountController {
     this.runtime.tierController.recordTier(handle, 1, 0);
 
     binding.kernelBox = binding.kernelBox || binding.node.box.slice();
-    binding.geometry = computeTextSlotGeometry(binding.node, this.glyphMetrics, binding.kernelBox);
+    binding.geometry = typeof this.drawPlan._sharedTextGeometry === 'function'
+      ? this.drawPlan._sharedTextGeometry(comp.compiled, binding.node, this.glyphMetrics, binding.kernelBox)
+      : computeTextSlotGeometry(binding.node, this.glyphMetrics, binding.kernelBox);
     const beforeDirtyCount = this.drawPlan.dirtyCount;
     const glyphChanged = binding.prototypeTextBlock ? false : this.drawPlan._writeTextBinding(handle, comp, binding, value, true);
     if (binding.prototypeTextBlock) this.drawPlan.stats.prototypeTextBlockUpdates += 1;

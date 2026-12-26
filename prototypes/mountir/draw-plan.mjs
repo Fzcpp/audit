@@ -477,6 +477,21 @@ export function computeTextSlotGeometry(node, glyphMetrics, boxOverride) {
   };
 }
 
+// M438: freeze a cached text geometry so same-template bindings sharing it
+// cannot leak mutations into each other. Typed arrays with elements cannot be
+// frozen on V8, so xs becomes a frozen plain array with the same indexed values.
+function freezeSharedTextGeometry(geometry) {
+  if (geometry && geometry.xs && !Array.isArray(geometry.xs)) {
+    Object.defineProperty(geometry, 'xs', {
+      value: Object.freeze(Array.from(geometry.xs)),
+      enumerable: true,
+      writable: false,
+      configurable: false,
+    });
+  }
+  return Object.freeze(geometry);
+}
+
 export function computeProgressBox(node, value, boxOverride) {
   const box = boxOverride || node.box;
   const rounded = Math.fround(value);
@@ -825,6 +840,8 @@ export class MountDrawPlan {
       this.pool.packToSlot = new Int32Array(capacity).fill(-1);
     }
     this._kernelSpareSlotF32 = null;
+    // M438: compiled template -> node -> shared immutable text geometry entries.
+    this._textGeometryCache = new WeakMap();
     // M311: start dirty queues small and grow on demand (see _growDirtyQueues);
     // the old capacity*32 (524288 entries at 16384) zero-fill was pure cold cost.
     const dirtyCap = 8192;
@@ -934,6 +951,87 @@ export class MountDrawPlan {
     }
   }
 
+  // M438: share one frozen computeTextSlotGeometry result across same-template
+  // instances that resolve the same node, effective box and glyph metrics.
+  // Keying by the compiled template object keeps distinct templates isolated
+  // even when their node definitions are identical. The node field and metric
+  // fingerprint lets changed nodes/metrics recompute instead of reusing stale
+  // geometry.
+  _sharedTextGeometry(compiled, node, glyphMetrics, boxOverride) {
+    if (!compiled || !node || !glyphMetrics) return computeTextSlotGeometry(node, glyphMetrics, boxOverride);
+    let byNode = this._textGeometryCache.get(compiled);
+    if (!byNode) {
+      byNode = new WeakMap();
+      this._textGeometryCache.set(compiled, byNode);
+    }
+    let entries = byNode.get(node);
+    const box = boxOverride || node.box;
+    const boxX = box[0];
+    const boxY = box[1];
+    const boxW = box[2];
+    const boxH = box[3];
+    const nodeFontSize = node.fontSize;
+    const maxChars = node.maxChars || 1;
+    const charAdvance = node.charAdvance;
+    const advanceEm = node.advanceEm;
+    const align = node.align;
+    const metricsFontSize = glyphMetrics.fontSize;
+    const cellW = glyphMetrics.cellW;
+    const cellH = glyphMetrics.cellH;
+    const nativeDpr = glyphMetrics.nativeDpr;
+    const nativePlan = glyphMetrics.nativePlan;
+    const planOk = nativePlan ? nativePlan.ok : undefined;
+    const planDpr = nativePlan ? nativePlan.dpr : undefined;
+    const planMaxPageIndex = nativePlan ? nativePlan.maxPageIndex : undefined;
+    const planPageCount = nativePlan && nativePlan.pageByPx ? nativePlan.pageByPx.size : 0;
+    const planNativePxCount = nativePlan && nativePlan.nativePxSet ? nativePlan.nativePxSet.size : 0;
+    if (entries) {
+      for (let i = 0; i < entries.length; i += 1) {
+        const e = entries[i];
+        if (e.glyphMetrics === glyphMetrics
+          && Object.is(e.boxX, boxX) && Object.is(e.boxY, boxY)
+          && Object.is(e.boxW, boxW) && Object.is(e.boxH, boxH)
+          && e.nodeFontSize === nodeFontSize && e.maxChars === maxChars
+          && e.charAdvance === charAdvance && e.advanceEm === advanceEm && e.align === align
+          && e.metricsFontSize === metricsFontSize && e.cellW === cellW && e.cellH === cellH
+          && e.nativeDpr === nativeDpr && e.nativePlan === nativePlan
+          && e.planOk === planOk && e.planDpr === planDpr
+          && e.planMaxPageIndex === planMaxPageIndex
+          && e.planPageCount === planPageCount && e.planNativePxCount === planNativePxCount) {
+          return e.geometry;
+        }
+      }
+    } else {
+      entries = [];
+      byNode.set(node, entries);
+    }
+    const geometry = freezeSharedTextGeometry(computeTextSlotGeometry(node, glyphMetrics, boxOverride));
+    entries.push({
+      glyphMetrics,
+      boxX,
+      boxY,
+      boxW,
+      boxH,
+      nodeFontSize,
+      maxChars,
+      charAdvance,
+      advanceEm,
+      align,
+      metricsFontSize,
+      cellW,
+      cellH,
+      nativeDpr,
+      nativePlan,
+      planOk,
+      planDpr,
+      planMaxPageIndex,
+      planPageCount,
+      planNativePxCount,
+      geometry,
+    });
+    return geometry;
+  }
+
   mount(instancesData, options = {}) {
     if (!Array.isArray(instancesData)) throw new TypeError('MountDrawPlan.mount: instancesData must be an array');
     const deferPoolPacking = options && options.deferPoolPacking === true;
@@ -1014,7 +1112,7 @@ export class MountDrawPlan {
               component.baseOpacities.push(node.opacity * 0.55);
               parts.push({ kindLabel: 'prototypeTextBlock', poolSlot: sIdx, node, localRect: node.box.slice() });
             } else {
-              const geometry = computeTextSlotGeometry(node, this.glyphMetrics);
+              const geometry = this._sharedTextGeometry(compiled, node, this.glyphMetrics, undefined);
               textGeometryByNode.set(node.id, geometry);
               const { quads } = computeTextQuadsLocal(node.text, geometry);
               for (let q = 0; q < quads.length; q += 1) {
@@ -1063,12 +1161,12 @@ export class MountDrawPlan {
             // lazily allocates it on first use, so every later writer is identical.
             binding.scratchGlyphs = null;
             binding.blockSlot = -1;
-            if (node.prototypeTextBlock) binding.geometry = computeTextSlotGeometry(node, this.glyphMetrics);
+            if (node.prototypeTextBlock) binding.geometry = this._sharedTextGeometry(compiled, node, this.glyphMetrics, undefined);
           } else {
             const parts = component.nodeParts.get(slotDef.nodeId) || [];
             binding.quadPoolSlots = parts.map((p) => p.poolSlot);
             const cachedGeometry = component._textGeometryByNode ? component._textGeometryByNode.get(slotDef.nodeId) : undefined;
-            binding.geometry = cachedGeometry || computeTextSlotGeometry(node, this.glyphMetrics);
+            binding.geometry = cachedGeometry || this._sharedTextGeometry(compiled, node, this.glyphMetrics, undefined);
             binding.glyphFloatOffsets = new Int32Array(binding.quadPoolSlots.map((slotNum) => slotNum * V_FLOATS + AUX0_FLOAT));
             binding.scratchGlyphs = new Float32Array(node.maxChars || 1);
             binding.blockSlot = parts.length > 0 ? parts[0].poolSlot : -1;
@@ -2196,7 +2294,7 @@ export class MountDrawPlan {
             binding.blockSlot = quadSlots.length > 0 ? quadSlots[0] : -1;
             if (!binding.prototypeTextBlock) {
               const box = binding.kernelBox || binding.node.box;
-              binding.geometry = computeTextSlotGeometry(binding.node, this.glyphMetrics, box);
+              binding.geometry = this._sharedTextGeometry(comp.compiled, binding.node, this.glyphMetrics, box);
               // M428 (A3): the kernel draw items already carry the glyph indexes
               // (snapKernelGlyphItem page-encodes native slots) that
               // writeKernelInstanceF32 stored into AUX0, so the rebind no longer
