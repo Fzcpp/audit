@@ -12,16 +12,16 @@ use crate::input::{FirstLineText, FontMetrics, InlineEntry, TextMetrics, Viewpor
 /// iteration over these maps/sets can affect output order, because every
 /// iteration is one of:
 /// - membership-only: `seen_extra` (duplicate key rejection in
-///   `decode_style_typed`), `removed_set`, and `force_output` (write-only:
+///   `decode_style_extras`), `removed_set`, and `force_output` (write-only:
 ///   inserted/removed/cleared, never read);
-/// - lookup-only: `id_to_slot`, `style_ids`, `texts`, `text_refs`,
-///   `text_ref_counts`, `subtree_cache` (`SESSIONS`), `digest_index`,
-///   `quick_index`, `children_map` (parent -> child list for reachability),
+/// - lookup-only: `id_to_slot`, `style_ids`, `texts`, `text_ref_counts`,
+///   `subtree_cache` (`SESSIONS`), `digest_index`, `quick_index`,
 ///   `LinesOf.map`, `subgrid_origins`, `out_of_flow_cache`, `runs_before`,
 ///   and `V1Source.paths`;
 /// - per-list re-sort by an explicit order key: `build_full_session` /
 ///   `sort_children_of` sort each node's `children` list by recorded
-///   (order, node_id); `children_map` iteration order is irrelevant;
+///   (order, node_id); parent reachability never relies on hash iteration
+///   order (`validate_parent_chains` walks the recorded parent array);
 /// - independent per-entry mutation: `LayoutCache::into_parts*` only
 ///   converts each entry in place (`entries.values_mut()`), and the
 ///   `touched` Vec it returns is discarded/insertion-ordered by its
@@ -233,7 +233,6 @@ struct SessionTree {
     styles: Vec<CompiledStyle>,
     style_ids: FxHashMap<u32, usize>,
     texts: FxHashMap<u32, TextBundle>,
-    text_refs: FxHashMap<u32, u32>,
     text_ref_counts: FxHashMap<u32, usize>,
     free_text_refs: Vec<u32>,
     next_text_ref: u32,
@@ -258,7 +257,6 @@ impl SessionTree {
             styles: Vec::new(),
             style_ids: FxHashMap::default(),
             texts: FxHashMap::default(),
-            text_refs: FxHashMap::default(),
             text_ref_counts: FxHashMap::default(),
             free_text_refs: Vec::new(),
             next_text_ref: 0,
@@ -285,7 +283,6 @@ impl SessionTree {
             styles: Vec::new(),
             style_ids: FxHashMap::with_capacity_and_hasher(map_cap, Default::default()),
             texts: FxHashMap::with_capacity_and_hasher(map_cap, Default::default()),
-            text_refs: FxHashMap::with_capacity_and_hasher(map_cap, Default::default()),
             text_ref_counts: FxHashMap::with_capacity_and_hasher(map_cap, Default::default()),
             free_text_refs: Vec::new(),
             next_text_ref: 0,
@@ -311,7 +308,6 @@ impl SessionTree {
                 self.next_text_ref
             }
         };
-        self.text_refs.insert(id, id);
         self.texts.insert(id, bundle);
         self.text_ref_counts.insert(id, 1);
         id
@@ -326,7 +322,6 @@ impl SessionTree {
             if *count == 0 {
                 self.text_ref_counts.remove(&id);
                 self.texts.remove(&id);
-                self.text_refs.remove(&id);
                 self.free_text_refs.push(id);
             }
         }
@@ -502,7 +497,10 @@ impl SessionTree {
     #[cold]
     #[inline(never)]
     fn sort_live_slots_cold(&mut self) {
-        self.live_slots.sort_unstable();
+        // M363: local ascending sort keeps the std slice::sort_unstable
+        // monomorphization out of the binary; live_slots entries are unique
+        // slot indices so the sorted result is identical.
+        sort_live_indices(&mut self.live_slots);
         self.live_order_dirty = false;
     }
 
@@ -528,11 +526,13 @@ impl SessionTree {
     }
 
     fn layout_and_write(&mut self, viewport: Viewport, _full: bool, output: &mut Vec<f32>) -> Result<(), ()> {
-        let sorted_live = self.sorted_live_slots().to_vec();
+        self.sorted_live_slots();
         let vp_key = (viewport.width.to_bits(), viewport.height.to_bits(), 0u32);
         if self.last_viewport != Some(vp_key) {
             self.mark_all_dirty();
-            self.subtree_cache.clear();
+            if !self.subtree_cache.is_empty() {
+                clear_subtree_cache_cold(&mut self.subtree_cache);
+            }
             self.cache_scratch = CacheScratch::default();
         }
 
@@ -560,10 +560,9 @@ impl SessionTree {
         self.subtree_cache = entries;
         self.cache_scratch = cache_scratch;
 
-        let ordered = sorted_live;
         output.clear();
-        output.reserve(ordered.len() * AUDIT_OUTPUT_STRIDE as usize);
-        write_output_rows(&self.slots, &ordered, &out_boxes, output);
+        output.reserve(self.live_slots.len() * AUDIT_OUTPUT_STRIDE as usize);
+        write_output_rows(&self.slots, &self.live_slots, &out_boxes, output);
 
         dirty_slots.clear();
         self.dirty = dirty_slots;
@@ -574,6 +573,77 @@ impl SessionTree {
         self.last_viewport = Some(vp_key);
         Ok(())
     }
+}
+
+fn sort_live_indices(items: &mut [usize]) {
+    let n = items.len();
+    if n < 2 {
+        return;
+    }
+    if n <= LOCAL_SORT_INSERTION_MAX {
+        sort_live_indices_small(items);
+    } else {
+        sort_live_indices_large(items);
+    }
+}
+
+fn sort_live_indices_small(items: &mut [usize]) {
+    for i in 1..items.len() {
+        let cur = items[i];
+        let mut j = i;
+        while j > 0 && items[j - 1] > cur {
+            items[j] = items[j - 1];
+            j -= 1;
+        }
+        items[j] = cur;
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn sort_live_indices_large(items: &mut [usize]) {
+    let n = items.len();
+    let mut scratch: Vec<usize> = vec![0usize; n];
+    let mut width = 1usize;
+    while width < n {
+        let mut start = 0usize;
+        while start < n {
+            let mid = (start + width).min(n);
+            let end = (start + width * 2).min(n);
+            let (mut left, mut right, mut out) = (start, mid, start);
+            while left < mid && right < end {
+                let a = items[left];
+                let b = items[right];
+                if a <= b {
+                    scratch[out] = a;
+                    left += 1;
+                } else {
+                    scratch[out] = b;
+                    right += 1;
+                }
+                out += 1;
+            }
+            while left < mid {
+                scratch[out] = items[left];
+                left += 1;
+                out += 1;
+            }
+            while right < end {
+                scratch[out] = items[right];
+                right += 1;
+                out += 1;
+            }
+            start = end;
+        }
+        items.copy_from_slice(&scratch[..n]);
+        width *= 2;
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn clear_subtree_cache_cold(cache: &mut FxHashMap<usize, Vec<CachedSubtree>>) {
+    cache.clear();
 }
 
 #[inline(never)]
@@ -624,23 +694,37 @@ fn push_box_row(
     flags: u32,
     lines_len: usize,
 ) {
-    output.push(node_id as f32);
-    output.push(rect[0]);
-    output.push(rect[1]);
-    output.push(rect[2]);
-    output.push(rect[3]);
-    output.push(content[0]);
-    output.push(content[1]);
-    output.push(content[2]);
-    output.push(content[3]);
-    output.push(baseline);
-    output.push(flags as f32);
-    output.push(lines_len as f32);
+    let row: [f32; AUDIT_OUTPUT_STRIDE as usize] = [
+        node_id as f32,
+        rect[0],
+        rect[1],
+        rect[2],
+        rect[3],
+        content[0],
+        content[1],
+        content[2],
+        content[3],
+        baseline,
+        flags as f32,
+        lines_len as f32,
+    ];
+    output.extend_from_slice(&row);
 }
 
 #[derive(Clone, Copy)]
 struct AuditSource<'a> {
     tree: &'a SessionTree,
+}
+
+impl<'a> AuditSource<'a> {
+    /// M363: single out-of-line TextBundle lookup shared by the five
+    /// LayoutSource accessors instead of five inlined hash lookups.
+    #[inline(never)]
+    fn bundle_of(&self, index: usize) -> Option<&'a TextBundle> {
+        let tree = self.tree;
+        let text_ref = tree.slots[index].as_ref().map(|n| n.text_ref).unwrap_or(0);
+        tree.texts.get(&text_ref)
+    }
 }
 
 impl<'a> LayoutSource<'a> for AuditSource<'a> {
@@ -673,8 +757,7 @@ impl<'a> LayoutSource<'a> for AuditSource<'a> {
         self.tree.slots[index].as_ref()?.first_line.as_ref()?.font_metrics.as_ref()
     }
     fn text(&self, index: usize) -> &'a str {
-        let text_ref = self.tree.slots[index].as_ref().map(|n| n.text_ref).unwrap_or(0);
-        self.tree.texts.get(&text_ref).map(|t| t.text.as_str()).unwrap_or("")
+        self.bundle_of(index).map(|t| t.text.as_str()).unwrap_or("")
     }
     fn tag(&self, index: usize) -> &'a str {
         self.tree.slots[index].as_ref().map(|n| n.tag.as_str()).unwrap_or("")
@@ -692,20 +775,16 @@ impl<'a> LayoutSource<'a> for AuditSource<'a> {
         self.tree.slots[index].as_ref().map(|n| n.transform_containing_block).unwrap_or(false)
     }
     fn text_metrics(&self, index: usize) -> Option<&'a TextMetrics> {
-        let text_ref = self.tree.slots[index].as_ref().map(|n| n.text_ref).unwrap_or(0);
-        self.tree.texts.get(&text_ref).and_then(|t| t.text_metrics.as_ref())
+        self.bundle_of(index).and_then(|t| t.text_metrics.as_ref())
     }
     fn font_metrics(&self, index: usize) -> Option<&'a FontMetrics> {
-        let text_ref = self.tree.slots[index].as_ref().map(|n| n.text_ref).unwrap_or(0);
-        self.tree.texts.get(&text_ref).and_then(|t| t.font_metrics.as_ref())
+        self.bundle_of(index).and_then(|t| t.font_metrics.as_ref())
     }
     fn inline(&self, index: usize) -> Option<&'a Vec<InlineEntry>> {
-        let text_ref = self.tree.slots[index].as_ref().map(|n| n.text_ref).unwrap_or(0);
-        self.tree.texts.get(&text_ref).and_then(|t| t.inline.as_ref())
+        self.bundle_of(index).and_then(|t| t.inline.as_ref())
     }
     fn metrics_rev(&self, index: usize) -> u32 {
-        let text_ref = self.tree.slots[index].as_ref().map(|n| n.text_ref).unwrap_or(0);
-        self.tree.texts.get(&text_ref).map(|t| t.metrics_rev).unwrap_or(0)
+        self.bundle_of(index).map(|t| t.metrics_rev).unwrap_or(0)
     }
     fn fixed_slots(&self) -> Option<&'a [usize]> {
         Some(self.tree.fixed_slots.as_slice())
@@ -835,14 +914,23 @@ fn decode_style_value(r: &mut ByteReader) -> Result<StyleRaw, ()> {
 }
 
 fn decode_style_value_arena(r: &mut ByteReader, arena: &mut String) -> Result<StyleRaw, ()> {
-    match r.u8()? {
+    let tag = r.u8()?;
+    if tag == 1 {
+        let text = r.string_ref()?;
+        let start = arena.len() as u32;
+        arena.push_str(text);
+        return Ok(StyleRaw::Span(start, text.len() as u32));
+    }
+    decode_style_value_arena_slow(tag, r)
+}
+
+/// M363: CSS values in the cold 241-node FULL stream are strings; the
+/// null/number/bool wire variants stay out of the hot decoder body.
+#[cold]
+#[inline(never)]
+fn decode_style_value_arena_slow(tag: u8, r: &mut ByteReader) -> Result<StyleRaw, ()> {
+    match tag {
         0 => Ok(StyleRaw::Null),
-        1 => {
-            let text = r.string_ref()?;
-            let start = arena.len() as u32;
-            arena.push_str(text);
-            Ok(StyleRaw::Span(start, text.len() as u32))
-        }
         2 => {
             let bits = r.u64le()?;
             let number = f64::from_bits(bits);
@@ -909,6 +997,25 @@ fn decode_style_typed(r: &mut ByteReader) -> Result<CompiledStyle, ()> {
         fields.push((index as u16, value));
     }
     let extra_count = r.count()?;
+    let extras: Vec<(Cow<'static, str>, StyleRaw)> = if extra_count == 0 {
+        Vec::new()
+    } else {
+        decode_style_extras(r, extra_count, &mut arena)?
+    };
+    let style = CompiledStyle::from_typed_entries(arena, fields, extras);
+    if wire_font_metrics_id != style.font_metrics_id() && !(wire_font_metrics_id == 0 && style.is_empty()) {
+        return Err(());
+    }
+    Ok(style)
+}
+
+#[cold]
+#[inline(never)]
+fn decode_style_extras(
+    r: &mut ByteReader,
+    extra_count: usize,
+    arena: &mut String,
+) -> Result<Vec<(Cow<'static, str>, StyleRaw)>, ()> {
     let mut extras: Vec<(Cow<'static, str>, StyleRaw)> = Vec::with_capacity(extra_count);
     let mut seen_extra: FxHashSet<String> = FxHashSet::with_capacity_and_hasher(extra_count, Default::default());
     for _ in 0..extra_count {
@@ -916,14 +1023,10 @@ fn decode_style_typed(r: &mut ByteReader) -> Result<CompiledStyle, ()> {
         if style_field_index(&key).is_some() || !seen_extra.insert(key.clone()) {
             return Err(());
         }
-        let value = decode_style_value_arena(r, &mut arena)?;
+        let value = decode_style_value_arena(r, arena)?;
         extras.push((Cow::Owned(key), value));
     }
-    let style = CompiledStyle::from_typed_entries(arena, fields, extras);
-    if wire_font_metrics_id != style.font_metrics_id() && !(wire_font_metrics_id == 0 && style.is_empty()) {
-        return Err(());
-    }
-    Ok(style)
+    Ok(extras)
 }
 
 fn read_font_metrics_from(r: &mut ByteReader) -> Result<FontMetrics, ()> {
@@ -1005,18 +1108,22 @@ fn decode_inline_entry(r: &mut ByteReader) -> Result<InlineEntry, ()> {
                 first_line,
             })
         }
-        1 => {
-            let node_id = r.varint()?;
-            if node_id == 0 || node_id == ROOT_SENTINEL {
-                return Err(());
-            }
-            let mut path = String::with_capacity(12);
-            path.push('n');
-            crate::style::push_u32_dec(&mut path, node_id);
-            Ok(InlineEntry::Element { path })
-        }
+        1 => decode_inline_element_entry(r),
         _ => Err(()),
     }
+}
+
+#[cold]
+#[inline(never)]
+fn decode_inline_element_entry(r: &mut ByteReader) -> Result<InlineEntry, ()> {
+    let node_id = r.varint()?;
+    if node_id == 0 || node_id == ROOT_SENTINEL {
+        return Err(());
+    }
+    let mut path = String::with_capacity(12);
+    path.push('n');
+    crate::style::push_u32_dec(&mut path, node_id);
+    Ok(InlineEntry::Element { path })
 }
 
 
@@ -1047,11 +1154,13 @@ fn decode_text_bundle(r: &mut ByteReader) -> Result<TextBundle, ()> {
 }
 
 thread_local! {
-    static INPUT_BUF: RefCell<Vec<u8>> = RefCell::new(Vec::new());
-    static STYLE_BUF: RefCell<Vec<u8>> = RefCell::new(Vec::new());
-    static AUX_BUF: RefCell<Vec<u8>> = RefCell::new(Vec::new());
-    static OUTPUT_BUF: RefCell<Vec<f32>> = RefCell::new(Vec::new());
-    static SESSIONS: RefCell<FxHashMap<u32, SessionTree>> = RefCell::new(FxHashMap::default());
+    // M363: const-initialized thread-locals skip the lazy-init branch and
+    // LazyStorage::initialize call sites in audit_step / the ABI exports.
+    static INPUT_BUF: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
+    static STYLE_BUF: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
+    static AUX_BUF: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
+    static OUTPUT_BUF: RefCell<Vec<f32>> = const { RefCell::new(Vec::new()) };
+    static SESSIONS: RefCell<FxHashMap<u32, SessionTree>> = const { RefCell::new(HashMap::with_hasher(std::hash::BuildHasherDefault::new())) };
     static STATUS: RefCell<u32> = const { RefCell::new(AUDIT_STATUS_OK) };
     static BOX_COUNT: RefCell<u32> = const { RefCell::new(0) };
     static INPUT_CAPACITY_CACHE: RefCell<u32> = const { RefCell::new(0) };
@@ -1449,11 +1558,7 @@ fn register_styles(session: &mut SessionTree, style_bytes: &[u8]) -> Result<(), 
             return Err(AUDIT_STATUS_PROTOCOL_ERROR);
         }
         match session.style_ids.get(&style_id).copied() {
-            Some(existing_idx) => {
-                if session.styles[existing_idx] != style {
-                    return Err(AUDIT_STATUS_PROTOCOL_ERROR);
-                }
-            }
+            Some(existing_idx) => check_duplicate_style(session, existing_idx, style)?,
             None => {
                 let idx = session.styles.len();
                 session.styles.push(style);
@@ -1461,6 +1566,15 @@ fn register_styles(session: &mut SessionTree, style_bytes: &[u8]) -> Result<(), 
             }
         }
         pos += record_len;
+    }
+    Ok(())
+}
+
+#[cold]
+#[inline(never)]
+fn check_duplicate_style(session: &SessionTree, existing_idx: usize, style: CompiledStyle) -> Result<(), u32> {
+    if session.styles[existing_idx] != style {
+        return Err(AUDIT_STATUS_PROTOCOL_ERROR);
     }
     Ok(())
 }
@@ -1838,7 +1952,6 @@ fn build_full_session(
     session.roots.clear();
     session.fixed_slots.clear();
     session.texts.clear();
-    session.text_refs.clear();
     session.text_ref_counts.clear();
     session.free_text_refs.clear();
     session.next_text_ref = 0;
@@ -1853,18 +1966,22 @@ fn build_full_session(
     session.slots.reserve(count);
     session.id_to_slot.reserve(count);
     session.texts.reserve(count);
-    session.text_refs.reserve(count);
     session.text_ref_counts.reserve(count);
     session.live_slots.reserve(count);
 
+    let mut parent_of: Vec<u32> = vec![u32::MAX; count];
     for i in 0..count {
         let rec = RecordView { buf: input_bytes, base: i * AUDIT_NODE_STRIDE as usize, aux: aux_bytes };
         let node_id = rec.u32_field(AUDIT_NODE_OFF_NODE_ID);
         if node_id == 0 || node_id == ROOT_SENTINEL || session.id_to_slot.contains_key(&node_id) {
             return Err(());
         }
-        if rec.i32_field(AUDIT_NODE_OFF_PARENT_LOCAL) < -1 {
+        let parent_local = rec.i32_field(AUDIT_NODE_OFF_PARENT_LOCAL);
+        if parent_local < -1 {
             return Err(());
+        }
+        if parent_local >= 0 {
+            parent_of[i] = parent_local as u32;
         }
         let style_id = rec.u32_field(AUDIT_NODE_OFF_STYLE_ID);
         let style_idx = *session.style_ids.get(&style_id).ok_or(())?;
@@ -1890,50 +2007,27 @@ fn build_full_session(
         session.id_to_slot.insert(node_id, slot);
     }
 
-    let mut children_map: FxHashMap<usize, Vec<usize>> = FxHashMap::with_capacity_and_hasher(count, Default::default());
+    // Validate every parent chain terminates at a root (and reject cycles).
+    // Each record contributes exactly one parent, so reachability from the
+    // roots is equivalent to each chain reaching a root; this replaces the
+    // transient children_map hash map and its per-parent Vec allocations.
+    // parent_of is already recorded by the first pass (u32::MAX == root).
     let mut roots_local: Vec<usize> = Vec::new();
     for i in 0..count {
-        let base = i * AUDIT_NODE_STRIDE as usize;
-        let rec = RecordView { buf: input_bytes, base, aux: aux_bytes };
-        let slot = i;
-        let parent_local = rec.i32_field(AUDIT_NODE_OFF_PARENT_LOCAL);
-        if parent_local == AUDIT_ROOT_LOCAL {
-            roots_local.push(slot);
-        } else {
-            if parent_local < 0 || parent_local as usize >= count || parent_local as usize == i {
-                return Err(());
-            }
-            children_map.entry(parent_local as usize).or_default().push(slot);
-        }
-    }
-
-    let mut visited = vec![false; count];
-    let mut stack: Vec<usize> = roots_local.iter().rev().copied().collect();
-    while let Some(current) = stack.pop() {
-        if visited[current] {
+        let parent = parent_of[i];
+        if parent == u32::MAX {
+            roots_local.push(i);
+        } else if parent as usize >= count || parent as usize == i {
             return Err(());
         }
-        visited[current] = true;
-        if let Some(kids) = children_map.get(&current) {
-            for &kid in kids.iter().rev() {
-                stack.push(kid);
-            }
-        }
     }
-    if visited.iter().any(|v| !*v) {
-        return Err(());
-    }
+    validate_parent_chains(&parent_of)?;
 
-    let mut roots_sorted = roots_local.clone();
-    let root_count = roots_sorted.len();
-    if root_count > LOCAL_SORT_INSERTION_MAX {
-        stable_sort_roots_large(input_bytes, &mut roots_sorted);
-    } else if root_count > 1 {
-        stable_sort_roots_small(input_bytes, &mut roots_sorted);
-    }
-    for (position, &slot) in roots_sorted.iter().enumerate() {
+    if roots_local.len() > 1 {
+        assign_sorted_roots_cold(session, input_bytes, &roots_local);
+    } else if let Some(&slot) = roots_local.first() {
         if let Some(node) = session.slots[slot].as_mut() {
-            node.order = position as u32;
+            node.order = 0;
             node.parent = None;
         }
         session.roots.push(slot);
@@ -1946,9 +2040,9 @@ fn build_full_session(
             return Err(());
         }
         let tag = rec.tag()?;
-        let parent_local = rec.i32_field(AUDIT_NODE_OFF_PARENT_LOCAL);
-        if parent_local >= 0 {
-            let parent_slot = parent_local as usize;
+        let parent = parent_of[i];
+        if parent != u32::MAX {
+            let parent_slot = parent as usize;
             let node_order = rec.u32_field(AUDIT_NODE_OFF_ORDER);
             session.slots[i].as_mut().unwrap().parent = Some(parent_slot);
             session.slots[parent_slot].as_mut().unwrap().children.push(i);
@@ -1963,19 +2057,14 @@ fn build_full_session(
         } else {
             None
         };
-        if let Some(bundle) = bundle {
-            let text_ref = session.alloc_text_ref(bundle);
-            session.slots[i].as_mut().unwrap().text_ref = text_ref;
-        } else {
-            let text_ref = session.alloc_text_ref(TextBundle::default());
-            session.slots[i].as_mut().unwrap().text_ref = text_ref;
-        }
+        let text_ref = match bundle {
+            Some(bundle) => session.alloc_text_ref(bundle),
+            None => alloc_default_text_ref_cold(&mut *session),
+        };
+        session.slots[i].as_mut().unwrap().text_ref = text_ref;
 
         if flags & AUDIT_NODE_FLAG_FIRST_LINE != 0 {
-            let fsid = rec.u32_field(AUDIT_NODE_OFF_FIRST_STYLE_ID);
-            let fs_idx = *session.style_ids.get(&fsid).ok_or(())?;
-            let fm = rec.font_metrics_at_aux(AUDIT_NODE_FLAG_HAS_FIRST_FONT_METRICS, rec.u32_field(AUDIT_NODE_OFF_AUX_OFFSET) as usize + 0)?;
-            session.slots[i].as_mut().unwrap().first_line = Some(FirstLineRef { style_idx: fs_idx, font_metrics: fm });
+            assign_full_first_line_cold(&mut *session, i, &rec)?;
         }
     }
 
@@ -1990,6 +2079,77 @@ fn build_full_session(
     }
     session.awaiting_full = false;
 
+    Ok(())
+}
+
+/// M363: parent-chain validation replacing the transient children_map DFS
+/// (same acceptance set: every node reaches a root and no parent cycle exists;
+/// each record carries a single parent so duplicate visits cannot occur).
+fn validate_parent_chains(parent_of: &[u32]) -> Result<(), ()> {
+    let mut state = vec![0u8; parent_of.len()];
+    for start in 0..parent_of.len() {
+        if state[start] == 2 {
+            continue;
+        }
+        let mut cur = start;
+        loop {
+            if state[cur] == 2 {
+                break;
+            }
+            if state[cur] == 1 {
+                return Err(());
+            }
+            state[cur] = 1;
+            let parent = parent_of[cur];
+            if parent == u32::MAX {
+                break;
+            }
+            cur = parent as usize;
+        }
+        let mut cur = start;
+        while state[cur] == 1 {
+            state[cur] = 2;
+            let parent = parent_of[cur];
+            if parent == u32::MAX {
+                break;
+            }
+            cur = parent as usize;
+        }
+    }
+    Ok(())
+}
+
+#[cold]
+#[inline(never)]
+fn assign_sorted_roots_cold(session: &mut SessionTree, input_bytes: &[u8], roots_local: &[usize]) {
+    let mut roots_sorted = roots_local.to_vec();
+    if roots_sorted.len() > LOCAL_SORT_INSERTION_MAX {
+        stable_sort_roots_large(input_bytes, &mut roots_sorted);
+    } else {
+        stable_sort_roots_small(input_bytes, &mut roots_sorted);
+    }
+    for (position, &slot) in roots_sorted.iter().enumerate() {
+        if let Some(node) = session.slots[slot].as_mut() {
+            node.order = position as u32;
+            node.parent = None;
+        }
+        session.roots.push(slot);
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn alloc_default_text_ref_cold(session: &mut SessionTree) -> u32 {
+    session.alloc_text_ref(TextBundle::default())
+}
+
+#[cold]
+#[inline(never)]
+fn assign_full_first_line_cold(session: &mut SessionTree, index: usize, rec: &RecordView) -> Result<(), ()> {
+    let fsid = rec.u32_field(AUDIT_NODE_OFF_FIRST_STYLE_ID);
+    let fs_idx = *session.style_ids.get(&fsid).ok_or(())?;
+    let fm = rec.font_metrics_at_aux(AUDIT_NODE_FLAG_HAS_FIRST_FONT_METRICS, rec.u32_field(AUDIT_NODE_OFF_AUX_OFFSET) as usize + 0)?;
+    session.slots[index].as_mut().unwrap().first_line = Some(FirstLineRef { style_idx: fs_idx, font_metrics: fm });
     Ok(())
 }
 
@@ -3761,5 +3921,225 @@ mod tests {
             assert_eq!(got_orders, expected_positions, "root node.order must be sorted position at root_count={}", root_count);
             audit_session_free(sid3);
         }
+    }
+
+    fn reference_parent_chain_ok(parent_of: &[u32]) -> bool {
+        let n = parent_of.len();
+        let mut children: Vec<Vec<usize>> = vec![Vec::new(); n];
+        let mut roots: Vec<usize> = Vec::new();
+        for i in 0..n {
+            let p = parent_of[i];
+            if p == u32::MAX {
+                roots.push(i);
+            } else {
+                let p = p as usize;
+                if p >= n || p == i {
+                    return false;
+                }
+                children[p].push(i);
+            }
+        }
+        let mut visited = vec![false; n];
+        let mut stack: Vec<usize> = roots.iter().rev().copied().collect();
+        while let Some(current) = stack.pop() {
+            if visited[current] {
+                return false;
+            }
+            visited[current] = true;
+            for &kid in children[current].iter().rev() {
+                stack.push(kid);
+            }
+        }
+        visited.iter().all(|&v| v)
+    }
+
+    #[test]
+    fn m363_validate_parent_chains_matches_reference_reachability() {
+        for n in 1..=4usize {
+            let choices = n + 1;
+            let total = choices.pow(n as u32);
+            for mut code in 0..total {
+                let mut parent_of = Vec::with_capacity(n);
+                for _ in 0..n {
+                    let choice = code % choices;
+                    code /= choices;
+                    parent_of.push(if choice == n { u32::MAX } else { choice as u32 });
+                }
+                let expected = reference_parent_chain_ok(&parent_of);
+                let actual = validate_parent_chains(&parent_of).is_ok();
+                assert_eq!(actual, expected, "parent-chain mismatch for {:?}", parent_of);
+            }
+        }
+        assert!(validate_parent_chains(&[u32::MAX, 0, 1, 2]).is_ok());
+        assert!(validate_parent_chains(&[u32::MAX, u32::MAX, 0, 1]).is_ok());
+        assert!(validate_parent_chains(&[1, 0]).is_err());
+        assert!(validate_parent_chains(&[u32::MAX, 2, 1]).is_err());
+        assert!(validate_parent_chains(&[0]).is_err());
+    }
+
+    #[test]
+    fn m363_large_child_sort_boundaries_match_std_stable_order() {
+        let styles = typed_style_blob(&[
+            (1, &[("display", "block"), ("width", "100px")]),
+            (2, &[("display", "block"), ("width", "100px"), ("height", "10px")]),
+        ]);
+        for (index, child_count) in [32u32, 33, 64, 96, 129].iter().enumerate() {
+            let mut specs: Vec<NodeSpec> = Vec::new();
+            specs.push(NodeSpec { id: 1, parent_local: -1, style_id: 1, flags: 0, order: 0, text: None, advances: None, font_metrics: None, width: None });
+            let mut pairs: Vec<(u32, u32)> = Vec::new();
+            for i in 0..*child_count {
+                let id = 1000 + ((i * 29 + 11) % *child_count);
+                let order = (i * 17 + 5) % 5;
+                pairs.push((id, order));
+                specs.push(NodeSpec { id, parent_local: 0, style_id: 2, flags: 0, order, text: None, advances: None, font_metrics: None, width: None });
+            }
+            let (input, aux) = encode_nodes(&specs);
+            let sid = 88900u32 + index as u32;
+            assert_eq!(
+                local_step_for_tests(sid, AUDIT_STEP_FULL, specs.len() as u32, 100.0, 4000.0, &input, &styles, &aux),
+                AUDIT_STATUS_OK
+            );
+            let map = row_map();
+            let mut expected = pairs.clone();
+            expected.sort_by_key(|&(id, order)| (order, id));
+            for (rank, (id, _)) in expected.iter().enumerate() {
+                let row = &map[id];
+                assert_eq!(row[AUDIT_OUT_Y], (rank as f32) * 10.0, "children={} node {} rank {}", child_count, id, rank);
+                assert_eq!(row[AUDIT_OUT_H], 10.0);
+            }
+            audit_session_free(sid);
+        }
+    }
+
+    #[test]
+    fn m363_sort_live_indices_matches_sorted_permutation_and_dirty_flush() {
+        for n in [0usize, 1, 2, 5, 16, 32, 33, 47, 64, 65, 193] {
+            let mut items: Vec<usize> = (0..n).collect();
+            if n > 2 {
+                items.rotate_left(n / 3);
+                items.reverse();
+                for i in (0..n.saturating_sub(1)).step_by(2) {
+                    items.swap(i, i + 1);
+                }
+            }
+            let mut expected = items.clone();
+            expected.sort_unstable();
+            sort_live_indices(&mut items);
+            assert_eq!(items, expected, "sort_live_indices mismatch at n={}", n);
+        }
+        let mut tree = SessionTree::new();
+        for i in 0..40usize {
+            tree.slots.push(m337_sort_slot((i * 7) as u32, 100 + i as u32));
+            tree.live_slots.push(i);
+        }
+        tree.live_slots.reverse();
+        tree.live_slots.rotate_left(13);
+        tree.live_order_dirty = true;
+        let expected: Vec<usize> = (0..40usize).collect();
+        assert_eq!(tree.sorted_live_slots(), expected.as_slice());
+        assert!(!tree.live_order_dirty);
+    }
+
+    #[test]
+    fn m363_decode_style_cold_paths_keep_wire_contract() {
+        let mut arena = String::new();
+        fn dec(bytes: &[u8], arena: &mut String) -> Result<StyleRaw, ()> {
+            decode_style_value_arena(&mut ByteReader::new(bytes), arena)
+        }
+        assert!(matches!(dec(&[0], &mut arena), Ok(StyleRaw::Null)));
+        assert!(matches!(dec(&[1, 3, b'a', b'b', b'c'], &mut arena), Ok(StyleRaw::Span(0, 3))));
+        assert!(matches!(dec(&[1, 2, b'h', b'i'], &mut arena), Ok(StyleRaw::Span(3, 2))));
+        let mut num = vec![2];
+        num.extend_from_slice(&1.5f64.to_le_bytes());
+        assert!(matches!(dec(&num, &mut arena), Ok(StyleRaw::Num(v)) if v == 1.5));
+        let mut inf = vec![2];
+        inf.extend_from_slice(&f64::INFINITY.to_le_bytes());
+        assert!(dec(&inf, &mut arena).is_err());
+        assert!(matches!(dec(&[3, 1], &mut arena), Ok(StyleRaw::Bool(true))));
+        assert!(matches!(dec(&[3, 0], &mut arena), Ok(StyleRaw::Bool(false))));
+        assert!(dec(&[3, 2], &mut arena).is_err());
+        assert!(dec(&[4], &mut arena).is_err());
+
+        fn push_str(out: &mut Vec<u8>, text: &str) {
+            write_varint(out, text.len() as u32);
+            out.extend_from_slice(text.as_bytes());
+        }
+        let mut raw = Vec::new();
+        push_str(&mut raw, "foo");
+        write_style_value(&mut raw, "bar");
+        push_str(&mut raw, "baz");
+        raw.push(2);
+        raw.extend_from_slice(&2.5f64.to_le_bytes());
+        assert!(style_field_index("foo").is_none(), "foo must be unknown field");
+        assert!(style_field_index("baz").is_none(), "baz must be unknown field");
+        let mut reader = ByteReader::new(&raw);
+        let extras = decode_style_extras(&mut reader, 2, &mut arena).unwrap();
+        assert_eq!(extras.len(), 2);
+        assert_eq!(extras[0].0.as_ref(), "foo");
+        assert!(extras[0].1 == StyleRaw::Span(5, 3));
+        assert_eq!(extras[1].0.as_ref(), "baz");
+        assert!(matches!(extras[1].1, StyleRaw::Num(v) if v == 2.5));
+
+        let mut known = Vec::new();
+        push_str(&mut known, "display");
+        write_style_value(&mut known, "block");
+        assert!(decode_style_extras(&mut ByteReader::new(&known), 1, &mut arena).is_err());
+
+        let mut dup = Vec::new();
+        push_str(&mut dup, "foo");
+        write_style_value(&mut dup, "a");
+        push_str(&mut dup, "foo");
+        write_style_value(&mut dup, "b");
+        assert!(decode_style_extras(&mut ByteReader::new(&dup), 2, &mut arena).is_err());
+
+        let mut session = SessionTree::new();
+        let styles = typed_style_blob(&[(1, &[("display", "block"), ("width", "10px")])]);
+        assert!(register_styles(&mut session, &styles).is_ok());
+        let existing = session.styles[0].clone();
+        assert!(check_duplicate_style(&session, 0, existing).is_ok());
+        let different = CompiledStyle::from_typed_entries(String::new(), Vec::new(), Vec::new());
+        assert!(check_duplicate_style(&session, 0, different).is_err());
+    }
+
+    #[test]
+    fn m363_build_full_cold_default_text_and_first_line_paths() {
+        let styles = typed_style_blob(&[
+            (1, &[("display", "block"), ("width", "100px")]),
+            (2, &[("display", "block"), ("width", "100px"), ("height", "10px")]),
+        ]);
+        let (input, aux) = encode_nodes(&[
+            NodeSpec { id: 1, parent_local: -1, style_id: 1, flags: 0, order: 0, text: None, advances: None, font_metrics: None, width: None },
+            NodeSpec { id: 2, parent_local: 0, style_id: 2, flags: 0, order: 0, text: None, advances: None, font_metrics: None, width: None },
+        ]);
+        let sid = 88950u32;
+        assert_eq!(local_step_for_tests(sid, AUDIT_STEP_FULL, 2, 100.0, 100.0, &input, &styles, &aux), AUDIT_STATUS_OK);
+        assert_eq!(audit_box_count(), 2);
+        assert_eq!(audit_debug_text_count(sid), 2, "plain FULL allocates default bundle per node");
+        audit_session_free(sid);
+
+        let mut input2 = input.clone();
+        let mut aux2 = aux.clone();
+        let fm_off = aux2.len();
+        write_font_metrics_bytes(&mut aux2, 14.0, 4.0);
+        let base = AUDIT_NODE_STRIDE as usize;
+        put_u32(&mut input2, base + AUDIT_NODE_OFF_FLAGS as usize, AUDIT_NODE_FLAG_FIRST_LINE | AUDIT_NODE_FLAG_HAS_FIRST_FONT_METRICS);
+        put_u32(&mut input2, base + AUDIT_NODE_OFF_FIRST_STYLE_ID as usize, 1);
+        put_u32(&mut input2, base + AUDIT_NODE_OFF_AUX_OFFSET as usize, fm_off as u32);
+        let sid2 = 88951u32;
+        assert_eq!(local_step_for_tests(sid2, AUDIT_STEP_FULL, 2, 100.0, 100.0, &input2, &styles, &aux2), AUDIT_STATUS_OK);
+        let has_first = SESSIONS.with(|s| {
+            let borrowed = s.borrow();
+            let tree = borrowed.get(&sid2).unwrap();
+            tree.slots[1].as_ref().unwrap().first_line.is_some()
+        });
+        assert!(has_first, "FIRST_LINE cold path must populate first_line");
+        audit_session_free(sid2);
+
+        let mut input3 = input2.clone();
+        put_u32(&mut input3, base + AUDIT_NODE_OFF_FIRST_STYLE_ID as usize, 999);
+        let sid3 = 88952u32;
+        assert_eq!(local_step_for_tests(sid3, AUDIT_STEP_FULL, 2, 100.0, 100.0, &input3, &styles, &aux2), AUDIT_STATUS_PROTOCOL_ERROR);
+        assert_eq!(audit_box_count(), 0);
+        audit_session_free(sid3);
     }
 }
