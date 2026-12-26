@@ -25,27 +25,28 @@ fn checksum(data: &[u8]) -> u32 {
 fn build_cmap_format4_subtable() -> Vec<u8> {
     let mut sub = Vec::new();
     push_u16(&mut sub, 4); // format
-    push_u16(&mut sub, 56); // length (14 header + 5*4 arrays + 2 reservedPad)
+    push_u16(&mut sub, 64); // length (14 header + 6*4 arrays + 2 reservedPad)
     push_u16(&mut sub, 0); // language
-    push_u16(&mut sub, 10); // segCountX2 (5 segments incl. sentinel)
+    push_u16(&mut sub, 12); // segCountX2 (6 segments incl. sentinel)
     push_u16(&mut sub, 8); // searchRange
     push_u16(&mut sub, 2); // entrySelector
-    push_u16(&mut sub, 2); // rangeShift
+    push_u16(&mut sub, 4); // rangeShift
 
-    for end in [65u16, 86, 0x4E00, 0x4E2D, 0xFFFF] {
+    for end in [65u16, 86, 0x4E00, 0x4E01, 0x4E2D, 0xFFFF] {
         push_u16(&mut sub, end);
     }
     push_u16(&mut sub, 0); // reservedPad
-    for start in [65u16, 86, 0x4E00, 0x4E2D, 0xFFFF] {
+    for start in [65u16, 86, 0x4E00, 0x4E01, 0x4E2D, 0xFFFF] {
         push_u16(&mut sub, start);
     }
-    for delta in [-64i16, -84, -19965, -20010, 1] {
+    // U+4E00(19968) maps to glyph 3, U+4E01(19969) wraps to glyph 0 (-19969), U+4E2D(20013) to 3.
+    for delta in [-64i16, -84, -19965, -19969, -20010, 1] {
         push_i16(&mut sub, delta);
     }
-    for _ in 0..5 {
+    for _ in 0..6 {
         push_u16(&mut sub, 0); // idRangeOffset
     }
-    assert_eq!(sub.len(), 56);
+    assert_eq!(sub.len(), 64);
     sub
 }
 
@@ -597,6 +598,70 @@ pub fn build_minimal_ttf_with_cmap_format(format: u16) -> Vec<u8> {
         (*b"maxp", build_maxp(4)),
     ];
     build_sfnt_with_tables(tables, 0)
+}
+
+fn build_glyf_and_loca(num_glyphs: u16, boxes: &[(u16, [i16; 4])]) -> (Vec<u8>, Vec<u8>) {
+    let mut glyf = Vec::new();
+    let mut loca = Vec::new();
+    for gid in 0..num_glyphs {
+        push_u16(&mut loca, (glyf.len() / 2) as u16);
+        let Some((_, [x_min, y_min, x_max, y_max])) = boxes.iter().find(|(g, _)| *g == gid) else {
+            continue;
+        };
+        let start = glyf.len();
+        push_i16(&mut glyf, 1); // numberOfContours: one rectangle contour
+        push_i16(&mut glyf, *x_min);
+        push_i16(&mut glyf, *y_min);
+        push_i16(&mut glyf, *x_max);
+        push_i16(&mut glyf, *y_max);
+        push_u16(&mut glyf, 3); // endPtsOfContours[0] = 3 (four points)
+        push_u16(&mut glyf, 0); // instructionLength
+        for _ in 0..4 {
+            glyf.push(0x01); // on-curve point, 16-bit signed coordinate deltas
+        }
+        let dx = x_max.wrapping_sub(*x_min);
+        for delta in [*x_min, dx, 0, x_min.wrapping_sub(*x_max)] {
+            push_i16(&mut glyf, delta);
+        }
+        let dy = y_max.wrapping_sub(*y_min);
+        for delta in [*y_min, 0, dy, 0] {
+            push_i16(&mut glyf, delta);
+        }
+        assert_eq!(glyf.len() - start, 34);
+    }
+    push_u16(&mut loca, (glyf.len() / 2) as u16);
+    (glyf, loca)
+}
+
+/// Minimal TTF whose `glyf`/`loca` tables carry a rectangular outline per listed
+/// `(glyph_id, [x_min, y_min, x_max, y_max])` entry; unlisted glyphs stay empty.
+pub fn build_minimal_ttf_with_glyph_boxes(boxes: &[(u16, [i16; 4])]) -> Vec<u8> {
+    let (glyf, loca) = build_glyf_and_loca(4, boxes);
+    let tables = vec![
+        (*b"cmap", build_cmap_format4()),
+        (*b"glyf", glyf),
+        (*b"head", build_head(1000)),
+        (*b"hhea", build_hhea(800, -200, 0, 4)),
+        (*b"hmtx", build_hmtx()),
+        (*b"loca", loca),
+        (*b"maxp", build_maxp(4)),
+        (*b"kern", build_kern_format0()),
+    ];
+    build_sfnt_with_tables(tables, 0)
+}
+
+/// Outlined fixture: glyph 1 ('A') spans negative and positive x/y, glyph 2 ('V') sits in the
+/// positive quadrant, glyph 3 (CJK) carries a full-em box with a negative descender. Glyph 0
+/// (`.notdef`) also carries an outline so the `GlyphId(0)` regression is observable: pre-fix,
+/// `U+FFFF` (sentinel) and `U+4E01` (format-4 segment whose delta wraps to glyph 0) returned
+/// status 0 with this box; post-fix both report NoGlyph.
+pub fn build_minimal_ttf_with_outlines() -> Vec<u8> {
+    build_minimal_ttf_with_glyph_boxes(&[
+        (0, [100, 200, 300, 400]),
+        (1, [-20, -10, 580, 720]),
+        (2, [10, 0, 600, 700]),
+        (3, [0, -120, 1000, 880]),
+    ])
 }
 
 fn build_minimal_ttc_from_faces(face0: &[u8], face1: &[u8]) -> Vec<u8> {

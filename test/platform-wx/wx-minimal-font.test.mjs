@@ -309,7 +309,7 @@ test('M478 --probe-font conflicts with --font, rejects unknown variants and path
   });
 });
 
-test('M478 CLI --probe-font minimal: synthetic dual-wasm engine-bundle package gate PASS, main ~1.760 MB, ~1.046 MB below host arial.ttf', () => {
+test('M478 CLI --probe-font minimal: synthetic dual-wasm engine-bundle package gate PASS, main ~1.810 MB, ~1.046 MB below host arial.ttf', () => {
   withTempDir('audit-wx-probe-minimal-font-budget-', (tmp) => {
     const outAbs = path.join(tmp, 'out', 'cli-probe');
     const chunks = [];
@@ -337,11 +337,12 @@ test('M478 CLI --probe-font minimal: synthetic dual-wasm engine-bundle package g
     const totalBytes = Number(m[2]);
     assert.ok(mainBytes > 0 && totalBytes > mainBytes);
     assert.ok(mainBytes < MAIN_PACKAGE_WARNING_BYTES, `probe-font package main ${mainBytes} B must stay under the 3.8 MiB warning line`);
-    // 实测口径（M475 默认开启 engine bundle 空白压缩后）：双 wasm + 默认 minified engine bundle
-    // + 400 B 生成字体，main 1,760,165 B（约 1.76 MB）；同口径 host arial.ttf 臂同样被压缩，
-    // main 2,805,719 B（约 2.81 MB），差值仍约 1.046 MB。窗口围绕 1.76 MB 收紧，未压缩
-    // 回归（约 2.33 MB）或 bundle 意外膨胀/缩水都会变红。
-    assert.ok(mainBytes > 1_750_000 && mainBytes < 1_775_000, `main ${mainBytes} B should sit around 1.760 MB`);
+    // 实测口径（M525 glyph bbox 导出后：font shaper wasm 120,583 -> 166,380 B，+45,797 B
+    // （R1 的 GlyphId(0) 过滤再 +8 B）；M475 默认开启 engine bundle 空白压缩）：
+    // 双 wasm + 默认 minified engine bundle + 400 B 生成字体，main 约 1,810,515 B
+    // （约 1.81 MB）；同口径 host arial.ttf 臂同样被压缩，差值仍约 1.046 MB。
+    // 窗口围绕 1.81 MB 收紧，未压缩回归（约 2.33 MB）或 bundle 意外膨胀/缩水都会变红。
+    assert.ok(mainBytes > 1_800_000 && mainBytes < 1_825_000, `main ${mainBytes} B should sit around 1.810 MB`);
     assert.equal(fs.readFileSync(path.join(outAbs, 'fonts', 'minimal.ttf')).byteLength, 400);
     assert.ok(fs.existsSync(path.join(outAbs, 'shared', 'audit-engine.js')));
     assert.ok(fs.existsSync(path.join(outAbs, 'audit_layout_kernel.wasm')));

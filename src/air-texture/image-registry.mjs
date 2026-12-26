@@ -1,0 +1,226 @@
+// Image resource registry with decode dedup, promise caching and texture lifetime.
+// Pure JS, host-agnostic: all decode and GL work goes through injected dependencies.
+
+function isObjectLike(value) {
+  return value !== null && (typeof value === 'object' || typeof value === 'function');
+}
+
+function buildTextureOptions(entry, decoded) {
+  const opts = {};
+  let source;
+  let data;
+
+  if (decoded !== undefined && decoded !== null) {
+    if (!isObjectLike(decoded) && !ArrayBuffer.isView(decoded)) {
+      throw new TypeError('image-registry.load: decoder returned an invalid image result');
+    }
+    if (isObjectLike(decoded) && !ArrayBuffer.isView(decoded) && !(decoded instanceof ArrayBuffer)) {
+      if (decoded.image !== undefined && decoded.image !== null) {
+        source = decoded.image;
+      } else if (decoded.source !== undefined && decoded.source !== null) {
+        source = decoded.source;
+      } else if (decoded.data !== undefined && decoded.data !== null) {
+        data = decoded.data;
+      } else if (decoded.width !== undefined && decoded.height !== undefined) {
+        source = decoded;
+      }
+    } else {
+      data = decoded;
+    }
+  }
+
+  if (source === undefined && data === undefined && entry.source !== undefined) {
+    source = entry.source;
+  }
+
+  const width = (decoded && isObjectLike(decoded) && decoded.width !== undefined)
+    ? decoded.width
+    : entry.width;
+  const height = (decoded && isObjectLike(decoded) && decoded.height !== undefined)
+    ? decoded.height
+    : entry.height;
+
+  if (!Number.isInteger(width) || width <= 0 || !Number.isInteger(height) || height <= 0) {
+    throw new RangeError(`image-registry.load: invalid image dimensions ${String(width)}x${String(height)}`);
+  }
+
+  opts.width = width;
+  opts.height = height;
+  if (source !== undefined) {
+    opts.source = source;
+  } else if (data !== undefined) {
+    opts.data = data;
+  } else {
+    throw new Error('image-registry.load: decoded result has neither source/image nor data');
+  }
+
+  const format = (decoded && isObjectLike(decoded) && decoded.format !== undefined)
+    ? decoded.format
+    : entry.format;
+  if (format !== undefined) opts.format = format;
+  if (entry.filter !== undefined) opts.filter = entry.filter;
+  if (entry.wrap !== undefined) opts.wrap = entry.wrap;
+  return opts;
+}
+
+export function createImageRegistry(options = {}) {
+  if (!isObjectLike(options) || !isObjectLike(options.textureManager)
+    || typeof options.textureManager.createTexture !== 'function') {
+    throw new TypeError('createImageRegistry: options.textureManager with createTexture is required');
+  }
+  const decodeImageBytes = options.decodeImageBytes;
+  const textureManager = options.textureManager;
+
+  const resources = new Map();
+  let generation = 0;
+
+  function releaseTexture(texId) {
+    if (texId === undefined || texId === null) return;
+    if (typeof textureManager.release === 'function') {
+      textureManager.release(texId);
+    }
+  }
+
+  function registerResource(resourceId, descriptor) {
+    if (resourceId === undefined || resourceId === null || resourceId === '') {
+      throw new TypeError('registerResource: resourceId must be a non-empty string or number');
+    }
+    if (!isObjectLike(descriptor)) {
+      throw new TypeError('registerResource: descriptor must be { mime, bytes } or { source, width, height }');
+    }
+    const hasBytes = descriptor.bytes !== undefined && descriptor.bytes !== null;
+    const hasSource = descriptor.source !== undefined && descriptor.source !== null;
+    if (!hasBytes && !hasSource) {
+      throw new TypeError('registerResource: descriptor must provide bytes or source');
+    }
+
+    const prev = resources.get(resourceId);
+    if (prev && prev.texId !== undefined && prev.texId !== null) {
+      releaseTexture(prev.texId);
+      prev.texId = null;
+    }
+
+    const entry = {
+      resourceId,
+      mime: descriptor.mime,
+      bytes: hasBytes ? descriptor.bytes : undefined,
+      source: hasSource ? descriptor.source : undefined,
+      width: descriptor.width,
+      height: descriptor.height,
+      format: descriptor.format,
+      filter: descriptor.filter,
+      wrap: descriptor.wrap,
+      state: 'registered',
+      error: null,
+      texId: null,
+      promise: null,
+      generation,
+    };
+    resources.set(resourceId, entry);
+    return resourceId;
+  }
+
+  function startLoad(entry) {
+    const capturedGeneration = entry.generation;
+    const resourceId = entry.resourceId;
+
+    const run = async () => {
+      let texId = null;
+      try {
+        let decoded;
+        const useBytes = entry.bytes !== undefined;
+        if (useBytes) {
+          if (typeof decodeImageBytes !== 'function') {
+            throw new TypeError('image-registry.load: decodeImageBytes is required to load byte resources');
+          }
+          decoded = await decodeImageBytes(entry.bytes, entry.mime);
+        }
+
+        texId = textureManager.createTexture(buildTextureOptions(entry, decoded));
+
+        if (capturedGeneration !== generation || resources.get(resourceId) !== entry) {
+          releaseTexture(texId);
+          texId = null;
+          throw new Error(`image-registry.load: resource "${String(resourceId)}" was released or replaced while loading`);
+        }
+
+        entry.texId = texId;
+        entry.state = 'ready';
+        entry.error = null;
+        return texId;
+      } catch (err) {
+        if (texId !== null && texId !== undefined) {
+          releaseTexture(texId);
+          texId = null;
+        }
+        if (resources.get(resourceId) === entry) {
+          entry.state = 'error';
+          entry.error = err;
+        }
+        throw err;
+      }
+    };
+
+    entry.state = 'loading';
+    entry.promise = run();
+    entry.promise.catch(() => {});
+    return entry.promise;
+  }
+
+  function load(resourceId) {
+    const entry = resources.get(resourceId);
+    if (!entry) {
+      return Promise.reject(new Error(`image-registry.load: unregistered resource "${String(resourceId)}"`));
+    }
+    if (entry.promise) {
+      return entry.promise;
+    }
+    return startLoad(entry);
+  }
+
+  function release(resourceId) {
+    const entry = resources.get(resourceId);
+    if (!entry) return false;
+    if (entry.texId !== undefined && entry.texId !== null) {
+      releaseTexture(entry.texId);
+      entry.texId = null;
+    }
+    entry.generation += 1;
+    resources.delete(resourceId);
+    return true;
+  }
+
+  function releaseAll() {
+    generation += 1;
+    for (const entry of resources.values()) {
+      if (entry.texId !== undefined && entry.texId !== null) {
+        releaseTexture(entry.texId);
+        entry.texId = null;
+      }
+      entry.generation += 1;
+    }
+    resources.clear();
+  }
+
+  return {
+    registerResource,
+    load,
+    release,
+    releaseAll,
+    has(resourceId) {
+      return resources.has(resourceId);
+    },
+    get(resourceId) {
+      const entry = resources.get(resourceId);
+      return entry ? entry.texId : undefined;
+    },
+    getError(resourceId) {
+      const entry = resources.get(resourceId);
+      return entry ? entry.error : undefined;
+    },
+    getState(resourceId) {
+      const entry = resources.get(resourceId);
+      return entry ? entry.state : undefined;
+    },
+  };
+}

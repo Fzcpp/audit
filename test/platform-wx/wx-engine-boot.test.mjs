@@ -172,7 +172,7 @@ function isBootError(code, stage) {
     && e.ok === false;
 }
 
-test('M430 constants: export profiles 23/17, boundary flags, error codes and zero-template defaults', () => {
+test('M430 constants: export profiles 26/18, boundary flags, error codes and zero-template defaults', () => {
   assert.equal(WX_ENGINE_BOOT_SCHEMA_VERSION, 'audit-wx-engine-boot/1');
   assert.equal(WX_ENGINE_BOOT_EVIDENCE_LAYER, 'L1-static-host-shim');
   assert.equal(BOOT_PREWARM_LOG_PREFIX, '[audit-wx-engine]');
@@ -185,12 +185,12 @@ test('M430 constants: export profiles 23/17, boundary flags, error codes and zer
   });
   assert.ok(Object.isFrozen(BOOT_PREWARM_WASM_PATHS));
 
-  assert.equal(BOOT_PREWARM_EXPECTED_EXPORTS.layout, 23);
-  assert.equal(BOOT_PREWARM_EXPECTED_EXPORTS.font, 17);
+  assert.equal(BOOT_PREWARM_EXPECTED_EXPORTS.layout, 26);
+  assert.equal(BOOT_PREWARM_EXPECTED_EXPORTS.font, 18);
   assert.equal(BOOT_PREWARM_EXPECTED_EXPORTS.layout, WASM_EXPORT_PROFILES['audit-layout-kernel'].expectedExportCount);
   assert.equal(BOOT_PREWARM_EXPECTED_EXPORTS.font, WASM_EXPORT_PROFILES['audit-font-shaper'].expectedExportCount);
-  assert.equal(AUDIT_LAYOUT_KERNEL_EXPORTS.length, 23);
-  assert.equal(AUDIT_FONT_SHAPER_EXPORTS.length, 17);
+  assert.equal(AUDIT_LAYOUT_KERNEL_EXPORTS.length, 26);
+  assert.equal(AUDIT_FONT_SHAPER_EXPORTS.length, 18);
   assert.equal(AUDIT_LAYOUT_KERNEL_REQUIRED_EXPORTS.length, 17);
   assert.equal(AUDIT_FONT_SHAPER_REQUIRED_EXPORTS.length, 15);
 
@@ -256,14 +256,14 @@ test('M430 success path: dual wasm in order, export profiles, empty-descriptor p
   assert.ok(result.logLine.includes('moduleLoadMs=10'));
   assert.ok(result.logLine.endsWith('clock=injected'));
 
-  // 双 wasm 顺序与导出 profile 校验（23/17）。
+  // 双 wasm 顺序与导出 profile 校验（26/18）。
   assert.deepEqual(ctx.hostCalls.map(([p]) => p), ['audit_layout_kernel.wasm', 'audit_font_shaper.wasm']);
   assert.deepEqual(ctx.hostCalls.map(([, imp]) => imp), [{}, {}]);
   assert.equal(result.layout.path, 'audit_layout_kernel.wasm');
   assert.equal(result.layout.profile, 'audit-layout-kernel');
-  assert.equal(result.layout.expectedExportCount, 23);
+  assert.equal(result.layout.expectedExportCount, 26);
   assert.equal(result.layout.requiredExportCount, 17);
-  assert.equal(result.layout.exportCount, 23);
+  assert.equal(result.layout.exportCount, 26);
   assert.deepEqual([...result.layout.exportNames].sort(), [...AUDIT_LAYOUT_KERNEL_EXPORTS].sort());
   assert.equal(result.layout.mode, 'wx-path');
   assert.equal(result.layout.usedByteFallback, false);
@@ -274,9 +274,9 @@ test('M430 success path: dual wasm in order, export profiles, empty-descriptor p
 
   assert.equal(result.font.path, 'audit_font_shaper.wasm');
   assert.equal(result.font.profile, 'audit-font-shaper');
-  assert.equal(result.font.expectedExportCount, 17);
+  assert.equal(result.font.expectedExportCount, 18);
   assert.equal(result.font.requiredExportCount, 15);
-  assert.equal(result.font.exportCount, 17);
+  assert.equal(result.font.exportCount, 18);
   assert.deepEqual([...result.font.exportNames].sort(), [...AUDIT_FONT_SHAPER_EXPORTS].sort());
   assert.equal(result.font.mode, 'wx-path');
   assert.equal(result.font.usedByteFallback, false);
@@ -328,8 +328,8 @@ test('M430 success path: dual wasm in order, export profiles, empty-descriptor p
   assert.equal(result.metrics.kernelEmptyStepMs, 35);
   assert.equal(result.metrics.moduleLoadMs, 10);
   assert.equal(result.metrics.clock, 'injected');
-  assert.equal(result.metrics.layoutExportCount, 23);
-  assert.equal(result.metrics.fontExportCount, 17);
+  assert.equal(result.metrics.layoutExportCount, 26);
+  assert.equal(result.metrics.fontExportCount, 18);
   assert.equal(result.metrics.kernelFullSteps, 1);
   assert.equal(result.metrics.kernelBoxCount, 0);
   assert.equal(result.metrics.kernelSessionFreed, true);
@@ -554,9 +554,9 @@ test('M430 custom instantiate injection: validates exports and result shapes fai
   assert.equal(instantiateCalls[1][1].profile, 'audit-font-shaper');
   assert.equal(result.layout.mode, 'injected');
   assert.equal(result.layout.path, 'audit_layout_kernel.wasm');
-  assert.equal(result.layout.exportCount, 23);
+  assert.equal(result.layout.exportCount, 26);
   assert.equal(result.font.mode, 'injected');
-  assert.equal(result.font.exportCount, 17);
+  assert.equal(result.font.exportCount, 18);
   assert.equal(result.layoutExports, layoutExports);
   assert.equal(result.fontExports, fontExports);
 
@@ -1104,15 +1104,15 @@ test('M430 real Node prewarm: committed dist wasm pair via loader bytes fallback
   assert.equal(fallbackResult.layout.hostKind, 'webassembly');
   assert.equal(fallbackResult.layout.hostSource, 'WebAssembly');
   assert.match(fallbackResult.layout.fallbackReason, /only support file type/);
-  assert.equal(fallbackResult.layout.exportCount, 23);
-  assert.equal(fallbackResult.layout.expectedExportCount, 23);
+  assert.equal(fallbackResult.layout.exportCount, 26);
+  assert.equal(fallbackResult.layout.expectedExportCount, 26);
   assert.equal(fallbackResult.layout.requiredExportCount, 17);
   assert.deepEqual([...fallbackResult.layout.exportNames].sort(), [...AUDIT_LAYOUT_KERNEL_EXPORTS].sort());
   assert.equal(fallbackResult.font.mode, 'bytes-fallback');
   assert.equal(fallbackResult.font.usedByteFallback, true);
   assert.equal(fallbackResult.font.hostKind, 'webassembly');
-  assert.equal(fallbackResult.font.exportCount, 17);
-  assert.equal(fallbackResult.font.expectedExportCount, 17);
+  assert.equal(fallbackResult.font.exportCount, 18);
+  assert.equal(fallbackResult.font.expectedExportCount, 18);
   assert.equal(fallbackResult.font.requiredExportCount, 15);
   assert.deepEqual([...fallbackResult.font.exportNames].sort(), [...AUDIT_FONT_SHAPER_EXPORTS].sort());
 

@@ -2,7 +2,7 @@ use std::borrow::Cow;
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 
-use crate::input::{FirstLineText, FontMetrics, InlineEntry, TextMetrics, Viewport};
+use crate::input::{FirstLineText, FontMetrics, InlineEntry, LineBox, TextMetrics, Viewport};
 
 /// M285: cheap Fx-style hasher (multiply-rotate) replacing SipHash for the
 /// kernel's internal maps. This drops the SipHash13 code that the FULL first
@@ -172,6 +172,26 @@ pub const AUDIT_OUT_LINE_COUNT: usize = 11;
 
 pub const AUDIT_OUT_FLAG_RECT: u32 = 1;
 pub const AUDIT_OUT_FLAG_CONTENT: u32 = 2;
+
+// M522: per-line LineBox output (read-only side buffer, 8 f32 per line row):
+// [node_id, line_index, start_char, end_char, x, width, baseline_y, flags].
+// Rows follow box output slot order (live_slots ascending), then line_index
+// ascending within a node. x/width/baseline_y are global CSS px in the same
+// coordinate space as the box rect; start_char/end_char are character offsets
+// relative to node text (kernel LineBox convention). Flags: bit0 = first line
+// of the node (line_index == 0), bit1 = last line of the node.
+pub const AUDIT_LINE_STRIDE: u32 = 8;
+pub const AUDIT_LINE_NODE_ID: usize = 0;
+pub const AUDIT_LINE_INDEX: usize = 1;
+pub const AUDIT_LINE_START: usize = 2;
+pub const AUDIT_LINE_END: usize = 3;
+pub const AUDIT_LINE_X: usize = 4;
+pub const AUDIT_LINE_WIDTH: usize = 5;
+pub const AUDIT_LINE_BASELINE_Y: usize = 6;
+pub const AUDIT_LINE_FLAGS: usize = 7;
+
+pub const AUDIT_LINE_FLAG_FIRST: u32 = 1;
+pub const AUDIT_LINE_FLAG_LAST: u32 = 2;
 
 const ROOT_SENTINEL: u32 = 0xFFFF_FFFF;
 const STYLE_TYPED_MARKER: u8 = 0xFF;
@@ -527,7 +547,7 @@ impl SessionTree {
         self.live_slots.iter().all(|&slot| visited[slot])
     }
 
-    fn layout_and_write(&mut self, viewport: Viewport, _full: bool, output: &mut Vec<f32>) -> Result<(), ()> {
+    fn layout_and_write(&mut self, viewport: Viewport, _full: bool, output: &mut Vec<f32>, line_output: &mut Vec<f32>) -> Result<(), ()> {
         self.sorted_live_slots();
         let vp_key = (viewport.width.to_bits(), viewport.height.to_bits(), 0u32);
         if self.last_viewport != Some(vp_key) {
@@ -574,7 +594,8 @@ impl SessionTree {
 
         output.clear();
         output.reserve(self.live_slots.len() * AUDIT_OUTPUT_STRIDE as usize);
-        write_output_rows(&self.slots, &self.live_slots, &out_boxes, output);
+        line_output.clear();
+        write_output_rows(&self.slots, &self.live_slots, &out_boxes, output, line_output);
 
         dirty_slots.clear();
         self.dirty = dirty_slots;
@@ -664,6 +685,7 @@ fn write_output_rows(
     ordered: &[usize],
     out_boxes: &[Option<BoxRecord>],
     output: &mut Vec<f32>,
+    line_output: &mut Vec<f32>,
 ) {
     for &slot_index in ordered {
         let node_id = slots[slot_index].as_ref().map(|n| n.node_id).unwrap_or(0);
@@ -679,6 +701,39 @@ fn write_output_rows(
                 None => ([0.0; 4], [0.0; 4], 0.0, 0, 0u32),
             };
         push_box_row(output, node_id, rect, content, baseline, flags, lines_len);
+        if lines_len > 0 {
+            if let Some(record) = out_boxes.get(slot_index).and_then(|entry| entry.as_ref()) {
+                push_line_rows(line_output, node_id, &record.lines);
+            }
+        }
+    }
+}
+
+// M522: out-of-line so the text-free hot path only pays a zero-length branch;
+// rows are appended in (slot order, line_index) order while record.lines is
+// still alive (before recycle_frame_buffers returns the Vec to the pool).
+#[inline(never)]
+fn push_line_rows(line_output: &mut Vec<f32>, node_id: u32, lines: &[LineBox]) {
+    let last = lines.len() - 1;
+    for (line_index, line) in lines.iter().enumerate() {
+        let mut flags = 0u32;
+        if line_index == 0 {
+            flags |= AUDIT_LINE_FLAG_FIRST;
+        }
+        if line_index == last {
+            flags |= AUDIT_LINE_FLAG_LAST;
+        }
+        let row: [f32; AUDIT_LINE_STRIDE as usize] = [
+            node_id as f32,
+            line_index as f32,
+            line.start as f32,
+            line.end as f32,
+            line.x,
+            line.width,
+            line.baseline,
+            flags as f32,
+        ];
+        line_output.extend_from_slice(&row);
     }
 }
 
@@ -1226,6 +1281,7 @@ thread_local! {
     static STYLE_BUF: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
     static AUX_BUF: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
     static OUTPUT_BUF: RefCell<Vec<f32>> = const { RefCell::new(Vec::new()) };
+    static LINE_OUTPUT_BUF: RefCell<Vec<f32>> = const { RefCell::new(Vec::new()) };
     static SESSIONS: RefCell<FxHashMap<u32, SessionTree>> = const { RefCell::new(HashMap::with_hasher(std::hash::BuildHasherDefault::new())) };
     static STATUS: RefCell<u32> = const { RefCell::new(AUDIT_STATUS_OK) };
     static BOX_COUNT: RefCell<u32> = const { RefCell::new(0) };
@@ -1318,6 +1374,21 @@ pub extern "C" fn audit_output_ptr() -> *mut f32 {
 #[no_mangle]
 pub extern "C" fn audit_output_stride() -> u32 {
     AUDIT_OUTPUT_STRIDE
+}
+
+#[no_mangle]
+pub extern "C" fn audit_line_output_ptr() -> *mut f32 {
+    LINE_OUTPUT_BUF.with(|cell| cell.borrow_mut().as_mut_ptr())
+}
+
+#[no_mangle]
+pub extern "C" fn audit_line_output_count() -> u32 {
+    LINE_OUTPUT_BUF.with(|cell| (cell.borrow().len() / AUDIT_LINE_STRIDE as usize) as u32)
+}
+
+#[no_mangle]
+pub extern "C" fn audit_line_output_stride() -> u32 {
+    AUDIT_LINE_STRIDE
 }
 
 #[no_mangle]
@@ -1690,6 +1761,7 @@ fn step_on_input(
     style_bytes: &[u8],
     aux_bytes: &[u8],
     output: &mut Vec<f32>,
+    line_output: &mut Vec<f32>,
 ) -> u32 {
     let viewport = Viewport { width: viewport_w, height: viewport_h };
     let required = (node_count as usize).saturating_mul(AUDIT_NODE_STRIDE as usize);
@@ -1706,7 +1778,7 @@ fn step_on_input(
         if let Err(code) = build_result {
             return store_failed_full(session_id, session, code);
         }
-        match session.layout_and_write(viewport, true, output) {
+        match session.layout_and_write(viewport, true, output, line_output) {
             Ok(()) => {
                 session.awaiting_full = false;
                 store_session(session_id, session);
@@ -1715,7 +1787,7 @@ fn step_on_input(
             Err(()) => store_failed_full(session_id, session, AUDIT_STATUS_PROTOCOL_ERROR),
         }
     } else if kind == AUDIT_STEP_DELTA {
-        apply_delta_isolated(session_id, node_count, viewport, input_bytes, style_bytes, aux_bytes, output)
+        apply_delta_isolated(session_id, node_count, viewport, input_bytes, style_bytes, aux_bytes, output, line_output)
     } else {
         AUDIT_STATUS_PROTOCOL_ERROR
     }
@@ -1741,6 +1813,7 @@ fn apply_delta_isolated(
     style_bytes: &[u8],
     aux_bytes: &[u8],
     output: &mut Vec<f32>,
+    line_output: &mut Vec<f32>,
 ) -> u32 {
     // In-place Delta with failure isolation: successful frames keep subtree_cache and cache_scratch
     // across frames for incremental cache hits. Any failure (including RESYNC and PROTOCOL_ERROR)
@@ -1753,7 +1826,7 @@ fn apply_delta_isolated(
         if session.awaiting_full {
             return Err(AUDIT_STATUS_RESYNC);
         }
-        apply_delta_body(session, node_count, viewport, input_bytes, style_bytes, aux_bytes, output)
+        apply_delta_body(session, node_count, viewport, input_bytes, style_bytes, aux_bytes, output, line_output)
     });
 
     match result {
@@ -1765,6 +1838,7 @@ fn apply_delta_isolated(
                 }
             });
             output.clear();
+            line_output.clear();
             code
         }
     }
@@ -1779,6 +1853,7 @@ fn apply_delta_body(
     style_bytes: &[u8],
     aux_bytes: &[u8],
     output: &mut Vec<f32>,
+    line_output: &mut Vec<f32>,
 ) -> Result<(), u32> {
     register_styles(session, style_bytes)?;
     let vp_changed = session.last_viewport.map_or(true, |vp| {
@@ -2006,7 +2081,7 @@ fn apply_delta_body(
         session.mark_all_dirty();
         session.subtree_cache.clear();
     }
-    session.layout_and_write(viewport, false, output).map_err(|_| AUDIT_STATUS_PROTOCOL_ERROR)?;
+    session.layout_and_write(viewport, false, output, line_output).map_err(|_| AUDIT_STATUS_PROTOCOL_ERROR)?;
     Ok(())
 }
 
@@ -2411,6 +2486,7 @@ pub extern "C" fn audit_step(session_id: u32, kind: u32, node_count: u32, viewpo
     if !viewport_w.is_finite() || !viewport_h.is_finite() || viewport_w <= 0.0 || viewport_h <= 0.0 {
         STATUS.with(|s| *s.borrow_mut() = AUDIT_STATUS_PROTOCOL_ERROR);
         BOX_COUNT.with(|s| *s.borrow_mut() = 0);
+        LINE_OUTPUT_BUF.with(|l| l.borrow_mut().clear());
         return 2;
     }
     let code = INPUT_BUF.with(|input| {
@@ -2422,21 +2498,25 @@ pub extern "C" fn audit_step(session_id: u32, kind: u32, node_count: u32, viewpo
         STYLE_BUF.with(|style| {
             AUX_BUF.with(|aux| {
                 OUTPUT_BUF.with(|output| {
-                    let mut out = output.borrow_mut();
-                    let bytes = input_ref.as_slice();
-                    let style_bytes = style.borrow();
-                    let aux_bytes = aux.borrow();
-                    step_on_input(
-                        session_id,
-                        kind,
-                        node_count,
-                        viewport_w,
-                        viewport_h,
-                        &bytes[..required],
-                        style_bytes.as_slice(),
-                        aux_bytes.as_slice(),
-                        &mut out,
-                    )
+                    LINE_OUTPUT_BUF.with(|line_output| {
+                        let mut out = output.borrow_mut();
+                        let mut lines = line_output.borrow_mut();
+                        let bytes = input_ref.as_slice();
+                        let style_bytes = style.borrow();
+                        let aux_bytes = aux.borrow();
+                        step_on_input(
+                            session_id,
+                            kind,
+                            node_count,
+                            viewport_w,
+                            viewport_h,
+                            &bytes[..required],
+                            style_bytes.as_slice(),
+                            aux_bytes.as_slice(),
+                            &mut out,
+                            &mut lines,
+                        )
+                    })
                 })
             })
         })
@@ -2449,6 +2529,9 @@ pub extern "C" fn audit_step(session_id: u32, kind: u32, node_count: u32, viewpo
         OUTPUT_BUF.with(|o| o.borrow_mut().clear());
         0
     };
+    if code != AUDIT_STATUS_OK {
+        LINE_OUTPUT_BUF.with(|l| l.borrow_mut().clear());
+    }
     BOX_COUNT.with(|s| *s.borrow_mut() = count);
     code as i32
 }
@@ -2466,26 +2549,31 @@ pub(crate) fn local_step_for_tests(
 ) -> u32 {
     OUTPUT_BUF.with(|o| {
         let mut out = o.borrow_mut();
-        let code = step_on_input(
-            session_id,
-            kind,
-            node_count,
-            viewport_w,
-            viewport_h,
-            input_bytes,
-            style_bytes,
-            aux_bytes,
-            &mut out,
-        );
-        STATUS.with(|s| *s.borrow_mut() = code);
-        let count = if code == AUDIT_STATUS_OK {
-            (out.len() / AUDIT_OUTPUT_STRIDE as usize) as u32
-        } else {
-            out.clear();
-            0
-        };
-        BOX_COUNT.with(|s| *s.borrow_mut() = count);
-        code
+        LINE_OUTPUT_BUF.with(|line_output| {
+            let mut lines = line_output.borrow_mut();
+            let code = step_on_input(
+                session_id,
+                kind,
+                node_count,
+                viewport_w,
+                viewport_h,
+                input_bytes,
+                style_bytes,
+                aux_bytes,
+                &mut out,
+                &mut lines,
+            );
+            STATUS.with(|s| *s.borrow_mut() = code);
+            let count = if code == AUDIT_STATUS_OK {
+                (out.len() / AUDIT_OUTPUT_STRIDE as usize) as u32
+            } else {
+                out.clear();
+                lines.clear();
+                0
+            };
+            BOX_COUNT.with(|s| *s.borrow_mut() = count);
+            code
+        })
     })
 }
 
@@ -2698,6 +2786,19 @@ mod tests {
                 map.insert(arr[0] as u32, arr);
             }
             map
+        })
+    }
+
+    fn line_rows() -> Vec<[f32; AUDIT_LINE_STRIDE as usize]> {
+        LINE_OUTPUT_BUF.with(|l| {
+            let out = l.borrow();
+            out.chunks(AUDIT_LINE_STRIDE as usize)
+                .map(|chunk| {
+                    let mut arr = [0.0f32; AUDIT_LINE_STRIDE as usize];
+                    arr.copy_from_slice(chunk);
+                    arr
+                })
+                .collect()
         })
     }
 
@@ -4416,26 +4517,277 @@ mod tests {
         register_styles(&mut fresh, &styles).unwrap();
         build_full_session(&mut fresh, 1, &input_b, &aux_b).unwrap();
         let mut fresh_out = Vec::new();
-        fresh.layout_and_write(viewport.clone(), true, &mut fresh_out).unwrap();
+        let mut fresh_lines = Vec::new();
+        fresh.layout_and_write(viewport.clone(), true, &mut fresh_out, &mut fresh_lines).unwrap();
         assert_eq!(fresh_out.len(), AUDIT_OUTPUT_STRIDE as usize);
+        assert_eq!(fresh_lines.len(), AUDIT_LINE_STRIDE as usize);
 
         let mut reused = SessionTree::new();
         register_styles(&mut reused, &styles).unwrap();
         build_full_session(&mut reused, 2, &input_a, &aux_a).unwrap();
         let mut out_a = Vec::new();
-        reused.layout_and_write(viewport.clone(), true, &mut out_a).unwrap();
+        let mut lines_a = Vec::new();
+        reused.layout_and_write(viewport.clone(), true, &mut out_a, &mut lines_a).unwrap();
         assert_eq!(out_a.len(), 2 * AUDIT_OUTPUT_STRIDE as usize);
+        assert_eq!(lines_a.len(), AUDIT_LINE_STRIDE as usize);
         assert_eq!(reused.texts.len(), 2);
 
         build_full_session(&mut reused, 1, &input_b, &aux_b).unwrap();
         let mut out_b = Vec::new();
-        reused.layout_and_write(viewport, true, &mut out_b).unwrap();
+        let mut lines_b = Vec::new();
+        reused.layout_and_write(viewport, true, &mut out_b, &mut lines_b).unwrap();
         assert_eq!(out_b, fresh_out, "FULL rebuild over a populated session must match a fresh session bit-for-bit");
+        assert_eq!(lines_b, fresh_lines, "line rows must match a fresh session bit-for-bit");
         assert_eq!(reused.slots.len(), 1);
         assert_eq!(reused.live_slots, vec![0]);
         assert_eq!(reused.roots, vec![0]);
         assert_eq!(reused.id_to_slot.len(), 1);
         assert_eq!(reused.texts.len(), 1);
         assert_eq!(reused.next_text_ref, 1, "text refs restart after reset");
+    }
+
+    const M522_ADV_AA_BB_CC: [f32; 8] = [10.0, 10.0, 8.0, 10.0, 10.0, 8.0, 10.0, 10.0];
+
+    #[test]
+    fn m522_line_rows_wrapped_latin_cjk_and_field_correctness() {
+        assert_eq!(audit_line_output_stride(), 8);
+        assert_eq!(AUDIT_LINE_STRIDE, 8);
+        assert_eq!(audit_line_output_count(), 0, "line buffer starts empty");
+        assert!(!audit_line_output_ptr().is_null());
+        let styles = typed_style_blob(&[
+            (1, &[("display", "block"), ("width", "50px"), ("fontSize", "14px"), ("lineHeight", "20px")]),
+            (2, &[("display", "block"), ("width", "25px"), ("fontSize", "14px"), ("lineHeight", "20px")]),
+        ]);
+        let (input, aux) = encode_nodes(&[
+            NodeSpec { id: 30, parent_local: -1, style_id: 1, flags: 0, order: 0, text: Some("aa bb cc"), advances: Some(&M522_ADV_AA_BB_CC), font_metrics: Some((14.0, 4.0, 0.0)), width: None },
+            NodeSpec { id: 40, parent_local: -1, style_id: 2, flags: 0, order: 1, text: Some("中文测试换行"), advances: Some(&[10.0; 6]), font_metrics: Some((14.0, 4.0, 0.0)), width: None },
+        ]);
+        let sid = 8952201u32;
+        assert_eq!(
+            local_step_for_tests(sid, AUDIT_STEP_FULL, 2, 400.0, 300.0, &input, &styles, &aux),
+            AUDIT_STATUS_OK
+        );
+        let lines = line_rows();
+        assert_eq!(lines.len(), 5, "2 latin lines + 3 CJK lines, got {:?}", lines);
+        assert_eq!(audit_line_output_count(), 5);
+        assert_eq!(LINE_OUTPUT_BUF.with(|l| l.borrow().len()), 5 * AUDIT_LINE_STRIDE as usize);
+        assert_eq!(audit_box_count(), 2);
+
+        // Latin node 30: "aa bb cc" at 50px -> "aa bb" (0..5, 48px) then "cc" (6..8, 20px).
+        let l0 = lines[0];
+        assert_eq!(l0[AUDIT_LINE_NODE_ID], 30.0);
+        assert_eq!(l0[AUDIT_LINE_INDEX], 0.0);
+        assert_eq!(l0[AUDIT_LINE_START], 0.0);
+        assert_eq!(l0[AUDIT_LINE_END], 5.0);
+        assert_eq!(l0[AUDIT_LINE_WIDTH], 48.0);
+        assert_eq!(l0[AUDIT_LINE_FLAGS] as u32, AUDIT_LINE_FLAG_FIRST);
+        let l1 = lines[1];
+        assert_eq!(l1[AUDIT_LINE_NODE_ID], 30.0);
+        assert_eq!(l1[AUDIT_LINE_INDEX], 1.0);
+        assert_eq!(l1[AUDIT_LINE_START], 6.0);
+        assert_eq!(l1[AUDIT_LINE_END], 8.0);
+        assert_eq!(l1[AUDIT_LINE_WIDTH], 20.0);
+        assert_eq!(l1[AUDIT_LINE_FLAGS] as u32, AUDIT_LINE_FLAG_LAST);
+        assert!(l1[AUDIT_LINE_BASELINE_Y] > l0[AUDIT_LINE_BASELINE_Y], "wrapped baseline must advance");
+        assert_eq!(l1[AUDIT_LINE_BASELINE_Y] - l0[AUDIT_LINE_BASELINE_Y], 20.0);
+
+        // CJK node 40: 6 chars, 10px advance, 25px width -> 2 chars per line.
+        let node40: Vec<_> = lines.iter().filter(|r| r[AUDIT_LINE_NODE_ID] == 40.0).collect();
+        assert_eq!(node40.len(), 3);
+        for (i, row) in node40.iter().enumerate() {
+            assert_eq!(row[AUDIT_LINE_INDEX], i as f32, "line_index ascending");
+            assert_eq!(row[AUDIT_LINE_START], (i * 2) as f32);
+            assert_eq!(row[AUDIT_LINE_END], ((i + 1) * 2) as f32);
+            assert_eq!(row[AUDIT_LINE_WIDTH], 20.0);
+            let expected_flags = if i == 0 { AUDIT_LINE_FLAG_FIRST } else if i == 2 { AUDIT_LINE_FLAG_LAST } else { 0 };
+            assert_eq!(row[AUDIT_LINE_FLAGS] as u32, expected_flags, "first/middle/last flags at line {}", i);
+            if i > 0 {
+                assert!(row[AUDIT_LINE_BASELINE_Y] > node40[i - 1][AUDIT_LINE_BASELINE_Y]);
+            }
+        }
+
+        // Row order: slot order (node 30 rows, then node 40 rows), line_index ascending.
+        let ids: Vec<u32> = lines.iter().map(|r| r[AUDIT_LINE_NODE_ID] as u32).collect();
+        assert_eq!(ids, vec![30, 30, 40, 40, 40]);
+
+        // x/width within each node's box; first baseline equals the box baselineY column.
+        let boxes = row_map();
+        for row in &lines {
+            let node = row[AUDIT_LINE_NODE_ID] as u32;
+            let line_idx = row[AUDIT_LINE_INDEX] as usize;
+            let bx = boxes[&node][AUDIT_OUT_X];
+            let bw = boxes[&node][AUDIT_OUT_W];
+            assert!(row[AUDIT_LINE_X] >= bx - 0.01, "line x {} before box x {}", row[AUDIT_LINE_X], bx);
+            assert!(row[AUDIT_LINE_X] + row[AUDIT_LINE_WIDTH] <= bx + bw + 0.01, "line overflows box");
+            if line_idx == 0 {
+                assert_eq!(row[AUDIT_LINE_BASELINE_Y], boxes[&node][AUDIT_OUT_BASELINE_Y]);
+            }
+        }
+        let box_lines: u32 = boxes.values().map(|b| b[AUDIT_OUT_LINE_COUNT] as u32).sum();
+        assert_eq!(box_lines, 5, "box lineCount column matches exported row count");
+        audit_session_free(sid);
+    }
+
+    #[test]
+    fn m522_line_rows_single_line_and_empty_text() {
+        let styles = typed_style_blob(&[
+            (1, &[("display", "block"), ("width", "100px"), ("fontSize", "14px"), ("lineHeight", "20px")]),
+        ]);
+        let (input, aux) = encode_nodes(&[
+            NodeSpec { id: 50, parent_local: -1, style_id: 1, flags: 0, order: 0, text: Some("hello"), advances: Some(&[10.0; 5]), font_metrics: Some((14.0, 4.0, 0.0)), width: None },
+        ]);
+        assert_eq!(
+            local_step_for_tests(8952211, AUDIT_STEP_FULL, 1, 300.0, 200.0, &input, &styles, &aux),
+            AUDIT_STATUS_OK
+        );
+        let lines = line_rows();
+        assert_eq!(lines.len(), 1);
+        let row = lines[0];
+        assert_eq!(row[AUDIT_LINE_NODE_ID], 50.0);
+        assert_eq!(row[AUDIT_LINE_INDEX], 0.0);
+        assert_eq!(row[AUDIT_LINE_START], 0.0);
+        assert_eq!(row[AUDIT_LINE_END], 5.0);
+        assert_eq!(row[AUDIT_LINE_WIDTH], 50.0);
+        assert_eq!(row[AUDIT_LINE_FLAGS] as u32, AUDIT_LINE_FLAG_FIRST | AUDIT_LINE_FLAG_LAST, "single line is both first and last");
+        audit_session_free(8952211);
+
+        // Empty text (no text bundle) and empty-string text bundle both emit zero line rows.
+        let (empty_input, empty_aux) = encode_nodes(&[
+            NodeSpec { id: 51, parent_local: -1, style_id: 1, flags: 0, order: 0, text: None, advances: None, font_metrics: None, width: None },
+            NodeSpec { id: 52, parent_local: -1, style_id: 1, flags: 0, order: 1, text: Some(""), advances: None, font_metrics: Some((14.0, 4.0, 0.0)), width: None },
+        ]);
+        assert_eq!(
+            local_step_for_tests(8952212, AUDIT_STEP_FULL, 2, 300.0, 200.0, &empty_input, &styles, &empty_aux),
+            AUDIT_STATUS_OK
+        );
+        assert_eq!(audit_box_count(), 2);
+        assert_eq!(audit_line_output_count(), 0);
+        assert!(line_rows().is_empty());
+        assert_eq!(LINE_OUTPUT_BUF.with(|l| l.borrow().len()), 0);
+        audit_session_free(8952212);
+    }
+
+    #[test]
+    fn m522_line_rows_update_across_delta_steps() {
+        let styles = typed_style_blob(&[
+            (1, &[("display", "block"), ("width", "100px"), ("fontSize", "14px"), ("lineHeight", "20px")]),
+        ]);
+        let (input, aux) = encode_nodes(&[
+            NodeSpec { id: 60, parent_local: -1, style_id: 1, flags: 0, order: 0, text: Some("aa bb cc"), advances: Some(&M522_ADV_AA_BB_CC), font_metrics: Some((14.0, 4.0, 0.0)), width: None },
+        ]);
+        let sid = 8952221u32;
+        assert_eq!(
+            local_step_for_tests(sid, AUDIT_STEP_FULL, 1, 400.0, 300.0, &input, &styles, &aux),
+            AUDIT_STATUS_OK
+        );
+        let init = line_rows();
+        assert_eq!(init.len(), 1, "100px fits the whole string on one line");
+        assert_eq!(init[0][AUDIT_LINE_START], 0.0);
+        assert_eq!(init[0][AUDIT_LINE_END], 8.0);
+        assert_eq!(init[0][AUDIT_LINE_FLAGS] as u32, AUDIT_LINE_FLAG_FIRST | AUDIT_LINE_FLAG_LAST);
+
+        // Delta 1: SetStyle narrows the box to 48px -> wraps into 2 lines.
+        let narrow_styles = typed_style_blob(&[
+            (2, &[("display", "block"), ("width", "48px"), ("fontSize", "14px"), ("lineHeight", "20px")]),
+        ]);
+        let (delta1, _) = encode_nodes(&[
+            NodeSpec { id: 60, parent_local: AUDIT_PARENT_UNCHANGED, style_id: 2, flags: AUDIT_NODE_FLAG_SET_STYLE | AUDIT_NODE_FLAG_KEEP_PARENT, order: 0, text: None, advances: None, font_metrics: None, width: None },
+        ]);
+        assert_eq!(
+            local_step_for_tests(sid, AUDIT_STEP_DELTA, 1, 400.0, 300.0, &delta1, &narrow_styles, &[]),
+            AUDIT_STATUS_OK
+        );
+        let wrapped = line_rows();
+        assert_eq!(wrapped.len(), 2, "narrow delta must replace line rows, got {:?}", wrapped);
+        assert_eq!(audit_line_output_count(), 2);
+        assert_eq!((wrapped[0][AUDIT_LINE_START], wrapped[0][AUDIT_LINE_END], wrapped[0][AUDIT_LINE_WIDTH]), (0.0, 5.0, 48.0));
+        assert_eq!((wrapped[1][AUDIT_LINE_START], wrapped[1][AUDIT_LINE_END], wrapped[1][AUDIT_LINE_WIDTH]), (6.0, 8.0, 20.0));
+        assert_eq!(wrapped[0][AUDIT_LINE_FLAGS] as u32, AUDIT_LINE_FLAG_FIRST);
+        assert_eq!(wrapped[1][AUDIT_LINE_FLAGS] as u32, AUDIT_LINE_FLAG_LAST);
+
+        // Delta 2: SetText replaces "aa bb cc" with "abcd efgh" at 48px -> "abcd" / "efgh".
+        let adv2 = [10.0f32, 10.0, 10.0, 10.0, 8.0, 10.0, 10.0, 10.0, 10.0];
+        let (delta2, aux2) = encode_nodes(&[
+            NodeSpec { id: 60, parent_local: AUDIT_PARENT_UNCHANGED, style_id: 2, flags: AUDIT_NODE_FLAG_SET_TEXT | AUDIT_NODE_FLAG_KEEP_PARENT, order: 0, text: Some("abcd efgh"), advances: Some(&adv2), font_metrics: Some((14.0, 4.0, 0.0)), width: None },
+        ]);
+        assert_eq!(
+            local_step_for_tests(sid, AUDIT_STEP_DELTA, 1, 400.0, 300.0, &delta2, &[], &aux2),
+            AUDIT_STATUS_OK
+        );
+        let updated = line_rows();
+        assert_eq!(updated.len(), 2);
+        assert_eq!((updated[0][AUDIT_LINE_START], updated[0][AUDIT_LINE_END], updated[0][AUDIT_LINE_WIDTH]), (0.0, 4.0, 40.0));
+        assert_eq!((updated[1][AUDIT_LINE_START], updated[1][AUDIT_LINE_END], updated[1][AUDIT_LINE_WIDTH]), (5.0, 9.0, 40.0));
+        assert!(updated[1][AUDIT_LINE_BASELINE_Y] > updated[0][AUDIT_LINE_BASELINE_Y]);
+
+        // Delta 3: Repeat the identical SetText delta -> deterministic identical rows.
+        let (repeat, aux2b) = encode_nodes(&[
+            NodeSpec { id: 60, parent_local: AUDIT_PARENT_UNCHANGED, style_id: 2, flags: AUDIT_NODE_FLAG_SET_TEXT | AUDIT_NODE_FLAG_KEEP_PARENT, order: 0, text: Some("abcd efgh"), advances: Some(&adv2), font_metrics: Some((14.0, 4.0, 0.0)), width: None },
+        ]);
+        assert_eq!(
+            local_step_for_tests(sid, AUDIT_STEP_DELTA, 1, 400.0, 300.0, &repeat, &[], &aux2b),
+            AUDIT_STATUS_OK
+        );
+        assert_eq!(line_rows(), updated, "line rows are deterministic across identical delta frames");
+        let _ = delta1;
+        audit_session_free(sid);
+    }
+
+    #[test]
+    fn m522_line_rows_clear_on_protocol_error_resync_and_invalid_viewport() {
+        let styles = typed_style_blob(&[
+            (1, &[("display", "block"), ("width", "50px"), ("fontSize", "14px"), ("lineHeight", "20px")]),
+        ]);
+        let (input, aux) = encode_nodes(&[
+            NodeSpec { id: 70, parent_local: -1, style_id: 1, flags: 0, order: 0, text: Some("aa bb cc"), advances: Some(&M522_ADV_AA_BB_CC), font_metrics: Some((14.0, 4.0, 0.0)), width: None },
+        ]);
+        let sid = 8952231u32;
+        assert_eq!(
+            local_step_for_tests(sid, AUDIT_STEP_FULL, 1, 400.0, 300.0, &input, &styles, &aux),
+            AUDIT_STATUS_OK
+        );
+        assert_eq!(audit_line_output_count(), 2);
+
+        // Unknown style id on SET_STYLE -> PROTOCOL_ERROR and line output cleared.
+        let mut bad = input.clone();
+        put_u32(&mut bad, AUDIT_NODE_OFF_STYLE_ID as usize, 999_999);
+        put_u32(&mut bad, AUDIT_NODE_OFF_FLAGS as usize, AUDIT_NODE_FLAG_SET_STYLE | AUDIT_NODE_FLAG_KEEP_PARENT);
+        assert_eq!(
+            local_step_for_tests(sid, AUDIT_STEP_DELTA, 1, 400.0, 300.0, &bad, &[], &aux),
+            AUDIT_STATUS_PROTOCOL_ERROR
+        );
+        assert_eq!(audit_box_count(), 0);
+        assert_eq!(audit_line_output_count(), 0, "protocol error clears line count");
+        assert_eq!(LINE_OUTPUT_BUF.with(|l| l.borrow().len()), 0, "protocol error clears line buffer");
+
+        // Full recovers; then an unknown PARENT_BY_ID delta -> RESYNC and clearing again.
+        assert_eq!(
+            local_step_for_tests(sid, AUDIT_STEP_FULL, 1, 400.0, 300.0, &input, &styles, &aux),
+            AUDIT_STATUS_OK
+        );
+        assert_eq!(audit_line_output_count(), 2, "Full recovery repopulates line rows");
+        let (mut resync, _) = encode_nodes(&[
+            NodeSpec { id: 71, parent_local: AUDIT_PARENT_UNCHANGED, style_id: 1, flags: AUDIT_NODE_FLAG_IS_NEW | AUDIT_NODE_FLAG_PARENT_BY_ID, order: 0, text: None, advances: None, font_metrics: None, width: None },
+        ]);
+        put_u32(&mut resync, AUDIT_NODE_OFF_PARENT_NODE_ID as usize, 999_999);
+        assert_eq!(
+            local_step_for_tests(sid, AUDIT_STEP_DELTA, 1, 400.0, 300.0, &resync, &[], &aux),
+            AUDIT_STATUS_RESYNC
+        );
+        assert_eq!(audit_line_output_count(), 0, "RESYNC clears line count");
+        assert_eq!(LINE_OUTPUT_BUF.with(|l| l.borrow().len()), 0);
+
+        // Recover once more, then invalid viewport on the exported audit_step clears lines.
+        assert_eq!(
+            local_step_for_tests(sid, AUDIT_STEP_FULL, 1, 400.0, 300.0, &input, &styles, &aux),
+            AUDIT_STATUS_OK
+        );
+        assert_eq!(audit_line_output_count(), 2);
+        assert_eq!(audit_step(sid, AUDIT_STEP_FULL, 1, 0.0, 300.0), 2);
+        assert_eq!(audit_line_output_count(), 0);
+        assert_eq!(LINE_OUTPUT_BUF.with(|l| l.borrow().len()), 0);
+        assert_eq!(audit_step(sid, AUDIT_STEP_FULL, 1, 400.0, f32::NAN), 2);
+        assert_eq!(audit_line_output_count(), 0);
+        audit_session_free(sid);
     }
 }

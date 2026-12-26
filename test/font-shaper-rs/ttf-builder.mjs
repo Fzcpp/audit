@@ -163,6 +163,28 @@ function assembleSfnt(tables, absoluteBase) {
   return out;
 }
 
+function buildGlyfAndLoca(numGlyphs, boxesByGlyph) {
+  const glyfBytes = [];
+  const locaOffsets = [];
+  for (let gid = 0; gid < numGlyphs; gid += 1) {
+    locaOffsets.push(glyfBytes.length / 2);
+    const box = boxesByGlyph.get(gid);
+    if (!box) continue;
+    const [xMin, yMin, xMax, yMax] = box;
+    pushI16(glyfBytes, 1); // numberOfContours: one rectangle contour
+    pushI16(glyfBytes, xMin); pushI16(glyfBytes, yMin); pushI16(glyfBytes, xMax); pushI16(glyfBytes, yMax);
+    pushU16(glyfBytes, 3); // endPtsOfContours[0] = 3 (four points)
+    pushU16(glyfBytes, 0); // instructionLength
+    for (let i = 0; i < 4; i += 1) glyfBytes.push(0x01); // on-curve, 16-bit signed deltas
+    for (const delta of [xMin, xMax - xMin, 0, xMin - xMax]) pushI16(glyfBytes, delta);
+    for (const delta of [yMin, 0, yMax - yMin, 0]) pushI16(glyfBytes, delta);
+  }
+  locaOffsets.push(glyfBytes.length / 2);
+  const locaBytes = [];
+  for (const offset of locaOffsets) pushU16(locaBytes, offset);
+  return { glyf: Uint8Array.from(glyfBytes), loca: Uint8Array.from(locaBytes) };
+}
+
 export function buildCustomTtf(options = {}) {
   const unitsPerEm = options.unitsPerEm || 1000;
   const ascender = options.ascender !== undefined ? options.ascender : 800;
@@ -187,6 +209,20 @@ export function buildCustomTtf(options = {}) {
     glyphAdvances.push(Number(charAdvances[cp] !== undefined ? charAdvances[cp] : charAdvances[String.fromCodePoint(cp)]));
   }
   const numGlyphs = glyphAdvances.length;
+
+  const boxesByGlyph = new Map();
+  const glyphBoxes = options.glyphBoxes || {};
+  for (const key of Object.keys(glyphBoxes)) {
+    const cp = key.length === 1
+      ? key.codePointAt(0)
+      : (Number.isInteger(Number(key)) && Number(key) > 0 ? Number(key) : key.codePointAt(0));
+    const gid = cpToGlyph.get(cp);
+    if (gid === undefined) continue;
+    const box = glyphBoxes[key];
+    const coords = Array.isArray(box) ? box : [box.xMin, box.yMin, box.xMax, box.yMax];
+    boxesByGlyph.set(gid, coords.map(Number));
+  }
+  const { glyf, loca } = buildGlyfAndLoca(numGlyphs, boxesByGlyph);
 
   const segments = segmentsFromMappings(uniqueCps.map((cp) => ({ cp, glyphId: cpToGlyph.get(cp) })));
   let cmap;
@@ -230,13 +266,9 @@ export function buildCustomTtf(options = {}) {
     for (const adv of glyphAdvances) { pushU16(b, adv); pushI16(b, 0); }
   });
 
-  const loca = bytesOf((b) => {
-    for (let i = 0; i <= numGlyphs; i += 1) pushU16(b, 0);
-  });
-
   const tables = [
     ['cmap', cmap],
-    ['glyf', new Uint8Array(0)],
+    ['glyf', glyf],
     ['head', head],
     ['hhea', hhea],
     ['hmtx', hmtx],

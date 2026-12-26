@@ -1,0 +1,649 @@
+/**
+ * 选择器查询引擎：tag、#id、.class、[attr 及 = / ~= / |= / ^= / $= / *= 运算]、
+ * `*` 与后代/`>`/`+`/`~` 组合、逗号列表、`:not(simple)`、`:first-child`、`:last-child`、
+ * `:only-child`、`:nth-child(an+b|odd|even)`、`:nth-last-child(...)`、
+ * `:hover`/`:active`/`:focus`/`:focus-visible`/`:focus-within`/`:visited`/`:target`、
+ * `:checked`/`:disabled`/`:enabled`/`:required`/`:optional` 等状态伪类。
+ *
+ * 语法错误抛 SelectorSyntaxError（TypeError 子类，带 code='ERR_SELECTOR_SYNTAX'）；
+ * 合法但未实现的选择器（如 :is/:has/:nth-child(An+B of S)/:not(复杂选择器)）不抛错，
+ * 匹配结果按「不匹配」处理（querySelector 返回 null，querySelectorAll 返回空列表）。
+ * 编译结果按选择器字符串缓存；仅文档级单 `#id` querySelector 走 id 索引快路径
+ * （getElementById 结果复核 id 属性；querySelectorAll 与元素作用域查询恒走树遍历，
+ * 重复 id 与克隆模板场景与 DOM 树扫描语义一致）。
+ */
+import { parseClassList } from './helpers.mjs';
+
+export class SelectorSyntaxError extends TypeError {
+  constructor(message, selector) {
+    super(message);
+    this.name = 'SelectorSyntaxError';
+    this.code = 'ERR_SELECTOR_SYNTAX';
+    if (selector !== undefined) this.selector = selector;
+  }
+}
+
+function isElement(n) { return !!(n && n.nodeType === 1); }
+function readAttr(el, name) {
+  if (typeof el.getAttribute === 'function') return el.getAttribute(name);
+  return null;
+}
+function hasAttr(el, name) {
+  if (typeof el.hasAttribute === 'function') return el.hasAttribute(name);
+  return readAttr(el, name) !== null;
+}
+function hasPseudo(el, name) {
+  return !!(el && el._pseudo && typeof el._pseudo.has === 'function' && el._pseudo.has(name));
+}
+function isDisabled(el) {
+  if (hasPseudo(el, 'disabled')) return true;
+  if (el && el.disabled === true) return true;
+  return hasAttr(el, 'disabled');
+}
+function isChecked(el) {
+  if (hasPseudo(el, 'checked')) return true;
+  if (el && el.checked === true) return true;
+  return hasAttr(el, 'checked');
+}
+
+function isHexDigit(ch) {
+  return (ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'f') || (ch >= 'A' && ch <= 'F');
+}
+/**
+ * 跳过一个 CSS 转义（供扫描器使用，不解码）：后跟 1–6 位十六进制时连带跳过
+ * 一个终止空白（CSS Syntax L3），否则跳过 `\` 与下一个字符（或串尾单个 `\`）。
+ * 与 readCssEscape 的消费语义保持一致，避免切分边界误判组合符。
+ */
+function skipEscapeEnd(s, i) {
+  if (i + 1 >= s.length) return i + 1;
+  if (!isHexDigit(s[i + 1])) return i + 2;
+  let j = i + 1;
+  let count = 0;
+  while (j < s.length && count < 6 && isHexDigit(s[j])) { j++; count++; }
+  if (j < s.length && /\s/.test(s[j])) j++;
+  return j;
+}
+/** CSS 反斜杠转义：支持 `\:` 这类单字符转义与 1–6 位十六进制转义（可带一个尾随空白）。 */
+function readCssEscape(s, i) {
+  if (i + 1 >= s.length) return { ch: '', next: i + 1 };
+  const next = s[i + 1];
+  if (/[0-9a-fA-F]/.test(next)) {
+    let j = i + 1;
+    let hex = '';
+    while (j < s.length && hex.length < 6 && /[0-9a-fA-F]/.test(s[j])) { hex += s[j]; j++; }
+    if (j < s.length && /\s/.test(s[j])) j++;
+    const cp = parseInt(hex, 16);
+    const ch = cp > 0 && cp <= 0x10ffff ? String.fromCodePoint(cp) : '\uFFFD';
+    return { ch, next: j };
+  }
+  return { ch: next, next: i + 2 };
+}
+function isIdentChar(ch) {
+  if (!ch) return false;
+  if (ch.charCodeAt(0) >= 0x80) return true;
+  return /[A-Za-z0-9_-]/.test(ch);
+}
+/** 读取 CSS 标识符（支持非 ASCII 字符与反斜杠转义），返回解码后的值。 */
+function readIdent(s, start) {
+  let i = start;
+  let out = '';
+  while (i < s.length) {
+    const c = s[i];
+    if (c === '\\') {
+      const esc = readCssEscape(s, i);
+      out += esc.ch;
+      i = esc.next;
+      continue;
+    }
+    if (!isIdentChar(c)) break;
+    out += c;
+    i++;
+  }
+  return { value: out, end: i };
+}
+
+export function parseAttrSelector(inner, selector) {
+  const s = String(inner).trim();
+  const n = s.length;
+  let i = 0;
+  let name = '';
+  while (i < n) {
+    const c = s[i];
+    if (c === '\\') {
+      const esc = readCssEscape(s, i);
+      name += esc.ch;
+      i = esc.next;
+      continue;
+    }
+    if (/\s/.test(c) || c === '=' || c === '~' || c === '^' || c === '$' || c === '*' || c === '|' || c === ']') break;
+    name += c;
+    i++;
+  }
+  if (!name) throw new SelectorSyntaxError(`malformed attribute selector [${inner}]`, selector);
+  while (i < n && /\s/.test(s[i])) i++;
+  if (i >= n) return { name, op: null, value: null, caseInsensitive: false };
+  let op;
+  const two = s.slice(i, i + 2);
+  if (two === '~=' || two === '|=' || two === '^=' || two === '$=' || two === '*=') { op = two; i += 2; }
+  else if (s[i] === '=') { op = '='; i += 1; }
+  else throw new SelectorSyntaxError(`malformed attribute selector [${inner}]`, selector);
+  while (i < n && /\s/.test(s[i])) i++;
+  if (i >= n) throw new SelectorSyntaxError(`malformed attribute selector [${inner}]`, selector);
+  let value = '';
+  const q = s[i];
+  if (q === '"' || q === "'") {
+    i++;
+    let closed = false;
+    while (i < n) {
+      const c = s[i];
+      if (c === '\\') {
+        const esc = readCssEscape(s, i);
+        value += esc.ch;
+        i = esc.next;
+        continue;
+      }
+      if (c === q) { closed = true; i++; break; }
+      value += c;
+      i++;
+    }
+    if (!closed) throw new SelectorSyntaxError(`unterminated string in attribute selector [${inner}]`, selector);
+  } else {
+    while (i < n) {
+      const c = s[i];
+      if (c === '\\') {
+        const esc = readCssEscape(s, i);
+        value += esc.ch;
+        i = esc.next;
+        continue;
+      }
+      if (/\s/.test(c)) break;
+      value += c;
+      i++;
+    }
+    if (value === '') throw new SelectorSyntaxError(`malformed attribute selector [${inner}]`, selector);
+  }
+  while (i < n && /\s/.test(s[i])) i++;
+  let caseInsensitive = false;
+  if (i < n) {
+    const flag = s.slice(i).toLowerCase();
+    if (flag !== 'i' && flag !== 's') {
+      throw new SelectorSyntaxError(`malformed attribute selector [${inner}]`, selector);
+    }
+    caseInsensitive = flag === 'i';
+  }
+  return { name, op, value, caseInsensitive };
+}
+
+export function parseNth(arg, selector) {
+  const s = String(arg == null ? '' : arg).trim().toLowerCase().replace(/\s+/g, '');
+  if (s === '') throw new SelectorSyntaxError('empty :nth-child() argument', selector);
+  if (s === 'odd') return { a: 2, b: 1 };
+  if (s === 'even') return { a: 2, b: 0 };
+  if (/^[+-]?\d+$/.test(s)) return { a: 0, b: Number(s) };
+  const m = /^([+-]?\d*)n(?:([+-]\d+))?$/.exec(s);
+  if (!m) throw new SelectorSyntaxError(`invalid :nth-child() argument "${arg}"`, selector);
+  let a;
+  if (m[1] === '' || m[1] === '+') a = 1;
+  else if (m[1] === '-') a = -1;
+  else a = Number(m[1]);
+  const b = m[2] ? Number(m[2]) : 0;
+  return { a, b };
+}
+/** 判断 :nth-child() 参数是否带 CSS4 `of <selector>` 子句（含顶层 `of` 词元）。 */
+function hasNthOfClause(text) {
+  let depth = 0;
+  let quote = null;
+  let token = '';
+  const unit = (t) => t.toLowerCase() === 'of';
+  for (let i = 0; i < text.length; i++) {
+    const c = text[i];
+    if (c === '\\') {
+      const end = skipEscapeEnd(text, i);
+      token += text.slice(i, end);
+      i = end - 1;
+      continue;
+    }
+    if (quote) { token += c; if (c === quote) quote = null; continue; }
+    if (c === '"' || c === "'") { quote = c; token += c; continue; }
+    if (c === '(' || c === '[') { depth++; token += c; continue; }
+    if (c === ')' || c === ']') { depth--; token += c; continue; }
+    if (depth === 0 && /\s/.test(c)) { if (unit(token)) return true; token = ''; continue; }
+    token += c;
+  }
+  return unit(token);
+}
+/** 判断参数是否含顶层组合符/空白（即复杂选择器，而非单个 compound）。 */
+function hasTopLevelCombinator(text) {
+  let depth = 0;
+  let quote = null;
+  for (let i = 0; i < text.length; i++) {
+    const c = text[i];
+    if (c === '\\') { i = skipEscapeEnd(text, i) - 1; continue; }
+    if (quote) { if (c === quote) quote = null; continue; }
+    if (c === '"' || c === "'") { quote = c; continue; }
+    if (c === '(' || c === '[') { depth++; continue; }
+    if (c === ')' || c === ']') { depth--; continue; }
+    if (depth === 0 && (/\s/.test(c) || c === '>' || c === '+' || c === '~')) return true;
+  }
+  return false;
+}
+function matchNth(index1Based, a, b) {
+  if (a === 0) return index1Based === b;
+  const diff = index1Based - b;
+  if (diff % a !== 0) return false;
+  return diff / a >= 0;
+}
+
+const STATE_PSEUDOS = new Set([
+  'hover', 'active', 'focus', 'focus-visible', 'focus-within', 'visited', 'target',
+  'checked', 'disabled', 'enabled', 'required', 'optional', 'indeterminate',
+  'default', 'read-only', 'read-write', 'placeholder-shown', 'autofill',
+  'user-invalid', 'user-valid',
+]);
+const STRUCTURAL_PSEUDOS = new Set(['first-child', 'last-child', 'only-child', 'nth-child', 'nth-last-child']);
+
+function findClosingBracket(s, start, selector) {
+  let quote = null;
+  for (let i = start + 1; i < s.length; i++) {
+    const c = s[i];
+    if (c === '\\') { i = skipEscapeEnd(s, i) - 1; continue; }
+    if (quote) { if (c === quote) quote = null; continue; }
+    if (c === '"' || c === "'") { quote = c; continue; }
+    if (c === ']') return i;
+  }
+  throw new SelectorSyntaxError('unterminated "[" in selector', selector);
+}
+function findClosingParen(s, openIdx, selector) {
+  let depth = 0;
+  let quote = null;
+  for (let i = openIdx; i < s.length; i++) {
+    const c = s[i];
+    if (c === '\\') { i = skipEscapeEnd(s, i) - 1; continue; }
+    if (quote) { if (c === quote) quote = null; continue; }
+    if (c === '"' || c === "'") { quote = c; continue; }
+    if (c === '(') depth++;
+    else if (c === ')') { depth--; if (depth === 0) return i; }
+  }
+  throw new SelectorSyntaxError('unterminated "(" in selector', selector);
+}
+
+export function parseCompound(text, selector) {
+  const compound = { tag: null, id: null, classes: [], attrs: [], pseudos: [], unsupported: false };
+  let i = 0;
+  const s = String(text);
+  while (i < s.length) {
+    const ch = s[i];
+    if (ch === '*') { compound.tag = '*'; i++; continue; }
+    if (ch === '#') {
+      const r = readIdent(s, i + 1);
+      if (!r.value) throw new SelectorSyntaxError(`invalid id selector in "${text}"`, selector);
+      compound.id = r.value; i = r.end; continue;
+    }
+    if (ch === '.') {
+      const r = readIdent(s, i + 1);
+      if (!r.value) throw new SelectorSyntaxError(`invalid class selector in "${text}"`, selector);
+      compound.classes.push(r.value); i = r.end; continue;
+    }
+    if (ch === '[') {
+      const end = findClosingBracket(s, i, selector);
+      compound.attrs.push(parseAttrSelector(s.slice(i + 1, end), selector));
+      i = end + 1; continue;
+    }
+    if (ch === ':') {
+      const rest = s.slice(i);
+      if (rest[1] === ':') {
+        // 伪元素：合法选择器语法，但元素匹配恒不成立（不抛错）。
+        const m = /^::([\w-]+)/.exec(rest);
+        if (!m) throw new SelectorSyntaxError(`invalid pseudo-element in "${text}"`, selector);
+        let consumed = m[0].length;
+        if (rest[consumed] === '(') consumed = findClosingParen(rest, consumed, selector) + 1;
+        compound.unsupported = true;
+        i += consumed; continue;
+      }
+      const m = /^:([\w-]+)/.exec(rest);
+      if (!m) throw new SelectorSyntaxError(`invalid pseudo-class in "${text}"`, selector);
+      const name = m[1].toLowerCase();
+      let consumed = m[0].length;
+      let arg = null;
+      if (rest[consumed] === '(') {
+        const close = findClosingParen(rest, consumed, selector);
+        arg = rest.slice(consumed + 1, close).trim();
+        consumed = close + 1;
+      }
+      if (name === 'not') {
+        if (arg == null || arg === '') throw new SelectorSyntaxError(':not() requires a simple selector argument', selector);
+        if (splitTopLevel(arg, ',').length > 1) {
+          // :not(a, b) 选择器列表语法合法但本实现不展开，按未实现处理。
+          compound.unsupported = true;
+        } else if (hasTopLevelCombinator(arg)) {
+          // CSS4 允许 :not(div > span) 这类复杂选择器参数：先校验语法，再按未实现处理。
+          parseComplexSelector(arg, selector);
+          compound.unsupported = true;
+        } else {
+          const inner = parseCompound(arg, selector);
+          if (inner.unsupported) compound.unsupported = true;
+          compound.pseudos.push({ name, arg: inner });
+        }
+      } else if (name === 'first-child' || name === 'last-child' || name === 'only-child') {
+        if (arg !== null) throw new SelectorSyntaxError(`:${name} takes no argument`, selector);
+        compound.pseudos.push({ name });
+      } else if (name === 'nth-child' || name === 'nth-last-child') {
+        if (arg == null || arg === '') throw new SelectorSyntaxError(`:${name}() requires an argument`, selector);
+        if (hasNthOfClause(arg)) {
+          // CSS4 `:nth-child(An+B of <selector>)`：语法合法但本实现不展开，按未实现处理。
+          compound.unsupported = true;
+        } else {
+          const nth = parseNth(arg, selector);
+          compound.pseudos.push({ name, a: nth.a, b: nth.b });
+        }
+      } else if (STATE_PSEUDOS.has(name)) {
+        if (arg !== null) throw new SelectorSyntaxError(`:${name} takes no argument`, selector);
+        compound.pseudos.push({ name });
+      } else {
+        // 合法但未实现的伪类（如 :is/:where/:has/:nth-of-type/:dir）：不抛错，按不匹配处理。
+        compound.unsupported = true;
+      }
+      i += consumed; continue;
+    }
+    const m = /^[a-zA-Z][\w-]*/.exec(s.slice(i));
+    if (m) { compound.tag = m[0].toUpperCase(); i += m[0].length; continue; }
+    throw new SelectorSyntaxError(`unsupported selector syntax at "${s.slice(i)}" in "${text}"`, selector);
+  }
+  return compound;
+}
+function splitTopLevel(text, sep) {
+  const out = [];
+  let depth = 0; let quote = null; let cur = '';
+  for (let i = 0; i < text.length; i++) {
+    const c = text[i];
+    if (c === '\\') {
+      const end = skipEscapeEnd(text, i);
+      cur += text.slice(i, end);
+      i = end - 1;
+      continue;
+    }
+    if (quote) { cur += c; if (c === quote) quote = null; continue; }
+    if (c === '"' || c === "'") { quote = c; cur += c; continue; }
+    if (c === '(' || c === '[') depth++;
+    else if (c === ')' || c === ']') depth--;
+    if (c === sep && depth === 0) { out.push(cur); cur = ''; continue; }
+    cur += c;
+  }
+  out.push(cur);
+  return out;
+}
+export function parseSelectorGroup(selector) {
+  const s = String(selector == null ? '' : selector).trim();
+  if (!s) throw new SelectorSyntaxError('selector must not be empty', selector);
+  return splitTopLevel(s, ',').map((part) => {
+    const t = part.trim();
+    if (!t) throw new SelectorSyntaxError('empty selector in list', selector);
+    return parseComplexSelector(t, selector);
+  });
+}
+/** 解析一个复杂选择器为 [{combinator, compound}]，首项 combinator 为 null。 */
+export function parseComplexSelector(text, selector) {
+  const s = String(text);
+  const parts = [];
+  let i = 0;
+  let combinator = null;
+  while (i < s.length) {
+    const ch = s[i];
+    if (/\s/.test(ch)) { i++; continue; }
+    if (ch === '>' || ch === '+' || ch === '~') {
+      if (parts.length === 0) throw new SelectorSyntaxError(`selector must not start with combinator "${ch}"`, selector);
+      if (combinator !== null) throw new SelectorSyntaxError(`duplicate combinator in "${text}"`, selector);
+      combinator = ch; i++; continue;
+    }
+    // 读取一个 compound（直到空白或组合符，括号/引号/转义内除外）
+    const start = i;
+    let depth = 0; let quote = null;
+    while (i < s.length) {
+      const c = s[i];
+      if (c === '\\') { i = skipEscapeEnd(s, i); continue; }
+      if (quote) { if (c === quote) quote = null; i++; continue; }
+      if (c === '"' || c === "'") { quote = c; i++; continue; }
+      if (c === '(' || c === '[') { depth++; i++; continue; }
+      if (c === ')' || c === ']') { depth--; i++; continue; }
+      if (depth === 0 && (/\s/.test(c) || c === '>' || c === '+' || c === '~')) break;
+      i++;
+    }
+    const compoundText = s.slice(start, i);
+    if (!compoundText) throw new SelectorSyntaxError(`invalid selector "${text}"`, selector);
+    const comb = parts.length === 0 ? null : (combinator || ' ');
+    parts.push({ combinator: comb, compound: parseCompound(compoundText, selector) });
+    combinator = null;
+  }
+  if (combinator !== null) throw new SelectorSyntaxError(`selector "${text}" ends with a combinator`, selector);
+  if (parts.length === 0) throw new SelectorSyntaxError('empty selector', selector);
+  return parts;
+}
+
+// ---- 编译缓存 ----
+const MAX_SELECTOR_CACHE = 2048;
+const COMPILED_SELECTOR_CACHE = new Map();
+export function clearSelectorCache() { COMPILED_SELECTOR_CACHE.clear(); }
+export function selectorCacheSize() { return COMPILED_SELECTOR_CACHE.size; }
+function compileIdList(groups) {
+  const ids = [];
+  for (const parts of groups) {
+    if (parts.length !== 1) return null;
+    const c = parts[0].compound;
+    if (c.unsupported || c.tag !== null || c.classes.length || c.attrs.length || c.pseudos.length || c.id === null) return null;
+    ids.push(c.id);
+  }
+  return ids.length ? ids : null;
+}
+export function compileSelector(selector) {
+  const key = String(selector == null ? '' : selector);
+  const cached = COMPILED_SELECTOR_CACHE.get(key);
+  if (cached) return cached;
+  let groups;
+  try {
+    groups = parseSelectorGroup(key);
+  } catch (err) {
+    if (err instanceof SelectorSyntaxError && err.selector === undefined) err.selector = key;
+    throw err;
+  }
+  const compiled = { groups, idList: compileIdList(groups) };
+  if (COMPILED_SELECTOR_CACHE.size >= MAX_SELECTOR_CACHE) COMPILED_SELECTOR_CACHE.clear();
+  COMPILED_SELECTOR_CACHE.set(key, compiled);
+  return compiled;
+}
+
+function elementSiblings(el) {
+  if (!el.parentNode) return [el];
+  return el.parentNode.childNodes.filter(isElement);
+}
+function prevElementSibling(el) {
+  if (!el.parentNode) return null;
+  const kids = el.parentNode.childNodes;
+  for (let i = kids.indexOf(el) - 1; i >= 0; i--) {
+    if (isElement(kids[i])) return kids[i];
+  }
+  return null;
+}
+const DISABLEABLE_TAGS = new Set(['button', 'input', 'select', 'textarea', 'optgroup', 'option', 'fieldset']);
+function isDisableable(el) {
+  const tag = el && typeof el._tagLower === 'string' ? el._tagLower : String((el && el.tagName) || '').toLowerCase();
+  return DISABLEABLE_TAGS.has(tag);
+}
+function matchesPseudo(el, p) {
+  if (p.name === 'not') return !matchesCompound(el, p.arg);
+  if (p.name === 'first-child') { const sibs = elementSiblings(el); return sibs[0] === el; }
+  if (p.name === 'last-child') { const sibs = elementSiblings(el); return sibs[sibs.length - 1] === el; }
+  if (p.name === 'only-child') { const sibs = elementSiblings(el); return sibs.length === 1 && sibs[0] === el; }
+  if (p.name === 'nth-child') {
+    const sibs = elementSiblings(el);
+    const idx = sibs.indexOf(el);
+    return idx >= 0 && matchNth(idx + 1, p.a, p.b);
+  }
+  if (p.name === 'nth-last-child') {
+    const sibs = elementSiblings(el);
+    const idx = sibs.indexOf(el);
+    return idx >= 0 && matchNth(sibs.length - idx, p.a, p.b);
+  }
+  if (p.name === 'checked') return isChecked(el);
+  if (p.name === 'disabled') return isDisableable(el) && isDisabled(el);
+  if (p.name === 'enabled') return isDisableable(el) && !isDisabled(el);
+  if (p.name === 'required') return hasPseudo(el, 'required') || hasAttr(el, 'required');
+  if (p.name === 'optional') return !(hasPseudo(el, 'required') || hasAttr(el, 'required'));
+  if (p.name === 'focus' || p.name === 'focus-visible') {
+    if (hasPseudo(el, p.name)) return true;
+    const doc = el.ownerDocument;
+    return !!(doc && doc.activeElement === el);
+  }
+  if (p.name === 'focus-within') {
+    if (hasPseudo(el, p.name)) return true;
+    const doc = el.ownerDocument;
+    const active = doc ? doc.activeElement : null;
+    if (!active) return false;
+    if (active === el) return true;
+    return typeof el.contains === 'function' && el.contains(active);
+  }
+  return hasPseudo(el, p.name);
+}
+function matchesAttr(el, a) {
+  const v = readAttr(el, a.name);
+  if (v === null || v === undefined) return false;
+  if (a.op === null) return true;
+  let val = typeof v === 'string' ? v : String(v);
+  let expected = a.value == null ? '' : String(a.value);
+  if (a.caseInsensitive) { val = val.toLowerCase(); expected = expected.toLowerCase(); }
+  switch (a.op) {
+    case '=': return val === expected;
+    case '~=': return expected !== '' && !/\s/.test(expected) && val.split(/\s+/).includes(expected);
+    case '|=': return val === expected || val.startsWith(`${expected}-`);
+    case '^=': return expected !== '' && val.startsWith(expected);
+    case '$=': return expected !== '' && val.endsWith(expected);
+    case '*=': return expected !== '' && val.includes(expected);
+    default: return false;
+  }
+}
+export function matchesCompound(el, compound) {
+  if (!isElement(el)) return false;
+  if (compound.unsupported) return false;
+  if (compound.tag && compound.tag !== '*' && String(el.tagName || '').toUpperCase() !== compound.tag) return false;
+  if (compound.id !== null && readAttr(el, 'id') !== compound.id) return false;
+  if (compound.classes.length) {
+    const have = new Set(parseClassList(readAttr(el, 'class') ?? ''));
+    for (const c of compound.classes) if (!have.has(c)) return false;
+  }
+  for (const a of compound.attrs) {
+    if (!matchesAttr(el, a)) return false;
+  }
+  for (const p of compound.pseudos) {
+    if (!matchesPseudo(el, p)) return false;
+  }
+  return true;
+}
+function matchesComplexAt(el, parts, idx) {
+  if (!matchesCompound(el, parts[idx].compound)) return false;
+  if (idx === 0) return true;
+  const comb = parts[idx].combinator;
+  if (comb === '>') {
+    const p = el.parentNode;
+    return isElement(p) && matchesComplexAt(p, parts, idx - 1);
+  }
+  if (comb === ' ') {
+    let p = el.parentNode;
+    while (p) {
+      if (isElement(p) && matchesComplexAt(p, parts, idx - 1)) return true;
+      p = p.parentNode;
+    }
+    return false;
+  }
+  if (comb === '+') {
+    const sib = prevElementSibling(el);
+    return sib ? matchesComplexAt(sib, parts, idx - 1) : false;
+  }
+  if (comb === '~') {
+    let sib = prevElementSibling(el);
+    while (sib) {
+      if (matchesComplexAt(sib, parts, idx - 1)) return true;
+      sib = prevElementSibling(sib);
+    }
+    return false;
+  }
+  return false;
+}
+export function matchesAnyGroup(el, groups) {
+  return groups.some((parts) => matchesComplexAt(el, parts, parts.length - 1));
+}
+export function collectElements(root, includeRoot) {
+  const out = [];
+  const walk = (node, includeSelf) => {
+    if (includeSelf && isElement(node)) out.push(node);
+    if (node && node.childNodes) {
+      for (const c of node.childNodes) {
+        if (isElement(c)) out.push(c);
+        walk(c, false);
+      }
+    }
+  };
+  walk(root, includeRoot);
+  return out;
+}
+/** 给结果数组挂上非枚举的 item(index) 方法（NodeList 兼容）。 */
+export function makeNodeList(items) {
+  const list = Array.isArray(items) ? items.slice() : Array.from(items);
+  Object.defineProperty(list, 'item', {
+    value: function item(index) {
+      const i = Number(index);
+      if (!Number.isInteger(i) || i < 0 || i >= this.length) return null;
+      return this[i];
+    },
+    enumerable: false,
+    configurable: true,
+    writable: true,
+  });
+  return list;
+}
+
+// ---- #id 快路径（仅文档级单 #id querySelector，且结果复核 id 属性）----
+function isWithinRoot(root, el, includeRoot) {
+  if (el === root) return !!includeRoot;
+  return typeof root.contains === 'function' ? root.contains(el) : false;
+}
+function isDocumentScope(root, includeRoot) {
+  if (!root) return false;
+  if (root.nodeType === 9) return true;
+  if (!includeRoot) return false;
+  const doc = root.ownerDocument;
+  return !!(doc && doc.documentElement === root);
+}
+function queryDocumentById(root, id) {
+  const doc = root.nodeType === 9 ? root : root.ownerDocument;
+  if (!doc || typeof doc.getElementById !== 'function') return null;
+  const el = doc.getElementById(id);
+  if (!el || !isElement(el)) return null;
+  if (readAttr(el, 'id') !== id) return null;
+  if (root.nodeType === 9) return el;
+  return isWithinRoot(root, el, true) ? el : null;
+}
+export function queryAll(root, selector, includeRoot) {
+  const compiled = compileSelector(selector);
+  const groups = compiled.groups;
+  return makeNodeList(collectElements(root, includeRoot).filter((el) => matchesAnyGroup(el, groups)));
+}
+export function queryOne(root, selector, includeRoot) {
+  const compiled = compileSelector(selector);
+  if (compiled.idList && compiled.idList.length === 1 && isDocumentScope(root, includeRoot)) {
+    return queryDocumentById(root, compiled.idList[0]);
+  }
+  const groups = compiled.groups;
+  for (const el of collectElements(root, includeRoot)) {
+    if (matchesAnyGroup(el, groups)) return el;
+  }
+  return null;
+}
+export function matchesElement(el, selector) {
+  const compiled = compileSelector(selector);
+  if (compiled.idList) {
+    if (!isElement(el)) return false;
+    const id = readAttr(el, 'id');
+    return compiled.idList.includes(id);
+  }
+  return matchesAnyGroup(el, compiled.groups);
+}
+export { STRUCTURAL_PSEUDOS, STATE_PSEUDOS };

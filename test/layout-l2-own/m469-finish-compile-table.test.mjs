@@ -224,7 +224,7 @@ test('M469 wasm budget + structural invariants (budget-only policy): <= 584,723 
   assert.ok(bytes.byteLength <= WASM_BUDGET, `wasm size budget ${WASM_BUDGET} exceeded: ${bytes.byteLength}`);
   const mod = new WebAssembly.Module(bytes);
   assert.equal(WebAssembly.Module.imports(mod).length, 0, 'wasm has 0 external imports');
-  assert.equal(WebAssembly.Module.exports(mod).length, 23, 'wasm keeps the 23 frozen ABI exports');
+  assert.equal(WebAssembly.Module.exports(mod).length, 26, 'wasm keeps the 26 frozen ABI exports');
 });
 
 test('M469 source contract: LengthSlot/LENGTH_FIELDS/EDGE_FIELDS/FONT_INPUT_FIELDS order, loops and accessors match the table contract', () => {

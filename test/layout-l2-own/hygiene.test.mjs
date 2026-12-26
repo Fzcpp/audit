@@ -137,7 +137,7 @@ test('⑥ scope guard self-check: isGitPathDirty detects dirty protected files a
   assert.equal(typeof isGitPathDirty(repoRoot, relProbe, 'HEAD'), 'boolean');
 });
 
-test('⑥ own kernel wasm budget + structural invariants (M267..M469 provenance; M429 budget-only policy: <= 584,723 B, valid wasm header, non-empty, 0 imports, 23 exports)', () => {
+test('⑥ own kernel wasm budget + structural invariants (M267..M469 provenance; M429 budget-only policy: <= 584,723 B, valid wasm header, non-empty, 0 imports, 26 exports)', () => {
   const bytes = readOwnWasm();
   // M267 pinned artifact: HashMap pre-sizing (audit_abi.rs register_styles /
   // build_full_session) + [profile.release] codegen-units=1, strip=true.
@@ -818,6 +818,17 @@ test('⑥ own kernel wasm budget + structural invariants (M267..M469 provenance;
   // [0.9554, 0.9842], warm 0.9866 [0.9831, 0.9988]). Absolute ms are not
   // comparable across sessions; touched codesize is not converted to browser
   // latency and browser/device gains are unverified.
+  // M522 (per-line LineBox ABI, additive): adds read-only exports
+  // audit_line_output_ptr/count/stride (stride 8 f32 rows:
+  // [node_id, line_index, start_char, end_char, x, width, baseline_y, flags],
+  // bit0 first line / bit1 last line). Rows are filled synchronously by
+  // write_output_rows during audit_step Full and Delta (slot order then
+  // line_index), cleared on failure/protocol error. Existing stride-12 box
+  // output and the 20 prior function exports are unchanged; imports stay 0.
+  // Exports 23 -> 26. Provenance of the committed dist artifact: 518,961 B,
+  // sha256 d94efe712215d1bc8147fbd2cf0d530ee2ea53f45b6f451cf3df54d950f0bcae
+  // (two fresh --offline --locked rebuilds in separate empty CARGO_TARGET_DIRs
+  // byte-identical; budget 584,723 B unchanged).
   // M429 budget-only policy: no exact size/sha pin. Provenance of the committed
   // dist artifact at the M429 baseline (for reviewers rebuilding in a clean
   // CARGO_TARGET_DIR and comparing against dist directly): 525,926 B,
@@ -831,7 +842,7 @@ test('⑥ own kernel wasm budget + structural invariants (M267..M469 provenance;
   assert.ok(bytes.byteLength <= OWN_WASM_BUDGET, `wasm size budget ${OWN_WASM_BUDGET} exceeded: ${bytes.byteLength}`);
   const mod = new WebAssembly.Module(bytes);
   assert.equal(WebAssembly.Module.imports(mod).length, 0, 'wasm has 0 external imports');
-  assert.equal(WebAssembly.Module.exports(mod).length, 23, 'wasm keeps the 23 frozen ABI exports');
+  assert.equal(WebAssembly.Module.exports(mod).length, 26, 'wasm keeps the 26 frozen ABI exports (M522 adds 3 read-only line-output exports)');
 });
 
 test('⑥ options.now clock injection works and default clock stays pure (no Date.now / performance)', async () => {
