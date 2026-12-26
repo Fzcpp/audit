@@ -11,6 +11,9 @@
 // renderer 传给 withMountTiming 测得 frameMs。M454：re-export M454 wx-mount-pipeline
 // （mountPipeline 命名空间 + createWxMountPipeline / WX_MOUNT_PIPELINE_* 常量与错误类），
 // 把「内核布局 → drawPlan → 渲染器上传/首帧 → withMountTiming 计时」串进共享引擎 bundle。
+// M464：按 M460 场景 A 移除仅因入口 re-export 才被拉入的 3 组非运行时导出
+// （font-shaper-rs/l1-bridge + sfnt-info、package-validator/validate-bundle、
+// runtime/air1-runtime-bridge）；Node 侧测试/工具仍直接导入各自 src/ 模块。
 // 所有导出来自纯 JS 模块（零 node: 导入），可被 M425 bundler 降级为 ES2018/CommonJS。
 
 import { createWxEngineBoot } from '../../src/platform/wx/wx-engine-boot.mjs';
@@ -24,11 +27,8 @@ export * as mountRenderer from '../../src/platform/wx/wx-mount-renderer.mjs';
 export * as mountPipeline from '../../src/platform/wx/wx-mount-pipeline.mjs';
 export * as kernel from '../../kernel/session.mjs';
 export * as fontShaper from '../../src/font-shaper-rs/index.mjs';
-export * as fontShaperBridge from '../../src/font-shaper-rs/l1-bridge.mjs';
 export * as ir from '../../src/ir/container.mjs';
 export * as loader from '../../src/ir-loader/load-template.mjs';
-export * as validator from '../../src/package-validator/validate-bundle.mjs';
-export * as runtimeBridge from '../../src/runtime/air1-runtime-bridge.mjs';
 export * as textL1 from '../../src/text-l1/pen-run.mjs';
 
 export {
@@ -53,15 +53,6 @@ export {
 } from '../../src/font-shaper-rs/index.mjs';
 
 export {
-  FontShaperBridgeError,
-  buildTextBundleFromShaper,
-  createFontMetricsResolver,
-  createFontShaperAdvanceProvider,
-  createFontShaperGlyphProvider,
-  measureRun,
-} from '../../src/font-shaper-rs/l1-bridge.mjs';
-
-export {
   IrContainer,
   buildContainer,
   buildStringsSection,
@@ -78,20 +69,6 @@ export {
   openTemplatePackage,
   validatePackage,
 } from '../../src/ir-loader/load-template.mjs';
-
-export {
-  PackageValidationError,
-  sha256Hex,
-  validateAir1Bytes,
-  validatePackageBundle,
-} from '../../src/package-validator/validate-bundle.mjs';
-
-export {
-  AIR1_BRIDGE_VERSION,
-  adaptAir1TemplateForRuntime,
-  buildRuntimeTemplatesFromAir1,
-  materializeRuntimeStateOps,
-} from '../../src/runtime/air1-runtime-bridge.mjs';
 
 export {
   computePenDelta,

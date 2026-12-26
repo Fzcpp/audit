@@ -2,6 +2,10 @@
 // 纯 Node（L1-static-file-bytes-only）：覆盖模块图、ES2018 降级语义与残留语法、
 // 双 wasm 落位、shared/ 保留目标、plan 阶段 fail-closed、--force/marker 行为与
 // 既有 fail 级 package gate；不证明微信模拟器（L3）或真机（L4）结论。
+// M464：默认入口按 M460 场景 A 移除 3 组仅因 re-export 被拉入的模块
+// （font-shaper-rs/l1-bridge + sfnt-info、package-validator/validate-bundle、
+// runtime/air1-runtime-bridge），真实闭包 49→45 模块；闭包/降级/导出断言同步为
+// 裁剪后实测值，并锁定这些 export-only 模块与符号不得回流默认引擎 bundle。
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
@@ -304,38 +308,50 @@ test('M425 real engine bundle covers G3 down-level modules, parses as ES2018, pa
   assert.equal(bundle.schemaVersion, ENGINE_BUNDLE_SCHEMA_VERSION);
   assert.equal(bundle.targetEcmaVersion, 2018);
   assert.equal(bundle.entryRel, ENGINE_ENTRY_REL);
-  assert.ok(bundle.moduleCount >= 20, `expected >= 20 modules in real engine closure, got ${bundle.moduleCount}`);
+  // M464：M460 场景 A 移除 3 组 export-only 模块后默认闭包 49→45，精确锁定防回流。
+  assert.equal(bundle.moduleCount, 45, `real engine closure must be 45 modules after M464 trim, got ${bundle.moduleCount}`);
   assert.equal(bundle.sha256, sha256(bundle.code));
   assert.equal(bundle.bytes, Buffer.byteLength(bundle.code, 'utf8'));
   assert.ok(bundle.bytes < 4 * 1024 * 1024, 'real engine bundle should fit main-package remaining budget');
 
-  // M423 G3：必须覆盖至少 8 个含 ?? 模块与 3 个含 ?. 模块。
+  // M423 G3：必须覆盖至少 8 个含 ?? 模块与 1 个含 ?. 模块。
+  // M464：裁剪掉 l1-bridge、validate-bundle、air1-runtime-bridge 后，降级计数从
+  // ??107/?.6/catch85（含 ?? 模块 11、含 ?. 模块 3）变为 ??97/?.4/catch67
+  // （含 ?? 模块 8、含 ?. 模块 1）；下限同步为裁剪后实测值，ES2018 复解析与
+  // 残留 token 零容忍门保持不变。
   assert.ok(bundle.downgrades.modulesWithNullishCoalescing >= 8, `modules with ?? = ${bundle.downgrades.modulesWithNullishCoalescing}`);
-  assert.ok(bundle.downgrades.modulesWithOptionalChaining >= 3, `modules with ?. = ${bundle.downgrades.modulesWithOptionalChaining}`);
-  assert.ok(bundle.downgrades.nullishCoalescing > 100);
-  assert.ok(bundle.downgrades.optionalChaining > 0);
+  assert.ok(bundle.downgrades.modulesWithOptionalChaining >= 1, `modules with ?. = ${bundle.downgrades.modulesWithOptionalChaining}`);
+  assert.ok(bundle.downgrades.nullishCoalescing >= 97, `?? downgraded = ${bundle.downgrades.nullishCoalescing}`);
+  assert.ok(bundle.downgrades.optionalChaining >= 4, `?. downgraded = ${bundle.downgrades.optionalChaining}`);
   assert.ok(bundle.downgrades.optionalCatchBinding > 0);
   assert.ok(bundle.downgrades.bigintLiteral >= 2);
 
   const byPath = new Map(bundle.modules.map((m) => [m.path, m]));
   for (const rel of [
     'src/ir-loader/build-sections.mjs',
-    'src/runtime/air1-runtime-bridge.mjs',
-    'src/package-validator/validate-bundle.mjs',
     'src/ir/container.mjs',
     'src/ir-loader/format.mjs',
     'src/ir-loader/patch-codec.mjs',
     'src/ir-loader/load-template.mjs',
     'src/font-shaper-rs/index.mjs',
-    'src/font-shaper-rs/l1-bridge.mjs',
     'src/text-l1/advance-cache.mjs',
     'src/text-l1/pen-run.mjs',
   ]) {
     assert.ok(byPath.has(rel), `real engine closure must include ${rel}`);
   }
-  for (const rel of ['src/ir-loader/build-sections.mjs', 'src/runtime/air1-runtime-bridge.mjs', 'src/package-validator/validate-bundle.mjs']) {
-    assert.ok(byPath.get(rel).downgrades.optionalChaining > 0, `${rel} must exercise ?. downgrade`);
+  // M464：仅因入口 re-export 被拉入的模块不得回到默认 bundle（测试仍可直接从 src/ 导入）。
+  for (const rel of [
+    'src/font-shaper-rs/l1-bridge.mjs',
+    'src/font-shaper-rs/sfnt-info.mjs',
+    'src/package-validator/validate-bundle.mjs',
+    'src/runtime/air1-runtime-bridge.mjs',
+  ]) {
+    assert.ok(!byPath.has(rel), `M464: export-only module must stay out of the default engine closure: ${rel}`);
   }
+  assert.ok(
+    byPath.get('src/ir-loader/build-sections.mjs').downgrades.optionalChaining > 0,
+    'src/ir-loader/build-sections.mjs must exercise ?. downgrade',
+  );
   assert.ok(byPath.get('src/text-l1/pen-run.mjs').downgrades.nullishCoalescing > 0);
   assert.ok(byPath.get('src/font-shaper-rs/index.mjs').downgrades.nullishCoalescing > 0);
 
@@ -343,13 +359,65 @@ test('M425 real engine bundle covers G3 down-level modules, parses as ES2018, pa
   assert.deepEqual(scanSourceText(bundle.code, 'shared/audit-engine.js'), [], 'real engine bundle must satisfy wx-ir-audit source rules');
 
   const exportsObj = loadBundleInVm(bundle.code);
-  for (const name of ['createAuditKernelSessionSync', 'validateAuditWasmExports', 'loadFontShaper', 'openContainer', 'validateAir1Bytes', 'penRun', 'runtimeBridge', 'kernel']) {
+  for (const name of [
+    'createAuditKernelSessionSync',
+    'validateAuditWasmExports',
+    'loadFontShaper',
+    'openContainer',
+    'penRun',
+    'kernel',
+    'fontShaper',
+    'bootWxAuditEngine',
+    'bootAuditEngine',
+    'createWxAuditEngineBoot',
+    'withMountTiming',
+    'wrapMount',
+    'createWxMountPipeline',
+    'mountPipeline',
+    'mountRenderer',
+    'mountTiming',
+  ]) {
     assert.ok(Object.prototype.hasOwnProperty.call(exportsObj, name), `bundle export missing: ${name}`);
   }
   assert.equal(typeof exportsObj.createAuditKernelSessionSync, 'function');
   assert.equal(typeof exportsObj.loadFontShaper, 'function');
   assert.equal(typeof exportsObj.openContainer, 'function');
-  assert.equal(typeof exportsObj.validateAir1Bytes, 'function');
+  assert.equal(typeof exportsObj.bootWxAuditEngine, 'function');
+  assert.equal(typeof exportsObj.bootAuditEngine, 'function');
+  assert.equal(typeof exportsObj.createWxAuditEngineBoot, 'function');
+  assert.equal(typeof exportsObj.withMountTiming, 'function');
+  assert.equal(typeof exportsObj.wrapMount, 'function');
+  assert.equal(typeof exportsObj.createWxMountPipeline, 'function');
+  assert.equal(
+    exportsObj.mountPipeline.createWxMountPipeline,
+    exportsObj.createWxMountPipeline,
+    'mountPipeline namespace must expose the runtime pipeline factory',
+  );
+  // M464：3 组 export-only 模块的命名空间与具名导出不得回流默认引擎 bundle。
+  for (const name of [
+    'fontShaperBridge',
+    'FontShaperBridgeError',
+    'buildTextBundleFromShaper',
+    'createFontMetricsResolver',
+    'createFontShaperAdvanceProvider',
+    'createFontShaperGlyphProvider',
+    'measureRun',
+    'validator',
+    'PackageValidationError',
+    'sha256Hex',
+    'validateAir1Bytes',
+    'validatePackageBundle',
+    'runtimeBridge',
+    'AIR1_BRIDGE_VERSION',
+    'adaptAir1TemplateForRuntime',
+    'buildRuntimeTemplatesFromAir1',
+    'materializeRuntimeStateOps',
+  ]) {
+    assert.ok(
+      !Object.prototype.hasOwnProperty.call(exportsObj, name),
+      `M464: export-only symbol must not be in the default bundle: ${name}`,
+    );
+  }
   assert.equal(exportsObj.fontShaper.default, exportsObj.loadFontShaper, 'inner default exports must survive ESM->CJS rewrite');
   const container = exportsObj.openContainer(buildMinimalAir1BytesForTest());
   assert.equal(container.magic, 'AIR1');
