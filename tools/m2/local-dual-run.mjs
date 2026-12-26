@@ -88,6 +88,8 @@ import {
   renderOptInMarkdownReport,
   optinArmVerdict,
   eventTapInitScriptSource,
+  buildOptinUnavailableCollectorOutcome,
+  buildOptinPageErrorCollectorMetadata,
 } from './optin-arm.mjs';
 
 export const LOCAL_DUAL_RUN_SCHEMA_VERSION = 'm2-optin-local-dual-run/1';
@@ -996,6 +998,14 @@ export async function runLocalDualRun(options = {}) {
         } catch (err) {
           const message = clipText(err && err.stack ? err.stack : err, 800);
           const verdict = optinArmVerdict(arm, { installed: false, installError: message });
+          // M371: an arm that crashed before producing a trace keeps the four
+          // collector channels explicitly ABSENT (no fabricated 0) and records
+          // all five unmeasured ('arm-crashed') in pageErrorCollector.
+          const collectorOutcome = buildOptinUnavailableCollectorOutcome(
+            'arm-crashed',
+            { stage: 'arm', code: 'arm-crashed', message },
+            null,
+          );
           trace = {
             gameId: spec.id,
             arm,
@@ -1013,6 +1023,7 @@ export async function runLocalDualRun(options = {}) {
             optInArmOk: verdict.ok,
             installStatus: verdict.installStatus,
             installError: verdict.installError,
+            pageErrorCollector: buildOptinPageErrorCollectorMetadata(collectorOutcome),
           };
         }
         rawTraces.push(trace);

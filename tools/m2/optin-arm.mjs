@@ -95,6 +95,7 @@ import {
   seekInfiniteInPage,
   SETTLE_EVALUATE_MS,
 } from './settle-wait.mjs';
+import { attachPageErrorCollector } from './pageerror-collect.mjs';
 
 export const OPTIN_ARM_SCHEMA_VERSION = 'm2-optin-arm/1';
 export const OPTIN_P0_SCHEMA_VERSION = 'm2-dom-p0-optin/1';
@@ -1180,6 +1181,420 @@ export function optinArmVerdict(arm, readback) {
 }
 
 // ---------------------------------------------------------------------------
+// M371: M2 page-error five-channel collector wiring (fail-closed; mirrors
+// M361 remote-worker semantics). Every local dual-run arm attaches the M356
+// collector right after newPage (before any addInitScript), collects + detaches
+// it BEFORE context.close(), spreads ONLY measured `traceChannels` into the
+// arm trace, and records `pageErrorCollector` metadata. Unmeasured channels
+// stay absent from the trace (never a fabricated 0), and the legacy trace
+// fields keep their existing names/semantics.
+// ---------------------------------------------------------------------------
+
+export const M2_OPTIN_PAGEERROR_CHANNELS = Object.freeze([
+  'pageErrors',
+  'http404s',
+  'unhandledRejections',
+  'whiteScreens',
+  'crashes',
+]);
+
+const MAX_COLLECTOR_EVENT_COUNT = 10000;
+const MAX_COLLECTOR_ERROR_LENGTH = 300;
+const MAX_COLLECTOR_ERRORS = 20;
+const MAX_COLLECTOR_URL_LENGTH = 4096;
+
+function isArraySafeCollector(value) {
+  try {
+    return Array.isArray(value);
+  } catch {
+    return false;
+  }
+}
+
+function readCollectorOwn(obj, key) {
+  if (obj === null || (typeof obj !== 'object' && typeof obj !== 'function')) {
+    return { ok: true, present: false, value: undefined };
+  }
+  let has;
+  try {
+    has = Object.prototype.hasOwnProperty.call(obj, key);
+  } catch {
+    return { ok: false, present: false, value: undefined };
+  }
+  if (!has) return { ok: true, present: false, value: undefined };
+  let value;
+  try {
+    value = obj[key];
+  } catch {
+    return { ok: false, present: true, value: undefined };
+  }
+  return { ok: true, present: true, value };
+}
+
+function readCollectorMember(collector, key) {
+  try {
+    return collector ? collector[key] : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+function collectorErrCode(err, fallback) {
+  try {
+    return err && typeof err === 'object' && typeof err.code === 'string' && err.code
+      ? clipMessage(err.code, 80)
+      : fallback;
+  } catch {
+    return fallback;
+  }
+}
+
+function collectorErrMessage(err) {
+  return clipMessage(err, MAX_COLLECTOR_ERROR_LENGTH);
+}
+
+function safeLabel(value, fallback) {
+  try {
+    if (value === undefined || value === null) return fallback;
+    const text = String(value);
+    return text ? text : fallback;
+  } catch {
+    return fallback;
+  }
+}
+
+function collectorErrorRecord(stage, code, message) {
+  return {
+    stage: safeLabel(stage, 'collector'),
+    code: safeLabel(code, 'unknown'),
+    message: clipMessage(message === undefined || message === null ? '' : message, MAX_COLLECTOR_ERROR_LENGTH),
+  };
+}
+
+export function buildOptinUnavailableCollectorOutcome(status, error = null, pageErrorsSource = 'legacy') {
+  const safeStatus = typeof status === 'string' && status ? status : 'not-attached';
+  let errorRecord = null;
+  if (error) {
+    const stageField = readCollectorOwn(error, 'stage');
+    const codeField = readCollectorOwn(error, 'code');
+    const messageField = readCollectorOwn(error, 'message');
+    errorRecord = collectorErrorRecord(
+      stageField.ok && stageField.present ? stageField.value : 'collector',
+      codeField.ok && codeField.present ? codeField.value : safeStatus,
+      messageField.ok && messageField.present ? messageField.value : safeStatus,
+    );
+  }
+  const outcome = {
+    status: safeStatus,
+    schemaVersion: null,
+    traceChannels: {},
+    measuredChannels: [],
+    unmeasuredChannels: [...M2_OPTIN_PAGEERROR_CHANNELS],
+    unmeasuredReasons: {},
+    errors: errorRecord ? [errorRecord] : [],
+    pageErrorsSource: pageErrorsSource === undefined ? 'legacy' : pageErrorsSource,
+  };
+  for (const name of M2_OPTIN_PAGEERROR_CHANNELS) outcome.unmeasuredReasons[name] = safeStatus;
+  return outcome;
+}
+
+function sanitizeCollectorChannel(name, value) {
+  if (!isArraySafeCollector(value)) {
+    return { ok: false, message: `${name} 通道必须为数组` };
+  }
+  let len;
+  try {
+    len = value.length;
+  } catch {
+    return { ok: false, message: `${name} 通道 length 无法读取` };
+  }
+  if (!Number.isSafeInteger(len) || len < 0 || len > MAX_COLLECTOR_EVENT_COUNT) {
+    return { ok: false, message: `${name} 通道长度非法` };
+  }
+  const events = [];
+  for (let i = 0; i < len; i += 1) {
+    let item;
+    try {
+      item = value[i];
+    } catch {
+      return { ok: false, message: `${name}[${i}] 无法读取` };
+    }
+    if (name === 'http404s') {
+      if (typeof item !== 'string' || item.trim().length === 0) {
+        return { ok: false, message: `${name}[${i}] 必须为非空 URL 字符串` };
+      }
+      events.push(item.length > MAX_COLLECTOR_URL_LENGTH ? item.slice(0, MAX_COLLECTOR_URL_LENGTH) : item);
+      continue;
+    }
+    if (typeof item === 'string') {
+      if (item.trim().length === 0) {
+        return { ok: false, message: `${name}[${i}] 不能为空字符串` };
+      }
+      events.push(item);
+      continue;
+    }
+    if (isObjectRecord(item)) {
+      let keys;
+      try {
+        keys = Object.keys(item);
+      } catch {
+        return { ok: false, message: `${name}[${i}] 属性枚举失败` };
+      }
+      if (keys.length === 0) {
+        return { ok: false, message: `${name}[${i}] 不能为空事件对象` };
+      }
+      const copied = snapshotData(item);
+      if (!isObjectRecord(copied) || Object.keys(copied).length === 0) {
+        return { ok: false, message: `${name}[${i}] 事件对象无法复制` };
+      }
+      events.push(copied);
+      continue;
+    }
+    return { ok: false, message: `${name}[${i}] 必须为非空字符串或非空事件对象` };
+  }
+  return { ok: true, events };
+}
+
+/**
+ * Extract the five M349 raw-trace channels from a collector snapshot (pure,
+ * fail-closed). Only channels that the snapshot marks measured=true AND whose
+ * traceChannels entry passes shape validation are emitted; everything else is
+ * reported in unmeasuredChannels/unmeasuredReasons. Never mutates the snapshot.
+ */
+export function extractOptinArmPageErrorChannels(snapshot) {
+  const outcome = {
+    status: 'collected',
+    schemaVersion: null,
+    traceChannels: {},
+    measuredChannels: [],
+    unmeasuredChannels: [],
+    unmeasuredReasons: {},
+    errors: [],
+    pageErrorsSource: 'legacy',
+  };
+  const markAllUnmeasured = (reason, error) => {
+    if (error) outcome.errors.push(error);
+    for (const name of M2_OPTIN_PAGEERROR_CHANNELS) {
+      outcome.unmeasuredChannels.push(name);
+      outcome.unmeasuredReasons[name] = reason;
+    }
+    return outcome;
+  };
+  if (!isObjectRecord(snapshot)) {
+    outcome.status = 'snapshot-invalid';
+    return markAllUnmeasured('invalid-snapshot', collectorErrorRecord('snapshot', 'invalid-snapshot', 'collector snapshot 必须为纯对象'));
+  }
+  const schemaField = readCollectorOwn(snapshot, 'schemaVersion');
+  if (schemaField.ok && schemaField.present && typeof schemaField.value === 'string' && schemaField.value) {
+    outcome.schemaVersion = clipMessage(schemaField.value, 120);
+  }
+  const traceField = readCollectorOwn(snapshot, 'traceChannels');
+  if (!traceField.ok || !traceField.present || !isObjectRecord(traceField.value)) {
+    outcome.status = 'snapshot-invalid';
+    return markAllUnmeasured('invalid-snapshot', collectorErrorRecord('snapshot', 'invalid-snapshot', 'snapshot.traceChannels 必须为纯对象'));
+  }
+  const traceChannels = traceField.value;
+  const measuredField = readCollectorOwn(snapshot, 'measured');
+  if (!measuredField.ok || !measuredField.present || !isObjectRecord(measuredField.value)) {
+    outcome.status = 'snapshot-invalid';
+    return markAllUnmeasured('invalid-snapshot', collectorErrorRecord('snapshot', 'invalid-snapshot', 'snapshot.measured 必须为纯对象'));
+  }
+  const measuredMap = measuredField.value;
+  const reasonsField = readCollectorOwn(snapshot, 'unmeasuredReasons');
+  const reasonsMap = reasonsField.ok && reasonsField.present && isObjectRecord(reasonsField.value)
+    ? reasonsField.value
+    : null;
+  for (const name of M2_OPTIN_PAGEERROR_CHANNELS) {
+    const rawField = readCollectorOwn(traceChannels, name);
+    const hasRaw = rawField.ok && rawField.present;
+    const measuredEntry = readCollectorOwn(measuredMap, name);
+    const declaredMeasured = measuredEntry.ok && measuredEntry.present && measuredEntry.value === true;
+    if (!hasRaw || !declaredMeasured) {
+      let reason = null;
+      if (reasonsMap) {
+        const reasonEntry = readCollectorOwn(reasonsMap, name);
+        if (reasonEntry.ok && typeof reasonEntry.value === 'string' && reasonEntry.value) {
+          reason = clipMessage(reasonEntry.value, 120);
+        }
+      }
+      outcome.unmeasuredChannels.push(name);
+      outcome.unmeasuredReasons[name] = reason || 'unmeasured';
+      if (hasRaw && !declaredMeasured) {
+        outcome.errors.push(collectorErrorRecord('snapshot', 'channel-marked-unmeasured', `${name} 出现在 traceChannels 但 measured 未声明为 true，按未测处理`));
+      }
+      continue;
+    }
+    const sanitized = sanitizeCollectorChannel(name, rawField.value);
+    if (!sanitized.ok) {
+      outcome.unmeasuredChannels.push(name);
+      outcome.unmeasuredReasons[name] = 'invalid-channel';
+      outcome.errors.push(collectorErrorRecord('snapshot', 'invalid-channel', sanitized.message));
+      continue;
+    }
+    outcome.traceChannels[name] = sanitized.events;
+    outcome.measuredChannels.push(name);
+  }
+  outcome.pageErrorsSource = outcome.measuredChannels.includes('pageErrors') ? 'collector' : 'legacy';
+  return outcome;
+}
+
+export function buildOptinPageErrorCollectorMetadata(outcome) {
+  const source = outcome && typeof outcome === 'object'
+    ? outcome
+    : buildOptinUnavailableCollectorOutcome('not-attached', null, 'legacy');
+  const statusField = readCollectorOwn(source, 'status');
+  const schemaField = readCollectorOwn(source, 'schemaVersion');
+  const measuredField = readCollectorOwn(source, 'measuredChannels');
+  const unmeasuredField = readCollectorOwn(source, 'unmeasuredChannels');
+  const reasonsField = readCollectorOwn(source, 'unmeasuredReasons');
+  const errorsField = readCollectorOwn(source, 'errors');
+  const sourceField = readCollectorOwn(source, 'pageErrorsSource');
+  const reasons = {};
+  if (reasonsField.ok && reasonsField.present && isObjectRecord(reasonsField.value)) {
+    let keys = [];
+    try { keys = Object.keys(reasonsField.value); } catch { keys = []; }
+    for (const key of keys) {
+      const entry = readCollectorOwn(reasonsField.value, key);
+      if (entry.ok && entry.present) reasons[key] = entry.value;
+    }
+  }
+  const errors = [];
+  if (errorsField.ok && errorsField.present && isArraySafeCollector(errorsField.value)) {
+    let len = 0;
+    try { len = errorsField.value.length; } catch { len = 0; }
+    for (let i = 0; i < len; i += 1) {
+      let item;
+      try { item = errorsField.value[i]; } catch { item = null; }
+      const stageField = readCollectorOwn(item, 'stage');
+      const codeField = readCollectorOwn(item, 'code');
+      const messageField = readCollectorOwn(item, 'message');
+      errors.push(collectorErrorRecord(
+        stageField.ok && stageField.present ? stageField.value : 'collector',
+        codeField.ok && codeField.present ? codeField.value : 'unknown',
+        messageField.ok && messageField.present ? messageField.value : '',
+      ));
+    }
+  }
+  const pageErrorsSource = sourceField.ok && sourceField.present && sourceField.value !== null && sourceField.value !== undefined
+    ? sourceField.value
+    : null;
+  return {
+    status: statusField.ok && statusField.present && typeof statusField.value === 'string' && statusField.value
+      ? statusField.value
+      : 'not-attached',
+    schemaVersion: schemaField.ok && schemaField.present && typeof schemaField.value === 'string' && schemaField.value
+      ? schemaField.value
+      : null,
+    measuredChannels: measuredField.ok && measuredField.present && isArraySafeCollector(measuredField.value)
+      ? measuredField.value.slice()
+      : [],
+    unmeasuredChannels: unmeasuredField.ok && unmeasuredField.present && isArraySafeCollector(unmeasuredField.value)
+      ? unmeasuredField.value.slice()
+      : [],
+    unmeasuredReasons: reasons,
+    errors,
+    pageErrorsSource,
+  };
+}
+
+/**
+ * Attach the M356 collector to a freshly opened arm page. Never throws: any
+ * attach failure returns `{ collector: null, error }` so the arm trace keeps
+ * only legacy fields plus pageErrorCollector metadata (all channels unmeasured).
+ */
+export async function attachOptinArmPageErrorCollector(page, context, deps = undefined) {
+  const options = isObjectRecord(deps) ? deps : {};
+  const injectedAttach = readCollectorOwn(options, 'attach');
+  const attachFn = injectedAttach.ok && typeof injectedAttach.value === 'function'
+    ? injectedAttach.value
+    : attachPageErrorCollector;
+  let collector = null;
+  try {
+    collector = await attachFn(page, { context });
+  } catch (err) {
+    return {
+      collector: null,
+      error: collectorErrorRecord('attach', collectorErrCode(err, 'attach-failed'), collectorErrMessage(err)),
+    };
+  }
+  const collectFn = readCollectorMember(collector, 'collect');
+  const detachFn = readCollectorMember(collector, 'detach');
+  const snapshotFn = readCollectorMember(collector, 'snapshot');
+  if (typeof collectFn !== 'function' || typeof detachFn !== 'function' || typeof snapshotFn !== 'function') {
+    try {
+      if (typeof detachFn === 'function') collector.detach();
+    } catch { /* best-effort cleanup of a malformed collector */ }
+    return {
+      collector: null,
+      error: collectorErrorRecord('attach', 'attach-failed', 'collector API 缺少 collect/detach/snapshot'),
+    };
+  }
+  return { collector, error: null };
+}
+
+/**
+ * Collect + detach one arm's collector (always in that order). collect()
+ * refreshes unhandled rejections and runs the white-screen probe. On any
+ * failure the affected channels are omitted (fail-closed), detach still runs,
+ * and the reason is recorded in errors.
+ */
+export async function finalizeOptinArmPageErrorCollector(collector) {
+  const collectFn = readCollectorMember(collector, 'collect');
+  const detachFn = readCollectorMember(collector, 'detach');
+  const snapshotFn = readCollectorMember(collector, 'snapshot');
+  if (typeof collectFn !== 'function' || typeof detachFn !== 'function' || typeof snapshotFn !== 'function') {
+    try {
+      if (typeof detachFn === 'function') detachFn.call(collector);
+    } catch { /* best effort */ }
+    return buildOptinUnavailableCollectorOutcome('not-attached', null, 'legacy');
+  }
+  const stageErrors = [];
+  let snapshot = null;
+  let status = 'collected';
+  try {
+    snapshot = await collectFn.call(collector);
+  } catch (err) {
+    status = 'collect-failed';
+    stageErrors.push(collectorErrorRecord('collect', collectorErrCode(err, 'collect-failed'), collectorErrMessage(err)));
+  }
+  try {
+    const detachResult = detachFn.call(collector);
+    if (
+      detachResult
+      && typeof detachResult === 'object'
+      && isArraySafeCollector(detachResult.cleanupErrors)
+      && detachResult.cleanupErrors.length > 0
+    ) {
+      stageErrors.push(collectorErrorRecord('detach', 'cleanup-errors', `${detachResult.cleanupErrors.length} 个 listener 卸载失败`));
+    }
+  } catch (err) {
+    stageErrors.push(collectorErrorRecord('detach', collectorErrCode(err, 'detach-failed'), collectorErrMessage(err)));
+  }
+  if (status === 'collected' && snapshot === null) {
+    status = 'collect-failed';
+    stageErrors.push(collectorErrorRecord('collect', 'collect-failed', 'collector.collect() 未返回 snapshot'));
+  }
+  let outcome;
+  if (status !== 'collected') {
+    outcome = buildOptinUnavailableCollectorOutcome(status, null, 'legacy');
+  } else {
+    outcome = extractOptinArmPageErrorChannels(snapshot);
+    if (outcome.status === 'collected' && outcome.errors.length > 0) outcome.status = 'snapshot-invalid';
+  }
+  const errors = [...stageErrors, ...outcome.errors].slice(0, MAX_COLLECTOR_ERRORS);
+  return {
+    status: outcome.status,
+    schemaVersion: outcome.schemaVersion,
+    traceChannels: outcome.traceChannels,
+    measuredChannels: outcome.measuredChannels,
+    unmeasuredChannels: outcome.unmeasuredChannels,
+    unmeasuredReasons: outcome.unmeasuredReasons,
+    errors,
+    pageErrorsSource: outcome.pageErrorsSource,
+  };
+}
+
+// ---------------------------------------------------------------------------
 // Shared trajectory arm driver (Playwright-shaped, injectable)
 // ---------------------------------------------------------------------------
 
@@ -1281,6 +1696,8 @@ export async function runTrajectoryArm(options = {}) {
   let flowError = null;
   let eventTapRaw = null;
   let optInRaw = null;
+  let collector = null;
+  let collectorOutcome = null;
   try {
     page = await context.newPage();
     if (typeof page.on === 'function') {
@@ -1294,6 +1711,16 @@ export async function runTrajectoryArm(options = {}) {
           }
         } catch { /* ignore */ }
       });
+    }
+    // M371: attach the five-channel collector right after newPage and BEFORE
+    // any addInitScript so its unhandledrejection init script and page/context
+    // listeners cover the whole arm. Attach failures are fail-closed (collector
+    // stays null, all five channels unmeasured, never a fabricated zero).
+    const attachedCollector = await attachOptinArmPageErrorCollector(page, context);
+    collector = attachedCollector.collector;
+    if (attachedCollector.error) {
+      collectorOutcome = buildOptinUnavailableCollectorOutcome('attach-failed', attachedCollector.error, 'legacy');
+      log(`collector attach FAIL game=${game.id} arm=${arm} stage=${attachedCollector.error.stage} code=${attachedCollector.error.code} msg=${clipMessage(attachedCollector.error.message, 160)}`);
     }
     if (payload.seed !== undefined && payload.seed !== null) {
       await page.addInitScript(randomSeedInitScriptSource(payload.seed));
@@ -1410,17 +1837,42 @@ export async function runTrajectoryArm(options = {}) {
       } catch (err) {
         optInRaw = { installed: false, installError: clipMessage(err, 400), tierCounts: null, fallbackEventsByReason: null, stats: null };
       }
+      // M371: collect (refresh rejections + white probe) and detach BEFORE the
+      // normal context.close(); a close while attached is recorded by the
+      // collector as a crash event. Failures stay fail-closed: unmeasured
+      // channels are omitted from the trace, never fabricated as zeros.
+      if (collector) {
+        try {
+          collectorOutcome = await withStepTimeout(
+            finalizeOptinArmPageErrorCollector(collector),
+            20000,
+            `collector(${game.id}/${arm})`,
+          );
+        } catch (err) {
+          try { collector.detach(); } catch { /* best effort */ }
+          collectorOutcome = buildOptinUnavailableCollectorOutcome(
+            'collect-failed',
+            collectorErrorRecord('collect', collectorErrCode(err, 'collect-failed'), collectorErrMessage(err)),
+            'legacy',
+          );
+        }
+        if (collectorOutcome.unmeasuredChannels.length > 0) {
+          log(`collector channels game=${game.id} arm=${arm} status=${collectorOutcome.status} measured=${collectorOutcome.measuredChannels.join(',') || 'none'} unmeasured=${collectorOutcome.unmeasuredChannels.join(',')}`);
+        }
+      }
     } else {
       eventTapRaw = { installed: false, version: null, order: 0, dropped: 0, events: [], error: 'no page created' };
       optInRaw = { installed: false, installError: 'no page created', tierCounts: null, fallbackEventsByReason: null, stats: null };
     }
+    if (!collectorOutcome) collectorOutcome = buildOptinUnavailableCollectorOutcome('not-attached', null, 'legacy');
     try { await context.close(); } catch { /* ignore */ }
   }
   const eventTap = snapshotData(eventTapRaw) || { installed: false, version: null, order: 0, dropped: 0, events: [], error: 'event tap readback missing' };
   const optInReadback = snapshotData(optInRaw) || { installed: false, installError: 'opt-in readback missing', tierCounts: null, fallbackEventsByReason: null, stats: null };
   const verdict = optinArmVerdict(arm, optInReadback);
   const completedArm = flowError == null && steps.length === game.steps.length;
-  return {
+  const collectorResult = collectorOutcome || buildOptinUnavailableCollectorOutcome('not-attached', null, 'legacy');
+  const trace = {
     gameId: game.id,
     arm,
     role: profile.role,
@@ -1440,6 +1892,17 @@ export async function runTrajectoryArm(options = {}) {
     installStatus: verdict.installStatus,
     installError: verdict.installError,
   };
+  // M371: spread ONLY measured collector channels (unmeasured ones stay
+  // absent so M349 reads measured=false; pageErrors overrides the legacy list
+  // with the collector's bounded events when measured, same as M361).
+  for (const name of M2_OPTIN_PAGEERROR_CHANNELS) {
+    if (hasOwn(collectorResult.traceChannels, name)) {
+      const copied = snapshotData(collectorResult.traceChannels[name]);
+      if (copied !== undefined) trace[name] = copied;
+    }
+  }
+  trace.pageErrorCollector = buildOptinPageErrorCollectorMetadata(collectorResult);
+  return trace;
 }
 
 // ---------------------------------------------------------------------------

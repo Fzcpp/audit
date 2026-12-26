@@ -3,6 +3,10 @@
 // the ABBA runner, and the real-launch path is exercised with a fake
 // `chromium.launch` returning the same fake browser. Slot tests use temp
 // `.team/slots` directories only.
+// M371: the legacy fake page/context below has no off()/on() cleanup hooks, so
+// the wired M356 collector fails closed (attach-failed) exactly as before —
+// no existing M343 assertion is relaxed; the five-channel path is covered by
+// test/m2/m371-*.test.mjs.
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
@@ -342,6 +346,13 @@ test('M343 teeth: local dual-run executes strict ABBA with a fresh context per a
     assert.equal(tr.expectedSteps, 5);
     assert.equal(tr.eventTap.installed, true);
     assert.equal(tr.flowError, null);
+    // M371: collector fail-closed metadata on the legacy fake driver (no
+    // fabricated channel zeros; existing assertions above stay unchanged).
+    assert.equal(tr.pageErrorCollector.status, 'attach-failed');
+    assert.deepEqual(tr.pageErrorCollector.measuredChannels, []);
+    for (const channel of ['http404s', 'unhandledRejections', 'whiteScreens', 'crashes']) {
+      assert.equal(Object.prototype.hasOwnProperty.call(tr, channel), false, `${channel} must stay absent when collector cannot attach`);
+    }
   }
   const md = fs.readFileSync(path.join(outDir, 'OPTIN-DUAL-RUN-REPORT.md'), 'utf8');
   assert.match(md, /opt-in 实验臂双跑 P0 报告/);
