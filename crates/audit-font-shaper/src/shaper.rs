@@ -813,18 +813,25 @@ fn check_cmap_unicode_formats(face: &Face<'_>) -> Result<(), ShaperError> {
         return Ok(());
     };
     let mut any_unicode = false;
+    let mut any_base_mapping = false;
     for subtable in cmap.subtables {
         if !subtable.is_unicode() {
             continue;
         }
         any_unicode = true;
         match &subtable.format {
+            // Format 14 carries only Unicode Variation Sequence lookups; `Face::glyph_index`
+            // never reads it for base code point mapping, so faces that pair it with a
+            // format 4 / 12 base cmap (e.g. Noto Sans CJK) stay supported.
+            CmapFormat::UnicodeVariationSequences(_) => {}
             CmapFormat::SegmentMappingToDeltaValues(_)
-            | CmapFormat::SegmentedCoverage(_) => {}
+            | CmapFormat::SegmentedCoverage(_) => any_base_mapping = true,
             _ => return Err(ShaperError::UnsupportedCmapFormat),
         }
     }
-    let _ = any_unicode;
+    if any_unicode && !any_base_mapping {
+        return Err(ShaperError::UnsupportedCmapFormat);
+    }
     Ok(())
 }
 

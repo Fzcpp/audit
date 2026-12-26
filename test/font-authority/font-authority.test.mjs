@@ -436,7 +436,7 @@ test('.fbm1 snapshot requires fontHash binding provenance and context-stability 
   assert.equal(missingHash.reasonCode, REJECT_REASONS.FONT_HASH_MISSING);
 });
 
-test('homologous pen-instance coherence on ASCII, numeric HUD 0123456789, and CJK with zero delta (<0.01px) under zero bearing', async (t) => {
+test('homologous pen-instance coherence on ASCII, numeric HUD 0123456789, and CJK with zero delta (<0.01px) under zero bearing', async () => {
   const ttf = buildHudFixtureFont();
   const directShaper = await loadFontShaper(SHAPER_WASM_BYTES);
   directShaper.openFont(ttf, { faceIndex: 0, fontSizePx: 16 });
@@ -527,15 +527,46 @@ test('homologous pen-instance coherence on ASCII, numeric HUD 0123456789, and CJ
   assert.equal(smallBearingPlan.bearingOffsetsExact, true);
   assert.ok(smallBearingPlan.maxAdvanceDeltaPx < 0.01, 'bearing-corrected delta ~0');
   assert.ok(smallBearingPlan.maxPenInstanceDeltaPx <= 0.5, 'explicit bearing 0.4px stays within 0.5px raw gate');
+});
 
-  if (SYSTEM_CJK) {
-    const sysBytes = fs.readFileSync(SYSTEM_CJK);
-    const cjkAuth = createFontMetricsAuthority({ wasmModule: SHAPER_WASM_MODULE, fontBytes: sysBytes, faceIndex: 0, fontSizePx: 18 });
-    const cjkPlan = cjkAuth.buildPenInstancePlan('中文测试0123', {});
-    assert.equal(cjkPlan.coherent, true);
-    assert.ok(cjkPlan.maxAdvanceDeltaPx < 0.01);
-    t.diagnostic(`system CJK font ${SYSTEM_CJK}: maxAdvanceDeltaPx=${cjkPlan.maxAdvanceDeltaPx}`);
+test('M411: cmap format 14 UVS subtable does not block authority binding or CJK pen-instance coherence', () => {
+  const fontBytes = buildCustomTtf({
+    unitsPerEm: 1000,
+    ascender: 800,
+    descender: -200,
+    lineGap: 100,
+    glyph0Advance: 500,
+    charAdvances: {
+      '0': 600, '1': 600, '2': 600, '3': 600,
+      中: 1000, 文: 1000, 测: 1000, 试: 1000,
+      A: 700, ' ': 250,
+    },
+    cmapFormat14: true,
+  });
+  const authority = createFontMetricsAuthority({ wasmModule: SHAPER_WASM_MODULE, fontBytes, fontSizePx: 18 });
+  assert.ok(authority.authorityId, 'format 4 + format 14 font must bind to the font authority');
+  assert.equal(authority.authorityId.sourceKind, 'rust-font-shaper');
+  assert.equal(authority.authorityId.fontHash, fnv1a32(fontBytes));
+  const plan = authority.buildPenInstancePlan('中文测试0123', {});
+  assert.equal(plan.ok, true, `plan.ok reason=${plan.reasonCode}`);
+  assert.equal(plan.coherent, true, `plan.coherent reason=${plan.reasonCode}`);
+  assert.equal(plan.route, 'l1-direct');
+  assert.ok(plan.maxAdvanceDeltaPx < 0.01, `maxAdvanceDeltaPx=${plan.maxAdvanceDeltaPx}`);
+  assert.ok(plan.maxPenRunDeltaPx < 0.01, `maxPenRunDeltaPx=${plan.maxPenRunDeltaPx}`);
+});
+
+test('homologous pen-instance coherence on a real system CJK font (explicit skip when host has none)', (t) => {
+  if (!SYSTEM_CJK) {
+    t.skip('no system CJK font found at known Windows/Linux paths');
+    return;
   }
+  const sysBytes = fs.readFileSync(SYSTEM_CJK);
+  const cjkAuth = createFontMetricsAuthority({ wasmModule: SHAPER_WASM_MODULE, fontBytes: sysBytes, faceIndex: 0, fontSizePx: 18 });
+  assert.ok(cjkAuth.authorityId, `system CJK font ${SYSTEM_CJK} must bind to the font authority`);
+  const cjkPlan = cjkAuth.buildPenInstancePlan('中文测试0123', {});
+  assert.equal(cjkPlan.coherent, true, `${SYSTEM_CJK} coherent=false reason=${cjkPlan.reasonCode}`);
+  assert.ok(cjkPlan.maxAdvanceDeltaPx < 0.01, `${SYSTEM_CJK} maxAdvanceDeltaPx=${cjkPlan.maxAdvanceDeltaPx}`);
+  t.diagnostic(`system CJK font ${SYSTEM_CJK}: maxAdvanceDeltaPx=${cjkPlan.maxAdvanceDeltaPx}`);
 });
 
 test('L1 repeated fixed-width HUD updates hit advanceCache and do not recompute advances, kernelSteps or measureText', () => {
