@@ -171,21 +171,27 @@ test('P1-3 后代链未命中性能：N=40/k=8 最坏选择器 100 次 evaluate 
     ancestors,
   };
 
-  // 预热 JIT 后 best-of-5 批次测量（取 5 批最小耗时抗并发 OS 调度暂停，阈值不放宽；计时循环内只累加 sink，循环外断言）
+  // CPU 时间计时（process.cpuUsage user+system，µs→ms），与 M89/M93 先例一致：并行负载下跨进程 CPU 抢占会拉高墙钟，但本循环是纯 CPU 工作，CPU 时间不受抢占膨胀；阈值不放宽
+  const nowCpuMs = () => {
+    const u = process.cpuUsage();
+    return (u.user + u.system) / 1000;
+  };
+
+  // 预热 JIT 后 best-of-5 批次测量（取 5 批最小 CPU 耗时抗并发 OS 调度暂停，阈值不放宽；计时循环内只累加 sink，循环外断言）
   for (let i = 0; i < 20; i += 1) assert.equal(compiled.evaluate(ctx), false);
   const batchElapsedMs = [];
   let sink = 0;
   for (let batch = 0; batch < 5; batch += 1) {
-    const start = performance.now();
+    const start = nowCpuMs();
     for (let i = 0; i < 100; i += 1) {
       sink += compiled.evaluate(ctx) !== false ? 1 : 0;
     }
-    batchElapsedMs.push(performance.now() - start);
+    batchElapsedMs.push(nowCpuMs() - start);
   }
   const bestElapsedMs = Math.min(...batchElapsedMs);
   const bestAvgMs = bestElapsedMs / 100;
   assert.equal(sink, 0, `主循环 5 批共 500 次 evaluate 应全部返回 false，非 false 次数 ${sink}`);
-  console.log(`    [perf P1-3] ${selector} N=${n} 5 批耗时 [${batchElapsedMs.map((ms) => ms.toFixed(2)).join(', ')}]ms，best 100 次 ${bestElapsedMs.toFixed(2)}ms，best 单次均值 ${bestAvgMs.toFixed(4)}ms`);
+  console.log(`    [perf P1-3] ${selector} N=${n} 5 批 CPU 耗时 [${batchElapsedMs.map((ms) => ms.toFixed(2)).join(', ')}]ms，best 100 次 ${bestElapsedMs.toFixed(2)}ms，best 单次均值 ${bestAvgMs.toFixed(4)}ms`);
   assert.ok(bestAvgMs < 2, `best 单次均值 ${bestAvgMs.toFixed(3)}ms 必须 < 2ms`);
   assert.ok(bestElapsedMs < 200, `best 100 次总耗时 ${bestElapsedMs.toFixed(2)}ms 必须 < 200ms（原来单次 41.7s）`);
 
@@ -200,16 +206,16 @@ test('P1-3 后代链未命中性能：N=40/k=8 最坏选择器 100 次 evaluate 
   const t2BatchElapsedMs = [];
   let t2Sink = 0;
   for (let batch = 0; batch < 5; batch += 1) {
-    const start = performance.now();
+    const start = nowCpuMs();
     for (let i = 0; i < 100; i += 1) {
       t2Sink += compiled.evaluate(ctx) !== false ? 1 : 0;
     }
-    t2BatchElapsedMs.push(performance.now() - start);
+    t2BatchElapsedMs.push(nowCpuMs() - start);
   }
   const bestT2ElapsedMs = Math.min(...t2BatchElapsedMs);
   const bestT2AvgMs = bestT2ElapsedMs / 100;
   assert.equal(t2Sink, 0, `prevSiblings 5 批共 500 次 evaluate 应全部返回 false，非 false 次数 ${t2Sink}`);
-  console.log(`    [perf P1-3 prevSiblings] 5 批耗时 [${t2BatchElapsedMs.map((ms) => ms.toFixed(2)).join(', ')}]ms，best 100 次 ${bestT2ElapsedMs.toFixed(2)}ms，best 单次均值 ${bestT2AvgMs.toFixed(4)}ms`);
+  console.log(`    [perf P1-3 prevSiblings] 5 批 CPU 耗时 [${t2BatchElapsedMs.map((ms) => ms.toFixed(2)).join(', ')}]ms，best 100 次 ${bestT2ElapsedMs.toFixed(2)}ms，best 单次均值 ${bestT2AvgMs.toFixed(4)}ms`);
   assert.ok(bestT2AvgMs < 2, `prevSiblings best 单次均值 ${bestT2AvgMs.toFixed(4)}ms 必须 < 2ms`);
   assert.ok(bestT2ElapsedMs < 200, `prevSiblings best 100 次总耗时 ${bestT2ElapsedMs.toFixed(2)}ms 必须 < 200ms`);
 
@@ -219,16 +225,16 @@ test('P1-3 后代链未命中性能：N=40/k=8 最坏选择器 100 次 evaluate 
   const t3BatchElapsedMs = [];
   let t3Sink = 0;
   for (let batch = 0; batch < 5; batch += 1) {
-    const start = performance.now();
+    const start = nowCpuMs();
     for (let i = 0; i < 1000; i += 1) {
       t3Sink += compiled.evaluate(notTargetCtx) !== false ? 1 : 0;
     }
-    t3BatchElapsedMs.push(performance.now() - start);
+    t3BatchElapsedMs.push(nowCpuMs() - start);
   }
   const bestT3ElapsedMs = Math.min(...t3BatchElapsedMs);
   const bestT3AvgMs = bestT3ElapsedMs / 1000;
   assert.equal(t3Sink, 0, `fail-fast 5 批共 5000 次 evaluate 应全部返回 false，非 false 次数 ${t3Sink}`);
-  console.log(`    [perf P1-3 fail-fast] 5 批耗时 [${t3BatchElapsedMs.map((ms) => ms.toFixed(3)).join(', ')}]ms，best 1000 次 ${bestT3ElapsedMs.toFixed(2)}ms，best 单次均值 ${bestT3AvgMs.toFixed(5)}ms`);
+  console.log(`    [perf P1-3 fail-fast] 5 批 CPU 耗时 [${t3BatchElapsedMs.map((ms) => ms.toFixed(3)).join(', ')}]ms，best 1000 次 ${bestT3ElapsedMs.toFixed(2)}ms，best 单次均值 ${bestT3AvgMs.toFixed(5)}ms`);
   assert.ok(bestT3AvgMs < 0.1, `fail-fast best 单次均值 ${bestT3AvgMs.toFixed(5)}ms 必须 < 0.1ms`);
   assert.ok(bestT3ElapsedMs < 100, `fail-fast best 1000 次总耗时 ${bestT3ElapsedMs.toFixed(2)}ms 必须 < 100ms`);
 });
