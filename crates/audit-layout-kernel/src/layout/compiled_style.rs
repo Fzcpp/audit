@@ -151,30 +151,67 @@ style_fields! {
     ZIndex => "zIndex",
 }
 
-/// 预解析的长度缓存（与旧 Engine 每帧 StyleLengths 完全一致）。
+/// M466 prototype / M469: table-driven length cache slots (array instead of 19
+/// named fields so finish_compile fills them in one loop; accessors use const indices).
 #[derive(Clone, Copy)]
-struct StyleLengths {
-    line_height: CachedLength,
-    line_height_kind: LineHeightKind,
-    width: CachedLength,
-    height: CachedLength,
-    min_width: CachedLength,
-    min_height: CachedLength,
-    max_width: CachedLength,
-    max_height: CachedLength,
-    top: CachedLength,
-    right: CachedLength,
-    bottom: CachedLength,
-    left: CachedLength,
-    column_width: CachedLength,
-    column_gap: CachedLength,
-    row_gap: CachedLength,
-    flex_basis: CachedLength,
-    flex_grow: CachedLength,
-    flex_shrink: CachedLength,
-    order: CachedLength,
-    text_indent: CachedLength,
+#[repr(usize)]
+enum LengthSlot {
+    LineHeight,
+    Width,
+    Height,
+    MinWidth,
+    MinHeight,
+    MaxWidth,
+    MaxHeight,
+    Top,
+    Right,
+    Bottom,
+    Left,
+    ColumnWidth,
+    ColumnGap,
+    RowGap,
+    FlexBasis,
+    FlexGrow,
+    FlexShrink,
+    Order,
+    TextIndent,
 }
+const LENGTH_SLOT_COUNT: usize = 19;
+const LENGTH_FIELDS: [Field; LENGTH_SLOT_COUNT] = [
+    Field::LineHeight,
+    Field::Width,
+    Field::Height,
+    Field::MinWidth,
+    Field::MinHeight,
+    Field::MaxWidth,
+    Field::MaxHeight,
+    Field::Top,
+    Field::Right,
+    Field::Bottom,
+    Field::Left,
+    Field::ColumnWidth,
+    Field::ColumnGap,
+    Field::RowGap,
+    Field::FlexBasis,
+    Field::FlexGrow,
+    Field::FlexShrink,
+    Field::Order,
+    Field::TextIndent,
+];
+const EDGE_FIELDS: [Field; 12] = [
+    Field::MarginTop,
+    Field::MarginRight,
+    Field::MarginBottom,
+    Field::MarginLeft,
+    Field::PaddingTop,
+    Field::PaddingRight,
+    Field::PaddingBottom,
+    Field::PaddingLeft,
+    Field::BorderTopWidth,
+    Field::BorderRightWidth,
+    Field::BorderBottomWidth,
+    Field::BorderLeftWidth,
+];
 
 #[inline(never)]
 fn cached_edge_value(raw: &str, ch_width: f32) -> Option<f32> {
@@ -875,20 +912,26 @@ thread_local! {
     static FONT_SIGNATURE_CACHE: RefCell<Vec<FontSignatureCacheEntry>> = const { RefCell::new(Vec::new()) };
 }
 
+const FONT_INPUT_FIELDS: [Field; 12] = [
+    Field::FontFamily,
+    Field::FontSize,
+    Field::FontWeight,
+    Field::FontStyle,
+    Field::FontStretch,
+    Field::LetterSpacing,
+    Field::WordSpacing,
+    Field::TextTransform,
+    Field::FontVariantNumeric,
+    Field::FontFeatureSettings,
+    Field::FontKerning,
+    Field::Direction,
+];
+
 fn font_signature_inputs(style: &CompiledStyle) -> [&str; 19] {
     let mut inputs: [&str; 19] = [""; 19];
-    inputs[0] = style.get(Field::FontFamily);
-    inputs[1] = style.get(Field::FontSize);
-    inputs[2] = style.get(Field::FontWeight);
-    inputs[3] = style.get(Field::FontStyle);
-    inputs[4] = style.get(Field::FontStretch);
-    inputs[5] = style.get(Field::LetterSpacing);
-    inputs[6] = style.get(Field::WordSpacing);
-    inputs[7] = style.get(Field::TextTransform);
-    inputs[8] = style.get(Field::FontVariantNumeric);
-    inputs[9] = style.get(Field::FontFeatureSettings);
-    inputs[10] = style.get(Field::FontKerning);
-    inputs[11] = style.get(Field::Direction);
+    for (slot, field) in inputs[..12].iter_mut().zip(FONT_INPUT_FIELDS) {
+        *slot = style.get(field);
+    }
     if style.has_extra_keys {
         inputs[12..].copy_from_slice(&font_signature_extra_inputs(style));
     }
@@ -1595,10 +1638,9 @@ fn fields_from_raw_pairs(arena: &str, raw_pairs: &[(StyleKey, StyleRaw)]) -> [Op
 pub struct CompiledStyle {
     arena: String,
     fields: [Option<StyleSpan>; FIELD_COUNT],
-    lengths: StyleLengths,
-    margin_px: [Option<f32>; 4],
-    padding_px: [Option<f32>; 4],
-    border_px: [Option<f32>; 4],
+    lengths: [CachedLength; LENGTH_SLOT_COUNT],
+    line_height_kind: LineHeightKind,
+    edge_px: [[Option<f32>; 4]; 3],
     ch_width: f32,
     font_size_pre: Option<f32>,
     font_signature: Option<Rc<FontSignature>>,
@@ -1772,31 +1814,9 @@ impl CompiledStyle {
         let mut style = CompiledStyle {
             arena,
             fields,
-            lengths: StyleLengths {
-                line_height: CachedLength::Dynamic,
-                line_height_kind: LineHeightKind::Normal,
-                width: CachedLength::Dynamic,
-                height: CachedLength::Dynamic,
-                min_width: CachedLength::Dynamic,
-                min_height: CachedLength::Dynamic,
-                max_width: CachedLength::Dynamic,
-                max_height: CachedLength::Dynamic,
-                top: CachedLength::Dynamic,
-                right: CachedLength::Dynamic,
-                bottom: CachedLength::Dynamic,
-                left: CachedLength::Dynamic,
-                column_width: CachedLength::Dynamic,
-                column_gap: CachedLength::Dynamic,
-                row_gap: CachedLength::Dynamic,
-                flex_basis: CachedLength::Dynamic,
-                flex_grow: CachedLength::Dynamic,
-                flex_shrink: CachedLength::Dynamic,
-                order: CachedLength::Dynamic,
-                text_indent: CachedLength::Dynamic,
-            },
-            margin_px: [None; 4],
-            padding_px: [None; 4],
-            border_px: [None; 4],
+            lengths: [CachedLength::Dynamic; LENGTH_SLOT_COUNT],
+            line_height_kind: LineHeightKind::Normal,
+            edge_px: [[None; 4]; 3],
             ch_width: 0.0,
             font_size_pre: None,
             font_signature: None,
@@ -1855,37 +1875,16 @@ impl CompiledStyle {
         let ch_raw = self.get(Field::ChWidth);
         let ch_width = if ch_raw.is_empty() { 0.0 } else { fs_ch_width_slow(ch_raw) };
         self.ch_width = ch_width;
+        for (slot, field) in LENGTH_FIELDS.iter().enumerate() {
+            self.lengths[slot] = cached_length(self.get(*field));
+        }
         let lh = self.get(Field::LineHeight);
-        let lh_cached = cached_length(lh);
-        self.lengths = StyleLengths {
-            line_height: lh_cached,
-            line_height_kind: line_height_kind(lh, lh_cached),
-            width: cached_length(self.get(Field::Width)),
-            height: cached_length(self.get(Field::Height)),
-            min_width: cached_length(self.get(Field::MinWidth)),
-            min_height: cached_length(self.get(Field::MinHeight)),
-            max_width: cached_length(self.get(Field::MaxWidth)),
-            max_height: cached_length(self.get(Field::MaxHeight)),
-            top: cached_length(self.get(Field::Top)),
-            right: cached_length(self.get(Field::Right)),
-            bottom: cached_length(self.get(Field::Bottom)),
-            left: cached_length(self.get(Field::Left)),
-            column_width: cached_length(self.get(Field::ColumnWidth)),
-            column_gap: cached_length(self.get(Field::ColumnGap)),
-            row_gap: cached_length(self.get(Field::RowGap)),
-            flex_basis: cached_length(self.get(Field::FlexBasis)),
-            flex_grow: cached_length(self.get(Field::FlexGrow)),
-            flex_shrink: cached_length(self.get(Field::FlexShrink)),
-            order: cached_length(self.get(Field::Order)),
-            text_indent: cached_length(self.get(Field::TextIndent)),
-        };
-        let edge = |field: Field| cached_edge_value(self.get(field), ch_width);
-        let margin_px = [edge(Field::MarginTop), edge(Field::MarginRight), edge(Field::MarginBottom), edge(Field::MarginLeft)];
-        let padding_px = [edge(Field::PaddingTop), edge(Field::PaddingRight), edge(Field::PaddingBottom), edge(Field::PaddingLeft)];
-        let border_px = [edge(Field::BorderTopWidth), edge(Field::BorderRightWidth), edge(Field::BorderBottomWidth), edge(Field::BorderLeftWidth)];
-        self.margin_px = margin_px;
-        self.padding_px = padding_px;
-        self.border_px = border_px;
+        self.line_height_kind = line_height_kind(lh, self.lengths[LengthSlot::LineHeight as usize]);
+        let mut edge_px = [[None; 4]; 3];
+        for (index, field) in EDGE_FIELDS.iter().enumerate() {
+            edge_px[index >> 2][index & 3] = cached_edge_value(self.get(*field), ch_width);
+        }
+        self.edge_px = edge_px;
         let raw_font = self.get(Field::FontSize);
         self.font_size_pre = if raw_font.is_empty() || style::contains_sub(raw_font, "em") || style::contains_ch_unit(raw_font) {
             None
@@ -2044,10 +2043,10 @@ impl CompiledStyle {
 
     pub(super) fn ch_width(&self) -> f32 { self.ch_width }
     pub(super) fn font_size_pre(&self) -> Option<f32> { self.font_size_pre }
-    pub(super) fn margin_px(&self) -> &[Option<f32>; 4] { &self.margin_px }
-    pub(super) fn padding_px(&self) -> &[Option<f32>; 4] { &self.padding_px }
-    pub(super) fn border_px(&self) -> &[Option<f32>; 4] { &self.border_px }
-    pub(super) fn line_height_kind(&self) -> LineHeightKind { self.lengths.line_height_kind }
+    pub(super) fn margin_px(&self) -> &[Option<f32>; 4] { &self.edge_px[0] }
+    pub(super) fn padding_px(&self) -> &[Option<f32>; 4] { &self.edge_px[1] }
+    pub(super) fn border_px(&self) -> &[Option<f32>; 4] { &self.edge_px[2] }
+    pub(super) fn line_height_kind(&self) -> LineHeightKind { self.line_height_kind }
 
     pub(crate) fn display(&self) -> &str {
         let value = self.get(Field::Display);
@@ -2222,8 +2221,8 @@ impl CompiledStyle {
         border_box: bool,
         chrome: f32,
     ) -> (Option<f32>, Option<f32>) {
-        if matches!(self.lengths.min_width, CachedLength::Known(None))
-            && matches!(self.lengths.max_width, CachedLength::Known(None))
+        if matches!(self.lengths[LengthSlot::MinWidth as usize], CachedLength::Known(None))
+            && matches!(self.lengths[LengthSlot::MaxWidth as usize], CachedLength::Known(None))
         {
             return (None, None);
         }
@@ -2255,8 +2254,8 @@ impl CompiledStyle {
         border_box: bool,
         chrome_v: f32,
     ) -> (Option<f32>, Option<f32>) {
-        if matches!(self.lengths.min_height, CachedLength::Known(None))
-            && matches!(self.lengths.max_height, CachedLength::Known(None))
+        if matches!(self.lengths[LengthSlot::MinHeight as usize], CachedLength::Known(None))
+            && matches!(self.lengths[LengthSlot::MaxHeight as usize], CachedLength::Known(None))
         {
             return (None, None);
         }
@@ -2315,48 +2314,48 @@ impl CompiledStyle {
         style::resolved(self.get(field), basis, font, self.ch_width)
     }
 
-    #[inline] pub(super) fn line_height_len(&self, basis: f32, font: f32) -> Option<f32> { self.resolve_length_slot(self.lengths.line_height, Field::LineHeight, basis, font) }
-    #[inline] pub(super) fn width_len(&self, basis: f32, font: f32) -> Option<f32> { self.resolve_length_slot(self.lengths.width, Field::Width, basis, font) }
-    #[inline] pub(super) fn height_len(&self, basis: f32, font: f32) -> Option<f32> { self.resolve_length_slot(self.lengths.height, Field::Height, basis, font) }
-    #[inline] pub(super) fn min_width_len(&self, basis: f32, font: f32) -> Option<f32> { self.resolve_length_slot(self.lengths.min_width, Field::MinWidth, basis, font) }
-    #[inline] pub(super) fn min_height_len(&self, basis: f32, font: f32) -> Option<f32> { self.resolve_length_slot(self.lengths.min_height, Field::MinHeight, basis, font) }
-    #[inline] pub(super) fn max_width_len(&self, basis: f32, font: f32) -> Option<f32> { self.resolve_length_slot(self.lengths.max_width, Field::MaxWidth, basis, font) }
-    #[inline] pub(super) fn max_height_len(&self, basis: f32, font: f32) -> Option<f32> { self.resolve_length_slot(self.lengths.max_height, Field::MaxHeight, basis, font) }
-    #[inline] pub(super) fn top_len(&self, basis: f32, font: f32) -> Option<f32> { self.resolve_length_slot(self.lengths.top, Field::Top, basis, font) }
-    #[inline] pub(super) fn right_len(&self, basis: f32, font: f32) -> Option<f32> { self.resolve_length_slot(self.lengths.right, Field::Right, basis, font) }
-    #[inline] pub(super) fn bottom_len(&self, basis: f32, font: f32) -> Option<f32> { self.resolve_length_slot(self.lengths.bottom, Field::Bottom, basis, font) }
-    #[inline] pub(super) fn left_len(&self, basis: f32, font: f32) -> Option<f32> { self.resolve_length_slot(self.lengths.left, Field::Left, basis, font) }
-    #[inline] pub(super) fn column_width_len(&self, basis: f32, font: f32) -> Option<f32> { self.resolve_length_slot(self.lengths.column_width, Field::ColumnWidth, basis, font) }
-    #[inline] pub(super) fn column_gap_len(&self, basis: f32, font: f32) -> Option<f32> { self.resolve_length_slot(self.lengths.column_gap, Field::ColumnGap, basis, font) }
-    #[inline] pub(super) fn row_gap_len(&self, basis: f32, font: f32) -> Option<f32> { self.resolve_length_slot(self.lengths.row_gap, Field::RowGap, basis, font) }
-    #[inline] pub(super) fn flex_basis_len(&self, basis: f32, font: f32) -> Option<f32> { self.resolve_length_slot(self.lengths.flex_basis, Field::FlexBasis, basis, font) }
-    #[inline] pub(super) fn flex_grow_len(&self, basis: f32, font: f32) -> Option<f32> { self.resolve_length_slot(self.lengths.flex_grow, Field::FlexGrow, basis, font) }
-    #[inline] pub(super) fn flex_shrink_len(&self, basis: f32, font: f32) -> Option<f32> { self.resolve_length_slot(self.lengths.flex_shrink, Field::FlexShrink, basis, font) }
-    #[inline] pub(super) fn order_len(&self, basis: f32, font: f32) -> Option<f32> { self.resolve_length_slot(self.lengths.order, Field::Order, basis, font) }
-    #[inline] pub(super) fn text_indent_len(&self, basis: f32, font: f32) -> Option<f32> { self.resolve_length_slot(self.lengths.text_indent, Field::TextIndent, basis, font) }
+    #[inline] pub(super) fn line_height_len(&self, basis: f32, font: f32) -> Option<f32> { self.resolve_length_slot(self.lengths[LengthSlot::LineHeight as usize], Field::LineHeight, basis, font) }
+    #[inline] pub(super) fn width_len(&self, basis: f32, font: f32) -> Option<f32> { self.resolve_length_slot(self.lengths[LengthSlot::Width as usize], Field::Width, basis, font) }
+    #[inline] pub(super) fn height_len(&self, basis: f32, font: f32) -> Option<f32> { self.resolve_length_slot(self.lengths[LengthSlot::Height as usize], Field::Height, basis, font) }
+    #[inline] pub(super) fn min_width_len(&self, basis: f32, font: f32) -> Option<f32> { self.resolve_length_slot(self.lengths[LengthSlot::MinWidth as usize], Field::MinWidth, basis, font) }
+    #[inline] pub(super) fn min_height_len(&self, basis: f32, font: f32) -> Option<f32> { self.resolve_length_slot(self.lengths[LengthSlot::MinHeight as usize], Field::MinHeight, basis, font) }
+    #[inline] pub(super) fn max_width_len(&self, basis: f32, font: f32) -> Option<f32> { self.resolve_length_slot(self.lengths[LengthSlot::MaxWidth as usize], Field::MaxWidth, basis, font) }
+    #[inline] pub(super) fn max_height_len(&self, basis: f32, font: f32) -> Option<f32> { self.resolve_length_slot(self.lengths[LengthSlot::MaxHeight as usize], Field::MaxHeight, basis, font) }
+    #[inline] pub(super) fn top_len(&self, basis: f32, font: f32) -> Option<f32> { self.resolve_length_slot(self.lengths[LengthSlot::Top as usize], Field::Top, basis, font) }
+    #[inline] pub(super) fn right_len(&self, basis: f32, font: f32) -> Option<f32> { self.resolve_length_slot(self.lengths[LengthSlot::Right as usize], Field::Right, basis, font) }
+    #[inline] pub(super) fn bottom_len(&self, basis: f32, font: f32) -> Option<f32> { self.resolve_length_slot(self.lengths[LengthSlot::Bottom as usize], Field::Bottom, basis, font) }
+    #[inline] pub(super) fn left_len(&self, basis: f32, font: f32) -> Option<f32> { self.resolve_length_slot(self.lengths[LengthSlot::Left as usize], Field::Left, basis, font) }
+    #[inline] pub(super) fn column_width_len(&self, basis: f32, font: f32) -> Option<f32> { self.resolve_length_slot(self.lengths[LengthSlot::ColumnWidth as usize], Field::ColumnWidth, basis, font) }
+    #[inline] pub(super) fn column_gap_len(&self, basis: f32, font: f32) -> Option<f32> { self.resolve_length_slot(self.lengths[LengthSlot::ColumnGap as usize], Field::ColumnGap, basis, font) }
+    #[inline] pub(super) fn row_gap_len(&self, basis: f32, font: f32) -> Option<f32> { self.resolve_length_slot(self.lengths[LengthSlot::RowGap as usize], Field::RowGap, basis, font) }
+    #[inline] pub(super) fn flex_basis_len(&self, basis: f32, font: f32) -> Option<f32> { self.resolve_length_slot(self.lengths[LengthSlot::FlexBasis as usize], Field::FlexBasis, basis, font) }
+    #[inline] pub(super) fn flex_grow_len(&self, basis: f32, font: f32) -> Option<f32> { self.resolve_length_slot(self.lengths[LengthSlot::FlexGrow as usize], Field::FlexGrow, basis, font) }
+    #[inline] pub(super) fn flex_shrink_len(&self, basis: f32, font: f32) -> Option<f32> { self.resolve_length_slot(self.lengths[LengthSlot::FlexShrink as usize], Field::FlexShrink, basis, font) }
+    #[inline] pub(super) fn order_len(&self, basis: f32, font: f32) -> Option<f32> { self.resolve_length_slot(self.lengths[LengthSlot::Order as usize], Field::Order, basis, font) }
+    #[inline] pub(super) fn text_indent_len(&self, basis: f32, font: f32) -> Option<f32> { self.resolve_length_slot(self.lengths[LengthSlot::TextIndent as usize], Field::TextIndent, basis, font) }
 
     pub(super) fn length_key(&self, key: &str, basis: f32, font: f32) -> Option<f32> {
         let lengths = &self.lengths;
         let slot = match key {
-            "lineHeight" => Some(lengths.line_height),
-            "width" => Some(lengths.width),
-            "height" => Some(lengths.height),
-            "minWidth" => Some(lengths.min_width),
-            "minHeight" => Some(lengths.min_height),
-            "maxWidth" => Some(lengths.max_width),
-            "maxHeight" => Some(lengths.max_height),
-            "top" => Some(lengths.top),
-            "right" => Some(lengths.right),
-            "bottom" => Some(lengths.bottom),
-            "left" => Some(lengths.left),
-            "columnWidth" => Some(lengths.column_width),
-            "columnGap" => Some(lengths.column_gap),
-            "rowGap" => Some(lengths.row_gap),
-            "flexBasis" => Some(lengths.flex_basis),
-            "flexGrow" => Some(lengths.flex_grow),
-            "flexShrink" => Some(lengths.flex_shrink),
-            "order" => Some(lengths.order),
-            "textIndent" => Some(lengths.text_indent),
+            "lineHeight" => Some(lengths[LengthSlot::LineHeight as usize]),
+            "width" => Some(lengths[LengthSlot::Width as usize]),
+            "height" => Some(lengths[LengthSlot::Height as usize]),
+            "minWidth" => Some(lengths[LengthSlot::MinWidth as usize]),
+            "minHeight" => Some(lengths[LengthSlot::MinHeight as usize]),
+            "maxWidth" => Some(lengths[LengthSlot::MaxWidth as usize]),
+            "maxHeight" => Some(lengths[LengthSlot::MaxHeight as usize]),
+            "top" => Some(lengths[LengthSlot::Top as usize]),
+            "right" => Some(lengths[LengthSlot::Right as usize]),
+            "bottom" => Some(lengths[LengthSlot::Bottom as usize]),
+            "left" => Some(lengths[LengthSlot::Left as usize]),
+            "columnWidth" => Some(lengths[LengthSlot::ColumnWidth as usize]),
+            "columnGap" => Some(lengths[LengthSlot::ColumnGap as usize]),
+            "rowGap" => Some(lengths[LengthSlot::RowGap as usize]),
+            "flexBasis" => Some(lengths[LengthSlot::FlexBasis as usize]),
+            "flexGrow" => Some(lengths[LengthSlot::FlexGrow as usize]),
+            "flexShrink" => Some(lengths[LengthSlot::FlexShrink as usize]),
+            "order" => Some(lengths[LengthSlot::Order as usize]),
+            "textIndent" => Some(lengths[LengthSlot::TextIndent as usize]),
             _ => None,
         };
         match slot {
@@ -2405,6 +2404,56 @@ impl CompiledStyle {
         mask & style::MASK_ALL
     }
 }
+
+// M469 length/edge table contract: LENGTH_FIELDS[slot] must equal the Field named
+// by LengthSlot (the enum order is the slot index); EDGE_FIELDS groups 4 margin,
+// 4 padding, 4 border entries filled into edge_px[index >> 2][index & 3].
+const _: () = {
+    assert!(LengthSlot::TextIndent as usize + 1 == LENGTH_SLOT_COUNT);
+    assert!(LENGTH_FIELDS[LengthSlot::LineHeight as usize] as usize == Field::LineHeight as usize);
+    assert!(LENGTH_FIELDS[LengthSlot::Width as usize] as usize == Field::Width as usize);
+    assert!(LENGTH_FIELDS[LengthSlot::Height as usize] as usize == Field::Height as usize);
+    assert!(LENGTH_FIELDS[LengthSlot::MinWidth as usize] as usize == Field::MinWidth as usize);
+    assert!(LENGTH_FIELDS[LengthSlot::MinHeight as usize] as usize == Field::MinHeight as usize);
+    assert!(LENGTH_FIELDS[LengthSlot::MaxWidth as usize] as usize == Field::MaxWidth as usize);
+    assert!(LENGTH_FIELDS[LengthSlot::MaxHeight as usize] as usize == Field::MaxHeight as usize);
+    assert!(LENGTH_FIELDS[LengthSlot::Top as usize] as usize == Field::Top as usize);
+    assert!(LENGTH_FIELDS[LengthSlot::Right as usize] as usize == Field::Right as usize);
+    assert!(LENGTH_FIELDS[LengthSlot::Bottom as usize] as usize == Field::Bottom as usize);
+    assert!(LENGTH_FIELDS[LengthSlot::Left as usize] as usize == Field::Left as usize);
+    assert!(LENGTH_FIELDS[LengthSlot::ColumnWidth as usize] as usize == Field::ColumnWidth as usize);
+    assert!(LENGTH_FIELDS[LengthSlot::ColumnGap as usize] as usize == Field::ColumnGap as usize);
+    assert!(LENGTH_FIELDS[LengthSlot::RowGap as usize] as usize == Field::RowGap as usize);
+    assert!(LENGTH_FIELDS[LengthSlot::FlexBasis as usize] as usize == Field::FlexBasis as usize);
+    assert!(LENGTH_FIELDS[LengthSlot::FlexGrow as usize] as usize == Field::FlexGrow as usize);
+    assert!(LENGTH_FIELDS[LengthSlot::FlexShrink as usize] as usize == Field::FlexShrink as usize);
+    assert!(LENGTH_FIELDS[LengthSlot::Order as usize] as usize == Field::Order as usize);
+    assert!(LENGTH_FIELDS[LengthSlot::TextIndent as usize] as usize == Field::TextIndent as usize);
+    assert!(EDGE_FIELDS[0] as usize == Field::MarginTop as usize);
+    assert!(EDGE_FIELDS[1] as usize == Field::MarginRight as usize);
+    assert!(EDGE_FIELDS[2] as usize == Field::MarginBottom as usize);
+    assert!(EDGE_FIELDS[3] as usize == Field::MarginLeft as usize);
+    assert!(EDGE_FIELDS[4] as usize == Field::PaddingTop as usize);
+    assert!(EDGE_FIELDS[5] as usize == Field::PaddingRight as usize);
+    assert!(EDGE_FIELDS[6] as usize == Field::PaddingBottom as usize);
+    assert!(EDGE_FIELDS[7] as usize == Field::PaddingLeft as usize);
+    assert!(EDGE_FIELDS[8] as usize == Field::BorderTopWidth as usize);
+    assert!(EDGE_FIELDS[9] as usize == Field::BorderRightWidth as usize);
+    assert!(EDGE_FIELDS[10] as usize == Field::BorderBottomWidth as usize);
+    assert!(EDGE_FIELDS[11] as usize == Field::BorderLeftWidth as usize);
+    assert!(FONT_INPUT_FIELDS[0] as usize == Field::FontFamily as usize);
+    assert!(FONT_INPUT_FIELDS[1] as usize == Field::FontSize as usize);
+    assert!(FONT_INPUT_FIELDS[2] as usize == Field::FontWeight as usize);
+    assert!(FONT_INPUT_FIELDS[3] as usize == Field::FontStyle as usize);
+    assert!(FONT_INPUT_FIELDS[4] as usize == Field::FontStretch as usize);
+    assert!(FONT_INPUT_FIELDS[5] as usize == Field::LetterSpacing as usize);
+    assert!(FONT_INPUT_FIELDS[6] as usize == Field::WordSpacing as usize);
+    assert!(FONT_INPUT_FIELDS[7] as usize == Field::TextTransform as usize);
+    assert!(FONT_INPUT_FIELDS[8] as usize == Field::FontVariantNumeric as usize);
+    assert!(FONT_INPUT_FIELDS[9] as usize == Field::FontFeatureSettings as usize);
+    assert!(FONT_INPUT_FIELDS[10] as usize == Field::FontKerning as usize);
+    assert!(FONT_INPUT_FIELDS[11] as usize == Field::Direction as usize);
+};
 
 #[cfg(test)]
 mod tests {
@@ -3031,6 +3080,228 @@ mod tests {
             assert_eq!(fast.size_bits, general.size_bits, "case {size:?}: size_bits parity");
             assert_eq!(fast.size_raw, general.size_raw, "case {size:?}: size_raw parity");
             assert_eq!(fast.unresolved, general.unresolved, "case {size:?}: unresolved parity");
+        }
+    }
+
+    fn cached_length_bits(value: CachedLength) -> (u8, u32) {
+        match value {
+            CachedLength::Dynamic => (0, 0),
+            CachedLength::Known(None) => (1, 0),
+            CachedLength::Known(Some(value)) => (2, value.to_bits()),
+            CachedLength::Percent(value) => (3, value.to_bits()),
+            CachedLength::Em(value) => (4, value.to_bits()),
+            CachedLength::Rem(value) => (5, value.to_bits()),
+            CachedLength::Ch(value) => (6, value.to_bits()),
+        }
+    }
+
+    fn line_height_kind_bits(value: LineHeightKind) -> (u8, u32) {
+        match value {
+            LineHeightKind::Normal => (0, 0),
+            LineHeightKind::Factor(value) => (1, value.to_bits()),
+            LineHeightKind::Absolute(value) => (2, value.to_bits()),
+            LineHeightKind::Dynamic => (3, 0),
+        }
+    }
+
+    #[test]
+    fn m469_length_edge_and_font_tables_match_slot_contract() {
+        let length_table: [(usize, Field, &str); 19] = [
+            (LengthSlot::LineHeight as usize, Field::LineHeight, "lineHeight"),
+            (LengthSlot::Width as usize, Field::Width, "width"),
+            (LengthSlot::Height as usize, Field::Height, "height"),
+            (LengthSlot::MinWidth as usize, Field::MinWidth, "minWidth"),
+            (LengthSlot::MinHeight as usize, Field::MinHeight, "minHeight"),
+            (LengthSlot::MaxWidth as usize, Field::MaxWidth, "maxWidth"),
+            (LengthSlot::MaxHeight as usize, Field::MaxHeight, "maxHeight"),
+            (LengthSlot::Top as usize, Field::Top, "top"),
+            (LengthSlot::Right as usize, Field::Right, "right"),
+            (LengthSlot::Bottom as usize, Field::Bottom, "bottom"),
+            (LengthSlot::Left as usize, Field::Left, "left"),
+            (LengthSlot::ColumnWidth as usize, Field::ColumnWidth, "columnWidth"),
+            (LengthSlot::ColumnGap as usize, Field::ColumnGap, "columnGap"),
+            (LengthSlot::RowGap as usize, Field::RowGap, "rowGap"),
+            (LengthSlot::FlexBasis as usize, Field::FlexBasis, "flexBasis"),
+            (LengthSlot::FlexGrow as usize, Field::FlexGrow, "flexGrow"),
+            (LengthSlot::FlexShrink as usize, Field::FlexShrink, "flexShrink"),
+            (LengthSlot::Order as usize, Field::Order, "order"),
+            (LengthSlot::TextIndent as usize, Field::TextIndent, "textIndent"),
+        ];
+        assert_eq!(LENGTH_SLOT_COUNT, length_table.len());
+        assert_eq!(LENGTH_FIELDS.len(), LENGTH_SLOT_COUNT);
+        for (index, (slot, field, key)) in length_table.into_iter().enumerate() {
+            assert_eq!(slot, index, "LengthSlot discriminant #{index} ({key})");
+            assert_eq!(LENGTH_FIELDS[index] as usize, field as usize, "LENGTH_FIELDS[{index}] == {key}");
+            assert_eq!(FIELD_SPECS[field as usize].1, key, "FIELD_SPECS key for slot #{index}");
+        }
+
+        let edge_table: [(Field, &str); 12] = [
+            (Field::MarginTop, "marginTop"),
+            (Field::MarginRight, "marginRight"),
+            (Field::MarginBottom, "marginBottom"),
+            (Field::MarginLeft, "marginLeft"),
+            (Field::PaddingTop, "paddingTop"),
+            (Field::PaddingRight, "paddingRight"),
+            (Field::PaddingBottom, "paddingBottom"),
+            (Field::PaddingLeft, "paddingLeft"),
+            (Field::BorderTopWidth, "borderTopWidth"),
+            (Field::BorderRightWidth, "borderRightWidth"),
+            (Field::BorderBottomWidth, "borderBottomWidth"),
+            (Field::BorderLeftWidth, "borderLeftWidth"),
+        ];
+        assert_eq!(EDGE_FIELDS.len(), edge_table.len());
+        for (index, (field, key)) in edge_table.into_iter().enumerate() {
+            assert_eq!(EDGE_FIELDS[index] as usize, field as usize, "EDGE_FIELDS[{index}] == {key}");
+            assert_eq!(FIELD_SPECS[field as usize].1, key, "FIELD_SPECS edge key #{index}");
+        }
+
+        let font_table: [(Field, &str); 12] = [
+            (Field::FontFamily, "fontFamily"),
+            (Field::FontSize, "fontSize"),
+            (Field::FontWeight, "fontWeight"),
+            (Field::FontStyle, "fontStyle"),
+            (Field::FontStretch, "fontStretch"),
+            (Field::LetterSpacing, "letterSpacing"),
+            (Field::WordSpacing, "wordSpacing"),
+            (Field::TextTransform, "textTransform"),
+            (Field::FontVariantNumeric, "fontVariantNumeric"),
+            (Field::FontFeatureSettings, "fontFeatureSettings"),
+            (Field::FontKerning, "fontKerning"),
+            (Field::Direction, "direction"),
+        ];
+        assert_eq!(FONT_INPUT_FIELDS.len(), font_table.len());
+        for (index, (field, key)) in font_table.into_iter().enumerate() {
+            assert_eq!(FONT_INPUT_FIELDS[index] as usize, field as usize, "FONT_INPUT_FIELDS[{index}] == {key}");
+        }
+    }
+
+    #[test]
+    fn m469_finish_compile_fills_length_and_edge_slots_in_table_order() {
+        let s = style(serde_json::json!({
+            "lineHeight": "17px", "width": "11px", "height": "12px",
+            "minWidth": "13px", "minHeight": "14px", "maxWidth": "15px", "maxHeight": "16px",
+            "top": "18px", "right": "19px", "bottom": "20px", "left": "21px",
+            "columnWidth": "22px", "columnGap": "23px", "rowGap": "24px",
+            "flexBasis": "25px", "flexGrow": "26px", "flexShrink": "27px",
+            "order": "28px", "textIndent": "29px",
+            "marginTop": "1px", "marginRight": "2px", "marginBottom": "3px", "marginLeft": "4px",
+            "paddingTop": "5px", "paddingRight": "6px", "paddingBottom": "7px", "paddingLeft": "8px",
+            "borderTopWidth": "9px", "borderRightWidth": "10px", "borderBottomWidth": "11px", "borderLeftWidth": "12px",
+            "chWidth": "8px", "fontSize": "16px"
+        }));
+        let keys = [
+            "lineHeight", "width", "height", "minWidth", "minHeight", "maxWidth", "maxHeight",
+            "top", "right", "bottom", "left", "columnWidth", "columnGap", "rowGap",
+            "flexBasis", "flexGrow", "flexShrink", "order", "textIndent",
+        ];
+        let expected_values = [
+            17.0f32, 11.0, 12.0, 13.0, 14.0, 15.0, 16.0, 18.0, 19.0, 20.0,
+            21.0, 22.0, 23.0, 24.0, 25.0, 26.0, 27.0, 28.0, 29.0,
+        ];
+        let accessors: [fn(&CompiledStyle, f32, f32) -> Option<f32>; 19] = [
+            |s, b, f| s.line_height_len(b, f),
+            |s, b, f| s.width_len(b, f),
+            |s, b, f| s.height_len(b, f),
+            |s, b, f| s.min_width_len(b, f),
+            |s, b, f| s.min_height_len(b, f),
+            |s, b, f| s.max_width_len(b, f),
+            |s, b, f| s.max_height_len(b, f),
+            |s, b, f| s.top_len(b, f),
+            |s, b, f| s.right_len(b, f),
+            |s, b, f| s.bottom_len(b, f),
+            |s, b, f| s.left_len(b, f),
+            |s, b, f| s.column_width_len(b, f),
+            |s, b, f| s.column_gap_len(b, f),
+            |s, b, f| s.row_gap_len(b, f),
+            |s, b, f| s.flex_basis_len(b, f),
+            |s, b, f| s.flex_grow_len(b, f),
+            |s, b, f| s.flex_shrink_len(b, f),
+            |s, b, f| s.order_len(b, f),
+            |s, b, f| s.text_indent_len(b, f),
+        ];
+        for index in 0..LENGTH_SLOT_COUNT {
+            assert_eq!(
+                cached_length_bits(s.lengths[index]),
+                cached_length_bits(cached_length(s.get(LENGTH_FIELDS[index]))),
+                "slot #{index} ({}) cached value", keys[index]
+            );
+            assert_eq!(accessors[index](&s, 100.0, 16.0), Some(expected_values[index]), "accessor #{index} ({})", keys[index]);
+            assert_eq!(s.length_key(keys[index], 100.0, 16.0), Some(expected_values[index]), "length_key {}", keys[index]);
+        }
+        assert_eq!(
+            line_height_kind_bits(s.line_height_kind()),
+            line_height_kind_bits(line_height_kind(s.get(Field::LineHeight), s.lengths[LengthSlot::LineHeight as usize])),
+            "line_height_kind stored field vs LineHeight slot"
+        );
+        for lh in ["", "normal", "20px", "1.5", "2", "120%", "1.25rem", "calc(1px + 2px)"] {
+            let lh_style = style(serde_json::json!({ "lineHeight": lh, "fontSize": "16px" }));
+            assert_eq!(
+                line_height_kind_bits(lh_style.line_height_kind()),
+                line_height_kind_bits(line_height_kind(lh_style.get(Field::LineHeight), cached_length(lh_style.get(Field::LineHeight)))),
+                "lineHeight {lh:?}"
+            );
+        }
+
+        assert_eq!(s.margin_px(), &[Some(1.0), Some(2.0), Some(3.0), Some(4.0)]);
+        assert_eq!(s.padding_px(), &[Some(5.0), Some(6.0), Some(7.0), Some(8.0)]);
+        assert_eq!(s.border_px(), &[Some(9.0), Some(10.0), Some(11.0), Some(12.0)]);
+        for (index, field) in EDGE_FIELDS.iter().enumerate() {
+            assert_eq!(s.edge_px[index >> 2][index & 3], cached_edge_value(s.get(*field), s.ch_width), "edge slot #{index}");
+        }
+        let units = style(serde_json::json!({
+            "chWidth": "8px", "fontSize": "16px",
+            "marginTop": "20px", "marginRight": "2em", "marginBottom": "10%", "marginLeft": "1ch",
+            "paddingTop": "auto", "paddingRight": "5px", "paddingBottom": "8px"
+        }));
+        assert_eq!(units.margin_px()[0], Some(20.0));
+        assert_eq!(units.margin_px()[1], None);
+        assert_eq!(units.margin_px()[2], None);
+        assert_eq!(units.margin_px()[3], None);
+        assert_eq!(units.padding_px()[0], Some(0.0));
+        assert_eq!(units.padding_px()[1], Some(5.0));
+        assert_eq!(units.padding_px()[2], Some(8.0));
+        assert_eq!(units.padding_px()[3], Some(0.0));
+        assert_eq!(units.border_px(), &[Some(0.0), Some(0.0), Some(0.0), Some(0.0)]);
+        for (index, field) in EDGE_FIELDS.iter().enumerate() {
+            assert_eq!(units.edge_px[index >> 2][index & 3], cached_edge_value(units.get(*field), units.ch_width), "unit edge #{index}");
+        }
+
+        let minmax = style(serde_json::json!({ "minWidth": "10px", "maxWidth": "50px", "minHeight": "20px", "maxHeight": "40px" }));
+        assert_eq!(minmax.min_max_width_len(100.0, 16.0, false, 0.0), (Some(10.0), Some(50.0)));
+        assert_eq!(minmax.min_max_height_len(100.0, 16.0, false, 0.0), (Some(20.0), Some(40.0)));
+        let empty = style(serde_json::json!({}));
+        assert_eq!(empty.min_max_width_len(100.0, 16.0, false, 0.0), (None, None));
+        assert_eq!(empty.min_max_height_len(100.0, 16.0, false, 0.0), (None, None));
+    }
+
+    #[test]
+    fn m469_font_signature_inputs_follow_font_input_table_order() {
+        let s = style(serde_json::json!({
+            "fontFamily": "serif", "fontSize": "18px", "fontWeight": "700", "fontStyle": "italic",
+            "fontStretch": "condensed", "letterSpacing": "2px", "wordSpacing": "3px",
+            "textTransform": "uppercase", "fontVariantNumeric": "tabular-nums",
+            "fontFeatureSettings": "\"tnum\" 1", "fontKerning": "none", "direction": "rtl",
+            "writingMode": "vertical-rl", "textOrientation": "upright", "unicodeBidi": "bidi-override",
+            "lang": "zh-CN", "opticalSizing": "none", "variationSettings": "\"wght\" 700",
+            "synthesis": "weight"
+        }));
+        let inputs = font_signature_inputs(&s);
+        for (slot, field) in FONT_INPUT_FIELDS.iter().enumerate() {
+            assert_eq!(inputs[slot], s.get(*field), "font input slot #{slot}");
+        }
+        assert_eq!(inputs[0], "serif");
+        assert_eq!(inputs[1], "18px");
+        assert_eq!(inputs[11], "rtl");
+        assert_eq!(inputs[12], "vertical-rl");
+        assert_eq!(inputs[18], "weight");
+        let plain = style(serde_json::json!({ "fontSize": "19px" }));
+        let plain_inputs = font_signature_inputs(&plain);
+        assert_eq!(plain_inputs[1], "19px");
+        for slot in [0usize, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11] {
+            assert_eq!(plain_inputs[slot], "", "plain slot {slot}");
+        }
+        for slot in 12..19 {
+            assert_eq!(plain_inputs[slot], "", "plain extras slot {slot}");
         }
     }
 }
