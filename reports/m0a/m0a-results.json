@@ -1,6 +1,6 @@
 {
   "schemaVersion": "m0a-static-1",
-  "generatedAt": "2026-12-24",
+  "generatedAt": "2026-12-26",
   "generatedAtPolicy": "默认取运行本地日期 YYYY-MM-DD（同日重复运行 JSON 与 MD 字节完全一致；也可通过 --generated-at 固定）",
   "gamesRoot": "D:/Projects2027/lowpoly-game/games",
   "gamesRequested": [

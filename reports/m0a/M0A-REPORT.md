@@ -1,6 +1,6 @@
 # M0a 组件模板源码静态审计报告
 
-- 生成日期：`2026-12-24`（默认取运行本地日期 YYYY-MM-DD（同日重复运行 JSON 与 MD 字节完全一致；也可通过 --generated-at 固定））
+- 生成日期：`2026-12-26`（默认取运行本地日期 YYYY-MM-DD（同日重复运行 JSON 与 MD 字节完全一致；也可通过 --generated-at 固定））
 - 分析游戏（4）：`clash-royale`、`boxhead`、`brick-breaker`、`sheep-sheep`
 - 外部游戏根目录（只读解析，未写入游戏源码）：`D:/Projects2027/lowpoly-game/games`
 - 方法：纯静态源码词法/模板扫描 + 容错 HTML 骨架解析 + 保守 CSS 规则匹配；仅使用 Node 内置模块，未运行浏览器、未使用动态代码执行、未访问网络

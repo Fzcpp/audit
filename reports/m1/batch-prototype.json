@@ -1,7 +1,7 @@
 {
   "schemaVersion": 1,
   "kind": "audit-batch-prototype-report",
-  "generatedAt": "2026-12-24T09:48:57.537Z",
+  "generatedAt": "2026-12-26T06:15:56.684Z",
   "updateIterations": 200,
   "environment": {
     "nodeVersion": "v24.15.0",
@@ -32,25 +32,22 @@
       "unmaskedVendor": "Google Inc. (AMD)",
       "unmaskedRenderer": "ANGLE (AMD, AMD Radeon(TM) Graphics (0x00001638) Direct3D11 vs_5_0 ps_5_0, D3D11)"
     },
-    "mainRoot": "D:/Projects2027/lowpoly-game"
+    "mainRoot": "D:/Projects2027/lowpoly-game/audit"
   },
   "lock": {
-    "slotLockName": "slot-audit-batchproto-3340.lock",
-    "slotLockPath": "D:\\Projects2027\\lowpoly-game\\.team\\slots\\slot-audit-batchproto-3340.lock",
-    "waitedMs": 48044,
-    "activeSlotsBefore": [
-      "slot-audit-lab-ui-1508.lock"
-    ],
+    "slotLockName": "slot-audit-batchproto-28400.lock",
+    "slotLockPath": "D:\\Projects2027\\lowpoly-game\\audit\\.team\\slots\\slot-audit-batchproto-28400.lock",
+    "waitedMs": 1,
+    "activeSlotsBefore": [],
     "activeSlotsAfter": [
-      "slot-audit-batchproto-3340.lock",
-      "slot-audit-lab-ui-1508.lock"
+      "slot-audit-batchproto-28400.lock"
     ],
-    "chromeCountBefore": 8,
-    "chromeCountAfterClose": 8,
+    "chromeCountBefore": 0,
+    "chromeCountAfterClose": 0,
     "browserClosed": true,
     "release": {
       "released": true,
-      "renamedTo": "released-slot-audit-batchproto-3340.lock-1798105790264",
+      "renamedTo": "released-slot-audit-batchproto-28400.lock-1798265761448",
       "lockExistsAfterRelease": false
     }
   },
@@ -1329,7 +1326,7 @@
           },
           "firstFrame": {
             "reason": "first",
-            "frameMs": 0.4,
+            "frameMs": 0.7,
             "drawCalls": {
               "drawArrays": 0,
               "drawArraysInstanced": 6,
@@ -1446,7 +1443,7 @@
           },
           "steadyFrameBeforeUpdate": {
             "reason": "first",
-            "frameMs": 0.4,
+            "frameMs": 0.7,
             "drawCalls": {
               "drawArrays": 0,
               "drawArraysInstanced": 6,
@@ -1563,7 +1560,7 @@
           },
           "singleUpdateFrame": {
             "reason": "update",
-            "frameMs": 0.5,
+            "frameMs": 0.6,
             "drawCalls": {
               "drawArrays": 0,
               "drawArraysInstanced": 6,
@@ -1783,7 +1780,7 @@
           },
           "steadyFrameAfterUpdate": {
             "reason": "update",
-            "frameMs": 0.5,
+            "frameMs": 0.6,
             "drawCalls": {
               "drawArrays": 0,
               "drawArraysInstanced": 6,
@@ -1958,10 +1955,10 @@
           },
           "updateLoop": {
             "iterations": 200,
-            "totalMs": 21.2,
-            "avgUpdateMs": 0.106,
-            "avgFieldWriteMs": 0.0515,
-            "avgSubmitMs": 0.0545,
+            "totalMs": 23.7,
+            "avgUpdateMs": 0.1185,
+            "avgFieldWriteMs": 0.0565,
+            "avgSubmitMs": 0.062,
             "avgBufferSubDataCalls": 7,
             "minBufferSubDataCalls": 7,
             "maxBufferSubDataCalls": 7,
@@ -1980,7 +1977,7 @@
           },
           "afterLoopLastFrame": {
             "reason": "update-loop",
-            "frameMs": 0.1,
+            "frameMs": 0,
             "drawCalls": {
               "drawArrays": 0,
               "drawArraysInstanced": 6,
@@ -3488,7 +3485,7 @@
           },
           "firstFrame": {
             "reason": "first",
-            "frameMs": 0.4,
+            "frameMs": 0.6,
             "drawCalls": {
               "drawArrays": 0,
               "drawArraysInstanced": 6,
@@ -3605,7 +3602,7 @@
           },
           "steadyFrameBeforeUpdate": {
             "reason": "first",
-            "frameMs": 0.4,
+            "frameMs": 0.6,
             "drawCalls": {
               "drawArrays": 0,
               "drawArraysInstanced": 6,
@@ -3722,7 +3719,7 @@
           },
           "singleUpdateFrame": {
             "reason": "update",
-            "frameMs": 0.6,
+            "frameMs": 0.5,
             "drawCalls": {
               "drawArrays": 0,
               "drawArraysInstanced": 6,
@@ -3942,7 +3939,7 @@
           },
           "steadyFrameAfterUpdate": {
             "reason": "update",
-            "frameMs": 0.6,
+            "frameMs": 0.5,
             "drawCalls": {
               "drawArrays": 0,
               "drawArraysInstanced": 6,
@@ -4117,10 +4114,10 @@
           },
           "updateLoop": {
             "iterations": 200,
-            "totalMs": 23,
-            "avgUpdateMs": 0.115,
-            "avgFieldWriteMs": 0.053,
-            "avgSubmitMs": 0.062,
+            "totalMs": 26.3,
+            "avgUpdateMs": 0.1315,
+            "avgFieldWriteMs": 0.0615,
+            "avgSubmitMs": 0.07,
             "avgBufferSubDataCalls": 7,
             "minBufferSubDataCalls": 7,
             "maxBufferSubDataCalls": 7,
@@ -4472,10 +4469,10 @@
     "updateLoop": {
       "dpr1": {
         "iterations": 200,
-        "totalMs": 21.2,
-        "avgUpdateMs": 0.106,
-        "avgFieldWriteMs": 0.0515,
-        "avgSubmitMs": 0.0545,
+        "totalMs": 23.7,
+        "avgUpdateMs": 0.1185,
+        "avgFieldWriteMs": 0.0565,
+        "avgSubmitMs": 0.062,
         "avgBufferSubDataCalls": 7,
         "minBufferSubDataCalls": 7,
         "maxBufferSubDataCalls": 7,
@@ -4494,10 +4491,10 @@
       },
       "dpr2": {
         "iterations": 200,
-        "totalMs": 23,
-        "avgUpdateMs": 0.115,
-        "avgFieldWriteMs": 0.053,
-        "avgSubmitMs": 0.062,
+        "totalMs": 26.3,
+        "avgUpdateMs": 0.1315,
+        "avgFieldWriteMs": 0.0615,
+        "avgSubmitMs": 0.07,
         "avgBufferSubDataCalls": 7,
         "minBufferSubDataCalls": 7,
         "maxBufferSubDataCalls": 7,
