@@ -46,6 +46,15 @@
 // Map) whose finite non-negative values replace ctx.measureText for those glyphs; invalid
 // or missing values fall back to canvas measureText per glyph and are counted honestly.
 // See test/mountir-kernel/m324-atlas-advance-source.test.mjs.
+// M463: an advance source carries a face identity contract. A source is trusted
+// to replace canvas measureText only when it declares an atlasFaceIdentity that
+// matches the atlas face fingerprint (bold 48px Consolas, 2048 upem, every ASCII
+// glyph 26.390625px = 1126/2048 em) AND — for the verified factory — its actual
+// 95 ASCII advances match that fingerprint. A missing, malformed or mismatched
+// identity rejects the whole source; each glyph then falls back to ctx.measureText
+// with honest measureTextCalls/advanceSourceCalls accounting. Sources with no
+// identity claim at all (pre-M463 direct M324 injection) keep their exact behavior.
+// See test/mountir-kernel/m463-atlas-advance-source-wiring.test.mjs.
 // M432 (M419 O1): buildGlyphAtlas records the ordered used code-point list on the
 // metrics table when the resolved plan has native pages; the first
 // ensureNativeGlyphPages call for that table reuses it instead of rescanning the
@@ -176,6 +185,24 @@ export function maxNativePagesForTextureSize(maxTextureSize) {
 }
 export const ATLAS_FONT = `bold ${ATLAS_FONT_SIZE}px Consolas, "Courier New", monospace`;
 export const FALLBACK_ADVANCE_EM = 0.6;
+// M463: atlas face identity/fingerprint. Chrome 159 measured every ASCII glyph in
+// the atlas face at 26.390625px (1126/2048 em); a Consolas provider opened at
+// 24px scales to the same 95/95 value, while the boot Arial layout face matches
+// 0/95. A source may only bypass canvas measureText when its declared identity
+// equals this contract.
+export const ATLAS_FACE_UNITS_PER_EM = 2048;
+export const ATLAS_FACE_ASCII_UNITS = 1126;
+export const ATLAS_FACE_ASCII_ADVANCE_PX = (ATLAS_FONT_SIZE * ATLAS_FACE_ASCII_UNITS) / ATLAS_FACE_UNITS_PER_EM;
+export const ATLAS_FACE_IDENTITY = Object.freeze({
+  atlasFont: ATLAS_FONT,
+  fontSizePx: ATLAS_FONT_SIZE,
+  unitsPerEm: ATLAS_FACE_UNITS_PER_EM,
+  asciiAdvancePx: ATLAS_FACE_ASCII_ADVANCE_PX,
+  asciiGlyphCount: ATLAS_GLYPH_COUNT,
+  asciiFirstCode: ATLAS_FIRST_CODE,
+  asciiLastCode: ATLAS_LAST_CODE,
+  verified: true,
+});
 // M318: native glyph pages are enabled when the device font size lands on a
 // 1:1 texel grid. The shader maps the cell's [0.5, cellW-0.5] x [0.5, cellH-0.5]
 // texel-center range across the quad; with a quad of (cellW-1, cellH-1) device
@@ -611,31 +638,209 @@ export function ensureNativeGlyphPages(glyphMetrics, { bundle, instancesData, us
   return state.plan;
 }
 
+// M463: true only when the object carries every field of the atlas face contract with
+// exact values (identity, font size, upem, ASCII advance fingerprint, charset bounds and
+// an explicit verified:true flag). Any getter that throws is treated as a mismatch.
+export function matchesAtlasFaceIdentity(identity) {
+  try {
+    if (!identity || typeof identity !== 'object') return false;
+    return identity.atlasFont === ATLAS_FONT
+      && identity.fontSizePx === ATLAS_FONT_SIZE
+      && identity.unitsPerEm === ATLAS_FACE_UNITS_PER_EM
+      && identity.asciiAdvancePx === ATLAS_FACE_ASCII_ADVANCE_PX
+      && identity.asciiGlyphCount === ATLAS_GLYPH_COUNT
+      && identity.asciiFirstCode === ATLAS_FIRST_CODE
+      && identity.asciiLastCode === ATLAS_LAST_CODE
+      && identity.verified === true;
+  } catch {
+    return false;
+  }
+}
+
+// 'absent' when the source makes no face claim (legacy M324 direct injection), 'matched'
+// when its declared identity equals the atlas face contract, otherwise 'invalid'.
+function readAdvanceSourceFaceClaim(source) {
+  try {
+    if (source === null || source === undefined) return 'absent';
+    if (typeof source !== 'object' && typeof source !== 'function') return 'absent';
+    if (!('atlasFaceIdentity' in source)) return 'absent';
+    return matchesAtlasFaceIdentity(source.atlasFaceIdentity) ? 'matched' : 'invalid';
+  } catch {
+    return 'invalid';
+  }
+}
+
+function readCandidateFaceInfo(source) {
+  try {
+    const infos = [];
+    if (source.meta && typeof source.meta === 'object') infos.push(source.meta);
+    if (source.face && typeof source.face === 'object') infos.push(source.face);
+    for (const info of infos) {
+      const unitsPerEm = info.unitsPerEm;
+      if (typeof unitsPerEm !== 'number' || !Number.isInteger(unitsPerEm)) continue;
+      let fontSizePx = info.fontSizePx;
+      if (typeof fontSizePx !== 'number' || !Number.isFinite(fontSizePx) || !(fontSizePx > 0)) {
+        const base = source.baseFontSizePx;
+        fontSizePx = typeof base === 'number' && Number.isFinite(base) && base > 0 ? base : null;
+      }
+      const fontHash = typeof info.fontHash === 'number' && Number.isFinite(info.fontHash) ? info.fontHash : null;
+      return { unitsPerEm, fontSizePx, fontHash };
+    }
+  } catch {
+  }
+  return null;
+}
+
+function readCandidateSourceKind(source) {
+  try {
+    if (typeof source.kind === 'string' && source.kind) return source.kind;
+    if (typeof source.source === 'string' && source.source) return source.source;
+    if (source.constructor && typeof source.constructor.name === 'string' && source.constructor.name) {
+      return source.constructor.name;
+    }
+  } catch {
+  }
+  return 'unknown';
+}
+
+// M463: verify a candidate advance source (FontShaper provider / FontShaper / face-bearing
+// wrapper) against the atlas face fingerprint without touching the DOM. The candidate must
+// expose its face metadata (meta or face with unitsPerEm) and return exactly
+// ATLAS_FACE_ASCII_ADVANCE_PX for all 95 ASCII glyphs at ATLAS_FONT_SIZE; an optional
+// hasGlyph/glyphIndexOf is also required to cover every ASCII glyph. Any missing field,
+// throwing accessor or mismatch returns { matched:false, reason, source:null } — callers
+// then leave the canvas measureText path untouched.
+export function inspectAtlasFaceAdvanceSource(source) {
+  const reject = (reason) => ({ matched: false, reason, source: null, identity: null, face: null });
+  if (source === null || source === undefined) return reject('missing-source');
+  let faceInfo = null;
+  let advanceAt48 = null;
+  let hasGlyphFn = null;
+  try {
+    if (typeof source !== 'object' && typeof source !== 'function') return reject('unsupported-source');
+    faceInfo = readCandidateFaceInfo(source);
+    if (!faceInfo) return reject('missing-face-identity');
+    if (faceInfo.unitsPerEm !== ATLAS_FACE_UNITS_PER_EM) return reject('units-per-em-mismatch');
+    if (typeof source.advanceFor === 'function') {
+      const fn = source.advanceFor.bind(source);
+      advanceAt48 = (cp) => fn(cp, ATLAS_FONT_SIZE);
+    } else if (typeof source.getAdvance === 'function') {
+      if (!(faceInfo.fontSizePx > 0)) return reject('missing-face-font-size');
+      const fn = source.getAdvance.bind(source);
+      const scale = ATLAS_FONT_SIZE / faceInfo.fontSizePx;
+      advanceAt48 = (cp) => fn(cp) * scale;
+    } else {
+      return reject('unsupported-source');
+    }
+    if (typeof source.hasGlyph === 'function') {
+      const fn = source.hasGlyph.bind(source);
+      hasGlyphFn = (cp) => fn(cp) === true;
+    } else if (typeof source.glyphIndexOf === 'function') {
+      const fn = source.glyphIndexOf.bind(source);
+      hasGlyphFn = (cp) => {
+        const glyph = fn(cp);
+        return typeof glyph === 'number' && Number.isFinite(glyph) && glyph > 0;
+      };
+    }
+    for (let cp = ATLAS_FIRST_CODE; cp <= ATLAS_LAST_CODE; cp += 1) {
+      if (hasGlyphFn && !hasGlyphFn(cp)) return reject('ascii-coverage-mismatch');
+      const value = advanceAt48(cp);
+      if (typeof value !== 'number' || !Number.isFinite(value)) return reject('advance-not-finite');
+      if (value !== ATLAS_FACE_ASCII_ADVANCE_PX) return reject('ascii-advance-fingerprint-mismatch');
+    }
+  } catch {
+    return reject('inspection-failed');
+  }
+  const guardedAdvance = (codePoint) => {
+    const cp = typeof codePoint === 'string' ? codePoint.codePointAt(0) : codePoint;
+    if (!Number.isInteger(cp) || cp < ATLAS_FIRST_CODE || cp > ATLAS_LAST_CODE) return undefined;
+    if (hasGlyphFn) {
+      let covered = false;
+      try {
+        covered = hasGlyphFn(cp) === true;
+      } catch {
+        covered = false;
+      }
+      if (!covered) return undefined;
+    }
+    let value;
+    try {
+      value = advanceAt48(cp);
+    } catch {
+      return undefined;
+    }
+    if (typeof value !== 'number' || !Number.isFinite(value) || value < 0) return undefined;
+    if (value !== ATLAS_FACE_ASCII_ADVANCE_PX) return undefined;
+    return value === 0 ? 0 : value;
+  };
+  const face = Object.freeze({
+    unitsPerEm: ATLAS_FACE_UNITS_PER_EM,
+    fontSizePx: ATLAS_FONT_SIZE,
+    fontHash: faceInfo.fontHash,
+  });
+  const verified = Object.freeze({
+    kind: 'atlas-face-verified-advance-source',
+    sourceKind: readCandidateSourceKind(source),
+    atlasFaceIdentity: ATLAS_FACE_IDENTITY,
+    face,
+    advanceFor(codePoint, size) {
+      if (size !== ATLAS_FONT_SIZE) return undefined;
+      return guardedAdvance(codePoint);
+    },
+    getAdvance(codePoint) {
+      return guardedAdvance(codePoint);
+    },
+  });
+  return { matched: true, reason: 'matched', source: verified, identity: ATLAS_FACE_IDENTITY, face };
+}
+
+// Convenience wrapper for mountir/tests: returns the verified source or null.
+export function createVerifiedAtlasFaceAdvanceSource(source) {
+  return inspectAtlasFaceAdvanceSource(source).source;
+}
+
 // M324: resolve an opt-in external advance source (an atlas-face FontShaper/provider, a
 // Map<codePoint, advance> or a function) into a per-glyph reader. Any missing/ambiguous
 // source resolves to null so the canvas measureText path stays the fail-safe default.
-function resolveAdvanceSourceReader(source) {
+// M463: when the source declares an atlasFaceIdentity, or the bake requires a matched face
+// (requireFaceMatch), the declaration must equal the atlas face contract; a missing,
+// invalid or mismatched claim rejects the whole source. Matched sources are additionally
+// guarded per glyph: only finite values exactly equal to ATLAS_FACE_ASCII_ADVANCE_PX pass,
+// everything else falls back to ctx.measureText with honest counters.
+function resolveAdvanceSourceReader(source, requireFaceMatch = false) {
   if (source === undefined || source === null) return null;
   try {
+    let raw = null;
     if (typeof source === 'function') {
-      return (codePoint, ch) => source(codePoint, ch);
-    }
-    if (typeof source.advanceFor === 'function') {
+      raw = (codePoint, ch) => source(codePoint, ch);
+    } else if (typeof source.advanceFor === 'function') {
       const fn = source.advanceFor.bind(source);
-      return (codePoint) => fn(codePoint, ATLAS_FONT_SIZE);
-    }
-    if (typeof source.getAdvance === 'function') {
+      raw = (codePoint) => fn(codePoint, ATLAS_FONT_SIZE);
+    } else if (typeof source.getAdvance === 'function') {
       const fn = source.getAdvance.bind(source);
-      return (codePoint) => fn(codePoint);
-    }
-    if (typeof source.get === 'function') {
+      raw = (codePoint) => fn(codePoint);
+    } else if (typeof source.get === 'function') {
       const fn = source.get.bind(source);
-      return (codePoint) => fn(codePoint);
+      raw = (codePoint) => fn(codePoint);
     }
+    if (!raw) return null;
+    const claim = readAdvanceSourceFaceClaim(source);
+    if (claim === 'absent') return requireFaceMatch ? null : raw;
+    if (claim !== 'matched') return null;
+    return (codePoint, ch) => {
+      let value;
+      try {
+        value = raw(codePoint, ch);
+      } catch {
+        return null;
+      }
+      if (typeof value !== 'number' || !Number.isFinite(value) || value < 0) return null;
+      if (value !== ATLAS_FACE_ASCII_ADVANCE_PX) return null;
+      return value === 0 ? 0 : value;
+    };
   } catch {
     return null;
   }
-  return null;
 }
 
 function readSourceAdvance(reader, codePoint, ch) {
@@ -681,7 +886,32 @@ export function bakeGlyphsIntoAtlas(ctx, metrics, codePoints, segmentsOut = null
   } catch {
     rawAdvanceSource = undefined;
   }
-  const advanceReader = resolveAdvanceSourceReader(rawAdvanceSource);
+  let advanceSourceFaceIdentity;
+  try {
+    advanceSourceFaceIdentity = metrics.advanceSourceFaceIdentity;
+  } catch {
+    advanceSourceFaceIdentity = undefined;
+  }
+  // M463: a face contract (or a source that declares a face identity) activates the
+  // fail-closed path. Contracts must equal ATLAS_FACE_IDENTITY; a missing/invalid claim
+  // rejects the whole source so every glyph takes canvas measureText. The legacy path
+  // (no contract, no claim) is untouched.
+  const requireFaceMatch = advanceSourceFaceIdentity !== undefined;
+  const faceContractValid = !requireFaceMatch || matchesAtlasFaceIdentity(advanceSourceFaceIdentity);
+  const advanceClaim = readAdvanceSourceFaceClaim(rawAdvanceSource);
+  const hasAdvanceSource = rawAdvanceSource !== null && rawAdvanceSource !== undefined;
+  const advanceReader = (hasAdvanceSource && faceContractValid)
+    ? resolveAdvanceSourceReader(rawAdvanceSource, requireFaceMatch)
+    : null;
+  if (hasAdvanceSource && (requireFaceMatch || advanceClaim !== 'absent')) {
+    const faceMatched = faceContractValid && advanceClaim === 'matched' && advanceReader !== null;
+    metrics.advanceSourceFaceStatus = faceMatched ? 'matched' : 'rejected';
+    metrics.advanceSourceFaceRejectReason = faceMatched
+      ? null
+      : (!faceContractValid ? 'face-contract-invalid'
+        : (advanceClaim === 'absent' ? 'missing-face-identity'
+          : (advanceClaim === 'invalid' ? 'face-identity-mismatch' : 'source-unusable')));
+  }
   // M279: ctx.font (and the other bake state) is configured at most once per context.
   // The read-back check also covers contexts whose state was changed between bakes
   // (e.g. by unrelated drawing on this atlas ctx; the mountir scratch canvas keeps its
@@ -798,8 +1028,17 @@ export function buildGlyphAtlas(codePoints, options = {}) {
   };
   // M324: only an explicit options.advanceSource activates the measureText-free path;
   // default metrics keep the exact pre-M324 shape and always measure with canvas.
+  // M463: an explicit face contract (options.advanceSourceFaceIdentity or
+  // requireAtlasFaceSource:true) is stored on the metrics table so every bake (initial
+  // and lazy) rejects face-missing/mismatched sources fail-closed.
   const advanceSource = options && options.advanceSource !== undefined ? options.advanceSource : undefined;
   if (advanceSource !== undefined) metrics.advanceSource = advanceSource;
+  const advanceSourceFaceIdentity = options && options.advanceSourceFaceIdentity !== undefined
+    ? options.advanceSourceFaceIdentity
+    : (options && options.requireAtlasFaceSource === true ? ATLAS_FACE_IDENTITY : undefined);
+  if (advanceSource !== undefined && advanceSourceFaceIdentity !== undefined) {
+    metrics.advanceSourceFaceIdentity = advanceSourceFaceIdentity;
+  }
   // M318: expose the atlas surface + device DPR to draw-plan/ensureNativeGlyphPages
   // so native pages can bake into this canvas before mountir uploads it.
   metrics.atlasCanvas = canvas;

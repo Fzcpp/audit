@@ -17,6 +17,7 @@ import { V_STRIDE } from './batch/instance-layout.mjs';
 import {
   ATLAS_CELL_H,
   ATLAS_CELL_W,
+  ATLAS_FACE_IDENTITY,
   ATLAS_GLYPH_COUNT,
   bakeGlyphsIntoAtlas,
   buildGlyphAtlas,
@@ -27,6 +28,7 @@ import {
   emptyGlyphAtlasBuildSegments,
   glyphCellOrigin,
   glyphSlotIndex,
+  inspectAtlasFaceAdvanceSource,
   resolveNativeGlyphPlan,
   WEBGL2_MIN_MAX_TEXTURE_SIZE,
 } from './text-atlas.mjs';
@@ -303,6 +305,7 @@ export function createMountIRPageApi(options = {}) {
     uploadMs: 0,
     nativePlan: null,
     maxTextureSize: null,
+    atlasAdvanceSource: null,
   };
   // M262-R2: a caller-supplied glyphMetrics table may omit bakedSlots (the pre-M262 shape).
   // Normalize it on adoption so lazy-bake bookkeeping (which keys off bakedSlots) works instead
@@ -507,6 +510,62 @@ export function createMountIRPageApi(options = {}) {
     ownKernelDisposed: false,
   };
 
+  // M463: atlas advanceSource wiring with face-match fallback. The candidate source is
+  // verified once at boot (M252 allows font-shaper/font open at boot; this reads only the
+  // FontShaper face metadata + 48px advances, never canvas measureText) against the atlas
+  // face fingerprint. Only a verified wrapper that declares ATLAS_FACE_IDENTITY is passed
+  // to buildGlyphAtlas; a missing face metadata block, wrong face (e.g. the default Arial
+  // layout provider) or any ASCII advance mismatch leaves the default canvas measureText
+  // path byte-identical (advanceSource is not attached to the metrics table at all).
+  const atlasAdvanceSourceState = {
+    resolved: false,
+    origin: null,
+    status: 'unresolved',
+    reason: null,
+    kind: null,
+    source: null,
+  };
+  glyphAtlasState.atlasAdvanceSource = atlasAdvanceSourceState;
+  function resolveAtlasAdvanceSourceForBoot() {
+    if (atlasAdvanceSourceState.resolved) return atlasAdvanceSourceState;
+    atlasAdvanceSourceState.resolved = true;
+    let candidate = null;
+    let origin = null;
+    if (options.atlasAdvanceSource !== undefined) {
+      candidate = options.atlasAdvanceSource;
+      origin = 'options.atlasAdvanceSource';
+    } else if (options.textProvider !== undefined) {
+      candidate = options.textProvider;
+      origin = 'options.textProvider';
+    } else {
+      const controller = apiState.ownKernelController || options.ownKernelController || null;
+      if (controller && controller.textProvider) {
+        candidate = controller.textProvider;
+        origin = 'ownKernelController.textProvider';
+      }
+    }
+    if (candidate === null || candidate === undefined) {
+      atlasAdvanceSourceState.status = 'absent';
+      atlasAdvanceSourceState.reason = 'no-provider';
+      return atlasAdvanceSourceState;
+    }
+    atlasAdvanceSourceState.origin = origin;
+    const inspected = inspectAtlasFaceAdvanceSource(candidate);
+    if (inspected.matched) {
+      atlasAdvanceSourceState.status = 'matched';
+      atlasAdvanceSourceState.reason = 'matched';
+      atlasAdvanceSourceState.kind = inspected.source.sourceKind || null;
+      atlasAdvanceSourceState.source = inspected.source;
+    } else {
+      atlasAdvanceSourceState.status = 'rejected';
+      atlasAdvanceSourceState.reason = inspected.reason || 'face-mismatch';
+    }
+    return atlasAdvanceSourceState;
+  }
+  if (options.atlasAdvanceSource !== undefined || options.textProvider !== undefined) {
+    resolveAtlasAdvanceSourceForBoot();
+  }
+
   // M328-R2: the inventory template manifest is rebuilt per mount from the
   // (possibly caller-mutated) bundle -- no per-bundle cache. normalizeBundle
   // returns caller-owned mutable objects and the raw-spec cold-mount path
@@ -676,7 +735,7 @@ export function createMountIRPageApi(options = {}) {
     const measureBefore = measureTextProbe ? measureTextProbe.count : 0;
     const t0 = performance.now();
     const lazySeg = emptyGlyphAtlasBuildSegments();
-    const { bakedSlots, pageCells = [], measureTextCalls } = bakeGlyphsIntoAtlas(glyphAtlasState.ctx, glyphMetrics, missing, lazySeg);
+    const { bakedSlots, pageCells = [], measureTextCalls, advanceSourceCalls = 0 } = bakeGlyphsIntoAtlas(glyphAtlasState.ctx, glyphMetrics, missing, lazySeg);
     const buildMs = round6(performance.now() - t0);
     lazySeg.totalMs = buildMs;
     glyphAtlasState.lastLazyBakeSegments = lazySeg;
@@ -693,6 +752,7 @@ export function createMountIRPageApi(options = {}) {
       bakedSlots: bakedSlots.slice(),
       pageCells: pageCells.slice(),
       measureTextCalls: probeDelta,
+      advanceSourceCalls,
       buildMs,
     };
     for (const slotIndex of bakedSlots) {
@@ -703,7 +763,7 @@ export function createMountIRPageApi(options = {}) {
     }
     syncGlyphAtlasStateCounters();
     if (rendererForUpload && (bakedSlots.length > 0 || pageCells.length > 0)) flushPendingGlyphUploads(rendererForUpload);
-    return { bakedNow: bakedSlots.length > 0, bakedSlots, pageCells, bakeMeasureTextCalls: probeDelta, buildMs };
+    return { bakedNow: bakedSlots.length > 0, bakedSlots, pageCells, bakeMeasureTextCalls: probeDelta, advanceSourceCalls, buildMs };
   }
 
   function flushPendingGlyphUploads(renderer) {
@@ -717,8 +777,9 @@ export function createMountIRPageApi(options = {}) {
   }
 
   function ensureGlyphAtlasForMount(bundle, instancesData) {
+    const atlasAdvance = resolveAtlasAdvanceSourceForBoot();
     if (!hasDom) {
-      return { builtNow: false, initialBuilt: false, buildMs: 0, bakeMeasureTextCalls: 0, subsetGlyphCount: null, supplementalBakeMeasureTextCalls: 0 };
+      return { builtNow: false, initialBuilt: false, buildMs: 0, bakeMeasureTextCalls: 0, subsetGlyphCount: null, supplementalBakeMeasureTextCalls: 0, advanceSourceCalls: 0 };
     }
     const usedCodePoints = collectUsedGlyphCodePoints(bundle, instancesData);
     if (!glyphAtlasState.built) {
@@ -740,7 +801,14 @@ export function createMountIRPageApi(options = {}) {
         : null;
       const maxTextureSize = rendererLimit !== null ? rendererLimit : (hasLiveRenderer ? WEBGL2_MIN_MAX_TEXTURE_SIZE : null);
       const nativePlan = resolveNativeGlyphPlan({ fontSizes: [...collectTextFontSizes(bundle)], dpr: dprForPlan, maxTextureSize });
-      const built = buildGlyphAtlas(usedCodePoints, { nativePlan });
+      // M463: pass advanceSource only when the boot candidate matched the atlas face
+      // fingerprint; otherwise buildGlyphAtlas receives the exact pre-M463 options.
+      const atlasBuildOptions = { nativePlan };
+      if (atlasAdvance.status === 'matched' && atlasAdvance.source) {
+        atlasBuildOptions.advanceSource = atlasAdvance.source;
+        atlasBuildOptions.advanceSourceFaceIdentity = ATLAS_FACE_IDENTITY;
+      }
+      const built = buildGlyphAtlas(usedCodePoints, atlasBuildOptions);
       glyphAtlasState.nativePlan = nativePlan;
       glyphAtlasState.maxTextureSize = maxTextureSize;
       glyphAtlasState.canvas = built.canvas;
@@ -763,6 +831,17 @@ export function createMountIRPageApi(options = {}) {
         if (built.metrics.precomputedNativePlan && !glyphMetrics.precomputedNativePlan) {
           glyphMetrics.precomputedNativePlan = built.metrics.precomputedNativePlan;
         }
+        // M463: keep the verified advance source (and its face contract) on caller-supplied
+        // metrics so lazy bakes reuse the same guarded source instead of falling back.
+        if (built.metrics.advanceSource && glyphMetrics.advanceSource === undefined) {
+          glyphMetrics.advanceSource = built.metrics.advanceSource;
+        }
+        if (built.metrics.advanceSourceFaceIdentity !== undefined && glyphMetrics.advanceSourceFaceIdentity === undefined) {
+          glyphMetrics.advanceSourceFaceIdentity = built.metrics.advanceSourceFaceIdentity;
+        }
+        if (built.metrics.advanceSourceCallsAtBuild) {
+          glyphMetrics.advanceSourceCallsAtBuild = (glyphMetrics.advanceSourceCallsAtBuild || 0) + built.metrics.advanceSourceCallsAtBuild;
+        }
       }
       glyphAtlasState.metrics = glyphMetrics;
       glyphAtlasState.buildMs = round6(performance.now() - tAtlas0);
@@ -778,6 +857,7 @@ export function createMountIRPageApi(options = {}) {
         bakeMeasureTextCalls: glyphAtlasState.bakeMeasureTextCalls,
         subsetGlyphCount: usedCodePoints.size,
         supplementalBakeMeasureTextCalls: 0,
+        advanceSourceCalls: (built.metrics && built.metrics.advanceSourceCallsAtBuild) || 0,
       };
     }
     // Subsequent mounts: bake only glyphs this mount uses that are not yet in the atlas.
@@ -789,6 +869,7 @@ export function createMountIRPageApi(options = {}) {
       bakeMeasureTextCalls: supplemental.bakeMeasureTextCalls,
       subsetGlyphCount: usedCodePoints.size,
       supplementalBakeMeasureTextCalls: supplemental.bakeMeasureTextCalls,
+      advanceSourceCalls: supplemental.advanceSourceCalls || 0,
     };
   }
 
@@ -1368,6 +1449,8 @@ export function createMountIRPageApi(options = {}) {
         glyphAtlasBuiltThisMount: glyphAtlasThisMount.builtNow,
         glyphAtlasSubsetGlyphCountThisMount: glyphAtlasThisMount.subsetGlyphCount !== undefined ? glyphAtlasThisMount.subsetGlyphCount : null,
         glyphAtlasSupplementalBakeMeasureTextCallsThisMount: glyphAtlasThisMount.supplementalBakeMeasureTextCalls || 0,
+        glyphAtlasAdvanceSourceStatus: atlasAdvanceSourceState.status,
+        glyphAtlasAdvanceSourceCallsThisMount: glyphAtlasThisMount.advanceSourceCalls || 0,
         glyphAtlasBakedGlyphCountTotal: glyphAtlasState.bakedGlyphCount || 0,
         gpuInstanceBufferAllocMs,
         gpuInstanceBufferAllocatedThisMount: Boolean(gpuInstanceBufferAlloc),
@@ -1422,6 +1505,11 @@ export function createMountIRPageApi(options = {}) {
         glyphAtlasMaxTextureSize: glyphAtlasState.maxTextureSize,
         glyphAtlasNativePlanClampedByMaxTextureSize: Boolean(glyphAtlasState.nativePlan && glyphAtlasState.nativePlan.clampedByMaxTextureSize),
         glyphAtlasNativePlanDisabledReason: glyphAtlasState.nativePlan && glyphAtlasState.nativePlan.disabledReason ? glyphAtlasState.nativePlan.disabledReason : null,
+        glyphAtlasAdvanceSourceStatus: atlasAdvanceSourceState.status,
+        glyphAtlasAdvanceSourceOrigin: atlasAdvanceSourceState.origin,
+        glyphAtlasAdvanceSourceKind: atlasAdvanceSourceState.kind,
+        glyphAtlasAdvanceSourceReason: atlasAdvanceSourceState.reason,
+        glyphAtlasAdvanceSourceCallsTotal: (glyphMetrics && glyphMetrics.advanceSourceCallsAtBuild) || 0,
         glyphAtlasTotalGlyphCount: ATLAS_GLYPH_COUNT,
         runtimeMetricsAfterMount: runtime.snapshotMetrics(),
         kernelMode,
@@ -2358,6 +2446,7 @@ export function createMountIRPageApi(options = {}) {
       options: options.ownKernelOptions || {},
     }).then((ctrl) => {
       apiState.ownKernelController = ctrl;
+      resolveAtlasAdvanceSourceForBoot();
       if (!bootStyleTextEncodeBaseline) bootStyleTextEncodeBaseline = { styleRecordEncodes: 0, textBundleEncodes: 0, tagEncodes: 0 };
       bootKernelWasmCompiledInPageBoot = true;
       bootPrewarmStages['wasm-compile-instantiate'] = round6(performance.now() - tKernelBoot0);
@@ -2379,6 +2468,7 @@ export function createMountIRPageApi(options = {}) {
       options: options.ownKernelOptions || {},
     });
     apiState.ownKernelController = ctrl;
+    resolveAtlasAdvanceSourceForBoot();
     if (!bootStyleTextEncodeBaseline) bootStyleTextEncodeBaseline = { styleRecordEncodes: 0, textBundleEncodes: 0, tagEncodes: 0 };
     bootPrewarmStages['engine-session-bind'] = round6(performance.now() - tKernelBoot0);
     readyPromise = Promise.resolve(ctrl);
