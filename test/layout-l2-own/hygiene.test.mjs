@@ -136,7 +136,7 @@ test('⑥ scope guard self-check: isGitPathDirty detects dirty protected files a
   assert.equal(typeof isGitPathDirty(repoRoot, relProbe, 'HEAD'), 'boolean');
 });
 
-test('⑥ own kernel wasm provenance (M267 + M285/r2 + M306-r2 + M314-r2 + M337 + M342 + M351 + M355: 530,643 B) and 0 external imports', () => {
+test('⑥ own kernel wasm provenance (M267 + M285/r2 + M306-r2 + M314-r2 + M337 + M342 + M351 + M355 + M363: 525,322 B) and 0 external imports', () => {
   const bytes = readOwnWasm();
   // M267 pinned artifact: HashMap pre-sizing (audit_abi.rs register_styles /
   // build_full_session) + [profile.release] codegen-units=1, strip=true.
@@ -384,10 +384,61 @@ test('⑥ own kernel wasm provenance (M267 + M285/r2 + M306-r2 + M314-r2 + M337 
   // on both the base and M355 wasm and fails 1/4 on a writingMode extra-key
   // mutation (FontSignature parity) and 2/4 on a cached_length percent
   // mutation (baseline + delta geometry).
-  assert.equal(bytes.byteLength, 530643, `audit_layout_kernel.wasm size expected 530643, got ${bytes.byteLength}`);
+  // M363 (cold-outline round 8, semantics-preserving only): re-measured the
+  // 241-node FULL touched set on the M355 artifact (130 functions / 136,671 B
+  // body / 352,904 B codesize) and outlined the remaining cold audit_abi +
+  // inlined layout_and_write blocks:
+  // - audit_abi.rs: const-initialized thread-locals (INPUT/STYLE/AUX/OUTPUT
+  //   buffers + SESSIONS via HashMap::with_hasher(BuildHasherDefault::new())) so
+  //   the LazyStorage::initialize instances leave the touched set; style wire
+  //   cold paths split out (decode_style_extras replaces the per-style
+  //   seen_extra FxHashSet on extra_count==0, check_duplicate_style for the
+  //   duplicate-id compare, decode_style_value_arena keeps tag 1 hot and calls
+  //   decode_style_value_arena_slow for null/number/bool); build_full_session
+  //   records parent_of during the first pass and validates parent chains with
+  //   validate_parent_chains (same acceptance set as the removed children_map
+  //   DFS + per-parent Vecs), roots>1 / default text bundle / FIRST_LINE moved
+  //   to cold helpers; decode_inline_element_entry cold; push_box_row writes
+  //   one 12-float row via extend_from_slice; AuditSource bundle_of shares one
+  //   out-of-line TextBundle lookup across its five LayoutSource methods;
+  //   layout_and_write drops the sorted_live Vec copy and gates the
+  //   subtree_cache clear; sort_live_slots_cold uses local sort_live_indices
+  //   (insertion <=32, bottom-up merge >32), removing the last std
+  //   slice::sort_unstable monomorphization from audit_abi; the write-only
+  //   text_refs map is removed (free_text_refs/text_ref_counts unchanged).
+  // - layout/cache.rs (inlined into layout_and_write): purge_dirty_entries
+  //   runs only when entries and dirty are both non-empty (FULL first call has
+  //   empty entries), and clear_canon_cache_cold is gated on non-empty
+  //   canon_cache.
+  // All conditions/output bytes/cache keys unchanged. Artifact 530,643 ->
+  // 525,322 B (-5,321 B, <= 530,643, budget 584,723 unchanged); two fresh
+  // offline rebuilds byte-identical sha256 ff2d5bc5...c23d; exports 23 /
+  // imports 0 unchanged. 241-node FULL touched Liftoff functions 130 -> 118,
+  // bodysizes 136,671 -> 126,673 B (-9,998), codesizes 352,904 -> 329,108 B
+  // (-23,796 B, -6.74%): layout_and_write 15,240 -> 8,980, build_full_session
+  // 16,680 -> 11,048, register_styles 6,980 -> 4,752, text_bundle 9,000 ->
+  // 8,548, audit_step 2,012 -> 1,284, decode_style_value_arena 1,764 ->
+  // 1,056, alloc_text_ref 3,148 -> 2,296, drop_in_place<SessionTree> 3,324 ->
+  // 3,176; push_box_row (2,108), RawTableInner::fallible_with_capacity
+  // (1,236), drop_in_place<HashSet<String>> (716), drop_in_place
+  // <HashMap<usize,Vec<usize>>> (708) and all five LazyStorage::initialize
+  // instances leave the touched set (step_on_input 3,064 -> 6,136 absorbs the
+  // hashbrown capacity-allocation body LLVM now inlines into with_capacity;
+  // write_output_rows 864 -> 1,168 absorbs push_box_row). 241-box
+  // computeKernelBoxReport hash 8f3ea1b6...fb83 unchanged; cargo test
+  // --offline --locked 68 passed / 0 failed; directed node suite (kernel/
+  // layout-l2-own/mountir/mountir-kernel, --test-concurrency=1) 526 tests /
+  // 523 pass / 0 fail / 3 skipped (AUDIT_TYPORA_ROOT unset oracle checks)
+  // exit 0; new test/layout-l2-own/m363-audit-abi-cold-outline.test.mjs
+  // (6 tests: multi-child/roots sort boundaries, parent-chain rejection +
+  // recovery, style extras/null-number-bool/duplicate id, default-text/
+  // FIRST_LINE/DELTA insert contracts, 241-box hash) passes 6/6 on both the
+  // base and M363 wasm and fails 2/6 on a mutation that drops the parent
+  // cycle rejection and rejects StyleRaw::Null.
+  assert.equal(bytes.byteLength, 525322, `audit_layout_kernel.wasm size expected 525322, got ${bytes.byteLength}`);
   assert.ok(bytes.byteLength <= 584723, `wasm size budget 584723 exceeded: ${bytes.byteLength}`);
   const sha = createHash('sha256').update(bytes).digest('hex');
-  assert.equal(sha, '26c4d4bebb57801888668766c39cc99c30474774306888f1104b21a26f3e20ac', 'wasm sha256 matches M355 artifact');
+  assert.equal(sha, 'ff2d5bc58ca4c49266d99861119f3525e61639c009ce4c5e27c70ade27efc23d', 'wasm sha256 matches M363 artifact');
   assert.ok(statSync(OWN_WASM_PATH).isFile());
 });
 

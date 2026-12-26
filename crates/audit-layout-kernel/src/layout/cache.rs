@@ -265,6 +265,29 @@ pub struct LayoutCache {
     pub(super) engine_scratch: EngineScratch,
 }
 
+/// M363: cold-start dirty purge moved out of the inlined LayoutCache
+/// constructor path; empty entries or empty dirty are a no-op, so the FULL
+/// first call (empty entries) skips this helper entirely.
+#[inline(never)]
+fn purge_dirty_entries(
+    entries: &mut FxHashMap<usize, Vec<CachedSubtree>>,
+    dirty: &FxHashSet<usize>,
+) {
+    if dirty.len() * 2 < entries.len() {
+        for slot in dirty.iter() { entries.remove(slot); }
+    } else {
+        entries.retain(|slot, _| !dirty.contains(slot));
+    }
+}
+
+/// M363: canon_cache is empty on the cold FULL path; gate keeps its
+/// clear/drop code out of the inlined callers unless entries exist.
+#[cold]
+#[inline(never)]
+fn clear_canon_cache_cold(cache: &mut FxHashMap<usize, CanonCacheEntry>) {
+    cache.clear();
+}
+
 impl LayoutCache {
     pub(crate) fn new(dirty: FxHashSet<usize>, entries: FxHashMap<usize, Vec<CachedSubtree>>) -> Self {
         Self::new_with_scratch(dirty, entries, CacheScratch::default())
@@ -278,10 +301,8 @@ impl LayoutCache {
     ) -> Self {
         // 脏槽位的旧变体全部作废；本帧重新布局写入的新变体可直接参与普通命中。
         if crate::layout::WASM_BODY4_FAST {
-            if dirty.len() * 2 < entries.len() {
-                for slot in dirty.iter() { entries.remove(slot); }
-            } else {
-                entries.retain(|slot, _| !dirty.contains(slot));
+            if !entries.is_empty() && !dirty.is_empty() {
+                purge_dirty_entries(&mut entries, &dirty);
             }
             // 帧间 entries 由 into_parts 交还，fresh_laid 已在上一帧全部转换并清空；
             // 此处不再全表扫描清零（真值仅 cache_store 本帧新建变体持有）。
@@ -323,7 +344,9 @@ impl LayoutCache {
             if touched.capacity() < needed { touched.reserve(needed); }
         }
         fresh_slots.clear();
-        canon_cache.clear();
+        if !canon_cache.is_empty() {
+            clear_canon_cache_cold(&mut canon_cache);
+        }
         Self {
             dirty,
             touched: if crate::layout::WASM_BODY2_FAST && !crate::layout::WASM_BODY7_FAST { FxHashSet::with_capacity_and_hasher(touched_capacity, Default::default()) } else { FxHashSet::default() },
@@ -465,7 +488,9 @@ impl LayoutCache {
             std::mem::take(&mut self.touched).into_iter().collect()
         };
         self.fresh_slots.clear();
-        self.canon_cache.clear();
+        if !self.canon_cache.is_empty() {
+            clear_canon_cache_cold(&mut self.canon_cache);
+        }
         let scratch = CacheScratch {
             touched: Vec::new(),
             fresh_slots: std::mem::take(&mut self.fresh_slots),
