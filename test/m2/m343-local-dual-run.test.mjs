@@ -278,6 +278,11 @@ test('M343 teeth: local dual-run executes strict ABBA with a fresh context per a
   assert.equal(report.environment.timingMeasured, false);
   assert.equal(report.environment.chromeLockHeld, false);
   assert.equal(report.environment.seed, 1592594996, 'default seed is the M2 formal seed in both arms');
+  // M384: formal trajectory wiring is opt-in; the default M310 path/report
+  // shape is unchanged (no `formal` section, no trajectorySource key). No
+  // existing M343 assertion in this file is relaxed.
+  assert.equal(Object.prototype.hasOwnProperty.call(report, 'formal'), false);
+  assert.equal(Object.prototype.hasOwnProperty.call(report.environment, 'trajectorySource'), false);
 
   // ABBA order + fresh context per arm
   assert.equal(world.runs.length, 4);
@@ -1022,6 +1027,7 @@ test('M343 teeth: parseArgs validates flags and defaults to the preferred games 
   assert.equal(defaults.ignoreRects, false);
   assert.equal(defaults.stepTimeoutMs, 20000);
   assert.equal(defaults.seed, 1592594996, 'CLI defaults to the M2 formal seed');
+  assert.equal(defaults.trajectorySource, 'm310', 'M384: formal trajectory source is opt-in; CLI default stays m310');
   assert.equal(defaults.help, false);
   assert.equal(parseArgs(['--seed', '7']).seed, 7, '--seed still overrides the default');
 
