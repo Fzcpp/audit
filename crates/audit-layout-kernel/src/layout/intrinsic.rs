@@ -5,8 +5,8 @@ use super::*;
 /// `min(620px, 100%)` / `calc(100% - 20px)` 是混算，含确定项，不得当纯百分比跳过，
 /// 否则 `width: min(620px, 100%)` 的网格项会退化成 max-content 把父容器撑出视口（PAT-12 390）。
 fn pure_percentage(text: &str) -> bool {
-    match text.trim().strip_suffix('%') {
-        Some(number) => crate::layout::numparse::parse_f32(number.trim()).is_ok(),
+    match style::trim_ws(text).strip_suffix('%') {
+        Some(number) => crate::layout::numparse::parse_f32(style::trim_ws(number)).is_ok(),
         None => false,
     }
 }
@@ -543,7 +543,7 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
     pub(super) fn intrinsic_text_indent(&self, index: usize, font_size: f32) -> f32 {
         let style_value = self.style_of(index);
         let raw = if crate::layout::WASM_BODY6_FAST { style_value.raw("textIndent") } else { self.raw(index, "textIndent") };
-        let trimmed = raw.trim();
+        let trimmed = style::trim_ws(raw);
         if trimmed.is_empty() || trimmed == "none" || trimmed == "0" || trimmed == "0px" || style::contains_sub(trimmed, "hanging") {
             return 0.0;
         }

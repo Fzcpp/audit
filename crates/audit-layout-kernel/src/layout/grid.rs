@@ -74,7 +74,7 @@ pub(super) fn split_top(text: &str) -> Vec<String> {
 
 /// 轨道的最小尺寸：`minmax(a,b)` 取 a，固定长度/百分比按可用宽，`auto`/`fr` 记 0。
 pub(super) fn track_min(token: &str, available: f32) -> f32 {
-    let text = token.trim();
+    let text = style::trim_ws(token);
     if let Some(inner) = text.strip_prefix("minmax(") {
         let mut inner = inner;
         while let Some(stripped) = inner.strip_suffix(')') { inner = stripped; }
@@ -85,10 +85,10 @@ pub(super) fn track_min(token: &str, available: f32) -> f32 {
         return 0.0;
     }
     if let Some(value) = text.strip_suffix('%') {
-        return available * crate::layout::numparse::parse_f32(value.trim()).unwrap_or(0.0) / 100.0;
+        return available * crate::layout::numparse::parse_f32(style::trim_ws(value)).unwrap_or(0.0) / 100.0;
     }
     if let Some(value) = text.strip_suffix("px") {
-        return crate::layout::numparse::parse_f32(value.trim()).unwrap_or(0.0);
+        return crate::layout::numparse::parse_f32(style::trim_ws(value)).unwrap_or(0.0);
     }
     if let Some(value) = text.strip_suffix("fr") {
         let _ = value;
@@ -105,20 +105,20 @@ pub(super) fn parse_tracks(text: &str, available: f32, font: f32, gap: f32) -> V
         return parse_tracks_b6(text, available, font, gap);
     }
     let mut out: Vec<TrackSpec> = Vec::new();
-    for token in split_track_tokens(text.trim()) {
+    for token in split_track_tokens(style::trim_ws(text)) {
         if token.starts_with('[') {
             continue;
         }
         if let Some(inner) = token.strip_prefix("repeat(") {
             let inner = inner.strip_suffix(')').unwrap_or(inner);
             let mut parts = inner.splitn(2, ',');
-            let head = parts.next().unwrap_or("1").trim();
+            let head = style::trim_ws(parts.next().unwrap_or("1"));
             let rest = parts.next().unwrap_or("");
             let single = parse_tracks(rest, available, font, gap);
             if head == "auto-fill" || head == "auto-fit" {
                 // auto-fill 的轨道数：满足“所有轨道 + 轨道间 gap”不超过可用宽度。
                 // 例如 752 宽、gap 8、minmax(90px,1fr)：floor((752+8)/(90+8)) = 7。
-                let inner_tokens = split_top(rest.trim());
+                let inner_tokens = split_top(style::trim_ws(rest));
                 let inner_count = inner_tokens.len().max(1);
                 let min_total: f32 = inner_tokens.iter().map(|item| track_min(item, available)).sum();
                 let per_repeat = min_total + gap * inner_count as f32;
@@ -203,18 +203,18 @@ pub(super) fn split_track_tokens_b6(text: &str) -> Vec<&str> {
 
 pub(super) fn parse_tracks_b6(text: &str, available: f32, font: f32, gap: f32) -> Vec<TrackSpec> {
     let mut out: Vec<TrackSpec> = Vec::new();
-    let trimmed = text.trim();
+    let trimmed = style::trim_ws(text);
     if trimmed.is_empty() { return out; }
     for token in split_track_tokens_b6(trimmed) {
         if token.starts_with('[') { continue; }
         if let Some(inner) = token.strip_prefix("repeat(") {
             let inner = inner.strip_suffix(')').unwrap_or(inner);
             let mut parts = inner.splitn(2, ',');
-            let head = parts.next().unwrap_or("1").trim();
+            let head = style::trim_ws(parts.next().unwrap_or("1"));
             let rest = parts.next().unwrap_or("");
             let single = parse_tracks_b6(rest, available, font, gap);
             if head == "auto-fill" || head == "auto-fit" {
-                let inner_tokens = split_top_b6(rest.trim());
+                let inner_tokens = split_top_b6(style::trim_ws(rest));
                 let inner_count = inner_tokens.len().max(1);
                 let min_total: f32 = inner_tokens.iter().map(|item| track_min(item, available)).sum();
                 let per_repeat = min_total + gap * inner_count as f32;
@@ -244,7 +244,7 @@ pub(super) fn parse_tracks_b6(text: &str, available: f32, font: f32, gap: f32) -
 pub(super) fn parse_named_tracks_b6(text: &str, available: f32, font: f32, gap: f32) -> (Vec<TrackSpec>, Vec<Vec<String>>) {
     let mut tracks: Vec<TrackSpec> = Vec::new();
     let mut lines: Vec<Vec<String>> = vec![Vec::new()];
-    let trimmed = text.trim();
+    let trimmed = style::trim_ws(text);
     if trimmed.is_empty() {
         if crate::layout::WASM_BODY7_FAST { return (tracks, Vec::new()); }
         return (tracks, lines);
@@ -258,11 +258,11 @@ pub(super) fn parse_named_tracks_b6(text: &str, available: f32, font: f32, gap: 
         if let Some(inner) = token.strip_prefix("repeat(") {
             let inner = inner.strip_suffix(')').unwrap_or(inner);
             let mut parts = inner.splitn(2, ',');
-            let head = parts.next().unwrap_or("1").trim();
+            let head = style::trim_ws(parts.next().unwrap_or("1"));
             let rest = parts.next().unwrap_or("");
             let (inner_tracks, inner_lines) = parse_named_tracks_b6(rest, available, font, gap);
             let repeats = if head == "auto-fill" || head == "auto-fit" {
-                let inner_tokens = split_track_tokens_b6(rest.trim());
+                let inner_tokens = split_track_tokens_b6(style::trim_ws(rest));
                 let inner_count = inner_tokens.iter().filter(|t| !t.starts_with('[')).count().max(1);
                 let min_total: f32 = inner_tokens.iter().filter(|t| !t.starts_with('[')).map(|item| track_min(item, available)).sum();
                 let per_repeat = min_total + gap * inner_count as f32;
@@ -299,16 +299,16 @@ fn split_minmax_args(inner: &str) -> (&str, &str) {
         match ch {
             '(' => depth += 1,
             ')' => depth -= 1,
-            ',' if depth == 0 => return (inner[..index].trim(), inner[index + 1..].trim()),
+            ',' if depth == 0 => return (style::trim_ws(&inner[..index]), style::trim_ws(&inner[index + 1..])),
             _ => {}
         }
     }
-    (inner.trim(), "auto")
+    (style::trim_ws(inner), "auto")
 }
 
 /// minmax 下限长度解析：走 style::resolved 统一处理 rem（*16，与 CachedLength::Rem 一致）/em/%/px/calc。
 fn track_min_px(text: &str, available: f32, font: f32) -> f32 {
-    let t = text.trim();
+    let t = style::trim_ws(text);
     if t.is_empty() || matches!(t, "auto" | "none" | "min-content" | "max-content" | "fit-content") {
         return 0.0;
     }
@@ -320,11 +320,11 @@ fn parse_bare_track_token(token: &str, available: f32) -> TrackSpec {
         "auto" | "none" => TrackSpec::Auto,
         _ => {
             if let Some(value) = token.strip_suffix("fr") {
-                TrackSpec::Fr(crate::layout::numparse::parse_f32(value.trim()).unwrap_or(0.0))
+                TrackSpec::Fr(crate::layout::numparse::parse_f32(style::trim_ws(value)).unwrap_or(0.0))
             } else if let Some(value) = token.strip_suffix('%') {
-                TrackSpec::Fixed(available * crate::layout::numparse::parse_f32(value.trim()).unwrap_or(0.0) / 100.0)
+                TrackSpec::Fixed(available * crate::layout::numparse::parse_f32(style::trim_ws(value)).unwrap_or(0.0) / 100.0)
             } else if let Some(value) = token.strip_suffix("px") {
-                TrackSpec::Fixed(crate::layout::numparse::parse_f32(value.trim()).unwrap_or(0.0))
+                TrackSpec::Fixed(crate::layout::numparse::parse_f32(style::trim_ws(value)).unwrap_or(0.0))
             } else {
                 TrackSpec::Fixed(style::length(token).unwrap_or(0.0))
             }
@@ -337,7 +337,7 @@ pub(super) fn parse_track_token_with_font(token: &str, available: f32, font: f32
     if let Some(inner) = token.strip_prefix("minmax(").and_then(|rest| rest.strip_suffix(')')) {
         let (min_part, max_part) = split_minmax_args(inner);
         if let Some(value) = max_part.strip_suffix("fr") {
-            if let Ok(fr) = crate::layout::numparse::parse_f32(value.trim()) {
+            if let Ok(fr) = crate::layout::numparse::parse_f32(style::trim_ws(value)) {
                 return TrackSpec::MinMaxFr(track_min_px(min_part, available, font), fr);
             }
         }
@@ -363,7 +363,7 @@ pub(super) fn parse_named_tracks(text: &str, available: f32, font: f32, gap: f32
     }
     let mut tracks: Vec<TrackSpec> = Vec::new();
     let mut lines: Vec<Vec<String>> = vec![Vec::new()];
-    for token in split_track_tokens(text.trim()) {
+    for token in split_track_tokens(style::trim_ws(text)) {
         if token.starts_with('[') && token.ends_with(']') {
             let names = token[1..token.len() - 1].split_whitespace().map(|s| s.to_string());
             lines.last_mut().unwrap().extend(names);
@@ -372,11 +372,11 @@ pub(super) fn parse_named_tracks(text: &str, available: f32, font: f32, gap: f32
         if let Some(inner) = token.strip_prefix("repeat(") {
             let inner = inner.strip_suffix(')').unwrap_or(inner);
             let mut parts = inner.splitn(2, ',');
-            let head = parts.next().unwrap_or("1").trim();
+            let head = style::trim_ws(parts.next().unwrap_or("1"));
             let rest = parts.next().unwrap_or("");
             let (inner_tracks, inner_lines) = parse_named_tracks(rest, available, font, gap);
             let repeats = if head == "auto-fill" || head == "auto-fit" {
-                let inner_tokens = split_track_tokens(rest.trim());
+                let inner_tokens = split_track_tokens(style::trim_ws(rest));
                 let inner_count = inner_tokens.iter().filter(|t| !t.starts_with('[')).count().max(1);
                 let min_total: f32 = inner_tokens.iter().filter(|t| !t.starts_with('[')).map(|item| track_min(item, available)).sum();
                 let per_repeat = min_total + gap * inner_count as f32;
@@ -561,7 +561,7 @@ pub(super) fn resolve_grid_axis(start: &str, end: &str, lines: &[Vec<String>], e
 
 /// 模板值是否是 subgrid（`subgrid` 后可跟命名线组，走宽松匹配：词边界）。
 pub(super) fn template_is_subgrid(raw: &str) -> bool {
-    let text = raw.trim();
+    let text = style::trim_ws(raw);
     text == "subgrid"
         || text.starts_with("subgrid ")
         || text.starts_with("subgrid\t")
@@ -571,7 +571,7 @@ pub(super) fn template_is_subgrid(raw: &str) -> bool {
 /// `subgrid [a b] ...` 里关键字之后的名字：并入子网格第一条线。
 pub(super) fn subgrid_extra_names(raw: &str) -> Vec<String> {
     let mut out = Vec::new();
-    let mut rest = raw.trim();
+    let mut rest = style::trim_ws(raw);
     if let Some(stripped) = rest.strip_prefix("subgrid") {
         rest = stripped;
     }
@@ -752,7 +752,7 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
                 InlineEntry::Text { width, trim_width, .. } => trim_width.unwrap_or(*width) > 0.01,
                 InlineEntry::Element { .. } => false,
             }),
-            None => !self.nodes.text(index).trim().is_empty(),
+            None => !style::trim_ws(self.nodes.text(index)).is_empty(),
         };
         if has_anon_text {
             cells.push(Cell {

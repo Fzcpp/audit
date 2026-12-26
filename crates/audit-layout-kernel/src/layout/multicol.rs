@@ -11,7 +11,7 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
     pub(super) fn multicol_params(&self, index: usize, cw: f32, font_size: f32) -> Option<(usize, f32, f32)> {
         let mut count: Option<usize> = None;
         let mut width: Option<f32> = None;
-        if let Ok(n) = self.raw(index, "columnCount").trim().parse::<usize>() {
+        if let Ok(n) = style::trim_ws(self.raw(index, "columnCount")).parse::<usize>() {
             if n > 0 { count = Some(n); }
         }
         if let Some(w) = self.length_key(index, "columnWidth", cw, font_size) {

@@ -70,7 +70,7 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
                 InlineEntry::Text { text, trim_width, width, .. } => {
                     *saw_text_entry = true;
                     let visible = match text.as_deref() {
-                        Some(value) => !value.trim().is_empty(),
+                        Some(value) => !style::trim_ws(value).is_empty(),
                         None => trim_width.unwrap_or(*width) > 0.01,
                     };
                     match pending_run.as_mut() {
@@ -471,7 +471,7 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
         inherited_floats: &[FloatBox],
     ) -> (std::primitive::f32, std::primitive::f32) {
         let entries = self.inline_of(index);
-        let self_text_empty = self.nodes.text(index).trim().is_empty();
+        let self_text_empty = style::trim_ws(self.nodes.text(index)).is_empty();
         // M351：无子盒、无自身文本、无 inline 条目的叶子盒直接返回 (0, 0)，与下方
         // 第一轮 `first` 仍为 true 时的返回逐位一致（241-node 冷场景 173 个向量叶）。
         if self.kids_of(index).is_empty() && self_text_empty && entries.is_empty() {

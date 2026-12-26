@@ -142,6 +142,11 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
         if let Some(size) = style_value.font_size_pre() {
             return size;
         }
+        // M476: an absent fontSize field resolves to None -> 0.0 -> fallback; skip the
+        // resolved_px("") hot call for the (common) styles that never set fontSize.
+        if !style_value.has_font_size_field() {
+            return fallback;
+        }
         let size = style_value.resolved_px(Field::FontSize, 16.0, fallback);
         if size > 0.0 { size } else { fallback }
     }

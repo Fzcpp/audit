@@ -423,7 +423,7 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
     /// 原因（h1 连 layout_box 都没进过）。CSS 的语义是：有块级子盒时容器是块格式化上下文。
     pub(super) fn has_inline_content(&self, index: usize) -> bool {
         if crate::layout::WASM_BODY3_FAST && self.nodes.children(index).is_empty() {
-            return !self.nodes.text(index).trim().is_empty();
+            return !style::trim_ws(self.nodes.text(index)).is_empty();
         }
         let mut saw_inline = false;
         for kid in self.kids_of(index).iter().copied() {
@@ -448,7 +448,7 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
         if saw_inline {
             return true;
         }
-        !self.nodes.text(index).trim().is_empty()
+        !style::trim_ws(self.nodes.text(index)).is_empty()
     }
 
     pub(super) fn has_inline_content_with_text(&self, index: usize, self_has_text: bool) -> bool {
@@ -625,7 +625,7 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
         // 它唯一的行内级原子子项的对齐与基线应直接作用于外层行：
         // `<span><svg style="vertical-align:middle">` 里 svg 按外层行盒 middle 对齐，
         // 在这里按 span 自己的小行盒排会整体偏低一截。
-        if is_inline_display && self.nodes.text(kid).trim().is_empty() {
+        if is_inline_display && style::trim_ws(self.nodes.text(kid)).is_empty() {
             let mut only_kid: Option<usize> = None;
             let mut inline_kid_count = 0usize;
             for candidate in self.kids_of(kid).iter().copied() {
@@ -1065,7 +1065,7 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
         offset: usize,
     ) {
         // 纯空白文本段（span 之间的换行缩进）：它没有墨迹，只推进游标。
-        let blank_text = text.map(|value| value.trim().is_empty()).unwrap_or(false);
+        let blank_text = text.map(|value| style::trim_ws(value).is_empty()).unwrap_or(false);
         let mut item = self.inline_text_item(width, ascent, descent, strut, natural, strut_ascent);
         if line_ascent > 0.0 {
             item.ascent = line_ascent;

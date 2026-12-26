@@ -535,7 +535,7 @@ fn fs_parse_angle_bits(raw: &str) -> Option<u32> {
     let suffixes = [("deg", 1u8), ("grad", 2), ("rad", 3), ("turn", 4)];
     for (suffix, kind) in suffixes {
         if fs_ends_with_ignore_ascii_case(&normalized, suffix) {
-            let prefix = normalized[..normalized.len() - suffix.len()].trim();
+            let prefix = style::trim_ws(&normalized[..normalized.len() - suffix.len()]);
             let number = fs_parse_number(prefix)?;
             let degrees = match kind {
                 1 => number,
@@ -563,7 +563,7 @@ fn fs_parse_style(raw: &str) -> FsStyleField {
         return FsStyleField { kind: 2, angle_bits: None, raw: String::new() };
     }
     if normalized.len() >= 7 && normalized.as_bytes()[..7].eq_ignore_ascii_case(b"oblique") {
-        let rest = normalized[7..].trim();
+        let rest = style::trim_ws(&normalized[7..]);
         if !rest.is_empty() {
             if let Some(bits) = fs_parse_angle_bits(rest) {
                 return FsStyleField { kind: 2, angle_bits: Some(bits), raw: String::new() };
@@ -591,7 +591,7 @@ fn fs_parse_stretch(raw: &str) -> FsField<u32> {
         return FsField::Value(fs_f32_bits(value as f32));
     }
     if normalized.ends_with('%') {
-        let prefix = normalized[..normalized.len() - 1].trim();
+        let prefix = style::trim_ws(&normalized[..normalized.len() - 1]);
         if let Some(number) = fs_parse_number(prefix) {
             return FsField::Value(fs_f32_bits(number as f32));
         }
@@ -680,7 +680,7 @@ fn fs_parse_variant_numeric(raw: &str) -> (Vec<String>, bool, String) {
 
 #[inline(never)]
 fn fs_normalize_feature_value(raw: &str) -> Option<String> {
-    let lower = raw.trim().to_ascii_lowercase();
+    let lower = style::trim_ws(raw).to_ascii_lowercase();
     if lower.is_empty() || lower == "on" || lower == "1" { return Some("1".to_string()); }
     if lower == "off" || lower == "0" { return Some("0".to_string()); }
     if let Ok(value) = lower.parse::<i64>() {
@@ -728,7 +728,7 @@ fn fs_parse_features(raw: &str) -> FsField<Vec<(String, String)>> {
     let mut map: BTreeMap<String, String> = BTreeMap::new();
     let mut unresolved = false;
     for part in normalized.split(',') {
-        let piece = part.trim();
+        let piece = style::trim_ws(part);
         if piece.is_empty() { continue; }
         let chars: Vec<char> = piece.chars().collect();
         let first = chars[0];
@@ -739,14 +739,14 @@ fn fs_parse_features(raw: &str) -> FsField<Vec<(String, String)>> {
                     let close_index = offset + 1;
                     let tag: String = chars[1..close_index].iter().collect();
                     let rest: String = chars[close_index + 1..].iter().collect();
-                    (tag, rest.trim().to_string())
+                    (tag, style::trim_ws(&rest).to_string())
                 }
                 None => { unresolved = true; break; }
             }
         } else {
             let mut split = piece.splitn(2, char::is_whitespace);
             let tag = split.next().unwrap_or("").to_string();
-            let rest = split.next().unwrap_or("").trim().to_string();
+            let rest = style::trim_ws(split.next().unwrap_or("")).to_string();
             (tag, rest)
         };
         if tag.is_empty() || tag.chars().any(|ch| ch.is_whitespace() || ch == '"' || ch == '\'')
@@ -757,8 +757,8 @@ fn fs_parse_features(raw: &str) -> FsField<Vec<(String, String)>> {
         }
         let value = if rest.is_empty() {
             "1".to_string()
-        } else if fs_is_signed_integer(rest.trim()) {
-            fs_normalize_feature_value(rest.trim()).unwrap_or_default()
+        } else if fs_is_signed_integer(style::trim_ws(&rest)) {
+            fs_normalize_feature_value(style::trim_ws(&rest)).unwrap_or_default()
         } else {
             match fs_normalize_feature_value(&rest) {
                 Some(value) => value,
@@ -1663,9 +1663,10 @@ impl PartialEq for CompiledStyle {
 }
 
 #[inline(never)]
-fn typed_entries_with_extras(
+fn typed_slots_with_extras(
     arena: &mut String,
-    fields: Vec<(u16, StyleRaw)>,
+    slots: &mut [std::mem::MaybeUninit<StyleRaw>; FIELD_COUNT],
+    present: &[bool; FIELD_COUNT],
     mut extras: Vec<(StyleKey, StyleRaw)>,
     field_spans: &mut [Option<StyleSpan>; FIELD_COUNT],
 ) -> Vec<(StyleKey, StyleRaw)> {
@@ -1676,11 +1677,14 @@ fn typed_entries_with_extras(
             *value = StyleRaw::Span(start, text.len() as u32);
         }
     }
-    let mut raw_pairs: Vec<(StyleKey, StyleRaw)> = Vec::with_capacity(fields.len() + extras.len());
-    for (index, value) in fields {
-        let idx = index as usize;
-        field_spans[idx] = field_span_from_value(arena, &value);
-        raw_pairs.push((Cow::Borrowed(FIELD_SPECS[idx].1), value));
+    let mut raw_pairs: Vec<(StyleKey, StyleRaw)> = Vec::with_capacity(present.iter().filter(|p| **p).count() + extras.len());
+    for idx in 0..FIELD_COUNT {
+        if present[idx] {
+            // SAFETY: present bit is set only after slots[idx].write(value); read once.
+            let value = unsafe { slots[idx].assume_init_read() };
+            field_spans[idx] = field_span_from_value(arena, &value);
+            raw_pairs.push((Cow::Borrowed(FIELD_SPECS[idx].1), value));
+        }
     }
     raw_pairs.append(&mut extras);
     raw_pairs.sort_unstable_by(|a, b| a.0.cmp(&b.0));
@@ -1778,27 +1782,49 @@ impl CompiledStyle {
     /// typed 快路径：解码头保证已知字段按 Field 下标严格递增且无重复、extra 唯一且非字段键。
     /// 无 extra 时按静态 FIELD_SORT_ORDER 把字段值直接排入字典序位置，零比较、零排序；
     /// 有 extra 时按 key 排序合并（协议保证键唯一，无需去重）。
-    pub(crate) fn from_typed_entries(mut arena: String, fields: Vec<(u16, StyleRaw)>, extras: Vec<(StyleKey, StyleRaw)>) -> Self {
+    pub(crate) fn from_typed_entries(arena: String, fields: Vec<(u16, StyleRaw)>, extras: Vec<(StyleKey, StyleRaw)>) -> Self {
         debug_assert!(fields.iter().all(|(_, value)| !matches!(value, StyleRaw::Str(_))));
+        let field_count = fields.len();
+        let mut slots: [std::mem::MaybeUninit<StyleRaw>; FIELD_COUNT] =
+            [const { std::mem::MaybeUninit::uninit() }; FIELD_COUNT];
+        let mut present = [false; FIELD_COUNT];
+        for (index, value) in fields {
+            let idx = index as usize;
+            slots[idx].write(value);
+            present[idx] = true;
+        }
+        Self::from_typed_slots(arena, &mut slots, &present, field_count, extras)
+    }
+
+    /// M476: typed decode fills the stack slot array directly (present mask marks initialized
+    /// indices); no per-style `fields` Vec is allocated, copied or dropped.
+    /// SAFETY invariant: `slots[i]` is initialized iff `present[i]` is true, and each set slot
+    /// is read at most once via `assume_init_read`.
+    pub(crate) fn from_typed_slots(
+        mut arena: String,
+        slots: &mut [std::mem::MaybeUninit<StyleRaw>; FIELD_COUNT],
+        present: &[bool; FIELD_COUNT],
+        field_count: usize,
+        extras: Vec<(StyleKey, StyleRaw)>,
+    ) -> Self {
+        debug_assert!(field_count <= FIELD_COUNT);
+        debug_assert_eq!(present.iter().filter(|p| **p).count(), field_count, "present mask must mark exactly the decoded fields");
         let has_extra_keys = !extras.is_empty();
         let mut field_spans: [Option<StyleSpan>; FIELD_COUNT] = [None; FIELD_COUNT];
         let raw_pairs: Vec<(StyleKey, StyleRaw)> = if extras.is_empty() {
-            let field_len = fields.len();
-            let mut slots: [Option<StyleRaw>; FIELD_COUNT] = std::array::from_fn(|_| None);
-            for (index, value) in fields {
-                let idx = index as usize;
-                field_spans[idx] = field_span_from_value(&arena, &value);
-                slots[idx] = Some(value);
-            }
-            let mut raw_pairs: Vec<(StyleKey, StyleRaw)> = Vec::with_capacity(field_len);
+            let mut raw_pairs: Vec<(StyleKey, StyleRaw)> = Vec::with_capacity(field_count);
             for &index in FIELD_SORT_ORDER.iter() {
-                if let Some(value) = slots[index as usize].take() {
-                    raw_pairs.push((Cow::Borrowed(FIELD_SPECS[index as usize].1), value));
+                let idx = index as usize;
+                if present[idx] {
+                    // SAFETY: set bit => slots[idx] was written exactly once and is still unread.
+                    let value = unsafe { slots[idx].assume_init_read() };
+                    field_spans[idx] = field_span_from_value(&arena, &value);
+                    raw_pairs.push((Cow::Borrowed(FIELD_SPECS[idx].1), value));
                 }
             }
             raw_pairs
         } else {
-            typed_entries_with_extras(&mut arena, fields, extras, &mut field_spans)
+            typed_slots_with_extras(&mut arena, slots, present, extras, &mut field_spans)
         };
         Self::from_fields_and_raw(arena, field_spans, raw_pairs, has_extra_keys)
     }
@@ -1848,13 +1874,13 @@ impl CompiledStyle {
         if !self.has_extra_keys { return ""; }
         if crate::layout::WASM_BODY9_FAST {
             if let Ok(index) = self.raw_pairs.binary_search_by(|(candidate, _)| candidate.as_ref().cmp(key)) {
-                return self.raw_text(&self.raw_pairs[index].1).trim();
+                return style::trim_ws(self.raw_text(&self.raw_pairs[index].1));
             }
             return "";
         }
         for (candidate, value) in &self.raw_pairs {
             if candidate.as_ref() == key {
-                return self.raw_text(value).trim();
+                return style::trim_ws(self.raw_text(value));
             }
         }
         ""
@@ -2043,6 +2069,8 @@ impl CompiledStyle {
 
     pub(super) fn ch_width(&self) -> f32 { self.ch_width }
     pub(super) fn font_size_pre(&self) -> Option<f32> { self.font_size_pre }
+    /// M476: true when the typed style carries a non-empty fontSize field (span trimmed).
+    pub(super) fn has_font_size_field(&self) -> bool { self.fields[Field::FontSize as usize].is_some() }
     pub(super) fn margin_px(&self) -> &[Option<f32>; 4] { &self.edge_px[0] }
     pub(super) fn padding_px(&self) -> &[Option<f32>; 4] { &self.edge_px[1] }
     pub(super) fn border_px(&self) -> &[Option<f32>; 4] { &self.edge_px[2] }
@@ -2575,7 +2603,7 @@ mod tests {
             serde_json::json!({ "overflow": " visible  hidden ", "overflowX": "  " }),
         ];
         let axis_visible = |primary: &str, fallback: &str| -> bool {
-            let chosen = if primary.trim().is_empty() { fallback } else { primary };
+            let chosen = if style::trim_ws(primary).is_empty() { fallback } else { primary };
             let token = chosen.split_whitespace().next().unwrap_or("visible");
             token.is_empty() || token == "visible"
         };
@@ -2795,7 +2823,7 @@ mod tests {
                 };
             }
             for (candidate, value) in &style.raw_pairs {
-                if candidate.as_ref() == key { return style.raw_text(value).trim(); }
+                if candidate.as_ref() == key { return style::trim_ws(style.raw_text(value)); }
             }
             ""
         };

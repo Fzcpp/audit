@@ -13,9 +13,20 @@ pub fn is_ascii_ws(byte: u8) -> bool {
 #[inline]
 pub fn trim_ws(text: &str) -> &str {
     let bytes = text.as_bytes();
+    let len = bytes.len();
+    if len == 0 {
+        return text;
+    }
+    let first = bytes[0];
+    let last = bytes[len - 1];
+    // M476: ASCII non-whitespace at both ends means no Unicode whitespace can sit at either end
+    // (non-ASCII whitespace lead bytes are >= 0xC2), so the trimmed slice is the input itself.
+    if first < 0x80 && last < 0x80 && !is_ascii_ws(first) && !is_ascii_ws(last) {
+        return text;
+    }
     if bytes.is_ascii() {
         let mut start = 0usize;
-        let mut end = bytes.len();
+        let mut end = len;
         while start < end && is_ascii_ws(bytes[start]) { start += 1; }
         while end > start && is_ascii_ws(bytes[end - 1]) { end -= 1; }
         &text[start..end]
@@ -31,11 +42,7 @@ fn trim_ws_unicode(text: &str) -> &str {
 }
 
 pub fn text_of<'a>(style: &'a Value, key: &str) -> &'a str {
-    style
-        .get(key)
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .trim()
+    trim_ws(style.get(key).and_then(Value::as_str).unwrap_or(""))
 }
 
 /// Exact fast path for plain signed integers (<=15 digits) that callers parse via
@@ -60,7 +67,11 @@ fn fast_int(text: &str) -> Option<f32> {
 
 /// 绝对长度。auto / none / normal / 空 都是 None（调用方自己决定含义）。
 pub fn length(token: &str) -> Option<f32> {
-    let text = trim_ws(token);
+    length_trimmed(trim_ws(token))
+}
+
+#[inline]
+fn length_trimmed(text: &str) -> Option<f32> {
     if text.is_empty() || text == "auto" || text == "none" || text == "normal" {
         return None;
     }
@@ -120,13 +131,13 @@ fn split_args(text: &str) -> Vec<&str> {
             '(' => depth += 1,
             ')' => depth -= 1,
             ',' if depth == 0 => {
-                out.push(text[start..index].trim());
+                out.push(trim_ws(&text[start..index]));
                 start = index + 1;
             }
             _ => {}
         }
     }
-    let tail = text[start..].trim();
+    let tail = trim_ws(&text[start..]);
     if !tail.is_empty() { out.push(tail); }
     out
 }
@@ -249,7 +260,7 @@ fn parse_sum(text: &str, pos: &mut usize, basis: f32, font: f32, ch: f32) -> Opt
 
 /// `calc()` / `min()` / `max()` / `clamp()` 求值；不是数学函数就按单个长度解。
 pub fn eval_math(expr: &str, basis: f32, font: f32, ch: f32) -> f32 {
-    let text = expr.trim();
+    let text = trim_ws(expr);
     if let Some((name, rest)) = math_function(text) {
         if let Some(inner) = rest.strip_prefix('(').and_then(|value| value.strip_suffix(')')) {
             let args = split_args(inner);
@@ -275,32 +286,37 @@ pub fn eval_math(expr: &str, basis: f32, font: f32, ch: f32) -> f32 {
 fn resolved_single(token: &str, basis: f32, font: f32, ch: f32) -> Option<f32> {
     let text = trim_ws(token);
     if text.is_empty() { return None; }
+    resolved_single_trimmed(text, basis, font, ch)
+}
+
+#[inline]
+fn resolved_single_trimmed(text: &str, basis: f32, font: f32, ch: f32) -> Option<f32> {
     let last = text.as_bytes()[text.len() - 1];
     if last == b'%' || last == b'm' || last == b'h' {
         return resolved_single_suffix(text, basis, font, ch);
     }
-    length(text)
+    length_trimmed(text)
 }
 
 #[inline(never)]
 fn resolved_single_suffix(text: &str, basis: f32, font: f32, ch: f32) -> Option<f32> {
     if let Some(number) = text.strip_suffix('%') {
-        return crate::layout::numparse::parse_f32(number.trim()).ok().map(|value| basis * value / 100.0);
+        return crate::layout::numparse::parse_f32(trim_ws(number)).ok().map(|value| basis * value / 100.0);
     }
     // rem 必须先于 em 判： "25rem" 也以 em 结尾，先截 em 会得到 "25r" 解析失败返回 0，
     // 于是 min(25rem, 100%) 在内核里恒为 0（盒子头菜单 NAV 宽 0、按钮 0.22px 点不到）。
     if let Some(number) = text.strip_suffix("rem") {
-        return crate::layout::numparse::parse_f32(number.trim()).ok().map(|value| value * 16.0);
+        return crate::layout::numparse::parse_f32(trim_ws(number)).ok().map(|value| value * 16.0);
     }
     if let Some(number) = text.strip_suffix("ch") {
         // chWidth 未注入（旧管线或回退开关）时保持旧语义：不解析，避免把长度误算成 0。
         if ch > 0.0 {
-            return crate::layout::numparse::parse_f32(number.trim()).ok().map(|value| value * ch);
+            return crate::layout::numparse::parse_f32(trim_ws(number)).ok().map(|value| value * ch);
         }
         return None;
     }
     if let Some(number) = text.strip_suffix("em") {
-        return crate::layout::numparse::parse_f32(number.trim()).ok().map(|value| value * font);
+        return crate::layout::numparse::parse_f32(trim_ws(number)).ok().map(|value| value * font);
     }
     length(text)
 }
@@ -338,13 +354,19 @@ fn fast_px(text: &str) -> Option<f32> {
 /// 百分比相对 basis；em 相对 font；其余按绝对长度。数学函数交给 eval_math。
 pub fn resolved(token: &str, basis: f32, font: f32, ch: f32) -> Option<f32> {
     let text = trim_ws(token);
+    if text.is_empty() {
+        return None;
+    }
     if let Some(value) = fast_px(text) {
         return Some(value);
     }
     if matches!(text.as_bytes().first(), Some(b'c' | b'C' | b'm' | b'M')) && math_function(text).is_some() {
         return Some(eval_math(text, basis, font, ch));
     }
-    resolved_single(text, basis, font, ch)
+    if let Some(value) = fast_int(text) {
+        return Some(value);
+    }
+    resolved_single_trimmed(text, basis, font, ch)
 }
 
 pub fn resolved_px(style: &Value, key: &str, basis: f32, font: f32) -> f32 {
@@ -399,7 +421,37 @@ pub fn key_mask(key: &str) -> Option<u16> {
 
 #[cfg(test)]
 mod tests {
-    use super::{contains_ch_unit, key_mask, resolved, MASK_TEXT};
+    use super::{contains_ch_unit, key_mask, length, resolved, trim_ws, MASK_TEXT};
+
+    #[test]
+    fn m476_trim_ws_fast_path_matches_str_trim_and_resolved_fast_paths() {
+        for text in [
+            "", " ", "  ", "\t\n\r\x0b\x0c", "x", " x", "x ", "  x  ", " 12px ",
+            "\u{a0}x\u{a0}", "\u{a0} x \u{a0}", "\u{3000}50px\u{3000}", "\u{2003}1.5em\u{2009}",
+            "中文", " 中文 ", "a\u{a0}", "\u{200b}x", "calc( 10px + 2px )", "min( 25rem , 100% )",
+            "-7", " 0 ", "\u{3000}", "a b", " a\u{a0}b ",
+        ] {
+            assert_eq!(trim_ws(text), text.trim(), "trim_ws must equal str::trim for {text:?}");
+        }
+        assert_eq!(resolved("", 100.0, 16.0, 8.0), None);
+        assert_eq!(resolved("   ", 100.0, 16.0, 8.0), None);
+        assert_eq!(resolved("7", 100.0, 16.0, 8.0), Some(7.0));
+        assert_eq!(resolved(" -7 ", 100.0, 16.0, 8.0), Some(-7.0));
+        assert_eq!(resolved(" 12px ", 100.0, 16.0, 8.0), Some(12.0));
+        assert_eq!(resolved(" 12.5px ", 100.0, 16.0, 8.0), Some(12.5));
+        assert_eq!(resolved("\u{a0}50%\u{a0}", 200.0, 16.0, 8.0), Some(100.0));
+        assert_eq!(resolved(" 1.5em ", 200.0, 16.0, 8.0), Some(24.0));
+        assert_eq!(resolved(" 2rem ", 200.0, 16.0, 8.0), Some(32.0));
+        assert_eq!(resolved(" 10ch ", 200.0, 16.0, 8.0), Some(80.0));
+        assert_eq!(resolved(" auto ", 200.0, 16.0, 8.0), None);
+        assert_eq!(resolved(" none ", 200.0, 16.0, 8.0), None);
+        assert_eq!(length(" 12.5px "), Some(12.5));
+        assert_eq!(length(" 12 px "), Some(12.0));
+        assert_eq!(length(" 12 px "), length("12 px"));
+        assert_eq!(length(" 10pxx "), None);
+        assert_eq!(length(" 硬 "), None);
+        assert_eq!(length(" auto "), None);
+    }
 
     #[test]
     fn vertical_align_maps_to_text_mask_not_unknown() {
