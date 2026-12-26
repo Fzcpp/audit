@@ -1,10 +1,10 @@
 # M1 批 A WebGL2 原型实测报告（batch prototype）
 
-- 生成时间：`2026-12-24T09:48:57.537Z`
+- 生成时间：`2026-12-26T06:15:56.684Z`
 - 证据性质：本文件是**原型实测**记录（单夹具 390×844，Chrome headless，DPR=1/2），不是完整 M1 门验收，不宣称游戏接入等价。
 - 环境：Node `v24.15.0` / win32 x64；Chrome `159.0.8154.113`（executable=`C:/Program Files/Google/Chrome/Application/chrome.exe`）；GPU 报告 `ANGLE (AMD, AMD Radeon(TM) Graphics (0x00001638) Direct3D11 vs_5_0 ps_5_0, D3D11)`（vendor `Google Inc. (AMD)`）。
 - 依赖解析（只读 typora-wt-audit/node_modules，未 npm install）：playwright 1.65.2 / pngjs 7.0.0 / pixelmatch 5.3.0（root=`D:\Projects2027\lowpoly-game\typora-wt-audit`）。
-- 浏览器槽位纪律：主仓 `.team/chrome.lock` 等待后不存在；自建槽锁 `slot-audit-batchproto-3340.lock` 已在 finally 以 rename 释放（lockExistsAfterRelease=false）；chrome.exe 进程数 before=8 / afterClose=8。
+- 浏览器槽位纪律：主仓 `.team/chrome.lock` 等待后不存在；自建槽锁 `slot-audit-batchproto-28400.lock` 已在 finally 以 rename 释放（lockExistsAfterRelease=false）；chrome.exe 进程数 before=0 / afterClose=0。
 - 网络：仅 `node:http` 本地 127.0.0.1 静态服务；页面外部请求拦截计数 externalRequests=0，pageErrors=0，failedRequests=0。
 
 ## 1. 原型实现摘要（【原型实测】）
@@ -23,7 +23,7 @@
 | 帧边界 `bufferSubData`（稳态，无脏） | 0 次 / 0 B | 0 次 / 0 B | 无字段变化时不上传 |
 | 单帧更新（选中卡 1→2 + progress 0.62→0.78） | **7 次 / 112 B** | **7 次 / 112 B** | 7 个 16B vec4 脏字段合并后 7 个区间；整个实例缓冲 34×208B=7072 B |
 | clip 模板 draw / clipSet 切换 / 复用命中 | 3 / 2 / 0 | 3 / 2 / 0 | 外层 1 shape + 内层 2 shapes；同 clipSetId 相邻实例只画 1 次模板 |
-| 同槽更新 K=200 均摊 JS 耗时 | **0.1060 ms**（write 0.0515 ms + submit 0.0545 ms） | 0.1150 ms（write 0.0530 ms + submit 0.0620 ms） | 含 instrumentation 计数包装与每次 2 次 performance.now；均摊 bufferSubData 7 次 / 112 B / draw 6；状态往返恢复=true |
+| 同槽更新 K=200 均摊 JS 耗时 | **0.1185 ms**（write 0.0565 ms + submit 0.0620 ms） | 0.1315 ms（write 0.0615 ms + submit 0.0700 ms） | 含 instrumentation 计数包装与每次 2 次 performance.now；均摊 bufferSubData 7 次 / 112 B / draw 6；状态往返恢复=true |
 
 单帧更新的 7 个 `bufferSubData` 区间（DPR=1，packed 缓冲字节偏移/长度）：
 

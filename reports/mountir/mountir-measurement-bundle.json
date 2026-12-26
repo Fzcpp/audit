@@ -1,0 +1,1145 @@
+{
+  "schemaVersion": "audit-m1-measurement-bundle/1",
+  "kind": "audit-m1-measurement-bundle",
+  "generatedAt": "2026-12-26T06:16:09.263Z",
+  "producedBy": "tools/mountir/run-mountir.mjs (M243, browser reference-window measurement bundle)",
+  "kernelMode": "prototype",
+  "windowDeclaration": "非 chrome.lock 独占窗的 M1 原型实测参考，非正式达标窗。",
+  "windowValid": false,
+  "exclusiveWindow": false,
+  "chromeLockHeld": false,
+  "formalWindow": false,
+  "formalM1MilestoneGate": false,
+  "environment": {
+    "chrome": {
+      "version": "159.0.8154.113",
+      "headless": true,
+      "executable": "C:/Program Files/Google/Chrome/Application/chrome.exe"
+    },
+    "gpu": {
+      "vendor": "WebKit",
+      "unmaskedVendor": "Google Inc. (AMD)",
+      "renderer": "WebKit WebGL",
+      "unmaskedRenderer": "ANGLE (AMD, AMD Radeon(TM) Graphics (0x00001638) Direct3D11 vs_5_0 ps_5_0, D3D11)",
+      "version": "WebGL 2.0 (OpenGL ES 3.0 Chromium)"
+    },
+    "viewport": {
+      "width": 390,
+      "height": 844
+    },
+    "dprs": [
+      1,
+      2
+    ],
+    "platform": "win32",
+    "release": "10.0.28000",
+    "node": "v24.15.0",
+    "host": "DESKTOP-33US06J",
+    "kernelMode": "prototype",
+    "kernelWasm": null,
+    "fontShaperWasm": null,
+    "font": null,
+    "textProviderKind": null,
+    "referenceWindow": {
+      "mode": "local-non-exclusive-reference",
+      "chromeLockHeld": false,
+      "exclusiveWindow": false,
+      "windowValid": false,
+      "formalWindow": false,
+      "slotLockScope": "local-windows-.team/slots",
+      "browserLockWrapper": null,
+      "hostLabel": null
+    }
+  },
+  "evidenceLayers": {
+    "measured": [
+      "[报告实测·非独占参考窗] coldMount (mountIR 1 deckShell + 22 cardTile + 1 battleHud + 5 handCard, 2 warmup rAF): DPR1: syncMs=23.9ms, rowT=60.3ms, wallToSettled=80.4ms, peakFrameMs=0.5ms, devicePixelRatio=1, renderScale=1; DPR2: syncMs=30.1ms, rowT=60.2ms, wallToSettled=80.3ms, peakFrameMs=0.5ms, devicePixelRatio=2, renderScale=2",
+      "[报告实测·非独占参考窗] HUD L1 burst 600 updates/DPR (timer + elixirValue per rAF): DPR1: kernelStep=0, measureText=0, slotJsMs(K=100) median=0.001ms max=0.003ms; DPR2: kernelStep=0, measureText=0, slotJsMs(K=100) median=0.002ms max=0.002ms",
+      "[报告实测·非独占参考窗] 600-burst tierCounts delta: DPR1: l1=1200, l2=0, l3=0, pinnedComponents=0, patchSlots=2398; DPR2: l1=1200, l2=0, l3=0, pinnedComponents=0, patchSlots=2398",
+      "[报告实测·非独占参考窗] Chromium 159.0.8154.113 headless; GPU unmaskedRenderer=ANGLE (AMD, AMD Radeon(TM) Graphics (0x00001638) Direct3D11 vs_5_0 ps_5_0, D3D11)",
+      "[代码实证] prototype 页面未加载布局内核 wasm（kernel_step wrapper 0 次调用不代表 own kernel 路径）",
+      "[报告实测·非独占参考窗] engine-level boot prewarm（单列披露，不计入 20ms 冷挂载门；计时从 mountIR 调用开始）: DPR1=489.4ms, DPR2=112ms, performed=[module-load, webgl-context-shader-compile-link, gl-pipeline-static-resources, engine-init]; forbiddenPerformed=0, targetCallsAtBoot=0, forbiddenFlagsAtBoot=false, glBufferDataCallsAtBoot=1, glBufferDataBytesAtBoot=32, glInstanceBufferBytesAtBoot=0, glTexImage2DLargeCallsAtBoot=0",
+      "[报告实测·非独占参考窗] GL texSubImage2D 子上传次数（WebGL2 原型探针窗口增量）: coldMount DPR1=1, DPR2=1; hudBurst DPR1=6, DPR2=21; scroll DPR1=1, DPR2=1; real-AIR1 DPR1=3, DPR2=6（含 param 纹理与字形格子上传，共享同一 GL context 计数；逐格字形子上传次数为代码路径+本窗口计数）",
+      "[报告实测·非独占参考窗] glyph atlas 懒烘计数（real-AIR1 场景）: lazyBakeMeasureTextCallsTotal DPR1=3, DPR2=3; delta DPR1=3, DPR2=3; accountingConsistent DPR1=true, DPR2=true；懒烘字形数 glyphAtlasLazyBakedGlyphCount（页面 API window.__mountIR.glyphAtlasState.lazyBakedGlyphCount 窗口增量，缺失记 null 不反推）DPR1=3, DPR2=3",
+      "[报告实测] cold mount measureText excluding one-time glyph atlas bake: DPR1=0 (raw=11, glyph atlas bake=11, glyphAtlasBuiltThisMount=true); DPR2 excluding=0 — the ASCII glyph atlas is built lazily inside the timed first mountIR and its bake measureText calls are excluded from the runtime text-measurement count",
+      "[报告实测·非独占参考窗] M336 GL draw 归属计数（gl-counter-init uiPass instance wrapper + m1-evidence-adapter；mountIR hud preset: battleHud x1 + handCard x5, single instanced UI pass (renderer backdropMode=none)）：battleNoBackdrop=1（DPR1=1, DPR2=1; threshold=40; basis=max(mean, median) of glDrawCallsUi on UI-drawing frames (glDrawCallsUi > 0)）；battleTwoBackdrops/scrollPrebakedBackdrop/scrollLiveBackdrop 未测量（原型渲染器无 backdrop 通路，诚实 null/not-measured）",
+      "[报告实测·非独占参考窗] M336 卡组滚动（无 backdrop，非门披露）：glDrawCallsUi value=2（DPR1=2, DPR2=2；max(mean, median) of glDrawCallsUi on UI-drawing frames (glDrawCallsUi > 0)）；formalGate=false",
+      "[报告实测·非独占参考窗] M336 卡组滚动（无 backdrop，backdropMode=none）：drawMsMean=0.33ms（DPR1=0.33, DPR2=0.3）, gpuMs=0, frameIntervalP95=20.1ms；liveBackdrop/prebakedBackdrop drawMsMean 未测量（原型无 backdrop，诚实 null/not-measured）"
+    ],
+    "estimatedOrInference": [
+      "[估算/推断] slotJsMs 为 K=100 同步连续更新批摊销单槽 JS 墙钟（批总耗时 ÷ 100，7 次重复/DPR）；非隔离页面 performance.now() 量化约 0.1ms，读数含量化噪声",
+      "[估算/推断] tierCounts 映射：slotPatch←runtime Metrics.tierCounts.l1、componentLocal←l2、domFallback←l3（mountIR 原型无 DOM 适配器，l3 为 circuit fallback）、pinnedL3←pinnedComponents；数值为 DPR1+DPR2 600-burst delta 之和，逐 DPR 原始值见 disclosure.tierCountsSemantics.rawPerDpr",
+      "[估算/推断] engine-level boot prewarm（wasm compile/instantiate、FontShaper/font open、WebGL2 context+shader compile/link、module load、engine init）单列为 bootPrewarmMs，不计入 20ms 冷挂载门；冷挂载门仍以 syncMs 与保守 coldMount.frameMs.max=max(raw rAF 样本, peak, syncMs) 为准",
+      "[估算/推断] M336 glDraw.battleNoBackdrop 取自 mountIR 原型页 battleHud×1+handCard×5 单 UI pass 场景的 max(mean, median) glDrawCallsUi（DPR1/DPR2 保守 max；adapter 强制 windowValid=false / chromeLockHeld=false / realGameRun=false，非真游戏正式门结论）；overhead 采样为 OFF/ON 页面逐帧 renderer drawMs（单页非隔离基准，含 rAF/合成噪声，仅作非正式参考，不单独归因包装器成本）",
+      "[估算/推断] M336 scroll.gpuMs / frameIntervalP95 / measuredNoBackdrop.drawMsMean 取自无 backdrop（backdropMode=none）卡组滚动场景的 DPR1/DPR2 保守 max；live/prebaked backdrop 分档 drawMsMean 不可测为 null，不代表 0"
+    ],
+    "unverified": [
+      "[未证实待验] M1 正式窗（windowValid=true / exclusiveWindow=true）未取得：本轮为非独占参考窗，未持 .team/chrome.lock，未走 M1 干净窗协议；本 bundle 不构成正式门报告",
+      "[未证实待验] coldMount.frameMs.max 采用保守口径 max(raw rAF frameMs 样本, syncMs)：本轮 raw render-only 峰 0.5ms，syncMs 30.1ms；rAF frameMs 只覆盖首帧提交/渲染、不含同步 mountIR 求解，M1 冷挂载 ≤20ms 门须以 syncMs 口径为准",
+      "[未证实待验] box / vsChrome / irVsOld 未测量，字段诚实为 null：无 Chrome DOM getBoundingClientRect 盒对拍、无官方 Chrome golden、无旧管线臂",
+      "[未证实待验] M1 靶子组件公开交互用例与 M2 真游戏接入未覆盖",
+      "[未证实待验] M336 glDraw 四档硬门（≤40/≤120/≤45/≤100）未在真游戏正式窗测量：mountir 原型页 realGameRun=false、windowValid=false，仅 battleNoBackdrop（battleHud 场景）可测；battleTwoBackdrops/scrollPrebakedBackdrop/scrollLiveBackdrop 因原型渲染器无 backdrop 通路为 not-measured（诚实 null）",
+      "[未证实待验] M336 scroll live/prebaked backdrop 分档 drawMsMean 未测量（mountir 原型滚动无 backdrop 渲染）；measuredNoBackdrop 仅为无 backdrop 卡组滚动的非正式参考值",
+      "[未证实待验] 非 own-rust 模式：kernelStep=0 不能作为 own kernel L1 路径证据"
+    ]
+  },
+  "disclosure": {
+    "tierCounts": {
+      "slotPatch": 2400,
+      "componentLocal": 0,
+      "domFallback": 0,
+      "pinnedL3": 0
+    },
+    "tierCountsSemantics": {
+      "slotPatch": "runtime tierCounts.l1 delta during 600-update HUD L1 burst (DPR1+DPR2 sum)",
+      "componentLocal": "runtime tierCounts.l2 delta during 600-update HUD L1 burst (DPR1+DPR2 sum)",
+      "domFallback": "runtime tierCounts.l3 delta (mountIR prototype L3 circuit fallback; no DOM adapter)",
+      "pinnedL3": "runtime tierCounts.pinnedComponents delta during 600-update burst (DPR1+DPR2 sum)",
+      "rawPerDpr": {
+        "1": {
+          "l1": 1200,
+          "l2": 0,
+          "l3": 0,
+          "patchSlots": 2398,
+          "kernelSteps": 0,
+          "measureTextCalls": 0,
+          "pinnedComponents": 0,
+          "circuitOpened": 0,
+          "fullTreeScans": 0
+        },
+        "2": {
+          "l1": 1200,
+          "l2": 0,
+          "l3": 0,
+          "patchSlots": 2398,
+          "kernelSteps": 0,
+          "measureTextCalls": 0,
+          "pinnedComponents": 0,
+          "circuitOpened": 0,
+          "fullTreeScans": 0
+        }
+      }
+    },
+    "dprReadback": {
+      "1": {
+        "devicePixelRatio": 1,
+        "renderScale": 1,
+        "canvasCssWidth": 390,
+        "canvasCssHeight": 844,
+        "canvasBackingWidth": 390,
+        "canvasBackingHeight": 844,
+        "innerWidth": 390,
+        "innerHeight": 844,
+        "renderScaleDerivation": "canvasBackingWidth / canvasCssWidth"
+      },
+      "2": {
+        "devicePixelRatio": 2,
+        "renderScale": 2,
+        "canvasCssWidth": 390,
+        "canvasCssHeight": 844,
+        "canvasBackingWidth": 780,
+        "canvasBackingHeight": 1688,
+        "innerWidth": 390,
+        "innerHeight": 844,
+        "renderScaleDerivation": "canvasBackingWidth / canvasCssWidth"
+      }
+    },
+    "golden": null,
+    "glCounting": {
+      "source": "m1-gl-counter-init (tools/gl-gate/gl-counter-init.mjs instance wrap) on mountIR prototype page (no Three.js renderer in page) + m1-evidence-adapter",
+      "threeExcluded": true,
+      "method": "WebGL2 instance wrapper: drawArrays/drawElements/drawArraysInstanced/drawElementsInstanced inside uiPassDepth>0 are counted as glDrawCallsUi; draws at uiPassDepth==0 are counted in otherDrawCalls and excluded from the M1 GL gate (mountIR prototype page has no Three.js); gate statistic is max(mean, median) of glDrawCallsUi on UI-drawing frames"
+    },
+    "kernelMode": "prototype",
+    "kernelLoaded": false,
+    "textProviderKind": null,
+    "kernelEvidence": {
+      "1": {
+        "source": "kernel_step wrapper probe (prototype page instantiates no layout kernel wasm)",
+        "kernelLoaded": false,
+        "wasmInstantiateCallsTotal": 0,
+        "wasmInstantiateStreamingCallsTotal": 0
+      },
+      "2": {
+        "source": "kernel_step wrapper probe (prototype page instantiates no layout kernel wasm)",
+        "kernelLoaded": false,
+        "wasmInstantiateCallsTotal": 0,
+        "wasmInstantiateStreamingCallsTotal": 0
+      }
+    },
+    "bootPrewarm": {
+      "schema": "mountir-boot-prewarm-disclosure/1",
+      "stage": "engine-level-boot-prewarm",
+      "measured": true,
+      "evidenceCompleteAll": true,
+      "includedIn20msGate": false,
+      "excludedFrom20msGate": true,
+      "countedInColdMountSyncMs": false,
+      "countedInColdMountFrameMs": false,
+      "coldMountGateTimingStart": "mountIR-invocation",
+      "coldMountFrameMsRule": "conservative max(raw rAF frameMs samples, reported per-DPR peak, cold syncMs max over DPR1/DPR2)",
+      "coldMountFrameMsStillConservativeMax": true,
+      "boundary": "Engine-level boot prewarm is allowed and disclosed separately (bootPrewarmMs); it is NOT counted toward the M1 cold-mount <=20ms gate. The cold-mount gate clock starts at the real mountIR invocation with cold template state and coldMount.frameMs remains the conservative max(raw frameMs samples, syncMs). Any prewarm of the measured template/components at boot is forbidden and fail-closed (target template compile, mountTree/audit_step, style/text encode, drawPlan/instance pool, glyph-atlas rasterization, target GL buffer/texture uploads); boot keeps only engine-static GL resources (VAO shell, static quad VBO, 1x1 blank placeholder textures) and the GPU instance buffer + instance VAO attributes + 32-row param table texture are allocated inside the timed first mountIR, where the glyph atlas is also built. Evidence completeness is fail-closed: missing or mistyped evidence keys, forbidden manifest or gate policy are boundary violations.",
+      "allowed": [
+        "module-load",
+        "wasm-compile",
+        "wasm-instantiate",
+        "font-shaper-open",
+        "webgl-context-shader-compile-link",
+        "gl-pipeline-static-resources",
+        "engine-init"
+      ],
+      "forbidden": [
+        "template-compile-target-bundle",
+        "mount-tree-target-template",
+        "audit-step-target-template",
+        "style-text-encode-target-template",
+        "text-shaping-target-strings",
+        "draw-plan-target-template",
+        "instance-pool-target-instances",
+        "glyph-atlas-rasterize",
+        "gl-buffer-upload-target-data"
+      ],
+      "allowedDetails": [
+        {
+          "id": "module-load",
+          "category": "module",
+          "label": "ES module graph load/parse/evaluate (measured from the pre-module inline script start) + same-origin wasm/font byte fetch (bytes only; no target template/component assets)"
+        },
+        {
+          "id": "wasm-compile",
+          "category": "wasm",
+          "label": "WebAssembly.compile/instantiate compilation of the engine wasm modules (audit layout kernel, FontShaper)"
+        },
+        {
+          "id": "wasm-instantiate",
+          "category": "wasm",
+          "label": "WebAssembly instantiate + exports/session binding (audit_session_new) for engine wasm"
+        },
+        {
+          "id": "font-shaper-open",
+          "category": "font",
+          "label": "FontShaper engine init + OS font bytes open/parse (no target template string shaping)"
+        },
+        {
+          "id": "webgl-context-shader-compile-link",
+          "category": "webgl",
+          "label": "WebGL2 context creation + vertex/fragment shader compile + program link"
+        },
+        {
+          "id": "gl-pipeline-static-resources",
+          "category": "webgl",
+          "label": "VAO shell + static 8-f32 quad VBO (32 B) + 1x1 blank param/glyph placeholder textures (no GPU buffer/texture sized for target capacity at boot; no target data uploaded)"
+        },
+        {
+          "id": "engine-init",
+          "category": "engine",
+          "label": "core engine object initialization (empty runtime skeleton, counters probe, inert placeholder drawPlan slot)"
+        }
+      ],
+      "forbiddenDetails": [
+        {
+          "id": "template-compile-target-bundle",
+          "category": "template",
+          "label": "normalizeBundle/template compile of the measured target template bundle before mountIR"
+        },
+        {
+          "id": "mount-tree-target-template",
+          "category": "kernel",
+          "label": "layout kernel mountTree for measured target template components"
+        },
+        {
+          "id": "audit-step-target-template",
+          "category": "kernel",
+          "label": "layout kernel audit_step (FULL/delta) for measured target template components"
+        },
+        {
+          "id": "style-text-encode-target-template",
+          "category": "kernel",
+          "label": "kernel style/text encoding or style/text registration for measured target templates"
+        },
+        {
+          "id": "text-shaping-target-strings",
+          "category": "font",
+          "label": "FontShaper shaping of measured target template text strings"
+        },
+        {
+          "id": "draw-plan-target-template",
+          "category": "drawplan",
+          "label": "MountDrawPlan construction / component bindings / nodeParts for measured target templates"
+        },
+        {
+          "id": "instance-pool-target-instances",
+          "category": "drawplan",
+          "label": "instance pool / buffer preallocation for measured target instances: JS 16384x52 Float32Array slot pool, GPU instance buffer createBuffer/bufferData(capacity) + per-instance VAO attribute setup, or target slot writes — all deferred into the timed first mountIR"
+        },
+        {
+          "id": "glyph-atlas-rasterize",
+          "category": "font",
+          "label": "glyph atlas rasterization/advance bake (Canvas2D measureText/fillText); deferred into the timed first mountIR"
+        },
+        {
+          "id": "gl-buffer-upload-target-data",
+          "category": "webgl",
+          "label": "allocating/uploading target-sized GL storage during boot: instance buffer capacity, 32-row param table texture, glyph atlas canvas upload, or target instance/param/glyph data into GL buffers/textures"
+        }
+      ],
+      "performed": [
+        "module-load",
+        "webgl-context-shader-compile-link",
+        "gl-pipeline-static-resources",
+        "engine-init"
+      ],
+      "forbiddenPerformed": [],
+      "bootPrewarmMs": 489.4,
+      "bootPrewarmMsPerDpr": {
+        "1": 489.4,
+        "2": 112
+      },
+      "perDpr": {
+        "1": {
+          "bootPrewarmMs": 489.4,
+          "stageTimingsMs": {
+            "module-graph-load": 137.9,
+            "module-byte-fetch": 0,
+            "module-load": 137.9,
+            "engine-init": 0.6,
+            "webgl-context-shader-compile-link": 350.4
+          },
+          "performed": [
+            "module-load",
+            "webgl-context-shader-compile-link",
+            "gl-pipeline-static-resources",
+            "engine-init"
+          ],
+          "skipped": [
+            "wasm-compile",
+            "wasm-instantiate",
+            "font-shaper-open"
+          ],
+          "kernelMode": "prototype",
+          "evidenceComplete": true,
+          "evidence": {
+            "kernelMode": "prototype",
+            "documentAvailable": true,
+            "webglPipelineCreated": true,
+            "mountIRCallCountAtBoot": 0,
+            "targetMountTreeCallsAtBoot": 0,
+            "targetUpdateDeltaCallsAtBoot": 0,
+            "targetAuditStepCallsAtBoot": 0,
+            "targetAuditStepFullCallsAtBoot": 0,
+            "targetStyleTextEncodeCallsAtBoot": 0,
+            "styleTextEncodeProbe": "not-applicable:prototype-no-kernel-session",
+            "styleTextEncodeCountersAtBoot": null,
+            "targetTemplatesCompiledAtBoot": false,
+            "targetDrawPlanConstructedAtBoot": false,
+            "targetInstancePoolAllocatedAtBoot": false,
+            "enginePlaceholderDrawPlanOnly": true,
+            "glyphAtlasBuiltAtBoot": false,
+            "glyphAtlasDeferredToFirstMountIR": true,
+            "glTargetDataUploadsAtBoot": 0,
+            "glBufferSubDataCallsAtBoot": 0,
+            "glTexImage2DFromCanvasCallsAtBoot": 0,
+            "glBufferDataCallsAtBoot": 1,
+            "glBufferDataBytesAtBoot": 32,
+            "glTexImage2DCallsAtBoot": 2,
+            "glTexImage2DBytesAtBoot": 20,
+            "glTexImage2DLargeCallsAtBoot": 0,
+            "glInstanceBufferAllocatedAtBoot": false,
+            "glInstanceBufferBytesAtBoot": 0,
+            "glParamTextureAllocatedAtBoot": false,
+            "wasmKernelCompiledInPageBoot": false,
+            "wasmCompileInstantiateStageMs": null,
+            "wasmInstantiateCallsAtBoot": 0,
+            "wasmInstantiateCallsTotalSeenByProbe": 0,
+            "kernelBundleAtBootIsEnginePlaceholder": true,
+            "kernelCountersBeforeFirstMount": null,
+            "moduleLoadStageMeasured": true,
+            "moduleLoadStartSource": "index-inline-pre-module-script"
+          },
+          "boundaryViolations": []
+        },
+        "2": {
+          "bootPrewarmMs": 112,
+          "stageTimingsMs": {
+            "module-graph-load": 98.1,
+            "module-byte-fetch": 0.1,
+            "module-load": 98.2,
+            "engine-init": 0.6,
+            "webgl-context-shader-compile-link": 12.7
+          },
+          "performed": [
+            "module-load",
+            "webgl-context-shader-compile-link",
+            "gl-pipeline-static-resources",
+            "engine-init"
+          ],
+          "skipped": [
+            "wasm-compile",
+            "wasm-instantiate",
+            "font-shaper-open"
+          ],
+          "kernelMode": "prototype",
+          "evidenceComplete": true,
+          "evidence": {
+            "kernelMode": "prototype",
+            "documentAvailable": true,
+            "webglPipelineCreated": true,
+            "mountIRCallCountAtBoot": 0,
+            "targetMountTreeCallsAtBoot": 0,
+            "targetUpdateDeltaCallsAtBoot": 0,
+            "targetAuditStepCallsAtBoot": 0,
+            "targetAuditStepFullCallsAtBoot": 0,
+            "targetStyleTextEncodeCallsAtBoot": 0,
+            "styleTextEncodeProbe": "not-applicable:prototype-no-kernel-session",
+            "styleTextEncodeCountersAtBoot": null,
+            "targetTemplatesCompiledAtBoot": false,
+            "targetDrawPlanConstructedAtBoot": false,
+            "targetInstancePoolAllocatedAtBoot": false,
+            "enginePlaceholderDrawPlanOnly": true,
+            "glyphAtlasBuiltAtBoot": false,
+            "glyphAtlasDeferredToFirstMountIR": true,
+            "glTargetDataUploadsAtBoot": 0,
+            "glBufferSubDataCallsAtBoot": 0,
+            "glTexImage2DFromCanvasCallsAtBoot": 0,
+            "glBufferDataCallsAtBoot": 1,
+            "glBufferDataBytesAtBoot": 32,
+            "glTexImage2DCallsAtBoot": 2,
+            "glTexImage2DBytesAtBoot": 20,
+            "glTexImage2DLargeCallsAtBoot": 0,
+            "glInstanceBufferAllocatedAtBoot": false,
+            "glInstanceBufferBytesAtBoot": 0,
+            "glParamTextureAllocatedAtBoot": false,
+            "wasmKernelCompiledInPageBoot": false,
+            "wasmCompileInstantiateStageMs": null,
+            "wasmInstantiateCallsAtBoot": 0,
+            "wasmInstantiateCallsTotalSeenByProbe": 0,
+            "kernelBundleAtBootIsEnginePlaceholder": true,
+            "kernelCountersBeforeFirstMount": null,
+            "moduleLoadStageMeasured": true,
+            "moduleLoadStartSource": "index-inline-pre-module-script"
+          },
+          "boundaryViolations": []
+        }
+      },
+      "gate": {
+        "includedIn20msGate": false,
+        "countedInColdMountSyncMs": false,
+        "countedInColdMountFrameMs": false,
+        "coldMountGateTimingStart": "mountIR-invocation",
+        "coldMountFrameMsRule": "conservative max(raw rAF frameMs samples, reported per-DPR peak, cold syncMs max over DPR1/DPR2)",
+        "note": "Engine-level boot prewarm completes before any mountIR call and is disclosed separately as bootPrewarmMs; it is NOT counted toward the M1 cold-mount <=20ms gate (syncMs / coldMount.frameMs), whose clock starts at the mountIR invocation with cold template state."
+      }
+    },
+    "window": {
+      "windowValid": false,
+      "exclusiveWindow": false,
+      "chromeLockHeld": false,
+      "formalWindow": false,
+      "formalM1MilestoneGate": false,
+      "declaration": "非 chrome.lock 独占窗的 M1 原型实测参考，非正式达标窗。"
+    }
+  },
+  "coldMount": {
+    "frameMs": {
+      "max": 30.1,
+      "rawRenderOnlyMax": 0.5,
+      "samples": [
+        0.5,
+        0.1,
+        0.3,
+        0.4,
+        0.3,
+        0.5,
+        0.1,
+        0.3,
+        0.4,
+        0.3,
+        23.9,
+        30.1
+      ],
+      "rawRenderOnlySamples": [
+        0.5,
+        0.1,
+        0.3,
+        0.4,
+        0.3,
+        0.5,
+        0.1,
+        0.3,
+        0.4,
+        0.3
+      ]
+    },
+    "rowT": 60.3,
+    "wallToSettled": 80.4,
+    "syncMs": 30.1,
+    "perDpr": {
+      "1": {
+        "frameMs": {
+          "peak": 0.5,
+          "maxSample": 0.5,
+          "samples": [
+            0.5,
+            0.1,
+            0.3,
+            0.4,
+            0.3
+          ],
+          "conservativeMax": 23.9
+        },
+        "rowT": 60.3,
+        "wallToSettled": 80.4,
+        "syncMs": 23.9,
+        "bootPrewarmMs": 489.4,
+        "mountTiming": {
+          "timingStart": "mountIR-invocation",
+          "coldTemplateState": "fresh-normalizeBundle-inside-mountIR (no boot-time target template compile/cache)",
+          "syncTotalMs": 21.9,
+          "normalizeMs": 3.8,
+          "runtimeAndTemplatePrepMs": 8,
+          "mountInstancesMs": 8.4,
+          "subSegmentsMs": {
+            "source": "mountir.m270-sub-segments",
+            "timer": "performance.now()",
+            "overheadMsPerCall": 0,
+            "overheadNote": "estimated once per page at createMountIRPageApi (outside the mountIR timing window) by a 2000-call performance.now() loop; sub-segment values include this overhead per timed boundary and are not subtracted",
+            "controller": {
+              "totalMs": 0,
+              "drawPlanMountMs": 0,
+              "expandComponentListMs": 0,
+              "bridgeLayoutFullMs": 0,
+              "mirrorSyncMs": 0,
+              "poolSyncMs": 0,
+              "applyKernelDrawListMs": 0,
+              "poolSyncExcludingApplyMs": 0,
+              "otherMs": 0,
+              "poolStatDrawItemCount": null,
+              "bridge": null
+            },
+            "bridge": null,
+            "glyphAtlas": {
+              "totalMs": 6.7,
+              "canvasInitMs": 0,
+              "contextInitMs": 0.1,
+              "bakeMs": 5,
+              "measureTextMs": 4.4,
+              "fillTextMs": 0.2,
+              "getImageDataMs": 0,
+              "glyphCount": 11
+            }
+          },
+          "gpuParamUploadMs": 1.2,
+          "glyphAtlasBuildMs": 6.7,
+          "glyphAtlasUploadMs": 0.7,
+          "glyphAtlasBuiltThisMount": true,
+          "glyphAtlasSubsetGlyphCountThisMount": 11,
+          "glyphAtlasSupplementalBakeMeasureTextCallsThisMount": 0,
+          "glyphAtlasAdvanceSourceStatus": "absent",
+          "glyphAtlasAdvanceSourceCallsThisMount": 0,
+          "glyphAtlasBakedGlyphCountTotal": 11,
+          "gpuInstanceBufferAllocMs": 0.1,
+          "gpuInstanceBufferAllocatedThisMount": true,
+          "gpuInstanceBufferCapacity": 16384,
+          "gpuInstanceBufferBytes": 3407872,
+          "gpuInstanceBufferAllocationDeferredFromBoot": true,
+          "gpuParamTextureAllocatedThisMount": true,
+          "gpuParamTextureRows": 32,
+          "firstFrameSubmitMs": 0.5,
+          "firstFrameSubmitMsInRenderer": 0.5,
+          "sharedGpuPipelineInitMsOnceAtPageBoot": 350.2,
+          "bootPrewarmMs": 489.4,
+          "bootPrewarmIncludedInSyncMs": false,
+          "gpuPipelinePreInitialized": true,
+          "note": "Engine-level boot prewarm (WebGL2 context + program/VAO shell/static quad VBO/1x1 blank param+glyph textures) initialized once per page before any mountIR call and disclosed separately as bootPrewarmMs (NOT counted in the 20ms cold-mount gate). mountIR timing starts at this invocation with cold template state: it compiles target template slots, builds drawPlan/pool, mounts instances (own-kernel mount/audit_step), allocates the target-capacity GPU instance buffer + instance VAO attributes + 32-row param table texture (ensureInstanceBuffer/ensureParamTexture), builds/upload the glyph atlas on first mount, uploads instance VBO/params and submits 1 real first frame without hidden gl.finish."
+        },
+        "subSegments": {
+          "source": "mountir.m270-sub-segments",
+          "timer": "performance.now()",
+          "overheadMsPerCall": 0,
+          "overheadNote": "estimated once per page at createMountIRPageApi (outside the mountIR timing window) by a 2000-call performance.now() loop; sub-segment values include this overhead per timed boundary and are not subtracted",
+          "controller": {
+            "totalMs": 0,
+            "drawPlanMountMs": 0,
+            "expandComponentListMs": 0,
+            "bridgeLayoutFullMs": 0,
+            "mirrorSyncMs": 0,
+            "poolSyncMs": 0,
+            "applyKernelDrawListMs": 0,
+            "poolSyncExcludingApplyMs": 0,
+            "otherMs": 0,
+            "poolStatDrawItemCount": null,
+            "bridge": null
+          },
+          "bridge": null,
+          "glyphAtlas": {
+            "totalMs": 6.7,
+            "canvasInitMs": 0,
+            "contextInitMs": 0.1,
+            "bakeMs": 5,
+            "measureTextMs": 4.4,
+            "fillTextMs": 0.2,
+            "getImageDataMs": 0,
+            "glyphCount": 11
+          }
+        },
+        "measureTextDuringMountIR": {
+          "raw": 11,
+          "excludingGlyphAtlasBake": 0,
+          "glyphAtlasBake": 11,
+          "glyphAtlasBuiltThisMount": true
+        },
+        "texSubImage2DCalls": 1,
+        "texSubImage2DCallsSource": "WebGL2 prototype probe delta around runColdMountScenario (results.dprEvidence texSubImage2DCalls)",
+        "glyphAtlasLazyBakeMeasureTextCallsTotal": 0,
+        "glyphAtlasLazyBakedGlyphCount": 0,
+        "hudBurstTexSubImage2DCalls": 6,
+        "scrollTexSubImage2DCalls": 1,
+        "realAir1": {
+          "texSubImage2DCalls": 3,
+          "glyphAtlasLazyBakeMeasureTextCallsDelta": 3,
+          "glyphAtlasLazyBakeMeasureTextCallsTotal": 3,
+          "glyphAtlasLazyBakedGlyphCount": 3,
+          "glyphAtlasLazyBakedGlyphCountTotal": 3,
+          "glyphAtlasAccountingConsistent": true
+        }
+      },
+      "2": {
+        "frameMs": {
+          "peak": 0.5,
+          "maxSample": 0.5,
+          "samples": [
+            0.5,
+            0.1,
+            0.3,
+            0.4,
+            0.3
+          ],
+          "conservativeMax": 30.1
+        },
+        "rowT": 60.2,
+        "wallToSettled": 80.3,
+        "syncMs": 30.1,
+        "bootPrewarmMs": 112,
+        "mountTiming": {
+          "timingStart": "mountIR-invocation",
+          "coldTemplateState": "fresh-normalizeBundle-inside-mountIR (no boot-time target template compile/cache)",
+          "syncTotalMs": 28.5,
+          "normalizeMs": 3.5,
+          "runtimeAndTemplatePrepMs": 7.7,
+          "mountInstancesMs": 15.2,
+          "subSegmentsMs": {
+            "source": "mountir.m270-sub-segments",
+            "timer": "performance.now()",
+            "overheadMsPerCall": 0,
+            "overheadNote": "estimated once per page at createMountIRPageApi (outside the mountIR timing window) by a 2000-call performance.now() loop; sub-segment values include this overhead per timed boundary and are not subtracted",
+            "controller": {
+              "totalMs": 0,
+              "drawPlanMountMs": 0,
+              "expandComponentListMs": 0,
+              "bridgeLayoutFullMs": 0,
+              "mirrorSyncMs": 0,
+              "poolSyncMs": 0,
+              "applyKernelDrawListMs": 0,
+              "poolSyncExcludingApplyMs": 0,
+              "otherMs": 0,
+              "poolStatDrawItemCount": null,
+              "bridge": null
+            },
+            "bridge": null,
+            "glyphAtlas": {
+              "totalMs": 6.5,
+              "canvasInitMs": 0.1,
+              "contextInitMs": 0,
+              "bakeMs": 4.7,
+              "measureTextMs": 4.2,
+              "fillTextMs": 0.1,
+              "getImageDataMs": 0,
+              "glyphCount": 11
+            }
+          },
+          "gpuParamUploadMs": 1.6,
+          "glyphAtlasBuildMs": 6.5,
+          "glyphAtlasUploadMs": 1.2,
+          "glyphAtlasBuiltThisMount": true,
+          "glyphAtlasSubsetGlyphCountThisMount": 11,
+          "glyphAtlasSupplementalBakeMeasureTextCallsThisMount": 0,
+          "glyphAtlasAdvanceSourceStatus": "absent",
+          "glyphAtlasAdvanceSourceCallsThisMount": 0,
+          "glyphAtlasBakedGlyphCountTotal": 11,
+          "gpuInstanceBufferAllocMs": 0.1,
+          "gpuInstanceBufferAllocatedThisMount": true,
+          "gpuInstanceBufferCapacity": 16384,
+          "gpuInstanceBufferBytes": 3407872,
+          "gpuInstanceBufferAllocationDeferredFromBoot": true,
+          "gpuParamTextureAllocatedThisMount": true,
+          "gpuParamTextureRows": 32,
+          "firstFrameSubmitMs": 0.5,
+          "firstFrameSubmitMsInRenderer": 0.5,
+          "sharedGpuPipelineInitMsOnceAtPageBoot": 12.6,
+          "bootPrewarmMs": 112,
+          "bootPrewarmIncludedInSyncMs": false,
+          "gpuPipelinePreInitialized": true,
+          "note": "Engine-level boot prewarm (WebGL2 context + program/VAO shell/static quad VBO/1x1 blank param+glyph textures) initialized once per page before any mountIR call and disclosed separately as bootPrewarmMs (NOT counted in the 20ms cold-mount gate). mountIR timing starts at this invocation with cold template state: it compiles target template slots, builds drawPlan/pool, mounts instances (own-kernel mount/audit_step), allocates the target-capacity GPU instance buffer + instance VAO attributes + 32-row param table texture (ensureInstanceBuffer/ensureParamTexture), builds/upload the glyph atlas on first mount, uploads instance VBO/params and submits 1 real first frame without hidden gl.finish."
+        },
+        "subSegments": {
+          "source": "mountir.m270-sub-segments",
+          "timer": "performance.now()",
+          "overheadMsPerCall": 0,
+          "overheadNote": "estimated once per page at createMountIRPageApi (outside the mountIR timing window) by a 2000-call performance.now() loop; sub-segment values include this overhead per timed boundary and are not subtracted",
+          "controller": {
+            "totalMs": 0,
+            "drawPlanMountMs": 0,
+            "expandComponentListMs": 0,
+            "bridgeLayoutFullMs": 0,
+            "mirrorSyncMs": 0,
+            "poolSyncMs": 0,
+            "applyKernelDrawListMs": 0,
+            "poolSyncExcludingApplyMs": 0,
+            "otherMs": 0,
+            "poolStatDrawItemCount": null,
+            "bridge": null
+          },
+          "bridge": null,
+          "glyphAtlas": {
+            "totalMs": 6.5,
+            "canvasInitMs": 0.1,
+            "contextInitMs": 0,
+            "bakeMs": 4.7,
+            "measureTextMs": 4.2,
+            "fillTextMs": 0.1,
+            "getImageDataMs": 0,
+            "glyphCount": 11
+          }
+        },
+        "measureTextDuringMountIR": {
+          "raw": 11,
+          "excludingGlyphAtlasBake": 0,
+          "glyphAtlasBake": 11,
+          "glyphAtlasBuiltThisMount": true
+        },
+        "texSubImage2DCalls": 1,
+        "texSubImage2DCallsSource": "WebGL2 prototype probe delta around runColdMountScenario (results.dprEvidence texSubImage2DCalls)",
+        "glyphAtlasLazyBakeMeasureTextCallsTotal": 0,
+        "glyphAtlasLazyBakedGlyphCount": 0,
+        "hudBurstTexSubImage2DCalls": 21,
+        "scrollTexSubImage2DCalls": 1,
+        "realAir1": {
+          "texSubImage2DCalls": 6,
+          "glyphAtlasLazyBakeMeasureTextCallsDelta": 3,
+          "glyphAtlasLazyBakeMeasureTextCallsTotal": 3,
+          "glyphAtlasLazyBakedGlyphCount": 3,
+          "glyphAtlasLazyBakedGlyphCountTotal": 3,
+          "glyphAtlasAccountingConsistent": true
+        }
+      }
+    },
+    "definitions": {
+      "frameMs": "conservative cold-mount peak for the M1 cold-mount gate: max(raw mountIR rAF frameMs samples, reported per-DPR peak, cold syncMs max over DPR1/DPR2); samples = raw rAF frameMs samples + cold syncMs samples; rAF-only frameMs excludes the synchronous mountIR solve, so it is never used alone; non-exclusive reference window",
+      "rawRenderOnlyMax": "raw render-only peak across first-frame submit + rAF window (max of raw samples and reported per-DPR peak), kept for transparency; NOT the cold-mount gate value",
+      "rawRenderOnlySamples": "raw mountIR rAF frameMs samples only (first-frame submit + rAF window), excluding cold syncMs; kept for transparency",
+      "samples": "conservative cold-mount frameMs sample set = raw rAF frameMs samples + cold syncMs samples (DPR1, DPR2)",
+      "texSubImage2DCalls": "GL texSubImage2D sub-upload calls during the runner scenario window (WebGL2 prototype probe installed before page scripts; renderers own totals.texSubImage2DCalls is closure-private so the runner wraps the prototype like the measureText probe). Includes param-texture sub-uploads and glyph-cell sub-uploads on the shared context; glyph-atlas boot texImage2D is outside the window. null when the probe was unavailable or in legacy results (never fabricated); a measured value (incl. true zero) is a non-negative integer",
+      "glyphAtlasLazyBakeMeasureTextCallsTotal": "kernelPathEvidence.glyphAtlasLazyBakeMeasureTextCallsTotal (lazy bake measureText total at cold-mount snapshot; null on legacy results). glyphAtlasLazyBakedGlyphCount is window.__mountIR.glyphAtlasState.lazyBakedGlyphCount (cumulative lazily baked glyph count, read after the scenario window; AIR1 records the window delta plus total). Missing or malformed readings record null (fail-closed); it is never derived from measureText counts",
+      "rowT": "tTrigger before mountIR -> performance.now() at end of rAF callback carrying peak frameMs (includes rAF alignment), max over DPR1/DPR2",
+      "wallToSettled": "performance.now() - tTrigger at checkpoint after >=4 stable rAF frames with 0 bufferSubData uploads, confirmed by gl.finish() once, max over DPR1/DPR2",
+      "syncMs": "coldSyncMs (mountIR synchronous wall time including first-frame submit), max over DPR1/DPR2; authoritative cold-mount <=20ms comparison",
+      "bootPrewarm": "engine-level boot prewarm (ES module graph load + engine byte fetch, wasm compile/instantiate, FontShaper/font open, WebGL2 context + shader compile/link, VAO shell + static quad VBO + 1x1 blank placeholder textures, engine init) completes before any mountIR call and is disclosed separately as disclosure.bootPrewarm.bootPrewarmMs; it is NOT counted toward the 20ms cold-mount gate; coldSyncMs starts at the real mountIR invocation and frameMs.max remains conservative max(raw frameMs samples, reported peak, syncMs max); the GPU instance buffer (ensureInstanceBuffer), 32-row param table texture (ensureParamTexture) and glyph-atlas rasterization are forbidden at boot and built inside the timed first mountIR (included in syncMs)"
+    }
+  },
+  "hudL1": {
+    "kernelStep": 0,
+    "measureText": 0,
+    "slotJsMs": {
+      "median": 0.002,
+      "max": 0.003,
+      "samples": [
+        0.003,
+        0,
+        0.001,
+        0,
+        0.002,
+        0.002,
+        0.001,
+        0.002,
+        0.002,
+        0.001,
+        0.002,
+        0.001,
+        0.002,
+        0.002
+      ]
+    },
+    "kernelMode": "prototype",
+    "kernelLoaded": false,
+    "kernelEvidenceSource": "kernel_step wrapper probe (prototype page: no layout kernel loaded)",
+    "slotJsMsDefinition": "K=100 synchronous batch amortized per-slot JS wall time (batch total / 100), 7 repetitions per DPR; all DPR1+DPR2 samples listed",
+    "perDpr": {
+      "1": {
+        "kernelStep": 0,
+        "measureText": 0,
+        "slotJsMs": {
+          "median": 0.001,
+          "max": 0.003,
+          "samples": [
+            0.003,
+            0,
+            0.001,
+            0,
+            0.002,
+            0.002,
+            0.001
+          ]
+        },
+        "kernelEvidence": {
+          "source": "kernel_step wrapper probe (prototype page instantiates no layout kernel wasm)",
+          "kernelLoaded": false,
+          "wasmInstantiateCallsTotal": 0,
+          "wasmInstantiateStreamingCallsTotal": 0
+        },
+        "pageBoot": {
+          "kernelModeLive": "prototype",
+          "ownRustBoot": null
+        }
+      },
+      "2": {
+        "kernelStep": 0,
+        "measureText": 0,
+        "slotJsMs": {
+          "median": 0.002,
+          "max": 0.002,
+          "samples": [
+            0.002,
+            0.002,
+            0.001,
+            0.002,
+            0.001,
+            0.002,
+            0.002
+          ]
+        },
+        "kernelEvidence": {
+          "source": "kernel_step wrapper probe (prototype page instantiates no layout kernel wasm)",
+          "kernelLoaded": false,
+          "wasmInstantiateCallsTotal": 0,
+          "wasmInstantiateStreamingCallsTotal": 0
+        },
+        "pageBoot": {
+          "kernelModeLive": "prototype",
+          "ownRustBoot": null
+        }
+      }
+    }
+  },
+  "box": null,
+  "vsChrome": null,
+  "irVsOld": null,
+  "glDraw": {
+    "battleNoBackdrop": 1,
+    "battleTwoBackdrops": null,
+    "scrollPrebakedBackdrop": null,
+    "scrollLiveBackdrop": null,
+    "notMeasured": {
+      "battleTwoBackdrops": {
+        "code": "mountir-prototype-no-backdrop-pass",
+        "reason": "mountIR 原型渲染器 backdropMode=\"none\"，无实时 backdrop 绘制通路与两个实时 backdrop 场景，无法真实测量（not-measured，不伪造）"
+      },
+      "scrollPrebakedBackdrop": {
+        "code": "mountir-prototype-no-backdrop-pass",
+        "reason": "mountIR 原型渲染器无 backdrop 渲染（无预烘 backdrop 通路），无法真实测量（not-measured，不伪造）"
+      },
+      "scrollLiveBackdrop": {
+        "code": "mountir-prototype-no-backdrop-pass",
+        "reason": "mountIR 原型渲染器无 backdrop 渲染（无实时 backdrop 通路），无法真实测量（not-measured，不伪造）"
+      }
+    },
+    "measured": {
+      "battleNoBackdrop": {
+        "value": 1,
+        "valueBasis": "max(mean, median) of glDrawCallsUi on UI-drawing frames (glDrawCallsUi > 0)",
+        "threshold": 40,
+        "thresholdSource": "official GL_GATE_THRESHOLDS (frozen; bundle never forwards threshold overrides)",
+        "conservativeRule": "max over DPR1 and DPR2 of per-DPR max(mean, median) glDrawCallsUi; both DPRs required, any missing/invalid DPR fails closed to null",
+        "dprs": [
+          "1",
+          "2"
+        ],
+        "mountirScene": "mountIR hud preset: battleHud x1 + handCard x5, single instanced UI pass (renderer backdropMode=none)",
+        "perDpr": {
+          "1": {
+            "value": 1,
+            "valueBasis": "max(mean, median) of glDrawCallsUi on UI-drawing frames (glDrawCallsUi > 0)",
+            "mean": 1,
+            "median": 1,
+            "max": 1,
+            "uiFrameCount": 30,
+            "invalidFrameCount": 0,
+            "framesValid": true,
+            "gateStatus": "invalid",
+            "pass": false,
+            "threshold": 40,
+            "officialThreshold": 40,
+            "thresholdSource": "official",
+            "reasonCodes": [
+              "window-flag-false:windowValid",
+              "window-flag-false:chromeLockHeld",
+              "window-flag-false:wrapperLosslessPass"
+            ],
+            "scenarioLosslessGateStatus": "pass",
+            "scenarioLosslessPass": true,
+            "scenarioLosslessPixelsMaxDelta": 0,
+            "scenarioLosslessDeltaGt4": 0,
+            "scenarioLosslessBoxesMaxDelta": 0,
+            "scenarioOverheadGateStatus": "invalid",
+            "scenarioOverheadMeetsTarget": true,
+            "scenarioOverheadDeltaMs": 0,
+            "scenarioOverheadDeltaPct": 0
+          },
+          "2": {
+            "value": 1,
+            "valueBasis": "max(mean, median) of glDrawCallsUi on UI-drawing frames (glDrawCallsUi > 0)",
+            "mean": 1,
+            "median": 1,
+            "max": 1,
+            "uiFrameCount": 30,
+            "invalidFrameCount": 0,
+            "framesValid": true,
+            "gateStatus": "invalid",
+            "pass": false,
+            "threshold": 40,
+            "officialThreshold": 40,
+            "thresholdSource": "official",
+            "reasonCodes": [
+              "window-flag-false:windowValid",
+              "window-flag-false:chromeLockHeld",
+              "window-flag-false:wrapperLosslessPass"
+            ],
+            "scenarioLosslessGateStatus": "pass",
+            "scenarioLosslessPass": true,
+            "scenarioLosslessPixelsMaxDelta": 0,
+            "scenarioLosslessDeltaGt4": 0,
+            "scenarioLosslessBoxesMaxDelta": 0,
+            "scenarioOverheadGateStatus": "invalid",
+            "scenarioOverheadMeetsTarget": true,
+            "scenarioOverheadDeltaMs": 0,
+            "scenarioOverheadDeltaPct": 0
+          }
+        },
+        "perDprValues": {
+          "1": 1,
+          "2": 1
+        }
+      }
+    },
+    "counting": {
+      "source": "m1-gl-counter-init (tools/gl-gate/gl-counter-init.mjs instance wrap) on mountIR prototype page (no Three.js renderer in page) + m1-evidence-adapter",
+      "method": "WebGL2 instance wrapper: drawArrays/drawElements/drawArraysInstanced/drawElementsInstanced inside uiPassDepth>0 are counted as glDrawCallsUi; draws at uiPassDepth==0 are counted in otherDrawCalls and excluded from the M1 GL gate (mountIR prototype page has no Three.js); gate statistic is max(mean, median) of glDrawCallsUi on UI-drawing frames",
+      "threeExcluded": true
+    },
+    "adapterStatus": {
+      "adapter": "m1-gl-evidence-adapter",
+      "perDpr": {
+        "1": {
+          "adapter": "m1-gl-evidence-adapter",
+          "gateStatus": "invalid",
+          "pass": false,
+          "formalWindow": false,
+          "formalM1GlGateRunOnRealGames": false,
+          "realGameRun": false,
+          "missingScenarios": [
+            "battleTwoBackdrops",
+            "scrollPrebakedBackdrop",
+            "scrollLiveBackdrop"
+          ],
+          "invalidScenarios": [],
+          "reasonCodes": [
+            "missing-scenario:battleTwoBackdrops",
+            "missing-scenario:scrollPrebakedBackdrop",
+            "missing-scenario:scrollLiveBackdrop",
+            "aggregate-missing-scenario:battleTwoBackdrops",
+            "aggregate-missing-scenario:scrollPrebakedBackdrop",
+            "aggregate-missing-scenario:scrollLiveBackdrop",
+            "wrapper-lossless-not-pass",
+            "window-flag-not-true:windowValid",
+            "window-flag-not-true:chromeLockHeld",
+            "overhead-scenario-missing:battleTwoBackdrops",
+            "overhead-scenario-missing:scrollPrebakedBackdrop",
+            "overhead-scenario-missing:scrollLiveBackdrop",
+            "window-flag-false:windowValid",
+            "window-flag-false:chromeLockHeld",
+            "window-flag-false:wrapperLosslessPass",
+            "missing-scenario:battleTwoLiveBackdrop",
+            "missing-scenario:deckScrollPrebaked",
+            "missing-scenario:deckScrollLive",
+            "real-game-run-not-declared",
+            "lossless-gate-not-pass",
+            "window-flag-not-true:wrapperLosslessPass"
+          ],
+          "losslessGateStatus": "invalid",
+          "losslessPass": false,
+          "overheadGateStatus": "invalid",
+          "overheadPass": false,
+          "overheadWorstScenario": "battleNoBackdrop",
+          "wrapperSelfCheckPass": true
+        },
+        "2": {
+          "adapter": "m1-gl-evidence-adapter",
+          "gateStatus": "invalid",
+          "pass": false,
+          "formalWindow": false,
+          "formalM1GlGateRunOnRealGames": false,
+          "realGameRun": false,
+          "missingScenarios": [
+            "battleTwoBackdrops",
+            "scrollPrebakedBackdrop",
+            "scrollLiveBackdrop"
+          ],
+          "invalidScenarios": [],
+          "reasonCodes": [
+            "missing-scenario:battleTwoBackdrops",
+            "missing-scenario:scrollPrebakedBackdrop",
+            "missing-scenario:scrollLiveBackdrop",
+            "aggregate-missing-scenario:battleTwoBackdrops",
+            "aggregate-missing-scenario:scrollPrebakedBackdrop",
+            "aggregate-missing-scenario:scrollLiveBackdrop",
+            "wrapper-lossless-not-pass",
+            "window-flag-not-true:windowValid",
+            "window-flag-not-true:chromeLockHeld",
+            "overhead-scenario-missing:battleTwoBackdrops",
+            "overhead-scenario-missing:scrollPrebakedBackdrop",
+            "overhead-scenario-missing:scrollLiveBackdrop",
+            "window-flag-false:windowValid",
+            "window-flag-false:chromeLockHeld",
+            "window-flag-false:wrapperLosslessPass",
+            "missing-scenario:battleTwoLiveBackdrop",
+            "missing-scenario:deckScrollPrebaked",
+            "missing-scenario:deckScrollLive",
+            "real-game-run-not-declared",
+            "lossless-gate-not-pass",
+            "window-flag-not-true:wrapperLosslessPass"
+          ],
+          "losslessGateStatus": "invalid",
+          "losslessPass": false,
+          "overheadGateStatus": "invalid",
+          "overheadPass": false,
+          "overheadWorstScenario": "battleNoBackdrop",
+          "wrapperSelfCheckPass": true
+        }
+      },
+      "referenceWindow": {
+        "windowValid": false,
+        "chromeLockHeld": false,
+        "realGameRun": false,
+        "formalWindow": false,
+        "formalM1GlGateRunOnRealGames": false
+      }
+    },
+    "scrollNoBackdrop": {
+      "formalGate": false,
+      "note": "deck scroll on mountIR prototype (backdropMode=none): UI-scope glDrawCallsUi disclosure only — NOT one of the four formal glDraw tiers and NOT a gate value; scrollPrebakedBackdrop / scrollLiveBackdrop stay not-measured",
+      "scenario": "m1-deck-scroll-origin-offset (backdropMode=none)",
+      "value": 2,
+      "valueBasis": "max(mean, median) of glDrawCallsUi on UI-drawing frames (glDrawCallsUi > 0)",
+      "conservativeRule": "max over DPR1 and DPR2 of per-DPR max(mean, median) glDrawCallsUi on UI-drawing frames; fail-closed to null unless every DPR captured all expected frames without scenarioError",
+      "complete": true,
+      "perDpr": {
+        "1": {
+          "value": 2,
+          "mean": 2,
+          "median": 2,
+          "max": 2,
+          "uiFrameCount": 30,
+          "frameCount": 30,
+          "invalidFrameCount": 0,
+          "valueBasis": "max(mean, median) of glDrawCallsUi on UI-drawing frames (glDrawCallsUi > 0)",
+          "capturedFrames": 30,
+          "expectedFrames": 30,
+          "complete": true,
+          "scenarioError": null
+        },
+        "2": {
+          "value": 2,
+          "mean": 2,
+          "median": 2,
+          "max": 2,
+          "uiFrameCount": 30,
+          "frameCount": 30,
+          "invalidFrameCount": 0,
+          "valueBasis": "max(mean, median) of glDrawCallsUi on UI-drawing frames (glDrawCallsUi > 0)",
+          "capturedFrames": 30,
+          "expectedFrames": 30,
+          "complete": true,
+          "scenarioError": null
+        }
+      }
+    }
+  },
+  "scroll": {
+    "liveBackdrop": {
+      "drawMsMean": null,
+      "measured": false,
+      "notMeasuredCode": "mountir-prototype-no-backdrop-scroll",
+      "notMeasuredReason": "mountIR 原型滚动场景 backdropMode=\"none\"（无实时 backdrop 渲染通路），liveBackdrop.drawMsMean 未测量（not-measured，不伪造）"
+    },
+    "prebakedBackdrop": {
+      "drawMsMean": null,
+      "measured": false,
+      "notMeasuredCode": "mountir-prototype-no-backdrop-scroll",
+      "notMeasuredReason": "mountIR 原型滚动场景 backdropMode=\"none\"（无预烘 backdrop 渲染通路），prebakedBackdrop.drawMsMean 未测量（not-measured，不伪造）"
+    },
+    "gpuMs": 0,
+    "frameIntervalP95": 20.1,
+    "gpuMsBasis": "scroll.<dpr> GPU timer query (per-frame gpuMsStats.mean when n>0, else finalGlFinishGpuMs gl.finish settle frame); conservative max over DPR1/DPR2; measured on the no-backdrop deck scroll scenario",
+    "frameIntervalP95Basis": "scroll.<dpr>.frameIntervalStatsMs.p95 (rAF intervals across the scroll frames); conservative max over DPR1/DPR2; measured on the no-backdrop deck scroll scenario",
+    "backdropSplitMeasured": false,
+    "measuredNoBackdrop": {
+      "scenario": "m1-deck-scroll-origin-offset",
+      "backdropMode": "none",
+      "formalGate": false,
+      "note": "measured deck scroll on the mountIR prototype has NO backdrop (renderer backdropMode=none); liveBackdrop/prebakedBackdrop drawMsMean tiers are not-measured above — these numbers are disclosure only and never mapped to the backdrop gate tiers",
+      "drawMsMean": 0.33,
+      "gpuMs": 0,
+      "frameIntervalP95": 20.1,
+      "drawMsBasis": "scroll.<dpr>.drawMsStats.mean (scroll frames renderFrame drawMs mean); conservative max over DPR1/DPR2",
+      "conservativeRule": "max over DPR1 and DPR2 of per-DPR value; perDpr keeps the raw per-DPR numbers",
+      "perDpr": {
+        "1": {
+          "drawMsMean": 0.33,
+          "drawMsSampleCount": 30,
+          "gpuMs": 0,
+          "gpuMsBasis": "scroll.finalGlFinishGpuMs (gl.finish settle frame GPU timer query)",
+          "frameIntervalP95": 20.1,
+          "frameIntervalSampleCount": 30
+        },
+        "2": {
+          "drawMsMean": 0.3,
+          "drawMsSampleCount": 30,
+          "gpuMs": 0,
+          "gpuMsBasis": "scroll.finalGlFinishGpuMs (gl.finish settle frame GPU timer query)",
+          "frameIntervalP95": 20.1,
+          "frameIntervalSampleCount": 30
+        }
+      }
+    },
+    "notMeasured": {
+      "liveBackdrop": {
+        "code": "mountir-prototype-no-backdrop-scroll",
+        "reason": "mountIR 原型滚动场景 backdropMode=\"none\"（无实时 backdrop 渲染通路），liveBackdrop.drawMsMean 未测量（not-measured，不伪造）"
+      },
+      "prebakedBackdrop": {
+        "code": "mountir-prototype-no-backdrop-scroll",
+        "reason": "mountIR 原型滚动场景 backdropMode=\"none\"（无预烘 backdrop 渲染通路），prebakedBackdrop.drawMsMean 未测量（not-measured，不伪造）"
+      }
+    },
+    "referenceWindow": {
+      "windowValid": false,
+      "chromeLockHeld": false,
+      "formalWindow": false
+    }
+  },
+  "unmeasuredSections": {
+    "box": "Chrome DOM getBoundingClientRect oracle not implemented in mountIR prototype (independent formula self-consistency checks stay in results.dprEvidence)",
+    "vsChrome": "no official-Chrome golden collected; paint/blob/ink/inkMass not measured",
+    "irVsOld": "old-pipeline arm not wired into the browser runner"
+  }
+}
