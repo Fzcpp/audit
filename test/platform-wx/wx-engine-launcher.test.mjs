@@ -21,6 +21,8 @@ import {
   bootWxAuditEngine,
   createWxAuditEngineBoot,
 } from '../../tools/wx-build/engine-entry.mjs';
+import * as engineEntryModule from '../../tools/wx-build/engine-entry.mjs';
+import * as mountTimingModule from '../../src/platform/wx/wx-engine-mount-timing.mjs';
 import {
   AUDIT_FONT_SHAPER_EXPORTS,
   AUDIT_LAYOUT_KERNEL_EXPORTS,
@@ -225,6 +227,13 @@ test('M437 engine-entry exports wx boot entry and adapts the WXWebAssembly globa
   assert.equal(typeof bootWxAuditEngine, 'function');
   assert.equal(typeof createWxAuditEngineBoot, 'function');
   assert.equal(typeof createWxAuditEngineBoot({}).boot, 'function');
+  assert.equal(typeof engineEntryModule.createWxAuditEngineBoot, 'function');
+  // M444: engine-entry also re-exports the M431 mount timing API/constants for the
+  // subpackage factory (full wiring assertions live in wx-engine-mount-timing-wiring.test.mjs).
+  for (const name of ['withMountTiming', 'wrapMount', 'WX_ENGINE_MOUNT_TIMING_SCHEMA_VERSION', 'WX_ENGINE_MOUNT_TIMING_EVIDENCE_LAYER', 'MOUNT_TIMING_LOG_PREFIX', 'WX_MOUNT_TIMING_ERROR_CODES', 'FRAME_MS_STATUS']) {
+    assert.ok(Object.prototype.hasOwnProperty.call(engineEntryModule, name), `M444: engine-entry must re-export ${name}`);
+    assert.equal(engineEntryModule[name], mountTimingModule[name], `M444: engine-entry ${name} must match M431`);
+  }
   assert.throws(() => createWxAuditEngineBoot(null), TypeError);
   await assert.rejects(bootWxAuditEngine(null), TypeError);
 
@@ -320,7 +329,7 @@ test('M437 real engine bundle launcher boots prewarm before loadSubpackage with 
     assert.equal(built.gate.pass, true, `gate must pass: ${JSON.stringify(built.gate.failures)}`);
     assert.equal(built.buildInfo.engineBundle.entry, 'tools/wx-build/engine-entry.mjs');
     const modulePaths = built.buildInfo.engineBundle.modules.map((m) => m.path);
-    for (const rel of ['tools/wx-build/engine-entry.mjs', 'src/platform/wx/wx-engine-boot.mjs', 'src/platform/wx/wx-wasm-loader.mjs']) {
+    for (const rel of ['tools/wx-build/engine-entry.mjs', 'src/platform/wx/wx-engine-boot.mjs', 'src/platform/wx/wx-wasm-loader.mjs', 'src/platform/wx/wx-engine-mount-timing.mjs']) {
       assert.ok(modulePaths.includes(rel), `default engine bundle must include ${rel}`);
     }
 

@@ -3,7 +3,10 @@
 // 静态打包。M437：导出 wx boot 预热入口 bootWxAuditEngine /
 // createWxAuditEngineBoot（复用 M424 wx-wasm-loader 与 M430 wx-engine-boot），
 // 主包 launcher 在加载分包前经 CommonJS require 调用它完成双 wasm 实例化 +
-// 零模板内核预热；所有导出来自纯 JS 模块，可被 M425 bundler 降级为 ES2018/CommonJS。
+// 零模板内核预热。M444：re-export M431 wx-engine-mount-timing 的
+// withMountTiming / wrapMount 与常量/schema 版本，供 build-wx 生成的子包
+// game.js 工厂通过共享引擎 bundle 调用带计时的 mount 入口。所有导出来自纯 JS
+// 模块（零 node: 导入），可被 M425 bundler 降级为 ES2018/CommonJS。
 
 import { createWxEngineBoot } from '../../src/platform/wx/wx-engine-boot.mjs';
 
@@ -11,6 +14,7 @@ export const WX_ENGINE_ENTRY_SCHEMA_VERSION = 'audit-wx-engine-entry/1';
 
 export * as wxWasmLoader from '../../src/platform/wx/wx-wasm-loader.mjs';
 export * as wxEngineBoot from '../../src/platform/wx/wx-engine-boot.mjs';
+export * as mountTiming from '../../src/platform/wx/wx-engine-mount-timing.mjs';
 export * as kernel from '../../kernel/session.mjs';
 export * as fontShaper from '../../src/font-shaper-rs/index.mjs';
 export * as fontShaperBridge from '../../src/font-shaper-rs/l1-bridge.mjs';
@@ -121,6 +125,22 @@ export {
   createWxEngineBoot,
   bootAuditEngine,
 } from '../../src/platform/wx/wx-engine-boot.mjs';
+
+export {
+  WX_ENGINE_MOUNT_TIMING_SCHEMA_VERSION,
+  WX_ENGINE_MOUNT_TIMING_EVIDENCE_LAYER,
+  MOUNT_TIMING_LOG_PREFIX,
+  FRAME_MS_STATUS,
+  WASM_COMPILE_TRACE_STATUS,
+  MOUNT_TIMING_STAGES,
+  MOUNT_TIMING_MS_FIELDS,
+  MOUNT_TIMING_COUNT_FIELDS,
+  MOUNT_TIMING_OPTIONAL_FIELDS,
+  WX_MOUNT_TIMING_ERROR_CODES,
+  WxEngineMountTimingError,
+  withMountTiming,
+  wrapMount,
+} from '../../src/platform/wx/wx-engine-mount-timing.mjs';
 
 function isPlainOptions(value) {
   return value !== null && typeof value === 'object' && !Array.isArray(value);

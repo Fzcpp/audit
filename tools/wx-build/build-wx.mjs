@@ -28,7 +28,10 @@
 //   boot 预热入口（双 wasm 包路径 instantiate → 零模板 mountTree 预热 →
 //   dispose/disposeAll），按 docs/06 §2.4.3 输出 [audit-wx-engine] boot prewarm
 //   ok/failed 结构化日志；预热失败 fail-closed（不伪造 ok、不加载分包）。无
-//   --engine-bundle 时仍走 M288 纯探针启动器（行为不变）。
+//   --engine-bundle 时仍走 M288 纯探针启动器（行为不变）。M444：带引擎 bundle 时
+//   分包 games/<id>/game.js 工厂额外导出带计时的 mount 入口（mount / createGame），
+//   经共享 bundle 的 M431 withMountTiming 输出 [audit-wx-engine] mount game=<id>
+//   ... 行，缺失/异常 timing API fail-closed；无 bundle 时分包入口保持不变。
 // - 构建完成后以 fail 级语义调用既有 wx-package-gate
 //   （runPackageGate）核验产物目录：任一硬门失败即以非零退出码结束
 //   （docs/07 §2.1/§2.2/§9.4 第 2 条，绝不 warn 放行）。
@@ -677,27 +680,290 @@ export function launcherGameJs(plan) {
   ].join('\n');
 }
 
+// M444：带 engine bundle 的子包 game.js 工厂除保持 M425 的惰性 require 与
+// { gameId, engine } 形状外，还暴露带计时的 mount 入口：api.mount(mountFn, options)
+// 与 api.createGame(gameOptions).mount(mountFn, options) 通过共享引擎 bundle 导出的
+// M431 withMountTiming({ gameId, gen, clock, log, mount, compileTrace }) 包裹游戏同步
+// mount，把 "[audit-wx-engine] mount game=<id> ... syncMs=<n> frameMs=null ..." 分段
+// 日志输出到 console（成功走 console.log、失败走 console.error）；无 renderer 时
+// frameMs 仍为 null/not-measured。gameId 固定为该分包 id；缺失/异常 timing API、
+// 非法 options、withMountTiming 抛错/返回非对象或 thenable 一律 fail-closed 返回
+// { ok:false, status:'failed', ... } 并输出 "mount failed ..." 行，绝不伪造 ok 行、
+// 不调用 mount 回调。工厂顶层仍不 require、不创建 canvas/GL/rAF。无 engine bundle
+// 时 subpackageGameJs 输出与 M288/M425 完全一致。
 function subpackageGameJs(gameId, hasEngineBundle) {
-  const lines = [
+  const header = [
     "'use strict';",
     `// audit wx-build subpackage entry for ${gameId} (generated).`,
     '// Exports a factory; module top level must not create canvas/GL/rAF',
     '// (docs/07 §3.2: subpackage modules are cached and never unloaded).',
   ];
-  if (hasEngineBundle) {
-    lines.push('// M425: the shared engine bundle lives in the main package; requiring it');
-    lines.push('// lazily inside the factory shares one CommonJS engine module across subpackages.');
-    lines.push('module.exports = function startAuditWxSubpackage() {');
-    lines.push("  var engine = require('../../shared/audit-engine.js');");
-    lines.push(`  return { gameId: ${JSON.stringify(gameId)}, engine: engine };`);
-    lines.push('};');
-  } else {
-    lines.push('module.exports = function startAuditWxSubpackage() {');
-    lines.push(`  return { gameId: ${JSON.stringify(gameId)} };`);
-    lines.push('};');
+  if (!hasEngineBundle) {
+    return [
+      ...header,
+      'module.exports = function startAuditWxSubpackage() {',
+      `  return { gameId: ${JSON.stringify(gameId)} };`,
+      '};',
+      '',
+    ].join('\n');
   }
-  lines.push('');
-  return lines.join('\n');
+  return `${[...header, `// M425: the shared engine bundle lives in the main package; requiring it
+// lazily inside the factory shares one CommonJS engine module across subpackages.
+// M444: timed mount entry: when the engine bundle exports withMountTiming (M431),
+// the factory exposes mount(...)/createGame(...).mount(...) which wraps the game's
+// synchronous mount callback with the subpackage gameId and emits the
+// [audit-wx-engine] mount game=<id> ... syncMs/stage log line to console.
+// frameMs stays null (no renderer wired); missing/abnormal timing APIs fail closed
+// with ok:false and a "mount failed" line, never a misleading ok line. Throwing
+// accessors on the caller's options or on the timing outcome also fail closed:
+// the guard never throws a raw exception out of mount.
+module.exports = function startAuditWxSubpackage(factoryOptions) {
+  var engine = require('../../shared/audit-engine.js');
+  var GAME_ID = ${JSON.stringify(gameId)};
+  var ENGINE_LOG_PREFIX = '[audit-wx-engine]';
+  var MOUNT_LOG_SUCCESS_PREFIX = ENGINE_LOG_PREFIX + ' mount game=';
+  var MOUNT_TIMING_SCHEMA_VERSION = 'audit-wx-engine-mount-timing/1';
+  var MOUNT_TIMING_EVIDENCE_LAYER = 'L1-static-host-shim';
+  var ALLOWED_OPTION_KEYS = ['gen', 'clock', 'log', 'compileTrace'];
+  var GAME_ID_TOKEN_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
+  function isPlainOptions(value) {
+    return value !== null && typeof value === 'object' && !Array.isArray(value);
+  }
+  function describeValue(value) {
+    if (value === null) return 'null';
+    if (value === undefined) return 'undefined';
+    if (typeof value === 'string') return 'string';
+    if (typeof value === 'number') return 'number';
+    if (typeof value === 'function') return 'function';
+    if (Array.isArray(value)) return 'array';
+    return typeof value;
+  }
+  function errorMessage(error) {
+    return error && typeof error.message === 'string' ? error.message : String(error);
+  }
+  function safeGameToken(value) {
+    return typeof value === 'string' && GAME_ID_TOKEN_RE.test(value) ? value : null;
+  }
+  function defaultMountLog(line) {
+    var text = String(line);
+    if (typeof console === 'undefined' || !console) {
+      throw new Error('console unavailable');
+    }
+    if (text.indexOf(MOUNT_LOG_SUCCESS_PREFIX) === 0) {
+      if (typeof console.log !== 'function') throw new Error('console.log unavailable');
+      console.log(text);
+      return;
+    }
+    if (typeof console.error === 'function') {
+      console.error(text);
+      return;
+    }
+    if (typeof console.log === 'function') {
+      console.log(text);
+      return;
+    }
+    throw new Error('console.log/console.error unavailable');
+  }
+  function emitFailureLine(logOption, line) {
+    try {
+      if (typeof logOption === 'function') {
+        logOption(line);
+        return true;
+      }
+      if (logOption === undefined) {
+        defaultMountLog(line);
+        return true;
+      }
+    } catch (error) {
+      return false;
+    }
+    return false;
+  }
+  function safeReadLog(value) {
+    try {
+      if (!isPlainOptions(value)) return undefined;
+      var logValue = value.log;
+      return typeof logValue === 'function' ? logValue : undefined;
+    } catch (error) {
+      return undefined;
+    }
+  }
+  function pickFailureLogger(baseOptions, overrides) {
+    var picked = safeReadLog(overrides);
+    if (picked !== undefined) return picked;
+    picked = safeReadLog(baseOptions);
+    if (picked !== undefined) return picked;
+    return undefined;
+  }
+  function failureOutcome(code, message, field, logOption) {
+    var token = safeGameToken(GAME_ID);
+    var text = String(message === undefined || message === null ? 'unknown error' : message);
+    var logLine = ENGINE_LOG_PREFIX + ' mount failed game=' + (token === null ? 'null' : token)
+      + ' code=' + code + ' stage=null message=' + JSON.stringify(text);
+    var logged = emitFailureLine(logOption, logLine);
+    return {
+      ok: false,
+      status: 'failed',
+      schemaVersion: MOUNT_TIMING_SCHEMA_VERSION,
+      evidenceLayer: MOUNT_TIMING_EVIDENCE_LAYER,
+      record: null,
+      result: undefined,
+      error: {
+        code: code,
+        message: text,
+        stage: null,
+        field: field === undefined ? null : field
+      },
+      logLine: logLine,
+      logged: logged
+    };
+  }
+  function mergeTimingOptions(baseOptions, overrides) {
+    var merged = {};
+    var sources = [baseOptions, overrides];
+    var labels = ['options', 'overrides'];
+    for (var i = 0; i < sources.length; i += 1) {
+      var source = sources[i];
+      if (source === undefined) continue;
+      if (!isPlainOptions(source)) {
+        return {
+          errorCode: 'WX_WX_SUBPACKAGE_MOUNT_INVALID_OPTIONS',
+          errorMessage: 'timing ' + labels[i] + ' must be a plain object, got ' + describeValue(source),
+          field: labels[i]
+        };
+      }
+      var keys;
+      try {
+        keys = Object.keys(source);
+      } catch (error) {
+        return {
+          errorCode: 'WX_WX_SUBPACKAGE_MOUNT_INVALID_OPTIONS',
+          errorMessage: 'failed to read timing ' + labels[i] + ' keys: ' + errorMessage(error),
+          field: labels[i]
+        };
+      }
+      for (var k = 0; k < keys.length; k += 1) {
+        var key = keys[k];
+        if (ALLOWED_OPTION_KEYS.indexOf(key) < 0) {
+          return {
+            errorCode: 'WX_WX_SUBPACKAGE_MOUNT_INVALID_OPTIONS',
+            errorMessage: 'unknown or non-overridable timing option "' + key + '" (allowed: ' + ALLOWED_OPTION_KEYS.join(', ') + '); gameId is fixed by the subpackage entry',
+            field: key
+          };
+        }
+        try {
+          merged[key] = source[key];
+        } catch (error) {
+          return {
+            errorCode: 'WX_WX_SUBPACKAGE_MOUNT_INVALID_OPTIONS',
+            errorMessage: 'failed to read timing option "' + key + '": ' + errorMessage(error),
+            field: key
+          };
+        }
+      }
+    }
+    return { errorCode: null, errorMessage: null, field: null, options: merged };
+  }
+  function resolveTimingFunction(engineValue) {
+    if (engineValue === null || engineValue === undefined) return { fn: null, error: null };
+    if (typeof engineValue !== 'object' && typeof engineValue !== 'function') return { fn: null, error: null };
+    try {
+      var fn = engineValue.withMountTiming;
+      return { fn: typeof fn === 'function' ? fn : null, error: null };
+    } catch (error) {
+      return { fn: null, error: errorMessage(error) };
+    }
+  }
+  function runTimedMount(baseOptions, mountFn, overrides) {
+    var fallbackLog;
+    try {
+      fallbackLog = pickFailureLogger(baseOptions, overrides);
+    } catch (error) {
+      fallbackLog = undefined;
+    }
+    try {
+      var mergedResult = mergeTimingOptions(baseOptions, overrides);
+      if (mergedResult.errorCode !== null) {
+        return failureOutcome(mergedResult.errorCode, mergedResult.errorMessage, mergedResult.field, fallbackLog);
+      }
+      var merged = mergedResult.options;
+      var logOption = merged.log;
+      var resolution = resolveTimingFunction(engine);
+      if (resolution.error !== null) {
+        return failureOutcome('WX_WX_SUBPACKAGE_MOUNT_TIMING_UNAVAILABLE', 'reading engine.withMountTiming threw: ' + resolution.error, 'engine', logOption);
+      }
+      if (resolution.fn === null) {
+        return failureOutcome('WX_WX_SUBPACKAGE_MOUNT_TIMING_UNAVAILABLE', 'engine bundle does not export a callable withMountTiming (M431); timed mount entry fails closed', 'engine', logOption);
+      }
+      var timingOptions = { gameId: GAME_ID, mount: mountFn };
+      if (Object.prototype.hasOwnProperty.call(merged, 'gen')) timingOptions.gen = merged.gen;
+      if (Object.prototype.hasOwnProperty.call(merged, 'clock')) timingOptions.clock = merged.clock;
+      if (Object.prototype.hasOwnProperty.call(merged, 'compileTrace')) timingOptions.compileTrace = merged.compileTrace;
+      timingOptions.log = typeof logOption === 'function' ? logOption : (logOption === undefined ? defaultMountLog : logOption);
+      var outcome;
+      try {
+        outcome = resolution.fn.call(engine, timingOptions);
+      } catch (error) {
+        return failureOutcome('WX_WX_SUBPACKAGE_MOUNT_TIMING_FAILED', 'withMountTiming threw: ' + errorMessage(error), 'mount', logOption);
+      }
+      if (outcome !== null && (typeof outcome === 'object' || typeof outcome === 'function')) {
+        var thenValue = outcome.then;
+        if (typeof thenValue === 'function') {
+          try {
+            thenValue.call(outcome, function () {}, function () {});
+          } catch (error) { /* ignore */ }
+          return failureOutcome('WX_WX_SUBPACKAGE_MOUNT_TIMING_INVALID_RESULT', 'withMountTiming returned a thenable; wx mount timing is synchronous', 'mount', logOption);
+        }
+      }
+      if (outcome === null || typeof outcome !== 'object') {
+        return failureOutcome('WX_WX_SUBPACKAGE_MOUNT_TIMING_INVALID_RESULT', 'withMountTiming returned a non-object outcome', 'mount', logOption);
+      }
+      var outcomeOk = outcome.ok;
+      var outcomeStatus = outcome.status;
+      var outcomeLogLine = outcome.logLine;
+      if (outcomeOk === true) {
+        var record = outcome.record;
+        if (record === null || typeof record !== 'object' || Array.isArray(record) || typeof outcomeLogLine !== 'string') {
+          return failureOutcome('WX_WX_SUBPACKAGE_MOUNT_TIMING_INVALID_RESULT', 'withMountTiming returned a success outcome without a record/logLine', 'mount', logOption);
+        }
+        if (outcomeStatus !== 'ok' || record.ok !== true || record.status !== 'ok' || record.gameId !== GAME_ID || record.frameMs !== null
+          || typeof record.syncMs !== 'number' || !isFinite(record.syncMs) || record.syncMs < 0
+          || outcomeLogLine.indexOf(MOUNT_LOG_SUCCESS_PREFIX + GAME_ID + ' ') !== 0) {
+          return failureOutcome('WX_WX_SUBPACKAGE_MOUNT_TIMING_INVALID_RESULT', 'withMountTiming returned an inconsistent success outcome', 'mount', logOption);
+        }
+        return outcome;
+      }
+      if (outcomeOk === false && outcomeStatus === 'failed') {
+        var outcomeError = outcome.error;
+        if (outcomeError && typeof outcomeError === 'object' && !Array.isArray(outcomeError)
+          && typeof outcomeError.code === 'string'
+          && typeof outcomeLogLine === 'string' && outcomeLogLine.indexOf(MOUNT_LOG_SUCCESS_PREFIX) !== 0) {
+          return outcome;
+        }
+      }
+      return failureOutcome('WX_WX_SUBPACKAGE_MOUNT_TIMING_INVALID_RESULT', 'withMountTiming returned an unrecognized outcome', 'mount', logOption);
+    } catch (error) {
+      return failureOutcome('WX_WX_SUBPACKAGE_MOUNT_TIMING_INVALID_RESULT', 'reading timing options or outcome threw: ' + errorMessage(error), 'mount', fallbackLog);
+    }
+  }
+  return {
+    gameId: GAME_ID,
+    engine: engine,
+    mount: function (mountFn, overrides) {
+      return runTimedMount(factoryOptions, mountFn, overrides);
+    },
+    createGame: function (gameOptions) {
+      return {
+        gameId: GAME_ID,
+        engine: engine,
+        mount: function (mountFn, overrides) {
+          return runTimedMount(gameOptions, mountFn, overrides);
+        }
+      };
+    }
+  };
+};
+`].join('\n')}\n`;
 }
 
 const AUDIT_ROOT_ABS = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
@@ -1176,7 +1442,12 @@ export function usageText() {
     'closed with an error log and never print an "ok" line or load subpackages;',
     'a non-CommonJS host without require degrades to the legacy probe path with',
     'a skipped line (never an ok line). Without an engine bundle the launcher',
-    'keeps the M288 probe-only path.',
+    'keeps the M288 probe-only path. M444: with an engine bundle the subpackage',
+    'entry games/<id>/game.js exports a timed mount entry (mount / createGame)',
+    'that calls the shared bundle withMountTiming (M431) for gameId, logging the',
+    'syncMs/stage [audit-wx-engine] mount game=<id> ... line to console',
+    '(frameMs stays null, no renderer wired); a missing/abnormal timing API fails',
+    'closed with ok:false and a mount failed line (never a misleading ok line).',
     '',
     'Output layout (default out/wx-build/, gitignored):',
     '  game.json / project.config.json / game.js (main package launcher)',
