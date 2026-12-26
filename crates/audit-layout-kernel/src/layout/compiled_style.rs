@@ -255,25 +255,38 @@ pub(crate) struct FontSignature {
 }
 
 /// 与 split_whitespace + join(" ") 语义一致；输入已规范时借用零分配。
+/// M415: ASCII fast path (normalized inputs borrow without Unicode iterator work);
+/// allocation/Unicode collapse moved to a cold outlined helper.
 #[inline(never)]
 fn fs_trim_collapse_cow(value: &str) -> Cow<'_, str> {
-    let mut words = value.split_whitespace();
-    let Some(first) = words.next() else { return Cow::Borrowed(""); };
-    let base = value.as_ptr() as usize;
-    let start = first.as_ptr() as usize - base;
-    let mut end = start + first.len();
-    let mut contiguous = true;
-    for word in words {
-        let word_start = word.as_ptr() as usize - base;
-        if word_start != end + 1 || value.as_bytes()[end] != b' ' {
-            contiguous = false;
-            break;
+    let bytes = value.as_bytes();
+    if bytes.is_ascii() {
+        let mut start = 0usize;
+        let mut end = bytes.len();
+        while start < end && style::is_ascii_ws(bytes[start]) { start += 1; }
+        while end > start && style::is_ascii_ws(bytes[end - 1]) { end -= 1; }
+        let mut prev_ws = false;
+        let mut normalized = true;
+        let mut i = start;
+        while i < end {
+            if style::is_ascii_ws(bytes[i]) {
+                if prev_ws || bytes[i] != b' ' { normalized = false; break; }
+                prev_ws = true;
+            } else {
+                prev_ws = false;
+            }
+            i += 1;
         }
-        end = word_start + word.len();
+        if normalized {
+            return Cow::Borrowed(&value[start..end]);
+        }
     }
-    if contiguous {
-        return Cow::Borrowed(&value[start..end]);
-    }
+    Cow::Owned(fs_trim_collapse_owned(value))
+}
+
+#[cold]
+#[inline(never)]
+fn fs_trim_collapse_owned(value: &str) -> String {
     let mut out = String::with_capacity(value.len());
     let mut first = true;
     for word in value.split_whitespace() {
@@ -281,7 +294,7 @@ fn fs_trim_collapse_cow(value: &str) -> Cow<'_, str> {
         first = false;
         out.push_str(word);
     }
-    Cow::Owned(out)
+    out
 }
 
 #[inline(never)]
@@ -299,6 +312,7 @@ fn fs_ends_with_ignore_ascii_case(text: &str, suffix: &str) -> bool {
     text.len() >= suffix.len() && text[text.len() - suffix.len()..].eq_ignore_ascii_case(suffix)
 }
 
+#[inline(never)]
 fn fs_is_number(text: &str) -> bool {
     let bytes = text.as_bytes();
     if bytes.is_empty() { return false; }
@@ -321,8 +335,15 @@ fn fs_is_number(text: &str) -> bool {
     i == bytes.len()
 }
 
+#[inline(never)]
 fn fs_parse_number(text: &str) -> Option<f64> {
     if !fs_is_number(text) { return None; }
+    let bytes = text.as_bytes();
+    if bytes.len() <= 15 && bytes.iter().all(|b| b.is_ascii_digit()) {
+        let mut value: u64 = 0;
+        for &b in bytes { value = value * 10 + u64::from(b - b'0'); }
+        return Some(value as f64);
+    }
     text.parse::<f64>().ok().filter(|value| value.is_finite())
 }
 
@@ -331,14 +352,31 @@ fn fs_f32_bits(value: f32) -> u32 {
 }
 
 /// 入参必须已 fs_trim_collapse。
+/// M415: lowercase integer `NNpx` fast path; the arbitrary-number/suffix branch is
+/// outlined cold so its f64/f32 FromStr/dec2flt code is not compiled for the common case.
 fn fs_parse_px(normalized: &str) -> FsPx {
+    let bytes = normalized.as_bytes();
+    if bytes.len() >= 3 && bytes.len() <= 17 && bytes[bytes.len() - 2] == b'p' && bytes[bytes.len() - 1] == b'x' {
+        let number = &bytes[..bytes.len() - 2];
+        if number.len() <= 15 && number.iter().all(|b| b.is_ascii_digit()) {
+            let mut value: u64 = 0;
+            for &b in number { value = value * 10 + u64::from(b - b'0'); }
+            return FsPx::Resolved(fs_f32_bits(value as f32));
+        }
+    }
+    fs_parse_px_slow(normalized)
+}
+
+#[cold]
+#[inline(never)]
+fn fs_parse_px_slow(normalized: &str) -> FsPx {
     if normalized.is_empty() { return FsPx::Raw(String::new()); }
     let bytes = normalized.as_bytes();
     let has_px_suffix = bytes.len() >= 2
         && (bytes[bytes.len() - 2] == b'p' || bytes[bytes.len() - 2] == b'P')
         && (bytes[bytes.len() - 1] == b'x' || bytes[bytes.len() - 1] == b'X');
     let number_part = if has_px_suffix {
-        let prefix = normalized[..normalized.len() - 2].trim();
+        let prefix = style::trim_ws(&normalized[..normalized.len() - 2]);
         if fs_is_number(prefix) { Some(prefix) } else { None }
     } else if fs_is_number(normalized) {
         Some(normalized)
@@ -707,8 +745,8 @@ fn key_value_string(key: &str, value: &str) -> String {
     out
 }
 
+/// M415: keep the compact UTF-16 loop; \uXXXX escape emission is outlined cold.
 fn fs_push_quote(out: &mut String, text: &str) {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
     out.push('"');
     for unit in text.encode_utf16() {
         if unit == 0x22 {
@@ -718,14 +756,21 @@ fn fs_push_quote(out: &mut String, text: &str) {
         } else if (0x20..=0x7e).contains(&unit) {
             out.push(unit as u8 as char);
         } else {
-            out.push_str("\\u");
-            out.push(HEX[((unit >> 12) & 0xF) as usize] as char);
-            out.push(HEX[((unit >> 8) & 0xF) as usize] as char);
-            out.push(HEX[((unit >> 4) & 0xF) as usize] as char);
-            out.push(HEX[(unit & 0xF) as usize] as char);
+            fs_push_quote_escaped_unit(out, unit);
         }
     }
     out.push('"');
+}
+
+#[cold]
+#[inline(never)]
+fn fs_push_quote_escaped_unit(out: &mut String, unit: u16) {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    out.push_str("\\u");
+    out.push(HEX[((unit >> 12) & 0xF) as usize] as char);
+    out.push(HEX[((unit >> 8) & 0xF) as usize] as char);
+    out.push(HEX[((unit >> 4) & 0xF) as usize] as char);
+    out.push(HEX[(unit & 0xF) as usize] as char);
 }
 
 #[inline(never)]
@@ -1036,7 +1081,128 @@ fn fs_font_unresolved_names(mask: u32) -> Vec<String> {
     unresolved
 }
 
+#[inline(never)]
 fn compile_font_signature(style: &CompiledStyle) -> FontSignature {
+    if !style.has_extra_keys && font_signature_is_default_shaped(style) {
+        return compile_default_font_signature(style);
+    }
+    compile_font_signature_general(style)
+}
+
+/// All non-size font inputs are absent/default and there are no extra keys: the signature can
+/// be built from the static default template instead of parsing the 10 optional font properties.
+#[inline]
+fn font_field_empty_or_normal(style: &CompiledStyle, field: Field) -> bool {
+    match style.fields[field as usize] {
+        None => true,
+        Some(span) => style.arena_slice(span).eq_ignore_ascii_case("normal"),
+    }
+}
+
+#[inline]
+fn font_signature_is_default_shaped(style: &CompiledStyle) -> bool {
+    style.fields[Field::FontFamily as usize].is_none()
+        && style.fields[Field::FontWeight as usize].is_none()
+        && font_field_empty_or_normal(style, Field::FontStyle)
+        && style.fields[Field::FontStretch as usize].is_none()
+        && font_field_empty_or_normal(style, Field::LetterSpacing)
+        && font_field_empty_or_normal(style, Field::WordSpacing)
+        && style.fields[Field::TextTransform as usize].is_none()
+        && font_field_empty_or_normal(style, Field::FontVariantNumeric)
+        && font_field_empty_or_normal(style, Field::FontFeatureSettings)
+        && style.fields[Field::FontKerning as usize].is_none()
+        && style.fields[Field::Direction as usize].is_none()
+}
+
+/// Sorted uint decimal formatting for the fixed template's numeric fields (avoids pulling the
+/// full font key helpers into the touched set for the default-shape path).
+#[inline]
+fn push_u32_decimal(out: &mut String, mut value: u32) {
+    let mut buffer = [0u8; 10];
+    let mut len = 0usize;
+    loop {
+        buffer[len] = b'0' + (value % 10) as u8;
+        len += 1;
+        value /= 10;
+        if value == 0 { break; }
+    }
+    while len > 0 {
+        len -= 1;
+        out.push(buffer[len] as char);
+    }
+}
+
+fn compile_default_font_signature(style: &CompiledStyle) -> FontSignature {
+    let raw_size = style.get(Field::FontSize);
+    let size_field = if raw_size.is_empty() {
+        FsField::Value(fs_f32_bits(16.0))
+    } else {
+        let size_raw_input = if raw_size.is_ascii() && !raw_size.bytes().any(style::is_ascii_ws) {
+            Cow::Borrowed(raw_size)
+        } else {
+            fs_trim_collapse_cow(raw_size)
+        };
+        if size_raw_input.is_empty() {
+            FsField::Value(fs_f32_bits(16.0))
+        } else {
+            match fs_parse_px(size_raw_input.as_ref()) {
+                FsPx::Resolved(bits) => FsField::Value(bits),
+                FsPx::Raw(raw) => FsField::Raw(raw),
+            }
+        }
+    };
+    let mut key = String::with_capacity(160);
+    key.push_str("[\"L2FS1\",[\"sans-serif\"],");
+    match size_field {
+        FsField::Value(bits) => {
+            key.push_str("[\"px\",");
+            push_u32_decimal(&mut key, bits);
+            key.push(']');
+        }
+        FsField::Raw(ref raw) => fs_push_raw_pair(&mut key, raw),
+    }
+    key.push_str(",[\"w\",400],[\"n\"],[\"pct\",1120403456],[\"px\",0],[\"px\",0],\"none\",[],[\"entries\"],\"auto\",\"ltr\",[],[]]");
+    let (size_bits, size_raw) = match size_field {
+        FsField::Value(bits) => (Some(bits), String::new()),
+        FsField::Raw(raw) => (None, raw),
+    };
+    let unresolved = if size_bits.is_none() { fs_font_unresolved_names(FS_UNRESOLVED_SIZE) } else { Vec::new() };
+    FontSignature {
+        family: Rc::new(vec![String::from("sans-serif")]),
+        size_bits,
+        size_raw,
+        weight: Some(400),
+        weight_raw: String::new(),
+        style_kind: 0,
+        style_angle_bits: None,
+        style_raw: String::new(),
+        stretch_bits: Some(fs_f32_bits(100.0)),
+        stretch_raw: String::new(),
+        letter_spacing_bits: Some(0),
+        letter_spacing_raw: String::new(),
+        word_spacing_bits: Some(0),
+        word_spacing_raw: String::new(),
+        text_transform: "none".to_string(),
+        text_transform_raw: String::new(),
+        variant_numeric: Vec::new(),
+        variant_numeric_raw: String::new(),
+        feature_entries: Vec::new(),
+        feature_raw: String::new(),
+        kerning: "auto".to_string(),
+        kerning_raw: String::new(),
+        direction: "ltr".to_string(),
+        direction_raw: String::new(),
+        extra: Vec::new(),
+        optional: Vec::new(),
+        unresolved,
+        unsupported: Vec::new(),
+        key: key.into_bytes(),
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn compile_font_signature_general(style: &CompiledStyle) -> FontSignature {
     let raw_family = style.get(Field::FontFamily);
     let family = if raw_family.is_empty() {
         Rc::new(vec![String::from("sans-serif")])
@@ -1292,10 +1458,41 @@ const LF_HAS_ASPECT_RATIO: u32 = 1 << 24;
 const LF_MULTICOL_RAW: u32 = 1 << 25;
 
 #[inline]
-fn overflow_axis_visible_raw(primary: &str, fallback: &str) -> bool {
-    let chosen = if primary.trim().is_empty() { fallback } else { primary };
-    let token = chosen.split_whitespace().next().unwrap_or("visible");
+fn position_layout_flags(position: &str) -> u32 {
+    match position {
+        "static" | "" => 0,
+        "fixed" => LF_OUT_OF_FLOW | LF_FIXED | LF_POSITIONED | LF_BFC_STYLE,
+        "absolute" => LF_OUT_OF_FLOW | LF_POSITIONED | LF_BFC_STYLE,
+        _ => LF_POSITIONED,
+    }
+}
+
+#[inline]
+fn first_token_is_visible(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    if bytes.is_ascii() {
+        let mut start = 0usize;
+        while start < bytes.len() && style::is_ascii_ws(bytes[start]) { start += 1; }
+        let mut end = start;
+        while end < bytes.len() && !style::is_ascii_ws(bytes[end]) { end += 1; }
+        if end == start { return true; }
+        &text[start..end] == "visible"
+    } else {
+        first_token_is_visible_unicode(text)
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn first_token_is_visible_unicode(text: &str) -> bool {
+    let token = text.split_whitespace().next().unwrap_or("visible");
     token.is_empty() || token == "visible"
+}
+
+#[inline]
+fn overflow_axis_visible_raw(primary: &str, fallback: &str) -> bool {
+    let chosen = if style::trim_ws(primary).is_empty() { fallback } else { primary };
+    first_token_is_visible(chosen)
 }
 
 #[inline(never)]
@@ -1369,12 +1566,11 @@ fn field_span_from_value(arena: &str, value: &StyleRaw) -> Option<StyleSpan> {
     let StyleRaw::Span(start, len) = value else { return None; };
     let start = *start as usize;
     let text = &arena[start..start + *len as usize];
-    let trimmed_start = text.trim_start();
-    let lead = text.len() - trimmed_start.len();
-    let trimmed = trimmed_start.trim_end();
+    let trimmed = style::trim_ws(text);
     if trimmed.is_empty() {
         None
     } else {
+        let lead = trimmed.as_ptr() as usize - text.as_ptr() as usize;
         Some(StyleSpan { start: start as u32 + lead as u32, len: trimmed.len() as u32 })
     }
 }
@@ -1422,11 +1618,18 @@ impl PartialEq for CompiledStyle {
 
 #[inline(never)]
 fn typed_entries_with_extras(
-    arena: &str,
+    arena: &mut String,
     fields: Vec<(u16, StyleRaw)>,
     mut extras: Vec<(StyleKey, StyleRaw)>,
     field_spans: &mut [Option<StyleSpan>; FIELD_COUNT],
 ) -> Vec<(StyleKey, StyleRaw)> {
+    for (_, value) in extras.iter_mut() {
+        if let StyleRaw::Str(text) = value {
+            let start = arena.len() as u32;
+            arena.push_str(text);
+            *value = StyleRaw::Span(start, text.len() as u32);
+        }
+    }
     let mut raw_pairs: Vec<(StyleKey, StyleRaw)> = Vec::with_capacity(fields.len() + extras.len());
     for (index, value) in fields {
         let idx = index as usize;
@@ -1529,15 +1732,8 @@ impl CompiledStyle {
     /// typed 快路径：解码头保证已知字段按 Field 下标严格递增且无重复、extra 唯一且非字段键。
     /// 无 extra 时按静态 FIELD_SORT_ORDER 把字段值直接排入字典序位置，零比较、零排序；
     /// 有 extra 时按 key 排序合并（协议保证键唯一，无需去重）。
-    pub(crate) fn from_typed_entries(mut arena: String, fields: Vec<(u16, StyleRaw)>, mut extras: Vec<(StyleKey, StyleRaw)>) -> Self {
+    pub(crate) fn from_typed_entries(mut arena: String, fields: Vec<(u16, StyleRaw)>, extras: Vec<(StyleKey, StyleRaw)>) -> Self {
         debug_assert!(fields.iter().all(|(_, value)| !matches!(value, StyleRaw::Str(_))));
-        for (_, value) in extras.iter_mut() {
-            if let StyleRaw::Str(text) = value {
-                let start = arena.len() as u32;
-                arena.push_str(text);
-                *value = StyleRaw::Span(start, text.len() as u32);
-            }
-        }
         let has_extra_keys = !extras.is_empty();
         let mut field_spans: [Option<StyleSpan>; FIELD_COUNT] = [None; FIELD_COUNT];
         let raw_pairs: Vec<(StyleKey, StyleRaw)> = if extras.is_empty() {
@@ -1556,7 +1752,7 @@ impl CompiledStyle {
             }
             raw_pairs
         } else {
-            typed_entries_with_extras(&arena, fields, extras, &mut field_spans)
+            typed_entries_with_extras(&mut arena, fields, extras, &mut field_spans)
         };
         Self::from_fields_and_raw(arena, field_spans, raw_pairs, has_extra_keys)
     }
@@ -1656,9 +1852,10 @@ impl CompiledStyle {
         let ch_width = if ch_raw.is_empty() { 0.0 } else { fs_ch_width_slow(ch_raw) };
         self.ch_width = ch_width;
         let lh = self.get(Field::LineHeight);
+        let lh_cached = cached_length(lh);
         self.lengths = StyleLengths {
-            line_height: cached_length(lh),
-            line_height_kind: line_height_kind(lh),
+            line_height: lh_cached,
+            line_height_kind: line_height_kind(lh, lh_cached),
             width: cached_length(self.get(Field::Width)),
             height: cached_length(self.get(Field::Height)),
             min_width: cached_length(self.get(Field::MinWidth)),
@@ -1701,27 +1898,19 @@ impl CompiledStyle {
             self.font_signature = Some(Rc::new(signature));
         }
         self.layout_flags = self.compute_layout_flags();
-        self.text_align_kind = self.compute_text_align_kind();
+        self.text_align_kind = normalized_text_align_kind(
+            self.field_keyword(Field::TextAlign, "start"),
+            (self.layout_flags & LF_RTL) != 0,
+        );
     }
 
-    fn compute_text_align_kind(&self) -> u8 {
-        let rtl = self.get(Field::Direction) == "rtl";
-        normalized_text_align_kind(self.field_keyword(Field::TextAlign, "start"), rtl)
-    }
-
-    fn compute_layout_flags(&self) -> u32 {
-        let display = self.display();
-        let position = self.position();
-        let overflow = self.field_keyword(Field::Overflow, "visible");
-        let float_value = self.field_keyword(Field::Float, "none");
-        let mut flags = if display == "block" { 0 } else { display_layout_flags(display) };
-        if matches!(position, "absolute" | "fixed") { flags |= LF_OUT_OF_FLOW; }
-        if position == "fixed" { flags |= LF_FIXED; }
-        if position != "static" { flags |= LF_POSITIONED; }
-        if overflow != "visible" || float_value != "none" || matches!(position, "absolute" | "fixed") {
-            flags |= LF_BFC_STYLE;
+    #[cold]
+    #[inline(never)]
+    fn extended_layout_flags(&self) -> u32 {
+        let mut flags = 0u32;
+        if self.has_extra_keys || self.fields[Field::OverflowX as usize].is_some() {
+            flags |= self.overflow_axis_flags();
         }
-        if self.field_keyword(Field::BoxSizing, "content-box") == "border-box" { flags |= LF_BOX_SIZING_BORDER_BOX; }
         if self.fields[Field::MarginTop as usize].is_some()
             || self.fields[Field::MarginRight as usize].is_some()
             || self.fields[Field::MarginBottom as usize].is_some()
@@ -1729,18 +1918,6 @@ impl CompiledStyle {
         {
             flags |= self.margin_auto_flags();
         }
-        let overflow = self.get(Field::Overflow);
-        if !self.has_extra_keys && self.fields[Field::OverflowX as usize].is_none() {
-            if overflow_axis_visible_raw("", overflow) {
-                flags |= LF_OVERFLOW_X_VISIBLE | LF_OVERFLOW_Y_VISIBLE;
-            }
-        } else {
-            flags |= self.overflow_axis_flags();
-        }
-        let white_space = self.field_keyword(Field::WhiteSpace, "normal");
-        if style::contains_sub(white_space, "pre") { flags |= LF_WHITE_SPACE_PRE; }
-        if style::contains_sub(white_space, "nowrap") || white_space == "pre" { flags |= LF_WHITE_SPACE_NOWRAP; }
-        if self.get(Field::Direction) == "rtl" { flags |= LF_RTL; }
         if self.fields[Field::ContainerType as usize].is_some() {
             flags |= container_layout_flags(self.get(Field::ContainerType));
         }
@@ -1755,6 +1932,47 @@ impl CompiledStyle {
         {
             flags |= LF_MULTICOL_RAW;
         }
+        flags
+    }
+
+    fn compute_layout_flags(&self) -> u32 {
+        let display = self.display();
+        let position = self.position();
+        let overflow = self.field_keyword(Field::Overflow, "visible");
+        let float_value = self.field_keyword(Field::Float, "none");
+        let mut flags = if display == "block" { 0 } else { display_layout_flags(display) };
+        flags |= position_layout_flags(position);
+        if overflow != "visible" || float_value != "none" { flags |= LF_BFC_STYLE; }
+        if self.get(Field::BoxSizing) == "border-box" { flags |= LF_BOX_SIZING_BORDER_BOX; }
+        let overflow_axis_slow = self.has_extra_keys || self.fields[Field::OverflowX as usize].is_some();
+        if !overflow_axis_slow && first_token_is_visible(overflow) {
+            flags |= LF_OVERFLOW_X_VISIBLE | LF_OVERFLOW_Y_VISIBLE;
+        }
+        if overflow_axis_slow
+            || self.fields[Field::MarginTop as usize].is_some()
+            || self.fields[Field::MarginRight as usize].is_some()
+            || self.fields[Field::MarginBottom as usize].is_some()
+            || self.fields[Field::MarginLeft as usize].is_some()
+            || self.fields[Field::ContainerType as usize].is_some()
+            || self.fields[Field::AspectRatio as usize].is_some()
+            || (crate::layout::WASM_BODY6_FAST
+                && (self.fields[Field::ColumnCount as usize].is_some()
+                    || self.fields[Field::ColumnWidth as usize].is_some()
+                    || self.fields[Field::Columns as usize].is_some()))
+        {
+            flags |= self.extended_layout_flags();
+        }
+        let white_space = self.field_keyword(Field::WhiteSpace, "normal");
+        match white_space {
+            "normal" => {}
+            "pre" => flags |= LF_WHITE_SPACE_PRE | LF_WHITE_SPACE_NOWRAP,
+            "nowrap" => flags |= LF_WHITE_SPACE_NOWRAP,
+            other => {
+                if style::contains_sub(other, "pre") { flags |= LF_WHITE_SPACE_PRE; }
+                if style::contains_sub(other, "nowrap") || other == "pre" { flags |= LF_WHITE_SPACE_NOWRAP; }
+            }
+        }
+        if self.get(Field::Direction) == "rtl" { flags |= LF_RTL; }
         flags
     }
 

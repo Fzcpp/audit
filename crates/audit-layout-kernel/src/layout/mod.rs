@@ -227,16 +227,21 @@ enum LineHeightKind {
     Dynamic,
 }
 
-fn line_height_kind(raw: &str) -> LineHeightKind {
+fn line_height_kind(raw: &str, cached: CachedLength) -> LineHeightKind {
     if raw.is_empty() || raw == "normal" {
         return LineHeightKind::Normal;
     }
-    if let Ok(factor) = raw.parse::<f32>() {
-        if factor > 0.0 && factor < 4.0 {
-            return LineHeightKind::Factor(factor);
+    // A bare numeric line-height only contains ASCII digits/sign/dot/exponent; gating the
+    // f32::from_str attempt avoids compiling/linking the float parser for unit lengths (20px).
+    let bytes = raw.as_bytes();
+    if bytes.iter().all(|b| b.is_ascii_digit() || matches!(b, b'.' | b'+' | b'-' | b'e' | b'E')) {
+        if let Ok(factor) = raw.parse::<f32>() {
+            if factor > 0.0 && factor < 4.0 {
+                return LineHeightKind::Factor(factor);
+            }
         }
     }
-    match cached_length(raw) {
+    match cached {
         // line-height: 0 is a real zero-height line box, not a missing value.
         CachedLength::Known(Some(value)) => LineHeightKind::Absolute(value),
         CachedLength::Known(None) => LineHeightKind::Dynamic,

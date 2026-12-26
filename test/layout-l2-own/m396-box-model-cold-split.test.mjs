@@ -3,7 +3,8 @@
 // the M383 baseline artifact (523,029 B / sha256 c5b58d46...8905). Fixture hashes and
 // rects below were captured from that base artifact before this change; every test
 // passes on both the base and M396 wasm. The artifact pin test tracks the current
-// committed artifact (M408 supersedes the M396 519,216 B / 5cd5d932...b774 artifact),
+// committed artifact (M415 supersedes the M396 519,216 B / 5cd5d932...b774 and M408
+// 520,139 B / 3d78f8f8...6427 artifacts),
 // because the test reads the single committed crates/audit-layout-kernel/dist wasm.
 import test from 'node:test';
 import assert from 'node:assert/strict';
@@ -28,8 +29,8 @@ import {
 
 const FONT = makeFixedTextProvider({ advance: 10, spaceAdvance: 8, lineHeight: 20 });
 const M396_SHA = '5cd5d9329b102a43caadc1c68acdba3a433ddbd6d8883c19f4f32ced5817b774';
-const M408_SIZE = 520139;
-const M408_SHA = '3d78f8f857046ab132ea5ced208a98df832663e1ae545409a1507b9a67406427';
+const M415_SIZE = 525973;
+const M415_SHA = 'ca7b037ceca2ab8330c0b81d2c4d7e79bffc5e4c2f14bba6cc3f0fa304da57a2';
 const MOUNT_HASH = '0447520213ffe4a3319103c83b0b8e377a354d29f2e8240f45baa1dd1829c256';
 const DELTA1_HASH = '7216fe932bf26f575e73cdb1ec1e54d9be9d010b69216f5366f1172f8c3769c3';
 const DELTA2_HASH = '263388b7579c78f860adbf7955730d517332e19368428233e3c27b4ee4139ff4';
@@ -231,12 +232,12 @@ function makePctTree() {
   };
 }
 
-test('M396/M408 artifact pin: current cold-branch split wasm matches M408, 0 imports / 23 exports', () => {
+test('M396/M415 artifact pin: current cold-branch split wasm matches M415, 0 imports / 23 exports', () => {
   const bytes = readOwnWasm();
-  assert.equal(bytes.byteLength, M408_SIZE, `audit_layout_kernel.wasm size expected ${M408_SIZE}, got ${bytes.byteLength}`);
+  assert.equal(bytes.byteLength, M415_SIZE, `audit_layout_kernel.wasm size expected ${M415_SIZE}, got ${bytes.byteLength}`);
   assert.ok(bytes.byteLength <= 584723, `wasm size budget 584723 exceeded: ${bytes.byteLength}`);
   const sha = createHash('sha256').update(bytes).digest('hex');
-  assert.equal(sha, M408_SHA, 'wasm sha256 matches M408 artifact');
+  assert.equal(sha, M415_SHA, 'wasm sha256 matches M415 artifact');
   assert.notEqual(sha, M396_SHA);
   const mod = new WebAssembly.Module(bytes);
   assert.equal(WebAssembly.Module.imports(mod).length, 0, 'wasm has 0 external imports');
