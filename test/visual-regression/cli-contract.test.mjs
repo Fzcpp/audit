@@ -148,7 +148,7 @@ test('M494 K6 schema 与阈值导出常量钉住（报告 schema、初始阈值�
   assert.equal(DEFAULT_GATE_THRESHOLDS.paintRatioMax, 0.08);
   assert.equal(DEFAULT_GATE_THRESHOLDS.blobMaxPixels, 2500);
   assert.equal(DEFAULT_GATE_THRESHOLDS.pixelAbsDiffThreshold, 16);
-  assert.equal(DEFAULT_GATE_THRESHOLDS.comparableAreaMinRatio, 0.15);
+  assert.equal(DEFAULT_GATE_THRESHOLDS.comparableAreaMinRatio, 0.5);
   assert.equal(DEFAULT_GATE_THRESHOLDS.overlapRatioMin, 0.25);
   assert.equal(Object.isFrozen(DEFAULT_GATE_THRESHOLDS), true, '阈值常量须冻结，防运行时篡改放宽');
 });

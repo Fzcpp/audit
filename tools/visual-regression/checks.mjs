@@ -14,8 +14,11 @@
  *     后长度>=2 且非纯数字、并且在原版可见文本与原版全文 innerText 中都不出现
  *     的字符串——直接拦截（label/value/cost 这类英文占位符不放过）；
  *  3. textOverlaps：不同文本框两两相交，交叠比 > 0.25 且中心距 > 较小框高*0.35；
- *  4. 掩码像素差：canvas 区域与浮标区置为跳过，其余逐像素 abs RGB 差 > 16 计 diff，
- *     paintRatio = diff / 非掩码总数，再算最大 4 邻域连通块 blobMax。
+ *     任一矩形项带 occluded:true（中心被无关不透明覆盖层遮挡，像素不在屏重叠）跳过该对；
+ *  4. 掩码像素差：原游戏 canvas 与 #floaters/.floater 在截图前临时 visibility:hidden
+ *     （截完恢复），像素差仅跳过传入 maskRects（CLI 只传 #audit-ui-badge 实际 rect），
+ *     其余逐像素 abs RGB 差 > 16 计 diff，paintRatio = diff / 非掩码总数，再算最大
+ *     4 邻域连通块 blobMax；非掩码面积占比 comparableRatio 必须 >= 0.5（MIN_COMPARABLE_AREA_RATIO）。
  *
  * 阈值策略（DEFAULT_GATE_THRESHOLDS）：初版阈值，合并前可按实测基线收紧；
  * resolveGateThresholds 只允许收紧（取 min），绝不允许调用方放宽。
@@ -23,11 +26,14 @@
 
 export const GATE_SCHEMA = 'audit-main-screen-visual-gate/1';
 
+// 可比像素面积硬下限：任何掩码遮住超过一半视口都判 fail，杜绝全屏 canvas 掩码空门假绿。
+export const MIN_COMPARABLE_AREA_RATIO = 0.5;
+
 export const DEFAULT_GATE_THRESHOLDS = Object.freeze({
   // 原版应覆盖文本 → Audit renderedText 命中率下限（理想 1.0）。
   recallMin: 0.98,
-  // UI 掩码后剩余可比对面积占整屏下限：低则 warn（3D 画布占比过大时像素比对可信度低）。
-  comparableAreaMinRatio: 0.15,
+  // 掩码后剩余可比对面积占整屏下限（硬条件，只准收紧；硬地板见 MIN_COMPARABLE_AREA_RATIO）。
+  comparableAreaMinRatio: MIN_COMPARABLE_AREA_RATIO,
   // 掩码外像素差异占比上限（初始阈值，随基线收敛再收紧）。
   paintRatioMax: 0.08,
   // 最大连通差异块像素数上限（初始阈值，随基线收敛再收紧）。
@@ -266,6 +272,7 @@ export function countTextOverlaps(renderedTexts, options = {}) {
     const a = items[i];
     for (let j = i + 1; j < items.length; j += 1) {
       const b = items[j];
+      if (a.item.occluded === true || b.item.occluded === true) continue;
       const inter = rectIntersection(a.rect, b.rect);
       if (inter <= 0) continue;
       const areaA = a.rect.w * a.rect.h;
@@ -357,9 +364,10 @@ export function computeMaxBlob(diffGrid, width, height) {
  * original/audit：{width, height, data(RGBA8)}，尺寸须一致（不一致抛错，CLI 判该 case fail-closed）；
  * maskRects：[{x,y,w,h}]（任意像素坐标 rect，canvas 区域 + 右下角浮标区在 CLI 层拼入）；
  * pixelThreshold：任一 RGB 通道 abs 差 > threshold 记差异像素。
- * 返回 { paintDiffPixels, comparedPixels, maskedPixels, paintRatio, blobMax,
- *        comparableAreaRatio, width, height, diffMask }——diffMask 为
- * Uint8Array(width*height)：1=非掩码差异像素，供 CLI 画 diff-mask.png。
+ * 返回 { paintDiffPixels, totalPixels, comparedPixels, comparablePixels, maskedPixels,
+ *        paintRatio, blobMax, comparableRatio, comparableAreaRatio, width, height, diffMask }
+ * ——diffMask 为 Uint8Array(width*height)：1=非掩码差异像素，供 CLI 画 diff-mask.png；
+ * comparablePixels/comparableRatio 与 comparedPixels/comparableAreaRatio 同值（别名并存兼容旧调用方）。
  */
 export function computeMaskedPaintDiff(original, audit, maskRects, options = {}) {
   const threshold = typeof options.pixelThreshold === 'number' ? options.pixelThreshold : DEFAULT_GATE_THRESHOLDS.pixelAbsDiffThreshold;
@@ -386,15 +394,19 @@ export function computeMaskedPaintDiff(original, audit, maskRects, options = {})
     }
   }
   const comparedPixels = total - maskedPixels;
+  const comparableRatio = total > 0 ? comparedPixels / total : 0;
   return {
     width,
     height,
+    totalPixels: total,
     paintDiffPixels,
     comparedPixels,
+    comparablePixels: comparedPixels,
     maskedPixels,
     paintRatio: comparedPixels > 0 ? paintDiffPixels / comparedPixels : 0,
     blobMax: computeMaxBlob(diffMask, width, height),
-    comparableAreaRatio: total > 0 ? comparedPixels / total : 0,
+    comparableRatio,
+    comparableAreaRatio: comparableRatio,
     diffMask,
     pixelThreshold: threshold,
   };
@@ -403,12 +415,113 @@ export function computeMaskedPaintDiff(original, audit, maskRects, options = {})
 /**
  * 单 case 硬门评估（fail-closed：任一指标缺失/非有限数直接判失败并写 reasons）。
  * metrics：{ recall, fabricatedTexts:[], textOverlapCount, paintRatio, blobMax,
- *            comparableAreaRatio, degradedSnapshot?, bootError?, pageErrorsAfterClick? }
+ *            comparableRatio?/comparableAreaRatio, degradedSnapshot?, bootError?, pageErrorsAfterClick? }
  * options.thresholds：已 resolve 的阈值（默认 DEFAULT_GATE_THRESHOLDS）；
  * options.allowDegradedSnapshot：显式允许降级快照通过文本硬检查（默认 false，
  *   degradedSnapshot=true 时三项文本检查标 unverified 且默认判 fail，见 CONTRACT.md）。
- * 返回 { pass, reasons:[], unverified:[], checks:{recallPass, fabricatedPass, overlapPass, paintPass, blobPass, degraded} }。
+ * 可比面积硬门：comparableRatio（兼容 comparableAreaRatio）缺失或非有限数 fail-closed；
+ * 低于 MIN_COMPARABLE_AREA_RATIO(0.5) 一律 fail（防全屏掩码空门），调用方传更低阈值也不能放宽到 0.5 以下。
+ * 返回 { pass, reasons:[], unverified:[], checks:{recallPass, fabricatedPass, overlapPass, areaPass, paintPass, blobPass, degraded} }。
  */
+function regionLumStats(img, rect) {
+  const W = img.width;
+  const H = img.height;
+  const data = img.data;
+  if (!data || !(W > 0) || !(H > 0)) return null;
+  const x0 = Math.max(0, Math.floor(rect[0]));
+  const y0 = Math.max(0, Math.floor(rect[1]));
+  const x1 = Math.min(W, Math.ceil(rect[0] + rect[2]));
+  const y1 = Math.min(H, Math.ceil(rect[1] + rect[3]));
+  if (x1 <= x0 || y1 <= y0) return null;
+  const lums = [];
+  let sum = 0;
+  for (let y = y0; y < y1; y += 1) {
+    for (let x = x0; x < x1; x += 1) {
+      const i = (y * W + x) * 4;
+      const lum = 0.299 * (data[i] || 0) + 0.587 * (data[i + 1] || 0) + 0.114 * (data[i + 2] || 0);
+      lums.push(lum);
+      sum += lum;
+    }
+  }
+  const n = lums.length;
+  if (n === 0) return null;
+  lums.sort((a, b) => a - b);
+  const mean = sum / n;
+  let sq = 0;
+  for (const l of lums) sq += (l - mean) * (l - mean);
+  const stdDev = Math.sqrt(sq / n);
+  const quantile = (q) => lums[Math.min(n - 1, Math.max(0, Math.floor(q * (n - 1))))];
+  const p10 = quantile(0.1);
+  const p90 = quantile(0.9);
+  const median = quantile(0.5);
+  let devCount = 0;
+  for (const l of lums) if (Math.abs(l - median) > 40) devCount += 1;
+  return { spread: p90 - p10, stdDev, median, devCount, mean };
+}
+
+export function findFlatTextRegions(sourceTexts, origImg, auditImg, options = {}) {
+  const list = Array.isArray(sourceTexts) ? sourceTexts : [];
+  const minOrigSpread = typeof options.minOrigSpread === 'number' ? options.minOrigSpread : 60;
+  const minOrigStrokePixels = typeof options.minOrigStrokePixels === 'number' ? options.minOrigStrokePixels : 12;
+  const maxAuditSpread = typeof options.maxAuditSpread === 'number' ? options.maxAuditSpread : 18;
+  const maxAuditStdDev = typeof options.maxAuditStdDev === 'number' ? options.maxAuditStdDev : 4.0;
+  const out = [];
+  if (!origImg || !auditImg) return out;
+  for (const item of list) {
+    const r = item && Array.isArray(item.rect) ? item.rect : null;
+    if (!r || r.length < 4) continue;
+    if (!(r[2] >= 8 && r[3] >= 8) || r[2] * r[3] > 40000) continue;
+    if (!r.slice(0, 4).every((v) => typeof v === 'number' && Number.isFinite(v))) continue;
+    const orig = regionLumStats(origImg, r);
+    if (!orig) continue;
+    if (!(orig.spread >= minOrigSpread && orig.devCount >= minOrigStrokePixels)) continue;
+    const audit = regionLumStats(auditImg, r);
+    if (!audit) continue;
+    if (audit.spread < Math.min(maxAuditSpread, orig.spread * 0.2) && audit.stdDev < maxAuditStdDev) {
+      out.push({
+        text: item.text,
+        rect: item.rect,
+        origSpread: Math.round(orig.spread * 100) / 100,
+        auditSpread: Math.round(audit.spread * 100) / 100,
+        auditStdDev: Math.round(audit.stdDev * 100) / 100,
+      });
+    }
+  }
+  return out;
+}
+
+export function countDuplicateRenderedTexts(renderedTexts, options = {}) {
+  const ratioMin = typeof options.ratioMin === 'number' ? options.ratioMin : 0.8;
+  const maxSamples = typeof options.maxSamples === 'number' && options.maxSamples > 0 ? options.maxSamples : 5;
+  const items = [];
+  for (const item of Array.isArray(renderedTexts) ? renderedTexts : []) {
+    if (!item || item.occluded === true) continue;
+    const text = normalizeText(item.text);
+    if (!text || text.length < 2) continue;
+    const r = rectOf(item);
+    if (!r || !(r.w > 0 && r.h > 0)) continue;
+    items.push({ item, text, rect: r });
+  }
+  let duplicateCount = 0;
+  const samples = [];
+  for (let i = 0; i < items.length; i += 1) {
+    const a = items[i];
+    for (let j = i + 1; j < items.length; j += 1) {
+      const b = items[j];
+      if (a.text !== b.text) continue;
+      const inter = rectIntersection(a.rect, b.rect);
+      if (inter <= 0) continue;
+      const minArea = Math.min(a.rect.w * a.rect.h, b.rect.w * b.rect.h);
+      if (minArea <= 0) continue;
+      if (inter / minArea >= ratioMin) {
+        duplicateCount += 1;
+        if (samples.length < maxSamples) samples.push(a.text);
+      }
+    }
+  }
+  return { duplicateCount, samples };
+}
+
 export function evaluateCaseGate(metrics, options = {}) {
   const thresholds = options.thresholds && typeof options.thresholds === 'object'
     ? { ...DEFAULT_GATE_THRESHOLDS, ...options.thresholds }
@@ -420,9 +533,13 @@ export function evaluateCaseGate(metrics, options = {}) {
     recallPass: false,
     fabricatedPass: false,
     overlapPass: false,
+    areaPass: false,
     paintPass: false,
     blobPass: false,
     degraded: false,
+    textInkPass: true,
+    duplicateTextPass: true,
+    badgePass: true,
   };
   if (!metrics || typeof metrics !== 'object') {
     return { pass: false, reasons: ['metrics 缺失，fail-closed'], unverified, checks };
@@ -467,6 +584,22 @@ export function evaluateCaseGate(metrics, options = {}) {
     checks.fabricatedPass = false;
     checks.overlapPass = false;
   }
+  // comparable area（硬地板 0.5，防全屏掩码空门）
+  const areaRatio = finite(metrics.comparableRatio)
+    ? metrics.comparableRatio
+    : (finite(metrics.comparableAreaRatio) ? metrics.comparableAreaRatio : null);
+  const minAreaRatio = finite(thresholds.comparableAreaMinRatio)
+    ? Math.max(MIN_COMPARABLE_AREA_RATIO, thresholds.comparableAreaMinRatio)
+    : MIN_COMPARABLE_AREA_RATIO;
+  if (!finite(areaRatio)) {
+    reasons.push('可比像素面积占比（comparableRatio/comparableAreaRatio）缺失/非有限数，fail-closed');
+  } else if (areaRatio < MIN_COMPARABLE_AREA_RATIO) {
+    reasons.push(`可比像素面积占比 < 0.5（疑似全屏掩码空门）：实测 ${areaRatio}，要求 >= ${minAreaRatio}`);
+  } else if (areaRatio + 1e-9 < minAreaRatio) {
+    reasons.push(`可比像素面积占比 ${areaRatio} < ${minAreaRatio}`);
+  } else {
+    checks.areaPass = true;
+  }
   // paint
   if (!finite(metrics.paintRatio)) {
     reasons.push('paintRatio 缺失/非有限数，fail-closed');
@@ -483,13 +616,32 @@ export function evaluateCaseGate(metrics, options = {}) {
   } else {
     checks.blobPass = true;
   }
+  checks.textInkPass = (typeof metrics.flatTextCount !== 'number' || metrics.flatTextCount === 0);
+  if (!checks.textInkPass) {
+    const samples = Array.isArray(metrics.flatTextSamples)
+      ? metrics.flatTextSamples.slice(0, 3).map((s) => JSON.stringify(s && s.text)).join(', ')
+      : '';
+    reasons.push(`可见文字墨迹丢失（区域被纯色覆盖，疑似被背景盒盖死）${metrics.flatTextCount} 处: ${samples}`);
+  }
+  checks.duplicateTextPass = (typeof metrics.duplicateRenderedCount !== 'number' || metrics.duplicateRenderedCount === 0);
+  if (!checks.duplicateTextPass) {
+    const samples = Array.isArray(metrics.duplicateRenderedSamples)
+      ? metrics.duplicateRenderedSamples.slice(0, 3).map((s) => JSON.stringify(s)).join(', ')
+      : '';
+    reasons.push(`同一文字被重复渲染/上报 ${metrics.duplicateRenderedCount} 对（同字矩形高度重叠）: ${samples}`);
+  }
+  checks.badgePass = (metrics.badgeClickable !== false);
+  if (!checks.badgePass) {
+    reasons.push(`Audit 浮标「切回原版」链接被遮挡不可点击（badgeClickable=false, hit=${String(metrics.badgeClickHitTag || 'null')}）`);
+  }
   // 交互：点击后新增 pageerror 判 fail（clickChanged 本身只是记录项）
   if (typeof metrics.pageErrorsAfterClick === 'number' && metrics.pageErrorsAfterClick > 0) {
     reasons.push(`点击后新增 pageerror ${metrics.pageErrorsAfterClick} 个`);
   }
   const pass = reasons.length === 0
     && checks.recallPass && checks.fabricatedPass && checks.overlapPass
-    && checks.paintPass && checks.blobPass
+    && checks.areaPass && checks.paintPass && checks.blobPass
+    && checks.textInkPass && checks.duplicateTextPass && checks.badgePass
     && !(degraded && !allowDegraded);
   return { pass, reasons, unverified, checks };
 }
