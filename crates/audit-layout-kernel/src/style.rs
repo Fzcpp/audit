@@ -3,6 +3,33 @@
 
 use serde_json::Value;
 
+#[inline]
+pub fn is_ascii_ws(byte: u8) -> bool {
+    matches!(byte, b' ' | b'\t' | b'\n' | b'\r' | 0x0B | 0x0C)
+}
+
+/// M415: ASCII fast trim with Unicode fallback (char::is_whitespace matches the same
+/// six ASCII whitespace bytes, so ASCII-only inputs are bit-identical to str::trim).
+#[inline]
+pub fn trim_ws(text: &str) -> &str {
+    let bytes = text.as_bytes();
+    if bytes.is_ascii() {
+        let mut start = 0usize;
+        let mut end = bytes.len();
+        while start < end && is_ascii_ws(bytes[start]) { start += 1; }
+        while end > start && is_ascii_ws(bytes[end - 1]) { end -= 1; }
+        &text[start..end]
+    } else {
+        trim_ws_unicode(text)
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn trim_ws_unicode(text: &str) -> &str {
+    text.trim()
+}
+
 pub fn text_of<'a>(style: &'a Value, key: &str) -> &'a str {
     style
         .get(key)
@@ -11,15 +38,37 @@ pub fn text_of<'a>(style: &'a Value, key: &str) -> &'a str {
         .trim()
 }
 
+/// Exact fast path for plain signed integers (<=15 digits) that callers parse via
+/// str::parse::<f32>(); values below 2^53 round to the identical f32 as the standard parser.
+#[inline]
+fn fast_int(text: &str) -> Option<f32> {
+    let bytes = text.as_bytes();
+    if bytes.is_empty() || bytes.len() > 16 { return None; }
+    let (negative, digits) = match bytes[0] {
+        b'-' => (true, &bytes[1..]),
+        b'+' => (false, &bytes[1..]),
+        _ => (false, bytes),
+    };
+    if digits.is_empty() || digits.len() > 15 || !digits.iter().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let mut value: u64 = 0;
+    for &b in digits { value = value * 10 + u64::from(b - b'0'); }
+    let converted = value as f32;
+    Some(if negative { -converted } else { converted })
+}
+
 /// 绝对长度。auto / none / normal / 空 都是 None（调用方自己决定含义）。
 pub fn length(token: &str) -> Option<f32> {
-    let text = token.trim();
+    let text = trim_ws(token);
     if text.is_empty() || text == "auto" || text == "none" || text == "normal" {
         return None;
     }
     if let Some(number) = text.strip_suffix("px") {
-        return number.trim().parse::<f32>().ok();
+        if let Some(value) = fast_int(trim_ws(number)) { return Some(value); }
+        return trim_ws(number).parse::<f32>().ok();
     }
+    if let Some(value) = fast_int(text) { return Some(value); }
     text.parse::<f32>().ok()
 }
 
@@ -224,7 +273,7 @@ pub fn eval_math(expr: &str, basis: f32, font: f32, ch: f32) -> f32 {
 
 /// 单个 token：百分比 / em / rem / px / 纯数字。
 fn resolved_single(token: &str, basis: f32, font: f32, ch: f32) -> Option<f32> {
-    let text = token.trim();
+    let text = trim_ws(token);
     if text.is_empty() { return None; }
     let last = text.as_bytes()[text.len() - 1];
     if last == b'%' || last == b'm' || last == b'h' {
@@ -288,7 +337,7 @@ fn fast_px(text: &str) -> Option<f32> {
 
 /// 百分比相对 basis；em 相对 font；其余按绝对长度。数学函数交给 eval_math。
 pub fn resolved(token: &str, basis: f32, font: f32, ch: f32) -> Option<f32> {
-    let text = token.trim();
+    let text = trim_ws(token);
     if let Some(value) = fast_px(text) {
         return Some(value);
     }

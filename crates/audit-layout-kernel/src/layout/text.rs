@@ -190,7 +190,7 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
         let first_style = &self.styles[first_style_index];
         let font_size = first_style.resolved_px(Field::FontSize, 16.0, fallback_font);
         let raw = first_style.get(Field::LineHeight);
-        let kind = line_height_kind(raw);
+        let kind = line_height_kind(raw, cached_length(raw));
         let normal = matches!(kind, LineHeightKind::Normal);
         let metrics = self.nodes.first_line_font_metrics(index);
         let mut line_height = match kind {

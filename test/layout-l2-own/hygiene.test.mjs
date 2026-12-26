@@ -136,7 +136,7 @@ test('⑥ scope guard self-check: isGitPathDirty detects dirty protected files a
   assert.equal(typeof isGitPathDirty(repoRoot, relProbe, 'HEAD'), 'boolean');
 });
 
-test('⑥ own kernel wasm provenance (M267 + M285/r2 + M306-r2 + M314-r2 + M337 + M342 + M351 + M355 + M363 + M375 + M383 + M396 + M408: 520,139 B) and 0 external imports', () => {
+test('⑥ own kernel wasm provenance (M267 + M285/r2 + M306-r2 + M314-r2 + M337 + M342 + M351 + M355 + M363 + M375 + M383 + M396 + M408 + M415: 525,973 B) and 0 external imports', () => {
   const bytes = readOwnWasm();
   // M267 pinned artifact: HashMap pre-sizing (audit_abi.rs register_styles /
   // build_full_session) + [profile.release] codegen-units=1, strip=true.
@@ -604,10 +604,42 @@ test('⑥ own kernel wasm provenance (M267 + M285/r2 + M306-r2 + M314-r2 + M337 
   // M396 baseline; cargo test --offline --locked 75 passed / 0 failed; new
   // test/layout-l2-own/m408-inline-cold-split.test.mjs (5 tests) passes on M408 wasm and
   // fails the preFirstLine guard when push_forced_break_unit's first_width is mutated 0.0.
-  assert.equal(bytes.byteLength, 520139, `audit_layout_kernel.wasm size expected 520139, got ${bytes.byteLength}`);
+  // M415 (style_compile cold split per the M401 plan, applied on the M408 base): semantics-
+  // preserving fast paths / cold outlines across style.rs, layout/mod.rs, layout/text.rs and
+  // layout/compiled_style.rs:
+  // - style.rs: is_ascii_ws/trim_ws ASCII fast trim with #[cold] trim_ws_unicode fallback;
+  //   length/resolved_single/resolved use trim_ws; fast_int signed <=15-digit fast path in
+  //   length and its px branch (same f32 rounding as parse::<f32>).
+  // - layout/mod.rs + layout/text.rs: line_height_kind gates parse::<f32> on bare
+  //   number-like chars and reuses finish_compile's CachedLength; first_line_strut_slow
+  //   passes cached_length(raw).
+  // - layout/compiled_style.rs: fs_trim_collapse_cow ASCII normalized borrow fast path +
+  //   cold fs_trim_collapse_owned; fs_is_number/fs_parse_number outlined + <=15-digit
+  //   integer fast path; fs_parse_px lowercase-integer px fast path + cold
+  //   fs_parse_px_slow (keeps the f64 parse double-rounding parity); fs_push_quote
+  //   \uXXXX emission -> cold fs_push_quote_escaped_unit; overflow_axis_visible_raw uses
+  //   trim_ws + first_token_is_visible (+ cold unicode); field_span_from_value trim_ws;
+  //   typed_entries_with_extras materializes extras Str->Span so the no-extras path skips
+  //   the loop; compile_font_signature default-shaped fast path
+  //   (font_signature_is_default_shaped gate + compile_default_font_signature static
+  //   template + push_u32_decimal) with cold compile_font_signature_general; layout flags
+  //   position_layout_flags single match, get(BoxSizing)=='border-box', shared overflow
+  //   keyword, whiteSpace match fast paths, and cold extended_layout_flags for margin-auto/
+  //   overflow-axis/container/aspect/multicol gates.
+  // All conditions/output bytes/cache keys unchanged. Artifact 520,139 -> 525,973 B
+  // (+5,834 B, still under the unchanged 584,723 B budget); two fresh offline --locked
+  // rebuilds (separate empty CARGO_TARGET_DIRs) byte-identical sha256 ca7b037c...57a2;
+  // exports 23 / imports 0 unchanged. 241-box computeKernelBoxReport hash 8f3ea1b6...fb83
+  // (29 handles, 194 bytes) and 241-row SoA hash 96691f21...cbbd unchanged; M415 keyword/
+  // font/flag/delta fixtures bit-identical to the M408 base; cargo test --offline --locked
+  // 75 passed / 0 failed; new test/layout-l2-own/m415-style-compile-cold-split.test.mjs.
+  // Touched Liftoff codesize was not re-measured in this task (M401 prototype on the M383
+  // base measured 85 -> 76 touched functions / 296,628 -> 263,328 B; touched codesize is
+  // not converted to browser latency).
+  assert.equal(bytes.byteLength, 525973, `audit_layout_kernel.wasm size expected 525973, got ${bytes.byteLength}`);
   assert.ok(bytes.byteLength <= 584723, `wasm size budget 584723 exceeded: ${bytes.byteLength}`);
   const sha = createHash('sha256').update(bytes).digest('hex');
-  assert.equal(sha, '3d78f8f857046ab132ea5ced208a98df832663e1ae545409a1507b9a67406427', 'wasm sha256 matches M408 artifact');
+  assert.equal(sha, 'ca7b037ceca2ab8330c0b81d2c4d7e79bffc5e4c2f14bba6cc3f0fa304da57a2', 'wasm sha256 matches M415 artifact');
   assert.ok(statSync(OWN_WASM_PATH).isFile());
 });
 
