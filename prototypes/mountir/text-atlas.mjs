@@ -46,6 +46,14 @@
 // Map) whose finite non-negative values replace ctx.measureText for those glyphs; invalid
 // or missing values fall back to canvas measureText per glyph and are counted honestly.
 // See test/mountir-kernel/m324-atlas-advance-source.test.mjs.
+// M432 (M419 O1): buildGlyphAtlas records the ordered used code-point list on the
+// metrics table when the resolved plan has native pages; the first
+// ensureNativeGlyphPages call for that table reuses it instead of rescanning the
+// bundle/instances (the DPR2 second full scan). The handoff is one-shot so later
+// mounts still scan their own instances; an explicit options.usedCodePoints set
+// takes precedence. M419 O2 (skip the redundant clearRect on a fresh canvas) is
+// opt-in via options.skipClearRect: the default call is pinned by existing
+// regression tests (m318) and the browser-side gain is unproven.
 
 export const ATLAS_FIRST_CODE = 0x20;
 export const ATLAS_LAST_CODE = 0x7e;
@@ -528,18 +536,32 @@ function bakeNativePageIntoAtlas(ctx, page, codePoints) {
   return { bakedCells, fillTextCalls: pending.length };
 }
 
+function explicitUsedCodePointList(value) {
+  if (value === undefined || value === null || typeof value === 'string') return null;
+  try {
+    if (typeof value[Symbol.iterator] !== 'function') return null;
+    return Array.from(value);
+  } catch {
+    return null;
+  }
+}
+
 // M318: register native pages once per glyphMetrics (first mount) and bake every
 // used glyph into them. Pages are fixed after the first call: a later mount with
 // a new font size keeps the legacy geometry (its page cells would need a full GL
 // atlas re-upload, which mountir only does before the first upload).
-export function ensureNativeGlyphPages(glyphMetrics, { bundle, instancesData } = {}) {
+// M432: `usedCodePoints` (optional iterable) or the one-shot build-time handoff
+// lets the first native-page bake reuse the mount's already-collected used set.
+export function ensureNativeGlyphPages(glyphMetrics, { bundle, instancesData, usedCodePoints } = {}) {
   if (!glyphMetrics || typeof glyphMetrics !== 'object') return null;
   const dpr = glyphMetrics.nativeDpr;
   if (typeof dpr !== 'number' || !Number.isInteger(dpr) || dpr < NATIVE_GLYPH_MIN_DPR || dpr % 2 !== 0) {
     return glyphMetrics.nativePlan || null;
   }
   let state = glyphMetrics.nativePagesState;
+  let stateCreated = false;
   if (!state) {
+    stateCreated = true;
     // M318-R1: buildGlyphAtlas pre-resolves the plan (with the renderer's
     // MAX_TEXTURE_SIZE clamp) before allocating the canvas, so the pending bake
     // must reuse that exact plan instead of re-resolving a taller one; metrics
@@ -565,9 +587,19 @@ export function ensureNativeGlyphPages(glyphMetrics, { bundle, instancesData } =
   }
   const ctx = glyphMetrics.atlasCtx;
   if (ctx && typeof ctx.fillText === 'function' && state.pages.size > 0) {
-    const used = collectUsedGlyphCodePoints(bundle, instancesData);
-    if (used.size > 0) {
-      const codes = [...used];
+    let codes = explicitUsedCodePointList(usedCodePoints);
+    if (!codes && stateCreated) {
+      const cached = glyphMetrics.buildUsedGlyphCodePoints;
+      if (Array.isArray(cached)) {
+        codes = cached;
+        delete glyphMetrics.buildUsedGlyphCodePoints;
+      }
+    }
+    if (!codes) {
+      const used = collectUsedGlyphCodePoints(bundle, instancesData);
+      codes = [...used];
+    }
+    if (codes.length > 0) {
       for (const page of state.pages.values()) {
         const res = bakeNativePageIntoAtlas(ctx, page, codes);
         page.fillTextCalls += res.fillTextCalls;
@@ -747,7 +779,10 @@ export function buildGlyphAtlas(codePoints, options = {}) {
   const ctx = canvas.getContext('2d', { willReadFrequently: false });
   seg.contextInitMs = round6Ms(perfNow() - tCtx0);
   if (!ctx) throw new Error('2D context unavailable for glyph atlas');
-  ctx.clearRect(0, 0, atlasWidth, atlasHeight);
+  // M432 (M419 O2): a freshly created canvas starts transparent black, so this clear
+  // is redundant by spec; skipping it is opt-in until a browser A/B proves a net win
+  // (allocation may just defer to the first fillText), default kept for m318 parity.
+  if (!(options && options.skipClearRect === true)) ctx.clearRect(0, 0, atlasWidth, atlasHeight);
   const metrics = {
     advances: new Float64Array(ATLAS_GLYPH_COUNT),
     bakedSlots: new Uint8Array(ATLAS_GLYPH_COUNT),
@@ -772,7 +807,13 @@ export function buildGlyphAtlas(codePoints, options = {}) {
   metrics.nativeDpr = (typeof window !== 'undefined' && window && typeof window.devicePixelRatio === 'number' && Number.isFinite(window.devicePixelRatio))
     ? window.devicePixelRatio
     : 1;
-  const subset = codePoints ? [...codePoints].sort((a, b) => a - b) : ATLAS_CHARSET.map((_, i) => ATLAS_FIRST_CODE + i);
+  const requestedCodes = codePoints
+    ? [...codePoints]
+    : ATLAS_CHARSET.map((_, i) => ATLAS_FIRST_CODE + i);
+  const subset = codePoints ? [...requestedCodes].sort((a, b) => a - b) : requestedCodes;
+  if (nativePlan && nativePlan.ok && nativePlan.maxPageIndex > 0) {
+    metrics.buildUsedGlyphCodePoints = requestedCodes;
+  }
   // M270-R2: the bake path never reads pixels back (uploadGlyphAtlasToRenderer sends the
   // canvas straight to a texture), so getImageDataMs stays 0 by construction. The prior
   // 1x1 probe in this timed window added a real GPU->CPU readback (~8.9ms DPR1) to the
