@@ -102,6 +102,29 @@
 //                                        executes the full window
 //   runCli(argv, io)                     CLI entry (exit 0/1/2)
 //
+// M443: engine-level zero-template boot prewarm (docs/06 §2.4.3 / ADR-025):
+//   - options.bootPrewarm accepts an explicit 分项 object or a provider
+//     function (called in pre-lock-prep, OUTSIDE the lock; dry-run never
+//     invokes it); prepareWindow disclosure.bootPrewarm / raw driverDeps
+//     prepare.disclosure.bootPrewarm are also accepted as the drivers/env
+//     channel. Missing or invalid items fail closed (never fabricated as 0).
+//   - every measured disclosure requires the five M430-aligned timing items
+//     (moduleLoadMs / wasmLayoutMs / wasmFontMs / kernelEmptyStepMs /
+//     webglShaderMs), bootPrewarmMs, negative verification
+//     (templateLevelWarmupPoints=0, wasmInstantiateCallsDuringMountIR=0,
+//     templateDataTouched=false, templatesCompiled=0, glyphAtlasBuilt=false)
+//     and boundary flags (includedIn20msGate=false, countedInColdMountSyncMs=
+//     false, completedBeforeFirstMount=true).
+//   - runM1KernelCompileWarmup is the allowed engine-level zero-template
+//     kernel compile warmup hook: empty descriptor mountTree('__boot_prewarm__',
+//     { viewport }) -> status 0 / boxCount 0 / internedStyleCount 1 / dispose.
+//   - the disclosure is exposed as plan.bootPrewarm (dry-run + executed, runtime
+//     provider updated), report.disclosure.bootPrewarm on executed success, and
+//     the M421 launch envelope top-level bootPrewarmMs /
+//     templateLevelWarmupPoints / wasmInstantiateCallsDuringMountIR. The M388
+//     result top-level key list and the 27-field outerMeta strict snapshot stay
+//     unchanged (M402/M397 pin them).
+//
 // Output: deeply frozen structured result. Rejections carry structured errors
 // ({ source, stage, code, path?, phase?, driver?, message, details? }).
 
@@ -132,6 +155,7 @@ import {
 } from './formal-window-orchestrator.mjs';
 import { createM1FormalWindowDrivers } from './formal-window-drivers.mjs';
 import { M1_FORMAL_REQUIRED_OUTER_META_FIELDS } from './formal-gate-schema.mjs';
+import { AUDIT_STATUS_OK, createAuditKernelSessionSync } from '../../kernel/session.mjs';
 
 const AUDIT_DIR = fileURLToPath(new URL('../..', import.meta.url));
 
@@ -178,7 +202,7 @@ const ALLOWED_OPTION_KEYS = Object.freeze([
   'dryRun', 'windowId', 'phaseTimeoutMs', 'generatedAt',
   'drivers', 'driverDeps',
   'teamDir', 'lockPath', 'slotsDir',
-  'lock', 'windowOutcome', 'lockDriver',
+  'lock', 'windowOutcome', 'lockDriver', 'bootPrewarm',
 ]);
 
 const FORBIDDEN_OPTION_KEYS = Object.freeze([
@@ -293,6 +317,936 @@ function stableStringify(value) {
   }
   const keys = Object.keys(value).sort();
   return `{${keys.map((key) => `${JSON.stringify(key)}:${stableStringify(value[key])}`).join(',')}}`;
+}
+
+// ---------------------------------------------------------------------------
+// M443: engine-level zero-template boot prewarm (docs/06 §2.4.3 / ADR-025)
+//
+// bootPrewarmMs 分项披露（与 M430 wx-engine-boot 对齐命名）：
+//   moduleLoadMs / wasmLayoutMs / wasmFontMs / kernelEmptyStepMs(+ webglShaderMs)
+// 每项与 bootPrewarmMs 都必须实测为有限非负数值；缺项/非法/错类型 fail-closed，
+// 绝不补 0。负向核验字段 templateLevelWarmupPoints=0 与
+// wasmInstantiateCallsDuringMountIR=0 必须是实测 0；模板/组件级预热与把 boot
+// 时长混入 ≤20ms 冷挂载门一律拒绝（includedIn20msGate 必须显式为 false）。
+// 仅允许引擎级零模板内核编译预热：runM1KernelCompileWarmup 用空 descriptor
+// { viewport } 调 mountTree('__boot_prewarm__')，不接触任何模板/IR/被测数据。
+// ---------------------------------------------------------------------------
+
+export const M1_BOOT_PREWARM_SCHEMA_VERSION = 'audit-m1-boot-prewarm-disclosure/1';
+export const M1_BOOT_PREWARM_KIND = 'audit-m1-boot-prewarm-disclosure';
+export const M1_BOOT_PREWARM_TOOL = 'audit-m1-boot-prewarm';
+export const M1_BOOT_PREWARM_KERNEL_WARMUP_SCHEMA_VERSION = 'audit-m1-boot-prewarm-kernel-warmup/1';
+export const M1_BOOT_PREWARM_KERNEL_WARMUP_KIND = 'audit-m1-boot-prewarm-kernel-warmup';
+export const M1_BOOT_PREWARM_KERNEL_WARMUP_TOOL = 'audit-m1-boot-prewarm-kernel-warmup';
+export const M1_BOOT_PREWARM_TREE_KEY = '__boot_prewarm__';
+export const M1_BOOT_PREWARM_VIEWPORT = Object.freeze({ width: 390, height: 844, dpr: 2 });
+
+export const M1_BOOT_PREWARM_ITEMS = Object.freeze([
+  Object.freeze({
+    id: 'module-load',
+    msKey: 'moduleLoadMs',
+    category: 'module',
+    label: 'ES module graph load/parse/evaluate + engine asset byte fetch (M430 moduleLoadMs)',
+  }),
+  Object.freeze({
+    id: 'wasm-layout',
+    msKey: 'wasmLayoutMs',
+    category: 'wasm',
+    label: 'audit_layout_kernel.wasm compile/instantiate (M430 wasmLayoutMs)',
+  }),
+  Object.freeze({
+    id: 'wasm-font',
+    msKey: 'wasmFontMs',
+    category: 'font',
+    label: 'audit_font_shaper.wasm compile/instantiate + FontShaper/fonts open/parse (M430 wasmFontMs)',
+  }),
+  Object.freeze({
+    id: 'kernel-compile-warmup',
+    msKey: 'kernelEmptyStepMs',
+    category: 'kernel',
+    label: 'engine-level zero-template kernel Liftoff compile warmup: empty descriptor mountTree("__boot_prewarm__", { viewport }) (M430 kernelEmptyStepMs)',
+  }),
+  Object.freeze({
+    id: 'webgl-shader',
+    msKey: 'webglShaderMs',
+    category: 'webgl',
+    label: 'WebGL2 context creation + vertex/fragment shader compile + program link',
+  }),
+]);
+export const M1_BOOT_PREWARM_TIMING_KEYS = Object.freeze(M1_BOOT_PREWARM_ITEMS.map((item) => item.msKey));
+export const M1_BOOT_PREWARM_NEGATIVE_KEYS = Object.freeze([
+  'templateLevelWarmupPoints',
+  'wasmInstantiateCallsDuringMountIR',
+  'templateDataTouched',
+  'templatesCompiled',
+  'glyphAtlasBuilt',
+]);
+export const M1_BOOT_PREWARM_BOUNDARY = Object.freeze({
+  scope: 'engine-level-zero-template-boot-prewarm',
+  templateDataTouched: false,
+  templatesCompiled: 0,
+  templateLayoutPerformed: false,
+  templateDrawPerformed: false,
+  glyphAtlasBuilt: false,
+  includedIn20msGate: false,
+  countedInColdMountSyncMs: false,
+  completedBeforeFirstMount: true,
+});
+export const M1_BOOT_PREWARM_ERROR_CODES = Object.freeze({
+  INVALID_INPUT: 'M1_BOOT_PREWARM_INVALID_INPUT',
+  MISSING_ITEM: 'M1_BOOT_PREWARM_MISSING_ITEM',
+  INVALID_ITEM: 'M1_BOOT_PREWARM_INVALID_ITEM',
+  TEMPLATE_LEVEL_WARMUP_FORBIDDEN: 'M1_BOOT_PREWARM_TEMPLATE_LEVEL_WARMUP_FORBIDDEN',
+  TEMPLATE_DATA_TOUCHED: 'M1_BOOT_PREWARM_TEMPLATE_DATA_TOUCHED',
+  WASM_INSTANTIATE_DURING_MOUNT_IR: 'M1_BOOT_PREWARM_WASM_INSTANTIATE_DURING_MOUNT_IR',
+  GATE_INCLUSION_FORBIDDEN: 'M1_BOOT_PREWARM_GATE_INCLUSION_FORBIDDEN',
+  CLOCK_INVALID: 'M1_BOOT_PREWARM_CLOCK_INVALID',
+  KERNEL_WARMUP_FAILED: 'M1_BOOT_PREWARM_KERNEL_WARMUP_FAILED',
+});
+
+const M1_BOOT_PREWARM_WARMUP_ALLOWED_KEYS = Object.freeze([
+  'layoutExports', 'layoutInstance', 'layoutBytes', 'imports',
+  'createKernelSession', 'kernelSessionOptions', 'viewport', 'treeKey', 'clock',
+]);
+
+const KERNEL_TEMPLATE_TOUCH_COUNTER_KEYS = Object.freeze([
+  'templateTouches', 'templateTouchCount', 'templateDataTouches', 'templateDataTouchCount',
+  'templatesCompiled', 'templateCompiledCount', 'templateLayoutCount', 'templateLayouts',
+  'templateDrawCount', 'templateDraws', 'templateDescents', 'templateNodesVisited',
+  'glyphAtlasBuilds', 'glyphAtlasBuildCount',
+]);
+
+function roundBootMs(value) {
+  return Math.round(value * 1e6) / 1e6;
+}
+
+function isFiniteNonNegative(value) {
+  return typeof value === 'number' && Number.isFinite(value) && value >= 0;
+}
+
+function isNonNegativeInteger(value) {
+  return typeof value === 'number' && Number.isInteger(value) && value >= 0;
+}
+
+function ownOn(obj, key) {
+  if (obj === null || typeof obj !== 'object') return { present: false, value: undefined };
+  try {
+    if (!Object.prototype.hasOwnProperty.call(obj, key)) return { present: false, value: undefined };
+    return { present: true, value: obj[key] };
+  } catch (error) {
+    return { present: true, unreadable: true, error: safeErrorMessage(error) };
+  }
+}
+
+function bootPrewarmUnmeasured(source, extra = {}) {
+  const timingsMs = {};
+  for (const key of M1_BOOT_PREWARM_TIMING_KEYS) timingsMs[key] = null;
+  return deepFreeze({
+    schemaVersion: M1_BOOT_PREWARM_SCHEMA_VERSION,
+    kind: M1_BOOT_PREWARM_KIND,
+    tool: M1_BOOT_PREWARM_TOOL,
+    ok: true,
+    status: 'unmeasured',
+    measured: false,
+    verified: false,
+    source: typeof source === 'string' && source.length > 0 ? source : 'none',
+    providerPending: extra.pending === true,
+    includedIn20msGate: false,
+    excludedFrom20msGate: true,
+    countedInColdMountSyncMs: false,
+    bootPrewarmMs: null,
+    timingsMs,
+    items: M1_BOOT_PREWARM_ITEMS.map((item) => ({ ...item, ms: null })),
+    negativeVerification: {
+      templateLevelWarmupPoints: null,
+      wasmInstantiateCallsDuringMountIR: null,
+      templateDataTouched: null,
+      templatesCompiled: null,
+      glyphAtlasBuilt: null,
+      templateLayoutPerformed: null,
+      templateDrawPerformed: null,
+      verified: false,
+    },
+    boundary: {
+      ...M1_BOOT_PREWARM_BOUNDARY,
+      templateDataTouched: null,
+      templatesCompiled: null,
+      templateLayoutPerformed: null,
+      templateDrawPerformed: null,
+      glyphAtlasBuilt: null,
+      completedBeforeFirstMount: null,
+    },
+    clock: null,
+    missing: [...M1_BOOT_PREWARM_TIMING_KEYS, 'bootPrewarmMs', ...M1_BOOT_PREWARM_NEGATIVE_KEYS],
+    errors: [],
+    warnings: [],
+  });
+}
+
+function buildBootPrewarmInvalid(source, errors) {
+  const timingsMs = {};
+  for (const key of M1_BOOT_PREWARM_TIMING_KEYS) timingsMs[key] = null;
+  return deepFreeze({
+    schemaVersion: M1_BOOT_PREWARM_SCHEMA_VERSION,
+    kind: M1_BOOT_PREWARM_KIND,
+    tool: M1_BOOT_PREWARM_TOOL,
+    ok: false,
+    status: 'invalid',
+    measured: false,
+    verified: false,
+    source: typeof source === 'string' && source.length > 0 ? source : 'none',
+    providerPending: false,
+    includedIn20msGate: false,
+    excludedFrom20msGate: true,
+    countedInColdMountSyncMs: false,
+    bootPrewarmMs: null,
+    timingsMs,
+    items: M1_BOOT_PREWARM_ITEMS.map((item) => ({ ...item, ms: null })),
+    negativeVerification: {
+      templateLevelWarmupPoints: null,
+      wasmInstantiateCallsDuringMountIR: null,
+      templateDataTouched: null,
+      templatesCompiled: null,
+      glyphAtlasBuilt: null,
+      templateLayoutPerformed: null,
+      templateDrawPerformed: null,
+      verified: false,
+    },
+    boundary: {
+      ...M1_BOOT_PREWARM_BOUNDARY,
+      templateDataTouched: null,
+      templatesCompiled: null,
+      templateLayoutPerformed: null,
+      templateDrawPerformed: null,
+      glyphAtlasBuilt: null,
+      completedBeforeFirstMount: null,
+    },
+    clock: null,
+    missing: [],
+    errors: errors.map((e) => ({ ...e })),
+    warnings: [],
+  });
+}
+
+/**
+ * Validate/normalize an engine-level boot prewarm provider result into a
+ * fail-closed disclosure. Missing or mistyped items are errors; values are
+ * never coerced or fabricated as 0. undefined/null => explicit unmeasured.
+ *
+ * @param {object|undefined|null} input provider result (flat or M430-shaped)
+ * @param {{ source?: string, pending?: boolean }} [options]
+ * @returns {object} deeply frozen disclosure
+ */
+export function buildM1BootPrewarmDisclosure(input, options = {}) {
+  const source = isPlainObject(options) && typeof options.source === 'string' && options.source.length > 0
+    ? options.source
+    : 'option';
+  const pending = isPlainObject(options) && options.pending === true;
+  if (input === undefined || input === null) {
+    if (isPlainObject(options) && options.failed === true) {
+      const reason = typeof options.message === 'string' && options.message.length > 0 ? options.message : 'boot prewarm provider failed';
+      return buildBootPrewarmInvalid(source, [{
+        code: M1_BOOT_PREWARM_ERROR_CODES.KERNEL_WARMUP_FAILED,
+        path: 'bootPrewarm',
+        message: reason,
+      }]);
+    }
+    return bootPrewarmUnmeasured(source, { pending });
+  }
+  const errors = [];
+  const push = (code, errorPath, message) => errors.push({ code, path: errorPath, message });
+  if (!isPlainObject(input)) {
+    push(M1_BOOT_PREWARM_ERROR_CODES.INVALID_INPUT, '$', `bootPrewarm 分项必须为普通对象（收到 ${describe(input)}）`);
+    return buildBootPrewarmInvalid(source, errors);
+  }
+  const timingsField = ownOn(input, 'timingsMs');
+  const timingsObj = timingsField.present && !timingsField.unreadable && isPlainObject(timingsField.value)
+    ? timingsField.value
+    : null;
+  if (timingsField.present && !timingsField.unreadable && timingsField.value !== undefined && timingsField.value !== null && !isPlainObject(timingsField.value)) {
+    push(M1_BOOT_PREWARM_ERROR_CODES.INVALID_INPUT, 'timingsMs', `bootPrewarm.timingsMs 必须为普通对象（收到 ${describe(timingsField.value)}）`);
+  }
+  const negField = ownOn(input, 'negativeVerification');
+  const negObj = negField.present && !negField.unreadable && isPlainObject(negField.value) ? negField.value : null;
+  const boundaryField = ownOn(input, 'boundary');
+  const boundaryObj = boundaryField.present && !boundaryField.unreadable && isPlainObject(boundaryField.value) ? boundaryField.value : null;
+
+  const readNestedOrFlat = (key) => {
+    for (const container of [negObj, boundaryObj, input]) {
+      if (container === null) continue;
+      const field = ownOn(container, key);
+      if (field.present) return field;
+    }
+    return { present: false, value: undefined };
+  };
+
+  const timingsMs = {};
+  for (const item of M1_BOOT_PREWARM_ITEMS) {
+    let field = ownOn(input, item.msKey);
+    if (!field.present && timingsObj !== null) field = ownOn(timingsObj, item.msKey);
+    if (!field.present) {
+      push(M1_BOOT_PREWARM_ERROR_CODES.MISSING_ITEM, `timingsMs.${item.msKey}`, `缺少 boot 预热门项 ${item.msKey}（缺项 fail-closed，不得伪造成 0）`);
+      timingsMs[item.msKey] = null;
+    } else if (field.unreadable || !isFiniteNonNegative(field.value)) {
+      push(M1_BOOT_PREWARM_ERROR_CODES.INVALID_ITEM, `timingsMs.${item.msKey}`, `${item.msKey} 必须为有限非负数值（收到 ${describe(field.value)}）`);
+      timingsMs[item.msKey] = null;
+    } else {
+      timingsMs[item.msKey] = roundBootMs(field.value);
+    }
+  }
+  const bootField = ownOn(input, 'bootPrewarmMs');
+  let bootPrewarmMs = null;
+  if (!bootField.present) {
+    push(M1_BOOT_PREWARM_ERROR_CODES.MISSING_ITEM, 'bootPrewarmMs', '缺少 bootPrewarmMs（缺项 fail-closed，不得伪造成 0）');
+  } else if (bootField.unreadable || !isFiniteNonNegative(bootField.value)) {
+    push(M1_BOOT_PREWARM_ERROR_CODES.INVALID_ITEM, 'bootPrewarmMs', `bootPrewarmMs 必须为有限非负数值（收到 ${describe(bootField.value)}）`);
+  } else {
+    bootPrewarmMs = roundBootMs(bootField.value);
+  }
+
+  const neg = {};
+  const templatePoints = readNestedOrFlat('templateLevelWarmupPoints');
+  if (!templatePoints.present) {
+    push(M1_BOOT_PREWARM_ERROR_CODES.MISSING_ITEM, 'templateLevelWarmupPoints', '缺少负向核验字段 templateLevelWarmupPoints（缺项 fail-closed）');
+    neg.templateLevelWarmupPoints = null;
+  } else if (templatePoints.unreadable || !isNonNegativeInteger(templatePoints.value)) {
+    push(M1_BOOT_PREWARM_ERROR_CODES.INVALID_ITEM, 'templateLevelWarmupPoints', `templateLevelWarmupPoints 必须为非负整数（收到 ${describe(templatePoints.value)}）`);
+    neg.templateLevelWarmupPoints = null;
+  } else if (templatePoints.value !== 0) {
+    push(M1_BOOT_PREWARM_ERROR_CODES.TEMPLATE_LEVEL_WARMUP_FORBIDDEN, 'templateLevelWarmupPoints', `templateLevelWarmupPoints 必须为 0（模板/组件级预热一律禁止，收到 ${templatePoints.value}）`);
+    neg.templateLevelWarmupPoints = null;
+  } else {
+    neg.templateLevelWarmupPoints = 0;
+  }
+  const wasmCalls = readNestedOrFlat('wasmInstantiateCallsDuringMountIR');
+  if (!wasmCalls.present) {
+    push(M1_BOOT_PREWARM_ERROR_CODES.MISSING_ITEM, 'wasmInstantiateCallsDuringMountIR', '缺少负向核验字段 wasmInstantiateCallsDuringMountIR（缺项 fail-closed）');
+    neg.wasmInstantiateCallsDuringMountIR = null;
+  } else if (wasmCalls.unreadable || !isNonNegativeInteger(wasmCalls.value)) {
+    push(M1_BOOT_PREWARM_ERROR_CODES.INVALID_ITEM, 'wasmInstantiateCallsDuringMountIR', `wasmInstantiateCallsDuringMountIR 必须为非负整数（收到 ${describe(wasmCalls.value)}）`);
+    neg.wasmInstantiateCallsDuringMountIR = null;
+  } else if (wasmCalls.value !== 0) {
+    push(M1_BOOT_PREWARM_ERROR_CODES.WASM_INSTANTIATE_DURING_MOUNT_IR, 'wasmInstantiateCallsDuringMountIR', `wasmInstantiateCallsDuringMountIR 必须为 0（mountIR 计时内不得实例化 wasm，收到 ${wasmCalls.value}）`);
+    neg.wasmInstantiateCallsDuringMountIR = null;
+  } else {
+    neg.wasmInstantiateCallsDuringMountIR = 0;
+  }
+  const touched = readNestedOrFlat('templateDataTouched');
+  if (!touched.present) {
+    push(M1_BOOT_PREWARM_ERROR_CODES.MISSING_ITEM, 'templateDataTouched', '缺少负向核验字段 templateDataTouched（缺项 fail-closed）');
+    neg.templateDataTouched = null;
+  } else if (touched.unreadable || typeof touched.value !== 'boolean') {
+    push(M1_BOOT_PREWARM_ERROR_CODES.INVALID_ITEM, 'templateDataTouched', `templateDataTouched 必须为布尔值（收到 ${describe(touched.value)}）`);
+    neg.templateDataTouched = null;
+  } else if (touched.value !== false) {
+    push(M1_BOOT_PREWARM_ERROR_CODES.TEMPLATE_DATA_TOUCHED, 'templateDataTouched', 'boot 预热不得触碰任何模板/IR/被测数据（templateDataTouched 必须为 false）');
+    neg.templateDataTouched = null;
+  } else {
+    neg.templateDataTouched = false;
+  }
+  const templatesCompiled = readNestedOrFlat('templatesCompiled');
+  if (!templatesCompiled.present) {
+    push(M1_BOOT_PREWARM_ERROR_CODES.MISSING_ITEM, 'templatesCompiled', '缺少负向核验字段 templatesCompiled（缺项 fail-closed）');
+    neg.templatesCompiled = null;
+  } else if (templatesCompiled.unreadable || !isNonNegativeInteger(templatesCompiled.value)) {
+    push(M1_BOOT_PREWARM_ERROR_CODES.INVALID_ITEM, 'templatesCompiled', `templatesCompiled 必须为非负整数（收到 ${describe(templatesCompiled.value)}）`);
+    neg.templatesCompiled = null;
+  } else if (templatesCompiled.value !== 0) {
+    push(M1_BOOT_PREWARM_ERROR_CODES.TEMPLATE_DATA_TOUCHED, 'templatesCompiled', `boot 预热不得编译任何模板（templatesCompiled 必须为 0，收到 ${templatesCompiled.value}）`);
+    neg.templatesCompiled = null;
+  } else {
+    neg.templatesCompiled = 0;
+  }
+  const glyphAtlas = readNestedOrFlat('glyphAtlasBuilt');
+  if (!glyphAtlas.present) {
+    push(M1_BOOT_PREWARM_ERROR_CODES.MISSING_ITEM, 'glyphAtlasBuilt', '缺少负向核验字段 glyphAtlasBuilt（缺项 fail-closed）');
+    neg.glyphAtlasBuilt = null;
+  } else if (glyphAtlas.unreadable || typeof glyphAtlas.value !== 'boolean') {
+    push(M1_BOOT_PREWARM_ERROR_CODES.INVALID_ITEM, 'glyphAtlasBuilt', `glyphAtlasBuilt 必须为布尔值（收到 ${describe(glyphAtlas.value)}）`);
+    neg.glyphAtlasBuilt = null;
+  } else if (glyphAtlas.value !== false) {
+    push(M1_BOOT_PREWARM_ERROR_CODES.TEMPLATE_DATA_TOUCHED, 'glyphAtlasBuilt', 'glyph atlas 必须在首次计时 mountIR 内构建，boot 不得构建（glyphAtlasBuilt 必须为 false）');
+    neg.glyphAtlasBuilt = null;
+  } else {
+    neg.glyphAtlasBuilt = false;
+  }
+  for (const optionalKey of ['templateLayoutPerformed', 'templateDrawPerformed']) {
+    const field = readNestedOrFlat(optionalKey);
+    if (!field.present) {
+      neg[optionalKey] = false;
+    } else if (field.unreadable || typeof field.value !== 'boolean') {
+      push(M1_BOOT_PREWARM_ERROR_CODES.INVALID_ITEM, optionalKey, `${optionalKey} 必须为布尔值（收到 ${describe(field.value)}）`);
+      neg[optionalKey] = null;
+    } else if (field.value !== false) {
+      push(M1_BOOT_PREWARM_ERROR_CODES.TEMPLATE_DATA_TOUCHED, optionalKey, `boot 不得执行模板布局/绘制（${optionalKey} 必须为 false）`);
+      neg[optionalKey] = null;
+    } else {
+      neg[optionalKey] = false;
+    }
+  }
+  const gateFlags = {};
+  for (const [key, expected] of [['includedIn20msGate', false], ['countedInColdMountSyncMs', false], ['completedBeforeFirstMount', true]]) {
+    const field = readNestedOrFlat(key);
+    if (!field.present) {
+      push(M1_BOOT_PREWARM_ERROR_CODES.MISSING_ITEM, key, `缺少 boot 预热门边界字段 ${key}（缺项 fail-closed）`);
+      gateFlags[key] = null;
+    } else if (field.unreadable || typeof field.value !== 'boolean') {
+      push(M1_BOOT_PREWARM_ERROR_CODES.INVALID_ITEM, key, `${key} 必须为布尔值（收到 ${describe(field.value)}）`);
+      gateFlags[key] = null;
+    } else if (field.value !== expected) {
+      push(M1_BOOT_PREWARM_ERROR_CODES.GATE_INCLUSION_FORBIDDEN, key, `bootPrewarmMs 分项边界非法：${key} 必须为 ${expected}（收到 ${field.value}；boot 预热不计入 ≤20ms 冷挂载门，且必须早于首次挂载完成）`);
+      gateFlags[key] = null;
+    } else {
+      gateFlags[key] = expected;
+    }
+  }
+  if (errors.length > 0) return buildBootPrewarmInvalid(source, errors);
+
+  const clockField = ownOn(input, 'clock');
+  const clock = clockField.present && typeof clockField.value === 'string' && clockField.value.length > 0 ? clockField.value : null;
+  const boundary = {
+    scope: M1_BOOT_PREWARM_BOUNDARY.scope,
+    templateDataTouched: false,
+    templatesCompiled: 0,
+    templateLayoutPerformed: neg.templateLayoutPerformed,
+    templateDrawPerformed: neg.templateDrawPerformed,
+    glyphAtlasBuilt: false,
+    includedIn20msGate: false,
+    countedInColdMountSyncMs: false,
+    completedBeforeFirstMount: true,
+  };
+  return deepFreeze({
+    schemaVersion: M1_BOOT_PREWARM_SCHEMA_VERSION,
+    kind: M1_BOOT_PREWARM_KIND,
+    tool: M1_BOOT_PREWARM_TOOL,
+    ok: true,
+    status: 'verified',
+    measured: true,
+    verified: true,
+    source,
+    providerPending: false,
+    includedIn20msGate: false,
+    excludedFrom20msGate: true,
+    countedInColdMountSyncMs: false,
+    bootPrewarmMs,
+    timingsMs,
+    items: M1_BOOT_PREWARM_ITEMS.map((item) => ({ ...item, ms: timingsMs[item.msKey] })),
+    negativeVerification: { ...neg, verified: true },
+    boundary,
+    clock,
+    missing: [],
+    errors: [],
+    warnings: [],
+  });
+}
+
+/**
+ * Zero-template descriptor predicate for the engine-level kernel compile
+ * warmup: only { viewport: { width, height, dpr } } is allowed. Any template/
+ * IR/component key (nodes/templates/components/ir/...) is rejected.
+ *
+ * @param {object} descriptor
+ * @returns {Array<{code: string, path: string, message: string}>}
+ */
+export function validateM1BootPrewarmDescriptor(descriptor) {
+  const errors = [];
+  if (!isPlainObject(descriptor)) {
+    errors.push({ code: M1_BOOT_PREWARM_ERROR_CODES.INVALID_INPUT, path: 'descriptor', message: `零模板预热门 descriptor 必须为普通对象（收到 ${describe(descriptor)}）` });
+    return errors;
+  }
+  const keys = Object.keys(descriptor);
+  for (const key of keys) {
+    if (key !== 'viewport') {
+      errors.push({
+        code: M1_BOOT_PREWARM_ERROR_CODES.TEMPLATE_DATA_TOUCHED,
+        path: `descriptor.${key}`,
+        message: `零模板内核编译预热 descriptor 只允许 viewport（禁止 ${key} 等模板/IR/组件数据）`,
+      });
+    }
+  }
+  const vpField = ownOn(descriptor, 'viewport');
+  if (!vpField.present || vpField.unreadable || !isPlainObject(vpField.value)) {
+    errors.push({ code: M1_BOOT_PREWARM_ERROR_CODES.INVALID_INPUT, path: 'descriptor.viewport', message: 'descriptor.viewport 必须为普通对象 { width, height, dpr }' });
+    return errors;
+  }
+  const vp = vpField.value;
+  for (const key of Object.keys(vp)) {
+    if (!['width', 'height', 'dpr'].includes(key)) {
+      errors.push({ code: M1_BOOT_PREWARM_ERROR_CODES.TEMPLATE_DATA_TOUCHED, path: `descriptor.viewport.${key}`, message: `descriptor.viewport 只允许 width/height/dpr（收到 ${key}）` });
+    }
+  }
+  for (const key of ['width', 'height', 'dpr']) {
+    const field = ownOn(vp, key);
+    if (!field.present || field.unreadable || typeof field.value !== 'number' || !Number.isFinite(field.value) || field.value <= 0) {
+      errors.push({ code: M1_BOOT_PREWARM_ERROR_CODES.INVALID_INPUT, path: `descriptor.viewport.${key}`, message: `descriptor.viewport.${key} 必须为正有限数值（收到 ${describe(field.value)}）` });
+    }
+  }
+  return errors;
+}
+
+function resolveBootWarmupClock(clockOption) {
+  if (clockOption === undefined) {
+    if (typeof performance !== 'undefined' && performance && typeof performance.now === 'function') {
+      return { now: () => performance.now(), source: 'performance' };
+    }
+    return { now: () => Date.now(), source: 'date' };
+  }
+  if (typeof clockOption === 'function') return { now: clockOption, source: 'injected' };
+  if (isPlainObject(clockOption) && typeof clockOption.now === 'function') {
+    const source = clockOption.source === undefined ? 'injected' : clockOption.source;
+    if (typeof source !== 'string' || source.length === 0) return null;
+    return { now: clockOption.now, source };
+  }
+  return null;
+}
+
+function readWarmupClockValue(clock) {
+  let value;
+  try {
+    value = clock.now();
+  } catch (error) {
+    return { ok: false, message: `clock.now() threw: ${safeErrorMessage(error)}` };
+  }
+  if (typeof value !== 'number' || !Number.isFinite(value)) {
+    return { ok: false, message: `clock.now() 必须返回有限数值（收到 ${describe(value)}）` };
+  }
+  return { ok: true, value };
+}
+
+function readKernelTemplateTouchCounters(session) {
+  const out = {};
+  const sources = [session];
+  try {
+    const stats = session && session.stats;
+    if (stats && typeof stats === 'object') sources.push(stats);
+  } catch {
+    // stats getter threw: ignore (other evidence still guards)
+  }
+  for (const source of sources) {
+    if (source === null || typeof source !== 'object') continue;
+    for (const key of KERNEL_TEMPLATE_TOUCH_COUNTER_KEYS) {
+      const field = ownOn(source, key);
+      if (field.present && !field.unreadable && typeof field.value === 'number' && Number.isFinite(field.value) && field.value > 0) {
+        out[key] = (out[key] || 0) + field.value;
+      }
+    }
+  }
+  return out;
+}
+
+function counterDeltaViolations(before, after, label) {
+  const violations = [];
+  for (const key of Object.keys(after)) {
+    const delta = after[key] - (before[key] || 0);
+    if (delta > 0) violations.push(`${label}.${key} 增加了 ${delta}（零模板预热不得触碰模板/字形数据）`);
+  }
+  return violations;
+}
+
+function bootWarmupFailure(code, stage, message, extra = {}) {
+  return deepFreeze({
+    schemaVersion: M1_BOOT_PREWARM_KERNEL_WARMUP_SCHEMA_VERSION,
+    kind: M1_BOOT_PREWARM_KERNEL_WARMUP_KIND,
+    tool: M1_BOOT_PREWARM_KERNEL_WARMUP_TOOL,
+    ok: false,
+    status: 'failed',
+    error: {
+      code,
+      stage,
+      message,
+      ...(extra.causeCode ? { causeCode: extra.causeCode } : {}),
+    },
+    errors: [{ code, path: extra.path || '$', message }],
+    treeKey: M1_BOOT_PREWARM_TREE_KEY,
+    kernelEmptyStepMs: null,
+    timingMs: null,
+    clock: extra.clock || null,
+    cleanup: extra.cleanup || null,
+    templateTouches: null,
+    negativeVerification: null,
+    boundary: null,
+  });
+}
+
+/**
+ * Engine-level zero-template kernel compile warmup (docs/06 §2.4.3 / ADR-025).
+ * Creates a kernel session and runs ONE empty-descriptor mountTree(
+ * '__boot_prewarm__', { viewport }) -> status 0 / boxCount 0 / needsFull false /
+ * internedStyleCount 1 -> dispose true -> disposeAll; measures kernelEmptyStepMs
+ * (session creation + empty mount + teardown only: on the layoutBytes path the
+ * wasm compile/instantiate happens BEFORE the timing start, mirroring M430
+ * kernelEmptyStepMs = afterKernel - afterFont, and is reported separately as
+ * wasmInstantiateMs; it never enters the kernel bucket).
+ * Never touches template/IR/measured data: descriptor is constructed internally
+ * with viewport only (any template option/descriptor key is rejected before a
+ * session is created), and any template-touch counter increase fails closed.
+ *
+ * @param {object} [options]
+ * @returns {Promise<object>} deeply frozen result envelope (never throws)
+ */
+export async function runM1KernelCompileWarmup(options = {}) {
+  if (!isPlainObject(options)) {
+    return bootWarmupFailure(M1_BOOT_PREWARM_ERROR_CODES.INVALID_INPUT, 'options', `runM1KernelCompileWarmup options 必须为普通对象（收到 ${describe(options)}）`);
+  }
+  for (const key of Object.keys(options)) {
+    if (!M1_BOOT_PREWARM_WARMUP_ALLOWED_KEYS.includes(key)) {
+      return bootWarmupFailure(
+        M1_BOOT_PREWARM_ERROR_CODES.INVALID_INPUT,
+        'options',
+        `未知选项 ${key}：引擎级零模板内核编译预热只接受 ${M1_BOOT_PREWARM_WARMUP_ALLOWED_KEYS.join(', ')}（禁止注入模板/IR/descriptor 数据）`,
+        { path: `options.${key}` },
+      );
+    }
+  }
+  const treeKeyField = ownOn(options, 'treeKey');
+  if (treeKeyField.present && treeKeyField.value !== M1_BOOT_PREWARM_TREE_KEY) {
+    return bootWarmupFailure(M1_BOOT_PREWARM_ERROR_CODES.INVALID_INPUT, 'options', `treeKey 只能为 ${JSON.stringify(M1_BOOT_PREWARM_TREE_KEY)}（收到 ${describe(treeKeyField.value)}）`, { path: 'treeKey' });
+  }
+  const clock = resolveBootWarmupClock(ownOn(options, 'clock').value);
+  if (clock === null) {
+    return bootWarmupFailure(M1_BOOT_PREWARM_ERROR_CODES.INVALID_INPUT, 'options', 'clock 必须为函数或 { now(): number, source? } 对象', { path: 'clock' });
+  }
+  const vpField = ownOn(options, 'viewport');
+  let viewport = { ...M1_BOOT_PREWARM_VIEWPORT };
+  if (vpField.present && vpField.value !== undefined) {
+    if (!isPlainObject(vpField.value)) {
+      return bootWarmupFailure(M1_BOOT_PREWARM_ERROR_CODES.INVALID_INPUT, 'options', 'viewport 必须为普通对象 { width, height, dpr }', { path: 'viewport' });
+    }
+    for (const key of Object.keys(vpField.value)) {
+      if (!['width', 'height', 'dpr'].includes(key)) {
+        return bootWarmupFailure(M1_BOOT_PREWARM_ERROR_CODES.INVALID_INPUT, 'options', `viewport 只允许 width/height/dpr（收到 ${key}）`, { path: `viewport.${key}` });
+      }
+    }
+    const next = {};
+    for (const key of ['width', 'height', 'dpr']) {
+      const f = ownOn(vpField.value, key);
+      const value = f.present ? f.value : M1_BOOT_PREWARM_VIEWPORT[key];
+      if (typeof value !== 'number' || !Number.isFinite(value) || value <= 0) {
+        return bootWarmupFailure(M1_BOOT_PREWARM_ERROR_CODES.INVALID_INPUT, 'options', `viewport.${key} 必须为正有限数值（收到 ${describe(value)}）`, { path: `viewport.${key}` });
+      }
+      next[key] = value;
+    }
+    viewport = next;
+  }
+  const sessionOptsField = ownOn(options, 'kernelSessionOptions');
+  if (sessionOptsField.present && sessionOptsField.value !== undefined && !isPlainObject(sessionOptsField.value)) {
+    return bootWarmupFailure(M1_BOOT_PREWARM_ERROR_CODES.INVALID_INPUT, 'options', 'kernelSessionOptions 必须为普通对象', { path: 'kernelSessionOptions' });
+  }
+  const kernelSessionOptions = sessionOptsField.present && isPlainObject(sessionOptsField.value) ? { ...sessionOptsField.value } : {};
+  const importsField = ownOn(options, 'imports');
+  if (importsField.present && importsField.value !== undefined && !isPlainObject(importsField.value)) {
+    return bootWarmupFailure(M1_BOOT_PREWARM_ERROR_CODES.INVALID_INPUT, 'options', 'imports 必须为普通对象', { path: 'imports' });
+  }
+  const imports = importsField.present && isPlainObject(importsField.value) ? importsField.value : {};
+  const createField = ownOn(options, 'createKernelSession');
+  if (createField.present && createField.value !== undefined && typeof createField.value !== 'function') {
+    return bootWarmupFailure(M1_BOOT_PREWARM_ERROR_CODES.INVALID_INPUT, 'options', 'createKernelSession 必须为函数', { path: 'createKernelSession' });
+  }
+  const customSessionFactory = createField.present && typeof createField.value === 'function';
+  const createKernelSession = customSessionFactory
+    ? createField.value
+    : (exportsObj, kernelOptions) => createAuditKernelSessionSync(exportsObj, kernelOptions);
+
+  const sources = ['layoutExports', 'layoutInstance', 'layoutBytes']
+    .filter((key) => {
+      const f = ownOn(options, key);
+      return f.present && f.value !== undefined;
+    });
+  if (sources.length > 1) {
+    return bootWarmupFailure(M1_BOOT_PREWARM_ERROR_CODES.INVALID_INPUT, 'options', `layoutExports / layoutInstance / layoutBytes 只能提供其一（收到 ${sources.join(', ')}）`);
+  }
+  if (sources.length === 0 && !customSessionFactory) {
+    return bootWarmupFailure(M1_BOOT_PREWARM_ERROR_CODES.INVALID_INPUT, 'options', '需要 layoutExports / layoutInstance / layoutBytes（真实内核 session）或注入 createKernelSession');
+  }
+
+  // kernelEmptyStepMs 计时起点必须在 layout wasm compile/instantiate 之后读取
+  // （与 M430 wx-engine-boot 对齐：kernelEmptyStepMs = afterKernel - afterFont，
+  // instantiate 时长单列 wasmInstantiateMs，绝不混入 kernel 桶；否则 provider
+  // 同时上报 wasmLayoutMs 时 instantiate 费用会被双算）。layoutBytes 路径先
+  // 记录 instantiate 前的钟读、单列该分项；最终 startMs 在 instantiate 后才读。
+  let instantiateMs = null;
+  let instantiateEndMs = null;
+  let layoutExports;
+  if (sources[0] === 'layoutBytes') {
+    const bytes = ownOn(options, 'layoutBytes').value;
+    const isByteSource = bytes instanceof ArrayBuffer
+      || (typeof SharedArrayBuffer !== 'undefined' && bytes instanceof SharedArrayBuffer)
+      || ArrayBuffer.isView(bytes);
+    if (!isByteSource) {
+      return bootWarmupFailure(M1_BOOT_PREWARM_ERROR_CODES.INVALID_INPUT, 'options', `layoutBytes 必须为 ArrayBuffer 或 ArrayBufferView（收到 ${describe(bytes)}）`, { path: 'layoutBytes', clock: clock.source });
+    }
+    const instantiateStartReading = readWarmupClockValue(clock);
+    if (!instantiateStartReading.ok) {
+      return bootWarmupFailure(M1_BOOT_PREWARM_ERROR_CODES.CLOCK_INVALID, 'clock', instantiateStartReading.message, { clock: clock.source });
+    }
+    try {
+      const instantiated = await WebAssembly.instantiate(bytes, imports);
+      layoutExports = instantiated && instantiated.instance ? instantiated.instance.exports : instantiated;
+    } catch (error) {
+      return bootWarmupFailure(M1_BOOT_PREWARM_ERROR_CODES.KERNEL_WARMUP_FAILED, 'instantiate-wasm', `layout wasm 实例化失败：${safeErrorMessage(error)}`, {
+        causeCode: error && typeof error.code === 'string' ? error.code : undefined,
+        clock: clock.source,
+      });
+    }
+    const instantiateEndReading = readWarmupClockValue(clock);
+    if (!instantiateEndReading.ok) {
+      return bootWarmupFailure(M1_BOOT_PREWARM_ERROR_CODES.CLOCK_INVALID, 'clock', instantiateEndReading.message, { clock: clock.source });
+    }
+    const instantiateElapsed = instantiateEndReading.value - instantiateStartReading.value;
+    if (typeof instantiateElapsed !== 'number' || !Number.isFinite(instantiateElapsed) || instantiateElapsed < 0) {
+      return bootWarmupFailure(M1_BOOT_PREWARM_ERROR_CODES.CLOCK_INVALID, 'clock', `wasmInstantiateMs 必须为有限非负数值（clock 非单调；收到 ${describe(instantiateElapsed)}）`, { clock: clock.source });
+    }
+    instantiateMs = roundBootMs(instantiateElapsed);
+    // instantiate-end 读数即 kernelEmptyStepMs 计时起点（与 M430 afterFont
+    // 同位）：startReading 之后直接复用，不再多读一次钟。
+    instantiateEndMs = instantiateEndReading.value;
+  } else if (sources[0] === 'layoutInstance') {
+    const rawInstance = ownOn(options, 'layoutInstance').value;
+    const inst = rawInstance && rawInstance.instance ? rawInstance.instance : rawInstance;
+    layoutExports = inst && inst.exports ? inst.exports : null;
+    if (layoutExports === null) {
+      return bootWarmupFailure(M1_BOOT_PREWARM_ERROR_CODES.INVALID_INPUT, 'options', 'layoutInstance 必须为 WebAssembly.Instance 或 { instance, exports }', { path: 'layoutInstance', clock: clock.source });
+    }
+  } else if (sources[0] === 'layoutExports') {
+    layoutExports = ownOn(options, 'layoutExports').value;
+  }
+
+  let startMs;
+  if (instantiateEndMs !== null) {
+    startMs = instantiateEndMs;
+  } else {
+    const startReading = readWarmupClockValue(clock);
+    if (!startReading.ok) {
+      return bootWarmupFailure(M1_BOOT_PREWARM_ERROR_CODES.CLOCK_INVALID, 'clock', startReading.message, { clock: clock.source });
+    }
+    startMs = startReading.value;
+  }
+
+  let session = null;
+  let disposedAll = false;
+  const cleanup = () => {
+    if (session === null) return { attempted: false, disposeCalled: false, disposeAllCalled: false };
+    let disposeCalled = false;
+    let disposeAllCalled = false;
+    try {
+      if (typeof session.dispose === 'function') {
+        session.dispose(M1_BOOT_PREWARM_TREE_KEY);
+        disposeCalled = true;
+      }
+    } catch { /* best effort */ }
+    if (!disposedAll) {
+      try {
+        if (typeof session.disposeAll === 'function') {
+          session.disposeAll();
+          disposeAllCalled = true;
+        }
+      } catch { /* best effort */ }
+    }
+    return { attempted: true, disposeCalled, disposeAllCalled };
+  };
+  const failWithCleanup = (code, stage, message, extra = {}) => bootWarmupFailure(code, stage, message, {
+    ...extra,
+    clock: clock.source,
+    cleanup: cleanup(),
+  });
+
+  try {
+    session = await createKernelSession(layoutExports, kernelSessionOptions);
+  } catch (error) {
+    return bootWarmupFailure(M1_BOOT_PREWARM_ERROR_CODES.KERNEL_WARMUP_FAILED, 'create-session', `createKernelSession 失败：${safeErrorMessage(error)}`, {
+      causeCode: error && typeof error.code === 'string' ? error.code : undefined,
+      clock: clock.source,
+    });
+  }
+  if (session === null || typeof session !== 'object') {
+    return bootWarmupFailure(M1_BOOT_PREWARM_ERROR_CODES.KERNEL_WARMUP_FAILED, 'create-session', 'createKernelSession 必须返回 session 对象', { clock: clock.source });
+  }
+  for (const method of ['mountTree', 'sessionInfo', 'dispose', 'disposeAll']) {
+    if (typeof session[method] !== 'function') {
+      return failWithCleanup(M1_BOOT_PREWARM_ERROR_CODES.KERNEL_WARMUP_FAILED, 'create-session', `kernel session 缺少 ${method}()`);
+    }
+  }
+
+  const descriptor = deepFreeze({ viewport: { ...viewport } });
+  const descriptorErrors = validateM1BootPrewarmDescriptor(descriptor);
+  if (descriptorErrors.length > 0) {
+    return failWithCleanup(M1_BOOT_PREWARM_ERROR_CODES.TEMPLATE_DATA_TOUCHED, 'descriptor', descriptorErrors[0].message);
+  }
+  const countersBefore = readKernelTemplateTouchCounters(session);
+  if (Object.keys(countersBefore).length > 0) {
+    return failWithCleanup(M1_BOOT_PREWARM_ERROR_CODES.TEMPLATE_DATA_TOUCHED, 'verify', `kernel session 在空 descriptor 预热前已有模板触碰计数（${Object.keys(countersBefore).join(', ')}）`);
+  }
+
+  let mountResult;
+  try {
+    mountResult = await session.mountTree(M1_BOOT_PREWARM_TREE_KEY, descriptor);
+  } catch (error) {
+    return failWithCleanup(M1_BOOT_PREWARM_ERROR_CODES.KERNEL_WARMUP_FAILED, 'mount-tree', `mountTree('${M1_BOOT_PREWARM_TREE_KEY}') 抛错：${safeErrorMessage(error)}`, {
+      causeCode: error && typeof error.code === 'string' ? error.code : undefined,
+    });
+  }
+  if (!mountResult || typeof mountResult !== 'object') {
+    return failWithCleanup(M1_BOOT_PREWARM_ERROR_CODES.KERNEL_WARMUP_FAILED, 'mount-tree', 'mountTree 返回值必须为对象');
+  }
+  if (mountResult.status !== AUDIT_STATUS_OK) {
+    return failWithCleanup(M1_BOOT_PREWARM_ERROR_CODES.KERNEL_WARMUP_FAILED, 'mount-tree', `空 descriptor 预热返回 status=${describe(mountResult.status)}（期望 ${AUDIT_STATUS_OK}）`);
+  }
+  if (mountResult.boxCount !== 0) {
+    const code = isFiniteNonNegative(mountResult.boxCount) && mountResult.boxCount > 0
+      ? M1_BOOT_PREWARM_ERROR_CODES.TEMPLATE_DATA_TOUCHED
+      : M1_BOOT_PREWARM_ERROR_CODES.KERNEL_WARMUP_FAILED;
+    return failWithCleanup(code, 'verify', `空 descriptor 预热返回 boxCount=${describe(mountResult.boxCount)}（必须为 0，否则触碰了模板布局数据）`);
+  }
+  if (mountResult.needsFull !== false) {
+    return failWithCleanup(M1_BOOT_PREWARM_ERROR_CODES.KERNEL_WARMUP_FAILED, 'verify', `空 descriptor 预热返回 needsFull=${describe(mountResult.needsFull)}（必须为 false）`);
+  }
+  for (const [key, expected] of [['descriptorNodeCount', 0], ['templateCount', 0], ['templatesCompiled', 0], ['templateLevelWarmupPoints', 0]]) {
+    const f = ownOn(mountResult, key);
+    if (f.present && f.value !== expected) {
+      return failWithCleanup(
+        f.value > expected ? M1_BOOT_PREWARM_ERROR_CODES.TEMPLATE_DATA_TOUCHED : M1_BOOT_PREWARM_ERROR_CODES.KERNEL_WARMUP_FAILED,
+        'verify',
+        `空 descriptor 预热返回 ${key}=${describe(f.value)}（期望 ${expected}）`,
+      );
+    }
+  }
+
+  let info;
+  try {
+    info = session.sessionInfo(M1_BOOT_PREWARM_TREE_KEY);
+  } catch (error) {
+    return failWithCleanup(M1_BOOT_PREWARM_ERROR_CODES.KERNEL_WARMUP_FAILED, 'verify', `sessionInfo 抛错：${safeErrorMessage(error)}`);
+  }
+  if (!info || typeof info !== 'object') {
+    return failWithCleanup(M1_BOOT_PREWARM_ERROR_CODES.KERNEL_WARMUP_FAILED, 'verify', '空 descriptor 预热后 sessionInfo 必须返回 tree 信息');
+  }
+  if (info.internedStyleCount !== 1) {
+    return failWithCleanup(M1_BOOT_PREWARM_ERROR_CODES.KERNEL_WARMUP_FAILED, 'verify', `internedStyleCount=${describe(info.internedStyleCount)}（空 descriptor 期望 1 个空样式）`);
+  }
+  for (const key of ['nodeCount', 'templateCount', 'templatesCompiled']) {
+    const f = ownOn(info, key);
+    if (f.present && f.value !== 0) {
+      return failWithCleanup(M1_BOOT_PREWARM_ERROR_CODES.TEMPLATE_DATA_TOUCHED, 'verify', `空 descriptor 预热后 sessionInfo.${key}=${describe(f.value)}（必须为 0）`);
+    }
+  }
+  const countersAfterMount = readKernelTemplateTouchCounters(session);
+  const mountViolations = counterDeltaViolations(countersBefore, countersAfterMount, 'templateTouches');
+  if (mountViolations.length > 0) {
+    return failWithCleanup(M1_BOOT_PREWARM_ERROR_CODES.TEMPLATE_DATA_TOUCHED, 'verify', mountViolations[0]);
+  }
+
+  let disposeResult;
+  try {
+    disposeResult = session.dispose(M1_BOOT_PREWARM_TREE_KEY);
+  } catch (error) {
+    return failWithCleanup(M1_BOOT_PREWARM_ERROR_CODES.KERNEL_WARMUP_FAILED, 'cleanup', `dispose 抛错：${safeErrorMessage(error)}`);
+  }
+  if (disposeResult !== true) {
+    return failWithCleanup(M1_BOOT_PREWARM_ERROR_CODES.KERNEL_WARMUP_FAILED, 'cleanup', `dispose('${M1_BOOT_PREWARM_TREE_KEY}') 返回 ${describe(disposeResult)}（期望 true）`);
+  }
+  let infoAfterDispose;
+  try {
+    infoAfterDispose = session.sessionInfo(M1_BOOT_PREWARM_TREE_KEY);
+  } catch (error) {
+    return failWithCleanup(M1_BOOT_PREWARM_ERROR_CODES.KERNEL_WARMUP_FAILED, 'cleanup', `dispose 后 sessionInfo 抛错：${safeErrorMessage(error)}`);
+  }
+  if (infoAfterDispose !== null) {
+    return failWithCleanup(M1_BOOT_PREWARM_ERROR_CODES.KERNEL_WARMUP_FAILED, 'cleanup', `dispose 后 sessionInfo 必须为 null（收到 ${describe(infoAfterDispose)}）`);
+  }
+  try {
+    session.disposeAll();
+    disposedAll = true;
+  } catch (error) {
+    return failWithCleanup(M1_BOOT_PREWARM_ERROR_CODES.KERNEL_WARMUP_FAILED, 'cleanup', `disposeAll 抛错：${safeErrorMessage(error)}`);
+  }
+  let stats;
+  try {
+    stats = session.stats;
+  } catch (error) {
+    return bootWarmupFailure(M1_BOOT_PREWARM_ERROR_CODES.KERNEL_WARMUP_FAILED, 'verify', `读取 kernel session stats 抛错：${safeErrorMessage(error)}`, { clock: clock.source });
+  }
+  if (!stats || typeof stats !== 'object') {
+    return bootWarmupFailure(M1_BOOT_PREWARM_ERROR_CODES.KERNEL_WARMUP_FAILED, 'verify', 'kernel session stats 缺失', { clock: clock.source });
+  }
+  if (stats.fullCount !== 1) {
+    return bootWarmupFailure(M1_BOOT_PREWARM_ERROR_CODES.KERNEL_WARMUP_FAILED, 'verify', `stats.fullCount=${describe(stats.fullCount)}（期望 1 次空 FULL step）`, { clock: clock.source });
+  }
+  if (stats.sessionFreeCount !== 1) {
+    return bootWarmupFailure(M1_BOOT_PREWARM_ERROR_CODES.KERNEL_WARMUP_FAILED, 'verify', `stats.sessionFreeCount=${describe(stats.sessionFreeCount)}（期望释放 1 个 session）`, { clock: clock.source });
+  }
+  const countersAfter = readKernelTemplateTouchCounters(session);
+  const totalViolations = counterDeltaViolations(countersBefore, countersAfter, 'templateTouches');
+  if (totalViolations.length > 0) {
+    return bootWarmupFailure(M1_BOOT_PREWARM_ERROR_CODES.TEMPLATE_DATA_TOUCHED, 'verify', totalViolations[0], { clock: clock.source });
+  }
+  const endReading = readWarmupClockValue(clock);
+  if (!endReading.ok) {
+    return bootWarmupFailure(M1_BOOT_PREWARM_ERROR_CODES.CLOCK_INVALID, 'clock', endReading.message, { clock: clock.source });
+  }
+  const elapsed = endReading.value - startMs;
+  if (typeof elapsed !== 'number' || !Number.isFinite(elapsed) || elapsed < 0) {
+    return bootWarmupFailure(M1_BOOT_PREWARM_ERROR_CODES.CLOCK_INVALID, 'clock', `kernelEmptyStepMs 必须为有限非负数值（clock 非单调；收到 ${describe(elapsed)}）`, { clock: clock.source });
+  }
+  const kernelEmptyStepMs = roundBootMs(elapsed);
+  return deepFreeze({
+    schemaVersion: M1_BOOT_PREWARM_KERNEL_WARMUP_SCHEMA_VERSION,
+    kind: M1_BOOT_PREWARM_KERNEL_WARMUP_KIND,
+    tool: M1_BOOT_PREWARM_KERNEL_WARMUP_TOOL,
+    ok: true,
+    status: 'ok',
+    treeKey: M1_BOOT_PREWARM_TREE_KEY,
+    viewport: { ...viewport },
+    descriptor,
+    descriptorKeys: Object.keys(descriptor),
+    descriptorNodeCount: 0,
+    mountStatus: AUDIT_STATUS_OK,
+    boxCount: 0,
+    needsFull: false,
+    internedStyleCount: 1,
+    disposeResult: true,
+    fullCount: 1,
+    sessionFreeCount: 1,
+    kernelEmptyStepMs,
+    timingMs: kernelEmptyStepMs,
+    wasmInstantiateMs: instantiateMs,
+    clock: clock.source,
+    templateTouches: 0,
+    templateTouchCounters: { before: countersBefore, after: countersAfter },
+    negativeVerification: {
+      templateLevelWarmupPoints: 0,
+      templateDataTouched: false,
+      templatesCompiled: 0,
+      templateLayoutPerformed: false,
+      templateDrawPerformed: false,
+      glyphAtlasBuilt: false,
+      kernelFullSteps: 1,
+      kernelBoxCount: 0,
+      verified: true,
+    },
+    boundary: {
+      ...M1_BOOT_PREWARM_BOUNDARY,
+      scope: 'engine-level-zero-template-kernel-compile-warmup',
+      completedBeforeFirstMount: true,
+    },
+    errors: [],
+  });
+}
+
+function extractBootPrewarmFromDisclosure(disclosure) {
+  if (!isPlainObject(disclosure)) return null;
+  const bp = ownOn(disclosure, 'bootPrewarm');
+  if (bp.present && !bp.unreadable && bp.value !== undefined) return { raw: bp.value, field: 'bootPrewarm' };
+  const bpMs = ownOn(disclosure, 'bootPrewarmMs');
+  if (bpMs.present && !bpMs.unreadable && bpMs.value !== undefined) {
+    // 只有 bootPrewarmMs 数值而没有分项清单：仍送入校验器，缺项 fail-closed（绝不伪造 0）。
+    return { raw: { bootPrewarmMs: bpMs.value }, field: 'bootPrewarmMs' };
+  }
+  return null;
+}
+
+function withPlanBootPrewarm(plan, disclosure) {
+  if (plan === null || typeof plan !== 'object' || disclosure === null || disclosure === undefined) return plan;
+  return deepFreeze({ ...plan, bootPrewarm: disclosure });
 }
 
 // Strict single-read JSON snapshot (same discipline as M369 cloneStrict):
@@ -626,14 +1580,16 @@ function summarizeLockPaths({ teamDirRaw, lockPathRaw, slotsDirRaw }) {
 function prepareRunnerInput(options) {
   const errors = [];
   const warnings = [];
-  const pushError = (code, errorPath, message) => {
-    errors.push({
+  const pushError = (code, errorPath, message, details) => {
+    const entry = {
       source: M1_FORMAL_WINDOW_RUN_TOOL,
       stage: 'preflight',
       code,
       path: errorPath === undefined || errorPath === '' ? '$' : errorPath,
       message,
-    });
+    };
+    if (details !== undefined) entry.details = details;
+    errors.push(entry);
   };
 
   let raw = {};
@@ -652,6 +1608,10 @@ function prepareRunnerInput(options) {
   let windowOutcome;
   let windowOutcomeProvided = false;
   let windowOutcomeKind = 'none';
+  let bootPrewarmKind = 'none';
+  let bootPrewarmOption;
+  let staticBootPrewarmRaw = null;
+  let bootPrewarmDisclosure = null;
   let driversInfo = emptyDriverBinding();
   const lockOptions = {};
   let lockRaw = {};
@@ -731,6 +1691,22 @@ function prepareRunnerInput(options) {
         windowOutcomeKind = 'object';
       } else {
         pushError('invalid-option', 'windowOutcome', `windowOutcome 必须为普通对象或函数（收到 ${describe(outcomeField.value)}）`);
+      }
+    }
+
+    // M443: bootPrewarm provider/callback 或分项对象（execute 阶段在锁外调用；dry-run 零调用）
+    const bootPrewarmField = ownFieldSafe(raw, 'bootPrewarm');
+    if (bootPrewarmField.present && bootPrewarmField.unreadable) {
+      pushError('invalid-option', 'bootPrewarm', 'bootPrewarm 无法读取（getter 抛错）');
+    } else if (bootPrewarmField.present && bootPrewarmField.value !== undefined) {
+      if (typeof bootPrewarmField.value === 'function') {
+        bootPrewarmKind = 'provider';
+        bootPrewarmOption = bootPrewarmField.value;
+      } else if (isPlainObject(bootPrewarmField.value)) {
+        bootPrewarmKind = 'object';
+        bootPrewarmOption = bootPrewarmField.value;
+      } else {
+        pushError('invalid-option', 'bootPrewarm', `bootPrewarm 必须为引擎级 boot 分项对象或 provider 函数（收到 ${describe(bootPrewarmField.value)}）`);
       }
     }
 
@@ -849,6 +1825,51 @@ function prepareRunnerInput(options) {
     }
 
     driversInfo = resolveDriverBinding(raw, pushError);
+  }
+
+  // ---- M443: bootPrewarm disclosure (static option / driverDeps prepare.disclosure / provider pending) ----
+  if (raw !== null && bootPrewarmKind === 'none') {
+    const depsField = ownFieldSafe(raw, 'driverDeps');
+    if (depsField.present && !depsField.unreadable && isPlainObject(depsField.value)) {
+      const prepField = ownFieldSafe(depsField.value, 'prepare');
+      if (prepField.present && !prepField.unreadable && isPlainObject(prepField.value)) {
+        const discField = ownFieldSafe(prepField.value, 'disclosure');
+        if (discField.present && !discField.unreadable && isPlainObject(discField.value)) {
+          const extracted = extractBootPrewarmFromDisclosure(discField.value);
+          if (extracted !== null) {
+            staticBootPrewarmRaw = extracted.raw;
+            bootPrewarmKind = 'driverDeps';
+          }
+        }
+      }
+    }
+  }
+  if (bootPrewarmKind === 'provider') {
+    bootPrewarmDisclosure = buildM1BootPrewarmDisclosure(undefined, { source: 'provider', pending: true });
+  } else if (bootPrewarmKind === 'object') {
+    bootPrewarmDisclosure = buildM1BootPrewarmDisclosure(bootPrewarmOption, { source: 'option' });
+    if (!bootPrewarmDisclosure.ok) {
+      const first = bootPrewarmDisclosure.errors[0];
+      pushError(
+        'boot-prewarm-invalid',
+        'bootPrewarm',
+        `bootPrewarm 分项非法/缺项（fail-closed，不得伪造成 0）：${first ? `[${first.code}] ${first.message}` : 'invalid'}`,
+        { errors: bootPrewarmDisclosure.errors },
+      );
+    }
+  } else if (bootPrewarmKind === 'driverDeps') {
+    bootPrewarmDisclosure = buildM1BootPrewarmDisclosure(staticBootPrewarmRaw, { source: 'driverDeps-disclosure' });
+    if (!bootPrewarmDisclosure.ok) {
+      const first = bootPrewarmDisclosure.errors[0];
+      pushError(
+        'boot-prewarm-invalid',
+        'driverDeps.prepare.disclosure.bootPrewarm',
+        `driverDeps.prepare.disclosure.bootPrewarm 分项非法/缺项（fail-closed，不得伪造成 0）：${first ? `[${first.code}] ${first.message}` : 'invalid'}`,
+        { errors: bootPrewarmDisclosure.errors },
+      );
+    }
+  } else {
+    bootPrewarmDisclosure = buildM1BootPrewarmDisclosure(undefined, { source: 'none' });
   }
 
   const paths = summarizeLockPaths({ teamDirRaw, lockPathRaw, slotsDirRaw });
@@ -985,6 +2006,7 @@ function prepareRunnerInput(options) {
     ],
     exitCodes: M1_FORMAL_WINDOW_RUN_EXIT_CODES,
     lockedOuterMetaFields: [...M1_FORMAL_REQUIRED_OUTER_META_FIELDS],
+    bootPrewarm: bootPrewarmDisclosure,
     guards: {
       browserLaunchedByRunner: false,
       reportsWrite: false,
@@ -1021,6 +2043,9 @@ function prepareRunnerInput(options) {
       lockOptions,
       paths,
       callerDrivers: driversInfo.callerDrivers,
+      bootPrewarmKind,
+      bootPrewarmOption,
+      staticBootPrewarmRaw,
     },
   };
 }
@@ -1342,7 +2367,7 @@ function resolveRunGeneratedAt(plan, lockOptions) {
  */
 export async function runM1FormalWindowRunner(options = {}) {
   const prepared = prepareRunnerInput(options);
-  const plan = prepared.plan;
+  let plan = prepared.plan;
 
   // ---- dry-run: zero side effects ----
   if (prepared.dryRun) {
@@ -1368,6 +2393,7 @@ export async function runM1FormalWindowRunner(options = {}) {
 
   const {
     windowId, phaseTimeoutMs, lockDriver, windowOutcome, lockOptions, paths, callerDrivers,
+    bootPrewarmKind, bootPrewarmOption,
   } = prepared.resolved;
   const timerSet = typeof lockOptions.setTimeout === 'function' ? lockOptions.setTimeout : setTimeout;
   const timerClear = typeof lockOptions.clearTimeout === 'function' ? lockOptions.clearTimeout : clearTimeout;
@@ -1375,6 +2401,83 @@ export async function runM1FormalWindowRunner(options = {}) {
   const errors = [];
   const warnings = plan.warnings.slice();
   const notes = [];
+
+  // ---- M443: engine-level boot prewarm provider (pre-lock, outside the timed window) ----
+  let resolvedBootPrewarm = plan.bootPrewarm;
+  if (bootPrewarmKind === 'provider') {
+    const providerCtx = deepFreeze({
+      windowId,
+      phaseId: 'pre-lock-prep',
+      inWindow: false,
+      lockHeld: false,
+      timeoutMs: phaseTimeoutMs,
+      hook: 'bootPrewarm',
+    });
+    let rawProviderResult;
+    try {
+      rawProviderResult = await bootPrewarmOption(providerCtx);
+    } catch (error) {
+      const failedDisclosure = buildM1BootPrewarmDisclosure(undefined, {
+        source: 'provider',
+        failed: true,
+        message: `bootPrewarm provider 抛错：${safeErrorMessage(error)}`,
+      });
+      errors.push({
+        source: M1_FORMAL_WINDOW_RUN_TOOL,
+        stage: 'pre-lock-prep',
+        code: 'boot-prewarm-provider-threw',
+        path: 'bootPrewarm',
+        message: `bootPrewarm provider 抛错（锁外、建锁前 fail-closed）：${safeErrorMessage(error)}`,
+      });
+      return makeRunResult(withPlanBootPrewarm(plan, failedDisclosure), {
+        dryRun: false,
+        executed: true,
+        stage: 'pre-lock-prep',
+        ok: false,
+        windowValid: false,
+        formalPass: false,
+        overallPass: false,
+        exitCode: M1_FORMAL_WINDOW_RUN_EXIT_CODES.FAIL,
+        generatedAt: runGeneratedAt,
+        preLockPrep: true,
+        errors,
+        warnings,
+        notes: ['bootPrewarm provider 抛错：未调用 prepareWindow/窗内臂、未探测/创建锁，fail-closed 返回结构化拒绝'],
+      });
+    }
+    const providerDisclosure = buildM1BootPrewarmDisclosure(rawProviderResult, { source: 'provider' });
+    if (!providerDisclosure.ok) {
+      const first = providerDisclosure.errors[0];
+      errors.push({
+        source: M1_FORMAL_WINDOW_RUN_TOOL,
+        stage: 'pre-lock-prep',
+        code: 'boot-prewarm-invalid',
+        path: 'bootPrewarm',
+        message: `bootPrewarm provider 返回分项非法/缺项（fail-closed，不得伪造成 0）：${first ? `[${first.code}] ${first.message}` : 'invalid'}`,
+        details: { errors: providerDisclosure.errors },
+      });
+      return makeRunResult(withPlanBootPrewarm(plan, providerDisclosure), {
+        dryRun: false,
+        executed: true,
+        stage: 'pre-lock-prep',
+        ok: false,
+        windowValid: false,
+        formalPass: false,
+        overallPass: false,
+        exitCode: M1_FORMAL_WINDOW_RUN_EXIT_CODES.FAIL,
+        generatedAt: runGeneratedAt,
+        preLockPrep: true,
+        errors,
+        warnings,
+        notes: ['bootPrewarm provider 分项缺项/非法：未调用 prepareWindow/窗内臂、未探测/创建锁，fail-closed 返回结构化拒绝'],
+      });
+    }
+    resolvedBootPrewarm = providerDisclosure;
+    plan = withPlanBootPrewarm(plan, providerDisclosure);
+  }
+  const resolvePrepareBootPrewarm = bootPrewarmKind === 'none' || bootPrewarmKind === 'driverDeps';
+  let prepareBootPrewarm = null;
+  let prepareBootPrewarmInvalid = null;
 
   // ---- 1. pre-lock prep (OUTSIDE the lock) ----
   const prepCtx = deepFreeze({
@@ -1412,6 +2515,25 @@ export async function runM1FormalWindowRunner(options = {}) {
       };
     } else {
       prepSnapshot = snap.value;
+      if (resolvePrepareBootPrewarm) {
+        const extracted = extractBootPrewarmFromDisclosure(prepSnapshot.disclosure);
+        if (extracted !== null) {
+          const built = buildM1BootPrewarmDisclosure(extracted.raw, { source: 'prepare-disclosure' });
+          if (!built.ok) {
+            prepareBootPrewarmInvalid = built;
+            const first = built.errors[0];
+            prepFailure = {
+              code: 'boot-prewarm-invalid',
+              phase: 'pre-lock-prep',
+              driver: 'prepareWindow',
+              message: `prepareWindow disclosure.${extracted.field} 分项非法/缺项（fail-closed，不得伪造成 0）：${first ? `[${first.code}] ${first.message}` : 'invalid'}`,
+              details: { errors: built.errors },
+            };
+          } else {
+            prepareBootPrewarm = built;
+          }
+        }
+      }
     }
   } catch (error) {
     prepFailure = describeGuardedFailure(error, { phaseId: 'pre-lock-prep', driverName: 'prepareWindow', timeoutCode: 'phase-timeout' });
@@ -1428,7 +2550,10 @@ export async function runM1FormalWindowRunner(options = {}) {
     if (prepFailure.driverCode) entry.driverCode = prepFailure.driverCode;
     if (prepFailure.details) entry.details = prepFailure.details;
     errors.push(entry);
-    return makeRunResult(plan, {
+    const prepFailurePlan = prepFailure.code === 'boot-prewarm-invalid' && prepareBootPrewarmInvalid !== null
+      ? withPlanBootPrewarm(plan, prepareBootPrewarmInvalid)
+      : plan;
+    return makeRunResult(prepFailurePlan, {
       dryRun: false,
       executed: true,
       stage: 'pre-lock-prep',
@@ -1443,6 +2568,19 @@ export async function runM1FormalWindowRunner(options = {}) {
       warnings,
       notes: ['pre-lock-prep 在锁外失败：未探测/创建锁、未调用窗内驱动，fail-closed 返回结构化拒绝'],
     });
+  }
+
+  // ---- M443: prepareWindow disclosure.bootPrewarm（drivers/env 通道）----
+  if (prepareBootPrewarm !== null) {
+    resolvedBootPrewarm = prepareBootPrewarm;
+    plan = withPlanBootPrewarm(plan, prepareBootPrewarm);
+  }
+  if (resolvedBootPrewarm && resolvedBootPrewarm.measured === true) {
+    // docs/06 §2.4.3：bootPrewarmMs 写入报告 disclosure（outerMeta 严格快照保持原样）
+    prepSnapshot = {
+      ...prepSnapshot,
+      disclosure: { ...prepSnapshot.disclosure, bootPrewarm: resolvedBootPrewarm },
+    };
   }
 
   // ---- 2. lock protocol with the seven M1 in-window arms inside runInWindow ----
@@ -2427,6 +3565,14 @@ export const M1_FORMAL_WINDOW_RUN = Object.freeze({
   inWindowDrivers: M1_FORMAL_WINDOW_RUN_IN_WINDOW_DRIVERS,
   lockSteps: M1_FORMAL_WINDOW_RUN_LOCK_STEPS,
   lockedOuterMetaFields: M1_FORMAL_REQUIRED_OUTER_META_FIELDS,
+  bootPrewarm: Object.freeze({
+    schemaVersion: M1_BOOT_PREWARM_SCHEMA_VERSION,
+    kind: M1_BOOT_PREWARM_KIND,
+    treeKey: M1_BOOT_PREWARM_TREE_KEY,
+    timingKeys: M1_BOOT_PREWARM_TIMING_KEYS,
+    errorCodes: M1_BOOT_PREWARM_ERROR_CODES,
+    kernelWarmupSchemaVersion: M1_BOOT_PREWARM_KERNEL_WARMUP_SCHEMA_VERSION,
+  }),
   lockDriver: Object.freeze({
     tool: FORMAL_WINDOW_LOCK_DRIVER_TOOL,
     schemaVersion: FORMAL_WINDOW_LOCK_DRIVER_SCHEMA_VERSION,
