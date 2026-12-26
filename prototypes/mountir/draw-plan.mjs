@@ -323,46 +323,56 @@ export function computeGlyphQuadSnap({ designStartY, fontSize, designQuadH, glyp
 // the integer CSS pixel grid. M318 extends the rewrite to the native 1:1 cell quad
 // and page-addressed glyph index when the node's (fontSize,dpr) has a native page;
 // the legacy branch below stays byte-identical for odd/unsupported DPRs.
+// M428: the native and legacy rewrites live in separate helpers so a cold mount only
+// compiles the branch its glyph metrics use; applyKernelDrawList pre-filters on
+// kindLabel === 'glyph' before calling this validating dispatcher.
 export function snapKernelGlyphItem(item, glyphMetrics) {
   if (!item || item.kindLabel !== 'glyph' || !item.node || !Array.isArray(item.localRect) || !glyphMetrics) return item;
   if (!(glyphMetrics.cellH > 0) || !(glyphMetrics.fontSize > 0)) return item;
   const r = item.localRect;
   if (r.length !== 4 || !Number.isFinite(r[0]) || !Number.isFinite(r[1]) || !Number.isFinite(r[2]) || !Number.isFinite(r[3])) return item;
-  const designQuadH = Math.round(glyphMetrics.cellH * (item.node.fontSize / glyphMetrics.fontSize));
   const nativeEntry = nativeGlyphEntryFor(glyphMetrics, item.node.fontSize);
-  if (nativeEntry) {
-    const dpr = glyphMetrics.nativePlan.dpr;
-    const scale = item.node.fontSize / glyphMetrics.fontSize;
-    const nominalOffset = (glyphMetrics.cellH / 2 + glyphMetrics.fontSize * 0.35) * scale;
-    const rasterBaseline = Math.round(glyphMetrics.cellH / 2 + glyphMetrics.fontSize * 0.35);
-    const nativeQuadW = (glyphMetrics.cellW - 1) / dpr;
-    const nativeQuadH = (glyphMetrics.cellH - 1) / dpr;
-    const designCenterX = (r[0] + r[2]) / 2;
-    // M318-R1: an item that already carries the native quad shape (integer
-    // design quads can never equal the fractional (cell-1)/dpr quad) is
-    // recovered from its own snapped rect so re-snapping is idempotent in Y as
-    // well as in the glyph index.
-    const alreadyNative = Math.abs((r[2] - r[0]) - nativeQuadW) < 1e-6
-      && Math.abs((r[3] - r[1]) - nativeQuadH) < 1e-6;
-    const baselineY = alreadyNative
-      ? Math.round(r[1] + (rasterBaseline - 0.5) / dpr)
-      : Math.round(Math.round(r[1]) + nominalOffset);
-    const x0 = designCenterX - nativeQuadW / 2;
-    const y0 = baselineY - (rasterBaseline - 0.5) / dpr;
-    const x1 = Math.fround(x0 + nativeQuadW);
-    const y1 = Math.fround(y0 + nativeQuadH);
-    // M318-R1: page-addressed glyph indexes (>= ATLAS_PAGE_SLOTS) are decoded
-    // back to the logical code-point slot before re-encoding so snapping a
-    // native glyph item twice is idempotent instead of double-adding slotBase.
-    const rawSlot = item.glyphIndex;
-    const baseSlot = rawSlot >= ATLAS_PAGE_SLOTS ? decodeAtlasGlyphIndex(rawSlot) : rawSlot;
-    const glyphIndex = item.active === false || !(baseSlot >= 0)
-      ? -1
-      : encodeAtlasGlyphIndex(nativeEntry.slotBase || 0, baseSlot);
-    if (r[0] === x0 && r[1] === y0 && r[2] === x1 && r[3] === y1 && item.glyphIndex === glyphIndex) return item;
-    const localRect = [x0, y0, x1, y1];
-    return { ...item, localRect, rect: localRect, glyphIndex };
-  }
+  return nativeEntry ? _snapNativeGlyphItem(item, glyphMetrics, nativeEntry) : _snapLegacyGlyphItem(item, glyphMetrics);
+}
+
+function _snapNativeGlyphItem(item, glyphMetrics, nativeEntry) {
+  const r = item.localRect;
+  const dpr = glyphMetrics.nativePlan.dpr;
+  const scale = item.node.fontSize / glyphMetrics.fontSize;
+  const nominalOffset = (glyphMetrics.cellH / 2 + glyphMetrics.fontSize * 0.35) * scale;
+  const rasterBaseline = Math.round(glyphMetrics.cellH / 2 + glyphMetrics.fontSize * 0.35);
+  const nativeQuadW = (glyphMetrics.cellW - 1) / dpr;
+  const nativeQuadH = (glyphMetrics.cellH - 1) / dpr;
+  const designCenterX = (r[0] + r[2]) / 2;
+  // M318-R1: an item that already carries the native quad shape (integer
+  // design quads can never equal the fractional (cell-1)/dpr quad) is
+  // recovered from its own snapped rect so re-snapping is idempotent in Y as
+  // well as in the glyph index.
+  const alreadyNative = Math.abs((r[2] - r[0]) - nativeQuadW) < 1e-6
+    && Math.abs((r[3] - r[1]) - nativeQuadH) < 1e-6;
+  const baselineY = alreadyNative
+    ? Math.round(r[1] + (rasterBaseline - 0.5) / dpr)
+    : Math.round(Math.round(r[1]) + nominalOffset);
+  const x0 = designCenterX - nativeQuadW / 2;
+  const y0 = baselineY - (rasterBaseline - 0.5) / dpr;
+  const x1 = Math.fround(x0 + nativeQuadW);
+  const y1 = Math.fround(y0 + nativeQuadH);
+  // M318-R1: page-addressed glyph indexes (>= ATLAS_PAGE_SLOTS) are decoded
+  // back to the logical code-point slot before re-encoding so snapping a
+  // native glyph item twice is idempotent instead of double-adding slotBase.
+  const rawSlot = item.glyphIndex;
+  const baseSlot = rawSlot >= ATLAS_PAGE_SLOTS ? decodeAtlasGlyphIndex(rawSlot) : rawSlot;
+  const glyphIndex = item.active === false || !(baseSlot >= 0)
+    ? -1
+    : encodeAtlasGlyphIndex(nativeEntry.slotBase || 0, baseSlot);
+  if (r[0] === x0 && r[1] === y0 && r[2] === x1 && r[3] === y1 && item.glyphIndex === glyphIndex) return item;
+  const localRect = [x0, y0, x1, y1];
+  return { ...item, localRect, rect: localRect, glyphIndex };
+}
+
+function _snapLegacyGlyphItem(item, glyphMetrics) {
+  const r = item.localRect;
+  const designQuadH = Math.round(glyphMetrics.cellH * (item.node.fontSize / glyphMetrics.fontSize));
   const snap = computeGlyphQuadSnap({
     designStartY: Math.round(r[1]),
     fontSize: item.node.fontSize,
@@ -1046,10 +1056,11 @@ export class MountDrawPlan {
           if (deferPoolPacking) {
             binding.quadPoolSlots = [];
             binding.glyphFloatOffsets = new Int32Array(0);
-            // M311: deferPoolPacking never calls _writeTextBinding before the kernel
-            // repack rebinds quadPoolSlots/geometry; allocating scratchGlyphs here
-            // per text slot was pure cold cost. _writeTextBinding lazily allocates
-            // it on first use, so behavior is identical for every later writer.
+            // M311/M428: deferPoolPacking never calls _writeTextBinding before the
+            // kernel repack; the kernel draw items already write the glyph indexes
+            // and the repack only rebinds quadPoolSlots/geometry, so allocating
+            // scratchGlyphs here per text slot was pure cold cost. _writeTextBinding
+            // lazily allocates it on first use, so every later writer is identical.
             binding.scratchGlyphs = null;
             binding.blockSlot = -1;
             if (node.prototypeTextBlock) binding.geometry = computeTextSlotGeometry(node, this.glyphMetrics);
@@ -2086,7 +2097,11 @@ export class MountDrawPlan {
       const runStart = runStarts[ci];
       for (let k = 0; k < itemCount; k += 1) {
         const rawItem = drawItems[flatOrder[runStart + k]];
-        const item = this.glyphMetrics ? snapKernelGlyphItem(rawItem, this.glyphMetrics) : rawItem;
+        // M428 (A2): only glyph items are rewritten by snapKernelGlyphItem; every
+        // other kind passes through unchanged, so skip the call for them.
+        const item = this.glyphMetrics && rawItem && rawItem.kindLabel === 'glyph'
+          ? snapKernelGlyphItem(rawItem, this.glyphMetrics)
+          : rawItem;
         const poolSlot = cursor;
         cursor += 1;
         writeKernelInstanceF32(nextSlotF32, poolSlot * V_FLOATS, item);
@@ -2135,8 +2150,11 @@ export class MountDrawPlan {
             if (!binding.prototypeTextBlock) {
               const box = binding.kernelBox || binding.node.box;
               binding.geometry = computeTextSlotGeometry(binding.node, this.glyphMetrics, box);
-              const curText = comp.textValues.get(slotDef.name);
-              if (typeof curText === 'string') this._writeTextBinding(comp.handle, comp, binding, curText, false);
+              // M428 (A3): the kernel draw items already carry the glyph indexes
+              // (snapKernelGlyphItem page-encodes native slots) that
+              // writeKernelInstanceF32 stored into AUX0, so the rebind no longer
+              // rewrites pool AUX0 through _writeTextBinding; scratchGlyphs stays
+              // lazily allocated until the first slot update.
             }
           } else if (slotDef.type === 'progress') {
             const parts = comp.nodeParts.get(slotDef.nodeId) || [];
