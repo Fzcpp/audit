@@ -227,6 +227,9 @@ export function verdictFingerprint(verdict) {
         goldenKind: verdict.disclosure.golden.goldenKind === undefined ? null : verdict.disclosure.golden.goldenKind,
       }
       : null,
+    bootPrewarm: isPlainObject(verdict.disclosure) && verdict.disclosure.bootPrewarm !== undefined
+      ? verdict.disclosure.bootPrewarm
+      : null,
   };
   try {
     return JSON.stringify(safe);

@@ -51,6 +51,10 @@ import {
   M1_MEASUREMENT_BUNDLE_SCHEMA_VERSION,
   normalizeM1MeasurementBundle,
 } from './formal-gate-producer.mjs';
+import {
+  M1_FORMAL_BOOT_PREWARM_EXTENSION_PATH,
+  validateM1BootPrewarmDisclosure,
+} from './boot-prewarm-disclosure.mjs';
 
 export const M1_BUNDLE_ASSEMBLY_SCHEMA_VERSION = 'audit-m1-bundle-assembly/1';
 export const M1_BUNDLE_ASSEMBLY_KIND = 'audit-m1-bundle-assembly';
@@ -179,6 +183,7 @@ const DISCLOSURE_SNAKE_ALIASES = Object.freeze({
   gl_counting: 'glCounting',
   golden_kind: 'goldenKind',
   golden_provenance: 'goldenProvenance',
+  boot_prewarm: 'bootPrewarm',
 });
 
 const TIER_COUNTS_SNAKE_ALIASES = Object.freeze({
@@ -1341,7 +1346,23 @@ function validateDisclosureInput(disclosure, envViewport, errors) {
     }
   }
 
-  return { golden, dprReadback };
+  let bootPrewarm = null;
+  let bootPrewarmPresent = false;
+  const bootField = readOwn(disclosure, 'bootPrewarm');
+  if (bootField.present) {
+    bootPrewarmPresent = true;
+    const bootResult = validateM1BootPrewarmDisclosure(bootField.value, {
+      basePath: M1_FORMAL_BOOT_PREWARM_EXTENSION_PATH,
+      source: 'bundle-assembly',
+    });
+    if (!bootResult.ok) {
+      for (const e of bootResult.errors) addError(errors, e.code, e.path, e.message);
+    } else {
+      bootPrewarm = bootResult.value;
+    }
+  }
+
+  return { golden, dprReadback, bootPrewarm, bootPrewarmPresent };
 }
 
 function crossCheckDprReadback(visualDpr, disclosureDpr, errors) {
@@ -1675,12 +1696,15 @@ export function assembleM1FormalMeasurementBundle(input, options = {}) {
 
   if (errors.length > 0) return fail();
 
+  const disclosureOut = disclosureInfo && disclosureInfo.bootPrewarmPresent
+    ? { ...cloned.disclosure, bootPrewarm: disclosureInfo.bootPrewarm }
+    : cloned.disclosure;
   const bundle = {
     schemaVersion: M1_MEASUREMENT_BUNDLE_SCHEMA_VERSION,
     generatedAt,
     environment: cloned.environment,
     evidenceLayers: cloned.evidenceLayers,
-    disclosure: cloned.disclosure,
+    disclosure: disclosureOut,
     coldMount: sections.coldMount,
     hudL1: sections.hudL1,
     box: visual.box,

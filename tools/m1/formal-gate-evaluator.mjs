@@ -15,6 +15,11 @@ import {
   M1_FORMAL_VERIFIED_FIELDS,
   M1_FORMAL_GOLDEN_KIND,
 } from './formal-gate-schema.mjs';
+import {
+  M1_FORMAL_BOOT_PREWARM_EXTENSION_PATH,
+  summarizeM1BootPrewarmDisclosure,
+  validateM1BootPrewarmDisclosure,
+} from './boot-prewarm-disclosure.mjs';
 
 export {
   M1_FORMAL_GATE_FIELDS,
@@ -94,6 +99,17 @@ export function renderM1FormalVerdictMarkdown(verdict) {
   lines.push(`- 窗口：windowValid=${safeText(windowInfo.windowValid)}，exclusiveWindow=${safeText(windowInfo.exclusiveWindow)}，source=${safeText(windowInfo.source)}，outerMetaPresent=${safeText(windowInfo.outerMetaPresent)}`);
   const golden = isPlainObject(v.disclosure) && isPlainObject(v.disclosure.golden) ? v.disclosure.golden : {};
   lines.push(`- golden：provenance=${safeText(ownValue(golden, 'provenance') ?? '—')}，goldenKind=${safeText(ownValue(golden, 'goldenKind') ?? '—')}`);
+  const boot = isPlainObject(v.disclosure) && isPlainObject(v.disclosure.bootPrewarm) ? v.disclosure.bootPrewarm : null;
+  if (boot === null) {
+    lines.push('- bootPrewarm：未披露（disclosure.bootPrewarm 缺省；可选扩展，不影响既有 schema）');
+  } else {
+    const timings = isPlainObject(ownValue(boot, 'timingsMs')) ? ownValue(boot, 'timingsMs') : {};
+    const neg = isPlainObject(ownValue(boot, 'negativeVerification')) ? ownValue(boot, 'negativeVerification') : {};
+    const boundary = isPlainObject(ownValue(boot, 'boundary')) ? ownValue(boot, 'boundary') : {};
+    const msText = (value) => (typeof value === 'number' && Number.isFinite(value) ? String(value) : '—');
+    const valText = (value) => (value === undefined ? '—' : safeText(value));
+    lines.push(`- bootPrewarm：bootPrewarmMs=${msText(ownValue(boot, 'bootPrewarmMs'))}，moduleLoadMs=${msText(ownValue(timings, 'moduleLoadMs'))}，wasmLayoutMs=${msText(ownValue(timings, 'wasmLayoutMs'))}，wasmFontMs=${msText(ownValue(timings, 'wasmFontMs'))}，kernelEmptyStepMs=${msText(ownValue(timings, 'kernelEmptyStepMs'))}，webglShaderMs=${msText(ownValue(timings, 'webglShaderMs'))}，templateLevelWarmupPoints=${valText(ownValue(neg, 'templateLevelWarmupPoints'))}，wasmInstantiateCallsDuringMountIR=${valText(ownValue(neg, 'wasmInstantiateCallsDuringMountIR'))}，includedIn20msGate=${valText(ownValue(boundary, 'includedIn20msGate') ?? ownValue(boot, 'includedIn20msGate'))}（单列披露，不计入 ≤20ms 冷挂载门）`);
+  }
   lines.push(`- 门统计：共 ${safeText(summary.totalCount ?? 0)} 项，pass=${safeText(summary.passedCount ?? 0)}，fail=${safeText(summary.failedCount ?? 0)}，not-measured=${safeText(summary.notMeasuredCount ?? 0)}，notApplicable=${safeText(summary.notApplicableCount ?? 0)}，missing=${safeText(summary.missingCount ?? 0)}，partial=${safeText(summary.partial)}`);
   if (reasons.length === 0) {
     lines.push('- 拒绝原因：无');
@@ -119,6 +135,30 @@ export function renderM1FormalVerdictMarkdown(verdict) {
     lines.push(`| \`${mdCell(ownValue(g, 'gateId'))}\` | ${mdCell(ownValue(g, 'label'))} | ${mdCell(ownValue(g, 'threshold'))} | ${measuredText} | ${mdCell(ownValue(g, 'status'))} | ${mdCell(ownValue(g, 'message'))} |`);
   }
   lines.push('');
+  if (boot !== null) {
+    lines.push('## bootPrewarmMs 分项清单（单列披露，不计入 ≤20ms 冷挂载门）');
+    lines.push('');
+    lines.push('| 分项 | ms |');
+    lines.push('| --- | --- |');
+    const items = Array.isArray(ownValue(boot, 'items')) ? ownValue(boot, 'items') : [];
+    if (items.length > 0) {
+      for (const item of items) {
+        const entry = isPlainObject(item) ? item : {};
+        const key = ownValue(entry, 'msKey') ?? ownValue(entry, 'id') ?? 'item';
+        const ms = ownValue(entry, 'ms');
+        lines.push(`| \`${mdCell(key)}\` | ${mdCell(ms === undefined || ms === null ? '—' : ms)} |`);
+      }
+    } else {
+      const timings = isPlainObject(ownValue(boot, 'timingsMs')) ? ownValue(boot, 'timingsMs') : {};
+      for (const key of ['moduleLoadMs', 'wasmLayoutMs', 'wasmFontMs', 'kernelEmptyStepMs', 'webglShaderMs']) {
+        const ms = ownValue(timings, key);
+        lines.push(`| \`${key}\` | ${mdCell(ms === undefined || ms === null ? '—' : ms)} |`);
+      }
+    }
+    const bootMs = ownValue(boot, 'bootPrewarmMs');
+    lines.push(`| \`bootPrewarmMs\` | ${mdCell(bootMs === undefined || bootMs === null ? '—' : bootMs)} |`);
+    lines.push('');
+  }
   return lines.join('\n');
 }
 
@@ -129,12 +169,33 @@ function readReportExtras(report) {
   const reportSchemaVersion = typeof schemaVersionRaw === 'string' || typeof schemaVersionRaw === 'number'
     ? schemaVersionRaw
     : null;
+  const bootPrewarmPresent = isPlainObject(disclosure) && hasOwn(disclosure, 'bootPrewarm');
+  let bootPrewarm = null;
+  let bootPrewarmValid = null;
+  let bootPrewarmErrors = [];
+  let bootPrewarmSummary = null;
+  if (bootPrewarmPresent) {
+    const rawBoot = ownValue(disclosure, 'bootPrewarm');
+    const bootResult = validateM1BootPrewarmDisclosure(rawBoot, {
+      basePath: M1_FORMAL_BOOT_PREWARM_EXTENSION_PATH,
+      source: 'evaluator',
+    });
+    bootPrewarmValid = bootResult.ok;
+    bootPrewarmErrors = bootResult.errors;
+    bootPrewarm = bootResult.ok ? bootResult.value : (rawBoot === undefined ? null : rawBoot);
+    bootPrewarmSummary = bootResult.ok ? summarizeM1BootPrewarmDisclosure(bootResult.value) : null;
+  }
   return {
     reportSchemaVersion,
     tierCounts: isPlainObject(disclosure) ? (ownValue(disclosure, 'tierCounts') ?? null) : null,
     dprReadback: isPlainObject(disclosure) ? (ownValue(disclosure, 'dprReadback') ?? null) : null,
     golden: isPlainObject(disclosure) ? (ownValue(disclosure, 'golden') ?? null) : null,
     glCounting: isPlainObject(disclosure) ? (ownValue(disclosure, 'glCounting') ?? null) : null,
+    bootPrewarmPresent,
+    bootPrewarmValid,
+    bootPrewarmErrors,
+    bootPrewarm,
+    bootPrewarmSummary,
     evidenceLayers: isPlainObject(evidenceLayers) ? evidenceLayers : null,
   };
 }
@@ -196,6 +257,16 @@ export function evaluateM1FormalGateReport(report, options = {}) {
       code: 'golden-kind-invalid',
       message: `vsChrome golden 必须是官方黄金语料（goldenKind=${JSON.stringify(M1_FORMAL_GOLDEN_KIND)}），当前 goldenKind=${goldenKind === null ? 'missing' : JSON.stringify(goldenKind)}；dom-mirror 等合成参考证据不得通过正式门`,
       goldenKind,
+    });
+  }
+  if (extras.bootPrewarmPresent === true && extras.bootPrewarmValid !== true) {
+    const first = Array.isArray(extras.bootPrewarmErrors) && extras.bootPrewarmErrors.length > 0
+      ? extras.bootPrewarmErrors[0]
+      : null;
+    rejectedReasons.push({
+      code: 'boot-prewarm-invalid',
+      message: `disclosure.bootPrewarm 分项非法/缺项（fail-closed，不得伪造成 0）：${first ? `[${first.code}] ${first.message}` : 'invalid'}`,
+      errors: Array.isArray(extras.bootPrewarmErrors) ? extras.bootPrewarmErrors : [],
     });
   }
   if (!outerMetaPresent) {
@@ -261,6 +332,7 @@ export function evaluateM1FormalGateReport(report, options = {}) {
     });
   }
 
+  const bootSummary = extras.bootPrewarmSummary;
   const summary = {
     overallPass: gateResult.overallPass === true,
     gateSubsetPass: gateResult.gateSubsetPass === true,
@@ -278,6 +350,12 @@ export function evaluateM1FormalGateReport(report, options = {}) {
     windowEvidenceSource: windowInfo.source,
     goldenProvenance,
     goldenKind,
+    bootPrewarmMeasured: bootSummary !== null ? bootSummary.measured === true : false,
+    bootPrewarmMs: bootSummary !== null ? bootSummary.bootPrewarmMs : null,
+    templateLevelWarmupPoints: bootSummary !== null ? bootSummary.templateLevelWarmupPoints : null,
+    wasmInstantiateCallsDuringMountIR: bootSummary !== null ? bootSummary.wasmInstantiateCallsDuringMountIR : null,
+    bootPrewarmIncludedIn20msGate: bootSummary !== null ? bootSummary.includedIn20msGate : null,
+    bootPrewarm: bootSummary !== null ? { ...bootSummary, timingsMs: { ...bootSummary.timingsMs } } : null,
   };
 
   const gateDisclosure = isPlainObject(gateResult.disclosure) ? gateResult.disclosure : {};
@@ -291,6 +369,7 @@ export function evaluateM1FormalGateReport(report, options = {}) {
     dprReadback: extras.dprReadback,
     golden: extras.golden,
     glCounting: extras.glCounting,
+    bootPrewarm: extras.bootPrewarm,
     evidenceLayers: extras.evidenceLayers,
   };
 

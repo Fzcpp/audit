@@ -5,6 +5,12 @@
 // and are referenced here, never redefined or relaxed.
 
 import { M1_THRESHOLDS, M1_GATE_IDS } from '../../src/perf-gate/evaluator.mjs';
+import {
+  M1_FORMAL_BOOT_PREWARM_EXTENSION_PATH,
+  M1_FORMAL_BOOT_PREWARM_NEGATIVE_KEYS,
+  M1_FORMAL_BOOT_PREWARM_TIMING_KEYS,
+  validateM1BootPrewarmDisclosure,
+} from './boot-prewarm-disclosure.mjs';
 
 export const M1_FORMAL_SCHEMA_VERSION = 'audit-m1-formal-gate-report/1';
 export const M1_FORMAL_REPORT_KIND = 'audit-m1-formal-gate-report';
@@ -248,6 +254,13 @@ const VERIFIED_FIELDS = [
   'disclosure.glCounting.source',
   'disclosure.glCounting.threeExcluded',
   'disclosure.glCounting.method',
+  'disclosure.bootPrewarm',
+  'disclosure.bootPrewarm.bootPrewarmMs',
+  ...M1_FORMAL_BOOT_PREWARM_TIMING_KEYS.map((key) => `disclosure.bootPrewarm.timingsMs.${key}`),
+  ...M1_FORMAL_BOOT_PREWARM_NEGATIVE_KEYS.map((key) => `disclosure.bootPrewarm.negativeVerification.${key}`),
+  'disclosure.bootPrewarm.boundary.includedIn20msGate',
+  'disclosure.bootPrewarm.boundary.countedInColdMountSyncMs',
+  'disclosure.bootPrewarm.boundary.completedBeforeFirstMount',
   'coldMount',
   'coldMount.frameMs',
   'coldMount.frameMs.max',
@@ -920,6 +933,23 @@ function validateDisclosure(report, err) {
         }
       }
       requireString(glField.value, 'method', 'disclosure.glCounting.method', err);
+    }
+  }
+
+  // M470: disclosure.bootPrewarm 为可选 schema 扩展（旧 4 键 disclosure 保持兼容）；
+  // 一旦提供必须为实测分项披露，缺项/未测/篡改负向核验或门边界一律拒绝。
+  if (hasOwn(disclosure, 'bootPrewarm')) {
+    const bootValue = safeGet(disclosure, 'bootPrewarm');
+    if (bootValue === UNREADABLE) {
+      err(M1_FORMAL_BOOT_PREWARM_EXTENSION_PATH, 'unreadable-field', `${M1_FORMAL_BOOT_PREWARM_EXTENSION_PATH} 无法读取（getter 抛错）`);
+    } else {
+      const bootResult = validateM1BootPrewarmDisclosure(bootValue, {
+        basePath: M1_FORMAL_BOOT_PREWARM_EXTENSION_PATH,
+        source: 'schema',
+      });
+      if (!bootResult.ok) {
+        for (const e of bootResult.errors) err(e.path, e.code, e.message);
+      }
     }
   }
 }

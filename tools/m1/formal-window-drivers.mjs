@@ -156,6 +156,10 @@ import {
   M1_GOLDEN_KIND,
   M1_IRVSOLD_ARM,
 } from './visual-evidence-adapter.mjs';
+import {
+  M1_FORMAL_BOOT_PREWARM_EXTENSION_PATH,
+  validateM1BootPrewarmDisclosure,
+} from './boot-prewarm-disclosure.mjs';
 import { buildOfficialGoldenVsChromeArm } from './official-golden-capture.mjs';
 import {
   computeOfficialGoldenVsChromeMetrics,
@@ -268,6 +272,7 @@ const SCROLL_SEGMENT_SNAKE_ALIASES = Object.freeze({ draw_ms_mean: 'drawMsMean' 
 const DISCLOSURE_SNAKE_ALIASES = Object.freeze({
   tier_counts: 'tierCounts', dpr_readback: 'dprReadback',
   gl_counting: 'glCounting', golden_kind: 'goldenKind', golden_provenance: 'goldenProvenance',
+  boot_prewarm: 'bootPrewarm',
 });
 const TIER_COUNTS_SNAKE_ALIASES = Object.freeze({
   slot_patch: 'slotPatch', component_local: 'componentLocal',
@@ -1043,6 +1048,22 @@ function validateDisclosureValue(disclosure, manifest, errors) {
       shapeErr(errors, 'invalid-type', 'disclosure.glCounting.threeExcluded', 'disclosure.glCounting.threeExcluded 必须为布尔值');
     } else if (three.value !== true) {
       shapeErr(errors, 'gl-three-not-excluded', 'disclosure.glCounting.threeExcluded', 'GL 计数必须显式剔除 Three（threeExcluded=true）');
+    }
+  }
+
+  // M470: disclosure.bootPrewarm 为可选扩展；提供则 fail-closed 校验（缺项/篡改拒绝）。
+  const bootField = ownFieldSafe(disclosure, 'bootPrewarm');
+  if (bootField.present) {
+    if (bootField.unreadable) {
+      shapeErr(errors, 'unreadable-field', M1_FORMAL_BOOT_PREWARM_EXTENSION_PATH, `${M1_FORMAL_BOOT_PREWARM_EXTENSION_PATH} 无法读取（getter 抛错）`);
+    } else {
+      const bootResult = validateM1BootPrewarmDisclosure(bootField.value, {
+        basePath: M1_FORMAL_BOOT_PREWARM_EXTENSION_PATH,
+        source: 'prepare-disclosure',
+      });
+      if (!bootResult.ok) {
+        for (const e of bootResult.errors) shapeErr(errors, e.code, e.path, e.message);
+      }
     }
   }
 }

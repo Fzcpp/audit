@@ -26,6 +26,10 @@ import {
   validateM1ReportSchema,
 } from './formal-gate-schema.mjs';
 import { evaluateM1FormalGateReport } from './formal-gate-evaluator.mjs';
+import {
+  M1_FORMAL_BOOT_PREWARM_EXTENSION_PATH,
+  validateM1BootPrewarmDisclosure,
+} from './boot-prewarm-disclosure.mjs';
 
 export const M1_MEASUREMENT_BUNDLE_SCHEMA_VERSION = 'audit-m1-measurement-bundle/1';
 export const M1_MEASUREMENT_BUNDLE_KIND = 'audit-m1-measurement-bundle';
@@ -467,6 +471,39 @@ function checkGoldenDisclosure(disclosure, errors) {
   }
 }
 
+// M470: disclosure.bootPrewarm 透传/校验护栏（可选 schema 扩展：缺省保持旧
+// 4 键 disclosure 兼容；提供则必须为实测分项披露，缺项/篡改 fail-closed）。
+function checkBootPrewarmDisclosure(disclosure, errors) {
+  if (!isPlainObject(disclosure)) return null;
+  const bootField = ownField(disclosure, 'bootPrewarm');
+  if (!bootField.present) return undefined;
+  if (bootField.unreadable) {
+    errors.push({
+      source: 'producer',
+      code: 'unreadable-field',
+      path: M1_FORMAL_BOOT_PREWARM_EXTENSION_PATH,
+      message: `${M1_FORMAL_BOOT_PREWARM_EXTENSION_PATH} 无法读取（getter 抛错）`,
+    });
+    return null;
+  }
+  const result = validateM1BootPrewarmDisclosure(bootField.value, {
+    basePath: M1_FORMAL_BOOT_PREWARM_EXTENSION_PATH,
+    source: 'producer',
+  });
+  if (!result.ok) {
+    for (const e of result.errors) {
+      errors.push({
+        source: 'producer',
+        code: e.code,
+        path: e.path,
+        message: e.message,
+      });
+    }
+    return null;
+  }
+  return result.value;
+}
+
 function verifyOuterMeta(outerMeta, errors) {
   const clean = { windowValid: false, exclusiveWindow: false, failedChecks: [] };
   if (!isPlainObject(outerMeta)) {
@@ -742,10 +779,18 @@ export function produceM1FormalGateReport(input = {}, options = {}) {
 
   if (errors.length > 0) return finalize({});
 
+  let bootPrewarmDisclosure;
   if (bundleNorm && bundleNorm.identityOk) {
     checkGoldenDisclosure(companions.disclosure, errors);
+    bootPrewarmDisclosure = checkBootPrewarmDisclosure(companions.disclosure, errors);
   }
   if (errors.length > 0) return finalize({});
+
+  let reportDisclosure = companions.disclosure;
+  if (bootPrewarmDisclosure !== undefined && bootPrewarmDisclosure !== null
+    && isPlainObject(reportDisclosure) && hasOwn(reportDisclosure, 'bootPrewarm')) {
+    reportDisclosure = { ...reportDisclosure, bootPrewarm: bootPrewarmDisclosure };
+  }
 
   const report = {
     schemaVersion: M1_FORMAL_SCHEMA_VERSION,
@@ -757,7 +802,7 @@ export function produceM1FormalGateReport(input = {}, options = {}) {
     outerMeta,
     environment: companions.environment,
     evidenceLayers: companions.evidenceLayers,
-    disclosure: companions.disclosure,
+    disclosure: reportDisclosure,
     coldMount: bundleNorm.measurements.coldMount,
     hudL1: bundleNorm.measurements.hudL1,
     box: bundleNorm.measurements.box,
