@@ -313,6 +313,11 @@ test('m373: module is pure Node binding (read-only fs only, no writes/browser/la
   assert.ok(/import\s*\{\s*readFileSync\s*\}\s*from\s*'node:fs'/.test(source), 'node:fs import must be readFileSync only');
   assert.equal(/M1_THRESHOLDS/.test(source), false, '驱动层不得引用/内联硬门阈值');
   assert.equal(/coldMountFrameMs\s*[:=]|slotJsMs\s*[:=]\s*0\.05|paintMax|inkMassMax/.test(source), false, '驱动层不得内联硬门阈值');
+  // M382: runVsChromeArm corpus 路径必须委托 M374 official-golden-metrics 桥（不得内联指标公式/阈值）。
+  assert.ok(source.includes("from './official-golden-metrics.mjs'"), '必须导入 M374 official-golden-metrics 桥');
+  assert.ok(source.includes('computeOfficialGoldenVsChromeMetrics('), '必须调用 M374 computeOfficialGoldenVsChromeMetrics');
+  assert.ok(source.includes('buildOfficialGoldenVsChromeArmFromResults('), '必须调用 M374 buildOfficialGoldenVsChromeArmFromResults');
+  assert.equal(/computePaintBlob|computeInkShift|computeInkMass|GOLDEN_THRESHOLDS|compare-metrics/.test(source), false, '驱动层不得内联 M374/compare-metrics 指标公式或阈值');
 
   assert.equal(M1_FORMAL_WINDOW_DRIVERS_SCHEMA_VERSION, 'audit-m1-formal-window-drivers/1');
   assert.equal(M1_FORMAL_WINDOW_DRIVERS_KIND, 'audit-m1-formal-window-drivers');
@@ -1141,6 +1146,23 @@ test('m373: runVsChromeArm officialGolden input failures are structured (corpus/
   );
   await expectDriverError(
     () => createM1FormalWindowDrivers({ prepare: { manifest }, vsChrome: { officialGolden: makeOfficialGoldenInput(manifest), runner: async () => makeVsChromeArm(manifest) } }).runVsChromeArm({}),
+    'invalid-option',
+    'runVsChromeArm',
+  );
+  // M382: officialGoldenCorpus + any other vsChrome source is a conflicting source.
+  await expectDriverError(
+    () => createM1FormalWindowDrivers({
+      prepare: { manifest },
+      vsChrome: {
+        officialGolden: makeOfficialGoldenInput(manifest),
+        officialGoldenCorpus: { manifest: makeOfficialGoldenManifest(), environment: cloneJson(manifest), entries: [], pixelmatch: () => 0 },
+      },
+    }).runVsChromeArm({}),
+    'invalid-option',
+    'runVsChromeArm',
+  );
+  await expectDriverError(
+    () => createM1FormalWindowDrivers({ prepare: { manifest }, vsChrome: { arm: makeVsChromeArm(manifest), officialGoldenCorpus: {} } }).runVsChromeArm({}),
     'invalid-option',
     'runVsChromeArm',
   );
