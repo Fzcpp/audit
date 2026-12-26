@@ -1,8 +1,16 @@
 // audit wx 主包共享引擎默认入口（tools/wx-build/engine-bundle.mjs 的默认
 // `--engine-bundle` 入口）：纯模块导出、无顶层副作用，供主包 shared/audit-engine.js
-// 静态打包。T1/T3 的 wx 专用 wasm loader / EngineHost 落地后由后续任务在
-// build-wx 调用处指定 `--engine-entry` 指向正式 wx 入口（或更新本清单）。
+// 静态打包。M437：导出 wx boot 预热入口 bootWxAuditEngine /
+// createWxAuditEngineBoot（复用 M424 wx-wasm-loader 与 M430 wx-engine-boot），
+// 主包 launcher 在加载分包前经 CommonJS require 调用它完成双 wasm 实例化 +
+// 零模板内核预热；所有导出来自纯 JS 模块，可被 M425 bundler 降级为 ES2018/CommonJS。
 
+import { createWxEngineBoot } from '../../src/platform/wx/wx-engine-boot.mjs';
+
+export const WX_ENGINE_ENTRY_SCHEMA_VERSION = 'audit-wx-engine-entry/1';
+
+export * as wxWasmLoader from '../../src/platform/wx/wx-wasm-loader.mjs';
+export * as wxEngineBoot from '../../src/platform/wx/wx-engine-boot.mjs';
 export * as kernel from '../../kernel/session.mjs';
 export * as fontShaper from '../../src/font-shaper-rs/index.mjs';
 export * as fontShaperBridge from '../../src/font-shaper-rs/l1-bridge.mjs';
@@ -82,3 +90,66 @@ export {
   planPenRun,
   penRun,
 } from '../../src/text-l1/pen-run.mjs';
+
+export {
+  WX_WASM_LOADER_SCHEMA_VERSION,
+  WX_WASM_LOADER_EVIDENCE_LAYER,
+  WX_WASM_ERROR_CODES,
+  WxWasmLoaderError,
+  AUDIT_LAYOUT_KERNEL_EXPORTS,
+  AUDIT_LAYOUT_KERNEL_REQUIRED_EXPORTS,
+  AUDIT_FONT_SHAPER_EXPORTS,
+  AUDIT_FONT_SHAPER_REQUIRED_EXPORTS,
+  WASM_EXPORT_PROFILES,
+  cleanPackageWasmPath,
+  validateWasmExports,
+  instantiateWxWasm,
+} from '../../src/platform/wx/wx-wasm-loader.mjs';
+
+export {
+  WX_ENGINE_BOOT_SCHEMA_VERSION,
+  WX_ENGINE_BOOT_EVIDENCE_LAYER,
+  BOOT_PREWARM_LOG_PREFIX,
+  BOOT_PREWARM_TREE_KEY,
+  BOOT_PREWARM_VIEWPORT,
+  BOOT_PREWARM_WASM_PATHS,
+  BOOT_PREWARM_EXPECTED_EXPORTS,
+  BOOT_PREWARM_STAGES,
+  BOOT_PREWARM_BOUNDARY,
+  WX_ENGINE_BOOT_ERROR_CODES,
+  WxEngineBootError,
+  createWxEngineBoot,
+  bootAuditEngine,
+} from '../../src/platform/wx/wx-engine-boot.mjs';
+
+function isPlainOptions(value) {
+  return value !== null && typeof value === 'object' && !Array.isArray(value);
+}
+
+function adaptWxEngineOptions(options, label) {
+  if (!isPlainOptions(options)) {
+    throw new TypeError(`${label}: options must be a plain object`);
+  }
+  const adapted = { ...options };
+  if (adapted.host === undefined) {
+    if (typeof WXWebAssembly !== 'undefined' && WXWebAssembly && typeof WXWebAssembly.instantiate === 'function') {
+      adapted.host = WXWebAssembly;
+    } else if (typeof WebAssembly !== 'undefined' && WebAssembly && typeof WebAssembly.instantiate === 'function') {
+      adapted.host = WebAssembly;
+    }
+  }
+  return adapted;
+}
+
+// wx 全局适配的 boot 控制器构造器：未显式传 options.host 时按 wx 运行时顺序
+// 选择 WXWebAssembly → WebAssembly；CommonJS bundle（shared/audit-engine.js）
+// 加载后由 launcher 以 require(...).createWxAuditEngineBoot(options).boot()
+// 或 require(...).bootWxAuditEngine(options) 调用，其余注入面原样透传
+// M430 createWxEngineBoot（clock / log / createKernelSession / loadFontShaper 等）。
+export function createWxAuditEngineBoot(options = {}) {
+  return createWxEngineBoot(adaptWxEngineOptions(options, 'createWxAuditEngineBoot'));
+}
+
+export async function bootWxAuditEngine(options = {}) {
+  return createWxAuditEngineBoot(options).boot();
+}

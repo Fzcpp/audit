@@ -289,6 +289,36 @@ test('parseBuildWxArgs handles = forms and repeated singleton rejection', () => 
   assert.equal(dualWasm.wasmSource, null);
 });
 
+test('M437: launcher without --engine-bundle keeps M288 probe-only behavior (no engine boot/require wiring)', () => {
+  withTempDir('audit-wx-build-no-engine-', (tmp) => {
+    buildWxPackage({ cwd: tmp, synthetic: true, gameId: 'audit-smoke', outDir: 'out/no-engine' });
+    const outDir = path.join(tmp, 'out', 'no-engine');
+    const launcherSrc = fs.readFileSync(path.join(outDir, 'game.js'), 'utf8');
+    assert.ok(!launcherSrc.includes('shared/audit-engine.js'), 'no engine bundle path may be referenced');
+    assert.ok(!launcherSrc.includes('audit-wx-engine'), 'no engine boot log wiring without --engine-bundle');
+    assert.ok(!launcherSrc.includes('bootWxAuditEngine'));
+    assert.ok(!launcherSrc.includes('require('), 'launcher must not require anything without engine bundle');
+    const requireCalls = [];
+    const loadCalls = [];
+    const sandbox = {
+      console: { log: () => undefined, error: () => undefined },
+      module: { exports: {} },
+      exports: {},
+      require(id) { requireCalls.push(id); return {}; },
+      wx: {
+        loadSubpackage(opts) {
+          loadCalls.push(opts.name);
+          if (opts && typeof opts.success === 'function') opts.success({});
+        },
+      },
+    };
+    vm.createContext(sandbox);
+    assert.doesNotThrow(() => vm.runInContext(launcherSrc, sandbox));
+    assert.deepEqual(requireCalls, [], 'no engine bundle must not call require even when host exposes require');
+    assert.deepEqual(loadCalls, ['audit-smoke']);
+  });
+});
+
 test('package budget: oversized subpackage payload fails the gate (fail-level proof)', () => {
   withTempDir('audit-wx-build-big-', (tmp) => {
     // 合成一个 >4MiB 的合法 AIR1 不现实（节头校验）；改为直接在产物目录
