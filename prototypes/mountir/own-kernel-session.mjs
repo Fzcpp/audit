@@ -758,6 +758,7 @@ export class OwnRustKernelMountController {
     let metricsRead = false;
     const modelByKey = kernelResult.model && kernelResult.model.byKey ? kernelResult.model.byKey : null;
     const components = this.drawPlan.components;
+    const compItemCounts = new Int32Array(components.length);
     let scratch = this._poolSyncGlyphScratch;
 
     for (let ci = 0; ci < components.length; ci += 1) {
@@ -767,6 +768,7 @@ export class OwnRustKernelMountController {
       if (!cm) continue;
       const rootBoxEntry = rects.get(compKey);
       if (!rootBoxEntry) continue;
+      const itemStart = drawItemCount;
       const compScreenX = rootBoxEntry.x;
       const compScreenY = rootBoxEntry.y;
       comp.placement.x = compScreenX;
@@ -902,11 +904,12 @@ export class OwnRustKernelMountController {
           drawItems[drawItemCount++] = { compKey, nodeId: step.nodeId, node: n, kindLabel: label, kind, quadIndex: undefined, glyphIndex: undefined, active: undefined, localRect: r, rect: r, opacity: n.opacity, baseOpacity: n.opacity, kernelBox: localBox };
         }
       }
+      compItemCounts[ci] = drawItemCount - itemStart;
     }
 
     drawItems.length = drawItemCount;
     const tApply0 = perfNow();
-    const stats = this.drawPlan.applyKernelDrawList(drawItems, options);
+    const stats = this.drawPlan.applyKernelDrawList(drawItems, options, compItemCounts);
     const applyMs = round6Ms(perfNow() - tApply0);
     this.lastApplyKernelDrawListMs = applyMs;
     this._capturePoolDirtySnapshot();

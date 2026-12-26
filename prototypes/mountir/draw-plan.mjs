@@ -2036,17 +2036,11 @@ export class MountDrawPlan {
     return this.drawSegments.map((s) => ({ ...s, poolSlots: s.poolSlots.slice() }));
   }
 
-  /**
-   * Opt-in kernel-geometry projection entry (used only when kernelMode / kernelController is active).
-   * Repacks pool.slotF32 densely [0..N) from drawItems (which carry local rects already solved by the
-   * kernel), rebinds component parts/bindings to the repacked pool slots, and queues exact dirty byte
-   * intervals for renderer flushUploads(). Never called on the default (kernelController=null) path.
-   */
-  applyKernelDrawList(drawItems, options = {}) {
-    if (!Array.isArray(drawItems)) throw new TypeError('applyKernelDrawList: drawItems must be an array');
-    const prevSlotF32 = this.pool.slotF32;
-    const oldSlotCount = this.pool.slotCount;
-
+  // M433: fallback grouping for applyKernelDrawList. Kept out of line so the
+  // explicit groupedCounts path (own-kernel-session _syncPoolFromKernel) does
+  // not compile the Map/scatter pass; rotated/interleaved and 2-arg callers
+  // keep the M291 behavior byte-identical.
+  _groupKernelDrawItemsFallback(drawItems) {
     // M291: one flat pass builds per-component cursor ranges into a scratch
     // Int32Array instead of a Map of per-component arrays. The grouping does
     // not assume drawItems arrive component-grouped: items are scattered
@@ -2069,17 +2063,68 @@ export class MountDrawPlan {
     // cursor; the same running offsets are reused as run starts below.
     const flatOrder = new Int32Array(newSlotCount);
     const runStarts = new Int32Array(this.components.length);
-    {
+    let acc = 0;
+    for (let ci = 0; ci < this.components.length; ci += 1) {
+      runStarts[ci] = acc;
+      acc += counts[ci];
+    }
+    const fillAt = runStarts.slice();
+    for (let i = 0; i < drawItems.length; i += 1) {
+      const ci = compIndexByKey.get(drawItems[i].compKey);
+      if (ci !== undefined) flatOrder[fillAt[ci]++] = i;
+    }
+    return { counts, runStarts, flatOrder, newSlotCount };
+  }
+
+  /**
+   * Opt-in kernel-geometry projection entry (used only when kernelMode / kernelController is active).
+   * Repacks pool.slotF32 densely [0..N) from drawItems (which carry local rects already solved by the
+   * kernel), rebinds component parts/bindings to the repacked pool slots, and queues exact dirty byte
+   * intervals for renderer flushUploads(). Never called on the default (kernelController=null) path.
+   * M433: optional groupedCounts is the per-component drawItem count for drawItems emitted
+   * component-major in this.components order; invalid shapes/values fall back to the M291 grouping.
+   */
+  applyKernelDrawList(drawItems, options = {}, groupedCounts = null) {
+    if (!Array.isArray(drawItems)) throw new TypeError('applyKernelDrawList: drawItems must be an array');
+    const prevSlotF32 = this.pool.slotF32;
+    const oldSlotCount = this.pool.slotCount;
+
+    // M433: trust the explicit counts only when they are an array or typed
+    // array with one non-negative integer count per component summing to
+    // drawItems.length; otherwise use the M291 Map/flatOrder grouping so
+    // 2-arg, rotated and interleaved inputs stay byte-identical.
+    const componentCount = this.components.length;
+    let explicitGrouped = groupedCounts !== null && groupedCounts !== undefined
+      && (Array.isArray(groupedCounts) || ArrayBuffer.isView(groupedCounts))
+      && groupedCounts.length === componentCount;
+    if (explicitGrouped) {
+      let sum = 0;
+      for (let ci = 0; ci < componentCount; ci += 1) {
+        const c = groupedCounts[ci];
+        if (typeof c !== 'number' || !Number.isInteger(c) || c < 0) { explicitGrouped = false; break; }
+        sum += c;
+      }
+      if (explicitGrouped && sum !== drawItems.length) explicitGrouped = false;
+    }
+    let counts;
+    let runStarts;
+    let flatOrder = null;
+    let newSlotCount;
+    if (explicitGrouped) {
+      counts = groupedCounts;
+      newSlotCount = drawItems.length;
+      runStarts = new Int32Array(componentCount);
       let acc = 0;
-      for (let ci = 0; ci < this.components.length; ci += 1) {
+      for (let ci = 0; ci < componentCount; ci += 1) {
         runStarts[ci] = acc;
         acc += counts[ci];
       }
-      const fillAt = runStarts.slice();
-      for (let i = 0; i < drawItems.length; i += 1) {
-        const ci = compIndexByKey.get(drawItems[i].compKey);
-        if (ci !== undefined) flatOrder[fillAt[ci]++] = i;
-      }
+    } else {
+      const grouping = this._groupKernelDrawItemsFallback(drawItems);
+      counts = grouping.counts;
+      runStarts = grouping.runStarts;
+      flatOrder = grouping.flatOrder;
+      newSlotCount = grouping.newSlotCount;
     }
     const neededFloats = Math.max(newSlotCount, 16) * V_FLOATS;
     let nextSlotF32 = this._kernelSpareSlotF32;
@@ -2096,7 +2141,9 @@ export class MountDrawPlan {
       const baseOps = new Array(itemCount);
       const runStart = runStarts[ci];
       for (let k = 0; k < itemCount; k += 1) {
-        const rawItem = drawItems[flatOrder[runStart + k]];
+        const rawItem = explicitGrouped
+          ? drawItems[runStart + k]
+          : drawItems[flatOrder[runStart + k]];
         // M428 (A2): only glyph items are rewritten by snapKernelGlyphItem; every
         // other kind passes through unchanged, so skip the call for them.
         const item = this.glyphMetrics && rawItem && rawItem.kindLabel === 'glyph'
