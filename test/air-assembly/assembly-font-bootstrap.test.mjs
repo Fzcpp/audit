@@ -388,3 +388,95 @@ test('fallback raster path without fontBytes keeps caller-supplied CSS family', 
     engine.dispose();
   }
 });
+
+test('legacy ready result keeps its exact key shape without faces/families', async () => {
+  const gl = createMockGL2({});
+  const platform = createFakePlatform({ gl, viewport: { width: 400, height: 300, dpr: 1 } });
+  const handle = createAir1RuntimeAssembly({
+    platform,
+    shaperWasmBytes: WASM,
+    fontFamily: 'TestSans',
+    fontBytes: TTF,
+    html: '<div style="width:20px;height:10px;background:#ff0000"></div>',
+  });
+  try {
+    const ready = await handle.ready;
+    assert.equal(ready.ok, true);
+    assert.equal(ready.loaded, true);
+    assert.equal(ready.family, 'TestSans');
+    assert.equal(ready.face, 'TestSans');
+    assert.equal(ready.error, null);
+    assert.deepEqual(Object.keys(ready).sort(), ['error', 'face', 'family', 'loaded', 'ok']);
+    assert.equal('faces' in ready, false);
+    assert.equal('families' in ready, false);
+  } finally {
+    closeHandle(handle);
+  }
+
+  const noFontGl = createMockGL2({});
+  const noFontPlatform = createFakePlatform({ gl: noFontGl, viewport: { width: 400, height: 300, dpr: 1 } });
+  const noFont = createAir1RuntimeAssembly({
+    platform: noFontPlatform,
+    shaperWasmBytes: WASM,
+    html: '<div style="width:20px;height:10px;background:#00ff00"></div>',
+  });
+  try {
+    const ready = await noFont.ready;
+    assert.equal(ready.ok, true);
+    assert.equal(ready.loaded, false);
+    assert.equal(ready.error, null);
+    assert.deepEqual(Object.keys(ready).sort(), ['error', 'family', 'loaded', 'ok']);
+    assert.equal('faces' in ready, false);
+    assert.equal('families' in ready, false);
+    assert.equal('face' in ready, false);
+  } finally {
+    closeHandle(noFont);
+  }
+
+  const failGl = createMockGL2({});
+  const failPlatform = createFakePlatform({
+    gl: failGl,
+    viewport: { width: 400, height: 300, dpr: 1 },
+    loadFont: () => Promise.reject(new Error('load rejected')),
+  });
+  const failHandle = createAir1RuntimeAssembly({
+    platform: failPlatform,
+    shaperWasmBytes: WASM,
+    fontFamily: 'TestSans',
+    fontBytes: TTF,
+    html: '<div style="width:20px;height:10px;background:#0000ff"></div>',
+  });
+  try {
+    const ready = await failHandle.ready;
+    assert.equal(ready.ok, false);
+    assert.equal(ready.loaded, false);
+    assert.equal(ready.error, failHandle.fontError);
+    assert.deepEqual(Object.keys(ready).sort(), ['error', 'family', 'loaded', 'ok']);
+    assert.equal('faces' in ready, false);
+    assert.equal('families' in ready, false);
+  } finally {
+    closeHandle(failHandle);
+  }
+});
+
+test('multi-face ready result carries faces and families alongside legacy fields', async () => {
+  const gl = createMockGL2({});
+  const platform = createFakePlatform({ gl, viewport: { width: 400, height: 300, dpr: 1 } });
+  const handle = createAir1RuntimeAssembly({
+    platform,
+    shaperWasmBytes: WASM,
+    fontFaces: [{ family: 'TestSans', bytes: TTF }],
+    html: '<div style="width:20px;height:10px;background:#ff0000"></div>',
+  });
+  try {
+    const ready = await handle.ready;
+    assert.equal(ready.ok, true);
+    assert.equal('faces' in ready, true);
+    assert.equal('families' in ready, true);
+    assert.deepEqual(ready.families, ['TestSans']);
+    assert.equal(ready.faces.length, 1);
+    assert.equal(ready.face, 'TestSans');
+  } finally {
+    closeHandle(handle);
+  }
+});

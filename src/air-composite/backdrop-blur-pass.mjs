@@ -1,0 +1,1409 @@
+/**
+ * Backdrop blur wiring pass for M544 `RENDER_KIND.BACKDROP_BLUR` (= 8) RenderPlan items.
+ *
+ * Factory: `createBackdropBlurPass({ gl, fboPool?, blur?, viewport? })` (extra optional fields:
+ * `algorithm` `'kawase' | 'gaussian'`, `levels`, `dpr`, `scale`, `blurScale`, `tintColor`,
+ * `throwOnError` default true / `errorMode: 'return'`).
+ *
+ * Pass order contract: apply during composite AFTER UI draw of the backdrop content into the
+ * current target (`pass.composite(ctx)` is directly compatible with `air-runtime` `deps.composite`
+ * `{ composite(ctx) }`; `pass.present(ctx)`, `pass.apply(planOrItems, opts?)`, `pass.applyPlan`,
+ * `pass.applyItems`, `pass.run` are aliases). Items run sequentially in `plan.items` paint order
+ * (never re-sorted). For each item, `blur.mjs` `runBackdropPass`:
+ *   1. snapshots (`snapshot-bounds-from-current-target`) the current DRAW framebuffer's window
+ *      region (item bounds intersected with item `clipRect` and the target viewport, scaled by
+ *      `scale`/`dpr` and snapped to integer pixels `[floor(x0), ceil(x1))`) into a pooled FBO
+ *      texture with blur reach margin;
+ *   2. runs the existing blur chain (`blur-snapshot-chain`, dual-kawase by default or separable
+ *      gaussian) with `blurPx = item.blur * blurScale`;
+ *   3. composites (`rounded-mask-composite-back`) back over `region` on the target framebuffer
+ *      using the rounded-rect SDF coverage mask (per-corner `radius` scaled and clamped to half
+ *      the region size, anti-aliased in `BACKDROP_COMPOSITE_FRAGMENT`) and `u_opacity = opacity`
+ *      with premultiplied `(ONE, ONE_MINUS_SRC_ALPHA)` blending.
+ * Because each item snapshots the live target when its turn runs, later items see the already
+ * composited result of earlier items (deterministic sequential compositing). If the host draws
+ * UI in a single batch after composite, pass `sourceTexture` for a pre-captured backdrop, or
+ * schedule composite between backdrop draw and foreground draw.
+ *
+ * Coordinates: plan item `bounds`/`rect`, `clipRect` and radii are CSS logical page pixels with
+ * top-left origin (matching `air-render` and `blur.mjs` viewport-page frame). `scale` (default
+ * `viewport.dpr` or `dpr` or 1) maps CSS px to framebuffer px; `blurScale` (default `scale`)
+ * scales blur sigma px and radii. `viewport` accepts `[x, y, w, h]` GL pixels, `[width, height]`
+ * CSS px, or `{ width, height, dpr?, x?, y?, pixelWidth?, pixelHeight? }`; when omitted, the live
+ * `gl.getParameter(gl.VIEWPORT)` (then `drawingBufferWidth/Height`) is used.
+ *
+ * Fail-closed structured errors: every failure throws `BackdropBlurPassError` (`err.code` in
+ * `BACKDROP_BLUR_ERROR_CODES`, `err.details`, `err.cause`) unless `throwOnError: false` /
+ * `errorMode: 'return'` (or factory `throwOnError: false` / `errorMode: 'return'`) is set, in
+ * which case `{ ok: false, code, reasonCode, message, error, errors, failedItemIndex, ... }` is
+ * returned. Item geometry is pre-validated before any GL work so invalid input never causes
+ * partial compositing. GL state is snapshotted/restored in `finally` and all pooled FBO handles
+ * acquired by `blur.mjs` are released on success and failure.
+ *
+ * Pure browser/WeChat-safe JS: zero `node:` imports, zero DOM globals, zero eval, LF endings.
+ */
+import {
+  runBackdropPass,
+  normalizeRadii,
+} from './blur.mjs';
+import { createFboPool } from './fbo-pool.mjs';
+
+const BACKDROP_BLUR_KIND = 8;
+
+const GL_FALLBACK = Object.freeze({
+  FRAMEBUFFER: 0x8d40,
+  DRAW_FRAMEBUFFER: 0x8ca9,
+  READ_FRAMEBUFFER: 0x8ca8,
+  FRAMEBUFFER_BINDING: 0x8ca6,
+  DRAW_FRAMEBUFFER_BINDING: 0x8ca6,
+  READ_FRAMEBUFFER_BINDING: 0x8ca8,
+  VIEWPORT: 0x0ba2,
+  TEXTURE_2D: 0x0de1,
+  TEXTURE0: 0x84c0,
+  TEXTURE_BINDING_2D: 0x8069,
+  CURRENT_PROGRAM: 0x8b8d,
+  VERTEX_ARRAY_BINDING: 0x85b5,
+  ACTIVE_TEXTURE: 0x84e0,
+  COLOR_CLEAR_VALUE: 0x0c22,
+  BLEND: 0x0be2,
+  SCISSOR_TEST: 0x0c11,
+  STENCIL_TEST: 0x0b90,
+  DEPTH_TEST: 0x0b71,
+  BLEND_SRC_RGB: 0x80c9,
+  BLEND_DST_RGB: 0x80c8,
+  BLEND_SRC_ALPHA: 0x80cb,
+  BLEND_DST_ALPHA: 0x80ca,
+  BLEND_EQUATION_RGB: 0x8009,
+  BLEND_EQUATION_ALPHA: 0x883d,
+});
+
+export const BACKDROP_BLUR_ERROR_CODES = Object.freeze({
+  INVALID_OPTIONS: 'ERR_AIR_BACKDROP_BLUR_INVALID_OPTIONS',
+  GL_REQUIRED: 'ERR_AIR_BACKDROP_BLUR_GL_REQUIRED',
+  FBO_POOL_REQUIRED: 'ERR_AIR_BACKDROP_BLUR_FBO_POOL_REQUIRED',
+  FBO_UNAVAILABLE: 'ERR_AIR_BACKDROP_BLUR_FBO_UNAVAILABLE',
+  FBO_ACQUIRE_FAILED: 'ERR_AIR_BACKDROP_BLUR_FBO_ACQUIRE_FAILED',
+  INVALID_VIEWPORT: 'ERR_AIR_BACKDROP_BLUR_INVALID_VIEWPORT',
+  INVALID_PLAN: 'ERR_AIR_BACKDROP_BLUR_INVALID_PLAN',
+  INVALID_BOUNDS: 'ERR_AIR_BACKDROP_BLUR_INVALID_BOUNDS',
+  INVALID_ITEM: 'ERR_AIR_BACKDROP_BLUR_INVALID_ITEM',
+  INVALID_ALGORITHM: 'ERR_AIR_BACKDROP_BLUR_INVALID_ALGORITHM',
+  PASS_FAILED: 'ERR_AIR_BACKDROP_BLUR_PASS_FAILED',
+  DISPOSED: 'ERR_AIR_BACKDROP_BLUR_DISPOSED',
+});
+
+export const BACKDROP_BLUR_PASS_ORDER = Object.freeze([
+  'snapshot-bounds-from-current-target',
+  'blur-snapshot-chain',
+  'rounded-mask-composite-back',
+]);
+
+function enumOf(gl, key) {
+  const value = gl ? gl[key] : undefined;
+  return value === undefined || value === null ? GL_FALLBACK[key] : value;
+}
+
+function callIf(gl, method, ...args) {
+  if (gl && typeof gl[method] === 'function') return gl[method](...args);
+  return undefined;
+}
+
+function safeGetParameter(gl, pname) {
+  if (!gl || typeof gl.getParameter !== 'function' || pname === undefined || pname === null) return undefined;
+  try {
+    return gl.getParameter(pname);
+  } catch {
+    return undefined;
+  }
+}
+
+function isObjectLike(value) {
+  return value !== null && (typeof value === 'object' || typeof value === 'function');
+}
+
+function isArrayLike4(value) {
+  return (Array.isArray(value) || ArrayBuffer.isView(value)) && value.length >= 4;
+}
+
+function clamp01(value) {
+  return value < 0 ? 0 : value > 1 ? 1 : value;
+}
+
+function isValidFboPool(pool) {
+  return isObjectLike(pool)
+    && typeof pool.acquire === 'function'
+    && typeof pool.release === 'function';
+}
+
+function canCreatePoolFor(gl) {
+  return typeof gl.createFramebuffer === 'function'
+    && typeof gl.createTexture === 'function'
+    && typeof gl.bindFramebuffer === 'function'
+    && typeof gl.bindTexture === 'function'
+    && typeof gl.framebufferTexture2D === 'function';
+}
+
+export function createBackdropBlurPassError(code, message, details = undefined, cause = undefined, Ctor = Error) {
+  const ErrCtor = typeof Ctor === 'function' ? Ctor : Error;
+  const err = new ErrCtor(message);
+  err.name = 'BackdropBlurPassError';
+  err.code = code;
+  err.details = details && typeof details === 'object' ? { ...details } : {};
+  if (details && typeof details === 'object') {
+    for (const [key, value] of Object.entries(details)) {
+      if (err[key] === undefined) err[key] = value;
+    }
+  }
+  if (cause !== undefined) err.cause = cause;
+  return err;
+}
+
+function isBackdropPassError(err) {
+  return isObjectLike(err) && err.name === 'BackdropBlurPassError' && typeof err.code === 'string';
+}
+
+function classifyStageError(err, stage, context) {
+  if (isBackdropPassError(err)) return err;
+  const rawMessage = err && typeof err.message === 'string' ? err.message : String(err);
+  const causeCode = err && typeof err.code === 'string' ? err.code : undefined;
+  let code = BACKDROP_BLUR_ERROR_CODES.PASS_FAILED;
+  if (stage === 'fbo-pool') {
+    code = BACKDROP_BLUR_ERROR_CODES.FBO_UNAVAILABLE;
+  } else if (/createFboPool|pool\.acquire|exceeds pool max|fboPool/i.test(rawMessage)) {
+    code = BACKDROP_BLUR_ERROR_CODES.FBO_ACQUIRE_FAILED;
+  } else if (/copyTexSubImage2D|blitFramebuffer|framebuffer|incomplete|snapshot/i.test(rawMessage)) {
+    code = BACKDROP_BLUR_ERROR_CODES.FBO_UNAVAILABLE;
+  }
+  return createBackdropBlurPassError(
+    code,
+    `createBackdropBlurPass: ${stage} failed: ${rawMessage}`,
+    { stage, ...(causeCode ? { causeCode } : {}), ...context },
+    err,
+    Error,
+  );
+}
+
+function snapshotGLState(gl) {
+  const drawRaw = safeGetParameter(gl, enumOf(gl, 'DRAW_FRAMEBUFFER_BINDING'));
+  const mergedDraw = drawRaw !== undefined ? drawRaw : safeGetParameter(gl, enumOf(gl, 'FRAMEBUFFER_BINDING'));
+  const drawFb = mergedDraw !== undefined ? mergedDraw : null;
+  const readRaw = safeGetParameter(gl, enumOf(gl, 'READ_FRAMEBUFFER_BINDING'));
+  const readFb = readRaw !== undefined ? readFbValue(readRaw, drawFb) : drawFb;
+  const vpRaw = safeGetParameter(gl, enumOf(gl, 'VIEWPORT'));
+  const viewport = vpRaw && typeof vpRaw.length === 'number' && vpRaw.length >= 4
+    ? [Number(vpRaw[0]), Number(vpRaw[1]), Number(vpRaw[2]), Number(vpRaw[3])]
+    : null;
+  const activeRaw = safeGetParameter(gl, enumOf(gl, 'ACTIVE_TEXTURE'));
+  const texture0 = enumOf(gl, 'TEXTURE0');
+  const activeTex = activeRaw === undefined || activeRaw === null ? texture0 : activeRaw;
+
+  callIf(gl, 'activeTexture', texture0);
+  const unit0Raw = safeGetParameter(gl, enumOf(gl, 'TEXTURE_BINDING_2D'));
+  let activeBinding;
+  if (activeTex !== texture0) {
+    callIf(gl, 'activeTexture', activeTex);
+    activeBinding = safeGetParameter(gl, enumOf(gl, 'TEXTURE_BINDING_2D'));
+  }
+  callIf(gl, 'activeTexture', activeTex);
+
+  const caps = {};
+  if (typeof gl.isEnabled === 'function') {
+    for (const key of ['BLEND', 'SCISSOR_TEST', 'STENCIL_TEST', 'DEPTH_TEST']) {
+      caps[key] = Boolean(callIf(gl, 'isEnabled', enumOf(gl, key)));
+    }
+  }
+  const blend = [
+    safeGetParameter(gl, enumOf(gl, 'BLEND_SRC_RGB')),
+    safeGetParameter(gl, enumOf(gl, 'BLEND_DST_RGB')),
+    safeGetParameter(gl, enumOf(gl, 'BLEND_SRC_ALPHA')),
+    safeGetParameter(gl, enumOf(gl, 'BLEND_DST_ALPHA')),
+    safeGetParameter(gl, enumOf(gl, 'BLEND_EQUATION_RGB')),
+    safeGetParameter(gl, enumOf(gl, 'BLEND_EQUATION_ALPHA')),
+  ];
+  return {
+    hasStateQuery: typeof gl.getParameter === 'function',
+    drawFb: drawFb || null,
+    readFb: readFb === undefined ? (drawFb || null) : readFb,
+    viewport,
+    activeTex,
+    unit0Binding: unit0Raw === undefined ? null : unit0Raw,
+    activeBinding: activeBinding === undefined ? null : activeBinding,
+    prog: safeGetParameter(gl, enumOf(gl, 'CURRENT_PROGRAM')) || null,
+    vao: safeGetParameter(gl, enumOf(gl, 'VERTEX_ARRAY_BINDING')),
+    caps,
+    blend,
+  };
+}
+
+function readFbValue(value, fallback) {
+  return value === undefined ? fallback : value;
+}
+
+function restoreGLState(gl, saved) {
+  if (!saved || !saved.hasStateQuery) return;
+  const drawTarget = enumOf(gl, 'DRAW_FRAMEBUFFER');
+  const readTarget = enumOf(gl, 'READ_FRAMEBUFFER');
+  const textureTarget = enumOf(gl, 'TEXTURE_2D');
+  const texture0 = enumOf(gl, 'TEXTURE0');
+  callIf(gl, 'bindFramebuffer', drawTarget, saved.drawFb);
+  callIf(gl, 'bindFramebuffer', readTarget, saved.readFb);
+  if (saved.viewport) {
+    callIf(gl, 'viewport', saved.viewport[0], saved.viewport[1], saved.viewport[2], saved.viewport[3]);
+  }
+  callIf(gl, 'useProgram', saved.prog || null);
+  if (saved.vao !== undefined && typeof gl.bindVertexArray === 'function') {
+    callIf(gl, 'bindVertexArray', saved.vao || null);
+  }
+  for (const key of ['BLEND', 'SCISSOR_TEST', 'STENCIL_TEST', 'DEPTH_TEST']) {
+    if (saved.caps[key] === undefined) continue;
+    if (saved.caps[key]) callIf(gl, 'enable', enumOf(gl, key));
+    else callIf(gl, 'disable', enumOf(gl, key));
+  }
+  const b = saved.blend;
+  if (b[0] !== undefined && b[0] !== null && b[1] !== undefined && b[1] !== null && typeof gl.blendFuncSeparate === 'function') {
+    callIf(
+      gl,
+      'blendFuncSeparate',
+      b[0],
+      b[1],
+      b[2] === undefined || b[2] === null ? b[0] : b[2],
+      b[3] === undefined || b[3] === null ? b[1] : b[3],
+    );
+  }
+  if (b[4] !== undefined && b[4] !== null && typeof gl.blendEquationSeparate === 'function') {
+    callIf(gl, 'blendEquationSeparate', b[4], b[5] === undefined || b[5] === null ? b[4] : b[5]);
+  }
+  callIf(gl, 'activeTexture', texture0);
+  callIf(gl, 'bindTexture', textureTarget, saved.unit0Binding);
+  if (saved.activeTex !== texture0) {
+    callIf(gl, 'activeTexture', saved.activeTex);
+    callIf(gl, 'bindTexture', textureTarget, saved.activeBinding);
+  }
+  callIf(gl, 'activeTexture', saved.activeTex);
+}
+
+function parseRect(raw, label, code) {
+  let x;
+  let y;
+  let w;
+  let h;
+  if (isArrayLike4(raw)) {
+    x = Number(raw[0]);
+    y = Number(raw[1]);
+    w = Number(raw[2]);
+    h = Number(raw[3]);
+  } else if (raw && typeof raw === 'object') {
+    const rx = raw.x !== undefined ? raw.x : (raw.left !== undefined ? raw.left : raw[0]);
+    const ry = raw.y !== undefined ? raw.y : (raw.top !== undefined ? raw.top : raw[1]);
+    const rw = raw.width !== undefined ? raw.width : (raw.w !== undefined ? raw.w : raw[2]);
+    const rh = raw.height !== undefined ? raw.height : (raw.h !== undefined ? raw.h : raw[3]);
+    if (rx === undefined || ry === undefined || rw === undefined || rh === undefined) {
+      throw createBackdropBlurPassError(code, `${label}: rect requires x, y, width, height`, { value: raw }, undefined, TypeError);
+    }
+    x = Number(rx);
+    y = Number(ry);
+    w = Number(rw);
+    h = Number(rh);
+  } else {
+    throw createBackdropBlurPassError(code, `${label}: expected [x, y, width, height] or rect object`, { value: raw }, undefined, TypeError);
+  }
+  if (![x, y, w, h].every(Number.isFinite) || w < 0 || h < 0) {
+    throw createBackdropBlurPassError(
+      code,
+      `${label}: rect components must be finite with width/height >= 0, got [${[x, y, w, h].join(', ')}]`,
+      { x, y, width: w, height: h },
+      undefined,
+      RangeError,
+    );
+  }
+  return [x, y, w, h];
+}
+
+function parseClipRect(raw, label) {
+  if (raw === undefined || raw === null) return null;
+  if (isArrayLike4(raw) || (raw && typeof raw === 'object')) {
+    const arr = isArrayLike4(raw) ? raw : [raw.x, raw.y, raw.width !== undefined ? raw.width : raw.w, raw.height !== undefined ? raw.height : raw.h];
+    if (Number(arr[2]) < 0 || Number(arr[3]) < 0) return null;
+    return parseRect(raw, label, BACKDROP_BLUR_ERROR_CODES.INVALID_BOUNDS);
+  }
+  throw createBackdropBlurPassError(
+    BACKDROP_BLUR_ERROR_CODES.INVALID_BOUNDS,
+    `${label}: clipRect must be an array/rect object or null`,
+    { clipRect: raw },
+    undefined,
+    TypeError,
+  );
+}
+
+function intersectRects(a, b) {
+  const x0 = Math.max(a[0], b[0]);
+  const y0 = Math.max(a[1], b[1]);
+  const x1 = Math.min(a[0] + a[2], b[0] + b[2]);
+  const y1 = Math.min(a[1] + a[3], b[1] + b[3]);
+  return [x0, y0, Math.max(0, x1 - x0), Math.max(0, y1 - y0)];
+}
+
+function rectScale(rect, sx, sy) {
+  return [rect[0] * sx, rect[1] * sy, rect[2] * sx, rect[3] * sy];
+}
+
+function parseRadii(rawRadius, width, height, scale) {
+  if (rawRadius === undefined || rawRadius === null) return [0, 0, 0, 0];
+  let value = rawRadius;
+  if (typeof value === 'string' || typeof value === 'number') {
+    const n = Number(value);
+    if (!Number.isFinite(n)) {
+      throw createBackdropBlurPassError(
+        BACKDROP_BLUR_ERROR_CODES.INVALID_ITEM,
+        `radius must be finite, got ${String(rawRadius)}`,
+        { radius: rawRadius },
+        undefined,
+        RangeError,
+      );
+    }
+    value = Math.max(0, n) * scale;
+    return normalizeRadii(value, width, height);
+  }
+  if (Array.isArray(value) || ArrayBuffer.isView(value)) {
+    if (value.length === 1) return normalizeRadii(Math.max(0, Number(value[0]) || 0) * scale, width, height);
+    if (value.length === 2) {
+      const a = Math.max(0, Number(value[0]) || 0) * scale;
+      const b = Math.max(0, Number(value[1]) || 0) * scale;
+      return normalizeRadii([a, b, a, b], width, height);
+    }
+    if (value.length === 3) {
+      const a = Math.max(0, Number(value[0]) || 0) * scale;
+      const b = Math.max(0, Number(value[1]) || 0) * scale;
+      const c = Math.max(0, Number(value[2]) || 0) * scale;
+      return normalizeRadii([a, b, c, b], width, height);
+    }
+    if (value.length >= 4) {
+      const scaled = [0, 1, 2, 3].map((i) => {
+        const n = Number(value[i]);
+        if (!Number.isFinite(n)) {
+          throw createBackdropBlurPassError(
+            BACKDROP_BLUR_ERROR_CODES.INVALID_ITEM,
+            `radius[${i}] must be finite, got ${String(value[i])}`,
+            { radius: Array.from(value) },
+            undefined,
+            RangeError,
+          );
+        }
+        return Math.max(0, n) * scale;
+      });
+      return normalizeRadii(scaled, width, height);
+    }
+  }
+  if (typeof value === 'object') {
+    const keys = ['topLeft', 'topRight', 'bottomRight', 'bottomLeft'];
+    const aliases = ['tl', 'tr', 'br', 'bl'];
+    const scaled = keys.map((key, i) => {
+      const rawVal = value[key] !== undefined ? value[key] : value[aliases[i]];
+      const n = Number(rawVal);
+      if (!Number.isFinite(n)) {
+        throw createBackdropBlurPassError(
+          BACKDROP_BLUR_ERROR_CODES.INVALID_ITEM,
+          `radius.${key} must be finite, got ${String(rawVal)}`,
+          { radius: rawRadius },
+          undefined,
+          RangeError,
+        );
+      }
+      return Math.max(0, n) * scale;
+    });
+    return normalizeRadii(scaled, width, height);
+  }
+  throw createBackdropBlurPassError(
+    BACKDROP_BLUR_ERROR_CODES.INVALID_ITEM,
+    `unsupported radius format: ${String(rawRadius)}`,
+    { radius: rawRadius },
+    undefined,
+    TypeError,
+  );
+}
+
+function normalizeAlgorithm(value) {
+  if (value === undefined || value === null || value === '') return 'kawase';
+  const name = String(value).toLowerCase();
+  if (name === 'gaussian') return 'gaussian';
+  if (name === 'kawase' || name === 'dual-kawase' || name === 'dualkawase') return 'kawase';
+  throw createBackdropBlurPassError(
+    BACKDROP_BLUR_ERROR_CODES.INVALID_ALGORITHM,
+    `algorithm must be 'kawase' or 'gaussian', got ${String(value)}`,
+    { algorithm: value },
+    undefined,
+    RangeError,
+  );
+}
+
+function normalizeLevels(value) {
+  if (value === undefined || value === null) return 2;
+  const n = Number(value);
+  if (!Number.isInteger(n) || n < 0) {
+    throw createBackdropBlurPassError(
+      BACKDROP_BLUR_ERROR_CODES.INVALID_OPTIONS,
+      `levels must be a non-negative integer, got ${String(value)}`,
+      { levels: value },
+      undefined,
+      RangeError,
+    );
+  }
+  return n;
+}
+
+function normalizeBlurScale(value, label, fallback) {
+  if (value === undefined || value === null) return fallback;
+  const n = Number(value);
+  if (!Number.isFinite(n) || n <= 0) {
+    throw createBackdropBlurPassError(
+      BACKDROP_BLUR_ERROR_CODES.INVALID_OPTIONS,
+      `${label} must be a positive finite number, got ${String(value)}`,
+      { value },
+      undefined,
+      RangeError,
+    );
+  }
+  return n;
+}
+
+export function isBackdropBlurItem(item) {
+  if (!item || typeof item !== 'object' || Array.isArray(item) || ArrayBuffer.isView(item)) return false;
+  if (item.role === 'backdrop-blur') return true;
+  if (item.kind !== undefined && item.kind !== null) {
+    return item.kind === BACKDROP_BLUR_KIND
+      || item.kind === 'BACKDROP_BLUR'
+      || item.kind === 'backdrop-blur';
+  }
+  if (item.type !== undefined && item.type !== null) {
+    return item.type === 'backdrop-blur' || item.type === 'BACKDROP_BLUR';
+  }
+  return item.blur !== undefined
+    || item.backdropBlur !== undefined
+    || (item.blurPx !== undefined && (item.bounds !== undefined || item.rect !== undefined));
+}
+
+function extractItemList(input) {
+  if (input === undefined || input === null) return { list: [], viewport: undefined };
+  if (Array.isArray(input)) return { list: input, viewport: undefined };
+  if (typeof input === 'object') {
+    if (input.items !== undefined && input.items !== null) {
+      if (!Array.isArray(input.items)) {
+        throw createBackdropBlurPassError(
+          BACKDROP_BLUR_ERROR_CODES.INVALID_PLAN,
+          'apply: plan.items must be an array when provided',
+          { itemsType: typeof input.items },
+          undefined,
+          TypeError,
+        );
+      }
+      return { list: input.items, viewport: input.viewport };
+    }
+    if (input.backdropBlurs !== undefined && input.backdropBlurs !== null) {
+      if (!Array.isArray(input.backdropBlurs)) {
+        throw createBackdropBlurPassError(
+          BACKDROP_BLUR_ERROR_CODES.INVALID_PLAN,
+          'apply: plan.backdropBlurs must be an array when provided',
+          { type: typeof input.backdropBlurs },
+          undefined,
+          TypeError,
+        );
+      }
+      return { list: input.backdropBlurs, viewport: input.viewport };
+    }
+    if (isBackdropBlurItem(input) && (input.bounds !== undefined || input.rect !== undefined || input.blur !== undefined)) {
+      return { list: [input], viewport: input.viewport };
+    }
+  }
+  throw createBackdropBlurPassError(
+    BACKDROP_BLUR_ERROR_CODES.INVALID_PLAN,
+    'apply: expected a RenderPlan ({ items }), an items array, or a BACKDROP_BLUR item',
+    { input },
+    undefined,
+    TypeError,
+  );
+}
+
+export function collectBackdropBlurItems(planOrItems) {
+  const { list } = extractItemList(planOrItems);
+  const out = [];
+  for (let i = 0; i < list.length; i += 1) {
+    const item = list[i];
+    if (item === null || item === undefined) continue;
+    if (isBackdropBlurItem(item)) out.push({ item, itemIndex: i });
+  }
+  return out;
+}
+
+function itemRawBounds(item) {
+  if (item.bounds !== undefined && item.bounds !== null) return item.bounds;
+  if (item.rect !== undefined && item.rect !== null) return item.rect;
+  if (item.x !== undefined || item.left !== undefined) {
+    return {
+      x: item.x !== undefined ? item.x : item.left,
+      y: item.y !== undefined ? item.y : item.top,
+      width: item.width !== undefined ? item.width : item.w,
+      height: item.height !== undefined ? item.height : item.h,
+    };
+  }
+  return undefined;
+}
+
+function itemBlurCss(item) {
+  const candidates = [
+    item.blur,
+    item.blurPx,
+    item.backdropBlur,
+    item.backdrop && item.backdrop.blur,
+    item.extra && item.extra[0],
+  ];
+  for (const c of candidates) {
+    if (c === undefined || c === null) continue;
+    const n = Number(c);
+    if (!Number.isFinite(n)) {
+      throw createBackdropBlurPassError(
+        BACKDROP_BLUR_ERROR_CODES.INVALID_ITEM,
+        `blur radius must be finite, got ${String(c)}`,
+        { blur: c },
+        undefined,
+        RangeError,
+      );
+    }
+    return Math.max(0, n);
+  }
+  return 0;
+}
+
+function itemOpacity(item) {
+  let raw = item.opacity;
+  if (raw === undefined || raw === null) {
+    if (item.color && (Array.isArray(item.color) || ArrayBuffer.isView(item.color)) && item.color.length >= 4 && item.color[3] !== undefined) {
+      raw = item.color[3];
+    } else {
+      raw = 1;
+    }
+  }
+  const n = Number(raw);
+  if (!Number.isFinite(n)) {
+    throw createBackdropBlurPassError(
+      BACKDROP_BLUR_ERROR_CODES.INVALID_ITEM,
+      `opacity must be finite, got ${String(raw)}`,
+      { opacity: raw },
+      undefined,
+      RangeError,
+    );
+  }
+  return clamp01(n);
+}
+
+function resolveDprAndScales(callOpts, factoryOpts) {
+  const vp = callOpts.viewport && typeof callOpts.viewport === 'object' && !Array.isArray(callOpts.viewport)
+    ? callOpts.viewport
+    : (factoryOpts.viewport && typeof factoryOpts.viewport === 'object' && !Array.isArray(factoryOpts.viewport)
+      ? factoryOpts.viewport
+      : null);
+  const dprRaw = callOpts.dpr !== undefined
+    ? callOpts.dpr
+    : (vp && vp.dpr !== undefined ? vp.dpr : (factoryOpts.dpr !== undefined ? factoryOpts.dpr : 1));
+  const dpr = normalizeBlurScale(dprRaw, 'dpr', 1);
+  const scale = normalizeBlurScale(
+    callOpts.scale !== undefined ? callOpts.scale : (callOpts.pixelScale !== undefined ? callOpts.pixelScale : (factoryOpts.scale !== undefined ? factoryOpts.scale : dpr)),
+    'scale',
+    dpr,
+  );
+  const blurScaleRaw = callOpts.blurScale !== undefined
+    ? callOpts.blurScale
+    : (factoryOpts.blurScale !== undefined ? factoryOpts.blurScale : scale);
+  const blurScale = normalizeBlurScale(blurScaleRaw, 'blurScale', scale);
+  return { dpr, scale, blurScale };
+}
+
+function resolveTargetViewport(gl, viewportInput, scale, label) {
+  if (viewportInput !== undefined && viewportInput !== null) {
+    if (Array.isArray(viewportInput) || ArrayBuffer.isView(viewportInput)) {
+      if (viewportInput.length >= 4) {
+        const vx = Number(viewportInput[0]);
+        const vy = Number(viewportInput[1]);
+        const vw = Number(viewportInput[2]);
+        const vh = Number(viewportInput[3]);
+        if (![vx, vy, vw, vh].every(Number.isFinite) || vw <= 0 || vh <= 0) {
+          throw createBackdropBlurPassError(
+            BACKDROP_BLUR_ERROR_CODES.INVALID_VIEWPORT,
+            `${label}: viewport [x, y, w, h] must be finite with w/h > 0, got [${Array.from(viewportInput.slice(0, 4)).join(', ')}]`,
+            { viewport: Array.from(viewportInput.slice(0, 4)) },
+            undefined,
+            RangeError,
+          );
+        }
+        return { viewport: [vx, vy, vw, vh], width: vw, height: vh, explicit: true };
+      }
+      if (viewportInput.length === 2) {
+        const lw = Number(viewportInput[0]);
+        const lh = Number(viewportInput[1]);
+        if (![lw, lh].every(Number.isFinite) || lw <= 0 || lh <= 0) {
+          throw createBackdropBlurPassError(
+            BACKDROP_BLUR_ERROR_CODES.INVALID_VIEWPORT,
+            `${label}: viewport [width, height] must be positive finite numbers`,
+            { viewport: Array.from(viewportInput) },
+            undefined,
+            RangeError,
+          );
+        }
+        return { viewport: [0, 0, lw * scale, lh * scale], width: lw * scale, height: lh * scale, explicit: true };
+      }
+      throw createBackdropBlurPassError(
+        BACKDROP_BLUR_ERROR_CODES.INVALID_VIEWPORT,
+        `${label}: viewport array must have 2 or 4 entries`,
+        { viewport: Array.from(viewportInput) },
+        undefined,
+        RangeError,
+      );
+    }
+    if (typeof viewportInput === 'object') {
+      if (Array.isArray(viewportInput.value) || ArrayBuffer.isView(viewportInput.value)) {
+        return resolveTargetViewport(gl, viewportInput.value, scale, label);
+      }
+      const lwRaw = viewportInput.width !== undefined ? viewportInput.width : (viewportInput.w !== undefined ? viewportInput.w : undefined);
+      const lhRaw = viewportInput.height !== undefined ? viewportInput.height : (viewportInput.h !== undefined ? viewportInput.h : undefined);
+      if (lwRaw === undefined || lhRaw === undefined) {
+        throw createBackdropBlurPassError(
+          BACKDROP_BLUR_ERROR_CODES.INVALID_VIEWPORT,
+          `${label}: viewport object requires width and height`,
+          { viewport: viewportInput },
+          undefined,
+          TypeError,
+        );
+      }
+      const lw = Number(lwRaw);
+      const lh = Number(lhRaw);
+      if (![lw, lh].every(Number.isFinite) || lw <= 0 || lh <= 0) {
+        throw createBackdropBlurPassError(
+          BACKDROP_BLUR_ERROR_CODES.INVALID_VIEWPORT,
+          `${label}: viewport width/height must be positive finite numbers, got ${String(lwRaw)}x${String(lhRaw)}`,
+          { width: lw, height: lh },
+          undefined,
+          RangeError,
+        );
+      }
+      const vx = viewportInput.x !== undefined ? Number(viewportInput.x) : 0;
+      const vy = viewportInput.y !== undefined ? Number(viewportInput.y) : 0;
+      const pw = viewportInput.pixelWidth !== undefined ? Number(viewportInput.pixelWidth) : lw * scale;
+      const ph = viewportInput.pixelHeight !== undefined ? Number(viewportInput.pixelHeight) : lh * scale;
+      if (![vx, vy, pw, ph].every(Number.isFinite) || pw <= 0 || ph <= 0) {
+        throw createBackdropBlurPassError(
+          BACKDROP_BLUR_ERROR_CODES.INVALID_VIEWPORT,
+          `${label}: viewport pixel dimensions must be positive finite numbers`,
+          { pixelWidth: pw, pixelHeight: ph },
+          undefined,
+          RangeError,
+        );
+      }
+      return { viewport: [vx, vy, pw, ph], width: pw, height: ph, explicit: true };
+    }
+    throw createBackdropBlurPassError(
+      BACKDROP_BLUR_ERROR_CODES.INVALID_VIEWPORT,
+      `${label}: unsupported viewport value ${String(viewportInput)}`,
+      { viewport: viewportInput },
+      undefined,
+      TypeError,
+    );
+  }
+
+  const raw = safeGetParameter(gl, enumOf(gl, 'VIEWPORT'));
+  if (raw && typeof raw.length === 'number' && raw.length >= 4) {
+    const vx = Number(raw[0]);
+    const vy = Number(raw[1]);
+    const vw = Number(raw[2]);
+    const vh = Number(raw[3]);
+    if ([vx, vy, vw, vh].every(Number.isFinite) && vw > 0 && vh > 0) {
+      return { viewport: [vx, vy, vw, vh], width: vw, height: vh, explicit: false };
+    }
+  }
+  const bw = gl && Number(gl.drawingBufferWidth);
+  const bh = gl && Number(gl.drawingBufferHeight);
+  if (Number.isFinite(bw) && Number.isFinite(bh) && bw > 0 && bh > 0) {
+    return { viewport: [0, 0, bw, bh], width: bw, height: bh, explicit: false };
+  }
+  return { viewport: null, width: 0, height: 0, explicit: false };
+}
+
+function computeRegionFromItem(item, context) {
+  const {
+    scale = 1,
+    blurScale = scale,
+    viewport = null,
+    viewportWidth = 0,
+    viewportHeight = 0,
+    algorithm = 'kawase',
+    levels = 2,
+  } = context || {};
+  if (!item || typeof item !== 'object') {
+    throw createBackdropBlurPassError(
+      BACKDROP_BLUR_ERROR_CODES.INVALID_ITEM,
+      'backdrop blur item must be an object',
+      { item },
+      undefined,
+      TypeError,
+    );
+  }
+  const label = `item${item.nodeId !== undefined ? `(nodeId=${String(item.nodeId)})` : ''}`;
+  const rawBounds = itemRawBounds(item);
+  if (rawBounds === undefined) {
+    throw createBackdropBlurPassError(
+      BACKDROP_BLUR_ERROR_CODES.INVALID_BOUNDS,
+      `${label}: BACKDROP_BLUR item is missing bounds/rect`,
+      { item },
+      undefined,
+      TypeError,
+    );
+  }
+  const boundsCss = parseRect(rawBounds, `${label}.bounds`, BACKDROP_BLUR_ERROR_CODES.INVALID_BOUNDS);
+  const blurCss = itemBlurCss(item);
+  const opacity = itemOpacity(item);
+
+  const scaledRaw = rectScale(boundsCss, scale, scale);
+  const scaledBounds = [
+    Math.floor(scaledRaw[0]),
+    Math.floor(scaledRaw[1]),
+    Math.ceil(scaledRaw[0] + scaledRaw[2]) - Math.floor(scaledRaw[0]),
+    Math.ceil(scaledRaw[1] + scaledRaw[3]) - Math.floor(scaledRaw[1]),
+  ];
+  let region = scaledBounds.slice();
+  let clipRectTarget = parseClipRect(item.clipRect !== undefined ? item.clipRect : item.clip, `${label}.clipRect`);
+  if (clipRectTarget) {
+    clipRectTarget = rectScale(clipRectTarget, scale, scale);
+    region = intersectRects(region, clipRectTarget);
+  }
+  let reason = null;
+  if (boundsCss[2] <= 0 || boundsCss[3] <= 0) {
+    reason = 'empty-bounds';
+  } else if (clipRectTarget && (region[2] <= 0 || region[3] <= 0)) {
+    reason = 'clipped-out';
+  }
+
+  const viewportBox = viewport || (viewportWidth > 0 && viewportHeight > 0 ? [0, 0, viewportWidth, viewportHeight] : null);
+  if (viewportBox) {
+    const before = region;
+    region = intersectRects(region, [0, 0, viewportBox[2], viewportBox[3]]);
+    region = [
+      Math.floor(region[0]),
+      Math.floor(region[1]),
+      Math.ceil(region[0] + region[2]) - Math.floor(region[0]),
+      Math.ceil(region[1] + region[3]) - Math.floor(region[1]),
+    ];
+    if (!reason && (region[2] <= 0 || region[3] <= 0 || before[2] <= 0 || before[3] <= 0)) {
+      reason = before[2] <= 0 || before[3] <= 0 ? 'clipped-out' : 'outside-viewport';
+    }
+  }
+
+  const skipForRegion = Boolean(reason);
+  const radiiRefW = skipForRegion ? Math.max(0, scaledBounds[2]) : region[2];
+  const radiiRefH = skipForRegion ? Math.max(0, scaledBounds[3]) : region[3];
+  const rawRadius = item.radius !== undefined && item.radius !== null
+    ? item.radius
+    : (item.backdrop && item.backdrop.radius !== undefined ? item.backdrop.radius : 0);
+  const radii = parseRadii(rawRadius, radiiRefW, radiiRefH, scale);
+  const blurPx = blurCss * blurScale;
+
+  return {
+    bounds: boundsCss,
+    boundsTarget: scaledBounds,
+    clipRect: clipRectTarget,
+    region: skipForRegion ? [0, 0, 0, 0] : region,
+    rect: skipForRegion ? [0, 0, 0, 0] : region.slice(),
+    radius: radii,
+    radii: radii.slice(),
+    blurCss,
+    blurPx,
+    blur: blurPx,
+    opacity,
+    algorithm: normalizeAlgorithm(item.algorithm !== undefined ? item.algorithm : algorithm),
+    levels: normalizeLevels(item.levels !== undefined ? item.levels : levels),
+    skipped: skipForRegion,
+    reason,
+  };
+}
+
+export function computeBackdropBlurRegion(item, options = {}) {
+  const opts = options && typeof options === 'object' ? options : {};
+  const scale = normalizeBlurScale(opts.scale !== undefined ? opts.scale : (opts.dpr !== undefined ? opts.dpr : 1), 'scale', 1);
+  const blurScale = normalizeBlurScale(opts.blurScale, 'blurScale', scale);
+  const vpInput = opts.viewport;
+  const vw = opts.viewportWidth !== undefined ? Number(opts.viewportWidth) : 0;
+  const vh = opts.viewportHeight !== undefined ? Number(opts.viewportHeight) : 0;
+  let viewport = null;
+  let vpW = vw;
+  let vpH = vh;
+  if (opts.clampToViewport !== false) {
+    if (vpInput !== undefined && vpInput !== null) {
+      const resolved = resolveTargetViewport(null, vpInput, scale, 'computeBackdropBlurRegion');
+      viewport = [0, 0, resolved.width, resolved.height];
+      vpW = resolved.width;
+      vpH = resolved.height;
+    } else if (vw > 0 && vh > 0) {
+      viewport = [0, 0, vw, vh];
+    }
+  }
+  const geo = computeRegionFromItem(item, {
+    scale,
+    blurScale,
+    viewport,
+    viewportWidth: vpW,
+    viewportHeight: vpH,
+    algorithm: opts.algorithm !== undefined ? opts.algorithm : 'kawase',
+    levels: opts.levels !== undefined ? opts.levels : 2,
+  });
+  return {
+    bounds: geo.bounds.slice(),
+    scaledBounds: geo.boundsTarget.slice(),
+    clipRect: geo.clipRect ? geo.clipRect.slice() : null,
+    region: geo.region.slice(),
+    rect: geo.region.slice(),
+    clampedRect: geo.region.slice(),
+    radius: geo.radius.slice(),
+    radii: geo.radius.slice(),
+    blurPx: geo.blurPx,
+    blur: geo.blurPx,
+    opacity: geo.opacity,
+    algorithm: geo.algorithm,
+    levels: geo.levels,
+    skipped: geo.skipped,
+    reason: geo.reason,
+  };
+}
+
+function makeSkippedItemResult(item, itemIndex, order, geo) {
+  return {
+    order,
+    itemIndex,
+    planItemIndex: item.itemIndex !== undefined ? item.itemIndex : itemIndex,
+    nodeId: item.nodeId !== undefined ? item.nodeId : null,
+    bounds: geo.bounds.slice(),
+    region: geo.region.slice(),
+    rect: geo.region.slice(),
+    radius: geo.radius.slice(),
+    blurPx: geo.blurPx,
+    blur: geo.blurPx,
+    opacity: geo.opacity,
+    algorithm: geo.algorithm,
+    skipped: geo.skipped,
+    reason: geo.reason,
+    result: null,
+    passCount: 0,
+    drawCalls: 0,
+  };
+}
+
+export function createBackdropBlurPass(options = {}) {
+  if (!isObjectLike(options) || Array.isArray(options)) {
+    throw createBackdropBlurPassError(
+      BACKDROP_BLUR_ERROR_CODES.INVALID_OPTIONS,
+      'createBackdropBlurPass: options object is required',
+      { options },
+      undefined,
+      TypeError,
+    );
+  }
+  const { gl } = options;
+  if (!isObjectLike(gl)) {
+    throw createBackdropBlurPassError(
+      BACKDROP_BLUR_ERROR_CODES.GL_REQUIRED,
+      'createBackdropBlurPass: gl (WebGL2 context or compatible mock) is required',
+      {},
+      undefined,
+      TypeError,
+    );
+  }
+
+  const hasExplicitPool = options.fboPool !== undefined && options.fboPool !== null;
+  if (hasExplicitPool && !isValidFboPool(options.fboPool)) {
+    throw createBackdropBlurPassError(
+      BACKDROP_BLUR_ERROR_CODES.FBO_POOL_REQUIRED,
+      'createBackdropBlurPass: fboPool must expose acquire(options) and release(handle)',
+      {},
+      undefined,
+      TypeError,
+    );
+  }
+
+  const factoryOptions = {
+    viewport: options.viewport,
+    dpr: options.dpr,
+    scale: options.scale,
+    blurScale: options.blurScale,
+  };
+  if (options.viewport !== undefined && options.viewport !== null) {
+    const initialScales = resolveDprAndScales({}, factoryOptions);
+    resolveTargetViewport(gl, options.viewport, initialScales.scale, 'createBackdropBlurPass');
+  }
+  const blurConfig = options.blur && typeof options.blur === 'object' ? options.blur : null;
+  const factoryAlgorithm = normalizeAlgorithm(
+    options.algorithm !== undefined
+      ? options.algorithm
+      : (typeof options.blur === 'string' ? options.blur : (blurConfig ? blurConfig.algorithm : undefined)),
+  );
+  const factoryLevels = normalizeLevels(
+    options.levels !== undefined ? options.levels : (blurConfig ? blurConfig.levels : undefined),
+  );
+  if (blurConfig && blurConfig.blurScale !== undefined && factoryOptions.blurScale === undefined) {
+    factoryOptions.blurScale = normalizeBlurScale(blurConfig.blurScale, 'blur.blurScale', 1);
+  }
+
+  const customBlur = options.blur !== undefined && options.blur !== null && typeof options.blur !== 'string'
+    ? options.blur
+    : null;
+  if (customBlur && typeof customBlur !== 'function') {
+    const hasMethod = typeof customBlur.runBackdropPass === 'function'
+      || typeof customBlur.apply === 'function'
+      || typeof customBlur.run === 'function'
+      || typeof customBlur.pass === 'function';
+    if (!hasMethod) {
+      const isConfigOnly = 'algorithm' in Object(customBlur) || 'levels' in Object(customBlur) || 'blurScale' in Object(customBlur);
+      if (!isConfigOnly) {
+        throw createBackdropBlurPassError(
+          BACKDROP_BLUR_ERROR_CODES.INVALID_OPTIONS,
+          'createBackdropBlurPass: blur must be a function, a blur module/executor object ({ runBackdropPass }), or a config { algorithm, levels }',
+          {},
+          undefined,
+          TypeError,
+        );
+      }
+    }
+  }
+
+  const defaultTint = options.tintColor !== undefined && options.tintColor !== null
+    ? Array.from(options.tintColor).slice(0, 4)
+    : [0, 0, 0, 0];
+
+  let ownedPool = null;
+  let disposed = false;
+  const stats = {
+    runs: 0,
+    applied: 0,
+    skipped: 0,
+    itemsSeen: 0,
+    blurCalls: 0,
+    passCount: 0,
+    drawCalls: 0,
+    failures: 0,
+    lastError: null,
+  };
+
+  function resolvePoolForCall(useDefaultExecutor) {
+    if (hasExplicitPool) {
+      if (options.fboPool.disposed === true) {
+        throw createBackdropBlurPassError(
+          BACKDROP_BLUR_ERROR_CODES.FBO_POOL_REQUIRED,
+          'createBackdropBlurPass: fboPool has been disposed',
+          { reason: 'pool-disposed' },
+          undefined,
+          Error,
+        );
+      }
+      if (!isValidFboPool(options.fboPool)) {
+        throw createBackdropBlurPassError(
+          BACKDROP_BLUR_ERROR_CODES.FBO_POOL_REQUIRED,
+          'createBackdropBlurPass: fboPool lost its acquire/release methods',
+          {},
+          undefined,
+          Error,
+        );
+      }
+      return options.fboPool;
+    }
+    if (ownedPool && !ownedPool.disposed) return ownedPool;
+    if (canCreatePoolFor(gl)) {
+      try {
+        ownedPool = createFboPool({ gl });
+        return ownedPool;
+      } catch (err) {
+        if (!useDefaultExecutor) return undefined;
+        throw createBackdropBlurPassError(
+          BACKDROP_BLUR_ERROR_CODES.FBO_UNAVAILABLE,
+          `createBackdropBlurPass: failed to create internal FBO pool: ${err && err.message ? err.message : String(err)}`,
+          {},
+          err,
+          Error,
+        );
+      }
+    }
+    if (useDefaultExecutor) {
+      throw createBackdropBlurPassError(
+        BACKDROP_BLUR_ERROR_CODES.FBO_POOL_REQUIRED,
+        'createBackdropBlurPass: no fboPool provided and gl lacks FBO creation methods required for backdrop snapshot',
+        {},
+        undefined,
+        Error,
+      );
+    }
+    return undefined;
+  }
+
+  function invokeBlur(executor, passOpts) {
+    if (typeof executor === 'function') return executor(passOpts);
+    if (executor && typeof executor.runBackdropPass === 'function') return executor.runBackdropPass(passOpts);
+    if (executor && typeof executor.apply === 'function') return executor.apply(passOpts);
+    if (executor && typeof executor.run === 'function') return executor.run(passOpts);
+    if (executor && typeof executor.pass === 'function') return executor.pass(passOpts);
+    return runBackdropPass(passOpts);
+  }
+
+  function resolveExecutor() {
+    if (customBlur) return customBlur;
+    return runBackdropPass;
+  }
+
+  function apply(input, callOptions = {}) {
+    if (disposed) {
+      throw createBackdropBlurPassError(
+        BACKDROP_BLUR_ERROR_CODES.DISPOSED,
+        'createBackdropBlurPass.apply: pass has been disposed',
+        {},
+        undefined,
+        Error,
+      );
+    }
+    const callOpts = callOptions && typeof callOptions === 'object' ? callOptions : {};
+    const throwOnError = callOpts.throwOnError !== undefined
+      ? Boolean(callOpts.throwOnError)
+      : (callOpts.errorMode === 'return' ? false : options.throwOnError !== false && options.errorMode !== 'return');
+
+    const result = {
+      ok: true,
+      appliedCount: 0,
+      skippedCount: 0,
+      itemCount: 0,
+      count: 0,
+      passCount: 0,
+      drawCalls: 0,
+      items: [],
+      results: [],
+      errors: [],
+      algorithm: factoryAlgorithm,
+      passOrder: BACKDROP_BLUR_PASS_ORDER.slice(),
+    };
+
+    let outerSaved = null;
+    const ensureOuterSaved = () => {
+      if (!outerSaved) outerSaved = snapshotGLState(gl);
+      return outerSaved;
+    };
+    let currentItemIndex = null;
+
+    try {
+      const extracted = extractItemList(input);
+      const matched = [];
+      for (let i = 0; i < extracted.list.length; i += 1) {
+        const candidate = extracted.list[i];
+        if (candidate === null || candidate === undefined) continue;
+        if (isBackdropBlurItem(candidate)) matched.push({ item: candidate, itemIndex: i });
+      }
+
+      result.itemCount = matched.length;
+      result.count = matched.length;
+
+      if (matched.length === 0) {
+        stats.runs += 1;
+        return result;
+      }
+
+      const extractedVpUsable = (() => {
+        const ev = extracted.viewport;
+        if (ev === undefined || ev === null) return false;
+        if (ev && typeof ev === 'object' && !Array.isArray(ev) && !ArrayBuffer.isView(ev)) {
+          const w = Number(ev.width !== undefined ? ev.width : ev.w);
+          const h = Number(ev.height !== undefined ? ev.height : ev.h);
+          if (w === 0 && h === 0) return false;
+        }
+        return true;
+      })();
+      const vpInput = callOpts.viewport !== undefined
+        ? callOpts.viewport
+        : (extractedVpUsable ? extracted.viewport : factoryOptions.viewport);
+      const scales = resolveDprAndScales({ ...callOpts, viewport: vpInput }, factoryOptions);
+      const algorithm = normalizeAlgorithm(callOpts.algorithm !== undefined ? callOpts.algorithm : factoryAlgorithm);
+      const levels = normalizeLevels(callOpts.levels !== undefined ? callOpts.levels : factoryLevels);
+      const executor = callOpts.blur !== undefined && callOpts.blur !== null && typeof callOpts.blur !== 'string'
+        ? callOpts.blur
+        : resolveExecutor();
+      const callAlgorithm = typeof callOpts.blur === 'string' ? normalizeAlgorithm(callOpts.blur) : algorithm;
+      const useDefaultExecutor = executor === runBackdropPass;
+
+      result.algorithm = callAlgorithm;
+
+      const globalClip = parseClipRect(
+        callOpts.clipRect !== undefined ? callOpts.clipRect : callOpts.clip,
+        'options.clipRect',
+      );
+
+      // Pre-validate every item's pure geometry before any GL state is mutated (fail-closed up front).
+      const precomputed = [];
+      for (let idx = 0; idx < matched.length; idx += 1) {
+        const { item, itemIndex } = matched[idx];
+        const itemForRegion = globalClip
+          ? {
+            ...item,
+            clipRect: (() => {
+              const own = parseClipRect(item.clipRect !== undefined ? item.clipRect : item.clip, `item[${itemIndex}].clipRect`);
+              const mergedCss = own ? intersectRects(own, globalClip) : globalClip;
+              return mergedCss.slice();
+            })(),
+          }
+          : item;
+        precomputed.push({ item, itemIndex, itemForRegion });
+      }
+
+      const hasNonSkippedCandidate = precomputed.some(({ itemForRegion }) => {
+        const b = parseRect(itemRawBounds(itemForRegion), 'bounds', BACKDROP_BLUR_ERROR_CODES.INVALID_BOUNDS);
+        if (b[2] <= 0 || b[3] <= 0) return false;
+        return true;
+      });
+      const needsGlViewport = hasNonSkippedCandidate
+        && vpInput === undefined
+        && !(callOpts.targetViewport !== undefined && callOpts.targetViewport !== null);
+      if (needsGlViewport) ensureOuterSaved();
+
+      const vpInfo = callOpts.targetViewport !== undefined && callOpts.targetViewport !== null
+        ? resolveTargetViewport(gl, callOpts.targetViewport, scales.scale, 'apply.targetViewport')
+        : resolveTargetViewport(gl, vpInput, scales.scale, 'apply');
+      result.viewport = vpInfo.viewport ? vpInfo.viewport.slice() : null;
+
+      const prepared = [];
+      for (let idx = 0; idx < precomputed.length; idx += 1) {
+        const { item, itemIndex, itemForRegion } = precomputed[idx];
+        prepared.push({
+          item,
+          itemIndex,
+          geo: computeRegionFromItem(itemForRegion, {
+            scale: scales.scale,
+            blurScale: scales.blurScale,
+            viewport: vpInfo.viewport,
+            viewportWidth: vpInfo.width,
+            viewportHeight: vpInfo.height,
+            algorithm: callAlgorithm,
+            levels,
+          }),
+        });
+      }
+
+      if (prepared.every((entry) => entry.geo.skipped)) {
+        for (const { item, itemIndex, geo } of prepared) {
+          stats.skipped += 1;
+          const itemResult = makeSkippedItemResult(item, itemIndex, result.items.length, geo);
+          result.skippedCount += 1;
+          result.results.push(itemResult);
+          result.items.push(itemResult);
+        }
+        stats.runs += 1;
+        return result;
+      }
+
+      ensureOuterSaved();
+      const callPool = callOpts.fboPool !== undefined && callOpts.fboPool !== null ? callOpts.fboPool : undefined;
+      if (callPool !== undefined && !isValidFboPool(callPool)) {
+        throw createBackdropBlurPassError(
+          BACKDROP_BLUR_ERROR_CODES.FBO_POOL_REQUIRED,
+          'createBackdropBlurPass: call-site fboPool must expose acquire/release',
+          {},
+          undefined,
+          TypeError,
+        );
+      }
+      const pool = callPool || resolvePoolForCall(useDefaultExecutor || executor === undefined);
+
+      const targetFramebuffer = callOpts.targetFramebuffer !== undefined
+        ? callOpts.targetFramebuffer
+        : (input && typeof input === 'object' && input.targetFramebuffer !== undefined ? input.targetFramebuffer : undefined);
+      const sourceTexture = callOpts.sourceTexture !== undefined
+        ? callOpts.sourceTexture
+        : (input && typeof input === 'object' && input.sourceTexture !== undefined ? input.sourceTexture : undefined);
+      const tintColor = callOpts.tintColor !== undefined && callOpts.tintColor !== null
+        ? Array.from(callOpts.tintColor).slice(0, 4)
+        : defaultTint.slice();
+
+      for (let order = 0; order < prepared.length; order += 1) {
+        const { item, itemIndex, geo } = prepared[order];
+        currentItemIndex = itemIndex;
+        stats.itemsSeen += 1;
+
+        const itemResult = {
+          order,
+          itemIndex,
+          planItemIndex: item.itemIndex !== undefined ? item.itemIndex : itemIndex,
+          nodeId: item.nodeId !== undefined ? item.nodeId : null,
+          bounds: geo.bounds.slice(),
+          region: geo.region.slice(),
+          rect: geo.region.slice(),
+          radius: geo.radius.slice(),
+          blurPx: geo.blurPx,
+          blur: geo.blurPx,
+          opacity: geo.opacity,
+          algorithm: geo.algorithm,
+          skipped: geo.skipped,
+          reason: geo.reason,
+          result: null,
+          passCount: 0,
+          drawCalls: 0,
+        };
+
+        if (geo.skipped) {
+          result.skippedCount += 1;
+          stats.skipped += 1;
+          result.results.push(itemResult);
+          result.items.push(itemResult);
+          continue;
+        }
+
+        const passOpts = {
+          gl,
+          fboPool: pool || (isValidFboPool(callOpts.fboPool) ? callOpts.fboPool : undefined),
+          region: geo.region.slice(),
+          bounds: geo.region.slice(),
+          scaledBounds: geo.boundsTarget.slice(),
+          radius: geo.radius.slice(),
+          radii: geo.radius.slice(),
+          blurPx: geo.blurPx,
+          blur: geo.blurPx,
+          blurCss: geo.blurCss,
+          opacity: geo.opacity,
+          algorithm: geo.algorithm,
+          levels: geo.levels,
+          tintColor: tintColor.slice(),
+          viewportWidth: vpInfo.width > 0 ? vpInfo.width : (geo.region[2] || geo.boundsTarget[2] || 1),
+          viewportHeight: vpInfo.height > 0 ? vpInfo.height : (geo.region[3] || geo.boundsTarget[3] || 1),
+          item,
+          itemIndex,
+          order,
+          nodeId: itemResult.nodeId,
+        };
+        if (sourceTexture !== undefined && sourceTexture !== null) {
+          passOpts.sourceTexture = sourceTexture;
+        }
+        if (targetFramebuffer !== undefined) {
+          passOpts.targetFramebuffer = targetFramebuffer;
+          const tv = callOpts.targetViewport || (Array.isArray(vpInfo.viewport) ? vpInfo.viewport : undefined);
+          if (tv) passOpts.targetViewport = Array.from(tv).slice(0, 4);
+        }
+        if (callOpts.targetOriginX !== undefined) passOpts.targetOriginX = Number(callOpts.targetOriginX);
+        if (callOpts.targetOriginY !== undefined) passOpts.targetOriginY = Number(callOpts.targetOriginY);
+
+        const itemSaved = snapshotGLState(gl);
+        let blurResult;
+        try {
+          stats.blurCalls += 1;
+          blurResult = invokeBlur(executor, passOpts);
+          if (blurResult === false) {
+            throw createBackdropBlurPassError(
+              BACKDROP_BLUR_ERROR_CODES.PASS_FAILED,
+              `createBackdropBlurPass: blur executor returned false for item ${itemIndex}`,
+              { itemIndex, order },
+              undefined,
+              Error,
+            );
+          }
+        } finally {
+          restoreGLState(gl, itemSaved);
+        }
+
+        const passes = blurResult && Number.isFinite(blurResult.passCount) ? blurResult.passCount : 0;
+        const draws = blurResult && Number.isFinite(blurResult.drawCalls) ? blurResult.drawCalls : passes;
+        itemResult.result = blurResult || null;
+        itemResult.passCount = passes;
+        itemResult.drawCalls = draws;
+        result.passCount += passes;
+        result.drawCalls += draws;
+        result.appliedCount += 1;
+        stats.applied += 1;
+        result.results.push(itemResult);
+        result.items.push(itemResult);
+      }
+
+      stats.runs += 1;
+      return result;
+    } catch (err) {
+      const wrapped = isBackdropPassError(err)
+        ? err
+        : classifyStageError(err, 'backdrop-blur-pass', {
+          itemIndex: currentItemIndex,
+          appliedCount: result.appliedCount,
+        });
+      stats.failures += 1;
+      stats.lastError = wrapped;
+      result.ok = false;
+      result.applied = false;
+      result.code = wrapped.code;
+      result.reasonCode = wrapped.code;
+      result.message = wrapped.message;
+      result.error = wrapped;
+      result.failedItemIndex = currentItemIndex;
+      result.errors.push(wrapped);
+      if (throwOnError) throw wrapped;
+      return result;
+    } finally {
+      restoreGLState(gl, outerSaved);
+    }
+  }
+
+  function composite(ctxOrPlan, callOptions = {}) {
+    const ctx = ctxOrPlan && typeof ctxOrPlan === 'object' ? ctxOrPlan : {};
+    const mergedOpts = { ...callOptions };
+    const plan = ctx.plan !== undefined ? ctx.plan : ctx;
+    if (ctx.viewport !== undefined && mergedOpts.viewport === undefined) mergedOpts.viewport = ctx.viewport;
+    if (ctx.targetFramebuffer !== undefined && mergedOpts.targetFramebuffer === undefined) {
+      mergedOpts.targetFramebuffer = ctx.targetFramebuffer;
+    }
+    if (ctx.sourceTexture !== undefined && mergedOpts.sourceTexture === undefined) {
+      mergedOpts.sourceTexture = ctx.sourceTexture;
+    }
+    if (ctx.clipRect !== undefined && mergedOpts.clipRect === undefined) mergedOpts.clipRect = ctx.clipRect;
+    return apply(plan, mergedOpts);
+  }
+
+  function getStats() {
+    return {
+      ...stats,
+      disposed,
+      ownsFboPool: !hasExplicitPool && ownedPool !== null,
+      poolInUse: hasExplicitPool && typeof options.fboPool.getStats === 'function'
+        ? options.fboPool.getStats().inUse
+        : (ownedPool && !ownedPool.disposed ? ownedPool.getStats().inUse : null),
+    };
+  }
+
+  function dispose() {
+    if (disposed) return;
+    disposed = true;
+    if (ownedPool) {
+      try {
+        ownedPool.dispose();
+      } catch {
+        // best-effort teardown of pass-owned pool
+      }
+      ownedPool = null;
+    }
+  }
+
+  const handle = {
+    gl,
+    apply,
+    applyPlan: apply,
+    applyItems: apply,
+    run: apply,
+    process: apply,
+    composite,
+    present: composite,
+    getStats,
+    get stats() {
+      return getStats();
+    },
+    dispose,
+    get disposed() {
+      return disposed;
+    },
+    get fboPool() {
+      return hasExplicitPool ? options.fboPool : ownedPool;
+    },
+    algorithm: factoryAlgorithm,
+    passOrder: BACKDROP_BLUR_PASS_ORDER.slice(),
+  };
+  return handle;
+}

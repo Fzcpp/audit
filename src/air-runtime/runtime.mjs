@@ -34,6 +34,27 @@
  *   - `deps.publishDiagnostics(snapshot)` (optional), `deps.resourceMap`, `deps.sideTables`, `deps.viewport`,
  *     `deps.now`, `deps.requestFrame`, `deps.cancelFrame`, `deps.bootPrewarmMs`, `deps.packOptions`, `deps.scheduler`.
  *
+ * Lightweight render-only invalidation (M547): `runtime.markRenderOnlyDirty(reason?)` (alias
+ * `runtime.invalidateRenderOnly(reason?)`) requests a frame that rebuilds the render plan, re-packs, re-uploads
+ * textures, redraws and presents WITHOUT re-running style resolution or layout/text layout. It serves
+ * paint/texture-only changes (for example a shared WebGL2 3D canvas redrawing the AIR1 UI overlay every
+ * presented frame). Render-only requests coalesce through the same scheduler (`reason` defaults to
+ * 'render-only'), return `{ accepted, renderOnly: true, scheduled }`, and never narrow dirty state: any
+ * full/incremental dirty record queued before or after still triggers style+layout on the next frame. A frame
+ * renders render-only only when style/layout are clean, a previous frame rendered, and a `layoutOf` source
+ * exists; otherwise it fails closed to a normal layout frame. A failed render-only frame keeps its request
+ * queued and the retry relayouts. Diagnostics fields stay unchanged: render-only frames increment `frameCount`
+ * (never `layoutCount`), leave `layoutMs: null`, and still rebuild counts and publish. `getStats()` adds
+ * `renderOnlyFrames`, `renderOnlyRequests` and `renderOnlyDirty` (pending), and `renderFrame` results carry
+ * `renderOnly: boolean`.
+ *
+ * Layout box query (M547): `runtime.getLayoutBox(node)` and `runtime.layoutBoxes()` (also returned on the
+ * `init({ root })` result as `getLayoutBox` / `layoutBoxes`) expose normalized `{ x, y, w, h, contentW }` boxes
+ * from the most recent successful layout pass, consistent with the internal `layoutOf` / containing-block
+ * reads that drive drawing. `getLayoutBox(node)` returns null for unknown or never-laid-out nodes;
+ * `layoutBoxes()` returns a fresh Map of node -> box (subtree walk, or the adopted layout result Map). Both
+ * return fresh copies, never throw on a failing `layoutOf`, and stay unchanged across render-only frames.
+ *
  * Frame flow: viewport -> style resolve (full/incremental) -> layoutTree -> text layout -> buildRenderPlan ->
  * packRenderPlan -> texture upload -> renderer beginFrame/drawPlan/endFrame -> composite -> diagnostics.
  * Timing is only recorded when a `now()` function is injected; without it timing fields stay explicit null.
@@ -201,23 +222,26 @@ function countGlyphItems(plan) {
   return count;
 }
 
-function layoutOfFromResult(result) {
+function layoutSourceFromResult(result) {
   if (!result) return null;
-  if (typeof result === 'function') return result;
-  if (typeof result.layoutOf === 'function') return (node) => result.layoutOf(node);
+  if (typeof result === 'function') return { layoutOf: result, map: null };
+  if (typeof result.layoutOf === 'function') return { layoutOf: (node) => result.layoutOf(node), map: null };
   let map = null;
   if (result.boxes instanceof Map) map = result.boxes;
   else if (result.nodes instanceof Map) map = result.nodes;
   else if (result.layout instanceof Map) map = result.layout;
   else if (result.layouts instanceof Map) map = result.layouts;
-  if (map) return (node) => map.get(node) ?? null;
+  if (map) return { layoutOf: (node) => map.get(node) ?? null, map };
   const plain = result.boxes || result.nodes || result.layout || result.layouts || null;
   if (plain && typeof plain === 'object') {
-    return (node) => {
-      if (!node || typeof node !== 'object') return null;
-      const key = Number.isInteger(node.nodeId) ? node.nodeId : (Number.isInteger(node.id) ? node.id : null);
-      if (key === null) return null;
-      return Object.prototype.hasOwnProperty.call(plain, key) ? plain[key] : null;
+    return {
+      layoutOf: (node) => {
+        if (!node || typeof node !== 'object') return null;
+        const key = Number.isInteger(node.nodeId) ? node.nodeId : (Number.isInteger(node.id) ? node.id : null);
+        if (key === null) return null;
+        return Object.prototype.hasOwnProperty.call(plain, key) ? plain[key] : null;
+      },
+      map: null,
     };
   }
   return null;
@@ -358,14 +382,7 @@ export function createAirRuntime(deps) {
     return { ...style, fontFamily: resolved };
   }
 
-  function readLayoutBoxOf(node) {
-    if (!node || typeof node !== 'object' || typeof layoutOfFn !== 'function') return null;
-    let raw;
-    try {
-      raw = layoutOfFn(node);
-    } catch (_layoutError) {
-      return null;
-    }
+  function normalizeLayoutBox(raw) {
     if (!raw || typeof raw !== 'object') return null;
     if (Array.isArray(raw) || ArrayBuffer.isView(raw)) {
       if (raw.length < 4) return null;
@@ -391,6 +408,59 @@ export function createAirRuntime(deps) {
       h,
       contentW: Number.isFinite(contentW) && contentW >= 0 ? contentW : null,
     };
+  }
+
+  function readLayoutBoxOf(node) {
+    if (!node || typeof node !== 'object' || typeof layoutOfFn !== 'function') return null;
+    let raw;
+    try {
+      raw = layoutOfFn(node);
+    } catch (_layoutError) {
+      return null;
+    }
+    return normalizeLayoutBox(raw);
+  }
+
+  // Public normalized lookup backed by the same `layoutOf` source the render plan reads; fresh copy per call.
+  function getLayoutBox(node) {
+    return readLayoutBoxOf(node);
+  }
+
+  function childNodesOf(node) {
+    if (!node || typeof node !== 'object') return null;
+    if (Array.isArray(node.childNodes)) return node.childNodes;
+    if (Array.isArray(node.children)) return node.children;
+    return null;
+  }
+
+  // Public snapshot of every laid-out node: adopted layout Map when available, else subtree walk via `layoutOf`.
+  function layoutBoxes() {
+    const out = new Map();
+    const seen = new Set();
+    if (layoutMap) {
+      for (const [node, raw] of layoutMap) {
+        if (!node || typeof node !== 'object' || seen.has(node)) continue;
+        const box = normalizeLayoutBox(raw);
+        if (!box) continue;
+        seen.add(node);
+        out.set(node, box);
+      }
+      return out;
+    }
+    if (!root || typeof layoutOfFn !== 'function') return out;
+    const stack = [root];
+    while (stack.length > 0) {
+      const node = stack.pop();
+      if (!node || typeof node !== 'object' || seen.has(node)) continue;
+      seen.add(node);
+      const box = readLayoutBoxOf(node);
+      if (box) out.set(node, box);
+      const children = childNodesOf(node);
+      if (children) {
+        for (let i = children.length - 1; i >= 0; i--) stack.push(children[i]);
+      }
+    }
+    return out;
   }
 
   function parseBoxPx(value) {
@@ -878,9 +948,14 @@ export function createAirRuntime(deps) {
   let fullResolve = false;
   let styleDirty = false;
   let layoutDirty = false;
+  let renderOnlyDirty = false;
+  let renderOnlyGeneration = 0;
+  let renderOnlyRequests = 0;
+  let renderOnlyFrames = 0;
   // node -> merged DIRTY mask; null is the absorbing full-invalidation sentinel (bare VNode / unmasked record).
   const dirtyNodes = new Map();
   let layoutOfFn = typeof deps.layoutOf === 'function' ? deps.layoutOf : null;
+  let layoutMap = null;
   let initStartTime = null;
   let hasRenderedOnce = false;
   let lastPlan = null;
@@ -903,7 +978,11 @@ export function createAirRuntime(deps) {
   const runtime = {
     init,
     handleDirty,
+    markRenderOnlyDirty,
+    invalidateRenderOnly: markRenderOnlyDirty,
     renderFrame,
+    getLayoutBox,
+    layoutBoxes,
     getStats,
     getDiagnostics,
     clearError,
@@ -1008,7 +1087,7 @@ export function createAirRuntime(deps) {
     initStartTime = start !== null ? start : readNow();
     diagnostics.recordMountTimings({ bootPrewarmMs, mountMs, firstFrameMs: null });
     scheduler.markDirty('mount');
-    return { mounted: true, mountMs, bootPrewarmMs };
+    return { mounted: true, mountMs, bootPrewarmMs, getLayoutBox, layoutBoxes };
   }
 
   function handleDirty(batch) {
@@ -1042,18 +1121,33 @@ export function createAirRuntime(deps) {
     return { accepted, dirtyNodes: dirtyNodes.size };
   }
 
+  // Requests a frame that rebuilds the render plan and redraws without style resolution or layout.
+  // Full/incremental dirty state is never narrowed: if any dirty record is pending the next frame still
+  // runs style+layout and consumes this request. Returns `{ accepted, renderOnly: true, scheduled }`.
+  function markRenderOnlyDirty(reason) {
+    if (!mounted || !root) return { accepted: false, renderOnly: true, scheduled: false };
+    const normalized = reason === undefined || reason === null ? 'render-only' : String(reason);
+    renderOnlyRequests += 1;
+    renderOnlyGeneration += 1;
+    renderOnlyDirty = true;
+    const scheduled = scheduler.markDirty(normalized);
+    return { accepted: true, renderOnly: true, scheduled: Boolean(scheduled) };
+  }
+
   function renderFrame(timestamp) {
     framesAttempted += 1;
     if (!mounted || !root) return { rendered: false, reason: 'not-mounted' };
-    if (hasRenderedOnce && !fullResolve && !styleDirty && !layoutDirty && dirtyNodes.size === 0) {
+    if (hasRenderedOnce && !fullResolve && !styleDirty && !layoutDirty && !renderOnlyDirty && dirtyNodes.size === 0) {
       return { rendered: false, reason: 'clean' };
     }
     if (typeof scheduler.takePending === 'function') scheduler.takePending();
     const frameStart = readNow();
+    const frameRenderOnlyGeneration = renderOnlyGeneration;
     const frameState = {
       fullResolve,
       styleDirty,
       layoutDirty,
+      renderOnly: renderOnlyDirty,
       dirtyRecords: new Map(dirtyNodes),
     };
     diagnostics.beginFrame();
@@ -1069,6 +1163,14 @@ export function createAirRuntime(deps) {
       }
       frameResolveOptions = { viewport, timestamp };
       const layoutT0 = readNow();
+      const layoutNeeded = frameState.fullResolve || frameState.layoutDirty || typeof layoutOfFn !== 'function';
+      const renderOnlyFrame = frameState.renderOnly
+        && !frameState.fullResolve
+        && !frameState.styleDirty
+        && !frameState.layoutDirty
+        && frameDirtyRecords.length === 0
+        && typeof layoutOfFn === 'function'
+        && hasRenderedOnce;
 
       phase = 'style';
       if (frameState.fullResolve) {
@@ -1087,7 +1189,7 @@ export function createAirRuntime(deps) {
       }
 
       phase = 'layout';
-      if (frameState.fullResolve || frameState.layoutDirty || !layoutOfFn) {
+      if (layoutNeeded) {
         const layoutOptions = {
           viewport,
           styleOf,
@@ -1105,20 +1207,27 @@ export function createAirRuntime(deps) {
         if (measureTextRaw) layoutOptions.measureTextRun = measureTextRunAdapted;
         const layoutResult = layoutTreeFn(root, layoutOptions);
         if (typeof deps.layoutOf !== 'function') {
-          const fromResult = layoutOfFromResult(layoutResult);
-          if (fromResult) layoutOfFn = fromResult;
-          else if (layoutEngine && typeof layoutEngine.layoutOf === 'function') layoutOfFn = (node) => layoutEngine.layoutOf(node);
+          const source = layoutSourceFromResult(layoutResult);
+          if (source) {
+            layoutOfFn = source.layoutOf;
+            layoutMap = source.map;
+          } else if (layoutEngine && typeof layoutEngine.layoutOf === 'function') {
+            layoutOfFn = (node) => layoutEngine.layoutOf(node);
+            layoutMap = null;
+          }
         }
       }
 
-      phase = 'textLayout';
-      if (typeof deps.textLayout === 'function') {
-        deps.textLayout(root, { viewport, styleOf, layoutOf: layoutOfFn, timestamp });
-      } else if (fontEngine && typeof fontEngine.layoutTree === 'function') {
-        fontEngine.layoutTree(root, { viewport, styleOf, layoutOf: layoutOfFn, timestamp });
+      if (layoutNeeded) {
+        phase = 'textLayout';
+        if (typeof deps.textLayout === 'function') {
+          deps.textLayout(root, { viewport, styleOf, layoutOf: layoutOfFn, timestamp });
+        } else if (fontEngine && typeof fontEngine.layoutTree === 'function') {
+          fontEngine.layoutTree(root, { viewport, styleOf, layoutOf: layoutOfFn, timestamp });
+        }
       }
 
-      const layoutMs = frameState.fullResolve || frameState.layoutDirty || !hasRenderedOnce ? elapsed(layoutT0) : null;
+      const layoutMs = layoutNeeded ? elapsed(layoutT0) : null;
 
       phase = 'build';
       const buildT0 = readNow();
@@ -1219,7 +1328,7 @@ export function createAirRuntime(deps) {
         instanceCount: frameInstanceCount,
         drawCalls,
         textureUploads,
-        layoutRan: Boolean(frameState.fullResolve || frameState.layoutDirty || !hasRenderedOnce),
+        layoutRan: layoutNeeded,
       });
       if (!hasRenderedOnce) {
         const firstFrameMs = initStartTime === null ? null : elapsed(initStartTime);
@@ -1228,16 +1337,19 @@ export function createAirRuntime(deps) {
       diagnostics.setReady(true);
       hasRenderedOnce = true;
       renderedFrames += 1;
+      if (renderOnlyFrame) renderOnlyFrames += 1;
       lastPlan = plan;
       lastPacked = packed;
       fullResolve = false;
       styleDirty = false;
       layoutDirty = false;
+      if (renderOnlyGeneration === frameRenderOnlyGeneration) renderOnlyDirty = false;
       dirtyNodes.clear();
       phase = 'publish';
       diagnostics.publish();
       return {
         rendered: true,
+        renderOnly: renderOnlyFrame,
         instanceCount: frameInstanceCount,
         drawCalls,
         drawnBoxes: plan.boxes.length,
@@ -1288,6 +1400,9 @@ export function createAirRuntime(deps) {
       dirtyBatches,
       dirtyEvents,
       dirtyNodes: dirtyNodes.size,
+      renderOnlyDirty,
+      renderOnlyRequests,
+      renderOnlyFrames,
       lastInstanceCount: lastPacked ? lastPacked.instanceCount : 0,
       lastFrame: snap.lastFrame,
       timing: snap.timing,
