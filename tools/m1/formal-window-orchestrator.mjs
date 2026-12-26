@@ -1748,6 +1748,7 @@ function verdictFingerprint(verdict) {
         dprReadback: verdict.disclosure.dprReadback,
         golden: verdict.disclosure.golden,
         glCounting: verdict.disclosure.glCounting,
+        bootPrewarm: verdict.disclosure.bootPrewarm === undefined ? null : verdict.disclosure.bootPrewarm,
       }
       : null,
   };
