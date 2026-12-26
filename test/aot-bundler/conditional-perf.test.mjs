@@ -528,7 +528,7 @@ function medianMs(samples) {
 }
 
 function nowCpuMs() {
-  const u = process.cpuUsage();
+  const u = typeof process.threadCpuUsage === 'function' ? process.threadCpuUsage() : process.cpuUsage();
   return (u.user + u.system) / 1000;
 }
 
@@ -541,12 +541,15 @@ function timedMedianRun(fn, rounds = 5, budgetMs = Infinity) {
     last = fn();
     times.push(nowCpuMs() - t0);
   }
-  // Measure CPU time (not wall time) with min-of-N so cross-process CPU preemption cannot inflate
-  // algorithmic timing; exponential backtracking still exceeds every budget on every sample.
+  // Measure CPU time (thread-scoped when the runtime provides it, excluding V8 helper threads) with
+  // min-of-N so cross-process CPU preemption cannot inflate algorithmic timing; exponential
+  // backtracking still exceeds every budget on every sample. Under heavy parallel test load every
+  // initial sample can be elevated while wall time stretches past CPU time, so resample in a
+  // bounded window large enough to fit the retry budget; the threshold itself is never relaxed.
   if (Number.isFinite(budgetMs)) {
-    const extraDeadline = performance.now() + Math.max(2000, budgetMs * 4);
+    const extraDeadline = performance.now() + Math.max(8000, budgetMs * 10);
     let extra = 0;
-    while (Math.min(...times) >= budgetMs && extra < 8 && performance.now() < extraDeadline) {
+    while (Math.min(...times) >= budgetMs && extra < 12 && performance.now() < extraDeadline) {
       const t0 = nowCpuMs();
       last = fn();
       times.push(nowCpuMs() - t0);

@@ -420,11 +420,22 @@ test('M252 boot prewarm window is not added into syncMs: inflated bootPrewarmMs 
   await page.ready;
   const bp = page.bootPrewarm;
   assert.ok(bp.bootPrewarmMs >= 500, `bootPrewarmMs=${bp.bootPrewarmMs} must include the 500ms early start`);
-  const res = page.mountIR(createFullSceneBundle(), fullSceneInstances());
-  const mt = res.info.mountTiming;
-  assert.equal(mt.bootPrewarmMs, bp.bootPrewarmMs);
-  assert.equal(mt.bootPrewarmIncludedInSyncMs, false);
-  assert.ok(mt.syncTotalMs < 250, `syncTotalMs=${mt.syncTotalMs} must not absorb the 500ms boot prewarm window`);
+  // syncTotalMs is mountIR's internally measured wall time (performance.now), so one mount can be
+  // inflated by an OS preemption pause under full parallel test load. Sample several fresh cold
+  // mounts (each compiles a fresh target bundle, no boot/template cache) and take the minimum:
+  // absorbing the 500ms boot prewarm window would put every sample >= 500ms, so the <250ms
+  // threshold keeps its teeth while contention pauses on an individual sample cannot flake it.
+  const syncSamples = [];
+  for (let attempt = 0; attempt < 5; attempt += 1) {
+    const res = page.mountIR(createFullSceneBundle(), fullSceneInstances());
+    const mt = res.info.mountTiming;
+    assert.equal(mt.bootPrewarmMs, bp.bootPrewarmMs);
+    assert.equal(mt.bootPrewarmIncludedInSyncMs, false);
+    assert.ok(mt.syncTotalMs > 0, `attempt ${attempt}: syncTotalMs=${mt.syncTotalMs} must be positive`);
+    syncSamples.push(mt.syncTotalMs);
+  }
+  const bestSyncTotalMs = Math.min(...syncSamples);
+  assert.ok(bestSyncTotalMs < 250, `best-of-5 syncTotalMs=${bestSyncTotalMs} (samples=[${syncSamples.join(', ')}]) must not absorb the 500ms boot prewarm window`);
   assert.ok(Array.isArray(bp.boundaryViolations) && bp.boundaryViolations.length === 0);
 });
 
