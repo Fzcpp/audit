@@ -730,6 +730,31 @@ fn reset_width_cache_epoch(scratch: &mut EngineScratch) {
     scratch.width_epoch_counter = 1;
 }
 
+/// M458: fixed-position nodes are rare (absent from the 241-node cold-mount
+/// scene). Keep the sort + layout loop out of the touched run_layout_source
+/// monomorphization and call it only when at least one fixed slot exists.
+#[cold]
+#[inline(never)]
+fn layout_fixed_nodes_cold<'a, S: LayoutSource<'a>>(
+    engine: &mut Engine<'a, S>,
+    fixed_nodes: &mut Vec<(usize, usize)>,
+    viewport_base: [f32; 4],
+) {
+    // (depth,index) 键唯一，unstable 排序结果与基线稳定排序逐项一致，且免去临时排序缓冲。
+    fixed_nodes.sort_unstable_by_key(|(depth, index)| (*depth, *index));
+    for &(_, index) in fixed_nodes.iter() {
+        if engine.is_display_none(index) || engine.has_display_none_ancestor(index) { continue; }
+        let base = engine
+            .nearest_transform_ancestor(index)
+            .and_then(|ancestor| engine.padding_boxes[ancestor])
+            .unwrap_or(viewport_base);
+        let parent_font = engine.nodes.parent(index)
+            .and_then(|parent| engine.effective_fonts[parent])
+            .unwrap_or(16.0);
+        engine.layout_absolute(index, base, parent_font);
+    }
+}
+
 #[cold]
 #[inline(never)]
 fn scan_fixed_nodes<'a, S: LayoutSource<'a>>(
@@ -863,17 +888,9 @@ fn run_engine<'a, S: LayoutSource<'a>>(
             }
         }
         // (depth,index) 键唯一，unstable 排序结果与基线稳定排序逐项一致，且免去临时排序缓冲。
-        fixed_nodes.sort_unstable_by_key(|(depth, index)| (*depth, *index));
-        for &(_, index) in fixed_nodes.iter() {
-            if engine.is_display_none(index) || engine.has_display_none_ancestor(index) { continue; }
-            let base = engine
-                .nearest_transform_ancestor(index)
-                .and_then(|ancestor| engine.padding_boxes[ancestor])
-                .unwrap_or(viewport_base);
-            let parent_font = engine.nodes.parent(index)
-                .and_then(|parent| engine.effective_fonts[parent])
-                .unwrap_or(16.0);
-            engine.layout_absolute(index, base, parent_font);
+        // M458: fixed-node layout is cold; keep its sort + loop out-of-line.
+        if !fixed_nodes.is_empty() {
+            layout_fixed_nodes_cold(&mut engine, &mut fixed_nodes, viewport_base);
         }
         scratch.fixed_nodes = fixed_nodes;
     } else {

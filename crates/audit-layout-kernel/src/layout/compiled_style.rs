@@ -1132,6 +1132,10 @@ fn push_u32_decimal(out: &mut String, mut value: u32) {
     }
 }
 
+/// M458: measured skip — default-shaped styles in the frozen 241-node scene all
+/// carry a non-empty fontSize, so outlining the default size parse and
+/// fs_parse_px moved touched helpers into the executed set (+496 B touched
+/// codesize) on top of M415's already-cold general/rare sub-parsers.
 fn compile_default_font_signature(style: &CompiledStyle) -> FontSignature {
     let raw_size = style.get(Field::FontSize);
     let size_field = if raw_size.is_empty() {
@@ -3008,5 +3012,25 @@ mod tests {
         }
         assert_eq!(dynamic.width_len(200.0, 16.0), style::resolved(dynamic.raw("width"), 200.0, 16.0, dynamic.ch_width));
         assert_eq!(dynamic.height_len(200.0, 16.0), style::resolved(dynamic.raw("height"), 200.0, 16.0, dynamic.ch_width));
+    }
+
+    #[test]
+    fn m458_default_font_signature_size_parsing_matches_general_path() {
+        let sizes = [
+            "", "16px", "24px", "24PX", " 17.5px ", "17.5px", "0px", "1e2px", "1e39px", "+12px", "-4px",
+            "\u{00a0}14px\u{00a0}", "14px\u{2003}", "1.5em", "auto", "calc(50% + 2px)", "16 px",
+        ];
+        for size in sizes {
+            let default_shaped = style(serde_json::json!({ "fontSize": size }));
+            let forced_general = style(serde_json::json!({ "fontSize": size, "fontFamily": "sans-serif" }));
+            assert!(!default_shaped.has_extra_keys && font_signature_is_default_shaped(&default_shaped), "case {size:?} must take default fast path");
+            assert!(forced_general.has_extra_keys || !font_signature_is_default_shaped(&forced_general), "case {size:?} must take general path");
+            let fast = compile_font_signature(&default_shaped);
+            let general = compile_font_signature(&forced_general);
+            assert_eq!(fast.key, general.key, "case {size:?}: canonical key parity");
+            assert_eq!(fast.size_bits, general.size_bits, "case {size:?}: size_bits parity");
+            assert_eq!(fast.size_raw, general.size_raw, "case {size:?}: size_raw parity");
+            assert_eq!(fast.unresolved, general.unresolved, "case {size:?}: unresolved parity");
+        }
     }
 }
