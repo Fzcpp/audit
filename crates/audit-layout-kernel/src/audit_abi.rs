@@ -214,7 +214,7 @@ struct NodeSlot {
     order: u32,
     style_idx: usize,
     text_ref: u32,
-    tag: String,
+    tag_flags: u8,
     col_span: usize,
     row_span: usize,
     transform_containing_block: bool,
@@ -299,13 +299,22 @@ impl SessionTree {
         let id = match self.free_text_refs.pop() {
             Some(recycled) => recycled,
             None => {
-                loop {
-                    self.next_text_ref = self.next_text_ref.wrapping_add(1);
-                    if self.next_text_ref != 0 && !self.text_ref_counts.contains_key(&self.next_text_ref) {
-                        break;
+                let next = self.next_text_ref.wrapping_add(1);
+                if next != 0 && next > self.next_text_ref {
+                    // M383: every id <= next_text_ref is live while the free
+                    // list is empty (released ids are always pushed there and
+                    // reused first), so the sequential id needs no map probe.
+                    self.next_text_ref = next;
+                    next
+                } else {
+                    loop {
+                        self.next_text_ref = self.next_text_ref.wrapping_add(1);
+                        if self.next_text_ref != 0 && !self.text_ref_counts.contains_key(&self.next_text_ref) {
+                            break;
+                        }
                     }
+                    self.next_text_ref
                 }
-                self.next_text_ref
             }
         };
         self.texts.insert(id, bundle);
@@ -760,7 +769,21 @@ impl<'a> LayoutSource<'a> for AuditSource<'a> {
         self.bundle_of(index).map(|t| t.text.as_str()).unwrap_or("")
     }
     fn tag(&self, index: usize) -> &'a str {
-        self.tree.slots[index].as_ref().map(|n| n.tag.as_str()).unwrap_or("")
+        // M383: only v2_template's canonicalization/quicking reads the raw
+        // tag string, and AuditSource runs with TemplateMode::Off + disabled
+        // (audit_abi::layout_and_write), so the classified literals are enough
+        // for that unreachable path. Layout itself uses tag_flags.
+        match self.tag_flags(index) {
+            crate::layout::TAG_BUTTON => "button",
+            crate::layout::TAG_INPUT => "input",
+            crate::layout::TAG_SELECT => "select",
+            crate::layout::TAG_TEXTAREA => "textarea",
+            crate::layout::TAG_BR => "br",
+            _ => "",
+        }
+    }
+    fn tag_flags(&self, index: usize) -> u8 {
+        self.tree.slots[index].as_ref().map(|n| n.tag_flags).unwrap_or(0)
     }
     fn intrinsic(&self, index: usize) -> Option<[f32; 2]> {
         self.tree.slots[index].as_ref().and_then(|n| n.intrinsic)
@@ -789,6 +812,20 @@ impl<'a> LayoutSource<'a> for AuditSource<'a> {
     fn fixed_slots(&self) -> Option<&'a [usize]> {
         Some(self.tree.fixed_slots.as_slice())
     }
+}
+
+/// M383: wire strings on the hot FULL path are ASCII; a byte scan validates
+/// that case without compiling std's 1.8 KB UTF-8 validator into the touched
+/// set. Non-ASCII input still goes through std::str::from_utf8, so the
+/// accepted/rejected set is identical to before (including overlongs,
+/// surrogates and truncated sequences).
+#[inline(never)]
+fn decode_utf8(bytes: &[u8]) -> Result<&str, ()> {
+    if bytes.is_ascii() {
+        // SAFETY: every byte is < 0x80, which is always valid UTF-8.
+        return Ok(unsafe { std::str::from_utf8_unchecked(bytes) });
+    }
+    std::str::from_utf8(bytes).map_err(|_| ())
 }
 
 struct ByteReader<'a> {
@@ -830,6 +867,7 @@ impl<'a> ByteReader<'a> {
         let hi = self.u32le()? as u64;
         Ok(lo | (hi << 32))
     }
+    #[inline(never)]
     fn f32le(&mut self) -> Result<f32, ()> {
         Ok(f32::from_bits(self.u32le()?))
     }
@@ -854,16 +892,10 @@ impl<'a> ByteReader<'a> {
         }
         Ok(count)
     }
+    #[inline(never)]
     fn opt_f32(&mut self) -> Result<Option<f32>, ()> {
         if self.bool_()? {
             Ok(Some(self.f32le()?))
-        } else {
-            Ok(None)
-        }
-    }
-    fn opt_u32(&mut self) -> Result<Option<u32>, ()> {
-        if self.bool_()? {
-            Ok(Some(self.varint()?))
         } else {
             Ok(None)
         }
@@ -873,14 +905,7 @@ impl<'a> ByteReader<'a> {
         if len > self.remaining() {
             return Err(());
         }
-        std::str::from_utf8(self.take(len)?).map_err(|_| ())
-    }
-    fn opt_string(&mut self) -> Result<Option<String>, ()> {
-        if self.bool_()? {
-            Ok(Some(self.string_ref()?.to_owned()))
-        } else {
-            Ok(None)
-        }
+        decode_utf8(self.take(len)?)
     }
     fn opt_f32_array(&mut self) -> Result<Option<Vec<f32>>, ()> {
         if self.bool_()? {
@@ -1055,6 +1080,8 @@ fn read_text_metrics_from(r: &mut ByteReader) -> Result<TextMetrics, ()> {
     })
 }
 
+#[cold]
+#[inline(never)]
 fn decode_first_line_text(r: &mut ByteReader) -> Result<FirstLineText, ()> {
     Ok(FirstLineText {
         width: r.f32le()?,
@@ -1070,6 +1097,37 @@ fn decode_first_line_text(r: &mut ByteReader) -> Result<FirstLineText, ()> {
     })
 }
 
+/// M383: the text / text-offset / advances option triple of an inline Text
+/// entry is decoded by one out-of-line helper instead of three separate
+/// opt_* bodies; the wire order and error semantics match the previous
+/// opt_string / opt_u32 / opt_f32_array sequence exactly.
+#[inline(never)]
+fn decode_inline_text_fields(
+    r: &mut ByteReader,
+) -> Result<(Option<String>, Option<usize>, Option<Vec<f32>>), ()> {
+    let text = if r.bool_()? {
+        Some(r.string_ref()?.to_owned())
+    } else {
+        None
+    };
+    let text_offset = if r.bool_()? {
+        Some(r.varint()? as usize)
+    } else {
+        None
+    };
+    let advances = if r.bool_()? {
+        let len = r.count()?;
+        let mut out = Vec::with_capacity(len.min(4096));
+        for _ in 0..len {
+            out.push(r.f32le()?);
+        }
+        Some(out)
+    } else {
+        None
+    };
+    Ok((text, text_offset, advances))
+}
+
 fn decode_inline_entry(r: &mut ByteReader) -> Result<InlineEntry, ()> {
     match r.u8()? {
         0 => {
@@ -1079,9 +1137,7 @@ fn decode_inline_entry(r: &mut ByteReader) -> Result<InlineEntry, ()> {
             let normal_line_height = r.opt_f32()?;
             let trim_width = r.opt_f32()?;
             let strut_ascent = r.f32le()?;
-            let text = r.opt_string()?;
-            let text_offset = r.opt_u32()?.map(|v| v as usize);
-            let advances = r.opt_f32_array()?;
+            let (text, text_offset, advances) = decode_inline_text_fields(r)?;
             let line_ascent = r.f32le()?;
             let line_box_height = r.f32le()?;
             let advance_only = r.bool_()?;
@@ -1332,16 +1388,23 @@ impl<'a> RecordView<'a> {
         read_f32le_at(self.buf, self.base + offset as usize)
     }
 
-    fn tag(&self) -> Result<String, ()> {
+    /// M383: the layout engine only compares node tags against the five
+    /// literals classified by layout::classify_tag; validate the wire tag as
+    /// UTF-8 and keep its classification (u8) on the NodeSlot instead of
+    /// allocating one String per node. Distinct unclassified tags all map to
+    /// 0; a SET_TAG between two of them skips the dirty mark, which cannot
+    /// change layout output because neither tag affects layout.
+    fn tag_flags(&self) -> Result<u8, ()> {
         let off = self.u32_field(AUDIT_NODE_OFF_TAG_OFF) as usize;
         let len = self.u32_field(AUDIT_NODE_OFF_TAG_LEN) as usize;
         if len == 0 {
-            return Ok(String::new());
+            return Ok(0);
         }
         if off.checked_add(len).map_or(true, |end| end > self.aux.len()) {
             return Err(());
         }
-        std::str::from_utf8(&self.aux[off..off + len]).map(|s| s.to_owned()).map_err(|_| ())
+        let tag = decode_utf8(&self.aux[off..off + len])?;
+        Ok(crate::layout::classify_tag(tag))
     }
 
     fn font_metrics_at_aux(&self, flag: u32, byte_offset_in_aux: usize) -> Result<Option<FontMetrics>, ()> {
@@ -1417,7 +1480,7 @@ impl SessionTree {
         order: u32,
         style_idx: usize,
         text_ref: u32,
-        tag: String,
+        tag_flags: u8,
         flags: u32,
         intrinsic_w: f32,
         intrinsic_h: f32,
@@ -1438,7 +1501,7 @@ impl SessionTree {
             order,
             style_idx,
             text_ref,
-            tag,
+            tag_flags,
             col_span: col_span.max(1) as usize,
             row_span: row_span.max(1) as usize,
             transform_containing_block: flags & AUDIT_NODE_FLAG_TRANSFORM_CB != 0,
@@ -1737,7 +1800,7 @@ fn apply_delta_body(
                 return Err(AUDIT_STATUS_PROTOCOL_ERROR);
             };
             let text_ref = session.alloc_text_ref(TextBundle::default());
-            let tag = match rec.tag() { Ok(t) => t, Err(_) => return Err(AUDIT_STATUS_PROTOCOL_ERROR) };
+            let tag = match rec.tag_flags() { Ok(t) => t, Err(_) => return Err(AUDIT_STATUS_PROTOCOL_ERROR) };
             let first_line = if flags & AUDIT_NODE_FLAG_FIRST_LINE != 0 {
                 let fsid = rec.u32_field(AUDIT_NODE_OFF_FIRST_STYLE_ID);
                 let Some(&fs_idx) = session.style_ids.get(&fsid) else {
@@ -1802,10 +1865,10 @@ fn apply_delta_body(
             session.apply_set_text(slot, bundle);
         }
         if flags & AUDIT_NODE_FLAG_SET_TAG != 0 {
-            let tag = match rec.tag() { Ok(t) => t, Err(_) => return Err(AUDIT_STATUS_PROTOCOL_ERROR) };
-            let changed = session.slots[slot].as_ref().map(|n| n.tag != tag).unwrap_or(false);
+            let tag_flags = match rec.tag_flags() { Ok(t) => t, Err(_) => return Err(AUDIT_STATUS_PROTOCOL_ERROR) };
+            let changed = session.slots[slot].as_ref().map(|n| n.tag_flags != tag_flags).unwrap_or(false);
             if let Some(Some(node)) = session.slots.get_mut(slot) {
-                node.tag = tag;
+                node.tag_flags = tag_flags;
             }
             if changed {
                 session.mark_dirty_subtree(slot);
@@ -1992,7 +2055,7 @@ fn build_full_session(
             order: rec.u32_field(AUDIT_NODE_OFF_ORDER),
             style_idx,
             text_ref: 0,
-            tag: String::new(),
+            tag_flags: 0,
             col_span: rec.u32_field(AUDIT_NODE_OFF_COL_SPAN).max(1) as usize,
             row_span: rec.u32_field(AUDIT_NODE_OFF_ROW_SPAN).max(1) as usize,
             transform_containing_block: rec.u32_field(AUDIT_NODE_OFF_FLAGS) & AUDIT_NODE_FLAG_TRANSFORM_CB != 0,
@@ -2039,7 +2102,7 @@ fn build_full_session(
         if flags & AUDIT_NODE_FLAG_REMOVE != 0 {
             return Err(());
         }
-        let tag = rec.tag()?;
+        let tag_flags = rec.tag_flags()?;
         let parent = parent_of[i];
         if parent != u32::MAX {
             let parent_slot = parent as usize;
@@ -2049,7 +2112,7 @@ fn build_full_session(
             session.slots[i].as_mut().unwrap().order = node_order;
         }
         if let Some(node) = session.slots[i].as_mut() {
-            node.tag = tag;
+            node.tag_flags = tag_flags;
         }
 
         let bundle = if flags & (AUDIT_NODE_FLAG_HAS_TEXT | AUDIT_NODE_FLAG_SET_TEXT) != 0 {
@@ -3759,7 +3822,7 @@ mod tests {
             order,
             style_idx: 0,
             text_ref: 0,
-            tag: String::new(),
+            tag_flags: 0,
             col_span: 1,
             row_span: 1,
             transform_containing_block: false,
@@ -4141,5 +4204,101 @@ mod tests {
         assert_eq!(local_step_for_tests(sid3, AUDIT_STEP_FULL, 2, 100.0, 100.0, &input3, &styles, &aux2), AUDIT_STATUS_PROTOCOL_ERROR);
         assert_eq!(audit_box_count(), 0);
         audit_session_free(sid3);
+    }
+
+    #[test]
+    fn m383_classify_tag_matches_layout_literals() {
+        use crate::layout::{classify_tag, TAG_BR, TAG_BUTTON, TAG_FORM_CONTROL, TAG_INPUT, TAG_SELECT, TAG_TEXTAREA};
+        assert_eq!(classify_tag("button"), TAG_BUTTON);
+        assert_eq!(classify_tag("input"), TAG_INPUT);
+        assert_eq!(classify_tag("select"), TAG_SELECT);
+        assert_eq!(classify_tag("textarea"), TAG_TEXTAREA);
+        assert_eq!(classify_tag("br"), TAG_BR);
+        assert_eq!(TAG_FORM_CONTROL, TAG_BUTTON | TAG_INPUT | TAG_SELECT | TAG_TEXTAREA);
+        for other in ["", "div", "span", "button ", "Button", "INPUT", "brr", "按钮", "td", "a"] {
+            assert_eq!(classify_tag(other), 0, "unexpected flags for {:?}", other);
+        }
+    }
+
+    #[test]
+    fn m383_decode_utf8_ascii_fast_path_matches_std() {
+        let cases: &[&[u8]] = &[
+            b"", b"div", b"Hello, world", b"8/8", b"3.6", b"button",
+            "按钮".as_bytes(), "é".as_bytes(), "aé中".as_bytes(),
+            &[0xff], &[0xc0, 0xaf], &[0xed, 0xa0, 0x80], &[0xe4, 0xb8], &[0x80], &[0xf4, 0x90, 0x80, 0x80],
+            b"abc\xffdef",
+        ];
+        for bytes in cases {
+            let fast = decode_utf8(bytes);
+            let std_res = std::str::from_utf8(bytes).map_err(|_| ());
+            assert_eq!(fast, std_res, "decode_utf8 mismatch for {:?}", bytes);
+        }
+    }
+
+    #[test]
+    fn m383_alloc_text_ref_sequential_fast_path_free_list_and_wrap() {
+        let mut tree = SessionTree::new();
+        let mut bundle = || TextBundle::default();
+        assert_eq!(tree.alloc_text_ref(bundle()), 1);
+        assert_eq!(tree.alloc_text_ref(bundle()), 2);
+        assert_eq!(tree.alloc_text_ref(bundle()), 3);
+        tree.release_text_ref(2);
+        assert!(tree.free_text_refs.contains(&2));
+        assert_eq!(tree.alloc_text_ref(bundle()), 2, "free list is reused first");
+        assert_eq!(tree.alloc_text_ref(bundle()), 4, "sequential fast path continues");
+        tree.release_text_ref(3);
+        tree.release_text_ref(2);
+        assert_eq!(tree.alloc_text_ref(bundle()), 2);
+        assert_eq!(tree.alloc_text_ref(bundle()), 3);
+        let mut wrap = SessionTree::new();
+        wrap.next_text_ref = u32::MAX;
+        wrap.text_ref_counts.insert(1, 1);
+        wrap.texts.insert(1, TextBundle::default());
+        assert_eq!(wrap.alloc_text_ref(bundle()), 2, "wrap skips 0 and the occupied id 1");
+        assert_eq!(wrap.alloc_text_ref(bundle()), 3);
+    }
+
+    #[test]
+    fn m383_audit_source_tag_flags_and_literal_mapping() {
+        use crate::layout::{TAG_BR, TAG_BUTTON, TAG_INPUT, TAG_SELECT, TAG_TEXTAREA};
+        let mut tree = SessionTree::new();
+        tree.slots.push(Some(NodeSlot {
+            node_id: 1,
+            parent: None,
+            children: Vec::new(),
+            order: 0,
+            style_idx: 0,
+            text_ref: 0,
+            tag_flags: TAG_BUTTON | TAG_INPUT | TAG_SELECT | TAG_TEXTAREA | TAG_BR,
+            col_span: 1,
+            row_span: 1,
+            transform_containing_block: false,
+            intrinsic: None,
+            first_line: None,
+        }));
+        {
+            let src = AuditSource { tree: &tree };
+            assert_eq!(src.tag_flags(0), TAG_BUTTON | TAG_INPUT | TAG_SELECT | TAG_TEXTAREA | TAG_BR);
+            assert_eq!(src.tag(0), "");
+        }
+        tree.slots.push(None);
+        {
+            let src = AuditSource { tree: &tree };
+            assert_eq!(src.tag_flags(1), 0, "empty slot has neutral flags");
+            assert_eq!(src.tag(1), "");
+        }
+        for (flag, name) in [
+            (TAG_BUTTON, "button"),
+            (TAG_INPUT, "input"),
+            (TAG_SELECT, "select"),
+            (TAG_TEXTAREA, "textarea"),
+            (TAG_BR, "br"),
+            (0u8, ""),
+        ] {
+            tree.slots[0].as_mut().unwrap().tag_flags = flag;
+            let src = AuditSource { tree: &tree };
+            assert_eq!(src.tag_flags(0), flag);
+            assert_eq!(src.tag(0), name);
+        }
     }
 }

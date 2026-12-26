@@ -904,7 +904,7 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
         // <br> 是**强制换行**：它把当前行封掉，后面的内容另起一行。
         // 不认它时两句话接成一长串（羊了个羊的提示行差 8142px）。
         let mut item = self.inline_element_item(kid, cw, ch, font_size, base);
-        if self.nodes.tag(kid) == "br" {
+        if self.nodes.tag_flags(kid) & crate::layout::TAG_BR != 0 {
             item.force_break = true;
         }
         items.push(item);
@@ -950,7 +950,7 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
                 }
             }
             let mut item = self.inline_element_item(kid, cw, ch, font_size, base);
-            if self.nodes.tag(kid) == "br" {
+            if self.nodes.tag_flags(kid) & crate::layout::TAG_BR != 0 {
                 item.force_break = true;
             }
             items.push(item);
@@ -1015,7 +1015,7 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
         }
         // <br>：Chrome 报的是行尾处「宽 0、高为字体盒」的盒子，垂直居中在本行的行盒里，
         // 不是它自己排出来的内容盒（12px + line-height 1.6 时是 16 高、下沉 1.575）。
-        if self.nodes.tag(kid) == "br" {
+        if self.nodes.tag_flags(kid) & crate::layout::TAG_BR != 0 {
             let kid_font = self.font_size_of(kid, font_size);
             let (font_ascent, font_descent) = match self.nodes.font_metrics(kid) {
                 Some(metrics) => (metrics.ascent, metrics.descent),
