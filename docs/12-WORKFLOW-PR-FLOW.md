@@ -169,6 +169,12 @@ Tower 内部：`tower.plan` 建 mission；`tower.spawn` 派 worker/reviewer；`t
 - [ ] 分支父提交已核不是 snapshot payload；三点 diff 面恰为 scope；rebase 后已在新 tip 重跑测试再引用数字（§9.3）
 - [ ] 改 Rust：`dist/*.wasm` 与 `hygiene.test.mjs` pin 同提交，交卷报 size/sha/exports/imports（§9.4）
 - [ ] 浏览器门：本地 1 槽 rename 释放（不持 `chrome.lock`）或远程 `audit-with-browser-lock`；seed/domReadback/probes 缺一 fail-closed，smoke 结论标参考窗非正式窗（§9.5–9.6）
+- [ ] official golden 链路：`goldenKind`/`goldenSource`/`goldenCorpusHash` 三字段强制非空，缺一 fail-closed（§9.7.1）
+- [ ] 时间旋钮只收紧：`drain`/`postChrome`/`health` 选项 clamp 回 `CLEAN_WINDOW_DEFAULTS`，不得放宽硬门（§9.7.2）
+- [ ] sweep 默认轨迹用 sweep-safe 版（boxhead 四档任一、crossy-road 不点 `#pause-exit`），共享 `GAME_STEPS` 不动（§9.7.3）
+- [ ] 缺陷目录按臂分文案：M348 相关规则 pure-js 命中标回归探测、D-HTML-05 等 pure-js 命中单独定性；仅 dom-adapter 命中标既有残余（§9.7.4）
+- [ ] runner 默认 dry-run + 预检；执行须显式锁目标（`teamDir` 或 `lockPath`+`slotsDir`），绝不默认真实 `.team/`；输出默认拒写 `reports/`（§9.7.5）
+- [ ] 跨工具改动配一致性测试：两条 CLI 消费同一 bundle 须逐字段同判（§9.7.6）
 
 **评审时（reviewer）**：
 - [ ] 以 `git rev-parse <branch>` 完整 SHA 为 `reviewed_tip`；只读审查，不改仓库
@@ -228,3 +234,33 @@ Tower 内部：`tower.plan` 建 mission；`tower.spawn` 派 worker/reviewer；`t
 - **seed 读回只许在最后一步、绝不回填前步**（M358）：`verifySeedReadback`/`seedInitScriptSource`/`FORMAL_DOM_READBACK_SPECS`（`tools/m2/formal-trajectories.mjs`）在 smoke 末尾只读核验 seed 状态，缺失即 `ok=false` fail-closed，不得用读回值倒推中间步骤已过。「单臂不可测」（如 M358 的 `cr-deck-travel-touch`）必须如实 `fail-closed`、诚实 `travel-measured=false`，绝不自比值、绝不填 0。
 - **有界 snapshot 树之外必须直接 DOM readback**（M350）：`#screen-battle`/`#pause-modal` 在有界 body 快照树（maxChildren 限制）之外，步骤断言不得只信快照，须走直接 DOM readback 并把 `domReadback` 纳入 fail-closed 检查项（缺 probes/domReadback/seed 任一即整跑 `ok=false` 并写明缺项）。
 - **smoke 结论口径**：本机参考 smoke 是 slot 非独占窗（`windowValid=false`、`chromeLockHeld=false`），引用时连同整体 `ok`、逐游戏断言数与单臂 fail-closed 项一起引（如「boxhead 19/19 过、clash-royale 17/18，`cr-deck-travel-touch` 单臂不可测」），不得升格为正式窗或 M2 正式门结论。
+
+### 9.7 第二批经验条目（M373–M392）
+
+> 本节续 §9.1–§9.6，只记 M373–M392 新增的可复用牙口，不重复既有条目；数值一律以 `00`/`06` 与各工具常量为准，本节不新增、不放宽任何阈值。
+
+#### 9.7.1 official golden 链路字段强制（三路一致 fail-closed）
+
+- **goldenKind/goldenSource/goldenCorpusHash 三字段缺一即拒**（M373/M382）：M1 正式链的 `vsChrome` 臂在静态 arm、`runner(ctx)` 与 `officialGolden`（M335 builder）三路必须一致校验——`goldenKind==='official-golden'`（dom-mirror 等合成参考判 `golden-kind-invalid`）、`goldenSource` 为必填非空字符串、`goldenCorpusHash` 缺键/空/null 判 `golden-corpus-hash-missing`、其余非字符串判类型错误；`goldenEnvironment` 须锚定 `prepare.manifest` 且 `formal-clean`。只判 present 不判非空是 fail-open（M373 R1 两处宽松条件被变异验牙打回）。驱动只委托 M374 指标桥（`tools/m1/official-golden-metrics.mjs`）→ M335 `buildOfficialGoldenVsChromeArm`，不得在驱动内内联阈值/像素公式；超门数值照实传递判 REJECT，绝不 clamp 成绿。`textMismatches>0` 必须拒，`textRectsCount`/`evaluatedInkMassBands` 为 0 判未测 fail-closed（M382）。
+- **真实语料入口同样 fail-closed**（M379，`tools/m1/official-golden-metrics-run.mjs`）：缺语料/非 hex 哈希/篡改哈希/非 official-golden manifest/坏 PNG/尺寸不匹配/codec 缺失一律 exit 2 且无结果 JSON；普通超门指标原样输出不 clamp。合成夹具通过只证桥接线，不得写成正式干净窗已跑。
+
+#### 9.7.2 时间旋钮 clamp 只收紧不放宽（锁协议驱动）
+
+- **drain/postChrome/health 七项全部 clamp 回默认硬门**（M378，`tools/harness/formal-window-lock-driver.mjs` 委托 `tools/harness/clean-window.mjs` 的 `CLEAN_WINDOW_DEFAULTS`）：`drainConsecutiveClean>=2`、`drainMinCleanIntervalMs>=5000`、`drainPollMs<=15000`、`drainMaxMs<=1500000`、`postChromeWaitMs<=15000`、`postChromePollMs<=250`、`healthPollMs<=350`；含别名（`pollIntervalMs`/`maxWaitMs`）同样钳制，非法值（NaN/负数/字符串/Infinity）回落默认不抛错。既有四项探针/负载上限（preLock 0.20/window 0.25/drift 0.25/load 60）保持不动。评审牙口：松选项夹具（如 `drainConsecutiveClean:1`+`postChromeWaitMs:60000`）须被钳回并在尾态未归零时判 `windowValid=false`；逐项去掉 clamp 变异须转红（M378 R2 三变异均落对应断言）。
+
+#### 9.7.3 sweep-safe 默认轨迹（共享轨迹不动、默认路径切换）
+
+- **sweep 场景默认用 sweep-safe 轨迹**（M372/M385/M392，`tools/m2/trajectories.mjs` 的 `SWEEP_GAME_STEPS`/`getSweepSteps`）：boxhead 以四档自适应 QUALITY 宽度任一（`390/331/280/234`）作为 stage-lock，不得只等 tier0 宽度；crossy-road 以 `waitFor #pause` 结束、绝不点 `#pause-exit`（扫完退出会污染下一款）。其余 7 款复用共享数组。M364 formal sweep 驱动（`tools/m2/formal-window-drivers.mjs` 的 `buildSweepGameSpec`）与 M392 的 `local-dual-run` 默认 specs 均已切换到 `getSweepSteps`；共享 `GAME_STEPS` 与 M310 pins 不动，`buildGameSpec` 保持共享口径供显式调用，formal/注入路径不受默认切换影响。真白屏仍 fail-red，不得用 sweep-safe 名义放宽步骤断言。
+
+#### 9.7.4 arm-aware 缺陷目录文案（命中臂决定归因）
+
+- **标题/根因/修复建议必须按命中臂分流**（M386，`tools/dom-p0-verify/findings.mjs` 的 `D-ATTR-01`/`D-CL-01`/`D-HTML-05`）：纯 JS 臂（`pure-js-bridge-core`）命中时，仅 `D-ATTR-01`/`D-CL-01` 标「M348/M348 后回归探测」且双臂命中合并两路；`D-HTML-05` 的 pure-js 命中须以本条逐条真实 diff 单独定性（先排除纯 JS 序列化/属性快照写回问题）、不得套用回归探测标签，双臂命中拆开处理；仅 DOM 适配臂（`bridge-over-dom-adapter`）命中须标「原生 DOM 存储适配层既有残余、不宣称 pure-js 回归」并指向 `dom-storage-adapter.mjs`/`bridge-backends.mjs`。无条件标题「（M348 修复后回归）」会把既有残余误报为回归（M365 口径：pure-js 146/146、dom-adapter 139/146，7 残差为 dom-only）。只改文案分类、不改匹配谓词/用例清单/严重度/数字；判别准则：改一臂文案后另一臂期望不得变，翻转文案分支须有变异转红。
+
+#### 9.7.5 runner 预检与显式锁目标（默认 dry-run、绝不默认真实 .team）
+
+- **runner 默认 dry-run、执行前预检**（M387/M388 runner `tools/m2/formal-window-run.mjs` / `tools/m1/formal-window-run.mjs`，委托 M360/M369 `formal-window-orchestrator.mjs`，口径见各 runner 的 dry-run 说明）：无 `dryRun:false` 只出计划（阶段/驱动绑定/锁协议预检），不调驱动、不建锁、不启浏览器、不写文件，`formalPass` 恒 false。执行模式预检须覆盖：选项/驱动完整性、锁目标、输出路径拒写 `reports/`（未显式 `--allow-reports-write` 一律拒，exit 2 零落盘）；预检失败 fail-closed，不半执行。
+- **锁目标必须显式、绝不默认真实 `.team/`**（M387/M388）：执行须显式给 `teamDir` 或 `lockPath`+`slotsDir`（仅 M387 m2 runner 实现二者互斥、矛盾组合判 `lock-target-conflict`；M388 m1 runner 目前只校验显式锁目标缺项 `lock-paths`、未实现 `lock-target-conflict`；只给其一判不完整）；缺失时 dry-run 计划如实报缺项、执行直接拒绝，绝不回落解析主工作树真实 `.team/`（那会误占/误释放他人锁槽，见 `AGENTS.md` §5.2）。测试一律注入临时 team 目录与虚拟时钟，不碰真实 `.team`。注：M387/M388 runner 文件截至本条落笔仍在各自短命分支未合入主干，引用执行能力前先以 `git log`/`ls` 实测在树状态，不得写成主干已交付。
+
+#### 9.7.6 跨工具一致性测试（同一 bundle 双路同判）
+
+- **两条工具链消费同一输入须逐字段同判**（M389，`test/m1-gate/m389-m1-assembly-producer-cross-tool.test.mjs`）：真实 spawn M380 装配 CLI（`tools/m1/assemble-m1-bundle.mjs`）产出 bundle 后，独立 M1 producer/evaluator CLI（`tools/m1/produce-formal-gate-report.mjs` 等）消费同一 bundle 文件，PASS（exit 0）与诚实 REJECT（exit 1）两例的 report/verdict 全字段 `deepEqual`、exit 一致；单字段篡改（冷挂载/GL 超门）须双路同翻 false。只测单路纯函数、或两路各用各的夹具副本，都测不出装配侧与生产侧口径漂移；夹具全置 `os.tmpdir()`、跑后逐字节不变、两 CLI 拒写 `reports/` 均须断言。M376 的三方校验一致性、M370 的 verdict 交叉核对同属此类，新增跨工具接线时按此补双路对拍测试。
