@@ -242,6 +242,19 @@ impl CacheScratch {
     }
 }
 
+/// M383: duplicate-key replace + LRU eviction for an already non-empty
+/// variant list; out of line so the cold FULL frame (one variant per slot,
+/// every slot vacant) never compiles the CallKey equality path.
+#[cold]
+#[inline(never)]
+fn put_variant_existing(list: &mut Vec<CachedSubtree>, entry: CachedSubtree) {
+    if let Some(pos) = list.iter().position(|item| item.key == entry.key) {
+        list.remove(pos);
+    }
+    while list.len() >= VARIANT_CAP { list.remove(0); }
+    list.push(entry);
+}
+
 /// 每帧交给内核的失效集合 + 跨帧复用的子树缓存（键 = 稳定 slot 下标）。
 pub struct LayoutCache {
     pub(super) dirty: FxHashSet<usize>,
@@ -520,12 +533,22 @@ impl LayoutCache {
     /// 写入变体：同键替换并移到 MRU 尾，超上限淘汰最久未用变体。
     fn put_variant(&mut self, index: usize, entry: CachedSubtree) {
         self.track_fresh(index, &entry);
-        let list = self.entries.entry(index).or_default();
-        if let Some(pos) = list.iter().position(|item| item.key == entry.key) {
-            list.remove(pos);
+        match self.entries.entry(index) {
+            std::collections::hash_map::Entry::Occupied(mut slot) => {
+                let list = slot.get_mut();
+                if list.is_empty() {
+                    list.push(entry);
+                } else {
+                    put_variant_existing(list, entry);
+                }
+            }
+            std::collections::hash_map::Entry::Vacant(slot) => {
+                // M383: a fresh slot only ever holds this one variant on the
+                // cold FULL frame; vec![entry] allocates exactly one element
+                // instead of growing from an empty Vec (min-capacity 4).
+                slot.insert(vec![entry]);
+            }
         }
-        while list.len() >= VARIANT_CAP { list.remove(0); }
-        list.push(entry);
     }
 
     /// 命中取出后放回 MRU 尾：同键变体已取出且取出后长度必小于上限，无需重复键扫描/插入表项。
@@ -579,7 +602,10 @@ pub(super) struct CacheTicket {
     absolute: bool,
     origin_rel_x: f32,
     origin_rel_y: f32,
-    template: Option<PendingTemplate>,
+    /// M383: boxed so the cold CacheTicket move (through layout_box_inner and
+    /// cache_store) carries one pointer instead of ~80 bytes of PendingTemplate;
+    /// only the out-of-line warm template probe allocates it.
+    template: Option<Box<PendingTemplate>>,
 }
 
 impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
@@ -757,7 +783,7 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
             cache.misses = cache.misses.saturating_add(1);
         }
 
-        let mut pending_template: Option<PendingTemplate> = None;
+        let mut pending_template: Option<Box<PendingTemplate>> = None;
         // 子树含 absolute/fixed 时模板规范必失败（canonicalize_subtree 拒绝），直接跳过探测。
         if relative && is_live && !disabled && v2_template::has_entries() {
             if let Some(laid) = self.cache_lookup_probe_live(
@@ -918,7 +944,7 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
         floats: &[block::FloatBox],
         origin_x: f32, origin_y: f32,
         origin_rel_x: f32, origin_rel_y: f32,
-    ) -> Option<PendingTemplate> {
+    ) -> Option<Box<PendingTemplate>> {
         let canon = self.canonical_structure(index)?;
         let floats_parts: Vec<(u8, f32, f32, f32, f32)> = floats.iter().map(|item| item.template_parts()).collect();
         let constraint = build_constraint_key(
@@ -927,7 +953,7 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
             v2_template::current_viewport_gen(), canon.max_metrics_rev,
         ).ok()?;
         let digest = v2_template::digest_with_structure(canon.structure_digest, &constraint);
-        Some(PendingTemplate {
+        Some(Box::new(PendingTemplate {
             template_id,
             structure: canon.bytes.clone(),
             constraint,
@@ -936,7 +962,7 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
             origin_rel_x,
             origin_rel_y,
             quick_key: canon.quick_key,
-        })
+        }))
     }
 
     /// 帧内模板规范结构备忘：同一帧内树/样式/文本不变，同槽位的规范字节、摘要与 max_metrics_rev 一致。
@@ -1340,6 +1366,7 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
         laid
     }
 
+    #[inline(never)]
     fn capture_template(&mut self, root_index: usize, pending: PendingTemplate, laid: Laid) {
         let Some(root_record) = self.out.get(root_index).and_then(|entry| entry.as_ref()) else { return; };
         let origin_x = root_record.content[0];
@@ -1506,8 +1533,10 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
             } else {
                 stack.clear();
                 stack.push(index);
-                let node_cap = count.next_power_of_two().max(8);
-                nodes = Vec::with_capacity(node_cap);
+                // M383: the counting pre-pass already yields the exact node
+                // count; size nodes to it instead of the old next_pow2().max(8)
+                // (a 1-node subtree no longer reserves 8 CachedNode slots).
+                nodes = Vec::with_capacity(count);
                 lines = if WASM_BODY10_FAST { Vec::with_capacity(count) } else { Vec::new() };
             }
         } else if crate::layout::WASM_BODY8_FAST {
@@ -1603,7 +1632,7 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
             }
         }
         if let Some(pending) = template {
-            self.capture_template(index, pending, laid);
+            self.capture_template(index, *pending, laid);
         }
     }
 }

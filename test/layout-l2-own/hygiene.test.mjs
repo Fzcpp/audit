@@ -136,7 +136,7 @@ test('⑥ scope guard self-check: isGitPathDirty detects dirty protected files a
   assert.equal(typeof isGitPathDirty(repoRoot, relProbe, 'HEAD'), 'boolean');
 });
 
-test('⑥ own kernel wasm provenance (M267 + M285/r2 + M306-r2 + M314-r2 + M337 + M342 + M351 + M355 + M363 + M375: 524,588 B) and 0 external imports', () => {
+test('⑥ own kernel wasm provenance (M267 + M285/r2 + M306-r2 + M314-r2 + M337 + M342 + M351 + M355 + M363 + M375 + M383: 523,029 B) and 0 external imports', () => {
   const bytes = readOwnWasm();
   // M267 pinned artifact: HashMap pre-sizing (audit_abi.rs register_styles /
   // build_full_session) + [profile.release] codegen-units=1, strip=true.
@@ -467,10 +467,67 @@ test('⑥ own kernel wasm provenance (M267 + M285/r2 + M306-r2 + M314-r2 + M337 
   // test --offline --locked 71 passed / 0 failed (68 + 3 new m375_* Rust tests);
   // new test/layout-l2-own/m375-field-raw-hot-path.test.mjs (4 tests) passes on
   // both base and M375 wasm.
-  assert.equal(bytes.byteLength, 524588, `audit_layout_kernel.wasm size expected 524588, got ${bytes.byteLength}`);
+  // M383 (record decode + cold-audit allocation reduction, semantics-preserving
+  // only): re-measured the 241-node FULL touched set on the M375 artifact (119
+  // functions / 127,473 B body / 329,736 B codesize; 29,773 calls) and applied
+  // the low/medium-risk parts of M332 candidate 8 (cold allocations) + 10
+  // (RecordView/aux decode):
+  // - decode: ByteReader::f32le/opt_f32 #[inline(never)] (stops read_font_metrics_from
+  //   duplicating them, 1,956 -> 892 codesize); decode_first_line_text #[cold]
+  //   #[inline(never)] (never executed in the 241-node FULL scene); opt_string /
+  //   opt_u32 / opt_f32_array merged into one #[inline(never)] decode_inline_text_fields
+  //   (same wire order/error semantics); decode_utf8 ASCII fast path (is_ascii +
+  //   from_utf8_unchecked, non-ASCII still std::str::from_utf8) keeps std's 1.8 KB
+  //   UTF-8 validator out of the touched set while accepting/rejecting identically.
+  // - tags: layout only ever compares tags against five literals (button/input/
+  //   select/textarea form-control shrink + button centering, <br> forced break);
+  //   NodeSlot now stores a u8 tag_flags classification (layout::classify_tag) and
+  //   LayoutSource::tag_flags serves box_model/inline, removing 241 per-node tag
+  //   String allocations and 241+241 alloc/free calls. Wire tags are still UTF-8
+  //   validated (invalid -> PROTOCOL_ERROR); unknown tags map to 0 and behave as
+  //   before. AuditSource::tag() keeps the frozen literal mapping for v2_template's
+  //   canonicalization (unreachable for AuditSource: layout_and_write configures
+  //   TemplateMode::Off + disabled), V1Source keeps real strings via classify_tag.
+  // - allocations: LayoutCache::put_variant inserts vec![entry] (exact capacity 1
+  //   instead of grow-from-empty cap 4) for vacant slots and moves duplicate/evict
+  //   logic into cold put_variant_existing (never runs on FULL: 3,992 -> 1,888);
+  //   cache_store sizes nodes Vec to the exact counting-pass count (was
+  //   next_power_of_two().max(8)); PendingTemplate is boxed in CacheTicket (with
+  //   capture_template locked #[inline(never)] after an unboxed-inline attempt
+  //   regressed cache_store by +15,760 codesize); alloc_text_ref skips the
+  //   text_ref_counts probe on the sequential fast path (free list first, wrap
+  //   fallback kept). Rejected/reverted experiments (not in final): Rc<str> tag
+  //   interning (+4.5 KB intern_tag + rehash/memcmp), tag String arena
+  //   (layout_box_inner +1,360 due to inlined range bounds checks), loop-form
+  //   rewrites/varint slice rewrite (inlining cascade +2.6 KB touched), chunked
+  //   opt_f32_array (+304 touched), classify_tag byte-match (#[inline(never)] form
+  //   +256).
+  // Two fresh offline --locked rebuilds byte-identical sha256 c5b58d46...8905;
+  // exports 23 / imports 0 unchanged. Artifact 524,588 -> 523,029 B (-1,559 B,
+  // <= 524,588, budget 584,723 unchanged). 241-node FULL touched Liftoff
+  // functions 119 -> 116, bodysizes 127,473 -> 124,326 B (-3,147), codesizes
+  // 329,736 -> 321,020 B (-8,716 B, -2.64%): read_font_metrics_from 1,956 ->
+  // 892, text_bundle 8,548 -> 7,080, decode_inline_text_fields 2,708 (replaces
+  // opt_string 1,068 + opt_u32 392 + opt_f32_array 1,348), from_utf8 1,804
+  // replaced by decode_utf8 764, RecordView::tag 832 replaced by tag_flags
+  // inlined into build_full_session (11,048 -> 10,744), layout_box_inner
+  // 33,880 -> 33,284, cache_store 11,408 -> 10,596, put_variant 3,992 -> 1,888,
+  // classify_tag 648 enters touched. Call counts (instrumented equivalent build,
+  // 241-node FULL): total 29,773 -> 29,162; RecordView::tag 241 -> 0 (removed),
+  // opt_string/opt_u32/opt_f32_array 38 each -> 0, f32le 190 -> 1,022 (+832),
+  // opt_f32 152 -> 266 (+114), decode_inline_text_fields 38, classify_tag 241.
+  // 241-box computeKernelBoxReport hash 8f3ea1b6...fb83 unchanged (29 handles,
+  // 194 bytes; full 241-row SoA hash 96691f21...cbbd unchanged); fixture boxes
+  // for tags/form controls/<br>/bundles/firstLine/delta/SET_TAG/remove+insert
+  // bit-identical to base; cargo test --offline --locked 75 passed / 0 failed
+  // (71 + 4 new m383_* Rust tests); new test/layout-l2-own/
+  // m383-record-decode-and-cold-alloc.test.mjs (6 tests) passes on both base and
+  // M383 wasm and fails on classify_tag "br"->0 (5 pass / 1 fail) and skip-UTF-8
+  // (4 pass / 2 fail) mutations.
+  assert.equal(bytes.byteLength, 523029, `audit_layout_kernel.wasm size expected 523029, got ${bytes.byteLength}`);
   assert.ok(bytes.byteLength <= 584723, `wasm size budget 584723 exceeded: ${bytes.byteLength}`);
   const sha = createHash('sha256').update(bytes).digest('hex');
-  assert.equal(sha, '54d657b1b78b5c80ff234ccc468c788934790228e408f6827977f2b3e242b6b2', 'wasm sha256 matches M375 artifact');
+  assert.equal(sha, 'c5b58d46fa3d9797a4fa468f89651c6f75ea3b290580ff46022c5a50a49b8905', 'wasm sha256 matches M383 artifact');
   assert.ok(statSync(OWN_WASM_PATH).isFile());
 });
 

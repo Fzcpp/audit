@@ -252,6 +252,28 @@ pub(crate) struct BoxRecord {
     pub(crate) lines: Vec<LineBox>,
 }
 
+/// M383: every layout-side tag comparison is against one of these five
+/// literals (form-control shrink/centering in box_model.rs and <br> forced
+/// breaks in inline.rs); sources expose the pre-classified bits so
+/// AuditSource keeps a u8 on NodeSlot instead of a per-node tag String.
+pub(crate) const TAG_BUTTON: u8 = 1 << 0;
+pub(crate) const TAG_INPUT: u8 = 1 << 1;
+pub(crate) const TAG_SELECT: u8 = 1 << 2;
+pub(crate) const TAG_TEXTAREA: u8 = 1 << 3;
+pub(crate) const TAG_BR: u8 = 1 << 4;
+pub(crate) const TAG_FORM_CONTROL: u8 = TAG_BUTTON | TAG_INPUT | TAG_SELECT | TAG_TEXTAREA;
+
+pub(crate) fn classify_tag(tag: &str) -> u8 {
+    match tag {
+        "button" => TAG_BUTTON,
+        "input" => TAG_INPUT,
+        "select" => TAG_SELECT,
+        "textarea" => TAG_TEXTAREA,
+        "br" => TAG_BR,
+        _ => 0,
+    }
+}
+
 /// 布局输入源：v1 节点切片适配器与 v2 稳定 NodeSlot 会话共用同一套布局算法。
 pub(crate) trait LayoutSource<'a>: Copy {
     fn slot_count(&self) -> usize;
@@ -265,6 +287,9 @@ pub(crate) trait LayoutSource<'a>: Copy {
     fn first_line_font_metrics(&self, index: usize) -> Option<&'a FontMetrics>;
     fn text(&self, index: usize) -> &'a str;
     fn tag(&self, index: usize) -> &'a str;
+    /// M383: pre-classified tag bits (see classify_tag / TAG_* constants);
+    /// the engine only ever compares tags against those five literals.
+    fn tag_flags(&self, index: usize) -> u8;
     fn intrinsic(&self, index: usize) -> Option<[f32; 2]>;
     fn col_span(&self, index: usize) -> usize;
     fn row_span(&self, index: usize) -> usize;
@@ -648,6 +673,7 @@ impl<'a> LayoutSource<'a> for V1Source<'a> {
     }
     fn text(&self, index: usize) -> &'a str { &self.nodes[index].text }
     fn tag(&self, index: usize) -> &'a str { &self.nodes[index].tag }
+    fn tag_flags(&self, index: usize) -> u8 { classify_tag(&self.nodes[index].tag) }
     fn intrinsic(&self, index: usize) -> Option<[f32; 2]> { self.nodes[index].intrinsic }
     fn col_span(&self, index: usize) -> usize { self.nodes[index].col_span }
     fn row_span(&self, index: usize) -> usize { self.nodes[index].row_span }

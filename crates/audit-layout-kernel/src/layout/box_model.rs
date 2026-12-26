@@ -304,7 +304,7 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
 
         // 表单控件（button/input/select/textarea）的 width:auto 是 shrink-to-fit，不是填满容器：
         // Chrome 把控件当「按内容定宽」的盒子，一个按钮在块流里不会横跨父级。
-        let form_control = matches!(self.nodes.tag(index), "button" | "input" | "select" | "textarea");
+        let form_control = self.nodes.tag_flags(index) & crate::layout::TAG_FORM_CONTROL != 0;
         // 表单控件「收缩到内容宽」只适用于**行内级**盒子（inline-block 的 button/input）。
         // 块级或网格/弹性项上的 width:auto 是填满/拉伸：Chrome 里 display:grid 的
         // <button> 作为网格项会被 stretch 到列宽。不加这个判断，模式卡会先被量成
@@ -423,7 +423,7 @@ impl<'a, S: LayoutSource<'a>> Engine<'a, S> {
         // 控件（button）的内容在内容盒里垂直居中：Chrome 的 UA 样式给按钮内部块
         // align-items: center。高度被外面定住（flex stretch 或固定高）时，内容上下各留一半。
         // ui-controls 的 .btn：内容盒 18、行盒 16，基线因此比内容盒顶低 1+12。
-        if self.nodes.tag(index) == "button"
+        if self.nodes.tag_flags(index) & crate::layout::TAG_BUTTON != 0
             // Flex/grid/table buttons already center their contents through their
             // own layout algorithm and the CSS align-items/justify-content. Running
             // the inline fallback here would overwrite that layout with an inline
