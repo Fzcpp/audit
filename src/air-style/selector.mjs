@@ -5,10 +5,17 @@
  * access. Supported grammar:
  *   selector-list := complex (',' complex)*
  *   complex       := compound (combinator compound)*   combinator: ' ' '>' '+' '~'
- *   compound      := (type | '*' | '#'id | '.'class | '['attr']' | ':pseudo')+
+ *   compound      := (type | '*' | '#'id | '.'class | '['attr']' | ':pseudo' | '::pseudo-element')+
  *   attr          := name [ (= | ~= | ^= | $= | *=) value ] [i|s]
  *   pseudo        := :hover :active :focus :focus-visible :disabled :checked
- *                    :first-child :last-child :nth-child(An+B) :not(selector-list)
+ *                    :first-child :last-child :root :nth-child(An+B) :not(selector-list)
+ *   pseudo-element := ::before ::after ::placeholder ::part(name) ...
+ *                     legacy :before :after :first-line :first-letter :selection
+ *                     :placeholder :marker :backdrop :cue :file-selector-button
+ * Pseudo-elements are accepted as the final simple selector of a complex selector
+ * and are recorded on `complex.pseudoElement` (normalized lower-case, `::name`).
+ * Element matching (`matchSelector` / `matches`) ignores pseudo-element selectors;
+ * `matchPseudoElementSelector` matches the originating element for one pseudo-element.
  * Invalid syntax throws SelectorError.
  */
 
@@ -30,7 +37,41 @@ const SIMPLE_PSEUDOS = new Set([
   'checked',
   'first-child',
   'last-child',
+  'root',
 ]);
+
+const LEGACY_PSEUDO_ELEMENTS = new Set([
+  'before',
+  'after',
+  'first-line',
+  'first-letter',
+  'selection',
+  'placeholder',
+  'marker',
+  'backdrop',
+  'cue',
+  'file-selector-button',
+]);
+
+/**
+ * Normalize a pseudo-element name or selector suffix to `::name` (lower-case
+ * name, optional parenthesized argument kept trimmed). Accepts `before`,
+ * `:before`, `::before`, `::BEFORE`, `::part(foo)`. Returns null for malformed
+ * input.
+ * @param {string} value
+ * @returns {string|null}
+ */
+export function normalizePseudoElement(value) {
+  if (typeof value !== 'string') return null;
+  let s = value.trim();
+  if (!s) return null;
+  if (s.startsWith('::')) s = s.slice(2);
+  else if (s.startsWith(':')) s = s.slice(1);
+  const m = /^([A-Za-z_-][A-Za-z0-9_-]*)(?:\(([\s\S]*)\))?$/.exec(s);
+  if (!m) return null;
+  const args = m[2] !== undefined ? `(${m[2].trim()})` : '';
+  return `::${m[1].toLowerCase()}${args}`;
+}
 
 const STATE_PSEUDOS = new Set(['hover', 'active', 'focus', 'focus-visible']);
 const EMPTY_STATES = Object.freeze([]);
@@ -270,9 +311,13 @@ function parseAttribute(text, pos) {
 function parseCompound(text, startPos) {
   let pos = startPos;
   const simples = [];
+  let pseudoElement = null;
   while (pos < text.length) {
     const ch = text[pos];
     if (isWs(ch) || ch === ',' || ch === '>' || ch === '+' || ch === '~') break;
+    if (pseudoElement !== null) {
+      throw new SelectorError(`Unexpected content after pseudo-element '${pseudoElement}'`, { selector: text, position: pos });
+    }
     if (ch === '*') {
       if (simples.length !== 0) throw new SelectorError('Universal selector must come first', { selector: text, position: pos });
       simples.push({ kind: 'universal', specificity: [0, 0, 0] });
@@ -299,11 +344,31 @@ function parseCompound(text, startPos) {
     }
     if (ch === ':') {
       if (text[pos + 1] === ':') {
-        throw new SelectorError('Pseudo-elements are not supported', { selector: text, position: pos });
+        const nameRes = readIdent(text, pos + 2);
+        const name = nameRes.name.toLowerCase();
+        pos = nameRes.pos;
+        let suffix = '';
+        if (text[pos] === '(') {
+          const paren = readParenContent(text, pos + 1);
+          pos = paren.pos;
+          suffix = `(${paren.content.trim()})`;
+        }
+        pseudoElement = normalizePseudoElement(`::${name}${suffix}`);
+        if (pseudoElement === null) {
+          throw new SelectorError('Invalid pseudo-element name', { selector: text, position: pos });
+        }
+        continue;
       }
       const nameRes = readIdent(text, pos + 1);
       const name = nameRes.name.toLowerCase();
       pos = nameRes.pos;
+      if (LEGACY_PSEUDO_ELEMENTS.has(name)) {
+        if (text[pos] === '(') {
+          throw new SelectorError(`Legacy pseudo-element ':${name}' does not take arguments`, { selector: text, position: pos });
+        }
+        pseudoElement = `::${name}`;
+        continue;
+      }
       if (text[pos] === '(') {
         const paren = readParenContent(text, pos + 1);
         pos = paren.pos;
@@ -350,12 +415,17 @@ function parseCompound(text, startPos) {
     }
     throw new SelectorError(`Unexpected character '${ch}'`, { selector: text, position: pos });
   }
-  if (simples.length === 0) {
+  if (simples.length === 0 && pseudoElement === null) {
     throw new SelectorError('Expected a simple selector', { selector: text, position: startPos });
   }
   let spec = [0, 0, 0];
   for (const simple of simples) spec = addSpecificity(spec, simple.specificity);
-  return { compound: { kind: 'compound', simples, specificity: spec }, pos };
+  if (pseudoElement !== null) spec = addSpecificity(spec, [0, 0, 1]);
+  return {
+    compound: { kind: 'compound', simples, pseudoElement, specificity: spec },
+    pseudoElement,
+    pos,
+  };
 }
 
 function parseComplex(text, startPos) {
@@ -363,6 +433,7 @@ function parseComplex(text, startPos) {
   const parts = [first.compound];
   const combinators = [];
   let pos = first.pos;
+  let pseudoElement = first.pseudoElement;
   while (true) {
     const wsStart = pos;
     pos = skipWs(text, pos);
@@ -370,6 +441,9 @@ function parseComplex(text, startPos) {
     if (pos >= text.length) break;
     const ch = text[pos];
     if (ch === ',') break;
+    if (pseudoElement !== null) {
+      throw new SelectorError(`Pseudo-element '${pseudoElement}' must be last in selector`, { selector: text, position: pos });
+    }
     if (ch === '>' || ch === '+' || ch === '~') {
       pos = skipWs(text, pos + 1);
       if (pos >= text.length || text[pos] === ',' || text[pos] === '>' || text[pos] === '+' || text[pos] === '~') {
@@ -378,6 +452,7 @@ function parseComplex(text, startPos) {
       const next = parseCompound(text, pos);
       combinators.push(ch);
       parts.push(next.compound);
+      if (next.pseudoElement !== null) pseudoElement = next.pseudoElement;
       pos = next.pos;
       continue;
     }
@@ -385,6 +460,7 @@ function parseComplex(text, startPos) {
       const next = parseCompound(text, pos);
       combinators.push(' ');
       parts.push(next.compound);
+      if (next.pseudoElement !== null) pseudoElement = next.pseudoElement;
       pos = next.pos;
       continue;
     }
@@ -392,7 +468,10 @@ function parseComplex(text, startPos) {
   }
   let spec = [0, 0, 0];
   for (const part of parts) spec = addSpecificity(spec, part.specificity);
-  return { complex: { kind: 'complex', parts, combinators, specificity: spec }, pos };
+  return {
+    complex: { kind: 'complex', parts, combinators, specificity: spec, pseudoElement },
+    pos,
+  };
 }
 
 /**
@@ -609,6 +688,19 @@ function elementIndex(node) {
   return idx < 0 ? 1 : idx + 1;
 }
 
+function isRootElement(node) {
+  if (!isElementNode(node)) return false;
+  const parent = node.parentNode;
+  if (!parent) return true;
+  if (isElementNode(parent)) return false;
+  const kids = Array.isArray(parent.childNodes) ? parent.childNodes : null;
+  if (!kids) return true;
+  for (const k of kids) {
+    if (isElementNode(k)) return k === node;
+  }
+  return false;
+}
+
 function prevElementSibling(node) {
   const p = node ? node.parentNode : null;
   if (!p || !Array.isArray(p.childNodes)) return null;
@@ -673,6 +765,7 @@ function matchSimple(simple, node, pseudoStates) {
         const sibs = elementSiblings(node);
         return sibs.length > 0 && sibs[sibs.length - 1] === node;
       }
+      if (name === 'root') return isRootElement(node);
       if (name === 'nth-child') return matchesNth(elementIndex(node), simple.a, simple.b);
       if (name === 'not') {
         for (const complex of simple.selectors) {
@@ -742,6 +835,8 @@ function toComplexList(ast) {
 /**
  * Match against an AST and report the highest specificity among the complex
  * selectors that matched. Used by the resolver for cascade specificity.
+ * Complex selectors carrying a pseudo-element are skipped: they target the
+ * pseudo-element, not the element itself.
  *
  * @param {object} ast
  * @param {object} vnode
@@ -753,6 +848,36 @@ export function matchSelector(ast, vnode, pseudoStates = null) {
   let matched = false;
   let best = [0, 0, 0];
   for (const complex of complexes) {
+    if (complex.pseudoElement) continue;
+    if (!matchComplex(complex, vnode, pseudoStates)) continue;
+    const spec = Array.isArray(complex.specificity) ? complex.specificity : [0, 0, 0];
+    if (!matched || compareSpecificity(spec, best) > 0) {
+      matched = true;
+      best = spec.slice();
+    }
+  }
+  return { matched, specificity: best };
+}
+
+/**
+ * Match pseudo-element selectors against their originating element. Complex
+ * selectors whose pseudo-element equals the normalized `pseudoElement` are
+ * tested; the pseudo-element marker itself matches the origin element.
+ *
+ * @param {object} ast
+ * @param {object} vnode originating element
+ * @param {string} pseudoElement e.g. '::before', ':after', 'before', '::placeholder'
+ * @param {*} [pseudoStates]
+ * @returns {{matched: boolean, specificity: number[]}}
+ */
+export function matchPseudoElementSelector(ast, vnode, pseudoElement, pseudoStates = null) {
+  const wanted = normalizePseudoElement(pseudoElement);
+  if (wanted === null) return { matched: false, specificity: [0, 0, 0] };
+  const complexes = toComplexList(ast);
+  let matched = false;
+  let best = [0, 0, 0];
+  for (const complex of complexes) {
+    if (complex.pseudoElement !== wanted) continue;
     if (!matchComplex(complex, vnode, pseudoStates)) continue;
     const spec = Array.isArray(complex.specificity) ? complex.specificity : [0, 0, 0];
     if (!matched || compareSpecificity(spec, best) > 0) {

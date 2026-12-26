@@ -1,0 +1,604 @@
+import fs from 'node:fs';
+import { createMockGL2, fetchInstancedAttribute } from './mock-gl.mjs';
+
+export { createMockGL2, fetchInstancedAttribute };
+
+const WASM_URL = new URL('../../crates/audit-font-shaper/dist/audit_font_shaper.wasm', import.meta.url);
+
+export function readFontShaperWasm() {
+  return new Uint8Array(fs.readFileSync(WASM_URL));
+}
+
+// Minimal valid TrueType font builder (same deterministic fixture shape used by air-font tests):
+// maps A(65)->glyph1 adv=600, V(86)->glyph2 adv=620, U+4E00->glyph3 adv=1000; hhea ascent=800,
+// descent=-200, lineGap=0; kern (1,2) = -50 units.
+export function buildTestTtf({ unitsPerEm = 1000 } = {}) {
+  const pushU16 = (arr, v) => { arr.push((v >>> 8) & 0xff, v & 0xff); };
+  const pushI16 = (arr, v) => pushU16(arr, v < 0 ? v + 0x10000 : v);
+  const pushU32 = (arr, v) => {
+    arr.push((v >>> 24) & 0xff, (v >>> 16) & 0xff, (v >>> 8) & 0xff, v & 0xff);
+  };
+  const bytesOf = (fn) => { const out = []; fn(out); return Uint8Array.from(out); };
+
+  const cmap = bytesOf((b) => {
+    pushU16(b, 0); pushU16(b, 2);
+    pushU16(b, 3); pushU16(b, 1); pushU32(b, 20);
+    pushU16(b, 0); pushU16(b, 3); pushU32(b, 20);
+    pushU16(b, 4); pushU16(b, 48); pushU16(b, 0);
+    pushU16(b, 8); pushU16(b, 2); pushU16(b, 2); pushU16(b, 0);
+    const starts = [65, 86, 0x4e00];
+    const deltas = [1 - 65, 2 - 86, 3 - 0x4e00];
+    for (const e of [...starts, 0xffff]) pushU16(b, e);
+    pushU16(b, 0);
+    for (const s of [...starts, 0xffff]) pushU16(b, s);
+    for (const d of [...deltas, 1]) pushI16(b, d);
+    for (let i = 0; i < 4; i += 1) pushU16(b, 0);
+  });
+
+  const head = bytesOf((b) => {
+    pushU32(b, 0x00010000); pushU32(b, 0x00010000); pushU32(b, 0); pushU32(b, 0x5f0f3cf5);
+    pushU16(b, 0x0003); pushU16(b, unitsPerEm);
+    pushU32(b, 0); pushU32(b, 0); pushU32(b, 0); pushU32(b, 0);
+    pushI16(b, 0); pushI16(b, -200); pushI16(b, 1000); pushI16(b, 800);
+    pushU16(b, 0); pushU16(b, 8); pushI16(b, 2); pushI16(b, 0); pushI16(b, 0);
+  });
+
+  const hhea = bytesOf((b) => {
+    pushU32(b, 0x00010000);
+    pushI16(b, 800); pushI16(b, -200); pushI16(b, 0);
+    pushU16(b, 1000); pushI16(b, 0); pushI16(b, 0); pushI16(b, 1000);
+    pushI16(b, 1); pushI16(b, 0); pushI16(b, 0);
+    for (let i = 0; i < 4; i += 1) pushI16(b, 0);
+    pushI16(b, 0); pushU16(b, 4);
+  });
+
+  const maxp = bytesOf((b) => {
+    pushU32(b, 0x00010000); pushU16(b, 4);
+    for (let i = 0; i < 13; i += 1) pushU16(b, 0);
+  });
+
+  const hmtx = bytesOf((b) => {
+    for (const adv of [500, 600, 620, 1000]) { pushU16(b, adv); pushI16(b, 0); }
+  });
+
+  const loca = bytesOf((b) => {
+    for (let i = 0; i <= 4; i += 1) pushU16(b, 0);
+  });
+
+  const kern = bytesOf((b) => {
+    pushU16(b, 0); pushU16(b, 1);
+    pushU16(b, 0); pushU16(b, 26); pushU16(b, 1);
+    pushU16(b, 2); pushU16(b, 12); pushU16(b, 1); pushU16(b, 0);
+    pushU16(b, 1); pushU16(b, 2); pushI16(b, -50);
+    pushU16(b, 2); pushU16(b, 1); pushI16(b, -30);
+  });
+
+  const tables = [
+    ['cmap', cmap],
+    ['glyf', new Uint8Array(0)],
+    ['head', head],
+    ['hhea', hhea],
+    ['hmtx', hmtx],
+    ['loca', loca],
+    ['maxp', maxp],
+    ['kern', kern],
+  ].sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0));
+
+  const numTables = tables.length;
+  const headerSize = 12 + numTables * 16;
+  let total = headerSize;
+  const offsets = [];
+  for (const [, data] of tables) {
+    const aligned = (data.byteLength + 3) & ~3;
+    offsets.push(total);
+    total += aligned;
+  }
+  const out = new Uint8Array(total);
+  const dv = new DataView(out.buffer);
+  dv.setUint32(0, 0x00010000, false);
+  dv.setUint16(4, numTables, false);
+  dv.setUint16(6, 64, false);
+  dv.setUint16(8, 0, false);
+  dv.setUint16(10, 0, false);
+  tables.forEach(([tag, data], i) => {
+    const rec = 12 + i * 16;
+    for (let k = 0; k < 4; k += 1) out[rec + k] = tag.charCodeAt(k);
+    dv.setUint32(rec + 8, offsets[i], false);
+    dv.setUint32(rec + 12, data.byteLength, false);
+    out.set(data, offsets[i]);
+  });
+  return out;
+}
+
+export function makeFakeGlyph(codePoint, font) {
+  const f = font && typeof font === 'object' ? font : {};
+  const sizePx = Number.isFinite(Number(f.sizePx)) && Number(f.sizePx) > 0 ? Number(f.sizePx) : 16;
+  const width = Math.ceil(sizePx) + 4;
+  const height = Math.ceil(sizePx) + 4;
+  const data = new Uint8Array(width * height);
+  for (let i = 0; i < data.length; i += 1) data[i] = (i * 31 + codePoint) & 0xff;
+  const family = f.family || 'font';
+  const weight = f.weight === undefined ? 400 : Number(f.weight);
+  const style = f.style || 'normal';
+  const key = `${family}|${weight}|${style}|${sizePx}|${codePoint}`;
+  return {
+    key,
+    codePoint,
+    family,
+    weight,
+    style,
+    sizePx,
+    width,
+    height,
+    bearingX: 2,
+    baselineY: height - 2,
+    padding: 2,
+    data,
+    advancePx: sizePx * 0.5,
+  };
+}
+
+export function createFakePlatform(options = {}) {
+  const state = {
+    viewport: { ...(options.viewport || { width: 800, height: 600, dpr: 1 }) },
+    gl: options.gl || createMockGL2({}),
+    queue: new Map(),
+    nextFrameId: 1,
+    clock: options.startTime === undefined ? 1000 : options.startTime,
+    published: [],
+    rasterizeCalls: [],
+    loadFontCalls: [],
+    fetchCalls: [],
+    cancelledFrames: [],
+    inputSubscribers: [],
+    resizeSubscribers: [],
+  };
+  let platform;
+  platform = {
+    __state: state,
+    getScreenCanvas() {
+      if (!state.canvas) state.canvas = { id: 'air-canvas', width: state.viewport.width, height: state.viewport.height };
+      return state.canvas;
+    },
+    getWebGL2Context() {
+      if (typeof options.getWebGL2Context === 'function') return options.getWebGL2Context(platform);
+      return state.gl;
+    },
+    getViewport() {
+      return { ...state.viewport };
+    },
+    now() {
+      state.clock += 1;
+      return state.clock;
+    },
+    requestFrame(cb) {
+      if (typeof options.requestFrame === 'function') return options.requestFrame(cb, state);
+      const id = state.nextFrameId;
+      state.nextFrameId += 1;
+      state.queue.set(id, cb);
+      return id;
+    },
+    cancelFrame(id) {
+      state.cancelledFrames.push(id);
+      state.queue.delete(id);
+    },
+    loadFont(family, bytes) {
+      state.loadFontCalls.push({ family, bytes });
+      if (typeof options.loadFont === 'function') return options.loadFont(family, bytes);
+      return Promise.resolve({ family });
+    },
+    rasterizeGlyph(codePoint, font) {
+      state.rasterizeCalls.push({ codePoint, font: font && typeof font === 'object' ? { ...font } : font });
+      if (typeof options.rasterizeGlyph === 'function') return options.rasterizeGlyph(codePoint, font);
+      return makeFakeGlyph(codePoint, font);
+    },
+    decodeImage(src) {
+      return Promise.resolve({ image: { src }, width: 1, height: 1 });
+    },
+    fetchBytes(url) {
+      state.fetchCalls.push(url);
+      if (typeof options.fetchBytes === 'function') return Promise.resolve(options.fetchBytes(url));
+      return Promise.resolve(new Uint8Array([0]));
+    },
+    onInput(cb) {
+      state.inputSubscribers.push(cb);
+      return () => {
+        const idx = state.inputSubscribers.indexOf(cb);
+        if (idx >= 0) state.inputSubscribers.splice(idx, 1);
+      };
+    },
+    onResize(cb) {
+      state.resizeSubscribers.push(cb);
+      return () => {
+        const idx = state.resizeSubscribers.indexOf(cb);
+        if (idx >= 0) state.resizeSubscribers.splice(idx, 1);
+      };
+    },
+    createDocumentShim(factory) {
+      return typeof factory === 'function' ? factory(platform) : {};
+    },
+  };
+  if (options.publishDiagnostics !== false) {
+    platform.publishDiagnostics = (snapshot) => {
+      state.published.push(snapshot);
+      return snapshot;
+    };
+  }
+  return platform;
+}
+
+/** Invoke queued frame callbacks (including ones queued while draining). */
+export function drainFrames(platform, options = {}) {
+  const state = platform && platform.__state ? platform.__state : null;
+  if (!state) throw new TypeError('drainFrames requires a fake platform from createFakePlatform');
+  const maxSteps = options.maxSteps === undefined ? 40 : options.maxSteps;
+  const results = [];
+  let steps = 0;
+  while (state.queue.size > 0 && steps < maxSteps) {
+    const first = state.queue.entries().next().value;
+    const [id, cb] = first;
+    state.queue.delete(id);
+    steps += 1;
+    state.clock += 1;
+    results.push(cb(state.clock));
+  }
+  return { steps, results, remaining: state.queue.size };
+}
+
+/** Update the fake platform viewport and notify all onResize subscribers. */
+export function emitResize(platform, viewport) {
+  const state = platform && platform.__state ? platform.__state : null;
+  if (!state) throw new TypeError('emitResize requires a fake platform from createFakePlatform');
+  state.viewport = { ...(viewport || state.viewport) };
+  let notified = 0;
+  for (const cb of [...state.resizeSubscribers]) {
+    notified += 1;
+    cb({ ...state.viewport });
+  }
+  return notified;
+}
+
+export function createFakeBrowserEnv(options = {}) {
+  const gl = options.gl || createMockGL2({});
+  const state = {
+    gl,
+    raf: new Map(),
+    nextRafId: 1,
+    clock: options.startTime === undefined ? 2000 : options.startTime,
+    width: options.width === undefined ? 640 : options.width,
+    height: options.height === undefined ? 480 : options.height,
+    dpr: options.dpr === undefined ? 1 : options.dpr,
+    fontFaces: [],
+    fontFacesAdded: [],
+    fillTexts: [],
+    offscreenCanvasCount: 0,
+    record: {
+      createdTags: [],
+      getContextCalls: [],
+      rafCalls: 0,
+      cafCalls: [],
+      fetchCalls: [],
+      appended: [],
+    },
+  };
+  const make2dContext = (canvas) => {
+    const ctx = {
+      font: '',
+      textBaseline: '',
+      textAlign: '',
+      fillStyle: '',
+      clearRect() {},
+      fillText(text, x, y) {
+        state.fillTexts.push({ text, x, y, font: ctx.font, canvas });
+      },
+      getImageData(sx, sy, w, h) {
+        const data = new Uint8ClampedArray(w * h * 4);
+        for (let py = 0; py < h; py += 1) {
+          for (let px = 0; px < w; px += 1) {
+            const coverage = px > 1 && py > 1 && px < w - 1 && py < h - 1 ? 200 : 0;
+            data[(py * w + px) * 4 + 3] = coverage;
+          }
+        }
+        return { data, width: w, height: h };
+      },
+    };
+    return ctx;
+  };
+  if (typeof options.FontFace === 'function') {
+    state.FontFaceCtor = options.FontFace;
+  } else if (options.FontFace === null) {
+    state.FontFaceCtor = undefined;
+  } else {
+    state.FontFaceCtor = class FakeFontFace {
+      constructor(family, source) {
+        this.family = family;
+        this.source = source;
+        this.status = 'unloaded';
+        state.fontFaces.push(this);
+      }
+      load() {
+        this.status = 'loaded';
+        return Promise.resolve(this);
+      }
+    };
+  }
+  const realDocument = options.realDocument || {
+    fonts: {
+      add(face) {
+        state.fontFacesAdded.push(face);
+        return face;
+      },
+    },
+    createElement(tag) {
+      if (tag !== 'canvas') return { tagName: String(tag).toUpperCase() };
+      state.offscreenCanvasCount += 1;
+      const canvas = {
+        tagName: 'CANVAS',
+        width: 0,
+        height: 0,
+        getContext(type) {
+          if (type !== '2d') return null;
+          if (!canvas._ctx2d) canvas._ctx2d = make2dContext(canvas);
+          return canvas._ctx2d;
+        },
+      };
+      return canvas;
+    },
+  };
+  const env = {
+    document: {
+      createElement(tag) {
+        state.record.createdTags.push(tag);
+        if (tag === 'canvas') {
+          return {
+            tagName: 'CANVAS',
+            id: '',
+            width: 300,
+            height: 150,
+            getContext(type, attrs) {
+              state.record.getContextCalls.push({ type, attrs });
+              if (type === 'webgl2') return options.webgl2 === null ? null : gl;
+              return null;
+            },
+            addEventListener() {},
+            removeEventListener() {},
+            getBoundingClientRect() {
+              return { left: 0, top: 0, width: state.width, height: state.height };
+            },
+          };
+        }
+        return { tagName: String(tag).toUpperCase(), addEventListener() {}, removeEventListener() {} };
+      },
+      body: {
+        children: [],
+        appendChild(node) {
+          this.children.push(node);
+          node.parentNode = this;
+          state.record.appended.push(node && node.tagName ? node.tagName : 'node');
+          return node;
+        },
+      },
+    },
+    window: {
+      innerWidth: state.width,
+      innerHeight: state.height,
+      devicePixelRatio: state.dpr,
+      addEventListener() {},
+      removeEventListener() {},
+    },
+    performance: {
+      now() {
+        state.clock += 1;
+        return state.clock;
+      },
+    },
+    requestAnimationFrame(cb) {
+      state.record.rafCalls += 1;
+      const id = state.nextRafId;
+      state.nextRafId += 1;
+      state.raf.set(id, cb);
+      return id;
+    },
+    cancelAnimationFrame(id) {
+      state.record.cafCalls.push(id);
+      state.raf.delete(id);
+    },
+    globalThis: {},
+    realDocument,
+    fetch(url) {
+      state.record.fetchCalls.push(url);
+      return Promise.resolve({
+        ok: true,
+        arrayBuffer() {
+          return Promise.resolve(new Uint8Array([9, 8, 7]).buffer);
+        },
+      });
+    },
+  };
+  if (state.FontFaceCtor !== undefined) env.FontFace = state.FontFaceCtor;
+  function drainBrowserFrames(maxSteps = 20) {
+    const results = [];
+    let steps = 0;
+    while (state.raf.size > 0 && steps < maxSteps) {
+      const first = state.raf.entries().next().value;
+      const [id, cb] = first;
+      state.raf.delete(id);
+      steps += 1;
+      state.clock += 1;
+      results.push(cb(state.clock));
+    }
+    return { steps, results, remaining: state.raf.size };
+  }
+  return { env, state, record: state.record, gl, drainBrowserFrames };
+}
+
+const INSTANCE_ATTR_LOCATIONS = Object.freeze([
+  ['posSize', 1],
+  ['matLoc1', 2],
+  ['matLoc2', 3],
+  ['radius', 4],
+  ['color', 5],
+  ['params', 6],
+  ['extra', 7],
+  ['borderColor', 8],
+  ['clip', 9],
+  ['uv', 10],
+]);
+
+/** Decode every instanced draw recorded by the mock GL into plain instance field arrays. */
+export function decodeDrawInstances(gl, drawFilter = null) {
+  const draws = gl.state.draws.filter((d) => d.type === 'drawArraysInstanced' && (!drawFilter || drawFilter(d)));
+  return decodeDrawList(draws);
+}
+
+/** Decode instanced draws recorded at or after draw index `fromDraw` (for per-frame assertions). */
+export function decodeNewInstances(gl, fromDraw = 0) {
+  const draws = gl.state.draws.slice(fromDraw).filter((d) => d.type === 'drawArraysInstanced');
+  return decodeDrawList(draws);
+}
+
+/** Total instances submitted by instanced draws at or after draw index `fromDraw`. */
+export function countNewDrawInstances(gl, fromDraw = 0) {
+  let count = 0;
+  const draws = gl.state.draws.slice(fromDraw).filter((d) => d.type === 'drawArraysInstanced');
+  for (const draw of draws) count += draw.instances;
+  return count;
+}
+
+function decodeDrawList(draws) {
+  const out = [];
+  for (const draw of draws) {
+    for (let i = 0; i < draw.instances; i += 1) {
+      const entry = {};
+      for (const [name, location] of INSTANCE_ATTR_LOCATIONS) {
+        entry[name] = fetchInstancedAttribute(draw, location, i);
+      }
+      out.push(entry);
+    }
+  }
+  return out;
+}
+
+function bytesOfPixels(pixels) {
+  if (pixels instanceof Uint8Array) return pixels;
+  if (pixels instanceof ArrayBuffer) return new Uint8Array(pixels);
+  if (ArrayBuffer.isView(pixels)) return new Uint8Array(pixels.buffer, pixels.byteOffset, pixels.byteLength);
+  return null;
+}
+
+/**
+ * Replay the mock GL call log into simulated GPU texture memory per GL texture handle:
+ * texStorage2D allocates zeroed storage, texSubImage2D writes the uploaded bytes into it.
+ * Returns Map<handle, { handle, width, height, bytesPerPixel, internalFormat, memory, uploads }>.
+ */
+export function replayGpuTextures(gl) {
+  const textures = new Map();
+  const bindings = new Map();
+  let activeUnit = gl.TEXTURE0;
+  for (const call of gl.calls) {
+    const { method, args } = call;
+    if (method === 'activeTexture') {
+      activeUnit = args[0];
+    } else if (method === 'createTexture') {
+      textures.set(call.result, {
+        handle: call.result,
+        width: 0,
+        height: 0,
+        bytesPerPixel: 1,
+        internalFormat: 0,
+        memory: new Uint8Array(0),
+        uploads: 0,
+      });
+    } else if (method === 'bindTexture') {
+      if (args[0] === gl.TEXTURE_2D) {
+        if (args[1]) bindings.set(activeUnit, args[1]);
+        else bindings.delete(activeUnit);
+      }
+    } else if (method === 'deleteTexture') {
+      textures.delete(args[0]);
+    } else if (method === 'texStorage2D') {
+      const rec = textures.get(bindings.get(activeUnit));
+      if (!rec) continue;
+      const internalFormat = args[2];
+      const width = args[3];
+      const height = args[4];
+      const bpp = internalFormat === gl.RGBA8 ? 4 : (internalFormat === gl.RGBA32F ? 16 : 1);
+      rec.internalFormat = internalFormat;
+      rec.width = width;
+      rec.height = height;
+      rec.bytesPerPixel = bpp;
+      rec.memory = new Uint8Array(width * height * bpp);
+    } else if (method === 'texSubImage2D') {
+      const rec = textures.get(bindings.get(activeUnit));
+      if (!rec) continue;
+      const x = args[2];
+      const y = args[3];
+      const w = args[4];
+      const h = args[5];
+      const pixels = bytesOfPixels(args[8]);
+      if (!pixels || rec.width === 0 || rec.height === 0) continue;
+      const bpp = rec.bytesPerPixel;
+      const rowBytes = w * bpp;
+      for (let row = 0; row < h; row += 1) {
+        const srcStart = row * rowBytes;
+        const dstStart = ((y + row) * rec.width + x) * bpp;
+        if (srcStart + rowBytes > pixels.length || dstStart + rowBytes > rec.memory.length) break;
+        rec.memory.set(pixels.subarray(srcStart, srcStart + rowBytes), dstStart);
+      }
+      rec.uploads += 1;
+    }
+  }
+  return textures;
+}
+
+/** Read a tightly packed w*h (1 byte per pixel, r8) rect out of a simulated GPU texture memory. */
+export function readGpuR8Region(textureRecord, x, y, w, h) {
+  const out = new Uint8Array(w * h);
+  if (!textureRecord || textureRecord.bytesPerPixel !== 1) return out;
+  for (let row = 0; row < h; row += 1) {
+    const srcStart = (y + row) * textureRecord.width + x;
+    if (srcStart + w > textureRecord.memory.length) break;
+    out.set(textureRecord.memory.subarray(srcStart, srcStart + w), row * w);
+  }
+  return out;
+}
+
+/** Read a w*h (1 byte per pixel, r8) rect out of an atlas page CPU buffer. */
+export function readCpuR8Region(data, pageWidth, x, y, w, h) {
+  const out = new Uint8Array(w * h);
+  for (let row = 0; row < h; row += 1) {
+    const srcStart = (y + row) * pageWidth + x;
+    out.set(data.subarray(srcStart, srcStart + w), row * w);
+  }
+  return out;
+}
+
+export function countNonZeroBytes(bytes) {
+  let count = 0;
+  for (let i = 0; i < bytes.length; i += 1) if (bytes[i] !== 0) count += 1;
+  return count;
+}
+
+export function countRegionMismatches(a, b) {
+  let mismatches = 0;
+  const n = Math.min(a.length, b.length);
+  for (let i = 0; i < n; i += 1) if (a[i] !== b[i]) mismatches += 1;
+  return mismatches + Math.abs(a.length - b.length);
+}
+
+export function approx(actual, expected, eps = 1e-5) {
+  return Math.abs(actual - expected) <= eps;
+}
+
+export function colorMatches(color, expectedRgba, eps = 0.01) {
+  if (!Array.isArray(color) || color.length < 4) return false;
+  for (let i = 0; i < 4; i += 1) {
+    if (!approx(color[i], expectedRgba[i], eps)) return false;
+  }
+  return true;
+}
+
+export function assertClose(assert, actual, expected, eps = 1e-4, message = '') {
+  assert.ok(Number.isFinite(actual), `${message} expected finite number, got ${actual}`);
+  assert.ok(Math.abs(actual - expected) <= eps, `${message} expected ${actual} ~= ${expected} (eps ${eps})`);
+}

@@ -1,0 +1,138 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { readFileSync, readdirSync } from 'node:fs';
+import { dirname, join, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+import * as air from '../../src/air-webhost/index.mjs';
+
+const here = dirname(fileURLToPath(import.meta.url));
+const srcDir = resolve(here, '../../src/air-webhost');
+
+const expectedSrcFiles = [
+  'console.mjs',
+  'events.mjs',
+  'history.mjs',
+  'host.mjs',
+  'index.mjs',
+  'location.mjs',
+  'media.mjs',
+  'scripts.mjs',
+  'storage.mjs',
+  'timers.mjs',
+  'url.mjs',
+];
+
+const expectedExports = [
+  'createAirWebHost',
+  'parseUrl',
+  'resolveUrl',
+  'defaultBaseHref',
+  'VURLSearchParams',
+  'createLocation',
+  'createHistory',
+  'createMemoryStorage',
+  'resolveLocalStorage',
+  'resolveSessionStorage',
+  'createMediaTracker',
+  'createPlatformTimerQueue',
+  'createTimerService',
+  'createHostConsole',
+  'VCustomEvent',
+  'VErrorEvent',
+  'bindWindowEventTarget',
+  'collectScriptElements',
+  'createScriptRunner',
+  'decodeUtf8Bytes',
+  'detectModuleImportsExports',
+];
+
+function readAllSources() {
+  const names = readdirSync(srcDir).filter((f) => f.endsWith('.mjs')).sort();
+  return names.map((name) => ({ name, text: readFileSync(join(srcDir, name), 'utf8') }));
+}
+
+function stripCommentsAndStrings(text) {
+  return text
+    .replace(/\/\*[\s\S]*?\*\//g, '')
+    .replace(/\/\/[^\n]*/g, '')
+    .replace(/'(?:\\.|[^'\\\n])*'/g, "''")
+    .replace(/"(?:\\.|[^"\\\n])*"/g, '""')
+    .replace(/`(?:\\.|[^`\\])*`/g, '``');
+}
+
+test('air-webhost source and test files exist and are LF normalized', () => {
+  const names = readdirSync(srcDir).filter((f) => f.endsWith('.mjs')).sort();
+  assert.deepEqual(names, expectedSrcFiles);
+  for (const name of names) {
+    const text = readFileSync(join(srcDir, name), 'utf8');
+    assert.equal(text.includes('\r'), false, `${name} must use LF line endings`);
+    assert.ok(text.length > 0, `${name} must not be empty`);
+  }
+  const testNames = readdirSync(here).filter((f) => f.endsWith('.mjs')).sort();
+  assert.ok(testNames.length >= 4, `expected >=4 test modules, got ${testNames.length}`);
+  for (const name of testNames) {
+    const text = readFileSync(join(here, name), 'utf8');
+    assert.equal(text.includes('\r'), false, `test/${name} must use LF line endings`);
+  }
+});
+
+test('air-webhost sources stay browser-safe: zero node: imports, host globals or codegen', () => {
+  const forbidden = [
+    [/from\s+['"]node:/, 'node: import'],
+    [/import\s*\(\s*['"]node:/, 'dynamic node: import'],
+    [/\beval\s*\(/, 'eval call'],
+    [/new\s+Function\s*\(/, 'Function constructor'],
+    [/(?<![\w$.])import\s*\(/, 'dynamic import call'],
+    [/(?<![\w$.])window\s*[.[]/, 'bare window global'],
+    [/(?<![\w$.])document\s*[.[]/, 'bare document global'],
+    [/(?<![\w$.])navigator\s*[.[]/, 'bare navigator global'],
+    [/(?<![\w$.])performance\s*[.[]/, 'bare performance global'],
+    [/(?<![\w$.])localStorage\s*[.[]/, 'bare localStorage global'],
+    [/(?<![\w$.])console\s*[.[]/, 'bare console global'],
+    [/(?<![\w$.])setTimeout\s*\(/, 'bare setTimeout'],
+    [/(?<![\w$.])clearTimeout\s*\(/, 'bare clearTimeout'],
+    [/(?<![\w$.])setInterval\s*\(/, 'bare setInterval'],
+    [/(?<![\w$.])clearInterval\s*\(/, 'bare clearInterval'],
+    [/(?<![\w$.])requestAnimationFrame\s*\(/, 'bare requestAnimationFrame'],
+    [/(?<![\w$.])cancelAnimationFrame\s*\(/, 'bare cancelAnimationFrame'],
+    [/(?<![\w$.])matchMedia\s*\(/, 'bare matchMedia'],
+    [/\bHTMLElement\b/, 'HTMLElement'],
+    [/getComputedStyle/, 'getComputedStyle'],
+    [/elementFromPoint/, 'elementFromPoint'],
+    [/MutationObserver/, 'MutationObserver'],
+    [/customElements/, 'customElements'],
+    [/(?<![\w$.])AbortController\b/, 'AbortController'],
+    [/(?<![\w$.])AbortSignal\b/, 'AbortSignal'],
+    [/TextDecoder|TextEncoder/, 'text codec globals'],
+    [/(?<![\w$.])Date\s*[.[(]/, 'Date global'],
+    [/process\.exit/, 'process exit'],
+    [/playwright/, 'playwright'],
+  ];
+  const files = readAllSources();
+  assert.ok(files.length >= 10);
+  for (const { name, text } of files) {
+    assert.equal(/[A-Za-z]:[/\\]/.test(text), false, `${name} must not contain drive-letter or scheme literals`);
+    const code = stripCommentsAndStrings(text);
+    for (const [pattern, label] of forbidden) {
+      assert.equal(pattern.test(code), false, `${name} must not use ${label}`);
+    }
+    for (const match of text.matchAll(/from\s+['"](\.[^'"]+)['"]/g)) {
+      const spec = match[1];
+      const allowed = spec.startsWith('./')
+        || spec.startsWith('../air-vnode/')
+        || spec.startsWith('../air-contracts/')
+        || spec.startsWith('../air-style/');
+      assert.ok(allowed, `${name} has disallowed relative import ${spec}`);
+    }
+  }
+});
+
+test('air-webhost modules export the documented surface without host access on import', () => {
+  for (const name of expectedExports) {
+    assert.ok(name in air, `missing export ${name}`);
+  }
+  assert.equal(typeof air.createAirWebHost, 'function');
+  assert.equal(typeof air.detectModuleImportsExports, 'function');
+  assert.equal(typeof air.decodeUtf8Bytes, 'function');
+});

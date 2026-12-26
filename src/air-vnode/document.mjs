@@ -1,7 +1,16 @@
 /**
  * VirtualDocument：纯 JS 文档根 + 脏队列 + id 索引 + 查询入口。
- * 浏览器/wx 能力（布局、defaultView、帧调度）全部经注入字段 `_layoutProvider` /
- * `defaultView` / `_frameScheduler` / `_platform` 读取，本文件不访问任何宿主全局标识符。
+ * 浏览器/wx 能力（布局、defaultView、帧调度、canvas 后端）全部经注入字段
+ * `_layoutProvider` / `defaultView` / `_frameScheduler` / `_platform` / `_canvasBackend`
+ * 读取，本文件不访问任何宿主全局标识符。
+ *
+ * 文档面安全默认：hidden=false、visibilityState='visible'、fullscreenElement=null、
+ * fullscreenEnabled=true、hasFocus()=true、requestFullscreen()/exitFullscreen() 返回
+ * resolved Promise（exitFullscreen 同步清空 fullscreenElement）、fonts 为 Set-like 桩
+ * （add/delete/has/clear/forEach/size + ready/status/check/load，不触达宿主字体系统）。
+ * setCanvasBackend(backend) / options.canvasBackend 注入 canvas 后端钩子，契约见 nodes.mjs
+ * 的 installCanvasSurface 注释：getContext(canvasEl, kind, attrs) / toDataURL(canvasEl, type, quality)，
+ * 默认 null；无后端时 canvas.getContext 返回 null、canvas.toDataURL 返回 'data:,'。
  *
  * 脏批次契约（对应 air-contracts/vnode-contract.mjs 的 onDirtyBatch）：
  * - `_enqueueDirty` 用 Map<node, record> + 保序数组 O(1) 合并（首次出现顺序）；
@@ -19,11 +28,33 @@
  */
 import { DIRTY, mergeDirtyMask } from '../air-contracts/index.mjs';
 import { VNode, VElement, VText, VComment, VFragment, adoptInto } from './nodes.mjs';
-import { VEvent, EVENT_PHASE } from './events.mjs';
+import { VEvent, EVENT_PHASE, installEventHandlerProperties } from './events.mjs';
 import { queryAll, queryOne, collectElements, makeNodeList } from './query.mjs';
 import { parseHtmlFragment } from './html-parser.mjs';
 import { serializeNode } from './serialize.mjs';
 import { SVG_NS, compareTreeOrder } from './helpers.mjs';
+
+/** document.fonts 的纯 JS Set-like 桩（不访问宿主字体系统）。 */
+function createFontFaceSet() {
+  const faces = new Set();
+  const api = {
+    add(face) { faces.add(face); return api; },
+    delete(face) { return faces.delete(face); },
+    has(face) { return faces.has(face); },
+    clear() { faces.clear(); },
+    forEach(cb, thisArg) {
+      if (typeof cb !== 'function') throw new TypeError('fonts.forEach requires a function');
+      faces.forEach((face) => cb.call(thisArg, face, face, api));
+    },
+    get size() { return faces.size; },
+    [Symbol.iterator]() { return faces.values(); },
+    status: 'loaded',
+    ready: Promise.resolve(),
+    check() { return true; },
+    load() { return Promise.resolve([]); },
+  };
+  return api;
+}
 
 export class VirtualDocument extends VNode {
   constructor(defaultView = null, options = null) {
@@ -40,6 +71,12 @@ export class VirtualDocument extends VNode {
     this._platform = null;
     this._eventErrorHandler = null;
     this._layoutProvider = null;
+    this._canvasBackend = null;
+    this._hidden = false;
+    this._visibilityState = 'visible';
+    this.fonts = createFontFaceSet();
+    this.fullscreenElement = null;
+    this.fullscreenEnabled = true;
     this.defaultView = defaultView;
     this.activeElement = null;
     this.documentElement = null;
@@ -49,6 +86,7 @@ export class VirtualDocument extends VNode {
     if (options && typeof options === 'object') {
       if (options.frameScheduler) this._frameScheduler = options.frameScheduler;
       if (options.platform) this._platform = options.platform;
+      if (options.canvasBackend !== undefined) this.setCanvasBackend(options.canvasBackend);
     }
     // 骨架：html > head + body（建完后清空脏队列，初始骨架不计入脏批次）。
     const html = this.createElement('html');
@@ -358,6 +396,33 @@ export class VirtualDocument extends VNode {
     this._platform = platform || null;
     this._maybeScheduleDelivery();
   }
+  // ---- 文档可见性/全屏/焦点/字体/canvas 后端安全默认 ----
+  get hidden() { return this._hidden === true; }
+  set hidden(value) {
+    this._hidden = Boolean(value);
+    this._visibilityState = this._hidden ? 'hidden' : 'visible';
+  }
+  get visibilityState() { return this._visibilityState; }
+  set visibilityState(value) {
+    const state = String(value);
+    this._visibilityState = state || 'visible';
+    this._hidden = this._visibilityState === 'hidden';
+  }
+  hasFocus() { return true; }
+  exitFullscreen() {
+    this.fullscreenElement = null;
+    return Promise.resolve();
+  }
+  requestFullscreen() { return Promise.resolve(); }
+  /**
+   * 注入 canvas 后端钩子（契约见 nodes.mjs installCanvasSurface 注释）。
+   * backend 为 null/undefined/非对象时清空为 null；返回当前后端。
+   */
+  setCanvasBackend(backend) {
+    this._canvasBackend = backend && (typeof backend === 'object' || typeof backend === 'function')
+      ? backend : null;
+    return this._canvasBackend;
+  }
   setEventListenerErrorHandler(fn) {
     this._eventErrorHandler = typeof fn === 'function' ? fn : null;
   }
@@ -392,6 +457,8 @@ export class VirtualDocument extends VNode {
   // ---- 序列化到字符串（body 视角的便捷别名）----
   serialize() { return this.toHTML(); }
 }
+
+installEventHandlerProperties(VirtualDocument.prototype);
 
 export function createVirtualDocument(defaultView = null, options = null) {
   return new VirtualDocument(defaultView, options);

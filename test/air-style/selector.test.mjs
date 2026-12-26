@@ -5,15 +5,17 @@ import {
   SelectorError,
   compareSpecificity,
   getAttribute,
+  matchPseudoElementSelector,
   matchSelector,
   matchSelectorAst,
   matches,
+  normalizePseudoElement,
   parseSelectorList,
   resolvePseudoStates,
   specificityOf,
   specificityToString,
 } from '../../src/air-style/selector.mjs';
-import { append, el, textNode } from './helpers.mjs';
+import { append, doc, el, textNode } from './helpers.mjs';
 
 test('parseSelectorList parses type/universal/id/class/attribute/combinator AST', () => {
   const ast = parseSelectorList('div#app.card[data-x="1" i] > span, *[hidden] + p');
@@ -226,10 +228,81 @@ test(':not(simple list) and its specificity', () => {
 });
 
 test('parse errors throw SelectorError', () => {
-  const bad = ['', '   ', 'div >', '> div', 'div,,span', 'div..a', ':unknown', '::before', '[a', '[a=]', '[a==b]', ':nth-child(2x)', ':nth-child()', ':not()', 'div ~ ~ p', 'div +', 'a:not(.b'];
+  const bad = ['', '   ', 'div >', '> div', 'div,,span', 'div..a', ':unknown', '::', 'div::before > span', 'div::after.foo', ':before()', '[a', '[a=]', '[a==b]', ':nth-child(2x)', ':nth-child()', ':not()', 'div ~ ~ p', 'div +', 'a:not(.b'];
   for (const text of bad) {
     assert.throws(() => parseSelectorList(text), SelectorError, `expected SelectorError for ${JSON.stringify(text)}`);
   }
+});
+
+test('pseudo-element selectors parse without throwing and keep sibling selectors', () => {
+  const ast = parseSelectorList('*, *::before, *::after');
+  assert.equal(ast.selectors.length, 3);
+  assert.equal(ast.selectors[0].pseudoElement, null);
+  assert.equal(ast.selectors[0].parts[0].simples[0].kind, 'universal');
+  assert.equal(ast.selectors[1].pseudoElement, '::before');
+  assert.equal(ast.selectors[2].pseudoElement, '::after');
+  assert.deepEqual(ast.selectors[1].specificity, [0, 0, 1]);
+  assert.equal(ast.selectors[1].parts[0].simples.length, 1);
+
+  const legacy = parseSelectorList('p:before, p:after, div::placeholder, span::part(label)');
+  assert.deepEqual(
+    legacy.selectors.map((s) => s.pseudoElement),
+    ['::before', '::after', '::placeholder', '::part(label)'],
+  );
+  const vendor = parseSelectorList('input::-webkit-input-placeholder, input::-moz-placeholder');
+  assert.deepEqual(vendor.selectors.map((s) => s.pseudoElement), ['::-webkit-input-placeholder', '::-moz-placeholder']);
+  assert.deepEqual(specificityOf('div::before'), [0, 0, 2]);
+  assert.deepEqual(specificityOf(':hover::after'), [0, 1, 1]);
+  assert.deepEqual(specificityOf('p::before, p'), [0, 0, 2]);
+  assert.equal(normalizePseudoElement('BEFORE'), '::before');
+  assert.equal(normalizePseudoElement(':after'), '::after');
+  assert.equal(normalizePseudoElement('::part( label )'), '::part(label)');
+  assert.equal(normalizePseudoElement('::'), null);
+  assert.equal(normalizePseudoElement(''), null);
+});
+
+test('element matching ignores pseudo-element selectors while pseudo matching targets origin', () => {
+  const node = el('div', { className: 'card' });
+  const list = parseSelectorList('*, *::before, *::after');
+  const elementMatch = matchSelector(list, node);
+  assert.equal(elementMatch.matched, true);
+  assert.deepEqual(elementMatch.specificity, [0, 0, 0]);
+  assert.equal(matches(node, '::before'), false);
+  assert.equal(matches(node, 'div::after'), false);
+  assert.equal(matches(node, 'div, div::before'), true);
+
+  const before = matchPseudoElementSelector(list, node, '::before');
+  assert.equal(before.matched, true);
+  assert.deepEqual(before.specificity, [0, 0, 1]);
+  assert.equal(matchPseudoElementSelector(list, node, ':after').matched, true);
+  assert.equal(matchPseudoElementSelector(list, node, '::placeholder').matched, false);
+
+  const rule = parseSelectorList('p::before, .card:before');
+  assert.equal(matchPseudoElementSelector(rule, node, '::before').matched, true);
+  assert.deepEqual(matchPseudoElementSelector(rule, node, '::before').specificity, [0, 1, 1]);
+  assert.equal(matchPseudoElementSelector(rule, node, '::after').matched, false);
+  assert.equal(matchPseudoElementSelector(rule, node, '::bogus(').matched, false);
+});
+
+test(':root matches the top-level element only', () => {
+  const html = el('html');
+  const body = el('body');
+  const section = el('section');
+  append(html, body);
+  append(body, section);
+  const root = doc([html]);
+  assert.equal(matches(html, ':root'), true);
+  assert.equal(matches(body, ':root'), false);
+  assert.equal(matches(section, ':root'), false);
+  assert.equal(matches(html, ':root > body'), false);
+  assert.equal(matches(html, 'html:root'), true);
+  assert.equal(matches(body, 'html :root'), false);
+  assert.equal(matches(el('div'), ':root'), true);
+  const standalone = el('main');
+  append(root, standalone);
+  assert.equal(matches(standalone, ':root'), false);
+  assert.equal(parseSelectorList(':root').selectors[0].specificity[0], 0);
+  assert.equal(parseSelectorList(':root').selectors[0].specificity[1], 1);
 });
 
 test('matches accepts string or AST and selector lists are OR', () => {

@@ -30,11 +30,15 @@ const expectedExports = [
   'parseSelectorList',
   'parseColor',
   'parseLength',
+  'evaluateCalc',
+  'resolveCalcLength',
   'expandShorthand',
   'resolveVars',
   'parseTransform',
   'compareSpecificity',
   'matchSelectorAst',
+  'matchPseudoElementSelector',
+  'normalizePseudoElement',
   'matches',
 ];
 
