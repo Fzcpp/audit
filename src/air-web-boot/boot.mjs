@@ -16,14 +16,19 @@
  *      boxes once the assembly lays out (viewport root fallback before that).
  *   5. Create air-webhost `createAirWebHost({ doc, env, platform, viewport, baseUrl })` so the
  *      game sees virtual window/document globals, timers, location/history and DOM events.
- *   6. Collect `<style>` texts and `<link rel="stylesheet">` sheets in document order, fetch the
- *      external CSS with the injected loader and feed the combined list to the assembly.
+ *   6. Prefetch the initial document's external `<link rel="stylesheet">` texts with the injected
+ *      loader before game scripts run (browser parity: pending stylesheets block scripts and the
+ *      initial layout needs the page CSS). The cache is keyed by resolved URL; scripts still run
+ *      before the final CSS list is collected so script-added/mutated styles participate.
  *   7. Run scripts through webhost `runScripts`: classic inline/external scripts in document
  *      order, then deferred module scripts, then DOMContentLoaded on the document and load on
  *      the window. External scripts are fetched relative to the document base with the injected
  *      loader. Script failures are recorded; by default (`scriptErrors: 'throw'`) init fails
  *      closed with SCRIPT_LOAD_FAILED / SCRIPT_ERROR (`allowScriptErrors: true` / `'record'`
  *      keeps the boot alive with errors recorded).
+ *   7b. Collect `<style>` texts and `<link rel="stylesheet">` sheets in document order after
+ *      scripts (reusing the prefetched texts for unchanged external URLs, fetching new ones) and
+ *      feed the combined list to the assembly.
  *   8. Resolve the pipeline mode: explicit `options.mode` (`dom-ui`, `canvas2d`, `webgl2-3d`)
  *      or `'auto'` detection from the canvas backend (webgl2 passthrough -> webgl2-3d, any
  *      canvas / 2D context -> canvas2d, otherwise dom-ui).
@@ -41,25 +46,38 @@
  *      object, `false`/`enabled:false` opts out) creates `air-audio` `createAudioShim()` and
  *      installs its `AudioContext` / `webkitAudioContext` globals on the webhost virtual window
  *      before game scripts run; `dispose()` closes contexts and uninstalls the globals.
+ *  14b. Initial layout + resize notification (canvas2d / webgl2-3d, `options.notifyResizeOnInit`
+ *      not `false`): run the layout engine once over the assembly document so the layout
+ *      feedback provider reports real boxes, then dispatch a `resize` event on the virtual
+ *      window (listeners + `onresize`). Scripts that sized their canvas from `clientWidth`
+ *      before the assembly existed re-size it to the viewport here; `boot.initialLayout` /
+ *      diagnostics `initialLayout` record `{ mode, layoutRan, resizeNotified }`.
  *
  * Pipeline modes (frame ordering in `render(timestamp)`):
  *   - dom-ui: drain queued game rAF/timers -> `assembly.renderFrame(timestamp)`. The AIR1
  *     assembly is the UI renderer for the original DOM page (renderer clears to background).
  *   - canvas2d: drain queued game rAF/timers -> presenter upload of the main game canvas
- *     (dirty-version driven) -> `assembly.renderFrame(timestamp)`. Inside the assembly frame,
- *     the renderer beginFrame is wrapped: the original beginFrame clears the buffer, then the
- *     upload/present hook draws the game canvas texture underneath, then the AIR1 renderer
- *     draws the remaining DOM UI overlays on top. The draw hook is `options.present(ctx)`,
- *     `options.drawGameTexture` via `presenter.draw({ drawFn, ... })`, a renderer
- *     `drawTextureQuad`/`compositeLayer`, or the presenter's built-in GL textured-quad draw
- *     `presenter.draw(presentCtx)` when the presenter exposes built-in draw capability
+ *     (dirty-version driven) -> `assembly.renderFrame(timestamp)`. Inside the assembly frame the
+ *     renderer `drawPlan` is wrapped: when the draw view carries render-plan items, the plan is
+ *     split at the leading root (`html`/`body`) element prefix so the root page background is
+ *     drawn first, the game canvas texture is presented over it, and the remaining DOM UI items
+ *     draw on top (matching the original `<canvas>` child paint order); a root-only plan draws
+ *     its root prefix, presents, and skips the empty suffix; without a root prefix the texture
+ *     presents right after the clear, before the UI draw. The draw hook is
+ *     `options.present(ctx)`, `options.drawGameTexture` via `presenter.draw({ drawFn, ... })`, a
+ *     renderer `drawTextureQuad`/`compositeLayer`, or the presenter's built-in GL textured-quad
+ *     draw `presenter.draw(presentCtx)` when the presenter exposes built-in draw capability
  *     (`drawBuiltIn`/`drawQuad`/`present`) and a shared GL context exists; without any of these
  *     (no presenter, no GL, not ready, or a custom presenter without built-in draw) the present
- *     step is reported as skipped in frame diagnostics.
+ *     step is reported as skipped in frame diagnostics. Renderers without a `drawPlan` method
+ *     fall back to presenting inside the wrapped `beginFrame` after the clear.
  *   - webgl2-3d: game and AIR1 share the host WebGL2 context (`getSharedWebGLContext()` /
- *     `canvasBackend` passthrough). `start()`/`render()` drive the assembly overlay with
- *     `clear: false` injected into `renderer.beginFrame` (unless `options.clearOnWebGL2: true`),
- *     so the game's 3D frame is preserved under the DOM UI overlay.
+ *     `canvasBackend` passthrough). The shared native context's texture-source upload methods
+ *     (`texImage2D` / `texSubImage2D` / `texImage3D` / `texSubImage3D`) are wrapped so virtual
+ *     canvas sources (`VElement`) are swapped for their canvas-backend host backing canvas;
+ *     `start()`/`render()` drive the assembly overlay with `clear: false` injected into
+ *     `renderer.beginFrame` (unless `options.clearOnWebGL2: true`), so the game's 3D frame is
+ *     preserved under the DOM UI overlay.
  *
  * VirtualDocument vs assembly document: the running game scripts keep mutating the webhost
  * `doc` after init while `createAir1RuntimeAssembly` renders its own VirtualDocument built
@@ -82,7 +100,9 @@
  * getter so runtime, renderer and layout track `boot.viewport`; on host resize the screen
  * canvas is resized, stale layout boxes are invalidated, and one synchronous assembly layout
  * pass runs before `webhost.resize()` fires game resize listeners so they observe fresh
- * geometry.
+ * geometry. At init, canvas pipeline modes run one direct layout pass and notify the virtual
+ * window of a resize (step 14b) so game scripts that sized their canvases before the assembly
+ * existed re-read the real viewport-sized layout boxes.
  *
  * Host canvas and WebGL2 context: `applyScreenCanvasSizing()` sizes the host screen canvas
  * backing store to `round(viewport.width * dpr)` x `round(viewport.height * dpr)` and pins
@@ -99,10 +119,12 @@
  * layout; `canvas2d` frames do the same whenever the game rAF ran or a new canvas texture
  * uploaded. When the assembly runtime does not expose `markRenderOnlyDirty()`, the previous
  * STYLE-only root dirty mark (`runtime.handleDirty` with `DIRTY.STYLE` and no mask widening) is
- * used as the fallback. Inside the wrapped renderer.beginFrame the canvas2d present hook runs
- * after the clear; its GL state changes are isolated by invalidating the renderer's per-frame
- * state caches so drawPlan re-applies viewport/blend/caps/VAO/program/uniforms/textures before
- * the UI draw (and endFrame restores the pre-frame context snapshot).
+ * used as the fallback. Inside the wrapped drawPlan the canvas2d present hook runs between the
+ * root-prefix draw and the remaining UI draw; its GL state changes are isolated by invalidating
+ * the renderer's per-frame state caches so the next drawPlan re-applies
+ * viewport/blend/caps/VAO/program/uniforms/textures (and endFrame restores the pre-frame
+ * context snapshot). Host font registration + shared-context `texImage*` source unwrapping are
+ * recorded in diagnostics (`glSourceUnwrap`).
  *
  * Pure JS: zero Node imports, no ambient host globals (window/document/fetch/globalThis are
  * reached only through the injected env/options/deps), no eval / Function constructor.
@@ -139,6 +161,8 @@ import {
 } from './resources.mjs';
 import { createLayoutFeedback } from './layout.mjs';
 import { createDocumentSync } from './doc-sync.mjs';
+import { installGlSourceUnwrap } from './gl-sources.mjs';
+import { collectRootNodeIds, planPresentSplit, sliceDrawPlanView } from './present-split.mjs';
 import {
   createFrameQueue,
   createBootPlatform,
@@ -458,6 +482,8 @@ export function createAirGameBoot(input = {}) {
   let presentError = null;
   let presentSuspended = 0;
   let sharedGlState = { attempted: false, gl: null, error: null };
+  let glSourceUnwrap = null;
+  let initialLayoutInfo = null;
   let hostCreationOptions = null;
   let hostFactory = null;
   let viewport = { ...DEFAULT_BOOT_VIEWPORT };
@@ -524,6 +550,8 @@ export function createAirGameBoot(input = {}) {
     lastComposite: null,
     initError: null,
     gl: null,
+    glSourceUnwrap: null,
+    initialLayout: null,
   };
 
   function pushError(entry) {
@@ -679,6 +707,14 @@ export function createAirGameBoot(input = {}) {
       if (!gl || (typeof gl !== 'object' && typeof gl !== 'function')) {
         throw new Error('WebGL2 context is unavailable from the host platform');
       }
+      if (backend && typeof backend.getHostCanvas === 'function') {
+        try {
+          glSourceUnwrap = installGlSourceUnwrap(gl, backend);
+          boot.glSourceUnwrap = glSourceUnwrap;
+        } catch (err) {
+          pushError({ phase: 'gl-source-unwrap', message: errorMessage(err) });
+        }
+      }
       sharedGlState.gl = gl;
       return gl;
     } catch (err) {
@@ -703,6 +739,13 @@ export function createAirGameBoot(input = {}) {
     try {
       if (record.wrappedBegin && record.renderer && record.renderer.beginFrame === record.wrappedBegin) {
         record.renderer.beginFrame = record.originalBegin;
+      }
+    } catch {
+      // Best-effort restore.
+    }
+    try {
+      if (record.wrappedDrawPlan && record.renderer && record.renderer.drawPlan === record.wrappedDrawPlan) {
+        record.renderer.drawPlan = record.originalDrawPlan;
       }
     } catch {
       // Best-effort restore.
@@ -909,32 +952,86 @@ export function createAirGameBoot(input = {}) {
     const renderer = handle && handle.renderer;
     if (!renderer || typeof renderer.beginFrame !== 'function') return;
     if (!clearColor && !noClear && !needsPresent) return;
-    rendererHookRecord = { renderer, originalBegin: renderer.beginFrame, wrappedBegin: null };
+    rendererHookRecord = {
+      renderer,
+      originalBegin: renderer.beginFrame,
+      wrappedBegin: null,
+      originalDrawPlan: typeof renderer.drawPlan === 'function' ? renderer.drawPlan : null,
+      wrappedDrawPlan: null,
+    };
+
+    // Present the game canvas texture and isolate the renderer's per-frame GL state caches. The
+    // presenter may bind its own program/VAO/uniforms; resetting the caches makes the next
+    // drawPlan re-apply viewport/blend/caps/VAO/program/uniforms/textures (endFrame restores the
+    // pre-frame context snapshot).
+    function presentWithIsolation(timestamp) {
+      try {
+        presentInsideFrame(timestamp);
+      } catch (err) {
+        presentError = err;
+        stats.presentErrors += 1;
+      } finally {
+        resetRendererFrameCaches(renderer);
+      }
+    }
+
     const original = renderer.beginFrame;
     const wrapped = function beginFrameWithBootPipeline(frameOptions) {
       const frameInput = frameOptions && typeof frameOptions === 'object' ? frameOptions : {};
       const merged = { ...frameInput };
       if (noClear) merged.clear = false;
       if (clearColor) merged.color = clearColor;
-      const out = original.call(this, merged);
-      if (needsPresent && presentSuspended === 0) {
-        try {
-          presentInsideFrame(frameInput.timestamp);
-        } catch (err) {
-          presentError = err;
-          stats.presentErrors += 1;
-        } finally {
-          // GL state isolation: the present hook may bind its own VAO/program, blend mode or
-          // uniforms. Invalidate the renderer's per-frame state caches so drawPlan re-applies
-          // viewport/blend/caps/VAO/program/uniforms/textures before drawing the AIR1 UI overlay;
-          // endFrame restores the pre-frame context snapshot captured before the hook ran.
-          resetRendererFrameCaches(renderer);
-        }
-      }
-      return out;
+      return original.call(this, merged);
     };
     renderer.beginFrame = wrapped;
     rendererHookRecord.wrappedBegin = wrapped;
+
+    if (!needsPresent) return;
+    const originalDrawPlan = rendererHookRecord.originalDrawPlan;
+    if (typeof originalDrawPlan !== 'function') {
+      // Renderer without drawPlan: fall back to presenting right after the clear.
+      const fallbackWrapped = function beginFrameWithBootPresent(frameOptions) {
+        const frameInput = frameOptions && typeof frameOptions === 'object' ? frameOptions : {};
+        const merged = { ...frameInput };
+        if (noClear) merged.clear = false;
+        if (clearColor) merged.color = clearColor;
+        const out = original.call(this, merged);
+        if (presentSuspended === 0) presentWithIsolation(frameInput.timestamp);
+        return out;
+      };
+      renderer.beginFrame = fallbackWrapped;
+      rendererHookRecord.wrappedBegin = fallbackWrapped;
+      return;
+    }
+    // Paint order: root html/body backgrounds -> game canvas texture -> remaining DOM UI.
+    // Rendering the game texture under the whole plan lets the opaque body background cover it;
+    // split the draw at the root-element prefix so the canvas shows above the page backdrop and
+    // beneath the UI overlay (matching the original <canvas> child paint order). A root-only
+    // plan (`prefix === total`) still draws its root prefix before present and skips the empty
+    // suffix; only a plan without a root prefix presents before the whole plan.
+    const wrappedDrawPlan = function drawPlanWithBootPresent(planArg, packedArg, ctxArg) {
+      if (presentSuspended !== 0) return originalDrawPlan.call(this, planArg, packedArg, ctxArg);
+      let timestamp;
+      if (ctxArg && typeof ctxArg === 'object' && typeof ctxArg.timestamp === 'number' && Number.isFinite(ctxArg.timestamp)) {
+        timestamp = ctxArg.timestamp;
+      } else if (planArg && typeof planArg === 'object' && typeof planArg.timestamp === 'number' && Number.isFinite(planArg.timestamp)) {
+        timestamp = planArg.timestamp;
+      }
+      const rootIds = collectRootNodeIds(handle ? handle.doc : null);
+      const split = rootIds.size > 0 ? planPresentSplit(planArg, rootIds) : null;
+      if (split) {
+        const prefix = sliceDrawPlanView(planArg, packedArg, 0, split.prefix);
+        const prefixResult = originalDrawPlan.call(this, prefix.plan, prefix.packed, ctxArg);
+        presentWithIsolation(timestamp);
+        if (split.prefix >= split.total) return prefixResult;
+        const suffix = sliceDrawPlanView(planArg, packedArg, split.prefix, split.total);
+        return originalDrawPlan.call(this, suffix.plan, suffix.packed, ctxArg);
+      }
+      presentWithIsolation(timestamp);
+      return originalDrawPlan.call(this, planArg, packedArg, ctxArg);
+    };
+    renderer.drawPlan = wrappedDrawPlan;
+    rendererHookRecord.wrappedDrawPlan = wrappedDrawPlan;
   }
 
   function resolveMainCanvas() {
@@ -1149,6 +1246,146 @@ export function createAirGameBoot(input = {}) {
     } finally {
       presentSuspended -= 1;
     }
+  }
+
+  // Initial layout pass for canvas pipeline modes (M558): scripts running during init see
+  // `canvas.clientWidth === 0` because the AIR1 assembly only lays out on the first rendered
+  // frame, so a top-level `resize()` sizes the game canvas backing to 1x1. Run the layout
+  // engine once directly (style resolution + layout boxes captured by the layout feedback
+  // provider, no runtime frame / GL work) so the immediate resize notification below lets the
+  // game's resize handler observe the real viewport-sized layout boxes and size its canvas.
+  function runInitialLayout() {
+    if (!handle || disposed) return false;
+    if (handle.imageState === 'pending' || handle.imageState === 'failed') return false;
+    if (handle.fontState === 'pending' || handle.fontState === 'failed') return false;
+    const engine = handle.layoutEngine;
+    if (!engine || typeof engine.layoutTree !== 'function') return false;
+    const vp = currentAssemblyViewport();
+    const timestamp = nowMs();
+    const resolver = handle.styleResolver && typeof handle.styleResolver === 'object' ? handle.styleResolver : null;
+    const resolveOptions = { viewport: vp, timestamp };
+    const styleCache = new Map();
+    const resolveResolverRecord = (node) => {
+      if (!resolver || typeof resolver.resolveNode !== 'function') return null;
+      try {
+        const record = resolver.resolveNode(node, resolveOptions);
+        return record === undefined ? null : record;
+      } catch {
+        return null;
+      }
+    };
+    const getStyleRecord = (node) => {
+      if (!node || typeof node !== 'object') return null;
+      if (styleCache.has(node)) return styleCache.get(node);
+      let record = resolveResolverRecord(node);
+      if ((record === null || record === undefined) && node.styleRecord !== undefined && node.styleRecord !== null) {
+        record = node.styleRecord;
+      }
+      if (record === null || record === undefined) {
+        let parent = node.parentNode && typeof node.parentNode === 'object' ? node.parentNode : null;
+        let guard = 0;
+        while (parent && guard < 64) {
+          if (parent.nodeType === 1) {
+            record = resolveResolverRecord(parent);
+            if ((record === null || record === undefined) && parent.styleRecord !== undefined && parent.styleRecord !== null) {
+              record = parent.styleRecord;
+            }
+            break;
+          }
+          parent = parent.parentNode && typeof parent.parentNode === 'object' ? parent.parentNode : null;
+          guard += 1;
+        }
+      }
+      const out = record === undefined ? null : record;
+      styleCache.set(node, out);
+      return out;
+    };
+    const fontEngine = handle && handle.fontEngine && typeof handle.fontEngine === 'object' ? handle.fontEngine : null;
+    const measureTextRun = (input) => {
+      const inp = input && typeof input === 'object' ? input : {};
+      const text = typeof inp.text === 'string' ? inp.text : '';
+      const style = inp.style && typeof inp.style === 'object' ? inp.style : {};
+      if (fontEngine && typeof fontEngine.measureText === 'function') {
+        try {
+          const measured = fontEngine.measureText(text, style, inp);
+          if (measured && typeof measured === 'object') {
+            const width = Number.isFinite(measured.width) ? Math.max(0, measured.width) : 0;
+            const height = Number.isFinite(measured.height) ? Math.max(0, measured.height) : 0;
+            const lines = Array.isArray(measured.lines) ? measured.lines : null;
+            return lines ? { width, height, lines } : { width, height };
+          }
+        } catch {
+          // Fall through to the deterministic size-based estimate.
+        }
+      }
+      const fontSize = Number.isFinite(style.fontSize) && style.fontSize > 0 ? style.fontSize : 16;
+      return { width: text.length * fontSize * 0.5, height: fontSize * 1.2 };
+    };
+    if (layoutFeedback && typeof layoutFeedback.invalidateBoxes === 'function') {
+      try {
+        layoutFeedback.invalidateBoxes();
+      } catch {
+        // Fresh capture below still replaces the snapshot.
+      }
+    }
+    syncLiveDocument();
+    const rootNode = handle.root || (handle.doc && handle.doc.documentElement) || null;
+    if (!rootNode) return false;
+    try {
+      const result = engine.layoutTree(rootNode, {
+        viewport: { width: vp.width, height: vp.height, dpr: vp.dpr },
+        timestamp,
+        getStyleRecord,
+        measureTextRun,
+      });
+      return !!(result && result.nodes);
+    } catch (err) {
+      pushError({ phase: 'initial-layout', message: errorMessage(err) });
+      return false;
+    }
+  }
+
+  // Notify the virtual window of a resize after the initial layout so game resize listeners run
+  // with fresh layout boxes (webhost.resize() no-ops when the viewport value is unchanged, so
+  // dispatch the event directly on the virtual window / onresize handler like host resize does).
+  function notifyInitialResize() {
+    if (options.notifyResizeOnInit === false) return false;
+    const win = webhost && webhost.window && typeof webhost.window === 'object' ? webhost.window : null;
+    if (!win) return false;
+    let event = null;
+    if (typeof win.Event === 'function') {
+      try {
+        event = new win.Event('resize', { bubbles: false, cancelable: false });
+      } catch {
+        event = null;
+      }
+    }
+    if (!event || typeof event !== 'object' || event.type !== 'resize') {
+      event = {
+        type: 'resize',
+        bubbles: false,
+        cancelable: false,
+        defaultPrevented: false,
+        preventDefault() {},
+        stopPropagation() {},
+        stopImmediatePropagation() {},
+      };
+    }
+    if (typeof win.dispatchEvent === 'function') {
+      try {
+        win.dispatchEvent(event);
+      } catch (err) {
+        pushError({ phase: 'initial-resize', message: errorMessage(err) });
+      }
+    }
+    if (typeof win.onresize === 'function') {
+      try {
+        win.onresize.call(win, event);
+      } catch (err) {
+        pushError({ phase: 'initial-resize', message: errorMessage(err) });
+      }
+    }
+    return true;
   }
 
   function render(timestamp) {
@@ -1500,6 +1737,25 @@ export function createAirGameBoot(input = {}) {
       boot.audioInstalled = true;
     }
 
+    // 7c. External stylesheet prefetch: in a real browser pending stylesheets block script
+    //     execution, and the initial layout pass must see the page CSS. Fetch external
+    //     stylesheets already present in the initial document before running game scripts;
+    //     the post-script collection below reuses this cache for unchanged URLs and still
+    //     fetches script-added/mutated styles in document order.
+    const prefetchedCss = new Map();
+    for (const source of collectCssSources(doc, baseUrlResolved)) {
+      if (source.kind !== 'external' || !source.url || prefetchedCss.has(source.url)) continue;
+      try {
+        const text = await loader.fetchText(source.url);
+        checkDisposed('css-prefetch');
+        prefetchedCss.set(source.url, { ok: true, text });
+      } catch (err) {
+        if (isAirWebBootError(err)) throw err;
+        prefetchedCss.set(source.url, { ok: false, error: err });
+      }
+    }
+    checkDisposed('css-prefetch');
+
     // 8. Script execution (classic inline/external then deferred module, then lifecycle events)
     const scriptErrorsMode = cfg.scriptErrorsMode;
     try {
@@ -1565,14 +1821,22 @@ export function createAirGameBoot(input = {}) {
         continue;
       }
       let text;
-      try {
-        text = await loader.fetchText(source.url);
-      } catch (err) {
-        if (isAirWebBootError(err)) throw err;
-        throw airWebBootError(CODES.CSS_LOAD_FAILED, `air-web-boot: failed to load stylesheet ${source.url}: ${errorMessage(err)}`, { url: source.url, href: source.href, cause: err });
+      const cachedCss = prefetchedCss.get(source.url);
+      if (cachedCss && cachedCss.ok) {
+        text = cachedCss.text;
+      } else if (cachedCss && !cachedCss.ok) {
+        const cause = cachedCss.error;
+        throw airWebBootError(CODES.CSS_LOAD_FAILED, `air-web-boot: failed to load stylesheet ${source.url}: ${errorMessage(cause)}`, { url: source.url, href: source.href, cause });
+      } else {
+        try {
+          text = await loader.fetchText(source.url);
+        } catch (err) {
+          if (isAirWebBootError(err)) throw err;
+          throw airWebBootError(CODES.CSS_LOAD_FAILED, `air-web-boot: failed to load stylesheet ${source.url}: ${errorMessage(err)}`, { url: source.url, href: source.href, cause: err });
+        }
+        checkDisposed('css');
       }
-      checkDisposed('css');
-      cssSources.push({ kind: 'external', index: source.index, href: source.href, url: source.url, media: source.media, length: text.length });
+      cssSources.push({ kind: 'external', index: source.index, href: source.href, url: source.url, media: source.media, length: text.length, prefetched: Boolean(cachedCss && cachedCss.ok) });
       if (text.trim() !== '') cssTexts.push(text);
     }
     for (const extra of cfg.cssTexts) {
@@ -1744,6 +2008,30 @@ export function createAirGameBoot(input = {}) {
 
     // 14. Renderer hooks (presentation inside the cleared frame for canvas2d, no-clear for webgl2)
     installRendererHooks();
+
+    // 14b. Initial layout + resize notification for canvas pipeline modes (M558): scripts that
+    //      ran before the assembly existed sized their canvases from clientWidth=0 (1x1 backing)
+    //      and only re-size from a window resize event. Lay out once, then notify resize while
+    //      layout boxes report the real viewport so the game canvas matches the viewport.
+    if ((resolvedMode === 'canvas2d' || resolvedMode === 'webgl2-3d') && options.notifyResizeOnInit !== false) {
+      const layoutRan = runInitialLayout();
+      checkDisposed('initial-layout');
+      const resizeNotified = notifyInitialResize();
+      initialLayoutInfo = {
+        mode: resolvedMode,
+        layoutRan,
+        resizeNotified,
+      };
+      boot.initialLayout = { ...initialLayoutInfo };
+      checkDisposed('initial-resize');
+    } else {
+      initialLayoutInfo = {
+        mode: resolvedMode,
+        layoutRan: false,
+        resizeNotified: false,
+      };
+      boot.initialLayout = { ...initialLayoutInfo };
+    }
 
     // 15. Host resize feedback -> virtual window resize event + cached viewport
     if (typeof host.onResize === 'function') {
@@ -1999,6 +2287,12 @@ export function createAirGameBoot(input = {}) {
         : null,
       screenCanvas: boot.screenCanvasSize ? { ...boot.screenCanvasSize } : null,
       modeSwitches: stats.modeSwitches,
+      initialLayout: initialLayoutInfo ? { ...initialLayoutInfo } : null,
+      glSourceUnwrap: glSourceUnwrap ? {
+        installed: glSourceUnwrap.installed === true,
+        methods: Array.isArray(glSourceUnwrap.methods) ? glSourceUnwrap.methods.slice() : [],
+        stats: glSourceUnwrap.stats ? { ...glSourceUnwrap.stats } : null,
+      } : null,
       lastFrame: boot.lastFrame ? { ...boot.lastFrame } : null,
     };
   }

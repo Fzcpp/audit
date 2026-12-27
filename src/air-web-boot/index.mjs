@@ -14,4 +14,6 @@ export {
   isAirWebBootError,
 } from './errors.mjs';
 export { createAirGameBoot, AIR_WEB_BOOT_MODES } from './boot.mjs';
+export { GL_SOURCE_UPLOAD_METHODS, glSourceArgIndex, installGlSourceUnwrap, resolveGlUploadSource } from './gl-sources.mjs';
+export { collectRootNodeIds, planPresentSplit, rootBackgroundPrefixCount, sliceDrawPlanView } from './present-split.mjs';
 export { default } from './boot.mjs';

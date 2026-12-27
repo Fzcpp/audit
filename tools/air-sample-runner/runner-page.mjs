@@ -20,6 +20,11 @@
  *   ?script-errors=<mode> `throw` (default, fail-closed) or `record` (still fails closed on
  *                         failed-script/boot-error diagnostics)
  *   ?shaper=<url>         FontShaper wasm URL override
+ *   ?fonts=0              disable the server-provided system font manifest for this page
+ *
+ * When the sample server runs with `--system-fonts` (opt-in local font parity), the runner
+ * config carries `fontsManifestUrl: '/fonts/manifest'` so `browser-boot.mjs` loads the served
+ * system font faces and passes them as `fontFaces` into `createAirGameBoot`.
  *
  * Pure Node (no browser access): `node:test` unit tests assert the page contract without a
  * browser. The page script is generated from a template literal; user-controlled values are
@@ -79,6 +84,13 @@ export function resolveRunnerConfig(options = {}) {
   };
   const rawScriptErrors = typeof query['script-errors'] === 'string' ? query['script-errors'] : '';
   const scriptErrors = rawScriptErrors === 'record' || rawScriptErrors === 'throw' ? rawScriptErrors : 'throw';
+  const rawFonts = typeof query.fonts === 'string' ? query.fonts.trim().toLowerCase() : '';
+  const fontsDisabled = rawFonts === '0' || rawFonts === 'off' || rawFonts === 'false' || rawFonts === 'no';
+  const fontsManifestUrl = !fontsDisabled
+    && typeof options.fontsManifestUrl === 'string'
+    && options.fontsManifestUrl.length > 0
+    ? options.fontsManifestUrl
+    : null;
   return {
     gameId,
     gameBaseUrl,
@@ -88,6 +100,7 @@ export function resolveRunnerConfig(options = {}) {
     timeoutMs: positiveInt(query['timeout-ms'], 15000),
     scriptErrors,
     shaperUrl: typeof query.shaper === 'string' && query.shaper.length > 0 ? query.shaper : null,
+    fontsManifestUrl,
     cacheBust: typeof query.v === 'string' && query.v.length > 0 ? query.v : null,
     gameDir: typeof options.gameDir === 'string' && options.gameDir.length > 0 ? options.gameDir : null,
   };
@@ -106,6 +119,7 @@ export function renderRunnerPage(options = {}) {
     timeoutMs: cfg.timeoutMs,
     scriptErrors: cfg.scriptErrors,
     ...(cfg.shaperUrl ? { shaperUrl: cfg.shaperUrl } : {}),
+    ...(cfg.fontsManifestUrl ? { fontsManifestUrl: cfg.fontsManifestUrl } : {}),
   });
   const lines = [
     '<!doctype html>',

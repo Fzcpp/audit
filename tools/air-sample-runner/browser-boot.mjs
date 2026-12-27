@@ -24,12 +24,15 @@
  * and shadows the standard browser globals as parameters bound to the *virtual* window, so bare
  * `document` / `window` / `location` / timer references inside game code resolve to the virtual
  * host instead of leaking into the real runner page. Standard Web APIs the virtual window does
- * not provide (`fetch`, `URL`, `URLSearchParams`, `Blob`, `Image`, `getComputedStyle`,
- * `queueMicrotask`, `atob`/`btoa`, event constructors, ...) fall back to the injected ambient
- * page globals (with `fetch` re-anchored at the game base URL) instead of being shadowed to
- * `undefined`; timers and DOM remain exclusively virtual. Each script element gets its own
- * function scope (top-level `var`/`let` do not leak between script elements the way a classic
- * browser would share them); bundled single-file games are unaffected.
+ * not provide (`fetch`, `Request`, `URL`, `URLSearchParams`, `Headers`, `Response`, `Blob`,
+ * `Image`, `getComputedStyle`, `queueMicrotask`, `atob`/`btoa`, event constructors, ...) fall
+ * back to the injected ambient page globals instead of being shadowed to `undefined`; `fetch`
+ * and `Request` are re-anchored at the game base URL so relative game asset URLs resolve under
+ * `/game/<id>/` instead of the real runner page URL (`/runner`), while `fetch(request)` keeps
+ * the Request as the fetch input so method/headers/body/credentials are preserved. Timers and
+ * DOM remain exclusively virtual. Each script element gets its own function scope (top-level
+ * `var`/`let` do not leak between script elements the way a classic browser would share them);
+ * bundled single-file games are unaffected.
  *
  * Script/runtime failures fail closed: `scriptErrors` defaults to `'throw'` (the upstream boot
  * default) and even with `'record'` the boot fails when diagnostics report failed scripts or
@@ -52,6 +55,7 @@ import { createAirGameBoot } from '../../src/air-web-boot/index.mjs';
 
 export const SAMPLE_BROWSER_BOOT_VERSION = 'air-sample-browser-boot/1';
 export const SHAPER_WASM_PATH = '/crates/audit-font-shaper/dist/audit_font_shaper.wasm';
+export const SYSTEM_FONTS_MANIFEST_PATH = '/fonts/manifest';
 export const DEFAULT_SAMPLE_VIEWPORT = Object.freeze({ width: 1000, height: 900, dpr: 1 });
 export const DEFAULT_MIN_FRAMES = 3;
 export const DEFAULT_BOOT_TIMEOUT_MS = 15000;
@@ -124,22 +128,221 @@ export function resolveShaperWasmUrl(baseUrl) {
 /**
  * Wrap a fetch function so relative URLs resolve against the game base URL instead of the
  * runner page URL (the virtual game location is `<origin>/game/<id>/`, the real page is
- * `/runner`). Absolute and special-scheme URLs pass through `new URL` unchanged.
+ * `/runner`). Absolute and special-scheme URLs pass through `new URL` unchanged. Request
+ * inputs stay Request objects (passing the original request through, or rebasing it with
+ * `RequestCtor` only when its URL is not already under the base) so method, headers, body,
+ * credentials and signal survive; the caller's `init` is forwarded.
  */
-export function createBaseResolvingFetch(fetchFn, baseUrl) {
+export function createBaseResolvingFetch(fetchFn, baseUrl, RequestCtor) {
   if (typeof fetchFn !== 'function') {
     throw new TypeError('createBaseResolvingFetch requires a fetch function');
   }
+  const hasBase = typeof baseUrl === 'string' && baseUrl.length > 0;
+  const resolveUrl = (value) => {
+    if (!hasBase) return value;
+    try {
+      return new URL(value, baseUrl).href;
+    } catch {
+      return value;
+    }
+  };
   return function baseResolvingFetch(url, init) {
-    let resolved = url;
-    if (typeof baseUrl === 'string' && baseUrl.length > 0) {
-      if (typeof url === 'string') {
-        try { resolved = new URL(url, baseUrl).href; } catch { resolved = url; }
-      } else if (isObjectLike(url) && typeof url.url === 'string') {
-        try { resolved = new URL(url.url, baseUrl).href; } catch { resolved = url; }
+    if (typeof url === 'string') {
+      return fetchFn(resolveUrl(url), init);
+    }
+    if (isObjectLike(url) && typeof url.url === 'string') {
+      const resolved = resolveUrl(url.url);
+      if (resolved !== url.url && typeof RequestCtor === 'function') {
+        try {
+          return fetchFn(new RequestCtor(resolved, url), init);
+        } catch {
+          // Uncopyable request: fall through to the original request so its fields survive.
+        }
+      }
+      return fetchFn(url, init);
+    }
+    return fetchFn(url, init);
+  };
+}
+
+/**
+ * Wrap a Request constructor so relative URL inputs resolve against the virtual game base URL
+ * (`<origin>/game/<id>/`) instead of the real runner page URL (`/runner`). Three.js FileLoader
+ * calls `new Request(relativeAssetUrl, init)`; the native constructor resolves against the real
+ * page document, dropping the `/game/<id>/` mount prefix (404s). Absolute URLs and non-string
+ * Request inputs pass through unchanged.
+ */
+export function createBaseResolvingRequest(RequestCtor, baseUrl) {
+  if (typeof RequestCtor !== 'function') return null;
+  const hasBase = typeof baseUrl === 'string' && baseUrl.length > 0;
+  const resolveUrl = (value) => {
+    if (!hasBase || typeof value !== 'string' || value.length === 0) return value;
+    try {
+      return new URL(value, baseUrl).href;
+    } catch {
+      return value;
+    }
+  };
+  const resolveInput = (input) => {
+    if (typeof input === 'string') return resolveUrl(input);
+    if (isObjectLike(input) && typeof input.href === 'string' && typeof input.protocol === 'string' && typeof input.pathname === 'string') {
+      return resolveUrl(input.href);
+    }
+    return input;
+  };
+  try {
+    class BaseResolvingRequest extends RequestCtor {
+      constructor(input, init) {
+        super(resolveInput(input), init);
       }
     }
-    return fetchFn(resolved, init);
+    try {
+      Object.defineProperty(BaseResolvingRequest, 'name', { value: 'Request', configurable: true });
+    } catch {
+      // Keep the default class name when the constructor is not configurable.
+    }
+    return BaseResolvingRequest;
+  } catch {
+    const fallbackRequest = function Request(input, init) {
+      return new RequestCtor(resolveInput(input), init);
+    };
+    return fallbackRequest;
+  }
+}
+
+/**
+ * Resolve a server-relative path (e.g. `/fonts/manifest` or `/fonts/segoeui.ttf`) against the
+ * origin of an absolute game base URL; relative base URLs or absolute targets pass through.
+ */
+export function resolveFontsManifestUrl(baseUrl, manifestUrl) {
+  const target = typeof manifestUrl === 'string' && manifestUrl.trim() !== '' ? manifestUrl.trim() : null;
+  if (!target) return null;
+  if (/^https?:\/\//i.test(target)) return target;
+  if (typeof baseUrl === 'string' && /^https?:\/\//i.test(baseUrl)) {
+    try {
+      return new URL(target, new URL(baseUrl).origin).href;
+    } catch {
+      return target;
+    }
+  }
+  return target;
+}
+
+/**
+ * Load the opt-in system font manifest and its font files through `env.fetch` for local
+ * pixel-parity tests (serve-sample `/fonts/manifest` + `/fonts/<file>`). Fail-open: any
+ * manifest/network/parse failure yields an empty face list so the sample still boots.
+ * Returns `{ manifestUrl, enabled, faces: [{ family, bytes, weight, style, faceIndex }],
+ * files, skipped }`. Bytes are fetched once per file URL and shared across face descriptors.
+ */
+export async function loadSystemFontFaces(options = {}) {
+  const opts = isObjectLike(options) ? options : {};
+  const env = isObjectLike(opts.env) ? opts.env : null;
+  const fetchFn = typeof opts.fetch === 'function'
+    ? opts.fetch
+    : (env && typeof env.fetch === 'function' ? (url, init) => env.fetch(url, init) : null);
+  const manifestTarget = typeof opts.manifestUrl === 'string' && opts.manifestUrl.trim() !== ''
+    ? opts.manifestUrl.trim()
+    : SYSTEM_FONTS_MANIFEST_PATH;
+  const manifestUrl = resolveFontsManifestUrl(opts.baseUrl, manifestTarget);
+  const result = { manifestUrl, enabled: false, faces: [], files: 0, skipped: [] };
+  if (!manifestUrl || !fetchFn) return result;
+  let manifest = null;
+  try {
+    const res = await fetchFn(manifestUrl);
+    if (!res || res.ok === false || (typeof res.status === 'number' && res.status >= 400)) return result;
+    let text = null;
+    if (typeof res.text === 'function') text = await res.text();
+    else if (typeof res.json === 'function') text = JSON.stringify(await res.json());
+    if (typeof text !== 'string' || text.trim() === '') return result;
+    manifest = JSON.parse(text);
+  } catch {
+    return result;
+  }
+  const entries = manifest && Array.isArray(manifest.fonts)
+    ? manifest.fonts
+    : (Array.isArray(manifest) ? manifest : []);
+  result.enabled = true;
+  const fileCache = new Map();
+  function loadFontFile(entry) {
+    let url = null;
+    if (typeof entry.url === 'string' && entry.url.trim() !== '') url = entry.url.trim();
+    else if (typeof entry.file === 'string' && entry.file.trim() !== '') url = `/fonts/${entry.file.trim()}`;
+    if (!url) return Promise.resolve(null);
+    const absolute = resolveFontsManifestUrl(opts.baseUrl, url);
+    if (!absolute) return Promise.resolve(null);
+    if (fileCache.has(absolute)) return fileCache.get(absolute);
+    const pending = (async () => {
+      try {
+        const res = await fetchFn(absolute);
+        if (!res || res.ok === false || (typeof res.status === 'number' && res.status >= 400)) return null;
+        if (typeof res.arrayBuffer !== 'function') return null;
+        const buf = await res.arrayBuffer();
+        if (buf instanceof Uint8Array) return buf;
+        if (buf instanceof ArrayBuffer) return new Uint8Array(buf);
+        if (ArrayBuffer.isView(buf)) return new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength);
+        return null;
+      } catch {
+        return null;
+      }
+    })();
+    fileCache.set(absolute, pending);
+    return pending;
+  }
+  for (let i = 0; i < entries.length; i += 1) {
+    const entry = isObjectLike(entries[i]) ? entries[i] : null;
+    if (!entry || typeof entry.family !== 'string' || entry.family.trim() === '') {
+      result.skipped.push({ index: i, reason: 'invalid-entry' });
+      continue;
+    }
+    const bytes = await loadFontFile(entry);
+    if (!bytes || bytes.byteLength === 0) {
+      result.skipped.push({ index: i, family: entry.family.trim(), reason: 'fetch-failed' });
+      continue;
+    }
+    const rawWeight = Number(entry.weight);
+    const weight = Number.isFinite(rawWeight) && rawWeight >= 1 && rawWeight <= 1000 ? rawWeight : 400;
+    const style = entry.style === 'italic' || entry.style === 'oblique' ? entry.style : 'normal';
+    const faceIndex = Number.isInteger(entry.faceIndex) && entry.faceIndex >= 0 ? entry.faceIndex : 0;
+    result.faces.push({ family: entry.family.trim(), bytes, weight, style, faceIndex });
+  }
+  result.files = fileCache.size;
+  return result;
+}
+
+/**
+ * Host font registration that tolerates a browser FontFace rejecting a source (e.g. TrueType
+ * collections for installed Windows families). The assembly's shaper already opened the face
+ * for metrics; a skipped host registration resolves (never rejects) so boot stays ready and
+ * canvas glyph rasterization falls back to the host-installed family name.
+ */
+export function createResilientFontLoader(env) {
+  const scope = isObjectLike(env) ? env : {};
+  return async function loadFontResilient(family, bytes) {
+    if (typeof family !== 'string' || family.length === 0) return { family, skipped: true, reason: 'invalid-family' };
+    let view = null;
+    if (bytes instanceof Uint8Array) view = bytes;
+    else if (bytes instanceof ArrayBuffer) view = new Uint8Array(bytes);
+    else if (ArrayBuffer.isView(bytes)) view = new Uint8Array(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+    if (!view || view.byteLength === 0) return { family, skipped: true, reason: 'invalid-bytes' };
+    // TrueType collection (ttcf) magic: browsers reject collections in FontFace; the system
+    // family is already installed for rasterization.
+    if (view.byteLength >= 4 && view[0] === 0x74 && view[1] === 0x74 && view[2] === 0x63 && view[3] === 0x66) {
+      return { family, skipped: true, reason: 'font-collection' };
+    }
+    try {
+      const FontFaceCtor = scope.FontFace;
+      const fonts = scope.realDocument && scope.realDocument.fonts;
+      if (typeof FontFaceCtor !== 'function' || !fonts || typeof fonts.add !== 'function') {
+        return { family, skipped: true, reason: 'fontface-unavailable' };
+      }
+      const face = new FontFaceCtor(family, view);
+      if (face && typeof face.load === 'function') await face.load();
+      fonts.add(face);
+      return { family };
+    } catch (err) {
+      return { family, skipped: true, reason: errorMessageOf(err) };
+    }
   };
 }
 
@@ -181,7 +384,8 @@ export function createBrowserEnvFromPage(globals, baseUrl) {
     env.cancelAnimationFrame = (id) => cafTarget.cancelAnimationFrame(id);
   }
   if (typeof g.fetch === 'function') {
-    env.fetch = createBaseResolvingFetch((url, init) => g.fetch(url, init), baseUrl);
+    const requestCtor = typeof g.Request === 'function' ? g.Request : null;
+    env.fetch = createBaseResolvingFetch((url, init) => g.fetch(url, init), baseUrl, requestCtor);
   }
   if (typeof g.createImageBitmap === 'function') {
     env.createImageBitmap = (blob, options) => g.createImageBitmap(blob, options);
@@ -239,6 +443,7 @@ export const EVALUATOR_SHADOW_GLOBALS = Object.freeze([
   'requestAnimationFrame', 'cancelAnimationFrame', 'requestIdleCallback', 'cancelIdleCallback',
   'setTimeout', 'clearTimeout', 'setInterval', 'clearInterval', 'queueMicrotask',
   'fetch', 'performance', 'console',
+  'Request', 'Headers', 'Response',
   'innerWidth', 'innerHeight', 'devicePixelRatio', 'addEventListener', 'removeEventListener', 'dispatchEvent',
   'HTMLElement', 'Element', 'Node', 'Event', 'CustomEvent', 'ErrorEvent',
   'MouseEvent', 'KeyboardEvent', 'PointerEvent', 'WheelEvent', 'TouchEvent', 'FocusEvent', 'InputEvent',
@@ -292,6 +497,8 @@ export function evaluateGameScript(code, win, meta, options = {}) {
     ? opts.baseUrl
     : (meta && typeof meta.baseUrl === 'string' ? meta.baseUrl : null);
   let ambientFetch = null;
+  let ambientRequest = null;
+  let ambientRequestResolved = false;
   const resolveGlobal = (name) => {
     if (FORCE_SELF_GLOBALS.includes(name)) return win;
     let present = false;
@@ -309,9 +516,18 @@ export function evaluateGameScript(code, win, meta, options = {}) {
     if (name === 'fetch') {
       if (typeof ambient.fetch !== 'function') return undefined;
       if (!ambientFetch) {
-        ambientFetch = createBaseResolvingFetch((url, init) => ambient.fetch(url, init), baseUrl);
+        const requestCtor = typeof ambient.Request === 'function' ? ambient.Request : null;
+        ambientFetch = createBaseResolvingFetch((url, init) => ambient.fetch(url, init), baseUrl, requestCtor);
       }
       return ambientFetch;
+    }
+    if (name === 'Request') {
+      if (!ambientRequestResolved) {
+        ambientRequestResolved = true;
+        const ctor = typeof ambient.Request === 'function' ? ambient.Request : null;
+        ambientRequest = ctor ? createBaseResolvingRequest(ctor, baseUrl) : null;
+      }
+      return ambientRequest === null ? undefined : ambientRequest;
     }
     try {
       if (!(name in ambient)) return undefined;
@@ -514,6 +730,10 @@ export function sampleFailureFromDiagnostics(diagnostics, extraErrors) {
  *   createBoot     `createAirGameBoot` factory override (tests)
  *   viewport       `{width,height,dpr}` (default 1000x900 dpr 1)
  *   mode           boot mode (default `auto`)
+ *   fontsManifestUrl / fonts  opt-in system font manifest URL (`/fonts/manifest`) loaded through
+ *                  env.fetch; served faces are passed as `fontFaces` (+ resilient `loadFont`)
+ *                  into `createAirGameBoot` so metrics use the real font faces instead of the
+ *                  0.5em fallback
  *   scriptErrors   `throw` (default, fail-closed) or `record` (record and continue; the sample
  *                  still fails closed when diagnostics report failed scripts/boot errors)
  *   minFrames      rendered frames required for `ready` (default 3)
@@ -780,6 +1000,17 @@ export async function bootSampleInPage(options = {}) {
     const shaperWasmBytes = options.shaperWasmBytes !== undefined && options.shaperWasmBytes !== null
       ? options.shaperWasmBytes
       : await fetchShaperWasmBytes(env, baseUrl, options.shaperUrl);
+    const fontsManifestRaw = options.fontsManifestUrl !== undefined && options.fontsManifestUrl !== null
+      ? options.fontsManifestUrl
+      : (options.fonts === true ? SYSTEM_FONTS_MANIFEST_PATH : (typeof options.fonts === 'string' ? options.fonts : null));
+    let systemFonts = null;
+    if (fontsManifestRaw) {
+      try {
+        systemFonts = await loadSystemFontFaces({ env, baseUrl, manifestUrl: fontsManifestRaw });
+      } catch {
+        systemFonts = null;
+      }
+    }
 
     const createBoot = typeof options.createBoot === 'function' ? options.createBoot : createAirGameBoot;
     const customEvaluator = typeof options.evaluator === 'function' ? options.evaluator : null;
@@ -796,6 +1027,21 @@ export async function bootSampleInPage(options = {}) {
       mode,
       scriptErrors,
     };
+    if (systemFonts && systemFonts.faces.length > 0) {
+      const callerFaces = Array.isArray(bootOptions.fontFaces) ? bootOptions.fontFaces.slice() : null;
+      const callerHasBytes = bootOptions.fontBytes !== undefined && bootOptions.fontBytes !== null;
+      let appliedSystemFaces = false;
+      if (callerFaces) {
+        bootOptions.fontFaces = callerFaces.concat(systemFonts.faces);
+        appliedSystemFaces = true;
+      } else if (!callerHasBytes) {
+        bootOptions.fontFaces = systemFonts.faces.slice();
+        appliedSystemFaces = true;
+      }
+      if (appliedSystemFaces && typeof bootOptions.loadFont !== 'function') {
+        bootOptions.loadFont = createResilientFontLoader(env);
+      }
+    }
     const bootInput = {
       env,
       baseUrl,

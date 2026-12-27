@@ -12,6 +12,12 @@
  *   `/src/...`                  -> `audit/src/...` (browser ESM for the boot + webhost stack)
  *   `/crates/...`               -> `audit/crates/...` (e.g. audit_font_shaper.wasm)
  *   `/tools/air-sample-runner/...` -> `audit/tools/air-sample-runner/...` (browser-boot.mjs)
+ *   `/fonts/manifest`, `/fonts/<file>` -> opt-in (`--system-fonts` / `systemFonts: true`)
+ *                                  read-only serving of a local system font directory
+ *                                  (Windows Fonts msyh/segoeui/bahnschrift/... by default, or
+ *                                  `--fonts-dir <dir>`) for local font-metric parity tests.
+ *                                  Only files listed in the manifest are served; disabled by
+ *                                  default so the route resolves as an unknown mount (404).
  *
  * The game code runs inside the virtual document produced by `src/air-web-boot`; the real
  * browser document only hosts the single AIR screen canvas. Security posture mirrors
@@ -41,6 +47,29 @@ import { fileURLToPath } from 'node:url';
 export const AUDIT_ROOT = path.resolve(fileURLToPath(new URL('../../', import.meta.url)));
 export const RUNNER_TOOLS_ROOT = path.resolve(fileURLToPath(new URL('.', import.meta.url)));
 export const RUNNER_PAGE_PATH = '/runner';
+export const FONTS_MANIFEST_PATH = '/fonts/manifest';
+export const FONTS_ROUTE_PREFIX = '/fonts/';
+export const SYSTEM_FONTS_SCHEMA = 'air-sample-system-fonts/1';
+
+/**
+ * Default local system font descriptors served (opt-in) for font-metric parity tests. The
+ * families mirror the games' CSS stacks (`Segoe UI`, `Bahnschrift`, `Microsoft YaHei`,
+ * `Microsoft YaHei UI`, `Consolas`, plus a SimHei CJK fallback) with regular/bold weights.
+ * `msyh.ttc` / `msyhbd.ttc` are TrueType collections: face 0 is `Microsoft YaHei`, face 1 is
+ * `Microsoft YaHei UI`.
+ */
+export const SYSTEM_FONT_DESCRIPTORS = Object.freeze([
+  { family: 'Microsoft YaHei', file: 'msyh.ttc', weight: 400, style: 'normal', faceIndex: 0 },
+  { family: 'Microsoft YaHei UI', file: 'msyh.ttc', weight: 400, style: 'normal', faceIndex: 1 },
+  { family: 'Microsoft YaHei', file: 'msyhbd.ttc', weight: 700, style: 'normal', faceIndex: 0 },
+  { family: 'Microsoft YaHei UI', file: 'msyhbd.ttc', weight: 700, style: 'normal', faceIndex: 1 },
+  { family: 'Segoe UI', file: 'segoeui.ttf', weight: 400, style: 'normal', faceIndex: 0 },
+  { family: 'Segoe UI', file: 'segoeuib.ttf', weight: 700, style: 'normal', faceIndex: 0 },
+  { family: 'Bahnschrift', file: 'bahnschrift.ttf', weight: 400, style: 'normal', faceIndex: 0 },
+  { family: 'Consolas', file: 'consola.ttf', weight: 400, style: 'normal', faceIndex: 0 },
+  { family: 'Consolas', file: 'consolab.ttf', weight: 700, style: 'normal', faceIndex: 0 },
+  { family: 'SimHei', file: 'simhei.ttf', weight: 400, style: 'normal', faceIndex: 0 },
+]);
 
 export const MIME_TYPES = Object.freeze({
   '.html': 'text/html; charset=utf-8',
@@ -57,6 +86,7 @@ export const MIME_TYPES = Object.freeze({
   '.svg': 'image/svg+xml',
   '.txt': 'text/plain; charset=utf-8',
   '.ttf': 'font/ttf',
+  '.ttc': 'font/collection',
   '.otf': 'font/otf',
   '.woff': 'font/woff',
   '.woff2': 'font/woff2',
@@ -67,6 +97,66 @@ export const MIME_TYPES = Object.freeze({
 export function getMimeType(filePath) {
   const ext = path.extname(String(filePath || '')).toLowerCase();
   return Object.prototype.hasOwnProperty.call(MIME_TYPES, ext) ? MIME_TYPES[ext] : 'application/octet-stream';
+}
+
+/**
+ * Resolve the opt-in system-fonts serving configuration. Disabled unless `systemFonts === true`
+ * (CLI `--system-fonts`). Lists only descriptors whose font files exist in the fonts directory
+ * (default: Windows system Fonts dir, or `fontsDir` / `systemFontsDir` override); the manifest
+ * never exposes absolute filesystem paths.
+ */
+export function resolveSystemFontsConfig(options = {}) {
+  const opts = options && typeof options === 'object' ? options : {};
+  const enabled = opts.systemFonts === true || opts.fonts === true;
+  const out = { enabled: false, fontsDir: null, entries: [], files: new Map(), manifest: null };
+  if (!enabled) return out;
+  let fontsDir = null;
+  if (typeof opts.fontsDir === 'string' && opts.fontsDir.trim() !== '') fontsDir = path.resolve(opts.fontsDir);
+  else if (typeof opts.systemFontsDir === 'string' && opts.systemFontsDir.trim() !== '') fontsDir = path.resolve(opts.systemFontsDir);
+  else {
+    const sysRoot = process.env.SystemRoot || process.env.WINDIR || (process.platform === 'win32' ? 'C:/Windows' : '');
+    if (sysRoot) fontsDir = path.resolve(sysRoot, 'Fonts');
+  }
+  const statSync = typeof opts.statSync === 'function' ? opts.statSync : fs.statSync;
+  const existsSync = typeof opts.existsSync === 'function' ? opts.existsSync : fs.existsSync;
+  const descriptors = Array.isArray(opts.systemFontDescriptors) ? opts.systemFontDescriptors : SYSTEM_FONT_DESCRIPTORS;
+  const entries = [];
+  const files = new Map();
+  if (fontsDir) {
+    for (const raw of descriptors) {
+      if (!raw || typeof raw !== 'object') continue;
+      const family = typeof raw.family === 'string' ? raw.family.trim() : '';
+      const file = typeof raw.file === 'string' ? raw.file.trim() : '';
+      if (!family || !/^[A-Za-z0-9._-]+$/.test(file) || file === '.' || file === '..') continue;
+      const full = path.resolve(fontsDir, file);
+      if (!isPathInside(fontsDir, full)) continue;
+      let st = null;
+      try {
+        if (!existsSync(full)) continue;
+        st = statSync(full);
+        if (!st || typeof st.isFile !== 'function' || !st.isFile()) continue;
+      } catch {
+        continue;
+      }
+      const weightRaw = Number(raw.weight);
+      const weight = Number.isFinite(weightRaw) && weightRaw >= 1 && weightRaw <= 1000 ? weightRaw : 400;
+      const style = raw.style === 'italic' || raw.style === 'oblique' ? raw.style : 'normal';
+      const faceIndex = Number.isInteger(raw.faceIndex) && raw.faceIndex >= 0 ? raw.faceIndex : 0;
+      const url = `/fonts/${file}`;
+      if (!files.has(file)) files.set(file, { file, filePath: full, url });
+      entries.push({ family, url, file, weight, style, faceIndex });
+    }
+  }
+  out.enabled = true;
+  out.fontsDir = fontsDir;
+  out.entries = entries;
+  out.files = files;
+  out.manifest = {
+    schema: SYSTEM_FONTS_SCHEMA,
+    enabled: true,
+    fonts: entries.map((entry) => ({ ...entry })),
+  };
+  return out;
 }
 
 /**
@@ -383,6 +473,8 @@ export function createSampleRequestHandler(options = {}) {
   const renderRunnerPage = typeof options.renderRunnerPage === 'function'
     ? options.renderRunnerPage
     : null;
+  const fontsConfig = resolveSystemFontsConfig(options);
+  const fontsManifestUrl = fontsConfig.enabled && fontsConfig.entries.length > 0 ? FONTS_MANIFEST_PATH : null;
 
   return function sampleRequestHandler(req, res) {
     try {
@@ -397,6 +489,71 @@ export function createSampleRequestHandler(options = {}) {
     }
   };
 
+  function serveFontsRequest(req, res, rawPath, method) {
+    if (rawPath === FONTS_MANIFEST_PATH) {
+      const body = Buffer.from(JSON.stringify(fontsConfig.manifest), 'utf8');
+      res.writeHead(200, {
+        'content-type': 'application/json; charset=utf-8',
+        'content-length': String(body.byteLength),
+        'cache-control': 'no-store',
+        'access-control-allow-origin': '*',
+      });
+      if (method === 'HEAD') res.end();
+      else res.end(body);
+      return;
+    }
+    let decoded;
+    try {
+      decoded = decodeURIComponent(rawPath);
+    } catch {
+      sendText(res, 400, 'malformed percent-encoding in path\n');
+      return;
+    }
+    if (decoded.includes('\0') || decoded.includes('\\')) {
+      sendText(res, 400, 'invalid font path\n');
+      return;
+    }
+    const file = decoded.startsWith(FONTS_ROUTE_PREFIX) ? decoded.slice(FONTS_ROUTE_PREFIX.length) : '';
+    const record = /^[A-Za-z0-9._-]+$/.test(file) ? fontsConfig.files.get(file) : null;
+    if (!record) {
+      sendText(res, 404, 'unknown font file\n');
+      return;
+    }
+    let realFile;
+    try {
+      if (!fs.existsSync(record.filePath)) {
+        sendText(res, 404, 'not found\n');
+        return;
+      }
+      realFile = fs.realpathSync(record.filePath);
+      const realRoot = fs.realpathSync(fontsConfig.fontsDir);
+      if (!isPathInside(realRoot, realFile)) {
+        sendText(res, 403, 'forbidden: symlink escapes fonts dir\n');
+        return;
+      }
+    } catch (err) {
+      const code = err && err.code === 'ENOENT' ? 404 : 403;
+      sendText(res, code, code === 404 ? 'not found\n' : 'forbidden\n');
+      return;
+    }
+    let body;
+    try {
+      body = fs.readFileSync(realFile);
+    } catch (err) {
+      const code = err && err.code === 'ENOENT' ? 404 : 403;
+      sendText(res, code, code === 404 ? 'not found\n' : 'forbidden\n');
+      return;
+    }
+    res.writeHead(200, {
+      'content-type': getMimeType(realFile),
+      'content-length': String(body.byteLength),
+      'cache-control': 'no-store',
+      'access-control-allow-origin': '*',
+    });
+    if (method === 'HEAD') res.end();
+    else res.end(body);
+  }
+
   function handleSampleRequest(req, res) {
     const method = String(req.method || 'GET').toUpperCase();
     if (method !== 'GET' && method !== 'HEAD') {
@@ -408,6 +565,11 @@ export function createSampleRequestHandler(options = {}) {
     if (reqPathOnly === '/favicon.ico') {
       res.writeHead(204, { 'cache-control': 'no-store' });
       res.end();
+      return;
+    }
+    if (fontsConfig.enabled && typeof reqPathOnly === 'string'
+      && (reqPathOnly === FONTS_MANIFEST_PATH || reqPathOnly.startsWith(FONTS_ROUTE_PREFIX))) {
+      serveFontsRequest(req, res, reqPathOnly, method);
       return;
     }
 
@@ -435,6 +597,7 @@ export function createSampleRequestHandler(options = {}) {
           baseUrl,
           query: resolved.query || {},
           pathname: reqPathOnly,
+          fontsManifestUrl,
         });
       } catch (err) {
         const status = err instanceof TypeError ? 400 : 500;
@@ -525,6 +688,13 @@ export async function startSampleServer(options = {}) {
     gamesRoot: options.gamesRoot,
     auditRoot: options.auditRoot,
     toolsRoot: options.toolsRoot,
+    systemFonts: options.systemFonts,
+    fonts: options.fonts,
+    fontsDir: options.fontsDir,
+    systemFontsDir: options.systemFontsDir,
+    systemFontDescriptors: options.systemFontDescriptors,
+    statSync: options.statSync,
+    existsSync: options.existsSync,
     renderRunnerPage,
   });
 
@@ -573,6 +743,8 @@ function parseServeArgs(argv = []) {
       case '--game-dir': options.gameDir = next(); break;
       case '--game-id': options.gameId = next(); break;
       case '--games-root': options.gamesRoot = next(); break;
+      case '--system-fonts': options.systemFonts = true; break;
+      case '--fonts-dir': options.fontsDir = next(); break;
       case '--port': options.port = Number(next()); break;
       case '--host': options.host = next(); break;
       case '--help':
@@ -592,7 +764,7 @@ if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.me
     process.exit(1);
   }
   if (options.help) {
-    console.log('Usage: node tools/air-sample-runner/serve-sample.mjs --game-dir <dir> [--game-id brick-breaker] [--port 0] [--host 127.0.0.1]');
+    console.log('Usage: node tools/air-sample-runner/serve-sample.mjs --game-dir <dir> [--game-id brick-breaker] [--port 0] [--host 127.0.0.1] [--system-fonts] [--fonts-dir <dir>]');
     process.exit(0);
   }
   startSampleServer(options).then((srv) => {

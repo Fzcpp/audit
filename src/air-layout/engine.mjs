@@ -135,7 +135,7 @@ export function probeWasmLayoutSupport(wasmBytes, options = {}) {
 
 /**
  * wasm 适配器接口（保留）。始终返回可用的 JS 引擎；wasm 探测结果写入 capabilities。
- * @param {{ wasmBytes?: any, WebAssemblyModule?: object, measureTextRun?: Function, getFlexBasis?: Function, getGridStyle?: Function, getRootFontSize?: Function, rootFontSize?: number }} [options]
+ * @param {{ wasmBytes?: any, WebAssemblyModule?: object, measureTextRun?: Function, getFlexBasis?: Function, getGridStyle?: Function, getRootFontSize?: Function, rootFontSize?: number, getMarginAuto?: Function }} [options]
  */
 export function createWasmLayoutAdapter(options = {}) {
   return createLayoutEngine(options);
@@ -143,12 +143,18 @@ export function createWasmLayoutAdapter(options = {}) {
 
 /**
  * 创建布局引擎。返回对象：
- *   - `layoutTree(rootNode, { getStyleRecord, viewport, measureTextRun?, getFlexBasis?, getGridStyle?, getRootFontSize?, rootFontSize? })`
+ *   - `layoutTree(rootNode, { getStyleRecord, viewport, measureTextRun?, getFlexBasis?, getGridStyle?, getRootFontSize?, rootFontSize?, getMarginAuto? })`
  *     → `{ nodes: Map<node, LayoutBox>, source: 'js'|'wasm', stats }`
  *   - `getStats()` → `{ nodeCount, measuredTextNodes, layoutPasses }`
  *   - `resetStats()`
  *   - `getCapabilities()` → `{ engine, source, wasm: probeResult, gaps }`
  *   - `source`（'js'）
+ *
+ * `measureTextRun({ text, style, record, maxWidth?, availableWidth? })` 在行内格式化时收到包含块
+ * content 宽度（`maxWidth` 与 `availableWidth` 同值）；返回 `{ width, height, lines? }`。
+ * `getMarginAuto(node)` 可返回对象 / 数组 / 字符串（CSS 简写或边名列表）/ 布尔 `true` 以标记
+ * auto margin；也可由 StyleRecord 的 NaN margin 槽位或 style 字符串字段提供（见 js-layout.mjs）。
+ * `measureTextRun`、`getMarginAuto` 均可作为引擎级默认，被单次 `layoutTree` 调用参数覆盖。
  */
 export function createLayoutEngine(options = {}) {
   const opts = options && typeof options === 'object' ? options : {};
@@ -158,6 +164,7 @@ export function createLayoutEngine(options = {}) {
     getGridStyle: opts.getGridStyle,
     getRootFontSize: opts.getRootFontSize,
     rootFontSize: opts.rootFontSize,
+    getMarginAuto: opts.getMarginAuto,
   });
   const wasmProbe = probeWasmLayoutSupport(opts.wasmBytes, {
     WebAssemblyModule: opts.WebAssemblyModule,

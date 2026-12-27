@@ -19,8 +19,9 @@
  * - 几何经 document._layoutProvider（函数或 {getRect}/{query}/{getClientRects} 对象）
  *   读取，支持 left/top/right/bottom 推导 width/height；getClientRects 返回带
  *   item()/length 的数组式矩形列表（未挂 provider 时回退一个零矩形）；
- * - img 反射 src/width/height/naturalWidth/naturalHeight/complete/alt；canvas 反射
- *   width/height（默认 300/150）并经 document._canvasBackend 委托 getContext/toDataURL；
+ * - img 反射 src/width/height/naturalWidth/naturalHeight/complete/alt，src 变更经
+ *   document._imageLoader 解码（M559，契约见 installImageSurface 注释）并触发 load/error；
+ *   canvas 反射 width/height（默认 300/150）并经 document._canvasBackend 委托 getContext/toDataURL；
  * - onclick/onload/onerror 等 on* 事件处理器 IDL 属性经 events.mjs 监听器表分发
  *   （与 addEventListener 同表按注册顺序交错，this=注册元素，置 null 移除）。
  */
@@ -228,10 +229,166 @@ function writeHostDimension(el, key, value) {
 }
 
 /**
+ * 图片解码结果归一化：{ image, width, height, src }。解码结果没有 image 句柄时以
+ * 结果对象本身为句柄（与 air-platform decodeImage 的 normalizeDecoded 同口径）。
+ */
+function normalizeDecodedImage(src, decoded) {
+  if (!decoded || typeof decoded !== 'object') return null;
+  const width = Number(decoded.width !== undefined && decoded.width !== null
+    ? decoded.width
+    : (decoded.naturalWidth !== undefined && decoded.naturalWidth !== null ? decoded.naturalWidth : NaN));
+  const height = Number(decoded.height !== undefined && decoded.height !== null
+    ? decoded.height
+    : (decoded.naturalHeight !== undefined && decoded.naturalHeight !== null ? decoded.naturalHeight : NaN));
+  if (!Number.isFinite(width) || width < 0 || !Number.isFinite(height) || height < 0) return null;
+  const image = decoded.image !== undefined && decoded.image !== null
+    ? decoded.image
+    : (decoded.source !== undefined && decoded.source !== null ? decoded.source : decoded);
+  return { image, width: Math.trunc(width), height: Math.trunc(height), src };
+}
+
+/** loader 钩子契约：函数本身 / { load } / { decodeImage } 三种形状均可。 */
+function invokeImageLoader(loader, src, img) {
+  if (typeof loader === 'function') return loader(src, img);
+  if (loader && typeof loader.load === 'function') return loader.load(src, img);
+  if (loader && typeof loader.decodeImage === 'function') return loader.decodeImage(src);
+  return undefined;
+}
+
+/**
  * img 反射：src（原样属性串）、width/height（无符号整数属性，默认 0）、
  * naturalWidth/naturalHeight（宿主可写内部值，默认 0）、complete（无 src 或 src 为空串时
  * 自动 true，否则取 _imgComplete 覆盖值，默认 false；src 变更时重置覆盖值）、alt。
+ *
+ * 图片加载（M559）：_setAttrRaw/_removeAttrRaw 在 src 变更时调用 _requestImageLoad。
+ * 加载顺序：先查文档级已解码缓存 document._imageCache（含宿主经 setDecodedImage
+ * 预填充的条目）——命中即直接完成并对本 img 触发 load，不需要 loader；未命中且
+ * ownerDocument._imageLoader 就位时同步调用 loader.load(src, img)（或
+ * loader.decodeImage(src) / loader 函数本身）解码；同一 src 的并发在途请求经文档级
+ * 在途表 document._imageInflight 去重共享（第二个 img 或同 src 重置只挂接同一
+ * promise，不重复调用 loader）。loader 返回或 resolve `{ image?, width, height }`
+ * 后写入 _naturalWidth/_naturalHeight、置 _imgComplete=true、把归一化结果存入
+ * _decodedImage 与文档级缓存（供 document.getDecodedImage(src) /
+ * getDecodedImageFor(img) 供 assembly resourceMap），随后 dispatch 'load' 事件并标脏；
+ * loader 抛错/拒绝或结果非法时清在途登记、置 _imgComplete=false 并 dispatch 'error'
+ * 事件（事件对象带 `error` 字段），且不保留「已加载」标记——之后同 src 再次赋值会
+ * 真正重试。无 loader 且无缓存命中时仅重置未完成态、不触发事件（既有无-loader
+ * 行为），之后的同 src 赋值同样可重试。src 为空串时清空自然尺寸、已解码图与
+ * 已加载/在途标记，complete=true、不触发事件。挂牌防护：每次请求递增 _imgLoadSeq，
+ * 过期结果（期间 src 已变）静默丢弃。解析期（innerHTML、buildDocumentFromHtml）
+ * 在节点挂载前 ownerDocument 已就位时同样会触发加载（与浏览器对 DOM 中 img 的
+ * 行为一致）；挂载到不同文档后 src 不变不重解码。
  */
+function requestImageLoad(el) {
+  const src = el._attrs.get('src');
+  el._naturalWidth = 0;
+  el._naturalHeight = 0;
+  el._decodedImage = null;
+  el._imgPendingSrc = null;
+  if (src === undefined || src === '') {
+    el._imgComplete = undefined;
+    el._imgLoadedOnce = false;
+    el._imgLoadSeq = (el._imgLoadSeq || 0) + 1;
+    return;
+  }
+  const seq = (el._imgLoadSeq = (el._imgLoadSeq || 0) + 1);
+  el._imgComplete = false;
+  const doc = el.ownerDocument;
+
+  const finishLoad = (decoded) => {
+    if (el._imgLoadSeq !== seq) return;
+    const entry = normalizeDecodedImage(src, decoded);
+    if (!entry) {
+      finishError(new Error(`image loader returned an invalid decoded image for ${src}`));
+      return;
+    }
+    el._naturalWidth = entry.width;
+    el._naturalHeight = entry.height;
+    el._decodedImage = entry;
+    el._imgLoadedOnce = true;
+    el._imgPendingSrc = null;
+    if (doc) {
+      if (!doc._imageCache || typeof doc._imageCache.set !== 'function') doc._imageCache = new Map();
+      doc._imageCache.set(src, entry);
+    }
+    el._imgComplete = true;
+    el._enqueueDirty(DIRTY.ATTR);
+    el.dispatchEvent(new VEvent('load', { bubbles: false }));
+  };
+  const finishError = (err) => {
+    if (el._imgLoadSeq !== seq) return;
+    el._naturalWidth = 0;
+    el._naturalHeight = 0;
+    el._decodedImage = null;
+    el._imgComplete = false;
+    el._imgLoadedOnce = false;
+    el._imgPendingSrc = null;
+    el._enqueueDirty(DIRTY.ATTR);
+    const event = new VEvent('error', { bubbles: false });
+    event.error = err;
+    el.dispatchEvent(event);
+  };
+
+  // Document-level cache hit (also covers setDecodedImage pre-seeding): reuse
+  // without invoking the loader, but still complete + fire load for this img.
+  // Checked before the loader so a pre-seeded cache works with no loader installed.
+  if (doc && doc._imageCache && typeof doc._imageCache.get === 'function' && doc._imageCache.has(src)) {
+    const cached = doc._imageCache.get(src);
+    el._naturalWidth = cached.width;
+    el._naturalHeight = cached.height;
+    el._decodedImage = cached;
+    el._imgLoadedOnce = true;
+    el._imgComplete = true;
+    el._enqueueDirty(DIRTY.ATTR);
+    el.dispatchEvent(new VEvent('load', { bubbles: false }));
+    return;
+  }
+
+  const loader = doc ? doc._imageLoader : null;
+  if (!loader) return;
+
+  // In-flight dedup: a second img (or a same-src re-set) for a load already in
+  // progress shares the one pending promise instead of invoking the loader
+  // again or hanging incomplete forever.
+  if (doc && doc._imageInflight && typeof doc._imageInflight.get === 'function' && doc._imageInflight.has(src)) {
+    const shared = doc._imageInflight.get(src);
+    el._imgPendingSrc = src;
+    shared.then(
+      (decoded) => finishLoad(decoded),
+      (err) => finishError(err instanceof Error ? err : new Error(String(err))),
+    );
+    return;
+  }
+
+  let result;
+  try {
+    result = invokeImageLoader(loader, src, el);
+  } catch (err) {
+    finishError(err);
+    return;
+  }
+  if (result && typeof result.then === 'function') {
+    // Register the in-flight load BEFORE attaching handlers so a second img
+    // with the same src (possibly set synchronously right after this one)
+    // joins this promise. The entry is removed on settle so failures retry.
+    if (doc) {
+      if (!doc._imageInflight || typeof doc._imageInflight.set !== 'function') doc._imageInflight = new Map();
+      doc._imageInflight.set(src, result);
+      const cleanup = () => {
+        if (doc._imageInflight && doc._imageInflight.get(src) === result) doc._imageInflight.delete(src);
+      };
+      result.then(cleanup, cleanup);
+    }
+    el._imgPendingSrc = src;
+    result.then(
+      (decoded) => finishLoad(decoded),
+      (err) => finishError(err instanceof Error ? err : new Error(String(err))),
+    );
+  } else {
+    finishLoad(result);
+  }
+}
+
 function installImageSurface(el) {
   Object.defineProperties(el, {
     src: {
@@ -907,7 +1064,24 @@ export class VElement extends VNode {
     const val = value == null ? '' : String(value);
     const oldId = key === 'id' ? (this._attrs.get('id') ?? null) : null;
     this._attrs.set(key, val);
-    if (key === 'src' && this._tagLower === 'img') this._imgComplete = undefined;
+    if (key === 'src' && this._tagLower === 'img') {
+      // No-op dedup only for a src that is genuinely loaded or genuinely still
+      // loading. A failed (error) or loader-less previous attempt left
+      // _imgLoadedOnce=false and _imgPendingSrc=null, so setting the same src
+      // again retries the load instead of staying incomplete forever.
+      const stillLoaded = val === (this._imgLastSrc ?? null)
+        && this._imgLoadedOnce === true
+        && this._imgComplete === true
+        && this._decodedImage != null;
+      const stillLoading = val !== ''
+        && val === (this._imgLastSrc ?? null)
+        && this._imgPendingSrc === val;
+      if (!stillLoaded && !stillLoading) {
+        this._imgLastSrc = val;
+        this._imgComplete = undefined;
+        requestImageLoad(this);
+      }
+    }
     if (key === 'class') {
       this._cls = parseClassList(val);
       this._attrs.set('class', this._cls.join(' '));
@@ -933,7 +1107,15 @@ export class VElement extends VNode {
     const key = this._attrKey(name);
     const oldId = key === 'id' ? (this._attrs.get('id') ?? null) : null;
     const had = this._attrs.delete(key);
-    if (key === 'src' && this._tagLower === 'img') this._imgComplete = undefined;
+    if (key === 'src' && this._tagLower === 'img') {
+      this._imgComplete = undefined;
+      this._imgLoadedOnce = false;
+      this._imgPendingSrc = null;
+      if ((this._imgLastSrc ?? null) !== null) {
+        this._imgLastSrc = null;
+        requestImageLoad(this);
+      }
+    }
     if (key === 'class') this._cls = [];
     if (key === 'style') {
       this._styleAttrSyncing = true;

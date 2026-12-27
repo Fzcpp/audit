@@ -13,7 +13,20 @@
  *   `CONTENT_BOX`（契约默认）时给出的是内容盒尺寸，`BORDER_BOX` 时给出的是 border-box 尺寸；
  *   最终统一换算到 border-box 再参与布局与 min/max 夹紧（min 与 max 冲突时 min 胜出）。
  * - `margin` / `padding` / `borderWidth` 槽位均为 px float（margin 可为负；padding/border 负值按 0）。
- *   契约没有 auto margin 表达，margin 一律按给定 px。
+ *   auto margin 标记按以下渠道接受（按位 OR 合并，均为可选）：
+ *     1. StyleRecord 的 MT/ML/MR/MB float 槽位写入 NaN 作为 auto 标记；
+ *     2. style 记录对象或节点 `node.style` / `node.styleRecord` 上的字符串形式
+ *        （`marginLeft: 'auto'`、`margin: '0 auto'`、`style: 'margin-left: auto'`、CSSStyleDeclaration
+ *        `getPropertyValue` 或 `cssText`）；
+ *     3. `layoutTree(root, { getMarginAuto(node) })`  hook：返回对象（`{ left: true }` /
+ *        `marginLeft: 'auto'` / `{ margin: '0 auto' }`）、布尔 `true`（四边）、数组（CSS 1–4 值顺序或
+ *        边名列表）或字符串（`'auto 0'` 简写 / `'left right'` 边名列表）。
+ *   行为：块流（root/flow-block）定宽盒的左右 auto margin 吸收剩余空间（双边居中、单边推右/推左；
+ *   剩余 ≤0 时按 0）；width:auto 时 auto margin 为 0（块级垂直 auto margin 一律按 0）。flex 行/列
+ *   主轴与交叉轴 auto margin 在 flex 伸缩结算后吸收正向剩余空间（先于 justify-content / align-items，
+ *   并阻止交叉轴 stretch），负剩余按 0。absolute/fixed 在尺寸确定且左右或上下 inset 均非 auto 时，
+ *   由 auto margin 吸收方程剩余空间（负剩余按 0）。grid 项在各自网格区域内按同一规则吸收剩余。
+ *   flex/grid 的 auto margin 不参与轨道/主轴基准尺寸（按 0 计）。
  * - 长度单位：PX、PCT（百分比相对包含块内容宽/高；高度百分比在包含块高度不确定时为 auto）、
  *   EM（相对自身 fontSize）/ REM（相对根元素计算 font-size，经 `options.getRootFontSize(node)`
  *   或 `options.rootFontSize` 注入，缺省取布局根节点样式记录的 FONT_SIZE，再缺省 16px）/
@@ -24,11 +37,25 @@
  * - **第一版不做 margin collapse**：块流中相邻兄弟的 margin-bottom + margin-top 直接相加，
  *   父子 margin 也不合并。
  * - 块流 width:auto 填满包含块内容宽；shrink-to-fit 只用 max-content 首选宽（不计算 min-content）。
- * - 行内文本节点的换行由注入的 `measureTextRun({ text, style, record })` 决定：
- *   回调返回 `{ width, height, lines?: [{x,y,w,h}] }`，`lines` 为相对文本节点盒子左上角的行框，
- *   引擎按节点位置平移后写入该文本节点 `LayoutBox.lines`（绝对坐标）。JS 引擎只在行内项之间断行，
- *   不拆分单个文本 run。未注入回调时使用确定性回退估算（width = text.length * fontSize * 0.5，
- *   height = lineHeight 或 fontSize * 1.2，单行）。
+ * - CSS 可折叠纯空白文本节点（仅含 `[ \t\r\n\f]`）在 block / flex / grid / inline 格式化中不产生
+ *   item、不占 gap、不占网格单元、不产生行高（`white-space` 为 `pre` / `pre-wrap` / `break-spaces`
+ *   （含枚举值 3 与原始值 5 或对应字符串）时保留并照常测量；`nowrap` / `pre-line` 仍视为可折叠）。
+ *   块流行内上下文里，两个行内兄弟之间的纯空白节点折叠为 1 个空格项（连续空白节点合并），
+ *   位于行内 run 首尾或与块级子项相邻时丢弃，从而保留 `inline span + 空白 + inline span`
+ *   之间的有意义间距而不产生多余行盒。
+ * - 行内文本节点的换行由注入的 `measureTextRun({ text, style, record, maxWidth?, availableWidth? })`
+ *   决定：回调返回 `{ width, height, lines?: [{x,y,w,h}] }`，`lines` 为相对文本节点盒子左上角的行框，
+ *   引擎按节点位置平移后写入该文本节点 `LayoutBox.lines`（绝对坐标）。行内格式化时 `maxWidth` 与
+ *   `availableWidth` 均传入包含块 content 宽度（`ctx.width`）；回调返回多行 `lines` 时直接采用该
+ *   分行结果定位文本盒：第一行相对节点第一行起始位置放置，其后各行相对包含块行内起点（`ctx.left`）
+ *   放置，后续行内项从最后一行末尾继续排布；若行 2..N 的垂直区间侵入同行已放行内项
+ *   （如高大的 inline-block 图标）的底部，则仅将行 2..N 下推到 `lineBottom`（文本盒高度
+ *   随之扩展，第一行位置不变），避免重叠。若回调未折行（仅 1 行）且宽度超出
+ *   `maxWidth`，且 `white-space` 允许软折行（normal / pre-wrap / pre-line），引擎按换行机会
+ *   （空白、CJK 字符边界与必要时的硬切分）回退拆行并回填 `lines`；nowrap / pre 不软折行。
+ *   未注入回调时使用确定性回退估算（width = text.length * fontSize * 0.5，
+ *   height = lineHeight 或 fontSize * 1.2，单行；仅在行内超宽时按同一规则回退拆行）。
+ *   `LayoutBox` 仍以单个文本节点盒输出，`lines` 携带每行行框。
  * - display：支持 block / inline / inline-block / none / flex / inline-flex；display:grid / inline-grid
  *   在 `options.getGridStyle(node)` 返回声明对象时走下方 CSS Grid 近似实现；未提供回调或回调返回
  *   null/非对象时，GRID 按块流、INLINE_GRID 按行内块降级（与旧行为一致）。
@@ -98,6 +125,7 @@ import {
   POSITION,
   STYLE_U32,
   UNIT,
+  WHITE_SPACE,
   createStyleRecord,
   readStyleF32,
   readStyleI32,
@@ -119,6 +147,9 @@ export const LAYOUT_SPEC = Object.freeze({
   flexBasisVia: 'options.getFlexBasis',
   gridStyleVia: 'options.getGridStyle',
   remBaseVia: 'options.getRootFontSize|options.rootFontSize|root FONT_SIZE',
+  autoMarginsVia: 'options.getMarginAuto|NaN margin slots|style string fields',
+  whitespaceCollapse: 'collapsed-whitespace-text-nodes-skipped',
+  inlineTextWrap: 'measureTextRun.maxWidth|line-break-fallback',
 });
 
 const EMPTY_ARRAY = Object.freeze([]);
@@ -199,6 +230,249 @@ function getNodeText(node) {
 function getChildren(node) {
   if (isTextNode(node)) return EMPTY_ARRAY;
   return childListOf(node);
+}
+
+// ---------------------------------------------------------------------------
+// 空白文本折叠策略
+// ---------------------------------------------------------------------------
+
+const WHITE_SPACE_BREAK_SPACES = 5;
+const COLLAPSIBLE_WS_ONLY_RE = /^[ \t\r\n\f]+$/;
+
+function isWhitespaceOnlyText(text) {
+  return typeof text === 'string' && text.length > 0 && COLLAPSIBLE_WS_ONLY_RE.test(text);
+}
+
+function normalizeWhiteSpaceName(ws) {
+  if (typeof ws !== 'string') return null;
+  return ws.trim().toLowerCase().replace(/_/g, '-');
+}
+
+function isPreservingWhiteSpace(ws) {
+  if (typeof ws === 'string') {
+    const s = normalizeWhiteSpaceName(ws);
+    return s === 'pre' || s === 'pre-wrap' || s === 'prewrap' || s === 'break-spaces';
+  }
+  return ws === WHITE_SPACE.PRE || ws === WHITE_SPACE.PRE_WRAP || ws === WHITE_SPACE_BREAK_SPACES;
+}
+
+function allowsSoftWrap(ws) {
+  if (typeof ws === 'string') {
+    const s = normalizeWhiteSpaceName(ws);
+    return s === 'normal' || s === 'pre-wrap' || s === 'prewrap' || s === 'pre-line' || s === 'preline' || s === 'break-spaces';
+  }
+  return ws === WHITE_SPACE.NORMAL || ws === WHITE_SPACE.PRE_WRAP || ws === WHITE_SPACE.PRE_LINE || ws === WHITE_SPACE_BREAK_SPACES;
+}
+
+function textStyleSnapshot(env, node, inheritedS) {
+  const rec = env.getStyle(node);
+  if (rec == null) return inheritedS || getSnapshot(env, null);
+  return getSnapshot(env, rec);
+}
+
+// ---------------------------------------------------------------------------
+// auto margin 标记解析（NaN 槽位 / 字符串 style 字段 / options.getMarginAuto）
+// ---------------------------------------------------------------------------
+
+const MARGIN_SIDE_ALIASES = Object.freeze({
+  top: 'top', mt: 'top', margintop: 'top', 'margin-top': 'top',
+  right: 'right', mr: 'right', marginright: 'right', 'margin-right': 'right',
+  bottom: 'bottom', mb: 'bottom', marginbottom: 'bottom', 'margin-bottom': 'bottom',
+  left: 'left', ml: 'left', marginleft: 'left', 'margin-left': 'left',
+  'block-start': 'top', 'block-end': 'bottom', 'inline-start': 'left', 'inline-end': 'right',
+});
+
+function marginSideFromKey(key) {
+  if (typeof key !== 'string') return null;
+  return MARGIN_SIDE_ALIASES[key.trim().toLowerCase()] || null;
+}
+
+function isAutoMarker(v) {
+  if (v === true) return true;
+  if (typeof v === 'string') return v.trim().toLowerCase() === 'auto';
+  if (v && typeof v === 'object') {
+    if (v.auto === true) return true;
+    const raw = v.unit !== undefined ? v.unit : (v.u !== undefined ? v.u : (v.value !== undefined ? v.value : v.v));
+    return typeof raw === 'string' && raw.trim().toLowerCase() === 'auto';
+  }
+  return false;
+}
+
+function applyShorthandTokens(tokens, out, tokenIsAuto) {
+  const vals = tokens.map((t) => tokenIsAuto(t));
+  if (vals.length === 1) {
+    if (vals[0]) { out.top = true; out.right = true; out.bottom = true; out.left = true; }
+  } else if (vals.length === 2) {
+    if (vals[0]) { out.top = true; out.bottom = true; }
+    if (vals[1]) { out.left = true; out.right = true; }
+  } else if (vals.length === 3) {
+    if (vals[0]) out.top = true;
+    if (vals[1]) { out.left = true; out.right = true; }
+    if (vals[2]) out.bottom = true;
+  } else if (vals.length >= 4) {
+    if (vals[0]) out.top = true;
+    if (vals[1]) out.right = true;
+    if (vals[2]) out.bottom = true;
+    if (vals[3]) out.left = true;
+  }
+}
+
+function parseMarginAutoString(raw, out) {
+  if (typeof raw !== 'string') return;
+  let s = raw.trim();
+  if (!s) return;
+  s = s.replace(/!important\s*$/i, '').trim();
+  if (!s) return;
+  const parts = s.split(/[,\s]+/).filter(Boolean);
+  if (!parts.length) return;
+  const sideNames = parts.map((p) => marginSideFromKey(p.replace(/^-/, '')));
+  const hasAutoWord = parts.some((p) => p.toLowerCase() === 'auto');
+  if (!hasAutoWord && sideNames.every((s) => s !== null)) {
+    for (let i = 0; i < sideNames.length; i++) out[sideNames[i]] = true;
+    return;
+  }
+  if (parts.length <= 4) {
+    applyShorthandTokens(parts, out, (t) => String(t).trim().toLowerCase() === 'auto');
+  }
+}
+
+function readStyleFieldValue(source, key) {
+  try {
+    const v = source[key];
+    return v === undefined || v === null ? undefined : v;
+  } catch (_fieldError) {
+    return undefined;
+  }
+}
+
+function parseStyleTextMargins(text, out) {
+  if (typeof text !== 'string' || !text) return;
+  const decls = text.split(';');
+  for (let i = 0; i < decls.length; i++) {
+    const decl = decls[i];
+    const idx = decl.indexOf(':');
+    if (idx < 0) continue;
+    const prop = decl.slice(0, idx).trim().toLowerCase();
+    const val = decl.slice(idx + 1).trim();
+    if (!val) continue;
+    if (prop === 'margin' || prop === 'margin-all') {
+      parseMarginAutoString(val, out);
+      continue;
+    }
+    const side = marginSideFromKey(prop);
+    if (side && isAutoMarker(val)) out[side] = true;
+  }
+}
+
+function readMarginAutoFromStyleFields(source, out) {
+  if (source == null) return;
+  if (typeof source === 'string') { parseStyleTextMargins(source, out); return; }
+  if (typeof source !== 'object') return;
+  const cssText = readStyleFieldValue(source, 'cssText');
+  if (typeof cssText === 'string') parseStyleTextMargins(cssText, out);
+  const getProp = readStyleFieldValue(source, 'getPropertyValue');
+  if (typeof getProp === 'function') {
+    const props = ['margin', 'margin-top', 'margin-right', 'margin-bottom', 'margin-left'];
+    for (let i = 0; i < props.length; i++) {
+      let val;
+      try { val = getProp.call(source, props[i]); } catch (_getError) { val = undefined; }
+      if (typeof val !== 'string' || !val.trim()) continue;
+      if (props[i] === 'margin') parseMarginAutoString(val, out);
+      else {
+        const side = marginSideFromKey(props[i]);
+        if (side && isAutoMarker(val)) out[side] = true;
+      }
+    }
+  }
+  let keys = EMPTY_ARRAY;
+  try { keys = Object.keys(source); } catch (_keysError) { keys = EMPTY_ARRAY; }
+  for (let i = 0; i < keys.length; i++) {
+    const key = keys[i];
+    if (key === 'margin' || key === 'marginAll') {
+      const v = readStyleFieldValue(source, key);
+      if (typeof v === 'string') parseMarginAutoString(v, out);
+      else if (Array.isArray(v)) applyShorthandTokens(v.slice(0, 4), out, isAutoMarker);
+      continue;
+    }
+    const side = marginSideFromKey(key);
+    if (!side) continue;
+    if (isAutoMarker(readStyleFieldValue(source, key))) out[side] = true;
+  }
+  const marginsObj = readStyleFieldValue(source, 'margins');
+  if (marginsObj && typeof marginsObj === 'object' && marginsObj !== source) {
+    readMarginAutoFromStyleFields(marginsObj, out);
+  }
+}
+
+function parseMarginAutoHookValue(value, out) {
+  if (value == null || value === false) return;
+  if (value === true) { out.top = true; out.right = true; out.bottom = true; out.left = true; return; }
+  if (typeof value === 'string') { parseMarginAutoString(value, out); return; }
+  if (Array.isArray(value)) {
+    if (!value.length) return;
+    const sides = value.map((v) => (typeof v === 'string' ? marginSideFromKey(v.replace(/^-/, '')) : null));
+    const hasAutoWord = value.some((v) => typeof v === 'string' && v.trim().toLowerCase() === 'auto');
+    if (!hasAutoWord && sides.every((s) => s !== null)) {
+      for (let i = 0; i < sides.length; i++) out[sides[i]] = true;
+      return;
+    }
+    applyShorthandTokens(value.slice(0, 4), out, isAutoMarker);
+    return;
+  }
+  if (typeof value === 'object') parseMarginAutoFromHookObject(value, out, new Set());
+}
+
+function parseMarginAutoFromHookObject(obj, out, seen) {
+  if (!obj || typeof obj !== 'object' || seen.has(obj)) return;
+  seen.add(obj);
+  if (typeof obj.getPropertyValue === 'function') readMarginAutoFromStyleFields(obj, out);
+  let keys = EMPTY_ARRAY;
+  try { keys = Object.keys(obj); } catch (_keysError) { keys = EMPTY_ARRAY; }
+  for (let i = 0; i < keys.length; i++) {
+    const key = keys[i];
+    const v = readStyleFieldValue(obj, key);
+    if (key === 'margin' || key === 'marginAll' || key === 'shorthand') {
+      if (typeof v === 'string') parseMarginAutoString(v, out);
+      else if (Array.isArray(v)) applyShorthandTokens(v.slice(0, 4), out, isAutoMarker);
+      continue;
+    }
+    if (key === 'sides' || key === 'auto') {
+      if (Array.isArray(v) || typeof v === 'string' || v === true) parseMarginAutoHookValue(v, out);
+      continue;
+    }
+    const side = marginSideFromKey(key);
+    if (side && isAutoMarker(v)) out[side] = true;
+  }
+}
+
+function marginAutoOf(env, node, record) {
+  if (node && typeof node === 'object' && env.marginAutoCache.has(node)) return env.marginAutoCache.get(node);
+  const out = { top: false, right: false, bottom: false, left: false };
+  if (record != null && typeof record === 'object') {
+    try {
+      if (Number.isNaN(readStyleF32(record, STYLE_U32.MT))) out.top = true;
+      if (Number.isNaN(readStyleF32(record, STYLE_U32.MR))) out.right = true;
+      if (Number.isNaN(readStyleF32(record, STYLE_U32.MB))) out.bottom = true;
+      if (Number.isNaN(readStyleF32(record, STYLE_U32.ML))) out.left = true;
+    } catch (_nanError) {
+      // 非 typed StyleRecord：只读字符串字段形式。
+    }
+    try { readMarginAutoFromStyleFields(record, out); } catch (_recordFieldsError) { /* ignore malformed style fields */ }
+  }
+  if (node && typeof node === 'object') {
+    try {
+      if (node.styleRecord != null && node.styleRecord !== record) readMarginAutoFromStyleFields(node.styleRecord, out);
+    } catch (_styleRecordError) { /* ignore */ }
+    try {
+      if (node.style != null) readMarginAutoFromStyleFields(node.style, out);
+    } catch (_styleError) { /* ignore */ }
+  }
+  if (typeof env.getMarginAuto === 'function') {
+    try { parseMarginAutoHookValue(env.getMarginAuto(node), out); } catch (_hookError) { /* ignore */ }
+  }
+  const frozen = { top: out.top, right: out.right, bottom: out.bottom, left: out.left };
+  if (node && typeof node === 'object') env.marginAutoCache.set(node, frozen);
+  return frozen;
 }
 
 // ---------------------------------------------------------------------------
@@ -287,7 +561,31 @@ function edgesOf(S) {
     marR: finiteOr(S.mr, 0),
     marT: finiteOr(S.mt, 0),
     marB: finiteOr(S.mb, 0),
+    marAutoL: false,
+    marAutoR: false,
+    marAutoT: false,
+    marAutoB: false,
   };
+}
+
+function edgesFor(env, node, S) {
+  const E = edgesOf(S);
+  if (!node || typeof node !== 'object' || isTextNode(node)) return E;
+  const record = env.getStyle(node);
+  const auto = marginAutoOf(env, node, record == null ? null : record);
+  if (auto.left) { E.marAutoL = true; E.marL = 0; }
+  if (auto.right) { E.marAutoR = true; E.marR = 0; }
+  if (auto.top) { E.marAutoT = true; E.marT = 0; }
+  if (auto.bottom) { E.marAutoB = true; E.marB = 0; }
+  return E;
+}
+
+function distributeAutoMargins(free, leadAuto, trailAuto, leadVal, trailVal) {
+  if (!(free > LAYOUT_EPS)) return { lead: leadVal, trail: trailVal };
+  if (leadAuto && trailAuto) return { lead: leadVal + free / 2, trail: trailVal + free / 2 };
+  if (leadAuto) return { lead: leadVal + free, trail: trailVal };
+  if (trailAuto) return { lead: leadVal, trail: trailVal + free };
+  return { lead: leadVal, trail: trailVal };
 }
 
 function resolveLength(len, base, S, vp, rootFontSize) {
@@ -381,31 +679,23 @@ function normalizeBasisSpec(spec) {
 // 文本测量
 // ---------------------------------------------------------------------------
 
-function measureText(env, node) {
-  const cached = env.measureCache.get(node);
-  if (cached) return cached;
-  const text = getNodeText(node);
-  const record = env.getStyle(node);
-  const style = getSnapshot(env, record == null ? null : record);
+function widthCacheKey(maxWidth) {
+  return Number.isFinite(maxWidth) && maxWidth >= 0 ? 'w' + maxWidth : 'n';
+}
+
+function normalizeMeasured(out) {
   let width = 0;
   let height = 0;
   let rawLines = null;
-  if (typeof env.measureTextRun === 'function') {
-    env.measuredTextNodes.add(node);
-    const out = env.measureTextRun({ text, style, record: record == null ? null : record });
-    if (out && typeof out === 'object') {
-      width = Number.isFinite(out.width) ? Math.max(0, out.width) : 0;
-      height = Number.isFinite(out.height) ? Math.max(0, out.height) : 0;
-      if (Array.isArray(out.lines)) rawLines = out.lines;
-    }
-  } else {
-    const fs = Number.isFinite(style.fontSize) && style.fontSize > 0 ? style.fontSize : 16;
-    width = Math.max(0, text.length * fs * 0.5);
-    height = Number.isFinite(style.lineHeight) && style.lineHeight > 0 ? style.lineHeight : fs * 1.2;
+  if (out && typeof out === 'object') {
+    width = Number.isFinite(out.width) ? Math.max(0, out.width) : 0;
+    height = Number.isFinite(out.height) ? Math.max(0, out.height) : 0;
+    if (Array.isArray(out.lines)) rawLines = out.lines;
   }
   const lines = [];
   if (rawLines) {
-    for (const l of rawLines) {
+    for (let i = 0; i < rawLines.length; i++) {
+      const l = rawLines[i];
       if (!l || typeof l !== 'object') continue;
       lines.push({
         x: finiteOr(l.x, 0),
@@ -416,25 +706,291 @@ function measureText(env, node) {
     }
   }
   if (!lines.length) lines.push({ x: 0, y: 0, w: width, h: height });
-  const measured = { width, height, lines };
-  env.measureCache.set(node, measured);
+  return { width, height, lines };
+}
+
+function estimateLineHeight(style) {
+  const fs = Number.isFinite(style.fontSize) && style.fontSize > 0 ? style.fontSize : 16;
+  return Number.isFinite(style.lineHeight) && style.lineHeight > 0 ? style.lineHeight : fs * 1.2;
+}
+
+function measureRunRaw(env, text, style, record, maxWidth) {
+  if (typeof env.measureTextRun === 'function') {
+    const input = { text, style, record: record == null ? null : record };
+    if (Number.isFinite(maxWidth) && maxWidth >= 0) {
+      input.maxWidth = maxWidth;
+      input.availableWidth = maxWidth;
+    }
+    return normalizeMeasured(env.measureTextRun(input));
+  }
+  const fs = Number.isFinite(style.fontSize) && style.fontSize > 0 ? style.fontSize : 16;
+  const width = Math.max(0, text.length * fs * 0.5);
+  const height = estimateLineHeight(style);
+  return { width, height, lines: [{ x: 0, y: 0, w: width, h: height }] };
+}
+
+const FALLBACK_PROHIBIT_START = new Set(Array.from('，。、；：！？）】』」》”’…％,.;:!?)]}%'));
+const FALLBACK_PROHIBIT_END = new Set(Array.from('（【「『《‘“([{<'));
+
+function isCjkFallbackChar(cp) {
+  return (cp >= 0x2e80 && cp <= 0x303e)
+    || (cp >= 0x3040 && cp <= 0x30ff)
+    || (cp >= 0x3100 && cp <= 0x312f)
+    || (cp >= 0x31c0 && cp <= 0x31ef)
+    || (cp >= 0x3400 && cp <= 0x4dbf)
+    || (cp >= 0x4e00 && cp <= 0x9fff)
+    || (cp >= 0xac00 && cp <= 0xd7a3)
+    || (cp >= 0xf900 && cp <= 0xfaff)
+    || (cp >= 0xff00 && cp <= 0xffef)
+    || (cp >= 0x20000 && cp <= 0x2fa1f);
+}
+
+function fallbackTokenizeLine(line) {
+  const units = [];
+  let word = '';
+  const pushUnit = (text) => {
+    if (!text) return;
+    if (units.length && !units[units.length - 1].space && FALLBACK_PROHIBIT_START.has(text.codePointAt(0))) {
+      const prev = units[units.length - 1];
+      prev.text += text;
+      return;
+    }
+    units.push({ text, space: false, attachNext: false });
+    if (FALLBACK_PROHIBIT_END.has(text.codePointAt(text.length - 1))) {
+      units[units.length - 1].attachNext = true;
+    }
+  };
+  const flushWord = () => {
+    if (word) {
+      pushUnit(word);
+      word = '';
+    }
+  };
+  for (const ch of line) {
+    const cp = ch.codePointAt(0);
+    if (cp === 0x20 || cp === 0x09) {
+      flushWord();
+      const last = units.length ? units[units.length - 1] : null;
+      if (!last || !last.space) units.push({ text: ' ', space: true, attachNext: false });
+      continue;
+    }
+    if (isCjkFallbackChar(cp)) {
+      flushWord();
+      pushUnit(ch);
+      continue;
+    }
+    word += ch;
+  }
+  flushWord();
+  const merged = [];
+  for (let i = 0; i < units.length; i++) {
+    const u = units[i];
+    if (merged.length) {
+      const prev = merged[merged.length - 1];
+      if (prev.attachNext && !u.space) {
+        prev.text += u.text;
+        prev.attachNext = FALLBACK_PROHIBIT_END.has(prev.text.codePointAt(prev.text.length - 1));
+        continue;
+      }
+    }
+    merged.push(u);
+  }
+  return merged;
+}
+
+function wrapFallbackText(env, text, style, record, maxWidth, baseHeight) {
+  const pieceCache = new Map();
+  const measurePiece = (piece) => {
+    let m = pieceCache.get(piece);
+    if (m !== undefined) return m;
+    if (!piece) {
+      m = { w: 0, h: baseHeight };
+    } else if (typeof env.measureTextRun === 'function') {
+      const raw = measureRunRaw(env, piece, style, record, null);
+      m = { w: raw.width, h: raw.height > 0 ? raw.height : baseHeight };
+    } else {
+      const fs = Number.isFinite(style.fontSize) && style.fontSize > 0 ? style.fontSize : 16;
+      m = { w: Math.max(0, piece.length * fs * 0.5), h: baseHeight };
+    }
+    pieceCache.set(piece, m);
+    return m;
+  };
+  const ws = style.whiteSpace;
+  let preserveSpaces = false;
+  let preserveNewlines = false;
+  let collapseSpaces = true;
+  if (typeof ws === 'string') {
+    const nm = normalizeWhiteSpaceName(ws);
+    preserveSpaces = nm === 'pre-wrap' || nm === 'break-spaces';
+    preserveNewlines = nm === 'pre-wrap' || nm === 'pre-line' || nm === 'break-spaces';
+    collapseSpaces = !preserveSpaces;
+  } else {
+    preserveSpaces = ws === WHITE_SPACE.PRE_WRAP || ws === WHITE_SPACE_BREAK_SPACES;
+    preserveNewlines = ws === WHITE_SPACE.PRE_WRAP || ws === WHITE_SPACE.PRE_LINE || ws === WHITE_SPACE_BREAK_SPACES;
+    collapseSpaces = !preserveSpaces;
+  }
+  const lineTexts = [];
+  const wrapPreserveSegment = (segment) => {
+    let chunk = '';
+    let chunkW = 0;
+    for (const ch of segment) {
+      const cm = measurePiece(ch);
+      if (chunk !== '' && chunkW + cm.w > maxWidth + LAYOUT_EPS) {
+        lineTexts.push(chunk);
+        chunk = ch;
+        chunkW = cm.w;
+      } else {
+        chunk += ch;
+        chunkW += cm.w;
+      }
+    }
+    lineTexts.push(chunk);
+  };
+  const hardSplitToken = (tokenText) => {
+    let chunk = '';
+    let chunkW = 0;
+    for (const ch of tokenText) {
+      const cm = measurePiece(ch);
+      if (chunk !== '' && chunkW + cm.w > maxWidth + LAYOUT_EPS) {
+        lineTexts.push(chunk);
+        chunk = ch;
+        chunkW = cm.w;
+      } else {
+        chunk += ch;
+        chunkW += cm.w;
+      }
+    }
+    return { chunk, chunkW };
+  };
+  const wrapCollapsedSegment = (segment) => {
+    const units = fallbackTokenizeLine(segment);
+    if (!units.length) {
+      lineTexts.push('');
+      return;
+    }
+    const spaceW = measurePiece(' ').w;
+    let cur = '';
+    let curW = 0;
+    let pendingSpace = false;
+    for (let i = 0; i < units.length; i++) {
+      const u = units[i];
+      if (u.space) {
+        if (cur !== '') pendingSpace = true;
+        continue;
+      }
+      const um = measurePiece(u.text);
+      const sepW = pendingSpace ? spaceW : 0;
+      if (cur !== '' && curW + sepW + um.w <= maxWidth + LAYOUT_EPS) {
+        cur += (pendingSpace ? ' ' : '') + u.text;
+        curW += sepW + um.w;
+        pendingSpace = false;
+        continue;
+      }
+      if (cur !== '') {
+        lineTexts.push(cur);
+        cur = '';
+        curW = 0;
+      }
+      pendingSpace = false;
+      if (um.w <= maxWidth + LAYOUT_EPS) {
+        cur = u.text;
+        curW = um.w;
+      } else {
+        const tail = hardSplitToken(u.text);
+        cur = tail.chunk;
+        curW = tail.chunkW;
+      }
+    }
+    if (cur !== '') lineTexts.push(cur);
+  };
+  const unified = (text == null ? '' : String(text)).replace(/\r\n?/g, '\n');
+  const segments = preserveNewlines ? unified.split('\n') : [unified];
+  for (let i = 0; i < segments.length; i++) {
+    const seg = segments[i];
+    if (preserveSpaces) {
+      wrapPreserveSegment(seg);
+    } else if (collapseSpaces) {
+      wrapCollapsedSegment(preserveNewlines ? seg.replace(/[ \t\f\v]+/g, ' ') : seg.replace(/[ \t\n\f\r]+/g, ' '));
+    } else {
+      wrapPreserveSegment(seg);
+    }
+  }
+  if (!lineTexts.length) lineTexts.push('');
+  const lineH = baseHeight > 0 ? baseHeight : estimateLineHeight(style);
+  const outLines = [];
+  let maxW = 0;
+  for (let i = 0; i < lineTexts.length; i++) {
+    const lt = lineTexts[i];
+    const w = lt ? measurePiece(lt).w : 0;
+    if (w > maxW) maxW = w;
+    outLines.push({ x: 0, y: i * lineH, w, h: lineH });
+  }
+  return { width: maxW, height: outLines.length * lineH, lines: outLines };
+}
+
+function measureText(env, node, maxWidth, styleOverride) {
+  const wKey = widthCacheKey(maxWidth);
+  let byNode = env.measureCache.get(node);
+  if (!byNode) {
+    byNode = new Map();
+    env.measureCache.set(node, byNode);
+  }
+  if (byNode.has(wKey)) return byNode.get(wKey);
+  const text = getNodeText(node);
+  const record = env.getStyle(node);
+  const style = styleOverride && typeof styleOverride === 'object'
+    ? styleOverride
+    : getSnapshot(env, record == null ? null : record);
+  if (typeof env.measureTextRun === 'function') env.measuredTextNodes.add(node);
+  let measured = measureRunRaw(env, text, style, record == null ? null : record, maxWidth);
+  if (Number.isFinite(maxWidth) && maxWidth > 0 && allowsSoftWrap(style.whiteSpace)
+    && measured.lines.length <= 1 && measured.width > maxWidth + LAYOUT_EPS) {
+    const baseH = measured.height > 0 ? measured.height : estimateLineHeight(style);
+    measured = wrapFallbackText(env, text, style, record == null ? null : record, maxWidth, baseH);
+  }
+  byNode.set(wKey, measured);
   return measured;
 }
 
-function createTextBox(env, node, x, y, measured, clipOwner) {
+function measureCollapsedSpace(env, node, style) {
+  const record = env.getStyle(node);
+  const recKey = record && typeof record === 'object' ? record : style;
+  if (env.spaceCache.has(recKey)) return env.spaceCache.get(recKey);
+  if (typeof env.measureTextRun === 'function') env.measuredTextNodes.add(node);
+  const measured = measureRunRaw(env, ' ', style, record == null ? null : record, null);
+  env.spaceCache.set(recKey, measured);
+  return measured;
+}
+
+function measureTextItem(env, item, maxWidth) {
+  if (item.collapsed) {
+    const S = item.S || textStyleSnapshot(env, item.node, null);
+    return measureCollapsedSpace(env, item.node, S);
+  }
+  return measureText(env, item.node, maxWidth, item.S || undefined);
+}
+
+function createTextBox(env, node, x, y, measured, clipOwner, lineAnchorX, wrappedLineShiftY = 0) {
+  const lines = measured.lines.map((l, i) => ({
+    x: (i === 0 || lineAnchorX == null) ? x + l.x : lineAnchorX + l.x,
+    y: y + l.y + (i > 0 ? wrappedLineShiftY : 0),
+    w: l.w,
+    h: l.h,
+  }));
+  const boxH = measured.height + (measured.lines.length > 1 ? wrappedLineShiftY : 0);
   const box = {
     node,
     x, y,
     w: measured.width,
-    h: measured.height,
+    h: boxH,
     contentX: x,
     contentY: y,
     contentW: measured.width,
-    contentH: measured.height,
-    lines: measured.lines.map((l) => ({ x: x + l.x, y: y + l.y, w: l.w, h: l.h })),
+    contentH: boxH,
+    lines,
     clipOwner: clipOwner || null,
     clipsSelf: false,
-    paddingBox: [x, y, measured.width, measured.height],
+    paddingBox: [x, y, measured.width, boxH],
     scrollRight: x + measured.width,
     innerScrollRight: x + measured.width,
     scrollWidth: undefined,
@@ -449,13 +1005,17 @@ function createTextBox(env, node, x, y, measured, clipOwner) {
 // 首选（max-content）宽度
 // ---------------------------------------------------------------------------
 
-function collectInFlowChildren(env, node) {
+function collectInFlowChildren(env, node, parentS) {
   const out = [];
   const kids = getChildren(node);
   for (let i = 0; i < kids.length; i++) {
     const kid = kids[i];
     if (isTextNode(kid)) {
-      if (getNodeText(kid) !== '') out.push({ kind: 'text', node: kid });
+      const text = getNodeText(kid);
+      if (text === '') continue;
+      const tS = textStyleSnapshot(env, kid, parentS);
+      if (isWhitespaceOnlyText(text) && !isPreservingWhiteSpace(tS.whiteSpace)) continue;
+      out.push({ kind: 'text', node: kid, S: tS });
       continue;
     }
     const kS = getSnapshot(env, env.getStyle(kid));
@@ -464,6 +1024,53 @@ function collectInFlowChildren(env, node) {
     out.push({ kind: 'element', node: kid, S: kS });
   }
   return out;
+}
+
+// 块容器子项归类：折叠纯空白文本节点；在两个行内兄弟之间保留 1 个折叠空格项，
+// 行内 run 首尾或与块级子项相邻的空白丢弃。out-of-flow 子项按文档顺序保留 token 以便登记。
+function blockFlowTokens(env, node, S) {
+  const tokens = [];
+  const kids = getChildren(node);
+  let pendingSpace = null;
+  let hasInline = false;
+  const flushPendingSpace = () => {
+    if (pendingSpace && hasInline) {
+      tokens.push({ kind: 'text', node: pendingSpace.node, S: pendingSpace.S, collapsed: true });
+    }
+    pendingSpace = null;
+  };
+  for (let i = 0; i < kids.length; i++) {
+    const kid = kids[i];
+    if (isTextNode(kid)) {
+      const text = getNodeText(kid);
+      if (text === '') continue;
+      const tS = textStyleSnapshot(env, kid, S);
+      if (isWhitespaceOnlyText(text) && !isPreservingWhiteSpace(tS.whiteSpace)) {
+        if (!pendingSpace) pendingSpace = { node: kid, S: tS };
+        continue;
+      }
+      flushPendingSpace();
+      tokens.push({ kind: 'text', node: kid, S: tS, collapsed: false });
+      hasInline = true;
+      continue;
+    }
+    const kS = getSnapshot(env, env.getStyle(kid));
+    if (kS.display === DISPLAY.NONE) continue;
+    if (kS.position === POSITION.ABSOLUTE || kS.position === POSITION.FIXED) {
+      tokens.push({ kind: 'out-of-flow', node: kid, S: kS });
+      continue;
+    }
+    if (isBlockLevelDisplay(kS.display)) {
+      pendingSpace = null;
+      hasInline = false;
+      tokens.push({ kind: 'block', node: kid, S: kS });
+    } else {
+      flushPendingSpace();
+      tokens.push({ kind: 'inline', node: kid, S: kS });
+      hasInline = true;
+    }
+  }
+  return tokens;
 }
 
 function preferredBorderW(env, node, cbW, ignoreWidth = false) {
@@ -484,7 +1091,7 @@ function preferredBorderWCore(env, node, cbW, ignoreWidth) {
   const record = env.getStyle(node);
   const S = getSnapshot(env, record == null ? null : record);
   if (S.display === DISPLAY.NONE) return 0;
-  const E = edgesOf(S);
+  const E = edgesFor(env, node, S);
   const isBorderBox = S.boxSizing === BOX_SIZING.BORDER_BOX;
   const padH = E.padH + E.borH;
   const vp = env.viewport;
@@ -501,15 +1108,15 @@ function preferredBorderWCore(env, node, cbW, ignoreWidth) {
   } else if (isFlexDisplay(S.display)) {
     const isRow = S.flexDir === FLEX_DIRECTION.ROW || S.flexDir === FLEX_DIRECTION.ROW_REVERSE;
     const gap = Math.max(0, finiteOr(isRow ? S.gapX : S.gapY, 0));
-    const items = collectInFlowChildren(env, node);
+    const items = collectInFlowChildren(env, node, S);
     if (isRow) {
       let sum = 0;
       let count = 0;
       for (const it of items) {
         if (it.kind === 'text') {
-          sum += measureText(env, it.node).width;
+          sum += measureText(env, it.node, undefined, it.S).width;
         } else {
-          const iE = edgesOf(it.S);
+          const iE = edgesFor(env, it.node, it.S);
           sum += preferredBorderW(env, it.node, cbW) + iE.marL + iE.marR;
         }
         count += 1;
@@ -519,9 +1126,9 @@ function preferredBorderWCore(env, node, cbW, ignoreWidth) {
       for (const it of items) {
         let w;
         if (it.kind === 'text') {
-          w = measureText(env, it.node).width;
+          w = measureText(env, it.node, undefined, it.S).width;
         } else {
-          const iE = edgesOf(it.S);
+          const iE = edgesFor(env, it.node, it.S);
           w = preferredBorderW(env, it.node, cbW) + iE.marL + iE.marR;
         }
         if (w > inner) inner = w;
@@ -530,23 +1137,20 @@ function preferredBorderWCore(env, node, cbW, ignoreWidth) {
   } else {
     let inlineSum = 0;
     let maxBlock = 0;
-    const kids = getChildren(node);
-    for (let i = 0; i < kids.length; i++) {
-      const kid = kids[i];
-      if (isTextNode(kid)) {
-        if (getNodeText(kid) === '') continue;
-        inlineSum += measureText(env, kid).width;
-        continue;
-      }
-      const kS = getSnapshot(env, env.getStyle(kid));
-      if (kS.display === DISPLAY.NONE) continue;
-      if (kS.position === POSITION.ABSOLUTE || kS.position === POSITION.FIXED) continue;
-      const kE = edgesOf(kS);
-      const w = preferredBorderW(env, kid, cbW) + kE.marL + kE.marR;
-      if (isBlockLevelDisplay(kS.display)) {
+    const tokens = blockFlowTokens(env, node, S);
+    for (let i = 0; i < tokens.length; i++) {
+      const tok = tokens[i];
+      if (tok.kind === 'out-of-flow') continue;
+      if (tok.kind === 'block') {
+        const kE = edgesFor(env, tok.node, tok.S);
+        const w = preferredBorderW(env, tok.node, cbW) + kE.marL + kE.marR;
         if (w > maxBlock) maxBlock = w;
+      } else if (tok.kind === 'text') {
+        if (tok.collapsed) inlineSum += measureCollapsedSpace(env, tok.node, tok.S).width;
+        else inlineSum += measureText(env, tok.node, undefined, tok.S).width;
       } else {
-        inlineSum += w;
+        const kE = edgesFor(env, tok.node, tok.S);
+        inlineSum += preferredBorderW(env, tok.node, cbW) + kE.marL + kE.marR;
       }
     }
     inner = Math.max(maxBlock, inlineSum);
@@ -622,7 +1226,7 @@ function registerOutOfFlow(env, frame, node, S) {
 
 function computeInlineItemBorderW(env, item, cbW) {
   const S = item.S;
-  const E = edgesOf(S);
+  const E = edgesFor(env, item.node, S);
   const isBorderBox = S.boxSizing === BOX_SIZING.BORDER_BOX;
   const padH = E.padH + E.borH;
   let borderW = null;
@@ -640,9 +1244,10 @@ function computeInlineItemBorderW(env, item, cbW) {
 
 function layoutInlineRun(env, items, ctx) {
   let cursorX = 0;
-  let top = ctx.top;
-  let lineH = 0;
+  let lineBottom = ctx.top;
+  let itemBaseY = ctx.top;
   let inLine = false;
+  const containerWidth = Number.isFinite(ctx.width) ? ctx.width : null;
   for (let i = 0; i < items.length; i++) {
     const item = items[i];
     let ml = 0;
@@ -650,33 +1255,65 @@ function layoutInlineRun(env, items, ctx) {
     let mt = 0;
     let mb = 0;
     let outerW = 0;
+    let wrapW = 0;
     let borderW = null;
     let measured = null;
     if (item.kind === 'text') {
-      measured = measureText(env, item.node);
+      measured = measureTextItem(env, item, containerWidth);
       outerW = measured.width;
+      const firstLine = measured.lines.length ? measured.lines[0] : null;
+      wrapW = measured.lines.length > 1 && firstLine ? Math.max(0, firstLine.x + firstLine.w) : outerW;
     } else {
-      const E = edgesOf(item.S);
+      const E = edgesFor(env, item.node, item.S);
       ml = E.marL;
       mr = E.marR;
       mt = E.marT;
       mb = E.marB;
       borderW = computeInlineItemBorderW(env, item, ctx.width);
       outerW = borderW + ml + mr;
+      wrapW = outerW;
     }
-    if (inLine && outerW > 0 && cursorX + outerW > ctx.width + LAYOUT_EPS) {
-      top += lineH;
+    if (inLine && wrapW > 0 && cursorX + wrapW > ctx.width + LAYOUT_EPS) {
+      itemBaseY = lineBottom;
       cursorX = 0;
-      lineH = 0;
       inLine = false;
     }
-    const x = ctx.left + cursorX + ml;
-    const y = top + mt;
-    let box;
+    const startCursorX = cursorX;
+    const x = ctx.left + startCursorX + ml;
+    const y = itemBaseY + mt;
     if (item.kind === 'text') {
-      box = createTextBox(env, item.node, x, y, measured, ctx.clipOwner);
+      let wrappedShiftY = 0;
+      if (measured.lines.length > 1 && inLine) {
+        // 行 2..N 重新锚定到 ctx.left:若当前行上已有比某条后续行更高的
+        // 行内项,其底部仍侵入该行的垂直区间,则仅把行 2..N 下推到
+        // lineBottom(第一行与高行内项同行排布不变),避免重叠;行盒
+        // 高度随下推量扩展,后续行内项从下推后的最后一行继续。
+        const line1Bottom = lineBottom - itemBaseY;
+        for (let li = 1; li < measured.lines.length; li++) {
+          const lineTop = measured.lines[li].y;
+          const lineBot = lineTop + measured.lines[li].h;
+          if (lineTop < line1Bottom - LAYOUT_EPS && lineBot < line1Bottom + measured.lines[li].h - LAYOUT_EPS) {
+            wrappedShiftY = Math.max(0, line1Bottom - lineTop);
+            break;
+          }
+        }
+      }
+      const box = createTextBox(env, item.node, x, y, measured, ctx.clipOwner, ctx.left, wrappedShiftY);
+      const lastLine = measured.lines.length ? measured.lines[measured.lines.length - 1] : null;
+      const placedLast = box.lines.length ? box.lines[box.lines.length - 1] : null;
+      const textBottom = y + Math.max(box.h, placedLast ? placedLast.y - y + placedLast.h : 0);
+      if (textBottom > lineBottom) lineBottom = textBottom;
+      if (lastLine) {
+        cursorX = box.lines.length && measured.lines.length > 1
+          ? (box.lines[box.lines.length - 1].x - ctx.left) + lastLine.w
+          : startCursorX + lastLine.x + lastLine.w;
+        itemBaseY = placedLast ? placedLast.y : y + lastLine.y;
+      } else {
+        cursorX = startCursorX + measured.width;
+        itemBaseY = y;
+      }
     } else {
-      box = layoutElement(env, item.node, item.S, {
+      const box = layoutElement(env, item.node, item.S, {
         mode: 'inline',
         cbX: x,
         cbY: y,
@@ -685,17 +1322,16 @@ function layoutInlineRun(env, items, ctx) {
         forcedBorderW: borderW,
         clipOwner: ctx.clipOwner,
       });
+      const itemBottom = y + box.h + mb;
+      if (itemBottom > lineBottom) lineBottom = itemBottom;
+      cursorX = startCursorX + outerW;
     }
-    const outerH = box.h + mt + mb;
-    if (outerH > lineH) lineH = outerH;
-    cursorX += outerW;
     inLine = true;
   }
-  return top + (inLine ? lineH : 0);
+  return inLine ? lineBottom : ctx.top;
 }
 
 function layoutBlock(env, node, S, box, frame, contentX, contentY, contentW, definiteContentH) {
-  const kids = getChildren(node);
   let cursorY = contentY;
   let inlineItems = [];
   const flushInline = () => {
@@ -709,24 +1345,18 @@ function layoutBlock(env, node, S, box, frame, contentX, contentY, contentW, def
     });
     inlineItems = [];
   };
-  for (let i = 0; i < kids.length; i++) {
-    const kid = kids[i];
-    if (isTextNode(kid)) {
-      if (getNodeText(kid) === '') continue;
-      inlineItems.push({ kind: 'text', node: kid });
+  const tokens = blockFlowTokens(env, node, S);
+  for (let i = 0; i < tokens.length; i++) {
+    const tok = tokens[i];
+    if (tok.kind === 'out-of-flow') {
+      registerOutOfFlow(env, frame, tok.node, tok.S);
       continue;
     }
-    const kS = getSnapshot(env, env.getStyle(kid));
-    if (kS.display === DISPLAY.NONE) continue;
-    if (kS.position === POSITION.ABSOLUTE || kS.position === POSITION.FIXED) {
-      registerOutOfFlow(env, frame, kid, kS);
-      continue;
-    }
-    if (isBlockLevelDisplay(kS.display)) {
+    if (tok.kind === 'block') {
       flushInline();
-      const kE = edgesOf(kS);
+      const kE = edgesFor(env, tok.node, tok.S);
       const flowTop = cursorY + kE.marT;
-      const child = layoutElement(env, kid, kS, {
+      const child = layoutElement(env, tok.node, tok.S, {
         mode: 'flow-block',
         cbX: contentX,
         cbY: flowTop,
@@ -735,8 +1365,10 @@ function layoutBlock(env, node, S, box, frame, contentX, contentY, contentW, def
         clipOwner: frame.clipOwner,
       });
       cursorY = flowTop + child.h + kE.marB;
+    } else if (tok.kind === 'text') {
+      inlineItems.push({ kind: 'text', node: tok.node, S: tok.S, collapsed: tok.collapsed });
     } else {
-      inlineItems.push({ kind: 'element', node: kid, S: kS });
+      inlineItems.push({ kind: 'element', node: tok.node, S: tok.S });
     }
   }
   flushInline();
@@ -831,8 +1463,11 @@ function layoutFlex(env, node, S, box, frame, contentX, contentY, contentW, defi
   for (let k = 0; k < kids.length; k++) {
     const kid = kids[k];
     if (isTextNode(kid)) {
-      if (getNodeText(kid) === '') continue;
-      const m = measureText(env, kid);
+      const text = getNodeText(kid);
+      if (text === '') continue;
+      const tS = textStyleSnapshot(env, kid, S);
+      if (isWhitespaceOnlyText(text) && !isPreservingWhiteSpace(tS.whiteSpace)) continue;
+      const m = measureText(env, kid, undefined, tS);
       const mainSize = isRow ? m.width : m.height;
       const crossSize = isRow ? m.height : m.width;
       prepared.push({
@@ -846,8 +1481,14 @@ function layoutFlex(env, node, S, box, frame, contentX, contentY, contentW, defi
         shrink: 0,
         mainLead: 0,
         mainTrail: 0,
+        mainLeadAuto: false,
+        mainTrailAuto: false,
         crossLead: 0,
         crossTrail: 0,
+        crossLeadAuto: false,
+        crossTrailAuto: false,
+        resolvedMainLead: 0,
+        resolvedMainTrail: 0,
         crossAuto: false,
         crossNatural: crossSize,
         crossExplicit: crossSize,
@@ -862,7 +1503,7 @@ function layoutFlex(env, node, S, box, frame, contentX, contentY, contentW, defi
       registerOutOfFlow(env, frame, kid, kS);
       continue;
     }
-    const E = edgesOf(kS);
+    const E = edgesFor(env, kid, kS);
     const isBorderBox = kS.boxSizing === BOX_SIZING.BORDER_BOX;
     const padH = E.padH + E.borH;
     const padV = E.padV + E.borV;
@@ -887,8 +1528,12 @@ function layoutFlex(env, node, S, box, frame, contentX, contentY, contentW, defi
     }
     const mainLead = isRow ? (isReverse ? E.marR : E.marL) : (isReverse ? E.marB : E.marT);
     const mainTrail = isRow ? (isReverse ? E.marL : E.marR) : (isReverse ? E.marT : E.marB);
+    const mainLeadAuto = isRow ? (isReverse ? E.marAutoR : E.marAutoL) : (isReverse ? E.marAutoB : E.marAutoT);
+    const mainTrailAuto = isRow ? (isReverse ? E.marAutoL : E.marAutoR) : (isReverse ? E.marAutoT : E.marAutoB);
     const crossLead = isRow ? (crossReverse ? E.marB : E.marT) : (crossReverse ? E.marR : E.marL);
     const crossTrail = isRow ? (crossReverse ? E.marT : E.marB) : (crossReverse ? E.marL : E.marR);
+    const crossLeadAuto = isRow ? (crossReverse ? E.marAutoB : E.marAutoT) : (crossReverse ? E.marAutoR : E.marAutoL);
+    const crossTrailAuto = isRow ? (crossReverse ? E.marAutoT : E.marAutoB) : (crossReverse ? E.marAutoL : E.marAutoR);
     let crossExplicit = null;
     let widthTarget = null;
     if (isRow) {
@@ -897,7 +1542,7 @@ function layoutFlex(env, node, S, box, frame, contentX, contentY, contentW, defi
     } else {
       const wv = resolveLength(kS.width, contentW, kS, vp, remBase);
       if (wv != null) widthTarget = isBorderBox ? wv : wv + padH;
-      else if (alignItems === ALIGN.STRETCH || alignItems === ALIGN.NORMAL) widthTarget = Math.max(0, contentW - E.marL - E.marR);
+      else if ((alignItems === ALIGN.STRETCH || alignItems === ALIGN.NORMAL) && !crossLeadAuto && !crossTrailAuto) widthTarget = Math.max(0, contentW - E.marL - E.marR);
       else widthTarget = Math.min(preferredBorderW(env, kid, contentW), Math.max(0, contentW - E.marL - E.marR));
       widthTarget = Math.max(0, clampWidthConstraint(kS, E, widthTarget, isBorderBox, contentW, vp, remBase));
       crossExplicit = widthTarget;
@@ -919,8 +1564,14 @@ function layoutFlex(env, node, S, box, frame, contentX, contentY, contentW, defi
       maxMain,
       mainLead,
       mainTrail,
+      mainLeadAuto,
+      mainTrailAuto,
       crossLead,
       crossTrail,
+      crossLeadAuto,
+      crossTrailAuto,
+      resolvedMainLead: mainLead,
+      resolvedMainTrail: mainTrail,
       crossExplicit,
       crossAuto,
       crossNatural: 0,
@@ -984,9 +1635,27 @@ function layoutFlex(env, node, S, box, frame, contentX, contentY, contentW, defi
       else if (free < -LAYOUT_EPS) resolveFlexMain(line.items, usedFixed, containerMain, false);
     }
     let mainUsed = gapMain * Math.max(0, line.items.length - 1);
+    let autoMainCount = 0;
     for (let i = 0; i < line.items.length; i++) {
       const it = line.items[i];
+      it.resolvedMainLead = it.mainLead;
+      it.resolvedMainTrail = it.mainTrail;
       mainUsed += it.mainLead + it.finalMain + it.mainTrail;
+      if (it.mainLeadAuto) autoMainCount += 1;
+      if (it.mainTrailAuto) autoMainCount += 1;
+    }
+    if (containerMain != null && autoMainCount > 0) {
+      const freeForMargins = containerMain - mainUsed;
+      if (freeForMargins > LAYOUT_EPS) {
+        const share = freeForMargins / autoMainCount;
+        mainUsed = gapMain * Math.max(0, line.items.length - 1);
+        for (let i = 0; i < line.items.length; i++) {
+          const it = line.items[i];
+          if (it.mainLeadAuto) it.resolvedMainLead += share;
+          if (it.mainTrailAuto) it.resolvedMainTrail += share;
+          mainUsed += it.resolvedMainLead + it.finalMain + it.resolvedMainTrail;
+        }
+      }
     }
     line.mainUsed = mainUsed;
   }
@@ -1059,14 +1728,15 @@ function layoutFlex(env, node, S, box, frame, contentX, contentY, contentW, defi
     for (let i = 0; i < n; i++) {
       const it = line.items[i];
       if (i > 0) mainPos += gapMain + spacing;
-      const borderMainStart = mainPos + it.mainLead;
+      const borderMainStart = mainPos + it.resolvedMainLead;
       const mainCoord = !isReverse
         ? mainOrigin + borderMainStart
         : mainOrigin + containerMainUsed - borderMainStart - it.finalMain;
       let finalCross;
       let stretched = false;
       if (isRow) {
-        if (it.kind === 'element' && it.crossAuto && (alignItems === ALIGN.STRETCH || alignItems === ALIGN.NORMAL)) {
+        if (it.kind === 'element' && it.crossAuto && (alignItems === ALIGN.STRETCH || alignItems === ALIGN.NORMAL)
+          && !it.crossLeadAuto && !it.crossTrailAuto) {
           finalCross = Math.max(0, lineCross - it.crossLead - it.crossTrail);
           stretched = true;
         } else {
@@ -1077,7 +1747,14 @@ function layoutFlex(env, node, S, box, frame, contentX, contentY, contentW, defi
       }
       it.finalCross = finalCross;
       let along;
-      if (alignItems === ALIGN.FLEX_END || alignItems === ALIGN.END) along = lineCross - it.crossTrail - finalCross;
+      const crossFree = lineCross - it.crossLead - it.crossTrail - finalCross;
+      const hasCrossAuto = it.crossLeadAuto || it.crossTrailAuto;
+      if (hasCrossAuto && crossFree > LAYOUT_EPS) {
+        let extraLead = 0;
+        if (it.crossLeadAuto && it.crossTrailAuto) extraLead = crossFree / 2;
+        else if (it.crossLeadAuto) extraLead = crossFree;
+        along = it.crossLead + extraLead;
+      } else if (alignItems === ALIGN.FLEX_END || alignItems === ALIGN.END) along = lineCross - it.crossTrail - finalCross;
       else if (alignItems === ALIGN.CENTER) along = (lineCross - it.crossLead - finalCross - it.crossTrail) / 2 + it.crossLead;
       else along = it.crossLead;
       const crossCoord = !crossReverse
@@ -1099,7 +1776,7 @@ function layoutFlex(env, node, S, box, frame, contentX, contentY, contentW, defi
           clipOwner,
         });
       }
-      mainPos += it.mainLead + it.finalMain + it.mainTrail;
+      mainPos += it.resolvedMainLead + it.finalMain + it.resolvedMainTrail;
     }
     lineOffset += lineCross + gapCross;
   }
@@ -1710,8 +2387,11 @@ function buildGridPlan(env, node, S, gs, frame) {
   for (let i = 0; i < kids.length; i++) {
     const kid = kids[i];
     if (isTextNode(kid)) {
-      if (getNodeText(kid) === '') continue;
-      items.push({ kind: 'text', node: kid, igs: null });
+      const text = getNodeText(kid);
+      if (text === '') continue;
+      const tS = textStyleSnapshot(env, kid, S);
+      if (isWhitespaceOnlyText(text) && !isPreservingWhiteSpace(tS.whiteSpace)) continue;
+      items.push({ kind: 'text', node: kid, S: tS, igs: null });
       continue;
     }
     const kS = getSnapshot(env, env.getStyle(kid));
@@ -2020,11 +2700,11 @@ function gridIntrinsicContentWCore(env, node, S, gs, cbW, mode) {
     let minC = 0;
     let maxC = 0;
     if (it.kind === 'text') {
-      const w = measureText(env, it.node).width;
+      const w = measureText(env, it.node, undefined, it.S).width;
       minC = w;
       maxC = w;
     } else {
-      const kE = edgesOf(it.S);
+      const kE = edgesFor(env, it.node, it.S);
       // CSS Grid §12.4.1: item percentage widths behave as auto for intrinsic contributions.
       const itemCbW = it.S.width && it.S.width.u === UNIT.PCT ? null : cbW;
       maxC = Math.max(0, preferredBorderW(env, it.node, itemCbW)) + kE.marL + kE.marR;
@@ -2099,7 +2779,7 @@ function minContentBorderWCore(env, node, cbW) {
   const record = env.getStyle(node);
   const S = getSnapshot(env, record == null ? null : record);
   if (S.display === DISPLAY.NONE) return 0;
-  const E = edgesOf(S);
+  const E = edgesFor(env, node, S);
   const isBorderBox = S.boxSizing === BOX_SIZING.BORDER_BOX;
   const padH = E.padH + E.borH;
   const vp = env.viewport;
@@ -2117,15 +2797,15 @@ function minContentBorderWCore(env, node, cbW) {
     const isRow = S.flexDir === FLEX_DIRECTION.ROW || S.flexDir === FLEX_DIRECTION.ROW_REVERSE;
     const wraps = S.flexWrap === FLEX_WRAP.WRAP || S.flexWrap === FLEX_WRAP.WRAP_REVERSE;
     const gap = Math.max(0, finiteOr(isRow ? S.gapX : S.gapY, 0));
-    const items = collectInFlowChildren(env, node);
+    const items = collectInFlowChildren(env, node, S);
     if (isRow) {
       let sum = 0;
       let count = 0;
       for (const it of items) {
         let w;
-        if (it.kind === 'text') w = measureText(env, it.node).width;
+        if (it.kind === 'text') w = measureText(env, it.node, undefined, it.S).width;
         else {
-          const iE = edgesOf(it.S);
+          const iE = edgesFor(env, it.node, it.S);
           w = minContentBorderW(env, it.node, cbW) + iE.marL + iE.marR;
         }
         if (wraps) {
@@ -2139,9 +2819,9 @@ function minContentBorderWCore(env, node, cbW) {
     } else {
       for (const it of items) {
         let w;
-        if (it.kind === 'text') w = measureText(env, it.node).width;
+        if (it.kind === 'text') w = measureText(env, it.node, undefined, it.S).width;
         else {
-          const iE = edgesOf(it.S);
+          const iE = edgesFor(env, it.node, it.S);
           w = minContentBorderW(env, it.node, cbW) + iE.marL + iE.marR;
         }
         if (w > inner) inner = w;
@@ -2150,23 +2830,20 @@ function minContentBorderWCore(env, node, cbW) {
   } else {
     let inlineSum = 0;
     let maxBlock = 0;
-    const kids = getChildren(node);
-    for (let i = 0; i < kids.length; i++) {
-      const kid = kids[i];
-      if (isTextNode(kid)) {
-        if (getNodeText(kid) === '') continue;
-        inlineSum += measureText(env, kid).width;
-        continue;
-      }
-      const kS = getSnapshot(env, env.getStyle(kid));
-      if (kS.display === DISPLAY.NONE) continue;
-      if (kS.position === POSITION.ABSOLUTE || kS.position === POSITION.FIXED) continue;
-      const kE = edgesOf(kS);
-      const w = minContentBorderW(env, kid, cbW) + kE.marL + kE.marR;
-      if (isBlockLevelDisplay(kS.display)) {
+    const tokens = blockFlowTokens(env, node, S);
+    for (let i = 0; i < tokens.length; i++) {
+      const tok = tokens[i];
+      if (tok.kind === 'out-of-flow') continue;
+      if (tok.kind === 'block') {
+        const kE = edgesFor(env, tok.node, tok.S);
+        const w = minContentBorderW(env, tok.node, cbW) + kE.marL + kE.marR;
         if (w > maxBlock) maxBlock = w;
+      } else if (tok.kind === 'text') {
+        if (tok.collapsed) inlineSum += measureCollapsedSpace(env, tok.node, tok.S).width;
+        else inlineSum += measureText(env, tok.node, undefined, tok.S).width;
       } else {
-        inlineSum += w;
+        const kE = edgesFor(env, tok.node, tok.S);
+        inlineSum += minContentBorderW(env, tok.node, cbW) + kE.marL + kE.marR;
       }
     }
     inner = Math.max(maxBlock, inlineSum);
@@ -2221,7 +2898,7 @@ function layoutGrid(env, node, S, box, frame, gs, contentX, contentY, contentW, 
     const colStart = cell.col - 1;
     const rowStart = cell.row - 1;
     if (it.kind === 'text') {
-      const m = measureText(env, it.node);
+      const m = measureText(env, it.node, undefined, it.S);
       it.measured = m;
       it.usedW = m.width;
       it.naturalH = m.height;
@@ -2229,7 +2906,7 @@ function layoutGrid(env, node, S, box, frame, gs, contentX, contentY, contentW, 
       continue;
     }
     const kS = it.S;
-    const kE = edgesOf(kS);
+    const kE = edgesFor(env, it.node, kS);
     const isBB = kS.boxSizing === BOX_SIZING.BORDER_BOX;
     it.kE = kE;
     it.isBB = isBB;
@@ -2271,7 +2948,7 @@ function layoutGrid(env, node, S, box, frame, gs, contentX, contentY, contentW, 
     let usedW;
     if (specW != null) {
       usedW = Math.max(0, it.isBB ? specW : specW + padH);
-    } else if (it.justify === 'stretch') {
+    } else if (it.justify === 'stretch' && !kE.marAutoL && !kE.marAutoR) {
       usedW = Math.max(0, areaW - kE.marL - kE.marR);
     } else {
       const avail = Math.max(0, areaW - kE.marL - kE.marR);
@@ -2318,23 +2995,35 @@ function layoutGrid(env, node, S, box, frame, gs, contentX, contentY, contentW, 
     const kS = it.S;
     const kE = it.kE;
     const outerW = it.usedW + kE.marL + kE.marR;
+    const autoXFree = areaW - outerW;
     let x;
-    if (it.justify === 'center') x = areaX + (areaW - outerW) / 2 + kE.marL;
+    if ((kE.marAutoL || kE.marAutoR) && autoXFree > LAYOUT_EPS) {
+      let marL = kE.marL;
+      if (kE.marAutoL && kE.marAutoR) marL += autoXFree / 2;
+      else if (kE.marAutoL) marL += autoXFree;
+      x = areaX + marL;
+    } else if (it.justify === 'center') x = areaX + (areaW - outerW) / 2 + kE.marL;
     else if (it.justify === 'end') x = areaX + areaW - outerW + kE.marL;
     else x = areaX + kE.marL;
     const specH = resolveLength(kS.height, areaH, kS, vp, remBase);
     let usedH;
     if (specH != null) {
       usedH = Math.max(0, it.isBB ? specH : specH + it.padV);
-    } else if (it.align === 'stretch') {
+    } else if (it.align === 'stretch' && !kE.marAutoT && !kE.marAutoB) {
       usedH = Math.max(0, areaH - kE.marT - kE.marB);
     } else {
       usedH = it.naturalH;
     }
     usedH = Math.max(0, clampHeightConstraint(kS, kE, usedH, it.isBB, areaH, vp, remBase));
     const outerH = usedH + kE.marT + kE.marB;
+    const autoYFree = areaH - outerH;
     let y;
-    if (it.align === 'center') y = areaY + (areaH - outerH) / 2 + kE.marT;
+    if ((kE.marAutoT || kE.marAutoB) && autoYFree > LAYOUT_EPS) {
+      let marT = kE.marT;
+      if (kE.marAutoT && kE.marAutoB) marT += autoYFree / 2;
+      else if (kE.marAutoT) marT += autoYFree;
+      y = areaY + marT;
+    } else if (it.align === 'center') y = areaY + (areaH - outerH) / 2 + kE.marT;
     else if (it.align === 'end') y = areaY + areaH - outerH + kE.marT;
     else y = areaY + kE.marT;
     layoutElement(env, it.node, kS, {
@@ -2362,7 +3051,7 @@ function layoutElement(env, node, S, input) {
   const vp = env.viewport;
   const remBase = env.rootFontSize;
   const mode = input.mode;
-  const E = edgesOf(S);
+  const E = edgesFor(env, node, S);
   const isBorderBox = S.boxSizing === BOX_SIZING.BORDER_BOX;
   const padH = E.padH + E.borH;
   const padV = E.padV + E.borV;
@@ -2411,11 +3100,16 @@ function layoutElement(env, node, S, input) {
 
   // ---- width ----
   let borderW = null;
+  let widthDefinite = false;
   if (input.forcedBorderW != null) {
     borderW = input.forcedBorderW;
+    widthDefinite = true;
   } else if (!ignoreBoxProps) {
     const specW = resolveLength(S.width, cbW, S, vp, remBase);
-    if (specW != null) borderW = isBorderBox ? specW : specW + padH;
+    if (specW != null) {
+      borderW = isBorderBox ? specW : specW + padH;
+      widthDefinite = true;
+    }
   }
   if (borderW == null) {
     if (isOutOfFlow) {
@@ -2434,20 +3128,46 @@ function layoutElement(env, node, S, input) {
   }
   borderW = Math.max(0, clampWidthConstraint(S, E, borderW, isBorderBox, cbW, vp, remBase));
 
+  let marL = E.marL;
+  let marR = E.marR;
+  let marT = E.marT;
+  let marB = E.marB;
+  const autoL = !!E.marAutoL;
+  const autoR = !!E.marAutoR;
+  const autoT = !!E.marAutoT;
+  const autoB = !!E.marAutoB;
+  if (isOutOfFlow) {
+    if (widthDefinite && insetL != null && insetR != null && (autoL || autoR)) {
+      const free = cbW - insetL - insetR - borderW - marL - marR;
+      if (free > LAYOUT_EPS) {
+        if (autoL && autoR) { marL += free / 2; marR += free / 2; }
+        else if (autoL) marL += free;
+        else marR += free;
+      }
+    }
+  } else if ((mode === 'root' || mode === 'flow-block') && (autoL || autoR)) {
+    const free = cbW - borderW - marL - marR;
+    if (free > LAYOUT_EPS) {
+      if (autoL && autoR) { marL += free / 2; marR += free / 2; }
+      else if (autoL) marL += free;
+      else marR += free;
+    }
+  }
+
   // ---- x / y ----
   let x;
   let y;
   if (isOutOfFlow) {
-    if (insetL != null) x = input.cbX + insetL + E.marL;
-    else if (insetR != null) x = input.cbX + cbW - insetR - E.marR - borderW;
-    else x = input.cbX + E.marL;
-    if (insetT != null) y = input.cbY + insetT + E.marT;
-    else y = input.cbY + E.marT;
+    if (insetL != null) x = input.cbX + insetL + marL;
+    else if (insetR != null) x = input.cbX + cbW - insetR - marR - borderW;
+    else x = input.cbX + marL;
+    if (insetT != null) y = input.cbY + insetT + marT;
+    else y = input.cbY + marT;
   } else if (mode === 'root') {
-    x = input.cbX + E.marL;
-    y = input.cbY + E.marT;
+    x = input.cbX + marL;
+    y = input.cbY + marT;
   } else if (mode === 'flow-block') {
-    x = input.cbX + E.marL;
+    x = input.cbX + marL;
     y = input.cbY;
   } else {
     x = input.cbX;
@@ -2456,12 +3176,18 @@ function layoutElement(env, node, S, input) {
 
   // ---- height (definite part) ----
   let borderH = null;
+  let heightDefinite = false;
   if (input.forcedBorderH != null) {
     borderH = input.forcedBorderH;
+    heightDefinite = true;
   } else if (!ignoreBoxProps) {
     const specH = resolveLength(S.height, cbH, S, vp, remBase);
-    if (specH != null) borderH = isBorderBox ? specH : specH + padV;
-    else if (isOutOfFlow && insetT != null && insetB != null) borderH = cbH - insetT - insetB - E.marT - E.marB;
+    if (specH != null) {
+      borderH = isBorderBox ? specH : specH + padV;
+      heightDefinite = true;
+    } else if (isOutOfFlow && insetT != null && insetB != null) {
+      borderH = cbH - insetT - insetB - marT - marB;
+    }
   }
 
   // ---- relative offset ----
@@ -2478,6 +3204,15 @@ function layoutElement(env, node, S, input) {
 
   if (borderH != null) {
     borderH = Math.max(0, clampHeightConstraint(S, E, borderH, isBorderBox, cbH, vp, remBase));
+  }
+  if (isOutOfFlow && heightDefinite && insetT != null && insetB != null && (autoT || autoB)) {
+    const freeV = cbH - insetT - insetB - borderH - marT - marB;
+    if (freeV > LAYOUT_EPS) {
+      if (autoT && autoB) { marT += freeV / 2; marB += freeV / 2; }
+      else if (autoT) marT += freeV;
+      else marB += freeV;
+    }
+    y = input.cbY + insetT + marT;
   }
 
   const contentX = x + E.borL + E.padL;
@@ -2523,7 +3258,7 @@ function layoutElement(env, node, S, input) {
 
   // bottom-anchored out-of-flow box: shift the whole subtree to its final y
   if (isOutOfFlow && insetT == null && insetB != null) {
-    const finalY = input.cbY + cbH - insetB - E.marB - borderH;
+    const finalY = input.cbY + cbH - insetB - marB - borderH;
     const dy = finalY - box.y;
     if (dy !== 0) shiftRecords(env, startIdx, 0, dy);
   }
@@ -2646,6 +3381,8 @@ function performLayout(env, rootNode, options) {
   env.viewportAbs = [];
   env.snapshots = new Map();
   env.measureCache = new Map();
+  env.spaceCache = new Map();
+  env.marginAutoCache = new Map();
   env.prefWCache = new Map();
   env.minWCache = new Map();
   env.gridIntrinsicCache = new Map();
@@ -2655,7 +3392,7 @@ function performLayout(env, rootNode, options) {
   env.defaultSnapshot = null;
 
   if (isTextNode(rootNode)) {
-    const m = measureText(env, rootNode);
+    const m = measureText(env, rootNode, vp.width);
     createTextBox(env, rootNode, 0, 0, m, null);
   } else {
     const rootStyle = env.getStyle(rootNode);
@@ -2707,6 +3444,7 @@ export function createJsLayout(options = {}) {
     defaultRootFontSize: opts.rootFontSize,
     defaultGetRootFontSize: typeof opts.getRootFontSize === 'function' ? opts.getRootFontSize : null,
     defaultGetGridStyle: typeof opts.getGridStyle === 'function' ? opts.getGridStyle : null,
+    defaultGetMarginAuto: typeof opts.getMarginAuto === 'function' ? opts.getMarginAuto : null,
   };
 
   function layoutTree(rootNode, callOptions = {}) {
@@ -2715,6 +3453,7 @@ export function createJsLayout(options = {}) {
     env.measureTextRun = typeof callOpts.measureTextRun === 'function' ? callOpts.measureTextRun : baseEnv.defaultMeasureTextRun;
     env.getFlexBasis = typeof callOpts.getFlexBasis === 'function' ? callOpts.getFlexBasis : baseEnv.defaultGetFlexBasis;
     env.getGridStyle = typeof callOpts.getGridStyle === 'function' ? callOpts.getGridStyle : baseEnv.defaultGetGridStyle;
+    env.getMarginAuto = typeof callOpts.getMarginAuto === 'function' ? callOpts.getMarginAuto : baseEnv.defaultGetMarginAuto;
     const mergedOpts = Object.assign({}, callOpts);
     if (mergedOpts.rootFontSize === undefined && baseEnv.defaultRootFontSize !== undefined) {
       mergedOpts.rootFontSize = baseEnv.defaultRootFontSize;
