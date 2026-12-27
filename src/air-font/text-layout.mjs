@@ -4,7 +4,7 @@
  * layoutText({
  *   text, font: { family, sizePx, weight, style },
  *   letterSpacing = 0, wordSpacing = 0, lineHeightPx, lineHeight, whiteSpace = 'normal', textAlign = 'left', textTransform = 'none',
- *   maxWidth, width, metricsProvider,
+ *   maxWidth, width, metricsProvider, fontKerning,
  * }) -> {
  *   text,            // 输入原文（未做 textTransform，供上报使用）
  *   originalText,    // text 的别名
@@ -26,8 +26,20 @@
  * 坐标、步进与空白约定：
  * - 每个可见字形（含行内空格 / pre 制表符）的步进 advancePx = advance + kern(prev, cur) + letterSpacing + wordExtra，
  *   首字 kern 为 0，与仓内 L1 advance-cache（step + letterSpacing 统一叠加）约定一致。
- *   letterSpacing 按 CSS 语义叠加在每个字符（含 CJK 与空格）之后；wordSpacing 只叠加在 U+0020 空格 item
- *   （折叠空格与 pre / pre-wrap 保留空格）上，pre / pre-wrap 原样保留的制表符是 char item，不叠加 wordSpacing。
+ *   letterSpacing 按 CSS Text 3 §1.3/§7.2 叠加在每个扩展字素簇（UAX #29 extended grapheme cluster）之后：
+ *   簇内码点（基字 + 组合记号 / SpacingMark、ZWJ 序列、变体选择符、emoji 肤色修饰与标签字符、
+ *   成对的区域指示符、Hangul Jamo LV/LVT 音节、Prepend、Indic 辅音连字簇）不单独加间距，
+ *   只在簇的最后一个非格式符码点之后加一次（含行内空格 / pre 制表符的单码点簇）；
+ *   不可见零宽格式符（Cf：ZWSP U+200B、BOM U+FEFF、bidi 控制符等，不含 ZWJ/ZWNJ）按 CSS §7.2 忽略：
+ *   自身 advancePx=0 且 glyph 带非枚举 hidden=true（emitGlyphQuads / render 跳过绘制，line.text 与 x 累加不变量不变），不单独消耗 letterSpacing。
+ *   wordSpacing 按 CSS Text 3 §7.1 叠加在词分隔符字符上：U+0020（折叠空格与 pre / pre-wrap 保留空格 item）
+ *   以及 U+00A0 NBSP、U+1361、U+10100、U+10101、U+1039F、U+1091F（作为 char item 保留、不裁行尾）；
+ *   pre / pre-wrap 原样保留的制表符与 U+3000 等定宽空格不是词分隔符，不叠加 wordSpacing。
+ *   fontKerning: 'none'（或布尔 false）关闭 kerning，与 includeKerning:false / kerning:false 等价；默认开启。
+ *   软折行断点绝不落在扩展字素簇内部（含组合记号、ZWJ 序列、Hangul LV+T/LVT+T/L+L、Indic 连字簇、RI 对），
+ *   并遵循 UAX #14 空白禁折：LB8/7 不在 ZWSP 前断、可在 ZWSP 后断；LB8a ZWJ 后不断；
+ *   LB11 WJ（U+2060/U+FEFF）两侧不断；LB12/12a NBSP（GL）两侧不断（含 NBSP→CJK）；
+ *   行尾禁则开括号带组合记号（如 （\u0301）仍按完整簇回退到下一行；半角片假名 U+FF66–FF9F 之间允许折行。
  * - 行内 glyph.x 从该行对齐偏移 xOffset 起按 advancePx 累加，因此 glyph.x 已是文本块内相对 x（可直接加 originX 绘制），
  *   且满足 x[i+1] = x[i] + advancePx[i]、line.width = sum(glyphs.advancePx)。
  * - whiteSpace 取值支持 StyleRecord 的 WHITE_SPACE 枚举（0..4）与字符串：
@@ -49,6 +61,13 @@
  */
 
 import { WHITE_SPACE, TEXT_ALIGN, TEXT_TRANSFORM } from '../air-contracts/style-contract.mjs';
+import {
+  createGraphemeTracker,
+  isGraphemeExtend,
+  isPrependCodePoint,
+  isLetterSpacingIgnoredFormat,
+  isZeroWidthFormatGlyph,
+} from './grapheme-break.mjs';
 
 export const LINE_BREAK_PROHIBIT_START = '，。、；：！？）】』」》〉〕〗〙〛｝］｡｣’”…％,.;:!?)]}%';
 export const LINE_BREAK_PROHIBIT_END = '（【「『《〈〔〖〘〚｛［｢‘“([{<';
@@ -83,33 +102,18 @@ export function isProhibitLineEnd(cp) {
   return PROHIBIT_END_SET.has(cp);
 }
 
-function isCombiningOrJoiner(cp) {
-  return (cp >= 0x0300 && cp <= 0x036f)
-    || (cp >= 0x1ab0 && cp <= 0x1aff)
-    || (cp >= 0x1dc0 && cp <= 0x1dff)
-    || (cp >= 0x20d0 && cp <= 0x20ff)
-    || (cp >= 0xfe00 && cp <= 0xfe0f)
-    || (cp >= 0xfe20 && cp <= 0xfe2f)
-    || (cp >= 0xe0100 && cp <= 0xe01ef)
-    || cp === 0x200d
-    || cp === 0x200c
-    || cp === 0x00a0;
+// CSS Text 3 §7.1 词分隔符字符（U+0020 另由 kind==='space' 覆盖）：
+// 注意 U+3000 / U+2000–U+200A 定宽空格与标点明确不属于词分隔符；NBSP U+00A0 属于词分隔符。
+const WORD_SEPARATOR_EXTRA = new Set([0x00a0, 0x1361, 0x10100, 0x10101, 0x1039f, 0x1091f]);
+
+function isWordSeparatorExtra(cp) {
+  return WORD_SEPARATOR_EXTRA.has(cp);
 }
 
-// Hangul Jamo 音节类（Unicode LB28 简化）：L（音节首）、V（元音）、T（收尾）。
-// 序列内 L·V、(L|V)·T 禁折；仅音节边界（T→L、V→L、L→L、T→V 等）允许折行。
-function jamoClass(cp) {
-  if ((cp >= 0x1100 && cp <= 0x115f) || (cp >= 0xa960 && cp <= 0xa97c)) return 'L';
-  if ((cp >= 0x1160 && cp <= 0x11a7) || (cp >= 0xd7b0 && cp <= 0xd7c6)) return 'V';
-  if ((cp >= 0x11a8 && cp <= 0x11ff) || (cp >= 0xd7cb && cp <= 0xd7fb)) return 'T';
-  return null;
-}
-
-function isHangulSyllableInternal(leftCp, rightCp) {
-  const l = jamoClass(leftCp);
-  const r = jamoClass(rightCp);
-  if (!l || !r) return false;
-  return (l === 'L' && r === 'V') || ((l === 'L' || l === 'V') && r === 'T');
+// UAX #14 ID 类折行邻接：在 isCjkCodePoint 基础上把半角片假名（FF66–FF9F）纳入 CJK 折行面，
+// 但不改动导出谓词 isCjkCodePoint 的既有定义；半角浊点 FF9E/FF9F 由 isGraphemeExtend 单独禁折保护。
+function isCjkBreakCodePoint(cp) {
+  return isCjkCodePoint(cp) || (cp >= 0xff66 && cp <= 0xff9f);
 }
 
 function isHardBreak(cp) {
@@ -231,8 +235,9 @@ function normalizeWhiteSpaceText(rawText, mode) {
  * 把规范化后的文本切成排版 item：
  * - hard-break：硬换行（\n \r \u2028 \u2029），不占字形；
  * - space：U+0020 空格 item（normal/nowrap/pre-line 下是可折叠空格；pre/pre-wrap 下保留空格，但制表符按字符原样保留）；
- * - char：普通字符（pre/pre-wrap 下制表符也是 char，char '\t'、codePoint 9）。
- * 所有非 hard-break item 的步进统一为 baseAdvance + kern + letterSpacing，space item 再叠加 wordSpacing。
+ * - char：普通字符（pre/pre-wrap 下制表符也是 char；U+00A0 等额外词分隔符也走 char，不裁行尾但叠加 wordSpacing）。
+ * 步进统一为 baseAdvance + kern + (spacingAfter ? letterSpacing : 0) + (isWordSeparator ? wordSpacing : 0)；
+ * 字素簇用 UAX #29 状态机逐簇推进，clusterJoins[i] 表示 item[i] 与 item[i+1] 同簇（供软折行禁折与簇尾判定共用）。
  */
 function buildItems(normalizedText, reader, letterSpacing, wordSpacing, kerning, preserveSpaces) {
   const items = [];
@@ -244,28 +249,101 @@ function buildItems(normalizedText, reader, letterSpacing, wordSpacing, kerning,
     const ch = str.slice(i, i + chLen);
     i += chLen;
     if (isHardBreak(cp)) {
-      items.push({ kind: 'hard-break', cp, char: ch, baseAdvance: 0, kern: 0, advancePx: 0 });
-    } else if (cp === 0x20) {
-      const baseAdvance = reader.getAdvance(0x20);
-      items.push({ kind: 'space', cp: 0x20, char: ' ', baseAdvance, kern: 0, advancePx: baseAdvance + letterSpacing + wordSpacing });
-    } else if (cp === 0x09 && !preserveSpaces) {
+      items.push({ kind: 'hard-break', cp, char: ch, baseAdvance: 0, kern: 0, advancePx: 0, wordSep: false, hidden: false });
+    } else if (cp === 0x20 || (cp === 0x09 && !preserveSpaces)) {
       // 非 pre / pre-wrap 时 tab 已在 normalizeWhiteSpaceText 折叠为空格；此分支仅作防御
       const baseAdvance = reader.getAdvance(0x20);
-      items.push({ kind: 'space', cp: 0x20, char: ' ', baseAdvance, kern: 0, advancePx: baseAdvance + letterSpacing + wordSpacing });
+      items.push({ kind: 'space', cp: 0x20, char: ' ', baseAdvance, kern: 0, advancePx: baseAdvance + wordSpacing, wordSep: true, hidden: false });
+    } else if (isZeroWidthFormatGlyph(cp)) {
+      items.push({ kind: 'char', cp, char: ch, baseAdvance: 0, kern: 0, advancePx: 0, wordSep: false, hidden: true });
     } else {
       const baseAdvance = reader.getAdvance(cp);
-      items.push({ kind: 'char', cp, char: ch, baseAdvance, kern: 0, advancePx: baseAdvance + letterSpacing });
+      const wordSep = isWordSeparatorExtra(cp);
+      items.push({ kind: 'char', cp, char: ch, baseAdvance, kern: 0, advancePx: baseAdvance + (wordSep ? wordSpacing : 0), wordSep, hidden: false });
     }
   }
-  for (let i = 0; i < items.length; i += 1) {
+
+  // UAX #29 扩展字素簇分簇 + CSS Text 3 §7.2「letter-spacing 忽略不可见 Cf 格式字符（视同不存在）」：
+  // 先在非 Cf 忽略字符序列上跑 tracker 得到簇归属（isClusterTail），则 A\u200B\u0301 与 A\u0301 同为单簇、
+  // A\u200BB 与 AB 同为两簇；letterSpacing 加在该簇最后一个可见字符上（即原顺序中簇内最后一个非忽略 item）。
+  const n = items.length;
+  // 两套轻量判定分开计算，逻辑直白、各自严格 O(n)：
+  // (1) 相邻 item 的字素簇内禁折标记 sameCluster[i]（i 与 i+1 同簇）；
+  // (2) 可见 item 序列的 letterSpacing 簇尾标记 spacingAfter。
+  const sameCluster = new Uint8Array(n > 0 ? n - 1 : 0);
+  const adjTracker = createGraphemeTracker();
+  let adjPrevCp = -1;
+  let adjSame = false;
+  for (let i = 0; i < n; i += 1) {
     const it = items[i];
-    if (it.kind === 'hard-break') continue;
-    if (kerning && i > 0 && items[i - 1].kind !== 'hard-break') {
-      const k = Number(reader.getKern(items[i - 1].cp, it.cp));
+    if (it.kind === 'hard-break') {
+      adjPrevCp = -1;
+      adjSame = false;
+      continue;
+    }
+    adjSame = adjTracker(it.cp);
+    if (i > 0) sameCluster[i - 1] = (adjPrevCp >= 0 && adjSame && items[i - 1].kind !== 'hard-break') ? 1 : 0;
+    adjPrevCp = it.cp;
+  }
+
+  const visTracker = createGraphemeTracker();
+  const visJoin = new Uint8Array(n); // 对每个可见 item i：它与“前一个可见 item”是否同属一个簇
+  let visPrevCp = -1;
+  for (let i = 0; i < n; i += 1) {
+    const it = items[i];
+    if (it.kind === 'hard-break') {
+      visPrevCp = -1;
+      continue;
+    }
+    const ignored = it.hidden || isLetterSpacingIgnoredFormat(it.cp);
+    if (ignored) {
+      // 忽略字符不进入可见序列分簇，但若它是 ZWJ/ZWNJ（在 GB9 中并入左簇），不重置状态；
+      // 其他 Cf 按 UAX #14 LB9（CM/Cf 视同组合符）也不应打断 RI 配对？——简单起见 Cf 忽略字符不喂入 visTracker，
+      // 与 CSS「视同不存在」字面一致。
+      continue;
+    }
+    const joined = visTracker(it.cp);
+    visJoin[i] = (visPrevCp >= 0 && joined) ? 1 : 0;
+    visPrevCp = it.cp;
+  }
+  let lastVis = -1;
+  for (let i = 0; i < n; i += 1) {
+    const it = items[i];
+    it.spacingAfter = false;
+    if (it.kind === 'hard-break') {
+      if (lastVis >= 0) items[lastVis].spacingAfter = true;
+      lastVis = -1;
+      continue;
+    }
+    if (it.hidden || isLetterSpacingIgnoredFormat(it.cp)) continue;
+    if (lastVis >= 0 && !visJoin[i]) items[lastVis].spacingAfter = true;
+    lastVis = i;
+  }
+  if (lastVis >= 0) items[lastVis].spacingAfter = true;
+
+  // 跨簇间若有被忽略的零宽格式符（如 A\u200B 组合记号前的 ZWSP），kern 只在相邻可见基字间计算（跳过中间 hidden 项）。
+  let lastVisibleCp = -1;
+  for (let i = 0; i < n; i += 1) {
+    const it = items[i];
+    if (it.kind === 'hard-break') {
+      lastVisibleCp = -1;
+      continue;
+    }
+    if (it.hidden || isLetterSpacingIgnoredFormat(it.cp)) continue;
+    if (kerning && lastVisibleCp >= 0) {
+      const k = Number(reader.getKern(lastVisibleCp, it.cp));
       it.kern = Number.isFinite(k) ? k : 0;
     }
-    it.advancePx = it.baseAdvance + it.kern + letterSpacing + (it.kind === 'space' ? wordSpacing : 0);
+    lastVisibleCp = it.cp;
   }
+  for (let i = 0; i < n; i += 1) {
+    const it = items[i];
+    if (it.kind === 'hard-break') continue;
+    it.advancePx = it.baseAdvance + it.kern
+      + (it.spacingAfter ? letterSpacing : 0)
+      + (it.wordSep ? wordSpacing : 0);
+  }
+  Object.defineProperty(items, 'sameCluster', { value: sameCluster, enumerable: false });
   return items;
 }
 
@@ -273,14 +351,6 @@ function isEmojiCodePoint(cp) {
   return (cp >= 0x1f000 && cp <= 0x1faff)
     || (cp >= 0x2600 && cp <= 0x27bf)
     || (cp >= 0x2300 && cp <= 0x23ff);
-}
-
-function isRegionalIndicator(cp) {
-  return cp >= 0x1f1e6 && cp <= 0x1f1ff;
-}
-
-function isEmojiModifier(cp) {
-  return cp >= 0x1f3fb && cp <= 0x1f3ff;
 }
 
 // CJK / 全角标点（，。、；：！？）】』」》｝］｡｣ 等）；ASCII `,.;:!?)]}%` 与西文弯引号/省略号不在此列
@@ -293,47 +363,60 @@ function isCjkPunctuationCodePoint(cp) {
     || (cp >= 0xff61 && cp <= 0xff65);
 }
 
-// 空格与制表符同属可保留/可折叠空白（pre/pre-wrap 下制表符是 kind 'char' 但语义同空白）
+// 空格与制表符同属可保留/可折叠空白（pre/pre-wrap 下制表符是 kind 'char' 但语义同空白）；
+// NBSP（U+00A0）与 WJ（U+2060/U+FEFF）是 GL/WJ 禁折字符，绝不算可折空白。
 function isSpaceLikeItem(item) {
   return !!item && (item.kind === 'space' || item.cp === 0x09);
 }
 
-function canBreakAtBoundary(items, i, preserveSpaces, nextNonSpaceFrom) {
+// UAX #14 LB11/LB12：WJ（U+2060/U+FEFF）与 GL（U+00A0 NBSP）禁折字符
+function isNoBreakAroundCodePoint(cp) {
+  return cp === 0x2060 || cp === 0xfeff || cp === 0x00a0;
+}
+
+/**
+ * 断点位于 item[i] 与 item[i+1] 之间是否允许软折行。sameCluster 与 nextNonSpaceFrom
+ * 均在 layoutText 中 O(n) 预计算，单次判定 O(1)，绝无逐断点回溯扫描（长国旗串 O(n^2) 已消除）。
+ */
+function canBreakAtBoundary(items, i, preserveSpaces, tables) {
+  const { sameCluster, nextNonSpaceFrom } = tables;
   const left = items[i];
   const right = items[i + 1];
   if (!left || left.kind === 'hard-break') return false;
   if (!right || right.kind === 'hard-break') return false;
+  // 扩展字素簇内部禁折（UAX #14 LB9 + CSS Text 3 §1.3）：组合记号/SpacingMark/VS/emoji 修饰/标签字符、
+  // ZWJ 序列、Hangul L+V/LV+T/LVT+T/L+L、Prepend、Indic 连字、RI 奇偶配对、Prepend×右字全部由同簇标记覆盖。
+  if (sameCluster[i]) return false;
+  // UAX #14 LB7 / LB8：不在 ZWSP 前断；ZWSP 后允许断（包括 ZWSP→CJK / emoji / 拉丁之间，但行首禁则标点除外）。
+  if (left.cp === 0x200b) {
+    if (isProhibitLineStart(right.cp)) return false;
+    return !isSpaceLikeItem(right);
+  }
+  if (right.cp === 0x200b) return false; // LB7 × ZWSP
+  // UAX #14 LB11 / LB12 / LB12a：WJ 与 NBSP 两侧不断（含 NBSP→CJK、CJK→NBSP、WJ→CJK 等）
+  if (isNoBreakAroundCodePoint(left.cp) || isNoBreakAroundCodePoint(right.cp)) return false;
+  // 走到此处说明 i 位于完整字素簇边界（!sameCluster[i]）：left 是左簇末字符、right 是右簇首字符，
+  // 因此直接检查 left.cp / right.cp 即可保证不把带组合记号的禁则标点从簇内切开。
+  if (left.hidden) return false; // 零宽格式符附着于前簇，不在格式符之后制造折行
   if (isSpaceLikeItem(left)) {
     if (!preserveSpaces) return true; // 空格后允许断行（含折行时裁掉空格）
     // pre / pre-wrap：保留空格也必须跳过后续连续空白看首个有效字符，禁止下一行以空白 + 行首禁则标点开头；
-    // nextNonSpaceFrom 在 O(n) 预处理里算出，每个空白候选 O(1) 查表，避免长空白串 O(n^2) 前向扫描。
     const j = nextNonSpaceFrom[i + 1];
     if (j >= items.length || items[j].kind === 'hard-break') return true;
     return !isProhibitLineStart(items[j].cp);
   }
   if (isSpaceLikeItem(right)) return false; // 空格前的断点不单独需要（空格后断等价且能含空格宽）
-  if (isProhibitLineStart(right.cp)) return false; // 行首禁则：禁则标点不能成为下一行首字符
-  if (isProhibitLineEnd(left.cp)) return false; // 行尾禁则：开括号等不能留在上一行末尾
-  if (isCombiningOrJoiner(right.cp)) return false; // 组合记号/变体选择符/ZWJ 不与其基字分离
-  if (isEmojiModifier(right.cp)) return false; // 肤色修饰符不与其 emoji 基字分离（UAX #29 GB10a）
-  // 区域指示符成对构成国旗（UAX #29 GB12/13）：偶数个 RI 看到奇数个已配对 RI 时禁折，
-  // 避免把一对国旗从中间切开（odd RI 数时下一个 RI 必须与前一 RI 同行）。
-  if (isRegionalIndicator(left.cp) && isRegionalIndicator(right.cp)) {
-    let riRun = 0;
-    for (let k = i; k >= 0 && isRegionalIndicator(items[k].cp); k -= 1) riRun += 1;
-    if (riRun % 2 === 1) return false;
-  }
-  if (isHangulSyllableInternal(left.cp, right.cp)) return false; // Hangul Jamo 音节内（L·V、(L|V)·T）不折行（LB28）
-  if (left.cp === 0x200d) return false;
+  if (isProhibitLineStart(right.cp)) return false; // 行首禁则
+  if (isProhibitLineEnd(left.cp)) return false; // 行尾禁则
+  if (left.cp === 0x200d || isPrependCodePoint(left.cp)) return false; // LB8a ZWJ 后禁折（Prepend 后亦禁折）
   // 行首禁则闭合标点附着于前字：只有 CJK / 全角闭合标点之后才新建折行机会（如“你好，abc”），
-  // 避免把 12:30、don’t、100%done、hello!world 或 URL 协议前缀等 ASCII 词内部切开；
-  // 西文弯引号/省略号等其余标点只在紧邻 CJK 字符时沿用原有 CJK 邻接规则。
+  // 避免把 12:30、don’t、100%done、hello!world 或 URL 协议前缀等 ASCII 词内部切开。
   if (isProhibitLineStart(left.cp)) {
     if (isCjkPunctuationCodePoint(left.cp)) return true;
-    return isCjkCodePoint(left.cp) || isCjkCodePoint(right.cp)
+    return isCjkBreakCodePoint(left.cp) || isCjkBreakCodePoint(right.cp)
       || isEmojiCodePoint(left.cp) || isEmojiCodePoint(right.cp);
   }
-  if (isCjkCodePoint(left.cp) || isCjkCodePoint(right.cp)) return true;
+  if (isCjkBreakCodePoint(left.cp) || isCjkBreakCodePoint(right.cp)) return true;
   if (isEmojiCodePoint(left.cp) || isEmojiCodePoint(right.cp)) return true;
   return false;
 }
@@ -347,14 +430,24 @@ function makeMetricReader(metricsProvider, fontSpec) {
   }
 
   const family = fontSpec.family !== undefined ? fontSpec.family : fontSpec.fontFamily;
+  const rawWeight = fontSpec.weight !== undefined ? fontSpec.weight : fontSpec.fontWeight;
+  const weight = typeof rawWeight === 'string' && rawWeight.trim().toLowerCase() === 'bold'
+    ? 700
+    : (typeof rawWeight === 'string' && rawWeight.trim().toLowerCase() === 'normal'
+      ? 400
+      : (rawWeight !== undefined && rawWeight !== null && Number.isFinite(Number(rawWeight)) ? Number(rawWeight) : 400));
+  const rawStyle = fontSpec.style || fontSpec.fontStyle;
+  const style = typeof rawStyle === 'string' && rawStyle.trim()
+    ? rawStyle.trim().toLowerCase().split(/\s+/)[0]
+    : 'normal';
   const face = {
     family,
     fontFamily: family,
     sizePx: fontSpec.sizePx,
     fontSizePx: fontSpec.sizePx,
     fontSize: fontSpec.sizePx,
-    weight: fontSpec.weight !== undefined ? fontSpec.weight : 400,
-    style: fontSpec.style || 'normal',
+    weight,
+    style,
   };
 
   // 根据 getAdvance.length 探测参数签名：标准契约 (face, codePoint) length>=2；简化假 provider (cp) length===1
@@ -448,7 +541,10 @@ export function layoutText(options = {}) {
   const whiteSpace = normalizeEnum(opts.whiteSpace, WHITE_SPACE, WHITE_SPACE_NAMES, 'normal');
   const textAlign = normalizeEnum(opts.textAlign, TEXT_ALIGN, TEXT_ALIGN_NAMES, 'left');
   const textTransform = normalizeEnum(opts.textTransform, TEXT_TRANSFORM, TEXT_TRANSFORM_NAMES, 'none');
-  const includeKerning = opts.includeKerning !== false && opts.kerning !== false;
+  const fontKerningOpt = opts.fontKerning !== undefined ? opts.fontKerning : font.fontKerning;
+  const fontKerningDisabled = fontKerningOpt === false
+    || (typeof fontKerningOpt === 'string' && fontKerningOpt.trim().toLowerCase() === 'none');
+  const includeKerning = !fontKerningDisabled && opts.includeKerning !== false && opts.kerning !== false;
 
   const reader = makeMetricReader(opts.metricsProvider, { ...font, sizePx: fontSizePx });
   const ascentPx = reader.ascentPx;
@@ -475,6 +571,7 @@ export function layoutText(options = {}) {
   const trimEdgeSpaces = !preserveSpaces;
   const wrapLimit = canWrap ? maxWidth : Infinity;
   const items = buildItems(normalized, reader, letterSpacing, wordSpacing, includeKerning, preserveSpaces);
+  const sameCluster = items.sameCluster || new Uint8Array(0);
   const n = items.length;
 
   const lineStartPos = (start) => {
@@ -493,8 +590,7 @@ export function layoutText(options = {}) {
     return end;
   };
 
-  // 行内从 start 起逐 item 累加（首字 kern 为 0，不含跨行 kern）；空格 / 制表符同样叠加 letterSpacing，
-  // U+0020 空格 item 另外叠加 wordSpacing。
+  // 行内从 start 起逐 item 累加（首字 kern 为 0，不含跨行 kern）；空格 / 制表符 / 词分隔符按 spacingAfter + wordSep 叠加。
   // prefixWidth[k] = items[start..k) 的行内宽度和，累加顺序与逐 item 求和一致（浮点结果逐位相同），
   // 让断行扫描里每个候选断点 O(1) 取宽度。
   const prefixWidth = new Float64Array(n + 1);
@@ -502,7 +598,7 @@ export function layoutText(options = {}) {
   for (let i = 0; i < n; i += 1) {
     const it = items[i];
     if (it.kind === 'hard-break') continue;
-    const extraSpacing = letterSpacing + (it.kind === 'space' ? wordSpacing : 0);
+    const extraSpacing = (it.spacingAfter ? letterSpacing : 0) + (it.wordSep ? wordSpacing : 0);
     if (it.baseAdvance + extraSpacing < 0 || it.baseAdvance + it.kern + extraSpacing < 0) {
       allStepsNonNegative = false;
       break;
@@ -513,6 +609,8 @@ export function layoutText(options = {}) {
   // - safeEndBefore[k]：trim 模式下 [段首, k) 内最后一个非空白非行尾禁则字符之后的索引；
   // - prevNonSpaceBefore[k] / openingClusterStart[j]：pre-wrap 跳过保留空白后的有效末字符，
   //   以及由空白分隔的连续开括号簇的首个开括号索引（整簇一起拉到下一行，不在簇内回退到行首重扫）。
+  // 断点候选 i 只在完整字素簇边界产生（canBreakAtBoundary 先过 !sameCluster[i]），
+  // 因此 items[k].cp 已是簇首/簇尾字符（组合记号不会单独落在行尾或成为禁则判断对象）。
   const safeEndBefore = new Int32Array(n + 1);
   const prevNonSpaceBefore = new Int32Array(n + 1);
   const openingClusterStart = new Int32Array(n);
@@ -555,6 +653,7 @@ export function layoutText(options = {}) {
   for (let k = n - 1; k >= 0; k -= 1) {
     nextNonSpaceFrom[k] = isSpaceLikeItem(items[k]) ? nextNonSpaceFrom[k + 1] : k;
   }
+  const breakTables = { sameCluster, nextNonSpaceFrom };
 
   const rawLines = [];
   const emptyLine = () => ({ text: '', width: 0, glyphs: [] });
@@ -613,9 +712,9 @@ export function layoutText(options = {}) {
           break;
         }
         prefixWidth[i + 1] = prefixWidth[i] + items[i].baseAdvance + (i > start ? items[i].kern : 0)
-          + letterSpacing + (items[i].kind === 'space' ? wordSpacing : 0);
+          + (items[i].spacingAfter ? letterSpacing : 0) + (items[i].wordSep ? wordSpacing : 0);
         const isLastItem = i === n - 1;
-        if (!isLastItem && !canBreakAtBoundary(items, i, preserveSpaces, nextNonSpaceFrom)) continue;
+        if (!isLastItem && !canBreakAtBoundary(items, i, preserveSpaces, breakTables)) continue;
         const rawEnd = isLastItem ? n : i + 1;
         const trimmedEnd = lineEndInfo(start, rawEnd, false);
         // 行尾禁则：开括号不能留在上一行行尾——把断点回退到尾部开括号（及其前空白）之前，
@@ -676,7 +775,10 @@ export function layoutText(options = {}) {
             for (;;) {
               while (nextPos < n && items[nextPos].kind === 'space') nextPos += 1;
               if (nextPos < n && items[nextPos].kind !== 'hard-break' && isProhibitLineStart(items[nextPos].cp)) {
-                nextPos += 1;
+                // 拉回整个字素簇（标点 + 尾随组合记号如 ，\u0301），绝不把组合记号留在下一行行首。
+                do {
+                  nextPos += 1;
+                } while (nextPos < n && items[nextPos].kind !== 'hard-break' && sameCluster[nextPos - 1]);
                 chosenEnd = nextPos;
                 continue;
               }
@@ -695,6 +797,12 @@ export function layoutText(options = {}) {
         }
       }
 
+      // 兜底字素簇完整性守卫（CSS Text 3 §5「grapheme clusters must stay together」/ UAX #14 LB9）：
+      // 任何软折行路径都不得让 chosenEnd 落在字素簇内部；若落入则推进到该簇末尾（绝不跨硬换行）。
+      while (chosenEnd > start && chosenEnd < n && chosenEnd - 1 < sameCluster.length && sameCluster[chosenEnd - 1]) {
+        chosenEnd += 1;
+      }
+      if (nextPos < chosenEnd) nextPos = chosenEnd;
       if (nextPos <= pos) nextPos = pos + 1;
       rawLines.push(buildRawLine(items, start, chosenEnd, letterSpacing, wordSpacing));
       needTrailingLine = nextPos > 0 && nextPos <= n && items[nextPos - 1] && items[nextPos - 1].kind === 'hard-break';
@@ -724,13 +832,19 @@ export function layoutText(options = {}) {
     if (textAlign === 'center') xOffset = (alignWidth - rl.width) / 2;
     else if (textAlign === 'right') xOffset = alignWidth - rl.width;
 
-    const glyphs = rl.glyphs.map((g) => ({
-      codePoint: g.codePoint,
-      char: g.char,
-      advancePx: g.advancePx,
-      x: xOffset + g.relX,
-      lineIndex,
-    }));
+    const glyphs = rl.glyphs.map((g) => {
+      const glyph = {
+        codePoint: g.codePoint,
+        char: g.char,
+        advancePx: g.advancePx,
+        x: xOffset + g.relX,
+        lineIndex,
+      };
+      if (g.hidden) {
+        Object.defineProperty(glyph, 'hidden', { value: true, enumerable: false, writable: true, configurable: true });
+      }
+      return glyph;
+    });
 
     return {
       text: rl.text,
@@ -778,12 +892,13 @@ function buildRawLine(items, start, contentEnd, letterSpacing, wordSpacing) {
     const it = items[i];
     if (it.kind === 'hard-break') break;
     const kern = i > start ? it.kern : 0;
-    const advancePx = it.baseAdvance + kern + letterSpacing + (it.kind === 'space' ? wordSpacing : 0);
+    const advancePx = it.baseAdvance + kern + (it.spacingAfter ? letterSpacing : 0) + (it.wordSep ? wordSpacing : 0);
     glyphs.push({
       codePoint: it.cp,
       char: it.char,
       advancePx,
       relX: pen,
+      hidden: !!it.hidden,
     });
     textOut += it.char;
     pen += advancePx;

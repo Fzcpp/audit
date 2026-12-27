@@ -1223,7 +1223,7 @@ function evaluateSampleGateInner(input = {}, options = {}) {
 
 /**
  * Exit code helper: 0 only when `report.pass === true`, `report.ok === true`
- * and every check is present, well-formed and passing (the report is
+ * and every check is present, well-formed, passing and reason-free (the report is
  * cross-checked, mirroring `exitCodeForReport` in `browser-gate.mjs`).
  */
 export function exitCodeForSampleGateReport(report) {
@@ -1232,7 +1232,7 @@ export function exitCodeForSampleGateReport(report) {
   if (!isPlainObjectLike(report.checks)) return 1;
   for (const id of SAMPLE_GATE_CHECK_IDS) {
     const check = report.checks[id];
-    if (!isPlainObjectLike(check) || check.id !== id || check.pass !== true || !Array.isArray(check.reasons)) return 1;
+    if (!isPlainObjectLike(check) || check.id !== id || check.pass !== true || !Array.isArray(check.reasons) || check.reasons.length > 0) return 1;
   }
   if (!Array.isArray(report.failedChecks) || report.failedChecks.length > 0) return 1;
   return 0;

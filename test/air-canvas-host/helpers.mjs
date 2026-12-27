@@ -395,15 +395,32 @@ function isStrictHostCanvasSource(value) {
   return true;
 }
 
+// Keep aligned with NON_PAINTING_CONTEXT_METHODS in src/air-canvas-host/canvas-backend.mjs:
+// path construction, clip, and transform stack ops never advance paintVersion.
 function createFake2DContext(canvas, opts) {
   const ops = [];
-  const NON_PAINTING = new Set(['measureText', 'getImageData', 'beginPath', 'save', 'restore', 'translate', 'moveTo', 'lineTo', 'closePath']);
+  const NON_PAINTING = new Set([
+    'measureText', 'getImageData', 'createImageData', 'getLineDash', 'getTransform',
+    'isPointInPath', 'isPointInStroke', 'getContextAttributes', 'isContextLost',
+    'createLinearGradient', 'createRadialGradient', 'createConicGradient', 'createPattern',
+    'save', 'restore', 'translate', 'rotate', 'scale', 'transform', 'setTransform', 'resetTransform',
+    'beginPath', 'moveTo', 'lineTo', 'bezierCurveTo', 'quadraticCurveTo', 'arc', 'arcTo', 'ellipse',
+    'rect', 'roundRect', 'closePath', 'clip', 'setLineDash',
+  ]);
   const ctx = {
     canvas,
     fillStyle: '#000000',
     strokeStyle: '#000000',
     font: '10px sans-serif',
+    lineWidth: 1,
+    lineCap: 'butt',
+    lineJoin: 'miter',
     globalAlpha: 1,
+    globalCompositeOperation: 'source-over',
+    shadowBlur: 0,
+    shadowColor: 'rgba(0, 0, 0, 0)',
+    shadowOffsetX: 0,
+    shadowOffsetY: 0,
     ops,
     paintVersion: 0,
     opLog: [],
@@ -412,7 +429,9 @@ function createFake2DContext(canvas, opts) {
   for (const name of [
     'fillRect', 'clearRect', 'strokeRect', 'fillText', 'strokeText', 'drawImage',
     'beginPath', 'closePath', 'moveTo', 'lineTo', 'arc', 'rect', 'fill', 'stroke',
-    'save', 'restore', 'translate', 'scale', 'rotate', 'setTransform', 'clip',
+    'save', 'restore', 'translate', 'scale', 'rotate', 'transform', 'setTransform',
+    'resetTransform', 'clip', 'roundRect', 'ellipse',
+    'bezierCurveTo', 'quadraticCurveTo', 'arcTo', 'setLineDash',
   ]) {
     ctx[name] = (...args) => {
       if (opts.strictImageSource && name === 'drawImage' && !isStrictHostCanvasSource(args[0])) {
@@ -444,11 +463,36 @@ function createFake2DContext(canvas, opts) {
     ctx.opLog.push('getImageData');
     return { data: new Uint8ClampedArray(w * h * 4), width: w, height: h };
   };
+  ctx.getTransform = () => {
+    ctx.opLog.push('getTransform');
+    ops.push({ name: 'getTransform', args: [] });
+    return { a: 1, b: 0, c: 0, d: 1, e: 0, f: 0 };
+  };
+  ctx.getLineDash = () => {
+    ctx.opLog.push('getLineDash');
+    return [];
+  };
+  ctx.isPointInPath = () => false;
+  ctx.isPointInStroke = () => false;
   ctx.putImageData = () => {
     ctx.opLog.push('putImageData');
     ctx.paintVersion += 1;
   };
-  ctx.createLinearGradient = () => ({ addColorStop() {} });
+  ctx.createLinearGradient = (...args) => {
+    ctx.opLog.push('createLinearGradient');
+    const stops = [];
+    return { args, stops, addColorStop(offset, color) { stops.push([offset, color]); } };
+  };
+  ctx.createRadialGradient = (...args) => {
+    ctx.opLog.push('createRadialGradient');
+    const stops = [];
+    return { args, stops, addColorStop(offset, color) { stops.push([offset, color]); } };
+  };
+  ctx.createConicGradient = (...args) => {
+    ctx.opLog.push('createConicGradient');
+    const stops = [];
+    return { args, stops, addColorStop(offset, color) { stops.push([offset, color]); } };
+  };
 
   return ctx;
 }

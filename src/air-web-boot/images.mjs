@@ -35,6 +35,8 @@
  * (Map / array-like / plain object) into a fresh live Map; `resourceTargetGet/Has/SetIfAbsent/Delete/Size`
  * read and write either a Map or a plain object target (the assembly creates a merged plain
  * object when images descriptors exist and the caller resourceMap was not a Map).
+ * All four key operations fail closed (return undefined/false rather than throwing)
+ * on non-extensible objects, non-configurable keys or throwing proxies (M680 G1).
  *
  * Pure JS, browser-safe: zero host globals, no Node imports, no code generation.
  */
@@ -633,49 +635,74 @@ function isMapTarget(target) {
   return target instanceof Map;
 }
 
-/** Read the entry stored under `key` in a Map or plain-object resource target. */
+/**
+ * Read the entry stored under `key` in a Map or plain-object resource target.
+ * Throws from hostile Map subclasses / Proxy traps are swallowed (fail closed
+ * to `undefined`) so media sync never crashes a frame (M680 G1).
+ */
 export function resourceTargetGet(target, key) {
   if (target === null || target === undefined) return undefined;
-  if (isMapTarget(target)) return target.get(key);
-  if (typeof target === 'object') return target[key];
+  try {
+    if (isMapTarget(target)) return target.get(key);
+    if (typeof target === 'object') return target[key];
+  } catch {
+    return undefined;
+  }
   return undefined;
 }
 
-/** True when a Map or plain-object resource target already resolves `key`. */
+/** True when a Map or plain-object resource target already resolves `key` (fail closed to false). */
 export function resourceTargetHas(target, key) {
   if (target === null || target === undefined) return false;
-  if (isMapTarget(target)) return target.has(key);
-  if (typeof target === 'object') return Object.prototype.hasOwnProperty.call(target, key);
+  try {
+    if (isMapTarget(target)) return target.has(key);
+    if (typeof target === 'object') return Object.prototype.hasOwnProperty.call(target, key);
+  } catch {
+    return false;
+  }
   return false;
 }
 
-/** Insert `value` under `key` without overwriting an existing entry. Returns true if inserted. */
+/**
+ * Insert `value` under `key` without overwriting an existing entry. Returns true if inserted.
+ * Non-extensible objects, non-configurable conflicts or throwing proxies fail closed
+ * (return false) rather than throwing (M680 G1).
+ */
 export function resourceTargetSetIfAbsent(target, key, value) {
   if (target === null || target === undefined) return false;
-  if (isMapTarget(target)) {
-    if (target.has(key)) return false;
-    target.set(key, value);
-    return true;
-  }
-  if (typeof target === 'object') {
-    if (Object.prototype.hasOwnProperty.call(target, key)) return false;
-    Object.defineProperty(target, key, {
-      value,
-      writable: true,
-      enumerable: true,
-      configurable: true,
-    });
-    return true;
+  try {
+    if (isMapTarget(target)) {
+      if (target.has(key)) return false;
+      target.set(key, value);
+      return target.get(key) === value;
+    }
+    if (typeof target === 'object') {
+      if (Object.prototype.hasOwnProperty.call(target, key)) return false;
+      Object.defineProperty(target, key, {
+        value,
+        writable: true,
+        enumerable: true,
+        configurable: true,
+      });
+      return Object.prototype.hasOwnProperty.call(target, key) && target[key] === value;
+    }
+  } catch {
+    return false;
   }
   return false;
 }
 
-/** Delete a key previously inserted into a Map or plain-object target. */
+/** Delete a key previously inserted into a Map or plain-object target (fail closed to false). */
 export function resourceTargetDelete(target, key) {
   if (target === null || target === undefined) return false;
-  if (isMapTarget(target)) return target.delete(key);
-  if (typeof target === 'object' && Object.prototype.hasOwnProperty.call(target, key)) {
-    return delete target[key];
+  try {
+    if (isMapTarget(target)) return target.delete(key);
+    if (typeof target === 'object' && Object.prototype.hasOwnProperty.call(target, key)) {
+      delete target[key];
+      return !Object.prototype.hasOwnProperty.call(target, key);
+    }
+  } catch {
+    return false;
   }
   return false;
 }

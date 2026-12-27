@@ -118,6 +118,11 @@
  *   - `handle.renderFrame(timestamp?)` first flushes pending document dirty batches (so imperative
  *     rendering after DOM/style/text mutations renders the new state) and then delegates to the
  *     runtime frame.
+ *   - CSS `@keyframes` are captured by the CSS text compiler, registered on the resolver
+ *     (`setKeyframes`, later same-name block wins) and sampled per frame by the runtime render
+ *     plan against the frame timestamp (origin `options.animationStartMs`, default 0).
+ *     `options.keyframesOf` / `options.getKeyframes` forward an explicit provider that beats the
+ *     resolver registry (M656); without a clock or provider frames stay on the static style.
  *
  * Composite:
  *   - explicit `options.composite` (`{ composite(ctx) | present(ctx) }`) is passed straight to
@@ -773,6 +778,13 @@ export function createAir1RuntimeAssembly(options = {}) {
       if (typeof options.cancelFrame === 'function') deps.cancelFrame = options.cancelFrame;
     }
     if (isPlainObject(options.scheduler)) deps.scheduler = options.scheduler;
+    // Animation sampling (M656): forward a host-pinned clock origin and/or an
+    // explicit keyframes provider to the runtime. The resolver registry fed
+    // from CSS text stays the fallback (air-runtime resolves explicit deps
+    // first, then `styleResolver.getKeyframes`), so absence changes nothing.
+    if (options.animationStartMs !== undefined) deps.animationStartMs = options.animationStartMs;
+    if (options.keyframesOf !== undefined) deps.keyframesOf = options.keyframesOf;
+    if (options.getKeyframes !== undefined) deps.getKeyframes = options.getKeyframes;
     runtimeDeps = deps;
 
     try {

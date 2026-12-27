@@ -40,6 +40,17 @@
  *   from the runtime slot; the host resolves, fetches, link-validates and
  *   evaluates the target through the same module cache as static imports
  *   and the call returns a promise for the target namespace)
+ * - source phase imports (TC39 source-phase-imports): `import source x from "m"`
+ *   (only this binding form; `import source from "m"` remains a default import
+ *   whose local name is `source`, and import attributes are not accepted on
+ *   source imports) and dynamic `import.source(specifier)` (single non-spread
+ *   argument, no trailing comma, options argument, `new` or `?.(` — malformed
+ *   calls fail with MODULE_SYNTAX_ERROR at transform time). Both are rewritten
+ *   to per-module helpers reading `slot.sourceImports` / calling
+ *   `slot.sourceImport(specifier)`; host source loading and caching semantics
+ *   are documented in scripts.mjs. Result objects expose additive
+ *   `usesSourceImport` and `phase: "source"` on source import/dependency records
+ *   (ordinary import records are unchanged).
  * - JSON module imports: `with { type: "json" }` (or legacy `assert`) is
  *   accepted on static import/re-export declarations and recorded as
  *   `attributeType: "json"` on the dependency; targets whose resolved
@@ -68,9 +79,9 @@
  * across a line break stays division.
  *
  * Structured error codes thrown while transforming a module:
- * - MODULE_DYNAMIC_IMPORT_UNSUPPORTED for dynamic import(...) only when
- *   the caller passes { allowDynamicImport: false } (the default is to
- *   rewrite dynamic imports to the runtime-slot helper)
+ * - MODULE_DYNAMIC_IMPORT_UNSUPPORTED for dynamic import(...) or
+ *   import.source(...) only when the caller passes { allowDynamicImport: false }
+ *   (the default is to rewrite both to runtime-slot helpers)
  * - MODULE_IMPORT_UNRESOLVED for bare, empty or otherwise unresolvable specifiers
  * - MODULE_SYNTAX_ERROR for malformed import/export declarations,
  *   unterminated template literals, duplicate export names, duplicate
@@ -275,6 +286,15 @@ function isBlockBraceOpener(prev, tok, prev2, insideForHeader) {
 }
 
 const CONTROL_HEADER_KEYWORDS = new Set(['if', 'while', 'for', 'with', 'switch', 'catch']);
+
+const RESERVED_IMPORT_SOURCE_LOCALS = new Set([
+  'accessor', 'arguments', 'async', 'break', 'case', 'catch', 'class', 'const', 'continue',
+  'debugger', 'default', 'delete', 'do', 'else', 'enum', 'eval', 'export', 'extends', 'false',
+  'finally', 'for', 'function', 'get', 'if', 'implements', 'import', 'in', 'instanceof',
+  'interface', 'let', 'new', 'null', 'of', 'package', 'private', 'protected', 'public',
+  'return', 'set', 'static', 'super', 'switch', 'this', 'throw', 'true', 'try', 'typeof',
+  'using', 'var', 'void', 'while', 'with', 'yield', 'await',
+]);
 
 function startsStatement(tok, before, before2) {
   if (!before) return true;
@@ -523,11 +543,32 @@ function tokenizeModuleSource(source) {
           if (token.type === 'string') {
             phase.kind = 'importAfterSpec';
             stmtEndRegex = true;
+          } else if (isIdentToken(token, 'source')) {
+            phase.kind = 'importSourceKeyword';
           } else if (token.type === 'ident') {
             phase.kind = 'importDefault';
           } else {
             resetStatementTracking();
           }
+          return;
+        case 'importSourceKeyword':
+          if (isIdentToken(token, 'from')) phase.kind = 'importSourceAfterFrom';
+          else if (token.type === 'ident') phase.kind = 'importSourceBinding';
+          else resetStatementTracking();
+          return;
+        case 'importSourceAfterFrom':
+          if (token.type === 'string') {
+            phase.kind = 'importAfterSpec';
+            stmtEndRegex = true;
+          } else if (isIdentToken(token, 'from')) {
+            phase.kind = 'importExpectSpec';
+          } else {
+            resetStatementTracking();
+          }
+          return;
+        case 'importSourceBinding':
+          if (isIdentToken(token, 'from')) phase.kind = 'importExpectSpec';
+          else resetStatementTracking();
           return;
         case 'importDefault':
           if (isIdentToken(token, 'from')) phase.kind = 'importExpectSpec';
@@ -619,6 +660,10 @@ function tokenizeModuleSource(source) {
         return;
       }
       switch (phase.kind) {
+        case 'importSourceKeyword':
+          if (token.value === ',') phase.kind = 'importAfterComma';
+          else resetStatementTracking();
+          return;
         case 'importStart':
           if (token.value === '*') phase.kind = 'importStar';
           else if (token.value === '{') { phase.kind = 'importClause'; phase.braceDepth = 1; }
@@ -916,6 +961,29 @@ function tokenizeModuleSource(source) {
           const top = delimStack.length > 0 ? delimStack[delimStack.length - 1] : null;
           if (top && top.type === 'brace' && top.switchBlock === true) pendingCase.push(nest);
         }
+        if ((token.value === 'import' || token.value === 'export')
+          && !(prev && prev.type === 'punct' && (prev.value === '.' || prev.value === '?.'))) {
+          const frame = memberFrameTop();
+          const prevIsModifier = isMemberModifier(prev) || isPunctToken(prev, '*') || isPunctToken(prev, '#');
+          const prevIsSeparator = prev && prev.type === 'punct'
+            && (prev.value === '{' || prev.value === ',' || prev.value === ';');
+          const prevIsReturn = frame && prev && prev.type === 'punct' && prev.value === '}';
+          if (frame && frame.memberState
+            && ((frame.memberState === 'start' || frame.memberState === 'afterMember')
+              || (frame.memberState === 'nameSeen' && prevIsModifier)
+              || (frame.memberState === 'value' && frame.scopeKind === 'class' && token.lineBreakBefore
+                && !prevIsModifier
+                && !(prev && prev.type === 'punct' && CONTINUATION_PRECEDER_PUNCT.has(prev.value))
+                && !(prev && prev.type === 'ident' && CONTINUATION_PRECEDER_KEYWORDS.has(prev.value)))
+              || ((frame.memberState === 'inMethod' || frame.memberState === 'inStaticBlock'
+                || frame.memberState === 'computedKey') && prevIsSeparator))
+            && token.templateId === 0) {
+            token.memberName = true;
+          }
+          if (!token.memberName && prevIsReturn && frame && frame.memberState === 'start') {
+            token.memberName = true;
+          }
+        }
         finishToken(token);
         i = j;
         sawBreak = false;
@@ -1140,10 +1208,12 @@ function scanModuleSyntax(tokens) {
   let hasStaticImport = false;
   let hasExport = false;
   const dynamicImports = [];
+  const sourceImportRefs = [];
   const importMetaRanges = [];
   for (let i = 0; i < tokens.length; i += 1) {
     const tok = tokens[i];
-    if (tok.type !== 'ident' || tok.value !== 'import' || isAfterDot(tokens, i)) continue;
+    if (tok.type !== 'ident' || tok.value !== 'import' || tok.memberName === true || isAfterDot(tokens, i)) continue;
+    if (isPunctToken(tokens[i - 1], '#')) continue;
     const next = tokens[i + 1];
     if (!next) continue;
     if (isPunctToken(next, '.')) {
@@ -1151,6 +1221,11 @@ function scanModuleSyntax(tokens) {
       if (isIdentToken(metaTok, 'meta')) {
         hasImportMeta = true;
         importMetaRanges.push({ start: tok.start, end: metaTok.end });
+        i += 2;
+        continue;
+      }
+      if (isIdentToken(metaTok, 'source') && metaTok.templateId === tok.templateId) {
+        sourceImportRefs.push({ index: i, token: tok, sourceTok: metaTok, openTok: tokens[i + 3] });
         i += 2;
       }
       continue;
@@ -1164,14 +1239,107 @@ function scanModuleSyntax(tokens) {
   }
   for (let i = 0; i < tokens.length; i += 1) {
     const tok = tokens[i];
-    if (tok.type !== 'ident' || tok.value !== 'export' || isAfterDot(tokens, i)) continue;
+    if (tok.type !== 'ident' || tok.value !== 'export' || tok.memberName === true || isAfterDot(tokens, i)) continue;
     if (isDeclarationToken(tok)) {
       hasExport = true;
       break;
     }
   }
   if (dynamicImports.length > 1) dynamicImports.sort((a, b) => a.start - b.start);
-  return { hasImportMeta, hasDynamicImport, hasStaticImport, hasExport, dynamicImports, importMetaRanges };
+  return {
+    hasImportMeta,
+    hasDynamicImport,
+    hasSourceImport: sourceImportRefs.length > 0,
+    hasStaticImport,
+    hasExport,
+    dynamicImports,
+    sourceImportRefs,
+    importMetaRanges,
+  };
+}
+
+function scanSourceImportCalls(orderedTokens, refs, moduleUrl) {
+  function fail(message, tok) {
+    const line = tok && typeof tok.line === 'number' ? tok.line : 1;
+    throw createModuleError(
+      MODULE_ERROR_CODES.SYNTAX,
+      `Module syntax error in ${moduleUrl} at line ${line}: ${message}`,
+      { moduleUrl, line },
+    );
+  }
+  const groups = new Map();
+  const indexInGroup = new Map();
+  for (let i = 0; i < orderedTokens.length; i += 1) {
+    const t = orderedTokens[i];
+    let list = groups.get(t.templateId);
+    if (!list) { list = []; groups.set(t.templateId, list); }
+    indexInGroup.set(t, list.length);
+    list.push(t);
+  }
+  const openToCloseIndex = new Map();
+  for (const list of groups.values()) {
+    const stack = [];
+    for (let i = 0; i < list.length; i += 1) {
+      const t = list[i];
+      if (t.type !== 'punct') continue;
+      if (t.value === '(' || t.value === '[' || t.value === '{') {
+        stack.push({ i, open: t.value, token: t });
+      } else if (t.value === ')' || t.value === ']' || t.value === '}') {
+        const top = stack.pop();
+        if (top && ((top.open === '(' && t.value === ')')
+          || (top.open === '[' && t.value === ']')
+          || (top.open === '{' && t.value === '}'))) {
+          openToCloseIndex.set(top.token, i);
+        }
+      }
+    }
+  }
+  for (const ref of refs) {
+    const tok = ref.token;
+    const list = groups.get(tok.templateId) || [];
+    const pos = indexInGroup.get(tok);
+    const dotTok = list[pos + 1];
+    const sourceTok = list[pos + 2];
+    const openTok = list[pos + 3];
+    if (pos === undefined || !isPunctToken(dotTok, '.') || dotTok.templateId !== tok.templateId
+      || !isIdentToken(sourceTok, 'source') || sourceTok.templateId !== tok.templateId) {
+      fail('unsupported import.source syntax', tok);
+    }
+    ref.end = sourceTok.end;
+    if (!isPunctToken(openTok, '(') || openTok.templateId !== tok.templateId) {
+      fail('expected "(" after import.source', sourceTok);
+    }
+    const before = pos > 0 ? list[pos - 1] : null;
+    if (before && isIdentToken(before, 'new')) {
+      fail('Cannot use new with import.source()', tok);
+    }
+    const first = list[pos + 4];
+    if (!first || (isPunctToken(first, ')') && first.templateId === tok.templateId)) {
+      fail('import.source() requires a specifier argument', first || openTok);
+    }
+    if (isPunctToken(first, '...')) {
+      fail('spread is not allowed in import.source()', first);
+    }
+    let closed = false;
+    for (let j = pos + 4; j < list.length; j += 1) {
+      const argTok = list[j];
+      if (argTok.type !== 'punct') continue;
+      if (argTok.value === '(' || argTok.value === '[' || argTok.value === '{') {
+        const endIdx = openToCloseIndex.get(argTok);
+        if (typeof endIdx === 'number' && endIdx > j) {
+          j = endIdx;
+          continue;
+        }
+        break;
+      }
+      if (argTok.value === ',') {
+        fail('import.source() takes exactly one specifier argument', argTok);
+      }
+      if (argTok.value === ')') { closed = true; break; }
+      if (argTok.value === ']' || argTok.value === '}') break;
+    }
+    if (!closed) fail('unterminated import.source(...) call', openTok);
+  }
 }
 
 function hasTopLevelAwait(tokens) {
@@ -1233,11 +1401,13 @@ export function detectModuleImportsExports(source) {
   const tokens = rawTokens.slice().sort((a, b) => a.start - b.start);
   for (let i = 0; i < tokens.length; i += 1) {
     const tok = tokens[i];
-    if (tok.type !== 'ident' || tok.value !== 'import' || isAfterDot(tokens, i)) continue;
+    if (tok.type !== 'ident' || tok.value !== 'import' || tok.memberName === true || isAfterDot(tokens, i)) continue;
+    if (isPunctToken(tokens[i - 1], '#')) continue;
     const next = tokens[i + 1];
     if (!next) continue;
     if (isPunctToken(next, '.')) {
       if (isIdentToken(tokens[i + 2], 'meta')) return { construct: 'import', detail: 'import declaration' };
+      if (isIdentToken(tokens[i + 2], 'source')) return { construct: 'import', detail: 'dynamic import' };
       continue;
     }
     if (isPunctToken(next, '(')) return { construct: 'import', detail: 'dynamic import' };
@@ -1247,7 +1417,7 @@ export function detectModuleImportsExports(source) {
   }
   for (let i = 0; i < tokens.length; i += 1) {
     const tok = tokens[i];
-    if (tok.type !== 'ident' || tok.value !== 'export' || isAfterDot(tokens, i)) continue;
+    if (tok.type !== 'ident' || tok.value !== 'export' || tok.memberName === true || isAfterDot(tokens, i)) continue;
     const next = tokens[i + 1];
     if (!next) continue;
     if (isPunctToken(next, '{') || isPunctToken(next, '*') || isIdentToken(next)) {
@@ -1275,6 +1445,7 @@ function passthroughResult(source, moduleUrl) {
     exportNames: [],
     staticExportNames: [],
     usesTopLevelAwait: false,
+    usesSourceImport: false,
   };
 }
 
@@ -1300,6 +1471,7 @@ export function transformModuleSource(source, options) {
   const allowDynamicImport = opts.allowDynamicImport !== false;
 
   const { tokens, unterminatedTemplateLine } = tokenizeModuleSource(rawSource);
+  const orderedTokens = tokens.slice().sort((a, b) => a.start - b.start);
   if (unterminatedTemplateLine !== null) {
     throw createModuleError(
       MODULE_ERROR_CODES.SYNTAX,
@@ -1308,16 +1480,22 @@ export function transformModuleSource(source, options) {
     );
   }
   const scan = scanModuleSyntax(tokens);
+  scan.sourceImportRefs.sort((a, b) => a.token.start - b.token.start);
+  scanSourceImportCalls(orderedTokens, scan.sourceImportRefs, moduleUrl);
   const topLevelAwait = hasTopLevelAwait(tokens);
-  if (!topLevelAwait && !scan.hasImportMeta && !scan.hasDynamicImport && !scan.hasStaticImport && !scan.hasExport) {
+  if (!topLevelAwait && !scan.hasImportMeta && !scan.hasDynamicImport
+    && !scan.hasSourceImport && !scan.hasStaticImport && !scan.hasExport) {
     return passthroughResult(rawSource, moduleUrl);
   }
-  if (scan.dynamicImports.length > 0 && !allowDynamicImport) {
-    const first = scan.dynamicImports[0];
+  if ((scan.dynamicImports.length > 0 || scan.sourceImportRefs.length > 0) && !allowDynamicImport) {
+    const candidates = scan.dynamicImports.map((tok) => ({ tok, label: 'dynamic import()' }))
+      .concat(scan.sourceImportRefs.map((ref) => ({ tok: ref.token, label: 'dynamic import.source()' })))
+      .sort((a, b) => a.tok.start - b.tok.start);
+    const first = candidates[0];
     throw createModuleError(
       MODULE_ERROR_CODES.DYNAMIC_IMPORT,
-      `Unsupported dynamic import() in module ${moduleUrl} at line ${first.line}`,
-      { moduleUrl, line: first.line },
+      `Unsupported ${first.label} in module ${moduleUrl} at line ${first.tok.line}`,
+      { moduleUrl, line: first.tok.line },
     );
   }
 
@@ -1344,6 +1522,11 @@ export function transformModuleSource(source, options) {
   const dynamicImportVar = scan.dynamicImports.length > 0 && allowDynamicImport
     ? uniqueName('__airDynamicImport')
     : null;
+  const sourceImportVar = scan.sourceImportRefs.length > 0 && allowDynamicImport
+    ? uniqueName('__airSourceImport')
+    : null;
+  let sourceImportsVar = null;
+  const sourceImportPreBinds = [];
   let defaultVar = null;
   function ensureDefaultVar() {
     if (!defaultVar) defaultVar = uniqueName('__airDefault');
@@ -1439,11 +1622,13 @@ export function transformModuleSource(source, options) {
     return resolved;
   }
 
-  function addDependency(specifier, url, attributeType) {
-    if (!dependencyUrls.has(url)) {
-      dependencyUrls.add(url);
+  function addDependency(specifier, url, attributeType, phase) {
+    const key = phase === 'source' ? `${url}\nsource` : url;
+    if (!dependencyUrls.has(key)) {
+      dependencyUrls.add(key);
       const dep = { specifier, url };
       if (attributeType) dep.attributeType = attributeType;
+      if (phase === 'source') dep.phase = 'source';
       dependencies.push(dep);
     }
   }
@@ -1565,11 +1750,29 @@ export function transformModuleSource(source, options) {
     const bindings = [];
     let specifier = null;
     let specTok = null;
+    let phase = 'evaluation';
     const next = tokens[k];
     if (!next) throw syntaxError('unexpected end of module after import', importTok);
     if (isStringToken(next)) {
       specifier = next.value;
       specTok = next;
+      k += 1;
+    } else if (isIdentToken(next, 'source') && isIdentToken(tokens[k + 1])
+      && (tokens[k + 1].value !== 'from' || isIdentToken(tokens[k + 2], 'from'))
+      && next.templateId === importTok.templateId) {
+      const localTok = tokens[k + 1];
+      if (RESERVED_IMPORT_SOURCE_LOCALS.has(localTok.value)) {
+        throw syntaxError(`unexpected reserved word "${localTok.value}" as source import binding`, localTok);
+      }
+      bindings.push({ imported: 'source', local: localTok.value });
+      phase = 'source';
+      k += 2;
+      if (!isIdentToken(tokens[k], 'from')) throw syntaxError('expected "from" in source import declaration', tokens[k] || importTok);
+      k += 1;
+      const spec = tokens[k];
+      if (!isStringToken(spec)) throw syntaxError('expected module specifier string after "from"', spec || importTok);
+      specifier = spec.value;
+      specTok = spec;
       k += 1;
     } else if (isIdentToken(next)) {
       bindings.push({ imported: 'default', local: next.value });
@@ -1598,23 +1801,42 @@ export function transformModuleSource(source, options) {
       throw syntaxError('unsupported import declaration form', next);
     }
     const attrs = parseImportAttributes(k);
+    if (phase === 'source' && attrs.attributeType !== null) {
+      throw syntaxError('import attributes are not supported on static source imports', tokens[k]);
+    }
+    if (phase === 'source' && tokens[k] && isIdentToken(tokens[k], 'assert') && isPunctToken(tokens[k + 1], '{') && !tokens[k].lineBreakBefore) {
+      throw syntaxError('import attributes are not supported on static source imports', tokens[k]);
+    }
+    if (phase === 'source' && tokens[k] && isPunctToken(tokens[k], ',')) {
+      throw syntaxError('source imports support only a single default-style binding', tokens[k]);
+    }
     k = attrs.next;
     let endTok = tokens[k - 1] || specTok;
-    if (isPunctToken(tokens[k], ';')) {
+    if (isPunctToken(tokens[k], ';') && tokens[k].templateId === importTok.templateId) {
       endTok = tokens[k];
       k += 1;
     }
     const url = resolveSpecifierFor(specifier, specTok.line);
-    const attributeType = jsonAttributeTypeFor(url, attrs.attributeType);
-    addDependency(specifier, url, attributeType);
+    const attributeType = phase === 'source' ? null : jsonAttributeTypeFor(url, attrs.attributeType);
+    addDependency(specifier, url, attributeType, phase);
     const importRecord = {
       specifier,
       url,
       bindings: bindings.map((b) => ({ imported: b.imported, local: b.local })),
     };
     if (attributeType) importRecord.attributeType = attributeType;
+    if (phase === 'source') importRecord.phase = 'source';
     imports.push(importRecord);
-    generateImportBindings(url, bindings);
+    if (phase === 'source') {
+      if (!sourceImportsVar) sourceImportsVar = uniqueName('__airSourceImports');
+      for (const binding of bindings) {
+        if (boundLocals.has(binding.local)) throw syntaxError(`duplicate import binding "${binding.local}"`, importTok);
+        boundLocals.add(binding.local);
+        sourceImportPreBinds.push(`const ${binding.local} = ${sourceImportsVar}[${JSON.stringify(url)}];`);
+      }
+    } else {
+      generateImportBindings(url, bindings);
+    }
     edits.push({ start: importTok.start, end: endTok.end, text: '' });
     markConsumed(importIndex, k);
     return k;
@@ -2029,6 +2251,13 @@ export function transformModuleSource(source, options) {
       edits.push({ start: tok.start, end: tok.end, text: dynamicImportVar });
     }
   }
+  if (sourceImportVar) {
+    for (const ref of scan.sourceImportRefs) {
+      if (typeof ref.end === 'number') {
+        edits.push({ start: ref.token.start, end: ref.end, text: sourceImportVar });
+      }
+    }
+  }
 
   let parseIndex = 0;
   while (parseIndex < tokens.length) {
@@ -2183,6 +2412,18 @@ export function transformModuleSource(source, options) {
   prologue.push(`var ${moduleVar} = ${runtimeVar} && ${runtimeVar}.active;`);
   prologue.push(`if (!${moduleVar}) { throw new Error("AirWebHost module runtime is unavailable"); }`);
   prologue.push(`var ${importsVar} = ${moduleVar}.imports;`);
+  if (sourceImportsVar) {
+    prologue.push(`var ${sourceImportsVar} = ${moduleVar}.sourceImports || {};`);
+  }
+  if (sourceImportVar) {
+    prologue.push(`var ${sourceImportVar} = function (specifier) {`);
+    prologue.push(`  var loader = ${moduleVar}.sourceImport;`);
+    prologue.push('  if (typeof loader !== "function") {');
+    prologue.push('    return Promise.reject(new Error("AirWebHost source import is unavailable"));');
+    prologue.push('  }');
+    prologue.push(`  return loader(specifier, ${JSON.stringify(moduleUrl)});`);
+    prologue.push('};');
+  }
   if (dynamicImportVar) {
     prologue.push(`var ${dynamicImportVar} = function (specifier, options) {`);
     prologue.push(`  var loader = ${moduleVar}.dynamicImport;`);
@@ -2203,6 +2444,7 @@ export function transformModuleSource(source, options) {
     prologue.push('});');
   }
   for (const line of importPreBinds) prologue.push(line);
+  for (const line of sourceImportPreBinds) prologue.push(line);
 
   const epilogue = [];
   if (localExports.length === 0) {
@@ -2239,11 +2481,13 @@ export function transformModuleSource(source, options) {
         bindings: imp.bindings.map((b) => ({ imported: b.imported, local: b.local })),
       };
       if (imp.attributeType) out.attributeType = imp.attributeType;
+      if (imp.phase) out.phase = imp.phase;
       return out;
     }),
     dependencies: dependencies.map((dep) => {
       const out = { specifier: dep.specifier, url: dep.url };
       if (dep.attributeType) out.attributeType = dep.attributeType;
+      if (dep.phase) out.phase = dep.phase;
       return out;
     }),
     localExports: localExports.map((e) => ({ exported: e.exported, local: e.local })),
@@ -2268,5 +2512,6 @@ export function transformModuleSource(source, options) {
     exportNames,
     staticExportNames: exportNames,
     usesTopLevelAwait: topLevelAwait,
+    usesSourceImport: !!sourceImportVar || sourceImportPreBinds.length > 0,
   };
 }

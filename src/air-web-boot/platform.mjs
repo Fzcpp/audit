@@ -123,9 +123,14 @@ export function resolveInitialViewport(viewportOption, host) {
  *  - `virtual` (`options.virtualTime`): `now()` returns the pinned tick
  *    instant without consulting the source, so screenshot/present harnesses
  *    can scrub deterministically. `setTime(ts)` rewinds deliberately.
+ *    Before the first tick or scrub with no `startTime` seed, the first
+ *    `now()` read memoizes the source value once so init-time and game-script
+ *    reads all observe one pinned instant instead of following a moving source
+ *    until `render()` is first called (M680 C1).
  * `tick(ts?)` with any finite `ts` (including negative values, matching the
  * pre-M640 `render(ts)` pass-through) uses it verbatim as the candidate;
- * otherwise the source value is used when readable, else the last instant.
+ * otherwise the pinned instant (virtual) or source value (live) is used when
+ * readable, else the last instant.
  * Backwards movement from an established tick instant is clamped to that
  * instant (counted in `clampedTicks`); `setTime` is the only API that may
  * move backwards. `dispose()` is idempotent: afterwards `tick`/`setTime`
@@ -162,7 +167,10 @@ export function createBootClock(options = {}) {
     // (M640 r1): live mode must stop consulting the source here or
     // diagnostics silently drift after teardown.
     if (disposed) return frozenAtDispose === null ? 0 : frozenAtDispose;
-    if (virtual) return current === null ? (readSource() ?? 0) : current;
+    if (virtual) {
+      if (current === null) current = readSource() ?? 0;
+      return current;
+    }
     // Live mode stays a pure pass-through (pre-M640 semantics): every read
     // consults the source chain, and the tick floor below only clamps
     // explicit tick timestamps against the previous tick instant - never
@@ -307,6 +315,9 @@ export function createFrameQueue() {
     let count = 0;
     let errors = 0;
     for (const [, cb] of entries) {
+      // A callback may dispose the queue mid-drain; stop invoking the rest of
+      // the snapshot once disposed (M680 Q1).
+      if (disposed) break;
       count += 1;
       invoked += 1;
       try {

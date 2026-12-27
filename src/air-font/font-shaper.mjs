@@ -809,8 +809,10 @@ export class AirFontShaper {
       ...metrics,
       family: handle && handle.family !== undefined ? handle.family : faceRec.family,
       fontFamily: handle && handle.fontFamily !== undefined ? handle.fontFamily : faceRec.family,
-      weight: handle && handle.weight !== undefined ? handle.weight : faceRec.weight,
-      style: handle && handle.style !== undefined ? handle.style : faceRec.style,
+      // 返回实际选中 face 的数值 weight 与归一 style（而非未归一的 'bold' / 'ITALIC' 请求串），
+      // 使调用方（如 font-synthesis 合成判定）能可靠比较目标 face 与请求字重/样式。
+      weight: faceRec.weight,
+      style: faceRec.style,
     };
   }
 

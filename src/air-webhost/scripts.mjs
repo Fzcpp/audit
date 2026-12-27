@@ -68,7 +68,26 @@
  *       carrying code MODULE_SYNTAX_ERROR, before the specifier is resolved
  *       so malformed options win over resolution errors) and a `json` type loads the target
  *       as a JSON module regardless of pathname; `.json` pathname inference
- *       applies only when no explicit type is given. JSON clones preserve
+ *       applies only when no explicit type is given. Source phase imports
+ *       (`import source x from "spec"` and `import.source(specifier)`) load only
+ *       the target module (`~single~` load: no dependency loading, linking or
+ *       evaluation). Wasm targets — pathname ending `.wasm` (ignoring query/hash)
+ *       or Response `content-type` containing `application/wasm` — are compiled
+ *       with `WebAssembly.Module` from raw loader bytes (Uint8Array/ArrayBuffer/
+ *       views/arrays or Response.arrayBuffer()) and cached per URL per runScripts
+ *       call (success and failure cached, same WebAssembly.Module object shared
+ *       across static and dynamic source imports). Non-Wasm targets (ordinary JS
+ *       and JSON have no module source object) fail with a `SyntaxError` carrying
+ *       code MODULE_SYNTAX_ERROR (static imports fail link at phase
+ *       `module-syntax` before any module body evaluates; dynamic imports reject
+ *       their promise). Transport/load failures reject with MODULE_LOAD_ERROR
+ *       (`module-load` phase for static imports); specifier resolution or
+ *       ToString failures reject with MODULE_IMPORT_UNRESOLVED; invalid Wasm
+ *       bytes or missing `WebAssembly.Module` report MODULE_SYNTAX_ERROR with
+ *       `cause` preserved. Static source bindings are exposed on
+ *       `slot.sourceImports` (never linked against `default` export names) and
+ *       are not listed in `entry.dependencies` or `entry.exports` evaluation
+ *       order; `entry.imports` records them with `phase: "source"`. JSON clones preserve
  *       `__proto__` as an own data property. JSON
  *       modules (`type: "json"` or a `.json` pathname) are parsed by the loader
  *       and exposed as a frozen sealed namespace whose `default` is a frozen
@@ -575,11 +594,181 @@ export function createScriptRunner(context) {
     }
 
     function importMetadataOf(parsed) {
-      return (parsed && Array.isArray(parsed.imports) ? parsed.imports : []).map((imp) => ({
-        specifier: imp.specifier,
-        url: imp.url,
-        bindings: (imp.bindings || []).map((b) => ({ imported: b.imported, local: b.local })),
-      }));
+      return (parsed && Array.isArray(parsed.imports) ? parsed.imports : []).map((imp) => {
+        const out = {
+          specifier: imp.specifier,
+          url: imp.url,
+          bindings: (imp.bindings || []).map((b) => ({ imported: b.imported, local: b.local })),
+        };
+        if (imp.phase === 'source') out.phase = 'source';
+        return out;
+      });
+    }
+
+    const sourceModuleCache = new Map();
+
+    function toSourceBytes(value, url) {
+      if (typeof value === 'string') {
+        const out = [];
+        for (let i = 0; i < value.length; i += 1) {
+          let cp = value.charCodeAt(i);
+          if (cp >= 0xd800 && cp <= 0xdbff && i + 1 < value.length) {
+            const low = value.charCodeAt(i + 1);
+            if (low >= 0xdc00 && low <= 0xdfff) { cp = 0x10000 + ((cp - 0xd800) << 10) + (low - 0xdc00); i += 1; }
+          }
+          if (cp < 0x80) out.push(cp);
+          else if (cp < 0x800) out.push(0xc0 | (cp >> 6), 0x80 | (cp & 0x3f));
+          else if (cp < 0x10000) out.push(0xe0 | (cp >> 12), 0x80 | ((cp >> 6) & 0x3f), 0x80 | (cp & 0x3f));
+          else out.push(0xf0 | (cp >> 18), 0x80 | ((cp >> 12) & 0x3f), 0x80 | ((cp >> 6) & 0x3f), 0x80 | (cp & 0x3f));
+        }
+        return Uint8Array.from(out);
+      }
+      if (value instanceof Uint8Array) return new Uint8Array(value.buffer, value.byteOffset, value.byteLength);
+      if (typeof ArrayBuffer !== 'undefined' && value instanceof ArrayBuffer) return new Uint8Array(value);
+      if (value && typeof value === 'object' && value.buffer && typeof ArrayBuffer !== 'undefined' && value.buffer instanceof ArrayBuffer
+        && typeof value.byteOffset === 'number' && typeof value.byteLength === 'number') {
+        return new Uint8Array(value.buffer, value.byteOffset, value.byteLength);
+      }
+      if (Array.isArray(value)) return Uint8Array.from(value, (v) => Number(v) & 0xff);
+      throw unsupportedLoadedError(url);
+    }
+
+    function responseContentType(response) {
+      try {
+        if (response && response.headers && typeof response.headers.get === 'function') {
+          return String(response.headers.get('content-type') || '').toLowerCase();
+        }
+      } catch {
+        return '';
+      }
+      return '';
+    }
+
+    async function fetchSourceModuleBytes(url, info) {
+      const fields = {
+        moduleUrl: url,
+        dependencyUrl: url,
+        importerUrl: info.importerUrl || undefined,
+        specifier: info.specifier === null || info.specifier === undefined ? undefined : info.specifier,
+      };
+      const describe = `Source import ${JSON.stringify(info.specifier || url)} (${url}) imported by ${info.importerUrl || 'entry module'}`;
+      if (typeof loadBytes !== 'function') {
+        const cause = new Error(`no loader available for module ${url}`);
+        cause.code = 'SCRIPT_LOADER_MISSING';
+        throw createModuleError(MODULE_ERROR_CODES.LOAD, `${describe} failed to load: no loader available`, Object.assign({ cause }, fields));
+      }
+      const loadMeta = {
+        index: info.index === undefined ? null : info.index,
+        kind: 'module',
+        type: 'dependency',
+        src: url,
+        rawSrc: null,
+        url,
+        deferred: true,
+        moduleRole: 'dependency',
+        phase: 'source',
+        importerUrl: info.importerUrl || null,
+        specifier: info.specifier === undefined ? null : info.specifier,
+      };
+      let loaded;
+      try {
+        loaded = await loadBytes(url, loadMeta);
+      } catch (err) {
+        throw createModuleError(MODULE_ERROR_CODES.LOAD, `${describe} failed to load: ${errorText(err)}`, Object.assign({ cause: err }, fields));
+      }
+      try {
+        if (isResponseLike(loaded)) {
+          const rejected = loaded.ok === false
+            || (loaded.ok === undefined && Number.isFinite(loaded.status) && loaded.status >= 400);
+          if (rejected) throw responseLoadError(loaded, url);
+          const read = typeof loaded.arrayBuffer === 'function' ? loaded.arrayBuffer() : loaded.text();
+          const data = isThenable(read) ? await read : read;
+          return { bytes: toSourceBytes(data, url), contentType: responseContentType(loaded) };
+        }
+        return { bytes: toSourceBytes(loaded, url), contentType: '' };
+      } catch (err) {
+        throw createModuleError(MODULE_ERROR_CODES.LOAD, `${describe} failed to load: ${errorText(err)}`, Object.assign({ cause: err }, fields));
+      }
+    }
+
+    function sourceUnavailableError(url, importerUrl) {
+      const err = createModuleError(
+        MODULE_ERROR_CODES.SYNTAX,
+        `Source phase import object is not defined for module '${url}'`,
+        { moduleUrl: url, importerUrl: importerUrl || undefined },
+      );
+      err.name = 'SyntaxError';
+      return err;
+    }
+
+    function loadSourceModuleObject(url, info) {
+      const cached = sourceModuleCache.get(url);
+      if (cached) return cached.promise;
+      const entry = { state: 'pending', value: undefined, promise: null };
+      const promise = (async () => {
+        const { bytes, contentType } = await fetchSourceModuleBytes(url, info || {});
+        const pathname = String(url).split(/[?#]/, 1)[0].toLowerCase();
+        const isWasm = pathname.endsWith('.wasm') || contentType.indexOf('application/wasm') !== -1;
+        if (!isWasm) throw sourceUnavailableError(url, info && info.importerUrl);
+        const wasmApi = typeof WebAssembly === 'object' || typeof WebAssembly === 'function' ? WebAssembly : null;
+        if (!wasmApi || typeof wasmApi.Module !== 'function') {
+          throw createModuleError(
+            MODULE_ERROR_CODES.SYNTAX,
+            `WebAssembly.Module is unavailable; cannot create source import object for '${url}'`,
+            { moduleUrl: url, importerUrl: (info && info.importerUrl) || undefined },
+          );
+        }
+        try {
+          return new wasmApi.Module(bytes);
+        } catch (err) {
+          throw createModuleError(
+            MODULE_ERROR_CODES.SYNTAX,
+            `Module syntax error in ${url}: invalid WebAssembly module for source import: ${errorText(err)}`,
+            { moduleUrl: url, importerUrl: (info && info.importerUrl) || undefined, cause: err },
+          );
+        }
+      })();
+      entry.promise = promise;
+      promise.then((value) => {
+        entry.state = 'fulfilled';
+        entry.value = value;
+      }, () => {
+        entry.state = 'rejected';
+      });
+      sourceModuleCache.set(url, entry);
+      return promise;
+    }
+
+    async function loadDynamicSourceModule(specifier, importerUrl, importerRecord, ownerContext) {
+      const importer = typeof importerUrl === 'string' && importerUrl.length > 0
+        ? importerUrl
+        : (importerRecord && importerRecord.url ? importerRecord.url : '(unknown module)');
+      let rawSpecifier;
+      try {
+        rawSpecifier = specifier === null || specifier === undefined ? '' : String(specifier);
+      } catch (err) {
+        throw createModuleError(
+          MODULE_ERROR_CODES.RESOLVE,
+          `Module specifier imported by ${importer} could not be resolved: ${errorText(err)}`,
+          { importerUrl: importer, moduleUrl: importer, cause: err },
+        );
+      }
+      let targetUrl;
+      try {
+        targetUrl = resolveModuleSpecifier(rawSpecifier, importer);
+      } catch (err) {
+        if (err && typeof err === 'object' && err.__airModuleError === true) throw err;
+        throw createModuleError(
+          MODULE_ERROR_CODES.RESOLVE,
+          `Module specifier "${rawSpecifier}" imported by ${importer} could not be resolved: ${errorText(err)}`,
+          { specifier: rawSpecifier, importerUrl: importer, moduleUrl: importer, cause: err },
+        );
+      }
+      return loadSourceModuleObject(targetUrl, {
+        specifier: rawSpecifier,
+        importerUrl: importer,
+        index: ownerContext ? ownerContext.index : null,
+      });
     }
 
     function dependencyOrderOf(record) {
@@ -589,6 +778,7 @@ export function createScriptRunner(context) {
       const visit = (rec) => {
         if (!rec) return;
         for (const edge of (rec.parsed && rec.parsed.dependencies) || []) {
+          if (edge.phase === 'source') continue;
           const dep = moduleCache.get('url:' + edge.url);
           if (!dep || seen.has(dep.key)) continue;
           seen.add(dep.key);
@@ -1101,6 +1291,14 @@ export function createScriptRunner(context) {
       try {
         const deps = (record.parsed && record.parsed.dependencies) || [];
         for (const edge of deps) {
+          if (edge.phase === 'source') {
+            await loadSourceModuleObject(edge.url, {
+              specifier: edge.specifier,
+              importerUrl: record.url,
+              index: entryIndex,
+            });
+            continue;
+          }
           const dep = getOrCreateDependencyRecord(edge.url);
           markJsonDependency(dep, edge.attributeType);
           if (dep.state === 'new') {
@@ -1143,10 +1341,19 @@ export function createScriptRunner(context) {
     }
 
     async function loadDynamicModuleNow(specifier, importerUrl, importerRecord, ownerContext, options) {
-      const rawSpecifier = specifier === null || specifier === undefined ? '' : String(specifier);
       const importer = typeof importerUrl === 'string' && importerUrl.length > 0
         ? importerUrl
         : (importerRecord && importerRecord.url ? importerRecord.url : '(unknown module)');
+      let rawSpecifier;
+      try {
+        rawSpecifier = specifier === null || specifier === undefined ? '' : String(specifier);
+      } catch (err) {
+        throw createModuleError(
+          MODULE_ERROR_CODES.RESOLVE,
+          `Module specifier imported by ${importer} could not be resolved: ${errorText(err)}`,
+          { importerUrl: importer, moduleUrl: importer, cause: err },
+        );
+      }
       const attributeType = dynamicImportAttributeType(options, importer, rawSpecifier);
       let targetUrl;
       try {
@@ -1218,6 +1425,7 @@ export function createScriptRunner(context) {
         try {
           const deps = (record.parsed && record.parsed.dependencies) || [];
           for (const edge of deps) {
+            if (edge.phase === 'source') continue;
             const dep = moduleCache.get('url:' + edge.url);
             if (!dep) {
               throw createModuleError(
@@ -1236,8 +1444,15 @@ export function createScriptRunner(context) {
           }
           const importsMap = Object.create(null);
           for (const edge of deps) {
+            if (edge.phase === 'source') continue;
             const dep = moduleCache.get('url:' + edge.url);
             if (dep && dep.namespace) importsMap[edge.url] = dep.namespace;
+          }
+          const sourceImportsMap = Object.create(null);
+          for (const edge of deps) {
+            if (edge.phase !== 'source') continue;
+            const sourceEntry = sourceModuleCache.get(edge.url);
+            if (sourceEntry && sourceEntry.state === 'fulfilled') sourceImportsMap[edge.url] = sourceEntry.value;
           }
           const parsed = record.parsed;
           if (parsed && parsed.json) {
@@ -1273,6 +1488,8 @@ export function createScriptRunner(context) {
               rawExports: null,
               refreshImports: null,
               dynamicImport: (specifier, importerUrl, options) => loadDynamicModule(specifier, importerUrl, record, evalContext, options),
+              sourceImport: (specifier, importerUrl) => loadDynamicSourceModule(specifier, importerUrl, record, evalContext),
+              sourceImports: sourceImportsMap,
               resolveMeta: (specifier, importerUrl) => resolveModuleSpecifier(specifier, importerUrl),
             };
             moduleRuntime.active = slot;

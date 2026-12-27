@@ -74,33 +74,37 @@ function safeGetParameter(gl, pname) {
 
 export const IDENTITY_MATRIX_2D = Object.freeze([1, 0, 0, 1, 0, 0]);
 
+function finiteMatrixElement(value) {
+  const n = Number(value);
+  if (!Number.isFinite(n)) throw new RangeError('normalizeMatrix2D: non-finite matrix element');
+  return n;
+}
+
 export function normalizeMatrix2D(matrix) {
   if (matrix === undefined || matrix === null) return Array.from(IDENTITY_MATRIX_2D);
   if (Array.isArray(matrix) || ArrayBuffer.isView(matrix)) {
     if (matrix.length === 6) {
-      return Array.from(matrix, (v) => {
-        const n = Number(v);
-        if (!Number.isFinite(n)) throw new RangeError('normalizeMatrix2D: non-finite matrix element');
-        return n;
-      });
+      return Array.from(matrix, finiteMatrixElement);
     }
     if (matrix.length === 16) {
       return [
-        Number(matrix[0]), Number(matrix[1]), Number(matrix[4]), Number(matrix[5]),
-        Number(matrix[12]), Number(matrix[13]),
+        finiteMatrixElement(matrix[0]), finiteMatrixElement(matrix[1]),
+        finiteMatrixElement(matrix[4]), finiteMatrixElement(matrix[5]),
+        finiteMatrixElement(matrix[12]), finiteMatrixElement(matrix[13]),
       ];
     }
     if (matrix.length === 9) {
-      return [Number(matrix[0]), Number(matrix[1]), Number(matrix[3]), Number(matrix[4]), Number(matrix[6]), Number(matrix[7])];
+      return [0, 1, 3, 4, 6, 7].map((i) => finiteMatrixElement(matrix[i]));
     }
   }
   if (matrix && typeof matrix === 'object') {
     if (Array.isArray(matrix.values) || ArrayBuffer.isView(matrix.values)) return normalizeMatrix2D(matrix.values);
     if (matrix.a !== undefined) {
       return [
-        Number(matrix.a), Number(matrix.b), Number(matrix.c),
-        Number(matrix.d), Number(matrix.tx !== undefined ? matrix.tx : matrix.e),
-        Number(matrix.ty !== undefined ? matrix.ty : matrix.f),
+        finiteMatrixElement(matrix.a), finiteMatrixElement(matrix.b), finiteMatrixElement(matrix.c),
+        finiteMatrixElement(matrix.d),
+        finiteMatrixElement(matrix.tx !== undefined ? matrix.tx : matrix.e),
+        finiteMatrixElement(matrix.ty !== undefined ? matrix.ty : matrix.f),
       ];
     }
   }
@@ -162,7 +166,7 @@ const UNSUPPORTED_CSS_BLEND_MODES = new Set([
  */
 export function classifyLayerBlendMode(blendMode, options = {}) {
   const hasHook = Boolean(options && options.hasProgrammableHook);
-  if (blendMode === undefined || blendMode === null) {
+  if (blendMode === undefined || blendMode === null || (typeof blendMode === 'string' && blendMode.trim() === '')) {
     return { mode: 'premult-over', requested: 'premult-over', cssBlendMode: 'normal', supported: true, reason: null };
   }
   if (typeof blendMode === 'number') {
@@ -275,6 +279,9 @@ export function normalizeBlendHook(gl, blend) {
     const es = blend.equationSeparate;
     if (!Array.isArray(es) && !ArrayBuffer.isView(es)) throw new TypeError('blend hook: equationSeparate must be [rgb, alpha]');
     if (es.length !== 2) throw new RangeError(`blend hook: equationSeparate must have exactly 2 entries, got ${es.length}`);
+    if (es[0] === undefined || es[0] === null || es[1] === undefined || es[1] === null) {
+      throw new TypeError('blend hook: equationSeparate entries must be non-null numbers or symbolic equation names');
+    }
     equation = resolveBlendEquation(gl, es[0]);
     equationAlpha = resolveBlendEquation(gl, es[1]);
   } else if (equationRaw !== undefined && equationRaw !== null) {
@@ -589,7 +596,7 @@ export function createLayerCompositor(options = {}) {
     ];
   }
 
-  function drawCompositeQuad(entry) {
+  function buildCompositeParams(entry) {
     const rect = entry.rect;
     const uvRect = [0, 0, rect.width / entry.fboHandle.width, rect.height / entry.fboHandle.height];
     // Composite contract (vertex-stage affine transform, arbitrary 2D affine matrices):
@@ -640,7 +647,20 @@ export function createLayerCompositor(options = {}) {
       targetFramebuffer: entry.parentFramebuffer,
       targetViewport: drawViewport.slice(),
     };
+    return params;
+  }
+
+  function drawCompositeQuad(entry) {
+    const params = buildCompositeParams(entry);
     entry.compositeParams = params;
+
+    if (entry.opacity <= 0) {
+      params.skipped = true;
+      skippedDraws += 1;
+      return params;
+    }
+
+    const { drawViewport, uvRect, quadMatrix, layerSize } = params;
 
     if (renderer && typeof renderer.compositeLayer === 'function') {
       renderer.compositeLayer(params);
@@ -650,11 +670,6 @@ export function createLayerCompositor(options = {}) {
     if (renderer && typeof renderer.compositeGroup === 'function') {
       renderer.compositeGroup(params);
       compositeDraws += 1;
-      return params;
-    }
-
-    if (entry.opacity <= 0) {
-      skippedDraws += 1;
       return params;
     }
 
@@ -764,6 +779,23 @@ export function createLayerCompositor(options = {}) {
     const parentMatrix = parentEntry ? parentEntry.matrix : IDENTITY_MATRIX_2D;
     const worldMatrix = multiplyAffine2D(parentMatrix, localMatrix);
 
+    const rawClearColor = opts.clearColor === undefined || opts.clearColor === null
+      ? [0, 0, 0, 0]
+      : opts.clearColor;
+    if (!Array.isArray(rawClearColor) && !ArrayBuffer.isView(rawClearColor)) {
+      throw new TypeError('beginGroup: clearColor must be an [r, g, b, a] array');
+    }
+    if (rawClearColor.length !== 4) {
+      throw new RangeError('beginGroup: clearColor must have exactly 4 finite components [r, g, b, a]');
+    }
+    const clearColor = [0, 1, 2, 3].map((i) => {
+      const n = Number(rawClearColor[i]);
+      if (!Number.isFinite(n)) {
+        throw new RangeError('beginGroup: clearColor must have exactly 4 finite components [r, g, b, a]');
+      }
+      return n;
+    });
+
     // Page coordinates map into the layer FBO through a negative-offset viewport (docs/03 6.2):
     // layer-local x = pageX - rect.x, layer-local y (GL, bottom-up) = rect.y + rect.height - pageY.
     const coordOffX = rect.x === 0 ? 0 : -rect.x;
@@ -778,7 +810,7 @@ export function createLayerCompositor(options = {}) {
       fboHandle = fboPool.acquire({
         width: rect.width,
         height: rect.height,
-        needDepth: opts.needDepth !== undefined ? Boolean(opts.needDepth) : true,
+        needDepth: opts.needDepth !== undefined && opts.needDepth !== null ? Boolean(opts.needDepth) : true,
       });
       acquireCount += 1;
 
@@ -838,7 +870,6 @@ export function createLayerCompositor(options = {}) {
       if (opts.clear !== false) {
         callIf(gl, 'disable', enumOf(gl, 'SCISSOR_TEST'));
         callIf(gl, 'disable', enumOf(gl, 'STENCIL_TEST'));
-        const clearColor = opts.clearColor || [0, 0, 0, 0];
         if (typeof gl.clearColor === 'function') {
           gl.clearColor(clearColor[0], clearColor[1], clearColor[2], clearColor[3]);
         }
@@ -909,29 +940,7 @@ export function createLayerCompositor(options = {}) {
 
     let failure = null;
     try {
-      if (top.opacity > 0) {
-        drawCompositeQuad(top);
-      } else {
-        top.compositeParams = {
-          groupId: top.groupId,
-          texture: top.fboHandle.texture,
-          opacity: 0,
-          alpha: 0,
-          matrix: top.matrix.slice(),
-          blendMode: top.blendMode,
-          cssBlendMode: top.cssBlendMode,
-          premultiplied: top.premultiplied,
-          filter: top.filter || null,
-          radii: top.radii || [0, 0, 0, 0],
-          clipPath: top.clipPath || null,
-          stencil: top.stencil || null,
-          blendHook: top.blendHook || null,
-          skipped: true,
-          targetFramebuffer: top.parentFramebuffer,
-          targetViewport: top.parentViewport.slice(),
-        };
-        skippedDraws += 1;
-      }
+      drawCompositeQuad(top);
       if (renderer && typeof renderer.onEndGroup === 'function') {
         renderer.onEndGroup(top);
       }

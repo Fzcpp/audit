@@ -94,18 +94,24 @@ test('M613 shader: GLYPH_STROKE branch wired with SDF coverage and flag constant
   assert.equal(MAIN_FRAGMENT_SHADER.includes('(texel.a - 0.5) / sdfRadius + 0.5, 0.0, 1.0);'), false,
     'fill coverage must come from raw texel coverage, not the SDF-remapped term');
   assert.ok(MAIN_FRAGMENT_SHADER.includes('float fillCov = clamp(texel.a, 0.0, 1.0);'));
-  assert.ok(MAIN_FRAGMENT_SHADER.includes('float strokeCov = max(fillCov, inflatedCov);'));
+  assert.ok(MAIN_FRAGMENT_SHADER.includes('float strokeCov = clamp(0.5 - (abs(dist) - halfW) / soft, 0.0, 1.0);'));
+  assert.equal(MAIN_FRAGMENT_SHADER.includes('inflatedCov'), false,
+    'M668: additive coverage inflation painted grey boxes and solid silhouettes; contour band required');
 });
 
-test('M613 shader math (P1-1): raw-coverage fill stays opaque inside ink, stroke inflates the ring only', () => {
-  // Mirror of the GLSL in the GLYPH_STROKE branch (uDpr=1, covOuter=1):
-  // covered by an exact-formula assertion against MAIN_FRAGMENT_SHADER so the
-  // mirror cannot drift from the shipped source unnoticed.
+test('M613/M668 shader math: raw-coverage fill opaque inside ink, contour-band stroke under fill', () => {
+  // Post-sampling mirror of the GLSL in the GLYPH_STROKE branch (uDpr=1, covOuter=1):
+  // takes texelA (center coverage) and avgRing (mean of the 8 ring samples) directly.
+  // Covered by exact-formula assertions against MAIN_FRAGMENT_SHADER below.
   const clamp01 = (v) => Math.min(1, Math.max(0, v));
-  function strokeComposite(texelA, strokeW, sdfRadius, fill, stroke) {
+  function strokeComposite(texelA, avgRing, strokeW, sdfRadius, fill, stroke) {
+    const strokeWpx = Math.max(strokeW, 0);
+    const halfW = strokeWpx * 0.5;
+    const soft = Math.min(Math.max(sdfRadius, 0.5), Math.max(halfW * 2.0, 0.5));
+    const r = Math.max(halfW + soft * 0.5, 1.0);
+    const dist = r * Math.cos(clamp01(avgRing) * 3.14159265);
     const fillCov = clamp01(texelA);
-    const inflatedCov = clamp01(texelA + strokeW / sdfRadius * 0.5);
-    const strokeCov = Math.max(fillCov, inflatedCov);
+    const strokeCov = clamp01(0.5 - (Math.abs(dist) - halfW) / soft);
     const strokePremul = [stroke[0] * stroke[3], stroke[1] * stroke[3], stroke[2] * stroke[3], stroke[3]]
       .map((v) => v * strokeCov);
     const fillPremul = [fill[0] * fill[3], fill[1] * fill[3], fill[2] * fill[3], fill[3]]
@@ -114,30 +120,33 @@ test('M613 shader math (P1-1): raw-coverage fill stays opaque inside ink, stroke
   }
   const fill = [1, 1, 1, 1];
   const stroke = [1, 0, 0, 1];
-  // batch.mjs defaults: strokeWidth 2, sdfRadius 1.5 -> inflation 2/1.5*0.5 = 2/3.
   const W = 2;
   const R = 1.5;
-  // Interior of a hard-edged R8 cell: fully opaque white fill, NOT the old
-  // translucent (1,0.833,0.833,0.833) SDF-remapped result.
-  assert.deepEqual(strokeComposite(1, W, R, fill, stroke), [1, 1, 1, 1]);
-  // Far transparent ring texel stays transparent (no 0.167 tint halo).
-  assert.deepEqual(strokeComposite(0, W, R, fill, stroke), [2 / 3, 0, 0, 2 / 3]);
-  // Anti-aliased edge texel: partial fill over partial stroke.
-  const edge = strokeComposite(0.5, W, R, fill, stroke);
-  assert.equal(edge[3], 1);
-  assert.deepEqual([edge[0], edge[1], edge[2]], [1, 0.5, 0.5]);
-  // Alpha-0 stroke still draws nothing over the fill.
-  assert.deepEqual(strokeComposite(1, W, R, fill, [1, 0, 0, 0]), [1, 1, 1, 1]);
-  assert.deepEqual(strokeComposite(0, W, R, fill, [1, 0, 0, 0]), [0, 0, 0, 0]);
-  // Wider stroke inflates more of the ring.
-  assert.equal(strokeComposite(0, 4.5, R, fill, stroke)[3], 1);
-  // Zero-width stroke in raw shader math composites stroke under fill at the
-  // same coverage (edge texel: 0.25 + 0.25*0.75 = 0.4375); unreachable through
-  // batch/font, which only set the flag when width > 0.
-  assert.deepEqual(strokeComposite(0.25, 0, R, fill, stroke), [0.4375, 0.25, 0.25, 0.4375]);
-  // The shipped GLSL must match this mirror formula exactly.
+  // P1-1: interior of a hard-edged R8 cell with opaque fill stays fully opaque fill,
+  // and the ring is all inside ink (avgRing=1 -> dist<0, band coverage 0).
+  assert.deepEqual(strokeComposite(1, 1, W, R, fill, stroke), [1, 1, 1, 1]);
+  // Far outside ink with opaque fill: ring is all outside ink (avgRing=0), no halo tint.
+  assert.deepEqual(strokeComposite(0, 0, W, R, fill, stroke), [0, 0, 0, 0]);
+  // On the contour (avgRing=0.5 -> dist=0, bandCov=1) outside ink (texelA=0): stroke color.
+  assert.deepEqual(strokeComposite(0, 0.5, W, R, fill, stroke), [1, 0, 0, 1]);
+  // M668: transparent fill inside ink interior (texelA=1, avgRing=1) has alpha 0 — hollow.
+  const hollowFill = [0, 0, 0, 0];
+  assert.deepEqual(strokeComposite(1, 1, W, R, hollowFill, stroke), [0, 0, 0, 0]);
+  assert.deepEqual(strokeComposite(0, 0, W, R, hollowFill, stroke), [0, 0, 0, 0]);
+  assert.deepEqual(strokeComposite(0.8, 0.5, W, R, hollowFill, stroke), [1, 0, 0, 1]);
+  const partial = strokeComposite(0.4, 0.6, W, R, hollowFill, stroke);
+  assert.ok(partial[3] > 0 && partial[3] < 1, `band alpha in (0,1) expected, got ${partial[3]}`);
+  assert.ok(Math.abs(partial[0] - partial[3]) < 1e-9, 'premultiplied red channel equals alpha');
+  const nearBandEdge = strokeComposite(0.4, 0.68, W, R, hollowFill, stroke);
+  assert.ok(nearBandEdge[3] < partial[3], 'band coverage decreases monotonically as avgRing moves away from 0.5');
+  // Alpha-0 stroke draws nothing over opaque fill and nothing over transparent fill.
+  assert.deepEqual(strokeComposite(0, 0.5, W, R, fill, [1, 0, 0, 0]), [0, 0, 0, 0]);
+  assert.deepEqual(strokeComposite(1, 1, W, R, fill, [1, 0, 0, 0]), [1, 1, 1, 1]);
+  assert.deepEqual(strokeComposite(0, 0.5, W, R, hollowFill, [1, 0, 0, 0]), [0, 0, 0, 0]);
+  // Shipped GLSL must match this mirror formula exactly.
   assert.ok(MAIN_FRAGMENT_SHADER.includes(
-    'float inflatedCov = clamp(texel.a + strokeW / sdfRadius * 0.5, 0.0, 1.0);'));
+    'float strokeCov = clamp(0.5 - (abs(dist) - halfW) / soft, 0.0, 1.0);'));
+  assert.ok(MAIN_FRAGMENT_SHADER.includes('float dist = tapR * cos(avgCov * 3.14159265);'));
 });
 
 test('M613 renderer: stroked glyph instances upload with flag/extra/border intact', () => {

@@ -28,7 +28,8 @@
  * Coordinates: plan item `bounds`/`rect`, `clipRect` and radii are CSS logical page pixels with
  * top-left origin (matching `air-render` and `blur.mjs` viewport-page frame). `scale` (default
  * `viewport.dpr` or `dpr` or 1) maps CSS px to framebuffer px; `blurScale` (default `scale`)
- * scales blur sigma px and radii. `viewport` accepts `[x, y, w, h]` GL pixels, `[width, height]`
+ * scales blur sigma px and radii. `tintColor` accepts `[r,g,b,a]` (RGB 0..1 or 0..255, alpha 0..1),
+ * `#hex` strings, or `{ r, g, b, a? }` (via `normalizeTintColor`). `viewport` accepts `[x, y, w, h]` GL pixels, `[width, height]`
  * CSS px, or `{ width, height, dpr?, x?, y?, pixelWidth?, pixelHeight? }`; when omitted, the live
  * `gl.getParameter(gl.VIEWPORT)` (then `drawingBufferWidth/Height`) is used.
  *
@@ -45,6 +46,7 @@
 import {
   runBackdropPass,
   normalizeRadii,
+  normalizeTintColor,
 } from './blur.mjs';
 import { createFboPool } from './fbo-pool.mjs';
 
@@ -366,7 +368,7 @@ function rectScale(rect, sx, sy) {
 
 function parseRadii(rawRadius, width, height, scale) {
   if (rawRadius === undefined || rawRadius === null) return [0, 0, 0, 0];
-  let value = rawRadius;
+  const value = rawRadius;
   if (typeof value === 'string' || typeof value === 'number') {
     const n = Number(value);
     if (!Number.isFinite(n)) {
@@ -378,29 +380,16 @@ function parseRadii(rawRadius, width, height, scale) {
         RangeError,
       );
     }
-    value = Math.max(0, n) * scale;
-    return normalizeRadii(value, width, height);
+    return normalizeRadii(Math.max(0, n) * scale, width, height);
   }
   if (Array.isArray(value) || ArrayBuffer.isView(value)) {
-    if (value.length === 1) return normalizeRadii(Math.max(0, Number(value[0]) || 0) * scale, width, height);
-    if (value.length === 2) {
-      const a = Math.max(0, Number(value[0]) || 0) * scale;
-      const b = Math.max(0, Number(value[1]) || 0) * scale;
-      return normalizeRadii([a, b, a, b], width, height);
-    }
-    if (value.length === 3) {
-      const a = Math.max(0, Number(value[0]) || 0) * scale;
-      const b = Math.max(0, Number(value[1]) || 0) * scale;
-      const c = Math.max(0, Number(value[2]) || 0) * scale;
-      return normalizeRadii([a, b, c, b], width, height);
-    }
-    if (value.length >= 4) {
-      const scaled = [0, 1, 2, 3].map((i) => {
-        const n = Number(value[i]);
+    if (value.length >= 1 && value.length <= 4) {
+      const list = Array.from(value, (entry, i) => {
+        const n = Number(entry);
         if (!Number.isFinite(n)) {
           throw createBackdropBlurPassError(
             BACKDROP_BLUR_ERROR_CODES.INVALID_ITEM,
-            `radius[${i}] must be finite, got ${String(value[i])}`,
+            `radius[${i}] must be finite, got ${String(entry)}`,
             { radius: Array.from(value) },
             undefined,
             RangeError,
@@ -408,7 +397,7 @@ function parseRadii(rawRadius, width, height, scale) {
         }
         return Math.max(0, n) * scale;
       });
-      return normalizeRadii(scaled, width, height);
+      return normalizeRadii(list, width, height);
     }
   }
   if (typeof value === 'object') {
@@ -437,6 +426,20 @@ function parseRadii(rawRadius, width, height, scale) {
     undefined,
     TypeError,
   );
+}
+
+function parseTintColor(value, code) {
+  try {
+    return normalizeTintColor(value);
+  } catch (err) {
+    throw createBackdropBlurPassError(
+      code,
+      `invalid tintColor: ${err && err.message ? err.message : String(err)}`,
+      { tintColor: value },
+      err,
+      TypeError,
+    );
+  }
 }
 
 function normalizeAlgorithm(value) {
@@ -988,7 +991,7 @@ export function createBackdropBlurPass(options = {}) {
   }
 
   const defaultTint = options.tintColor !== undefined && options.tintColor !== null
-    ? Array.from(options.tintColor).slice(0, 4)
+    ? parseTintColor(options.tintColor, BACKDROP_BLUR_ERROR_CODES.INVALID_OPTIONS)
     : [0, 0, 0, 0];
 
   let ownedPool = null;
@@ -1234,7 +1237,7 @@ export function createBackdropBlurPass(options = {}) {
         ? callOpts.sourceTexture
         : (input && typeof input === 'object' && input.sourceTexture !== undefined ? input.sourceTexture : undefined);
       const tintColor = callOpts.tintColor !== undefined && callOpts.tintColor !== null
-        ? Array.from(callOpts.tintColor).slice(0, 4)
+        ? parseTintColor(callOpts.tintColor, BACKDROP_BLUR_ERROR_CODES.INVALID_OPTIONS)
         : defaultTint.slice();
 
       for (let order = 0; order < prepared.length; order += 1) {

@@ -43,9 +43,10 @@ export function collectRootNodeIds(doc) {
 }
 
 /**
- * Count the leading render-plan items emitted for root elements (`html` / `body`). Root
- * backgrounds always paint first in `buildRenderPlan`; the first item belonging to another
- * node (or a text node child) ends the prefix.
+ * Count the leading render-plan items emitted for root elements (`html` / `body`) themselves.
+ * Root backgrounds paint first in `buildRenderPlan`; the first item belonging to another
+ * node, a text node child, or a root PSEUDO item (`item.pseudo` such as `body::after`, which
+ * paints after `<canvas>` and must stay above the presented game texture) ends the prefix.
  */
 export function rootBackgroundPrefixCount(items, rootIds) {
   if (!Array.isArray(items) || items.length === 0) return 0;
@@ -54,6 +55,7 @@ export function rootBackgroundPrefixCount(items, rootIds) {
   while (count < items.length) {
     const item = items[count];
     if (!item || typeof item !== 'object' || !rootIds.has(item.nodeId)) break;
+    if (item.pseudo !== undefined && item.pseudo !== null) break;
     count += 1;
   }
   return count;
@@ -92,11 +94,70 @@ function withoutPrecomputedBatches(source) {
   return copy;
 }
 
+function remapIndex(index, start, count) {
+  return Number.isInteger(index) && index >= start && index < start + count ? index - start : -1;
+}
+
+function sliceMirrorEntries(entries, start, end) {
+  if (!Array.isArray(entries)) return entries;
+  const count = end - start;
+  const out = [];
+  for (const entry of entries) {
+    if (!entry || typeof entry !== 'object' || !Number.isInteger(entry.itemIndex)) continue;
+    const mapped = remapIndex(entry.itemIndex, start, count);
+    if (mapped < 0) continue;
+    out.push({ ...entry, itemIndex: mapped });
+  }
+  return out;
+}
+
+function sliceTextRunMirror(runs, start, end) {
+  if (!Array.isArray(runs)) return runs;
+  const count = end - start;
+  const out = [];
+  for (const run of runs) {
+    if (!run || typeof run !== 'object' || !Number.isInteger(run.instanceIndex)) continue;
+    const mapped = remapIndex(run.instanceIndex, start, count);
+    if (mapped < 0) continue;
+    out.push({ ...run, instanceIndex: mapped });
+  }
+  return out;
+}
+
+function sliceBackgroundLayersMirror(entries, start, end) {
+  if (!Array.isArray(entries)) return entries;
+  const count = end - start;
+  const out = [];
+  for (const entry of entries) {
+    if (!entry || typeof entry !== 'object') continue;
+    const layers = [];
+    if (Array.isArray(entry.layers)) {
+      for (const layer of entry.layers) {
+        if (!layer || typeof layer !== 'object' || !Number.isInteger(layer.itemIndex)) continue;
+        const mapped = remapIndex(layer.itemIndex, start, count);
+        if (mapped >= 0) layers.push({ ...layer, itemIndex: mapped });
+      }
+    }
+    if (layers.length === 0) continue;
+    const mappedEntry = { ...entry, layers };
+    if (Number.isInteger(entry.itemIndex)) {
+      const mapped = remapIndex(entry.itemIndex, start, count);
+      if (mapped >= 0) mappedEntry.itemIndex = mapped;
+      else delete mappedEntry.itemIndex;
+    }
+    out.push(mappedEntry);
+  }
+  return out;
+}
+
 /**
  * Build a sliced renderer draw view for `items[start..end)` reusing the same packed buffer,
  * texture bindings and gradient table. Returns `{ plan, packed }` for the original
  * `renderer.drawPlan(plan, packed, ctx)` call shape. Precomputed `batches`/`batchesInfo` from
- * the full plan/pack are omitted so the renderer groups only the sliced instances.
+ * the full plan/pack are omitted so the renderer groups only the sliced instances. Plan
+ * mirror arrays (`boxes`, `images`, `textRuns`, `backgroundLayers`, `backdropBlurs`) are
+ * filtered and remapped to the slice's 0-based item indices so `itemCount` and mirrors agree
+ * (M680 P3, mirroring `createDrawRenderPlan` index remapping).
  */
 export function sliceDrawPlanView(planArg, packedArg, start, end) {
   const items = planArg.items.slice(start, end);
@@ -129,5 +190,18 @@ export function sliceDrawPlanView(planArg, packedArg, start, end) {
     instanceCount: count,
     packed: packedSource ? packed : planArg.packed,
   };
+  if ('boxes' in planArg) plan.boxes = sliceMirrorEntries(planArg.boxes, start, end);
+  if ('images' in planArg) plan.images = sliceMirrorEntries(planArg.images, start, end);
+  if ('backdropBlurs' in planArg) plan.backdropBlurs = sliceMirrorEntries(planArg.backdropBlurs, start, end);
+  if ('textRuns' in planArg) plan.textRuns = sliceTextRunMirror(planArg.textRuns, start, end);
+  if ('backgroundLayers' in planArg) plan.backgroundLayers = sliceBackgroundLayersMirror(planArg.backgroundLayers, start, end);
+  if (Array.isArray(planArg.texturePages)) {
+    const pages = new Set();
+    for (let i = start; i < end; i += 1) {
+      const it = planArg.items[i];
+      if (it && Number.isFinite(it.texOrAtlasPage)) pages.add(Math.max(0, Math.trunc(it.texOrAtlasPage)));
+    }
+    plan.texturePages = [...pages].sort((a, b) => a - b);
+  }
   return { plan, packed };
 }

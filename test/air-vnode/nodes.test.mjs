@@ -293,7 +293,10 @@ test('hidden/disabled/value/checked reflections', () => {
   input.value = 'xyz';
   assert.equal(input.value, 'xyz');
   input.checked = true;
-  assert.equal(input.hasAttribute('checked'), true);
+  // M664: checked property writes mark dirty and do not write the attribute
+  // (attribute stays defaultChecked), matching browsers.
+  assert.equal(input.hasAttribute('checked'), false);
+  assert.equal(input.defaultChecked, false);
   assert.equal(input.checked, true);
   input.checked = false;
   assert.equal(input.checked, false);
