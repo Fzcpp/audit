@@ -44,6 +44,7 @@ const expectedExports = [
   'bindWindowEventTarget',
   'collectScriptElements',
   'createScriptRunner',
+  'createSyntheticModuleForNamespace',
   'decodeUtf8Bytes',
   'detectModuleImportsExports',
   'MODULE_RUNTIME_KEY',

@@ -719,7 +719,11 @@ test('P2-1.2: tabs are preserved verbatim in pre and pre-wrap, not converted to 
     assert.equal(r.lines[0].text, 'a\tb', `${ws} line text must keep tab`);
     assert.deepEqual(r.lines[0].glyphs.map((g) => g.codePoint), [97, 9, 98]);
     assert.deepEqual(r.lines[0].glyphs.map((g) => g.char), ['a', '\t', 'b']);
-    assert.equal(r.lines[0].glyphs[1].advancePx, 10); // fake provider: cp 9 (not 32) -> 10
+    // M779: 缺省 tab-size 为 8 个空格宽（fake provider 空格 4px -> stop 32px）：
+    // 'a'(10) 后制表到 32px，tab 步进 22px（不再是 provider 对 cp9 的原始 10px）。
+    // tabSize: 0 可恢复旧口径（见 m779 新测）。
+    assert.equal(r.lines[0].glyphs[1].advancePx, 22);
+    assert.equal(r.lines[0].width, 42);
     assertGlyphInvariants(r, ws);
   }
   // normal / pre-line 折叠 tab 为空格
@@ -1043,16 +1047,23 @@ test('M569 wordSpacing applies to preserved spaces in pre / pre-wrap and trims s
 });
 
 test('M569 wordSpacing does not apply to preserved tabs or the ideographic space U+3000', () => {
+  // M779: 缺省制表位后 'a\tb' 的 tab 步进为 22（10 -> 下一 stop 32），wordSpacing 仍不叠加到 tab；
+  // tabSize: 0 时恢复 provider advance 10（旧口径 [10,10,10]），两条行都钉住防回潮。
   const preWrap = layoutWithFake('a\tb', { whiteSpace: 'pre-wrap', wordSpacing: 5 });
   assert.equal(preWrap.lines[0].text, 'a\tb');
-  assert.deepEqual(preWrap.lines[0].glyphs.map((g) => g.advancePx), [10, 10, 10]);
-  assert.equal(preWrap.lines[0].width, 30);
+  assert.deepEqual(preWrap.lines[0].glyphs.map((g) => g.advancePx), [10, 22, 10]);
+  assert.equal(preWrap.lines[0].width, 42);
   assertGlyphInvariants(preWrap, 'pre-wrap tab wordSpacing');
 
   const pre = layoutWithFake('a\tb', { whiteSpace: 'pre', wordSpacing: 5 });
   assert.equal(pre.lines[0].text, 'a\tb');
-  assert.deepEqual(pre.lines[0].glyphs.map((g) => g.advancePx), [10, 10, 10]);
+  assert.deepEqual(pre.lines[0].glyphs.map((g) => g.advancePx), [10, 22, 10]);
   assertGlyphInvariants(pre, 'pre tab wordSpacing');
+
+  const preWrapLegacy = layoutWithFake('a\tb', { whiteSpace: 'pre-wrap', wordSpacing: 5, tabSize: 0 });
+  assert.deepEqual(preWrapLegacy.lines[0].glyphs.map((g) => g.advancePx), [10, 10, 10]);
+  assert.equal(preWrapLegacy.lines[0].width, 30);
+  assertGlyphInvariants(preWrapLegacy, 'pre-wrap tab legacy wordSpacing');
 
   const normal = layoutWithFake('a\tb', { whiteSpace: 'normal', wordSpacing: 5 });
   assert.equal(normal.lines[0].text, 'a b');
@@ -1528,8 +1539,10 @@ test('M569 r1 fix P1-3: pre-wrap applies kinsoku across preserved spaces and tab
     ['「 「 「 「 注', 50, ['「 「 ', '「 「 ', '注'], [40, 40, 16]],
     ['（ hello world', 40, ['（ ', 'hello ', 'world'], [20, 54, 50]],
     ['a ，b', 20, ['a ，', 'b'], [30, 10]],
-    ['a\t，b', 30, ['a\t，', 'b'], [36, 10]],
-    ['字（\t字', 32, ['字', '（\t', '字'], [16, 26, 16]],
+    // M779 缺省制表位（stop=32px）：'a\t，' 中 tab 步进 22（10->32），'，' 拉回后行宽 48
+    // （旧 provider 口径 36）；'字（\t' 行内 tab 16->32 步进 16，含 '（' 宽 32（旧口径 26）。
+    ['a\t，b', 30, ['a\t，', 'b'], [48, 10]],
+    ['字（\t字', 32, ['字', '（\t', '字'], [16, 32, 16]],
     ['你、《  ，。《」b）好', 36, ['你、', '《  ，。', '《」', 'b）', '好'], [32, 56, 32, 26, 16]],
   ];
   for (const [text, maxWidth, expectedLines, expectedWidths] of cases) {
@@ -1682,8 +1695,11 @@ test('M569 r3 fix P1-1: pre-wrap long space/tab runs wrap with preserved charact
   const provider = makeLeanWhitespaceProvider();
   const cases = [
     [' '.repeat(100) + '字', 60, [60, 60, 60, 60, 60, 60, 56]],
-    ['\t'.repeat(40) + '字', 60, [60, 60, 60, 60, 60, 60, 56]],
-    [' \t'.repeat(20) + '字', 60, [60, 56, 56, 56, 52, 16]],
+    // M779 缺省制表位（provider 空格 4px -> stop 32px）：单个 tab 在行首步进 32px，
+    // 第二个 tab 需再进 32px 到 64 超 60 故折行；40 个 tab = 39 行 × 32 + 末行 '\t字'(48)。
+    ['\t'.repeat(40) + '字', 60, [...Array(39).fill(32), 48]],
+    // M779: ' \t' 循环在 stop 32 下每行 ' \t '(36)，共 19 行 + 末行 '\t字'(48)。
+    [' \t'.repeat(20) + '字', 60, [...Array(19).fill(36), 48]],
   ];
   for (const [text, maxWidth, expectedWidths] of cases) {
     const r = layoutText({

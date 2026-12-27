@@ -337,13 +337,13 @@ export function createTextureManager(options = {}) {
 
   function destroyRecord(rec) {
     if (!byId.has(rec.texId)) return false;
+    // Unaccount before the host delete so a throwing gl.deleteTexture can
+    // neither wedge the record half-live nor lose the accounting (M774;
+    // mirrors the create-failure rollback below).
     byId.delete(rec.texId);
     byHandle.delete(rec.handle);
     if (rec.key !== undefined && rec.key !== null && byKey.get(rec.key) === rec.texId) {
       byKey.delete(rec.key);
-    }
-    if (typeof gl.deleteTexture === 'function') {
-      gl.deleteTexture(rec.handle);
     }
     texturesReleasedTotal += 1;
     totalTextureBytes -= rec.byteLength;
@@ -358,6 +358,9 @@ export function createTextureManager(options = {}) {
     }
     if (primaryBoundTexId === rec.texId) {
       primaryBoundTexId = null;
+    }
+    if (typeof gl.deleteTexture === 'function') {
+      gl.deleteTexture(rec.handle);
     }
     return true;
   }
@@ -481,7 +484,12 @@ export function createTextureManager(options = {}) {
           }
         }
         if (typeof gl.deleteTexture === 'function') {
-          gl.deleteTexture(handle);
+          try {
+            gl.deleteTexture(handle);
+          } catch (_deleteError) {
+            // Best-effort rollback: the original upload error stays the
+            // caller-visible failure (M774).
+          }
         }
         throw err;
       }
@@ -702,13 +710,26 @@ export function createTextureManager(options = {}) {
     },
 
     destroyAll() {
+      // A throwing host delete must not skip the remaining records (M774);
+      // every record is unaccounted before its delete, so rethrow the first
+      // failure only after the sweep completes.
+      let firstError;
+      let hasError = false;
       for (const rec of Array.from(byId.values())) {
-        destroyRecord(rec);
+        try {
+          destroyRecord(rec);
+        } catch (err) {
+          if (!hasError) {
+            hasError = true;
+            firstError = err;
+          }
+        }
       }
       boundHandleByUnit.clear();
       boundTexIdByUnit.clear();
       primaryBoundTexId = null;
       lastKnownActiveEnum = null;
+      if (hasError) throw firstError;
     },
   };
 

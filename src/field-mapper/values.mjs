@@ -406,6 +406,11 @@ function srgbFromLinearUnit(r, g, b, a) {
   return [clamp01(enc(r)), clamp01(enc(g)), clamp01(enc(b)), clamp01(a)];
 }
 
+function linearizeSrgbChannel(c) {
+  const v = clamp01(c);
+  return v <= 0.04045 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4;
+}
+
 function srgbFromOklabUnit(l, aCh, bCh, alpha) {
   const l3 = (l + 0.3963377774 * aCh + 0.2158037573 * bCh) ** 3;
   const m3 = (l - 0.1055613458 * aCh - 0.0638541728 * bCh) ** 3;
@@ -596,7 +601,11 @@ function isRgbArrayLike(value) {
   return (Array.isArray(value) || ArrayBuffer.isView(value)) && value.length === 4;
 }
 
-function parseColorMix(args, context, label) {
+function srgbFromLinearChannel(c) {
+  return srgbFromLinearUnit(c, c, c, 1)[0];
+}
+
+function parseColorMix(args, context, label, depth = 0) {
   // Mirrors air-style parseColorMix (src/air-style/values.mjs): only the
   // `in srgb` / `in srgb-linear` interpolation spaces are accepted, with the
   // same premultiplied-alpha blend and alpha multiplier. Field-mapper keeps
@@ -606,8 +615,13 @@ function parseColorMix(args, context, label) {
   // `color-mix(in srgb, var(--x) 50%, blue)` arrive unresolved here).
   let text = String(args);
   if (VAR_OPEN_RE.test(text)) text = resolveCssVars(text, context, label);
-  const head = /^\s*in\s+(srgb|srgb-linear)\s*,([\s\S]*)$/i.exec(text);
+  // `depth` is the nested color-mix() level of THIS call (0 at top level);
+  // parseSide recurses into nested mixes through parseColor with depth + 1.
+  if (!(depth <= 10)) throw new RangeError(`${label}: color-mix() nesting exceeds 10 levels`);
+  const head = /^\s*in\s+(srgb(?:-linear|\s+linear|\s+gamma)?)\s*,([\s\S]*)$/i.exec(text);
   if (!head) throw new RangeError(`${label}: unsupported color-mix() form color-mix(${args})`);
+  const space = head[1].trim().toLowerCase().replace(/\s+/g, ' ');
+  const linear = space === 'srgb-linear' || space === 'srgb linear';
   const parts = splitTopLevel(head[2], ',').map((p) => p.trim());
   if (parts.length !== 2 || !parts[0] || !parts[1]) {
     throw new RangeError(`${label}: color-mix() expects exactly 2 comma-separated colors, got ${parts.length}`);
@@ -637,7 +651,7 @@ function parseColorMix(args, context, label) {
     if (!Number.isFinite(percent ?? 0)) {
       throw new RangeError(`${label}: color-mix() percentage must be finite in ${JSON.stringify(side)}`);
     }
-    return { color: parseColor(colorToken, context), percent };
+    return { color: parseColor(colorToken, context, depth + 1), percent };
   };
   const a = parseSide(parts[0]);
   const b = parseSide(parts[1]);
@@ -662,6 +676,20 @@ function parseColorMix(args, context, label) {
     if (!(mixedA > 0)) return 0;
     return (ca * a.color[3] * wa + cb * b.color[3] * wb) / mixedA;
   };
+  if (linear) {
+    const mixChannel = (ca, cb) => {
+      if (!(mixedA > 0)) return 0;
+      const la = linearizeSrgbChannel(ca);
+      const lb = linearizeSrgbChannel(cb);
+      return srgbFromLinearChannel((la * a.color[3] * wa + lb * b.color[3] * wb) / mixedA);
+    };
+    return [
+      mixChannel(a.color[0], b.color[0]),
+      mixChannel(a.color[1], b.color[1]),
+      mixChannel(a.color[2], b.color[2]),
+      clamp01(mixedA),
+    ];
+  }
   return [
     clamp01(unpremultiply(a.color[0], b.color[0])),
     clamp01(unpremultiply(a.color[1], b.color[1])),
@@ -670,7 +698,9 @@ function parseColorMix(args, context, label) {
   ];
 }
 
-export function parseColor(raw, ctx) {
+// Internal third parameter threads the color-mix() nesting depth (air-style
+// parseColor signature parity); public callers pass only (raw, ctx).
+export function parseColor(raw, ctx, mixDepth = 0) {
   const context = ctx || {};
   const label = context.label || 'color';
   if (isRgbArrayLike(raw)) {
@@ -694,7 +724,22 @@ export function parseColor(raw, ctx) {
     }
     const key = typeof current === 'string' ? current.trim().toLowerCase() : '';
     if (key === 'currentcolor') throw new Error(`${label}: cyclic currentColor reference`);
-    return parseColor(current, { ...context, currentColor: undefined, currentColorRaw: undefined });
+    // air-style parity: an { r, g, b, a? } object currentColor (the shape
+    // air-style/gradient resolvers pass) converts clamped; its channels must
+    // be finite numbers when present (alpha defaults to 1 when absent).
+    if (current !== null && typeof current === 'object' && !ArrayBuffer.isView(current) && !Array.isArray(current)) {
+      const channel = (v, fallback, what) => {
+        if (v === undefined) return fallback;
+        return clamp01(toFiniteNumber(v, `${label}: currentColor ${what}`));
+      };
+      return [
+        channel(current.r, 0, 'r'),
+        channel(current.g, 0, 'g'),
+        channel(current.b, 0, 'b'),
+        channel(current.a, 1, 'a'),
+      ];
+    }
+    return parseColor(current, { ...context, currentColor: undefined, currentColorRaw: undefined }, mixDepth);
   }
   if (text.startsWith('#')) return parseHexColor(text, label);
 
@@ -724,10 +769,10 @@ export function parseColor(raw, ctx) {
       const a = slash.length === 2 ? parseAlphaChannel(slash[1].trim(), label) : 1;
       return [srgb[0], srgb[1], srgb[2], a];
     }
-    if (fn.name === 'color-mix') return parseColorMix(fn.args, context, label);
+    if (fn.name === 'color-mix') return parseColorMix(fn.args, context, label, mixDepth);
     if (fn.name === 'var') {
       const resolved = resolveCssVars(text, context, label);
-      if (resolved !== text) return parseColor(resolved, context);
+      if (resolved !== text) return parseColor(resolved, context, mixDepth);
     }
   }
   if (Object.prototype.hasOwnProperty.call(NAMED_COLORS, text)) {

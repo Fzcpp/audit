@@ -93,7 +93,10 @@
  *   目标），仅鼠标/笔通道生效（触摸无悬停边界事件）。派发在 `:hover` 伪类落定之后；
  *   与主事件的先后为 out/leave 先行、enter/over 随主事件后至（与浏览器 `pointerout`
  *   先于 `pointermove` 一致）。入链/离链祖先的 enter/leave 按树序（自顶向下 enters、
- *   自底向上 leaves）；`disconnect/dispose` 清空通道时补发 leaves。
+ *   自底向上 leaves）；`disconnect/dispose` 清空通道时补发 leaves。显式 `mouseup`
+ *   同样按释放点命中对账 hover（与 `pointerup` 同口径，M773）；触摸按压临时劫持
+ *   可见 hover 后松开时，鼠标链边界按差分补发（relatedTarget 指向触摸目标，
+ *   M773）。
  *   兼容 mouse 边界族与主兼容鼠标事件同口径合成（M743-R1）：指针通道仅当
  *   `pointerType` 为 mouse/pen、`compatMouse!==false` 且本次按压未被
  *   `compatSuppressed`（主 `pointerdown` 已 `preventDefault`）时派发；显式
@@ -349,6 +352,9 @@ export function createAirInputBridge(options = {}) {
   // M743：已向场景派发边界事件的 hover 目标链（鼠标/笔通道，与触摸通道分离），
   // 用于在 hover set/chain 落定后差分派发 pointer/mouse enter/leave/over/out。
   let boundaryChain = [];
+  // M773：最近一次触摸劫持期间的可见 hover 链（触摸自身无边界事件）；松开恢复
+  // 鼠标链时作恢复边界的旧目标（relatedTarget 来源），恢复后清空。
+  let touchHoverChain = [];
   let boundaryDepth = 0;
   const touchHoverOrder = [];
   const bridgeFocusNodes = new Set();
@@ -652,11 +658,15 @@ export function createAirInputBridge(options = {}) {
   // 由 dispatchHoverBoundary 据此决定兼容 mouse 族是否合成（调用点在主事件
   // 派发前同步边界时，按压闩锁尚未落定——pointerdown 为新建按压，其 compatSuppressed
   // 此刻恒 false；move/up/cancel 经 getPress 读同一按压表项）。
+  // M773：触摸劫持期间的可见 hover 链记在 touchHoverChain，便于松开时把鼠标链
+  // 边界的 relatedTarget 指向触摸目标（触摸自身不派发边界事件）。
   function syncHoverBoundary(info) {
     const boundaryInfo = info && info.pointerType === 'touch'
       ? { ...info, pointerType: 'mouse' }
       : (info || {});
-    if (latestTouchHoverTarget()) {
+    const touchTarget = latestTouchHoverTarget();
+    if (touchTarget) {
+      touchHoverChain = elementChainOf(touchTarget);
       if (boundaryChain.length) {
         dispatchHoverBoundary(boundaryChain, [], boundaryInfo);
         boundaryChain = [];
@@ -665,7 +675,29 @@ export function createAirInputBridge(options = {}) {
     }
     const prev = boundaryChain;
     const next = hoverChain.slice();
-    if (prev.length === next.length && prev.every((n, i) => n === next[i])) return;
+    if (prev.length === next.length && prev.every((n, i) => n === next[i])) {
+      touchHoverChain = [];
+      return;
+    }
+    // M773：刚从触摸劫持恢复（boundaryChain 已空而上一可见链为触摸链）时，
+    // 恢复边界的 relatedTarget 指向触摸目标（prev 语义上的旧目标）。触摸目标与
+    // 恢复后的鼠标目标相同时，鼠标观察者已在劫持开始时收到 leaves，须按空前链
+    // 重发 enters（同目标差分会早退）；恢复到空链同样无边界可补（触摸入链从未
+    // 向鼠标观察者派发）。
+    if (!prev.length && touchHoverChain.length) {
+      const restoredPrev = touchHoverChain;
+      touchHoverChain = [];
+      const restoredTarget = restoredPrev.length ? restoredPrev[0] : null;
+      const nextTarget = next.length ? next[0] : null;
+      dispatchHoverBoundary(
+        nextTarget && restoredTarget !== nextTarget ? restoredPrev : [],
+        next,
+        boundaryInfo,
+      );
+      boundaryChain = next;
+      return;
+    }
+    touchHoverChain = [];
     dispatchHoverBoundary(prev, next, boundaryInfo);
     boundaryChain = next;
   }
@@ -2445,6 +2477,12 @@ export function createAirInputBridge(options = {}) {
       }
     }
     state.presses.delete(key);
+    // M773：显式鼠标抬起按释放点对账 hover（与 pointerup 同口径：mousedown→
+    // mouseup 直接跨元素松开时 hover 链与边界事件都跟到释放命中）；
+    // 触摸劫持期间 applyEffectiveHover 仍显示触摸链（恢复在触摸松开时处理）。
+    mouseHoverChain = hit ? elementChainOf(hit.target) : [];
+    applyEffectiveHover();
+    syncHoverBoundary({ channel: 'mouse', x, y, pointerId: 1, pointerType: 'mouse', timeStamp: norm.timeStamp, ctrlKey: norm.ctrlKey, shiftKey: norm.shiftKey, altKey: norm.altKey, metaKey: norm.metaKey });
     recomputeActiveChain();
     if (clickPlan) synthesizeClick(clickPlan);
     stats.mouseup += 1;
@@ -2805,6 +2843,7 @@ export function createAirInputBridge(options = {}) {
       releaseCaptureInternal(pointerId, { dispatch: true });
     }
     mouseHoverChain = [];
+    touchHoverChain = [];
     touchHoverOrder.length = 0;
     state.presses.clear();
     state.implicitSuppressed.clear();

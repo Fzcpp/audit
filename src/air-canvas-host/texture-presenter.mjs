@@ -110,24 +110,30 @@
 //   entry remembers the backing canvas plus every element identity that resolved to it
 //   (`entry.elements`), so markDirty(element|canvas) and dispose(element|canvas) match either
 //   identity. Explicit opts.key still selects its own `key:*` entry.
-// - Readback/dirty/dispose selectors (M719, M753): getTextureHandle/getTextureId, markDirty and
-//   per-entry dispose all resolve the same selector shapes — (a) no argument (or null) ->
-//   primary entry (the first unkeyed entry, or the oldest ready entry once that primary is
-//   disposed; markDirty() with no argument targets that same resolved primary rather than
-//   returning false just because no unkeyed entry was ever created), (b) an element or
-//   backing-canvas identity (`entry.elements` / `entry.canvas`, unwrapping `{ __raw }` canvas
-//   spellings where the upload path does), (c) a live entry object, an upload result object
-//   (`{ entryId, texId, handle }`), or a `{ id }` / `{ key }` entry-like, (d) a string/number
-//   `key:*` key, (e) a live texture handle or texId. A null/undefined `id`/`key`/`entryId`
-//   counts as absent, so `{ id: null, element }` / `{ key: null, canvas }` hybrids (and plain
-//   `{ element }` / `{ canvas }` wrappers) still resolve by the identity they carry, while a
-//   non-null explicit `id`/`key`/`entryId` (or a named live `handle`/`texId`) miss never
-//   falls through to another field or to identity matching. An unmatched
-//   selector resolves to null / false — it never falls back to the primary texture, and a null
-//   selector never matches a zero-size entry whose texId is null.
-//   `dispose(element|canvas)` releases every entry that identity resolves to (a keyed
-//   and an unkeyed entry can share one element), while `dispose()` with no target
-//   still disposes the whole presenter.
+// - Readback/dirty/dispose selectors (M719, M753, M776): getTextureHandle/getTextureId,
+//   getTextureInfo(selector), drawReady(selector), markDirty and per-entry dispose all
+//   resolve the same selector shapes — (a) no argument (or null) -> primary entry (the
+//   first unkeyed entry, or the oldest ready entry once that primary is disposed or
+//   not ready; markDirty() with no argument targets that same resolved primary rather
+//   than returning false just because no unkeyed entry was ever created), (b) an
+//   element or backing-canvas identity (`entry.elements` / `entry.canvas`, unwrapping
+//   `{ __raw }` canvas spellings where the upload path does), (c) a live entry object,
+//   an upload result object (`{ entryId, texId, handle }`), or a `{ id }` / `{ key }`
+//   entry-like (a `{ texture }` field naming a live handle also resolves its owning
+//   entry, like `handle`), (d) a string/number `key:*` key, (e) a live texture handle
+//   or texId. A null/undefined `id`/`key`/`entryId` counts as absent, so
+//   `{ id: null, element }` / `{ key: null, canvas }` hybrids (and plain
+//   `{ element }` / `{ canvas }` wrappers) still resolve by the identity they carry,
+//   while a non-null explicit `id`/`key`/`entryId` (or a named live
+//   `handle`/`texId`/`texture`) miss never falls through to another field or to
+//   identity matching. An unmatched selector resolves to null / false (an unmatched
+//   getTextureInfo selector reports the not-ready shape) — it never falls back to
+//   the primary texture, and a null selector never matches a zero-size entry whose
+//   texId is null. `dispose(null)` with an explicit null argument is a no-op (false)
+//   like any other unmatched selector, so it cannot tear down the whole presenter;
+//   `dispose()` with no argument (or an explicit `undefined`, which JS cannot tell
+//   apart) still disposes it. `dispose(element|canvas)` releases every entry that
+//   identity resolves to (a keyed and an unkeyed entry can share one element).
 // - When a supplied backend rejects every resolution path with ERR_AIR_CANVAS_DISPOSED, the
 //   presenter falls back to the last-known backing canvas it resolved for that element (a
 //   WeakMap recorded on each successful upload) and uploads it with the always-upload fallback
@@ -1286,10 +1292,16 @@ export function createCanvasTexturePresenter(options = {}) {
 
   // A non-null `handle`/`texId` field names a texture entry: when it matches
   // no live entry the selector must not degrade to an identity (or any
-  // other) field naming a different texture.
+  // other) field naming a different texture. M776: upload results also carry
+  // the handle as `texture`, so `{ texture }` names the same entry as
+  // `{ handle }` (checked after `handle`/`texId`, before identity).
   function hasExplicitHandleOrTexId(value) {
     return (value.handle !== undefined && value.handle !== null)
       || (value.texId !== undefined && value.texId !== null);
+  }
+
+  function hasExplicitTextureHandle(value) {
+    return value.texture !== undefined && value.texture !== null;
   }
 
   function resolveEntryFromArg(keyOrEntry) {
@@ -1333,6 +1345,18 @@ export function createCanvasTexturePresenter(options = {}) {
         }
         // M753 r2: a named live handle/texId that matches nothing (e.g. a
         // stale handle) must not fall through to identity matching.
+        return null;
+      }
+      // M776: `{ texture }` (the upload-result alias of `handle`) names the
+      // owning entry after handle/texId and before identity; a miss guards
+      // like a stale handle instead of falling through to identity.
+      if (hasExplicitTextureHandle(keyOrEntry)) {
+        for (const entry of entries.values()) {
+          const liveTexture = entry.manager
+            ? getManagerHandle(entry.manager, entry.texId)
+            : entry.handle;
+          if (liveTexture === keyOrEntry.texture) return entry;
+        }
         return null;
       }
       // Late-binding guard: a live entry object also carries `element`/`canvas`
@@ -1390,7 +1414,8 @@ export function createCanvasTexturePresenter(options = {}) {
     // authoritative — on a miss the result is [] here, never a fall-through
     // to identity matching (e.g. a guard must stop a stale
     // `{ handle, element }` hybrid from disposing the identity's entry).
-    if (hasExplicitIdOrKey(selector) || hasExplicitEntryId(selector) || hasExplicitHandleOrTexId(selector)) {
+    if (hasExplicitIdOrKey(selector) || hasExplicitEntryId(selector) || hasExplicitHandleOrTexId(selector)
+      || hasExplicitTextureHandle(selector)) {
       const single = resolveEntryFromArg(selector);
       return single ? [single] : [];
     }
@@ -1416,25 +1441,47 @@ export function createCanvasTexturePresenter(options = {}) {
         const liveHandle = entry.manager
           ? getManagerHandle(entry.manager, entry.texId)
           : entry.handle;
-        if (liveHandle === selector
+        if ((liveHandle !== null && liveHandle !== undefined && liveHandle === selector)
           || (entry.texId !== null && entry.texId !== undefined && entry.texId === selector)
           || (selector.handle !== undefined && selector.handle !== null && liveHandle === selector.handle)
-          || (selector.texId !== undefined && selector.texId !== null && entry.texId === selector.texId)) matched.push(entry);
+          || (selector.texId !== undefined && selector.texId !== null && entry.texId === selector.texId)
+          || (selector.texture !== undefined && selector.texture !== null && liveHandle === selector.texture)) matched.push(entry);
       }
     }
     return matched;
   }
 
+  // M776: shared explicit-selector readback. Object selectors resolve through
+  // resolveEntryFromArg (the guarded vocabulary above); a primitive selector
+  // is a live handle or texId only while it strictly equals a live entry's
+  // non-null texId or live handle — never a truthiness coincidence.
+  function resolveReadbackEntry(keyOrEntry) {
+    const resolved = resolveEntryFromArg(keyOrEntry);
+    if (resolved) return resolved;
+    // A bare live handle is itself object-like, so it reaches this loop after
+    // the guarded resolver misses; a guarded hybrid wrapper never strictly
+    // equals a live handle/texId, so the loop cannot resurrect it.
+    for (const entry of entries.values()) {
+      // entry.handle is the last minted handle and may be stale after a
+      // manager resize re-mints texId; the live handle is the authority,
+      // with the stored handle accepted as the same identity fallback the
+      // pre-M776 loop used (getHandleForEntry re-validates readiness).
+      const liveHandle = entry.manager
+        ? getManagerHandle(entry.manager, entry.texId)
+        : entry.handle;
+      if ((entry.texId !== null && entry.texId !== undefined && entry.texId === keyOrEntry)
+        || (liveHandle !== null && liveHandle !== undefined && liveHandle === keyOrEntry)
+        || (entry.handle !== null && entry.handle !== undefined && entry.handle === keyOrEntry)) return entry;
+    }
+    return null;
+  }
+
   function getTextureId(keyOrEntry) {
     if (disposed) return null;
     if (keyOrEntry !== undefined && keyOrEntry !== null) {
-      const resolved = resolveEntryFromArg(keyOrEntry);
-      if (resolved) return getLiveTexIdForEntry(resolved);
-      for (const entry of entries.values()) {
-        if ((entry.texId !== null && entry.texId !== undefined && entry.texId === keyOrEntry) || entry.handle === keyOrEntry) return getLiveTexIdForEntry(entry);
-      }
+      const entry = resolveReadbackEntry(keyOrEntry);
       // Explicit selector that matches nothing: null, never the primary texture.
-      return null;
+      return entry ? getLiveTexIdForEntry(entry) : null;
     }
     const entry = resolvePrimaryEntry();
     return entry ? getLiveTexIdForEntry(entry) : null;
@@ -1443,13 +1490,9 @@ export function createCanvasTexturePresenter(options = {}) {
   function getTextureHandle(keyOrEntry) {
     if (disposed) return null;
     if (keyOrEntry !== undefined && keyOrEntry !== null) {
-      const resolved = resolveEntryFromArg(keyOrEntry);
-      if (resolved) return getHandleForEntry(resolved, true);
-      for (const entry of entries.values()) {
-        if ((entry.texId !== null && entry.texId !== undefined && entry.texId === keyOrEntry) || entry.handle === keyOrEntry) return getHandleForEntry(entry, true);
-      }
+      const entry = resolveReadbackEntry(keyOrEntry);
       // Explicit selector that matches nothing: null, never the primary texture.
-      return null;
+      return entry ? getHandleForEntry(entry, true) : null;
     }
     const entry = resolvePrimaryEntry();
     return entry ? getHandleForEntry(entry, true) : null;
@@ -1494,9 +1537,18 @@ export function createCanvasTexturePresenter(options = {}) {
     };
   }
 
-  function getTextureInfo() {
-    const entry = disposed ? null : resolvePrimaryEntry();
-    return buildTextureInfoForEntry(entry);
+  // M776: getTextureInfo(selector) resolves the same vocabulary as
+  // getTextureHandle/getTextureId. No argument (or null) keeps the primary
+  // entry exactly as before; an explicit unmatched selector reports the
+  // not-ready shape (buildTextureInfoForEntry(null)) instead of leaking the
+  // primary entry's dimensions/handle — mirroring the null-readback contract.
+  function getTextureInfo(keyOrEntry) {
+    if (disposed) return buildTextureInfoForEntry(null);
+    if (keyOrEntry !== undefined && keyOrEntry !== null) {
+      const entry = resolveReadbackEntry(keyOrEntry);
+      return buildTextureInfoForEntry(entry);
+    }
+    return buildTextureInfoForEntry(resolvePrimaryEntry());
   }
 
   function findEntryById(entryId) {
@@ -1506,9 +1558,13 @@ export function createCanvasTexturePresenter(options = {}) {
     return null;
   }
 
-  function drawReady() {
+  // M776: drawReady(selector) answers for the selected entry (including an
+  // upload-result or { entryId } spelling); an explicit unmatched selector
+  // is false rather than the primary's readiness. No argument keeps the
+  // primary-entry behavior.
+  function drawReady(keyOrEntry) {
     if (disposed) return false;
-    return getTextureInfo().ready;
+    return getTextureInfo(keyOrEntry).ready;
   }
 
   function getUvTransform() {
@@ -2329,7 +2385,11 @@ export function createCanvasTexturePresenter(options = {}) {
 
   function dispose(target) {
     if (disposed) return false;
-    if (target !== undefined && target !== null) {
+    // M776: an explicit null is an unmatched selector (false), never a
+    // whole-presenter teardown — only dispose() with no argument (or an
+    // explicit undefined, indistinguishable from it) disposes everything.
+    if (target === null) return false;
+    if (target !== undefined) {
       // Release every entry the selector resolves to (M719): an element/canvas
       // identity shared by a keyed + unkeyed entry must not leave a sibling
       // texture behind after one dispose(element) call. id/key/handle

@@ -2456,6 +2456,17 @@ export function transformModuleSource(source, options) {
   }
   for (const line of importPreBinds) prologue.push(line);
   for (const line of sourceImportPreBinds) prologue.push(line);
+  if (refreshEntries.length > 0) {
+    // Assign the refresh function in the prologue (not only the epilogue)
+    // so imported snapshots can be refreshed while this module is
+    // suspended at a top-level await: the epilogue has not run yet at
+    // that point, but the pre-bound import variables already exist.
+    prologue.push(`${moduleVar}.refreshImports = function () {`);
+    for (const item of refreshEntries) {
+      prologue.push(`${item.local} = ${item.nsVar}[${JSON.stringify(item.imported)}];`);
+    }
+    prologue.push('};');
+  }
 
   const epilogue = [];
   if (localExports.length === 0) {

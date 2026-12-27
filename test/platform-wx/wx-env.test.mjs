@@ -199,11 +199,11 @@ test('installWxEnv mounts and dispose restores prior wx', () => {
   assert.equal('wx' in bare, false);
 });
 
-test('API surface counts are 27 implemented / 89 unsupported, disjoint and unique', () => {
-  assert.equal(WX_ENV_IMPLEMENTED_APIS.length, 27);
-  assert.equal(WX_ENV_UNSUPPORTED_APIS.length, 89);
-  assert.equal(new Set(WX_ENV_UNSUPPORTED_APIS).size, 89);
-  assert.equal(new Set(WX_ENV_IMPLEMENTED_APIS).size, 27);
+test('API surface counts are 43 implemented / 76 unsupported, disjoint and unique', () => {
+  assert.equal(WX_ENV_IMPLEMENTED_APIS.length, 43);
+  assert.equal(WX_ENV_UNSUPPORTED_APIS.length, 76);
+  assert.equal(new Set(WX_ENV_UNSUPPORTED_APIS).size, 76);
+  assert.equal(new Set(WX_ENV_IMPLEMENTED_APIS).size, 43);
   const impl = new Set(WX_ENV_IMPLEMENTED_APIS);
   for (const n of WX_ENV_UNSUPPORTED_APIS) assert.ok(!impl.has(n), `overlap on ${n}`);
 });

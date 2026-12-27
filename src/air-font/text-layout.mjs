@@ -59,13 +59,21 @@
  *   ASCII `.` `,` `:` `;` `!` `?` `’` 等不在词内创造断点。
  *   连字符/斜杠/竖线等 BA/HY/SY 码点（U+002D/U+002F/U+007C/U+00AD/U+2010/U+2012–2013 等核心集）
  *   之后允许断行；减号后接数字（负号/日期）与斜杠连缀（URL 协议前缀）不创造断点；
+ *   EM DASH U+2014 与 TWO/THREE-EM DASH U+2E3A–3B（UAX #14 B2）两侧各留一个断行机会
+ *   （LB17：× B2 / B2 ×，且 B2 SP* × B2 禁止在两个破折号之间断行），
+ *   如 "word—word" 可在破折号前后各折一次；
  *   软连字符 U+00AD 行内不可见零宽，恰在软折行行尾时替换为可见连字符（advance 取 U+002D 度量）。
+ *   pre / pre-wrap 保留制表符的 advance 按 tab-stop 语义计算（CSS Text 3 §4.2）：步进到下一个
+ *   制表位（options.tabSize，缺省 8 个空格宽），与 options 行首 x 无关、不取 provider 对制表符的
+ *   原始 advance；tabSize 显式传 0 时退化为 provider advance（旧契约）且结果中不回显该字段。
  * - textAlign center/right 默认相对文本块内容宽（rect.width = max(line.width)）对齐；
  *   若显式传入 options.width（固定容器宽）则相对 options.width 对齐且 rect.width = options.width。
  *   textAlign justify（CSS Text 3 §7.3）把剩余宽度等额分摊到非段落末行的可展开空格推进
  *   （字形 advancePx 不变，分摊量记在空格字形的 justifyExtra 上，行宽按对齐盒宽计）：
  *   段落末行（硬换行前/段尾软折行收尾/末行）不拉伸；只有 kind 'space' 的 U+0020 空格
- *   是展开点，NBSP 等 GL 词分隔符与 U+3000 等定宽空格从不吸收对齐空间。
+ *   是展开点，NBSP 等 GL 词分隔符与 U+3000 等定宽空格从不吸收对齐空间；
+ *   pre-wrap 行尾保留空格位于行尾时不作展开点（对齐空间只分摊到行内空格），
+ *   且只剩行尾空格的行整体不拉伸（保持自然宽，避免行尾空白被判为对齐证据）。
  * - lineHeightPx 严格按像素解释（不会把 (0,4) 的小数当倍数）；无单位倍数只作用于 options.lineHeight。
  */
 
@@ -126,6 +134,8 @@ const WORD_SEPARATOR_EXTRA = new Set([0x00a0, 0x1361, 0x10100, 0x10101, 0x1039f,
 //   多为各脚本专用标点（藏文/泰语/老挝语等），逐个手抄风险高且收益低，故收核心集并在此声明边界。
 // - HY：仅 U+002D 连字符-减号；SY：仅 U+002F solidus；U+00AD 软连字符为 BA（见下）。
 // - U+2011 非断连字符是 GL 类，明确不在此列（另由 isNoBreakAroundCodePoint 两侧禁折）。
+// - B2（EM DASH U+2014、TWO-EM/THREE-EM DASH U+2E3A–U+2E3B）：UAX #14 LB17 为 × B2 / B2 ×，
+ //   即破折号两侧各允许断行（"aaaa—bbbb" 可在 — 前或后折行）。
 const BREAK_AFTER_RANGES = Object.freeze([
   [0x0009, 0x0009], // TAB（UAX #14 BA；pre/pre-wrap 下为保留空白，另由空白规则处理）
   [0x002d, 0x002d], // HYPHEN-MINUS (HY)
@@ -144,6 +154,10 @@ const BREAK_AFTER_RANGES = Object.freeze([
   [0x2e17, 0x2e17], // DOUBLE OBLIQUE HYPHEN (BA)
   [0x2e3a, 0x2e3b], // TWO-EM / THREE-EM DASH (BA)
 ]);
+
+function isBreakBothCodePoint(cp) {
+  return cp === 0x2014 || (cp >= 0x2e3a && cp <= 0x2e3b);
+}
 
 function isBreakAfterCodePoint(cp) {
   for (let i = 0; i < BREAK_AFTER_RANGES.length; i += 1) {
@@ -346,8 +360,10 @@ function normalizeWhiteSpaceText(rawText, mode) {
  * - char：普通字符（pre/pre-wrap 下制表符也是 char；U+00A0 等额外词分隔符也走 char，不裁行尾但叠加 wordSpacing）。
  * 步进统一为 baseAdvance + kern + (spacingAfter ? letterSpacing : 0) + (isWordSeparator ? wordSpacing : 0)；
  * 字素簇用 UAX #29 状态机逐簇推进，clusterJoins[i] 表示 item[i] 与 item[i+1] 同簇（供软折行禁折与簇尾判定共用）。
+ * 保留制表符（pre/pre-wrap 的 \t char item）在 tabStops 启用时不取 provider advance：baseAdvance 置
+ * undefined 待行内重排，重排按行内 pen 位置展开到下一个制表位（见 resolveTabAdvances）。
  */
-function buildItems(normalizedText, reader, letterSpacing, wordSpacing, kerning, preserveSpaces) {
+function buildItems(normalizedText, reader, letterSpacing, wordSpacing, kerning, preserveSpaces, tabStops) {
   const items = [];
   const str = normalizedText;
   for (let i = 0; i < str.length;) {
@@ -364,6 +380,9 @@ function buildItems(normalizedText, reader, letterSpacing, wordSpacing, kerning,
       items.push({ kind: 'space', cp: 0x20, char: ' ', baseAdvance, kern: 0, advancePx: baseAdvance + wordSpacing, wordSep: true, hidden: false });
     } else if (isZeroWidthFormatGlyph(cp)) {
       items.push({ kind: 'char', cp, char: ch, baseAdvance: 0, kern: 0, advancePx: 0, wordSep: false, hidden: true });
+    } else if (cp === 0x09 && preserveSpaces && tabStops) {
+      // 制表位模式下不取 provider advance：行内 pen 依赖（展开到下一制表位），待 resolveTabAdvances 赋值。
+      items.push({ kind: 'char', cp, char: ch, baseAdvance: undefined, kern: 0, advancePx: 0, wordSep: false, hidden: false });
     } else {
       const baseAdvance = reader.getAdvance(cp);
       const wordSep = isWordSeparatorExtra(cp);
@@ -447,12 +466,53 @@ function buildItems(normalizedText, reader, letterSpacing, wordSpacing, kerning,
   for (let i = 0; i < n; i += 1) {
     const it = items[i];
     if (it.kind === 'hard-break') continue;
+    // 制表位 item 的 baseAdvance 待行内重排赋值，此处 advancePx 仅为占位 0（不参与非制表位路径，
+    // 且 layoutText 的 tabStops 分支在建行前必经 resolveTabAdvances 覆写）。
+    if (it.baseAdvance === undefined) { it.advancePx = 0; continue; }
     it.advancePx = it.baseAdvance + it.kern
       + (it.spacingAfter ? letterSpacing : 0)
       + (it.wordSep ? wordSpacing : 0);
   }
   Object.defineProperty(items, 'sameCluster', { value: sameCluster, enumerable: false });
   return items;
+}
+
+// CSS Text 3 §4.2 制表位展开（仅 pre / pre-wrap 保留制表符）：按行内 pen 位置把每个 \t 的步进
+// 展开到下一个 tab-stop 倍数处（恰在制表位上时再前进一步；pen 恰为 0 时步进一个完整 stop 宽）。
+// 制表位只依赖行内位置（与 options 行首 x 无关），故在建行时以 rawLine 项序逐项重排：每项步进
+// = resolvedBase + kern（首项 0）+ spacingAfter*letterSpacing + wordSep*wordSpacing，与非 tab 路径同口径。
+// 实现为数组回写：pairs 为 [itemIndex, resolvedBase]，调用方按返回的 pen 推进自身游标。
+function resolveTabAdvances(items, start, contentEnd, tabSizePx, letterSpacing, wordSpacing) {
+  let pen = 0;
+  const pairs = [];
+  for (let i = start; i < contentEnd; i += 1) {
+    const it = items[i];
+    if (it.kind === 'hard-break') break;
+    if (it.cp === 0x09 && preserveTabItem(it)) {
+      const next = (Math.floor(pen / tabSizePx) + 1) * tabSizePx;
+      const resolved = next - pen;
+      pairs.push([i, resolved]);
+      pen += resolved
+        + (i > start ? it.kern : 0)
+        + (it.spacingAfter ? letterSpacing : 0)
+        + (it.wordSep ? wordSpacing : 0);
+      continue;
+    }
+    pen += (it.baseAdvance === undefined ? 0 : it.baseAdvance)
+      + (i > start ? it.kern : 0)
+      + (it.spacingAfter ? letterSpacing : 0)
+      + (it.wordSep ? wordSpacing : 0);
+  }
+  for (const [idx, val] of pairs) items[idx].baseAdvance = val;
+  return pairs;
+}
+
+function preserveTabItem(it) {
+  return it.cp === 0x09 && it.baseAdvance === undefined;
+}
+
+function isTabPending(it) {
+  return !!it && it.cp === 0x09 && it.baseAdvance === undefined;
 }
 
 function isEmojiCodePoint(cp) {
@@ -487,7 +547,7 @@ function isNoBreakAroundCodePoint(cp) {
  * 均在 layoutText 中 O(n) 预计算，单次判定 O(1)，绝无逐断点回溯扫描（长国旗串 O(n^2) 已消除）。
  */
 function canBreakAtBoundary(items, i, preserveSpaces, tables) {
-  const { sameCluster, nextNonSpaceFrom } = tables;
+  const { sameCluster, nextNonSpaceFrom, prevNonSpaceBefore } = tables;
   const left = items[i];
   const right = items[i + 1];
   if (!left || left.kind === 'hard-break') return false;
@@ -509,6 +569,12 @@ function canBreakAtBoundary(items, i, preserveSpaces, tables) {
   // 把它替换为可见连字符字形；其余零宽格式符附着于前簇，不在其后制造折行。
   if (left.hidden && left.cp !== 0x00ad) return false;
   if (isSpaceLikeItem(left)) {
+    // LB17 B2 SP* × B2：间隔两侧首个非空白字符同为 B2 时，间隔内每个边界都禁折（不只最后一个空格）。
+    const pj = prevNonSpaceBefore ? prevNonSpaceBefore[i] : -1;
+    if (pj >= 0 && isBreakBothCodePoint(items[pj].cp)) {
+      const nj = nextNonSpaceFrom ? nextNonSpaceFrom[i + 1] : i + 1;
+      if (nj < items.length && isBreakBothCodePoint(items[nj].cp)) return false;
+    }
     if (!preserveSpaces) return true; // 空格后允许断行（含折行时裁掉空格）
     // pre / pre-wrap：保留空格也必须跳过后续连续空白看首个有效字符，禁止下一行以空白 + 行首禁则标点开头；
     const j = nextNonSpaceFrom[i + 1];
@@ -526,6 +592,12 @@ function canBreakAtBoundary(items, i, preserveSpaces, tables) {
     if (isCjkPunctuationCodePoint(left.cp)) return true;
     return isCjkBreakCodePoint(left.cp) || isCjkBreakCodePoint(right.cp)
       || isEmojiCodePoint(left.cp) || isEmojiCodePoint(right.cp);
+  }
+  // UAX #14 LB17 B2（EM DASH 等）：× B2 与 B2 × 两侧各允许断行（破折号前/后均可折），
+  // 但 B2 SP* × B2：两个破折号之间（含仅空格间隔）不得断开。
+  if (isBreakBothCodePoint(left.cp) || isBreakBothCodePoint(right.cp)) {
+    if (isBreakBothCodePoint(left.cp) && isBreakBothCodePoint(right.cp)) return false;
+    return true;
   }
   if (isCjkBreakCodePoint(left.cp) || isCjkBreakCodePoint(right.cp)) return true;
   if (isEmojiCodePoint(left.cp) || isEmojiCodePoint(right.cp)) return true;
@@ -701,7 +773,21 @@ export function layoutText(options = {}) {
   const preserveSpaces = whiteSpace === 'pre' || whiteSpace === 'pre-wrap';
   const trimEdgeSpaces = !preserveSpaces;
   const wrapLimit = canWrap ? maxWidth : Infinity;
-  const items = buildItems(normalized, reader, letterSpacing, wordSpacing, includeKerning, preserveSpaces);
+  // tab-size（CSS Text 3 §4.2）：显式 opts.tabSize（px 数值 / 'Npx' / 'Nem' / '%'，也接受
+  // opts.font.tabSize 兜底）>0 时启用制表位展开，缺省 8 个空格宽；显式 0 关闭并走 provider
+  // advance（旧契约：返回对象不回显 tabSize 字段）。非 pre / pre-wrap 模式下 tab 已折叠为空格，
+  // 制表位无对象，tabSize 仍按缺省/显式值在 pre 时生效（pre 也保留制表符）。
+  // 数值与 'N' 字符串直接按 px 解释（parsePxNumber 对裸数字不乘倍数）；'2em'/'50%' 见 parsePxNumber。
+  // 须在 buildItems 前定案：buildItems 据此决定保留 tab 的 baseAdvance 是否留空待行内重排。
+  // 缺省停宽只在需要时（保留模式且未显式传值）才查询一次空格度量——普通文本不额外打扰 provider
+  // （M586/M607 的「按唯一码点备忘」计数契约：无空格文本不应多一针 cp=0x20 查询）。
+  const rawTabSize = opts.tabSize !== undefined ? opts.tabSize : font.tabSize;
+  const defaultTabPx = () => 8 * Math.max(0, Number(reader.getAdvance(0x20)) || 0);
+  const tabSizePx = preserveSpaces
+    ? (rawTabSize !== undefined ? parsePxNumber(rawTabSize, fontSizePx, defaultTabPx(), false) : defaultTabPx())
+    : 0;
+  const tabStops = preserveSpaces && tabSizePx > 0;
+  const items = buildItems(normalized, reader, letterSpacing, wordSpacing, includeKerning, preserveSpaces, tabStops);
   const sameCluster = items.sameCluster || new Uint8Array(0);
   const n = items.length;
 
@@ -784,7 +870,7 @@ export function layoutText(options = {}) {
   for (let k = n - 1; k >= 0; k -= 1) {
     nextNonSpaceFrom[k] = isSpaceLikeItem(items[k]) ? nextNonSpaceFrom[k + 1] : k;
   }
-  const breakTables = { sameCluster, nextNonSpaceFrom };
+  const breakTables = { sameCluster, nextNonSpaceFrom, prevNonSpaceBefore };
 
   const rawLines = [];
   // endKind 记录本行收尾方式供 justify 判定段落末行（CSS Text 3 §7.3）：
@@ -820,7 +906,7 @@ export function layoutText(options = {}) {
         while (end < n && items[end].kind !== 'hard-break') end += 1;
         const hard = end < n && items[end].kind === 'hard-break';
         const contentEnd = lineEndInfo(start, hard ? end + 1 : end, hard);
-        rawLines.push(buildRawLine(items, start, contentEnd, letterSpacing, wordSpacing, reader, false, hard ? 'hard-break' : 'paragraph-end'));
+        rawLines.push(buildRawLine(items, start, contentEnd, letterSpacing, wordSpacing, reader, false, hard ? 'hard-break' : 'paragraph-end', tabStops, tabSizePx));
         pos = hard ? end + 1 : n;
         needTrailingLine = hard;
         continue;
@@ -845,7 +931,15 @@ export function layoutText(options = {}) {
           }
           break;
         }
-        prefixWidth[i + 1] = prefixWidth[i] + items[i].baseAdvance + (i > start ? items[i].kern : 0)
+        // 制表位模式下 \t 的 baseAdvance 尚未决（undefined）：扫描期按当前行 pen 虚拟展开
+        // （不回写 items，避免上一行试探扫描把本行 tab 钉死在错误 pen 上，如 '字（\t字'）；
+        // 决行后由 buildRawLine 的 resolveTabAdvances 按行内 pen 一次定案并回写。
+        let stepBase = items[i].baseAdvance;
+        if (tabStops && isTabPending(items[i])) {
+          const nextStop = (Math.floor(prefixWidth[i] / tabSizePx) + 1) * tabSizePx;
+          stepBase = nextStop - prefixWidth[i];
+        }
+        prefixWidth[i + 1] = prefixWidth[i] + (stepBase === undefined ? 0 : stepBase) + (i > start ? items[i].kern : 0)
           + (items[i].spacingAfter ? letterSpacing : 0) + (items[i].wordSep ? wordSpacing : 0);
         // 软连字符行尾显形时宽度按 U+002D 真实 advance 计：断行宽度探针须与最终排出宽度一致，
         // 否则带 30px 连字符的窄容器会误选该断点并排出超宽行（M748）。
@@ -957,7 +1051,7 @@ export function layoutText(options = {}) {
       // 之后还有同段内容 => 'soft-wrap'；已到文本末尾 => 'paragraph-end'。
       const endedAtHardBreak = nextPos > 0 && nextPos <= n && items[nextPos - 1] && items[nextPos - 1].kind === 'hard-break';
       const lineEndKind = endedAtHardBreak ? 'hard-break' : (nextPos < n ? 'soft-wrap' : 'paragraph-end');
-      rawLines.push(buildRawLine(items, start, chosenEnd, letterSpacing, wordSpacing, reader, endsSoftWrap, lineEndKind));
+      rawLines.push(buildRawLine(items, start, chosenEnd, letterSpacing, wordSpacing, reader, endsSoftWrap, lineEndKind, tabStops, tabSizePx));
       needTrailingLine = endedAtHardBreak;
       pos = nextPos;
     }
@@ -989,22 +1083,28 @@ export function layoutText(options = {}) {
     // （endKind 'hard-break'）与段尾/末行（'paragraph-end'/末行）都是段落末行，不得拉伸。
     // 展开点只有 kind 'space' 的 U+0020 空格（生字形 justifySpace 标记）：NBSP 等 GL 词分隔符
     // 与定宽空格不是软换行机会，浏览器亦不为其分配对齐空间，故不计数、不吸收 justifyExtra。
+    // pre-wrap 保留行尾空格时，行尾连续空格块不作展开点（对齐空间只分摊到行内空格）；
+    // 只剩行尾空格的行（如仅空格行）整体不拉伸，避免纯空白行被胀到对齐宽。
     // 拉伸量按「每空格等额」分摊，行宽精确到 alignWidth；glyph.advancePx 本身不变，
     // 分摊量记在空格字形的 justifyExtra 上供上层取证（x 仍按 pen + advancePx + justifyExtra 连续）。
     const isLastLine = lineIndex === rawLines.length - 1;
     const canJustify = textAlign === 'justify' && !isLastLine && rl.endKind === 'soft-wrap';
     let justifyExtra = 0;
     let justifyCount = 0;
+    let justifyLastEligible = -1;
     if (canJustify) {
-      for (let gi = 0; gi < rl.glyphs.length; gi += 1) {
+      for (let gi = rl.glyphs.length - 1; gi >= 0; gi -= 1) {
+        if (!rl.glyphs[gi].justifySpace) { justifyLastEligible = gi; break; }
+      }
+      for (let gi = 0; gi <= justifyLastEligible; gi += 1) {
         if (rl.glyphs[gi].justifySpace) justifyCount += 1;
       }
       if (justifyCount > 0 && alignWidth > rl.width) justifyExtra = (alignWidth - rl.width) / justifyCount;
     }
 
     let penX = xOffset;
-    const glyphs = rl.glyphs.map((g) => {
-      const extra = justifyExtra > 0 && g.justifySpace ? justifyExtra : 0;
+    const glyphs = rl.glyphs.map((g, gi) => {
+      const extra = justifyExtra > 0 && g.justifySpace && gi <= justifyLastEligible ? justifyExtra : 0;
       const glyph = {
         codePoint: g.codePoint,
         char: g.char,
@@ -1057,10 +1157,15 @@ export function layoutText(options = {}) {
     textTransform,
     letterSpacing,
     wordSpacing,
+    ...(tabStops ? { tabSize: tabSizePx } : {}),
   };
 }
 
-function buildRawLine(items, start, contentEnd, letterSpacing, wordSpacing, reader = null, softWrapEnd = false, endKind = 'paragraph-end') {
+function buildRawLine(items, start, contentEnd, letterSpacing, wordSpacing, reader = null, softWrapEnd = false, endKind = 'paragraph-end', tabStops = false, tabSizePx = 0) {
+  // 制表位模式：先按 [start, contentEnd) 行内区间展开 \t 的 baseAdvance（就地回写 items，
+  // 供本次建行与后续扫描的 prefixWidth 复用同一 pen 口径），再逐项建行。回写对后续行无影响：
+  // 已决行区间不重访，未决区间仍为 undefined 将在决行时展开。
+  if (tabStops && tabSizePx > 0) resolveTabAdvances(items, start, contentEnd, tabSizePx, letterSpacing, wordSpacing);
   let pen = 0;
   let textOut = '';
   const glyphs = [];

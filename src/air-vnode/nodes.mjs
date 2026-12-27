@@ -76,6 +76,11 @@
  *   `node.focus()/blur()` 不由桥合成对偶（bridge.mjs 焦点节 + M581 测试锁定），
  *   若 vnode 层再发对偶将与桥路径双发、破坏该契约；外部调用的冒泡对偶留待
  *   桥/vnode 协同任务（见 audit/out/undefined/report.md E3）。
+ * - `<script>` 反射（M768）：src/type 字符串属性反射（缺失 ''），async/defer/
+ *   noModule 布尔属性反射；脚本正在执行时 document.currentScript 返回该元素
+ *   （执行栈与 enter/exit/with 契约见 document.mjs 头注，宿主求值包裹接线见
+ *   audit/out/m768-air-vnode/report.md）。设置 src 只写属性、不触发加载
+ *   （加载/求值归宿主，与既有 img 解码钩子分工一致）。
  * - void 元素可经 DOM 挂载子节点（容错、与 Parsed void 相同）：`appendChild` 等不
  *   拒绝；但序列化改为保留可见子内容（`<br>x</br>`）而非静默丢弃，`outerHTML`/
  *   `innerHTML` 不再丢失刚插入的文本/元素子节点（M599 G11 文档化容错；
@@ -1889,6 +1894,43 @@ function installFormSurface(el) {
   });
 }
 
+/**
+ * script 反射（M768）：src/type 字符串内容属性反射（缺失 ''，setter 写回属性）；
+ * async/defer/noModule 布尔反射（属性存在为 true）。仅 HTML `<script>` 定义
+ * （SVG script 不装此面，见 document.mjs 的 currentScript 接受口径）；脚本
+ * 执行期间的 document.currentScript 由宿主经 enter/exit/with 入栈，元素本身
+ * 不做任何加载/求值。type 枚举合法性不在 vnode 层校验（宿主分类管线负责）。
+ */
+function installScriptSurface(el) {
+  Object.defineProperties(el, {
+    src: {
+      configurable: true, enumerable: false,
+      get() { const v = this._attrs.get('src'); return v === undefined ? '' : v; },
+      set(v) { this.setAttribute('src', v == null ? '' : String(v)); },
+    },
+    type: {
+      configurable: true, enumerable: false,
+      get() { const v = this._attrs.get('type'); return v === undefined ? '' : v; },
+      set(v) { this.setAttribute('type', v == null ? '' : String(v)); },
+    },
+    async: {
+      configurable: true, enumerable: false,
+      get() { return this._attrs.has('async'); },
+      set(v) { if (Boolean(v)) this.setAttribute('async', ''); else this.removeAttribute('async'); },
+    },
+    defer: {
+      configurable: true, enumerable: false,
+      get() { return this._attrs.has('defer'); },
+      set(v) { if (Boolean(v)) this.setAttribute('defer', ''); else this.removeAttribute('defer'); },
+    },
+    noModule: {
+      configurable: true, enumerable: false,
+      get() { return this._attrs.has('nomodule'); },
+      set(v) { if (Boolean(v)) this.setAttribute('nomodule', ''); else this.removeAttribute('nomodule'); },
+    },
+  });
+}
+
 function installCanvasSurface(el) {
   Object.defineProperties(el, {
     width: {
@@ -2953,6 +2995,7 @@ export class VElement extends VNode {
       const formSelf = this;
       const installRest = () => {
         if (lower === 'img') installImageSurface(formSelf);
+        else if (lower === 'script' && !this._svgNamespace) installScriptSurface(formSelf);
         else if (lower === 'canvas') installCanvasSurface(formSelf);
         else if (lower === 'progress') installProgressSurface(formSelf);
         else if (lower === 'meter') installMeterSurface(formSelf);
@@ -2991,6 +3034,7 @@ export class VElement extends VNode {
     }
     installGenericReflection(this);
     if (lower === 'img') installImageSurface(this);
+    else if (lower === 'script' && !this._svgNamespace) installScriptSurface(this);
     else if (lower === 'canvas') installCanvasSurface(this);
     else if (lower === 'progress') installProgressSurface(this);
     else if (lower === 'meter') installMeterSurface(this);
@@ -3017,6 +3061,13 @@ export class VElement extends VNode {
       const entries = [...this._attrs.entries()];
       this._attrs.clear();
       for (const [k, v] of entries) this._attrs.set(canonicalAttrName(k, true), v);
+      // M768 R2 nit: an HTML <script> adopted into SVG loses the script
+      // reflection surface (parsed / createElementNS SVG scripts never get one).
+      if (this._tagLower === 'script') {
+        for (const prop of ['src', 'type', 'async', 'defer', 'noModule']) {
+          try { delete this[prop]; } catch { /* non-configurable: leave readable */ }
+        }
+      }
     }
   }
   _isSvgContext() {

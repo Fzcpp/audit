@@ -53,7 +53,10 @@ import {
   validateAnimationRecords,
   validateAnimationStyleRecord,
   validateBoxExtrasRecord,
+  validateClipBoxRecord,
+  validateClipPathRecord,
   validateGridStyleRecord,
+  validateResolvedClipPathRecord,
   validateTextStrokeRecord,
   validateTransformOriginRecord,
   validateTransitionRecord,
@@ -141,6 +144,9 @@ export function validateSideRecordContracts(overrides) {
     validateTransformOriginRecord,
     validateGridStyleRecord,
     validateBoxExtrasRecord,
+    validateClipPathRecord,
+    validateResolvedClipPathRecord,
+    validateClipBoxRecord,
     ...injected,
   };
   const errors = [];
@@ -156,7 +162,7 @@ export function validateSideRecordContracts(overrides) {
     }
   }
   const boxList = Array.isArray(boxExtrasFields) ? boxExtrasFields : [];
-  for (const required of ['textStroke', 'animation', 'transition', 'fontStyle', 'backgroundLayers', 'backgroundClip', 'textFillColor']) {
+  for (const required of ['textStroke', 'animation', 'transition', 'fontStyle', 'backgroundLayers', 'backgroundClip', 'textFillColor', 'resolvedClipPath', 'clipBox']) {
     if (!boxList.includes(required)) errors.push(`BOX_EXTRAS_FIELDS must declare ${required}`);
   }
   if (transformOriginSlot !== 'transformOrigin' || boxList.includes(transformOriginSlot)) {
@@ -206,6 +212,10 @@ export function validateSideRecordContracts(overrides) {
     ['validateBoxExtrasRecord', 'rejects its canonical verbatim-string shape', () => validators.validateBoxExtrasRecord({ animation: 'fade 1s', transition: 'opacity .2s' }, { strict: true })],
     ['validateBoxExtrasRecord', 'rejects its canonical fontStyle shape', () => validators.validateBoxExtrasRecord({ fontStyle: 'italic' }, { strict: true })],
     ['validateBoxExtrasRecord', 'rejects its canonical backgroundClip/textFillColor shape', () => validators.validateBoxExtrasRecord({ backgroundClip: 'text', textFillColor: [0, 0, 0, 0] }, { strict: true })],
+    ['validateBoxExtrasRecord', 'rejects its canonical clip-path/resolved shape', () => validators.validateBoxExtrasRecord({ clipPath: { type: 'circle', radius: { type: 'length', value: 10, unit: 'px' }, position: { x: { type: 'keyword', value: 'center' }, y: { type: 'keyword', value: 'center' } } }, resolvedClipPath: { type: 'circle', center: { x: 5, y: 5 }, radius: 10 }, clipBox: { x: 0, y: 0, w: 100, h: 40 } }, { strict: true })],
+    ['validateClipPathRecord', 'rejects its canonical shape', () => validators.validateClipPathRecord({ type: 'polygon', fillRule: 'nonzero', points: [{ x: { type: 'length', value: 0, unit: 'px' }, y: { type: 'length', value: 0, unit: 'px' } }, { x: { type: 'length', value: 100, unit: '%' }, y: { type: 'length', value: 0, unit: 'px' } }, { x: { type: 'length', value: 0, unit: 'px' }, y: { type: 'length', value: 100, unit: '%' } }] }, { strict: true })],
+    ['validateResolvedClipPathRecord', 'rejects its canonical shape', () => validators.validateResolvedClipPathRecord({ type: 'circle', center: { x: 5, y: 5 }, radius: 10 }, { strict: true })],
+    ['validateClipBoxRecord', 'rejects its canonical shape', () => validators.validateClipBoxRecord({ x: 0, y: 0, w: 100, h: 40 }, { strict: true })],
     ['validateAnimationRecords', 'rejects its canonical list shape', () => validators.validateAnimationRecords([{ name: 'fade', duration: 1 }, { name: 'spin', duration: 2 }], { strict: true })],
     ['validateTransitionRecords', 'rejects its canonical list shape', () => validators.validateTransitionRecords([{ property: 'opacity', duration: 0.2 }], { strict: true })],
     ['validateAnimationStyleRecord', 'rejects its canonical envelope shape', () => validators.validateAnimationStyleRecord({ animations: [{ name: 'fade', duration: 1 }], transitions: TRANSITION_DEFAULT }, { strict: true })],

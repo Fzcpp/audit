@@ -34,6 +34,42 @@ function isNumberToken(text) {
   return typeof text === 'string' && NUMBER_RE.test(text.trim());
 }
 
+function isPercentTokenText(text) {
+  if (typeof text !== 'string' || !text.endsWith('%')) return false;
+  return NUMERIC_TOKEN_RE.test(text.slice(0, -1).trim());
+}
+
+// A math percentage for color-mix must be percentage-dimensioned: every
+// numeric term carries `%` or is unitless, and at least one term carries `%`.
+// Pure length terms (`30px`, `1em`) and mixed `%`+length terms are lengths,
+// not <percentage>s; evaluateCalc still validates the full expression shape.
+function hasOnlyPercentageMathTerms(text) {
+  const re = /(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?([a-z%]*)/gi;
+  let sawPercent = false;
+  let m;
+  while ((m = re.exec(text)) !== null) {
+    const unit = m[1].toLowerCase();
+    if (unit === '%') sawPercent = true;
+    else if (unit !== '') return false;
+  }
+  return sawPercent;
+}
+
+function parseColorMixPercentToken(token) {
+  if (typeof token !== 'string') return null;
+  const tok = token.trim();
+  if (isPercentTokenText(tok)) {
+    const n = Number(tok.slice(0, -1));
+    return Number.isFinite(n) ? n : null;
+  }
+  if (/^(?:calc|clamp|min|max)\(/i.test(tok) && hasOnlyPercentageMathTerms(tok)) {
+    const res = evaluateCalc(tok, { percentBase: 100, parentFontSize: 16, rootFontSize: 16, viewport: { width: 0, height: 0 } });
+    if (!res || res.unit !== 'px' || !Number.isFinite(res.value)) return null;
+    return res.value;
+  }
+  return null;
+}
+
 const NAMED_COLORS = Object.freeze({
   transparent: [0, 0, 0, 0],
   black: [0, 0, 0, 1],
@@ -173,7 +209,7 @@ function parseFunctionalColor(text) {
   return rgba(r, g, b, a);
 }
 
-const NUMERIC_TOKEN_RE = /^[+-]?(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?$/;
+const NUMERIC_TOKEN_RE = /^[+-]?(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?$/i;
 
 function parseAlphaToken(token) {
   const t = String(token).trim().toLowerCase();
@@ -429,9 +465,10 @@ function parseColorMix(text, currentColor, depth = 0) {
     let colorToken = null;
     let percent = null;
     for (const tok of tokens) {
-      if (tok.endsWith('%') && isNumberToken(tok.slice(0, -1))) {
+      const pct = parseColorMixPercentToken(tok);
+      if (pct !== null) {
         if (percent !== null) return null;
-        percent = Number(tok.slice(0, -1));
+        percent = pct;
         continue;
       }
       if (colorToken !== null) return null;
@@ -2670,31 +2707,73 @@ function isClipCenterKeyword(item) {
 }
 
 function parseClipPosition(tokens) {
-  if (!Array.isArray(tokens) || tokens.length < 1 || tokens.length > 2) return null;
-  const items = [];
-  for (const tok of tokens) {
-    const low = tok.trim().toLowerCase();
-    if (low === 'left' || low === 'right' || low === 'top' || low === 'bottom' || low === 'center') {
-      items.push({ type: 'keyword', value: low });
+  if (!Array.isArray(tokens) || tokens.length < 1 || tokens.length > 4) return null;
+  const lenOf = (tok) => parseClipLengthToken(tok, false);
+  const kwOf = (tok) => {
+    const low = String(tok).trim().toLowerCase();
+    return low === 'left' || low === 'right' || low === 'top' || low === 'bottom' || low === 'center'
+      ? { type: 'keyword', value: low }
+      : null;
+  };
+  const classify = (tok) => kwOf(tok) || lenOf(tok);
+  const center = () => ({ type: 'keyword', value: 'center' });
+  if (tokens.length <= 2) {
+    const items = [];
+    for (const tok of tokens) {
+      const it = classify(tok);
+      if (!it) return null;
+      items.push(it);
+    }
+    if (items.length === 1) {
+      const it = items[0];
+      if (isClipVerticalKeyword(it)) return { x: center(), y: it };
+      if (isClipHorizontalKeyword(it) || isClipCenterKeyword(it) || it.type === 'length') return { x: it, y: center() };
+      return null;
+    }
+    let [a, b] = items;
+    if (isClipVerticalKeyword(a) && (isClipHorizontalKeyword(b) || isClipCenterKeyword(b))) [a, b] = [b, a];
+    else if (isClipCenterKeyword(a) && isClipHorizontalKeyword(b)) [a, b] = [b, a];
+    if (isClipVerticalKeyword(a)) return null;
+    if (isClipHorizontalKeyword(b)) return null;
+    return { x: a, y: b };
+  }
+  // 3/4-value <position>: one or two edge-keyword + offset pairs, the remaining
+  // axis bare (edge keyword or `center`). `center` never takes an offset, and
+  // a bare `center` fills whichever axis the paired edge keyword does not
+  // occupy — so it is deferred until both edge items are assigned
+  // (`center left 10px` puts center on y, `center top 10px` on x).
+  let x = null;
+  let y = null;
+  let centers = 0;
+  let i = 0;
+  while (i < tokens.length) {
+    const kw = kwOf(tokens[i]);
+    if (!kw) return null;
+    if (kw.value === 'center') {
+      centers += 1;
+      i += 1;
       continue;
     }
-    const len = parseClipLengthToken(tok, false);
-    if (!len) return null;
-    items.push(len);
+    const isX = kw.value === 'left' || kw.value === 'right';
+    const off = i + 1 < tokens.length ? lenOf(tokens[i + 1]) : null;
+    const item = off ? { type: 'offset', keyword: kw.value, offset: off } : kw;
+    if (isX) {
+      if (x !== null) return null;
+      x = item;
+    } else {
+      if (y !== null) return null;
+      y = item;
+    }
+    i += off ? 2 : 1;
   }
-  const center = () => ({ type: 'keyword', value: 'center' });
-  if (items.length === 1) {
-    const it = items[0];
-    if (isClipVerticalKeyword(it)) return { x: center(), y: it };
-    if (isClipHorizontalKeyword(it) || isClipCenterKeyword(it) || it.type === 'length') return { x: it, y: center() };
-    return null;
+  if (centers > 0) {
+    if (centers !== 1) return null;
+    if (x === null && y !== null) x = center();
+    else if (y === null && x !== null) y = center();
+    else return null;
   }
-  let [a, b] = items;
-  if (isClipVerticalKeyword(a) && (isClipHorizontalKeyword(b) || isClipCenterKeyword(b))) [a, b] = [b, a];
-  else if (isClipCenterKeyword(a) && isClipHorizontalKeyword(b)) [a, b] = [b, a];
-  if (isClipVerticalKeyword(a)) return null;
-  if (isClipHorizontalKeyword(b)) return null;
-  return { x: a, y: b };
+  if (x === null || y === null) return null;
+  return { x, y };
 }
 
 /**
@@ -2863,6 +2942,15 @@ function clipLengthValuePx(len, axisBase, ctx) {
 
 function clipPositionPx(item, axisBase, ctx, isX) {
   if (!item) return null;
+  if (item.type === 'offset') {
+    const off = clipLengthValuePx(item.offset, axisBase, ctx);
+    if (off === null) return null;
+    if (item.keyword === 'left') return isX ? off : null;
+    if (item.keyword === 'right') return isX ? axisBase - off : null;
+    if (item.keyword === 'top') return isX ? null : off;
+    if (item.keyword === 'bottom') return isX ? null : axisBase - off;
+    return null;
+  }
   if (item.type === 'length') return clipLengthValuePx(item, axisBase, ctx);
   if (item.type === 'keyword') {
     switch (item.value) {
@@ -3019,8 +3107,17 @@ export function resolveClipPath(shape, box) {
           if (px === null) return null;
           vertical.push(Math.max(0, px));
         }
+      } else {
+        // Single radius list: vertical radii reuse the same lengths but
+        // percentages resolve against the height axis (CSS Backgrounds).
+        vertical = [];
+        for (let i = 0; i < 4; i += 1) {
+          const px = clipLengthValuePx(horizItems[i], height, ctx);
+          if (px === null) return null;
+          vertical.push(Math.max(0, px));
+        }
       }
-      const effH = vertical || horizontal;
+      const effH = vertical;
       const innerW = Math.max(0, width - left - right);
       const innerH = Math.max(0, height - top - bottom);
       let scale = 1;
@@ -3035,9 +3132,7 @@ export function resolveClipPath(shape, box) {
       }
       if (scale < 1) {
         for (let i = 0; i < 4; i += 1) horizontal[i] *= scale;
-        if (vertical) {
-          for (let i = 0; i < 4; i += 1) vertical[i] *= scale;
-        }
+        for (let i = 0; i < 4; i += 1) vertical[i] *= scale;
       }
       round = { horizontal, vertical };
     }

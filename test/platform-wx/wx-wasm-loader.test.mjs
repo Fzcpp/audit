@@ -675,15 +675,15 @@ test('instantiateWxWasm validates options, host results, and error class shape f
   );
 });
 
-test('wx-env unsupported contract stays untouched (27 implemented / 89 unsupported, no WXWebAssembly)', () => {
-  assert.equal(WX_ENV_IMPLEMENTED_APIS.length, 27);
-  assert.equal(WX_ENV_UNSUPPORTED_APIS.length, 89);
+test('wx-env unsupported contract stays untouched (43 implemented / 76 unsupported, no WXWebAssembly)', () => {
+  assert.equal(WX_ENV_IMPLEMENTED_APIS.length, 43);
+  assert.equal(WX_ENV_UNSUPPORTED_APIS.length, 76);
   assert.ok(!WX_ENV_IMPLEMENTED_APIS.includes('WXWebAssembly'));
   assert.ok(!WX_ENV_UNSUPPORTED_APIS.includes('WXWebAssembly'));
   const { wx } = createWxEnv();
   const list = wx.__audit_listApis();
-  assert.equal(list.implemented.length, 27);
-  assert.equal(list.unsupported.length, 89);
+  assert.equal(list.implemented.length, 43);
+  assert.equal(list.unsupported.length, 76);
   assert.equal('WXWebAssembly' in wx, false);
 });
 

@@ -1,0 +1,233 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+
+import {
+  RenderBatcher,
+  createInstanceFields,
+  expandBoxShadowSpecs,
+  expandShadowSpecs,
+  normalizeBoxShadowLayers,
+  normalizeTextShadowLayers,
+  parseColor,
+} from '../../src/air-render/batch.mjs';
+import { buildRenderPlan, packRenderPlan } from '../../src/air-runtime/render-plan.mjs';
+import { parseColor as parseStyleColor } from '../../src/air-style/values.mjs';
+import { createMockGL2, fetchInstancedAttribute } from './mock-gl.mjs';
+import { createWebGL2Renderer } from '../../src/air-render/renderer.mjs';
+import {
+  INSTANCE_STRIDE_FLOATS,
+  INSTANCE_ATTRIBS,
+  RENDER_KIND,
+  writeInstance,
+} from '../../src/air-contracts/instance-layout.mjs';
+
+const OFF_PARAMS = INSTANCE_ATTRIBS.find((a) => a.name === 'aParams').offsetFloats;
+const OFF_EXTRA = INSTANCE_ATTRIBS.find((a) => a.name === 'aExtra').offsetFloats;
+const LOC = Object.fromEntries(INSTANCE_ATTRIBS.map((a) => [a.name, a.location]));
+
+const LAYER = { x: 0, y: 6, blur: 12, spread: 4, color: [0, 0, 0, 0.5] };
+
+function closeArray(actual, expected, eps = 1e-9, msg) {
+  assert.ok(Array.isArray(actual), msg || `expected array, got ${JSON.stringify(actual)}`);
+  assert.equal(actual.length, expected.length, msg);
+  for (let i = 0; i < expected.length; i += 1) {
+    assert.ok(Math.abs(actual[i] - expected[i]) <= eps,
+      `${msg || 'array'}[${i}]: expected ${expected[i]}, got ${actual[i]}`);
+  }
+}
+
+// --- M772: CSS named colors in parseColor + shadow normalizers -----------
+
+test('M772 parseColor: CSS named colors resolve; currentColor and unknown names still throw TypeError', () => {
+  closeArray(parseColor('red'), [1, 0, 0, 1], 1e-9, 'red');
+  closeArray(parseColor('RED'), [1, 0, 0, 1], 1e-9, 'case-insensitive');
+  closeArray(parseColor(' blue '), [0, 0, 1, 1], 1e-9, 'trimmed blue');
+  closeArray(parseColor('rebeccapurple'), [102 / 255, 51 / 255, 153 / 255, 1], 1e-9, 'rebeccapurple');
+  closeArray(parseColor('transparent'), [0, 0, 0, 0], 1e-9, 'transparent keyword');
+  assert.throws(() => parseColor('currentColor'), TypeError, 'currentColor has no resolvable value in a bare spec');
+  assert.throws(() => parseColor('not-a-color'), TypeError, 'unknown bare names keep the TypeError contract');
+});
+
+test('M772 named-color parity: every name air-style knows resolves identically in air-render', () => {
+  // air-style NAMED_COLORS is a 47-name common subset; air-render carries the
+  // full 148-name CSS Color 4 set. Every shared name must agree exactly.
+  const shared = ['transparent', 'black', 'white', 'red', 'green', 'lime', 'blue', 'yellow',
+    'cyan', 'aqua', 'magenta', 'fuchsia', 'gray', 'grey', 'silver', 'maroon', 'olive', 'teal',
+    'navy', 'purple', 'orange', 'gold', 'pink', 'brown', 'indigo', 'violet', 'coral', 'tomato',
+    'crimson', 'darkgray', 'darkgrey', 'lightgray', 'lightgrey', 'dimgray',
+    'whitesmoke', 'beige', 'ivory', 'khaki', 'skyblue', 'steelblue', 'slategray',
+    'midnightblue', 'darkblue', 'darkgreen', 'darkred', 'darkorange', 'rebeccapurple'];
+  for (const name of shared) {
+    const style = parseStyleColor(name);
+    assert.ok(style, `air-style knows ${name}`);
+    closeArray(parseColor(name), [style.r, style.g, style.b, style.a], 1e-9, `parity ${name}`);
+  }
+  // Names only the full CSS set carries still resolve here (air-style's
+  // table lacks the dim/slate grey spellings and most of the 148).
+  closeArray(parseColor('aliceblue'), [240 / 255, 248 / 255, 1, 1], 1e-9, 'aliceblue (air-render only)');
+  closeArray(parseColor('dimgrey'), [105 / 255, 105 / 255, 105 / 255, 1], 1e-9, 'dimgrey (air-render only)');
+  closeArray(parseColor('slategrey'), [112 / 255, 128 / 255, 144 / 255, 1], 1e-9, 'slategrey (air-render only)');
+});
+
+test('M772 shadow normalizers: named colors paint their own color; currentColor degrades to opaque black', () => {
+  assert.deepEqual(
+    normalizeBoxShadowLayers([{ x: 1, y: 2, blur: 3, spread: 4, color: 'red' }]),
+    [{ x: 1, y: 2, blur: 3, spread: 4, color: [1, 0, 0, 1], inset: false }],
+    'box-shadow named color is no longer degraded to black',
+  );
+  assert.deepEqual(
+    normalizeTextShadowLayers([{ x: 1, y: 2, blur: 3, color: 'blue' }]),
+    [{ x: 1, y: 2, blur: 3, color: [0, 0, 1, 1] }],
+    'text-shadow named color',
+  );
+  assert.deepEqual(
+    normalizeBoxShadowLayers([{ x: 1, y: 2, blur: 3, spread: 4, color: 'currentColor' }]),
+    [{ x: 1, y: 2, blur: 3, spread: 4, color: [0, 0, 0, 1], inset: false }],
+    'currentColor degrades explicitly to opaque black (documented)',
+  );
+  assert.deepEqual(
+    normalizeBoxShadowLayers([{ x: 1, y: 2, blur: 3, spread: 0, color: 'transparent' }]),
+    [],
+    'transparent named layer drops',
+  );
+});
+
+// --- M772: gradient fills carry box-shadow --------------------------------
+
+test('M772 expandBoxShadowSpecs: LINEAR_GRAD/RADIAL_GRAD fills expand; textured kinds pass through', () => {
+  const linear = {
+    kind: RENDER_KIND.LINEAR_GRAD,
+    rect: [10, 10, 100, 50],
+    gradient: { angle: 45, stops: [[0, [1, 0, 0, 1]], [1, [0, 0, 1, 1]]] },
+    boxShadow: [{ ...LAYER }],
+  };
+  const linearOut = expandBoxShadowSpecs(linear);
+  assert.equal(linearOut.length, 2, 'gradient fill with one box-shadow layer expands to copy + fill');
+  const copyFields = createInstanceFields(linearOut[0]);
+  assert.equal(copyFields.aParams[0], RENDER_KIND.LINEAR_GRAD, 'copy keeps gradient kind');
+  assert.equal(copyFields.aParams[3] & 1, 1, 'copy carries OUTER_SHADOW (shader checks shadow before kind)');
+  closeArray(copyFields.aExtra, [12, 4, 0, 6], 0, 'copy aExtra is the shadow encoding, not gradient slots');
+  closeArray(copyFields.aColor, [0, 0, 0, 0.5], 0, 'copy takes layer color');
+  assert.equal(linearOut[1], linear, 'fill identity preserved');
+
+  const radial = {
+    kind: RENDER_KIND.RADIAL_GRAD,
+    rect: [10, 10, 100, 50],
+    gradient: { kind: 'radial', radius: [40, 40], center: [50, 25], stops: [[0, [1, 0, 0, 1]], [1, [0, 0, 1, 1]]] },
+    boxShadow: [{ ...LAYER }],
+  };
+  const radialOut = expandBoxShadowSpecs(radial);
+  assert.equal(radialOut.length, 2, 'radial gradient fill expands');
+  assert.equal(createInstanceFields(radialOut[0]).aParams[3] & 1, 1, 'radial copy carries OUTER_SHADOW');
+  closeArray(createInstanceFields(radialOut[0]).aExtra, [12, 4, 0, 6], 0, 'radial copy aExtra');
+
+  for (const kind of [RENDER_KIND.TEXTURE_QUAD, RENDER_KIND.GLYPH, RENDER_KIND.ART_TEXT_QUAD,
+    RENDER_KIND.SVG_QUAD, RENDER_KIND.BACKDROP_BLUR, RENDER_KIND.LAYER_QUAD]) {
+    const spec = { kind, rect: [0, 0, 10, 10], color: [1, 1, 1, 1], boxShadow: [{ ...LAYER }] };
+    assert.equal(expandBoxShadowSpecs(spec)[0], spec, `textured kind ${kind} passes through by identity`);
+  }
+
+  const batcher = new RenderBatcher();
+  const fillIndex = batcher.push(linear);
+  assert.equal(batcher.instanceCount, 2, 'batcher emits gradient shadow copy + fill');
+  assert.equal(fillIndex, 1, 'returned index is the fill');
+});
+
+// --- M772: combined expansion contract -------------------------------------
+
+test('M772 expandShadowSpecs: disjoint kinds keep their own list; combined entry never drops the firing list', () => {
+  const boxBoth = {
+    kind: RENDER_KIND.BOX,
+    rect: [10, 10, 100, 50],
+    color: [1, 0, 0, 1],
+    boxShadow: [{ ...LAYER }],
+    textShadow: [{ x: 3, y: 0, blur: 2, color: [1, 0, 0, 1] }],
+  };
+  const boxOut = expandShadowSpecs(boxBoth);
+  assert.equal(boxOut.length, 2, 'BOX spec expands its box-shadow list');
+  assert.equal(createInstanceFields(boxOut[0]).aParams[3] & 1, 1, 'first instance is the box-shadow copy');
+  assert.equal(boxOut[1], boxBoth, 'fill identity last');
+
+  const glyphBoth = {
+    kind: RENDER_KIND.GLYPH,
+    rect: [0, 0, 20, 24],
+    color: [1, 1, 1, 1],
+    boxShadow: [{ ...LAYER }],
+    textShadow: [{ x: 3, y: 0, blur: 2, color: [1, 0, 0, 1] }],
+  };
+  const glyphOut = expandShadowSpecs(glyphBoth);
+  assert.equal(glyphOut.length, 2, 'GLYPH spec expands its text-shadow list');
+  closeArray(createInstanceFields(glyphOut[0]).aColor, [1, 0, 0, 1], 0, 'glyph copy takes text-shadow layer color');
+  assert.equal(glyphOut[1], glyphBoth, 'fill identity last');
+});
+
+// --- M772: grouped side-table end-to-end (M741 P2-2 coverage) -------------
+
+function groupedPlan(shadowEntry) {
+  const viewport = { width: 800, height: 600, scrollX: 0, scrollY: 0, dpr: 1 };
+  const root = { id: 'root', children: [{ id: 'n1', children: [] }] };
+  const styleOf = (node) => (node.id === 'root'
+    ? { bgColor: [0, 0, 0, 0], borderWidth: 0, borderColor: [0, 0, 0, 0], radius: [0, 0, 0, 0] }
+    : { bgColor: [1, 0, 0, 1], borderWidth: 0, borderColor: [0, 0, 0, 0], radius: [0, 0, 0, 0], shadowRef: 0 });
+  const layoutOf = () => ({ x: 10, y: 10, width: 100, height: 50 });
+  return buildRenderPlan({ root, styleOf, layoutOf, sideTables: { shadow: [shadowEntry] }, viewport });
+}
+
+test('M772 grouped entry end-to-end: resolver grouped boxShadow -> plan role:shadow -> packed OUTER instance -> drawPlan', () => {
+  const plan = groupedPlan({
+    boxShadow: [{ x: 0, y: 6, blur: 12, spread: 4, color: [0, 0, 0, 0.5] }],
+    textShadow: [{ x: 3, y: 0, blur: 2, color: [1, 0, 0, 1] }],
+  });
+  assert.equal(plan.items.length, 2, 'grouped entry yields shadow + background items');
+  assert.equal(plan.items[0].role, 'shadow');
+  assert.equal(plan.items[0].flags & 1, 1, 'plan shadow item carries OUTER_SHADOW');
+
+  const packed = packRenderPlan(plan);
+  assert.equal(packed.instanceCount, 2);
+  assert.equal(Math.round(packed.buffer[OFF_PARAMS + 3]) & 1, 1, 'packed instance 0 is the shadow');
+  closeArray(Array.from(packed.buffer.subarray(OFF_EXTRA, OFF_EXTRA + 4)), [12, 4, 0, 6], 0, 'packed shadow aExtra');
+
+  const gl = createMockGL2();
+  const tex = gl.createTexture();
+  const r = createWebGL2Renderer({ gl, width: 800, height: 600, textures: [tex] });
+  r.beginFrame({ plan, packed, viewport: plan.viewport });
+  const stats = r.drawPlan(plan, packed, { viewport: plan.viewport });
+  r.endFrame();
+  assert.equal(stats.instanceCount, 2, 'drawPlan draws both instances without repack');
+  const draws = gl.state.draws.filter((d) => d.type === 'drawArraysInstanced');
+  assert.equal(draws.length, 1);
+  assert.equal(Math.round(fetchInstancedAttribute(draws[0], LOC.aParams, 0)[3]) & 1, 1, 'drawn instance 0 carries OUTER_SHADOW');
+});
+
+test('M772 grouped text-only entry characterization (M741 P2-1, air-runtime owner): text layers mis-emit as a BOX shadow', () => {
+  // Pre-existing air-runtime behaviour (normalizeShadows falls back to the
+  // textShadow half for box painting). Locked here so the air-runtime fix
+  // must update this test deliberately; the glyph text-shadow itself is
+  // covered by the M700 GLYPH path.
+  const plan = groupedPlan({ textShadow: [{ x: 3, y: 0, blur: 2, color: [1, 0, 0, 1] }] });
+  assert.equal(plan.items.length, 2);
+  assert.equal(plan.items[0].role, 'shadow', 'text-only grouped entry still emits a BOX shadow item today');
+  assert.equal(plan.items[0].flags & 1, 1);
+  closeArray(plan.items[0].extra, [2, 0, 3, 0], 0, 'text layer geometry becomes the box-shadow encoding');
+});
+
+// --- M772: hostile getters degrade to identity -----------------------------
+
+test('M772 expandBoxShadowSpecs: hostile enumerable getters degrade to identity, never throw', () => {
+  const withFieldsBoom = { kind: 1, rect: [10, 10, 100, 50], color: [1, 0, 0, 1], boxShadow: [{ ...LAYER }] };
+  Object.defineProperty(withFieldsBoom, 'fields', {
+    enumerable: true, configurable: true, get() { throw new Error('fields boom'); },
+  });
+  let out;
+  assert.doesNotThrow(() => { out = expandBoxShadowSpecs(withFieldsBoom); });
+  assert.equal(out.length, 1, 'hostile fields getter: single fill instance');
+  assert.equal(out[0], withFieldsBoom);
+
+  const withRectBoom = { kind: 1, color: [1, 0, 0, 1], boxShadow: [{ ...LAYER }] };
+  Object.defineProperty(withRectBoom, 'rect', {
+    enumerable: true, configurable: true, get() { throw new Error('rect boom'); },
+  });
+  assert.doesNotThrow(() => { out = expandBoxShadowSpecs(withRectBoom); });
+  assert.equal(out.length, 1, 'hostile rect getter: spread throws, degrade to identity');
+  assert.equal(out[0], withRectBoom);
+});

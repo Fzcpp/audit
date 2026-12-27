@@ -170,10 +170,13 @@ test('M678 CSS §7.1 wordSpacing applies to NBSP and Unicode word separators but
     const out = layout('a' + sep + 'b', { wordSpacing: 4 });
     assert.equal(out.lines[0].glyphs[1].advancePx, 14, `U+${wsCp.toString(16)} gets wordSpacing`);
   }
-  // Fixed-width spaces U+3000 / U+2003 and preserved tabs still excluded:
+  // Fixed-width spaces U+3000 / U+2003 and preserved tabs still excluded from wordSpacing:
+  // M779 缺省制表位下 tab 步进为 22（10->32，provider 空格 4px × 8），wordSpacing 5 不叠加到 tab；
+  // tabSize: 0 时恢复旧口径 [10,10,10]。
   assert.deepEqual(layout('a\u3000b', { wordSpacing: 5 }).lines[0].glyphs.map((g) => g.advancePx), [10, 10, 10]);
   assert.deepEqual(layout('a\u2003b', { wordSpacing: 5 }).lines[0].glyphs.map((g) => g.advancePx), [10, 10, 10]);
-  assert.deepEqual(layout('a\tb', { whiteSpace: 'pre-wrap', wordSpacing: 5 }).lines[0].glyphs.map((g) => g.advancePx), [10, 10, 10]);
+  assert.deepEqual(layout('a\tb', { whiteSpace: 'pre-wrap', wordSpacing: 5 }).lines[0].glyphs.map((g) => g.advancePx), [10, 22, 10]);
+  assert.deepEqual(layout('a\tb', { whiteSpace: 'pre-wrap', wordSpacing: 5, tabSize: 0 }).lines[0].glyphs.map((g) => g.advancePx), [10, 10, 10]);
 
   // NBSP is not a collapsible space: never trimmed at line edges (UAX #14 GL is non-breaking, not SP).
   const trimmed = layout('a\u00a0', { wordSpacing: 5 });

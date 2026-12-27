@@ -657,6 +657,9 @@ export function createMockGL(options = {}) {
     uniform2f(loc, x, y) {
       recordUniform('uniform2f', loc, [x, y], false);
     },
+    uniform2fv(loc, v) {
+      recordUniform('uniform2fv', loc, Array.from(v), false);
+    },
     uniform4f(loc, x, y, z, w) {
       recordUniform('uniform4f', loc, [x, y, z, w], false);
     },

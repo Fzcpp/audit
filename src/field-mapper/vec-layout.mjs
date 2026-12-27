@@ -16,6 +16,7 @@ import {
   expandQuadTokens,
   parseQuadTokens,
   normalizeCssPropertyName,
+  resolveCssVars,
 } from './values.mjs';
 
 export const VEC_STRIDE_BYTES = 208;
@@ -940,13 +941,74 @@ addDesc(makeDescriptor({
   view: 'f32', byteOffset: V_COLOR,
   dirtyClass: 'geom|field', directFieldWrite: false,
   transformValue: (raw, ctx) => {
-    const text = normalizeNewlines(String(raw)).trim().toLowerCase();
-    if (text === 'none') return 0;
-    const parts = splitTopLevelWords(text);
-    const nums = parts.filter((t) => /^([+-]?(?:\d+\.?\d*|\.\d+)(px)?)$/.test(t)).slice(0, 4).map((t) => parseLengthPx(t, ctx, { label: 'box-shadow' }));
-    if (nums.length < 2) throw new RangeError(`box-shadow: expected at least offset-x and offset-y in '${raw}'`);
-    while (nums.length < 4) nums.push(0);
-    return nums;
+    // Structured decomposition (M778): one entry per shadow layer, in
+    // declaration order, each { offsetX, offsetY, blur, spread, color,
+    // inset } with px lengths resolved through parseLengthPx and the layer
+    // color through parseColor (so `color-mix()`, modern hsl/lab/oklch
+    // forms, `var()` operands and ctx.currentColor all resolve). Tokenizing
+    // is top-level-aware, so function tokens such as
+    // `color-mix(in srgb, red 50%, blue)` — commas and spaces inside — stay
+    // intact, and the previous `/(-?\d+...)/g`-style number scraping (which
+    // docs/02 §5.1 forbids: it reads rgba() components as lengths) is gone.
+    // `none` keeps the legacy 0 sentinel (compileStyleDelta defers either
+    // form identically); single-layer values that fit the old numeric shape
+    // also keep a plain [ox, oy, blur, spread] reading via the layer entry
+    // fields. Unknown tokens and malformed colors throw (field-mapper
+    // contract); the length regex no longer silently filters them out.
+    const label = 'box-shadow';
+    let text = normalizeNewlines(String(raw)).trim();
+    if (text.toLowerCase() === 'none') return 0;
+    if (/var\(/i.test(text)) text = resolveCssVars(text, ctx || {}, label);
+    if (text.trim().toLowerCase() === 'none') return 0;
+    const layerTexts = splitTopLevel(text, ',').map((p) => p.trim());
+    if (layerTexts.length === 0 || layerTexts.some((p) => p === '')) {
+      throw new RangeError(`${label}: empty shadow layer in '${raw}'`);
+    }
+    const hasCtxCurrentColor = ctx && (ctx.currentColor !== undefined || ctx.currentColorRaw !== undefined);
+    // Mirrors air-style parseShadowList: a missing color defaults to
+    // currentColor (opaque black when no ctx color is supplied).
+    const fallbackColor = hasCtxCurrentColor ? null : [0, 0, 0, 1];
+    return layerTexts.map((layerText, layerIndex) => {
+      const tokens = splitTopLevelWords(layerText);
+      const lengths = [];
+      let color = null;
+      let inset = false;
+      for (const tok of tokens) {
+        const lower = tok.toLowerCase();
+        if (lower === 'inset') {
+          if (inset) throw new RangeError(`${label}: duplicate 'inset' in layer ${layerIndex} '${layerText}'`);
+          inset = true;
+          continue;
+        }
+        if (/^([+-]?(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?)([a-z%]*)$/i.test(tok) && !tok.startsWith('#')) {
+          // Numeric/length tokens are the only tokens routed to lengths;
+          // units other than px/unitless reject inside parseLengthPx.
+          lengths.push(parseLengthPx(tok, ctx, { label: `${label} layer[${layerIndex}]` }));
+          continue;
+        }
+        if (color !== null) {
+          throw new RangeError(`${label}: layer ${layerIndex} has two colors in '${layerText}'`);
+        }
+        if (lower === 'currentcolor' && !hasCtxCurrentColor) {
+          color = fallbackColor.slice();
+          continue;
+        }
+        color = parseColor(tok, { ...(ctx || {}), label: `${label} layer[${layerIndex}] color` });
+      }
+      if (lengths.length < 2 || lengths.length > 4) {
+        throw new RangeError(`${label}: layer ${layerIndex} expects 2..4 lengths (offset-x offset-y [blur [spread]]), got ${lengths.length} in '${layerText}'`);
+      }
+      return {
+        offsetX: lengths[0],
+        offsetY: lengths[1],
+        blur: lengths.length > 2 ? lengths[2] : 0,
+        spread: lengths.length > 3 ? lengths[3] : 0,
+        color: color || (hasCtxCurrentColor
+          ? parseColor('currentcolor', { ...(ctx || {}), label: `${label} layer[${layerIndex}] color` })
+          : fallbackColor.slice()),
+        inset,
+      };
+    });
   },
 }));
 addDesc(makeDescriptor({

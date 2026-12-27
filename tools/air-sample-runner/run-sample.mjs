@@ -501,8 +501,16 @@ export function shapeZeroDomEvidence(probe, sampleZeroDom) {
  * bounded copy of the boot's media snapshot (`pending` / `gatedFrames` / gate timing counts,
  * `docImages` loader counters, `svg` registry counters incl. `error` + `renderPlanSupported`,
  * texture `uploaded`/`failed`/`pages`) so a standard sample report shows e.g. svg
- * `error=14/renderPlanSupported=false` or a timed-out gate without a raw-diagnostics probe;
- * per-source pending lists are reduced to counts (never copied verbatim). Assembly evidence
+ * `error=14/renderPlanSupported=false` or a timed-out gate without a raw-diagnostics probe.
+ * Per-source diagnostics (M766, M760 #4): the same block also exposes `gate.pendingSince`
+ * (raw ms timestamp, may be `null` when nothing is pending), `svg.lastError` /
+ * `textures.lastError` as bounded strings (`null` when clear; never the raw error object),
+ * capped `docImages.pendingSources` / `svg.pendingSources` lists (first 5 entries, entry URLs/
+ * keys truncated to 240 chars, full count in `...Total`; `null` when the boot omits the list —
+ * never fabricated), the `resourceMap` counters (`size` / `syncedSvg` / `syncedDoc` /
+ * `aliasedDoc` / `replaced` / `removed`), and the `baseUrl` block (`url` / `cached` /
+ * `resolves` / `liveDocImages` / `scanPending`) the boot publishes beside them — all
+ * recorded-only like the M728 counters. Assembly evidence
  * (M728, M696 root-cause #1): `assembly` carries the runtime snapshot's `lastFrame` counters
  * (`instanceCount` / `drawCalls` / `textureUploads`, normally under
  * `diagnostics.assembly.diagnostics.lastFrame` or `diagnostics.assembly.stats.lastFrame`) plus
@@ -517,17 +525,18 @@ function finiteOrNull(v) {
 }
 
 // M728: bounded counter shaping for the media/assembly/layout evidence blocks. Only finite
-// numbers, booleans and short strings survive; everything else (object/array payloads such as
-// per-source pending lists) is dropped instead of copied into the report.
+// numbers, booleans and short strings survive. M766 adds the per-source lists, lastError
+// strings and resourceMap/baseUrl blocks below, each bounded the same way (never verbatim).
 function shapeCountBlock(src, fields) {
   if (!isObjectLike(src) || Array.isArray(src)) return null;
   const out = {};
   for (const field of fields) {
     const v = src[field];
-    // Field kind is fixed by the boot contract: `timedOut` / `renderPlanSupported` are
-    // booleans, everything else in these blocks is a finite counter. Reading a number
-    // field as a string (or vice versa) is junk evidence and stays null.
-    if (field === 'timedOut' || field === 'renderPlanSupported') {
+    // Field kind is fixed by the boot contract: `timedOut` / `renderPlanSupported` /
+    // `cached` / `scanPending` are booleans, everything else in these blocks is a finite
+    // counter. Reading a number field as a string (or vice versa) is junk evidence and
+    // stays null.
+    if (field === 'timedOut' || field === 'renderPlanSupported' || field === 'cached' || field === 'scanPending') {
       out[field] = typeof v === 'boolean' ? v : null;
     } else if (typeof v === 'number') {
       out[field] = finiteOrNull(v);
@@ -539,11 +548,68 @@ function shapeCountBlock(src, fields) {
 }
 
 const IMAGE_RESOURCES_FIELDS = {
-  gate: ['timeoutMs', 'elapsedMs', 'timedOut', 'oldestPendingAgeMs', 'timeouts', 'failOpenFrames'],
+  // M766: `pendingSince` joins the gate counters (raw boot ms timestamp; null when idle).
+  gate: ['timeoutMs', 'pendingSince', 'elapsedMs', 'timedOut', 'oldestPendingAgeMs', 'timeouts', 'failOpenFrames'],
   docImages: ['loadCalls', 'decoded', 'failed', 'pending', 'fetchCalls', 'decodeCalls', 'dataUrlCalls'],
   svg: ['entries', 'pending', 'ready', 'error', 'decodeInFlight', 'decodedTotal', 'failedTotal', 'renderPlanSupported'],
   textures: ['uploaded', 'failed', 'pages', 'poolFree', 'poolRetired', 'reused', 'highWater'],
+  resourceMap: ['size', 'syncedSvg', 'syncedDoc', 'aliasedDoc', 'replaced', 'removed'],
+  baseUrl: ['cached', 'resolves', 'liveDocImages', 'scanPending'],
 };
+
+// M766 (M760 #4): bounded per-source / error shaping for the media snapshot. The boot
+// publishes `docImages.pendingSources` (`{id, src, url, startedAt, ageMs}`) and
+// `svg.pendingSources` (`{key, startedAt, ageMs}`) so a hung load is attributable to a
+// concrete source without a raw-diagnostics probe; `svg.lastError` / `textures.lastError`
+// are the boot's last-error strings (or null when clear). Only the first 5 entries and
+// short string fields survive; the full list length is kept in `...Total` so truncation
+// is visible. A missing/non-array list stays null (never fabricated from the counter).
+const PENDING_SOURCES_CAP = 5;
+const PENDING_SOURCE_URL_CAP = 240;
+const LAST_ERROR_CAP = 240;
+
+function boundedStringOrNull(v, cap) {
+  return typeof v === 'string' ? v.slice(0, cap) : null;
+}
+
+function shapeDocPendingSources(list) {
+  if (!Array.isArray(list)) return null;
+  return list.slice(0, PENDING_SOURCES_CAP).map((entry) => {
+    if (!isObjectLike(entry)) return null;
+    return {
+      id: typeof entry.id === 'string' || typeof entry.id === 'number' ? entry.id : null,
+      src: boundedStringOrNull(entry.src, PENDING_SOURCE_URL_CAP),
+      url: boundedStringOrNull(entry.url, PENDING_SOURCE_URL_CAP),
+      startedAt: finiteOrNull(entry.startedAt),
+      ageMs: finiteOrNull(entry.ageMs),
+    };
+  }).filter((entry) => entry !== null);
+}
+
+function shapeSvgPendingSources(list) {
+  if (!Array.isArray(list)) return null;
+  return list.slice(0, PENDING_SOURCES_CAP).map((entry) => {
+    if (!isObjectLike(entry)) return null;
+    return {
+      key: boundedStringOrNull(entry.key, PENDING_SOURCE_URL_CAP),
+      startedAt: finiteOrNull(entry.startedAt),
+      ageMs: finiteOrNull(entry.ageMs),
+    };
+  }).filter((entry) => entry !== null);
+}
+
+function shapeLastError(v) {
+  if (typeof v === 'string') return v.slice(0, LAST_ERROR_CAP);
+  if (v === null || v === undefined) return null;
+  if (isObjectLike(v)) {
+    const message = typeof v.message === 'string' && v.message.length > 0 ? v.message : null;
+    const code = typeof v.code === 'string' && v.code.length > 0 ? v.code : null;
+    const text = message && code ? `${code}: ${message}` : (message || code);
+    // Junk/empty error objects stay null rather than fabricating '[object Object]'.
+    return text ? text.slice(0, LAST_ERROR_CAP) : null;
+  }
+  return null;
+}
 
 function shapeImageResourcesSummary(imageResources) {
   if (!isObjectLike(imageResources)) return null;
@@ -553,7 +619,34 @@ function shapeImageResourcesSummary(imageResources) {
     gatedFrames: finiteOrNull(imageResources.gatedFrames),
   };
   for (const [section, fields] of Object.entries(IMAGE_RESOURCES_FIELDS)) {
-    out[section] = shapeCountBlock(imageResources[section], fields);
+    const src = imageResources[section];
+    const shaped = shapeCountBlock(src, fields);
+    if (section === 'baseUrl') {
+      out.baseUrl = shaped
+        ? { url: boundedStringOrNull(src.url, PENDING_SOURCE_URL_CAP), ...shaped }
+        : null;
+    } else if (section === 'docImages') {
+      out.docImages = shaped
+        ? {
+          ...shaped,
+          pendingSources: shapeDocPendingSources(src.pendingSources),
+          pendingSourcesTotal: Array.isArray(src.pendingSources) ? src.pendingSources.length : null,
+        }
+        : null;
+    } else if (section === 'svg') {
+      out.svg = shaped
+        ? {
+          ...shaped,
+          lastError: shapeLastError(src.lastError),
+          pendingSources: shapeSvgPendingSources(src.pendingSources),
+          pendingSourcesTotal: Array.isArray(src.pendingSources) ? src.pendingSources.length : null,
+        }
+        : null;
+    } else if (section === 'textures') {
+      out.textures = shaped ? { ...shaped, lastError: shapeLastError(src.lastError) } : null;
+    } else {
+      out[section] = shaped;
+    }
   }
   return out;
 }

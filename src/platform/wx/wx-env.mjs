@@ -60,6 +60,22 @@ export const WX_ENV_IMPLEMENTED_APIS = Object.freeze([
   'onWindowResize',
   'onShow',
   'onHide',
+  'offTouchStart',
+  'offTouchMove',
+  'offTouchEnd',
+  'offTouchCancel',
+  'offWindowResize',
+  'offShow',
+  'offHide',
+  'getStorageSync',
+  'setStorageSync',
+  'removeStorageSync',
+  'clearStorageSync',
+  'getStorageInfoSync',
+  'getStorage',
+  'setStorage',
+  'removeStorage',
+  'clearStorage',
   'getLaunchOptionsSync',
   '__audit_listApis',
   '__audit_dispatchTouch',
@@ -68,7 +84,9 @@ export const WX_ENV_IMPLEMENTED_APIS = Object.freeze([
   '__audit_getState',
 ]);
 
-// 显式拒绝面（89 项）：常见但未实现，一律 fail-closed（枚举可查，便于审计）。
+// 显式拒绝面（76 项）：常见但未实现，一律 fail-closed（枚举可查，便于审计）。
+// M777: 同步/异步 Storage 与 off* 注销面已实现（见 WX_ENV_IMPLEMENTED_APIS），
+// 不再列入拒绝面；其余高频 API 仍 fail-closed。
 export const WX_ENV_UNSUPPORTED_APIS = Object.freeze([
   'login',
   'checkout',
@@ -79,12 +97,6 @@ export const WX_ENV_UNSUPPORTED_APIS = Object.freeze([
   'shareAppMessage',
   'showShareMenu',
   'updateShareMenu',
-  'getStorageSync',
-  'setStorageSync',
-  'removeStorageSync',
-  'clearStorageSync',
-  'getStorage',
-  'setStorage',
   'request',
   'uploadFile',
   'downloadFile',
@@ -120,13 +132,6 @@ export const WX_ENV_UNSUPPORTED_APIS = Object.freeze([
   'onAudioInterruptionEnd',
   'onNetworkStatusChange',
   'onUnhandledRejection',
-  'offTouchStart',
-  'offTouchMove',
-  'offTouchEnd',
-  'offTouchCancel',
-  'offWindowResize',
-  'offShow',
-  'offHide',
   'showToast',
   'hideToast',
   'showLoading',
@@ -304,6 +309,9 @@ class ShimCanvas {
   getContext(type, attrs) {
     // 记住首次创建时的 attrs，供 getContextAttributes 只读回读（再调不同
     // attrs 不新建/不改形态，与真实 canvas 的 contextAttributes 语义一致）。
+    // M777 G3: 2d 返回前补齐 _type 标记（与 webgl 的 ctx._type 对齐），
+    // 并给 canvas 本身挂 getContextAttributes（浏览器 HTMLCanvasElement
+    // 形态：2d 返回 2d attrs、webgl 返回 {}、无 context 返回 {}）。
     if (this._contextAttrs === undefined) {
       this._contextAttrs = isPlainObject(attrs) ? { ...attrs } : {};
     }
@@ -322,6 +330,51 @@ class ShimCanvas {
     this._context = ctx;
     this._contextType = t;
     return ctx;
+  }
+  // M777 G3: canvas 级 getContextAttributes（浏览器形态）——2d 返回首次
+  // 创建 attrs 副本、webgl 系返回 {}（垫片未记录 GL attrs）、尚无 context
+  // 返回 {}。与 ctx.getContextAttributes 并存，互不干扰。
+  getContextAttributes() {
+    if (this._contextType === '2d') return { ...(this._contextAttrs || {}) };
+    return {};
+  }
+  // M777 G3: canvas.toBlob 静态占位——与 toDataURL 同口径回 1x1 透明 PNG；
+  // callback 必传（浏览器 TypeError 形态），mime 非法 fail-closed。
+  toBlob(callback, mime) {
+    if (typeof callback !== 'function') {
+      throw new TypeError('canvas.toBlob: callback must be a function');
+    }
+    const m = mime === undefined ? 'image/png' : String(mime);
+    if (m !== 'image/png' && m !== 'image/jpeg' && m !== 'image/webp') {
+      throw new WxShimError(`canvas.toBlob: unsupported mime "${m}"`, 'WX_SHIM_UNSUPPORTED_MIME');
+    }
+    const pngB64 = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==';
+    let bin = '';
+    for (let i = 0; i < pngB64.length; i += 4) {
+      const chunk = pngB64.slice(i, i + 4);
+      const n = parseInt(chunk.replace(/=/g, 'A'), 36);
+      // 纯 JS base64 解码（与 stringToBytes 的 base64 分支同口径，内联避免
+      // 依赖文件系统段的 bytesToString 顺序耦合）。
+      const lut = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
+      let val = 0; let bits = 0;
+      for (const ch of chunk) {
+        if (ch === '=') { bits = 0; break; }
+        const idx = lut.indexOf(ch);
+        if (idx < 0) continue;
+        val = (val << 6) | idx; bits += 6;
+        if (bits >= 8) { bits -= 8; bin += String.fromCharCode((val >> bits) & 0xff); }
+      }
+    }
+    const bytes = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i += 1) bytes[i] = bin.charCodeAt(i) & 0xff;
+    const blob = {
+      size: bytes.length,
+      type: m,
+      arrayBuffer: () => Promise.resolve(bytes.slice().buffer),
+      text: () => Promise.resolve(bytesToString(bytes, 'utf8')),
+    };
+    queueMicrotask(() => callback(blob));
+    return undefined;
   }
   toDataURL(mime) {
     // 静态形态：返回 1x1 透明 PNG data URL 占位，不伪造绘制内容。
@@ -408,6 +461,22 @@ class ListenerBag {
     let set = this._map.get(name);
     if (!set) { set = new Set(); this._map.set(name, set); }
     set.add(fn);
+  }
+  // M777: off* 注销——与 on* 对称：传函数只删该 handler（未知 handler 为
+  // no-op）；不传参删整类（真实 wx 的 off* 要求传回调，缺省整删是垫片放宽，
+  // 与浏览器 removeEventListener 不同、与 wx 官方签名「必须传回调」亦不同；
+  // 本 shim 显式声明为放宽，便于测试清理）。返回是否实际删掉一条。
+  remove(name, fn) {
+    const set = this._map.get(name);
+    if (!set) return false;
+    if (typeof fn !== 'function') {
+      const had = set.size > 0;
+      this._map.delete(name);
+      return had;
+    }
+    const had = set.delete(fn);
+    if (set.size === 0) this._map.delete(name);
+    return had;
   }
   dispatch(name, payload) {
     const set = this._map.get(name);
@@ -987,25 +1056,66 @@ export function createWxEnv(options = {}) {
       return blankImageData(width, height);
     };
     ctx.getImageData = (x, y, w, h) => {
-      const width = Math.max(0, Math.floor(Number(w) || 0));
-      const height = Math.max(0, Math.floor(Number(h) || 0));
-      return blankImageData(width, height);
+      // M777: 与 createImageData 同口径——浏览器对非正整数 sw/sh 抛
+      // IndexSizeError；垫片旧形态用 Math.max(0,...) 静默造 0 尺寸缓冲，
+      // 调用方按正常 ImageData 读会误判。改为 fail-closed 抛错（x/y 忽略，
+      // 静态垫片无像素可读，恒空缓冲；截断语义仍与浏览器一致）。
+      const finite = (v) => typeof v === 'number' && Number.isFinite(v);
+      if (!finite(w) || !finite(h) || Math.trunc(w) <= 0 || Math.trunc(h) <= 0) {
+        throw new WxShimError('2d.getImageData: sw/sh must be positive integers', 'WX_SHIM_INVALID_IMAGE_DATA');
+      }
+      return blankImageData(Math.trunc(w), Math.trunc(h));
     };
     ctx.putImageData = (imageData) => {
       if (!imageData || !(imageData.data instanceof Uint8ClampedArray)) {
         throw new WxShimError('2d.putImageData: expected ImageData with Uint8ClampedArray data', 'WX_SHIM_INVALID_IMAGE_DATA');
       }
+      // M777: data 长度必须与 width*height*4 精确一致（浏览器 IndexSizeError
+      // 形态）；旧垫片只验类型、短缓冲静默通过会让编码路径误以为已写入。
+      const { width, height } = imageData;
+      if (!Number.isInteger(width) || !Number.isInteger(height) || width <= 0 || height <= 0
+        || imageData.data.length !== width * height * 4) {
+        throw new WxShimError('2d.putImageData: ImageData dimensions do not match data length', 'WX_SHIM_INVALID_IMAGE_DATA');
+      }
     };
-    const makeGradient = () => ({ addColorStop: () => undefined });
-    const makePattern = (image, repetition) => ({
-      image: image === undefined ? null : image,
-      repetition: repetition === undefined ? 'repeat' : String(repetition),
-      setTransform: () => undefined,
-    });
-    ctx.createLinearGradient = (x0, y0, x1, y1) => makeGradient();
-    ctx.createRadialGradient = (x0, y0, x1, y1) => makeGradient();
-    ctx.createConicGradient = (startAngle, x, y) => makeGradient();
+    // M777 G5: 渐变/pattern 入参校验与浏览器同口径——坏坐标/坏 offset 抛
+    // TypeError 而非静默造可用对象；addColorStop offset 越界亦抛。pattern
+    // repetition 只认 repeat/repeat-x/repeat-y/no-repeat，非法值按规范
+    // 返回 null 而非原样存入（旧形态存 'bogus' 会让 fillStyle=pattern 的
+    // 调用方误以为合法）。坐标校验复用 transform 段的 finiteNumbers。
+    const gradientError = (what) => new TypeError(`2d.${what}: invalid argument`);
+    const makeGradient = (api, coords) => {
+      if (!finiteNumbers(...coords)) throw gradientError(api);
+      return {
+        _stops: [],
+        addColorStop(offset, color) {
+          const o = Number(offset);
+          if (!Number.isFinite(o) || o < 0 || o > 1) throw gradientError(`${api}.addColorStop`);
+          if (color === undefined || color === null) throw gradientError(`${api}.addColorStop`);
+          this._stops.push({ offset: o, color: String(color) });
+          return undefined;
+        },
+      };
+    };
+    const PATTERN_REPETITIONS = new Set(['repeat', 'repeat-x', 'repeat-y', 'no-repeat']);
+    const makePattern = (image, repetition) => {
+      const rep = repetition === undefined ? 'repeat' : String(repetition);
+      if (!PATTERN_REPETITIONS.has(rep)) return null;
+      return {
+        image: image === undefined ? null : image,
+        repetition: rep,
+        setTransform: () => undefined,
+      };
+    };
+    ctx.createLinearGradient = (x0, y0, x1, y1) => makeGradient('createLinearGradient', [x0, y0, x1, y1]);
+    ctx.createRadialGradient = (x0, y0, x1, y1) => makeGradient('createRadialGradient', [x0, y0, x1, y1]);
+    ctx.createConicGradient = (startAngle, x, y) => makeGradient('createConicGradient', [startAngle, x, y]);
     ctx.createPattern = (image, repetition) => makePattern(image, repetition);
+    // M777 G3: webgl context 的 getContextAttributes 恒存在返回 {}（与
+    // canvas.getContextAttributes 的 webgl 分支对齐；2d 已在上方定义）。
+    if (type !== '2d') {
+      ctx.getContextAttributes = () => ({});
+    }
     // webgl 最小占位：常量定义与 getParameter 共用（不承诺渲染）。
     // 0x1F02 为 gl.VERSION；字符串经 gl.getParameter(gl.VERSION) 返回。
     ctx.VERSION = 0x1f02;
@@ -1037,6 +1147,28 @@ export function createWxEnv(options = {}) {
   });
 
   const listeners = new ListenerBag();
+  // M777 G4: Storage 同步 kv 存储（内存 Map；值以 structured-clone 口径的
+  // 深拷贝存取，调用方改动入参/回读不污染存储）。键限当前 env 实例，
+  // dispose 后随 env 回收。undefined/null 值按真实 wx 语义：set 存入空串
+  // 等价形态不伪造——本垫片统一走 JSON 往返克隆，非 JSON 值（函数/循环）
+  // fail-closed 抛 WxShimError，不静默存空。
+  const storageMap = new Map();
+  const cloneStorageValue = (v) => {
+    if (v === undefined) return undefined;
+    let text;
+    try { text = JSON.stringify(v); } catch { text = undefined; }
+    if (text === undefined) {
+      throw new WxShimError('wx storage: value must be JSON-serializable', 'WX_SHIM_INVALID_STORAGE');
+    }
+    return JSON.parse(text);
+  };
+  const assertStorageKey = (key, api) => {
+    if (typeof key !== 'string' || key.length === 0) {
+      throw new WxShimError(`wx.${api}: key must be a non-empty string`, 'WX_SHIM_INVALID_STORAGE_KEY');
+    }
+    return key;
+  };
+  const storageCallback = (name, handler) => callbackApi(name, handler);
   const loadedSubpackages = new Set();
   const declaredSubpackages = new Map(); // name -> { root, independent }
   const declaredList = Array.isArray(options.subpackages) ? options.subpackages : [];
@@ -1257,6 +1389,54 @@ export function createWxEnv(options = {}) {
     onWindowResize(fn) { listeners.add('windowresize', fn); },
     onShow(fn) { listeners.add('show', fn); },
     onHide(fn) { listeners.add('hide', fn); },
+    // M777 G4: off* 与 on* 对称（见 ListenerBag.remove 口径声明）。
+    offTouchStart(fn) { listeners.remove('touchstart', fn); },
+    offTouchMove(fn) { listeners.remove('touchmove', fn); },
+    offTouchEnd(fn) { listeners.remove('touchend', fn); },
+    offTouchCancel(fn) { listeners.remove('touchcancel', fn); },
+    offWindowResize(fn) { listeners.remove('windowresize', fn); },
+    offShow(fn) { listeners.remove('show', fn); },
+    offHide(fn) { listeners.remove('hide', fn); },
+
+    // M777 G4: Storage 同步面 + 异步回调面。真实 wx 语义：get*Sync 缺键
+    // 返回 ''（空串）；set*Sync 存深拷贝；remove/clear 幂等。异步面走
+    // callbackApi（success/fail/complete + errMsg:ok）与同步面同存底层 Map。
+    getStorageSync(key) {
+      assertStorageKey(key, 'getStorageSync');
+      if (!storageMap.has(key)) return '';
+      return cloneStorageValue(storageMap.get(key));
+    },
+    setStorageSync(key, value) {
+      assertStorageKey(key, 'setStorageSync');
+      storageMap.set(key, cloneStorageValue(value));
+    },
+    removeStorageSync(key) {
+      assertStorageKey(key, 'removeStorageSync');
+      storageMap.delete(key);
+    },
+    clearStorageSync() { storageMap.clear(); },
+    getStorageInfoSync() {
+      return { keys: [...storageMap.keys()].sort(), currentSize: 0, limitSize: 10240 };
+    },
+    getStorage: storageCallback('getStorage', (o) => {
+      const key = assertStorageKey(o.key, 'getStorage');
+      if (!storageMap.has(key)) throw Object.assign(new Error('data not found'), { errCode: 'WX_SHIM_STORAGE_NOT_FOUND' });
+      return { data: cloneStorageValue(storageMap.get(key)) };
+    }),
+    setStorage: storageCallback('setStorage', (o) => {
+      const key = assertStorageKey(o.key, 'setStorage');
+      storageMap.set(key, cloneStorageValue(o.data));
+      return {};
+    }),
+    removeStorage: storageCallback('removeStorage', (o) => {
+      const key = assertStorageKey(o.key, 'removeStorage');
+      storageMap.delete(key);
+      return {};
+    }),
+    clearStorage: storageCallback('clearStorage', () => {
+      storageMap.clear();
+      return {};
+    }),
 
     __audit_listApis() {
       return {
@@ -1300,6 +1480,7 @@ export function createWxEnv(options = {}) {
         contextsCreated: ctxState.created,
         contextsByType: { ...ctxState.byType },
         listeners: listeners.names().map((n) => ({ event: n, count: listeners.count(n) })),
+        storageKeys: [...storageMap.keys()].sort(),
         screenCanvasCreated: env._screenCanvasCreated === true,
       };
     },

@@ -62,6 +62,10 @@ function safeGetParameter(gl, pname) {
 
 export const MAX_GAUSSIAN_KERNEL_RADIUS = 64;
 export const MAX_GAUSSIAN_KERNEL_TAPS = MAX_GAUSSIAN_KERNEL_RADIUS * 2 + 1;
+// Polygon clip masks (M769): the BACKDROP_COMPOSITE_FRAGMENT point-in-polygon
+// loop is compiled with this fixed bound, so larger polygons fail closed at
+// normalization instead of silently truncating on the GPU.
+export const MAX_MASK_POINTS = 64;
 
 export function buildSeparableKernel(sigma, radius) {
   const s = Number(sigma);
@@ -289,6 +293,328 @@ function clamp01(v) {
   return v < 0 ? 0 : v > 1 ? 1 : v;
 }
 
+function maskFiniteNumber(value, label) {
+  const n = Number(value);
+  if (!Number.isFinite(n)) throw new RangeError(`normalizeBackdropMask: ${label} must be finite, got ${String(value)}`);
+  return n;
+}
+
+// Normalize a resolved clip shape into mask geometry for the backdrop
+// composite-back step (M769). Accepted inputs (absolute layout px):
+//   - `null` / undefined                     -> null (rounded-rect mask)
+//   - `{ type: 'polygon', fillRule?, points }` (points `{ x, y }` or `[x, y]`)
+//   - `{ type: 'inset', rect: { x, y, w|width, h|height }, round? }`
+//   - `{ type: 'circle', center: { x, y } | [x, y], radius }`
+//   - `{ type: 'ellipse', center, radiusX, radiusY }`
+// `scale` multiplies every coordinate (CSS px -> framebuffer px, matching
+// the region/radius scaling in backdrop-blur-pass.mjs). Points are kept in
+// absolute page coordinates so the shader can test them against the
+// fragment's page position directly. Unsupported shapes and non-finite
+// geometry fail closed (TypeError / RangeError); the backed-shapes list in
+// `backdropFilterPassPlan` documents what is actually composited.
+// `options.offsetX/offsetY` (CSS px, subtracted before scaling; M769 P2-1)
+// shifts layout-space geometry into the screen frame the shader tests
+// against (the plan's scroll-subtracted region frame).
+export function normalizeBackdropMask(mask, scale = 1, options = {}) {
+  if (mask === undefined || mask === null) return null;
+  if (typeof mask !== 'object' || Array.isArray(mask)) {
+    throw new TypeError('normalizeBackdropMask: expected a resolved clip shape object ({ type, ... }) or null');
+  }
+  const s = Number(scale);
+  if (!Number.isFinite(s) || s <= 0) {
+    throw new RangeError(`normalizeBackdropMask: scale must be a positive finite number, got ${String(scale)}`);
+  }
+  const offsetX = options && options.offsetX !== undefined && options.offsetX !== null ? Number(options.offsetX) : 0;
+  const offsetY = options && options.offsetY !== undefined && options.offsetY !== null ? Number(options.offsetY) : 0;
+  if (!Number.isFinite(offsetX) || !Number.isFinite(offsetY)) {
+    throw new RangeError(`normalizeBackdropMask: offsetX/offsetY must be finite, got ${String(options.offsetX)}/${String(options.offsetY)}`);
+  }
+  const centerOf = (center, label) => {
+    if (Array.isArray(center) || ArrayBuffer.isView(center)) {
+      if (center.length < 2) throw new RangeError(`normalizeBackdropMask: ${label} needs 2 entries`);
+      return [
+        (maskFiniteNumber(center[0], `${label}.x`) - offsetX) * s,
+        (maskFiniteNumber(center[1], `${label}.y`) - offsetY) * s,
+      ];
+    }
+    if (center && typeof center === 'object') {
+      const cx = center.x !== undefined ? center.x : center.left;
+      const cy = center.y !== undefined ? center.y : center.top;
+      if (cx === undefined || cy === undefined) {
+        throw new TypeError(`normalizeBackdropMask: ${label} requires x and y`);
+      }
+      return [
+        (maskFiniteNumber(cx, `${label}.x`) - offsetX) * s,
+        (maskFiniteNumber(cy, `${label}.y`) - offsetY) * s,
+      ];
+    }
+    throw new TypeError(`normalizeBackdropMask: ${label} must be { x, y } or [x, y]`);
+  };
+  const type = typeof mask.type === 'string' ? mask.type : '';
+  if (type === 'polygon') {
+    const rawPoints = mask.points;
+    if (!Array.isArray(rawPoints) && !ArrayBuffer.isView(rawPoints)) {
+      throw new TypeError('normalizeBackdropMask: polygon points must be an array');
+    }
+    if (rawPoints.length < 3) {
+      throw new RangeError(`normalizeBackdropMask: polygon needs at least 3 points, got ${rawPoints.length}`);
+    }
+    if (rawPoints.length > MAX_MASK_POINTS) {
+      throw new RangeError(`normalizeBackdropMask: polygon has ${rawPoints.length} points, exceeding the ${MAX_MASK_POINTS} point shader bound`);
+    }
+    if (mask.fillRule !== undefined && mask.fillRule !== null
+      && mask.fillRule !== 'evenodd' && mask.fillRule !== 'nonzero') {
+      throw new TypeError(`normalizeBackdropMask: polygon fillRule must be 'evenodd' or 'nonzero', got ${String(mask.fillRule)}`);
+    }
+    const fillRule = mask.fillRule === 'evenodd' ? 'evenodd' : 'nonzero';
+    const points = Array.from(rawPoints, (point, i) => {
+      if (Array.isArray(point) || ArrayBuffer.isView(point)) {
+        if (point.length < 2) throw new RangeError(`normalizeBackdropMask: polygon point ${i} needs 2 entries`);
+        return [
+          (maskFiniteNumber(point[0], `polygon point ${i}.x`) - offsetX) * s,
+          (maskFiniteNumber(point[1], `polygon point ${i}.y`) - offsetY) * s,
+        ];
+      }
+      if (point && typeof point === 'object') {
+        const px = point.x !== undefined ? point.x : point.left;
+        const py = point.y !== undefined ? point.y : point.top;
+        if (px === undefined || py === undefined) {
+          throw new TypeError(`normalizeBackdropMask: polygon point ${i} requires x and y`);
+        }
+        return [
+          (maskFiniteNumber(px, `polygon point ${i}.x`) - offsetX) * s,
+          (maskFiniteNumber(py, `polygon point ${i}.y`) - offsetY) * s,
+        ];
+      }
+      throw new TypeError(`normalizeBackdropMask: polygon point ${i} must be { x, y } or [x, y]`);
+    });
+    return { type: 'polygon', fillRule, points };
+  }
+  if (type === 'inset') {
+    const rect = mask.rect;
+    let rx;
+    let ry;
+    let rw;
+    let rh;
+    if (Array.isArray(rect) || ArrayBuffer.isView(rect)) {
+      if (rect.length < 4) throw new RangeError('normalizeBackdropMask: inset rect array needs 4 entries [x, y, width, height]');
+      [rx, ry, rw, rh] = [rect[0], rect[1], rect[2], rect[3]];
+    } else if (rect && typeof rect === 'object') {
+      rw = rect.width !== undefined ? rect.width : rect.w;
+      rh = rect.height !== undefined ? rect.height : rect.h;
+      rx = rect.x !== undefined ? rect.x : rect.left;
+      ry = rect.y !== undefined ? rect.y : rect.top;
+    } else {
+      throw new TypeError('normalizeBackdropMask: inset rect must be an object or [x, y, width, height]');
+    }
+    if (rx === undefined || ry === undefined || rw === undefined || rh === undefined) {
+      throw new TypeError('normalizeBackdropMask: inset rect requires x, y, width, height');
+    }
+    const x = (maskFiniteNumber(rx, 'inset rect.x') - offsetX) * s;
+    const y = (maskFiniteNumber(ry, 'inset rect.y') - offsetY) * s;
+    const w = maskFiniteNumber(rw, 'inset rect.width') * s;
+    const h = maskFiniteNumber(rh, 'inset rect.height') * s;
+    if (w < 0 || h < 0) throw new RangeError('normalizeBackdropMask: inset rect width/height must be >= 0');
+    // Normalize radii at CSS scale first, then scale the result (M769 P2-3:
+    // number/array/object forms previously passed raw CSS values against the
+    // already-scaled rect, halving corners at scale > 1). normalizeRadii's
+    // min(w, h)/2 cap at each scale gives the same clamped result.
+    const scaledRadii = (value) => normalizeRadii(value, w / s, h / s).map((v) => v * s);
+    const isQuad = (v) => (Array.isArray(v) || ArrayBuffer.isView(v)) && v.length === 4;
+    let round = null;
+    if (mask.round !== undefined && mask.round !== null) {
+      const roundValue = mask.round;
+      if (typeof roundValue === 'number' || Array.isArray(roundValue) || ArrayBuffer.isView(roundValue)) {
+        round = { radii: scaledRadii(roundValue), verticalRadii: null };
+      } else if (typeof roundValue === 'object') {
+        const horizontal = roundValue.horizontal;
+        const vertical = roundValue.vertical;
+        const hasHorizontal = horizontal !== undefined && horizontal !== null;
+        const hasVertical = vertical !== undefined && vertical !== null;
+        if (hasHorizontal || hasVertical) {
+          // Real resolver record: `{ horizontal: [x4], vertical: [x4] | null }`
+          // (air-assembly/clip-path.mjs resolveInset). Either quad may be
+          // absent/null (then it mirrors the other); the resolver always
+          // emits horizontal, but a vertical-only record must not throw.
+          if (hasHorizontal && !isQuad(horizontal)) {
+            throw new RangeError('normalizeBackdropMask: inset round.horizontal must have exactly 4 entries');
+          }
+          if (hasVertical && !isQuad(vertical)) {
+            throw new RangeError('normalizeBackdropMask: inset round.vertical must have exactly 4 entries');
+          }
+          const horiz = hasHorizontal
+            ? Array.from(horizontal, (v, i) => maskFiniteNumber(v, `inset round.horizontal[${i}]`))
+            : Array.from(vertical, (v, i) => maskFiniteNumber(v, `inset round.vertical[${i}]`));
+          const vert = hasVertical
+            ? Array.from(vertical, (v, i) => maskFiniteNumber(v, `inset round.vertical[${i}]`))
+            : horiz.slice();
+          const maxRx = Math.max(0, w / 2);
+          const maxRy = Math.max(0, h / 2);
+          const radii = horiz.map((v) => Math.min(maxRx, Math.max(0, v * s)));
+          const verticalRadii = vert.map((v) => Math.min(maxRy, Math.max(0, v * s)));
+          const uniform = radii.every((v, i) => v === verticalRadii[i]);
+          round = { radii, verticalRadii: uniform ? null : verticalRadii };
+        } else if (roundValue.verticalRadii !== undefined && roundValue.verticalRadii !== null) {
+          // Already-normalized record (pass-through): keep both quads.
+          const src = roundValue.verticalRadii;
+          const isQ = (v) => (Array.isArray(v) || ArrayBuffer.isView(v)) && v.length === 4;
+          if (!isQ(src)) {
+            throw new RangeError('normalizeBackdropMask: inset round.verticalRadii must have exactly 4 entries');
+          }
+          const vert = Array.from(src, (v, i) => maskFiniteNumber(v, `inset round.verticalRadii[${i}]`));
+          const horiz = roundValue.radii !== undefined && roundValue.radii !== null && isQ(roundValue.radii)
+            ? Array.from(roundValue.radii, (v, i) => maskFiniteNumber(v, `inset round.radii[${i}]`))
+            : vert.slice();
+          const maxRx = Math.max(0, w / 2);
+          const maxRy = Math.max(0, h / 2);
+          const radiiN = horiz.map((v) => Math.min(maxRx, Math.max(0, v * s)));
+          const verticalN = vert.map((v) => Math.min(maxRy, Math.max(0, v * s)));
+          const uniformN = radiiN.every((v, i) => v === verticalN[i]);
+          round = { radii: radiiN, verticalRadii: uniformN ? null : verticalN };
+        } else if (roundValue.radii !== undefined || roundValue.radius !== undefined) {
+          round = { radii: scaledRadii(roundValue.radii !== undefined ? roundValue.radii : roundValue.radius), verticalRadii: null };
+        } else {
+          throw new TypeError('normalizeBackdropMask: inset round must declare horizontal radii or a radius');
+        }
+      } else {
+        throw new TypeError('normalizeBackdropMask: inset round must be a number, array, or object');
+      }
+    }
+    return { type: 'inset', rect: [x, y, w, h], round };
+  }
+  if (type === 'circle') {
+    const center = centerOf(mask.center, 'circle center');
+    const radius = maskFiniteNumber(mask.radius, 'circle radius') * s;
+    if (radius < 0) throw new RangeError('normalizeBackdropMask: circle radius must be >= 0');
+    return { type: 'circle', center, radius };
+  }
+  if (type === 'ellipse') {
+    const center = centerOf(mask.center, 'ellipse center');
+    const radiusX = maskFiniteNumber(mask.radiusX, 'ellipse radiusX') * s;
+    const radiusY = maskFiniteNumber(mask.radiusY, 'ellipse radiusY') * s;
+    if (radiusX < 0 || radiusY < 0) {
+      throw new RangeError('normalizeBackdropMask: ellipse radii must be >= 0');
+    }
+    return { type: 'ellipse', center, radiusX, radiusY };
+  }
+  throw new TypeError(`normalizeBackdropMask: unsupported mask shape type '${String(mask.type)}'`);
+}
+
+// JS reference coverage for a normalized backdrop mask at a page point
+// (absolute layout px, y down). Mirrors BACKDROP_COMPOSITE_FRAGMENT: inside
+// -> 1, outside -> 0, with a smooth 1px anti-aliased band at the boundary.
+// Polygons use the even-odd / nonzero winding rule selected by `fillRule`
+// (ray casting to +x); circles/ellipses use the normalized implicit form;
+// insets use the rounded-box SDF (sharp rect when no round radii).
+function maskSignedDistance(mask, x, y) {
+  if (mask.type === 'polygon') {
+    const points = mask.points;
+    let inside = false;
+    let winding = 0;
+    let minDist = Infinity;
+    for (let i = 0, j = points.length - 1; i < points.length; j = i, i += 1) {
+      const [xi, yi] = points[i];
+      const [xj, yj] = points[j];
+      // Distance to segment (j -> i) for the AA band width.
+      const dx = xi - xj;
+      const dy = yi - yj;
+      const len2 = dx * dx + dy * dy;
+      let t = len2 > 0 ? ((x - xj) * dx + (y - yj) * dy) / len2 : 0;
+      t = t < 0 ? 0 : t > 1 ? 1 : t;
+      const dist = Math.hypot(x - (xj + t * dx), y - (yj + t * dy));
+      if (dist < minDist) minDist = dist;
+      if (mask.fillRule === 'evenodd') {
+        if ((yi > y) !== (yj > y) && x < ((xj - xi) * (y - yi)) / (yj - yi) + xi) inside = !inside;
+      } else {
+        // Winding sign of edge j->i at the point (2D cross product).
+        const cross = (x - xj) * (yi - yj) - (y - yj) * (xi - xj);
+        if (yi <= y) {
+          if (yj > y && cross > 0) winding += 1;
+        } else if (yj <= y && cross < 0) {
+          winding -= 1;
+        }
+      }
+    }
+    if (mask.fillRule === 'evenodd') return inside ? -minDist : minDist;
+    return winding !== 0 ? -minDist : minDist;
+  }
+  if (mask.type === 'circle') {
+    const [cx, cy] = mask.center;
+    return Math.hypot(x - cx, y - cy) - mask.radius;
+  }
+  if (mask.type === 'ellipse') {
+    const [cx, cy] = mask.center;
+    const rx = mask.radiusX;
+    const ry = mask.radiusY;
+    // Degenerate (zero-radius) ellipse paints nothing: distance is large
+    // everywhere including the exact center, so coverage clamps to 0.
+    if (rx <= 0 || ry <= 0) return 1e9;
+    // Normalized implicit distance scaled to px; exact on the axes.
+    return (Math.hypot((x - cx) / rx, (y - cy) / ry) - 1) * Math.min(rx, ry);
+  }
+  // inset: rounded-box SDF in page coordinates. Elliptical corners
+  // (`verticalRadii` non-uniform) use the corner-quadrant implicit form
+  // mirrored to GLSL; uniform corners keep the circular rounded-box SDF.
+  const [rx, ry, w, h] = mask.rect;
+  const radii = mask.round ? mask.round.radii : [0, 0, 0, 0];
+  const verticalRadii = mask.round ? mask.round.verticalRadii : null;
+  const localX = x - rx;
+  const localY = y - ry;
+  if (verticalRadii) {
+    // Outside the rect fast path (exact rect SDF, no corner rounding).
+    if (localX < 0 || localY < 0 || localX > w || localY > h) {
+      const dx = Math.max(-localX, 0, localX - w);
+      const dy = Math.max(-localY, 0, localY - h);
+      return Math.hypot(dx, dy);
+    }
+    let crx = radii[0] || 0;
+    let cry = verticalRadii[0] || 0;
+    if (localX > w - crx && localY < cry) { crx = radii[1] || 0; cry = verticalRadii[1] || 0; }
+    else if (localX > w - crx && localY >= h - cry) { crx = radii[2] || 0; cry = verticalRadii[2] || 0; }
+    else if (localX <= crx && localY >= h - cry) { crx = radii[3] || 0; cry = verticalRadii[3] || 0; }
+    if (crx > 0 && cry > 0) {
+      const inCornerX = localX <= crx || localX >= w - crx;
+      const inCornerY = localY <= cry || localY >= h - cry;
+      if (inCornerX && inCornerY) {
+        const cxp = localX <= crx ? crx : w - crx;
+        const cyp = localY <= cry ? cry : h - cry;
+        const q = Math.hypot((localX - cxp) / crx, (localY - cyp) / cry);
+        if (q > 1) return (q - 1) * Math.min(crx, cry);
+        // Inside the cut: negative distance to the corner arc.
+        return -Math.min(crx - Math.abs(localX - cxp), cry - Math.abs(localY - cyp), (1 - q) * Math.min(crx, cry));
+      }
+    }
+    const dx = Math.max(-localX, 0, localX - w);
+    const dy = Math.max(-localY, 0, localY - h);
+    const insideDist = Math.min(localX, localY, w - localX, h - localY);
+    return dx > 0 || dy > 0 ? Math.hypot(dx, dy) : -insideDist;
+  }
+  let r = radii[0] || 0;
+  if (localX > w - r && localY < r) r = radii[1] || 0;
+  else if (localX > w - r && localY >= h - r) r = radii[2] || 0;
+  else if (localX <= r && localY >= h - r) r = radii[3] || 0;
+  const halfX = w / 2;
+  const halfY = h / 2;
+  const qx = Math.abs(localX - halfX) - (halfX - r);
+  const qy = Math.abs(localY - halfY) - (halfY - r);
+  return Math.hypot(Math.max(qx, 0), Math.max(qy, 0)) + Math.min(Math.max(qx, qy), 0) - r;
+}
+
+// `mask` must be CSS-px geometry (layout coords); it is re-normalized at
+// scale 1 (plus `options.offsetX/offsetY` in the same units) before testing,
+// so an already-scaled normalized mask must not be passed here.
+export function computeBackdropMaskCoverage(mask, x, y, options = {}) {
+  if (mask === undefined || mask === null) return 1;
+  const px = Number(x);
+  const py = Number(y);
+  if (!Number.isFinite(px) || !Number.isFinite(py)) {
+    throw new RangeError('computeBackdropMaskCoverage: x/y must be finite numbers');
+  }
+  const normalized = normalizeBackdropMask(mask, 1, options);
+  const d = maskSignedDistance(normalized, px, py);
+  return clamp01(0.5 - d);
+}
+
 // Direct-plan helpers (backdropFilterPassPlan / runBackdropPass) use the same accepted
 // algorithm names as createBackdropBlurPass, but fail closed instead of silently defaulting.
 function resolvePlanAlgorithm(value) {
@@ -343,6 +669,7 @@ export function computeBackdropComposite({
 export function backdropFilterPassPlan({
   rect,
   radius = 0,
+  mask,
   blurPx = 0,
   viewportWidth,
   viewportHeight,
@@ -364,6 +691,12 @@ export function backdropFilterPassPlan({
     throw new RangeError(`backdropFilterPassPlan: blurPx must be >= 0, got ${String(blurPx)}`);
   }
   const algo = resolvePlanAlgorithm(algorithm);
+  // Clip mask geometry (M769): normalized here so invalid shapes fail before
+  // any GL work. `mask` coordinates are already in the same page-pixel frame
+  // as `rect` (the caller applies scale/dpr); they are NOT clamped to the
+  // viewport here because valid mask shapes routinely extend past the
+  // element rect (negative inset offsets, polygons through corners).
+  const normalizedMask = normalizeBackdropMask(mask);
 
   const clampedRect = [
     Math.max(0, Math.min(vw, rx)),
@@ -496,6 +829,11 @@ export function backdropFilterPassPlan({
     windowUvClamp,
     sourceUvRect,
     compositeUvRect: sourceUvRect,
+    // M769: normalized mask geometry carried on the plan so the composite
+    // step (and JS reference tests) can mask by polygon/circle/ellipse/inset
+    // instead of only the rounded-rect radii.
+    mask: normalizedMask,
+    maskType: normalizedMask ? normalizedMask.type : 'rounded-rect',
     passes,
     downPasses,
     upPasses,
@@ -617,6 +955,16 @@ uniform vec4 u_window;
 uniform vec4 u_radius;
 uniform vec4 u_tintColor;
 uniform float u_opacity;
+// M769 clip-mask uniforms. u_maskType: 0 = rounded-rect (plain radii),
+// 1 = polygon, 2 = inset (rounded), 3 = circle, 4 = ellipse. All geometry is
+// in page pixels (top-left origin), matching u_rect/u_window.
+uniform int u_maskType;
+uniform vec4 u_maskData;      // circle: (cx, cy, radius, 0); ellipse: (cx, cy, radiusX, radiusY); inset: (x, y, w, h)
+uniform vec4 u_maskRadii;     // inset horizontal (x) corner radii; unused otherwise
+uniform vec4 u_maskVerticalRadii; // inset vertical (y) corner radii; zero = mirror u_maskRadii
+uniform int u_maskFillRule;   // polygon: 0 = nonzero, 1 = evenodd
+uniform int u_maskPointCount;
+uniform vec2 u_maskPoints[64];
 out vec4 outColor;
 
 float roundedBoxSdf(vec2 p, vec2 halfSize, float r) {
@@ -624,20 +972,107 @@ float roundedBoxSdf(vec2 p, vec2 halfSize, float r) {
   return length(max(q, 0.0)) + min(max(q.x, q.y), 0.0) - r;
 }
 
-float cornerRadiusFor(vec2 localPos, vec2 size) {
-  float r = u_radius.x;
-  if (localPos.x > size.x - r && localPos.y < r) r = u_radius.y;
-  else if (localPos.x > size.x - r && localPos.y >= size.y - r) r = u_radius.z;
-  else if (localPos.x <= r && localPos.y >= size.y - r) r = u_radius.w;
+float cornerRadiusFor(vec2 localPos, vec2 size, vec4 radii) {
+  float r = radii.x;
+  if (localPos.x > size.x - r && localPos.y < r) r = radii.y;
+  else if (localPos.x > size.x - r && localPos.y >= size.y - r) r = radii.z;
+  else if (localPos.x <= r && localPos.y >= size.y - r) r = radii.w;
   return r;
+}
+
+float segmentDistance(vec2 p, vec2 a, vec2 b) {
+  vec2 ab = b - a;
+  float len2 = dot(ab, ab);
+  float t = len2 > 0.0 ? clamp(dot(p - a, ab) / len2, 0.0, 1.0) : 0.0;
+  return length(p - (a + ab * t));
+}
+
+// Signed distance to the mask shape (negative inside). For polygons this is
+// min edge distance signed by the winding / even-odd inside test, so the AA
+// band clamp(0.5 - d) behaves like the rounded-rect SDF band.
+float maskSignedDistance(vec2 p) {
+  if (u_maskType == 1) {
+    if (u_maskPointCount < 3) return 1e9;
+    bool inside = false;
+    int winding = 0;
+    float minDist = 1e9;
+    vec2 prev = u_maskPoints[u_maskPointCount - 1];
+    for (int i = 0; i < 64; i++) {
+      if (i >= u_maskPointCount) break;
+      vec2 cur = u_maskPoints[i];
+      minDist = min(minDist, segmentDistance(p, prev, cur));
+      if (u_maskFillRule == 1) {
+        if ((prev.y > p.y) != (cur.y > p.y)
+            && p.x < (cur.x - prev.x) * (p.y - prev.y) / (cur.y - prev.y) + prev.x) {
+          inside = !inside;
+        }
+      } else {
+        float cross = (p.x - prev.x) * (cur.y - prev.y) - (p.y - prev.y) * (cur.x - prev.x);
+        if (prev.y <= p.y) {
+          if (cur.y > p.y && cross > 0.0) winding += 1;
+        } else if (cur.y <= p.y && cross < 0.0) {
+          winding -= 1;
+        }
+      }
+      prev = cur;
+    }
+    bool contains = u_maskFillRule == 1 ? inside : (winding != 0);
+    return contains ? -minDist : minDist;
+  }
+  if (u_maskType == 2) {
+    vec2 localPos = p - u_maskData.xy;
+    vec2 size = u_maskData.zw;
+    bool elliptical = u_maskVerticalRadii.x != u_maskRadii.x
+      || u_maskVerticalRadii.y != u_maskRadii.y
+      || u_maskVerticalRadii.z != u_maskRadii.z
+      || u_maskVerticalRadii.w != u_maskRadii.w;
+    if (!elliptical) {
+      float r = cornerRadiusFor(localPos, size, u_maskRadii);
+      return roundedBoxSdf(localPos - size * 0.5, size * 0.5, r);
+    }
+    if (localPos.x < 0.0 || localPos.y < 0.0 || localPos.x > size.x || localPos.y > size.y) {
+      vec2 dOut = max(max(-localPos, localPos - size), vec2(0.0));
+      return length(dOut);
+    }
+    vec2 cr = vec2(u_maskRadii.x, u_maskVerticalRadii.x);
+    if (localPos.x > size.x - cr.x && localPos.y < cr.y) cr = vec2(u_maskRadii.y, u_maskVerticalRadii.y);
+    else if (localPos.x > size.x - cr.x && localPos.y >= size.y - cr.y) cr = vec2(u_maskRadii.z, u_maskVerticalRadii.z);
+    else if (localPos.x <= cr.x && localPos.y >= size.y - cr.y) cr = vec2(u_maskRadii.w, u_maskVerticalRadii.w);
+    if (cr.x > 0.0 && cr.y > 0.0) {
+      bool inCornerX = localPos.x <= cr.x || localPos.x >= size.x - cr.x;
+      bool inCornerY = localPos.y <= cr.y || localPos.y >= size.y - cr.y;
+      if (inCornerX && inCornerY) {
+        vec2 cp = vec2(localPos.x <= cr.x ? cr.x : size.x - cr.x,
+                       localPos.y <= cr.y ? cr.y : size.y - cr.y);
+        float q = length((localPos - cp) / cr);
+        if (q > 1.0) return (q - 1.0) * min(cr.x, cr.y);
+        return -min(min(cr.x - abs(localPos.x - cp.x), cr.y - abs(localPos.y - cp.y)),
+                    (1.0 - q) * min(cr.x, cr.y));
+      }
+    }
+    vec2 dOut = max(max(-localPos, localPos - size), vec2(0.0));
+    float insideDist = min(min(localPos.x, localPos.y), min(size.x - localPos.x, size.y - localPos.y));
+    return (dOut.x > 0.0 || dOut.y > 0.0) ? length(dOut) : -insideDist;
+  }
+  if (u_maskType == 3) {
+    return length(p - u_maskData.xy) - u_maskData.z;
+  }
+  if (u_maskType == 4) {
+    vec2 radii = u_maskData.zw;
+    if (radii.x <= 0.0 || radii.y <= 0.0) return 1e9;
+    vec2 q = (p - u_maskData.xy) / radii;
+    return (length(q) - 1.0) * min(radii.x, radii.y);
+  }
+  vec2 localPos = p - u_rect.xy;
+  float r = cornerRadiusFor(localPos, u_rect.zw, u_radius);
+  return roundedBoxSdf(localPos - u_rect.zw * 0.5, u_rect.zw * 0.5, r);
 }
 
 void main() {
   vec2 frag = vec2(u_quadRect.x + v_uv.x * u_quadRect.z, u_quadRect.y + (1.0 - v_uv.y) * u_quadRect.w);
   vec2 localPos = frag - u_rect.xy;
   if (localPos.x < 0.0 || localPos.y < 0.0 || localPos.x > u_rect.z || localPos.y > u_rect.w) discard;
-  float r = cornerRadiusFor(localPos, u_rect.zw);
-  float d = roundedBoxSdf(localPos - u_rect.zw * 0.5, u_rect.zw * 0.5, r);
+  float d = maskSignedDistance(frag);
   float coverage = clamp(0.5 - d, 0.0, 1.0);
   float k = coverage * u_opacity;
   if (k <= 0.0) discard;
@@ -859,6 +1294,12 @@ function setUniform1i(gl, programs, key, name, v) {
   if (loc !== null && loc !== undefined) gl.uniform1i(loc, v);
 }
 
+function setUniform2fv(gl, programs, key, name, v) {
+  if (!programs || typeof gl.uniform2fv !== 'function') return;
+  const loc = uniformLoc(gl, programs, key, name);
+  if (loc !== null && loc !== undefined) gl.uniform2fv(loc, v);
+}
+
 function setUniform1fv(gl, programs, key, name, v) {
   if (!programs || typeof gl.uniform1fv !== 'function') return;
   const loc = uniformLoc(gl, programs, key, name);
@@ -1050,6 +1491,7 @@ export function runBackdropPass(options = {}) {
   const plan = backdropFilterPassPlan({
     rect: region,
     radius,
+    mask: options.mask,
     blurPx,
     viewportWidth,
     viewportHeight,
@@ -1415,6 +1857,53 @@ export function runBackdropPass(options = {}) {
     setUniform4f(gl, programs, 'composite', 'u_radius', plan.radii);
     setUniform4f(gl, programs, 'composite', 'u_tintColor', result.tintColor);
     setUniform1f(gl, programs, 'composite', 'u_opacity', opacity);
+    // M769 clip-mask uniforms (rounded-rect default: type 0 + zeroed data keeps
+    // the pre-existing composite behavior byte-identical). Polygon points are
+    // uploaded as a flat Float32Array of [x0, y0, x1, y1, ...] page coords.
+    {
+      const mask = plan.mask || null;
+      const maskType = plan.maskType === 'polygon' ? 1
+        : plan.maskType === 'inset' ? 2
+          : plan.maskType === 'circle' ? 3
+            : plan.maskType === 'ellipse' ? 4 : 0;
+      let maskData = [0, 0, 0, 0];
+      let maskRadii = [0, 0, 0, 0];
+      let maskVerticalRadii = [0, 0, 0, 0];
+      let maskFillRule = 0;
+      let maskPointCount = 0;
+      if (maskType === 1 && mask) {
+        maskFillRule = mask.fillRule === 'evenodd' ? 1 : 0;
+        maskPointCount = mask.points.length;
+        const flat = new Float32Array(maskPointCount * 2);
+        for (let i = 0; i < maskPointCount; i += 1) {
+          flat[i * 2] = mask.points[i][0];
+          flat[i * 2 + 1] = mask.points[i][1];
+        }
+        setUniform2fv(gl, programs, 'composite', 'u_maskPoints', flat);
+      } else if (maskType === 2 && mask) {
+        maskData = mask.rect.slice();
+        maskRadii = mask.round ? mask.round.radii.slice() : [0, 0, 0, 0];
+        // Elliptical corners: upload the vertical quad; uniform corners leave
+        // zeros and the shader mirrors u_maskRadii (compare detects it).
+        if (mask.round && mask.round.verticalRadii) {
+          maskVerticalRadii = mask.round.verticalRadii.slice();
+        } else {
+          maskVerticalRadii = maskRadii.slice();
+        }
+      } else if (maskType === 3 && mask) {
+        maskData = [mask.center[0], mask.center[1], mask.radius, 0];
+      } else if (maskType === 4 && mask) {
+        maskData = [mask.center[0], mask.center[1], mask.radiusX, mask.radiusY];
+      }
+      setUniform1i(gl, programs, 'composite', 'u_maskType', maskType);
+      setUniform4f(gl, programs, 'composite', 'u_maskData', maskData);
+      setUniform4f(gl, programs, 'composite', 'u_maskRadii', maskRadii);
+      setUniform4f(gl, programs, 'composite', 'u_maskVerticalRadii', maskVerticalRadii);
+      setUniform1i(gl, programs, 'composite', 'u_maskFillRule', maskFillRule);
+      setUniform1i(gl, programs, 'composite', 'u_maskPointCount', maskPointCount);
+      result.mask = mask;
+      result.maskType = plan.maskType;
+    }
     drawQuad(gl, state);
     result.passCount += 1;
     result.passes.push({

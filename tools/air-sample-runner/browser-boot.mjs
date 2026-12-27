@@ -33,7 +33,10 @@
  * and `Request` are re-anchored at the game base URL so relative game asset URLs resolve under
  * `/game/<id>/` instead of the real runner page URL (`/runner`), while `fetch(request)` keeps
  * the Request as the fetch input so method/headers/body/credentials are preserved. Timers and
- * DOM remain exclusively virtual. Each script element gets its own function scope (top-level
+ * DOM remain exclusively virtual. `ResizeObserver` is wrapped virtual-safe (M762): the injected
+ * native observer brand-rejects air-vnode virtual elements, so `observe` tries the native
+ * observer first and falls back to a virtual subscription (one asynchronous initial entry)
+ * instead of aborting the game script at boot. Each script element gets its own function scope (top-level
  * `var`/`let` do not leak between script elements the way a classic browser would share them);
  * bundled single-file games are unaffected.
  *
@@ -287,6 +290,237 @@ export function createBaseResolvingRequest(RequestCtor, baseUrl) {
 }
 
 /**
+ * Wrap a ResizeObserver constructor so observing a non-native (air-vnode virtual) element never
+ * aborts game boot (M762; M755 fruit-ninja in real Chrome). A native observer brand-rejects
+ * virtual elements — `observe(app)` throws a TypeError before paint — so the wrapper:
+ *   - forwards native-element observes to a lazily created native observer with the caller's
+ *     callback (entries pass through untouched), unobserving a never-natively-observed target
+ *     as a no-op and disconnecting the native observer when nothing native remains;
+ *   - subscribes virtual elements virtually: one asynchronous initial entry built from the
+ *     element's current rect (matching Chrome's first-report contract), then size changes are
+ *     polled on `options.onFrame` (`requestAnimationFrame` by default) and reported when the
+ *     content size changes — mirroring the shim's observe-once behavior without throwing;
+ *   - catches a native `observe` rejection and re-subscribes that target virtually, so even a
+ *     native-looking target the host realm rejects cannot kill the script.
+ * Options: `onFrame(cb)` frame hook (default: ambient
+ * `requestAnimationFrame` when present, else a `setTimeout` fallback), `scheduleMicrotask(fn)`
+ * (default `queueMicrotask` when present), `maxVirtualTargets` (cap on virtual polling fan-out,
+ * default 64; excess virtual observes subscribe silently and never report). Returns `null` when
+ * there is no native constructor to wrap and no virtual subscription is possible — callers treat
+ * that as "ResizeObserver unavailable", matching the pre-shim behavior.
+ *
+ * Why not a pure virtual-only ResizeObserver? `createBrowserHost.onResize` observes the real
+ * screen canvas through `env.ResizeObserver`; routing that through a purely virtual shim would
+ * silently degrade host resize to window-resize. The hybrid wrapper keeps real elements native.
+ */
+export function createVirtualSafeResizeObserver(NativeResizeObserver, options = {}) {
+  const opts = isObjectLike(options) ? options : {};
+  const scheduleMicrotask = typeof opts.scheduleMicrotask === 'function' ? opts.scheduleMicrotask
+    : (typeof queueMicrotask === 'function' ? (fn) => queueMicrotask(fn) : (fn) => { Promise.resolve().then(fn); });
+  const onFrame = typeof opts.onFrame === 'function' ? opts.onFrame
+    : (typeof requestAnimationFrame === 'function'
+      ? (cb) => requestAnimationFrame(cb)
+      : (cb) => setTimeout(cb, 16));
+  const maxVirtualTargets = Number.isInteger(opts.maxVirtualTargets) && opts.maxVirtualTargets >= 1
+    ? opts.maxVirtualTargets
+    : 64;
+
+  const hasNative = typeof NativeResizeObserver === 'function';
+  if (!hasNative && opts.virtualOnly !== true) return null;
+
+  const isNativeElement = (target) => {
+    if (!isObjectLike(target) || !hasNative) return false;
+    // A virtual (air-vnode) element advertises itself with a numeric nodeType and a layout
+    // surface; a real Element of the ambient realm also does. Prefer the realm check when the
+    // ambient Element constructor is reachable: a virtual element is never an instance of it.
+    try {
+      const ElementCtor = typeof Element !== 'undefined' ? Element : null;
+      if (ElementCtor && target instanceof ElementCtor) {
+        // Still virtual-shaped (nodeType + ownerDocument mismatch)? Trust instanceof.
+        return true;
+      }
+      if (ElementCtor) return false;
+    } catch {
+      // Fall through to the shape probes below.
+    }
+    return typeof target.nodeType === 'number' && typeof target.getBoundingClientRect === 'function'
+      && !('__isVirtualElementForResizeObserver' in target);
+  };
+
+  function virtualRectOf(target) {
+    let width = 0;
+    let height = 0;
+    try {
+      if (target && typeof target.getBoundingClientRect === 'function') {
+        const rect = target.getBoundingClientRect();
+        if (rect && typeof rect === 'object') {
+          width = Number(rect.width) || 0;
+          height = Number(rect.height) || 0;
+        }
+      }
+    } catch {
+      // Keep the zero rect.
+    }
+    if (!(width > 0) || !(height > 0)) {
+      const cw = Number(target && target.clientWidth) || 0;
+      const ch = Number(target && target.clientHeight) || 0;
+      if (cw > 0) width = cw;
+      if (ch > 0) height = ch;
+    }
+    return { width, height };
+  }
+
+  function virtualEntry(target, size) {
+    const contentRect = {
+      x: 0, y: 0, top: 0, left: 0, right: size.width, bottom: size.height,
+      width: size.width, height: size.height,
+    };
+    const box = [{ inlineSize: size.width, blockSize: size.height }];
+    return {
+      target,
+      contentRect,
+      contentBoxSize: box,
+      borderBoxSize: [{ inlineSize: size.width, blockSize: size.height }],
+      devicePixelContentBoxSize: box,
+    };
+  }
+
+  class VirtualSafeResizeObserver {
+    constructor(callback) {
+      if (typeof callback !== 'function') {
+        throw new TypeError("Failed to construct 'ResizeObserver': parameter 1 is not of type 'Function'.");
+      }
+      this._callback = callback;
+      this._native = null;
+      this._nativeTargets = new Set();
+      this._virtualTargets = new Map(); // target -> { width, height } last reported size
+      this._virtualOverflow = new Set(); // subscribed virtually but never polled (cap)
+      this._frameHandle = null;
+      this._frameScheduled = false;
+      this._disconnected = false;
+    }
+
+    _ensureNative() {
+      if (this._native || !hasNative) return this._native;
+      this._native = new NativeResizeObserver((entries, observer) => {
+        if (this._disconnected) return;
+        this._callback(entries, this);
+      });
+      return this._native;
+    }
+
+    _scheduleInitial(target) {
+      scheduleMicrotask(() => {
+        if (this._disconnected || !this._virtualTargets.has(target)) return;
+        const size = virtualRectOf(target);
+        this._virtualTargets.set(target, size);
+        try {
+          this._callback([virtualEntry(target, size)], this);
+        } catch {
+          // A throwing game callback must not surface as an unhandled rejection on the
+          // runner page; boot/runtime error surfaces already record listener throws.
+        }
+        this._scheduleFramePoll();
+      });
+    }
+
+    _scheduleFramePoll() {
+      if (this._frameScheduled || this._disconnected || this._virtualTargets.size === 0) return;
+      this._frameScheduled = true;
+      const handle = onFrame(() => {
+        this._frameScheduled = false;
+        this._frameHandle = null;
+        if (this._disconnected) return;
+        const changed = [];
+        for (const target of Array.from(this._virtualTargets.keys())) {
+          const last = this._virtualTargets.get(target);
+          if (!last) continue;
+          const size = virtualRectOf(target);
+          if (size.width !== last.width || size.height !== last.height) {
+            this._virtualTargets.set(target, size);
+            changed.push(virtualEntry(target, size));
+          }
+        }
+        if (changed.length > 0 && !this._disconnected) {
+          try {
+            this._callback(changed, this);
+          } catch {
+            // Same rationale as the initial report.
+          }
+        }
+        if (!this._disconnected && this._virtualTargets.size > 0) this._scheduleFramePoll();
+      });
+      this._frameHandle = handle === undefined ? null : handle;
+    }
+
+    _subscribeVirtual(target) {
+      if (this._virtualTargets.has(target) || this._virtualOverflow.has(target)) return;
+      if (this._virtualTargets.size >= maxVirtualTargets) {
+        this._virtualOverflow.add(target);
+        return;
+      }
+      this._virtualTargets.set(target, virtualRectOf(target));
+      this._scheduleInitial(target);
+    }
+
+    observe(target, observeOptions) {
+      if (!isObjectLike(target)) {
+        throw new TypeError("Failed to execute 'observe' on 'ResizeObserver': parameter 1 is not of type 'Element'.");
+      }
+      this._disconnected = false;
+      if (this._nativeTargets.has(target) || this._virtualTargets.has(target) || this._virtualOverflow.has(target)) {
+        return;
+      }
+      if (hasNative && isNativeElement(target)) {
+        try {
+          const native = this._ensureNative();
+          native.observe(target, observeOptions);
+          this._nativeTargets.add(target);
+          return;
+        } catch {
+          // The host realm rejected a native-looking target: fall through to virtual.
+        }
+      }
+      this._subscribeVirtual(target);
+    }
+
+    unobserve(target) {
+      if (this._nativeTargets.has(target)) {
+        this._nativeTargets.delete(target);
+        if (this._native) {
+          try { this._native.unobserve(target); } catch { /* best-effort */ }
+        }
+        if (this._nativeTargets.size === 0 && this._native) {
+          try { this._native.disconnect(); } catch { /* best-effort */ }
+          this._native = null;
+        }
+        return;
+      }
+      this._virtualTargets.delete(target);
+      this._virtualOverflow.delete(target);
+    }
+
+    disconnect() {
+      this._disconnected = true;
+      this._nativeTargets.clear();
+      this._virtualTargets.clear();
+      this._virtualOverflow.clear();
+      if (this._native) {
+        try { this._native.disconnect(); } catch { /* best-effort */ }
+        this._native = null;
+      }
+    }
+  }
+
+  try {
+    Object.defineProperty(VirtualSafeResizeObserver, 'name', { value: 'ResizeObserver', configurable: true });
+  } catch {
+    // Keep the default class name when the constructor is not configurable.
+  }
+  return VirtualSafeResizeObserver;
+}
+
+/**
  * Resolve a server-relative path (e.g. `/fonts/manifest` or `/fonts/segoeui.ttf`) against the
  * origin of an absolute game base URL; relative base URLs or absolute targets pass through.
  */
@@ -447,7 +681,12 @@ export function createBrowserEnvFromPage(globals, baseUrl) {
     globalThis: g,
     performance: g.performance,
     FontFace: g.FontFace,
-    ResizeObserver: g.ResizeObserver,
+    // M762: keep the host's own canvas observation native (createBrowserHost.onResize),
+    // but a host that hands this env's observer to virtual elements gets the same
+    // virtual-safe fallback instead of a boot-aborting TypeError.
+    ResizeObserver: typeof g.ResizeObserver === 'function'
+      ? createVirtualSafeResizeObserver(g.ResizeObserver)
+      : g.ResizeObserver,
     Blob: g.Blob,
     location: g.location,
   };
@@ -575,6 +814,8 @@ export function evaluateGameScript(code, win, meta, options = {}) {
   let ambientFetch = null;
   let ambientRequest = null;
   let ambientRequestResolved = false;
+  let ambientResizeObserver = null;
+  let ambientResizeObserverResolved = false;
   const resolveGlobal = (name) => {
     if (FORCE_SELF_GLOBALS.includes(name)) return win;
     let present = false;
@@ -604,6 +845,16 @@ export function evaluateGameScript(code, win, meta, options = {}) {
         ambientRequest = ctor ? createBaseResolvingRequest(ctor, baseUrl) : null;
       }
       return ambientRequest === null ? undefined : ambientRequest;
+    }
+    if (name === 'ResizeObserver') {
+      // M762: the ambient native observer brand-rejects virtual elements; wrap it so a
+      // game's observe(virtualApp) subscribes virtually instead of aborting boot.
+      if (!ambientResizeObserverResolved) {
+        ambientResizeObserverResolved = true;
+        const ctor = typeof ambient.ResizeObserver === 'function' ? ambient.ResizeObserver : null;
+        ambientResizeObserver = ctor ? createVirtualSafeResizeObserver(ctor) : null;
+      }
+      return ambientResizeObserver === null ? undefined : ambientResizeObserver;
     }
     try {
       if (!(name in ambient)) return undefined;

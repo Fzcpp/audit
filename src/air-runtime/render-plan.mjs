@@ -37,6 +37,24 @@
  *     value outside this grammar invalidates the whole value and falls back to centered 50%/50%;
  *     array forms take the same token grammar and the `{ x, y }` form must name its own axis or
  *     the whole value also falls back to centered;
+ *   - Inline `<svg>` (M764): an element whose tag resolves to `svg` and that is not an
+ *     HTML-namespace impersonator (`_svgNamespace === false` or a non-SVG `namespaceURI`
+ *     disqualifies it, mirroring the air-svg registry) emits one `TEXTURE_QUAD` role `'svg'`
+ *     over its screen rect — same fields as IMG (`color [1,1,1,opacity]`, resource `uvRect`,
+ *     `clipRect`) — when the node -> registry-key bridge resolves the node to a key present
+ *     in `resourceMap`. The bridge is the optional `svgResourceOf(node)` input (also
+ *     `getSvgResource`, a registry-shaped `svgRegistry` input, or a `svgResourceOf` function
+ *     stamped on the live `resourceMap` by boot); it returns the registry key string, an
+ *     entry `{ key }`, or a resource carrying `src`. The resource is consumed exactly like
+ *     IMG (boot stamps `textureRef`/`page` onto the shared resource object; the registry
+ *     resource shape is `{ image, width, height, naturalWidth, naturalHeight, src,
+ *     resourceId, textureRef?, page? }`). `plan.images` mirrors
+ *     `{ nodeId, itemIndex, rect, resourceId, textureRef, src, uvRect }` per svg quad.
+ *     An emitted svg suppresses its subtree walk (the serialized interior is baked into the
+ *     raster; descendants never double-paint as boxes/glyphs, and its `::before`/`::after`
+ *     are skipped with it). Without a bridge, an unresolvable key, or a missing resource the
+ *     node keeps the legacy walk byte-identically (no svg quad, children visited as before).
+ *     Pseudo-element visits never emit an svg quad (the origin element keeps its own).
  *   - `backdrop-filter: blur(...)` (`style.backdropBlur` > 0, plain styles and style records alike): one
  *     `RENDER_KIND.BACKDROP_BLUR` item (role `'backdrop-blur'`) per element, emitted after that element's
  *     shadow, background/border and IMG image items and before its descendants, in the same paint order.
@@ -390,6 +408,7 @@ import {
   writeInstance,
 } from '../air-contracts/instance-layout.mjs';
 import { parseFontFamilyList as parseCssFontFamilyList } from '../air-font-stack/index.mjs';
+import { SVG_NS } from '../air-vnode/helpers.mjs';
 import {
   evaluateTimingFunction,
   expandShorthand,
@@ -4355,6 +4374,27 @@ function resolveBackgroundImage(ref, resourceMap, sideTables) {
   return null;
 }
 
+function svgTagLowerOf(node) {
+  if (!node || typeof node !== 'object') return '';
+  if (typeof node._tagLower === 'string' && node._tagLower) return node._tagLower.toLowerCase();
+  return String(node.tagName || node.nodeName || '').toLowerCase();
+}
+
+// M764: inline <svg> raster emission. A node is an <svg> element when its tag
+// resolves to `svg` (duck-typed `_tagLower` wins, then `tagName`/`nodeName`
+// lowercase) and it is not an HTML-namespace impersonator: `_svgNamespace ===
+// false` or a non-empty non-SVG `namespaceURI` disqualifies it, mirroring the
+// air-svg registry's isSvgElement predicate. Pseudo-element visits (`meta`)
+// never emit an SVG quad (the origin element keeps its own).
+function isSvgNode(node, meta) {
+  if (!node || typeof node !== 'object' || meta) return false;
+  if (svgTagLowerOf(node) !== 'svg') return false;
+  if (node._svgNamespace === false) return false;
+  const ns = node.namespaceURI;
+  if (typeof ns === 'string' && ns && ns !== SVG_NS) return false;
+  return true;
+}
+
 function attributeOf(node, name) {
   const attrs = node.attributes;
   if (!attrs) return null;
@@ -5070,6 +5110,37 @@ export function buildRenderPlan(input = {}) {
   const provider = textRunsProvider || fontGlyphsOf || defaultTextRunProvider();
   const sideTables = input.sideTables || null;
   const resourceMap = input.resourceMap || null;
+  // M764: node -> registry-key bridge for inline <svg> emission. Accepts a
+  // `svgResourceOf(node)` function (returning the registry key string, an
+  // entry `{ key }`, or a resource object carrying `src`) or a registry-shaped
+  // input (`{ get(node) }` returning the entry). Absent bridge = no svg quads.
+  const rawSvgResourceOf = typeof input.svgResourceOf === 'function'
+    ? input.svgResourceOf
+    : (input.svgRegistry && typeof input.svgRegistry.get === 'function'
+      ? (node) => input.svgRegistry.get(node)
+      : (typeof input.getSvgResource === 'function'
+        ? input.getSvgResource
+        : (resourceMap && typeof resourceMap.svgResourceOf === 'function'
+          ? resourceMap.svgResourceOf
+          : null)));
+  const svgKeyMemo = new Map();
+  function resolveSvgResourceKey(node) {
+    if (rawSvgResourceOf === null || !node || typeof node !== 'object') return null;
+    if (svgKeyMemo.has(node)) return svgKeyMemo.get(node);
+    let key = null;
+    try {
+      const out = rawSvgResourceOf(node);
+      if (typeof out === 'string' && out !== '') key = out;
+      else if (out && typeof out === 'object') {
+        if (typeof out.key === 'string' && out.key !== '') key = out.key;
+        else if (typeof out.src === 'string' && out.src !== '') key = out.src;
+      }
+    } catch (_svgBridgeError) {
+      key = null;
+    }
+    svgKeyMemo.set(node, key);
+    return key;
+  }
   const viewport = normalizeViewport(input.viewport);
   const rootFontSize = normalizeRootFontSize(input.rootFontSize);
   const maxGradientRepeatTiles = normalizeRepeatTileLimit(input.maxGradientRepeatTiles);
@@ -6439,8 +6510,59 @@ export function buildRenderPlan(input = {}) {
       });
     }
 
-    const isImageNode = !meta && (node.tagName === 'IMG' || (Number.isInteger(node.flags) && (node.flags & NODE_FLAGS.IS_IMAGE) !== 0));
-    if (isImageNode) {
+    // M764: inline <svg> emission. The air-svg registry owns the node -> key
+    // mapping (svg:n<token>:<variant>|v<n>); the plan bridges node -> key via
+    // the optional `svgResourceOf(node)` input (or the registry entry's
+    // `get(node)` shape) and consumes `resourceMap` exactly like IMG: boot
+    // stamps textureRef/page onto the shared resource object, and when the
+    // bridge is absent (or resolves to nothing) the node paints nothing through
+    // this path rather than inventing a key. SVG elements also suppress their
+    // descendant walk upstream (visit() never recurses into an emitted svg;
+    // see the plan header), so the serialized subtree can never double-paint
+    // as boxes/text. `role: 'svg'` mirrors into plan.images like IMG.
+    const isSvgElementNode = !meta && isSvgNode(node);
+    if (isSvgElementNode) {
+      const svgKey = resolveSvgResourceKey(node);
+      const svgRes = typeof svgKey === 'string' && svgKey !== ''
+        ? resolveResource(resourceMap, svgKey)
+        : null;
+      if (svgRes) {
+        const uv = svgRes.uvRect || DEFAULT_UV;
+        const index = emitItem({
+          kind: RENDER_KIND.TEXTURE_QUAD,
+          role: 'svg',
+          nodeId,
+          rect: screen,
+          radius: style.radius,
+          color: [1, 1, 1, opacity],
+          borderColor: TRANSPARENT,
+          borderWidth: 0,
+          matrix: localMatrix,
+          clipRect: clipScreen,
+          textureRef: svgRes.textureRef,
+          texOrAtlasPage: svgRes.page,
+          uvRect: uv,
+          auxHandle: -1,
+          flags: 0,
+          opacity,
+          extra: ZERO4,
+          resourceId: svgKey,
+          src: svgRes.src,
+          ...(styleExtras || {}),
+        });
+        images.push({
+          nodeId,
+          itemIndex: index,
+          rect: screen.slice(),
+          resourceId: svgKey,
+          textureRef: svgRes.textureRef,
+          src: svgRes.src,
+          uvRect: uv.slice(),
+        });
+      }
+    } else {
+      const isImageNode = !meta && (node.tagName === 'IMG' || (Number.isInteger(node.flags) && (node.flags & NODE_FLAGS.IS_IMAGE) !== 0));
+      if (isImageNode) {
       const src = attributeOf(node, 'src');
       const imageRes = src !== null ? resolveResource(resourceMap, src) : null;
       if (imageRes) {
@@ -6511,6 +6633,7 @@ export function buildRenderPlan(input = {}) {
           uvRect: uv.slice(),
           ...(geometry ? { objectFit: geometry.fit, objectPosition: style.objectPosition } : {}),
         });
+      }
       }
     }
 
@@ -6840,6 +6963,18 @@ export function buildRenderPlan(input = {}) {
       }
     }
 
+    // M764: an <svg> interior is serialized into its raster resource, so its
+    // subtree (paths, shapes, text) must never paint as boxes/glyphs. When the
+    // node resolves to an emitted svg quad, stop here — the raster covers the
+    // whole box. Without a resolvable key/resource the legacy walk continues
+    // unchanged (byte-identical plans for bridge-less callers).
+    if (visible && rect && rect.w > 0 && rect.h > 0 && isSvgNode(node)) {
+      const svgKey = resolveSvgResourceKey(node);
+      if (typeof svgKey === 'string' && svgKey !== '' && resolveResource(resourceMap, svgKey)) {
+        return;
+      }
+    }
+
     let childClip = ctx.clip;
     let childClipScreen = ctx.clipScreen;
     if (rect) {
@@ -7024,7 +7159,7 @@ export function renderPlanItemToInstanceFields(item) {
   };
 }
 
-function isBackdropBlurRenderItem(item) {
+export function isBackdropBlurRenderItem(item) {
   if (!item || typeof item !== 'object') return false;
   const kind = item.kind;
   if (kind === RENDER_KIND.BACKDROP_BLUR || kind === 'BACKDROP_BLUR' || kind === 'backdrop-blur') return true;
