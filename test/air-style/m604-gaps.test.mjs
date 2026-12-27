@@ -64,7 +64,7 @@ test('m604 parseGradient accepts calc stops and keeps prior shapes', () => {
   assert.equal(parseGradient('linear-gradient(red 45deg, blue)'), null);
 });
 
-test('m604 parseGradient accepts color-mix stops and parseColor rejects them', () => {
+test('m604 parseGradient accepts color-mix stops (parseColor now broad, M739)', () => {
   const g = parseGradient('linear-gradient(color-mix(in srgb, red 30%, blue) 25%, blue)');
   assert.ok(g);
   assert.equal(g.stops[0].position, 0.25);
@@ -96,12 +96,16 @@ test('m604 parseGradient accepts color-mix stops and parseColor rejects them', (
   assert.equal(parseGradient('linear-gradient(color-mix(in srgb, red -50%, blue 50%), blue)'), null);
   assert.equal(parseGradient('linear-gradient(color-mix(in srgb, red 50%, blue -50%), blue)'), null);
 
-  assert.equal(parseColor('color-mix(in srgb, red 30%, blue)'), null);
+  // M739: parseColor resolves color-mix broadly (was gradient-stop-only).
+  assert.ok(Math.abs(parseColor('color-mix(in srgb, red 30%, blue)').r - 0.3) < 1e-9);
   assert.equal(
     parseGradient('linear-gradient(color-mix(in hsl, red, blue), blue)'),
     null,
   );
-  assert.equal(parseGradient('linear-gradient(color-mix(in srgb, red, color-mix(in srgb, red, blue)), blue)'), null);
+  // M739: nested color-mix now resolves recursively through parseColor.
+  const nested = parseGradient('linear-gradient(color-mix(in srgb, red, color-mix(in srgb, red, blue)), blue)');
+  assert.ok(nested);
+  assert.ok(Math.abs(nested.stops[0].color.r - 0.75) < 1e-9);
 });
 
 test('m604 parseGradient parses conic metadata shapes', () => {

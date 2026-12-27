@@ -672,6 +672,9 @@ test('run-sample: runSample forwards dpr and script-errors into the runner URL a
       dpr: 2,
       minFrames: 3,
       scriptErrors: 'record',
+      // M738: unpinned by default; recorded explicitly so a pinned run is auditable.
+      pinRenderScale: null,
+      pinAutoQuality: null,
     });
   });
 });

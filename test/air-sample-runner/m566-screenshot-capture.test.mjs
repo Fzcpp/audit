@@ -7,7 +7,13 @@ import {
   buildCanvasDataUrlExpression,
   DEFAULT_SCREEN_CANVAS_ID,
   DEFAULT_SCREENSHOT_WAIT_EXPRESSION,
+  DEFAULT_STAGE_SETTLE_EXPRESSION,
 } from '../../tools/air-sample-runner/screenshot.mjs';
+
+// M738: the stage settle poll runs before the first capture by default. These
+// M566 tests pin capture sequencing/errors exactly, so they opt out of the
+// settle and keep their recorded-error counts on the capture paths alone.
+const NO_SETTLE = { settleExpression: false };
 import {
   buildRunnerUrl,
   buildSampleReport,
@@ -90,7 +96,7 @@ test('m566 screenshot: buildCanvasDataUrlExpression targets the AIR screen canva
 
 test('m566 screenshot: captureSampleScreenshot waits double rAF then returns CDP png bytes', async () => {
   const cdp = createScreenshotCdp();
-  const result = await captureSampleScreenshot(cdp, 'session-1');
+  const result = await captureSampleScreenshot(cdp, 'session-1', NO_SETTLE);
   assert.equal(result.via, 'cdp');
   assert.equal(result.attempts, 1);
   assert.deepEqual([...result.bytes], [...PNG_BYTES]);
@@ -111,7 +117,7 @@ test('m566 screenshot: retries Page.captureScreenshot after another presented fr
       return index === 1 ? { data: '' } : { data: PNG_B64 };
     },
   });
-  const result = await captureSampleScreenshot(cdp, 's');
+  const result = await captureSampleScreenshot(cdp, 's', NO_SETTLE);
   assert.equal(result.via, 'cdp');
   assert.equal(result.attempts, 2);
   assert.deepEqual([...result.bytes], [...PNG_BYTES]);
@@ -129,7 +135,7 @@ test('m566 screenshot: retries Page.captureScreenshot when the CDP call throws',
       return { data: PNG_B64 };
     },
   });
-  const result = await captureSampleScreenshot(cdp, 's');
+  const result = await captureSampleScreenshot(cdp, 's', NO_SETTLE);
   assert.equal(result.via, 'cdp');
   assert.equal(result.attempts, 2);
   assert.deepEqual([...result.bytes], [...PNG_BYTES]);
@@ -149,7 +155,7 @@ test('m566 screenshot: falls back to canvas toDataURL when CDP capture keeps ret
       return { result: { value: null } };
     },
   });
-  const result = await captureSampleScreenshot(cdp, 's');
+  const result = await captureSampleScreenshot(cdp, 's', NO_SETTLE);
   assert.equal(result.via, 'canvas-toDataURL');
   assert.equal(result.attempts, 2);
   assert.deepEqual([...result.bytes], [...PNG_BYTES]);
@@ -170,7 +176,7 @@ test('m566 screenshot: returns null bytes with recorded errors when CDP and canv
       return { result: { value: null } };
     },
   });
-  const result = await captureSampleScreenshot(cdp, 's');
+  const result = await captureSampleScreenshot(cdp, 's', NO_SETTLE);
   assert.equal(result.bytes, null);
   assert.equal(result.via, null);
   assert.equal(result.attempts, 2);
@@ -180,7 +186,7 @@ test('m566 screenshot: returns null bytes with recorded errors when CDP and canv
 
 test('m566 screenshot: maxAttempts=1 and canvasFallback=false stop after a single capture attempt', async () => {
   const cdp = createScreenshotCdp({ capture: () => ({ data: '' }) });
-  const result = await captureSampleScreenshot(cdp, 's', { maxAttempts: 1, canvasFallback: false });
+  const result = await captureSampleScreenshot(cdp, 's', { maxAttempts: 1, canvasFallback: false, ...NO_SETTLE });
   assert.equal(result.bytes, null);
   assert.equal(result.attempts, 1);
   assert.equal(cdp.calls.filter((c) => c.method === 'Page.captureScreenshot').length, 1);

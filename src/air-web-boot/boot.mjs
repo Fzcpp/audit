@@ -67,7 +67,9 @@
  *  10. Create the AIR1 runtime assembly (`createAir1RuntimeAssembly`) for the page DOM UI using
  *      the live document's serialized HTML (script mutations included, `<style>` elements
  *      removed because their texts are passed in order via `cssTexts`), plus fonts/shaper and a
- *      composite hook. Font/image/layout options (`fontFaces`, `fontFamilies`, `fontBytes`,
+ *      composite hook (M737: forwards to a boot-owned default air-composite pipeline when no user
+ *      composite is set, so BACKDROP_BLUR items are consumed instead of dropped; an explicit
+ *      `options.composite` still wins verbatim). Font/image/layout options (`fontFaces`, `fontFamilies`, `fontBytes`,
  *      `fontFamily`, `images`, `decodeImage`, `layoutOptions`, ...) are validated
  *      by the factory and forwarded verbatim; `resourceMap` caller entries seed the live
  *      boot resource map passed on as `options.resourceMap` (see the image/SVG wiring below).
@@ -283,6 +285,8 @@ import { defaultBaseHref } from '../air-webhost/url.mjs';
 import { createBrowserHost } from '../air-platform/browser-host.mjs';
 import { createCanvasBackend } from '../air-canvas-host/canvas-backend.mjs';
 import { createCanvasTexturePresenter } from '../air-canvas-host/texture-presenter.mjs';
+import { createCompositePipeline } from '../air-composite/composite-pipeline.mjs';
+import { collectBackdropBlurItems } from '../air-composite/backdrop-blur-pass.mjs';
 import { createAirInputBridge } from '../air-input/bridge.mjs';
 import { createAir1RuntimeAssembly } from '../air-assembly/assembly.mjs';
 import { normalizeImageDescriptors, IMAGE_PAGE_BASE } from '../air-assembly/image-resources.mjs';
@@ -756,6 +760,15 @@ export function createAirGameBoot(input = {}) {
   // episode). Compared per tick so a source swap with no zero-pending gap restarts the
   // budget instead of inheriting the old source's fail-open latch.
   let mediaGatePendingSignature = '';
+  // M737: held-clock bookkeeping across GATED ticks (M715). Each gated tick
+  // advances the boot clock by the host delta even though no frame presents;
+  // the whole span is accumulated so presented frames can report it (below)
+  // instead of the hold surfacing as one giant frame delta to the game.
+  let mediaGateHeldTicks = 0;
+  let mediaGateHeldSinceMs = null;
+  let mediaGateHeldMsTotal = 0;
+  let mediaGateHeldMsLast = 0;
+  let gameClockHeldTicks = 0;
   let mediaDisposed = false;
   let bootResourceMap = null;
   let runtimeResourceMap = null;
@@ -817,6 +830,7 @@ export function createAirGameBoot(input = {}) {
     presentSkipped: 0,
     presentErrors: 0,
     compositeCalls: 0,
+    compositeBackdropRuns: 0,
     loopTicks: 0,
     modeSwitches: 0,
     mediaGatedFrames: 0,
@@ -865,6 +879,7 @@ export function createAirGameBoot(input = {}) {
     assemblyHtmlInfo: null,
     lastFrame: null,
     lastComposite: null,
+    compositePipeline: null,
     initError: null,
     gl: null,
     glSourceUnwrap: null,
@@ -2299,6 +2314,14 @@ export function createAirGameBoot(input = {}) {
         oldestPendingAgeMs,
         timeouts: stats.mediaGateTimeouts,
         failOpenFrames: stats.mediaGateFailOpenFrames,
+        // M737: held-clock bookkeeping (M715). `heldTicks`/`heldMsLast`/
+        // `heldMsTotal` describe gated ticks whose host deltas advanced the
+        // boot clock without presenting; the first presented frame after a
+        // hold also carries `mediaGateHeldTicks`/`mediaGateHeldMs` on its
+        // result so a game's frame-time adaptation sees the hold explicitly.
+        heldTicks: mediaGateHeldTicks,
+        heldMsLast: mediaGateHeldMsLast,
+        heldMsTotal: mediaGateHeldMsTotal,
       },
       docImages: {
         loadCalls: loaderStats.loadCalls,
@@ -2320,8 +2343,15 @@ export function createAirGameBoot(input = {}) {
         failedTotal: svgFailedTotal,
         lastError: lastSvgError,
         pendingSources: svgPendingSources,
-        // M566 populates resourceMap for lookup consumers; the AIR1 render plan does not
-        // emit image quads for inline <svg> nodes yet (tracked as a finding).
+        // M737: stays false BY DESIGN (verified, not a silent gap). Boot
+        // decodes inline <svg> to raster resources in `resourceMap` (M566;
+        // decode hardened by M711 so headless-Chrome Blob rejection falls
+        // back to <img> rasterize), but the AIR1 render plan emits image
+        // quads only for <img>/IS_IMAGE nodes and CSS backgrounds — <svg>
+        // nodes reach the plan through the air-svg vector path (out of boot
+        // scope), never through this raster map. Flipping this flag without
+        // that plan emission would falsely claim SVG quads paint. Consumers
+        // must gate on it staying false until render-plan SVG emission lands.
         renderPlanSupported: false,
       },
       gatedFrames: stats.mediaGatedFrames,
@@ -3059,6 +3089,9 @@ export function createAirGameBoot(input = {}) {
       mediaGatePendingSinceMs = null;
       mediaGateTimedOut = false;
       mediaGatePendingSignature = '';
+      // M737: the held-clock episode closes with the gate episode. The span
+      // was already folded into totals on every gated tick; clear the anchor.
+      mediaGateHeldSinceMs = null;
       if (hadEpisode && !mediaDisposed) {
         lastMediaSnapshot = buildMediaSnapshot();
         boot.imageResources = lastMediaSnapshot;
@@ -3072,6 +3105,10 @@ export function createAirGameBoot(input = {}) {
       && mediaGatePendingSignature !== ''
       && signature !== mediaGatePendingSignature
       && !signatureHasTimedOutSource(signature, mediaGatePendingSignature);
+    // M737: a stale-episode restart closes the previous held span (a new
+    // episode starts a fresh anchor below); the totals already folded on the
+    // gated ticks stand, so `heldMsLast` keeps describing the last episode.
+    if (episodeStale) mediaGateHeldSinceMs = null;
     if (mediaGatePendingSinceMs === null || episodeStale) {
       mediaGatePendingSinceMs = now;
       mediaGateTimedOut = false;
@@ -3172,6 +3209,19 @@ export function createAirGameBoot(input = {}) {
         boot.imageResources = lastMediaSnapshot;
       }
       if (mediaGate.gated) {
+        // M737: bookkeep the held span. Every gated tick advances the boot
+        // clock by the host delta even though no frame presents (M715); fold
+        // that delta into the episode totals here so the first presented
+        // frame can report the hold instead of it arriving as one giant
+        // game frame delta. Clamped (rewinding) ticks fold 0.
+        if (mediaGateHeldSinceMs === null) {
+          mediaGateHeldSinceMs = mediaGatePendingSinceMs === null ? ts : mediaGatePendingSinceMs;
+          mediaGateHeldMsLast = 0;
+        }
+        mediaGateHeldTicks += 1;
+        gameClockHeldTicks += 1;
+        mediaGateHeldMsLast = Math.max(0, ts - mediaGateHeldSinceMs);
+        mediaGateHeldMsTotal = Math.max(mediaGateHeldMsTotal, mediaGateHeldMsLast);
         // M669: hold queued game rAF callbacks while media is pending. Draining first
         // lets a shared-context game pass clear/repaint the default framebuffer on a
         // tick that never redraws the AIR1 overlay, leaving 3D-only captures (the
@@ -3198,6 +3248,9 @@ export function createAirGameBoot(input = {}) {
           upload: null,
           assembly: null,
           media: lastMediaSnapshot,
+          // M737: the hold is visible on the gated result itself (host delta
+          // since the episode's first gated tick), not only via diagnostics.
+          mediaGateHeldMs: mediaGateHeldMsLast,
         };
         boot.lastFrame = gated;
         return gated;
@@ -3305,6 +3358,18 @@ export function createAirGameBoot(input = {}) {
         assembly: assemblyResult,
       };
       if (mediaGate.timedOut) result.mediaGateTimedOut = true;
+      // M737: surface the just-closed media-gate hold on the first presented
+      // frame after it. `gameClockHeldTicks` counts gated ticks since the
+      // previous presented frame (including fail-open frames, whose held
+      // callbacks drain at the host instant); the counters reset here so
+      // steady-state presented frames carry no held fields. Games doing
+      // frameAvg->autoQuality style adaptation can subtract `mediaGateHeldMs`
+      // from their observed delta instead of downgrading over a boot hold.
+      if (gameClockHeldTicks > 0) {
+        result.mediaGateHeldTicks = gameClockHeldTicks;
+        result.mediaGateHeldMs = mediaGateHeldMsLast;
+        gameClockHeldTicks = 0;
+      }
       boot.lastFrame = result;
       return result;
     } catch (err) {
@@ -3363,6 +3428,14 @@ export function createAirGameBoot(input = {}) {
       const activeLoop = loop;
       loop = null;
       attempt('loop', () => activeLoop.stop());
+    }
+    // M737: boot owns the default composite pipeline when no user composite
+    // was supplied; dispose it before the assembly so its FBO pool frees
+    // while GL is still usable. A throwing dispose is a teardown error.
+    if (boot.compositePipeline) {
+      const pipeline = boot.compositePipeline;
+      boot.compositePipeline = null;
+      attempt('compositePipeline', () => { if (typeof pipeline.dispose === 'function') pipeline.dispose(); });
     }
     if (typeof resizeUnsubscribe === 'function') {
       const off = resizeUnsubscribe;
@@ -3869,6 +3942,30 @@ export function createAirGameBoot(input = {}) {
       length: assemblyHtmlInfo.html.length,
     };
     const userComposite = cfg.composite;
+    // M737 (M733/M735/M736 B1): boot previously always injected this stats-only
+    // hook, which shadows the assembly default branch
+    // (`if (composite) runtimeComposite = composite; else createCompositePipeline`)
+    // — so the ONLY backdrop-blur consumer was never constructed on the
+    // web-boot path and `BACKDROP_BLUR` items were dropped by a no-op. Now
+    // boot owns a default air-composite pipeline (created lazily on the GL
+    // reachable here) and forwards to it when the caller supplied no
+    // composite; an explicit caller composite still wins verbatim and stays
+    // caller-owned. The hook is still always passed so `compositeCalls` /
+    // `lastComposite` diagnostics keep their shape. Best-effort: pipeline
+    // construction failure falls back to the pre-M737 no-op (counted in
+    // diagnostics) instead of failing init on backdrop-unrelated pages.
+    // Composite runs after `drawPlan` (air-runtime), so in webgl2-3d it
+    // snapshots the shared buffer post-overlay — the pre-existing runtime
+    // ordering (M548); reordering the pass before the overlay draw is an
+    // air-runtime change outside this scope and stays a finding.
+    // The shared GL is usually created AFTER assembly creation (step 13
+    // `getSharedGL()` / game `getContext('webgl2')` passthrough), so the
+    // default pipeline is created lazily on first composite by peeking at
+    // `sharedGlState.gl` (read-only: never initialize a context here —
+    // `getSharedGL()` would throw when WebGL2 is unavailable, turning a
+    // backdrop-only concern into an init failure for GL-less pages).
+    let bootCompositePipeline = boot.compositePipeline;
+    let compositeDefaultAttempted = false;
     const compositeHook = {
       composite(ctx) {
         stats.compositeCalls += 1;
@@ -3876,6 +3973,45 @@ export function createAirGameBoot(input = {}) {
         if (userComposite) {
           if (typeof userComposite.composite === 'function') return userComposite.composite(ctx);
           if (typeof userComposite.present === 'function') return userComposite.present(ctx);
+          return undefined;
+        }
+        if (!bootCompositePipeline && !compositeDefaultAttempted) {
+          const compositeGl = sharedGlState && sharedGlState.gl ? sharedGlState.gl : null;
+          if (compositeGl) {
+            compositeDefaultAttempted = true;
+            try {
+              bootCompositePipeline = createCompositePipeline({ gl: compositeGl, viewport: { ...viewport } });
+              boot.compositePipeline = bootCompositePipeline;
+            } catch (err) {
+              pushError({ phase: 'composite-default', message: errorMessage(err) });
+            }
+          }
+        }
+        if (bootCompositePipeline && typeof bootCompositePipeline.composite === 'function') {
+          // Only forward when the plan actually carries backdrop items
+          // (collectBackdropBlurItems is the pass's own predicate: kind/
+          // role/backdropBlurs mirrors). Stub plans ({ boxes }) and plain
+          // plans no-op silently instead of throwing INVALID_PLAN into
+          // boot.errors every frame; a plan WITH backdrop items always
+          // forwards, so no real blur work is ever skipped here.
+          let backdropCount = 0;
+          try {
+            const planLike = ctx && typeof ctx === 'object' && ctx.plan !== undefined ? ctx.plan : ctx;
+            backdropCount = collectBackdropBlurItems(planLike).length;
+          } catch {
+            backdropCount = 0;
+          }
+          if (backdropCount === 0) return undefined;
+          stats.compositeBackdropRuns += 1;
+          // Fail-soft like construction: assembly-owned default pipelines throw
+          // fail-closed (CompositePipelineError). A blur-pass failure must not
+          // fail the whole frame over the decorative pass; record and no-op.
+          try {
+            return bootCompositePipeline.composite(ctx);
+          } catch (err) {
+            pushError({ phase: 'composite-default', message: errorMessage(err) });
+            return undefined;
+          }
         }
         return undefined;
       },
@@ -4260,6 +4396,9 @@ export function createAirGameBoot(input = {}) {
         presentSkipped: stats.presentSkipped,
         presentErrors: stats.presentErrors,
         compositeCalls: stats.compositeCalls,
+        // M737: default-pipeline forwards (0 when a user composite owns the
+        // pass or no GL was reachable at assembly creation).
+        compositeBackdropRuns: stats.compositeBackdropRuns,
         // M683 R5: mirror imageResources.gatedFrames beside the other frame counters.
         mediaGatedFrames: stats.mediaGatedFrames,
         loopTicks: loop ? safeCall(() => loop.getStats().ticks, stats.loopTicks) : stats.loopTicks,

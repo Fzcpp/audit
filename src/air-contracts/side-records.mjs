@@ -72,8 +72,13 @@
  * - 记录层加槽（stride 80→N）会打破冻结 ABI 与多处锁死断言，本契约只做旁路，
  *   不动 STYLE_U32 / STYLE_U32_KIND / writeStyleDefaults。
  * - 结构化 animation/transition 已由 air-style 解析/级联产出
- *   （parseAnimation*，getAnimationStyle）并序列化进 BoxExtras 字符串；
- *   记录列表形（数组）不在本契约入口之列，调用方逐条校验。
+ *   （parseAnimation*，getAnimationStyle 返回 `{ animations, transitions }`，
+ *   单条为对象、逗号列表为数组、该侧未声明为 null）并序列化进 BoxExtras
+ *   字符串。M752 补齐列表/信封入口：validateAnimationRecord /
+ *   validateTransitionRecord 本身仍只收单条记录（数组整形拒绝，防整表误传
+ *   被当成一条），列表形走 validateAnimationRecords /
+ *   validateTransitionRecords，信封形走 validateAnimationStyleRecord——
+ *   三者与 resolver 实际产出逐形对齐。
  *
  * 健壮性保证：所有校验函数为纯函数，对任意输入都不抛错；只把
  * Object.prototype 或 null 原型对象视为记录（Map / Date / Set / class 实例
@@ -95,6 +100,7 @@ export const TRANSFORM_ORIGIN_FIELDS = Object.freeze(['x', 'y']);
 
 export const TEXT_STROKE_DEFAULT = Object.freeze({ width: 0, color: Object.freeze({ r: 0, g: 0, b: 0, a: 1 }) });
 export const TEXT_STROKE_ABSENT = null;
+export const ANIMATION_STYLE_FIELDS = Object.freeze(['animations', 'transitions']);
 
 export const ANIMATION_DEFAULT = Object.freeze({
   name: null,
@@ -509,6 +515,135 @@ export function validateTransitionRecord(record, options) {
     return validateAnimationLikeInner(record, readStrict(options), 'transition');
   } catch {
     return { ok: false, errors: ['transition: hostile input could not be validated'] };
+  }
+}
+
+const MAX_ANIMATION_RECORDS = 4096;
+
+function validateAnimationLikeListInner(record, strict, kind) {
+  const label = kind === 'transition' ? 'transition' : 'animation';
+  const itemValidator = kind === 'transition' ? validateAnimationLikeInner : validateAnimationLikeInner;
+  const errors = [];
+  if (record === null || record === undefined) return { ok: true, errors };
+  if (!isPlainRecord(record)) {
+    // A bare list is the producer's comma-list unwrapped shape (parse*Shorthand
+    // returns an array for 2+ entries, a single object for 1). The singular
+    // validators reject arrays outright so a whole list is never mistaken for
+    // one record; this entry point validates each item with its index labelled.
+    if (safeIsArray(record)) {
+      const lengthRes = safeGet(record, 'length');
+      const length = lengthRes.ok && Number.isInteger(lengthRes.value) && lengthRes.value >= 0 ? lengthRes.value : -1;
+      if (length < 0) {
+        errors.push(`${label} list length could not be read`);
+        return { ok: false, errors };
+      }
+      if (length > MAX_ANIMATION_RECORDS) {
+        errors.push(`${label} list has ${length} entries, exceeding the supported limit ${MAX_ANIMATION_RECORDS}`);
+        return { ok: false, errors };
+      }
+      if (length === 0) {
+        errors.push(`${label} list must contain at least one record (producer emits null, a single record, or a non-empty list)`);
+        return { ok: false, errors };
+      }
+      for (let i = 0; i < length; i += 1) {
+        const itemLabel = `${label}[${i}]`;
+        const entry = safeGet(record, i);
+        if (!entry.ok) {
+          errors.push(`${itemLabel} could not be read`);
+          continue;
+        }
+        const item = entry.value;
+        if (item === null || item === undefined) {
+          errors.push(`${itemLabel} must be a plain ${label} record, null, or undefined placeholder is not a list entry, got ${describeValue(item)}`);
+          continue;
+        }
+        const result = itemValidator(item, strict, kind);
+        for (const e of result.errors) {
+          errors.push(e.startsWith(`${label}.`) ? `${itemLabel}${e.slice(label.length)}` : `${itemLabel}: ${e}`);
+        }
+      }
+      return { ok: errors.length === 0, errors };
+    }
+    errors.push(`${label} list must be an array, a plain record is validated by validate${kind === 'transition' ? 'Transition' : 'Animation'}Record, got ${describeValue(record)}`);
+    return { ok: false, errors };
+  }
+  // Single plain record: accepted for symmetry with the producer's
+  // single-entry unwrapped form (runtime wraps it as [record] the same way).
+  const result = itemValidator(record, strict, kind);
+  return result;
+}
+
+/**
+ * 校验结构化 animation 记录列表（逗号列表形）：null / undefined / 单条普通
+ * 对象均与单条校验同义（生产方单条不包数组），数组逐条按
+ * validateAnimationRecord 校验且错误带 `[i]` 索引前缀。空数组拒绝（生产方
+ * 从不发空列表，未声明用 null）。任意敌意输入都不抛错。
+ *
+ * @param {*} record
+ * @param {{ strict?: boolean }} [options]
+ * @returns {{ ok: boolean, errors: string[] }}
+ */
+export function validateAnimationRecords(record, options) {
+  try {
+    return validateAnimationLikeListInner(record, readStrict(options), 'animation');
+  } catch {
+    return { ok: false, errors: ['animation: hostile input could not be validated'] };
+  }
+}
+
+/**
+ * 校验结构化 transition 记录列表（逗号列表形），规则同 validateAnimationRecords，
+ * 逐条按 validateTransitionRecord 校验。
+ *
+ * @param {*} record
+ * @param {{ strict?: boolean }} [options]
+ * @returns {{ ok: boolean, errors: string[] }}
+ */
+export function validateTransitionRecords(record, options) {
+  try {
+    return validateAnimationLikeListInner(record, readStrict(options), 'transition');
+  } catch {
+    return { ok: false, errors: ['transition: hostile input could not be validated'] };
+  }
+}
+
+function validateAnimationStyleInner(record, strict) {
+  const errors = [];
+  if (record === null || record === undefined) return { ok: true, errors };
+  if (!isPlainRecord(record)) {
+    errors.push(`animationStyle must be a plain { animations, transitions } object, null, or undefined, got ${describeValue(record)}`);
+    return { ok: false, errors };
+  }
+  checkUnknownFields(record, ANIMATION_STYLE_FIELDS, 'animationStyle', strict, errors);
+  for (const [side, listValidator] of [['animations', validateAnimationLikeListInner], ['transitions', validateAnimationLikeListInner]]) {
+    const kind = side === 'animations' ? 'animation' : 'transition';
+    const r = safeGet(record, side);
+    if (!r.ok) {
+      errors.push(`animationStyle.${side} could not be read`);
+      continue;
+    }
+    if (r.value === undefined || r.value === null) continue;
+    const result = listValidator(r.value, strict, kind);
+    for (const e of result.errors) errors.push(`animationStyle.${e}`);
+  }
+  return { ok: errors.length === 0, errors };
+}
+
+/**
+ * 校验 resolver `getAnimationStyle(node)` 的信封形
+ * `{ animations, transitions }`（M752）：两边各自为 null（该侧无声明）/
+ * 单条记录 / 非空记录数组，逐条按单条校验器校验，strict 时未知信封字段
+ * 报错。null / undefined 表示无结构化动画样式（节点未解析等），通过。
+ *
+ * @param {*} record
+ * @param {{ strict?: boolean }} [options]
+ * @returns {{ ok: boolean, errors: string[] }}
+ */
+export function validateAnimationStyleRecord(record, options) {
+  try {
+    return validateAnimationStyleInner(record, readStrict(options));
+  } catch {
+    return { ok: false, errors: ['animationStyle: hostile input could not be validated'] };
   }
 }
 
@@ -1350,6 +1485,14 @@ function validateBoxExtrasInner(record, strict) {
       for (const channel of TEXT_STROKE_COLOR_FIELDS) {
         const ch = safeGet(tfc, channel);
         if (!ch.ok || !isFiniteNumber(ch.value) || ch.value < 0 || ch.value > 1) { tfcOk = false; break; }
+      }
+      // M752: object-form fill must be a closed {r,g,b,a} shape in strict
+      // mode, mirroring textStroke.color. Producer emits only the array form
+      // today; the object form is accepted for symmetry with textStroke, so
+      // an undeclared channel key must not slip through strict validation.
+      if (tfcOk && strict) {
+        const keys = safeOwnKeys(tfc);
+        if (keys === null || keys.some((key) => !TEXT_STROKE_COLOR_FIELDS.includes(key))) tfcOk = false;
       }
     }
     if (!tfcOk) {

@@ -38,6 +38,7 @@ import {
 } from './style-contract.mjs';
 import {
   ANIMATION_FIELDS,
+  ANIMATION_STYLE_FIELDS,
   BOX_EXTRAS_FIELDS,
   GRID_STYLE_FIELDS,
   GRID_TRACK_KIND_NAMES,
@@ -49,11 +50,14 @@ import {
   TRANSITION_DEFAULT,
   TRANSITION_FIELDS,
   validateAnimationRecord,
+  validateAnimationRecords,
+  validateAnimationStyleRecord,
   validateBoxExtrasRecord,
   validateGridStyleRecord,
   validateTextStrokeRecord,
   validateTransformOriginRecord,
   validateTransitionRecord,
+  validateTransitionRecords,
 } from './side-records.mjs';
 import { INSTANCE_ATTRIBS, INSTANCE_STRIDE_BYTES, INSTANCE_STRIDE_FLOATS, QUAD_ATTRIB, RENDER_KIND } from './instance-layout.mjs';
 import { PLATFORM_METHODS } from './platform-contract.mjs';
@@ -131,6 +135,9 @@ export function validateSideRecordContracts(overrides) {
     validateTextStrokeRecord,
     validateAnimationRecord,
     validateTransitionRecord,
+    validateAnimationRecords,
+    validateTransitionRecords,
+    validateAnimationStyleRecord,
     validateTransformOriginRecord,
     validateGridStyleRecord,
     validateBoxExtrasRecord,
@@ -149,7 +156,7 @@ export function validateSideRecordContracts(overrides) {
     }
   }
   const boxList = Array.isArray(boxExtrasFields) ? boxExtrasFields : [];
-  for (const required of ['textStroke', 'animation', 'transition', 'fontStyle', 'backgroundLayers']) {
+  for (const required of ['textStroke', 'animation', 'transition', 'fontStyle', 'backgroundLayers', 'backgroundClip', 'textFillColor']) {
     if (!boxList.includes(required)) errors.push(`BOX_EXTRAS_FIELDS must declare ${required}`);
   }
   if (transformOriginSlot !== 'transformOrigin' || boxList.includes(transformOriginSlot)) {
@@ -198,6 +205,10 @@ export function validateSideRecordContracts(overrides) {
     ['validateGridStyleRecord', 'rejects its canonical shape', () => validators.validateGridStyleRecord({ templateColumns: [{ type: 'length', unit: 'px', value: 100 }] }, { strict: true })],
     ['validateBoxExtrasRecord', 'rejects its canonical verbatim-string shape', () => validators.validateBoxExtrasRecord({ animation: 'fade 1s', transition: 'opacity .2s' }, { strict: true })],
     ['validateBoxExtrasRecord', 'rejects its canonical fontStyle shape', () => validators.validateBoxExtrasRecord({ fontStyle: 'italic' }, { strict: true })],
+    ['validateBoxExtrasRecord', 'rejects its canonical backgroundClip/textFillColor shape', () => validators.validateBoxExtrasRecord({ backgroundClip: 'text', textFillColor: [0, 0, 0, 0] }, { strict: true })],
+    ['validateAnimationRecords', 'rejects its canonical list shape', () => validators.validateAnimationRecords([{ name: 'fade', duration: 1 }, { name: 'spin', duration: 2 }], { strict: true })],
+    ['validateTransitionRecords', 'rejects its canonical list shape', () => validators.validateTransitionRecords([{ property: 'opacity', duration: 0.2 }], { strict: true })],
+    ['validateAnimationStyleRecord', 'rejects its canonical envelope shape', () => validators.validateAnimationStyleRecord({ animations: [{ name: 'fade', duration: 1 }], transitions: TRANSITION_DEFAULT }, { strict: true })],
   ];
   for (const [fnName, message, run] of canonicalChecks) {
     let result;

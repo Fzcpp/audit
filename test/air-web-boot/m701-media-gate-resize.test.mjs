@@ -113,6 +113,10 @@ test('m701 R4: media gate holds inside its boot-clock budget, then fails open (l
       oldestPendingAgeMs: 0,
       timeouts: 0,
       failOpenFrames: 0,
+      // M737: held-clock bookkeeping fields (zero before any gated tick).
+      heldTicks: 0,
+      heldMsLast: 0,
+      heldMsTotal: 0,
     });
     assert.equal(diag.docImages.pending, 1);
     assert.deepEqual(diag.docImages.pendingSources, [{

@@ -140,7 +140,11 @@
  *     inherited; omitted fields fall back to the inherited stroke (width 0 and
  *     currentColor otherwise). Invalid declarations are ignored by the cascade.
  *     Clip-path and filter shapes are described on `parseClipPath` and
- *     `parseFilterList` in values.mjs.
+ *     `parseFilterList` in values.mjs. Render consumers resolve symbolic
+ *     `calc()` clip coordinates through `resolveClipPath(shape, box)`
+ *     (M739: axis percent bases, >=0 radius clamp, corner-overlap scaling)
+ *     before stencil/shader use; `getBoxExtras().clipPath` itself stays
+ *     symbolic.
  *
  *   resolver.getBackgroundLayers(node, pseudoElement?) -> Layer[] | null
  *     Returns the parsed `background-image` layer list (order preserved, CSS
@@ -266,6 +270,7 @@ import {
   parseGridTrackList,
   parseLength,
   parseObjectPosition,
+  resolveClipPath,
   parseShadowList,
   parseTransitionLonghands,
   parseTransitionShorthand,
@@ -277,7 +282,7 @@ import {
   splitValueTokens,
 } from './values.mjs';
 
-export { readStyleF32, readStyleI32, readStyleU32 };
+export { readStyleF32, readStyleI32, readStyleU32, resolveClipPath };
 
 const EMPTY_SHADOWS = Object.freeze([]);
 

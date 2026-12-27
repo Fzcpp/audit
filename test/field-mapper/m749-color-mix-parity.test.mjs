@@ -1,0 +1,173 @@
+// M749: field-mapper color-mix() parity with air-style (M734 R1 P0 follow-up).
+//
+// air-style resolves color-mix() only inside gradient stops (parseGradient's
+// parseGradientColorStopToken -> parseColorMix); its top-level parseColor
+// returns null for color-mix(). Field-mapper parseColor now resolves
+// color-mix(in srgb / srgb-linear, ...) directly, reusing the same
+// premultiplied-alpha blend math as air-style, so computed-style callers
+// (background-color, border-*-color, box-shadow colors, gradient stops)
+// all consume the same form. The air-style gradient parser is the oracle:
+// field-mapper results must match its stops channel-for-channel.
+//
+// Deliberate divergences from the air-style gradient path (field-mapper
+// throwing contract + spec forms the oracle cannot reach):
+// - `in srgb-linear` resolves in field-mapper (CSS Color 5 accepts the
+//   interpolation space; the sRGB blend values are the same approximation
+//   air-style documents for `in srgb`).
+// - Nested color-mix() resolves recursively here; air-style's stop-token
+//   splitter cannot nest and returns null.
+// - Malformed input throws RangeError (field-mapper contract) where
+//   air-style returns null.
+import test from 'node:test';
+import assert from 'node:assert/strict';
+
+import { parseColor, parseColorRGBA } from '../../src/field-mapper/values.mjs';
+import { parseGradient as parseAirStyleGradient } from '../../src/air-style/values.mjs';
+import { parseLinearGradient } from '../../src/field-mapper/gradient-params.mjs';
+import { compileStyleDelta } from '../../src/field-mapper/style-to-slots.mjs';
+import { V_COLOR } from '../../src/field-mapper/vec-layout.mjs';
+import { applySlotOps } from '../../src/ir/slots.mjs';
+
+const WHITE = { r: 1, g: 1, b: 1, a: 1 };
+
+function assertRgbaClose(actual, expected, eps = 1e-9) {
+  assert.equal(actual.length, 4);
+  for (let i = 0; i < 4; i += 1) {
+    assert.ok(Math.abs(actual[i] - expected[i]) <= eps, `channel[${i}]: ${actual[i]} vs ${expected[i]}`);
+  }
+}
+
+// Oracle: the color air-style's gradient parser computes for this stop.
+function airStyleStopColor(css, currentColor = WHITE) {
+  const grad = parseAirStyleGradient(`linear-gradient(${css}, #ffffff)`, { currentColor });
+  assert.ok(grad, `air-style gradient oracle parses ${css}`);
+  const c = grad.stops[0].color;
+  return [c.r, c.g, c.b, c.a];
+}
+
+function assertParityWithAirStyle(css, ctx = {}) {
+  const oracle = airStyleStopColor(css, ctx.currentColorObject ?? WHITE);
+  assertRgbaClose(parseColor(css, { label: css, ...ctx }), oracle);
+}
+
+test('M749 color-mix(in srgb, …) matches the air-style gradient oracle', () => {
+  const cases = [
+    'color-mix(in srgb, #2ee6ff 42%, #232a55)', // M734 random-dice menu border
+    'color-mix(in srgb, #2ee6ff 35%, transparent)',
+    'color-mix(in srgb, #ffc53d 24%, #0e1330)',
+    'color-mix(in srgb, red, blue)',
+    'color-mix(in srgb, red 30%, blue)',
+    'color-mix(in srgb, red, blue 30%)',
+    'color-mix(in srgb, 30% red, blue)',
+    'color-mix(in srgb, red, 30% blue)',
+    'color-mix(in srgb, red 80%, blue 80%)',
+    'color-mix(in srgb, red 150%, blue 50%)',
+    'color-mix(in srgb, red 10%, rgba(0,0,255,0.5))',
+    'color-mix(in srgb, rgba(255,0,0,0.5) 50%, blue)',
+    'color-mix(in srgb, transparent, red)',
+    'color-mix(in srgb, transparent 0%, red 100%)',
+    'color-mix(in srgb, #fff, #000)',
+    'color-mix(in srgb, hsl(120 100% 25%), blue)',
+    'color-mix(in srgb, oklch(0.5 0.1 180), lab(50% 20 -30))',
+    'color-mix(in srgb , red , blue)',
+    'COLOR-MIX(IN SRGB, RED, BLUE)',
+  ];
+  for (const css of cases) assertParityWithAirStyle(css);
+});
+
+test('M749 color-mix percentage normalization and premultiplied alpha', () => {
+  assertRgbaClose(parseColor('color-mix(in srgb, red, blue)'), [0.5, 0, 0.5, 1]);
+  assertRgbaClose(parseColor('color-mix(in srgb, red 30%)'.replace('%)', '%, blue)')), [0.3, 0, 0.7, 1]);
+  // Both percentages omitted -> 50/50; one omitted -> remainder to 100%.
+  assertRgbaClose(parseColor('color-mix(in srgb, white, black)'), [0.5, 0.5, 0.5, 1]);
+  // Sum > 100% renormalizes weights but keeps alpha multiplier at 1.
+  assertRgbaClose(parseColor('color-mix(in srgb, red 80%, blue 80%)'), [0.5, 0, 0.5, 1]);
+  // Transparent side contributes no premultiplied color.
+  assertRgbaClose(parseColor('color-mix(in srgb, transparent, red)'), [1, 0, 0, 0.5]);
+  // Premultiplied blend: red a=1 @10% + blue a=0.5 @90% (sum 100%):
+  // result alpha = 0.1*1 + 0.9*0.5 = 0.55; r = 0.1/0.55, b = 0.45/0.55.
+  assertRgbaClose(
+    parseColor('color-mix(in srgb, red 10%, rgba(0,0,255,0.5))'),
+    [0.1 / 0.55, 0, 0.45 / 0.55, 0.55],
+  );
+  // parseColorRGBA alias sees the same form.
+  assertRgbaClose(parseColorRGBA('color-mix(in srgb, red, blue)'), [0.5, 0, 0.5, 1]);
+});
+
+test('M749 nested color-mix() resolves recursively', () => {
+  // inner = [0.5,0,0.5,1]; outer 50% with white -> [0.75,0.5,0.75,1].
+  assertRgbaClose(
+    parseColor('color-mix(in srgb, color-mix(in srgb, red, blue) 50%, #ffffff)'),
+    [0.75, 0.5, 0.75, 1],
+  );
+});
+
+test('M749 color-mix(in srgb-linear, …) resolves with the sRGB blend', () => {
+  assertRgbaClose(parseColor('color-mix(in srgb-linear, red, blue)'), [0.5, 0, 0.5, 1]);
+  assertRgbaClose(parseColor('color-mix(in srgb-linear, red 25%, blue)'), [0.25, 0, 0.75, 1]);
+});
+
+test('M749 color-mix operands resolve var() and currentColor', () => {
+  assertRgbaClose(
+    parseColor('color-mix(in srgb, var(--x) 50%, blue)', { vars: { '--x': 'red' } }),
+    [0.5, 0, 0.5, 1],
+  );
+  assertRgbaClose(
+    parseColor('color-mix(in srgb, var(--x, #00ff00) 50%, blue)', {}),
+    [0, 0.5, 0.5, 1],
+  );
+  assertRgbaClose(
+    parseColor('color-mix(in srgb, currentcolor 50%, blue)', { currentColor: '#ffffff' }),
+    [0.5, 0.5, 1, 1],
+  );
+  assertRgbaClose(
+    parseColor('color-mix(in srgb, CURRENTCOLOR 50%, blue)', { currentColor: [1, 1, 1, 1] }),
+    [0.5, 0.5, 1, 1],
+  );
+  assert.throws(() => parseColor('color-mix(in srgb, currentcolor 50%, blue)'), /currentColor requires/);
+  assert.throws(
+    () => parseColor('color-mix(in srgb, currentcolor 50%, blue)', { currentColor: 'currentColor' }),
+    /cyclic currentColor/,
+  );
+  assert.throws(() => parseColor('color-mix(in srgb, var(--missing) 50%, blue)'), /unresolved CSS variable/);
+});
+
+test('M749 malformed color-mix() keeps the throwing contract', () => {
+  const bad = [
+    'color-mix(in hsl, red, blue)', // unsupported interpolation space (air-style also null)
+    'color-mix(in oklab, red, blue)',
+    'color-mix(srgb, red, blue)', // missing `in`
+    'color-mix(in srgb red, blue)', // missing comma after the space
+    'color-mix(in srgb, red, blue, green)', // three colors
+    'color-mix(in srgb, red)', // one color
+    'color-mix(in srgb, , blue)', // empty side
+    'color-mix(in srgb, red -10%, blue)', // negative percentage
+    'color-mix(in srgb, red 0%, blue 0%)', // zero sum
+    'color-mix(in srgb, red 50% 50%, blue)', // two percentages on one side
+    'color-mix(in srgb, red blue, green)', // two colors on one side
+    'color-mix(in srgb, 50%, blue)', // percentage without a color
+    'color-mix(in srgb, notacolor, blue)', // unknown operand color
+    'color-mix(in srgb, red 50%, blue', // unclosed (extractFunctionCall miss -> unsupported)
+  ];
+  for (const css of bad) {
+    assert.throws(() => parseColor(css), RangeError, `field-mapper rejects ${css}`);
+  }
+  // The unsupported-space rejections agree with air-style (null there).
+  assert.equal(parseAirStyleGradient('linear-gradient(color-mix(in hsl, red, blue), #fff)'), null);
+});
+
+test('M749 color-mix flows through linear-gradient stops and style slots', () => {
+  const grad = parseLinearGradient(
+    'linear-gradient(color-mix(in srgb, #2ee6ff 42%, #232a55), color-mix(in srgb, red, var(--x)))',
+    { vars: { '--x': 'blue' } },
+  );
+  assert.equal(grad.stops.length, 2);
+  assertRgbaClose(grad.stops[0].color, airStyleStopColor('color-mix(in srgb, #2ee6ff 42%, #232a55)'));
+  assertRgbaClose(grad.stops[1].color, [0.5, 0, 0.5, 1]);
+
+  // background-color carrying color-mix lands in V_COLOR (the M734 R1 path).
+  const compiled = compileStyleDelta({ 'background-color': 'color-mix(in srgb, red 25%, blue)' });
+  const f = new Float32Array(16);
+  applySlotOps({ f32: f }, compiled.ops, []);
+  assertRgbaClose(Array.from(f.slice(V_COLOR / 4, V_COLOR / 4 + 4)), [0.25, 0, 0.75, 1]);
+});

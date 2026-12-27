@@ -48,13 +48,22 @@
  *   内容高、paddingBox 高度与 box.h 一致；水平 margin/padding/border 照常生效，垂直
  *   padding/border 的视觉溢出绘制不在本引擎模型内）。flex/grid 项（含内在贡献与
  *   flex 基准）与绝对/固定定位盒按 blockified 语义继续尊重 width/min/max（blockified 标志
- *   显式传入内在宽度核心，不靠 display 猜测）。
+ *   显式传入内在宽度核心，不靠 display 猜测）。M740 例外（fruit-ninja `.title-slash`
+ *   实证）：空（无流内子项）非替换行内元素若声明了确定宽/高，行内格式化按其声明尺寸参与
+ *   行盒（宽为 advance、高贡献行盒底边），其虚构内在尺寸同时尊重该声明，否则空斜杠塌为
+ *   0×0 且其绝对伪元素包含块随之塌缩；有内容行内元素的忽略规则不变。
  * - CSS 可折叠纯空白文本节点（仅含 `[ \t\r\n\f]`）在 block / flex / grid / inline 格式化中不产生
  *   item、不占 gap、不占网格单元、不产生行高（`white-space` 为 `pre` / `pre-wrap` / `break-spaces`
  *   （含枚举值 3 与原始值 5 或对应字符串）时保留并照常测量；`nowrap` / `pre-line` 仍视为可折叠）。
  *   块流行内上下文里，两个行内兄弟之间的纯空白节点折叠为 1 个空格项（连续空白节点合并），
  *   位于行内 run 首尾或与块级子项相邻时丢弃，从而保留 `inline span + 空白 + inline span`
  *   之间的有意义间距而不产生多余行盒。
+ * - M740 baseline alignment for tall inline items: an empty inline box with a
+ *   definite declared width (see the empty-inline exception above) joining the
+ *   line box at its declared height aligns to the line baseline (tallest text
+ *   bottom, or first-item bottom when no text is present); undeclared
+ *   `vertical-align` keeps the M658 zero offset, declared `baseline` aligns the
+ *   empty box bottom edge to that baseline instead of the line top.
  * - 行内文本节点的换行由注入的 `measureTextRun({ text, style, record, maxWidth?, availableWidth? })`
  *   决定：回调返回 `{ width, height, lines?: [{x,y,w,h}] }`，`lines` 为相对文本节点盒子左上角的行框，
  *   引擎按节点位置平移后写入该文本节点 `LayoutBox.lines`（绝对坐标）。行内格式化时 `maxWidth` 与
@@ -68,6 +77,19 @@
  *   未注入回调时使用确定性回退估算（width = text.length * fontSize * 0.5，
  *   height = lineHeight 或 fontSize * 1.2，单行；仅在行内超宽时按同一规则回退拆行）。
  *   `LayoutBox` 仍以单个文本节点盒输出，`lines` 携带每行行框。
+ * - `text-overflow: ellipsis` is declared by the host via
+ *   `options.getTextOverflow(node)` / `options.textOverflow` / node `style`
+ *   fields (`textOverflow` / `text-overflow`, incl. cssText and
+ *   `getPropertyValue`); `clip` is the default (the 80-word record has no
+ *   slot for it). Only when the text style chain (the node itself or any
+ *   ancestor via `parentNode`) declares ellipsis, the line box is single-line
+ *   (`white-space: nowrap` with a single-line host measurement), the
+ *   available width is finite and the text overflows, the engine truncates
+ *   the line to the longest fitting prefix plus U+2026 and flags
+ *   `LayoutBox.ellipsis=true` with the line width equal to the available
+ *   width; fitting text, non-clipping overflow, multi-line and soft-wrap
+ *   flows stay intact. `getTextOverflow` may delegate to an `air-style`
+ *   side-table parser (`clip` / `ellipsis`).
  * - display：支持 block / inline / inline-block / none / flex / inline-flex；display:grid / inline-grid
  *   在 `options.getGridStyle(node)` 返回声明对象时走下方 CSS Grid 近似实现；未提供回调或回调返回
  *   null/非对象时，GRID 按块流、INLINE_GRID 按行内块降级（与旧行为一致）。
@@ -137,7 +159,8 @@
  *   left+right / top+bottom 拉伸。M605 起块流中 auto inset 的 absolute 盒按静态位置
  *   （假设在流中的位置，行内级在行内、块级在新行）放置，出流盒不影响其后流内内容的位置；
  *   flex/grid 容器内与 fixed
- *   仍按包含块原点回退。
+ *   仍按包含块原点回退。行内格式化传入的强制宽（含 flex/grid 项强制宽）只锁宽不锁高：
+ *   强制宽与声明高同时存在时声明高照常生效（`forcedBorderH` 仍可覆盖，M740）。
  * - overflow：overflowX 或 overflowY 任一为 HIDDEN / SCROLL / AUTO / CLIP 时，该盒的 padding box
  *   成为其后代的裁剪框；后代的 `clipRect` 是祖先裁剪框逐层交集（null 表示无裁剪）。
  *   盒自身的 `clipRect` 只含祖先裁剪（自身 overflow 不裁自己）。fixed 元素逃逸祖先 overflow 裁剪（clipRect=null）。
@@ -217,6 +240,8 @@ export const LAYOUT_SPEC = Object.freeze({
   inlineTextWrap: 'measureTextRun.maxWidth|line-break-fallback',
   pseudoElementsVia: 'options.getPseudoStyle|options.getPseudoBox|options.getPseudoContent',
   pseudoBoxesKeying: 'Map<originNode, Map<"::before"|"::after", LayoutBox>>',
+  emptyInlineDeclaredSize: 'M740: empty non-replaced inline with definite width/height keeps declared size in inline runs and intrinsic sizing; non-empty inline keeps M579 ignore rule',
+  textOverflowVia: 'options.getTextOverflow|options.textOverflow|node.style textOverflow/text-overflow string fields (clip default; ellipsis truncates single nowrap line to longest prefix + U+2026 when the text-style chain declares it and the box clips overflow)',
 });
 
 const EMPTY_ARRAY = Object.freeze([]);
@@ -1493,7 +1518,162 @@ function measureTextMinContent(env, node, styleOverride) {
   return best;
 }
 
-function createTextBox(env, node, x, y, measured, clipOwner, lineAnchorX, wrappedLineShiftY = 0) {
+// ---------------------------------------------------------------------------
+// M740: text-overflow: ellipsis（旁路声明，80 字记录无该槽位）
+// CSS Text 3 §5.2：ellipsis 只在单行（nowrap）溢出且容器 overflow 非 visible 时截断；
+// 字形替换（`…` U+2026 进 measureTextRun）属宿主度量层，布局只截断行框并标注
+// `LayoutBox.ellipsis`，不改写宿主返回的完整文本度量。
+// ---------------------------------------------------------------------------
+
+const ELLIPSIS_CHAR = '…';
+
+function normalizeTextOverflowValue(raw) {
+  if (raw == null) return null;
+  if (typeof raw === 'string') {
+    const v = raw.trim().toLowerCase();
+    return v === 'ellipsis' ? 'ellipsis' : (v === 'clip' ? 'clip' : null);
+  }
+  if (typeof raw === 'object') {
+    const inner = raw.textOverflow !== undefined ? raw.textOverflow
+      : (raw['text-overflow'] !== undefined ? raw['text-overflow'] : (raw.value !== undefined ? raw.value : raw.text));
+    return normalizeTextOverflowValue(inner);
+  }
+  return null;
+}
+
+function textOverflowFromDeclarations(text) {
+  let found = null;
+  const decls = String(text).split(';');
+  for (let i = 0; i < decls.length; i++) {
+    const decl = decls[i];
+    const idx = decl.indexOf(':');
+    if (idx < 0) continue;
+    if (decl.slice(0, idx).trim().toLowerCase() !== 'text-overflow') continue;
+    const val = decl.slice(idx + 1).trim().replace(/!important\s*$/i, '').trim();
+    const norm = normalizeTextOverflowValue(val);
+    if (norm) found = norm;
+  }
+  return found;
+}
+
+function textOverflowFromStyleFields(source) {
+  if (source == null) return null;
+  if (typeof source === 'string') return textOverflowFromDeclarations(source);
+  if (typeof source !== 'object') return null;
+  try {
+    const direct = normalizeTextOverflowValue(
+      source.textOverflow !== undefined ? source.textOverflow : source['text-overflow']
+    );
+    if (direct) return direct;
+  } catch (_directError) { /* fall through */ }
+  try {
+    const css = source.cssText;
+    if (typeof css === 'string') {
+      const fromCss = textOverflowFromDeclarations(css);
+      if (fromCss) return fromCss;
+    }
+  } catch (_cssError) { /* ignore */ }
+  try {
+    const getProp = source.getPropertyValue;
+    if (typeof getProp === 'function') {
+      const v = getProp.call(source, 'text-overflow');
+      const norm = normalizeTextOverflowValue(v);
+      if (norm) return norm;
+    }
+  } catch (_getError) { /* ignore */ }
+  return null;
+}
+
+function textOverflowOfNode(env, node) {
+  if (!node || typeof node !== 'object') return null;
+  const cache = env.textOverflowCache || (env.textOverflowCache = new Map());
+  if (cache.has(node)) return cache.get(node);
+  let value = null;
+  try {
+    const record = env.getStyle ? env.getStyle(node) : null;
+    if (record != null) value = textOverflowFromStyleFields(record);
+  } catch (_recordError) { value = null; }
+  if (value == null) {
+    try { value = textOverflowFromStyleFields(node.style); } catch (_styleError) { value = null; }
+  }
+  if (value == null && typeof env.getTextOverflow === 'function') {
+    try { value = normalizeTextOverflowValue(env.getTextOverflow(node)); } catch (_hookError) { value = null; }
+  }
+  if (value == null && env.textOverflowDefault != null) {
+    value = env.textOverflowDefault;
+  }
+  cache.set(node, value);
+  return value;
+}
+
+function textOverflowDeclaredInChain(env, node) {
+  let cur = node;
+  const seen = new Set();
+  while (cur && typeof cur === 'object' && !seen.has(cur)) {
+    seen.add(cur);
+    const v = textOverflowOfNode(env, cur);
+    if (v != null) return v === 'ellipsis';
+    cur = cur.parentNode && typeof cur.parentNode === 'object' ? cur.parentNode : null;
+  }
+  return false;
+}
+
+function widestPrefixFitting(env, text, style, record, budget) {
+  const chars = Array.from(typeof text === 'string' ? text : '');
+  let lo = 0;
+  let hi = chars.length;
+  let best = 0;
+  while (lo <= hi) {
+    const mid = (lo + hi) >> 1;
+    const candidate = chars.slice(0, mid).join('') + ELLIPSIS_CHAR;
+    const m = measureRunRaw(env, candidate, style, record, null);
+    if (m.width <= budget + LAYOUT_EPS) {
+      best = mid;
+      lo = mid + 1;
+    } else {
+      hi = mid - 1;
+    }
+  }
+  return best;
+}
+
+function createTextBox(env, node, x, y, measured, clipOwner, lineAnchorX, wrappedLineShiftY = 0, availableWidth = null) {
+  // M740: ellipsis truncation. Conditions (CSS Text 3 §5.2 + engine model):
+  // single line, nowrap text style, finite available width smaller than the
+  // measured text, clipping overflow on the nearest clipping ancestor (or a
+  // clipping container passed via availableWidth context), and an explicit
+  // ellipsis declaration on the text node or an ancestor (text-overflow is
+  // not inherited in CSS; the fruit-ninja `.mode-copy small` case declares it
+  // on the <small> itself, whose text child inherits the computed record in
+  // the real resolver — the ancestor walk covers host harnesses that put the
+  // declaration on the element instead). Truncation replaces the box's line
+  // with the longest fitting prefix + U+2026 measured through the host
+  // measurer; glyph painting of the ellipsis itself stays host-side.
+  let ellipsisApplied = false;
+  let effectiveMeasured = measured;
+  if (availableWidth != null && Number.isFinite(availableWidth) && availableWidth >= 0
+    && measured.lines.length <= 1 && measured.width > availableWidth + LAYOUT_EPS) {
+    const style = getSnapshot(env, env.getStyle ? env.getStyle(node) : null);
+    const nowrap = !allowsSoftWrap(style.whiteSpace);
+    if (nowrap && textOverflowDeclaredInChain(env, node)) {
+      const record = env.getStyle ? env.getStyle(node) : null;
+      const fullText = getNodeText(node);
+      const ellipsisM = measureRunRaw(env, ELLIPSIS_CHAR, style, record == null ? null : record, null);
+      if (ellipsisM.width <= availableWidth + LAYOUT_EPS) {
+        const prefixLen = widestPrefixFitting(env, fullText, style, record == null ? null : record, availableWidth);
+        const prefix = Array.from(typeof fullText === 'string' ? fullText : '').slice(0, prefixLen).join('');
+        const truncated = measureRunRaw(env, prefix + ELLIPSIS_CHAR, style, record == null ? null : record, null);
+        const lineH = truncated.height > 0 ? truncated.height : measured.height;
+        effectiveMeasured = {
+          width: availableWidth,
+          height: lineH,
+          lines: [{ x: 0, y: 0, w: availableWidth, h: lineH }],
+        };
+        ellipsisApplied = true;
+      }
+    }
+  }
+  measured = effectiveMeasured;
   const lines = measured.lines.map((l, i) => ({
     x: (i === 0 || lineAnchorX == null) ? x + l.x : lineAnchorX + l.x,
     y: y + l.y + (i > 0 ? wrappedLineShiftY : 0),
@@ -1519,6 +1699,7 @@ function createTextBox(env, node, x, y, measured, clipOwner, lineAnchorX, wrappe
     scrollWidth: undefined,
     selfClip: null,
   };
+  if (ellipsisApplied) box.ellipsis = true;
   env.records.push(box);
   if (env.stack.length > 0) env.stack[env.stack.length - 1].children.push(box);
   return box;
@@ -1627,6 +1808,11 @@ function preferredBorderWCore(env, node, cbW, ignoreWidth, blockified) {
   // §5.2 cyclic percentages; cf. the grid item rule in gridIntrinsicContentWCore).
   const intrinsicInline = S.display === DISPLAY.INLINE && !blockified;
   const pctWidth = S.width && S.width.u === UNIT.PCT;
+  // M740: empty inline with definite width keeps it intrinsically too (see
+  // emptyInlineDeclaredBorderW note); non-empty inline keeps the ignore rule.
+  const emptyInlineDeclared = intrinsicInline && !ignoreWidth && !pctWidth
+    ? emptyInlineDeclaredBorderW(env, node, S, cbW)
+    : null;
   const specW = (ignoreWidth || intrinsicInline || pctWidth) ? null : resolveLength(S.width, cbW, S, vp, remBase);
   if (specW != null) {
     const raw = isBorderBox ? specW : specW + padH;
@@ -1692,6 +1878,10 @@ function preferredBorderWCore(env, node, cbW, ignoreWidth, blockified) {
     inner = Math.max(maxBlock, inlineSum);
   }
   // M579: inline nodes ignore min/max-width in intrinsic contributions too.
+  // M740: except an empty inline whose declared width participates normally.
+  if (emptyInlineDeclared != null) {
+    return Math.max(0, clampWidthConstraint(S, E, emptyInlineDeclared, isBorderBox, cbW, vp, remBase, true));
+  }
   if (intrinsicInline) return Math.max(0, inner + padH);
   return Math.max(0, clampWidthConstraint(S, E, inner + padH, isBorderBox, cbW, vp, remBase, true));
 }
@@ -1772,6 +1962,54 @@ function registerOutOfFlow(env, frame, node, S, flowPos) {
 // 块流 / 行内流
 // ---------------------------------------------------------------------------
 
+// M740 (fruit-ninja `.title-slash`): an empty non-replaced inline box with a
+// definite declared width/height must keep that size in inline formatting
+// (CSS2 §10.3.1 ignores width/height for non-replaced inline boxes that have
+// content boxes to size around; an element with no in-flow content has no
+// inline content to lay out, so honoring the declaration is the only way the
+// box does not collapse to 0x0 — and its absolutely-positioned descendants'
+// containing block collapses with it). Non-empty inline elements keep the
+// M579 ignore rule untouched.
+function inlineHasInFlowContent(env, node) {
+  const kids = getFlowChildren(env, node);
+  for (let i = 0; i < kids.length; i++) {
+    const kid = kids[i];
+    if (isTextNode(kid)) {
+      const t = getNodeText(kid);
+      if (t !== '') return true;
+      continue;
+    }
+    const kS = getSnapshot(env, env.getStyle(kid));
+    if (kS.display === DISPLAY.NONE) continue;
+    if (kS.position === POSITION.ABSOLUTE || kS.position === POSITION.FIXED) continue;
+    return true;
+  }
+  return false;
+}
+
+function emptyInlineDeclaredBorderW(env, node, S, cbW) {
+  if (!S || S.display !== DISPLAY.INLINE) return null;
+  if (inlineHasInFlowContent(env, node)) return null;
+  const specW = resolveLength(S.width, cbW, S, env.viewport, env.rootFontSize);
+  if (specW == null) return null;
+  const E = edgesFor(env, node, S);
+  const isBorderBox = S.boxSizing === BOX_SIZING.BORDER_BOX;
+  const padH = E.padH + E.borH;
+  return Math.max(0, isBorderBox ? specW : specW + padH);
+}
+
+function computeInlineItemBorderH(env, item, cbH) {
+  const S = item.S;
+  if (!S || S.display !== DISPLAY.INLINE) return null;
+  if (inlineHasInFlowContent(env, item.node)) return null;
+  const specH = resolveLength(S.height, cbH, S, env.viewport, env.rootFontSize);
+  if (specH == null) return null;
+  const E = edgesFor(env, item.node, S);
+  const isBorderBox = S.boxSizing === BOX_SIZING.BORDER_BOX;
+  const padV = E.padV + E.borV;
+  return Math.max(0, isBorderBox ? specH : specH + padV);
+}
+
 function computeInlineItemBorderW(env, item, cbW) {
   const S = item.S;
   const E = edgesFor(env, item.node, S);
@@ -1781,6 +2019,9 @@ function computeInlineItemBorderW(env, item, cbW) {
   if (S.display !== DISPLAY.INLINE) {
     const specW = resolveLength(S.width, cbW, S, env.viewport, env.rootFontSize);
     if (specW != null) borderW = isBorderBox ? specW : specW + padH;
+  } else {
+    // M740: empty inline with definite width keeps it (see helper note).
+    borderW = emptyInlineDeclaredBorderW(env, item.node, S, cbW);
   }
   if (borderW == null) {
     const pref = preferredBorderW(env, item.node, cbW, S.display === DISPLAY.INLINE);
@@ -1788,7 +2029,15 @@ function computeInlineItemBorderW(env, item, cbW) {
     borderW = Math.min(pref, avail);
   }
   // M579: inline ignores min/max-width at placement too (cf. layoutElement).
-  if (S.display === DISPLAY.INLINE) return Math.max(0, borderW);
+  // M740: an empty inline whose borderW came from its definite declaration
+  // (not from the intrinsic fallback) participates in min/max clamping.
+  if (S.display === DISPLAY.INLINE) {
+    const declared = emptyInlineDeclaredBorderW(env, item.node, S, cbW);
+    if (declared != null && borderW === declared) {
+      return Math.max(0, clampWidthConstraint(S, E, borderW, isBorderBox, cbW, env.viewport, env.rootFontSize));
+    }
+    return Math.max(0, borderW);
+  }
   return Math.max(0, clampWidthConstraint(S, E, borderW, isBorderBox, cbW, env.viewport, env.rootFontSize));
 }
 
@@ -1870,6 +2119,11 @@ function verticalAlignOf(env, node, record) {
 }
 
 function layoutInlineRun(env, items, ctx) {
+  // M740: ellipsis available width. Only a clipping container (ctx.clipsOverflow
+  // from layoutBlock's frame) may truncate; the remaining line width at the
+  // item's start is the budget (multi-item lines truncate against the space
+  // left on their line, matching single-line block behaviour).
+  const clipsOverflow = !!ctx.clipsOverflow;
   // M658: vertical-align 在段落级、行级结算（CSS2 §9.4.2）。行内项按
   // margin 宽测量后逐行分组：先以行顶为基准排布各行并记录每项的外框
   // [marginTopOffset, borderBottom)，再按声明的 vertical-align 相对行框
@@ -1989,7 +2243,10 @@ function layoutInlineRun(env, items, ctx) {
           }
         }
       }
-      const box = createTextBox(env, item.node, x, y, measured, ctx.clipOwner, ctx.left, wrappedShiftY);
+      const ellipsisAvail = clipsOverflow && Number.isFinite(ctx.width)
+        ? Math.max(0, ctx.width - startCursorX)
+        : null;
+      const box = createTextBox(env, item.node, x, y, measured, ctx.clipOwner, ctx.left, wrappedShiftY, ellipsisAvail);
       const lastLine = measured.lines.length ? measured.lines[measured.lines.length - 1] : null;
       const placedLast = box.lines.length ? box.lines[box.lines.length - 1] : null;
       const textBottom = y + Math.max(box.h, placedLast ? placedLast.y - y + placedLast.h : 0);
@@ -2015,6 +2272,10 @@ function layoutInlineRun(env, items, ctx) {
         itemBaseY = y;
       }
     } else {
+      // M740: lock the empty-inline declared height explicitly so the line
+      // box grows to contain it (layoutElement's declared-height path also
+      // honours it now that forcedBorderW no longer suppresses height).
+      const forcedH = computeInlineItemBorderH(env, item, ctx.cbH);
       const box = layoutElement(env, item.node, item.S, {
         mode: 'inline',
         cbX: x,
@@ -2022,6 +2283,7 @@ function layoutInlineRun(env, items, ctx) {
         cbW: ctx.width,
         cbH: ctx.cbH,
         forcedBorderW: borderW,
+        forcedBorderH: forcedH,
         clipOwner: ctx.clipOwner,
       });
       const itemBottom = y + box.h + mb;
@@ -2059,6 +2321,7 @@ function layoutBlock(env, node, S, box, frame, contentX, contentY, contentW, def
       width: contentW,
       cbH: definiteContentH,
       clipOwner: frame.clipOwner,
+      clipsOverflow: box.clipsSelf === true,
     });
     inlineItems = [];
     pendingRunBottom = null;
@@ -2109,6 +2372,7 @@ function layoutBlock(env, node, S, box, frame, contentX, contentY, contentW, def
               width: contentW,
               cbH: definiteContentH,
               clipOwner: frame.clipOwner,
+              clipsOverflow: box.clipsSelf === true,
             }));
             pendingRunCount = inlineItems.length;
           }
@@ -2529,7 +2793,12 @@ function layoutFlex(env, node, S, box, frame, contentX, contentY, contentW, defi
       const physX = isRow ? mainCoord : crossCoord;
       const physY = isRow ? crossCoord : mainCoord;
       if (it.kind === 'text') {
-        createTextBox(env, it.node, physX, physY, it.measured, clipOwner);
+        // M740: flex text items truncate only inside a clipping container;
+        // budget is the remaining main-axis space on this line.
+        const flexAvail = box.clipsSelf === true && Number.isFinite(contentW)
+          ? Math.max(0, contentW - (physX - contentX))
+          : null;
+        createTextBox(env, it.node, physX, physY, it.measured, clipOwner, null, 0, flexAvail);
       } else {
         layoutElement(env, it.node, it.S, {
           mode: 'placed',
@@ -3555,6 +3824,10 @@ function minContentBorderWCore(env, node, cbW, blockified) {
   // ignores width/min/max; percentages behave as auto during intrinsic sizing.
   const intrinsicInline = S.display === DISPLAY.INLINE && !blockified;
   const pctWidth = S.width && S.width.u === UNIT.PCT;
+  // M740: empty inline keeps its definite declared width in min-content too.
+  const emptyInlineDeclared = intrinsicInline && !pctWidth
+    ? emptyInlineDeclaredBorderW(env, node, S, cbW)
+    : null;
   const specW = (intrinsicInline || pctWidth) ? null : resolveLength(S.width, cbW, S, vp, remBase);
   if (specW != null) {
     const raw = isBorderBox ? specW : specW + padH;
@@ -3623,6 +3896,10 @@ function minContentBorderWCore(env, node, cbW, blockified) {
     inner = Math.max(maxBlock, inlineSum);
   }
   // M579: inline nodes ignore min/max-width in min-content contributions too.
+  // M740: except an empty inline whose declared width participates normally.
+  if (emptyInlineDeclared != null) {
+    return Math.max(0, clampWidthConstraint(S, E, emptyInlineDeclared, isBorderBox, cbW, vp, remBase, true));
+  }
   if (intrinsicInline) return Math.max(0, inner + padH);
   return Math.max(0, clampWidthConstraint(S, E, inner + padH, isBorderBox, cbW, vp, remBase, true));
 }
@@ -3766,7 +4043,10 @@ function layoutGrid(env, node, S, box, frame, gs, contentX, contentY, contentW, 
       let ty = areaY;
       if (a === 'center') ty = areaY + (areaH - m.height) / 2;
       else if (a === 'end') ty = areaY + areaH - m.height;
-      createTextBox(env, it.node, tx, ty, m, clipOwner);
+      // M740: grid text items truncate against their area width only when
+      // the grid container clips overflow.
+      const gridAvail = box.clipsSelf === true ? Math.max(0, areaW) : null;
+      createTextBox(env, it.node, tx, ty, m, clipOwner, null, 0, gridAvail);
       continue;
     }
     const kS = it.S;
@@ -3973,6 +4253,10 @@ function layoutElement(env, node, S, input) {
     borderH = input.forcedBorderH;
     heightDefinite = true;
   } else if (!ignoreBoxProps) {
+    // M740: forcedBorderW locks width only, but the declared-height gate
+    // stays ignoreBoxProps for non-empty inline boxes (M579). Empty sized
+    // inline boxes get their height via forcedBorderH from the inline-run
+    // placement (computeInlineItemBorderH), which takes precedence above.
     const specH = resolveLength(S.height, cbH, S, vp, remBase);
     if (specH != null) {
       borderH = isBorderBox ? specH : specH + padV;
@@ -4160,6 +4444,7 @@ function finalizeRecords(env) {
       clipRect: clipRect ? [clipRect[0], clipRect[1], clipRect[2], clipRect[3]] : null,
     };
     if (rec.scrollWidth !== undefined) out.scrollWidth = rec.scrollWidth;
+    if (rec.ellipsis) out.ellipsis = true;
     nodes.set(node, out);
   }
   for (let i = 0; i < pseudoRecs.length; i++) {
@@ -4182,6 +4467,7 @@ function finalizeRecords(env) {
       clipRect: clipRect ? [clipRect[0], clipRect[1], clipRect[2], clipRect[3]] : null,
     };
     if (rec.scrollWidth !== undefined) box.scrollWidth = rec.scrollWidth;
+    if (textRec && textRec.ellipsis) box.ellipsis = true;
     let byPseudo = pseudos.get(origin);
     if (!byPseudo) {
       byPseudo = new Map();
@@ -4233,6 +4519,9 @@ function performLayout(env, rootNode, options) {
   env.getPseudoStyle = typeof opts.getPseudoStyle === 'function' ? opts.getPseudoStyle : null;
   env.getPseudoBox = typeof opts.getPseudoBox === 'function' ? opts.getPseudoBox : null;
   env.getPseudoContent = typeof opts.getPseudoContent === 'function' ? opts.getPseudoContent : null;
+  env.getTextOverflow = typeof opts.getTextOverflow === 'function' ? opts.getTextOverflow : null;
+  env.textOverflowDefault = normalizeTextOverflowValue(opts.textOverflow);
+  env.textOverflowCache = new Map();
   env.pseudoEnabled = !!(env.getPseudoStyle || env.getPseudoBox);
   env.pseudoChildrenCache = new Map();
   const baseGetStyle = typeof opts.getStyleRecord === 'function' ? opts.getStyleRecord : defaultGetStyleRecord;
@@ -4322,6 +4611,8 @@ export function createJsLayout(options = {}) {
     defaultGetPseudoStyle: typeof opts.getPseudoStyle === 'function' ? opts.getPseudoStyle : null,
     defaultGetPseudoBox: typeof opts.getPseudoBox === 'function' ? opts.getPseudoBox : null,
     defaultGetPseudoContent: typeof opts.getPseudoContent === 'function' ? opts.getPseudoContent : null,
+    defaultGetTextOverflow: typeof opts.getTextOverflow === 'function' ? opts.getTextOverflow : null,
+    defaultTextOverflow: opts.textOverflow,
   };
 
   function layoutTree(rootNode, callOptions = {}) {
@@ -4347,6 +4638,12 @@ export function createJsLayout(options = {}) {
     }
     if (typeof mergedOpts.getPseudoContent !== 'function' && baseEnv.defaultGetPseudoContent) {
       mergedOpts.getPseudoContent = baseEnv.defaultGetPseudoContent;
+    }
+    if (typeof mergedOpts.getTextOverflow !== 'function' && baseEnv.defaultGetTextOverflow) {
+      mergedOpts.getTextOverflow = baseEnv.defaultGetTextOverflow;
+    }
+    if (mergedOpts.textOverflow === undefined && baseEnv.defaultTextOverflow !== undefined) {
+      mergedOpts.textOverflow = baseEnv.defaultTextOverflow;
     }
     const { nodes, pseudos } = performLayout(env, rootNode, mergedOpts);
     engineState.layoutPasses += 1;

@@ -60,6 +60,8 @@ import {
   writeRenderInstance,
   writeInstanceWithTextShadow,
   expandGlyphTextShadowSpecs,
+  expandBoxShadowSpecs,
+  expandShadowSpecs,
   ensureGradientTableGLTexture,
   normalizeGradientTableInput,
   unwrapTextureHandle,
@@ -299,7 +301,12 @@ function planItemRequiresCanonicalization(item) {
   // M700 R2 (rev2 P2-2): a GLYPH plan item carrying text-shadow layers must
   // go through the repack path so `_repackLegacyPlanItems` expands it into
   // shadow copies + fill instead of silently dropping the layers.
+  // M741 (M730 fruit-ninja B2): a BOX plan item carrying `boxShadow` layers
+  // (the raw resolver/plan array form, which `packRenderPlan` writes as a
+  // plain fill with no shadow slots) needs the same repack so its layers
+  // become OUTER/INSET_SHADOW instances instead of vanishing.
   if (planItemHasTextShadow(item)) return true;
+  if (planItemHasBoxShadow(item)) return true;
   return false;
 }
 
@@ -311,6 +318,15 @@ function planItemHasTextShadow(item) {
   if (!item || typeof item !== 'object') return false;
   try {
     return expandGlyphTextShadowSpecs(item).length > 1;
+  } catch (_e) {
+    return false;
+  }
+}
+
+function planItemHasBoxShadow(item) {
+  if (!item || typeof item !== 'object') return false;
+  try {
+    return expandBoxShadowSpecs(item).length > 1;
   } catch (_e) {
     return false;
   }
@@ -1061,9 +1077,11 @@ export class WebGL2InstancedRenderer {
     // M700 R2 (rev2 P2-2): GLYPH items with text-shadow expand to copies +
     // fill; size the buffer for the expanded count and write through the
     // expanding writer so plan-level textShadow reaches the screen.
+    // M741: BOX items with boxShadow expand the same way (the writer routes
+    // through the combined box+text expansion).
     let expandedCount = count;
     for (let i = 0; i < count; i += 1) {
-      expandedCount += Math.max(0, expandGlyphTextShadowSpecs(items[i]).length - 1);
+      expandedCount += Math.max(0, expandShadowSpecs(items[i]).length - 1);
     }
     const needed = expandedCount * INSTANCE_STRIDE_FLOATS;
     if (!this._repackBuffer || this._repackBuffer.length < needed) {
