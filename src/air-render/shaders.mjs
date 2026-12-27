@@ -68,6 +68,21 @@
  *                            顶点着色器按 max(width + offset, 0) + 1 外扩 quad（负 offset
  *                            不外扩）。阴影分支优先于本位（同置时走阴影，本位须由打包对账
  *                            清除）；dashed/dotted 等非 solid 样式在打包层不置本位（不绘制）。
+ *   bit10 (1024) FORM_CONTROL  原生表单控件原语（M873，M836 G16/G23）：仅纯控件实例生效
+ *                            （kind 取 BOX，rect 为控件盒）。打包约定（batch.mjs
+ *                            createInstanceFields 的 formControl 声明）：aExtra =
+ *                            [mode, slot1, slot2, slot3]（CSS px/无量纲，见 EXTRA_SLOTS）：
+ *                            mode 0=range track（slot1=fraction 0..1，aColor 为轨道基色、
+ *                            aBorderColor 为已填充段色即 accent 色）、1=range thumb
+ *                            （slot3=borderWidthPx，aBorderColor 为拇指描边色，靠 aRadius
+ *                            画圆 pill/circle）、2=checkbox（slot1=checked、slot2=
+ *                            indeterminate，aColor 为盒底色、aBorderColor 为勾/横杠色）、
+ *                            3=radio（slot1=checked、slot2=dotScale 0..1，aBorderColor
+ *                            为中心点色）。片元按边框盒 SDF（radio 按圆 SDF）与标记 SDF
+ *                            合成；未填充/未勾选段只画底色。焦点环不走本位，用 OUTLINE
+ *                            位空心带（offset 正值环在控件外）。阴影分支优先于本位（同置
+ *                            时走阴影，本位须由打包对账清除）；顶点不外扩 quad（track/thumb
+ *                            矩形即实例矩形，焦点环由 OUTLINE 实例外扩）。
  *   bit8 (256) GLYPH_GRADIENT_FILL 渐变透字填充（M820，background-clip:text）：仅 GLYPH 类生效；
  *                            填充色不再取 aColor tint，而是按片元布局坐标在元素框内求渐变。
  *                            打包约定（batch.mjs createInstanceFields）：aColor 复用为
@@ -117,9 +132,15 @@ export const INSTANCE_FLAGS = Object.freeze({
   // 0x3ff; pure outline instances pack as BOX kind with aExtra
   // [outlineWidthPx, outlineOffsetPx, 0, 0] and the outline color in aColor.
   OUTLINE: 512,
+  // M873 (M836 G16/G23): native form-control primitives (range track/thumb,
+  // checkbox check/bar, radio dot). Bit 10 widens the known mask to 0x7ff;
+  // pure control instances pack as BOX kind — mode slots live in aExtra:
+  // track [0, fraction, 0, 0], thumb [1, 0, 0, borderWidthPx],
+  // checkbox [2, checked, indeterminate, 0], radio [3, checked, dotScale, 0].
+  FORM_CONTROL: 1024,
 });
 
-export const INSTANCE_FLAGS_KNOWN_MASK = 0x3ff;
+export const INSTANCE_FLAGS_KNOWN_MASK = 0x7ff;
 
 // M788 clip-path shader bound: the polygon branch rasterizes at most this
 // many vertices by texelFetch from the clip data texture (see batch.mjs
@@ -190,6 +211,13 @@ export const EXTRA_SLOTS = Object.freeze({
   radialCenterY: 3,
   radialStopBaseInUV: 0,
   radialStopCountInUV: 1,
+  // M873 form-control modes (aExtra slots, per-mode meaning in shaders header).
+  formControlMode: 0,
+  formControlFraction: 1,
+  formControlChecked: 1,
+  formControlIndeterminate: 2,
+  formControlDotScale: 2,
+  formControlBorderWidth: 3,
 });
 
 function glslVecType(size) {
@@ -308,6 +336,7 @@ export const MAIN_FRAGMENT_SHADER = [
   `const int FLAG_CLIP_PATH = ${INSTANCE_FLAGS.CLIP_PATH};`,
   `const int FLAG_GLYPH_GRADIENT_FILL = ${INSTANCE_FLAGS.GLYPH_GRADIENT_FILL};`,
   `const int FLAG_OUTLINE = ${INSTANCE_FLAGS.OUTLINE};`,
+  `const int FLAG_FORM_CONTROL = ${INSTANCE_FLAGS.FORM_CONTROL};`,
   `const int MAX_CLIP_POINTS = ${MAX_CLIP_POLYGON_POINTS};`,
   `const int CLIP_KIND_POLYGON = ${CLIP_SHAPE_KIND.POLYGON};`,
   `const int CLIP_KIND_INSET = ${CLIP_SHAPE_KIND.INSET};`,
@@ -556,6 +585,75 @@ export const MAIN_FRAGMENT_SHADER = [
   '      discard;',
   '    }',
   '    outColor = vec4(vColor.rgb * oa, oa);',
+  '    return;',
+  '  }',
+  // M873 native form controls (mode in vExtra.x; CSS px unless noted).
+  // 0 range track: base fill aColor left of fraction in accent aBorderColor;
+  // 1 range thumb: filled circle/pill ringed by aBorderColor (border vExtra.w);
+  // 2 checkbox: base box aColor, check (V band SDFs) or indeterminate bar
+  //    in aBorderColor when checked/indeterminate; 3 radio: circle by
+  //    circular SDF, centre dot in aBorderColor scaled by dotScale vExtra.z.
+  '  if ((flags & FLAG_FORM_CONTROL) != 0) {',
+  '    float mode = vExtra.x + 0.5;',
+  '    int fcMode = int(vExtra.x + 0.5);',
+  '    float fcCov = clamp(0.5 - sdRoundedBox(vLocalPx, vHalfSizePx, radiiPx), 0.0, 1.0);',
+  '    if (fcMode == 3) {',
+  '      float fcRad = min(vHalfSizePx.x, vHalfSizePx.y);',
+  '      fcCov = clamp(0.5 - (length(vLocalPx) - fcRad), 0.0, 1.0);',
+  '    }',
+  '    vec4 fcBase = toPremul(vColor) * fcCov * clipCov;',
+  '    vec4 fcOut = fcBase;',
+  '    float fcMarkCov = 0.0;',
+  '    if (fcMode == 0) {',
+  '      float frac = clamp(vExtra.y, 0.0, 1.0);',
+  '      float edgePx = (frac * 2.0 - 1.0) * vHalfSizePx.x;',
+  '      float filled = clamp(0.5 - (vLocalPx.x - edgePx), 0.0, 1.0);',
+  '      fcMarkCov = clamp(filled, 0.0, 1.0) * fcCov;',
+  '    } else if (fcMode == 2) {',
+  '      float checked = step(0.5, vExtra.y);',
+  '      float indet = step(0.5, vExtra.z);',
+  '      vec2 hp = max(vHalfSizePx, vec2(0.0001));',
+  '      vec2 np = vLocalPx / hp;',
+  '      float dShort = abs((np.y - 0.25) - (np.x + 0.35) * 0.9);',
+  '      float dLong = abs((np.y + 0.35) - (np.x - 0.05) * -0.8);',
+  '      vec2 tip = vec2(-0.35, 0.25);',
+  '      vec2 mid = vec2(0.05, -0.15);',
+  '      vec2 end = vec2(0.55, -0.45);',
+  '      vec2 ba1 = mid - tip;',
+  '      vec2 ba2 = end - mid;',
+  '      float t1 = clamp(dot(np - tip, ba1) / max(dot(ba1, ba1), 0.0001), 0.0, 1.0);',
+  '      float t2 = clamp(dot(np - mid, ba2) / max(dot(ba2, ba2), 0.0001), 0.0, 1.0);',
+  '      float dCheck = min(length(np - (tip + ba1 * t1)), length(np - (mid + ba2 * t2)));',
+  '      float checkCov = clamp(0.5 - (dCheck - 0.16) * min(hp.x, hp.y), 0.0, 1.0);',
+  '      float barCov = clamp(0.5 - (max(abs(np.y), abs(np.x) - 0.35)) * min(hp.x, hp.y), 0.0, 1.0);',
+  '      float mark = max(checkCov * checked, barCov * indet);',
+  '      fcMarkCov = clamp(mark, 0.0, 1.0) * fcCov;',
+  '    } else if (fcMode == 3) {',
+  '      float checked = step(0.5, vExtra.y);',
+  '      float ds = clamp(vExtra.z, 0.0, 1.0);',
+  '      float fcRad2 = min(vHalfSizePx.x, vHalfSizePx.y) * ds * 0.5;',
+  '      float dotCov = clamp(0.5 - (length(vLocalPx) - fcRad2), 0.0, 1.0);',
+  '      fcMarkCov = dotCov * checked;',
+  '    } else if (fcMode == 1) {',
+  '      float bwPx = max(vExtra.w * uDpr, 0.0);',
+  '      float innerCov = fcCov;',
+  '      if (bwPx > 0.0) {',
+  '        vec2 bInT = max(vHalfSizePx - vec2(bwPx), vec2(0.0));',
+  '        float dInT = sdRoundedBox(vLocalPx, bInT, max(radiiPx - vec4(bwPx), vec4(0.0)));',
+  '        innerCov = clamp(0.5 - dInT, 0.0, 1.0);',
+  '      }',
+  '      vec4 ringC = combineFillAndBorder(toPremul(vColor), fcCov, innerCov, bwPx, vBorderColor);',
+  '      fcOut = ringC * clipCov;',
+  '      fcMarkCov = 0.0;',
+  '    }',
+  '    if (fcMode != 1) {',
+  '      vec4 markPremul = vec4(vBorderColor.rgb * vBorderColor.a, vBorderColor.a) * fcMarkCov;',
+  '      fcOut = markPremul + fcBase * (1.0 - markPremul.a);',
+  '    }',
+  '    if (fcOut.a <= 0.0) {',
+  '      discard;',
+  '    }',
+  '    outColor = fcOut;',
   '    return;',
   '  }',
   '  if (kind == KIND_SOLID || kind == KIND_BOX) {',

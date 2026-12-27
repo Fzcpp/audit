@@ -139,6 +139,7 @@ import {
   buildRenderPlan,
   createDrawRenderPlan,
   isBackdropBlurRenderItem,
+  isFilterRenderItem,
   createGradientTableBuilder,
   createGlyphsUnavailableError,
   formatFontFamilyList,
@@ -182,6 +183,15 @@ function optionalMs(value) {
 // The trailing segment (content after the last backdrop) carries no backdrop
 // items. Returns null when the plan has no backdrop-blur items (legacy
 // single-draw path). Exported for RC2-level tests.
+//
+// M851 r2 (P1-A): element-`filter` composite items (`LAYER_QUAD` role
+// `'filter'`) are excluded from `drawItems` exactly like backdrop items —
+// they are composite-pass inputs, never renderer draws — but they do NOT
+// close a segment: the filter applies to its element's subtree in plan
+// order, so the item rides the segment it falls in (`filterItems`, full-plan
+// indices) and the composite ctx carries it. Without this exclusion a
+// filter item packed into a segment draw throws TEXTURE_MISSING in
+// air-render (LAYER_QUAD is a textured kind with no textureRef).
 export function planBackdropDrawSegments(plan) {
   if (!plan || typeof plan !== 'object' || !Array.isArray(plan.items)) return null;
   const items = plan.items;
@@ -191,7 +201,7 @@ export function planBackdropDrawSegments(plan) {
   }
   if (backdropCount === 0) return null;
   const segments = [];
-  let current = { drawItems: [], backdropItems: [] };
+  let current = { drawItems: [], backdropItems: [], filterItems: [] };
   let inBackdropRun = false;
   for (let i = 0; i < items.length; i++) {
     const item = items[i];
@@ -200,9 +210,16 @@ export function planBackdropDrawSegments(plan) {
       inBackdropRun = true;
       continue;
     }
+    if (isFilterRenderItem(item)) {
+      // No segment boundary: the filter item belongs to the segment before
+      // it (the element's own paint + backdrop run), and the trailing
+      // segment carries filters that follow the last backdrop run.
+      current.filterItems.push({ item, itemIndex: i });
+      continue;
+    }
     if (inBackdropRun) {
       segments.push(current);
-      current = { drawItems: [], backdropItems: [] };
+      current = { drawItems: [], backdropItems: [], filterItems: [] };
       inBackdropRun = false;
     }
     current.drawItems.push({ item, fullIndex: i });
@@ -223,12 +240,26 @@ export function planBackdropDrawSegments(plan) {
 // items with FULL-PLAN itemIndex values — the renderer never draws them,
 // so the indices only serve composite/diagnostic consumers; the composite
 // ctx carries the same `backdropItems`/`backdropBlurs` for the segment.
+//
+// M851 r2 (P1-A): `filters` mirrors `backdropBlurs` — the segment view holds
+// ONLY this segment's filter items with FULL-PLAN itemIndex values (the
+// renderer never draws them; `createDrawRenderPlan` keeps the mirror at
+// full-plan indices the same way). A filter item smuggled into `drawItems`
+// (hand-built segment) is moved to `filterItems` here so it can never reach
+// the renderer pack either.
 export function createSegmentDrawPlan(plan, segment, fullIndexToDrawIndex) {
   if (!plan || typeof plan !== 'object' || !segment || !Array.isArray(segment.drawItems)) return null;
-  const drawItems = segment.drawItems.map((d) => d.item);
+  // Defensive (M851 r2): filter items in drawItems degrade to filterItems.
+  const smuggledFilters = [];
+  const effectiveDrawItems = [];
+  for (const entry of segment.drawItems) {
+    if (entry && isFilterRenderItem(entry.item)) smuggledFilters.push(entry);
+    else effectiveDrawItems.push(entry);
+  }
+  const drawItems = effectiveDrawItems.map((d) => d.item);
   const localOrdinal = new Map();
-  for (let i = 0; i < segment.drawItems.length; i++) {
-    localOrdinal.set(segment.drawItems[i].fullIndex, i);
+  for (let i = 0; i < effectiveDrawItems.length; i++) {
+    localOrdinal.set(effectiveDrawItems[i].fullIndex, i);
   }
   const remapLocal = (index) => (Number.isInteger(index) && localOrdinal.has(index) ? localOrdinal.get(index) : -1);
   const remapList = (list, key) => {
@@ -267,6 +298,23 @@ export function createSegmentDrawPlan(plan, segment, fullIndexToDrawIndex) {
   const segmentBackdropBlurs = Array.isArray(segment.backdropItems)
     ? segment.backdropItems.map((b) => ({ ...b.item, itemIndex: b.itemIndex }))
     : [];
+  // M851 r2 (P1-A): segment filters mirror — this segment's filter items at
+  // FULL-PLAN itemIndex, like backdropBlurs, from the segment's filterItems
+  // plus any filter item smuggled into drawItems above.
+  const segmentFilterByIndex = new Map();
+  const addSegmentFilter = (entry) => {
+    if (!entry || typeof entry !== 'object' || !Number.isInteger(entry.itemIndex)) return;
+    segmentFilterByIndex.set(entry.itemIndex, entry);
+  };
+  if (Array.isArray(segment.filterItems)) {
+    for (const f of segment.filterItems) {
+      addSegmentFilter(f && f.item ? { ...f.item, itemIndex: f.itemIndex } : f);
+    }
+  }
+  for (const entry of smuggledFilters) {
+    addSegmentFilter({ ...entry.item, itemIndex: entry.fullIndex });
+  }
+  const segmentFilters = [...segmentFilterByIndex.values()].sort((a, b) => a.itemIndex - b.itemIndex);
   const pageSet = new Set();
   for (const item of drawItems) {
     pageSet.add(item && Number.isFinite(item.texOrAtlasPage) ? Math.max(0, Math.trunc(item.texOrAtlasPage)) : 0);
@@ -280,6 +328,7 @@ export function createSegmentDrawPlan(plan, segment, fullIndexToDrawIndex) {
     backgroundLayers,
     itemCount: drawItems.length,
     backdropBlurs: segmentBackdropBlurs,
+    ...(Array.isArray(plan.filters) || segmentFilters.length > 0 ? { filters: segmentFilters } : {}),
     texturePages: [...pageSet].sort((a, b) => a - b),
     gradTable: plan.gradTable,
   };
@@ -2288,6 +2337,13 @@ export function createAirRuntime(deps) {
               segInstanceCount,
               segIndex,
             );
+            // M851 r2 (P1-A): this segment's element-filter items ride the
+            // composite ctx with full-plan indices (like backdropItems) on
+            // every segment — including segments without a backdrop run — so
+            // the composite pass can apply them in paint order. They never
+            // enter drawItems/the renderer pack (see planBackdropDrawSegments).
+            const segFilterItems = (Array.isArray(seg.filterItems) ? seg.filterItems : [])
+              .map((f) => ({ itemIndex: f.itemIndex, item: f.item }));
             if (seg.backdropItems.length > 0) {
               // Pre-draw snapshot: capture the framebuffer now (it holds only
               // content painted before this backdrop in plan order). The
@@ -2301,6 +2357,8 @@ export function createAirRuntime(deps) {
                 backdropHover: 'pre-draw',
                 backdropItems: seg.backdropItems.map((b) => ({ itemIndex: b.itemIndex, item: b.item })),
                 backdropBlurs: seg.backdropItems.map((b) => b.item),
+                filterItems: segFilterItems,
+                filters: segFilterItems.map((f) => f.item),
               };
               let snapResult;
               try {
@@ -2332,6 +2390,17 @@ export function createAirRuntime(deps) {
               } else {
                 compositePresentFn(snapshotCtx);
               }
+            } else if (segFilterItems.length > 0) {
+              // Trailing/backdrop-free segment: the snapshot hook still runs
+              // at this segment's paint position so filter items are carried
+              // in paint order (M851 r2). No backdrop blur is implied.
+              compositeSnapshotFn({
+                ...compositeCtx,
+                phase: 'pre-draw-snapshot',
+                segmentIndex: segIndex,
+                filterItems: segFilterItems,
+                filters: segFilterItems.map((f) => f.item),
+              });
             }
             segIndex += 1;
           }

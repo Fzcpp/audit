@@ -71,6 +71,7 @@ import {
   expandGlyphTextShadowSpecs,
   expandBoxShadowSpecs,
   expandOutlineSpecs,
+  expandFormControlSpecs,
   expandShadowSpecs,
   ensureGradientTableGLTexture,
   normalizeGradientTableInput,
@@ -325,6 +326,7 @@ function planItemRequiresCanonicalization(item) {
   if (planItemHasTextShadow(item)) return true;
   if (planItemHasBoxShadow(item)) return true;
   if (planItemHasOutline(item)) return true;
+  if (planItemHasFormControl(item)) return true;
   if (planItemHasResolvedClip(item)) return true;
   // M788 R2 (P2-1): a plain descendant of a clipped ancestor also forces
   // the repack so the propagation sweep can stamp the inherited shape.
@@ -388,6 +390,41 @@ function planItemHasOutline(item) {
     if ((flags & INSTANCE_FLAGS.OUTLINE) !== 0) return false;
     const flagsInner = inner && inner.flags !== undefined ? Math.round(finiteNumber(inner.flags, 0)) : 0;
     if ((flagsInner & INSTANCE_FLAGS.OUTLINE) !== 0) return false;
+    return true;
+  } catch (_e) {
+    return false;
+  }
+}
+
+// M873: a plan item carrying a native form-control declaration
+// (`formControl` object/tuple or flat accent aliases) must go through
+// the repack path so it expands into pure FORM_CONTROL primitives
+// (range track+thumb, checkbox, radio) instead of painting as a plain
+// BOX fill. The expansion guardrail lives in expandFormControlSpecs, so
+// a non-painting declaration keeps returning false. A pure
+// `role: 'form-control'` primitive item never expands; it repacks only
+// when its packed slots lack the FORM_CONTROL bit (flag-word check,
+// mirroring planItemHasOutline). Render-plan hook (documented in
+// batch.mjs): emit either a control-box item carrying `formControl`, or
+// pure primitives with role 'form-control', extra [mode, slot1, slot2,
+// slot3], color=base, borderColor=accent/mark.
+function planItemHasFormControl(item) {
+  if (!item || typeof item !== 'object') return false;
+  try {
+    const ex = expandFormControlSpecs(item);
+    if (ex.length > 1) return true;
+    // Single-instance expansions (checkbox/radio) replace the control-box
+    // item with one pure primitive copy rather than returning it verbatim;
+    // identity expansion (ex[0] === item) is a pure primitive or a
+    // non-painting declaration and falls through to the flag-word check.
+    if (ex.length === 1 && ex[0] !== item && ex[0] && ex[0].role === 'form-control') return true;
+    const inner = item.fields && typeof item.fields === 'object' ? item.fields : null;
+    const role = item.role !== undefined ? item.role : (inner ? inner.role : undefined);
+    if (role !== 'form-control') return false;
+    const flags = Math.round(finiteNumber(item.flags, 0));
+    if ((flags & INSTANCE_FLAGS.FORM_CONTROL) !== 0) return false;
+    const flagsInner = inner && inner.flags !== undefined ? Math.round(finiteNumber(inner.flags, 0)) : 0;
+    if ((flagsInner & INSTANCE_FLAGS.FORM_CONTROL) !== 0) return false;
     return true;
   } catch (_e) {
     return false;

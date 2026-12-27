@@ -96,6 +96,28 @@
  *   TypeError。M772 起另接受全部 148 个 CSS 命名颜色（air-style
  *   NAMED_COLORS 的 47 个常用名是本表的子集且数值一致）；`currentColor` 仍抛 TypeError（裸 spec 无计算色可取，
  *   阴影归一化层按不透明黑降级，见 resolveShadowLayerColor）。
+ * - 原生表单控件（M873，M836 G16/G23）：裸 spec 携带 `formControl` 声明
+ *   `{ kind: 'range'|'checkbox'|'radio', fraction|checked|indeterminate|
+ *   dotScale, accentColor|color, trackColor|baseColor, borderColor,
+ *   borderWidth, thumb... , disabled }`（也可 `role: 'form-control'` 纯原语
+ *   item，或扁平 `accentColor`/`formControlKind` 别名）打包为 BOX kind +
+ *   FORM_CONTROL 位（bit10）：range 展开为 track（mode0，aColor 轨道基色、
+ *   aBorderColor accent 已填充段）+ thumb（mode1，pill/circle，靠 aRadius，
+ *   aBorderColor 为描边色，aExtra.w 为边宽）；checkbox 展开为单实例
+ *   （mode2，勾/横杠 SDF 取 aBorderColor，checked 时盒底经
+ *   `accentColor` token 写 aColor——由展开层改写副本 color 后打包）、radio
+ *   展开为单实例（mode3，圆 SDF，中心点取 aBorderColor）。`normalizeFormControlSpec` /
+ *   `expandFormControlSpecs` / `writeInstanceWithFormControl` 为导出；
+ *   `expandFormControlSpecs` 在填充前写出 track/thumb/标记副本，并从所有副本
+ *   剥除声明避免重复展开。`disabled` 时 accent 不着色（轨道已填充段与
+ *   checkbox accent 底改走透明标记 -> 只剩基色）。焦点环不走 FORM_CONTROL，复用 OUTLINE
+ *   位空心带（见 normalizeOutlineSpec，offset 为正环在控件外）。
+ *   render-plan 挂载点：M873 不在本 scope 内，render-plan 尚未产出控件 item
+ *   时，本 helper 即为其消费契约——产出纯原语 item（`role: 'form-control'`，
+ *   `extra = [mode, fraction|checked, indeterminate|dotScale, borderWidth]`，
+ *   `color` 为基色、`borderColor` 为 accent/标记色、`radius` 为控件圆角），
+ *   或在控件盒 item 上携带 `formControl` 对象，renderer 的 repack
+ *   （`planItemHasFormControl`）与本模块的组合展开保证它落屏。
  */
 
 import {
@@ -129,6 +151,17 @@ export const MAX_TEXT_STROKE_WIDTH_PX = 1024;
 // stroke; offsets (which may be negative) clamp to a wider symmetric bound.
 export const MAX_OUTLINE_WIDTH_PX = 1024;
 export const MAX_OUTLINE_OFFSET_PX = 4096;
+
+// M873: form-control border widths clamp like outline widths; fractions,
+// booleans and dotScale are unitless and clamp01'd in the normalizer.
+export const MAX_FORM_CONTROL_BORDER_PX = 1024;
+
+export const FORM_CONTROL_MODE = Object.freeze({
+  RANGE_TRACK: 0,
+  RANGE_THUMB: 1,
+  CHECKBOX: 2,
+  RADIO: 3,
+});
 
 const OFF_PARAMS = attribOffset('aParams');
 const DEFAULT_GRAD_KEY = Object.freeze({ defaultGradTable: true });
@@ -1068,7 +1101,14 @@ export function createInstanceFields(specInput = {}, gradientTableBuilder) {
   const kindFromParams = paramsRaw ? finiteOr(paramsRaw[0], RENDER_KIND.BOX) : undefined;
   const kindExplicit = pick('kind');
   let kind;
-  if (kindExplicit !== undefined) kind = Math.round(finiteOr(kindExplicit, RENDER_KIND.BOX));
+  if (typeof kindExplicit === 'string') {
+    // M873: a string kind alias ('range'/'checkbox'/'radio' from a
+    // formControl declaration that leaked onto a spec) is not a numeric
+    // RENDER_KIND; treat it as BOX so control primitives pack correctly
+    // instead of rounding NaN to BOX only by accident (finiteOr already
+    // falls back to BOX for non-numeric strings, kept explicit here).
+    kind = RENDER_KIND.BOX;
+  } else if (kindExplicit !== undefined) kind = Math.round(finiteOr(kindExplicit, RENDER_KIND.BOX));
   else if (kindFromParams !== undefined) kind = Math.round(kindFromParams);
   else if (gradientSpec) kind = (gradientSpec.kind === 'radial' || gradientSpec.type === 'radial') ? RENDER_KIND.RADIAL_GRAD : RENDER_KIND.LINEAR_GRAD;
   else kind = RENDER_KIND.BOX;
@@ -1630,6 +1670,57 @@ export function createInstanceFields(specInput = {}, gradientTableBuilder) {
     paramsRaw ? finiteOr(paramsRaw[1], 0) : 0,
   )));
   const auxHandle = Math.round(finiteOr(pick('auxHandle'), paramsRaw ? finiteOr(paramsRaw[2], -1) : -1));
+
+  // M873 form-control pure primitives: `role: 'form-control'` bare items pack
+  // verbatim (mode/fraction/checked/dotScale/borderWidth from extra/aExtra,
+  // base color in aColor, accent/mark color in aBorderColor). Expanded
+  // copies carry the bit via flags/aParams and the packed mode slots; the
+  // reconciliation below keeps the bit only for a BOX packing whose mode
+  // slots and base alpha are valid, mirroring the M660/M852 reconcile.
+  {
+    let fcRole = undefined;
+    try { fcRole = pick('role'); } catch (_e) { fcRole = undefined; }
+    if (fcRole === 'form-control' && kind === RENDER_KIND.BOX) {
+      flags |= INSTANCE_FLAGS.FORM_CONTROL;
+      if (!explicitAExtra) {
+        const srcSlots = Array.isArray(rawExtra) || ArrayBuffer.isView(rawExtra) ? rawExtra : null;
+        aExtra = srcSlots
+          ? readVec4(srcSlots, [0, 0, 0, 0])
+          : [0, 0, 0, 0];
+      }
+    }
+    if ((flags & INSTANCE_FLAGS.FORM_CONTROL) !== 0) {
+      const hasShadowBitF = (flags & (INSTANCE_FLAGS.OUTER_SHADOW | INSTANCE_FLAGS.INSET_SHADOW)) !== 0;
+      const fcModeVal = aExtra ? finiteOr(aExtra[0], NaN) : NaN;
+      const fcModeInt = Number.isFinite(fcModeVal) ? Math.round(fcModeVal) : NaN;
+      const packedBaseAlpha = aColor ? finiteOr(aColor[3], 0) : 0;
+      const modeOk = fcModeInt === 0 || fcModeInt === 1 || fcModeInt === 2 || fcModeInt === 3;
+      // A caller-supplied bit is kept only for a complete packing: a pure
+      // primitive (role), an expanded copy (we just packed its slots from
+      // its own extra/aExtra), or a prepacked array path. A bare BOX spec
+      // whose aExtra[0] is the border width (0) would otherwise read as
+      // mode 0 (range track) with fraction 0 — garbage. Require a
+      // positive mode payload: mode 1..3, or mode 0 with an explicit
+      // fraction slot that is not both-zero with a zero border slot...
+      // simpler and stricter: expanded copies and pure primitives carry
+      // role 'form-control' OR extra/aExtra carrying the mode slots;
+      // when neither role nor an explicit extra/aExtra declaration is
+      // present, a bare bit has no payload and is cleared (M660 mirror).
+      const hasExplicitSlots = explicitAExtra !== undefined
+        || (Array.isArray(rawExtra) || ArrayBuffer.isView(rawExtra));
+      const payloadOk = fcRole === 'form-control' || hasExplicitSlots;
+      if (kind !== RENDER_KIND.BOX || hasShadowBitF || !modeOk || !(packedBaseAlpha > 0) || !payloadOk) {
+        flags &= ~INSTANCE_FLAGS.FORM_CONTROL;
+      } else if (fcRole === 'form-control') {
+        // Normalize the carried slots so shader reads stay in range.
+        const m0 = fcModeInt;
+        const s1 = clamp01(finiteOr(aExtra[1], 0));
+        const s2 = m0 === 3 ? clamp01(finiteOr(aExtra[2], 0.5)) : (m0 === 0 ? 0 : (finiteOr(aExtra[2], 0) > 0.5 ? 1 : 0));
+        const s3 = m0 === 1 ? Math.min(MAX_FORM_CONTROL_BORDER_PX, Math.max(0, finiteOr(aExtra[3], 0))) : 0;
+        aExtra = [m0, s1, s2, s3];
+      }
+    }
+  }
 
   fields.aPosSize = posSize;
   fields.aMatLoc1 = aMatLoc1;
@@ -2404,7 +2495,42 @@ export function expandBoxShadowSpecs(spec) {
 // outline band copy (from expandOutlineSpecs) paints between the shadow
 // copies and the fill; the fill element in an outlined expansion is the
 // outline-stripped clone (expandOutlineSpecs element), never the raw spec.
+// M873: a `formControl` declaration expands to pure control primitives
+// (range track+thumb, checkbox/radio single instance) that replace the
+// fill entirely: shadow copies paint first (beneath), outline band next
+// (outside the control box, e.g. a focus ring), then the control
+// primitives; when a spec carries both outline and formControl, the
+// outline copy is expanded from the outline-stripped control fill so
+// exactly one band is emitted.
 export function expandShadowSpecs(spec) {
+  // M873: form-control composition at the head so pure primitives never
+  // fall through to the box/glyph/outline paths below (they would paint
+  // the declaration spec as a plain BOX fill). Hostile specs degrade to
+  // the identity element inside expandFormControlSpecs.
+  let fc = null;
+  try { fc = expandFormControlSpecs(spec); } catch (_e) { fc = null; }
+  const fcIsControl = fc && fc.length >= 1 && fc[0] !== spec
+    && fc[0] && typeof fc[0] === 'object' && fc[0].role === 'form-control';
+  if (fcIsControl) {
+    const shadows = expandBoxShadowSpecs(spec);
+    const strippedShadows = shadows.length > 1
+      ? shadows.slice(0, -1).map((c) => stripFormControlFromCopy(stripOutlineDeclaration(c)))
+      : [];
+    const outlined = expandOutlineSpecs(spec);
+    if (outlined.length > 1) {
+      const band = outlined[0];
+      const fillSpec = outlined[1];
+      const fcFromFill = (() => {
+        try { return expandFormControlSpecs(fillSpec); } catch (_e) { return null; }
+      })();
+      const controls = fcFromFill && fcFromFill.length >= 1 && fcFromFill[0] !== fillSpec
+        && fcFromFill[0] && typeof fcFromFill[0] === 'object'
+        && fcFromFill[0].role === 'form-control'
+        ? fcFromFill : fc;
+      return [...strippedShadows, band, ...controls];
+    }
+    return [...strippedShadows, ...fc];
+  }
   const box = expandBoxShadowSpecs(spec);
   if (box.length > 1) {
     // M772: a spec carrying both a box-shadow layer list and a text-shadow
@@ -3848,4 +3974,512 @@ export class RenderBatcher {
     const result = ensureClipTableGLTexture(gl, table !== undefined ? table : this.clipTable.build(), state);
     return result.texture;
   }
+}
+
+// M873 native form-control primitives (M836 G16/G23). One `formControl`
+// declaration expands to pure BOX+FORM_CONTROL instances that the shader
+// (shaders.mjs bit10 branch) paints without textures:
+//
+// - range: a track instance (mode 0, full control rect: base color in
+//   aColor, accent color in aBorderColor so the left `fraction` segment
+//   paints accent) followed by a thumb instance (mode 1, pill/circle:
+//   thumb rect centred at x + fraction*w, clamped inside; fill in aColor,
+//   border ring in aBorderColor with width aExtra.w; corner radius makes
+//   it a pill or, for square rects, a circle).
+// - checkbox: one mode-2 instance (box: base color in aColor, check /
+//   indeterminate bar in aBorderColor). When checked and an accent color
+//   is declared, the box base is the accent color (CSS `accent-color`
+//   paints the native control itself) and the mark stays aBorderColor
+//   (defaulting to white when accent paints the box); unchecked keeps
+//   the declared base color.
+// - radio: one mode-3 instance (circle: base in aColor, centre dot in
+//   aBorderColor scaled by dotScale). Checked paints only the dot, so a
+//   transparent mark color means checked looks identical to unchecked.
+//
+// Accepted declaration shapes (`formControl` object, a tuple
+// `[mode, slot1, slot2, slot3]`, or flat spec aliases `accentColor` /
+// `formControlKind` / `formFraction` / `checked` / `indeterminate` /
+// `disabled`): colors go through parseColor (`accent-color: auto` /
+// missing / unparseable degrades to a transparent accent, never throws);
+// fractions and dotScale clamp01; booleans read truthy only for `true`
+// (checked/indeterminate) per the tuple/spread contract. `disabled`
+// suppresses accent painting: track accent and the checkbox accent base
+// become transparent, leaving base color only (thumb/radio dot keep
+// their declared colors, matching native disabled chrome that still
+// shows thumb/dot shapes). Never throws (hostile getters -> identity).
+export function normalizeFormControlSpec(raw, specFallback) {
+  try {
+    if (raw === null || raw === undefined) return { valid: false, present: false };
+    let box = null;
+    let declared = false;
+    if (Array.isArray(raw) || ArrayBuffer.isView(raw)) {
+      if (raw.length < 1) return { valid: false, present: false };
+      declared = true;
+      box = {
+        mode: raw[0],
+        slot1: raw.length > 1 ? raw[1] : undefined,
+        slot2: raw.length > 2 ? raw[2] : undefined,
+        slot3: raw.length > 3 ? raw[3] : undefined,
+      };
+    } else if (typeof raw === 'object') {
+      declared = true;
+      box = raw;
+    } else if (typeof raw === 'string') {
+      declared = true;
+      box = { kind: raw.trim().toLowerCase() };
+    } else {
+      return { valid: false, present: false };
+    }
+    const read = (keys) => {
+      for (const k of keys) {
+        try { if (box[k] !== undefined) return box[k]; } catch (_e) { /* next key */ }
+      }
+      return undefined;
+    };
+    const fb = (keys) => {
+      if (!specFallback || typeof specFallback !== 'object') return undefined;
+      for (const k of keys) {
+        try { if (specFallback[k] !== undefined) return specFallback[k]; } catch (_e) { /* next key */ }
+      }
+      return undefined;
+    };
+    let modeRaw = read(['mode']);
+    let kindRaw = read(['kind', 'type', 'controlKind', 'formControlKind']);
+    if (modeRaw === undefined) {
+      const fbMode = fb(['formControlMode']);
+      if (fbMode !== undefined) modeRaw = fbMode;
+    }
+    if (kindRaw === undefined) {
+      const fbKind = fb(['formControlKind', 'controlKind', 'inputType', 'type']);
+      if (fbKind !== undefined) kindRaw = fbKind;
+    }
+    let mode = null;
+    let kindName = null;
+    if (modeRaw !== undefined) {
+      const mn = Number(modeRaw);
+      if (Number.isFinite(mn) && (Math.round(mn) === 0 || Math.round(mn) === 1 || Math.round(mn) === 2 || Math.round(mn) === 3)) {
+        mode = Math.round(mn);
+        kindName = mode === 0 || mode === 1 ? 'range' : (mode === 2 ? 'checkbox' : 'radio');
+      }
+    }
+    if (mode === null) {
+      const ks = kindRaw === undefined ? '' : String(kindRaw).trim().toLowerCase();
+      if (ks === 'range' || ks === 'range-track' || ks === 'track' || ks === 'slider') {
+        mode = FORM_CONTROL_MODE.RANGE_TRACK;
+        kindName = 'range';
+      } else if (ks === 'range-thumb' || ks === 'thumb') {
+        mode = FORM_CONTROL_MODE.RANGE_THUMB;
+        kindName = 'range';
+      } else if (ks === 'checkbox' || ks === 'check') {
+        mode = FORM_CONTROL_MODE.CHECKBOX;
+        kindName = 'checkbox';
+      } else if (ks === 'radio') {
+        mode = FORM_CONTROL_MODE.RADIO;
+        kindName = 'radio';
+      } else if (modeRaw === undefined && specFallback && specFallback.role === 'form-control') {
+        return { valid: false, present: declared };
+      }
+    }
+    if (mode === null) return { valid: false, present: declared };
+    const truthy = (v) => v === true || v === 1 || v === 'true';
+    const checkedRaw = read(['checked', 'slot1', 'fraction']);
+    const checked = truthy(checkedRaw !== undefined ? checkedRaw : fb(['checked']));
+    const slot1Raw = read(['slot1', 'fraction', 'value']);
+    const fraction = clamp01(finiteOr(slot1Raw !== undefined ? slot1Raw : fb(['formFraction', 'fraction']), 0));
+    const indetRaw = read(['indeterminate', 'slot2']);
+    const indeterminate = truthy(indetRaw !== undefined ? indetRaw : fb(['indeterminate']));
+    const dotRaw = read(['dotScale', 'slot2']);
+    const dotScale = clamp01(finiteOr(dotRaw !== undefined ? dotRaw : fb(['dotScale']), 0.5));
+    const borderRaw = read(['borderWidth', 'slot3', 'thumbBorderWidth']);
+    const borderWidth = Math.min(MAX_FORM_CONTROL_BORDER_PX, Math.max(0, finiteOr(borderRaw !== undefined ? borderRaw : fb(['formBorderWidth', 'thumbBorderWidth', 'borderWidth']), 0)));
+    const disabledRaw = read(['disabled']);
+    const disabled = truthy(disabledRaw !== undefined ? disabledRaw : fb(['disabled']));
+    const resolveColor = (rawVal, fallbackVal) => {
+      const v = rawVal !== undefined ? rawVal : fallbackVal;
+      if (v === undefined || v === null) return null;
+      if (typeof v === 'string' && v.trim().toLowerCase() === 'auto') return null;
+      try {
+        const c = parseColor(v);
+        return c[3] > 0 ? c : null;
+      } catch (_e) { return null; }
+    };
+    const accentRaw = read(['accentColor', 'accent', 'color']);
+    const accent = resolveColor(accentRaw, fb(['accentColor']));
+    const baseRaw = read(['trackColor', 'baseColor', 'backgroundColor', 'background']);
+    const base = resolveColor(baseRaw, fb(['trackColor', 'baseColor']));
+    const markRaw = read(['markColor', 'borderColor', 'thumbBorderColor', 'checkColor', 'dotColor']);
+    const mark = resolveColor(markRaw, fb(['markColor', 'borderColor', 'thumbBorderColor']));
+    const dot = resolveColor(read(['dotColor']), fb(['dotColor']));
+    const thumbRaw = read(['thumbColor', 'thumbFillColor']);
+    const thumbFill = resolveColor(thumbRaw, fb(['thumbColor', 'thumbFillColor']));
+    const thumbRectRaw = read(['thumbRect', 'thumb']);
+    let thumbRect = null;
+    if (thumbRectRaw && typeof thumbRectRaw === 'object' && typeof thumbRectRaw.length === 'number' && thumbRectRaw.length >= 4) {
+      const tr = [Number(thumbRectRaw[0]), Number(thumbRectRaw[1]), Number(thumbRectRaw[2]), Number(thumbRectRaw[3])];
+      if (tr.every(Number.isFinite) && tr[2] > 0 && tr[3] > 0) thumbRect = tr;
+    } else if (thumbRectRaw && typeof thumbRectRaw === 'object') {
+      const tr = [
+        Number(thumbRectRaw.x),
+        Number(thumbRectRaw.y),
+        Number(thumbRectRaw.w !== undefined ? thumbRectRaw.w : thumbRectRaw.width),
+        Number(thumbRectRaw.h !== undefined ? thumbRectRaw.h : thumbRectRaw.height),
+      ];
+      if (tr.every(Number.isFinite) && tr[2] > 0 && tr[3] > 0) thumbRect = tr;
+    }
+    const radiusRaw = read(['radius', 'thumbRadius']);
+    const norm = {
+      valid: true,
+      present: true,
+      kind: kindName,
+      mode,
+      fraction,
+      checked,
+      indeterminate,
+      dotScale,
+      borderWidth,
+      disabled,
+      accentColor: accent,
+      baseColor: base,
+      markColor: mark,
+      dotColor: dot || mark,
+      thumbColor: thumbFill,
+      thumbRect,
+      thumbRadius: radiusRaw !== undefined ? finiteOr(radiusRaw, NaN) : NaN,
+    };
+    return norm;
+  } catch (_e) {
+    return { valid: false, present: false };
+  }
+}
+
+function formControlSlotsOf(norm) {
+  if (norm.mode === FORM_CONTROL_MODE.RANGE_THUMB) return [1, 0, 0, norm.borderWidth];
+  if (norm.mode === FORM_CONTROL_MODE.CHECKBOX) {
+    return [2, norm.checked && !norm.disabled ? 1 : 0, norm.indeterminate && !norm.disabled ? 1 : 0, 0];
+  }
+  if (norm.mode === FORM_CONTROL_MODE.RADIO) {
+    return [3, norm.checked && !norm.disabled ? 1 : 0, norm.dotScale, 0];
+  }
+  return [0, norm.fraction, 0, 0];
+}
+
+function stripFormControlFromCopy(spec) {
+  return stripFormControlDeclaration(spec);
+}
+
+function stripFormControlDeclaration(spec) {
+  if (!spec || typeof spec !== 'object' || Array.isArray(spec) || ArrayBuffer.isView(spec)) return spec;
+  try {
+    const copy = { ...spec };
+    delete copy.formControl;
+    delete copy.formControls;
+    delete copy.accentColor;
+    delete copy.formControlKind;
+    delete copy.formFraction;
+    delete copy.formBorderWidth;
+    if (copy.fields && typeof copy.fields === 'object' && !Array.isArray(copy.fields) && !ArrayBuffer.isView(copy.fields)) {
+      const fieldsCopy = { ...copy.fields };
+      delete fieldsCopy.formControl;
+      delete fieldsCopy.formControls;
+      delete fieldsCopy.accentColor;
+      delete fieldsCopy.formControlKind;
+      delete fieldsCopy.formFraction;
+      delete fieldsCopy.formBorderWidth;
+      copy.fields = fieldsCopy;
+    }
+    return copy;
+  } catch (_e) {
+    return spec;
+  }
+}
+
+export function expandFormControlSpecs(spec) {
+  if (!spec || typeof spec !== 'object' || Array.isArray(spec) || ArrayBuffer.isView(spec)) return [spec];
+  let inner = null;
+  try {
+    inner = spec.fields && typeof spec.fields === 'object' ? spec.fields : null;
+  } catch (_e) { inner = null; }
+  const pickOuter = (key) => {
+    try {
+      if (hasOwn(spec, key) && spec[key] !== undefined) return spec[key];
+    } catch (_e) { /* fall through */ }
+    return undefined;
+  };
+  const pick = (key) => {
+    const outer = pickOuter(key);
+    if (outer !== undefined) return outer;
+    try {
+      if (inner && hasOwn(inner, key) && inner[key] !== undefined) return inner[key];
+    } catch (_e) { /* ignore */ }
+    return undefined;
+  };
+  let kindRaw = pick('kind');
+  if (kindRaw === undefined) {
+    const params = pick('aParams');
+    kindRaw = params ? params[0] : undefined;
+  }
+  const rkind = kindRaw !== undefined ? Math.round(finiteOr(kindRaw, RENDER_KIND.BOX)) : RENDER_KIND.BOX;
+  if (rkind !== RENDER_KIND.BOX && rkind !== 0
+    && rkind !== RENDER_KIND.LINEAR_GRAD && rkind !== RENDER_KIND.RADIAL_GRAD) return [spec];
+  try {
+    if (pick('role') === 'form-control') return [spec];
+    let flagsRaw = pick('flags');
+    if (flagsRaw === undefined) {
+      const params = pick('aParams');
+      flagsRaw = params ? finiteOr(params[3], 0) : 0;
+    }
+    if (typeof flagsRaw === 'number' && Number.isFinite(flagsRaw)
+      && (Math.round(flagsRaw) & INSTANCE_FLAGS.FORM_CONTROL) !== 0) return [spec];
+  } catch (_e) { return [spec]; }
+  let norm = null;
+  try {
+    const declOuter = pickOuter('formControl');
+    let declInner = undefined;
+    if (inner && typeof inner === 'object') {
+      try { declInner = inner.formControl; } catch (_e) { declInner = undefined; }
+    }
+    const decl = declOuter !== undefined ? declOuter : declInner;
+    const fallbackBase = {
+      role: pick('role'),
+      accentColor: pick('accentColor'),
+      formControlKind: pick('formControlKind'),
+      formFraction: pick('formFraction'),
+      fraction: pick('fraction'),
+      checked: pick('checked'),
+      indeterminate: pick('indeterminate'),
+      dotScale: pick('dotScale'),
+      disabled: pick('disabled'),
+      trackColor: pick('trackColor'),
+      baseColor: pick('baseColor'),
+      markColor: pick('markColor'),
+      borderColor: pick('borderColor'),
+      thumbColor: pick('thumbColor'),
+      thumbBorderColor: pick('thumbBorderColor'),
+      dotColor: pick('dotColor'),
+      formBorderWidth: pick('formBorderWidth'),
+      thumbBorderWidth: pick('thumbBorderWidth'),
+      borderWidth: pick('borderWidth'),
+    };
+    if (decl !== undefined && decl !== null) {
+      norm = normalizeFormControlSpec(decl, fallbackBase);
+    } else if (fallbackBase.accentColor !== undefined || fallbackBase.formControlKind !== undefined
+      || fallbackBase.formFraction !== undefined || fallbackBase.checked !== undefined
+      || fallbackBase.indeterminate !== undefined) {
+      norm = normalizeFormControlSpec({}, fallbackBase);
+    }
+  } catch (_e) {
+    norm = null;
+  }
+  if (!norm || !norm.valid) return [spec];
+  const rectRaw = pick('rect') !== undefined ? pick('rect') : pick('aPosSize');
+  let rect = null;
+  if (rectRaw && typeof rectRaw.length === 'number' && rectRaw.length >= 4) {
+    rect = [Number(rectRaw[0]), Number(rectRaw[1]), Number(rectRaw[2]), Number(rectRaw[3])];
+  } else if (rectRaw && typeof rectRaw === 'object') {
+    rect = [
+      Number(rectRaw.x),
+      Number(rectRaw.y),
+      Number(rectRaw.w !== undefined ? rectRaw.w : rectRaw.width),
+      Number(rectRaw.h !== undefined ? rectRaw.h : rectRaw.height),
+    ];
+  } else {
+    rect = [
+      finiteOr(pick('x'), 0), finiteOr(pick('y'), 0),
+      finiteOr(pick('w') !== undefined ? pick('w') : pick('width'), 0),
+      finiteOr(pick('h') !== undefined ? pick('h') : pick('height'), 0),
+    ];
+  }
+  if (!rect.every(Number.isFinite) || !(rect[2] > 0) || !(rect[3] > 0)) return [spec];
+  const specColorRaw = pick('color') !== undefined ? pick('color') : pick('aColor');
+  let specColor = null;
+  try { specColor = specColorRaw !== undefined ? parseColor(specColorRaw) : null; } catch (_e) { specColor = null; }
+  const baseColor = norm.baseColor || specColor || [1, 1, 1, 1];
+  const opacityRaw = pick('opacity');
+  const opacityFactor = opacityRaw !== undefined ? clamp01(finiteOr(opacityRaw, 1)) : 1;
+  const withOpacity = (c) => (c ? [c[0], c[1], c[2], c[3] * opacityFactor] : null);
+  const makeCopy = (slots, fillColor, strokeColor, copyRect, copyRadius) => {
+    let copy = null;
+    try { copy = stripFormControlDeclaration(spec); } catch (_e) { return null; }
+    if (!copy || typeof copy !== 'object') return null;
+    try { copy = { ...copy }; } catch (_e) { return null; }
+    delete copy.shadow;
+    delete copy.boxShadow;
+    delete copy.boxShadows;
+    delete copy.textShadow;
+    delete copy.textShadows;
+    delete copy.textStroke;
+    delete copy.strokeWidth;
+    delete copy.strokeColor;
+    delete copy.sdfRadiusPx;
+    delete copy.outline;
+    delete copy.outlines;
+    delete copy.outlineWidth;
+    delete copy.outlineColor;
+    delete copy.outlineOffset;
+    delete copy.outlineStyle;
+    delete copy.gradient;
+    delete copy.stops;
+    delete copy.repeating;
+    if (copy.fields && typeof copy.fields === 'object' && !Array.isArray(copy.fields) && !ArrayBuffer.isView(copy.fields)) {
+      let fieldsCopy = null;
+      try { fieldsCopy = { ...copy.fields }; } catch (_e) { fieldsCopy = null; }
+      if (fieldsCopy && typeof fieldsCopy === 'object') {
+        delete fieldsCopy.shadow;
+        delete fieldsCopy.boxShadow;
+        delete fieldsCopy.boxShadows;
+        delete fieldsCopy.textShadow;
+        delete fieldsCopy.textShadows;
+        delete fieldsCopy.textStroke;
+        delete fieldsCopy.strokeWidth;
+        delete fieldsCopy.strokeColor;
+        delete fieldsCopy.sdfRadiusPx;
+        delete fieldsCopy.outline;
+        delete fieldsCopy.outlines;
+        delete fieldsCopy.outlineWidth;
+        delete fieldsCopy.outlineColor;
+        delete fieldsCopy.outlineOffset;
+        delete fieldsCopy.outlineStyle;
+        delete fieldsCopy.gradient;
+        delete fieldsCopy.stops;
+        delete fieldsCopy.repeating;
+        if (fieldsCopy.flags !== undefined) {
+          fieldsCopy.flags = sanitizeInstanceFlags(fieldsCopy.flags) | INSTANCE_FLAGS.FORM_CONTROL;
+        }
+        if (Array.isArray(fieldsCopy.aParams) || ArrayBuffer.isView(fieldsCopy.aParams)) {
+          const p = Array.from(fieldsCopy.aParams);
+          if (p.length > 3) p[3] = sanitizeInstanceFlags(p[3]) | INSTANCE_FLAGS.FORM_CONTROL;
+          fieldsCopy.aParams = p;
+        }
+        if (fieldsCopy.aExtra !== undefined) fieldsCopy.aExtra = slots.slice();
+        if (fieldsCopy.extra !== undefined) fieldsCopy.extra = slots.slice();
+        if (fieldsCopy.rect !== undefined) fieldsCopy.rect = copyRect.slice();
+        if (fieldsCopy.aPosSize !== undefined) fieldsCopy.aPosSize = copyRect.slice();
+        if (fieldsCopy.radius !== undefined) delete fieldsCopy.radius;
+        if (fieldsCopy.radii !== undefined) delete fieldsCopy.radii;
+        if (fieldsCopy.aRadius !== undefined) delete fieldsCopy.aRadius;
+        if (fieldsCopy.borderWidth !== undefined) fieldsCopy.borderWidth = 0;
+        if (fieldsCopy.border !== undefined) delete fieldsCopy.border;
+        if (fieldsCopy.aColor !== undefined) delete fieldsCopy.aColor;
+        if (fieldsCopy.color !== undefined) delete fieldsCopy.color;
+        if (fieldsCopy.borderColor !== undefined) delete fieldsCopy.borderColor;
+        if (fieldsCopy.aBorderColor !== undefined) delete fieldsCopy.aBorderColor;
+        if (fieldsCopy.role !== undefined) delete fieldsCopy.role;
+        copy.fields = fieldsCopy;
+      }
+    }
+    if (copy.role !== undefined) delete copy.role;
+    if (copy.flags !== undefined) {
+      copy.flags = sanitizeInstanceFlags(copy.flags) | INSTANCE_FLAGS.FORM_CONTROL;
+    }
+    if (Array.isArray(copy.aParams) || ArrayBuffer.isView(copy.aParams)) {
+      const p = Array.from(copy.aParams);
+      if (p.length > 3) p[3] = sanitizeInstanceFlags(p[3]) | INSTANCE_FLAGS.FORM_CONTROL;
+      copy.aParams = p;
+    }
+    copy.kind = RENDER_KIND.BOX;
+    copy.extra = slots.slice();
+    copy.aExtra = slots.slice();
+    copy.color = fillColor.slice();
+    if (copy.aColor !== undefined) copy.aColor = copy.color;
+    copy.borderColor = strokeColor ? strokeColor.slice() : [0, 0, 0, 0];
+    if (copy.aBorderColor !== undefined) copy.aBorderColor = copy.borderColor;
+    copy.borderWidth = 0;
+    if (copy.border !== undefined) delete copy.border;
+    copy.rect = copyRect.slice();
+    if (copy.aPosSize !== undefined) copy.aPosSize = copyRect.slice();
+    copy.radius = copyRadius.slice();
+    copy.role = 'form-control';
+    return copy;
+  };
+  const elementRadius = () => {
+    const rRaw = pick('radius') !== undefined ? pick('radius') : pick('aRadius');
+    if (rRaw === undefined) return [0, 0, 0, 0];
+    try {
+      if (Array.isArray(rRaw) || ArrayBuffer.isView(rRaw)) {
+        if (rRaw.length === 1) {
+          const v = Math.max(0, finiteOr(rRaw[0], 0));
+          return [v, v, v, v];
+        }
+        if (rRaw.length === 2) {
+          const a = Math.max(0, finiteOr(rRaw[0], 0));
+          const b = Math.max(0, finiteOr(rRaw[1], a));
+          return [a, b, a, b];
+        }
+        return [
+          Math.max(0, finiteOr(rRaw[0], 0)), Math.max(0, finiteOr(rRaw[1], 0)),
+          Math.max(0, finiteOr(rRaw[2], 0)), Math.max(0, finiteOr(rRaw[3], 0)),
+        ];
+      }
+      if (typeof rRaw === 'number') {
+        const v = Math.max(0, finiteOr(rRaw, 0));
+        return [v, v, v, v];
+      }
+      if (rRaw && typeof rRaw === 'object') {
+        return [
+          Math.max(0, finiteOr(rRaw.tl, 0)), Math.max(0, finiteOr(rRaw.tr, 0)),
+          Math.max(0, finiteOr(rRaw.br, 0)), Math.max(0, finiteOr(rRaw.bl, 0)),
+        ];
+      }
+    } catch (_e) { /* degrade below */ }
+    return [0, 0, 0, 0];
+  };
+  const radius = elementRadius();
+  const out = [];
+  // Guard: a declaration whose `kind` string leaked onto the spec's own
+  // `kind` field (some callers write {kind:'range', formControl:{...}})
+  // must not be mistaken for a numeric RENDER_KIND above; the rkind gate
+  // already rounded it to BOX, so expansion proceeds on BOX.
+  // Range always expands to track + thumb: a track-mode declaration
+  // still needs its thumb (native range paints both), and a thumb-mode
+  // declaration still needs its track beneath.
+  if (norm.kind === 'range') {
+    {
+      const trackAccent = norm.disabled ? [0, 0, 0, 0] : (norm.accentColor || [0, 0, 0, 0]);
+      const trackSlots = [0, norm.fraction, 0, 0];
+      const track = makeCopy(trackSlots, withOpacity(baseColor), withOpacity(trackAccent), rect, radius);
+      if (track) out.push(track);
+    }
+    {
+      let thumbRect = norm.thumbRect ? norm.thumbRect.slice() : null;
+      if (!thumbRect) {
+        const tw = Math.max(1, Math.min(rect[2], rect[3]));
+        const th = tw;
+        const cx = rect[0] + norm.fraction * rect[2];
+        const clampedCx = Math.max(rect[0] + tw / 2, Math.min(rect[0] + rect[2] - tw / 2, cx));
+        thumbRect = [clampedCx - tw / 2, rect[1] + (rect[3] - th) / 2, tw, th];
+      }
+      const thumbFill = norm.thumbColor || specColor || [1, 1, 1, 1];
+      const thumbBorder = norm.markColor || norm.accentColor || [0, 0, 0, 0];
+      let thumbRadius;
+      if (Number.isFinite(norm.thumbRadius) && norm.thumbRadius > 0) {
+        const rv = Math.max(0, norm.thumbRadius);
+        thumbRadius = [rv, rv, rv, rv];
+      } else {
+        const rv = Math.min(thumbRect[2], thumbRect[3]) / 2;
+        thumbRadius = [rv, rv, rv, rv];
+      }
+      const thumb = makeCopy([1, 0, 0, norm.borderWidth], withOpacity(thumbFill), withOpacity(thumbBorder), thumbRect, thumbRadius);
+      if (thumb) out.push(thumb);
+    }
+    if (out.length) return out;
+    return [spec];
+  }
+  if (norm.kind === 'checkbox') {
+    const checkedPaint = norm.checked && !norm.disabled;
+    const accentOn = checkedPaint && norm.accentColor;
+    const fill = accentOn ? norm.accentColor : baseColor;
+    const mark = norm.markColor || (accentOn ? [1, 1, 1, 1] : [0, 0, 0, 0]);
+    const copy = makeCopy(formControlSlotsOf(norm), withOpacity(fill), withOpacity(mark), rect, radius);
+    return copy ? [copy] : [spec];
+  }
+  if (norm.kind === 'radio') {
+    const mark = norm.dotColor || norm.markColor || norm.accentColor || [0, 0, 0, 0];
+    const copy = makeCopy(formControlSlotsOf(norm), withOpacity(baseColor), withOpacity(mark), rect, radius);
+    return copy ? [copy] : [spec];
+  }
+  return [spec];
+}
+
+export function writeInstanceWithFormControl(target, instanceIndex, spec, gradientTableBuilder, onSpecWritten, clipTableBuilder) {
+  return writeInstanceWithTextShadow(target, instanceIndex, spec, gradientTableBuilder, onSpecWritten, clipTableBuilder);
 }

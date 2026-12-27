@@ -372,15 +372,22 @@ test('group-layer: opacity clamps to [0, 1] and opacity 0 skips composite draw w
   assert.deepEqual(env.errors, []);
 });
 
-test('group-layer: blend modes map to fixed-function factors; unsupported CSS blend modes throw structured errors instead of silently degrading', () => {
+test('group-layer: blend modes map to fixed-function factors; CSS blend modes use the shader path; unknown modes throw structured errors instead of silently degrading', () => {
   const { env, pool, comp } = setup();
   for (const mode of ['multiply', 'screen', 'overlay', 'darken', 'difference', 'luminosity']) {
-    assert.equal(normalizeLayerBlendMode(mode), 'unsupported', `${mode} must not silently map to premult-over`);
+    assert.equal(normalizeLayerBlendMode(mode), mode, `${mode} maps to its shader blend mode, not premult-over`);
     const info = classifyLayerBlendMode(mode);
-    assert.equal(info.supported, false);
-    assert.equal(info.mode, 'unsupported');
-    assert.match(info.reason, new RegExp(mode));
+    assert.equal(info.supported, true);
+    assert.equal(info.mode, mode);
   }
+  const noPath = classifyLayerBlendMode('multiply', { hasProgrammableShaderPath: false });
+  assert.equal(noPath.supported, false);
+  assert.equal(noPath.mode, 'multiply');
+  assert.match(noPath.reason, /multiply/);
+  const bogus = classifyLayerBlendMode('bogus-mode');
+  assert.equal(bogus.supported, false);
+  assert.equal(bogus.mode, 'unsupported');
+  assert.equal(normalizeLayerBlendMode('bogus-mode'), 'unsupported');
   assert.equal(normalizeLayerBlendMode(undefined), 'premult-over');
   assert.equal(normalizeLayerBlendMode('normal'), 'premult-over');
   assert.equal(normalizeLayerBlendMode('plus-lighter'), 'plus-lighter');
@@ -392,14 +399,14 @@ test('group-layer: blend modes map to fixed-function factors; unsupported CSS bl
   env.gl.viewport(0, 0, 800, 600);
   let err = null;
   try {
-    comp.beginGroup({ opacity: 1, bounds: [0, 0, 40, 40], blendMode: 'multiply' });
+    comp.beginGroup({ opacity: 1, bounds: [0, 0, 40, 40], blendMode: 'bogus-mode' });
   } catch (e) {
     err = e;
   }
-  assert.ok(err, 'multiply blendMode must throw');
+  assert.ok(err, 'unknown blendMode must throw');
   assert.equal(err.code, 'ERR_UNSUPPORTED_BLEND_MODE');
   assert.equal(err.unsupported, true);
-  assert.equal(err.blendMode, 'multiply');
+  assert.equal(err.blendMode, 'bogus-mode');
   assert.equal(comp.getStackDepth(), 0);
   assert.equal(pool.getStats().inUse, 0, 'unsupported blend mode must not acquire an FBO');
   assert.equal(env.state.framebuffers.draw, hostFb);

@@ -33,6 +33,10 @@ export {
   normalizeMatrix2D,
   multiplyAffine2D,
   IDENTITY_MATRIX_2D,
+  LINEAR_BLEND_ID_BY_MODE,
+  LINEAR_BLEND_MODES,
+  computeCssBlendColor,
+  composeCssBlendPremult,
 } from './group-layer.mjs';
 
 export {

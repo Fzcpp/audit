@@ -47,6 +47,23 @@ export const MODULE_PATH = fileURLToPath(import.meta.url);
 export const CAPTURE_SCHEMA = 'air-visual-diff-capture/1';
 export const DEFAULT_CAPTURE_TIMEOUT_MS = 30000;
 export const DEFAULT_PAGE_SETTLE_MS = 1500;
+
+/**
+ * Derive the budget for waiting on the new document's `load` signal from the
+ * caller-supplied overall `timeoutMs`: honour the caller's budget in full
+ * (a valid positive-integer `timeoutMs` passes through unchanged; anything
+ * else falls back to `DEFAULT_CAPTURE_TIMEOUT_MS`). The budget stays finite —
+ * the wait is still bounded and fail-closed (`timedOut: true`) — it is just
+ * no longer hard-capped below the caller's request (the old
+ * `min(timeoutMs, 10000)` made `--timeout-ms 120000` still time out at 10s).
+ */
+const positiveIntForLoadWait = (raw, fallback) => {
+  const n = Number(raw);
+  return Number.isInteger(n) && n > 0 ? n : fallback;
+};
+export function derivePageLoadWaitMs(timeoutMs, fallback = DEFAULT_CAPTURE_TIMEOUT_MS) {
+  return positiveIntForLoadWait(timeoutMs, positiveIntForLoadWait(fallback, DEFAULT_CAPTURE_TIMEOUT_MS));
+}
 export const DEFAULT_VIEWPORT = Object.freeze({ width: 1000, height: 900, dpr: 1 });
 /**
  * Console-error policy: console errors fail closed like uncaught page errors,
@@ -636,7 +653,9 @@ async function evaluateJson(cdp, expression, sessionId) {
  *      current `loaderId` (when known). A document that already completed load
  *      before we started listening (`document.readyState === 'complete'` on
  *      the matching URL) is accepted instead of waiting the full budget.
- *      Missing load within `min(timeoutMs, 10000)` is recorded as `timedOut: true`
+ *      Missing load within the caller-honoured budget
+ *      `derivePageLoadWaitMs(timeoutMs)` (a valid `timeoutMs` passes through
+ *      unchanged — no 10s cap) is recorded as `timedOut: true`
  *      (fail-closed upstream), never silently diffed.
  *   5. Optional `waitForExpression` (bounded by the remaining `timeoutMs`
  *      budget) so callers can wait for app readiness before screenshotting.
@@ -910,8 +929,10 @@ export async function capturePageInChrome(options, deps = {}) {
     }
 
     // Wait for the new document's load signal (bounded by a real wall-clock
-    // timer so tests' clamped `sleep` never shortens the budget).
-    const loadWaitMs = Math.min(timeoutMs, 10000);
+    // timer so tests' clamped `sleep` never shortens the budget). The budget
+    // honours the caller's `timeoutMs` in full; the wait stays finite and
+    // fail-closed — it is simply no longer hard-capped below the request.
+    const loadWaitMs = derivePageLoadWaitMs(timeoutMs);
     let timedOut = false;
     if (!loadFired) {
       const winner = await withWallClockTimeout(loadPromise, loadWaitMs, () => 'timeout');

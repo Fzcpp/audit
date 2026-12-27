@@ -387,8 +387,8 @@ test('margin auto works with array and object declaration forms plus camelCase s
   assert.deepEqual(r.getMarginAuto(d), { top: false, right: true, bottom: false, left: false });
 });
 
-test('valid non-parseLength length units override auto margins (2ch/12pt/vmin regression)', () => {
-  const units = ['2ch', '12pt', '1in', '5vmin', '3ex', '1cm', '10mm', '2pc', '5vmax', '3svw', '2dvh', '1q', '2lh', '1cap', '1ic', '2vi', '2vb', '2lvh', '3svh', '1rlh'];
+test('valid non-parseLength length units override auto margins (12pt/vmin regression)', () => {
+  const units = ['12pt', '1in', '5vmin', '3ex', '1cm', '10mm', '2pc', '5vmax', '3svw', '2dvh', '1q', '2lh', '1cap', '1ic', '2vi', '2vb', '2lvh', '3svh', '1rlh'];
   for (const unitValue of units) {
     const r = new StyleResolver();
     r.setRules([
@@ -405,7 +405,7 @@ test('valid non-parseLength length units override auto margins (2ch/12pt/vmin re
   const n2 = el('div', { className: 'a' });
   const res2 = r2.resolveTree(n2, { viewport: VP });
   assert.deepEqual(r2.getMarginAuto(n2), ALL_FALSE);
-  assert.deepEqual(['MT', 'MR', 'MB', 'ML'].map((s) => f(res2.styles.get(n2), STYLE_U32[s])), [0, 0, 0, 0]);
+  assert.deepEqual(['MT', 'MR', 'MB', 'ML'].map((s) => f(res2.styles.get(n2), STYLE_U32[s])), [8, 0, 0, 0]);
   const r3 = new StyleResolver();
   r3.setRules([{ selector: '.a', declarations: { margin: 'calc(2ch + 1px) auto' } }]);
   const n3 = el('div', { className: 'a' });
@@ -433,7 +433,7 @@ test('StyleRecord margin float slots keep base winners for non-auto extended uni
   const y = el('div', { className: 'y' });
   const res2 = r2.resolveTree(y, { viewport: VP });
   const rec2 = res2.styles.get(y);
-  assert.deepEqual(['MT', 'MR', 'MB', 'ML'].map((s) => f(rec2, STYLE_U32[s])), [0, 0, 10, 10]);
+  assert.deepEqual(['MT', 'MR', 'MB', 'ML'].map((s) => f(rec2, STYLE_U32[s])), [16, 0, 10, 10]);
 });
 
 test('revert and revert-layer reset auto margins like unset for non-inherited margin', () => {

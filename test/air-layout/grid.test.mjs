@@ -105,13 +105,14 @@ test('grid: repeat expands nested track lists into interleaved tracks', () => {
   assert.deepEqual(kids.map((k) => res.nodes.get(k).w), [100, 100, 100, 100, 100, 100]);
 });
 
-test('grid: repeat(auto-fill, ...) approximates a single repetition', () => {
+test('grid: repeat(auto-fill, ...) expands against the container width (M844)', () => {
   const a = el({ height: 10 });
   const b = el({ height: 10 });
   const root = el({ display: 'grid', width: 300 }, [a, b]);
   const res = gridLayout(root, [[root, { gridTemplateColumns: 'repeat(auto-fill, 100px)', justifyContent: 'start' }]]);
+  // M844: 300px / 100px = 3 tracks, so b stays on row 1 at x=100 (was: single repetition, b wrapped).
   assert.deepEqual(box(res, a), [0, 0, 100, 10]);
-  assert.deepEqual(box(res, b), [0, 10, 100, 10]);
+  assert.deepEqual(box(res, b), [100, 0, 100, 10]);
 });
 
 test('grid: repeat(0, ...) is ignored and falls back to one implicit column', () => {

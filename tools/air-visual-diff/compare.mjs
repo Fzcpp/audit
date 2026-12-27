@@ -6,7 +6,9 @@
  *
  *   node tools/air-visual-diff/compare.mjs --game brick-breaker
  *     [--width W --height H --dpr N] [--tolerance N] [--tile-size N]
- *     [--top-regions N] [--mask x,y,w,h]... [--no-air]
+ *     [--top-regions N] [--diff-amplify N] [--hotspot-sheet-tiles N]
+ *     [--triptych-out <file>] [--hotspot-sheet-out <file>]
+ *     [--mask x,y,w,h]... [--no-air]
  *     [--original <png>] [--air <png>] [--out-dir <out/...>]
  *     [--timeout-ms N] [--chrome <path>] [--ignore-browser-locks]
  *     [--system-fonts] [--fonts-dir <dir>] [--game-dir <dir>] [--games-root <dir>]
@@ -47,6 +49,12 @@
  * protected inputs are refused fail-closed before any capture starts):
  *   `<outDir>/original.png`, `<outDir>/air.png`, `<outDir>/diff.png`,
  *   `<outDir>/report.json` (schema `air-visual-diff/1`), `<outDir>/report.html`.
+ *   Additive M888 galleries (pure Node PNG encode, like the overlay):
+ *   `<outDir>/triptych.png` (original | AIR | amplified diff x4) and
+ *   `<outDir>/hotspots.png` (top-N hotspot tile crop contact sheet, written
+ *   only when hotspot tiles exist). Their relative paths and digests are
+ *   recorded in `report.images.triptych` / `report.images.hotspotSheet` and
+ *   `report.artifacts` (backward-compatible additive fields).
  * The sample runner writes under `out/air-sample-runner/<game>/` by default;
  * `--air-out` redirects its screenshot. Output targets are canonicalized
  * (`realpath` through existing ancestors, case-insensitive) and must not
@@ -81,10 +89,14 @@ import {
   normalizeImageInput,
   computeVisualDiff,
   buildDiffOverlayImage,
+  buildTriptychImage,
+  buildHotspotContactSheetImage,
   encodeImagePng,
   parseMaskRegions,
   DEFAULT_TILE_SIZE,
   DEFAULT_TOP_REGIONS,
+  DEFAULT_DIFF_AMPLIFY,
+  DEFAULT_HOTSPOT_SHEET_TILES,
 } from './diff.mjs';
 import {
   buildVisualDiffReport,
@@ -151,6 +163,15 @@ function parseToleranceOption(raw) {
   return n;
 }
 
+function parseAmplifyOption(raw) {
+  if (raw === undefined || raw === null) return DEFAULT_DIFF_AMPLIFY;
+  const n = Number(raw);
+  if (typeof raw === 'boolean' || !Number.isFinite(n) || n <= 0) {
+    throw new UsageConfigError(`diffAmplify must be a finite number > 0, got ${raw}`);
+  }
+  return n;
+}
+
 function parseMaskOption(raw) {
   try {
     return parseMaskRegions(raw);
@@ -193,6 +214,8 @@ export function resolveCompareOutputPaths(options = {}) {
   const originalOutPath = path.resolve(opts.originalOutPath || path.join(outDir, 'original.png'));
   const airOutPath = path.resolve(opts.airOutPath || path.join(outDir, 'air.png'));
   const diffOutPath = path.resolve(opts.diffOutPath || path.join(outDir, 'diff.png'));
+  const triptychOutPath = path.resolve(opts.triptychOutPath || path.join(outDir, 'triptych.png'));
+  const hotspotSheetOutPath = path.resolve(opts.hotspotSheetOutPath || path.join(outDir, 'hotspots.png'));
   const sampleRunnerReportPath = opts.airRunnerReportPath
     ? path.resolve(opts.airRunnerReportPath)
     : path.join(path.resolve(AUDIT_ROOT, 'out', 'air-sample-runner'), gameId, 'report.json');
@@ -204,6 +227,8 @@ export function resolveCompareOutputPaths(options = {}) {
     originalOutPath,
     airOutPath,
     diffOutPath,
+    triptychOutPath,
+    hotspotSheetOutPath,
     airRunnerReportPath: opts.airRunnerReportPath ? path.resolve(opts.airRunnerReportPath) : null,
     sampleRunnerReportPath,
   };
@@ -251,6 +276,8 @@ export function assertComparePathsAllowed(options = {}, outPaths = null) {
     ['original-out', paths.originalOutPath],
     ['air-out', paths.airOutPath],
     ['diff-out', paths.diffOutPath],
+    ['triptych-out', paths.triptychOutPath],
+    ['hotspot-sheet-out', paths.hotspotSheetOutPath],
   ];
   if (!offline && opts.noAir !== true) {
     targetEntries.push(['air-runner-report', paths.sampleRunnerReportPath]);
@@ -367,6 +394,17 @@ export function parseCompareArgs(argv = process.argv.slice(2)) {
       case '--original-out': options.originalOutPath = consume(); break;
       case '--air-out': options.airOutPath = consume(); break;
       case '--diff-out': options.diffOutPath = consume(); break;
+      case '--triptych-out': options.triptychOutPath = consume(); break;
+      case '--hotspot-sheet-out': options.hotspotSheetOutPath = consume(); break;
+      case '--diff-amplify': {
+        const rawAmplify = consume();
+        if (String(rawAmplify).trim() === '') throw new Error(`diffAmplify must be a finite number > 0, got ${JSON.stringify(rawAmplify)}`);
+        const amplifyValue = Number(rawAmplify);
+        if (!Number.isFinite(amplifyValue) || amplifyValue <= 0) throw new Error(`diffAmplify must be a finite number > 0, got ${JSON.stringify(rawAmplify)}`);
+        options.diffAmplify = amplifyValue;
+        break;
+      }
+      case '--hotspot-sheet-tiles': options.hotspotSheetTiles = consumeNonNegativeIntNumber('hotspotSheetTiles'); break;
       case '--width': options.width = consumePositiveIntNumber('width'); break;
       case '--height': options.height = consumePositiveIntNumber('height'); break;
       case '--dpr': options.dpr = consumeNumber(); break;
@@ -442,6 +480,10 @@ export function formatCompareHelp() {
     '  --original-out <file>    Original screenshot output (default: <out-dir>/original.png)',
     '  --air-out <file>         AIR screenshot output (default: <out-dir>/air.png)',
     '  --diff-out <file>        Diff overlay output (default: <out-dir>/diff.png)',
+    '  --triptych-out <file>    Triptych gallery output: original | AIR | amplified diff (default: <out-dir>/triptych.png)',
+    '  --hotspot-sheet-out <file> Hotspot tile crop contact sheet output (default: <out-dir>/hotspots.png; written only when hotspot tiles exist)',
+    '  --diff-amplify <n>       Amplification for the triptych diff panel and hotspot blends (default: 4)',
+    '  --hotspot-sheet-tiles <n> Max hotspot tiles on the contact sheet (default: 8; 0 disables the sheet)',
     '  --width <px>             Viewport width (default: 1000)',
     '  --height <px>            Viewport height (default: 900)',
     '  --dpr <n>                Device pixel ratio (default: 1)',
@@ -601,9 +643,13 @@ export function evaluateAirCapture(airCaptured) {
 /**
  * Full compare orchestration. Returns
  * `{ report, html, exitCode, outPaths, originalBytes, airBytes, overlayBytes,
+ * triptychBytes, hotspotSheetBytes, hotspotSheetTileCount,
  * sampleReport, sampleExitCode }` (additive M666 fields: the AIR runner
  * report/exit code, `null`/`undefined` in offline or `--no-air` mode, so
- * downstream gates can evaluate the full sample gate without re-reading).
+ * downstream gates can evaluate the full sample gate without re-reading;
+ * additive M888 fields: the triptych / hotspot-sheet PNG bytes, `null` when
+ * the diff or images are unavailable, plus the number of tiles shown on the
+ * contact sheet).
  * Throws only on usage/config refusal (exit-2 class: unknown args aside —
  * refused/colliding output paths, input aliasing, missing/unreadable offline
  * inputs, invalid gameId, invalid numeric/mask/tolerance options), before
@@ -626,6 +672,8 @@ export async function runVisualDiffCompare(options = {}, deps = {}) {
   const height = requirePositiveInt(opts.height, DEFAULT_VIEWPORT.height, 'height');
   const dpr = requirePositiveNumber(opts.dpr, DEFAULT_VIEWPORT.dpr, 'dpr');
   const tolerance = parseToleranceOption(opts.tolerance);
+  const diffAmplify = parseAmplifyOption(opts.diffAmplify);
+  const hotspotSheetTiles = requireNonNegativeInt(opts.hotspotSheetTiles, DEFAULT_HOTSPOT_SHEET_TILES, 'hotspotSheetTiles');
   const tileSize = requirePositiveInt(opts.tileSize, DEFAULT_TILE_SIZE, 'tileSize');
   const topRegions = requireNonNegativeInt(opts.topRegions, DEFAULT_TOP_REGIONS, 'topRegions');
   const timeoutMs = opts.timeoutMs === undefined || opts.timeoutMs === null
@@ -672,7 +720,7 @@ export async function runVisualDiffCompare(options = {}, deps = {}) {
   // Remove stale image outputs from an earlier run in a reused outDir (after
   // guards and offline input reads), so a failed re-run never leaves stale
   // original.png/air.png/diff.png beside the new report.
-  for (const stalePath of [outPaths.originalOutPath, outPaths.airOutPath, outPaths.diffOutPath]) {
+  for (const stalePath of [outPaths.originalOutPath, outPaths.airOutPath, outPaths.diffOutPath, outPaths.triptychOutPath, outPaths.hotspotSheetOutPath]) {
     try {
       fs.rmSync(stalePath, { force: true });
     } catch {
@@ -786,6 +834,35 @@ export async function runVisualDiffCompare(options = {}, deps = {}) {
     }
   }
 
+  // M888 gallery artifacts (pure Node PNG encode, like the overlay): the
+  // side-by-side triptych plus the top-N hotspot tile crop contact sheet.
+  // The sheet is null (and never written) when there are no hotspot tiles.
+  let triptychBytes = null;
+  let hotspotSheetBytes = null;
+  let hotspotSheetTileCount = 0;
+  if (diff && originalImage && airImage) {
+    try {
+      const triptych = buildTriptychImage(originalImage, airImage, { tolerance, amplify: diffAmplify });
+      triptychBytes = encodeImagePng(triptych);
+    } catch (err) {
+      reasons.push(`triptych build failed: ${err && err.message ? err.message : String(err)}`);
+    }
+    try {
+      const sheet = buildHotspotContactSheetImage(originalImage, airImage, {
+        tolerance,
+        amplify: diffAmplify,
+        limit: hotspotSheetTiles,
+        diff,
+      });
+      if (sheet) {
+        hotspotSheetBytes = encodeImagePng(sheet);
+        hotspotSheetTileCount = Array.isArray(sheet.tiles) ? sheet.tiles.length : 0;
+      }
+    } catch (err) {
+      reasons.push(`hotspot sheet build failed: ${err && err.message ? err.message : String(err)}`);
+    }
+  }
+
   const actualWidth = diff ? diff.width : (originalImage ? originalImage.width : (airImage ? airImage.width : null));
   const actualHeight = diff ? diff.height : (originalImage ? originalImage.height : (airImage ? airImage.height : null));
   const reportViewport = {
@@ -800,6 +877,11 @@ export async function runVisualDiffCompare(options = {}, deps = {}) {
     originalBytes,
     airBytes,
     diff,
+    ...(triptychBytes ? { triptychBytes } : {}),
+    ...(hotspotSheetBytes ? { hotspotSheetBytes } : (originalImage && airImage ? { hotspotSheetBytes: null } : {})),
+    triptychFile: path.basename(outPaths.triptychOutPath),
+    hotspotSheetFile: path.basename(outPaths.hotspotSheetOutPath),
+    gallery: { amplify: diffAmplify, hotspotTiles: hotspotSheetTiles },
     ...(opts.thresholds ? { thresholds: { tolerance, ...opts.thresholds } } : {}),
     extraReasons: reasons,
     meta: {
@@ -822,6 +904,8 @@ export async function runVisualDiffCompare(options = {}, deps = {}) {
   if (originalBytes && originalBytes.byteLength > 0) writeFileGuarded(outPaths.originalOutPath, originalBytes);
   if (airBytes && airBytes.byteLength > 0 && !offline) writeFileGuarded(outPaths.airOutPath, airBytes);
   if (overlayBytes && overlayBytes.byteLength > 0) writeFileGuarded(outPaths.diffOutPath, overlayBytes);
+  if (triptychBytes && triptychBytes.byteLength > 0) writeFileGuarded(outPaths.triptychOutPath, triptychBytes);
+  if (hotspotSheetBytes && hotspotSheetBytes.byteLength > 0) writeFileGuarded(outPaths.hotspotSheetOutPath, hotspotSheetBytes);
   writeFileGuarded(outPaths.reportPath, stableStringify(report) + '\n');
   writeFileGuarded(outPaths.htmlPath, html);
   if (outPaths.markdownPath) writeFileGuarded(outPaths.markdownPath, markdown);
@@ -835,6 +919,9 @@ export async function runVisualDiffCompare(options = {}, deps = {}) {
     originalBytes,
     airBytes,
     overlayBytes,
+    triptychBytes,
+    hotspotSheetBytes,
+    hotspotSheetTileCount,
     sampleReport,
     sampleExitCode,
   };
@@ -880,6 +967,8 @@ if (process.argv[1] && path.resolve(process.argv[1]) === MODULE_PATH) {
         originalPath: result.outPaths.originalOutPath,
         airPath: result.outPaths.airOutPath,
         diffPath: result.outPaths.diffOutPath,
+        triptychPath: result.report.artifacts && result.report.artifacts.triptych ? result.outPaths.triptychOutPath : null,
+        hotspotSheetPath: result.report.artifacts && result.report.artifacts.hotspotSheet ? result.outPaths.hotspotSheetOutPath : null,
       }));
       process.exit(result.exitCode);
     } catch (err) {

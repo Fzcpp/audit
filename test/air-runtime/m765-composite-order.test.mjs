@@ -354,3 +354,119 @@ test('integrates with createCompositePipeline via pre-draw snapshot split (P1-1)
   assert.equal(seen.length, 1, 'before-blur layer runs once around the segmented blur step');
   pipeline.dispose();
 });
+
+// ---- M851 r2 (P1-A): element-filter items in the segmented path -----------
+// Shape mirrors render-plan emission: LAYER_QUAD role='filter' + filterState.
+function filterQuad() {
+  return {
+    kind: RENDER_KIND.LAYER_QUAD,
+    role: 'filter',
+    filterState: { steps: [{ name: 'brightness' }], alpha: 1, filterAlpha: 1, clampEachStep: true },
+    filter: { steps: [{ name: 'brightness' }], alpha: 1 },
+  };
+}
+
+test('m851 r2: planBackdropDrawSegments excludes filter items from drawItems (no segment boundary)', () => {
+  const plan = { items: [box('background'), blur(), filterQuad(), box('background'), filterQuad(), box('text')] };
+  const segs = planBackdropDrawSegments(plan);
+  assert.equal(segs.length, 2, 'filter items do not split segments');
+  assert.equal(segs[0].drawItems.length, 1, 'only the background draws in segment 0');
+  assert.equal(segs[0].backdropItems.length, 1);
+  assert.deepEqual(segs[0].filterItems.map((f) => f.itemIndex), [2]);
+  assert.deepEqual(segs[1].drawItems.map((d) => d.fullIndex), [3, 5]);
+  assert.deepEqual(segs[1].filterItems.map((f) => f.itemIndex), [4], 'trailing filter rides the trailing segment');
+  const drawnKinds = segs.flatMap((s) => s.drawItems.map((d) => d.item.kind));
+  assert.ok(!drawnKinds.includes(RENDER_KIND.LAYER_QUAD), 'filter quads never enter draw segments');
+  assert.ok(!drawnKinds.includes(RENDER_KIND.BACKDROP_BLUR));
+});
+
+test('m851 r2: createSegmentDrawPlan carries segment filters at full-plan indices and never packs a filter quad', () => {
+  const fq = filterQuad();
+  const plan = {
+    items: [box('background'), blur(), fq, box('background')],
+    boxes: [
+      { nodeId: 1, itemIndex: 0 },
+      { nodeId: 2, itemIndex: 1 },
+      { nodeId: 3, itemIndex: 2 },
+      { nodeId: 4, itemIndex: 3 },
+    ],
+    textRuns: [],
+    images: [],
+    backgroundLayers: [],
+    backdropBlurs: [{ nodeId: 2, itemIndex: 1, blur: 8 }],
+    filters: [{ nodeId: 2, itemIndex: 2, blur: 0 }],
+    texturePages: [0],
+    gradTable: null,
+    itemCount: 4,
+  };
+  const segs = planBackdropDrawSegments(plan);
+  const seg0 = createSegmentDrawPlan(plan, segs[0], null);
+  assert.deepEqual(seg0.items.map((i) => i.kind), [RENDER_KIND.BOX], 'filter quad excluded from segment items');
+  assert.deepEqual(seg0.filters.map((f) => f.itemIndex), [2], 'segment filters keep full-plan indices like backdropBlurs');
+  assert.equal(seg0.filters[0].role, 'filter');
+  const seg1 = createSegmentDrawPlan(plan, segs[1], null);
+  assert.deepEqual(seg1.filters, [], 'trailing segment carries no filters');
+  // Hand-built segment smuggling a filter into drawItems also degrades.
+  const smuggled = createSegmentDrawPlan(plan, {
+    drawItems: [{ item: fq, fullIndex: 2 }, { item: box('background'), fullIndex: 3 }],
+    backdropItems: [],
+    filterItems: [],
+  }, null);
+  assert.deepEqual(smuggled.items.map((i) => i.kind), [RENDER_KIND.BOX]);
+  assert.deepEqual(smuggled.filters.map((f) => f.itemIndex), [2], 'smuggled filter carried in the mirror, not drawn');
+});
+
+test('m851 r2: frame with backdrop-filter + element filter renders segmented without leaking a LAYER_QUAD to the renderer', () => {
+  const { root, styles, boxesMap } = makeTree();
+  // The corpus co-occurrence: one element, backdrop blur AND element filter.
+  styles.get(root).backdropBlur = 0;
+  const overlay = root.childNodes[1];
+  styles.set(overlay, {
+    bgColor: [0, 0, 0, 0.4],
+    backdropBlur: 8,
+    filter: [{ type: 'blur', value: 2 }, { type: 'brightness', value: 1.1 }],
+  });
+  const drawnRoles = [];
+  const snapshots = [];
+  const runtime = createAirRuntime({
+    styleResolver: { styleOf: (n) => styles.get(n) || null, resolveTree() { return true; }, resolveDirty() { return true; } },
+    layoutEngine: { layoutTree() { return { layoutOf: (n) => boxesMap.get(n) || null }; } },
+    fontEngine: {
+      layoutTree() {},
+      layoutText(node) {
+        if (node.nodeType !== 3) return null;
+        return {
+          runs: [{
+            text: node.textContent,
+            rect: [20, 20, 60, 16],
+            glyphs: [{ rect: [20, 20, 8, 16], uvs: [0, 0, 0.1, 1], textureRef: 1 }],
+          }],
+        };
+      },
+    },
+    renderer: {
+      drawPlan(input) {
+        for (const item of input.items || []) {
+          drawnRoles.push(item.role);
+          assert.notEqual(item.kind, RENDER_KIND.LAYER_QUAD, 'renderer must never receive a filter quad');
+          assert.notEqual(item.kind, RENDER_KIND.BACKDROP_BLUR, 'renderer must never receive a backdrop item');
+        }
+        return { drawCalls: 1, instanceCount: input.count, textureUploads: 0, drawMs: 0.1 };
+      },
+    },
+    composite: {
+      snapshot(ctx) { snapshots.push(ctx); },
+      composite() {},
+    },
+    viewport: { width: 400, height: 300 },
+    now: () => 1000,
+  });
+  runtime.init({ root });
+  const res = runtime.renderFrame(0);
+  assert.equal(res.rendered, true, JSON.stringify(res));
+  assert.ok(!drawnRoles.includes('filter'), 'no filter item reached renderer.drawPlan');
+  const withFilters = snapshots.filter((c) => (c.filterItems || []).length > 0);
+  assert.ok(withFilters.length >= 1, 'segment snapshot ctx carries the filter item');
+  assert.equal(withFilters[0].filterItems[0].item.role, 'filter');
+  assert.ok(Number.isInteger(withFilters[0].filterItems[0].itemIndex), 'filter carried at full-plan index');
+});

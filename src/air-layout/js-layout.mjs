@@ -144,8 +144,10 @@
  *   负行号按显式轨道数换算；start/end 冲突按 CSS Grid §8.3.1 交换或去掉 end）、gridColumnStart/End /
  *   gridRowStart/End、alignSelf / justifySelf。
  *   轨道：px / % / fr / auto / min-content / max-content / minmax(min, max) / repeat(n, track-list) /
- *   em / rem / vw / vh；repeat(auto-fill|auto-fit, ...) 近似为 1 次重复；fit-content(x) 近似为
- *   minmax(auto, x)；命名线、具名区域、grid-template-areas、subgrid 忽略其名字部分（按 auto 处理）。
+ *   em / rem / vw / vh；repeat(auto-fill|auto-fit, ...) 按「容器可用空间 ÷ 重复体最小轨道宽」
+ *   计出重复次数（M844，含 gap 与相邻非重复轨道累加，取 ≥1 且受单轴总轨道上限约束；
+ *   auto-fit 与 auto-fill 同样铺满轨道，空轨道在轨道定尺时自然塌陷到 min 而非移除）；
+ *   fit-content(x) 近似为 minmax(auto, x)；命名线、具名区域、grid-template-areas、subgrid 忽略其名字部分（按 auto 处理）。
  *   轨道定尺：列相对容器 content 宽定尺；行在容器高度确定时相对 content 高定尺，否则按内容自动。
  *   定宽/百分比轨道为固定值；auto 轨道取网格项 max-content 近似（文本实测宽或 preferredBorderW 递归值，
  *   项的百分比 width 在 intrinsic contribution 中按 auto 处理，避免把容器宽当确定百分比基准），
@@ -168,7 +170,7 @@
  *   出流规则相对网格容器 padding box 或更近包含块布局，不参与网格放置。嵌套网格递归求值，本轮
  *   布局内按 (node, cbW) 缓存 preferred/min-content 内宽、按 (node, usedW, areaW) 缓存 naturalH，
  *   避免嵌套网格重复评估呈指数爆炸。
- *   已知近似：不支持命名线/具名区域/grid-template-areas/subgrid；repeat(auto-fill|auto-fit) 只算 1 次；
+ *   已知近似：不支持命名线/具名区域/grid-template-areas/subgrid；repeat(auto-fill|auto-fit) 按容器可用空间与最小轨道宽计重复次数（M844，见上）；
  *   fit-content(x) 按 minmax(auto, x)；justify-content/align-content 仅控制 auto 轨道是否拉伸；
  *   文本 min-content 为软换行机会处最宽不可断片（M605）；百分比轨道在 intrinsic sizing 中按 auto。
  * - position：static / relative（left/top/right/bottom 偏移，不影响兄弟流）/ absolute（相对最近非 static
@@ -177,6 +179,9 @@
  *   （假设在流中的位置，行内级在行内、块级在新行）放置，出流盒不影响其后流内内容的位置；
  *   flex/grid 容器内与 fixed
  *   仍按包含块原点回退。行内格式化传入的强制宽（含 flex/grid 项强制宽）只锁宽不锁高：
+ *   sticky（M845 Phase A）：在流静态布局（inset 不平移 LayoutBox、布局不吃滚动偏移），
+ *   并在结果旁带 `sticky` Map 记录静态边框盒 / margin 盒 / 解析后 inset（px 或 null）/
+ *   钳制 CB（父 content box）/ inset 解析 CB / 子树记录区间；滚动期位移由 scroll 层计算。
  *   强制宽与声明高同时存在时声明高照常生效（`forcedBorderH` 仍可覆盖，M740）。
  * - overflow：overflowX 或 overflowY 任一为 HIDDEN / SCROLL / AUTO / CLIP 时，该盒的 padding box
  *   成为其后代的裁剪框；后代的 `clipRect` 是祖先裁剪框逐层交集（null 表示无裁剪）。
@@ -188,7 +193,16 @@
  *   支持 number(px)、'120px'、'50%'、'auto'、{ unit|u, value|v }；缺省为 auto（回退到主轴 width/height
  *   或内容尺寸）。align-items 支持 stretch / flex-start / flex-end / center（START/END/NORMAL 归一，
  *   baseline 按 flex-start 处理）；justify-content 支持 flex-start / center / flex-end /
- *   space-between / space-around / space-evenly（NORMAL 按 flex-start）。不实现 align-self / align-content。
+ *   space-between / space-around / space-evenly（NORMAL 按 flex-start）。
+ *   `align-self` / `align-content` / `order`（M844，80 字 StyleRecord 无对应槽位）：
+ *   经 `layoutTree` 选项 `getFlexStyle(node)` / `getAlignSelf` / `getAlignContent` / `getFlexOrder`
+ *   旁路注入（返回对象 `{ alignSelf, alignContent, order }` 或单值钩子；对象键兼容 camelCase 与
+ *   kebab-case，值可为 ALIGN 整数或 CSS 字符串；钩子对象也可经 `getFlexStyle` 一次给出三者），
+ *   或在 style 记录/节点 `style` 字符串字段（`alignSelf`/`align-content`/`order`、cssText 或
+ *   `getPropertyValue`）给出。`align-self:auto` 或未声明时继承容器的 `align-items`；`align-content`
+ *   只在多行（wrap 的行或 definite 交叉尺寸下多行）容器上生效，分配行间交叉轴剩余空间
+ *   （行数据模型内按 line 集分布，单行容器按 normal/stretch 处理，与 CSS Flexbox §9.3/§9.5 一致）；
+ *   `order` 为整数主轴排序键（稳定排序，缺省 0）
  * - aspect-ratio（M813 旁路通道，与 vertical-align 同口径：80 字 StyleRecord 无该槽位）：`layoutTree(root, { getAspectRatio(node) })`
  *   返回声明值（`16 / 9`、`16/9`、`2`、`1.5`、数字、或 `{ width, height }`/`{ ratio }` 描述对象），
  *   或在 style 记录/节点 style 字符串字段上给出（`aspectRatio` / `aspect-ratio`、cssText 或字符串 style 声明）。
@@ -273,8 +287,11 @@ export const LAYOUT_SPEC = Object.freeze({
   displays: Object.freeze(['NONE', 'BLOCK', 'INLINE', 'INLINE_BLOCK', 'FLEX', 'INLINE_FLEX', 'GRID-via-options.getGridStyle', 'INLINE_GRID-via-options.getGridStyle', 'GRID-as-block-flow-fallback', 'INLINE_GRID-as-inline-block-fallback', 'UNKNOWN-as-BLOCK', 'CONTENTS-as-inline-level', 'TABLE..TABLE_CAPTION-as-BLOCK (M709 documented degradation until layoutTable)']),
   tableDisplayDegradation: 'M709: every table-* DISPLAY value maps to BLOCK block flow until the layoutTable mission',
   verticalAlignVia: 'options.getVerticalAlign|style-record/node.style verticalAlign|vertical-align string fields (undeclared=no-offset, declared baseline aligns to line baseline)',
-  positions: Object.freeze(['STATIC', 'RELATIVE', 'ABSOLUTE', 'FIXED', 'STICKY-as-static']),
+  positions: Object.freeze(['STATIC', 'RELATIVE', 'ABSOLUTE', 'FIXED', 'STICKY-in-flow+meta(SCROLL-PHASE-DISPLACEMENT)']),
+  stickyVia: 'M845 Phase A: sticky boxes lay out in flow at their static position (insets never shift LayoutBox.x/y; no scroll input to layoutTree); result.sticky is a side-band Map<node, meta> with the unfaded static border box, margin box, resolved px insets (null = auto/unresolved), clamp CB = parent content box, inset-resolution CB (parent content box, or the grid area for grid items), and the [start,end) record range of the subtree; displacement is computed at scroll/paint time by the scroll layer (M822 §5).',
   flexBasisVia: 'options.getFlexBasis',
+  flexStyleVia: 'options.getFlexStyle|options.getAlignSelf|options.getAlignContent|options.getFlexOrder|style-record/node.style alignSelf|align-content|order string fields (M844; align-self auto inherits align-items, align-content distributes multi-line cross free space, order is stable integer main-axis key)',
+  gridAutoRepeat: 'M844: repeat(auto-fill|auto-fit) counts from container available width/height + min track size + gap, capped at GRID_MAX_TRACKS per axis',
   gridStyleVia: 'options.getGridStyle',
   remBaseVia: 'options.getRootFontSize|options.rootFontSize|root FONT_SIZE',
   autoMarginsVia: 'options.getMarginAuto|NaN margin slots|style string fields',
@@ -3284,6 +3301,251 @@ function justifyOffsets(justify, free, n) {
   }
 }
 
+// M844: flex align-self / align-content / order side channels. The 80-word
+// StyleRecord has no slots for them, so (like M658 vertical-align and M813
+// aspect-ratio) values arrive via `options.getFlexStyle(node)` (object with
+// alignSelf / alignContent / order), the single-purpose hooks
+// `options.getAlignSelf` / `options.getAlignContent` / `options.getFlexOrder`,
+// or string style fields (`alignSelf` / `align-content` / `order` on the
+// record or node.style, cssText declarations, or getPropertyValue).
+// Undeclared align-self (or the keyword `auto`) inherits the container's
+// align-items; undeclared align-content keeps the legacy packed line stack.
+
+function cleanFlexAlignString(raw) {
+  return typeof raw === 'string' ? raw.trim().replace(/\s*!important\s*$/i, '').trim().toLowerCase() : '';
+}
+
+function normalizeFlexAlignValue(raw) {
+  if (raw == null) return null;
+  if (typeof raw === 'number') {
+    if (raw === ALIGN.STRETCH || raw === ALIGN.NORMAL) return 'stretch';
+    if (raw === ALIGN.CENTER) return 'center';
+    if (raw === ALIGN.FLEX_END || raw === ALIGN.END) return 'end';
+    if (raw === ALIGN.FLEX_START || raw === ALIGN.START) return 'start';
+    if (raw === ALIGN.BASELINE) return 'baseline';
+    return null;
+  }
+  const t = cleanFlexAlignString(raw);
+  if (!t || t === 'auto') return null;
+  if (t === 'stretch' || t === 'normal') return 'stretch';
+  if (t === 'center') return 'center';
+  if (t === 'end' || t === 'flex-end' || t === 'self-end' || t === 'right') return 'end';
+  if (t === 'start' || t === 'flex-start' || t === 'self-start' || t === 'left') return 'start';
+  if (t === 'baseline' || t.indexOf('baseline') >= 0) return 'baseline';
+  return null;
+}
+
+function normalizeFlexAlignContentValue(raw) {
+  if (raw == null) return null;
+  if (typeof raw === 'number') {
+    if (raw === ALIGN.STRETCH || raw === ALIGN.NORMAL) return 'stretch';
+    if (raw === ALIGN.CENTER) return 'center';
+    if (raw === ALIGN.FLEX_END || raw === ALIGN.END) return 'end';
+    if (raw === ALIGN.FLEX_START || raw === ALIGN.START) return 'start';
+    return null;
+  }
+  const t = cleanFlexAlignString(raw);
+  if (!t || t === 'baseline' || t.indexOf('baseline') >= 0) return null;
+  if (t === 'stretch' || t === 'normal') return 'stretch';
+  if (t === 'center') return 'center';
+  if (t === 'end' || t === 'flex-end') return 'end';
+  if (t === 'start' || t === 'flex-start') return 'start';
+  if (t === 'space-between' || t === 'space-around' || t === 'space-evenly') return t;
+  return null;
+}
+
+function parseFlexOrderValue(raw, depth) {
+  if (raw == null) return null;
+  if (typeof raw === 'number') return Number.isFinite(raw) ? Math.trunc(raw) : null;
+  if (typeof raw === 'string') {
+    const t = raw.trim().replace(/\s*!important\s*$/i, '').trim();
+    if (!/^[+-]?(?:\d+\.?\d*|\.\d+)$/.test(t)) return null;
+    const n = Number(t);
+    return Number.isFinite(n) ? Math.trunc(n) : null;
+  }
+  if (typeof raw === 'object') {
+    // Guard against cyclic/hostile wrapper objects (P1-2): the self-reference
+    // check alone missed a->b->a cycles. Bail out after a shallow cap so a
+    // malformed order falls back to 0 instead of overflowing the stack.
+    // Throwing accessors on the wrapper (P2-1) are treated as absent too,
+    // mirroring readPseudoDescriptorFields: one malformed host object must
+    // not crash the whole layout pass.
+    const d = depth || 0;
+    if (d > 8) return null;
+    let inner;
+    try {
+      inner = raw.order !== undefined ? raw.order : (raw.value !== undefined ? raw.value : raw.v);
+    } catch (_orderAccessorError) {
+      return null;
+    }
+    return inner === raw ? null : parseFlexOrderValue(inner, d + 1);
+  }
+  return null;
+}
+
+function flexStyleFromDeclarations(text, kebabProp) {
+  if (typeof text !== 'string' || !text) return null;
+  const decls = text.split(';');
+  let found = null;
+  for (let i = 0; i < decls.length; i++) {
+    const idx = decls[i].indexOf(':');
+    if (idx < 0) continue;
+    if (decls[i].slice(0, idx).trim().toLowerCase() === kebabProp) {
+      const val = decls[i].slice(idx + 1).trim();
+      if (val) found = val;
+    }
+  }
+  return found;
+}
+
+function flexStyleOf(env, node, record) {
+  if (node && typeof node === 'object' && env.flexStyleCache && env.flexStyleCache.has(node)) {
+    return env.flexStyleCache.get(node);
+  }
+  let alignSelfRaw = null;
+  let alignContentRaw = null;
+  let orderRaw = null;
+  let hasAlignSelf = false;
+  let hasAlignContent = false;
+  let hasOrder = false;
+  const considerSource = (src) => {
+    if (src == null) return;
+    try {
+      if (typeof src === 'string') {
+        if (!hasAlignSelf) {
+          const v = flexStyleFromDeclarations(src, 'align-self');
+          if (v != null) { alignSelfRaw = v; hasAlignSelf = true; }
+        }
+        if (!hasAlignContent) {
+          const v = flexStyleFromDeclarations(src, 'align-content');
+          if (v != null) { alignContentRaw = v; hasAlignContent = true; }
+        }
+        if (!hasOrder) {
+          const v = flexStyleFromDeclarations(src, 'order');
+          if (v != null) { orderRaw = v; hasOrder = true; }
+        }
+        return;
+      }
+      if (typeof src !== 'object') return;
+      if (!hasAlignSelf && src.alignSelf !== undefined && src.alignSelf !== null && src.alignSelf !== '') {
+        alignSelfRaw = src.alignSelf; hasAlignSelf = true;
+      } else if (!hasAlignSelf && src['align-self'] !== undefined && src['align-self'] !== null && src['align-self'] !== '') {
+        alignSelfRaw = src['align-self']; hasAlignSelf = true;
+      }
+      if (!hasAlignContent && src.alignContent !== undefined && src.alignContent !== null && src.alignContent !== '') {
+        alignContentRaw = src.alignContent; hasAlignContent = true;
+      } else if (!hasAlignContent && src['align-content'] !== undefined && src['align-content'] !== null && src['align-content'] !== '') {
+        alignContentRaw = src['align-content']; hasAlignContent = true;
+      }
+      if (!hasOrder && src.order !== undefined && src.order !== null && src.order !== '') {
+        orderRaw = src.order; hasOrder = true;
+      }
+      if (!hasAlignSelf || !hasAlignContent || !hasOrder) {
+        const css = src.cssText;
+        if (typeof css === 'string') {
+          if (!hasAlignSelf) {
+            const v = flexStyleFromDeclarations(css, 'align-self');
+            if (v != null) { alignSelfRaw = v; hasAlignSelf = true; }
+          }
+          if (!hasAlignContent) {
+            const v = flexStyleFromDeclarations(css, 'align-content');
+            if (v != null) { alignContentRaw = v; hasAlignContent = true; }
+          }
+          if (!hasOrder) {
+            const v = flexStyleFromDeclarations(css, 'order');
+            if (v != null) { orderRaw = v; hasOrder = true; }
+          }
+        }
+      }
+      const getProp = src.getPropertyValue;
+      if (typeof getProp === 'function') {
+        if (!hasAlignSelf) {
+          try {
+            const v = getProp.call(src, 'align-self');
+            if (typeof v === 'string' && v.trim()) { alignSelfRaw = v; hasAlignSelf = true; }
+          } catch (_getError) { /* ignore */ }
+        }
+        if (!hasAlignContent) {
+          try {
+            const v = getProp.call(src, 'align-content');
+            if (typeof v === 'string' && v.trim()) { alignContentRaw = v; hasAlignContent = true; }
+          } catch (_getError) { /* ignore */ }
+        }
+        if (!hasOrder) {
+          try {
+            const v = getProp.call(src, 'order');
+            if (typeof v === 'string' && v.trim()) { orderRaw = v; hasOrder = true; }
+          } catch (_getError) { /* ignore */ }
+        }
+      }
+    } catch (_fieldError) { /* ignore malformed style fields */ }
+  };
+  considerSource(record);
+  if (node && typeof node === 'object') considerSource(node.style);
+  if (node && typeof node === 'object') {
+    if (!hasAlignSelf && node.alignSelf !== undefined && node.alignSelf !== null && node.alignSelf !== '') {
+      alignSelfRaw = node.alignSelf; hasAlignSelf = true;
+    }
+    if (!hasAlignContent && node.alignContent !== undefined && node.alignContent !== null && node.alignContent !== '') {
+      alignContentRaw = node.alignContent; hasAlignContent = true;
+    }
+    if (!hasOrder && node.order !== undefined && node.order !== null && node.order !== '') {
+      orderRaw = node.order; hasOrder = true;
+    }
+  }
+  if (typeof env.getFlexStyle === 'function') {
+    try {
+      const obj = env.getFlexStyle(node);
+      if (obj && typeof obj === 'object') {
+        if (!hasAlignSelf && obj.alignSelf !== undefined && obj.alignSelf !== null) {
+          alignSelfRaw = obj.alignSelf; hasAlignSelf = true;
+        } else if (!hasAlignSelf && obj['align-self'] !== undefined && obj['align-self'] !== null) {
+          alignSelfRaw = obj['align-self']; hasAlignSelf = true;
+        }
+        if (!hasAlignContent && obj.alignContent !== undefined && obj.alignContent !== null) {
+          alignContentRaw = obj.alignContent; hasAlignContent = true;
+        } else if (!hasAlignContent && obj['align-content'] !== undefined && obj['align-content'] !== null) {
+          alignContentRaw = obj['align-content']; hasAlignContent = true;
+        }
+        if (!hasOrder && obj.order !== undefined && obj.order !== null) {
+          orderRaw = obj.order; hasOrder = true;
+        }
+      }
+    } catch (_hookError) { /* ignore throwing hooks */ }
+  }
+  if (!hasAlignSelf && typeof env.getAlignSelf === 'function') {
+    try {
+      const v = env.getAlignSelf(node);
+      if (v !== undefined && v !== null) { alignSelfRaw = v; hasAlignSelf = true; }
+    } catch (_hookError) { /* ignore */ }
+  }
+  if (!hasAlignContent && typeof env.getAlignContent === 'function') {
+    try {
+      const v = env.getAlignContent(node);
+      if (v !== undefined && v !== null) { alignContentRaw = v; hasAlignContent = true; }
+    } catch (_hookError) { /* ignore */ }
+  }
+  if (!hasOrder && typeof env.getFlexOrder === 'function') {
+    try {
+      const v = env.getFlexOrder(node);
+      if (v !== undefined && v !== null) { orderRaw = v; hasOrder = true; }
+    } catch (_hookError) { /* ignore */ }
+  }
+  let parsedOrder = null;
+  if (hasOrder) {
+    try {
+      parsedOrder = parseFlexOrderValue(orderRaw);
+    } catch (_orderParseError) { parsedOrder = null; }
+  }
+  const out = {
+    alignSelf: hasAlignSelf ? normalizeFlexAlignValue(alignSelfRaw) : null,
+    alignContent: hasAlignContent ? normalizeFlexAlignContentValue(alignContentRaw) : null,
+    order: parsedOrder == null ? 0 : parsedOrder,
+  };
+  if (node && typeof node === 'object' && env.flexStyleCache) env.flexStyleCache.set(node, out);
+  return out;
+}
+
 function layoutFlex(env, node, S, box, frame, contentX, contentY, contentW, definiteContentH) {
   const vp = env.viewport;
   const remBase = env.rootFontSize;
@@ -3297,6 +3559,14 @@ function layoutFlex(env, node, S, box, frame, contentX, contentY, contentW, defi
   const gapCross = Math.max(0, finiteOr(isRow ? S.gapY : S.gapX, 0));
   const alignItems = S.alignItems;
   const justify = S.justifyContent;
+  // M844: effective cross alignment kind for the container's align-items and
+  // for each item's align-self override (null align-self inherits this).
+  const containerAlignKind = alignItems === ALIGN.CENTER ? 'center'
+    : (alignItems === ALIGN.FLEX_END || alignItems === ALIGN.END) ? 'end'
+    : alignItems === ALIGN.BASELINE ? 'baseline'
+    : (alignItems === ALIGN.STRETCH || alignItems === ALIGN.NORMAL) ? 'stretch'
+    : 'start';
+  const effectiveAlignOf = (self) => (self == null ? containerAlignKind : self);
 
   const prepared = [];
   const kids = getFlowChildren(env, node);
@@ -3310,6 +3580,7 @@ function layoutFlex(env, node, S, box, frame, contentX, contentY, contentW, defi
       const m = measureText(env, kid, undefined, tS);
       const mainSize = isRow ? m.width : m.height;
       const crossSize = isRow ? m.height : m.width;
+      const textFlexStyle = flexStyleOf(env, kid, env.getStyle(kid));
       prepared.push({
         kind: 'text',
         node: kid,
@@ -3319,6 +3590,8 @@ function layoutFlex(env, node, S, box, frame, contentX, contentY, contentW, defi
         maxMain: Infinity,
         grow: 0,
         shrink: 0,
+        flexOrder: textFlexStyle.order,
+        flexAlignSelf: textFlexStyle.alignSelf,
         mainLead: 0,
         mainTrail: 0,
         mainLeadAuto: false,
@@ -3344,6 +3617,7 @@ function layoutFlex(env, node, S, box, frame, contentX, contentY, contentW, defi
       continue;
     }
     const E = edgesFor(env, kid, kS);
+    const elemFlexStyle = flexStyleOf(env, kid, env.getStyle(kid));
     const isBorderBox = kS.boxSizing === BOX_SIZING.BORDER_BOX;
     const padH = E.padH + E.borH;
     const padV = E.padV + E.borV;
@@ -3386,7 +3660,7 @@ function layoutFlex(env, node, S, box, frame, contentX, contentY, contentW, defi
     } else {
       const wv = resolveLength(kS.width, contentW, kS, vp, remBase);
       if (wv != null) widthTarget = isBorderBox ? wv : wv + padH;
-      else if ((alignItems === ALIGN.STRETCH || alignItems === ALIGN.NORMAL) && !crossLeadAuto && !crossTrailAuto) widthTarget = Math.max(0, contentW - E.marL - E.marR);
+      else if (effectiveAlignOf(elemFlexStyle.alignSelf) === 'stretch' && !crossLeadAuto && !crossTrailAuto) widthTarget = Math.max(0, contentW - E.marL - E.marR);
       else widthTarget = Math.min(preferredBorderW(env, kid, contentW, false, true), Math.max(0, contentW - E.marL - E.marR));
       // M813 (column flex): width auto + definite height -> ratio-derived
       // cross size wins over stretch/fit-content width (CSS Sizing §5.2
@@ -3418,6 +3692,8 @@ function layoutFlex(env, node, S, box, frame, contentX, contentY, contentW, defi
       padCross,
       grow,
       shrink,
+      flexOrder: elemFlexStyle.order,
+      flexAlignSelf: elemFlexStyle.alignSelf,
       minMain,
       maxMain,
       mainLead,
@@ -3456,9 +3732,19 @@ function layoutFlex(env, node, S, box, frame, contentX, contentY, contentW, defi
   }
   if (!prepared.length) return 0;
 
+  // M844: stable order sort (CSS Flexbox §5.4) before line breaking / grow /
+  // shrink / placement; ties keep source order. Text items default to 0.
+  const ordered = prepared
+    .map((it, idx) => ({ it, idx }))
+    .sort((a, b) => {
+      const ao = Number.isFinite(a.it.flexOrder) ? a.it.flexOrder : 0;
+      const bo = Number.isFinite(b.it.flexOrder) ? b.it.flexOrder : 0;
+      return ao !== bo ? ao - bo : a.idx - b.idx;
+    })
+    .map((entry) => entry.it);
+
   const containerMain = isRow ? contentW : (definiteContentH != null ? definiteContentH : null);
   // 所有方向都按文档顺序从 main-start 排布；reverse 方向由 main-start 在物理主轴另一端体现。
-  const ordered = prepared;
   const lines = [];
   {
     let cur = [];
@@ -3566,6 +3852,79 @@ function layoutFlex(env, node, S, box, frame, contentX, contentY, contentW, defi
   let totalCross = gapCross * Math.max(0, lines.length - 1);
   for (let li = 0; li < lines.length; li++) totalCross += lines[li].crossSize;
 
+  // M844: align-content distributes the multi-line cross free space
+  // (CSS Flexbox §9.3/§9.5). Only meaningful with more than one line;
+  // a single line container behaves as normal/stretch (the line already
+  // spans the definite cross size), so align-content is ignored there.
+  // Legacy behaviour (no align-content declaration) stays packed.
+  //
+  // P1-1 wrap-reverse (row) / column WR: leads[] are cumulative
+  // extra-before-line in logical (line-sequence) space. The placement
+  // loop (below) builds the physical coordinate of an item as
+  //   totalCross - packedOffset - along - finalCross - crossStartPhys
+  // where `along` (item cross lead, margins swapped by crossReverse)
+  // and finalCross place the item inside its line. For an item
+  // filling its line (along + finalCross = lineSize) the unconverted
+  // result is totalCross - packedOffset - lineSize, i.e. the packed
+  // stack mirrored against totalCross. The wanted physical start
+  // mirrors the distributed stack against the definite cross size:
+  //   definiteCross - (packedOffset + lead(li) + lineSize),
+  // where lead(li) is the cumulative logical lead before this line.
+  // Hence crossStartPhys = cumulativeLeadBefore - freeCross (below).
+  // `stretch` grows totalCross to definiteCross with zero leads, so
+  // no conversion is needed there. For column flex with wrap-reverse,
+  // each line's crossSize equals contentW (the whole cross extent),
+  // so freeCross = 0 and this branch never triggers from the outer
+  // guard — which is why column WR was already correct.
+  const containerFlexStyle = flexStyleOf(env, node, env.getStyle(node));
+  const definiteCross = isRow ? definiteContentH : contentW;
+  const freeCross = definiteCross == null ? 0 : definiteCross - totalCross;
+  for (let li = 0; li < lines.length; li++) {
+    lines[li].crossLeadOffset = 0;
+    lines[li].crossExtraGap = 0;
+  }
+  if (lines.length > 1 && freeCross > LAYOUT_EPS && containerFlexStyle.alignContent != null) {
+    const ac = containerFlexStyle.alignContent;
+    if (ac === 'stretch') {
+      const share = freeCross / lines.length;
+      for (let li = 0; li < lines.length; li++) lines[li].crossSize += share;
+      totalCross = definiteCross;
+    } else if (ac === 'center') {
+      for (let li = 0; li < lines.length; li++) lines[li].crossLeadOffset = freeCross / 2;
+    } else if (ac === 'end') {
+      for (let li = 0; li < lines.length; li++) lines[li].crossLeadOffset = freeCross;
+    } else if (ac === 'space-between') {
+      const sp = freeCross / (lines.length - 1);
+      for (let li = 0; li < lines.length; li++) {
+        if (li > 0) lines[li].crossLeadOffset = lines[li - 1].crossLeadOffset + sp;
+      }
+    } else if (ac === 'space-around') {
+      const sp = freeCross / lines.length;
+      for (let li = 0; li < lines.length; li++) {
+        lines[li].crossLeadOffset = sp / 2 + li * sp;
+      }
+    } else if (ac === 'space-evenly') {
+      const sp = freeCross / (lines.length + 1);
+      for (let li = 0; li < lines.length; li++) {
+        lines[li].crossLeadOffset = sp * (li + 1);
+      }
+    }
+    // 'start' keeps the packed stack (zero offsets, extra space at the end).
+  }
+  if (crossReverse && lines.length > 1 && freeCross > LAYOUT_EPS
+    && containerFlexStyle.alignContent != null
+    && containerFlexStyle.alignContent !== 'stretch') {
+    // Stored lead(li) is already the cumulative extra before line li,
+    // so logicalStart = packedOffset + lead(li) and the wanted
+    // physical start is definiteCross - (logicalStart + size). The
+    // placement mirror gives totalCross - packedOffset - size before
+    // crossStartPhys, so crossStartPhys = lead(li) - freeCross shifts
+    // each line uniformly (preserving within-line item placement).
+    for (let li = 0; li < lines.length; li++) {
+      lines[li].crossStartPhys = lines[li].crossLeadOffset - freeCross;
+    }
+  }
+
   const mainOrigin = isRow ? contentX : contentY;
   const crossOrigin = isRow ? contentY : contentX;
   const clipOwner = frame.clipOwner;
@@ -3593,7 +3952,7 @@ function layoutFlex(env, node, S, box, frame, contentX, contentY, contentW, defi
       let finalCross;
       let stretched = false;
       if (isRow) {
-        if (it.kind === 'element' && it.crossAuto && (alignItems === ALIGN.STRETCH || alignItems === ALIGN.NORMAL)
+        if (it.kind === 'element' && it.crossAuto && effectiveAlignOf(it.flexAlignSelf) === 'stretch'
           && !it.crossLeadAuto && !it.crossTrailAuto) {
           finalCross = Math.max(0, lineCross - it.crossLead - it.crossTrail);
           stretched = true;
@@ -3612,12 +3971,14 @@ function layoutFlex(env, node, S, box, frame, contentX, contentY, contentW, defi
         if (it.crossLeadAuto && it.crossTrailAuto) extraLead = crossFree / 2;
         else if (it.crossLeadAuto) extraLead = crossFree;
         along = it.crossLead + extraLead;
-      } else if (alignItems === ALIGN.FLEX_END || alignItems === ALIGN.END) along = lineCross - it.crossTrail - finalCross;
-      else if (alignItems === ALIGN.CENTER) along = (lineCross - it.crossLead - finalCross - it.crossTrail) / 2 + it.crossLead;
+      } else if (effectiveAlignOf(it.flexAlignSelf) === 'end') along = lineCross - it.crossTrail - finalCross;
+      else if (effectiveAlignOf(it.flexAlignSelf) === 'center') along = (lineCross - it.crossLead - finalCross - it.crossTrail) / 2 + it.crossLead;
       else along = it.crossLead;
+      const lineCrossLead = Number.isFinite(line.crossLeadOffset) ? line.crossLeadOffset : 0;
       const crossCoord = !crossReverse
-        ? crossOrigin + lineOffset + along
-        : crossOrigin + totalCross - lineOffset - along - finalCross;
+        ? crossOrigin + lineOffset + lineCrossLead + along
+        : crossOrigin + totalCross - lineOffset - along - finalCross
+          - (line.crossStartPhys !== undefined ? line.crossStartPhys : 0);
       const physX = isRow ? mainCoord : crossCoord;
       const physY = isRow ? crossCoord : mainCoord;
       if (it.kind === 'text') {
@@ -3742,7 +4103,77 @@ function parseSingleTrackSpec(raw, isMin) {
   return { type: 'auto' };
 }
 
-function parseTrackToken(token, depth = 0, budget = null) {
+// M844: repeat(auto-fill|auto-fit, ...) repetition count. CSS Grid §7.2.2:
+// the count is the largest positive integer that fits the container's
+// available size without overflowing, using each track's minimum size for
+// the repeated pattern. autoCtx carries { env, S, available, gap } plus the
+// fixed size/count of the non-repeated sibling tracks on the same axis
+// (computed by parseTrackList before expansion). Without a definite
+// available size, or when any repeated track lacks a definite minimum
+// (auto / content / fr min with a non-fixed max), the count falls back to
+// the legacy single repetition. The result is always >= 1 and capped so
+// the expanded axis never exceeds GRID_MAX_TRACKS tracks.
+function isAutoRepeatTokenText(text) {
+  const lower = String(text == null ? '' : text).trim().toLowerCase();
+  const m = /^repeat\(([^,)]+)/.exec(lower);
+  if (!m) return false;
+  const countText = m[1].trim();
+  return countText === 'auto-fill' || countText === 'auto-fit';
+}
+
+function trackDefiniteMinSize(track, autoCtx) {
+  if (!track || !autoCtx) return null;
+  if (trackSpecIsFixed(track.min)) {
+    const v = resolveTrackSpec(track.min, autoCtx.available, autoCtx.env, autoCtx.S);
+    return v == null ? null : Math.max(0, v);
+  }
+  // fit-content(x) parses to minmax(auto, x): the definite max is the
+  // track's growth limit and the best available estimate of its minimum
+  // footprint for repetition counting.
+  if (trackSpecIsFixed(track.max)) {
+    const v = resolveTrackSpec(track.max, autoCtx.available, autoCtx.env, autoCtx.S);
+    return v == null ? null : Math.max(0, v);
+  }
+  return null;
+}
+
+function computeAutoRepeatCount(inner, autoCtx) {
+  if (!autoCtx || !Number.isFinite(autoCtx.available) || !inner || !inner.length) return 1;
+  let repMinSum = 0;
+  for (let i = 0; i < inner.length; i++) {
+    const ms = trackDefiniteMinSize(inner[i], autoCtx);
+    if (ms == null) return 1;
+    repMinSum += ms;
+  }
+  const gap = Number.isFinite(autoCtx.gap) && autoCtx.gap > 0 ? autoCtx.gap : 0;
+  const denom = repMinSum + gap * inner.length;
+  if (!(denom > 0)) return 1;
+  const fixedSum = Number.isFinite(autoCtx.fixedSum) && autoCtx.fixedSum > 0 ? autoCtx.fixedSum : 0;
+  const fixedCount = Number.isFinite(autoCtx.fixedCount) && autoCtx.fixedCount > 0 ? Math.trunc(autoCtx.fixedCount) : 0;
+  // total = fixedSum + N*repMinSum + gap*(fixedCount + N*innerCount - 1) <= available
+  const rhs = autoCtx.available - fixedSum - gap * (fixedCount - 1);
+  const count = Math.floor(rhs / denom);
+  if (!Number.isFinite(count)) return 1;
+  return Math.max(1, Math.min(count, GRID_MAX_TRACKS));
+}
+
+function autoRepeatFixedBase(autoCtx, tokenTexts, depth, budget) {
+  let fixedSum = 0;
+  let fixedCount = 0;
+  for (let i = 0; i < tokenTexts.length; i++) {
+    const token = tokenTexts[i];
+    if (isAutoRepeatTokenText(token)) continue;
+    const parsed = parseTrackToken(token, depth, budget, null);
+    for (let j = 0; j < parsed.length; j++) {
+      fixedCount += 1;
+      const ms = trackDefiniteMinSize(parsed[j], autoCtx);
+      if (ms != null) fixedSum += ms;
+    }
+  }
+  return { fixedSum, fixedCount };
+}
+
+function parseTrackToken(token, depth = 0, budget = null, autoCtx = null) {
   if (depth > GRID_MAX_TRACK_PARSE_DEPTH) return [AUTO_TRACK];
   const text = String(token == null ? '' : token).trim();
   const lower = text.toLowerCase();
@@ -3754,16 +4185,18 @@ function parseTrackToken(token, depth = 0, budget = null) {
     const parts = splitTopLevelComma(repMatch[1]);
     if (parts.length < 2) return [];
     const countText = parts[0].trim();
+    const isAutoRepeat = countText === 'auto-fill' || countText === 'auto-fit';
     let count;
-    if (countText === 'auto-fill' || countText === 'auto-fit') {
+    if (isAutoRepeat) {
       count = 1;
     } else {
       count = Math.trunc(Number(countText));
       if (!Number.isFinite(count) || count <= 0) return [];
       count = Math.min(count, GRID_MAX_TRACKS);
     }
-    const inner = parseTrackList(parts.slice(1).join(',').trim(), depth + 1, budget);
+    const inner = parseTrackList(parts.slice(1).join(',').trim(), depth + 1, budget, null);
     if (!inner.length) return [];
+    if (isAutoRepeat) count = computeAutoRepeatCount(inner, autoCtx);
     const reps = Math.min(count, Math.max(1, Math.floor(GRID_MAX_TRACKS / inner.length)));
     const out = [];
     for (let r = 0; r < reps; r++) {
@@ -3796,17 +4229,43 @@ function parseTrackToken(token, depth = 0, budget = null) {
   return [{ min: spec, max: spec }];
 }
 
-function parseTrackList(value, depth = 0, budget = null) {
+function parseTrackList(value, depth = 0, budget = null, autoCtx = null) {
   if (depth > GRID_MAX_TRACK_PARSE_DEPTH) return [];
   if (!budget) budget = { left: GRID_MAX_TRACK_PARSE_VISITS };
   const out = [];
   if (value == null) return out;
   if (Array.isArray(value)) {
     const len = Math.min(value.length, GRID_MAX_TRACKS);
+    // M844: for a flat sibling array the auto-repeat budget sees every
+    // non-repeated sibling (fixed sum/count), matching the string path.
+    // Only string elements are probed (bounded text checks, never
+    // String() on nested arrays) and only when a flat element could be
+    // an auto-repeat; deeply nested track arrays keep the legacy
+    // budget-bounded traversal untouched.
+    let arrayCtx = autoCtx;
+    if (autoCtx && !autoCtx._arrayFixedComputed && value.length > 1) {
+      let hasAutoRepeatSibling = false;
+      for (let i = 0; i < value.length; i++) {
+        const el = value[i];
+        if (typeof el === 'string' && isAutoRepeatTokenText(el)) { hasAutoRepeatSibling = true; break; }
+      }
+      if (hasAutoRepeatSibling) {
+        const siblingTexts = [];
+        for (let i = 0; i < value.length; i++) {
+          const el = value[i];
+          siblingTexts.push(typeof el === 'string' ? el : '');
+        }
+        const base = autoRepeatFixedBase(autoCtx, siblingTexts, depth, budget);
+        arrayCtx = {
+          env: autoCtx.env, S: autoCtx.S, available: autoCtx.available, gap: autoCtx.gap,
+          fixedSum: base.fixedSum, fixedCount: base.fixedCount, _arrayFixedComputed: true,
+        };
+      }
+    }
     for (let i = 0; i < len && out.length < GRID_MAX_TRACKS; i++) {
       if (budget.left <= 0) break;
       budget.left -= 1;
-      const part = parseTrackList(value[i], depth + 1, budget);
+      const part = parseTrackList(value[i], depth + 1, budget, arrayCtx);
       for (let j = 0; j < part.length && out.length < GRID_MAX_TRACKS; j++) out.push(part[j]);
     }
     return out;
@@ -3818,10 +4277,22 @@ function parseTrackList(value, depth = 0, budget = null) {
   const text = String(value).trim();
   if (!text || text.toLowerCase() === 'none') return out;
   const tokens = splitTopLevelTokens(text);
+  // M844: sibling fixed-size accounting for repeat(auto-fill|auto-fit)
+  // (CSS Grid §7.2.2 counts every track on the axis). Only computed when
+  // the axis may contain an auto-repeat and a definite available size +
+  // gap context was supplied by buildGridPlan / layoutGrid.
+  let derivedCtx = autoCtx;
+  if (autoCtx && tokens.length > 1 && tokens.some((t) => isAutoRepeatTokenText(t))) {
+    const base = autoRepeatFixedBase(autoCtx, tokens, depth, budget);
+    derivedCtx = {
+      env: autoCtx.env, S: autoCtx.S, available: autoCtx.available, gap: autoCtx.gap,
+      fixedSum: base.fixedSum, fixedCount: base.fixedCount,
+    };
+  }
   for (let i = 0; i < tokens.length && out.length < GRID_MAX_TRACKS; i++) {
     if (budget.left <= 0) break;
     budget.left -= 1;
-    const parsed = parseTrackToken(tokens[i], depth, budget);
+    const parsed = parseTrackToken(tokens[i], depth, budget, derivedCtx);
     for (let j = 0; j < parsed.length && out.length < GRID_MAX_TRACKS; j++) out.push(parsed[j]);
   }
   return out;
@@ -4244,7 +4715,7 @@ function computeGridPlacement(inputs, explicitCols, explicitRows, flowMode, dens
   return { colCount, rowCount, leadCols: colBounds.lead, leadRows: rowBounds.lead, cells };
 }
 
-function buildGridPlan(env, node, S, gs, frame) {
+function buildGridPlan(env, node, S, gs, frame, autoRepeatCtx = null) {
   const items = [];
   const kids = getFlowChildren(env, node);
   for (let i = 0; i < kids.length; i++) {
@@ -4266,8 +4737,19 @@ function buildGridPlan(env, node, S, gs, frame) {
     items.push({ kind: 'element', node: kid, S: kS, igs: getGridStyleFor(env, kid) });
   }
   const tpl = readGridTemplates(gs);
-  const colTemplate = parseTrackList(tpl.colsRaw);
-  const rowTemplate = parseTrackList(tpl.rowsRaw);
+  // M844: auto-repeat expansion needs the container's definite available
+  // size + axis gap. layoutGrid passes { colAvailable, rowAvailable,
+  // columnGap, rowGap } from its own content box; intrinsic sizing passes
+  // { colAvailable: cbW } so a definite containing block still expands,
+  // otherwise the legacy single repetition is kept.
+  const colAutoCtx = autoRepeatCtx && Number.isFinite(autoRepeatCtx.colAvailable)
+    ? { env, S, available: autoRepeatCtx.colAvailable, gap: autoRepeatCtx.columnGap }
+    : null;
+  const rowAutoCtx = autoRepeatCtx && Number.isFinite(autoRepeatCtx.rowAvailable)
+    ? { env, S, available: autoRepeatCtx.rowAvailable, gap: autoRepeatCtx.rowGap }
+    : null;
+  const colTemplate = parseTrackList(tpl.colsRaw, 0, null, colAutoCtx);
+  const rowTemplate = parseTrackList(tpl.rowsRaw, 0, null, rowAutoCtx);
   const explicitCols = colTemplate.length;
   const explicitRows = rowTemplate.length;
   const autoColList = parseTrackList(pickGs(gs, ['gridAutoColumns', 'grid-auto-columns']));
@@ -4551,10 +5033,16 @@ function gridIntrinsicContentW(env, node, S, gs, cbW, mode) {
 }
 
 function gridIntrinsicContentWCore(env, node, S, gs, cbW, mode) {
-  const plan = buildGridPlan(env, node, S, gs, null);
+  const intrinsicGaps = readGaps(env, S, gs, Number.isFinite(cbW) ? cbW : null, null);
+  // M844: even during intrinsic sizing a definite containing block width
+  // expands auto-repeat (CSS Grid §7.2.2 against the available size);
+  // with an indefinite cbW the legacy single repetition stands.
+  const plan = buildGridPlan(env, node, S, gs, null, Number.isFinite(cbW)
+    ? { colAvailable: cbW, columnGap: intrinsicGaps.columnGap }
+    : null);
   const colCount = plan.colCount;
   if (colCount <= 0) return 0;
-  const gaps = readGaps(env, S, gs, Number.isFinite(cbW) ? cbW : null, null);
+  const gaps = intrinsicGaps;
   const gap = gaps.columnGap;
   const contribs = [];
   for (let i = 0; i < plan.items.length; i++) {
@@ -4784,14 +5272,21 @@ function measureGridItemNaturalH(env, node, kS, usedW, areaW) {
 function layoutGrid(env, node, S, box, frame, gs, contentX, contentY, contentW, definiteContentH) {
   const vp = env.viewport;
   const remBase = env.rootFontSize;
-  const plan = buildGridPlan(env, node, S, gs, frame);
+  const gaps = readGaps(env, S, gs, contentW, definiteContentH);
+  const colGap = gaps.columnGap;
+  const rowGap = gaps.rowGap;
+  // M844: expand repeat(auto-fill|auto-fit, ...) against the definite
+  // content box (columns: contentW; rows: definiteContentH when known).
+  const plan = buildGridPlan(env, node, S, gs, frame, {
+    colAvailable: Number.isFinite(contentW) ? contentW : null,
+    rowAvailable: definiteContentH != null && Number.isFinite(definiteContentH) ? definiteContentH : null,
+    columnGap: colGap,
+    rowGap,
+  });
   const items = plan.items;
   const cells = plan.cells;
   const colCount = plan.colCount;
   const rowCount = plan.rowCount;
-  const gaps = readGaps(env, S, gs, contentW, definiteContentH);
-  const colGap = gaps.columnGap;
-  const rowGap = gaps.rowGap;
   const containerAlignItems = normalizeAlign(pickGs(gs, ['alignItems', 'align-items']), 'stretch');
   const containerJustifyItems = normalizeAlign(pickGs(gs, ['justifyItems', 'justify-items']), 'stretch');
   const colStretch = alignContentStretches(pickGs(gs, ['justifyContent', 'justify-content']));
@@ -4998,6 +5493,34 @@ function layoutElement(env, node, S, input) {
   };
   env.records.push(box);
   if (env.stack.length > 0) env.stack[env.stack.length - 1].children.push(box);
+
+  // M845 Phase A (M822 §5.2): sticky boxes stay in flow at their static
+  // position — insets never shift LayoutBox and layoutTree takes no scroll
+  // input. At the seed point (speculativeDepth === 0 only, so measurement
+  // passes never register) we capture the parent frame + this record's
+  // start index; the entry is finalized lazily in finalizeRecords, once
+  // every post-placement shift (inline finishLine, bottom-anchored shifts
+  // of ancestors) has settled and the parent's final content box is known.
+  // input.cbW/cbH are the inset-resolution bases this placement saw (for
+  // grid items they are the grid area, M822 §6.4). Sticky is always in
+  // flow, so this never fires for abs/fixed modes (they cannot be sticky).
+  let stickySeed = null;
+  if (S.position === POSITION.STICKY && env.speculativeDepth === 0 && env.stickySeeds) {
+    stickySeed = {
+      node,
+      S,
+      startIdx,
+      parentBox: env.stack.length > 0 ? env.stack[env.stack.length - 1].box : null,
+      insetCbW: cbW,
+      insetCbH: cbH,
+      marL: E.marL, marR: E.marR, marT: E.marT, marB: E.marB,
+      declaredMarL: E.marAutoL ? null : E.marL,
+      declaredMarR: E.marAutoR ? null : E.marR,
+      declaredMarT: E.marAutoT ? null : E.marT,
+      declaredMarB: E.marAutoB ? null : E.marB,
+    };
+    env.stickySeeds.push(stickySeed);
+  }
 
   let insetL = null;
   let insetR = null;
@@ -5337,6 +5860,17 @@ function layoutElement(env, node, S, input) {
   }
 
   env.stack.pop();
+  if (stickySeed) {
+    stickySeed.endIdx = env.records.length;
+    // Effective margins exactly as this placement resolved them (declared
+    // px plus the auto distribution applied above for flow-block/root).
+    // Flex/grid containers distribute auto margins outside this call, so
+    // for placed items these stay the declared floor (M845 simplification).
+    stickySeed.effMarL = marL;
+    stickySeed.effMarR = marR;
+    stickySeed.effMarT = marT;
+    stickySeed.effMarB = marB;
+  }
   return box;
 }
 
@@ -5344,9 +5878,74 @@ function layoutElement(env, node, S, input) {
 // 收尾与对外接口
 // ---------------------------------------------------------------------------
 
+// M845 Phase A: build the side-band sticky metadata by reading FINAL
+// record values (every shiftRecords pass is done by now). Insets resolve
+// against the inset-resolution CB captured at seed time (parent content
+// box, or the grid area for grid items); the clamp CB is always the
+// parent frame's final content box (viewport for a sticky root).
+function buildStickyMeta(env, seeds) {
+  const sticky = new Map();
+  if (!seeds || seeds.length === 0) return sticky;
+  const vp = env.viewport;
+  const remBase = env.rootFontSize;
+  for (let i = 0; i < seeds.length; i++) {
+    const seed = seeds[i];
+    const box = env.records[seed.startIdx];
+    if (!box || box.node !== seed.node) continue;
+    const S = seed.S;
+    const inset = (sv, base) => resolveLength(sv, base, S || {}, vp, remBase);
+    const parent = seed.parentBox;
+    const cbContentBox = parent
+      ? { x: parent.contentX, y: parent.contentY, w: parent.contentW, h: parent.contentH }
+      : { x: 0, y: 0, w: vp ? vp.width : 0, h: vp ? vp.height : 0 };
+    const insetCbBox = parent
+      ? { x: parent.contentX, y: parent.contentY, w: seed.insetCbW, h: seed.insetCbH }
+      : { x: 0, y: 0, w: seed.insetCbW, h: seed.insetCbH };
+    // Resolved margins: the effective margins layoutElement settled on
+    // (declared px plus any auto-margin distribution on the flow-block /
+    // root path; flex/grid-distributed auto margins stay declared-floor —
+    // documented simplification). Geometric recovery from CB edges would
+    // conflate ordinary flow consumption (preceding siblings on the lead
+    // axis, trailing free space) with margins, so it is not used.
+    const hasDeclared = seed.declaredMarL != null && seed.declaredMarR != null
+      && seed.declaredMarT != null && seed.declaredMarB != null;
+    const resL = seed.effMarL != null ? seed.effMarL : (seed.declaredMarL || 0);
+    const resR = seed.effMarR != null ? seed.effMarR : (seed.declaredMarR || 0);
+    const resT = seed.effMarT != null ? seed.effMarT : (seed.declaredMarT || 0);
+    const resB = seed.effMarB != null ? seed.effMarB : (seed.declaredMarB || 0);
+    sticky.set(seed.node, {
+      node: seed.node,
+      parentNode: parent ? parent.node : null,
+      box: { x: box.x, y: box.y, w: box.w, h: box.h },
+      marginBox: {
+        x: box.x - resL,
+        y: box.y - resT,
+        w: box.w + resL + resR,
+        h: box.h + resT + resB,
+      },
+      margins: { top: resT, right: resR, bottom: resB, left: resL },
+      marginsDeclared: hasDeclared ? {
+        top: seed.declaredMarT, right: seed.declaredMarR,
+        bottom: seed.declaredMarB, left: seed.declaredMarL,
+      } : null,
+      insets: {
+        top: inset(S ? S.top : null, seed.insetCbH),
+        right: inset(S ? S.right : null, seed.insetCbW),
+        bottom: inset(S ? S.bottom : null, seed.insetCbH),
+        left: inset(S ? S.left : null, seed.insetCbW),
+      },
+      cbContentBox,
+      insetCbBox,
+      recordRange: [seed.startIdx, seed.endIdx == null ? env.records.length : seed.endIdx],
+    });
+  }
+  return sticky;
+}
+
 function finalizeRecords(env) {
   const nodes = new Map();
   const pseudos = new Map();
+  const sticky = buildStickyMeta(env, env.stickySeeds);
   const count = env.records.length;
   const clipRects = new Array(count);
   for (let i = 0; i < count; i++) {
@@ -5418,7 +6017,7 @@ function finalizeRecords(env) {
     }
     byPseudo.set(pseudo, box);
   }
-  return { nodes, pseudos };
+  return { nodes, pseudos, sticky };
 }
 
 function enforceViewport(vp) {
@@ -5468,6 +6067,11 @@ function performLayout(env, rootNode, options) {
   env.getAspectRatio = typeof opts.getAspectRatio === 'function' ? opts.getAspectRatio : null;
   env.getIntrinsicSize = typeof opts.getIntrinsicSize === 'function' ? opts.getIntrinsicSize : null;
   env.aspectRatioCache = new Map();
+  env.getFlexStyle = typeof opts.getFlexStyle === 'function' ? opts.getFlexStyle : null;
+  env.getAlignSelf = typeof opts.getAlignSelf === 'function' ? opts.getAlignSelf : null;
+  env.getAlignContent = typeof opts.getAlignContent === 'function' ? opts.getAlignContent : null;
+  env.getFlexOrder = typeof opts.getFlexOrder === 'function' ? opts.getFlexOrder : null;
+  env.flexStyleCache = new Map();
   env.pseudoEnabled = !!(env.getPseudoStyle || env.getPseudoBox);
   env.pseudoChildrenCache = new Map();
   const baseGetStyle = resolveBaseGetStyle(opts);
@@ -5480,6 +6084,7 @@ function performLayout(env, rootNode, options) {
   else env.getGridStyle = typeof env.getGridStyle === 'function' ? env.getGridStyle : null;
   env.rootFontSize = resolveRootFontSize(env, rootNode, opts);
   env.records = [];
+  env.stickySeeds = [];
   env.stack = [];
   env.fixedPending = [];
   env.viewportAbs = [];
@@ -5562,6 +6167,10 @@ export function createJsLayout(options = {}) {
     defaultTextOverflow: opts.textOverflow,
     defaultGetAspectRatio: typeof opts.getAspectRatio === 'function' ? opts.getAspectRatio : null,
     defaultGetIntrinsicSize: typeof opts.getIntrinsicSize === 'function' ? opts.getIntrinsicSize : null,
+    defaultGetFlexStyle: typeof opts.getFlexStyle === 'function' ? opts.getFlexStyle : null,
+    defaultGetAlignSelf: typeof opts.getAlignSelf === 'function' ? opts.getAlignSelf : null,
+    defaultGetAlignContent: typeof opts.getAlignContent === 'function' ? opts.getAlignContent : null,
+    defaultGetFlexOrder: typeof opts.getFlexOrder === 'function' ? opts.getFlexOrder : null,
   };
 
   function layoutTree(rootNode, callOptions = {}) {
@@ -5574,6 +6183,10 @@ export function createJsLayout(options = {}) {
     env.getVerticalAlign = typeof callOpts.getVerticalAlign === 'function' ? callOpts.getVerticalAlign : baseEnv.defaultGetVerticalAlign;
     env.getAspectRatio = typeof callOpts.getAspectRatio === 'function' ? callOpts.getAspectRatio : baseEnv.defaultGetAspectRatio;
     env.getIntrinsicSize = typeof callOpts.getIntrinsicSize === 'function' ? callOpts.getIntrinsicSize : baseEnv.defaultGetIntrinsicSize;
+    env.getFlexStyle = typeof callOpts.getFlexStyle === 'function' ? callOpts.getFlexStyle : baseEnv.defaultGetFlexStyle;
+    env.getAlignSelf = typeof callOpts.getAlignSelf === 'function' ? callOpts.getAlignSelf : baseEnv.defaultGetAlignSelf;
+    env.getAlignContent = typeof callOpts.getAlignContent === 'function' ? callOpts.getAlignContent : baseEnv.defaultGetAlignContent;
+    env.getFlexOrder = typeof callOpts.getFlexOrder === 'function' ? callOpts.getFlexOrder : baseEnv.defaultGetFlexOrder;
     const mergedOpts = Object.assign({}, callOpts);
     if (mergedOpts.rootFontSize === undefined && baseEnv.defaultRootFontSize !== undefined) {
       mergedOpts.rootFontSize = baseEnv.defaultRootFontSize;
@@ -5602,19 +6215,32 @@ export function createJsLayout(options = {}) {
     if (typeof mergedOpts.getIntrinsicSize !== 'function' && baseEnv.defaultGetIntrinsicSize) {
       mergedOpts.getIntrinsicSize = baseEnv.defaultGetIntrinsicSize;
     }
+    if (typeof mergedOpts.getFlexStyle !== 'function' && baseEnv.defaultGetFlexStyle) {
+      mergedOpts.getFlexStyle = baseEnv.defaultGetFlexStyle;
+    }
+    if (typeof mergedOpts.getAlignSelf !== 'function' && baseEnv.defaultGetAlignSelf) {
+      mergedOpts.getAlignSelf = baseEnv.defaultGetAlignSelf;
+    }
+    if (typeof mergedOpts.getAlignContent !== 'function' && baseEnv.defaultGetAlignContent) {
+      mergedOpts.getAlignContent = baseEnv.defaultGetAlignContent;
+    }
+    if (typeof mergedOpts.getFlexOrder !== 'function' && baseEnv.defaultGetFlexOrder) {
+      mergedOpts.getFlexOrder = baseEnv.defaultGetFlexOrder;
+    }
     // M794: engine-level getStyleRecord/styleOf default (createLayoutEngine /
     // createJsLayout options). Per-call getStyleRecord/styleOf always wins;
     // getStyleRecord wins over styleOf at both levels (resolveBaseGetStyle).
     if (typeof mergedOpts.getStyleRecord !== 'function' && typeof mergedOpts.styleOf !== 'function') {
       mergedOpts.getStyleRecord = baseEnv.defaultGetStyleRecord;
     }
-    const { nodes, pseudos } = performLayout(env, rootNode, mergedOpts);
+    const { nodes, pseudos, sticky } = performLayout(env, rootNode, mergedOpts);
     engineState.layoutPasses += 1;
     engineState.nodeCount = nodes.size;
     engineState.measuredTextNodes = env.measuredTextNodes.size;
     return {
       nodes,
       pseudos,
+      sticky,
       source: LAYOUT_ENGINE_SOURCE,
       stats: {
         nodeCount: engineState.nodeCount,

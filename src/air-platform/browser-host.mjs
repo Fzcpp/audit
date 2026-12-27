@@ -48,6 +48,19 @@
  * - `createDocumentShim()` 无工厂时 fail-fast（M648 仅补错误提示）：真实虚拟
  *   文档工厂在 air-vnode（`createDocument`/`createVirtualDocument`），由宿主
  *   入口经参数或 `env.createDocument` 注入；本模块不直接依赖 air-vnode。
+ * - 媒体能力状态（M889，非契约附加方法，叠加于 13 方法之上）：`getMediaState()`
+ *   返回鸭子类型状态 `{ pointer, hover, orientation, aspectRatio,
+ *   pointerCoarse, anyPointer, anyHover }`（camelCase + kebab 别名），可直接
+ *   作为 air-style `matchesMedia`（M848）/ `viewport-env` 的 `viewport` 或
+ *   `options.viewport` / `options.env` / `options.media` 输入；`onMediaChange(cb)`
+ *   订阅上述状态变化（返回取消订阅函数），`matchMedia(query)` 提供标准
+ *   MediaQueryList 形状的查询对象（`addEventListener('change')` / `addListener` /
+ *   `onchange` / 非 `change` 事件透传）。有真实 `window.matchMedia` 时从其派生
+ *   pointer/hover 并订阅其 `change`（无 `addEventListener` 时退 `addListener`，
+ *   再退不可订阅）回流通知；wx 无 matchMedia 时走合理默认值
+ *   （pointer `fine`、hover `hover`），`aspectRatio`/`orientation` 由当前
+ *   `getViewport()` 尺寸现算。`getViewport()` 本身保持 `{ width, height, dpr }`
+ *   三字段契约不变，媒体字段经 `getMediaState()` 暴露，避免污染既有深相等断言。
  */
 
 import { AUDIT_GLOBAL_NAME } from '../air-contracts/diagnostics-contract.mjs';
@@ -217,6 +230,135 @@ export const CANVAS_INPUT_EVENTS = Object.freeze([
 
 export const WINDOW_KEY_EVENTS = Object.freeze(['keydown', 'keyup']);
 
+/**
+ * M889 media-feature vocabulary the host can derive. `matchMedia()` answers
+ * exactly these queries from live state; any other query fails closed
+ * (`matches: false`), mirroring the env-state / air-style convention that
+ * unknown features never match.
+ */
+export const MEDIA_QUERY_FEATURES = Object.freeze(['pointer', 'hover', 'any-pointer', 'any-hover', 'aspect-ratio', 'min-aspect-ratio', 'max-aspect-ratio', 'orientation', 'width', 'min-width', 'max-width', 'height', 'min-height', 'max-height']);
+
+// wx / no-matchMedia defaults (M889): wx minigames are touch-capable, but
+// the desktop-fine defaults match env-state and the air-style resolver so
+// pointer/hover stay stable across hosts that cannot report them.
+const DEFAULT_MEDIA_POINTER = 'fine';
+const DEFAULT_MEDIA_HOVER = 'hover';
+
+const POINTER_VALUES = new Set(['coarse', 'fine', 'none']);
+const HOVER_VALUES = new Set(['hover', 'none']);
+
+function mediaPointerFromMql(mql) {
+  if (!mql || typeof mql !== 'object') return null;
+  if (mql.media === '(pointer: coarse)') return mql.matches === true ? 'coarse' : null;
+  if (mql.media === '(pointer: none)') return mql.matches === true ? 'none' : null;
+  return null;
+}
+
+function mediaHoverFromMql(mql) {
+  if (!mql || typeof mql !== 'object') return null;
+  if (mql.media === '(hover: none)') return mql.matches === true ? 'none' : null;
+  return null;
+}
+
+function parseMediaQuery(query) {
+  if (typeof query !== 'string') return null;
+  const text = query.trim().toLowerCase();
+  if (!text) return null;
+  const m = /^\(\s*([a-z][a-z0-9-]*)\s*(?::\s*([^)]*?)\s*)?\)$/.exec(text);
+  if (!m) return null;
+  return { feature: m[1], value: m[2] === undefined ? null : m[2].trim() };
+}
+
+function parseAspectQueryValue(raw) {
+  if (raw === null) return null;
+  if (raw.includes('/')) {
+    const parts = raw.split('/');
+    if (parts.length !== 2) return null;
+    const num = Number(parts[0].trim());
+    const den = Number(parts[1].trim());
+    if (!Number.isFinite(num) || !Number.isFinite(den) || num < 0 || den <= 0) return null;
+    return num / den;
+  }
+  const n = Number(raw);
+  return Number.isFinite(n) && n >= 0 ? n : null;
+}
+
+function parseDimensionQueryValue(raw) {
+  if (raw === null || !/^[0-9]*\.?[0-9]+(px)?$/.test(raw)) return null;
+  const n = parseFloat(raw);
+  return Number.isFinite(n) ? n : null;
+}
+
+function evaluateMediaQueryAgainstState(query, state) {
+  const parsed = parseMediaQuery(query);
+  if (!parsed || !state) return false;
+  const { feature, value } = parsed;
+  switch (feature) {
+    case 'pointer': {
+      if (value === null) return state.pointer !== 'none';
+      return POINTER_VALUES.has(value) && state.pointer === value;
+    }
+    case 'any-pointer': {
+      if (value === null) return state.anyPointer !== 'none';
+      return POINTER_VALUES.has(value) && state.anyPointer === value;
+    }
+    case 'hover': {
+      if (value === null) return state.hover !== 'none';
+      return HOVER_VALUES.has(value) && state.hover === value;
+    }
+    case 'any-hover': {
+      if (value === null) return state.anyHover !== 'none';
+      return HOVER_VALUES.has(value) && state.anyHover === value;
+    }
+    case 'orientation': {
+      if (value === null) return true;
+      return (value === 'portrait' || value === 'landscape') && state.orientation === value;
+    }
+    case 'aspect-ratio':
+    case 'min-aspect-ratio':
+    case 'max-aspect-ratio': {
+      if (!(state.aspectRatio > 0)) return false;
+      const target = parseAspectQueryValue(value);
+      if (target === null) return false;
+      if (feature === 'aspect-ratio') {
+        return Math.abs(state.aspectRatio - target) <= 1e-9 * Math.max(1, Math.abs(target));
+      }
+      if (feature === 'min-aspect-ratio') return state.aspectRatio >= target;
+      return state.aspectRatio <= target;
+    }
+    case 'width':
+    case 'min-width':
+    case 'max-width': {
+      const target = parseDimensionQueryValue(value);
+      if (target === null || !(state.width > 0)) return false;
+      if (feature === 'width') return state.width === target;
+      return feature === 'min-width' ? state.width >= target : state.width <= target;
+    }
+    case 'height':
+    case 'min-height':
+    case 'max-height': {
+      const target = parseDimensionQueryValue(value);
+      if (target === null || !(state.height > 0)) return false;
+      if (feature === 'height') return state.height === target;
+      return feature === 'min-height' ? state.height >= target : state.height <= target;
+    }
+    default:
+      return false;
+  }
+}
+
+function mediaStatesEqual(a, b) {
+  if (a === b) return true;
+  if (!a || !b) return false;
+  return a.pointer === b.pointer
+    && a.hover === b.hover
+    && a.orientation === b.orientation
+    && a.aspectRatio === b.aspectRatio
+    && a.width === b.width
+    && a.height === b.height
+    && a.dpr === b.dpr;
+}
+
 function finiteOr(value, fallback) {
   return typeof value === 'number' && Number.isFinite(value) ? value : fallback;
 }
@@ -289,6 +431,15 @@ export function createBrowserHost(env, options) {
   let glContext = resolvedOptions.gl !== undefined ? resolvedOptions.gl : null;
   let glError = null;
   let disposed = false;
+  // M889 media state: pointer/hover derive from window.matchMedia when the
+  // host provides it, else the desktop defaults; aspectRatio/orientation/
+  // width/height derive from the live viewport on every read. Subscribers
+  // are notified only when the derived tuple actually changes.
+  let mediaPointer = DEFAULT_MEDIA_POINTER;
+  let mediaHover = DEFAULT_MEDIA_HOVER;
+  let mediaStateCache = null;
+  const mediaListeners = new Set();
+  const mediaQueryLists = new Set();
   // Live subscriptions/frames handed out by this host, released by dispose().
   const liveUnsubscribes = new Set();
   // Frame ids handed out by requestFrame; a fired id stays tracked until
@@ -398,6 +549,184 @@ export function createBrowserHost(env, options) {
     }
     const dpr = rawDpr > 0 ? rawDpr : 1;
     return { width, height, dpr };
+  }
+
+  // ---- M889 media-feature state hooks -------------------------------------
+  // pointer/hover come from the real window.matchMedia when present (probed
+  // lazily on first read/subscribe so a hostile getter cannot break host
+  // construction); wx and matchMedia-less hosts keep the desktop defaults.
+  // aspectRatio/orientation/width/height re-derive from the live viewport on
+  // every read, so resize-driven flips are picked up by the next sync.
+  let nativeMediaProbed = false;
+  let nativeMediaDisposers = [];
+
+  function buildMediaState(pointer, hover) {
+    const vp = getViewport();
+    const aspectRatio = vp.height > 0 && vp.width > 0 ? vp.width / vp.height : null;
+    const orientation = vp.width >= vp.height ? 'landscape' : 'portrait';
+    return Object.freeze({
+      width: vp.width,
+      height: vp.height,
+      dpr: vp.dpr,
+      devicePixelRatio: vp.dpr,
+      pointer,
+      'pointer-coarse': pointer === 'coarse',
+      pointerCoarse: pointer === 'coarse',
+      hover,
+      anyPointer: pointer,
+      'any-pointer': pointer,
+      anyHover: hover,
+      'any-hover': hover,
+      orientation,
+      aspectRatio,
+      'aspect-ratio': aspectRatio,
+    });
+  }
+
+  function syncMediaState() {
+    const next = buildMediaState(mediaPointer, mediaHover);
+    const prev = mediaStateCache;
+    mediaStateCache = next;
+    if (mediaStatesEqual(prev, next)) return next;
+    for (const mql of Array.from(mediaQueryLists)) {
+      const matches = evaluateMediaQueryAgainstState(mql.media, next);
+      if (matches !== mql.matches) {
+        mql.matches = matches;
+        let event = null;
+        for (const [type, set] of Array.from(mql._listeners)) {
+          if (type !== 'change') continue;
+          for (const listener of Array.from(set)) {
+            try { event = event || { type: 'change', media: mql.media, matches }; listener(event, mql); } catch { /* listener errors stay isolated */ }
+          }
+        }
+        if (typeof mql.onchange === 'function') {
+          try { mql.onchange(event || { type: 'change', media: mql.media, matches }); } catch { /* isolated */ }
+        }
+      }
+    }
+    for (const cb of Array.from(mediaListeners)) {
+      try { cb(next, prev); } catch { /* subscriber errors stay isolated */ }
+    }
+    return next;
+  }
+
+  function ensureNativeMediaSubscriptions() {
+    if (nativeMediaProbed) return;
+    nativeMediaProbed = true;
+    const win = env.window && typeof env.window === 'object' ? env.window : null;
+    const matchMediaFn = win && typeof win.matchMedia === 'function' ? win.matchMedia : null;
+    if (!matchMediaFn) return;
+    nativeMediaDisposers = [];
+    const disposers = nativeMediaDisposers;
+    for (const query of ['(pointer: coarse)', '(pointer: none)', '(hover: none)']) {
+      let mql = null;
+      try { mql = matchMediaFn.call(win, query); } catch { continue; }
+      if (!mql || typeof mql !== 'object') continue;
+      const pointer = mediaPointerFromMql(mql);
+      if (pointer !== null) mediaPointer = pointer;
+      const hover = mediaHoverFromMql(mql);
+      if (hover !== null) mediaHover = hover;
+      const onNativeChange = () => {
+        // The firing MQL now reports its complement: coarse firing with
+        // matches=false means pointer left coarse (back to the fine default
+        // unless the none MQL says otherwise); hover-none firing with
+        // matches=false means hover returned.
+        if (mql.media === '(pointer: coarse)') {
+          mediaPointer = mql.matches === true ? 'coarse' : (mediaPointer === 'coarse' ? DEFAULT_MEDIA_POINTER : mediaPointer);
+        } else if (mql.media === '(pointer: none)') {
+          if (mql.matches === true) mediaPointer = 'none';
+          else if (mediaPointer === 'none') mediaPointer = DEFAULT_MEDIA_POINTER;
+        } else if (mql.media === '(hover: none)') {
+          mediaHover = mql.matches === true ? 'none' : 'hover';
+        }
+        syncMediaState();
+      };
+      try {
+        if (typeof mql.addEventListener === 'function') {
+          mql.addEventListener('change', onNativeChange);
+          disposers.push(() => {
+            try { if (typeof mql.removeEventListener === 'function') mql.removeEventListener('change', onNativeChange); } catch { /* best-effort */ }
+          });
+        } else if (typeof mql.addListener === 'function') {
+          mql.addListener(onNativeChange);
+          disposers.push(() => {
+            try { if (typeof mql.removeListener === 'function') mql.removeListener(onNativeChange); } catch { /* best-effort */ }
+          });
+        }
+      } catch { /* non-subscribable MQL: values still read once above */ }
+    }
+  }
+
+  function getMediaState() {
+    ensureNativeMediaSubscriptions();
+    // Re-sync before returning so dimension-driven flips (aspect/orientation)
+    // are never lost even when no resize handler fired.
+    return syncMediaState();
+  }
+
+  function refreshMediaStateFromViewport() {
+    // Resize paths reach here once: re-derive from the live viewport so a
+    // size flip notifies subscribers even without pointer/hover movement.
+    return syncMediaState();
+  }
+
+  function onMediaChange(cb) {
+    if (typeof cb !== 'function') {
+      throw new TypeError('BrowserHost.onMediaChange requires a callback function');
+    }
+    assertNotDisposed();
+    ensureNativeMediaSubscriptions();
+    syncMediaState();
+    mediaListeners.add(cb);
+    let active = true;
+    return trackUnsubscribe(function unsubscribeMedia() {
+      if (!active) return;
+      active = false;
+      mediaListeners.delete(cb);
+    });
+  }
+
+  function matchMedia(query) {
+    assertNotDisposed();
+    const media = query === null || query === undefined ? '' : String(query);
+    ensureNativeMediaSubscriptions();
+    const state = syncMediaState();
+    const listeners = new Map();
+    const mql = {
+      media,
+      matches: evaluateMediaQueryAgainstState(media, state),
+      onchange: null,
+      _listeners: listeners,
+      addEventListener(type, listener) {
+        if (typeof listener !== 'function') return;
+        const key = String(type);
+        if (!listeners.has(key)) listeners.set(key, new Set());
+        listeners.get(key).add(listener);
+      },
+      removeEventListener(type, listener) {
+        const set = listeners.get(String(type));
+        if (set) set.delete(listener);
+      },
+      addListener(listener) { mql.addEventListener('change', listener); },
+      removeListener(listener) { mql.removeEventListener('change', listener); },
+      dispatchEvent(event) {
+        if (!event || typeof event !== 'object' || typeof event.type !== 'string' || event.type === '') {
+          throw new TypeError('dispatchEvent requires an event with a non-empty type');
+        }
+        const set = listeners.get(event.type);
+        if (set) {
+          for (const listener of Array.from(set)) {
+            try { listener(event, mql); } catch { /* isolated */ }
+          }
+        }
+        if (event.type === 'change' && typeof mql.onchange === 'function' && event !== mql._lastEvent) {
+          try { mql.onchange(event); } catch { /* isolated */ }
+        }
+        return event.defaultPrevented ? false : true;
+      },
+    };
+    mediaQueryLists.add(mql);
+    return mql;
   }
 
   function now() {
@@ -708,7 +1037,7 @@ export function createBrowserHost(env, options) {
         const Observer = env.ResizeObserver;
         let active = true;
         const observer = new Observer(() => {
-          if (active) cb(getViewport());
+          if (active) { getMediaState(); cb(getViewport()); }
         });
         observer.observe(target);
         return trackUnsubscribe(function unobserve() {
@@ -725,7 +1054,7 @@ export function createBrowserHost(env, options) {
     if (win && typeof win.addEventListener === 'function' && typeof win.removeEventListener === 'function') {
       let active = true;
       const handler = () => {
-        if (active) cb(getViewport());
+        if (active) { getMediaState(); cb(getViewport()); }
       };
       win.addEventListener('resize', handler);
       return trackUnsubscribe(function offResize() {
@@ -744,6 +1073,7 @@ export function createBrowserHost(env, options) {
         if (!active) return;
         if (payload && typeof payload === 'object'
           && Number.isFinite(payload.windowWidth) && Number.isFinite(payload.windowHeight)) {
+          getMediaState();
           cb({
             width: payload.windowWidth,
             height: payload.windowHeight,
@@ -751,6 +1081,7 @@ export function createBrowserHost(env, options) {
           });
           return;
         }
+        getMediaState();
         cb(getViewport());
       };
       onWxResize.call(env.wx, handler);
@@ -788,6 +1119,13 @@ export function createBrowserHost(env, options) {
     for (const unsubscribe of unsubscribes) {
       try { unsubscribe(); } catch { /* best-effort teardown */ }
     }
+    // M889: drop native matchMedia subscriptions and media subscribers.
+    for (const disposeNative of nativeMediaDisposers) {
+      try { disposeNative(); } catch { /* best-effort teardown */ }
+    }
+    nativeMediaDisposers = [];
+    mediaListeners.clear();
+    mediaQueryLists.clear();
     try { glyphRasterizer.clearCache(); } catch { /* best-effort teardown */ }
     return { disposed: true, alreadyDisposed: false };
   }
@@ -834,6 +1172,9 @@ export function createBrowserHost(env, options) {
     fetchBytes,
     onInput,
     onResize,
+    getMediaState,
+    onMediaChange,
+    matchMedia,
     createDocumentShim,
     publishDiagnostics,
     readDiagnostics,

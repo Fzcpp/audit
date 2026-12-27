@@ -67,6 +67,32 @@
  *     `aExtra = [blurPx, 0, 0, 0]`) when packed directly; renderer draw input must use `createDrawRenderPlan`
  *     (runtime does) so `air-render` never draws a `BACKDROP_BLUR` instance. The M548 composite pass consumes
  *     the full `plan.items` / `plan.backdropBlurs` and samples/refines the backdrop on the framebuffer.
+ *   - Element `filter` (M851): the normalized style's parsed `filter` function chain is consumed through the
+ *     air-composite `buildFilterState` pipeline contract (stepwise color matrices with a clamp after every
+ *     step, `opacity()` folded into `filterAlpha`, at most `FILTER_MAX_OPS` matrix steps). When the chain
+ *     carries any paint-affecting work — a color-matrix step, `opacity()` below 1, `blur(...)` above 0, or a
+ *     `drop-shadow(...)` entry — `paintBoxSurface` emits one composite item per element/pseudo, after that
+ *     element's shadow, background/border, image and backdrop-blur items and before its descendants, so the
+ *     composite pass can capture the element subtree and apply the state offscreen (docs/03 §6.2 item 6 /
+ *     §9.2 multi-subtree filter). Unlike `BACKDROP_BLUR` there is no new `RENDER_KIND`: the item reuses
+ *     `RENDER_KIND.LAYER_QUAD` (role `'filter'`) with `extra = [blurPx, 0, 0, 0]` (`blurPx` is the root-sum-of-
+ *     squares blur radius, mirroring `backdropBlurFromFilterChain`), `bounds`/`rect` = element screen rect,
+ *     `radius`/`matrix` = element radius/transform, `color = [1, 1, 1, accumulatedOpacity]`, `uvRect = [0,0,1,1]`,
+ *     plus a `filterState` descriptor (`{ kind: 'filter-steps', steps, clampEachStep, stepCount, alpha /
+ *     filterAlpha, blurPx, supported, unsupported, warnings, functions, truncated, hasColorOps,
+ *     needsOffscreenPass, composed }` built by `buildFilterState`, cloned per item) and a `filter` metadata
+ *     alias `{ blur, blurPx, steps, alpha, filterAlpha, needsOffscreenPass, supported, unsupported, state }`
+ *     so composite consumers can read either `{ steps, alpha }` (the `applyFilterMatrix` / group-layer
+ *     `filter` passthrough shape) or the full state. `plan.filters` mirrors
+ *     `{ nodeId, itemIndex, bounds, rect, radius, blur, opacity, filterAlpha, supported, needsOffscreenPass }`
+ *     per item (plus `pseudo` on pseudo items). Empty/`none` chains, identity-only chains (`brightness(1)`,
+ *     `grayscale(0)`, `opacity(1)`, `blur(0)`, hue 0) and unsupported-only chains (`url(...)`) emit nothing, and
+ *     elements that were culled or painted nothing through `paintBoxSurface` emit no filter item (the state
+ *     still rides the element's own painted items as `filter` chain metadata, unchanged).
+ *     `createDrawRenderPlan` excludes `LAYER_QUAD` filter items from the renderer draw view exactly like
+ *     `BACKDROP_BLUR` items (indices remapped, `plan.filters` kept at full-plan indices), so `air-render`
+ *     never draws a filter composite quad; `packRenderPlan` maps one packed directly like any texture kind.
+ *     `isFilterRenderItem(item)` / `collectFilterItems(planOrItems)` mirror the backdrop-blur helpers.
  *
  * Coordinates: `layoutOf(node)` and text providers report in layout logical pixels; every emitted rect is
  * converted to screen logical pixels with `viewport.scrollX/scrollY` subtracted. Rect arrays are [x, y, w, h].
@@ -454,6 +480,7 @@ import {
   splitValueTokens,
 } from '../air-style/values.mjs';
 import { parseTransform as parseCssTransform } from '../air-style/resolver.mjs';
+import { buildFilterState } from '../air-composite/filters.mjs';
 
 const IDENTITY_MATRIX = Object.freeze([1, 0, 0, 1, 0, 0]);
 const DEFAULT_UV = Object.freeze([0, 0, 1, 1]);
@@ -1456,11 +1483,26 @@ function cloneExtraValue(value) {
 }
 
 function normalizeFilterChain(raw) {
-  if (!Array.isArray(raw)) return [];
+  // M851 r2 (P2-B): cloneExtraValue walks own keys, so a throwing accessor or a
+  // Proxy entry would propagate out of normalizeStyle/emitItem and abort the
+  // frame build. A hostile entry degrades to [] (none) like normalizeStyle's
+  // other hostile-read guards; a good entry before a hostile one degrades the
+  // whole chain to [] rather than partially cloning it.
+  let list;
+  try {
+    if (!Array.isArray(raw)) return [];
+    list = raw;
+  } catch (_hostileFilterChainError) {
+    return [];
+  }
   const out = [];
-  for (const entry of raw) {
-    if (!entry || typeof entry !== 'object' || Array.isArray(entry)) continue;
-    out.push(cloneExtraValue(entry));
+  try {
+    for (const entry of list) {
+      if (!entry || typeof entry !== 'object' || Array.isArray(entry)) continue;
+      out.push(cloneExtraValue(entry));
+    }
+  } catch (_hostileFilterChainError) {
+    return [];
   }
   return out;
 }
@@ -1765,6 +1807,162 @@ function allowsSoftWrapKeyword(whiteSpace) {
   if (typeof whiteSpace !== 'string') return whiteSpace === WHITE_SPACE.NORMAL || whiteSpace === WHITE_SPACE.PRE_WRAP || whiteSpace === WHITE_SPACE.PRE_LINE || whiteSpace === 5;
   return whiteSpace === 'normal' || whiteSpace === 'pre-wrap' || whiteSpace === 'prewrap'
     || whiteSpace === 'pre-line' || whiteSpace === 'preline' || whiteSpace === 'break-spaces';
+}
+
+// M851: air-style chains carry `{ type, value }` entries while air-composite
+// `buildFilterState` consumes CSS strings or `{ functions: [{ name, value }] }`
+// records. Adapt one normalized chain entry at a time so the composite builder
+// stays the single source of truth for stepwise matrices / clamping / alpha.
+function filterChainEntryToCompositeFunction(entry) {
+  if (!entry || typeof entry !== 'object' || Array.isArray(entry)) return null;
+  let type = entry.type !== undefined ? entry.type : entry.name;
+  if (typeof type !== 'string') return null;
+  type = type.trim().toLowerCase();
+  if (type === 'hue-rotate' || type === 'hue_rotate' || type === 'huerotate') type = 'hue-rotate';
+  if (type === 'blur') {
+    const raw = entry.value !== undefined ? entry.value : (entry.radius !== undefined ? entry.radius : entry.px);
+    const radius = typeof raw === 'number' && Number.isFinite(raw) && raw > 0 ? raw : 0;
+    return { name: 'blur', value: radius };
+  }
+  if (type === 'drop-shadow' || type === 'drop_shadow' || type === 'dropshadow') {
+    // buildFilterState only needs presence for `needsOffscreenPass` / unsupported
+    // reporting; the structured shadow geometry stays on the item `filter` chain
+    // metadata for the composite shadow pass to consume.
+    return { name: 'drop-shadow', value: entry };
+  }
+  if (type === 'url') return { name: 'url', value: entry.url !== undefined ? entry.url : entry.value };
+  const raw = entry.value !== undefined ? entry.value : (entry.amount !== undefined ? entry.amount : 1);
+  return { name: type, value: raw };
+}
+
+function isIdentityFilterStep(step) {
+  if (!step || typeof step !== 'object') return true;
+  const matrix = step.matrix;
+  const offset = step.offset || step.offsets;
+  const identity = Array.isArray(matrix) && matrix.length === 9
+    && matrix[0] === 1 && matrix[1] === 0 && matrix[2] === 0
+    && matrix[3] === 0 && matrix[4] === 1 && matrix[5] === 0
+    && matrix[6] === 0 && matrix[7] === 0 && matrix[8] === 1;
+  const zeroOffset = !Array.isArray(offset) || offset.length === 0
+    || offset.every((v) => Number(v) === 0);
+  return identity && zeroOffset;
+}
+
+// M851: decide whether a normalized `style.filter` chain carries paint work the
+// composite pass must apply. Identity-only and unsupported-only (`url(...)`)
+// chains paint nothing and emit no filter item (byte-identical legacy plans).
+function filterChainHasPaintWork(chain) {
+  if (!Array.isArray(chain) || chain.length === 0) return false;
+  for (const entry of chain) {
+    const fn = filterChainEntryToCompositeFunction(entry);
+    if (!fn) continue;
+    if (fn.name === 'blur') {
+      if (typeof fn.value === 'number' && fn.value > 0) return true;
+      continue;
+    }
+    if (fn.name === 'drop-shadow') return true;
+    if (fn.name === 'url') continue;
+    if (fn.name === 'opacity') {
+      const v = typeof fn.value === 'number' && Number.isFinite(fn.value) ? fn.value : 1;
+      if (v !== 1) return true;
+      continue;
+    }
+    if (fn.name === 'hue-rotate') {
+      const v = typeof fn.value === 'number' && Number.isFinite(fn.value) ? fn.value : 0;
+      if (v !== 0) return true;
+      continue;
+    }
+    // Color-matrix functions are paint work even at their identity parameter
+    // (brightness(1) etc. still run the stepwise pipeline in the composite
+    // contract); the identity short-circuit below only drops chains whose
+    // built steps all collapse to the identity matrix.
+    return true;
+  }
+  return false;
+}
+
+function cloneFilterState(state) {
+  if (!state || typeof state !== 'object') return null;
+  const copy = { ...state };
+  if (Array.isArray(state.steps)) {
+    copy.steps = state.steps.map((step) => ({
+      ...step,
+      matrix: Array.isArray(step.matrix) ? step.matrix.slice() : step.matrix,
+      offset: Array.isArray(step.offset) ? step.offset.slice()
+        : (Array.isArray(step.offsets) ? step.offsets.slice() : step.offset),
+    }));
+  }
+  if (Array.isArray(state.functions)) {
+    copy.functions = state.functions.map((fn) => (fn && typeof fn === 'object' ? { ...fn } : fn));
+  }
+  if (Array.isArray(state.unsupported)) copy.unsupported = state.unsupported.slice();
+  if (Array.isArray(state.warnings)) copy.warnings = state.warnings.slice();
+  if (Array.isArray(state.matrix)) copy.matrix = state.matrix.slice();
+  if (Array.isArray(state.colorMatrix)) copy.colorMatrix = state.colorMatrix.slice();
+  if (Array.isArray(state.offset)) copy.offset = state.offset.slice();
+  if (Array.isArray(state.colorOffset)) copy.colorOffset = state.colorOffset.slice();
+  return copy;
+}
+
+/**
+ * Pure (M851): build the air-composite filter state for one normalized element
+ * `filter` chain through `buildFilterState`. Returns null when the chain is
+ * absent/empty, carries no paint work (identity-only / unsupported-only), or
+ * the composite builder fails closed on hostile entries — the plan then keeps
+ * the legacy `filter` chain metadata with no composite item. Never throws.
+ */
+export function buildElementFilterState(chain) {
+  // M851 r2 (P2-B): the classification/adaptation reads run before the
+  // buildFilterState try/catch, so a throwing accessor or a Proxy entry would
+  // propagate out of here into paintBoxSurface/buildRenderPlan. Reading a
+  // hostile chain fails closed to null (legacy filter metadata only), exactly
+  // like the normalizeStyle hostile-read guards elsewhere in this module.
+  let hasPaintWork;
+  let functions;
+  try {
+    if (!Array.isArray(chain) || chain.length === 0) return null;
+    hasPaintWork = filterChainHasPaintWork(chain);
+    if (!hasPaintWork) return null;
+    functions = [];
+    for (const entry of chain) {
+      const fn = filterChainEntryToCompositeFunction(entry);
+      if (fn) functions.push(fn);
+    }
+  } catch (_hostileChainError) {
+    return null;
+  }
+  if (!functions || functions.length === 0) return null;
+  // `normalizeParsedFilter` inside buildFilterState spreads the functions
+  // record over a `parseCssFilter('none')` base, so aggregate fields that the
+  // string parser would derive (blurPx sum, drop-shadow/url unsupported
+  // flags) must ride along explicitly or they silently read as defaults.
+  let blurPxSum = 0;
+  const unsupported = [];
+  for (const fn of functions) {
+    if (fn.name === 'blur' && typeof fn.value === 'number' && fn.value > 0) blurPxSum += fn.value;
+    if ((fn.name === 'drop-shadow' || fn.name === 'url') && !unsupported.includes(fn.name)) unsupported.push(fn.name);
+  }
+  let state = null;
+  try {
+    state = buildFilterState({
+      functions,
+      blurPx: blurPxSum,
+      ...(unsupported.length > 0 ? { unsupported, supported: false } : {}),
+    });
+  } catch (_filterStateError) {
+    return null;
+  }
+  if (!state || typeof state !== 'object') return null;
+  const steps = Array.isArray(state.steps) ? state.steps : [];
+  const blurPx = typeof state.blurPx === 'number' && Number.isFinite(state.blurPx) && state.blurPx > 0
+    ? state.blurPx
+    : (typeof state.blur === 'number' && Number.isFinite(state.blur) ? state.blur : 0);
+  const hasStepsWork = steps.length > 0 && !steps.every(isIdentityFilterStep);
+  const hasAlphaWork = typeof state.alpha === 'number' && Number.isFinite(state.alpha) && state.alpha !== 1;
+  const hasBlurWork = blurPx > 0;
+  const hasDropShadow = functions.some((fn) => fn.name === 'drop-shadow');
+  if (!hasStepsWork && !hasAlphaWork && !hasBlurWork && !hasDropShadow) return null;
+  return cloneFilterState({ ...state, blurPx });
 }
 
 /**
@@ -5863,6 +6061,7 @@ export function buildRenderPlan(input = {}) {
   const textDecorations = [];
   const images = [];
   const backdropBlurs = [];
+  const filters = [];
   const backgroundLayersMirror = [];
   const backgroundClipTextMirror = [];
   // M791: textGradient source for the element currently being visited. paintBoxSurface (element /
@@ -6271,6 +6470,28 @@ export function buildRenderPlan(input = {}) {
     if (fields.clipBox !== undefined && fields.clipBox !== null) item.clipBox = cloneExtraValue(fields.clipBox);
     if (fields.filter !== undefined && Array.isArray(fields.filter) && fields.filter.length > 0) {
       item.filter = normalizeFilterChain(fields.filter);
+    }
+    // M851: composite filter state rides the LAYER_QUAD filter item. The state
+    // descriptor (filterState) and its `filter` alias are cloned per item so
+    // plans never alias the builder output shared across element visits.
+    if (fields.filterState !== undefined && fields.filterState !== null) {
+      const stateCopy = cloneFilterState(fields.filterState);
+      if (stateCopy) {
+        item.filterState = stateCopy;
+        item.filter = {
+          blur: stateCopy.blurPx !== undefined ? stateCopy.blurPx : 0,
+          blurPx: stateCopy.blurPx !== undefined ? stateCopy.blurPx : 0,
+          steps: stateCopy.steps,
+          alpha: stateCopy.alpha,
+          filterAlpha: stateCopy.filterAlpha !== undefined ? stateCopy.filterAlpha : stateCopy.alpha,
+          clampEachStep: stateCopy.clampEachStep,
+          stepCount: stateCopy.stepCount,
+          needsOffscreenPass: stateCopy.needsOffscreenPass,
+          supported: stateCopy.supported,
+          unsupported: stateCopy.unsupported,
+          state: stateCopy,
+        };
+      }
     }
     if (fields.backdropFilter !== undefined && Array.isArray(fields.backdropFilter) && fields.backdropFilter.length > 0) {
       item.backdropFilter = normalizeFilterChain(fields.backdropFilter);
@@ -7455,6 +7676,63 @@ export function buildRenderPlan(input = {}) {
         ...(pseudoFields || {}),
       });
     }
+
+    // M851: element `filter` composite item. The chain was parsed upstream
+    // (air-style) but never painted; consume it through the air-composite
+    // `buildFilterState` contract (stepwise matrices + stepwise clamp,
+    // opacity() folded into filterAlpha, blur/drop-shadow flagged
+    // needsOffscreenPass) and emit one LAYER_QUAD composite item after this
+    // element's own paint + backdrop-blur, before descendants. The composite
+    // pass captures the element subtree offscreen and applies the state;
+    // `createDrawRenderPlan` excludes the item from renderer draws. Identity /
+    // unsupported-only chains build no state and emit nothing.
+    const elementFilterState = Array.isArray(style.filter) && style.filter.length > 0
+      ? buildElementFilterState(style.filter)
+      : null;
+    if (elementFilterState) {
+      const filterBlurPx = typeof elementFilterState.blurPx === 'number' && Number.isFinite(elementFilterState.blurPx)
+        ? elementFilterState.blurPx
+        : 0;
+      const { filter: _chainMeta, backdropFilter: _backdropMeta, ...filterStyleExtras } = styleExtras || {};
+      const filterIndex = emitItem({
+        kind: RENDER_KIND.LAYER_QUAD,
+        role: 'filter',
+        nodeId,
+        rect: screen,
+        radius: style.radius,
+        color: [1, 1, 1, opacity],
+        borderColor: TRANSPARENT,
+        borderWidth: 0,
+        matrix: localMatrix,
+        clipRect: clipScreen,
+        textureRef: null,
+        texOrAtlasPage: 0,
+        uvRect: DEFAULT_UV,
+        auxHandle: -1,
+        flags: 0,
+        opacity,
+        extra: [filterBlurPx, 0, 0, 0],
+        bounds: screen,
+        blur: filterBlurPx,
+        filterState: elementFilterState,
+        ...(pseudoFields || {}),
+        ...filterStyleExtras,
+      });
+      filters.push({
+        nodeId,
+        itemIndex: filterIndex,
+        bounds: screen.slice(),
+        rect: screen.slice(),
+        radius: style.radius.slice(),
+        blur: filterBlurPx,
+        opacity,
+        filterAlpha: elementFilterState.filterAlpha !== undefined ? elementFilterState.filterAlpha : elementFilterState.alpha,
+        alpha: elementFilterState.alpha,
+        supported: elementFilterState.supported !== false,
+        needsOffscreenPass: Boolean(elementFilterState.needsOffscreenPass),
+        ...(pseudoFields || {}),
+      });
+    }
   }
 
   function emitPseudoContent(entry, style, rect, clipScreen, localMatrix, opacity, styleExtras, meta, nodeId) {
@@ -7928,6 +8206,7 @@ export function buildRenderPlan(input = {}) {
     textRuns,
     images,
     backdropBlurs,
+    filters,
     backgroundLayers: backgroundLayersMirror,
     backgroundClipText: backgroundClipTextMirror,
     // M850: mirror of every text-decoration bar item ({ nodeId, itemIndex, line, style,
@@ -8056,18 +8335,63 @@ export function isBackdropBlurRenderItem(item) {
 }
 
 /**
+ * Pure (M851): whether a plan item is an element-`filter` composite item
+ * (role `'filter'` carrying a `buildFilterState` descriptor). Kind alone is
+ * not sufficient — `RENDER_KIND.LAYER_QUAD` is shared — so the check requires
+ * the filter role plus a stepwise state (or a `steps`/`filterAlpha` descriptor
+ * in the composite `filter` passthrough shape).
+ */
+export function isFilterRenderItem(item) {
+  if (!item || typeof item !== 'object') return false;
+  if (item.role !== 'filter' && item.role !== 'FILTER_FILTER') return false;
+  const state = item.filterState !== undefined && item.filterState !== null ? item.filterState : item.filter;
+  if (!state || typeof state !== 'object' || Array.isArray(state)) return false;
+  return Array.isArray(state.steps)
+    || state.filterAlpha !== undefined
+    || state.needsOffscreenPass !== undefined
+    || state.clampEachStep !== undefined
+    || (typeof state.state === 'object' && state.state !== null && Array.isArray(state.state.steps));
+}
+
+/**
+ * Pure (M851): collect every element-`filter` composite item in a plan (or
+ * items array) as `{ item, itemIndex }` entries, mirroring
+ * air-composite `collectBackdropBlurItems`. Bare item records with a top-level
+ * `steps` array and `role: 'filter'` are accepted; anything else yields [].
+ */
+export function collectFilterItems(planOrItems) {
+  let list = null;
+  if (Array.isArray(planOrItems)) list = planOrItems;
+  else if (planOrItems && typeof planOrItems === 'object' && Array.isArray(planOrItems.items)) list = planOrItems.items;
+  else if (planOrItems && typeof planOrItems === 'object' && Array.isArray(planOrItems.filters)) list = planOrItems.filters;
+  if (!list) return [];
+  const out = [];
+  for (let i = 0; i < list.length; i++) {
+    const item = list[i];
+    if (item === null || item === undefined) continue;
+    if (isFilterRenderItem(item)) out.push({ item, itemIndex: i });
+    else if (item && typeof item === 'object' && item.role === 'filter' && Array.isArray(item.steps)) {
+      out.push({ item, itemIndex: i });
+    }
+  }
+  return out;
+}
+
+/**
  * Pure: derive the renderer draw view of a RenderPlan. `RENDER_KIND.BACKDROP_BLUR` items are consumed by
  * the composite pass (`plan.items` / `plan.backdropBlurs`), never drawn as textured quads by `air-render`:
  * they are removed from the draw items and instance pack, and `boxes` / `textRuns` / `images` indices are
  * remapped to the remaining draw items. Plans without backdrop-blur items are returned unchanged (same
- * reference), keeping legacy draw inputs byte-compatible.
+ * reference), keeping legacy draw inputs byte-compatible. M851: element-`filter` composite items
+ * (`LAYER_QUAD` role `'filter'`) are excluded the same way (`plan.filters` keeps full-plan indices), so
+ * `air-render` never draws a filter composite quad; plans with neither are returned unchanged.
  */
 export function createDrawRenderPlan(plan) {
   if (!plan || typeof plan !== 'object') return plan;
   const items = Array.isArray(plan.items) ? plan.items : [];
   let excludedCount = 0;
   for (let i = 0; i < items.length; i++) {
-    if (isBackdropBlurRenderItem(items[i])) excludedCount += 1;
+    if (isBackdropBlurRenderItem(items[i]) || isFilterRenderItem(items[i])) excludedCount += 1;
   }
   if (excludedCount === 0) return plan;
   const indexMap = new Int32Array(items.length).fill(-1);
@@ -8075,7 +8399,7 @@ export function createDrawRenderPlan(plan) {
   const pageSet = new Set();
   for (let i = 0; i < items.length; i++) {
     const item = items[i];
-    if (isBackdropBlurRenderItem(item)) continue;
+    if (isBackdropBlurRenderItem(item) || isFilterRenderItem(item)) continue;
     indexMap[i] = drawItems.length;
     drawItems.push(item);
     pageSet.add(item && Number.isFinite(item.texOrAtlasPage) ? Math.max(0, Math.trunc(item.texOrAtlasPage)) : 0);
@@ -8156,6 +8480,9 @@ export const RENDER_PLAN_EXPORTS = Object.freeze({
   preparePseudoElements,
   normalizePseudoElementName,
   isBackdropBlurRenderItem,
+  isFilterRenderItem,
+  collectFilterItems,
+  buildElementFilterState,
   packRenderPlan,
   renderPlanItemToInstanceFields,
   resolveObjectFitGeometry,

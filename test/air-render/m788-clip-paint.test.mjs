@@ -69,11 +69,11 @@ function paramsAt(data, index) {
 
 test('M788 flag seam: CLIP_PATH bit 7 joins the known mask', () => {
   assert.equal(CLIP, 128);
-  assert.equal(INSTANCE_FLAGS_KNOWN_MASK, 0x3ff); // M852: bit9 OUTLINE added (M820 bit8)
+  assert.equal(INSTANCE_FLAGS_KNOWN_MASK, 0x7ff); // M873 bit10 FORM_CONTROL (M852: bit9 OUTLINE added (M820 bit8)
   for (const bit of [INSTANCE_FLAGS.OUTER_SHADOW, INSTANCE_FLAGS.INSET_SHADOW, INSTANCE_FLAGS.ALPHA_FROM_R, INSTANCE_FLAGS.GRADIENT_REPEAT, INSTANCE_FLAGS.UV_FLIP_Y, INSTANCE_FLAGS.GLYPH_RGBA, INSTANCE_FLAGS.GLYPH_STROKE, INSTANCE_FLAGS.CLIP_PATH, INSTANCE_FLAGS.GLYPH_GRADIENT_FILL]) {
     assert.equal(INSTANCE_FLAGS_KNOWN_MASK & bit, bit, `mask must cover flag bit ${bit}`);
   }
-  assert.equal(sanitizeInstanceFlags(CLIP | 0x400), CLIP); // M852: bit9 OUTLINE now known; 0x400 unknown
+  assert.equal(sanitizeInstanceFlags(CLIP | 0x800), CLIP); // M873: bit10 FORM_CONTROL now known; 0x800 unknown
   assert.equal(TEXTURE_UNIT_CLIP, 2);
   assert.equal(MAX_CLIP_POLYGON_POINTS, 64);
   assert.equal(CLIP_TABLE_WIDTH, 1 + 2 * MAX_CLIP_POLYGON_POINTS);

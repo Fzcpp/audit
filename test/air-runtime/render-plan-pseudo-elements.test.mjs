@@ -901,6 +901,9 @@ test('boxExtras metadata and backdrop blur flow through the shared normalizeStyl
   assert.deepEqual(plan.items.map((i) => [i.kind, i.role]), [
     [RENDER_KIND.BOX, 'background'],
     [RENDER_KIND.BACKDROP_BLUR, 'backdrop-blur'],
+    // M851: the brightness(0.5) filter now paints (LAYER_QUAD composite after
+    // the element's own paint + backdrop-blur, before descendants).
+    [RENDER_KIND.LAYER_QUAD, 'filter'],
   ]);
   const bg = plan.items[0];
   assert.equal(bg.pseudo, '::after');
@@ -928,6 +931,13 @@ test('boxExtras metadata and backdrop blur flow through the shared normalizeStyl
     opacity: 1,
     pseudo: '::after',
   }]);
+  // M851: brightness(0.5) paints as the pseudo filter composite item.
+  const filterItem = plan.items[2];
+  assert.equal(filterItem.pseudo, '::after');
+  assert.deepEqual(filterItem.filterState.steps.map((s) => s.name), ['brightness']);
+  assert.equal(plan.filters.length, 1);
+  assert.equal(plan.filters[0].itemIndex, 2);
+  assert.equal(plan.filters[0].pseudo, '::after');
   assert.equal(plan.boxes[0].pseudo, '::after');
 });
 

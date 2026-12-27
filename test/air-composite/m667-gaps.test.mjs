@@ -47,8 +47,8 @@ test('m667: empty or whitespace blendMode defaults to premult-over like null', (
   // Regression: real modes unchanged.
   assert.equal(normalizeLayerBlendMode('normal'), 'premult-over');
   assert.equal(normalizeLayerBlendMode('plus-lighter'), 'plus-lighter');
-  assert.equal(normalizeLayerBlendMode('multiply'), 'unsupported');
-  assert.equal(classifyLayerBlendMode('multiply').supported, false);
+  assert.equal(normalizeLayerBlendMode('multiply'), 'multiply');
+  assert.equal(classifyLayerBlendMode('multiply').supported, true);
   // End-to-end: beginGroup with empty blendMode must not throw or leak.
   const { pool, comp } = setup();
   const h = comp.beginGroup({ opacity: 1, bounds: [0, 0, 40, 40], blendMode: '' });

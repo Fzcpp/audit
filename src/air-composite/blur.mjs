@@ -1150,10 +1150,17 @@ const GROUP_LAYER_FRAGMENT = `#version 300 es
 precision highp float;
 in vec2 v_uv;
 uniform sampler2D u_texture;
+uniform sampler2D u_backdrop;
 uniform float u_opacity;
 uniform vec4 u_uvRect;
 uniform vec4 u_radius;
 uniform vec2 u_layerSizePx;
+uniform mat3 u_matrix;
+uniform vec4 u_backdropRect;
+uniform vec2 u_backdropFrameSize;
+uniform int u_blendId;
+uniform int u_premult;
+uniform int u_backdropPremult;
 out vec4 outColor;
 float roundedBoxSdf(vec2 p, vec2 halfSize, float r) {
   vec2 q = abs(p) - (halfSize - vec2(r));
@@ -1165,6 +1172,88 @@ float cornerRadiusFor(vec2 localPos, vec2 size) {
   else if (localPos.x > size.x - r && localPos.y >= size.y - r) r = u_radius.z;
   else if (localPos.x <= r && localPos.y >= size.y - r) r = u_radius.w;
   return r;
+}
+float blendLum(vec3 c) { return 0.3 * c.r + 0.59 * c.g + 0.11 * c.b; }
+float blendSat(vec3 c) { return max(c.r, max(c.g, c.b)) - min(c.r, min(c.g, c.b)); }
+vec3 clipColor(vec3 c) {
+  float l = blendLum(c);
+  float n = min(c.r, min(c.g, c.b));
+  float x = max(c.r, max(c.g, c.b));
+  if (n < 0.0) c = l + ((c - l) * l) / (l - n);
+  if (x > 1.0) c = l + ((c - l) * (1.0 - l)) / (x - l);
+  return c;
+}
+vec3 setLum(vec3 c, float l) {
+  float d = l - blendLum(c);
+  return clipColor(c + vec3(d));
+}
+vec3 setSat(vec3 c, float s) {
+  float mn = min(c.r, min(c.g, c.b));
+  float mx = max(c.r, max(c.g, c.b));
+  float md = (c.r > mn && c.r < mx) ? c.r : ((c.g > mn && c.g < mx) ? c.g : c.b);
+  float lo = 0.0;
+  float mid = 0.0;
+  float hi = 0.0;
+  if (mx > mn) {
+    mid = (md - mn) * s / (mx - mn);
+    hi = s;
+  }
+  vec3 outc;
+  outc.r = (c.r == mn) ? lo : ((c.r == mx) ? hi : mid);
+  outc.g = (c.g == mn) ? lo : ((c.g == mx) ? hi : mid);
+  outc.b = (c.b == mn) ? lo : ((c.b == mx) ? hi : mid);
+  return outc;
+}
+float softLightD(float cb) {
+  return cb <= 0.25 ? ((16.0 * cb - 12.0) * cb + 4.0) * cb : sqrt(cb);
+}
+vec3 blendColor(vec3 cb, vec3 cs, int id) {
+  if (id == 1) return cb * cs;
+  if (id == 2) return 1.0 - (1.0 - cb) * (1.0 - cs);
+  if (id == 3) {
+    vec3 res;
+    res.r = cb.r <= 0.5 ? 2.0 * cb.r * cs.r : 1.0 - 2.0 * (1.0 - cb.r) * (1.0 - cs.r);
+    res.g = cb.g <= 0.5 ? 2.0 * cb.g * cs.g : 1.0 - 2.0 * (1.0 - cb.g) * (1.0 - cs.g);
+    res.b = cb.b <= 0.5 ? 2.0 * cb.b * cs.b : 1.0 - 2.0 * (1.0 - cb.b) * (1.0 - cs.b);
+    return res;
+  }
+  if (id == 4) return min(cb, cs);
+  if (id == 5) return max(cb, cs);
+  if (id == 6) {
+    vec3 res;
+    res.r = cb.r <= 0.0 ? 0.0 : (cs.r >= 1.0 ? 1.0 : min(1.0, cb.r / (1.0 - cs.r)));
+    res.g = cb.g <= 0.0 ? 0.0 : (cs.g >= 1.0 ? 1.0 : min(1.0, cb.g / (1.0 - cs.g)));
+    res.b = cb.b <= 0.0 ? 0.0 : (cs.b >= 1.0 ? 1.0 : min(1.0, cb.b / (1.0 - cs.b)));
+    return res;
+  }
+  if (id == 7) {
+    vec3 res;
+    res.r = cb.r >= 1.0 ? 1.0 : (cs.r <= 0.0 ? 0.0 : 1.0 - min(1.0, (1.0 - cb.r) / cs.r));
+    res.g = cb.g >= 1.0 ? 1.0 : (cs.g <= 0.0 ? 0.0 : 1.0 - min(1.0, (1.0 - cb.g) / cs.g));
+    res.b = cb.b >= 1.0 ? 1.0 : (cs.b <= 0.0 ? 0.0 : 1.0 - min(1.0, (1.0 - cb.b) / cs.b));
+    return res;
+  }
+  if (id == 8) {
+    vec3 res;
+    res.r = cs.r <= 0.5 ? 2.0 * cb.r * cs.r : 1.0 - 2.0 * (1.0 - cb.r) * (1.0 - cs.r);
+    res.g = cs.g <= 0.5 ? 2.0 * cb.g * cs.g : 1.0 - 2.0 * (1.0 - cb.g) * (1.0 - cs.g);
+    res.b = cs.b <= 0.5 ? 2.0 * cb.b * cs.b : 1.0 - 2.0 * (1.0 - cb.b) * (1.0 - cs.b);
+    return res;
+  }
+  if (id == 9) {
+    vec3 res;
+    res.r = cs.r <= 0.5 ? cb.r - (1.0 - 2.0 * cs.r) * cb.r * (1.0 - cb.r) : cb.r + (2.0 * cs.r - 1.0) * (softLightD(cb.r) - cb.r);
+    res.g = cs.g <= 0.5 ? cb.g - (1.0 - 2.0 * cs.g) * cb.g * (1.0 - cb.g) : cb.g + (2.0 * cs.g - 1.0) * (softLightD(cb.g) - cb.g);
+    res.b = cs.b <= 0.5 ? cb.b - (1.0 - 2.0 * cs.b) * cb.b * (1.0 - cb.b) : cb.b + (2.0 * cs.b - 1.0) * (softLightD(cb.b) - cb.b);
+    return res;
+  }
+  if (id == 10) return abs(cb - cs);
+  if (id == 11) return cb + cs - 2.0 * cb * cs;
+  if (id == 12) return setLum(setSat(cs, blendSat(cb)), blendLum(cb));
+  if (id == 13) return setLum(setSat(cb, blendSat(cs)), blendLum(cb));
+  if (id == 14) return setLum(cs, blendLum(cb));
+  if (id == 15) return setLum(cb, blendLum(cs));
+  return cs;
 }
 void main() {
   vec2 uv = u_uvRect.xy + v_uv * (u_uvRect.zw - u_uvRect.xy);
@@ -1179,7 +1268,24 @@ void main() {
     float d = roundedBoxSdf(localPos - size * 0.5, size * 0.5, r);
     coverage = clamp(0.5 - d, 0.0, 1.0);
   }
-  outColor = vec4(clamp(src.rgb, 0.0, 1.0), a) * u_opacity * coverage;
+  if (u_blendId == 0) {
+    outColor = vec4(clamp(src.rgb, 0.0, 1.0), a) * u_opacity * coverage;
+    return;
+  }
+  float sa = a * u_opacity * coverage;
+  vec3 srgb = clamp(src.rgb, 0.0, 1.0);
+  vec3 cs = u_premult == 1 ? (a > 0.0 ? srgb / a : vec3(0.0)) : srgb;
+  vec2 page = (u_matrix * vec3(localPos, 1.0)).xy;
+  vec2 backdropFrame = u_backdropFrameSize.x > 0.0 && u_backdropFrameSize.y > 0.0 ? u_backdropFrameSize : u_backdropRect.zw;
+  vec2 buv = vec2((page.x - u_backdropRect.x) / backdropFrame.x, 1.0 - (page.y - u_backdropRect.y) / backdropFrame.y);
+  vec4 bg = texture(u_backdrop, buv);
+  float ba = clamp(bg.a, 0.0, 1.0);
+  vec3 brgb = clamp(bg.rgb, 0.0, 1.0);
+  vec3 cb = u_backdropPremult == 1 ? (ba > 0.0 ? brgb / ba : vec3(0.0)) : brgb;
+  vec3 blended = blendColor(cb, cs, u_blendId);
+  float ao = sa + ba - sa * ba;
+  vec3 co = sa * (1.0 - ba) * cs + sa * ba * blended + (1.0 - sa) * ba * cb;
+  outColor = vec4(co, ao);
 }
 `;
 

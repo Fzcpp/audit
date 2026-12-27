@@ -107,6 +107,26 @@
  *     Track shapes are described on `parseGridTrackList` in values.mjs
  *     (length/fr/auto/min-content/max-content/minmax/fit-content/repeat/line-names).
  *
+ *   resolver.getTableStyle(node, pseudoElement?) -> TableStyle | null
+ *     Returns the table style side record for a resolved node (optionally a
+ *     resolved pseudo-element of that node), or null when the node is
+ *     unresolved / not an element, or has no effective `table-layout` /
+ *     `border-collapse` / `border-spacing` / `caption-side` / `empty-cells`
+ *     declaration (explicit initial/inherit resets count). Shape (every
+ *     field always present):
+ *       {
+ *         tableLayout: string,      // 'auto' | 'fixed' (initial 'auto')
+ *         borderCollapse: string,   // 'separate' | 'collapse' (initial 'separate', inherited)
+ *         borderSpacing: string,    // 1-2 non-negative length tokens verbatim, joined with ' ' (initial '0px', inherited)
+ *         captionSide: string,      // caption-side keyword (initial 'top')
+ *         emptyCells: string,       // 'show' | 'hide' (initial 'show')
+ *       }
+ *     `border-collapse` / `border-spacing` are inherited properties; the
+ *     other three are not (explicit `inherit` copies the parent value).
+ *     `border-spacing` tokens are kept verbatim (unit case preserved) so
+ *     layout resolves `em`/`rem`/`calc()` against its own context; the
+ *     parsers live in `table-style.mjs` (M869).
+ *
  *   resolver.getFlexBasis(node, pseudoElementOrOptions?) -> FlexBasis | null
  *     Returns the resolved `flex-basis` of a node (optionally a resolved
  *     pseudo-element of that node) in the air-layout `options.getFlexBasis`
@@ -322,6 +342,11 @@ import {
   shorthandLonghands,
   splitValueTokens,
 } from './values.mjs';
+import {
+  TABLE_STYLE_PROPS,
+  buildTableStyle,
+  isValidTableStyleValue,
+} from './table-style.mjs';
 
 export { readStyleF32, readStyleI32, readStyleU32, resolveClipPath };
 
@@ -347,6 +372,10 @@ const INHERITED_PROPS = Object.freeze([
   'text-fill-color',
   'word-break',
   'overflow-wrap',
+  // M869: `border-collapse` / `border-spacing` are inherited (CSS Tables 3);
+  // the other three table longhands are not.
+  'border-collapse',
+  'border-spacing',
 ]);
 const INHERITED_SET = new Set(INHERITED_PROPS);
 
@@ -1938,6 +1967,7 @@ const SIDE_TABLE_CASCADE_PROPS = new Set([
   'text-stroke-color',
   ...BOX_EXTRAS_PROPS,
   ...FLEX_CASCADE_PROPS,
+  ...TABLE_STYLE_PROPS,
 ]);
 
 function isSideTableCascadeProp(prop) {
@@ -2004,6 +2034,10 @@ function isValidSideTableValue(prop, value, filterOpts) {
   const text = typeof value === 'string' ? value.trim() : String(value);
   if (!text) return false;
   const low = text.toLowerCase();
+  if (TABLE_STYLE_PROPS.includes(prop)) {
+    const lengthCtx = filterOpts && filterOpts.lengthCtx ? filterOpts.lengthCtx : undefined;
+    return isValidTableStyleValue(prop, text, lengthCtx);
+  }
   if (GRID_TRACK_PROPS.has(prop)) {
     const kind = prop === 'grid-auto-rows' || prop === 'grid-auto-columns' ? 'auto' : 'template';
     return parseGridTrackList(text, { kind }) !== null;
@@ -3027,6 +3061,12 @@ function computeElementEntry(resolver, node, parentEntry, ctx, pseudoKey, pseudo
   const contentRaw = effective.has('content') ? effective.get('content') : null;
   const contentInfo = contentRaw === null ? null : parseCssContent(contentRaw);
   const flexBasis = buildFlexBasis(effective, declaredSideProps.has('flex-basis') || longhands.has('flex-basis'), fontSize, remBase, viewport);
+  const tableStyle = buildTableStyle(effective, declaredSideProps, {
+    parentFontSize: fontSize,
+    rootFontSize: remBase,
+    viewport,
+    percentBase: viewport.width,
+  });
   // `fb` covers explicit `flex-basis: inherit` on descendants, `ts` covers inherited
   // text-stroke, `ma`/`ct` cover explicit `margin: inherit` / `content: inherit` on
   // descendants and pseudo-elements, `cp` covers explicit `clip-path: inherit`
@@ -3050,6 +3090,7 @@ function computeElementEntry(resolver, node, parentEntry, ctx, pseudoKey, pseudo
     ws: whiteSpace,
     wb: wordBreak,
     ow: overflowWrap,
+    tbl: tableStyle,
   });
 
   return {
@@ -3078,6 +3119,7 @@ function computeElementEntry(resolver, node, parentEntry, ctx, pseudoKey, pseudo
     overflowWrap,
     enumComputed,
     gridStyle,
+    tableStyle,
     boxExtras,
     animationStyle,
     animationShorthandRaw: animationStyleResult && !anyAnimationLonghand ? animationRawText : null,
@@ -3396,6 +3438,31 @@ export class StyleResolver {
   getGridStyle(node, pseudoElement) {
     const entry = this._lookupSideEntry(node, pseudoElement);
     return entry ? entry.gridStyle : null;
+  }
+
+  /**
+   * Read the table style side record of a resolved node (or of its resolved
+   * pseudo-element when `pseudoElement` is given, e.g. `'::before'`): the
+   * computed `table-layout`, `border-collapse`, `border-spacing`,
+   * `caption-side` and `empty-cells` values (M869), parsed by
+   * `table-style.mjs` and computed in the same cascade pass as the other
+   * side records. Every field is always present on a non-null record;
+   * undeclared fields carry their initial values (`auto` / `separate` /
+   * `0px` / `top` / `show`), `border-spacing` keeps the author tokens
+   * verbatim (one token feeds both axes at the call site), and keywords
+   * normalize to lowercase. `border-collapse` / `border-spacing` inherit,
+   * the other three do not (explicit `inherit` copies the parent value).
+   * Returns null when the node is not resolved, is not an element, was
+   * dropped from the cache, or has no effective declaration of any of the
+   * five longhands (explicit initial/inherit resets count).
+   *
+   * @param {object} node
+   * @param {string} [pseudoElement]
+   * @returns {object|null}
+   */
+  getTableStyle(node, pseudoElement) {
+    const entry = this._lookupSideEntry(node, pseudoElement);
+    return entry ? entry.tableStyle : null;
   }
 
   /**

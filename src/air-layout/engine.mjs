@@ -52,6 +52,7 @@ export const WASM_MIGRATION_GAPS = Object.freeze([
   'overlap-paint-order: 需要输出确定性绘制/命中序（含 position:fixed 逃逸 overflow 裁剪、absolute 按包含块 padding-box 定位且 clipRect 只沿包含块链交集），现有输出无裁剪/层叠语义字段。',
   'pseudo-element-box-layout: ::before/::after 生成内容盒由 JS 引擎按宿主回调 options.getPseudoStyle / options.getPseudoBox / options.getPseudoContent 合成（伪元素 StyleRecord + 内容文本经 measureTextRun 测量，作为源元素首/尾子项进入块/行内/flex/grid/定位/裁剪流程），结果在 result.pseudos 以 Map<originNode, Map<"::before"|"::after", LayoutBox>> 暴露；Rust ABI 需增加按源节点的伪元素样式/内容输入通道与伪元素盒输出记录。',
   'aspect-ratio-and-replaced-intrinsic: StyleRecord 无 aspect-ratio 槽位，JS 经 options.getAspectRatio(node) / style 字符串字段注入（M813）；替换元素固有尺寸经节点 naturalWidth/naturalHeight 或 options.getIntrinsicSize(node) 注入。M841 起 JS 侧另行从内联 `<svg>` 的 viewBox 与 width/height 属性推导固有尺寸/固有比。Rust ABI 需契约补 aspect-ratio 槽位（或侧表）与按节点的固有尺寸输入通道。',
+  'sticky-positioning: position:sticky（枚举 4）在 Rust 内核无任何处理；JS 侧 M845 Phase A 按静态流位置布局并在结果旁带 sticky 侧带元数据（静态边框盒 / margin 盒 / 已解析 inset px 或 null / 父 content-box 钳制 CB / inset 解析 CB / 子树记录区间），滚动期位移由宿主 scroll 层计算。Rust 迁移需补 sticky 枚举的流内收集语义与同一侧带输出通道，或显式把 sticky 子树委托给 JS 引擎。',
 ]);
 
 function isExportObject(exportsObj) {
@@ -146,8 +147,9 @@ export function createWasmLayoutAdapter(options = {}) {
 /**
  * 创建布局引擎。返回对象：
  *   - `layoutTree(rootNode, { getStyleRecord, viewport, measureTextRun?, getFlexBasis?, getGridStyle?, getRootFontSize?, rootFontSize?, getMarginAuto?, getVerticalAlign?, getAspectRatio?, getIntrinsicSize?, getPseudoStyle?, getPseudoBox?, getPseudoContent? })`
- *     → `{ nodes: Map<node, LayoutBox>, pseudos: Map<originNode, Map<'::before'|'::after', LayoutBox>>, source: 'js'|'wasm', stats }`
+ *     → `{ nodes: Map<node, LayoutBox>, pseudos: Map<originNode, Map<'::before'|'::after', LayoutBox>>, sticky: Map<node, StickyMeta>, source: 'js'|'wasm', stats }`（`sticky` 为 M845 Phase A 旁带元数据：sticky 盒按流内静态位置布局、inset 不平移 `LayoutBox`，元数据含静态边框盒 / margin 盒 / 解析后 inset（px 或 null）/ 父 content-box 钳制 CB / inset 解析 CB / 子树 `[start,end)` 记录区间；滚动期位移由宿主 scroll 层计算）
  *   - `layoutPseudos(rootNode, options)` → 仅返回本次布局的 `pseudos` Map（等价于 `layoutTree(...).pseudos`）
+ *   - `layoutSticky(rootNode, options)` → 仅返回本次布局的 `sticky` Map（等价于 `layoutTree(...).sticky`，M845）
  *   - `getStats()` → `{ nodeCount, measuredTextNodes, layoutPasses }`
  *   - `resetStats()`
  *   - `getCapabilities()` → `{ engine, source, wasm: probeResult, gaps }`
@@ -205,6 +207,7 @@ export function createLayoutEngine(options = {}) {
     return {
       nodes: res.nodes,
       pseudos: res.pseudos,
+      sticky: res.sticky,
       source: LAYOUT_ENGINE_SOURCE,
       stats: res.stats,
     };
@@ -214,11 +217,16 @@ export function createLayoutEngine(options = {}) {
     return js.layoutTree(rootNode, callOptions).pseudos;
   }
 
+  function layoutSticky(rootNode, callOptions = {}) {
+    return js.layoutTree(rootNode, callOptions).sticky;
+  }
+
   return {
     name: LAYOUT_ENGINE_NAME,
     source: LAYOUT_ENGINE_SOURCE,
     layoutTree,
     layoutPseudos,
+    layoutSticky,
     getStats() {
       return js.getStats();
     },

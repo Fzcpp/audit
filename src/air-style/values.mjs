@@ -599,12 +599,50 @@ function isMathExpression(text) {
   return lower.startsWith('calc(') || lower.startsWith('clamp(') || lower.startsWith('min(') || lower.startsWith('max(');
 }
 
+function probeMeasuredCh(ctx) {
+  if (!ctx || typeof ctx !== 'object') return null;
+  for (const key of ['chAdvancePx', 'chPx', 'chBase', 'zeroAdvancePx', 'glyphAdvancePx', 'characterAdvancePx']) {
+    const raw = ctx[key];
+    if (Number.isFinite(Number(raw)) && Number(raw) > 0) return Number(raw);
+  }
+  if (typeof ctx.chAdvance === 'function' || typeof ctx.glyphAdvance === 'function' || typeof ctx.characterAdvance === 'function') {
+    for (const fnKey of ['chAdvance', 'glyphAdvance', 'characterAdvance']) {
+      try {
+        const v = ctx[fnKey]();
+        if (Number.isFinite(Number(v)) && Number(v) > 0) return Number(v);
+      } catch {
+        // Fall through to the numeric fallback below.
+      }
+    }
+  }
+  if (ctx.font && typeof ctx.font === 'object') {
+    const fontBase = probeMeasuredCh(ctx.font);
+    if (fontBase !== null) return fontBase;
+  }
+  if (ctx.metrics && typeof ctx.metrics === 'object') {
+    const metricsBase = probeMeasuredCh(ctx.metrics);
+    if (metricsBase !== null) return metricsBase;
+  }
+  return null;
+}
+
+function resolveChBase(ctx) {
+  const measured = probeMeasuredCh(ctx);
+  if (measured !== null) return measured;
+  const parentFontSize = ctx && Number.isFinite(Number(ctx.parentFontSize)) ? Number(ctx.parentFontSize) : 16;
+  return parentFontSize * 0.5;
+}
+
 /**
  * Parse a CSS length token.
- * Returns `{ value, unit }` where unit is one of: `'px' | 'em' | 'rem' | '%' | 'vw' | 'vh' | 'auto' | 'none'`,
+ * Returns `{ value, unit }` where unit is one of: `'px' | 'em' | 'rem' | 'ch' | '%' | 'vw' | 'vh' | 'auto' | 'none'`,
  * or `{ value: 0, unit: 'calc', expression }` for `calc()/clamp()/min()/max()`
  * expressions (evaluated later by `resolveLength` / `evaluateCalc` with a context).
  * Unitless zero maps to `{ value: 0, unit: 'px' }`. Anything unsupported returns null.
+ * `ch` is the advance of the `0` glyph in the element's font; resolution uses a
+ * measured advance from the context when supplied (`chAdvancePx`/`chPx`/`glyphAdvancePx`,
+ * a `chAdvance()`/`glyphAdvance()` callback, or a nested `font`/`metrics` context),
+ * falling back to `0.5em` (half the context font size, mirroring `em` handling).
  *
  * @param {string} text
  * @returns {{value:number, unit:string, expression?:string}|null}
@@ -626,7 +664,7 @@ export function parseLength(text) {
     if (value !== 0) return null;
     return { value: 0, unit: 'px' };
   }
-  if (unit !== 'px' && unit !== 'em' && unit !== 'rem' && unit !== '%' && unit !== 'vw' && unit !== 'vh') return null;
+  if (unit !== 'px' && unit !== 'em' && unit !== 'rem' && unit !== 'ch' && unit !== '%' && unit !== 'vw' && unit !== 'vh') return null;
   return { value, unit };
 }
 
@@ -640,15 +678,17 @@ function isAlphaChar(ch) {
 
 /**
  * Evaluate a CSS math expression (`calc()`, `clamp()`, `min()`, `max()`, nested
- * parentheses, `+ - * /`, px/%/em/rem/vw/vh lengths and unitless numbers).
+ * parentheses, `+ - * /`, px/%/em/rem/ch/vw/vh lengths and unitless numbers).
  * `var()` references are not resolved here; run `resolveVars` first.
  *
  * Context fields: `parentFontSize` (em base, default 16), `rootFontSize`
  * (rem base, default 16), `viewport` (`{width,height}`, default 0×0), `percentBase`
- * (% base, defaults to viewport width).
+ * (% base, defaults to viewport width), and the optional measured `ch` advance
+ * (`chAdvancePx`/`chPx`/`glyphAdvancePx`/`chAdvance()`; see `parseLength`).
+ * Without a measured advance, `ch` falls back to `0.5em` of `parentFontSize`.
  *
  * @param {string} text
- * @param {{parentFontSize?:number, rootFontSize?:number, viewport?:{width:number,height:number}, percentBase?:number}} [ctx]
+ * @param {{parentFontSize?:number, rootFontSize?:number, viewport?:{width:number,height:number}, percentBase?:number, chAdvancePx?:number, chPx?:number, chBase?:number, zeroAdvancePx?:number, glyphAdvancePx?:number, characterAdvancePx?:number, chAdvance?:Function, glyphAdvance?:Function, characterAdvance?:Function, font?:object, metrics?:object}} [ctx]
  * @returns {{value:number, unit:'px'|'number'}|null}
  */
 export function evaluateCalc(text, ctx = {}) {
@@ -667,6 +707,7 @@ export function evaluateCalc(text, ctx = {}) {
   const parentFontSize = Number.isFinite(Number(context.parentFontSize)) ? Number(context.parentFontSize) : 16;
   const rootFontSize = Number.isFinite(Number(context.rootFontSize)) ? Number(context.rootFontSize) : 16;
   const percentBase = Number.isFinite(Number(context.percentBase)) ? Number(context.percentBase) : vwBase;
+  const chBase = resolveChBase(context);
 
   let pos = 0;
   const n = source.length;
@@ -726,6 +767,7 @@ export function evaluateCalc(text, ctx = {}) {
       case 'px': return { kind: 'len', value: signed };
       case 'em': return { kind: 'len', value: signed * parentFontSize };
       case 'rem': return { kind: 'len', value: signed * rootFontSize };
+      case 'ch': return { kind: 'len', value: signed * chBase };
       case 'vw': return { kind: 'len', value: (signed * vwBase) / 100 };
       case 'vh': return { kind: 'len', value: (signed * vhBase) / 100 };
       case '%': return { kind: 'len', value: (signed * percentBase) / 100 };
@@ -980,6 +1022,7 @@ function isProvablyNegativeMathExpression(expression) {
       case 'px': return { kind: 'len', value: exact(signed) };
       case 'em':
       case 'rem':
+      case 'ch':
       case 'vw':
       case 'vh':
       case '%': return { kind: 'len', value: baseInterval(signed) };
@@ -1127,6 +1170,8 @@ function checkMathExpression(expression) {
 
 /**
  * Map a parseLength unit string to the frozen UNIT enum from style-contract.
+ * `ch` has no UNIT slot (the 80-word record ABI is frozen); it maps to null
+ * here and callers resolve it to px through `resolveLength` instead.
  * @param {string} unit
  * @returns {number|null}
  */
@@ -1147,12 +1192,13 @@ export function lengthUnitToEnum(unit) {
 /**
  * Resolve a parsed length to CSS pixels using a computed context.
  * `em` uses `parentFontSize` (per module ruling), `rem` uses `rootFontSize`,
- * `%` uses `percentBase` (defaults to viewport width), `vw`/`vh` use viewport,
- * `calc` evaluates its math expression against the same context.
- * `auto`/`none` resolve to null.
+ * `ch` uses the measured advance when supplied (see `parseLength`) and
+ * otherwise `0.5em`, `%` uses `percentBase` (defaults to viewport width),
+ * `vw`/`vh` use viewport, `calc` evaluates its math expression against the
+ * same context. `auto`/`none` resolve to null.
  *
  * @param {{value:number, unit:string, expression?:string}} len
- * @param {{parentFontSize?:number, rootFontSize?:number, percentBase?:number, viewport?:{width:number,height:number}}} [ctx]
+ * @param {{parentFontSize?:number, rootFontSize?:number, percentBase?:number, viewport?:{width:number,height:number}, chAdvancePx?:number, chPx?:number, chBase?:number, zeroAdvancePx?:number, glyphAdvancePx?:number, characterAdvancePx?:number, chAdvance?:Function, glyphAdvance?:Function, characterAdvance?:Function, font?:object, metrics?:object}} [ctx]
  * @returns {number|null}
  */
 export function resolveLength(len, ctx = {}) {
@@ -1167,6 +1213,7 @@ export function resolveLength(len, ctx = {}) {
     case 'px': return len.value;
     case 'em': return len.value * parentFontSize;
     case 'rem': return len.value * rootFontSize;
+    case 'ch': return len.value * resolveChBase(ctx);
     case '%': {
       const base = ctx.percentBase === undefined ? viewport.width : ctx.percentBase;
       return (len.value / 100) * base;
@@ -1175,6 +1222,7 @@ export function resolveLength(len, ctx = {}) {
     case 'vh': return (len.value / 100) * viewport.height;
     case 'calc': {
       const res = evaluateCalc(len.expression, {
+        ...ctx,
         parentFontSize,
         rootFontSize,
         viewport,
@@ -1302,6 +1350,185 @@ const TRBL_SHORTHANDS = Object.freeze({
 const BORDER_STYLE_KEYWORDS = new Set(['none', 'hidden', 'solid', 'dashed', 'dotted', 'double', 'groove', 'ridge', 'inset', 'outset']);
 const BORDER_WIDTH_KEYWORDS = new Set(['thin', 'medium', 'thick']);
 
+// Logical longhand/shorthand properties (CSS Logical Properties 1). The
+// axis mapping itself depends on `writing-mode`/`direction`, which the
+// resolver does not currently compute, so expansion is deferred to
+// `expandLogicalShorthand` below with an explicit context.
+export const LOGICAL_WROTE_SIDES = Object.freeze([
+  'margin-inline', 'margin-inline-start', 'margin-inline-end',
+  'margin-block', 'margin-block-start', 'margin-block-end',
+  'padding-inline', 'padding-inline-start', 'padding-inline-end',
+  'padding-block', 'padding-block-start', 'padding-block-end',
+  'inset-inline', 'inset-inline-start', 'inset-inline-end',
+  'inset-block', 'inset-block-start', 'inset-block-end',
+  'inline-size', 'block-size',
+  'min-inline-size', 'max-inline-size', 'min-block-size', 'max-block-size',
+  'background-position-inline', 'background-position-block',
+]);
+export const LOGICAL_SHORTHAND_PROPS = Object.freeze([
+  'margin-inline', 'margin-block',
+  'padding-inline', 'padding-block',
+  'inset-inline', 'inset-block',
+]);
+export const LOGICAL_LONGHAND_PROPS = Object.freeze([
+  'margin-inline-start', 'margin-inline-end',
+  'margin-block-start', 'margin-block-end',
+  'padding-inline-start', 'padding-inline-end',
+  'padding-block-start', 'padding-block-end',
+  'inset-inline-start', 'inset-inline-end',
+  'inset-block-start', 'inset-block-end',
+  'inline-size', 'block-size',
+  'min-inline-size', 'max-inline-size', 'min-block-size', 'max-block-size',
+]);
+export const LOGICAL_BACKGROUND_LONGHANDS = Object.freeze([
+  'background-position-x', 'background-position-y',
+  'background-position-block', 'background-position-inline',
+]);
+
+const LOGICAL_WRITING_MODES = new Set([
+  'horizontal-tb', 'vertical-rl', 'vertical-lr', 'sideways-rl', 'sideways-lr',
+]);
+
+/**
+ * Resolve a logical property to its physical counterpart under a writing
+ * context `{ writingMode, direction }` (both optional; defaults
+ * `horizontal-tb` / `ltr`). Axis mapping follows CSS Writing Modes 4:
+ * the block axis comes solely from `writing-mode` (`horizontal-tb`
+ * top-to-bottom; `vertical-rl` and `sideways-rl` right-to-left;
+ * `vertical-lr` and `sideways-lr` left-to-right — sideways-* share the
+ * vertical-* block flow per §3.2 and differ only in typographic mode)
+ * and the inline axis flips with `direction`
+ * (`horizontal-tb`: left/right; vertical lines: top/bottom, except
+ * `sideways-lr` ltr which starts at the bottom). Unknown writing modes
+ * and unknown properties (including already-physical ones) yield null.
+ *
+ * @param {string} prop kebab-case logical property name
+ * @param {{writingMode?:string, direction?:string}} [ctx]
+ * @returns {string|null}
+ */
+
+export function logicalToPhysical(prop, ctx = {}) {
+  if (typeof prop !== 'string') return null;
+  const p = prop.trim().toLowerCase();
+  const writingModeRaw = String(ctx && ctx.writingMode ? ctx.writingMode : 'horizontal-tb').trim().toLowerCase();
+  if (!LOGICAL_WRITING_MODES.has(writingModeRaw)) return null;
+  const writingMode = writingModeRaw;
+  const direction = String(ctx && ctx.direction ? ctx.direction : 'ltr').trim().toLowerCase();
+  const rtl = direction === 'rtl';
+  const vertical = writingMode !== 'horizontal-tb';
+  // [inline-start, inline-end, block-start, block-end] physical sides.
+  // Block axis comes solely from writing-mode (CSS Writing Modes 4 §3.2):
+  // horizontal-tb top->bottom; vertical-rl and sideways-rl right->left;
+  // vertical-lr and sideways-lr left->right. Sideways-* differs from
+  // vertical-* only in inline direction: lines are vertical (top/bottom)
+  // with sideways-lr ltr bottom-first. Inline start flips with direction;
+  // its axis is horizontal for horizontal-tb, vertical otherwise.
+  let sides;
+  if (writingMode === 'horizontal-tb') {
+    sides = rtl ? ['right', 'left', 'top', 'bottom'] : ['left', 'right', 'top', 'bottom'];
+  } else if (writingMode === 'vertical-rl' || writingMode === 'sideways-rl') {
+    sides = rtl ? ['bottom', 'top', 'right', 'left'] : ['top', 'bottom', 'right', 'left'];
+  } else if (writingMode === 'vertical-lr') {
+    sides = rtl ? ['bottom', 'top', 'left', 'right'] : ['top', 'bottom', 'left', 'right'];
+  } else {
+    // sideways-lr: same block axis as vertical-lr, inline flipped.
+    sides = rtl ? ['top', 'bottom', 'left', 'right'] : ['bottom', 'top', 'left', 'right'];
+  }
+  const [is, ie, bs, be] = sides;
+  switch (p) {
+    case 'margin-inline-start': return `margin-${is}`;
+    case 'margin-inline-end': return `margin-${ie}`;
+    case 'margin-block-start': return `margin-${bs}`;
+    case 'margin-block-end': return `margin-${be}`;
+    case 'padding-inline-start': return `padding-${is}`;
+    case 'padding-inline-end': return `padding-${ie}`;
+    case 'padding-block-start': return `padding-${bs}`;
+    case 'padding-block-end': return `padding-${be}`;
+    case 'inset-inline-start': return is;
+    case 'inset-inline-end': return ie;
+    case 'inset-block-start': return bs;
+    case 'inset-block-end': return be;
+    case 'inline-size': return vertical ? 'height' : 'width';
+    case 'block-size': return vertical ? 'width' : 'height';
+    case 'min-inline-size': return vertical ? 'min-height' : 'min-width';
+    case 'max-inline-size': return vertical ? 'max-height' : 'max-width';
+    case 'min-block-size': return vertical ? 'min-width' : 'min-height';
+    case 'max-block-size': return vertical ? 'max-width' : 'max-height';
+    case 'background-position-inline': return vertical ? 'background-position-y' : 'background-position-x';
+    case 'background-position-block': return vertical ? 'background-position-x' : 'background-position-y';
+    default: return null;
+  }
+}
+
+/**
+ * Static longhand list produced by a logical shorthand (`margin-inline`,
+ * `padding-block`, `inset-inline`, ...). The physical sides depend on the
+ * writing context, so this returns the logical longhand names; callers map
+ * each through `logicalToPhysical` with the element's context.
+ * @param {string} prop kebab-case property name
+ * @returns {string[]}
+ */
+export function logicalShorthandLonghands(prop) {
+  const p = String(prop).trim().toLowerCase();
+  switch (p) {
+    case 'margin-inline': return ['margin-inline-start', 'margin-inline-end'];
+    case 'margin-block': return ['margin-block-start', 'margin-block-end'];
+    case 'padding-inline': return ['padding-inline-start', 'padding-inline-end'];
+    case 'padding-block': return ['padding-block-start', 'padding-block-end'];
+    case 'inset-inline': return ['inset-inline-start', 'inset-inline-end'];
+    case 'inset-block': return ['inset-block-start', 'inset-block-end'];
+    default: return [p];
+  }
+}
+
+/**
+ * Expand a logical shorthand (`margin-inline`, `padding-block`,
+ * `inset-inline`, ...) to physical longhands under a writing context.
+ * A single token fills both sides; two tokens map to start/end.
+ * Logical longhand props (`margin-inline-start`, ...) map to their single
+ * physical counterpart. Returns null for unsupported props, malformed
+ * values (0 or >2 tokens, stray `/`), or unresolved `var()`.
+ *
+ * @param {string} prop kebab-case logical property name
+ * @param {string} value declaration value (vars resolved by caller)
+ * @param {{writingMode?:string, direction?:string}} [ctx]
+ * @returns {Object<string,string>|null}
+ */
+export function expandLogicalShorthand(prop, value, ctx = {}) {
+  if (typeof prop !== 'string' || typeof value !== 'string') return null;
+  const p = prop.trim().toLowerCase();
+  const v = value.trim();
+  if (!v || /var\(/i.test(v)) return null;
+  const tokens = splitValueTokens(v);
+  if (tokens.length < 1 || tokens.length > 2 || tokens.includes('/')) return null;
+  if (LOGICAL_SHORTHAND_PROPS.includes(p)) {
+    const [startProp, endProp] = logicalShorthandLonghands(p);
+    const startPhysical = logicalToPhysical(startProp, ctx);
+    const endPhysical = logicalToPhysical(endProp, ctx);
+    if (startPhysical === null || endPhysical === null) return null;
+    return {
+      [startPhysical]: tokens[0],
+      [endPhysical]: tokens.length === 2 ? tokens[1] : tokens[0],
+    };
+  }
+  if (LOGICAL_LONGHAND_PROPS.includes(p)) {
+    if (tokens.length !== 1) return null;
+    const physical = logicalToPhysical(p, ctx);
+    return physical === null ? null : { [physical]: tokens[0] };
+  }
+  return null;
+}
+
+/**
+ * Test whether a property name is a CSS logical property handled by
+ * `logicalToPhysical` / `expandLogicalShorthand`.
+ * @param {string} prop kebab-case property name
+ * @returns {boolean}
+ */
+export function isLogicalProperty(prop) {
+  return LOGICAL_WROTE_SIDES.includes(String(prop).trim().toLowerCase());
+}
+
 /**
  * Static list of longhand property names produced by a shorthand (or `[prop]`
  * for a longhand). Used for `initial` / `unset` resets.
@@ -1310,6 +1537,7 @@ const BORDER_WIDTH_KEYWORDS = new Set(['thin', 'medium', 'thick']);
  */
 export function shorthandLonghands(prop) {
   const p = String(prop).toLowerCase();
+  if (LOGICAL_SHORTHAND_PROPS.includes(p)) return logicalShorthandLonghands(p);
   if (TRBL_SHORTHANDS[p]) return TRBL_SHORTHANDS[p].slice();
   if (p === 'border' || p === 'border-top' || p === 'border-right' || p === 'border-bottom' || p === 'border-left') {
     const sides = p === 'border' ? ['top', 'right', 'bottom', 'left'] : [p.slice('border-'.length)];
@@ -1321,7 +1549,11 @@ export function shorthandLonghands(prop) {
   if (p === 'gap' || p === 'grid-gap') return ['row-gap', 'column-gap'];
   if (p === 'overflow') return ['overflow-x', 'overflow-y'];
   if (p === 'font') return ['font-style', 'font-weight', 'font-size', 'line-height', 'font-family'];
-  if (p === 'background') return ['background-color', 'background-image'];
+  if (p === 'background') return [
+    'background-image', 'background-position', 'background-size',
+    'background-repeat', 'background-attachment', 'background-origin',
+    'background-clip', 'background-color',
+  ];
   if (p === 'text-stroke') return ['text-stroke-width', 'text-stroke-color'];
   if (p === 'place-items') return ['align-items', 'justify-items'];
   if (p === 'place-self') return ['align-self', 'justify-self'];
@@ -1354,7 +1586,7 @@ function expandTrbl(p, value) {
  * Parse a CSS `flex-basis` value into a normalized form compatible with the
  * air-layout `options.getFlexBasis(node)` contract:
  *   - `'auto'` / `'content'` keyword strings (returned verbatim, lowercased);
- *   - `{ unit: 'px'|'%'|'em'|'rem'|'vw'|'vh', value: number }` for a plain
+ *   - `{ unit: 'px'|'%'|'em'|'rem'|'ch'|'vw'|'vh', value: number }` for a plain
  *     length (unitless zero maps to px);
  *   - `{ unit: 'calc', value: 0, expression }` for a `calc()/clamp()/min()/max()`
  *     expression (kept symbolic; resolve with `evaluateCalc` / `resolveLength`).
@@ -1474,7 +1706,7 @@ function expandBorder(prop, value) {
   return out;
 }
 
-const FONT_SIZE_TOKEN_RE = /(?:^|\s)((?:[+-]?(?:\d+\.?\d*|\.\d+)(?:px|em|rem|%|pt|vw|vh))|xx-small|x-small|small|medium|large|x-large|xx-large|smaller|larger)(?:\s*\/\s*(\S+))?/i;
+const FONT_SIZE_TOKEN_RE = /(?:^|\s)((?:[+-]?(?:\d+\.?\d*|\.\d+)(?:px|em|rem|ch|%|pt|vw|vh))|xx-small|x-small|small|medium|large|x-large|xx-large|smaller|larger)(?:\s*\/\s*(\S+))?/i;
 const SYSTEM_FONT_RE = /^(caption|icon|menu|message-box|small-caption|status-bar)$/i;
 
 function expandFont(value) {
@@ -1515,36 +1747,340 @@ function expandFont(value) {
 
 const GRADIENT_FUNCTION_START_RE = /^(?:-(?:webkit|moz|ms)-)?(?:repeating-)?(?:linear|radial|conic)-gradient\(/i;
 
+const BG_REPEAT_KEYWORDS = new Set(['repeat', 'no-repeat', 'repeat-x', 'repeat-y', 'round', 'space']);
+const BG_ATTACHMENT_KEYWORDS = new Set(['scroll', 'fixed', 'local']);
+const BG_BOX_KEYWORDS = new Set(['padding-box', 'border-box', 'content-box', 'text']);
+const BG_POSITION_KEYWORDS = new Set(['left', 'right', 'top', 'bottom', 'center']);
+
+function isBackgroundPositionLengthToken(tok) {
+  const len = parseLength(tok);
+  if (!len || len.unit === 'auto' || len.unit === 'none') return false;
+  if (len.unit === 'calc') return checkMathExpression(len.expression).valid;
+  return true;
+}
+
+// Parse one <background-position> token sequence (1-4 tokens, CSS Backgrounds
+// 3 § position). Returns the canonical position text (edge+offset pairs joined
+// with single spaces, bare-edge 3-value forms normalized to `edge offset` per
+// axis) or null. Lone `center` stays `center`; two-token forms collapse through
+// the same keyword/length axis rules as parseObjectPosition.
+function parseBackgroundPositionText(tokens) {
+  if (!Array.isArray(tokens) || tokens.length < 1 || tokens.length > 4) return null;
+  const classify = (tok) => {
+    const low = tok.trim().toLowerCase();
+    if (BG_POSITION_KEYWORDS.has(low)) {
+      const axis = low === 'left' || low === 'right' ? 'h' : (low === 'top' || low === 'bottom' ? 'v' : 'both');
+      return { kind: 'keyword', value: low, axis, text: low };
+    }
+    if (isBackgroundPositionLengthToken(tok)) return { kind: 'length', axis: 'both', text: tok.trim() };
+    return null;
+  };
+  if (tokens.length <= 2) {
+    const items = tokens.map(classify);
+    if (items.some((it) => it === null)) return null;
+    if (items.length === 1) {
+      const it = items[0];
+      return it.axis === 'v' ? `center ${it.text}` : `${it.text} center`;
+    }
+    let [a, b] = items;
+    if (a.axis === 'v' && (b.axis === 'h' || (b.kind === 'keyword' && b.value === 'center'))) [a, b] = [b, a];
+    else if (a.kind === 'keyword' && a.value === 'center' && b.axis === 'h') [a, b] = [b, a];
+    if (a.axis === 'v' || b.axis === 'h') return null;
+    if (a.axis === 'h' && b.axis === 'h') return null;
+    if (a.axis === 'v' && b.axis === 'v') return null;
+    return `${a.text} ${b.text}`;
+  }
+  // 3/4-value form: edge-keyword [+ offset] pairs; `center` never takes an
+  // offset and fills the axis the paired edge keyword does not occupy.
+  let x = null;
+  let y = null;
+  let centers = 0;
+  let i = 0;
+  while (i < tokens.length) {
+    const kw = classify(tokens[i]);
+    if (kw === null || kw.kind !== 'keyword') return null;
+    if (kw.value === 'center') {
+      centers += 1;
+      i += 1;
+      continue;
+    }
+    const isX = kw.axis === 'h';
+    let itemText = kw.text;
+    let consumed = 1;
+    if (i + 1 < tokens.length) {
+      const maybeOff = classify(tokens[i + 1]);
+      if (maybeOff !== null && maybeOff.kind === 'length') {
+        itemText = `${kw.text} ${maybeOff.text}`;
+        consumed = 2;
+      }
+    }
+    if (isX) {
+      if (x !== null) return null;
+      x = itemText;
+    } else {
+      if (y !== null) return null;
+      y = itemText;
+    }
+    i += consumed;
+  }
+  if (centers > 0) {
+    if (centers !== 1) return null;
+    if (x === null && y !== null) x = 'center';
+    else if (y === null && x !== null) y = 'center';
+    else return null;
+  }
+  if (x === null || y === null) return null;
+  return `${x} ${y}`;
+}
+
+// Parse one <background-size> token sequence: `auto`, `cover`, `contain`, or
+// one/two length-percentage/`auto` values. Returns canonical text or null.
+function parseBackgroundSizeText(tokens) {
+  if (!Array.isArray(tokens) || tokens.length < 1 || tokens.length > 2) return null;
+  const lows = tokens.map((t) => t.trim().toLowerCase());
+  if (lows.length === 1 && (lows[0] === 'cover' || lows[0] === 'contain')) return lows[0];
+  const ok = (tok, low) => {
+    if (low === 'auto') return true;
+    if (low === 'cover' || low === 'contain') return false;
+    return isBackgroundPositionLengthToken(tok);
+  };
+  for (let idx = 0; idx < tokens.length; idx += 1) {
+    if (!ok(tokens[idx], lows[idx])) return null;
+  }
+  return tokens.map((t, idx) => (lows[idx] === 'auto' ? 'auto' : t.trim())).join(' ');
+}
+
+/**
+ * Parse a `background-position` value (comma-separated layers) into canonical
+ * position text per layer (edge+offset pairs joined by single spaces; missing
+ * axis defaults to `center`). Returns null for invalid tokens, malformed
+ * math, same-axis conflicts, or >4 components per layer. Accepts
+ * keyword/length-percentage forms including 3/4-value edge+offset syntax.
+ *
+ * @param {string} text
+ * @returns {string|null}
+ */
+export function parseBackgroundPosition(text) {
+  if (typeof text !== 'string' || !text.trim()) return null;
+  const layers = splitTopLevel(text.trim(), ',');
+  if (layers.length === 0) return null;
+  const out = [];
+  for (const layer of layers) {
+    const tokens = splitValueTokens(layer.trim());
+    const parsed = parseBackgroundPositionText(tokens);
+    if (parsed === null) return null;
+    out.push(parsed);
+  }
+  return out.join(', ');
+}
+
+/**
+ * Parse a `background-size` value (comma-separated layers) into canonical
+ * size text per layer. Each layer is `auto`, `cover`, `contain`, or one/two
+ * length-percentage/`auto` values. Returns null for invalid tokens or
+ * malformed math.
+ *
+ * @param {string} text
+ * @returns {string|null}
+ */
+export function parseBackgroundSize(text) {
+  if (typeof text !== 'string' || !text.trim()) return null;
+  const layers = splitTopLevel(text.trim(), ',');
+  if (layers.length === 0) return null;
+  const out = [];
+  for (const layer of layers) {
+    const tokens = splitValueTokens(layer.trim());
+    const parsed = parseBackgroundSizeText(tokens);
+    if (parsed === null) return null;
+    out.push(parsed);
+  }
+  return out.join(', ');
+}
+
+function splitBackgroundLayerSlash(layerText) {
+  const cuts = [];
+  let depth = 0;
+  let quote = null;
+  for (let idx = 0; idx < layerText.length; idx += 1) {
+    const c = layerText[idx];
+    if (quote) {
+      if (c === '\\') idx += 1;
+      else if (c === quote) quote = null;
+      continue;
+    }
+    if (c === '"' || c === "'") {
+      quote = c;
+      continue;
+    }
+    if (c === '(') depth += 1;
+    else if (c === ')') depth = Math.max(0, depth - 1);
+    else if (c === '/' && depth === 0) cuts.push(idx);
+  }
+  if (cuts.length === 0) return { head: layerText, sizeText: null };
+  if (cuts.length > 1) return null;
+  return {
+    head: layerText.slice(0, cuts[0]),
+    sizeText: layerText.slice(cuts[0] + 1),
+  };
+}
+
 function expandBackground(value) {
   const layerTexts = splitTopLevel(value, ',');
   if (layerTexts.length === 0) return null;
   let color = null;
   const images = [];
+  const positions = [];
+  const sizes = [];
+  const repeats = [];
+  const attachments = [];
+  const origins = [];
+  const clips = [];
   let sawNone = false;
-  for (const layerText of layerTexts) {
-    const tokens = splitValueTokens(layerText.trim());
-    if (tokens.length === 0) return null;
-    for (const tok of tokens) {
+  for (let layerIndex = 0; layerIndex < layerTexts.length; layerIndex += 1) {
+    const layerText = layerTexts[layerIndex].trim();
+    if (!layerText) return null;
+    const split = splitBackgroundLayerSlash(layerText);
+    if (split === null) return null;
+    const isFinalLayer = layerIndex === layerTexts.length - 1;
+    let tokens = splitValueTokens(split.head);
+    let sizeText = null;
+    let positionTokens = [];
+    let afterLeading = [];
+    if (split.sizeText !== null) {
+      const sizeTokensRaw = splitValueTokens(split.sizeText);
+      // Size tokens are the first 1-2 tokens after `/`; the rest belongs to
+      // the layer tail (repeat/attachment/box/color).
+      let sizeCount = 0;
+      if (sizeTokensRaw.length >= 1) {
+        const firstLow = sizeTokensRaw[0].toLowerCase();
+        if (firstLow === 'cover' || firstLow === 'contain') sizeCount = 1;
+        else if (sizeTokensRaw.length >= 2) {
+          const second = sizeTokensRaw[1];
+          const secondLow = second.toLowerCase();
+          if (secondLow === 'auto' || isBackgroundPositionLengthToken(second)) sizeCount = 2;
+          else sizeCount = 1;
+        } else sizeCount = 1;
+      }
+      if (sizeCount === 0) return null;
+      sizeText = parseBackgroundSizeText(sizeTokensRaw.slice(0, sizeCount));
+      if (sizeText === null) return null;
+      afterLeading = sizeTokensRaw.slice(sizeCount);
+      // Position tokens precede the slash; see the head scan below.
+    }
+    let layerImage = null;
+    let layerColor = null;
+    let layerRepeat = null;
+    let layerAttachment = null;
+    const layerBoxes = [];
+    let tokensConsumed = false;
+    const consumeOther = (tok) => {
       const low = tok.toLowerCase();
       if (low === 'none') {
         sawNone = true;
-        continue;
+        return true;
       }
       if (/^url\(/i.test(tok) || GRADIENT_FUNCTION_START_RE.test(tok)) {
-        images.push(tok);
-        continue;
+        if (layerImage !== null) return false;
+        layerImage = tok;
+        return true;
       }
       if (low === 'currentcolor' || parseColor(tok) !== null) {
-        if (color === null) color = tok;
+        if (layerColor !== null) return false;
+        if (!isFinalLayer) return false;
+        layerColor = tok;
+        return true;
+      }
+      if (BG_REPEAT_KEYWORDS.has(low)) {
+        if (layerRepeat !== null) return false;
+        layerRepeat = low;
+        return true;
+      }
+      if (BG_ATTACHMENT_KEYWORDS.has(low)) {
+        if (layerAttachment !== null) return false;
+        layerAttachment = low;
+        return true;
+      }
+      if (BG_BOX_KEYWORDS.has(low)) {
+        layerBoxes.push(low);
+        return true;
+      }
+      return false;
+    };
+    // Head tokens: image / color / repeat / attachment / box are consumed in
+    // place; position keywords/lengths accumulate for the position parse.
+    for (const tok of tokens) {
+      const low = tok.toLowerCase();
+      if (BG_POSITION_KEYWORDS.has(low) || isBackgroundPositionLengthToken(tok)) {
+        if (consumeOther(tok)) continue;
+        positionTokens.push(tok);
+        tokensConsumed = true;
         continue;
       }
-      // repeat / position / size / attachment / box keywords are ignored
+      if (!consumeOther(tok)) {
+        // Unknown tokens keep the legacy lenient behavior only when they are
+        // plain keywords (repeat/position/size/attachment/box text the old
+        // expander ignored). Recognized background keywords that failed
+        // consumeOther above (duplicates, non-final color) are invalid.
+        if (BG_REPEAT_KEYWORDS.has(low) || BG_ATTACHMENT_KEYWORDS.has(low) || BG_BOX_KEYWORDS.has(low)
+          || low === 'currentcolor' || parseColor(tok) !== null) return null;
+        if (/^[a-z-]+$/i.test(tok)) continue;
+        return null;
+      }
+      tokensConsumed = true;
     }
+    // Tail tokens after the size: repeat/attachment/box/color (position is
+    // not legal after the slash size).
+    for (const tok of afterLeading) {
+      if (!consumeOther(tok)) {
+        const low = tok.toLowerCase();
+        if (/^[a-z-]+$/i.test(tok) && !BG_POSITION_KEYWORDS.has(low)) continue;
+        return null;
+      }
+    }
+    if (layerBoxes.length > 2) return null;
+    // A color-only final layer (or a color-only single layer) contributes
+    // just the background color; its other longhands stay at their initial
+    // values and do not add an image-layer entry.
+    if (layerImage === null && layerColor !== null && !sawNone) {
+      if (color === null) color = layerColor;
+      continue;
+    }
+    let layerPosition = '0% 0%';
+    if (positionTokens.length > 0) {
+      layerPosition = parseBackgroundPositionText(positionTokens);
+      if (layerPosition === null) return null;
+    }
+    if (split.sizeText !== null && positionTokens.length === 0) return null;
+    images.push(layerImage !== null ? layerImage : 'none');
+    positions.push(layerPosition);
+    sizes.push(sizeText !== null ? sizeText : 'auto');
+    repeats.push(layerRepeat !== null ? layerRepeat : 'repeat');
+    attachments.push(layerAttachment !== null ? layerAttachment : 'scroll');
+    origins.push(layerBoxes.length >= 1 ? layerBoxes[0] : 'padding-box');
+    clips.push(layerBoxes.length >= 2 ? layerBoxes[1] : (layerBoxes.length >= 1 ? layerBoxes[0] : 'border-box'));
+    if (layerColor !== null) color = layerColor;
+    void tokensConsumed;
   }
-  if (color === null && images.length === 0 && !sawNone) return null;
+  if (images.length === 0) {
+    images.push('none');
+    positions.push('0% 0%');
+    sizes.push('auto');
+    repeats.push('repeat');
+    attachments.push('scroll');
+    origins.push('padding-box');
+    clips.push('border-box');
+  }
+  const hasImage = images.some((img) => img !== 'none');
+  if (color === null && !hasImage && !sawNone) return null;
   return {
+    'background-image': images.join(', '),
+    'background-position': positions.join(', '),
+    'background-size': sizes.join(', '),
+    'background-repeat': repeats.join(', '),
+    'background-attachment': attachments.join(', '),
+    'background-origin': origins.join(', '),
+    'background-clip': clips.join(', '),
     'background-color': color !== null ? color : 'transparent',
-    'background-image': images.length > 0 ? images.join(', ') : 'none',
   };
 }
 
@@ -1594,10 +2130,14 @@ function expandTextStroke(value) {
  * Supported: margin, padding, inset, border-width, border-radius (no `/`),
  * border + border-top/right/bottom/left (width style color), flex (none/auto/
  * single/two/three values), font (style weight size/line-height family),
- * gap (1-2), background (comma-separated image layers + color), text-stroke
+ * gap (1-2), background (comma-separated layers: image position/size repeat
+ * attachment origin/clip box + final color), text-stroke
  * (width + color), overflow (1-2), animation / transition (comma-separated
  * records serialized into per-longhand comma lists; see
  * `serializeAnimationShorthand` / `serializeTransitionShorthand`).
+ * Logical `margin-inline`/`padding-block`/`inset-inline` (and their longhands)
+ * are handled by `expandLogicalShorthand`, not here, because the physical
+ * mapping needs the element's `writingMode`/`direction` context.
  *
  * @param {string} prop
  * @param {string} value
@@ -1609,6 +2149,12 @@ export function expandShorthand(prop, value) {
   const v = value.trim();
   if (!v) return null;
   if (/var\(/i.test(v)) return null;
+  if (LOGICAL_SHORTHAND_PROPS.includes(p)) {
+    // Default writing context (horizontal-tb / ltr); resolve with the
+    // element's actual `writing-mode`/`direction` via expandLogicalShorthand
+    // when available (see the resolver wiring note in the module tests).
+    return expandLogicalShorthand(p, v, {});
+  }
   if (TRBL_SHORTHANDS[p]) return expandTrbl(p, v);
   if (p === 'flex') return expandFlex(v);
   if (p === 'gap' || p === 'grid-gap') return expandGap(v);
@@ -1636,6 +2182,12 @@ export const SHORTHAND_PROPS = Object.freeze([
   'margin',
   'padding',
   'inset',
+  'margin-inline',
+  'margin-block',
+  'padding-inline',
+  'padding-block',
+  'inset-inline',
+  'inset-block',
   'border-width',
   'border-radius',
   'border',
@@ -1874,7 +2426,7 @@ function parseGradientPositionToken(tok, type) {
     if (deg !== null) return { position: deg / 360 };
   }
   const len = parseLength(tok);
-  if (len && (len.unit === 'px' || len.unit === 'em' || len.unit === 'rem' || len.unit === 'vw' || len.unit === 'vh')) {
+  if (len && (len.unit === 'px' || len.unit === 'em' || len.unit === 'rem' || len.unit === 'ch' || len.unit === 'vw' || len.unit === 'vh')) {
     return { position: null, length: { value: len.value, unit: len.unit } };
   }
   if (len && len.unit === 'calc' && isMathFunctionToken(tok) && checkMathExpression(len.expression).valid) {
