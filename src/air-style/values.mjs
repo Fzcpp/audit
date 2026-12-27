@@ -16,6 +16,7 @@
  */
 
 import { UNIT } from '../air-contracts/style-contract.mjs';
+import { isEasingToken, resolveEasing } from '../transition/easing.mjs';
 
 export const VAR_MAX_DEPTH = 10;
 
@@ -931,6 +932,8 @@ export function shorthandLonghands(prop) {
   if (p === 'grid-row') return ['grid-row-start', 'grid-row-end'];
   if (p === 'grid-area') return ['grid-row-start', 'grid-column-start', 'grid-row-end', 'grid-column-end'];
   if (p === 'grid-template') return ['grid-template-rows', 'grid-template-columns'];
+  if (p === 'animation') return ANIMATION_LONGHAND_PROPS.slice();
+  if (p === 'transition') return TRANSITION_LONGHAND_PROPS.slice();
   return [p];
 }
 
@@ -1088,14 +1091,16 @@ function expandFont(value) {
   const lineHeight = m[2] || null;
   const family = s.slice(m.index + m[0].length).trim();
   if (!family) return null;
-  const out = { 'font-size': size };
+  const out = { 'font-style': 'normal', 'font-size': size };
   if (lineHeight) out['line-height'] = lineHeight;
   if (prefix) {
     const tokens = splitValueTokens(prefix);
-    for (const tok of tokens) {
+    for (let ti = 0; ti < tokens.length; ti += 1) {
+      const tok = tokens[ti];
       const low = tok.toLowerCase();
       if (low === 'italic' || low === 'oblique') {
         out['font-style'] = low;
+        if (low === 'oblique' && ti + 1 < tokens.length && parseAngleDegrees(tokens[ti + 1]) !== null) ti += 1;
       } else if (low === 'bold' || low === 'bolder' || low === 'lighter') {
         out['font-weight'] = low;
       } else if (/^[1-9]00$/.test(low)) {
@@ -1111,7 +1116,7 @@ function expandFont(value) {
   return out;
 }
 
-const GRADIENT_FUNCTION_START_RE = /^(?:-(?:webkit|moz|ms)-)?(?:repeating-)?(?:linear|radial)-gradient\(/i;
+const GRADIENT_FUNCTION_START_RE = /^(?:-(?:webkit|moz|ms)-)?(?:repeating-)?(?:linear|radial|conic)-gradient\(/i;
 
 function expandBackground(value) {
   const layerTexts = splitTopLevel(value, ',');
@@ -1193,7 +1198,9 @@ function expandTextStroke(value) {
  * border + border-top/right/bottom/left (width style color), flex (none/auto/
  * single/two/three values), font (style weight size/line-height family),
  * gap (1-2), background (comma-separated image layers + color), text-stroke
- * (width + color), overflow (1-2).
+ * (width + color), overflow (1-2), animation / transition (comma-separated
+ * records serialized into per-longhand comma lists; see
+ * `serializeAnimationShorthand` / `serializeTransitionShorthand`).
  *
  * @param {string} prop
  * @param {string} value
@@ -1223,6 +1230,8 @@ export function expandShorthand(prop, value) {
   if (p === 'grid-column' || p === 'grid-row') return expandGridLineShorthand(p, v);
   if (p === 'grid-area') return expandGridArea(v);
   if (p === 'grid-template') return expandGridTemplate(v);
+  if (p === 'animation') return expandAnimationShorthand(v);
+  if (p === 'transition') return expandTransitionShorthand(v);
   return null;
 }
 
@@ -1250,6 +1259,8 @@ export const SHORTHAND_PROPS = Object.freeze([
   'grid-row',
   'grid-area',
   'grid-template',
+  'animation',
+  'transition',
 ]);
 
 /**
@@ -1447,15 +1458,108 @@ export function parseShadowList(text, opts = {}) {
   return layers;
 }
 
+function parseColorMix(text, fallbackColor) {
+  const m = /^color-mix\(\s*in\s+srgb(?:\s+(?:linear|gamma))?\s*,([\s\S]*)\)$/i.exec(String(text).trim());
+  if (!m) return null;
+  const parts = splitTopLevel(m[1], ',').map((p) => p.trim());
+  if (parts.length !== 2 || !parts[0] || !parts[1]) return null;
+  const parseSide = (side) => {
+    const tokens = splitValueTokens(side);
+    if (tokens.length < 1 || tokens.length > 2) return null;
+    let colorToken = null;
+    let percent = null;
+    for (const tok of tokens) {
+      if (tok.endsWith('%') && isNumberToken(tok.slice(0, -1))) {
+        if (percent !== null) return null;
+        percent = Number(tok.slice(0, -1));
+        continue;
+      }
+      if (colorToken !== null) return null;
+      colorToken = tok;
+    }
+    if (colorToken === null) return null;
+    const color = parseColor(colorToken, fallbackColor);
+    if (!color) return null;
+    if (percent !== null && !(percent >= 0)) return null;
+    return { color, percent };
+  };
+  const a = parseSide(parts[0]);
+  const b = parseSide(parts[1]);
+  if (!a || !b) return null;
+  let pa = a.percent;
+  let pb = b.percent;
+  if (pa === null && pb === null) {
+    pa = 50;
+    pb = 50;
+  } else if (pa === null) {
+    pa = Math.max(0, 100 - pb);
+  } else if (pb === null) {
+    pb = Math.max(0, 100 - pa);
+  }
+  const sum = pa + pb;
+  if (!(sum > 0) || !Number.isFinite(sum)) return null;
+  const wa = pa / sum;
+  const wb = pb / sum;
+  const mixedA = (a.color.a * wa + b.color.a * wb) * Math.min(1, sum / 100);
+  const unpremultiply = (ca, cb) => {
+    if (!(mixedA > 0)) return 0;
+    return (ca * a.color.a * wa + cb * b.color.a * wb) / mixedA;
+  };
+  return rgba(
+    unpremultiply(a.color.r, b.color.r),
+    unpremultiply(a.color.g, b.color.g),
+    unpremultiply(a.color.b, b.color.b),
+    mixedA,
+  );
+}
+
+function parseGradientColorStopToken(tok, fallbackColor) {
+  if (tok.toLowerCase() === 'currentcolor') return { ...fallbackColor };
+  const mixed = parseColorMix(tok, fallbackColor);
+  if (mixed) return mixed;
+  return parseColor(tok, fallbackColor);
+}
+
+function isMathFunctionToken(tok) {
+  return /^(?:calc|clamp|min|max)\(/i.test(tok);
+}
+
+function parseGradientPositionToken(tok, type) {
+  if (tok.endsWith('%') && isNumberToken(tok.slice(0, -1))) {
+    return { position: Number(tok.slice(0, -1)) / 100 };
+  }
+  if (tok === '0') return { position: 0 };
+  if (type === 'conic') {
+    const deg = parseAngleDegrees(tok);
+    if (deg !== null) return { position: deg / 360 };
+  }
+  const len = parseLength(tok);
+  if (len && (len.unit === 'px' || len.unit === 'em' || len.unit === 'rem' || len.unit === 'vw' || len.unit === 'vh')) {
+    return { position: null, length: { value: len.value, unit: len.unit } };
+  }
+  if (len && len.unit === 'calc' && isMathFunctionToken(tok) && checkMathExpression(len.expression).valid) {
+    return { position: null, length: { value: 0, unit: 'calc', expression: len.expression } };
+  }
+  return null;
+}
+
 /**
- * Parse a `linear-gradient()` / `radial-gradient()` string (optionally prefixed
- * with `-webkit-` / `-moz-` / `-ms-`, and optionally `repeating-`).
- * Returns `{ type, angle?, descriptor?, stops: [{ color, position, length? }] }`
+ * Parse a `linear-gradient()` / `radial-gradient()` / `conic-gradient()` string
+ * (optionally prefixed with `-webkit-` / `-moz-` / `-ms-`, and optionally
+ * `repeating-`). Returns `{ type, angle?, descriptor?, stops: [{ color, position, length? }] }`
  * where `position` is a 0..1 fraction or null when omitted. Non-percentage length
  * positions (`0 1px`, `transparent 1px 3px`, ...) keep `position: null` and carry
  * `length: { value, unit }` so pixel-period repeating gradients stay representable.
- * Repeating functions add `repeating: true` (omitted for non-repeating input so
- * existing shapes stay unchanged).
+ * Conic stops accept angle positions (`90deg`, `0.25turn`) normalized to fractions.
+ * `calc()/clamp()/min()/max()` stop positions the evaluator can check keep
+ * `position: null` and carry `length: { value: 0, unit: 'calc', expression }`.
+ * `color-mix(in srgb, ...)` color stops resolve in sRGB in this parser only
+ * (`parseColor` still returns null for `color-mix()`). Conic gradients return
+ * `{ type: 'conic', angle, descriptor, stops }` where `angle` is the `from`
+ * angle in degrees (or null) and `descriptor` is the `at ...` position text
+ * (or null); the frozen GRAD_REF / shader path has no conic kind, so callers
+ * keep conic gradients metadata-only. Repeating functions add `repeating: true`
+ * (omitted for non-repeating input so existing shapes stay unchanged).
  *
  * @param {string} text
  * @param {{currentColor?:{r:number,g:number,b:number,a:number}}} [opts]
@@ -1464,7 +1568,7 @@ export function parseShadowList(text, opts = {}) {
 export function parseGradient(text, opts = {}) {
   if (typeof text !== 'string') return null;
   const s = text.trim();
-  const m = /^(?:-(?:webkit|moz|ms)-)?(repeating-)?(linear|radial)-gradient\((.*)\)$/is.exec(s);
+  const m = /^(?:-(?:webkit|moz|ms)-)?(repeating-)?(linear|radial|conic)-gradient\((.*)\)$/is.exec(s);
   if (!m) return null;
   const repeating = m[1] !== undefined;
   const type = m[2].toLowerCase();
@@ -1486,12 +1590,40 @@ export function parseGradient(text, opts = {}) {
       angle = dir;
       stopStart = 1;
     }
-  } else {
+  } else if (type === 'radial') {
     const firstTokens = splitValueTokens(parts[0].trim());
     const firstLow = parts[0].trim().toLowerCase();
-    const firstIsColor = firstLow === 'currentcolor' || (firstTokens.length <= 2 && parseColor(firstTokens[0], fallbackColor) !== null && !/gradient|at|circle|ellipse|closest|farthest/.test(firstLow));
+    const firstColor = firstTokens.length ? parseGradientColorStopToken(firstTokens[0], fallbackColor) : null;
+    const firstIsColor = firstLow === 'currentcolor' || (firstTokens.length <= 2 && firstColor !== null && !/gradient|at|circle|ellipse|closest|farthest/.test(firstLow));
     if (!firstIsColor) {
       descriptor = firstLow;
+      stopStart = 1;
+    }
+  } else {
+    const first = parts[0].trim();
+    const firstTokens = splitValueTokens(first);
+    const firstColor = firstTokens.length ? parseGradientColorStopToken(firstTokens[0], fallbackColor) : null;
+    const firstIsColor = first.toLowerCase() === 'currentcolor' || (firstColor !== null && !/^from\b/i.test(first) && !/^at\b/i.test(first));
+    if (!firstIsColor) {
+      const fromMatch = /^from\s+(\S+)\s*(?:\s+([\s\S]+))?$/i.exec(first);
+      const atMatch = /^at\s+([\s\S]+)$/i.exec(first);
+      let consumedPreamble = false;
+      if (atMatch) {
+        descriptor = `at ${atMatch[1].trim().toLowerCase().replace(/\s+/g, ' ')}`;
+        consumedPreamble = true;
+      } else if (fromMatch) {
+        const deg = parseAngleDegrees(fromMatch[1]);
+        if (deg === null) return null;
+        angle = deg;
+        consumedPreamble = true;
+        if (fromMatch[2] !== undefined) {
+          const rest = fromMatch[2].trim();
+          const restAt = /^at\s+([\s\S]+)$/i.exec(rest);
+          if (!restAt) return null;
+          descriptor = `at ${restAt[1].trim().toLowerCase().replace(/\s+/g, ' ')}`;
+        }
+      }
+      if (!consumedPreamble) return null;
       stopStart = 1;
     }
   }
@@ -1502,27 +1634,16 @@ export function parseGradient(text, opts = {}) {
     let color = null;
     const positions = [];
     for (const tok of tokens) {
-      if (tok.toLowerCase() === 'currentcolor') {
-        color = { ...fallbackColor };
-        continue;
-      }
-      const c = parseColor(tok, fallbackColor);
+      const c = parseGradientColorStopToken(tok, fallbackColor);
       if (c) {
         if (color) return null;
         color = c;
         continue;
       }
-      if (tok.endsWith('%') && isNumberToken(tok.slice(0, -1))) {
-        positions.push({ position: Number(tok.slice(0, -1)) / 100 });
-        continue;
-      }
-      if (tok === '0') {
-        positions.push({ position: 0 });
-        continue;
-      }
-      const len = parseLength(tok);
-      if (len && (len.unit === 'px' || len.unit === 'em' || len.unit === 'rem' || len.unit === 'vw' || len.unit === 'vh')) {
-        positions.push({ position: null, length: { value: len.value, unit: len.unit } });
+      const pos = parseGradientPositionToken(tok, type);
+      if (pos) {
+        if (positions.length >= 2) return null;
+        positions.push(pos);
         continue;
       }
       return null;
@@ -1532,7 +1653,7 @@ export function parseGradient(text, opts = {}) {
     else {
       for (const pos of positions) {
         const stop = { color: { ...color }, position: pos.position };
-        if (pos.length) stop.length = { value: pos.length.value, unit: pos.length.unit };
+        if (pos.length) stop.length = { value: pos.length.value, unit: pos.length.unit, ...(pos.length.expression ? { expression: pos.length.expression } : {}) };
         stops.push(stop);
       }
     }
@@ -1540,6 +1661,9 @@ export function parseGradient(text, opts = {}) {
   if (stops.length < 2) return null;
   if (type === 'linear') {
     return repeating ? { type, repeating: true, angle, stops } : { type, angle, stops };
+  }
+  if (type === 'conic') {
+    return repeating ? { type, repeating: true, angle, descriptor, stops } : { type, angle, descriptor, stops };
   }
   return repeating ? { type, repeating: true, descriptor, stops } : { type, descriptor, stops };
 }
@@ -1624,6 +1748,24 @@ function parseDirectionDegrees(text) {
     case 'to left top': return 315;
     default: return null;
   }
+}
+
+/**
+ * Parse a CSS `font-style` value into 'normal' | 'italic' | 'oblique'.
+ * `oblique <angle>` normalizes to 'oblique' (the angle has no slot yet);
+ * an oblique angle range and any other value yield null.
+ *
+ * @param {string} text
+ * @returns {string|null}
+ */
+export function parseFontStyle(text) {
+  if (typeof text !== 'string') return null;
+  const tokens = text.trim().toLowerCase().split(/\s+/).filter(Boolean);
+  if (tokens.length === 1) {
+    return tokens[0] === 'normal' || tokens[0] === 'italic' || tokens[0] === 'oblique' ? tokens[0] : null;
+  }
+  if (tokens.length === 2 && tokens[0] === 'oblique' && parseAngleDegrees(tokens[1]) !== null) return 'oblique';
+  return null;
 }
 
 const GRID_MATH_FUNCTIONS = new Set(['calc', 'clamp', 'min', 'max']);
@@ -2669,4 +2811,936 @@ export function parseObjectPosition(text) {
   }
   if ((x.kind === 'keyword' && x.axis === 'v') || (y.kind === 'keyword' && y.axis === 'h')) return null;
   return `${x.text} ${y.text}`;
+}
+
+const CONTENT_UNSUPPORTED_FUNCTIONS = new Set(['attr', 'counter', 'counters', 'url']);
+const CONTENT_QUOTE_KEYWORDS = new Set(['open-quote', 'close-quote', 'no-open-quote', 'no-close-quote']);
+
+function isCssWhitespaceChar(ch) {
+  return ch === ' ' || ch === '\t' || ch === '\n' || ch === '\r' || ch === '\f';
+}
+
+function isHexDigitChar(ch) {
+  return (ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'f') || (ch >= 'A' && ch <= 'F');
+}
+
+// Decode one CSS string literal (`"..."` / `'...'`) starting at `start` (the opening quote).
+// Returns `{ text, end }` where `end` is the index after the closing quote, or null when the
+// literal is unterminated or contains an unescaped newline (a CSS bad-string token).
+function decodeCssStringLiteral(source, start) {
+  const quote = source[start];
+  if (quote !== '"' && quote !== "'") return null;
+  let i = start + 1;
+  let out = '';
+  while (i < source.length) {
+    const ch = source[i];
+    if (ch === quote) return { text: out, end: i + 1 };
+    if (ch === '\\') {
+      if (i + 1 >= source.length) return null;
+      const next = source[i + 1];
+      if (next === '\n' || next === '\f') {
+        i += 2;
+        continue;
+      }
+      if (next === '\r') {
+        i += source[i + 2] === '\n' ? 3 : 2;
+        continue;
+      }
+      if (isHexDigitChar(next)) {
+        let j = i + 1;
+        let hex = '';
+        while (j < source.length && hex.length < 6 && isHexDigitChar(source[j])) {
+          hex += source[j];
+          j += 1;
+        }
+        if (j < source.length && isCssWhitespaceChar(source[j])) {
+          if (source[j] === '\r' && source[j + 1] === '\n') j += 2;
+          else j += 1;
+        }
+        const codePoint = parseInt(hex, 16);
+        out += codePoint === 0 || codePoint > 0x10ffff || (codePoint >= 0xd800 && codePoint <= 0xdfff)
+          ? '\ufffd'
+          : String.fromCodePoint(codePoint);
+        i = j;
+        continue;
+      }
+      out += next;
+      i += 2;
+      continue;
+    }
+    if (ch === '\n' || ch === '\r' || ch === '\f') return null;
+    out += ch;
+    i += 1;
+  }
+  return null;
+}
+
+/**
+ * Parse a CSS `content` declaration value into generated-text metadata.
+ *
+ * Supported grammar (after `var()` resolution and after CSS-wide keywords are
+ * handled by the cascade):
+ *   - `none` / `normal` keywords -> `kind: 'none' | 'normal'`, empty `text`;
+ *   - one or more adjacent CSS string literals (`"a" 'b'`), decoded with CSS
+ *     string escapes (hex escapes with optional trailing whitespace, escaped
+ *     quotes/backslashes, line continuations) -> `kind: 'string'`, decoded
+ *     concatenation in `text`;
+ *   - `attr(...)`, `counter(...)`, `counters(...)`, `url(...)` functions and the
+ *     quote keywords (`open-quote`, `close-quote`, `no-open-quote`,
+ *     `no-close-quote`) are recognized but unsupported -> `kind: 'unsupported'`,
+ *     empty `text`, and the encountered names in `unsupported` (the runtime
+ *     treats unsupported content as no text; mixed values such as
+ *     `"x" attr(data-y)` are unsupported as a whole).
+ *
+ * Malformed values (unterminated strings, unescaped newlines in strings,
+ * unknown identifiers/functions, stray tokens, unbalanced parentheses, or
+ * unsupported grammar such as alt-text `/` values) return null so the cascade
+ * can ignore the declaration. `raw` is the trimmed declaration value verbatim
+ * and `text` is the decoded plain string.
+ *
+ * @param {string} text
+ * @returns {{kind:'string'|'none'|'normal'|'unsupported', raw:string, text:string, unsupported:string[]}|null}
+ */
+export function parseCssContent(text) {
+  if (typeof text !== 'string') return null;
+  const trimmed = text.trim();
+  if (!trimmed) return null;
+  const lower = trimmed.toLowerCase();
+  if (lower === 'none') return { kind: 'none', raw: trimmed, text: '', unsupported: [] };
+  if (lower === 'normal') return { kind: 'normal', raw: trimmed, text: '', unsupported: [] };
+  const unsupported = [];
+  let decoded = '';
+  let sawComponent = false;
+  let i = 0;
+  while (i < trimmed.length) {
+    while (i < trimmed.length && isCssWhitespaceChar(trimmed[i])) i += 1;
+    if (i >= trimmed.length) break;
+    const ch = trimmed[i];
+    if (ch === '"' || ch === "'") {
+      const token = decodeCssStringLiteral(trimmed, i);
+      if (token === null) return null;
+      sawComponent = true;
+      decoded += token.text;
+      i = token.end;
+      continue;
+    }
+    if ((ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || ch === '_' || ch === '-') {
+      let j = i + 1;
+      while (j < trimmed.length && /[A-Za-z0-9_-]/.test(trimmed[j])) j += 1;
+      const name = trimmed.slice(i, j).toLowerCase();
+      if (j < trimmed.length && trimmed[j] === '(') {
+        let depth = 0;
+        let k = j;
+        while (k < trimmed.length) {
+          const c = trimmed[k];
+          if (c === '"' || c === "'") {
+            const token = decodeCssStringLiteral(trimmed, k);
+            if (token === null) return null;
+            k = token.end;
+            continue;
+          }
+          if (c === '\\') {
+            k += 2;
+            continue;
+          }
+          if (c === '(') depth += 1;
+          else if (c === ')') {
+            depth -= 1;
+            if (depth === 0) {
+              k += 1;
+              break;
+            }
+          }
+          k += 1;
+        }
+        if (depth !== 0) return null;
+        if (!CONTENT_UNSUPPORTED_FUNCTIONS.has(name)) return null;
+        sawComponent = true;
+        if (!unsupported.includes(name)) unsupported.push(name);
+        i = k;
+        continue;
+      }
+      if (!CONTENT_QUOTE_KEYWORDS.has(name)) return null;
+      sawComponent = true;
+      if (!unsupported.includes(name)) unsupported.push(name);
+      i = j;
+      continue;
+    }
+    return null;
+  }
+  if (!sawComponent) return null;
+  if (unsupported.length > 0) return { kind: 'unsupported', raw: trimmed, text: '', unsupported };
+  return { kind: 'string', raw: trimmed, text: decoded, unsupported: [] };
+}
+
+function findMatchingBrace(text, openIndex) {
+  let depth = 0;
+  let quote = null;
+  for (let i = openIndex; i < text.length; i += 1) {
+    const ch = text[i];
+    if (quote) {
+      if (ch === String.fromCharCode(92) && i + 1 < text.length) {
+        i += 1;
+        continue;
+      }
+      if (ch === quote) quote = null;
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch;
+      continue;
+    }
+    if (ch === '{') depth += 1;
+    else if (ch === '}') {
+      depth -= 1;
+      if (depth === 0) return i;
+    }
+  }
+  return -1;
+}
+
+function parseKeyframeSelectorOffset(token) {
+  const t = String(token).trim().toLowerCase();
+  if (t === 'from') return 0;
+  if (t === 'to') return 1;
+  const m = /^([+-]?(?:\d+\.?\d*|\.\d+))%$/.exec(t);
+  if (!m) return null;
+  const value = Number(m[1]);
+  if (!Number.isFinite(value) || value < 0 || value > 100) return null;
+  return value / 100;
+}
+
+/**
+ * Parse `@keyframes` CSS text into structured frame records. Accepts one or
+ * more `@keyframes <name> { ... }` blocks (vendor prefixes allowed). Each
+ * block yields `{ name, frames: [{ offset, declarations }] }` where `offset`
+ * is a 0..1 fraction (`from` -> 0, `to` -> 1, `<pct>%` -> pct/100) and
+ * `declarations` maps kebab-case property names to trimmed string values
+ * (`!important` is stripped). Duplicate offsets keep every declaration in
+ * order. Names are returned verbatim. Returns null for
+ * empty input or any malformed block so callers keep their fail-safe path.
+ *
+ * @param {string} text
+ * @returns {Array<{name:string, frames:Array<{offset:number, declarations:Object<string,string>}>}>|null}
+ */
+export function parseKeyframes(text) {
+  if (typeof text !== 'string') return null;
+  const src = stripCssCommentsForKeyframes(text);
+  const blocks = [];
+  let pos = 0;
+  while (pos < src.length) {
+    while (pos < src.length && /[\s;]/.test(src[pos])) pos += 1;
+    if (pos >= src.length) break;
+    const head = /^@(?:-(?:webkit|moz|ms)-)?keyframes\s+([^\s{]+)\s*\{/i.exec(src.slice(pos));
+    if (!head) return null;
+    const name = head[1];
+    if (!name || name === '{' || name === '}') return null;
+    const open = pos + head[0].length - 1;
+    const close = findMatchingBrace(src, open);
+    if (close < 0) return null;
+    const body = src.slice(open + 1, close);
+    const frames = parseKeyframeBody(body);
+    if (frames === null) return null;
+    blocks.push({ name, frames });
+    pos = close + 1;
+  }
+  return blocks.length > 0 ? blocks : null;
+}
+
+function stripCssCommentsForKeyframes(text) {
+  let out = '';
+  let quote = null;
+  for (let i = 0; i < text.length; i += 1) {
+    const ch = text[i];
+    if (quote) {
+      out += ch;
+      if (ch === String.fromCharCode(92) && i + 1 < text.length) {
+        out += text[i + 1];
+        i += 1;
+        continue;
+      }
+      if (ch === quote) quote = null;
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch;
+      out += ch;
+      continue;
+    }
+    if (ch === '/' && text[i + 1] === '*') {
+      const end = text.indexOf('*/', i + 2);
+      i = end < 0 ? text.length : end + 1;
+      continue;
+    }
+    out += ch;
+  }
+  return out;
+}
+
+function parseKeyframeBody(body) {
+  const frames = [];
+  let pos = 0;
+  while (pos < body.length) {
+    while (pos < body.length && /[\s;]/.test(body[pos])) pos += 1;
+    if (pos >= body.length) break;
+    const open = body.indexOf('{', pos);
+    if (open < 0) return null;
+    const selectorRaw = body.slice(pos, open).trim();
+    if (!selectorRaw) return null;
+    const close = findMatchingBrace(body, open);
+    if (close < 0) return null;
+    const declarations = parseKeyframeDeclarations(body.slice(open + 1, close));
+    if (declarations === null) return null;
+    const selectors = selectorRaw.split(',').map((s) => s.trim()).filter(Boolean);
+    if (selectors.length === 0) return null;
+    for (const sel of selectors) {
+      const offset = parseKeyframeSelectorOffset(sel);
+      if (offset === null) return null;
+      frames.push({ offset, declarations: { ...declarations } });
+    }
+    pos = close + 1;
+  }
+  return frames.length > 0 ? frames : null;
+}
+
+function parseKeyframeDeclarations(text) {
+  const declarations = {};
+  const parts = splitTopLevel(text, ';');
+  for (const part of parts) {
+    const piece = part.trim();
+    if (!piece) continue;
+    const colon = piece.indexOf(':');
+    if (colon <= 0) return null;
+    const prop = piece.slice(0, colon).trim().toLowerCase();
+    let value = piece.slice(colon + 1).trim();
+    if (!prop || !value) return null;
+    value = value.replace(/!important\s*$/i, '').trim();
+    if (!value) return null;
+    declarations[prop] = value;
+  }
+  return declarations;
+}
+
+const ANIMATION_TIMING_KEYWORDS = new Set(['linear', 'ease', 'ease-in', 'ease-out', 'ease-in-out', 'step-start', 'step-end']);
+const ANIMATION_DIRECTION_KEYWORDS = new Set(['normal', 'reverse', 'alternate', 'alternate-reverse']);
+const ANIMATION_FILL_MODE_KEYWORDS = new Set(['none', 'forwards', 'backwards', 'both']);
+const ANIMATION_PLAY_STATE_KEYWORDS = new Set(['running', 'paused']);
+const CSS_TIME_RE = /^([+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?)(ms|s)$/i;
+const CSS_IDENT_RE = /^-?[A-Za-z_][A-Za-z0-9_-]*$/;
+
+function parseCssTimeSeconds(token) {
+  if (typeof token !== 'string') return null;
+  const m = CSS_TIME_RE.exec(token.trim());
+  if (!m) return null;
+  const n = Number(m[1]);
+  if (!Number.isFinite(n)) return null;
+  return m[2].toLowerCase() === 'ms' ? n / 1000 : n;
+}
+
+/**
+ * Parse one CSS `<time>` token (`1s`, `.2s`, `200ms`, `-50ms`) into seconds.
+ * Returns null for anything else. Values are not rounded.
+ *
+ * @param {string} text
+ * @returns {number|null}
+ */
+export function parseCssTime(text) {
+  return parseCssTimeSeconds(text);
+}
+
+function isAnimationTimingToken(token) {
+  if (typeof token !== 'string') return false;
+  const t = token.trim();
+  if (ANIMATION_TIMING_KEYWORDS.has(t.toLowerCase())) return true;
+  const low = t.toLowerCase();
+  if (low.startsWith('cubic-bezier(') && low.endsWith(')')) {
+    const parts = t.slice(t.indexOf('(') + 1, -1).split(',').map((p) => p.trim());
+    if (parts.length !== 4) return false;
+    const nums = parts.map((p) => (NUMBER_RE.test(p) ? Number(p) : NaN));
+    return nums.every((n) => Number.isFinite(n)) && nums[0] >= 0 && nums[0] <= 1 && nums[2] >= 0 && nums[2] <= 1;
+  }
+  if (low.startsWith('steps(') && low.endsWith(')')) {
+    const parts = t.slice(t.indexOf('(') + 1, -1).split(',').map((p) => p.trim());
+    if (parts.length < 1 || parts.length > 2) return false;
+    if (!/^[+]?\d+$/.test(parts[0])) return false;
+    const count = Number(parts[0]);
+    if (!Number.isInteger(count) || count < 1) return false;
+    if (parts.length === 2) {
+      const pos = parts[1].toLowerCase();
+      if (!['jump-start', 'jump-end', 'jump-none', 'jump-both', 'start', 'end'].includes(pos)) return false;
+      if (pos === 'jump-none' && count < 2) return false;
+    }
+    return true;
+  }
+  return false;
+}
+
+function splitCommaList(text) {
+  if (typeof text !== 'string' || !text.trim()) return null;
+  const parts = splitTopLevel(text, ',').map((p) => p.trim());
+  if (parts.length === 0 || parts.some((p) => !p)) return null;
+  return parts;
+}
+
+const ANIMATION_DEFAULTS = Object.freeze({
+  name: null, duration: 0, delay: 0, timingFunction: 'ease',
+  iterationCount: 1, direction: 'normal', fillMode: 'none', playState: 'running',
+});
+const TRANSITION_DEFAULTS = Object.freeze({
+  property: 'all', duration: 0, delay: 0, timingFunction: 'ease',
+});
+
+/**
+ * Parse a CSS `animation` shorthand into the structured record shape checked by
+ * `validateAnimationRecord` in air-contracts/side-records.mjs (times in
+ * seconds, `iterationCount` a positive number or `'infinite'`). Comma-separated
+ * animations yield an array of records. A single animation without a comma
+ * yields one record (not wrapped). Defaults follow CSS initial values
+ * (duration/delay 0, timingFunction `ease`, iterationCount 1, direction
+ * `normal`, fillMode `none`, playState `running`, name null). The first time
+ * token is the duration, the second is the delay; a negative duration, a
+ * second timing/direction/fill/play-state token, an unknown token, or a
+ * second name yields null (CSS invalid-declaration semantics). `none` as
+ * the only non-time token yields a record with `name: null`. `none` and the
+ * other fill-mode keywords are ambiguous between fill-mode and name: the
+ * first such token fills the fill-mode slot and a second one becomes the
+ * name (matching Chrome), unless a name is already set, in which case a
+ * second fill keyword invalidates the declaration.
+ *
+ * @param {string} text
+ * @returns {object|object[]|null}
+ */
+export function parseAnimationShorthand(text) {
+  if (typeof text !== 'string') return null;
+  const items = splitCommaList(text);
+  if (items === null) return null;
+  const records = [];
+  for (const item of items) {
+    const tokens = splitValueTokens(item);
+    if (tokens.length === 0) return null;
+    const rec = { ...ANIMATION_DEFAULTS };
+    let timeCount = 0;
+    let seenTiming = false;
+    let seenDirection = false;
+    let seenFill = false;
+    let seenPlay = false;
+    let seenIteration = false;
+    let seenName = false;
+    for (const tok of tokens) {
+      const low = tok.toLowerCase();
+      const secs = parseCssTimeSeconds(tok);
+      if (secs !== null) {
+        if (timeCount === 0) {
+          if (secs < 0) return null;
+          rec.duration = secs;
+        } else if (timeCount === 1) {
+          rec.delay = secs;
+        } else return null;
+        timeCount += 1;
+        continue;
+      }
+      if (isAnimationTimingToken(tok)) {
+        if (seenTiming) return null;
+        seenTiming = true;
+        rec.timingFunction = tok;
+        continue;
+      }
+      if (low === 'infinite') {
+        if (seenIteration) return null;
+        seenIteration = true;
+        rec.iterationCount = 'infinite';
+        continue;
+      }
+      if (/^\d+\.?\d*$/.test(tok) || /^\.\d+$/.test(tok)) {
+        if (seenIteration) return null;
+        const n = Number(tok);
+        if (!Number.isFinite(n) || !(n > 0)) return null;
+        seenIteration = true;
+        rec.iterationCount = n;
+        continue;
+      }
+      if (ANIMATION_DIRECTION_KEYWORDS.has(low)) {
+        if (seenDirection) return null;
+        seenDirection = true;
+        rec.direction = low;
+        continue;
+      }
+      if (ANIMATION_FILL_MODE_KEYWORDS.has(low)) {
+        if (seenFill) {
+          if (seenName) return null;
+          seenName = true;
+          rec.name = tok;
+          continue;
+        }
+        seenFill = true;
+        rec.fillMode = low;
+        continue;
+      }
+      if (ANIMATION_PLAY_STATE_KEYWORDS.has(low)) {
+        if (seenPlay) return null;
+        seenPlay = true;
+        rec.playState = low;
+        continue;
+      }
+      if (low === 'none') {
+        if (seenName) return null;
+        seenName = true;
+        rec.name = null;
+        continue;
+      }
+      if (!CSS_IDENT_RE.test(tok)) return null;
+      if (seenName) return null;
+      seenName = true;
+      rec.name = tok;
+    }
+    records.push(rec);
+  }
+  return records.length === 1 ? records[0] : records;
+}
+
+/**
+ * Parse a CSS `transition` shorthand into the structured record shape checked
+ * by `validateTransitionRecord` (times in seconds). Comma-separated
+ * transitions yield an array; a single transition yields one record.
+ * Defaults: property `all`, duration/delay 0, timingFunction `ease`.
+ * The first time token is the duration, the second is the delay; a negative
+ * duration, a second timing token, an unknown token, or a second property
+ * yields null. `none` yields the default record with `property: 'none'`
+ * (and any times/timing present are kept, matching CSS parse behavior for
+ * `none` items only when it is the sole property token).
+ *
+ * @param {string} text
+ * @returns {object|object[]|null}
+ */
+export function parseTransitionShorthand(text) {
+  if (typeof text !== 'string') return null;
+  const items = splitCommaList(text);
+  if (items === null) return null;
+  const records = [];
+  for (const item of items) {
+    const tokens = splitValueTokens(item);
+    if (tokens.length === 0) return null;
+    const rec = { ...TRANSITION_DEFAULTS };
+    let timeCount = 0;
+    let seenTiming = false;
+    let seenProperty = false;
+    for (const tok of tokens) {
+      const low = tok.toLowerCase();
+      const secs = parseCssTimeSeconds(tok);
+      if (secs !== null) {
+        if (timeCount === 0) {
+          if (secs < 0) return null;
+          rec.duration = secs;
+        } else if (timeCount === 1) {
+          rec.delay = secs;
+        } else return null;
+        timeCount += 1;
+        continue;
+      }
+      if (isAnimationTimingToken(tok)) {
+        if (seenTiming) return null;
+        seenTiming = true;
+        rec.timingFunction = tok;
+        continue;
+      }
+      if (low === 'all' || low === 'none' || CSS_IDENT_RE.test(tok) || tok.startsWith('--')) {
+        if (seenProperty) return null;
+        seenProperty = true;
+        rec.property = tok;
+        continue;
+      }
+      return null;
+    }
+    records.push(rec);
+  }
+  return records.length === 1 ? records[0] : records;
+}
+
+function parseAnimationLonghandValue(prop, value) {
+  const v = String(value).trim();
+  const low = v.toLowerCase();
+  switch (prop) {
+    case 'animation-name': {
+      if (low === 'none') return { name: null };
+      return CSS_IDENT_RE.test(v) ? { name: v } : null;
+    }
+    case 'animation-duration': {
+      const s = parseCssTimeSeconds(v);
+      return s !== null && s >= 0 ? { duration: s } : null;
+    }
+    case 'animation-delay': {
+      const s = parseCssTimeSeconds(v);
+      return s !== null ? { delay: s } : null;
+    }
+    case 'animation-timing-function':
+      return isAnimationTimingToken(v) ? { timingFunction: v } : null;
+    case 'animation-iteration-count': {
+      if (low === 'infinite') return { iterationCount: 'infinite' };
+      if (!(/^\d+\.?\d*$/.test(v) || /^\.\d+$/.test(v))) return null;
+      const n = Number(v);
+      return Number.isFinite(n) && n > 0 ? { iterationCount: n } : null;
+    }
+    case 'animation-direction':
+      return ANIMATION_DIRECTION_KEYWORDS.has(low) ? { direction: low } : null;
+    case 'animation-fill-mode':
+      return ANIMATION_FILL_MODE_KEYWORDS.has(low) ? { fillMode: low } : null;
+    case 'animation-play-state':
+      return ANIMATION_PLAY_STATE_KEYWORDS.has(low) ? { playState: low } : null;
+    default:
+      return null;
+  }
+}
+
+function parseTransitionLonghandValue(prop, value) {
+  const v = String(value).trim();
+  const low = v.toLowerCase();
+  switch (prop) {
+    case 'transition-property': {
+      if (low === 'all' || low === 'none') return { property: low };
+      return CSS_IDENT_RE.test(v) || v.startsWith('--') ? { property: v } : null;
+    }
+    case 'transition-duration': {
+      const s = parseCssTimeSeconds(v);
+      return s !== null && s >= 0 ? { duration: s } : null;
+    }
+    case 'transition-delay': {
+      const s = parseCssTimeSeconds(v);
+      return s !== null ? { delay: s } : null;
+    }
+    case 'transition-timing-function':
+      return isAnimationTimingToken(v) ? { timingFunction: v } : null;
+    default:
+      return null;
+  }
+}
+
+function normalizeDeclKeys(decls) {
+  const norm = {};
+  for (const [k, v] of Object.entries(decls)) {
+    norm[k.replace(/([a-z0-9])([A-Z])/g, '$1-$2').toLowerCase()] = v;
+  }
+  return norm;
+}
+
+/**
+ * Normalize animation longhand declarations (`animation-name`, `-duration`,
+ * `-delay`, `-timing-function`, `-iteration-count`, `-direction`,
+ * `-fill-mode`, `-play-state`) into one structured record (seconds,
+ * validator-compatible shape). `decls` maps kebab-case or camelCase
+ * longhand names to string values; list values cycle per CSS repetition
+ * rules against the longest list length. A malformed item in any present
+ * longhand yields null. Unknown keys are ignored. Absent longhands take
+ * CSS initial values.
+ *
+ * @param {Object<string,string>} decls
+ * @returns {object|null}
+ */
+export function parseAnimationLonghands(decls) {
+  if (!decls || typeof decls !== 'object') return null;
+  const norm = normalizeDeclKeys(decls);
+  const props = ['animation-name', 'animation-duration', 'animation-delay',
+    'animation-timing-function', 'animation-iteration-count', 'animation-direction',
+    'animation-fill-mode', 'animation-play-state'];
+  const lists = {};
+  let maxLen = 1;
+  for (const p of props) {
+    if (!(p in norm)) continue;
+    const parts = splitCommaList(String(norm[p]));
+    if (parts === null) return null;
+    lists[p] = parts;
+    if (parts.length > maxLen) maxLen = parts.length;
+  }
+  const records = [];
+  for (let i = 0; i < maxLen; i += 1) {
+    const rec = { ...ANIMATION_DEFAULTS };
+    for (const p of props) {
+      if (!(p in lists)) continue;
+      const raw = lists[p][i % lists[p].length];
+      const partial = parseAnimationLonghandValue(p, raw);
+      if (partial === null) return null;
+      Object.assign(rec, partial);
+    }
+    records.push(rec);
+  }
+  return records.length === 1 ? records[0] : records;
+}
+
+/**
+ * Normalize transition longhand declarations (`transition-property`,
+ * `-duration`, `-delay`, `-timing-function`) into structured record(s)
+ * (seconds, validator-compatible shape). List values cycle per CSS
+ * repetition rules. A malformed item yields null. Unknown keys ignored.
+ *
+ * @param {Object<string,string>} decls
+ * @returns {object|null}
+ */
+export function parseTransitionLonghands(decls) {
+  if (!decls || typeof decls !== 'object') return null;
+  const norm = normalizeDeclKeys(decls);
+  const props = ['transition-property', 'transition-duration', 'transition-delay', 'transition-timing-function'];
+  const lists = {};
+  let maxLen = 1;
+  for (const p of props) {
+    if (!(p in norm)) continue;
+    const parts = splitCommaList(String(norm[p]));
+    if (parts === null) return null;
+    lists[p] = parts;
+    if (parts.length > maxLen) maxLen = parts.length;
+  }
+  const records = [];
+  for (let i = 0; i < maxLen; i += 1) {
+    const rec = { ...TRANSITION_DEFAULTS };
+    for (const p of props) {
+      if (!(p in lists)) continue;
+      const raw = lists[p][i % lists[p].length];
+      const partial = parseTransitionLonghandValue(p, raw);
+      if (partial === null) return null;
+      Object.assign(rec, partial);
+    }
+    records.push(rec);
+  }
+  return records.length === 1 ? records[0] : records;
+}
+
+export const ANIMATION_LONGHAND_PROPS = Object.freeze([
+  'animation-name', 'animation-duration', 'animation-delay',
+  'animation-timing-function', 'animation-iteration-count', 'animation-direction',
+  'animation-fill-mode', 'animation-play-state',
+]);
+
+export const TRANSITION_LONGHAND_PROPS = Object.freeze([
+  'transition-property', 'transition-duration', 'transition-delay', 'transition-timing-function',
+]);
+
+function formatCssSeconds(seconds) {
+  const n = Number(seconds);
+  return `${Object.is(n, -0) ? 0 : n}s`;
+}
+
+function formatIterationCount(value) {
+  return value === 'infinite' ? 'infinite' : String(value);
+}
+
+/**
+ * Serialize one structured animation record (or a list of them) back to CSS
+ * `animation` shorthand text. Initial-value fields are elided (duration/delay
+ * `0s`, timingFunction `ease`, iterationCount `1`, direction `normal`,
+ * fillMode `none`, playState `running`); a null name serializes to `none`.
+ * A record list whose items are all fully default serializes to `'none'`.
+ * Returns null for malformed records. Round-trip stable:
+ * `parseAnimationShorthand(serializeAnimationShorthand(r))` deep-equals `r`
+ * for every record produced by the parsers.
+ *
+ * @param {object|object[]} record
+ * @returns {string|null}
+ */
+export function serializeAnimationShorthand(record) {
+  const records = Array.isArray(record) ? record : [record];
+  if (records.length === 0) return null;
+  const parts = [];
+  for (const rec of records) {
+    if (!rec || typeof rec !== 'object') return null;
+    const name = rec.name === undefined ? null : rec.name;
+    const duration = rec.duration === undefined ? 0 : Number(rec.duration);
+    const delay = rec.delay === undefined ? 0 : Number(rec.delay);
+    const timingFunction = rec.timingFunction === undefined ? 'ease' : String(rec.timingFunction);
+    const iterationCount = rec.iterationCount === undefined ? 1 : rec.iterationCount;
+    const direction = rec.direction === undefined ? 'normal' : String(rec.direction).toLowerCase();
+    const fillMode = rec.fillMode === undefined ? 'none' : String(rec.fillMode).toLowerCase();
+    const playState = rec.playState === undefined ? 'running' : String(rec.playState).toLowerCase();
+    if (!Number.isFinite(duration) || duration < 0 || !Number.isFinite(delay)) return null;
+    if (!isAnimationTimingToken(timingFunction)) return null;
+    if (!(iterationCount === 'infinite' || (Number.isFinite(Number(iterationCount)) && Number(iterationCount) > 0))) return null;
+    if (!ANIMATION_DIRECTION_KEYWORDS.has(direction)) return null;
+    if (!ANIMATION_FILL_MODE_KEYWORDS.has(fillMode)) return null;
+    if (!ANIMATION_PLAY_STATE_KEYWORDS.has(playState)) return null;
+    if (name !== null && !CSS_IDENT_RE.test(String(name))) return null;
+    const tokens = [];
+    // Ambiguous names (fill-mode keywords, incl. the string 'none') and the
+    // null name with a non-none fill-mode need the fill-mode token first:
+    // the parser assigns the first fill keyword to the fill-mode slot, so
+    // the name token must come last to land in the name slot.
+    const ambiguous = name === null
+      ? fillMode !== 'none'
+      : ANIMATION_FILL_MODE_KEYWORDS.has(String(name).toLowerCase());
+    if (ambiguous) tokens.push(fillMode);
+    else if (name !== null) tokens.push(String(name));
+    if (duration !== 0 || delay !== 0) tokens.push(formatCssSeconds(duration));
+    if (delay !== 0) tokens.push(formatCssSeconds(delay));
+    if (String(timingFunction).toLowerCase() !== 'ease') tokens.push(timingFunction);
+    if (iterationCount !== 1) tokens.push(formatIterationCount(iterationCount));
+    if (direction !== 'normal') tokens.push(direction);
+    if (ambiguous && name !== null) tokens.push(String(name));
+    else if (ambiguous) tokens.push('none');
+    else if (name === null) tokens.push('none');
+    else if (fillMode !== 'none') tokens.push(fillMode);
+    if (playState !== 'running') tokens.push(playState);
+    parts.push(tokens.join(' '));
+  }
+  return parts.join(', ');
+}
+
+/**
+ * Serialize one structured transition record (or a list of them) back to CSS
+ * `transition` shorthand text. Initial-value fields are elided (duration/delay
+ * `0s`, timingFunction `ease`); a missing property serializes to `all`.
+ * Returns null for malformed records. Round-trip stable for records produced
+ * by the parsers.
+ *
+ * @param {object|object[]} record
+ * @returns {string|null}
+ */
+export function serializeTransitionShorthand(record) {
+  const records = Array.isArray(record) ? record : [record];
+  if (records.length === 0) return null;
+  const parts = [];
+  for (const rec of records) {
+    if (!rec || typeof rec !== 'object') return null;
+    const property = rec.property === undefined ? 'all' : String(rec.property);
+    const duration = rec.duration === undefined ? 0 : Number(rec.duration);
+    const delay = rec.delay === undefined ? 0 : Number(rec.delay);
+    const timingFunction = rec.timingFunction === undefined ? 'ease' : String(rec.timingFunction);
+    if (!Number.isFinite(duration) || duration < 0 || !Number.isFinite(delay)) return null;
+    if (!isAnimationTimingToken(timingFunction)) return null;
+    if (!(property === 'all' || property === 'none' || CSS_IDENT_RE.test(property) || property.startsWith('--'))) return null;
+    const tokens = [property];
+    if (duration !== 0 || delay !== 0) tokens.push(formatCssSeconds(duration));
+    if (delay !== 0) tokens.push(formatCssSeconds(delay));
+    if (String(timingFunction).toLowerCase() !== 'ease') tokens.push(timingFunction);
+    parts.push(tokens.join(' '));
+  }
+  return parts.join(', ');
+}
+
+function expandAnimationShorthand(value) {
+  const parsed = parseAnimationShorthand(value);
+  if (parsed === null) return null;
+  const records = Array.isArray(parsed) ? parsed : [parsed];
+  const join = (fn) => records.map(fn).join(', ');
+  return {
+    'animation-name': join((r) => (r.name === null ? 'none' : r.name)),
+    'animation-duration': join((r) => formatCssSeconds(r.duration)),
+    'animation-delay': join((r) => formatCssSeconds(r.delay)),
+    'animation-timing-function': join((r) => r.timingFunction),
+    'animation-iteration-count': join((r) => formatIterationCount(r.iterationCount)),
+    'animation-direction': join((r) => r.direction),
+    'animation-fill-mode': join((r) => r.fillMode),
+    'animation-play-state': join((r) => r.playState),
+  };
+}
+
+function expandTransitionShorthand(value) {
+  const parsed = parseTransitionShorthand(value);
+  if (parsed === null) return null;
+  const records = Array.isArray(parsed) ? parsed : [parsed];
+  const join = (fn) => records.map(fn).join(', ');
+  return {
+    'transition-property': join((r) => r.property),
+    'transition-duration': join((r) => formatCssSeconds(r.duration)),
+    'transition-delay': join((r) => formatCssSeconds(r.delay)),
+    'transition-timing-function': join((r) => r.timingFunction),
+  };
+}
+
+/**
+ * Evaluate a CSS timing function (keyword, `cubic-bezier(...)` or `steps(...)`)
+ * at `progress` by delegating to the shared easing engine in
+ * `transition/easing.mjs`. Returns null for an unrecognized spec or a
+ * non-finite progress instead of throwing. Missing/empty spec means `ease`.
+ *
+ * @param {string} [spec]
+ * @param {number} progress
+ * @returns {number|null}
+ */
+export function evaluateTimingFunction(spec, progress) {
+  if (!Number.isFinite(progress)) return null;
+  if (typeof spec !== 'string' || !spec.trim()) {
+    try { return resolveEasing('ease')(progress); } catch { return null; }
+  }
+  if (!isEasingToken(spec.trim())) return null;
+  try {
+    const out = resolveEasing(spec.trim())(progress);
+    return Number.isFinite(out) ? out : null;
+  } catch {
+    return null;
+  }
+}
+
+function directedProgress(localProgress, iterationIndex, direction) {
+  switch (direction) {
+    case 'reverse': return 1 - localProgress;
+    case 'alternate': return iterationIndex % 2 === 1 ? 1 - localProgress : localProgress;
+    case 'alternate-reverse': return iterationIndex % 2 === 0 ? 1 - localProgress : localProgress;
+    default: return localProgress;
+  }
+}
+
+/**
+ * Pure virtual-clock sampler for one structured animation record (as produced
+ * by `parseAnimationShorthand`/`parseAnimationLonghands`; times in seconds).
+ * `elapsedMs` is virtual time since the animation was scheduled. Returns
+ * `{ phase, progress, iteration }` where phase is `'before' | 'active' |
+ * 'after'`, progress is the direction-adjusted local progress in [0,1]
+ * (easing not applied), and iteration is the zero-based iteration index.
+ * Before the delay elapses, fill backwards/both yields phase `'before'`
+ * with progress at local 0 of iteration 0 (direction applied); otherwise
+ * null. After the final iteration, fill forwards/both yields phase
+ * `'after'` with progress at the end of the last iteration (direction
+ * applied); otherwise null. A zero-duration animation never enters the
+ * active phase. Malformed records (missing name-independent fields are
+ * defaulted; negative duration, non-positive iterationCount other than
+ * `'infinite'`, unknown direction/fillMode) yield null.
+ *
+ * @param {object} spec
+ * @param {number} elapsedMs
+ * @returns {{phase:string, progress:number, iteration:number}|null}
+ */
+export function sampleAnimationProgress(spec, elapsedMs) {
+  if (!spec || typeof spec !== 'object') return null;
+  if (!Number.isFinite(elapsedMs)) return null;
+  const duration = spec.duration === undefined ? 0 : Number(spec.duration);
+  const delay = spec.delay === undefined ? 0 : Number(spec.delay);
+  const iterationCount = spec.iterationCount === undefined ? 1 : spec.iterationCount;
+  const direction = spec.direction === undefined ? 'normal' : String(spec.direction).toLowerCase();
+  const fillMode = spec.fillMode === undefined ? 'none' : String(spec.fillMode).toLowerCase();
+  if (!Number.isFinite(duration) || duration < 0) return null;
+  if (!Number.isFinite(delay)) return null;
+  if (!ANIMATION_DIRECTION_KEYWORDS.has(direction)) return null;
+  if (!ANIMATION_FILL_MODE_KEYWORDS.has(fillMode)) return null;
+  let infinite = false;
+  let iterations = 1;
+  if (iterationCount === 'infinite') {
+    infinite = true;
+  } else {
+    iterations = Number(iterationCount);
+    if (!Number.isFinite(iterations) || !(iterations > 0)) return null;
+  }
+  const localMs = elapsedMs - delay * 1000;
+  const durationMs = duration * 1000;
+  if (localMs < 0) {
+    if (fillMode === 'backwards' || fillMode === 'both') {
+      return { phase: 'before', progress: directedProgress(0, 0, direction), iteration: 0 };
+    }
+    return null;
+  }
+  if (durationMs <= 0) {
+    if (fillMode === 'forwards' || fillMode === 'both') {
+      const lastIteration = infinite ? 0 : Math.ceil(iterations) - 1;
+      return { phase: 'after', progress: directedProgress(1, Math.max(0, lastIteration), direction), iteration: Math.max(0, lastIteration) };
+    }
+    return null;
+  }
+  const totalMs = infinite ? Infinity : durationMs * iterations;
+  if (localMs >= totalMs) {
+    if (fillMode === 'forwards' || fillMode === 'both') {
+      const lastIteration = Math.ceil(iterations) - 1;
+      const frac = iterations - Math.floor(iterations);
+      const endLocal = frac === 0 ? 1 : frac;
+      return { phase: 'after', progress: directedProgress(endLocal, lastIteration, direction), iteration: lastIteration };
+    }
+    return null;
+  }
+  const iteration = Math.floor(localMs / durationMs);
+  const localProgress = (localMs - iteration * durationMs) / durationMs;
+  return { phase: 'active', progress: directedProgress(localProgress, iteration, direction), iteration };
 }

@@ -261,6 +261,7 @@ test('getBoxExtras omits textStroke when undeclared and keeps legacy record keys
     'filter',
     'backdropFilter',
     'fontVariantNumeric',
+    'fontStyle',
     'animation',
     'transition',
   ]);

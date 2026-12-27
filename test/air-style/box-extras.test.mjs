@@ -26,6 +26,7 @@ function extrasDefaults(overrides = {}) {
     filter: [],
     backdropFilter: [],
     fontVariantNumeric: ['normal'],
+    fontStyle: 'normal',
     animation: null,
     transition: null,
     ...overrides,

@@ -35,7 +35,7 @@
  * SelectorSyntaxError，合法但未实现的伪类不抛错并按不匹配处理）。
  */
 import { DIRTY, mergeDirtyMask } from '../air-contracts/index.mjs';
-import { VNode, VElement, VText, VComment, VFragment, adoptInto } from './nodes.mjs';
+import { VNode, VElement, VText, VComment, VFragment, VCDataSection, adoptInto, formElementsOf } from './nodes.mjs';
 import { VEvent, EVENT_PHASE, installEventHandlerProperties } from './events.mjs';
 import { queryAll, queryOne, collectElements, makeNodeList } from './query.mjs';
 import { parseHtmlFragment } from './html-parser.mjs';
@@ -159,6 +159,11 @@ export class VirtualDocument extends VNode {
     c.ownerDocument = this;
     return c;
   }
+  createCDATASection(data) {
+    const c = new VCDataSection(data == null ? '' : String(data));
+    c.ownerDocument = this;
+    return c;
+  }
   createDocumentFragment() {
     const f = new VFragment();
     f.ownerDocument = this;
@@ -231,6 +236,10 @@ export class VirtualDocument extends VNode {
     if (node.nodeType === 1) {
       const id = node._attrs.get('id');
       if (id) this._trackIdNode(id, node);
+      // `<template>` 内容惰性（M614）：内容元素不进文档 id 索引，直到经
+      // content 视图挂出（appendChild 摘除时走正常登记路径）前不可被
+      // getElementById 命中。template 元素自身的 id 仍登记。
+      if (node._tagLower === 'template') return;
     }
     for (const c of node.childNodes || []) this._registerSubtree(c);
   }
@@ -239,6 +248,7 @@ export class VirtualDocument extends VNode {
     if (node.nodeType === 1) {
       const id = node._attrs.get('id');
       if (id) this._untrackIdNode(id, node);
+      if (node._tagLower === 'template') return;
     }
     for (const c of node.childNodes || []) this._unregisterSubtree(c);
   }
@@ -246,8 +256,19 @@ export class VirtualDocument extends VNode {
     if (oldId && oldId !== newId) this._untrackIdNode(oldId, node);
     if (newId) {
       // 仅当节点已接入文档树时登记；未接入的节点等挂载时再登记。
-      if (this.contains(node)) this._trackIdNode(newId, node);
+      // template 内容惰性（M614）：内容元素即便 setAttribute('id') 也不登记，
+      // 直到经 content 视图摘出挂入真实树（_registerSubtree 正常路径登记）。
+      if (this.contains(node) && !this._inTemplateContent(node)) this._trackIdNode(newId, node);
     }
+  }
+  /** 节点是否位于某 `<template>` 内容子树内（经 content 视图的 parentNode 链判定）。 */
+  _inTemplateContent(node) {
+    let cur = node && node.parentNode;
+    while (cur) {
+      if (cur.nodeType === 11 && cur.parentNode && cur.parentNode._tagLower === 'template') return true;
+      cur = cur.parentNode;
+    }
+    return false;
   }
   _rebuildIdIndex() {
     this._idIndex.clear();
@@ -281,7 +302,7 @@ export class VirtualDocument extends VNode {
       .filter((e) => t === '*' || String(e.tagName).toUpperCase() === t));
   }
   getElementsByClassName(cls) {
-    const tokens = String(cls).trim().split(/\s+/).filter(Boolean);
+    const tokens = String(cls).split(/[\t\n\f\r ]+/).filter(Boolean);
     if (!tokens.length) return makeNodeList([]);
     return makeNodeList(collectElements(this.documentElement || this, true)
       .filter((e) => tokens.every((t) => e.classList.contains(t))));
@@ -291,6 +312,39 @@ export class VirtualDocument extends VNode {
     return makeNodeList(collectElements(this.documentElement || this, true)
       .filter((e) => e.getAttribute('name') === v));
   }
+  getElementsByTagNameNS(ns, localName) {
+    const n = ns == null ? '' : String(ns);
+    const ln = localName == null ? '' : String(localName);
+    const wantLocal = ln === '*' ? '*' : ln.toLowerCase();
+    return makeNodeList(collectElements(this.documentElement || this, true).filter((e) => {
+      if (n !== '' && (e.namespaceURI ?? '') !== n) return false;
+      if (wantLocal === '*') return true;
+      return String(e.localName ?? e._tagLower ?? '').toLowerCase() === wantLocal;
+    }));
+  }
+  // Document element collections (M649, static Arrays like all other vnode
+  // lists; namedItem works via makeNodeList id/name matching):
+  // forms/images/embeds/plugins/links/anchors/applets/scripts.
+  _elementsByTagList(tag) {
+    return makeNodeList(collectElements(this.documentElement || this, true)
+      .filter((e) => e._tagLower === tag));
+  }
+  get forms() { return this._elementsByTagList('form'); }
+  get images() { return this._elementsByTagList('img'); }
+  get embeds() { return this._elementsByTagList('embed'); }
+  get plugins() { return this._elementsByTagList('object'); }
+  get links() {
+    return makeNodeList(collectElements(this.documentElement || this, true)
+      .filter((e) => (e._tagLower === 'a' || e._tagLower === 'area') && typeof e.hasAttribute === 'function' && e.hasAttribute('href')));
+  }
+  get anchors() {
+    return makeNodeList(collectElements(this.documentElement || this, true)
+      .filter((e) => e._tagLower === 'a' && typeof e.hasAttribute === 'function' && e.hasAttribute('name')));
+  }
+  get applets() { return this._elementsByTagList('applet'); }
+  get scripts() { return this._elementsByTagList('script'); }
+  /** Shared form.elements walk (see nodes.mjs formElementsOf). */
+  _formElements(formEl) { return formElementsOf(formEl); }
   // ---- 脏队列 ----
   /** 双签名：节点调用 `doc._enqueueDirty(node, mask)`；document 自身调用 `doc._enqueueDirty(mask)`。 */
   _enqueueDirty(nodeOrMask, mask) {

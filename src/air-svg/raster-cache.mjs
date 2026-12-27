@@ -5,11 +5,32 @@
  * handles through an injected decoder (browser: an <img> or
  * createImageBitmap backed decode; Node/tests: a fake). Results are cached
  * by the serialized markup plus target size, device-pixel ratio and color,
- * so identical renders decode once. Concurrent requests for the same key
- * share one in-flight decode; failures reject with a structured
- * `SvgRasterError` and are never cached. markDirty(node) drops every entry
- * derived from that node (including in-flight slots, which then resolve
- * with a stale error instead of populating the cache).
+ * so identical renders decode once. The optional `color` option seeds the
+ * inherited color (serializeSvgNode semantics); `overrideColor` forces the
+ * root color and overrides any authored/resolved root color. Concurrent
+ * requests for the same key share one in-flight decode; failures reject with
+ * a structured `SvgRasterError` and are never cached. markDirty(node)
+ * drops every entry derived from the given node and from any registered
+ * svg ancestor or descendant of it (so a mutation anywhere inside a cached
+ * subtree, or on a host ancestor of it, invalidates), including in-flight
+ * slots, which then resolve with a stale error instead of populating the
+ * cache. markDirty(node, { exact: true }) (also exposed as
+ * markDirtyExact(node)) drops only entries derived from that exact node;
+ * the resource registry uses exact drops internally so invalidating one
+ * svg never stales a nested svg entry sharing its cache. When exactly one
+ * of width/height is given explicitly, the other dimension scales
+ * proportionally to the viewBox aspect (or the authored width/height pair
+ * aspect when there is no usable viewBox) instead of falling back to the
+ * raw other dimension; the scaled dimension is rounded to an integer
+ * logical size.
+ *
+ * Entries are bounded by `maxEntries` (default 512, `Infinity` for
+ * unbounded legacy behavior): before inserting a new entry, settled
+ * (successfully decoded) entries are evicted least-recently-inserted first;
+ * in-flight entries are never evicted, so a burst of concurrent decodes may
+ * exceed the bound until they settle, and an evicted entry simply re-decodes
+ * on next request. Eviction keeps the default-mode `markDirty` walk and
+ * `has()`/`size()` accounting consistent for every linked node.
  *
  * Pure JS: no host builtin imports, no host globals, no DOM access.
  */
@@ -17,6 +38,8 @@
 import { serializeSvgNode, svgToDataUrl } from './serialize.mjs';
 
 const DEFAULT_DPR = 1;
+const DEFAULT_MAX_ENTRIES = 512;
+const INFINITE_SENTINEL = Symbol('airSvgRasterInfinite');
 const MAX_DIM = 8192;
 
 export class SvgRasterError extends Error {
@@ -98,10 +121,32 @@ function deriveRasterSize(node, width, height) {
   let w = width;
   let h = height;
   const vb = viewBoxSize(node);
-  if (w === null || w === undefined) w = parseAttrSize(attrDim(node, 'width'));
-  if (h === null || h === undefined) h = parseAttrSize(attrDim(node, 'height'));
+  // Capture the authored pair BEFORE filling missing dimensions from the
+  // explicit options or the viewBox; otherwise the one-sided authored-pair
+  // fallback below can only ever see a 1:1 (already-filled) ratio.
+  const authoredW = parseAttrSize(attrDim(node, 'width'));
+  const authoredH = parseAttrSize(attrDim(node, 'height'));
+  if (w === null || w === undefined) w = authoredW;
+  if (h === null || h === undefined) h = authoredH;
   if ((w === null || w === undefined) && vb && vb.width > 0) w = vb.width;
   if ((h === null || h === undefined) && vb && vb.height > 0) h = vb.height;
+  const explicitW = width !== null && width !== undefined;
+  const explicitH = height !== null && height !== undefined;
+  if (explicitW !== explicitH && w !== null && w !== undefined && h !== null && h !== undefined) {
+    let ratioW = 0;
+    let ratioH = 0;
+    if (vb && vb.width > 0 && vb.height > 0) {
+      ratioW = vb.width;
+      ratioH = vb.height;
+    } else if (authoredW > 0 && authoredH > 0) {
+      ratioW = authoredW;
+      ratioH = authoredH;
+    }
+    if (ratioW > 0 && ratioH > 0) {
+      if (explicitW) h = Math.round((w * ratioH) / ratioW);
+      else w = Math.round((h * ratioW) / ratioH);
+    }
+  }
   if (w === null || w === undefined || h === null || h === undefined) {
     throw new SvgRasterError(
       'BAD_DIMENSIONS',
@@ -112,7 +157,7 @@ function deriveRasterSize(node, width, height) {
 }
 
 /**
- * @param {{decodeImage: (src: string, request: {width: number, height: number, dpr: number}) => Promise<{image: *, width: number, height: number}>}} options
+ * @param {{decodeImage: (src: string, request: {width: number, height: number, dpr: number}) => Promise<{image: *, width: number, height: number}>, maxEntries?: number}} options
  *   decodeImage receives the data URL produced by svgToDataUrl plus the
  *   requested raster bitmap size in device pixels (logical size * dpr; the
  *   same size is baked into the serialized SVG root width/height). It must
@@ -122,6 +167,15 @@ function deriveRasterSize(node, width, height) {
  *   (physical pixels, i.e. logical size * dpr when the decoder matches the
  *   request).
  */
+function normalizeCacheMaxEntries(value) {
+  if (value === null || value === undefined) return DEFAULT_MAX_ENTRIES;
+  if (typeof value === 'number') {
+    if (value === Infinity) return INFINITE_SENTINEL;
+    if (Number.isInteger(value) && value >= 1) return value;
+  }
+  throw new TypeError('createSvgRasterCache: maxEntries must be a positive integer or Infinity');
+}
+
 export function createSvgRasterCache(options = {}) {
   const decodeImage = options && typeof options === 'object'
     ? options.decodeImage
@@ -129,6 +183,10 @@ export function createSvgRasterCache(options = {}) {
   if (typeof decodeImage !== 'function') {
     throw new TypeError('createSvgRasterCache: options.decodeImage function is required');
   }
+  const maxEntries = normalizeCacheMaxEntries(
+    options && typeof options === 'object' ? options.maxEntries : undefined,
+  );
+  const bounded = maxEntries !== INFINITE_SENTINEL;
 
   const entries = new Map();
   const byNode = new Map();
@@ -150,6 +208,21 @@ export function createSvgRasterCache(options = {}) {
     if (set.size === 0) byNode.delete(node);
   }
 
+  function evictToFit() {
+    if (!bounded) return;
+    while (entries.size >= maxEntries) {
+      let evicted = false;
+      for (const [oldKey, oldEntry] of entries) {
+        if (oldEntry.settled) {
+          dropEntry(oldKey, oldEntry);
+          evicted = true;
+          break;
+        }
+      }
+      if (!evicted) break;
+    }
+  }
+
   function dropEntry(key, entry) {
     if (!entry || entries.get(key) !== entry) return false;
     entries.delete(key);
@@ -160,21 +233,51 @@ export function createSvgRasterCache(options = {}) {
     return true;
   }
 
-  function markDirty(node) {
+  function markDirty(node, options) {
     if (!node || (typeof node !== 'object' && typeof node !== 'function')) return 0;
-    const set = byNode.get(node);
-    if (!set) return 0;
+    const exactOnly = Boolean(options && typeof options === 'object' && options.exact);
+    const affected = new Set();
+    if (exactOnly) {
+      if (byNode.has(node)) affected.add(node);
+    } else {
+      const seen = new Set();
+      let ancestor = node;
+      while (ancestor && (typeof ancestor === 'object' || typeof ancestor === 'function') && !seen.has(ancestor)) {
+        seen.add(ancestor);
+        if (byNode.has(ancestor)) affected.add(ancestor);
+        ancestor = ancestor.parentNode;
+      }
+      const stack = [node];
+      const visited = new Set();
+      while (stack.length > 0) {
+        const current = stack.pop();
+        if (!current || (typeof current !== 'object' && typeof current !== 'function')) continue;
+        if (visited.has(current)) continue;
+        visited.add(current);
+        if (byNode.has(current)) affected.add(current);
+        const kids = Array.isArray(current.childNodes) ? current.childNodes : [];
+        for (let i = kids.length - 1; i >= 0; i -= 1) stack.push(kids[i]);
+      }
+    }
+    const keys = new Set();
+    for (const affectedNode of affected) {
+      const set = byNode.get(affectedNode);
+      if (!set) continue;
+      for (const key of [...set]) keys.add(key);
+    }
     let dropped = 0;
-    for (const key of [...set]) {
+    for (const key of keys) {
       const entry = entries.get(key);
       if (!entry) {
-        unlinkNode(node, key);
+        for (const affectedNode of affected) unlinkNode(affectedNode, key);
         continue;
       }
       entry.stale = true;
       if (dropEntry(key, entry)) dropped += 1;
     }
-    if (byNode.has(node) && byNode.get(node).size === 0) byNode.delete(node);
+    for (const affectedNode of affected) {
+      if (byNode.has(affectedNode) && byNode.get(affectedNode).size === 0) byNode.delete(affectedNode);
+    }
     return dropped;
   }
 
@@ -192,6 +295,9 @@ export function createSvgRasterCache(options = {}) {
     const color = typeof opts.color === 'string' && opts.color.trim()
       ? opts.color.trim()
       : undefined;
+    const overrideColor = typeof opts.overrideColor === 'string' && opts.overrideColor.trim()
+      ? opts.overrideColor.trim()
+      : undefined;
 
     let markup;
     try {
@@ -199,6 +305,7 @@ export function createSvgRasterCache(options = {}) {
         width,
         height,
         color,
+        overrideColor,
         resolveStyle: opts.resolveStyle,
       });
     } catch (err) {
@@ -210,14 +317,16 @@ export function createSvgRasterCache(options = {}) {
       );
     }
 
-    const key = `${base.width}x${base.height}@${dpr}|${color ?? ''}|${markup}`;
+    const keyColor = overrideColor !== undefined ? overrideColor : (color ?? '');
+    const key = `${base.width}x${base.height}@${dpr}|${keyColor}|${markup}`;
     const existing = entries.get(key);
     if (existing) {
       linkNode(svgNode, key, existing);
       return existing.promise.then((r) => ({ ...r }));
     }
 
-    const entry = { key, nodes: new Set(), stale: false, promise: null };
+    evictToFit();
+    const entry = { key, nodes: new Set(), stale: false, promise: null, settled: false };
     entries.set(key, entry);
     linkNode(svgNode, key, entry);
 
@@ -268,6 +377,7 @@ export function createSvgRasterCache(options = {}) {
             { key },
           );
         }
+        entry.settled = true;
         return {
           key,
           width: Number(decoded.width),
@@ -288,12 +398,18 @@ export function createSvgRasterCache(options = {}) {
   return {
     rasterize,
     markDirty,
+    markDirtyExact(node) {
+      return markDirty(node, { exact: true });
+    },
     has(svgNode) {
       const set = byNode.get(svgNode);
       return Boolean(set && set.size > 0);
     },
     size() {
       return entries.size;
+    },
+    get maxEntries() {
+      return bounded ? maxEntries : Infinity;
     },
     clear() {
       for (const entry of entries.values()) {

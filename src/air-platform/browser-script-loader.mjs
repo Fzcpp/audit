@@ -4,6 +4,8 @@
  *   error 时 reject 并中止后续脚本（此前已加载的脚本保留）。
  * - 内联脚本（inline）：设 textContent 后 appendChild，随即 resolve 进入下一条。
  * 零 Node 内置模块导入、零 DOM 全局标识符，所有 DOM 能力经注入 env 访问。
+ * - 文档解析回退链：`env.document` → `env.realDocument`（与 browser-host /
+ *   glyph-rasterizer 的真实文档命名对齐），二者皆缺时维持既有 fail-fast 报错。
  */
 
 function validateEntry(entry, index) {
@@ -69,10 +71,14 @@ export async function loadScriptsSequentially(input = {}) {
     throw new TypeError('loadScriptsSequentially requires a scripts array');
   }
   const { scripts, env } = input;
-  if (!env || typeof env !== 'object' || !env.document || typeof env.document.createElement !== 'function') {
+  const doc = env && typeof env === 'object'
+    ? (env.document && typeof env.document.createElement === 'function' ? env.document
+      : env.realDocument && typeof env.realDocument.createElement === 'function' ? env.realDocument
+        : null)
+    : null;
+  if (!doc) {
     throw new Error('loadScriptsSequentially requires env.document.createElement');
   }
-  const doc = env.document;
   const container = doc.head || doc.body || doc.documentElement;
   if (!container || typeof container.appendChild !== 'function') {
     throw new Error('loadScriptsSequentially: env.document.head/body with appendChild is required');

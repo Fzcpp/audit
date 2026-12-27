@@ -19,6 +19,17 @@
  * 与 `doc._layoutProvider` 读取；非零 zIndex 开启层叠上下文，按 [负 z → 常规流 → 正 z] + 前序树序决胜。
  * 无命中时事件目标回退为根元素；文本节点命中上溯到父元素。
  *
+ * ## 变换命中（transform）
+ * - 节点变换来自样式：`getStyleOf` 返回的普通样式对象 `transform`（矩阵/字符串）/`transformRef`，或
+ *   StyleRecord（`node.styleRecord`）的 `TRANSFORM_REF` 句柄经 `options.sideTables`（对象或返回对象的函数）
+ *   或 `options.getSideTables()` 解析（侧表键 `transform` / `transforms`：数组、TypedArray、Map、对象或函数）。
+ *   每次命中测试实时解析 `getSideTables()`，便于样式解析器逐帧更新侧表。桥选项未提供侧表时回退到
+ *   文档级 `doc._transformSideTables`（对象或返回对象的函数）；显式选项始终优先。
+ * - 指针坐标先按节点变换的逆映射回未变换文档空间再判定布局盒（旋转/缩放/平移/斜切/矩阵组合精确判定，
+ *   transform-origin 缺省 50% 50% 盒中心）；节点 `clipRect` 经变换后 AABB 与祖先裁剪求交；z-index 层叠、
+ *   pointer-events 穿透、visibility 与文本上溯规则不变；无变换/恒等矩阵沿用原路径（结果不变）。
+ * - 事件 `x`/`y` 与 `getState().lastHit.x/y` 始终是文档坐标（不因变换改写事件坐标）。
+ *
  * ## 鼠标 / 指针双通道策略（显式声明）
  * - 指针事件是主通道：`pointerdown/move/up/cancel` 先按 air-vnode 事件系统派发（capture → target → bubble）。
  * - 当指针 `pointerType` 为 `mouse`（缺省）或 `pen` 且 `options.compatMouse !== false` 时，在主指针事件之后
@@ -35,11 +46,32 @@
  *   `pointerType: 'touch'`，`pointerId` 依次取 HostInputEvent 的 `pointerId`、原始触摸 `identifier`，
  *   再否则 0。原始 touch* 事件不重复派发。
  * - 触摸抬起（tap）在位移阈值内且 down/up 同目标时同样合成 click；触摸不产生兼容鼠标事件。
+ * - 触摸的隐式指针捕获（Pointer Events 规范）：`pointerdown` 后该触摸点位被隐式捕获到按下
+ *   目标，直到抬起/取消；后续 `pointermove`/`pointerup`/`pointercancel` 重定向到捕获目标。
+ *   显式 `setPointerCapture` 覆盖隐式捕获；显式捕获被释放（`releasePointerCapture`、捕获节点
+ *   脱离文档、或新 `pointerdown` 抢占）后，该次按压剩余部分不再回退隐式捕获而是裸命中
+ *   （与规范「释放即结束捕获」一致，`hasPointerCapture` 亦随之变假）；直接对仅隐式捕获
+ *   调用 `releasePointerCapture` 同样结束隐式捕获。隐式捕获生效期间再次 `setPointerCapture`
+ *   仍可重新建立显式捕获。隐式捕获不派发 `got`/`lostpointercapture`，
+ *   仅影响重定向口径（`stats.implicitCaptures` 计数）。
+ * - 多指批次：单条 `touch*` 事件携带非空 `changedTouches` 数组时逐触点展开为多条指针事件
+ *   （`touchstart`→多 `pointerdown`、`touchend/cancel`→多 `pointerup/pointercancel`）；
+ *   仅含一个触点时同样展开（以该触点自身 identifier 与坐标为准，不采信可能不一致的顶层字段）。
+ *   `handleInput` 返回值取首条失败即 false 的聚合口径（任一子事件被阻止则整体 false）。
+ *   无 `changedTouches` 时回退单触点路径（顶层 identifier/x/y）。
  * - 平台契约依赖（air-platform 侧由 M536 处理）：当前 `air-platform/input-transform` 的
  *   `normalizePointerLike` 尚未透传 `pointerType`/`metaKey`/`deltaX`/`deltaMode`，`BrowserHost` 也只订阅
  *   `pointer*`/`wheel`/`key*` 而未转发 `touch*`。因此在平台补齐前，经真实 `BrowserHost` 到达的触摸会因
  *   缺少 `pointerType` 被当作 `mouse`（并按鼠标策略合成兼容鼠标事件）。本桥对直接传入带
  *   `pointerType: 'touch'` 的 `pointer*` 或 `touch*` 事件已按下列触摸策略处理；不在本桥内伪造平台字段。
+ *
+ * ## contextmenu 合成
+ * - 右键（button 2）的 `pointerdown` / `mousedown`（mouse/pen 指针，未被阻止）之后向同一目标
+ *   派发 `contextmenu`（bubbles/cancelable，button 2 / buttons 2）。触摸不产生 contextmenu。
+ *   派发顺序：pointerdown → mousedown → contextmenu。外部直接投递的 `contextmenu` 输入事件
+ *   也被接受并直派（与 wheel 同口径，不查按压记录）。
+ * - `contextmenu` 与主按压事件的 `handleInput` 返回值互不影响：contextmenu 的
+ *   `preventDefault()` 只体现在 contextmenu 自身的派发结果中，不计入主事件统计通道。
  *
  * ## click 合成
  * - 主按键（button 0）在 `pointerup` 时：若按下期间未超过 `clickThresholdPx`（默认 4px，按 doc 坐标的
@@ -63,6 +95,11 @@
  *   未含 `focus`，例如外部 `node.focus()` 只改了 `activeElement`），保证 `:focus` 依赖样式获得
  *   `DIRTY.PSEUDO_CLASS`。桥会跟踪自己设置过 `focus` 伪类的元素：只要仍有被跟踪元素，就在文档上挂捕获阶段
  *   的 `blur`/`focus` 监听，使外部 `node.blur()/focus()` 即时对账；每个被处理的输入与焦点切换也会对账。
+ *   仅桥驱动的焦点切换（指针按压、Tab）在不冒泡的 `blur`/`focus` 之后附加冒泡的
+ *   `focusout`/`focusin`（不可取消，`relatedTarget` 与对应事件一致；`focusout` 仅当焦点不归属
+ *   原元素时派发，避免重入改焦后过期）。已知边界：桥外的程序化 `node.focus()/blur()` 只发不冒泡
+ *   事件，桥不为其合成 `focusin`/`focusout`（文档捕获观察仅做 `:focus` 伪类对账；给外部调用补齐
+ *   冒泡对偶需基于真实 `activeElement` 跳变跟踪的后续任务）。
  *   外部 `node.blur()/focus()` 或直接改 `doc.activeElement` 留下的过期 `focus` 伪类会被清除并入脏队列；
  *   跟踪集合清空或 `dispose()` 时移除该监听。
  * - 伪类同步一律走 `doc.setPseudoState(node, name, active)`（入队 `DIRTY.PSEUDO_CLASS` 脏位），
@@ -71,6 +108,8 @@
  * ## 滚轮
  * - `wheel` 命中测试后向目标派发 `wheel`（bubbles/cancelable，含 `deltaX/deltaY/deltaMode` 与修饰键），
  *   无命中回退根元素；不改变 hover/active/焦点，不合成兼容鼠标事件。
+ * - 原始 `deltaX/deltaY/deltaMode` 原样透传（浏览器规范口径）；需要逻辑像素增量时调用
+ *   `normalizeWheelDeltas(deltaX, deltaY, deltaMode, viewport)`（行 ×16、页 ×视口尺寸）。
  *
  * ## 键盘
  * - `keydown`/`keyup` 派发到 `doc.activeElement`（须可聚焦），否则回退 `doc.body`；事件冒泡到文档与
@@ -81,6 +120,8 @@
  *   带 href 的 a/area、summary、role=button）上合成 click（`detail: 0`、`fromKeyboard: true`）。
  *
  * ## 指针捕获
+ * - 显式释放触摸按压上的捕获后隐式捕获不再复活（见上文触摸映射），下文「后续重定向」
+ *   恒指「显式捕获存活期间」。
  * - `bridge.setPointerCapture(pointerId, node)` / `releasePointerCapture(pointerId, node?)` /
  *   `hasPointerCapture(pointerId, node?)`；被指针派发路径触及的元素也会惰性获得同名便捷方法
  *   （如 `event.target.setPointerCapture(event.pointerId)`），dispose 时按安装前保存的自有属性描述符
@@ -137,6 +178,7 @@ export const BRIDGE_INPUT_TYPES = Object.freeze([
   ...MOUSE_EVENT_TYPES,
   ...TOUCH_EVENT_TYPES,
   'wheel',
+  'contextmenu',
   'keydown',
   'keyup',
 ]);
@@ -188,6 +230,10 @@ function isMouseCompatiblePointer(pointerType, compatEnabled) {
  *   getViewport?: () => object,
  *   getLayoutOf?: (node: object) => any,
  *   getStyleOf?: (node: object) => any,
+ *   boxExtrasOf?: (node: object) => any,
+ *   getBoxExtras?: (node: object) => any,
+ *   sideTables?: object | (() => object),
+ *   getSideTables?: () => object,
  *   viewportToDocument?: (x: number, y: number, ctx: { viewport: object, event: any }) => any,
  *   clickThresholdPx?: number,
  *   clickIntervalMs?: number,
@@ -208,17 +254,22 @@ export function createAirInputBridge(options = {}) {
   const customLayoutOf = typeof opts.getLayoutOf === 'function' ? opts.getLayoutOf : null;
   const customStyleOf = typeof opts.getStyleOf === 'function' ? opts.getStyleOf : null;
   const viewportToDocument = typeof opts.viewportToDocument === 'function' ? opts.viewportToDocument : null;
+  const getSideTablesOption = typeof opts.getSideTables === 'function' ? opts.getSideTables : null;
+  const sideTablesOption = opts.sideTables !== undefined ? opts.sideTables : null;
+  const boxExtrasOption = typeof opts.boxExtrasOf === 'function'
+    ? opts.boxExtrasOf
+    : (typeof opts.getBoxExtras === 'function' ? opts.getBoxExtras : null);
 
   const stats = {
     received: 0, handled: 0, ignored: 0, invalid: 0, errors: 0,
     pointerdown: 0, pointermove: 0, pointerup: 0, pointercancel: 0,
     mousedown: 0, mousemove: 0, mouseup: 0,
     touchstart: 0, touchmove: 0, touchend: 0, touchcancel: 0,
-    wheel: 0, keydown: 0, keyup: 0,
+    wheel: 0, contextmenu: 0, keydown: 0, keyup: 0,
     clicks: 0, keyboardClicks: 0, compatMouse: 0, suppressedDuplicates: 0,
     hitTests: 0, hits: 0, misses: 0,
     focusChanges: 0, blurChanges: 0, tabMoves: 0,
-    captureSets: 0, captureReleases: 0,
+    captureSets: 0, captureReleases: 0, implicitCaptures: 0,
     connects: 0, disconnects: 0, disposes: 0,
   };
 
@@ -228,6 +279,8 @@ export function createAirInputBridge(options = {}) {
     unsubscribe: null,
     presses: new Map(),
     captures: new Map(),
+    // 显式捕获曾在当前触摸按压上建立又释放的 pointerId：该次按压剩余部分禁止回退隐式捕获。
+    implicitSuppressed: new Set(),
     pointerTypes: new Map(),
     duplicateMouse: new Map(),
     captureApi: new Map(),
@@ -241,6 +294,7 @@ export function createAirInputBridge(options = {}) {
   const touchHoverOrder = [];
   const bridgeFocusNodes = new Set();
   let focusObserverAttached = false;
+  let syntheticFocusPairDepth = 0;
   let activeSet = new Set();
   let activeChain = [];
   let captureNoticeDepth = 0;
@@ -274,6 +328,35 @@ export function createAirInputBridge(options = {}) {
     return normalizeViewport(null);
   }
 
+  function resolveSideTables() {
+    try {
+      if (getSideTablesOption) {
+        const tables = getSideTablesOption();
+        return tables && typeof tables === 'object' ? tables : null;
+      }
+      if (typeof sideTablesOption === 'function') {
+        const tables = sideTablesOption();
+        return tables && typeof tables === 'object' ? tables : null;
+      }
+      if (sideTablesOption && typeof sideTablesOption === 'object') return sideTablesOption;
+    } catch {
+      stats.errors += 1;
+    }
+    // 文档级侧表回退（附加式）：桥选项未提供侧表时读取 doc._transformSideTables
+    // （对象或返回对象的函数），与 hitTestDocument 的入参回退保持同一契约。
+    try {
+      const attached = doc._transformSideTables;
+      if (typeof attached === 'function') {
+        const tables = attached();
+        return tables && typeof tables === 'object' ? tables : null;
+      }
+      if (attached && typeof attached === 'object') return attached;
+    } catch {
+      stats.errors += 1;
+    }
+    return null;
+  }
+
   function styleOf(node) {
     if (customStyleOf) {
       try {
@@ -298,6 +381,17 @@ export function createAirInputBridge(options = {}) {
   function layoutOf(node) {
     try {
       return customLayoutOf ? customLayoutOf(node) : defaultGetLayoutOf(doc, node);
+    } catch {
+      stats.errors += 1;
+      return null;
+    }
+  }
+
+  function boxExtrasOf(node) {
+    if (!boxExtrasOption) return null;
+    try {
+      const extras = boxExtrasOption(node);
+      return extras && typeof extras === 'object' ? extras : null;
     } catch {
       stats.errors += 1;
       return null;
@@ -354,7 +448,9 @@ export function createAirInputBridge(options = {}) {
   // ---- 命中测试 ----
   function performHitTest(x, y) {
     stats.hitTests += 1;
-    const res = hitTestDocument({ doc, x, y, getLayoutOf: layoutOf, styleOf });
+    const res = hitTestDocument({
+      doc, x, y, getLayoutOf: layoutOf, styleOf, boxExtrasOf, sideTables: resolveSideTables(),
+    });
     if (res) {
       stats.hits += 1;
       state.lastHit = { target: res.target, path: res.path.slice(), x, y };
@@ -628,6 +724,10 @@ export function createAirInputBridge(options = {}) {
     if (!target) return false;
     state.captures.delete(pointerId);
     stats.captureReleases += 1;
+    // 显式捕获释放 = 本次按压捕获彻底结束：触摸按压剩余部分禁止回退隐式捕获（规范口径；
+    // 显式重新 setPointerCapture 会解除抑制，见 setPointerCapture）。
+    const press = state.presses.get(`p:${pointerId}`);
+    if (press && press.pointerType === 'touch') state.implicitSuppressed.add(pointerId);
     if (releaseOpts.dispatch !== false) {
       const press = state.presses.get(`p:${pointerId}`);
       const pType = press ? press.pointerType : (releaseOpts.pointerType || pointerTypeForCapture(pointerId));
@@ -649,6 +749,23 @@ export function createAirInputBridge(options = {}) {
     return target;
   }
 
+  // 触摸隐式捕获目标：仅当显式捕获未生效、按压为 touch 且该次按压未被显式释放抑制时返回按下目标；
+  // 下按目标脱离文档时与显式捕获同口径惰性失效（不派发 lostpointercapture）。
+  function implicitCaptureTarget(pointerId) {
+    if (state.captures.has(pointerId)) return null;
+    if (state.implicitSuppressed.has(pointerId)) return null;
+    const press = state.presses.get(`p:${pointerId}`);
+    if (!press || press.pointerType !== 'touch') return null;
+    if (!press.downTarget || !connectedToDoc(press.downTarget)) return null;
+    return press.downTarget;
+  }
+
+  function effectiveCaptureTarget(pointerId, releaseOpts) {
+    const explicit = activeCaptureTarget(pointerId, releaseOpts);
+    if (explicit) return explicit;
+    return implicitCaptureTarget(pointerId);
+  }
+
   function setPointerCapture(pointerIdRaw, node) {
     if (state.disposed) return false;
     const pointerId = finiteOrNull(pointerIdRaw);
@@ -658,6 +775,8 @@ export function createAirInputBridge(options = {}) {
     const prev = state.captures.get(pointerId);
     if (prev === node) return true;
     if (prev) releaseCaptureInternal(pointerId, { dispatch: true });
+    // 本次显式建立解除隐式抑制（裸命中窗口内重新捕获仍生效）。
+    state.implicitSuppressed.delete(pointerId);
     state.pointerTypes.set(pointerId, pointerTypeForCapture(pointerId));
     state.captures.set(pointerId, node);
     stats.captureSets += 1;
@@ -678,7 +797,15 @@ export function createAirInputBridge(options = {}) {
     if (state.disposed) return false;
     const pointerId = finiteOrNull(pointerIdRaw);
     if (pointerId === null) return false;
-    if (!state.captures.has(pointerId)) return false;
+    if (!state.captures.has(pointerId)) {
+      // 仅隐式捕获在册时释放同样生效：结束该次按压的隐式捕获（不派发 lostpointercapture，
+      // 与隐式捕获建立时静默一致），后续 move/up 走裸命中。
+      const implicit = implicitCaptureTarget(pointerId);
+      if (!implicit) return false;
+      if (node !== undefined && node !== null && implicit !== node) return false;
+      state.implicitSuppressed.add(pointerId);
+      return true;
+    }
     if (node !== undefined && node !== null && state.captures.get(pointerId) !== node) return false;
     return releaseCaptureInternal(pointerId, { dispatch: true });
   }
@@ -686,9 +813,15 @@ export function createAirInputBridge(options = {}) {
   function hasPointerCapture(pointerIdRaw, node) {
     const pointerId = finiteOrNull(pointerIdRaw);
     if (pointerId === null) return false;
-    if (!state.captures.has(pointerId)) return false;
+    if (state.captures.has(pointerId)) {
+      if (node === undefined) return true;
+      return state.captures.get(pointerId) === node;
+    }
+    // 触摸隐式捕获同样使 hasPointerCapture 为真（Pointer Events 规范）。
+    const implicit = implicitCaptureTarget(pointerId);
+    if (!implicit) return false;
     if (node === undefined) return true;
-    return state.captures.get(pointerId) === node;
+    return implicit === node;
   }
 
   function installCaptureApi(node) {
@@ -757,15 +890,43 @@ export function createAirInputBridge(options = {}) {
     return active && typeof active === 'object' && active.nodeType === 1 ? active : null;
   }
 
+  function dispatchFocusPair(bubbleType, target, relatedTarget) {
+    if (syntheticFocusPairDepth >= 8) return;
+    syntheticFocusPairDepth += 1;
+    try {
+      dispatchEventSafe(target, buildEvent(bubbleType, {
+        bubbles: true,
+        cancelable: false,
+        detail: 0,
+        relatedTarget: relatedTarget || null,
+        timeStamp: now(),
+      }));
+    } finally {
+      syntheticFocusPairDepth -= 1;
+    }
+  }
+
   function dispatchFocusEvent(type, target, relatedTarget) {
-    const ev = buildEvent(type, {
-      bubbles: false,
-      cancelable: false,
-      detail: 0,
-      relatedTarget: relatedTarget || null,
-      timeStamp: now(),
-    });
-    dispatchEventSafe(target, ev);
+    syntheticFocusPairDepth += 1;
+    try {
+      dispatchEventSafe(target, buildEvent(type, {
+        bubbles: false,
+        cancelable: false,
+        detail: 0,
+        relatedTarget: relatedTarget || null,
+        timeStamp: now(),
+      }));
+    } finally {
+      syntheticFocusPairDepth -= 1;
+    }
+    // 冒泡对应事件（附加式，与规范顺序一致）：focusout 紧随 blur、focusin 紧随 focus。
+    // 仅在焦点仍归属目标时派发，避免处理器内重入改焦后发出过期通知；
+    // focusout/focusin 处理器 preventDefault 不影响既成焦点状态（cancelable=false）。
+    if (type === 'blur' && activeElementNode() !== target) {
+      dispatchFocusPair('focusout', target, relatedTarget);
+    } else if (type === 'focus' && activeElementNode() === target) {
+      dispatchFocusPair('focusin', target, relatedTarget);
+    }
   }
 
   function focusElement(el, relatedTarget = null) {
@@ -963,6 +1124,7 @@ export function createAirInputBridge(options = {}) {
     const y = resolved.y;
     const target = hit ? hit.target : rootElement();
     if (state.presses.has(key)) state.presses.delete(key);
+    state.implicitSuppressed.delete(pointerId);
     if (state.captures.has(pointerId)) {
       releaseCaptureInternal(pointerId, {
         dispatch: true, x, y, pointerType, timeStamp: norm.timeStamp,
@@ -1026,9 +1188,13 @@ export function createAirInputBridge(options = {}) {
     if (isMouseCompatiblePointer(pointerType, compatEnabled) && !press.compatSuppressed) {
       dispatchCompatMouse('mousedown', target, { x, y, button, buttons, norm, pointerType });
     }
+    if (!ev.defaultPrevented && button === 2 && pointerType !== 'touch') {
+      dispatchContextMenu(target, { x, y, buttons, norm, pointerId, pointerType });
+    }
     if (!ev.defaultPrevented && button === 0) {
       focusOrBlurFromTarget(target);
     }
+    if (pointerType === 'touch') stats.implicitCaptures += 1;
     stats.pointerdown += 1;
     recordLastEvent('pointerdown', { x, y, timeStamp: norm.timeStamp, pointerId, pointerType });
     return !ev.defaultPrevented;
@@ -1043,7 +1209,7 @@ export function createAirInputBridge(options = {}) {
     const hit = resolved.hit;
     const x = resolved.x;
     const y = resolved.y;
-    const captureTarget = activeCaptureTarget(pointerId, {
+    const captureTarget = effectiveCaptureTarget(pointerId, {
       x, y, pointerType, timeStamp: norm.timeStamp,
     });
     const target = captureTarget || (hit ? hit.target : rootElement());
@@ -1107,7 +1273,7 @@ export function createAirInputBridge(options = {}) {
     const hit = resolved.hit;
     const x = resolved.x;
     const y = resolved.y;
-    const captureTarget = activeCaptureTarget(pointerId, {
+    const captureTarget = effectiveCaptureTarget(pointerId, {
       x, y, pointerType, timeStamp: norm.timeStamp,
     });
     const target = captureTarget || (hit ? hit.target : rootElement());
@@ -1163,6 +1329,7 @@ export function createAirInputBridge(options = {}) {
       }
     }
     state.presses.delete(key);
+    state.implicitSuppressed.delete(pointerId);
     if (pointerType === 'touch') {
       dropTouchHover(pointerId);
       applyEffectiveHover();
@@ -1189,7 +1356,7 @@ export function createAirInputBridge(options = {}) {
     const hit = resolved.hit;
     const x = resolved.x;
     const y = resolved.y;
-    const captureTarget = activeCaptureTarget(pointerId, {
+    const captureTarget = effectiveCaptureTarget(pointerId, {
       x, y, pointerType, timeStamp: norm.timeStamp,
     });
     let target = captureTarget;
@@ -1224,6 +1391,7 @@ export function createAirInputBridge(options = {}) {
       });
     }
     state.presses.delete(key);
+    state.implicitSuppressed.delete(pointerId);
     if (pointerType === 'touch') {
       dropTouchHover(pointerId);
       applyEffectiveHover();
@@ -1291,6 +1459,9 @@ export function createAirInputBridge(options = {}) {
     });
     dispatchEventSafe(target, ev);
     press.defaultPrevented = ev.defaultPrevented === true;
+    if (!ev.defaultPrevented && button === 2) {
+      dispatchContextMenu(target, { x, y, buttons, norm });
+    }
     if (!ev.defaultPrevented && button === 0) focusOrBlurFromTarget(target);
     stats.mousedown += 1;
     recordLastEvent('mousedown', { x, y, timeStamp: norm.timeStamp, pointerId: press.pointerId, pointerType: 'mouse' });
@@ -1387,12 +1558,70 @@ export function createAirInputBridge(options = {}) {
   }
 
   // ---- 触摸 → 指针 ----
+  function readChangedTouches(raw) {
+    if (!raw || typeof raw !== 'object') return null;
+    const list = raw.changedTouches;
+    if (!list || typeof list.length !== 'number' || list.length === 0) return null;
+    const cap = Math.min(list.length, 16);
+    const out = [];
+    for (let i = 0; i < cap; i += 1) {
+      let item;
+      try {
+        item = list[i];
+      } catch {
+        continue;
+      }
+      if (!item || typeof item !== 'object') continue;
+      const id = finiteOrNull(item.identifier);
+      const cx = finiteOrNull(item.clientX) ?? finiteOrNull(item.x);
+      const cy = finiteOrNull(item.clientY) ?? finiteOrNull(item.y);
+      if (id === null && cx === null && cy === null) continue;
+      out.push({ identifier: id, x: cx, y: cy });
+    }
+    return out.length ? out : null;
+  }
+
+  function dispatchMappedTouch(mappedType, touchNorm) {
+    if (mappedType === 'pointerdown') return handlePointerDown(touchNorm);
+    if (mappedType === 'pointermove') return handlePointerMove(touchNorm);
+    if (mappedType === 'pointerup') return handlePointerUp(touchNorm);
+    return handlePointerCancel(touchNorm);
+  }
+
   function handleTouch(norm) {
     const origType = norm.type;
     if (origType === 'touchstart') stats.touchstart += 1;
     else if (origType === 'touchmove') stats.touchmove += 1;
     else if (origType === 'touchend') stats.touchend += 1;
     else stats.touchcancel += 1;
+    const mappedType = TOUCH_TO_POINTER_MAP[origType] || 'pointercancel';
+    let buttons;
+    if (mappedType === 'pointerdown') buttons = norm.buttons !== null ? norm.buttons : 1;
+    else if (mappedType === 'pointerup' || mappedType === 'pointercancel') buttons = 0;
+    else buttons = norm.buttons !== null ? norm.buttons : 0;
+
+    const changed = readChangedTouches(norm.raw);
+    // ≥1 即展开：单触点批次是单指 touchend 的常态形态，其条目 identifier/坐标应优先于
+    // 可能被宿主归一化填错的顶层字段（批次分支逐条目自带 identifier/x/y）。
+    if (changed && changed.length >= 1) {
+      let result = true;
+      for (const touch of changed) {
+        const mapped = {
+          ...norm,
+          type: mappedType,
+          x: touch.x !== null ? touch.x : norm.x,
+          y: touch.y !== null ? touch.y : norm.y,
+          pointerIdRaw: touch.identifier !== null ? touch.identifier : norm.pointerIdRaw,
+          pointerTypeRaw: 'touch',
+          button: 0,
+          buttons,
+        };
+        const sub = dispatchMappedTouch(mappedType, mapped);
+        if (sub !== true) result = false;
+      }
+      return result;
+    }
+
     let touchId = norm.pointerIdRaw;
     if (touchId === null) {
       const ident = norm.raw && typeof norm.raw.identifier === 'number' && Number.isFinite(norm.raw.identifier)
@@ -1400,11 +1629,6 @@ export function createAirInputBridge(options = {}) {
         : null;
       touchId = ident !== null ? ident : 0;
     }
-    const mappedType = TOUCH_TO_POINTER_MAP[origType] || 'pointercancel';
-    let buttons;
-    if (mappedType === 'pointerdown') buttons = norm.buttons !== null ? norm.buttons : 1;
-    else if (mappedType === 'pointerup' || mappedType === 'pointercancel') buttons = 0;
-    else buttons = norm.buttons !== null ? norm.buttons : 0;
     const mapped = {
       ...norm,
       type: mappedType,
@@ -1413,10 +1637,7 @@ export function createAirInputBridge(options = {}) {
       button: 0,
       buttons,
     };
-    if (mappedType === 'pointerdown') return handlePointerDown(mapped);
-    if (mappedType === 'pointermove') return handlePointerMove(mapped);
-    if (mappedType === 'pointerup') return handlePointerUp(mapped);
-    return handlePointerCancel(mapped);
+    return dispatchMappedTouch(mappedType, mapped);
   }
 
   // ---- 滚轮 ----
@@ -1448,6 +1669,60 @@ export function createAirInputBridge(options = {}) {
     dispatchEventSafe(target, ev);
     stats.wheel += 1;
     recordLastEvent('wheel', { x, y, timeStamp: norm.timeStamp });
+    return !ev.defaultPrevented;
+  }
+
+  function dispatchContextMenu(target, info) {
+    const { norm } = info;
+    const init = {
+      bubbles: true,
+      cancelable: true,
+      x: info.x,
+      y: info.y,
+      button: 2,
+      buttons: info.buttons !== null && info.buttons !== undefined ? info.buttons : 2,
+      ctrlKey: norm.ctrlKey,
+      shiftKey: norm.shiftKey,
+      altKey: norm.altKey,
+      metaKey: norm.metaKey,
+      timeStamp: norm.timeStamp,
+      detail: 0,
+    };
+    if (info.pointerId !== undefined) init.pointerId = info.pointerId;
+    if (info.pointerType !== undefined) init.pointerType = info.pointerType;
+    const ev = buildEvent('contextmenu', init);
+    dispatchEventSafe(target, ev);
+    stats.contextmenu += 1;
+    return ev;
+  }
+
+  function handleContextMenu(norm) {
+    const resolved = resolveHit(norm);
+    const hit = resolved.hit;
+    const x = resolved.x;
+    const y = resolved.y;
+    const target = hit ? hit.target : rootElement();
+    const buttons = norm.buttons !== null ? norm.buttons : 2;
+    const init = {
+      bubbles: true,
+      cancelable: true,
+      x,
+      y,
+      button: 2,
+      buttons,
+      ctrlKey: norm.ctrlKey,
+      shiftKey: norm.shiftKey,
+      altKey: norm.altKey,
+      metaKey: norm.metaKey,
+      timeStamp: norm.timeStamp,
+      detail: 0,
+    };
+    if (norm.pointerIdRaw !== null) init.pointerId = norm.pointerIdRaw;
+    if (norm.pointerTypeRaw) init.pointerType = norm.pointerTypeRaw;
+    const ev = buildEvent('contextmenu', init);
+    dispatchEventSafe(target, ev);
+    stats.contextmenu += 1;
+    recordLastEvent('contextmenu', { x, y, timeStamp: norm.timeStamp });
     return !ev.defaultPrevented;
   }
 
@@ -1536,6 +1811,7 @@ export function createAirInputBridge(options = {}) {
     mouseHoverChain = [];
     touchHoverOrder.length = 0;
     state.presses.clear();
+    state.implicitSuppressed.clear();
     state.pointerTypes.clear();
     state.duplicateMouse.clear();
     state.lastClick = null;
@@ -1619,6 +1895,7 @@ export function createAirInputBridge(options = {}) {
         result = handleTouch(norm);
         break;
       case 'wheel': result = handleWheel(norm); break;
+      case 'contextmenu': result = handleContextMenu(norm); break;
       case 'keydown': result = handleKey(norm, 'keydown'); break;
       case 'keyup': result = handleKey(norm, 'keyup'); break;
       default:

@@ -65,16 +65,39 @@
  * Layout options:
  *   - `options.layoutOptions` is passed through to air-layout's `createLayoutEngine`, and the
  *     same layoutEngine object (returned as `handle.layoutEngine` and used by the runtime) carries
- *     the wrapped `layoutTree` that fails closed while font/image resources are pending or failed
- *     and merges resolver-backed hooks per call (the original method is restored on `dispose()`).
- *     When the caller does not supply `getGridStyle` / `getFlexBasis` / `getRootFontSize` (and
- *     no explicit `rootFontSize`), per-call layoutTree contexts receive resolver-backed hooks
+ *     the wrapped `layoutTree` / `layoutPseudos` that fail closed while font/image resources are
+ *     pending or failed and merge resolver-backed hooks per call (the original methods are
+ *     restored on `dispose()`); `layoutPseudos` routes through the same wrapper so per-call
+ *     viewports and dynamic pseudo rules behave exactly as `layoutTree(...).pseudos`.
+ *     When the caller does not supply `getGridStyle` / `getFlexBasis` / `getRootFontSize` /
+ *     `getMarginAuto` / `getPseudoStyle` / `getPseudoBox` / `getPseudoContent` (and no explicit
+ *     `rootFontSize`), per-call layoutTree contexts receive resolver-backed hooks
  *     (layout-options.mjs):
  *     `StyleResolver#getGridStyle(node)` structured grid side records are converted into the raw
  *     CSS declaration object air-layout consumes, `rem` resolves through
- *     `StyleResolver#getRootFontSize(node, { viewport })`, and flex-basis forwards to
+ *     `StyleResolver#getRootFontSize(node, { viewport })`, flex-basis forwards to
  *     `resolver.getFlexBasis` when present (the current resolver has no flex-basis accessor, so
- *     explicit `layoutOptions.getFlexBasis` remains the supported path).
+ *     explicit `layoutOptions.getFlexBasis` remains the supported path), auto margins forward to
+ *     `StyleResolver#getMarginAuto(node, { viewport })` (M567; pseudo nodes route to
+ *     `getMarginAuto(origin, pseudo)`), and pseudo-element boxes lay out from
+ *     `StyleResolver#resolvePseudo` + `StyleResolver#getPseudoContent` (M567/M568). Explicit
+ *     caller hooks always win.
+ *
+ * Pseudo-elements (M573):
+ *   - when the resolver supports `resolvePseudo` + `getPseudoContent` and captured pseudo rules
+ *     (`getPseudoRules()` non-empty), layout produces the `pseudos` map
+ *     (`Map<originNode, Map<'::before'|'::after', LayoutBox>>`) and after every layout pass the
+ *     assembly builds descriptor records through air-runtime `preparePseudoElements` from that map
+ *     (only origins/pseudos with a laid-out box) and publishes them as runtime
+ *     `deps.pseudoElements`. Descriptor style/content come from the effective layout pseudo hooks
+ *     (per-call > user `layoutOptions` > resolver-backed `resolvePseudo` + `getPseudoContent`), so
+ *     explicit caller pseudo hooks drive paint exactly as they drive layout; the box comes from the
+ *     layout map. `deps.pseudoBoxExtrasOf = (node, pseudo) => resolver.getBoxExtras(node, pseudo)`
+ *     feeds pseudo box extras to `buildRenderPlan`.
+ *   - no pseudo rules / an empty layout pseudo map leaves `deps.pseudoElements` unset so frame
+ *     plans stay byte-identical to the element-only path; the bridge is skipped (no tree walk)
+ *     when there are no pseudo boxes; the published descriptor batch is cleared on `dispose()`.
+ *     A resolver lacking the new APIs leaves the legacy layout/paint path untouched.
  *
  * Image resources:
  *   - `options.images` descriptors are decoded through `platform.decodeImage` (or an injected
@@ -96,17 +119,26 @@
  *     rendering after DOM/style/text mutations renders the new state) and then delegates to the
  *     runtime frame.
  *
- * Optional `options.composite` is passed straight to air-runtime (`{ composite(ctx) | present(ctx) }`);
- * no composite module is imported here.
+ * Composite:
+ *   - explicit `options.composite` (`{ composite(ctx) | present(ctx) }`) is passed straight to
+ *     air-runtime and takes precedence; the assembly does not own or dispose it.
+ *   - when `options.composite` is absent and the platform provides a WebGL2 context, the assembly
+ *     creates the default air-composite pipeline `createCompositePipeline({ gl, viewport })` and
+ *     passes it as runtime `deps.composite`. Plans with no backdrop-blur items and no layers take
+ *     the pipeline's no-op path (no GL state touched, byte-identical frame output); plans carrying
+ *     `RENDER_KIND.BACKDROP_BLUR` items composite through the default backdrop-blur pass. The
+ *     default pipeline is exposed as `handle.composite` and disposed on `dispose()`/rollback;
+ *     construction failure fails closed with `AirAssemblyError(COMPOSITE_FAILED)`.
  *
  * Returned handle:
  *   { doc, root, runtime, styleResolver, layoutEngine, fontEngine, shaper, atlas, renderer,
- *     textureManager, platform, env, baseUrl, resourceMap, viewport, init, ready, fontReady,
- *     loadFonts, fontState, fontError, imageState, imageError, renderFrame(timestamp?),
+ *     textureManager, composite, platform, env, baseUrl, resourceMap, viewport, init, ready,
+ *     fontReady, loadFonts, fontState, fontError, imageState, imageError, renderFrame(timestamp?),
  *     flushDirty(), diagnostics(), getStats(), getViewport(), dispose() }
  *
  * Fail-closed: invalid options/platform, missing or invalid shaper wasm, missing WebGL2 context,
- * or renderer/texture construction failures throw an AirAssemblyError with a stable `code`.
+ * composite pipeline, renderer/texture construction failures, or invalid layout resources throw an
+ * AirAssemblyError with a stable `code`.
  */
 
 import { validatePlatform } from '../air-contracts/platform-contract.mjs';
@@ -115,6 +147,7 @@ import { StyleResolver } from '../air-style/resolver.mjs';
 import { createLayoutEngine } from '../air-layout/engine.mjs';
 import { createWebGL2Renderer } from '../air-render/renderer.mjs';
 import { createAirRuntime } from '../air-runtime/runtime.mjs';
+import { createCompositePipeline } from '../air-composite/composite-pipeline.mjs';
 import { AIR_ASSEMBLY_ERROR, AirAssemblyError, airAssemblyError, errorMessage } from './errors.mjs';
 import { createPlatformView, normalizeViewportLoose, resolveViewportOption } from './platform-view.mjs';
 import { BASE_HIDE_RULES, collectStyleTexts, compileCssTextsToRules } from './css-text.mjs';
@@ -122,6 +155,7 @@ import { createAssemblyFontEngine } from './font-engine.mjs';
 import { createAssemblyTexturePipeline } from './texture-pipeline.mjs';
 import { buildLayoutCallContext, createResolverLayoutHooks } from './layout-options.mjs';
 import { createImageResourceLoader, normalizeImageDescriptors } from './image-resources.mjs';
+import { createPseudoElementsFromLayout } from './pseudo-elements.mjs';
 
 export const AIR1_ASSEMBLY_VERSION = 'air-assembly/1';
 
@@ -177,6 +211,32 @@ function normalizeComposite(value) {
     );
   }
   return value;
+}
+
+// True when the resolver exposes pseudo resolution/content accessors AND currently captured at
+// least one pseudo-element rule. StyleResolver keeps the parsed pseudo rules in `_pseudoRules`
+// (checked without allocating the copied array `getPseudoRules()` returns); custom resolvers fall
+// back to `getPseudoRules()`, and resolvers without it are treated as rule-bearing so the layout
+// callbacks can answer per pseudo.
+function resolverHasPseudoRules(resolver) {
+  if (!resolver || typeof resolver !== 'object') return false;
+  if (typeof resolver.resolvePseudo !== 'function' || typeof resolver.getPseudoContent !== 'function') return false;
+  let internal;
+  try {
+    internal = resolver._pseudoRules;
+  } catch (_pseudoRulesReadError) {
+    internal = undefined;
+  }
+  if (Array.isArray(internal)) return internal.length > 0;
+  if (typeof resolver.getPseudoRules === 'function') {
+    try {
+      const rules = resolver.getPseudoRules();
+      return Array.isArray(rules) && rules.length > 0;
+    } catch (_pseudoRulesError) {
+      return false;
+    }
+  }
+  return true;
 }
 
 function cloneRule(rule) {
@@ -289,12 +349,19 @@ export function createAir1RuntimeAssembly(options = {}) {
   let layoutEngine = null;
   let layoutHooks = null;
   let originalLayoutTree = null;
+  let originalLayoutPseudos = null;
   let wrappedLayoutTree = null;
+  let wrappedLayoutPseudos = null;
   let fontEngine = null;
   let texturePipeline = null;
   let imageResources = null;
   let renderer = null;
   let runtime = null;
+  let compositePipeline = null;
+  let runtimeComposite = null;
+  let runtimeDeps = null;
+  let pseudoElementsPublished = false;
+  let resolvedViewport = { ...initialViewport };
   let disposed = false;
   let cssStats = null;
   let effectivePlatform = platform;
@@ -329,6 +396,51 @@ export function createAir1RuntimeAssembly(options = {}) {
     }
   }
 
+  // Publish (or clear) the pseudo-element paint batch consumed by the runtime's next buildRenderPlan
+  // call. Only descriptors whose pseudo box was actually laid out survive (see pseudo-elements.mjs);
+  // absent/empty results leave `deps.pseudoElements` unset so the plan stays byte-identical.
+  function syncPseudoElements(rootNode, callContext, layoutResult, pseudoHooks) {
+    if (!runtimeDeps) return;
+    const layoutPseudos = layoutResult && typeof layoutResult === 'object' ? layoutResult.pseudos : null;
+    let descriptors = null;
+    if (
+      layoutPseudos
+      && typeof layoutPseudos.get === 'function'
+      && typeof layoutPseudos.size === 'number'
+      && layoutPseudos.size > 0
+    ) {
+      const viewport = callContext && isPlainObject(callContext.viewport) ? callContext.viewport : initialViewport;
+      descriptors = createPseudoElementsFromLayout({
+        root: rootNode,
+        layoutPseudos,
+        styleResolver,
+        viewport,
+        pseudoHooks,
+      });
+    }
+    if (descriptors) {
+      runtimeDeps.pseudoElements = descriptors;
+      pseudoElementsPublished = true;
+      return;
+    }
+    if (pseudoElementsPublished || Object.prototype.hasOwnProperty.call(runtimeDeps, 'pseudoElements')) {
+      delete runtimeDeps.pseudoElements;
+      pseudoElementsPublished = false;
+    }
+  }
+
+  function clearPseudoElementsState() {
+    if (runtimeDeps) {
+      try {
+        if (Object.prototype.hasOwnProperty.call(runtimeDeps, 'pseudoElements')) delete runtimeDeps.pseudoElements;
+      } catch (_pseudoStateError) {
+        // Best-effort teardown; the runtime is stopped before this is called.
+      }
+    }
+    pseudoElementsPublished = false;
+    runtimeDeps = null;
+  }
+
   try {
     doc = buildDocumentFromHtml(html);
     const root = doc.documentElement || doc.body || doc;
@@ -338,6 +450,7 @@ export function createAir1RuntimeAssembly(options = {}) {
     cssStats = {
       sourceCount: cssSources.length,
       ruleCount: compiled.stats.ruleCount,
+      keyframesCount: compiled.stats.keyframesCount || 0,
       skippedRules: compiled.stats.skippedRules,
       skippedSelectors: compiled.stats.skippedSelectors,
       parseErrors: compiled.stats.parseErrors,
@@ -354,6 +467,9 @@ export function createAir1RuntimeAssembly(options = {}) {
     ];
     try {
       styleResolver.setRules(resolverRules);
+      if (typeof styleResolver.setKeyframes === 'function' && Array.isArray(compiled.keyframes)) {
+        styleResolver.setKeyframes(compiled.keyframes);
+      }
     } catch (err) {
       throw airAssemblyError(
         AIR_ASSEMBLY_ERROR.CSS_TEXT_INVALID,
@@ -363,19 +479,62 @@ export function createAir1RuntimeAssembly(options = {}) {
     }
 
     layoutHooks = createResolverLayoutHooks(styleResolver, { viewport: initialViewport });
-    const layoutEngineOptions = isPlainObject(options.layoutOptions) ? { ...options.layoutOptions } : {};
+    const userLayoutOptions = isPlainObject(options.layoutOptions) ? options.layoutOptions : {};
+    const layoutEngineOptions = { ...userLayoutOptions };
+    // Margin-auto may stay an engine-level default (it has no per-call suppression semantics);
+    // pseudo hooks must not (see the note at createLayoutEngine below).
+    if (typeof layoutEngineOptions.getMarginAuto !== 'function' && typeof layoutHooks.getMarginAuto === 'function') {
+      layoutEngineOptions.getMarginAuto = (node) => layoutHooks.getMarginAuto(node, resolvedViewport);
+    }
+    // Resolver-backed pseudo hooks are deliberately NOT installed as engine-level defaults:
+    // createJsLayout backfills engine defaults into every call context that omits them, which
+    // would bypass the per-call pseudoEnabled gate (rules removed after construction would keep
+    // resolving pseudos) and suppress a per-call getPseudoStyle/getPseudoBox with resolver
+    // content. Pseudo resolution is injected per call by buildLayoutCallContext instead, and
+    // direct layoutPseudos calls route through the same wrapper below.
     layoutEngine = createLayoutEngine(layoutEngineOptions);
     // Install the guarded/adapter layoutTree directly on the engine object so direct
     // `handle.layoutEngine.layoutTree(...)` calls and the runtime share one wrapper (gates + grid/
-    // flex/root-font-size hooks). The original method is restored on dispose().
+    // flex/root-font-size/margin-auto/pseudo hooks + pseudo-element paint descriptors). The
+    // original method is restored on dispose().
     originalLayoutTree = layoutEngine.layoutTree;
+    originalLayoutPseudos = typeof layoutEngine.layoutPseudos === 'function' ? layoutEngine.layoutPseudos : null;
     wrappedLayoutTree = function wrappedLayoutTreeCall(rootNode, ctx) {
       assertFontReadyForFrame();
       assertImagesReadyForFrame();
-      const callContext = buildLayoutCallContext(ctx, layoutHooks, layoutEngineOptions, initialViewport);
-      return originalLayoutTree.call(layoutEngine, rootNode, callContext);
+      const pseudoEnabled = resolverHasPseudoRules(styleResolver);
+      const callContext = buildLayoutCallContext(ctx, layoutHooks, userLayoutOptions, initialViewport, {
+        pseudoEnabled,
+      });
+      const layoutResult = originalLayoutTree.call(layoutEngine, rootNode, callContext);
+      // Mirror the effective layout pseudo hooks (per-call > user layoutOptions > engine defaults)
+      // so painted pseudo descriptors use the same style/content source as layout.
+      const pseudoHooks = {};
+      const effectivePseudoStyle = callContext.getPseudoStyle
+        || userLayoutOptions.getPseudoStyle
+        || layoutEngineOptions.getPseudoStyle;
+      const effectivePseudoBox = callContext.getPseudoBox
+        || userLayoutOptions.getPseudoBox
+        || layoutEngineOptions.getPseudoBox;
+      const effectivePseudoContent = callContext.getPseudoContent
+        || userLayoutOptions.getPseudoContent
+        || layoutEngineOptions.getPseudoContent;
+      if (typeof effectivePseudoStyle === 'function') pseudoHooks.getPseudoStyle = effectivePseudoStyle;
+      if (typeof effectivePseudoBox === 'function') pseudoHooks.getPseudoBox = effectivePseudoBox;
+      if (typeof effectivePseudoContent === 'function') pseudoHooks.getPseudoContent = effectivePseudoContent;
+      const mergedPseudoHooks = Object.keys(pseudoHooks).length > 0 ? pseudoHooks : null;
+      syncPseudoElements(rootNode, callContext, layoutResult, mergedPseudoHooks);
+      return layoutResult;
     };
     layoutEngine.layoutTree = wrappedLayoutTree;
+    // Route layoutPseudos through the same wrapper so per-call viewports, dynamic pseudo rules,
+    // and the post-dispose restore behave exactly as layoutTree(...).pseudos.
+    if (originalLayoutPseudos) {
+      wrappedLayoutPseudos = function wrappedLayoutPseudosCall(rootNode, ctx) {
+        return wrappedLayoutTree(rootNode, ctx).pseudos;
+      };
+      layoutEngine.layoutPseudos = wrappedLayoutPseudos;
+    }
 
     fontEngine = createAssemblyFontEngine({
       shaperWasmBytes: options.shaperWasmBytes,
@@ -446,6 +605,24 @@ export function createAir1RuntimeAssembly(options = {}) {
         AIR_ASSEMBLY_ERROR.WEBGL2_UNAVAILABLE,
         'createAir1RuntimeAssembly: getWebGL2Context() returned no context (WebGL2 required: no fallback)',
       );
+    }
+
+    // Explicit options.composite wins and stays caller-owned; otherwise create the default
+    // air-composite pipeline (no-op for plans without backdrop-blur items / layers) and own its
+    // disposal.
+    if (composite) {
+      runtimeComposite = composite;
+    } else {
+      try {
+        compositePipeline = createCompositePipeline({ gl, viewport: initialViewport });
+        runtimeComposite = compositePipeline;
+      } catch (err) {
+        throw airAssemblyError(
+          AIR_ASSEMBLY_ERROR.COMPOSITE_FAILED,
+          `createAir1RuntimeAssembly: default composite pipeline construction failed: ${errorMessage(err)}`,
+          { cause: err },
+        );
+      }
     }
 
     texturePipeline = createAssemblyTexturePipeline({
@@ -576,9 +753,16 @@ export function createAir1RuntimeAssembly(options = {}) {
     if (typeof styleResolver.getBoxExtras === 'function') {
       deps.boxExtrasOf = (node) => styleResolver.getBoxExtras(node);
     }
+    if (
+      typeof styleResolver.resolvePseudo === 'function'
+      && typeof styleResolver.getPseudoContent === 'function'
+      && typeof styleResolver.getBoxExtras === 'function'
+    ) {
+      deps.pseudoBoxExtrasOf = (node, pseudo) => styleResolver.getBoxExtras(node, pseudo);
+    }
     deps.getSideTables = () => resolverSideTablesView(styleResolver);
     if (publishDiagnostics) deps.publishDiagnostics = publishDiagnostics;
-    if (composite) deps.composite = composite;
+    if (runtimeComposite) deps.composite = runtimeComposite;
     if (effectiveResourceMap !== undefined) deps.resourceMap = effectiveResourceMap;
     if (typeof options.now === 'function') deps.now = options.now;
     if (gatingEnabled) {
@@ -589,6 +773,7 @@ export function createAir1RuntimeAssembly(options = {}) {
       if (typeof options.cancelFrame === 'function') deps.cancelFrame = options.cancelFrame;
     }
     if (isPlainObject(options.scheduler)) deps.scheduler = options.scheduler;
+    runtimeDeps = deps;
 
     try {
       runtime = createAirRuntime(deps);
@@ -633,7 +818,8 @@ export function createAir1RuntimeAssembly(options = {}) {
         if (!sameViewport(candidate, next) && sameViewport(next, lastKnownViewport)) next = candidate;
       }
       if (sameViewport(next, lastKnownViewport)) return false;
-      lastKnownViewport = next;
+      lastKnownViewport = { ...next };
+      resolvedViewport = { ...next };
       try {
         styleResolver.invalidateAll();
       } catch (_invalidateError) {
@@ -882,6 +1068,13 @@ export function createAir1RuntimeAssembly(options = {}) {
           // Best-effort restore; the engine may be frozen by an external consumer.
         }
       }
+      if (layoutEngine && wrappedLayoutPseudos && layoutEngine.layoutPseudos === wrappedLayoutPseudos) {
+        try {
+          layoutEngine.layoutPseudos = originalLayoutPseudos;
+        } catch (_layoutPseudosRestoreError) {
+          // Best-effort restore; the engine may be frozen by an external consumer.
+        }
+      }
       if (typeof unsubscribeResize === 'function') {
         try {
           unsubscribeResize();
@@ -894,6 +1087,12 @@ export function createAir1RuntimeAssembly(options = {}) {
         if (runtime && typeof runtime.stop === 'function') runtime.stop();
       } catch (_stopError) {
         // Best-effort teardown.
+      }
+      clearPseudoElementsState();
+      try {
+        if (compositePipeline && typeof compositePipeline.dispose === 'function') compositePipeline.dispose();
+      } catch (_compositeError) {
+        // Best-effort teardown of the assembly-owned default composite pipeline.
       }
       heldFrames.clear();
       for (const real of Array.from(releasedFrames.values())) {
@@ -944,6 +1143,7 @@ export function createAir1RuntimeAssembly(options = {}) {
       atlas: fontEngine.atlas,
       renderer,
       textureManager: texturePipeline,
+      composite: runtimeComposite,
       platform: effectivePlatform,
       env: options.env !== undefined ? options.env : null,
       baseUrl,
@@ -981,10 +1181,23 @@ export function createAir1RuntimeAssembly(options = {}) {
         // Best-effort rollback.
       }
     }
+    if (layoutEngine && wrappedLayoutPseudos && layoutEngine.layoutPseudos === wrappedLayoutPseudos) {
+      try {
+        layoutEngine.layoutPseudos = originalLayoutPseudos;
+      } catch (_layoutPseudosRestoreError) {
+        // Best-effort rollback.
+      }
+    }
     try {
       if (runtime && typeof runtime.stop === 'function') runtime.stop();
     } catch (_stopError) {
       // Best-effort rollback.
+    }
+    clearPseudoElementsState();
+    try {
+      if (compositePipeline && typeof compositePipeline.dispose === 'function') compositePipeline.dispose();
+    } catch (_compositeError) {
+      // Best-effort rollback of the assembly-owned default composite pipeline.
     }
     try {
       if (imageResources && typeof imageResources.dispose === 'function') imageResources.dispose();

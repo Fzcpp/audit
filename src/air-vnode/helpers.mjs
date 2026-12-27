@@ -17,7 +17,12 @@ export function datasetKeyToAttrKey(prop) {
 export function attrKeyToDatasetKey(attrName) {
   return kebabToCamel(String(attrName).slice(5));
 }
-const INVALID_CLASS_RE = /[\s]/;
+/**
+ * ASCII whitespace per HTML: tab, LF, FF, CR, space.
+ * (JS \s also matches U+00A0 etc., which HTML keeps inside class tokens.)
+ */
+export const ASCII_WHITESPACE_RE = /[\t\n\f\r ]/;
+const INVALID_CLASS_RE = ASCII_WHITESPACE_RE;
 export function validateClassToken(token) {
   const t = String(token);
   if (t.length === 0) {
@@ -31,7 +36,7 @@ export function validateClassToken(token) {
 export function parseClassList(className) {
   const out = [];
   const seen = new Set();
-  for (const part of String(className == null ? '' : className).split(/\s+/)) {
+  for (const part of String(className == null ? '' : className).split(/[\t\n\f\r ]+/)) {
     if (part && !seen.has(part)) { seen.add(part); out.push(part); }
   }
   return out;
@@ -39,6 +44,7 @@ export function parseClassList(className) {
 export function toCamelStyleProp(name) {
   const s = String(name);
   if (s.startsWith('--')) return s;
+  if (s === 'cssFloat') return 'float';
   return kebabToCamel(s);
 }
 export function toKebabStyleProp(name) {

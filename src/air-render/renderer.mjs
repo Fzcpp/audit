@@ -18,6 +18,25 @@
  *   colorMask/混合方程（RGB+Alpha）与因子（RGB+Alpha，blendFuncSeparate 还原）/caps/scissor 矩形；
  *   scissor 采用 GL 左下原点（top-left CSS y 转换为 pixelHeight-(y+h)*dpr）。
  * - 帧统计对象与 _lastClip 在构造函数分配并复用，lastFrame 双缓冲快照，稳态不新建统计对象。
+ * - BACKDROP_BLUR（kind 8）实例是 composite pass 输入：默认 program 下（program 解析后
+ *   等于 this.program，包括调用方显式传入默认 program 的情形）drawPlan 跳过它们
+ *   （全 backdrop 批计 skippedBatches，混合批中的 backdrop 实例计 skippedInstances），
+ *   只有 batch 携带与默认 program 不同的显式 program 时才按普通纹理 quad 路径绘制：
+ *   此时 backdrop 实例的 texOrAtlasPage 参与纹理解析（b.texture 优先，次之非 backdrop
+ *   段的 texturedPage，最后 backdrop 段自身的 page），与普通纹理段共用同一绑定逻辑。
+ * - 混合页 caller batch（M598 G4）：`batchesInfo` 给出的单个 batch 若横跨两个纹理页
+ *   （`_scanBatchInstances.mixedPages`），drawPlan 按连续同页段拆分绘制（顺序不变），
+ *   每段单独解析/绑定纹理；`splitBatches` 统计页切换次数。batch 自带显式 texture 句柄
+ *   或 texturePage 时不拆分（调用方已声明统一绑定）。未混合页帧的绘制序列不变，
+ *   `splitBatches` 为 0。同批含 BACKDROP_BLUR（默认 program 跳过）时同样按页拆分：
+ *   backdrop 实例终止当前段并被跳过，后续段重新解析纹理。外来 program 批中
+ *   backdrop 页不同于纹理页（或跨两个 backdrop 页）时同样拆分（M643 R1）：
+ *   尾部纯 backdrop 段按自身页解析/绑定（缺失页 fail-closed/skip 计数），
+ *   首部 backdrop 仍并入其后纹理段（M629 B1 钉住语义不变）。
+ * - 外来 program（M598 G5）：非默认 program 同样获得标准四 uniform
+ *   （uViewport/uDpr/uTexture/uGradTable；location 按 program 对象缓存于 WeakMap，
+ *   缺失或不可解析时逐项跳过，绝不抛错），在 program 切换与 resize 后重应用；
+ *   主 program 路径的语义与计数不变。
  */
 
 import {
@@ -237,6 +256,8 @@ function makeEmptyFrameStats(frameIndex, instanceBufferBytes, timed) {
     frameIndex,
     missingTextures: 0,
     skippedBatches: 0,
+    skippedInstances: 0,
+    splitBatches: 0,
   };
 }
 
@@ -259,6 +280,8 @@ function resetFrameStats(stats, frameIndex, instanceBufferBytes, timed) {
   stats.frameIndex = frameIndex;
   stats.missingTextures = 0;
   stats.skippedBatches = 0;
+  stats.skippedInstances = 0;
+  stats.splitBatches = 0;
   return stats;
 }
 
@@ -330,6 +353,7 @@ export class WebGL2InstancedRenderer {
 
     this._gradStatesByData = new WeakMap();
     this._gradStateList = [];
+    this._foreignUniforms = new WeakMap();
     this._defaultGradTexture = this._createDefaultGradTexture();
 
     this.vao = gl.createVertexArray();
@@ -366,7 +390,7 @@ export class WebGL2InstancedRenderer {
       result: this._fallbackResult,
       gradientTableBuilder: undefined,
     };
-    this._scanResult = { needGrad: false, hasTextured: false, texturedPage: -1, mixedPages: false };
+    this._scanResult = { needGrad: false, hasTextured: false, texturedPage: -1, mixedPages: false, backdropCount: 0, backdropPage: -1, mixedBackdropPages: false };
     this._texResult = { handle: null, page: 0, missing: false };
     this._fallbackGradBuilder = new GradientTableBuilder();
     this._repackBuffer = null;
@@ -451,6 +475,7 @@ export class WebGL2InstancedRenderer {
     this._frameGradTexture = UNKNOWN;
     this._samplersProgram = UNKNOWN;
     this._uniformsDirty = true;
+    this._foreignDirty = false;
     this._vaoBoundThisFrame = false;
     this._stateReadyThisFrame = false;
     this._hasLastClip = false;
@@ -620,12 +645,55 @@ export class WebGL2InstancedRenderer {
     }
   }
 
+  _foreignUniformLocations(program) {
+    if (!isObjectLike(program)) return null;
+    let cached = this._foreignUniforms.get(program);
+    if (cached !== undefined) return cached;
+    const gl = this.gl;
+    cached = null;
+    if (typeof gl.getUniformLocation === 'function') {
+      try {
+        cached = {
+          viewport: gl.getUniformLocation(program, 'uViewport'),
+          dpr: gl.getUniformLocation(program, 'uDpr'),
+          texture: gl.getUniformLocation(program, 'uTexture'),
+          gradTable: gl.getUniformLocation(program, 'uGradTable'),
+        };
+      } catch (err) {
+        cached = null;
+      }
+    }
+    try {
+      this._foreignUniforms.set(program, cached);
+    } catch (err) {
+      // Non-extensible program objects still get best-effort setup below via
+      // the returned locations; only the cache entry is skipped.
+    }
+    return cached;
+  }
+
+  _applyForeignProgramUniforms(program) {
+    const locs = this._foreignUniformLocations(program);
+    if (!locs) return;
+    const gl = this.gl;
+    if (locs.viewport != null && typeof gl.uniform2f === 'function') gl.uniform2f(locs.viewport, this.width, this.height);
+    if (locs.dpr != null && typeof gl.uniform1f === 'function') gl.uniform1f(locs.dpr, this.dpr);
+    if (locs.texture != null && typeof gl.uniform1i === 'function') gl.uniform1i(locs.texture, TEXTURE_UNIT_MAIN);
+    if (locs.gradTable != null && typeof gl.uniform1i === 'function') gl.uniform1i(locs.gradTable, TEXTURE_UNIT_GRAD);
+  }
+
   _useProgramTracked(program) {
     const gl = this.gl;
     if (program !== this._frameProgram) {
       gl.useProgram(program);
       this._frameProgram = program;
       this._stats.programSwitches += 1;
+      // G5: foreign programs receive the standard uniforms on switch too,
+      // instead of silently sampling stale values from a previous program.
+      if (program !== this.program) this._applyForeignProgramUniforms(program);
+    } else if (program !== this.program && this._foreignDirty) {
+      this._applyForeignProgramUniforms(program);
+      this._foreignDirty = false;
     }
     if (program === this.program && (this._samplersProgram !== program || this._uniformsDirty)) {
       this._applyProgramUniforms();
@@ -794,6 +862,7 @@ export class WebGL2InstancedRenderer {
     this.dpr = ratio;
     this._updatePixelSize();
     this._uniformsDirty = true;
+    this._foreignDirty = true;
     this.gl.viewport(0, 0, this.pixelWidth, this.pixelHeight);
     if (this._inFrame && this._frameProgram === this.program) {
       // Apply immediately for the program already active, but keep _uniformsDirty so the next draw that uses
@@ -861,11 +930,20 @@ export class WebGL2InstancedRenderer {
     out.hasTextured = false;
     out.texturedPage = -1;
     out.mixedPages = false;
+    out.backdropCount = 0;
+    out.backdropPage = -1;
+    out.mixedBackdropPages = false;
     for (let i = first; i < first + n; i += 1) {
       const base = i * INSTANCE_STRIDE_FLOATS;
       const kind = Math.round(instances[base + PARAMS_OFFSET]);
+      if (kind === RENDER_KIND.BACKDROP_BLUR) {
+        out.backdropCount += 1;
+        const backdropPage = Math.round(instances[base + PARAMS_OFFSET + 1]);
+        if (out.backdropPage < 0) out.backdropPage = backdropPage;
+        else if (out.backdropPage !== backdropPage) out.mixedBackdropPages = true;
+      }
       if (kind === RENDER_KIND.LINEAR_GRAD || kind === RENDER_KIND.RADIAL_GRAD) out.needGrad = true;
-      if (isTexturedRenderKind(kind)) {
+      if (isTexturedRenderKind(kind) && kind !== RENDER_KIND.BACKDROP_BLUR) {
         out.hasTextured = true;
         const page = Math.round(instances[base + PARAMS_OFFSET + 1]);
         if (out.texturedPage < 0) out.texturedPage = page;
@@ -875,12 +953,23 @@ export class WebGL2InstancedRenderer {
     return out;
   }
 
-  _resolveBatchTexture(batch, scan, textures) {
+  // Contiguous non-backdrop runs inside one batch range. Allocation-free by
+  // construction: run boundaries are recomputed inline in the draw loop from
+  // uploadData (stride walk), so no per-frame arrays are built here.
+  _isBackdropInstance(instances, index) {
+    return Math.round(instances[index * INSTANCE_STRIDE_FLOATS + PARAMS_OFFSET]) === RENDER_KIND.BACKDROP_BLUR;
+  }
+
+  // resolveBackdrop=true only when backdrop instances in this batch actually
+  // draw (foreign-program batches). Then the batch must bind a main texture
+  // even when it has no non-backdrop textured kinds; page precedence is
+  // batch.texturePage > non-backdrop texturedPage > backdrop page > 0.
+  _resolveBatchTexture(batch, scan, textures, resolveBackdrop) {
     const out = this._texResult;
     out.handle = null;
     out.page = batch.texturePage;
     out.missing = false;
-    if (!scan.hasTextured) return out;
+    if (!scan.hasTextured && !resolveBackdrop) return out;
     if (batch.texture !== undefined && batch.texture !== null) {
       const handle = sanitizeTextureHandle(batch.texture);
       if (handle) {
@@ -889,6 +978,7 @@ export class WebGL2InstancedRenderer {
       }
     }
     let page = batch.texturePage !== undefined && batch.texturePage >= 0 ? batch.texturePage : scan.texturedPage;
+    if (page < 0 && resolveBackdrop) page = scan.backdropPage;
     if (page < 0) page = 0;
     out.page = page;
     const handle = lookupTexture(textures, page);
@@ -1148,21 +1238,91 @@ export class WebGL2InstancedRenderer {
 
       const scan = this._scanBatchInstances(uploadData, first, n);
       const program = b.program == null ? this.program : b.program;
-      this._useProgramTracked(program);
-
-      const texInfo = this._resolveBatchTexture(b, scan, textures);
-      if (texInfo.missing) {
-        this._stats.missingTextures += 1;
-        if (this._missingTexturePolicy === 'skip') {
+      // BACKDROP_BLUR instances are composite-pass inputs (see G1): the runtime strips them
+      // via createDrawRenderPlan, but a direct drawPlan caller must not get them drawn as
+      // textured quads either. While the resolved program is the renderer's default
+      // (including a caller explicitly passing this.program), draw only the contiguous
+      // non-backdrop runs of this batch (paint order preserved); a genuinely foreign
+      // per-batch program opts into deliberate backdrop handling by the caller, and its
+      // backdrop instances draw on the textured-quad path (texture resolved below).
+      const skipBackdrop = scan.backdropCount > 0 && program === this.program;
+      if (skipBackdrop) {
+        this._stats.skippedInstances += scan.backdropCount;
+        if (scan.backdropCount === n) {
           this._stats.skippedBatches += 1;
           continue;
         }
-        const err = new Error(`air-render: missing WebGLTexture for texture page ${String(texInfo.page)} (provide textures/textureBindings handles; numeric texturePages IDs are not handles)`);
-        err.code = RENDER_ERROR_CODES.TEXTURE_MISSING;
-        err.page = texInfo.page;
-        throw err;
       }
-      if (texInfo.handle) this._bindMainTexture(texInfo.handle);
+      this._useProgramTracked(program);
+
+      // G4: a caller batch spanning multiple texture pages is drawn as
+      // contiguous single-page runs (paint order preserved); each run
+      // resolves its own page texture below. An explicit batch texture or
+      // texturePage declares a unified binding and opts out of splitting.
+      // M643 R1: foreign-program batches whose backdrop instances carry a
+      // page different from the textured page (or span two backdrop pages)
+      // also split, so a trailing backdrop-only run resolves its own page
+      // instead of sampling the previous run's texture. The scan's
+      // mixedPages ignores backdrop pages because default-program batches
+      // skip them entirely; !skipBackdrop keeps those batches unsplit here.
+      const backdropPageDiffers = !skipBackdrop && scan.backdropCount > 0 && scan.hasTextured
+        && scan.backdropPage >= 0 && scan.texturedPage >= 0 && scan.backdropPage !== scan.texturedPage;
+      const splitMixedPages = (scan.mixedPages || backdropPageDiffers || (!skipBackdrop && scan.mixedBackdropPages))
+        && !(b.texture !== undefined && b.texture !== null)
+        && !(b.texturePage !== undefined && b.texturePage >= 0);
+      if (splitMixedPages) {
+        // Count pass mirrors the run breaks below. Textured transitions
+        // count; the first textured instance adopts its page without
+        // counting (a leading backdrop set prevPage but joined this run,
+        // M629 B1 pin). Drawn (foreign) backdrop transitions count once a
+        // textured instance was seen, or always in pure-backdrop batches.
+        // Non-textured kinds never reset prevPage.
+        let prevPage = null;
+        let runCount = 0;
+        let seenTextured = false;
+        for (let i = 0; i < n; i += 1) {
+          const instBase = (first + i) * INSTANCE_STRIDE_FLOATS;
+          const instKind = Math.round(uploadData[instBase + PARAMS_OFFSET]);
+          const page = Math.round(uploadData[instBase + PARAMS_OFFSET + 1]);
+          if (instKind !== RENDER_KIND.BACKDROP_BLUR && isTexturedRenderKind(instKind)) {
+            if (seenTextured && prevPage !== null && page !== prevPage) runCount += 1;
+            prevPage = page;
+            seenTextured = true;
+          } else if (!skipBackdrop && instKind === RENDER_KIND.BACKDROP_BLUR) {
+            if ((seenTextured || !scan.hasTextured) && prevPage !== null && page !== prevPage) runCount += 1;
+            prevPage = page;
+          }
+        }
+        if (runCount > 0) this._stats.splitBatches += runCount;
+      }
+
+      const throwMissingTexture = (page) => {
+        const err = new Error(`air-render: missing WebGLTexture for texture page ${String(page)} (provide textures/textureBindings handles; numeric texturePages IDs are not handles)`);
+        err.code = RENDER_ERROR_CODES.TEXTURE_MISSING;
+        err.page = page;
+        throw err;
+      };
+
+      // Backdrop instances drawn via a foreign program sample uTexture like any
+      // textured quad, so a pure-backdrop batch must still resolve and bind its
+      // page texture — otherwise it samples null or a stale page from a prior batch.
+      // In the split path each run re-resolves below; only the first textured run
+      // is pre-checked here so a batch whose first page is missing fails closed
+      // before any draw (throw) or skips the whole batch (skip), matching the
+      // non-split semantics.
+      const skipPrecheck = splitMixedPages && scan.hasTextured;
+      if (!skipPrecheck) {
+        const texInfo = this._resolveBatchTexture(b, scan, textures, !skipBackdrop && scan.backdropCount > 0);
+        if (texInfo.missing) {
+          this._stats.missingTextures += 1;
+          if (this._missingTexturePolicy === 'skip') {
+            this._stats.skippedBatches += 1;
+            continue;
+          }
+          throwMissingTexture(texInfo.page);
+        }
+        if (texInfo.handle) this._bindMainTexture(texInfo.handle);
+      }
 
       const needGrad = b.hasGradient === true || scan.needGrad;
       if (needGrad) {
@@ -1177,12 +1337,112 @@ export class WebGL2InstancedRenderer {
       }
 
       this._applyBatchScissor(b.scissor);
-      this._trackInstanceClips(uploadData, first, n);
-      this._bindInstanceAttribOffsets(first);
-
-      gl.drawArraysInstanced(gl.TRIANGLE_STRIP, 0, 4, n);
-      this._stats.drawCalls += 1;
-      this._stats.instanceCount += n;
+      if (!skipBackdrop && !splitMixedPages) {
+        this._trackInstanceClips(uploadData, first, n);
+        this._bindInstanceAttribOffsets(first);
+        gl.drawArraysInstanced(gl.TRIANGLE_STRIP, 0, 4, n);
+        this._stats.drawCalls += 1;
+        this._stats.instanceCount += n;
+      } else if (splitMixedPages) {
+        // G4 split path: contiguous runs keyed by textured page; non-textured
+        // instances (BOX/gradients) are page-agnostic and join the current run
+        // instead of forcing a split. Only a textured instance on a different
+        // page than the run's established page breaks the run. When the
+        // backdrop-skip path is also active, a backdrop instance ends the
+        // current run and is skipped between runs (counted at the top of the
+        // batch loop), so every drawn run re-resolves its own page below.
+        // Last non-backdrop textured index in this batch: foreign backdrop
+        // instances after it form a trailing backdrop-only tail that tracks
+        // its own pages (M643 R1). Leading/middle backdrops keep the M629
+        // B1 semantics: they never set the run page while a textured instance
+        // follows in this run, and break only against an established page.
+        let lastTexturedIdx = -1;
+        if (!skipBackdrop) {
+          for (let t = n - 1; t >= 0; t -= 1) {
+            const tKind = Math.round(uploadData[(first + t) * INSTANCE_STRIDE_FLOATS + PARAMS_OFFSET]);
+            if (tKind !== RENDER_KIND.BACKDROP_BLUR && isTexturedRenderKind(tKind)) {
+              lastTexturedIdx = t;
+              break;
+            }
+          }
+        }
+        let i = 0;
+        while (i < n) {
+          let runPage = -1;
+          let j = i;
+          while (j < n) {
+            const jBase = (first + j) * INSTANCE_STRIDE_FLOATS;
+            const jKind = Math.round(uploadData[jBase + PARAMS_OFFSET]);
+            if (skipBackdrop && jKind === RENDER_KIND.BACKDROP_BLUR) break;
+            if (!skipBackdrop && jKind === RENDER_KIND.BACKDROP_BLUR) {
+              // Trailing tail only (past the last textured instance): the
+              // backdrop page sets/breaks the run so it resolves its own
+              // page instead of sampling the previous run's texture.
+              if (j > lastTexturedIdx) {
+                const jPage = Math.round(uploadData[jBase + PARAMS_OFFSET + 1]);
+                if (runPage >= 0 && jPage !== runPage) break;
+                runPage = jPage;
+              } else if (runPage >= 0) {
+                const jPage = Math.round(uploadData[jBase + PARAMS_OFFSET + 1]);
+                if (jPage !== runPage) break;
+              }
+            } else if (isTexturedRenderKind(jKind) && jKind !== RENDER_KIND.BACKDROP_BLUR) {
+              const jPage = Math.round(uploadData[jBase + PARAMS_OFFSET + 1]);
+              if (runPage >= 0 && jPage !== runPage) break;
+              runPage = jPage;
+            }
+            j += 1;
+          }
+          if (j === i) {
+            // Skipped backdrop instance between runs (or a page-break at the
+            // run start, which the next pass handles): advance past it.
+            i += 1;
+            continue;
+          }
+          const runLen = j - i;
+          // A run whose page was established only by foreign backdrop
+          // instances (no textured kind) still needs its page resolved:
+          // runScan reports no textured page, so _resolveBatchTexture falls
+          // back to the backdrop page. Default-program runs never reach here
+          // with a backdrop-only page (skipBackdrop breaks runs instead).
+          if (runPage >= 0) {
+            const runScan = this._scanBatchInstances(uploadData, first + i, runLen);
+            const runInfo = this._resolveBatchTexture(b, runScan, textures, !skipBackdrop && runScan.backdropCount > 0);
+            if (runInfo.missing) {
+              this._stats.missingTextures += 1;
+              if (this._missingTexturePolicy === 'skip') {
+                this._stats.skippedBatches += 1;
+                i = j;
+                continue;
+              }
+              throwMissingTexture(runInfo.page);
+            }
+            if (runInfo.handle) this._bindMainTexture(runInfo.handle);
+          }
+          this._trackInstanceClips(uploadData, first + i, runLen);
+          this._bindInstanceAttribOffsets(first + i);
+          gl.drawArraysInstanced(gl.TRIANGLE_STRIP, 0, 4, runLen);
+          this._stats.drawCalls += 1;
+          this._stats.instanceCount += runLen;
+          i = j;
+        }
+      } else {
+        // One draw per non-backdrop run; clip tracking covers only drawn instances.
+        let runStart = -1;
+        for (let i = 0; i <= n; i += 1) {
+          const isBackdrop = i < n && this._isBackdropInstance(uploadData, first + i);
+          if (!isBackdrop && runStart < 0 && i < n) runStart = i;
+          if ((isBackdrop || i === n) && runStart >= 0) {
+            const runCount = i - runStart;
+            this._trackInstanceClips(uploadData, first + runStart, runCount);
+            this._bindInstanceAttribOffsets(first + runStart);
+            gl.drawArraysInstanced(gl.TRIANGLE_STRIP, 0, 4, runCount);
+            this._stats.drawCalls += 1;
+            this._stats.instanceCount += runCount;
+            runStart = -1;
+          }
+        }
+      }
     }
 
     if (this._scissorOn && gl.SCISSOR_TEST !== undefined) {
@@ -1217,6 +1477,8 @@ export class WebGL2InstancedRenderer {
     v.frameIndex = s.frameIndex;
     v.missingTextures = s.missingTextures;
     v.skippedBatches = s.skippedBatches;
+    v.skippedInstances = s.skippedInstances;
+    v.splitBatches = s.splitBatches || 0;
   }
 
   endFrame() {

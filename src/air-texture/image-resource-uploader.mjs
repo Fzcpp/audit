@@ -1,0 +1,851 @@
+// Image resource uploader: mirrors decoded images from a vnode doc's
+// image cache into RGBA8 textures and publishes a render-plan compatible
+// resourceMap. Pure JS, host-agnostic: GL work goes through the injected
+// texture manager (or a manager built from the injected gl), and doc
+// access goes through duck-typed getDecodedImage / getDecodedImageFor /
+// imageCache / onDirtyBatch hooks. No host globals are touched.
+//
+// Decoded entries are normalized the same way air-vnode normalizes them
+// ({ image, width, height, src } with width/height falling back to
+// naturalWidth/naturalHeight; the entry itself is the upload source when it
+// carries no explicit image/source handle). Each src is uploaded once and
+// pinned to a reserved texture page (IMAGE_PAGE_BASE 65536+ by default, the
+// same page-id space as air-assembly image resources, clear of glyph atlas
+// pages which start at 0; override with options.startPage). The exposed
+// resourceMap is a live Map: src -> { image, width, height, naturalWidth,
+// naturalHeight, src, textureRef, page, resourceId }, where textureRef and
+// page are the reserved page id, so air-runtime render-plan's resource
+// resolver emits texture quads carrying that page. Entries are frozen
+// snapshots: a re-upload replaces the published object, it never mutates one
+// a frame may already hold.
+//
+// Change detection: an upload is skipped while the doc cache entry for a src
+// is identical in identity (same entry object, same image handle, same
+// dimensions, same version). Swapping the cached entry, replacing its image
+// handle, changing dimensions, or bumping an explicit version field forces a
+// re-upload: the old texture is released and a fresh one takes the same page.
+// Pixel data entries (typed-array data) are instead re-uploaded in place via
+// updateSubTexture when the manager supports it, so the page keeps its
+// identity and no texture is churned. Missing or non-positive dimensions
+// fail closed: nothing is uploaded, and any previously published entry for
+// the src is unpublished (its texture released) so no stale quad can draw;
+// the failure is recorded per src (see getError(src)).
+//
+// Reserved pages come from a reuse pool: allocation is lowest-free from
+// startPage (a released page is handed to the next upload) instead of a
+// monotonic counter, so page ids stay bounded by the live entry count under
+// churn instead of growing for the uploader's whole lifetime. Replacing an
+// entry's texture keeps its page. releasePage(page) (alias
+// releaseImageTexture(page)) is the page-id counterpart of release(src): it
+// frees the owning entry's texture and returns the page to the pool. A
+// non-integer or below-startPage page fails closed with
+// ERR_AIR_TEXTURE_IMAGE_UNKNOWN_PAGE; a valid but currently unowned page is
+// an idempotent no-op returning false. After dispose(), releasePage keeps
+// the same shape-based contract: a malformed token fails closed with
+// ERR_AIR_TEXTURE_IMAGE_DISPOSED while a valid-shaped token returns false.
+// updateImageTexture(page[, decoded]) re-uploads the decoded image for the
+// src owning the page in place (same page; same texture when the manager
+// supports updateSubTexture and the dimensions match) and fails closed
+// with the same code for unknown pages. An explicit updateImageTexture
+// call always re-uploads: it bypasses the fingerprint short-circuit, so
+// pixel bytes redrawn in place on the same entry object (identical refs,
+// same dimensions, no version bump) still reach the texture. With no
+// decoded override, an explicit entry re-uploads its retained last decoded
+// input and is never replaced by the doc cache nor unpublished; a
+// doc-sourced entry resolves through the doc cache and fails closed with
+// ERR_AIR_TEXTURE_IMAGE_MISSING when the doc no longer resolves it.
+//
+// Entry lifecycle is explicit: the uploader never evicts on its own. Callers
+// release with release(src) / releaseAll() / dispose(), or prune entries
+// whose src left the doc cache with syncFromDoc(). syncFromDoc only prunes
+// doc-sourced entries (those uploaded from the doc cache/getters); explicit
+// uploads (upload(src, decoded) or an img carrying its own _decodedImage)
+// survive unrelated dirty batches and stay until released. An img counts as
+// doc-sourced when the doc resolves an entry for its src (the vnode loader
+// and cache-hit paths store the cache entry itself on img._decodedImage, so
+// those imgs prune like upload(src)); a node-local _decodedImage with no doc
+// entry for the src is explicit. syncFromDoc never overwrites an existing
+// explicit entry for a cached src. maxEntries only
+// caps the number of live entries; an upload that would exceed it fails
+// closed with ERR_AIR_TEXTURE_IMAGE_CAP and leaves existing entries
+// untouched. When the doc exposes onDirtyBatch(cb), the uploader subscribes
+// once and re-syncs on every delivered batch (newly decoded images appear
+// without a manual sync); unsubscribe() detaches, and dispose() releases
+// everything and unsubscribes.
+
+import { createTextureManager } from './texture-manager.mjs';
+
+const DEFAULT_IMAGE_PAGE_BASE = 0x10000;
+const DEFAULT_MAX_ENTRIES = 256;
+
+function isObjectLike(value) {
+  return value !== null && (typeof value === 'object' || typeof value === 'function');
+}
+
+function structuredError(Ctor, code, message, details) {
+  const err = new Ctor(message);
+  err.code = code;
+  if (details) Object.assign(err, details);
+  return err;
+}
+
+function positiveIntOrNull(value) {
+  const numeric = Number(value);
+  if (!Number.isInteger(numeric) || numeric <= 0) return null;
+  return numeric;
+}
+
+function binaryBytes(value) {
+  if (value instanceof Uint8Array || value instanceof Uint8ClampedArray) return value;
+  if (value instanceof ArrayBuffer) return new Uint8Array(value);
+  // Other typed-array views (Float32Array, Uint16Array, DataView, ...) are
+  // passed through unchanged so the texture manager applies its own
+  // data-type validation (ERR_AIR_TEXTURE_DATA_TYPE for non-Uint8 views in
+  // rgba8) instead of the uploader silently reinterpreting their raw
+  // backing bytes as pixel data.
+  if (ArrayBuffer.isView(value)) return value;
+  return null;
+}
+
+function normalizeDecoded(src, decoded) {
+  if (!isObjectLike(decoded)) return null;
+  const width = positiveIntOrNull(
+    decoded.width !== undefined && decoded.width !== null ? decoded.width : decoded.naturalWidth,
+  );
+  const height = positiveIntOrNull(
+    decoded.height !== undefined && decoded.height !== null ? decoded.height : decoded.naturalHeight,
+  );
+  if (width === null || height === null) return null;
+  const image = decoded.image !== undefined && decoded.image !== null
+    ? decoded.image
+    : (decoded.source !== undefined && decoded.source !== null ? decoded.source : decoded);
+  const rawData = decoded.data !== undefined && decoded.data !== null ? decoded.data : null;
+  // Non-binary pixel data (plain arrays, strings, numbers) is passed through
+  // unchanged so the texture manager rejects it with
+  // ERR_AIR_TEXTURE_DATA_TYPE instead of the value being dropped to null and
+  // the descriptor itself being uploaded as an image source handle.
+  const data = rawData !== null ? (binaryBytes(rawData) ?? rawData) : null;
+  return { image, data, rawData, width, height };
+}
+
+/**
+ * Create an image resource uploader over a vnode doc's decoded image cache.
+ *
+ * @param {object} options
+ * @param {object} [options.textureManager] createTextureManager instance; when
+ *   omitted, one is built lazily from `options.gl` on the first upload.
+ * @param {object} [options.gl] WebGL2 context used to build the texture manager
+ *   when `textureManager` is not supplied.
+ * @param {object} [options.doc] vnode doc exposing getDecodedImage(src),
+ *   getDecodedImageFor(img), an imageCache Map (or _imageCache), and optionally
+ *   onDirtyBatch(cb). May be attached later via attachDoc().
+ * @param {number} [options.startPage] first reserved texture page id
+ *   (default 65536, the air-assembly image page space). Alias: imagePageBase.
+ * @param {number} [options.maxEntries] cap on live entries (default 256).
+ * @param {string} [options.filter] texture filter 'linear' (default) or 'nearest'.
+ * @param {string} [options.wrap] texture wrap 'clamp' (default) or 'repeat'.
+ * @returns {object} uploader facade
+ */
+export function createImageResourceUploader(options = {}) {
+  if (!isObjectLike(options)) {
+    throw new TypeError('createImageResourceUploader: options must be an object');
+  }
+
+  const startPageRaw = options.startPage !== undefined && options.startPage !== null
+    ? options.startPage
+    : (options.imagePageBase !== undefined && options.imagePageBase !== null
+      ? options.imagePageBase
+      : DEFAULT_IMAGE_PAGE_BASE);
+  const startPage = Number(startPageRaw);
+  if (!Number.isInteger(startPage) || startPage < 0) {
+    throw new RangeError(`createImageResourceUploader: startPage must be a non-negative integer, got ${String(startPageRaw)}`);
+  }
+
+  const maxEntriesRaw = options.maxEntries !== undefined && options.maxEntries !== null
+    ? options.maxEntries
+    : DEFAULT_MAX_ENTRIES;
+  const maxEntries = Number(maxEntriesRaw);
+  if (!Number.isInteger(maxEntries) || maxEntries <= 0) {
+    throw new RangeError(`createImageResourceUploader: maxEntries must be a positive integer, got ${String(maxEntriesRaw)}`);
+  }
+
+  const filter = options.filter === undefined || options.filter === null
+    ? 'linear'
+    : String(options.filter).toLowerCase();
+  if (filter !== 'linear' && filter !== 'nearest') {
+    throw new RangeError(`createImageResourceUploader: unsupported filter "${String(options.filter)}" (expected linear or nearest)`);
+  }
+  const wrap = options.wrap === undefined || options.wrap === null
+    ? 'clamp'
+    : String(options.wrap).toLowerCase();
+  if (wrap !== 'clamp' && wrap !== 'repeat') {
+    throw new RangeError(`createImageResourceUploader: unsupported wrap "${String(options.wrap)}" (expected clamp or repeat)`);
+  }
+
+  let textureManager = options.textureManager !== undefined && options.textureManager !== null
+    ? options.textureManager
+    : null;
+  if (textureManager !== null && (typeof textureManager.createTexture !== 'function')) {
+    throw new TypeError('createImageResourceUploader: options.textureManager must provide createTexture');
+  }
+  const gl = options.gl !== undefined && options.gl !== null ? options.gl : null;
+
+  const entries = new Map();
+  const errors = new Map();
+  const resourceMap = new Map();
+  let generation = 0;
+  let disposed = false;
+  let doc = null;
+  let unsubscribeDirty = null;
+
+  function ensureTextureManager() {
+    if (textureManager) return textureManager;
+    if (!gl) {
+      throw structuredError(
+        TypeError,
+        'ERR_AIR_TEXTURE_IMAGE_NO_MANAGER',
+        'createImageResourceUploader: textureManager or gl is required to upload images',
+      );
+    }
+    textureManager = createTextureManager({ gl });
+    return textureManager;
+  }
+
+  function releaseTex(texId) {
+    if (texId === undefined || texId === null) return;
+    if (textureManager && typeof textureManager.release === 'function') {
+      try {
+        textureManager.release(texId);
+      } catch (_releaseError) {
+        // Best-effort release; the entry is dropped regardless.
+      }
+    }
+  }
+
+  function fingerprintOf(rawEntry, normalized) {
+    return {
+      entryRef: rawEntry,
+      imageRef: normalized.image,
+      dataRef: normalized.rawData,
+      width: normalized.width,
+      height: normalized.height,
+      version: isObjectLike(rawEntry) ? rawEntry.version : undefined,
+    };
+  }
+
+  function fingerprintEqual(a, b) {
+    return a.entryRef === b.entryRef
+      && Object.is(a.imageRef, b.imageRef)
+      && Object.is(a.dataRef, b.dataRef)
+      && Object.is(a.version, b.version)
+      && a.width === b.width
+      && a.height === b.height;
+  }
+
+  // Lowest-free page allocation from startPage over the live entry pages.
+  // entries.size is capped by maxEntries, so the worst case is a bounded
+  // maxEntries scan per allocation (no unbounded growth under churn).
+  function allocatePage() {
+    const used = new Set();
+    for (const candidate of entries.values()) used.add(candidate.page);
+    let page = startPage;
+    while (used.has(page)) page += 1;
+    return page;
+  }
+
+  function entryByPage(page) {
+    // Linear scan over live entries (bounded by maxEntries); pages are unique.
+    for (const candidate of entries.values()) {
+      if (candidate.page === page) return candidate;
+    }
+    return null;
+  }
+
+  function unknownPageError(page) {
+    return structuredError(
+      RangeError,
+      'ERR_AIR_TEXTURE_IMAGE_UNKNOWN_PAGE',
+      `createImageResourceUploader: image page ${String(page)} is not a reserved page owned by this uploader (startPage ${startPage})`,
+      { page, startPage },
+    );
+  }
+
+  function requireOwnedPage(page, operation) {
+    if (!Number.isInteger(page) || page < startPage) {
+      throw unknownPageError(page);
+    }
+    const entry = entryByPage(page);
+    if (entry) return entry;
+    if (operation === 'updateImageTexture') {
+      throw unknownPageError(page);
+    }
+    return null;
+  }
+
+  function publish(entry) {
+    entry.resource = Object.freeze({
+      image: entry.image,
+      width: entry.width,
+      height: entry.height,
+      naturalWidth: entry.width,
+      naturalHeight: entry.height,
+      src: entry.src,
+      textureRef: entry.page,
+      page: entry.page,
+      resourceId: entry.src,
+    });
+    resourceMap.set(entry.src, entry.resource);
+  }
+
+  function unpublish(entry) {
+    if (resourceMap.get(entry.src) === entry.resource) {
+      resourceMap.delete(entry.src);
+    }
+  }
+
+  function dropEntry(entry) {
+    releaseTex(entry.texId);
+    entry.texId = null;
+    unpublish(entry);
+    entries.delete(entry.src);
+  }
+
+  function recordError(src, err) {
+    errors.set(src, err);
+    return err;
+  }
+
+  function invalidDimsError(src, decoded) {
+    const width = isObjectLike(decoded) ? decoded.width : undefined;
+    const height = isObjectLike(decoded) ? decoded.height : undefined;
+    return structuredError(
+      RangeError,
+      'ERR_AIR_TEXTURE_IMAGE_DIMS',
+      `createImageResourceUploader: decoded image for src "${src}" has invalid dimensions ${String(width)}x${String(height)}`,
+      { src, width, height },
+    );
+  }
+
+  function failClosed(entry) {
+    if (!entry) return;
+    dropEntry(entry);
+  }
+
+  function missingDecodedError(src) {
+    return structuredError(
+      Error,
+      'ERR_AIR_TEXTURE_IMAGE_MISSING',
+      `createImageResourceUploader: no decoded image for src "${src}" in the doc image cache`,
+      { src },
+    );
+  }
+
+  function uploadEntry(src, rawEntry, manager, sourceOrigin, opts) {
+    const normalized = normalizeDecoded(src, rawEntry);
+    if (!normalized) {
+      failClosed(entries.get(src));
+      throw recordError(src, invalidDimsError(src, rawEntry));
+    }
+    const fingerprint = fingerprintOf(rawEntry, normalized);
+    const existing = entries.get(src);
+
+    // Force re-upload (explicit updateImageTexture) bypasses the fingerprint
+    // short-circuit: pixel bytes redrawn in place on the same entry object
+    // share the fingerprint with the last upload, and only an explicit
+    // refresh request can tell them apart from an unchanged upload.
+    if (existing && !(opts && opts.force) && fingerprintEqual(existing.fingerprint, fingerprint)) {
+      existing.pinnedExplicit = sourceOrigin === 'explicit';
+      existing.fromDoc = sourceOrigin === 'doc';
+      errors.delete(src);
+      return existing.resource;
+    }
+
+    const isPixelData = normalized.data !== null;
+    const canUpdateInPlace = existing
+      && isPixelData
+      && existing.width === normalized.width
+      && existing.height === normalized.height
+      && typeof manager.updateSubTexture === 'function';
+    if (canUpdateInPlace) {
+      try {
+        manager.updateSubTexture(existing.texId, {
+          x: 0,
+          y: 0,
+          width: normalized.width,
+          height: normalized.height,
+          data: normalized.data,
+        });
+      } catch (err) {
+        throw recordError(src, err);
+      }
+      existing.fingerprint = fingerprint;
+      existing.image = normalized.image;
+      existing.lastDecoded = rawEntry;
+      existing.pinnedExplicit = sourceOrigin === 'explicit';
+      existing.fromDoc = sourceOrigin === 'doc';
+      errors.delete(src);
+      publish(existing);
+      return existing.resource;
+    }
+
+    if (!existing && entries.size >= maxEntries) {
+      throw recordError(src, structuredError(
+        RangeError,
+        'ERR_AIR_TEXTURE_IMAGE_CAP',
+        `createImageResourceUploader: maxEntries ${maxEntries} reached; cannot upload new src "${src}"`,
+        { src, maxEntries },
+      ));
+    }
+
+    const createOptions = {
+      width: normalized.width,
+      height: normalized.height,
+      format: 'rgba8',
+      filter,
+      wrap,
+    };
+    if (isPixelData) createOptions.data = normalized.data;
+    else createOptions.source = normalized.image;
+
+    let texId;
+    try {
+      texId = manager.createTexture(createOptions);
+    } catch (err) {
+      throw recordError(src, err);
+    }
+
+    if (existing) {
+      unpublish(existing);
+      releaseTex(existing.texId);
+      existing.texId = texId;
+      existing.width = normalized.width;
+      existing.height = normalized.height;
+      existing.image = normalized.image;
+      existing.fingerprint = fingerprint;
+      existing.lastDecoded = rawEntry;
+      existing.generation = generation;
+      existing.pinnedExplicit = sourceOrigin === 'explicit';
+      existing.fromDoc = sourceOrigin === 'doc';
+      errors.delete(src);
+      publish(existing);
+      return existing.resource;
+    }
+
+    const entry = {
+      src,
+      page: allocatePage(),
+      texId,
+      width: normalized.width,
+      height: normalized.height,
+      image: normalized.image,
+      fingerprint,
+      lastDecoded: rawEntry,
+      generation,
+      fromDoc: sourceOrigin === 'doc',
+      pinnedExplicit: sourceOrigin === 'explicit',
+      resource: null,
+    };
+    entries.set(src, entry);
+    errors.delete(src);
+    publish(entry);
+    return entry.resource;
+  }
+
+  function decodedForImg(img) {
+    if (!isObjectLike(img)) return null;
+    // Resolve the doc's own entry for this img's src first: whenever the doc
+    // resolves an entry for the src, that entry is the upload source, even
+    // if img._decodedImage still holds superseded bytes (real
+    // getDecodedImageFor echoes _decodedImage first, so its result must not
+    // outrank the cache entry for the src). With no doc attached, a
+    // node-local _decodedImage is the only source and counts as explicit.
+    const src = srcOfImg(img);
+    if (doc && src) {
+      const fromDoc = decodeFromDoc(src);
+      if (fromDoc) return fromDoc;
+    }
+    if (img._decodedImage) return img._decodedImage;
+    if (doc && typeof doc.getDecodedImageFor === 'function') {
+      const decoded = doc.getDecodedImageFor(img);
+      if (decoded) return decoded;
+    }
+    return null;
+  }
+
+  function srcOfImg(img) {
+    if (!isObjectLike(img)) return null;
+    if (typeof img.getAttribute === 'function') {
+      const value = img.getAttribute('src');
+      if (value !== undefined && value !== null && value !== '') return String(value);
+    }
+    const attrs = img._attrs;
+    if (attrs && typeof attrs.get === 'function') {
+      const value = attrs.get('src');
+      if (value !== undefined && value !== null && value !== '') return String(value);
+    }
+    if (typeof img.src === 'string' && img.src !== '') return img.src;
+    return null;
+  }
+
+  function decodeFromDoc(src) {
+    if (!doc) return null;
+    if (typeof doc.getDecodedImage === 'function') {
+      const decoded = doc.getDecodedImage(src);
+      if (decoded) return decoded;
+    }
+    const cache = doc.imageCache !== undefined && doc.imageCache !== null ? doc.imageCache : doc._imageCache;
+    if (cache && typeof cache.get === 'function') {
+      const decoded = cache.get(src);
+      if (decoded) return decoded;
+    }
+    return null;
+  }
+
+  function cacheSrcs() {
+    if (!doc) return [];
+    const cache = doc.imageCache !== undefined && doc.imageCache !== null ? doc.imageCache : doc._imageCache;
+    if (!cache || typeof cache.keys !== 'function') return [];
+    return Array.from(cache.keys()).map((key) => String(key));
+  }
+
+  function assertAlive(operation) {
+    if (disposed) {
+      throw structuredError(
+        Error,
+        'ERR_AIR_TEXTURE_IMAGE_DISPOSED',
+        `createImageResourceUploader.${operation}: uploader has been disposed`,
+      );
+    }
+  }
+
+  function resolveDecodedInput(srcOrImg, decodedOverride) {
+    if (decodedOverride !== undefined && decodedOverride !== null) {
+      if (typeof srcOrImg === 'string') {
+        return { src: srcOrImg, decoded: decodedOverride, origin: 'explicit' };
+      }
+      const derived = srcOfImg(srcOrImg)
+        || (isObjectLike(decodedOverride) && decodedOverride.src != null ? String(decodedOverride.src) : '');
+      return { src: derived, decoded: decodedOverride, origin: 'explicit' };
+    }
+    if (typeof srcOrImg === 'string') {
+      const src = srcOrImg;
+      return { src, decoded: decodeFromDoc(src), origin: 'doc' };
+    }
+    const img = srcOrImg;
+    // Classify by the doc cache, not by node-local bytes: whenever the doc
+    // resolves an entry for the img src, that entry is the upload source
+    // with origin 'doc' (fromDoc true, refreshable by syncFromDoc and
+    // prunable after cache eviction), even if img._decodedImage still holds
+    // superseded bytes. Real getDecodedImageFor echoes _decodedImage first,
+    // so it must never outrank the cache entry for the src. Only when the
+    // doc resolves nothing for the src does a node-local _decodedImage count
+    // as an explicit upload; the getDecodedImageFor fallback below covers
+    // docs that resolve by node rather than by src.
+    if (doc) {
+      const srcOfNode = srcOfImg(img);
+      const docEntry = srcOfNode ? decodeFromDoc(srcOfNode) : null;
+      if (docEntry) {
+        return { src: srcOfNode, decoded: docEntry, origin: 'doc' };
+      }
+      if (isObjectLike(img) && img._decodedImage) {
+        const decoded = img._decodedImage;
+        const src = srcOfNode || (isObjectLike(decoded) && decoded.src != null ? String(decoded.src) : '');
+        return { src, decoded, origin: 'explicit' };
+      }
+      if (typeof doc.getDecodedImageFor === 'function') {
+        const decoded = doc.getDecodedImageFor(img);
+        if (decoded) {
+          const src = srcOfNode || (isObjectLike(decoded) && decoded.src != null ? String(decoded.src) : '');
+          return { src, decoded, origin: 'doc' };
+        }
+      }
+      return {
+        src: srcOfNode,
+        decoded: null,
+        origin: 'doc',
+      };
+    }
+    const decoded = decodedForImg(img);
+    const src = srcOfImg(img) || (isObjectLike(decoded) && decoded.src != null ? String(decoded.src) : '');
+    return { src, decoded, origin: 'explicit' };
+  }
+
+  function subscribeToDoc() {
+    unsubscribeDirty = null;
+    if (!doc || typeof doc.onDirtyBatch !== 'function') return;
+    try {
+      const off = doc.onDirtyBatch(() => {
+        if (disposed) return;
+        try {
+          api.syncFromDoc();
+        } catch (_syncError) {
+          // Dirty-driven sync is best-effort; explicit sync/upload surfaces errors.
+        }
+      });
+      unsubscribeDirty = typeof off === 'function' ? off : null;
+    } catch (_subscribeError) {
+      unsubscribeDirty = null;
+    }
+  }
+
+  function detachFromDoc() {
+    generation += 1;
+    if (unsubscribeDirty) {
+      try {
+        unsubscribeDirty();
+      } catch (_unsubscribeError) {
+        // Unsubscribe is best-effort.
+      }
+      unsubscribeDirty = null;
+    }
+  }
+
+  const api = {
+    resourceMap,
+
+    upload(srcOrImg, decodedOverride) {
+      assertAlive('upload');
+      const resolved = resolveDecodedInput(srcOrImg, decodedOverride);
+      const src = resolved.src;
+      const decoded = resolved.decoded;
+      if (!src) {
+        throw recordError(src, structuredError(
+          TypeError,
+          'ERR_AIR_TEXTURE_IMAGE_SRC',
+          'createImageResourceUploader.upload: src must be a non-empty string (or an img node with a src)',
+          { src },
+        ));
+      }
+      if (!decoded) {
+        // Fail closed: a missing doc entry must not leave a stale published
+        // texture serving render-plan quads for this src.
+        failClosed(entries.get(src));
+        throw recordError(src, missingDecodedError(src));
+      }
+      const manager = ensureTextureManager();
+      return uploadEntry(src, decoded, manager, resolved.origin);
+    },
+
+    register(srcOrImg, decodedOverride) {
+      return api.upload(srcOrImg, decodedOverride);
+    },
+
+    uploadFor(img) {
+      assertAlive('uploadFor');
+      if (!isObjectLike(img)) {
+        throw new TypeError('createImageResourceUploader.uploadFor: img node is required');
+      }
+      return api.upload(img);
+    },
+
+    syncFromDoc() {
+      assertAlive('syncFromDoc');
+      const srcs = cacheSrcs();
+      if (srcs.length > 0) ensureTextureManager();
+      const live = new Set(srcs);
+      const uploaded = [];
+      for (const entry of Array.from(entries.values())) {
+        if (!entry.fromDoc) continue;
+        const stillThere = live.has(entry.src) || (doc !== null && decodeFromDoc(entry.src) !== null);
+        if (!stillThere) dropEntry(entry);
+      }
+      for (const src of srcs) {
+        const existingForSrc = entries.get(src);
+        if (existingForSrc && !existingForSrc.fromDoc) {
+          // Explicitly pinned entry for a cached src (upload(src, decoded)
+          // override or a node-local _decodedImage upload): syncFromDoc must
+          // not clobber it with the cache version or flip it to doc-sourced.
+          continue;
+        }
+        const decoded = decodeFromDoc(src);
+        if (!decoded) {
+          // Cached src whose value turned falsy (key still enumerated):
+          // fail closed so no stale texture stays published for it.
+          failClosed(entries.get(src));
+          recordError(src, missingDecodedError(src));
+          continue;
+        }
+        try {
+          const manager = ensureTextureManager();
+          const resource = uploadEntry(src, decoded, manager, 'doc');
+          uploaded.push(resource.src);
+        } catch (_entryError) {
+          // Fail-closed per entry: the error is recorded under the src and
+          // sync continues with the remaining cached images.
+        }
+      }
+      return uploaded;
+    },
+
+    release(src) {
+      const key = src === undefined || src === null ? '' : String(src);
+      const entry = entries.get(key);
+      if (!entry) return false;
+      dropEntry(entry);
+      errors.delete(key);
+      return true;
+    },
+
+    releasePage(page) {
+      if (disposed && (!Number.isInteger(page) || page < startPage)) {
+        // Post-dispose shape errors report the disposed state like the other
+        // mutating APIs; a valid-shaped token below is an idempotent false.
+        assertAlive('releasePage');
+      }
+      const entry = requireOwnedPage(page, 'releasePage');
+      if (!entry) return false;
+      dropEntry(entry);
+      errors.delete(entry.src);
+      return true;
+    },
+
+    releaseImageTexture(page) {
+      return api.releasePage(page);
+    },
+
+    updateImageTexture(page, decodedOverride) {
+      assertAlive('updateImageTexture');
+      const entry = requireOwnedPage(page, 'updateImageTexture');
+      const src = entry.src;
+      let decoded = decodedOverride !== undefined && decodedOverride !== null ? decodedOverride : null;
+      if (!decoded) {
+        if (entry.fromDoc) {
+          // Doc-sourced entries refresh from the doc cache; a doc that no
+          // longer resolves the src fails closed below, mirroring upload().
+          decoded = decodeFromDoc(src);
+        } else {
+          // Explicit entries retain their last decoded input, so a
+          // no-override refresh re-uploads the owner's own image: the doc
+          // cache never clobbers it and a missing doc entry never unpublishes
+          // a still-valid texture.
+          decoded = entry.lastDecoded !== undefined && entry.lastDecoded !== null ? entry.lastDecoded : null;
+        }
+      }
+      if (!decoded) {
+        // Mirror upload(): a missing decoded image fails closed so no stale
+        // texture stays published for the page's src.
+        failClosed(entries.get(src));
+        throw recordError(src, missingDecodedError(src));
+      }
+      const manager = ensureTextureManager();
+      // Force: an explicit update must re-upload even when the fingerprint is
+      // unchanged, so bytes redrawn in place on the same entry object (same
+      // refs and dimensions, no version bump) reach the texture.
+      return uploadEntry(src, decoded, manager, entry.fromDoc ? 'doc' : 'explicit', { force: true });
+    },
+
+    releaseAll() {
+      for (const entry of Array.from(entries.values())) dropEntry(entry);
+      errors.clear();
+      return { released: true };
+    },
+
+    dispose() {
+      if (disposed) return { disposed: true, alreadyDisposed: true };
+      disposed = true;
+      detachFromDoc();
+      for (const entry of Array.from(entries.values())) dropEntry(entry);
+      errors.clear();
+      return { disposed: true, alreadyDisposed: false };
+    },
+
+    attachDoc(nextDoc) {
+      assertAlive('attachDoc');
+      detachFromDoc();
+      doc = nextDoc !== undefined && nextDoc !== null ? nextDoc : null;
+      subscribeToDoc();
+      return doc;
+    },
+
+    unsubscribe() {
+      if (unsubscribeDirty) {
+        try {
+          unsubscribeDirty();
+        } catch (_unsubscribeError) {
+          // Unsubscribe is best-effort.
+        }
+        unsubscribeDirty = null;
+      }
+      return { unsubscribed: true };
+    },
+
+    detachDoc() {
+      detachFromDoc();
+      doc = null;
+      return null;
+    },
+
+    get(src) {
+      const key = src === undefined || src === null ? '' : String(src);
+      const entry = entries.get(key);
+      return entry ? entry.resource : undefined;
+    },
+
+    getEntry(src) {
+      const key = src === undefined || src === null ? '' : String(src);
+      const entry = entries.get(key);
+      if (!entry) return undefined;
+      return {
+        src: entry.src,
+        page: entry.page,
+        texId: entry.texId,
+        width: entry.width,
+        height: entry.height,
+        generation: entry.generation,
+      };
+    },
+
+    getTextureHandle(srcOrPage) {
+      let entry = null;
+      if (typeof srcOrPage === 'number') {
+        for (const candidate of entries.values()) {
+          if (candidate.page === srcOrPage) {
+            entry = candidate;
+            break;
+          }
+        }
+      } else if (srcOrPage !== undefined && srcOrPage !== null) {
+        entry = entries.get(String(srcOrPage)) || null;
+      }
+      if (!entry) return null;
+      if (!textureManager || typeof textureManager.getTextureHandle !== 'function') return null;
+      try {
+        return textureManager.getTextureHandle(entry.texId);
+      } catch (_handleError) {
+        return null;
+      }
+    },
+
+    getError(src) {
+      const key = src === undefined || src === null ? '' : String(src);
+      return errors.get(key);
+    },
+
+    has(src) {
+      const key = src === undefined || src === null ? '' : String(src);
+      return entries.has(key);
+    },
+
+    getStats() {
+      return {
+        entries: entries.size,
+        pages: Array.from(entries.values()).map((entry) => entry.page).sort((a, b) => a - b),
+        startPage,
+        maxEntries,
+        errors: errors.size,
+        disposed,
+      };
+    },
+  };
+
+  if (options.doc !== undefined && options.doc !== null) {
+    doc = options.doc;
+    subscribeToDoc();
+  }
+
+  return api;
+}
+
+export const IMAGE_PAGE_BASE = DEFAULT_IMAGE_PAGE_BASE;
+
+export default createImageResourceUploader;

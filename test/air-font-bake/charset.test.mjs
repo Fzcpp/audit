@@ -213,6 +213,28 @@ test('normalizeCharset sorts, dedupes and drops non-scalar inputs', () => {
   assert.deepEqual(charsetFromCodePoints([86, 65, 86]), { codePoints: [65, 86], chars: 'AV' });
 });
 
+test('normalizeCharset tolerates cyclic container references without stack overflow (M589 G2)', () => {
+  const cyclicArray = [65, 0x4e2d];
+  cyclicArray.push(cyclicArray);
+  assert.deepEqual(normalizeCharset(cyclicArray), [65, 0x4e2d]);
+
+  const cyclicObject = { codePoints: [66, 86] };
+  cyclicObject.codePoints.push(cyclicObject);
+  assert.deepEqual(normalizeCharset(cyclicObject), [66, 86]);
+
+  const cyclicChars = { chars: ['AB'] };
+  cyclicChars.chars.push(cyclicChars);
+  assert.deepEqual(normalizeCharset([cyclicChars]), [65, 66]);
+
+  const shared = [67, 68];
+  assert.deepEqual(normalizeCharset([shared, shared]), [67, 68]);
+  assert.deepEqual(normalizeCharset([shared, { codePoints: shared }]), [67, 68]);
+
+  let nested = [0x6587];
+  for (let i = 0; i < 200; i += 1) nested = [nested];
+  assert.deepEqual(normalizeCharset(nested), [0x6587]);
+});
+
 test('unionCharsets merges charsets, code point arrays and strings deterministically', () => {
   const union = unionCharsets([
     [0x4e2d, 65, 65],

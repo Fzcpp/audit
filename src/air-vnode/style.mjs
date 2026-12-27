@@ -7,11 +7,28 @@
 import { toCamelStyleProp, toKebabStyleProp } from './helpers.mjs';
 
 function normalizePriority(p) {
-  return p === 'important' ? 'important' : '';
+  return String(p == null ? '' : p).trim().toLowerCase() === 'important' ? 'important' : '';
+}
+/** 按顶层 `;` 切分 cssText（括号与引号内的 `;` 不切，如 `url(data:...;base64,...)`）。 */
+function splitTopLevelSemicolons(text) {
+  const out = [];
+  let depth = 0; let quote = null; let cur = '';
+  for (let i = 0; i < text.length; i++) {
+    const c = text[i];
+    if (c === '\\' && i + 1 < text.length) { cur += c + text[i + 1]; i++; continue; }
+    if (quote) { cur += c; if (c === quote) quote = null; continue; }
+    if (c === '"' || c === "'") { quote = c; cur += c; continue; }
+    if (c === '(') depth++;
+    else if (c === ')' && depth > 0) depth--;
+    if (c === ';' && depth === 0) { out.push(cur); cur = ''; continue; }
+    cur += c;
+  }
+  out.push(cur);
+  return out;
 }
 function parseCssText(text) {
   const out = [];
-  for (const chunk of String(text == null ? '' : text).split(';')) {
+  for (const chunk of splitTopLevelSemicolons(String(text == null ? '' : text))) {
     const t = chunk.trim();
     if (!t) continue;
     const idx = t.indexOf(':');

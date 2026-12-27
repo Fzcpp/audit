@@ -14,5 +14,6 @@ export {
   BRIDGE_INPUT_TYPES,
 } from './bridge.mjs';
 export * from './geometry.mjs';
+export * from './transform.mjs';
 export * from './hit-test.mjs';
 export * from './focus.mjs';

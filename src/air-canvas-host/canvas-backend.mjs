@@ -19,6 +19,53 @@
 // TO_DATA_URL_UNSUPPORTED error. options.preferOffscreen === true restores the legacy
 // OffscreenCanvas-first ordering; options.createRealCanvas(width, height, element)
 // supplies the real-canvas factory directly.
+//
+// Sizing contract (M582):
+// - Backing size always follows the element width/height attributes (or reflected
+//   properties), never CSS layout size. Explicit 0 clamps to a 1px backing; each such
+//   clamp is counted in the zeroClampedSyncs stat so 1x1 degeneration is observable.
+// - getDirtyVersion(element) syncs the tracked size before answering, so an
+//   attribute-only resize bumps the version exactly once even without an intervening
+//   getContext/toDataURL/syncElement call; repeated reads are idempotent. The sync
+//   compares against the record's last-synced dimensions as well as the backing, so
+//   a resize of an adopted host canvas (where the element mutation already resized
+//   the backing) is observed too. WebGL2
+//   passthrough records are exempt: a version read never resizes their (possibly
+//   shared) GL canvas, whose drawing buffer WebGL owns.
+// - options.adoptHostCanvasElement === true lets a real host canvas passed as the
+//   element be adopted as its own backing (browser HTMLCanvasElement and
+//   WeChat-style host canvases alike; no factory mint, no FACTORY_MISSING).
+//   Air-vnode VElement canvases are detected specifically (an `_attrs` Map or a
+//   VirtualDocument ownerDocument) and are never adopted; they keep the
+//   factory-minted backing. Default off: adoption never happens.
+// - options.wrapContexts === false returns the raw 2D context: mutations through it
+//   do not advance getDirtyVersion, so version-based presenters must keep wrapping.
+// - Attribute parsing (M601, resolving the M582 G4 deferral) mirrors the air-vnode
+//   unsigned-long reflection: leading whitespace is skipped and the leading digit
+//   run is taken, so "42px" reads 42 and "1e3" reads 1 (not 1000); an attribute
+//   with no leading digit falls through to the reflected property, then the
+//   300/150 default. Canonical integer attributes parse exactly as before.
+//   Property reads keep numeric coercion (finite, >= 0, floored).
+// - options.maxCanvasSize (M601, resolving the M582 G8 deferral) is an opt-in
+//   per-axis cap: when set, minting/adopting/resizing beyond it throws the
+//   structured SIZE_EXCEEDED error before any allocation, leaving the previous
+//   size and dirty version untouched. Unset (default) means no cap.
+// - getDirtyVersion never throws for a failed sync-on-read (M601): a throwing
+//   backing setter returns the last known version; syncElement/getContext keep
+//   the structured SIZE_SYNC_FAILED throw.
+// - Shared raw-context wrappers (M645): when two backends wrap the same raw 2D
+//   context, the wrapper fans dirty callbacks out to every live owner (M635)
+//   and resolves drawImage/createPattern/putImageData sources through each
+//   owner's resolver in registration order — the first resolver that recognizes
+//   the source (returns a different value, advancing through VElement/__raw/
+//   canvasRef unwrapping) wins. Owners unregister their dirty callback and
+//   resolver when their record is released or their backend is disposed, so a
+//   disposed/released first wrapper never mints, syncs, or resolves sources
+//   through a dead backend. A resolver that throws propagates (as the
+//   single-backend path already did); a still-live owner downstream of a
+//   throwing resolver is not consulted for that call. Painting via the raw
+//   context itself (__raw / getRawContext2D / wrapContexts:false) does not
+//   advance any dirty version — that remains the documented opt-out above.
 
 import { CANVAS_HOST_ERROR_CODES as CODES, createCanvasHostError } from './errors.mjs';
 
@@ -28,15 +75,21 @@ export const CANVAS_DEFAULT_HEIGHT = 150;
 const CANVAS_TAGS = new Set(['canvas', '#canvas']);
 
 const NON_PAINTING_CONTEXT_METHODS = new Set([
-  'measureText', 'getImageData', 'getLineDash', 'getTransform', 'isPointInPath', 'isPointInStroke',
+  'measureText', 'getImageData', 'createImageData', 'getLineDash', 'getTransform', 'isPointInPath', 'isPointInStroke',
+  'getContextAttributes', 'isContextLost',
   'createLinearGradient', 'createRadialGradient', 'createConicGradient', 'createPattern',
   'save', 'restore', 'translate', 'rotate', 'scale', 'transform', 'setTransform', 'resetTransform',
   'beginPath', 'moveTo', 'lineTo', 'bezierCurveTo', 'quadraticCurveTo', 'arc', 'arcTo', 'ellipse',
   'rect', 'roundRect', 'closePath', 'clip', 'setLineDash',
 ]);
 
-const SOURCE_FIRST_METHODS = new Set(['drawImage', 'createPattern']);
-const SOURCE_LAST_METHODS = new Set(['putImageData']);
+// Methods whose first argument is a canvas/image source that may arrive wrapped
+// (a VElement canvas, or a wx-style { __raw } wrapper) and must reach the real
+// host context unwrapped: drawImage(source, ...), createPattern(source, ...).
+// putImageData(imagedata, dx, dy, ...) leads with its ImageData, so a wx-style
+// wrapped ImageData is unwrapped there too (M616); its trailing dirty-rect
+// numbers are never touched.
+const SOURCE_FIRST_METHODS = new Set(['drawImage', 'createPattern', 'putImageData']);
 
 const WRAPPED_CONTEXTS = new WeakMap();
 const RAW_CONTEXTS = new WeakMap();
@@ -55,10 +108,17 @@ function unwrapSource(source) {
   return source;
 }
 
-function wrap2dContext(context, onMutate, resolveDrawSource) {
-  if (!isObjectLike(context)) return context;
-  if (WRAPPED_CONTEXTS.has(context)) return WRAPPED_CONTEXTS.get(context);
-
+// Owners are { onMutate, resolveDrawSource } objects keyed by identity so a
+// backend can unregister exactly its own registration on release/dispose
+// (M645). Each backend creates one owner object per record and reuses it for
+// every wrap of that record's context.
+function registerWrappedOwner(context, owner) {
+  const existing = WRAPPED_CONTEXTS.get(context);
+  if (existing) {
+    existing.owners.add(owner);
+    return existing.wrapped;
+  }
+  const owners = new Set([owner]);
   const bound = new Map();
   const wrapped = new Proxy(context, {
     get(target, prop) {
@@ -71,11 +131,24 @@ function wrap2dContext(context, onMutate, resolveDrawSource) {
         const name = String(prop);
         const paint = !NON_PAINTING_CONTEXT_METHODS.has(name);
         bound.set(prop, (...args) => {
-          if (paint) onMutate();
-          if (resolveDrawSource && SOURCE_FIRST_METHODS.has(name) && args.length > 0) {
-            args[0] = resolveDrawSource(args[0]);
-          } else if (SOURCE_LAST_METHODS.has(name) && args.length > 0) {
-            args[args.length - 1] = unwrapSource(args[args.length - 1]);
+          if (paint) {
+            for (const owner of owners) owner.onMutate();
+          }
+          if (SOURCE_FIRST_METHODS.has(name) && args.length > 0) {
+            // Each owner resolver fully unwraps (VElement/__raw/canvasRef
+            // chains) or returns the source unchanged when it does not know
+            // it. The first resolver that changes the value wins; a resolver
+            // that throws propagates to the caller unchanged.
+            let resolved = args[0];
+            for (const owner of owners) {
+              if (typeof owner.resolveDrawSource !== 'function') continue;
+              const next = owner.resolveDrawSource(resolved);
+              if (next !== resolved) {
+                resolved = next;
+                break;
+              }
+            }
+            args[0] = resolved;
           }
           return Reflect.apply(target[prop], target, args);
         });
@@ -87,9 +160,16 @@ function wrap2dContext(context, onMutate, resolveDrawSource) {
       return true;
     },
   });
-  WRAPPED_CONTEXTS.set(context, wrapped);
+  WRAPPED_CONTEXTS.set(context, { wrapped, owners });
   RAW_CONTEXTS.set(wrapped, context);
   return wrapped;
+}
+
+function unregisterWrappedOwner(context, owner) {
+  if (!isObjectLike(context) || !owner) return;
+  const existing = WRAPPED_CONTEXTS.get(context);
+  if (!existing) return;
+  existing.owners.delete(owner);
 }
 
 function readAttrRaw(element, name) {
@@ -128,10 +208,17 @@ function readDimension(element, prop) {
   }
 
   const fallback = prop === 'width' ? CANVAS_DEFAULT_WIDTH : CANVAS_DEFAULT_HEIGHT;
-  // Attribute is the primary source of truth when present (including explicit "0").
+  // Attribute is the primary source of truth when it carries a leading digit
+  // run (mirrors the air-vnode unsigned-long reflection in nodes.mjs:
+  // leading whitespace skipped, digit run parsed, trailing junk ignored, so
+  // "42px" reads 42 and "1e3" reads 1 rather than Number()'s 1000). Explicit
+  // "0" still parses to 0 and clamps to a 1px backing downstream.
   if (attrRaw !== undefined && attrRaw !== null && attrRaw !== '') {
-    const attrNum = Number(attrRaw);
-    if (Number.isFinite(attrNum) && attrNum >= 0) return Math.floor(attrNum);
+    const m = /^\s*(\d+)/.exec(String(attrRaw));
+    if (m) {
+      const attrNum = Number(m[1]);
+      if (Number.isFinite(attrNum) && attrNum >= 0) return Math.floor(attrNum);
+    }
   }
   if (propRaw !== undefined && propRaw !== null && propRaw !== '') {
     const propNum = Number(propRaw);
@@ -155,6 +242,26 @@ function looksLikeCanvasElement(value) {
 
 function isHostCanvasLike(value) {
   return isObjectLike(value) && typeof value.getContext === 'function';
+}
+
+// Air-vnode VElement detection for the adoption branch only. Real host canvases
+// must NOT match: a browser HTMLCanvasElement carries ownerDocument +
+// getAttribute but its document has no `_canvasBackend` slot, and a WeChat-style
+// host canvas has neither ownerDocument nor getAttribute. A VElement always has
+// an `_attrs` Map (createVirtualCanvasElement mimics the same shape) and, once
+// attached to a VirtualDocument, an ownerDocument holding `_canvasBackend`.
+function isAirVnodeElementLike(value) {
+  if (!isObjectLike(value)) return false;
+  if (value.__airHostCanvas === true) return false;
+  if (value._attrs && typeof value._attrs.get === 'function') return true;
+  if (value.attributes && typeof value.attributes.get === 'function') return true;
+  let doc = null;
+  try {
+    doc = value.ownerDocument;
+  } catch {
+    return false;
+  }
+  return !!doc && typeof doc === 'object' && '_canvasBackend' in doc;
 }
 
 function isVirtualElementLike(value) {
@@ -298,6 +405,18 @@ export function createCanvasBackend(options = {}) {
   const realCanvasFactory = resolveRealCanvasFactory(opts, env);
 
   const getWebGL2 = resolveWebGL2Getter(opts);
+  const adoptHostCanvasElement = opts.adoptHostCanvasElement === true;
+  const maxCanvasSize = opts.maxCanvasSize === undefined || opts.maxCanvasSize === null
+    ? null
+    : Number(opts.maxCanvasSize);
+  if (maxCanvasSize !== null && (!Number.isFinite(maxCanvasSize) || maxCanvasSize <= 0)) {
+    throw createCanvasHostError(
+      RangeError,
+      CODES.INVALID_OPTIONS,
+      `createCanvasBackend: options.maxCanvasSize must be a positive finite number, got ${String(opts.maxCanvasSize)}`,
+      { received: typeof opts.maxCanvasSize },
+    );
+  }
   const wrapContexts = opts.wrapContexts !== false;
   const defaultContextAttributes = isObjectLike(opts.contextAttributes) ? { ...opts.contextAttributes } : {};
   const strictErrors = opts.strictErrors === true;
@@ -311,6 +430,7 @@ export function createCanvasBackend(options = {}) {
   let hostCanvasesCreated = 0;
   let sizeSyncs = 0;
   let resizeClears = 0;
+  let zeroClampedSyncs = 0;
   let webgl2Requests = 0;
   let webgl2Passthroughs = 0;
   let toDataURLCalls = 0;
@@ -346,6 +466,13 @@ export function createCanvasBackend(options = {}) {
         sizeInitialized: false,
         directHostCanvas: false,
         encodeCanvas: null,
+        wrapperOwner: null,
+      };
+      // One registration object per record for the shared-wrapper owner set
+      // (M645); release()/dispose() unregister exactly this object.
+      rec.wrapperOwner = {
+        onMutate: () => markRecordDirty(rec),
+        resolveDrawSource: (src) => resolveDrawSourceForBackend(src),
       };
       records.set(element, rec);
       allRecords.add(rec);
@@ -357,8 +484,34 @@ export function createCanvasBackend(options = {}) {
     rec.dirtyVersion += 1;
   }
 
+  function assertSizeWithinCap(width, height, operation) {
+    if (maxCanvasSize === null) return;
+    if (width > maxCanvasSize || height > maxCanvasSize) {
+      errors += 1;
+      throw createCanvasHostError(
+        RangeError,
+        CODES.SIZE_EXCEEDED,
+        `createCanvasBackend.${operation}: requested canvas size ${Math.floor(width)}x${Math.floor(height)} exceeds maxCanvasSize ${Math.floor(maxCanvasSize)}`,
+        { operation, width: Math.floor(width), height: Math.floor(height), maxSize: Math.floor(maxCanvasSize) },
+      );
+    }
+  }
+
   function ensureHostCanvas(rec, width, height, operation) {
     if (rec.hostCanvas) {
+      syncHostCanvasSize(rec, width, height, operation);
+      return rec.hostCanvas;
+    }
+    assertSizeWithinCap(width, height, operation);
+    if (adoptHostCanvasElement && isHostCanvasLike(rec.element) && !isAirVnodeElementLike(rec.element)) {
+      rec.hostCanvas = rec.element;
+      rec.directHostCanvas = true;
+      hostCanvasesCreated += 1;
+      try {
+        Object.defineProperty(rec.hostCanvas, '__airHostCanvas', { value: true, configurable: true, enumerable: false });
+      } catch {
+        rec.hostCanvas.__airHostCanvas = true;
+      }
       syncHostCanvasSize(rec, width, height, operation);
       return rec.hostCanvas;
     }
@@ -412,12 +565,26 @@ export function createCanvasBackend(options = {}) {
   }
 
   function syncHostCanvasSize(rec, width, height, operation) {
+    assertSizeWithinCap(width, height, operation);
     const hostCanvas = rec.hostCanvas;
     const targetW = Math.max(1, Math.round(width));
     const targetH = Math.max(1, Math.round(height));
+    if ((targetW !== width || targetH !== height) && (width <= 0 || height <= 0)) {
+      zeroClampedSyncs += 1;
+    }
     const curW = readBackingDimension(hostCanvas, 'width');
     const curH = readBackingDimension(hostCanvas, 'height');
-    const sizeChanged = curW !== targetW || curH !== targetH || !rec.sizeInitialized;
+    const trackedChanged = rec.sizeInitialized && (rec.width !== targetW || rec.height !== targetH);
+    const sizeChanged = curW !== targetW || curH !== targetH || !rec.sizeInitialized || trackedChanged;
+    // An adopted host canvas (hostCanvas === element) already resized/cleared itself
+    // when the element was mutated, so count the tracked change as a resize clear
+    // even when no backing write is needed below.
+    const hostResizedItself = trackedChanged && curW === targetW && curH === targetH;
+
+    if (hostResizedItself) {
+      sizeSyncs += 1;
+      resizeClears += 1;
+    }
 
     if (curW !== targetW || curH !== targetH) {
       try {
@@ -462,8 +629,16 @@ export function createCanvasBackend(options = {}) {
       if (rec.webgl2Context && !rec.context2d) {
         return rec.webgl2Context.canvas && isObjectLike(rec.webgl2Context.canvas) ? rec.webgl2Context.canvas : source;
       }
-      const host = ensureHostCanvas(rec, readDimension(rec.element, 'width'), readDimension(rec.element, 'height'), 'drawSource');
-      return host || source;
+      // A live record whose backing was never minted (e.g. this resolver is
+      // consulted through a shared wrapper before the owning backend created
+      // its context): return the existing host canvas without minting, so
+      // the next owner in the chain can resolve instead. Only records this
+      // backend actually holds a context for are resolved here.
+      if (rec.context2d) {
+        const host = ensureHostCanvas(rec, readDimension(rec.element, 'width'), readDimension(rec.element, 'height'), 'drawSource');
+        return host || source;
+      }
+      return source;
     }
 
     if (isHostCanvasLike(source) && !isVirtualElementLike(source)) return source;
@@ -519,7 +694,7 @@ export function createCanvasBackend(options = {}) {
     rec.rawContext2d = ctx;
     rec.context2dAttrs = contextAttrs;
     rec.context2d = wrapContexts
-      ? wrap2dContext(ctx, () => markRecordDirty(rec), (src) => resolveDrawSourceForBackend(src))
+      ? registerWrappedOwner(ctx, rec.wrapperOwner)
       : ctx;
     contextsCreated += 1;
     markRecordDirty(rec);
@@ -774,7 +949,22 @@ export function createCanvasBackend(options = {}) {
     assertUsable('getDirtyVersion');
     if (!isObjectLike(canvasElOrInput)) return null;
     const rec = records.get(canvasElOrInput);
-    if (rec) return rec.dirtyVersion;
+    if (rec) {
+      // WebGL2 passthrough records (same exclusion as the toDataURL webgl2 branch):
+      // never resize their possibly-shared GL canvas from a read-only version query.
+      if (rec.hostCanvas && !(rec.webgl2Context && !rec.context2d)) {
+        // A version query is read-only callers' hot path: the presenter polls it
+        // every frame. A failed sync (throwing backing setter, or an over-cap
+        // resize) must not break the poll — return the last known version.
+        // syncElement/getContext still surface the structured failure.
+        try {
+          syncHostCanvasSize(rec, readDimension(rec.element, 'width'), readDimension(rec.element, 'height'), 'getDirtyVersion');
+        } catch {
+          // last known version below
+        }
+      }
+      return rec.dirtyVersion;
+    }
     if (typeof canvasElOrInput.__drawVersion === 'function') {
       try {
         return canvasElOrInput.__drawVersion();
@@ -824,6 +1014,10 @@ export function createCanvasBackend(options = {}) {
     if (!isObjectLike(canvasEl)) return false;
     const rec = records.get(canvasEl);
     if (!rec) return false;
+    // Unregister from any shared wrapper so the released record stops
+    // receiving dirty bumps and stops resolving sources for other backends
+    // sharing the same raw context (M645).
+    unregisterWrappedOwner(rec.rawContext2d, rec.wrapperOwner);
     allRecords.delete(rec);
     if (records.get(rec.element) === rec) records.delete(rec.element);
     if (rec.hostCanvas && records.get(rec.hostCanvas) === rec) records.delete(rec.hostCanvas);
@@ -839,6 +1033,7 @@ export function createCanvasBackend(options = {}) {
       trackedElements: allRecords.size,
       sizeSyncs,
       resizeClears,
+      zeroClampedSyncs,
       webgl2Requests,
       webgl2Passthroughs,
       unsupportedKindRequests,
@@ -865,6 +1060,12 @@ export function createCanvasBackend(options = {}) {
   }
 
   function dispose() {
+    // Unregister every record's wrapper owner first: a disposed backend must
+    // not keep minting/syncing canvases or dirtying records through a wrapper
+    // another live backend still uses (M645).
+    for (const rec of allRecords) {
+      unregisterWrappedOwner(rec.rawContext2d, rec.wrapperOwner);
+    }
     allRecords.clear();
     disposed = true;
   }

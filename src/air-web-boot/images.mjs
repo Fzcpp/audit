@@ -1,0 +1,709 @@
+/**
+ * Document image loader, SVG decode adapter and resource-map helpers for air-web-boot.
+ *
+ * `createDocumentImageLoader({ env, platform, getBaseUrl, baseUrl, fetchBytes })` returns the
+ * loader attached through `doc.setImageLoader(loader)` (M559 vnode contract):
+ *   - `load(src, img)` resolves relative `src` values against the live document base URL,
+ *     reads `data:` URLs inline (pure JS base64 / percent decoding, no host globals), otherwise
+ *     fetches the resolved URL as bytes through the injected `env.fetch` (falling back to an
+ *     injected `fetchBytes`) and decodes through `platform.decodeImage` (BrowserHost), then
+ *     `env.decodeImage`, then `env.createImageBitmap`. When no fetch source exists the resolved
+ *     URL itself is handed to the decoder (a host decoder may fetch it).
+ *   - Results normalize to `{ image, width, height }` (positive finite raster dimensions) and
+ *     reject with an Error on fetch/decode failure so the vnode surface fires `error` and keeps
+ *     the image incomplete. `getStats()` exposes call counters plus the in-flight `pending`
+ *     count used by boot frame gating.
+ *
+ * `createSvgImageDecoder({ env, platform })` returns the `decodeImage(dataUrl, request)`
+ * adapter consumed by air-svg's raster cache (M564): data URL bytes are produced by the shared
+ * data URL decoder and rasterized through `env.createImageBitmap` (Blob when `env.Blob` exists),
+ * then `platform.decodeImage`, then `env.decodeImage`, normalizing to `{ image, width, height }`.
+ *
+ * `createLiveSvgStyleBridge({ getResolver, mapNode, getResolveOptions })` returns the lazy
+ * `resolveStyle` object passed to air-svg's registry: live SVG nodes are mapped to their
+ * paired assembly nodes and resolved through the current assembly StyleResolver (cascade
+ * fill / stroke / color / opacity and reset reads included), returning null before the
+ * assembly exists. Its `_cache` is a `Map` (required by air-svg's resolver-entry reader) that
+ * resolves entries on demand without storing live nodes, so detached SVG subtrees are never
+ * retained. Its `_rules` exposes only reset-relevant resolver rules: rules that declare a
+ * reset-capable property with a reset keyword (`inherit` / `initial` / `unset` / `var()`), or
+ * reset-capable declarations when such a keyword or an `!important` reset-capable declaration
+ * exists (inline reset declarations are read directly from the node by air-svg, so typical
+ * stylesheets with no reset keywords yield an empty list and skip the per-node selector scan).
+ *
+ * Resource-map helpers: `seedBootResourceMap` snapshots a user `options.resourceMap`
+ * (Map / array-like / plain object) into a fresh live Map; `resourceTargetGet/Has/SetIfAbsent/Delete/Size`
+ * read and write either a Map or a plain object target (the assembly creates a merged plain
+ * object when images descriptors exist and the caller resourceMap was not a Map).
+ *
+ * Pure JS, browser-safe: zero host globals, no Node imports, no code generation.
+ */
+
+import { resolveUrl } from '../air-webhost/url.mjs';
+
+const SCHEME_RE = /^[A-Za-z][A-Za-z0-9+.-]*:/;
+
+function isObjectLike(value) {
+  return value !== null && (typeof value === 'object' || typeof value === 'function');
+}
+
+function errorText(err) {
+  if (err && typeof err.message === 'string' && err.message) return err.message;
+  return String(err);
+}
+
+function positiveDimension() {
+  for (let i = 0; i < arguments.length; i += 1) {
+    const n = Number(arguments[i]);
+    if (Number.isFinite(n) && n > 0) return n;
+  }
+  return null;
+}
+
+/**
+ * Resolve a document image `src` against `baseUrl`. Absolute URLs (any scheme, including
+ * `data:` and `blob:`) pass through trimmed; relative sources resolve against an absolute base
+ * when available, otherwise stay trimmed. Empty input yields ''.
+ */
+export function resolveDocumentImageUrl(src, baseUrl) {
+  if (typeof src !== 'string') return '';
+  const trimmed = src.trim();
+  if (trimmed === '') return '';
+  if (SCHEME_RE.test(trimmed)) return trimmed;
+  if (typeof baseUrl === 'string' && baseUrl.trim() !== '') {
+    try {
+      const resolved = resolveUrl(trimmed, baseUrl.trim());
+      if (typeof resolved === 'string' && resolved.length > 0) return resolved;
+    } catch (err) {
+      // Fall back to the trimmed source when resolution fails.
+    }
+  }
+  return trimmed;
+}
+
+function hexNibble(code) {
+  if (code >= 48 && code <= 57) return code - 48;
+  if (code >= 65 && code <= 70) return code - 55;
+  if (code >= 97 && code <= 102) return code - 87;
+  return -1;
+}
+
+function pushUtf8(bytes, codePoint) {
+  if (codePoint <= 0x7f) {
+    bytes.push(codePoint);
+  } else if (codePoint <= 0x7ff) {
+    bytes.push(0xc0 | (codePoint >> 6), 0x80 | (codePoint & 0x3f));
+  } else if (codePoint <= 0xffff) {
+    bytes.push(0xe0 | (codePoint >> 12), 0x80 | ((codePoint >> 6) & 0x3f), 0x80 | (codePoint & 0x3f));
+  } else {
+    bytes.push(
+      0xf0 | (codePoint >> 18),
+      0x80 | ((codePoint >> 12) & 0x3f),
+      0x80 | ((codePoint >> 6) & 0x3f),
+      0x80 | (codePoint & 0x3f),
+    );
+  }
+}
+
+function base64Value(code) {
+  if (code >= 65 && code <= 90) return code - 65;
+  if (code >= 97 && code <= 122) return code - 71;
+  if (code >= 48 && code <= 57) return code + 4;
+  if (code === 43) return 62;
+  if (code === 47) return 63;
+  return -1;
+}
+
+function decodeBase64Bytes(text) {
+  const out = [];
+  let buffer = 0;
+  let bits = 0;
+  for (let i = 0; i < text.length; i += 1) {
+    const code = text.charCodeAt(i);
+    if (code === 61) break;
+    if (code === 32 || code === 9 || code === 10 || code === 13) continue;
+    const value = base64Value(code);
+    if (value < 0) return null;
+    buffer = (buffer << 6) | value;
+    bits += 6;
+    if (bits >= 8) {
+      bits -= 8;
+      out.push((buffer >> bits) & 0xff);
+      buffer = bits > 0 ? buffer & ((1 << bits) - 1) : 0;
+    }
+  }
+  return Uint8Array.from(out);
+}
+
+function decodePercentBytes(text) {
+  const out = [];
+  for (let i = 0; i < text.length; i += 1) {
+    const code = text.charCodeAt(i);
+    if (code === 37 && i + 2 < text.length) {
+      const hi = hexNibble(text.charCodeAt(i + 1));
+      const lo = hexNibble(text.charCodeAt(i + 2));
+      if (hi >= 0 && lo >= 0) {
+        out.push((hi << 4) | lo);
+        i += 2;
+        continue;
+      }
+    }
+    if (code >= 0xd800 && code <= 0xdbff && i + 1 < text.length) {
+      const low = text.charCodeAt(i + 1);
+      if (low >= 0xdc00 && low <= 0xdfff) {
+        pushUtf8(out, 0x10000 + ((code - 0xd800) << 10) + (low - 0xdc00));
+        i += 1;
+        continue;
+      }
+    }
+    pushUtf8(out, code);
+  }
+  return Uint8Array.from(out);
+}
+
+/**
+ * Parse a `data:` URL into `{ mime, bytes, base64 }`. Returns null for non-data or malformed
+ * input (bad base64 characters or missing comma). Pure JS; no host decoding globals.
+ */
+export function decodeDataUrl(dataUrl) {
+  if (typeof dataUrl !== 'string') return null;
+  const trimmed = dataUrl.trim();
+  if (trimmed.length < 6 || trimmed.slice(0, 5).toLowerCase() !== 'data:') return null;
+  const comma = trimmed.indexOf(',');
+  if (comma < 0) return null;
+  const meta = trimmed.slice(5, comma);
+  const payload = trimmed.slice(comma + 1);
+  const parts = meta.split(';');
+  const mimeRaw = (parts[0] || '').trim();
+  const mime = mimeRaw || 'text/plain';
+  let base64 = false;
+  for (let i = 1; i < parts.length; i += 1) {
+    if (parts[i].trim().toLowerCase() === 'base64') base64 = true;
+  }
+  const bytes = base64 ? decodeBase64Bytes(payload) : decodePercentBytes(payload);
+  if (bytes === null) return null;
+  return { mime, bytes, base64 };
+}
+
+function bytesOf(value) {
+  if (value instanceof Uint8Array) return value;
+  if (value instanceof ArrayBuffer) return new Uint8Array(value);
+  if (ArrayBuffer.isView(value)) return new Uint8Array(value.buffer, value.byteOffset, value.byteLength);
+  return null;
+}
+
+function blobInputFor(env, bytes, mime) {
+  if (env && typeof env.Blob === 'function') {
+    try {
+      return new env.Blob([bytes], { type: mime || 'application/octet-stream' });
+    } catch (err) {
+      return bytes;
+    }
+  }
+  return bytes;
+}
+
+function normalizeDecodedImage(decoded, request) {
+  if (!isObjectLike(decoded)) return null;
+  const reqW = request ? positiveDimension(request.width) : null;
+  const reqH = request ? positiveDimension(request.height) : null;
+  let width = positiveDimension(decoded.width, decoded.naturalWidth, decoded.w);
+  let height = positiveDimension(decoded.height, decoded.naturalHeight, decoded.h);
+  if (width === null) width = reqW;
+  if (height === null) height = reqH;
+  if (width === null || height === null) return null;
+  const image = decoded.image !== undefined && decoded.image !== null
+    ? decoded.image
+    : (decoded.source !== undefined && decoded.source !== null ? decoded.source : decoded);
+  if (image === null || image === undefined) return null;
+  return { image, width: Math.trunc(width), height: Math.trunc(height) };
+}
+
+async function readResponseBytes(res, url) {
+  if (res === null || res === undefined) throw new Error(`image fetch returned no response for ${url}`);
+  const direct = bytesOf(res);
+  if (direct) return direct;
+  if (!isObjectLike(res)) throw new Error(`image fetch returned an unsupported payload for ${url}`);
+  const status = typeof res.status === 'number' ? res.status : null;
+  if (res.ok === false || (status !== null && status >= 400)) {
+    throw new Error(`image fetch failed${status === null ? '' : ` (${status})`} for ${url}`);
+  }
+  if (typeof res.arrayBuffer === 'function') {
+    const buf = await res.arrayBuffer();
+    const bytes = bytesOf(buf);
+    if (bytes) return bytes;
+    throw new Error(`image fetch returned invalid bytes for ${url}`);
+  }
+  if (typeof res.blob === 'function') {
+    const blob = await res.blob();
+    if (blob && typeof blob.arrayBuffer === 'function') {
+      const bytes = bytesOf(await blob.arrayBuffer());
+      if (bytes) return bytes;
+    }
+    throw new Error(`image fetch returned an unreadable blob for ${url}`);
+  }
+  throw new Error(`image fetch response has no arrayBuffer() for ${url}`);
+}
+
+/**
+ * Create the vnode document image loader. See the module header for the contract.
+ */
+export function createDocumentImageLoader(options = {}) {
+  const opts = isObjectLike(options) ? options : {};
+  const env = isObjectLike(opts.env) ? opts.env : null;
+  const platform = isObjectLike(opts.platform) ? opts.platform : null;
+  const getBaseUrl = typeof opts.getBaseUrl === 'function' ? opts.getBaseUrl : null;
+  const fixedBaseUrl = typeof opts.baseUrl === 'string' ? opts.baseUrl : '';
+  const fetchBytesFn = typeof opts.fetchBytes === 'function' ? opts.fetchBytes : null;
+  const stats = {
+    loadCalls: 0,
+    decoded: 0,
+    failed: 0,
+    fetchCalls: 0,
+    decodeCalls: 0,
+    dataUrlCalls: 0,
+  };
+  let pending = 0;
+  let disposed = false;
+
+  function currentBaseUrl() {
+    if (getBaseUrl) {
+      try {
+        const value = getBaseUrl();
+        if (typeof value === 'string' && value.length > 0) return value;
+      } catch (err) {
+        // Fall through to the fixed base URL.
+      }
+    }
+    return fixedBaseUrl;
+  }
+
+  async function decodeAsync(input, meta) {
+    stats.decodeCalls += 1;
+    const failures = [];
+    const attempts = [];
+    if (platform && typeof platform.decodeImage === 'function') {
+      attempts.push(() => platform.decodeImage(input));
+    }
+    if (env && typeof env.decodeImage === 'function') {
+      attempts.push(() => env.decodeImage(input));
+    }
+    if (env && typeof env.createImageBitmap === 'function') {
+      const bytes = bytesOf(input);
+      attempts.push(() => env.createImageBitmap(bytes ? blobInputFor(env, bytes, meta.mime) : input));
+    }
+    for (let i = 0; i < attempts.length; i += 1) {
+      try {
+        const decoded = await attempts[i]();
+        const normalized = normalizeDecodedImage(decoded, meta);
+        if (normalized) return normalized;
+        failures.push('decoder returned an invalid image result');
+      } catch (err) {
+        failures.push(errorText(err));
+      }
+    }
+    const suffix = failures.length > 0 ? `: ${failures[0]}` : ' (no decoder available)';
+    throw new Error(`document image decode failed${meta && meta.src ? ` for ${meta.src}` : ''}${suffix}`);
+  }
+
+  function load(src, img) {
+    stats.loadCalls += 1;
+    pending += 1;
+    const rawSrc = typeof src === 'string' ? src : String(src === undefined || src === null ? '' : src);
+    const trimmed = rawSrc.trim();
+    const resolvedUrl = resolveDocumentImageUrl(trimmed, currentBaseUrl());
+
+    const work = (async () => {
+      if (disposed) throw new Error('document image loader is disposed');
+      if (trimmed === '') throw new Error('document image loader requires a non-empty src');
+      const data = decodeDataUrl(trimmed);
+      if (data) {
+        stats.dataUrlCalls += 1;
+        return decodeAsync(data.bytes, { src: rawSrc, url: resolvedUrl, mime: data.mime, kind: 'data-url' });
+      }
+      const fetchFn = env && typeof env.fetch === 'function'
+        ? (url) => env.fetch(url)
+        : fetchBytesFn;
+      if (fetchFn) {
+        stats.fetchCalls += 1;
+        let res;
+        try {
+          res = await fetchFn(resolvedUrl);
+        } catch (err) {
+          throw new Error(`image fetch failed for ${resolvedUrl}: ${errorText(err)}`);
+        }
+        const bytes = await readResponseBytes(res, resolvedUrl);
+        if (!bytes || bytes.byteLength === 0) {
+          throw new Error(`image fetch returned empty bytes for ${resolvedUrl}`);
+        }
+        return decodeAsync(bytes, { src: rawSrc, url: resolvedUrl, kind: 'fetched' });
+      }
+      return decodeAsync(resolvedUrl, { src: rawSrc, url: resolvedUrl, kind: 'url' });
+    })();
+
+    return work.then(
+      (decoded) => {
+        pending -= 1;
+        stats.decoded += 1;
+        return decoded;
+      },
+      (err) => {
+        pending -= 1;
+        stats.failed += 1;
+        throw err;
+      },
+    );
+  }
+
+  return {
+    load,
+    getPending: () => pending,
+    getStats: () => ({ ...stats, pending }),
+    dispose() {
+      if (disposed) return { disposed: true, alreadyDisposed: true };
+      disposed = true;
+      return { disposed: true, alreadyDisposed: false };
+    },
+  };
+}
+
+/**
+ * Create the air-svg raster cache decodeImage adapter. See the module header.
+ */
+export function createSvgImageDecoder(options = {}) {
+  const opts = isObjectLike(options) ? options : {};
+  const env = isObjectLike(opts.env) ? opts.env : null;
+  const platform = isObjectLike(opts.platform) ? opts.platform : null;
+  const stats = { calls: 0, createImageBitmap: 0, platform: 0, env: 0, failed: 0 };
+
+  async function decodeSvgImage(dataUrl, request) {
+    stats.calls += 1;
+    const data = typeof dataUrl === 'string' ? decodeDataUrl(dataUrl) : null;
+    const inputBytes = data ? data.bytes : null;
+    const mime = data ? data.mime : 'image/svg+xml';
+    const meta = isObjectLike(request) ? request : {};
+    const failures = [];
+
+    if (env && typeof env.createImageBitmap === 'function') {
+      try {
+        const input = inputBytes ? blobInputFor(env, inputBytes, mime) : dataUrl;
+        const decoded = await env.createImageBitmap(input);
+        const normalized = normalizeDecodedImage(decoded, meta);
+        if (normalized) {
+          stats.createImageBitmap += 1;
+          return normalized;
+        }
+        failures.push('createImageBitmap returned an invalid image');
+      } catch (err) {
+        failures.push(errorText(err));
+      }
+    }
+    if (platform && typeof platform.decodeImage === 'function') {
+      try {
+        const decoded = await platform.decodeImage(inputBytes !== null ? inputBytes : dataUrl);
+        const normalized = normalizeDecodedImage(decoded, meta);
+        if (normalized) {
+          stats.platform += 1;
+          return normalized;
+        }
+        failures.push('platform.decodeImage returned an invalid image');
+      } catch (err) {
+        failures.push(errorText(err));
+      }
+    }
+    if (env && typeof env.decodeImage === 'function') {
+      try {
+        const decoded = await env.decodeImage(inputBytes !== null ? inputBytes : dataUrl);
+        const normalized = normalizeDecodedImage(decoded, meta);
+        if (normalized) {
+          stats.env += 1;
+          return normalized;
+        }
+        failures.push('env.decodeImage returned an invalid image');
+      } catch (err) {
+        failures.push(errorText(err));
+      }
+    }
+    stats.failed += 1;
+    const suffix = failures.length > 0 ? `: ${failures[0]}` : ' (no decoder available)';
+    throw new Error(`svg image decode failed${suffix}`);
+  }
+
+  decodeSvgImage.getStats = () => ({ ...stats });
+  return decodeSvgImage;
+}
+
+const BRIDGE_RESET_PROPS = new Set([
+  'fill', 'stroke', 'opacity', 'fill-opacity', 'stroke-opacity', 'stroke-width',
+]);
+
+function normalizeBridgeProp(prop) {
+  let p = String(prop ?? '').trim();
+  if (!p) return '';
+  if (p.startsWith('--')) return p;
+  p = p.replace(/[A-Z]/g, (m) => `-${m.toLowerCase()}`).toLowerCase();
+  if (/^-(?:webkit|moz|ms)-/.test(p)) p = p.replace(/^-(?:webkit|moz|ms)-/, '');
+  return p;
+}
+
+function isBridgeResetValue(value) {
+  const raw = String(value ?? '').trim().toLowerCase();
+  return raw === 'inherit' || raw === 'initial' || raw === 'unset' || raw.startsWith('var(');
+}
+
+/**
+ * Create the lazy `resolveStyle` bridge for air-svg's registry so inline SVG styles come from
+ * the live document's computed cascade.
+ *
+ * The registry scans the live document, while the AIR1 assembly StyleResolver resolves the
+ * paired assembly document, so the bridge translates each live node through `mapNode`
+ * (doc-sync pairing) before delegating to the current assembly resolver. The returned object
+ * matches air-svg's resolver-object shape:
+ *   - `resolveNode(liveNode)` resolves the paired assembly node and returns its StyleRecord;
+ *   - `_cache` is a Map (required by air-svg's resolver-entry reader) whose `get(liveNode)`
+ *     resolves the assembly resolver cache entry on demand without storing live nodes
+ *     (`effective` declarations drive cascade fill / stroke / color / opacity and reset reads);
+ *   - `_rules` exposes only reset-relevant resolver rules (reset-capable declarations with
+ *     `inherit` / `initial` / `unset` / `var()`, or all reset-capable rules when such a keyword
+ *     or an `!important` reset-capable declaration exists) so normal stylesheets skip the
+ *     per-node selector scan in air-svg reset reads.
+ * Before the assembly exists (or when a stub assembly has no style resolver) every lookup
+ * returns null, so the registry falls back to inline style / presentation attributes only and
+ * `refresh()` recomputes signatures (version bump) once the resolver appears.
+ */
+export function createLiveSvgStyleBridge(options = {}) {
+  const opts = isObjectLike(options) ? options : {};
+  const getResolver = typeof opts.getResolver === 'function' ? opts.getResolver : () => null;
+  const mapNode = typeof opts.mapNode === 'function' ? opts.mapNode : (node) => node;
+  const getResolveOptions = typeof opts.getResolveOptions === 'function' ? opts.getResolveOptions : () => undefined;
+  const resolveLiveStyle = typeof opts.resolveLiveStyle === 'function' ? opts.resolveLiveStyle : null;
+
+  function currentResolver() {
+    let resolver = null;
+    try { resolver = getResolver(); } catch { resolver = null; }
+    if (!resolver || (typeof resolver !== 'object' && typeof resolver !== 'function')) return null;
+    return typeof resolver.resolveNode === 'function' ? resolver : null;
+  }
+
+  function mapPaired(liveNode) {
+    if (!liveNode || typeof liveNode !== 'object') return null;
+    let mapped;
+    try { mapped = mapNode(liveNode); } catch { mapped = null; }
+    return mapped && typeof mapped === 'object' ? mapped : null;
+  }
+
+  function resolveOptions() {
+    let value;
+    try { value = getResolveOptions(); } catch { value = undefined; }
+    return isObjectLike(value) ? value : undefined;
+  }
+
+  function cachedEntry(resolver, asmNode) {
+    const cache = resolver ? resolver._cache : null;
+    if (!cache || typeof cache.get !== 'function') return undefined;
+    try {
+      const entry = cache.get(asmNode);
+      return entry === null || entry === undefined ? undefined : entry;
+    } catch {
+      return undefined;
+    }
+  }
+
+  // Prefer the injected live-style hook (boot wires doc-sync's refreshLiveStyle, which
+  // invalidates stale resolver entries for dirty nodes before resolving); fall back to a
+  // direct resolver call when the hook is absent or returns nothing.
+  function resolveRecord(liveNode, resolver, asmNode, options) {
+    if (resolveLiveStyle) {
+      try {
+        const record = resolveLiveStyle(liveNode, resolver, options);
+        if (record !== null && record !== undefined) return record;
+      } catch {
+        // Fall through to the direct resolver call.
+      }
+    }
+    try {
+      const record = resolver.resolveNode(asmNode, options);
+      return record === null || record === undefined ? null : record;
+    } catch {
+      return null;
+    }
+  }
+
+  function resolveEntry(liveNode) {
+    const resolver = currentResolver();
+    if (!resolver) return undefined;
+    const asmNode = mapPaired(liveNode);
+    if (!asmNode) return undefined;
+    const record = resolveRecord(liveNode, resolver, asmNode, resolveOptions());
+    if (!record) return undefined;
+    return cachedEntry(resolver, asmNode);
+  }
+
+  // Map-compatible view without strong retention: air-svg's readResolverEntry checks
+  // `instanceof Map` and calls `.get(node)`, so entries are resolved on demand and never
+  // stored in the backing Map (detached live nodes cannot accumulate here).
+  class LiveResolverEntryCache extends Map {
+    get(liveNode) {
+      return resolveEntry(liveNode);
+    }
+
+    has(liveNode) {
+      return this.get(liveNode) !== undefined;
+    }
+  }
+
+  const entryCache = new LiveResolverEntryCache();
+  // Cache safety: keyed by the resolver's `_rules` array identity. Safe because
+  // StyleResolver.setRules replaces `_rules` with a fresh array (nothing mutates it in place),
+  // and the length check guards a same-identity append. A mutated-in-place array with unchanged
+  // length would serve stale filtered rules until the resolver replaces the array.
+  const filteredRulesCache = new WeakMap();
+
+  function relevantRules(resolver) {
+    let rules;
+    try { rules = resolver._rules; } catch { rules = null; }
+    if (!Array.isArray(rules) || rules.length === 0) return [];
+    const cached = filteredRulesCache.get(rules);
+    if (cached && cached.length === rules.length) return cached.rules;
+    const kept = [];
+    let sawReset = false;
+    let sawImportant = false;
+    for (let i = 0; i < rules.length; i += 1) {
+      const rule = rules[i];
+      if (!rule || typeof rule !== 'object' || !Array.isArray(rule.declarations)) continue;
+      let relevant = false;
+      for (let j = 0; j < rule.declarations.length; j += 1) {
+        const decl = rule.declarations[j];
+        if (!decl || typeof decl.prop !== 'string') continue;
+        const prop = normalizeBridgeProp(decl.prop);
+        if (!BRIDGE_RESET_PROPS.has(prop)) continue;
+        relevant = true;
+        if (isBridgeResetValue(decl.value)) sawReset = true;
+        if (decl.important === true) sawImportant = true;
+      }
+      if (relevant) kept.push(rule);
+    }
+    const result = sawReset || sawImportant ? kept : [];
+    filteredRulesCache.set(rules, { length: rules.length, rules: result });
+    return result;
+  }
+
+  return {
+    get _rules() {
+      const resolver = currentResolver();
+      return resolver ? relevantRules(resolver) : [];
+    },
+    get _cache() {
+      return entryCache;
+    },
+    resolveNode(liveNode) {
+      const resolver = currentResolver();
+      if (!resolver) return null;
+      const asmNode = mapPaired(liveNode);
+      if (!asmNode) return null;
+      const record = resolveRecord(liveNode, resolver, asmNode, resolveOptions());
+      if (record === null || record === undefined) return null;
+      return record;
+    },
+  };
+}
+
+/**
+ * Snapshot a user `options.resourceMap` (Map / array-like / plain object) into a fresh Map.
+ * The caller map is not mutated or adopted: boot owns the live map it passes to the assembly.
+ */
+export function seedBootResourceMap(userResourceMap) {
+  const map = new Map();
+  if (userResourceMap instanceof Map) {
+    for (const [key, value] of userResourceMap) map.set(String(key), value);
+    return map;
+  }
+  if (Array.isArray(userResourceMap) || ArrayBuffer.isView(userResourceMap)) {
+    for (let i = 0; i < userResourceMap.length; i += 1) map.set(String(i), userResourceMap[i]);
+    return map;
+  }
+  if (isObjectLike(userResourceMap)) {
+    const keys = Object.keys(userResourceMap);
+    for (let i = 0; i < keys.length; i += 1) map.set(keys[i], userResourceMap[keys[i]]);
+  }
+  return map;
+}
+
+function isMapTarget(target) {
+  return target instanceof Map;
+}
+
+/** Read the entry stored under `key` in a Map or plain-object resource target. */
+export function resourceTargetGet(target, key) {
+  if (target === null || target === undefined) return undefined;
+  if (isMapTarget(target)) return target.get(key);
+  if (typeof target === 'object') return target[key];
+  return undefined;
+}
+
+/** True when a Map or plain-object resource target already resolves `key`. */
+export function resourceTargetHas(target, key) {
+  if (target === null || target === undefined) return false;
+  if (isMapTarget(target)) return target.has(key);
+  if (typeof target === 'object') return Object.prototype.hasOwnProperty.call(target, key);
+  return false;
+}
+
+/** Insert `value` under `key` without overwriting an existing entry. Returns true if inserted. */
+export function resourceTargetSetIfAbsent(target, key, value) {
+  if (target === null || target === undefined) return false;
+  if (isMapTarget(target)) {
+    if (target.has(key)) return false;
+    target.set(key, value);
+    return true;
+  }
+  if (typeof target === 'object') {
+    if (Object.prototype.hasOwnProperty.call(target, key)) return false;
+    Object.defineProperty(target, key, {
+      value,
+      writable: true,
+      enumerable: true,
+      configurable: true,
+    });
+    return true;
+  }
+  return false;
+}
+
+/** Delete a key previously inserted into a Map or plain-object target. */
+export function resourceTargetDelete(target, key) {
+  if (target === null || target === undefined) return false;
+  if (isMapTarget(target)) return target.delete(key);
+  if (typeof target === 'object' && Object.prototype.hasOwnProperty.call(target, key)) {
+    return delete target[key];
+  }
+  return false;
+}
+
+/** Number of entries currently visible in a Map or plain-object resource target. */
+export function resourceTargetSize(target) {
+  if (target === null || target === undefined) return 0;
+  if (isMapTarget(target)) return target.size;
+  if (typeof target === 'object') return Object.keys(target).length;
+  return 0;
+}
+
+/**
+ * Convert a decoded document image cache entry `{ image, width, height }` into the render-plan
+ * resource shape keyed by `src` (raw attribute string). `image` is the decoded host handle.
+ */
+export function documentImageResource(src, entry) {
+  const width = positiveDimension(entry && entry.width);
+  const height = positiveDimension(entry && entry.height);
+  if (!entry || width === null || height === null) return null;
+  const image = entry.image !== undefined && entry.image !== null ? entry.image : entry;
+  return {
+    image,
+    width: Math.trunc(width),
+    height: Math.trunc(height),
+    naturalWidth: Math.trunc(width),
+    naturalHeight: Math.trunc(height),
+    src,
+    resourceId: src,
+  };
+}

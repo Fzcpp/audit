@@ -7,6 +7,10 @@
  *   - getMetrics(face) -> { unitsPerEm, ascent, descent, lineGap, ... }（px，ascent/descent 均为正幅值）
  *
  * face 参数可以是 openFace 返回的 face 句柄、{ family, sizePx, weight, style } 字体描述，或省略（用当前默认 face）。
+ * 同 family 多 face 时按「样式偏好序（italic/oblique 互为次选、normal 最后）+ CSS Fonts 4 字重回退桶
+ *（目标 400–500 取 [target,500] 最小字重优先等，与 air-font-stack weightPreferenceRank 同口径）」选最近的 face
+ *（未指定 weight/style 时不参与排序、保持注册序）；字体描述还可带 fallbackFamilies / fallbacks / fallbackFamily
+ * 回退链，主 family 未注册时依次尝试回退 family，全部未注册才抛 FACE_NOT_FOUND。
  * codePoint 参数只接受整数 codePoint 或恰好单个 code point 的字符串；多字符字符串（如 'AV'）抛 INVALID_CODE_POINT。
  * fontMetrics 支持 fontMetrics(faceOrSpec)、fontMetrics(fontBytes, { fontSizePx, faceIndex })（不注册 face、
  * 不改默认 face 的临时解析）与 fontMetrics(unitsPerEm, ascent, descent, lineGap)（纯数值归一化）三种形态。
@@ -226,7 +230,7 @@ export function createFontShaper(options = {}) {
   const preExports = extractExports(options.exports || options.instance || (extractExports(options.shaperSource) ? options.shaperSource : null))
     || (options.shaper && options.shaper.exports ? options.shaper.exports : null);
   if (preExports) {
-    return new AirFontShaper(preExports);
+    return new AirFontShaper(preExports, options);
   }
 
   let wasmModule = null;
@@ -267,7 +271,7 @@ export function createFontShaper(options = {}) {
         throw new FontShaperError('injected WebAssemblyModule returned a Promise; use await createFontShaperAsync(...)', FONT_SHAPER_ERROR.ASYNC_INSTANTIATE_REQUIRED);
       }
       const directExports = resolveExportsFromResult(produced);
-      if (directExports) return new AirFontShaper(directExports);
+      if (directExports) return new AirFontShaper(directExports, options);
       wasmModule = produced;
     }
   }
@@ -287,7 +291,7 @@ export function createFontShaper(options = {}) {
     if (!exportsObj) {
       throw new FontShaperError('injected instantiate did not return wasm exports or an Instance', FONT_SHAPER_ERROR.WASM_INSTANTIATE_FAILED);
     }
-    return new AirFontShaper(exportsObj);
+    return new AirFontShaper(exportsObj, options);
   }
 
   if (!WA) {
@@ -316,7 +320,7 @@ export function createFontShaper(options = {}) {
     if (!instance) {
       throw new Error('WebAssembly.Instance constructor unavailable');
     }
-    return new AirFontShaper(instance.exports);
+    return new AirFontShaper(instance.exports, options);
   } catch (err) {
     throw new FontShaperError(`failed to instantiate wasm module: ${err && err.message ? err.message : String(err)}`, FONT_SHAPER_ERROR.WASM_INSTANTIATE_FAILED, { cause: err });
   }
@@ -331,7 +335,7 @@ export async function createFontShaperAsync(options = {}) {
     throw new FontShaperError('createFontShaperAsync expects an options object', FONT_SHAPER_ERROR.INVALID_WASM_SOURCE);
   }
   const preExports = extractExports(options.exports || options.instance);
-  if (preExports) return new AirFontShaper(preExports);
+  if (preExports) return new AirFontShaper(preExports, options);
 
   const WA = resolveGlobalWebAssembly(options);
   let source = options.wasmBytes !== undefined ? options.wasmBytes : options.WebAssemblyModule;
@@ -342,7 +346,7 @@ export async function createFontShaperAsync(options = {}) {
       const result = await options.instantiate(source, options.imports || {});
       const exportsObj = resolveExportsFromResult(result);
       if (!exportsObj) throw new Error('no exports in instantiate result');
-      return new AirFontShaper(exportsObj);
+      return new AirFontShaper(exportsObj, options);
     } catch (err) {
       if (err instanceof FontShaperError) throw err;
       throw new FontShaperError(`injected async instantiate failed: ${err && err.message ? err.message : String(err)}`, FONT_SHAPER_ERROR.WASM_INSTANTIATE_FAILED, { cause: err });
@@ -356,7 +360,7 @@ export async function createFontShaperAsync(options = {}) {
   try {
     if (isWasmModuleLike(source, WA)) {
       const instance = await WA.instantiate(source, options.imports || {});
-      return new AirFontShaper(instance.exports || instance);
+      return new AirFontShaper(instance.exports || instance, options);
     }
     if (source instanceof Uint8Array || source instanceof ArrayBuffer || ArrayBuffer.isView(source)) {
       const bytes = toUint8Array(source, 'wasmBytes');
@@ -364,11 +368,11 @@ export async function createFontShaperAsync(options = {}) {
         const result = await WA.instantiate(bytes, options.imports || {});
         const exportsObj = resolveExportsFromResult(result);
         if (!exportsObj) throw new Error('no exports in WebAssembly.instantiate result');
-        return new AirFontShaper(exportsObj);
+        return new AirFontShaper(exportsObj, options);
       }
       const mod = new WA.Module(bytes);
       const instance = new WA.Instance(mod, options.imports || {});
-      return new AirFontShaper(instance.exports);
+      return new AirFontShaper(instance.exports, options);
     }
   } catch (err) {
     throw new FontShaperError(`async wasm instantiation failed: ${err && err.message ? err.message : String(err)}`, FONT_SHAPER_ERROR.WASM_INSTANTIATE_FAILED, { cause: err });
@@ -397,15 +401,98 @@ function normalizeWeight(weight) {
 }
 
 function normalizeStyle(style) {
-  return typeof style === 'string' && style.trim() ? style.trim().toLowerCase() : 'normal';
+  return typeof style === 'string' && style.trim()
+    ? style.trim().toLowerCase().split(/\s+/)[0]
+    : 'normal';
 }
 
+// CSS Fonts 样式偏好序：请求样式最优先，其余斜体类互为次选、normal 兜底（与 air-font-stack 同口径）。
+const STYLE_PREFERENCE_ORDER = Object.freeze({
+  normal: Object.freeze(['normal', 'oblique', 'italic']),
+  italic: Object.freeze(['italic', 'oblique', 'normal']),
+  oblique: Object.freeze(['oblique', 'italic', 'normal']),
+});
+
+function stylePreferenceRank(recStyle, wantStyle) {
+  if (recStyle === wantStyle) return 0;
+  const order = STYLE_PREFERENCE_ORDER[wantStyle];
+  if (!order) return 1;
+  const idx = order.indexOf(recStyle);
+  return idx >= 0 ? idx : order.length;
+}
+
+// CSS Fonts 4 字重回退桶（与 air-font-stack index.mjs weightPreferenceRank 同口径，本地实现避免反向依赖）：
+// 目标 400..500：先取 [target,500] 内最小字重，再取 target 以下最大字重，最后取 >500 最小字重；
+// 目标 <400：先取 <=target 最大字重，再取 >target 最小字重；目标 >500：先取 >=target 最小字重，再取 <target 最大字重。
+function weightPreferenceRank(weight, target) {
+  if (target >= 400 && target <= 500) {
+    if (weight >= target && weight <= 500) return [0, weight];
+    if (weight < target) return [1, -weight];
+    return [2, weight];
+  }
+  if (target < 400) {
+    if (weight <= target) return [0, -weight];
+    return [1, weight];
+  }
+  if (weight >= target) return [0, weight];
+  return [1, -weight];
+}
+
+function compareWeightRank(a, b) {
+  if (a[0] !== b[0]) return a[0] - b[0];
+  return a[1] - b[1];
+}
+
+// 在同 family 候选 face 中选样式最近、CSS Fonts 4 字重桶最优者；未指定项不参与排序、平局保持注册序。
+function pickBestFace(candidates, wantWeight, wantStyle) {
+  let best = null;
+  let bestStyleRank = Infinity;
+  let bestWeightRank = null;
+  for (const rec of candidates) {
+    const styleRank = wantStyle === undefined ? 0 : stylePreferenceRank(rec.style, wantStyle);
+    const weightRank = wantWeight === undefined
+      ? [0, 0]
+      : weightPreferenceRank(Number(rec.weight) || 400, wantWeight);
+    if (best === null || styleRank < bestStyleRank
+      || (styleRank === bestStyleRank && compareWeightRank(weightRank, bestWeightRank) < 0)) {
+      best = rec;
+      bestStyleRank = styleRank;
+      bestWeightRank = weightRank;
+    }
+  }
+  return best;
+}
+
+// 归一化字体描述上的回退 family 链（fallbackFamilies / fallbacks / fallbackFamily，数组或逗号字符串）。
+function fallbackFamilyKeys(target) {
+  if (!target || typeof target !== 'object') return [];
+  const raw = target.fallbackFamilies !== undefined
+    ? target.fallbackFamilies
+    : (target.fallbacks !== undefined ? target.fallbacks : target.fallbackFamily);
+  if (raw === undefined || raw === null) return [];
+  const list = Array.isArray(raw) ? raw : String(raw).split(',');
+  const keys = [];
+  for (const item of list) {
+    const key = normalizeFontFamilyKey(item);
+    if (key && !keys.includes(key)) keys.push(key);
+  }
+  return keys;
+}
+
+// Per-face metrics cache bound: distinct font sizes are caller-driven
+// (e.g. per-frame zoom sizes), so the cache must not grow without limit.
+// Default 64 sizes per face (LRU by Map insertion order); 0 means unbounded.
+export const DEFAULT_METRICS_CACHE_LIMIT = 64;
+
 export class AirFontShaper {
-  constructor(exportsObj) {
+  constructor(exportsObj, options = {}) {
     const check = validateFontShaperExports(exportsObj);
     if (!check.ok) {
       throw new FontShaperError(`font shaper wasm missing required exports: ${check.missing.join(', ')}`, FONT_SHAPER_ERROR.MISSING_EXPORT, { missing: check.missing });
     }
+    const opts = options && typeof options === 'object' ? options : {};
+    const limitRaw = opts.metricsCacheLimit === undefined ? DEFAULT_METRICS_CACHE_LIMIT : Number(opts.metricsCacheLimit);
+    this.metricsCacheLimit = Number.isInteger(limitRaw) && limitRaw >= 0 ? limitRaw : DEFAULT_METRICS_CACHE_LIMIT;
     this.exports = exportsObj;
     this.memory = exportsObj.memory;
     this.face = null;
@@ -444,7 +531,12 @@ export class AirFontShaper {
     const owner = `font:${faceRec.id}`;
     if (state.loaded && state.faceId === faceRec.id && state.sizePx === sizePx && state.inputOwner === owner) {
       const cached = faceRec.metricsBySize.get(sizePx);
-      if (cached) return cached;
+      if (cached) {
+        // LRU touch: reinsert so the bound below evicts the least-recent size.
+        faceRec.metricsBySize.delete(sizePx);
+        faceRec.metricsBySize.set(sizePx, cached);
+        return cached;
+      }
     }
     if (state.inputOwner !== owner) {
       this._writeBytesToInput(faceRec.bytes);
@@ -495,7 +587,16 @@ export class AirFontShaper {
       lineGapUnits: scale ? Math.round(lineGap * scale) : 0,
       faceIndex: faceRec.faceIndex,
     };
+    faceRec.metricsBySize.delete(sizePx);
     faceRec.metricsBySize.set(sizePx, metrics);
+    const cacheLimit = this.metricsCacheLimit;
+    if (cacheLimit > 0) {
+      while (faceRec.metricsBySize.size > cacheLimit) {
+        const oldest = faceRec.metricsBySize.keys().next().value;
+        if (oldest === undefined) break;
+        faceRec.metricsBySize.delete(oldest);
+      }
+    }
     state.faceId = faceRec.id;
     state.sizePx = sizePx;
     state.inputOwner = owner;
@@ -610,11 +711,18 @@ export class AirFontShaper {
       const key = normalizeFontFamilyKey(famInput);
       const wantWeight = typeof target === 'object' && target.weight !== undefined ? normalizeWeight(target.weight) : undefined;
       const wantStyle = typeof target === 'object' && target.style !== undefined ? normalizeStyle(target.style) : undefined;
-      rec = this._faces.find((r) => r.familyKey === key
-        && (wantWeight === undefined || r.weight === wantWeight)
-        && (wantStyle === undefined || r.style === wantStyle))
-        || this._faces.find((r) => r.familyKey === key)
-        || null;
+      rec = null;
+      const candidateKeys = [key];
+      for (const fbKey of fallbackFamilyKeys(target)) {
+        if (fbKey !== key && !candidateKeys.includes(fbKey)) candidateKeys.push(fbKey);
+      }
+      for (const candidateKey of candidateKeys) {
+        const candidates = this._faces.filter((r) => r.familyKey === candidateKey);
+        if (candidates.length > 0) {
+          rec = pickBestFace(candidates, wantWeight, wantStyle);
+          break;
+        }
+      }
       if (!rec) {
         throw new FontShaperError(`no face registered for family "${String(famInput)}"; call openFace(fontBytes, { family }) first`, FONT_SHAPER_ERROR.FACE_NOT_FOUND);
       }
@@ -863,15 +971,31 @@ export class AirFontShaper {
 
   /**
    * 导出纯 FontMetricsProvider 接口，直接传给 layoutText({ metricsProvider })。
+   * defaults 可带 fallbackFamilies / fallbacks / fallbackFamily 回退链：主 family 未注册时按链依次回退（见 _resolveFace）。
    */
   toMetricsProvider(defaults = {}) {
     const shaper = this;
     const defaultFamily = defaults.family;
     const defaultSizePx = defaults.sizePx !== undefined ? defaults.sizePx : defaults.fontSizePx;
+    const defaultFallbacks = defaults.fallbackFamilies !== undefined
+      ? defaults.fallbackFamilies
+      : (defaults.fallbacks !== undefined ? defaults.fallbacks : defaults.fallbackFamily);
     const resolveTarget = (face) => {
-      if (face !== undefined && face !== null) return face;
+      if (face !== undefined && face !== null) {
+        if (defaultFallbacks !== undefined
+          && typeof face === 'object'
+          && !face[FACE_REC]
+          && face.fallbackFamilies === undefined
+          && face.fallbacks === undefined
+          && face.fallbackFamily === undefined) {
+          return { ...face, fallbackFamilies: defaultFallbacks };
+        }
+        return face;
+      }
       if (defaultFamily !== undefined) {
-        return { family: defaultFamily, sizePx: defaultSizePx !== undefined ? defaultSizePx : face && face.sizePx };
+        const target = { family: defaultFamily, sizePx: defaultSizePx !== undefined ? defaultSizePx : face && face.sizePx };
+        if (defaultFallbacks !== undefined) target.fallbackFamilies = defaultFallbacks;
+        return target;
       }
       return undefined;
     };

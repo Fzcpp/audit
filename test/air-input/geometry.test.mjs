@@ -116,29 +116,29 @@ test('compareStackKeys compares lexicographically with longer-prefix-wins', () =
 });
 
 test('readStyleInfo handles CSS-style objects with camel/kebab keys and global keywords', () => {
-  assert.deepEqual(readStyleInfo(null), { displayNone: false, visibilityHidden: false, pointerEventsNone: false, zIndex: 0 });
+  assert.deepEqual(readStyleInfo(null), { displayNone: false, visibilityHidden: false, pointerEventsNone: false, zIndex: 0, effectiveZ: 0, stackingContext: false });
   assert.deepEqual(
     readStyleInfo({ display: 'none', visibility: 'hidden', pointerEvents: 'none', zIndex: '7' }),
-    { displayNone: true, visibilityHidden: true, pointerEventsNone: true, zIndex: 7 },
+    { displayNone: true, visibilityHidden: true, pointerEventsNone: true, zIndex: 7, effectiveZ: 7, stackingContext: true },
   );
   assert.deepEqual(
     readStyleInfo({ 'pointer-events': 'none', 'z-index': '-3', visibility: 'collapse', display: 'block' }),
-    { displayNone: false, visibilityHidden: true, pointerEventsNone: true, zIndex: -3 },
+    { displayNone: false, visibilityHidden: true, pointerEventsNone: true, zIndex: -3, effectiveZ: -3, stackingContext: true },
   );
   assert.deepEqual(
     readStyleInfo({ display: 'block', visibility: 'visible', pointerEvents: 0, zIndex: 'auto' }),
-    { displayNone: false, visibilityHidden: false, pointerEventsNone: false, zIndex: 0 },
+    { displayNone: false, visibilityHidden: false, pointerEventsNone: false, zIndex: 0, effectiveZ: 0, stackingContext: false },
   );
   assert.deepEqual(
     readStyleInfo({ display: 'NONE', zIndex: 2.9 }),
-    { displayNone: true, visibilityHidden: false, pointerEventsNone: false, zIndex: 2 },
+    { displayNone: true, visibilityHidden: false, pointerEventsNone: false, zIndex: 2, effectiveZ: 2, stackingContext: true },
   );
 });
 
 test('readStyleInfo handles numeric style-contract enums and 80-word StyleRecords', () => {
   assert.deepEqual(
     readStyleInfo({ display: DISPLAY.NONE, visibility: VISIBILITY.HIDDEN, pointerEvents: POINTER_EVENTS.NONE, zIndex: 4 }),
-    { displayNone: true, visibilityHidden: true, pointerEventsNone: true, zIndex: 4 },
+    { displayNone: true, visibilityHidden: true, pointerEventsNone: true, zIndex: 4, effectiveZ: 4, stackingContext: true },
   );
   const rec = createStyleRecord();
   writeStyleU32(rec, STYLE_U32.DISPLAY, DISPLAY.NONE);
@@ -146,16 +146,16 @@ test('readStyleInfo handles numeric style-contract enums and 80-word StyleRecord
   writeStyleU32(rec, STYLE_U32.POINTER_EVENTS, POINTER_EVENTS.NONE);
   writeStyleI32(rec, STYLE_U32.Z_INDEX, -6);
   assert.deepEqual(readStyleInfo(rec), {
-    displayNone: true, visibilityHidden: true, pointerEventsNone: true, zIndex: -6,
+    displayNone: true, visibilityHidden: true, pointerEventsNone: true, zIndex: -6, effectiveZ: -6, stackingContext: true,
   });
   const defaults = createStyleRecord();
   assert.deepEqual(readStyleInfo(defaults), {
-    displayNone: false, visibilityHidden: false, pointerEventsNone: false, zIndex: 0,
+    displayNone: false, visibilityHidden: false, pointerEventsNone: false, zIndex: 0, effectiveZ: 0, stackingContext: false,
   });
   assert.deepEqual(readStyleInfo(defaults.buffer), {
-    displayNone: false, visibilityHidden: false, pointerEventsNone: false, zIndex: 0,
+    displayNone: false, visibilityHidden: false, pointerEventsNone: false, zIndex: 0, effectiveZ: 0, stackingContext: false,
   });
   assert.deepEqual(readStyleInfo(new Uint32Array(79)), {
-    displayNone: false, visibilityHidden: false, pointerEventsNone: false, zIndex: 0,
+    displayNone: false, visibilityHidden: false, pointerEventsNone: false, zIndex: 0, effectiveZ: 0, stackingContext: false,
   });
 });

@@ -21,6 +21,8 @@
  *                         failed-script/boot-error diagnostics)
  *   ?shaper=<url>         FontShaper wasm URL override
  *   ?fonts=0              disable the server-provided system font manifest for this page
+ *   ?preserve-drawing-buffer=0  disable the M566 `preserveDrawingBuffer: true` context override
+ *                         (default enabled so the runner screenshot can read webgl2-3d frames)
  *
  * When the sample server runs with `--system-fonts` (opt-in local font parity), the runner
  * config carries `fontsManifestUrl: '/fonts/manifest'` so `browser-boot.mjs` loads the served
@@ -91,6 +93,13 @@ export function resolveRunnerConfig(options = {}) {
     && options.fontsManifestUrl.length > 0
     ? options.fontsManifestUrl
     : null;
+  // M566: the runner captures screenshots, so boot-owned WebGL2 contexts keep their last
+  // frame readable unless the query explicitly disables it.
+  const rawPreserve = typeof query['preserve-drawing-buffer'] === 'string'
+    ? query['preserve-drawing-buffer'].trim().toLowerCase()
+    : '';
+  const preserveDrawingBuffer = !(rawPreserve === '0' || rawPreserve === 'false'
+    || rawPreserve === 'off' || rawPreserve === 'no');
   return {
     gameId,
     gameBaseUrl,
@@ -101,6 +110,7 @@ export function resolveRunnerConfig(options = {}) {
     scriptErrors,
     shaperUrl: typeof query.shaper === 'string' && query.shaper.length > 0 ? query.shaper : null,
     fontsManifestUrl,
+    preserveDrawingBuffer,
     cacheBust: typeof query.v === 'string' && query.v.length > 0 ? query.v : null,
     gameDir: typeof options.gameDir === 'string' && options.gameDir.length > 0 ? options.gameDir : null,
   };
@@ -120,6 +130,7 @@ export function renderRunnerPage(options = {}) {
     scriptErrors: cfg.scriptErrors,
     ...(cfg.shaperUrl ? { shaperUrl: cfg.shaperUrl } : {}),
     ...(cfg.fontsManifestUrl ? { fontsManifestUrl: cfg.fontsManifestUrl } : {}),
+    preserveDrawingBuffer: cfg.preserveDrawingBuffer,
   });
   const lines = [
     '<!doctype html>',

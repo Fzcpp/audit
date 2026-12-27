@@ -37,6 +37,18 @@
  * - **第一版不做 margin collapse**：块流中相邻兄弟的 margin-bottom + margin-top 直接相加，
  *   父子 margin 也不合并。
  * - 块流 width:auto 填满包含块内容宽；shrink-to-fit 只用 max-content 首选宽（不计算 min-content）。
+ * - M579 内在尺寸与行内盒口径（CSS2 §10.3.1 / §9.4.2、CSS Sizing §2/§5.2）：非替换行内元素
+ *   在行内格式化上下文中的 width/min-width/max-width 一律忽略（内在贡献与定位钳制都不生效，
+ *   % 宽同样忽略）；百分比 width 在内在尺寸计算中按 auto 处理（定位阶段仍按包含块定尺寸）；
+ *   M605 起百分比 min-width 在内在尺寸计算中按 0、百分比 max-width 按 none 处理
+ *   （§5.2 循环百分比；定位阶段对确定包含块仍按百分比解析）；文本 min-content 为
+ *   软换行机会处最宽的不可断片（词/CJK 单字，nowrap/pre 保持全宽）；混排子项的
+ *   max/min-content 取最宽行内 run 而非跨块级子项求和；非替换行内的垂直
+ *   margin 与垂直 padding/border 不影响行盒高度与内容偏移（contentY = y、auto 高度仅取
+ *   内容高、paddingBox 高度与 box.h 一致；水平 margin/padding/border 照常生效，垂直
+ *   padding/border 的视觉溢出绘制不在本引擎模型内）。flex/grid 项（含内在贡献与
+ *   flex 基准）与绝对/固定定位盒按 blockified 语义继续尊重 width/min/max（blockified 标志
+ *   显式传入内在宽度核心，不靠 display 猜测）。
  * - CSS 可折叠纯空白文本节点（仅含 `[ \t\r\n\f]`）在 block / flex / grid / inline 格式化中不产生
  *   item、不占 gap、不占网格单元、不产生行高（`white-space` 为 `pre` / `pre-wrap` / `break-spaces`
  *   （含枚举值 3 与原始值 5 或对应字符串）时保留并照常测量；`nowrap` / `pre-line` 仍视为可折叠）。
@@ -95,10 +107,13 @@
  *   避免嵌套网格重复评估呈指数爆炸。
  *   已知近似：不支持命名线/具名区域/grid-template-areas/subgrid；repeat(auto-fill|auto-fit) 只算 1 次；
  *   fit-content(x) 按 minmax(auto, x)；justify-content/align-content 仅控制 auto 轨道是否拉伸；
- *   文本换行 min-content 等于实测宽；百分比轨道在 intrinsic sizing 中按 auto。
+ *   文本 min-content 为软换行机会处最宽不可断片（M605）；百分比轨道在 intrinsic sizing 中按 auto。
  * - position：static / relative（left/top/right/bottom 偏移，不影响兄弟流）/ absolute（相对最近非 static
  *   祖先的 padding box，无则相对视口）/ fixed（相对视口）。absolute/fixed 的 width/height 支持
- *   left+right / top+bottom 拉伸。
+ *   left+right / top+bottom 拉伸。M605 起块流中 auto inset 的 absolute 盒按静态位置
+ *   （假设在流中的位置，行内级在行内、块级在新行）放置，出流盒不影响其后流内内容的位置；
+ *   flex/grid 容器内与 fixed
+ *   仍按包含块原点回退。
  * - overflow：overflowX 或 overflowY 任一为 HIDDEN / SCROLL / AUTO / CLIP 时，该盒的 padding box
  *   成为其后代的裁剪框；后代的 `clipRect` 是祖先裁剪框逐层交集（null 表示无裁剪）。
  *   盒自身的 `clipRect` 只含祖先裁剪（自身 overflow 不裁自己）。fixed 元素逃逸祖先 overflow 裁剪（clipRect=null）。
@@ -112,6 +127,29 @@
  *   space-between / space-around / space-evenly（NORMAL 按 flex-start）。不实现 align-self / align-content。
  * - 文本节点识别：带数值 `nodeType` 时仅 `nodeType === 3` 是文本节点（元素/文档/片段永不是，即便其 `text` getter 返回字符串）；无数值 `nodeType` 时回退到 `type === 'text' | '#text'` 或「带字符串 `text` 且没有子节点」。
  * - 子节点读取：优先 `childNodes`，其次 `children`。
+ * - 伪元素盒（`::before` / `::after`）：`layoutTree(root, { ..., getPseudoStyle?, getPseudoBox?, getPseudoContent? })`
+ *   或独立入口 `layoutPseudos(root, options)`。回调签名为 `(originNode, pseudo)`，`pseudo` 固定为规范化
+ *   `'::before'` / `'::after'`（查找辅助 `lookupPseudoBox(pseudos, node, pseudo)` 亦接受 `:before` / `before` /
+ *   `:after` / `after`）。`getPseudoStyle` 返回伪元素 StyleRecord（air-contracts 80-word 记录，
+ *   支持 `{buffer,f32,u32}` / TypedArray 视图 / 裸 ArrayBuffer 三种形态，非法记录按无伪盒降级不抛错）；`getPseudoBox`
+ *   可返回 StyleRecord 或描述对象 `{ style|styleRecord|record, content?|text?, marginAuto?, skip? }`，
+ *   两者都提供时 `getPseudoBox` 优先且其非 null 返回对该伪元素权威（仅含 skip/enabled/content 的抑制描述亦不再回退）；`getPseudoContent` 返回 CSS `content` 值或原始文本：带引号字面量按
+ *   CSS 字符串解码（反斜杠转义与 1–6 位十六进制转义、相邻字面量拼接），未加引号文本原样使用（`attr()` / `counter()` /
+ *   `url()` 等 CSS 函数值不求值，由回调返回解析后的文本或带引号字面量），`'none'` / `'normal'` 或
+ *   `{ skip: true }` / `{ enabled: false }` 表示不生成该伪元素；内容文本作为伪元素的子文本节点经
+ *   既有 `measureTextRun` 测量并按伪元素样式折行。伪元素作为源元素的首（`::before`）/ 尾（`::after`）子项进入
+ *   既有块流、行内流、flex、grid、绝对/固定定位与 overflow 裁剪算法，display（inline/inline-block/block/flex/
+ *   grid/none…）、box-sizing、padding/border/margin 均由伪元素 StyleRecord 解释；auto margin 支持记录
+ *   NaN 槽位、描述对象 `marginAuto` 字段与 `options.getMarginAuto(pseudoNode)` 钩子（合成伪节点带
+ *   `pseudoOf`（源节点）与 `pseudo`（`'::before'`/`'::after'`）字段，供钩子区分）。
+ *   返回对象新增 `pseudos: Map<originNode, Map<'::before'|'::after', LayoutBox>>`：每个伪元素盒为 LayoutBox
+ *   形状（x/y/w/h 为 border-box、contentX/Y/W/H 为 content-box、clipRect 为祖先裁剪交集、lines 为生成内容
+ *   文本的绝对行框、overflow 非 visible 时含 scrollWidth）；合成伪元素节点与内容文本节点不出现在 `nodes`
+ *   中，`stats.nodeCount` 只计真实节点（`stats.measuredTextNodes` 计入伪元素内容文本测量）。启用任一伪元素
+ *   回调时，每个参与布局的元素每趟布局对 `::before` / `::after` 各查询一次回调（按源节点缓存）；合成伪节点
+ *   使用 `tag`/`pseudo`/`pseudoOf` 字段且不提供 `tagName`，air-style resolver 侧钩子会将其视为非元素安全
+ *   返回 null。未提供 `getPseudoStyle` 或 `getPseudoBox` 时 `pseudos` 为空 Map，不调用任何伪元素回调，
+ *   节点布局、裁剪、统计与旧行为完全一致（`getPseudoStyle` 返回 null 的同构降级亦然）。
  */
 
 import {
@@ -124,6 +162,7 @@ import {
   OVERFLOW,
   POSITION,
   STYLE_U32,
+  TEXT_ALIGN,
   UNIT,
   WHITE_SPACE,
   createStyleRecord,
@@ -150,6 +189,8 @@ export const LAYOUT_SPEC = Object.freeze({
   autoMarginsVia: 'options.getMarginAuto|NaN margin slots|style string fields',
   whitespaceCollapse: 'collapsed-whitespace-text-nodes-skipped',
   inlineTextWrap: 'measureTextRun.maxWidth|line-break-fallback',
+  pseudoElementsVia: 'options.getPseudoStyle|options.getPseudoBox|options.getPseudoContent',
+  pseudoBoxesKeying: 'Map<originNode, Map<"::before"|"::after", LayoutBox>>',
 });
 
 const EMPTY_ARRAY = Object.freeze([]);
@@ -230,6 +271,279 @@ function getNodeText(node) {
 function getChildren(node) {
   if (isTextNode(node)) return EMPTY_ARRAY;
   return childListOf(node);
+}
+
+// ---------------------------------------------------------------------------
+// 伪元素盒（::before / ::after）
+// ---------------------------------------------------------------------------
+
+export const PSEUDO_BEFORE = '::before';
+export const PSEUDO_AFTER = '::after';
+export const PSEUDO_ELEMENTS = Object.freeze([PSEUDO_BEFORE, PSEUDO_AFTER]);
+
+const PSEUDO_RECORD = Symbol('airPseudoRecord');
+const PSEUDO_ORIGIN = Symbol('airPseudoOrigin');
+const PSEUDO_NAME = Symbol('airPseudoName');
+const PSEUDO_TEXT = Symbol('airPseudoText');
+const PSEUDO_PARENT = Symbol('airPseudoParent');
+
+const PSEUDO_CONTENT_SKIP = new Set(['none', 'normal']);
+
+function normalizePseudoName(pseudo) {
+  if (typeof pseudo !== 'string') return null;
+  let s = pseudo.trim().toLowerCase();
+  if (s.slice(0, 2) === '::') s = s.slice(2);
+  else if (s[0] === ':') s = s.slice(1);
+  if (s === 'before') return PSEUDO_BEFORE;
+  if (s === 'after') return PSEUDO_AFTER;
+  return null;
+}
+
+function decodeCssStringEscapes(text) {
+  let out = '';
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i];
+    if (ch !== '\\') { out += ch; continue; }
+    if (i + 1 >= text.length) break;
+    const next = text[i + 1];
+    if (next === '\n' || next === '\f') { i += 1; continue; }
+    if (next === '\r') { i += text[i + 2] === '\n' ? 2 : 1; continue; }
+    if (/[0-9a-fA-F]/.test(next)) {
+      let j = i + 1;
+      let hex = '';
+      while (j < text.length && hex.length < 6 && /[0-9a-fA-F]/.test(text[j])) {
+        hex += text[j];
+        j += 1;
+      }
+      if (j < text.length && (text[j] === ' ' || text[j] === '\t' || text[j] === '\n' || text[j] === '\r' || text[j] === '\f')) j += 1;
+      const cp = parseInt(hex, 16);
+      out += (cp === 0 || cp > 0x10ffff || (cp >= 0xd800 && cp <= 0xdfff)) ? '\uFFFD' : String.fromCodePoint(cp);
+      i = j - 1;
+      continue;
+    }
+    out += next;
+    i += 1;
+  }
+  return out;
+}
+
+function parsePseudoContentText(raw) {
+  const trimmed = raw.trim();
+  if (!trimmed) return { skip: false, text: '' };
+  const first = trimmed[0];
+  if (first !== '"' && first !== "'") {
+    if (PSEUDO_CONTENT_SKIP.has(trimmed.toLowerCase())) return { skip: true, text: '' };
+    return { skip: false, text: raw };
+  }
+  let out = '';
+  let consumed = false;
+  let i = 0;
+  while (i < trimmed.length) {
+    const ch = trimmed[i];
+    if (ch === ' ' || ch === '\t' || ch === '\n' || ch === '\r' || ch === '\f') { i += 1; continue; }
+    if (ch !== '"' && ch !== "'") { out += trimmed.slice(i); break; }
+    const quote = ch;
+    let j = i + 1;
+    let inner = '';
+    let closed = false;
+    while (j < trimmed.length) {
+      const c = trimmed[j];
+      if (c === '\\') {
+        inner += c;
+        if (j + 1 < trimmed.length) { inner += trimmed[j + 1]; j += 2; } else { j += 1; }
+        continue;
+      }
+      if (c === quote) { closed = true; break; }
+      inner += c;
+      j += 1;
+    }
+    out += decodeCssStringEscapes(inner);
+    consumed = true;
+    i = closed ? j + 1 : j;
+  }
+  return { skip: false, text: consumed ? out : trimmed };
+}
+
+function normalizePseudoContentValue(value) {
+  if (value === undefined || value === null || value === false) return { skip: false, text: '' };
+  if (typeof value === 'string') return parsePseudoContentText(value);
+  if (typeof value === 'number') return { skip: false, text: String(value) };
+  if (Array.isArray(value)) {
+    let out = '';
+    for (let i = 0; i < value.length; i++) {
+      const part = normalizePseudoContentValue(value[i]);
+      if (part.skip) return part;
+      out += part.text;
+    }
+    return { skip: false, text: out };
+  }
+  if (typeof value === 'object') {
+    if (value.skip === true || value.enabled === false) return { skip: true, text: '' };
+    if (value.content !== undefined) return normalizePseudoContentValue(value.content);
+    if (value.text !== undefined) return normalizePseudoContentValue(value.text);
+    return { skip: false, text: '' };
+  }
+  return { skip: false, text: '' };
+}
+
+function isStyleRecordLike(value) {
+  if (!value || typeof value !== 'object') return false;
+  // style-contract resolveViews 支持的三种形态：ArrayBuffer 本体 / TypedArray 视图 /
+  // { buffer, f32, u32 } 包装对象；裸 ArrayBuffer 没有 .buffer/.f32/.u32 属性，
+  // 需显式接受（跨 realm 时 instanceof 可能失效，toString 兜底）。
+  if (value instanceof ArrayBuffer || Object.prototype.toString.call(value) === '[object ArrayBuffer]') return true;
+  if (ArrayBuffer.isView(value)) return true;
+  // 包装对象必须满足 contract 的真实结构：buffer 为 ArrayBuffer 且 f32/u32 缺一，
+  // 或 f32 与 u32 同为 TypedArray 视图；{ buffer: 123 } 等伪造对象在此被拒，
+  // 不再穿透到 readStyleSnapshot 抛出未捕获 TypeError。
+  const bufIsAB = value.buffer instanceof ArrayBuffer
+    || Object.prototype.toString.call(value.buffer) === '[object ArrayBuffer]';
+  if (bufIsAB && (!value.u32 || !value.f32)) return true;
+  return !!value.f32 && !!value.u32
+    && ArrayBuffer.isView(value.f32) && ArrayBuffer.isView(value.u32);
+}
+
+function unwrapPseudoStyleValue(value) {
+  if (isStyleRecordLike(value)) return { style: value, descriptor: null };
+  if (!value || typeof value !== 'object') return null;
+  const keys = ['styleRecord', 'style', 'record'];
+  for (let i = 0; i < keys.length; i++) {
+    let rec;
+    try { rec = value[keys[i]]; } catch (_candidateError) { rec = undefined; }
+    if (isStyleRecordLike(rec)) return { style: rec, descriptor: value };
+  }
+  return null;
+}
+
+function readPseudoDescriptorFields(descriptor) {
+  const out = { skipped: false, contentRaw: undefined, marginAuto: undefined, hasContent: false };
+  if (!descriptor || typeof descriptor !== 'object') return out;
+  try {
+    if (descriptor.skip === true || descriptor.enabled === false) out.skipped = true;
+    if (descriptor.content !== undefined) {
+      out.contentRaw = descriptor.content;
+      out.hasContent = true;
+    } else if (descriptor.text !== undefined) {
+      out.contentRaw = descriptor.text;
+      out.hasContent = true;
+    }
+    if (descriptor.marginAuto !== undefined) out.marginAuto = descriptor.marginAuto;
+  } catch (_descriptorError) {
+    // Malformed descriptor accessors are treated as absent.
+  }
+  return out;
+}
+
+function readPseudoSpec(env, origin, pseudo) {
+  const state = { style: null, contentRaw: undefined, marginAuto: undefined, skipped: false };
+  // getPseudoBox 返回非 null/undefined 即为该伪元素的权威结果：裸 StyleRecord、
+  // 带 style 的描述对象，或仅含 skip/enabled/content 的抑制/内容描述对象都不再
+  // 回退 getPseudoStyle；仅当其返回 null/undefined（或非对象垃圾值）时才回退。
+  let boxAuthoritative = false;
+  if (typeof env.getPseudoBox === 'function') {
+    let value = null;
+    try { value = env.getPseudoBox(origin, pseudo); } catch (_pseudoBoxError) { value = null; }
+    if (value != null) {
+      let recordLike = false;
+      try { recordLike = isStyleRecordLike(value); } catch (_recordCheckError) { recordLike = false; }
+      if (recordLike) {
+        state.style = value;
+        boxAuthoritative = true;
+      } else if (typeof value === 'object') {
+        boxAuthoritative = true;
+        const fields = readPseudoDescriptorFields(value);
+        if (fields.skipped) state.skipped = true;
+        if (fields.hasContent) state.contentRaw = fields.contentRaw;
+        if (fields.marginAuto !== undefined) state.marginAuto = fields.marginAuto;
+        let unwrapped = null;
+        try { unwrapped = unwrapPseudoStyleValue(value); } catch (_pseudoBoxUnwrapError) { unwrapped = null; }
+        if (unwrapped) state.style = unwrapped.style;
+      }
+    }
+  }
+  if (!boxAuthoritative && state.style == null && typeof env.getPseudoStyle === 'function') {
+    let value = null;
+    try { value = env.getPseudoStyle(origin, pseudo); } catch (_pseudoStyleError) { value = null; }
+    let unwrapped = null;
+    try { unwrapped = unwrapPseudoStyleValue(value); } catch (_pseudoStyleUnwrapError) { unwrapped = null; }
+    if (unwrapped) {
+      state.style = unwrapped.style;
+      const fields = readPseudoDescriptorFields(unwrapped.descriptor);
+      if (fields.skipped) state.skipped = true;
+      if (fields.hasContent && state.contentRaw === undefined) state.contentRaw = fields.contentRaw;
+      if (fields.marginAuto !== undefined && state.marginAuto === undefined) state.marginAuto = fields.marginAuto;
+    }
+  }
+  if (state.skipped || state.style == null) return null;
+  if (typeof env.getPseudoContent === 'function') {
+    let value;
+    try { value = env.getPseudoContent(origin, pseudo); } catch (_pseudoContentError) { value = undefined; }
+    if (value !== undefined && value !== null) state.contentRaw = value;
+  }
+  let content;
+  try { content = normalizePseudoContentValue(state.contentRaw); } catch (_contentError) { content = { skip: false, text: '' }; }
+  if (content.skip) return null;
+  let snap;
+  try { snap = getSnapshot(env, state.style); } catch (_snapshotError) { return null; }
+  if (snap.display === DISPLAY.NONE) return null;
+  return { style: state.style, text: content.text, marginAuto: state.marginAuto };
+}
+
+function createPseudoNode(origin, pseudo, spec) {
+  const record = spec.style;
+  let textNode = null;
+  if (spec.text !== '') {
+    textNode = {
+      type: 'text',
+      nodeType: 3,
+      text: spec.text,
+      styleRecord: record,
+      [PSEUDO_RECORD]: record,
+      [PSEUDO_ORIGIN]: origin,
+      [PSEUDO_NAME]: pseudo,
+      [PSEUDO_TEXT]: true,
+    };
+  }
+  const pseudoNode = {
+    nodeType: 1,
+    tag: pseudo,
+    pseudoOf: origin,
+    pseudo,
+    styleRecord: record,
+    childNodes: textNode ? [textNode] : [],
+    [PSEUDO_RECORD]: record,
+    [PSEUDO_ORIGIN]: origin,
+    [PSEUDO_NAME]: pseudo,
+  };
+  if (textNode) textNode[PSEUDO_PARENT] = pseudoNode;
+  if (spec.marginAuto !== undefined) pseudoNode.pseudoMarginAuto = spec.marginAuto;
+  return pseudoNode;
+}
+
+function isPseudoNode(node) {
+  return !!node && typeof node === 'object' && node[PSEUDO_RECORD] !== undefined;
+}
+
+// 取参与布局的子项列表：启用伪元素回调时在源元素首/尾注入 ::before / ::after 合成子节点（每个源节点
+// 每趟布局最多解析一次，结果缓存于 env.pseudoChildrenCache；合成伪节点自身不再注入伪元素）。
+function getFlowChildren(env, node) {
+  const base = getChildren(node);
+  if (!env.pseudoEnabled) return base;
+  if (!node || typeof node !== 'object' || isTextNode(node) || isPseudoNode(node)) return base;
+  if (typeof node.nodeType === 'number' && node.nodeType !== 1) return base;
+  const cached = env.pseudoChildrenCache.get(node);
+  if (cached !== undefined) return cached;
+  const beforeSpec = readPseudoSpec(env, node, PSEUDO_BEFORE);
+  const afterSpec = readPseudoSpec(env, node, PSEUDO_AFTER);
+  let out = base;
+  if (beforeSpec || afterSpec) {
+    out = [];
+    if (beforeSpec) out.push(createPseudoNode(node, PSEUDO_BEFORE, beforeSpec));
+    for (let i = 0; i < base.length; i++) out.push(base[i]);
+    if (afterSpec) out.push(createPseudoNode(node, PSEUDO_AFTER, afterSpec));
+  }
+  env.pseudoChildrenCache.set(node, out);
+  return out;
 }
 
 // ---------------------------------------------------------------------------
@@ -467,6 +781,9 @@ function marginAutoOf(env, node, record) {
       if (node.style != null) readMarginAutoFromStyleFields(node.style, out);
     } catch (_styleError) { /* ignore */ }
   }
+  if (node && typeof node === 'object' && node.pseudoMarginAuto !== undefined) {
+    try { parseMarginAutoHookValue(node.pseudoMarginAuto, out); } catch (_pseudoMarginAutoError) { /* ignore */ }
+  }
   if (typeof env.getMarginAuto === 'function') {
     try { parseMarginAutoHookValue(env.getMarginAuto(node), out); } catch (_hookError) { /* ignore */ }
   }
@@ -607,10 +924,14 @@ function resolveLength(len, base, S, vp, rootFontSize) {
   }
 }
 
-function clampWidthConstraint(S, E, borderW, isBorderBox, cbW, vp, rootFontSize) {
+function clampWidthConstraint(S, E, borderW, isBorderBox, cbW, vp, rootFontSize, intrinsicPct = false) {
   const pad = E.padH + E.borH;
-  const minV = resolveLength(S.minW, cbW, S, vp, rootFontSize);
-  const maxV = resolveLength(S.maxW, cbW, S, vp, rootFontSize);
+  // M605: during intrinsic sizing a percentage min-width acts as 0 and a
+  // percentage max-width as none (CSS Sizing §5.2 cyclic percentages),
+  // instead of resolving against the outer containing block. Definite-CB
+  // placement keeps resolving percentages normally.
+  const minV = intrinsicPct && S.minW && S.minW.u === UNIT.PCT ? null : resolveLength(S.minW, cbW, S, vp, rootFontSize);
+  const maxV = intrinsicPct && S.maxW && S.maxW.u === UNIT.PCT ? null : resolveLength(S.maxW, cbW, S, vp, rootFontSize);
   let out = borderW;
   if (maxV != null) {
     const hi = isBorderBox ? maxV : maxV + pad;
@@ -930,6 +1251,7 @@ function wrapFallbackText(env, text, style, record, maxWidth, baseHeight) {
 
 function measureText(env, node, maxWidth, styleOverride) {
   const wKey = widthCacheKey(maxWidth);
+  const unboundedKey = widthCacheKey(undefined);
   let byNode = env.measureCache.get(node);
   if (!byNode) {
     byNode = new Map();
@@ -942,8 +1264,26 @@ function measureText(env, node, maxWidth, styleOverride) {
     ? styleOverride
     : getSnapshot(env, record == null ? null : record);
   if (typeof env.measureTextRun === 'function') env.measuredTextNodes.add(node);
-  let measured = measureRunRaw(env, text, style, record == null ? null : record, maxWidth);
-  if (Number.isFinite(maxWidth) && maxWidth > 0 && allowsSoftWrap(style.whiteSpace)
+  const softWrap = allowsSoftWrap(style.whiteSpace);
+  const bounded = Number.isFinite(maxWidth) && maxWidth >= 0;
+  // center/right/end 对齐即使在单行/不折行时也把 maxWidth 当作对齐盒宽度（字形 x 偏移与
+  // rect 宽随 maxWidth 变化），不能复用无界测量结果；left/start/justify 才可复用。
+  const align = style.textAlign;
+  const alignSensitive = align === TEXT_ALIGN.CENTER || align === TEXT_ALIGN.RIGHT || align === TEXT_ALIGN.END
+    || (typeof align === 'string' && /^(center|right|end)$/i.test(align.trim()));
+  // 无界测量已经覆盖：① white-space nowrap/pre 不允许软折行，maxWidth 不改变测量结果；
+  // ② 已有无界结果且单行宽度不超过 maxWidth，传入 maxWidth 不会折行也不改变结果。
+  // 两种情况都直接复用无界缓存，避免对同一文本节点重复调用昂贵的 measureTextRun（字形整形）。
+  if (bounded && !alignSensitive && (!softWrap || maxWidth > 0)) {
+    const base = byNode.get(unboundedKey);
+    if (base && (!softWrap || (base.lines.length <= 1 && base.width <= maxWidth + LAYOUT_EPS))) {
+      byNode.set(wKey, base);
+      return base;
+    }
+  }
+  const runMaxWidth = bounded && (softWrap || alignSensitive) ? maxWidth : undefined;
+  let measured = measureRunRaw(env, text, style, record == null ? null : record, runMaxWidth);
+  if (bounded && maxWidth > 0 && softWrap
     && measured.lines.length <= 1 && measured.width > maxWidth + LAYOUT_EPS) {
     const baseH = measured.height > 0 ? measured.height : estimateLineHeight(style);
     measured = wrapFallbackText(env, text, style, record == null ? null : record, maxWidth, baseH);
@@ -968,6 +1308,51 @@ function measureTextItem(env, item, maxWidth) {
     return measureCollapsedSpace(env, item.node, S);
   }
   return measureText(env, item.node, maxWidth, item.S || undefined);
+}
+
+// M605: text min-content = widest unbreakable piece at soft-wrap
+// opportunities (CSS Sizing §2). Reuses the fallback tokenizer (words,
+// CJK characters) and the host measurer per piece; nowrap/pre text never
+// soft-wraps, so its min-content stays the full measured width. Results
+// are cached per (node, style snapshot) so repeated intrinsic passes do
+// not re-measure every piece.
+function measureTextMinContent(env, node, styleOverride) {
+  const record = env.getStyle(node);
+  const style = styleOverride && typeof styleOverride === 'object'
+    ? styleOverride
+    : getSnapshot(env, record == null ? null : record);
+  const full = measureText(env, node, undefined, style);
+  if (!allowsSoftWrap(style.whiteSpace)) return full.width;
+  // Single-token text (no soft-wrap opportunity besides the whole run)
+  // keeps the full width without per-piece measurement; this also keeps
+  // the M561 measure-once cache contract for one-word labels.
+  const text = getNodeText(node);
+  if (typeof text !== 'string' || !/[\s]/.test(text)) {
+    let hasCjkBreak = false;
+    for (const ch of text || '') {
+      if (isCjkFallbackChar(ch.codePointAt(0))) { hasCjkBreak = true; break; }
+    }
+    if (!hasCjkBreak) return full.width;
+  }
+  let byNode = env.minContentTextCache.get(node);
+  if (byNode && byNode.has(style)) return byNode.get(style);
+  const unified = (text == null ? '' : String(text)).replace(/\r\n?/g, '\n');
+  let best = 0;
+  const segments = unified.split('\n');
+  for (let i = 0; i < segments.length; i++) {
+    const units = fallbackTokenizeLine(segments[i]);
+    for (let j = 0; j < units.length; j++) {
+      if (units[j].space) continue;
+      const piece = measureRunRaw(env, units[j].text, style, record == null ? null : record, null);
+      if (piece.width > best) best = piece.width;
+    }
+  }
+  if (!byNode) {
+    byNode = new Map();
+    env.minContentTextCache.set(node, byNode);
+  }
+  byNode.set(style, best);
+  return best;
 }
 
 function createTextBox(env, node, x, y, measured, clipOwner, lineAnchorX, wrappedLineShiftY = 0) {
@@ -1007,7 +1392,7 @@ function createTextBox(env, node, x, y, measured, clipOwner, lineAnchorX, wrappe
 
 function collectInFlowChildren(env, node, parentS) {
   const out = [];
-  const kids = getChildren(node);
+  const kids = getFlowChildren(env, node);
   for (let i = 0; i < kids.length; i++) {
     const kid = kids[i];
     if (isTextNode(kid)) {
@@ -1030,7 +1415,7 @@ function collectInFlowChildren(env, node, parentS) {
 // 行内 run 首尾或与块级子项相邻的空白丢弃。out-of-flow 子项按文档顺序保留 token 以便登记。
 function blockFlowTokens(env, node, S) {
   const tokens = [];
-  const kids = getChildren(node);
+  const kids = getFlowChildren(env, node);
   let pendingSpace = null;
   let hasInline = false;
   const flushPendingSpace = () => {
@@ -1073,20 +1458,20 @@ function blockFlowTokens(env, node, S) {
   return tokens;
 }
 
-function preferredBorderW(env, node, cbW, ignoreWidth = false) {
+function preferredBorderW(env, node, cbW, ignoreWidth = false, blockified = false) {
   let byNode = env.prefWCache.get(node);
   if (!byNode) {
     byNode = new Map();
     env.prefWCache.set(node, byNode);
   }
-  const key = (ignoreWidth ? 'i' : '') + (cbW == null ? 'n' : String(cbW));
+  const key = (ignoreWidth ? 'i' : '') + (blockified ? 'b' : '') + (cbW == null ? 'n' : String(cbW));
   if (byNode.has(key)) return byNode.get(key);
-  const out = preferredBorderWCore(env, node, cbW, ignoreWidth);
+  const out = preferredBorderWCore(env, node, cbW, ignoreWidth, blockified);
   byNode.set(key, out);
   return out;
 }
 
-function preferredBorderWCore(env, node, cbW, ignoreWidth) {
+function preferredBorderWCore(env, node, cbW, ignoreWidth, blockified) {
   if (isTextNode(node)) return measureText(env, node).width;
   const record = env.getStyle(node);
   const S = getSnapshot(env, record == null ? null : record);
@@ -1096,10 +1481,18 @@ function preferredBorderWCore(env, node, cbW, ignoreWidth) {
   const padH = E.padH + E.borH;
   const vp = env.viewport;
   const remBase = env.rootFontSize;
-  const specW = ignoreWidth ? null : resolveLength(S.width, cbW, S, vp, remBase);
+  // M579: an inline-level node ignores width/min-width/max-width in intrinsic
+  // sizing only while it stays inline-level (CSS2 §10.3.1 / css-sizing).
+  // Flex/grid items and abs/fixed boxes are blockified, so callers pass
+  // `blockified` and their intrinsic contribution agrees with placement.
+  // Percentages likewise behave as auto during intrinsic sizing (CSS Sizing
+  // §5.2 cyclic percentages; cf. the grid item rule in gridIntrinsicContentWCore).
+  const intrinsicInline = S.display === DISPLAY.INLINE && !blockified;
+  const pctWidth = S.width && S.width.u === UNIT.PCT;
+  const specW = (ignoreWidth || intrinsicInline || pctWidth) ? null : resolveLength(S.width, cbW, S, vp, remBase);
   if (specW != null) {
     const raw = isBorderBox ? specW : specW + padH;
-    return Math.max(0, clampWidthConstraint(S, E, raw, isBorderBox, cbW, vp, remBase));
+    return Math.max(0, clampWidthConstraint(S, E, raw, isBorderBox, cbW, vp, remBase, true));
   }
   let inner = 0;
   const gridStyle = isGridDisplay(S.display) ? getGridStyleFor(env, node) : null;
@@ -1117,7 +1510,7 @@ function preferredBorderWCore(env, node, cbW, ignoreWidth) {
           sum += measureText(env, it.node, undefined, it.S).width;
         } else {
           const iE = edgesFor(env, it.node, it.S);
-          sum += preferredBorderW(env, it.node, cbW) + iE.marL + iE.marR;
+          sum += preferredBorderW(env, it.node, cbW, false, true) + iE.marL + iE.marR;
         }
         count += 1;
       }
@@ -1129,7 +1522,7 @@ function preferredBorderWCore(env, node, cbW, ignoreWidth) {
           w = measureText(env, it.node, undefined, it.S).width;
         } else {
           const iE = edgesFor(env, it.node, it.S);
-          w = preferredBorderW(env, it.node, cbW) + iE.marL + iE.marR;
+          w = preferredBorderW(env, it.node, cbW, false, true) + iE.marL + iE.marR;
         }
         if (w > inner) inner = w;
       }
@@ -1142,6 +1535,11 @@ function preferredBorderWCore(env, node, cbW, ignoreWidth) {
       const tok = tokens[i];
       if (tok.kind === 'out-of-flow') continue;
       if (tok.kind === 'block') {
+        // M579: a block-level child ends the current inline formatting
+        // context; the max-content contribution is the widest inline run,
+        // not the sum of runs separated by blocks (CSS2 §10.3.5 / Sizing §2).
+        if (inlineSum > maxBlock) maxBlock = inlineSum;
+        inlineSum = 0;
         const kE = edgesFor(env, tok.node, tok.S);
         const w = preferredBorderW(env, tok.node, cbW) + kE.marL + kE.marR;
         if (w > maxBlock) maxBlock = w;
@@ -1155,7 +1553,9 @@ function preferredBorderWCore(env, node, cbW, ignoreWidth) {
     }
     inner = Math.max(maxBlock, inlineSum);
   }
-  return Math.max(0, clampWidthConstraint(S, E, inner + padH, isBorderBox, cbW, vp, remBase));
+  // M579: inline nodes ignore min/max-width in intrinsic contributions too.
+  if (intrinsicInline) return Math.max(0, inner + padH);
+  return Math.max(0, clampWidthConstraint(S, E, inner + padH, isBorderBox, cbW, vp, remBase, true));
 }
 
 // ---------------------------------------------------------------------------
@@ -1202,12 +1602,21 @@ function speculativeLayout(env, fn) {
   }
 }
 
-function registerOutOfFlow(env, frame, node, S) {
+function registerOutOfFlow(env, frame, node, S, flowPos) {
   if (env.speculativeDepth > 0) return;
   if (S.position === POSITION.FIXED) {
     env.fixedPending.push({ node, S });
     return;
   }
+  // M605: block-flow callers pass the hypothetical in-flow (static)
+  // position so auto insets can anchor there (CSS2 §10.6.4). Flex/grid
+  // callers pass nothing and keep the containing-block-origin fallback.
+  const entry = {
+    node,
+    S,
+    flowX: flowPos && Number.isFinite(flowPos.x) ? flowPos.x : null,
+    flowY: flowPos && Number.isFinite(flowPos.y) ? flowPos.y : null,
+  };
   let target = null;
   for (let i = env.stack.length - 1; i >= 0; i--) {
     const f = env.stack[i];
@@ -1216,8 +1625,8 @@ function registerOutOfFlow(env, frame, node, S) {
       break;
     }
   }
-  if (target) target.pendingAbs.push({ node, S });
-  else env.viewportAbs.push({ node, S });
+  if (target) target.pendingAbs.push(entry);
+  else env.viewportAbs.push(entry);
 }
 
 // ---------------------------------------------------------------------------
@@ -1239,6 +1648,8 @@ function computeInlineItemBorderW(env, item, cbW) {
     const avail = Math.max(0, cbW - E.marL - E.marR);
     borderW = Math.min(pref, avail);
   }
+  // M579: inline ignores min/max-width at placement too (cf. layoutElement).
+  if (S.display === DISPLAY.INLINE) return Math.max(0, borderW);
   return Math.max(0, clampWidthConstraint(S, E, borderW, isBorderBox, cbW, env.viewport, env.rootFontSize));
 }
 
@@ -1267,8 +1678,16 @@ function layoutInlineRun(env, items, ctx) {
       const E = edgesFor(env, item.node, item.S);
       ml = E.marL;
       mr = E.marR;
-      mt = E.marT;
-      mb = E.marB;
+      // M579: vertical margins/padding of a non-replaced inline do not affect
+      // line-box height or placement (CSS2 §9.4.2, §8.3). Horizontal margins
+      // still apply; vertical padding/border still paints (visual only here).
+      if (item.S.display === DISPLAY.INLINE) {
+        mt = 0;
+        mb = 0;
+      } else {
+        mt = E.marT;
+        mb = E.marB;
+      }
       borderW = computeInlineItemBorderW(env, item, ctx.width);
       outerW = borderW + ml + mr;
       wrapW = outerW;
@@ -1334,6 +1753,11 @@ function layoutInlineRun(env, items, ctx) {
 function layoutBlock(env, node, S, box, frame, contentX, contentY, contentW, definiteContentH) {
   let cursorY = contentY;
   let inlineItems = [];
+  // M605 fix (P1-1): speculative bottom of the current pending inline run,
+  // measured while registering block-level abs/fixed boxes without flushing
+  // it. Keyed by run length; reset whenever the run is really flushed.
+  let pendingRunBottom = null;
+  let pendingRunCount = -1;
   const flushInline = () => {
     if (!inlineItems.length) return;
     cursorY = layoutInlineRun(env, inlineItems, {
@@ -1344,12 +1768,61 @@ function layoutBlock(env, node, S, box, frame, contentX, contentY, contentW, def
       clipOwner: frame.clipOwner,
     });
     inlineItems = [];
+    pendingRunBottom = null;
+    pendingRunCount = -1;
   };
   const tokens = blockFlowTokens(env, node, S);
   for (let i = 0; i < tokens.length; i++) {
     const tok = tokens[i];
     if (tok.kind === 'out-of-flow') {
-      registerOutOfFlow(env, frame, tok.node, tok.S);
+      // M605: static position = where the box would have started in flow
+      // (CSS2 §10.6.4). An inline-level abs/fixed box hypothetically sits
+      // mid-line after the pending inline run; a block-level box starts a
+      // new line at the content-left edge below preceding content.
+      // M605 fix (P1-1): static positions are hypothetical only — measuring
+      // must not lay out or clear the pending inline run, or in-flow content
+      // after the out-of-flow box would reflow to a new line. The block-level
+      // static Y is the bottom of the pending run as if it ended here,
+      // measured speculatively (temp abs/fixed registrations inside are
+      // discarded, matching speculativeLayout's other callers); consecutive
+      // abs boxes over an unchanged run reuse the same bottom. Both
+      // horizontal insets definite → static X unused; both vertical insets
+      // definite → static Y unused and the run is not measured at all.
+      const oE = edgesFor(env, tok.node, tok.S);
+      const oS = tok.S;
+      const d = oS.display;
+      const inlineLevel = d === DISPLAY.INLINE || d === DISPLAY.INLINE_BLOCK
+        || d === DISPLAY.INLINE_FLEX || d === DISPLAY.INLINE_GRID;
+      let flowX;
+      let flowY = cursorY + oE.marT;
+      if (inlineLevel) {
+        const pendingInlineW = inlineItems.reduce((sum, it) => {
+          if (it.kind === 'text') return sum + measureTextItem(env, it, contentW).width;
+          const iE = edgesFor(env, it.node, it.S);
+          return sum + computeInlineItemBorderW(env, it, contentW) + iE.marL + iE.marR;
+        }, 0);
+        flowX = contentX + pendingInlineW + oE.marL;
+      } else {
+        flowX = contentX + oE.marL;
+        const vp = env.viewport;
+        const remBase = env.rootFontSize;
+        const topV = resolveLength(oS.top, definiteContentH, oS, vp, remBase);
+        const bottomV = resolveLength(oS.bottom, definiteContentH, oS, vp, remBase);
+        if (inlineItems.length && topV == null && bottomV == null) {
+          if (pendingRunBottom == null || pendingRunCount !== inlineItems.length) {
+            pendingRunBottom = speculativeLayout(env, () => layoutInlineRun(env, inlineItems, {
+              left: contentX,
+              top: cursorY,
+              width: contentW,
+              cbH: definiteContentH,
+              clipOwner: frame.clipOwner,
+            }));
+            pendingRunCount = inlineItems.length;
+          }
+          flowY = pendingRunBottom + oE.marT;
+        }
+      }
+      registerOutOfFlow(env, frame, tok.node, tok.S, { x: flowX, y: flowY });
       continue;
     }
     if (tok.kind === 'block') {
@@ -1459,7 +1932,7 @@ function layoutFlex(env, node, S, box, frame, contentX, contentY, contentW, defi
   const justify = S.justifyContent;
 
   const prepared = [];
-  const kids = getChildren(node);
+  const kids = getFlowChildren(env, node);
   for (let k = 0; k < kids.length; k++) {
     const kid = kids[k];
     if (isTextNode(kid)) {
@@ -1543,7 +2016,7 @@ function layoutFlex(env, node, S, box, frame, contentX, contentY, contentW, defi
       const wv = resolveLength(kS.width, contentW, kS, vp, remBase);
       if (wv != null) widthTarget = isBorderBox ? wv : wv + padH;
       else if ((alignItems === ALIGN.STRETCH || alignItems === ALIGN.NORMAL) && !crossLeadAuto && !crossTrailAuto) widthTarget = Math.max(0, contentW - E.marL - E.marR);
-      else widthTarget = Math.min(preferredBorderW(env, kid, contentW), Math.max(0, contentW - E.marL - E.marR));
+      else widthTarget = Math.min(preferredBorderW(env, kid, contentW, false, true), Math.max(0, contentW - E.marL - E.marR));
       widthTarget = Math.max(0, clampWidthConstraint(kS, E, widthTarget, isBorderBox, contentW, vp, remBase));
       crossExplicit = widthTarget;
     }
@@ -1580,7 +2053,7 @@ function layoutFlex(env, node, S, box, frame, contentX, contentY, contentW, defi
       finalCross: 0,
     };
     if (isRow) {
-      if (base == null) base = preferredBorderW(env, kid, contentW);
+      if (base == null) base = preferredBorderW(env, kid, contentW, false, true);
     } else if (base == null) {
       const spec = speculativeLayout(env, () => layoutElement(env, kid, kS, {
         mode: 'placed',
@@ -2383,7 +2856,7 @@ function computeGridPlacement(inputs, explicitCols, explicitRows, flowMode, dens
 
 function buildGridPlan(env, node, S, gs, frame) {
   const items = [];
-  const kids = getChildren(node);
+  const kids = getFlowChildren(env, node);
   for (let i = 0; i < kids.length; i++) {
     const kid = kids[i];
     if (isTextNode(kid)) {
@@ -2700,15 +3173,16 @@ function gridIntrinsicContentWCore(env, node, S, gs, cbW, mode) {
     let minC = 0;
     let maxC = 0;
     if (it.kind === 'text') {
-      const w = measureText(env, it.node, undefined, it.S).width;
+      const w = measureTextMinContent(env, it.node, it.S);
       minC = w;
-      maxC = w;
+      maxC = measureText(env, it.node, undefined, it.S).width;
     } else {
       const kE = edgesFor(env, it.node, it.S);
       // CSS Grid §12.4.1: item percentage widths behave as auto for intrinsic contributions.
+      // M579: grid items are blockified; keep width/min/max for display:inline items.
       const itemCbW = it.S.width && it.S.width.u === UNIT.PCT ? null : cbW;
-      maxC = Math.max(0, preferredBorderW(env, it.node, itemCbW)) + kE.marL + kE.marR;
-      minC = Math.max(0, minContentBorderW(env, it.node, itemCbW)) + kE.marL + kE.marR;
+      maxC = Math.max(0, preferredBorderW(env, it.node, itemCbW, false, true)) + kE.marL + kE.marR;
+      minC = Math.max(0, minContentBorderW(env, it.node, itemCbW, true)) + kE.marL + kE.marR;
     }
     contribs.push({ start: cell.col - 1, span: cell.colSpan, minC, maxC });
   }
@@ -2761,21 +3235,21 @@ function gridIntrinsicContentWCore(env, node, S, gs, cbW, mode) {
   return Math.max(0, total);
 }
 
-function minContentBorderW(env, node, cbW) {
+function minContentBorderW(env, node, cbW, blockified = false) {
   let byNode = env.minWCache.get(node);
   if (!byNode) {
     byNode = new Map();
     env.minWCache.set(node, byNode);
   }
-  const key = cbW == null ? 'n' : String(cbW);
+  const key = (blockified ? 'b' : '') + (cbW == null ? 'n' : String(cbW));
   if (byNode.has(key)) return byNode.get(key);
-  const out = minContentBorderWCore(env, node, cbW);
+  const out = minContentBorderWCore(env, node, cbW, blockified);
   byNode.set(key, out);
   return out;
 }
 
-function minContentBorderWCore(env, node, cbW) {
-  if (isTextNode(node)) return measureText(env, node).width;
+function minContentBorderWCore(env, node, cbW, blockified) {
+  if (isTextNode(node)) return measureTextMinContent(env, node);
   const record = env.getStyle(node);
   const S = getSnapshot(env, record == null ? null : record);
   if (S.display === DISPLAY.NONE) return 0;
@@ -2784,10 +3258,14 @@ function minContentBorderWCore(env, node, cbW) {
   const padH = E.padH + E.borH;
   const vp = env.viewport;
   const remBase = env.rootFontSize;
-  const specW = resolveLength(S.width, cbW, S, vp, remBase);
+  // M579: same intrinsic rules as preferredBorderWCore — inline (non-blockified)
+  // ignores width/min/max; percentages behave as auto during intrinsic sizing.
+  const intrinsicInline = S.display === DISPLAY.INLINE && !blockified;
+  const pctWidth = S.width && S.width.u === UNIT.PCT;
+  const specW = (intrinsicInline || pctWidth) ? null : resolveLength(S.width, cbW, S, vp, remBase);
   if (specW != null) {
     const raw = isBorderBox ? specW : specW + padH;
-    return Math.max(0, clampWidthConstraint(S, E, raw, isBorderBox, cbW, vp, remBase));
+    return Math.max(0, clampWidthConstraint(S, E, raw, isBorderBox, cbW, vp, remBase, true));
   }
   let inner = 0;
   const gridStyle = isGridDisplay(S.display) ? getGridStyleFor(env, node) : null;
@@ -2803,10 +3281,10 @@ function minContentBorderWCore(env, node, cbW) {
       let count = 0;
       for (const it of items) {
         let w;
-        if (it.kind === 'text') w = measureText(env, it.node, undefined, it.S).width;
+        if (it.kind === 'text') w = measureTextMinContent(env, it.node, it.S);
         else {
           const iE = edgesFor(env, it.node, it.S);
-          w = minContentBorderW(env, it.node, cbW) + iE.marL + iE.marR;
+          w = minContentBorderW(env, it.node, cbW, true) + iE.marL + iE.marR;
         }
         if (wraps) {
           if (w > inner) inner = w;
@@ -2819,10 +3297,10 @@ function minContentBorderWCore(env, node, cbW) {
     } else {
       for (const it of items) {
         let w;
-        if (it.kind === 'text') w = measureText(env, it.node, undefined, it.S).width;
+        if (it.kind === 'text') w = measureTextMinContent(env, it.node, it.S);
         else {
           const iE = edgesFor(env, it.node, it.S);
-          w = minContentBorderW(env, it.node, cbW) + iE.marL + iE.marR;
+          w = minContentBorderW(env, it.node, cbW, true) + iE.marL + iE.marR;
         }
         if (w > inner) inner = w;
       }
@@ -2835,12 +3313,15 @@ function minContentBorderWCore(env, node, cbW) {
       const tok = tokens[i];
       if (tok.kind === 'out-of-flow') continue;
       if (tok.kind === 'block') {
+        // M579: same per-run reset as preferredBorderWCore.
+        if (inlineSum > maxBlock) maxBlock = inlineSum;
+        inlineSum = 0;
         const kE = edgesFor(env, tok.node, tok.S);
         const w = minContentBorderW(env, tok.node, cbW) + kE.marL + kE.marR;
         if (w > maxBlock) maxBlock = w;
       } else if (tok.kind === 'text') {
         if (tok.collapsed) inlineSum += measureCollapsedSpace(env, tok.node, tok.S).width;
-        else inlineSum += measureText(env, tok.node, undefined, tok.S).width;
+        else inlineSum += measureTextMinContent(env, tok.node, tok.S);
       } else {
         const kE = edgesFor(env, tok.node, tok.S);
         inlineSum += minContentBorderW(env, tok.node, cbW) + kE.marL + kE.marR;
@@ -2848,7 +3329,9 @@ function minContentBorderWCore(env, node, cbW) {
     }
     inner = Math.max(maxBlock, inlineSum);
   }
-  return Math.max(0, clampWidthConstraint(S, E, inner + padH, isBorderBox, cbW, vp, remBase));
+  // M579: inline nodes ignore min/max-width in min-content contributions too.
+  if (intrinsicInline) return Math.max(0, inner + padH);
+  return Math.max(0, clampWidthConstraint(S, E, inner + padH, isBorderBox, cbW, vp, remBase, true));
 }
 
 function measureGridItemNaturalH(env, node, kS, usedW, areaW) {
@@ -2902,7 +3385,7 @@ function layoutGrid(env, node, S, box, frame, gs, contentX, contentY, contentW, 
       it.measured = m;
       it.usedW = m.width;
       it.naturalH = m.height;
-      colContribs.push({ start: colStart, span: spanC, minC: m.width, maxC: m.width });
+      colContribs.push({ start: colStart, span: spanC, minC: measureTextMinContent(env, it.node, it.S), maxC: m.width });
       continue;
     }
     const kS = it.S;
@@ -2914,9 +3397,10 @@ function layoutGrid(env, node, S, box, frame, gs, contentX, contentY, contentW, 
     it.justify = normalizeAlign(pickGs(it.igs, ['justifySelf', 'justify-self']), containerJustifyItems);
     it.align = normalizeAlign(pickGs(it.igs, ['alignSelf', 'align-self']), containerAlignItems);
     // CSS Grid §12.4.1: percentage widths on items act as auto for intrinsic contributions.
+    // M579: grid items are blockified (see gridIntrinsicContentWCore).
     const itemCbW = kS.width && kS.width.u === UNIT.PCT ? null : contentW;
-    const maxC = Math.max(0, preferredBorderW(env, it.node, itemCbW)) + kE.marL + kE.marR;
-    const minC = Math.max(0, minContentBorderW(env, it.node, itemCbW)) + kE.marL + kE.marR;
+    const maxC = Math.max(0, preferredBorderW(env, it.node, itemCbW, false, true)) + kE.marL + kE.marR;
+    const minC = Math.max(0, minContentBorderW(env, it.node, itemCbW, true)) + kE.marL + kE.marR;
     colContribs.push({ start: colStart, span: spanC, minC, maxC });
   }
 
@@ -2952,7 +3436,7 @@ function layoutGrid(env, node, S, box, frame, gs, contentX, contentY, contentW, 
       usedW = Math.max(0, areaW - kE.marL - kE.marR);
     } else {
       const avail = Math.max(0, areaW - kE.marL - kE.marR);
-      usedW = Math.min(Math.max(0, preferredBorderW(env, it.node, areaW)), avail);
+      usedW = Math.min(Math.max(0, preferredBorderW(env, it.node, areaW, false, true)), avail);
     }
     usedW = Math.max(0, clampWidthConstraint(kS, kE, usedW, it.isBB, areaW, vp, remBase));
     it.usedW = usedW;
@@ -3091,6 +3575,10 @@ function layoutElement(env, node, S, input) {
   let insetR = null;
   let insetT = null;
   let insetB = null;
+  // M605: hypothetical in-flow (static) position recorded by block flow;
+  // null when absent (flex/grid/fixed roots) → containing-block origin.
+  const flowX = input.flowX != null && Number.isFinite(input.flowX) ? input.flowX : null;
+  const flowY = input.flowY != null && Number.isFinite(input.flowY) ? input.flowY : null;
   if (isOutOfFlow) {
     insetL = resolveLength(S.left, cbW, S, vp, remBase);
     insetR = resolveLength(S.right, cbW, S, vp, remBase);
@@ -3116,17 +3604,26 @@ function layoutElement(env, node, S, input) {
       if (insetL != null && insetR != null) {
         borderW = cbW - insetL - insetR - E.marL - E.marR;
       } else {
-        const avail = cbW - E.marL - E.marR - (insetL != null ? insetL : 0) - (insetR != null ? insetR : 0);
-        borderW = Math.min(preferredBorderW(env, node, cbW), Math.max(0, avail));
+        // M605: shrink-to-fit available width starts at the static edge
+        // when left is auto but right is definite from the other side.
+        const staticOffX = insetL != null ? insetL : (flowX != null ? Math.max(0, flowX - input.cbX) : 0);
+        const avail = cbW - E.marL - E.marR - (insetL != null ? insetL : staticOffX) - (insetR != null ? insetR : 0);
+        // M579: abs/fixed boxes are blockified — intrinsic pref must honor width/min/max.
+        borderW = Math.min(preferredBorderW(env, node, cbW, false, true), Math.max(0, avail));
       }
     } else if (mode === 'root' || mode === 'flow-block') {
       borderW = cbW - E.marL - E.marR;
     } else {
       const avail = Math.max(0, cbW - E.marL - E.marR);
-      borderW = Math.min(preferredBorderW(env, node, cbW), avail);
+      // M579: 'placed' (flex/grid item) is blockified; 'inline' stays inline-level.
+      borderW = Math.min(preferredBorderW(env, node, cbW, false, mode === 'placed'), avail);
     }
   }
-  borderW = Math.max(0, clampWidthConstraint(S, E, borderW, isBorderBox, cbW, vp, remBase));
+  // M579: a non-replaced inline ignores min/max-width too (its width already
+  // ignored via ignoreBoxProps); later clamps must not resurrect them.
+  borderW = ignoreBoxProps
+    ? Math.max(0, borderW)
+    : Math.max(0, clampWidthConstraint(S, E, borderW, isBorderBox, cbW, vp, remBase));
 
   let marL = E.marL;
   let marR = E.marR;
@@ -3160,8 +3657,10 @@ function layoutElement(env, node, S, input) {
   if (isOutOfFlow) {
     if (insetL != null) x = input.cbX + insetL + marL;
     else if (insetR != null) x = input.cbX + cbW - insetR - marR - borderW;
+    else if (flowX != null) x = flowX;
     else x = input.cbX + marL;
     if (insetT != null) y = input.cbY + insetT + marT;
+    else if (flowY != null) y = flowY;
     else y = input.cbY + marT;
   } else if (mode === 'root') {
     x = input.cbX + marL;
@@ -3202,7 +3701,7 @@ function layoutElement(env, node, S, input) {
     else if (rb != null) y -= rb;
   }
 
-  if (borderH != null) {
+  if (borderH != null && !ignoreBoxProps) {
     borderH = Math.max(0, clampHeightConstraint(S, E, borderH, isBorderBox, cbH, vp, remBase));
   }
   if (isOutOfFlow && heightDefinite && insetT != null && insetB != null && (autoT || autoB)) {
@@ -3216,7 +3715,10 @@ function layoutElement(env, node, S, input) {
   }
 
   const contentX = x + E.borL + E.padL;
-  const contentY = y + E.borT + E.padT;
+  // M579: a non-replaced inline's vertical padding/border is visual overflow
+  // only and neither pads content nor affects line-box height (CSS2 §9.4.2):
+  // content starts at y. Horizontal padding/border still offsets content.
+  const contentY = ignoreBoxProps ? y : y + E.borT + E.padT;
   const contentW = Math.max(0, borderW - padH);
   const definiteContentH = borderH != null ? Math.max(0, borderH - padV) : null;
 
@@ -3251,10 +3753,15 @@ function layoutElement(env, node, S, input) {
   }
 
   if (borderH == null) {
-    borderH = Math.max(0, clampHeightConstraint(S, E, autoContentH + padV, isBorderBox, cbH, vp, remBase));
+    // M579: non-replaced inline — vertical padding/border excluded from the
+    // auto border-box height (content height only, CSS2 §9.4.2).
+    borderH = ignoreBoxProps
+      ? Math.max(0, autoContentH)
+      : Math.max(0, clampHeightConstraint(S, E, autoContentH + padV, isBorderBox, cbH, vp, remBase));
   }
   box.h = borderH;
-  box.contentH = Math.max(0, borderH - padV);
+  // M579: inline auto border-box height already excludes vertical padding.
+  box.contentH = ignoreBoxProps ? Math.max(0, borderH) : Math.max(0, borderH - padV);
 
   // bottom-anchored out-of-flow box: shift the whole subtree to its final y
   if (isOutOfFlow && insetT == null && insetB != null) {
@@ -3264,8 +3771,11 @@ function layoutElement(env, node, S, input) {
   }
 
   const pbW = Math.max(0, box.w - E.borL - E.borR);
-  const pbH = Math.max(0, box.h - E.borT - E.borB);
-  box.paddingBox = [box.x + E.borL, box.y + E.borT, pbW, pbH];
+  // M579: inline vertical border/padding is visual overflow only, so the
+  // padding box tracks the content-height box (no borT offset or borV shrink).
+  const pbH = ignoreBoxProps ? Math.max(0, box.h) : Math.max(0, box.h - E.borT - E.borB);
+  const pbY = ignoreBoxProps ? box.y : box.y + E.borT;
+  box.paddingBox = [box.x + E.borL, pbY, pbW, pbH];
 
   if (frame.pendingAbs.length) {
     for (let i = 0; i < frame.pendingAbs.length; i++) {
@@ -3276,6 +3786,8 @@ function layoutElement(env, node, S, input) {
         cbY: box.paddingBox[1],
         cbW: box.paddingBox[2],
         cbH: box.paddingBox[3],
+        flowX: pend.flowX,
+        flowY: pend.flowY,
         clipOwner: frame.clipOwner,
       });
     }
@@ -3307,7 +3819,10 @@ function layoutElement(env, node, S, input) {
 
 function finalizeRecords(env) {
   const nodes = new Map();
-  for (let i = 0; i < env.records.length; i++) {
+  const pseudos = new Map();
+  const count = env.records.length;
+  const clipRects = new Array(count);
+  for (let i = 0; i < count; i++) {
     const rec = env.records[i];
     let clipRect = null;
     if (rec.clipOwner) {
@@ -3315,6 +3830,23 @@ function finalizeRecords(env) {
       clipRect = own ? [own[0], own[1], own[2], own[3]] : null;
     }
     rec.selfClip = rec.clipsSelf ? intersectRect(clipRect, rec.paddingBox) : clipRect;
+    clipRects[i] = clipRect;
+  }
+  const pseudoTextRecs = new Map();
+  const pseudoRecs = [];
+  for (let i = 0; i < count; i++) {
+    const rec = env.records[i];
+    const node = rec.node;
+    if (isPseudoNode(node)) {
+      if (node[PSEUDO_TEXT] === true) {
+        const parent = node[PSEUDO_PARENT];
+        if (parent) pseudoTextRecs.set(parent, rec);
+      } else {
+        pseudoRecs.push({ rec, idx: i, node });
+      }
+      continue;
+    }
+    const clipRect = clipRects[i];
     const out = {
       x: rec.x,
       y: rec.y,
@@ -3328,9 +3860,36 @@ function finalizeRecords(env) {
       clipRect: clipRect ? [clipRect[0], clipRect[1], clipRect[2], clipRect[3]] : null,
     };
     if (rec.scrollWidth !== undefined) out.scrollWidth = rec.scrollWidth;
-    nodes.set(rec.node, out);
+    nodes.set(node, out);
   }
-  return nodes;
+  for (let i = 0; i < pseudoRecs.length; i++) {
+    const { rec, idx, node } = pseudoRecs[i];
+    const origin = node[PSEUDO_ORIGIN];
+    const pseudo = node[PSEUDO_NAME];
+    const clipRect = clipRects[idx];
+    const textRec = pseudoTextRecs.get(node);
+    const lineSource = textRec && textRec.lines && textRec.lines.length ? textRec.lines : rec.lines;
+    const box = {
+      x: rec.x,
+      y: rec.y,
+      w: rec.w,
+      h: rec.h,
+      contentX: rec.contentX,
+      contentY: rec.contentY,
+      contentW: rec.contentW,
+      contentH: rec.contentH,
+      lines: lineSource.map((l) => ({ x: l.x, y: l.y, w: l.w, h: l.h })),
+      clipRect: clipRect ? [clipRect[0], clipRect[1], clipRect[2], clipRect[3]] : null,
+    };
+    if (rec.scrollWidth !== undefined) box.scrollWidth = rec.scrollWidth;
+    let byPseudo = pseudos.get(origin);
+    if (!byPseudo) {
+      byPseudo = new Map();
+      pseudos.set(origin, byPseudo);
+    }
+    byPseudo.set(pseudo, box);
+  }
+  return { nodes, pseudos };
 }
 
 function enforceViewport(vp) {
@@ -3371,7 +3930,17 @@ function performLayout(env, rootNode, options) {
     throw new TypeError('layoutTree requires a root node object');
   }
   env.viewport = vp;
-  env.getStyle = typeof opts.getStyleRecord === 'function' ? opts.getStyleRecord : defaultGetStyleRecord;
+  env.getPseudoStyle = typeof opts.getPseudoStyle === 'function' ? opts.getPseudoStyle : null;
+  env.getPseudoBox = typeof opts.getPseudoBox === 'function' ? opts.getPseudoBox : null;
+  env.getPseudoContent = typeof opts.getPseudoContent === 'function' ? opts.getPseudoContent : null;
+  env.pseudoEnabled = !!(env.getPseudoStyle || env.getPseudoBox);
+  env.pseudoChildrenCache = new Map();
+  const baseGetStyle = typeof opts.getStyleRecord === 'function' ? opts.getStyleRecord : defaultGetStyleRecord;
+  if (env.pseudoEnabled) {
+    env.getStyle = (node) => (isPseudoNode(node) ? node[PSEUDO_RECORD] : baseGetStyle(node));
+  } else {
+    env.getStyle = baseGetStyle;
+  }
   if (typeof opts.getGridStyle === 'function') env.getGridStyle = opts.getGridStyle;
   else env.getGridStyle = typeof env.getGridStyle === 'function' ? env.getGridStyle : null;
   env.rootFontSize = resolveRootFontSize(env, rootNode, opts);
@@ -3385,6 +3954,7 @@ function performLayout(env, rootNode, options) {
   env.marginAutoCache = new Map();
   env.prefWCache = new Map();
   env.minWCache = new Map();
+  env.minContentTextCache = new Map();
   env.gridIntrinsicCache = new Map();
   env.naturalHCache = new Map();
   env.measuredTextNodes = new Set();
@@ -3417,6 +3987,8 @@ function performLayout(env, rootNode, options) {
       cbY: 0,
       cbW: vp.width,
       cbH: vp.height,
+      flowX: pend.flowX,
+      flowY: pend.flowY,
       clipOwner: null,
     });
   }
@@ -3445,6 +4017,9 @@ export function createJsLayout(options = {}) {
     defaultGetRootFontSize: typeof opts.getRootFontSize === 'function' ? opts.getRootFontSize : null,
     defaultGetGridStyle: typeof opts.getGridStyle === 'function' ? opts.getGridStyle : null,
     defaultGetMarginAuto: typeof opts.getMarginAuto === 'function' ? opts.getMarginAuto : null,
+    defaultGetPseudoStyle: typeof opts.getPseudoStyle === 'function' ? opts.getPseudoStyle : null,
+    defaultGetPseudoBox: typeof opts.getPseudoBox === 'function' ? opts.getPseudoBox : null,
+    defaultGetPseudoContent: typeof opts.getPseudoContent === 'function' ? opts.getPseudoContent : null,
   };
 
   function layoutTree(rootNode, callOptions = {}) {
@@ -3461,12 +4036,22 @@ export function createJsLayout(options = {}) {
     if (typeof mergedOpts.getRootFontSize !== 'function' && baseEnv.defaultGetRootFontSize) {
       mergedOpts.getRootFontSize = baseEnv.defaultGetRootFontSize;
     }
-    const nodes = performLayout(env, rootNode, mergedOpts);
+    if (typeof mergedOpts.getPseudoStyle !== 'function' && baseEnv.defaultGetPseudoStyle) {
+      mergedOpts.getPseudoStyle = baseEnv.defaultGetPseudoStyle;
+    }
+    if (typeof mergedOpts.getPseudoBox !== 'function' && baseEnv.defaultGetPseudoBox) {
+      mergedOpts.getPseudoBox = baseEnv.defaultGetPseudoBox;
+    }
+    if (typeof mergedOpts.getPseudoContent !== 'function' && baseEnv.defaultGetPseudoContent) {
+      mergedOpts.getPseudoContent = baseEnv.defaultGetPseudoContent;
+    }
+    const { nodes, pseudos } = performLayout(env, rootNode, mergedOpts);
     engineState.layoutPasses += 1;
     engineState.nodeCount = nodes.size;
     engineState.measuredTextNodes = env.measuredTextNodes.size;
     return {
       nodes,
+      pseudos,
       source: LAYOUT_ENGINE_SOURCE,
       stats: {
         nodeCount: engineState.nodeCount,
@@ -3497,6 +4082,36 @@ const defaultJsLayout = createJsLayout();
 
 export function layoutTree(rootNode, options) {
   return defaultJsLayout.layoutTree(rootNode, options);
+}
+
+/**
+ * 独立伪元素布局入口：等价于 `layoutTree(rootNode, options).pseudos`。
+ * 返回 `Map<originNode, Map<'::before'|'::after', LayoutBox>>`；未提供 `getPseudoStyle` / `getPseudoBox`
+ * 时返回空 Map（且 `options` 语义与 `layoutTree` 完全一致）。
+ * @param {object} rootNode
+ * @param {object} [options]
+ * @returns {Map<object, Map<string, object>>}
+ */
+export function layoutPseudos(rootNode, options) {
+  return defaultJsLayout.layoutTree(rootNode, options).pseudos;
+}
+
+/**
+ * 按 `(originNode, pseudo)` 查询伪元素 LayoutBox；`pseudo` 接受 `'::before'` / `':before'` / `'before'`
+ * 及 `::after` / `:after` / `after`。找不到返回 null。
+ * @param {Map<object, Map<string, object>>} pseudos
+ * @param {object} node
+ * @param {string} pseudo
+ * @returns {object|null}
+ */
+export function lookupPseudoBox(pseudos, node, pseudo) {
+  if (!pseudos || typeof pseudos.get !== 'function') return null;
+  const byPseudo = pseudos.get(node);
+  if (!byPseudo || typeof byPseudo.get !== 'function') return null;
+  const name = normalizePseudoName(pseudo);
+  if (!name) return null;
+  const box = byPseudo.get(name);
+  return box === undefined ? null : box;
 }
 
 export function getStats() {

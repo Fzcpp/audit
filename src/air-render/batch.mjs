@@ -18,9 +18,26 @@
  * - 渐变 stops 满足 CSS Images §3.4.1：缺失位置在最近已指定邻居间均匀分布，位置单调不减钳制（不排序、不交换颜色）。
  * - 带 stops 且未给 stopBase 时，若有 GradientTableBuilder（RenderBatcher / groupInstances 内部自动提供）
  *   则 intern 进该表并把 stopBase 写入实例槽；`groupInstances` 返回 `gradTable`。
+ * - 单个渐变最多 intern/写入 `GRADIENT_TABLE_LAYOUT.MAX_STOPS`（64）个 stops（片元 shader 的
+ *   `sampleGradientPremul` 上限）：超长 stops 只保留经 CSS fixup 后的前缀，stopCount 槽位随之钳制，
+ *   保证表内容、槽位与 shader 读取一致；`normalizeStops` 本身仍接受任意长度。
  * - 阴影对象 `{ blur, spread, offsetX/offsetY 或 x/y, inset }` 通过 `resolveShadowEncoding` 映射到
- *   INSTANCE_FLAGS 与 aExtra；`aParams.w` 只允许低 6 位 INSTANCE_FLAGS，禁止把 style-contract
+ *   INSTANCE_FLAGS 与 aExtra；`aParams.w` 只允许低 7 位 INSTANCE_FLAGS，禁止把 style-contract
  *   `STYLE_U32.FLAGS` 原样拷入（见 shaders.mjs 说明与 sanitizeInstanceFlags）。
+ * - 文本描边（M613；M629 收紧）：GLYPH spec 携带 `textStroke: { width, color }`（air-font
+ *   emitGlyphQuads 的规范形，或 `{ widthPx, color }`）时置 FLAG_GLYPH_STROKE，
+ *   `aExtra = [width, sdfRadiusPx (默认 1.5), 0, 0]`，`aBorderColor` 取描边色。
+ *   无描边 / width<=0 / 非有限 / 描边 alpha<=0 spec 保持旧行为（无标志位、aExtra 全零），
+ *   与 air-font `normalizeTextStrokeInput` 同口径（alpha 0 描边不绘制）。
+ *   spec 级 `strokeWidth`/`strokeColor`（及 `sdfRadiusPx`）别名等价，但只有有限正数
+ *   平面 width 才覆盖盒内 width；平面 width 为 0/NaN/Inf/负数时回退盒内 width，
+ *   两者皆无效才无描边。width/sdfRadius 钳制到 MAX_TEXT_STROKE_WIDTH_PX，
+ *   避免 1e9/Infinity 写入 Float32 实例缓冲。非 GLYPH kind 携带 textStroke 时忽略，不置位。
+ *   同 spec 若已置阴影位（M643 R2），描边贡献整体跳过——阴影与描边共用
+ *   `aExtra`/`aBorderColor` 槽位且 shader 阴影分支优先，置位会毁掉阴影编码；
+ *   真正的阴影+描边组合需两条实例（follow-up F1）。
+ * - 渐变重复（M629）：`gradient.repeating === true`（或 spec 级 `repeating`）在显式
+ *   `aExtra` 路径同样置 GRADIENT_REPEAT；此前该路径直接透传 aExtra 而丢标志位。
  */
 
 import {
@@ -42,6 +59,8 @@ function attribOffset(name) {
   if (!found) throw new Error(`air-render: missing contract attribute ${name}`);
   return found.offsetFloats;
 }
+
+export const MAX_TEXT_STROKE_WIDTH_PX = 1024;
 
 const OFF_PARAMS = attribOffset('aParams');
 const DEFAULT_GRAD_KEY = Object.freeze({ defaultGradTable: true });
@@ -116,17 +135,28 @@ export function parseColor(input) {
     }
     const m = s.match(/^rgba?\(([^)]+)\)$/);
     if (m) {
-      const parts = m[1].split(/[\s,/]+/).filter(Boolean).map((token) => {
-        if (token.endsWith('%')) return (parseFloat(token) || 0) / 100;
-        return parseFloat(token);
+      const tokens = m[1].split(/[\s,/]+/).filter(Boolean);
+      if (tokens.length < 3) throw new RangeError(`parseColor: invalid functional color ${input}`);
+      // CSS Color 4: each channel scales by its own form, so mixed forms like
+      // rgb(255, 50%, 0) keep 255 on the 0..255 scale and 50% on the percent scale.
+      const channels = tokens.map((token) => {
+        const numeric = token.endsWith('%') ? token.slice(0, -1) : token;
+        const v = numeric === '' ? NaN : Number(numeric);
+        if (!Number.isFinite(v)) throw new RangeError(`parseColor: invalid functional color ${input}`);
+        return token.endsWith('%') ? v / 100 : v / 255;
       });
-      if (parts.length < 3) throw new RangeError(`parseColor: invalid functional color ${input}`);
-      const is255 = !m[1].includes('%');
+      let alpha = 1;
+      if (tokens.length > 3) {
+        const numeric = tokens[3].endsWith('%') ? tokens[3].slice(0, -1) : tokens[3];
+        const v = numeric === '' ? NaN : Number(numeric);
+        alpha = tokens[3].endsWith('%') ? v / 100 : v;
+      }
+      if (!Number.isFinite(alpha)) throw new RangeError(`parseColor: invalid functional color ${input}`);
       return [
-        clamp01(parts[0] / (is255 ? 255 : 1)),
-        clamp01(parts[1] / (is255 ? 255 : 1)),
-        clamp01(parts[2] / (is255 ? 255 : 1)),
-        clamp01(parts.length > 3 ? parts[3] : 1),
+        clamp01(channels[0]),
+        clamp01(channels[1]),
+        clamp01(channels[2]),
+        clamp01(alpha),
       ];
     }
   }
@@ -290,7 +320,10 @@ export class GradientTableBuilder {
   }
 
   addStops(stops) {
-    const normalized = normalizeStops(stops);
+    // The fragment shader samples at most MAX_STOPS stops per gradient
+    // (shaders.mjs sampleGradientPremul), so intern only the kept prefix:
+    // slot counts, table content and shader reads then agree by construction.
+    const normalized = normalizeStops(stops).slice(0, GRADIENT_TABLE_LAYOUT.MAX_STOPS);
     const key = stopsKey(normalized);
     const cached = this._map.get(key);
     if (cached !== undefined) return cached;
@@ -644,7 +677,7 @@ export function createInstanceFields(specInput = {}, gradientTableBuilder) {
   const internStops = () => {
     if (internedStopBase !== undefined) return;
     internedStopBase = gradientTableBuilder.addStops(stops);
-    internedStopCount = stops.length;
+    internedStopCount = Math.min(stops.length, GRADIENT_TABLE_LAYOUT.MAX_STOPS);
   };
   const resolveGradientStops = (slotBase, slotCount) => {
     let stopBase;
@@ -663,7 +696,9 @@ export function createInstanceFields(specInput = {}, gradientTableBuilder) {
     }
     return {
       stopBase: Math.max(0, Math.round(finiteOr(stopBase, 0))),
-      stopCount: Math.max(0, Math.round(finiteOr(stopCount, 0))),
+      // Clamp to what the shader can sample; explicit counts above the cap would
+      // otherwise read past the interned segment.
+      stopCount: Math.min(Math.max(0, Math.round(finiteOr(stopCount, 0))), GRADIENT_TABLE_LAYOUT.MAX_STOPS),
     };
   };
 
@@ -673,6 +708,13 @@ export function createInstanceFields(specInput = {}, gradientTableBuilder) {
   let radialUV = null;
 
   if (explicitAExtra) {
+    // M629: explicit aExtra bypassed the gradient-kind branches below, so a
+    // repeating-gradient spec arriving with pre-packed slots silently lost
+    // GRADIENT_REPEAT. Honor the declaration on this path too (slots unchanged).
+    if ((kind === RENDER_KIND.LINEAR_GRAD || kind === RENDER_KIND.RADIAL_GRAD)
+      && ((gradientSpec && gradientSpec.repeating === true) || pick('repeating') === true)) {
+      flags |= INSTANCE_FLAGS.GRADIENT_REPEAT;
+    }
     aExtra = readVec4(explicitAExtra, [0, 0, 0, 0]);
   } else if ((flags & (INSTANCE_FLAGS.OUTER_SHADOW | INSTANCE_FLAGS.INSET_SHADOW)) !== 0) {
     if (shadowEncoding) {
@@ -795,7 +837,7 @@ export function createInstanceFields(specInput = {}, gradientTableBuilder) {
   }
 
   const borderColorRaw = pick('aBorderColor') !== undefined ? pick('aBorderColor') : pick('borderColor');
-  const aBorderColor = borderColorRaw !== undefined ? parseColor(borderColorRaw) : [0, 0, 0, 0];
+  let aBorderColor = borderColorRaw !== undefined ? parseColor(borderColorRaw) : [0, 0, 0, 0];
 
   const clipRaw = pick('aClipRect') !== undefined ? pick('aClipRect') : pick('clipRect');
   let aClipRect;
@@ -817,6 +859,66 @@ export function createInstanceFields(specInput = {}, gradientTableBuilder) {
     let uvRaw = pick('aUVRect') !== undefined ? pick('aUVRect') : pick('uvRect');
     if ((uvRaw === undefined || uvRaw === null) && pick('glyphUvs') !== undefined) uvRaw = pick('glyphUvs');
     aUVRect = uvRaw ? readVec4(uvRaw, [0, 0, 1, 1]) : [0, 0, 1, 1];
+  }
+
+  // M613 text-stroke: GLYPH-only. Spec forms: textStroke {width|widthPx, color},
+  // or flat strokeWidth/strokeColor (+ optional sdfRadiusPx on either shape).
+  // Invalid width/color leaves the instance exactly as before (no flag).
+  // M629: alpha<=0 stroke color matches air-font normalizeTextStrokeInput (no
+  // flag); a flat width only wins when finite and positive (0/NaN/Infinity fall
+  // back to the box width); widths clamp to MAX_TEXT_STROKE_WIDTH_PX so a huge
+  // input cannot overflow the Float32 instance slot; hostile getters degrade
+  // to "no stroke" instead of throwing out of field construction.
+  if (kind === RENDER_KIND.GLYPH) {
+    const tsOuter = hasOwn(spec, 'textStroke') && spec.textStroke !== undefined ? spec.textStroke : undefined;
+    const tsInner = inner && typeof inner === 'object' && hasOwn(inner, 'textStroke') ? inner.textStroke : undefined;
+    const tsBox = tsOuter !== undefined && tsOuter !== null && typeof tsOuter === 'object' && !Array.isArray(tsOuter)
+      ? tsOuter
+      : (tsInner !== undefined && tsInner !== null && typeof tsInner === 'object' && !Array.isArray(tsInner) ? tsInner : null);
+    const readBoxWidth = () => {
+      if (!tsBox) return undefined;
+      try {
+        return tsBox.width !== undefined ? tsBox.width : tsBox.widthPx;
+      } catch (_e) { return undefined; }
+    };
+    const flatWidth = pick('strokeWidth');
+    const flatW = flatWidth !== undefined ? finiteOr(flatWidth, 0) : 0;
+    const boxWidthRaw = readBoxWidth();
+    const boxW = boxWidthRaw !== undefined ? finiteOr(boxWidthRaw, 0) : 0;
+    const strokeW = flatW > 0 && Number.isFinite(flatW) ? flatW : boxW;
+    if (strokeW > 0 && Number.isFinite(strokeW)) {
+      let strokeColorRaw = pick('strokeColor');
+      if (strokeColorRaw === undefined && tsBox) {
+        try { strokeColorRaw = tsBox.color; } catch (_e) { strokeColorRaw = undefined; }
+      }
+      if (strokeColorRaw === undefined && tsBox) {
+        try { strokeColorRaw = tsBox.strokeColor; } catch (_e) { strokeColorRaw = undefined; }
+      }
+      let strokeColor = null;
+      if (strokeColorRaw !== undefined && strokeColorRaw !== null) {
+        try { strokeColor = parseColor(strokeColorRaw); } catch (_e) { strokeColor = null; }
+      }
+      // M643 R2: a shadow bit already set means aExtra/aBorderColor carry the
+      // shadow encoding, and the shader checks shadow before stroke. Setting
+      // GLYPH_STROKE here would overwrite the shadow slots with stroke values
+      // and render a hybrid garbage instance (stroke width read as blur).
+      // Shadow wins: stroke contribution is skipped entirely. True
+      // shadow+stroke composition needs two instances (follow-up F1).
+      const hasShadowFlag = (flags & (INSTANCE_FLAGS.OUTER_SHADOW | INSTANCE_FLAGS.INSET_SHADOW)) !== 0;
+      if (strokeColor && strokeColor[3] > 0 && !hasShadowFlag) {
+        let radiusRaw = pick('sdfRadiusPx');
+        if (radiusRaw === undefined && tsBox) {
+          try { radiusRaw = tsBox.sdfRadiusPx; } catch (_e) { radiusRaw = undefined; }
+        }
+        if (radiusRaw === undefined && tsBox) {
+          try { radiusRaw = tsBox.sdfRadius; } catch (_e) { radiusRaw = undefined; }
+        }
+        const sdfRadius = Math.min(MAX_TEXT_STROKE_WIDTH_PX, Math.max(0.0001, finiteOr(radiusRaw, 1.5)));
+        flags |= INSTANCE_FLAGS.GLYPH_STROKE;
+        aExtra = [Math.min(strokeW, MAX_TEXT_STROKE_WIDTH_PX), sdfRadius, 0, 0];
+        aBorderColor = strokeColor;
+      }
+    }
   }
 
   const texPage = Math.max(0, Math.round(finiteOr(

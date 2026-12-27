@@ -383,10 +383,12 @@ test('Tab and Shift+Tab cycle focus in tab order, wrap, skip disabled/hidden/neg
 
   bneg.focus();
   assert.equal(tab(), true);
-  assert.ok(h.d.activeElement === b4, 'current not in tab order starts from first');
+  // M637：列表外可聚焦元素按 DOM 序推出相邻停靠点，不再一律回绕首项。
+  // bneg 在 DOM 上位于 b4 之前、零位段之后，前进落到 link（零位段 DOM 次项）。
+  assert.ok(h.d.activeElement === link, 'current not in tab order advances to the DOM-order neighbour');
   bneg.focus();
   assert.equal(tab(true), true);
-  assert.ok(h.d.activeElement === link, 'current not in tab order (backward) starts from last');
+  assert.ok(h.d.activeElement === i1, 'current not in tab order (backward) retreats to the DOM-order predecessor');
 
   const before = h.d.activeElement;
   let prevented = false;

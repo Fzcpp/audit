@@ -1,8 +1,8 @@
 /**
  * Layout option adapters for the AIR1 runtime assembly.
  *
- * Bridges the air-style `StyleResolver` side tables (M539) into the option hooks consumed by
- * air-layout's JS engine (M540):
+ * Bridges the air-style `StyleResolver` side tables (M539/M567/M568) into the option hooks consumed
+ * by air-layout's JS engine (M540/M568):
  *   - `getGridStyle(node)`: converts the structured `StyleResolver#getGridStyle(node)` record
  *     (`templateColumns: Track[]`, `autoFlow`, numeric gaps, alignment keywords, grid lines) into
  *     the raw CSS-declaration object air-layout accepts (`gridTemplateColumns` as a track-list
@@ -13,11 +13,31 @@
  *     resolver exposes that accessor. The 80-word StyleRecord has no flex-basis slot and the
  *     current StyleResolver does not expose flex-basis, so without such an accessor this returns
  *     `undefined` and air-layout keeps falling back to the width slot (same as before).
+ *   - `getMarginAuto(node)`: forwards to `resolver.getMarginAuto(node, { viewport })` (M567) when
+ *     the resolver exposes it, so computed `margin: auto` markers drive air-layout block / flex /
+ *     grid / absolute auto-margin resolution. Synthetic pseudo-element nodes created by air-layout
+ *     (`{ pseudoOf: origin, pseudo: '::before'|'::after' }`) are routed to
+ *     `resolver.getMarginAuto(origin, pseudo)` (the cached pseudo side record populated by
+ *     `resolvePseudo`) instead of resolving the synthetic node as an element.
+ *   - `getPseudoStyle(node, pseudo)` / `getPseudoContent(node, pseudo)`: forward to
+ *     `resolver.resolvePseudo(node, pseudo, { viewport })` and `resolver.getPseudoContent(node,
+ *     pseudo, { viewport })` (M567) through the pseudo content adapter in `pseudo-elements.mjs`, so
+ *     air-layout lays out `::before` / `::after` boxes with resolver-computed styles and content.
+ *     Hooks are only exposed when the resolver actually implements the corresponding accessor;
+ *     resolver lacking the new APIs leaves the hook object / call context unchanged (legacy
+ *     byte-identical layout path).
  *
  * Explicit caller hooks always win: hooks supplied in `options.layoutOptions` or in a per-call
  * `layoutTree(root, ctx)` context are never overridden by the resolver adapters. An explicit
  * numeric `rootFontSize` in either `layoutOptions` or the per-call context also suppresses the
  * resolver-derived `getRootFontSize` hook so the caller-supplied value stays authoritative.
+ * `getPseudoStyle` / `getPseudoBox` are aliases of the same air-layout option pair: when the caller
+ * supplies either, resolver-backed pseudo style injection is skipped (and the resolver-backed
+ * pseudo content hook is not injected alongside a caller-supplied pseudo style hook, so a custom
+ * pseudo source cannot be suppressed by resolver content returning `none`). `getPseudoContent`
+ * supplied by the caller always wins independently. `pseudoEnabled: false` on
+ * `buildLayoutCallContext` (used by the assembly when the resolver has no captured pseudo rules)
+ * omits the resolver-backed pseudo hooks entirely while still injecting `getMarginAuto`.
  *
  * Conversion limits (documented, fail-safe):
  *   - Named grid lines (`[name]`), custom line identifiers and `span N name` forms are preserved
@@ -34,6 +54,11 @@
 
 import { evaluateCalc } from '../air-style/values.mjs';
 import { readStyleF32, STYLE_U32 } from '../air-contracts/style-contract.mjs';
+import {
+  adaptPseudoContentForLayout,
+  isPseudoLayoutNode,
+  normalizePseudoName,
+} from './pseudo-elements.mjs';
 
 function isPlainObject(value) {
   return value !== null && typeof value === 'object' && !Array.isArray(value);
@@ -183,15 +208,24 @@ export function adaptGridStyleRecord(structured, context = null) {
   return out;
 }
 
+function isPseudoNameSupported(pseudo) {
+  return normalizePseudoName(pseudo) !== null;
+}
+
 /**
  * Build resolver-backed layout hooks. The returned functions accept `(node, viewport)` and can
  * be bound per `layoutTree` call. Adapted grid records are cached by structured-record identity
  * (the resolver returns a fresh record object per cache recomputation, so invalidation drops the
  * cache naturally).
  *
+ * Margin-auto / pseudo hooks are only present on the returned object when the resolver exposes
+ * the matching accessor (`getMarginAuto` / `resolvePseudo` / `getPseudoContent`), keeping legacy
+ * hook shapes unchanged for resolvers without the new APIs.
+ *
  * @param {object} resolver StyleResolver-compatible object
  * @param {{ viewport?: object }} [options]
- * @returns {{ getGridStyle: function, getRootFontSize: function, getFlexBasis: function }}
+ * @returns {{ getGridStyle: function, getRootFontSize: function, getFlexBasis: function,
+ *   getMarginAuto?: function, getPseudoStyle?: function, getPseudoContent?: function }}
  */
 export function createResolverLayoutHooks(resolver, options = {}) {
   const hasResolver = resolver !== null && typeof resolver === 'object';
@@ -251,7 +285,57 @@ export function createResolverLayoutHooks(resolver, options = {}) {
     return { parentFontSize: fontSize, rootFontSize, ...(isPlainObject(viewport) ? { viewport } : {}) };
   }
 
-  return {
+  function marginAutoFor(node, viewport) {
+    if (!hasResolver || typeof resolver.getMarginAuto !== 'function') return undefined;
+    if (!node || typeof node !== 'object') return undefined;
+    const vp = resolveViewport(viewport);
+    try {
+      if (isPseudoLayoutNode(node)) {
+        const origin = node.pseudoOf;
+        const pseudoName = normalizePseudoName(node.pseudo) || node.pseudo;
+        let value = resolver.getMarginAuto(origin, pseudoName);
+        if ((value === null || value === undefined) && vp && typeof resolver.resolvePseudo === 'function') {
+          try {
+            resolver.resolvePseudo(origin, pseudoName, { viewport: vp });
+          } catch (_pseudoResolveError) {
+            // Unresolvable pseudo rule: no auto margins.
+          }
+          value = resolver.getMarginAuto(origin, pseudoName);
+        }
+        return value === null || value === undefined ? undefined : value;
+      }
+      return vp ? resolver.getMarginAuto(node, { viewport: vp }) : resolver.getMarginAuto(node);
+    } catch (_marginAutoError) {
+      return undefined;
+    }
+  }
+
+  function pseudoStyleFor(node, pseudo, viewport) {
+    if (!hasResolver || typeof resolver.resolvePseudo !== 'function') return null;
+    if (!node || typeof node !== 'object' || !isPseudoNameSupported(pseudo)) return null;
+    const vp = resolveViewport(viewport);
+    try {
+      const record = resolver.resolvePseudo(node, normalizePseudoName(pseudo), vp ? { viewport: vp } : undefined);
+      return record && typeof record === 'object' ? record : null;
+    } catch (_pseudoStyleError) {
+      return null;
+    }
+  }
+
+  function pseudoContentFor(node, pseudo, viewport) {
+    if (!hasResolver || typeof resolver.getPseudoContent !== 'function') return undefined;
+    if (!node || typeof node !== 'object' || !isPseudoNameSupported(pseudo)) return undefined;
+    const vp = resolveViewport(viewport);
+    let info;
+    try {
+      info = resolver.getPseudoContent(node, normalizePseudoName(pseudo), vp ? { viewport: vp } : undefined);
+    } catch (_pseudoContentError) {
+      info = null;
+    }
+    return adaptPseudoContentForLayout(info);
+  }
+
+  const hooks = {
     getGridStyle(node, viewport) {
       if (!node || typeof node !== 'object') return null;
       const vp = resolveViewport(viewport);
@@ -282,6 +366,16 @@ export function createResolverLayoutHooks(resolver, options = {}) {
       }
     },
   };
+  if (hasResolver && typeof resolver.getMarginAuto === 'function') {
+    hooks.getMarginAuto = marginAutoFor;
+  }
+  if (hasResolver && typeof resolver.resolvePseudo === 'function') {
+    hooks.getPseudoStyle = pseudoStyleFor;
+  }
+  if (hasResolver && typeof resolver.getPseudoContent === 'function') {
+    hooks.getPseudoContent = pseudoContentFor;
+  }
+  return hooks;
 }
 
 /**
@@ -290,13 +384,17 @@ export function createResolverLayoutHooks(resolver, options = {}) {
  * (non-null) in `layoutOptions` or in the per-call context also suppresses the
  * resolver-derived root font size hook.
  *
+ * `options.pseudoEnabled === false` omits resolver-backed `getPseudoStyle` / `getPseudoContent`
+ * injection (used when the resolver captured no pseudo rules), keeping the legacy layout path.
+ *
  * @param {object} callOptions per-call layoutTree options (not mutated)
  * @param {object} hooks result of createResolverLayoutHooks
  * @param {object} [userLayoutOptions] options.layoutOptions as given to the assembly
  * @param {object} [fallbackViewport]
+ * @param {{ pseudoEnabled?: boolean }} [options]
  * @returns {object} new call context
  */
-export function buildLayoutCallContext(callOptions, hooks, userLayoutOptions = {}, fallbackViewport = null) {
+export function buildLayoutCallContext(callOptions, hooks, userLayoutOptions = {}, fallbackViewport = null, options = {}) {
   const call = isPlainObject(callOptions) ? { ...callOptions } : {};
   const user = isPlainObject(userLayoutOptions) ? userLayoutOptions : {};
   if (!hooks || typeof hooks !== 'object') return call;
@@ -316,6 +414,28 @@ export function buildLayoutCallContext(callOptions, hooks, userLayoutOptions = {
     && !callHasRootFontSize
   ) {
     call.getRootFontSize = (node) => hooks.getRootFontSize(node, viewport);
+  }
+  if (
+    typeof hooks.getMarginAuto === 'function'
+    && typeof call.getMarginAuto !== 'function'
+    && typeof user.getMarginAuto !== 'function'
+  ) {
+    call.getMarginAuto = (node) => hooks.getMarginAuto(node, viewport);
+  }
+  const pseudoEnabled = !isPlainObject(options) || options.pseudoEnabled !== false;
+  if (pseudoEnabled) {
+    const callerPseudoStyle = typeof call.getPseudoStyle === 'function'
+      || typeof call.getPseudoBox === 'function'
+      || typeof user.getPseudoStyle === 'function'
+      || typeof user.getPseudoBox === 'function';
+    if (!callerPseudoStyle && typeof hooks.getPseudoStyle === 'function') {
+      call.getPseudoStyle = (node, pseudo) => hooks.getPseudoStyle(node, pseudo, viewport);
+    }
+    const callerPseudoContent = typeof call.getPseudoContent === 'function'
+      || typeof user.getPseudoContent === 'function';
+    if (!callerPseudoStyle && !callerPseudoContent && typeof hooks.getPseudoContent === 'function') {
+      call.getPseudoContent = (node, pseudo) => hooks.getPseudoContent(node, pseudo, viewport);
+    }
   }
   return call;
 }

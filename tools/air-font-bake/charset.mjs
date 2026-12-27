@@ -50,7 +50,7 @@ export function isControlCodePoint(cp) {
   return (cp >= 0x00 && cp <= 0x1f) || (cp >= 0x7f && cp <= 0x9f);
 }
 
-function collectCodePoints(input, out) {
+function collectCodePoints(input, out, seen) {
   if (input === undefined || input === null) return;
   if (typeof input === 'number') {
     out.add(input);
@@ -63,21 +63,25 @@ function collectCodePoints(input, out) {
     }
     return;
   }
+  // 容器环引用防护：已在遍历中的容器直接跳过（循环引用不抛栈溢出，
+  // 共享同一子集（DAG）仅收集一次，结果不变）。
+  if (seen.has(input)) return;
+  seen.add(input);
   if (Array.isArray(input) || input instanceof Set) {
-    for (const item of input) collectCodePoints(item, out);
+    for (const item of input) collectCodePoints(item, out, seen);
     return;
   }
   if (typeof input === 'object') {
     if (input.codePoints !== undefined) {
-      collectCodePoints(input.codePoints, out);
+      collectCodePoints(input.codePoints, out, seen);
       return;
     }
     if (input.chars !== undefined) {
-      collectCodePoints(input.chars, out);
+      collectCodePoints(input.chars, out, seen);
       return;
     }
     if (typeof input[Symbol.iterator] === 'function') {
-      for (const item of input) collectCodePoints(item, out);
+      for (const item of input) collectCodePoints(item, out, seen);
     }
   }
 }
@@ -85,13 +89,14 @@ function collectCodePoints(input, out) {
 /**
  * 规范化字符集输入为升序、唯一的有效 Unicode 标量 code point 数组。
  * 输入可以是 code point 数组、Set、字符串（按 code point 展开）、{ codePoints } / { chars } 对象或其数组。
+ * 容器间若存在循环引用，环上已遍历的容器会被跳过（不抛栈溢出）；共享同一子数组（DAG）只收集一次。
  */
 export function normalizeCharset(input, options = {}) {
   const opts = options && typeof options === 'object' ? options : {};
   const excludeControlChars = opts.excludeControlChars === true;
   const includeAsciiPrintable = opts.includeAsciiPrintable === true;
   const set = new Set();
-  collectCodePoints(input, set);
+  collectCodePoints(input, set, new Set());
   if (includeAsciiPrintable) {
     for (const cp of PRINTABLE_ASCII_CODE_POINTS) set.add(cp);
   }

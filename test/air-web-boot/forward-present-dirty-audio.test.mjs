@@ -179,7 +179,8 @@ test('assembly receives fontFaces/fontFamilies/images/decodeImage/layoutOptions/
     assert.equal(assemblyOptions.images, images);
     assert.equal(assemblyOptions.decodeImage, decodeImage);
     assert.equal(assemblyOptions.layoutOptions, layoutOptions);
-    assert.equal(assemblyOptions.resourceMap, resourceMap);
+    assert.ok(assemblyOptions.resourceMap instanceof Map, 'boot passes its live resource map');
+    assert.equal(assemblyOptions.resourceMap.get('preloaded.png').page, 7, 'caller resourceMap entries seed the live map');
     assert.equal(assemblyOptions.env, envBundle.env);
   } finally {
     boot.dispose();
@@ -228,10 +229,11 @@ test('real assembly receives fontFaces/fontFamilies/images/decodeImage and regis
     assert.equal(decodeCalls.length, 1);
     assert.equal(decodeCalls[0].src, 'hero.png');
     const merged = boot.runtimeHandle.resourceMap;
-    assert.ok(merged && merged['hero.png'], 'decoded image registered in the merged resource map');
-    assert.equal(merged['hero.png'].page, IMAGE_PAGE_BASE);
-    assert.equal(merged['hero.png'].width, 2);
-    assert.equal(merged['hero.png'].height, 2);
+    const heroEntry = merged instanceof Map ? merged.get('hero.png') : (merged ? merged['hero.png'] : null);
+    assert.ok(heroEntry, 'decoded image registered in the merged resource map');
+    assert.equal(heroEntry.page, IMAGE_PAGE_BASE);
+    assert.equal(heroEntry.width, 2);
+    assert.equal(heroEntry.height, 2);
 
     const first = boot.render(16);
     assert.equal(first.rendered, true);

@@ -7,13 +7,17 @@
  *
  * Supported: comments, qualified rules, declaration lists, `!important`, `@media <query>` blocks
  * (combined with any enclosing media query by distributing comma-separated query groups into the
- * cross-product of AND-combined groups). Other at-rules (`@font-face`, `@keyframes`, `@supports`,
- * `@layer`, `@import`, ...) are skipped and counted in stats. Invalid complex selectors are dropped
- * individually (browser-like recovery); a rule whose selector list has no valid complex selector
- * left is skipped entirely.
+ * cross-product of AND-combined groups). `@keyframes` blocks (top-level and inside `@media`) are
+ * captured into the additive `keyframes` result field (`{name, frames}` records from
+ * `air-style/values.mjs` `parseKeyframes` semantics) instead of producing rules; malformed
+ * `@keyframes` blocks are skipped and counted in stats like other at-rules. Other at-rules
+ * (`@font-face`, `@supports`, `@layer`, `@import`, ...) are skipped and counted in stats.
+ * Invalid complex selectors are dropped individually (browser-like recovery); a rule whose
+ * selector list has no valid complex selector left is skipped entirely.
  */
 
 import { parseSelectorList } from '../air-style/selector.mjs';
+import { parseKeyframes } from '../air-style/values.mjs';
 
 /** Selector matching elements that must not produce layout/render boxes. */
 export const NON_RENDERED_SELECTOR = 'head, style, script, meta, link, title, base, noscript, template';
@@ -223,21 +227,25 @@ export function combineMediaQueries(parentMedia, query) {
 }
 
 /**
- * Parse a CSS text into resolver rule objects.
+ * Parse a CSS text into resolver rule objects. `@keyframes` blocks are captured
+ * into the additive `keyframes` field (source order; callers feed it to
+ * `StyleResolver.setKeyframes`, where a later same-name block replaces an
+ * earlier one) and produce no rules.
  * @param {string} cssText
  * @param {{ startOrder?: number, parentMedia?: string|null }} [options]
- * @returns {{ rules: Array<object>, skippedRules: number, parseErrors: string[] }}
+ * @returns {{ rules: Array<object>, keyframes: Array<object>, skippedRules: number, parseErrors: string[] }}
  */
 export function parseCssTextToRules(cssText, options = {}) {
   const state = {
     rules: [],
+    keyframes: [],
     skippedRules: 0,
     parseErrors: [],
     order: Number.isFinite(options.startOrder) ? Number(options.startOrder) : 0,
   };
   const parentMedia = typeof options.parentMedia === 'string' ? options.parentMedia : null;
   parseBlock(stripCssComments(cssText), parentMedia, state);
-  return { rules: state.rules, skippedRules: state.skippedRules, parseErrors: state.parseErrors, nextOrder: state.order };
+  return { rules: state.rules, keyframes: state.keyframes, skippedRules: state.skippedRules, parseErrors: state.parseErrors, nextOrder: state.order };
 }
 
 function parseBlock(text, parentMedia, state) {
@@ -360,6 +368,21 @@ function parseBlock(text, parentMedia, state) {
         parseBlock(block, combined, state);
         continue;
       }
+      if (name === 'keyframes' || name === '-webkit-keyframes' || name === '-moz-keyframes' || name === '-ms-keyframes') {
+        if (blockEnd < 0) {
+          state.skippedRules += 1;
+          state.parseErrors.push('@keyframes block missing closing brace');
+          continue;
+        }
+        const parsed = parseKeyframes(`${prelude} { ${block} }`);
+        if (parsed === null || parsed.length === 0) {
+          state.skippedRules += 1;
+          state.parseErrors.push(`malformed @keyframes skipped: ${prelude.slice(0, 60)}`);
+          continue;
+        }
+        for (const entry of parsed) state.keyframes.push(entry);
+        continue;
+      }
       state.skippedRules += 1;
       continue;
     }
@@ -412,6 +435,7 @@ export function collectStyleTexts(doc, cssTexts = []) {
 export function compileCssTextsToRules(cssTexts = []) {
   const state = {
     rules: [],
+    keyframes: [],
     skippedRules: 0,
     skippedSelectors: [],
     parseErrors: [],
@@ -429,6 +453,7 @@ export function compileCssTextsToRules(cssTexts = []) {
     state.skippedRules += parsed.skippedRules;
     for (const message of parsed.parseErrors) state.parseErrors.push(`css[${sourceIndex}]: ${message}`);
     for (const rule of parsed.rules) state.rules.push(rule);
+    if (Array.isArray(parsed.keyframes)) for (const entry of parsed.keyframes) state.keyframes.push(entry);
     sourceIndex += 1;
   }
   const validRules = [];
@@ -466,9 +491,11 @@ export function compileCssTextsToRules(cssTexts = []) {
   }
   return {
     rules: validRules,
+    keyframes: state.keyframes,
     stats: {
       sourceCount: sources.length,
       ruleCount: validRules.length,
+      keyframesCount: state.keyframes.length,
       skippedRules: state.skippedRules,
       skippedSelectors: state.skippedSelectors,
       parseErrors: state.parseErrors,

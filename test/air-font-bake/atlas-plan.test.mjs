@@ -691,6 +691,168 @@ test('createAtlasFromManifest rebuilds preset pages with exact metrics and coord
   assert.throws(() => createAtlasFromManifest({ glyphs: [] }), TypeError);
 });
 
+test('createAtlasFromManifest rejects orphan-page glyphs instead of silently dropping them (M589 G1)', () => {
+  const manifest = {
+    schema: ATLAS_PLAN_SCHEMA,
+    kind: 'glyph-atlas-plan',
+    phases: 1,
+    pageWidth: 256,
+    pageHeight: 256,
+    padding: 2,
+    maxPages: 16,
+    fontKey: {
+      family: 'T', weight: 400, style: 'normal', sizePx: 20, dpr: 1,
+      rasterSizePx: 20, keyPrefix: 'T|400|normal|20', fontHash: 1, unitsPerEm: 1000,
+    },
+    pages: [{ pageIndex: 0, width: 256, height: 256, format: 'r8', glyphCount: 2 }],
+    glyphs: [
+      {
+        codePoint: 65, char: 'A', phase: 0, key: 'T|65', page: 0, x: 2, y: 2, w: 10, h: 10,
+        u0: 2 / 256, v0: 2 / 256, u1: 12 / 256, v1: 12 / 256,
+        offsetX: -1, offsetY: -12, baseline: 12, bearingX: -1, bearingY: 12,
+        advancePx: 12, advanceCssPx: 12, phaseOffsetPx: 0,
+      },
+      {
+        codePoint: 66, char: 'B', phase: 0, key: 'T|66', page: 9, x: 2, y: 2, w: 10, h: 10,
+        u0: 2 / 256, v0: 2 / 256, u1: 12 / 256, v1: 12 / 256,
+        offsetX: -1, offsetY: -12, baseline: 12, bearingX: -1, bearingY: 12,
+        advancePx: 12, advanceCssPx: 12, phaseOffsetPx: 0,
+      },
+    ],
+  };
+  assert.throws(
+    () => createAtlasFromManifest(manifest),
+    (err) => {
+      assert.ok(err instanceof AtlasPlanError);
+      assert.equal(err.code, ATLAS_PLAN_ERROR.INVALID_OPTION);
+      assert.equal(err.errorCode, 'invalid-option');
+      assert.equal(err.codePoint, 66);
+      assert.equal(err.key, 'T|66');
+      assert.equal(err.page, 9);
+      return true;
+    },
+  );
+
+  // 同一 manifest 的合法条目在无孤儿时行为不变（页与字形数与坐标逐项保留）。
+  // M603：合法声明须 pageIndex 与序位一致（pages[i].pageIndex === i），故第二页为 1 而非 9；
+  // 非连续声明由下方 M603 连续性测试结构化拒收。
+  const valid = { ...manifest, pages: [
+    { pageIndex: 0, width: 256, height: 256, format: 'r8', glyphCount: 1 },
+    { pageIndex: 1, width: 256, height: 256, format: 'r8', glyphCount: 1 },
+  ], glyphs: manifest.glyphs.map((g) => (g.key === 'T|66' ? { ...g, page: 1 } : g)) };
+  const atlas = createAtlasFromManifest(valid);
+  assert.equal(atlas.pageCount, 2);
+  assert.equal(atlas.size, 2);
+  assert.equal(atlas.getGlyph('T|65').pageIndex, 0);
+  assert.equal(atlas.getGlyph('T|66').pageIndex, 1);
+});
+
+function atlasManifestWithPages(pages, glyphPages) {
+  const baseGlyph = {
+    char: 'A', phase: 0, x: 2, y: 2, w: 10, h: 10,
+    u0: 2 / 256, v0: 2 / 256, u1: 12 / 256, v1: 12 / 256,
+    offsetX: -1, offsetY: -12, baseline: 12, bearingX: -1, bearingY: 12,
+    advancePx: 12, advanceCssPx: 12, phaseOffsetPx: 0,
+  };
+  return {
+    schema: ATLAS_PLAN_SCHEMA,
+    kind: 'glyph-atlas-plan',
+    phases: 1,
+    pageWidth: 256,
+    pageHeight: 256,
+    padding: 2,
+    maxPages: 16,
+    fontKey: {
+      family: 'T', weight: 400, style: 'normal', sizePx: 20, dpr: 1,
+      rasterSizePx: 20, keyPrefix: 'T|400|normal|20', fontHash: 1, unitsPerEm: 1000,
+    },
+    pages,
+    glyphs: glyphPages.map((page, i) => ({
+      ...baseGlyph,
+      codePoint: 65 + i,
+      char: String.fromCodePoint(65 + i),
+      key: `T|${65 + i}`,
+      page,
+    })),
+  };
+}
+
+test('createAtlasFromManifest rejects non-sequential pageIndex declarations (M603 H1)', () => {
+  const page = (pageIndex) => ({ pageIndex, width: 256, height: 256, format: 'r8', glyphCount: 1 });
+  const cases = [
+    // [声明页, 字形页, 期望 position, 期望声明值]
+    [[page(2)], [2], 0, 2],
+    [[page(0), page(0)], [0], 1, 0],
+    [[page(0), page(2)], [0, 2], 1, 2],
+    [[page(1), page(0)], [1, 0], 0, 1],
+    [[page(0), page(1.5)], [0], 1, 1.5],
+    [[page(-1)], [0], 0, -1],
+  ];
+  for (const [pages, glyphPages, position, declared] of cases) {
+    const manifest = atlasManifestWithPages(pages, glyphPages);
+    assert.throws(
+      () => createAtlasFromManifest(manifest),
+      (err) => {
+        assert.ok(err instanceof AtlasPlanError, `pages=${JSON.stringify(pages.map((p) => p.pageIndex))}`);
+        assert.equal(err.code, ATLAS_PLAN_ERROR.INVALID_OPTION);
+        assert.equal(err.errorCode, 'invalid-option');
+        assert.equal(err.option, 'pages');
+        assert.equal(err.position, position);
+        assert.equal(err.expectedPageIndex, position);
+        assert.equal(err.pageIndex, declared);
+        return true;
+      },
+      `pages=${JSON.stringify(pages.map((p) => p.pageIndex))} must be rejected`,
+    );
+  }
+});
+
+test('createAtlasFromManifest keeps sequential multi-page manifests byte-identical (M603 H1)', () => {
+  const manifest = atlasManifestWithPages(
+    [
+      { pageIndex: 0, width: 256, height: 256, format: 'r8', glyphCount: 1 },
+      { pageIndex: 1, width: 256, height: 256, format: 'r8', glyphCount: 1 },
+    ],
+    [0, 1],
+  );
+  const atlas = createAtlasFromManifest(manifest);
+  assert.equal(atlas.pageCount, 2);
+  assert.equal(atlas.size, 2);
+  assert.equal(atlas.getGlyph('T|65').pageIndex, 0);
+  assert.equal(atlas.getGlyph('T|66').pageIndex, 1);
+  for (const entry of manifest.glyphs) {
+    const info = atlas.getGlyph(entry.key);
+    assert.equal(info.x, entry.x);
+    assert.equal(info.y, entry.y);
+    assert.equal(info.width, entry.w);
+    assert.equal(info.height, entry.h);
+    assert.equal(info.u0, entry.u0);
+    assert.equal(info.v0, entry.v0);
+    assert.equal(info.u1, entry.u1);
+    assert.equal(info.v1, entry.v1);
+  }
+  // 与 resolveGlyphQuad 的声明页号一致（这正是 H1 静默重映射要防的漂移）。
+  assert.equal(resolveGlyphQuad(manifest, 66, 10, 0).quad.pageIndex, atlas.getGlyph('T|66').pageIndex);
+});
+
+test('createAtlasFromManifest rejects sparse or null page entries (M603 H1)', () => {
+  for (const pages of [[null], [{}], [undefined]]) {
+    const manifest = atlasManifestWithPages(pages, [0]);
+    assert.throws(
+      () => createAtlasFromManifest(manifest),
+      (err) => err instanceof AtlasPlanError
+        && err.code === ATLAS_PLAN_ERROR.INVALID_OPTION
+        && err.option === 'pages'
+        && err.position === 0
+        && err.expectedPageIndex === 0
+        && err.pageIndex === null,
+    );
+  }
+  // 空 pages + 空 glyphs 仍是合法边界（空图集不抛）。
+  const empty = atlasManifestWithPages([], []);
+  assert.equal(createAtlasFromManifest(empty).pageCount, 0);
+});
+
 test('buildRasterRequests derives in-cell pen positions for every phase entry', async () => {
   const manifest = await plan({ phases: 4, codePoints: [65] });
   const requests = buildRasterRequests(manifest);

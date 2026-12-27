@@ -1,0 +1,434 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+
+import { createAirGameBoot } from '../../src/air-web-boot/index.mjs';
+import { createLiveSvgStyleBridge, resolveDocumentImageUrl } from '../../src/air-web-boot/images.mjs';
+import { IMAGE_PAGE_BASE } from '../../src/air-assembly/image-resources.mjs';
+import { buildDocumentFromHtml } from '../../src/air-vnode/html-builder.mjs';
+import { StyleResolver } from '../../src/air-style/index.mjs';
+import { serializeSvgNode } from '../../src/air-svg/index.mjs';
+import {
+  createFakeEnv,
+  createMockGL2,
+  createRecordingEvaluator,
+  createStubAssemblyFactory,
+  readFontShaperWasm,
+  utf8Bytes,
+} from './helpers.mjs';
+
+const WASM = readFontShaperWasm();
+const BASE = 'https://games.test/game/index.html';
+
+function deferred() {
+  let resolve;
+  let reject;
+  const promise = new Promise((res, rej) => { resolve = res; reject = rej; });
+  return { promise, resolve, reject };
+}
+
+async function flushAsync(turns = 12) {
+  for (let i = 0; i < turns; i += 1) await Promise.resolve();
+}
+
+function bytesResponse(bytes, status = 200) {
+  const view = bytes instanceof Uint8Array ? bytes : utf8Bytes(String(bytes));
+  const copy = view.slice();
+  return {
+    ok: status < 400,
+    status,
+    arrayBuffer: () => Promise.resolve(copy.buffer.slice(copy.byteOffset, copy.byteOffset + copy.byteLength)),
+  };
+}
+
+function createStubBoot(options = {}) {
+  const envBundle = createFakeEnv();
+  const env = envBundle.env;
+  if (typeof options.fetch === 'function') env.fetch = options.fetch;
+  if (typeof options.decodeImage === 'function') env.decodeImage = options.decodeImage;
+  if (typeof options.createImageBitmap === 'function') env.createImageBitmap = options.createImageBitmap;
+  if (options.Blob !== undefined) env.Blob = options.Blob;
+  const stub = options.stubAssembly || createStubAssemblyFactory(options.assemblyOptions || {});
+  const boot = createAirGameBoot({
+    env,
+    host: options.host,
+    baseUrl: options.baseUrl === undefined ? BASE : options.baseUrl,
+    shaperWasmBytes: options.shaperWasmBytes,
+    options: {
+      html: options.html,
+      mode: options.mode,
+      evaluator: options.evaluator || createRecordingEvaluator().evaluate,
+      ...(options.bootOptions || {}),
+      deps: { createAssembly: stub, ...(options.deps || {}) },
+    },
+  });
+  return { boot, envBundle, stub, env };
+}
+
+function createRealBoot(options = {}) {
+  const gl = options.gl || createMockGL2({});
+  const envBundle = createFakeEnv({ gl });
+  const env = envBundle.env;
+  if (typeof options.fetch === 'function') env.fetch = options.fetch;
+  if (typeof options.decodeImage === 'function') env.decodeImage = options.decodeImage;
+  if (typeof options.createImageBitmap === 'function') env.createImageBitmap = options.createImageBitmap;
+  if (options.Blob !== undefined) env.Blob = options.Blob;
+  const boot = createAirGameBoot({
+    env,
+    baseUrl: options.baseUrl === undefined ? BASE : options.baseUrl,
+    shaperWasmBytes: WASM,
+    options: {
+      html: options.html,
+      mode: options.mode,
+      evaluator: options.evaluator || createRecordingEvaluator().evaluate,
+      ...(options.bootOptions || {}),
+    },
+  });
+  return { boot, envBundle, gl, env };
+}
+
+function resourceEntry(map, key) {
+  if (map instanceof Map) return map.get(key);
+  return map && typeof map === 'object' ? map[key] : undefined;
+}
+
+// ---------------------------------------------------------------------------
+// P2-1: lazy live-node style bridge for the air-svg resource registry
+// ---------------------------------------------------------------------------
+
+test('m566 r1 P2-1: createLiveSvgStyleBridge resolves live nodes through the injected resolver and exposes rules/cache entries', () => {
+  const doc = buildDocumentFromHtml(
+    '<html><head></head><body><svg class="icon" viewBox="0 0 24 24"><path class="paint" d="M0 0h24v24z"/></svg></body></html>',
+  );
+  const svg = doc.querySelector('svg');
+  const path = doc.querySelector('path');
+  const resolver = new StyleResolver();
+  resolver.setRules([
+    { selector: '.icon', declarations: { color: 'rgb(10, 20, 30)' } },
+    { selector: '.paint', declarations: { fill: '#00ff00' } },
+  ]);
+
+  let available = false;
+  const mapped = [];
+  const bridge = createLiveSvgStyleBridge({
+    getResolver: () => (available ? resolver : null),
+    mapNode: (node) => { mapped.push(node); return node; },
+    getResolveOptions: () => ({ viewport: { width: 100, height: 100, dpr: 1 } }),
+  });
+
+  assert.equal(bridge.resolveNode(svg), null, 'no resolver before the assembly exists');
+  assert.deepEqual(bridge._rules, []);
+  assert.equal(bridge._cache.get(svg), undefined);
+  assert.equal(bridge._cache instanceof Map, true, 'air-svg resolver-entry reader requires a Map cache');
+
+  available = true;
+  const record = bridge.resolveNode(svg);
+  assert.ok(record, 'StyleRecord resolved once the resolver exists');
+  assert.equal(resolver._cache.get(svg).effective.get('color'), 'rgb(10, 20, 30)');
+  const cached = bridge._cache.get(path);
+  assert.ok(cached && cached.effective instanceof Map, 'lazy cache exposes the paired assembly cache entry');
+  assert.equal(cached.effective.get('fill'), '#00ff00');
+  assert.equal(bridge._rules.length, 0, 'normal cascade rules are filtered out of the reset scan (no reset keywords)');
+  assert.ok(mapped.includes(svg) && mapped.includes(path), 'live nodes were mapped before resolving');
+
+  const markup = serializeSvgNode(svg, { resolveStyle: bridge });
+  assert.match(markup, /<svg[^>]*color="rgb\(10, 20, 30\)"/);
+  assert.match(markup, /<path[^>]*fill="#00ff00"/);
+  assert.match(markup, /<path[^>]*color="rgb\(10, 20, 30\)"/);
+});
+
+test('m566 r1 P2-1: createLiveSvgStyleBridge returns null when mapNode has no paired assembly node or options throw', () => {
+  const doc = buildDocumentFromHtml('<html><body><svg viewBox="0 0 4 4"><rect width="1" height="1"/></svg></body></html>');
+  const svg = doc.querySelector('svg');
+  const resolver = new StyleResolver();
+  const bridge = createLiveSvgStyleBridge({
+    getResolver: () => resolver,
+    mapNode: () => null,
+    getResolveOptions: () => { throw new Error('no viewport'); },
+  });
+  assert.equal(bridge.resolveNode(svg), null);
+  assert.equal(bridge._cache.get(svg), undefined);
+  assert.doesNotThrow(() => bridge.resolveNode(null));
+});
+
+test('m566 r1 P2-1: real AIR1 assembly bakes stylesheet colors/fills into inline SVG registry keys and decoded markup', async () => {
+  const html = [
+    '<html><head><style>',
+    '.icon { color: rgb(255, 0, 0); }',
+    '.icon-alt { color: rgb(0, 0, 255); }',
+    '.paint { fill: #00ff00; }',
+    '</style></head><body>',
+    '<svg id="icon" class="icon" viewBox="0 0 12 12" style="width:12px;height:12px">',
+    '<path class="paint" d="M0 0h12v12z"/></svg>',
+    '</body></html>',
+  ].join('');
+  const decodeInputs = [];
+  const { boot } = createRealBoot({
+    html,
+    createImageBitmap(input) {
+      decodeInputs.push(input);
+      return Promise.resolve({ image: { id: 'svg-bitmap' }, width: 24, height: 24 });
+    },
+  });
+  try {
+    await boot.init();
+    await flushAsync(16);
+    assert.equal(boot.render(16).rendered, true);
+    const keys = [...boot.svgRegistry.resourceMap.keys()];
+    assert.equal(keys.length, 1);
+    const svgKey = keys[0];
+    assert.match(svgKey, /\|rgb\(255%2C%200%2C%200\)\|v\d+$/, 'cascade class color reaches the registry key');
+    assert.equal(boot.svgRegistry.entries.get(svgKey).color, 'rgb(255, 0, 0)');
+    assert.equal(decodeInputs.length, 1, 'deferred ensure decodes once with resolved styles (no un-styled double decode)');
+    const markup = Buffer.from(decodeInputs[0]).toString('utf8');
+    assert.match(markup, /<svg[^>]*color="rgb\(255, 0, 0\)"/);
+    assert.match(markup, /<path[^>]*fill="#00ff00"/);
+    assert.match(markup, /<path[^>]*color="rgb\(255, 0, 0\)"/);
+    const resource = resourceEntry(boot.runtimeHandle.resourceMap, svgKey);
+    assert.ok(resource, 'styled svg resource visible in the runtime resourceMap');
+    assert.equal(resource.color, undefined);
+    assert.equal(resource.naturalWidth, 24);
+    assert.equal(resource.textureRef >= IMAGE_PAGE_BASE + 0x10000, true);
+
+    // A cascade-only class change must invalidate the registry signature and re-decode.
+    const svg = boot.doc.getElementById('icon');
+    svg.setAttribute('class', 'icon-alt');
+    const gated = boot.render(32);
+    assert.equal(gated.rendered, false, 'styled svg re-decode holds the frame');
+    assert.equal(gated.reason, 'images-pending');
+    await flushAsync();
+    assert.equal(boot.render(48).rendered, true);
+    assert.equal(decodeInputs.length, 2);
+    const keysAfter = [...boot.svgRegistry.resourceMap.keys()];
+    assert.equal(keysAfter.length, 1);
+    assert.match(keysAfter[0], /\|rgb\(0%2C%200%2C%20255\)\|v\d+$/, 'class change bumps the color key segment and version');
+    assert.notEqual(keysAfter[0], svgKey);
+    const markupAfter = Buffer.from(decodeInputs[1]).toString('utf8');
+    assert.match(markupAfter, /<svg[^>]*color="rgb\(0, 0, 255\)"/);
+    assert.match(markupAfter, /<path[^>]*color="rgb\(0, 0, 255\)"/);
+    assert.equal(boot.resourceMap.has(svgKey), false, 'stale styled svg key pruned from resourceMap');
+    assert.equal(boot.resourceMap.has(keysAfter[0]), true);
+  } finally {
+    boot.dispose();
+  }
+});
+
+// ---------------------------------------------------------------------------
+// P2-2: cached document base URL with targeted invalidation
+// ---------------------------------------------------------------------------
+
+test('m566 r1 P2-2: clean frames never re-resolve the document base URL; base mutations invalidate the cache once', async () => {
+  const fetchUrls = [];
+  const html = '<html><head></head><body><img id="pic" src="hero.png" width="8" height="8"></body></html>';
+  const { boot } = createStubBoot({
+    html,
+    fetch(url) {
+      fetchUrls.push(url);
+      return Promise.resolve(bytesResponse(new Uint8Array([1, 2, 3])));
+    },
+    decodeImage: () => Promise.resolve({ image: { id: 'img' }, width: 8, height: 8 }),
+  });
+  try {
+    await boot.init();
+    await flushAsync();
+    assert.equal(boot.render(16).rendered, true);
+    assert.deepEqual(fetchUrls, ['https://games.test/game/hero.png']);
+    let diag = boot.getDiagnostics();
+    const baseResolves = diag.imageResources.baseUrl.resolves;
+    assert.equal(baseResolves >= 1, true, 'base resolved during init');
+    assert.equal(diag.imageResources.baseUrl.url, BASE);
+
+    for (let i = 0; i < 5; i += 1) assert.equal(boot.render(32 + i * 16).rendered, true);
+    diag = boot.getDiagnostics();
+    assert.equal(diag.imageResources.baseUrl.resolves, baseResolves, 'idle frames reuse the cached base URL');
+    assert.equal(diag.imageResources.baseUrl.liveDocImages, 1);
+
+    const base = boot.doc.createElement('base');
+    base.setAttribute('href', 'https://cdn.test/');
+    boot.doc.head.appendChild(base);
+    assert.equal(boot.render(128).rendered, true);
+    diag = boot.getDiagnostics();
+    assert.equal(diag.imageResources.baseUrl.resolves, baseResolves + 1, 'head child-list dirty record invalidated the cache');
+    assert.equal(diag.imageResources.baseUrl.url, 'https://cdn.test/');
+
+    const pic = boot.doc.getElementById('pic');
+    pic.setAttribute('src', 'next.png');
+    await flushAsync();
+    assert.equal(boot.render(144).rendered, true);
+    assert.equal(fetchUrls[1], 'https://cdn.test/next.png', 'new relative src resolves against the mutated <base href>');
+    diag = boot.getDiagnostics();
+    assert.equal(diag.imageResources.baseUrl.resolves, baseResolves + 1, 'src change did not recompute the cached base');
+    assert.equal(boot.resourceMap.has('https://cdn.test/next.png'), true);
+    assert.equal(boot.resourceMap.has('https://games.test/game/next.png'), false);
+
+    base.setAttribute('href', 'https://cdn2.test/assets/');
+    assert.equal(boot.render(160).rendered, true);
+    diag = boot.getDiagnostics();
+    assert.equal(diag.imageResources.baseUrl.resolves, baseResolves + 2, 'base href attribute change invalidated the cache');
+    assert.equal(diag.imageResources.baseUrl.url, 'https://cdn2.test/assets/');
+    assert.equal(boot.resourceMap.has('https://cdn2.test/assets/next.png'), true);
+
+    boot.doc.head.removeChild(base);
+    assert.equal(boot.render(176).rendered, true);
+    diag = boot.getDiagnostics();
+    assert.equal(diag.imageResources.baseUrl.resolves, baseResolves + 3, 'base removal invalidated the cache');
+    assert.equal(diag.imageResources.baseUrl.url, BASE);
+    assert.equal(boot.resourceMap.has('https://games.test/game/next.png'), true);
+    assert.equal(boot.resourceMap.has('https://cdn2.test/assets/next.png'), false);
+  } finally {
+    boot.dispose();
+  }
+});
+
+test('m566 r1 P2-2: script-added base href is picked up for later image loads and base cache invalidation', async () => {
+  const fetchUrls = [];
+  const evaluator = createRecordingEvaluator({
+    run(record) {
+      if (!String(record.code).includes('add-base')) return undefined;
+      const liveDoc = record.win.document;
+      const base = liveDoc.createElement('base');
+      base.setAttribute('href', 'https://script.test/');
+      liveDoc.head.appendChild(base);
+      const img = liveDoc.createElement('img');
+      img.setAttribute('src', 'hero.png');
+      liveDoc.body.appendChild(img);
+      return undefined;
+    },
+  });
+  const html = '<html><head></head><body><script>/* add-base */</script></body></html>';
+  const { boot } = createStubBoot({
+    html,
+    evaluator: evaluator.evaluate,
+    fetch(url) {
+      fetchUrls.push(url);
+      return Promise.resolve(bytesResponse(new Uint8Array([1])));
+    },
+    decodeImage: () => Promise.resolve({ image: { id: 'img' }, width: 6, height: 6 }),
+  });
+  try {
+    await boot.init();
+    await flushAsync();
+    assert.deepEqual(fetchUrls, ['https://script.test/hero.png']);
+    assert.equal(boot.render(16).rendered, true);
+    assert.equal(boot.getDiagnostics().imageResources.baseUrl.url, 'https://script.test/');
+    assert.equal(boot.resourceMap.has('https://script.test/hero.png'), true);
+    assert.equal(boot.resourceMap.has('https://games.test/game/hero.png'), false);
+  } finally {
+    boot.dispose();
+  }
+});
+
+// ---------------------------------------------------------------------------
+// P2-3: stale document-image resource keys are pruned; descriptor keys reserved resolved
+// ---------------------------------------------------------------------------
+
+test('m566 r1 P2-3: changing an img src or removing the img prunes stale resourceMap keys while the cache stays append-only', async () => {
+  const html = '<html><body><img id="a" src="a.png"><img id="b" src="b.png"></body></html>';
+  const { boot } = createStubBoot({
+    html,
+    fetch: () => Promise.resolve(bytesResponse(new Uint8Array([1, 2]))),
+    decodeImage: () => Promise.resolve({ image: { id: 'img' }, width: 4, height: 4 }),
+  });
+  const resolved = (src) => resolveDocumentImageUrl(src, BASE);
+  try {
+    await boot.init();
+    await flushAsync();
+    assert.equal(boot.render(16).rendered, true);
+    for (const key of ['a.png', 'b.png', resolved('a.png'), resolved('b.png')]) {
+      assert.equal(boot.resourceMap.has(key), true, `initial key ${key} present`);
+    }
+    assert.equal(boot.resourceMap.size, 4);
+
+    const a = boot.doc.getElementById('a');
+    const b = boot.doc.getElementById('b');
+    a.setAttribute('src', 'c.png');
+    await flushAsync();
+    assert.equal(boot.render(32).rendered, true);
+    assert.equal(boot.resourceMap.has('a.png'), false, 'replaced raw src key pruned');
+    assert.equal(boot.resourceMap.has(resolved('a.png')), false, 'replaced resolved alias pruned');
+    assert.equal(boot.resourceMap.has('c.png'), true);
+    assert.equal(boot.resourceMap.has(resolved('c.png')), true);
+    assert.equal(boot.resourceMap.has('b.png'), true);
+    assert.equal(boot.resourceMap.has(resolved('b.png')), true);
+    assert.equal(boot.resourceMap.size, 4, 'three live images map to four keys');
+    assert.equal(boot.doc.imageCache.has('a.png'), true, 'vnode imageCache remains append-only');
+
+    b.parentNode.removeChild(b);
+    assert.equal(boot.render(48).rendered, true);
+    assert.equal(boot.resourceMap.has('b.png'), false, 'removed img raw key pruned');
+    assert.equal(boot.resourceMap.has(resolved('b.png')), false, 'removed img alias pruned');
+    assert.equal(boot.resourceMap.size, 2);
+    const diag = boot.getDiagnostics();
+    assert.equal(diag.imageResources.baseUrl.liveDocImages, 1);
+    assert.equal(diag.imageResources.resourceMap.removed >= 4, true, 'pruned keys counted in diagnostics');
+    assert.doesNotThrow(() => JSON.parse(JSON.stringify(diag)));
+
+    // Re-attaching an img with a previously loaded src reuses the cached decoded resource.
+    a.setAttribute('src', 'a.png');
+    assert.equal(boot.render(64).rendered, true);
+    assert.equal(boot.resourceMap.has('a.png'), true);
+    assert.equal(boot.resourceMap.has(resolved('a.png')), true);
+  } finally {
+    boot.dispose();
+  }
+});
+
+test('m566 r1 P2-3: resolved descriptor URLs reserve the absolute img src form and alias doc images to the descriptor entry', async () => {
+  const html = '<html><body><img id="pic" src="https://games.test/game/hero.png" style="width:20px;height:10px"></body></html>';
+  const { boot } = createRealBoot({
+    html,
+    fetch: () => Promise.resolve(bytesResponse(new Uint8Array([1, 2, 3]))),
+    decodeImage: () => Promise.resolve({ image: { id: 'doc-decode' }, width: 8, height: 8 }),
+    bootOptions: {
+      images: [{ src: 'hero.png' }],
+      decodeImage: () => ({ data: new Uint8Array(4 * 2 * 2), width: 2, height: 2 }),
+    },
+  });
+  try {
+    await boot.init();
+    await flushAsync(16);
+    assert.equal(boot.render(16).rendered, true);
+    const descriptor = resourceEntry(boot.runtimeHandle.resourceMap, 'hero.png');
+    assert.ok(descriptor, 'descriptor entry published under its raw src');
+    assert.equal(descriptor.page, IMAGE_PAGE_BASE);
+    assert.equal(descriptor.image, undefined, 'descriptor entry was not shadowed');
+    assert.equal(
+      resourceEntry(boot.runtimeHandle.resourceMap, 'https://games.test/game/hero.png'),
+      descriptor,
+      'absolute img src aliases the descriptor entry instead of being omitted',
+    );
+    const diag = boot.getDiagnostics();
+    assert.equal(diag.imageResources.resourceMap.syncedDoc, 0);
+    assert.equal(diag.imageResources.resourceMap.aliasedDoc >= 1, true);
+    assert.equal(diag.imageResources.textures.uploaded, 0, 'no duplicate document-image texture uploaded');
+  } finally {
+    boot.dispose();
+  }
+});
+
+test('m566 r1 P2-3: relative descriptor src reserves its resolved URL against a relative img src duplicate', async () => {
+  const html = '<html><body><img id="pic" src="hero.png" style="width:20px;height:10px"></body></html>';
+  const { boot } = createRealBoot({
+    html,
+    fetch: () => Promise.resolve(bytesResponse(new Uint8Array([1, 2, 3]))),
+    decodeImage: () => Promise.resolve({ image: { id: 'doc-decode' }, width: 8, height: 8 }),
+    bootOptions: {
+      images: [{ src: 'https://games.test/game/hero.png' }],
+      decodeImage: () => ({ data: new Uint8Array(4 * 2 * 2), width: 2, height: 2 }),
+    },
+  });
+  try {
+    await boot.init();
+    await flushAsync(16);
+    assert.equal(boot.render(16).rendered, true);
+    const descriptor = resourceEntry(boot.runtimeHandle.resourceMap, 'https://games.test/game/hero.png');
+    assert.ok(descriptor, 'absolute descriptor entry published');
+    assert.equal(descriptor.page, IMAGE_PAGE_BASE);
+    assert.equal(boot.resourceMap.has('hero.png'), true, 'relative img src aliases the descriptor entry');
+    assert.equal(resourceEntry(boot.runtimeHandle.resourceMap, 'hero.png'), descriptor);
+    assert.equal(boot.getDiagnostics().imageResources.resourceMap.syncedDoc, 0);
+    assert.equal(boot.getDiagnostics().imageResources.resourceMap.aliasedDoc >= 1, true);
+    assert.equal(boot.getDiagnostics().imageResources.textures.uploaded, 0);
+  } finally {
+    boot.dispose();
+  }
+});

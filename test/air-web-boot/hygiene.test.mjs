@@ -14,6 +14,7 @@ const expectedSrcFiles = [
   'doc-sync.mjs',
   'errors.mjs',
   'gl-sources.mjs',
+  'images.mjs',
   'index.mjs',
   'layout.mjs',
   'platform.mjs',
@@ -114,7 +115,8 @@ test('air-web-boot sources stay browser-safe: zero node: imports, host globals, 
         || spec.startsWith('../air-canvas-host/')
         || spec.startsWith('../air-input/')
         || spec.startsWith('../air-assembly/')
-        || spec.startsWith('../air-audio/');
+        || spec.startsWith('../air-audio/')
+        || spec.startsWith('../air-svg/');
       assert.ok(allowed, `${name} has disallowed relative import ${spec}`);
     }
   }

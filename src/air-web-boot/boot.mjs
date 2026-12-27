@@ -38,10 +38,11 @@
  *      the live document's serialized HTML (script mutations included, `<style>` elements
  *      removed because their texts are passed in order via `cssTexts`), plus fonts/shaper and a
  *      composite hook. Font/image/layout options (`fontFaces`, `fontFamilies`, `fontBytes`,
- *      `fontFamily`, `images`, `decodeImage`, `layoutOptions`, `resourceMap`, ...) are validated
- *      by the factory and forwarded verbatim; explicit host options (`contextAttributes`,
- *      `canvas`, `gl`) are validated and forwarded to host creation. For `canvas2d` also create
- *      the air-canvas-host texture presenter.
+ *      `fontFamily`, `images`, `decodeImage`, `layoutOptions`, ...) are validated
+ *      by the factory and forwarded verbatim; `resourceMap` caller entries seed the live
+ *      boot resource map passed on as `options.resourceMap` (see the image/SVG wiring below).
+ *      Explicit host options (`contextAttributes`, `canvas`, `gl`) are validated and forwarded
+ *      to host creation. For `canvas2d` also create the air-canvas-host texture presenter.
  *  10b. Optional WebAudio shim: `options.audio` / `options.installAudio` (boolean or shim options
  *      object, `false`/`enabled:false` opts out) creates `air-audio` `createAudioShim()` and
  *      installs its `AudioContext` / `webkitAudioContext` globals on the webhost virtual window
@@ -96,6 +97,81 @@
  * the runtime provides it, falling back to the per-pass layout result snapshot paired
  * structurally with the assembly document.
  *
+ * Document images and inline SVG resources (M566):
+ *   - Right after the live VirtualDocument is built (before scripts run), boot attaches a
+ *     document image loader through `doc.setImageLoader(loader)`. The loader resolves relative
+ *     `src` values against the live document base URL (`<base href>` aware), reads `data:` URLs
+ *     inline, fetches other URLs as bytes through `env.fetch` and decodes through
+ *     `platform.decodeImage` (falling back to `env.decodeImage` / `env.createImageBitmap`).
+ *     Existing `<img src>` elements parsed before the loader was attached are re-primed so
+ *     their loads start; vnode's `load` / `error` events, `naturalWidth` / `naturalHeight` and
+ *     `doc._imageCache` behave as with a native document.
+ *   - The resolved document base URL is cached together with an anchor (the first
+ *     `<base href>` element, its href text and ancestor chain). A later call reuses the cache
+ *     only when the anchor still validates in O(1): same element, still connected with the same
+ *     ancestors, unchanged href attribute, and no pending record that could introduce an earlier
+ *     `<base>` (a `<base>` record itself, a document/fragment record, or a structural record on a
+ *     subtree containing one). This catches same-turn `<base href>` rewrites that a
+ *     `(node, mask)` pending signature cannot order, while clean frames, `img.src` bursts and
+ *     `<base>`-free pages never re-walk the document. Flushed records that can change which
+ *     `<base>` is first still invalidate outright, as do boot setup and post-script points.
+ *   - Boot creates the air-svg resource registry over the live document with a `decodeImage`
+ *     adapter (`env.createImageBitmap` over data-URL bytes, then `platform.decodeImage`, then
+ *     `env.decodeImage`) and a lazy `resolveStyle` bridge that maps each live SVG node through
+ *     doc-sync to its paired assembly node and resolves it with the assembly StyleResolver
+ *     (so cascade `fill` / `stroke` / `color` / `currentColor` / opacity and their invalidation
+ *     signatures participate once the assembly exists; before that the registry sees inline
+ *     style / presentation attributes only). The bridge's Map cache resolves entries on demand
+ *     without retaining live nodes, and its `_rules` exposes only reset-relevant rules so
+ *     normal stylesheets skip the per-node selector scan. The registry is refreshed only when
+ *     flushed dirty records can affect an `<svg>` subtree or its cascade (dirty node inside or
+ *     above an svg, style/link changes, or a detached registered svg), plus after scripts run;
+ *     pending `<svg>` entries are ensured after the assembly is ready so decoded entries appear
+ *     in `registry.resourceMap` and the registry's dirty invalidation bumps versions / drops
+ *     stale keys. `dispose()` disposes the registry and clears the doc loader.
+ *   - Resource map merge: the assembly reads `deps.resourceMap` live on every frame (captured
+ *     once at creation), so boot passes its own live `Map` as `options.resourceMap`: seeded
+ *     with caller entries (a Map is copied, never adopted; caller entries always win). A
+ *     document image whose URL (resolved against the live document base) equals a decoded
+ *     `options.images` descriptor URL (descriptors resolve against `baseUrlResolved`, matching
+ *     the assembly `decodeInputOf`) reuses the descriptor's runtime resource without a second
+ *     texture upload, while boot still publishes alias entries under the raw DOM `src` and the
+ *     resolved URL so render-plan lookups emit image quads for every spelling; stale aliases
+ *     are pruned with the other boot-owned document keys. When the assembly returns a different
+ *     effective map (for example the merged container it creates when `options.images`
+ *     descriptors exist), boot syncs decoded document-image resources (only `<img src>` values
+ *     of currently connected images) and SVG registry resources into `handle.resourceMap` after
+ *     assembly creation/ready and on every media settle / frame. Boot tracks which keys it owns
+ *     by kind: stale SVG keys dropped by the registry and document-image keys whose `<img src>`
+ *     left the DOM are pruned from the runtime map (the cached resource object is reused if
+ *     the src returns, but its texture page was released on prune (M610) and re-uploads).
+ *     When the assembly exposes its texture pipeline (`handle.textureManager.createImageTexture`),
+ *     each synced resource is uploaded there as an RGBA8 image texture on an allocated page id
+ *     above the descriptor range and its `textureRef` / `page` are stamped onto the resource
+ *     (and the SVG registry entry via `ensure(node, { textureRef, page })`); an upload failure
+ *     records the error and skips that resource instead of leaving a page-0 quad that fails the
+ *     renderer closed. Page ids come from a reuse pool (M610, mirroring the air-texture M576
+ *     `createImageResourceUploader` release/reuse semantics): a boot page is released when its
+ *     last synced runtime key is pruned/replaced (refcounted across raw-src + resolved-alias
+ *     keys), its stamp is cleared fail-closed before any pipeline release, and it becomes
+ *     reusable only after the pipeline binding is confirmed gone (a pipeline
+ *     `releaseImageTexture`/`releasePage` hook plus a null `getTexture` probe); pages the
+ *     pipeline still binds are retired forever rather than risking a stale-texture binding.
+ *     Diagnostics expose the pool as `imageResources.textures.{pages (live), poolFree,
+ *     poolRetired, reused, highWater}`; `dispose()` releases every live boot page.
+ *   - Render reachability (M566 scope note): this wiring populates `resourceMap` for lookup
+ *     consumers. The AIR1 render plan currently emits image quads only for `<img>` /
+ *     `NODE_FLAGS.IS_IMAGE` nodes and CSS `background-image` resources, so an inline `<svg>`
+ *     resource is uploaded and visible in `resourceMap` but render-plan does not draw `<svg>`
+ *     nodes from it yet (tracked as a `tower.finding`); do not infer that inline SVG icons
+ *     render from the presence of SVG entries in `resourceMap`.
+ *   - Frame gating: while any document image load or SVG ensure is in flight, `render()`
+ *     returns `{ rendered: false, pending: true, reason: 'images-pending' }` without calling
+ *     the assembly (matching the assembly's own pending-resource gate); once settled it marks
+ *     a media-ready overlay dirty and renders with the resource map populated. Failures are
+ *     counted in diagnostics (`imageResources.docImages.failed` / `imageResources.svg.error`)
+ *     without failing the page.
+ *
  * Viewport and resize: explicit plain-object viewports are passed to the assembly as a live
  * getter so runtime, renderer and layout track `boot.viewport`; on host resize the screen
  * canvas is resized, stale layout boxes are invalidated, and one synchronous assembly layout
@@ -124,7 +200,12 @@
  * the renderer's per-frame state caches so the next drawPlan re-applies
  * viewport/blend/caps/VAO/program/uniforms/textures (and endFrame restores the pre-frame
  * context snapshot). Host font registration + shared-context `texImage*` source unwrapping are
- * recorded in diagnostics (`glSourceUnwrap`).
+ * recorded in diagnostics (`glSourceUnwrap`). A rendered `webgl2-3d` frame counts into
+ * `frames.sharedGlFrames` (and `frames.sharedGlPresentedFrames` = presenter presents +
+ * shared-context frames) and flushes the shared context once; the canvas2d presenter counters
+ * (`uploadedFrames` / `presentedFrames`) intentionally stay zero in `webgl2-3d` (M609).
+ * `presentCalls` counts every present attempt (hook/drawFn/renderer/built-in, M626);
+ * `presentedFrames` counts successes only and throwing attempts count into `presentErrors`.
  *
  * Pure JS: zero Node imports, no ambient host globals (window/document/fetch/globalThis are
  * reached only through the injected env/options/deps), no eval / Function constructor.
@@ -140,8 +221,22 @@ import { createCanvasBackend } from '../air-canvas-host/canvas-backend.mjs';
 import { createCanvasTexturePresenter } from '../air-canvas-host/texture-presenter.mjs';
 import { createAirInputBridge } from '../air-input/bridge.mjs';
 import { createAir1RuntimeAssembly } from '../air-assembly/assembly.mjs';
-import { normalizeImageDescriptors } from '../air-assembly/image-resources.mjs';
+import { normalizeImageDescriptors, IMAGE_PAGE_BASE } from '../air-assembly/image-resources.mjs';
 import { createAudioShim } from '../air-audio/index.mjs';
+import { createSvgResourceRegistry } from '../air-svg/index.mjs';
+import {
+  createDocumentImageLoader,
+  createLiveSvgStyleBridge,
+  createSvgImageDecoder,
+  documentImageResource,
+  resolveDocumentImageUrl,
+  resourceTargetDelete,
+  resourceTargetGet,
+  resourceTargetHas,
+  resourceTargetSetIfAbsent,
+  resourceTargetSize,
+  seedBootResourceMap,
+} from './images.mjs';
 import {
   AIR_WEB_BOOT_VERSION,
   AIR_WEB_BOOT_ERROR as CODES,
@@ -150,6 +245,7 @@ import {
   isAirWebBootError,
 } from './errors.mjs';
 import {
+  attrOf,
   createResourceLoader,
   collectCssSources,
   collectScriptEntries,
@@ -158,6 +254,8 @@ import {
   findMainCanvas,
   isNodeConnected,
   isObjectLike,
+  resolveDocumentBaseUrl,
+  tagLowerOf,
 } from './resources.mjs';
 import { createLayoutFeedback } from './layout.mjs';
 import { createDocumentSync } from './doc-sync.mjs';
@@ -180,12 +278,16 @@ const QUIET_CANCEL_FRAME = () => {};
 const MAX_RECORDED_ERRORS = 100;
 
 // Default WebGL2 attributes for an owned host: 3D games render to the default framebuffer
-// (Three.js `renderer.render`), which needs a depth buffer, and request antialiasing. Game
-// `canvas.getContext('webgl2', attrs)` requests and explicit `options.contextAttributes`
-// override these before the shared context is created.
+// (Three.js `renderer.render`), which needs a depth buffer, and request antialiasing. The
+// drawing buffer is preserved by default (M609): game and AIR1 UI overlay share one default
+// framebuffer that is read back asynchronously (canvas `toDataURL` and compositor screenshots
+// taken after the frame), so a non-preserved buffer can be cleared before the readback lands
+// and yield an empty capture. Game `canvas.getContext('webgl2', attrs)` requests and explicit
+// `options.contextAttributes` override these before the shared context is created.
 const BOOT_WEBGL2_CONTEXT_ATTRIBUTES = Object.freeze({
   depth: true,
   antialias: true,
+  preserveDrawingBuffer: true,
 });
 const WEBGL2_BOOLEAN_ATTRIBUTE_KEYS = Object.freeze([
   'alpha', 'depth', 'stencil', 'antialias', 'premultipliedAlpha',
@@ -497,6 +599,65 @@ export function createAirGameBoot(input = {}) {
   let teardownErrors = [];
   let hostDisposed = false;
 
+  // M566 document image loader + inline SVG resource registry wiring
+  let docImageLoader = null;
+  let svgRegistry = null;
+  let svgDecoder = null;
+  let svgStyleBridge = null;
+  let svgScanRoot = null;
+  let svgEnsurePromises = new Map();
+  const svgEnsureRejected = new Set();
+  let svgRefreshNeeded = false;
+  let mediaDisposed = false;
+  let bootResourceMap = null;
+  let runtimeResourceMap = null;
+  let descriptorRawKeys = new Set();
+  let descriptorResolvedKeys = new Map();
+  const docImageResourceCache = new Map();
+  const ownedResourceKinds = new Map();
+  const syncedResources = new Map();
+  let liveDocImageScanNeeded = true;
+  let liveDocImageSrcs = new Set();
+  let cachedMediaBaseReady = false;
+  let cachedMediaBaseDoc = null;
+  let cachedMediaBaseUrlValue = null;
+  let cachedMediaBasePending = null;
+  // Anchor of the cached base: the first <base href> element found by the last full walk plus
+  // its href text and ancestor chain. Validating the anchor (O(1) href read, connectivity and
+  // ancestor identity) detects same-turn <base href> rewrites that a (node, mask) pending
+  // signature cannot distinguish, and lets timer ticks skip the full-DOM re-walk entirely.
+  let cachedMediaBaseElement = null;
+  let cachedMediaBaseHref = null;
+  let cachedMediaBaseAncestors = null;
+  let lastMediaViewportKey = null;
+  let mediaBaseUrlResolves = 0;
+  let lastMediaPending = false;
+  let mediaReadyDirty = false;
+  let lastMediaSnapshot = null;
+  let svgDecodedTotal = 0;
+  let svgFailedTotal = 0;
+  let lastSvgError = null;
+  const resourceStats = { syncedSvg: 0, syncedDoc: 0, aliasedDoc: 0, replaced: 0, removed: 0 };
+  // Boot image texture page pool (M610, mirroring the air-texture M576
+  // createImageResourceUploader release/reuse semantics): `bootTexturePages` holds
+  // the LIVE boot-owned pages, `bootTexturePageOwners` maps each live page to the
+  // resource stamped with it, and released pages land on `bootTexturePageFree` only
+  // after the assembly pipeline binding is confirmed gone — pages the pipeline
+  // still binds (no per-page release) are retired forever instead of risking a
+  // stale-texture binding. `bootResourceKeyRefs` counts synced runtime keys per
+  // resource so a page is released only when its last alias key goes away.
+  let bootTexturePageNext = 0;
+  const bootTexturePages = new Set();
+  const bootTexturePageOwners = new Map();
+  const bootTexturePageFree = [];
+  const bootTexturePageRetired = new Set();
+  const bootResourceKeyRefs = new Map();
+  let bootTexturePageReusesTotal = 0;
+  const textureFailedResources = new WeakSet();
+  let textureUploadsTotal = 0;
+  let textureFailuresTotal = 0;
+  let lastTextureError = null;
+
   let renderCalls = 0;
   let renderedFrames = 0;
   const stats = {
@@ -504,11 +665,13 @@ export function createAirGameBoot(input = {}) {
     uploadedFrames: 0,
     presentCalls: 0,
     presentedFrames: 0,
+    sharedGlFrames: 0,
     presentSkipped: 0,
     presentErrors: 0,
     compositeCalls: 0,
     loopTicks: 0,
     modeSwitches: 0,
+    mediaGatedFrames: 0,
   };
 
   const boot = {
@@ -552,6 +715,10 @@ export function createAirGameBoot(input = {}) {
     gl: null,
     glSourceUnwrap: null,
     initialLayout: null,
+    resourceMap: null,
+    svgRegistry: null,
+    docImageLoader: null,
+    imageResources: null,
   };
 
   function pushError(entry) {
@@ -599,6 +766,25 @@ export function createAirGameBoot(input = {}) {
     const live = readPlatformViewport(host, viewport);
     if (live) viewport = { width: live.width, height: live.height, dpr: live.dpr };
     return { ...viewport };
+  }
+
+  // The viewport the boot has actually applied: the virtual window size webhost holds
+  // (boot.viewport mirrors it). The closure `viewport` alone must not be trusted for change
+  // detection: readLiveViewport() syncs it from host.getViewport() on query paths without
+  // applying the size to webhost/canvas, so comparing against it would treat a genuine host
+  // resize to that size as a duplicate and drop it (M561 review round 1).
+  function appliedViewport() {
+    if (webhost && typeof webhost.getViewport === 'function') {
+      try {
+        const parsed = normalizeViewportInput(webhost.getViewport());
+        if (parsed) return parsed;
+      } catch {
+        // Fall back to the boot viewport below.
+      }
+    }
+    const bootViewport = normalizeViewportInput(boot.viewport);
+    if (bootViewport) return bootViewport;
+    return { width: viewport.width, height: viewport.height, dpr: viewport.dpr };
   }
 
   function explicitContextAttributes() {
@@ -876,6 +1062,995 @@ export function createAirGameBoot(input = {}) {
     return { renderOnly: false, result: null };
   }
 
+  // ---- M566 document image loader + inline SVG resource registry wiring ----
+
+  // The resolved document base URL (<base href> aware) is cached: resolveDocumentBaseUrl walks
+  // the DOM, so clean/idle frames must never re-run it. The cache is invalidated at boot setup,
+  // after scripts run, and when a flushed dirty record can change which <base> is first in
+  // document order (base element edits, or any structural CHILD_LIST/REMOVE/SUBTREE record on
+  // an element — removals/moves dirty the parent, not the detached <base>). Pending unflushed
+  // records are inspected without walking: only base-relevant pending records force a resolve,
+  // and a repeated pending signature reuses the value, so img src bursts never re-walk the DOM.
+  function invalidateMediaBaseUrlCache() {
+    cachedMediaBaseReady = false;
+    cachedMediaBaseDoc = null;
+    cachedMediaBaseUrlValue = null;
+    cachedMediaBasePending = null;
+    cachedMediaBaseElement = null;
+    cachedMediaBaseHref = null;
+    cachedMediaBaseAncestors = null;
+  }
+
+  // Flushed records invalidate the cached base only when they can actually change the first
+  // <base href>: a record on a <base> element, a document/fragment record, or a structural
+  // record whose subtree contains a <base> (removal/move dirties the parent). Ordinary
+  // structural ticks (e.g. timer textContent writes enqueue TEXT|CHILD_LIST) keep the anchor,
+  // and mediaBaseUrl() then re-validates it in O(1) instead of re-walking the whole DOM. When
+  // the document is known to have no <base href> anchor, any structural record may have
+  // introduced one, so those still invalidate.
+  function flushedRecordsMayChangeMediaBase(records) {
+    for (let i = 0; i < records.length; i += 1) {
+      const record = records[i];
+      const node = record && record.node ? record.node : null;
+      if (!node || typeof node !== 'object') continue;
+      if (node.nodeType === 9 || node.nodeType === 11) return true;
+      if (node.nodeType !== 1) continue;
+      if (tagLowerOf(node) === 'base') return true;
+      const mask = typeof record.mask === 'number' && Number.isFinite(record.mask) ? record.mask : 0;
+      if ((mask & MEDIA_STRUCTURAL_MASK) === 0) continue;
+      // Insertion dirties the parent, whose live subtree now contains the new <base>; a tick
+      // whose subtree holds no <base> cannot have introduced one (removals/moves of the anchor
+      // itself are caught by the connectivity/ancestor checks in cachedMediaBaseStillValid).
+      if (subtreeContainsBase(node)) return true;
+    }
+    return false;
+  }
+
+  function recordMayChangeMediaBase(record) {
+    const node = record && record.node ? record.node : null;
+    if (!node || typeof node !== 'object') return false;
+    const mask = typeof record.mask === 'number' && Number.isFinite(record.mask) ? record.mask : 0;
+    if (node.nodeType === 1) {
+      if ((mask & MEDIA_STRUCTURAL_MASK) !== 0) return true;
+      return tagLowerOf(node) === 'base';
+    }
+    if (node.nodeType === 9 || node.nodeType === 11) return (mask & MEDIA_STRUCTURAL_MASK) !== 0;
+    return false;
+  }
+
+  function ancestorChainOf(node) {
+    const chain = [];
+    let cur = node && typeof node === 'object' ? node.parentNode : null;
+    let guard = 0;
+    while (cur && guard < 10000) {
+      chain.push(cur);
+      cur = cur.parentNode;
+      guard += 1;
+    }
+    return chain;
+  }
+
+  function sameNodeChain(a, b) {
+    if (a === b) return true;
+    if (!a || !b || a.length !== b.length) return false;
+    for (let i = 0; i < a.length; i += 1) {
+      if (a[i] !== b[i]) return false;
+    }
+    return true;
+  }
+
+  // Walk the document once to learn the first <base href> (anchor element + href text) and its
+  // resolved URL. The anchor is what later O(1) validations read; resolveDocumentBaseUrl below
+  // stays the single source of truth for the resolved value.
+  function scanFirstBaseElement() {
+    let found = null;
+    if (doc) {
+      const stack = [doc];
+      while (stack.length > 0) {
+        const node = stack.pop();
+        if (!node || typeof node !== 'object') continue;
+        if (node.nodeType === 1 && tagLowerOf(node) === 'base') {
+          const href = attrOf(node, 'href');
+          if (href !== null && href.trim() !== '') {
+            found = { element: node, href: href.trim() };
+            break;
+          }
+        }
+        const kids = node.childNodes;
+        if (kids && typeof kids.length === 'number') {
+          for (let i = kids.length - 1; i >= 0; i -= 1) stack.push(kids[i]);
+        }
+      }
+    }
+    return found;
+  }
+
+  // True only when the cached anchor still describes the live document: same first <base href>
+  // element, still connected to the doc with the same ancestor chain, and an unchanged href
+  // attribute. Any same-turn rewrite of that href (or a structural record that could introduce
+  // an earlier <base>) fails validation and forces exactly one fresh walk.
+  function cachedMediaBaseStillValid(pending) {
+    if (!cachedMediaBaseReady || cachedMediaBaseDoc !== doc) return false;
+    if (cachedMediaBaseElement) {
+      const node = cachedMediaBaseElement;
+      if (!isNodeConnected(node, doc)) return false;
+      const href = attrOf(node, 'href');
+      if (href === null || href.trim() !== cachedMediaBaseHref) return false;
+      if (!sameNodeChain(ancestorChainOf(node), cachedMediaBaseAncestors)) return false;
+    }
+    if (pending && pending.length > 0) {
+      for (let i = 0; i < pending.length; i += 2) {
+        const node = pending[i];
+        const mask = typeof pending[i + 1] === 'number' ? pending[i + 1] : 0;
+        if (!node || typeof node !== 'object') continue;
+        const nodeTag = node.nodeType === 1 ? tagLowerOf(node) : '';
+        if (nodeTag === 'base') return false;
+        if (node.nodeType === 9 || node.nodeType === 11) return false;
+        if (node === cachedMediaBaseElement) return false;
+        if (!cachedMediaBaseElement && (mask & MEDIA_STRUCTURAL_MASK) !== 0) return false;
+        if ((mask & MEDIA_STRUCTURAL_MASK) !== 0 && subtreeContainsBase(node)) return false;
+      }
+    }
+    return true;
+  }
+
+  function subtreeContainsBase(root) {
+    if (!root || typeof root !== 'object') return false;
+    const stack = [root];
+    let guard = 0;
+    while (stack.length > 0 && guard < 20000) {
+      const node = stack.pop();
+      guard += 1;
+      if (!node || typeof node !== 'object') continue;
+      if (node.nodeType === 1 && tagLowerOf(node) === 'base') return true;
+      const kids = node.childNodes;
+      if (kids && typeof kids.length === 'number') {
+        for (let i = 0; i < kids.length; i += 1) stack.push(kids[i]);
+      }
+    }
+    return false;
+  }
+
+  function pendingMediaBaseSignature() {
+    let queue = null;
+    try {
+      queue = doc && doc._dirtyQueue ? doc._dirtyQueue : null;
+    } catch {
+      queue = null;
+    }
+    if (!Array.isArray(queue) || queue.length === 0) return null;
+    let out = null;
+    for (let i = 0; i < queue.length; i += 1) {
+      const record = queue[i];
+      if (!recordMayChangeMediaBase(record)) continue;
+      if (!out) out = [];
+      out.push(record.node, record.mask);
+    }
+    return out;
+  }
+
+  function sameMediaBasePending(a, b) {
+    if (a === b) return true;
+    if (!a || !b || a.length !== b.length) return false;
+    for (let i = 0; i < a.length; i += 1) {
+      if (a[i] !== b[i]) return false;
+    }
+    return true;
+  }
+
+  function mediaBaseUrl() {
+    let pending = null;
+    try {
+      pending = pendingMediaBaseSignature();
+    } catch {
+      pending = null;
+    }
+    if (cachedMediaBaseReady && cachedMediaBaseDoc === doc && cachedMediaBaseStillValid(pending)) {
+      return cachedMediaBaseUrlValue;
+    }
+    mediaBaseUrlResolves += 1;
+    let value;
+    try {
+      value = resolveDocumentBaseUrl(doc, baseUrlResolved);
+    } catch {
+      value = baseUrlResolved;
+    }
+    cachedMediaBaseDoc = doc || null;
+    cachedMediaBaseUrlValue = typeof value === 'string' ? value : baseUrlResolved;
+    cachedMediaBasePending = pending ? pending.slice() : null;
+    const anchor = scanFirstBaseElement();
+    cachedMediaBaseElement = anchor ? anchor.element : null;
+    cachedMediaBaseHref = anchor ? anchor.href : null;
+    cachedMediaBaseAncestors = anchor ? ancestorChainOf(anchor.element) : null;
+    cachedMediaBaseReady = true;
+    return cachedMediaBaseUrlValue;
+  }
+
+  function primeDocumentImages() {
+    if (!doc) return 0;
+    let primed = 0;
+    const stack = [doc];
+    while (stack.length > 0) {
+      const node = stack.pop();
+      if (!node || typeof node !== 'object') continue;
+      if (node.nodeType === 1 && typeof node.getAttribute === 'function' && typeof node.setAttribute === 'function') {
+        const tag = typeof node._tagLower === 'string' ? node._tagLower : String(node.tagName || '').toLowerCase();
+        if (tag === 'img') {
+          const src = node.getAttribute('src');
+          if (typeof src === 'string' && src.trim() !== '') {
+            try {
+              node.setAttribute('src', src);
+              primed += 1;
+            } catch {
+              // Ignore priming failures on exotic nodes.
+            }
+          }
+        }
+      }
+      const kids = node.childNodes;
+      if (kids && typeof kids.length === 'number') {
+        for (let i = 0; i < kids.length; i += 1) stack.push(kids[i]);
+      }
+    }
+    return primed;
+  }
+
+  function setupMediaResources() {
+    if (!doc || typeof doc !== 'object') return;
+    invalidateMediaBaseUrlCache();
+    liveDocImageScanNeeded = true;
+    liveDocImageSrcs = new Set();
+    docImageLoader = createDocumentImageLoader({
+      env,
+      platform: host,
+      getBaseUrl: () => mediaBaseUrl(),
+    });
+    boot.docImageLoader = docImageLoader;
+    if (typeof doc.setImageLoader === 'function') doc.setImageLoader(docImageLoader);
+    else doc._imageLoader = docImageLoader;
+    primeDocumentImages();
+    svgDecoder = createSvgImageDecoder({ env, platform: host });
+    // Lazy live->assembly style bridge: the registry scans live document nodes, while the
+    // assembly StyleResolver resolves the paired assembly nodes owned by doc-sync (created
+    // after this function runs), so both getters are read on every lookup.
+    svgStyleBridge = createLiveSvgStyleBridge({
+      getResolver: () => (handle && handle.styleResolver && typeof handle.styleResolver === 'object'
+        ? handle.styleResolver
+        : null),
+      mapNode: (liveNode) => (docSync && typeof docSync.resolveAssemblyNode === 'function'
+        ? docSync.resolveAssemblyNode(liveNode)
+        : null),
+      getResolveOptions: () => ({ viewport: currentAssemblyViewport() }),
+      resolveLiveStyle: (liveNode, resolver, resolveOptions) => (docSync
+        && typeof docSync.refreshLiveStyle === 'function'
+        ? docSync.refreshLiveStyle(liveNode, resolver, resolveOptions)
+        : null),
+    });
+    try {
+      // Scan-root wrapper: exposes the live documentElement/childNodes without onDirtyBatch or
+      // ownerDocument, so the registry does not subscribe to the live document's dirty queue
+      // (a subscription would schedule notify delivery through the webhost frame queue, where
+      // boot's drain() would consume records before doc-sync flushes them to the runtime).
+      // Boot refreshes the registry explicitly whenever doc-sync flushes records.
+      svgScanRoot = {
+        nodeType: 9,
+        get documentElement() { return doc ? doc.documentElement : null; },
+        get childNodes() { return doc ? doc.childNodes : []; },
+      };
+      svgRegistry = createSvgResourceRegistry({
+        doc: svgScanRoot,
+        decodeImage: svgDecoder,
+        resolveStyle: svgStyleBridge,
+      });
+      boot.svgRegistry = svgRegistry;
+    } catch (err) {
+      svgRegistry = null;
+      boot.svgRegistry = null;
+      pushError({ phase: 'svg-registry', message: errorMessage(err) });
+    }
+    svgRefreshNeeded = true;
+  }
+
+  function reserveDescriptorKey(raw, canonicalKey) {
+    if (typeof raw !== 'string') return;
+    const trimmed = raw.trim();
+    if (trimmed === '') return;
+    descriptorRawKeys.add(raw);
+    descriptorRawKeys.add(trimmed);
+    // Descriptor sources are decoded against baseUrlResolved (assembly options.baseUrl), not
+    // the live document <base href>; reserve the same resolved URL the assembly decodes.
+    const resolved = resolveDocumentImageUrl(trimmed, baseUrlResolved);
+    if (resolved && !descriptorResolvedKeys.has(resolved)) {
+      descriptorResolvedKeys.set(resolved, typeof canonicalKey === 'string' && canonicalKey !== '' ? canonicalKey : raw);
+    }
+  }
+
+  function prepareBootResourceMap() {
+    bootResourceMap = seedBootResourceMap(options.resourceMap);
+    descriptorRawKeys = new Set();
+    descriptorResolvedKeys = new Map();
+    if (options.images !== undefined && options.images !== null) {
+      try {
+        for (const descriptor of normalizeImageDescriptors(options.images)) {
+          const canonical = typeof descriptor.src === 'string' && descriptor.src !== '' ? descriptor.src : null;
+          reserveDescriptorKey(descriptor.src, canonical);
+          const aliases = Array.isArray(descriptor.aliases) ? descriptor.aliases : [];
+          for (const alias of aliases) reserveDescriptorKey(alias, canonical);
+        }
+      } catch {
+        descriptorRawKeys = new Set();
+        descriptorResolvedKeys = new Map();
+      }
+    }
+    boot.resourceMap = bootResourceMap;
+    return bootResourceMap;
+  }
+
+  function attachRuntimeResourceMap() {
+    let target = bootResourceMap;
+    if (handle && handle.resourceMap !== undefined && handle.resourceMap !== null
+      && (typeof handle.resourceMap === 'object' || typeof handle.resourceMap === 'function')) {
+      target = handle.resourceMap;
+    }
+    runtimeResourceMap = target || null;
+    boot.resourceMap = runtimeResourceMap;
+    return runtimeResourceMap;
+  }
+
+  function ensureSvgResources() {
+    if (!svgRegistry || mediaDisposed || svgRegistry.disposed === true) return;
+    for (const [key, entry] of svgRegistry.entries) {
+      if (!entry || entry.status !== 'pending') continue;
+      if (svgEnsurePromises.has(key) || svgEnsureRejected.has(key)) continue;
+      let raw;
+      try {
+        raw = svgRegistry.ensure(entry.node);
+      } catch (err) {
+        raw = Promise.reject(err);
+      }
+      const tracked = Promise.resolve(raw).then(
+        () => {
+          svgEnsurePromises.delete(key);
+          svgDecodedTotal += 1;
+          if (!mediaDisposed) ensureSvgResources();
+        },
+        (err) => {
+          svgEnsurePromises.delete(key);
+          const still = svgRegistry && svgRegistry.disposed !== true ? svgRegistry.entries.get(key) : null;
+          lastSvgError = errorMessage(err);
+          if (still && still.status === 'error') svgFailedTotal += 1;
+          else svgEnsureRejected.add(key);
+          if (!mediaDisposed) ensureSvgResources();
+        },
+      );
+      svgEnsurePromises.set(key, tracked);
+    }
+  }
+
+  function refreshSvgResources(force, deferEnsure) {
+    if (!svgRegistry || mediaDisposed || svgRegistry.disposed === true) return;
+    const rootChanged = Boolean(svgScanRoot && svgRegistry.doc !== svgScanRoot);
+    if (force === true || svgRefreshNeeded || rootChanged) {
+      svgRefreshNeeded = false;
+      try {
+        svgRegistry.refresh(svgScanRoot);
+      } catch (err) {
+        pushError({ phase: 'svg-registry', message: errorMessage(err) });
+      }
+      for (const key of [...svgEnsureRejected]) {
+        if (!svgRegistry.entries.has(key)) svgEnsureRejected.delete(key);
+      }
+    }
+    // Before the assembly exists the style bridge resolves nothing, so decoding starts only
+    // after the post-assembly refresh (deferred here) to avoid un-styled double decodes.
+    if (deferEnsure !== true) ensureSvgResources();
+  }
+
+  function docResourceFor(cacheKey, key, entry) {
+    const cached = docImageResourceCache.get(cacheKey);
+    if (cached && cached.entry === entry) return cached.resource;
+    const resource = documentImageResource(key, entry);
+    if (!resource) return null;
+    docImageResourceCache.set(cacheKey, { entry, resource });
+    return resource;
+  }
+
+  // A resource that was uploaded (prepareResourceForRuntime stamped it) but whose key
+  // insertion lost to a caller/assembly entry, a kind mismatch, or a set race keeps a live
+  // boot page with zero synced keys; no prune loop visits it. Release the page when it is
+  // not referenced by any synced key (M626).
+  function releaseUnsyncedBootResource(resource) {
+    if (!resource || (typeof resource !== 'object' && typeof resource !== 'function')) return;
+    if (bootResourceKeyRefs.has(resource)) return;
+    releaseBootTexturePage(resource);
+  }
+
+  function insertOwnedResource(target, key, resource, kind) {
+    if (!target || typeof key !== 'string' || key === '' || !resource) return false;
+    const ownedKind = ownedResourceKinds.get(key);
+    const owned = ownedKind !== undefined;
+    if (resourceTargetHas(target, key)) {
+      // Caller/assembly entries win unless boot owns the key; a key owned by one kind (svg vs
+      // document image) is not reclaimed by the other. The two document-image kinds ('doc' and
+      // 'doc-alias') share ownership: a <base href> change can move an <img src> into or out of
+      // a descriptor's resolved URL, and the key must follow that transition (same or different
+      // resource object) instead of keeping the stale binding.
+      if (!owned) {
+        releaseUnsyncedBootResource(resource);
+        return false;
+      }
+      const ownedIsDoc = ownedKind === 'doc' || ownedKind === 'doc-alias';
+      const nextIsDoc = kind === 'doc' || kind === 'doc-alias';
+      if (ownedKind !== kind && !(ownedIsDoc && nextIsDoc)) {
+        releaseUnsyncedBootResource(resource);
+        return false;
+      }
+      if (syncedResources.get(key) === resource) {
+        ownedResourceKinds.set(key, kind);
+        return false;
+      }
+      const previousResource = syncedResources.get(key);
+      resourceTargetDelete(target, key);
+      // The old resource loses this key binding; its page is released when its
+      // last synced key goes away (M610 pool release on replacement).
+      if (previousResource && previousResource !== resource) releaseBootResourceKey(previousResource);
+    }
+    if (!resourceTargetSetIfAbsent(target, key, resource)) {
+      releaseUnsyncedBootResource(resource);
+      return false;
+    }
+    const replaced = owned && syncedResources.get(key) !== resource;
+    ownedResourceKinds.set(key, kind);
+    syncedResources.set(key, resource);
+    retainBootResourceKey(resource);
+    if (replaced) resourceStats.replaced += 1;
+    return true;
+  }
+
+  function bootPipelineTextureBound(pipeline, page) {
+    if (!pipeline || typeof pipeline.getTexture !== 'function') return false;
+    try {
+      const existing = pipeline.getTexture(page);
+      return existing !== null && existing !== undefined;
+    } catch {
+      return false;
+    }
+  }
+
+  // Lowest-level page source: verified-free pooled pages first (re-probed against
+  // the pipeline, because a binding confirmed gone at release time can be taken
+  // by another owner before reuse; a re-bound page is retired, never handed out),
+  // then fresh pages from the high-water counter with the original live-set +
+  // pipeline probing. Total probing stays linear in pages ever minted.
+  // Returns { page, reused } where reused marks a verified-free pooled page;
+  // the caller counts the reuse only once the upload actually stamps the page
+  // (a failed createImageTexture returns the page to the stack uncounted, M626).
+  function allocateBootTexturePage() {
+    const pipeline = handle && handle.textureManager ? handle.textureManager : null;
+    while (bootTexturePageFree.length > 0) {
+      const page = bootTexturePageFree.pop();
+      if (bootTexturePages.has(page) || bootTexturePageRetired.has(page)) continue;
+      if (bootPipelineTextureBound(pipeline, page)) {
+        bootTexturePageRetired.add(page);
+        continue;
+      }
+      return { page, reused: true };
+    }
+    if (bootTexturePageNext === 0) bootTexturePageNext = IMAGE_PAGE_BASE + 0x10000;
+    for (let guard = 0; guard < 0x10000; guard += 1) {
+      const page = bootTexturePageNext;
+      bootTexturePageNext += 1;
+      if (bootTexturePages.has(page) || bootTexturePageRetired.has(page)) continue;
+      if (bootPipelineTextureBound(pipeline, page)) continue;
+      return { page, reused: false };
+    }
+    return { page: 0, reused: false };
+  }
+
+  // Track one synced runtime key referencing a resource (raw src + resolved alias
+  // share one resource object); the page is released when the count reaches zero.
+  function retainBootResourceKey(resource) {
+    if (!resource || (typeof resource !== 'object' && typeof resource !== 'function')) return;
+    bootResourceKeyRefs.set(resource, (bootResourceKeyRefs.get(resource) || 0) + 1);
+  }
+
+  function releaseBootResourceKey(resource) {
+    if (!resource || (typeof resource !== 'object' && typeof resource !== 'function')) return;
+    const refs = bootResourceKeyRefs.get(resource);
+    if (refs === undefined) return;
+    if (refs > 1) {
+      bootResourceKeyRefs.set(resource, refs - 1);
+      return;
+    }
+    bootResourceKeyRefs.delete(resource);
+    releaseBootTexturePage(resource);
+  }
+
+  // Page-id counterpart of the uploader's releasePage: frees the boot-owned page
+  // for `resource` and returns it to the pool when the pipeline binding is gone.
+  // Ownership is verified against the live-page map, so a foreign or stale stamp
+  // fails closed (no-op). The stamp is cleared BEFORE any pipeline release; a
+  // resource whose stamp cannot be cleared (frozen) retires its page and keeps
+  // the pipeline binding, so the stamp never points at a freed texture.
+  function releaseBootTexturePage(resource) {
+    if (!resource || (typeof resource !== 'object' && typeof resource !== 'function')) return false;
+    const page = resource.page !== undefined && resource.page !== null ? resource.page : resource.textureRef;
+    if (!Number.isInteger(page) || bootTexturePageOwners.get(page) !== resource) return false;
+    bootTexturePages.delete(page);
+    bootTexturePageOwners.delete(page);
+    if (bootTexturePageRetired.has(page)) return true;
+    let stampCleared = false;
+    try {
+      resource.textureRef = null;
+      resource.page = null;
+      stampCleared = resource.textureRef === null && resource.page === null;
+    } catch {
+      stampCleared = false;
+    }
+    if (!stampCleared) {
+      bootTexturePageRetired.add(page);
+      return true;
+    }
+    const pipeline = handle && handle.textureManager ? handle.textureManager : null;
+    let released = false;
+    if (pipeline) {
+      const releaseFn = typeof pipeline.releaseImageTexture === 'function'
+        ? pipeline.releaseImageTexture
+        : (typeof pipeline.releasePage === 'function' ? pipeline.releasePage : null);
+      if (releaseFn) {
+        try {
+          released = releaseFn.call(pipeline, page) !== false;
+        } catch {
+          released = false;
+        }
+      }
+    }
+    if (released && !bootPipelineTextureBound(pipeline, page)) {
+      bootTexturePageFree.push(page);
+    } else {
+      bootTexturePageRetired.add(page);
+    }
+    return true;
+  }
+
+  // Dispose-time release of every live boot page (best-effort): each page goes
+  // through the same pipeline-release + verified-free path as a prune release.
+  function releaseAllBootTexturePages() {
+    for (const resource of Array.from(bootTexturePageOwners.values())) {
+      releaseBootTexturePage(resource);
+    }
+    bootResourceKeyRefs.clear();
+  }
+
+  // Upload a decoded resource as a texture on an allocated page and stamp textureRef/page so
+  // render-plan emits a bindable texture quad. Stub assemblies without a texture pipeline keep
+  // the raw resource visible (render-plan is not exercised there); upload failures skip the
+  // resource rather than leaving a page-0 quad that fails the renderer closed.
+  function prepareResourceForRuntime(resource, key) {
+    if (!resource || typeof resource !== 'object') return false;
+    if (resource.textureRef !== undefined && resource.textureRef !== null) return true;
+    if (resource.page !== undefined && resource.page !== null) return true;
+    const pipeline = handle && handle.textureManager ? handle.textureManager : null;
+    if (!pipeline || typeof pipeline.createImageTexture !== 'function') return true;
+    if (textureFailedResources.has(resource)) return false;
+    const wRaw = resource.naturalWidth !== undefined && resource.naturalWidth !== null
+      ? resource.naturalWidth
+      : resource.width;
+    const hRaw = resource.naturalHeight !== undefined && resource.naturalHeight !== null
+      ? resource.naturalHeight
+      : resource.height;
+    const width = Math.round(Number(wRaw));
+    const height = Math.round(Number(hRaw));
+    if (!Number.isFinite(width) || width <= 0 || !Number.isFinite(height) || height <= 0) {
+      textureFailedResources.add(resource);
+      textureFailuresTotal += 1;
+      lastTextureError = 'invalid image dimensions for texture upload';
+      return false;
+    }
+    const allocated = allocateBootTexturePage();
+    const page = allocated.page;
+    if (!page) {
+      textureFailedResources.add(resource);
+      textureFailuresTotal += 1;
+      lastTextureError = 'no free boot image texture page';
+      return false;
+    }
+    try {
+      pipeline.createImageTexture({
+        page,
+        width,
+        height,
+        source: resource.image,
+        src: typeof resource.src === 'string' ? resource.src : key,
+        filter: 'linear',
+        wrap: 'clamp',
+      });
+    } catch (err) {
+      // The pipeline never registered the page; return it to the pool so a failed
+      // upload does not burn a page id.
+      if (!bootTexturePages.has(page) && !bootTexturePageRetired.has(page)) {
+        bootTexturePageFree.push(page);
+      }
+      textureFailedResources.add(resource);
+      textureFailuresTotal += 1;
+      lastTextureError = errorMessage(err);
+      return false;
+    }
+    resource.textureRef = page;
+    resource.page = page;
+    bootTexturePages.add(page);
+    bootTexturePageOwners.set(page, resource);
+    if (allocated.reused === true) bootTexturePageReusesTotal += 1;
+    textureUploadsTotal += 1;
+    return true;
+  }
+
+  function syncSvgEntryTexture(key, resource) {
+    if (!svgRegistry || svgRegistry.disposed === true) return;
+    const entry = svgRegistry.entries.get(key);
+    if (!entry || entry.status !== 'ready' || entry.resource !== resource) return;
+    if (entry.textureRef === resource.textureRef && entry.page === resource.page) return;
+    try {
+      const pending = svgRegistry.ensure(entry.node, { textureRef: resource.textureRef, page: resource.page });
+      if (pending && typeof pending.catch === 'function') pending.catch(() => {});
+    } catch {
+      // Entry bookkeeping is best-effort; the resource already carries textureRef/page.
+    }
+  }
+
+  // Live `<img src>` values of connected elements are cached and rescanned only after dirty
+  // records touching an image node or structure (child lists / subtree) flushed; clean or
+  // text-only frames reuse the set instead of walking the DOM.
+  const MEDIA_STRUCTURAL_MASK = DIRTY.CHILD_LIST | DIRTY.REMOVE | DIRTY.SUBTREE;
+
+  function recordsTouchDocImages(records) {
+    for (let i = 0; i < records.length; i += 1) {
+      const record = records[i];
+      const node = record && record.node ? record.node : null;
+      if (!node || node.nodeType !== 1) continue;
+      if (tagLowerOf(node) === 'img') return true;
+      const mask = typeof record.mask === 'number' && Number.isFinite(record.mask) ? record.mask : 0;
+      if ((mask & MEDIA_STRUCTURAL_MASK) !== 0) return true;
+    }
+    return false;
+  }
+
+  function recordsMayChangeMediaBase(records) {
+    for (let i = 0; i < records.length; i += 1) {
+      if (recordMayChangeMediaBase(records[i])) return true;
+    }
+    return false;
+  }
+
+  // Inline SVG registry gating: only dirty records that can change an <svg> subtree or the
+  // cascade that styles it justify a registry refresh; unrelated text/attr ticks (timers,
+  // score counters) skip signature recomputation entirely.
+  function isSvgContextNode(node) {
+    let cur = node;
+    for (let guard = 0; cur && guard < 1000; guard += 1) {
+      if (cur.nodeType === 1) {
+        const tag = tagLowerOf(cur);
+        if (tag === 'svg' || tag === 'style' || tag === 'link') return true;
+      }
+      cur = cur.parentNode || null;
+    }
+    return false;
+  }
+
+  function subtreeHasSvgOrStyle(root) {
+    if (!root || typeof root !== 'object') return false;
+    const stack = [root];
+    let guard = 0;
+    while (stack.length > 0 && guard < 20000) {
+      const node = stack.pop();
+      guard += 1;
+      if (!node || typeof node !== 'object') continue;
+      if (node.nodeType === 1) {
+        const tag = tagLowerOf(node);
+        if (tag === 'svg' || tag === 'style' || tag === 'link') return true;
+      }
+      const kids = node.childNodes;
+      if (kids && typeof kids.length === 'number') {
+        for (let i = 0; i < kids.length; i += 1) stack.push(kids[i]);
+      }
+    }
+    return false;
+  }
+
+  function registeredSvgDetached() {
+    if (!svgRegistry || svgRegistry.disposed === true) return false;
+    for (const entry of svgRegistry.entries.values()) {
+      const node = entry && entry.node;
+      if (node && typeof node === 'object' && !isNodeConnected(node, doc)) return true;
+    }
+    return false;
+  }
+
+  function recordsAffectSvgResources(records) {
+    for (let i = 0; i < records.length; i += 1) {
+      const record = records[i];
+      const node = record && record.node ? record.node : null;
+      if (!node || typeof node !== 'object') continue;
+      if (isSvgContextNode(node)) return true;
+      if (subtreeHasSvgOrStyle(node)) return true;
+      const mask = typeof record.mask === 'number' && Number.isFinite(record.mask) ? record.mask : 0;
+      if ((mask & MEDIA_STRUCTURAL_MASK) !== 0 && registeredSvgDetached()) return true;
+    }
+    return false;
+  }
+
+  function refreshLiveDocImageSrcs() {
+    if (!liveDocImageScanNeeded) return liveDocImageSrcs;
+    liveDocImageScanNeeded = false;
+    const next = new Set();
+    if (doc) {
+      const stack = [doc];
+      while (stack.length > 0) {
+        const node = stack.pop();
+        if (!node || typeof node !== 'object') continue;
+        if (node.nodeType === 1 && tagLowerOf(node) === 'img') {
+          const src = attrOf(node, 'src');
+          if (typeof src === 'string' && src.trim() !== '') next.add(src);
+        }
+        const kids = node.childNodes;
+        if (kids && typeof kids.length === 'number') {
+          for (let i = 0; i < kids.length; i += 1) stack.push(kids[i]);
+        }
+      }
+    }
+    liveDocImageSrcs = next;
+    return next;
+  }
+
+  function descriptorResourceForDocImage(target, effectiveResolved) {
+    if (!target || !effectiveResolved) return undefined;
+    if (!descriptorResolvedKeys.has(effectiveResolved)) return undefined;
+    const canonical = descriptorResolvedKeys.get(effectiveResolved);
+    if (canonical && resourceTargetHas(target, canonical)) return resourceTargetGet(target, canonical);
+    if (resourceTargetHas(target, effectiveResolved)) return resourceTargetGet(target, effectiveResolved);
+    return undefined;
+  }
+
+  function syncMediaResourceMap() {
+    if (mediaDisposed || !runtimeResourceMap) return;
+    const target = runtimeResourceMap;
+    if (svgRegistry && svgRegistry.disposed !== true) {
+      for (const [key, resource] of svgRegistry.resourceMap) {
+        if (typeof key !== 'string' || key === '' || !resource) continue;
+        if (descriptorRawKeys.has(key) || descriptorResolvedKeys.has(key)) continue;
+        if (!prepareResourceForRuntime(resource, key)) continue;
+        if (insertOwnedResource(target, key, resource, 'svg')) resourceStats.syncedSvg += 1;
+        if (resourceTargetHas(target, key)) syncSvgEntryTexture(key, resource);
+      }
+      for (const key of [...ownedResourceKinds.keys()]) {
+        if (ownedResourceKinds.get(key) !== 'svg') continue;
+        if (svgRegistry.resourceMap.has(key)) continue;
+        const prunedResource = syncedResources.get(key);
+        if (resourceTargetDelete(target, key)) resourceStats.removed += 1;
+        ownedResourceKinds.delete(key);
+        syncedResources.delete(key);
+        if (prunedResource) releaseBootResourceKey(prunedResource);
+      }
+    }
+    const cache = doc && doc.imageCache instanceof Map
+      ? doc.imageCache
+      : (doc && doc._imageCache instanceof Map ? doc._imageCache : null);
+    const keepDoc = new Set();
+    const srcs = refreshLiveDocImageSrcs();
+    const base = srcs.size > 0 ? mediaBaseUrl() : '';
+    // M610: prune boot-owned document keys that this sync cannot keep BEFORE the
+    // insert loop, so their texture pages return to the pool and replacements in
+    // the same pass reuse them instead of minting fresh pages. The predicted keep
+    // set (every live src plus its resolved alias) is a superset of the loop's
+    // keep set, so pre-pruned keys are exactly the keys the post-loop prune below
+    // would remove anyway; keys the loop then fails to keep (cache miss, failed
+    // upload) are still pruned after the loop.
+    const predictedKeepDoc = new Set();
+    for (const src of srcs) {
+      predictedKeepDoc.add(src);
+      const resolved = base ? resolveDocumentImageUrl(src, base) : '';
+      const effectiveResolved = resolved || src;
+      if (effectiveResolved && effectiveResolved !== src) predictedKeepDoc.add(effectiveResolved);
+    }
+    for (const key of [...ownedResourceKinds.keys()]) {
+      const kind = ownedResourceKinds.get(key);
+      if (kind !== 'doc' && kind !== 'doc-alias') continue;
+      if (predictedKeepDoc.has(key)) continue;
+      const prunedResource = syncedResources.get(key);
+      if (resourceTargetDelete(target, key)) resourceStats.removed += 1;
+      ownedResourceKinds.delete(key);
+      syncedResources.delete(key);
+      if (prunedResource) releaseBootResourceKey(prunedResource);
+    }
+    for (const src of srcs) {
+      const resolved = base ? resolveDocumentImageUrl(src, base) : '';
+      const effectiveResolved = resolved || src;
+      const resolvedKey = effectiveResolved && effectiveResolved !== src ? effectiveResolved : '';
+      // The render plan binds document images by their verbatim DOM `src` (air-runtime
+      // render-plan.mjs resource lookup). A document image is therefore only bindable under the
+      // raw `src` key here; the resolved-URL key is published solely as a lookup alias for
+      // resources the render plan can actually reach through some spelling.
+      //
+      // A descriptor whose decode URL (resolved against baseUrlResolved, matching assembly
+      // decodeInputOf) equals this image's URL covers it: reuse the descriptor's runtime
+      // resource (no second texture upload) but still publish alias entries under the DOM src
+      // attribute and resolved URL so render-plan lookups in every spelling find an image.
+      if (descriptorResolvedKeys.has(effectiveResolved)) {
+        keepDoc.add(src);
+        if (resolvedKey) keepDoc.add(resolvedKey);
+        const descriptorEntry = descriptorResourceForDocImage(target, effectiveResolved);
+        if (descriptorEntry !== undefined && descriptorEntry !== null) {
+          if (insertOwnedResource(target, src, descriptorEntry, 'doc-alias')) resourceStats.aliasedDoc += 1;
+          if (resolvedKey && insertOwnedResource(target, resolvedKey, descriptorEntry, 'doc-alias')) resourceStats.aliasedDoc += 1;
+        }
+        continue;
+      }
+      // air-vnode keys doc.imageCache by the raw `src` and never reloads on <base> change, so a
+      // base change that re-points this raw src at a descriptor-covered URL is handled by the
+      // branch above; when the raw key is descriptor-owned (options.images publishes it) but
+      // this document image resolves elsewhere, the raw-key descriptor entry is what the render
+      // plan binds, so uploading a resolvedKey-only alias would allocate a texture page no quad
+      // can ever bind. Keep the descriptor binding and skip the unbindable upload.
+      if (descriptorRawKeys.has(src)) {
+        keepDoc.add(src);
+        continue;
+      }
+      if (!cache) continue;
+      const entry = cache.get(src);
+      if (!entry) continue;
+      const resource = docResourceFor(src, src, entry);
+      if (!resource) continue;
+      if (!prepareResourceForRuntime(resource, src)) continue;
+      keepDoc.add(src);
+      if (insertOwnedResource(target, src, resource, 'doc')) resourceStats.syncedDoc += 1;
+      if (resolvedKey) {
+        keepDoc.add(resolvedKey);
+        if (insertOwnedResource(target, resolvedKey, resource, 'doc')) resourceStats.syncedDoc += 1;
+      }
+    }
+    // Prune boot-owned document-image keys (resources and descriptor aliases) whose <img src>
+    // left the live document (vnode's imageCache is append-only, so kept entries would
+    // otherwise accumulate forever).
+    for (const key of [...ownedResourceKinds.keys()]) {
+      const kind = ownedResourceKinds.get(key);
+      if (kind !== 'doc' && kind !== 'doc-alias') continue;
+      if (keepDoc.has(key)) continue;
+      const prunedResource = syncedResources.get(key);
+      if (resourceTargetDelete(target, key)) resourceStats.removed += 1;
+      ownedResourceKinds.delete(key);
+      syncedResources.delete(key);
+      if (prunedResource) releaseBootResourceKey(prunedResource);
+    }
+  }
+
+  function currentMediaPending() {
+    const docPending = docImageLoader && typeof docImageLoader.getPending === 'function'
+      ? docImageLoader.getPending()
+      : 0;
+    return docPending + svgEnsurePromises.size;
+  }
+
+  function buildMediaSnapshot(loaderStatsOverride) {
+    const loaderStats = loaderStatsOverride && typeof loaderStatsOverride === 'object'
+      ? loaderStatsOverride
+      : (!mediaDisposed && docImageLoader && typeof docImageLoader.getStats === 'function'
+        ? docImageLoader.getStats()
+        : { loadCalls: 0, decoded: 0, failed: 0, pending: 0, fetchCalls: 0, decodeCalls: 0, dataUrlCalls: 0 });
+    let svgEntries = 0;
+    let svgReady = 0;
+    let svgPending = 0;
+    let svgError = 0;
+    if (svgRegistry && svgRegistry.disposed !== true) {
+      for (const entry of svgRegistry.entries.values()) {
+        svgEntries += 1;
+        if (entry.status === 'ready') svgReady += 1;
+        else if (entry.status === 'error') svgError += 1;
+        else svgPending += 1;
+      }
+    }
+    const pending = currentMediaPending();
+    return {
+      state: pending > 0 ? 'pending' : 'ready',
+      pending,
+      docImages: {
+        loadCalls: loaderStats.loadCalls,
+        decoded: loaderStats.decoded,
+        failed: loaderStats.failed,
+        pending: loaderStats.pending,
+        fetchCalls: loaderStats.fetchCalls,
+        decodeCalls: loaderStats.decodeCalls,
+        dataUrlCalls: loaderStats.dataUrlCalls,
+      },
+      svg: {
+        entries: svgEntries,
+        pending: svgPending,
+        ready: svgReady,
+        error: svgError,
+        decodeInFlight: svgEnsurePromises.size,
+        decodedTotal: svgDecodedTotal,
+        failedTotal: svgFailedTotal,
+        lastError: lastSvgError,
+        // M566 populates resourceMap for lookup consumers; the AIR1 render plan does not
+        // emit image quads for inline <svg> nodes yet (tracked as a finding).
+        renderPlanSupported: false,
+      },
+      gatedFrames: stats.mediaGatedFrames,
+      baseUrl: {
+        url: cachedMediaBaseReady ? cachedMediaBaseUrlValue : null,
+        cached: cachedMediaBaseReady === true,
+        resolves: mediaBaseUrlResolves,
+        liveDocImages: liveDocImageSrcs.size,
+        scanPending: liveDocImageScanNeeded === true,
+      },
+      resourceMap: {
+        size: resourceTargetSize(runtimeResourceMap),
+        syncedSvg: resourceStats.syncedSvg,
+        syncedDoc: resourceStats.syncedDoc,
+        aliasedDoc: resourceStats.aliasedDoc,
+        replaced: resourceStats.replaced,
+        removed: resourceStats.removed,
+      },
+      textures: {
+        uploaded: textureUploadsTotal,
+        failed: textureFailuresTotal,
+        lastError: lastTextureError,
+        // M610: `pages` is the LIVE boot-owned page count (M566 counted pages ever
+        // allocated); poolFree/poolRetired/reused/highWater expose the pool state.
+        pages: bootTexturePages.size,
+        poolFree: bootTexturePageFree.length,
+        poolRetired: bootTexturePageRetired.size,
+        reused: bootTexturePageReusesTotal,
+        highWater: bootTexturePageNext === 0 ? 0 : bootTexturePageNext - (IMAGE_PAGE_BASE + 0x10000),
+      },
+    };
+  }
+
+  // Viewport-only cascade changes (@media rules) enqueue no DOM dirty records, so the flushed
+  // records gate in syncLiveDocument can never observe them; compare the viewport on every
+  // media refresh (render frames and the post-resize refresh both pass through here) and force
+  // an SVG registry refresh + resolver-cache invalidation when width/height/dpr actually moved.
+  function noteMediaViewportChanged() {
+    let vp = null;
+    try {
+      vp = currentAssemblyViewport();
+    } catch {
+      vp = null;
+    }
+    if (!vp) vp = { width: viewport.width, height: viewport.height, dpr: viewport.dpr };
+    const key = `${vp.width}x${vp.height}@${vp.dpr}`;
+    if (lastMediaViewportKey === null) {
+      lastMediaViewportKey = key;
+      return;
+    }
+    if (key === lastMediaViewportKey) return;
+    lastMediaViewportKey = key;
+    svgRefreshNeeded = true;
+    const resolver = handle && handle.styleResolver && typeof handle.styleResolver === 'object'
+      ? handle.styleResolver
+      : null;
+    if (resolver && typeof resolver.invalidateAll === 'function') {
+      try {
+        resolver.invalidateAll();
+      } catch {
+        // Best-effort: the registry refresh below still recomputes signatures.
+      }
+    }
+  }
+
+  function refreshMediaResources(refreshOptions) {
+    if (mediaDisposed) return lastMediaSnapshot;
+    noteMediaViewportChanged();
+    refreshSvgResources(Boolean(refreshOptions && refreshOptions.forceSvg === true));
+    syncMediaResourceMap();
+    const pending = currentMediaPending();
+    if (lastMediaPending && pending === 0) mediaReadyDirty = true;
+    lastMediaPending = pending > 0;
+    const snapshot = buildMediaSnapshot();
+    lastMediaSnapshot = snapshot;
+    boot.imageResources = snapshot;
+    return snapshot;
+  }
+
   function syncLiveDocument() {
     if (!docSync || disposed) return null;
     let result = null;
@@ -885,7 +2060,12 @@ export function createAirGameBoot(input = {}) {
       pushError({ phase: 'doc-sync', message: errorMessage(err) });
       return null;
     }
-    if (result && result.records && result.records.length > 0) markAssemblyDirtyRecords(result.records);
+    if (result && result.records && result.records.length > 0) {
+      markAssemblyDirtyRecords(result.records);
+      if (recordsAffectSvgResources(result.records)) svgRefreshNeeded = true;
+      if (recordsTouchDocImages(result.records)) liveDocImageScanNeeded = true;
+      if (flushedRecordsMayChangeMediaBase(result.records)) invalidateMediaBaseUrlCache();
+    }
     return result;
   }
 
@@ -1111,8 +2291,10 @@ export function createAirGameBoot(input = {}) {
       : (typeof deps.present === 'function' ? deps.present : null);
     const info = ctx.info;
     if (hook) {
-      const result = hook(ctx);
+      // M626: count the attempt before invoking so a throwing hook still
+      // registers a call; presentWithIsolation records the error.
       stats.presentCalls += 1;
+      const result = hook(ctx);
       stats.presentedFrames += 1;
       return { presented: true, via: 'hook', result };
     }
@@ -1121,6 +2303,7 @@ export function createAirGameBoot(input = {}) {
       ? options.drawGameTexture
       : (typeof deps.drawGameTexture === 'function' ? deps.drawGameTexture : null);
     if (drawFn && ready) {
+      stats.presentCalls += 1;
       const result = presenter.draw({
         drawFn,
         renderer: handle ? handle.renderer : null,
@@ -1128,18 +2311,17 @@ export function createAirGameBoot(input = {}) {
         uvRect: options.presentUvRect,
         timestamp,
       });
-      stats.presentCalls += 1;
       stats.presentedFrames += 1;
       return { presented: true, via: 'drawFn', result };
     }
     const renderer = handle ? handle.renderer : null;
     if (ready && renderer && (typeof renderer.drawTextureQuad === 'function' || typeof renderer.compositeLayer === 'function')) {
+      stats.presentCalls += 1;
       const result = presenter.draw({
         renderer,
         rect: options.presentRect,
         uvRect: options.presentUvRect,
       });
-      stats.presentCalls += 1;
       stats.presentedFrames += 1;
       return { presented: true, via: 'renderer', result };
     }
@@ -1149,8 +2331,8 @@ export function createAirGameBoot(input = {}) {
     // custom presenters without built-in draw and frames without presenter/GL keep the
     // presentSkipped accounting below.
     if (ready && ctx.gl && presenterHasBuiltInDraw()) {
-      const result = presenter.draw(ctx);
       stats.presentCalls += 1;
+      const result = presenter.draw(ctx);
       stats.presentedFrames += 1;
       return { presented: true, via: 'builtIn', result };
     }
@@ -1171,15 +2353,29 @@ export function createAirGameBoot(input = {}) {
       ? extra.drawFn
       : (typeof options.drawGameTexture === 'function' ? options.drawGameTexture : null);
     const renderer = handle ? handle.renderer : null;
+    // M626: count the attempt up front; a throwing draw counts as a call and
+    // an error (never a presented frame) and still propagates to the caller.
     if (drawFn) {
-      const result = presenter.draw({ drawFn, renderer, rect: extra.rect || options.presentRect, uvRect: extra.uvRect || options.presentUvRect, timestamp: extra.timestamp });
       stats.presentCalls += 1;
+      let result;
+      try {
+        result = presenter.draw({ drawFn, renderer, rect: extra.rect || options.presentRect, uvRect: extra.uvRect || options.presentUvRect, timestamp: extra.timestamp });
+      } catch (err) {
+        stats.presentErrors += 1;
+        throw err;
+      }
       stats.presentedFrames += 1;
       return { presented: true, via: 'drawFn', result };
     }
     if (renderer && (typeof renderer.drawTextureQuad === 'function' || typeof renderer.compositeLayer === 'function')) {
-      const result = presenter.draw({ renderer, rect: extra.rect || options.presentRect, uvRect: extra.uvRect || options.presentUvRect });
       stats.presentCalls += 1;
+      let result;
+      try {
+        result = presenter.draw({ renderer, rect: extra.rect || options.presentRect, uvRect: extra.uvRect || options.presentUvRect });
+      } catch (err) {
+        stats.presentErrors += 1;
+        throw err;
+      }
       stats.presentedFrames += 1;
       return { presented: true, via: 'renderer', result };
     }
@@ -1403,6 +2599,31 @@ export function createAirGameBoot(input = {}) {
     try {
       syncLiveDocument();
       if (cfg.mode === 'auto') syncAutoMode();
+      refreshMediaResources();
+      if (currentMediaPending() > 0) {
+        stats.mediaGatedFrames += 1;
+        lastMediaSnapshot = buildMediaSnapshot();
+        boot.imageResources = lastMediaSnapshot;
+        const gated = {
+          rendered: false,
+          pending: true,
+          reason: 'images-pending',
+          frameIndex,
+          timestamp: ts,
+          mode: resolvedMode,
+          drainedCallbacks: drain.invoked,
+          uploaded: false,
+          upload: null,
+          assembly: null,
+          media: lastMediaSnapshot,
+        };
+        boot.lastFrame = gated;
+        return gated;
+      }
+      if (mediaReadyDirty) {
+        mediaReadyDirty = false;
+        markOverlayDirty('media-ready');
+      }
       if (resolvedMode === 'canvas2d') uploadResult = uploadMainCanvas();
       const uploaded = !!(uploadResult && uploadResult.uploaded === true);
       const gameRan = drain.invoked > 0;
@@ -1432,6 +2653,21 @@ export function createAirGameBoot(input = {}) {
       const rendered = !!(assemblyResult && assemblyResult.rendered === true);
       if (rendered) {
         renderedFrames += 1;
+        if (resolvedMode === 'webgl2-3d') {
+          // Game 3D pass + AIR1 overlay both landed on the shared default framebuffer:
+          // count the frame as presented on the shared context (the canvas2d presenter
+          // counters stay zero in this mode by construction, M609) and submit the queued
+          // commands so an immediate compositor/`toDataURL` readback sees a complete frame.
+          stats.sharedGlFrames += 1;
+          const sharedGl = sharedGlState.gl;
+          if (sharedGl && typeof sharedGl.flush === 'function') {
+            try {
+              sharedGl.flush();
+            } catch (err) {
+              pushError({ phase: 'gl-flush', message: errorMessage(err) });
+            }
+          }
+        }
         if (docSync && typeof docSync.markStylesResolved === 'function') docSync.markStylesResolved();
       } else if (assemblyResult && assemblyResult.error) {
         pushError({ phase: 'assembly-frame', message: String(assemblyResult.error), code: assemblyResult.code || null, timestamp: ts });
@@ -1541,6 +2777,60 @@ export function createAirGameBoot(input = {}) {
       docSync = null;
       attempt('documentSync', () => { if (typeof ds.dispose === 'function') ds.dispose(); });
     }
+    if (docImageLoader) {
+      lastMediaSnapshot = buildMediaSnapshot();
+      boot.imageResources = lastMediaSnapshot;
+    }
+    // M626: capture loader stats before the media gate closes above would zero
+    // them; the pool teardown below rebuilds the snapshot so post-dispose
+    // diagnostics report the torn-down (zero) pool state, not the live one.
+    const preDisposeLoaderStats = docImageLoader && typeof docImageLoader.getStats === 'function'
+      ? docImageLoader.getStats()
+      : null;
+    mediaDisposed = true;
+    svgEnsurePromises = new Map();
+    svgEnsureRejected.clear();
+    svgScanRoot = null;
+    svgStyleBridge = null;
+    liveDocImageScanNeeded = true;
+    liveDocImageSrcs = new Set();
+    ownedResourceKinds.clear();
+    syncedResources.clear();
+    docImageResourceCache.clear();
+    invalidateMediaBaseUrlCache();
+    releaseAllBootTexturePages();
+    bootTexturePageNext = 0;
+    bootTexturePages.clear();
+    bootTexturePageOwners.clear();
+    bootTexturePageFree.length = 0;
+    bootTexturePageRetired.clear();
+    bootTexturePageReusesTotal = 0;
+    // M626: rebuild the final snapshot after pool teardown (with the loader
+    // stats captured above) so post-dispose diagnostics report zero pool
+    // state instead of the pre-dispose live counts.
+    if (preDisposeLoaderStats) {
+      lastMediaSnapshot = buildMediaSnapshot(preDisposeLoaderStats);
+      boot.imageResources = lastMediaSnapshot;
+    }
+    if (docImageLoader) {
+      const loader = docImageLoader;
+      docImageLoader = null;
+      boot.docImageLoader = null;
+      if (doc && typeof doc.setImageLoader === 'function') {
+        try {
+          doc.setImageLoader(null);
+        } catch (err) {
+          errors.push({ label: 'imageLoader', message: errorMessage(err) });
+        }
+      }
+      attempt('imageLoader', () => { if (typeof loader.dispose === 'function') loader.dispose(); });
+    }
+    if (svgRegistry) {
+      const registry = svgRegistry;
+      svgRegistry = null;
+      boot.svgRegistry = null;
+      attempt('svgRegistry', () => { if (typeof registry.dispose === 'function') registry.dispose(); });
+    }
     if (handle) {
       const h = handle;
       handle = null;
@@ -1633,6 +2923,7 @@ export function createAirGameBoot(input = {}) {
     // 4. VirtualDocument + canvas backend
     doc = buildDocumentFromHtml(htmlText);
     boot.doc = doc;
+    setupMediaResources();
 
     const backendOptions = { env };
     const createHostCanvasFn = typeof options.createHostCanvas === 'function'
@@ -1774,6 +3065,8 @@ export function createAirGameBoot(input = {}) {
       throw airWebBootError(CODES.SCRIPT_ERROR, `air-web-boot: script execution failed: ${errorMessage(err)}`, { cause: err });
     }
     checkDisposed('scripts');
+    // Scripts may add or mutate a <base href>; recompute the cached document base lazily.
+    invalidateMediaBaseUrlCache();
     boot.scriptSummary = scriptSummary;
     for (const rec of (webhost.errors || [])) {
       pushError({
@@ -1845,6 +3138,9 @@ export function createAirGameBoot(input = {}) {
     boot.cssSources = cssSources.map((s) => ({ ...s }));
     boot.cssTexts = cssTexts.slice();
     boot.scriptElements = collectScriptEntries(doc);
+    // Register/scan inline SVG nodes now; decoding is deferred to the post-assembly refresh so
+    // the style bridge (live->assembly resolver) is present for the first baked raster.
+    refreshSvgResources(true, true);
 
     // 10. Mode resolution
     detectedMode = detectCanvasMode(doc, backend);
@@ -1943,6 +3239,10 @@ export function createAirGameBoot(input = {}) {
       if (options[key] !== undefined) assemblyOptions[key] = options[key];
     }
     if (typeof options.now === 'function') assemblyOptions.now = options.now;
+    // M566: boot owns the live resourceMap passed to the assembly (seeded from caller entries,
+    // caller entries win); decoded document images and inline SVG registry entries are merged
+    // into the runtime-visible map after assembly creation / on every media refresh.
+    assemblyOptions.resourceMap = prepareBootResourceMap();
     let created;
     try {
       created = await createAssemblyFn(assemblyOptions);
@@ -1994,6 +3294,8 @@ export function createAirGameBoot(input = {}) {
         throw airWebBootError(CODES.ASSEMBLY_FAILED, `air-web-boot: assembly failed to become ready: ${reason}`, { cause: readyResult.error || null });
       }
     }
+    attachRuntimeResourceMap();
+    refreshMediaResources({ forceSvg: true });
 
     // 13. Presenter (canvas2d) and shared context exposure
     if (resolvedMode === 'canvas2d') {
@@ -2039,6 +3341,15 @@ export function createAirGameBoot(input = {}) {
         const off = host.onResize((pushedViewport) => {
           if (disposed) return;
           const next = normalizeViewportInput(pushedViewport) || readPlatformViewport(host, viewport);
+          // ResizeObserver reports the observed screen canvas once on subscribe and again after
+          // applyScreenCanvasSizing touches its style; when the applied viewport already matches,
+          // rerunning the full layout pass and virtual resize dispatch is pure repeat work (and
+          // mutating the observed canvas inside the observer callback feeds resize-loop
+          // notifications). Compare against the applied viewport, not the closure `viewport`:
+          // readLiveViewport() may have synced the closure from host.getViewport() without
+          // applying it, and a real resize to that size must still go through.
+          const applied = appliedViewport();
+          if (next.width === applied.width && next.height === applied.height && next.dpr === applied.dpr) return;
           viewport = { width: next.width, height: next.height, dpr: next.dpr };
           boot.viewport = { ...viewport };
           applyScreenCanvasSizing();
@@ -2069,6 +3380,7 @@ export function createAirGameBoot(input = {}) {
       }
     }
 
+    refreshMediaResources();
     checkDisposed('final');
     state = 'ready';
     boot.state = state;
@@ -2246,6 +3558,8 @@ export function createAirGameBoot(input = {}) {
         uploadedFrames: stats.uploadedFrames,
         presentCalls: stats.presentCalls,
         presentedFrames: stats.presentedFrames,
+        sharedGlFrames: stats.sharedGlFrames,
+        sharedGlPresentedFrames: stats.presentedFrames + stats.sharedGlFrames,
         presentSkipped: stats.presentSkipped,
         presentErrors: stats.presentErrors,
         compositeCalls: stats.compositeCalls,
@@ -2293,6 +3607,7 @@ export function createAirGameBoot(input = {}) {
         methods: Array.isArray(glSourceUnwrap.methods) ? glSourceUnwrap.methods.slice() : [],
         stats: glSourceUnwrap.stats ? { ...glSourceUnwrap.stats } : null,
       } : null,
+      imageResources: mediaDisposed && lastMediaSnapshot ? lastMediaSnapshot : buildMediaSnapshot(),
       lastFrame: boot.lastFrame ? { ...boot.lastFrame } : null,
     };
   }

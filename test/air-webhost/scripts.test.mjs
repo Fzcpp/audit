@@ -201,7 +201,7 @@ test('detectModuleImportsExports ignores comments, strings, templates, regexes a
   assert.deepEqual(detectModuleImportsExports('export * from "m";'), { construct: 'export', detail: 'export declaration' });
 });
 
-test('module scripts with import/export syntax fail with a structured error and do not reach the evaluator', async () => {
+test('module scripts with import/export syntax are transformed and execute instead of failing', async () => {
   const doc = docFrom('<html><body>'
     + '<script type="module">import x from "./x.js";</script>'
     + '<script type="module">export const y = 1;</script>'
@@ -210,37 +210,48 @@ test('module scripts with import/export syntax fail with a structured error and 
     + '<script type="module">const re = /import/; ok();</script>'
     + '</body></html>');
   const recorder = createRecordingEvaluator();
+  const loaded = [];
   const host = createAirWebHost({
     doc,
     viewport: VIEWPORT,
     baseUrl: BASE_URL,
     evaluator: recorder.evaluate,
-    loadBytes: async () => utf8Bytes('export const z = 2;'),
-  });
-  const errorEvents = [];
-  host.window.addEventListener('error', (event) => {
-    errorEvents.push({ type: event.type, message: event.message, filename: event.filename });
+    loadBytes: async (url) => {
+      loaded.push(url);
+      if (url.endsWith('/x.js')) return utf8Bytes('export default 0;');
+      return utf8Bytes('export const z = 2;');
+    },
   });
   const summary = await host.runScripts();
-  assert.equal(summary.executed, 2);
-  assert.equal(summary.failed, 3);
-  assert.equal(summary.errors.length, 3);
-  assert.equal(host.errors.length, 3);
-  assert.deepEqual(summary.errors.map((e) => [e.phase, e.code, e.error.construct, e.index]), [
-    ['module-syntax', 'MODULE_IMPORT_EXPORT_UNSUPPORTED', 'import', 0],
-    ['module-syntax', 'MODULE_IMPORT_EXPORT_UNSUPPORTED', 'export', 1],
-    ['module-syntax', 'MODULE_IMPORT_EXPORT_UNSUPPORTED', 'export', 3],
+  assert.equal(summary.executed, 5);
+  assert.equal(summary.failed, 0);
+  assert.equal(summary.errors.length, 0);
+  assert.equal(host.errors.length, 0);
+  assert.deepEqual(loaded, [
+    'https://example.com/app/x.js',
+    'https://example.com/app/mod-ext.js',
   ]);
-  assert.equal(summary.errors[2].src, 'https://example.com/app/mod-ext.js');
-  assert.match(summary.errors[0].message, /unsupported import syntax/);
-  assert.match(summary.errors[1].message, /unsupported export syntax/);
-  assert.equal(errorEvents.length, 3);
-  assert.match(errorEvents[0].message, /unsupported import syntax/);
-  assert.deepEqual(recorder.calls.map((c) => c.code), [
-    'const s = "import a"; // export b',
-    'const re = /import/; ok();',
+  assert.deepEqual(summary.entries.map((e) => e.status), ['executed', 'executed', 'executed', 'executed', 'executed']);
+  assert.equal(summary.entries[0].moduleUrl, BASE_URL);
+  assert.deepEqual(summary.entries[0].dependencies, ['https://example.com/app/x.js']);
+  assert.deepEqual(summary.entries[0].imports.map((i) => [i.specifier, i.url, i.bindings]), [
+    ['./x.js', 'https://example.com/app/x.js', [{ imported: 'default', local: 'x' }]],
   ]);
-  assert.deepEqual(summary.entries.map((e) => e.status), ['failed', 'failed', 'executed', 'failed', 'executed']);
+  assert.deepEqual(summary.entries[1].exports, ['y']);
+  assert.deepEqual(summary.entries[3].exports, ['z']);
+  assert.equal(summary.entries[3].moduleUrl, 'https://example.com/app/mod-ext.js');
+  // Dependency module x.js evaluated before its importer; raw modules without
+  // module syntax keep their exact source text.
+  assert.equal(recorder.calls[0].meta.moduleRole, 'dependency');
+  assert.equal(recorder.calls[0].meta.moduleUrl, 'https://example.com/app/x.js');
+  assert.match(recorder.calls[0].code, /rawExports/);
+  assert.equal(recorder.calls[1].meta.moduleRole, 'entry');
+  assert.match(recorder.calls[1].code, /__airImport_/);
+  assert.match(recorder.calls[2].code, /rawExports/);
+  assert.match(recorder.calls[2].code, /const y = 1;/);
+  assert.equal(recorder.calls[3].code, 'const s = "import a"; // export b');
+  assert.match(recorder.calls[4].code, /rawExports/);
+  assert.equal(recorder.calls[5].code, 'const re = /import/; ok();');
   host.dispose();
 });
 

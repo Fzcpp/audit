@@ -17,6 +17,7 @@ const expectedSrcFiles = [
   'index.mjs',
   'location.mjs',
   'media.mjs',
+  'modules.mjs',
   'scripts.mjs',
   'storage.mjs',
   'timers.mjs',
@@ -45,6 +46,10 @@ const expectedExports = [
   'createScriptRunner',
   'decodeUtf8Bytes',
   'detectModuleImportsExports',
+  'MODULE_RUNTIME_KEY',
+  'MODULE_ERROR_CODES',
+  'resolveModuleSpecifier',
+  'transformModuleSource',
 ];
 
 function readAllSources() {

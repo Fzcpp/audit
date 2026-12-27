@@ -1,4 +1,4 @@
-import { createCompositePrograms, shaderSources } from './blur.mjs';
+import { createCompositePrograms, normalizeRadii, shaderSources } from './blur.mjs';
 
 const GL_FALLBACK = Object.freeze({
   FRAMEBUFFER: 0x8d40,
@@ -18,6 +18,7 @@ const GL_FALLBACK = Object.freeze({
   DEPTH_TEST: 0x0b71,
   CULL_FACE: 0x0b44,
   SCISSOR_TEST: 0x0c11,
+  SCISSOR_BOX: 0x0c10,
   SRC_ALPHA: 0x0302,
   ONE_MINUS_SRC_ALPHA: 0x0303,
   ONE: 1,
@@ -35,6 +36,21 @@ const GL_FALLBACK = Object.freeze({
   BLEND_DST_ALPHA: 0x80ca,
   BLEND_EQUATION_RGB: 0x8009,
   BLEND_EQUATION_ALPHA: 0x883d,
+  SRC_COLOR: 0x0300,
+  ONE_MINUS_SRC_COLOR: 0x0301,
+  DST_ALPHA: 0x0304,
+  ONE_MINUS_DST_ALPHA: 0x0305,
+  DST_COLOR: 0x0306,
+  ONE_MINUS_DST_COLOR: 0x0307,
+  SRC_ALPHA_SATURATE: 0x0308,
+  CONSTANT_COLOR: 0x8001,
+  ONE_MINUS_CONSTANT_COLOR: 0x8002,
+  CONSTANT_ALPHA: 0x8003,
+  ONE_MINUS_CONSTANT_ALPHA: 0x8004,
+  FUNC_SUBTRACT: 0x800a,
+  FUNC_REVERSE_SUBTRACT: 0x800b,
+  MIN: 0x8007,
+  MAX: 0x8008,
 });
 
 function enumOf(gl, key) {
@@ -144,7 +160,8 @@ const UNSUPPORTED_CSS_BLEND_MODES = new Set([
  * `supported: false` with `mode: 'unsupported'` instead of silently degrading to premult-over.
  * Supported modes: premult-over (default), straight-alpha, plus-lighter, none.
  */
-export function classifyLayerBlendMode(blendMode) {
+export function classifyLayerBlendMode(blendMode, options = {}) {
+  const hasHook = Boolean(options && options.hasProgrammableHook);
   if (blendMode === undefined || blendMode === null) {
     return { mode: 'premult-over', requested: 'premult-over', cssBlendMode: 'normal', supported: true, reason: null };
   }
@@ -183,21 +200,103 @@ export function classifyLayerBlendMode(blendMode) {
       mode: 'unsupported',
       requested: key,
       cssBlendMode: key,
-      supported: false,
-      reason: `CSS blend mode '${key}' requires programmable blending and is not supported by WebGL2 fixed-function blending`,
+      supported: hasHook,
+      reason: hasHook ? null : `CSS blend mode '${key}' requires programmable blending and is not supported by WebGL2 fixed-function blending`,
     };
   }
   return {
     mode: 'unsupported',
     requested: key,
     cssBlendMode: key,
-    supported: false,
-    reason: `unknown blend mode '${key}'`,
+    supported: hasHook,
+    reason: hasHook ? null : `unknown blend mode '${key}'`,
   };
 }
 
 export function normalizeLayerBlendMode(blendMode) {
   return classifyLayerBlendMode(blendMode).mode;
+}
+
+const BLEND_FACTOR_NAMES = new Set([
+  'ZERO', 'ONE', 'SRC_COLOR', 'ONE_MINUS_SRC_COLOR', 'SRC_ALPHA', 'ONE_MINUS_SRC_ALPHA',
+  'DST_ALPHA', 'ONE_MINUS_DST_ALPHA', 'DST_COLOR', 'ONE_MINUS_DST_COLOR',
+  'SRC_ALPHA_SATURATE', 'CONSTANT_COLOR', 'ONE_MINUS_CONSTANT_COLOR', 'CONSTANT_ALPHA', 'ONE_MINUS_CONSTANT_ALPHA',
+]);
+const BLEND_EQUATION_NAMES = new Set(['FUNC_ADD', 'FUNC_SUBTRACT', 'FUNC_REVERSE_SUBTRACT', 'MIN', 'MAX']);
+
+function resolveBlendFactor(gl, value) {
+  if (typeof value === 'number') {
+    if (!Number.isFinite(value)) throw new RangeError(`blend hook: factor must be finite, got ${String(value)}`);
+    return value;
+  }
+  if (typeof value === 'string') {
+    const key = value.trim().toUpperCase();
+    if (!BLEND_FACTOR_NAMES.has(key)) throw new RangeError(`blend hook: unknown blend factor '${value}'`);
+    const resolved = enumOf(gl, key);
+    if (resolved === undefined) throw new RangeError(`blend hook: blend factor '${key}' is not available on this GL context`);
+    return resolved;
+  }
+  throw new TypeError('blend hook: factors must be numbers or symbolic blend factor names');
+}
+
+function resolveBlendEquation(gl, value) {
+  if (value === undefined || value === null) return null;
+  if (typeof value === 'number') {
+    if (!Number.isFinite(value)) throw new RangeError(`blend hook: equation must be finite, got ${String(value)}`);
+    return value;
+  }
+  if (typeof value === 'string') {
+    const key = value.trim().toUpperCase();
+    if (!BLEND_EQUATION_NAMES.has(key)) throw new RangeError(`blend hook: unknown blend equation '${value}'`);
+    const resolved = enumOf(gl, key);
+    if (resolved === undefined) throw new RangeError(`blend hook: blend equation '${key}' is not available on this GL context`);
+    return resolved;
+  }
+  throw new TypeError('blend hook: equation must be a number or a symbolic blend equation name');
+}
+
+export function normalizeBlendHook(gl, blend) {
+  if (blend === undefined || blend === null) return null;
+  if (typeof blend !== 'object' || Array.isArray(blend)) {
+    throw new TypeError('blend hook: expected { factors: [sRGB, dRGB, sA, dA], equation? }');
+  }
+  const factors = blend.factors;
+  if (!Array.isArray(factors) && !ArrayBuffer.isView(factors)) {
+    throw new TypeError('blend hook: factors must be an array of 4 entries [sRGB, dRGB, sA, dA]');
+  }
+  if (factors.length !== 4) {
+    throw new RangeError(`blend hook: factors must have exactly 4 entries, got ${factors.length}`);
+  }
+  const resolved = [0, 1, 2, 3].map((i) => resolveBlendFactor(gl, factors[i]));
+  const equationRaw = blend.equation !== undefined ? blend.equation : blend.equationSeparate;
+  let equation = null;
+  let equationAlpha = null;
+  if (blend.equationSeparate !== undefined && blend.equationSeparate !== null) {
+    const es = blend.equationSeparate;
+    if (!Array.isArray(es) && !ArrayBuffer.isView(es)) throw new TypeError('blend hook: equationSeparate must be [rgb, alpha]');
+    if (es.length !== 2) throw new RangeError(`blend hook: equationSeparate must have exactly 2 entries, got ${es.length}`);
+    equation = resolveBlendEquation(gl, es[0]);
+    equationAlpha = resolveBlendEquation(gl, es[1]);
+  } else if (equationRaw !== undefined && equationRaw !== null) {
+    equation = resolveBlendEquation(gl, equationRaw);
+    equationAlpha = equation;
+  }
+  return Object.freeze({ factors: Object.freeze(resolved), equation, equationAlpha });
+}
+
+function normalizeClipPath(clipPath, width, height) {
+  if (clipPath === undefined || clipPath === null) return null;
+  if (typeof clipPath === 'object' && !Array.isArray(clipPath) && !ArrayBuffer.isView(clipPath)) {
+    const radiiSource = clipPath.radii !== undefined ? clipPath.radii : clipPath.radius;
+    const radii = radiiSource !== undefined ? normalizeRadii(radiiSource, width, height) : [0, 0, 0, 0];
+    return Object.freeze({
+      kind: clipPath.kind !== undefined ? String(clipPath.kind) : 'rounded-rect',
+      radii,
+      mode: clipPath.mode !== undefined ? String(clipPath.mode) : 'sdf',
+    });
+  }
+  const radii = normalizeRadii(clipPath, width, height);
+  return Object.freeze({ kind: 'rounded-rect', radii, mode: 'sdf' });
 }
 
 function interiorBlendFactors(gl, premultiplied) {
@@ -234,6 +333,10 @@ function snapshotState(gl) {
   const readFb = readRaw === undefined ? drawFb : readRaw;
   const vpRaw = safeGetParameter(gl, enumOf(gl, 'VIEWPORT'));
   const viewport = vpRaw && vpRaw.length >= 4 ? [Number(vpRaw[0]), Number(vpRaw[1]), Number(vpRaw[2]), Number(vpRaw[3])] : null;
+  const scissorRaw = safeGetParameter(gl, enumOf(gl, 'SCISSOR_BOX'));
+  const scissorBox = scissorRaw && scissorRaw.length >= 4
+    ? [Number(scissorRaw[0]), Number(scissorRaw[1]), Number(scissorRaw[2]), Number(scissorRaw[3])]
+    : null;
   const activeRaw = safeGetParameter(gl, enumOf(gl, 'ACTIVE_TEXTURE'));
   const texture0 = enumOf(gl, 'TEXTURE0');
   const activeTex = activeRaw === undefined ? texture0 : activeRaw;
@@ -270,6 +373,7 @@ function snapshotState(gl) {
     drawFb,
     readFb,
     viewport,
+    scissorBox,
     activeTex,
     unit0Binding: unit0Raw === undefined ? null : unit0Raw,
     activeBinding: activeBindingRaw === undefined ? null : activeBindingRaw,
@@ -291,6 +395,9 @@ function restoreState(gl, saved) {
   if (saved.readFb !== undefined) callIf(gl, 'bindFramebuffer', readTarget, saved.readFb);
   if (saved.viewport) {
     callIf(gl, 'viewport', saved.viewport[0], saved.viewport[1], saved.viewport[2], saved.viewport[3]);
+  }
+  if (saved.scissorBox) {
+    callIf(gl, 'scissor', saved.scissorBox[0], saved.scissorBox[1], saved.scissorBox[2], saved.scissorBox[3]);
   }
   callIf(gl, 'useProgram', saved.prog || null);
   if (typeof gl.bindVertexArray === 'function' && saved.vao !== undefined) {
@@ -527,6 +634,9 @@ export function createLayerCompositor(options = {}) {
       layerViewport: entry.layerViewport.slice(),
       filter: entry.filter || null,
       radii: entry.radii || [0, 0, 0, 0],
+      clipPath: entry.clipPath || null,
+      stencil: entry.stencil || null,
+      blendHook: entry.blendHook || null,
       targetFramebuffer: entry.parentFramebuffer,
       targetViewport: drawViewport.slice(),
     };
@@ -555,17 +665,23 @@ export function createLayerCompositor(options = {}) {
     callIf(gl, 'disable', enumOf(gl, 'STENCIL_TEST'));
     callIf(gl, 'disable', enumOf(gl, 'DEPTH_TEST'));
     callIf(gl, 'disable', enumOf(gl, 'CULL_FACE'));
-    if (entry.blendMode === 'none') {
+    if (entry.blendMode === 'none' && !entry.blendHook) {
       callIf(gl, 'disable', enumOf(gl, 'BLEND'));
     } else {
       callIf(gl, 'enable', enumOf(gl, 'BLEND'));
     }
     if (typeof gl.blendFuncSeparate === 'function') {
-      const [sRGB, dRGB, sA, dA] = compositeBlendFactors(gl, entry.blendMode);
-      gl.blendFuncSeparate(sRGB, dRGB, sA, dA);
+      const factors = entry.blendHook
+        ? entry.blendHook.factors
+        : compositeBlendFactors(gl, entry.blendMode);
+      gl.blendFuncSeparate(factors[0], factors[1], factors[2], factors[3]);
     }
     if (typeof gl.blendEquationSeparate === 'function') {
-      gl.blendEquationSeparate(enumOf(gl, 'FUNC_ADD'), enumOf(gl, 'FUNC_ADD'));
+      if (entry.blendHook && entry.blendHook.equation !== null) {
+        gl.blendEquationSeparate(entry.blendHook.equation, entry.blendHook.equationAlpha);
+      } else {
+        gl.blendEquationSeparate(enumOf(gl, 'FUNC_ADD'), enumOf(gl, 'FUNC_ADD'));
+      }
     }
 
     const program = resolveProgram();
@@ -597,6 +713,15 @@ export function createLayerCompositor(options = {}) {
     if (vpLoc !== null && vpLoc !== undefined && typeof gl.uniform4f === 'function') {
       gl.uniform4f(vpLoc, drawViewport[0], drawViewport[1], drawViewport[2], drawViewport[3]);
     }
+    const radiusLoc = uniformLocation(program, 'u_radius');
+    if (radiusLoc !== null && radiusLoc !== undefined && typeof gl.uniform4f === 'function') {
+      const radii = entry.radii || [0, 0, 0, 0];
+      gl.uniform4f(radiusLoc, radii[0] || 0, radii[1] || 0, radii[2] || 0, radii[3] || 0);
+    }
+    const sizePxLoc = uniformLocation(program, 'u_layerSizePx');
+    if (sizePxLoc !== null && sizePxLoc !== undefined && typeof gl.uniform2f === 'function') {
+      gl.uniform2f(sizePxLoc, layerSize[0], layerSize[1]);
+    }
 
     callIf(gl, 'drawArrays', enumOf(gl, 'TRIANGLE_STRIP'), 0, 4);
     compositeDraws += 1;
@@ -605,13 +730,14 @@ export function createLayerCompositor(options = {}) {
 
   function beginGroup(groupOptions = {}) {
     const opts = typeof groupOptions === 'number' ? { opacity: groupOptions } : groupOptions || {};
-    let opacity = opts.opacity === undefined ? 1 : Number(opts.opacity);
+    let opacity = opts.opacity === undefined || opts.opacity === null ? 1 : Number(opts.opacity);
     if (!Number.isFinite(opacity)) {
       throw new RangeError(`beginGroup: opacity must be finite, got ${String(opts.opacity)}`);
     }
     opacity = opacity < 0 ? 0 : opacity > 1 ? 1 : opacity;
 
-    const blendInfo = classifyLayerBlendMode(opts.blendMode);
+    const blendHook = normalizeBlendHook(gl, opts.blend);
+    const blendInfo = classifyLayerBlendMode(opts.blendMode, { hasProgrammableHook: blendHook !== null });
     if (!blendInfo.supported) {
       const err = new Error(`beginGroup: unsupported blendMode '${blendInfo.requested}': ${blendInfo.reason}`);
       err.code = 'ERR_UNSUPPORTED_BLEND_MODE';
@@ -619,6 +745,8 @@ export function createLayerCompositor(options = {}) {
       err.unsupported = true;
       throw err;
     }
+
+    const effectiveBlendMode = blendHook !== null && blendInfo.mode === 'unsupported' ? 'hook' : blendInfo.mode;
 
     const parentEntry = stack.length > 0 ? stack[stack.length - 1] : null;
     const baseViewport = parentEntry ? parentEntry.baseViewport.slice() : currentViewport();
@@ -631,7 +759,7 @@ export function createLayerCompositor(options = {}) {
       : (opts.parentFramebuffer !== undefined ? opts.parentFramebuffer : (currentFb === undefined ? null : currentFb));
 
     const rect = computeTargetRect(opts.bounds, frameW, frameH);
-    const premultiplied = opts.premultiplied !== undefined ? Boolean(opts.premultiplied) : true;
+    const premultiplied = opts.premultiplied !== undefined && opts.premultiplied !== null ? Boolean(opts.premultiplied) : true;
     const localMatrix = normalizeMatrix2D(opts.matrix);
     const parentMatrix = parentEntry ? parentEntry.matrix : IDENTITY_MATRIX_2D;
     const worldMatrix = multiplyAffine2D(parentMatrix, localMatrix);
@@ -659,7 +787,7 @@ export function createLayerCompositor(options = {}) {
         groupId,
         kind: opts.kind || 'opacity',
         opacity,
-        blendMode: blendInfo.mode,
+        blendMode: effectiveBlendMode,
         cssBlendMode: blendInfo.cssBlendMode,
         requestedBlendMode: blendInfo.requested,
         premultiplied,
@@ -684,7 +812,18 @@ export function createLayerCompositor(options = {}) {
         parentGroupId: parentEntry ? parentEntry.groupId : null,
         depth: stack.length + 1,
         filter: opts.filter !== undefined ? opts.filter : null,
-        radii: opts.radii || [0, 0, 0, 0],
+        radii: normalizeRadii(
+          opts.radii !== undefined
+            ? opts.radii
+            : (opts.clipPath && typeof opts.clipPath === 'object' && !Array.isArray(opts.clipPath)
+                ? (opts.clipPath.radii !== undefined ? opts.clipPath.radii : opts.clipPath.radius)
+                : undefined),
+          rect.width,
+          rect.height,
+        ),
+        clipPath: normalizeClipPath(opts.clipPath, rect.width, rect.height),
+        stencil: opts.stencil !== undefined ? opts.stencil : null,
+        blendHook,
         closed: false,
         cleared: false,
         savedState,
@@ -780,7 +919,13 @@ export function createLayerCompositor(options = {}) {
           alpha: 0,
           matrix: top.matrix.slice(),
           blendMode: top.blendMode,
+          cssBlendMode: top.cssBlendMode,
           premultiplied: top.premultiplied,
+          filter: top.filter || null,
+          radii: top.radii || [0, 0, 0, 0],
+          clipPath: top.clipPath || null,
+          stencil: top.stencil || null,
+          blendHook: top.blendHook || null,
           skipped: true,
           targetFramebuffer: top.parentFramebuffer,
           targetViewport: top.parentViewport.slice(),
@@ -815,6 +960,7 @@ export function createLayerCompositor(options = {}) {
   function unwind(reason = 'unwind') {
     const results = [];
     let finalState = null;
+    let firstFailure = null;
     while (stack.length > 0) {
       const top = stack[stack.length - 1];
       stack.pop();
@@ -829,14 +975,14 @@ export function createLayerCompositor(options = {}) {
       try {
         fboPool.release(top.fboHandle);
         releaseCount += 1;
-      } catch {
-        // keep unwinding remaining groups; restore state before returning
-        restoreState(gl, finalState);
-        finalState = null;
-        throw new Error(`unwind: failed to release group ${String(top.groupId)} FBO`);
+      } catch (err) {
+        if (firstFailure === null) {
+          firstFailure = new Error(`unwind: failed to release group ${String(top.groupId)} FBO`, { cause: err });
+        }
       }
     }
     if (finalState) restoreState(gl, finalState);
+    if (firstFailure) throw firstFailure;
     return results;
   }
 
