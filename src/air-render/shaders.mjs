@@ -20,6 +20,15 @@
  *       gradTable 中的 stop 索引与数量；borderWidth 可选描边宽度（CSS px）。
  *     RADIAL_GRAD：[rx, ry, centerX, centerY]（rx/ry 为椭圆半径 CSS px，centerX/centerY 为
  *       相对盒中心的偏移 CSS px）；其 stopBase 存 aUVRect.x、stopCount 存 aUVRect.y。
+ *     CONIC_GRAD（M900，kind=CONTRACT_KIND.CONIC_GRAD=10）：[fromAngleDeg, centerX, centerY, borderWidth]
+ *       fromAngleDeg 为 CSS conic-gradient 的 `from` 角（度，0deg 向上、顺时针为正，
+ *       与 LINEAR_GRAD angleDeg 同口径）；centerX/centerY 为渐变中心相对盒左上角的偏移
+ *       CSS px；borderWidth 可选描边宽度（CSS px），与 LINEAR_GRAD 同走
+ *       combineFillAndBorder 环。其 stopBase 存 aUVRect.x、stopCount 存 aUVRect.y
+ *       （与 RADIAL_GRAD 同槽）。片元 t = fract(atan(rel.x, -rel.y)/2π − from/360)，
+ *       其中 rel 为片元相对中心的 CSS px 偏移，故 t 恒在 [0,1) 环绕——CSS conic
+ *       本身即环向取模，GRADIENT_REPEAT 位对本 kind 为 no-op（打包层仍可置位供
+ *       调色板语义统一）。
  *     纹理类：保留未用。
  * - aBorderColor (loc 8)：非预乘 RGBA 描边色（用于 BOX / LINEAR_GRAD border ring）。
  * - aClipRect (loc 9)：[x, y, w, h] 屏幕逻辑 CSS px；宽 w（第 3 分量）< 0 表示不裁剪
@@ -113,6 +122,20 @@ import {
 export const TEXTURE_UNIT_MAIN = 0;
 export const TEXTURE_UNIT_GRAD = 1;
 export const TEXTURE_UNIT_CLIP = 2;
+
+// M900: the frozen contract (air-contracts/instance-layout.mjs) enumerates
+// RENDER_KIND.BOX..LAYER_QUAD (1..9) without a conic entry, and this mission's
+// scope is air-render/** only. The conic paint primitive therefore claims the
+// next free integer (10) here and re-exports it as CONTRACT_KIND below, so the
+// shader, the packer and the renderer agree on one value without editing the
+// frozen contract file. When the contract owner adopts a conic kind, it should
+// adopt 10 (or remap this constant in one place) — see batch.mjs header.
+export const CONIC_GRAD_KIND = 10;
+
+export const CONTRACT_KIND = Object.freeze({
+  ...RENDER_KIND,
+  CONIC_GRAD: CONIC_GRAD_KIND,
+});
 
 export const INSTANCE_FLAGS = Object.freeze({
   NONE: 0,
@@ -218,6 +241,14 @@ export const EXTRA_SLOTS = Object.freeze({
   formControlIndeterminate: 2,
   formControlDotScale: 2,
   formControlBorderWidth: 3,
+  // M900 conic: aExtra = [fromAngleDeg, centerOffsetX, centerOffsetY,
+  // borderWidth]; stopBase/stopCount reuse the aUVRect[0..1] slots like radial.
+  conicFromAngle: 0,
+  conicCenterX: 1,
+  conicCenterY: 2,
+  conicBorderWidth: 3,
+  conicStopBaseInUV: 0,
+  conicStopCountInUV: 1,
 });
 
 function glslVecType(size) {
@@ -326,6 +357,7 @@ export const MAIN_FRAGMENT_SHADER = [
   `const int KIND_SVG_QUAD = ${RENDER_KIND.SVG_QUAD};`,
   `const int KIND_BACKDROP_BLUR = ${RENDER_KIND.BACKDROP_BLUR};`,
   `const int KIND_LAYER_QUAD = ${RENDER_KIND.LAYER_QUAD};`,
+  `const int KIND_CONIC_GRAD = ${CONIC_GRAD_KIND};`,
   `const int FLAG_OUTER_SHADOW = ${INSTANCE_FLAGS.OUTER_SHADOW};`,
   `const int FLAG_INSET_SHADOW = ${INSTANCE_FLAGS.INSET_SHADOW};`,
   `const int FLAG_ALPHA_FROM_R = ${INSTANCE_FLAGS.ALPHA_FROM_R};`,
@@ -409,6 +441,17 @@ export const MAIN_FRAGMENT_SHADER = [
   '    p0 = pi;',
   '  }',
   '  return fallbackPremul;',
+  '}',
+  '// M900: CSS conic-gradient angular parameter t in [0,1). Angle convention',
+  '// matches CSS Images (0deg = up, clockwise positive): atan2(x, -y) sweeps',
+  '// 0 at top, +pi/2 at right, pi at bottom, -pi/2 at left, so dividing by 2pi',
+  '// and subtracting from/360 with fract() lands every direction on [0,1).',
+  '// The exact center (length 0) has no direction; atan2(0,-0) is pi in GLSL,',
+  '// so the center takes t = 0.5 - from/360 (fract) instead of a radial r to',
+  '// avoid an implementation-defined atan2(0,0) result.',
+  'float conicGradientT(vec2 relCss, float fromAngleDeg) {',
+  '  float angle = dot(relCss, relCss) > 0.0 ? atan(relCss.x, -relCss.y) : 3.14159265358979;',
+  '  return fract(angle * 0.15915494309189535 - fromAngleDeg / 360.0);',
   '}',
   '// M820: gradient-through-glyph fill color (premultiplied) at a layout-frame',
   '// point. Packing (batch.mjs): vColor=[cx, cy, angle|rx, len|ry] (CSS px),',
@@ -718,6 +761,26 @@ export const MAIN_FRAGMENT_SHADER = [
   '    outColor = outC;',
   '    return;',
   '  }',
+  '  if (kind == KIND_CONIC_GRAD) {',
+  '    vec2 localCss = vLocalPx / max(uDpr, 0.0001) + vHalfSizePx / max(uDpr, 0.0001);',
+  '    vec2 center = vExtra.yz;',
+  '    float t = conicGradientT(localCss - center, vExtra.x);',
+  '    vec4 gradPremul = sampleGradientPremul(t, int(vUVRect.x + 0.5), int(vUVRect.y + 0.5));',
+  '    float borderW = max(vExtra.w * uDpr, 0.0);',
+  '    float covOuter = clamp(0.5 - sdRoundedBox(vLocalPx, vHalfSizePx, radiiPx), 0.0, 1.0);',
+  '    float covInner = covOuter;',
+  '    if (borderW > 0.0) {',
+  '      vec2 bIn = max(vHalfSizePx - vec2(borderW), vec2(0.0));',
+  '      float dIn = sdRoundedBox(vLocalPx, bIn, max(radiiPx - vec4(borderW), vec4(0.0)));',
+  '      covInner = clamp(0.5 - dIn, 0.0, 1.0);',
+  '    }',
+  '    vec4 outC = combineFillAndBorder(gradPremul, covOuter, covInner, borderW, vBorderColor) * clipCov;',
+  '    if (outC.a <= 0.0) {',
+  '      discard;',
+  '    }',
+  '    outColor = outC;',
+  '    return;',
+  '  }',
   '  if (kind == KIND_TEXTURE_QUAD || kind == KIND_GLYPH || kind == KIND_ART_TEXT_QUAD ||',
   '      kind == KIND_SVG_QUAD || kind == KIND_LAYER_QUAD || kind == KIND_BACKDROP_BLUR) {',
   '    vec2 uvCoord = ((flags & FLAG_UV_FLIP_Y) != 0) ? vec2(vQuadUv.x, 1.0 - vQuadUv.y) : vQuadUv;',
@@ -784,6 +847,25 @@ export const MAIN_FRAGMENT_SHADER = [
   '  discard;',
   '}',
 ].join('\n');
+
+// M900: CPU mirror of the shader's conicGradientT — the shared angle
+// convention (CSS: 0deg up, clockwise positive; from shifts the sweep) that
+// batch packing and tests can pin without a GPU. `relX`/`relY` are the
+// fragment offset from the gradient center in CSS px (down = positive y).
+// The exact center maps to angle pi, so t(center) = fract(0.5 - from/360),
+// matching the GLSL branch for a zero-length offset.
+export function conicGradientT(relX, relY, fromAngleDeg) {
+  const dx = finiteNumber(relX, 0);
+  const dy = finiteNumber(relY, 0);
+  const from = finiteNumber(fromAngleDeg, 0);
+  const angle = (dx === 0 && dy === 0) ? Math.PI : Math.atan2(dx, -dy);
+  const raw = angle / (2 * Math.PI) - from / 360;
+  return raw - Math.floor(raw);
+}
+
+function finiteNumber(value, fallback) {
+  return typeof value === 'number' && Number.isFinite(value) ? value : fallback;
+}
 
 export const INSTANCE_VERTEX_SHADER = MAIN_VERTEX_SHADER;
 export const INSTANCE_FRAGMENT_SHADER = MAIN_FRAGMENT_SHADER;

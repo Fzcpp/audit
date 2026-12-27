@@ -44,6 +44,11 @@
  *   outlineWidth/outlineColor/outlineOffset/outlineStyle）时经 repack 路径
  *   展开为 OUTLINE 位纯描边实例 + 填充实例；`role: 'outline'` 纯带 item
  *   按 aExtra [width, offset, ...] 打包。无 outline 的帧绘制路径不变。
+ * - conic-gradient 填充（M900）：kind=CONTRACT_KIND.CONIC_GRAD（10）实例由
+ *   batch 扫描置 `needGrad` 绑定 uGradTable（与线性/径向同路径）；携带
+ *   `gradient: { kind:'conic', ... }` 的计划条目（未预 intern stopBase）经
+ *   `planItemHasConicGradient` 判据进入 repack 路径 intern 落屏。无 conic 的
+ *   帧绘制路径不变。
  */
 
 import {
@@ -57,6 +62,7 @@ import {
   MAIN_VERTEX_SHADER,
   MAIN_FRAGMENT_SHADER,
   INSTANCE_FLAGS,
+  CONIC_GRAD_KIND,
   TEXTURE_UNIT_MAIN,
   TEXTURE_UNIT_GRAD,
   TEXTURE_UNIT_CLIP,
@@ -315,6 +321,10 @@ function planItemRequiresCanonicalization(item) {
     && item.gradient.stopBase === undefined) {
     return true;
   }
+  // M900: a conic plan item (kind 10, or a gradient object whose kind carrier
+  // reads 'conic') with no pre-interned stopBase must repack so its stops are
+  // interned and its from/center packed; already-packed conic instances
+  // (numeric kind 10 with interned slots) keep the direct path untouched.
   // M700 R2 (rev2 P2-2): a GLYPH plan item carrying text-shadow layers must
   // go through the repack path so `_repackLegacyPlanItems` expands it into
   // shadow copies + fill instead of silently dropping the layers.
@@ -325,6 +335,7 @@ function planItemRequiresCanonicalization(item) {
   if (planItemHasGlyphGradient(item)) return true;
   if (planItemHasTextShadow(item)) return true;
   if (planItemHasBoxShadow(item)) return true;
+  if (planItemHasConicGradient(item)) return true;
   if (planItemHasOutline(item)) return true;
   if (planItemHasFormControl(item)) return true;
   if (planItemHasResolvedClip(item)) return true;
@@ -338,6 +349,47 @@ function planItemRequiresCanonicalization(item) {
 // expansion guardrails (box-shadow carriers, transparent fills, missing
 // rects) live in expandGlyphTextShadowSpecs, so a non-expanding item keeps
 // returning false here and never forces a needless repack.
+// M900: true when a plan item declares a conic gradient that still needs
+// packing — either the numeric CONTRACT_KIND.CONIC_GRAD kind (10) or a
+// `gradient` object whose kind carrier (kind/type/gradientType, mirroring
+// the M854/M709 carrier set) reads 'conic' — with no pre-interned stopBase.
+// The carrier sniff is defensive only (hostile getters -> false); the real
+// geometry/stops normalization lives in batch.createInstanceFields. A conic
+// item whose gradient already carries stopBase is considered packed and
+// keeps the direct path.
+function planItemHasConicGradient(item) {
+  if (!item || typeof item !== 'object') return false;
+  try {
+    const inner = item.fields && typeof item.fields === 'object' ? item.fields : null;
+    const pick = (key) => {
+      if (Object.prototype.hasOwnProperty.call(item, key) && item[key] !== undefined) return item[key];
+      if (inner && Object.prototype.hasOwnProperty.call(inner, key) && inner[key] !== undefined) return inner[key];
+      return undefined;
+    };
+    const kind = pick('kind');
+    const gradient = pick('gradient');
+    const gradObj = gradient && typeof gradient === 'object' && !Array.isArray(gradient) && !ArrayBuffer.isView(gradient)
+      ? gradient : null;
+    // A pre-interned stopBase on either carrier means stops are already
+    // packed; the numeric-kind path below must honor it too (a kind-10 item
+    // carrying an interned gradient must not force a repack).
+    if (pick('stopBase') !== undefined) return false;
+    if (gradObj && gradObj.stopBase !== undefined) return false;
+    if (kind !== undefined && (kind === 'conic'
+      || (typeof kind === 'string' && kind.trim().toLowerCase() === 'conic')
+      || Math.round(finiteNumber(kind, NaN)) === CONIC_GRAD_KIND)) return true;
+    if (gradObj) {
+      const carriers = [gradObj.kind, gradObj.type, gradObj.gradientType];
+      for (const value of carriers) {
+        if (typeof value === 'string' && value.trim().toLowerCase() === 'conic') return true;
+      }
+    }
+    return false;
+  } catch (_e) {
+    return false;
+  }
+}
+
 // M820: a GLYPH plan item carrying a textGradient source must go through
 // the repack path so createInstanceFields interns its stops and stamps
 // GLYPH_GRADIENT_FILL (mirrors the text-shadow/box-shadow repack triggers).
@@ -1344,7 +1396,7 @@ export class WebGL2InstancedRenderer {
         if (out.backdropPage < 0) out.backdropPage = backdropPage;
         else if (out.backdropPage !== backdropPage) out.mixedBackdropPages = true;
       }
-      if (kind === RENDER_KIND.LINEAR_GRAD || kind === RENDER_KIND.RADIAL_GRAD) out.needGrad = true;
+      if (kind === RENDER_KIND.LINEAR_GRAD || kind === RENDER_KIND.RADIAL_GRAD || kind === CONIC_GRAD_KIND) out.needGrad = true; // M900 conic samples uGradTable too
       if ((Math.round(instances[base + PARAMS_OFFSET + 3]) & INSTANCE_FLAGS.GLYPH_GRADIENT_FILL) !== 0) out.needGrad = true; // M820
       if (isTexturedRenderKind(kind) && kind !== RENDER_KIND.BACKDROP_BLUR) {
         out.hasTextured = true;

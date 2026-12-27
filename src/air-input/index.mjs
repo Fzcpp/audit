@@ -13,6 +13,10 @@ export {
   TOUCH_TO_POINTER_MAP,
   BRIDGE_INPUT_TYPES,
 } from './bridge.mjs';
+export {
+  parseTouchAction,
+  parseOverscrollBehavior,
+} from './geometry.mjs';
 export * from './geometry.mjs';
 export * from './transform.mjs';
 export * from './hit-test.mjs';

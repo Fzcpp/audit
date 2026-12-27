@@ -80,8 +80,8 @@ test('M832-r3 packageOnly: ancestor rename refused, package path survives', () =
     (e) => e.errCode === 'WX_SHIM_FILE_NOT_FOUND', 'nothing landed at the parent-rename target');
   assert.throws(() => fsm.writeFileSync(PKG_PATH, 'HACKED'),
     (e) => e.errCode === 'WX_SHIM_PACKAGE_READONLY', 'package path still read-only');
-  // sibling dirs under the refused ancestor survive untouched (packageOnly
-  // has no seeded dirs for the package file, so readdir sees the self-made
-  // sibling only — the package slot itself was asserted via accessSync above)
-  assert.deepEqual(fsm.readdirSync('games'), ['manual']);
+  // sibling dirs under the refused ancestor survive untouched. M863:
+  // packageOnly parents now exist as directories, so readdir also sees
+  // the package tree beside the self-made sibling.
+  assert.deepEqual(fsm.readdirSync('games'), ['audit-smoke', 'manual']);
 });

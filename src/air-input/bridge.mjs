@@ -165,11 +165,43 @@
  *   air-vnode 节点的 scrollWidth/scrollHeight 恒等于 client 尺寸（无内容度量），余量
  *   由布局提供者矩形（内容盒 vs 容器盒）推导；无矩形信息时不滚动（不伪造）。
  *
- * ## 滚轮
+ * ## 滚轮与触摸滚动（默认滚动链，M887）
  * - `wheel` 命中测试后向目标派发 `wheel`（bubbles/cancelable，含 `deltaX/deltaY/deltaMode` 与修饰键），
  *   无命中回退根元素；不改变 hover/active/焦点，不合成兼容鼠标事件。
  * - 原始 `deltaX/deltaY/deltaMode` 原样透传（浏览器规范口径）；需要逻辑像素增量时调用
  *   `normalizeWheelDeltas(deltaX, deltaY, deltaMode, viewport)`（行 ×16、页 ×视口尺寸）。
+ * - 默认滚动链（`options.defaultScroll !== false`，缺省启用）：`wheel` 未被
+ *   `preventDefault()` 时，桥按浏览器「滚动链」语义把归一化逻辑像素增量作用到
+ *   命中目标的最近可滚动祖先（含自身、含根元素）：逐轴从内向外找首个「overflow
+ *   可滚动轴且当前偏移可向增量方向移动」的容器，消费该轴方向上能吃下的部分；
+ *   全部可滚动轴的增量耗尽后继续向外传播，耗尽或归零即停。溢出余量按
+ *   `scroll*` 属性与布局矩形估算（与 scroll-into-view 同口径）；容器写不进
+ *   （只读/宿主自管）时视为该轴不可消费，继续外推。`overscroll-behavior`
+ *   （单轴 `overscrollBehaviorX/Y` 优先于简写）为 `contain`（或 `none`，两者对
+ *   滚动链同效）时，可滚动容器消费后不再把剩余增量传播到任何外层/`doc`
+ *   元素（传播边界）；为 `auto`（缺省）时按链继续外传。`overflow: visible/clip`
+ *   轴不参与任何消费。滚动落盘后向实际消费的容器派发无冒泡 `scroll` 事件
+ *   （`bubbles: false, cancelable: false`，同 `scrollIntoView` 写入路径；宿主
+ *   若自管滚动并在 `scroll*` 赋值时自行派发，桥不重复派发）。`handleInput`
+ *   在已消费/已传播（含被 `contain` 边界截断）时仍返回 true；增量全被
+ *   `preventDefault()` 阻止时返回 false（与既有口径一致）。
+ * - 触摸按压（`options.touchScroll !== false`，缺省启用）：touch 指针
+ *   `pointerType === 'touch'` 的 `pointermove` 先经 `touch-action` 门控判定
+ *   浏览器将接管的轴：`touch-action` 解析见 `parseTouchAction`（缺省 `auto`
+ *   允许两轴；`manipulation` 等价 `pan-x pan-y pinch-zoom`，两轴皆开；
+ *   `pan-x`/`pan-y` 方向变体按轴；`none` 全关）。按压目标（显式/隐式捕获
+ *   生效时为捕获目标）到「该轴首个手势可滚动容器（含其自身）」链上任一元素
+ *   声明禁止某轴时该轴被门控（浏览器语义：交集只取到实现该手势的滚动容器
+ *   为止，其上的祖先不参与判定）；链上无该轴手势滚动容器时按普通
+ *   `pointermove` 派发。位移方向选主导轴后，若
+ *   该轴允许则整条按压序列被浏览器接管：先向按压目标派发 `pointercancel`
+ *   （与浏览器一致，cancelable=false），随后按压在表项、捕获与 hover 链一并
+ *   清理，剩余 `pointermove`/`up` 不再向原目标派发（序列结束），
+ *   `handleInput` 返回 false；若该轴不允许（或位移未选出主导轴），按普通
+ *   `pointermove` 派发（页面自行处理拖拽）。门控只作用于 touch 指针的
+ *   `pointermove`（鼠标/笔与显式 mouse 通道、touchstart 本身不触发）。
+ * - 纯函数出口：`parseTouchAction` / `parseOverscrollBehavior`
+ *   （geometry.mjs，经 index.mjs 导出）供宿主/测试按同一口径解析样式字符串。
  *
  * ## 键盘
  * - `keydown`/`keyup` 派发到 `doc.activeElement`（须可聚焦），否则回退 `doc.body`；事件冒泡到文档与
@@ -220,7 +252,8 @@ import {
   OVERFLOW, STYLE_U32, readStyleU32,
 } from '../air-contracts/style-contract.mjs';
 import {
-  elementChainOf, normalizeRect, normalizeViewport,
+  elementChainOf, normalizeRect, normalizeViewport, normalizeWheelDeltas,
+  parseOverscrollBehavior, parseTouchAction,
 } from './geometry.mjs';
 import {
   defaultGetLayoutOf, defaultStyleOfNode, hitTestDocument, readStyleInfo,
@@ -308,6 +341,8 @@ function isMouseCompatiblePointer(pointerType, compatEnabled) {
  *   clickThresholdPx?: number,
  *   clickIntervalMs?: number,
  *   compatMouse?: boolean,
+ *   defaultScroll?: boolean,
+ *   touchScroll?: boolean,
  *   now?: () => number,
  * }} [options]
  */
@@ -331,6 +366,9 @@ export function createAirInputBridge(options = {}) {
     : (typeof opts.getBoxExtras === 'function' ? opts.getBoxExtras : null);
   // M662：preventScroll=true 时桥驱动焦点不做 scroll-into-view（对齐 FocusOptions.preventScroll）。
   const preventScrollOnFocus = opts.preventScroll === true;
+  // M887：默认滚动链（wheel）与 touch-action 手势接管门控开关（缺省启用）。
+  const defaultScrollEnabled = opts.defaultScroll !== false;
+  const touchScrollEnabled = opts.touchScroll !== false;
 
   const stats = {
     received: 0, handled: 0, ignored: 0, invalid: 0, errors: 0,
@@ -339,6 +377,7 @@ export function createAirInputBridge(options = {}) {
     touchstart: 0, touchmove: 0, touchend: 0, touchcancel: 0,
     wheel: 0, contextmenu: 0, keydown: 0, keyup: 0,
     clicks: 0, keyboardClicks: 0, dblclicks: 0, auxclicks: 0, compatMouse: 0, suppressedDuplicates: 0,
+    wheelScrolled: 0, scrollEvents: 0, touchScrollCancels: 0,
     hitTests: 0, hits: 0, misses: 0,
     focusChanges: 0, blurChanges: 0, tabMoves: 0,
     captureSets: 0, captureReleases: 0, implicitCaptures: 0,
@@ -353,6 +392,10 @@ export function createAirInputBridge(options = {}) {
     captures: new Map(),
     // 显式捕获曾在当前触摸按压上建立又释放的 pointerId：该次按压剩余部分禁止回退隐式捕获。
     implicitSuppressed: new Set(),
+    // M887：已被 touch-action 手势接管取消（pointercancel 收口）的 touch pointerId：
+    // 该序列残留 move/up/cancel 一律吞掉（不再向原目标派发），抬起/取消时清理；
+    // 同 identifier 的新 pointerdown 亦清理（宿主复用 id）。
+    touchScrollCancelled: new Set(),
     pointerTypes: new Map(),
     duplicateMouse: new Map(),
     captureApi: new Map(),
@@ -1505,6 +1548,320 @@ export function createAirInputBridge(options = {}) {
     return { contentBottom, contentRight };
   }
 
+  // ---- M887：wheel 默认滚动链 / touch-action 手势门控 ----
+  // 手势可滚动轴分类：auto/scroll 为 'gesture'（用户手势可滚），hidden 为
+  // 'programmatic'（仅编程滚动，scrollIntoView 口径），clip/visible 原样；
+  // 随后按 CSS Overflow 3 计算值转换把单轴 visible/clip 折算（visible→auto
+  // 手势可滚、clip→hidden 编程可滚）。与 overflowAxesOf 同源解析（StyleRecord
+  // 枚举槽 + 对象字符串/双值简写），区别仅在 hidden 不算手势可滚。
+  function gestureKindOfNumber(value) {
+    if (value === OVERFLOW.AUTO || value === OVERFLOW.SCROLL) return 'gesture';
+    if (value === OVERFLOW.HIDDEN) return 'programmatic';
+    if (value === OVERFLOW.CLIP) return 'clip';
+    if (value === OVERFLOW.VISIBLE) return 'visible';
+    return null;
+  }
+
+  function gestureKindOfToken(token) {
+    if (token === 'auto' || token === 'scroll') return 'gesture';
+    if (token === 'hidden') return 'programmatic';
+    if (token === 'clip') return 'clip';
+    if (token === 'visible') return 'visible';
+    return null;
+  }
+
+  function gestureOverflowAxesOf(node) {
+    try {
+      const raw = styleOf(node);
+      if (!raw || typeof raw !== 'object') return { x: false, y: false };
+      let kx;
+      let ky;
+      if (isStyleRecordLike(raw)) {
+        kx = gestureKindOfNumber(readStyleU32(raw, STYLE_U32.OVERFLOW_X));
+        ky = gestureKindOfNumber(readStyleU32(raw, STYLE_U32.OVERFLOW_Y));
+      } else {
+        const axisKind = (axis) => {
+          const shortKey = axis === 'x' ? 'overflowX' : 'overflowY';
+          const kebabKey = axis === 'x' ? 'overflow-x' : 'overflow-y';
+          let val = raw[shortKey];
+          if (val === undefined || val === '') val = raw[kebabKey];
+          if ((val === undefined || val === '') && typeof raw.getPropertyValue === 'function') {
+            try { val = raw.getPropertyValue(kebabKey); } catch { val = undefined; }
+          }
+          if (val !== undefined && val !== null && val !== '') {
+            if (typeof val === 'number') return gestureKindOfNumber(val);
+            if (typeof val === 'string') {
+              const tokens = val.trim().toLowerCase().split(/\s+/).filter(Boolean);
+              return tokens.length === 1 ? gestureKindOfToken(tokens[0]) : null;
+            }
+            return null;
+          }
+          const shorthand = raw.overflow;
+          if (typeof shorthand === 'number') return gestureKindOfNumber(shorthand);
+          if (typeof shorthand === 'string') {
+            const tokens = shorthand.trim().toLowerCase().split(/\s+/).filter(Boolean);
+            if (tokens.length === 1) return gestureKindOfToken(tokens[0]);
+            if (tokens.length === 2) return gestureKindOfToken(axis === 'x' ? tokens[0] : tokens[1]);
+          }
+          return null;
+        };
+        kx = axisKind('x');
+        ky = axisKind('y');
+      }
+      kx = kx || 'visible';
+      ky = ky || 'visible';
+      const nonVisibleClip = (k) => k === 'gesture' || k === 'programmatic';
+      if (kx === 'visible' && nonVisibleClip(ky)) kx = 'gesture';
+      if (ky === 'visible' && nonVisibleClip(kx)) ky = 'gesture';
+      if (kx === 'clip' && nonVisibleClip(ky)) kx = 'programmatic';
+      if (ky === 'clip' && nonVisibleClip(kx)) ky = 'programmatic';
+      return { x: kx === 'gesture', y: ky === 'gesture' };
+    } catch {
+      return { x: false, y: false };
+    }
+  }
+
+  function readOverscrollAxisRaw(raw, axis) {
+    if (!raw || typeof raw !== 'object' || isStyleRecordLike(raw)) return undefined;
+    const shortKey = axis === 'x' ? 'overscrollBehaviorX' : 'overscrollBehaviorY';
+    const kebabKey = axis === 'x' ? 'overscroll-behavior-x' : 'overscroll-behavior-y';
+    let val = raw[shortKey];
+    if (typeof val !== 'string' || val.trim() === '') val = raw[kebabKey];
+    if ((typeof val !== 'string' || val.trim() === '') && typeof raw.getPropertyValue === 'function') {
+      try {
+        const viaGetter = raw.getPropertyValue(kebabKey);
+        if (typeof viaGetter === 'string' && viaGetter.trim() !== '') val = viaGetter;
+      } catch { /* 读取异常按无声明处理 */ }
+    }
+    return typeof val === 'string' && val.trim() !== '' ? val : undefined;
+  }
+
+  function overscrollAxesOf(node) {
+    const fallback = { x: 'auto', y: 'auto' };
+    try {
+      const raw = styleOf(node);
+      if (!raw || typeof raw !== 'object' || isStyleRecordLike(raw)) return fallback;
+      let shorthand;
+      if (typeof raw.overscrollBehavior === 'string') shorthand = raw.overscrollBehavior;
+      else if (typeof raw['overscroll-behavior'] === 'string') shorthand = raw['overscroll-behavior'];
+      else if (typeof raw.getPropertyValue === 'function') {
+        try { shorthand = raw.getPropertyValue('overscroll-behavior'); } catch { shorthand = undefined; }
+      }
+      const parsed = parseOverscrollBehavior(typeof shorthand === 'string' ? shorthand : undefined);
+      const xSingle = readOverscrollAxisRaw(raw, 'x');
+      const ySingle = readOverscrollAxisRaw(raw, 'y');
+      return {
+        x: xSingle !== undefined ? parseOverscrollBehavior(xSingle).x : parsed.x,
+        y: ySingle !== undefined ? parseOverscrollBehavior(ySingle).y : parsed.y,
+      };
+    } catch {
+      return fallback;
+    }
+  }
+
+  function readScrollOffsetPx(node, axis) {
+    try {
+      const v = Number(axis === 'x' ? node.scrollLeft : node.scrollTop);
+      return Number.isFinite(v) ? v : 0;
+    } catch {
+      return 0;
+    }
+  }
+
+  // 写入单个滚动轴并返回实际应用的位移（读回差值）：宿主 setter 拒绝/只读/
+  // 自行钳制到不同上限时按真实落盘差计入消费量；未变化返回 0。
+  function writeScrollOffsetPx(node, axis, next) {
+    const prop = axis === 'x' ? 'scrollLeft' : 'scrollTop';
+    const before = readScrollOffsetPx(node, axis);
+    try {
+      node[prop] = next;
+    } catch {
+      return 0;
+    }
+    const after = readScrollOffsetPx(node, axis);
+    return after === before ? 0 : after - before;
+  }
+
+  // 容器单轴最大滚动偏移：显式 scrollWidth/Height 优先（宿主真实度量），
+  // 否则按后代布局矩形估算内容范围（与 scrollIntoView 同口径）；无矩形信息
+  // 时为 0（不可消费，不伪造）。
+  function scrollRangeMaxOf(node, axis, cRect) {
+    try {
+      const size = Number(axis === 'x' ? node.scrollWidth : node.scrollHeight);
+      const client = cRect
+        ? (axis === 'x' ? cRect.width : cRect.height)
+        : Number(axis === 'x' ? node.clientWidth : node.clientHeight);
+      if (Number.isFinite(size) && Number.isFinite(client) && size > client) return size - client;
+    } catch { /* 度量读取异常走布局估算 */ }
+    if (!cRect) return 0;
+    const seed = { x: cRect.x, y: cRect.y, width: 0, height: 0 };
+    const ext = contentExtentOf(node, cRect, seed);
+    return axis === 'x'
+      ? Math.max(0, ext.contentRight - cRect.width)
+      : Math.max(0, ext.contentBottom - cRect.height);
+  }
+
+  function dispatchScrollNotation(node) {
+    if (!node || typeof node.dispatchEvent !== 'function') return;
+    const ev = buildEvent('scroll', { bubbles: false, cancelable: false, detail: 0 });
+    dispatchEventSafe(node, ev);
+    stats.scrollEvents += 1;
+  }
+
+  // wheel 默认滚动链：从命中目标沿元素祖先链逐个可滚动容器消费归一化逻辑
+  // 像素增量；单容器内两轴独立钳制，剩余按链外传；overscroll-behavior 为
+  // contain/none 的可滚动轴在消费后截断该轴剩余（传播边界）。返回是否有
+  // 任一容器实际滚动。
+  function applyWheelScrollChain(target, norm) {
+    const deltas = normalizeWheelDeltas(norm.deltaX, norm.deltaY, norm.deltaMode, resolveViewport());
+    let remainingX = deltas.x;
+    let remainingY = deltas.y;
+    if (remainingX === 0 && remainingY === 0) return false;
+    let consumed = false;
+    const consumeAxis = (node, axis, remaining, cRect) => {
+      const max = scrollRangeMaxOf(node, axis, cRect);
+      if (!(max > 0)) return 0;
+      const cur = readScrollOffsetPx(node, axis);
+      const next = clampScroll(cur + remaining, max);
+      if (next === cur) return 0;
+      return writeScrollOffsetPx(node, axis, next);
+    };
+    for (const node of elementChainOf(target)) {
+      if (remainingX === 0 && remainingY === 0) break;
+      const isRoot = node === rootElement();
+      const gesture = gestureOverflowAxesOf(node);
+      const canX = gesture.x || isRoot;
+      const canY = gesture.y || isRoot;
+      if (!canX && !canY) continue;
+      const cRect = scrollRectOf(node);
+      let nodeChanged = false;
+      if (remainingX !== 0 && canX) {
+        const applied = consumeAxis(node, 'x', remainingX, cRect);
+        if (applied !== 0) {
+          remainingX -= applied;
+          nodeChanged = true;
+          consumed = true;
+        }
+      }
+      if (remainingY !== 0 && canY) {
+        const applied = consumeAxis(node, 'y', remainingY, cRect);
+        if (applied !== 0) {
+          remainingY -= applied;
+          nodeChanged = true;
+          consumed = true;
+        }
+      }
+      if (nodeChanged) dispatchScrollNotation(node);
+      if (remainingX !== 0 || remainingY !== 0) {
+        const over = overscrollAxesOf(node);
+        if (remainingX !== 0 && canX && over.x !== 'auto') remainingX = 0;
+        if (remainingY !== 0 && canY && over.y !== 'auto') remainingY = 0;
+      }
+    }
+    return consumed;
+  }
+
+  function readTouchActionRaw(node) {
+    try {
+      const raw = styleOf(node);
+      if (!raw || typeof raw !== 'object' || isStyleRecordLike(raw)) return undefined;
+      let val = raw.touchAction;
+      if (typeof val !== 'string' || val.trim() === '') val = raw['touch-action'];
+      if ((typeof val !== 'string' || val.trim() === '') && typeof raw.getPropertyValue === 'function') {
+        try {
+          const viaGetter = raw.getPropertyValue('touch-action');
+          if (typeof viaGetter === 'string' && viaGetter.trim() !== '') val = viaGetter;
+        } catch { /* 读取异常按无声明处理 */ }
+      }
+      return typeof val === 'string' && val.trim() !== '' ? val : undefined;
+    } catch {
+      return undefined;
+    }
+  }
+
+  // touch-action 交集（逐轴）：从按压/捕获目标沿祖先链逐元素 AND，取到
+  // 「该轴首个手势可滚动容器（含其自身）」为止——浏览器语义为交集取到实现
+  // 该手势的滚动容器为止，其上的祖先不再收紧。未声明元素按初始值 auto 不
+  // 收紧；链上无该轴手势滚动容器时该轴返回 false（无接管者，按普通拖拽走）。
+  // 判定口径：链段内任一元素禁某轴 → 该轴收紧为 false；链段内全允许且
+  // 段内存在该轴手势滚动容器 → true。
+  function allowedTouchPanOf(start) {
+    const out = { x: 'pending', y: 'pending', pinchZoom: true };
+    for (const node of elementChainOf(start)) {
+      const parsed = parseTouchAction(readTouchActionRaw(node));
+      const axes = gestureOverflowAxesOf(node);
+      if (out.x === 'pending') {
+        if (!parsed.panX) out.x = false;
+        else if (axes.x) out.x = true;
+      }
+      if (out.y === 'pending') {
+        if (!parsed.panY) out.y = false;
+        else if (axes.y) out.y = true;
+      }
+      out.pinchZoom = out.pinchZoom && parsed.pinchZoom;
+      if (out.x !== 'pending' && out.y !== 'pending') break;
+    }
+    return {
+      x: out.x === true,
+      y: out.y === true,
+      pinchZoom: out.pinchZoom,
+    };
+  }
+
+  function hasGestureScroller(start, axis) {
+    for (const node of elementChainOf(start)) {
+      if (gestureOverflowAxesOf(node)[axis]) return true;
+    }
+    return false;
+  }
+
+  // touch-action 允许轴（已由 allowedTouchPanOf 确认链上存在手势可滚动容器
+  // 且目标到该容器的交集允许）时浏览器接管手势：向按压目标补发 pointercancel
+  // 并结束该按压序列（与 handlePointerCancel 同清理口径，另记
+  // touchScrollCancels）。返回 handlePointerMove 的约定结果 false。
+  function cancelTouchPressForScroll(pointerId, press, captureTarget, x, y, norm) {
+    const target = captureTarget || press.downTarget;
+    ensureCaptureApiOnPath(target);
+    const ev = buildEvent('pointercancel', {
+      bubbles: true,
+      cancelable: false,
+      x,
+      y,
+      button: press.button,
+      buttons: 0,
+      pointerId,
+      pointerType: 'touch',
+      isPrimary: press.isPrimary,
+      ctrlKey: norm.ctrlKey,
+      shiftKey: norm.shiftKey,
+      altKey: norm.altKey,
+      metaKey: norm.metaKey,
+      timeStamp: norm.timeStamp,
+      detail: 0,
+    });
+    dispatchEventSafe(target, ev);
+    if (state.captures.has(pointerId)) {
+      releaseCaptureInternal(pointerId, {
+        dispatch: true, x, y, pointerType: 'touch', timeStamp: norm.timeStamp,
+      });
+    }
+    state.presses.delete(press.key);
+    state.implicitSuppressed.delete(pointerId);
+    state.touchScrollCancelled.add(pointerId);
+    dropTouchHover(pointerId);
+    applyEffectiveHover();
+    syncHoverBoundary({
+      channel: 'pointer', x, y, pointerId, pointerType: 'touch',
+      compatSuppressed: press.compatSuppressed, timeStamp: norm.timeStamp,
+      ctrlKey: norm.ctrlKey, shiftKey: norm.shiftKey, altKey: norm.altKey, metaKey: norm.metaKey,
+    });
+    recomputeActiveChain();
+    stats.pointercancel += 1;
+    stats.touchScrollCancels += 1;
+    recordLastEvent('pointercancel', { x, y, timeStamp: norm.timeStamp, pointerId, pointerType: 'touch' });
+    return false;
+  }
+
   // 容器内容坐标（未滚动布局盒）：contentPos = elRect - cRect，可见窗口 = [curScroll, curScroll + clientSize]。
   function scrollTargetInContainer(elRect, cRect, curTop, curLeft, maxTop, maxLeft) {
     const contentTop = elRect.y - cRect.y;
@@ -2166,6 +2523,8 @@ export function createAirInputBridge(options = {}) {
     const target = hit ? hit.target : rootElement();
     if (state.presses.has(key)) state.presses.delete(key);
     state.implicitSuppressed.delete(pointerId);
+    // M887：新按压抢占同 pointerId 时清除手势取消残留标记（序列已结束，新序列独立）。
+    state.touchScrollCancelled.delete(pointerId);
     if (state.captures.has(pointerId)) {
       releaseCaptureInternal(pointerId, {
         dispatch: true, x, y, pointerType, timeStamp: norm.timeStamp,
@@ -2198,6 +2557,9 @@ export function createAirInputBridge(options = {}) {
       compatSuppressed: false,
       ctxMenuDelivered: false,
       ctxMenuUnmatchedExplicit: null,
+      // M887：touch-action 手势接管判定缓存（按压落点目标链求交集的结果仅与
+      // downTarget 相关，样式在序列内变化按当前样式实时求交，不缓存声明值）。
+      touchPan: null,
     };
     state.presses.set(key, press);
     if (pointerType === 'touch') {
@@ -2256,6 +2618,34 @@ export function createAirInputBridge(options = {}) {
     const captureTarget = effectiveCaptureTarget(pointerId, {
       x, y, pointerType, timeStamp: norm.timeStamp,
     });
+    // M887：已手势取消的残留序列吞掉（按压已删除、不再派发，含 touchmove 计数口径
+    // 与 handleInput 入口 touchmove 统计一致——仅 pointermove 本体不派发）。
+    // 按压删除后 press 为 null，故 cancelled 标记本身即残留判据（不得再要求 press）。
+    if (state.touchScrollCancelled.has(pointerId)) {
+      stats.pointermove += 1;
+      return false;
+    }
+    // M887 touch-action 门控：touch 按压位移选出主导轴后，若该轴的
+    // touch-action 交集（目标到该轴首个手势滚动容器）允许，浏览器接管手势：
+    // 先向按压目标派发 pointercancel 结束序列（与浏览器一致），后续残留
+    // move/up 不再投递。轴不被允许（或链上无该轴手势滚动容器）时按普通
+    // pointermove 走页面拖拽。
+    if (touchScrollEnabled && pointerType === 'touch' && press) {
+      const dx = x - press.downX;
+      const dy = y - press.downY;
+      const axis = (dx === 0 && dy === 0) ? null
+        : (Math.abs(dy) >= Math.abs(dx) ? 'y' : 'x');
+      if (axis) {
+        if (!press.touchPan) press.touchPan = allowedTouchPanOf(captureTarget || press.downTarget);
+        const touchPan = press.touchPan;
+        const allowed = axis === 'x' ? touchPan.x : touchPan.y;
+        if (allowed) {
+          press.lastX = x;
+          press.lastY = y;
+          return cancelTouchPressForScroll(pointerId, press, captureTarget, x, y, norm);
+        }
+      }
+    }
     const target = captureTarget || (hit ? hit.target : rootElement());
     const hoverTarget = hoverTargetFor(captureTarget, hit);
     if (pointerType === 'touch') {
@@ -2321,6 +2711,13 @@ export function createAirInputBridge(options = {}) {
     const captureTarget = effectiveCaptureTarget(pointerId, {
       x, y, pointerType, timeStamp: norm.timeStamp,
     });
+    // M887：手势已接管取消的残留抬起——按压已删除，不再派发 pointerup，
+    // 仅清理残留标记并计入 pointerup 口径。
+    if (state.touchScrollCancelled.has(pointerId)) {
+      state.touchScrollCancelled.delete(pointerId);
+      stats.pointerup += 1;
+      return false;
+    }
     const target = captureTarget || (hit ? hit.target : rootElement());
     const button = press ? press.button : (pointerType === 'touch' ? 0 : norm.button);
     const buttons = norm.buttons !== null ? norm.buttons : 0;
@@ -2410,6 +2807,13 @@ export function createAirInputBridge(options = {}) {
     const captureTarget = effectiveCaptureTarget(pointerId, {
       x, y, pointerType, timeStamp: norm.timeStamp,
     });
+    // M887：手势已接管取消的残留序列吞掉（pointercancel 已在手势取消时派发过，
+    // 不再重复派发；清理残留标记）。
+    if (state.touchScrollCancelled.has(pointerId)) {
+      state.touchScrollCancelled.delete(pointerId);
+      stats.pointercancel += 1;
+      return false;
+    }
     let target = captureTarget;
     if (!target && press && connectedToDoc(press.downTarget)) target = press.downTarget;
     if (!target) target = hit ? hit.target : rootElement();
@@ -2492,6 +2896,7 @@ export function createAirInputBridge(options = {}) {
       compatSuppressed: false,
       ctxMenuDelivered: false,
       ctxMenuUnmatchedExplicit: null,
+      touchPan: null,
     };
     state.presses.set(key, press);
     mouseHoverChain = hit ? elementChainOf(hit.target) : [];
@@ -2735,6 +3140,11 @@ export function createAirInputBridge(options = {}) {
     if (norm.pointerIdRaw !== null) init.pointerId = norm.pointerIdRaw;
     const ev = buildEvent('wheel', init);
     dispatchEventSafe(target, ev);
+    // M887：默认滚动链——未被阻止的 wheel 按滚动链语义消费到可滚动祖先，
+    // overscroll-behavior 在可滚动容器处截断传播（见 applyWheelScrollChain）。
+    if (!ev.defaultPrevented && defaultScrollEnabled) {
+      if (applyWheelScrollChain(target, norm)) stats.wheelScrolled += 1;
+    }
     stats.wheel += 1;
     recordLastEvent('wheel', { x, y, timeStamp: norm.timeStamp });
     return !ev.defaultPrevented;
@@ -3038,6 +3448,8 @@ export function createAirInputBridge(options = {}) {
     touchHoverOrder.length = 0;
     state.presses.clear();
     state.implicitSuppressed.clear();
+    // M887：断开/销毁清理手势取消残留标记（序列随瞬态一并结束）。
+    state.touchScrollCancelled.clear();
     state.pointerTypes.clear();
     state.duplicateMouse.clear();
     state.lastClick = null;

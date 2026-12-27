@@ -1,4 +1,13 @@
 import { setOffset, getOffset, canUseG0, relativeRect } from '../runtime/geometry.mjs';
+import {
+  OVERSCROLL_BEHAVIORS,
+  normalizeOverscrollBehavior,
+  parseOverscrollBehavior,
+} from './overscroll-chain.mjs';
+import {
+  scrollChildIntoViewForModel,
+  scrollIntoViewRectForModel,
+} from './scroll-into-view.mjs';
 
 // Scroll container model + subtree origin table for pure G0 origin panning.
 //
@@ -62,9 +71,22 @@ import { setOffset, getOffset, canUseG0, relativeRect } from '../runtime/geometr
 //   registered the clamp is skipped, reducing to the Phase-A one-sided max() exactly.
 // - setScroll() results freeze originShift/items on first read (memoized snapshot of the write
 //   moment), so a retained result stays consistent with its originDeltaX/Y across later scrolls.
+// - Overscroll behavior (M902, CSS Overscroll Behavior 1): overscrollBehaviorX/Y each accept
+//   auto/chain/contain/none (initial auto). distributeScrollDelta() walks a chain
+//   innermost-first: each scroller consumes what its bounds allow, and the leftover propagates
+//   to the parent only under auto/chain — contain/none swallow it (auto/contain additionally
+//   report the overscroll affordance as `bounce`). whoChainsTo() names the per-axis parent
+//   that would receive overflow from this scroller (null when propagation is contained).
+// - scrollIntoView alignment (M902, CSSOM View): scrollChildIntoView()/scrollIntoViewRect()
+//   compute the per-axis target offset for block/inline start/center/end/nearest against the
+//   registered child's content-local box (or an explicit content-local rect), clamp to
+//   [0, maxScroll], and apply via setScroll only when the target differs. Nearest never moves
+//   an already fully visible target; a target larger than the visible area aligns the edge
+//   nearest the visible window.
 
 export const OVERFLOW_MODES = Object.freeze(['auto', 'scroll', 'visible', 'hidden']);
 export const SCROLL_BEHAVIORS = Object.freeze(['auto', 'smooth']);
+export { OVERSCROLL_BEHAVIORS };
 
 function isFiniteNumber(value) {
   return typeof value === 'number' && Number.isFinite(value);
@@ -258,6 +280,15 @@ export class ScrollModel {
 
     this._overflowX = validateOverflow(options.overflowX, 'overflowX');
     this._overflowY = validateOverflow(options.overflowY, 'overflowY');
+    // Overscroll shorthand (one/two keywords) seeds both axes; per-axis options override it.
+    const overscrollShorthand = parseOverscrollBehavior(options.overscrollBehavior);
+    this._overscrollBehaviorX = options.overscrollBehaviorX !== undefined
+      ? normalizeOverscrollBehavior(options.overscrollBehaviorX, 'overscrollBehaviorX')
+      : overscrollShorthand.x;
+    this._overscrollBehaviorY = options.overscrollBehaviorY !== undefined
+      ? normalizeOverscrollBehavior(options.overscrollBehaviorY, 'overscrollBehaviorY')
+      : overscrollShorthand.y;
+    this._parentScroller = options.parentScroller !== undefined ? options.parentScroller : null;
     this._scrollBehavior = validateScrollBehavior(options.scrollBehavior);
     this._scrollLeft = 0;
     this._scrollTop = 0;
@@ -344,6 +375,84 @@ export class ScrollModel {
 
   set scrollBehavior(value) {
     this._scrollBehavior = validateScrollBehavior(value);
+  }
+
+  get overscrollBehaviorX() {
+    return this._overscrollBehaviorX;
+  }
+
+  set overscrollBehaviorX(value) {
+    this._overscrollBehaviorX = normalizeOverscrollBehavior(value, 'overscrollBehaviorX');
+  }
+
+  get overscrollBehaviorY() {
+    return this._overscrollBehaviorY;
+  }
+
+  set overscrollBehaviorY(value) {
+    this._overscrollBehaviorY = normalizeOverscrollBehavior(value, 'overscrollBehaviorY');
+  }
+
+  get overscrollBehavior() {
+    return this._overscrollBehaviorX === this._overscrollBehaviorY
+      ? this._overscrollBehaviorX
+      : `${this._overscrollBehaviorX} ${this._overscrollBehaviorY}`;
+  }
+
+  set overscrollBehavior(value) {
+    // Atomic: parseOverscrollBehavior throws before either axis is assigned.
+    const parsed = parseOverscrollBehavior(value);
+    this._overscrollBehaviorX = parsed.x;
+    this._overscrollBehaviorY = parsed.y;
+  }
+
+  setOverscrollBehavior(overscrollBehaviorX, overscrollBehaviorY) {
+    // Validate both axes before assigning either (same atomicity as setOverflow).
+    const nextX = overscrollBehaviorX !== undefined
+      ? normalizeOverscrollBehavior(overscrollBehaviorX, 'overscrollBehaviorX')
+      : this._overscrollBehaviorX;
+    const nextY = overscrollBehaviorY !== undefined
+      ? normalizeOverscrollBehavior(overscrollBehaviorY, 'overscrollBehaviorY')
+      : this._overscrollBehaviorY;
+    this._overscrollBehaviorX = nextX;
+    this._overscrollBehaviorY = nextY;
+    return this.overscrollBehavior;
+  }
+
+  get parentScroller() {
+    return this._parentScroller;
+  }
+
+  set parentScroller(value) {
+    this._parentScroller = value === undefined ? null : value;
+  }
+
+  setParentScroller(parentScroller) {
+    this._parentScroller = parentScroller === undefined ? null : parentScroller;
+    return this._parentScroller;
+  }
+
+  // Per-axis parent that would receive this scroller's overflow delta: the registered parent
+  // when this axis chains (auto/chain), otherwise null. A parent that is this model itself
+  // (a cycle) never receives its own overflow.
+  whoChainsTo(axis) {
+    const isX = axis === 'x' || axis === 'horizontal';
+    if (axis !== 'x' && axis !== 'y' && axis !== 'horizontal' && axis !== 'vertical') {
+      throw new RangeError(`whoChainsTo: expected 'x' or 'y', got ${String(axis)}`);
+    }
+    const mode = isX ? this._overscrollBehaviorX : this._overscrollBehaviorY;
+    if (mode !== 'auto' && mode !== 'chain') return null;
+    const parent = this._parentScroller;
+    if (!parent || parent === this) return null;
+    return parent;
+  }
+
+  scrollChildIntoView(childKey, options) {
+    return scrollChildIntoViewForModel(this, childKey, options);
+  }
+
+  scrollIntoViewRect(targetRect, options) {
+    return scrollIntoViewRectForModel(this, targetRect, options);
   }
 
   get clientWidth() {

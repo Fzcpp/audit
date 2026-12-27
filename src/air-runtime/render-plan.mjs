@@ -163,9 +163,27 @@
  *     in layout space converted to screen px: underline below the baseline (ascent = 0.8 of the glyph
  *     line height, auto offset 0.1em), overline at the top of the em box, line-through at the x-height
  *     center; auto thickness is max(1px, 5% of font size). `double` paints two bars, `dotted` / `dashed`
- *     paint segmented bars, `wavy` paints a solid bar (wave tessellation is a renderer refinement),
+ *     paint segmented bars, `wavy` paints a basic zigzag band (alternating half-wavelength bars
+ *     offset by one thickness; wave tessellation is a renderer refinement),
  *     and `blink` paints nothing. `plan.textDecorations` mirrors `{ nodeId, itemIndex, line, style,
  *     rect, color, thickness }` per bar; `createDrawRenderPlan` remaps its indices like `textRuns`.
+ *   - `::selection` (M871): normalized record `{ backgroundColor, color }` (`normalizeSelectionStyle`)
+ *     from a `selectionStyle` / `'::selection'` style or box-extras declaration (CSS declaration
+ *     string or record; the element's own `color`/`backgroundColor` never count). Selected glyphs
+ *     arrive via provider metadata — per-glyph `selected` flags (`selected` / `isSelected` /
+ *     scalar `selection: true`, any declared flag wins per run) or a run/node range —
+ *     `selectionRange` / `selectedRange` `[start, end)` or a range-valued `selection`
+ *     (treated purely as a range, never as a whole-run selection; code-point indices over
+ *     the run's glyphs). The `{ lines }` layout-result path carries per-glyph flags verbatim
+ *     and re-bases each line's range onto the flattened glyph list. Before a run's glyphs, consecutive
+ *     selected glyphs on one baseline emit BOX items (role `'selection'`, metadata
+ *     `selectionStyle`) in screen px colored by the declared record (nearest ancestor wins, mirroring
+ *     text-stroke) or the platform default highlight `[0.2, 0.45, 0.85, 0.45]` when none is declared;
+ *     a declared `color` also recolors the selected glyph fill (a solid text-fill/gradient fill still
+ *     wins). Selected glyph items carry `selected: true`. `plan.selectionHighlights` mirrors
+ *     `{ nodeId, itemIndex, rect, color, backgroundColor, foregroundColor? }` per box (plus `pseudo` for
+ *     pseudo content); `createDrawRenderPlan` remaps its indices like `textDecorations`. No selection
+ *     metadata keeps plans byte-identical apart from the empty mirror.
  *   - `transformOrigin` (M712): the resolver token object `{x, y, z}` (plus pixel/array forms) is validated by
  *     `normalizeTransformOriginRecord` into a cloned token carried on every normalized style; element/pseudo
  *     items expose it verbatim and `renderPlanItemToInstanceFields` resolves it against the item rect into
@@ -944,6 +962,10 @@ function defaultNormalizedStyle() {
     // box-extras fields (the 80-word StyleRecord has no slot for either).
     textOverflow: null,
     textDecoration: null,
+    // M871: `::selection` declaration ({ backgroundColor, color } | null); null =
+    // no declared selection style — selected glyphs then still paint the
+    // platform default highlight (see DEFAULT_SELECTION_STYLE).
+    selectionStyle: null,
     // M712: transform-origin token (resolver `{x, y, z}` or pixel/array form); null = absent, items
     // then pack with the legacy zero origin slots.
     transformOrigin: null,
@@ -983,8 +1005,10 @@ function normalizeStyleRecord(record, sideTables, extras) {
     textStroke: null,
     // M850: extras carry no textOverflow/textDecoration slots in the contract; read raw (like
     // textGradient) so plain-style/extras producers can still declare them.
+    // M871: same raw read for the `::selection` declaration.
     textOverflow: null,
     textDecoration: null,
+    selectionStyle: null,
     transformOrigin: null,
   }, extras);
   return {
@@ -1040,8 +1064,10 @@ function normalizeStyleRecord(record, sideTables, extras) {
     textStroke: boxFields.textStroke,
     // M850: a StyleRecord has no text-overflow / text-decoration slot; explicit style
     // fields and box extras still supply both (merged raw, extras-supplied values).
+    // M871: same for the `::selection` declaration.
     textOverflow: boxFields.textOverflow,
     textDecoration: boxFields.textDecoration,
+    selectionStyle: boxFields.selectionStyle,
     transformOrigin: boxFields.transformOrigin,
     paddingWidths: [
       Math.max(0, finiteOr(f(STYLE_U32.PT), 0)),
@@ -1697,11 +1723,18 @@ export function normalizeTextDecoration(raw, options = {}) {
       if (Array.isArray(raw.lines) && raw.lines.length > 0) {
         for (const entry of raw.lines) addLineToken(entry);
         if (linesFound.size === 0 && raw.line !== undefined) addLineToken(raw.line);
-        if (typeof raw.style === 'string' && TEXT_DECORATION_STYLES.includes(raw.style.trim().toLowerCase())) {
-          style = raw.style.trim().toLowerCase();
+        // M871: preset records may carry the bare `style`/`textDecorationStyle`
+        // spelling or a kebab `text-decoration-style` key; longhand spellings win
+        // over the bare preset field when both ride along, and the thickness/color
+        // longhands get the same treatment below.
+        const presetStyle = raw.textDecorationStyle !== undefined ? raw.textDecorationStyle
+          : (raw['text-decoration-style'] !== undefined ? raw['text-decoration-style'] : raw.style);
+        if (typeof presetStyle === 'string' && TEXT_DECORATION_STYLES.includes(presetStyle.trim().toLowerCase())) {
+          style = presetStyle.trim().toLowerCase();
           styleSeen = true;
         }
-        const presetColor = raw.color !== undefined ? raw.color : raw.textDecorationColor;
+        const presetColor = raw.color !== undefined ? raw.color
+          : (raw.textDecorationColor !== undefined ? raw.textDecorationColor : raw['text-decoration-color']);
         if (presetColor !== null && presetColor !== undefined) {
           if (typeof presetColor === 'string') {
             const parsedColor = parseDecorationColorToken(presetColor, currentColor);
@@ -1711,10 +1744,14 @@ export function normalizeTextDecoration(raw, options = {}) {
             if (normalizedColor) color = normalizedColor;
           }
         }
-        if (typeof raw.thickness === 'number' && Number.isFinite(raw.thickness)) thickness = Math.max(0, raw.thickness);
-        else if (typeof raw.thickness === 'string') thickness = parseDecorationLengthToken(raw.thickness, fontSize, rootFontSize);
-        if (typeof raw.offset === 'number' && Number.isFinite(raw.offset)) offset = Math.max(0, raw.offset);
-        else if (typeof raw.offset === 'string') offset = parseDecorationLengthToken(raw.offset, fontSize, rootFontSize);
+        const presetThickness = raw.textDecorationThickness !== undefined ? raw.textDecorationThickness
+          : (raw['text-decoration-thickness'] !== undefined ? raw['text-decoration-thickness'] : raw.thickness);
+        if (typeof presetThickness === 'number' && Number.isFinite(presetThickness)) thickness = Math.max(0, presetThickness);
+        else if (typeof presetThickness === 'string') thickness = parseDecorationLengthToken(presetThickness, fontSize, rootFontSize);
+        const presetOffset = raw.textUnderlineOffset !== undefined ? raw.textUnderlineOffset
+          : (raw['text-underline-offset'] !== undefined ? raw['text-underline-offset'] : raw.offset);
+        if (typeof presetOffset === 'number' && Number.isFinite(presetOffset)) offset = Math.max(0, presetOffset);
+        else if (typeof presetOffset === 'string') offset = parseDecorationLengthToken(presetOffset, fontSize, rootFontSize);
       } else {
         const shorthand = raw.textDecoration !== undefined ? raw.textDecoration
           : (raw['text-decoration'] !== undefined ? raw['text-decoration'] : undefined);
@@ -1731,6 +1768,10 @@ export function normalizeTextDecoration(raw, options = {}) {
         if (typeof styleValue === 'string' && TEXT_DECORATION_STYLES.includes(styleValue.trim().toLowerCase())) {
           style = styleValue.trim().toLowerCase();
           styleSeen = true;
+        } else if (styleValue === undefined && typeof raw.style === 'string' && TEXT_DECORATION_STYLES.includes(raw.style.trim().toLowerCase())) {
+          // M871: bare `style` spelling on a longhand source (glyph/run records).
+          style = raw.style.trim().toLowerCase();
+          styleSeen = true;
         }
         const colorValue = raw.textDecorationColor !== undefined ? raw.textDecorationColor
           : (raw['text-decoration-color'] !== undefined ? raw['text-decoration-color'] : undefined);
@@ -1744,13 +1785,13 @@ export function normalizeTextDecoration(raw, options = {}) {
           }
         }
         const thicknessValue = raw.textDecorationThickness !== undefined ? raw.textDecorationThickness
-          : (raw['text-decoration-thickness'] !== undefined ? raw['text-decoration-thickness'] : undefined);
+          : (raw['text-decoration-thickness'] !== undefined ? raw['text-decoration-thickness'] : raw.thickness);
         if (thicknessValue !== undefined && thicknessValue !== null) {
           const parsedLength = parseDecorationLengthToken(thicknessValue, fontSize, rootFontSize);
           if (parsedLength !== null) thickness = parsedLength;
         }
         const offsetValue = raw.textUnderlineOffset !== undefined ? raw.textUnderlineOffset
-          : (raw['text-underline-offset'] !== undefined ? raw['text-underline-offset'] : undefined);
+          : (raw['text-underline-offset'] !== undefined ? raw['text-underline-offset'] : raw.offset);
         if (offsetValue !== undefined && offsetValue !== null) {
           const parsedLength = parseDecorationLengthToken(offsetValue, fontSize, rootFontSize);
           if (parsedLength !== null) offset = parsedLength;
@@ -1799,6 +1840,297 @@ function cloneTextDecoration(record) {
     thickness: typeof record.thickness === 'number' && Number.isFinite(record.thickness) ? record.thickness : null,
     offset: typeof record.offset === 'number' && Number.isFinite(record.offset) ? record.offset : null,
   };
+}
+
+// M871: `::selection` style record `{ backgroundColor, color }` (either channel
+// may be null = undeclared). Platform defaults paint a semi-opaque highlight
+// behind selected glyphs; a declared `color` also recolors the glyph fill.
+const DEFAULT_SELECTION_STYLE = Object.freeze({
+  backgroundColor: Object.freeze([0.2, 0.45, 0.85, 0.45]),
+  color: null,
+});
+
+function selectionColorValue(value, currentColor) {
+  try {
+    if (value === undefined || value === null) return null;
+    if (typeof value === 'string') {
+      const parsed = parseDecorationColorToken(value, currentColor);
+      return parsed === undefined ? null : parsed;
+    }
+    return normalizeColor4(value, null);
+  } catch (_e) {
+    return null;
+  }
+}
+
+function cloneSelectionStyle(record) {
+  if (!record || typeof record !== 'object' || Array.isArray(record) || ArrayBuffer.isView(record)) return null;
+  try {
+    const backgroundColor = record.backgroundColor !== undefined
+      ? selectionColorValue(record.backgroundColor, null)
+      : null;
+    const color = record.color !== undefined ? selectionColorValue(record.color, null) : null;
+    if (!backgroundColor && !color) return null;
+    return { backgroundColor, color };
+  } catch (_e) {
+    return null;
+  }
+}
+
+/**
+ * Pure (M871): normalize a `::selection` declaration into
+ * `{ backgroundColor, color }` (RGBA arrays or null per channel). Accepts a
+ * declaration string (`background-color: …; color: …`, last valid wins, also
+ * the `background` shorthand), a declaration record
+ * (`{ backgroundColor | 'background-color' | background, color, … }`), or a
+ * wrapper carrying `selectionStyle` / `'::selection'` / `selection`. Colors
+ * accept CSS strings (via the decoration color parser, `currentColor`
+ * resolved through `options.currentColor`) and array/object RGBA forms.
+ * Returns null when neither channel declares a usable color; never throws
+ * on hostile getters.
+ */
+export function normalizeSelectionStyle(raw, options = {}) {
+  const opts = options && typeof options === 'object' ? options : {};
+  const currentColor = Array.isArray(opts.currentColor) ? opts.currentColor : null;
+  try {
+    if (raw === null || raw === undefined) return null;
+    if (typeof raw === 'string') {
+      const text = raw.trim();
+      if (!text) return null;
+      let backgroundColor = null;
+      let color = null;
+      let found = false;
+      for (const decl of text.split(';')) {
+        const idx = decl.indexOf(':');
+        if (idx < 0) continue;
+        const prop = decl.slice(0, idx).trim().toLowerCase();
+        const value = decl.slice(idx + 1).trim().replace(/\s*!important\s*$/i, '').trim();
+        if (!value) continue;
+        if (prop === 'background-color' || prop === 'background') {
+          const parsed = selectionColorValue(value, currentColor);
+          if (parsed) { backgroundColor = parsed; found = true; }
+        } else if (prop === 'color') {
+          const parsed = selectionColorValue(value, currentColor);
+          if (parsed) { color = parsed; found = true; }
+        }
+      }
+      return found ? { backgroundColor, color } : null;
+    }
+    if (typeof raw !== 'object' || Array.isArray(raw) || ArrayBuffer.isView(raw)) return null;
+    for (const key of ['selectionStyle', '::selection', '::Selection', 'selection']) {
+      let inner;
+      try { inner = raw[key]; } catch (_e) { continue; }
+      if (inner === undefined || inner === null || inner === raw) continue;
+      if (typeof inner !== 'string' && (typeof inner !== 'object' || Array.isArray(inner))) continue;
+      const nested = normalizeSelectionStyle(inner, { currentColor });
+      if (nested) return nested;
+    }
+    const backgroundColor = selectionColorValue(firstDefinedValue([
+      raw.backgroundColor, raw['background-color'], raw.background,
+      raw.selectionBackgroundColor, raw.selectionBgColor, raw.selectionBackground,
+    ]), currentColor);
+    const color = selectionColorValue(firstDefinedValue([
+      raw.color, raw.selectionColor, raw.foregroundColor,
+    ]), currentColor);
+    if (!backgroundColor && !color) return null;
+    return { backgroundColor, color };
+  } catch (_e) {
+    return null;
+  }
+}
+
+// M871: explicit selection channels on a style/extras source. Plain
+// `backgroundColor`/`color` fields are the element's own paint and never count
+// as a `::selection` declaration here; only `selectionStyle` / `'::selection'`
+// records and the flat `selectionBackground*` / `selectionColor` spellings do.
+function selectionStyleFromFields(source, currentColor) {
+  if (!source || typeof source !== 'object') return null;
+  try {
+    for (const key of ['selectionStyle', '::selection', '::Selection']) {
+      let inner;
+      try { inner = source[key]; } catch (_e) { continue; }
+      if (inner === undefined || inner === null || inner === source) continue;
+      const nested = normalizeSelectionStyle(inner, { currentColor });
+      if (nested) return nested;
+    }
+    const backgroundColor = selectionColorValue(firstDefinedValue([
+      source.selectionBackgroundColor, source.selectionBgColor, source.selectionBackground,
+    ]), currentColor);
+    const color = selectionColorValue(source.selectionColor, currentColor);
+    if (!backgroundColor && !color) return null;
+    return { backgroundColor, color };
+  } catch (_e) {
+    return null;
+  }
+}
+
+// M871: resolve which of `raw`'s glyphs are selected. `raw.selection` carries
+// two different meanings, split first: a range array/object (`selectionRangeFromValue`
+// parses it) is a *range*, never a whole-run/per-glyph truth flag — otherwise a
+// run with `selection: [1, 3]` would select the whole run; only a scalar
+// `selection` (`true`/`false`/`'true'`/`'false'`) is a declared flag. Used
+// at glyph level, run level and node level uniformly.
+//    `flag`: declared scalar flag from host metadata (`selected` / `isSelected`
+//      / `inSelection` / `highlighted` / `selectionActive` booleans or strings,
+//      a scalar `selection`, or a `state: 'selected'` marker): `true`/`false`
+//      when declared, `undefined` otherwise.
+//    `range`: normalized `{ start, end }` code-point range from any of
+//      `selectionRange` / `selectedRange` / `selection`, or `null`.
+function selectionInfoOf(raw) {
+  let flag = undefined;
+  let range = null;
+  try {
+    if (!raw || typeof raw !== 'object') return { flag, range };
+    for (const key of ['selected', 'isSelected', 'inSelection', 'highlighted', 'selectionActive']) {
+      const value = raw[key];
+      if (value === undefined || value === null) continue;
+      if (value === true) { flag = true; break; }
+      if (value === false) { flag = false; break; }
+      if (typeof value === 'string') {
+        const t = value.trim().toLowerCase();
+        if (t === 'true') { flag = true; break; }
+        if (t === 'false') { flag = false; break; }
+      }
+    }
+    range = selectionRangeFromValue(raw.selectionRange ?? raw.selectedRange ?? raw.selection);
+    if (flag === undefined) {
+      const sel = raw.selection;
+      if (sel === true) flag = true;
+      else if (sel === false) flag = false;
+      else if (typeof sel === 'string') {
+        const t = sel.trim().toLowerCase();
+        if (t === 'true') flag = true;
+        else if (t === 'false') flag = false;
+      }
+      if (flag === undefined && raw.state === 'selected') flag = true;
+    }
+    return { flag, range };
+  } catch (_e) {
+    return { flag, range };
+  }
+}
+
+function selectionFlagValue(raw) {
+  return selectionInfoOf(raw).flag;
+}
+
+function selectionRangeEndpoint(value) {
+  if (typeof value === 'number') return Number.isFinite(value) ? Math.trunc(value) : null;
+  if (typeof value === 'string') {
+    const n = Number(value.trim());
+    return Number.isFinite(n) ? Math.trunc(n) : null;
+  }
+  if (value && typeof value === 'object') {
+    const inner = value.offset !== undefined ? value.offset
+      : (value.index !== undefined ? value.index : value.position);
+    return selectionRangeEndpoint(inner);
+  }
+  return null;
+}
+
+// M871: normalize a host selection range (`[start, end]`, `{ start, end }`,
+// `{ startOffset, endOffset }`, `{ from, to }`, …) into `{ start, end }`
+// code-point indices over a run's glyphs. Backward ranges swap; empty,
+// negative-start or unparseable ranges return null.
+function selectionRangeFromValue(value) {
+  try {
+    if (!value || typeof value !== 'object') return null;
+    let startRaw;
+    let endRaw;
+    if (Array.isArray(value) || ArrayBuffer.isView(value)) {
+      if (value.length < 2) return null;
+      startRaw = value[0];
+      endRaw = value[1];
+    } else {
+      startRaw = firstDefinedValue([value.startOffset, value.start, value.from, value.begin, value.offsetStart]);
+      endRaw = firstDefinedValue([value.endOffset, value.end, value.to, value.offsetEnd]);
+      if (startRaw === undefined || endRaw === undefined) return null;
+    }
+    let start = selectionRangeEndpoint(startRaw);
+    let end = selectionRangeEndpoint(endRaw);
+    if (start === null || end === null || start < 0 || end < 0) return null;
+    if (end < start) { const swap = start; start = end; end = swap; }
+    if (!(end > start)) return null;
+    return { start, end };
+  } catch (_e) {
+    return null;
+  }
+}
+
+// M871: resolve which of a run's glyphs are selected. Explicit per-glyph flags
+// (from `normalizeGlyph`'s `selection` stamp when present) win outright
+// (unflagged glyphs are unselected); otherwise the run-level range, otherwise
+// the node's range, otherwise a scalar `selection: true`, otherwise nothing.
+// A range-valued `selection` (array/range record) on the run or node is
+// applied purely as that range — never as a whole-run selection. No host
+// selection metadata at all keeps plans byte-identical (no highlight items).
+function selectionFlagsForRun(run, node) {
+  const glyphs = run && Array.isArray(run.glyphs) ? run.glyphs : [];
+  let anyFlag = false;
+  const flags = glyphs.map((glyph) => {
+    const flag = selectionFlagValue(glyph);
+    if (flag !== undefined) anyFlag = true;
+    return flag === true;
+  });
+  if (anyFlag) return flags;
+  let range = null;
+  let wholeRun = false;
+  try {
+    const runInfo = selectionInfoOf(run);
+    const runRanges = [];
+    if (runInfo.range) runRanges.push(runInfo.range);
+    if (run && Array.isArray(run.selectionRanges)) {
+      for (const entry of run.selectionRanges) {
+        const parsed = selectionRangeFromValue(entry);
+        if (parsed) runRanges.push(parsed);
+      }
+    }
+    if (runRanges.length > 0) {
+      const flags = glyphs.map(() => false);
+      for (const one of runRanges) {
+        for (let i = Math.max(0, one.start); i < Math.min(one.end, glyphs.length); i++) flags[i] = true;
+      }
+      return flags;
+    }
+    if (runInfo.flag === true) wholeRun = true;
+    else {
+      const nodeInfo = selectionInfoOf(node);
+      if (nodeInfo.range) range = nodeInfo.range;
+      else if (nodeInfo.flag === true) wholeRun = true;
+    }
+  } catch (_e) {
+    range = null;
+    wholeRun = false;
+  }
+  if (wholeRun) return glyphs.map(() => true);
+  if (!range) return glyphs.map(() => false);
+  return glyphs.map((_, i) => i >= range.start && i < range.end);
+}
+
+// M871: merge consecutive selected glyphs into layout-space highlight segments
+// (same baseline row only), mirroring the decoration bar segmentation.
+function selectionSegmentsForRun(run, flags) {
+  const glyphs = run && Array.isArray(run.glyphs) ? run.glyphs : [];
+  const segments = [];
+  glyphs.forEach((glyph, i) => {
+    if (!flags || !flags[i]) return;
+    const last = segments.length > 0 ? segments[segments.length - 1] : null;
+    if (last && last.end === i - 1
+      && Math.abs(last.rect.y - glyph.rect.y) <= TEXT_PAINT_EPS
+      && Math.abs(last.rect.h - glyph.rect.h) <= TEXT_PAINT_EPS) {
+      const maxX = Math.max(last.rect.x + last.rect.w, glyph.rect.x + glyph.rect.w);
+      last.rect.x = Math.min(last.rect.x, glyph.rect.x);
+      last.rect.w = maxX - last.rect.x;
+      last.end = i;
+    } else {
+      segments.push({
+        rect: { x: glyph.rect.x, y: glyph.rect.y, w: glyph.rect.w, h: glyph.rect.h },
+        start: i,
+        end: i,
+      });
+    }
+  });
+  return segments;
 }
 
 // M850: allow soft wrapping per CSS Text 3 §5.2 (ellipsis only applies to nowrap
@@ -3677,6 +4009,16 @@ function mergeBoxExtrasFields(explicit, extras) {
       textDecoration = null;
     }
   }
+  // M871: `::selection` declaration rides the same explicit > extras merge
+  // (read raw from extras — the normalized extras record has no slot for it).
+  let selectionStyle = explicit.selectionStyle !== undefined ? explicit.selectionStyle : null;
+  if (selectionStyle === null && extras && typeof extras === 'object' && !Array.isArray(extras)) {
+    try {
+      selectionStyle = selectionStyleFromFields(extras, null);
+    } catch (_selectionError) {
+      selectionStyle = null;
+    }
+  }
   return {
     objectFit,
     objectPosition,
@@ -3696,6 +4038,7 @@ function mergeBoxExtrasFields(explicit, extras) {
     textStroke: textStroke ? { width: textStroke.width, color: textStroke.color.slice() } : null,
     textOverflow,
     textDecoration: textDecoration ? cloneTextDecoration(textDecoration) : null,
+    selectionStyle: selectionStyle ? cloneSelectionStyle(selectionStyle) : null,
     transformOrigin: transformOrigin ? { ...transformOrigin } : null,
   };
 }
@@ -3729,6 +4072,15 @@ function explicitBoxFieldsFromStyle(s) {
       DEFAULT_ROOT_FONT_SIZE,
       normalizeColor4(s.color !== undefined ? s.color : s.textColor, DEFAULT_COLOR),
     ),
+    // M871: explicit `::selection` declaration (selectionStyle record / CSS string);
+    // the style's own `color`/`backgroundColor` fields never count here.
+    selectionStyle: (() => {
+      try {
+        return selectionStyleFromFields(s, normalizeColor4(s.color !== undefined ? s.color : s.textColor, DEFAULT_COLOR));
+      } catch (_selectionError) {
+        return null;
+      }
+    })(),
     // M712: explicit style origin (all producer forms) wins over the box-extras token in the merge.
     transformOrigin: normalizeTransformOriginRecord(
       s.transformOrigin !== undefined ? s.transformOrigin
@@ -3760,6 +4112,7 @@ export function normalizeStyle(raw, sideTables, extras) {
       textStroke: null,
       textOverflow: null,
       textDecoration: null,
+      selectionStyle: null,
       transformOrigin: null,
     }, extras);
     return { ...base, ...fields };
@@ -3891,6 +4244,7 @@ export function normalizeStyle(raw, sideTables, extras) {
     textStroke: boxFields.textStroke,
     textOverflow: boxFields.textOverflow,
     textDecoration: boxFields.textDecoration,
+    selectionStyle: boxFields.selectionStyle,
     transformOrigin: boxFields.transformOrigin,
     paddingWidths: normalizeSides4(
       s.paddingWidths !== undefined ? s.paddingWidths
@@ -5221,8 +5575,9 @@ function truncateRunGlyphs(run, rightEdge) {
 }
 
 // M850: decoration geometry for one run. Returns layout-space bars
-// `{ rect: {x,y,w,h}, line, style, thickness }` (blink paints nothing, wavy paints one
-// solid bar — wave tessellation is a renderer refinement). The baseline sits at 80% of the
+// `{ rect: {x,y,w,h}, line, style, thickness }` (blink paints nothing; wavy
+// paints a basic zigzag band of alternating half-wavelength bars offset by
+// one thickness — wave tessellation is a renderer refinement). The baseline sits at 80% of the
 // glyph line height (the runtime metrics ascent/descent split); auto thickness is
 // max(1px, 5% of font size) and the auto underline offset is 0.1em below the baseline.
 function textDecorationBars(record, glyphs, fontSize) {
@@ -5277,6 +5632,18 @@ function textDecorationBars(record, glyphs, fontSize) {
       } else if (styleName === 'double') {
         pushBar(line, seg.x0, seg.y, width);
         pushBar(line, seg.x0, seg.y + thickness * 2, width);
+      } else if (styleName === 'wavy') {
+        // M871: basic wavy band — per-wavelength segments alternate a small
+        // vertical step (thickness) so the BOX bars zigzag around the line
+        // axis instead of one flat solid bar. The wavelength scales with the
+        // font size (1em), clamped to at least the bar thickness.
+        const wavelength = Math.max(sizePx, thickness);
+        const half = wavelength / 2;
+        let segIndex = 0;
+        for (let x = seg.x0; x < seg.x1 - 1e-9; x += half, segIndex += 1) {
+          const row = segIndex % 2 === 0 ? seg.y : seg.y + thickness;
+          pushBar(line, x, row, Math.min(half, seg.x1 - x));
+        }
       } else {
         pushBar(line, seg.x0, seg.y, width);
       }
@@ -5427,6 +5794,14 @@ function textDecorationSourceValue(raw) {
   return undefined;
 }
 
+function selectionFlagOf(raw) {
+  // M871: carry the declared selected flag onto the normalized glyph so the
+  // text paint can split runs into highlight segments; undefined = undeclared.
+  // A range-shaped `selection` (array/range record) yields no flag here — it
+  // is applied as a run/node range, never as a per-glyph truth.
+  return selectionFlagValue(raw);
+}
+
 function normalizeGlyph(raw) {
   if (!raw || typeof raw !== 'object') return null;
   let rect = normalizeRect(raw.rect);
@@ -5453,6 +5828,8 @@ function normalizeGlyph(raw) {
     // M850: raw decoration declaration (shorthand/record/longhand fields), resolved at
     // paint time against the effective font size; undefined = not declared on this glyph.
     textDecoration: textDecorationSourceValue(raw),
+    // M871: declared selected flag (undefined when the glyph declares nothing).
+    selection: selectionFlagOf(raw),
   };
 }
 
@@ -5504,11 +5881,21 @@ function textRunsFromLayoutLines(node, raw, fallbackRect) {
   const rawPageRef = firstDefinedValue([raw.textureRef, raw.page, raw.atlasPage, raw.texPage, raw.pageIndex]);
   const glyphs = [];
   let unpaintable = 0;
+  // M871: collect every line's selection declaration so it survives the
+  // flattening into the single returned run: per-glyph flags ride on the
+  // normalized glyphs verbatim (see below), while a line-level range is
+  // re-based by the number of *surviving* glyphs already flattened (the
+  // range indices count paintable glyphs of that line, preceding lines in
+  // flattened order) and later lines' ranges are shifted forward likewise.
+  const lineRanges = [];
   for (const line of lines) {
     if (!line || typeof line !== 'object' || !Array.isArray(line.glyphs)) continue;
     const lineY = finiteOr(line.y, finiteOr(line.lineTop, 0));
     const lineHeight = Math.max(0, finiteOr(line.height, boxHeight));
     const linePageRef = firstDefinedValue([line.textureRef, line.page, line.atlasPage, line.texPage, line.pageIndex, rawPageRef]);
+    const lineSelection = selectionRangeFromValue(line.selectionRange ?? line.selectedRange ?? line.selection);
+    const lineBase = glyphs.length;
+    let lineSurvivors = 0;
     for (const g of line.glyphs) {
       if (!g || typeof g !== 'object') continue;
       if (g.hidden === true || g.collapsed === true) continue;
@@ -5521,20 +5908,32 @@ function textRunsFromLayoutLines(node, raw, fallbackRect) {
       const explicitUvs = firstDefinedValue([g.uvs, g.glyphUvs, g.uvRect, g.uv])
         ?? (g.u0 !== undefined ? [g.u0, g.v0, g.u1, g.v1] : undefined);
       const pageRef = firstDefinedValue([g.textureRef, g.page, g.atlasPage, g.texPage, g.pageIndex, linePageRef]);
+      // M871: carry the glyph's declared selection flag through normalization
+      // (scalar flag only — a range-shaped `selection` resolves as the
+      // line/run range, never as a whole-glyph/per-glyph truth).
+      const glyphFlag = selectionInfoOf(g).flag;
       const normalized = normalizeGlyph({
         rect: [originX + gx, originY + lineY, w, lineHeight],
         uvs: explicitUvs,
         textureRef: pageRef,
         color: g.color,
+        ...(glyphFlag !== undefined ? { selected: glyphFlag } : null),
       });
       if (!normalized) continue;
       const hasUvs = Array.isArray(normalized.uvs) && normalized.uvs.length === 4;
       const hasPage = typeof normalized.textureRef === 'number' && Number.isFinite(normalized.textureRef) && normalized.textureRef >= 0;
       if (hasUvs && hasPage) {
         glyphs.push(normalized);
+        lineSurvivors += 1;
       } else if (cp === undefined || !isWhitespaceCodePoint(cp)) {
         unpaintable += 1;
       }
+    }
+    if (lineSelection) {
+      lineRanges.push({
+        start: lineBase + lineSelection.start,
+        end: lineBase + lineSelection.end,
+      });
     }
   }
   if (unpaintable > 0) {
@@ -5547,6 +5946,14 @@ function textRunsFromLayoutLines(node, raw, fallbackRect) {
   const bounds = boundsOfGlyphs(glyphs);
   const width = boxWidth > 0 ? boxWidth : (bounds ? bounds.w : 1);
   const height = boxHeight > 0 ? boxHeight : (bounds ? bounds.h : 1);
+  const resultSelection = runSelectionFields(raw);
+  // M871: a multi-line result has no single run range — carry every line's
+  // re-based range so paint can resolve them all against the flattened glyphs.
+  // A top-level range still applies as-is; per-glyph flags (any declared)
+  // win over all ranges at paint time, mirroring the `runs` path.
+  const selectionRanges = lineRanges.length > 0
+    ? [...(resultSelection.selectionRange ? [resultSelection.selectionRange] : []), ...lineRanges]
+    : null;
   return [{
     text,
     rect: { x: originX, y: originY, w: width, h: height },
@@ -5558,7 +5965,23 @@ function textRunsFromLayoutLines(node, raw, fallbackRect) {
     textStroke: normalizeTextStrokeRecord(raw.textStroke),
     // M850: raw decoration declaration at the lines-result level.
     textDecoration: textDecorationSourceValue(raw),
+    // M871: run-level selection range / flag at the lines-result level.
+    ...resultSelection,
+    ...(selectionRanges ? { selectionRanges } : null),
   }];
+}
+
+// M871: the run-level selection declaration for one raw run record, in the
+// normalized shape paint resolves: the parsed range when one is declared
+// (via `selectionRange` / `selectedRange` / a range-valued `selection`), else
+// the declared scalar `selection` flag. A range `selection` must never be
+// re-stamped as a `selection: true` run flag (that would select the whole run).
+function runSelectionFields(raw) {
+  const info = selectionInfoOf(raw);
+  return {
+    ...(info.range ? { selectionRange: info.range } : null),
+    ...(info.flag !== undefined ? { selection: info.flag } : null),
+  };
 }
 
 function normalizeTextRuns(node, raw, fallbackRect) {
@@ -5615,6 +6038,13 @@ function normalizeTextRuns(node, raw, fallbackRect) {
       textStroke: normalizeTextStrokeRecord(run.textStroke),
       // M850: raw decoration declaration at the run level (resolved at paint time).
       textDecoration: textDecorationSourceValue(run),
+      // M871: run-level selection range / flag (resolved at paint time against
+      // the run's glyphs; per-glyph flags win when any glyph declares one).
+      // A provider-supplied `selectionRanges` list is re-normalized verbatim.
+      ...runSelectionFields(run),
+      ...(Array.isArray(run.selectionRanges)
+        ? { selectionRanges: run.selectionRanges.map((entry) => selectionRangeFromValue(entry)).filter(Boolean) }
+        : null),
     });
   }
   return runs;
@@ -6059,6 +6489,9 @@ export function buildRenderPlan(input = {}) {
   const boxes = [];
   const textRuns = [];
   const textDecorations = [];
+  // M871: mirror of every `::selection` highlight BOX item ({ nodeId, itemIndex,
+  // rect, color, backgroundColor, foregroundColor? }, plus `pseudo` for pseudo content).
+  const selectionHighlights = [];
   const images = [];
   const backdropBlurs = [];
   const filters = [];
@@ -6422,6 +6855,64 @@ export function buildRenderPlan(input = {}) {
     }
   }
 
+  // M871: emit the `::selection` highlight BOX items for one run's selected
+  // segments BEFORE its glyphs (the background paints under the ink). The
+  // effective record is the declared `::selection` style (nearest ancestor
+  // wins, like text-stroke) or the platform default highlight
+  // (DEFAULT_SELECTION_STYLE) when none is declared; the segment glyphs
+  // themselves recolor through the glyph paint when the record declares a
+  // `color`. Mirrors into `selectionHighlights` ({ nodeId, itemIndex, rect,
+  // color, backgroundColor, color? }, plus `pseudo` for pseudo content).
+  function emitSelectionHighlights(segments, styleRecord, nodeId, opacity, clipScreen, matrix, fontSize, pseudo) {
+    if (!Array.isArray(segments) || segments.length === 0) return;
+    const record = styleRecord
+      ? cloneSelectionStyle(styleRecord)
+      : {
+        backgroundColor: DEFAULT_SELECTION_STYLE.backgroundColor.slice(),
+        color: DEFAULT_SELECTION_STYLE.color ? DEFAULT_SELECTION_STYLE.color.slice() : null,
+      };
+    if (!record) return;
+    const background = record.backgroundColor
+      ? record.backgroundColor.slice()
+      : DEFAULT_SELECTION_STYLE.backgroundColor.slice();
+    background[3] = clamp01(background[3] * opacity);
+    if (!(background[3] > 0)) return;
+    for (const segment of segments) {
+      const screen = toScreenRect(segment.rect, viewport);
+      if (!rectIntersectsClip(screen, clipScreen)) continue;
+      const index = emitItem({
+        kind: RENDER_KIND.BOX,
+        role: 'selection',
+        nodeId,
+        rect: screen,
+        radius: ZERO4,
+        color: background,
+        borderColor: TRANSPARENT,
+        borderWidth: 0,
+        matrix: matrix || IDENTITY_MATRIX,
+        clipRect: clipScreen,
+        textureRef: null,
+        texOrAtlasPage: 0,
+        auxHandle: -1,
+        flags: 0,
+        opacity,
+        extra: ZERO4,
+        fontSize,
+        selectionStyle: record,
+        ...(pseudo ? { pseudo } : null),
+      });
+      selectionHighlights.push({
+        nodeId,
+        itemIndex: index,
+        rect: screen.slice(),
+        color: background.slice(),
+        backgroundColor: background.slice(),
+        ...(record.color ? { foregroundColor: record.color.slice() } : null),
+        ...(pseudo ? { pseudo } : null),
+      });
+    }
+  }
+
   function emitItem(fields) {
     const rawTexture = fields.textureRef !== undefined ? fields.textureRef : null;
     const pageSource = fields.texOrAtlasPage !== undefined
@@ -6550,6 +7041,13 @@ export function buildRenderPlan(input = {}) {
           offset: record.offset !== undefined ? record.offset : null,
         };
       }
+    }
+    // M871: selected-glyph marker on GLYPH items (selection highlight boxes
+    // carry the full `selectionStyle` record below).
+    if (fields.selected === true) item.selected = true;
+    if (fields.selectionStyle !== undefined && fields.selectionStyle !== null) {
+      const cloned = cloneSelectionStyle(fields.selectionStyle);
+      if (cloned) item.selectionStyle = cloned;
     }
     if (fields.ellipsis === true) item.ellipsis = true;
     const index = items.length;
@@ -7775,15 +8273,26 @@ export function buildRenderPlan(input = {}) {
     const pseudoDecoration = resolveDecorationForPaint(
       undefined, style.textDecoration, style.fontSize, rootFontSize, style.color, null,
     );
+    // M871: pseudo content honors the same selection flags/ranges as ordinary text.
+    const pseudoSelectionRecord = cloneSelectionStyle(style.selectionStyle);
     if (totalGlyphs > 0) {
       for (const paintedRun of runs) {
         const run = paintedRun;
         const runRectScreen = toScreenRect(run.rect, viewport);
         if (!rectIntersectsClip(runRectScreen, clipScreen)) continue;
         const baseColor = run.color ? run.color.slice() : style.color.slice();
+        const selectionFlags = selectionFlagsForRun(run, synthetic);
+        emitSelectionHighlights(
+          selectionSegmentsForRun(run, selectionFlags), pseudoSelectionRecord, nodeId, opacity, clipScreen, localMatrix, style.fontSize, meta.pseudo,
+        );
+        const selectionColor = pseudoSelectionRecord && pseudoSelectionRecord.color
+          ? pseudoSelectionRecord.color
+          : null;
         const paintedGlyphs = [];
         let firstGlyphIndex = -1;
+        let glyphIndex = -1;
         for (const glyph of run.glyphs) {
+          glyphIndex += 1;
           const glyphScreen = toScreenRect(glyph.rect, viewport);
           if (!rectIntersectsClip(glyphScreen, clipScreen)) continue;
           const glyphFill = style.backgroundClip === 'text' ? (glyph.textFillColor || run.textFillColor || style.textFillColor) : null;
@@ -7795,6 +8304,13 @@ export function buildRenderPlan(input = {}) {
             : null;
           const glyphBase = glyphFill ? glyphFill : (gradColor || (glyph.color ? glyph.color : baseColor));
           const color = glyphBase.slice();
+          const glyphSelected = selectionFlags[glyphIndex] === true;
+          if (glyphSelected && selectionColor && !glyphFill) {
+            color[0] = selectionColor[0];
+            color[1] = selectionColor[1];
+            color[2] = selectionColor[2];
+            color[3] = selectionColor[3];
+          }
           color[3] = clamp01(color[3] * opacity);
           const textureRef = glyph.textureRef !== null && glyph.textureRef !== undefined
             ? glyph.textureRef
@@ -7826,6 +8342,7 @@ export function buildRenderPlan(input = {}) {
             ...(glyphGradient ? { textGradient: glyphGradient } : null),
             ...pseudoFields,
             ...(styleExtras || {}),
+            ...(glyphSelected ? { selected: true } : null),
           });
           paintedGlyphs.push(glyph);
           if (firstGlyphIndex < 0) firstGlyphIndex = index;
@@ -7972,6 +8489,10 @@ export function buildRenderPlan(input = {}) {
     const inheritedTextShadow = (Array.isArray(effectiveStyle.textShadowRef) && effectiveStyle.textShadowRef.length > 0)
       ? effectiveStyle.textShadowRef
       : (ctx.inheritedTextShadow || null);
+    // M871: `::selection` declaration inherits like text-stroke (nearest declared
+    // record wins; effective style wins over ancestors).
+    const selectionRecord = cloneSelectionStyle(effectiveStyle.selectionStyle)
+      || cloneSelectionStyle(ctx.inheritedSelectionStyle || null);
     const textExtras = extrasItemFields(effectiveStyle);
     // M850: ellipsis paint truncation. Only a layout-flagged box (M740/M790 already truncated
     // the measured line to the container) with a nowrap effective style paints the truncated
@@ -8002,10 +8523,35 @@ export function buildRenderPlan(input = {}) {
       const runDecoration = resolveDecorationForPaint(
         run.textDecoration, null, effectiveStyle.fontSize, rootFontSize, baseColor, null,
       );
+      // M871: selection flags over the run's (possibly truncated) glyphs; the
+      // highlight boxes paint BEFORE the glyphs and the glyphs themselves
+      // recolor when the `::selection` record declares a `color`. On an
+      // ellipsis-truncated run the flags resolve against the *pre-truncation*
+      // run — the surviving prefix glyphs keep their declared flags/ranges,
+      // the synthesized ellipsis quad is never selected, and a range reaching
+      // past the prefix paints only its in-bounds part.
+      const selectionFlags = cut.truncated
+        ? (() => {
+          const fullFlags = selectionFlagsForRun(rawRun, node);
+          // The truncated run's last glyph is the synthesized ellipsis quad
+          // (present whenever anything painted); it is never selected.
+          const isEllipsisQuad = (i) => i === run.glyphs.length - 1 && run.glyphs.length > 0 && rawRun.glyphs.length > run.glyphs.length - 1;
+          return run.glyphs.map((glyph, i) => !isEllipsisQuad(i) && fullFlags[i] === true);
+        })()
+        : selectionFlagsForRun(run, node);
+      const selectionSegments = selectionSegmentsForRun(run, selectionFlags);
+      emitSelectionHighlights(
+        selectionSegments, selectionRecord, nodeIdOf(node), opacity, ctx.clipScreen, IDENTITY_MATRIX, effectiveStyle.fontSize, null,
+      );
+      const selectionColor = selectionRecord && selectionRecord.color
+        ? selectionRecord.color
+        : null;
       const paintedGlyphs = [];
       let firstGlyphIndex = -1;
       let firstGlyphDecoration = null;
+      let glyphIndex = -1;
       for (const glyph of run.glyphs) {
+        glyphIndex += 1;
         const glyphScreen = toScreenRect(glyph.rect, viewport);
         if (!rectIntersectsClip(glyphScreen, ctx.clipScreen)) continue;
         const glyphFill = (glyph.textFillColor || run.textFillColor || (hasOwnTextFill ? effectiveStyle.textFillColor : inheritedTextFill) || null);
@@ -8017,6 +8563,15 @@ export function buildRenderPlan(input = {}) {
         const gradColor = (!glyphFill && activeTextGradient) ? textGradientColorAt(glyph.rect) : null;
         const glyphBase = glyphFill ? glyphFill : (gradColor || (glyph.color ? glyph.color : baseColor));
         const color = glyphBase.slice();
+        // M871: a declared `::selection` color recolors selected glyphs (a solid
+        // text-fill/gradient fill still wins, mirroring the clip:text precedence).
+        const glyphSelected = selectionFlags[glyphIndex] === true;
+        if (glyphSelected && selectionColor && !glyphFill) {
+          color[0] = selectionColor[0];
+          color[1] = selectionColor[1];
+          color[2] = selectionColor[2];
+          color[3] = selectionColor[3];
+        }
         color[3] = clamp01(color[3] * opacity);
         const textureRef = glyph.textureRef !== null && glyph.textureRef !== undefined ? glyph.textureRef : (run.textureRef !== null && run.textureRef !== undefined ? run.textureRef : 0);
         const glyphStroke = scaledStroke(glyph.textStroke || run.textStroke || inheritedStroke, opacity);
@@ -8052,6 +8607,7 @@ export function buildRenderPlan(input = {}) {
           ...(glyphTextShadow ? { textShadow: glyphTextShadow } : null),
           ...(textExtras || {}),
           ...(cut.truncated ? { ellipsis: true } : null),
+          ...(glyphSelected ? { selected: true } : null),
         });
         paintedGlyphs.push(glyph);
         if (firstGlyphIndex < 0) {
@@ -8163,6 +8719,8 @@ export function buildRenderPlan(input = {}) {
         : (ctx.inheritedTextShadow || null),
       // M850: text-decoration inherits like text-stroke (nearest declared record wins).
       inheritedTextDecoration: cloneTextDecoration(style.textDecoration) || ctx.inheritedTextDecoration || null,
+      // M871: `::selection` declaration inherits the same way.
+      inheritedSelectionStyle: cloneSelectionStyle(style.selectionStyle) || ctx.inheritedSelectionStyle || null,
       parentStyle: style,
       parentRawStyle: rawStyle,
       parentLayoutRect: rect,
@@ -8190,6 +8748,7 @@ export function buildRenderPlan(input = {}) {
     inheritedTextStroke: null,
     inheritedTextShadow: null,
     inheritedTextDecoration: null,
+    inheritedSelectionStyle: null,
     parentStyle: null,
     parentRawStyle: null,
     parentLayoutRect: null,
@@ -8213,6 +8772,11 @@ export function buildRenderPlan(input = {}) {
     // rect, color, thickness }, plus `pseudo` for pseudo content). Empty for plans
     // without a declared decoration, keeping legacy plans unaffected apart from this [].
     textDecorations,
+    // M871: mirror of every `::selection` highlight BOX item ({ nodeId, itemIndex,
+    // rect, color, backgroundColor, foregroundColor? }, plus `pseudo` for pseudo content).
+    // Empty for plans without selected glyphs, keeping legacy plans unaffected
+    // apart from this [].
+    selectionHighlights,
     itemCount: items.length,
     texturePages,
     gradTable: gradientTable.build(),
@@ -8418,6 +8982,10 @@ export function createDrawRenderPlan(plan) {
   const textDecorations = Array.isArray(plan.textDecorations)
     ? plan.textDecorations.map((entry) => (entry && Number.isInteger(entry.itemIndex) ? { ...entry, itemIndex: remap(entry.itemIndex) } : entry))
     : plan.textDecorations;
+  // M871: selection highlight indices remap the same way.
+  const selectionHighlights = Array.isArray(plan.selectionHighlights)
+    ? plan.selectionHighlights.map((entry) => (entry && Number.isInteger(entry.itemIndex) ? { ...entry, itemIndex: remap(entry.itemIndex) } : entry))
+    : plan.selectionHighlights;
   const images = Array.isArray(plan.images)
     ? plan.images.map((image) => (image && Number.isInteger(image.itemIndex) ? { ...image, itemIndex: remap(image.itemIndex) } : image))
     : plan.images;
@@ -8436,6 +9004,7 @@ export function createDrawRenderPlan(plan) {
     boxes,
     textRuns,
     textDecorations,
+    selectionHighlights,
     images,
     backgroundLayers,
     itemCount: drawItems.length,
@@ -8490,6 +9059,7 @@ export const RENDER_PLAN_EXPORTS = Object.freeze({
   normalizeBoxExtras,
   normalizeTextOverflow,
   normalizeTextDecoration,
+  normalizeSelectionStyle,
   normalizeTextStrokeRecord,
   normalizeTransformOriginRecord,
   resolveTransformOriginPx,

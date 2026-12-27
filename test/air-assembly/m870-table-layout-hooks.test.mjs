@@ -356,16 +356,54 @@ test('M870 explicit layoutOptions.getTableSpan wins over the resolver IDL surfac
   }
 });
 
-test('M870 with a real StyleResolver the table hook shapes stay legacy-clean (no spurious defaults)', () => {
+test('M870 with a real StyleResolver (post-M869) the table hooks surface resolver-provided shapes; a legacy resolver without getTableStyle keeps legacy shapes', () => {
+  // (a) Real resolver WITH getTableStyle (M869): the hook is present and
+  // returns the adapter-normalized record the resolver provides. The
+  // resolver record always carries every field (undeclared fields at
+  // their initial values), so an authored `table-layout: fixed` yields
+  // the full record, not `undefined` and not a fabricated partial object.
   const doc = buildDocumentFromHtml('<table style="table-layout: fixed"><tr><td>x</td></tr></table>');
   const resolver = new StyleResolver({});
   resolver.resolveTree(doc.documentElement, { viewport: VP });
+  assert.equal(typeof resolver.getTableStyle, 'function', 'post-M869 real resolver exposes getTableStyle');
   const hooks = createResolverLayoutHooks(resolver, { viewport: VP });
   const table = findByTag(doc.documentElement, 'TABLE');
-  // The resolver emits no tableStyle record today, so an authored inline
-  // table-layout declaration must not fabricate a style object here.
-  assert.equal(hooks.getTableStyle(table, VP), undefined);
+  assert.equal(typeof hooks.getTableStyle, 'function', 'resolver with getTableStyle exposes the hook');
+  assert.deepEqual(hooks.getTableStyle(table, VP), {
+    tableLayout: 'fixed',
+    borderCollapse: 'separate',
+    borderSpacing: '0px',
+    captionSide: 'top',
+    emptyCells: 'show',
+  });
   assert.equal(typeof hooks.getTableSpan, 'function');
   const [cell] = collectByTag(doc.documentElement, 'TD');
   assert.deepEqual(hooks.getTableSpan(cell, VP), { colSpan: 1, rowSpan: 1 });
+
+  // (a2) Real resolver, no table declarations anywhere: getTableStyle
+  // returns null, so the hook answers `undefined` (no spurious defaults)
+  // even though the hook itself is present.
+  const plainDoc = buildDocumentFromHtml('<table><tr><td>x</td></tr></table>');
+  const plainResolver = new StyleResolver({});
+  plainResolver.resolveTree(plainDoc.documentElement, { viewport: VP });
+  const plainHooks = createResolverLayoutHooks(plainResolver, { viewport: VP });
+  const plainTable = findByTag(plainDoc.documentElement, 'TABLE');
+  assert.equal(typeof plainHooks.getTableStyle, 'function');
+  assert.equal(plainHooks.getTableStyle(plainTable, VP), undefined, 'no table declarations -> undefined, no fabricated defaults');
+
+  // (b) Legacy resolver WITHOUT getTableStyle / _lookupSideEntry: the
+  // hooks stay absent (legacy hook shapes unchanged).
+  const legacyHooks = createResolverLayoutHooks({}, { viewport: VP });
+  assert.equal(legacyHooks.getTableStyle, undefined, 'legacy resolver without getTableStyle keeps the legacy hook shape');
+  assert.equal(legacyHooks.getTableSpan, undefined, 'legacy resolver without side channel keeps the legacy span shape');
+
+  // (b2) Legacy resolver without getTableStyle but with a side-entry
+  // channel whose entry carries no table fields: the hook is present
+  // (side-channel gating) yet answers `undefined` — the pre-M869
+  // no-accessor branch stays covered.
+  const legacySideHooks = createResolverLayoutHooks({
+    _lookupSideEntry: () => ({ boxExtras: { objectFit: 'fill' } }),
+  }, { viewport: VP });
+  assert.equal(typeof legacySideHooks.getTableStyle, 'function', 'side-entry channel alone still exposes the hook');
+  assert.equal(legacySideHooks.getTableStyle(table, VP), undefined, 'no-accessor branch: entry without table fields answers undefined');
 });

@@ -140,6 +140,24 @@
  *     plan against the frame timestamp (origin `options.animationStartMs`, default 0).
  *     `options.keyframesOf` / `options.getKeyframes` forward an explicit provider that beats the
  *     resolver registry (M656); without a clock or provider frames stay on the static style.
+ *     `options.animationStyleOf` / `options.getAnimationStyle` forward structured animation
+ *     records and `options.animationAutoPlay: false` disables runtime autoplay tracking.
+ *   - CSS transitions (M896): air-runtime only samples transitions when the caller owns a
+ *     `createTransitionRegistry()` registry (`deps.transitionRegistry`), so by default the
+ *     assembly creates its own registry and passes it to the runtime — declared `transition`
+ *     specs animate instead of snapping (M879/M886 gameplay-audit findings). An explicit
+ *     `options.transitionRegistry` (registry-shaped, with `advance()`) wins and stays
+ *     caller-owned (never cleared on dispose); `options.transitionRegistry: false` or
+ *     `options.transitions: false` disables transition sampling entirely.
+ *     `options.transitionStartMs` pins the transition clock origin (default: the animation
+ *     origin) and `options.transitionStyleOf` / `options.getTransitionStyle` forward
+ *     structured transition records. The effective registry and provider surface are exposed
+ *     for boot consumers as `handle.transitionRegistry` and `handle.animation`
+ *     (`{ transitionRegistry, transitionOwned, keyframesOf, getKeyframes, animationStyleOf,
+ *     getAnimationStyle, transitionStyleOf, getTransitionStyle, animationStartMs,
+ *     transitionStartMs, animationAutoPlay }`); `getStats()` carries plain-data
+ *     `animation` / `transitions` summaries. An assembly-owned registry is cleared on
+ *     `dispose()`/rollback.
  *
  * Composite:
  *   - explicit `options.composite` (`{ composite(ctx) | present(ctx) }`) is passed straight to
@@ -154,9 +172,10 @@
  *
  * Returned handle:
  *   { doc, root, runtime, styleResolver, layoutEngine, fontEngine, shaper, atlas, renderer,
- *     textureManager, composite, platform, env, baseUrl, resourceMap, viewport, init, ready,
- *     fontReady, loadFonts, fontState, fontError, imageState, imageError, renderFrame(timestamp?),
- *     flushDirty(), diagnostics(), getStats(), getViewport(), dispose() }
+ *     textureManager, composite, transitionRegistry, animation, platform, env, baseUrl,
+ *     resourceMap, viewport, init, ready, fontReady, loadFonts, fontState, fontError,
+ *     imageState, imageError, renderFrame(timestamp?), flushDirty(), diagnostics(),
+ *     getStats(), getViewport(), dispose() }
  *
  * Fail-closed: invalid options/platform, missing or invalid shaper wasm, missing WebGL2 context,
  * composite pipeline, renderer/texture construction failures, or invalid layout resources throw an
@@ -182,7 +201,7 @@ import {
   backgroundGeometryForNode,
   conicProceduralParams,
 } from './background-geometry.mjs';
-import { packRenderPlan } from '../air-runtime/render-plan.mjs';
+import { createTransitionRegistry, packRenderPlan } from '../air-runtime/render-plan.mjs';
 import { createImageResourceLoader, normalizeImageDescriptors } from './image-resources.mjs';
 import {
   createAssemblySvgResources,
@@ -251,6 +270,27 @@ const COMPOSITE_OPTION_PASSTHROUGHS = Object.freeze([
   'fboPool', 'blur', 'layers', 'throwOnError', 'errorMode', 'earlyRelease',
   'algorithm', 'levels', 'dpr', 'scale', 'blurScale', 'tintColor',
 ]);
+
+// M896: transition sampling needs a caller-owned registry — air-runtime only
+// steps one when `deps.transitionRegistry.advance` exists, and no assembly/boot
+// caller ever passed one, so every CSS transition declaration snapped. The
+// assembly therefore owns a registry by default. An explicit registry-shaped
+// option wins (caller-owned, never cleared here); `false` on either spelling
+// disables sampling. Anything else is a fail-closed options error.
+function normalizeTransitionRegistry(value, transitionsOpt) {
+  if (value === false || transitionsOpt === false) return null;
+  if (value === undefined || value === null) {
+    return { registry: createTransitionRegistry(), owned: true, explicit: false };
+  }
+  const isRegistry = value && typeof value === 'object' && typeof value.advance === 'function';
+  if (!isRegistry) {
+    throw airAssemblyError(
+      AIR_ASSEMBLY_ERROR.INVALID_OPTIONS,
+      'createAir1RuntimeAssembly: options.transitionRegistry must be a registry from createTransitionRegistry() (with advance()) or false',
+    );
+  }
+  return { registry: value, owned: false, explicit: true };
+}
 
 // M745: options.compositeOptions tunes the assembly-owned default composite
 // pipeline (forwarded keys only; `viewport`/`gl` stay assembly-owned so a
@@ -401,6 +441,17 @@ function resolverSideTablesView(resolver) {
  *   `fboPool`/`blur`/`layers`/`throwOnError`/`errorMode`/`earlyRelease`/
  *   `algorithm`/`levels`/`dpr`/`scale`/`blurScale`/`tintColor`; ignored when
  *   `options.composite` is supplied
+ * @param {object} [options.transitionRegistry] CSS transition registry (M896): explicit
+ *   `createTransitionRegistry()` wins (caller-owned); omitted creates an assembly-owned
+ *   registry; `false` disables transition sampling
+ * @param {boolean} [options.transitions] `false` disables transition sampling (alias for
+ *   `options.transitionRegistry: false`)
+ * @param {number} [options.transitionStartMs] transition clock origin (default: animation origin)
+ * @param {function} [options.transitionStyleOf] structured transition records provider
+ * @param {function} [options.getTransitionStyle] structured transition records provider (alias)
+ * @param {function} [options.animationStyleOf] structured animation records provider
+ * @param {function} [options.getAnimationStyle] structured animation records provider (alias)
+ * @param {boolean} [options.animationAutoPlay] `false` disables runtime animation/transition autoplay tracking
  * @param {object} [options.resourceMap] image resource table passed to render plan
  * @param {Array|Map|object|string} [options.images] image descriptors decoded into textures and
  *   merged into the render-plan resource map (see image-resources.mjs)
@@ -453,6 +504,10 @@ export function createAir1RuntimeAssembly(options = {}) {
   // M821: inline-svg wiring. Default-on for assembly-only hosts; `options.svg: false`
   // or an explicit caller bridge (unless `options.svgResources: true`) keeps the
   // legacy bridge-less plan path byte-identical.
+  const transitionWiring = normalizeTransitionRegistry(
+    options.transitionRegistry,
+    options.transitions,
+  );
   const svgOptions = normalizeSvgOptions(options.svg);
   const svgWiringEnabled = svgOptions !== null
     && (options.svgResources === true || !hasExplicitSvgBridge(options));
@@ -1156,6 +1211,27 @@ export function createAir1RuntimeAssembly(options = {}) {
     if (options.animationStartMs !== undefined) deps.animationStartMs = options.animationStartMs;
     if (options.keyframesOf !== undefined) deps.keyframesOf = options.keyframesOf;
     if (options.getKeyframes !== undefined) deps.getKeyframes = options.getKeyframes;
+    // M896: structured animation/transition record providers + autoplay flag.
+    // Explicit deps win over the resolver methods in air-runtime; forwarding
+    // undefined values would shadow the deps-before-resolver resolution, so
+    // every forward stays conditional.
+    if (options.animationStyleOf !== undefined) deps.animationStyleOf = options.animationStyleOf;
+    if (options.getAnimationStyle !== undefined) deps.getAnimationStyle = options.getAnimationStyle;
+    if (options.animationAutoPlay !== undefined) deps.animationAutoPlay = options.animationAutoPlay;
+    // M896: transition registry. air-runtime needs a caller-owned registry
+    // (stepped once per element/pseudo visit at the frame timestamp); the
+    // assembly-owned default makes declared CSS transitions animate instead
+    // of snapping. `false` disables sampling (no registry reaches the plan).
+    if (transitionWiring) deps.transitionRegistry = transitionWiring.registry;
+    if (options.transitionStartMs !== undefined) {
+      deps.transitionStartMs = options.transitionStartMs;
+    } else if (options.animationStartMs !== undefined) {
+      // Same virtual-clock origin as animations unless the caller pins the
+      // transition clock separately (both default to 0 in the sampler).
+      deps.transitionStartMs = options.animationStartMs;
+    }
+    if (options.transitionStyleOf !== undefined) deps.transitionStyleOf = options.transitionStyleOf;
+    if (options.getTransitionStyle !== undefined) deps.getTransitionStyle = options.getTransitionStyle;
     runtimeDeps = deps;
 
     try {
@@ -1495,6 +1571,46 @@ export function createAir1RuntimeAssembly(options = {}) {
       return runtime.getDiagnostics();
     }
 
+    function transitionStatsSummary() {
+      if (!transitionWiring) {
+        return {
+          enabled: false,
+          owned: false,
+          size: 0,
+          transitionStartMs: deps.transitionStartMs !== undefined ? deps.transitionStartMs : null,
+        };
+      }
+      let size = 0;
+      try {
+        size = Number(transitionWiring.registry.size) || 0;
+      } catch (_sizeError) {
+        size = 0;
+      }
+      return {
+        enabled: true,
+        owned: transitionWiring.owned,
+        size,
+        transitionStartMs: deps.transitionStartMs !== undefined ? deps.transitionStartMs : null,
+      };
+    }
+
+    function animationStatsSummary() {
+      return {
+        animationStartMs: options.animationStartMs !== undefined ? options.animationStartMs : null,
+        transitionStartMs: deps.transitionStartMs !== undefined ? deps.transitionStartMs : null,
+        animationAutoPlay: options.animationAutoPlay !== undefined ? options.animationAutoPlay : null,
+        keyframesProvider: options.keyframesOf !== undefined || options.getKeyframes !== undefined
+          ? 'explicit'
+          : 'resolver',
+        animationStyleProvider: options.animationStyleOf !== undefined || options.getAnimationStyle !== undefined
+          ? 'explicit'
+          : null,
+        transitionStyleProvider: options.transitionStyleOf !== undefined || options.getTransitionStyle !== undefined
+          ? 'explicit'
+          : null,
+      };
+    }
+
     function getStats() {
       const runtimeStats = typeof runtime.getStats === 'function' ? runtime.getStats() : {};
       let rendererStats = null;
@@ -1527,6 +1643,8 @@ export function createAir1RuntimeAssembly(options = {}) {
         },
         textures: texturePipeline.getStats(),
         renderer: rendererStats,
+        transitions: transitionStatsSummary(),
+        animation: animationStatsSummary(),
       };
     }
 
@@ -1561,6 +1679,16 @@ export function createAir1RuntimeAssembly(options = {}) {
         // Best-effort teardown.
       }
       clearPseudoElementsState();
+      // M896: only the assembly-owned registry is cleared here; a caller-owned
+      // registry keeps its state for reuse by the caller.
+      try {
+        if (transitionWiring && transitionWiring.owned
+          && transitionWiring.registry && typeof transitionWiring.registry.clear === 'function') {
+          transitionWiring.registry.clear();
+        }
+      } catch (_transitionError) {
+        // Best-effort teardown of the assembly-owned transition registry.
+      }
       try {
         if (compositePipeline && typeof compositePipeline.dispose === 'function') compositePipeline.dispose();
       } catch (_compositeError) {
@@ -1622,6 +1750,23 @@ export function createAir1RuntimeAssembly(options = {}) {
       textureManager: texturePipeline,
       svgResources,
       composite: runtimeComposite,
+      // M896: effective transition registry (assembly-owned by default, the
+      // explicit caller registry when one was passed, null when disabled)
+      // plus the clean animation-provider surface boot consumers read.
+      transitionRegistry: transitionWiring ? transitionWiring.registry : null,
+      animation: {
+        transitionRegistry: transitionWiring ? transitionWiring.registry : null,
+        transitionOwned: transitionWiring ? transitionWiring.owned : false,
+        keyframesOf: options.keyframesOf !== undefined ? options.keyframesOf : null,
+        getKeyframes: options.getKeyframes !== undefined ? options.getKeyframes : null,
+        animationStyleOf: options.animationStyleOf !== undefined ? options.animationStyleOf : null,
+        getAnimationStyle: options.getAnimationStyle !== undefined ? options.getAnimationStyle : null,
+        transitionStyleOf: options.transitionStyleOf !== undefined ? options.transitionStyleOf : null,
+        getTransitionStyle: options.getTransitionStyle !== undefined ? options.getTransitionStyle : null,
+        animationStartMs: options.animationStartMs !== undefined ? options.animationStartMs : null,
+        transitionStartMs: deps.transitionStartMs !== undefined ? deps.transitionStartMs : null,
+        animationAutoPlay: options.animationAutoPlay !== undefined ? options.animationAutoPlay : null,
+      },
       platform: effectivePlatform,
       env: options.env !== undefined ? options.env : null,
       baseUrl,
@@ -1679,6 +1824,14 @@ export function createAir1RuntimeAssembly(options = {}) {
       // Best-effort rollback.
     }
     clearPseudoElementsState();
+    try {
+      if (transitionWiring && transitionWiring.owned
+        && transitionWiring.registry && typeof transitionWiring.registry.clear === 'function') {
+        transitionWiring.registry.clear();
+      }
+    } catch (_transitionError) {
+      // Best-effort rollback of the assembly-owned transition registry.
+    }
     try {
       if (compositePipeline && typeof compositePipeline.dispose === 'function') compositePipeline.dispose();
     } catch (_compositeError) {

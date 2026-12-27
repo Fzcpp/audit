@@ -10,6 +10,10 @@
  *     OUTER_SHADOW / INSET_SHADOW：`[blur, spread, offsetX, offsetY]`（作用于**未外扩**元素盒）
  *     LINEAR_GRAD：`[angleDeg, stopBase, stopCount, borderWidth]`
  *     RADIAL_GRAD：`[rx, ry, centerX, centerY]`，stopBase/stopCount 写入 `aUVRect[0..1]`
+ *     CONIC_GRAD（M900，kind=CONTRACT_KIND.CONIC_GRAD=10）：`[fromAngleDeg,
+ *       centerOffsetX, centerOffsetY, borderWidth]`，stopBase/stopCount 写入
+ *       `aUVRect[0..1]`（与径向同槽）；from/center 经 `conicGradientGeometry`
+ *       归一（见下方 M900 段）。
  *     纹理/字形类：`[0, 0, 0, 0]`（未用）
  * - 显式 `aExtra` 是唯一原样写入的四元组；`extra` 只在能识别为 M520 plan item（`role` + `extra` + `rect`）
  *   时按 M520 的两种历史布局（旧 `[aux0, opacity, aux2, aux3]`、新规范槽位）解释，其余情况按上述规范槽位解释。
@@ -68,8 +72,34 @@
  *   `shadow` 编码或阴影标志位的 spec 不展开。`expandBoxShadowSpecs` /
  *   `normalizeBoxShadowLayers` / `writeInstanceWithBoxShadow` 为对应导出；
  *   `writeInstanceWithTextShadow` 现统一走组合展开（盒阴影与文本阴影互不影响）。
+ * - conic-gradient 填充（M900）：kind=CONTRACT_KIND.CONIC_GRAD（10，见
+ *   shaders.mjs —— 冻结契约未列 conic kind，故在 air-render 本地认领 10 并经
+ *   `CONTRACT_KIND` 再导出）。`createInstanceFields` 接受
+ *   `gradient: { kind:'conic', angleDeg|fromAngleDeg|angle|from, center/centerX/
+ *   centerY/cx/cy, stops, repeating? }`（含 M854 `conicProceduralParams` 的输出
+ *   形状 `{ kind:'conic', angleDeg, fromAngleDeg, center:{x,y}, stops:[{offset,
+ *   color:[r,g,b,a]}] }`，stop 的 `offset|pos|position` 与颜色数组/对象均经
+ *   既有 `normalizeStops`/`parseColor` 归一）或裸 spec
+ *   `{ kind: 10, fromAngleDeg, centerX, centerY, stops }`。打包槽位：
+ *   `aExtra=[fromAngleDeg, centerOffsetX(css px 自盒左上角), centerOffsetY,
+ *   borderWidth]`，stopBase/stopCount 入 `aUVRect[0..1]`（径向同槽约定），
+ *   stops 经 GradientTableBuilder intern（与线性/径向共用同一 1D 表与
+ *   MAX_STOPS 上限）。中心 token（`{type:'keyword',keyword}` /
+ *   `{type:'length',length:{value,unit}}` / 关键词或百分比字符串 / 数值 px）
+ *   由导出的 `conicGradientGeometry(gradientSpec, boxW, boxH)` 解析为数值偏移；
+ *   未给中心即盒中心（`[w/2, h/2]`），未给角度即 0。`repeating` 仍置
+ *   GRADIENT_REPEAT 位与其它渐变统一调色板钩子，但 conic 的 t 本就恒在 [0,1)
+ *   环绕（shader `conicGradientT`），该位对本 kind 为语义 no-op。
+ *   渲染计划挂载点（render-plan 由其它任务负责，本模块只提供干净导出）：
+ *   计划层产出 `{ kind: CONTRACT_KIND.CONIC_GRAD, rect, radius, gradient:
+ *   { kind:'conic', angleDeg, center, stops, repeating? } }`（或扁平
+ *   `{ fromAngleDeg, centerX, centerY, stops }`）时，`createInstanceFields` /
+ *   `RenderBatcher.push` / `groupInstances` 即打包落屏，renderer 的 repack
+ *   对账（`planItemHasConicGradient`）保证未预 intern 的计划条目经重打包抵达
+ *   shader；已预打包的 Float32 实例（无计划条目）按 kind 数值 10 原样透传。
  * - 盒阴影的 kind 门（M772）：LINEAR_GRAD / RADIAL_GRAD 渐变填充同样展开
- *   （shader 阴影分支先于 kind 分支），纹理类 kind 仍不展开。
+ *   （shader 阴影分支先于 kind 分支），纹理类 kind 仍不展开。M900 起
+ *   CONTRACT_KIND.CONIC_GRAD 同样展开（盒形填充、阴影分支先行，与线性/径向一致）。
  * - CSS outline 空心带（M852，M836 G9）：专用实例（plan `role: 'outline'`，或裸 spec
  *   `outline: { width|outlineWidth, color|outlineColor, offset|outlineOffset, style }`
  *   / `outlineWidths` 平面别名）打包为 BOX kind + OUTLINE 位（bit9），
@@ -130,6 +160,8 @@ import {
 import {
   INSTANCE_FLAGS,
   INSTANCE_FLAGS_KNOWN_MASK,
+  CONIC_GRAD_KIND,
+  CONTRACT_KIND,
   GRADIENT_TABLE_LAYOUT,
   TEXTURE_UNIT_GRAD,
   TEXTURE_UNIT_CLIP,
@@ -1003,6 +1035,201 @@ export function normalizeGlyphGradientSpec(raw) {
 // shaders.mjs). Linear: CSS angle (180 = downward) over the frame; center =
 // frame center. Radial: explicit rx/ry/radius when positive, else
 // farthest-corner (mirrors render-plan radialGeometryOf defaults).
+// M900: resolve one conic center axis token to a numeric CSS px offset from
+// the box top-left along that axis. Accepted token shapes:
+// - number: raw CSS px (from is always numeric; see conicGradientGeometry);
+// - keyword string: left/top = 0, center = size/2, right/bottom = size;
+// - length/percent string ("12px", "25%"): px verbatim, % of the axis size
+//   (mirrors the M854/resolver position resolution for conic `at` centers);
+// - M854 token objects: {type:'keyword', keyword}, {type:'length',
+//   length:{value, unit:'px'|'%'}} (the conicProceduralParams output shape);
+// - {x} / {y} axis objects, unwrapped by the caller before this helper.
+// Anything else (or a non-finite result) falls back to the axis center.
+// Never throws (hostile getters degrade to center), mirroring the M820
+// degrade contracts.
+function conicCenterAxisPx(token, axisSize, fallback) {
+  try {
+    if (token === null || token === undefined) return fallback;
+    if (typeof token === 'number') return Number.isFinite(token) ? token : fallback;
+    if (typeof token === 'string') {
+      const t = token.trim().toLowerCase();
+      if (!t) return fallback;
+      if (t === 'left' || t === 'top') return 0;
+      if (t === 'center') return axisSize * 0.5;
+      if (t === 'right' || t === 'bottom') return axisSize;
+      const m = /^([+-]?(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?)(px|%)?$/.exec(t);
+      if (!m) return fallback;
+      const v = Number(m[1]);
+      if (!Number.isFinite(v)) return fallback;
+      return m[2] === '%' ? (v * axisSize) / 100 : v;
+    }
+    if (typeof token === 'object') {
+      if (Array.isArray(token) || ArrayBuffer.isView(token)) {
+        return token.length > 0 ? conicCenterAxisPx(token[0], axisSize, fallback) : fallback;
+      }
+      const type = token.type;
+      if (type === 'keyword') {
+        const kw = typeof token.keyword === 'string' ? token.keyword.trim().toLowerCase() : '';
+        if (kw === 'left' || kw === 'top') return 0;
+        if (kw === 'right' || kw === 'bottom') return axisSize;
+        return axisSize * 0.5;
+      }
+      if (type === 'length') {
+        const len = token.length;
+        if (len && typeof len === 'object') {
+          const v = finiteOr(len.value, NaN);
+          if (!Number.isFinite(v)) return fallback;
+          const unit = typeof len.unit === 'string' ? len.unit.trim().toLowerCase() : 'px';
+          return unit === '%' ? (v * axisSize) / 100 : v;
+        }
+        return conicCenterAxisPx(len, axisSize, fallback);
+      }
+      if (token.value !== undefined) return conicCenterAxisPx(token.value, axisSize, fallback);
+      return fallback;
+    }
+    return fallback;
+  } catch (_e) {
+    return fallback;
+  }
+}
+
+// M900: conic gradient geometry for one packed instance — the single
+// normalization the packer (createInstanceFields) and render-plan emission
+// both consume. Input is the gradient spec object (the M854
+// `conicProceduralParams` output `{kind:'conic', angleDeg, fromAngleDeg,
+// center:{x,y}, stops, repeating}` or a hand-written
+// `{fromAngleDeg|angleDeg|angle|from, center|centerX|centerY|cx|cy, ...}`)
+// plus the box size in CSS px. Returns
+// `{ fromAngleDeg, centerX, centerY, repeating }` with unspecified axes at
+// the box center and an unspecified angle at 0 (CSS default `from 0deg`,
+// center). Center tokens may be numbers (CSS px from the top-left),
+// keyword/percent strings, M854 token objects, or an `at ...` descriptor
+// string on `center`/`descriptor` (parsed minimally: one/two position
+// tokens, vertical-first when a vertical keyword leads, mirroring
+// background-geometry parseConicCenter). Never throws; a non-object spec
+// yields the CSS defaults for the given box. Render-plan emission hook
+// (owned by other tasks): emit
+// `{ kind:'conic', angleDeg, fromAngleDeg, center:{x,y}, stops, repeating? }`
+// (or the flattened `{ fromAngleDeg, centerX, centerY, stops }`) and this
+// helper / createInstanceFields pack it unchanged.
+export function conicGradientGeometry(gradientSpec, boxW, boxH) {
+  const w = Math.max(0, finiteOr(boxW, 0));
+  const h = Math.max(0, finiteOr(boxH, 0));
+  const spec = gradientSpec && typeof gradientSpec === 'object' ? gradientSpec : {};
+  let fromRaw;
+  try {
+    fromRaw = spec.fromAngleDeg !== undefined ? spec.fromAngleDeg
+      : (spec.angleDeg !== undefined ? spec.angleDeg
+        : (spec.angle !== undefined ? spec.angle : spec.from));
+  } catch (_e) {
+    fromRaw = undefined;
+  }
+  const fromAngleDeg = finiteOr(fromRaw, 0);
+  let centerRaw;
+  let descriptorRaw;
+  try {
+    centerRaw = spec.center;
+    descriptorRaw = spec.descriptor;
+  } catch (_e) {
+    centerRaw = undefined;
+    descriptorRaw = undefined;
+  }
+  let cxToken;
+  let cyToken;
+  try {
+    if (centerRaw && typeof centerRaw === 'object' && !Array.isArray(centerRaw) && !ArrayBuffer.isView(centerRaw)
+      && (hasOwn(centerRaw, 'x') || hasOwn(centerRaw, 'y'))) {
+      cxToken = centerRaw.x;
+      cyToken = centerRaw.y;
+    } else if (Array.isArray(centerRaw) || ArrayBuffer.isView(centerRaw)) {
+      cxToken = centerRaw.length > 0 ? centerRaw[0] : undefined;
+      cyToken = centerRaw.length > 1 ? centerRaw[1] : undefined;
+    } else if (typeof centerRaw === 'string' && centerRaw.trim() !== '') {
+      const text = centerRaw.trim();
+      const tokens = text.split(/\s+/).filter(Boolean);
+      if (tokens.length === 1) {
+        const low = tokens[0].toLowerCase();
+        if (low === 'top' || low === 'bottom') {
+          cxToken = 'center';
+          cyToken = tokens[0];
+        } else {
+          cxToken = tokens[0];
+        }
+      } else if (tokens.length >= 2) {
+        const firstLow = tokens[0].toLowerCase();
+        if (firstLow === 'top' || firstLow === 'bottom') {
+          cyToken = tokens[0];
+          cxToken = tokens[1];
+        } else {
+          cxToken = tokens[0];
+          cyToken = tokens[1];
+        }
+      }
+    }
+    if (cxToken === undefined) {
+      cxToken = spec.centerX !== undefined ? spec.centerX : spec.cx;
+    }
+    if (cyToken === undefined) {
+      cyToken = spec.centerY !== undefined ? spec.centerY : spec.cy;
+    }
+    if ((cxToken === undefined || cyToken === undefined)
+      && typeof descriptorRaw === 'string' && descriptorRaw.trim() !== '') {
+      const m = /^at\s+([\s\S]+)$/i.exec(descriptorRaw.trim());
+      if (m) {
+        const pair = m[1].trim().split(/\s+/).filter(Boolean);
+        if (pair.length === 1) {
+          const low = pair[0].toLowerCase();
+          if (low === 'top' || low === 'bottom') {
+            if (cxToken === undefined) cxToken = 'center';
+            if (cyToken === undefined) cyToken = pair[0];
+          } else {
+            if (cxToken === undefined) cxToken = pair[0];
+          }
+        } else if (pair.length >= 2) {
+          const firstLow = pair[0].toLowerCase();
+          const keyFirst = firstLow === 'top' || firstLow === 'bottom';
+          if (cxToken === undefined) cxToken = keyFirst ? pair[1] : pair[0];
+          if (cyToken === undefined) cyToken = keyFirst ? pair[0] : pair[1];
+        }
+      }
+    }
+  } catch (_e) {
+    cxToken = undefined;
+    cyToken = undefined;
+  }
+  return {
+    fromAngleDeg,
+    centerX: conicCenterAxisPx(cxToken, w, w * 0.5),
+    centerY: conicCenterAxisPx(cyToken, h, h * 0.5),
+    repeating: spec.repeating === true,
+  };
+}
+
+// M900: true when a gradient spec (or a bare spec's flat fields via `pick`)
+// declares a conic gradient. Kind carriers mirror the M854/M709 set
+// (kind/type/gradientType === 'conic', case-insensitive); a numeric
+// CONTRACT_KIND.CONIC_GRAD kind carrier also counts. Never throws.
+function isConicGradientSpec(gradientSpec, pick) {
+  try {
+    const carriers = [];
+    if (gradientSpec && typeof gradientSpec === 'object') {
+      carriers.push(gradientSpec.kind, gradientSpec.type, gradientSpec.gradientType);
+    }
+    if (typeof pick === 'function') {
+      const pk = pick('kind');
+      if (typeof pk === 'number' && Math.round(finiteOr(pk, NaN)) === CONIC_GRAD_KIND) return true;
+      if (typeof pk === 'string') carriers.push(pk);
+      carriers.push(pick('type'), pick('gradientType'));
+    }
+    for (const value of carriers) {
+      if (typeof value === 'string' && value.trim().toLowerCase() === 'conic') return true;
+    }
+    return false;
+  } catch (_e) {
+    return false;
+  }
+}
+
 export function glyphGradientFrameGeometry(norm, frame) {
   if (!norm || !frame) return null;
   const fx = finiteOr(frame[0], NaN);
@@ -1100,8 +1327,13 @@ export function createInstanceFields(specInput = {}, gradientTableBuilder) {
   const paramsRaw = pick('aParams');
   const kindFromParams = paramsRaw ? finiteOr(paramsRaw[0], RENDER_KIND.BOX) : undefined;
   const kindExplicit = pick('kind');
+  // M900 fix: a string kind carrier 'conic' (plan-item / M854 shape) must not
+  // fall through finiteOr -> BOX; map it to the conic kind explicitly.
+  const kindIsConicString = typeof kindExplicit === 'string'
+    && kindExplicit.trim().toLowerCase() === 'conic';
   let kind;
-  if (typeof kindExplicit === 'string') {
+  if (kindIsConicString) kind = CONIC_GRAD_KIND;
+  else if (typeof kindExplicit === 'string') {
     // M873: a string kind alias ('range'/'checkbox'/'radio' from a
     // formControl declaration that leaked onto a spec) is not a numeric
     // RENDER_KIND; treat it as BOX so control primitives pack correctly
@@ -1110,7 +1342,8 @@ export function createInstanceFields(specInput = {}, gradientTableBuilder) {
     kind = RENDER_KIND.BOX;
   } else if (kindExplicit !== undefined) kind = Math.round(finiteOr(kindExplicit, RENDER_KIND.BOX));
   else if (kindFromParams !== undefined) kind = Math.round(kindFromParams);
-  else if (gradientSpec) kind = (gradientSpec.kind === 'radial' || gradientSpec.type === 'radial') ? RENDER_KIND.RADIAL_GRAD : RENDER_KIND.LINEAR_GRAD;
+  else if (gradientSpec) kind = isConicGradientSpec(gradientSpec, null) ? CONIC_GRAD_KIND
+    : ((gradientSpec.kind === 'radial' || gradientSpec.type === 'radial') ? RENDER_KIND.RADIAL_GRAD : RENDER_KIND.LINEAR_GRAD);
   else kind = RENDER_KIND.BOX;
 
   const mat1Raw = pick('aMatLoc1');
@@ -1232,7 +1465,8 @@ export function createInstanceFields(specInput = {}, gradientTableBuilder) {
     ? pick('stopCount')
     : (gradientSpec && gradientSpec.stopCount !== undefined ? gradientSpec.stopCount : undefined);
 
-  const isGradientKind = kind === RENDER_KIND.LINEAR_GRAD || kind === RENDER_KIND.RADIAL_GRAD;
+  const isGradientKind = kind === RENDER_KIND.LINEAR_GRAD || kind === RENDER_KIND.RADIAL_GRAD
+    || kind === CONIC_GRAD_KIND;
   const legacyPlanGradient = Boolean(
     isGradientKind
     && planShape
@@ -1285,7 +1519,7 @@ export function createInstanceFields(specInput = {}, gradientTableBuilder) {
     // M629: explicit aExtra bypassed the gradient-kind branches below, so a
     // repeating-gradient spec arriving with pre-packed slots silently lost
     // GRADIENT_REPEAT. Honor the declaration on this path too (slots unchanged).
-    if ((kind === RENDER_KIND.LINEAR_GRAD || kind === RENDER_KIND.RADIAL_GRAD)
+    if ((kind === RENDER_KIND.LINEAR_GRAD || kind === RENDER_KIND.RADIAL_GRAD || kind === CONIC_GRAD_KIND)
       && ((gradientSpec && gradientSpec.repeating === true) || pick('repeating') === true)) {
       flags |= INSTANCE_FLAGS.GRADIENT_REPEAT;
     }
@@ -1394,6 +1628,62 @@ export function createInstanceFields(specInput = {}, gradientTableBuilder) {
     const cx = finiteOr(cxRaw, 0);
     const cy = finiteOr(cyRaw, 0);
     aExtra = [rx, ry, cx, cy];
+
+    const uvrRaw = pick('aUVRect') !== undefined ? pick('aUVRect') : (pick('uvRect') !== undefined ? pick('uvRect') : null);
+    const slotBase = uvrRaw ? finiteOr(uvrRaw[0], 0) : 0;
+    const slotCountRaw = uvrRaw ? finiteOr(uvrRaw[1], 0) : 0;
+    const sc = resolveGradientStops(slotBase, slotCountRaw > 0 ? slotCountRaw : undefined);
+    radialUV = [sc.stopBase, sc.stopCount, uvrRaw ? finiteOr(uvrRaw[2], 0) : 0, uvrRaw ? finiteOr(uvrRaw[3], 0) : 0];
+  } else if (kind === CONIC_GRAD_KIND) {
+    // M900 conic packing, mirroring the radial branch's slot discipline:
+    // aExtra carries [fromAngleDeg, centerOffX, centerOffY, borderWidth] and
+    // stopBase/stopCount ride aUVRect[0..1]. Geometry precedence mirrors
+    // radial: flat numeric fields win over the gradient spec, then
+    // generic/plan extra slots, then the shared conicGradientGeometry
+    // defaults (missing angle 0, missing center = box center). The geometry
+    // helper consumes the spec's own center/from carriers (M854 shapes),
+    // while flat spec fields (fromAngleDeg/centerX/centerY/cx/cy) override
+    // the corresponding axis only, exactly like the radial overrides below.
+    let slotCx;
+    let slotCy;
+    let slotBorder;
+    if (planShape && planExtra) {
+      slotCx = planExtra[1];
+      slotCy = planExtra[2];
+      slotBorder = planExtra[3];
+    } else if (genericExtra) {
+      slotCx = genericExtra[1];
+      slotCy = genericExtra[2];
+      slotBorder = genericExtra[3];
+    }
+    if ((gradientSpec && gradientSpec.repeating === true) || pick('repeating') === true) {
+      flags |= INSTANCE_FLAGS.GRADIENT_REPEAT;
+    }
+    const geomSrc = gradientSpec && typeof gradientSpec === 'object' ? gradientSpec : null;
+    const baseGeom = conicGradientGeometry(geomSrc, posSize[2], posSize[3]);
+    let fromRaw = pick('fromAngleDeg') !== undefined ? pick('fromAngleDeg')
+      : (pick('angleDeg') !== undefined ? pick('angleDeg')
+        : (pick('angle') !== undefined ? pick('angle') : undefined));
+    if (fromRaw === undefined && geomSrc) {
+      fromRaw = geomSrc.fromAngleDeg !== undefined ? geomSrc.fromAngleDeg
+        : (geomSrc.angleDeg !== undefined ? geomSrc.angleDeg
+          : (geomSrc.angle !== undefined ? geomSrc.angle : geomSrc.from));
+    }
+    if (fromRaw === undefined && planShape && planExtra) fromRaw = planExtra[0];
+    if (fromRaw === undefined && genericExtra) fromRaw = genericExtra[0];
+    const fromAngleDeg = finiteOr(fromRaw, baseGeom.fromAngleDeg);
+    let cxRaw = pick('centerX') !== undefined ? pick('centerX') : pick('cx');
+    if (cxRaw === undefined) cxRaw = slotCx;
+    let cyRaw = pick('centerY') !== undefined ? pick('centerY') : pick('cy');
+    if (cyRaw === undefined) cyRaw = slotCy;
+    const cx = cxRaw === undefined || cxRaw === null
+      ? baseGeom.centerX
+      : conicCenterAxisPx(cxRaw, posSize[2], baseGeom.centerX);
+    const cy = cyRaw === undefined || cyRaw === null
+      ? baseGeom.centerY
+      : conicCenterAxisPx(cyRaw, posSize[3], baseGeom.centerY);
+    const bw = borderWidthRaw !== undefined ? borderWidth : Math.max(0, finiteOr(slotBorder, borderWidth));
+    aExtra = [fromAngleDeg, cx, cy, bw];
 
     const uvrRaw = pick('aUVRect') !== undefined ? pick('aUVRect') : (pick('uvRect') !== undefined ? pick('uvRect') : null);
     const slotBase = uvrRaw ? finiteOr(uvrRaw[0], 0) : 0;
@@ -2046,7 +2336,8 @@ export function expandOutlineSpecs(spec) {
   }
   const kind = kindRaw !== undefined ? Math.round(finiteOr(kindRaw, RENDER_KIND.BOX)) : RENDER_KIND.BOX;
   if (kind !== RENDER_KIND.BOX && kind !== 0
-    && kind !== RENDER_KIND.LINEAR_GRAD && kind !== RENDER_KIND.RADIAL_GRAD) return [spec];
+    && kind !== RENDER_KIND.LINEAR_GRAD && kind !== RENDER_KIND.RADIAL_GRAD
+    && kind !== CONIC_GRAD_KIND) return [spec];
   // A pure outline band instance (role 'outline' or a prepacked OUTLINE
   // bit) is itself the paint; never expand it again.
   try {
@@ -2354,7 +2645,8 @@ export function expandBoxShadowSpecs(spec) {
   // (TEXTURE_QUAD / GLYPH / ART_TEXT_QUAD / SVG_QUAD / BACKDROP_BLUR /
   // LAYER_QUAD) keep passing through untouched.
   if (kind !== RENDER_KIND.BOX && kind !== 0
-    && kind !== RENDER_KIND.LINEAR_GRAD && kind !== RENDER_KIND.RADIAL_GRAD) return [spec];
+    && kind !== RENDER_KIND.LINEAR_GRAD && kind !== RENDER_KIND.RADIAL_GRAD
+    && kind !== CONIC_GRAD_KIND) return [spec];
   let layers = [];
   try {
     let raw = pickOuter('boxShadow');
@@ -3029,7 +3321,7 @@ function computeBatchesInto(data, count, options, outBatches, pool) {
       gradTableRef = m.gradTable;
     } else if (typeof options.gradTableFor === 'function') {
       gradTableRef = options.gradTableFor({ index: i, kind, texturePage: texPage, auxHandle, base });
-    } else if (options.gradTables != null && (kind === RENDER_KIND.LINEAR_GRAD || kind === RENDER_KIND.RADIAL_GRAD) && auxHandle >= 0) {
+    } else if (options.gradTables != null && (kind === RENDER_KIND.LINEAR_GRAD || kind === RENDER_KIND.RADIAL_GRAD || kind === CONIC_GRAD_KIND) && auxHandle >= 0) {
       const g = lookupTable(options.gradTables, auxHandle);
       gradTableRef = g !== undefined ? g : options.gradTable;
     } else {
@@ -3039,7 +3331,7 @@ function computeBatchesInto(data, count, options, outBatches, pool) {
 
     const scissor = m && m.scissor !== undefined ? m.scissor : (options.scissor !== undefined ? options.scissor : null);
       // M820: glyph gradient fills sample the same grad table.
-      const isGradient = kind === RENDER_KIND.LINEAR_GRAD || kind === RENDER_KIND.RADIAL_GRAD
+      const isGradient = kind === RENDER_KIND.LINEAR_GRAD || kind === RENDER_KIND.RADIAL_GRAD || kind === CONIC_GRAD_KIND
         || ((Math.round(data[base + OFF_FLAGS_FIELD]) & INSTANCE_FLAGS.GLYPH_GRADIENT_FILL) !== 0);
     // M788: clip slots are per-instance shader state (flat varying), so
     // instances with different slots merge freely; the batch flag only

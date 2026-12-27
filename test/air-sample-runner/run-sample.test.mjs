@@ -681,6 +681,9 @@ test('run-sample: runSample forwards dpr and script-errors into the runner URL a
       // M816: embedded presentation by default; live clock (no frozen pin).
       embedded: true,
       frozenClockMs: null,
+      // M904: default scaled from the overall budget (no --timeout-ms here,
+      // so the 30000ms runner default caps the per-call window at 30000ms).
+      cdpTimeoutMs: 30000,
     });
   });
 });

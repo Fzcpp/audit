@@ -53,6 +53,7 @@ export const WASM_MIGRATION_GAPS = Object.freeze([
   'pseudo-element-box-layout: ::before/::after 生成内容盒由 JS 引擎按宿主回调 options.getPseudoStyle / options.getPseudoBox / options.getPseudoContent 合成（伪元素 StyleRecord + 内容文本经 measureTextRun 测量，作为源元素首/尾子项进入块/行内/flex/grid/定位/裁剪流程），结果在 result.pseudos 以 Map<originNode, Map<"::before"|"::after", LayoutBox>> 暴露；Rust ABI 需增加按源节点的伪元素样式/内容输入通道与伪元素盒输出记录。',
   'aspect-ratio-and-replaced-intrinsic: StyleRecord 无 aspect-ratio 槽位，JS 经 options.getAspectRatio(node) / style 字符串字段注入（M813）；替换元素固有尺寸经节点 naturalWidth/naturalHeight 或 options.getIntrinsicSize(node) 注入。M841 起 JS 侧另行从内联 `<svg>` 的 viewBox 与 width/height 属性推导固有尺寸/固有比。Rust ABI 需契约补 aspect-ratio 槽位（或侧表）与按节点的固有尺寸输入通道。',
   'sticky-positioning: position:sticky（枚举 4）在 Rust 内核无任何处理；JS 侧 M845 Phase A 按静态流位置布局并在结果旁带 sticky 侧带元数据（静态边框盒 / margin 盒 / 已解析 inset px 或 null / 父 content-box 钳制 CB / inset 解析 CB / 子树记录区间），滚动期位移由宿主 scroll 层计算。Rust 迁移需补 sticky 枚举的流内收集语义与同一侧带输出通道，或显式把 sticky 子树委托给 JS 引擎。',
+  'table-layout-formatting: Rust 内核无表格格式化上下文（匿名盒 fixup、行优先占用放置、colspan/rowspan 展开、fixed/auto 列宽分配、border-separate 间距几何、caption 布局）；JS 侧 M868 已按 raw display（9..18，快照保留 rawDisplay、display 仍归一 BLOCK）分派 layoutTable，表格属性经 options.getTableStyle / getTableSpan 旁路通道注入（M858 五字段契约），collapse 冲突解析与折叠边框绘制未实现。Rust 迁移需补表格计划/放置输入通道与同一侧带输出通道，或显式把表格子树委托给 JS 引擎。',
 ]);
 
 function isExportObject(exportsObj) {
@@ -138,7 +139,7 @@ export function probeWasmLayoutSupport(wasmBytes, options = {}) {
 
 /**
  * wasm 适配器接口（保留）。始终返回可用的 JS 引擎；wasm 探测结果写入 capabilities。
- * @param {{ wasmBytes?: any, WebAssemblyModule?: object, getStyleRecord?: Function, styleOf?: Function, measureTextRun?: Function, getFlexBasis?: Function, getGridStyle?: Function, getRootFontSize?: Function, rootFontSize?: number, getMarginAuto?: Function, getVerticalAlign?: Function, getAspectRatio?: Function, getIntrinsicSize?: Function, getPseudoStyle?: Function, getPseudoBox?: Function, getPseudoContent?: Function }} [options]
+ * @param {{ wasmBytes?: any, WebAssemblyModule?: object, getStyleRecord?: Function, styleOf?: Function, measureTextRun?: Function, getFlexBasis?: Function, getGridStyle?: Function, getRootFontSize?: Function, rootFontSize?: number, getMarginAuto?: Function, getVerticalAlign?: Function, getAspectRatio?: Function, getIntrinsicSize?: Function, getPseudoStyle?: Function, getPseudoBox?: Function, getPseudoContent?: Function, getTableStyle?: Function, getTableSpan?: Function }} [options]
  */
 export function createWasmLayoutAdapter(options = {}) {
   return createLayoutEngine(options);
@@ -146,7 +147,7 @@ export function createWasmLayoutAdapter(options = {}) {
 
 /**
  * 创建布局引擎。返回对象：
- *   - `layoutTree(rootNode, { getStyleRecord, viewport, measureTextRun?, getFlexBasis?, getGridStyle?, getRootFontSize?, rootFontSize?, getMarginAuto?, getVerticalAlign?, getAspectRatio?, getIntrinsicSize?, getPseudoStyle?, getPseudoBox?, getPseudoContent? })`
+ *   - `layoutTree(rootNode, { getStyleRecord, viewport, measureTextRun?, getFlexBasis?, getGridStyle?, getRootFontSize?, rootFontSize?, getMarginAuto?, getVerticalAlign?, getAspectRatio?, getIntrinsicSize?, getPseudoStyle?, getPseudoBox?, getPseudoContent?, getTableStyle?, getTableSpan? })`
  *     → `{ nodes: Map<node, LayoutBox>, pseudos: Map<originNode, Map<'::before'|'::after', LayoutBox>>, sticky: Map<node, StickyMeta>, source: 'js'|'wasm', stats }`（`sticky` 为 M845 Phase A 旁带元数据：sticky 盒按流内静态位置布局、inset 不平移 `LayoutBox`，元数据含静态边框盒 / margin 盒 / 解析后 inset（px 或 null）/ 父 content-box 钳制 CB / inset 解析 CB / 子树 `[start,end)` 记录区间；滚动期位移由宿主 scroll 层计算）
  *   - `layoutPseudos(rootNode, options)` → 仅返回本次布局的 `pseudos` Map（等价于 `layoutTree(...).pseudos`）
  *   - `layoutSticky(rootNode, options)` → 仅返回本次布局的 `sticky` Map（等价于 `layoutTree(...).sticky`，M845）
@@ -173,6 +174,10 @@ export function createWasmLayoutAdapter(options = {}) {
  * `getAspectRatio(node)` 返回 CSS `aspect-ratio` 声明（M813 旁路通道，`16 / 9` / `2` / 数字 /
  * 描述对象，或 style 字符串字段 `aspectRatio`/`aspect-ratio`）；`getIntrinsicSize(node)` 返回替换元素
  * 固有尺寸 `{ width, height }`（或节点 `naturalWidth`/`naturalHeight`）。两者均可作为引擎级默认。
+ * `getTableStyle(node)` 返回表格五属性（M868 旁路通道，`{ tableLayout, borderCollapse,
+ * borderSpacing, captionSide, emptyCells }`，M858 side-record 契约）；`getTableSpan(node)`
+ * 返回 `{ colspan|colSpan, rowspan|rowSpan }` 或 `[colspan, rowspan]`；两者也可经 style
+ * 字符串字段给出（见 js-layout.mjs）。两者均可作为引擎级默认，被单次调用参数覆盖。
  */
 export function createLayoutEngine(options = {}) {
   const opts = options && typeof options === 'object' ? options : {};
@@ -191,6 +196,12 @@ export function createLayoutEngine(options = {}) {
     getPseudoStyle: opts.getPseudoStyle,
     getPseudoBox: opts.getPseudoBox,
     getPseudoContent: opts.getPseudoContent,
+    getFlexStyle: opts.getFlexStyle,
+    getAlignSelf: opts.getAlignSelf,
+    getAlignContent: opts.getAlignContent,
+    getFlexOrder: opts.getFlexOrder,
+    getTableStyle: opts.getTableStyle,
+    getTableSpan: opts.getTableSpan,
   });
   const wasmProbe = probeWasmLayoutSupport(opts.wasmBytes, {
     WebAssemblyModule: opts.WebAssemblyModule,

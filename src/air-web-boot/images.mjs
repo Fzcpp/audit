@@ -1,7 +1,7 @@
 /**
  * Document image loader, SVG decode adapter and resource-map helpers for air-web-boot.
  *
- * `createDocumentImageLoader({ env, platform, getBaseUrl, baseUrl, fetchBytes })` returns the
+ * `createDocumentImageLoader({ env, platform, getBaseUrl, baseUrl, fetchBytes, fetchTimeoutMs, decodeTimeoutMs, imageElementTimeoutMs })` returns the
  * loader attached through `doc.setImageLoader(loader)` (M559 vnode contract):
  *   - `load(src, img)` resolves relative `src` values against the live document base URL,
  *     reads `data:` URLs inline (pure JS base64 / percent decoding, no host globals), otherwise
@@ -22,7 +22,7 @@
  *     each in-flight load (`{ id, src, url, startedAt }`) for per-source age diagnostics
  *     (M701 R4), where `startedAt` is read from the injected `now` clock (defaults to 0 when absent).
  *
- * `createSvgImageDecoder({ env, platform })` returns the `decodeImage(dataUrl, request)`
+ * `createSvgImageDecoder({ env, platform, decodeTimeoutMs, imageElementTimeoutMs })` returns the `decodeImage(dataUrl, request)`
  * adapter consumed by air-svg's raster cache (M564): data URL bytes are produced by the shared
  * data URL decoder and rasterized through `env.createImageBitmap` (Blob when `env.Blob` exists),
  * then `platform.decodeImage`, then `env.decodeImage`, normalizing to `{ image, width, height }`.
@@ -87,6 +87,59 @@ function boundedErrorText(err) {
 function positiveTimeoutMs(value) {
   const n = Number(value);
   return Number.isFinite(n) && n > 0 ? n : null;
+}
+
+// M891: image legs with no liveness bound. A decoder/fetch promise that never
+// settles (headless-Chrome first `createImageBitmap`/fetch stall, hibernated
+// GPU process, wedged network) previously held boot's media gate `pending`
+// forever: the gate's 5000ms budget only fails frames open, it never settles
+// the load, so the runner's frame wait timed out with `decoded 0`. Each leg is
+// now raced against a budget: `options.fetchTimeoutMs` / `options.decodeTimeoutMs`
+// (positive finite ms). Behaviour by value: `undefined` (the boot/runner
+// default) uses `IMAGE_LEG_TIMEOUT_DEFAULT_MS` (15s — cold first fetch in
+// headless Chrome has been observed at ~10s, so the default must clear cold
+// warm-up while still bounding a wedged leg); `null` disables the bound
+// (historical unbounded behaviour for embedders that set their own budgets).
+// On expiry the leg fails closed with a `timed out` Error so the load settles
+// as a counted failure (or falls through to the next leg); the abandoned
+// underlying promise keeps running but its late settle is ignored (same
+// contract as the SVG `<img>` timeout below and boot's M786 decode race).
+// `globalThis` timers stay inside try/catch like `loadImageElement`: a host
+// without timers simply gets no bound rather than a throw.
+export const IMAGE_LEG_TIMEOUT_DEFAULT_MS = 15000;
+
+function legTimeoutMs(value, fallbackMs) {
+  if (value === undefined) return fallbackMs;
+  if (value === null) return null;
+  return positiveTimeoutMs(value);
+}
+function raceLegTimeout(promise, timeoutMs, label) {
+  if (timeoutMs === null) return promise;
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    let timer = null;
+    const settle = (fn, value) => {
+      if (settled) return;
+      settled = true;
+      if (timer !== null) {
+        try { globalThis.clearTimeout(timer); } catch { /* ignore */ }
+        timer = null;
+      }
+      fn(value);
+    };
+    try {
+      timer = globalThis.setTimeout(
+        () => settle(reject, new Error(`${label} timed out after ${timeoutMs}ms`)),
+        timeoutMs,
+      );
+    } catch {
+      timer = null;
+    }
+    Promise.resolve(promise).then(
+      (value) => settle(resolve, value),
+      (err) => settle(reject, err),
+    );
+  });
 }
 
 function positiveDimension() {
@@ -324,6 +377,7 @@ export function createDocumentImageLoader(options = {}) {
     decoded: 0,
     failed: 0,
     fetchCalls: 0,
+    fetchTimeouts: 0,
     decodeCalls: 0,
     dataUrlCalls: 0,
     imageElement: 0,
@@ -331,6 +385,8 @@ export function createDocumentImageLoader(options = {}) {
     lastFailure: null,
   };
   const imageElementTimeoutMs = positiveTimeoutMs(opts.imageElementTimeoutMs);
+  const fetchTimeoutMs = legTimeoutMs(opts.fetchTimeoutMs, IMAGE_LEG_TIMEOUT_DEFAULT_MS);
+  const decodeTimeoutMs = legTimeoutMs(opts.decodeTimeoutMs, IMAGE_LEG_TIMEOUT_DEFAULT_MS);
   let pending = 0;
   let pendingSeq = 0;
   const pendingEntries = new Map();
@@ -374,7 +430,7 @@ export function createDocumentImageLoader(options = {}) {
     }
     for (let i = 0; i < attempts.length; i += 1) {
       try {
-        const decoded = await attempts[i]();
+        const decoded = await raceLegTimeout(attempts[i](), decodeTimeoutMs, 'document image decode');
         const normalized = normalizeDecodedImage(decoded, meta);
         if (normalized) return normalized;
         failures.push('decoder returned an invalid image result');
@@ -385,11 +441,22 @@ export function createDocumentImageLoader(options = {}) {
     // M780: hosts that reject every Blob-sourced bitmap (M711 headless Chrome)
     // must not fail closed here when the same bytes decode through an <img>
     // element. Only self-contained sources qualify: inline data URLs and
-    // URL-direct loads (no fetch leg ran). Fetched bytes stop at the byte
-    // decoders - re-encoding a remote payload is both wasteful and lossy.
-    const elementSrc = meta && meta.kind !== 'fetched'
-      ? imageElementSrcFor(typeof meta.url === 'string' ? meta.url : null, bytesOf(input), meta.mime)
-      : null;
+    // URL-direct loads (no fetch leg ran). M891: fetched bytes whose decoder
+    // legs timed out (never settled) also qualify — the fetched bytes are
+    // re-encoded to a data URL for the element leg instead of holding the
+    // media gate pending forever; a fetched leg that rejected for a real
+    // decode error still stops at the byte decoders (re-encoding is wasteful
+    // and lossy, M780). Fetched loads carry no parsed mime, so the re-encode
+    // type is sniffed from the payload magic instead of assuming octet-stream.
+    // A fetched retry must load the fetched bytes, never the URL again (the
+    // URL-direct leg would just re-fetch into the same wedged decoder path),
+    // so it goes through imageElementSrcFor with a null URL.
+    const timedOut = failures.some((f) => typeof f === 'string' && f.includes('timed out'));
+    const elementSrc = meta && timedOut && meta.kind === 'fetched'
+      ? imageElementSrcFor(null, bytesOf(input), meta.mime || sniffImageMime(bytesOf(input)))
+      : (meta && meta.kind !== 'fetched'
+        ? imageElementSrcFor(typeof meta.url === 'string' ? meta.url : null, bytesOf(input), meta.mime)
+        : null);
     const ImageCtor = elementSrc ? svgImageConstructorOf(env) : null;
     if (ImageCtor) {
       try {
@@ -398,7 +465,11 @@ export function createDocumentImageLoader(options = {}) {
         let decodeError = null;
         if (env && typeof env.createImageBitmap === 'function') {
           try {
-            decoded = await env.createImageBitmap(img);
+            decoded = await raceLegTimeout(
+              env.createImageBitmap(img),
+              decodeTimeoutMs,
+              'document image decode',
+            );
           } catch (err) {
             decodeError = err;
           }
@@ -464,11 +535,24 @@ export function createDocumentImageLoader(options = {}) {
         stats.fetchCalls += 1;
         let res;
         try {
-          res = await fetchFn(resolvedUrl);
+          res = await raceLegTimeout(fetchFn(resolvedUrl), fetchTimeoutMs, 'document image fetch');
         } catch (err) {
+          // M891: a fetch that never settled is a timeout failure, not a fetch
+          // rejection — keep it attributable in stats and in the message.
+          if (/timed out/.test(errorText(err))) stats.fetchTimeouts += 1;
           throw new Error(`image fetch failed for ${resolvedUrl}: ${errorText(err)}`);
         }
-        const bytes = await readResponseBytes(res, resolvedUrl);
+        let bytes;
+        try {
+          bytes = await raceLegTimeout(
+            readResponseBytes(res, resolvedUrl),
+            fetchTimeoutMs,
+            'document image fetch',
+          );
+        } catch (err) {
+          if (/timed out/.test(errorText(err))) stats.fetchTimeouts += 1;
+          throw new Error(`image fetch failed for ${resolvedUrl}: ${errorText(err)}`);
+        }
         if (!bytes || bytes.byteLength === 0) {
           throw new Error(`image fetch returned empty bytes for ${resolvedUrl}`);
         }
@@ -609,6 +693,30 @@ function loadImageElement(ImageCtor, src, timeoutMs) {
   });
 }
 
+// M891: payload-magic mime sniff for fetched bytes with no parsed mime (the
+// fetched leg previously discarded the response content-type). PNG/JPEG/GIF/
+// WebP signatures plus an SVG-markup probe; anything else stays octet-stream
+// (the element leg then still tries, but a browser will refuse it — fail
+// closed with the element-leg cause instead of hanging). Power-of-byte checks
+// only; no host globals.
+function sniffImageMime(bytes) {
+  if (!bytes || bytes.byteLength < 4) return null;
+  if (bytes[0] === 0x89 && bytes[1] === 0x50 && bytes[2] === 0x4e && bytes[3] === 0x47) return 'image/png';
+  if (bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff) return 'image/jpeg';
+  if (bytes[0] === 0x47 && bytes[1] === 0x49 && bytes[2] === 0x46 && bytes[3] === 0x38) return 'image/gif';
+  if (bytes.byteLength >= 12
+    && bytes[0] === 0x52 && bytes[1] === 0x49 && bytes[2] === 0x46 && bytes[3] === 0x46
+    && bytes[8] === 0x57 && bytes[9] === 0x45 && bytes[10] === 0x42 && bytes[11] === 0x50) return 'image/webp';
+  const head = bytes.byteLength > 512 ? bytes.subarray(0, 512) : bytes;
+  let text = '';
+  for (let i = 0; i < head.length; i += 1) {
+    if (head[i] >= 0x80) { text = ''; break; }
+    text += String.fromCharCode(head[i]);
+  }
+  if (text && /<\?xml|<\s*svg[\s>]/i.test(text)) return 'image/svg+xml';
+  return null;
+}
+
 // Resolve the off-DOM image element for a source the byte decoders already rejected
 // (M780): data URLs and URL-direct sources load as-is; raw bytes of a known mime are
 // re-encoded to a data URL (SVG markup is UTF-8 text; raster payloads go base64).
@@ -663,6 +771,7 @@ export function createSvgImageDecoder(options = {}) {
   const platform = isObjectLike(opts.platform) ? opts.platform : null;
   const stats = { calls: 0, createImageBitmap: 0, platform: 0, env: 0, imageElement: 0, failed: 0, lastError: null, lastFailure: null };
   const imageElementTimeoutMs = positiveTimeoutMs(opts.imageElementTimeoutMs);
+  const decodeTimeoutMs = legTimeoutMs(opts.decodeTimeoutMs, IMAGE_LEG_TIMEOUT_DEFAULT_MS);
 
   async function decodeSvgImage(dataUrl, request) {
     stats.calls += 1;
@@ -693,7 +802,11 @@ export function createSvgImageDecoder(options = {}) {
     if (env && typeof env.createImageBitmap === 'function') {
       try {
         const input = inputBytes ? blobInputFor(env, inputBytes, mime) : dataUrl;
-        const decoded = await env.createImageBitmap(input);
+        const decoded = await raceLegTimeout(
+          env.createImageBitmap(input),
+          decodeTimeoutMs,
+          'svg image decode',
+        );
         const normalized = normalizeDecodedImage(decoded, meta);
         if (normalized) {
           stats.createImageBitmap += 1;
@@ -706,7 +819,11 @@ export function createSvgImageDecoder(options = {}) {
     }
     if (platform && typeof platform.decodeImage === 'function') {
       try {
-        const decoded = await platform.decodeImage(inputBytes !== null ? inputBytes : dataUrl);
+        const decoded = await raceLegTimeout(
+          platform.decodeImage(inputBytes !== null ? inputBytes : dataUrl),
+          decodeTimeoutMs,
+          'svg image decode',
+        );
         const normalized = normalizeDecodedImage(decoded, meta);
         if (normalized) {
           stats.platform += 1;
@@ -719,7 +836,11 @@ export function createSvgImageDecoder(options = {}) {
     }
     if (env && typeof env.decodeImage === 'function') {
       try {
-        const decoded = await env.decodeImage(inputBytes !== null ? inputBytes : dataUrl);
+        const decoded = await raceLegTimeout(
+          env.decodeImage(inputBytes !== null ? inputBytes : dataUrl),
+          decodeTimeoutMs,
+          'svg image decode',
+        );
         const normalized = normalizeDecodedImage(decoded, meta);
         if (normalized) {
           stats.env += 1;
@@ -754,7 +875,11 @@ export function createSvgImageDecoder(options = {}) {
         let decodeError = null;
         if (env && typeof env.createImageBitmap === 'function') {
           try {
-            decoded = await env.createImageBitmap(img);
+            decoded = await raceLegTimeout(
+              env.createImageBitmap(img),
+              decodeTimeoutMs,
+              'svg image decode',
+            );
           } catch (err) {
             decodeError = err;
           }

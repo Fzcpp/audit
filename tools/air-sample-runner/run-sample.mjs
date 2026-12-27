@@ -19,7 +19,7 @@
  *     boot WebGL2 context keeps its last frame readable for webgl2-3d games)
  * The runner viewport `--width/--height/--dpr` is applied to Chrome itself
  * (`--force-device-scale-factor=<dpr>` + `Emulation.setDeviceMetricsOverride`) as well as to the
- * page config; junk CLI values for `--width/--height/--dpr/--timeout-ms/--min-frames` are refused
+ * page config; junk CLI values for `--width/--height/--dpr/--timeout-ms/--cdp-timeout-ms/--min-frames` are refused
  * as usage errors (exit 2) instead of silently falling back to defaults. The report's
  * `diagnostics` block copies the boot's full present-counter split (M609: canvas2d
  * `uploadedFrames`/`presentedFrames` plus `sharedGlFrames`/`sharedGlPresentedFrames` for
@@ -45,7 +45,7 @@
  * Usage:
  *   node tools/air-sample-runner/run-sample.mjs [--game <id>] [--game-dir <dir>]
  *     [--games-root <dir>] [--chrome <path>] [--out <report.json>] [--screenshot <shot.png>]
- *     [--timeout-ms <ms>] [--width W --height H] [--dpr N] [--min-frames N]
+ *     [--timeout-ms <ms>] [--cdp-timeout-ms <ms>] [--width W --height H] [--dpr N] [--min-frames N]
  *     [--pin-render-scale 0.5|0.75|1] [--pin-auto-quality off] [--hold-clock|--no-hold-clock]
  *     [--audio|--no-audio] [--standalone|--embedded] [--frozen-clock <ms>|--freeze-clock|--no-frozen-clock]
  *     [--script-errors throw|record] [--keep-profile] [--ignore-browser-locks]
@@ -78,6 +78,14 @@ export const DEFAULT_RUNNER_TIMEOUT_MS = 30000;
 export const DEFAULT_CDP_CALL_TIMEOUT_MS = 10000;
 export const DEFAULT_RUNNER_VIEWPORT = Object.freeze({ width: 1000, height: 900, dpr: 1 });
 export const DEFAULT_MIN_FRAMES = 3;
+// M904: the per-CDP-call timeout (`cdp.send` reject timer) — raised from the
+// old hard 10000ms cap, which failed closed on heavy real-Chrome boots (Three
+// compile under external load) mid-poll after a few frames. The default now
+// scales with the overall boot budget (see `resolveCdpTimeoutMs`); the legacy
+// 10000 above is kept only as the exported floor/default constant name.
+export const DEFAULT_CDP_TIMEOUT_MS = 30000;
+export const MIN_CDP_TIMEOUT_MS = 1000;
+export const MAX_CDP_TIMEOUT_MS = 600000;
 
 const RUNNER_TEMP_PREFIX = 'air-sample-runner-';
 
@@ -107,6 +115,31 @@ function positiveInt(raw, fallback) {
 function positiveNumber(raw, fallback) {
   const n = Number(raw);
   return Number.isFinite(n) && n > 0 ? n : fallback;
+}
+
+/**
+ * M904: resolve the effective per-CDP-call timeout (the `cdp.send` reject
+ * timer in `createCdpClient`, which surfaces as
+ * `CDP Runtime.evaluate timed out after <ms>ms`).
+ *
+ * Precedence: an explicit positive-integer `cdpTimeoutMs` (CLI
+ * `--cdp-timeout-ms` or programmatic `options.cdpTimeoutMs`) wins verbatim —
+ * bounded only by the sanity [MIN, MAX] clamp so a typo cannot hang a run
+ * forever. Without one, the timeout scales with the overall boot budget:
+ * `min(timeoutMs, DEFAULT_CDP_TIMEOUT_MS)` so the default 30000ms boot budget
+ * yields a tolerant 30000ms per-call window (vs the old hard 10000ms cap),
+ * while a smaller `--timeout-ms` (fast unit tests) keeps a proportionally
+ * smaller window. Junk explicit values fall back to the scaled default,
+ * mirroring `positiveInt` semantics elsewhere in this module.
+ */
+export function resolveCdpTimeoutMs(options = {}) {
+  const opts = options && typeof options === 'object' ? options : {};
+  const explicit = Number(opts.cdpTimeoutMs);
+  if (Number.isInteger(explicit) && explicit > 0) {
+    return Math.min(Math.max(explicit, MIN_CDP_TIMEOUT_MS), MAX_CDP_TIMEOUT_MS);
+  }
+  const overall = positiveInt(opts.timeoutMs, DEFAULT_RUNNER_TIMEOUT_MS);
+  return Math.min(overall, DEFAULT_CDP_TIMEOUT_MS);
 }
 
 /**
@@ -300,6 +333,7 @@ export function parseSampleArgs(argv = process.argv.slice(2)) {
       case '--out': options.reportPath = next(); break;
       case '--screenshot': options.screenshotPath = next(); break;
       case '--timeout-ms': options.timeoutMs = requirePositiveIntArg(arg, next()); break;
+      case '--cdp-timeout-ms': options.cdpTimeoutMs = requirePositiveIntArg(arg, next()); break;
       case '--width': options.width = requirePositiveIntArg(arg, next()); break;
       case '--height': options.height = requirePositiveIntArg(arg, next()); break;
       case '--dpr': options.dpr = requirePositiveNumberArg(arg, next()); break;
@@ -374,6 +408,7 @@ export function formatSampleHelp() {
     '  --out <file.json>        Report JSON path inside an out/ directory (default: out/air-sample-runner/<game>/report.json; reports/ and non-out paths refused)',
     '  --screenshot <file.png>  Screenshot PNG path inside an out/ directory (default: alongside report as screenshot.png)',
     '  --timeout-ms <ms>        Overall boot/ready wait budget (default: 30000)',
+    '  --cdp-timeout-ms <ms>    Per-CDP-call timeout (Runtime.evaluate etc.; default: min(--timeout-ms, 30000))',
     '  --width <px>             Runner viewport width (default: 1000)',
     '  --height <px>            Runner viewport height (default: 900)',
     '  --dpr <n>                Runner device pixel ratio applied to Chrome emulation and page config (default: 1)',
@@ -1225,6 +1260,12 @@ export function buildSampleReport(captured = {}, options = {}) {
       // is the sanitised seed or `null` for the live clock.
       embedded: effectiveEmbedded,
       frozenClockMs: effectiveFrozenClockMs,
+      // M904: effective per-CDP-call timeout that was (or would be) used for
+      // this run — explicit --cdp-timeout-ms wins, otherwise scaled from the
+      // overall boot budget (see resolveCdpTimeoutMs). The older hard
+      // 10000ms cap is gone, so functional sampling under external Chrome
+      // load no longer fails closed mid-poll on that value alone.
+      cdpTimeoutMs: resolveCdpTimeoutMs(opts),
     },
     qualityPin: sample && isObjectLike(sample.qualityPin)
       ? {
@@ -1480,6 +1521,11 @@ export async function captureSampleInChrome(options, deps = {}) {
   let profileCleanupResult = null;
   let returnedResult = null;
   const timeoutMs = positiveInt(options.timeoutMs, DEFAULT_RUNNER_TIMEOUT_MS);
+  // M904: per-CDP-call timeout (explicit --cdp-timeout-ms wins; otherwise
+  // scaled from the overall boot budget — never the old hard 10000ms cap for
+  // functional sampling). Threaded into the CDP client factory and recorded
+  // on the result so the report can surface the effective value.
+  const cdpTimeoutMs = resolveCdpTimeoutMs(options);
   const width = positiveInt(options.width, DEFAULT_RUNNER_VIEWPORT.width);
   const height = positiveInt(options.height, DEFAULT_RUNNER_VIEWPORT.height);
   const dpr = positiveNumber(options.dpr, DEFAULT_RUNNER_VIEWPORT.dpr);
@@ -1580,7 +1626,7 @@ export async function captureSampleInChrome(options, deps = {}) {
     }
 
     const WebSocketCtor = resolveCdpWebSocketCtor(deps);
-    cdp = cdpFactory(wsUrl, { callTimeoutMs: DEFAULT_CDP_CALL_TIMEOUT_MS, WebSocket: WebSocketCtor });
+    cdp = cdpFactory(wsUrl, { callTimeoutMs: cdpTimeoutMs, WebSocket: WebSocketCtor });
     await cdp.connect();
 
     const targets = await cdp.send('Target.getTargets');
@@ -1739,6 +1785,7 @@ export async function captureSampleInChrome(options, deps = {}) {
       chromePath: options.chromePath,
       chromeVersion,
       chromeArgs,
+      cdpTimeoutMs,
       dpr,
       sample,
       probe,

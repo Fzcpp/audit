@@ -109,6 +109,8 @@ export class VirtualDocument extends VNode {
     this._platform = null;
     this._eventErrorHandler = null;
     this._layoutProvider = null;
+    this._animations = [];
+    this._animationClock = null;
     this._canvasBackend = null;
     this._imageLoader = null;
     this._imageCache = new Map();
@@ -622,6 +624,42 @@ export class VirtualDocument extends VNode {
   }
   setEventListenerErrorHandler(fn) {
     this._eventErrorHandler = typeof fn === 'function' ? fn : null;
+  }
+  // ---- WAAPI 注册表（M901，见 waapi.mjs）：文档级动画列表 + 可注入时钟 ----
+  _registerAnimation(anim) {
+    if (!anim) return;
+    if (!Array.isArray(this._animations)) this._animations = [];
+    if (!this._animations.includes(anim)) this._animations.push(anim);
+  }
+  _unregisterAnimation(anim) {
+    if (!Array.isArray(this._animations)) return;
+    const i = this._animations.indexOf(anim);
+    if (i >= 0) this._animations.splice(i, 1);
+  }
+  /** 全部存活动画（running/paused/finished-fill）；Document.getAnimations() 面。 */
+  getAnimations() {
+    return (Array.isArray(this._animations) ? [...this._animations] : [])
+      .filter((a) => a && (a.playState === 'running' || a.playState === 'paused' || a.playState === 'finished'));
+  }
+  /** 注入 WAAPI 时钟（函数或 null）；未注入时 waapi 回退 Date.now。 */
+  setAnimationClock(fn) {
+    this._animationClock = typeof fn === 'function' ? fn : null;
+    return this._animationClock;
+  }
+  _animationNow() {
+    if (typeof this._animationClock === 'function') {
+      const v = Number(this._animationClock());
+      if (Number.isFinite(v)) return v;
+    }
+    return Date.now();
+  }
+  /** 显式推进 WAAPI 时钟后同步刷新全部运行中动画（测试与无定时器宿主用）。 */
+  tickAnimations() {
+    const list = Array.isArray(this._animations) ? [...this._animations] : [];
+    for (const anim of list) {
+      if (anim && anim.playState === 'running' && typeof anim._tick === 'function') anim._tick();
+    }
+    return this.getAnimations();
   }
   setPseudoState(nodeOrId, name, active) {
     const node = typeof nodeOrId === 'string' ? this.getElementById(nodeOrId) : nodeOrId;

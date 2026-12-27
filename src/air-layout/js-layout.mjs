@@ -124,14 +124,30 @@
  *   `text-bottom` 贴最高文本底边；px 数值 / 百分比 / `sub` / `super` 及未知字符串值按已声明
  *   baseline 回退（不猜测基线偏移量）。单行文本项的 `vertical-align` 仅在存在其他行内项（行项数 >1）时
  *   生效；跨多行的文本盒不按单盒整体平移（多片段行内盒留待后续专项），仍以其末行框顶边参与当前行 `text-top` 参照。
- * - 表格显示类型（M709）：`air-contracts` 的 `DISPLAY` 枚举已追加 table / inline-table /
- *   table-row-group / table-header-group / table-footer-group / table-row / table-cell /
- *   table-column-group / table-column / table-caption（9..18）。布局读取快照时经
- *   `normalizeDisplayValue` 把全部 table-* 值显式映射为 `BLOCK`（包含块流级降级；行分组、
- *   列分配、span 与 caption 布局由后续 layoutTable 专项实现）；枚举外/非整数/NaN 值同样
- *   归一为 `BLOCK`，既存 `CONTENTS`（8）保持既有行内级行为不变。float / clear 仍无
- *   StyleRecord 槽位：引擎当前忽略 `float` / `clear` 字符串字段，浮动盒按正常流摆放
- *   （见 audit/out/m658-air-layout/report.md）。
+ * - 表格布局（M868，继 M709 降级与 M823 调研）：`air-contracts` 的 `DISPLAY` 枚举
+ *   table / inline-table / table-row-group / table-header-group / table-footer-group /
+ *   table-row / table-cell / table-column-group / table-column / table-caption（9..18）
+ *   在快照中保留 `rawDisplay`，`display` 仍经 `normalizeDisplayValue` 映射为 `BLOCK`
+ *   （枚举外/非整数/NaN 值同样归一为 `BLOCK`，既存 `CONTENTS`（8）保持行内级行为）。
+ *   `layoutElement` 按 raw display 分派 `layoutTable`（9/10）做真实表格格式化：
+ *   匿名盒 fixup（游离 cell/row/内容被包入匿名 cell/row/group，contents 展开、
+ *   纯空白文本丢弃、caption 抽出、col/colgroup 只贡献列宽提示不生成盒子、
+ *   thead 组前置/tfoot 组后置）、行优先占用放置（colspan/rowspan，rowspan=0 取
+ *   本组剩余行、跨组钳制、列数上限 1000）、fixed/auto 列宽简化分配、逐单元格
+ *   speculative 布局定行高（含跨行高度赤字均摊与定高表格余量均摊）、单元格
+ *   vertical-align 经 `shiftRecords` 平移（未声明按 baseline）、caption 基础
+ *   布局（caption-side top/bottom）、border-separate 的 border-spacing 几何
+ *   （collapse 时 spacing 为 0）。脱离表格上下文的孤儿 row/group/cell/caption/col
+ *   仍走 BLOCK 降级（M709 钉）。表格属性经旁路通道供给（80 字记录无槽位，
+ *   M858 契约）：`options.getTableStyle(node)`→ `{ tableLayout, borderCollapse,
+ *   borderSpacing, captionSide, emptyCells }` 或 style 字符串字段，跨度经
+ *   `options.getTableSpan(node)`→ `{ colspan|colSpan, rowspan|rowSpan }` 或
+ *   节点字段/属性（`colSpan`/`rowSpan`/`getAttribute('colspan')` 等）。
+ *   简化口径：inline-table 暂按块级表格摆放（行内放置留后续）；cell margin 与
+ *   row/col 的 padding/border 不参与表格几何；fixed 列宽提示按 border-box 列宽
+ *   解释；colspan=0 按 1 处理；empty-cells 只影响绘制不影响几何。float / clear
+ *   仍无 StyleRecord 槽位：引擎当前忽略 `float` / `clear` 字符串字段，浮动盒按
+ *   正常流摆放（见 audit/out/m658-air-layout/report.md）。
  * - 行内基线对齐在嵌套 inline 容器内部递归生效（内层 `layoutInlineRun` 独立结算），外层行仅按
  *   子项 margin-box 高度参与父行对齐，不做基线穿透聚合（CSS2 §9.4.2 的基线继承需宿主度量提供文本基线
  *   偏移，当前 `measureTextRun` 无 baseline 字段，故以行框底边近似）。
@@ -284,8 +300,9 @@ export const LAYOUT_SPEC = Object.freeze({
   boxSizingHonored: true,
   marginCollapse: false,
   units: Object.freeze(['PX', 'PCT', 'EM', 'REM', 'VW', 'VH', 'AUTO', 'NONE']),
-  displays: Object.freeze(['NONE', 'BLOCK', 'INLINE', 'INLINE_BLOCK', 'FLEX', 'INLINE_FLEX', 'GRID-via-options.getGridStyle', 'INLINE_GRID-via-options.getGridStyle', 'GRID-as-block-flow-fallback', 'INLINE_GRID-as-inline-block-fallback', 'UNKNOWN-as-BLOCK', 'CONTENTS-as-inline-level', 'TABLE..TABLE_CAPTION-as-BLOCK (M709 documented degradation until layoutTable)']),
-  tableDisplayDegradation: 'M709: every table-* DISPLAY value maps to BLOCK block flow until the layoutTable mission',
+  displays: Object.freeze(['NONE', 'BLOCK', 'INLINE', 'INLINE_BLOCK', 'FLEX', 'INLINE_FLEX', 'GRID-via-options.getGridStyle', 'INLINE_GRID-via-options.getGridStyle', 'GRID-as-block-flow-fallback', 'INLINE_GRID-as-inline-block-fallback', 'UNKNOWN-as-BLOCK', 'CONTENTS-as-inline-level', 'TABLE..TABLE_CAPTION-via-layoutTable (M868)', 'TABLE/INLINE_TABLE-via-layoutTable (M868)', 'orphan TABLE_ROW..TABLE_CAPTION-as-BLOCK fallback (M868)']),
+  tableLayoutVia: 'options.getTableStyle|options.getTableSpan|style-record/node.style tableLayout|border-collapse|border-spacing|caption-side|empty-cells string fields (M868; M858 side-record keywords)',
+  tableDisplayDegradation: 'M868: snapshots keep rawDisplay 9..18 while display normalizes to BLOCK; layoutElement dispatches raw TABLE/INLINE_TABLE table boxes to layoutTable, orphan row/group/cell/caption/col keep the M709 BLOCK degradation',
   verticalAlignVia: 'options.getVerticalAlign|style-record/node.style verticalAlign|vertical-align string fields (undeclared=no-offset, declared baseline aligns to line baseline)',
   positions: Object.freeze(['STATIC', 'RELATIVE', 'ABSOLUTE', 'FIXED', 'STICKY-in-flow+meta(SCROLL-PHASE-DISPLACEMENT)']),
   stickyVia: 'M845 Phase A: sticky boxes lay out in flow at their static position (insets never shift LayoutBox.x/y; no scroll input to layoutTree); result.sticky is a side-band Map<node, meta> with the unfaded static border box, margin box, resolved px insets (null = auto/unresolved), clamp CB = parent content box, inset-resolution CB (parent content box, or the grid area for grid items), and the [start,end) record range of the subtree; displacement is computed at scroll/paint time by the scroll layer (M822 §5).',
@@ -335,14 +352,31 @@ function isFlexDisplay(d) {
   return d === DISPLAY.FLEX || d === DISPLAY.INLINE_FLEX;
 }
 
-// M709: DISPLAY 枚举外的值（含未知/非整数）归一为 BLOCK；table-*（9..18）在
-// layoutTable 专项前显式降级为 BLOCK 块流；既存 0..8（含 CONTENTS）原样保留。
+// M709/M868: DISPLAY 枚举外的值（含未知/非整数）归一为 BLOCK；既存 0..8
+// （含 CONTENTS）原样保留。table-*（9..18）快照保留 rawDisplay（layoutTable
+// 分派与匿名盒 fixup 按原始值分类），display 仍归一为 BLOCK 以保持非表格
+// 上下文（孤儿 row/cell、行内/块流归类、既存 intrinsics）的安全降级。
 function normalizeDisplayValue(rawDisplay) {
   if (typeof rawDisplay === 'number' && Number.isInteger(rawDisplay)) {
     if (rawDisplay >= DISPLAY.NONE && rawDisplay <= DISPLAY.CONTENTS) return rawDisplay;
     if (rawDisplay >= DISPLAY.TABLE && rawDisplay <= DISPLAY.TABLE_CAPTION) return DISPLAY.BLOCK;
   }
   return DISPLAY.BLOCK;
+}
+
+function rawTableDisplayValue(rawDisplay) {
+  if (typeof rawDisplay === 'number' && Number.isInteger(rawDisplay)
+    && rawDisplay >= DISPLAY.TABLE && rawDisplay <= DISPLAY.TABLE_CAPTION) {
+    return rawDisplay;
+  }
+  return 0;
+}
+
+// M868: a snapshot paints as a real table only for raw TABLE/INLINE_TABLE.
+// Row/group/cell/caption/col roots keep BLOCK degradation (M709 pins), and
+// the table-internal formatters dispatch on rawDisplay instead.
+function isTableDisplay(d) {
+  return d === DISPLAY.TABLE || d === DISPLAY.INLINE_TABLE;
 }
 
 function intersectRect(a, b) {
@@ -981,9 +1015,11 @@ function readLen(rec, unitKey) {
 function readStyleSnapshot(rec) {
   const f = (key) => readStyleF32(rec, STYLE_U32[key]);
   const u = (key) => readStyleU32(rec, STYLE_U32[key]);
-  const display = normalizeDisplayValue(u('DISPLAY'));
+  const rawDisplayWord = u('DISPLAY');
+  const display = normalizeDisplayValue(rawDisplayWord);
   return {
     display,
+    rawDisplay: rawTableDisplayValue(rawDisplayWord),
     position: u('POSITION'),
     boxSizing: u('BOX_SIZING'),
     left: readLen(rec, 'LEFT_U'),
@@ -2295,6 +2331,8 @@ function preferredBorderWCore(env, node, cbW, ignoreWidth, blockified) {
   const gridStyle = isGridDisplay(S.display) ? getGridStyleFor(env, node) : null;
   if (gridStyle) {
     inner = gridIntrinsicContentW(env, node, S, gridStyle, cbW, 'max');
+  } else if (isTableDisplay(S.rawDisplay)) {
+    inner = tableIntrinsicContentW(env, node, S, cbW, true);
   } else if (isFlexDisplay(S.display)) {
     const isRow = S.flexDir === FLEX_DIRECTION.ROW || S.flexDir === FLEX_DIRECTION.ROW_REVERSE;
     const gap = Math.max(0, finiteOr(isRow ? S.gapX : S.gapY, 0));
@@ -3231,6 +3269,1060 @@ function layoutBlock(env, node, S, box, frame, contentX, contentY, contentW, def
   flushInline();
   const h = cursorY - contentY;
   return h > 0 ? h : 0;
+}
+
+// ---------------------------------------------------------------------------
+// 表格布局（M868，继 M709 降级与 M823 调研）
+// ---------------------------------------------------------------------------
+
+// 列数硬上限：与 grid 单轴轨道上限同数，防止异常 colspan 触发巨额分配。
+const TABLE_MAX_COLS = 1000;
+const TABLE_ANON_NODE = Symbol('airTableAnonNode');
+
+function isTableAnonNode(node) {
+  return !!node && typeof node === 'object' && node[TABLE_ANON_NODE] === true;
+}
+
+function cleanTableKeyword(raw) {
+  return typeof raw === 'string' ? raw.trim().replace(/\s*!important\s*$/i, '').trim().toLowerCase() : '';
+}
+
+// border-spacing 长度 token（M858 语法：非负 lengths，无百分比/auto）解析为 px。
+// em/rem/vw/vh 经 resolveLength 折算（基数 null，% 恒不可解）。
+function parseTableSpacingToken(env, token, S) {
+  const m = /^([+]?(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?)(px|em|rem|vw|vh)?$/i.exec(String(token).trim());
+  if (!m) return null;
+  const v = Number(m[1]);
+  if (!Number.isFinite(v) || v < 0) return null;
+  const unit = (m[2] || 'px').toLowerCase();
+  const unitCode = unit === 'em' ? UNIT.EM : unit === 'rem' ? UNIT.REM
+    : unit === 'vw' ? UNIT.VW : unit === 'vh' ? UNIT.VH : UNIT.PX;
+  const px = resolveLength({ u: unitCode, v }, null, S || getSnapshot(env, null), env.viewport, env.rootFontSize);
+  return px != null && Number.isFinite(px) && px >= 0 ? px : 0;
+}
+
+/**
+ * Parse a CSS `border-spacing` value into `{ x, y }` px (one token = both
+ * axes, two tokens = horizontal then vertical; CSS2 §17.6.2). A JS number
+ * sets both axes. Percentages, negatives and malformed tokens yield null
+ * (fail-safe: the declaration is ignored), mirroring the M858 grammar.
+ */
+export function parseBorderSpacingValue(env, raw, S) {
+  if (raw == null) return null;
+  if (typeof raw === 'number') {
+    return Number.isFinite(raw) && raw >= 0 ? { x: raw, y: raw } : null;
+  }
+  if (typeof raw !== 'string') return null;
+  const text = raw.trim().replace(/\s*!important\s*$/i, '').trim();
+  if (!text) return null;
+  const tokens = text.split(/[\s,]+/).filter(Boolean);
+  if (tokens.length < 1 || tokens.length > 2) return null;
+  const vals = [];
+  for (let i = 0; i < tokens.length; i++) {
+    const v = parseTableSpacingToken(env, tokens[i], S);
+    if (v == null) return null;
+    vals.push(v);
+  }
+  return vals.length === 2 ? { x: vals[0], y: vals[1] } : { x: vals[0], y: vals[0] };
+}
+
+const TABLE_LAYOUT_KEYWORDS = new Set(['auto', 'fixed']);
+const BORDER_COLLAPSE_KEYWORDS = new Set(['separate', 'collapse']);
+const CAPTION_SIDE_KEYWORDS = new Set(['top', 'bottom']);
+const EMPTY_CELLS_KEYWORDS = new Set(['show', 'hide']);
+
+// 表格属性旁路通道（M868；80 字记录无槽位，M858 side-record 五字段）：
+// style 记录/节点 style 字符串字段 -> 节点直挂字段 -> options.getTableStyle，
+// 后者优先（宿主覆盖，与 grid 钩子同口径）。未知关键字逐字段忽略。
+function tableStyleOf(env, node, record) {
+  if (node && typeof node === 'object' && env.tableStyleCache && env.tableStyleCache.has(node)) {
+    return env.tableStyleCache.get(node);
+  }
+  const out = {
+    tableLayout: 'auto',
+    borderCollapse: 'separate',
+    borderSpacing: { x: 0, y: 0 },
+    captionSide: 'top',
+    emptyCells: 'show',
+  };
+  const applySource = (src) => {
+    if (src == null || typeof src !== 'object') return;
+    try {
+      const pick = (camel, kebab) => {
+        if (src[camel] !== undefined && src[camel] !== null) return src[camel];
+        return src[kebab];
+      };
+      const tl = cleanTableKeyword(pick('tableLayout', 'table-layout'));
+      if (tl && TABLE_LAYOUT_KEYWORDS.has(tl)) out.tableLayout = tl;
+      const bc = cleanTableKeyword(pick('borderCollapse', 'border-collapse'));
+      if (bc && BORDER_COLLAPSE_KEYWORDS.has(bc)) out.borderCollapse = bc;
+      const cs = cleanTableKeyword(pick('captionSide', 'caption-side'));
+      if (cs && CAPTION_SIDE_KEYWORDS.has(cs)) out.captionSide = cs;
+      const ec = cleanTableKeyword(pick('emptyCells', 'empty-cells'));
+      if (ec && EMPTY_CELLS_KEYWORDS.has(ec)) out.emptyCells = ec;
+      const bsRaw = pick('borderSpacing', 'border-spacing');
+      if (bsRaw !== undefined && bsRaw !== null && bsRaw !== '') {
+        const parsed = parseBorderSpacingValue(env, bsRaw, getSnapshot(env, record == null ? null : record));
+        if (parsed) out.borderSpacing = parsed;
+      }
+      const css = src.cssText;
+      if (typeof css === 'string' && css) {
+        const decls = css.split(';');
+        for (let i = 0; i < decls.length; i++) {
+          const idx = decls[i].indexOf(':');
+          if (idx < 0) continue;
+          applySource({ [decls[i].slice(0, idx).trim().toLowerCase()]: decls[i].slice(idx + 1).trim() });
+        }
+      }
+      const getProp = src.getPropertyValue;
+      if (typeof getProp === 'function') {
+        const props = [['table-layout', 'tableLayout'], ['border-collapse', 'borderCollapse'],
+          ['border-spacing', 'borderSpacing'], ['caption-side', 'captionSide'], ['empty-cells', 'emptyCells']];
+        for (let i = 0; i < props.length; i++) {
+          let v;
+          try { v = getProp.call(src, props[i][0]); } catch (_getError) { v = undefined; }
+          if (typeof v === 'string' && v.trim()) applySource({ [props[i][1]]: v });
+        }
+      }
+    } catch (_fieldError) { /* ignore malformed style fields */ }
+  };
+  applySource(record);
+  if (node && typeof node === 'object') {
+    applySource(node.style);
+    applySource(node.tableStyle && typeof node.tableStyle === 'object' ? node.tableStyle : null);
+    applySource(node);
+  }
+  if (typeof env.getTableStyle === 'function') {
+    try {
+      const hooked = env.getTableStyle(node);
+      if (hooked && typeof hooked === 'object') {
+        applySource(hooked.tableStyle && typeof hooked.tableStyle === 'object' ? hooked.tableStyle : hooked);
+      }
+    } catch (_hookError) { /* ignore throwing hooks */ }
+  }
+  const frozen = {
+    tableLayout: out.tableLayout,
+    borderCollapse: out.borderCollapse,
+    borderSpacing: { x: out.borderSpacing.x, y: out.borderSpacing.y },
+    captionSide: out.captionSide,
+    emptyCells: out.emptyCells,
+  };
+  if (node && typeof node === 'object' && env.tableStyleCache) env.tableStyleCache.set(node, frozen);
+  return frozen;
+}
+
+function parseSpanInt(value) {
+  if (typeof value === 'number') return Number.isFinite(value) ? Math.trunc(value) : null;
+  if (typeof value === 'string') {
+    const t = value.trim();
+    if (!/^[+-]?(?:\d+\.?\d*|\.\d+)$/.test(t)) return null;
+    const n = Number(t);
+    return Number.isFinite(n) ? Math.trunc(n) : null;
+  }
+  return null;
+}
+
+function spanAttrOf(node, names) {
+  if (!node || typeof node !== 'object') return undefined;
+  for (let i = 0; i < names.length; i++) {
+    try {
+      const v = node[names[i]];
+      if (v !== undefined && v !== null) return v;
+    } catch (_fieldError) { /* fall through */ }
+  }
+  if (typeof node.getAttribute === 'function') {
+    for (let i = 0; i < names.length; i++) {
+      try {
+        const v = node.getAttribute(names[i]);
+        if (v !== null && v !== undefined && v !== '') return v;
+      } catch (_attrError) { /* fall through */ }
+    }
+  }
+  const maps = [node.attributes, node._attrs];
+  for (let m = 0; m < maps.length; m++) {
+    const map = maps[m];
+    if (!map) continue;
+    if (map instanceof Map) {
+      for (let i = 0; i < names.length; i++) {
+        if (map.has(names[i])) return map.get(names[i]);
+        const lower = names[i].toLowerCase();
+        for (const k of map.keys()) {
+          if (String(k).toLowerCase() === lower) return map.get(k);
+        }
+      }
+    } else if (typeof map === 'object') {
+      for (let i = 0; i < names.length; i++) {
+        if (map[names[i]] !== undefined) return map[names[i]];
+      }
+    }
+  }
+  return undefined;
+}
+
+// colspan/rowspan 读取（M868）：节点字段/属性（colSpan/colspan/columnSpan、
+// rowSpan/rowspan 与 getAttribute）-> options.getTableSpan 后者胜出（宿主覆盖）。
+// colspan<=0 与 rowspan<0 归一为 1（colspan=0 的 HTML「取剩余列」简化为 1，
+// 见文件头）；rowspan=0 原样保留供放置层展开到本组末尾（HTML 语义）。
+function tableSpanOf(env, node) {
+  if (!node || typeof node !== 'object') return { colspan: 1, rowspan: 1 };
+  if (env.tableSpanCache && env.tableSpanCache.has(node)) return env.tableSpanCache.get(node);
+  let colspan = 1;
+  let rowspan = 1;
+  const csRaw = spanAttrOf(node, ['colSpan', 'colspan', 'columnSpan', 'COLSPAN']);
+  const cs = parseSpanInt(csRaw);
+  if (cs != null) colspan = cs > 0 ? cs : 1;
+  const rsRaw = spanAttrOf(node, ['rowSpan', 'rowspan', 'ROWSPAN']);
+  const rs = parseSpanInt(rsRaw);
+  if (rs != null) rowspan = rs === 0 ? 0 : (rs > 0 ? rs : 1);
+  if (typeof env.getTableSpan === 'function') {
+    try {
+      const hooked = env.getTableSpan(node);
+      if (Array.isArray(hooked)) {
+        const hc = parseSpanInt(hooked[0]);
+        if (hc != null) colspan = hc > 0 ? hc : 1;
+        const hr = parseSpanInt(hooked[1]);
+        if (hr != null) rowspan = hr === 0 ? 0 : (hr > 0 ? hr : 1);
+      } else if (hooked && typeof hooked === 'object') {
+        const hc = parseSpanInt(hooked.colspan !== undefined ? hooked.colspan
+          : (hooked.colSpan !== undefined ? hooked.colSpan : hooked.columnSpan));
+        if (hc != null) colspan = hc > 0 ? hc : 1;
+        const hr = parseSpanInt(hooked.rowspan !== undefined ? hooked.rowspan : hooked.rowSpan);
+        if (hr != null) rowspan = hr === 0 ? 0 : (hr > 0 ? hr : 1);
+        // M868: a cell hook returning only one axis must not lose the other
+        // axis to the attribute default below — fields already parsed above.
+      }
+    } catch (_hookError) { /* ignore throwing hooks */ }
+  }
+  const out = { colspan, rowspan };
+  if (env.tableSpanCache) env.tableSpanCache.set(node, out);
+  return out;
+}
+
+// <col span> 读取：钩子 { span } -> 节点 span 字段/属性，缺省 1，上限 TABLE_MAX_COLS。
+function tableColSpanOf(env, node) {
+  let raw;
+  if (typeof env.getTableSpan === 'function') {
+    try {
+      const hooked = env.getTableSpan(node);
+      if (hooked && typeof hooked === 'object' && !Array.isArray(hooked) && hooked.span !== undefined) {
+        raw = hooked.span;
+      }
+    } catch (_hookError) { /* ignore */ }
+  }
+  if (raw === undefined) raw = spanAttrOf(node, ['span', 'SPAN']);
+  const n = parseSpanInt(raw);
+  if (n == null || n < 1) return 1;
+  return Math.min(n, TABLE_MAX_COLS);
+}
+
+// 匿名单元格合成节点（M823 fixup）：真实子项的容器，default 记录（block、
+// 无 padding/border/margin）。合成节点不进结果 nodes（见 finalizeRecords），
+// 与伪元素合成节点的纪律一致。
+function makeAnonCellNode(env, contentNodes) {
+  return {
+    nodeType: 1,
+    tag: 'table-anon-cell',
+    childNodes: contentNodes.slice(),
+    record: DEFAULT_RECORD,
+    [TABLE_ANON_NODE]: true,
+  };
+}
+
+// contents 展开后的子项收集（M823 §17.2.1）：display:contents 元素自身不生成
+// 盒子，其子项在父表格上下文中分类（文本项携带父级文本样式快照）。
+function collectFixupEntries(env, parent, parentS, out) {
+  const list = out || [];
+  const kids = getFlowChildren(env, parent);
+  for (let i = 0; i < kids.length; i++) {
+    const kid = kids[i];
+    if (isTextNode(kid)) {
+      list.push({ node: kid, S: textStyleSnapshot(env, kid, parentS), text: true });
+      continue;
+    }
+    const kS = getSnapshot(env, env.getStyle(kid));
+    if (kS.display === DISPLAY.CONTENTS && !isPseudoNode(kid)) {
+      collectFixupEntries(env, kid, kS, list);
+      continue;
+    }
+    list.push({ node: kid, S: kS, text: false });
+  }
+  return list;
+}
+
+// 匿名盒 fixup 计划（M823）：把表格子树的真实节点按 raw display 分类为
+// caption / col 提示 / 行组（thead/tbody/tfoot）/ 行 / 单元格，并把游离内容
+// 包入匿名单元格。合成节点只存在于计划（布局时经 layoutElement 展开、结果
+// 过滤），真实 row/group/caption/col 节点在计划中保留引用供生成盒子。
+function buildTablePlan(env, node, S) {
+  const plan = { captions: [], cols: [], outOfFlow: [], groups: [] };
+  const newGroup = (kind, gNode, gS) => {
+    const g = { kind, node: gNode || null, S: gS || null, rows: [] };
+    plan.groups.push(g);
+    return g;
+  };
+  const newRow = (group, rNode, rS) => {
+    const r = { node: rNode || null, S: rS || null, cells: [] };
+    group.rows.push(r);
+    return r;
+  };
+  const realCell = (entry) => ({
+    node: entry.node, S: entry.S, layoutNode: entry.node, layoutS: entry.S, anon: false,
+  });
+  const pushAnonCell = (row, contentNodes) => {
+    if (!contentNodes.length) return;
+    row.cells.push({
+      node: null, S: null,
+      layoutNode: makeAnonCellNode(env, contentNodes),
+      layoutS: getSnapshot(env, DEFAULT_RECORD),
+      anon: true,
+    });
+  };
+  const isSkippedText = (entry) => {
+    if (!entry.text) return false;
+    const t = getNodeText(entry.node);
+    return t === '' || (isWhitespaceOnlyText(t) && !isPreservingWhiteSpace(entry.S ? entry.S.whiteSpace : null));
+  };
+  const fillRowCells = (row, rNode, rS) => {
+    let pending = [];
+    const flush = () => {
+      if (pending.length) { pushAnonCell(row, pending); pending = []; }
+    };
+    const entries = collectFixupEntries(env, rNode, rS);
+    for (let i = 0; i < entries.length; i++) {
+      const e = entries[i];
+      if (e.text) {
+        if (!isSkippedText(e)) pending.push(e.node);
+        continue;
+      }
+      if (e.S.display === DISPLAY.NONE) continue;
+      if (e.S.position === POSITION.ABSOLUTE || e.S.position === POSITION.FIXED) {
+        plan.outOfFlow.push({ node: e.node, S: e.S });
+        continue;
+      }
+      const raw = e.S.rawDisplay || 0;
+      if (raw === DISPLAY.TABLE_CELL) {
+        flush();
+        row.cells.push(realCell(e));
+      } else if (raw === DISPLAY.TABLE_ROW) {
+        flush();
+        fillRowCells(row, e.node, e.S);
+      } else if (raw === DISPLAY.TABLE_CAPTION) {
+        flush();
+        plan.captions.push({ node: e.node, S: e.S });
+      } else if (raw === DISPLAY.TABLE || raw === DISPLAY.INLINE_TABLE || isBlockLevelDisplay(e.S.display)) {
+        flush();
+        pushAnonCell(row, [e.node]);
+      } else if (raw === DISPLAY.TABLE_COLUMN_GROUP || raw === DISPLAY.TABLE_COLUMN) {
+        continue;
+      } else {
+        pending.push(e.node);
+      }
+    }
+    flush();
+  };
+  const fillGroup = (group, gNode, gS) => {
+    let pending = [];
+    let anonRow = null;
+    const flush = () => {
+      if (pending.length) {
+        if (!anonRow) anonRow = newRow(group, null, null);
+        pushAnonCell(anonRow, pending);
+        pending = [];
+      }
+    };
+    const entries = collectFixupEntries(env, gNode, gS);
+    for (let i = 0; i < entries.length; i++) {
+      const e = entries[i];
+      if (e.text) {
+        if (!isSkippedText(e)) pending.push(e.node);
+        continue;
+      }
+      if (e.S.display === DISPLAY.NONE) continue;
+      if (e.S.position === POSITION.ABSOLUTE || e.S.position === POSITION.FIXED) {
+        plan.outOfFlow.push({ node: e.node, S: e.S });
+        continue;
+      }
+      const raw = e.S.rawDisplay || 0;
+      if (raw === DISPLAY.TABLE_ROW) {
+        flush();
+        anonRow = null;
+        const row = newRow(group, e.node, e.S);
+        fillRowCells(row, e.node, e.S);
+      } else if (raw === DISPLAY.TABLE_CELL) {
+        flush();
+        if (!anonRow) anonRow = newRow(group, null, null);
+        anonRow.cells.push(realCell(e));
+      } else if (raw === DISPLAY.TABLE_ROW_GROUP || raw === DISPLAY.TABLE_HEADER_GROUP
+        || raw === DISPLAY.TABLE_FOOTER_GROUP) {
+        flush();
+        anonRow = null;
+        fillGroup(group, e.node, e.S);
+      } else if (raw === DISPLAY.TABLE_CAPTION) {
+        flush();
+        plan.captions.push({ node: e.node, S: e.S });
+      } else if (raw === DISPLAY.TABLE || raw === DISPLAY.INLINE_TABLE || isBlockLevelDisplay(e.S.display)) {
+        flush();
+        const row = newRow(group, null, null);
+        pushAnonCell(row, [e.node]);
+        anonRow = null;
+      } else if (raw === DISPLAY.TABLE_COLUMN_GROUP || raw === DISPLAY.TABLE_COLUMN) {
+        continue;
+      } else {
+        pending.push(e.node);
+      }
+    }
+    flush();
+  };
+  const addColGroup = (cgNode, cgS) => {
+    const entries = collectFixupEntries(env, cgNode, cgS);
+    let sawCol = false;
+    for (let i = 0; i < entries.length; i++) {
+      const e = entries[i];
+      if (e.text || e.S.display === DISPLAY.NONE) continue;
+      if ((e.S.rawDisplay || 0) === DISPLAY.TABLE_COLUMN) {
+        sawCol = true;
+        plan.cols.push({ node: e.node, S: e.S, span: tableColSpanOf(env, e.node), kind: 'col' });
+      }
+    }
+    if (!sawCol) {
+      plan.cols.push({ node: cgNode, S: cgS, span: tableColSpanOf(env, cgNode), kind: 'colgroup' });
+    }
+  };
+
+  let anonGroup = null;
+  let anonRow = null;
+  let pending = [];
+  const ensureAnonGroup = () => {
+    if (!anonGroup) anonGroup = newGroup('tbody', null, null);
+    return anonGroup;
+  };
+  const flushPending = () => {
+    if (!pending.length) return;
+    const g = ensureAnonGroup();
+    if (!anonRow) anonRow = newRow(g, null, null);
+    pushAnonCell(anonRow, pending);
+    pending = [];
+  };
+  const entries = collectFixupEntries(env, node, S);
+  for (let i = 0; i < entries.length; i++) {
+    const e = entries[i];
+    if (e.text) {
+      if (!isSkippedText(e)) pending.push(e.node);
+      continue;
+    }
+    if (e.S.display === DISPLAY.NONE) continue;
+    if (e.S.position === POSITION.ABSOLUTE || e.S.position === POSITION.FIXED) {
+      plan.outOfFlow.push({ node: e.node, S: e.S });
+      continue;
+    }
+    const raw = e.S.rawDisplay || 0;
+    if (raw === DISPLAY.TABLE_CAPTION) {
+      flushPending();
+      anonRow = null;
+      plan.captions.push({ node: e.node, S: e.S });
+    } else if (raw === DISPLAY.TABLE_COLUMN_GROUP) {
+      flushPending();
+      anonRow = null;
+      addColGroup(e.node, e.S);
+    } else if (raw === DISPLAY.TABLE_COLUMN) {
+      flushPending();
+      anonRow = null;
+      plan.cols.push({ node: e.node, S: e.S, span: tableColSpanOf(env, e.node), kind: 'col' });
+    } else if (raw === DISPLAY.TABLE_ROW) {
+      flushPending();
+      const g = ensureAnonGroup();
+      anonRow = null;
+      const row = newRow(g, e.node, e.S);
+      fillRowCells(row, e.node, e.S);
+    } else if (raw === DISPLAY.TABLE_ROW_GROUP || raw === DISPLAY.TABLE_HEADER_GROUP
+      || raw === DISPLAY.TABLE_FOOTER_GROUP) {
+      flushPending();
+      const kind = raw === DISPLAY.TABLE_HEADER_GROUP ? 'thead'
+        : raw === DISPLAY.TABLE_FOOTER_GROUP ? 'tfoot' : 'tbody';
+      const g = newGroup(kind, e.node, e.S);
+      fillGroup(g, e.node, e.S);
+      anonGroup = null;
+      anonRow = null;
+    } else if (raw === DISPLAY.TABLE_CELL) {
+      flushPending();
+      const g = ensureAnonGroup();
+      if (!anonRow) anonRow = newRow(g, null, null);
+      anonRow.cells.push(realCell(e));
+    } else if (raw === DISPLAY.TABLE || raw === DISPLAY.INLINE_TABLE || isBlockLevelDisplay(e.S.display)) {
+      flushPending();
+      const g = ensureAnonGroup();
+      const row = newRow(g, null, null);
+      pushAnonCell(row, [e.node]);
+      anonRow = null;
+    } else {
+      pending.push(e.node);
+    }
+  }
+  flushPending();
+  return plan;
+}
+
+function tableOrderedGroups(plan) {
+  const heads = plan.groups.filter((g) => g.kind === 'thead');
+  const mids = plan.groups.filter((g) => g.kind !== 'thead' && g.kind !== 'tfoot');
+  const foots = plan.groups.filter((g) => g.kind === 'tfoot');
+  return heads.concat(mids, foots);
+}
+
+// 行优先占用放置（M823 §放置）：逐行找首个空闲列，rowspan 占用 carried 槽位；
+// rowspan=0 展开到所属组末尾（跨组钳制）。返回逐行 placements 与总列数。
+function placeTableCells(env, groups) {
+  const placements = [];
+  let colCount = 0;
+  for (let gi = 0; gi < groups.length; gi++) {
+    const group = groups[gi];
+    const carried = new Map();
+    for (let ri = 0; ri < group.rows.length; ri++) {
+      const row = group.rows[ri];
+      const rowsLeftInGroup = group.rows.length - ri;
+      const occupied = new Set();
+      for (const [c, rem] of carried) {
+        if (rem > 0) occupied.add(c);
+      }
+      const nextCarried = new Map();
+      for (const [c, rem] of carried) {
+        if (rem - 1 > 0) nextCarried.set(c, rem - 1);
+      }
+      const rowPlacements = [];
+      for (let ci = 0; ci < row.cells.length; ci++) {
+        const cell = row.cells[ci];
+        let col = 0;
+        while (occupied.has(col)) col += 1;
+        const span = cell.anon ? { colspan: 1, rowspan: 1 } : tableSpanOf(env, cell.node);
+        const colspan = Math.min(Math.max(1, span.colspan), TABLE_MAX_COLS);
+        let rowspan = span.rowspan;
+        if (rowspan === 0) rowspan = rowsLeftInGroup;
+        rowspan = Math.max(1, Math.min(rowspan, rowsLeftInGroup, TABLE_MAX_COLS));
+        for (let k = 0; k < colspan; k++) occupied.add(col + k);
+        if (rowspan > 1) {
+          for (let k = 0; k < colspan; k++) nextCarried.set(col + k, rowspan - 1);
+        }
+        if (col + colspan > colCount) colCount = Math.min(TABLE_MAX_COLS, col + colspan);
+        rowPlacements.push({ cell, col, colspan, rowspan });
+      }
+      carried.clear();
+      for (const [c, rem] of nextCarried) carried.set(c, rem);
+      placements.push({ group, row, rowIndex: placements.length, cells: rowPlacements });
+    }
+  }
+  return { placements, colCount };
+}
+
+// 列宽提示解析（<col>/<colgroup> 与首行单元格声明）：border-box 列宽，
+// 百分比按表 content 宽（availableW 确定后由分配器归一）直接折算。
+function tableHintBorderW(env, hintNode, hintS, availableW) {
+  if (!hintNode || !hintS) return null;
+  const E = edgesOf(hintS);
+  const specW = resolveLength(hintS.width, availableW, hintS, env.viewport, env.rootFontSize);
+  if (specW == null) return null;
+  const isBorderBox = hintS.boxSizing === BOX_SIZING.BORDER_BOX;
+  return Math.max(0, isBorderBox ? specW : specW + E.padH + E.borH);
+}
+
+// 列内在贡献（border-box）：单元格 preferred/min-content（blockified），
+// colspan 贡献先扣跨内已有列宽与 spacing 再均摊（简化迭代）。
+function tableCellIntrinsicBorderW(env, cellNode, cellS, maxContent, cbW) {
+  if (!cellNode) return 0;
+  const fn = maxContent ? preferredBorderW : minContentBorderW;
+  let w;
+  try {
+    w = cellNode && isTableAnonNode(cellNode)
+      ? fn.call(null, env, cellNode, cbW, false, true)
+      : fn(env, cellNode, cbW);
+  } catch (_intrinsicError) {
+    return 0;
+  }
+  return Number.isFinite(w) && w > 0 ? w : 0;
+}
+
+// fixed/auto 列宽分配（M823 简化口径）：
+// fixed = col/colgroup 提示列 + 首行单元格 width 提示列 + 均分余量；
+// auto = min-content 下限上按 max-content 目标在可用宽内分配（超出则按比例
+// 缩放回 min? 保持 min 下限、超出部分按比例压缩到可用宽且不低于 min）。
+function allocateTableColumns(env, plan, placements, colCount, availableW, spacingX) {
+  const cols = new Array(colCount).fill(0);
+  if (colCount === 0) return cols;
+  const spacingTotal = spacingX * (colCount + 1);
+  const usable = Math.max(0, availableW - spacingTotal);
+  const fixedHints = new Array(colCount).fill(null);
+  let colCursor = 0;
+  for (let i = 0; i < plan.cols.length && colCursor < colCount; i++) {
+    const hint = plan.cols[i];
+    const span = Math.max(1, hint.span);
+    const w = tableHintBorderW(env, hint.node, hint.S, availableW);
+    for (let k = 0; k < span && colCursor < colCount; k++) {
+      if (w != null && fixedHints[colCursor] == null) fixedHints[colCursor] = w / span;
+      colCursor += 1;
+    }
+  }
+  // fixed: first-row cell width hints (rowspan=1 cells only, border-box).
+  const isFixed = plan.tableLayoutKind === 'fixed';
+  const firstRow = placements.length ? placements[0] : null;
+  if (isFixed && firstRow) {
+    for (let i = 0; i < firstRow.cells.length; i++) {
+      const p = firstRow.cells[i];
+      if (p.cell.anon || p.rowspan !== 1) continue;
+      const w = tableHintBorderW(env, p.cell.node, p.cell.S, availableW);
+      if (w != null && fixedHints[p.col] == null) fixedHints[p.col] = w / p.colspan;
+    }
+  }
+  if (isFixed) {
+    let hinted = 0;
+    let unhinted = 0;
+    for (let c = 0; c < colCount; c++) {
+      if (fixedHints[c] != null) { cols[c] = fixedHints[c]; hinted += fixedHints[c]; }
+      else unhinted += 1;
+    }
+    const rest = usable - hinted;
+    const share = unhinted > 0 ? Math.max(0, rest) / unhinted : 0;
+    for (let c = 0; c < colCount; c++) {
+      if (fixedHints[c] == null) cols[c] = share;
+    }
+    return cols;
+  }
+  // auto: min/max-content contributions per column.
+  const minW = new Array(colCount).fill(0);
+  const maxW = new Array(colCount).fill(0);
+  const contribute = (widths, isMax) => {
+    for (let pi = 0; pi < placements.length; pi++) {
+      const cells = placements[pi].cells;
+      for (let i = 0; i < cells.length; i++) {
+        const p = cells[i];
+        const cell = p.cell;
+        let w = tableCellIntrinsicBorderW(env, cell.layoutNode, cell.layoutS, isMax, availableW);
+        // colspan 贡献扣除跨内已有列宽与内 spacing 后均摊。
+        if (p.colspan > 1) {
+          let taken = spacingX * (p.colspan - 1);
+          for (let k = 0; k < p.colspan && p.col + k < colCount; k++) taken += widths[p.col + k];
+          w = Math.max(0, w - taken) / p.colspan;
+        }
+        for (let k = 0; k < p.colspan && p.col + k < colCount; k++) {
+          if (w > widths[p.col + k]) widths[p.col + k] = w;
+        }
+      }
+    }
+  };
+  contribute(minW, false);
+  contribute(maxW, true);
+  for (let c = 0; c < colCount; c++) {
+    if (maxW[c] < minW[c]) maxW[c] = minW[c];
+  }
+  let sumMax = 0;
+  let sumMin = 0;
+  for (let c = 0; c < colCount; c++) { sumMax += maxW[c]; sumMin += minW[c]; }
+  if (sumMax <= usable) {
+    // 表宽大于列 max 之和：按 max 比例放缩填满（浏览器 auto 布局的经典行为：
+    // 指定宽按比例放大；无 max 贡献者均分）。0 列贡献时由均分兜底。
+    if (sumMax > 0) {
+      for (let c = 0; c < colCount; c++) cols[c] = (maxW[c] * usable) / sumMax;
+    } else {
+      const share = usable / colCount;
+      for (let c = 0; c < colCount; c++) cols[c] = share;
+    }
+    return cols;
+  }
+  if (sumMin >= usable && sumMin > 0) {
+    // 不低于 min：按 min 比例放缩到可用宽（单列超宽时保持 min 由溢出吸收）。
+    for (let c = 0; c < colCount; c++) cols[c] = minW[c];
+    return cols;
+  }
+  // min..max 区间内按比例分配剩余。
+  const extra = usable - sumMin;
+  const flexSum = sumMax - sumMin;
+  for (let c = 0; c < colCount; c++) {
+    cols[c] = flexSum > 0 ? minW[c] + (extra * (maxW[c] - minW[c])) / flexSum : minW[c];
+  }
+  return cols;
+}
+
+// 表格固有宽（preferred/min-content）：summed column max/min contributions
+// + spacing. Intrinsics must never run the full distribution (a definite
+// containing-block width would inflate every column to fill it); instead sum
+// the per-column contributions directly, mirroring §3.5.2's freeze points.
+function tableIntrinsicContentW(env, node, S, cbW, maxContent) {
+  const plan = buildTablePlan(env, node, S);
+  plan.tableNode = node;
+  plan.tableRecord = env.getStyle(node);
+  plan.tableLayoutKind = tableStyleOf(env, node, plan.tableRecord).tableLayout;
+  const groups = tableOrderedGroups(plan);
+  const placed = placeTableCells(env, groups);
+  if (placed.colCount === 0) return 0;
+  const colCount = placed.colCount;
+  const style = tableStyleOf(env, node, plan.tableRecord);
+  const spacingX = style.borderCollapse === 'collapse' ? 0 : style.borderSpacing.x;
+  const widths = new Array(colCount).fill(0);
+  for (let pi = 0; pi < placed.placements.length; pi++) {
+    const cells = placed.placements[pi].cells;
+    for (let i = 0; i < cells.length; i++) {
+      const p = cells[i];
+      const cell = p.cell;
+      let w = tableCellIntrinsicBorderW(env, cell.layoutNode, cell.layoutS, maxContent !== false, cbW);
+      if (p.colspan > 1) {
+        let taken = spacingX * (p.colspan - 1);
+        for (let k = 0; k < p.colspan && p.col + k < colCount; k++) taken += widths[p.col + k];
+        w = Math.max(0, w - taken) / p.colspan;
+      }
+      for (let k = 0; k < p.colspan && p.col + k < colCount; k++) {
+        if (w > widths[p.col + k]) widths[p.col + k] = w;
+      }
+    }
+  }
+  let sum = spacingX * (colCount + 1);
+  for (let c = 0; c < widths.length; c++) sum += widths[c];
+  return Math.max(0, sum);
+}
+
+function makeTableBox(env, node, S) {
+  const clipOwner = env.stack.length ? env.stack[env.stack.length - 1].clipOwner : null;
+  const box = {
+    node, x: 0, y: 0, w: 0, h: 0,
+    contentX: 0, contentY: 0, contentW: 0, contentH: 0,
+    lines: [], clipOwner,
+    clipsSelf: isClippingOverflow(S.overflowX) || isClippingOverflow(S.overflowY),
+    paddingBox: null, scrollRight: 0, innerScrollRight: 0, scrollWidth: undefined, selfClip: null,
+  };
+  env.records.push(box);
+  if (env.stack.length > 0) env.stack[env.stack.length - 1].children.push(box);
+  return box;
+}
+
+// M868 r2 (P2-2): rows/groups span the full table width, so their padding
+// boxes are final at creation. Cell/caption layout (and any descendant
+// pendingAbs promotion) happens afterwards; clip/scroll targets derive from
+// record order (cells push into the table frame), tracked via startIndex.
+// M868 r3 (P2-1): each entry's scan is bounded to its own record span — a row
+// ends at the next entry box in record order (cells of the following rows
+// must not inflate an earlier row's scroll geometry), a group ends at its
+// last row's end. Entry endIdx values are filled in declaration order below
+// (a group's last row is the entry declared last within that group).
+function completeTableBoxes(env, entries) {
+  for (let i = 0; i < entries.length; i++) {
+    const entry = entries[i];
+    entry.endIdx = i + 1 < entries.length ? entries[i + 1].startIdx : env.records.length;
+  }
+  // Groups wrap their rows: a group entry is declared immediately before its
+  // rows, so its span ends where its last consecutive row ends.
+  for (let i = 0; i < entries.length; i++) {
+    const entry = entries[i];
+    if (entry.kind !== 'group') continue;
+    let last = i;
+    for (let k = i + 1; k < entries.length; k++) {
+      if (entries[k].kind !== 'row' || entries[k].group !== entry.group) break;
+      last = k;
+    }
+    if (last > i) entry.endIdx = entries[last].endIdx;
+  }
+  for (let i = 0; i < entries.length; i++) {
+    const entry = entries[i];
+    const box = entry.box;
+    const E = entry.edges;
+    const pbW = Math.max(0, box.w - E.borL - E.borR);
+    const pbH = Math.max(0, box.h - E.borT - E.borB);
+    box.paddingBox = [box.x + E.borL, box.y + E.borT, pbW, pbH];
+    let childMax = -Infinity;
+    const scanEnd = entry.endIdx === undefined ? env.records.length : entry.endIdx;
+    for (let j = entry.startIdx + 1; j < scanEnd; j++) {
+      const r = env.records[j];
+      const contrib = r.clipsSelf ? r.x + r.w : r.scrollRight;
+      if (contrib > childMax) childMax = contrib;
+    }
+    const boxRight = box.x + box.w;
+    const contentRight = childMax > boxRight ? childMax : boxRight;
+    box.innerScrollRight = contentRight;
+    box.scrollRight = box.clipsSelf ? boxRight : contentRight;
+    if (box.clipsSelf) {
+      const pbRight = box.paddingBox[0] + pbW;
+      const overflowRight = childMax > pbRight ? childMax : pbRight;
+      box.scrollWidth = Math.max(pbW, overflowRight - box.paddingBox[0] + (childMax > pbRight ? E.padR : 0));
+    }
+  }
+}
+
+function layoutTableContent(env, containerNode, containerS, contentX, contentY, contentW, definiteContentH, clipOwner, frame) {
+  const vp = env.viewport;
+  const remBase = env.rootFontSize;
+  const tableRecord = env.getStyle(containerNode);
+  const style = tableStyleOf(env, containerNode, tableRecord);
+  const collapse = style.borderCollapse === 'collapse';
+  const spacingX = collapse ? 0 : style.borderSpacing.x;
+  const spacingY = collapse ? 0 : style.borderSpacing.y;
+  const plan = buildTablePlan(env, containerNode, containerS);
+  plan.tableNode = containerNode;
+  plan.tableRecord = tableRecord;
+  plan.tableLayoutKind = style.tableLayout;
+  const groups = tableOrderedGroups(plan);
+  const placed = placeTableCells(env, groups);
+  const placements = placed.placements;
+  const colCount = placed.colCount;
+  const colWidths = allocateTableColumns(env, plan, placements, colCount, contentW, spacingX);
+  // 列 x 坐标（相对 content 左缘）。
+  const colX = new Array(colCount + 1).fill(0);
+  for (let c = 0; c < colCount; c++) colX[c + 1] = colX[c] + colWidths[c] + spacingX;
+  const colXAt = (col) => colX[Math.min(col, colCount)] + spacingX;
+
+  const captionHOf = (cap) => {
+    if (!cap || !cap.node) return 0;
+    const spec = speculativeLayout(env, () => layoutElement(env, cap.node, cap.S, {
+      mode: 'flow-block', cbX: contentX, cbY: 0, cbW: contentW, cbH: definiteContentH, clipOwner,
+    }));
+    return Math.max(0, spec.h);
+  };
+  const topCaps = plan.captions.filter(() => style.captionSide !== 'bottom');
+  const botCaps = plan.captions.filter(() => style.captionSide === 'bottom');
+  let cursorY = contentY;
+  const layoutCaption = (cap) => {
+    const child = layoutElement(env, cap.node, cap.S, {
+      mode: 'flow-block', cbX: contentX, cbY: cursorY, cbW: contentW, cbH: definiteContentH, clipOwner,
+    });
+    cursorY += child.h;
+  };
+  for (let i = 0; i < topCaps.length; i++) layoutCaption(topCaps[i]);
+  cursorY += spacingY;
+
+  const rowCount = placements.length;
+  const rowHeights = new Array(rowCount).fill(0);
+  const cellNaturalH = new Map();
+  const cellDefiniteH = new Map();
+  const measureCell = (p) => {
+    const cell = p.cell;
+    const spannedW = colX[Math.min(p.col + p.colspan, colCount)] - colX[p.col] - spacingX;
+    const cellAvailW = Math.max(0, spannedW);
+    const cE = cell.anon ? edgesOf(cell.layoutS) : edgesFor(env, cell.node, cell.layoutS);
+    const availContentW = Math.max(0, cellAvailW - cE.padH - cE.borH);
+    const declRawH = (!cell.anon && cell.layoutS.height && cell.layoutS.height.u !== UNIT.AUTO && cell.layoutS.height.u !== UNIT.NONE)
+      ? resolveLength(cell.layoutS.height, definiteContentH, cell.layoutS, vp, remBase)
+      : null;
+    const declBorderH = declRawH != null && Number.isFinite(declRawH)
+      ? Math.max(0, (cell.layoutS.boxSizing === BOX_SIZING.BORDER_BOX ? declRawH : declRawH + cE.padV + cE.borV))
+      : null;
+    // Content natural height ignores the declared cell height (which is a
+    // floor): measure speculatively with height:auto so taller content can
+    // grow the row (CSS2 §17.5.3 cell height is a minimum).
+    const measureS = declBorderH != null
+      ? Object.assign({}, cell.layoutS, { height: { u: UNIT.AUTO, v: 0 } })
+      : cell.layoutS;
+    const spec = speculativeLayout(env, () => layoutElement(env, cell.layoutNode, measureS, {
+      mode: 'placed', cbX: 0, cbY: 0, cbW: availContentW, cbH: null,
+      forcedBorderW: cellAvailW, clipOwner: null,
+    }));
+    const nat = Math.max(0, spec.h);
+    cellNaturalH.set(p, nat);
+    cellDefiniteH.set(p, declBorderH);
+    return Math.max(nat, declBorderH != null ? declBorderH : 0);
+  };
+  for (let pi = 0; pi < rowCount; pi++) {
+    let h = 0;
+    const cells = placements[pi].cells;
+    for (let i = 0; i < cells.length; i++) {
+      if (cells[i].rowspan === 1) {
+        const m = measureCell(cells[i]);
+        if (m > h) h = m;
+      }
+    }
+    rowHeights[pi] = h;
+  }
+  // 跨行赤字：span 行高和不足时均摊到 span 行（末行多担余数）。
+  for (let pi = 0; pi < rowCount; pi++) {
+    const cells = placements[pi].cells;
+    for (let i = 0; i < cells.length; i++) {
+      const p = cells[i];
+      if (p.rowspan <= 1) continue;
+      const need = measureCell(p);
+      let have = spacingY * (p.rowspan - 1);
+      for (let k = 0; k < p.rowspan; k++) have += rowHeights[pi + k] || 0;
+      if (need > have) {
+        const extra = (need - have) / p.rowspan;
+        for (let k = 0; k < p.rowspan; k++) rowHeights[pi + k] += extra;
+      }
+    }
+  }
+  const gridH = rowHeights.reduce((a, b) => a + b, 0) + spacingY * Math.max(0, rowCount - 1);
+  let surplusDist = 0;
+  if (definiteContentH != null && rowCount > 0) {
+    const capsSpace = topCaps.map(captionHOf);
+    const botSpace = botCaps.map(captionHOf);
+    let capsTotal = spacingY;
+    for (const h of capsSpace) capsTotal += h;
+    for (const h of botSpace) capsTotal += h;
+    const free = definiteContentH - capsTotal - gridH;
+    if (free > LAYOUT_EPS) surplusDist = free / rowCount;
+  }
+  if (surplusDist > 0) {
+    for (let i = 0; i < rowHeights.length; i++) rowHeights[i] += surplusDist;
+  }
+  const rowY = new Array(rowCount + 1).fill(0);
+  rowY[0] = cursorY;
+  for (let i = 0; i < rowCount; i++) rowY[i + 1] = rowY[i] + rowHeights[i] + spacingY;
+  const contentBottom = rowCount > 0 ? rowY[rowCount] - spacingY : cursorY;
+  const cellBaselineOffset = new Map();
+  const measureCellBaseline = (p) => {
+    if (cellBaselineOffset.has(p)) return cellBaselineOffset.get(p);
+    const cell = p.cell;
+    const spannedW = colX[Math.min(p.col + p.colspan, colCount)] - colX[p.col] - spacingX;
+    const cellAvailW = Math.max(0, spannedW);
+    const cE = cell.anon ? edgesOf(cell.layoutS) : edgesFor(env, cell.node, cell.layoutS);
+    const availContentW = Math.max(0, cellAvailW - cE.padH - cE.borH);
+    let off = 0;
+    const savedRecords = env.records;
+    const savedFixed = env.fixedPending;
+    const savedViewportAbs = env.viewportAbs;
+    env.records = [];
+    env.fixedPending = [];
+    env.viewportAbs = [];
+    env.speculativeDepth += 1;
+    try {
+      layoutElement(env, cell.layoutNode, cell.layoutS, {
+        mode: 'placed', cbX: 0, cbY: 0, cbW: availContentW, cbH: null,
+        forcedBorderW: cellAvailW, clipOwner: null,
+      });
+      const recs = env.records;
+      let best = 0;
+      for (let i = 0; i < recs.length; i++) {
+        const r = recs[i];
+        if (r.lines && r.lines.length) {
+          const first = r.lines[0];
+          const v = first.y + first.h;
+          if (v > best) best = v;
+        }
+      }
+      off = best;
+    } catch (_baselineError) {
+      off = 0;
+    } finally {
+      env.speculativeDepth -= 1;
+      env.records = savedRecords;
+      env.fixedPending = savedFixed;
+      env.viewportAbs = savedViewportAbs;
+    }
+    cellBaselineOffset.set(p, off);
+    return off;
+  };
+
+  // 逐组/行/单元格真实布局（真实节点生成盒子，合成节点展开后过滤）。
+  const groupBoxes = new Map();
+  const rowBoxes = new Map();
+  const tableBoxEntries = [];
+  const ensureGroupBox = (placement) => {
+    const g = placement.group;
+    if (!g.node) return null;
+    if (groupBoxes.has(g)) return groupBoxes.get(g);
+    const box = makeTableBox(env, g.node, g.S);
+    const gRows = placements.filter((pp) => pp.group === g);
+    const firstIdx = placements.indexOf(gRows[0]);
+    const lastIdx = placements.indexOf(gRows[gRows.length - 1]);
+    const y = rowY[firstIdx];
+    const h = rowY[lastIdx + 1] - spacingY - y;
+    const E = edgesOf(g.S);
+    box.x = contentX;
+    box.y = y;
+    box.w = contentW;
+    box.h = Math.max(0, h);
+    box.contentX = contentX;
+    box.contentY = y + E.borT + E.padT;
+    box.contentW = Math.max(0, contentW - E.padH - E.borH);
+    box.contentH = Math.max(0, box.h - E.padV - E.borV);
+    groupBoxes.set(g, box);
+    tableBoxEntries.push({ box, edges: E, kind: 'group', group: g, startIdx: env.records.indexOf(box) });
+    return box;
+  };
+  const ensureRowBox = (placement) => {
+    const r = placement.row;
+    if (!r.node) return null;
+    if (rowBoxes.has(r)) return rowBoxes.get(r);
+    const box = makeTableBox(env, r.node, r.S);
+    const y = rowY[placement.rowIndex];
+    const E = edgesOf(r.S);
+    box.x = contentX;
+    box.y = y;
+    box.w = contentW;
+    box.h = Math.max(0, rowHeights[placement.rowIndex]);
+    box.contentX = contentX;
+    box.contentY = y + E.borT + E.padT;
+    box.contentW = Math.max(0, contentW - E.padH - E.borH);
+    box.contentH = Math.max(0, box.h - E.padV - E.borV);
+    rowBoxes.set(r, box);
+    tableBoxEntries.push({ box, edges: E, kind: 'row', group: placement.group, startIdx: env.records.indexOf(box) });
+    return box;
+  };
+  const rowBaselines = new Map();
+  for (let gi = 0; gi < groups.length; gi++) {
+    const g = groups[gi];
+    const gRows = placements.filter((pp) => pp.group === g);
+    if (g.node && gRows.length) ensureGroupBox(gRows[0]);
+    for (let ri = 0; ri < gRows.length; ri++) {
+      const placement = gRows[ri];
+      if (placement.row.node) ensureRowBox(placement);
+      const rowTop = rowY[placement.rowIndex];
+      const rowH = rowHeights[placement.rowIndex];
+      const cells = placement.cells;
+      // M868 r2 (P2-2): an overflow-clipping row/group becomes the clip owner
+      // for its cells (CSS clip applies to descendants).
+      const rowBoxForClip = placement.row.node ? rowBoxes.get(placement.row) : null;
+      const groupBoxForClip = g.node ? groupBoxes.get(g) : null;
+      const effectiveClipOwner = (rowBoxForClip && rowBoxForClip.clipsSelf) ? rowBoxForClip
+        : (groupBoxForClip && groupBoxForClip.clipsSelf) ? groupBoxForClip
+        : clipOwner;
+      // 基线：span=1 单元格首行行框底边的最大值（相对格顶）。
+      let rowBaseline = 0;
+      for (let i = 0; i < cells.length; i++) {
+        if (cells[i].rowspan !== 1) continue;
+        const b = measureCellBaseline(cells[i]);
+        if (b > rowBaseline) rowBaseline = b;
+      }
+      rowBaselines.set(placement.rowIndex, rowBaseline);
+      for (let i = 0; i < cells.length; i++) {
+        const p = cells[i];
+        const cell = p.cell;
+        const spannedW = colX[Math.min(p.col + p.colspan, colCount)] - colX[p.col] - spacingX;
+        const spannedH = rowY[placement.rowIndex + p.rowspan] - spacingY - rowTop;
+        const cellX = contentX + colXAt(p.col);
+        const cE = cell.anon ? edgesOf(cell.layoutS) : edgesFor(env, cell.layoutNode, cell.layoutS);
+        const availContentW = Math.max(0, spannedW - cE.padH - cE.borH);
+        const startIdx = env.records.length;
+        layoutElement(env, cell.layoutNode, cell.layoutS, {
+          mode: 'placed',
+          cbX: cellX, cbY: rowTop,
+          cbW: availContentW, cbH: Math.max(0, spannedH - cE.padV - cE.borV),
+          forcedBorderW: Math.max(0, spannedW),
+          forcedBorderH: Math.max(0, spannedH),
+          clipOwner: effectiveClipOwner,
+        });
+        const endIdx = env.records.length;
+        const va = cell.anon ? null : verticalAlignOf(env, cell.node, env.getStyle(cell.node));
+        const base = va == null ? 'baseline' : va;
+        if (p.rowspan === 1 && spannedH > 0) {
+          let dy = 0;
+          const naturalH = cellNaturalH.get(p) || 0;
+          const selfBaseline = measureCellBaseline(p);
+          if (base === 'top' || base === 'text-top') dy = 0;
+          else if (base === 'bottom' || base === 'text-bottom') dy = Math.max(0, spannedH - naturalH);
+          else if (base === 'middle') dy = Math.max(0, (spannedH - naturalH) / 2);
+          else dy = Math.max(0, rowBaseline - selfBaseline);
+          // M868 r2 (P2-1): vertical-align shifts cell CONTENT only; the cell
+          // border box spans the row and must stay at the row top.
+          if (dy !== 0) shiftRecords(env, startIdx + 1, 0, dy, endIdx);
+        }
+      }
+    }
+  }
+  completeTableBoxes(env, tableBoxEntries);
+  for (let i = 0; i < plan.outOfFlow.length; i++) {
+    registerOutOfFlow(env, frame, plan.outOfFlow[i].node, plan.outOfFlow[i].S);
+  }
+  cursorY = contentBottom;
+  for (let i = 0; i < botCaps.length; i++) layoutCaption(botCaps[i]);
+  const totalH = cursorY - contentY;
+  return { autoContentH: Math.max(0, totalH), colWidths, spacingX, spacingY, collapse };
+}
+
+function layoutTable(env, node, S, box, frame, contentX, contentY, contentW, definiteContentH) {
+  const res = layoutTableContent(env, node, S, contentX, contentY, contentW, definiteContentH, frame.clipOwner, frame);
+  return res.autoContentH;
 }
 
 // ---------------------------------------------------------------------------
@@ -5153,6 +6245,8 @@ function minContentBorderWCore(env, node, cbW, blockified) {
   const gridStyle = isGridDisplay(S.display) ? getGridStyleFor(env, node) : null;
   if (gridStyle) {
     inner = gridIntrinsicContentW(env, node, S, gridStyle, cbW, 'min');
+  } else if (isTableDisplay(S.rawDisplay)) {
+    inner = tableIntrinsicContentW(env, node, S, cbW, false);
   } else if (isFlexDisplay(S.display)) {
     const isRow = S.flexDir === FLEX_DIRECTION.ROW || S.flexDir === FLEX_DIRECTION.ROW_REVERSE;
     const wraps = S.flexWrap === FLEX_WRAP.WRAP || S.flexWrap === FLEX_WRAP.WRAP_REVERSE;
@@ -5563,7 +6657,13 @@ function layoutElement(env, node, S, input) {
         borderW = Math.min(preferredBorderW(env, node, cbW, false, true), Math.max(0, avail));
       }
     } else if (mode === 'root' || mode === 'flow-block') {
-      borderW = cbW - E.marL - E.marR;
+      // M868: a width:auto table box shrink-to-fits its column max-content
+      // (capped by the containing block) instead of filling it (M823 §3.1);
+      // forcedBorderW/definite width above already took precedence, and
+      // placed (flex/grid) tables keep the forced-width path below.
+      borderW = isTableDisplay(S.rawDisplay)
+        ? Math.min(preferredBorderW(env, node, cbW, false, true), Math.max(0, cbW - E.marL - E.marR))
+        : cbW - E.marL - E.marR;
     } else {
       const avail = Math.max(0, cbW - E.marL - E.marR);
       // M579: 'placed' (flex/grid item) is blockified; 'inline' stays inline-level.
@@ -5792,6 +6892,8 @@ function layoutElement(env, node, S, input) {
     autoContentH = layoutFlex(env, node, S, box, frame, contentX, contentY, contentW, definiteContentH);
   } else if (isGrid) {
     autoContentH = layoutGrid(env, node, S, box, frame, gridStyle, contentX, contentY, contentW, definiteContentH);
+  } else if (isTableDisplay(S.rawDisplay)) {
+    autoContentH = layoutTable(env, node, S, box, frame, contentX, contentY, contentW, definiteContentH);
   } else {
     autoContentH = layoutBlock(env, node, S, box, frame, contentX, contentY, contentW, definiteContentH);
   }
@@ -5972,6 +7074,9 @@ function finalizeRecords(env) {
       }
       continue;
     }
+    // M868 r2 (P2-2): synthetic anonymous fixup cells stay out of the public
+    // nodes map (same discipline as pseudo nodes).
+    if (isTableAnonNode(node)) continue;
     const clipRect = clipRects[i];
     const out = {
       x: rec.x,
@@ -6072,6 +7177,10 @@ function performLayout(env, rootNode, options) {
   env.getAlignContent = typeof opts.getAlignContent === 'function' ? opts.getAlignContent : null;
   env.getFlexOrder = typeof opts.getFlexOrder === 'function' ? opts.getFlexOrder : null;
   env.flexStyleCache = new Map();
+  env.getTableStyle = typeof opts.getTableStyle === 'function' ? opts.getTableStyle : null;
+  env.getTableSpan = typeof opts.getTableSpan === 'function' ? opts.getTableSpan : null;
+  env.tableStyleCache = new Map();
+  env.tableSpanCache = new Map();
   env.pseudoEnabled = !!(env.getPseudoStyle || env.getPseudoBox);
   env.pseudoChildrenCache = new Map();
   const baseGetStyle = resolveBaseGetStyle(opts);
@@ -6171,6 +7280,8 @@ export function createJsLayout(options = {}) {
     defaultGetAlignSelf: typeof opts.getAlignSelf === 'function' ? opts.getAlignSelf : null,
     defaultGetAlignContent: typeof opts.getAlignContent === 'function' ? opts.getAlignContent : null,
     defaultGetFlexOrder: typeof opts.getFlexOrder === 'function' ? opts.getFlexOrder : null,
+    defaultGetTableStyle: typeof opts.getTableStyle === 'function' ? opts.getTableStyle : null,
+    defaultGetTableSpan: typeof opts.getTableSpan === 'function' ? opts.getTableSpan : null,
   };
 
   function layoutTree(rootNode, callOptions = {}) {
@@ -6187,6 +7298,8 @@ export function createJsLayout(options = {}) {
     env.getAlignSelf = typeof callOpts.getAlignSelf === 'function' ? callOpts.getAlignSelf : baseEnv.defaultGetAlignSelf;
     env.getAlignContent = typeof callOpts.getAlignContent === 'function' ? callOpts.getAlignContent : baseEnv.defaultGetAlignContent;
     env.getFlexOrder = typeof callOpts.getFlexOrder === 'function' ? callOpts.getFlexOrder : baseEnv.defaultGetFlexOrder;
+    env.getTableStyle = typeof callOpts.getTableStyle === 'function' ? callOpts.getTableStyle : baseEnv.defaultGetTableStyle;
+    env.getTableSpan = typeof callOpts.getTableSpan === 'function' ? callOpts.getTableSpan : baseEnv.defaultGetTableSpan;
     const mergedOpts = Object.assign({}, callOpts);
     if (mergedOpts.rootFontSize === undefined && baseEnv.defaultRootFontSize !== undefined) {
       mergedOpts.rootFontSize = baseEnv.defaultRootFontSize;
@@ -6226,6 +7339,12 @@ export function createJsLayout(options = {}) {
     }
     if (typeof mergedOpts.getFlexOrder !== 'function' && baseEnv.defaultGetFlexOrder) {
       mergedOpts.getFlexOrder = baseEnv.defaultGetFlexOrder;
+    }
+    if (typeof mergedOpts.getTableStyle !== 'function' && baseEnv.defaultGetTableStyle) {
+      mergedOpts.getTableStyle = baseEnv.defaultGetTableStyle;
+    }
+    if (typeof mergedOpts.getTableSpan !== 'function' && baseEnv.defaultGetTableSpan) {
+      mergedOpts.getTableSpan = baseEnv.defaultGetTableSpan;
     }
     // M794: engine-level getStyleRecord/styleOf default (createLayoutEngine /
     // createJsLayout options). Per-call getStyleRecord/styleOf always wins;
